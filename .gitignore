@@ -18,6 +18,7 @@ tests/test_pe_parser
 samples/hello_drv/*.sys
 samples/hello_drv/*.o
 samples/hello_drv/*.obj
+samples/hello_drv/*.a
 
 # Editor / OS junk
 .DS_Store

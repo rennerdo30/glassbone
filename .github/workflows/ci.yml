@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            gcc-mingw-w64-x86-64 \
+            binutils-mingw-w64-x86-64 \
+            linux-headers-$(uname -r)
+
+      - name: Run host PE64 parser unit tests
+        run: make test
+
+      - name: Build glassbone.ko Linux kernel module
+        run: make module
+
+      - name: Build gbctl CLI
+        run: make tools
+
+      - name: Build sample Windows PE64 .sys driver
+        run: |
+          make sample
+          x86_64-w64-mingw32-objdump -p samples/hello_drv/hello_drv.sys | head -n 45

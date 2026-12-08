@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Glassbone Linux Kernel Module entry point and /dev/glassbone interface.
+ */
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/uaccess.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+
+#include "../include/glassbone_uapi.h"
+#include "driver_host.h"
+
+static long gb_ioctl_load(unsigned long arg)
+{
+	struct gb_load_driver req;
+	u8 *raw;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	req.name[GLASSBONE_MAX_NAME - 1] = '\0';
+	if (req.name[0] == '\0' || req.image_size == 0 ||
+	    req.image_size > GLASSBONE_MAX_IMAGE_SZ || req.image_ptr == 0)
+		return -EINVAL;
+
+	raw = vmalloc(req.image_size);
+	if (!raw)
+		return -ENOMEM;
+
+	if (copy_from_user(raw, (void __user *)(uintptr_t)req.image_ptr, req.image_size)) {
+		vfree(raw);
+		return -EFAULT;
+	}
+
+	rc = gb_host_load_driver(req.name, raw, req.image_size, &req);
+	vfree(raw);
+
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+
+	return rc;
+}
+
+static long gb_ioctl_unload(unsigned long arg)
+{
+	struct gb_unload_driver req;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	req.name[GLASSBONE_MAX_NAME - 1] = '\0';
+	if (req.name[0] == '\0')
+		return -EINVAL;
+
+	return gb_host_unload_driver(req.name);
+}
+
+static long gb_ioctl_list(unsigned long arg)
+{
+	struct gb_list_drivers *resp;
+	int rc;
+
+	resp = kzalloc(sizeof(*resp), GFP_KERNEL);
+	if (!resp)
+		return -ENOMEM;
+
+	if (copy_from_user(resp, (void __user *)arg, sizeof(*resp))) {
+		kfree(resp);
+		return -EFAULT;
+	}
+
+	rc = gb_host_list_drivers(resp);
+	if (!rc && copy_to_user((void __user *)arg, resp, sizeof(*resp)))
+		rc = -EFAULT;
+
+	kfree(resp);
+	return rc;
+}
+
+static long gb_ioctl_device(unsigned long arg)
+{
+	struct gb_device_ioctl req;
+	void *in_buf = NULL;
+	void *out_buf = NULL;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	req.device_name[GLASSBONE_MAX_NAME - 1] = '\0';
+	if (req.device_name[0] == '\0' ||
+	    req.in_len > GLASSBONE_MAX_IOCTL_BUF ||
+	    req.out_len > GLASSBONE_MAX_IOCTL_BUF)
+		return -EINVAL;
+
+	if (req.in_len > 0) {
+		if (!req.in_ptr)
+			return -EINVAL;
+		in_buf = kzalloc(req.in_len, GFP_KERNEL);
+		if (!in_buf)
+			return -ENOMEM;
+		if (copy_from_user(in_buf, (void __user *)(uintptr_t)req.in_ptr, req.in_len)) {
+			rc = -EFAULT;
+			goto out;
+		}
+	}
+
+	if (req.out_len > 0) {
+		if (!req.out_ptr) {
+			rc = -EINVAL;
+			goto out;
+		}
+		out_buf = kzalloc(req.out_len, GFP_KERNEL);
+		if (!out_buf) {
+			rc = -ENOMEM;
+			goto out;
+		}
+	}
+
+	rc = gb_host_device_ioctl(&req, in_buf, out_buf);
+	if (!rc && out_buf && req.bytes_returned > 0) {
+		if (copy_to_user((void __user *)(uintptr_t)req.out_ptr,
+				 out_buf, req.bytes_returned))
+			rc = -EFAULT;
+	}
+	if (!rc && copy_to_user((void __user *)arg, &req, sizeof(req)))
+		rc = -EFAULT;
+
+out:
+	kfree(out_buf);
+	kfree(in_buf);
+	return rc;
+}
+
+static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	(void)filp;
+
+	switch (cmd) {
+	case GLASSBONE_IOC_LOAD_DRIVER:
+		return gb_ioctl_load(arg);
+	case GLASSBONE_IOC_UNLOAD_DRIVER:
+		return gb_ioctl_unload(arg);
+	case GLASSBONE_IOC_LIST_DRIVERS:
+		return gb_ioctl_list(arg);
+	case GLASSBONE_IOC_DEVICE_IOCTL:
+		return gb_ioctl_device(arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations gb_fops = {
+	.owner          = THIS_MODULE,
+	.unlocked_ioctl = gb_dev_ioctl,
+};
+
+static struct miscdevice gb_misc_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name  = "glassbone",
+	.fops  = &gb_fops,
+};
+
+static int __init glassbone_init(void)
+{
+	int rc;
+
+	rc = gb_driver_host_init();
+	if (rc)
+		return rc;
+
+	rc = misc_register(&gb_misc_dev);
+	if (rc) {
+		pr_err("glassbone: misc_register failed (%d)\n", rc);
+		return rc;
+	}
+
+	pr_info("glassbone: NT 10.0 zero-VM kernel host ready (/dev/glassbone)\n");
+	return 0;
+}
+
+static void __exit glassbone_exit(void)
+{
+	misc_deregister(&gb_misc_dev);
+	gb_driver_host_exit();
+	pr_info("glassbone: unloaded cleanly\n");
+}
+
+module_init(glassbone_init);
+module_exit(glassbone_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("rennerdo30");
+MODULE_DESCRIPTION("Glassbone: clean-room zero-virtualization NT 10.0 compatibility layer");
+MODULE_VERSION("0.1.0");

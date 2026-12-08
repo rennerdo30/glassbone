@@ -1,0 +1,23 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrint
+    DbgPrintEx
+    ExAllocatePool2
+    ExAllocatePoolWithTag
+    ExFreePool
+    ExFreePoolWithTag
+    RtlInitUnicodeString
+    RtlCopyMemory
+    RtlZeroMemory
+    RtlCompareMemory
+    KeInitializeSpinLock
+    KeAcquireSpinLockRaiseToDpc
+    KeReleaseSpinLock
+    KeInitializeEvent
+    KeSetEvent
+    KeClearEvent
+    IoCreateDevice
+    IoDeleteDevice
+    IoCreateSymbolicLink
+    IoDeleteSymbolicLink
+    IoCompleteRequest
