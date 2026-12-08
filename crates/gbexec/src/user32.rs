@@ -987,12 +987,9 @@ fn style_wants_ssd(style: isize) -> bool {
 extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
     let _g = SudGuard::enter();
     const WS_VISIBLE: isize = 0x1000_0000;
-    const WM_SHOWWINDOW: u32 = 0x0018;
     let id = hwnd as usize;
-    let mut size_notify: Option<(usize, u32, u32, u32)> = None;
     let promoted = with_user32(|st| {
         let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
-        let was_visible = (cur_style & WS_VISIBLE) != 0;
         let decorated = style_wants_ssd(cur_style);
         if let Some(style) = st.wnd_longs.get_mut(&(id, -16)) {
             if cmd == 0 {
@@ -1044,12 +1041,6 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                     if !win.children.is_empty() {
                         render_child_controls(win);
                     }
-                    size_notify = Some((
-                        win.wnd_proc,
-                        win.owner_tid,
-                        win.wayland.width,
-                        win.wayland.height,
-                    ));
                     return Some((win.title.clone(), win.wayland.width, win.wayland.height));
                 }
             } else if win.wayland.is_wayland() {
@@ -1060,14 +1051,6 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                 } else if matches!(cmd, 1 | 9) {
                     win.wayland.set_maximized(false);
                 }
-            }
-            if cmd != 0 && !was_visible && !win.is_message_only {
-                size_notify = Some((
-                    win.wnd_proc,
-                    win.owner_tid,
-                    win.wayland.width,
-                    win.wayland.height,
-                ));
             }
             win.needs_paint = true;
             if !win.children.is_empty() {
@@ -1080,19 +1063,6 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
         eprintln!(
             "[glassbone-gui] ShowWindow(HWND=0x{id:x}, '{t}', {w}x{h}) -> promoted to native Wayland window"
         );
-    }
-    if let Some((proc, owner_tid, w, h)) = size_notify
-        && proc != 0
-    {
-        let lp = (((h as usize) & 0xFFFF).wrapping_shl(16) | ((w as usize) & 0xFFFF)) as isize;
-        let cur_tid = current_tid();
-        if owner_tid == 0 || owner_tid == cur_tid {
-            call_wnd_proc(proc, hwnd, WM_SHOWWINDOW, 1, 0);
-            call_wnd_proc(proc, hwnd, WM_SIZE, 0, lp);
-        } else {
-            u32_post_message_w(hwnd, WM_SHOWWINDOW, 1, 0);
-            u32_post_message_w(hwnd, WM_SIZE, 0, lp);
-        }
     }
     1
 }
@@ -1861,8 +1831,14 @@ fn sync_shm_fbs_in_state(st: &mut User32State) {
             let seq = fb.seq();
             if seq != win.last_fb_seq {
                 win.last_fb_seq = seq;
-                if !win.wayland.is_wayland() && !win.is_message_only && win.parent_id == 0 {
-                    let dec = style_wants_ssd(st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0));
+                const WS_VISIBLE: isize = 0x1000_0000;
+                let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
+                if !win.wayland.is_wayland()
+                    && !win.is_message_only
+                    && win.parent_id == 0
+                    && (cur_style & WS_VISIBLE) != 0
+                {
+                    let dec = style_wants_ssd(cur_style);
                     let wl = WaylandWindow::create_with_decorations(&win.title, fb.w, fb.h, dec);
                     if wl.is_wayland() {
                         win.wayland = wl;
