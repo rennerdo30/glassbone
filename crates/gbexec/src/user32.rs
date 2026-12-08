@@ -849,12 +849,13 @@ unsafe extern "win64" fn u32_create_window_ex_w(
         && !is_message_only
         && (style & WS_VISIBLE) != 0
         && !(width <= 64 && height <= 64 && title.is_empty());
+    let decorated = style_wants_ssd(style as isize);
     let (hwnd_id, wnd_proc, is_wl) = with_user32(|st| {
         let proc = st.classes.get(&lower_cname).copied().unwrap_or(0);
         let id = st.next_hwnd;
         st.next_hwnd += 1;
         let wayland = if show_now {
-            WaylandWindow::create(&title, w, h)
+            WaylandWindow::create_with_decorations(&title, w, h, decorated)
         } else {
             WaylandWindow::create_headless(w, h)
         };
@@ -960,6 +961,16 @@ unsafe extern "win64" fn u32_create_window_ex_w(
     hwnd
 }
 
+/// Standard Win32 top-level windows with `WS_CAPTION` (and without `WS_POPUP`) expect
+/// native window-manager titlebars, borders, and minimize/maximize/close controls.
+fn style_wants_ssd(style: isize) -> bool {
+    let s = style as u32;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+    (s & WS_CHILD) == 0 && (s & WS_CAPTION) == WS_CAPTION && (s & WS_POPUP) == 0
+}
+
 extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
     let _g = SudGuard::enter();
     const WS_VISIBLE: isize = 0x1000_0000;
@@ -967,10 +978,9 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
     let id = hwnd as usize;
     let mut size_notify: Option<(usize, u32, u32, u32)> = None;
     let promoted = with_user32(|st| {
-        let was_visible = st
-            .wnd_longs
-            .get(&(id, -16))
-            .is_some_and(|&s| (s & WS_VISIBLE) != 0);
+        let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
+        let was_visible = (cur_style & WS_VISIBLE) != 0;
+        let decorated = style_wants_ssd(cur_style);
         if let Some(style) = st.wnd_longs.get_mut(&(id, -16)) {
             if cmd == 0 {
                 *style &= !WS_VISIBLE;
@@ -996,7 +1006,7 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                 let old_pixels = win.wayland.pixels_mut().to_vec();
                 let old_w = win.wayland.width as usize;
                 let old_h = win.wayland.height as usize;
-                let mut wl = WaylandWindow::create(&win.title, w, h);
+                let mut wl = WaylandWindow::create_with_decorations(&win.title, w, h, decorated);
                 if wl.is_wayland() {
                     let nw = wl.width as usize;
                     let nh = wl.height as usize;
@@ -1006,6 +1016,11 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                     for y in 0..ch {
                         dst[y * nw..y * nw + cw]
                             .copy_from_slice(&old_pixels[y * old_w..y * old_w + cw]);
+                    }
+                    if cmd == 3 {
+                        wl.set_maximized(true);
+                    } else if matches!(cmd, 2 | 6 | 11) {
+                        wl.set_minimized();
                     }
                     wl.present();
                     win.wayland = wl;
@@ -1023,6 +1038,14 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                         win.wayland.height,
                     ));
                     return Some((win.title.clone(), win.wayland.width, win.wayland.height));
+                }
+            } else if win.wayland.is_wayland() {
+                if matches!(cmd, 2 | 6 | 11) {
+                    win.wayland.set_minimized();
+                } else if cmd == 3 {
+                    win.wayland.set_maximized(true);
+                } else if matches!(cmd, 1 | 9) {
+                    win.wayland.set_maximized(false);
                 }
             }
             if cmd != 0 && !was_visible && !win.is_message_only {
@@ -1317,6 +1340,33 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 if let Some(win) = st.windows.get_mut(&id) {
                     win.needs_paint = true;
                 }
+            }
+            WindowEvent::Resized { width, height } => {
+                if let Some(win) = st.windows.get_mut(&id) {
+                    if win.parent_id == 0 && !win.is_message_only {
+                        win.shm_fb = ShmFb::create(id, width, height);
+                        win.last_fb_seq = 0;
+                    }
+                    win.needs_paint = true;
+                    win.update_dirty = true;
+                }
+                republish_subtree_meta(st, id);
+                let lp = (((height as usize) & 0xFFFF).wrapping_shl(16)
+                    | ((width as usize) & 0xFFFF)) as isize;
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: id as *mut c_void,
+                        message: WM_SIZE,
+                        _pad0: 0,
+                        wparam: 0,
+                        lparam: lp,
+                        time: now_ms,
+                        pt_x: st.cursor_x,
+                        pt_y: st.cursor_y,
+                        _pad1: 0,
+                    },
+                );
             }
             WindowEvent::CloseRequested => push_wnd_msg(
                 st,
@@ -1799,7 +1849,8 @@ fn sync_shm_fbs_in_state(st: &mut User32State) {
             if seq != win.last_fb_seq {
                 win.last_fb_seq = seq;
                 if !win.wayland.is_wayland() && !win.is_message_only && win.parent_id == 0 {
-                    let wl = WaylandWindow::create(&win.title, fb.w, fb.h);
+                    let dec = style_wants_ssd(st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0));
+                    let wl = WaylandWindow::create_with_decorations(&win.title, fb.w, fb.h, dec);
                     if wl.is_wayland() {
                         win.wayland = wl;
                         st.active_hwnd = id;
@@ -1964,6 +2015,13 @@ extern "win64" fn u32_set_window_long_ptr_w(hwnd: *mut c_void, idx: i32, val: is
             st.wnd_longs.insert((hwnd as usize, idx), val);
             return prev;
         }
+        if idx == -16
+            && let Some(win) = st.windows.get(&(hwnd as usize))
+            && win.parent_id == 0
+            && win.wayland.is_wayland()
+        {
+            win.wayland.set_decorated(style_wants_ssd(val));
+        }
         st.wnd_longs.insert((hwnd as usize, idx), val).unwrap_or(0)
     })
 }
@@ -2060,7 +2118,8 @@ extern "win64" fn u32_set_window_pos(
             {
                 let w = win.wayland.width.max(320);
                 let h = win.wayland.height.max(200);
-                let mut wl = WaylandWindow::create(&win.title, w, h);
+                let dec = style_wants_ssd(st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0));
+                let mut wl = WaylandWindow::create_with_decorations(&win.title, w, h, dec);
                 if wl.is_wayland() {
                     wl.present();
                     eprintln!(

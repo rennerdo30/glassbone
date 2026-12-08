@@ -78,6 +78,10 @@ unsafe extern "C" {
 #[derive(Debug, Clone)]
 pub enum WindowEvent {
     Configured,
+    Resized {
+        width: u32,
+        height: u32,
+    },
     CloseRequested,
     FocusChanged(bool),
     Key {
@@ -125,9 +129,11 @@ pub struct WaylandWindow {
     xdg_wm_base_id: u32,
     seat_id: u32,
     icon_manager_id: u32,
+    decoration_manager_id: u32,
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
+    toplevel_decoration_id: u32,
     pool_id: u32,
     buffer_id: u32,
     icon_pool_id: u32,
@@ -137,6 +143,8 @@ pub struct WaylandWindow {
     pointer_id: u32,
 
     configured: bool,
+    pending_cfg_w: u32,
+    pending_cfg_h: u32,
     pointer_x: i32,
     pointer_y: i32,
     last_button_serial: u32,
@@ -147,11 +155,11 @@ pub struct WaylandWindow {
 unsafe impl Send for WaylandWindow {}
 
 impl WaylandWindow {
-    pub fn create(title: &str, width: u32, height: u32) -> Self {
+    pub fn create_with_decorations(title: &str, width: u32, height: u32, decorated: bool) -> Self {
         let w = width.clamp(160, 3840);
         let h = height.clamp(120, 2160);
 
-        if let Some(win) = Self::try_connect_wayland(title, w, h) {
+        if let Some(win) = Self::try_connect_wayland(title, w, h, decorated) {
             return win;
         }
         Self::create_headless(w, h)
@@ -196,9 +204,11 @@ impl WaylandWindow {
             xdg_wm_base_id: 0,
             seat_id: 0,
             icon_manager_id: 0,
+            decoration_manager_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
+            toplevel_decoration_id: 0,
             pool_id: 0,
             buffer_id: 0,
             icon_pool_id: 0,
@@ -207,6 +217,8 @@ impl WaylandWindow {
             keyboard_id: 0,
             pointer_id: 0,
             configured: true,
+            pending_cfg_w: 0,
+            pending_cfg_h: 0,
             pointer_x: 0,
             pointer_y: 0,
             last_button_serial: 0,
@@ -246,7 +258,7 @@ impl WaylandWindow {
         Some(PathBuf::from(runtime_dir).join(display))
     }
 
-    fn try_connect_wayland(title: &str, width: u32, height: u32) -> Option<Self> {
+    fn try_connect_wayland(title: &str, width: u32, height: u32, decorated: bool) -> Option<Self> {
         let sock_path = Self::wayland_socket_path()?;
         let path_str = sock_path.to_str()?;
         if path_str.len() >= 107 {
@@ -285,9 +297,11 @@ impl WaylandWindow {
             xdg_wm_base_id: 0,
             seat_id: 0,
             icon_manager_id: 0,
+            decoration_manager_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
+            toplevel_decoration_id: 0,
             pool_id: 0,
             buffer_id: 0,
             icon_pool_id: 0,
@@ -296,6 +310,8 @@ impl WaylandWindow {
             keyboard_id: 0,
             pointer_id: 0,
             configured: false,
+            pending_cfg_w: 0,
+            pending_cfg_h: 0,
             pointer_x: 0,
             pointer_y: 0,
             last_button_serial: 0,
@@ -357,6 +373,22 @@ impl WaylandWindow {
             && let Some((iw, ih, ipx)) = extract_pe_icon_argb(&exe_path)
         {
             win.set_icon_argb(iw, ih, &ipx);
+        }
+
+        // Request native compositor window frame & controls (minimize/maximize/close) via
+        // zxdg_decoration_manager_v1 (mode 2 = server-side, 1 = client-side).
+        if win.decoration_manager_id != 0 {
+            win.toplevel_decoration_id = win.alloc_id();
+            // zxdg_decoration_manager_v1.get_toplevel_decoration(id, toplevel) -> opcode 1
+            win.send_msg(
+                win.decoration_manager_id,
+                1,
+                &[win.toplevel_decoration_id, win.xdg_toplevel_id],
+                None,
+            );
+            // zxdg_toplevel_decoration_v1.set_mode(mode) -> opcode 1
+            let mode = if decorated { 2u32 } else { 1u32 };
+            win.send_msg(win.toplevel_decoration_id, 1, &[mode], None);
         }
 
         // Initial empty commit triggers compositor xdg_surface.configure
@@ -430,6 +462,29 @@ impl WaylandWindow {
     pub fn set_title(&self, title: &str) {
         if !self.headless && self.sock_fd >= 0 && self.xdg_toplevel_id != 0 {
             self.send_str_msg(self.xdg_toplevel_id, 2, title);
+        }
+    }
+
+    pub fn set_decorated(&self, decorated: bool) {
+        if !self.headless && self.sock_fd >= 0 && self.toplevel_decoration_id != 0 {
+            let mode = if decorated { 2u32 } else { 1u32 };
+            // zxdg_toplevel_decoration_v1.set_mode(mode) -> opcode 1
+            self.send_msg(self.toplevel_decoration_id, 1, &[mode], None);
+        }
+    }
+
+    pub fn set_minimized(&self) {
+        if !self.headless && self.sock_fd >= 0 && self.xdg_toplevel_id != 0 {
+            // xdg_toplevel.set_minimized -> opcode 13
+            self.send_msg(self.xdg_toplevel_id, 13, &[], None);
+        }
+    }
+
+    pub fn set_maximized(&self, maximized: bool) {
+        if !self.headless && self.sock_fd >= 0 && self.xdg_toplevel_id != 0 {
+            // xdg_toplevel.set_maximized -> opcode 9, unset_maximized -> opcode 10
+            let op = if maximized { 9 } else { 10 };
+            self.send_msg(self.xdg_toplevel_id, op, &[], None);
         }
     }
 
@@ -711,6 +766,11 @@ impl WaylandWindow {
                         self.icon_manager_id = id;
                         self.bind_global(2, global_name, iface, 1, id);
                     }
+                    "zxdg_decoration_manager_v1" if self.decoration_manager_id == 0 => {
+                        let id = self.alloc_id();
+                        self.decoration_manager_id = id;
+                        self.bind_global(2, global_name, iface, 1, id);
+                    }
                     _ => {}
                 }
             }
@@ -724,11 +784,34 @@ impl WaylandWindow {
             return;
         }
 
+        // xdg_toplevel.configure (opcode 0): width:i32, height:i32, states:array
+        if obj_id == self.xdg_toplevel_id && opcode == 0 && payload.len() >= 8 {
+            let cw = i32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let ch = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            if cw > 0 && ch > 0 {
+                self.pending_cfg_w = (cw as u32).clamp(160, 3840);
+                self.pending_cfg_h = (ch as u32).clamp(120, 2160);
+            }
+            return;
+        }
+
         // xdg_surface.configure (opcode 0) -> xdg_surface.ack_configure (opcode 4)
         if obj_id == self.xdg_surface_id && opcode == 0 && payload.len() >= 4 {
             let serial = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
             self.send_msg(self.xdg_surface_id, 4, &[serial], None);
+            let was_configured = self.configured;
             self.configured = true;
+            let nw = self.pending_cfg_w;
+            let nh = self.pending_cfg_h;
+            self.pending_cfg_w = 0;
+            self.pending_cfg_h = 0;
+            if was_configured && nw >= 160 && nh >= 120 && (nw != self.width || nh != self.height) {
+                self.resize(nw, nh);
+                self.events.push_back(WindowEvent::Resized {
+                    width: self.width,
+                    height: self.height,
+                });
+            }
             self.events.push_back(WindowEvent::Configured);
             return;
         }
