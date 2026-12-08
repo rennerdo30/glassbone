@@ -22,12 +22,30 @@ use std::sync::Mutex;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_KILLFOCUS: u32 = 0x0008;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+const WM_NCHITTEST: u32 = 0x0084;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_CHAR: u32 = 0x0102;
+const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_TIMER: u32 = 0x0113;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 
 const CW_USEDEFAULT: i32 = -2_147_483_648i32;
 
@@ -279,8 +297,15 @@ fn read_remote_hwnd_meta(id: usize) -> Option<(u32, usize, i32, i32, u32, u32)> 
     Some((pid, root_id, ox, oy, w, h))
 }
 
+fn current_tid() -> u32 {
+    const SYS_GETTID: i64 = 186;
+    unsafe { syscall(SYS_GETTID) as u32 }
+}
+
 struct WindowEntry {
     wnd_proc: usize,
+    owner_tid: u32,
+    class_name: String,
     title: String,
     wayland: WaylandWindow,
     dc: GdiDcState,
@@ -297,10 +322,16 @@ struct WindowEntry {
 
 struct TimerEntry {
     hwnd: usize,
+    owner_tid: u32,
     id: usize,
     elapse_ms: u64,
     proc: usize,
     next_fire: std::time::Instant,
+}
+
+struct QueuedMsg {
+    target_tid: u32,
+    msg: WinMsg,
 }
 
 struct User32State {
@@ -316,11 +347,20 @@ struct User32State {
     reg_msgs: HashMap<String, u32>,
     next_reg_msg: u32,
     timers: Vec<TimerEntry>,
-    queue: VecDeque<WinMsg>,
+    queue: VecDeque<QueuedMsg>,
     quit_posted: bool,
     quit_code: usize,
     active_hwnd: usize,
     focus_hwnd: usize,
+    capture_hwnd: usize,
+    cursor_x: i32,
+    cursor_y: i32,
+    last_msg_pos: u32,
+    last_wl_serial: u32,
+    mods_depressed: u32,
+    mods_locked: u32,
+    key_state: [u8; 256],
+    start_instant: std::time::Instant,
     auto_quit_after_frames: Option<u32>,
     frames_presented: u32,
 }
@@ -353,6 +393,15 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
             quit_code: 0,
             active_hwnd: 0,
             focus_hwnd: 0,
+            capture_hwnd: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            last_msg_pos: 0,
+            last_wl_serial: 0,
+            mods_depressed: 0,
+            mods_locked: 0,
+            key_state: [0u8; 256],
+            start_instant: std::time::Instant::now(),
             auto_quit_after_frames: auto_quit,
             frames_presented: 0,
         }
@@ -460,9 +509,16 @@ pub fn with_window_dc<F>(hdc: *mut c_void, f: F)
 where
     F: FnOnce(&mut GdiDcState, &mut [u32], u32, u32),
 {
+    with_window_dc_offset(hdc, |dc, pixels, w, h, _ox, _oy| f(dc, pixels, w, h));
+}
+
+pub fn with_window_dc_offset<F>(hdc: *mut c_void, f: F)
+where
+    F: FnOnce(&mut GdiDcState, &mut [u32], u32, u32, i32, i32),
+{
     let hwnd_id = hdc as usize;
     if hwnd_id >= 0x2000_0000 {
-        let _ = crate::gdi32::with_mem_dc(hdc, f);
+        let _ = crate::gdi32::with_mem_dc(hdc, |dc, pixels, w, h| f(dc, pixels, w, h, 0, 0));
         return;
     }
     with_user32(|st| {
@@ -471,14 +527,14 @@ where
             let h = win.wayland.height;
             let dc = &mut win.dc;
             let pixels = win.wayland.pixels_mut();
-            f(dc, pixels, w, h);
+            f(dc, pixels, w, h, 0, 0);
             return;
         }
-        if let Some((_, root_id, _, _, _, _)) = read_remote_hwnd_meta(hwnd_id) {
-            let need_reopen = st
-                .remote_fbs
-                .get(&root_id)
-                .is_none_or(|fb| fb.w == 0 || fb.h == 0);
+        if let Some((_, root_id, ox, oy, _, _)) = read_remote_hwnd_meta(hwnd_id) {
+            let root_dims = read_remote_hwnd_meta(root_id).map(|(_, _, _, _, rw, rh)| (rw, rh));
+            let need_reopen = st.remote_fbs.get(&root_id).is_none_or(|fb| {
+                fb.w == 0 || fb.h == 0 || root_dims.is_some_and(|(rw, rh)| fb.w != rw || fb.h != rh)
+            });
             if need_reopen && let Some(fb) = ShmFb::open(root_id) {
                 st.remote_fbs.insert(root_id, fb);
             }
@@ -487,10 +543,32 @@ where
                 let h = fb.h;
                 let mut dc = GdiDcState::default();
                 let pixels = fb.pixels_mut();
-                f(&mut dc, pixels, w, h);
+                f(&mut dc, pixels, w, h, ox, oy);
             }
         }
     });
+}
+
+fn republish_subtree_meta(st: &User32State, start_id: usize) {
+    let mut stack = vec![start_id];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 128 {
+            break;
+        }
+        if let Some(w) = st.windows.get(&cur)
+            && !w.is_message_only
+        {
+            let (root_id, ox, oy) = resolve_root_window(st, cur);
+            publish_hwnd_meta(cur, root_id, ox, oy, w.wayland.width, w.wayland.height);
+        }
+        for (&cid, cw) in &st.windows {
+            if cw.parent_id == cur {
+                stack.push(cid);
+            }
+        }
+    }
 }
 
 fn call_wnd_proc(wnd_proc: usize, hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
@@ -772,6 +850,8 @@ unsafe extern "win64" fn u32_create_window_ex_w(
             id,
             WindowEntry {
                 wnd_proc: proc,
+                owner_tid: current_tid(),
+                class_name: cname.clone(),
                 title: title.clone(),
                 wayland,
                 dc: GdiDcState::default(),
@@ -969,90 +1049,665 @@ unsafe extern "win64" fn u32_send_message_w(
     0
 }
 
-fn drain_wayland_events_for_win(id: usize, win: &mut WindowEntry, queue: &mut VecDeque<WinMsg>) {
-    const WM_LBUTTONUP: u32 = 0x0202;
-    const WM_KEYUP: u32 = 0x0101;
-    const WM_CHAR: u32 = 0x0102;
-    while let Some(ev) = win.wayland.events.pop_front() {
-        if !matches!(ev, WindowEvent::Configured) {
-            eprintln!("[glassbone-wl] HWND=0x{id:x} ev={ev:?}");
-        }
-        match ev {
-            WindowEvent::Configured => win.needs_paint = true,
-            WindowEvent::CloseRequested => queue.push_back(WinMsg {
-                hwnd: id as *mut c_void,
-                message: WM_CLOSE,
-                _pad0: 0,
-                wparam: 0,
-                lparam: 0,
-                time: 0,
-                pt_x: 0,
-                pt_y: 0,
-                _pad1: 0,
-            }),
-            WindowEvent::KeyDown(code) => {
-                let (vk, ch) = match code {
-                    1 => (0x1Busize, 0x1Busize),  // KEY_ESC -> VK_ESCAPE
-                    28 => (0x0Dusize, 0x0Dusize), // KEY_ENTER -> VK_RETURN
-                    57 => (0x20usize, 0x20usize), // KEY_SPACE -> VK_SPACE
-                    15 => (0x09usize, 0x09usize), // KEY_TAB -> VK_TAB
-                    _ => (code as usize, 0usize),
-                };
-                queue.push_back(WinMsg {
-                    hwnd: id as *mut c_void,
-                    message: WM_KEYDOWN,
-                    _pad0: 0,
-                    wparam: vk,
-                    lparam: 1,
-                    time: 0,
-                    pt_x: 0,
-                    pt_y: 0,
-                    _pad1: 0,
-                });
-                if ch != 0 {
-                    queue.push_back(WinMsg {
-                        hwnd: id as *mut c_void,
-                        message: WM_CHAR,
-                        _pad0: 0,
-                        wparam: ch,
-                        lparam: 1,
-                        time: 0,
-                        pt_x: 0,
-                        pt_y: 0,
-                        _pad1: 0,
-                    });
+fn find_deepest_child_at(st: &User32State, root_id: usize, x: i32, y: i32) -> (usize, i32, i32) {
+    const WS_VISIBLE: isize = 0x1000_0000;
+    let mut cur = root_id;
+    let mut lx = x;
+    let mut ly = y;
+    for _ in 0..16 {
+        let mut best: Option<(usize, i32, i32)> = None;
+        for (&cid, cw) in &st.windows {
+            if cw.parent_id != cur || cw.is_message_only {
+                continue;
+            }
+            let vis = st
+                .wnd_longs
+                .get(&(cid, -16))
+                .map(|&s| (s & WS_VISIBLE) != 0)
+                .unwrap_or(true);
+            if !vis {
+                continue;
+            }
+            let cx = lx - cw.rel_x;
+            let cy = ly - cw.rel_y;
+            if cx >= 0 && cy >= 0 && cx < cw.wayland.width as i32 && cy < cw.wayland.height as i32 {
+                // Prefer highest HWND id (most recently created child in Z-order)
+                if best.is_none_or(|(bid, _, _)| cid > bid) {
+                    best = Some((cid, cx, cy));
                 }
-                queue.push_back(WinMsg {
-                    hwnd: id as *mut c_void,
-                    message: WM_KEYUP,
-                    _pad0: 0,
-                    wparam: vk,
-                    lparam: 0,
-                    time: 0,
-                    pt_x: 0,
-                    pt_y: 0,
-                    _pad1: 0,
-                });
-            }
-            WindowEvent::PointerButton { x, y, pressed } => {
-                let lp = (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize;
-                queue.push_back(WinMsg {
-                    hwnd: id as *mut c_void,
-                    message: if pressed {
-                        WM_LBUTTONDOWN
-                    } else {
-                        WM_LBUTTONUP
-                    },
-                    _pad0: 0,
-                    wparam: usize::from(pressed),
-                    lparam: lp,
-                    time: 0,
-                    pt_x: x,
-                    pt_y: y,
-                    _pad1: 0,
-                });
             }
         }
+        if let Some((cid, cx, cy)) = best {
+            cur = cid;
+            lx = cx;
+            ly = cy;
+        } else {
+            break;
+        }
+    }
+    (cur, lx, ly)
+}
+
+fn find_default_focus_child(st: &User32State, root_id: usize) -> usize {
+    let (cx, cy) = st
+        .windows
+        .get(&root_id)
+        .map(|w| (w.wayland.width as i32 / 2, w.wayland.height as i32 / 2))
+        .unwrap_or((100, 100));
+    find_deepest_child_at(st, root_id, cx, cy).0
+}
+
+fn is_descendant_or_self(st: &User32State, hwnd: usize, root_id: usize) -> bool {
+    if hwnd == 0 || !st.windows.contains_key(&hwnd) {
+        return false;
+    }
+    resolve_root_window(st, hwnd).0 == root_id
+}
+
+/// Maps Linux evdev keycode -> (Windows VK code, unshifted ASCII/UTF-16 char, shifted char).
+fn evdev_to_win_key(code: u32) -> (u8, u16, u16) {
+    match code {
+        1 => (0x1B, 0x1B, 0x1B), // ESC
+        2 => (b'1', b'1' as u16, b'!' as u16),
+        3 => (b'2', b'2' as u16, b'@' as u16),
+        4 => (b'3', b'3' as u16, b'#' as u16),
+        5 => (b'4', b'4' as u16, b'$' as u16),
+        6 => (b'5', b'5' as u16, b'%' as u16),
+        7 => (b'6', b'6' as u16, b'^' as u16),
+        8 => (b'7', b'7' as u16, b'&' as u16),
+        9 => (b'8', b'8' as u16, b'*' as u16),
+        10 => (b'9', b'9' as u16, b'(' as u16),
+        11 => (b'0', b'0' as u16, b')' as u16),
+        12 => (0xBD, b'-' as u16, b'_' as u16), // VK_OEM_MINUS
+        13 => (0xBB, b'=' as u16, b'+' as u16), // VK_OEM_PLUS
+        14 => (0x08, 0x08, 0x08),               // VK_BACK
+        15 => (0x09, 0x09, 0x09),               // VK_TAB
+        16 => (b'Q', b'q' as u16, b'Q' as u16),
+        17 => (b'W', b'w' as u16, b'W' as u16),
+        18 => (b'E', b'e' as u16, b'E' as u16),
+        19 => (b'R', b'r' as u16, b'R' as u16),
+        20 => (b'T', b't' as u16, b'T' as u16),
+        21 => (b'Y', b'y' as u16, b'Y' as u16),
+        22 => (b'U', b'u' as u16, b'U' as u16),
+        23 => (b'I', b'i' as u16, b'I' as u16),
+        24 => (b'O', b'o' as u16, b'O' as u16),
+        25 => (b'P', b'p' as u16, b'P' as u16),
+        26 => (0xDB, b'[' as u16, b'{' as u16),
+        27 => (0xDD, b']' as u16, b'}' as u16),
+        28 | 96 => (0x0D, 0x0D, 0x0D), // ENTER / KPENTER
+        29 | 97 => (0x11, 0, 0),       // VK_CONTROL
+        30 => (b'A', b'a' as u16, b'A' as u16),
+        31 => (b'S', b's' as u16, b'S' as u16),
+        32 => (b'D', b'd' as u16, b'D' as u16),
+        33 => (b'F', b'f' as u16, b'F' as u16),
+        34 => (b'G', b'g' as u16, b'G' as u16),
+        35 => (b'H', b'h' as u16, b'H' as u16),
+        36 => (b'J', b'j' as u16, b'J' as u16),
+        37 => (b'K', b'k' as u16, b'K' as u16),
+        38 => (b'L', b'l' as u16, b'L' as u16),
+        39 => (0xBA, b';' as u16, b':' as u16),
+        40 => (0xDE, b'\'' as u16, b'"' as u16),
+        41 => (0xC0, b'`' as u16, b'~' as u16),
+        42 | 54 => (0x10, 0, 0), // VK_SHIFT
+        43 => (0xDC, b'\\' as u16, b'|' as u16),
+        44 => (b'Z', b'z' as u16, b'Z' as u16),
+        45 => (b'X', b'x' as u16, b'X' as u16),
+        46 => (b'C', b'c' as u16, b'C' as u16),
+        47 => (b'V', b'v' as u16, b'V' as u16),
+        48 => (b'B', b'b' as u16, b'B' as u16),
+        49 => (b'N', b'n' as u16, b'N' as u16),
+        50 => (b'M', b'm' as u16, b'M' as u16),
+        51 => (0xBC, b',' as u16, b'<' as u16),
+        52 => (0xBE, b'.' as u16, b'>' as u16),
+        53 => (0xBF, b'/' as u16, b'?' as u16),
+        56 | 100 => (0x12, 0, 0),                      // VK_MENU (Alt)
+        57 => (0x20, b' ' as u16, b' ' as u16),        // VK_SPACE
+        58 => (0x14, 0, 0),                            // VK_CAPITAL
+        59..=68 => ((0x70 + (code - 59)) as u8, 0, 0), // F1..F10
+        87 => (0x7A, 0, 0),                            // F11
+        88 => (0x7B, 0, 0),                            // F12
+        102 => (0x24, 0, 0),                           // VK_HOME
+        103 => (0x26, 0, 0),                           // VK_UP
+        104 => (0x21, 0, 0),                           // VK_PRIOR (PageUp)
+        105 => (0x25, 0, 0),                           // VK_LEFT
+        106 => (0x27, 0, 0),                           // VK_RIGHT
+        107 => (0x23, 0, 0),                           // VK_END
+        108 => (0x28, 0, 0),                           // VK_DOWN
+        109 => (0x22, 0, 0),                           // VK_NEXT (PageDown)
+        110 => (0x2D, 0, 0),                           // VK_INSERT
+        111 => (0x2E, 0, 0),                           // VK_DELETE
+        _ => ((code & 0xFF) as u8, 0, 0),
+    }
+}
+
+fn current_mk_flags(st: &User32State) -> usize {
+    let mut mk = 0usize;
+    if (st.key_state[0x01] & 0x80) != 0 {
+        mk |= 0x0001; // MK_LBUTTON
+    }
+    if (st.key_state[0x02] & 0x80) != 0 {
+        mk |= 0x0002; // MK_RBUTTON
+    }
+    if (st.key_state[0x10] & 0x80) != 0 {
+        mk |= 0x0004; // MK_SHIFT
+    }
+    if (st.key_state[0x11] & 0x80) != 0 {
+        mk |= 0x0008; // MK_CONTROL
+    }
+    if (st.key_state[0x04] & 0x80) != 0 {
+        mk |= 0x0010; // MK_MBUTTON
+    }
+    mk
+}
+
+/// Pending synchronous hit-test check when a left mouse button is pressed on a native Wayland window.
+struct PendingHitTest {
+    root_id: usize,
+    target_id: usize,
+    x: i32,
+    y: i32,
+    lx: i32,
+    ly: i32,
+    serial: u32,
+}
+
+fn push_wnd_msg(st: &mut User32State, msg: WinMsg) {
+    let tid = st
+        .windows
+        .get(&(msg.hwnd as usize))
+        .map(|w| w.owner_tid)
+        .unwrap_or(0);
+    st.queue.push_back(QueuedMsg {
+        target_tid: tid,
+        msg,
+    });
+}
+
+fn msg_for_tid(qm: &QueuedMsg, my_tid: u32) -> bool {
+    qm.target_tid == 0 || qm.target_tid == my_tid
+}
+
+fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<PendingHitTest> {
+    let evs: Vec<WindowEvent> = match st.windows.get_mut(&id) {
+        Some(win) => win.wayland.events.drain(..).collect(),
+        None => return Vec::new(),
+    };
+    let mut hit_tests = Vec::new();
+    let now_ms = st.start_instant.elapsed().as_millis() as u32;
+    for ev in evs {
+        match ev {
+            WindowEvent::Configured => {
+                if let Some(win) = st.windows.get_mut(&id) {
+                    win.needs_paint = true;
+                }
+            }
+            WindowEvent::CloseRequested => push_wnd_msg(
+                st,
+                WinMsg {
+                    hwnd: id as *mut c_void,
+                    message: WM_CLOSE,
+                    _pad0: 0,
+                    wparam: 0,
+                    lparam: 0,
+                    time: now_ms,
+                    pt_x: st.cursor_x,
+                    pt_y: st.cursor_y,
+                    _pad1: 0,
+                },
+            ),
+            WindowEvent::FocusChanged(focused) => {
+                if focused {
+                    st.active_hwnd = id;
+                    let target = if is_descendant_or_self(st, st.focus_hwnd, id) {
+                        st.focus_hwnd
+                    } else {
+                        find_default_focus_child(st, id)
+                    };
+                    let old_focus = st.focus_hwnd;
+                    st.focus_hwnd = target;
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: id as *mut c_void,
+                            message: WM_ACTIVATE,
+                            _pad0: 0,
+                            wparam: 1, // WA_ACTIVE
+                            lparam: 0,
+                            time: now_ms,
+                            pt_x: st.cursor_x,
+                            pt_y: st.cursor_y,
+                            _pad1: 0,
+                        },
+                    );
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_SETFOCUS,
+                            _pad0: 0,
+                            wparam: old_focus,
+                            lparam: 0,
+                            time: now_ms,
+                            pt_x: st.cursor_x,
+                            pt_y: st.cursor_y,
+                            _pad1: 0,
+                        },
+                    );
+                } else {
+                    let old_focus = st.focus_hwnd;
+                    if old_focus != 0 {
+                        push_wnd_msg(
+                            st,
+                            WinMsg {
+                                hwnd: old_focus as *mut c_void,
+                                message: WM_KILLFOCUS,
+                                _pad0: 0,
+                                wparam: 0,
+                                lparam: 0,
+                                time: now_ms,
+                                pt_x: st.cursor_x,
+                                pt_y: st.cursor_y,
+                                _pad1: 0,
+                            },
+                        );
+                    }
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: id as *mut c_void,
+                            message: WM_ACTIVATE,
+                            _pad0: 0,
+                            wparam: 0, // WA_INACTIVE
+                            lparam: 0,
+                            time: now_ms,
+                            pt_x: st.cursor_x,
+                            pt_y: st.cursor_y,
+                            _pad1: 0,
+                        },
+                    );
+                }
+            }
+            WindowEvent::Modifiers { depressed, locked } => {
+                st.mods_depressed = depressed;
+                st.mods_locked = locked;
+                let set_mod = |ks: &mut [u8; 256], vk: usize, on: bool| {
+                    if on {
+                        ks[vk] |= 0x80;
+                    } else {
+                        ks[vk] &= !0x80;
+                    }
+                };
+                set_mod(&mut st.key_state, 0x10, (depressed & 1) != 0); // VK_SHIFT
+                set_mod(&mut st.key_state, 0xA0, (depressed & 1) != 0); // VK_LSHIFT
+                set_mod(&mut st.key_state, 0x11, (depressed & 4) != 0); // VK_CONTROL
+                set_mod(&mut st.key_state, 0xA2, (depressed & 4) != 0); // VK_LCONTROL
+                set_mod(&mut st.key_state, 0x12, (depressed & 8) != 0); // VK_MENU
+                set_mod(&mut st.key_state, 0xA4, (depressed & 8) != 0); // VK_LMENU
+                if (locked & 2) != 0 {
+                    st.key_state[0x14] |= 0x01; // VK_CAPITAL
+                } else {
+                    st.key_state[0x14] &= !0x01;
+                }
+            }
+            WindowEvent::PointerMotion { x, y } => {
+                st.cursor_x = x;
+                st.cursor_y = y;
+                st.last_msg_pos = (((y as u32) & 0xFFFF) << 16) | ((x as u32) & 0xFFFF);
+                let (target, lx, ly) =
+                    if st.capture_hwnd != 0 && is_descendant_or_self(st, st.capture_hwnd, id) {
+                        let (_, ox, oy) = resolve_root_window(st, st.capture_hwnd);
+                        (st.capture_hwnd, x - ox, y - oy)
+                    } else {
+                        find_deepest_child_at(st, id, x, y)
+                    };
+                let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
+                let mk = current_mk_flags(st);
+                // Coalesce consecutive WM_MOUSEMOVE messages for the same HWND
+                if let Some(back) = st.queue.back_mut()
+                    && back.msg.hwnd == target as *mut c_void
+                    && back.msg.message == WM_MOUSEMOVE
+                {
+                    back.msg.wparam = mk;
+                    back.msg.lparam = lp;
+                    back.msg.time = now_ms;
+                    back.msg.pt_x = x;
+                    back.msg.pt_y = y;
+                } else {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_MOUSEMOVE,
+                            _pad0: 0,
+                            wparam: mk,
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: x,
+                            pt_y: y,
+                            _pad1: 0,
+                        },
+                    );
+                }
+            }
+            WindowEvent::PointerButton {
+                x,
+                y,
+                button,
+                pressed,
+                serial,
+            } => {
+                st.cursor_x = x;
+                st.cursor_y = y;
+                st.last_msg_pos = (((y as u32) & 0xFFFF) << 16) | ((x as u32) & 0xFFFF);
+                if pressed {
+                    st.last_wl_serial = serial;
+                }
+                let (vk_btn, msg_down, msg_up) = match button {
+                    0x111 => (0x02usize, WM_RBUTTONDOWN, WM_RBUTTONUP),
+                    0x112 => (0x04usize, WM_MBUTTONDOWN, WM_MBUTTONUP),
+                    _ => (0x01usize, WM_LBUTTONDOWN, WM_LBUTTONUP),
+                };
+                if pressed {
+                    st.key_state[vk_btn] |= 0x80;
+                } else {
+                    st.key_state[vk_btn] &= !0x80;
+                }
+                let (target, lx, ly) =
+                    if st.capture_hwnd != 0 && is_descendant_or_self(st, st.capture_hwnd, id) {
+                        let (_, ox, oy) = resolve_root_window(st, st.capture_hwnd);
+                        (st.capture_hwnd, x - ox, y - oy)
+                    } else {
+                        find_deepest_child_at(st, id, x, y)
+                    };
+                if pressed && button == 0x110 {
+                    hit_tests.push(PendingHitTest {
+                        root_id: id,
+                        target_id: target,
+                        x,
+                        y,
+                        lx,
+                        ly,
+                        serial,
+                    });
+                } else {
+                    if pressed {
+                        st.active_hwnd = id;
+                        if st.focus_hwnd != target {
+                            let old = st.focus_hwnd;
+                            st.focus_hwnd = target;
+                            if old != 0 {
+                                push_wnd_msg(
+                                    st,
+                                    WinMsg {
+                                        hwnd: old as *mut c_void,
+                                        message: WM_KILLFOCUS,
+                                        _pad0: 0,
+                                        wparam: target,
+                                        lparam: 0,
+                                        time: now_ms,
+                                        pt_x: x,
+                                        pt_y: y,
+                                        _pad1: 0,
+                                    },
+                                );
+                            }
+                            push_wnd_msg(
+                                st,
+                                WinMsg {
+                                    hwnd: target as *mut c_void,
+                                    message: WM_SETFOCUS,
+                                    _pad0: 0,
+                                    wparam: old,
+                                    lparam: 0,
+                                    time: now_ms,
+                                    pt_x: x,
+                                    pt_y: y,
+                                    _pad1: 0,
+                                },
+                            );
+                        }
+                    }
+                    let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: if pressed { msg_down } else { msg_up },
+                            _pad0: 0,
+                            wparam: current_mk_flags(st),
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: x,
+                            pt_y: y,
+                            _pad1: 0,
+                        },
+                    );
+                }
+            }
+            WindowEvent::PointerWheel { x, y, delta_y } => {
+                st.cursor_x = x;
+                st.cursor_y = y;
+                let (target, _, _) = find_deepest_child_at(st, id, x, y);
+                let wheel_delta = (delta_y.signum() * 120) as i16 as u16 as usize;
+                let wp = (wheel_delta << 16) | current_mk_flags(st);
+                let lp = (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize;
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: target as *mut c_void,
+                        message: WM_MOUSEWHEEL,
+                        _pad0: 0,
+                        wparam: wp,
+                        lparam: lp,
+                        time: now_ms,
+                        pt_x: x,
+                        pt_y: y,
+                        _pad1: 0,
+                    },
+                );
+            }
+            WindowEvent::Key { code, pressed } => {
+                let (vk, ch_lo, ch_hi) = evdev_to_win_key(code);
+                if pressed {
+                    st.key_state[vk as usize] |= 0x80;
+                    if vk == 0x10 {
+                        st.mods_depressed |= 1;
+                        st.key_state[0xA0] |= 0x80;
+                    } else if vk == 0x11 {
+                        st.mods_depressed |= 4;
+                        st.key_state[0xA2] |= 0x80;
+                    } else if vk == 0x12 {
+                        st.mods_depressed |= 8;
+                        st.key_state[0xA4] |= 0x80;
+                    } else if vk == 0x14 {
+                        st.key_state[0x14] ^= 0x01;
+                    }
+                } else {
+                    st.key_state[vk as usize] &= !0x80;
+                    if vk == 0x10 {
+                        st.mods_depressed &= !1;
+                        st.key_state[0xA0] &= !0x80;
+                    } else if vk == 0x11 {
+                        st.mods_depressed &= !4;
+                        st.key_state[0xA2] &= !0x80;
+                    } else if vk == 0x12 {
+                        st.mods_depressed &= !8;
+                        st.key_state[0xA4] &= !0x80;
+                    }
+                }
+                let target = if is_descendant_or_self(st, st.focus_hwnd, id) {
+                    st.focus_hwnd
+                } else {
+                    let t = find_default_focus_child(st, id);
+                    st.focus_hwnd = t;
+                    t
+                };
+                let scan = (code & 0xFF) as isize;
+                let lp = if pressed {
+                    1 | (scan << 16)
+                } else {
+                    1 | (scan << 16) | (3isize << 30)
+                };
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: target as *mut c_void,
+                        message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
+                        _pad0: 0,
+                        wparam: vk as usize,
+                        lparam: lp,
+                        time: now_ms,
+                        pt_x: st.cursor_x,
+                        pt_y: st.cursor_y,
+                        _pad1: 0,
+                    },
+                );
+                if pressed && ch_lo != 0 {
+                    let ctrl = (st.mods_depressed & 4) != 0 || (st.key_state[0x11] & 0x80) != 0;
+                    let alt = (st.mods_depressed & 8) != 0 || (st.key_state[0x12] & 0x80) != 0;
+                    if !ctrl && !alt {
+                        let shift =
+                            (st.mods_depressed & 1) != 0 || (st.key_state[0x10] & 0x80) != 0;
+                        let caps = (st.key_state[0x14] & 0x01) != 0;
+                        let is_alpha = vk.is_ascii_uppercase();
+                        let use_hi = if is_alpha { shift ^ caps } else { shift };
+                        let ch = if use_hi { ch_hi } else { ch_lo };
+                        if ch != 0 {
+                            push_wnd_msg(
+                                st,
+                                WinMsg {
+                                    hwnd: target as *mut c_void,
+                                    message: WM_CHAR,
+                                    _pad0: 0,
+                                    wparam: ch as usize,
+                                    lparam: lp,
+                                    time: now_ms,
+                                    pt_x: st.cursor_x,
+                                    pt_y: st.cursor_y,
+                                    _pad1: 0,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hit_tests
+}
+
+fn process_pending_hit_tests(hit_tests: Vec<PendingHitTest>) {
+    const HTCAPTION: isize = 2;
+    const HTTRANSPARENT: isize = -1;
+    let my_tid = current_tid();
+    for ht in hit_tests {
+        let screen_lp = (((ht.y & 0xFFFF) << 16) | (ht.x & 0xFFFF)) as isize;
+        // Only invoke synchronous WM_NCHITTEST on windows owned by the CURRENT thread
+        // (never call a foreign thread's WndProc directly).
+        let mut chain = Vec::new();
+        with_user32(|st| {
+            let mut cur = ht.target_id;
+            for _ in 0..16 {
+                let Some(w) = st.windows.get(&cur) else {
+                    break;
+                };
+                if w.owner_tid == my_tid && w.wnd_proc != 0 {
+                    chain.push((cur, w.wnd_proc));
+                }
+                if cur == ht.root_id || w.parent_id == 0 {
+                    break;
+                }
+                cur = w.parent_id;
+            }
+        });
+        let mut hit = 1isize; // HTCLIENT default
+        for &(hwnd_id, proc) in &chain {
+            let r = call_wnd_proc(proc, hwnd_id as *mut c_void, WM_NCHITTEST, 0, screen_lp);
+            if r == HTCAPTION {
+                hit = HTCAPTION;
+                break;
+            }
+            if r != HTTRANSPARENT && r != 0 && r != 1 {
+                hit = r;
+            }
+        }
+        if ht.y < 48 {
+            static HT_LOG: AtomicU32 = AtomicU32::new(0);
+            if HT_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
+                eprintln!(
+                    "[glassbone-hit] root=0x{:x} target=0x{:x} ({},{}) chain_len={} hit={}",
+                    ht.root_id,
+                    ht.target_id,
+                    ht.x,
+                    ht.y,
+                    chain.len(),
+                    hit
+                );
+            }
+        }
+        if hit == HTCAPTION {
+            with_user32(|st| {
+                st.key_state[0x01] &= !0x80;
+                if let Some(root) = st.windows.get(&ht.root_id) {
+                    root.wayland.start_interactive_move(ht.serial);
+                }
+            });
+            continue;
+        }
+        // Normal client-area click: activate, focus deepest child, and enqueue WM_LBUTTONDOWN
+        with_user32(|st| {
+            let now_ms = st.start_instant.elapsed().as_millis() as u32;
+            st.active_hwnd = ht.root_id;
+            if st.focus_hwnd != ht.target_id {
+                let old = st.focus_hwnd;
+                st.focus_hwnd = ht.target_id;
+                if old != 0 {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: old as *mut c_void,
+                            message: WM_KILLFOCUS,
+                            _pad0: 0,
+                            wparam: ht.target_id,
+                            lparam: 0,
+                            time: now_ms,
+                            pt_x: ht.x,
+                            pt_y: ht.y,
+                            _pad1: 0,
+                        },
+                    );
+                }
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: ht.target_id as *mut c_void,
+                        message: WM_SETFOCUS,
+                        _pad0: 0,
+                        wparam: old,
+                        lparam: 0,
+                        time: now_ms,
+                        pt_x: ht.x,
+                        pt_y: ht.y,
+                        _pad1: 0,
+                    },
+                );
+            }
+            let lp = (((ht.ly & 0xFFFF) << 16) | (ht.lx & 0xFFFF)) as isize;
+            push_wnd_msg(
+                st,
+                WinMsg {
+                    hwnd: ht.target_id as *mut c_void,
+                    message: WM_LBUTTONDOWN,
+                    _pad0: 0,
+                    wparam: current_mk_flags(st),
+                    lparam: lp,
+                    time: now_ms,
+                    pt_x: ht.x,
+                    pt_y: ht.y,
+                    _pad1: 0,
+                },
+            );
+        });
     }
 }
 
@@ -1113,45 +1768,63 @@ unsafe extern "win64" fn u32_peek_message_w(
     remove_flags: u32,
 ) -> i32 {
     let _g = SudGuard::enter();
-    let found = with_user32(|st| {
+    let my_tid = current_tid();
+    let hit_tests = with_user32(|st| {
         sync_shm_fbs_in_state(st);
         enqueue_due_timers(st);
         let ids: Vec<usize> = st.windows.keys().copied().collect();
+        let mut hts = Vec::new();
         for id in ids {
-            if let Some(win) = st.windows.get_mut(&id) {
-                win.wayland.poll_and_dispatch(0);
-                drain_wayland_events_for_win(id, win, &mut st.queue);
-                if win.needs_paint {
+            let is_mine = st.windows.get(&id).is_some_and(|w| w.owner_tid == my_tid);
+            if is_mine {
+                if let Some(win) = st.windows.get_mut(&id) {
+                    win.wayland.poll_and_dispatch(0);
+                }
+                hts.extend(drain_wayland_events_in_state(st, id));
+                if let Some(win) = st.windows.get_mut(&id)
+                    && win.needs_paint
+                {
                     win.needs_paint = false;
                     if !win.children.is_empty() {
                         render_child_controls(win);
                     } else if win.wayland.is_wayland() {
-                        st.queue.push_back(WinMsg {
-                            hwnd: id as *mut c_void,
-                            message: WM_PAINT,
-                            _pad0: 0,
-                            wparam: 0,
-                            lparam: 0,
-                            time: 0,
-                            pt_x: 0,
-                            pt_y: 0,
-                            _pad1: 0,
+                        let owner = win.owner_tid;
+                        st.queue.push_back(QueuedMsg {
+                            target_tid: owner,
+                            msg: WinMsg {
+                                hwnd: id as *mut c_void,
+                                message: WM_PAINT,
+                                _pad0: 0,
+                                wparam: 0,
+                                lparam: 0,
+                                time: 0,
+                                pt_x: 0,
+                                pt_y: 0,
+                                _pad1: 0,
+                            },
                         });
                     }
                 }
             }
         }
-        let matches_filter = |m: &WinMsg| -> bool {
-            let h_ok = hwnd_filter.is_null() || m.hwnd == hwnd_filter;
-            let r_ok =
-                (min_msg == 0 && max_msg == 0) || (m.message >= min_msg && m.message <= max_msg);
-            h_ok && r_ok
+        hts
+    });
+    if !hit_tests.is_empty() {
+        process_pending_hit_tests(hit_tests);
+    }
+    let found = with_user32(|st| {
+        let matches_filter = |qm: &QueuedMsg| -> bool {
+            let t_ok = msg_for_tid(qm, my_tid);
+            let h_ok = hwnd_filter.is_null() || qm.msg.hwnd == hwnd_filter;
+            let r_ok = (min_msg == 0 && max_msg == 0)
+                || (qm.msg.message >= min_msg && qm.msg.message <= max_msg);
+            t_ok && h_ok && r_ok
         };
         if let Some(pos) = st.queue.iter().position(matches_filter) {
             if (remove_flags & 1) != 0 {
-                st.queue.remove(pos)
+                st.queue.remove(pos).map(|qm| qm.msg)
             } else {
-                st.queue.get(pos).copied()
+                st.queue.get(pos).map(|qm| qm.msg)
             }
         } else {
             None
@@ -1249,7 +1922,7 @@ extern "win64" fn u32_set_window_pos(
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_HIDEWINDOW: u32 = 0x0080;
     const WS_VISIBLE: isize = 0x1000_0000;
-    let resized_proc: Option<(usize, u32, u32)> = with_user32(|st| {
+    let resized_proc: Option<(usize, u32, i32, i32, u32, u32)> = with_user32(|st| {
         if let Some(style) = st.wnd_longs.get_mut(&(id, -16)) {
             if (flags & SWP_SHOWWINDOW) != 0 {
                 *style |= WS_VISIBLE;
@@ -1275,16 +1948,28 @@ extern "win64" fn u32_set_window_pos(
             return None;
         }
         if let Some(win) = st.windows.get_mut(&id) {
+            let mut meta_changed = false;
             if win.parent_id != 0 && (flags & 0x0002) == 0 {
                 // !SWP_NOMOVE
-                win.rel_x = x.max(0);
-                win.rel_y = y.max(0);
+                let nx = x.max(0);
+                let ny = y.max(0);
+                if nx != win.rel_x || ny != win.rel_y {
+                    win.rel_x = nx;
+                    win.rel_y = ny;
+                    meta_changed = true;
+                }
             }
             if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
-                win.wayland.resize(cx as u32, cy as u32);
-                if win.parent_id == 0 && !win.is_message_only {
-                    win.shm_fb = ShmFb::create(id, cx as u32, cy as u32);
-                    win.last_fb_seq = 0;
+                let old_w = win.wayland.width;
+                let old_h = win.wayland.height;
+                let size_changed = cx as u32 != old_w || cy as u32 != old_h;
+                if size_changed {
+                    win.wayland.resize(cx as u32, cy as u32);
+                    if win.parent_id == 0 && !win.is_message_only {
+                        win.shm_fb = ShmFb::create(id, win.wayland.width, win.wayland.height);
+                        win.last_fb_seq = 0;
+                    }
+                    meta_changed = true;
                 }
                 win.needs_paint = true;
                 if !win.children.is_empty() {
@@ -1310,20 +1995,74 @@ extern "win64" fn u32_set_window_pos(
                     win.update_dirty = true;
                     st.active_hwnd = id;
                     st.focus_hwnd = id;
-                    return Some((win.wnd_proc, win.wayland.width, win.wayland.height));
+                    let res = Some((
+                        win.wnd_proc,
+                        win.owner_tid,
+                        win.rel_x,
+                        win.rel_y,
+                        win.wayland.width,
+                        win.wayland.height,
+                    ));
+                    republish_subtree_meta(st, id);
+                    return res;
                 }
             }
-            if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
-                return Some((win.wnd_proc, win.wayland.width, win.wayland.height));
+            let res = if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
+                Some((
+                    win.wnd_proc,
+                    win.owner_tid,
+                    win.rel_x,
+                    win.rel_y,
+                    win.wayland.width,
+                    win.wayland.height,
+                ))
+            } else {
+                None
+            };
+            if meta_changed {
+                republish_subtree_meta(st, id);
             }
+            return res;
         }
         None
     });
-    if let Some((proc, nw, nh)) = resized_proc
+    if let Some((proc, owner_tid, rx, ry, nw, nh)) = resized_proc
         && proc != 0
     {
+        #[repr(C)]
+        struct WindowPos {
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+            _pad: u32,
+        }
         let lp = (((nh & 0xFFFF) << 16) | (nw & 0xFFFF)) as isize;
-        call_wnd_proc(proc, hwnd, 0x0005, 0, lp); // WM_SIZE
+        if owner_tid == current_tid() {
+            let wp = WindowPos {
+                hwnd,
+                hwnd_insert_after: ptr::null_mut(),
+                x: rx,
+                y: ry,
+                cx: nw as i32,
+                cy: nh as i32,
+                flags,
+                _pad: 0,
+            };
+            call_wnd_proc(
+                proc,
+                hwnd,
+                WM_WINDOWPOSCHANGED,
+                0,
+                (&wp as *const WindowPos) as isize,
+            );
+            call_wnd_proc(proc, hwnd, WM_SIZE, 0, lp);
+        } else {
+            u32_post_message_w(hwnd, WM_SIZE, 0, lp);
+        }
     }
     1
 }
@@ -1376,6 +2115,7 @@ extern "win64" fn u32_set_parent(hwnd: *mut c_void, new_parent: *mut c_void) -> 
         } else {
             st.child_to_parent.remove(&id);
         }
+        republish_subtree_meta(st, id);
         old as *mut c_void
     })
 }
@@ -1397,16 +2137,19 @@ fn enqueue_due_timers(st: &mut User32State) {
         if now >= t.next_fire {
             let ms = t.elapse_ms.max(10);
             t.next_fire = now + std::time::Duration::from_millis(ms);
-            st.queue.push_back(WinMsg {
-                hwnd: t.hwnd as *mut c_void,
-                message: WM_TIMER,
-                _pad0: 0,
-                wparam: t.id,
-                lparam: t.proc as isize,
-                time: 0,
-                pt_x: 0,
-                pt_y: 0,
-                _pad1: 0,
+            st.queue.push_back(QueuedMsg {
+                target_tid: t.owner_tid,
+                msg: WinMsg {
+                    hwnd: t.hwnd as *mut c_void,
+                    message: WM_TIMER,
+                    _pad0: 0,
+                    wparam: t.id,
+                    lparam: t.proc as isize,
+                    time: 0,
+                    pt_x: 0,
+                    pt_y: 0,
+                    _pad1: 0,
+                },
             });
         }
     }
@@ -1421,6 +2164,7 @@ extern "win64" fn u32_set_timer(
     let _g = SudGuard::enter();
     let tid = if id == 0 { 1 } else { id };
     let ms = (elapse as u64).max(10);
+    let my_tid = current_tid();
     if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
             "[glassbone-gui] SetTimer(hwnd=0x{:x}, id={tid}, elapse={elapse}, proc=0x{:x})",
@@ -1428,18 +2172,25 @@ extern "win64" fn u32_set_timer(
         );
     }
     with_user32(|st| {
+        let owner_tid = st
+            .windows
+            .get(&(hwnd as usize))
+            .map(|w| w.owner_tid)
+            .unwrap_or(my_tid);
         let now = std::time::Instant::now();
         if let Some(existing) = st
             .timers
             .iter_mut()
             .find(|t| t.hwnd == hwnd as usize && t.id == tid)
         {
+            existing.owner_tid = owner_tid;
             existing.elapse_ms = ms;
             existing.proc = proc as usize;
             existing.next_fire = now + std::time::Duration::from_millis(ms);
         } else {
             st.timers.push(TimerEntry {
                 hwnd: hwnd as usize,
+                owner_tid,
                 id: tid,
                 elapse_ms: ms,
                 proc: proc as usize,
@@ -1486,11 +2237,14 @@ extern "win64" fn u32_msg_wait_for_multiple_objects_ex(
         {
             return idx as u32;
         }
+        let my_tid = current_tid();
         let has_msg = with_user32(|st| {
             enqueue_due_timers(st);
             let ids: Vec<usize> = st.windows.keys().copied().collect();
             for id in ids {
-                if let Some(win) = st.windows.get_mut(&id) {
+                if let Some(win) = st.windows.get_mut(&id)
+                    && win.owner_tid == my_tid
+                {
                     win.wayland.poll_and_dispatch(0);
                     if !win.wayland.events.is_empty()
                         || (win.needs_paint && win.wayland.is_wayland())
@@ -1499,7 +2253,7 @@ extern "win64" fn u32_msg_wait_for_multiple_objects_ex(
                     }
                 }
             }
-            !st.queue.is_empty()
+            st.queue.iter().any(|qm| msg_for_tid(qm, my_tid))
         });
         if has_msg {
             return count;
@@ -1527,8 +2281,25 @@ extern "win64" fn u32_msg_wait_for_multiple_objects(
     u32_msg_wait_for_multiple_objects_ex(count, handles, ms, wake_mask, 0)
 }
 
-extern "win64" fn u32_post_thread_message_w(_tid: u32, msg: u32, wp: usize, lp: isize) -> i32 {
-    u32_post_message_w(ptr::null_mut(), msg, wp, lp)
+extern "win64" fn u32_post_thread_message_w(tid: u32, msg: u32, wp: usize, lp: isize) -> i32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| {
+        st.queue.push_back(QueuedMsg {
+            target_tid: tid,
+            msg: WinMsg {
+                hwnd: ptr::null_mut(),
+                message: msg,
+                _pad0: 0,
+                wparam: wp,
+                lparam: lp,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            },
+        });
+    });
+    1
 }
 
 unsafe extern "win64" fn u32_update_layered_window(
@@ -1727,19 +2498,25 @@ unsafe extern "win64" fn u32_get_window_placement(hwnd: *mut c_void, out: *mut u
 extern "win64" fn u32_get_window_thread_pid(hwnd: *mut c_void, out_pid: *mut u32) -> u32 {
     let _g = SudGuard::enter();
     let id = hwnd as usize;
-    let is_local =
-        with_user32(|st| st.windows.contains_key(&id) || st.child_to_parent.contains_key(&id));
-    let pid = if is_local {
-        unsafe { crate::runtime::getpid() as u32 }
+    let local_tid = with_user32(|st| {
+        st.windows.get(&id).map(|w| w.owner_tid).or_else(|| {
+            st.child_to_parent
+                .get(&id)
+                .and_then(|pid| st.windows.get(pid).map(|w| w.owner_tid))
+        })
+    });
+    let (pid, tid) = if let Some(t) = local_tid {
+        (unsafe { crate::runtime::getpid() as u32 }, t)
+    } else if let Some((rp, _, _, _, _, _)) = read_remote_hwnd_meta(id) {
+        (rp, rp)
     } else {
-        read_remote_hwnd_meta(id)
-            .map(|(p, _, _, _, _, _)| p)
-            .unwrap_or_else(|| unsafe { crate::runtime::getpid() as u32 })
+        let p = unsafe { crate::runtime::getpid() as u32 };
+        (p, p)
     };
     if !out_pid.is_null() {
         unsafe { *out_pid = pid };
     }
-    pid
+    tid
 }
 
 extern "win64" fn u32_get_desktop_window() -> *mut c_void {
@@ -1859,17 +2636,29 @@ unsafe extern "win64" fn u32_remove_prop_w(hwnd: *mut c_void, name: *const u16) 
 
 extern "win64" fn u32_post_message_w(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32 {
     let _g = SudGuard::enter();
+    let my_tid = current_tid();
     with_user32(|st| {
-        st.queue.push_back(WinMsg {
-            hwnd,
-            message: msg,
-            _pad0: 0,
-            wparam: wp,
-            lparam: lp,
-            time: 0,
-            pt_x: 0,
-            pt_y: 0,
-            _pad1: 0,
+        let tid = if hwnd.is_null() {
+            my_tid
+        } else {
+            st.windows
+                .get(&(hwnd as usize))
+                .map(|w| w.owner_tid)
+                .unwrap_or(0)
+        };
+        st.queue.push_back(QueuedMsg {
+            target_tid: tid,
+            msg: WinMsg {
+                hwnd,
+                message: msg,
+                _pad0: 0,
+                wparam: wp,
+                lparam: lp,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            },
         });
     });
     1
@@ -2122,9 +2911,10 @@ extern "win64" fn u32_destroy_window(hwnd: *mut c_void) -> i32 {
 extern "win64" fn u32_def_window_proc_w(
     hwnd: *mut c_void,
     msg: u32,
-    _wp: usize,
+    wp: usize,
     _lp: isize,
 ) -> isize {
+    let _g = SudGuard::enter();
     if msg == WM_CLOSE {
         u32_destroy_window(hwnd);
         return 0;
@@ -2132,6 +2922,28 @@ extern "win64" fn u32_def_window_proc_w(
     if msg == 0x0081 || msg == 0x0014 {
         // WM_NCCREATE / WM_ERASEBKGND must return TRUE (1)
         return 1;
+    }
+    if msg == WM_NCHITTEST {
+        return 1; // HTCLIENT
+    }
+    if msg == WM_MOUSEACTIVATE {
+        return 1; // MA_ACTIVATE
+    }
+    if (msg == WM_NCLBUTTONDOWN && wp == 2) || (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == 0xF010) {
+        // HTCAPTION / SC_MOVE -> trigger native Wayland xdg_toplevel.move
+        with_user32(|st| {
+            let (root_id, _, _) = resolve_root_window(st, hwnd as usize);
+            let serial = st.last_wl_serial;
+            if let Some(root) = st.windows.get(&root_id) {
+                root.wayland.start_interactive_move(serial);
+            }
+        });
+        return 0;
+    }
+    if msg == WM_SYSCOMMAND && (wp & 0xFFF0) == 0xF060 {
+        // SC_CLOSE
+        u32_post_message_w(hwnd, WM_CLOSE, 0, 0);
+        return 0;
     }
     0
 }
@@ -2148,36 +2960,56 @@ unsafe extern "win64" fn u32_get_message_w(
     }
 
     loop {
-        let next = with_user32(|st| {
+        let my_tid = current_tid();
+        let hit_tests = with_user32(|st| {
             // Sync cross-process shared framebuffers (e.g. Chromium Viz -> Browser HWND)
             sync_shm_fbs_in_state(st);
-            // Drain Wayland events from all active windows
+            // Drain Wayland events from active windows owned by THIS thread
             enqueue_due_timers(st);
             let ids: Vec<usize> = st.windows.keys().copied().collect();
+            let mut hts = Vec::new();
             for id in ids {
-                if let Some(win) = st.windows.get_mut(&id) {
-                    win.wayland.poll_and_dispatch(4);
-                    drain_wayland_events_for_win(id, win, &mut st.queue);
-                    if win.needs_paint && win.wayland.is_wayland() {
+                let is_mine = st.windows.get(&id).is_some_and(|w| w.owner_tid == my_tid);
+                if is_mine {
+                    if let Some(win) = st.windows.get_mut(&id) {
+                        win.wayland.poll_and_dispatch(4);
+                    }
+                    hts.extend(drain_wayland_events_in_state(st, id));
+                    if let Some(win) = st.windows.get_mut(&id)
+                        && win.needs_paint
+                        && win.wayland.is_wayland()
+                    {
                         win.needs_paint = false;
                         win.update_dirty = true;
-                        st.queue.push_back(WinMsg {
-                            hwnd: id as *mut c_void,
-                            message: WM_PAINT,
-                            _pad0: 0,
-                            wparam: 0,
-                            lparam: 0,
-                            time: 0,
-                            pt_x: 0,
-                            pt_y: 0,
-                            _pad1: 0,
+                        let owner = win.owner_tid;
+                        st.queue.push_back(QueuedMsg {
+                            target_tid: owner,
+                            msg: WinMsg {
+                                hwnd: id as *mut c_void,
+                                message: WM_PAINT,
+                                _pad0: 0,
+                                wparam: 0,
+                                lparam: 0,
+                                time: 0,
+                                pt_x: 0,
+                                pt_y: 0,
+                                _pad1: 0,
+                            },
                         });
                     }
                 }
             }
+            hts
+        });
+        if !hit_tests.is_empty() {
+            process_pending_hit_tests(hit_tests);
+        }
 
-            if let Some(m) = st.queue.pop_front() {
-                return Some((m, true));
+        let next = with_user32(|st| {
+            if let Some(pos) = st.queue.iter().position(|qm| msg_for_tid(qm, my_tid))
+                && let Some(qm) = st.queue.remove(pos)
+            {
+                return Some((qm.msg, true));
             }
             if st.quit_posted || st.windows.is_empty() {
                 let q = WinMsg {
@@ -2218,8 +3050,105 @@ unsafe extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> isize {
         call_wnd_proc(m.lparam as usize, m.hwnd, WM_TIMER, m.wparam, 0);
         return 0;
     }
+    if m.message == WM_LBUTTONDOWN {
+        // Run WM_NCHITTEST on this child window (safely on its owning thread!)
+        // so Chromium -webkit-app-region: drag areas trigger native Wayland xdg_toplevel.move.
+        const HTCAPTION: isize = 2;
+        const HTTRANSPARENT: isize = -1;
+        let my_tid = current_tid();
+        let (root_id, chain) = with_user32(|st| {
+            let mut c = Vec::new();
+            let mut cur = m.hwnd as usize;
+            let (rid, _, _) = resolve_root_window(st, cur);
+            for _ in 0..16 {
+                let Some(w) = st.windows.get(&cur) else {
+                    break;
+                };
+                if w.owner_tid == my_tid && w.wnd_proc != 0 {
+                    c.push((cur, w.wnd_proc));
+                }
+                if cur == rid || w.parent_id == 0 {
+                    break;
+                }
+                cur = w.parent_id;
+            }
+            (rid, c)
+        });
+        let screen_lp = (((m.pt_y & 0xFFFF) << 16) | (m.pt_x & 0xFFFF)) as isize;
+        let mut hit = 1isize;
+        for &(hid, hproc) in &chain {
+            let r = call_wnd_proc(hproc, hid as *mut c_void, WM_NCHITTEST, 0, screen_lp);
+            if r == HTCAPTION {
+                hit = HTCAPTION;
+                break;
+            }
+            if r != HTTRANSPARENT && r != 0 && r != 1 {
+                hit = r;
+            }
+        }
+        if m.pt_y < 48 {
+            static HT_CHILD_LOG: AtomicU32 = AtomicU32::new(0);
+            if HT_CHILD_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
+                eprintln!(
+                    "[glassbone-hit-child] root=0x{:x} hwnd=0x{:x} ({},{}) chain_len={} hit={}",
+                    root_id,
+                    m.hwnd as usize,
+                    m.pt_x,
+                    m.pt_y,
+                    chain.len(),
+                    hit
+                );
+            }
+        }
+        if hit == HTCAPTION {
+            with_user32(|st| {
+                st.key_state[0x01] &= !0x80;
+                let serial = st.last_wl_serial;
+                if let Some(root) = st.windows.get(&root_id) {
+                    root.wayland.start_interactive_move(serial);
+                }
+            });
+            return 0;
+        }
+    }
     let proc = with_user32(|st| st.windows.get(&(m.hwnd as usize)).map(|w| w.wnd_proc));
     if let Some(p) = proc {
+        if m.message == WM_SIZE && p != 0 {
+            #[repr(C)]
+            struct WindowPos {
+                hwnd: *mut c_void,
+                hwnd_insert_after: *mut c_void,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+                _pad: u32,
+            }
+            let (rx, ry) = with_user32(|st| {
+                st.windows
+                    .get(&(m.hwnd as usize))
+                    .map(|w| (w.rel_x, w.rel_y))
+                    .unwrap_or((0, 0))
+            });
+            let wp = WindowPos {
+                hwnd: m.hwnd,
+                hwnd_insert_after: ptr::null_mut(),
+                x: rx,
+                y: ry,
+                cx: (m.lparam & 0xFFFF) as i32,
+                cy: ((m.lparam >> 16) & 0xFFFF) as i32,
+                flags: 0,
+                _pad: 0,
+            };
+            call_wnd_proc(
+                p,
+                m.hwnd,
+                WM_WINDOWPOSCHANGED,
+                0,
+                (&wp as *const WindowPos) as isize,
+            );
+        }
         static DISP_LOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if (m.hwnd as usize) >= 0x10006
             && m.message != WM_TIMER
@@ -2451,14 +3380,292 @@ extern "win64" fn u32_call_window_proc_w(
     call_wnd_proc(prev, hwnd, msg, wp, lp)
 }
 
+unsafe extern "win64" fn u32_get_window_rect(hwnd: *mut c_void, out: *mut WinRect) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return 0;
+    }
+    let (ox, oy, w, h) = with_user32(|st| {
+        let id = hwnd as usize;
+        if let Some(win) = st.windows.get(&id) {
+            let (_, rx, ry) = resolve_root_window(st, id);
+            (rx, ry, win.wayland.width as i32, win.wayland.height as i32)
+        } else if let Some((_, _, rx, ry, rw, rh)) = read_remote_hwnd_meta(id) {
+            (rx, ry, rw as i32, rh as i32)
+        } else {
+            (0, 0, 0, 0)
+        }
+    });
+    unsafe {
+        *out = WinRect {
+            left: ox,
+            top: oy,
+            right: ox + w,
+            bottom: oy + h,
+        };
+    }
+    1
+}
+
 unsafe extern "win64" fn u32_get_cursor_pos(pt: *mut i32) -> i32 {
+    let _g = SudGuard::enter();
     if !pt.is_null() {
+        let (cx, cy) = with_user32(|st| (st.cursor_x, st.cursor_y));
         unsafe {
-            *pt = 640;
-            *pt.add(1) = 360;
+            *pt = cx;
+            *pt.add(1) = cy;
         }
     }
     1
+}
+
+extern "win64" fn u32_get_message_pos() -> u32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| st.last_msg_pos)
+}
+
+extern "win64" fn u32_get_message_time() -> u32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| st.start_instant.elapsed().as_millis() as u32)
+}
+
+extern "win64" fn u32_get_key_state(vk: i32) -> i16 {
+    let _g = SudGuard::enter();
+    if !(0..256).contains(&vk) {
+        return 0;
+    }
+    let s = with_user32(|st| st.key_state[vk as usize]);
+    let mut out = 0u16;
+    if (s & 0x80) != 0 {
+        out |= 0x8000;
+    }
+    if (s & 0x01) != 0 {
+        out |= 0x0001;
+    }
+    out as i16
+}
+
+unsafe extern "win64" fn u32_get_keyboard_state(buf: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    if buf.is_null() {
+        return 0;
+    }
+    let ks = with_user32(|st| st.key_state);
+    unsafe { ptr::copy_nonoverlapping(ks.as_ptr(), buf, 256) };
+    1
+}
+
+unsafe extern "win64" fn u32_client_to_screen(hwnd: *mut c_void, pt: *mut i32) -> i32 {
+    let _g = SudGuard::enter();
+    if pt.is_null() {
+        return 0;
+    }
+    let (_, ox, oy) = with_user32(|st| resolve_root_window(st, hwnd as usize));
+    unsafe {
+        *pt += ox;
+        *pt.add(1) += oy;
+    }
+    1
+}
+
+unsafe extern "win64" fn u32_screen_to_client(hwnd: *mut c_void, pt: *mut i32) -> i32 {
+    let _g = SudGuard::enter();
+    if pt.is_null() {
+        return 0;
+    }
+    let (_, ox, oy) = with_user32(|st| resolve_root_window(st, hwnd as usize));
+    unsafe {
+        *pt -= ox;
+        *pt.add(1) -= oy;
+    }
+    1
+}
+
+unsafe extern "win64" fn u32_map_window_points(
+    from: *mut c_void,
+    to: *mut c_void,
+    pts: *mut i32,
+    count: u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if pts.is_null() || count == 0 {
+        return 0;
+    }
+    let (dx, dy) = with_user32(|st| {
+        let (_, fx, fy) = if from.is_null() {
+            (0, 0, 0)
+        } else {
+            resolve_root_window(st, from as usize)
+        };
+        let (_, tx, ty) = if to.is_null() {
+            (0, 0, 0)
+        } else {
+            resolve_root_window(st, to as usize)
+        };
+        (fx - tx, fy - ty)
+    });
+    for i in 0..count as usize {
+        unsafe {
+            *pts.add(i * 2) += dx;
+            *pts.add(i * 2 + 1) += dy;
+        }
+    }
+    ((dy & 0xFFFF) << 16) | (dx & 0xFFFF)
+}
+
+extern "win64" fn u32_window_from_point(pt_packed: u64) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let x = (pt_packed & 0xFFFF_FFFF) as i32;
+    let y = (pt_packed >> 32) as i32;
+    with_user32(|st| {
+        let root = if st.active_hwnd != 0 && st.windows.contains_key(&st.active_hwnd) {
+            st.active_hwnd
+        } else {
+            st.windows
+                .iter()
+                .find(|(_, w)| w.wayland.is_wayland())
+                .map(|(&id, _)| id)
+                .unwrap_or(0)
+        };
+        if root == 0 {
+            return ptr::null_mut();
+        }
+        find_deepest_child_at(st, root, x, y).0 as *mut c_void
+    })
+}
+
+extern "win64" fn u32_child_window_from_point(hwnd: *mut c_void, pt_packed: u64) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let x = (pt_packed & 0xFFFF_FFFF) as i32;
+    let y = (pt_packed >> 32) as i32;
+    with_user32(|st| find_deepest_child_at(st, hwnd as usize, x, y).0 as *mut c_void)
+}
+
+extern "win64" fn u32_set_capture(hwnd: *mut c_void) -> *mut c_void {
+    let _g = SudGuard::enter();
+    with_user32(|st| {
+        let prev = st.capture_hwnd;
+        st.capture_hwnd = hwnd as usize;
+        prev as *mut c_void
+    })
+}
+
+extern "win64" fn u32_get_capture() -> *mut c_void {
+    let _g = SudGuard::enter();
+    with_user32(|st| st.capture_hwnd as *mut c_void)
+}
+
+extern "win64" fn u32_release_capture() -> i32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| {
+        st.capture_hwnd = 0;
+    });
+    1
+}
+
+unsafe extern "win64" fn u32_get_class_name_w(hwnd: *mut c_void, buf: *mut u16, cap: i32) -> i32 {
+    let _g = SudGuard::enter();
+    let cn = with_user32(|st| {
+        st.windows
+            .get(&(hwnd as usize))
+            .map(|w| w.class_name.clone())
+            .unwrap_or_default()
+    });
+    unsafe { crate::runtime::write_wide_cstr(buf, cap.max(0) as usize, &cn) as i32 }
+}
+
+unsafe extern "win64" fn u32_get_class_name_a(hwnd: *mut c_void, buf: *mut u8, cap: i32) -> i32 {
+    let _g = SudGuard::enter();
+    if buf.is_null() || cap <= 0 {
+        return 0;
+    }
+    let cn = with_user32(|st| {
+        st.windows
+            .get(&(hwnd as usize))
+            .map(|w| w.class_name.clone())
+            .unwrap_or_default()
+    });
+    let bytes = cn.as_bytes();
+    let n = bytes.len().min((cap as usize).saturating_sub(1));
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
+        *buf.add(n) = 0;
+    }
+    n as i32
+}
+
+extern "win64" fn u32_map_virtual_key_w(code: u32, map_type: u32) -> u32 {
+    match map_type {
+        // MAPVK_VK_TO_CHAR
+        2 => match code {
+            0x30..=0x39 | 0x41..=0x5A | 0x20 => code,
+            0xBA => b';' as u32,
+            0xBB => b'=' as u32,
+            0xBC => b',' as u32,
+            0xBD => b'-' as u32,
+            0xBE => b'.' as u32,
+            0xBF => b'/' as u32,
+            0xC0 => b'`' as u32,
+            0xDB => b'[' as u32,
+            0xDC => b'\\' as u32,
+            0xDD => b']' as u32,
+            0xDE => b'\'' as u32,
+            _ => 0,
+        },
+        // MAPVK_VSC_TO_VK / MAPVK_VSC_TO_VK_EX
+        1 | 3 => evdev_to_win_key(code & 0xFF).0 as u32,
+        // MAPVK_VK_TO_VSC
+        0 | 4 => {
+            for ev in 1..=111u32 {
+                if evdev_to_win_key(ev).0 as u32 == code {
+                    return ev;
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+extern "win64" fn u32_map_virtual_key_ex_w(code: u32, map_type: u32, _hkl: *mut c_void) -> u32 {
+    u32_map_virtual_key_w(code, map_type)
+}
+
+unsafe extern "win64" fn u32_to_unicode(
+    vk: u32,
+    scan: u32,
+    key_state: *const u8,
+    buf: *mut u16,
+    cap: i32,
+    _flags: u32,
+) -> i32 {
+    if buf.is_null() || cap <= 0 {
+        return 0;
+    }
+    let shift = !key_state.is_null() && unsafe { (*key_state.add(0x10) & 0x80) != 0 };
+    let caps = !key_state.is_null() && unsafe { (*key_state.add(0x14) & 0x01) != 0 };
+    let ev = if scan != 0 && scan < 128 {
+        scan
+    } else {
+        u32_map_virtual_key_w(vk, 0)
+    };
+    let (ev_vk, lo, hi) = evdev_to_win_key(ev);
+    let ch = if ev_vk as u32 == vk && lo != 0 {
+        let is_alpha = ev_vk.is_ascii_uppercase();
+        if if is_alpha { shift ^ caps } else { shift } {
+            hi
+        } else {
+            lo
+        }
+    } else {
+        0
+    };
+    if ch != 0 {
+        unsafe { *buf = ch };
+        1
+    } else {
+        0
+    }
 }
 
 unsafe extern "win64" fn u32_sys_params_info_w(
@@ -2656,11 +3863,34 @@ extern "win64" fn u32_get_focus() -> *mut c_void {
 
 extern "win64" fn u32_set_focus(hwnd: *mut c_void) -> *mut c_void {
     let _g = SudGuard::enter();
-    with_user32(|st| {
+    let new_id = hwnd as usize;
+    let my_tid = current_tid();
+    let (prev_id, prev_proc, new_proc) = with_user32(|st| {
         let prev = st.focus_hwnd;
-        st.focus_hwnd = hwnd as usize;
-        prev as *mut c_void
-    })
+        st.focus_hwnd = new_id;
+        let pp = st
+            .windows
+            .get(&prev)
+            .filter(|w| w.owner_tid == my_tid)
+            .map(|w| w.wnd_proc)
+            .unwrap_or(0);
+        let np = st
+            .windows
+            .get(&new_id)
+            .filter(|w| w.owner_tid == my_tid)
+            .map(|w| w.wnd_proc)
+            .unwrap_or(0);
+        (prev, pp, np)
+    });
+    if prev_id != new_id {
+        if prev_id != 0 && prev_proc != 0 {
+            call_wnd_proc(prev_proc, prev_id as *mut c_void, WM_KILLFOCUS, new_id, 0);
+        }
+        if new_id != 0 && new_proc != 0 {
+            call_wnd_proc(new_proc, new_id as *mut c_void, WM_SETFOCUS, prev_id, 0);
+        }
+    }
+    prev_id as *mut c_void
 }
 
 extern "win64" fn u32_set_foreground_window(hwnd: *mut c_void) -> i32 {
@@ -2740,7 +3970,8 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "InvalidateRect" => u32_invalidate_rect as *const () as usize,
         "ValidateRect" => u32_validate_rect as *const () as usize,
         "GetUpdateRect" => u32_get_update_rect as *const () as usize,
-        "GetClientRect" | "GetWindowRect" => u32_get_client_rect as *const () as usize,
+        "GetClientRect" => u32_get_client_rect as *const () as usize,
+        "GetWindowRect" => u32_get_window_rect as *const () as usize,
         "BeginPaint" => u32_begin_paint as *const () as usize,
         "EndPaint" => u32_end_paint as *const () as usize,
         "FillRect" => u32_fill_rect as *const () as usize,
@@ -2772,12 +4003,33 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "EnumDisplaySettingsA" => u32_enum_display_settings_a as *const () as usize,
         "EnumDisplaySettingsExW" => u32_enum_display_settings_ex_w as *const () as usize,
         "EnumDisplaySettingsExA" => u32_enum_display_settings_ex_a as *const () as usize,
-        "GetForegroundWindow" | "GetShellWindow" => u32_get_foreground_window as *const () as usize,
+        "GetForegroundWindow" | "GetShellWindow" | "GetActiveWindow" => {
+            u32_get_foreground_window as *const () as usize
+        }
         "GetFocus" => u32_get_focus as *const () as usize,
         "SetFocus" => u32_set_focus as *const () as usize,
         "SetForegroundWindow" | "SetActiveWindow" => {
             u32_set_foreground_window as *const () as usize
         }
+        "GetCapture" => u32_get_capture as *const () as usize,
+        "SetCapture" => u32_set_capture as *const () as usize,
+        "ReleaseCapture" => u32_release_capture as *const () as usize,
+        "ClientToScreen" => u32_client_to_screen as *const () as usize,
+        "ScreenToClient" => u32_screen_to_client as *const () as usize,
+        "MapWindowPoints" => u32_map_window_points as *const () as usize,
+        "WindowFromPoint" => u32_window_from_point as *const () as usize,
+        "ChildWindowFromPoint" | "ChildWindowFromPointEx" => {
+            u32_child_window_from_point as *const () as usize
+        }
+        "GetKeyState" | "GetAsyncKeyState" => u32_get_key_state as *const () as usize,
+        "GetKeyboardState" => u32_get_keyboard_state as *const () as usize,
+        "GetMessagePos" => u32_get_message_pos as *const () as usize,
+        "GetMessageTime" => u32_get_message_time as *const () as usize,
+        "GetClassNameW" => u32_get_class_name_w as *const () as usize,
+        "GetClassNameA" => u32_get_class_name_a as *const () as usize,
+        "MapVirtualKeyA" | "MapVirtualKeyW" => u32_map_virtual_key_w as *const () as usize,
+        "MapVirtualKeyExA" | "MapVirtualKeyExW" => u32_map_virtual_key_ex_w as *const () as usize,
+        "ToUnicode" | "ToUnicodeEx" => u32_to_unicode as *const () as usize,
         "GetKeyboardLayout" => u32_get_keyboard_layout as *const () as usize,
         "SendMessageW" | "SendMessageA" => u32_send_message_w as *const () as usize,
         "GetDC" => u32_get_dc as *const () as usize,
@@ -2849,8 +4101,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "IsProcessDPIAware"
         | "EnableWindow"
         | "RedrawWindow"
-        | "ClientToScreen"
-        | "ScreenToClient"
         | "AdjustWindowRectEx"
         | "DestroyIcon"
         | "DestroyCursor"
@@ -2864,8 +4114,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "SetDlgItemTextA"
         | "SetCursorPos"
         | "SetCursor"
-        | "SetCapture"
-        | "ReleaseCapture"
         | "ClipCursor"
         | "GetClipCursor"
         | "TrackMouseEvent"
@@ -2891,15 +4139,13 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "AdjustWindowRectExForDpi"
         | "IsValidDpiAwarenessContext"
         | "MapDialogRect"
-        | "GetKeyboardState"
         | "GetCursorInfo"
         | "User32InitializeImmEntryTable"
         | "RegisterClipboardFormatW" => u32_ret_one as *const () as usize,
         "SetParent" => u32_set_parent as *const () as usize,
         "GetParent" => u32_get_parent as *const () as usize,
         "GetAncestor" => u32_get_ancestor as *const () as usize,
-        "MapWindowPoints"
-        | "GetWindowTextLengthA"
+        "GetWindowTextLengthA"
         | "GetWindowTextLengthW"
         | "GetDlgItem"
         | "GetDlgItemInt"
@@ -2919,20 +4165,10 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "FindWindowExW"
         | "FindWindowA"
         | "FindWindowW"
-        | "WindowFromPoint"
         | "GetClassWord"
         | "GetCursor"
-        | "GetKeyState"
-        | "GetAsyncKeyState"
-        | "MapVirtualKeyA"
-        | "MapVirtualKeyW"
-        | "MapVirtualKeyExA"
-        | "ToUnicode"
         | "VkKeyScanExA"
         | "GetClassLongPtrA"
-        | "GetClassNameA"
-        | "GetMessagePos"
-        | "GetMessageTime"
         | "GetMessageExtraInfo"
         | "GetQueueStatus"
         | "ChangeDisplaySettingsExA"

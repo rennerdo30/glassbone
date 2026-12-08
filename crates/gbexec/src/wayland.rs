@@ -23,6 +23,7 @@ const SYS_MEMFD_CREATE: i64 = 319;
 const MFD_CLOEXEC: u32 = 1;
 const POLLIN: i16 = 0x0001;
 
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
 #[repr(C)]
@@ -78,13 +79,37 @@ unsafe extern "C" {
 pub enum WindowEvent {
     Configured,
     CloseRequested,
-    KeyDown(u32),
-    PointerButton { x: i32, y: i32, pressed: bool },
+    FocusChanged(bool),
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    Modifiers {
+        depressed: u32,
+        locked: u32,
+    },
+    PointerMotion {
+        x: i32,
+        y: i32,
+    },
+    PointerButton {
+        x: i32,
+        y: i32,
+        button: u32,
+        pressed: bool,
+        serial: u32,
+    },
+    PointerWheel {
+        x: i32,
+        y: i32,
+        delta_y: i32,
+    },
 }
 
 pub struct WaylandWindow {
     sock_fd: i32,
     shm_fd: i32,
+    icon_shm_fd: i32,
     pub width: u32,
     pub height: u32,
     pixels: *mut u32,
@@ -93,21 +118,28 @@ pub struct WaylandWindow {
 
     // Wayland object IDs
     next_id: u32,
+    sync_cb_id: u32,
+    sync_done: bool,
     compositor_id: u32,
     shm_id: u32,
     xdg_wm_base_id: u32,
     seat_id: u32,
+    icon_manager_id: u32,
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
     pool_id: u32,
     buffer_id: u32,
+    icon_pool_id: u32,
+    icon_buffer_id: u32,
+    icon_obj_id: u32,
     keyboard_id: u32,
     pointer_id: u32,
 
     configured: bool,
     pointer_x: i32,
     pointer_y: i32,
+    last_button_serial: u32,
     rx_buf: Vec<u8>,
     pub events: VecDeque<WindowEvent>,
 }
@@ -126,8 +158,8 @@ impl WaylandWindow {
     }
 
     pub fn create_headless(width: u32, height: u32) -> Self {
-        let w = width.clamp(160, 3840);
-        let h = height.clamp(120, 2160);
+        let w = width.clamp(1, 3840);
+        let h = height.clamp(1, 2160);
 
         // Headless fallback: allocate an anonymous ARGB8888 surface so GDI still renders
         let pixel_bytes = (w as usize) * (h as usize) * 4;
@@ -150,26 +182,34 @@ impl WaylandWindow {
         Self {
             sock_fd: -1,
             shm_fd: -1,
+            icon_shm_fd: -1,
             width: w,
             height: h,
             pixels,
             pixel_bytes,
             headless: true,
             next_id: 2,
+            sync_cb_id: 0,
+            sync_done: true,
             compositor_id: 0,
             shm_id: 0,
             xdg_wm_base_id: 0,
             seat_id: 0,
+            icon_manager_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
             pool_id: 0,
             buffer_id: 0,
+            icon_pool_id: 0,
+            icon_buffer_id: 0,
+            icon_obj_id: 0,
             keyboard_id: 0,
             pointer_id: 0,
             configured: true,
             pointer_x: 0,
             pointer_y: 0,
+            last_button_serial: 0,
             rx_buf: Vec::new(),
             events: VecDeque::new(),
         }
@@ -231,26 +271,34 @@ impl WaylandWindow {
         let mut win = Self {
             sock_fd: fd,
             shm_fd: -1,
+            icon_shm_fd: -1,
             width,
             height,
             pixels: ptr::null_mut(),
             pixel_bytes: 0,
             headless: false,
             next_id: 2,
+            sync_cb_id: 0,
+            sync_done: false,
             compositor_id: 0,
             shm_id: 0,
             xdg_wm_base_id: 0,
             seat_id: 0,
+            icon_manager_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
             pool_id: 0,
             buffer_id: 0,
+            icon_pool_id: 0,
+            icon_buffer_id: 0,
+            icon_obj_id: 0,
             keyboard_id: 0,
             pointer_id: 0,
             configured: false,
             pointer_x: 0,
             pointer_y: 0,
+            last_button_serial: 0,
             rx_buf: Vec::with_capacity(4096),
             events: VecDeque::new(),
         };
@@ -258,13 +306,14 @@ impl WaylandWindow {
         // 1. wl_display(1).get_registry(new_id) + wl_display(1).sync(cb_id)
         let registry_id = win.alloc_id();
         let sync_cb_id = win.alloc_id();
+        win.sync_cb_id = sync_cb_id;
         win.send_msg(1, 1, &[registry_id], None);
         win.send_msg(1, 0, &[sync_cb_id], None);
 
-        // Drain initial registry globals until sync callback finishes
+        // Drain ALL initial registry globals until sync callback finishes
         for _ in 0..40 {
-            win.poll_and_dispatch(50);
-            if win.compositor_id != 0 && win.shm_id != 0 && win.xdg_wm_base_id != 0 {
+            win.poll_and_dispatch(25);
+            if win.sync_done {
                 break;
             }
         }
@@ -290,7 +339,25 @@ impl WaylandWindow {
 
         // set_title (opcode 2 on xdg_toplevel) & set_app_id (opcode 3)
         win.send_str_msg(win.xdg_toplevel_id, 2, title);
-        win.send_str_msg(win.xdg_toplevel_id, 3, "glassbone");
+        let exe_path = crate::runtime::MAIN_EXE_PATH
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let app_id = std::path::Path::new(&exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("glassbone");
+        win.send_str_msg(win.xdg_toplevel_id, 3, app_id);
+
+        // Attach native PE .rsrc icon via xdg_toplevel_icon_manager_v1 if advertised
+        if win.icon_manager_id != 0
+            && !exe_path.is_empty()
+            && let Some((iw, ih, ipx)) = extract_pe_icon_argb(&exe_path)
+        {
+            win.set_icon_argb(iw, ih, &ipx);
+        }
 
         // Initial empty commit triggers compositor xdg_surface.configure
         win.send_msg(win.surface_id, 6, &[], None); // wl_surface.commit
@@ -366,9 +433,110 @@ impl WaylandWindow {
         }
     }
 
+    pub fn start_interactive_move(&self, serial: u32) {
+        if self.headless || self.sock_fd < 0 || self.xdg_toplevel_id == 0 || self.seat_id == 0 {
+            return;
+        }
+        let s = if serial != 0 {
+            serial
+        } else {
+            self.last_button_serial
+        };
+        if s != 0 {
+            // xdg_toplevel.move(seat, serial) -> opcode 5
+            self.send_msg(self.xdg_toplevel_id, 5, &[self.seat_id, s], None);
+        }
+    }
+
+    pub fn set_icon_argb(&mut self, w: u32, h: u32, pixels: &[u32]) {
+        if self.headless
+            || self.sock_fd < 0
+            || self.icon_manager_id == 0
+            || self.xdg_toplevel_id == 0
+            || self.shm_id == 0
+            || w == 0
+            || h == 0
+            || pixels.len() < (w as usize) * (h as usize)
+        {
+            return;
+        }
+        let byte_size = (w as usize) * (h as usize) * 4;
+        let name = b"glassbone-icon\0";
+        let fd =
+            unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr() as u64, MFD_CLOEXEC as u64) } as i32;
+        if fd < 0 {
+            return;
+        }
+        if unsafe { ftruncate(fd, byte_size as i64) } != 0 {
+            unsafe { close(fd) };
+            return;
+        }
+        let ptr = unsafe {
+            mmap(
+                ptr::null_mut(),
+                byte_size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            unsafe { close(fd) };
+            return;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(pixels.as_ptr() as *const u8, ptr as *mut u8, byte_size);
+            munmap(ptr, byte_size);
+        }
+        if self.icon_obj_id != 0 {
+            self.send_msg(self.icon_obj_id, 0, &[], None);
+            self.icon_obj_id = 0;
+        }
+        if self.icon_buffer_id != 0 {
+            self.send_msg(self.icon_buffer_id, 0, &[], None);
+            self.icon_buffer_id = 0;
+        }
+        if self.icon_pool_id != 0 {
+            self.send_msg(self.icon_pool_id, 1, &[], None);
+            self.icon_pool_id = 0;
+        }
+        if self.icon_shm_fd >= 0 {
+            unsafe { close(self.icon_shm_fd) };
+        }
+        self.icon_shm_fd = fd;
+        self.icon_pool_id = self.alloc_id();
+        self.send_msg(
+            self.shm_id,
+            0,
+            &[self.icon_pool_id, byte_size as u32],
+            Some(fd),
+        );
+        self.icon_buffer_id = self.alloc_id();
+        self.send_msg(
+            self.icon_pool_id,
+            0,
+            &[self.icon_buffer_id, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888],
+            None,
+        );
+        // xdg_toplevel_icon_manager_v1.create_icon (opcode 1)
+        self.icon_obj_id = self.alloc_id();
+        self.send_msg(self.icon_manager_id, 1, &[self.icon_obj_id], None);
+        // xdg_toplevel_icon_v1.add_buffer(buffer, scale=1) (opcode 2)
+        self.send_msg(self.icon_obj_id, 2, &[self.icon_buffer_id, 1], None);
+        // xdg_toplevel_icon_manager_v1.set_icon(toplevel, icon) (opcode 2)
+        self.send_msg(
+            self.icon_manager_id,
+            2,
+            &[self.xdg_toplevel_id, self.icon_obj_id],
+            None,
+        );
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
-        let w = width.clamp(160, 3840);
-        let h = height.clamp(120, 2160);
+        let (min_w, min_h) = if self.headless { (1, 1) } else { (160, 120) };
+        let w = width.clamp(min_w, 3840);
+        let h = height.clamp(min_h, 2160);
         if w == self.width && h == self.height {
             return;
         }
@@ -498,6 +666,12 @@ impl WaylandWindow {
     }
 
     fn handle_event(&mut self, obj_id: u32, opcode: u16, payload: &[u8]) {
+        // wl_callback.done (opcode 0) for initial registry sync
+        if obj_id == self.sync_cb_id && self.sync_cb_id != 0 && opcode == 0 {
+            self.sync_done = true;
+            return;
+        }
+
         // wl_registry.global (obj_id == 2, opcode == 0): name:u32, interface:str, version:u32
         if obj_id == 2 && opcode == 0 && payload.len() >= 12 {
             let global_name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
@@ -531,6 +705,11 @@ impl WaylandWindow {
                         let id = self.alloc_id();
                         self.seat_id = id;
                         self.bind_global(2, global_name, iface, ver.min(5), id);
+                    }
+                    "xdg_toplevel_icon_manager_v1" if self.icon_manager_id == 0 => {
+                        let id = self.alloc_id();
+                        self.icon_manager_id = id;
+                        self.bind_global(2, global_name, iface, 1, id);
                     }
                     _ => {}
                 }
@@ -576,31 +755,91 @@ impl WaylandWindow {
             return;
         }
 
+        // wl_keyboard.enter (opcode 1)
+        if obj_id == self.keyboard_id && self.keyboard_id != 0 && opcode == 1 {
+            self.events.push_back(WindowEvent::FocusChanged(true));
+            return;
+        }
+
+        // wl_keyboard.leave (opcode 2)
+        if obj_id == self.keyboard_id && self.keyboard_id != 0 && opcode == 2 {
+            self.events.push_back(WindowEvent::FocusChanged(false));
+            return;
+        }
+
         // wl_keyboard.key (opcode 3): serial, time, key, state
-        if obj_id == self.keyboard_id && opcode == 3 && payload.len() >= 16 {
+        if obj_id == self.keyboard_id && self.keyboard_id != 0 && opcode == 3 && payload.len() >= 16
+        {
             let key = u32::from_ne_bytes(payload[8..12].try_into().unwrap());
             let state = u32::from_ne_bytes(payload[12..16].try_into().unwrap());
-            if state == 1 {
-                self.events.push_back(WindowEvent::KeyDown(key));
-            }
+            self.events.push_back(WindowEvent::Key {
+                code: key,
+                pressed: state != 0,
+            });
+            return;
+        }
+
+        // wl_keyboard.modifiers (opcode 4): serial, mods_depressed, mods_latched, mods_locked, group
+        if obj_id == self.keyboard_id && self.keyboard_id != 0 && opcode == 4 && payload.len() >= 20
+        {
+            let depressed = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            let locked = u32::from_ne_bytes(payload[12..16].try_into().unwrap());
+            self.events
+                .push_back(WindowEvent::Modifiers { depressed, locked });
+            return;
+        }
+
+        // wl_pointer.enter (opcode 0): serial, surface, surface_x(fixed), surface_y(fixed)
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 0 && payload.len() >= 16 {
+            self.pointer_x = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
+            self.pointer_y = i32::from_ne_bytes(payload[12..16].try_into().unwrap()) >> 8;
+            self.events.push_back(WindowEvent::PointerMotion {
+                x: self.pointer_x,
+                y: self.pointer_y,
+            });
             return;
         }
 
         // wl_pointer.motion (opcode 2): time, surface_x(fixed), surface_y(fixed)
-        if obj_id == self.pointer_id && opcode == 2 && payload.len() >= 12 {
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 2 && payload.len() >= 12 {
             self.pointer_x = i32::from_ne_bytes(payload[4..8].try_into().unwrap()) >> 8;
             self.pointer_y = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
+            self.events.push_back(WindowEvent::PointerMotion {
+                x: self.pointer_x,
+                y: self.pointer_y,
+            });
             return;
         }
 
         // wl_pointer.button (opcode 3): serial, time, button, state
-        if obj_id == self.pointer_id && opcode == 3 && payload.len() >= 16 {
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 3 && payload.len() >= 16 {
+            let serial = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let button = u32::from_ne_bytes(payload[8..12].try_into().unwrap());
             let state = u32::from_ne_bytes(payload[12..16].try_into().unwrap());
+            if state == 1 {
+                self.last_button_serial = serial;
+            }
             self.events.push_back(WindowEvent::PointerButton {
                 x: self.pointer_x,
                 y: self.pointer_y,
+                button,
                 pressed: state == 1,
+                serial,
             });
+            return;
+        }
+
+        // wl_pointer.axis (opcode 4): time, axis, value(fixed)
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 4 && payload.len() >= 12 {
+            let axis = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            let val = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
+            if axis == 0 && val != 0 {
+                self.events.push_back(WindowEvent::PointerWheel {
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                    delta_y: -val,
+                });
+            }
         }
     }
 
@@ -697,6 +936,9 @@ impl Drop for WaylandWindow {
         if !self.pixels.is_null() {
             unsafe { munmap(self.pixels as *mut c_void, self.pixel_bytes) };
         }
+        if self.icon_shm_fd >= 0 {
+            unsafe { close(self.icon_shm_fd) };
+        }
         if self.shm_fd >= 0 {
             unsafe { close(self.shm_fd) };
         }
@@ -704,4 +946,259 @@ impl Drop for WaylandWindow {
             unsafe { close(self.sock_fd) };
         }
     }
+}
+
+/// Generic pure-Rust PE `.rsrc` icon extractor (`RT_GROUP_ICON` / `RT_ICON`).
+/// Returns `(width, height, premultiplied_argb8888_pixels)` for the best 32bpp/24bpp
+/// icon in the executable's primary icon group.
+pub fn extract_pe_icon_argb(exe_path: &str) -> Option<(u32, u32, Vec<u32>)> {
+    let data = fs::read(exe_path).ok()?;
+    if data.len() < 0x40 || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(data[0x3c..0x40].try_into().ok()?) as usize;
+    if pe + 24 > data.len() || &data[pe..pe + 4] != b"PE\0\0" {
+        return None;
+    }
+    let nsec = u16::from_le_bytes(data[pe + 6..pe + 8].try_into().ok()?) as usize;
+    let optsz = u16::from_le_bytes(data[pe + 20..pe + 22].try_into().ok()?) as usize;
+    let opt = pe + 24;
+    if opt + optsz > data.len() || optsz < 112 {
+        return None;
+    }
+    let magic = u16::from_le_bytes(data[opt..opt + 2].try_into().ok()?);
+    let dd_off = if magic == 0x20b { opt + 112 } else { opt + 96 };
+    if dd_off + 24 > data.len() {
+        return None;
+    }
+    // DataDirectory[2] = Resource Table
+    let rsrc_rva = u32::from_le_bytes(data[dd_off + 16..dd_off + 20].try_into().ok()?) as usize;
+    let rsrc_sz = u32::from_le_bytes(data[dd_off + 20..dd_off + 24].try_into().ok()?) as usize;
+    if rsrc_rva == 0 || rsrc_sz == 0 {
+        return None;
+    }
+    let sec_tbl = opt + optsz;
+    let mut secs: Vec<(usize, usize, usize)> = Vec::with_capacity(nsec);
+    for i in 0..nsec {
+        let o = sec_tbl + i * 40;
+        if o + 40 > data.len() {
+            break;
+        }
+        let vsz = u32::from_le_bytes(data[o + 8..o + 12].try_into().ok()?) as usize;
+        let va = u32::from_le_bytes(data[o + 12..o + 16].try_into().ok()?) as usize;
+        let rsz = u32::from_le_bytes(data[o + 16..o + 20].try_into().ok()?) as usize;
+        let roff = u32::from_le_bytes(data[o + 20..o + 24].try_into().ok()?) as usize;
+        secs.push((va, vsz.max(rsz), roff));
+    }
+    let rva_to_off = |rva: usize| -> Option<usize> {
+        for &(va, sz, roff) in &secs {
+            if rva >= va && rva < va + sz {
+                let off = roff + (rva - va);
+                if off < data.len() {
+                    return Some(off);
+                }
+            }
+        }
+        None
+    };
+    let rsrc_base = rva_to_off(rsrc_rva)?;
+
+    // Helper to list (id_or_name_off, is_dir, sub_off) in an IMAGE_RESOURCE_DIRECTORY
+    let dir_entries = |dir_off: usize| -> Vec<(u32, bool, usize)> {
+        if dir_off + 16 > data.len() {
+            return Vec::new();
+        }
+        let nn = u16::from_le_bytes(data[dir_off + 12..dir_off + 14].try_into().unwrap()) as usize;
+        let ni = u16::from_le_bytes(data[dir_off + 14..dir_off + 16].try_into().unwrap()) as usize;
+        let mut out = Vec::with_capacity(nn + ni);
+        for i in 0..(nn + ni) {
+            let e = dir_off + 16 + i * 8;
+            if e + 8 > data.len() {
+                break;
+            }
+            let id = u32::from_le_bytes(data[e..e + 4].try_into().unwrap());
+            let raw = u32::from_le_bytes(data[e + 4..e + 8].try_into().unwrap());
+            out.push((id, (raw & 0x8000_0000) != 0, (raw & 0x7FFF_FFFF) as usize));
+        }
+        out
+    };
+    let read_data_entry = |entry_off: usize| -> Option<&[u8]> {
+        let eo = rsrc_base + entry_off;
+        if eo + 8 > data.len() {
+            return None;
+        }
+        let drva = u32::from_le_bytes(data[eo..eo + 4].try_into().ok()?) as usize;
+        let dsz = u32::from_le_bytes(data[eo + 4..eo + 8].try_into().ok()?) as usize;
+        let doff = rva_to_off(drva)?;
+        if doff + dsz <= data.len() {
+            Some(&data[doff..doff + dsz])
+        } else {
+            None
+        }
+    };
+
+    // Collect RT_ICON (type 3) by resource ID and first RT_GROUP_ICON (type 14)
+    let mut rt_icons: std::collections::HashMap<u16, &[u8]> = std::collections::HashMap::new();
+    let mut group_icon_ids: Vec<u16> = Vec::new();
+    for (res_type, is_dir, sub) in dir_entries(rsrc_base) {
+        if !is_dir {
+            continue;
+        }
+        if res_type == 3 {
+            for (icon_id, is_dir2, sub2) in dir_entries(rsrc_base + sub) {
+                if !is_dir2 {
+                    continue;
+                }
+                if let Some(&(_, false, data_sub)) = dir_entries(rsrc_base + sub2).first()
+                    && let Some(bytes) = read_data_entry(data_sub)
+                {
+                    rt_icons.insert(icon_id as u16, bytes);
+                }
+            }
+        } else if res_type == 14 && group_icon_ids.is_empty() {
+            for (_, is_dir2, sub2) in dir_entries(rsrc_base + sub) {
+                if !is_dir2 {
+                    continue;
+                }
+                if let Some(&(_, false, data_sub)) = dir_entries(rsrc_base + sub2).first()
+                    && let Some(bytes) = read_data_entry(data_sub)
+                    && bytes.len() >= 6
+                {
+                    let count = u16::from_le_bytes(bytes[4..6].try_into().unwrap()) as usize;
+                    for i in 0..count {
+                        let eo = 6 + i * 14;
+                        if eo + 14 <= bytes.len() {
+                            let nid =
+                                u16::from_le_bytes(bytes[eo + 12..eo + 14].try_into().unwrap());
+                            group_icon_ids.push(nid);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let candidates: Vec<&[u8]> = if !group_icon_ids.is_empty() {
+        group_icon_ids
+            .iter()
+            .filter_map(|id| rt_icons.get(id).copied())
+            .collect()
+    } else {
+        rt_icons.values().copied().collect()
+    };
+
+    // Pick best uncompressed DIB icon (prefer 64x64 / 48x48 / 32x32 at 32bpp, then 24bpp)
+    let mut best: Option<(i32, u32, u32, Vec<u32>)> = None;
+    for raw in candidates {
+        if raw.len() < 40 || raw.starts_with(b"\x89PNG") {
+            continue;
+        }
+        let bi_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        if bi_size < 40 || bi_size > raw.len() {
+            continue;
+        }
+        let bw = i32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let bh_raw = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let bpp = u16::from_le_bytes(raw[14..16].try_into().unwrap());
+        let comp = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        if comp != 0 || bw <= 0 || bh_raw <= 0 || (bpp != 32 && bpp != 24) {
+            continue;
+        }
+        let w = bw as u32;
+        let h = (bh_raw / 2) as u32;
+        if w == 0 || h == 0 || w > 256 || h > 256 {
+            continue;
+        }
+        // Score: prefer 32bpp and sizes near 64/48/32px (crisp on KDE Plasma taskbar)
+        let size_score = match w {
+            64 => 100,
+            48 => 95,
+            32 => 90,
+            128 => 85,
+            256 => 80,
+            40 => 75,
+            24 => 60,
+            _ => 40,
+        };
+        let score = size_score + if bpp == 32 { 50 } else { 0 };
+        if let Some((best_score, _, _, _)) = &best
+            && score <= *best_score
+        {
+            continue;
+        }
+
+        let xor_off = bi_size;
+        let row_bytes = ((w as usize * bpp as usize).div_ceil(32)) * 4;
+        let xor_size = row_bytes * (h as usize);
+        if xor_off + xor_size > raw.len() {
+            continue;
+        }
+        let and_off = xor_off + xor_size;
+        let and_stride = ((w as usize).div_ceil(32)) * 4;
+        let has_and = and_off + and_stride * (h as usize) <= raw.len();
+
+        let mut pixels = vec![0u32; (w as usize) * (h as usize)];
+        let mut any_alpha = false;
+        for y in 0..h as usize {
+            let src_y = (h as usize) - 1 - y;
+            let row = &raw[xor_off + src_y * row_bytes..xor_off + (src_y + 1) * row_bytes];
+            for x in 0..w as usize {
+                let (b, g, r, mut a) = if bpp == 32 {
+                    (
+                        row[x * 4] as u32,
+                        row[x * 4 + 1] as u32,
+                        row[x * 4 + 2] as u32,
+                        row[x * 4 + 3] as u32,
+                    )
+                } else {
+                    (
+                        row[x * 3] as u32,
+                        row[x * 3 + 1] as u32,
+                        row[x * 3 + 2] as u32,
+                        255u32,
+                    )
+                };
+                if bpp == 32 && a > 0 {
+                    any_alpha = true;
+                }
+                if bpp == 24 && has_and {
+                    let mask_byte = raw[and_off + src_y * and_stride + (x / 8)];
+                    if (mask_byte & (0x80 >> (x % 8))) != 0 {
+                        a = 0;
+                    }
+                }
+                // Premultiply RGB by alpha per Wayland WL_SHM_FORMAT_ARGB8888 spec
+                let pr = (r * a + 127) / 255;
+                let pg = (g * a + 127) / 255;
+                let pb = (b * a + 127) / 255;
+                pixels[y * (w as usize) + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+        // Fallback for 32bpp DIBs with all-zero alpha channel: apply AND mask
+        if bpp == 32 && !any_alpha && has_and {
+            for y in 0..h as usize {
+                let src_y = (h as usize) - 1 - y;
+                let row = &raw[xor_off + src_y * row_bytes..xor_off + (src_y + 1) * row_bytes];
+                for x in 0..w as usize {
+                    let mask_byte = raw[and_off + src_y * and_stride + (x / 8)];
+                    let a = if (mask_byte & (0x80 >> (x % 8))) != 0 {
+                        0u32
+                    } else {
+                        255u32
+                    };
+                    let b = row[x * 4] as u32;
+                    let g = row[x * 4 + 1] as u32;
+                    let r = row[x * 4 + 2] as u32;
+                    let pr = (r * a + 127) / 255;
+                    let pg = (g * a + 127) / 255;
+                    let pb = (b * a + 127) / 255;
+                    pixels[y * (w as usize) + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+            }
+        }
+        best = Some((score, w, h, pixels));
+    }
+
+    best.map(|(_, w, h, px)| (w, h, px))
 }

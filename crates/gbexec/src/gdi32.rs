@@ -3,7 +3,7 @@
 
 use crate::fonts;
 use crate::runtime::{SudGuard, read_wide_cstr};
-use crate::user32::{GdiDcState, present_hwnd_now, with_window_dc};
+use crate::user32::{GdiDcState, present_hwnd_now, with_window_dc, with_window_dc_offset};
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -795,76 +795,83 @@ pub fn blit_bgra_to_hwnd(
     let src_slice =
         unsafe { core::slice::from_raw_parts(src_bits, (sw as usize).saturating_mul(sh as usize)) };
     let mut painted = false;
-    let blit_into =
-        |dst_pixels: &mut [u32], dst_w: u32, dst_h: u32, dst_top_down: bool, painted: &mut bool| {
-            let dw_u = dw as usize;
-            let dh_u = dh as usize;
-            for row in 0..dh_u {
-                let ty = dy + row as i32;
-                if ty < 0 || ty >= dst_h as i32 {
-                    continue;
-                }
-                let sy_rel = if dh == src_h {
-                    row as i32
-                } else {
-                    ((row as i64) * (src_h as i64) / (dh as i64)) as i32
-                };
-                let srow = sy + sy_rel;
-                if srow < 0 || srow >= sh as i32 {
-                    continue;
-                }
-                let mem_row = if top_down {
-                    srow as usize
-                } else {
-                    (sh as usize - 1).saturating_sub(srow as usize)
-                };
-                let dst_mem_row = if dst_top_down {
-                    ty as usize
-                } else {
-                    (dst_h as usize - 1).saturating_sub(ty as usize)
-                };
-                let d_row_off = dst_mem_row * (dst_w as usize);
-                let s_row_off = mem_row * (sw as usize);
-                if dw == src_w && dx >= 0 && sx >= 0 {
-                    let avail_d = (dst_w as usize).saturating_sub(dx as usize);
-                    let avail_s = (sw as usize).saturating_sub(sx as usize);
-                    let n = dw_u.min(avail_d).min(avail_s);
-                    let s0 = s_row_off + sx as usize;
-                    let d0 = d_row_off + dx as usize;
-                    if s0 + n <= src_slice.len() && d0 + n <= dst_pixels.len() {
-                        for i in 0..n {
-                            dst_pixels[d0 + i] = src_slice[s0 + i] | 0xFF00_0000;
-                        }
-                        *painted = true;
+    let blit_into = |dst_pixels: &mut [u32],
+                     dst_w: u32,
+                     dst_h: u32,
+                     off_x: i32,
+                     off_y: i32,
+                     dst_top_down: bool,
+                     painted: &mut bool| {
+        let dw_u = dw as usize;
+        let dh_u = dh as usize;
+        let eff_dx = dx + off_x;
+        let eff_dy = dy + off_y;
+        for row in 0..dh_u {
+            let ty = eff_dy + row as i32;
+            if ty < 0 || ty >= dst_h as i32 {
+                continue;
+            }
+            let sy_rel = if dh == src_h {
+                row as i32
+            } else {
+                ((row as i64) * (src_h as i64) / (dh as i64)) as i32
+            };
+            let srow = sy + sy_rel;
+            if srow < 0 || srow >= sh as i32 {
+                continue;
+            }
+            let mem_row = if top_down {
+                srow as usize
+            } else {
+                (sh as usize - 1).saturating_sub(srow as usize)
+            };
+            let dst_mem_row = if dst_top_down {
+                ty as usize
+            } else {
+                (dst_h as usize - 1).saturating_sub(ty as usize)
+            };
+            let d_row_off = dst_mem_row * (dst_w as usize);
+            let s_row_off = mem_row * (sw as usize);
+            if dw == src_w && eff_dx >= 0 && sx >= 0 {
+                let avail_d = (dst_w as usize).saturating_sub(eff_dx as usize);
+                let avail_s = (sw as usize).saturating_sub(sx as usize);
+                let n = dw_u.min(avail_d).min(avail_s);
+                let s0 = s_row_off + sx as usize;
+                let d0 = d_row_off + eff_dx as usize;
+                if s0 + n <= src_slice.len() && d0 + n <= dst_pixels.len() {
+                    for i in 0..n {
+                        dst_pixels[d0 + i] = src_slice[s0 + i] | 0xFF00_0000;
                     }
-                } else {
-                    for col in 0..dw_u {
-                        let tx = dx + col as i32;
-                        if tx < 0 || tx >= dst_w as i32 {
-                            continue;
-                        }
-                        let sx_rel = ((col as i64) * (src_w as i64) / (dw as i64)) as i32;
-                        let scol = sx + sx_rel;
-                        if scol < 0 || scol >= sw as i32 {
-                            continue;
-                        }
-                        let si = s_row_off + scol as usize;
-                        let di = d_row_off + tx as usize;
-                        if si < src_slice.len() && di < dst_pixels.len() {
-                            dst_pixels[di] = src_slice[si] | 0xFF00_0000;
-                            *painted = true;
-                        }
+                    *painted = true;
+                }
+            } else {
+                for col in 0..dw_u {
+                    let tx = eff_dx + col as i32;
+                    if tx < 0 || tx >= dst_w as i32 {
+                        continue;
+                    }
+                    let sx_rel = ((col as i64) * (src_w as i64) / (dw as i64)) as i32;
+                    let scol = sx + sx_rel;
+                    if scol < 0 || scol >= sw as i32 {
+                        continue;
+                    }
+                    let si = s_row_off + scol as usize;
+                    let di = d_row_off + tx as usize;
+                    if si < src_slice.len() && di < dst_pixels.len() {
+                        dst_pixels[di] = src_slice[si] | 0xFF00_0000;
+                        *painted = true;
                     }
                 }
             }
-        };
+        }
+    };
     if with_mem_dc(hdc_dst, |_dc, dst_pixels, dst_w, dst_h| {
-        blit_into(dst_pixels, dst_w, dst_h, true, &mut painted);
+        blit_into(dst_pixels, dst_w, dst_h, 0, 0, true, &mut painted);
     }) {
         return;
     }
-    with_window_dc(hdc_dst, |_dc, dst_pixels, dst_w, dst_h| {
-        blit_into(dst_pixels, dst_w, dst_h, true, &mut painted);
+    with_window_dc_offset(hdc_dst, |_dc, dst_pixels, dst_w, dst_h, ox, oy| {
+        blit_into(dst_pixels, dst_w, dst_h, ox, oy, true, &mut painted);
     });
     if painted {
         static BLIT_LOG_COUNT: core::sync::atomic::AtomicU32 =

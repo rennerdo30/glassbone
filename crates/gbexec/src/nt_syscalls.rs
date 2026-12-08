@@ -384,6 +384,7 @@ enum NtObject {
         associated: bool,
     },
     KsecDD,
+    DeviceApi,
     NullDev,
     NamedPipeRoot,
     NamedPipeServer {
@@ -476,6 +477,7 @@ impl NtObject {
                 associated: *associated,
             },
             Self::KsecDD => Self::KsecDD,
+            Self::DeviceApi => Self::DeviceApi,
             Self::NullDev => Self::NullDev,
             Self::NamedPipeRoot => Self::NamedPipeRoot,
             Self::NamedPipeServer {
@@ -573,6 +575,28 @@ impl NtState {
         let lang = "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\language";
         put_sz(&mut reg_values, lang, "Default", "0409");
         put_sz(&mut reg_values, lang, "InstallLanguage", "0409");
+
+        // Derive a stable Windows MachineGuid from Linux /etc/machine-id
+        let mid_hex: String = std::fs::read_to_string("/etc/machine-id")
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(32)
+            .collect();
+        let machine_guid = if mid_hex.len() == 32 {
+            format!(
+                "{}-{}-{}-{}-{}",
+                &mid_hex[0..8],
+                &mid_hex[8..12],
+                &mid_hex[12..16],
+                &mid_hex[16..20],
+                &mid_hex[20..32]
+            )
+        } else {
+            String::from("6a4e9b20-4c1d-4e8a-9f31-7b2c5d8e0a14")
+        };
+        let crypto = "\\registry\\machine\\software\\microsoft\\cryptography";
+        put_sz(&mut reg_values, crypto, "MachineGuid", &machine_guid);
 
         Self {
             handles: HashMap::new(),
@@ -1080,12 +1104,19 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         return STATUS_SUCCESS;
     }
 
-    if raw_name.eq_ignore_ascii_case("\\Device\\Null")
-        || raw_name.eq_ignore_ascii_case("NUL")
-        || raw_name
-            .to_ascii_lowercase()
-            .starts_with("\\device\\deviceapi")
+    if raw_name
+        .to_ascii_lowercase()
+        .starts_with("\\device\\deviceapi")
     {
+        let h = alloc_handle(NtObject::DeviceApi);
+        if !out_handle.is_null() {
+            unsafe { *out_handle = h };
+        }
+        write_iosb(iosb, STATUS_SUCCESS, 1);
+        return STATUS_SUCCESS;
+    }
+
+    if raw_name.eq_ignore_ascii_case("\\Device\\Null") || raw_name.eq_ignore_ascii_case("NUL") {
         let h = alloc_handle(NtObject::NullDev);
         if !out_handle.is_null() {
             unsafe { *out_handle = h };
@@ -5745,6 +5776,37 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 }
                 write_iosb(iosb, STATUS_SUCCESS, 0);
                 return STATUS_SUCCESS;
+            }
+            let is_devapi = with_nt(|st| matches!(st.handles.get(&h), Some(NtObject::DeviceApi)));
+            if is_devapi {
+                // \Device\DeviceApi\CMApi (cfgmgr32.dll / setupapi.dll):
+                // Reply buffer header: +0x00 cbSize (u32), +0x04 NTSTATUS.
+                // Returning STATUS_NO_MORE_ENTRIES / STATUS_NOT_FOUND cleanly ends
+                // CM_Enumerate_Classes instead of looping 2^32 times on ERROR_NOT_SUPPORTED.
+                if !out_buf.is_null() && out_len >= 8 {
+                    unsafe {
+                        ptr::write_bytes(out_buf, 0, out_len);
+                        ptr::copy_nonoverlapping(
+                            (out_len as u32).to_le_bytes().as_ptr(),
+                            out_buf,
+                            4,
+                        );
+                        let reply_status: u32 = if ioctl_code == 0x0047_080B {
+                            0x8000_001A // STATUS_NO_MORE_ENTRIES -> CR_NO_SUCH_VALUE
+                        } else {
+                            0xC000_0225 // STATUS_NOT_FOUND -> CR_NO_SUCH_VALUE
+                        };
+                        ptr::copy_nonoverlapping(
+                            reply_status.to_le_bytes().as_ptr(),
+                            out_buf.add(4),
+                            4,
+                        );
+                    }
+                    write_iosb(iosb, STATUS_SUCCESS, out_len);
+                    return STATUS_SUCCESS;
+                }
+                write_iosb(iosb, STATUS_NO_MORE_ENTRIES, 0);
+                return STATUS_NO_MORE_ENTRIES;
             }
             let is_ksec = with_nt(|st| matches!(st.handles.get(&h), Some(NtObject::KsecDD)));
             if is_ksec {
