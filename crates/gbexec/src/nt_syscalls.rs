@@ -592,11 +592,6 @@ impl NtState {
         put_dw(&mut reg_values, cv, "CurrentMajorVersionNumber", 10);
         put_dw(&mut reg_values, cv, "CurrentMinorVersionNumber", 0);
 
-        let setup = "\\registry\\machine\\system\\setup";
-        put_dw(&mut reg_values, setup, "SystemSetupInProgress", 0);
-        put_dw(&mut reg_values, setup, "OOBEInProgress", 0);
-        put_dw(&mut reg_values, setup, "SetupPhase", 0);
-
         let cp = "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\codepage";
         put_sz(&mut reg_values, cp, "ACP", "1252");
         put_sz(&mut reg_values, cp, "OEMCP", "437");
@@ -8754,9 +8749,28 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         ptr::write_bytes(recv_msg.add(40), 0, 32);
                     }
                 } else {
-                    // Clear CSR_API_MSG ReturnValue at +0x38
+                    let api_num = unsafe { *(recv_msg.add(0x30) as *const u32) };
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-nt] NtAlpcSendWaitReceivePort CSR api_num=0x{api_num:08x}"
+                        );
+                    }
+                    // BaseSrvSxsCreateActivationContext (server 1, api 0x10..0x20):
+                    // Returning STATUS_SUCCESS with an empty ActivationContextData pointer makes
+                    // ntdll!RtlCreateActivationContext abort LoadLibrary (e.g. libpyrowave-shared-1.dll).
+                    // Returning STATUS_SXS_SECTION_NOT_FOUND lets LdrpLoadDll continue cleanly.
+                    let ret_st: u32 = if api_num == 0x0001_001e {
+                        0xC000_0089 // STATUS_RESOURCE_DATA_NOT_FOUND
+                    } else {
+                        0
+                    };
                     unsafe {
-                        ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), recv_msg.add(0x38), 4)
+                        ptr::copy_nonoverlapping(
+                            ret_st.to_le_bytes().as_ptr(),
+                            recv_msg.add(0x34),
+                            4,
+                        )
                     };
                 }
             }
