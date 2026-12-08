@@ -480,7 +480,7 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
         }
         // KMTQAITYPE_DRIVERVERSION
         13 => {
-            w32(0, 1200); // WDDM 1.2
+            w32(0, 1100); // WDDM 1.1
             STATUS_SUCCESS
         }
         // KMTQAITYPE_ADAPTERTYPE
@@ -703,8 +703,98 @@ pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
                     ptr::copy_nonoverlapping(patch_list.to_le_bytes().as_ptr(), p.add(28), 4);
                     ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(32), 4);
                 }
+                if trace {
+                    eprintln!(
+                        "[glassbone-wddm] D3DKMTCreateDevice(adapter=0x{hadapter:x}) -> hDev=0x{hdev:x}"
+                    );
+                }
                 STATUS_SUCCESS
             }
+        }
+        "D3DKMTCreateContext" => {
+            if p.is_null() {
+                STATUS_INVALID_PARAMETER
+            } else {
+                // D3DKMT_CREATECONTEXT (32-bit x86):
+                // +0  hDevice (u32)
+                // +4  NodeOrdinal (u32)
+                // +8  EngineAffinity (u32)
+                // +12 Flags (u32)
+                // +16 pPrivateDriverData (u32)
+                // +20 PrivateDriverDataSize (u32)
+                // +24 ClientHint (u32)
+                // +28 hContext (u32 OUT)
+                // +32 pCommandBuffer (u32 OUT)
+                // +36 CommandBufferSize (u32 OUT)
+                // +40 pAllocationList (u32 OUT)
+                // +44 AllocationListSize (u32 OUT)
+                // +48 pPatchLocationList (u32 OUT)
+                // +52 PatchLocationListSize (u32 OUT)
+                let hctx = alloc_wddm_handle();
+                let cmd_buf = alloc_low32_pages(65536, 0, PROT_READ | PROT_WRITE)
+                    .map(|ptr| ptr as u32)
+                    .unwrap_or(0);
+                let alloc_list = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
+                    .map(|ptr| ptr as u32)
+                    .unwrap_or(0);
+                let patch_list = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
+                    .map(|ptr| ptr as u32)
+                    .unwrap_or(0);
+                unsafe {
+                    ptr::copy_nonoverlapping(hctx.to_le_bytes().as_ptr(), p.add(28), 4);
+                    ptr::copy_nonoverlapping(cmd_buf.to_le_bytes().as_ptr(), p.add(32), 4);
+                    ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), p.add(36), 4);
+                    ptr::copy_nonoverlapping(alloc_list.to_le_bytes().as_ptr(), p.add(40), 4);
+                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(44), 4);
+                    ptr::copy_nonoverlapping(patch_list.to_le_bytes().as_ptr(), p.add(48), 4);
+                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(52), 4);
+                }
+                if trace {
+                    eprintln!("[glassbone-wddm] D3DKMTCreateContext -> hCtx=0x{hctx:x}");
+                }
+                STATUS_SUCCESS
+            }
+        }
+        "D3DKMTCreateSynchronizationObject" | "D3DKMTCreateSynchronizationObject2" => {
+            if !p.is_null() {
+                let hsync = alloc_wddm_handle();
+                // hSyncObject is near the end; write at standard offset +52 (v1) or +84 (v2)
+                let off = if name.ends_with('2') { 84 } else { 52 };
+                unsafe {
+                    ptr::copy_nonoverlapping(hsync.to_le_bytes().as_ptr(), p.add(off), 4);
+                }
+                if trace {
+                    eprintln!("[glassbone-wddm] {name} -> hSync=0x{hsync:x}");
+                }
+            }
+            STATUS_SUCCESS
+        }
+        "D3DKMTCreateAllocation" | "D3DKMTCreateAllocation2" => {
+            if !p.is_null() {
+                let hres = alloc_wddm_handle();
+                unsafe {
+                    // +4 hResource (OUT)
+                    ptr::copy_nonoverlapping(hres.to_le_bytes().as_ptr(), p.add(4), 4);
+                    // +24 NumAllocations, +28 pAllocationInfo (each 32 bytes, +24 = hAllocation)
+                    let num_alloc = *(p.add(24) as *const u32) as usize;
+                    let info_va = *(p.add(28) as *const u32) as usize;
+                    if info_va != 0 {
+                        let stride = if name.ends_with('2') { 48 } else { 32 };
+                        for i in 0..num_alloc.min(64) {
+                            let halloc = alloc_wddm_handle();
+                            ptr::copy_nonoverlapping(
+                                halloc.to_le_bytes().as_ptr(),
+                                (info_va + i * stride + 24) as *mut u8,
+                                4,
+                            );
+                        }
+                    }
+                }
+                if trace {
+                    eprintln!("[glassbone-wddm] {name} -> hRes=0x{hres:x}");
+                }
+            }
+            STATUS_SUCCESS
         }
         "D3DKMTCloseAdapter"
         | "D3DKMTDestroyDevice"
@@ -747,6 +837,7 @@ pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
         | "D3DKMTEscape"
         | "D3DKMTSetAllocationPriority"
         | "D3DKMTSetDisplayPrivateDriverFormat"
+        | "D3DKMTGetProperties"
         | "D3DKMTSetProperties"
         | "D3DKMTRegisterTrimNotification"
         | "D3DKMTUnregisterTrimNotification"
@@ -760,7 +851,15 @@ pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
         | "D3DKMTUpdateOverlay"
         | "D3DKMTDestroyOverlay"
         | "D3DKMTGetOverlayState" => STATUS_NOT_SUPPORTED,
-        _ => STATUS_SUCCESS,
+        _ => {
+            if trace {
+                eprintln!(
+                    "[glassbone-wddm] unhandled {name}(0x{:x}) -> STATUS_SUCCESS",
+                    p as usize
+                );
+            }
+            STATUS_SUCCESS
+        }
     };
     if trace {
         eprintln!("[glassbone-wddm] {name}(0x{:x}) -> 0x{st:08x}", p as usize);
@@ -892,8 +991,8 @@ pub unsafe fn umd_open_adapter_32(
             *f.add(1) = create_dev_va;
             *f.add(2) = close_va;
         }
-        // pOpenData->DriverVersion = D3D_UMD_INTERFACE_VERSION_WIN7 (0x0003_0001)
-        ptr::copy_nonoverlapping(0x0003_0001u32.to_le_bytes().as_ptr(), p.add(20), 4);
+        // pOpenData->DriverVersion = D3D_UMD_INTERFACE_VERSION_WIN7 (0x0000_3004)
+        ptr::copy_nonoverlapping(0x0000_3004u32.to_le_bytes().as_ptr(), p.add(20), 4);
     }
     eprintln!(
         "[glassbone-wddm] glassbone_umd32!OpenAdapter -> hAdapter=0x{UMD_ADAPTER_HANDLE:x} (GetCaps=0x{get_caps_va:x})"
@@ -902,7 +1001,11 @@ pub unsafe fn umd_open_adapter_32(
 }
 
 /// Dispatch UMD adapter callbacks (`1 = GetCaps`, `2 = CreateDevice`, `3 = CloseAdapter`).
-pub unsafe fn umd_adapter_cb_32(kind: u8, args: *const u32) -> u64 {
+pub unsafe fn umd_adapter_cb_32(
+    kind: u8,
+    args: *const u32,
+    alloc_dev_cb: impl Fn(&str, u8, u16) -> u32,
+) -> u64 {
     match kind {
         1 => {
             // GetCaps(hAdapter, const D3DDDIARG_GETCAPS* pData)
@@ -1022,11 +1125,7 @@ pub unsafe fn umd_adapter_cb_32(kind: u8, args: *const u32) -> u64 {
             }
             hr as u64
         }
-        2 => {
-            // CreateDevice(hAdapter, D3DDDIARG_CREATEDEVICE*) — Phase 2 will populate full D3D9 DDI
-            eprintln!("[glassbone-wddm] glassbone_umd32!CreateDevice called");
-            0x8876_086A // D3DERR_NOTAVAILABLE until Phase 2 D3D9 DDI is wired
-        }
+        2 => unsafe { crate::wddm_d3d9::umd_create_device_32(args, alloc_dev_cb) },
         3 => 0, // CloseAdapter -> S_OK
         _ => E_NOTIMPL as u64,
     }

@@ -11,6 +11,7 @@
 
 mod advapi32;
 mod bridge_pe;
+mod d3d9_shader;
 mod d3dkmt;
 mod dxgi;
 mod fonts;
@@ -24,6 +25,7 @@ mod stubs;
 mod user32;
 mod vulkan;
 mod wayland;
+mod wddm_d3d9;
 mod win32;
 mod wow64_bridge;
 mod ws2;

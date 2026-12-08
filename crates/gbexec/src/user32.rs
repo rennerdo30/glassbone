@@ -513,6 +513,19 @@ pub fn get_hwnd_size(hwnd: usize) -> Option<(u32, u32)> {
     })
 }
 
+pub fn get_primary_hwnd() -> usize {
+    with_user32(|st| {
+        st.windows
+            .iter()
+            .max_by_key(|(id, w)| {
+                let area = (w.wayland.width as u64) * (w.wayland.height as u64);
+                (area, **id)
+            })
+            .map(|(id, _)| *id)
+            .unwrap_or(0)
+    })
+}
+
 pub fn with_window_dc<F>(hdc: *mut c_void, f: F)
 where
     F: FnOnce(&mut GdiDcState, &mut [u32], u32, u32),

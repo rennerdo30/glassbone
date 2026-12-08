@@ -444,6 +444,7 @@ enum SpecialOp {
     WsaGetHostByName,
     UmdOpenAdapter,
     UmdAdapterCb(u8),
+    UmdDeviceCb(u8),
 }
 
 #[derive(Clone)]
@@ -800,8 +801,14 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
         ) => (5, 0),
         (
             "user32.dll",
-            "DrawTextExA" | "DrawTextExW" | "LoadImageA" | "LoadImageW" | "MoveWindow"
-            | "ToUnicode" | "OpenDesktopA",
+            "DrawTextExA"
+            | "DrawTextExW"
+            | "LoadImageA"
+            | "LoadImageW"
+            | "MoveWindow"
+            | "ToUnicode"
+            | "OpenDesktopA"
+            | "DwmGetDxSharedSurface",
         ) => (6, 0),
         ("user32.dll", "SetWindowPos") => (7, 0b0011_1110), // insert_after, x, y, cx, cy signed
         ("user32.dll", "ToUnicodeEx" | "CreateIconFromResourceEx") => (7, 0),
@@ -1942,7 +1949,16 @@ unsafe fn dispatch_special(op: SpecialOp, args: *const u32) -> u64 {
                 alloc_dynamic_stub(id, ab)
             })
         },
-        SpecialOp::UmdAdapterCb(kind) => unsafe { d3dkmt::umd_adapter_cb_32(kind, args) },
+        SpecialOp::UmdAdapterCb(kind) => unsafe {
+            d3dkmt::umd_adapter_cb_32(kind, args, |name, slot, ab| {
+                let id = register_action(
+                    name.to_string(),
+                    BridgeAction::Special(SpecialOp::UmdDeviceCb(slot)),
+                );
+                alloc_dynamic_stub(id, ab)
+            })
+        },
+        SpecialOp::UmdDeviceCb(slot) => unsafe { crate::wddm_d3d9::umd_device_cb_32(slot, args) },
     }
 }
 
