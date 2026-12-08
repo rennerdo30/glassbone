@@ -6388,10 +6388,26 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 st.file_iocp_modes.remove(&h);
                 if let Some(sp) = st.section_paths.remove(&h)
                     && sp.starts_with("/dev/shm/gb_ntsec_anon_")
-                    && !st.exported_sections.contains(&sp)
                     && !st.section_paths.values().any(|other| other == &sp)
                 {
-                    let _ = std::fs::remove_file(&sp);
+                    let my_pfx = format!("/dev/shm/gb_ntsec_anon_{pid}_");
+                    let owner_closed = format!("{sp}.oc");
+                    let peer_closed = format!("{sp}.pc");
+                    if sp.starts_with(&my_pfx) {
+                        if !st.exported_sections.contains(&sp) {
+                            let _ = std::fs::remove_file(&sp);
+                        } else if Path::new(&peer_closed).exists() {
+                            let _ = std::fs::remove_file(&sp);
+                            let _ = std::fs::remove_file(&peer_closed);
+                        } else {
+                            let _ = std::fs::write(&owner_closed, b"");
+                        }
+                    } else if Path::new(&owner_closed).exists() {
+                        let _ = std::fs::remove_file(&sp);
+                        let _ = std::fs::remove_file(&owner_closed);
+                    } else {
+                        let _ = std::fs::write(&peer_closed, b"");
+                    }
                 }
                 st.event_paths.remove(&h);
                 st.mutant_paths.remove(&h);
