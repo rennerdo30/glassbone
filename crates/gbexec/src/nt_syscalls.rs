@@ -246,6 +246,10 @@ pub fn set_peb_address(peb: u64) {
     PEB_ADDRESS.store(peb, Ordering::Release);
 }
 
+pub fn get_peb_address() -> u64 {
+    PEB_ADDRESS.load(Ordering::Acquire)
+}
+
 pub fn set_peb32_address(peb32: u64) {
     PEB32_ADDRESS.store(peb32, Ordering::Release);
 }
@@ -538,6 +542,8 @@ struct NtState {
     hive_system: Option<crate::regf::RegfHive>,
     hive_default: Option<crate::regf::RegfHive>,
     reg_values: HashMap<(String, String), (u32, Vec<u8>)>,
+    persisted_reg: HashMap<(String, String), (u32, Vec<u8>)>,
+    persisted_reg_mtime: Option<SystemTime>,
     reg_subkeys: HashMap<String, Vec<String>>,
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
@@ -616,6 +622,32 @@ impl NtState {
         let crypto = "\\registry\\machine\\software\\microsoft\\cryptography";
         put_sz(&mut reg_values, crypto, "MachineGuid", &machine_guid);
 
+        let profile_linux = user_reg_path()
+            .parent()
+            .map(|p| p.join("profile"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/glassbone-profile"));
+        let local_app = profile_linux.join("AppData").join("Local");
+        let roaming_app = profile_linux.join("AppData").join("Roaming");
+        let docs_dir = profile_linux.join("Documents");
+        let _ = std::fs::create_dir_all(&local_app);
+        let _ = std::fs::create_dir_all(&roaming_app);
+        let _ = std::fs::create_dir_all(&docs_dir);
+        let to_win = |p: &Path| format!("Z:{}", p.to_string_lossy().replace('/', "\\"));
+        let local_w = to_win(&local_app);
+        let roaming_w = to_win(&roaming_app);
+        let docs_w = to_win(&docs_dir);
+        for base in [
+            "\\registry\\user\\.default\\software\\microsoft\\windows\\currentversion\\explorer",
+            "\\registry\\user\\s-1-5-21-0-0-0-1000\\software\\microsoft\\windows\\currentversion\\explorer",
+        ] {
+            for sub in ["shell folders", "user shell folders"] {
+                let k = format!("{base}\\{sub}");
+                put_sz(&mut reg_values, &k, "Local AppData", &local_w);
+                put_sz(&mut reg_values, &k, "AppData", &roaming_w);
+                put_sz(&mut reg_values, &k, "Personal", &docs_w);
+            }
+        }
+
         Self {
             handles: HashMap::new(),
             named_events: HashMap::new(),
@@ -631,6 +663,8 @@ impl NtState {
             hive_system: None,
             hive_default: None,
             reg_values,
+            persisted_reg: HashMap::new(),
+            persisted_reg_mtime: None,
             reg_subkeys: HashMap::new(),
             thread_alerts: HashMap::new(),
             keyed_waiters: HashMap::new(),
@@ -3032,8 +3066,10 @@ fn nt_open_or_create_key(args: &[u64; 11], is_create: bool) -> i32 {
             if resolve_hive_key(st, p).is_some() {
                 return true;
             }
+            sync_persisted_user_reg(st);
             st.reg_values
                 .keys()
+                .chain(st.persisted_reg.keys())
                 .any(|(k, _)| k == p || k.starts_with(&format!("{p}\\")))
         });
         if !ok {
@@ -3065,6 +3101,10 @@ fn nt_query_value_key(args: &[u64; 11]) -> i32 {
             return None;
         };
         let p = path.trim_end_matches('\\').to_string();
+        sync_persisted_user_reg(st);
+        if let Some(v) = st.persisted_reg.get(&(p.clone(), val_name.clone())) {
+            return Some(v.clone());
+        }
         if let Some(v) = st.reg_values.get(&(p.clone(), val_name.clone())) {
             return Some(v.clone());
         }
@@ -3213,6 +3253,16 @@ fn nt_enumerate_value_key(args: &[u64; 11]) -> i32 {
             return None;
         };
         let p = path.trim_end_matches('\\').to_string();
+        sync_persisted_user_reg(st);
+        if let Some(v) = st
+            .persisted_reg
+            .iter()
+            .filter(|((k, _), _)| k == &p)
+            .nth(index)
+            .map(|((_, vn), (ty, d))| (vn.clone(), *ty, d.clone()))
+        {
+            return Some(v);
+        }
         if let Some((hive, nk)) = resolve_hive_key(st, &p)
             && let Some(v) = hive.value_at(nk, index)
         {
@@ -3297,6 +3347,86 @@ fn nt_enumerate_value_key(args: &[u64; 11]) -> i32 {
     }
 }
 
+fn user_reg_path() -> PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("glassbone").join("user_reg.bin")
+}
+
+fn sync_persisted_user_reg(st: &mut NtState) {
+    let path = user_reg_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return;
+    };
+    let mtime = meta.modified().ok();
+    if mtime.is_some() && mtime == st.persisted_reg_mtime {
+        return;
+    }
+    let Ok(raw) = std::fs::read(&path) else {
+        return;
+    };
+    if raw.len() < 8 || &raw[..8] != b"GBREG001" {
+        return;
+    }
+    let mut off = 8usize;
+    let mut loaded = HashMap::new();
+    while off + 16 <= raw.len() {
+        let klen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        let vlen = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()) as usize;
+        let ty = u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap());
+        let dlen = u32::from_le_bytes(raw[off + 12..off + 16].try_into().unwrap()) as usize;
+        off += 16;
+        if off + klen + vlen + dlen > raw.len() {
+            break;
+        }
+        let k = String::from_utf8_lossy(&raw[off..off + klen]).into_owned();
+        off += klen;
+        let v = String::from_utf8_lossy(&raw[off..off + vlen]).into_owned();
+        off += vlen;
+        let d = raw[off..off + dlen].to_vec();
+        off += dlen;
+        loaded.insert((k, v), (ty, d));
+    }
+    st.persisted_reg = loaded;
+    st.persisted_reg_mtime = mtime;
+}
+
+fn save_persisted_user_reg(st: &mut NtState) {
+    let path = user_reg_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(b"GBREG001");
+    for ((k, v), (ty, d)) in &st.persisted_reg {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        out.extend_from_slice(kb);
+        out.extend_from_slice(vb);
+        out.extend_from_slice(d);
+    }
+    let pid = unsafe { getpid() as u32 };
+    let tmp = path.with_extension(format!("bin.{pid}.tmp"));
+    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        st.persisted_reg_mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+    }
+}
+
 fn nt_set_value_key(args: &[u64; 11]) -> i32 {
     let key_h = args[0];
     let val_name = read_unicode_string(args[1] as *const UnicodeString)
@@ -3312,8 +3442,32 @@ fn nt_set_value_key(args: &[u64; 11]) -> i32 {
     };
     with_nt(|st| {
         if let Some(NtObject::RegKey { path }) = st.handles.get(&key_h) {
-            let p = path.clone();
-            st.reg_values.insert((p, val_name), (ty, data));
+            let p = path.trim_end_matches('\\').to_string();
+            sync_persisted_user_reg(st);
+            st.reg_values
+                .insert((p.clone(), val_name.clone()), (ty, data.clone()));
+            st.persisted_reg.insert((p, val_name), (ty, data));
+            save_persisted_user_reg(st);
+            STATUS_SUCCESS
+        } else {
+            STATUS_INVALID_HANDLE
+        }
+    })
+}
+
+fn nt_delete_value_key(args: &[u64; 11]) -> i32 {
+    let key_h = args[0];
+    let val_name = read_unicode_string(args[1] as *const UnicodeString)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    with_nt(|st| {
+        if let Some(NtObject::RegKey { path }) = st.handles.get(&key_h) {
+            let p = path.trim_end_matches('\\').to_string();
+            sync_persisted_user_reg(st);
+            st.reg_values.remove(&(p.clone(), val_name.clone()));
+            if st.persisted_reg.remove(&(p, val_name)).is_some() {
+                save_persisted_user_reg(st);
+            }
             STATUS_SUCCESS
         } else {
             STATUS_INVALID_HANDLE
@@ -7360,7 +7514,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtCreateKey" => nt_open_or_create_key(args, true),
         "NtQueryValueKey" => nt_query_value_key(args),
         "NtSetValueKey" => nt_set_value_key(args),
-        "NtDeleteKey" | "NtDeleteValueKey" => STATUS_SUCCESS,
+        "NtDeleteValueKey" => nt_delete_value_key(args),
+        "NtDeleteKey" => STATUS_SUCCESS,
         "NtNotifyChangeKey" | "NtNotifyChangeMultipleKeys" => {
             // Asynchronous registry watch must reset its Event and return STATUS_PENDING
             // until a change occurs; returning STATUS_SUCCESS causes Win32 threadpools to spin.

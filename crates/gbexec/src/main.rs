@@ -13,6 +13,7 @@ mod advapi32;
 mod bridge_pe;
 mod d3d9_shader;
 mod d3dkmt;
+mod dpapi;
 mod dxgi;
 mod fonts;
 mod gdi32;
@@ -101,6 +102,30 @@ static NTDLL32_RTL_USER_THREAD_START_ADDR: core::sync::atomic::AtomicU64 =
 static NTDLL32_KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NTDLL_RTL_ALLOCATE_HEAP_ADDR: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Allocate memory directly from the real Windows `PEB->ProcessHeap` via unmodified
+/// `ntdll!RtlAllocateHeap` so callers can safely free it with Windows `LocalFree()`.
+pub fn alloc_win_process_heap(size: usize) -> *mut u8 {
+    let fn_addr = NTDLL_RTL_ALLOCATE_HEAP_ADDR.load(Ordering::Acquire);
+    let peb = nt_syscalls::get_peb_address();
+    if fn_addr == 0 || peb == 0 {
+        return crate::runtime::heap_alloc(size.max(1), true) as *mut u8;
+    }
+    let heap = unsafe { *((peb as *const u8).add(0x30) as *const u64) };
+    if heap == 0 {
+        return crate::runtime::heap_alloc(size.max(1), true) as *mut u8;
+    }
+    type RtlAllocHeapFn = unsafe extern "win64" fn(u64, u32, usize) -> *mut u8;
+    let f: RtlAllocHeapFn = unsafe { core::mem::transmute(fn_addr as usize) };
+    let prev = sud_swap(SUD_BLOCK);
+    let p = unsafe {
+        f(heap, 0x0000_0008 /* HEAP_ZERO_MEMORY */, size.max(1))
+    };
+    sud_set(prev);
+    p
+}
 static NEXT_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
 static FULL_WINDOWS_MODE: AtomicU32 = AtomicU32::new(0);
 static TLS_TEMPLATES: Mutex<Vec<(u32, Vec<u8>, usize)>> = Mutex::new(Vec::new());
@@ -1942,17 +1967,34 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
                 *eptr.add(epos + 1) = 0;
             }
         } else {
+            let state_base = env::var("XDG_STATE_HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    env::var("HOME")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|h| format!("{h}/.local/state"))
+                })
+                .unwrap_or_else(|| "/tmp".to_string());
+            let prof_linux = format!("{state_base}/glassbone/profile");
+            let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Local"));
+            let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Roaming"));
+            let prof_win = format!("Z:{}", prof_linux.replace('/', "\\"));
             let env_entries = [
-                "SystemRoot=C:\\Windows",
-                "windir=C:\\Windows",
-                "SystemDrive=C:",
-                "COMPUTERNAME=GLASSBONE",
-                "USERNAME=glassbone",
-                "TEMP=Z:\\tmp",
-                "TMP=Z:\\tmp",
-                "PATH=C:\\Windows\\System32;C:\\Windows",
+                String::from("SystemRoot=C:\\Windows"),
+                String::from("windir=C:\\Windows"),
+                String::from("SystemDrive=C:"),
+                String::from("COMPUTERNAME=GLASSBONE"),
+                String::from("USERNAME=glassbone"),
+                format!("USERPROFILE={prof_win}"),
+                format!("LOCALAPPDATA={prof_win}\\AppData\\Local"),
+                format!("APPDATA={prof_win}\\AppData\\Roaming"),
+                String::from("TEMP=Z:\\tmp"),
+                String::from("TMP=Z:\\tmp"),
+                String::from("PATH=C:\\Windows\\System32;C:\\Windows"),
             ];
-            for kv in env_entries {
+            for kv in &env_entries {
                 for u in kv.encode_utf16().chain(core::iter::once(0)) {
                     *eptr.add(epos) = u;
                     epos += 1;
@@ -2672,6 +2714,11 @@ fn main() -> ExitCode {
                 0,
             ) {
                 KI_USER_EXC_DISP_ADDR.store(ki_exc, Ordering::Release);
+            }
+            if let Some(rtl_alloc) =
+                find_export_in_loaded("ntdll.dll", ImportSymbol::Name("RtlAllocateHeap"), 0)
+            {
+                NTDLL_RTL_ALLOCATE_HEAP_ADDR.store(rtl_alloc, Ordering::Release);
             }
             let ctx_mem = unsafe {
                 mmap(

@@ -13,7 +13,7 @@
 //! trampoline pointing directly to Glassbone's pure-Rust Wayland / GDI / Vulkan / DXGI /
 //! POSIX-socket implementation.
 
-use crate::{d3dkmt, dxgi, gdi32, opengl32, user32, vulkan, wow64_bridge, ws2};
+use crate::{d3dkmt, dpapi, dxgi, gdi32, opengl32, user32, vulkan, wow64_bridge, ws2};
 use glassbone_pe::{ImportSymbol, PE_DIR_EXPORT, PE_DIR_IMPORT, PE_SCN_MEM_EXECUTE, PeMeta};
 use std::collections::HashMap;
 
@@ -31,6 +31,7 @@ pub fn is_bridge_dll_name(lower_basename: &str) -> bool {
             | "dxgi.dll"
             | "d3d11.dll"
             | "vulkan-1.dll"
+            | "dpapi.dll"
     )
 }
 
@@ -94,6 +95,9 @@ fn resolve_bridge_target(dll_name: &str, sym: ImportSymbol<'_>) -> u64 {
             return a;
         }
         if let Some(a) = vulkan::resolve_vulkan_shim(dll_name, s) {
+            return a;
+        }
+        if let Some(a) = dpapi::resolve_dpapi_shim(dll_name, s) {
             return a;
         }
     }
