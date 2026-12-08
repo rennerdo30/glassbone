@@ -1005,6 +1005,14 @@ fn resolve_ci_path(base: &Path, rel: &str) -> PathBuf {
 /// Convert an NT object path (`\??\C:\Windows\...`, `\SystemRoot\...`, `\??\Z:\...`, etc.)
 /// into a host Linux `PathBuf`, resolving `C:\Windows\*` directly into the extracted Windows ISO sysroot.
 pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
+    if raw.to_ascii_lowercase().ends_with("glassbone_umd32.dll") {
+        let p = PathBuf::from("/tmp/glassbone_umd32.dll");
+        if !p.exists() {
+            let _ = std::fs::write(&p, crate::d3dkmt::build_glassbone_umd_pe32());
+        }
+        return p;
+    }
+
     if root_handle >= NT_HANDLE_BASE {
         let base_opt = with_nt(|st| match st.handles.get(&root_handle) {
             Some(NtObject::File { path, .. }) => Some(path.clone()),

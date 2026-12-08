@@ -12,7 +12,7 @@ use crate::runtime::{
     PROT_EXEC, PROT_READ, PROT_WRITE, SUD_BLOCK, SudGuard, alloc_low32_pages, mprotect,
     read_ansi_cstr, sud_set, sud_swap,
 };
-use crate::{gdi32, user32, ws2};
+use crate::{d3dkmt, gdi32, user32, ws2};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::ptr;
@@ -287,7 +287,6 @@ struct DynamicStubArena {
     cap: usize,
     wgl_procs: HashMap<String, u32>,
     scratch_page: *mut u8,
-    d3d9_obj_va: u32,
 }
 unsafe impl Send for DynamicStubArena {}
 
@@ -305,7 +304,6 @@ fn with_arena<R>(f: impl FnOnce(&mut DynamicStubArena) -> R) -> R {
             cap: if base.is_null() { 0 } else { 65536 },
             wgl_procs: HashMap::new(),
             scratch_page: scratch,
-            d3d9_obj_va: 0,
         }
     });
     f(a)
@@ -444,8 +442,8 @@ enum SpecialOp {
     WsaFdIsSet,
     WsaInetNtoa,
     WsaGetHostByName,
-    Direct3DCreate9,
-    D3d9Method(u8),
+    UmdOpenAdapter,
+    UmdAdapterCb(u8),
 }
 
 #[derive(Clone)]
@@ -453,6 +451,9 @@ enum BridgeAction {
     OpenGl {
         name: String,
         sig: GlSig,
+    },
+    D3dKmt {
+        name: String,
     },
     Win64Forward {
         target: u64,
@@ -808,7 +809,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
         ("user32.dll", "CreateWindowExA" | "CreateWindowExW") => (12, 0b0000_1111_0000), // x,y,w,h signed
 
         // GDI32
-        ("gdi32.dll", "GdiFlush") => (0, 0),
+        ("gdi32.dll", "GdiFlush" | "GdiEntry13") => (0, 0),
         (
             "gdi32.dll",
             "GetStockObject"
@@ -863,7 +864,9 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "GetCharABCWidthsW"
             | "AddFontMemResourceEx"
             | "CreateDCW"
-            | "CreateICW",
+            | "CreateDCA"
+            | "CreateICW"
+            | "CreateICA",
         ) => (4, 0),
         ("gdi32.dll", "CreateBitmap" | "Rectangle" | "SetRectRgn" | "TextOutA" | "TextOutW") => {
             (5, 0)
@@ -919,9 +922,6 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
         ("ws2_32.dll", "WSASend" | "WSARecv") => (7, 0),
         ("ws2_32.dll", "WSASendTo" | "WSARecvFrom" | "WSAIoctl") => (9, 0),
         ("ws2_32.dll", "WSAAsyncGetHostByName") => (5, 0),
-        // D3D9 (hardware WDDM boundary — returns unavailable so OpenGL-capable apps use opengl32)
-        ("d3d9.dll", "Direct3DCreate9") => (1, 0),
-        ("d3d9.dll", "Direct3DCreate9Ex") => (2, 0),
         // IPHLPAPI / MSWSOCK
         ("iphlpapi.dll", "FreeMibTable") => (1, 0),
         (
@@ -969,6 +969,38 @@ pub fn register_pe32_export(
             register_action(label, BridgeAction::RetZero),
             fallback_arg_bytes,
         );
+    }
+
+    // 1b. GDI32 WDDM D3DKMT* kernel ABI -> Glassbone WDDM kernel bridge
+    if lower == "gdi32.dll"
+        && let ImportSymbol::Name(name) = sym
+        && name.starts_with("D3DKMT")
+    {
+        let ab = if fallback_arg_bytes != 0 {
+            fallback_arg_bytes
+        } else {
+            4
+        };
+        let id = register_action(
+            label,
+            BridgeAction::D3dKmt {
+                name: name.to_string(),
+            },
+        );
+        return (id, ab);
+    }
+
+    // 1c. Glassbone clean-room WDDM User-Mode Display Driver (glassbone_umd32.dll)
+    if lower == "glassbone_umd32.dll"
+        && let ImportSymbol::Name(name) = sym
+    {
+        if name == "OpenAdapter" {
+            return (
+                register_action(label, BridgeAction::Special(SpecialOp::UmdOpenAdapter)),
+                4,
+            );
+        }
+        return (register_action(label, BridgeAction::RetZero), 4);
     }
 
     // 2. Special 32-bit struct-adapting or pointer-returning APIs
@@ -1020,7 +1052,6 @@ pub fn register_pe32_export(
             ("ws2_32.dll", "__WSAFDIsSet") => Some((SpecialOp::WsaFdIsSet, 8)),
             ("ws2_32.dll", "inet_ntoa") => Some((SpecialOp::WsaInetNtoa, 4)),
             ("ws2_32.dll", "gethostbyname") => Some((SpecialOp::WsaGetHostByName, 4)),
-            ("d3d9.dll", "Direct3DCreate9") => Some((SpecialOp::Direct3DCreate9, 4)),
             _ => None,
         };
         if let Some((op, ab)) = special {
@@ -1902,180 +1933,16 @@ unsafe fn dispatch_special(op: SpecialOp, args: *const u32) -> u64 {
                 }
             })
         }
-        SpecialOp::Direct3DCreate9 => {
-            let cached = with_arena(|ar| ar.d3d9_obj_va);
-            if cached != 0 {
-                return cached as u64;
-            }
-            // Build a 32-bit COM IDirect3D9 adapter-enumeration object below 2GB so apps
-            // that probe Direct3DCreate9() during hardware detection (e.g. WoW 3.3.5a)
-            // detect our GPU cleanly before creating their OpenGL 4.3 context.
-            let Some(page) = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE) else {
-                return 0;
-            };
-            let method_arg_bytes: [u16; 17] = [
-                12, // 0: QueryInterface
-                4,  // 1: AddRef
-                4,  // 2: Release
-                8,  // 3: RegisterSoftwareDevice
-                4,  // 4: GetAdapterCount
-                16, // 5: GetAdapterIdentifier
-                12, // 6: GetAdapterModeCount
-                20, // 7: EnumAdapterModes
-                12, // 8: GetAdapterDisplayMode
-                24, // 9: CheckDeviceType
-                28, // 10: CheckDeviceFormat
-                28, // 11: CheckDeviceMultiSampleType
-                24, // 12: CheckDepthStencilMatch
-                20, // 13: CheckDeviceFormatConversion
-                16, // 14: GetDeviceCaps
-                8,  // 15: GetAdapterMonitor
-                28, // 16: CreateDevice
-            ];
-            let obj_va = page as u32;
-            let vtbl_va = obj_va + 16;
-            unsafe {
-                ptr::copy_nonoverlapping(vtbl_va.to_le_bytes().as_ptr(), page, 4);
-                for (m, &ab) in method_arg_bytes.iter().enumerate() {
-                    let id = register_action(
-                        format!("d3d9!IDirect3D9::m{m}"),
-                        BridgeAction::Special(SpecialOp::D3d9Method(m as u8)),
-                    );
-                    let stub_va = alloc_dynamic_stub(id, ab);
-                    ptr::copy_nonoverlapping(
-                        stub_va.to_le_bytes().as_ptr(),
-                        page.add(16 + m * 4),
-                        4,
-                    );
-                }
-            }
-            with_arena(|ar| {
-                ar.d3d9_obj_va = obj_va;
-            });
-            obj_va as u64
-        }
-        SpecialOp::D3d9Method(m) => {
-            const MODES: &[(u32, u32)] = &[
-                (1920, 1080),
-                (1600, 900),
-                (1280, 720),
-                (1024, 768),
-                (800, 600),
-            ];
-            match m {
-                0 => 0x8000_4002, // QueryInterface -> E_NOINTERFACE
-                1 => 1,           // AddRef
-                2 => 0,           // Release
-                3 => 0,           // RegisterSoftwareDevice
-                4 => 1,           // GetAdapterCount -> 1
-                5 => {
-                    // GetAdapterIdentifier(this, Adapter, Flags, pIdentifier)
-                    let out = a(3) as *mut u8;
-                    if !out.is_null() {
-                        unsafe {
-                            ptr::write_bytes(out, 0, 1100);
-                            let drv = b"glassbone_gl.dll\0";
-                            ptr::copy_nonoverlapping(drv.as_ptr(), out, drv.len());
-                            let desc = b"AMD Radeon RX 9070 XT (Glassbone Mesa virgl)\0";
-                            ptr::copy_nonoverlapping(desc.as_ptr(), out.add(512), desc.len());
-                            let dev = b"\\\\.\\DISPLAY1\0";
-                            ptr::copy_nonoverlapping(dev.as_ptr(), out.add(1024), dev.len());
-                            ptr::copy_nonoverlapping(
-                                0x001E_0000_0001_0000u64.to_le_bytes().as_ptr(),
-                                out.add(1056),
-                                8,
-                            );
-                            ptr::copy_nonoverlapping(
-                                0x1002u32.to_le_bytes().as_ptr(),
-                                out.add(1064),
-                                4,
-                            ); // AMD
-                            ptr::copy_nonoverlapping(
-                                0x7550u32.to_le_bytes().as_ptr(),
-                                out.add(1068),
-                                4,
-                            );
-                            ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(1076), 4);
-                            ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(1096), 4);
-                        }
-                    }
-                    0
-                }
-                6 => MODES.len() as u64, // GetAdapterModeCount
-                7 => {
-                    // EnumAdapterModes(this, Adapter, Format, Mode, pMode)
-                    let idx = u(3) as usize;
-                    let out = a(4) as *mut u32;
-                    let Some(&(w, h)) = MODES.get(idx) else {
-                        return 0x8876_086C; // D3DERR_INVALIDCALL
-                    };
-                    if !out.is_null() {
-                        unsafe {
-                            *out = w;
-                            *out.add(1) = h;
-                            *out.add(2) = 60;
-                            *out.add(3) = 22; // D3DFMT_X8R8G8B8
-                        }
-                    }
-                    0
-                }
-                8 => {
-                    // GetAdapterDisplayMode(this, Adapter, pMode)
-                    let out = a(2) as *mut u32;
-                    if !out.is_null() {
-                        unsafe {
-                            *out = 1920;
-                            *out.add(1) = 1080;
-                            *out.add(2) = 60;
-                            *out.add(3) = 22; // D3DFMT_X8R8G8B8
-                        }
-                    }
-                    0
-                }
-                9 | 10 | 12 | 13 => 0, // CheckDeviceType/Format/DepthStencil/Conversion -> D3D_OK
-                11 => {
-                    // CheckDeviceMultiSampleType(..., pQualityLevels @ arg6)
-                    let pq = a(6) as *mut u32;
-                    if !pq.is_null() {
-                        unsafe { *pq = 1 };
-                    }
-                    0
-                }
-                14 => {
-                    // GetDeviceCaps(this, Adapter, DevType, pCaps)
-                    let out = a(3) as *mut u8;
-                    if !out.is_null() {
-                        unsafe {
-                            ptr::write_bytes(out, 0, 304);
-                            let w32 = |off: usize, v: u32| {
-                                ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(off), 4);
-                            };
-                            w32(0, 1); // D3DDEVTYPE_HAL
-                            w32(8, 0x0002_0000); // Caps
-                            w32(12, 0x2002_0000); // Caps2
-                            w32(24, 0x001B_BEF0); // DevCaps (HW T&L + PureDevice)
-                            w32(108, 8192); // MaxTextureWidth
-                            w32(112, 8192); // MaxTextureHeight
-                            w32(116, 2048); // MaxVolumeExtent
-                            w32(124, 8); // MaxTextureBlendStages
-                            w32(128, 8); // MaxSimultaneousTextures
-                            w32(136, 8); // MaxActiveLights
-                            w32(140, 6); // MaxUserClipPlanes
-                            w32(144, 4); // MaxVertexBlendMatrices
-                            w32(148, 255); // MaxVertexBlendMatrixIndex
-                            w32(196, 0xFFFE_0300); // VertexShaderVersion 3.0
-                            w32(200, 256); // MaxVertexShaderConst
-                            w32(204, 0xFFFF_0300); // PixelShaderVersion 3.0
-                            w32(212, 0x51); // DevCaps2
-                            w32(236, 4); // NumSimultaneousRTs
-                        }
-                    }
-                    0
-                }
-                15 => 0x3000_0001, // GetAdapterMonitor
-                _ => 0x8876_086A,  // CreateDevice -> D3DERR_NOTAVAILABLE
-            }
-        }
+        SpecialOp::UmdOpenAdapter => unsafe {
+            d3dkmt::umd_open_adapter_32(args, |name, kind, ab| {
+                let id = register_action(
+                    name.to_string(),
+                    BridgeAction::Special(SpecialOp::UmdAdapterCb(kind)),
+                );
+                alloc_dynamic_stub(id, ab)
+            })
+        },
+        SpecialOp::UmdAdapterCb(kind) => unsafe { d3dkmt::umd_adapter_cb_32(kind, args) },
     }
 }
 
@@ -2096,6 +1963,7 @@ unsafe extern "C" fn gb_wow64_bridge_dispatch(bridge_id: u32, args32: *const u32
         BridgeAction::OpenGl { name, sig } => unsafe {
             opengl32::dispatch_wow64_gl(&name, sig, args32)
         },
+        BridgeAction::D3dKmt { name } => unsafe { d3dkmt::dispatch_d3dkmt_32(&name, args32) },
         BridgeAction::Win64Forward {
             target,
             nargs,

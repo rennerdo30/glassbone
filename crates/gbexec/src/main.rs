@@ -11,6 +11,7 @@
 
 mod advapi32;
 mod bridge_pe;
+mod d3dkmt;
 mod dxgi;
 mod fonts;
 mod gdi32;

@@ -1737,8 +1737,11 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreateFontIndirectA" => gdi_create_font_indirect_a as *const () as usize,
         "GetStockObject" => gdi_get_stock_object as *const () as usize,
         "GetDeviceCaps" => gdi_get_device_caps as *const () as usize,
-        "CreateCompatibleDC" | "CreateDCW" => gdi_create_compatible_dc as *const () as usize,
-        "CreateICW" => gdi_create_ic_w as *const () as usize,
+        "CreateCompatibleDC" | "CreateDCW" | "CreateDCA" => {
+            gdi_create_compatible_dc as *const () as usize
+        }
+        "CreateICW" | "CreateICA" => gdi_create_ic_w as *const () as usize,
+        "GdiEntry13" => gdi_ret_one as *const () as usize,
         "DeleteDC" => gdi_delete_dc as *const () as usize,
         "CreateDIBSection" => gdi_create_dib_section as *const () as usize,
         "CreateBitmap" => gdi_create_bitmap as *const () as usize,

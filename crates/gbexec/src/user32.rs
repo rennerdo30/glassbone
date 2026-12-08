@@ -2598,9 +2598,23 @@ unsafe extern "win64" fn u32_enum_display_devices_w(
             crate::runtime::write_wide_cstr(
                 out.add(68) as *mut u16,
                 128,
-                "Glassbone Wayland Display",
+                "AMD Radeon RX 9070 XT (Glassbone WDDM)",
             );
             ptr::copy_nonoverlapping(5u32.to_le_bytes().as_ptr(), out.add(324), 4);
+            if cb >= 584 {
+                crate::runtime::write_wide_cstr(
+                    out.add(328) as *mut u16,
+                    128,
+                    "PCI\\VEN_1002&DEV_7550&SUBSYS_75501002&REV_00",
+                );
+            }
+            if cb >= 840 {
+                crate::runtime::write_wide_cstr(
+                    out.add(584) as *mut u16,
+                    128,
+                    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{474C4153-424F-4E45-5744-444D00000001}\\0000",
+                );
+            }
         }
     }
     1
@@ -2622,9 +2636,17 @@ unsafe extern "win64" fn u32_enum_display_devices_a(
             ptr::write_bytes(out.add(4), 0, (cb as usize - 4).min(420));
             let dn = b"\\\\.\\DISPLAY1\0";
             ptr::copy_nonoverlapping(dn.as_ptr(), out.add(4), dn.len());
-            let ds = b"Glassbone Wayland Display\0";
+            let ds = b"AMD Radeon RX 9070 XT (Glassbone WDDM)\0";
             ptr::copy_nonoverlapping(ds.as_ptr(), out.add(36), ds.len());
             ptr::copy_nonoverlapping(5u32.to_le_bytes().as_ptr(), out.add(164), 4);
+            if cb >= 296 {
+                let did = b"PCI\\VEN_1002&DEV_7550&SUBSYS_75501002&REV_00\0";
+                ptr::copy_nonoverlapping(did.as_ptr(), out.add(168), did.len());
+            }
+            if cb >= 424 {
+                let dkey = b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{474C4153-424F-4E45-5744-444D00000001}\\0000\0";
+                ptr::copy_nonoverlapping(dkey.as_ptr(), out.add(296), dkey.len());
+            }
         }
     }
     1
