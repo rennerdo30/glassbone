@@ -59,26 +59,29 @@
 
 | Path | Description |
 | --- | --- |
-| `kernel/` | Loadable Linux kernel module (`glassbone.ko`) |
-| `include/` | Shared UAPI headers (`/dev/glassbone` IOCTLs) |
-| `tools/gbctl/` | CLI tool for loading/unloading/inspecting Windows `.sys` drivers |
-| `tools/gbexec/` | Zero-VM, zero-Wine PE64 `.exe`/`.dll` loader (`TEB`/`PEB` + `PR_SET_SYSCALL_USER_DISPATCH`) |
+| `kernel/` | Portable Linux kernel module (`glassbone.ko`) |
+| `include/` | Shared C UAPI header (`/dev/glassbone` IOCTLs) |
+| `crates/glassbone-uapi/` | `#![no_std]` Rust UAPI structs, IOCTL codes, and NT 10.0 SSNs |
+| `crates/glassbone-pe/` | `#![no_std]` safe Rust PE32+ (PE64) loader, relocation, IAT & export engine |
+| `crates/gbctl/` | Rust CLI for loading/unloading `.sys` drivers and managing `binfmt_misc` |
+| `crates/gbexec/` | Pure-Rust zero-VM, zero-Wine PE64 `.exe`/`.dll` runner (`TEB`/`PEB` + `PR_SET_SYSCALL_USER_DISPATCH`) |
 | `samples/hello_drv/` | Real x86_64 Windows `.sys` test driver (built with `x86_64-w64-mingw32-gcc`) |
 | `samples/hello_app/` | Real x86_64 Windows `.exe` apps (`hello_nt.exe` raw NT syscalls + `hello_win32.exe` `kernel32.dll`) |
-| `tests/` | Fast host-side unit tests for the PE64 parser and relocation engine |
 | `docs/` | Architecture notes and NT 10.0 ABI specs |
 
 ## Quick Build (Linux x86_64)
 
-Requires Linux kernel headers, `gcc`, `make`, and `x86_64-w64-mingw32-gcc`:
+Requires Linux kernel headers, `gcc`, `make`, Rust (`rustc`/`cargo`), and `x86_64-w64-mingw32-gcc`:
 
 ```sh
 make all
 sudo insmod kernel/glassbone.ko
-sudo ./tools/gbctl/gbctl load samples/hello_drv/hello_drv.sys
-sudo ./tools/gbctl/gbctl list
-sudo ./tools/gbctl/gbctl ioctl '\Device\GlassboneHello' 0x222000 "ping from linux"
-sudo ./tools/gbctl/gbctl unload '\Device\GlassboneHello'
+sudo ./target/release/gbctl load samples/hello_drv/hello_drv.sys
+sudo ./target/release/gbctl register-binfmt ./target/release/gbexec
+./samples/hello_app/hello_nt.exe
+./samples/hello_app/hello_win32.exe
+sudo ./target/release/gbctl unload '\Device\GlassboneHello'
+sudo ./target/release/gbctl unregister-binfmt
 sudo rmmod glassbone
 ```
 

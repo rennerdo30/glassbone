@@ -1,0 +1,197 @@
+//! Shared UAPI definitions between Linux userspace tools and `glassbone.ko`.
+//!
+//! Layout matches `include/glassbone_uapi.h` byte-for-byte.
+
+#![no_std]
+
+pub const GLASSBONE_DEVICE_PATH: &str = "/dev/glassbone\0";
+pub const GLASSBONE_MAX_NAME: usize = 128;
+pub const GLASSBONE_MAX_DRIVERS: usize = 32;
+pub const GLASSBONE_MAX_IMAGE_SZ: usize = 16 * 1024 * 1024;
+pub const GLASSBONE_MAX_IOCTL_BUF: usize = 64 * 1024;
+
+/* Windows 10/11 x64 NT System Service Numbers (SSNs) */
+pub const NT_SSN_READ_FILE: u32 = 0x0006;
+pub const NT_SSN_DEVICE_IO_CONTROL_FILE: u32 = 0x0007;
+pub const NT_SSN_WRITE_FILE: u32 = 0x0008;
+pub const NT_SSN_CLOSE: u32 = 0x000F;
+pub const NT_SSN_ALLOCATE_VIRTUAL_MEMORY: u32 = 0x0018;
+pub const NT_SSN_FREE_VIRTUAL_MEMORY: u32 = 0x001E;
+pub const NT_SSN_TERMINATE_PROCESS: u32 = 0x002C;
+pub const NT_SSN_QUERY_PERFORMANCE_COUNTER: u32 = 0x0031;
+pub const NT_SSN_DELAY_EXECUTION: u32 = 0x0034;
+pub const NT_SSN_QUERY_SYSTEM_INFORMATION: u32 = 0x0036;
+pub const NT_SSN_PROTECT_VIRTUAL_MEMORY: u32 = 0x0050;
+pub const NT_SSN_CREATE_FILE: u32 = 0x0055;
+
+/* Standard Win32 / NT console pseudo-handles */
+pub const GB_STD_INPUT_HANDLE: u64 = 0xFFFF_FFF6;
+pub const GB_STD_OUTPUT_HANDLE: u64 = 0xFFFF_FFF5;
+pub const GB_STD_ERROR_HANDLE: u64 = 0xFFFF_FFF4;
+
+/* Common NTSTATUS codes */
+pub const STATUS_SUCCESS: i32 = 0x0000_0000;
+pub const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
+pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;
+
+#[inline]
+pub const fn nt_success(status: i32) -> bool {
+    status >= 0
+}
+
+/* Linux x86_64 _IOC encoding */
+const IOC_WRITE: u64 = 1;
+const IOC_READ: u64 = 2;
+
+const fn ioc(dir: u64, ty: u8, nr: u8, size: usize) -> u64 {
+    (dir << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
+}
+
+pub const GLASSBONE_IOC_LOAD_DRIVER: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    1,
+    core::mem::size_of::<GbLoadDriver>(),
+);
+pub const GLASSBONE_IOC_UNLOAD_DRIVER: u64 =
+    ioc(IOC_WRITE, b'G', 2, core::mem::size_of::<GbUnloadDriver>());
+pub const GLASSBONE_IOC_LIST_DRIVERS: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    3,
+    core::mem::size_of::<GbListDrivers>(),
+);
+pub const GLASSBONE_IOC_DEVICE_IOCTL: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    4,
+    core::mem::size_of::<GbDeviceIoctl>(),
+);
+pub const GLASSBONE_IOC_NT_SYSCALL: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    5,
+    core::mem::size_of::<GbNtSyscall>(),
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbLoadDriver {
+    pub name: [u8; GLASSBONE_MAX_NAME],
+    pub image_ptr: u64,
+    pub image_size: u32,
+    pub flags: u32,
+    pub nt_status: i32,
+    pub driver_id: u32,
+    pub device_name: [u8; GLASSBONE_MAX_NAME],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbUnloadDriver {
+    pub name: [u8; GLASSBONE_MAX_NAME],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbDriverInfo {
+    pub driver_id: u32,
+    pub image_size: u32,
+    pub image_base: u64,
+    pub entry_point: u64,
+    pub alloc_count: u32,
+    pub flags: u32,
+    pub name: [u8; GLASSBONE_MAX_NAME],
+    pub device_name: [u8; GLASSBONE_MAX_NAME],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbListDrivers {
+    pub count: u32,
+    pub reserved: u32,
+    pub drivers: [GbDriverInfo; GLASSBONE_MAX_DRIVERS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbDeviceIoctl {
+    pub device_name: [u8; GLASSBONE_MAX_NAME],
+    pub ioctl_code: u32,
+    pub in_len: u32,
+    pub in_ptr: u64,
+    pub out_len: u32,
+    pub bytes_returned: u32,
+    pub out_ptr: u64,
+    pub nt_status: i32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbNtSyscall {
+    pub ssn: u32,
+    pub nt_status: i32,
+    pub args: [u64; 11],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UnicodeString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub _pad: u32,
+    pub buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IoStatusBlock {
+    pub status: i64,
+    pub information: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub _pad0: u32,
+    pub root_directory: u64,
+    pub object_name: u64,
+    pub attributes: u32,
+    pub _pad1: u32,
+    pub security_descriptor: u64,
+    pub security_quality_of_service: u64,
+}
+
+/// Copy a UTF-8 string into a fixed NUL-terminated byte buffer.
+pub fn copy_str_to_fixed<const N: usize>(dst: &mut [u8; N], src: &str) {
+    dst.fill(0);
+    let bytes = src.as_bytes();
+    let n = bytes.len().min(N.saturating_sub(1));
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
+/// Read a NUL-terminated ASCII/UTF-8 string from a fixed byte buffer.
+pub fn fixed_bytes_to_str(buf: &[u8]) -> &str {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    core::str::from_utf8(&buf[..end]).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uapi_struct_sizes_match_c_abi() {
+        assert_eq!(core::mem::size_of::<GbLoadDriver>(), 280);
+        assert_eq!(core::mem::size_of::<GbUnloadDriver>(), 128);
+        assert_eq!(core::mem::size_of::<GbDeviceIoctl>(), 168);
+        assert_eq!(core::mem::size_of::<GbNtSyscall>(), 96);
+        assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
+        assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
+        assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);
+    }
+}

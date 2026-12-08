@@ -1,3 +1,6 @@
+# Rust build artifacts
+/target/
+
 # Kernel module build artifacts
 *.o
 *.ko
@@ -12,10 +15,7 @@
 .modules.order.cmd
 .*.cmd
 
-# Userspace & test binaries
-tools/gbctl/gbctl
-tools/gbexec/gbexec
-tests/test_pe_parser
+# Sample Windows binaries
 samples/hello_drv/*.sys
 samples/hello_drv/*.o
 samples/hello_drv/*.obj

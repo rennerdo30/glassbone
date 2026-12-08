@@ -1,4 +1,5 @@
 KDIR ?= /lib/modules/$(shell uname -r)/build
+CARGO ?= cargo
 
 .PHONY: all module tools sample test clean
 
@@ -8,21 +9,17 @@ module:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel modules
 
 tools:
-	$(MAKE) -C tools/gbctl
-	$(MAKE) -C tools/gbexec
+	$(CARGO) build --release --offline
 
 sample:
 	$(MAKE) -C samples/hello_drv
 	$(MAKE) -C samples/hello_app
 
 test:
-	$(CC) -O2 -Wall -Wextra -Iinclude -Ikernel tests/test_pe_parser.c kernel/pe_loader.c -o tests/test_pe_parser
-	./tests/test_pe_parser
+	$(CARGO) test --offline
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel clean 2>/dev/null || true
-	$(MAKE) -C tools/gbctl clean
-	$(MAKE) -C tools/gbexec clean
+	$(CARGO) clean 2>/dev/null || true
 	$(MAKE) -C samples/hello_drv clean
 	$(MAKE) -C samples/hello_app clean
-	rm -f tests/test_pe_parser
