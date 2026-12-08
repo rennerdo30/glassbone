@@ -1,0 +1,28 @@
+# Kernel module build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.order
+*.symvers
+.tmp_versions/
+.Module.symvers.cmd
+.modules.order.cmd
+.*.cmd
+
+# Userspace & test binaries
+tools/gbctl/gbctl
+tests/test_pe_parser
+samples/hello_drv/*.sys
+samples/hello_drv/*.o
+samples/hello_drv/*.obj
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
