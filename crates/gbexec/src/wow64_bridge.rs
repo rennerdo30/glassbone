@@ -456,6 +456,9 @@ enum BridgeAction {
     D3dKmt {
         name: String,
     },
+    Dpapi {
+        name: String,
+    },
     Win64Forward {
         target: u64,
         nargs: u8,
@@ -1008,6 +1011,28 @@ pub fn register_pe32_export(
             );
         }
         return (register_action(label, BridgeAction::RetZero), 4);
+    }
+
+    // 1d. Clean-room DPAPI LSASS RPC boundary (SysWOW64\dpapi.dll)
+    if lower == "dpapi.dll"
+        && let ImportSymbol::Name(name) = sym
+    {
+        let ab = match name {
+            "CryptProtectDataNoUI" | "CryptUnprotectDataNoUI" => 36,
+            "CryptProtectMemory" | "CryptUnprotectMemory" => 12,
+            "CryptUpdateProtectedState" | "iCryptIdentifyProtection" => 20,
+            "CryptResetMachineCredentials" => 4,
+            _ => fallback_arg_bytes,
+        };
+        return (
+            register_action(
+                label,
+                BridgeAction::Dpapi {
+                    name: name.to_string(),
+                },
+            ),
+            ab,
+        );
     }
 
     // 2. Special 32-bit struct-adapting or pointer-returning APIs
@@ -1980,6 +2005,7 @@ unsafe extern "C" fn gb_wow64_bridge_dispatch(bridge_id: u32, args32: *const u32
             opengl32::dispatch_wow64_gl(&name, sig, args32)
         },
         BridgeAction::D3dKmt { name } => unsafe { d3dkmt::dispatch_d3dkmt_32(&name, args32) },
+        BridgeAction::Dpapi { name } => unsafe { crate::dpapi::dispatch_dpapi_32(&name, args32) },
         BridgeAction::Win64Forward {
             target,
             nargs,

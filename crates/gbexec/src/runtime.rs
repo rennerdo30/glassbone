@@ -462,7 +462,56 @@ pub unsafe fn handle_nt_alloc_vm(args: &[u64; 11]) -> i32 {
     unsafe { handle_nt_alloc_vm_aligned(args, 0x10000) }
 }
 
+pub fn untrack_vm_range(base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    if len == 0 {
+        return;
+    }
+    if let Ok(mut g) = VM_RESERVATIONS.lock()
+        && let Some(m) = g.as_mut()
+    {
+        let overlapping: Vec<(usize, usize)> = m
+            .iter()
+            .filter_map(|(&s, &l)| {
+                let e = s.saturating_add(l);
+                if s < end && e > base {
+                    Some((s, l))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (s, l) in overlapping {
+            m.remove(&s);
+            let e = s.saturating_add(l);
+            if s < base {
+                m.insert(s, base - s);
+            }
+            if e > end {
+                m.insert(end, e - end);
+            }
+        }
+    }
+}
+
+pub fn track_vm_reservation(base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    untrack_vm_range(base, len);
+    if let Ok(mut g) = VM_RESERVATIONS.lock() {
+        g.get_or_insert_with(HashMap::new).insert(base, len);
+    }
+}
+
+fn is_current_process_handle(h: u64) -> bool {
+    h == u64::MAX || h == 0xFFFF_FFFF || h == 0
+}
+
 pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> i32 {
+    if !is_current_process_handle(args[0]) {
+        return STATUS_SUCCESS;
+    }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[3] as *mut u64;
     let alloc_type = args[4] as u32;
@@ -545,13 +594,23 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
     // (required by mimalloc / PartitionAlloc / tier0 aligned-segment allocators).
     if hint_u64 != 0 && (alloc_type & MEM_RESERVE) != 0 {
         const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
-        let req_base = (hint_u64 as usize) & !0xFFFF;
+        const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+        let req_base = if (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+            (hint_u64 as usize) & !4095
+        } else {
+            (hint_u64 as usize) & !0xFFFF
+        };
+        let fix_flag = if (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+            MAP_FIXED
+        } else {
+            MAP_FIXED_NOREPLACE
+        };
         let m = unsafe {
             mmap(
                 req_base as *mut c_void,
                 aligned,
                 prot,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                MAP_PRIVATE | MAP_ANONYMOUS | fix_flag,
                 -1,
                 0,
             )
@@ -562,9 +621,7 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
             }
             return STATUS_CONFLICTING_ADDRESSES;
         }
-        if let Ok(mut g) = VM_RESERVATIONS.lock() {
-            g.get_or_insert_with(HashMap::new).insert(req_base, aligned);
-        }
+        track_vm_reservation(req_base, aligned);
         unsafe {
             *base_ptr = req_base as u64;
             *size_ptr = aligned as u64;
@@ -674,6 +731,9 @@ pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
 }
 
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
+    if !is_current_process_handle(args[0]) {
+        return STATUS_SUCCESS;
+    }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[2] as *mut u64;
     let free_type = args[3] as u32;
@@ -693,10 +753,30 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
         eprintln!("[gbexec-vm] FreeVM(base={base:#x}, size={req_sz:#x}, type={free_type:#x})");
     }
     let page_base = (base as usize) & !4095;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
     const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
     const SYS_MADVISE: i64 = 28;
     const MADV_DONTNEED: i64 = 4;
+    if (free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS)) != 0 {
+        // Windows 10/11 placeholder split (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) or coalesce
+        // (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS): keep virtual address space reserved as
+        // PROT_NONE so subsequent MEM_REPLACE_PLACEHOLDER allocations/mappings succeed cleanly.
+        let page_end = ((base as usize) + req_sz + 4095) & !4095;
+        let len = page_end.saturating_sub(page_base).max(4096);
+        unsafe {
+            syscall(SYS_MADVISE, page_base as i64, len as i64, MADV_DONTNEED);
+            mprotect(page_base as *mut c_void, len, 0);
+            *base_ptr = page_base as u64;
+            if !size_ptr.is_null() {
+                *size_ptr = len as u64;
+            }
+        }
+        track_vm_reservation(page_base, len);
+        clear_guard_pages(page_base, len);
+        return STATUS_SUCCESS;
+    }
     if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
         // Keep virtual range reserved (do NOT unmap) so subsequent MEM_COMMIT succeeds,
         // and discard backing pages with MADV_DONTNEED so recommit yields zero-filled memory
@@ -722,8 +802,9 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
         }
     } else {
         // On Windows NT, MEM_RELEASE with RegionSize==0 unmaps the entire tracked reservation,
-        // while a non-zero RegionSize (used by ntdll Segment Heap to trim a reservation) unmaps
-        // only the requested byte range!
+        // while a non-zero RegionSize (used by ntdll Segment Heap / PartitionAlloc to trim a
+        // reservation head, tail, or middle) unmaps only the requested byte range and subtracts
+        // that interval from any overlapping tracked reservation.
         let len = if req_sz == 0 {
             let tracked = VM_RESERVATIONS
                 .lock()
@@ -734,13 +815,7 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
         } else {
             let page_end = ((base as usize) + req_sz + 4095) & !4095;
             let req_len = page_end.saturating_sub(page_base).max(4096);
-            if let Ok(mut g) = VM_RESERVATIONS.lock()
-                && let Some(m) = g.as_mut()
-                && let Some(tracked) = m.remove(&page_base)
-                && tracked > req_len
-            {
-                m.insert(page_base + req_len, tracked - req_len);
-            }
+            untrack_vm_range(page_base, req_len);
             req_len
         };
         unsafe {
@@ -756,6 +831,9 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
 }
 
 pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
+    if !is_current_process_handle(args[0]) {
+        return STATUS_SUCCESS;
+    }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[2] as *mut u64;
     let new_prot = args[3] as u32;

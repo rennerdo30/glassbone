@@ -104,6 +104,8 @@ static NTDLL32_KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 =
 static KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NTDLL_RTL_ALLOCATE_HEAP_ADDR: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+static NTDLL32_RTL_ALLOCATE_HEAP_ADDR: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 /// Allocate memory directly from the real Windows `PEB->ProcessHeap` via unmodified
 /// `ntdll!RtlAllocateHeap` so callers can safely free it with Windows `LocalFree()`.
@@ -125,6 +127,27 @@ pub fn alloc_win_process_heap(size: usize) -> *mut u8 {
     };
     sud_set(prev);
     p
+}
+
+/// Allocate memory directly from the 32-bit WoW64 `PEB32->ProcessHeap` via unmodified
+/// `SysWOW64\ntdll.dll!RtlAllocateHeap` so 32-bit callers can free it with `LocalFree()`.
+pub fn alloc_win32_process_heap(size: usize) -> u32 {
+    let fn32 = NTDLL32_RTL_ALLOCATE_HEAP_ADDR.load(Ordering::Acquire);
+    let peb32 = nt_syscalls::get_peb32_address();
+    if fn32 == 0 || peb32 == 0 {
+        return 0;
+    }
+    let heap32 = unsafe { *((peb32 as *const u8).add(0x18) as *const u32) };
+    if heap32 == 0 {
+        return 0;
+    }
+    wow64_bridge::call_win32_stdcall4(
+        fn32,
+        heap32,
+        0x0000_0008, /* HEAP_ZERO_MEMORY */
+        size.max(1) as u32,
+        0,
+    ) as u32
 }
 static NEXT_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
 static FULL_WINDOWS_MODE: AtomicU32 = AtomicU32::new(0);
@@ -396,10 +419,39 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
     }
     let main_base = MAIN_IMAGE_BASE.load(Ordering::Relaxed);
     let rel = rip.wrapping_sub(main_base);
+    let pid = unsafe { runtime::getpid() };
     let _ = writeln!(
         std::io::stderr(),
-        "\n[gbexec] CRASH sig={sig} CS=0x{cs:x} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
+        "\n[gbexec] CRASH pid={pid} sig={sig} CS=0x{cs:x} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
     );
+    if sig == SIGSEGV
+        && cr2 >= 0x10000
+        && let Ok(maps) = std::fs::read_to_string("/proc/self/maps")
+    {
+        let mut prev: Option<&str> = None;
+        for line in maps.lines() {
+            if let Some(range) = line.split_whitespace().next()
+                && let Some((s_hex, e_hex)) = range.split_once('-')
+                && let (Ok(s), Ok(e)) = (
+                    u64::from_str_radix(s_hex, 16),
+                    u64::from_str_radix(e_hex, 16),
+                )
+            {
+                if cr2 >= s && cr2 < e {
+                    let _ = writeln!(std::io::stderr(), "  CR2-vma: {line}");
+                    break;
+                }
+                if s > cr2 {
+                    if let Some(p) = prev {
+                        let _ = writeln!(std::io::stderr(), "  CR2-unmapped prev: {p}");
+                    }
+                    let _ = writeln!(std::io::stderr(), "  CR2-unmapped next: {line}");
+                    break;
+                }
+                prev = Some(line);
+            }
+        }
+    }
     let _ = writeln!(
         std::io::stderr(),
         "  RAX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x} RBX=0x{:016x}",
@@ -3042,6 +3094,10 @@ fn main() -> ExitCode {
                     let wow64_trans = exp32("Wow64Transition");
                     if wow64_trans != 0 {
                         runtime::NTDLL32_WOW64_TRANSITION_VA.store(wow64_trans, Ordering::Release);
+                    }
+                    let rtl_alloc32 = exp32("RtlAllocateHeap");
+                    if rtl_alloc32 != 0 {
+                        NTDLL32_RTL_ALLOCATE_HEAP_ADDR.store(rtl_alloc32 as u32, Ordering::Release);
                     }
                     if shared[1] != 0 {
                         NTDLL32_KI_USER_EXC_DISP_ADDR.store(shared[1], Ordering::Release);

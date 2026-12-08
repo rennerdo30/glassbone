@@ -17,15 +17,107 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+const DPAPI_HDR_LEN: usize = 0x34;
 const MAGIC: &[u8; 8] = b"GBDPAPI1";
 const SALT_LEN: usize = 16;
 const TAG_LEN: usize = 32;
+
+/// Standard 52-byte Windows DPAPI envelope header validated by unmodified Windows 11
+/// `crypt32.dll!CryptUnprotectData` before dispatching to `dpapi.dll!CryptUnprotectDataNoUI`:
+/// - `+0x00`: version = 1
+/// - `+0x04`: DPAPI provider GUID `{DF9D8CD0-1501-11D1-8C7A-00C04FC297EB}`
+/// - `+0x14`: master-key version (1) + zeroed 16-byte GUID slot
+/// - `+0x28`: `dwFlags = 0` (no UI prompt flags)
+/// - `+0x2C`: `cbDescription = 2` (1 NUL UTF-16LE wchar at `+0x30`)
+/// - `+0x30`: `u16(0)` + 2 zero pad bytes
+const DPAPI_ENVELOPE_HDR: [u8; DPAPI_HDR_LEN] = [
+    0x01, 0x00, 0x00, 0x00, // +0x00: dwVersion = 1
+    0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15, 0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97,
+    0xEB, // +0x04: guidProvider
+    0x01, 0x00, 0x00, 0x00, // +0x14: dwMasterKeyVersion = 1
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, // +0x18: guidMasterKey
+    0x00, 0x00, 0x00, 0x00, // +0x28: dwFlags = 0
+    0x02, 0x00, 0x00, 0x00, // +0x2C: cbDescription = 2 (NUL wchar)
+    0x00, 0x00, 0x00, 0x00, // +0x30: L"\0" + pad
+];
+
+fn protect_blob_bytes(plain: &[u8], descr_bytes: &[u8], entropy: &[u8]) -> Vec<u8> {
+    let mut salt = [0u8; SALT_LEN];
+    read_urandom(&mut salt);
+
+    let mut payload = Vec::with_capacity(4 + descr_bytes.len() + plain.len());
+    payload.extend_from_slice(&(descr_bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(descr_bytes);
+    payload.extend_from_slice(plain);
+
+    let key = master_key();
+    xor_keystream(key, &salt, entropy, &mut payload);
+    let tag = hmac_sha256(key, &[b"mac", MAGIC, &salt, entropy, &payload]);
+
+    let mut out_vec =
+        Vec::with_capacity(DPAPI_HDR_LEN + MAGIC.len() + SALT_LEN + TAG_LEN + payload.len());
+    out_vec.extend_from_slice(&DPAPI_ENVELOPE_HDR);
+    out_vec.extend_from_slice(MAGIC);
+    out_vec.extend_from_slice(&salt);
+    out_vec.extend_from_slice(&tag);
+    out_vec.extend_from_slice(&payload);
+    out_vec
+}
+
+fn unprotect_blob_bytes(blob: &[u8], entropy: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let body = if blob.len() >= DPAPI_HDR_LEN + MAGIC.len()
+        && &blob[DPAPI_HDR_LEN..DPAPI_HDR_LEN + MAGIC.len()] == MAGIC
+    {
+        &blob[DPAPI_HDR_LEN..]
+    } else if blob.len() >= MAGIC.len() && &blob[..MAGIC.len()] == MAGIC {
+        blob
+    } else {
+        return None;
+    };
+    let hdr_len = MAGIC.len() + SALT_LEN + TAG_LEN;
+    if body.len() < hdr_len + 4 {
+        return None;
+    }
+    let salt = &body[MAGIC.len()..MAGIC.len() + SALT_LEN];
+    let want_tag = &body[MAGIC.len() + SALT_LEN..hdr_len];
+    let ciphertext = &body[hdr_len..];
+
+    let key = master_key();
+    let got_tag = hmac_sha256(key, &[b"mac", MAGIC, salt, entropy, ciphertext]);
+    let mut diff = 0u8;
+    for (a, b) in want_tag.iter().zip(got_tag.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+
+    let mut payload = ciphertext.to_vec();
+    xor_keystream(key, salt, entropy, &mut payload);
+    if payload.len() < 4 {
+        return None;
+    }
+    let descr_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if 4 + descr_len > payload.len() {
+        return None;
+    }
+    let descr_bytes = payload[4..4 + descr_len].to_vec();
+    let plain = payload[4 + descr_len..].to_vec();
+    Some((descr_bytes, plain))
+}
 
 #[repr(C)]
 struct DataBlob {
     cb_data: u32,
     _pad: u32,
     pb_data: *mut u8,
+}
+
+#[repr(C)]
+struct DataBlob32 {
+    cb_data: u32,
+    pb_data: u32,
 }
 
 /* ---------------- Pure-Rust Zero-Dep SHA-256 + HMAC-SHA256 ---------------- */
@@ -309,24 +401,7 @@ unsafe extern "win64" fn dpapi_protect_data_no_ui(
         }
     }
 
-    let mut salt = [0u8; SALT_LEN];
-    read_urandom(&mut salt);
-
-    let mut payload = Vec::with_capacity(4 + descr_bytes.len() + plain.len());
-    payload.extend_from_slice(&(descr_bytes.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&descr_bytes);
-    payload.extend_from_slice(plain);
-
-    let key = master_key();
-    xor_keystream(key, &salt, entropy, &mut payload);
-    let tag = hmac_sha256(key, &[b"mac", MAGIC, &salt, entropy, &payload]);
-
-    let mut out_vec = Vec::with_capacity(MAGIC.len() + SALT_LEN + TAG_LEN + payload.len());
-    out_vec.extend_from_slice(MAGIC);
-    out_vec.extend_from_slice(&salt);
-    out_vec.extend_from_slice(&tag);
-    out_vec.extend_from_slice(&payload);
-
+    let out_vec = protect_blob_bytes(plain, &descr_bytes, entropy);
     let out_ptr = alloc_local_copy(&out_vec);
     if out_ptr.is_null() {
         return 0;
@@ -356,40 +431,14 @@ unsafe extern "win64" fn dpapi_unprotect_data_no_ui(
     if p_data_out.is_null() {
         return 0;
     }
-    let hdr_len = MAGIC.len() + SALT_LEN + TAG_LEN;
-    if blob.len() < hdr_len + 4 || &blob[..8] != MAGIC {
-        return 0;
-    }
-    let salt = &blob[8..8 + SALT_LEN];
-    let want_tag = &blob[8 + SALT_LEN..hdr_len];
-    let ciphertext = &blob[hdr_len..];
     let entropy = unsafe { read_blob(p_opt_entropy) }.unwrap_or(&[]);
-
-    let key = master_key();
-    let got_tag = hmac_sha256(key, &[b"mac", MAGIC, salt, entropy, ciphertext]);
-    let mut diff = 0u8;
-    for (a, b) in want_tag.iter().zip(got_tag.iter()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
+    let Some((descr_bytes, plain)) = unprotect_blob_bytes(blob, entropy) else {
         return 0;
-    }
-
-    let mut payload = ciphertext.to_vec();
-    xor_keystream(key, salt, entropy, &mut payload);
-    if payload.len() < 4 {
-        return 0;
-    }
-    let descr_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    if 4 + descr_len > payload.len() {
-        return 0;
-    }
-    let descr_bytes = &payload[4..4 + descr_len];
-    let plain = &payload[4 + descr_len..];
+    };
 
     if !ppsz_data_descr.is_null() {
         if descr_bytes.len() >= 2 {
-            let dp = alloc_local_copy(descr_bytes) as *mut u16;
+            let dp = alloc_local_copy(&descr_bytes) as *mut u16;
             unsafe { *ppsz_data_descr = dp };
         } else {
             let empty = alloc_local_copy(&[0u8, 0u8]) as *mut u16;
@@ -397,7 +446,7 @@ unsafe extern "win64" fn dpapi_unprotect_data_no_ui(
         }
     }
 
-    let out_ptr = alloc_local_copy(plain);
+    let out_ptr = alloc_local_copy(&plain);
     if out_ptr.is_null() {
         return 0;
     }
@@ -445,4 +494,122 @@ pub fn resolve_dpapi_shim(dll: &str, sym: &str) -> Option<u64> {
         _ => return None,
     };
     Some(addr as u64)
+}
+
+/* ---------------- Win32 (WoW64 PE32) `dpapi.dll` Dispatcher ---------------- */
+
+unsafe fn read_blob32(addr: u32) -> Option<&'static [u8]> {
+    if addr == 0 {
+        return None;
+    }
+    let b = unsafe { &*(addr as usize as *const DataBlob32) };
+    if b.cb_data == 0 {
+        return Some(&[]);
+    }
+    if b.pb_data == 0 || b.cb_data > (64 << 20) {
+        return None;
+    }
+    Some(unsafe {
+        core::slice::from_raw_parts(b.pb_data as usize as *const u8, b.cb_data as usize)
+    })
+}
+
+fn alloc_local32_copy(bytes: &[u8]) -> u32 {
+    let len = bytes.len().max(1);
+    let ptr32 = crate::alloc_win32_process_heap(len);
+    if ptr32 != 0 && !bytes.is_empty() {
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), ptr32 as usize as *mut u8, bytes.len()) };
+    }
+    ptr32
+}
+
+pub unsafe fn dispatch_dpapi_32(sym: &str, args: *const u32) -> u64 {
+    let a = |i: usize| -> u32 { unsafe { *args.add(i) } };
+    match sym {
+        "CryptProtectDataNoUI" => {
+            let p_in = a(0);
+            let sz_descr = a(1);
+            let p_ent = a(2);
+            let p_out = a(8);
+            let Some(plain) = (unsafe { read_blob32(p_in) }) else {
+                return 0;
+            };
+            if p_out == 0 {
+                return 0;
+            }
+            let entropy = unsafe { read_blob32(p_ent) }.unwrap_or(&[]);
+            let mut descr_bytes = Vec::new();
+            if sz_descr != 0 {
+                let p = sz_descr as usize as *const u16;
+                let mut i = 0usize;
+                while i < 4096 {
+                    let u = unsafe { *p.add(i) };
+                    descr_bytes.extend_from_slice(&u.to_le_bytes());
+                    i += 1;
+                    if u == 0 {
+                        break;
+                    }
+                }
+            }
+            let out_vec = protect_blob_bytes(plain, &descr_bytes, entropy);
+            let out_ptr = alloc_local32_copy(&out_vec);
+            if out_ptr == 0 {
+                return 0;
+            }
+            let dst = p_out as usize as *mut DataBlob32;
+            unsafe {
+                (*dst).cb_data = out_vec.len() as u32;
+                (*dst).pb_data = out_ptr;
+            }
+            1
+        }
+        "CryptUnprotectDataNoUI" => {
+            let p_in = a(0);
+            let ppsz_descr = a(1);
+            let p_ent = a(2);
+            let p_out = a(8);
+            let Some(blob) = (unsafe { read_blob32(p_in) }) else {
+                return 0;
+            };
+            if p_out == 0 {
+                return 0;
+            }
+            let entropy = unsafe { read_blob32(p_ent) }.unwrap_or(&[]);
+            let Some((descr_bytes, plain)) = unprotect_blob_bytes(blob, entropy) else {
+                return 0;
+            };
+            if ppsz_descr != 0 {
+                let dp = if descr_bytes.len() >= 2 {
+                    alloc_local32_copy(&descr_bytes)
+                } else {
+                    alloc_local32_copy(&[0u8, 0u8])
+                };
+                unsafe { *(ppsz_descr as usize as *mut u32) = dp };
+            }
+            let out_ptr = alloc_local32_copy(&plain);
+            if out_ptr == 0 {
+                return 0;
+            }
+            let dst = p_out as usize as *mut DataBlob32;
+            unsafe {
+                (*dst).cb_data = plain.len() as u32;
+                (*dst).pb_data = out_ptr;
+            }
+            1
+        }
+        "CryptProtectMemory" | "CryptUnprotectMemory" => {
+            let p_data = a(0);
+            let cb_data = a(1);
+            if p_data == 0 || cb_data == 0 || cb_data > (64 << 20) {
+                return 0;
+            }
+            let slice = unsafe {
+                core::slice::from_raw_parts_mut(p_data as usize as *mut u8, cb_data as usize)
+            };
+            xor_keystream(master_key(), b"mem-protect-salt", b"", slice);
+            1
+        }
+        "CryptUpdateProtectedState" => 1,
+        _ => 0,
+    }
 }

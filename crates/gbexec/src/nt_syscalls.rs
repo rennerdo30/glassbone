@@ -21,8 +21,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -633,20 +634,44 @@ impl NtState {
         let _ = std::fs::create_dir_all(&roaming_app);
         let _ = std::fs::create_dir_all(&docs_dir);
         let to_win = |p: &Path| format!("Z:{}", p.to_string_lossy().replace('/', "\\"));
+        let prof_w = to_win(&profile_linux);
         let local_w = to_win(&local_app);
         let roaming_w = to_win(&roaming_app);
         let docs_w = to_win(&docs_dir);
+        let put_expand_sz = |map: &mut HashMap<(String, String), (u32, Vec<u8>)>,
+                             key: &str,
+                             name: &str,
+                             val: &str| {
+            let mut bytes = Vec::with_capacity((val.len() + 1) * 2);
+            for u in val.encode_utf16().chain(core::iter::once(0)) {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            map.insert(
+                (key.to_ascii_lowercase(), name.to_ascii_lowercase()),
+                (2, bytes), // REG_EXPAND_SZ
+            );
+        };
+        for sid in ["s-1-5-21-0-0-0-1000", "s-1-5-21-1000-1000-1000-1001"] {
+            let pk = format!(
+                "\\registry\\machine\\software\\microsoft\\windows nt\\currentversion\\profilelist\\{sid}"
+            );
+            put_expand_sz(&mut reg_values, &pk, "ProfileImagePath", &prof_w);
+            put_dw(&mut reg_values, &pk, "Flags", 0);
+            put_dw(&mut reg_values, &pk, "State", 0);
+        }
         for base in [
             "\\registry\\user\\.default\\software\\microsoft\\windows\\currentversion\\explorer",
             "\\registry\\user\\s-1-5-21-0-0-0-1000\\software\\microsoft\\windows\\currentversion\\explorer",
             "\\registry\\user\\s-1-5-21-1000-1000-1000-1001\\software\\microsoft\\windows\\currentversion\\explorer",
         ] {
-            for sub in ["shell folders", "user shell folders"] {
-                let k = format!("{base}\\{sub}");
-                put_sz(&mut reg_values, &k, "Local AppData", &local_w);
-                put_sz(&mut reg_values, &k, "AppData", &roaming_w);
-                put_sz(&mut reg_values, &k, "Personal", &docs_w);
-            }
+            let sf = format!("{base}\\shell folders");
+            put_sz(&mut reg_values, &sf, "Local AppData", &local_w);
+            put_sz(&mut reg_values, &sf, "AppData", &roaming_w);
+            put_sz(&mut reg_values, &sf, "Personal", &docs_w);
+            let usf = format!("{base}\\user shell folders");
+            put_expand_sz(&mut reg_values, &usf, "Local AppData", &local_w);
+            put_expand_sz(&mut reg_values, &usf, "AppData", &roaming_w);
+            put_expand_sz(&mut reg_values, &usf, "Personal", &docs_w);
         }
 
         Self {
@@ -1336,7 +1361,7 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         return STATUS_SUCCESS;
     }
 
-    let want_write = (desired_access & 0x4000_0002) != 0 || create_disp != 1;
+    let want_write = (desired_access & 0x5000_0006) != 0 || create_disp != 1;
     let mut oo = OpenOptions::new();
     oo.read(true);
     match create_disp {
@@ -1717,7 +1742,20 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         }
         let mut f = unsafe { File::from_raw_fd(dup_fd) };
         let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-        let (st_v, n) = match f.read(slice) {
+        let res = if !byte_off_ptr.is_null() {
+            let off = unsafe { *byte_off_ptr };
+            if off >= 0 {
+                match f.read_at(slice, off as u64) {
+                    Err(e) if e.raw_os_error() == Some(29) => f.read(slice), // ESPIPE
+                    other => other,
+                }
+            } else {
+                f.read(slice)
+            }
+        } else {
+            f.read(slice)
+        };
+        let (st_v, n) = match res {
             Ok(0) if len > 0 => (eof_status, 0),
             Ok(n) => (STATUS_SUCCESS, n),
             Err(_) => (eof_status, 0),
@@ -1734,14 +1772,21 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
 
     // Synchronous read WITHOUT holding the global NT_STATE lock!
     let mut f = unsafe { File::from_raw_fd(dup_fd) };
-    if !byte_off_ptr.is_null() {
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    let res = if !byte_off_ptr.is_null() {
         let off = unsafe { *byte_off_ptr };
         if off >= 0 {
-            let _ = f.seek(SeekFrom::Start(off as u64));
+            match f.read_at(slice, off as u64) {
+                Err(e) if e.raw_os_error() == Some(29) => f.read(slice), // ESPIPE
+                other => other,
+            }
+        } else {
+            f.read(slice)
         }
-    }
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    let (st_v, n) = match f.read(slice) {
+    } else {
+        f.read(slice)
+    };
+    let (st_v, n) = match res {
         Ok(0) if len > 0 => (eof_status, 0),
         Ok(n) => (STATUS_SUCCESS, n),
         Err(_) => (eof_status, 0),
@@ -1805,15 +1850,23 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_HANDLE;
     }
     let mut f = unsafe { File::from_raw_fd(dup_fd) };
-    if !byte_off_ptr.is_null() {
+    let res = if !byte_off_ptr.is_null() {
         let off = unsafe { *byte_off_ptr };
         if off >= 0 {
-            let _ = f.seek(SeekFrom::Start(off as u64));
+            match f.write_at(slice, off as u64) {
+                Err(e) if e.raw_os_error() == Some(29) => f.write(slice), // ESPIPE
+                other => other,
+            }
         } else if off == -1 {
             let _ = f.seek(SeekFrom::End(0));
+            f.write(slice)
+        } else {
+            f.write(slice)
         }
-    }
-    let (st_v, n) = match f.write(slice) {
+    } else {
+        f.write(slice)
+    };
+    let (st_v, n) = match res {
         Ok(n) => (STATUS_SUCCESS, n),
         Err(_) => (STATUS_ACCESS_DENIED, 0),
     };
@@ -2765,7 +2818,64 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     } else {
         0
     };
-    let mapped = if let Some(fd) = fd_opt {
+    let mapped = if req_base == 0 && zero_bits == 0 {
+        // Windows NT guarantees 64KB (dwAllocationGranularity) alignment for all mapped views.
+        let raw_rsv = unsafe {
+            mmap(
+                ptr::null_mut(),
+                aligned + 0x10000,
+                0,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw_rsv == MAP_FAILED {
+            return STATUS_ACCESS_DENIED;
+        }
+        let raw_addr = raw_rsv as usize;
+        let aligned_addr = (raw_addr + 0xFFFF) & !0xFFFF;
+        if aligned_addr > raw_addr {
+            unsafe { munmap(raw_rsv, aligned_addr - raw_addr) };
+        }
+        let tail_start = aligned_addr + aligned;
+        let tail_end = raw_addr + aligned + 0x10000;
+        if tail_end > tail_start {
+            unsafe { munmap(tail_start as *mut c_void, tail_end - tail_start) };
+        }
+        let m = if let Some(fd) = fd_opt {
+            let flags = (if (prot_win & 0xFF) == 0x08 {
+                MAP_PRIVATE
+            } else {
+                MAP_SHARED
+            }) | crate::runtime::MAP_FIXED;
+            unsafe {
+                mmap(
+                    aligned_addr as *mut c_void,
+                    aligned,
+                    prot,
+                    flags,
+                    fd,
+                    off as i64,
+                )
+            }
+        } else {
+            unsafe {
+                mmap(
+                    aligned_addr as *mut c_void,
+                    aligned,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | crate::runtime::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            }
+        };
+        if m == MAP_FAILED {
+            unsafe { munmap(aligned_addr as *mut c_void, aligned) };
+        }
+        m
+    } else if let Some(fd) = fd_opt {
         let flags = (if (prot_win & 0xFF) == 0x08 {
             MAP_PRIVATE
         } else {
@@ -2796,6 +2906,9 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     if mapped == MAP_FAILED {
         return STATUS_ACCESS_DENIED;
     }
+    if req_base != 0 {
+        crate::runtime::untrack_vm_range(mapped as usize, aligned);
+    }
     with_nt(|st| {
         st.mapped_views.insert(mapped as usize, aligned);
     });
@@ -2808,8 +2921,13 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
-fn nt_unmap_view_of_section(args: &[u64; 11]) -> i32 {
+fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
+    let proc_h = args[0];
+    if proc_h != u64::MAX && proc_h != 0xFFFF_FFFF && proc_h != 0 {
+        return STATUS_SUCCESS;
+    }
     let base = args[1] as usize;
+    let flags = if is_ex { args[2] as u32 } else { 0 };
     let (sz_opt, img_name) = with_nt(|st| {
         let mut name = None;
         if let Some(pos) = st
@@ -2830,7 +2948,22 @@ fn nt_unmap_view_of_section(args: &[u64; 11]) -> i32 {
         );
     }
     if let Some(sz) = sz_opt {
-        unsafe { munmap(base as *mut c_void, sz) };
+        const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+        if (flags & MEM_PRESERVE_PLACEHOLDER) != 0 {
+            let _ = unsafe {
+                mmap(
+                    base as *mut c_void,
+                    sz,
+                    0,
+                    MAP_PRIVATE | MAP_ANONYMOUS | crate::runtime::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            crate::runtime::track_vm_reservation(base, sz);
+        } else {
+            unsafe { munmap(base as *mut c_void, sz) };
+        }
     }
     STATUS_SUCCESS
 }
@@ -3734,7 +3867,18 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                     && let Some(c) = g.as_mut()
                 {
                     match c.try_wait() {
-                        Ok(Some(es)) => es.code().unwrap_or(0) as u32,
+                        Ok(Some(es)) => {
+                            if let Some(code) = es.code() {
+                                code as u32
+                            } else {
+                                match es.signal() {
+                                    Some(11 | 7) => 0xC000_0005u32, // STATUS_ACCESS_VIOLATION
+                                    Some(4) => 0xC000_001Du32,      // STATUS_ILLEGAL_INSTRUCTION
+                                    Some(6) => 0xC000_0409u32,      // STATUS_STACK_BUFFER_OVERRUN
+                                    _ => 0xC000_0001u32,            // STATUS_UNSUCCESSFUL
+                                }
+                            }
+                        }
                         _ => 259u32, // STILL_ACTIVE
                     }
                 } else if Path::new(&format!("/proc/{pid}")).exists() {
@@ -5860,7 +6004,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             mapped[9] = args[6]; // Win32Protect
             nt_map_view_of_section(&mapped)
         }
-        "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => nt_unmap_view_of_section(args),
+        "NtUnmapViewOfSection" => nt_unmap_view_of_section(args, false),
+        "NtUnmapViewOfSectionEx" => nt_unmap_view_of_section(args, true),
         "NtQuerySection" => {
             let sec_h = args[0];
             ensure_remote_handle_imported(sec_h);
