@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gbgui"
+version = "0.2.0"
+dependencies = [
+ "glassbone-uapi",
+]
+
+[[package]]
 name = "glassbone-pe"
 version = "0.2.0"
 

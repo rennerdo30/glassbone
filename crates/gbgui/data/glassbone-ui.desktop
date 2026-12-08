@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Glassbone Control Center
+GenericName=Windows compatibility control center
+Comment=Manage glassbone.ko, run Windows programs and Ring-0 drivers natively
+Exec=glassbone-ui
+Icon=glassbone
+Terminal=false
+Categories=System;Emulator;
+Keywords=windows;exe;sys;driver;glassbone;wine;
+StartupWMClass=glassbone-ui

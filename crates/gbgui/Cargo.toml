@@ -1,0 +1,13 @@
+[package]
+name = "gbgui"
+description = "Glassbone Control Center: native Wayland desktop UI for glassbone.ko, gbexec and gbctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gbgui"
+path = "src/main.rs"
+
+[dependencies]
+glassbone-uapi = { path = "../glassbone-uapi" }
