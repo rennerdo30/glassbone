@@ -1,6 +1,7 @@
 //! Clean-room `extern "win64"` `USER32.dll` window manager and Win32 message loop
 //! backed directly by Glassbone's zero-dependency Wayland client.
 
+use crate::fonts;
 use crate::gdi32::{
     GdiObject, WinRect, colorref_to_xrgb, draw_text_raw, draw_text_w_in_rect, fill_rect_raw,
     lookup_obj,
@@ -76,6 +77,7 @@ pub struct GdiDcState {
     pub pen_width: i32,
     pub font_handle: *mut c_void,
     pub font_scale: u32,
+    pub font_bold: bool,
     pub text_color: u32,
     pub bk_color: u32,
     pub bk_mode: i32,
@@ -90,7 +92,8 @@ impl Default for GdiDcState {
             pen_color: 0x0044_4448,
             pen_width: 1,
             font_handle: ptr::null_mut(),
-            font_scale: 1,
+            font_scale: 14,
+            font_bold: false,
             text_color: 0x00F0_F0F0,
             bk_color: 0x001E_1A18,
             bk_mode: 1, // TRANSPARENT
@@ -155,6 +158,34 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
         }
     });
     f(st)
+}
+
+pub fn present_hwnd_pixels(hwnd: usize, src_w: u32, src_h: u32, src: &[u32]) {
+    with_user32(|st| {
+        if let Some(win) = st.windows.get_mut(&hwnd) {
+            win.wayland.poll_and_dispatch(0);
+            let dst_w = win.wayland.width as usize;
+            let dst_h = win.wayland.height as usize;
+            let dst = win.wayland.pixels_mut();
+            let copy_w = dst_w.min(src_w as usize);
+            let copy_h = dst_h.min(src_h as usize);
+            for y in 0..copy_h {
+                let s_off = y * (src_w as usize);
+                let d_off = y * dst_w;
+                if s_off + copy_w <= src.len() && d_off + copy_w <= dst.len() {
+                    dst[d_off..d_off + copy_w].copy_from_slice(&src[s_off..s_off + copy_w]);
+                }
+            }
+            win.wayland.present();
+            st.frames_presented += 1;
+            if let Some(limit) = st.auto_quit_after_frames
+                && st.frames_presented >= limit
+            {
+                st.quit_posted = true;
+                st.quit_code = 0;
+            }
+        }
+    });
 }
 
 pub fn with_window_dc<F>(hdc: *mut c_void, f: F)
@@ -235,7 +266,9 @@ fn render_child_controls(win: &mut WindowEntry) {
         0xFF66_C0F4,
     );
 
-    if !win.title.is_empty() {
+    if !win.title.is_empty()
+        && !fonts::draw_text_aa(pixels, w, h, 15, 6, &win.title, 0xFF66_C0F4, 15, true)
+    {
         draw_text_raw(pixels, w, h, 14, 6, &win.title, 0xFF66_C0F4, None, 1);
     }
 
@@ -260,9 +293,13 @@ fn render_child_controls(win: &mut WindowEntry) {
                 },
                 0xFF66_C0F4,
             );
-            let tx = rect.left + ((c.w - (c.text.len() as i32 * 8)) / 2).max(4);
-            let ty = rect.top + ((c.h - 8) / 2).max(2);
-            draw_text_raw(pixels, w, h, tx, ty, &c.text, 0xFFFF_FFFF, None, 1);
+            let (tw, th) =
+                fonts::measure_text_aa(&c.text, 13, false).unwrap_or((c.text.len() as i32 * 8, 13));
+            let tx = rect.left + ((c.w - tw) / 2).max(4);
+            let ty = rect.top + ((c.h - th) / 2).max(2);
+            if !fonts::draw_text_aa(pixels, w, h, tx, ty, &c.text, 0xFFFF_FFFF, 13, false) {
+                draw_text_raw(pixels, w, h, tx, ty, &c.text, 0xFFFF_FFFF, None, 1);
+            }
         } else if c.class_name.contains("progress") {
             fill_rect_raw(pixels, w, h, rect, 0xFF10_1822);
             let max_v = c.progress_max.max(1);
@@ -285,17 +322,11 @@ fn render_child_controls(win: &mut WindowEntry) {
                 0xFF66_C0F4,
             );
         } else if !c.text.is_empty() {
-            draw_text_raw(
-                pixels,
-                w,
-                h,
-                rect.left.max(12),
-                rect.top + 4,
-                &c.text,
-                0xFFE5_EEF5,
-                None,
-                1,
-            );
+            let tx = rect.left.max(15);
+            let ty = rect.top + 4;
+            if !fonts::draw_text_aa(pixels, w, h, tx, ty, &c.text, 0xFFE5_EEF5, 14, false) {
+                draw_text_raw(pixels, w, h, tx, ty, &c.text, 0xFFE5_EEF5, None, 1);
+            }
         }
     }
     win.wayland.present();

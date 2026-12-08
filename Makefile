@@ -16,6 +16,7 @@ sample:
 	$(MAKE) -C samples/hello_app
 	$(MAKE) -C samples/hello_ntdll
 	$(MAKE) -C samples/hello_gui
+	$(MAKE) -C samples/hello_dxgi
 
 test:
 	$(CARGO) test --offline
@@ -26,4 +27,5 @@ clean:
 	$(MAKE) -C samples/hello_drv clean
 	$(MAKE) -C samples/hello_app clean
 	$(MAKE) -C samples/hello_ntdll clean
-	$(MAKE) -C samples/hello_gui clean
+	$(MAKE) -C samples/hello_gui
+	$(MAKE) -C samples/hello_dxgi clean

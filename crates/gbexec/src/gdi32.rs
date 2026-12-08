@@ -1,6 +1,7 @@
 //! Clean-room `extern "win64"` `GDI32.dll` software renderer writing directly
 //! into Glassbone's Wayland ARGB8888 shared-memory framebuffer.
 
+use crate::fonts;
 use crate::runtime::{SudGuard, read_wide_cstr};
 use crate::user32::{GdiDcState, with_window_dc};
 use core::ffi::c_void;
@@ -20,7 +21,7 @@ pub struct WinRect {
 pub enum GdiObject {
     Brush(u32), // COLORREF 0x00BBGGRR
     Pen { color: u32, width: i32 },
-    Font { scale: u32 },
+    Font { px_height: u32, bold: bool },
 }
 
 struct GdiTable {
@@ -256,6 +257,28 @@ pub(crate) fn draw_text_raw(
     bg_xrgb: Option<u32>,
     scale: u32,
 ) {
+    let px_height = if scale >= 10 {
+        scale
+    } else if scale >= 2 {
+        22
+    } else {
+        14
+    };
+    if bg_xrgb.is_none()
+        && fonts::draw_text_aa(
+            pixels,
+            w,
+            h,
+            x,
+            y,
+            text,
+            fg_xrgb,
+            px_height,
+            (2..10).contains(&scale),
+        )
+    {
+        return;
+    }
     let sc = scale.clamp(1, 4) as i32;
     let stride = w as usize;
     let mut cx = x;
@@ -305,7 +328,7 @@ extern "win64" fn gdi_create_font_w(
     _w: i32,
     _esc: i32,
     _ori: i32,
-    _weight: i32,
+    weight: i32,
     _it: u32,
     _ul: u32,
     _so: u32,
@@ -317,9 +340,9 @@ extern "win64" fn gdi_create_font_w(
     _face: *const u16,
 ) -> *mut c_void {
     let _g = SudGuard::enter();
-    let abs_h = height.unsigned_abs();
-    let scale = if abs_h >= 22 { 2 } else { 1 };
-    alloc_obj(GdiObject::Font { scale })
+    let px_height = height.unsigned_abs().clamp(11, 72);
+    let bold = weight >= 600;
+    alloc_obj(GdiObject::Font { px_height, bold })
 }
 
 extern "win64" fn gdi_get_stock_object(idx: i32) -> *mut c_void {
@@ -356,10 +379,11 @@ extern "win64" fn gdi_select_object(hdc: *mut c_void, obj: *mut c_void) -> *mut 
             dc.pen_color = color;
             dc.pen_width = width;
         }
-        GdiObject::Font { scale } => {
+        GdiObject::Font { px_height, bold } => {
             prev = dc.font_handle;
             dc.font_handle = obj;
-            dc.font_scale = scale;
+            dc.font_scale = px_height;
+            dc.font_bold = bold;
         }
     });
     prev
@@ -437,6 +461,26 @@ unsafe extern "win64" fn gdi_text_out_w(
     let slice = unsafe { core::slice::from_raw_parts(ptr, (len as usize).min(4096)) };
     let text = String::from_utf16_lossy(slice);
     with_window_dc(hdc, |dc, pixels, w, h| {
+        let px = if dc.font_scale >= 10 {
+            dc.font_scale
+        } else {
+            14
+        };
+        if dc.bk_mode != 2
+            && fonts::draw_text_aa(
+                pixels,
+                w,
+                h,
+                x,
+                y,
+                &text,
+                colorref_to_xrgb(dc.text_color),
+                px,
+                dc.font_bold,
+            )
+        {
+            return;
+        }
         let bg = if dc.bk_mode == 2 {
             Some(colorref_to_xrgb(dc.bk_color))
         } else {
@@ -471,6 +515,26 @@ unsafe extern "win64" fn gdi_text_out_a(
     let slice = unsafe { core::slice::from_raw_parts(ptr, (len as usize).min(4096)) };
     let text = String::from_utf8_lossy(slice);
     with_window_dc(hdc, |dc, pixels, w, h| {
+        let px = if dc.font_scale >= 10 {
+            dc.font_scale
+        } else {
+            14
+        };
+        if dc.bk_mode != 2
+            && fonts::draw_text_aa(
+                pixels,
+                w,
+                h,
+                x,
+                y,
+                &text,
+                colorref_to_xrgb(dc.text_color),
+                px,
+                dc.font_bold,
+            )
+        {
+            return;
+        }
         let bg = if dc.bk_mode == 2 {
             Some(colorref_to_xrgb(dc.bk_color))
         } else {
@@ -577,25 +641,38 @@ unsafe extern "win64" fn gdi_create_dib_section(
 
 unsafe extern "win64" fn gdi_get_text_extent_point32_w(
     _hdc: *mut c_void,
-    _text: *const u16,
+    text: *const u16,
     len: i32,
     out_sz: *mut i32,
 ) -> i32 {
+    let _g = SudGuard::enter();
     if !out_sz.is_null() {
+        let (w, h) = if !text.is_null() && len > 0 {
+            let slice = unsafe { core::slice::from_raw_parts(text, (len as usize).min(4096)) };
+            let s = String::from_utf16_lossy(slice);
+            fonts::measure_text_aa(&s, 14, false).unwrap_or((len * 8, 16))
+        } else {
+            (0, 16)
+        };
         unsafe {
-            *out_sz = len.max(0) * 8;
-            *out_sz.add(1) = 16;
+            *out_sz = w;
+            *out_sz.add(1) = h;
         }
     }
     1
 }
 
-extern "win64" fn gdi_add_font_mem(
-    _pb: *const c_void,
-    _cb: u32,
+unsafe extern "win64" fn gdi_add_font_mem(
+    pb: *const c_void,
+    cb: u32,
     _res: *mut c_void,
     num_fonts: *mut u32,
 ) -> *mut c_void {
+    let _g = SudGuard::enter();
+    if !pb.is_null() && cb > 0 && (cb as usize) < 32 * 1024 * 1024 {
+        let bytes = unsafe { core::slice::from_raw_parts(pb as *const u8, cb as usize) };
+        let _ = fonts::register_memory_font(bytes);
+    }
     if !num_fonts.is_null() {
         unsafe { *num_fonts = 1 };
     }

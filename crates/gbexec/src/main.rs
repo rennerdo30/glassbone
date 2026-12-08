@@ -10,11 +10,14 @@
 //!     `extern "win64"` Win32, `msvcrt`, and Winsock shims
 
 mod advapi32;
+mod dxgi;
+mod fonts;
 mod gdi32;
 mod msvcrt;
 mod runtime;
 mod stubs;
 mod user32;
+mod vulkan;
 mod wayland;
 mod win32;
 mod ws2;
@@ -398,6 +401,12 @@ fn resolve_symbol(dll: &str, sym: ImportSymbol<'_>, depth: usize) -> Option<u64>
     if let Some(addr) = gdi32::resolve_gdi32_shim(dll, sym_name) {
         return Some(addr);
     }
+    if let Some(addr) = dxgi::resolve_dxgi_d3d11_shim(dll, sym_name) {
+        return Some(addr);
+    }
+    if let Some(addr) = vulkan::resolve_vulkan_shim(dll, sym_name) {
+        return Some(addr);
+    }
     if let Some(addr) = advapi32::resolve_advapi_shell_shim(dll, sym_name) {
         return Some(addr);
     }
@@ -551,6 +560,9 @@ fn dyn_load_cb(name: &str) -> Option<u64> {
         "powrprof.dll" => Some("powrprof.dll"),
         "setupapi.dll" => Some("setupapi.dll"),
         "wsock32.dll" => Some("wsock32.dll"),
+        "dxgi.dll" => Some("dxgi.dll"),
+        "d3d11.dll" => Some("d3d11.dll"),
+        "vulkan-1.dll" => Some("vulkan-1.dll"),
         "api-ms-win-shcore-scaling-l1-1-1.dll" | "shcore.dll" => Some("shcore.dll"),
         _ => None,
     };

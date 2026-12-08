@@ -1,0 +1,7 @@
+LIBRARY GDI32.dll
+EXPORTS
+    CreateFontW
+    SelectObject
+    SetBkMode
+    SetTextColor
+    TextOutW
