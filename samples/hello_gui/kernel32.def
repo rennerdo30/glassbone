@@ -1,0 +1,9 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    GetModuleHandleW
+    GetCurrentProcessId
+    GetTickCount64
+    CreateFileA
+    DeviceIoControl
+    CloseHandle
+    ExitProcess

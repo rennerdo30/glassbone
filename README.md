@@ -55,8 +55,12 @@
    - Proved end-to-end:
      - `hello_ntdll.exe` executes **real Microsoft Windows 11 24H2 `ntdll.dll` (`10.0.26100`)** natively on Linux — calling `ntdll!RtlGetNtVersionNumbers`, `ntdll!RtlInitUnicodeString`, `ntdll!NtCreateFile`, and `ntdll!NtDeviceIoControlFile` straight through `glassbone.ko` into `hello_drv.sys` in Linux Ring 0.
      - **Unmodified Microsoft Windows 11 24H2 `hostname.exe`** (all 52 imports across `msvcrt`, `WS2_32` ordinal `#115`, `api-ms-win-core-*`, and real `ntdll.dll`) runs directly on Linux `7.3.7-arch1-1`, prints the Linux host's hostname, and exits `0` — zero VM, zero Wine.
-4. **Milestone 4 — Full `kernelbase.dll`/`kernel32.dll` ISO Boot, USB/HID `.sys` Drivers & Native GUI (`win32u` → Wayland/Vulkan)** *(next)*
-   - Expand NT 10.0 syscall & `PEB.Ldr` coverage for real Windows ISO `kernelbase.dll`/`kernel32.dll`/console apps, translate Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid`, and bridge Windows GUI/DirectX to Wayland + Vulkan.
+4. **Milestone 4 — Native Windows GUI on Linux Wayland (`USER32` + `GDI32` → `wl_shm` / `xdg_toplevel`)** *(verified live on KWin Wayland)*
+   - Zero-dependency pure-Rust Wayland wire client ([crates/gbexec/src/wayland.rs](crates/gbexec/src/wayland.rs)) using Unix sockets + `memfd_create` + `SCM_RIGHTS` + `xdg-shell` + `wl_seat` keyboard/pointer input.
+   - Clean-room Win32 `USER32.dll` window/message loop ([crates/gbexec/src/user32.rs](crates/gbexec/src/user32.rs)) and `GDI32.dll` software renderer ([crates/gbexec/src/gdi32.rs](crates/gbexec/src/gdi32.rs)).
+   - Proved end-to-end: genuine `IMAGE_SUBSYSTEM_WINDOWS_GUI` PE64 `hello_gui.exe` opens a live native window on KDE KWin Wayland, queries `WS2_32!GetHostNameW` and `hello_drv.sys` in Linux Ring 0 via `glassbone.ko`, and renders the live status with zero VM and zero Wine.
+5. **Milestone 5 — USB/HID `.sys` Driver Bridge, More Unmodified Windows Binaries & Vulkan/DX12** *(next)*
+   - Translate Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid` for real Windows peripheral drivers, expand Win32/`PEB.Ldr` coverage for `sort.exe`/`cmd.exe`, and bridge DirectX to native Linux Vulkan.
 
 ## Repository Layout
 

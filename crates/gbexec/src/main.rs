@@ -9,8 +9,11 @@
 //!   - Supports `--sysroot <Windows/System32>` (and `GLASSBONE_SYSROOT`) + clean-room
 //!     `extern "win64"` Win32, `msvcrt`, and Winsock shims
 
+mod gdi32;
 mod msvcrt;
 mod runtime;
+mod user32;
+mod wayland;
 mod win32;
 mod ws2;
 
@@ -294,8 +297,14 @@ fn resolve_symbol(dll: &str, sym: ImportSymbol<'_>, depth: usize) -> Option<u64>
         return Some(addr);
     }
 
-    // 3. Clean-room built-in shims (Win32 / msvcrt)
+    // 3. Clean-room built-in shims (Win32 / USER32 / GDI32 / msvcrt)
     if let Some(addr) = win32::resolve_win32_shim(dll, sym_name) {
+        return Some(addr);
+    }
+    if let Some(addr) = user32::resolve_user32_shim(dll, sym_name) {
+        return Some(addr);
+    }
+    if let Some(addr) = gdi32::resolve_gdi32_shim(dll, sym_name) {
         return Some(addr);
     }
     if let Some(addr) = msvcrt::resolve_msvcrt_shim(dll, sym_name) {

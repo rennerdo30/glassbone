@@ -1,0 +1,19 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassExW
+    CreateWindowExW
+    ShowWindow
+    UpdateWindow
+    InvalidateRect
+    GetClientRect
+    BeginPaint
+    EndPaint
+    FillRect
+    DrawTextW
+    PostQuitMessage
+    DestroyWindow
+    DefWindowProcW
+    GetMessageW
+    TranslateMessage
+    DispatchMessageW
+    LoadCursorW

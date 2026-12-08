@@ -42,3 +42,4 @@ jobs:
           x86_64-w64-mingw32-objdump -p samples/hello_app/hello_nt.exe | head -n 35
           x86_64-w64-mingw32-objdump -p samples/hello_app/hello_win32.exe | head -n 40
           x86_64-w64-mingw32-objdump -p samples/hello_ntdll/hello_ntdll.exe | head -n 40
+          x86_64-w64-mingw32-objdump -p samples/hello_gui/hello_gui.exe | head -n 40
