@@ -592,6 +592,11 @@ impl NtState {
         put_dw(&mut reg_values, cv, "CurrentMajorVersionNumber", 10);
         put_dw(&mut reg_values, cv, "CurrentMinorVersionNumber", 0);
 
+        let setup = "\\registry\\machine\\system\\setup";
+        put_dw(&mut reg_values, setup, "SystemSetupInProgress", 0);
+        put_dw(&mut reg_values, setup, "OOBEInProgress", 0);
+        put_dw(&mut reg_values, setup, "SetupPhase", 0);
+
         let cp = "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\codepage";
         put_sz(&mut reg_values, cp, "ACP", "1252");
         put_sz(&mut reg_values, cp, "OEMCP", "437");
@@ -3170,7 +3175,7 @@ fn nt_open_or_create_key(args: &[u64; 11], is_create: bool) -> i32 {
         )
     };
     let full_lower = full.to_ascii_lowercase();
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 && full_lower.contains("cert") {
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
             "[gbexec-reg] {}('{}')",
@@ -3247,6 +3252,17 @@ fn nt_query_value_key(args: &[u64; 11]) -> i32 {
         }
         None
     });
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let kpath = with_nt(|st| match st.handles.get(&key_h) {
+            Some(NtObject::RegKey { path }) => path.clone(),
+            _ => String::new(),
+        });
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-reg] NtQueryValueKey('{kpath}', '{val_name}') -> {}",
+            if found.is_some() { "OK" } else { "NOT_FOUND" }
+        );
+    }
     let Some((ty, data)) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
@@ -5946,6 +5962,33 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     return STATUS_SUCCESS;
                 }
             }
+            if lower.contains("windows_shell_global_counters") {
+                let shm = "/dev/shm/gb_ntsec_windows_shell_global_counters";
+                if let Ok(f) = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(shm)
+                {
+                    let fd = f.into_raw_fd();
+                    let _ = unsafe { syscall(SYS_FTRUNCATE, fd, 4096) };
+                    let h = alloc_handle(NtObject::Section {
+                        fd: Some(fd),
+                        size: 4096,
+                        readonly: false,
+                        fixed_base: 0,
+                    });
+                    with_nt(|st| {
+                        st.named_sections.insert(lower.clone(), h);
+                        st.section_paths.insert(h, shm.to_string());
+                    });
+                    if !out_h.is_null() {
+                        unsafe { *out_h = h };
+                    }
+                    return STATUS_SUCCESS;
+                }
+            }
             if lower.contains("sharedsection") {
                 let (csr_base, _) = ensure_csr_shared_section();
                 let h = alloc_handle(NtObject::Section {
@@ -8132,7 +8175,36 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtIsUILanguageComitted" => STATUS_SUCCESS,
-        "NtGetMUIRegistryInfo" | "NtQuerySecurityAttributesToken" => STATUS_OBJECT_NAME_NOT_FOUND,
+        "NtGetMUIRegistryInfo" => STATUS_OBJECT_NAME_NOT_FOUND,
+        "NtQuerySecurityAttributesToken" => {
+            // (TokenHandle, Attributes, NumberOfAttributes, Buffer, Length, ReturnLength)
+            // When querying specific attribute names (e.g. WIN://SYSAPPID in windows.storage.dll
+            // SHGetKnownFolderPath), real Windows NT returns STATUS_NOT_FOUND (0xC0000225) if
+            // absent (NOT STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034, which aborts known-folder lookup).
+            const STATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
+            let num_attrs = args[2] as u32;
+            let buf = args[3] as *mut u8;
+            let len = args[4] as u32;
+            let ret_len = args[5] as *mut u32;
+            if num_attrs == 0 {
+                if !ret_len.is_null() {
+                    unsafe { *ret_len = 16 };
+                }
+                if buf.is_null() || len < 16 {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                unsafe {
+                    ptr::write_bytes(buf, 0, 16);
+                    ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), buf, 2); // Version = 1
+                }
+                STATUS_SUCCESS
+            } else {
+                if !ret_len.is_null() {
+                    unsafe { *ret_len = 0 };
+                }
+                STATUS_NOT_FOUND
+            }
+        }
         "NtAccessCheck" => {
             // (SecurityDescriptor, ClientToken, DesiredAccess, GenericMapping,
             //  PrivilegeSet, PrivilegeSetLength, GrantedAccess, AccessStatus)
