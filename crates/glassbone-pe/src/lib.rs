@@ -8,7 +8,9 @@ extern crate std;
 
 pub const PE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
 pub const PE_NT_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
+pub const PE_MACHINE_I386: u16 = 0x014C;
 pub const PE_MACHINE_AMD64: u16 = 0x8664;
+pub const PE_OPT_MAGIC_PE32: u16 = 0x010B;
 pub const PE_OPT_MAGIC_PE32PLUS: u16 = 0x020B;
 
 pub const PE_DIR_EXPORT: usize = 0;
@@ -24,6 +26,7 @@ pub const PE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 pub const PE_SCN_MEM_READ: u32 = 0x4000_0000;
 pub const PE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
+pub const PE_ORDINAL_FLAG32: u32 = 0x8000_0000;
 pub const PE_ORDINAL_FLAG64: u64 = 0x8000_0000_0000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,7 @@ pub enum PeError {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PeMeta {
+    pub is_pe32: bool,
     pub size_of_image: u32,
     pub size_of_headers: u32,
     pub entry_rva: u32,
@@ -45,6 +49,7 @@ pub struct PeMeta {
     pub num_sections: u16,
     pub sections_offset: usize,
     pub opt_offset: usize,
+    pub data_dir_offset: usize,
     pub num_data_dirs: u32,
 }
 
@@ -88,7 +93,7 @@ fn data_dir(buf: &[u8], meta: &PeMeta, index: usize) -> Result<(u32, u32), PeErr
     if index >= meta.num_data_dirs as usize {
         return Ok((0, 0));
     }
-    let off = meta.opt_offset + 112 + index * 8;
+    let off = meta.opt_offset + meta.data_dir_offset + index * 8;
     Ok((read_u32(buf, off)?, read_u32(buf, off + 4)?))
 }
 
@@ -105,6 +110,15 @@ fn read_section(buf: &[u8], meta: &PeMeta, idx: u16) -> Result<SectionInfo, PeEr
 
 /// Validate a raw PE32+ (AMD64) binary and return parsed metadata.
 pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
+    let meta = validate_any(raw)?;
+    if meta.is_pe32 {
+        return Err(PeError::NotPe64);
+    }
+    Ok(meta)
+}
+
+/// Validate either a PE32+ (AMD64) or PE32 (x86 / WoW64) binary and return parsed metadata.
+pub fn validate_any(raw: &[u8]) -> Result<PeMeta, PeError> {
     const MAX_PE_BYTES: usize = 512 * 1024 * 1024;
     if raw.len() < 64 || raw.len() > MAX_PE_BYTES {
         return Err(PeError::NotPe64);
@@ -118,26 +132,47 @@ pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
     }
 
     let fh_off = nt_off + 4;
-    if read_u16(raw, fh_off)? != PE_MACHINE_AMD64 {
-        return Err(PeError::NotPe64);
-    }
+    let machine = read_u16(raw, fh_off)?;
     let num_sections = read_u16(raw, fh_off + 2)?;
     let opt_size = read_u16(raw, fh_off + 16)? as usize;
     let opt_off = fh_off + 20;
 
-    if num_sections == 0 || num_sections > 96 || opt_size < 112 {
-        return Err(PeError::NotPe64);
-    }
-    if read_u16(raw, opt_off)? != PE_OPT_MAGIC_PE32PLUS {
-        return Err(PeError::NotPe64);
-    }
+    let (is_pe32, data_dir_offset, preferred_base, num_data_dirs) = match machine {
+        PE_MACHINE_AMD64 => {
+            if num_sections == 0 || num_sections > 96 || opt_size < 112 {
+                return Err(PeError::NotPe64);
+            }
+            if read_u16(raw, opt_off)? != PE_OPT_MAGIC_PE32PLUS {
+                return Err(PeError::NotPe64);
+            }
+            (
+                false,
+                112usize,
+                read_u64(raw, opt_off + 24)?,
+                read_u32(raw, opt_off + 108)?,
+            )
+        }
+        PE_MACHINE_I386 => {
+            if num_sections == 0 || num_sections > 96 || opt_size < 96 {
+                return Err(PeError::NotPe64);
+            }
+            if read_u16(raw, opt_off)? != PE_OPT_MAGIC_PE32 {
+                return Err(PeError::NotPe64);
+            }
+            (
+                true,
+                96usize,
+                read_u32(raw, opt_off + 28)? as u64,
+                read_u32(raw, opt_off + 92)?,
+            )
+        }
+        _ => return Err(PeError::NotPe64),
+    };
 
     let entry_rva = read_u32(raw, opt_off + 16)?;
-    let preferred_base = read_u64(raw, opt_off + 24)?;
     let size_of_image = read_u32(raw, opt_off + 56)?;
     let size_of_headers = read_u32(raw, opt_off + 60)?;
     let subsystem = read_u16(raw, opt_off + 68)?;
-    let num_data_dirs = read_u32(raw, opt_off + 108)?;
     let sections_offset = opt_off + opt_size;
 
     if size_of_image == 0
@@ -156,6 +191,7 @@ pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
     }
 
     let meta = PeMeta {
+        is_pe32,
         size_of_image,
         size_of_headers,
         entry_rva,
@@ -164,6 +200,7 @@ pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
         num_sections,
         sections_offset,
         opt_offset: opt_off,
+        data_dir_offset,
         num_data_dirs,
     };
 
@@ -342,34 +379,67 @@ where
         let iat_rva = first_thunk as usize;
 
         let mut idx = 0usize;
-        loop {
-            let ilt_off = ilt_rva + idx * 8;
-            let iat_off = iat_rva + idx * 8;
-            let thunk = read_u64(image, ilt_off)?;
-            if thunk == 0 {
-                break;
-            }
-            let addr = if (thunk & PE_ORDINAL_FLAG64) != 0 {
-                let ord = (thunk & 0xFFFF) as u16;
-                resolver(mod_name, ImportSymbol::Ordinal(ord)).ok_or(PeError::MissingImport)?
-            } else {
-                let mut sym_buf = [0u8; 256];
-                let sym_len = {
-                    let s = read_cstr(image, (thunk as usize) + 2)?;
-                    let n = s.len().min(sym_buf.len() - 1);
-                    sym_buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-                    n
+        if meta.is_pe32 {
+            loop {
+                let ilt_off = ilt_rva + idx * 4;
+                let iat_off = iat_rva + idx * 4;
+                let thunk = read_u32(image, ilt_off)?;
+                if thunk == 0 {
+                    break;
+                }
+                let addr = if (thunk & PE_ORDINAL_FLAG32) != 0 {
+                    let ord = (thunk & 0xFFFF) as u16;
+                    resolver(mod_name, ImportSymbol::Ordinal(ord)).ok_or(PeError::MissingImport)?
+                } else {
+                    let mut sym_buf = [0u8; 256];
+                    let sym_len = {
+                        let s = read_cstr(image, (thunk as usize) + 2)?;
+                        let n = s.len().min(sym_buf.len() - 1);
+                        sym_buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+                        n
+                    };
+                    let sym_name = core::str::from_utf8(&sym_buf[..sym_len])
+                        .map_err(|_| PeError::OutOfBounds)?;
+                    resolver(mod_name, ImportSymbol::Name(sym_name))
+                        .ok_or(PeError::MissingImport)?
                 };
-                let sym_name =
-                    core::str::from_utf8(&sym_buf[..sym_len]).map_err(|_| PeError::OutOfBounds)?;
-                resolver(mod_name, ImportSymbol::Name(sym_name)).ok_or(PeError::MissingImport)?
-            };
+                let slot = image
+                    .get_mut(iat_off..iat_off + 4)
+                    .ok_or(PeError::OutOfBounds)?;
+                slot.copy_from_slice(&(addr as u32).to_le_bytes());
+                idx += 1;
+            }
+        } else {
+            loop {
+                let ilt_off = ilt_rva + idx * 8;
+                let iat_off = iat_rva + idx * 8;
+                let thunk = read_u64(image, ilt_off)?;
+                if thunk == 0 {
+                    break;
+                }
+                let addr = if (thunk & PE_ORDINAL_FLAG64) != 0 {
+                    let ord = (thunk & 0xFFFF) as u16;
+                    resolver(mod_name, ImportSymbol::Ordinal(ord)).ok_or(PeError::MissingImport)?
+                } else {
+                    let mut sym_buf = [0u8; 256];
+                    let sym_len = {
+                        let s = read_cstr(image, (thunk as usize) + 2)?;
+                        let n = s.len().min(sym_buf.len() - 1);
+                        sym_buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+                        n
+                    };
+                    let sym_name = core::str::from_utf8(&sym_buf[..sym_len])
+                        .map_err(|_| PeError::OutOfBounds)?;
+                    resolver(mod_name, ImportSymbol::Name(sym_name))
+                        .ok_or(PeError::MissingImport)?
+                };
 
-            let slot = image
-                .get_mut(iat_off..iat_off + 8)
-                .ok_or(PeError::OutOfBounds)?;
-            slot.copy_from_slice(&addr.to_le_bytes());
-            idx += 1;
+                let slot = image
+                    .get_mut(iat_off..iat_off + 8)
+                    .ok_or(PeError::OutOfBounds)?;
+                slot.copy_from_slice(&addr.to_le_bytes());
+                idx += 1;
+            }
         }
 
         desc_off += 20;
@@ -477,10 +547,27 @@ pub struct TlsDirectory {
     pub characteristics: u32,
 }
 
-/// Parse the 64-bit PE TLS Directory (`IMAGE_DIRECTORY_ENTRY_TLS`, index 9)
-/// from a mapped (and relocated) PE32+ image.
+/// Parse the PE TLS Directory (`IMAGE_DIRECTORY_ENTRY_TLS`, index 9)
+/// from a mapped (and relocated) PE32 or PE32+ image.
 pub fn parse_tls_directory(image: &[u8], meta: &PeMeta) -> Result<Option<TlsDirectory>, PeError> {
     let (dir_rva, dir_size) = data_dir(image, meta, PE_DIR_TLS)?;
+    if meta.is_pe32 {
+        if dir_rva == 0 || dir_size < 24 {
+            return Ok(None);
+        }
+        let off = dir_rva as usize;
+        if off.checked_add(24).is_none_or(|end| end > image.len()) {
+            return Err(PeError::OutOfBounds);
+        }
+        return Ok(Some(TlsDirectory {
+            start_address_of_raw_data: read_u32(image, off)? as u64,
+            end_address_of_raw_data: read_u32(image, off + 4)? as u64,
+            address_of_index: read_u32(image, off + 8)? as u64,
+            address_of_callbacks: read_u32(image, off + 12)? as u64,
+            size_of_zero_fill: read_u32(image, off + 16)?,
+            characteristics: read_u32(image, off + 20)?,
+        }));
+    }
     if dir_rva == 0 || dir_size < 40 {
         return Ok(None);
     }

@@ -53,6 +53,11 @@ pub const NT_STDIN_HANDLE: u64 = 0x0001_0004;
 pub const NT_STDOUT_HANDLE: u64 = 0x0001_0008;
 pub const NT_STDERR_HANDLE: u64 = 0x0001_000C;
 
+#[inline]
+fn matches_std_handle(h: u64, std_h: u64) -> bool {
+    h == std_h || (h as i32 as i64 as u64 == h && (h as u32) == (std_h as u32))
+}
+
 const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 const NT_HANDLE_BASE: u64 = 0x0002_0000;
 const SYS_GETTID: i64 = 186;
@@ -66,6 +71,7 @@ static WINDOWS_ROOT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static NEXT_NT_HANDLE: AtomicU64 = AtomicU64::new(NT_HANDLE_BASE);
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1000);
 static PEB_ADDRESS: AtomicU64 = AtomicU64::new(0);
+static PEB32_ADDRESS: AtomicU64 = AtomicU64::new(0);
 
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
@@ -240,6 +246,14 @@ pub fn set_peb_address(peb: u64) {
     PEB_ADDRESS.store(peb, Ordering::Release);
 }
 
+pub fn set_peb32_address(peb32: u64) {
+    PEB32_ADDRESS.store(peb32, Ordering::Release);
+}
+
+pub fn get_peb32_address() -> u64 {
+    PEB32_ADDRESS.load(Ordering::Acquire)
+}
+
 pub fn register_image_range(base: u64, size: u64, win_path: String) {
     with_nt(|st| {
         st.image_ranges.push((base, size, win_path));
@@ -370,6 +384,7 @@ enum NtObject {
         impersonation: bool,
     },
     Directory,
+    NamedDirectory(String),
     SymLink(String),
     IoCompletion {
         queue: IocpQueue,
@@ -460,6 +475,7 @@ impl NtObject {
                 impersonation: *impersonation,
             },
             Self::Directory => Self::Directory,
+            Self::NamedDirectory(s) => Self::NamedDirectory(s.clone()),
             Self::SymLink(s) => Self::SymLink(s.clone()),
             Self::IoCompletion { queue } => Self::IoCompletion {
                 queue: Arc::clone(queue),
@@ -526,6 +542,7 @@ struct NtState {
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
+    thread_wow64_ctx: HashMap<u32, Vec<u8>>,
     thread_sync: HashMap<u32, ThreadSyncPair>,
     event_wait_packets: HashMap<u64, Vec<WaitAssoc>>,
     iocp_factories: HashMap<usize, Arc<WorkerFactoryState>>,
@@ -617,6 +634,7 @@ impl NtState {
             thread_alerts: HashMap::new(),
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
+            thread_wow64_ctx: HashMap::new(),
             thread_sync: HashMap::new(),
             event_wait_packets: HashMap::new(),
             iocp_factories: HashMap::new(),
@@ -1075,9 +1093,9 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
             .starts_with("\\device\\condrv\\")
         || raw_name.eq_ignore_ascii_case("CONOUT$")
         || raw_name.eq_ignore_ascii_case("CONIN$")
-        || root_h == GB_STD_OUTPUT_HANDLE
-        || root_h == GB_STD_INPUT_HANDLE
-        || root_h == GB_STD_ERROR_HANDLE
+        || matches_std_handle(root_h, GB_STD_OUTPUT_HANDLE)
+        || matches_std_handle(root_h, GB_STD_INPUT_HANDLE)
+        || matches_std_handle(root_h, GB_STD_ERROR_HANDLE)
     {
         let con_h = if raw_name.to_ascii_lowercase().contains("input")
             || raw_name.eq_ignore_ascii_case("CONIN$")
@@ -1470,7 +1488,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     if buf.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if h == GB_STD_INPUT_HANDLE || h == NT_STDIN_HANDLE {
+    if matches_std_handle(h, GB_STD_INPUT_HANDLE) || h == NT_STDIN_HANDLE {
         let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
         let n = std::io::stdin().read(slice).unwrap_or(0);
         write_iosb(iosb, STATUS_SUCCESS, n);
@@ -1701,13 +1719,13 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_PARAMETER;
     }
     let slice = unsafe { core::slice::from_raw_parts(buf, len) };
-    if h == GB_STD_OUTPUT_HANDLE || h == NT_STDOUT_HANDLE {
+    if matches_std_handle(h, GB_STD_OUTPUT_HANDLE) || h == NT_STDOUT_HANDLE {
         let n = std::io::stdout().write(slice).unwrap_or(0);
         let _ = std::io::stdout().flush();
         write_iosb(iosb, STATUS_SUCCESS, n);
         return STATUS_SUCCESS;
     }
-    if h == GB_STD_ERROR_HANDLE || h == NT_STDERR_HANDLE {
+    if matches_std_handle(h, GB_STD_ERROR_HANDLE) || h == NT_STDERR_HANDLE {
         let n = std::io::stderr().write(slice).unwrap_or(0);
         let _ = std::io::stderr().flush();
         write_iosb(iosb, STATUS_SUCCESS, n);
@@ -2350,7 +2368,7 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
         });
         if let Some(p) = path_opt
             && let Ok(raw) = std::fs::read(&p)
-            && let Ok(meta) = glassbone_pe::validate(&raw)
+            && let Ok(meta) = glassbone_pe::validate_any(&raw)
         {
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
@@ -2499,31 +2517,47 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     });
     if let Some((raw, meta, win_path)) = img_opt {
         let aligned = ((meta.size_of_image as usize) + 0xFFFF) & !0xFFFF;
+        let base_name = win_path.rsplit('\\').next().unwrap_or("").to_string();
+        let lower_base = base_name.to_ascii_lowercase();
         // Windows MmMapViewOfSection always maps SEC_IMAGE on a 64KB boundary.
-        let raw_map = unsafe {
-            mmap(
-                meta.preferred_base as *mut c_void,
-                aligned + 0x10000,
+        // 32-bit PE32 images AND wow64cpu.dll (which hosts the 32-bit Wow64Transition far-jmp stub)
+        // MUST be mapped strictly below 2GB so 32-bit code can call them via 32-bit pointers.
+        let need_low32 = meta.is_pe32 || lower_base == "wow64cpu.dll";
+        let mapped = if need_low32 {
+            let Some(p) = crate::runtime::alloc_low32_pages(
+                aligned,
+                meta.preferred_base as usize,
                 PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+            ) else {
+                return STATUS_ACCESS_DENIED;
+            };
+            p as *mut c_void
+        } else {
+            let raw_map = unsafe {
+                mmap(
+                    meta.preferred_base as *mut c_void,
+                    aligned + 0x10000,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw_map == MAP_FAILED {
+                return STATUS_ACCESS_DENIED;
+            }
+            let raw_addr = raw_map as usize;
+            let aligned_addr = (raw_addr + 0xFFFF) & !0xFFFF;
+            if aligned_addr > raw_addr {
+                unsafe { munmap(raw_map, aligned_addr - raw_addr) };
+            }
+            let tail_start = aligned_addr + aligned;
+            let tail_end = raw_addr + aligned + 0x10000;
+            if tail_end > tail_start {
+                unsafe { munmap(tail_start as *mut c_void, tail_end - tail_start) };
+            }
+            aligned_addr as *mut c_void
         };
-        if raw_map == MAP_FAILED {
-            return STATUS_ACCESS_DENIED;
-        }
-        let raw_addr = raw_map as usize;
-        let aligned_addr = (raw_addr + 0xFFFF) & !0xFFFF;
-        if aligned_addr > raw_addr {
-            unsafe { munmap(raw_map, aligned_addr - raw_addr) };
-        }
-        let tail_start = aligned_addr + aligned;
-        let tail_end = raw_addr + aligned + 0x10000;
-        if tail_end > tail_start {
-            unsafe { munmap(tail_start as *mut c_void, tail_end - tail_start) };
-        }
-        let mapped = aligned_addr as *mut c_void;
         let img = unsafe {
             core::slice::from_raw_parts_mut(mapped as *mut u8, meta.size_of_image as usize)
         };
@@ -2531,18 +2565,43 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             unsafe { munmap(mapped, aligned) };
             return STATUS_INVALID_PARAMETER;
         }
-        let base_name = win_path.rsplit('\\').next().unwrap_or("").to_string();
-        let lower_base = base_name.to_ascii_lowercase();
         if crate::bridge_pe::is_bridge_dll_name(&lower_base)
             && crate::bridge_pe::patch_mapped_bridge_pe(&base_name, img, &meta)
         {
             let _ = writeln!(
                 std::io::stderr(),
-                "[gbexec-bridge] bridged real Windows '{base_name}' -> Linux Wayland/Vulkan/POSIX at 0x{:x}",
+                "[gbexec-bridge] bridged real Windows '{}' ({}) -> Linux Wayland/GL/Vulkan/POSIX at 0x{:x}",
+                base_name,
+                if meta.is_pe32 { "PE32/WoW64" } else { "PE32+" },
                 mapped as u64
             );
-        } else if lower_base == "win32u.dll" {
+        } else if !meta.is_pe32 && lower_base == "win32u.dll" {
             crate::scan_syscall_stubs("win32u.dll", img, &meta);
+        } else if !meta.is_pe32 && lower_base == "wow64cpu.dll" {
+            let n = crate::bridge_pe::patch_wow64cpu_linux_segments(img);
+            // Wire wow64cpu.dll's 32->64 Heaven's Gate stub (`push 0x33; push eax; call +0; ...`)
+            // into 32-bit SysWOW64\ntdll.dll!Wow64Transition.
+            let bop_pat: [u8; 8] = [0x6A, 0x33, 0x50, 0xE8, 0x00, 0x00, 0x00, 0x00];
+            let mut bop_va = 0u32;
+            for i in 0..img.len().saturating_sub(bop_pat.len()) {
+                if img[i..i + bop_pat.len()] == bop_pat {
+                    bop_va = (mapped as usize + i) as u32;
+                    break;
+                }
+            }
+            let trans_va = crate::runtime::NTDLL32_WOW64_TRANSITION_VA.load(Ordering::Acquire);
+            if bop_va != 0 && trans_va != 0 {
+                let pg = (trans_va as usize) & !4095;
+                unsafe {
+                    crate::runtime::mprotect(pg as *mut c_void, 4096, PROT_READ | PROT_WRITE);
+                    ptr::copy_nonoverlapping(bop_va.to_le_bytes().as_ptr(), trans_va as *mut u8, 4);
+                }
+            }
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec-wow64] adapted wow64cpu.dll for Linux GDT/LDT ({n} seg patches, Wow64Transition=0x{bop_va:x}) @ 0x{:x}",
+                mapped as u64
+            );
         }
         // Apply per-section W^X protections (ntdll LdrpRelocateImage calls NtProtectVirtualMemory if needed)
         let num_pages = aligned / 4096;
@@ -2560,14 +2619,15 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             let last_pg = ((s.virtual_address as usize) + (vsize as usize))
                 .div_ceil(4096)
                 .min(num_pages);
+            let mut p = PROT_READ;
+            if (s.characteristics & glassbone_pe::PE_SCN_MEM_EXECUTE) != 0 {
+                p |= crate::runtime::PROT_EXEC;
+            }
+            if (s.characteristics & glassbone_pe::PE_SCN_MEM_WRITE) != 0 {
+                p |= PROT_WRITE;
+            }
             for slot in &mut page_prot[first_pg..last_pg] {
-                if (s.characteristics & glassbone_pe::PE_SCN_MEM_EXECUTE) != 0 {
-                    *slot = PROT_READ | crate::runtime::PROT_EXEC;
-                } else if (s.characteristics & glassbone_pe::PE_SCN_MEM_WRITE) != 0
-                    && (*slot & crate::runtime::PROT_EXEC) == 0
-                {
-                    *slot = PROT_READ | PROT_WRITE;
-                }
+                *slot |= p;
             }
         });
         for (pg, &p) in page_prot.iter().enumerate() {
@@ -2652,8 +2712,11 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     } else {
         0
     };
+    let zero_bits = args[3];
     let fixed_flag = if req_base != 0 {
         crate::runtime::MAP_FIXED
+    } else if zero_bits != 0 {
+        crate::runtime::MAP_32BIT
     } else {
         0
     };
@@ -3547,8 +3610,8 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        7 | 26 => {
-            // ProcessDebugPort / ProcessWow64Information (8 bytes = 0)
+        7 => {
+            // ProcessDebugPort (8 bytes = 0)
             if !ret_len.is_null() {
                 unsafe { *ret_len = 8 };
             }
@@ -3556,6 +3619,18 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             unsafe { ptr::write_bytes(out, 0, 8) };
+            STATUS_SUCCESS
+        }
+        26 => {
+            // ProcessWow64Information (8 bytes = PEB32 address for WoW64 processes, 0 for native 64-bit)
+            if !ret_len.is_null() {
+                unsafe { *ret_len = 8 };
+            }
+            if out.is_null() || len < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let peb32 = PEB32_ADDRESS.load(Ordering::Acquire);
+            unsafe { ptr::copy_nonoverlapping(peb32.to_le_bytes().as_ptr(), out, 8) };
             STATUS_SUCCESS
         }
         24 => {
@@ -4403,16 +4478,9 @@ fn ensure_csr_shared_section() -> (u64, u64) {
         if st.csr_shared_base != 0 {
             return (st.csr_shared_base, st.csr_static_data_arr);
         }
-        let mem = unsafe {
-            mmap(
-                ptr::null_mut(),
-                64 * 1024,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
+        let mem = crate::runtime::alloc_low32_pages(64 * 1024, 0, PROT_READ | PROT_WRITE)
+            .map(|p| p as *mut c_void)
+            .unwrap_or(MAP_FAILED);
         if mem == MAP_FAILED {
             return (0, 0);
         }
@@ -4449,6 +4517,9 @@ fn ensure_csr_shared_section() -> (u64, u64) {
             // Windows 11 KernelBase relocates BSSD UNICODE_STRING buffers by
             // (bssd - bssd[0x9e8] - PEB[0x380] + PEB[0x88]), so store bssd at +0x9e8 -> delta == 0!
             wu64(bssd, 0x9E8, bssd as u64);
+            // Also populate 32-bit ReadOnlyStaticServerData32[8] at base + 0x2000 for WoW64 PEB32
+            let arr32 = base.add(0x2000);
+            ptr::copy_nonoverlapping((bssd as u32).to_le_bytes().as_ptr(), arr32.add(4), 4);
         }
         // Also populate PEB->ReadOnlySharedMemoryBase (+0x88), ReadOnlyStaticServerData (+0x98),
         // and CsrServerReadOnlySharedMemoryBase (+0x380)
@@ -4458,6 +4529,24 @@ fn ensure_csr_shared_section() -> (u64, u64) {
                 ptr::copy_nonoverlapping(arr_ptr.to_le_bytes().as_ptr(), peb.add(0x88), 8);
                 ptr::copy_nonoverlapping(arr_ptr.to_le_bytes().as_ptr(), peb.add(0x98), 8);
                 ptr::copy_nonoverlapping(arr_ptr.to_le_bytes().as_ptr(), peb.add(0x380), 8);
+            }
+        }
+        let peb32 = PEB32_ADDRESS.load(Ordering::Acquire) as *mut u8;
+        if !peb32.is_null() {
+            let arr32_u32 = (arr_ptr + 0x2000) as u32;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    (arr_ptr as u32).to_le_bytes().as_ptr(),
+                    peb32.add(0x4C),
+                    4,
+                );
+                ptr::copy_nonoverlapping(arr32_u32.to_le_bytes().as_ptr(), peb32.add(0x54), 4);
+                // Note: PEB32+0x250..0x25C is TppWorkerListLock/TppWorkerListHead — do NOT overwrite it!
+                ptr::copy_nonoverlapping(
+                    (arr_ptr as u32).to_le_bytes().as_ptr(),
+                    peb32.add(0x260),
+                    4,
+                );
             }
         }
         st.csr_shared_base = arr_ptr;
@@ -4480,16 +4569,9 @@ fn nt_connect_port(args: &[u64; 11], secure: bool) -> i32 {
         let mut sz_b = [0u8; 8];
         unsafe { ptr::copy_nonoverlapping(client_view.add(0x18), sz_b.as_mut_ptr(), 8) };
         let view_sz = (u64::from_le_bytes(sz_b) as usize).clamp(4096, 1024 * 1024);
-        let mapped = unsafe {
-            mmap(
-                ptr::null_mut(),
-                view_sz,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
+        let mapped = crate::runtime::alloc_low32_pages(view_sz, 0, PROT_READ | PROT_WRITE)
+            .map(|p| p as *mut c_void)
+            .unwrap_or(MAP_FAILED);
         if mapped != MAP_FAILED {
             let addr = mapped as u64;
             unsafe {
@@ -4553,6 +4635,32 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     let class = args[1] as u32;
     let info = args[2] as *mut u8;
     let len = args[3] as usize;
+    if class == 0x29 {
+        // ProcessThreadStackAllocation (41 / 0x29):
+        // Used by ntdll!RtlCreateUserStack (CreateFiber / CreateThread).
+        // Supports both PROCESS_STACK_ALLOCATION_INFORMATION (24 bytes: ReserveSize@0, ZeroBits@8, StackBase@16)
+        // and PROCESS_STACK_ALLOCATION_INFORMATION_EX (40 bytes: 16-byte header + AllocInfo@16).
+        if info.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let alloc_off = if len == 24 {
+            0usize
+        } else if len >= 40 {
+            16usize
+        } else {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        };
+        let mut sz_bytes = [0u8; 8];
+        unsafe { ptr::copy_nonoverlapping(info.add(alloc_off), sz_bytes.as_mut_ptr(), 8) };
+        let reserve_size = u64::from_le_bytes(sz_bytes) as usize;
+        let Some(base) = crate::runtime::reserve_user_stack(reserve_size) else {
+            return 0xC000_009Au32 as i32; // STATUS_INSUFFICIENT_RESOURCES
+        };
+        unsafe {
+            ptr::copy_nonoverlapping(base.to_le_bytes().as_ptr(), info.add(alloc_off + 16), 8);
+        }
+        return STATUS_SUCCESS;
+    }
     if class != 0x23 {
         // Non-TLS process info classes (e.g., ProcessCookie, ProcessDynamicFunctionTable)
         return STATUS_SUCCESS;
@@ -4602,10 +4710,46 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
             tebs.len()
         );
     }
+    let wow64 = crate::runtime::WOW64_MODE.load(Ordering::Relaxed) != 0;
     for (i, &(tid, teb_addr)) in tebs.iter().enumerate() {
         let entry = unsafe { info.add(16 + i * 24) };
         let new_val = read_u64(entry, 0x08);
         let teb = teb_addr as *mut u8;
+        let teb32_addr = if wow64 { read_u64(teb, 0x00) } else { 0 };
+        let is_wow32 = wow64 && teb32_addr != 0 && new_val < 0x1_0000_0000;
+        if is_wow32 {
+            let teb32 = teb32_addr as *mut u8;
+            let cur_vec = read_u32(teb32, 0x2C) as u64;
+            if op == 0 {
+                if cur_vec != 0 {
+                    let slot_ptr = (cur_vec as *mut u32).wrapping_add(idx_or_prev);
+                    let old_val = unsafe { *slot_ptr } as u64;
+                    unsafe { *slot_ptr = new_val as u32 };
+                    write_u32(entry, 0x00, 1);
+                    write_u64(entry, 0x08, old_val);
+                    write_u64(entry, 0x10, tid as u64);
+                } else {
+                    write_u32(entry, 0x00, 0);
+                    write_u64(entry, 0x08, 0);
+                    write_u64(entry, 0x10, tid as u64);
+                }
+            } else if op == 1 {
+                if cur_vec != 0 && new_val != 0 && idx_or_prev > 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            cur_vec as *const u8,
+                            new_val as *mut u8,
+                            idx_or_prev * 4,
+                        );
+                    }
+                }
+                write_u32(teb32, 0x2C, new_val as u32);
+                write_u32(entry, 0x00, 1);
+                write_u64(entry, 0x08, cur_vec);
+                write_u64(entry, 0x10, tid as u64);
+            }
+            continue;
+        }
         let cur_vec = read_u64(teb, 0x58);
         if op == 0 {
             // ProcessTlsReplaceIndex
@@ -4666,7 +4810,7 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
     let tok_h = args[0];
     let class = args[1] as u32;
     let out = args[2] as *mut u8;
-    let len = args[3] as usize;
+    let len = (args[3] as u32) as usize;
     let ret = args[4] as *mut u32;
     match class {
         1 => {
@@ -4814,7 +4958,25 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             unsafe { ptr::write_bytes(out, 0, req) };
             STATUS_SUCCESS
         }
+        44 => {
+            // TokenProcessTrustLevel (0x2C): PSID TrustLevelSid (8 bytes on x64 = NULL)
+            let req = 8usize;
+            if !ret.is_null() {
+                unsafe { *ret = req as u32 };
+            }
+            if out.is_null() || len < req {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            unsafe { ptr::write_bytes(out, 0, req) };
+            STATUS_SUCCESS
+        }
         _ => {
+            if out.is_null() && len == 0 {
+                if !ret.is_null() {
+                    unsafe { *ret = 8 };
+                }
+                return STATUS_BUFFER_TOO_SMALL;
+            }
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len) };
             }
@@ -5313,13 +5475,20 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     }
                     let param_type = u64::from_le_bytes(ty_b) & 0xFF;
                     if param_type == 1 {
-                        // MemExtendedParameterAddressRequirements -> MEM_ADDRESS_REQUIREMENTS (+0x10 = Alignment)
+                        // MemExtendedParameterAddressRequirements -> MEM_ADDRESS_REQUIREMENTS
+                        // (+0x00 LowestStartingAddress, +0x08 HighestEndingAddress, +0x10 Alignment)
                         let req_p = u64::from_le_bytes(ptr_b) as *const u8;
                         if !req_p.is_null() {
+                            let mut hi_b = [0u8; 8];
                             let mut al_b = [0u8; 8];
                             unsafe {
-                                ptr::copy_nonoverlapping(req_p.add(0x10), al_b.as_mut_ptr(), 8)
-                            };
+                                ptr::copy_nonoverlapping(req_p.add(0x08), hi_b.as_mut_ptr(), 8);
+                                ptr::copy_nonoverlapping(req_p.add(0x10), al_b.as_mut_ptr(), 8);
+                            }
+                            let hi = u64::from_le_bytes(hi_b);
+                            if hi != 0 && hi <= 0xFFFF_FFFF {
+                                mapped_args[2] = 0x7FFF_FFFF;
+                            }
                             let al = usize::from_le_bytes(al_b);
                             if al.is_power_of_two() && al > req_align {
                                 req_align = al;
@@ -5343,11 +5512,48 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtCreateSection" | "NtCreateSectionEx" => nt_create_section(args),
         "NtOpenSection" => {
             let out_h = args[0] as *mut u64;
-            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            let (root_h, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            let root_name = with_nt(|st| match st.handles.get(&root_h) {
+                Some(NtObject::NamedDirectory(s)) => s.clone(),
+                _ => String::new(),
+            });
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let _ = writeln!(std::io::stderr(), "[gbexec-nt] NtOpenSection('{raw}')");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-nt] NtOpenSection(root='{root_name}', '{raw}')"
+                );
             }
             let lower = raw.to_ascii_lowercase();
+            let root_lower = root_name.to_ascii_lowercase();
+            // Genuine Windows 11 WoW64: \KnownDlls32\<dll> resolves directly to SysWOW64\<dll> SEC_IMAGE
+            let known32_dll = if root_lower.contains("knowndlls32") {
+                Some(raw.trim_start_matches('\\'))
+            } else if lower.starts_with("\\knowndlls32\\") {
+                Some(&raw["\\knowndlls32\\".len()..])
+            } else {
+                None
+            };
+            if let Some(dll_name) = known32_dll
+                && !dll_name.is_empty()
+                && let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone())
+            {
+                let p = resolve_ci_path(&wr, &format!("SysWOW64\\{dll_name}"));
+                if let Ok(file_raw) = std::fs::read(&p)
+                    && let Ok(meta) = glassbone_pe::validate_any(&file_raw)
+                {
+                    let win_path =
+                        format!("\\Device\\HarddiskVolume1\\Windows\\SysWOW64\\{dll_name}");
+                    let h = alloc_handle(NtObject::ImageSection {
+                        raw: file_raw,
+                        meta,
+                        win_path,
+                    });
+                    if !out_h.is_null() {
+                        unsafe { *out_h = h };
+                    }
+                    return STATUS_SUCCESS;
+                }
+            }
             let existing = with_nt(|st| {
                 let eh = st.named_sections.get(&lower).copied()?;
                 st.handles.get(&eh).map(NtObject::clone_for_dup)
@@ -5509,7 +5715,19 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                             out.add(32),
                             4,
                         );
-                        ptr::copy_nonoverlapping(0x8664u16.to_le_bytes().as_ptr(), out.add(52), 2);
+                        // +0x2C: ImageCharacteristics (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL)
+                        ptr::copy_nonoverlapping(0x2102u16.to_le_bytes().as_ptr(), out.add(44), 2);
+                        // +0x30: Machine (0x014C = i386, 0x8664 = AMD64)
+                        let mach: u16 = if m.is_pe32 { 0x014C } else { 0x8664 };
+                        ptr::copy_nonoverlapping(mach.to_le_bytes().as_ptr(), out.add(48), 2);
+                        // +0x32: ImageContainsCode = 1
+                        *out.add(50) = 1;
+                        // +0x38: ImageFileSize
+                        ptr::copy_nonoverlapping(
+                            m.size_of_image.to_le_bytes().as_ptr(),
+                            out.add(56),
+                            4,
+                        );
                     }
                 }
                 if !ret.is_null() {
@@ -5664,7 +5882,10 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             let in_len = (args[7] as u32) as usize;
             let out_buf = args[8] as *mut u8;
             let out_len = (args[9] as u32) as usize;
-            if h == GB_STD_OUTPUT_HANDLE || h == GB_STD_INPUT_HANDLE || h == GB_STD_ERROR_HANDLE {
+            if matches_std_handle(h, GB_STD_OUTPUT_HANDLE)
+                || matches_std_handle(h, GB_STD_INPUT_HANDLE)
+                || matches_std_handle(h, GB_STD_ERROR_HANDLE)
+            {
                 write_iosb(iosb, STATUS_SUCCESS, 0);
                 return STATUS_SUCCESS;
             }
@@ -6049,10 +6270,34 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 let mod_str = find_image_for_addr(addr)
                     .map(|(n, b, _)| format!("{n}+0x{:x}", addr - b))
                     .unwrap_or_else(|| format!("0x{addr:x}"));
+                let fc = args[2] & 0xFF;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[gbexec-nt] NtRaiseException(code=0x{code:08x}, flags=0x{flags:x}, addr={mod_str})"
+                    "[gbexec-nt] NtRaiseException(code=0x{code:08x}, flags=0x{flags:x}, first_chance={fc}, addr={mod_str})"
                 );
+                if crate::runtime::WOW64_MODE.load(Ordering::Relaxed) != 0 {
+                    let teb32: u64;
+                    let cpu_area: u64;
+                    unsafe {
+                        core::arch::asm!(
+                            "mov {}, gs:[0x00]",
+                            "mov {}, gs:[0x1488]",
+                            out(reg) teb32,
+                            out(reg) cpu_area,
+                            options(nostack, readonly)
+                        );
+                    }
+                    if teb32 > 0x10000 && cpu_area > 0x10000 {
+                        let ex_list = unsafe { *(teb32 as usize as *const u32) };
+                        let sbase = unsafe { *((teb32 as usize + 4) as *const u32) };
+                        let slim = unsafe { *((teb32 as usize + 8) as *const u32) };
+                        let esp32 = unsafe { *((cpu_area as usize + 4 + 0xC4) as *const u32) };
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-nt] wow64 TEB32 ex_list=0x{ex_list:x} stack=0x{slim:x}..0x{sbase:x} esp32=0x{esp32:x}"
+                        );
+                    }
+                }
             }
             std::process::exit(128)
         }
@@ -6410,9 +6655,9 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     });
                 }
                 nh
-            } else if src == GB_STD_INPUT_HANDLE
-                || src == GB_STD_OUTPUT_HANDLE
-                || src == GB_STD_ERROR_HANDLE
+            } else if matches_std_handle(src, GB_STD_INPUT_HANDLE)
+                || matches_std_handle(src, GB_STD_OUTPUT_HANDLE)
+                || matches_std_handle(src, GB_STD_ERROR_HANDLE)
                 || src == NT_STDIN_HANDLE
                 || src == NT_STDOUT_HANDLE
                 || src == NT_STDERR_HANDLE
@@ -6840,6 +7085,27 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtAlertThreadByThreadId" | "NtAlertThreadByThreadIdEx" => nt_alert_by_tid(args),
         "NtWaitForSingleObject" => nt_wait_for_single_object(args),
         "NtWaitForMultipleObjects" => nt_wait_for_multiple_objects(args),
+        "NtWaitForMultipleObjects32" => {
+            let count = (args[0] as u32).min(64) as usize;
+            let handles32_ptr = (args[1] as u32) as *const u32;
+            if count == 0 || handles32_ptr.is_null() {
+                STATUS_INVALID_PARAMETER
+            } else {
+                let mut wide = [0u64; 64];
+                for (i, slot) in wide.iter_mut().enumerate().take(count) {
+                    let h32 = unsafe { *handles32_ptr.add(i) };
+                    *slot = if (h32 as i32) < 0 {
+                        (h32 as i32) as i64 as u64
+                    } else {
+                        h32 as u64
+                    };
+                }
+                let mut fwd = *args;
+                fwd[0] = count as u64;
+                fwd[1] = wide.as_ptr() as u64;
+                nt_wait_for_multiple_objects(&fwd)
+            }
+        }
         "NtCreateIoCompletion" => {
             let out_h = args[0] as *mut u64;
             let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
@@ -7074,43 +7340,132 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtQuerySystemInformation" => nt_query_system_information(args),
         "NtQuerySystemInformationEx" => {
             let class = args[0] as u32;
+            let in_buf = args[1] as *const u8;
+            let in_len = (args[2] as u32) as usize;
             let out = args[3] as *mut u8;
-            let len = args[4] as usize;
+            let len = (args[4] as u32) as usize;
             let ret_len = args[5] as *mut u32;
             if class == 0x6B {
-                // SystemLogicalProcessorInformationEx (RelationGroup = 72 bytes)
-                if !ret_len.is_null() {
-                    unsafe { *ret_len = 72 };
+                // SystemLogicalProcessorInformationEx:
+                // InputBuffer contains LOGICAL_PROCESSOR_RELATIONSHIP (u32):
+                //   0 = RelationProcessorCore, 4 = RelationGroup, 0xFFFF = RelationAll.
+                let rel = if !in_buf.is_null() && in_len >= 4 {
+                    let mut b = [0u8; 4];
+                    unsafe { ptr::copy_nonoverlapping(in_buf, b.as_mut_ptr(), 4) };
+                    u32::from_le_bytes(b)
+                } else {
+                    4
+                };
+                let ncpu: u32 = 4;
+                if rel == 0 {
+                    // RelationProcessorCore: ncpu * 48 bytes
+                    // +0: Relationship(0), +4: Size(48), +8: Flags(0), +9: EfficiencyClass(0),
+                    // +30: GroupCount(1), +32: GroupMask[0].Mask (u64), +40: Group(0)
+                    let needed = (ncpu as usize) * 48;
+                    if !ret_len.is_null() {
+                        unsafe { *ret_len = needed as u32 };
+                    }
+                    if out.is_null() || len < needed {
+                        return STATUS_INFO_LENGTH_MISMATCH;
+                    }
+                    unsafe {
+                        ptr::write_bytes(out, 0, needed);
+                        for i in 0..ncpu as usize {
+                            let rec = out.add(i * 48);
+                            ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), rec, 4);
+                            ptr::copy_nonoverlapping(48u32.to_le_bytes().as_ptr(), rec.add(4), 4);
+                            ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), rec.add(30), 2);
+                            let mask = 1u64.wrapping_shl(i as u32);
+                            ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), rec.add(32), 8);
+                        }
+                    }
+                    STATUS_SUCCESS
+                } else {
+                    // RelationGroup (4) / fallback: 80 bytes (0x50)
+                    // +0: Relationship(4), +4: Size(80), +8: MaxGroupCount(1), +10: ActiveGroupCount(1),
+                    // +32: GroupInfo[0].MaxProcCount, +33: ActiveProcCount, +72: ActiveProcessorMask
+                    const GRP_SZ: usize = 80;
+                    if !ret_len.is_null() {
+                        unsafe { *ret_len = GRP_SZ as u32 };
+                    }
+                    if out.is_null() || len < GRP_SZ {
+                        return STATUS_INFO_LENGTH_MISMATCH;
+                    }
+                    unsafe {
+                        ptr::write_bytes(out, 0, GRP_SZ);
+                        ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), out, 4);
+                        ptr::copy_nonoverlapping(
+                            (GRP_SZ as u32).to_le_bytes().as_ptr(),
+                            out.add(4),
+                            4,
+                        );
+                        ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), out.add(8), 2);
+                        ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), out.add(10), 2);
+                        *out.add(32) = ncpu as u8;
+                        *out.add(33) = ncpu as u8;
+                        let mask: u64 = 1u64.wrapping_shl(ncpu).wrapping_sub(1);
+                        ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), out.add(72), 8);
+                    }
+                    STATUS_SUCCESS
                 }
-                if out.is_null() || len < 72 {
-                    return STATUS_INFO_LENGTH_MISMATCH;
-                }
-                unsafe {
-                    ptr::write_bytes(out, 0, 72);
-                    ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), out, 4); // RelationGroup
-                    ptr::copy_nonoverlapping(72u32.to_le_bytes().as_ptr(), out.add(4), 4); // Size
-                    ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), out.add(8), 2); // MaxGroupCount
-                    ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), out.add(10), 2); // ActiveGroupCount
-                    *out.add(32) = 4; // GroupInfo[0].MaximumProcessorCount
-                    *out.add(33) = 4; // GroupInfo[0].ActiveProcessorCount
-                    ptr::copy_nonoverlapping(0xFu64.to_le_bytes().as_ptr(), out.add(64), 8); // ActiveProcessorMask
-                }
-                STATUS_SUCCESS
             } else {
                 let mut sub = [0u64; 11];
                 sub[0] = args[0];
                 sub[1] = args[3];
-                sub[2] = args[4];
+                sub[2] = (args[4] as u32) as u64;
                 sub[3] = args[5];
                 nt_query_system_information(&sub)
             }
         }
         "NtQueryInformationProcess" => nt_query_information_process(args),
         "NtSetInformationProcess" => nt_set_information_process(args),
-        "NtSetInformationThread"
-        | "NtSetInformationObject"
+        "NtSetInformationThread" => {
+            let h = args[0];
+            let class = args[1] as u32;
+            let info = args[2] as *const u8;
+            let len = (args[3] as u32) as usize;
+            if class == 0x1D && !info.is_null() && len > 0 && len <= 4096 {
+                // ThreadWow64Context (29 / 0x1D): store per-thread WOW64_CONTEXT AND
+                // update the live WOW64_CPURESERVED context at TEB64->TlsSlots[1] + 4
+                // so wow64cpu!BTCpuSimulate immediately resumes at the new 32-bit Eip/Esp (NtContinue!).
+                let target_tid = with_nt(|st| match st.handles.get(&h) {
+                    Some(NtObject::Thread { tid, .. }) => *tid,
+                    _ => unsafe { syscall(SYS_GETTID) as u32 },
+                });
+                let data = unsafe { core::slice::from_raw_parts(info, len) }.to_vec();
+                let teb_opt = with_nt(|st| {
+                    st.thread_wow64_ctx.insert(target_tid, data.clone());
+                    st.thread_tebs
+                        .iter()
+                        .find(|(t, _)| *t == target_tid)
+                        .map(|(_, teb)| *teb)
+                });
+                if let Some(teb64) = teb_opt
+                    && teb64 != 0
+                {
+                    let mut ca_b = [0u8; 8];
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            (teb64 as *const u8).add(0x1488),
+                            ca_b.as_mut_ptr(),
+                            8,
+                        );
+                    }
+                    let ca = u64::from_le_bytes(ca_b);
+                    if ca != 0 {
+                        let n = len.min(0x2CC);
+                        unsafe {
+                            ptr::copy_nonoverlapping(data.as_ptr(), (ca as *mut u8).add(4), n);
+                        }
+                    }
+                }
+            }
+            STATUS_SUCCESS
+        }
+        "NtSetInformationObject"
         | "NtTestAlert"
-        | "NtYieldExecution" => STATUS_SUCCESS,
+        | "NtYieldExecution"
+        | "NtGetCurrentProcessorNumber" => STATUS_SUCCESS,
         "NtQueryInformationThread" => {
             let h = args[0];
             let class = args[1] as u32;
@@ -7124,6 +7479,49 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 }
                 _ => (unsafe { syscall(SYS_GETTID) as u32 }, 0x0000_0103),
             });
+            if class == 0x1D && !out.is_null() && len > 0 {
+                // ThreadWow64Context (29 / 0x1D): return stored WOW64_CONTEXT (or live cpu_area + 4)
+                let saved = with_nt(|st| st.thread_wow64_ctx.get(&target_tid).cloned());
+                if let Some(buf) = saved {
+                    let n = len.min(buf.len());
+                    unsafe {
+                        ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
+                    }
+                    if !ret.is_null() {
+                        unsafe { *ret = n as u32 };
+                    }
+                    return STATUS_SUCCESS;
+                }
+                let teb_opt = with_nt(|st| {
+                    st.thread_tebs
+                        .iter()
+                        .find(|(t, _)| *t == target_tid)
+                        .map(|(_, teb)| *teb)
+                });
+                if let Some(teb64) = teb_opt
+                    && teb64 != 0
+                {
+                    let mut ca_b = [0u8; 8];
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            (teb64 as *const u8).add(0x1488),
+                            ca_b.as_mut_ptr(),
+                            8,
+                        );
+                    }
+                    let ca = u64::from_le_bytes(ca_b);
+                    if ca != 0 {
+                        let n = len.min(0x2CC);
+                        unsafe {
+                            ptr::copy_nonoverlapping((ca as *const u8).add(4), out, n);
+                        }
+                        if !ret.is_null() {
+                            unsafe { *ret = n as u32 };
+                        }
+                        return STATUS_SUCCESS;
+                    }
+                }
+            }
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len) };
                 if class == 0 && len >= 48 {
@@ -7452,7 +7850,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtOpenDirectoryObject" => {
             let out_h = args[0] as *mut u64;
-            let h = alloc_handle(NtObject::Directory);
+            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            let h = alloc_handle(NtObject::NamedDirectory(raw));
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -7460,8 +7859,17 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtOpenSymbolicLinkObject" => {
             let out_h = args[0] as *mut u64;
-            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
-            let h = alloc_handle(NtObject::SymLink(raw));
+            let (root_h, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            let root_name = with_nt(|st| match st.handles.get(&root_h) {
+                Some(NtObject::NamedDirectory(s)) => s.clone(),
+                _ => String::new(),
+            });
+            let full = if root_name.is_empty() {
+                raw
+            } else {
+                format!("{root_name}\\{raw}")
+            };
+            let h = alloc_handle(NtObject::SymLink(full));
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -7475,11 +7883,15 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 Some(NtObject::SymLink(s)) => s.clone(),
                 _ => String::new(),
             });
-            let target = if link_name.to_ascii_lowercase().contains("knowndllpath") {
-                "C:\\Windows\\System32"
-            } else {
-                "\\Device\\HarddiskVolume1"
-            };
+            let lower_link = link_name.to_ascii_lowercase();
+            let target =
+                if lower_link.contains("knowndlls32") && lower_link.contains("knowndllpath") {
+                    "C:\\Windows\\SysWOW64"
+                } else if lower_link.contains("knowndllpath") {
+                    "C:\\Windows\\System32"
+                } else {
+                    "\\Device\\HarddiskVolume1"
+                };
             let units: Vec<u16> = target.encode_utf16().collect();
             let byte_len = (units.len() * 2) as u32;
             if !ret_len.is_null() {
@@ -7535,7 +7947,52 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtAssignProcessToJobObject" | "NtSetInformationJobObject" | "NtGetContextThread" => {
             STATUS_SUCCESS
         }
-        "NtSetSystemInformation" | "NtQueryWnfStateNameInformation" | "NtRaiseHardError" => {
+        "NtSetSystemInformation" | "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
+        "NtRaiseHardError" => {
+            let err_status = args[0] as u32;
+            let nparams = (args[1] as u32).min(8) as usize;
+            let pmask = args[2] as u32;
+            let params = args[3] as *const u64;
+            let mut msg = format!(
+                "[gbexec-nt] NtRaiseHardError(status={err_status:#x}, nparams={nparams}, mask={pmask:#x}"
+            );
+            if !params.is_null() {
+                for i in 0..nparams {
+                    let pv = unsafe { *params.add(i) };
+                    if (pmask & (1u32.wrapping_shl(i as u32))) != 0 && pv > 0x10000 {
+                        let s = read_unicode_string(pv as *const UnicodeString).unwrap_or_default();
+                        msg.push_str(&format!(", p[{i}]='{s}'"));
+                    } else {
+                        msg.push_str(&format!(", p[{i}]={pv:#x}"));
+                    }
+                }
+            }
+            msg.push(')');
+            let _ = writeln!(std::io::stderr(), "{msg}");
+            if crate::runtime::WOW64_MODE.load(Ordering::Relaxed) != 0 {
+                let cpu_area: u64;
+                unsafe {
+                    core::arch::asm!("mov {}, gs:[0x1488]", out(reg) cpu_area, options(nostack, readonly));
+                }
+                if cpu_area > 0x10000 {
+                    let esp32 = unsafe { *((cpu_area as usize + 4 + 0xC4) as *const u32) };
+                    let eip32 = unsafe { *((cpu_area as usize + 4 + 0xB8) as *const u32) };
+                    let mut stk = format!(
+                        "[gbexec-nt] wow64 HardError eip=0x{eip32:x} esp=0x{esp32:x} stk=["
+                    );
+                    if esp32 > 0x10000 {
+                        for k in 0..16usize {
+                            let v = unsafe { *((esp32 as usize + k * 4) as *const u32) };
+                            if k > 0 {
+                                stk.push(',');
+                            }
+                            stk.push_str(&format!("0x{v:x}"));
+                        }
+                    }
+                    stk.push(']');
+                    let _ = writeln!(std::io::stderr(), "{stk}");
+                }
+            }
             STATUS_SUCCESS
         }
         "NtCreateThreadEx" => {
@@ -7697,16 +8154,9 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 && !data.is_empty()
             {
                 let aligned = (data.len() + 4095) & !4095;
-                let mem = unsafe {
-                    mmap(
-                        ptr::null_mut(),
-                        aligned,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                };
+                let mem = crate::runtime::alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
+                    .map(|p| p as *mut c_void)
+                    .unwrap_or(MAP_FAILED);
                 if mem != MAP_FAILED {
                     unsafe {
                         ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut u8, data.len());
@@ -7740,16 +8190,9 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 && !data.is_empty()
             {
                 let aligned = (data.len() + 4095) & !4095;
-                let mem = unsafe {
-                    mmap(
-                        ptr::null_mut(),
-                        aligned,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                };
+                let mem = crate::runtime::alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
+                    .map(|p| p as *mut c_void)
+                    .unwrap_or(MAP_FAILED);
                 if mem != MAP_FAILED {
                     unsafe {
                         ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut u8, data.len());

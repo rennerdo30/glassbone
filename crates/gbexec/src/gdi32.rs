@@ -1056,6 +1056,14 @@ unsafe extern "win64" fn gdi_create_dib_section(
     let buf = if !sec.is_null() {
         crate::nt_syscalls::map_section_for_dib(sec as u64, off as usize, bytes)
             .unwrap_or_else(|| crate::runtime::heap_alloc(bytes, true))
+    } else if crate::runtime::WOW64_MODE.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        crate::runtime::alloc_low32_pages(
+            bytes.max(4096),
+            0,
+            crate::runtime::PROT_READ | crate::runtime::PROT_WRITE,
+        )
+        .map(|p| p as *mut c_void)
+        .unwrap_or_else(|| crate::runtime::heap_alloc(bytes, true))
     } else {
         crate::runtime::heap_alloc(bytes, true)
     };
@@ -1617,6 +1625,97 @@ unsafe extern "win64" fn gdi_get_rgn_box(hrgn: *mut c_void, out: *mut WinRect) -
     0
 }
 
+unsafe extern "win64" fn gdi_choose_pixel_format(_hdc: *mut c_void, _ppfd: *const u8) -> i32 {
+    let _g = SudGuard::enter();
+    1
+}
+
+unsafe extern "win64" fn gdi_set_pixel_format(
+    _hdc: *mut c_void,
+    format: i32,
+    _ppfd: *const u8,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if format >= 1 { 1 } else { 0 }
+}
+
+unsafe extern "win64" fn gdi_get_pixel_format(_hdc: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    1
+}
+
+unsafe extern "win64" fn gdi_describe_pixel_format(
+    _hdc: *mut c_void,
+    _i_pixel_format: i32,
+    n_bytes: u32,
+    ppfd: *mut u8,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if !ppfd.is_null() && n_bytes >= 40 {
+        unsafe {
+            core::ptr::write_bytes(ppfd, 0, 40);
+            // PIXELFORMATDESCRIPTOR (40 bytes, identical on x86 & x64):
+            // +0 nSize=40, +2 nVersion=1, +4 dwFlags=PFD_DOUBLEBUFFER|PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL (0x25)
+            // +8 iPixelType=0 (RGBA), +9 cColorBits=32, +10 cRedBits=8, +12 cGreenBits=8, +13 cGreenShift=8,
+            // +14 cBlueBits=8, +15 cBlueShift=16, +16 cAlphaBits=8, +17 cAlphaShift=24,
+            // +23 cDepthBits=24, +24 cStencilBits=8
+            core::ptr::copy_nonoverlapping(40u16.to_le_bytes().as_ptr(), ppfd, 2);
+            core::ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), ppfd.add(2), 2);
+            core::ptr::copy_nonoverlapping(0x0000_0025u32.to_le_bytes().as_ptr(), ppfd.add(4), 4);
+            *ppfd.add(8) = 0; // PFD_TYPE_RGBA
+            *ppfd.add(9) = 32; // cColorBits
+            *ppfd.add(10) = 8; // cRedBits
+            *ppfd.add(11) = 0; // cRedShift
+            *ppfd.add(12) = 8; // cGreenBits
+            *ppfd.add(13) = 8; // cGreenShift
+            *ppfd.add(14) = 8; // cBlueBits
+            *ppfd.add(15) = 16; // cBlueShift
+            *ppfd.add(16) = 8; // cAlphaBits
+            *ppfd.add(17) = 24; // cAlphaShift
+            *ppfd.add(23) = 24; // cDepthBits
+            *ppfd.add(24) = 8; // cStencilBits
+        }
+    }
+    1
+}
+
+unsafe extern "win64" fn gdi_swap_buffers(hdc: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    crate::opengl32::swap_buffers(hdc as usize)
+}
+
+unsafe extern "win64" fn gdi_get_device_gamma_ramp(_hdc: *mut c_void, ramp: *mut u16) -> i32 {
+    let _g = SudGuard::enter();
+    if ramp.is_null() {
+        return 0;
+    }
+    unsafe {
+        for ch in 0..3usize {
+            for i in 0..256usize {
+                *ramp.add(ch * 256 + i) = (i * 257) as u16;
+            }
+        }
+    }
+    1
+}
+
+unsafe extern "win64" fn gdi_set_device_gamma_ramp(_hdc: *mut c_void, _ramp: *const u16) -> i32 {
+    let _g = SudGuard::enter();
+    1
+}
+
+unsafe extern "win64" fn gdi_create_font_indirect_a(lf: *const u8) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let (px_height, bold) = if !lf.is_null() {
+        let h = i32::from_le_bytes(unsafe { *(lf as *const [u8; 4]) }).unsigned_abs();
+        let w = i32::from_le_bytes(unsafe { *(lf.add(16) as *const [u8; 4]) });
+        (h.clamp(8, 96), w >= 600)
+    } else {
+        (14, false)
+    };
+    alloc_obj(GdiObject::Font { px_height, bold })
+}
+
 pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
     if dll.eq_ignore_ascii_case("MSIMG32.dll") {
         let addr: usize = match sym {
@@ -1635,6 +1734,7 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreateFontW" => gdi_create_font_w as *const () as usize,
         "CreateFontA" => gdi_create_font_a as *const () as usize,
         "CreateFontIndirectW" => gdi_create_font_indirect_w as *const () as usize,
+        "CreateFontIndirectA" => gdi_create_font_indirect_a as *const () as usize,
         "GetStockObject" => gdi_get_stock_object as *const () as usize,
         "GetDeviceCaps" => gdi_get_device_caps as *const () as usize,
         "CreateCompatibleDC" | "CreateDCW" => gdi_create_compatible_dc as *const () as usize,
@@ -1668,13 +1768,18 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "GdiGradientFill" => gdi_ret_one as *const () as usize,
         "StretchDIBits" => gdi_stretch_dibits as *const () as usize,
         "SetDIBitsToDevice" => gdi_set_dibits_to_device as *const () as usize,
+        "ChoosePixelFormat" => gdi_choose_pixel_format as *const () as usize,
+        "SetPixelFormat" => gdi_set_pixel_format as *const () as usize,
+        "GetPixelFormat" => gdi_get_pixel_format as *const () as usize,
+        "DescribePixelFormat" => gdi_describe_pixel_format as *const () as usize,
+        "SwapBuffers" => gdi_swap_buffers as *const () as usize,
+        "GetDeviceGammaRamp" => gdi_get_device_gamma_ramp as *const () as usize,
+        "SetDeviceGammaRamp" => gdi_set_device_gamma_ramp as *const () as usize,
         "RemoveFontMemResourceEx"
-        | "GetPixelFormat"
-        | "DescribePixelFormat"
-        | "SwapBuffers"
         | "GdiFlush"
         | "SetBrushOrgEx"
         | "SetViewportOrgEx"
+        | "OffsetViewportOrgEx"
         | "GetViewportOrgEx"
         | "SelectClipRgn"
         | "SetMapMode"
@@ -1685,8 +1790,8 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "RemoveFontResourceA"
         | "SetPixel"
         | "SetTextAlign"
-        | "SetStretchBltMode" => gdi_ret_one as *const () as usize,
-        "ChoosePixelFormat" | "SetPixelFormat" => gdi_ret_zero as *const () as usize,
+        | "SetStretchBltMode"
+        | "TranslateCharsetInfo" => gdi_ret_one as *const () as usize,
         "GetObjectA" | "GetObjectW" => gdi_get_object_w as *const () as usize,
         "GetDIBits" | "GetBitmapBits" | "GetICMProfileW" => gdi_ret_zero as *const () as usize,
         "DeleteObject" => gdi_delete_object as *const () as usize,

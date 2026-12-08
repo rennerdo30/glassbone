@@ -16,6 +16,7 @@ mod fonts;
 mod gdi32;
 mod msvcrt;
 mod nt_syscalls;
+mod opengl32;
 mod regf;
 mod runtime;
 mod stubs;
@@ -23,9 +24,10 @@ mod user32;
 mod vulkan;
 mod wayland;
 mod win32;
+mod wow64_bridge;
 mod ws2;
 
-use core::arch::global_asm;
+use core::arch::{global_asm, naked_asm};
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
@@ -33,7 +35,7 @@ use glassbone_pe::{
     ExportTarget, ImportSymbol, PE_SCN_MEM_EXECUTE, PE_SCN_MEM_WRITE, PeMeta, apply_relocations,
     find_export, find_export_by_ordinal, find_section_by_name, for_each_apiset_v6, for_each_export,
     for_each_section, map_sections, parse_ntdll_syscall_stub, parse_tls_directory, resolve_imports,
-    validate,
+    validate, validate_any,
 };
 use glassbone_uapi::{
     GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, GLASSBONE_DEVICE_PATH,
@@ -45,10 +47,11 @@ use glassbone_uapi::{
 use runtime::{
     _exit, ALLOW_STUBS, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED,
     MAP_FIXED, MAP_PRIVATE, PROCESS_ARGS, PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK,
-    SUD_SELECTOR, TRACE_SYSCALLS, getpid, handle_nt_alloc_vm, handle_nt_free_vm,
+    SUD_SELECTOR, TEB64_BRIDGE_RSP_OFF, TEB64_LINUX_FS_OFF, TEB64_WOW32_FS_SEL_OFF, TRACE_SYSCALLS,
+    WOW64_MODE, alloc_low32_pages, alloc_teb32_ldt, getpid, handle_nt_alloc_vm, handle_nt_free_vm,
     handle_nt_protect_vm, invoke_kernel_nt_syscall, mark_sud_active_on_current_thread, mmap,
-    mprotect, prctl, register_dyn_loader, register_thread_spawner, set_thread_sud_ptr, sud_set,
-    sud_swap, syscall,
+    mprotect, prctl, rdfsbase_raw, register_dyn_loader, register_thread_spawner,
+    set_thread_sud_ptr, sud_set, sud_swap, syscall, write_fs_sel,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -69,9 +72,11 @@ const SIGSEGV: i32 = 11;
 const SIGSYS: i32 = 31;
 const SA_SIGINFO: u64 = 0x0000_0004;
 const SA_RESTORER: u64 = 0x0400_0000;
+const SA_ONSTACK: u64 = 0x0800_0000;
 
 const SYS_RT_SIGACTION: i64 = 13;
 const SYS_RT_SIGPROCMASK: i64 = 14;
+const SYS_SIGALTSTACK: i64 = 131;
 const SYS_ARCH_PRCTL: i64 = 158;
 const SYS_GETTID: i64 = 186;
 const ARCH_SET_GS: u64 = 0x1001;
@@ -88,6 +93,11 @@ static NTDLL_BASE_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 static LDR_INIT_THUNK_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RTL_USER_THREAD_START_ADDR: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+static NTDLL32_RTL_USER_THREAD_START_ADDR: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static NTDLL32_KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NEXT_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
 static FULL_WINDOWS_MODE: AtomicU32 = AtomicU32::new(0);
 static TLS_TEMPLATES: Mutex<Vec<(u32, Vec<u8>, usize)>> = Mutex::new(Vec::new());
@@ -113,6 +123,39 @@ const REG_RSP: usize = 15;
 const REG_RIP: usize = 16;
 const REG_ERR: usize = 19;
 const REG_CR2: usize = 22;
+
+#[repr(C)]
+struct SigAltStack {
+    ss_sp: *mut c_void,
+    ss_flags: i32,
+    _pad: i32,
+    ss_size: usize,
+}
+
+fn install_thread_altstack() {
+    let sz = 64 * 1024;
+    let sp = unsafe {
+        mmap(
+            ptr::null_mut(),
+            sz,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if sp != MAP_FAILED {
+        let ss = SigAltStack {
+            ss_sp: sp,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: sz,
+        };
+        unsafe {
+            syscall(SYS_SIGALTSTACK, &ss as *const SigAltStack, 0usize);
+        }
+    }
+}
 
 #[repr(C)]
 struct KernelSigAction {
@@ -262,19 +305,72 @@ unsafe extern "C" fn gb_sigusr1_handler(_sig: i32, _info: *mut c_void, _uctx: *m
     TRACE_SYSCALLS.store(u8::from(prev == 0), Ordering::Relaxed);
 }
 
+#[unsafe(naked)]
+unsafe extern "C" fn gb_crash_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
+    naked_asm!(
+        "push r12",
+        "xor r12d, r12d",
+        "mov r12w, fs",
+        "test r12w, r12w",
+        "jz 2f",
+        "mov rax, gs:[0x1f80]",
+        "test rax, rax",
+        "jz 2f",
+        "wrfsbase rax",
+        "2:",
+        "call {handler}",
+        "test r12w, r12w",
+        "jz 3f",
+        "mov fs, r12w",
+        "3:",
+        "pop r12",
+        "ret",
+        handler = sym gb_crash_handler,
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
+    naked_asm!(
+        "push r12",
+        "xor r12d, r12d",
+        "mov r12w, fs",
+        "test r12w, r12w",
+        "jz 2f",
+        "mov rax, gs:[0x1f80]",
+        "test rax, rax",
+        "jz 2f",
+        "wrfsbase rax",
+        "2:",
+        "call {handler}",
+        "test r12w, r12w",
+        "jz 3f",
+        "mov fs, r12w",
+        "3:",
+        "pop r12",
+        "ret",
+        handler = sym gb_sigsys_handler,
+    );
+}
+
 unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c_void) {
-    sud_set(SUD_ALLOW);
+    let prev_sud = sud_swap(SUD_ALLOW);
     let uc = unsafe { &*(uctx as *const UContext) };
     let r = &uc.uc_mcontext.gregs;
     let rip = r[REG_RIP] as u64;
     let cr2 = r[REG_CR2] as u64;
     let err = r[REG_ERR] as u64;
     let rsp = r[REG_RSP] as u64;
+    let cs = (r[18] as u64) & 0xFFFF;
+    if sig == SIGSEGV && runtime::try_handle_guard_page_fault(cr2, cs == 0x23) {
+        sud_set(prev_sud);
+        return;
+    }
     let main_base = MAIN_IMAGE_BASE.load(Ordering::Relaxed);
     let rel = rip.wrapping_sub(main_base);
     let _ = writeln!(
         std::io::stderr(),
-        "\n[gbexec] CRASH sig={sig} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
+        "\n[gbexec] CRASH sig={sig} CS=0x{cs:x} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
     );
     let _ = writeln!(
         std::io::stderr(),
@@ -373,7 +469,8 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     sud_set(SUD_ALLOW);
 
     let uc = unsafe { &mut *(uctx as *mut UContext) };
-    let raw_ssn = uc.uc_mcontext.gregs[REG_RAX] as u32;
+    // Windows KiSystemCall64 masks EAX to 14 bits (stripping wow64cpu turbo-thunk high bits e.g. 0x7000e -> 0x000e).
+    let raw_ssn = (uc.uc_mcontext.gregs[REG_RAX] as u32) & 0x3FFF;
     let ssn = resolve_canonical_ssn(raw_ssn);
     let mut args = [0u64; 11];
     args[0] = uc.uc_mcontext.gregs[REG_R10] as u64;
@@ -403,6 +500,127 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 args[0],
                 args[1]
             );
+        }
+        if nt_name == "NtRaiseException" && args[0] != 0 && args[1] != 0 && (args[2] & 0xFF) != 0 {
+            let er_src = args[0] as *const u8;
+            let ctx_src = args[1] as *const u8;
+            let exc_addr = unsafe { *(er_src.add(16) as *const u64) };
+            // In WoW64 mode, dispatch 32-bit first-chance SEH directly to ntdll32!KiUserExceptionDispatcher
+            // by placing EXCEPTION_RECORD32 + WOW64_CONTEXT on the 32-bit stack and redirecting cpu_area.
+            let ki32 = NTDLL32_KI_USER_EXC_DISP_ADDR.load(Ordering::Acquire) as u32;
+            if WOW64_MODE.load(Ordering::Relaxed) != 0 && ki32 != 0 && exc_addr < 0x1_0000_0000 {
+                let cpu_area: u64;
+                unsafe {
+                    core::arch::asm!(
+                        "mov {}, gs:[0x1488]",
+                        out(reg) cpu_area,
+                        options(nostack, readonly)
+                    );
+                }
+                if cpu_area > 0x10000 {
+                    let ctx32_live = (cpu_area as usize + 4) as *mut u8;
+                    let r64c = |off: usize| -> u64 {
+                        let mut b = [0u8; 8];
+                        unsafe { ptr::copy_nonoverlapping(ctx_src.add(off), b.as_mut_ptr(), 8) };
+                        u64::from_le_bytes(b)
+                    };
+                    let esp32 =
+                        (r64c(0x98) as u32).max(unsafe { *(ctx32_live.add(0xC4) as *const u32) });
+                    let sp32 = esp32.wrapping_sub(0x380) & !0xF;
+                    if sp32 > 0x10000 {
+                        let er32_va = sp32 + 8;
+                        let ctx32_va = sp32 + 8 + 80;
+                        unsafe {
+                            let sp_p = sp32 as usize as *mut u8;
+                            ptr::write_bytes(sp_p, 0, 0x380);
+                            ptr::copy_nonoverlapping(er32_va.to_le_bytes().as_ptr(), sp_p, 4);
+                            ptr::copy_nonoverlapping(
+                                ctx32_va.to_le_bytes().as_ptr(),
+                                sp_p.add(4),
+                                4,
+                            );
+                            // Build EXCEPTION_RECORD32 (80 bytes) from 64-bit EXCEPTION_RECORD
+                            let er32_p = er32_va as usize as *mut u8;
+                            let code = *(er_src as *const u32);
+                            let flags = *(er_src.add(4) as *const u32);
+                            let nparams = (*(er_src.add(24) as *const u32)).min(15);
+                            ptr::copy_nonoverlapping(code.to_le_bytes().as_ptr(), er32_p, 4);
+                            ptr::copy_nonoverlapping(
+                                flags.to_le_bytes().as_ptr(),
+                                er32_p.add(4),
+                                4,
+                            );
+                            ptr::copy_nonoverlapping(
+                                (exc_addr as u32).to_le_bytes().as_ptr(),
+                                er32_p.add(12),
+                                4,
+                            );
+                            ptr::copy_nonoverlapping(
+                                nparams.to_le_bytes().as_ptr(),
+                                er32_p.add(16),
+                                4,
+                            );
+                            for k in 0..(nparams as usize) {
+                                let pv = *(er_src.add(32 + k * 8) as *const u64) as u32;
+                                ptr::copy_nonoverlapping(
+                                    pv.to_le_bytes().as_ptr(),
+                                    er32_p.add(20 + k * 4),
+                                    4,
+                                );
+                            }
+                            // Copy live WOW64_CONTEXT (0x2CC bytes) and overlay 32-bit regs from ctx64
+                            let c32_p = ctx32_va as usize as *mut u8;
+                            ptr::copy_nonoverlapping(ctx32_live, c32_p, 0x2CC);
+                            let w32c = |off: usize, v: u32| {
+                                ptr::copy_nonoverlapping(
+                                    v.to_le_bytes().as_ptr(),
+                                    c32_p.add(off),
+                                    4,
+                                );
+                            };
+                            w32c(0x9C, r64c(0xB0) as u32); // Edi
+                            w32c(0xA0, r64c(0xA8) as u32); // Esi
+                            w32c(0xA4, r64c(0x90) as u32); // Ebx
+                            w32c(0xA8, r64c(0x88) as u32); // Edx
+                            w32c(0xAC, r64c(0x80) as u32); // Ecx
+                            w32c(0xB0, r64c(0x78) as u32); // Eax
+                            w32c(0xB4, r64c(0xA0) as u32); // Ebp
+                            w32c(0xB8, r64c(0xF8) as u32); // Eip
+                            w32c(0xC0, *(ctx_src.add(0x44) as *const u32)); // EFlags
+                            w32c(0xC4, r64c(0x98) as u32); // Esp
+                            // Redirect cpu_area so wow64cpu resumes at ntdll32!KiUserExceptionDispatcher
+                            ptr::copy_nonoverlapping(
+                                ki32.to_le_bytes().as_ptr(),
+                                ctx32_live.add(0xB8),
+                                4,
+                            );
+                            ptr::copy_nonoverlapping(
+                                sp32.to_le_bytes().as_ptr(),
+                                ctx32_live.add(0xC4),
+                                4,
+                            );
+                        }
+                        uc.uc_mcontext.gregs[REG_RAX] = 0;
+                        sud_set(SUD_BLOCK);
+                        return;
+                    }
+                }
+            }
+            let ki_disp = KI_USER_EXC_DISP_ADDR.load(Ordering::Acquire);
+            if ki_disp != 0 {
+                // Place CONTEXT (0x4D0 bytes) at [sp + 0x000] and EXCEPTION_RECORD (0x98 bytes)
+                // at [sp + 0x4F0], matching ntdll!KiUserExceptionDispatcher's exact stack ABI.
+                let cur_sp = uc.uc_mcontext.gregs[REG_RSP] as u64;
+                let sp = (cur_sp.saturating_sub(0x600)) & !0xF;
+                unsafe {
+                    ptr::copy_nonoverlapping(ctx_src, sp as *mut u8, 0x4D0);
+                    ptr::copy_nonoverlapping(er_src, (sp + 0x4F0) as *mut u8, 0x98);
+                }
+                uc.uc_mcontext.gregs[REG_RSP] = sp as i64;
+                uc.uc_mcontext.gregs[REG_RIP] = ki_disp as i64;
+                sud_set(SUD_BLOCK);
+                return;
+            }
         }
         if (nt_name == "NtContinue" || nt_name == "NtContinueEx") && args[0] != 0 {
             let ctx = args[0] as *const u8;
@@ -592,16 +810,9 @@ fn load_apiset_and_nls(peb: *mut u8) {
         && let Ok(meta) = validate(&raw)
     {
         let aligned = ((meta.size_of_image as usize) + 4095) & !4095;
-        let mem = unsafe {
-            mmap(
-                ptr::null_mut(),
-                aligned,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
+        let mem = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
+            .map(|p| p as *mut c_void)
+            .unwrap_or(MAP_FAILED);
         if mem != MAP_FAILED {
             let slice = unsafe {
                 core::slice::from_raw_parts_mut(mem as *mut u8, meta.size_of_image as usize)
@@ -660,16 +871,9 @@ fn load_apiset_and_nls(peb: *mut u8) {
             return 0;
         }
         let aligned = (data.len() + 4095) & !4095;
-        let mem = unsafe {
-            mmap(
-                ptr::null_mut(),
-                aligned,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
+        let mem = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
+            .map(|p| p as *mut c_void)
+            .unwrap_or(MAP_FAILED);
         if mem == MAP_FAILED {
             return 0;
         }
@@ -1621,7 +1825,8 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         }
     };
 
-    let teb = alloc_pages(8192)?;
+    let teb = alloc_low32_pages(0x3000, 0, PROT_READ | PROT_WRITE)
+        .ok_or_else(|| "mmap low32 TEB64+TEB32 failed".to_string())?;
     let peb = alloc_pages(4096)?;
     let ldr = alloc_pages(4096)?;
     let params = alloc_pages(65536)?;
@@ -1797,6 +2002,7 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
+            install_thread_altstack();
             // Unblock SIGSYS/crash signals in case this thread was spawned from inside
             // gb_sigsys_handler (clone() inherits the caller's blocked signal mask!).
             let empty_mask: u64 = 0;
@@ -1854,7 +2060,12 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                 }
             };
 
-            let teb = alloc_pg(8192);
+            let wow64 = WOW64_MODE.load(Ordering::Acquire) != 0;
+            let teb = if wow64 {
+                alloc_low32_pages(0x4000, 0, PROT_READ | PROT_WRITE).unwrap_or(ptr::null_mut())
+            } else {
+                alloc_pg(8192)
+            };
             let tls_arr = if full_win {
                 ptr::null_mut()
             } else {
@@ -1958,12 +2169,114 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                                 w64(0x98, stk_top - 8); // Rsp
                                 w64(0xF8, rtl_start); // Rip = RtlUserThreadStart
                             }
-                            let thunk: extern "win64" fn(u64, u64, u64) -> ! =
-                                unsafe { core::mem::transmute(ldr_init) };
+                            let mut worker_wow_fs_sel: u16 = 0;
+                            if wow64 {
+                                let teb32 = unsafe { teb.add(0x2000) };
+                                let peb32 = nt_syscalls::get_peb32_address() as u32;
+                                let pid = unsafe { getpid() as u32 };
+                                if let (Some(stk32_mem), Some(cpu_area)) = (
+                                    alloc_low32_pages(0x10_0000, 0, PROT_READ | PROT_WRITE),
+                                    alloc_low32_pages(0x1000, 0, PROT_READ | PROT_WRITE),
+                                ) {
+                                    let bridge_stk = alloc_pg(1024 * 1024) as u64;
+                                    let stk32_base = (stk32_mem as u32).wrapping_add(0x10_0000);
+                                    let stk32_limit = stk32_mem as u32;
+                                    let sel = alloc_teb32_ldt(teb32 as u32).unwrap_or(0);
+                                    worker_wow_fs_sel = sel;
+                                    let rtl32_start = NTDLL32_RTL_USER_THREAD_START_ADDR
+                                        .load(Ordering::Acquire)
+                                        as u32;
+                                    let linux_fs = rdfsbase_raw();
+                                    unsafe {
+                                        let w32p = |p: *mut u8, off: usize, v: u32| {
+                                            ptr::copy_nonoverlapping(
+                                                v.to_le_bytes().as_ptr(),
+                                                p.add(off),
+                                                4,
+                                            );
+                                        };
+                                        let w64p = |p: *mut u8, off: usize, v: u64| {
+                                            ptr::copy_nonoverlapping(
+                                                v.to_le_bytes().as_ptr(),
+                                                p.add(off),
+                                                8,
+                                            );
+                                        };
+                                        // WOW64_CPURESERVED header
+                                        ptr::copy_nonoverlapping(
+                                            0x014Cu16.to_le_bytes().as_ptr(),
+                                            cpu_area.add(2),
+                                            2,
+                                        );
+                                        // Initial WOW64_CONTEXT at cpu_area + 4
+                                        let ctx32 = cpu_area.add(4);
+                                        w32p(ctx32, 0x00, 0x0001_003F); // CONTEXT_i386 | FULL | FP | EXT
+                                        // x87 WOW64_FLOATING_SAVE_AREA (+0x1C): masked CW, empty TW
+                                        w32p(ctx32, 0x1C, 0x027F); // ControlWord
+                                        w32p(ctx32, 0x24, 0xFFFF); // TagWord (all empty)
+                                        w32p(ctx32, 0x8C, 0x2B); // SegGs
+                                        w32p(ctx32, 0x90, sel as u32); // SegFs
+                                        w32p(ctx32, 0x94, 0x2B); // SegEs
+                                        w32p(ctx32, 0x98, 0x2B); // SegDs
+                                        w32p(ctx32, 0xA4, param as u32); // Ebx = Argument
+                                        w32p(ctx32, 0xB0, start_addr as u32); // Eax = StartRoutine
+                                        w32p(ctx32, 0xB8, rtl32_start); // Eip = ntdll32!RtlUserThreadStart
+                                        w32p(ctx32, 0xBC, 0x23); // SegCs
+                                        w32p(ctx32, 0xC0, 0x202); // EFlags
+                                        w32p(ctx32, 0xC4, stk32_base.wrapping_sub(0x40)); // Esp
+                                        w32p(ctx32, 0xC8, 0x2B); // SegSs
+                                        // FXSAVE ExtendedRegisters (+0xCC): FCW=0x027F, MXCSR=0x1F80
+                                        w32p(ctx32, 0xCC, 0x027F);
+                                        w32p(ctx32, 0xCC + 0x18, 0x1F80);
+                                        w32p(ctx32, 0xCC + 0x1C, 0xFFFF);
+
+                                        // TEB32
+                                        w32p(teb32, 0x00, 0xFFFF_FFFF);
+                                        w32p(teb32, 0x04, stk32_base);
+                                        w32p(teb32, 0x08, stk32_limit);
+                                        w32p(teb32, 0x18, teb32 as u32);
+                                        w32p(teb32, 0x20, pid);
+                                        w32p(teb32, 0x24, tid);
+                                        w32p(teb32, 0x30, peb32);
+                                        w32p(teb32, 0xFDC, (-0x2000i32) as u32);
+
+                                        // TEB64 WoW64 linkage & bridge stack slots
+                                        w64p(teb, 0x00, teb32 as u64);
+                                        w64p(teb, 0x1488, cpu_area as u64);
+                                        w32p(teb, 0x180C, 0x2000u32);
+                                        w64p(teb, TEB64_LINUX_FS_OFF, linux_fs);
+                                        w64p(teb, TEB64_WOW32_FS_SEL_OFF, sel as u64);
+                                        if bridge_stk != 0 {
+                                            w64p(
+                                                teb,
+                                                TEB64_BRIDGE_RSP_OFF,
+                                                (bridge_stk + 1024 * 1024 - 0x40) & !0xF,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             // Leak local_sel because NtTerminateThread exits the thread via SYS_EXIT
                             let _ = Box::leak(local_sel);
+                            let ldr_rsp = (stk_base - 0x4000) & !0xF;
                             sud_set(SUD_BLOCK);
-                            thunk(ctx_mem as u64, nt_base, 0);
+                            if worker_wow_fs_sel != 0 {
+                                write_fs_sel(worker_wow_fs_sel);
+                            }
+                            unsafe {
+                                core::arch::asm!(
+                                    "mov rsp, {sp}",
+                                    "sub rsp, 0x20",
+                                    "call {entry}",
+                                    "ud2",
+                                    sp = in(reg) ldr_rsp,
+                                    entry = in(reg) ldr_init,
+                                    in("rcx") ctx_mem as u64,
+                                    in("rdx") nt_base,
+                                    in("r8") 0u64,
+                                    options(noreturn)
+                                );
+                            }
                         }
                     }
                 }
@@ -2095,9 +2408,10 @@ fn main() -> ExitCode {
     // Install crash handler and TEB/PEB/TLS BEFORE loading PE modules so
     // static DLL dependencies (`tier0_s64.dll`, `vstdlib_s64.dll`, `libcef.dll`)
     // have live `%gs`, PE TLS slots, and crash diagnostics during DllMain.
+    install_thread_altstack();
     let crash_sa = KernelSigAction {
-        handler: gb_crash_handler,
-        flags: SA_SIGINFO | SA_RESTORER,
+        handler: gb_crash_entry,
+        flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
         restorer: gb_sigreturn_restorer,
         mask: 0,
     };
@@ -2157,7 +2471,7 @@ fn main() -> ExitCode {
     // loading/initializing real Windows System32 DLLs so ntdll/kernelbase/kernel32
     // DllMain can trap real NT syscalls cleanly.
     let ksa = KernelSigAction {
-        handler: gb_sigsys_handler,
+        handler: gb_sigsys_entry,
         flags: SA_SIGINFO | SA_RESTORER,
         restorer: gb_sigreturn_restorer,
         mask: 0,
@@ -2213,17 +2527,27 @@ fn main() -> ExitCode {
     {
         let map_raw_pe = |p: &str, name: &str| -> Result<(*mut u8, PeMeta), String> {
             let raw = fs::read(p).map_err(|e| format!("read '{p}': {e}"))?;
-            let meta = validate(&raw).map_err(|e| format!("invalid PE64 '{p}': {e:?}"))?;
-            let aligned = ((meta.size_of_image as usize) + 4095) & !4095;
-            let base = unsafe {
-                mmap(
-                    meta.preferred_base as *mut c_void,
+            let meta = validate_any(&raw).map_err(|e| format!("invalid PE '{p}': {e:?}"))?;
+            let aligned = ((meta.size_of_image as usize) + 0xFFFF) & !0xFFFF;
+            let base = if meta.is_pe32 {
+                alloc_low32_pages(
                     aligned,
+                    meta.preferred_base as usize,
                     PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS,
-                    -1,
-                    0,
                 )
+                .map(|ptr| ptr as *mut c_void)
+                .unwrap_or(MAP_FAILED)
+            } else {
+                unsafe {
+                    mmap(
+                        meta.preferred_base as *mut c_void,
+                        aligned,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                }
             };
             if base == MAP_FAILED {
                 return Err(format!("mmap failed for '{p}'"));
@@ -2241,10 +2565,14 @@ fn main() -> ExitCode {
                     meta,
                 });
             }
-            let win_p = format!(
-                "\\Device\\HarddiskVolume1\\Windows\\System32\\{}",
-                name.rsplit(['/', '\\']).next().unwrap_or(name)
-            );
+            let win_p = if name.eq_ignore_ascii_case("ntdll32.dll") {
+                "\\Device\\HarddiskVolume1\\Windows\\SysWOW64\\ntdll.dll".to_string()
+            } else {
+                format!(
+                    "\\Device\\HarddiskVolume1\\Windows\\System32\\{}",
+                    name.rsplit(['/', '\\']).next().unwrap_or(name)
+                )
+            };
             nt_syscalls::register_image_range(base as u64, aligned as u64, win_p);
             if name.eq_ignore_ascii_case("ntdll.dll") {
                 scan_ntdll_ssns(img, &meta);
@@ -2311,6 +2639,13 @@ fn main() -> ExitCode {
             NTDLL_BASE_ADDR.store(nt_base as u64, Ordering::Release);
             LDR_INIT_THUNK_ADDR.store(ldr_init, Ordering::Release);
             RTL_USER_THREAD_START_ADDR.store(rtl_start, Ordering::Release);
+            if let Some(ki_exc) = find_export_in_loaded(
+                "ntdll.dll",
+                ImportSymbol::Name("KiUserExceptionDispatcher"),
+                0,
+            ) {
+                KI_USER_EXC_DISP_ADDR.store(ki_exc, Ordering::Release);
+            }
             let ctx_mem = unsafe {
                 mmap(
                     ptr::null_mut(),
@@ -2380,14 +2715,325 @@ fn main() -> ExitCode {
                 w64(0x98, stk_top - 8); // Rsp
                 w64(0xF8, rtl_start); // Rip = RtlUserThreadStart
             }
+            let mut wow_fs_sel: u16 = 0;
+            if exe_meta.is_pe32 {
+                let Some(peb32) = alloc_low32_pages(0x1000, 0, PROT_READ | PROT_WRITE) else {
+                    eprintln!("gbexec: failed to allocate low32 PEB32");
+                    return ExitCode::FAILURE;
+                };
+                let Some(params32) = alloc_low32_pages(0x1_0000, 0, PROT_READ | PROT_WRITE) else {
+                    eprintln!("gbexec: failed to allocate low32 RTL_USER_PROCESS_PARAMETERS32");
+                    return ExitCode::FAILURE;
+                };
+                let Some(env32) = alloc_low32_pages(0x2000, 0, PROT_READ | PROT_WRITE) else {
+                    eprintln!("gbexec: failed to allocate low32 env32");
+                    return ExitCode::FAILURE;
+                };
+                let Some(heaps32) = alloc_low32_pages(0x1000, 0, PROT_READ | PROT_WRITE) else {
+                    eprintln!("gbexec: failed to allocate low32 heaps32");
+                    return ExitCode::FAILURE;
+                };
+                let Some(stk32_mem) = alloc_low32_pages(0x20_0000, 0, PROT_READ | PROT_WRITE)
+                else {
+                    eprintln!("gbexec: failed to allocate low32 32-bit stack");
+                    return ExitCode::FAILURE;
+                };
+                let stk32_base = (stk32_mem as u32).wrapping_add(0x20_0000);
+                let stk32_limit = stk32_mem as u32;
+                let Some(cpu_area) = alloc_low32_pages(0x1000, 0, PROT_READ | PROT_WRITE) else {
+                    eprintln!("gbexec: failed to allocate WOW64_CPURESERVED");
+                    return ExitCode::FAILURE;
+                };
+                unsafe {
+                    // WOW64_CPURESERVED: Flags(+0)=0, Machine(+2)=0x014C (IMAGE_FILE_MACHINE_I386)
+                    ptr::copy_nonoverlapping(0x014Cu16.to_le_bytes().as_ptr(), cpu_area.add(2), 2);
+                }
+                let teb32 = unsafe { teb_ptr.add(0x2000) };
+                let main_tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let main_pid = unsafe { getpid() as u32 };
+                unsafe {
+                    let r64 = |p: *const u8, off: usize| -> u64 {
+                        let mut b = [0u8; 8];
+                        ptr::copy_nonoverlapping(p.add(off), b.as_mut_ptr(), 8);
+                        u64::from_le_bytes(b)
+                    };
+                    let w16 = |p: *mut u8, off: usize, v: u16| {
+                        ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 2);
+                    };
+                    let w32 = |p: *mut u8, off: usize, v: u32| {
+                        ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 4);
+                    };
+                    let w64 = |p: *mut u8, off: usize, v: u64| {
+                        ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 8);
+                    };
+                    // Populate RTL_USER_PROCESS_PARAMETERS32 (x86 layout)
+                    w32(params32, 0x00, 0x1_0000); // MaximumLength
+                    w32(params32, 0x04, 0x1_0000); // Length
+                    w32(params32, 0x08, 1); // RTL_USER_PROC_PARAMS_NORMALIZED
+                    w32(params32, 0x18, nt_syscalls::NT_STDIN_HANDLE as u32);
+                    w32(params32, 0x1C, nt_syscalls::NT_STDOUT_HANDLE as u32);
+                    w32(params32, 0x20, nt_syscalls::NT_STDERR_HANDLE as u32);
+                    let write_ustr32 = |dst_off: usize, str_off: usize, txt: &str| {
+                        let units: Vec<u16> =
+                            txt.encode_utf16().chain(core::iter::once(0)).collect();
+                        let sbuf = params32.add(str_off) as *mut u16;
+                        for (i, &u) in units.iter().enumerate() {
+                            *sbuf.add(i) = u;
+                        }
+                        w16(params32, dst_off, ((units.len() - 1) * 2) as u16);
+                        w16(params32, dst_off + 2, (units.len() * 2) as u16);
+                        w32(params32, dst_off + 4, sbuf as u32);
+                    };
+                    let exe_win32 = MAIN_EXE_PATH
+                        .lock()
+                        .map(|s| format!("Z:{}", s.replace('/', "\\")))
+                        .unwrap_or_else(|_| "Z:\\app.exe".into());
+                    let cmdline32 = PROCESS_ARGS
+                        .lock()
+                        .map(|v| {
+                            v.iter()
+                                .enumerate()
+                                .map(|(idx, a)| {
+                                    if idx == 0 && a.starts_with('/') {
+                                        format!("\"Z:{}\"", a.replace('/', "\\"))
+                                    } else if a.contains(' ') && !a.contains('"') {
+                                        format!("\"{a}\"")
+                                    } else {
+                                        a.clone()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_else(|_| exe_win32.clone());
+                    let cwd_win32 = env::current_dir()
+                        .ok()
+                        .and_then(|p| p.to_str().map(|s| format!("Z:{}\\", s.replace('/', "\\"))))
+                        .unwrap_or_else(|| "C:\\Windows\\SysWOW64\\".into());
+                    write_ustr32(0x24, 0x1000, &cwd_win32); // CurrentDirectory.DosPath
+                    write_ustr32(0x30, 0x1400, "C:\\Windows\\SysWOW64;C:\\Windows"); // DllPath
+                    write_ustr32(0x38, 0x1800, &exe_win32); // ImagePathName
+                    write_ustr32(0x40, 0x1C00, &cmdline32); // CommandLine
+                    let env_entries32 = [
+                        "SystemRoot=C:\\Windows",
+                        "windir=C:\\Windows",
+                        "SystemDrive=C:",
+                        "COMPUTERNAME=GLASSBONE",
+                        "USERNAME=glassbone",
+                        "TEMP=Z:\\tmp",
+                        "TMP=Z:\\tmp",
+                        "PATH=C:\\Windows\\SysWOW64;C:\\Windows",
+                    ];
+                    let mut epos32 = 0usize;
+                    let eptr32 = env32 as *mut u16;
+                    for kv in env_entries32 {
+                        for u in kv.encode_utf16().chain(core::iter::once(0)) {
+                            *eptr32.add(epos32) = u;
+                            epos32 += 1;
+                        }
+                    }
+                    *eptr32.add(epos32) = 0;
+                    w32(params32, 0x48, env32 as u32);
+                    w32(params32, 0x290, ((epos32 + 1) * 2) as u32);
+
+                    // Populate PEB32 (Windows 11 x86 layout)
+                    w32(peb32, 0x08, exe_base as u32); // ImageBaseAddress
+                    w32(peb32, 0x0C, 0); // Ldr (populated by SysWOW64\ntdll.dll)
+                    w32(peb32, 0x10, params32 as u32); // ProcessParameters
+                    w32(peb32, 0x38, r64(peb, 0x68) as u32); // ApiSetMap
+                    w32(peb32, 0x58, r64(peb, 0xA0) as u32); // AnsiCodePageData
+                    w32(peb32, 0x5C, r64(peb, 0xA8) as u32); // OemCodePageData
+                    w32(peb32, 0x60, r64(peb, 0xB0) as u32); // UnicodeCaseTableData
+                    w32(peb32, 0x64, 4); // NumberOfProcessors
+                    w64(peb32, 0x70, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout
+                    w32(peb32, 0x88, 0); // NumberOfHeaps
+                    w32(peb32, 0x8C, 16); // MaximumNumberOfHeaps
+                    w32(peb32, 0x90, heaps32 as u32); // ProcessHeaps
+                    w32(peb32, 0xA4, 10); // OSMajorVersion
+                    w32(peb32, 0xA8, 0); // OSMinorVersion
+                    w16(peb32, 0xAC, 26100); // OSBuildNumber
+                    w32(peb32, 0xB0, 2); // OSPlatformId
+                    w32(peb32, 0x1D4, 1); // SessionId
+                    // Initialize PEB32+0x254 circular LIST_ENTRY32 (used by ntdll32 threadpool workers)
+                    let tp_head = (peb32 as u32).wrapping_add(0x254);
+                    w32(peb32, 0x254, tp_head);
+                    w32(peb32, 0x258, tp_head);
+
+                    // Populate TEB32 (contiguous at TEB64 + 0x2000)
+                    w32(teb32, 0x00, 0xFFFF_FFFF); // NtTib.ExceptionList
+                    w32(teb32, 0x04, stk32_base); // NtTib.StackBase
+                    w32(teb32, 0x08, stk32_limit); // NtTib.StackLimit
+                    w32(teb32, 0x18, teb32 as u32); // NtTib.Self
+                    w32(teb32, 0x20, main_pid); // ClientId.UniqueProcess
+                    w32(teb32, 0x24, main_tid); // ClientId.UniqueThread
+                    w32(teb32, 0x30, peb32 as u32); // ProcessEnvironmentBlock
+                    w32(teb32, 0xFDC, (-0x2000i32) as u32); // WowTebOffset (TEB64 - TEB32, Win11 x86 TEB32+0xFDC)
+
+                    // Link TEB64 <-> TEB32 and WOW64_TLS_CPURESERVED (TlsSlots[1] @ +0x1488)
+                    w64(teb_ptr, 0x00, teb32 as u64); // TEB64.NtTib.ExceptionList = TEB32
+                    w64(teb_ptr, 0x1488, cpu_area as u64); // WOW64_TLS_CPURESERVED
+                    w32(teb_ptr, 0x180C, 0x2000u32); // TEB64.WowTebOffset = +0x2000
+                    let linux_fs = rdfsbase_raw();
+                    w64(teb_ptr, TEB64_LINUX_FS_OFF, linux_fs);
+                }
+                let Some(sel) = alloc_teb32_ldt(teb32 as u32) else {
+                    eprintln!("gbexec: modify_ldt for TEB32 failed");
+                    return ExitCode::FAILURE;
+                };
+                wow_fs_sel = sel;
+                let bridge_stk_mem = unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        1024 * 1024,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                } as u64;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        (sel as u64).to_le_bytes().as_ptr(),
+                        teb_ptr.add(TEB64_WOW32_FS_SEL_OFF),
+                        8,
+                    );
+                    if bridge_stk_mem != MAP_FAILED as u64 {
+                        let btop = (bridge_stk_mem + 1024 * 1024 - 0x40) & !0xF;
+                        ptr::copy_nonoverlapping(
+                            btop.to_le_bytes().as_ptr(),
+                            teb_ptr.add(TEB64_BRIDGE_RSP_OFF),
+                            8,
+                        );
+                    }
+                }
+                wow64_bridge::ensure_trampolines();
+                // Map genuine 32-bit SysWOW64\ntdll.dll below 2GB and populate 64-bit
+                // ntdll!LdrSystemDllInitBlock.Wow64SharedInformation[] (just like ntoskrnl).
+                if let Some(sysroot_dir) = LOADER.lock().ok().and_then(|s| s.sysroot.clone())
+                    && let Some(win_dir) = sysroot_dir.parent()
+                    && let Some(nt32_path) = find_in_dir_ci(&win_dir.join("SysWOW64"), "ntdll.dll")
+                    && let Some(nt32_str) = nt32_path.to_str()
+                    && let Ok((nt32_base, nt32_meta)) = map_raw_pe(nt32_str, "ntdll32.dll")
+                {
+                    let nt32_slice = unsafe {
+                        core::slice::from_raw_parts(nt32_base, nt32_meta.size_of_image as usize)
+                    };
+                    let exp32 = |sym: &str| -> u64 {
+                        match find_export(nt32_slice, &nt32_meta, sym) {
+                            Ok(Some(ExportTarget::Rva(rva))) => nt32_base as u64 + rva as u64,
+                            _ => 0,
+                        }
+                    };
+                    let shared: [u64; 12] = [
+                        exp32("LdrInitializeThunk"),
+                        exp32("KiUserExceptionDispatcher"),
+                        exp32("KiUserApcDispatcher"),
+                        exp32("KiUserCallbackDispatcher"),
+                        exp32("ExpInterlockedPopEntrySListFault"),
+                        exp32("ExpInterlockedPopEntrySListResume"),
+                        nt32_base as u64, // [6] (+0x48): SharedNtdll32BaseAddress
+                        exp32("LdrSystemDllInitBlock"),
+                        exp32("RtlUserThreadStart"),
+                        exp32("RtlpQueryProcessDebugInformationRemote"),
+                        exp32("EtwpNotificationThread"),
+                        0,
+                    ];
+                    if let Some(init_blk) = find_export_in_loaded(
+                        "ntdll.dll",
+                        ImportSymbol::Name("LdrSystemDllInitBlock"),
+                        0,
+                    ) {
+                        let pg = (init_blk as usize) & !4095;
+                        unsafe {
+                            mprotect(pg as *mut c_void, 8192, PROT_READ | PROT_WRITE);
+                            let dst = init_blk as *mut u8;
+                            ptr::copy_nonoverlapping(0x100u32.to_le_bytes().as_ptr(), dst, 4);
+                            for (idx, &val) in shared.iter().enumerate() {
+                                ptr::copy_nonoverlapping(
+                                    val.to_le_bytes().as_ptr(),
+                                    dst.add(0x18 + idx * 8),
+                                    8,
+                                );
+                            }
+                        }
+                    }
+                    let wow64_trans = exp32("Wow64Transition");
+                    if wow64_trans != 0 {
+                        runtime::NTDLL32_WOW64_TRANSITION_VA.store(wow64_trans, Ordering::Release);
+                    }
+                    if shared[1] != 0 {
+                        NTDLL32_KI_USER_EXC_DISP_ADDR.store(shared[1], Ordering::Release);
+                    }
+                    if shared[8] != 0 {
+                        NTDLL32_RTL_USER_THREAD_START_ADDR.store(shared[8], Ordering::Release);
+                    }
+                    eprintln!(
+                        "[gbexec-wow64] mapped 32-bit SysWOW64\\ntdll.dll @ 0x{:x} (LdrInitializeThunk=0x{:x}, Wow64Transition=0x{:x})",
+                        nt32_base as u64, shared[0], wow64_trans
+                    );
+                    // Populate initial WOW64_CONTEXT at cpu_area + 0x04 (just like ntoskrnl!PsInitializeWow64Thread)
+                    unsafe {
+                        let ctx32 = cpu_area.add(4);
+                        let w32c = |off: usize, v: u32| {
+                            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), ctx32.add(off), 4);
+                        };
+                        w32c(0x00, 0x0001_003F); // ContextFlags = CONTEXT_i386 | FULL | FP | EXT
+                        w32c(0x1C, 0x027F); // FloatSave.ControlWord (all x87 exceptions masked)
+                        w32c(0x24, 0xFFFF); // FloatSave.TagWord (all 8 x87 regs empty)
+                        w32c(0x8C, 0x2B); // SegGs
+                        w32c(0x90, sel as u32); // SegFs (LDT selector for TEB32)
+                        w32c(0x94, 0x2B); // SegEs
+                        w32c(0x98, 0x2B); // SegDs
+                        w32c(0xA4, peb32 as u32); // Ebx = PEB32
+                        w32c(0xB0, exe_entry as u32); // Eax = 32-bit exe entry point
+                        w32c(0xB8, shared[8] as u32); // Eip = ntdll32!RtlUserThreadStart
+                        w32c(0xBC, 0x23); // SegCs = __USER32_CS
+                        w32c(0xC0, 0x202); // EFlags
+                        w32c(0xC4, stk32_base.wrapping_sub(0x40)); // Esp (top of 32-bit stack)
+                        w32c(0xC8, 0x2B); // SegSs = __USER_DS
+                        // FXSAVE ExtendedRegisters (+0xCC): FCW=0x027F, MXCSR=0x1F80
+                        w32c(0xCC, 0x027F);
+                        w32c(0xCC + 0x18, 0x1F80);
+                        w32c(0xCC + 0x1C, 0xFFFF);
+                    }
+                }
+                nt_syscalls::set_peb32_address(peb32 as u64);
+                WOW64_MODE.store(1, Ordering::Release);
+                eprintln!(
+                    "[gbexec-wow64] initialized 32-bit WoW64 environment (PEB32=0x{:x}, TEB32=0x{:x}, FS=0x{:x}, stk32=0x{:x}..0x{:x})",
+                    peb32 as u64, teb32 as u64, sel, stk32_limit, stk32_base
+                );
+            }
             eprintln!(
-                "[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk (ntdll=0x{:x}, exe=0x{:x}, entry=+0x{:x})",
-                nt_base as u64, exe_base as u64, exe_meta.entry_rva
+                "[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk (ntdll=0x{:x}, exe=0x{:x}, entry=+0x{:x}, mode={})",
+                nt_base as u64,
+                exe_base as u64,
+                exe_meta.entry_rva,
+                if exe_meta.is_pe32 {
+                    "WoW64/PE32"
+                } else {
+                    "Native/PE32+"
+                }
             );
-            let thunk: extern "win64" fn(u64, u64, u64) -> ! =
-                unsafe { core::mem::transmute(ldr_init) };
+            let ldr_rsp = (stk_base - 0x4000) & !0xF;
             sud_set(SUD_BLOCK);
-            thunk(ctx_mem as u64, nt_base as u64, 0);
+            if wow_fs_sel != 0 {
+                write_fs_sel(wow_fs_sel);
+            }
+            unsafe {
+                core::arch::asm!(
+                    "mov rsp, {sp}",
+                    "sub rsp, 0x20",
+                    "call {entry}",
+                    "ud2",
+                    sp = in(reg) ldr_rsp,
+                    entry = in(reg) ldr_init,
+                    in("rcx") ctx_mem as u64,
+                    in("rdx") nt_base as u64,
+                    in("r8") 0u64,
+                    options(noreturn)
+                );
+            }
         }
     }
 

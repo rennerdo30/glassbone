@@ -17,8 +17,17 @@ pub const PROT_EXEC: i32 = 4;
 pub const MAP_PRIVATE: i32 = 0x02;
 pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_ANONYMOUS: i32 = 0x20;
+pub const MAP_32BIT: i32 = 0x40;
 pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+pub const SYS_MODIFY_LDT: i64 = 154;
+
+/// Private slots inside our 8KB TEB64 region (well past sizeof(TEB64) = 0x1838)
+/// used in WoW64 mode to switch between Linux glibc TLS (`FS_BASE`), 32-bit `TEB32`
+/// (`FS` LDT selector), and re-entrant 32<->64 Heaven's Gate bridge/callback stacks.
+pub const TEB64_LINUX_FS_OFF: usize = 0x1F80;
+pub const TEB64_WOW32_FS_SEL_OFF: usize = 0x1F88;
+pub const TEB64_BRIDGE_RSP_OFF: usize = 0x1F90;
 
 pub const SUD_ALLOW: u8 = 0;
 pub const SUD_BLOCK: u8 = 1;
@@ -28,6 +37,10 @@ pub static SUD_SELECTOR: AtomicU8 = AtomicU8::new(SUD_ALLOW);
 pub static TRACE_SYSCALLS: AtomicU8 = AtomicU8::new(0);
 pub static MAIN_IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 pub static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+pub static WOW64_MODE: AtomicU8 = AtomicU8::new(0);
+pub static NTDLL32_WOW64_TRANSITION_VA: AtomicU64 = AtomicU64::new(0);
+static NEXT_LDT_ENTRY: AtomicU32 = AtomicU32::new(1);
+static LOW32_CURSOR: AtomicU64 = AtomicU64::new(0x1800_0000);
 
 pub static PROCESS_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
@@ -35,7 +48,95 @@ pub static ALLOW_STUBS: AtomicU8 = AtomicU8::new(0);
 
 static HEAP_ALLOCS: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
 static VM_RESERVATIONS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static GUARD_PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 static TLS_SLOTS: Mutex<Option<Vec<bool>>> = Mutex::new(None);
+
+pub fn register_guard_pages(page_base: usize, len: usize) {
+    if let Ok(mut g) = GUARD_PAGES.lock() {
+        let set = g.get_or_insert_with(std::collections::HashSet::new);
+        let mut p = page_base & !4095;
+        let end = p.saturating_add(len);
+        while p < end {
+            set.insert(p);
+            p += 4096;
+        }
+    }
+}
+
+pub fn clear_guard_pages(page_base: usize, len: usize) {
+    if let Ok(mut g) = GUARD_PAGES.lock()
+        && let Some(set) = g.as_mut()
+    {
+        let mut p = page_base & !4095;
+        let end = p.saturating_add(len);
+        while p < end {
+            set.remove(&p);
+            p += 4096;
+        }
+    }
+}
+
+/// Handle a `PAGE_GUARD` fault (Windows `MmGrowUserStack` semantics): unprotect the faulting
+/// page to RW, lower `TEB32.StackLimit` / `TEB64.StackLimit`, and advance the guard page down
+/// by one page if inside the thread/fiber's stack reservation. Returns `true` if handled.
+pub fn try_handle_guard_page_fault(cr2: u64, is_compat32: bool) -> bool {
+    let page = (cr2 as usize) & !4095;
+    if page < 0x10000 {
+        return false;
+    }
+    let was_guard = GUARD_PAGES
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|s| s.remove(&page)))
+        .unwrap_or(false);
+    if !was_guard {
+        return false;
+    }
+    unsafe {
+        mprotect(page as *mut c_void, 4096, PROT_READ | PROT_WRITE);
+    }
+    // Advance TEB StackLimit and slide the guard page down by 4KB just like ntoskrnl!MmGrowUserStack
+    if is_compat32 {
+        let teb32 = read_gs_u64(0x00) as usize;
+        if teb32 > 0x10000 {
+            let sbase = unsafe { *((teb32 + 4) as *const u32) } as usize;
+            let slim = unsafe { *((teb32 + 8) as *const u32) } as usize;
+            let dealloc = unsafe { *((teb32 + 0xE0C) as *const u32) } as usize;
+            if page < slim && page < sbase && (dealloc == 0 || page >= dealloc) {
+                unsafe {
+                    *((teb32 + 8) as *mut u32) = page as u32;
+                }
+                let next_guard = page.saturating_sub(4096);
+                if dealloc != 0 && next_guard >= dealloc.saturating_add(0x2000) {
+                    unsafe {
+                        mprotect(next_guard as *mut c_void, 4096, 0);
+                    }
+                    register_guard_pages(next_guard, 4096);
+                }
+            }
+        }
+    } else {
+        let teb64 = read_gs_u64(0x30) as usize;
+        if teb64 > 0x10000 {
+            let sbase = unsafe { *((teb64 + 0x08) as *const u64) } as usize;
+            let slim = unsafe { *((teb64 + 0x10) as *const u64) } as usize;
+            let dealloc = unsafe { *((teb64 + 0x1478) as *const u64) } as usize;
+            if page < slim && page < sbase && (dealloc == 0 || page >= dealloc) {
+                unsafe {
+                    *((teb64 + 0x10) as *mut u64) = page as u64;
+                }
+                let next_guard = page.saturating_sub(4096);
+                if dealloc != 0 && next_guard >= dealloc.saturating_add(0x2000) {
+                    unsafe {
+                        mprotect(next_guard as *mut c_void, 4096, 0);
+                    }
+                    register_guard_pages(next_guard, 4096);
+                }
+            }
+        }
+    }
+    true
+}
 
 type DynLoadFn = fn(&str) -> Option<u64>;
 type DynFindFn = fn(&str) -> Option<u64>;
@@ -139,17 +240,178 @@ unsafe extern "C" {
     pub fn _exit(status: i32) -> !;
 }
 
-pub struct SudGuard(u8, bool);
+#[inline]
+pub fn rdfsbase_raw() -> u64 {
+    let val: u64;
+    unsafe {
+        core::arch::asm!("rdfsbase {}", out(reg) val, options(nostack, preserves_flags));
+    }
+    val
+}
+
+#[inline]
+pub fn wrfsbase_raw(val: u64) {
+    unsafe {
+        core::arch::asm!("wrfsbase {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+#[inline]
+pub fn write_fs_sel(sel: u16) {
+    unsafe {
+        core::arch::asm!("mov fs, {:x}", in(reg) sel, options(nostack, preserves_flags));
+    }
+}
+
+#[inline]
+fn read_gs_u64(off: usize) -> u64 {
+    let val: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) val,
+            in(reg) off,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    val
+}
+
+/// Allocate 64KB-aligned memory strictly below 2GB (`< 0x7E00_0000`) for WoW64 32-bit images,
+/// PEB32, TEB32, 32-bit stacks, and `NtAllocateVirtualMemory(ZeroBits != 0)` calls.
+pub fn alloc_low32_pages(size: usize, prefer: usize, prot: i32) -> Option<*mut u8> {
+    let aligned = ((size.max(4096)) + 0xFFFF) & !0xFFFF;
+    let limit = 0x7E00_0000usize;
+    if prefer >= 0x0001_0000 && prefer.checked_add(aligned).is_some_and(|e| e <= limit) {
+        let p = prefer & !0xFFFF;
+        let m = unsafe {
+            mmap(
+                p as *mut c_void,
+                aligned,
+                prot,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if m != MAP_FAILED && (m as usize) == p {
+            return Some(m as *mut u8);
+        }
+        if m != MAP_FAILED {
+            unsafe { munmap(m, aligned) };
+        }
+    }
+    for _ in 0..4096 {
+        let cur = LOW32_CURSOR.fetch_add((aligned as u64).max(0x10000), Ordering::Relaxed) as usize;
+        if cur.checked_add(aligned).is_none_or(|e| e > limit) {
+            LOW32_CURSOR.store(0x1800_0000, Ordering::Relaxed);
+            break;
+        }
+        let m = unsafe {
+            mmap(
+                cur as *mut c_void,
+                aligned,
+                prot,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if m != MAP_FAILED && (m as usize) == cur {
+            return Some(m as *mut u8);
+        }
+        if m != MAP_FAILED {
+            unsafe { munmap(m, aligned) };
+        }
+    }
+    let m = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            aligned + 0x10000,
+            prot,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+            -1,
+            0,
+        )
+    };
+    if m == MAP_FAILED {
+        return None;
+    }
+    let raw = m as usize;
+    let al = (raw + 0xFFFF) & !0xFFFF;
+    if al > raw {
+        unsafe { munmap(m, al - raw) };
+    }
+    let tail_start = al + aligned;
+    let tail_end = raw + aligned + 0x10000;
+    if tail_end > tail_start {
+        unsafe { munmap(tail_start as *mut c_void, tail_end - tail_start) };
+    }
+    if al + aligned <= 0xFFFF_0000 {
+        Some(al as *mut u8)
+    } else {
+        unsafe { munmap(al as *mut c_void, aligned) };
+        None
+    }
+}
+
+/// Allocate a 32-bit LDT data segment pointing to `teb32_addr` and return its `FS` selector.
+pub fn alloc_teb32_ldt(teb32_addr: u32) -> Option<u16> {
+    #[repr(C)]
+    struct UserDesc {
+        entry_number: u32,
+        base_addr: u32,
+        limit: u32,
+        flags: u32,
+    }
+    let slot = NEXT_LDT_ENTRY.fetch_add(1, Ordering::Relaxed);
+    if slot >= 8190 {
+        return None;
+    }
+    let desc = UserDesc {
+        entry_number: slot,
+        base_addr: teb32_addr,
+        limit: 0x0FFF,
+        // seg_32bit (bit 0) | useable (bit 6) = 0x41
+        flags: 0x41,
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_MODIFY_LDT,
+            1i64,
+            &desc as *const UserDesc as usize,
+            core::mem::size_of::<UserDesc>(),
+        )
+    };
+    if rc == 0 {
+        Some(((slot.wrapping_shl(3)) | 7) as u16)
+    } else {
+        None
+    }
+}
+
+pub struct SudGuard(u8, bool, bool);
 
 impl SudGuard {
     #[inline]
     pub fn enter() -> Self {
+        let restore_wow_fs = if WOW64_MODE.load(Ordering::Relaxed) != 0 {
+            let linux_fs = read_gs_u64(TEB64_LINUX_FS_OFF);
+            if linux_fs != 0 && rdfsbase_raw() != linux_fs {
+                wrfsbase_raw(linux_fs);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let active = SUD_ACTIVE_ON_THREAD.with(|c| c.get());
         if active {
             let prev = sud_swap(SUD_ALLOW);
-            Self(prev, true)
+            Self(prev, true, restore_wow_fs)
         } else {
-            Self(SUD_ALLOW, false)
+            Self(SUD_ALLOW, false, restore_wow_fs)
         }
     }
 }
@@ -159,6 +421,12 @@ impl Drop for SudGuard {
     fn drop(&mut self) {
         if self.1 {
             sud_set(self.0);
+        }
+        if self.2 {
+            let sel = read_gs_u64(TEB64_WOW32_FS_SEL_OFF) as u16;
+            if sel != 0 {
+                write_fs_sel(sel);
+            }
         }
     }
 }
@@ -213,13 +481,18 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
         return STATUS_INVALID_PARAMETER;
     }
     let aligned = (req_size + 4095) & !4095;
-    let prot = match protect & 0xFF {
-        0x01 => 0, // PAGE_NOACCESS -> PROT_NONE
-        0x02 => PROT_READ,
-        0x10 => PROT_EXEC,
-        0x20 => PROT_READ | PROT_EXEC,
-        0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
-        _ => PROT_READ | PROT_WRITE,
+    let is_guard = (protect & 0x100) != 0;
+    let prot = if is_guard {
+        0
+    } else {
+        match protect & 0xFF {
+            0x01 => 0, // PAGE_NOACCESS -> PROT_NONE
+            0x02 => PROT_READ,
+            0x10 => PROT_EXEC,
+            0x20 => PROT_READ | PROT_EXEC,
+            0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
+            _ => PROT_READ | PROT_WRITE,
+        }
     };
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
@@ -255,6 +528,11 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
             if m == MAP_FAILED {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
+        }
+        if is_guard {
+            register_guard_pages(page_base, len);
+        } else {
+            clear_guard_pages(page_base, len);
         }
         unsafe {
             *base_ptr = page_base as u64;
@@ -294,6 +572,25 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
         return STATUS_SUCCESS;
     }
 
+    // When ZeroBits != 0 (e.g. WoW64 32-bit allocations with ZeroBits = 0x7FFFFFFF or 32..34),
+    // allocate strictly below 2GB so 32-bit pointers never truncate.
+    let zero_bits = args[2];
+    if hint_u64 == 0 && zero_bits != 0 {
+        let Some(low) = alloc_low32_pages(aligned, 0, prot) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let low_aligned = ((aligned) + 0xFFFF) & !0xFFFF;
+        if let Ok(mut g) = VM_RESERVATIONS.lock() {
+            g.get_or_insert_with(HashMap::new)
+                .insert(low as usize, low_aligned);
+        }
+        unsafe {
+            *base_ptr = low as u64;
+            *size_ptr = aligned as u64;
+        }
+        return STATUS_SUCCESS;
+    }
+
     // Windows NT guarantees >= 64KB (AllocationGranularity) alignment for all new reservations,
     // and NtAllocateVirtualMemoryEx can request larger power-of-two alignments (e.g. 128KB/1MB
     // for Windows 11 Segment Heap / Chromium PartitionAlloc).
@@ -328,6 +625,52 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
         *size_ptr = aligned as u64;
     }
     STATUS_SUCCESS
+}
+
+/// Reserve a 64KB-aligned user thread/fiber stack for `NtSetInformationProcess(ProcessThreadStackAllocation)`.
+/// Maps the full reservation RW (Linux demand-zero anonymous pages) so both Windows `__chkstk` and
+/// bridged Linux libraries (e.g. Vulkan/Mesa ICDs) can safely grow the stack without guard-page traps.
+pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
+    let aligned = ((reserve_size.max(0x10000)) + 0xFFFF) & !0xFFFF;
+    if WOW64_MODE.load(Ordering::Relaxed) != 0 {
+        let low = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)?;
+        if let Ok(mut g) = VM_RESERVATIONS.lock() {
+            g.get_or_insert_with(HashMap::new)
+                .insert(low as usize, aligned);
+        }
+        return Some(low as u64);
+    }
+    let align = 0x10000usize;
+    let total = aligned.checked_add(align)?;
+    let raw = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            total,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == MAP_FAILED {
+        return None;
+    }
+    let raw_addr = raw as usize;
+    let aligned_addr = (raw_addr + (align - 1)) & !(align - 1);
+    let lead = aligned_addr - raw_addr;
+    if lead > 0 {
+        unsafe { munmap(raw, lead) };
+    }
+    let tail_start = aligned_addr + aligned;
+    let tail_len = (raw_addr + total).saturating_sub(tail_start);
+    if tail_len > 0 {
+        unsafe { munmap(tail_start as *mut c_void, tail_len) };
+    }
+    if let Ok(mut g) = VM_RESERVATIONS.lock() {
+        g.get_or_insert_with(HashMap::new)
+            .insert(aligned_addr, aligned);
+    }
+    Some(aligned_addr as u64)
 }
 
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
@@ -407,6 +750,7 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
                 *size_ptr = len as u64;
             }
         }
+        clear_guard_pages(page_base, len);
     }
     STATUS_SUCCESS
 }
@@ -419,14 +763,19 @@ pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
     if base_ptr.is_null() || size_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let prot = match new_prot & 0xFF {
-        0x01 => 0,
-        0x02 => PROT_READ,
-        0x04 | 0x08 => PROT_READ | PROT_WRITE,
-        0x10 => PROT_EXEC,
-        0x20 => PROT_READ | PROT_EXEC,
-        0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
-        _ => PROT_READ | PROT_WRITE,
+    let is_guard = (new_prot & 0x100) != 0;
+    let prot = if is_guard {
+        0
+    } else {
+        match new_prot & 0xFF {
+            0x01 => 0,
+            0x02 => PROT_READ,
+            0x04 | 0x08 => PROT_READ | PROT_WRITE,
+            0x10 => PROT_EXEC,
+            0x20 => PROT_READ | PROT_EXEC,
+            0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
+            _ => PROT_READ | PROT_WRITE,
+        }
     };
     let raw_base = unsafe { *base_ptr } as usize;
     let raw_size = (unsafe { *size_ptr } as usize).max(1);
@@ -440,6 +789,11 @@ pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
     };
     if unsafe { mprotect(page_base as *mut c_void, len, prot) } != 0 {
         return STATUS_UNSUCCESSFUL;
+    }
+    if is_guard {
+        register_guard_pages(page_base, len);
+    } else {
+        clear_guard_pages(page_base, len);
     }
     unsafe {
         *base_ptr = page_base as u64;
