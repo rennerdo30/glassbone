@@ -2440,6 +2440,39 @@ fn main() -> ExitCode {
         const SYS_PRCTL: i64 = 157;
         const PR_SET_PTRACER: i64 = 0x5961_6d61;
         syscall(SYS_PRCTL, PR_SET_PTRACER, -1i64, 0i64, 0i64, 0i64);
+
+        // Raise soft RLIMIT_NOFILE (default 1024 on many Linux desktops) so
+        // multi-process Chromium/Steam and modern games never exhaust FDs.
+        const SYS_PRLIMIT64: i64 = 302;
+        const RLIMIT_NOFILE: i64 = 7;
+        #[repr(C)]
+        struct RLimit64 {
+            cur: u64,
+            max: u64,
+        }
+        let mut lim = RLimit64 { cur: 0, max: 0 };
+        if syscall(
+            SYS_PRLIMIT64,
+            0i64,
+            RLIMIT_NOFILE,
+            0i64,
+            &mut lim as *mut RLimit64 as i64,
+            0i64,
+        ) == 0
+        {
+            let target = lim.max.min(65536);
+            if lim.cur < target {
+                lim.cur = target;
+                let _ = syscall(
+                    SYS_PRLIMIT64,
+                    0i64,
+                    RLIMIT_NOFILE,
+                    &lim as *const RLimit64 as i64,
+                    0i64,
+                    0i64,
+                );
+            }
+        }
     }
     let args: Vec<String> = env::args().collect();
     let mut exe_path: Option<String> = None;

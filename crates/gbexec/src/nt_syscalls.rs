@@ -25,7 +25,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const STATUS_SUCCESS: i32 = 0;
@@ -350,6 +350,466 @@ struct WaitAssoc {
     info: usize,
 }
 
+struct TimerState {
+    signaled: bool,
+    due: Option<Instant>,
+    period: Option<Duration>,
+}
+
+impl TimerState {
+    fn new() -> Self {
+        Self {
+            signaled: false,
+            due: None,
+            period: None,
+        }
+    }
+
+    fn is_ready_now(&mut self, now: Instant) -> bool {
+        if self.signaled {
+            return true;
+        }
+        if let Some(due) = self.due
+            && now >= due
+        {
+            self.signaled = true;
+            if let Some(p) = self.period {
+                let mut next = due + p;
+                if next <= now {
+                    next = now + p;
+                }
+                self.due = Some(next);
+            } else {
+                self.due = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn try_consume(&mut self, manual_reset: bool, now: Instant) -> bool {
+        if self.is_ready_now(now) {
+            if !manual_reset {
+                self.signaled = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn nt_due_time_to_instant(val: i64) -> Instant {
+    let now = Instant::now();
+    if val == 0 {
+        now
+    } else if val < 0 {
+        let ticks = (-val) as u64;
+        now + Duration::from_nanos(ticks.saturating_mul(100))
+    } else {
+        let ft_now = current_filetime();
+        let diff = (val as u64).saturating_sub(ft_now);
+        now + Duration::from_nanos(diff.saturating_mul(100))
+    }
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+enum PendingAsyncKind {
+    Read {
+        dup_fd: i32,
+        eof_status: i32,
+    },
+    AcceptAndRead {
+        listener: Arc<UnixListener>,
+        stream_slot: Arc<Mutex<Option<File>>>,
+        listener_fd: i32,
+        eof_status: i32,
+    },
+}
+
+impl PendingAsyncKind {
+    fn watched_fd(&self) -> i32 {
+        match self {
+            Self::Read { dup_fd, .. } => *dup_fd,
+            Self::AcceptAndRead { listener_fd, .. } => *listener_fd,
+        }
+    }
+}
+
+struct PendingAsyncOp {
+    token: u64,
+    handle: u64,
+    iocp: IocpQueue,
+    key: u64,
+    apc_ctx: u64,
+    ev_h: u64,
+    iosb_addr: usize,
+    buf_addr: usize,
+    len: usize,
+    kind: PendingAsyncKind,
+}
+
+struct IocpReactorState {
+    ops: HashMap<u64, PendingAsyncOp>,
+    by_handle: HashMap<u64, Vec<u64>>,
+}
+
+struct IocpAsyncReactor {
+    epfd: i32,
+    next_token: AtomicU64,
+    state: Mutex<IocpReactorState>,
+}
+
+static IOCP_REACTOR: OnceLock<Arc<IocpAsyncReactor>> = OnceLock::new();
+
+impl IocpAsyncReactor {
+    const SYS_READ: i64 = 0;
+    const SYS_RECVFROM: i64 = 45;
+    const SYS_EPOLL_WAIT: i64 = 232;
+    const SYS_EPOLL_CTL: i64 = 233;
+    const SYS_EPOLL_CREATE1: i64 = 291;
+    const EPOLL_CLOEXEC: i64 = 0x8_0000;
+    const EPOLL_CTL_ADD: i64 = 1;
+    const EPOLL_CTL_DEL: i64 = 2;
+    const EPOLL_CTL_MOD: i64 = 3;
+    const EPOLLIN: u32 = 0x001;
+    const EPOLLERR: u32 = 0x008;
+    const EPOLLHUP: u32 = 0x010;
+    const EPOLLRDHUP: u32 = 0x2000;
+    const EPOLLONESHOT: u32 = 0x4000_0000;
+    const MSG_DONTWAIT: i64 = 0x40;
+    const STATUS_CANCELLED: i32 = 0xC000_0120u32 as i32;
+
+    fn global() -> &'static Arc<Self> {
+        IOCP_REACTOR.get_or_init(|| {
+            let epfd = unsafe { syscall(Self::SYS_EPOLL_CREATE1, Self::EPOLL_CLOEXEC) as i32 };
+            let reactor = Arc::new(Self {
+                epfd,
+                next_token: AtomicU64::new(1),
+                state: Mutex::new(IocpReactorState {
+                    ops: HashMap::new(),
+                    by_handle: HashMap::new(),
+                }),
+            });
+            let bg = Arc::clone(&reactor);
+            let _ = std::thread::Builder::new()
+                .name("gb-iocp-epoll".into())
+                .spawn(move || bg.worker_loop());
+            reactor
+        })
+    }
+
+    fn epoll_add(&self, fd: i32, token: u64) -> i64 {
+        let mut ev = EpollEvent {
+            events: Self::EPOLLIN | Self::EPOLLRDHUP | Self::EPOLLONESHOT,
+            data: token,
+        };
+        unsafe {
+            syscall(
+                Self::SYS_EPOLL_CTL,
+                self.epfd as i64,
+                Self::EPOLL_CTL_ADD,
+                fd as i64,
+                &mut ev as *mut EpollEvent as i64,
+            )
+        }
+    }
+
+    fn epoll_rearm(&self, fd: i32, token: u64) -> i64 {
+        let mut ev = EpollEvent {
+            events: Self::EPOLLIN | Self::EPOLLRDHUP | Self::EPOLLONESHOT,
+            data: token,
+        };
+        unsafe {
+            syscall(
+                Self::SYS_EPOLL_CTL,
+                self.epfd as i64,
+                Self::EPOLL_CTL_MOD,
+                fd as i64,
+                &mut ev as *mut EpollEvent as i64,
+            )
+        }
+    }
+
+    fn epoll_del_and_close(&self, fd: i32) {
+        if fd >= 0 {
+            if self.epfd >= 0 {
+                unsafe {
+                    syscall(
+                        Self::SYS_EPOLL_CTL,
+                        self.epfd as i64,
+                        Self::EPOLL_CTL_DEL,
+                        fd as i64,
+                        0i64,
+                    );
+                }
+            }
+            unsafe { syscall(SYS_CLOSE, fd) };
+        }
+    }
+
+    fn submit(&self, mut op: PendingAsyncOp) {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        op.token = token;
+        let fd = op.kind.watched_fd();
+        let handle = op.handle;
+        let added = {
+            let mut st = self.state.lock().unwrap();
+            if self.epfd >= 0 && self.epoll_add(fd, token) == 0 {
+                st.ops.insert(token, op);
+                st.by_handle.entry(handle).or_default().push(token);
+                return;
+            }
+            op
+        };
+        // Fallback if epoll_ctl refused this fd (e.g. non-pollable fd): finish inline.
+        self.finish_ready_op(added, Self::EPOLLIN);
+    }
+
+    fn cancel_handle(&self, handle: u64, iosb_filter: Option<usize>, post_cancelled: bool) {
+        let cancelled: Vec<PendingAsyncOp> = {
+            let mut st = self.state.lock().unwrap();
+            let mut out = Vec::new();
+            if let Some(tokens) = st.by_handle.remove(&handle) {
+                let mut keep = Vec::new();
+                for t in tokens {
+                    let matches = match (iosb_filter, st.ops.get(&t)) {
+                        (Some(f), Some(op)) => op.iosb_addr == f,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if matches {
+                        if let Some(op) = st.ops.remove(&t) {
+                            let fd = op.kind.watched_fd();
+                            self.epoll_del_and_close(fd);
+                            out.push(op);
+                        }
+                    } else {
+                        keep.push(t);
+                    }
+                }
+                if !keep.is_empty() {
+                    st.by_handle.insert(handle, keep);
+                }
+            }
+            out
+        };
+        if post_cancelled {
+            for op in cancelled {
+                write_iosb(
+                    op.iosb_addr as *mut IoStatusBlock,
+                    Self::STATUS_CANCELLED,
+                    0,
+                );
+                signal_nt_event_handle(op.ev_h);
+                if op.apc_ctx != 0 {
+                    post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, Self::STATUS_CANCELLED, 0));
+                }
+            }
+        }
+    }
+
+    fn reinsert_or_drop(&self, op: PendingAsyncOp) {
+        let still_open = with_nt(|st| st.handles.contains_key(&op.handle));
+        let fd = op.kind.watched_fd();
+        if !still_open {
+            self.epoll_del_and_close(fd);
+            return;
+        }
+        let token = op.token;
+        let handle = op.handle;
+        let mut st = self.state.lock().unwrap();
+        if self.epoll_rearm(fd, token) == 0 {
+            st.ops.insert(token, op);
+            st.by_handle.entry(handle).or_default().push(token);
+        } else {
+            self.epoll_del_and_close(fd);
+        }
+    }
+
+    fn try_read_nonblocking(fd: i32, dst: *mut u8, len: usize) -> i64 {
+        let rc = unsafe {
+            syscall(
+                Self::SYS_RECVFROM,
+                fd as i64,
+                dst as i64,
+                len as i64,
+                Self::MSG_DONTWAIT,
+                0i64,
+                0i64,
+            )
+        };
+        if rc == -88 {
+            // ENOTSOCK (e.g. pipe2): epoll already told us it's readable.
+            unsafe { syscall(Self::SYS_READ, fd as i64, dst as i64, len as i64) }
+        } else {
+            rc
+        }
+    }
+
+    fn finish_ready_op(&self, op: PendingAsyncOp, revents: u32) {
+        match op.kind {
+            PendingAsyncKind::Read { dup_fd, eof_status } => {
+                let mut tmp = vec![0u8; op.len.min(65536)];
+                let (dst_ptr, read_len) = if op.len <= tmp.len() {
+                    (tmp.as_mut_ptr(), op.len)
+                } else {
+                    (op.buf_addr as *mut u8, op.len)
+                };
+                let rc = Self::try_read_nonblocking(dup_fd, dst_ptr, read_len);
+                if (rc == -11 || rc == -4)
+                    && (revents & (Self::EPOLLHUP | Self::EPOLLERR | Self::EPOLLRDHUP)) == 0
+                {
+                    // Spurious wakeup on still-open socket: re-arm without dropping fd.
+                    self.reinsert_or_drop(PendingAsyncOp {
+                        kind: PendingAsyncKind::Read { dup_fd, eof_status },
+                        ..op
+                    });
+                    return;
+                }
+                self.epoll_del_and_close(dup_fd);
+                let (st_v, n) = if rc > 0 {
+                    (STATUS_SUCCESS, rc as usize)
+                } else if rc == 0 && op.len == 0 {
+                    (STATUS_SUCCESS, 0)
+                } else {
+                    (eof_status, 0)
+                };
+                if n > 0 && op.len <= tmp.len() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(tmp.as_ptr(), op.buf_addr as *mut u8, n);
+                    }
+                }
+                write_iosb(op.iosb_addr as *mut IoStatusBlock, st_v, n);
+                signal_nt_event_handle(op.ev_h);
+                if op.apc_ctx != 0 {
+                    post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, st_v, n));
+                }
+            }
+            PendingAsyncKind::AcceptAndRead {
+                listener,
+                stream_slot,
+                listener_fd,
+                eof_status,
+            } => {
+                let accepted_dup = {
+                    let mut g = stream_slot.lock().unwrap();
+                    if g.is_none() {
+                        let _ = listener.set_nonblocking(true);
+                        let res = listener.accept();
+                        let _ = listener.set_nonblocking(false);
+                        match res {
+                            Ok((s, _)) => {
+                                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                drop(g);
+                                self.reinsert_or_drop(PendingAsyncOp {
+                                    kind: PendingAsyncKind::AcceptAndRead {
+                                        listener,
+                                        stream_slot,
+                                        listener_fd,
+                                        eof_status,
+                                    },
+                                    ..op
+                                });
+                                return;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    g.as_ref()
+                        .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
+                        .unwrap_or(-1)
+                };
+                self.epoll_del_and_close(listener_fd);
+                if accepted_dup < 0 {
+                    write_iosb(op.iosb_addr as *mut IoStatusBlock, eof_status, 0);
+                    signal_nt_event_handle(op.ev_h);
+                    if op.apc_ctx != 0 {
+                        post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, eof_status, 0));
+                    }
+                    return;
+                }
+                if fd_has_input_now(accepted_dup) {
+                    self.finish_ready_op(
+                        PendingAsyncOp {
+                            kind: PendingAsyncKind::Read {
+                                dup_fd: accepted_dup,
+                                eof_status,
+                            },
+                            ..op
+                        },
+                        Self::EPOLLIN,
+                    );
+                } else if with_nt(|st| st.handles.contains_key(&op.handle)) {
+                    self.submit(PendingAsyncOp {
+                        kind: PendingAsyncKind::Read {
+                            dup_fd: accepted_dup,
+                            eof_status,
+                        },
+                        ..op
+                    });
+                } else {
+                    unsafe { syscall(SYS_CLOSE, accepted_dup) };
+                }
+            }
+        }
+    }
+
+    fn worker_loop(&self) {
+        if self.epfd < 0 {
+            return;
+        }
+        let mut events = [EpollEvent { events: 0, data: 0 }; 64];
+        loop {
+            let n = unsafe {
+                syscall(
+                    Self::SYS_EPOLL_WAIT,
+                    self.epfd as i64,
+                    events.as_mut_ptr() as i64,
+                    events.len() as i64,
+                    -1i64,
+                )
+            };
+            if n < 0 {
+                if n == -4 {
+                    continue; // EINTR
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            for ev in &events[..(n as usize)] {
+                let revents = ev.events;
+                let token = ev.data;
+                let taken = {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(op) = st.ops.remove(&token) {
+                        if let Some(v) = st.by_handle.get_mut(&op.handle) {
+                            v.retain(|&t| t != token);
+                            if v.is_empty() {
+                                st.by_handle.remove(&op.handle);
+                            }
+                        }
+                        Some(op)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(op) = taken {
+                    self.finish_ready_op(op, revents);
+                }
+            }
+        }
+    }
+}
+
 enum NtObject {
     File {
         file: Option<File>,
@@ -381,6 +841,10 @@ enum NtObject {
     },
     Semaphore {
         state: Arc<(Mutex<(i32, i32)>, Condvar)>,
+    },
+    Timer {
+        state: Arc<(Mutex<TimerState>, Condvar)>,
+        manual_reset: bool,
     },
     RegKey {
         path: String,
@@ -475,6 +939,13 @@ impl NtObject {
             Self::Semaphore { state } => Self::Semaphore {
                 state: Arc::clone(state),
             },
+            Self::Timer {
+                state,
+                manual_reset,
+            } => Self::Timer {
+                state: Arc::clone(state),
+                manual_reset: *manual_reset,
+            },
             Self::RegKey { path } => Self::RegKey { path: path.clone() },
             Self::Token { impersonation } => Self::Token {
                 impersonation: *impersonation,
@@ -555,7 +1026,6 @@ struct NtState {
     iocp_factories: HashMap<usize, Arc<WorkerFactoryState>>,
     file_iocps: HashMap<u64, (IocpQueue, u64)>,
     file_iocp_modes: HashMap<u64, u8>,
-    pending_async_reads: HashMap<u64, Vec<(Arc<core::sync::atomic::AtomicBool>, i32)>>,
     section_paths: HashMap<u64, String>,
     exported_sections: HashSet<String>,
     event_paths: HashMap<u64, (String, bool)>,
@@ -701,7 +1171,6 @@ impl NtState {
             iocp_factories: HashMap::new(),
             file_iocps: HashMap::new(),
             file_iocp_modes: HashMap::new(),
-            pending_async_reads: HashMap::new(),
             section_paths: HashMap::new(),
             exported_sections: HashSet::new(),
             event_paths: HashMap::new(),
@@ -1604,74 +2073,29 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
                 let _ = listener.set_nonblocking(false);
                 if let Some((iocp, key)) = iocp_opt {
                     drop(g);
-                    // Async accept + read on NamedPipeServer bound to IOCP
+                    // Async accept + read on NamedPipeServer bound to IOCP via single epoll reactor
+                    let listener_fd = unsafe { syscall(SYS_DUP, listener.as_raw_fd()) as i32 };
+                    if listener_fd < 0 {
+                        return STATUS_INVALID_HANDLE;
+                    }
                     write_iosb(iosb, STATUS_PENDING, 0);
-                    let cancel = Arc::new(core::sync::atomic::AtomicBool::new(false));
-                    let cancel_bg = Arc::clone(&cancel);
-                    with_nt(|st| {
-                        st.pending_async_reads
-                            .entry(h)
-                            .or_default()
-                            .push((cancel, -1));
+                    IocpAsyncReactor::global().submit(PendingAsyncOp {
+                        token: 0,
+                        handle: h,
+                        iocp,
+                        key,
+                        apc_ctx,
+                        ev_h,
+                        iosb_addr: iosb as usize,
+                        buf_addr: buf as usize,
+                        len,
+                        kind: PendingAsyncKind::AcceptAndRead {
+                            listener,
+                            stream_slot,
+                            listener_fd,
+                            eof_status,
+                        },
                     });
-                    let buf_addr = buf as usize;
-                    let iosb_addr = iosb as usize;
-                    let _ = std::thread::Builder::new()
-                        .name("gb-pipe-read".into())
-                        .spawn(move || {
-                            let fd_opt = {
-                                let mut g2 = stream_slot.lock().unwrap();
-                                if g2.is_none()
-                                    && let Ok((s, _)) = listener.accept()
-                                {
-                                    *g2 = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
-                                }
-                                g2.as_ref()
-                                    .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
-                            };
-                            if cancel_bg.load(Ordering::Acquire) {
-                                if let Some(fd) = fd_opt
-                                    && fd >= 0
-                                {
-                                    unsafe { syscall(SYS_CLOSE, fd) };
-                                }
-                                return;
-                            }
-                            let mut tmp = vec![0u8; len.min(65536)];
-                            let (st_v, n) = if let Some(fd) = fd_opt
-                                && fd >= 0
-                            {
-                                let mut f = unsafe { File::from_raw_fd(fd) };
-                                let r = if len <= tmp.len() {
-                                    f.read(&mut tmp[..len])
-                                } else {
-                                    let slice = unsafe {
-                                        core::slice::from_raw_parts_mut(buf_addr as *mut u8, len)
-                                    };
-                                    f.read(slice)
-                                };
-                                match r {
-                                    Ok(0) if len > 0 => (eof_status, 0),
-                                    Ok(n) => (STATUS_SUCCESS, n),
-                                    Err(_) => (eof_status, 0),
-                                }
-                            } else {
-                                (eof_status, 0)
-                            };
-                            if cancel_bg.load(Ordering::Acquire) {
-                                return;
-                            }
-                            if n > 0 && len <= tmp.len() {
-                                unsafe {
-                                    ptr::copy_nonoverlapping(tmp.as_ptr(), buf_addr as *mut u8, n);
-                                }
-                            }
-                            write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
-                            signal_nt_event_handle(ev_h);
-                            if apc_ctx != 0 {
-                                post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
-                            }
-                        });
                     return STATUS_PENDING;
                 }
                 return STATUS_INVALID_HANDLE;
@@ -1693,51 +2117,22 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     }
 
     // If bound to an IOCP and no data is immediately readable, perform true NT async I/O
-    // returning STATUS_PENDING and posting completion to the IOCP when bytes arrive.
+    // via our single epoll reactor (zero per-read OS threads, zero stale FD reuse).
     if let Some((iocp, key)) = iocp_opt {
         if !fd_has_input_now(dup_fd) {
             write_iosb(iosb, STATUS_PENDING, 0);
-            let cancel = Arc::new(core::sync::atomic::AtomicBool::new(false));
-            let cancel_bg = Arc::clone(&cancel);
-            with_nt(|st| {
-                st.pending_async_reads
-                    .entry(h)
-                    .or_default()
-                    .push((cancel, dup_fd));
+            IocpAsyncReactor::global().submit(PendingAsyncOp {
+                token: 0,
+                handle: h,
+                iocp,
+                key,
+                apc_ctx,
+                ev_h,
+                iosb_addr: iosb as usize,
+                buf_addr: buf as usize,
+                len,
+                kind: PendingAsyncKind::Read { dup_fd, eof_status },
             });
-            let buf_addr = buf as usize;
-            let iosb_addr = iosb as usize;
-            let _ = std::thread::Builder::new()
-                .name("gb-iocp-read".into())
-                .spawn(move || {
-                    let mut f = unsafe { File::from_raw_fd(dup_fd) };
-                    let mut tmp = vec![0u8; len.min(65536)];
-                    let r = if len <= tmp.len() {
-                        f.read(&mut tmp[..len])
-                    } else {
-                        let slice =
-                            unsafe { core::slice::from_raw_parts_mut(buf_addr as *mut u8, len) };
-                        f.read(slice)
-                    };
-                    if cancel_bg.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let (st_v, n) = match r {
-                        Ok(0) if len > 0 => (eof_status, 0),
-                        Ok(n) => (STATUS_SUCCESS, n),
-                        Err(_) => (eof_status, 0),
-                    };
-                    if n > 0 && len <= tmp.len() {
-                        unsafe {
-                            ptr::copy_nonoverlapping(tmp.as_ptr(), buf_addr as *mut u8, n);
-                        }
-                    }
-                    write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
-                    signal_nt_event_handle(ev_h);
-                    if apc_ctx != 0 {
-                        post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
-                    }
-                });
             return STATUS_PENDING;
         }
         let mut f = unsafe { File::from_raw_fd(dup_fd) };
@@ -4450,6 +4845,52 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
         }
     }
 
+    let timer_obj = with_nt(|st| match st.handles.get(&h) {
+        Some(NtObject::Timer {
+            state,
+            manual_reset,
+        }) => Some((Arc::clone(state), *manual_reset)),
+        _ => None,
+    });
+    if let Some((timer_arc, manual)) = timer_obj {
+        let (lock, cvar) = &*timer_arc;
+        let mut t = lock.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            if t.try_consume(manual, now) {
+                return STATUS_WAIT_0;
+            }
+            let wait_target = match (t.due, deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(target) = wait_target {
+                let rem = target.saturating_duration_since(now);
+                if rem.is_zero() {
+                    if let Some(dl) = deadline
+                        && now >= dl
+                        && !t.try_consume(manual, Instant::now())
+                    {
+                        return STATUS_TIMEOUT;
+                    }
+                    continue;
+                }
+                let (g, _) = cvar.wait_timeout(t, rem).unwrap();
+                t = g;
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                    && !t.try_consume(manual, Instant::now())
+                {
+                    return STATUS_TIMEOUT;
+                }
+            } else {
+                t = cvar.wait(t).unwrap();
+            }
+        }
+    }
+
     let obj_kind = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::Event {
             state,
@@ -4654,6 +5095,21 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                         false
                     }
                 }
+                Some(NtObject::Timer {
+                    state,
+                    manual_reset,
+                }) => {
+                    if let Ok(mut g) = state.0.lock() {
+                        let now = Instant::now();
+                        if wait_all {
+                            g.is_ready_now(now)
+                        } else {
+                            g.try_consume(*manual_reset, now)
+                        }
+                    } else {
+                        false
+                    }
+                }
                 Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
                 Some(NtObject::Process { child, pid }) => {
                     if let Ok(mut g) = child.lock()
@@ -4706,6 +5162,14 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                             && g.0 > 0
                         {
                             g.0 -= 1;
+                        }
+                    }
+                    Some(NtObject::Timer {
+                        state,
+                        manual_reset: false,
+                    }) => {
+                        if let Ok(mut g) = state.0.lock() {
+                            g.signaled = false;
                         }
                     }
                     _ => {}
@@ -6296,16 +6760,23 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtFlushBuffersFile" | "NtFlushBuffersFileEx" => STATUS_SUCCESS,
-        "NtCancelIoFile" | "NtCancelIoFileEx" => {
-            const SYS_SHUTDOWN: i64 = 48;
+        "NtCancelIoFile" => {
             let h = args[0];
-            let pending = with_nt(|st| st.pending_async_reads.remove(&h).unwrap_or_default());
-            for (flag, fd) in pending {
-                flag.store(true, Ordering::Release);
-                if fd >= 0 {
-                    unsafe { syscall(SYS_SHUTDOWN, fd, 2) };
-                }
-            }
+            let out_iosb = args[1] as *mut IoStatusBlock;
+            IocpAsyncReactor::global().cancel_handle(h, None, true);
+            write_iosb(out_iosb, STATUS_SUCCESS, 0);
+            STATUS_SUCCESS
+        }
+        "NtCancelIoFileEx" => {
+            let h = args[0];
+            let target_iosb = if args[1] != 0 {
+                Some(args[1] as usize)
+            } else {
+                None
+            };
+            let out_iosb = args[2] as *mut IoStatusBlock;
+            IocpAsyncReactor::global().cancel_handle(h, target_iosb, true);
+            write_iosb(out_iosb, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
         "NtLockFile" => {
@@ -6746,12 +7217,15 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             std::process::exit(128)
         }
         "NtClose" => {
-            const SYS_SHUTDOWN: i64 = 48;
             let h = args[0];
             ensure_remote_handle_imported(h);
             let pid = unsafe { getpid() as u32 };
             let _ = std::fs::remove_file(format!("/dev/shm/gb_htab_{pid}_{h:x}"));
-            let pending = with_nt(|st| {
+            // Cancel and close only our reactor's private dup_fd(s) for this handle
+            // BEFORE removing the handle from NT_STATE so the socket closes cleanly
+            // without touching any unrelated FDs.
+            IocpAsyncReactor::global().cancel_handle(h, None, false);
+            with_nt(|st| {
                 if let Some(NtObject::WaitCompletionPacket {
                     target_h: Some(th), ..
                 }) = st.handles.get(&h)
@@ -6804,14 +7278,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 if let Some(NtObject::Section { fd: Some(fd), .. }) = st.handles.remove(&h) {
                     unsafe { syscall(SYS_CLOSE, fd) };
                 }
-                st.pending_async_reads.remove(&h).unwrap_or_default()
             });
-            for (flag, fd) in pending {
-                flag.store(true, Ordering::Release);
-                if fd >= 0 {
-                    unsafe { syscall(SYS_SHUTDOWN, fd, 2) };
-                }
-            }
             STATUS_SUCCESS
         }
         "NtDuplicateObject" => {
@@ -9042,11 +9509,205 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        "NtCreateTimer" | "NtCreateTimer2" => {
+        "NtCreateTimer" => {
             let out_h = args[0] as *mut u64;
-            let h = alloc_handle(NtObject::Directory);
+            let timer_type = args[3] as u32; // 0 = NotificationTimer (manual), 1 = SynchronizationTimer (auto)
+            let h = alloc_handle(NtObject::Timer {
+                state: Arc::new((Mutex::new(TimerState::new()), Condvar::new())),
+                manual_reset: timer_type == 0,
+            });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
+            }
+            STATUS_SUCCESS
+        }
+        "NtCreateTimer2" => {
+            let out_h = args[0] as *mut u64;
+            let attrs = args[3] as u32;
+            let h = alloc_handle(NtObject::Timer {
+                state: Arc::new((Mutex::new(TimerState::new()), Condvar::new())),
+                manual_reset: (attrs & 0x8000_0000) == 0,
+            });
+            if !out_h.is_null() {
+                unsafe { *out_h = h };
+            }
+            STATUS_SUCCESS
+        }
+        "NtSetTimer" => {
+            let h = args[0];
+            let due_ptr = args[1] as *const i64;
+            let period_ms = args[5] as i32;
+            let prev_ptr = args[6] as *mut u8;
+            if due_ptr.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let due_val = unsafe { *due_ptr };
+            let due_inst = nt_due_time_to_instant(due_val);
+            let period = (period_ms > 0).then(|| Duration::from_millis(period_ms as u64));
+            let timer_opt = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::Timer { state, .. }) => Some(Arc::clone(state)),
+                _ => None,
+            });
+            if let Some(t_arc) = timer_opt {
+                let (lock, cvar) = &*t_arc;
+                let mut t = lock.lock().unwrap();
+                let was = t.signaled;
+                t.signaled = false;
+                t.due = Some(due_inst);
+                t.period = period;
+                if !prev_ptr.is_null() {
+                    unsafe { *prev_ptr = u8::from(was) };
+                }
+                cvar.notify_all();
+                STATUS_SUCCESS
+            } else {
+                STATUS_INVALID_HANDLE
+            }
+        }
+        "NtSetTimerEx" => {
+            let h = args[0];
+            let info_class = args[1] as u32;
+            let info_ptr = args[2] as *const u8;
+            let info_len = args[3] as u32;
+            let timer_opt = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::Timer { state, .. }) => Some(Arc::clone(state)),
+                _ => None,
+            });
+            let Some(t_arc) = timer_opt else {
+                return STATUS_INVALID_HANDLE;
+            };
+            if info_class == 0 && !info_ptr.is_null() && info_len >= 0x28 {
+                let due_val = unsafe { ptr::read_unaligned(info_ptr as *const i64) };
+                let period_ms = unsafe { ptr::read_unaligned(info_ptr.add(0x20) as *const u32) };
+                let prev_ptr = if info_len >= 0x30 {
+                    unsafe { ptr::read_unaligned(info_ptr.add(0x28) as *const u64) as *mut u8 }
+                } else {
+                    ptr::null_mut()
+                };
+                let due_inst = nt_due_time_to_instant(due_val);
+                let period = (period_ms > 0).then(|| Duration::from_millis(period_ms as u64));
+                let (lock, cvar) = &*t_arc;
+                let mut t = lock.lock().unwrap();
+                let was = t.signaled;
+                t.signaled = false;
+                t.due = Some(due_inst);
+                t.period = period;
+                if !prev_ptr.is_null() {
+                    unsafe { *prev_ptr = u8::from(was) };
+                }
+                cvar.notify_all();
+            }
+            STATUS_SUCCESS
+        }
+        "NtSetTimer2" => {
+            let h = args[0];
+            let due_ptr = args[1] as *const i64;
+            let period_ptr = args[2] as *const i64;
+            if due_ptr.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let due_val = unsafe { *due_ptr };
+            let due_inst = nt_due_time_to_instant(due_val);
+            let period = if !period_ptr.is_null() {
+                let p = unsafe { *period_ptr };
+                if p > 0 {
+                    Some(Duration::from_nanos((p as u64).saturating_mul(100)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let timer_opt = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::Timer { state, .. }) => Some(Arc::clone(state)),
+                _ => None,
+            });
+            if let Some(t_arc) = timer_opt {
+                let (lock, cvar) = &*t_arc;
+                let mut t = lock.lock().unwrap();
+                t.signaled = false;
+                t.due = Some(due_inst);
+                t.period = period;
+                cvar.notify_all();
+                STATUS_SUCCESS
+            } else {
+                STATUS_INVALID_HANDLE
+            }
+        }
+        "NtCancelTimer" | "NtCancelTimer2" => {
+            let h = args[0];
+            let prev_ptr = args[1] as *mut u8;
+            let timer_opt = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::Timer { state, .. }) => Some(Arc::clone(state)),
+                _ => None,
+            });
+            if let Some(t_arc) = timer_opt {
+                let (lock, cvar) = &*t_arc;
+                let mut t = lock.lock().unwrap();
+                let was = t.signaled;
+                t.due = None;
+                t.period = None;
+                if !prev_ptr.is_null() {
+                    unsafe { *prev_ptr = u8::from(was) };
+                }
+                cvar.notify_all();
+                STATUS_SUCCESS
+            } else {
+                STATUS_INVALID_HANDLE
+            }
+        }
+        "NtQueryTimer" => {
+            let h = args[0];
+            let out_ptr = args[2] as *mut u8;
+            let out_len = args[3] as usize;
+            let ret_len = args[4] as *mut u32;
+            let timer_opt = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::Timer { state, .. }) => Some(Arc::clone(state)),
+                _ => None,
+            });
+            if let Some(t_arc) = timer_opt {
+                let (lock, _) = &*t_arc;
+                let mut t = lock.lock().unwrap();
+                let now = Instant::now();
+                let ready = t.is_ready_now(now);
+                let rem_100ns = t
+                    .due
+                    .map(|d| (d.saturating_duration_since(now).as_nanos() / 100) as i64)
+                    .unwrap_or(0);
+                if !out_ptr.is_null() && out_len >= 16 {
+                    unsafe {
+                        ptr::write_unaligned(out_ptr as *mut i64, rem_100ns);
+                        *out_ptr.add(8) = u8::from(ready);
+                    }
+                }
+                if !ret_len.is_null() {
+                    unsafe { *ret_len = 16 };
+                }
+                STATUS_SUCCESS
+            } else {
+                STATUS_INVALID_HANDLE
+            }
+        }
+        "NtDCompositionGetFrameStatistics" => {
+            let stats_ptr = args[0] as *mut u8;
+            if !stats_ptr.is_null() {
+                const FREQ: u64 = 10_000_000;
+                const FRAME_TICKS: u64 = FREQ / 60; // 166_666 ticks (16.666ms)
+                let now_ticks = (SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    / 100) as u64;
+                let last_frame = (now_ticks / FRAME_TICKS) * FRAME_TICKS;
+                let next_frame = last_frame + FRAME_TICKS;
+                unsafe {
+                    ptr::write_unaligned(stats_ptr as *mut u64, last_frame);
+                    ptr::write_unaligned(stats_ptr.add(8) as *mut u32, 60);
+                    ptr::write_unaligned(stats_ptr.add(12) as *mut u32, 1);
+                    ptr::write_unaligned(stats_ptr.add(16) as *mut u64, now_ticks);
+                    ptr::write_unaligned(stats_ptr.add(24) as *mut u64, FREQ);
+                    ptr::write_unaligned(stats_ptr.add(32) as *mut u64, next_frame);
+                }
             }
             STATUS_SUCCESS
         }
@@ -9065,13 +9726,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        "NtWorkerFactoryWorkerReady"
-        | "NtQueryInformationWorkerFactory"
-        | "NtSetTimer"
-        | "NtSetTimerEx"
-        | "NtSetTimer2"
-        | "NtCancelTimer"
-        | "NtCancelTimer2" => STATUS_SUCCESS,
+        "NtWorkerFactoryWorkerReady" | "NtQueryInformationWorkerFactory" => STATUS_SUCCESS,
         _ => {
             static UNHANDLED_COUNT: AtomicU32 = AtomicU32::new(0);
             if UNHANDLED_COUNT.fetch_add(1, Ordering::Relaxed) < 64
