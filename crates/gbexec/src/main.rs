@@ -48,7 +48,7 @@ use runtime::{
     SUD_SELECTOR, TRACE_SYSCALLS, getpid, handle_nt_alloc_vm, handle_nt_free_vm,
     handle_nt_protect_vm, invoke_kernel_nt_syscall, mark_sud_active_on_current_thread, mmap,
     mprotect, prctl, register_dyn_loader, register_thread_spawner, set_thread_sud_ptr, sud_set,
-    syscall,
+    sud_swap, syscall,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -255,6 +255,11 @@ fn resolve_canonical_ssn(raw_ssn: u32) -> u32 {
         }
     }
     raw_ssn
+}
+
+unsafe extern "C" fn gb_sigusr1_handler(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
+    let prev = TRACE_SYSCALLS.load(Ordering::Relaxed);
+    TRACE_SYSCALLS.store(u8::from(prev == 0), Ordering::Relaxed);
 }
 
 unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c_void) {
@@ -550,6 +555,7 @@ fn is_hardware_bridge_dll(lower: &str) -> bool {
         lower,
         "user32.dll"
             | "gdi32.dll"
+            | "msimg32.dll"
             | "win32u.dll"
             | "dxgi.dll"
             | "d3d11.dll"
@@ -1461,7 +1467,7 @@ fn run_pending_dll_inits() {
                 "[gbexec] DllMain('{name}', DLL_PROCESS_ATTACH) base=0x{base:x}"
             );
         }
-        let prev = SUD_SELECTOR.swap(SUD_BLOCK, Ordering::AcqRel);
+        let prev = sud_swap(SUD_BLOCK);
         for cb in tls_cbs {
             let f: extern "win64" fn(u64, u32, u64) = unsafe { core::mem::transmute(cb) };
             f(base, 1, 0);
@@ -1472,7 +1478,7 @@ fn run_pending_dll_inits() {
                 unsafe { core::mem::transmute(ep) };
             let _ = dll_main(base, 1, 0);
         }
-        SUD_SELECTOR.store(prev, Ordering::Release);
+        sud_set(prev);
     }
 }
 
@@ -1489,7 +1495,7 @@ fn load_pe_dll_with_init(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta)
         );
     }
     let tls_cbs = init_module_tls(base, &meta);
-    let prev = SUD_SELECTOR.swap(SUD_BLOCK, Ordering::AcqRel);
+    let prev = sud_swap(SUD_BLOCK);
     for cb in tls_cbs {
         let f: extern "win64" fn(u64, u32, u64) = unsafe { core::mem::transmute(cb) };
         f(base as u64, 1, 0);
@@ -1499,7 +1505,7 @@ fn load_pe_dll_with_init(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta)
         let dll_main: extern "win64" fn(u64, u32, u64) -> i32 = unsafe { core::mem::transmute(ep) };
         let _ = dll_main(base as u64, 1, 0);
     }
-    SUD_SELECTOR.store(prev, Ordering::Release);
+    sud_set(prev);
     Ok((base, meta))
 }
 
@@ -1529,7 +1535,7 @@ fn setup_kuser_shared_data() -> Result<(), String> {
         let write_u64 = |off: usize, v: u64| {
             ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 8);
         };
-        write_u32(0x0004, 0x0FA0_0000); // TickCountMultiplier
+        write_u32(0x0004, 0x0100_0000); // TickCountMultiplier (1.0 ms per tick)
         // SystemTime (KSYSTEM_TIME at +0x0014: LowPart, High1Time, High2Time)
         let now_ft = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1552,11 +1558,46 @@ fn setup_kuser_shared_data() -> Result<(), String> {
         }
         // CyclesPerYield (u16 at +0x02D6): ntdll!RtlBackoff divides by this on lock contention!
         ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), base.add(0x02D6), 2);
+        write_u32(0x02E8, 4 * 1024 * 1024); // NumberOfPhysicalPages (16 GB) for GlobalMemoryStatusEx
         write_u64(0x0300, 10_000_000); // QpcFrequency = 10 MHz
         write_u32(0x0308, 0);
         write_u32(0x03C0, 4); // ActiveProcessorCount
-        mprotect(p, 4096, PROT_READ);
     }
+    // Keep KUSER_SHARED_DATA clocks ticking live (just like the NT kernel timer interrupt)
+    // so GetTickCount64 / GetSystemTimeAsFileTime / QueryUnbiasedInterruptTime advance cleanly.
+    let _ = std::thread::Builder::new()
+        .name("gb-kuser-clock".into())
+        .spawn(|| {
+            let t0 = std::time::Instant::now();
+            let base = KUSER_SHARED_DATA_ADDR as *const u8;
+            let write_ksystem_time = |off: usize, val: u64| unsafe {
+                let lo = &*(base.add(off) as *const AtomicU32);
+                let hi1 = &*(base.add(off + 4) as *const AtomicU32);
+                let hi2 = &*(base.add(off + 8) as *const AtomicU32);
+                let hi = (val >> 32) as u32;
+                hi2.store(hi, Ordering::Release);
+                lo.store(val as u32, Ordering::Release);
+                hi1.store(hi, Ordering::Release);
+            };
+            loop {
+                let elapsed = t0.elapsed();
+                let ticks_100ns = (elapsed.as_nanos() / 100) as u64 + 10_000_000;
+                let elapsed_ms = elapsed.as_millis() as u64 + 1000;
+                let now_ft = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
+                    .unwrap_or(133_800_000_000_000_000);
+                write_ksystem_time(0x0008, ticks_100ns); // InterruptTime
+                write_ksystem_time(0x0014, now_ft); // SystemTime
+                write_ksystem_time(0x0320, elapsed_ms); // TickCount (1.0 ms/tick)
+                unsafe {
+                    (*(base as *const AtomicU32)).store(elapsed_ms as u32, Ordering::Release);
+                    (*(base.add(0x03B0) as *const core::sync::atomic::AtomicU64))
+                        .store(ticks_100ns, Ordering::Release);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
     Ok(())
 }
 
@@ -1583,7 +1624,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
     let teb = alloc_pages(8192)?;
     let peb = alloc_pages(4096)?;
     let ldr = alloc_pages(4096)?;
-    let params = alloc_pages(8192)?;
+    let params = alloc_pages(65536)?;
     let env_blk = alloc_pages(8192)?;
     let heaps_arr = alloc_pages(4096)?;
     let tls_array = alloc_pages(4096)?;
@@ -1616,8 +1657,8 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         }
 
         // Populate RTL_USER_PROCESS_PARAMETERS strings & environment
-        write_u32(params, 0x00, 8192); // MaximumLength
-        write_u32(params, 0x04, 8192); // Length
+        write_u32(params, 0x00, 65536); // MaximumLength
+        write_u32(params, 0x04, 65536); // Length
         write_u32(params, 0x08, 1); // RTL_USER_PROC_PARAMS_NORMALIZED
         write_u64(params, 0x20, GB_STD_INPUT_HANDLE);
         write_u64(params, 0x28, GB_STD_OUTPUT_HANDLE);
@@ -1637,22 +1678,30 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
             .lock()
             .map(|s| format!("Z:{}", s.replace('/', "\\")))
             .unwrap_or_else(|_| "Z:\\app.exe".into());
-        let cmdline = PROCESS_ARGS
-            .lock()
-            .map(|v| {
-                v.iter()
-                    .enumerate()
-                    .map(|(idx, a)| {
-                        if idx == 0 && a.starts_with('/') {
-                            format!("\"Z:{}\"", a.replace('/', "\\"))
-                        } else {
-                            a.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_else(|_| exe_win.clone());
+        let cmdline = if let Ok(raw_cmd) = env::var("GLASSBONE_WIN_CMDLINE")
+            && !raw_cmd.is_empty()
+        {
+            raw_cmd
+        } else {
+            PROCESS_ARGS
+                .lock()
+                .map(|v| {
+                    v.iter()
+                        .enumerate()
+                        .map(|(idx, a)| {
+                            if idx == 0 && a.starts_with('/') {
+                                format!("\"Z:{}\"", a.replace('/', "\\"))
+                            } else if a.contains(' ') && !a.contains('"') {
+                                format!("\"{a}\"")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_else(|_| exe_win.clone())
+        };
         let cwd_win = env::current_dir()
             .ok()
             .and_then(|p| p.to_str().map(|s| format!("Z:{}\\", s.replace('/', "\\"))))
@@ -1690,6 +1739,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         write_u64(peb, 0x20, params as u64);
         write_u64(peb, 0x30, 0); // ProcessHeap (populated by RtlCreateHeap in full mode)
         write_u32(peb, 0xB8, 4); // NumberOfProcessors
+        write_u64(peb, 0xC0, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout (-30d in 100ns)
         write_u32(peb, 0xE8, 0); // NumberOfHeaps
         write_u32(peb, 0xEC, 16); // MaximumNumberOfHeaps
         write_u64(peb, 0xF0, heaps_arr as u64); // ProcessHeaps
@@ -1950,6 +2000,13 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
 }
 
 fn main() -> ExitCode {
+    // Allow child/sibling gbexec processes of the same UID to use pidfd_getfd()
+    // for cross-process Windows DuplicateHandle() under Linux Yama ptrace_scope=1.
+    unsafe {
+        const SYS_PRCTL: i64 = 157;
+        const PR_SET_PTRACER: i64 = 0x5961_6d61;
+        syscall(SYS_PRCTL, PR_SET_PTRACER, -1i64, 0i64, 0i64, 0i64);
+    }
     let args: Vec<String> = env::args().collect();
     let mut exe_path: Option<String> = None;
     let mut guest_args: Vec<String> = Vec::new();
@@ -2033,6 +2090,7 @@ fn main() -> ExitCode {
         eprintln!("gbexec: {e}");
         return ExitCode::FAILURE;
     }
+    nt_syscalls::init_inherited_handles();
 
     // Install crash handler and TEB/PEB/TLS BEFORE loading PE modules so
     // static DLL dependencies (`tier0_s64.dll`, `vstdlib_s64.dll`, `libcef.dll`)
@@ -2054,6 +2112,21 @@ fn main() -> ExitCode {
             );
         }
     }
+    let usr1_sa = KernelSigAction {
+        handler: gb_sigusr1_handler,
+        flags: SA_SIGINFO | SA_RESTORER,
+        restorer: gb_sigreturn_restorer,
+        mask: 0,
+    };
+    unsafe {
+        syscall(
+            SYS_RT_SIGACTION,
+            10i32, // SIGUSR1
+            &usr1_sa as *const KernelSigAction,
+            0usize,
+            8usize,
+        );
+    }
 
     let peb = match setup_early_teb_peb() {
         Ok(p) => p,
@@ -2063,6 +2136,22 @@ fn main() -> ExitCode {
         }
     };
     load_apiset_and_nls(peb);
+
+    // Unblock SIGSYS/crash signals in case this child process was spawned via
+    // NtCreateUserProcess from inside a parent's gb_sigsys_handler (execve preserves
+    // the caller's blocked signal mask!).
+    {
+        let empty_mask: u64 = 0;
+        unsafe {
+            syscall(
+                SYS_RT_SIGPROCMASK,
+                2i64, // SIG_SETMASK
+                &empty_mask as *const u64,
+                0usize,
+                8usize,
+            );
+        }
+    }
 
     // Install SIGSYS + Syscall User Dispatch (starting in SUD_ALLOW) BEFORE
     // loading/initializing real Windows System32 DLLs so ntdll/kernelbase/kernel32

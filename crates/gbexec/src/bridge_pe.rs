@@ -20,7 +20,14 @@ use std::collections::HashMap;
 pub fn is_bridge_dll_name(lower_basename: &str) -> bool {
     matches!(
         lower_basename,
-        "user32.dll" | "gdi32.dll" | "ws2_32.dll" | "dxgi.dll" | "d3d11.dll" | "vulkan-1.dll"
+        "user32.dll"
+            | "gdi32.dll"
+            | "ws2_32.dll"
+            | "mswsock.dll"
+            | "iphlpapi.dll"
+            | "dxgi.dll"
+            | "d3d11.dll"
+            | "vulkan-1.dll"
     )
 }
 

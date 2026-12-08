@@ -358,6 +358,7 @@ enum NtObject {
     },
     Mutant {
         state: Arc<(Mutex<(u32, u32)>, Condvar)>,
+        shm_ptr: usize, // non-zero 64-byte /dev/shm layout: [owner_tid, count, creator_pid, owner_pid]
     },
     Semaphore {
         state: Arc<(Mutex<(i32, i32)>, Condvar)>,
@@ -365,7 +366,9 @@ enum NtObject {
     RegKey {
         path: String,
     },
-    Token,
+    Token {
+        impersonation: bool,
+    },
     Directory,
     SymLink(String),
     IoCompletion {
@@ -378,9 +381,11 @@ enum NtObject {
         target_h: Option<u64>,
         iocp: Option<IocpQueue>,
         apc_ctx: u64,
+        associated: bool,
     },
     KsecDD,
     NullDev,
+    NamedPipeRoot,
     NamedPipeServer {
         listener: Arc<UnixListener>,
         stream: Arc<Mutex<Option<File>>>,
@@ -442,14 +447,17 @@ impl NtObject {
                 manual_reset: *manual_reset,
                 shm_ptr: *shm_ptr,
             },
-            Self::Mutant { state } => Self::Mutant {
+            Self::Mutant { state, shm_ptr } => Self::Mutant {
                 state: Arc::clone(state),
+                shm_ptr: *shm_ptr,
             },
             Self::Semaphore { state } => Self::Semaphore {
                 state: Arc::clone(state),
             },
             Self::RegKey { path } => Self::RegKey { path: path.clone() },
-            Self::Token => Self::Token,
+            Self::Token { impersonation } => Self::Token {
+                impersonation: *impersonation,
+            },
             Self::Directory => Self::Directory,
             Self::SymLink(s) => Self::SymLink(s.clone()),
             Self::IoCompletion { queue } => Self::IoCompletion {
@@ -460,13 +468,16 @@ impl NtObject {
                 target_h,
                 iocp,
                 apc_ctx,
+                associated,
             } => Self::WaitCompletionPacket {
                 target_h: *target_h,
                 iocp: iocp.as_ref().map(Arc::clone),
                 apc_ctx: *apc_ctx,
+                associated: *associated,
             },
             Self::KsecDD => Self::KsecDD,
             Self::NullDev => Self::NullDev,
+            Self::NamedPipeRoot => Self::NamedPipeRoot,
             Self::NamedPipeServer {
                 listener,
                 stream,
@@ -516,6 +527,15 @@ struct NtState {
     thread_sync: HashMap<u32, ThreadSyncPair>,
     event_wait_packets: HashMap<u64, Vec<WaitAssoc>>,
     iocp_factories: HashMap<usize, Arc<WorkerFactoryState>>,
+    file_iocps: HashMap<u64, (IocpQueue, u64)>,
+    file_iocp_modes: HashMap<u64, u8>,
+    pending_async_reads: HashMap<u64, Vec<(Arc<core::sync::atomic::AtomicBool>, i32)>>,
+    section_paths: HashMap<u64, String>,
+    event_paths: HashMap<u64, (String, bool)>,
+    mutant_paths: HashMap<u64, String>,
+    evpool_base: usize,
+    remote_evpools: HashMap<u32, usize>,
+    exported_fds: Vec<i32>,
 }
 
 impl NtState {
@@ -576,6 +596,15 @@ impl NtState {
             thread_sync: HashMap::new(),
             event_wait_packets: HashMap::new(),
             iocp_factories: HashMap::new(),
+            file_iocps: HashMap::new(),
+            file_iocp_modes: HashMap::new(),
+            pending_async_reads: HashMap::new(),
+            section_paths: HashMap::new(),
+            event_paths: HashMap::new(),
+            mutant_paths: HashMap::new(),
+            evpool_base: 0,
+            remote_evpools: HashMap::new(),
+            exported_fds: Vec::new(),
         }
     }
 }
@@ -586,6 +615,258 @@ fn with_nt<R>(f: impl FnOnce(&mut NtState) -> R) -> R {
     let mut g = NT_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.get_or_insert_with(NtState::new);
     f(st)
+}
+
+static NEXT_REMOTE_HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const EVPOOL_SLOTS: usize = 262_144;
+const EVPOOL_SLOT_BYTES: usize = 64;
+const EVPOOL_MAGIC: u32 = 0x4556_4E54; // "EVNT"
+
+fn ensure_local_evpool(st: &mut NtState) -> usize {
+    if st.evpool_base != 0 {
+        return st.evpool_base;
+    }
+    let pid = unsafe { getpid() as u32 };
+    let path = format!("/dev/shm/gb_evpool_{pid}");
+    let Ok(f) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+    else {
+        return 0;
+    };
+    let total = (EVPOOL_SLOTS * EVPOOL_SLOT_BYTES) as i64;
+    let fd = f.as_raw_fd();
+    let _ = unsafe { syscall(SYS_FTRUNCATE, fd, total) };
+    let mem = unsafe {
+        mmap(
+            ptr::null_mut(),
+            total as usize,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if mem == MAP_FAILED {
+        return 0;
+    }
+    st.evpool_base = mem as usize;
+    st.evpool_base
+}
+
+fn open_remote_evpool(st: &mut NtState, src_pid: u32) -> Option<usize> {
+    if let Some(&base) = st.remote_evpools.get(&src_pid) {
+        return Some(base);
+    }
+    let path = format!("/dev/shm/gb_evpool_{src_pid}");
+    let f = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    let total = EVPOOL_SLOTS * EVPOOL_SLOT_BYTES;
+    let mem = unsafe {
+        mmap(
+            ptr::null_mut(),
+            total,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        )
+    };
+    if mem == MAP_FAILED {
+        return None;
+    }
+    let base = mem as usize;
+    st.remote_evpools.insert(src_pid, base);
+    Some(base)
+}
+
+fn publish_htab(h: u64, content: &str) {
+    let pid = unsafe { getpid() as u32 };
+    let idx_path = format!("/dev/shm/gb_htab_{pid}_{h:x}");
+    let _ = std::fs::write(&idx_path, content);
+}
+
+fn publish_section_htab(h: u64, shm_path: &str, size: usize, readonly: bool) {
+    let content = format!(
+        "sec_path {shm_path} {size:x} {}",
+        if readonly { 1 } else { 0 }
+    );
+    publish_htab(h, &content);
+}
+
+fn sanitize_shm_name(prefix: &str, name: &str) -> String {
+    let mut path = String::from(prefix);
+    for ch in name.chars().take(160) {
+        path.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            ch
+        } else {
+            '_'
+        });
+    }
+    path
+}
+
+fn import_handle_from_spec(spec: &str) -> Option<(NtObject, Option<String>)> {
+    let parts: Vec<&str> = spec.trim().split(' ').collect();
+    match parts.first().copied()? {
+        "sec_path" if parts.len() >= 4 => {
+            let path = parts[1].to_string();
+            let size = usize::from_str_radix(parts[2], 16).ok()?;
+            let readonly = parts[3] == "1";
+            let f = OpenOptions::new()
+                .read(true)
+                .write(!readonly)
+                .open(&path)
+                .ok()?;
+            let fd = f.into_raw_fd();
+            Some((
+                NtObject::Section {
+                    fd: Some(fd),
+                    size,
+                    readonly,
+                    fixed_base: 0,
+                },
+                Some(path),
+            ))
+        }
+        "file_fd" if parts.len() >= 3 => {
+            const SYS_PIDFD_OPEN: i64 = 434;
+            const SYS_PIDFD_GETFD: i64 = 438;
+            let src_pid: i64 = parts[1].parse().ok()?;
+            let src_fd: i64 = parts[2].parse().ok()?;
+            let pfd = unsafe { syscall(SYS_PIDFD_OPEN, src_pid, 0i64) as i32 };
+            let local_fd = if pfd >= 0 {
+                let got = unsafe { syscall(SYS_PIDFD_GETFD, pfd as i64, src_fd, 0i64) as i32 };
+                unsafe { syscall(SYS_CLOSE, pfd) };
+                got
+            } else {
+                -1
+            };
+            if local_fd >= 0 {
+                Some((
+                    NtObject::File {
+                        file: Some(unsafe { File::from_raw_fd(local_fd) }),
+                        path: PathBuf::from("/tmp/gb_dup_fd"),
+                        is_dir: false,
+                        dir_entries: Vec::new(),
+                        dir_cursor: 0,
+                        dir_scanned: false,
+                    },
+                    None,
+                ))
+            } else {
+                None
+            }
+        }
+        "ev_path" if parts.len() >= 3 => {
+            let path = parts[1];
+            let manual = parts[2] == "1";
+            let f = OpenOptions::new().read(true).write(true).open(path).ok()?;
+            let mem = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    64,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if mem == MAP_FAILED {
+                return None;
+            }
+            Some((
+                NtObject::Event {
+                    state: Arc::new((Mutex::new(false), Condvar::new())),
+                    manual_reset: manual,
+                    shm_ptr: mem as usize,
+                },
+                None,
+            ))
+        }
+        "ev_pool" if parts.len() >= 4 => {
+            let src_pid: u32 = parts[1].parse().ok()?;
+            let idx: usize = parts[2].parse().ok()?;
+            let manual = parts[3] == "1";
+            if idx >= EVPOOL_SLOTS {
+                return None;
+            }
+            let base = with_nt(|st| open_remote_evpool(st, src_pid))?;
+            Some((
+                NtObject::Event {
+                    state: Arc::new((Mutex::new(false), Condvar::new())),
+                    manual_reset: manual,
+                    shm_ptr: base + idx * EVPOOL_SLOT_BYTES,
+                },
+                None,
+            ))
+        }
+        "mtx_path" if parts.len() >= 2 => {
+            let path = parts[1];
+            let f = OpenOptions::new().read(true).write(true).open(path).ok()?;
+            let mem = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    64,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if mem == MAP_FAILED {
+                return None;
+            }
+            Some((
+                NtObject::Mutant {
+                    state: Arc::new((Mutex::new((0, 0)), Condvar::new())),
+                    shm_ptr: mem as usize,
+                },
+                None,
+            ))
+        }
+        "proc" if parts.len() >= 2 => {
+            let pid: u32 = parts[1].parse().ok()?;
+            Some((
+                NtObject::Process {
+                    child: Arc::new(Mutex::new(None)),
+                    pid,
+                },
+                None,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn ensure_remote_handle_imported(h: u64) {
+    if h < 0x4000_0000 {
+        return;
+    }
+    let already = with_nt(|st| st.handles.contains_key(&h));
+    if already {
+        return;
+    }
+    let pid = unsafe { getpid() as u32 };
+    let dup_path = format!("/dev/shm/gb_dup_{pid}_{h:x}");
+    let Ok(spec) = std::fs::read_to_string(&dup_path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&dup_path);
+    if let Some((obj, sec_path)) = import_handle_from_spec(&spec) {
+        if let (NtObject::Section { size, readonly, .. }, Some(sp)) = (&obj, &sec_path) {
+            publish_section_htab(h, sp, *size, *readonly);
+        }
+        with_nt(|st| {
+            st.handles.insert(h, obj);
+            if let Some(sp) = sec_path {
+                st.section_paths.insert(h, sp);
+            }
+        });
+    }
 }
 
 fn alloc_handle(obj: NtObject) -> u64 {
@@ -813,6 +1094,85 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         return STATUS_SUCCESS;
     }
 
+    // Windows Named Pipe File System (NPFS) root open: \Device\NamedPipe\, \??\PIPE\, \\.\pipe\
+    // Used by real Windows 11 KernelBase!CreatePipe before NtCreateNamedPipeFile.
+    let lower_name = raw_name.to_ascii_lowercase();
+    let trimmed_npfs = lower_name.trim_end_matches('\\');
+    if trimmed_npfs == "\\device\\namedpipe"
+        || trimmed_npfs == "\\??\\pipe"
+        || trimmed_npfs == "\\\\.\\pipe"
+    {
+        let h = alloc_handle(NtObject::NamedPipeRoot);
+        if !out_handle.is_null() {
+            unsafe { *out_handle = h };
+        }
+        write_iosb(iosb, STATUS_SUCCESS, 1);
+        return STATUS_SUCCESS;
+    }
+
+    // Anonymous / relative pipe client open via RootDirectory:
+    // KernelBase!CreatePipe calls NtOpenFile(&hWrite, ..., OA(root=hRead, name=""), ...)
+    // where hRead is the NamedPipeServer returned by NtCreateNamedPipeFile.
+    if root_h != 0 {
+        let root_pipe_info = with_nt(|st| match st.handles.get(&root_h) {
+            Some(NtObject::NamedPipeServer {
+                listener,
+                stream,
+                path,
+            }) => Some((
+                true,
+                Some((Arc::clone(listener), Arc::clone(stream))),
+                path.clone(),
+            )),
+            Some(NtObject::NamedPipeRoot) => Some((false, None, PathBuf::new())),
+            _ => None,
+        });
+        if let Some((is_srv, srv_pair, srv_path)) = root_pipe_info {
+            let connect_path = if is_srv && raw_name.is_empty() {
+                Some(srv_path)
+            } else if !is_srv && !raw_name.is_empty() {
+                named_pipe_socket_path(&format!(
+                    "\\Device\\NamedPipe\\{}",
+                    raw_name.trim_start_matches('\\')
+                ))
+            } else {
+                None
+            };
+            if let Some(sock_path) = connect_path {
+                if let Ok(client_stream) = UnixStream::connect(&sock_path) {
+                    // For anonymous CreatePipe (opening client end via server root handle),
+                    // immediately accept the server end so both ends are connected right away.
+                    if let Some((listener, stream_slot)) = srv_pair
+                        && let Ok(mut g) = stream_slot.lock()
+                        && g.is_none()
+                    {
+                        let _ = listener.set_nonblocking(true);
+                        if let Ok((s, _)) = listener.accept() {
+                            *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                        }
+                        let _ = listener.set_nonblocking(false);
+                    }
+                    let f = unsafe { File::from_raw_fd(client_stream.into_raw_fd()) };
+                    let h = alloc_handle(NtObject::File {
+                        file: Some(f),
+                        path: sock_path,
+                        is_dir: false,
+                        dir_entries: Vec::new(),
+                        dir_cursor: 0,
+                        dir_scanned: false,
+                    });
+                    if !out_handle.is_null() {
+                        unsafe { *out_handle = h };
+                    }
+                    write_iosb(iosb, STATUS_SUCCESS, 1);
+                    return STATUS_SUCCESS;
+                }
+                write_iosb(iosb, STATUS_OBJECT_NAME_NOT_FOUND, 0);
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+        }
+    }
+
     // Windows Named Pipe client open: \??\PIPE\<name> or \Device\NamedPipe\<name>
     if let Some(sock_path) = named_pipe_socket_path(&raw_name) {
         if let Ok(stream) = UnixStream::connect(&sock_path) {
@@ -963,6 +1323,9 @@ fn named_pipe_socket_path(raw_name: &str) -> Option<PathBuf> {
     } else {
         lower.strip_prefix("\\\\.\\pipe\\")?
     };
+    if rest.is_empty() {
+        return None;
+    }
     let mut path = String::from("/tmp/gb_ntpipe_");
     for ch in rest.chars().take(80) {
         path.push(
@@ -980,9 +1343,29 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
     let out_handle = args[0] as *mut u64;
     let oa = args[2] as *const ObjectAttributes;
     let iosb = args[3] as *mut IoStatusBlock;
-    let (_, raw_name) = read_obj_attr_path(oa);
-    let sock_path = named_pipe_socket_path(&raw_name)
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}", unsafe { getpid() })));
+    let (root_h, raw_name) = read_obj_attr_path(oa);
+    let sock_path = if raw_name.is_empty() {
+        let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
+    } else if let Some(p) = named_pipe_socket_path(&raw_name) {
+        p
+    } else {
+        let is_npfs_root = root_h != 0
+            && with_nt(|st| matches!(st.handles.get(&root_h), Some(NtObject::NamedPipeRoot)));
+        if is_npfs_root {
+            named_pipe_socket_path(&format!(
+                "\\Device\\NamedPipe\\{}",
+                raw_name.trim_start_matches('\\')
+            ))
+            .unwrap_or_else(|| {
+                let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+                PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
+            })
+        } else {
+            let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+            PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
+        }
+    };
     let _ = std::fs::remove_file(&sock_path);
     let Ok(listener) = UnixListener::bind(&sock_path) else {
         write_iosb(iosb, STATUS_ACCESS_DENIED, 0);
@@ -1000,8 +1383,55 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
+fn signal_nt_event_handle(ev_h: u64) {
+    if ev_h == 0 {
+        return;
+    }
+    let ev_opt = with_nt(|st| match st.handles.get(&ev_h) {
+        Some(NtObject::Event {
+            state,
+            manual_reset,
+            shm_ptr,
+        }) => Some((Arc::clone(state), *manual_reset, *shm_ptr)),
+        _ => None,
+    });
+    if let Some((state, manual, shm_ptr)) = ev_opt {
+        if shm_ptr != 0 {
+            shm_event_set(shm_ptr);
+        } else if let Ok(mut g) = state.0.lock() {
+            *g = true;
+            if manual {
+                state.1.notify_all();
+            } else {
+                state.1.notify_one();
+            }
+        }
+    }
+}
+
+fn fd_has_input_now(fd: i32) -> bool {
+    const SYS_POLL: i64 = 7;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut pfd = PollFd {
+        fd,
+        events: 0x0001, // POLLIN
+        revents: 0,
+    };
+    let rc = unsafe { syscall(SYS_POLL, &mut pfd as *mut PollFd as i64, 1i64, 0i64) };
+    rc > 0 && (pfd.revents & 0x0019) != 0 // POLLIN | POLLERR | POLLHUP
+}
+
 fn nt_read_file(args: &[u64; 11]) -> i32 {
+    const STATUS_PENDING: i32 = 0x0000_0103;
     let h = args[0];
+    ensure_remote_handle_imported(h);
+    let ev_h = args[1];
+    let apc_ctx = args[3];
     let iosb = args[4] as *mut IoStatusBlock;
     let buf = args[5] as *mut u8;
     let len = (args[6] as u32) as usize;
@@ -1015,68 +1445,223 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         write_iosb(iosb, STATUS_SUCCESS, n);
         return STATUS_SUCCESS;
     }
+    const STATUS_PIPE_BROKEN: i32 = 0xC000_014Bu32 as i32;
+    let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
+    let iocp_modes = with_nt(|st| st.file_iocp_modes.get(&h).copied().unwrap_or(0));
     let pipe_opt = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::NamedPipeServer {
             listener, stream, ..
         }) => Some((Arc::clone(listener), Arc::clone(stream))),
         _ => None,
     });
-    if let Some((listener, stream_slot)) = pipe_opt {
+    let is_pipe = pipe_opt.is_some()
+        || with_nt(|st| match st.handles.get(&h) {
+            Some(NtObject::File { file, path, .. }) => {
+                let p = path.to_string_lossy();
+                p.contains("gb_ntpipe_")
+                    || p.contains("gb_pipe_")
+                    || file.as_ref().is_some_and(|f| {
+                        f.metadata().ok().is_some_and(|m| {
+                            let ft = m.mode() & 0o170000;
+                            ft == 0o140000 || ft == 0o010000
+                        })
+                    })
+            }
+            _ => false,
+        });
+    let eof_status = if is_pipe {
+        STATUS_PIPE_BROKEN
+    } else {
+        STATUS_END_OF_FILE
+    };
+    let dup_fd = if let Some((listener, stream_slot)) = pipe_opt {
         let mut g = stream_slot.lock().unwrap();
-        if g.is_none()
-            && let Ok((s, _)) = listener.accept()
-        {
-            *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+        if g.is_none() {
+            let _ = listener.set_nonblocking(iocp_opt.is_some());
+            if let Ok((s, _)) = listener.accept() {
+                let _ = listener.set_nonblocking(false);
+                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+            } else {
+                let _ = listener.set_nonblocking(false);
+                if let Some((iocp, key)) = iocp_opt {
+                    drop(g);
+                    // Async accept + read on NamedPipeServer bound to IOCP
+                    write_iosb(iosb, STATUS_PENDING, 0);
+                    let cancel = Arc::new(core::sync::atomic::AtomicBool::new(false));
+                    let cancel_bg = Arc::clone(&cancel);
+                    with_nt(|st| {
+                        st.pending_async_reads
+                            .entry(h)
+                            .or_default()
+                            .push((cancel, -1));
+                    });
+                    let buf_addr = buf as usize;
+                    let iosb_addr = iosb as usize;
+                    let _ = std::thread::Builder::new()
+                        .name("gb-pipe-read".into())
+                        .spawn(move || {
+                            let fd_opt = {
+                                let mut g2 = stream_slot.lock().unwrap();
+                                if g2.is_none()
+                                    && let Ok((s, _)) = listener.accept()
+                                {
+                                    *g2 = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                                }
+                                g2.as_ref()
+                                    .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
+                            };
+                            if cancel_bg.load(Ordering::Acquire) {
+                                if let Some(fd) = fd_opt
+                                    && fd >= 0
+                                {
+                                    unsafe { syscall(SYS_CLOSE, fd) };
+                                }
+                                return;
+                            }
+                            let mut tmp = vec![0u8; len.min(65536)];
+                            let (st_v, n) = if let Some(fd) = fd_opt
+                                && fd >= 0
+                            {
+                                let mut f = unsafe { File::from_raw_fd(fd) };
+                                let r = if len <= tmp.len() {
+                                    f.read(&mut tmp[..len])
+                                } else {
+                                    let slice = unsafe {
+                                        core::slice::from_raw_parts_mut(buf_addr as *mut u8, len)
+                                    };
+                                    f.read(slice)
+                                };
+                                match r {
+                                    Ok(0) if len > 0 => (eof_status, 0),
+                                    Ok(n) => (STATUS_SUCCESS, n),
+                                    Err(_) => (eof_status, 0),
+                                }
+                            } else {
+                                (eof_status, 0)
+                            };
+                            if cancel_bg.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if n > 0 && len <= tmp.len() {
+                                unsafe {
+                                    ptr::copy_nonoverlapping(tmp.as_ptr(), buf_addr as *mut u8, n);
+                                }
+                            }
+                            write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
+                            signal_nt_event_handle(ev_h);
+                            if apc_ctx != 0 {
+                                post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+                            }
+                        });
+                    return STATUS_PENDING;
+                }
+                return STATUS_INVALID_HANDLE;
+            }
         }
-        if let Some(f) = g.as_mut() {
-            let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-            return match f.read(slice) {
-                Ok(0) if len > 0 => {
-                    write_iosb(iosb, STATUS_END_OF_FILE, 0);
-                    STATUS_END_OF_FILE
-                }
-                Ok(n) => {
-                    write_iosb(iosb, STATUS_SUCCESS, n);
-                    STATUS_SUCCESS
-                }
-                Err(_) => {
-                    write_iosb(iosb, STATUS_END_OF_FILE, 0);
-                    STATUS_END_OF_FILE
-                }
-            };
-        }
+        g.as_ref()
+            .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
+            .unwrap_or(-1)
+    } else {
+        with_nt(|st| match st.handles.get(&h) {
+            Some(NtObject::File { file: Some(f), .. }) => unsafe {
+                syscall(SYS_DUP, f.as_raw_fd()) as i32
+            },
+            _ => -1,
+        })
+    };
+    if dup_fd < 0 {
         return STATUS_INVALID_HANDLE;
     }
-    with_nt(|st| {
-        let Some(NtObject::File { file: Some(f), .. }) = st.handles.get_mut(&h) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        if !byte_off_ptr.is_null() {
-            let off = unsafe { *byte_off_ptr };
-            if off >= 0 {
-                let _ = f.seek(SeekFrom::Start(off as u64));
-            }
+
+    // If bound to an IOCP and no data is immediately readable, perform true NT async I/O
+    // returning STATUS_PENDING and posting completion to the IOCP when bytes arrive.
+    if let Some((iocp, key)) = iocp_opt {
+        if !fd_has_input_now(dup_fd) {
+            write_iosb(iosb, STATUS_PENDING, 0);
+            let cancel = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            with_nt(|st| {
+                st.pending_async_reads
+                    .entry(h)
+                    .or_default()
+                    .push((cancel, dup_fd));
+            });
+            let buf_addr = buf as usize;
+            let iosb_addr = iosb as usize;
+            let _ = std::thread::Builder::new()
+                .name("gb-iocp-read".into())
+                .spawn(move || {
+                    let mut f = unsafe { File::from_raw_fd(dup_fd) };
+                    let mut tmp = vec![0u8; len.min(65536)];
+                    let r = if len <= tmp.len() {
+                        f.read(&mut tmp[..len])
+                    } else {
+                        let slice =
+                            unsafe { core::slice::from_raw_parts_mut(buf_addr as *mut u8, len) };
+                        f.read(slice)
+                    };
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let (st_v, n) = match r {
+                        Ok(0) if len > 0 => (eof_status, 0),
+                        Ok(n) => (STATUS_SUCCESS, n),
+                        Err(_) => (eof_status, 0),
+                    };
+                    if n > 0 && len <= tmp.len() {
+                        unsafe {
+                            ptr::copy_nonoverlapping(tmp.as_ptr(), buf_addr as *mut u8, n);
+                        }
+                    }
+                    write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
+                    signal_nt_event_handle(ev_h);
+                    if apc_ctx != 0 {
+                        post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+                    }
+                });
+            return STATUS_PENDING;
         }
+        let mut f = unsafe { File::from_raw_fd(dup_fd) };
         let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-        match f.read(slice) {
-            Ok(0) if len > 0 => {
-                write_iosb(iosb, STATUS_END_OF_FILE, 0);
-                STATUS_END_OF_FILE
-            }
-            Ok(n) => {
-                write_iosb(iosb, STATUS_SUCCESS, n);
-                STATUS_SUCCESS
-            }
-            Err(_) => {
-                write_iosb(iosb, STATUS_END_OF_FILE, 0);
-                STATUS_END_OF_FILE
-            }
+        let (st_v, n) = match f.read(slice) {
+            Ok(0) if len > 0 => (eof_status, 0),
+            Ok(n) => (STATUS_SUCCESS, n),
+            Err(_) => (eof_status, 0),
+        };
+        write_iosb(iosb, st_v, n);
+        signal_nt_event_handle(ev_h);
+        // Windows NT contract: synchronous failure NEVER posts to IOCP; synchronous success
+        // posts unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (bit 0) was set on this handle.
+        if st_v >= 0 && apc_ctx != 0 && (iocp_modes & 1) == 0 {
+            post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
         }
-    })
+        return st_v;
+    }
+
+    // Synchronous read WITHOUT holding the global NT_STATE lock!
+    let mut f = unsafe { File::from_raw_fd(dup_fd) };
+    if !byte_off_ptr.is_null() {
+        let off = unsafe { *byte_off_ptr };
+        if off >= 0 {
+            let _ = f.seek(SeekFrom::Start(off as u64));
+        }
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    let (st_v, n) = match f.read(slice) {
+        Ok(0) if len > 0 => (eof_status, 0),
+        Ok(n) => (STATUS_SUCCESS, n),
+        Err(_) => (eof_status, 0),
+    };
+    write_iosb(iosb, st_v, n);
+    signal_nt_event_handle(ev_h);
+    st_v
 }
 
 fn nt_write_file(args: &[u64; 11]) -> i32 {
     let h = args[0];
+    ensure_remote_handle_imported(h);
+    let ev_h = args[1];
+    let apc_ctx = args[3];
     let iosb = args[4] as *mut IoStatusBlock;
     let buf = args[5] as *const u8;
     let len = (args[6] as u32) as usize;
@@ -1097,54 +1682,63 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         write_iosb(iosb, STATUS_SUCCESS, n);
         return STATUS_SUCCESS;
     }
+    let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
     let pipe_opt = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::NamedPipeServer {
             listener, stream, ..
         }) => Some((Arc::clone(listener), Arc::clone(stream))),
         _ => None,
     });
-    if let Some((listener, stream_slot)) = pipe_opt {
+    let dup_fd = if let Some((listener, stream_slot)) = pipe_opt {
         let mut g = stream_slot.lock().unwrap();
         if g.is_none()
             && let Ok((s, _)) = listener.accept()
         {
             *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
         }
-        if let Some(f) = g.as_mut() {
-            return match f.write(slice) {
-                Ok(n) => {
-                    write_iosb(iosb, STATUS_SUCCESS, n);
-                    STATUS_SUCCESS
-                }
-                Err(_) => STATUS_ACCESS_DENIED,
-            };
-        }
+        g.as_ref()
+            .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
+            .unwrap_or(-1)
+    } else {
+        with_nt(|st| match st.handles.get(&h) {
+            Some(NtObject::File { file: Some(f), .. }) => unsafe {
+                syscall(SYS_DUP, f.as_raw_fd()) as i32
+            },
+            _ => -1,
+        })
+    };
+    if dup_fd < 0 {
         return STATUS_INVALID_HANDLE;
     }
-    with_nt(|st| {
-        let Some(NtObject::File { file: Some(f), .. }) = st.handles.get_mut(&h) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        if !byte_off_ptr.is_null() {
-            let off = unsafe { *byte_off_ptr };
-            if off >= 0 {
-                let _ = f.seek(SeekFrom::Start(off as u64));
-            } else if off == -1 {
-                let _ = f.seek(SeekFrom::End(0));
-            }
+    let mut f = unsafe { File::from_raw_fd(dup_fd) };
+    if !byte_off_ptr.is_null() {
+        let off = unsafe { *byte_off_ptr };
+        if off >= 0 {
+            let _ = f.seek(SeekFrom::Start(off as u64));
+        } else if off == -1 {
+            let _ = f.seek(SeekFrom::End(0));
         }
-        match f.write(slice) {
-            Ok(n) => {
-                write_iosb(iosb, STATUS_SUCCESS, n);
-                STATUS_SUCCESS
-            }
-            Err(_) => STATUS_ACCESS_DENIED,
-        }
-    })
+    }
+    let (st_v, n) = match f.write(slice) {
+        Ok(n) => (STATUS_SUCCESS, n),
+        Err(_) => (STATUS_ACCESS_DENIED, 0),
+    };
+    let iocp_modes = with_nt(|st| st.file_iocp_modes.get(&h).copied().unwrap_or(0));
+    write_iosb(iosb, st_v, n);
+    signal_nt_event_handle(ev_h);
+    if st_v >= 0
+        && let Some((iocp, key)) = iocp_opt
+        && apc_ctx != 0
+        && (iocp_modes & 1) == 0
+    {
+        post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+    }
+    st_v
 }
 
 fn nt_query_information_file(args: &[u64; 11]) -> i32 {
     let h = args[0];
+    ensure_remote_handle_imported(h);
     let iosb = args[1] as *mut IoStatusBlock;
     let buf = args[2] as *mut u8;
     let len = (args[3] as u32) as usize;
@@ -1153,6 +1747,24 @@ fn nt_query_information_file(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_PARAMETER;
     }
     with_nt(|st| {
+        if matches!(st.handles.get(&h), Some(NtObject::NamedPipeServer { .. })) {
+            unsafe { ptr::write_bytes(buf, 0, len) };
+            let out_n = match class {
+                23 if len >= 8 => 8, // FilePipeInformation
+                24 if len >= 40 => {
+                    // FilePipeLocalInformation: NamedPipeState=3 (connected), quotas=65536
+                    unsafe {
+                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(12), 4);
+                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(20), 4);
+                        ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), buf.add(28), 4);
+                    }
+                    40
+                }
+                _ => len.min(24),
+            };
+            write_iosb(iosb, STATUS_SUCCESS, out_n);
+            return STATUS_SUCCESS;
+        }
         let Some(NtObject::File {
             file, path, is_dir, ..
         }) = st.handles.get_mut(&h)
@@ -1374,12 +1986,45 @@ fn nt_query_information_file(args: &[u64; 11]) -> i32 {
 
 fn nt_set_information_file(args: &[u64; 11]) -> i32 {
     let h = args[0];
+    ensure_remote_handle_imported(h);
     let iosb = args[1] as *mut IoStatusBlock;
     let buf = args[2] as *const u8;
     let len = (args[3] as u32) as usize;
     let class = args[4] as u32;
     if buf.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if class == 41 && len >= 1 {
+        // FileIoCompletionNotificationInformation (41):
+        // bit 0 = FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+        let flags = unsafe { *buf };
+        with_nt(|st| {
+            st.file_iocp_modes.insert(h, flags);
+        });
+        write_iosb(iosb, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
+    }
+    if (class == 30 || class == 61) && len >= 16 {
+        // FileCompletionInformation (30) / FileReplaceCompletionInformation (61):
+        // +0x00 HANDLE Port, +0x08 PVOID Key
+        let mut port_b = [0u8; 8];
+        let mut key_b = [0u8; 8];
+        unsafe {
+            ptr::copy_nonoverlapping(buf, port_b.as_mut_ptr(), 8);
+            ptr::copy_nonoverlapping(buf.add(8), key_b.as_mut_ptr(), 8);
+        }
+        let port_h = u64::from_le_bytes(port_b);
+        let key = u64::from_le_bytes(key_b);
+        with_nt(|st| {
+            if port_h == 0 {
+                st.file_iocps.remove(&h);
+            } else if let Some(NtObject::IoCompletion { queue }) = st.handles.get(&port_h) {
+                let q = Arc::clone(queue);
+                st.file_iocps.insert(h, (q, key));
+            }
+        });
+        write_iosb(iosb, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
     }
     if class == 10 || class == 65 {
         // FileRenameInformation / FileRenameInformationEx:
@@ -1703,8 +2348,11 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_PARAMETER;
     }
 
+    const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
+    let mut shm_path_opt: Option<String> = None;
     let mut fd_opt = None;
     let mut final_sz = req_sz.max(4096);
+    let mut already_existed = false;
     if file_h >= NT_HANDLE_BASE {
         let info = with_nt(|st| {
             if let Some(NtObject::File { file: Some(f), .. }) = st.handles.get(&file_h) {
@@ -1732,6 +2380,7 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
                 '_'
             });
         }
+        already_existed = Path::new(&shm).exists();
         if let Ok(f) = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1739,9 +2388,34 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             .truncate(false)
             .open(&shm)
         {
+            let cur_len = f.metadata().ok().map(|m| m.len() as usize).unwrap_or(0);
+            let fd = f.into_raw_fd();
+            if !already_existed || cur_len < final_sz {
+                let _ = unsafe { syscall(SYS_FTRUNCATE, fd, final_sz) };
+            } else {
+                final_sz = cur_len;
+            }
+            fd_opt = Some(fd);
+            shm_path_opt = Some(shm);
+        }
+    } else {
+        // Anonymous pagefile-backed section: back with a /dev/shm file so it can be shared,
+        // inherited across NtCreateUserProcess, AND cross-process NtDuplicateObject'd in
+        // both directions (parent<->child) even under yama.ptrace_scope=1.
+        let pid = unsafe { getpid() as u32 };
+        let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let shm = format!("/dev/shm/gb_ntsec_anon_{pid}_{seq}");
+        if let Ok(f) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&shm)
+        {
             let fd = f.into_raw_fd();
             let _ = unsafe { syscall(SYS_FTRUNCATE, fd, final_sz) };
             fd_opt = Some(fd);
+            shm_path_opt = Some(shm);
         }
     }
 
@@ -1751,6 +2425,12 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
         readonly,
         fixed_base: 0,
     });
+    if let Some(ref sp) = shm_path_opt {
+        publish_section_htab(h, sp, final_sz, readonly);
+        with_nt(|st| {
+            st.section_paths.insert(h, sp.clone());
+        });
+    }
     if let Some(n) = name_opt {
         with_nt(|st| {
             st.named_sections.insert(n.to_ascii_lowercase(), h);
@@ -1759,11 +2439,16 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
     if !out_h.is_null() {
         unsafe { *out_h = h };
     }
-    STATUS_SUCCESS
+    if already_existed {
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    }
 }
 
 fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     let sec_h = args[0];
+    ensure_remote_handle_imported(sec_h);
     let base_ptr = args[2] as *mut u64;
     let off_ptr = args[5] as *const u64;
     let view_sz_ptr = args[6] as *mut usize;
@@ -1942,7 +2627,11 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         0
     };
     let mapped = if let Some(fd) = fd_opt {
-        let flags = (if want_w { MAP_SHARED } else { MAP_PRIVATE }) | fixed_flag;
+        let flags = (if (prot_win & 0xFF) == 0x08 {
+            MAP_PRIVATE
+        } else {
+            MAP_SHARED
+        }) | fixed_flag;
         unsafe {
             mmap(
                 req_base as *mut c_void,
@@ -2108,6 +2797,11 @@ fn nt_query_virtual_memory(args: &[u64; 11]) -> i32 {
             let Ok(end) = u64::from_str_radix(e_hex, 16) else {
                 continue;
             };
+            if start > base {
+                region_size = start - base;
+                alloc_base = 0;
+                break;
+            }
             if base >= start && base < end {
                 region_base = base;
                 if img_match.is_none() {
@@ -2541,9 +3235,17 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
                 ptr::write_bytes(out, 0, 64);
                 ptr::copy_nonoverlapping(156_250u32.to_le_bytes().as_ptr(), out.add(0x04), 4); // TimerResolution
                 ptr::copy_nonoverlapping(4096u32.to_le_bytes().as_ptr(), out.add(0x08), 4); // PageSize
-                ptr::copy_nonoverlapping((1024u32 * 1024).to_le_bytes().as_ptr(), out.add(0x0C), 4); // NumberOfPhysicalPages (4GB)
+                ptr::copy_nonoverlapping(
+                    (4 * 1024u32 * 1024).to_le_bytes().as_ptr(),
+                    out.add(0x0C),
+                    4,
+                ); // NumberOfPhysicalPages (16GB)
                 ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(0x10), 4); // LowestPhysicalPageNumber
-                ptr::copy_nonoverlapping((1024u32 * 1024).to_le_bytes().as_ptr(), out.add(0x14), 4); // HighestPhysicalPageNumber
+                ptr::copy_nonoverlapping(
+                    (4 * 1024u32 * 1024).to_le_bytes().as_ptr(),
+                    out.add(0x14),
+                    4,
+                ); // HighestPhysicalPageNumber
                 ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), out.add(0x18), 4); // AllocationGranularity
                 ptr::copy_nonoverlapping(0x10000u64.to_le_bytes().as_ptr(), out.add(0x20), 8); // MinimumUserModeAddress
                 ptr::copy_nonoverlapping(
@@ -2571,6 +3273,35 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
+        2 => {
+            // SystemPerformanceInformation (344 bytes on x64): feeds GlobalMemoryStatusEx
+            const SZ: usize = 344;
+            if !ret_len.is_null() {
+                unsafe { *ret_len = SZ as u32 };
+            }
+            if out.is_null() || len < 64 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let n = len.min(SZ);
+            unsafe {
+                ptr::write_bytes(out, 0, n);
+                // +0x30 AvailablePages (8GB = 2M pages), +0x34 CommittedPages (2GB),
+                // +0x38 CommitLimit (16GB = 4M pages), +0x3C PeakCommitment (2GB)
+                ptr::copy_nonoverlapping(
+                    (2 * 1024u32 * 1024).to_le_bytes().as_ptr(),
+                    out.add(0x30),
+                    4,
+                );
+                ptr::copy_nonoverlapping((512u32 * 1024).to_le_bytes().as_ptr(), out.add(0x34), 4);
+                ptr::copy_nonoverlapping(
+                    (4 * 1024u32 * 1024).to_le_bytes().as_ptr(),
+                    out.add(0x38),
+                    4,
+                );
+                ptr::copy_nonoverlapping((512u32 * 1024).to_le_bytes().as_ptr(), out.add(0x3C), 4);
+            }
+            STATUS_SUCCESS
+        }
         3 => {
             // SystemTimeOfDayInformation (48 bytes)
             if !ret_len.is_null() {
@@ -2591,6 +3322,121 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
+        5 => {
+            // SystemProcessInformation: real running process tree from /proc
+            // Feeds real Windows 11 kernel32!CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS).
+            const STRUCT_SZ: usize = 256; // sizeof(SYSTEM_PROCESS_INFORMATION) on x64
+            let mut procs: Vec<(u64, u64, Vec<u16>)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir("/proc") {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name();
+                    let Some(ps) = fname.to_str() else { continue };
+                    let Ok(pid) = ps.parse::<u64>() else { continue };
+                    let ppid = std::fs::read_to_string(ent.path().join("status"))
+                        .ok()
+                        .and_then(|s| {
+                            s.lines().find_map(|l| {
+                                l.strip_prefix("PPid:")
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                            })
+                        })
+                        .unwrap_or(0);
+                    let img_name = std::fs::read(ent.path().join("cmdline"))
+                        .ok()
+                        .and_then(|bytes| {
+                            bytes.split(|&b| b == 0).find_map(|arg| {
+                                let s = core::str::from_utf8(arg).ok()?;
+                                if s.to_ascii_lowercase().ends_with(".exe") {
+                                    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+                                    Some(base.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .or_else(|| {
+                            std::fs::read_to_string(ent.path().join("comm"))
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                        })
+                        .unwrap_or_else(|| "process".into());
+                    let u16s: Vec<u16> =
+                        img_name.encode_utf16().chain(core::iter::once(0)).collect();
+                    procs.push((pid, ppid, u16s));
+                }
+            }
+            let mut total = 0usize;
+            for (_, _, u16s) in &procs {
+                total += (STRUCT_SZ + u16s.len() * 2 + 7) & !7;
+            }
+            let total = total.max(STRUCT_SZ);
+            if !ret_len.is_null() {
+                unsafe { *ret_len = total as u32 };
+            }
+            if out.is_null() || len < total {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe { ptr::write_bytes(out, 0, total) };
+            let mut off = 0usize;
+            for (idx, (pid, ppid, u16s)) in procs.iter().enumerate() {
+                let entry_sz = (STRUCT_SZ + u16s.len() * 2 + 7) & !7;
+                let is_last = idx + 1 == procs.len();
+                let next_off = if is_last { 0u32 } else { entry_sz as u32 };
+                let str_bytes = ((u16s.len() - 1) * 2) as u16;
+                let max_bytes = (u16s.len() * 2) as u16;
+                unsafe {
+                    let p = out.add(off);
+                    let str_ptr = p.add(STRUCT_SZ) as u64;
+                    ptr::copy_nonoverlapping(next_off.to_le_bytes().as_ptr(), p, 4);
+                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(0x04), 4); // NumberOfThreads
+                    ptr::copy_nonoverlapping(str_bytes.to_le_bytes().as_ptr(), p.add(0x38), 2);
+                    ptr::copy_nonoverlapping(max_bytes.to_le_bytes().as_ptr(), p.add(0x3A), 2);
+                    ptr::copy_nonoverlapping(str_ptr.to_le_bytes().as_ptr(), p.add(0x40), 8);
+                    ptr::copy_nonoverlapping(8i32.to_le_bytes().as_ptr(), p.add(0x48), 4); // BasePriority
+                    ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), p.add(0x50), 8); // UniqueProcessId
+                    ptr::copy_nonoverlapping(ppid.to_le_bytes().as_ptr(), p.add(0x58), 8); // InheritedFromUniqueProcessId
+                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(0x60), 4); // HandleCount
+                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(0x64), 4); // SessionId
+                    for (i, &u) in u16s.iter().enumerate() {
+                        ptr::copy_nonoverlapping(
+                            u.to_le_bytes().as_ptr(),
+                            p.add(STRUCT_SZ + i * 2),
+                            2,
+                        );
+                    }
+                }
+                off += entry_sz;
+            }
+            STATUS_SUCCESS
+        }
+        0xB6 => {
+            // SystemMemoryUsageInformation (56 bytes on Win11 x64): feeds KernelBase!GlobalMemoryStatusEx
+            // +0x00 TotalPhysicalBytes, +0x08 AvailableBytes, +0x10 ResidentAvailableBytes,
+            // +0x18 CommittedBytes, +0x20 SharedCommittedBytes, +0x28 CommitLimitBytes, +0x30 PeakCommitmentBytes
+            const SZ: usize = 56;
+            if !ret_len.is_null() {
+                unsafe { *ret_len = SZ as u32 };
+            }
+            if out.is_null() || len < SZ {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let total_phys: u64 = 16 * 1024 * 1024 * 1024;
+            let avail_phys: u64 = 8 * 1024 * 1024 * 1024;
+            let committed: u64 = 2 * 1024 * 1024 * 1024;
+            let shared: u64 = 512 * 1024 * 1024;
+            let commit_limit: u64 = 24 * 1024 * 1024 * 1024;
+            unsafe {
+                ptr::write_bytes(out, 0, SZ);
+                ptr::copy_nonoverlapping(total_phys.to_le_bytes().as_ptr(), out, 8);
+                ptr::copy_nonoverlapping(avail_phys.to_le_bytes().as_ptr(), out.add(0x08), 8);
+                ptr::copy_nonoverlapping(avail_phys.to_le_bytes().as_ptr(), out.add(0x10), 8);
+                ptr::copy_nonoverlapping(committed.to_le_bytes().as_ptr(), out.add(0x18), 8);
+                ptr::copy_nonoverlapping(shared.to_le_bytes().as_ptr(), out.add(0x20), 8);
+                ptr::copy_nonoverlapping(commit_limit.to_le_bytes().as_ptr(), out.add(0x28), 8);
+                ptr::copy_nonoverlapping(committed.to_le_bytes().as_ptr(), out.add(0x30), 8);
+            }
+            STATUS_SUCCESS
+        }
         _ => {
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len.min(64)) };
@@ -2605,6 +3451,7 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
 
 fn nt_query_information_process(args: &[u64; 11]) -> i32 {
     let proc_h = args[0];
+    ensure_remote_handle_imported(proc_h);
     let class = args[1] as u32;
     let out = args[2] as *mut u8;
     let len = args[3] as usize;
@@ -2623,7 +3470,7 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 Some(NtObject::Process { child, pid }) => Some((Arc::clone(child), *pid)),
                 _ => None,
             });
-            let (exit_st, pid) = if let Some((ch, pid)) = child_info {
+            let (exit_st, pid, ppid) = if let Some((ch, pid)) = child_info {
                 let st = if let Ok(mut g) = ch.lock()
                     && let Some(c) = g.as_mut()
                 {
@@ -2636,9 +3483,28 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 } else {
                     0u32
                 };
-                (st, pid as u64)
+                let pp = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find_map(|l| {
+                            l.strip_prefix("PPid:")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                        })
+                    })
+                    .unwrap_or(0);
+                (st, pid as u64, pp)
             } else {
-                (259u32, unsafe { getpid() } as u64)
+                let my_pid = unsafe { getpid() } as u64;
+                let pp = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find_map(|l| {
+                            l.strip_prefix("PPid:")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                        })
+                    })
+                    .unwrap_or(0);
+                (259u32, my_pid, pp)
             };
             unsafe {
                 ptr::write_bytes(out, 0, 48);
@@ -2646,6 +3512,7 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 ptr::copy_nonoverlapping(peb.to_le_bytes().as_ptr(), out.add(8), 8);
                 ptr::copy_nonoverlapping(0xFu64.to_le_bytes().as_ptr(), out.add(16), 8);
                 ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), out.add(32), 8);
+                ptr::copy_nonoverlapping(ppid.to_le_bytes().as_ptr(), out.add(40), 8);
             }
             STATUS_SUCCESS
         }
@@ -2658,6 +3525,17 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             unsafe { ptr::write_bytes(out, 0, 8) };
+            STATUS_SUCCESS
+        }
+        24 => {
+            // ProcessSessionInformation (4 bytes: SessionId = 1, matching PEB->SessionId)
+            if !ret_len.is_null() {
+                unsafe { *ret_len = 4 };
+            }
+            if out.is_null() || len < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4) };
             STATUS_SUCCESS
         }
         36 => {
@@ -2673,10 +3551,43 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
         }
         27 | 43 => {
             // ProcessImageFileName / ProcessImageFileNameWin32 (UNICODE_STRING + buffer)
-            let p = MAIN_EXE_PATH
-                .lock()
-                .map(|s| format!("Z:{}", s.replace('/', "\\")))
-                .unwrap_or_else(|_| "Z:\\app.exe".into());
+            let target_pid = if proc_h == u64::MAX || proc_h == 0 {
+                None
+            } else {
+                with_nt(|st| match st.handles.get(&proc_h) {
+                    Some(NtObject::Process { pid, .. }) => Some(*pid),
+                    _ => None,
+                })
+            };
+            let linux_exe = if let Some(pid) = target_pid {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .ok()
+                    .and_then(|bytes| {
+                        bytes.split(|&b| b == 0).find_map(|arg| {
+                            let s = core::str::from_utf8(arg).ok()?;
+                            let low = s.to_ascii_lowercase();
+                            if low.ends_with(".exe") {
+                                Some(s.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| "/app.exe".into())
+            } else {
+                MAIN_EXE_PATH
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|_| "/app.exe".into())
+            };
+            let p = if class == 27 {
+                format!(
+                    "\\Device\\HarddiskVolume1\\{}",
+                    linux_exe.trim_start_matches('/').replace('/', "\\")
+                )
+            } else {
+                format!("Z:{}", linux_exe.replace('/', "\\"))
+            };
             let units: Vec<u16> = p.encode_utf16().chain(core::iter::once(0)).collect();
             let need = 16 + units.len() * 2;
             if !ret_len.is_null() {
@@ -2710,7 +3621,12 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
     }
 }
 
-fn open_shm_named_event(name: &str, create: bool, initial: bool) -> Option<usize> {
+fn open_shm_named_event(
+    name: &str,
+    create: bool,
+    manual: bool,
+    initial: bool,
+) -> Option<(usize, bool, bool)> {
     let mut path = String::from("/dev/shm/gb_ntev_");
     for ch in name.chars().take(160) {
         path.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -2718,6 +3634,19 @@ fn open_shm_named_event(name: &str, create: bool, initial: bool) -> Option<usize
         } else {
             '_'
         });
+    }
+    let mut existed = Path::new(&path).exists();
+    if create && existed {
+        // Check if existing file belongs to a dead process; if so, recreate cleanly.
+        if let Ok(bytes) = std::fs::read(&path)
+            && bytes.len() >= 12
+        {
+            let owner = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+            if owner != 0 && !Path::new(&format!("/proc/{owner}")).exists() {
+                let _ = std::fs::remove_file(&path);
+                existed = false;
+            }
+        }
     }
     let f = if create {
         OpenOptions::new()
@@ -2731,7 +3660,7 @@ fn open_shm_named_event(name: &str, create: bool, initial: bool) -> Option<usize
         OpenOptions::new().read(true).write(true).open(&path).ok()?
     };
     let fd = f.as_raw_fd();
-    if create {
+    if create && !existed {
         let _ = unsafe { syscall(SYS_FTRUNCATE, fd, 64) };
     }
     let mem = unsafe {
@@ -2747,10 +3676,25 @@ fn open_shm_named_event(name: &str, create: bool, initial: bool) -> Option<usize
     if mem == MAP_FAILED {
         return None;
     }
-    if create && initial {
-        unsafe { (*(mem as *const AtomicU32)).store(1, Ordering::Release) };
+    let manual_atom = unsafe { &*((mem as *const u8).add(4) as *const AtomicU32) };
+    let owner_atom = unsafe { &*((mem as *const u8).add(8) as *const AtomicU32) };
+    if create && !existed {
+        manual_atom.store(u32::from(manual), Ordering::Release);
+        owner_atom.store(unsafe { getpid() as u32 }, Ordering::Release);
+        if initial {
+            unsafe { (*(mem as *const AtomicU32)).store(1, Ordering::Release) };
+        }
+        Some((mem as usize, manual, false))
+    } else {
+        let owner_pid = owner_atom.load(Ordering::Acquire);
+        if !create && owner_pid != 0 && !Path::new(&format!("/proc/{owner_pid}")).exists() {
+            unsafe { munmap(mem, 64) };
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let is_manual = manual_atom.load(Ordering::Acquire) != 0;
+        Some((mem as usize, is_manual, existed))
     }
-    Some(mem as usize)
 }
 
 fn shm_event_set(shm_ptr: usize) {
@@ -2780,6 +3724,223 @@ fn shm_event_reset(shm_ptr: usize) {
 
 fn shm_event_is_set(shm_ptr: usize) -> bool {
     shm_ptr != 0 && unsafe { (*(shm_ptr as *const AtomicU32)).load(Ordering::Acquire) != 0 }
+}
+
+fn shm_event_try_consume(shm_ptr: usize, manual: bool) -> bool {
+    if shm_ptr == 0 {
+        return false;
+    }
+    let atom = unsafe { &*(shm_ptr as *const AtomicU32) };
+    if manual {
+        atom.load(Ordering::Acquire) != 0
+    } else {
+        atom.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+fn open_shm_named_mutant(name: &str, create: bool, initial: bool) -> Option<(usize, bool)> {
+    let mut path = String::from("/dev/shm/gb_ntmtx_");
+    for ch in name.chars().take(160) {
+        path.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            ch
+        } else {
+            '_'
+        });
+    }
+    let mut existed = Path::new(&path).exists();
+    if create
+        && existed
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        if bytes.len() < 64 {
+            let _ = std::fs::remove_file(&path);
+            existed = false;
+        } else {
+            let creator = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+            if creator != 0 && !Path::new(&format!("/proc/{creator}")).exists() {
+                let _ = std::fs::remove_file(&path);
+                existed = false;
+            }
+        }
+    }
+    let f = if create {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?
+    } else {
+        OpenOptions::new().read(true).write(true).open(&path).ok()?
+    };
+    let fd = f.as_raw_fd();
+    if create && !existed {
+        let _ = unsafe { syscall(SYS_FTRUNCATE, fd, 64) };
+    }
+    let mem = unsafe {
+        mmap(
+            ptr::null_mut(),
+            64,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if mem == MAP_FAILED {
+        return None;
+    }
+    let owner_tid = unsafe { &*(mem as *const AtomicU32) };
+    let count = unsafe { &*((mem as *const u8).add(4) as *const AtomicU32) };
+    let creator_pid = unsafe { &*((mem as *const u8).add(8) as *const AtomicU32) };
+    let owner_pid = unsafe { &*((mem as *const u8).add(12) as *const AtomicU32) };
+    if create && !existed {
+        let pid = unsafe { getpid() as u32 };
+        creator_pid.store(pid, Ordering::Release);
+        if initial {
+            let tid = unsafe { syscall(SYS_GETTID) as u32 };
+            count.store(1, Ordering::Release);
+            owner_pid.store(pid, Ordering::Release);
+            owner_tid.store(tid, Ordering::Release);
+        }
+        Some((mem as usize, false))
+    } else {
+        let cpid = creator_pid.load(Ordering::Acquire);
+        if !create && cpid != 0 && !Path::new(&format!("/proc/{cpid}")).exists() {
+            unsafe { munmap(mem, 64) };
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some((mem as usize, existed))
+    }
+}
+
+fn shm_mutant_try_acquire(shm_ptr: usize, cur_tid: u32, consume: bool) -> bool {
+    if shm_ptr == 0 {
+        return true;
+    }
+    let owner_tid = unsafe { &*(shm_ptr as *const AtomicU32) };
+    let count = unsafe { &*((shm_ptr as *const u8).add(4) as *const AtomicU32) };
+    let owner_pid = unsafe { &*((shm_ptr as *const u8).add(12) as *const AtomicU32) };
+    loop {
+        let cur = owner_tid.load(Ordering::Acquire);
+        if cur == cur_tid {
+            if consume {
+                count.fetch_add(1, Ordering::AcqRel);
+            }
+            return true;
+        }
+        if cur == 0 {
+            if !consume {
+                return true;
+            }
+            if owner_tid
+                .compare_exchange(0, cur_tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let pid = unsafe { getpid() as u32 };
+                owner_pid.store(pid, Ordering::Release);
+                count.store(1, Ordering::Release);
+                return true;
+            }
+            continue;
+        }
+        // Abandoned-mutex recovery if owning process died
+        let opid = owner_pid.load(Ordering::Acquire);
+        if opid != 0
+            && !Path::new(&format!("/proc/{opid}")).exists()
+            && owner_tid
+                .compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            count.store(0, Ordering::Release);
+            owner_pid.store(0, Ordering::Release);
+            continue;
+        }
+        return false;
+    }
+}
+
+fn shm_mutant_wait(shm_ptr: usize, cur_tid: u32, deadline: Option<Instant>) -> i32 {
+    const SYS_FUTEX: i64 = 202;
+    const FUTEX_WAIT: i64 = 0;
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    let owner_tid = unsafe { &*(shm_ptr as *const AtomicU32) };
+    loop {
+        if shm_mutant_try_acquire(shm_ptr, cur_tid, true) {
+            return STATUS_WAIT_0;
+        }
+        let observed = owner_tid.load(Ordering::Acquire);
+        if observed == 0 || observed == cur_tid {
+            continue;
+        }
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return STATUS_TIMEOUT;
+            }
+            let step = rem.min(Duration::from_millis(20));
+            let ts = Timespec {
+                tv_sec: step.as_secs() as i64,
+                tv_nsec: step.subsec_nanos() as i64,
+            };
+            unsafe {
+                syscall(
+                    SYS_FUTEX,
+                    shm_ptr as i64,
+                    FUTEX_WAIT,
+                    observed as i64,
+                    &ts as *const Timespec as i64,
+                    0,
+                    0,
+                );
+            }
+        } else {
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
+            unsafe {
+                syscall(
+                    SYS_FUTEX,
+                    shm_ptr as i64,
+                    FUTEX_WAIT,
+                    observed as i64,
+                    &ts as *const Timespec as i64,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+fn shm_mutant_release(shm_ptr: usize, cur_tid: u32) {
+    const SYS_FUTEX: i64 = 202;
+    const FUTEX_WAKE: i64 = 1;
+    if shm_ptr == 0 {
+        return;
+    }
+    let owner_tid = unsafe { &*(shm_ptr as *const AtomicU32) };
+    let count = unsafe { &*((shm_ptr as *const u8).add(4) as *const AtomicU32) };
+    let owner_pid = unsafe { &*((shm_ptr as *const u8).add(12) as *const AtomicU32) };
+    if owner_tid.load(Ordering::Acquire) == cur_tid {
+        let prev = count.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            count.store(0, Ordering::Release);
+            owner_pid.store(0, Ordering::Release);
+            owner_tid.store(0, Ordering::Release);
+            unsafe {
+                syscall(SYS_FUTEX, shm_ptr as i64, FUTEX_WAKE, 1, 0, 0, 0);
+            }
+        }
+    }
 }
 
 fn shm_event_wait(shm_ptr: usize, manual: bool, deadline: Option<Instant>) -> i32 {
@@ -2834,6 +3995,7 @@ fn shm_event_wait(shm_ptr: usize, manual: bool, deadline: Option<Instant>) -> i3
 
 fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
     let h = args[0];
+    ensure_remote_handle_imported(h);
     let timeout = read_timeout_ms(args[2]);
     let deadline = timeout.map(|d| Instant::now() + d);
 
@@ -2876,9 +4038,15 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
             *manual_reset,
             *shm_ptr,
         )),
-        Some(NtObject::Mutant { state, .. }) => {
-            Some((1u8, None, Some(Arc::clone(state)), None, None, false, 0))
-        }
+        Some(NtObject::Mutant { state, shm_ptr }) => Some((
+            1u8,
+            None,
+            Some(Arc::clone(state)),
+            None,
+            None,
+            false,
+            *shm_ptr,
+        )),
         Some(NtObject::Semaphore { state, .. }) => {
             Some((2u8, None, None, Some(Arc::clone(state)), None, false, 0))
         }
@@ -2916,6 +4084,9 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
         }
         1 => {
             let tid = unsafe { syscall(SYS_GETTID) as u32 };
+            if shm_ptr != 0 {
+                return shm_mutant_wait(shm_ptr, tid, deadline);
+            }
             let (lock, cvar) = &*mut_s.unwrap();
             let mut s = lock.lock().unwrap();
             while s.1 > 0 && s.0 != tid {
@@ -2983,7 +4154,9 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
     }
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
-        handles.push(unsafe { *handles_ptr.add(i) });
+        let h = unsafe { *handles_ptr.add(i) };
+        ensure_remote_handle_imported(h);
+        handles.push(h);
     }
     let deadline = timeout.map(|d| Instant::now() + d);
     let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
@@ -3001,13 +4174,10 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                     shm_ptr,
                 }) => {
                     if *shm_ptr != 0 {
-                        if shm_event_is_set(*shm_ptr) {
-                            if !wait_all && !*manual_reset {
-                                shm_event_reset(*shm_ptr);
-                            }
-                            true
+                        if wait_all {
+                            shm_event_is_set(*shm_ptr)
                         } else {
-                            false
+                            shm_event_try_consume(*shm_ptr, *manual_reset)
                         }
                     } else {
                         if first_ev.is_none() {
@@ -3027,8 +4197,10 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                         }
                     }
                 }
-                Some(NtObject::Mutant { state }) => {
-                    if let Ok(mut g) = state.0.lock() {
+                Some(NtObject::Mutant { state, shm_ptr }) => {
+                    if *shm_ptr != 0 {
+                        shm_mutant_try_acquire(*shm_ptr, cur_tid, !wait_all)
+                    } else if let Ok(mut g) = state.0.lock() {
                         if g.1 == 0 || g.0 == cur_tid {
                             if !wait_all {
                                 g.0 = cur_tid;
@@ -3057,13 +4229,13 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                     }
                 }
                 Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
-                Some(NtObject::Process { child, .. }) => {
+                Some(NtObject::Process { child, pid }) => {
                     if let Ok(mut g) = child.lock()
                         && let Some(c) = g.as_mut()
                     {
                         matches!(c.try_wait(), Ok(Some(_)))
                     } else {
-                        true
+                        !Path::new(&format!("/proc/{pid}")).exists()
                     }
                 }
                 _ => true,
@@ -3095,8 +4267,10 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                             *g = false;
                         }
                     }
-                    Some(NtObject::Mutant { state }) => {
-                        if let Ok(mut g) = state.0.lock() {
+                    Some(NtObject::Mutant { state, shm_ptr }) => {
+                        if *shm_ptr != 0 {
+                            let _ = shm_mutant_try_acquire(*shm_ptr, cur_tid, true);
+                        } else if let Ok(mut g) = state.0.lock() {
                             g.0 = cur_tid;
                             g.1 += 1;
                         }
@@ -3142,6 +4316,7 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
 }
 
 fn nt_wait_alert_by_tid(args: &[u64; 11]) -> i32 {
+    const STATUS_ALERTED: i32 = 0x0000_0101;
     let tid = unsafe { syscall(SYS_GETTID) as u32 };
     let timeout = read_timeout_ms(args[1]);
     let entry = with_nt(|st| {
@@ -3154,7 +4329,7 @@ fn nt_wait_alert_by_tid(args: &[u64; 11]) -> i32 {
     let mut alerted = lock.lock().unwrap();
     if *alerted {
         *alerted = false;
-        return STATUS_SUCCESS;
+        return STATUS_ALERTED;
     }
     if let Some(d) = timeout {
         if d.is_zero() {
@@ -3163,7 +4338,7 @@ fn nt_wait_alert_by_tid(args: &[u64; 11]) -> i32 {
         let (mut g, _) = cvar.wait_timeout(alerted, d).unwrap();
         if *g {
             *g = false;
-            STATUS_SUCCESS
+            STATUS_ALERTED
         } else {
             STATUS_TIMEOUT
         }
@@ -3172,7 +4347,7 @@ fn nt_wait_alert_by_tid(args: &[u64; 11]) -> i32 {
             alerted = cvar.wait(alerted).unwrap();
         }
         *alerted = false;
-        STATUS_SUCCESS
+        STATUS_ALERTED
     }
 }
 
@@ -3457,6 +4632,7 @@ fn write_user_sid(dst: *mut u8) -> usize {
 }
 
 fn nt_query_information_token(args: &[u64; 11]) -> i32 {
+    let tok_h = args[0];
     let class = args[1] as u32;
     let out = args[2] as *mut u8;
     let len = args[3] as usize;
@@ -3480,15 +4656,28 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         2 => {
-            // TokenGroups: GroupCount = 0
-            let req = 8usize;
+            // TokenGroups: 1 built-in group S-1-5-32-544 (BUILTIN\Administrators, SE_GROUP_ENABLED|MANDATORY)
+            // Layout (x64): +0 GroupCount(4), +4 pad(4), +8 Sid*(8), +16 Attrs(4), +20 pad(4), +24 SID(16) = 40B
+            let req = 40usize;
             if !ret.is_null() {
                 unsafe { *ret = req as u32 };
             }
             if out.is_null() || len < req {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            unsafe { ptr::write_bytes(out, 0, req) };
+            unsafe {
+                ptr::write_bytes(out, 0, req);
+                let sid_ptr = out.add(24);
+                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4);
+                ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out.add(8), 8);
+                ptr::copy_nonoverlapping(0x0000_0007u32.to_le_bytes().as_ptr(), out.add(16), 4);
+                // S-1-5-32-544 (Revision=1, SubAuthorityCount=2, Authority=5, SubAuth={32, 544})
+                *sid_ptr = 1;
+                *sid_ptr.add(1) = 2;
+                *sid_ptr.add(7) = 5;
+                ptr::copy_nonoverlapping(32u32.to_le_bytes().as_ptr(), sid_ptr.add(8), 4);
+                ptr::copy_nonoverlapping(544u32.to_le_bytes().as_ptr(), sid_ptr.add(12), 4);
+            }
             STATUS_SUCCESS
         }
         4 | 5 => {
@@ -3506,6 +4695,49 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
                 ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
                 write_user_sid(sid_ptr);
             }
+            STATUS_SUCCESS
+        }
+        6 => {
+            // TokenDefaultDacl: PACL (8B) + valid empty 8B ACL = 16B
+            let req = 16usize;
+            if !ret.is_null() {
+                unsafe { *ret = req as u32 };
+            }
+            if out.is_null() || len < req {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            unsafe {
+                ptr::write_bytes(out, 0, req);
+                let acl_ptr = out.add(8);
+                ptr::copy_nonoverlapping((acl_ptr as u64).to_le_bytes().as_ptr(), out, 8);
+                *acl_ptr = 2; // ACL_REVISION
+                ptr::copy_nonoverlapping(8u16.to_le_bytes().as_ptr(), acl_ptr.add(2), 2);
+            }
+            STATUS_SUCCESS
+        }
+        8 | 9 => {
+            // TokenType (1=Primary, 2=Impersonation) / TokenImpersonationLevel (2=SecurityImpersonation)
+            let req = 4usize;
+            if !ret.is_null() {
+                unsafe { *ret = req as u32 };
+            }
+            if out.is_null() || len < req {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let is_imp = with_nt(|st| {
+                matches!(
+                    st.handles.get(&tok_h),
+                    Some(NtObject::Token {
+                        impersonation: true
+                    })
+                )
+            });
+            let val: u32 = if class == 8 {
+                if is_imp { 2 } else { 1 }
+            } else {
+                2 // SecurityImpersonation
+            };
+            unsafe { ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), out, 4) };
             STATUS_SUCCESS
         }
         12 | 18 | 20 => {
@@ -3592,9 +4824,180 @@ fn parse_windows_cmdline(cmdline: &str) -> Vec<String> {
     args
 }
 
+pub fn map_section_for_dib(sec_h: u64, offset: usize, bytes: usize) -> Option<*mut c_void> {
+    if sec_h == 0 || bytes == 0 {
+        return None;
+    }
+    ensure_remote_handle_imported(sec_h);
+    let info = with_nt(|st| match st.handles.get(&sec_h) {
+        Some(NtObject::Section {
+            fd: Some(fd),
+            size,
+            readonly,
+            ..
+        }) => Some((*fd, *size, *readonly)),
+        _ => None,
+    })?;
+    let (fd, sec_sz, readonly) = info;
+    let map_len = ((bytes.max(4096)) + 4095) & !4095;
+    if !readonly && offset.saturating_add(map_len) > sec_sz {
+        let _ = unsafe { syscall(SYS_FTRUNCATE, fd, offset.saturating_add(map_len)) };
+    }
+    let page_off = offset & !4095;
+    let delta = offset - page_off;
+    let prot = if readonly {
+        PROT_READ
+    } else {
+        PROT_READ | PROT_WRITE
+    };
+    let mapped = unsafe {
+        mmap(
+            ptr::null_mut(),
+            map_len + delta,
+            prot,
+            MAP_SHARED,
+            fd,
+            page_off as i64,
+        )
+    };
+    if mapped == MAP_FAILED {
+        None
+    } else {
+        Some(unsafe { (mapped as *mut u8).add(delta) as *mut c_void })
+    }
+}
+
+pub fn poll_nt_handles_ready(handles: &[u64]) -> Option<usize> {
+    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+    for (idx, &h) in handles.iter().enumerate() {
+        ensure_remote_handle_imported(h);
+        let ready = with_nt(|st| match st.handles.get(&h) {
+            Some(NtObject::Event {
+                state,
+                manual_reset,
+                shm_ptr,
+            }) => {
+                if *shm_ptr != 0 {
+                    shm_event_try_consume(*shm_ptr, *manual_reset)
+                } else if let Ok(mut g) = state.0.lock() {
+                    if *g {
+                        if !*manual_reset {
+                            *g = false;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            Some(NtObject::Mutant { state, shm_ptr }) => {
+                if *shm_ptr != 0 {
+                    shm_mutant_try_acquire(*shm_ptr, cur_tid, true)
+                } else if let Ok(mut g) = state.0.lock() {
+                    if g.1 == 0 || g.0 == cur_tid {
+                        g.0 = cur_tid;
+                        g.1 += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            Some(NtObject::Semaphore { state }) => {
+                if let Ok(mut g) = state.0.lock() {
+                    if g.0 > 0 {
+                        g.0 -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
+            Some(NtObject::Process { child, pid }) => {
+                if let Ok(mut g) = child.lock()
+                    && let Some(c) = g.as_mut()
+                {
+                    matches!(c.try_wait(), Ok(Some(_)))
+                } else {
+                    !Path::new(&format!("/proc/{pid}")).exists()
+                }
+            }
+            _ => false,
+        });
+        if ready {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+pub fn init_inherited_handles() {
+    let Ok(spec) = std::env::var("GLASSBONE_INHERIT_HANDLES") else {
+        return;
+    };
+    if spec.is_empty() {
+        return;
+    }
+    let mut max_h = NT_HANDLE_BASE;
+    for entry in spec.split(',') {
+        let parts: Vec<&str> = entry.split(':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let Ok(h) = u64::from_str_radix(parts[0], 16) else {
+            continue;
+        };
+        let Ok(fd) = parts[2].parse::<i32>() else {
+            continue;
+        };
+        if fd < 0 {
+            continue;
+        }
+        let obj = match parts[1] {
+            "file" => NtObject::File {
+                file: Some(unsafe { File::from_raw_fd(fd) }),
+                path: PathBuf::from("/tmp/gb_inherited_fd"),
+                is_dir: false,
+                dir_entries: Vec::new(),
+                dir_cursor: 0,
+                dir_scanned: false,
+            },
+            "sec" => {
+                let size = parts
+                    .get(3)
+                    .and_then(|s| usize::from_str_radix(s, 16).ok())
+                    .unwrap_or(4096);
+                let readonly = parts.get(4).is_some_and(|s| *s == "1");
+                NtObject::Section {
+                    fd: Some(fd),
+                    size,
+                    readonly,
+                    fixed_base: 0,
+                }
+            }
+            _ => continue,
+        };
+        with_nt(|st| {
+            st.handles.insert(h, obj);
+        });
+        if h >= max_h {
+            max_h = h + 4;
+        }
+    }
+    NEXT_NT_HANDLE.fetch_max(max_h, Ordering::AcqRel);
+}
+
 fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     let out_proc = args[0] as *mut u64;
     let out_thread = args[1] as *mut u64;
+    let proc_flags = args[6] as u32;
     let params = args[8] as *const u8;
     let create_info = args[9] as *mut u8;
     let attr_list = args[10] as *const u8;
@@ -3602,6 +5005,7 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     let mut image_nt = String::new();
     let mut client_id_out: *mut u8 = ptr::null_mut();
     let mut image_info_out: (*mut u8, usize) = (ptr::null_mut(), 0);
+    let mut explicit_inherit: Vec<u64> = Vec::new();
 
     if !attr_list.is_null() {
         let mut total_b = [0u8; 8];
@@ -3630,6 +5034,11 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
             } else if (attr_id & 0xFFFF) == 0x0006 && val_ptr != 0 && sz >= 64 {
                 // PS_ATTRIBUTE_IMAGE_INFO (SECTION_IMAGE_INFORMATION)
                 image_info_out = (val_ptr as *mut u8, sz);
+            } else if (attr_id & 0xFFFF) == 0x000B && val_ptr != 0 && sz >= 8 {
+                // PS_ATTRIBUTE_HANDLE_LIST (PsAttributeHandleList = 11): array of HANDLE values to inherit
+                let count = (sz / 8).min(64);
+                let slice = unsafe { core::slice::from_raw_parts(val_ptr as *const u64, count) };
+                explicit_inherit.extend_from_slice(slice);
             }
             off += 32;
         }
@@ -3657,10 +5066,11 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', cmd='{}')",
+            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', cmd='{}', inherit={})",
             image_nt,
             linux_exe.display(),
-            cmdline
+            cmdline,
+            explicit_inherit.len()
         );
     }
 
@@ -3682,6 +5092,57 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
             cmd.arg(arg);
         }
     }
+    if !cmdline.is_empty() {
+        cmd.env("GLASSBONE_WIN_CMDLINE", &cmdline);
+    } else {
+        cmd.env_remove("GLASSBONE_WIN_CMDLINE");
+    }
+
+    // Inherit requested Windows handles across execve via dup() (which clears FD_CLOEXEC)
+    let mut dup_fds: Vec<i32> = Vec::new();
+    let mut inherit_specs: Vec<String> = Vec::new();
+    let want_inherit = !explicit_inherit.is_empty() || (proc_flags & 0x04) != 0;
+    if want_inherit {
+        let cand_handles: Vec<u64> = if !explicit_inherit.is_empty() {
+            explicit_inherit
+        } else {
+            with_nt(|st| st.handles.keys().copied().collect())
+        };
+        for h in cand_handles {
+            let entry = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::File { file: Some(f), .. }) => {
+                    Some((0u8, f.as_raw_fd(), 0usize, false))
+                }
+                Some(NtObject::Section {
+                    fd: Some(fd),
+                    size,
+                    readonly,
+                    ..
+                }) => Some((1u8, *fd, *size, *readonly)),
+                _ => None,
+            });
+            if let Some((kind, raw_fd, size, ro)) = entry {
+                let nfd = unsafe { syscall(SYS_DUP, raw_fd) as i32 };
+                if nfd >= 0 {
+                    dup_fds.push(nfd);
+                    if kind == 0 {
+                        inherit_specs.push(format!("{h:x}:file:{nfd}"));
+                    } else {
+                        inherit_specs.push(format!(
+                            "{h:x}:sec:{nfd}:{size:x}:{}",
+                            if ro { 1 } else { 0 }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !inherit_specs.is_empty() {
+        cmd.env("GLASSBONE_INHERIT_HANDLES", inherit_specs.join(","));
+    } else {
+        cmd.env_remove("GLASSBONE_INHERIT_HANDLES");
+    }
+
     if !cur_dir.is_empty() {
         let ldir = nt_path_to_linux(0, &cur_dir);
         if ldir.is_dir() {
@@ -3689,7 +5150,11 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         }
     }
 
-    let Ok(child) = cmd.spawn() else {
+    let spawn_res = cmd.spawn();
+    for fd in dup_fds {
+        unsafe { syscall(SYS_CLOSE, fd) };
+    }
+    let Ok(child) = spawn_res else {
         return STATUS_UNSUCCESSFUL;
     };
     let pid = child.id();
@@ -3840,7 +5305,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtFlushInstructionCache"
         | "NtFlushVirtualMemory"
         | "NtLockVirtualMemory"
-        | "NtUnlockVirtualMemory" => STATUS_SUCCESS,
+        | "NtUnlockVirtualMemory"
+        | "NtSetInformationVirtualMemory" => STATUS_SUCCESS,
 
         // ---- Sections / Memory Mapping ----
         "NtCreateSection" | "NtCreateSectionEx" => nt_create_section(args),
@@ -3851,13 +5317,21 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 let _ = writeln!(std::io::stderr(), "[gbexec-nt] NtOpenSection('{raw}')");
             }
             let lower = raw.to_ascii_lowercase();
-            if let Some(h) = with_nt(|st| st.named_sections.get(&lower).copied()) {
+            let existing = with_nt(|st| {
+                let eh = st.named_sections.get(&lower).copied()?;
+                st.handles.get(&eh).map(NtObject::clone_for_dup)
+            });
+            if let Some(cloned) = existing {
+                let nh = alloc_handle(cloned);
                 if !out_h.is_null() {
-                    unsafe { *out_h = h };
+                    unsafe { *out_h = nh };
                 }
                 return STATUS_SUCCESS;
             }
-            if lower.contains("dbwin_buffer") && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            if lower.contains("dbwin_buffer")
+                && (TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+                    || std::env::var_os("GLASSBONE_DBWIN").is_some())
+            {
                 let mem = unsafe {
                     mmap(
                         ptr::null_mut(),
@@ -3920,8 +5394,10 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     readonly: false,
                     fixed_base: 0,
                 });
+                publish_section_htab(h, &shm, flen.max(4096), false);
                 with_nt(|st| {
                     st.named_sections.insert(lower, h);
+                    st.section_paths.insert(h, shm);
                 });
                 if !out_h.is_null() {
                     unsafe { *out_h = h };
@@ -3945,6 +5421,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => nt_unmap_view_of_section(args),
         "NtQuerySection" => {
             let sec_h = args[0];
+            ensure_remote_handle_imported(sec_h);
             let class = args[1] as u32;
             let out = args[2] as *mut u8;
             let len = args[3] as usize;
@@ -3956,7 +5433,28 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 Some(NtObject::ImageSection { meta, .. }) => Some(*meta),
                 _ => None,
             });
-            if class == 1 && len >= 64 {
+            if class == 0 && len >= 24 {
+                // SECTION_BASIC_INFORMATION (x64): BaseAddress(+0), AllocationAttributes(+8), MaximumSize(+16)
+                let (base_addr, attrs, max_sz) = with_nt(|st| match st.handles.get(&sec_h) {
+                    Some(NtObject::Section {
+                        size, fixed_base, ..
+                    }) => (*fixed_base, 0x0800_0000u32, *size as u64), // SEC_COMMIT
+                    Some(NtObject::ImageSection { raw, .. }) => {
+                        (0u64, 0x0100_0000u32, raw.len() as u64) // SEC_IMAGE
+                    }
+                    _ => (0u64, 0x0800_0000u32, 0u64),
+                });
+                unsafe {
+                    ptr::write_bytes(out, 0, 24);
+                    ptr::copy_nonoverlapping(base_addr.to_le_bytes().as_ptr(), out, 8);
+                    ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), out.add(8), 4);
+                    ptr::copy_nonoverlapping(max_sz.to_le_bytes().as_ptr(), out.add(16), 8);
+                }
+                if !ret.is_null() {
+                    unsafe { *ret = 24 };
+                }
+                STATUS_SUCCESS
+            } else if class == 1 && len >= 64 {
                 unsafe { ptr::write_bytes(out, 0, 64) };
                 if let Some(m) = meta_opt {
                     unsafe {
@@ -4009,10 +5507,27 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtQueryDirectoryFile" => nt_query_directory_file(args, false),
         "NtQueryDirectoryFileEx" => nt_query_directory_file(args, true),
         "NtQueryVolumeInformationFile" => {
+            let h = args[0];
+            ensure_remote_handle_imported(h);
             let iosb = args[1] as *mut IoStatusBlock;
             let buf = args[2] as *mut u8;
             let len = (args[3] as u32) as usize;
             let class = args[4] as u32;
+            let is_pipe_h = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::NamedPipeServer { .. } | NtObject::NamedPipeRoot) => true,
+                Some(NtObject::File { file, path, .. }) => {
+                    let p = path.to_string_lossy();
+                    p.contains("gb_ntpipe_")
+                        || p.contains("gb_pipe_")
+                        || file.as_ref().is_some_and(|f| {
+                            f.metadata().ok().is_some_and(|m| {
+                                let ft = m.mode() & 0o170000;
+                                ft == 0o140000 || ft == 0o010000
+                            })
+                        })
+                }
+                _ => false,
+            });
             let mut written = len.min(32);
             if !buf.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(buf, 0, len) };
@@ -4054,8 +5569,11 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         written = 32;
                     }
                     4 if len >= 8 => {
-                        // FileFsDeviceInformation: FILE_DEVICE_DISK (7)
-                        unsafe { ptr::copy_nonoverlapping(7u32.to_le_bytes().as_ptr(), buf, 4) };
+                        // FileFsDeviceInformation: FILE_DEVICE_NAMED_PIPE (0x11) or FILE_DEVICE_DISK (7)
+                        let dev_type: u32 = if is_pipe_h { 0x11 } else { 7 };
+                        unsafe {
+                            ptr::copy_nonoverlapping(dev_type.to_le_bytes().as_ptr(), buf, 4)
+                        };
                         written = 8;
                     }
                     5 if len >= 16 => {
@@ -4084,11 +5602,31 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             write_iosb(iosb, STATUS_SUCCESS, written);
             STATUS_SUCCESS
         }
-        "NtFlushBuffersFile" | "NtFlushBuffersFileEx" | "NtCancelIoFile" | "NtCancelIoFileEx" => {
+        "NtFlushBuffersFile" | "NtFlushBuffersFileEx" => STATUS_SUCCESS,
+        "NtCancelIoFile" | "NtCancelIoFileEx" => {
+            const SYS_SHUTDOWN: i64 = 48;
+            let h = args[0];
+            let pending = with_nt(|st| st.pending_async_reads.remove(&h).unwrap_or_default());
+            for (flag, fd) in pending {
+                flag.store(true, Ordering::Release);
+                if fd >= 0 {
+                    unsafe { syscall(SYS_SHUTDOWN, fd, 2) };
+                }
+            }
             STATUS_SUCCESS
         }
+        "NtLockFile" => {
+            write_iosb(args[4] as *mut IoStatusBlock, STATUS_SUCCESS, 0);
+            STATUS_SUCCESS
+        }
+        "NtUnlockFile" => {
+            write_iosb(args[1] as *mut IoStatusBlock, STATUS_SUCCESS, 0);
+            STATUS_SUCCESS
+        }
+        "NtNotifyChangeDirectoryFile" | "NtNotifyChangeDirectoryFileEx" => STATUS_NOT_SUPPORTED,
         "NtDeviceIoControlFile" | "NtFsControlFile" => {
             let h = args[0];
+            ensure_remote_handle_imported(h);
             let iosb = args[4] as *mut IoStatusBlock;
             let ioctl_code = args[5] as u32;
             let in_buf = args[6] as *const u8;
@@ -4099,6 +5637,81 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 write_iosb(iosb, STATUS_SUCCESS, 0);
                 return STATUS_SUCCESS;
             }
+            if ioctl_code == 0x0011_400C {
+                // FSCTL_PIPE_PEEK (PeekNamedPipe) on either NamedPipeServer or client/dup pipe File
+                const SYS_IOCTL: i64 = 16;
+                const FIONREAD: i64 = 0x541B;
+                const SYS_RECVFROM: i64 = 45;
+                const MSG_PEEK_DONTWAIT: i64 = 0x42; // MSG_PEEK(0x2) | MSG_DONTWAIT(0x40)
+                let fd_opt = with_nt(|st| match st.handles.get(&h) {
+                    Some(NtObject::NamedPipeServer {
+                        listener, stream, ..
+                    }) => {
+                        if let Ok(mut g) = stream.lock() {
+                            if g.is_none() {
+                                let _ = listener.set_nonblocking(true);
+                                if let Ok((s, _)) = listener.accept() {
+                                    *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                                }
+                                let _ = listener.set_nonblocking(false);
+                            }
+                            g.as_ref().map(|f| f.as_raw_fd())
+                        } else {
+                            None
+                        }
+                    }
+                    Some(NtObject::File { file: Some(f), .. }) => Some(f.as_raw_fd()),
+                    _ => None,
+                });
+                let Some(fd) = fd_opt else {
+                    write_iosb(iosb, STATUS_INVALID_HANDLE, 0);
+                    return STATUS_INVALID_HANDLE;
+                };
+                if out_buf.is_null() || out_len < 16 {
+                    write_iosb(iosb, STATUS_INFO_LENGTH_MISMATCH, 16);
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                let mut avail: i32 = 0;
+                unsafe {
+                    syscall(
+                        SYS_IOCTL,
+                        fd as i64,
+                        FIONREAD,
+                        &mut avail as *mut i32 as i64,
+                    )
+                };
+                let avail_u32 = avail.max(0) as u32;
+                let mut peeked = 0usize;
+                if out_len > 16 && avail_u32 > 0 {
+                    let want = (out_len - 16).min(avail_u32 as usize);
+                    let got = unsafe {
+                        syscall(
+                            SYS_RECVFROM,
+                            fd as i64,
+                            out_buf.add(16) as i64,
+                            want as i64,
+                            MSG_PEEK_DONTWAIT,
+                            0i64,
+                            0i64,
+                        )
+                    };
+                    if got > 0 {
+                        peeked = got as usize;
+                    }
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), out_buf, 4); // FILE_PIPE_CONNECTED_STATE
+                    ptr::copy_nonoverlapping(avail_u32.to_le_bytes().as_ptr(), out_buf.add(4), 4);
+                    ptr::copy_nonoverlapping(
+                        u32::from(avail_u32 > 0).to_le_bytes().as_ptr(),
+                        out_buf.add(8),
+                        4,
+                    );
+                    ptr::copy_nonoverlapping(avail_u32.to_le_bytes().as_ptr(), out_buf.add(12), 4);
+                }
+                write_iosb(iosb, STATUS_SUCCESS, 16 + peeked);
+                return STATUS_SUCCESS;
+            }
             let pipe_opt = with_nt(|st| match st.handles.get(&h) {
                 Some(NtObject::NamedPipeServer {
                     listener, stream, ..
@@ -4107,11 +5720,27 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             });
             if let Some((listener, stream_slot)) = pipe_opt {
                 if ioctl_code == 0x0011_0008 {
-                    // FSCTL_PIPE_LISTEN (ConnectNamedPipe)
-                    if let Ok((s, _)) = listener.accept()
-                        && let Ok(mut g) = stream_slot.lock()
-                    {
-                        *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                    // FSCTL_PIPE_LISTEN (ConnectNamedPipe): if a client already connected via
+                    // CreateFile before ConnectNamedPipe, real Windows returns STATUS_PIPE_CONNECTED!
+                    let _ = listener.set_nonblocking(true);
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            let _ = listener.set_nonblocking(false);
+                            if let Ok(mut g) = stream_slot.lock() {
+                                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                            }
+                            const STATUS_PIPE_CONNECTED: i32 = 0xC000_00B2u32 as i32;
+                            write_iosb(iosb, STATUS_PIPE_CONNECTED, 0);
+                            return STATUS_PIPE_CONNECTED;
+                        }
+                        Err(_) => {
+                            let _ = listener.set_nonblocking(false);
+                            if let Ok((s, _)) = listener.accept()
+                                && let Ok(mut g) = stream_slot.lock()
+                            {
+                                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                            }
+                        }
                     }
                 }
                 write_iosb(iosb, STATUS_SUCCESS, 0);
@@ -4342,9 +5971,36 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
 
         // ---- Handles ----
+        "NtQueryDefaultLocale" => {
+            let out = args[1] as *mut u32;
+            if !out.is_null() {
+                unsafe { *out = 0x0409 };
+            }
+            STATUS_SUCCESS
+        }
+        "NtRaiseException" => {
+            let er = args[0] as *const u8;
+            if !er.is_null() {
+                let code = unsafe { *(er as *const u32) };
+                let flags = unsafe { *(er.add(4) as *const u32) };
+                let addr = unsafe { *(er.add(16) as *const u64) };
+                let mod_str = find_image_for_addr(addr)
+                    .map(|(n, b, _)| format!("{n}+0x{:x}", addr - b))
+                    .unwrap_or_else(|| format!("0x{addr:x}"));
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-nt] NtRaiseException(code=0x{code:08x}, flags=0x{flags:x}, addr={mod_str})"
+                );
+            }
+            std::process::exit(128)
+        }
         "NtClose" => {
+            const SYS_SHUTDOWN: i64 = 48;
             let h = args[0];
-            with_nt(|st| {
+            ensure_remote_handle_imported(h);
+            let pid = unsafe { getpid() as u32 };
+            let _ = std::fs::remove_file(format!("/dev/shm/gb_htab_{pid}_{h:x}"));
+            let pending = with_nt(|st| {
                 if let Some(NtObject::WaitCompletionPacket {
                     target_h: Some(th), ..
                 }) = st.handles.get(&h)
@@ -4355,16 +6011,278 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     }
                 }
                 st.event_wait_packets.remove(&h);
+                st.file_iocps.remove(&h);
+                st.file_iocp_modes.remove(&h);
+                st.section_paths.remove(&h);
+                st.event_paths.remove(&h);
+                st.mutant_paths.remove(&h);
+                st.named_sections.retain(|_, v| *v != h);
+                st.named_events.retain(|_, v| *v != h);
+                st.named_mutants.retain(|_, v| *v != h);
+                if st.evpool_base != 0 && h >= NT_HANDLE_BASE {
+                    let idx = ((h - NT_HANDLE_BASE) / 4) as usize;
+                    if idx < EVPOOL_SLOTS {
+                        let slot = st.evpool_base + idx * EVPOOL_SLOT_BYTES;
+                        unsafe {
+                            (*((slot + 8) as *const AtomicU32)).store(0, Ordering::Release);
+                        }
+                    }
+                }
                 if let Some(NtObject::Section { fd: Some(fd), .. }) = st.handles.remove(&h) {
                     unsafe { syscall(SYS_CLOSE, fd) };
                 }
+                st.pending_async_reads.remove(&h).unwrap_or_default()
             });
+            for (flag, fd) in pending {
+                flag.store(true, Ordering::Release);
+                if fd >= 0 {
+                    unsafe { syscall(SYS_SHUTDOWN, fd, 2) };
+                }
+            }
             STATUS_SUCCESS
         }
         "NtDuplicateObject" => {
+            let src_proc = args[0];
             let src = args[1];
+            let dst_proc = args[2];
             let dst = args[3] as *mut u64;
+            let desired_access = args[4] as u32;
             let options = args[6] as u32;
+            const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
+            const SECTION_MAP_WRITE: u32 = 0x0002;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const GENERIC_ALL: u32 = 0x1000_0000;
+            let my_pid = unsafe { getpid() as u32 };
+            let resolve_proc_pid = |ph: u64| -> Option<u32> {
+                if ph == u64::MAX || ph == 0 {
+                    Some(my_pid)
+                } else {
+                    with_nt(|st| match st.handles.get(&ph) {
+                        Some(NtObject::Process { pid, .. }) => Some(*pid),
+                        _ => None,
+                    })
+                }
+            };
+            let src_pid = resolve_proc_pid(src_proc).unwrap_or(my_pid);
+            let dst_pid = resolve_proc_pid(dst_proc).unwrap_or(my_pid);
+
+            if src_pid == my_pid {
+                ensure_remote_handle_imported(src);
+            }
+
+            // Pull a handle from another process into ours (e.g. Browser pulling Renderer SHM, Steam ConnectPipe)
+            if src_pid != my_pid {
+                let htab_p = format!("/dev/shm/gb_htab_{src_pid}_{src:x}");
+                let dup_p = format!("/dev/shm/gb_dup_{src_pid}_{src:x}");
+                let my_dup_p = format!("/dev/shm/gb_dup_{my_pid}_{src:x}");
+                let spec_opt = std::fs::read_to_string(&htab_p)
+                    .ok()
+                    .or_else(|| std::fs::read_to_string(&dup_p).ok())
+                    .or_else(|| std::fs::read_to_string(&my_dup_p).ok());
+                let imported_pair = if let Some(spec) = spec_opt {
+                    import_handle_from_spec(&spec)
+                } else if src == u64::MAX {
+                    Some((
+                        NtObject::Process {
+                            child: Arc::new(Mutex::new(None)),
+                            pid: src_pid,
+                        },
+                        None,
+                    ))
+                } else if src >= NT_HANDLE_BASE {
+                    let idx = ((src - NT_HANDLE_BASE) / 4) as usize;
+                    if idx < EVPOOL_SLOTS {
+                        with_nt(|st| open_remote_evpool(st, src_pid)).and_then(|base| {
+                            let slot = base + idx * EVPOOL_SLOT_BYTES;
+                            let magic = unsafe {
+                                (*((slot + 8) as *const AtomicU32)).load(Ordering::Acquire)
+                            };
+                            if magic == EVPOOL_MAGIC {
+                                let manual = unsafe {
+                                    (*((slot + 4) as *const AtomicU32)).load(Ordering::Acquire) != 0
+                                };
+                                Some((
+                                    NtObject::Event {
+                                        state: Arc::new((Mutex::new(false), Condvar::new())),
+                                        manual_reset: manual,
+                                        shm_ptr: slot,
+                                    },
+                                    None,
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some((mut imported, sec_path)) = imported_pair else {
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        eprintln!(
+                            "[gbexec-dup] PULL FAIL my_pid={my_pid} src_proc={src_proc:#x}(pid={src_pid}) dst_proc={dst_proc:#x}(pid={dst_pid}) src={src:#x}"
+                        );
+                    }
+                    return STATUS_INVALID_HANDLE;
+                };
+                if let NtObject::Section {
+                    ref mut readonly, ..
+                } = imported
+                    && (options & DUPLICATE_SAME_ACCESS) == 0
+                {
+                    let wants_write =
+                        (desired_access & (SECTION_MAP_WRITE | GENERIC_WRITE | GENERIC_ALL)) != 0;
+                    if *readonly && wants_write {
+                        if let NtObject::Section { fd: Some(fd), .. } = imported {
+                            unsafe { syscall(SYS_CLOSE, fd) };
+                        }
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    if !*readonly && !wants_write && desired_access != 0 {
+                        *readonly = true;
+                    }
+                }
+                if dst_pid == my_pid {
+                    let new_h = alloc_handle(imported);
+                    if let Some(sp) = sec_path {
+                        if let Some((sz, ro)) = with_nt(|st| match st.handles.get(&new_h) {
+                            Some(NtObject::Section { size, readonly, .. }) => {
+                                Some((*size, *readonly))
+                            }
+                            _ => None,
+                        }) {
+                            publish_section_htab(new_h, &sp, sz, ro);
+                        }
+                        with_nt(|st| {
+                            st.section_paths.insert(new_h, sp);
+                        });
+                    }
+                    if !dst.is_null() {
+                        unsafe { *dst = new_h };
+                    }
+                    return STATUS_SUCCESS;
+                }
+            }
+
+            // Push a handle from our process into another process (e.g. Browser -> Mojo child)
+            if src_pid == my_pid && dst_pid != my_pid {
+                let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let remote_h =
+                    0x4000_0000u64 | (((my_pid as u64) & 0x3FFF) << 14) | ((seq & 0xFFF) << 2);
+                let export_spec: Option<String> = with_nt(|st| match st.handles.get(&src) {
+                    Some(NtObject::Section { size, readonly, .. }) => {
+                        let mut ro = *readonly;
+                        if (options & DUPLICATE_SAME_ACCESS) == 0 {
+                            let wants_write = (desired_access
+                                & (SECTION_MAP_WRITE | GENERIC_WRITE | GENERIC_ALL))
+                                != 0;
+                            if ro && wants_write {
+                                return Some(String::from("DENY"));
+                            }
+                            if !ro && !wants_write && desired_access != 0 {
+                                ro = true;
+                            }
+                        }
+                        st.section_paths.get(&src).map(|sp| {
+                            format!("sec_path {sp} {:x} {}", *size, if ro { 1 } else { 0 })
+                        })
+                    }
+                    Some(NtObject::File { file: Some(f), .. }) => {
+                        let dfd = unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 };
+                        if dfd >= 0 {
+                            st.exported_fds.push(dfd);
+                            Some(format!("file_fd {my_pid} {dfd}"))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(NtObject::NamedPipeServer {
+                        listener, stream, ..
+                    }) => {
+                        if let Ok(mut g) = stream.lock() {
+                            if g.is_none() {
+                                let _ = listener.set_nonblocking(true);
+                                if let Ok((s, _)) = listener.accept() {
+                                    *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                                }
+                                let _ = listener.set_nonblocking(false);
+                            }
+                            if let Some(ref f) = *g {
+                                let dfd = unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 };
+                                if dfd >= 0 {
+                                    st.exported_fds.push(dfd);
+                                    Some(format!("file_fd {my_pid} {dfd}"))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Some(NtObject::Event {
+                        manual_reset,
+                        shm_ptr,
+                        ..
+                    }) => {
+                        if let Some((ep, m)) = st.event_paths.get(&src) {
+                            Some(format!("ev_path {ep} {}", if *m { 1 } else { 0 }))
+                        } else if *shm_ptr != 0
+                            && st.evpool_base != 0
+                            && *shm_ptr >= st.evpool_base
+                            && *shm_ptr < st.evpool_base + EVPOOL_SLOTS * EVPOOL_SLOT_BYTES
+                        {
+                            let idx = (*shm_ptr - st.evpool_base) / EVPOOL_SLOT_BYTES;
+                            Some(format!(
+                                "ev_pool {my_pid} {idx} {}",
+                                if *manual_reset { 1 } else { 0 }
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(NtObject::Mutant { .. }) => {
+                        st.mutant_paths.get(&src).map(|mp| format!("mtx_path {mp}"))
+                    }
+                    Some(NtObject::Process { pid, .. }) => Some(format!("proc {pid}")),
+                    None if src == u64::MAX => Some(format!("proc {my_pid}")),
+                    _ => None,
+                });
+                match export_spec.as_deref() {
+                    Some("DENY") => return STATUS_ACCESS_DENIED,
+                    Some(spec) => {
+                        let dup_path = format!("/dev/shm/gb_dup_{dst_pid}_{remote_h:x}");
+                        let _ = std::fs::write(&dup_path, spec);
+                        if (options & 1) != 0 {
+                            with_nt(|st| {
+                                st.section_paths.remove(&src);
+                                if let Some(NtObject::Section { fd: Some(fd), .. }) =
+                                    st.handles.remove(&src)
+                                {
+                                    unsafe { syscall(SYS_CLOSE, fd) };
+                                }
+                            });
+                        }
+                        if !dst.is_null() {
+                            unsafe { *dst = remote_h };
+                        }
+                        return STATUS_SUCCESS;
+                    }
+                    None => {
+                        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                            eprintln!(
+                                "[gbexec-dup] PUSH UNEXPORTED my_pid={my_pid} dst_pid={dst_pid} src={src:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let sec_path_copy = with_nt(|st| st.section_paths.get(&src).cloned());
             let new_h = if src == u64::MAX - 1 {
                 // NtCurrentThread (-2) -> allocate a real waitable Thread handle
                 let tid = unsafe { syscall(SYS_GETTID) as u32 };
@@ -4383,12 +6301,33 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             } else if src == u64::MAX {
                 // NtCurrentProcess (-1)
                 alloc_handle(NtObject::Directory)
-            } else if let Some(cloned) =
+            } else if let Some(mut cloned) =
                 with_nt(|st| st.handles.get(&src).map(|o| o.clone_for_dup()))
             {
+                // Enforce Windows NT Section read-only access downgrade/denial
+                // (required by Chromium PlatformSharedMemoryRegion::Take security checks).
+                if let NtObject::Section {
+                    ref mut readonly, ..
+                } = cloned
+                    && (options & DUPLICATE_SAME_ACCESS) == 0
+                {
+                    let wants_write =
+                        (desired_access & (SECTION_MAP_WRITE | GENERIC_WRITE | GENERIC_ALL)) != 0;
+                    if *readonly && wants_write {
+                        if let NtObject::Section { fd: Some(fd), .. } = cloned {
+                            unsafe { syscall(SYS_CLOSE, fd) };
+                        }
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    if !*readonly && !wants_write && desired_access != 0 {
+                        *readonly = true;
+                    }
+                }
                 if (options & 1) != 0 {
                     // DUPLICATE_CLOSE_SOURCE
+                    let _ = std::fs::remove_file(format!("/dev/shm/gb_htab_{my_pid}_{src:x}"));
                     with_nt(|st| {
+                        st.section_paths.remove(&src);
                         if let Some(NtObject::Section { fd: Some(fd), .. }) =
                             st.handles.remove(&src)
                         {
@@ -4396,9 +6335,34 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         }
                     });
                 }
-                alloc_handle(cloned)
-            } else {
+                let nh = alloc_handle(cloned);
+                if let Some(sp) = sec_path_copy {
+                    if let Some((sz, ro)) = with_nt(|st| match st.handles.get(&nh) {
+                        Some(NtObject::Section { size, readonly, .. }) => Some((*size, *readonly)),
+                        _ => None,
+                    }) {
+                        publish_section_htab(nh, &sp, sz, ro);
+                    }
+                    with_nt(|st| {
+                        st.section_paths.insert(nh, sp);
+                    });
+                }
+                nh
+            } else if src == GB_STD_INPUT_HANDLE
+                || src == GB_STD_OUTPUT_HANDLE
+                || src == GB_STD_ERROR_HANDLE
+                || src == NT_STDIN_HANDLE
+                || src == NT_STDOUT_HANDLE
+                || src == NT_STDERR_HANDLE
+            {
                 src
+            } else {
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    eprintln!(
+                        "[gbexec-dup] LOCAL FAIL my_pid={my_pid} src_proc={src_proc:#x}(pid={src_pid}) dst_proc={dst_proc:#x}(pid={dst_pid}) src={src:#x}"
+                    );
+                }
+                return STATUS_INVALID_HANDLE;
             };
             if !dst.is_null() {
                 unsafe { *dst = new_h };
@@ -4430,25 +6394,57 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     "[gbexec-nt] NtCreateEvent('{raw}', manual={manual}, initial={initial})"
                 );
             }
+            const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
             let name = if raw.is_empty() { None } else { Some(raw) };
-            let shm_ptr = name
+            let (shm_ptr, eff_manual, existed) = name
                 .as_deref()
-                .and_then(|n| open_shm_named_event(n, true, initial))
-                .unwrap_or(0);
+                .and_then(|n| open_shm_named_event(n, true, manual, initial))
+                .unwrap_or((0, manual, false));
             let h = alloc_handle(NtObject::Event {
                 state: Arc::new((Mutex::new(initial), Condvar::new())),
-                manual_reset: manual,
+                manual_reset: eff_manual,
                 shm_ptr,
             });
             if let Some(n) = name {
+                let ep = sanitize_shm_name("/dev/shm/gb_ntev_", &n);
+                publish_htab(
+                    h,
+                    &format!("ev_path {ep} {}", if eff_manual { 1 } else { 0 }),
+                );
                 with_nt(|st| {
                     st.named_events.insert(n.to_ascii_lowercase(), h);
+                    st.event_paths.insert(h, (ep, eff_manual));
                 });
+            } else if h >= NT_HANDLE_BASE {
+                let idx = ((h - NT_HANDLE_BASE) / 4) as usize;
+                if idx < EVPOOL_SLOTS {
+                    with_nt(|st| {
+                        let base = ensure_local_evpool(st);
+                        if base != 0 {
+                            let slot = base + idx * EVPOOL_SLOT_BYTES;
+                            unsafe {
+                                (*(slot as *const AtomicU32))
+                                    .store(u32::from(initial), Ordering::Release);
+                                (*((slot + 4) as *const AtomicU32))
+                                    .store(u32::from(eff_manual), Ordering::Release);
+                                (*((slot + 8) as *const AtomicU32))
+                                    .store(EVPOOL_MAGIC, Ordering::Release);
+                            }
+                            if let Some(NtObject::Event { shm_ptr, .. }) = st.handles.get_mut(&h) {
+                                *shm_ptr = slot;
+                            }
+                        }
+                    });
+                }
             }
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
-            STATUS_SUCCESS
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
+            }
         }
         "NtOpenEvent" => {
             let out_h = args[0] as *mut u64;
@@ -4457,13 +6453,19 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 let _ = writeln!(std::io::stderr(), "[gbexec-nt] NtOpenEvent('{raw}')");
             }
             let lower = raw.to_ascii_lowercase();
-            if let Some(h) = with_nt(|st| st.named_events.get(&lower).copied()) {
+            let existing = with_nt(|st| {
+                let eh = st.named_events.get(&lower).copied()?;
+                st.handles.get(&eh).map(NtObject::clone_for_dup)
+            });
+            if let Some(cloned) = existing {
+                let nh = alloc_handle(cloned);
                 if !out_h.is_null() {
-                    unsafe { *out_h = h };
+                    unsafe { *out_h = nh };
                 }
                 STATUS_SUCCESS
             } else if lower.contains("dbwin_buffer_ready")
-                && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+                && (TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+                    || std::env::var_os("GLASSBONE_DBWIN").is_some())
             {
                 let h = alloc_handle(NtObject::Event {
                     state: Arc::new((Mutex::new(true), Condvar::new())),
@@ -4478,7 +6480,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 }
                 STATUS_SUCCESS
             } else if lower.contains("dbwin_data_ready")
-                && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+                && (TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+                    || std::env::var_os("GLASSBONE_DBWIN").is_some())
             {
                 let h = alloc_handle(NtObject::Event {
                     state: Arc::new((Mutex::new(false), Condvar::new())),
@@ -4510,15 +6513,23 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     unsafe { *out_h = h };
                 }
                 STATUS_SUCCESS
-            } else if let Some(shm_ptr) = open_shm_named_event(&raw, false, false) {
+            } else if let Some((shm_ptr, manual_reset, _)) =
+                open_shm_named_event(&raw, false, false, false)
+            {
                 // Cross-process named event created by another Glassbone process
                 let h = alloc_handle(NtObject::Event {
                     state: Arc::new((Mutex::new(false), Condvar::new())),
-                    manual_reset: false,
+                    manual_reset,
                     shm_ptr,
                 });
+                let ep = sanitize_shm_name("/dev/shm/gb_ntev_", &raw);
+                publish_htab(
+                    h,
+                    &format!("ev_path {ep} {}", if manual_reset { 1 } else { 0 }),
+                );
                 with_nt(|st| {
                     st.named_events.insert(lower, h);
+                    st.event_paths.insert(h, (ep, manual_reset));
                 });
                 if !out_h.is_null() {
                     unsafe { *out_h = h };
@@ -4530,6 +6541,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtSetEvent" => {
             let h = args[0];
+            ensure_remote_handle_imported(h);
             let prev = args[1] as *mut i32;
             let (assocs, dbwin_ptr, shm_ptr) = with_nt(|st| {
                 let dbp = if st.dbwin_data_ready_h != 0 && h == st.dbwin_data_ready_h {
@@ -4571,6 +6583,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtResetEvent" | "NtClearEvent" => {
             let h = args[0];
+            ensure_remote_handle_imported(h);
             with_nt(|st| {
                 if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&h) {
                     if *shm_ptr != 0 {
@@ -4585,6 +6598,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtCreateMutant" => {
+            const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
             let out_h = args[0] as *mut u64;
             let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
             let initial = (args[3] & 0xFF) != 0;
@@ -4593,24 +6607,75 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             } else {
                 0
             };
+            let (shm_ptr, existed) = if !raw.is_empty() {
+                open_shm_named_mutant(&raw, true, initial).unwrap_or((0, false))
+            } else {
+                (0, false)
+            };
             let name = if raw.is_empty() { None } else { Some(raw) };
             let h = alloc_handle(NtObject::Mutant {
                 state: Arc::new((Mutex::new((tid, u32::from(initial))), Condvar::new())),
+                shm_ptr,
             });
             if let Some(n) = name {
+                let mp = sanitize_shm_name("/dev/shm/gb_ntmtx_", &n);
+                publish_htab(h, &format!("mtx_path {mp}"));
                 with_nt(|st| {
                     st.named_mutants.insert(n.to_ascii_lowercase(), h);
+                    st.mutant_paths.insert(h, mp);
                 });
             }
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
-            STATUS_SUCCESS
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
+            }
+        }
+        "NtOpenMutant" => {
+            let out_h = args[0] as *mut u64;
+            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            let lower = raw.to_ascii_lowercase();
+            let existing = with_nt(|st| {
+                let eh = st.named_mutants.get(&lower).copied()?;
+                st.handles.get(&eh).map(NtObject::clone_for_dup)
+            });
+            if let Some(cloned) = existing {
+                let nh = alloc_handle(cloned);
+                if !out_h.is_null() {
+                    unsafe { *out_h = nh };
+                }
+                return STATUS_SUCCESS;
+            }
+            if let Some((shm_ptr, _)) = open_shm_named_mutant(&raw, false, false) {
+                let h = alloc_handle(NtObject::Mutant {
+                    state: Arc::new((Mutex::new((0, 0)), Condvar::new())),
+                    shm_ptr,
+                });
+                let mp = sanitize_shm_name("/dev/shm/gb_ntmtx_", &raw);
+                publish_htab(h, &format!("mtx_path {mp}"));
+                with_nt(|st| {
+                    st.named_mutants.insert(lower, h);
+                    st.mutant_paths.insert(h, mp);
+                });
+                if !out_h.is_null() {
+                    unsafe { *out_h = h };
+                }
+                return STATUS_SUCCESS;
+            }
+            STATUS_OBJECT_NAME_NOT_FOUND
         }
         "NtReleaseMutant" => {
             let h = args[0];
-            with_nt(|st| {
-                if let Some(NtObject::Mutant { state, .. }) = st.handles.get(&h) {
+            ensure_remote_handle_imported(h);
+            let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+            let shm_ptr = with_nt(|st| {
+                if let Some(NtObject::Mutant { state, shm_ptr }) = st.handles.get(&h) {
+                    if *shm_ptr != 0 {
+                        return *shm_ptr;
+                    }
                     let (lock, cvar) = &**state;
                     if let Ok(mut g) = lock.lock()
                         && g.1 > 0
@@ -4622,7 +6687,11 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         }
                     }
                 }
+                0
             });
+            if shm_ptr != 0 {
+                shm_mutant_release(shm_ptr, cur_tid);
+            }
             STATUS_SUCCESS
         }
         "NtCreateSemaphore" => {
@@ -4834,7 +6903,40 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtCreateKey" => nt_open_or_create_key(args, true),
         "NtQueryValueKey" => nt_query_value_key(args),
         "NtSetValueKey" => nt_set_value_key(args),
-        "NtDeleteKey" | "NtDeleteValueKey" | "NtNotifyChangeKey" => STATUS_SUCCESS,
+        "NtDeleteKey" | "NtDeleteValueKey" => STATUS_SUCCESS,
+        "NtNotifyChangeKey" | "NtNotifyChangeMultipleKeys" => {
+            // Asynchronous registry watch must reset its Event and return STATUS_PENDING
+            // until a change occurs; returning STATUS_SUCCESS causes Win32 threadpools to spin.
+            const STATUS_PENDING: i32 = 0x0000_0103;
+            let ev_h = if name == "NtNotifyChangeKey" {
+                args[1]
+            } else {
+                args[3]
+            };
+            if ev_h != 0 {
+                with_nt(|st| {
+                    if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&ev_h) {
+                        if *shm_ptr != 0 {
+                            shm_event_reset(*shm_ptr);
+                        } else if let Ok(mut g) = state.0.lock() {
+                            *g = false;
+                        }
+                    }
+                });
+            }
+            let async_flag = if name == "NtNotifyChangeKey" {
+                args[9] != 0
+            } else {
+                true
+            };
+            if async_flag {
+                let iosb_idx = if name == "NtNotifyChangeKey" { 4 } else { 6 };
+                write_iosb(args[iosb_idx] as *mut IoStatusBlock, STATUS_PENDING, 0);
+                STATUS_PENDING
+            } else {
+                STATUS_NOT_SUPPORTED
+            }
+        }
         "NtEnumerateKey" => nt_enumerate_key(args),
         "NtEnumerateValueKey" => nt_enumerate_value_key(args),
         "NtQueryKey" => {
@@ -5023,18 +7125,35 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtDelayExecution" => invoke_kernel_nt_syscall(NT_SSN_DELAY_EXECUTION, *args),
         "NtTerminateProcess" => {
+            const SYS_KILL: i64 = 62;
             if args[0] == 0 || args[0] == u64::MAX {
+                let code = args[1] as u32;
+                if code != 0 && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let pid = unsafe { getpid() };
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-nt] NtTerminateProcess(pid={pid}, h={:#x}, code=0x{code:08x} ({code}))",
+                        args[0]
+                    );
+                }
                 unsafe { _exit(args[1] as i32) };
             }
-            let child_opt = with_nt(|st| match st.handles.get(&args[0]) {
-                Some(NtObject::Process { child, .. }) => Some(Arc::clone(child)),
+            ensure_remote_handle_imported(args[0]);
+            let proc_opt = with_nt(|st| match st.handles.get(&args[0]) {
+                Some(NtObject::Process { child, pid }) => Some((Arc::clone(child), *pid)),
                 _ => None,
             });
-            if let Some(ch) = child_opt
-                && let Ok(mut g) = ch.lock()
-                && let Some(c) = g.as_mut()
-            {
-                let _ = c.kill();
+            if let Some((ch, pid)) = proc_opt {
+                let mut killed = false;
+                if let Ok(mut g) = ch.lock()
+                    && let Some(c) = g.as_mut()
+                {
+                    let _ = c.kill();
+                    killed = true;
+                }
+                if !killed && pid != 0 {
+                    unsafe { syscall(SYS_KILL, pid as i64, 9i64) };
+                }
             }
             STATUS_SUCCESS
         }
@@ -5063,15 +7182,29 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtOpenProcessToken" => {
             let out_h = args[2] as *mut u64;
-            let h = alloc_handle(NtObject::Token);
+            let h = alloc_handle(NtObject::Token {
+                impersonation: false,
+            });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
             STATUS_SUCCESS
         }
-        "NtOpenProcessTokenEx" | "NtOpenThreadToken" => {
+        "NtOpenProcessTokenEx" => {
             let out_h = args[3] as *mut u64;
-            let h = alloc_handle(NtObject::Token);
+            let h = alloc_handle(NtObject::Token {
+                impersonation: false,
+            });
+            if !out_h.is_null() {
+                unsafe { *out_h = h };
+            }
+            STATUS_SUCCESS
+        }
+        "NtOpenThreadToken" => {
+            let out_h = args[3] as *mut u64;
+            let h = alloc_handle(NtObject::Token {
+                impersonation: true,
+            });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -5079,15 +7212,21 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         }
         "NtOpenThreadTokenEx" => {
             let out_h = args[4] as *mut u64;
-            let h = alloc_handle(NtObject::Token);
+            let h = alloc_handle(NtObject::Token {
+                impersonation: true,
+            });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
             STATUS_SUCCESS
         }
         "NtDuplicateToken" => {
+            // args[4] = TokenType (1=Primary, 2=Impersonation), args[5] = NewTokenHandle
+            let is_imp = (args[4] as u32) != 1;
             let out_h = args[5] as *mut u64;
-            let h = alloc_handle(NtObject::Token);
+            let h = alloc_handle(NtObject::Token {
+                impersonation: is_imp,
+            });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -5105,10 +7244,23 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtIsUILanguageComitted" => STATUS_SUCCESS,
         "NtGetMUIRegistryInfo" | "NtQuerySecurityAttributesToken" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtAccessCheck" => {
-            let granted = args[5] as *mut u32;
-            let access_st = args[6] as *mut i32;
+            // (SecurityDescriptor, ClientToken, DesiredAccess, GenericMapping,
+            //  PrivilegeSet, PrivilegeSetLength, GrantedAccess, AccessStatus)
+            let desired = args[2] as u32;
+            let priv_set = args[4] as *mut u32;
+            let priv_len = args[5] as *mut u32;
+            let granted = args[6] as *mut u32;
+            let access_st = args[7] as *mut i32;
+            if !priv_set.is_null() {
+                unsafe { *priv_set = 0 }; // PrivilegeCount = 0
+            }
+            if !priv_len.is_null() {
+                unsafe { *priv_len = 20 }; // sizeof(PRIVILEGE_SET)
+            }
             if !granted.is_null() {
-                unsafe { *granted = 0x001F_0FFF };
+                unsafe {
+                    *granted = if desired != 0 { desired } else { 0x001F_0FFF };
+                }
             }
             if !access_st.is_null() {
                 unsafe { *access_st = STATUS_SUCCESS };
@@ -5228,6 +7380,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtQueryInformationToken" => nt_query_information_token(args),
+        "NtAdjustPrivilegesToken" | "NtSetInformationToken" => STATUS_SUCCESS,
         "NtAllocateLocallyUniqueId" => {
             let out = args[0] as *mut u64;
             if !out.is_null() {
@@ -5438,10 +7591,36 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        "NtQuerySecurityObject"
-        | "NtSetSecurityObject"
-        | "NtTraceEvent"
-        | "NtSetWnfProcessNotificationEvent" => STATUS_SUCCESS,
+        "NtQuerySecurityObject" => {
+            let out = args[2] as *mut u8;
+            let len = (args[3] as u32) as usize;
+            let needed = args[4] as *mut u32;
+            // Valid 56-byte self-relative SECURITY_DESCRIPTOR:
+            // +0x00 header (20B), +0x14 Owner/Group SID (28B), +0x30 empty valid DACL (8B)
+            const SD_LEN: usize = 56;
+            if !needed.is_null() {
+                unsafe { *needed = SD_LEN as u32 };
+            }
+            if out.is_null() || len < SD_LEN {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            unsafe {
+                ptr::write_bytes(out, 0, SD_LEN);
+                *out = 1; // Revision = SECURITY_DESCRIPTOR_REVISION
+                ptr::copy_nonoverlapping(0x8004u16.to_le_bytes().as_ptr(), out.add(2), 2); // SE_SELF_RELATIVE | SE_DACL_PRESENT
+                ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), out.add(4), 4); // Owner offset
+                ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), out.add(8), 4); // Group offset
+                ptr::copy_nonoverlapping(48u32.to_le_bytes().as_ptr(), out.add(16), 4); // Dacl offset
+                write_user_sid(out.add(20));
+                // Valid 8-byte empty ACL at +48: Revision=2, AclSize=8, AceCount=0
+                *out.add(48) = 2;
+                ptr::copy_nonoverlapping(8u16.to_le_bytes().as_ptr(), out.add(50), 2);
+            }
+            STATUS_SUCCESS
+        }
+        "NtSetSecurityObject" | "NtTraceEvent" | "NtSetWnfProcessNotificationEvent" => {
+            STATUS_SUCCESS
+        }
         "NtTraceControl" => STATUS_NOT_SUPPORTED,
         "NtConnectPort" => nt_connect_port(args, false),
         "NtSecureConnectPort" => nt_connect_port(args, true),
@@ -5536,13 +7715,15 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
+            } else if name.contains("ntsvcs") || name.contains("coremessaging") {
+                STATUS_ACCESS_DENIED
             } else {
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
         }
         "NtAlpcConnectPortEx" => {
             let out_port = args[0] as *mut u64;
-            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            let (_, raw) = read_obj_attr_path(args[1] as *const ObjectAttributes);
             let name = raw.to_ascii_lowercase();
             if name.contains("apiport") || name.contains("sbapiport") {
                 let h = alloc_handle(NtObject::Directory);
@@ -5550,6 +7731,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
+            } else if name.contains("ntsvcs") || name.contains("coremessaging") {
+                STATUS_ACCESS_DENIED
             } else {
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
@@ -5578,6 +7761,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 target_h: None,
                 iocp: None,
                 apc_ctx: 0,
+                associated: false,
             });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
@@ -5599,8 +7783,32 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     _ => None,
                 };
                 let signaled = match st.handles.get(&target_h) {
-                    Some(NtObject::Event { state, .. }) => {
-                        state.0.lock().map(|g| *g).unwrap_or(false)
+                    Some(NtObject::Event {
+                        state,
+                        manual_reset,
+                        shm_ptr,
+                    }) => {
+                        if *shm_ptr != 0 {
+                            if shm_event_is_set(*shm_ptr) {
+                                if !*manual_reset {
+                                    shm_event_reset(*shm_ptr);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else if let Ok(mut g) = state.0.lock() {
+                            if *g {
+                                if !*manual_reset {
+                                    *g = false;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     }
                     _ => false,
                 };
@@ -5608,11 +7816,13 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     target_h: t,
                     iocp: pi,
                     apc_ctx: pa,
+                    associated,
                 }) = st.handles.get_mut(&pkt_h)
                 {
                     *t = Some(target_h);
                     *pi = iocp.as_ref().map(Arc::clone);
                     *pa = apc_ctx;
+                    *associated = true;
                 }
                 if !signaled && let Some(ref q) = iocp {
                     st.event_wait_packets
@@ -5640,30 +7850,47 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtCancelWaitCompletionPacket" => {
             let pkt_h = args[0];
             let remove_sig = (args[1] & 0xFF) != 0;
-            let (iocp_opt, apc) = with_nt(|st| {
-                let (tgt, iocp, apc) = match st.handles.get_mut(&pkt_h) {
+            let (was_assoc, removed_pending_wait, iocp_opt, apc) = with_nt(|st| {
+                let (tgt, iocp, apc, was_assoc) = match st.handles.get_mut(&pkt_h) {
                     Some(NtObject::WaitCompletionPacket {
                         target_h,
                         iocp,
                         apc_ctx,
-                    }) => (target_h.take(), iocp.take(), *apc_ctx),
-                    _ => (None, None, 0),
+                        associated,
+                    }) => {
+                        let wa = *associated;
+                        *associated = false;
+                        (target_h.take(), iocp.take(), *apc_ctx, wa)
+                    }
+                    _ => (None, None, 0, false),
                 };
+                let mut removed_wait = false;
                 if let Some(th) = tgt
                     && let Some(vec) = st.event_wait_packets.get_mut(&th)
                 {
+                    let before = vec.len();
                     vec.retain(|a| a.pkt_h != pkt_h);
+                    removed_wait = vec.len() < before;
                 }
-                (iocp, apc)
+                (was_assoc, removed_wait, iocp, apc)
             });
+            if !was_assoc {
+                return 0xC000_0120u32 as i32; // STATUS_CANCELLED (not associated)
+            }
+            if removed_pending_wait {
+                return STATUS_SUCCESS;
+            }
             if remove_sig
                 && let Some(q) = iocp_opt
                 && let Ok(mut guard) = q.0.lock()
                 && let Some(pos) = guard.iter().position(|(_, a, _, _)| *a == apc)
             {
                 guard.remove(pos);
+                return STATUS_SUCCESS;
             }
-            STATUS_SUCCESS
+            // Packet was already popped by a worker thread — tell ntdll!TppWait to wait
+            // before freeing the TP_WAIT object!
+            0x0000_0103 // STATUS_PENDING
         }
         "NtCreateWorkerFactory" => {
             let out_h = args[0] as *mut u64;
@@ -5820,6 +8047,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtWorkerFactoryWorkerReady"
         | "NtQueryInformationWorkerFactory"
         | "NtSetTimer"
+        | "NtSetTimerEx"
         | "NtSetTimer2"
         | "NtCancelTimer"
         | "NtCancelTimer2" => STATUS_SUCCESS,
@@ -5837,5 +8065,122 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_NOT_IMPLEMENTED
         }
+    }
+}
+
+pub fn create_manual_event() -> u64 {
+    alloc_handle(NtObject::Event {
+        state: Arc::new((Mutex::new(false), Condvar::new())),
+        manual_reset: true,
+        shm_ptr: 0,
+    })
+}
+
+pub fn set_event(h: u64) -> bool {
+    if h == 0 {
+        return false;
+    }
+    ensure_remote_handle_imported(h);
+    let (found, assocs, shm_ptr) = with_nt(|st| {
+        let mut ok = false;
+        let mut sp = 0usize;
+        if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&h) {
+            ok = true;
+            sp = *shm_ptr;
+            let (lock, cvar) = &**state;
+            if let Ok(mut g) = lock.lock() {
+                *g = true;
+                cvar.notify_all();
+            }
+        }
+        (ok, st.event_wait_packets.remove(&h).unwrap_or_default(), sp)
+    });
+    if shm_ptr != 0 {
+        shm_event_set(shm_ptr);
+    }
+    for a in assocs {
+        post_iocp_and_wake(&a.iocp, (a.key_ctx, a.apc_ctx, a.status, a.info));
+    }
+    found
+}
+
+pub fn reset_event(h: u64) -> bool {
+    if h == 0 {
+        return false;
+    }
+    ensure_remote_handle_imported(h);
+    with_nt(|st| {
+        if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&h) {
+            if *shm_ptr != 0 {
+                shm_event_reset(*shm_ptr);
+            }
+            let (lock, _) = &**state;
+            if let Ok(mut g) = lock.lock() {
+                *g = false;
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn close_event(h: u64) -> bool {
+    if h == 0 {
+        return false;
+    }
+    with_nt(|st| {
+        st.event_wait_packets.remove(&h);
+        st.handles.remove(&h).is_some()
+    })
+}
+
+pub fn wait_multiple_events(handles: &[u64], wait_all: bool, timeout_ms: u32) -> u32 {
+    if handles.is_empty() {
+        return 0xFFFF_FFFF;
+    }
+    let mut rel_100ns: i64 = -(timeout_ms as i64) * 10_000;
+    let timeout_ptr = if timeout_ms == u32::MAX {
+        0u64
+    } else {
+        (&mut rel_100ns as *mut i64) as u64
+    };
+    let args = [
+        handles.len() as u64,
+        handles.as_ptr() as u64,
+        u64::from(!wait_all), // WaitType: 0 = WaitAll, 1 = WaitAny
+        0,                    // Alertable
+        timeout_ptr,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let st = nt_wait_for_multiple_objects(&args);
+    if st == STATUS_TIMEOUT {
+        0x0000_0102 // WAIT_TIMEOUT
+    } else if st >= 0 {
+        st as u32
+    } else {
+        0xFFFF_FFFF // WAIT_FAILED
+    }
+}
+
+pub fn post_socket_iocp(sock: u64, ovl_ptr: u64, status: i32, bytes: usize, sync_success: bool) {
+    if ovl_ptr == 0 {
+        return;
+    }
+    let info = with_nt(|st| {
+        let iocp = st.file_iocps.get(&sock).cloned()?;
+        let modes = st.file_iocp_modes.get(&sock).copied().unwrap_or(0);
+        Some((iocp, modes))
+    });
+    if let Some(((q, key), modes)) = info {
+        if sync_success && (modes & 1) != 0 {
+            return; // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+        }
+        post_iocp_and_wake(&q, (key, ovl_ptr, status, bytes));
     }
 }

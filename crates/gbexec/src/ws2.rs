@@ -2,12 +2,143 @@
 //! backed directly by native Linux POSIX syscalls.
 
 use crate::runtime::{SudGuard, gethostname, write_wide_cstr};
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 use glassbone_pe::ImportSymbol;
+use std::collections::HashMap;
+use std::sync::{Mutex, Once, OnceLock};
 
-static LAST_WSA_ERR: AtomicI32 = AtomicI32::new(0);
+thread_local! {
+    static LAST_WSA_ERR: Cell<i32> = const { Cell::new(0) };
+}
 static WS2_TRACE_COUNT: AtomicI32 = AtomicI32::new(0);
+
+fn set_wsa_err(e: i32) {
+    LAST_WSA_ERR.with(|c| c.set(e));
+}
+
+fn get_wsa_err() -> i32 {
+    LAST_WSA_ERR.with(Cell::get)
+}
+
+#[derive(Clone, Copy)]
+struct WsaWatch {
+    event: u64,
+    mask: i32,
+    fired: i32,
+    connect_called: bool,
+}
+
+static WSA_WATCHES: OnceLock<Mutex<HashMap<i32, WsaWatch>>> = OnceLock::new();
+static WSA_POLL_THREAD: Once = Once::new();
+
+fn wsa_watches() -> &'static Mutex<HashMap<i32, WsaWatch>> {
+    WSA_WATCHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_wsa_poll_thread() {
+    WSA_POLL_THREAD.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("gb-wsa-poll".into())
+            .spawn(|| {
+                loop {
+                    let snapshot: Vec<(i32, u64, i32)> = {
+                        let g = wsa_watches().lock().unwrap();
+                        g.iter()
+                            .filter_map(|(&fd, w)| {
+                                let mut rem = w.mask & !w.fired;
+                                if !w.connect_called {
+                                    rem &= !0x10; // do not poll FD_CONNECT before connect() is called
+                                }
+                                if rem != 0 && w.event != 0 {
+                                    Some((fd, w.event, rem))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if snapshot.is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    let mut pfds: Vec<PollFd> = snapshot
+                        .iter()
+                        .map(|&(fd, _, rem)| {
+                            let mut ev = 0i16;
+                            if (rem & (0x01 | 0x08 | 0x20)) != 0 {
+                                ev |= 0x0001; // POLLIN
+                            }
+                            if (rem & (0x02 | 0x10)) != 0 {
+                                ev |= 0x0004; // POLLOUT
+                            }
+                            if (rem & 0x04) != 0 {
+                                ev |= 0x0002; // POLLPRI
+                            }
+                            PollFd {
+                                fd,
+                                events: ev,
+                                revents: 0,
+                            }
+                        })
+                        .collect();
+                    let rc = unsafe { posix_poll(pfds.as_mut_ptr(), pfds.len() as u64, 5) };
+                    if rc <= 0 {
+                        continue;
+                    }
+                    let mut to_signal: Vec<u64> = Vec::new();
+                    {
+                        let mut g = wsa_watches().lock().unwrap();
+                        for (idx, p) in pfds.iter().enumerate() {
+                            if p.revents == 0 {
+                                continue;
+                            }
+                            let (fd, ev_h, rem) = snapshot[idx];
+                            if (p.revents & 0x0020) != 0 {
+                                // POLLNVAL: socket closed
+                                g.remove(&fd);
+                                continue;
+                            }
+                            let mut trig = 0i32;
+                            if (p.revents & (0x0001 | 0x0010 | 0x0008)) != 0 {
+                                trig |= rem & (0x01 | 0x08 | 0x20);
+                            }
+                            if (p.revents & (0x0004 | 0x0008 | 0x0010)) != 0 {
+                                trig |= rem & (0x02 | 0x10);
+                            }
+                            if (p.revents & 0x0002) != 0 {
+                                trig |= rem & 0x04;
+                            }
+                            if trig != 0 {
+                                if let Some(w) = g.get_mut(&fd) {
+                                    w.fired |= trig;
+                                }
+                                to_signal.push(ev_h);
+                            }
+                        }
+                    }
+                    for ev_h in to_signal {
+                        crate::nt_syscalls::set_event(ev_h);
+                    }
+                }
+            });
+    });
+}
+
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u64,
+    h_event: u64,
+}
+
+#[repr(C)]
+struct WinWsaNetworkEvents {
+    l_network_events: i32,
+    i_error_code: [i32; 10],
+}
 
 fn ws2_trace_on() -> bool {
     crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
@@ -59,6 +190,14 @@ unsafe extern "C" {
         optval: *mut c_void,
         optlen: *mut u32,
     ) -> i32;
+    #[link_name = "setsockopt"]
+    fn posix_setsockopt(
+        fd: i32,
+        level: i32,
+        optname: i32,
+        optval: *const c_void,
+        optlen: u32,
+    ) -> i32;
     #[link_name = "shutdown"]
     fn posix_shutdown(fd: i32, how: i32) -> i32;
     #[link_name = "ioctl"]
@@ -76,6 +215,22 @@ unsafe extern "C" {
     ) -> i32;
     #[link_name = "freeaddrinfo"]
     fn posix_freeaddrinfo(res: *mut LinuxAddrInfo);
+    #[link_name = "getifaddrs"]
+    fn posix_getifaddrs(ifap: *mut *mut LinuxIfAddrs) -> i32;
+    #[link_name = "freeifaddrs"]
+    fn posix_freeifaddrs(ifa: *mut LinuxIfAddrs);
+}
+
+#[repr(C)]
+struct LinuxIfAddrs {
+    ifa_next: *mut LinuxIfAddrs,
+    ifa_name: *const u8,
+    ifa_flags: u32,
+    _pad: u32,
+    ifa_addr: *const u8,
+    ifa_netmask: *const u8,
+    ifa_ifu: *const u8,
+    ifa_data: *mut c_void,
 }
 
 #[repr(C)]
@@ -107,12 +262,22 @@ struct WsaBuf {
 
 fn posix_errno_to_wsa(err: i32) -> i32 {
     match err {
+        0 => 0,
+        9 => 10038,        // EBADF -> WSAENOTSOCK
         11 | 115 => 10035, // EAGAIN / EWOULDBLOCK / EINPROGRESS -> WSAEWOULDBLOCK
-        111 => 10061,      // ECONNREFUSED
-        104 => 10054,      // ECONNRESET
+        22 => 10022,       // EINVAL -> WSAEINVAL
+        32 => 10054,       // EPIPE -> WSAECONNRESET
+        98 => 10048,       // EADDRINUSE -> WSAEADDRINUSE
+        99 => 10049,       // EADDRNOTAVAIL -> WSAEADDRNOTAVAIL
         101 => 10051,      // ENETUNREACH
-        110 => 10060,      // ETIMEDOUT
+        103 => 10053,      // ECONNABORTED
+        104 => 10054,      // ECONNRESET
         106 => 10056,      // EISCONN
+        107 => 10057,      // ENOTCONN
+        110 => 10060,      // ETIMEDOUT
+        111 => 10061,      // ECONNREFUSED
+        113 => 10065,      // EHOSTUNREACH
+        114 => 10037,      // EALREADY
         _ => 10050,
     }
 }
@@ -178,7 +343,7 @@ extern "win64" fn ws2_wsa_cleanup() -> i32 {
 }
 
 extern "win64" fn ws2_wsa_get_last_error() -> i32 {
-    let e = LAST_WSA_ERR.load(Ordering::Relaxed);
+    let e = get_wsa_err();
     if ws2_trace_on() {
         let _g = SudGuard::enter();
         eprintln!("[gbexec-ws2] WSAGetLastError() -> {e}");
@@ -187,7 +352,7 @@ extern "win64" fn ws2_wsa_get_last_error() -> i32 {
 }
 
 extern "win64" fn ws2_wsa_set_last_error(err: i32) {
-    LAST_WSA_ERR.store(err, Ordering::Relaxed);
+    set_wsa_err(err);
 }
 
 extern "win64" fn ws2_socket(af: i32, ty: i32, proto: i32) -> u64 {
@@ -199,7 +364,7 @@ extern "win64" fn ws2_socket(af: i32, ty: i32, proto: i32) -> u64 {
     };
     let fd = unsafe { posix_socket(linux_af, ty, proto) };
     if fd < 0 {
-        LAST_WSA_ERR.store(10047, Ordering::Relaxed);
+        set_wsa_err(10047);
         u64::MAX
     } else {
         fd as u64
@@ -208,6 +373,9 @@ extern "win64" fn ws2_socket(af: i32, ty: i32, proto: i32) -> u64 {
 
 extern "win64" fn ws2_closesocket(s: u64) -> i32 {
     let _g = SudGuard::enter();
+    if let Ok(mut g) = wsa_watches().lock() {
+        g.remove(&(s as i32));
+    }
     unsafe { posix_close(s as i32) }
 }
 
@@ -227,7 +395,7 @@ unsafe extern "win64" fn ws2_bind(s: u64, name: *const c_void, namelen: i32) -> 
     let rc = unsafe { posix_bind(s as i32, tmp.as_ptr() as *const c_void, n as u32) };
     if rc < 0 {
         let err = unsafe { *errno_location() };
-        LAST_WSA_ERR.store(posix_errno_to_wsa(err), Ordering::Relaxed);
+        set_wsa_err(posix_errno_to_wsa(err));
     }
     rc
 }
@@ -247,6 +415,12 @@ unsafe extern "win64" fn ws2_connect(s: u64, name: *const c_void, namelen: i32) 
     }
     const SYS_CONNECT: i64 = 42;
     let rc = unsafe { crate::runtime::syscall(SYS_CONNECT, s as i32, tmp.as_ptr(), n as u32) };
+    if let Ok(mut g) = wsa_watches().lock()
+        && let Some(w) = g.get_mut(&(s as i32))
+    {
+        w.connect_called = true;
+        w.fired &= !0x10;
+    }
     let tid = unsafe { crate::runtime::syscall(186) };
     if rc < 0 {
         let err = unsafe { *errno_location() };
@@ -254,15 +428,418 @@ unsafe extern "win64" fn ws2_connect(s: u64, name: *const c_void, namelen: i32) 
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             eprintln!("[gbexec-ws2] connect(tid={tid}, fd={s}) -> -1 errno={err} wsa={wsa}");
         }
-        LAST_WSA_ERR.store(wsa, Ordering::Relaxed);
+        set_wsa_err(wsa);
         -1
     } else {
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             eprintln!("[gbexec-ws2] connect(tid={tid}, fd={s}) -> OK");
         }
-        LAST_WSA_ERR.store(0, Ordering::Relaxed);
+        set_wsa_err(0);
         0
     }
+}
+
+unsafe extern "win64" fn ws2_connect_ex(
+    s: u64,
+    name: *const c_void,
+    namelen: i32,
+    send_buf: *const c_void,
+    send_len: u32,
+    bytes_sent: *mut u32,
+    ovl: *mut WinOverlapped,
+) -> i32 {
+    let _g = SudGuard::enter();
+    let rc = unsafe { ws2_connect(s, name, namelen) };
+    if rc == 0 {
+        let mut sent = 0u32;
+        if !send_buf.is_null() && send_len > 0 {
+            let n = unsafe { posix_send(s as i32, send_buf, send_len as usize, 0) };
+            if n > 0 {
+                sent = n as u32;
+            }
+        }
+        if !bytes_sent.is_null() {
+            unsafe { *bytes_sent = sent };
+        }
+        if !ovl.is_null() {
+            unsafe {
+                (*ovl).internal = 0;
+                (*ovl).internal_high = sent as usize;
+                let ev = (*ovl).h_event;
+                if (ev & !1) != 0 {
+                    crate::nt_syscalls::set_event(ev & !1);
+                }
+                if (ev & 1) == 0 {
+                    crate::nt_syscalls::post_socket_iocp(s, ovl as u64, 0, sent as usize, true);
+                }
+            }
+        }
+        return 1;
+    }
+    if get_wsa_err() == 10035 && !ovl.is_null() {
+        // WSAEWOULDBLOCK on ConnectEx -> complete asynchronously via IOCP/event
+        const SYS_DUP: i64 = 32;
+        const SYS_CLOSE: i64 = 3;
+        unsafe {
+            (*ovl).internal = 0x103; // STATUS_PENDING
+            (*ovl).internal_high = 0;
+            let ev = (*ovl).h_event & !1;
+            if ev != 0 {
+                crate::nt_syscalls::reset_event(ev);
+            }
+        }
+        let dup_fd = unsafe { crate::runtime::syscall(SYS_DUP, s as i32) as i32 };
+        let ovl_addr = ovl as usize;
+        let sb_addr = send_buf as usize;
+        if dup_fd >= 0 {
+            let _ = std::thread::Builder::new()
+                .name("gb-wsa-connex".into())
+                .spawn(move || {
+                    let mut pfd = PollFd {
+                        fd: dup_fd,
+                        events: 0x0004, // POLLOUT
+                        revents: 0,
+                    };
+                    let _ = unsafe { posix_poll(&mut pfd, 1, 30_000) };
+                    let mut lerr: i32 = 0;
+                    let mut llen: u32 = 4;
+                    let _ = unsafe {
+                        posix_getsockopt(
+                            dup_fd,
+                            1,
+                            4,
+                            (&mut lerr as *mut i32) as *mut c_void,
+                            &mut llen,
+                        )
+                    };
+                    let mut sent = 0usize;
+                    let status = if lerr == 0 {
+                        if sb_addr != 0 && send_len > 0 {
+                            let n = unsafe {
+                                posix_send(dup_fd, sb_addr as *const c_void, send_len as usize, 0)
+                            };
+                            if n > 0 {
+                                sent = n as usize;
+                            }
+                        }
+                        0i32
+                    } else {
+                        0xC000_0236u32 as i32 // STATUS_CONNECTION_REFUSED
+                    };
+                    unsafe { crate::runtime::syscall(SYS_CLOSE, dup_fd) };
+                    let o = ovl_addr as *mut WinOverlapped;
+                    unsafe {
+                        (*o).internal_high = sent;
+                        (*o).internal = (status as u32) as usize;
+                        let ev = (*o).h_event;
+                        if (ev & !1) != 0 {
+                            crate::nt_syscalls::set_event(ev & !1);
+                        }
+                        if (ev & 1) == 0 {
+                            crate::nt_syscalls::post_socket_iocp(
+                                s,
+                                ovl_addr as u64,
+                                status,
+                                sent,
+                                false,
+                            );
+                        }
+                    }
+                });
+        }
+        set_wsa_err(997); // WSA_IO_PENDING
+        return 0;
+    }
+    0
+}
+
+fn fill_acceptex_addrs(
+    accept_fd: i32,
+    out_buf: *mut u8,
+    recv_len: usize,
+    local_len: usize,
+    remote_len: usize,
+) {
+    if out_buf.is_null() {
+        return;
+    }
+    let fix_fam = |buf: &mut [u8]| {
+        if buf.len() >= 2 && u16::from_le_bytes([buf[0], buf[1]]) == 10 {
+            let wf = 23u16.to_le_bytes();
+            buf[0] = wf[0];
+            buf[1] = wf[1];
+        }
+    };
+    if local_len >= 16 {
+        let mut lbuf = [0u8; 128];
+        let mut llen = lbuf.len().min(local_len) as u32;
+        if unsafe { posix_getsockname(accept_fd, lbuf.as_mut_ptr() as *mut c_void, &mut llen) } == 0
+        {
+            fix_fam(&mut lbuf);
+            let copy_n = (llen as usize).min(local_len);
+            unsafe {
+                core::ptr::write_bytes(out_buf.add(recv_len), 0, local_len);
+                core::ptr::copy_nonoverlapping(lbuf.as_ptr(), out_buf.add(recv_len), copy_n);
+            }
+        }
+    }
+    if remote_len >= 16 {
+        let mut rbuf = [0u8; 128];
+        let mut rlen = rbuf.len().min(remote_len) as u32;
+        if unsafe { posix_getpeername(accept_fd, rbuf.as_mut_ptr() as *mut c_void, &mut rlen) } == 0
+        {
+            fix_fam(&mut rbuf);
+            let copy_n = (rlen as usize).min(remote_len);
+            unsafe {
+                core::ptr::write_bytes(out_buf.add(recv_len + local_len), 0, remote_len);
+                core::ptr::copy_nonoverlapping(
+                    rbuf.as_ptr(),
+                    out_buf.add(recv_len + local_len),
+                    copy_n,
+                );
+            }
+        }
+    }
+}
+
+unsafe extern "win64" fn ws2_accept_ex(
+    listen_sock: u64,
+    accept_sock: u64,
+    out_buf: *mut u8,
+    recv_len: u32,
+    local_len: u32,
+    remote_len: u32,
+    bytes_recvd: *mut u32,
+    ovl: *mut WinOverlapped,
+) -> i32 {
+    let _g = SudGuard::enter();
+    const SYS_DUP: i64 = 32;
+    const SYS_DUP2: i64 = 33;
+    const SYS_CLOSE: i64 = 3;
+    const MSG_DONTWAIT: i32 = 0x40;
+
+    if ovl.is_null() {
+        set_wsa_err(10022);
+        return 0;
+    }
+
+    // Check if an incoming connection is already queued on listen_sock
+    let mut pfd = PollFd {
+        fd: listen_sock as i32,
+        events: 0x0001, // POLLIN
+        revents: 0,
+    };
+    let ready = unsafe { posix_poll(&mut pfd, 1, 0) };
+    if ready > 0 && (pfd.revents & 0x0001) != 0 {
+        let accepted = unsafe {
+            posix_accept(
+                listen_sock as i32,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if accepted >= 0 {
+            unsafe {
+                crate::runtime::syscall(SYS_DUP2, accepted, accept_sock as i32);
+                crate::runtime::syscall(SYS_CLOSE, accepted);
+            }
+            let mut got = 0usize;
+            if recv_len > 0 && !out_buf.is_null() {
+                let n = unsafe {
+                    posix_recv(
+                        accept_sock as i32,
+                        out_buf as *mut c_void,
+                        recv_len as usize,
+                        MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    got = n as usize;
+                }
+            }
+            fill_acceptex_addrs(
+                accept_sock as i32,
+                out_buf,
+                recv_len as usize,
+                local_len as usize,
+                remote_len as usize,
+            );
+            if !bytes_recvd.is_null() {
+                unsafe { *bytes_recvd = got as u32 };
+            }
+            unsafe {
+                (*ovl).internal = 0;
+                (*ovl).internal_high = got;
+                let ev = (*ovl).h_event;
+                if (ev & !1) != 0 {
+                    crate::nt_syscalls::set_event(ev & !1);
+                }
+                if (ev & 1) == 0 {
+                    crate::nt_syscalls::post_socket_iocp(listen_sock, ovl as u64, 0, got, true);
+                }
+            }
+            return 1;
+        }
+    }
+
+    // Async pending AcceptEx: wait in background thread and post to listen_sock's IOCP
+    unsafe {
+        (*ovl).internal = 0x103; // STATUS_PENDING
+        (*ovl).internal_high = 0;
+        let ev = (*ovl).h_event & !1;
+        if ev != 0 {
+            crate::nt_syscalls::reset_event(ev);
+        }
+    }
+    let dup_listen = unsafe { crate::runtime::syscall(SYS_DUP, listen_sock as i32) as i32 };
+    if dup_listen < 0 {
+        set_wsa_err(10038);
+        return 0;
+    }
+    let out_addr = out_buf as usize;
+    let ovl_addr = ovl as usize;
+    let _ = std::thread::Builder::new()
+        .name("gb-wsa-acceptex".into())
+        .spawn(move || {
+            let mut accepted = -1i32;
+            loop {
+                let mut lp = PollFd {
+                    fd: dup_listen,
+                    events: 0x0001,
+                    revents: 0,
+                };
+                let rc = unsafe { posix_poll(&mut lp, 1, 200) };
+                if rc < 0 || (lp.revents & (0x0020 | 0x0008 | 0x0010)) != 0 {
+                    break;
+                }
+                if rc > 0 && (lp.revents & 0x0001) != 0 {
+                    accepted = unsafe {
+                        posix_accept(dup_listen, core::ptr::null_mut(), core::ptr::null_mut())
+                    };
+                    if accepted >= 0 {
+                        break;
+                    }
+                    let err = unsafe { *errno_location() };
+                    if err != 11 && err != 4 {
+                        break;
+                    }
+                }
+            }
+            unsafe { crate::runtime::syscall(SYS_CLOSE, dup_listen) };
+            let (status, got) = if accepted >= 0 {
+                unsafe {
+                    crate::runtime::syscall(SYS_DUP2, accepted, accept_sock as i32);
+                    crate::runtime::syscall(SYS_CLOSE, accepted);
+                }
+                let mut nbytes = 0usize;
+                if recv_len > 0 && out_addr != 0 {
+                    let mut rp = PollFd {
+                        fd: accept_sock as i32,
+                        events: 0x0001,
+                        revents: 0,
+                    };
+                    let _ = unsafe { posix_poll(&mut rp, 1, 30_000) };
+                    let n = unsafe {
+                        posix_recv(
+                            accept_sock as i32,
+                            out_addr as *mut c_void,
+                            recv_len as usize,
+                            0,
+                        )
+                    };
+                    if n > 0 {
+                        nbytes = n as usize;
+                    }
+                }
+                fill_acceptex_addrs(
+                    accept_sock as i32,
+                    out_addr as *mut u8,
+                    recv_len as usize,
+                    local_len as usize,
+                    remote_len as usize,
+                );
+                (0i32, nbytes)
+            } else {
+                (0xC000_0120u32 as i32, 0usize) // STATUS_CANCELLED
+            };
+            let o = ovl_addr as *mut WinOverlapped;
+            unsafe {
+                (*o).internal_high = got;
+                (*o).internal = (status as u32) as usize;
+                let ev = (*o).h_event;
+                if (ev & !1) != 0 {
+                    crate::nt_syscalls::set_event(ev & !1);
+                }
+                if (ev & 1) == 0 {
+                    crate::nt_syscalls::post_socket_iocp(
+                        listen_sock,
+                        ovl_addr as u64,
+                        status,
+                        got,
+                        false,
+                    );
+                }
+            }
+        });
+    set_wsa_err(997); // WSA_IO_PENDING
+    0
+}
+
+unsafe extern "win64" fn ws2_get_accept_ex_sockaddrs(
+    out_buf: *mut u8,
+    recv_len: u32,
+    local_len: u32,
+    _remote_len: u32,
+    local_sa: *mut *mut u8,
+    local_sa_len: *mut i32,
+    remote_sa: *mut *mut u8,
+    remote_sa_len: *mut i32,
+) {
+    if out_buf.is_null() {
+        return;
+    }
+    let lptr = unsafe { out_buf.add(recv_len as usize) };
+    let rptr = unsafe { out_buf.add(recv_len as usize + local_len as usize) };
+    let sa_sz = |p: *const u8| -> i32 {
+        let fam = unsafe { u16::from_le_bytes([*p, *p.add(1)]) };
+        if fam == 23 { 28 } else { 16 }
+    };
+    if !local_sa.is_null() {
+        unsafe { *local_sa = lptr };
+    }
+    if !local_sa_len.is_null() {
+        unsafe { *local_sa_len = sa_sz(lptr) };
+    }
+    if !remote_sa.is_null() {
+        unsafe { *remote_sa = rptr };
+    }
+    if !remote_sa_len.is_null() {
+        unsafe { *remote_sa_len = sa_sz(rptr) };
+    }
+}
+
+unsafe extern "win64" fn ws2_disconnect_ex(
+    s: u64,
+    ovl: *mut WinOverlapped,
+    _flags: u32,
+    _reserved: u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    let _ = unsafe { posix_shutdown(s as i32, 2) };
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = 0;
+            let ev = (*ovl).h_event;
+            if (ev & !1) != 0 {
+                crate::nt_syscalls::set_event(ev & !1);
+            }
+            if (ev & 1) == 0 {
+                crate::nt_syscalls::post_socket_iocp(s, ovl as u64, 0, 0, true);
+            }
+        }
+    }
+    1
 }
 
 extern "win64" fn ws2_ext_stub(a0: u64, a1: u64, _a2: u64, _a3: u64) -> i32 {
@@ -270,24 +847,70 @@ extern "win64" fn ws2_ext_stub(a0: u64, a1: u64, _a2: u64, _a3: u64) -> i32 {
         let _g = SudGuard::enter();
         eprintln!("[gbexec-ws2] ws2_ext_stub(a0={a0:#x}, a1={a1:#x})");
     }
-    LAST_WSA_ERR.store(10057, Ordering::Relaxed);
+    set_wsa_err(10057);
     0
 }
 
 unsafe extern "win64" fn ws2_wsa_ioctl(
-    _s: u64,
+    s: u64,
     code: u32,
-    _in_buf: *const c_void,
-    _in_len: u32,
+    in_buf: *const c_void,
+    in_len: u32,
     out_buf: *mut c_void,
     out_len: u32,
     bytes_ret: *mut u32,
     _ovl: *mut c_void,
     _comp: *mut c_void,
 ) -> i32 {
+    let _g = SudGuard::enter();
+    // FIONREAD (0x4004667F)
+    if code == 0x4004_667F && !out_buf.is_null() && out_len >= 4 {
+        let mut avail: i32 = 0;
+        let rc = unsafe { posix_ioctl(s as i32, 0x541B, &mut avail as *mut i32) };
+        if rc == 0 {
+            unsafe {
+                *(out_buf as *mut u32) = avail.max(0) as u32;
+                if !bytes_ret.is_null() {
+                    *bytes_ret = 4;
+                }
+            }
+            return 0;
+        }
+    }
     // SIO_GET_EXTENSION_FUNCTION_POINTER (0xC8000006)
     if code == 0xC800_0006 && !out_buf.is_null() && out_len >= 8 {
-        let fn_ptr = ws2_ext_stub as *const () as usize as u64;
+        const WSAID_ACCEPTEX: [u8; 16] = [
+            0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48,
+            0xa1, 0x92,
+        ];
+        const WSAID_GETACCEPTEXSOCKADDRS: [u8; 16] = [
+            0xf2, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48,
+            0xa1, 0x92,
+        ];
+        const WSAID_CONNECTEX: [u8; 16] = [
+            0xb9, 0x07, 0xa2, 0x25, 0xf3, 0xdd, 0x60, 0x46, 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74,
+            0x06, 0x3e,
+        ];
+        const WSAID_DISCONNECTEX: [u8; 16] = [
+            0x11, 0x2e, 0xda, 0x7f, 0x30, 0x86, 0x6f, 0x43, 0xa0, 0x31, 0xf5, 0x36, 0xa6, 0xee,
+            0xc1, 0x57,
+        ];
+        let fn_ptr = if !in_buf.is_null() && in_len >= 16 {
+            let guid = unsafe { core::slice::from_raw_parts(in_buf as *const u8, 16) };
+            if guid == WSAID_ACCEPTEX {
+                ws2_accept_ex as *const () as usize as u64
+            } else if guid == WSAID_GETACCEPTEXSOCKADDRS {
+                ws2_get_accept_ex_sockaddrs as *const () as usize as u64
+            } else if guid == WSAID_CONNECTEX {
+                ws2_connect_ex as *const () as usize as u64
+            } else if guid == WSAID_DISCONNECTEX {
+                ws2_disconnect_ex as *const () as usize as u64
+            } else {
+                ws2_ext_stub as *const () as usize as u64
+            }
+        } else {
+            ws2_ext_stub as *const () as usize as u64
+        };
         unsafe {
             *(out_buf as *mut u64) = fn_ptr;
             if !bytes_ret.is_null() {
@@ -319,30 +942,38 @@ unsafe extern "win64" fn ws2_wsa_send(
     cnt: u32,
     sent_out: *mut u32,
     flags: u32,
-    _ovl: *mut c_void,
+    ovl: *mut WinOverlapped,
     _comp: *mut c_void,
 ) -> i32 {
     let _g = SudGuard::enter();
     if bufs.is_null() || cnt == 0 {
         return 0;
     }
+    const MSG_DONTWAIT: i32 = 0x40;
+    const MSG_NOSIGNAL: i32 = 0x4000;
     let mut total = 0u32;
+    let send_flags = (flags as i32) | MSG_NOSIGNAL | if !ovl.is_null() { MSG_DONTWAIT } else { 0 };
+    let mut pending_start_idx: Option<usize> = None;
     for i in 0..(cnt.min(16) as usize) {
         let b = unsafe { &*bufs.add(i) };
         if b.buf.is_null() || b.len == 0 {
             continue;
         }
-        let n = unsafe {
-            posix_send(
-                s as i32,
-                b.buf as *const c_void,
-                b.len as usize,
-                flags as i32,
-            )
-        };
+        let n = unsafe { posix_send(s as i32, b.buf as *const c_void, b.len as usize, send_flags) };
         if n < 0 {
             let err = unsafe { *errno_location() };
-            LAST_WSA_ERR.store(posix_errno_to_wsa(err), Ordering::Relaxed);
+            if err == 11 {
+                if let Ok(mut g) = wsa_watches().lock()
+                    && let Some(w) = g.get_mut(&(s as i32))
+                {
+                    w.fired &= !0x02; // re-arm FD_WRITE
+                }
+                if total == 0 && !ovl.is_null() {
+                    pending_start_idx = Some(i);
+                    break;
+                }
+            }
+            set_wsa_err(posix_errno_to_wsa(err));
             if total > 0 {
                 break;
             }
@@ -350,8 +981,84 @@ unsafe extern "win64" fn ws2_wsa_send(
         }
         total = total.saturating_add(n as u32);
     }
+    if let Some(start_idx) = pending_start_idx {
+        // Async OVERLAPPED WSASend: complete on background poll thread + IOCP/event
+        const SYS_DUP: i64 = 32;
+        const SYS_CLOSE: i64 = 3;
+        let b = unsafe { &*bufs.add(start_idx) };
+        let data = unsafe { core::slice::from_raw_parts(b.buf, b.len as usize) }.to_vec();
+        unsafe {
+            (*ovl).internal = 0x103; // STATUS_PENDING
+            (*ovl).internal_high = 0;
+            let ev = (*ovl).h_event & !1;
+            if ev != 0 {
+                crate::nt_syscalls::reset_event(ev);
+            }
+        }
+        let dup_fd = unsafe { crate::runtime::syscall(SYS_DUP, s as i32) as i32 };
+        let ovl_addr = ovl as usize;
+        if dup_fd >= 0 {
+            let _ = std::thread::Builder::new()
+                .name("gb-wsa-send".into())
+                .spawn(move || {
+                    let mut pfd = PollFd {
+                        fd: dup_fd,
+                        events: 0x0004, // POLLOUT
+                        revents: 0,
+                    };
+                    let _ = unsafe { posix_poll(&mut pfd, 1, 30_000) };
+                    let n = unsafe {
+                        posix_send(
+                            dup_fd,
+                            data.as_ptr() as *const c_void,
+                            data.len(),
+                            MSG_NOSIGNAL,
+                        )
+                    };
+                    unsafe { crate::runtime::syscall(SYS_CLOSE, dup_fd) };
+                    let (status, bytes) = if n >= 0 {
+                        (0i32, n as usize)
+                    } else {
+                        (0xC000_020Du32 as i32, 0usize) // STATUS_CONNECTION_RESET
+                    };
+                    let o = ovl_addr as *mut WinOverlapped;
+                    unsafe {
+                        (*o).internal_high = bytes;
+                        (*o).internal = (status as u32) as usize;
+                        let ev = (*o).h_event;
+                        if (ev & !1) != 0 {
+                            crate::nt_syscalls::set_event(ev & !1);
+                        }
+                        if (ev & 1) == 0 {
+                            crate::nt_syscalls::post_socket_iocp(
+                                s,
+                                ovl_addr as u64,
+                                status,
+                                bytes,
+                                false,
+                            );
+                        }
+                    }
+                });
+        }
+        set_wsa_err(997); // WSA_IO_PENDING
+        return -1;
+    }
     if !sent_out.is_null() {
         unsafe { *sent_out = total };
+    }
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = total as usize;
+            let ev = (*ovl).h_event;
+            if (ev & !1) != 0 {
+                crate::nt_syscalls::set_event(ev & !1);
+            }
+            if (ev & 1) == 0 {
+                crate::nt_syscalls::post_socket_iocp(s, ovl as u64, 0, total as usize, true);
+            }
+        }
     }
     if ws2_trace_on() {
         eprintln!("[gbexec-ws2] WSASend(fd={s}, cnt={cnt}) -> {total}");
@@ -365,7 +1072,7 @@ unsafe extern "win64" fn ws2_wsa_recv(
     cnt: u32,
     recvd_out: *mut u32,
     _flags: *mut u32,
-    _ovl: *mut c_void,
+    ovl: *mut WinOverlapped,
     _comp: *mut c_void,
 ) -> i32 {
     let _g = SudGuard::enter();
@@ -376,19 +1083,139 @@ unsafe extern "win64" fn ws2_wsa_recv(
     if b.buf.is_null() || b.len == 0 {
         return 0;
     }
-    let n = unsafe { posix_recv(s as i32, b.buf as *mut c_void, b.len as usize, 0) };
+    const MSG_DONTWAIT: i32 = 0x40;
+    let rflags = if !ovl.is_null() { MSG_DONTWAIT } else { 0 };
+    let n = unsafe { posix_recv(s as i32, b.buf as *mut c_void, b.len as usize, rflags) };
     if n < 0 {
         let err = unsafe { *errno_location() };
-        LAST_WSA_ERR.store(posix_errno_to_wsa(err), Ordering::Relaxed);
+        if err == 11 {
+            if let Ok(mut g) = wsa_watches().lock()
+                && let Some(w) = g.get_mut(&(s as i32))
+            {
+                w.fired &= !0x01; // re-arm FD_READ
+            }
+            if !ovl.is_null() {
+                // Async OVERLAPPED WSARecv: wait on background poll thread + IOCP/event
+                const SYS_DUP: i64 = 32;
+                const SYS_CLOSE: i64 = 3;
+                unsafe {
+                    (*ovl).internal = 0x103; // STATUS_PENDING
+                    (*ovl).internal_high = 0;
+                    let ev = (*ovl).h_event & !1;
+                    if ev != 0 {
+                        crate::nt_syscalls::reset_event(ev);
+                    }
+                }
+                let dup_fd = unsafe { crate::runtime::syscall(SYS_DUP, s as i32) as i32 };
+                let buf_addr = b.buf as usize;
+                let buf_len = b.len as usize;
+                let ovl_addr = ovl as usize;
+                if dup_fd >= 0 {
+                    let _ = std::thread::Builder::new()
+                        .name("gb-wsa-recv".into())
+                        .spawn(move || {
+                            let mut pfd = PollFd {
+                                fd: dup_fd,
+                                events: 0x0001, // POLLIN
+                                revents: 0,
+                            };
+                            let _ = unsafe { posix_poll(&mut pfd, 1, 60_000) };
+                            let got =
+                                unsafe { posix_recv(dup_fd, buf_addr as *mut c_void, buf_len, 0) };
+                            unsafe { crate::runtime::syscall(SYS_CLOSE, dup_fd) };
+                            let (status, bytes) = if got >= 0 {
+                                (0i32, got as usize)
+                            } else {
+                                (0xC000_020Du32 as i32, 0usize)
+                            };
+                            let o = ovl_addr as *mut WinOverlapped;
+                            unsafe {
+                                (*o).internal_high = bytes;
+                                (*o).internal = (status as u32) as usize;
+                                let ev = (*o).h_event;
+                                if (ev & !1) != 0 {
+                                    crate::nt_syscalls::set_event(ev & !1);
+                                }
+                                if (ev & 1) == 0 {
+                                    crate::nt_syscalls::post_socket_iocp(
+                                        s,
+                                        ovl_addr as u64,
+                                        status,
+                                        bytes,
+                                        false,
+                                    );
+                                }
+                            }
+                        });
+                }
+                set_wsa_err(997); // WSA_IO_PENDING
+                return -1;
+            }
+        }
+        set_wsa_err(posix_errno_to_wsa(err));
         return -1;
     }
     if !recvd_out.is_null() {
         unsafe { *recvd_out = n as u32 };
     }
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = n as usize;
+            let ev = (*ovl).h_event;
+            if (ev & !1) != 0 {
+                crate::nt_syscalls::set_event(ev & !1);
+            }
+            if (ev & 1) == 0 {
+                crate::nt_syscalls::post_socket_iocp(s, ovl as u64, 0, n as usize, true);
+            }
+        }
+    }
     if ws2_trace_on() {
         eprintln!("[gbexec-ws2] WSARecv(fd={s}) -> {n}");
     }
     0
+}
+
+unsafe extern "win64" fn ws2_wsa_get_overlapped_result(
+    _s: u64,
+    ovl: *mut WinOverlapped,
+    transfer: *mut u32,
+    f_wait: i32,
+    flags: *mut u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if ovl.is_null() {
+        set_wsa_err(10022);
+        return 0;
+    }
+    let mut internal = unsafe { core::ptr::read_volatile(&(*ovl).internal) };
+    if internal == 0x103 {
+        if f_wait == 0 {
+            set_wsa_err(996); // WSA_IO_INCOMPLETE
+            return 0;
+        }
+        for _ in 0..6000 {
+            internal = unsafe { core::ptr::read_volatile(&(*ovl).internal) };
+            if internal != 0x103 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let bytes = unsafe { core::ptr::read_volatile(&(*ovl).internal_high) };
+    if !transfer.is_null() {
+        unsafe { *transfer = bytes as u32 };
+    }
+    if !flags.is_null() {
+        unsafe { *flags = 0 };
+    }
+    if (internal as i32) < 0 {
+        set_wsa_err(10054);
+        0
+    } else {
+        1
+    }
 }
 
 #[repr(C)]
@@ -426,10 +1253,7 @@ unsafe extern "win64" fn ws2_wsa_poll(fds: *mut WinPollFd, nfds: u32, timeout: i
     }
     let rc = unsafe { posix_poll(pfds.as_mut_ptr(), pfds.len() as u64, timeout.min(1000)) };
     if rc < 0 {
-        LAST_WSA_ERR.store(
-            posix_errno_to_wsa(unsafe { *errno_location() }),
-            Ordering::Relaxed,
-        );
+        set_wsa_err(posix_errno_to_wsa(unsafe { *errno_location() }));
         return -1;
     }
     for (i, p) in pfds.iter().enumerate() {
@@ -455,11 +1279,150 @@ unsafe extern "win64" fn ws2_wsa_poll(fds: *mut WinPollFd, nfds: u32, timeout: i
 }
 
 extern "win64" fn ws2_wsa_create_event() -> *mut c_void {
-    0x2FFF_0001usize as *mut c_void
+    let _g = SudGuard::enter();
+    crate::nt_syscalls::create_manual_event() as usize as *mut c_void
 }
 
-extern "win64" fn ws2_wsa_ret_one(_a: u64) -> i32 {
-    1
+extern "win64" fn ws2_wsa_close_event(h: u64) -> i32 {
+    let _g = SudGuard::enter();
+    i32::from(crate::nt_syscalls::close_event(h))
+}
+
+extern "win64" fn ws2_wsa_set_event(h: u64) -> i32 {
+    let _g = SudGuard::enter();
+    i32::from(crate::nt_syscalls::set_event(h))
+}
+
+extern "win64" fn ws2_wsa_reset_event(h: u64) -> i32 {
+    let _g = SudGuard::enter();
+    i32::from(crate::nt_syscalls::reset_event(h))
+}
+
+extern "win64" fn ws2_wsa_event_select(s: u64, h_event: u64, network_events: i32) -> i32 {
+    let _g = SudGuard::enter();
+    let fd = s as i32;
+    let mut nb: i32 = 1;
+    unsafe { posix_ioctl(fd, FIONBIO, &mut nb as *mut i32) };
+    if h_event == 0 || network_events == 0 {
+        if let Ok(mut g) = wsa_watches().lock() {
+            g.remove(&fd);
+        }
+        return 0;
+    }
+    ensure_wsa_poll_thread();
+    if let Ok(mut g) = wsa_watches().lock() {
+        g.insert(
+            fd,
+            WsaWatch {
+                event: h_event,
+                mask: network_events,
+                fired: 0,
+                connect_called: false,
+            },
+        );
+    }
+    0
+}
+
+unsafe extern "win64" fn ws2_wsa_enum_network_events(
+    s: u64,
+    h_event: u64,
+    out: *mut WinWsaNetworkEvents,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if h_event != 0 {
+        crate::nt_syscalls::reset_event(h_event);
+    }
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        (*out).l_network_events = 0;
+        (*out).i_error_code = [0; 10];
+    }
+    let fd = s as i32;
+    let (mask, fired) = {
+        let g = wsa_watches().lock().unwrap();
+        g.get(&fd)
+            .map(|w| (w.mask, w.fired))
+            .unwrap_or((0x3F, 0x3F))
+    };
+    let mut pfd = PollFd {
+        fd,
+        events: 0x0001 | 0x0004 | 0x0002,
+        revents: 0,
+    };
+    let _ = unsafe { posix_poll(&mut pfd, 1, 0) };
+    let mut lerr: i32 = 0;
+    let mut llen: u32 = 4;
+    let _ =
+        unsafe { posix_getsockopt(fd, 1, 4, (&mut lerr as *mut i32) as *mut c_void, &mut llen) };
+    let wsa_err = if lerr == 0 {
+        0
+    } else {
+        posix_errno_to_wsa(lerr)
+    };
+    let mut avail: i32 = 0;
+    let _ = unsafe { posix_ioctl(fd, 0x541B, &mut avail as *mut i32) };
+
+    let mut evs = 0i32;
+    let mut clear_connect = false;
+    if (mask & 0x10) != 0 && (pfd.revents & (0x0004 | 0x0008 | 0x0010)) != 0 {
+        // FD_CONNECT (bit 4)
+        evs |= 0x10;
+        unsafe { (*out).i_error_code[4] = wsa_err };
+        clear_connect = true;
+    }
+    if (mask & 0x08) != 0 && (pfd.revents & 0x0001) != 0 {
+        // FD_ACCEPT (bit 3)
+        evs |= 0x08;
+    }
+    if (mask & 0x01) != 0 && (pfd.revents & 0x0001) != 0 {
+        if avail > 0 {
+            evs |= 0x01; // FD_READ
+        } else if (mask & 0x20) != 0 {
+            evs |= 0x20; // FD_CLOSE (EOF)
+            unsafe { (*out).i_error_code[5] = wsa_err };
+        }
+    }
+    if (mask & 0x20) != 0 && (pfd.revents & (0x0010 | 0x0008)) != 0 {
+        evs |= 0x20; // FD_CLOSE
+        unsafe { (*out).i_error_code[5] = wsa_err };
+    }
+    if (mask & 0x02) != 0
+        && (pfd.revents & 0x0004) != 0
+        && ((fired & 0x02) != 0 || clear_connect)
+        && wsa_err == 0
+    {
+        evs |= 0x02; // FD_WRITE
+    }
+    unsafe { (*out).l_network_events = evs };
+
+    if let Ok(mut g) = wsa_watches().lock()
+        && let Some(w) = g.get_mut(&fd)
+    {
+        if clear_connect {
+            w.mask &= !0x10;
+            w.fired &= !0x10;
+        }
+        w.fired &= !(0x01 | 0x08 | 0x20);
+    }
+    0
+}
+
+unsafe extern "win64" fn ws2_wsa_wait_for_multiple_events(
+    count: u32,
+    events: *const u64,
+    wait_all: i32,
+    timeout: u32,
+    _alertable: i32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if events.is_null() || count == 0 {
+        return 0xFFFF_FFFF;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(events, (count as usize).min(64)) };
+    crate::nt_syscalls::wait_multiple_events(slice, wait_all != 0, timeout)
 }
 
 extern "win64" fn ws2_inet_addr(cp: *const u8) -> u32 {
@@ -479,14 +1442,20 @@ extern "win64" fn ws2_wsa_ret_zero(_a: u64) -> i32 {
 
 unsafe extern "win64" fn ws2_send(s: u64, buf: *const c_void, len: i32, flags: i32) -> i32 {
     let _g = SudGuard::enter();
-    let n = unsafe { posix_send(s as i32, buf, len.max(0) as usize, flags) };
+    let n = unsafe { posix_send(s as i32, buf, len.max(0) as usize, flags | 0x4000) };
     if n < 0 {
         let err = unsafe { *errno_location() };
+        if err == 11
+            && let Ok(mut g) = wsa_watches().lock()
+            && let Some(w) = g.get_mut(&(s as i32))
+        {
+            w.fired &= !0x02;
+        }
         let wsa = posix_errno_to_wsa(err);
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             eprintln!("[gbexec-ws2] send(fd={s}, len={len}) -> -1 errno={err} wsa={wsa}");
         }
-        LAST_WSA_ERR.store(wsa, Ordering::Relaxed);
+        set_wsa_err(wsa);
         -1
     } else {
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -501,11 +1470,17 @@ unsafe extern "win64" fn ws2_recv(s: u64, buf: *mut c_void, len: i32, flags: i32
     let n = unsafe { posix_recv(s as i32, buf, len.max(0) as usize, flags) };
     if n < 0 {
         let err = unsafe { *errno_location() };
+        if err == 11
+            && let Ok(mut g) = wsa_watches().lock()
+            && let Some(w) = g.get_mut(&(s as i32))
+        {
+            w.fired &= !0x01;
+        }
         let wsa = posix_errno_to_wsa(err);
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             eprintln!("[gbexec-ws2] recv(fd={s}, len={len}) -> -1 errno={err} wsa={wsa}");
         }
-        LAST_WSA_ERR.store(wsa, Ordering::Relaxed);
+        set_wsa_err(wsa);
         -1
     } else {
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -574,19 +1549,39 @@ unsafe extern "win64" fn ws2_accept(s: u64, addr: *mut c_void, len: *mut i32) ->
     let _g = SudGuard::enter();
     let fd = unsafe { posix_accept(s as i32, addr, len as *mut u32) };
     if fd < 0 {
-        LAST_WSA_ERR.store(
-            posix_errno_to_wsa(unsafe { *errno_location() }),
-            Ordering::Relaxed,
-        );
+        set_wsa_err(posix_errno_to_wsa(unsafe { *errno_location() }));
         u64::MAX
     } else {
+        if !addr.is_null() {
+            let b = addr as *mut u8;
+            let fam = unsafe { u16::from_le_bytes([*b, *b.add(1)]) };
+            if fam == 10 {
+                let wf = 23u16.to_le_bytes();
+                unsafe {
+                    *b = wf[0];
+                    *b.add(1) = wf[1];
+                }
+            }
+        }
         fd as u64
     }
 }
 
 unsafe extern "win64" fn ws2_getpeername(s: u64, addr: *mut c_void, len: *mut i32) -> i32 {
     let _g = SudGuard::enter();
-    unsafe { posix_getpeername(s as i32, addr, len as *mut u32) }
+    let rc = unsafe { posix_getpeername(s as i32, addr, len as *mut u32) };
+    if rc == 0 && !addr.is_null() {
+        let b = addr as *mut u8;
+        let fam = unsafe { u16::from_le_bytes([*b, *b.add(1)]) };
+        if fam == 10 {
+            let wf = 23u16.to_le_bytes();
+            unsafe {
+                *b = wf[0];
+                *b.add(1) = wf[1];
+            }
+        }
+    }
+    rc
 }
 
 extern "win64" fn ws2_shutdown(s: u64, how: i32) -> i32 {
@@ -596,20 +1591,52 @@ extern "win64" fn ws2_shutdown(s: u64, how: i32) -> i32 {
 
 unsafe extern "win64" fn ws2_ioctlsocket(s: u64, cmd: i32, argp: *mut u32) -> i32 {
     let _g = SudGuard::enter();
-    if (cmd as u32) == 0x8004_667E && !argp.is_null() {
-        let mut nb = unsafe { *argp as i32 };
-        return unsafe { posix_ioctl(s as i32, FIONBIO, &mut nb as *mut i32) };
+    if !argp.is_null() {
+        match cmd as u32 {
+            0x8004_667E => {
+                // FIONBIO
+                let mut nb = unsafe { *argp as i32 };
+                return unsafe { posix_ioctl(s as i32, FIONBIO, &mut nb as *mut i32) };
+            }
+            0x4004_667F => {
+                // FIONREAD
+                let mut avail: i32 = 0;
+                let rc = unsafe { posix_ioctl(s as i32, 0x541B, &mut avail as *mut i32) };
+                if rc == 0 {
+                    unsafe { *argp = avail.max(0) as u32 };
+                }
+                return rc;
+            }
+            _ => {}
+        }
     }
     0
 }
 
-extern "win64" fn ws2_setsockopt(
-    _s: u64,
-    _level: i32,
-    _optname: i32,
-    _optval: *const c_void,
-    _optlen: i32,
+unsafe extern "win64" fn ws2_setsockopt(
+    s: u64,
+    level: i32,
+    optname: i32,
+    optval: *const c_void,
+    optlen: i32,
 ) -> i32 {
+    let _g = SudGuard::enter();
+    if optval.is_null() || optlen <= 0 {
+        return 0;
+    }
+    let mapped = match (level, optname) {
+        (0xFFFF, 0x0004) => Some((1, 2)), // SOL_SOCKET, SO_REUSEADDR
+        (0xFFFF, 0x0008) => Some((1, 9)), // SOL_SOCKET, SO_KEEPALIVE
+        (0xFFFF, 0x0020) => Some((1, 6)), // SOL_SOCKET, SO_BROADCAST
+        (0xFFFF, 0x1001) => Some((1, 7)), // SOL_SOCKET, SO_SNDBUF
+        (0xFFFF, 0x1002) => Some((1, 8)), // SOL_SOCKET, SO_RCVBUF
+        (6, 1) => Some((6, 1)),           // IPPROTO_TCP, TCP_NODELAY
+        (41, 27) => Some((41, 26)),       // IPPROTO_IPV6, IPV6_V6ONLY
+        _ => None,
+    };
+    if let Some((l_lvl, l_opt)) = mapped {
+        let _ = unsafe { posix_setsockopt(s as i32, l_lvl, l_opt, optval, optlen as u32) };
+    }
     0
 }
 
@@ -640,8 +1667,27 @@ unsafe extern "win64" fn ws2_getsockopt(
             } else {
                 posix_errno_to_wsa(lerr)
             };
-            unsafe { *(optval as *mut i32) = wsa };
+            unsafe {
+                *(optval as *mut i32) = wsa;
+                *optlen = 4;
+            }
             return 0;
+        }
+    }
+    if level == 0xFFFF && !optval.is_null() && !optlen.is_null() {
+        let l_opt = match optname {
+            0x1001 => Some(7), // SO_SNDBUF
+            0x1002 => Some(8), // SO_RCVBUF
+            0x1008 => Some(3), // SO_TYPE
+            _ => None,
+        };
+        if let Some(lo) = l_opt {
+            let mut llen = unsafe { *optlen as u32 };
+            let rc = unsafe { posix_getsockopt(s as i32, 1, lo, optval, &mut llen) };
+            if rc == 0 {
+                unsafe { *optlen = llen as i32 };
+                return 0;
+            }
         }
     }
     0
@@ -958,7 +2004,7 @@ unsafe extern "win64" fn ws2_getaddrinfo_w(
     };
     let raw_res = run_posix_getaddrinfo_utf8(node_s.as_deref(), svc_s.as_deref(), fam, st, pr);
     if raw_res.is_null() {
-        LAST_WSA_ERR.store(11001, Ordering::Relaxed);
+        set_wsa_err(11001);
         return 11001;
     }
     let mut head: *mut WinAddrInfoA = core::ptr::null_mut();
@@ -1061,7 +2107,7 @@ unsafe extern "win64" fn ws2_getaddrinfo_ex_w(
     }
     let raw_res = run_posix_getaddrinfo_utf8(node_s.as_deref(), svc_s.as_deref(), fam, st, pr);
     if raw_res.is_null() {
-        LAST_WSA_ERR.store(11001, Ordering::Relaxed);
+        set_wsa_err(11001);
         return 11001;
     }
     let mut head: *mut WinAddrInfoExW = core::ptr::null_mut();
@@ -1294,17 +2340,22 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
             }
             ImportSymbol::Name("WSAPoll") => ws2_wsa_poll as *const () as usize,
             ImportSymbol::Name("WSACreateEvent") => ws2_wsa_create_event as *const () as usize,
-            ImportSymbol::Name("WSACloseEvent")
-            | ImportSymbol::Name("WSASetEvent")
-            | ImportSymbol::Name("WSAResetEvent") => ws2_wsa_ret_one as *const () as usize,
-            ImportSymbol::Name("WSAEventSelect") | ImportSymbol::Name("WSAEnumNetworkEvents") => {
-                ws2_wsa_ret_zero as *const () as usize
+            ImportSymbol::Name("WSACloseEvent") => ws2_wsa_close_event as *const () as usize,
+            ImportSymbol::Name("WSASetEvent") => ws2_wsa_set_event as *const () as usize,
+            ImportSymbol::Name("WSAResetEvent") => ws2_wsa_reset_event as *const () as usize,
+            ImportSymbol::Name("WSAEventSelect") => ws2_wsa_event_select as *const () as usize,
+            ImportSymbol::Name("WSAEnumNetworkEvents") => {
+                ws2_wsa_enum_network_events as *const () as usize
             }
-            ImportSymbol::Name("WSAWaitForMultipleEvents")
-            | ImportSymbol::Name("WSASendMsg")
+            ImportSymbol::Name("WSAWaitForMultipleEvents") => {
+                ws2_wsa_wait_for_multiple_events as *const () as usize
+            }
+            ImportSymbol::Name("WSAGetOverlappedResult") => {
+                ws2_wsa_get_overlapped_result as *const () as usize
+            }
+            ImportSymbol::Name("WSASendMsg")
             | ImportSymbol::Name("WSADuplicateSocketW")
             | ImportSymbol::Name("WSAEnumNameSpaceProvidersW")
-            | ImportSymbol::Name("WSAGetOverlappedResult")
             | ImportSymbol::Name("WSALookupServiceBeginW")
             | ImportSymbol::Name("WSALookupServiceEnd")
             | ImportSymbol::Name("WSALookupServiceNextW")
@@ -1334,8 +2385,488 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
     }
 
     if dll.eq_ignore_ascii_case("MSWSOCK.dll") {
-        return Some(mswsock_get_socket_error_message_w as *const () as usize as u64);
+        let addr: usize = match sym {
+            ImportSymbol::Name("AcceptEx") => ws2_accept_ex as *const () as usize,
+            ImportSymbol::Name("GetAcceptExSockaddrs") => {
+                ws2_get_accept_ex_sockaddrs as *const () as usize
+            }
+            ImportSymbol::Name("ConnectEx") => ws2_connect_ex as *const () as usize,
+            ImportSymbol::Name("DisconnectEx") => ws2_disconnect_ex as *const () as usize,
+            _ => mswsock_get_socket_error_message_w as *const () as usize,
+        };
+        return Some(addr as u64);
+    }
+
+    if dll.eq_ignore_ascii_case("IPHLPAPI.dll") {
+        let addr: usize = match sym {
+            ImportSymbol::Name("GetExtendedTcpTable") => {
+                iphlp_get_extended_tcp_table as *const () as usize
+            }
+            ImportSymbol::Name("GetTcpTable") | ImportSymbol::Name("GetTcpTable2") => {
+                iphlp_get_tcp_table as *const () as usize
+            }
+            ImportSymbol::Name("GetAdaptersAddresses") => {
+                iphlp_get_adapters_addresses as *const () as usize
+            }
+            ImportSymbol::Name("GetAdaptersInfo") => iphlp_get_adapters_info as *const () as usize,
+            ImportSymbol::Name("GetBestInterface") | ImportSymbol::Name("GetBestInterfaceEx") => {
+                iphlp_get_best_interface as *const () as usize
+            }
+            ImportSymbol::Name("GetBestRoute") => iphlp_get_best_route as *const () as usize,
+            ImportSymbol::Name("GetIfTable") => iphlp_get_if_table as *const () as usize,
+            ImportSymbol::Name("GetIfTable2") => iphlp_get_if_table2 as *const () as usize,
+            ImportSymbol::Name("FreeMibTable") => iphlp_free_mib_table as *const () as usize,
+            ImportSymbol::Name("NotifyAddrChange")
+            | ImportSymbol::Name("NotifyIpInterfaceChange")
+            | ImportSymbol::Name("NotifyRouteChange2") => {
+                iphlp_notify_pending as *const () as usize
+            }
+            ImportSymbol::Name("CancelMibChangeNotify2") => ws2_wsa_ret_zero as *const () as usize,
+            _ => ws2_wsa_ret_zero as *const () as usize,
+        };
+        return Some(addr as u64);
     }
 
     None
+}
+
+fn build_socket_inode_pid_map() -> HashMap<u64, u32> {
+    let mut map = HashMap::new();
+    let Ok(proc_rd) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for ent in proc_rd.flatten() {
+        let fname = ent.file_name();
+        let Some(s) = fname.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        let Ok(fd_rd) = std::fs::read_dir(ent.path().join("fd")) else {
+            continue;
+        };
+        for fde in fd_rd.flatten() {
+            if let Ok(link) = std::fs::read_link(fde.path())
+                && let Some(ls) = link.to_str()
+                && let Some(rest) = ls.strip_prefix("socket:[")
+                && let Some(num) = rest.strip_suffix(']')
+                && let Ok(ino) = num.parse::<u64>()
+            {
+                map.entry(ino).or_insert(pid);
+            }
+        }
+    }
+    map
+}
+
+fn linux_tcp_state_to_win(st: u32) -> u32 {
+    match st {
+        0x01 => 5,  // ESTABLISHED -> MIB_TCP_STATE_ESTAB
+        0x02 => 3,  // SYN_SENT -> MIB_TCP_STATE_SYN_SENT
+        0x03 => 4,  // SYN_RECV -> MIB_TCP_STATE_SYN_RCVD
+        0x04 => 6,  // FIN_WAIT1 -> MIB_TCP_STATE_FIN_WAIT1
+        0x05 => 7,  // FIN_WAIT2 -> MIB_TCP_STATE_FIN_WAIT2
+        0x06 => 11, // TIME_WAIT -> MIB_TCP_STATE_TIME_WAIT
+        0x07 => 1,  // CLOSE -> MIB_TCP_STATE_CLOSED
+        0x08 => 8,  // CLOSE_WAIT -> MIB_TCP_STATE_CLOSE_WAIT
+        0x09 => 10, // LAST_ACK -> MIB_TCP_STATE_LAST_ACK
+        0x0A => 2,  // LISTEN -> MIB_TCP_STATE_LISTEN
+        0x0B => 9,  // CLOSING -> MIB_TCP_STATE_CLOSING
+        _ => 1,
+    }
+}
+
+fn read_proc_net_tcp_rows(need_pid: bool) -> Vec<(u32, u32, u32, u32, u32, u32)> {
+    let mut rows = Vec::new();
+    let Ok(txt) = std::fs::read_to_string("/proc/net/tcp") else {
+        return rows;
+    };
+    let ino_map = if need_pid {
+        build_socket_inode_pid_map()
+    } else {
+        HashMap::new()
+    };
+    for line in txt.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let Some((lip_s, lport_s)) = cols[1].split_once(':') else {
+            continue;
+        };
+        let Some((rip_s, rport_s)) = cols[2].split_once(':') else {
+            continue;
+        };
+        let Ok(lip) = u32::from_str_radix(lip_s, 16) else {
+            continue;
+        };
+        let Ok(lport_h) = u16::from_str_radix(lport_s, 16) else {
+            continue;
+        };
+        let Ok(rip) = u32::from_str_radix(rip_s, 16) else {
+            continue;
+        };
+        let Ok(rport_h) = u16::from_str_radix(rport_s, 16) else {
+            continue;
+        };
+        let Ok(st_hex) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        let ino = cols[9].parse::<u64>().unwrap_or(0);
+        let pid = ino_map.get(&ino).copied().unwrap_or(0);
+        let win_st = linux_tcp_state_to_win(st_hex);
+        let lport_net = u32::from(lport_h.to_be());
+        let rport_net = u32::from(rport_h.to_be());
+        rows.push((win_st, lip, lport_net, rip, rport_net, pid));
+    }
+    rows
+}
+
+unsafe extern "win64" fn iphlp_get_extended_tcp_table(
+    table: *mut u8,
+    size_ptr: *mut u32,
+    _order: i32,
+    af: u32,
+    table_class: u32,
+    _reserved: u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if size_ptr.is_null() {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    if af != 2 {
+        // AF_INET6 or other: return empty table cleanly
+        let need = 4u32;
+        if table.is_null() || unsafe { *size_ptr } < need {
+            unsafe { *size_ptr = need };
+            return 122; // ERROR_INSUFFICIENT_BUFFER
+        }
+        unsafe {
+            *(table as *mut u32) = 0;
+            *size_ptr = need;
+        }
+        return 0;
+    }
+    let need_pid = table_class >= 3;
+    let all_rows = read_proc_net_tcp_rows(need_pid);
+    let filtered: Vec<_> = all_rows
+        .into_iter()
+        .filter(|r| match table_class % 3 {
+            0 => r.0 == 2, // LISTENER
+            1 => r.0 != 2, // CONNECTIONS
+            _ => true,     // ALL
+        })
+        .collect();
+    let row_sz: usize = match table_class {
+        0..=2 => 20,  // MIB_TCPROW
+        3..=5 => 24,  // MIB_TCPROW_OWNER_PID
+        6..=8 => 160, // MIB_TCPROW_OWNER_MODULE
+        _ => 24,
+    };
+    let need = (4 + filtered.len() * row_sz) as u32;
+    if table.is_null() || unsafe { *size_ptr } < need {
+        unsafe { *size_ptr = need };
+        return 122; // ERROR_INSUFFICIENT_BUFFER
+    }
+    unsafe {
+        core::ptr::write_bytes(table, 0, need as usize);
+        *(table as *mut u32) = filtered.len() as u32;
+        for (i, &(st, lip, lp, rip, rp, pid)) in filtered.iter().enumerate() {
+            let p = table.add(4 + i * row_sz);
+            core::ptr::copy_nonoverlapping(st.to_le_bytes().as_ptr(), p, 4);
+            core::ptr::copy_nonoverlapping(lip.to_le_bytes().as_ptr(), p.add(4), 4);
+            core::ptr::copy_nonoverlapping(lp.to_le_bytes().as_ptr(), p.add(8), 4);
+            core::ptr::copy_nonoverlapping(rip.to_le_bytes().as_ptr(), p.add(12), 4);
+            core::ptr::copy_nonoverlapping(rp.to_le_bytes().as_ptr(), p.add(16), 4);
+            if row_sz >= 24 {
+                core::ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), p.add(20), 4);
+            }
+        }
+        *size_ptr = need;
+    }
+    0
+}
+
+unsafe extern "win64" fn iphlp_get_tcp_table(
+    table: *mut u8,
+    size_ptr: *mut u32,
+    order: i32,
+) -> u32 {
+    unsafe { iphlp_get_extended_tcp_table(table, size_ptr, order, 2, 2, 0) }
+}
+
+struct LinuxAdapterInfo {
+    name: String,
+    if_index: u32,
+    is_loopback: bool,
+    is_up: bool,
+    addrs: Vec<(u16, Vec<u8>, u8)>, // (win_af, sockaddr_bytes, prefix_len)
+}
+
+fn collect_linux_adapters(req_family: u32) -> Vec<LinuxAdapterInfo> {
+    let mut map: Vec<LinuxAdapterInfo> = Vec::new();
+    let mut head: *mut LinuxIfAddrs = core::ptr::null_mut();
+    if unsafe { posix_getifaddrs(&mut head) } != 0 || head.is_null() {
+        return map;
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            let name = unsafe { crate::runtime::read_ansi_cstr(ifa.ifa_name, 64) };
+            let fam = unsafe { u16::from_le_bytes([*ifa.ifa_addr, *ifa.ifa_addr.add(1)]) };
+            let (win_af, sa_len, prefix_len) = match fam {
+                2 if req_family == 0 || req_family == 2 => (2u16, 16usize, 24u8),
+                10 if req_family == 0 || req_family == 23 => (23u16, 28usize, 64u8),
+                _ => (0u16, 0usize, 0u8),
+            };
+            if win_af != 0 {
+                let mut sa = unsafe { core::slice::from_raw_parts(ifa.ifa_addr, sa_len) }.to_vec();
+                let wf = win_af.to_le_bytes();
+                sa[0] = wf[0];
+                sa[1] = wf[1];
+                let is_lo = (ifa.ifa_flags & 0x8) != 0 || name == "lo";
+                let is_up = (ifa.ifa_flags & 0x1) != 0;
+                if let Some(existing) = map.iter_mut().find(|a| a.name == name) {
+                    existing.addrs.push((
+                        win_af,
+                        sa,
+                        if is_lo && win_af == 2 { 8 } else { prefix_len },
+                    ));
+                } else {
+                    let idx = (map.len() + 1) as u32;
+                    map.push(LinuxAdapterInfo {
+                        name,
+                        if_index: idx,
+                        is_loopback: is_lo,
+                        is_up,
+                        addrs: vec![(
+                            win_af,
+                            sa,
+                            if is_lo && win_af == 2 { 8 } else { prefix_len },
+                        )],
+                    });
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { posix_freeifaddrs(head) };
+    map
+}
+
+unsafe extern "win64" fn iphlp_get_adapters_addresses(
+    family: u32,
+    _flags: u32,
+    _reserved: *mut c_void,
+    out_buf: *mut u8,
+    size_ptr: *mut u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if size_ptr.is_null() {
+        return 87;
+    }
+    let adapters = collect_linux_adapters(family);
+    const ADAPTER_SZ: usize = 448;
+    const UNICAST_SZ: usize = 64;
+    let mut need = 0usize;
+    for a in &adapters {
+        need += ADAPTER_SZ;
+        need += (a.name.len() + 1 + 7) & !7; // ASCII AdapterName
+        need += ((a.name.len() + 1) * 2 + 7) & !7; // UTF-16 FriendlyName
+        need += 64; // UTF-16 Description + empty DnsSuffix
+        for (_, sa, _) in &a.addrs {
+            need += UNICAST_SZ + ((sa.len() + 7) & !7);
+        }
+    }
+    let need = need.max(64);
+    let avail = unsafe { *size_ptr as usize };
+    if out_buf.is_null() || avail < need {
+        unsafe { *size_ptr = need as u32 };
+        return 111; // ERROR_BUFFER_OVERFLOW
+    }
+    if adapters.is_empty() {
+        unsafe { *size_ptr = 0 };
+        return 232; // ERROR_NO_DATA
+    }
+    unsafe { core::ptr::write_bytes(out_buf, 0, need) };
+    let mut cursor = 0usize;
+    let mut prev_adapter_off: Option<usize> = None;
+    for a in &adapters {
+        let base_off = cursor;
+        cursor += ADAPTER_SZ;
+        if let Some(po) = prev_adapter_off {
+            let next_ptr = unsafe { out_buf.add(base_off) } as u64;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    next_ptr.to_le_bytes().as_ptr(),
+                    out_buf.add(po + 0x08),
+                    8,
+                );
+            }
+        }
+        prev_adapter_off = Some(base_off);
+
+        let name_off = cursor;
+        cursor += (a.name.len() + 1 + 7) & !7;
+        unsafe {
+            core::ptr::copy_nonoverlapping(a.name.as_ptr(), out_buf.add(name_off), a.name.len());
+        }
+
+        let friendly_off = cursor;
+        let f_u16: Vec<u16> = a.name.encode_utf16().chain(core::iter::once(0)).collect();
+        cursor += (f_u16.len() * 2 + 7) & !7;
+        for (i, &u) in f_u16.iter().enumerate() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    u.to_le_bytes().as_ptr(),
+                    out_buf.add(friendly_off + i * 2),
+                    2,
+                );
+            }
+        }
+
+        let desc_off = cursor;
+        let dns_off = cursor + 56;
+        cursor += 64;
+        let d_u16: Vec<u16> = "Glassbone NIC"
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        for (i, &u) in d_u16.iter().enumerate() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    u.to_le_bytes().as_ptr(),
+                    out_buf.add(desc_off + i * 2),
+                    2,
+                );
+            }
+        }
+
+        let mut first_uni_ptr = 0u64;
+        let mut prev_uni_off: Option<usize> = None;
+        for (_, sa, prefix) in &a.addrs {
+            let u_off = cursor;
+            cursor += UNICAST_SZ;
+            let sa_off = cursor;
+            cursor += (sa.len() + 7) & !7;
+            unsafe {
+                core::ptr::copy_nonoverlapping(sa.as_ptr(), out_buf.add(sa_off), sa.len());
+                let up = out_buf.add(u_off);
+                core::ptr::copy_nonoverlapping((UNICAST_SZ as u32).to_le_bytes().as_ptr(), up, 4);
+                let sa_ptr = out_buf.add(sa_off) as u64;
+                core::ptr::copy_nonoverlapping(sa_ptr.to_le_bytes().as_ptr(), up.add(0x10), 8);
+                core::ptr::copy_nonoverlapping(
+                    (sa.len() as i32).to_le_bytes().as_ptr(),
+                    up.add(0x18),
+                    4,
+                );
+                core::ptr::copy_nonoverlapping(1i32.to_le_bytes().as_ptr(), up.add(0x20), 4);
+                core::ptr::copy_nonoverlapping(1i32.to_le_bytes().as_ptr(), up.add(0x24), 4);
+                core::ptr::copy_nonoverlapping(4i32.to_le_bytes().as_ptr(), up.add(0x28), 4);
+                core::ptr::copy_nonoverlapping(u32::MAX.to_le_bytes().as_ptr(), up.add(0x2C), 4);
+                core::ptr::copy_nonoverlapping(u32::MAX.to_le_bytes().as_ptr(), up.add(0x30), 4);
+                core::ptr::copy_nonoverlapping(u32::MAX.to_le_bytes().as_ptr(), up.add(0x34), 4);
+                *up.add(0x38) = *prefix;
+            }
+            let u_ptr = unsafe { out_buf.add(u_off) } as u64;
+            if first_uni_ptr == 0 {
+                first_uni_ptr = u_ptr;
+            }
+            if let Some(pu) = prev_uni_off {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        u_ptr.to_le_bytes().as_ptr(),
+                        out_buf.add(pu + 0x08),
+                        8,
+                    );
+                }
+            }
+            prev_uni_off = Some(u_off);
+        }
+
+        unsafe {
+            let ap = out_buf.add(base_off);
+            core::ptr::copy_nonoverlapping((ADAPTER_SZ as u32).to_le_bytes().as_ptr(), ap, 4);
+            core::ptr::copy_nonoverlapping(a.if_index.to_le_bytes().as_ptr(), ap.add(0x04), 4);
+            let name_ptr = out_buf.add(name_off) as u64;
+            core::ptr::copy_nonoverlapping(name_ptr.to_le_bytes().as_ptr(), ap.add(0x10), 8);
+            core::ptr::copy_nonoverlapping(first_uni_ptr.to_le_bytes().as_ptr(), ap.add(0x18), 8);
+            let dns_ptr = out_buf.add(dns_off) as u64;
+            let desc_ptr = out_buf.add(desc_off) as u64;
+            let fri_ptr = out_buf.add(friendly_off) as u64;
+            core::ptr::copy_nonoverlapping(dns_ptr.to_le_bytes().as_ptr(), ap.add(0x38), 8);
+            core::ptr::copy_nonoverlapping(desc_ptr.to_le_bytes().as_ptr(), ap.add(0x40), 8);
+            core::ptr::copy_nonoverlapping(fri_ptr.to_le_bytes().as_ptr(), ap.add(0x48), 8);
+            let mac = [0x02u8, 0x42, 0xAC, 0x11, 0x00, (a.if_index as u8) | 1];
+            core::ptr::copy_nonoverlapping(mac.as_ptr(), ap.add(0x50), 6);
+            core::ptr::copy_nonoverlapping(6u32.to_le_bytes().as_ptr(), ap.add(0x58), 4);
+            core::ptr::copy_nonoverlapping(1500u32.to_le_bytes().as_ptr(), ap.add(0x60), 4);
+            let if_type: u32 = if a.is_loopback { 24 } else { 6 };
+            core::ptr::copy_nonoverlapping(if_type.to_le_bytes().as_ptr(), ap.add(0x64), 4);
+            let oper: u32 = if a.is_up { 1 } else { 2 };
+            core::ptr::copy_nonoverlapping(oper.to_le_bytes().as_ptr(), ap.add(0x68), 4);
+            core::ptr::copy_nonoverlapping(a.if_index.to_le_bytes().as_ptr(), ap.add(0x6C), 4);
+        }
+    }
+    unsafe { *size_ptr = cursor as u32 };
+    0
+}
+
+unsafe extern "win64" fn iphlp_get_adapters_info(_buf: *mut u8, size_ptr: *mut u32) -> u32 {
+    if !size_ptr.is_null() {
+        unsafe { *size_ptr = 0 };
+    }
+    232 // ERROR_NO_DATA
+}
+
+unsafe extern "win64" fn iphlp_get_best_interface(_dst: u64, out_idx: *mut u32) -> u32 {
+    if !out_idx.is_null() {
+        unsafe { *out_idx = 1 };
+    }
+    0
+}
+
+unsafe extern "win64" fn iphlp_get_best_route(_dst: u32, _src: u32, out_row: *mut u8) -> u32 {
+    if !out_row.is_null() {
+        unsafe { core::ptr::write_bytes(out_row, 0, 56) };
+    }
+    0
+}
+
+unsafe extern "win64" fn iphlp_get_if_table(
+    table: *mut u8,
+    size_ptr: *mut u32,
+    _order: i32,
+) -> u32 {
+    if size_ptr.is_null() {
+        return 87;
+    }
+    if table.is_null() || unsafe { *size_ptr } < 4 {
+        unsafe { *size_ptr = 4 };
+        return 122;
+    }
+    unsafe {
+        *(table as *mut u32) = 0;
+        *size_ptr = 4;
+    }
+    0
+}
+
+unsafe extern "win64" fn iphlp_get_if_table2(table_ptr: *mut *mut u8) -> u32 {
+    let _g = SudGuard::enter();
+    if table_ptr.is_null() {
+        return 87;
+    }
+    let mem = crate::runtime::heap_alloc(16, true) as *mut u8;
+    unsafe { *table_ptr = mem };
+    0
+}
+
+unsafe extern "win64" fn iphlp_free_mib_table(mem: *mut c_void) {
+    let _g = SudGuard::enter();
+    if !mem.is_null() {
+        let _ = crate::runtime::heap_free(mem);
+    }
+}
+
+extern "win64" fn iphlp_notify_pending() -> u32 {
+    997 // ERROR_IO_PENDING
 }

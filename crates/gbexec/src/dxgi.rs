@@ -56,6 +56,20 @@ struct DxgiSwapChainDesc {
 }
 
 #[repr(C)]
+struct DxgiAdapterDesc {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    adapter_luid_low: u32,
+    adapter_luid_high: i32,
+}
+
+#[repr(C)]
 struct DxgiAdapterDesc1 {
     description: [u16; 128],
     vendor_id: u32,
@@ -185,6 +199,37 @@ extern "win64" fn com_stub_ok() -> i32 {
 
 /* ---------------- IDXGIAdapter1 VTable (11 slots) ---------------- */
 
+unsafe extern "win64" fn adapter_enum_outputs(
+    _this: *mut ComObj,
+    _output: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = ptr::null_mut() };
+    }
+    DXGI_ERROR_NOT_FOUND
+}
+
+unsafe extern "win64" fn adapter_get_desc(_this: *mut ComObj, out: *mut DxgiAdapterDesc) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        ptr::write_bytes(out, 0, 1);
+        write_wide_cstr(
+            (*out).description.as_mut_ptr(),
+            128,
+            "Glassbone Direct3D 11 / Wayland GPU",
+        );
+        (*out).vendor_id = 0x1AF4;
+        (*out).device_id = 0x1050;
+        (*out).dedicated_video_memory = 4 * 1024 * 1024 * 1024usize;
+        (*out).shared_system_memory = 4 * 1024 * 1024 * 1024usize;
+    }
+    S_OK
+}
+
 unsafe extern "win64" fn adapter_get_desc1(_this: *mut ComObj, out: *mut DxgiAdapterDesc1) -> i32 {
     let _g = SudGuard::enter();
     if out.is_null() {
@@ -213,10 +258,10 @@ static ADAPTER1_VTBL: [VFn; 12] = [
     VFn(com_stub_ok as *const c_void),         // 4 SetPrivateDataInterface
     VFn(com_stub_ok as *const c_void),         // 5 GetPrivateData
     VFn(com_stub_ok as *const c_void),         // 6 GetParent
-    VFn(com_stub_ok as *const c_void),         // 7 EnumOutputs
-    VFn(adapter_get_desc1 as *const c_void),   // 8 GetDesc (compatible prefix)
+    VFn(adapter_enum_outputs as *const c_void), // 7 EnumOutputs
+    VFn(adapter_get_desc as *const c_void),    // 8 GetDesc (304 bytes, no flags overflow!)
     VFn(com_stub_ok as *const c_void),         // 9 CheckInterfaceSupport
-    VFn(adapter_get_desc1 as *const c_void),   // 10 GetDesc1
+    VFn(adapter_get_desc1 as *const c_void),   // 10 GetDesc1 (312 bytes)
     VFn(com_stub_ok as *const c_void),
 ];
 

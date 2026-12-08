@@ -3,7 +3,7 @@
 
 use crate::fonts;
 use crate::runtime::{SudGuard, read_wide_cstr};
-use crate::user32::{GdiDcState, with_window_dc};
+use crate::user32::{GdiDcState, present_hwnd_now, with_window_dc};
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,14 +20,29 @@ pub struct WinRect {
 #[derive(Clone, Copy)]
 pub enum GdiObject {
     Brush(u32), // COLORREF 0x00BBGGRR
-    Pen { color: u32, width: i32 },
-    Font { px_height: u32, bold: bool },
+    Pen {
+        color: u32,
+        width: i32,
+    },
+    Font {
+        px_height: u32,
+        bold: bool,
+    },
+    Bitmap {
+        w: u32,
+        h: u32,
+        top_down: bool,
+        bits: usize,
+    },
 }
 
 struct GdiTable {
     next_id: usize,
+    next_dc_id: usize,
     objects: HashMap<usize, GdiObject>,
+    mem_dcs: HashMap<usize, (Option<usize>, GdiDcState)>,
 }
+unsafe impl Send for GdiTable {}
 
 static GDI: Mutex<Option<GdiTable>> = Mutex::new(None);
 
@@ -44,7 +59,9 @@ fn alloc_obj(obj: GdiObject) -> *mut c_void {
     if let Ok(mut guard) = GDI.lock() {
         let tbl = guard.get_or_insert_with(|| GdiTable {
             next_id: 0x1000,
+            next_dc_id: 0x2000_0000,
             objects: HashMap::new(),
+            mem_dcs: HashMap::new(),
         });
         let id = tbl.next_id;
         tbl.next_id += 1;
@@ -366,6 +383,42 @@ extern "win64" fn gdi_select_object(hdc: *mut c_void, obj: *mut c_void) -> *mut 
     let Some(gobj) = lookup_obj(obj) else {
         return core::ptr::null_mut();
     };
+    let dc_id = hdc as usize;
+    if dc_id >= 0x2000_0000 {
+        if let Ok(mut guard) = GDI.lock()
+            && let Some(tbl) = guard.as_mut()
+            && let Some((bmp_slot, dc)) = tbl.mem_dcs.get_mut(&dc_id)
+        {
+            return match gobj {
+                GdiObject::Bitmap { .. } => {
+                    let prev = bmp_slot.unwrap_or(0) as *mut c_void;
+                    *bmp_slot = Some(obj as usize);
+                    prev
+                }
+                GdiObject::Brush(c) => {
+                    let prev = dc.brush_handle;
+                    dc.brush_handle = obj;
+                    dc.brush_color = c;
+                    prev
+                }
+                GdiObject::Pen { color, width } => {
+                    let prev = dc.pen_handle;
+                    dc.pen_handle = obj;
+                    dc.pen_color = color;
+                    dc.pen_width = width;
+                    prev
+                }
+                GdiObject::Font { px_height, bold } => {
+                    let prev = dc.font_handle;
+                    dc.font_handle = obj;
+                    dc.font_scale = px_height;
+                    dc.font_bold = bold;
+                    prev
+                }
+            };
+        }
+        return core::ptr::null_mut();
+    }
     let mut prev = core::ptr::null_mut();
     with_window_dc(hdc, |dc: &mut GdiDcState, _, _, _| match gobj {
         GdiObject::Brush(c) => {
@@ -385,6 +438,7 @@ extern "win64" fn gdi_select_object(hdc: *mut c_void, obj: *mut c_void) -> *mut 
             dc.font_scale = px_height;
             dc.font_bold = bold;
         }
+        GdiObject::Bitmap { .. } => {}
     });
     prev
 }
@@ -599,7 +653,20 @@ extern "win64" fn gdi_get_device_caps(_hdc: *mut c_void, index: i32) -> i32 {
 }
 
 extern "win64" fn gdi_create_compatible_dc(_hdc: *mut c_void) -> *mut c_void {
-    0x10000usize as *mut c_void
+    let _g = SudGuard::enter();
+    if let Ok(mut guard) = GDI.lock() {
+        let tbl = guard.get_or_insert_with(|| GdiTable {
+            next_id: 0x1000,
+            next_dc_id: 0x2000_0000,
+            objects: HashMap::new(),
+            mem_dcs: HashMap::new(),
+        });
+        let id = tbl.next_dc_id;
+        tbl.next_dc_id += 1;
+        tbl.mem_dcs.insert(id, (None, GdiDcState::default()));
+        return id as *mut c_void;
+    }
+    0x2000_0000usize as *mut c_void
 }
 
 extern "win64" fn gdi_create_ic_w(
@@ -608,11 +675,353 @@ extern "win64" fn gdi_create_ic_w(
     _port: *const u16,
     _dm: *const c_void,
 ) -> *mut c_void {
-    0x10000usize as *mut c_void
+    gdi_create_compatible_dc(core::ptr::null_mut())
 }
 
-extern "win64" fn gdi_delete_dc(_hdc: *mut c_void) -> i32 {
+extern "win64" fn gdi_delete_dc(hdc: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    let id = hdc as usize;
+    if id >= 0x2000_0000
+        && let Ok(mut guard) = GDI.lock()
+        && let Some(tbl) = guard.as_mut()
+    {
+        tbl.mem_dcs.remove(&id);
+    }
     1
+}
+
+pub fn with_mem_dc<F>(hdc: *mut c_void, f: F) -> bool
+where
+    F: FnOnce(&mut GdiDcState, &mut [u32], u32, u32),
+{
+    let id = hdc as usize;
+    if id < 0x2000_0000 {
+        return false;
+    }
+    if let Ok(mut guard) = GDI.lock()
+        && let Some(tbl) = guard.as_mut()
+    {
+        let bmp_info = tbl
+            .mem_dcs
+            .get(&id)
+            .and_then(|(b, _)| *b)
+            .and_then(|bid| tbl.objects.get(&bid).copied());
+        if let Some((_, dc)) = tbl.mem_dcs.get_mut(&id) {
+            if let Some(GdiObject::Bitmap { w, h, bits, .. }) = bmp_info
+                && bits != 0
+                && w > 0
+                && h > 0
+            {
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        bits as *mut u32,
+                        (w as usize).saturating_mul(h as usize),
+                    )
+                };
+                f(dc, slice, w, h);
+            } else {
+                let mut dummy = [0u32; 1];
+                f(dc, &mut dummy, 0, 0);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn lookup_mem_dc_bitmap(hdc: *mut c_void) -> Option<(u32, u32, bool, usize)> {
+    let id = hdc as usize;
+    let guard = GDI.lock().ok()?;
+    let tbl = guard.as_ref()?;
+    let bmp_id = tbl.mem_dcs.get(&id)?.0?;
+    match tbl.objects.get(&bmp_id).copied() {
+        Some(GdiObject::Bitmap {
+            w,
+            h,
+            top_down,
+            bits,
+        }) if bits != 0 => Some((w, h, top_down, bits)),
+        _ => None,
+    }
+}
+
+extern "win64" fn gdi_create_compatible_bitmap(
+    _hdc: *mut c_void,
+    w_in: i32,
+    h_in: i32,
+) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let w = w_in.clamp(1, 8192) as u32;
+    let h = h_in.clamp(1, 8192) as u32;
+    let bytes = (w as usize) * (h as usize) * 4;
+    let buf = crate::runtime::heap_alloc(bytes, true);
+    alloc_obj(GdiObject::Bitmap {
+        w,
+        h,
+        top_down: true,
+        bits: buf as usize,
+    })
+}
+
+extern "win64" fn gdi_create_bitmap(
+    w_in: i32,
+    h_in: i32,
+    _planes: u32,
+    _bpp: u32,
+    _bits: *const c_void,
+) -> *mut c_void {
+    gdi_create_compatible_bitmap(core::ptr::null_mut(), w_in, h_in)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn blit_bgra_to_hwnd(
+    hdc_dst: *mut c_void,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    src_bits: *const u32,
+    sw: u32,
+    sh: u32,
+    sx: i32,
+    sy: i32,
+    src_w: i32,
+    src_h: i32,
+    top_down: bool,
+) {
+    if src_bits.is_null() || sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || src_w <= 0 || src_h <= 0 {
+        return;
+    }
+    let src_slice =
+        unsafe { core::slice::from_raw_parts(src_bits, (sw as usize).saturating_mul(sh as usize)) };
+    let mut painted = false;
+    let blit_into =
+        |dst_pixels: &mut [u32], dst_w: u32, dst_h: u32, dst_top_down: bool, painted: &mut bool| {
+            let dw_u = dw as usize;
+            let dh_u = dh as usize;
+            for row in 0..dh_u {
+                let ty = dy + row as i32;
+                if ty < 0 || ty >= dst_h as i32 {
+                    continue;
+                }
+                let sy_rel = if dh == src_h {
+                    row as i32
+                } else {
+                    ((row as i64) * (src_h as i64) / (dh as i64)) as i32
+                };
+                let srow = sy + sy_rel;
+                if srow < 0 || srow >= sh as i32 {
+                    continue;
+                }
+                let mem_row = if top_down {
+                    srow as usize
+                } else {
+                    (sh as usize - 1).saturating_sub(srow as usize)
+                };
+                let dst_mem_row = if dst_top_down {
+                    ty as usize
+                } else {
+                    (dst_h as usize - 1).saturating_sub(ty as usize)
+                };
+                let d_row_off = dst_mem_row * (dst_w as usize);
+                let s_row_off = mem_row * (sw as usize);
+                if dw == src_w && dx >= 0 && sx >= 0 {
+                    let avail_d = (dst_w as usize).saturating_sub(dx as usize);
+                    let avail_s = (sw as usize).saturating_sub(sx as usize);
+                    let n = dw_u.min(avail_d).min(avail_s);
+                    let s0 = s_row_off + sx as usize;
+                    let d0 = d_row_off + dx as usize;
+                    if s0 + n <= src_slice.len() && d0 + n <= dst_pixels.len() {
+                        for i in 0..n {
+                            dst_pixels[d0 + i] = src_slice[s0 + i] | 0xFF00_0000;
+                        }
+                        *painted = true;
+                    }
+                } else {
+                    for col in 0..dw_u {
+                        let tx = dx + col as i32;
+                        if tx < 0 || tx >= dst_w as i32 {
+                            continue;
+                        }
+                        let sx_rel = ((col as i64) * (src_w as i64) / (dw as i64)) as i32;
+                        let scol = sx + sx_rel;
+                        if scol < 0 || scol >= sw as i32 {
+                            continue;
+                        }
+                        let si = s_row_off + scol as usize;
+                        let di = d_row_off + tx as usize;
+                        if si < src_slice.len() && di < dst_pixels.len() {
+                            dst_pixels[di] = src_slice[si] | 0xFF00_0000;
+                            *painted = true;
+                        }
+                    }
+                }
+            }
+        };
+    if with_mem_dc(hdc_dst, |_dc, dst_pixels, dst_w, dst_h| {
+        blit_into(dst_pixels, dst_w, dst_h, true, &mut painted);
+    }) {
+        return;
+    }
+    with_window_dc(hdc_dst, |_dc, dst_pixels, dst_w, dst_h| {
+        blit_into(dst_pixels, dst_w, dst_h, true, &mut painted);
+    });
+    if painted {
+        static BLIT_LOG_COUNT: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0
+            && BLIT_LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6
+        {
+            eprintln!(
+                "[glassbone-gdi] Blit(HWND=0x{:x}, dst=({dx},{dy} {dw}x{dh}), src=({sw}x{sh}))",
+                hdc_dst as usize
+            );
+        }
+        present_hwnd_now(hdc_dst as usize);
+    }
+}
+
+extern "win64" fn gdi_bit_blt(
+    hdc_dst: *mut c_void,
+    dx: i32,
+    dy: i32,
+    w: i32,
+    h: i32,
+    hdc_src: *mut c_void,
+    sx: i32,
+    sy: i32,
+    _rop: u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if let Some((sw, sh, top_down, bits)) = lookup_mem_dc_bitmap(hdc_src) {
+        blit_bgra_to_hwnd(
+            hdc_dst,
+            dx,
+            dy,
+            w,
+            h,
+            bits as *const u32,
+            sw,
+            sh,
+            sx,
+            sy,
+            w,
+            h,
+            top_down,
+        );
+    }
+    1
+}
+
+extern "win64" fn gdi_stretch_blt(
+    hdc_dst: *mut c_void,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    hdc_src: *mut c_void,
+    sx: i32,
+    sy: i32,
+    sw_in: i32,
+    sh_in: i32,
+    _rop: u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if let Some((sw, sh, top_down, bits)) = lookup_mem_dc_bitmap(hdc_src) {
+        blit_bgra_to_hwnd(
+            hdc_dst,
+            dx,
+            dy,
+            dw,
+            dh,
+            bits as *const u32,
+            sw,
+            sh,
+            sx,
+            sy,
+            sw_in,
+            sh_in,
+            top_down,
+        );
+    }
+    1
+}
+
+unsafe extern "win64" fn gdi_stretch_dibits(
+    hdc_dst: *mut c_void,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    sx: i32,
+    sy: i32,
+    sw_in: i32,
+    sh_in: i32,
+    lp_bits: *const c_void,
+    lpbmi: *const u8,
+    _usage: u32,
+    _rop: u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if lp_bits.is_null() || lpbmi.is_null() {
+        return 0;
+    }
+    let bw = i32::from_le_bytes(unsafe { *(lpbmi.add(4) as *const [u8; 4]) }).unsigned_abs();
+    let bh_raw = i32::from_le_bytes(unsafe { *(lpbmi.add(8) as *const [u8; 4]) });
+    let bh = bh_raw.unsigned_abs();
+    let top_down = bh_raw < 0;
+    let bpp = u16::from_le_bytes(unsafe { *(lpbmi.add(14) as *const [u8; 2]) });
+    if bpp == 32 && bw > 0 && bh > 0 && bw <= 8192 && bh <= 8192 {
+        blit_bgra_to_hwnd(
+            hdc_dst,
+            dx,
+            dy,
+            dw,
+            dh,
+            lp_bits as *const u32,
+            bw,
+            bh,
+            sx,
+            sy,
+            sw_in,
+            sh_in,
+            top_down,
+        );
+    }
+    sh_in.max(0)
+}
+
+unsafe extern "win64" fn gdi_set_dibits_to_device(
+    hdc_dst: *mut c_void,
+    dx: i32,
+    dy: i32,
+    w: u32,
+    h: u32,
+    sx: i32,
+    sy: i32,
+    _start_scan: u32,
+    _c_lines: u32,
+    lp_bits: *const c_void,
+    lpbmi: *const u8,
+    usage: u32,
+) -> i32 {
+    unsafe {
+        gdi_stretch_dibits(
+            hdc_dst,
+            dx,
+            dy,
+            w as i32,
+            h as i32,
+            sx,
+            sy,
+            w as i32,
+            h as i32,
+            lp_bits,
+            lpbmi,
+            usage,
+            0x00CC_0020,
+        )
+    }
 }
 
 unsafe extern "win64" fn gdi_create_dib_section(
@@ -620,23 +1029,43 @@ unsafe extern "win64" fn gdi_create_dib_section(
     bmi: *const u8,
     _usage: u32,
     ppv_bits: *mut *mut c_void,
-    _sec: *mut c_void,
-    _off: u32,
+    sec: *mut c_void,
+    off: u32,
 ) -> *mut c_void {
     let _g = SudGuard::enter();
-    let (w, h) = if !bmi.is_null() {
+    let (w, h, top_down) = if !bmi.is_null() {
         let bw = i32::from_le_bytes(unsafe { *(bmi.add(4) as *const [u8; 4]) }).unsigned_abs();
-        let bh = i32::from_le_bytes(unsafe { *(bmi.add(8) as *const [u8; 4]) }).unsigned_abs();
-        (bw.clamp(1, 4096), bh.clamp(1, 4096))
+        let bh_raw = i32::from_le_bytes(unsafe { *(bmi.add(8) as *const [u8; 4]) });
+        let bh = bh_raw.unsigned_abs();
+        (bw.clamp(1, 8192), bh.clamp(1, 8192), bh_raw < 0)
     } else {
-        (64, 64)
+        (64, 64, true)
     };
     let bytes = (w as usize) * (h as usize) * 4;
-    let buf = crate::runtime::heap_alloc(bytes, true);
+    let buf = if !sec.is_null() {
+        crate::nt_syscalls::map_section_for_dib(sec as u64, off as usize, bytes)
+            .unwrap_or_else(|| crate::runtime::heap_alloc(bytes, true))
+    } else {
+        crate::runtime::heap_alloc(bytes, true)
+    };
     if !ppv_bits.is_null() {
         unsafe { *ppv_bits = buf };
     }
-    alloc_obj(GdiObject::Brush(0))
+    static DIB_LOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0
+        && DIB_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+    {
+        eprintln!(
+            "[glassbone-gdi] CreateDIBSection({w}x{h}, top_down={top_down}, sec=0x{:x}, bits=0x{:x})",
+            sec as usize, buf as usize
+        );
+    }
+    alloc_obj(GdiObject::Bitmap {
+        w,
+        h,
+        top_down,
+        bits: buf as usize,
+    })
 }
 
 unsafe extern "win64" fn gdi_get_text_extent_point32_w(
@@ -738,12 +1167,179 @@ unsafe extern "win64" fn gdi_get_text_extent_point32_a(
     1
 }
 
+extern "win64" fn gdi_get_object_w(obj: *mut c_void, cb: i32, buf: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    let Some(gobj) = lookup_obj(obj) else {
+        return 0;
+    };
+    match gobj {
+        GdiObject::Bitmap { w, h, bits, .. } => {
+            // BITMAP (x64): 32 bytes:
+            // +0 bmType(4), +4 bmWidth(4), +8 bmHeight(4), +12 bmWidthBytes(4),
+            // +16 bmPlanes(2), +18 bmBitsPixel(2), +24 bmBits(8)
+            if buf.is_null() {
+                return 32;
+            }
+            if cb < 32 {
+                return 0;
+            }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 32);
+                core::ptr::copy_nonoverlapping((w as i32).to_le_bytes().as_ptr(), buf.add(4), 4);
+                core::ptr::copy_nonoverlapping((h as i32).to_le_bytes().as_ptr(), buf.add(8), 4);
+                core::ptr::copy_nonoverlapping(
+                    ((w * 4) as i32).to_le_bytes().as_ptr(),
+                    buf.add(12),
+                    4,
+                );
+                core::ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), buf.add(16), 2);
+                core::ptr::copy_nonoverlapping(32u16.to_le_bytes().as_ptr(), buf.add(18), 2);
+                core::ptr::copy_nonoverlapping(
+                    (bits as u64).to_le_bytes().as_ptr(),
+                    buf.add(24),
+                    8,
+                );
+            }
+            32
+        }
+        _ => 0,
+    }
+}
+
+extern "win64" fn gdi_create_font_a(
+    height: i32,
+    width: i32,
+    esc: i32,
+    orient: i32,
+    weight: i32,
+    italic: u32,
+    underline: u32,
+    strike: u32,
+    charset: u32,
+    out_prec: u32,
+    clip_prec: u32,
+    qual: u32,
+    pitch: u32,
+    _face: *const u8,
+) -> *mut c_void {
+    gdi_create_font_w(
+        height,
+        width,
+        esc,
+        orient,
+        weight,
+        italic,
+        underline,
+        strike,
+        charset,
+        out_prec,
+        clip_prec,
+        qual,
+        pitch,
+        core::ptr::null(),
+    )
+}
+
+unsafe extern "win64" fn gdi_ext_text_out_w(
+    hdc: *mut c_void,
+    x: i32,
+    y: i32,
+    _opts: u32,
+    _lprc: *const WinRect,
+    text: *const u16,
+    len: u32,
+    _dx: *const i32,
+) -> i32 {
+    unsafe { gdi_text_out_w(hdc, x, y, text, len as i32) }
+}
+
+unsafe extern "win64" fn gdi_ext_text_out_a(
+    hdc: *mut c_void,
+    x: i32,
+    y: i32,
+    _opts: u32,
+    _lprc: *const WinRect,
+    text: *const u8,
+    len: u32,
+    _dx: *const i32,
+) -> i32 {
+    unsafe { gdi_text_out_a(hdc, x, y, text, len as i32) }
+}
+
+extern "win64" fn gdi_set_dc_brush_color(hdc: *mut c_void, color: u32) -> u32 {
+    let _g = SudGuard::enter();
+    let mut prev = 0u32;
+    if with_mem_dc(hdc, |dc, _, _, _| {
+        prev = dc.brush_color;
+        dc.brush_color = color;
+    }) {
+        return prev;
+    }
+    with_window_dc(hdc, |dc, _, _, _| {
+        prev = dc.brush_color;
+        dc.brush_color = color;
+    });
+    prev
+}
+
+unsafe extern "win64" fn gdi_get_clip_box(hdc: *mut c_void, out: *mut WinRect) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return 0;
+    }
+    let mut dims = (0i32, 0i32);
+    if !with_mem_dc(hdc, |_, _, w, h| {
+        dims = (w as i32, h as i32);
+    }) {
+        with_window_dc(hdc, |_, _, w, h| {
+            dims = (w as i32, h as i32);
+        });
+    }
+    unsafe {
+        *out = WinRect {
+            left: 0,
+            top: 0,
+            right: dims.0.max(320),
+            bottom: dims.1.max(200),
+        };
+    }
+    2 // SIMPLEREGION
+}
+
+unsafe extern "win64" fn gdi_get_char_abc_widths_w(
+    _hdc: *mut c_void,
+    first: u32,
+    last: u32,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() || last < first {
+        return 0;
+    }
+    let count = (last - first + 1).min(65536) as usize;
+    for i in 0..count {
+        unsafe {
+            *out.add(i * 3) = 0; // abcA
+            *out.add(i * 3 + 1) = 8; // abcB
+            *out.add(i * 3 + 2) = 0; // abcC
+        }
+    }
+    1
+}
+
 extern "win64" fn gdi_create_dummy_obj() -> *mut c_void {
     let _g = SudGuard::enter();
     alloc_obj(GdiObject::Brush(0))
 }
 
 pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
+    if dll.eq_ignore_ascii_case("MSIMG32.dll") {
+        let addr: usize = match sym {
+            "AlphaBlend" | "TransparentBlt" => gdi_stretch_blt as *const () as usize,
+            "GradientFill" => gdi_ret_one as *const () as usize,
+            _ => return None,
+        };
+        return Some(addr as u64);
+    }
     if !dll.eq_ignore_ascii_case("GDI32.dll") {
         return None;
     }
@@ -751,6 +1347,7 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreateSolidBrush" => gdi_create_solid_brush as *const () as usize,
         "CreatePen" => gdi_create_pen as *const () as usize,
         "CreateFontW" => gdi_create_font_w as *const () as usize,
+        "CreateFontA" => gdi_create_font_a as *const () as usize,
         "CreateFontIndirectW" => gdi_create_font_indirect_w as *const () as usize,
         "GetStockObject" => gdi_get_stock_object as *const () as usize,
         "GetDeviceCaps" => gdi_get_device_caps as *const () as usize,
@@ -758,30 +1355,48 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreateICW" => gdi_create_ic_w as *const () as usize,
         "DeleteDC" => gdi_delete_dc as *const () as usize,
         "CreateDIBSection" => gdi_create_dib_section as *const () as usize,
-        "CreateBitmap" | "CreateCompatibleBitmap" | "CreateRectRgn" | "GetCurrentObject" => {
-            gdi_create_dummy_obj as *const () as usize
-        }
+        "CreateBitmap" => gdi_create_bitmap as *const () as usize,
+        "CreateCompatibleBitmap" => gdi_create_compatible_bitmap as *const () as usize,
+        "CreateRectRgn" | "GetCurrentObject" => gdi_create_dummy_obj as *const () as usize,
         "GetTextExtentPoint32W" => gdi_get_text_extent_point32_w as *const () as usize,
         "GetTextExtentPoint32A" => gdi_get_text_extent_point32_a as *const () as usize,
-        "GetTextMetricsW" => gdi_get_text_metrics_w as *const () as usize,
+        "GetTextMetricsW" | "GetTextMetricsA" => gdi_get_text_metrics_w as *const () as usize,
+        "GetCharABCWidthsW" => gdi_get_char_abc_widths_w as *const () as usize,
+        "GetClipBox" => gdi_get_clip_box as *const () as usize,
+        "SetDCBrushColor" => gdi_set_dc_brush_color as *const () as usize,
+        "ExtTextOutW" => gdi_ext_text_out_w as *const () as usize,
+        "ExtTextOutA" => gdi_ext_text_out_a as *const () as usize,
         "AddFontMemResourceEx" => gdi_add_font_mem as *const () as usize,
+        "BitBlt" => gdi_bit_blt as *const () as usize,
+        "StretchBlt" | "GdiAlphaBlend" | "GdiTransparentBlt" => {
+            gdi_stretch_blt as *const () as usize
+        }
+        "GdiGradientFill" => gdi_ret_one as *const () as usize,
+        "StretchDIBits" => gdi_stretch_dibits as *const () as usize,
+        "SetDIBitsToDevice" => gdi_set_dibits_to_device as *const () as usize,
         "RemoveFontMemResourceEx"
-        | "ChoosePixelFormat"
-        | "SetPixelFormat"
         | "GetPixelFormat"
         | "DescribePixelFormat"
         | "SwapBuffers"
-        | "BitBlt"
-        | "StretchBlt"
         | "CombineRgn"
         | "GdiFlush"
         | "SetBrushOrgEx"
+        | "SetViewportOrgEx"
+        | "GetViewportOrgEx"
+        | "SelectClipRgn"
+        | "SetMapMode"
+        | "SetRectRgn"
+        | "MoveToEx"
+        | "Polyline"
+        | "AddFontResourceA"
+        | "AddFontResourceExA"
+        | "RemoveFontResourceA"
         | "SetPixel"
         | "SetTextAlign"
         | "SetStretchBltMode" => gdi_ret_one as *const () as usize,
-        "GetObjectA" | "GetDIBits" | "GetBitmapBits" | "GetICMProfileW" => {
-            gdi_ret_zero as *const () as usize
-        }
+        "ChoosePixelFormat" | "SetPixelFormat" => gdi_ret_zero as *const () as usize,
+        "GetObjectA" | "GetObjectW" => gdi_get_object_w as *const () as usize,
+        "GetDIBits" | "GetBitmapBits" | "GetICMProfileW" => gdi_ret_zero as *const () as usize,
         "DeleteObject" => gdi_delete_object as *const () as usize,
         "SelectObject" => gdi_select_object as *const () as usize,
         "SetTextColor" => gdi_set_text_color as *const () as usize,

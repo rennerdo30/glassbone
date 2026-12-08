@@ -223,6 +223,19 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
     };
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RESET: u32 = 0x0008_0000;
+    const MEM_RESET_UNDO: u32 = 0x0100_0000;
+    // Advisory discard/undo hints on already-committed memory: never remap or unmap!
+    if (alloc_type & (MEM_RESET | MEM_RESET_UNDO)) != 0 {
+        let page_base = (hint_u64 as usize) & !4095;
+        let page_end = ((hint_u64 as usize) + req_size + 4095) & !4095;
+        let len = page_end.saturating_sub(page_base).max(4096);
+        unsafe {
+            *base_ptr = page_base as u64;
+            *size_ptr = len as u64;
+        }
+        return STATUS_SUCCESS;
+    }
     // Commit-only on an already-reserved address: update protection in place.
     if hint_u64 != 0 && (alloc_type & MEM_COMMIT) != 0 && (alloc_type & MEM_RESERVE) == 0 {
         let page_base = (hint_u64 as usize) & !4095;
@@ -318,8 +331,8 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
 }
 
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
-    let base_ptr = args[1] as *const u64;
-    let size_ptr = args[2] as *const u64;
+    let base_ptr = args[1] as *mut u64;
+    let size_ptr = args[2] as *mut u64;
     let free_type = args[3] as u32;
     if base_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -333,13 +346,37 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     } else {
         0
     };
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!("[gbexec-vm] FreeVM(base={base:#x}, size={req_sz:#x}, type={free_type:#x})");
+    }
     let page_base = (base as usize) & !4095;
     const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
+    const SYS_MADVISE: i64 = 28;
+    const MADV_DONTNEED: i64 = 4;
     if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
-        // Keep virtual range reserved (do NOT unmap) so subsequent MEM_COMMIT succeeds!
-        let len = (req_sz.max(4096) + 4095) & !4095;
-        unsafe { mprotect(page_base as *mut c_void, len, 0) };
+        // Keep virtual range reserved (do NOT unmap) so subsequent MEM_COMMIT succeeds,
+        // and discard backing pages with MADV_DONTNEED so recommit yields zero-filled memory
+        // just like Windows NT.
+        let len = if req_sz == 0 {
+            let tracked = VM_RESERVATIONS
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|m| m.get(&page_base).copied()))
+                .unwrap_or(4096);
+            (tracked.max(4096) + 4095) & !4095
+        } else {
+            let page_end = ((base as usize) + req_sz + 4095) & !4095;
+            page_end.saturating_sub(page_base).max(4096)
+        };
+        unsafe {
+            syscall(SYS_MADVISE, page_base as i64, len as i64, MADV_DONTNEED);
+            mprotect(page_base as *mut c_void, len, 0);
+            *base_ptr = page_base as u64;
+            if !size_ptr.is_null() {
+                *size_ptr = len as u64;
+            }
+        }
     } else {
         // On Windows NT, MEM_RELEASE with RegionSize==0 unmaps the entire tracked reservation,
         // while a non-zero RegionSize (used by ntdll Segment Heap to trim a reservation) unmaps
@@ -352,7 +389,8 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
                 .unwrap_or(4096);
             (tracked.max(4096) + 4095) & !4095
         } else {
-            let req_len = (req_sz + 4095) & !4095;
+            let page_end = ((base as usize) + req_sz + 4095) & !4095;
+            let req_len = page_end.saturating_sub(page_base).max(4096);
             if let Ok(mut g) = VM_RESERVATIONS.lock()
                 && let Some(m) = g.as_mut()
                 && let Some(tracked) = m.remove(&page_base)
@@ -362,7 +400,13 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
             }
             req_len
         };
-        unsafe { munmap(page_base as *mut c_void, len) };
+        unsafe {
+            munmap(page_base as *mut c_void, len);
+            *base_ptr = page_base as u64;
+            if !size_ptr.is_null() {
+                *size_ptr = len as u64;
+            }
+        }
     }
     STATUS_SUCCESS
 }
