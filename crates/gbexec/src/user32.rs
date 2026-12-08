@@ -316,6 +316,9 @@ struct WindowEntry {
     parent_id: usize,
     rel_x: i32,
     rel_y: i32,
+    screen_x: i32,
+    screen_y: i32,
+    popup_parent_hwnd: usize,
     shm_fb: Option<ShmFb>,
     last_fb_seq: u32,
 }
@@ -895,6 +898,17 @@ unsafe extern "win64" fn u32_create_window_ex_w(
                 parent_id: eff_parent,
                 rel_x: if is_ws_child { x.max(0) } else { 0 },
                 rel_y: if is_ws_child { y.max(0) } else { 0 },
+                screen_x: if !is_ws_child && x != CW_USEDEFAULT && x.abs() < 100_000 {
+                    x
+                } else {
+                    0
+                },
+                screen_y: if !is_ws_child && y != CW_USEDEFAULT && y.abs() < 100_000 {
+                    y
+                } else {
+                    0
+                },
+                popup_parent_hwnd: 0,
                 shm_fb,
                 last_fb_seq: 0,
             },
@@ -984,6 +998,92 @@ fn style_wants_ssd(style: isize) -> bool {
     (s & WS_CHILD) == 0 && (s & WS_CAPTION) == WS_CAPTION && (s & WS_POPUP) == 0
 }
 
+/// Choose an existing live Wayland toplevel parent for a borderless popup / dropdown window
+/// (e.g. Steam CEF `contextmenu_*` dropdowns) so it opens as a native `xdg_popup` anchored at
+/// its exact `(dx, dy)` offset instead of a compositor-centered `xdg_toplevel`.
+fn find_popup_parent_in_state(st: &User32State, id: usize) -> Option<(usize, i32, i32)> {
+    let win = st.windows.get(&id)?;
+    if win.parent_id != 0 || win.is_message_only {
+        return None;
+    }
+    let style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
+    let ex_style = st.wnd_longs.get(&(id, -20)).copied().unwrap_or(0) as u32;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    let is_borderless = !style_wants_ssd(style);
+    let looks_like_popup = is_borderless
+        && win.title.is_empty()
+        && ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0
+            || win.screen_x != 0
+            || win.screen_y != 0
+            || (win.wayland.width <= 600 && win.wayland.height <= 600));
+    if !looks_like_popup {
+        return None;
+    }
+    let candidate = if st.active_hwnd != 0
+        && st.active_hwnd != id
+        && st
+            .windows
+            .get(&st.active_hwnd)
+            .is_some_and(|p| p.wayland.is_wayland() && p.popup_parent_hwnd == 0)
+    {
+        Some(st.active_hwnd)
+    } else {
+        st.windows
+            .iter()
+            .filter(|(pid, p)| **pid != id && p.wayland.is_wayland() && p.popup_parent_hwnd == 0)
+            .max_by_key(|(pid, p)| {
+                let area = (p.wayland.width as u64) * (p.wayland.height as u64);
+                (area, **pid)
+            })
+            .map(|(pid, _)| *pid)
+    }?;
+    let parent = st.windows.get(&candidate)?;
+    let dx = (win.screen_x - parent.screen_x).clamp(-64, parent.wayland.width as i32);
+    let dy = (win.screen_y - parent.screen_y).clamp(-64, parent.wayland.height as i32);
+    Some((candidate, dx, dy))
+}
+
+fn close_popup_for_hwnd_in_state(st: &mut User32State, id: usize) {
+    let p_id = st
+        .windows
+        .get_mut(&id)
+        .map(|w| {
+            let p = w.popup_parent_hwnd;
+            w.popup_parent_hwnd = 0;
+            p
+        })
+        .unwrap_or(0);
+    if p_id != 0
+        && let Some(parent) = st.windows.get_mut(&p_id)
+    {
+        parent.wayland.close_popup(id);
+    }
+}
+
+fn open_or_update_popup_in_state(
+    st: &mut User32State,
+    id: usize,
+    p_id: usize,
+    dx: i32,
+    dy: i32,
+) -> Option<(u32, u32)> {
+    let (w, h, px) = {
+        let win = st.windows.get_mut(&id)?;
+        win.popup_parent_hwnd = p_id;
+        (
+            win.wayland.width.max(1),
+            win.wayland.height.max(1),
+            win.wayland.pixels_mut().to_vec(),
+        )
+    };
+    if let Some(parent) = st.windows.get_mut(&p_id) {
+        parent.wayland.present_popup(id, dx, dy, w, h, &px);
+        return Some((w, h));
+    }
+    None
+}
+
 extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
     let _g = SudGuard::enter();
     const WS_VISIBLE: isize = 0x1000_0000;
@@ -998,8 +1098,11 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                 *style |= WS_VISIBLE;
             }
         }
-        if let Some(win) = st.windows.get_mut(&id) {
-            if cmd == 0 && win.wayland.is_wayland() {
+        if cmd == 0 {
+            close_popup_for_hwnd_in_state(st, id);
+            if let Some(win) = st.windows.get_mut(&id)
+                && win.wayland.is_wayland()
+            {
                 let w = win.wayland.width;
                 let h = win.wayland.height;
                 let old_pixels = win.wayland.pixels_mut().to_vec();
@@ -1008,11 +1111,21 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                 let n = dst.len().min(old_pixels.len());
                 dst[..n].copy_from_slice(&old_pixels[..n]);
                 win.wayland = hl;
-                return None;
             }
-            if cmd != 0 && win.parent_id == 0 && !win.is_message_only && !win.wayland.is_wayland() {
-                let w = win.wayland.width.max(320);
-                let h = win.wayland.height.max(200);
+            return None;
+        }
+        if let Some((p_id, dx, dy)) = find_popup_parent_in_state(st, id) {
+            if let Some((w, h)) = open_or_update_popup_in_state(st, id, p_id, dx, dy) {
+                eprintln!(
+                    "[glassbone-gui] ShowWindow(HWND=0x{id:x}, popup {w}x{h} @ {dx},{dy} on parent 0x{p_id:x}) -> native xdg_popup"
+                );
+            }
+            return None;
+        }
+        if let Some(win) = st.windows.get_mut(&id) {
+            if win.parent_id == 0 && !win.is_message_only && !win.wayland.is_wayland() {
+                let w = win.wayland.width.max(1);
+                let h = win.wayland.height.max(1);
                 let old_pixels = win.wayland.pixels_mut().to_vec();
                 let old_w = win.wayland.width as usize;
                 let old_h = win.wayland.height as usize;
@@ -1616,6 +1729,140 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     },
                 );
             }
+            WindowEvent::PopupPointerMotion { hwnd_id, x, y } => {
+                let (sx, sy) = st
+                    .windows
+                    .get(&hwnd_id)
+                    .map(|w| (w.screen_x + x, w.screen_y + y))
+                    .unwrap_or((x, y));
+                st.cursor_x = sx;
+                st.cursor_y = sy;
+                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
+                let (target, lx, ly) = find_deepest_child_at(st, hwnd_id, x, y);
+                let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
+                let mk = current_mk_flags(st);
+                if let Some(back) = st.queue.back_mut()
+                    && back.msg.hwnd == target as *mut c_void
+                    && back.msg.message == WM_MOUSEMOVE
+                {
+                    back.msg.wparam = mk;
+                    back.msg.lparam = lp;
+                    back.msg.time = now_ms;
+                    back.msg.pt_x = sx;
+                    back.msg.pt_y = sy;
+                } else {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_MOUSEMOVE,
+                            _pad0: 0,
+                            wparam: mk,
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: sx,
+                            pt_y: sy,
+                            _pad1: 0,
+                        },
+                    );
+                }
+            }
+            WindowEvent::PopupPointerButton {
+                hwnd_id,
+                x,
+                y,
+                button,
+                pressed,
+                serial,
+            } => {
+                let (sx, sy) = st
+                    .windows
+                    .get(&hwnd_id)
+                    .map(|w| (w.screen_x + x, w.screen_y + y))
+                    .unwrap_or((x, y));
+                st.cursor_x = sx;
+                st.cursor_y = sy;
+                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
+                if pressed {
+                    st.last_wl_serial = serial;
+                }
+                let (vk_btn, msg_down, msg_up) = match button {
+                    0x111 => (0x02usize, WM_RBUTTONDOWN, WM_RBUTTONUP),
+                    0x112 => (0x04usize, WM_MBUTTONDOWN, WM_MBUTTONUP),
+                    _ => (0x01usize, WM_LBUTTONDOWN, WM_LBUTTONUP),
+                };
+                if pressed {
+                    st.key_state[vk_btn] |= 0x80;
+                } else {
+                    st.key_state[vk_btn] &= !0x80;
+                }
+                let (target, lx, ly) = find_deepest_child_at(st, hwnd_id, x, y);
+                let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: target as *mut c_void,
+                        message: if pressed { msg_down } else { msg_up },
+                        _pad0: 0,
+                        wparam: current_mk_flags(st),
+                        lparam: lp,
+                        time: now_ms,
+                        pt_x: sx,
+                        pt_y: sy,
+                        _pad1: 0,
+                    },
+                );
+            }
+            WindowEvent::PopupPointerWheel {
+                hwnd_id,
+                x,
+                y,
+                delta_y,
+            } => {
+                let (sx, sy) = st
+                    .windows
+                    .get(&hwnd_id)
+                    .map(|w| (w.screen_x + x, w.screen_y + y))
+                    .unwrap_or((x, y));
+                st.cursor_x = sx;
+                st.cursor_y = sy;
+                let (target, _, _) = find_deepest_child_at(st, hwnd_id, x, y);
+                let wheel_delta = (delta_y.signum() * 120) as i16 as u16 as usize;
+                let wp = (wheel_delta << 16) | current_mk_flags(st);
+                let lp = (((sy & 0xFFFF) << 16) | (sx & 0xFFFF)) as isize;
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: target as *mut c_void,
+                        message: WM_MOUSEWHEEL,
+                        _pad0: 0,
+                        wparam: wp,
+                        lparam: lp,
+                        time: now_ms,
+                        pt_x: sx,
+                        pt_y: sy,
+                        _pad1: 0,
+                    },
+                );
+            }
+            WindowEvent::PopupDismissed { hwnd_id } => {
+                close_popup_for_hwnd_in_state(st, hwnd_id);
+                const WM_CANCELMODE: u32 = 0x001F;
+                push_wnd_msg(
+                    st,
+                    WinMsg {
+                        hwnd: hwnd_id as *mut c_void,
+                        message: WM_CANCELMODE,
+                        _pad0: 0,
+                        wparam: 0,
+                        lparam: 0,
+                        time: now_ms,
+                        pt_x: st.cursor_x,
+                        pt_y: st.cursor_y,
+                        _pad1: 0,
+                    },
+                );
+            }
             WindowEvent::Key { code, pressed } => {
                 let (vk, ch_lo, ch_hi) = evdev_to_win_key(code);
                 if pressed {
@@ -1825,49 +2072,101 @@ fn sync_shm_fbs_in_state(st: &mut User32State) {
     let ids: Vec<usize> = st.windows.keys().copied().collect();
     for id in ids {
         let mut promoted_log: Option<(String, u32, u32, u32, bool)> = None;
+        let mut popup_present: Option<(usize, i32, i32, u32, u32, Vec<u32>)> = None;
+        const WS_VISIBLE: isize = 0x1000_0000;
+        let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
+        let is_visible = (cur_style & WS_VISIBLE) != 0;
+        let existing_popup_parent = st
+            .windows
+            .get(&id)
+            .map(|w| w.popup_parent_hwnd)
+            .unwrap_or(0);
+        let popup_target = if is_visible {
+            if existing_popup_parent != 0 {
+                st.windows.get(&id).and_then(|win| {
+                    st.windows.get(&existing_popup_parent).map(|p| {
+                        let dx = (win.screen_x - p.screen_x).clamp(-64, p.wayland.width as i32);
+                        let dy = (win.screen_y - p.screen_y).clamp(-64, p.wayland.height as i32);
+                        (existing_popup_parent, dx, dy)
+                    })
+                })
+            } else {
+                find_popup_parent_in_state(st, id)
+            }
+        } else {
+            None
+        };
         if let Some(win) = st.windows.get_mut(&id)
             && let Some(ref fb) = win.shm_fb
         {
             let seq = fb.seq();
             if seq != win.last_fb_seq {
                 win.last_fb_seq = seq;
-                const WS_VISIBLE: isize = 0x1000_0000;
-                let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
-                if !win.wayland.is_wayland()
-                    && !win.is_message_only
-                    && win.parent_id == 0
-                    && (cur_style & WS_VISIBLE) != 0
-                {
-                    let dec = style_wants_ssd(cur_style);
-                    let wl = WaylandWindow::create_with_decorations(&win.title, fb.w, fb.h, dec);
-                    if wl.is_wayland() {
-                        win.wayland = wl;
-                        st.active_hwnd = id;
-                        st.focus_hwnd = id;
+                if let Some((p_id, dx, dy)) = popup_target {
+                    let src = fb.pixels().to_vec();
+                    let sw = fb.w as usize;
+                    let sh = fb.h as usize;
+                    let dw = win.wayland.width as usize;
+                    let dh = win.wayland.height as usize;
+                    let dst = win.wayland.pixels_mut();
+                    let cw = sw.min(dw);
+                    let ch = sh.min(dh);
+                    for y in 0..ch {
+                        let s0 = y * sw;
+                        let d0 = y * dw;
+                        if s0 + cw <= src.len() && d0 + cw <= dst.len() {
+                            dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
+                        }
                     }
-                }
-                let src = fb.pixels();
-                let sw = fb.w as usize;
-                let sh = fb.h as usize;
-                let dw = win.wayland.width as usize;
-                let dh = win.wayland.height as usize;
-                let dst = win.wayland.pixels_mut();
-                let cw = sw.min(dw);
-                let ch = sh.min(dh);
-                for y in 0..ch {
-                    let s0 = y * sw;
-                    let d0 = y * dw;
-                    if s0 + cw <= src.len() && d0 + cw <= dst.len() {
-                        dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
+                    win.popup_parent_hwnd = p_id;
+                    popup_present = Some((p_id, dx, dy, fb.w, fb.h, src));
+                    st.frames_presented += 1;
+                    if seq <= 3 {
+                        promoted_log = Some((win.title.clone(), fb.w, fb.h, seq, true));
                     }
-                }
-                win.wayland.present();
-                st.frames_presented += 1;
-                if seq <= 3 {
-                    promoted_log =
-                        Some((win.title.clone(), fb.w, fb.h, seq, win.wayland.is_wayland()));
+                } else {
+                    if !win.wayland.is_wayland()
+                        && !win.is_message_only
+                        && win.parent_id == 0
+                        && is_visible
+                    {
+                        let dec = style_wants_ssd(cur_style);
+                        let wl =
+                            WaylandWindow::create_with_decorations(&win.title, fb.w, fb.h, dec);
+                        if wl.is_wayland() {
+                            win.wayland = wl;
+                            st.active_hwnd = id;
+                            st.focus_hwnd = id;
+                        }
+                    }
+                    let src = fb.pixels();
+                    let sw = fb.w as usize;
+                    let sh = fb.h as usize;
+                    let dw = win.wayland.width as usize;
+                    let dh = win.wayland.height as usize;
+                    let dst = win.wayland.pixels_mut();
+                    let cw = sw.min(dw);
+                    let ch = sh.min(dh);
+                    for y in 0..ch {
+                        let s0 = y * sw;
+                        let d0 = y * dw;
+                        if s0 + cw <= src.len() && d0 + cw <= dst.len() {
+                            dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
+                        }
+                    }
+                    win.wayland.present();
+                    st.frames_presented += 1;
+                    if seq <= 3 {
+                        promoted_log =
+                            Some((win.title.clone(), fb.w, fb.h, seq, win.wayland.is_wayland()));
+                    }
                 }
             }
+        }
+        if let Some((p_id, dx, dy, w, h, src)) = popup_present
+            && let Some(parent) = st.windows.get_mut(&p_id)
+        {
+            parent.wayland.present_popup(id, dx, dy, w, h, &src);
         }
         if let Some((title, w, h, seq, is_wl)) = promoted_log {
             eprintln!(
@@ -2073,14 +2372,19 @@ extern "win64" fn u32_set_window_pos(
         }
         if let Some(win) = st.windows.get_mut(&id) {
             let mut meta_changed = false;
-            if win.parent_id != 0 && (flags & 0x0002) == 0 {
+            if (flags & 0x0002) == 0 {
                 // !SWP_NOMOVE
-                let nx = x.max(0);
-                let ny = y.max(0);
-                if nx != win.rel_x || ny != win.rel_y {
-                    win.rel_x = nx;
-                    win.rel_y = ny;
-                    meta_changed = true;
+                if win.parent_id != 0 {
+                    let nx = x.max(0);
+                    let ny = y.max(0);
+                    if nx != win.rel_x || ny != win.rel_y {
+                        win.rel_x = nx;
+                        win.rel_y = ny;
+                        meta_changed = true;
+                    }
+                } else if x.abs() < 100_000 && y.abs() < 100_000 {
+                    win.screen_x = x;
+                    win.screen_y = y;
                 }
             }
             if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
@@ -2100,54 +2404,91 @@ extern "win64" fn u32_set_window_pos(
                     render_child_controls(win);
                 }
             }
-            if (flags & SWP_SHOWWINDOW) != 0
-                && win.parent_id == 0
-                && !win.is_message_only
-                && !win.wayland.is_wayland()
-            {
-                let w = win.wayland.width.max(320);
-                let h = win.wayland.height.max(200);
-                let dec = style_wants_ssd(st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0));
-                let mut wl = WaylandWindow::create_with_decorations(&win.title, w, h, dec);
-                if wl.is_wayland() {
-                    wl.present();
-                    eprintln!(
-                        "[glassbone-gui] SetWindowPos(HWND=0x{id:x}, '{}', {w}x{h}, SWP_SHOWWINDOW) -> promoted to native Wayland window",
-                        win.title
-                    );
-                    win.wayland = wl;
-                    win.needs_paint = true;
-                    win.update_dirty = true;
-                    st.active_hwnd = id;
-                    st.focus_hwnd = id;
-                    let res = Some((
-                        win.wnd_proc,
-                        win.owner_tid,
-                        win.rel_x,
-                        win.rel_y,
-                        win.wayland.width,
-                        win.wayland.height,
-                    ));
+            if (flags & SWP_HIDEWINDOW) != 0 {
+                let is_wl = win.wayland.is_wayland();
+                if is_wl {
+                    let w = win.wayland.width;
+                    let h = win.wayland.height;
+                    let old_pixels = win.wayland.pixels_mut().to_vec();
+                    let mut hl = WaylandWindow::create_headless(w, h);
+                    let dst = hl.pixels_mut();
+                    let n = dst.len().min(old_pixels.len());
+                    dst[..n].copy_from_slice(&old_pixels[..n]);
+                    win.wayland = hl;
+                }
+                close_popup_for_hwnd_in_state(st, id);
+                if meta_changed {
                     republish_subtree_meta(st, id);
-                    return res;
+                }
+                return None;
+            }
+            let cur_popup_parent = win.popup_parent_hwnd;
+            let is_wl_now = win.wayland.is_wayland();
+            let is_root = win.parent_id == 0 && !win.is_message_only;
+            let res_now = (
+                win.wnd_proc,
+                win.owner_tid,
+                win.rel_x,
+                win.rel_y,
+                win.wayland.width,
+                win.wayland.height,
+            );
+            if cur_popup_parent != 0 {
+                if let Some((p_id, dx, dy)) = find_popup_parent_in_state(st, id) {
+                    let _ = open_or_update_popup_in_state(st, id, p_id, dx, dy);
+                }
+                if meta_changed {
+                    republish_subtree_meta(st, id);
+                }
+                return if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
+                    Some(res_now)
+                } else {
+                    None
+                };
+            }
+            if (flags & SWP_SHOWWINDOW) != 0 && is_root && !is_wl_now {
+                if let Some((p_id, dx, dy)) = find_popup_parent_in_state(st, id) {
+                    let _ = open_or_update_popup_in_state(st, id, p_id, dx, dy);
+                    republish_subtree_meta(st, id);
+                    return Some(res_now);
+                }
+                if let Some(win) = st.windows.get_mut(&id) {
+                    let w = win.wayland.width.max(1);
+                    let h = win.wayland.height.max(1);
+                    let dec = style_wants_ssd(st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0));
+                    let mut wl = WaylandWindow::create_with_decorations(&win.title, w, h, dec);
+                    if wl.is_wayland() {
+                        wl.present();
+                        eprintln!(
+                            "[glassbone-gui] SetWindowPos(HWND=0x{id:x}, '{}', {w}x{h}, SWP_SHOWWINDOW) -> promoted to native Wayland window",
+                            win.title
+                        );
+                        win.wayland = wl;
+                        win.needs_paint = true;
+                        win.update_dirty = true;
+                        st.active_hwnd = id;
+                        st.focus_hwnd = id;
+                        let res = Some((
+                            win.wnd_proc,
+                            win.owner_tid,
+                            win.rel_x,
+                            win.rel_y,
+                            win.wayland.width,
+                            win.wayland.height,
+                        ));
+                        republish_subtree_meta(st, id);
+                        return res;
+                    }
                 }
             }
-            let res = if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
-                Some((
-                    win.wnd_proc,
-                    win.owner_tid,
-                    win.rel_x,
-                    win.rel_y,
-                    win.wayland.width,
-                    win.wayland.height,
-                ))
-            } else {
-                None
-            };
             if meta_changed {
                 republish_subtree_meta(st, id);
             }
-            return res;
+            return if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
+                Some(res_now)
+            } else {
+                None
+            };
         }
         None
     });
@@ -3066,12 +3407,14 @@ extern "win64" fn u32_post_quit_message(code: i32) {
 
 extern "win64" fn u32_destroy_window(hwnd: *mut c_void) -> i32 {
     let _g = SudGuard::enter();
-    let proc = with_user32(|st| st.windows.get(&(hwnd as usize)).map(|w| w.wnd_proc));
+    let id = hwnd as usize;
+    let proc = with_user32(|st| st.windows.get(&id).map(|w| w.wnd_proc));
     if let Some(p) = proc {
         call_wnd_proc(p, hwnd, WM_DESTROY, 0, 0);
     }
     with_user32(|st| {
-        st.windows.remove(&(hwnd as usize));
+        close_popup_for_hwnd_in_state(st, id);
+        st.windows.remove(&id);
     });
     1
 }
@@ -3563,8 +3906,18 @@ unsafe extern "win64" fn u32_get_window_rect(hwnd: *mut c_void, out: *mut WinRec
     let (ox, oy, w, h) = with_user32(|st| {
         let id = hwnd as usize;
         if let Some(win) = st.windows.get(&id) {
-            let (_, rx, ry) = resolve_root_window(st, id);
-            (rx, ry, win.wayland.width as i32, win.wayland.height as i32)
+            let (root, rx, ry) = resolve_root_window(st, id);
+            let (sx, sy) = st
+                .windows
+                .get(&root)
+                .map(|rw| (rw.screen_x, rw.screen_y))
+                .unwrap_or((0, 0));
+            (
+                sx + rx,
+                sy + ry,
+                win.wayland.width as i32,
+                win.wayland.height as i32,
+            )
         } else if let Some((_, _, rx, ry, rw, rh)) = read_remote_hwnd_meta(id) {
             (rx, ry, rw as i32, rh as i32)
         } else {
@@ -3635,7 +3988,15 @@ unsafe extern "win64" fn u32_client_to_screen(hwnd: *mut c_void, pt: *mut i32) -
     if pt.is_null() {
         return 0;
     }
-    let (_, ox, oy) = with_user32(|st| resolve_root_window(st, hwnd as usize));
+    let (ox, oy) = with_user32(|st| {
+        let (root, rx, ry) = resolve_root_window(st, hwnd as usize);
+        let (sx, sy) = st
+            .windows
+            .get(&root)
+            .map(|rw| (rw.screen_x, rw.screen_y))
+            .unwrap_or((0, 0));
+        (sx + rx, sy + ry)
+    });
     unsafe {
         *pt += ox;
         *pt.add(1) += oy;
@@ -3648,7 +4009,15 @@ unsafe extern "win64" fn u32_screen_to_client(hwnd: *mut c_void, pt: *mut i32) -
     if pt.is_null() {
         return 0;
     }
-    let (_, ox, oy) = with_user32(|st| resolve_root_window(st, hwnd as usize));
+    let (ox, oy) = with_user32(|st| {
+        let (root, rx, ry) = resolve_root_window(st, hwnd as usize);
+        let (sx, sy) = st
+            .windows
+            .get(&root)
+            .map(|rw| (rw.screen_x, rw.screen_y))
+            .unwrap_or((0, 0));
+        (sx + rx, sy + ry)
+    });
     unsafe {
         *pt -= ox;
         *pt.add(1) -= oy;

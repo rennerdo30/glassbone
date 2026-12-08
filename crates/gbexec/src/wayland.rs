@@ -108,6 +108,45 @@ pub enum WindowEvent {
         y: i32,
         delta_y: i32,
     },
+    PopupPointerMotion {
+        hwnd_id: usize,
+        x: i32,
+        y: i32,
+    },
+    PopupPointerButton {
+        hwnd_id: usize,
+        x: i32,
+        y: i32,
+        button: u32,
+        pressed: bool,
+        serial: u32,
+    },
+    PopupPointerWheel {
+        hwnd_id: usize,
+        x: i32,
+        y: i32,
+        delta_y: i32,
+    },
+    PopupDismissed {
+        hwnd_id: usize,
+    },
+}
+
+struct WaylandPopup {
+    hwnd_id: usize,
+    width: u32,
+    height: u32,
+    rel_x: i32,
+    rel_y: i32,
+    shm_fd: i32,
+    pixels: *mut u32,
+    pixel_bytes: usize,
+    surface_id: u32,
+    xdg_surface_id: u32,
+    xdg_popup_id: u32,
+    pool_id: u32,
+    buffer_id: u32,
+    configured: bool,
 }
 
 pub struct WaylandWindow {
@@ -147,7 +186,9 @@ pub struct WaylandWindow {
     pending_cfg_h: u32,
     pointer_x: i32,
     pointer_y: i32,
+    pointer_surface_id: u32,
     last_button_serial: u32,
+    popups: Vec<WaylandPopup>,
     rx_buf: Vec<u8>,
     pub events: VecDeque<WindowEvent>,
 }
@@ -156,8 +197,8 @@ unsafe impl Send for WaylandWindow {}
 
 impl WaylandWindow {
     pub fn create_with_decorations(title: &str, width: u32, height: u32, decorated: bool) -> Self {
-        let w = width.clamp(160, 3840);
-        let h = height.clamp(120, 2160);
+        let w = width.clamp(1, 3840);
+        let h = height.clamp(1, 2160);
 
         if let Some(win) = Self::try_connect_wayland(title, w, h, decorated) {
             return win;
@@ -221,7 +262,9 @@ impl WaylandWindow {
             pending_cfg_h: 0,
             pointer_x: 0,
             pointer_y: 0,
+            pointer_surface_id: 0,
             last_button_serial: 0,
+            popups: Vec::new(),
             rx_buf: Vec::new(),
             events: VecDeque::new(),
         }
@@ -314,7 +357,9 @@ impl WaylandWindow {
             pending_cfg_h: 0,
             pointer_x: 0,
             pointer_y: 0,
+            pointer_surface_id: 0,
             last_button_serial: 0,
+            popups: Vec::new(),
             rx_buf: Vec::with_capacity(4096),
             events: VecDeque::new(),
         };
@@ -588,10 +633,190 @@ impl WaylandWindow {
         );
     }
 
+    pub fn open_popup(
+        &mut self,
+        hwnd_id: usize,
+        dx: i32,
+        dy: i32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if self.headless
+            || self.sock_fd < 0
+            || self.compositor_id == 0
+            || self.shm_id == 0
+            || self.xdg_wm_base_id == 0
+            || self.xdg_surface_id == 0
+        {
+            return false;
+        }
+        self.close_popup(hwnd_id);
+        let w = width.clamp(1, 3840);
+        let h = height.clamp(1, 2160);
+        let pos_id = self.alloc_id();
+        let surf_id = self.alloc_id();
+        let xdg_surf_id = self.alloc_id();
+        let xdg_popup_id = self.alloc_id();
+
+        // xdg_wm_base.create_positioner(pos_id) -> opcode 1
+        self.send_msg(self.xdg_wm_base_id, 1, &[pos_id], None);
+        // xdg_positioner.set_size(w, h) -> opcode 1
+        self.send_msg(pos_id, 1, &[w, h], None);
+        // xdg_positioner.set_anchor_rect(dx, dy, 1, 1) -> opcode 2
+        self.send_msg(pos_id, 2, &[dx as u32, dy as u32, 1, 1], None);
+        // xdg_positioner.set_anchor(TOP_LEFT=5) -> opcode 3
+        self.send_msg(pos_id, 3, &[5], None);
+        // xdg_positioner.set_gravity(BOTTOM_RIGHT=8) -> opcode 4
+        self.send_msg(pos_id, 4, &[8], None);
+        // xdg_positioner.set_constraint_adjustment(SLIDE|FLIP=0x0F) -> opcode 5
+        self.send_msg(pos_id, 5, &[0x0F], None);
+
+        // wl_compositor.create_surface(surf_id) -> opcode 0
+        self.send_msg(self.compositor_id, 0, &[surf_id], None);
+        // xdg_wm_base.get_xdg_surface(xdg_surf_id, surf_id) -> opcode 2
+        self.send_msg(self.xdg_wm_base_id, 2, &[xdg_surf_id, surf_id], None);
+        // xdg_surface.get_popup(xdg_popup_id, parent_xdg_surface, pos_id) -> opcode 2
+        self.send_msg(
+            xdg_surf_id,
+            2,
+            &[xdg_popup_id, self.xdg_surface_id, pos_id],
+            None,
+        );
+        // xdg_positioner.destroy() -> opcode 0
+        self.send_msg(pos_id, 0, &[], None);
+        // Initial empty wl_surface.commit() -> triggers xdg_surface.configure
+        self.send_msg(surf_id, 6, &[], None);
+
+        let name = b"glassbone-popup\0";
+        let shm_fd =
+            unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr() as u64, MFD_CLOEXEC as u64) } as i32;
+        if shm_fd < 0 {
+            self.send_msg(xdg_popup_id, 0, &[], None);
+            self.send_msg(xdg_surf_id, 0, &[], None);
+            self.send_msg(surf_id, 0, &[], None);
+            return false;
+        }
+        let byte_size = (w as usize) * (h as usize) * 4;
+        if unsafe { ftruncate(shm_fd, byte_size as i64) } != 0 {
+            unsafe { close(shm_fd) };
+            self.send_msg(xdg_popup_id, 0, &[], None);
+            self.send_msg(xdg_surf_id, 0, &[], None);
+            self.send_msg(surf_id, 0, &[], None);
+            return false;
+        }
+        let ptr = unsafe {
+            mmap(
+                ptr::null_mut(),
+                byte_size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                shm_fd,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            unsafe { close(shm_fd) };
+            self.send_msg(xdg_popup_id, 0, &[], None);
+            self.send_msg(xdg_surf_id, 0, &[], None);
+            self.send_msg(surf_id, 0, &[], None);
+            return false;
+        }
+        let pool_id = self.alloc_id();
+        self.send_msg(self.shm_id, 0, &[pool_id, byte_size as u32], Some(shm_fd));
+        let buffer_id = self.alloc_id();
+        self.send_msg(
+            pool_id,
+            0,
+            &[buffer_id, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888],
+            None,
+        );
+
+        self.popups.push(WaylandPopup {
+            hwnd_id,
+            width: w,
+            height: h,
+            rel_x: dx,
+            rel_y: dy,
+            shm_fd,
+            pixels: ptr as *mut u32,
+            pixel_bytes: byte_size,
+            surface_id: surf_id,
+            xdg_surface_id: xdg_surf_id,
+            xdg_popup_id,
+            pool_id,
+            buffer_id,
+            configured: false,
+        });
+
+        for _ in 0..20 {
+            self.poll_and_dispatch(5);
+            if self
+                .popups
+                .iter()
+                .find(|p| p.hwnd_id == hwnd_id)
+                .is_some_and(|p| p.configured)
+            {
+                break;
+            }
+        }
+        true
+    }
+
+    pub fn present_popup(&mut self, hwnd_id: usize, dx: i32, dy: i32, w: u32, h: u32, src: &[u32]) {
+        let w = w.clamp(1, 3840);
+        let h = h.clamp(1, 2160);
+        let need_reopen = match self.popups.iter().find(|p| p.hwnd_id == hwnd_id) {
+            Some(p) => p.width != w || p.height != h || p.rel_x != dx || p.rel_y != dy,
+            None => true,
+        };
+        if need_reopen && !self.open_popup(hwnd_id, dx, dy, w, h) {
+            return;
+        }
+        let Some((surf_id, buf_id, dst_ptr, dst_len)) = self
+            .popups
+            .iter()
+            .find(|p| p.hwnd_id == hwnd_id)
+            .map(|p| (p.surface_id, p.buffer_id, p.pixels, p.pixel_bytes / 4))
+        else {
+            return;
+        };
+        if !dst_ptr.is_null() {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_len) };
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        self.send_msg(surf_id, 1, &[buf_id, 0, 0], None);
+        self.send_msg(surf_id, 9, &[0, 0, w, h], None);
+        self.send_msg(surf_id, 6, &[], None);
+        self.poll_and_dispatch(0);
+    }
+
+    pub fn close_popup(&mut self, hwnd_id: usize) {
+        let Some(pos) = self.popups.iter().position(|p| p.hwnd_id == hwnd_id) else {
+            return;
+        };
+        let p = self.popups.remove(pos);
+        if self.pointer_surface_id == p.surface_id {
+            self.pointer_surface_id = 0;
+        }
+        if self.sock_fd >= 0 {
+            self.send_msg(p.xdg_popup_id, 0, &[], None);
+            self.send_msg(p.xdg_surface_id, 0, &[], None);
+            self.send_msg(p.surface_id, 0, &[], None);
+            self.send_msg(p.buffer_id, 0, &[], None);
+            self.send_msg(p.pool_id, 1, &[], None);
+        }
+        if !p.pixels.is_null() {
+            unsafe { munmap(p.pixels as *mut c_void, p.pixel_bytes) };
+        }
+        if p.shm_fd >= 0 {
+            unsafe { close(p.shm_fd) };
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
-        let (min_w, min_h) = if self.headless { (1, 1) } else { (160, 120) };
-        let w = width.clamp(min_w, 3840);
-        let h = height.clamp(min_h, 2160);
+        let w = width.clamp(1, 3840);
+        let h = height.clamp(1, 2160);
         if w == self.width && h == self.height {
             return;
         }
@@ -789,9 +1014,33 @@ impl WaylandWindow {
             let cw = i32::from_ne_bytes(payload[0..4].try_into().unwrap());
             let ch = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
             if cw > 0 && ch > 0 {
-                self.pending_cfg_w = (cw as u32).clamp(160, 3840);
-                self.pending_cfg_h = (ch as u32).clamp(120, 2160);
+                self.pending_cfg_w = (cw as u32).clamp(1, 3840);
+                self.pending_cfg_h = (ch as u32).clamp(1, 2160);
             }
+            return;
+        }
+
+        // xdg_surface.configure (opcode 0) for child popups
+        if opcode == 0
+            && payload.len() >= 4
+            && let Some(p) = self.popups.iter_mut().find(|p| p.xdg_surface_id == obj_id)
+        {
+            let serial = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            p.configured = true;
+            self.send_msg(obj_id, 4, &[serial], None);
+            return;
+        }
+
+        // xdg_popup.popup_done (opcode 1)
+        if opcode == 1
+            && let Some(hwnd_id) = self
+                .popups
+                .iter()
+                .find(|p| p.xdg_popup_id == obj_id)
+                .map(|p| p.hwnd_id)
+        {
+            self.events
+                .push_back(WindowEvent::PopupDismissed { hwnd_id });
             return;
         }
 
@@ -805,7 +1054,7 @@ impl WaylandWindow {
             let nh = self.pending_cfg_h;
             self.pending_cfg_w = 0;
             self.pending_cfg_h = 0;
-            if was_configured && nw >= 160 && nh >= 120 && (nw != self.width || nh != self.height) {
+            if was_configured && nw >= 1 && nh >= 1 && (nw != self.width || nh != self.height) {
                 self.resize(nw, nh);
                 self.events.push_back(WindowEvent::Resized {
                     width: self.width,
@@ -874,12 +1123,36 @@ impl WaylandWindow {
 
         // wl_pointer.enter (opcode 0): serial, surface, surface_x(fixed), surface_y(fixed)
         if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 0 && payload.len() >= 16 {
+            let surf = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            self.pointer_surface_id = surf;
             self.pointer_x = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
             self.pointer_y = i32::from_ne_bytes(payload[12..16].try_into().unwrap()) >> 8;
-            self.events.push_back(WindowEvent::PointerMotion {
-                x: self.pointer_x,
-                y: self.pointer_y,
-            });
+            if let Some(hwnd_id) = self
+                .popups
+                .iter()
+                .find(|p| p.surface_id == surf)
+                .map(|p| p.hwnd_id)
+            {
+                self.events.push_back(WindowEvent::PopupPointerMotion {
+                    hwnd_id,
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                });
+            } else {
+                self.events.push_back(WindowEvent::PointerMotion {
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                });
+            }
+            return;
+        }
+
+        // wl_pointer.leave (opcode 1): serial, surface
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 1 && payload.len() >= 8 {
+            let surf = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            if self.pointer_surface_id == surf {
+                self.pointer_surface_id = 0;
+            }
             return;
         }
 
@@ -887,10 +1160,23 @@ impl WaylandWindow {
         if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 2 && payload.len() >= 12 {
             self.pointer_x = i32::from_ne_bytes(payload[4..8].try_into().unwrap()) >> 8;
             self.pointer_y = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
-            self.events.push_back(WindowEvent::PointerMotion {
-                x: self.pointer_x,
-                y: self.pointer_y,
-            });
+            if let Some(hwnd_id) = self
+                .popups
+                .iter()
+                .find(|p| p.surface_id == self.pointer_surface_id)
+                .map(|p| p.hwnd_id)
+            {
+                self.events.push_back(WindowEvent::PopupPointerMotion {
+                    hwnd_id,
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                });
+            } else {
+                self.events.push_back(WindowEvent::PointerMotion {
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                });
+            }
             return;
         }
 
@@ -902,13 +1188,29 @@ impl WaylandWindow {
             if state == 1 {
                 self.last_button_serial = serial;
             }
-            self.events.push_back(WindowEvent::PointerButton {
-                x: self.pointer_x,
-                y: self.pointer_y,
-                button,
-                pressed: state == 1,
-                serial,
-            });
+            if let Some(hwnd_id) = self
+                .popups
+                .iter()
+                .find(|p| p.surface_id == self.pointer_surface_id)
+                .map(|p| p.hwnd_id)
+            {
+                self.events.push_back(WindowEvent::PopupPointerButton {
+                    hwnd_id,
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                    button,
+                    pressed: state == 1,
+                    serial,
+                });
+            } else {
+                self.events.push_back(WindowEvent::PointerButton {
+                    x: self.pointer_x,
+                    y: self.pointer_y,
+                    button,
+                    pressed: state == 1,
+                    serial,
+                });
+            }
             return;
         }
 
@@ -917,11 +1219,25 @@ impl WaylandWindow {
             let axis = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
             let val = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
             if axis == 0 && val != 0 {
-                self.events.push_back(WindowEvent::PointerWheel {
-                    x: self.pointer_x,
-                    y: self.pointer_y,
-                    delta_y: -val,
-                });
+                if let Some(hwnd_id) = self
+                    .popups
+                    .iter()
+                    .find(|p| p.surface_id == self.pointer_surface_id)
+                    .map(|p| p.hwnd_id)
+                {
+                    self.events.push_back(WindowEvent::PopupPointerWheel {
+                        hwnd_id,
+                        x: self.pointer_x,
+                        y: self.pointer_y,
+                        delta_y: -val,
+                    });
+                } else {
+                    self.events.push_back(WindowEvent::PointerWheel {
+                        x: self.pointer_x,
+                        y: self.pointer_y,
+                        delta_y: -val,
+                    });
+                }
             }
         }
     }
@@ -1016,6 +1332,10 @@ impl WaylandWindow {
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
+        let popup_ids: Vec<usize> = self.popups.iter().map(|p| p.hwnd_id).collect();
+        for pid in popup_ids {
+            self.close_popup(pid);
+        }
         if !self.pixels.is_null() {
             unsafe { munmap(self.pixels as *mut c_void, self.pixel_bytes) };
         }
