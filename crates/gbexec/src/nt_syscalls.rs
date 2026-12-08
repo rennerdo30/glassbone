@@ -17,7 +17,7 @@ use glassbone_uapi::{
     GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, NT_SSN_DELAY_EXECUTION,
     NT_SSN_QUERY_PERFORMANCE_COUNTER,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -550,6 +550,7 @@ struct NtState {
     file_iocp_modes: HashMap<u64, u8>,
     pending_async_reads: HashMap<u64, Vec<(Arc<core::sync::atomic::AtomicBool>, i32)>>,
     section_paths: HashMap<u64, String>,
+    exported_sections: HashSet<String>,
     event_paths: HashMap<u64, (String, bool)>,
     mutant_paths: HashMap<u64, String>,
     evpool_base: usize,
@@ -642,6 +643,7 @@ impl NtState {
             file_iocp_modes: HashMap::new(),
             pending_async_reads: HashMap::new(),
             section_paths: HashMap::new(),
+            exported_sections: HashSet::new(),
             event_paths: HashMap::new(),
             mutant_paths: HashMap::new(),
             evpool_base: 0,
@@ -5770,40 +5772,97 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             let buf = args[2] as *mut u8;
             let len = (args[3] as u32) as usize;
             let class = args[4] as u32;
-            let is_pipe_h = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::NamedPipeServer { .. } | NtObject::NamedPipeRoot) => true,
+            let (is_pipe_h, vol_path, vol_fd, vol_dev) = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::NamedPipeServer { .. } | NtObject::NamedPipeRoot) => {
+                    (true, None, None, 0u64)
+                }
                 Some(NtObject::File { file, path, .. }) => {
                     let p = path.to_string_lossy();
-                    p.contains("gb_ntpipe_")
+                    let meta = file
+                        .as_ref()
+                        .and_then(|f| f.metadata().ok())
+                        .or_else(|| std::fs::metadata(path).ok());
+                    let is_p = p.contains("gb_ntpipe_")
                         || p.contains("gb_pipe_")
-                        || file.as_ref().is_some_and(|f| {
-                            f.metadata().ok().is_some_and(|m| {
-                                let ft = m.mode() & 0o170000;
-                                ft == 0o140000 || ft == 0o010000
-                            })
-                        })
+                        || meta.as_ref().is_some_and(|m| {
+                            let ft = m.mode() & 0o170000;
+                            ft == 0o140000 || ft == 0o010000
+                        });
+                    let dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
+                    let fd = file.as_ref().map(|f| f.as_raw_fd());
+                    (is_p, Some(path.clone()), fd, dev)
                 }
-                _ => false,
+                _ => (false, None, None, 0u64),
             });
+            let query_statfs = || -> (i64, i64, i64) {
+                #[repr(C)]
+                struct LinuxStatfs {
+                    f_type: i64,
+                    f_bsize: i64,
+                    f_blocks: u64,
+                    f_bfree: u64,
+                    f_bavail: u64,
+                    f_files: u64,
+                    f_ffree: u64,
+                    f_fsid: [i32; 2],
+                    f_namelen: i64,
+                    f_frsize: i64,
+                    f_flags: i64,
+                    f_spare: [i64; 4],
+                }
+                const SYS_STATFS: i64 = 137;
+                const SYS_FSTATFS: i64 = 138;
+                let mut stfs = core::mem::MaybeUninit::<LinuxStatfs>::zeroed();
+                let mut ok = false;
+                if let Some(fd) = vol_fd {
+                    ok = unsafe { syscall(SYS_FSTATFS, fd, stfs.as_mut_ptr()) } == 0;
+                }
+                if !ok {
+                    let mut p = vol_path.clone().unwrap_or_else(|| PathBuf::from("/"));
+                    while !p.exists() {
+                        if !p.pop() {
+                            p = PathBuf::from("/");
+                            break;
+                        }
+                    }
+                    if let Ok(cstr) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) {
+                        ok = unsafe { syscall(SYS_STATFS, cstr.as_ptr(), stfs.as_mut_ptr()) } == 0;
+                    }
+                }
+                if ok {
+                    let s = unsafe { stfs.assume_init() };
+                    let bsz = if s.f_frsize > 0 {
+                        s.f_frsize as u64
+                    } else {
+                        s.f_bsize.max(4096) as u64
+                    };
+                    let total = ((s.f_blocks as u128 * bsz as u128) / 4096).max(1) as i64;
+                    let avail = ((s.f_bavail as u128 * bsz as u128) / 4096) as i64;
+                    let free = ((s.f_bfree as u128 * bsz as u128) / 4096) as i64;
+                    (total, avail, free)
+                } else {
+                    (50 * 1024 * 1024, 25 * 1024 * 1024, 25 * 1024 * 1024)
+                }
+            };
             let mut written = len.min(32);
             if !buf.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(buf, 0, len) };
                 match class {
                     1 if len >= 18 => {
                         // FileFsVolumeInformation: VolumeCreationTime(8), VolumeSerialNumber(4), VolumeLabelLength(4), SupportsObjects(1)
+                        let serial = if vol_dev != 0 {
+                            (vol_dev as u32) ^ ((vol_dev >> 32) as u32) ^ 0x1234_5678
+                        } else {
+                            0x1234_5678u32
+                        };
                         unsafe {
-                            ptr::copy_nonoverlapping(
-                                0x1234_5678u32.to_le_bytes().as_ptr(),
-                                buf.add(8),
-                                4,
-                            );
+                            ptr::copy_nonoverlapping(serial.to_le_bytes().as_ptr(), buf.add(8), 4);
                         }
                         written = 18;
                     }
                     3 if len >= 24 => {
-                        // FileFsSizeInformation: 200GB total, 100GB free (8 * 512 = 4096B/cluster)
-                        let total: i64 = 50 * 1024 * 1024;
-                        let avail: i64 = 25 * 1024 * 1024;
+                        // FileFsSizeInformation (8 * 512 = 4096B/cluster)
+                        let (total, avail, _) = query_statfs();
                         unsafe {
                             ptr::copy_nonoverlapping(total.to_le_bytes().as_ptr(), buf, 8);
                             ptr::copy_nonoverlapping(avail.to_le_bytes().as_ptr(), buf.add(8), 8);
@@ -5813,13 +5872,12 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         written = 24;
                     }
                     7 if len >= 32 => {
-                        // FileFsFullSizeInformation: 200GB total, 100GB free
-                        let total: i64 = 50 * 1024 * 1024;
-                        let avail: i64 = 25 * 1024 * 1024;
+                        // FileFsFullSizeInformation (8 * 512 = 4096B/cluster)
+                        let (total, avail, free) = query_statfs();
                         unsafe {
                             ptr::copy_nonoverlapping(total.to_le_bytes().as_ptr(), buf, 8);
                             ptr::copy_nonoverlapping(avail.to_le_bytes().as_ptr(), buf.add(8), 8);
-                            ptr::copy_nonoverlapping(avail.to_le_bytes().as_ptr(), buf.add(16), 8);
+                            ptr::copy_nonoverlapping(free.to_le_bytes().as_ptr(), buf.add(16), 8);
                             ptr::copy_nonoverlapping(8u32.to_le_bytes().as_ptr(), buf.add(24), 4);
                             ptr::copy_nonoverlapping(512u32.to_le_bytes().as_ptr(), buf.add(28), 4);
                         }
@@ -6328,7 +6386,13 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 st.event_wait_packets.remove(&h);
                 st.file_iocps.remove(&h);
                 st.file_iocp_modes.remove(&h);
-                st.section_paths.remove(&h);
+                if let Some(sp) = st.section_paths.remove(&h)
+                    && sp.starts_with("/dev/shm/gb_ntsec_anon_")
+                    && !st.exported_sections.contains(&sp)
+                    && !st.section_paths.values().any(|other| other == &sp)
+                {
+                    let _ = std::fs::remove_file(&sp);
+                }
                 st.event_paths.remove(&h);
                 st.mutant_paths.remove(&h);
                 st.named_sections.retain(|_, v| *v != h);
@@ -6500,7 +6564,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                                 ro = true;
                             }
                         }
-                        st.section_paths.get(&src).map(|sp| {
+                        st.section_paths.get(&src).cloned().map(|sp| {
+                            st.exported_sections.insert(sp.clone());
                             format!("sec_path {sp} {:x} {}", *size, if ro { 1 } else { 0 })
                         })
                     }
