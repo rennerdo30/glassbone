@@ -550,7 +550,7 @@ impl WaylandWindow {
         let padded = (str_len + 3) & !3;
         let total = 8 + 4 + 4 + padded + 4 + 4;
         bytes.extend_from_slice(&registry_id.to_ne_bytes());
-        bytes.extend_from_slice(&(((total as u32) << 16) | 0u32).to_ne_bytes()); // opcode 0 = bind
+        bytes.extend_from_slice(&((total as u32) << 16).to_ne_bytes()); // opcode 0 = bind
         bytes.extend_from_slice(&name.to_ne_bytes());
         bytes.extend_from_slice(&(str_len as u32).to_ne_bytes());
         bytes.extend_from_slice(iface.as_bytes());

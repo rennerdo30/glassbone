@@ -538,7 +538,7 @@ unsafe extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> isize {
 }
 
 extern "win64" fn u32_load_cursor_w(_inst: *mut c_void, _name: *const u16) -> *mut c_void {
-    1 as *mut c_void
+    ptr::dangling_mut::<c_void>()
 }
 
 pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {

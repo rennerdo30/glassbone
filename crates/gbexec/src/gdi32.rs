@@ -244,6 +244,7 @@ fn stroke_rect_raw(pixels: &mut [u32], w: u32, h: u32, r: WinRect, xrgb: u32, th
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text_raw(
     pixels: &mut [u32],
     w: u32,
