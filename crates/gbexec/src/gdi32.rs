@@ -40,6 +40,7 @@ struct GdiTable {
     next_id: usize,
     next_dc_id: usize,
     objects: HashMap<usize, GdiObject>,
+    regions: HashMap<usize, Vec<WinRect>>,
     mem_dcs: HashMap<usize, (Option<usize>, GdiDcState)>,
 }
 unsafe impl Send for GdiTable {}
@@ -61,6 +62,7 @@ fn alloc_obj(obj: GdiObject) -> *mut c_void {
             next_id: 0x1000,
             next_dc_id: 0x2000_0000,
             objects: HashMap::new(),
+            regions: HashMap::new(),
             mem_dcs: HashMap::new(),
         });
         let id = tbl.next_id;
@@ -374,6 +376,7 @@ extern "win64" fn gdi_delete_object(handle: *mut c_void) -> i32 {
         && let Some(tbl) = guard.as_mut()
     {
         tbl.objects.remove(&id);
+        tbl.regions.remove(&id);
     }
     1
 }
@@ -659,6 +662,7 @@ extern "win64" fn gdi_create_compatible_dc(_hdc: *mut c_void) -> *mut c_void {
             next_id: 0x1000,
             next_dc_id: 0x2000_0000,
             objects: HashMap::new(),
+            regions: HashMap::new(),
             mem_dcs: HashMap::new(),
         });
         let id = tbl.next_dc_id;
@@ -1338,6 +1342,281 @@ extern "win64" fn gdi_create_dummy_obj() -> *mut c_void {
     alloc_obj(GdiObject::Brush(0))
 }
 
+fn norm_rect(l: i32, t: i32, r: i32, b: i32) -> Option<WinRect> {
+    let (left, right) = if l <= r { (l, r) } else { (r, l) };
+    let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
+    if left < right && top < bottom {
+        Some(WinRect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+fn rect_intersect(a: WinRect, b: WinRect) -> Option<WinRect> {
+    let l = a.left.max(b.left);
+    let t = a.top.max(b.top);
+    let r = a.right.min(b.right);
+    let bt = a.bottom.min(b.bottom);
+    (l < r && t < bt).then_some(WinRect {
+        left: l,
+        top: t,
+        right: r,
+        bottom: bt,
+    })
+}
+
+fn rect_subtract(a: WinRect, b: WinRect, out: &mut Vec<WinRect>) {
+    let Some(inter) = rect_intersect(a, b) else {
+        out.push(a);
+        return;
+    };
+    if a.top < inter.top {
+        out.push(WinRect {
+            left: a.left,
+            top: a.top,
+            right: a.right,
+            bottom: inter.top,
+        });
+    }
+    if inter.bottom < a.bottom {
+        out.push(WinRect {
+            left: a.left,
+            top: inter.bottom,
+            right: a.right,
+            bottom: a.bottom,
+        });
+    }
+    if a.left < inter.left {
+        out.push(WinRect {
+            left: a.left,
+            top: inter.top,
+            right: inter.left,
+            bottom: inter.bottom,
+        });
+    }
+    if inter.right < a.right {
+        out.push(WinRect {
+            left: inter.right,
+            top: inter.top,
+            right: a.right,
+            bottom: inter.bottom,
+        });
+    }
+}
+
+fn rgn_diff(a: &[WinRect], b: &[WinRect]) -> Vec<WinRect> {
+    let mut cur: Vec<WinRect> = a.to_vec();
+    for &sub in b {
+        let mut next = Vec::with_capacity(cur.len());
+        for r in cur {
+            rect_subtract(r, sub, &mut next);
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn rgn_kind(rects: &[WinRect]) -> i32 {
+    match rects.len() {
+        0 => 1, // NULLREGION
+        1 => 2, // SIMPLEREGION
+        _ => 3, // COMPLEXREGION
+    }
+}
+
+fn alloc_rgn(rects: Vec<WinRect>) -> *mut c_void {
+    if let Ok(mut guard) = GDI.lock() {
+        let tbl = guard.get_or_insert_with(|| GdiTable {
+            next_id: 0x1000,
+            next_dc_id: 0x2000_0000,
+            objects: HashMap::new(),
+            regions: HashMap::new(),
+            mem_dcs: HashMap::new(),
+        });
+        let id = tbl.next_id;
+        tbl.next_id += 1;
+        tbl.regions.insert(id, rects);
+        return id as *mut c_void;
+    }
+    core::ptr::null_mut()
+}
+
+extern "win64" fn gdi_create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let rects = norm_rect(l, t, r, b).into_iter().collect();
+    alloc_rgn(rects)
+}
+
+unsafe extern "win64" fn gdi_create_rect_rgn_indirect(rc: *const WinRect) -> *mut c_void {
+    let _g = SudGuard::enter();
+    if rc.is_null() {
+        return alloc_rgn(Vec::new());
+    }
+    let r = unsafe { *rc };
+    let rects = norm_rect(r.left, r.top, r.right, r.bottom)
+        .into_iter()
+        .collect();
+    alloc_rgn(rects)
+}
+
+extern "win64" fn gdi_set_rect_rgn(hrgn: *mut c_void, l: i32, t: i32, r: i32, b: i32) -> i32 {
+    let _g = SudGuard::enter();
+    let rects: Vec<WinRect> = norm_rect(l, t, r, b).into_iter().collect();
+    if let Ok(mut guard) = GDI.lock()
+        && let Some(tbl) = guard.as_mut()
+    {
+        tbl.regions.insert(hrgn as usize, rects);
+        return 1;
+    }
+    0
+}
+
+extern "win64" fn gdi_combine_rgn(
+    dst: *mut c_void,
+    src1: *mut c_void,
+    src2: *mut c_void,
+    mode: i32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if let Ok(mut guard) = GDI.lock()
+        && let Some(tbl) = guard.as_mut()
+    {
+        let r1 = tbl
+            .regions
+            .get(&(src1 as usize))
+            .cloned()
+            .unwrap_or_default();
+        let r2 = tbl
+            .regions
+            .get(&(src2 as usize))
+            .cloned()
+            .unwrap_or_default();
+        let res = match mode {
+            1 => {
+                // RGN_AND
+                let mut out = Vec::new();
+                for &a in &r1 {
+                    for &b in &r2 {
+                        if let Some(i) = rect_intersect(a, b) {
+                            out.push(i);
+                        }
+                    }
+                }
+                out
+            }
+            2 => {
+                // RGN_OR
+                let mut out = r1;
+                out.extend_from_slice(&r2);
+                out
+            }
+            3 => {
+                // RGN_XOR
+                let mut out = rgn_diff(&r1, &r2);
+                out.extend(rgn_diff(&r2, &r1));
+                out
+            }
+            4 => rgn_diff(&r1, &r2), // RGN_DIFF
+            5 => r1,                 // RGN_COPY
+            _ => r1,
+        };
+        let kind = rgn_kind(&res);
+        tbl.regions.insert(dst as usize, res);
+        return kind;
+    }
+    0
+}
+
+extern "win64" fn gdi_pt_in_region(hrgn: *mut c_void, x: i32, y: i32) -> i32 {
+    let _g = SudGuard::enter();
+    if let Ok(guard) = GDI.lock()
+        && let Some(tbl) = guard.as_ref()
+        && let Some(rects) = tbl.regions.get(&(hrgn as usize))
+    {
+        for r in rects {
+            if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "win64" fn gdi_rect_in_region(hrgn: *mut c_void, rc: *const WinRect) -> i32 {
+    let _g = SudGuard::enter();
+    if rc.is_null() {
+        return 0;
+    }
+    let query = unsafe { *rc };
+    if let Ok(guard) = GDI.lock()
+        && let Some(tbl) = guard.as_ref()
+        && let Some(rects) = tbl.regions.get(&(hrgn as usize))
+    {
+        for &r in rects {
+            if rect_intersect(r, query).is_some() {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+extern "win64" fn gdi_offset_rgn(hrgn: *mut c_void, dx: i32, dy: i32) -> i32 {
+    let _g = SudGuard::enter();
+    if let Ok(mut guard) = GDI.lock()
+        && let Some(tbl) = guard.as_mut()
+        && let Some(rects) = tbl.regions.get_mut(&(hrgn as usize))
+    {
+        for r in rects.iter_mut() {
+            r.left += dx;
+            r.right += dx;
+            r.top += dy;
+            r.bottom += dy;
+        }
+        return rgn_kind(rects);
+    }
+    0
+}
+
+unsafe extern "win64" fn gdi_get_rgn_box(hrgn: *mut c_void, out: *mut WinRect) -> i32 {
+    let _g = SudGuard::enter();
+    if let Ok(guard) = GDI.lock()
+        && let Some(tbl) = guard.as_ref()
+        && let Some(rects) = tbl.regions.get(&(hrgn as usize))
+    {
+        if rects.is_empty() {
+            if !out.is_null() {
+                unsafe {
+                    *out = WinRect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                }
+            }
+            return 1; // NULLREGION
+        }
+        let mut bbox = rects[0];
+        for &r in &rects[1..] {
+            bbox.left = bbox.left.min(r.left);
+            bbox.top = bbox.top.min(r.top);
+            bbox.right = bbox.right.max(r.right);
+            bbox.bottom = bbox.bottom.max(r.bottom);
+        }
+        if !out.is_null() {
+            unsafe { *out = bbox };
+        }
+        return rgn_kind(rects);
+    }
+    0
+}
+
 pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
     if dll.eq_ignore_ascii_case("MSIMG32.dll") {
         let addr: usize = match sym {
@@ -1364,7 +1643,15 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreateDIBSection" => gdi_create_dib_section as *const () as usize,
         "CreateBitmap" => gdi_create_bitmap as *const () as usize,
         "CreateCompatibleBitmap" => gdi_create_compatible_bitmap as *const () as usize,
-        "CreateRectRgn" | "GetCurrentObject" => gdi_create_dummy_obj as *const () as usize,
+        "CreateRectRgn" => gdi_create_rect_rgn as *const () as usize,
+        "CreateRectRgnIndirect" => gdi_create_rect_rgn_indirect as *const () as usize,
+        "SetRectRgn" => gdi_set_rect_rgn as *const () as usize,
+        "CombineRgn" => gdi_combine_rgn as *const () as usize,
+        "PtInRegion" => gdi_pt_in_region as *const () as usize,
+        "RectInRegion" => gdi_rect_in_region as *const () as usize,
+        "OffsetRgn" => gdi_offset_rgn as *const () as usize,
+        "GetRgnBox" => gdi_get_rgn_box as *const () as usize,
+        "GetCurrentObject" => gdi_create_dummy_obj as *const () as usize,
         "GetTextExtentPoint32W" => gdi_get_text_extent_point32_w as *const () as usize,
         "GetTextExtentPoint32A" => gdi_get_text_extent_point32_a as *const () as usize,
         "GetTextMetricsW" | "GetTextMetricsA" => gdi_get_text_metrics_w as *const () as usize,
@@ -1385,14 +1672,12 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "GetPixelFormat"
         | "DescribePixelFormat"
         | "SwapBuffers"
-        | "CombineRgn"
         | "GdiFlush"
         | "SetBrushOrgEx"
         | "SetViewportOrgEx"
         | "GetViewportOrgEx"
         | "SelectClipRgn"
         | "SetMapMode"
-        | "SetRectRgn"
         | "MoveToEx"
         | "Polyline"
         | "AddFontResourceA"
