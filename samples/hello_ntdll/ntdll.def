@@ -1,0 +1,13 @@
+LIBRARY ntdll.dll
+EXPORTS
+    RtlGetNtVersionNumbers
+    RtlInitUnicodeString
+    NtQuerySystemInformation
+    NtQueryPerformanceCounter
+    NtAllocateVirtualMemory
+    NtFreeVirtualMemory
+    NtWriteFile
+    NtCreateFile
+    NtDeviceIoControlFile
+    NtClose
+    NtTerminateProcess

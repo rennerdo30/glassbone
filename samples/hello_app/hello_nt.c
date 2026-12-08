@@ -143,8 +143,8 @@ uint32_t mainCRTStartup(void)
 {
 	uint64_t teb = read_gs_u64(0x30);
 	uint64_t peb = read_gs_u64(0x60);
-	uint32_t os_major = *(volatile uint32_t *)(peb + 0xB8);
-	uint16_t os_build = *(volatile uint16_t *)(peb + 0xC0);
+	uint32_t os_major = *(volatile uint32_t *)(peb + 0x118);
+	uint16_t os_build = *(volatile uint16_t *)(peb + 0x120);
 	struct nt_system_basic_info sbi;
 	ULONG ret_len = 0;
 	int64_t qpc = 0, qpf = 0;

@@ -49,11 +49,12 @@
    - User-mode PE64 `.exe`/`.dll` loader (`gbexec`) + `binfmt_misc` `MZ` handler + real x86_64 `PEB`/`TEB` on `%gs` (`ARCH_SET_GS`).
    - Direct raw Windows NT 10.0 `syscall` interception via Linux `PR_SET_SYSCALL_USER_DISPATCH` → `glassbone.ko` in-kernel NT executive (`NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtDeviceIoControlFile`, `NtClose`, `NtQuerySystemInformation`, `NtQueryPerformanceCounter`, `NtDelayExecution`, `NtAllocateVirtualMemory`, `NtTerminateProcess`).
    - Proved end-to-end: real Windows `hello_nt.exe` and `hello_win32.exe` launched directly via `./hello_nt.exe`, talking through `glassbone.ko` straight to `hello_drv.sys` in Linux Ring 0.
-3. **Milestone 3 — Rust Migration & Bring-Your-Own-Windows-ISO (`System32` DLLs)** *(next)*
-   - Move userspace tooling/runtime (`gbctl`, `gbexec`, PE64 engine, WIM/ISO extractor) to Rust (and evaluate `CONFIG_RUST=y` kernel bindings).
-   - Boot real Microsoft `ntdll.dll` / `kernelbase.dll` from a user-supplied Windows ISO directly on `glassbone.ko`.
-4. **Milestone 4 — USB & HID `.sys` Driver Bridge + Native GUI (`win32u` → Wayland/Vulkan)**
-   - Translate Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid` for Windows-only gaming peripherals, and bridge Windows GUI/DirectX to Wayland + Vulkan.
+3. **Milestone 3 — Zero-Dep Rust Workspace & Bring-Your-Own-Windows-ISO (`ntdll.dll`)** *(verified live on Linux 7.3)*
+   - Zero-external-dependency Rust workspace (`glassbone-uapi`, `glassbone-pe`, `gbctl`, `gbexec`) + `gbctl import-iso` (`wimextract` Windows ISO importer).
+   - Maps real x64 `KUSER_SHARED_DATA` (`0x7FFE0000`), resolves forwarded exports & API Sets, and dynamically scans all 489+ syscall stubs out of real Windows 10/11 `ntdll.dll` at load time.
+   - Proved end-to-end: `hello_ntdll.exe` loads and executes **real Microsoft Windows 11 24H2 `ntdll.dll` (`10.0.26100`)** natively on Linux — calling `ntdll!RtlGetNtVersionNumbers`, `ntdll!RtlInitUnicodeString`, `ntdll!NtQuerySystemInformation`, `ntdll!NtCreateFile`, and `ntdll!NtDeviceIoControlFile` straight through `glassbone.ko` into `hello_drv.sys` in Linux Ring 0.
+4. **Milestone 4 — Full `kernelbase.dll`/`kernel32.dll` ISO Boot, USB/HID `.sys` Drivers & Native GUI (`win32u` → Wayland/Vulkan)** *(next)*
+   - Expand NT 10.0 syscall & `PEB.Ldr` coverage for real Windows ISO `kernelbase.dll`/`kernel32.dll`/console apps, translate Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid`, and bridge Windows GUI/DirectX to Wayland + Vulkan.
 
 ## Repository Layout
 

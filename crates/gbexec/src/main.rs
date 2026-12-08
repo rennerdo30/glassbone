@@ -11,19 +11,20 @@
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 use glassbone_pe::{
-    PE_SCN_MEM_EXECUTE, PE_SCN_MEM_WRITE, PeMeta, apply_relocations, find_export_rva,
-    for_each_section, map_sections, resolve_imports, validate,
+    ExportTarget, PE_SCN_MEM_EXECUTE, PE_SCN_MEM_WRITE, PeMeta, apply_relocations, find_export,
+    for_each_export, for_each_section, map_sections, parse_ntdll_syscall_stub, resolve_imports,
+    validate,
 };
 use glassbone_uapi::{
     GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, GLASSBONE_DEVICE_PATH,
     GLASSBONE_IOC_NT_SYSCALL, GbNtSyscall, IoStatusBlock, NT_SSN_ALLOCATE_VIRTUAL_MEMORY,
     NT_SSN_CLOSE, NT_SSN_CREATE_FILE, NT_SSN_DELAY_EXECUTION, NT_SSN_DEVICE_IO_CONTROL_FILE,
     NT_SSN_FREE_VIRTUAL_MEMORY, NT_SSN_PROTECT_VIRTUAL_MEMORY, NT_SSN_QUERY_PERFORMANCE_COUNTER,
-    NT_SSN_READ_FILE, NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE, ObjectAttributes,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    UnicodeString, nt_success,
+    NT_SSN_QUERY_SYSTEM_INFORMATION, NT_SSN_READ_FILE, NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE,
+    ObjectAttributes, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, UnicodeString, nt_success,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -38,8 +39,13 @@ const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
 const MAP_PRIVATE: i32 = 0x02;
+const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+const KUSER_SHARED_DATA_ADDR: usize = 0x7FFE_0000;
+const SSN_TABLE_SIZE: usize = 4096;
+const SSN_UNMAPPED: u32 = u32::MAX;
 
 const SIGSYS: i32 = 31;
 const SA_SIGINFO: u64 = 0x0000_0004;
@@ -127,6 +133,70 @@ unsafe extern "C" {
 static GB_FD: AtomicI32 = AtomicI32::new(-1);
 static SUD_SELECTOR: AtomicU8 = AtomicU8::new(SUD_ALLOW);
 static TRACE_SYSCALLS: AtomicU8 = AtomicU8::new(0);
+
+/// Signal-safe runtime SSN remapping table: `runtime_ssn -> canonical_gb_ssn`.
+/// Populated automatically by scanning a real Windows ISO `ntdll.dll` so
+/// Windows 10 22H2, Windows 11 23H2/24H2/25H2+ all map seamlessly.
+static SSN_MAP: [AtomicU32; SSN_TABLE_SIZE] =
+    [const { AtomicU32::new(SSN_UNMAPPED) }; SSN_TABLE_SIZE];
+
+fn canonical_ssn_for_name(name: &str) -> Option<u32> {
+    match name {
+        "NtReadFile" => Some(NT_SSN_READ_FILE),
+        "NtDeviceIoControlFile" => Some(NT_SSN_DEVICE_IO_CONTROL_FILE),
+        "NtWriteFile" => Some(NT_SSN_WRITE_FILE),
+        "NtClose" => Some(NT_SSN_CLOSE),
+        "NtAllocateVirtualMemory" => Some(NT_SSN_ALLOCATE_VIRTUAL_MEMORY),
+        "NtFreeVirtualMemory" => Some(NT_SSN_FREE_VIRTUAL_MEMORY),
+        "NtTerminateProcess" => Some(NT_SSN_TERMINATE_PROCESS),
+        "NtQueryPerformanceCounter" => Some(NT_SSN_QUERY_PERFORMANCE_COUNTER),
+        "NtDelayExecution" => Some(NT_SSN_DELAY_EXECUTION),
+        "NtQuerySystemInformation" => Some(NT_SSN_QUERY_SYSTEM_INFORMATION),
+        "NtProtectVirtualMemory" => Some(NT_SSN_PROTECT_VIRTUAL_MEMORY),
+        "NtCreateFile" => Some(NT_SSN_CREATE_FILE),
+        _ => None,
+    }
+}
+
+fn scan_ntdll_ssns(img: &[u8], meta: &PeMeta) {
+    let mut total_stubs = 0usize;
+    let mut mapped_known = 0usize;
+    let _ = for_each_export(img, meta, |name, rva| {
+        if !name.starts_with("Nt") {
+            return;
+        }
+        if let Some(runtime_ssn) = parse_ntdll_syscall_stub(img, rva) {
+            total_stubs += 1;
+            if let Some(canonical) = canonical_ssn_for_name(name)
+                && (runtime_ssn as usize) < SSN_TABLE_SIZE
+            {
+                SSN_MAP[runtime_ssn as usize].store(canonical, Ordering::Release);
+                mapped_known += 1;
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    eprintln!(
+                        "[gbexec] ntdll.dll dynamic SSN: {name} -> 0x{runtime_ssn:04x} (canonical 0x{canonical:04x})"
+                    );
+                }
+            }
+        }
+    });
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[gbexec] scanned real ntdll.dll: {total_stubs} syscall stubs discovered ({mapped_known} mapped to glassbone.ko)"
+        );
+    }
+}
+
+#[inline]
+fn resolve_canonical_ssn(raw_ssn: u32) -> u32 {
+    if (raw_ssn as usize) < SSN_TABLE_SIZE {
+        let mapped = SSN_MAP[raw_ssn as usize].load(Ordering::Acquire);
+        if mapped != SSN_UNMAPPED {
+            return mapped;
+        }
+    }
+    raw_ssn
+}
 
 struct LoadedModule {
     name: String,
@@ -242,7 +312,8 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     SUD_SELECTOR.store(SUD_ALLOW, Ordering::Release);
 
     let uc = unsafe { &mut *(uctx as *mut UContext) };
-    let ssn = uc.uc_mcontext.gregs[REG_RAX] as u32;
+    let raw_ssn = uc.uc_mcontext.gregs[REG_RAX] as u32;
+    let ssn = resolve_canonical_ssn(raw_ssn);
     let mut args = [0u64; 11];
     args[0] = uc.uc_mcontext.gregs[REG_R10] as u64;
     args[1] = uc.uc_mcontext.gregs[REG_RDX] as u64;
@@ -255,9 +326,12 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     }
 
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        eprintln!(
-            "[gbexec] trapped NT syscall SSN=0x{ssn:04x} (a0=0x{:x}, a1=0x{:x})",
-            args[0], args[1]
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec] trapped NT syscall raw=0x{raw_ssn:04x} canon=0x{ssn:04x} (a0=0x{:x}, a1=0x{:x})",
+            args[0],
+            args[1]
         );
     }
 
@@ -547,15 +621,54 @@ fn find_in_sysroot(dll_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_export_in_loaded(dll_name: &str, sym_name: &str) -> Option<u64> {
-    let state = LOADER.lock().ok()?;
-    let m = state
-        .modules
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(dll_name))?;
-    let img = unsafe { core::slice::from_raw_parts(m.base, m.meta.size_of_image as usize) };
-    let rva = find_export_rva(img, &m.meta, sym_name).ok()??;
-    Some(m.base as u64 + rva as u64)
+fn find_export_in_loaded(dll_name: &str, sym_name: &str, depth: usize) -> Option<u64> {
+    if depth > 8 {
+        return None;
+    }
+    let fwd_target: Option<(String, String)> = {
+        let state = LOADER.lock().ok()?;
+        let m = state
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(dll_name))?;
+        let img = unsafe { core::slice::from_raw_parts(m.base, m.meta.size_of_image as usize) };
+        match find_export(img, &m.meta, sym_name).ok()?? {
+            ExportTarget::Rva(rva) => return Some(m.base as u64 + rva as u64),
+            ExportTarget::Forwarder(fwd) => {
+                let (t_dll, t_sym) = fwd.split_once('.')?;
+                let full_dll = if t_dll.contains('.') {
+                    t_dll.to_string()
+                } else {
+                    format!("{t_dll}.dll")
+                };
+                Some((full_dll, t_sym.to_string()))
+            }
+        }
+    };
+
+    let (target_dll, target_sym) = fwd_target?;
+    resolve_symbol(&target_dll, &target_sym, depth + 1)
+}
+
+fn resolve_symbol(dll: &str, sym: &str, depth: usize) -> Option<u64> {
+    // Map Windows API Set virtual DLLs to their real host DLLs
+    let effective_dll = if dll.to_ascii_lowercase().starts_with("api-ms-win-core-") {
+        "kernelbase.dll"
+    } else {
+        dll
+    };
+
+    if let Some(addr) = find_export_in_loaded(effective_dll, sym, depth) {
+        return Some(addr);
+    }
+    if let Some(dll_path) = find_in_sysroot(effective_dll)
+        && let Some(pstr) = dll_path.to_str()
+        && load_pe_module(pstr, effective_dll).is_ok()
+        && let Some(addr) = find_export_in_loaded(effective_dll, sym, depth)
+    {
+        return Some(addr);
+    }
+    resolve_builtin_shim(effective_dll, sym)
 }
 
 fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), String> {
@@ -591,19 +704,13 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
         });
     }
 
+    if mod_name.eq_ignore_ascii_case("ntdll.dll") {
+        scan_ntdll_ssns(img_slice, &meta);
+    }
+
     let mut missing_desc = String::new();
     let res = resolve_imports(img_slice, &meta, |dll, sym| {
-        if let Some(addr) = find_export_in_loaded(dll, sym) {
-            return Some(addr);
-        }
-        if let Some(dll_path) = find_in_sysroot(dll)
-            && let Some(pstr) = dll_path.to_str()
-            && load_pe_module(pstr, dll).is_ok()
-            && let Some(addr) = find_export_in_loaded(dll, sym)
-        {
-            return Some(addr);
-        }
-        if let Some(addr) = resolve_builtin_shim(dll, sym) {
+        if let Some(addr) = resolve_symbol(dll, sym, 0) {
             return Some(addr);
         }
         missing_desc = format!("{dll}!{sym}");
@@ -641,6 +748,48 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
     .map_err(|e| format!("section protect '{path}': {e:?}"))?;
 
     Ok((base as *mut u8, meta))
+}
+
+/* ---------------- KUSER_SHARED_DATA at 0x7FFE0000 ---------------- */
+
+/// Map the fixed Windows x64 `KUSER_SHARED_DATA` page at `0x7FFE0000`.
+/// Real Microsoft `ntdll.dll` reads `[0x7FFE0308]` (`SystemCall`) inside every
+/// syscall stub before executing `syscall` (`0F 05`).
+fn setup_kuser_shared_data() -> Result<(), String> {
+    let p = unsafe {
+        mmap(
+            KUSER_SHARED_DATA_ADDR as *mut c_void,
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    if p == MAP_FAILED || (p as usize) != KUSER_SHARED_DATA_ADDR {
+        return Err(format!(
+            "mmap KUSER_SHARED_DATA at 0x{KUSER_SHARED_DATA_ADDR:x} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let base = p as *mut u8;
+    unsafe {
+        let write_u32 = |off: usize, v: u32| {
+            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 4);
+        };
+        // TickCountMultiplier (+0x0004)
+        write_u32(0x0004, 0x0FA0_0000);
+        // NtMajorVersion (+0x0260), NtMinorVersion (+0x0264), NtBuildNumber (+0x026C)
+        write_u32(0x0260, 10);
+        write_u32(0x0264, 0);
+        write_u32(0x026C, 26100);
+        // SystemCall (+0x0308): 0 => execute `syscall` (not `int 2Eh`)
+        write_u32(0x0308, 0);
+
+        mprotect(p, 4096, PROT_READ);
+    }
+    Ok(())
 }
 
 /* ---------------- Real x86_64 Windows TEB + PEB on %gs ---------------- */
@@ -684,12 +833,13 @@ fn setup_teb_peb(image_base: *mut u8) -> Result<(), String> {
         write_u64(params, 0x28, GB_STD_OUTPUT_HANDLE);
         write_u64(params, 0x30, GB_STD_ERROR_HANDLE);
 
-        // PEB x64: ImageBase (+0x10), ProcessParameters (+0x20), NT 10.0.22631 (+0xB8)
+        // PEB x64: ImageBase (+0x10), ProcessParameters (+0x20),
+        // OSMajorVersion (+0x118), OSMinorVersion (+0x11C), OSBuildNumber (+0x120)
         write_u64(peb, 0x10, image_base as u64);
         write_u64(peb, 0x20, params as u64);
-        write_u32(peb, 0xB8, 10);
-        write_u32(peb, 0xBC, 0);
-        write_u16(peb, 0xC0, 22631);
+        write_u32(peb, 0x118, 10);
+        write_u32(peb, 0x11C, 0);
+        write_u16(peb, 0x120, 26100);
 
         // TEB x64: Self (+0x30), PID (+0x40), TID (+0x48), PEB (+0x60)
         write_u64(teb, 0x30, teb as u64);
@@ -732,6 +882,14 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Ok(env_root) = env::var("GLASSBONE_SYSROOT")
+        && !env_root.is_empty()
+        && let Ok(mut st) = LOADER.lock()
+        && st.sysroot.is_none()
+    {
+        st.sysroot = Some(PathBuf::from(env_root));
+    }
+
     let Some(exe) = exe_path else {
         eprintln!(
             "usage: {} [--sysroot <Windows/System32>] [--trace] <app.exe>",
@@ -749,6 +907,11 @@ fn main() -> ExitCode {
         }
     };
     GB_FD.store(file.into_raw_fd(), Ordering::Release);
+
+    if let Err(e) = setup_kuser_shared_data() {
+        eprintln!("gbexec: {e}");
+        return ExitCode::FAILURE;
+    }
 
     let (base, meta) = match load_pe_module(&exe, &exe) {
         Ok(m) => m,

@@ -14,6 +14,7 @@ tools:
 sample:
 	$(MAKE) -C samples/hello_drv
 	$(MAKE) -C samples/hello_app
+	$(MAKE) -C samples/hello_ntdll
 
 test:
 	$(CARGO) test --offline
@@ -23,3 +24,4 @@ clean:
 	$(CARGO) clean 2>/dev/null || true
 	$(MAKE) -C samples/hello_drv clean
 	$(MAKE) -C samples/hello_app clean
+	$(MAKE) -C samples/hello_ntdll clean

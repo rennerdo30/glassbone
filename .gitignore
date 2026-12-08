@@ -23,6 +23,9 @@ samples/hello_drv/*.a
 samples/hello_app/*.exe
 samples/hello_app/*.a
 samples/hello_app/*.o
+samples/hello_ntdll/*.exe
+samples/hello_ntdll/*.a
+samples/hello_ntdll/*.o
 
 # Editor / OS junk
 .DS_Store

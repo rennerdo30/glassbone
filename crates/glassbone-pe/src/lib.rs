@@ -142,7 +142,6 @@ pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
         || size_of_image < size_of_headers
         || size_of_image > 64 * 1024 * 1024
         || (size_of_headers as usize) > raw.len()
-        || entry_rva == 0
         || entry_rva >= size_of_image
     {
         return Err(PeError::OutOfBounds);
@@ -370,8 +369,18 @@ where
     Ok(())
 }
 
-/// Resolve an exported symbol RVA from a mapped PE64 DLL's Export Directory.
-pub fn find_export_rva(image: &[u8], meta: &PeMeta, symbol: &str) -> Result<Option<u32>, PeError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTarget<'a> {
+    Rva(u32),
+    Forwarder(&'a str),
+}
+
+/// Resolve an exported symbol (RVA or forwarder string) from a mapped PE64 DLL.
+pub fn find_export<'a>(
+    image: &'a [u8],
+    meta: &PeMeta,
+    symbol: &str,
+) -> Result<Option<ExportTarget<'a>>, PeError> {
     let (dir_rva, dir_size) = data_dir(image, meta, PE_DIR_EXPORT)?;
     if dir_rva == 0 || dir_size < 40 {
         return Ok(None);
@@ -394,15 +403,71 @@ pub fn find_export_rva(image: &[u8], meta: &PeMeta, symbol: &str) -> Result<Opti
         }
         let func_rva = read_u32(image, addr_funcs + ord * 4)?;
         if func_rva >= dir_rva && func_rva < dir_rva + dir_size {
-            // Forwarded export (handled in future milestone)
-            return Ok(None);
+            let fwd = read_cstr(image, func_rva as usize)?;
+            return Ok(Some(ExportTarget::Forwarder(fwd)));
         }
         if func_rva >= meta.size_of_image {
             return Err(PeError::OutOfBounds);
         }
-        return Ok(Some(func_rva));
+        return Ok(Some(ExportTarget::Rva(func_rva)));
     }
     Ok(None)
+}
+
+/// Resolve an exported symbol RVA (ignoring forwarders) from a mapped PE64 DLL.
+pub fn find_export_rva(image: &[u8], meta: &PeMeta, symbol: &str) -> Result<Option<u32>, PeError> {
+    match find_export(image, meta, symbol)? {
+        Some(ExportTarget::Rva(rva)) => Ok(Some(rva)),
+        _ => Ok(None),
+    }
+}
+
+/// Iterate every named non-forwarded export in a mapped PE64 DLL.
+pub fn for_each_export<F>(image: &[u8], meta: &PeMeta, mut f: F) -> Result<(), PeError>
+where
+    F: FnMut(&str, u32),
+{
+    let (dir_rva, dir_size) = data_dir(image, meta, PE_DIR_EXPORT)?;
+    if dir_rva == 0 || dir_size < 40 {
+        return Ok(());
+    }
+    let exp_off = dir_rva as usize;
+    let num_funcs = read_u32(image, exp_off + 20)? as usize;
+    let num_names = read_u32(image, exp_off + 24)? as usize;
+    let addr_funcs = read_u32(image, exp_off + 28)? as usize;
+    let addr_names = read_u32(image, exp_off + 32)? as usize;
+    let addr_ords = read_u32(image, exp_off + 36)? as usize;
+
+    for i in 0..num_names {
+        let name_rva = read_u32(image, addr_names + i * 4)? as usize;
+        let Ok(name) = read_cstr(image, name_rva) else {
+            continue;
+        };
+        let ord = read_u16(image, addr_ords + i * 2)? as usize;
+        if ord >= num_funcs {
+            continue;
+        }
+        let func_rva = read_u32(image, addr_funcs + ord * 4)?;
+        if func_rva >= dir_rva && func_rva < dir_rva + dir_size {
+            continue;
+        }
+        if func_rva < meta.size_of_image {
+            f(name, func_rva);
+        }
+    }
+    Ok(())
+}
+
+/// Inspect an x86_64 Windows `ntdll.dll` stub at `rva` for the standard
+/// `mov r10, rcx; mov eax, <ssn>` prologue (`4C 8B D1 B8 <u32>`) and return `<ssn>`.
+pub fn parse_ntdll_syscall_stub(image: &[u8], rva: u32) -> Option<u32> {
+    let off = rva as usize;
+    let bytes = image.get(off..off + 8)?;
+    if bytes[0] == 0x4C && bytes[1] == 0x8B && bytes[2] == 0xD1 && bytes[3] == 0xB8 {
+        Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -514,5 +579,17 @@ mod tests {
             resolve_imports(&mut img, &meta, |_, _| None).unwrap_err(),
             PeError::MissingImport
         );
+    }
+
+    #[test]
+    fn parses_windows_ntdll_syscall_stub() {
+        // Real x64 Windows ntdll.dll NtWriteFile prologue: mov r10, rcx; mov eax, 0x08
+        let stub = [
+            0x4Cu8, 0x8B, 0xD1, 0xB8, 0x08, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3,
+        ];
+        assert_eq!(parse_ntdll_syscall_stub(&stub, 0), Some(0x0008));
+
+        let non_stub = [0x55u8, 0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90];
+        assert_eq!(parse_ntdll_syscall_stub(&non_stub, 0), None);
     }
 }
