@@ -1833,7 +1833,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
     let peb = alloc_pages(4096)?;
     let ldr = alloc_pages(4096)?;
     let params = alloc_pages(65536)?;
-    let env_blk = alloc_pages(8192)?;
+    let env_blk = alloc_pages(65536)?;
     let heaps_arr = alloc_pages(4096)?;
     let tls_array = alloc_pages(4096)?;
     MAIN_TLS_ARRAY_ADDR.store(tls_array as u64, Ordering::Release);
@@ -1919,26 +1919,47 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         write_ustr(0x60, 0x1800, &exe_win); // ImagePathName
         write_ustr(0x70, 0x1C00, &cmdline); // CommandLine
 
-        // UTF-16LE environment block
-        let env_entries = [
-            "SystemRoot=C:\\Windows",
-            "windir=C:\\Windows",
-            "SystemDrive=C:",
-            "COMPUTERNAME=GLASSBONE",
-            "USERNAME=glassbone",
-            "TEMP=Z:\\tmp",
-            "TMP=Z:\\tmp",
-            "PATH=C:\\Windows\\System32;C:\\Windows",
-        ];
+        // UTF-16LE environment block (inherit parent Windows environment when spawned via NtCreateUserProcess)
         let mut epos = 0usize;
         let eptr = env_blk as *mut u16;
-        for kv in env_entries {
-            for u in kv.encode_utf16().chain(core::iter::once(0)) {
-                *eptr.add(epos) = u;
-                epos += 1;
+        let inherited_env = env::var("GLASSBONE_WIN_ENV_FILE")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| {
+                let data = std::fs::read(&p).ok();
+                let _ = std::fs::remove_file(&p);
+                data
+            });
+        if let Some(raw_env) = inherited_env
+            && raw_env.len() >= 4
+        {
+            let max_bytes = raw_env.len().min(65532) & !1;
+            ptr::copy_nonoverlapping(raw_env.as_ptr(), env_blk, max_bytes);
+            epos = max_bytes / 2;
+            // Ensure double-NUL termination
+            if epos < 32767 {
+                *eptr.add(epos) = 0;
+                *eptr.add(epos + 1) = 0;
             }
+        } else {
+            let env_entries = [
+                "SystemRoot=C:\\Windows",
+                "windir=C:\\Windows",
+                "SystemDrive=C:",
+                "COMPUTERNAME=GLASSBONE",
+                "USERNAME=glassbone",
+                "TEMP=Z:\\tmp",
+                "TMP=Z:\\tmp",
+                "PATH=C:\\Windows\\System32;C:\\Windows",
+            ];
+            for kv in env_entries {
+                for u in kv.encode_utf16().chain(core::iter::once(0)) {
+                    *eptr.add(epos) = u;
+                    epos += 1;
+                }
+            }
+            *eptr.add(epos) = 0;
         }
-        *eptr.add(epos) = 0;
         write_u64(params, 0x80, env_blk as u64);
         write_u64(params, 0x3F0, ((epos + 1) * 2) as u64);
 
@@ -1946,7 +1967,10 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         write_u64(peb, 0x18, ldr as u64);
         write_u64(peb, 0x20, params as u64);
         write_u64(peb, 0x30, 0); // ProcessHeap (populated by RtlCreateHeap in full mode)
-        write_u32(peb, 0xB8, 4); // NumberOfProcessors
+        let ncpu = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
+        write_u32(peb, 0xB8, ncpu); // NumberOfProcessors
         write_u64(peb, 0xC0, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout (-30d in 100ns)
         write_u32(peb, 0xE8, 0); // NumberOfHeaps
         write_u32(peb, 0xEC, 16); // MaximumNumberOfHeaps
@@ -2728,7 +2752,7 @@ fn main() -> ExitCode {
                     eprintln!("gbexec: failed to allocate low32 RTL_USER_PROCESS_PARAMETERS32");
                     return ExitCode::FAILURE;
                 };
-                let Some(env32) = alloc_low32_pages(0x2000, 0, PROT_READ | PROT_WRITE) else {
+                let Some(env32) = alloc_low32_pages(0x1_0000, 0, PROT_READ | PROT_WRITE) else {
                     eprintln!("gbexec: failed to allocate low32 env32");
                     return ExitCode::FAILURE;
                 };
@@ -2817,27 +2841,35 @@ fn main() -> ExitCode {
                     write_ustr32(0x30, 0x1400, "C:\\Windows\\SysWOW64;C:\\Windows"); // DllPath
                     write_ustr32(0x38, 0x1800, &exe_win32); // ImagePathName
                     write_ustr32(0x40, 0x1C00, &cmdline32); // CommandLine
-                    let env_entries32 = [
-                        "SystemRoot=C:\\Windows",
-                        "windir=C:\\Windows",
-                        "SystemDrive=C:",
-                        "COMPUTERNAME=GLASSBONE",
-                        "USERNAME=glassbone",
-                        "TEMP=Z:\\tmp",
-                        "TMP=Z:\\tmp",
-                        "PATH=C:\\Windows\\SysWOW64;C:\\Windows",
-                    ];
-                    let mut epos32 = 0usize;
-                    let eptr32 = env32 as *mut u16;
-                    for kv in env_entries32 {
-                        for u in kv.encode_utf16().chain(core::iter::once(0)) {
-                            *eptr32.add(epos32) = u;
-                            epos32 += 1;
+                    let env64_ptr = r64(r64(peb, 0x20) as *const u8, 0x80) as *const u8;
+                    let env64_sz = (r64(r64(peb, 0x20) as *const u8, 0x3F0) as usize).min(0xFFFC);
+                    if !env64_ptr.is_null() && env64_sz >= 4 {
+                        ptr::copy_nonoverlapping(env64_ptr, env32, env64_sz);
+                        w32(params32, 0x48, env32 as u32);
+                        w32(params32, 0x290, env64_sz as u32);
+                    } else {
+                        let env_entries32 = [
+                            "SystemRoot=C:\\Windows",
+                            "windir=C:\\Windows",
+                            "SystemDrive=C:",
+                            "COMPUTERNAME=GLASSBONE",
+                            "USERNAME=glassbone",
+                            "TEMP=Z:\\tmp",
+                            "TMP=Z:\\tmp",
+                            "PATH=C:\\Windows\\SysWOW64;C:\\Windows",
+                        ];
+                        let mut epos32 = 0usize;
+                        let eptr32 = env32 as *mut u16;
+                        for kv in env_entries32 {
+                            for u in kv.encode_utf16().chain(core::iter::once(0)) {
+                                *eptr32.add(epos32) = u;
+                                epos32 += 1;
+                            }
                         }
+                        *eptr32.add(epos32) = 0;
+                        w32(params32, 0x48, env32 as u32);
+                        w32(params32, 0x290, ((epos32 + 1) * 2) as u32);
                     }
-                    *eptr32.add(epos32) = 0;
-                    w32(params32, 0x48, env32 as u32);
-                    w32(params32, 0x290, ((epos32 + 1) * 2) as u32);
 
                     // Populate PEB32 (Windows 11 x86 layout)
                     w32(peb32, 0x08, exe_base as u32); // ImageBaseAddress

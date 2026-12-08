@@ -5249,6 +5249,7 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
 
     let mut cmdline = String::new();
     let mut cur_dir = String::new();
+    let mut win_env_bytes: Option<Vec<u8>> = None;
     if !params.is_null() {
         let cur_us = unsafe { params.add(0x38) as *const UnicodeString };
         let img_us = unsafe { params.add(0x60) as *const UnicodeString };
@@ -5258,6 +5259,33 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
             image_nt = read_unicode_string(img_us).unwrap_or_default();
         }
         cmdline = read_unicode_string(cmd_us).unwrap_or_default();
+        let mut env_ptr_b = [0u8; 8];
+        unsafe { ptr::copy_nonoverlapping(params.add(0x80), env_ptr_b.as_mut_ptr(), 8) };
+        let env_ptr = u64::from_le_bytes(env_ptr_b) as *const u16;
+        if !env_ptr.is_null() {
+            // Scan UTF-16LE double-NUL-terminated environment block (capped at 32766 u16s = ~64 KiB).
+            let mut units: Vec<u16> = Vec::new();
+            let mut i = 0usize;
+            while i < 32766 {
+                let c = unsafe { *env_ptr.add(i) };
+                units.push(c);
+                i += 1;
+                if c == 0 {
+                    let next = unsafe { *env_ptr.add(i) };
+                    if next == 0 {
+                        units.push(0);
+                        break;
+                    }
+                }
+            }
+            if units.len() >= 2 {
+                let mut raw = Vec::with_capacity(units.len() * 2);
+                for u in units {
+                    raw.extend_from_slice(&u.to_le_bytes());
+                }
+                win_env_bytes = Some(raw);
+            }
+        }
     }
 
     let linux_exe = nt_path_to_linux(0, &image_nt);
@@ -5299,6 +5327,18 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         cmd.env("GLASSBONE_WIN_CMDLINE", &cmdline);
     } else {
         cmd.env_remove("GLASSBONE_WIN_CMDLINE");
+    }
+    if let Some(ref raw_env) = win_env_bytes {
+        let my_pid = unsafe { getpid() as u32 };
+        let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let env_file = format!("/dev/shm/gb_wenv_{my_pid}_{seq}");
+        if std::fs::write(&env_file, raw_env).is_ok() {
+            cmd.env("GLASSBONE_WIN_ENV_FILE", &env_file);
+        } else {
+            cmd.env_remove("GLASSBONE_WIN_ENV_FILE");
+        }
+    } else {
+        cmd.env_remove("GLASSBONE_WIN_ENV_FILE");
     }
 
     // Inherit requested Windows handles across execve via dup() (which clears FD_CLOEXEC)
