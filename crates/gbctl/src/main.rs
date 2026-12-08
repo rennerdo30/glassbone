@@ -133,12 +133,17 @@ fn cmd_list() -> Result<(), String> {
     );
     for d in &resp.drivers[..resp.count as usize] {
         let dev = fixed_bytes_to_str(&d.device_name);
+        let base = if d.image_base == 0 {
+            "(restricted)".to_string()
+        } else {
+            format!("0x{:016x}", d.image_base)
+        };
         println!(
-            "{:<4} {:<20} {:<26} 0x{:016x} {:<8} {}",
+            "{:<4} {:<20} {:<26} {:<18} {:<8} {}",
             d.driver_id,
             fixed_bytes_to_str(&d.name),
             if dev.is_empty() { "-" } else { dev },
-            d.image_base,
+            base,
             d.image_size,
             d.alloc_count
         );

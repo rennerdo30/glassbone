@@ -451,6 +451,8 @@ static NTSTATUS sys_nt_device_ioctl(struct gb_nt_process *proc, const u64 *a)
 
 	rc = gb_host_device_ioctl(&dreq, in_buf, out_buf);
 	if (rc == 0 && out_buf && dreq.bytes_returned > 0) {
+		if (dreq.bytes_returned > dreq.out_len)
+			dreq.bytes_returned = dreq.out_len;
 		if (copy_to_user((void __user *)(uintptr_t)out_ptr, out_buf, dreq.bytes_returned))
 			dreq.nt_status = STATUS_INVALID_PARAMETER;
 	} else if (rc != 0) {

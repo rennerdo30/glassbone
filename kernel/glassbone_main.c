@@ -10,6 +10,7 @@
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/capability.h>
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
@@ -20,6 +21,9 @@ static long gb_ioctl_load(unsigned long arg)
 	struct gb_load_driver req;
 	u8 *raw;
 	int rc;
+
+	if (!capable(CAP_SYS_MODULE))
+		return -EPERM;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
@@ -51,6 +55,9 @@ static long gb_ioctl_unload(unsigned long arg)
 {
 	struct gb_unload_driver req;
 
+	if (!capable(CAP_SYS_MODULE))
+		return -EPERM;
+
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
 
@@ -76,6 +83,14 @@ static long gb_ioctl_list(unsigned long arg)
 	}
 
 	rc = gb_host_list_drivers(resp);
+	if (!rc && !capable(CAP_SYS_ADMIN)) {
+		u32 i;
+
+		for (i = 0; i < resp->count && i < GLASSBONE_MAX_DRIVERS; i++) {
+			resp->drivers[i].image_base = 0;
+			resp->drivers[i].entry_point = 0;
+		}
+	}
 	if (!rc && copy_to_user((void __user *)arg, resp, sizeof(*resp)))
 		rc = -EFAULT;
 
@@ -89,6 +104,9 @@ static long gb_ioctl_device(unsigned long arg)
 	void *in_buf = NULL;
 	void *out_buf = NULL;
 	int rc;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
@@ -125,6 +143,8 @@ static long gb_ioctl_device(unsigned long arg)
 
 	rc = gb_host_device_ioctl(&req, in_buf, out_buf);
 	if (!rc && out_buf && req.bytes_returned > 0) {
+		if (req.bytes_returned > req.out_len)
+			req.bytes_returned = req.out_len;
 		if (copy_to_user((void __user *)(uintptr_t)req.out_ptr,
 				 out_buf, req.bytes_returned))
 			rc = -EFAULT;
@@ -205,6 +225,7 @@ static struct miscdevice gb_misc_dev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "glassbone",
 	.fops  = &gb_fops,
+	.mode  = 0666,
 };
 
 static int __init glassbone_init(void)
