@@ -45,22 +45,27 @@ try {
     if ($Action -eq "test") {
         & $Qorral @HomeArgs exec $id --wait-agent 60 --timeout 120 -- /bin/bash -c '
 set -euo pipefail
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 mkdir -p /var/glassbone
 mountpoint -q /var/glassbone || mount -t virtiofs qorral /var/glassbone
 cd /var/glassbone/glassbone
 make clean
 make all
-x86_64-w64-mingw32-objdump -p samples/hello_drv/hello_drv.sys | grep -E "file format|Subsystem|DLL Name|EntryPoint|^\s+[0-9a-f]+\s+[0-9]+\s+[A-Za-z]" | head -n 30
 rmmod glassbone 2>/dev/null || true
 insmod kernel/glassbone.ko
 ./tools/gbctl/gbctl load samples/hello_drv/hello_drv.sys
 ./tools/gbctl/gbctl list
-./tools/gbctl/gbctl ioctl "\\Device\\GlassboneHello" 0x222000 "hello from bare-metal Linux Ring 0"
-./tools/gbctl/gbctl ioctl "\\Device\\GlassboneHello" 0x222004
+mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc none /proc/sys/fs/binfmt_misc
+[ -e /proc/sys/fs/binfmt_misc/glassbone_pe ] && echo -1 > /proc/sys/fs/binfmt_misc/glassbone_pe
+echo ":glassbone_pe:M::MZ::/var/glassbone/glassbone/tools/gbexec/gbexec:" > /proc/sys/fs/binfmt_misc/register
+chmod +x samples/hello_app/hello_nt.exe samples/hello_app/hello_win32.exe
+./samples/hello_app/hello_nt.exe
+./samples/hello_app/hello_win32.exe
 ./tools/gbctl/gbctl unload "\\Device\\GlassboneHello"
+echo -1 > /proc/sys/fs/binfmt_misc/glassbone_pe
 rmmod glassbone
 echo "=== DMESG ==="
-dmesg | grep "glassbone" | tail -n 35
+dmesg | grep -E "glassbone|WARNING|Call Trace|BUG:" | tail -n 35
 '
         $exitCode = $LASTEXITCODE
     } else {

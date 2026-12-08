@@ -22,6 +22,25 @@
 #define GLASSBONE_MAX_IMAGE_SZ  (16U * 1024U * 1024U)
 #define GLASSBONE_MAX_IOCTL_BUF (64U * 1024U)
 
+/* Windows 10/11 x64 NT System Service Numbers (SSNs) */
+#define NT_SSN_READ_FILE                 0x0006U
+#define NT_SSN_DEVICE_IO_CONTROL_FILE    0x0007U
+#define NT_SSN_WRITE_FILE                0x0008U
+#define NT_SSN_CLOSE                     0x000FU
+#define NT_SSN_ALLOCATE_VIRTUAL_MEMORY   0x0018U
+#define NT_SSN_FREE_VIRTUAL_MEMORY       0x001EU
+#define NT_SSN_TERMINATE_PROCESS         0x002CU
+#define NT_SSN_QUERY_PERFORMANCE_COUNTER 0x0031U
+#define NT_SSN_DELAY_EXECUTION           0x0034U
+#define NT_SSN_QUERY_SYSTEM_INFORMATION  0x0036U
+#define NT_SSN_PROTECT_VIRTUAL_MEMORY    0x0050U
+#define NT_SSN_CREATE_FILE               0x0055U
+
+/* Standard Win32 / NT console pseudo-handles */
+#define GB_STD_INPUT_HANDLE              0xFFFFFFF6ULL
+#define GB_STD_OUTPUT_HANDLE             0xFFFFFFF5ULL
+#define GB_STD_ERROR_HANDLE              0xFFFFFFF4ULL
+
 struct gb_load_driver {
 	char name[GLASSBONE_MAX_NAME];
 	__u64 image_ptr;     /* userspace pointer to PE64 .sys bytes */
@@ -65,9 +84,20 @@ struct gb_device_ioctl {
 	__u32 reserved;
 };
 
+/*
+ * Direct NT 10.0 syscall dispatch packet sent from the PR_SET_SYSCALL_USER_DISPATCH
+ * trap into glassbone.ko's in-kernel NT executive.
+ */
+struct gb_nt_syscall {
+	__u32 ssn;       /* in: x64 Windows 10/11 syscall service number (RAX) */
+	__s32 nt_status; /* out: NTSTATUS return value (written back to RAX) */
+	__u64 args[11];  /* in: r10, rdx, r8, r9, stack[0..6] */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER   _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS  _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
 #define GLASSBONE_IOC_DEVICE_IOCTL  _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
+#define GLASSBONE_IOC_NT_SYSCALL    _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
 
 #endif /* _GLASSBONE_UAPI_H */

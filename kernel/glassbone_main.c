@@ -13,6 +13,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
+#include "nt_syscall.h"
 
 static long gb_ioctl_load(unsigned long arg)
 {
@@ -137,10 +138,46 @@ out:
 	return rc;
 }
 
+static int gb_dev_open(struct inode *inode, struct file *filp)
+{
+	struct gb_nt_process *proc;
+
+	(void)inode;
+	proc = gb_nt_process_create();
+	if (!proc)
+		return -ENOMEM;
+	filp->private_data = proc;
+	return 0;
+}
+
+static int gb_dev_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	gb_nt_process_destroy(filp->private_data);
+	filp->private_data = NULL;
+	return 0;
+}
+
+static long gb_ioctl_nt_syscall(struct file *filp, unsigned long arg)
+{
+	struct gb_nt_syscall req;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	rc = gb_nt_dispatch_syscall(filp->private_data, &req);
+	if (rc)
+		return rc;
+
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+
+	return 0;
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	(void)filp;
-
 	switch (cmd) {
 	case GLASSBONE_IOC_LOAD_DRIVER:
 		return gb_ioctl_load(arg);
@@ -150,6 +187,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_list(arg);
 	case GLASSBONE_IOC_DEVICE_IOCTL:
 		return gb_ioctl_device(arg);
+	case GLASSBONE_IOC_NT_SYSCALL:
+		return gb_ioctl_nt_syscall(filp, arg);
 	default:
 		return -ENOTTY;
 	}
@@ -157,6 +196,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations gb_fops = {
 	.owner          = THIS_MODULE,
+	.open           = gb_dev_open,
+	.release        = gb_dev_release,
 	.unlocked_ioctl = gb_dev_ioctl,
 };
 

@@ -26,10 +26,12 @@ jobs:
       - name: Build glassbone.ko Linux kernel module
         run: make module
 
-      - name: Build gbctl CLI
+      - name: Build gbctl and gbexec tools
         run: make tools
 
-      - name: Build sample Windows PE64 .sys driver
+      - name: Build sample Windows PE64 .sys driver and .exe apps
         run: |
           make sample
-          x86_64-w64-mingw32-objdump -p samples/hello_drv/hello_drv.sys | head -n 45
+          x86_64-w64-mingw32-objdump -p samples/hello_drv/hello_drv.sys | head -n 40
+          x86_64-w64-mingw32-objdump -p samples/hello_app/hello_nt.exe | head -n 35
+          x86_64-w64-mingw32-objdump -p samples/hello_app/hello_win32.exe | head -n 40

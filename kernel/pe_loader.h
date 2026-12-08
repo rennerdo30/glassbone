@@ -113,6 +113,20 @@ struct pe_import_descriptor {
 	uint32_t FirstThunk;
 } __attribute__((packed));
 
+struct pe_export_directory {
+	uint32_t Characteristics;
+	uint32_t TimeDateStamp;
+	uint16_t MajorVersion;
+	uint16_t MinorVersion;
+	uint32_t Name;
+	uint32_t Base;
+	uint32_t NumberOfFunctions;
+	uint32_t NumberOfNames;
+	uint32_t AddressOfFunctions;
+	uint32_t AddressOfNames;
+	uint32_t AddressOfNameOrdinals;
+} __attribute__((packed));
+
 typedef void *(*gb_import_resolver_fn)(const char *module_name,
 				       const char *symbol_name,
 				       void *ctx);
@@ -142,5 +156,8 @@ int gb_pe_apply_relocations(uint8_t *image_buf, uint32_t image_size,
 int gb_pe_resolve_imports(uint8_t *image_buf, uint32_t image_size,
 			  gb_import_resolver_fn resolver, void *ctx,
 			  char *missing_sym, size_t missing_sym_len);
+
+void *gb_pe_find_export(const uint8_t *image_buf, uint32_t image_size,
+			const char *symbol_name);
 
 #endif /* _GLASSBONE_PE_LOADER_H */

@@ -374,3 +374,60 @@ int gb_pe_resolve_imports(uint8_t *image_buf, uint32_t image_size,
 
 	return 0;
 }
+
+void *gb_pe_find_export(const uint8_t *image_buf, uint32_t image_size,
+			const char *symbol_name)
+{
+	const struct pe_optional_header64 *opt;
+	struct pe_data_directory dir;
+	struct pe_export_directory exp;
+	uint32_t i;
+
+	if (!image_buf || !symbol_name)
+		return NULL;
+
+	opt = get_opt_hdr(image_buf, image_size, NULL, NULL);
+	if (!opt || opt->NumberOfRvaAndSizes <= PE_DIR_EXPORT)
+		return NULL;
+
+	dir = opt->DataDirectory[PE_DIR_EXPORT];
+	if (dir.VirtualAddress == 0 || dir.Size < sizeof(exp))
+		return NULL;
+	if (!range_ok(dir.VirtualAddress, sizeof(exp), image_size))
+		return NULL;
+
+	memcpy(&exp, image_buf + dir.VirtualAddress, sizeof(exp));
+	if (exp.NumberOfNames == 0 || exp.NumberOfFunctions == 0)
+		return NULL;
+	if (!range_ok(exp.AddressOfNames, (size_t)exp.NumberOfNames * sizeof(uint32_t), image_size) ||
+	    !range_ok(exp.AddressOfNameOrdinals, (size_t)exp.NumberOfNames * sizeof(uint16_t), image_size) ||
+	    !range_ok(exp.AddressOfFunctions, (size_t)exp.NumberOfFunctions * sizeof(uint32_t), image_size))
+		return NULL;
+
+	for (i = 0; i < exp.NumberOfNames; i++) {
+		uint32_t name_rva;
+		uint16_t ord;
+		uint32_t func_rva;
+
+		memcpy(&name_rva, image_buf + exp.AddressOfNames + i * sizeof(uint32_t), sizeof(name_rva));
+		if (!cstr_in_bounds(image_buf, image_size, name_rva, 256))
+			continue;
+		if (strcmp((const char *)(image_buf + name_rva), symbol_name) != 0)
+			continue;
+
+		memcpy(&ord, image_buf + exp.AddressOfNameOrdinals + i * sizeof(uint16_t), sizeof(ord));
+		if (ord >= exp.NumberOfFunctions)
+			return NULL;
+
+		memcpy(&func_rva, image_buf + exp.AddressOfFunctions + ord * sizeof(uint32_t), sizeof(func_rva));
+		/* Skip forwarded exports for now */
+		if (func_rva >= dir.VirtualAddress && func_rva < dir.VirtualAddress + dir.Size)
+			return NULL;
+		if (func_rva >= image_size)
+			return NULL;
+
+		return (void *)(image_buf + func_rva);
+	}
+
+	return NULL;
+}

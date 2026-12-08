@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * In-kernel NT 10.0 syscall executive & per-process handle table.
+ */
+#ifndef _GLASSBONE_NT_SYSCALL_H
+#define _GLASSBONE_NT_SYSCALL_H
+
+#include <linux/types.h>
+#include "../include/glassbone_uapi.h"
+
+struct gb_nt_process;
+
+struct gb_nt_process *gb_nt_process_create(void);
+void gb_nt_process_destroy(struct gb_nt_process *proc);
+
+int gb_nt_dispatch_syscall(struct gb_nt_process *proc,
+			   struct gb_nt_syscall *req);
+
+#endif /* _GLASSBONE_NT_SYSCALL_H */

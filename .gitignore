@@ -14,11 +14,15 @@
 
 # Userspace & test binaries
 tools/gbctl/gbctl
+tools/gbexec/gbexec
 tests/test_pe_parser
 samples/hello_drv/*.sys
 samples/hello_drv/*.o
 samples/hello_drv/*.obj
 samples/hello_drv/*.a
+samples/hello_app/*.exe
+samples/hello_app/*.a
+samples/hello_app/*.o
 
 # Editor / OS junk
 .DS_Store

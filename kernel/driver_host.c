@@ -563,6 +563,18 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	return 0;
 }
 
+bool gb_host_device_exists(const char *name)
+{
+	bool found;
+
+	if (!name || !name[0])
+		return false;
+	mutex_lock(&gb_host_lock);
+	found = (find_device_by_name_locked(name) != NULL);
+	mutex_unlock(&gb_host_lock);
+	return found;
+}
+
 int gb_driver_host_init(void)
 {
 	return gb_exec_mem_init();

@@ -1,0 +1,14 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetStdHandle
+    WriteFile
+    ReadFile
+    CreateFileA
+    DeviceIoControl
+    CloseHandle
+    VirtualAlloc
+    VirtualFree
+    GetTickCount64
+    Sleep
+    GetCurrentProcessId
+    ExitProcess

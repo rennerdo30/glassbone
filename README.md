@@ -42,17 +42,18 @@
 
 ## Roadmap
 
-1. **Milestone 1 — Ring-0 PE64 Loader & NT 10.0 Kernel Core** *(live now)*
-   - PE32+ (PE64) parser, section mapper, base relocation engine, IAT resolver, `MS_ABI` call boundary, tracked NT pool allocator, NT device/IRP dispatcher.
-   - Proves real x86_64 Windows `.sys` binary execution (`hello_drv.sys`) + IOCTLs live inside Linux Ring 0.
-2. **Milestone 2 — Native Windows `.exe` Execution (Zero-VM, Zero-Wine)** *(next up!)*
-   - PE64 user-mode image loader (`gbctl exec` + `binfmt_misc` `MZ` handler), `PEB`/`TEB` setup (`%gs` base), and direct NT 10.0 syscall interception (`PR_SET_SYSCALL_USER_DISPATCH` / kernel trap).
-   - Core NT 10.0 syscalls in `glassbone.ko` (`NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtClose`, `NtTerminateProcess`, `NtQuerySystemInformation`, `NtDelayExecution`).
-   - Run real native Windows `.exe` binaries and user-supplied Windows ISO `ntdll.dll` / `kernelbase.dll` directly on Linux.
-3. **Milestone 3 — USB & HID `.sys` Driver Bridge**
-   - Translate Windows USB/HID IRPs & URBs directly to Linux `usbcore` / `hid` so real Windows peripheral drivers talk to hardware.
-4. **Milestone 4 — GUI & Graphics Bridge (`win32u` → Wayland + Vulkan)**
-   - Bridge Windows GUI / DirectX apps directly to native Linux Wayland surfaces and Vulkan GPUs with zero virtualization.
+1. **Milestone 1 — Ring-0 PE64 Loader & NT 10.0 Kernel Core** *(verified live on Linux 7.3)*
+   - PE32+ (PE64) parser, section mapper, base relocation engine, IAT/export resolver, strict W^X page protections, `MS_ABI` call boundary, tracked NT pool allocator, NT device/IRP dispatcher.
+   - Proves real x86_64 Windows `.sys` binary execution (`hello_drv.sys`) + IOCTLs live inside Linux Ring 0 with zero kernel warnings.
+2. **Milestone 2 — Native Windows `.exe` Execution (Zero-VM, Zero-Wine)** *(verified live on Linux 7.3)*
+   - User-mode PE64 `.exe`/`.dll` loader (`gbexec`) + `binfmt_misc` `MZ` handler + real x86_64 `PEB`/`TEB` on `%gs` (`ARCH_SET_GS`).
+   - Direct raw Windows NT 10.0 `syscall` interception via Linux `PR_SET_SYSCALL_USER_DISPATCH` → `glassbone.ko` in-kernel NT executive (`NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtDeviceIoControlFile`, `NtClose`, `NtQuerySystemInformation`, `NtQueryPerformanceCounter`, `NtDelayExecution`, `NtAllocateVirtualMemory`, `NtTerminateProcess`).
+   - Proved end-to-end: real Windows `hello_nt.exe` and `hello_win32.exe` launched directly via `./hello_nt.exe`, talking through `glassbone.ko` straight to `hello_drv.sys` in Linux Ring 0.
+3. **Milestone 3 — Rust Migration & Bring-Your-Own-Windows-ISO (`System32` DLLs)** *(next)*
+   - Move userspace tooling/runtime (`gbctl`, `gbexec`, PE64 engine, WIM/ISO extractor) to Rust (and evaluate `CONFIG_RUST=y` kernel bindings).
+   - Boot real Microsoft `ntdll.dll` / `kernelbase.dll` from a user-supplied Windows ISO directly on `glassbone.ko`.
+4. **Milestone 4 — USB & HID `.sys` Driver Bridge + Native GUI (`win32u` → Wayland/Vulkan)**
+   - Translate Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid` for Windows-only gaming peripherals, and bridge Windows GUI/DirectX to Wayland + Vulkan.
 
 ## Repository Layout
 
@@ -60,8 +61,10 @@
 | --- | --- |
 | `kernel/` | Loadable Linux kernel module (`glassbone.ko`) |
 | `include/` | Shared UAPI headers (`/dev/glassbone` IOCTLs) |
-| `tools/gbctl/` | CLI tool for loading/running Windows drivers and executables |
+| `tools/gbctl/` | CLI tool for loading/unloading/inspecting Windows `.sys` drivers |
+| `tools/gbexec/` | Zero-VM, zero-Wine PE64 `.exe`/`.dll` loader (`TEB`/`PEB` + `PR_SET_SYSCALL_USER_DISPATCH`) |
 | `samples/hello_drv/` | Real x86_64 Windows `.sys` test driver (built with `x86_64-w64-mingw32-gcc`) |
+| `samples/hello_app/` | Real x86_64 Windows `.exe` apps (`hello_nt.exe` raw NT syscalls + `hello_win32.exe` `kernel32.dll`) |
 | `tests/` | Fast host-side unit tests for the PE64 parser and relocation engine |
 | `docs/` | Architecture notes and NT 10.0 ABI specs |
 

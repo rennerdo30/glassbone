@@ -51,6 +51,7 @@ int gb_host_unload_driver(const char *name);
 int gb_host_list_drivers(struct gb_list_drivers *out);
 int gb_host_device_ioctl(struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf);
+bool gb_host_device_exists(const char *name);
 
 /* Hooks called by nt_exports.c (IoCreateDevice / IoDeleteDevice) */
 NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
