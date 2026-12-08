@@ -405,8 +405,21 @@ fn resolve_symbol(dll: &str, sym: ImportSymbol<'_>, depth: usize) -> Option<u64>
         return Some(addr);
     }
 
-    // 4. Fallback to other real DLLs in --sysroot if not covered by built-in shims
-    if lower != "ntdll.dll" && !lower.starts_with("api-ms-win-core-") {
+    // 4. Fallback to other real DLLs in --sysroot if not a core shimmed system DLL
+    let is_shimmed_core = matches!(
+        lower.as_str(),
+        "ntdll.dll"
+            | "kernel32.dll"
+            | "kernelbase.dll"
+            | "msvcrt.dll"
+            | "ucrtbase.dll"
+            | "user32.dll"
+            | "gdi32.dll"
+            | "advapi32.dll"
+            | "shell32.dll"
+            | "ws2_32.dll"
+    ) || lower.starts_with("api-ms-win-core-");
+    if !is_shimmed_core {
         if let Some(addr) = find_export_in_loaded(dll, sym_name, depth) {
             return Some(addr);
         }

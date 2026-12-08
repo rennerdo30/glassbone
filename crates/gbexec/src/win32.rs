@@ -1528,32 +1528,39 @@ extern "win64" fn w32_wait_for_single_object(h: *mut c_void, timeout_ms: u32) ->
         }
         return WAIT_OBJECT_0;
     }
-    if let Ok(mut g) = SYNC_OBJS.lock()
-        && let Some(tbl) = g.as_mut()
-        && let Some(obj) = tbl.objs.get_mut(&raw)
-    {
-        return match obj {
-            SyncObj::Event {
-                manual_reset,
-                signaled,
-                ..
-            } => {
-                if *signaled {
-                    if !*manual_reset {
-                        *signaled = false;
+    let deadline = if timeout_ms == u32::MAX {
+        std::time::Instant::now() + Duration::from_secs(10)
+    } else {
+        std::time::Instant::now() + Duration::from_millis(timeout_ms as u64)
+    };
+    loop {
+        if let Ok(mut g) = SYNC_OBJS.lock()
+            && let Some(tbl) = g.as_mut()
+            && let Some(obj) = tbl.objs.get_mut(&raw)
+        {
+            match obj {
+                SyncObj::Event {
+                    manual_reset,
+                    signaled,
+                    ..
+                } => {
+                    if *signaled {
+                        if !*manual_reset {
+                            *signaled = false;
+                        }
+                        return WAIT_OBJECT_0;
                     }
-                    WAIT_OBJECT_0
-                } else {
-                    if timeout_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(timeout_ms.min(10) as u64));
-                    }
-                    WAIT_TIMEOUT
                 }
+                SyncObj::Mutex { .. } | SyncObj::Iocp => return WAIT_OBJECT_0,
             }
-            SyncObj::Mutex { .. } | SyncObj::Iocp => WAIT_OBJECT_0,
-        };
+        } else {
+            return WAIT_FAILED;
+        }
+        if timeout_ms == 0 || std::time::Instant::now() >= deadline {
+            return WAIT_TIMEOUT;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
-    WAIT_FAILED
 }
 
 unsafe extern "win64" fn w32_wait_for_multiple_objects(

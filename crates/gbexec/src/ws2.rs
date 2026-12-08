@@ -43,6 +43,83 @@ unsafe extern "C" {
     fn posix_shutdown(fd: i32, how: i32) -> i32;
     #[link_name = "ioctl"]
     fn posix_ioctl(fd: i32, req: u64, ...) -> i32;
+    #[link_name = "poll"]
+    fn posix_poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    #[link_name = "__errno_location"]
+    fn errno_location() -> *mut i32;
+    #[link_name = "getaddrinfo"]
+    fn posix_getaddrinfo(
+        node: *const u8,
+        service: *const u8,
+        hints: *const LinuxAddrInfo,
+        res: *mut *mut LinuxAddrInfo,
+    ) -> i32;
+    #[link_name = "freeaddrinfo"]
+    fn posix_freeaddrinfo(res: *mut LinuxAddrInfo);
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+struct WinFdSet {
+    fd_count: u32,
+    _pad: u32,
+    fd_array: [u64; 64],
+}
+
+#[repr(C)]
+struct WinTimeVal {
+    tv_sec: i32,
+    tv_usec: i32,
+}
+
+#[repr(C)]
+struct WsaBuf {
+    len: u32,
+    _pad: u32,
+    buf: *mut u8,
+}
+
+fn posix_errno_to_wsa(err: i32) -> i32 {
+    match err {
+        11 | 115 => 10035, // EAGAIN / EWOULDBLOCK / EINPROGRESS -> WSAEWOULDBLOCK
+        111 => 10061,      // ECONNREFUSED
+        104 => 10054,      // ECONNRESET
+        101 => 10051,      // ENETUNREACH
+        110 => 10060,      // ETIMEDOUT
+        106 => 10056,      // EISCONN
+        _ => 10050,
+    }
+}
+
+#[repr(C)]
+struct LinuxAddrInfo {
+    ai_flags: i32,
+    ai_family: i32,
+    ai_socktype: i32,
+    ai_protocol: i32,
+    ai_addrlen: u32,
+    _pad: u32,
+    ai_addr: *mut u8,
+    ai_canonname: *mut u8,
+    ai_next: *mut LinuxAddrInfo,
+}
+
+#[repr(C)]
+struct WinAddrInfoA {
+    ai_flags: i32,
+    ai_family: i32,
+    ai_socktype: i32,
+    ai_protocol: i32,
+    ai_addrlen: usize,
+    ai_canonname: *mut u8,
+    ai_addr: *mut u8,
+    ai_next: *mut WinAddrInfoA,
 }
 
 const FIONBIO: u64 = 0x5421;
@@ -101,12 +178,26 @@ unsafe extern "win64" fn ws2_bind(s: u64, name: *const c_void, namelen: i32) -> 
 
 unsafe extern "win64" fn ws2_connect(s: u64, name: *const c_void, namelen: i32) -> i32 {
     let _g = SudGuard::enter();
-    const SYS_CONNECT: i64 = 42;
-    let rc = unsafe { crate::runtime::syscall(SYS_CONNECT, s as i32, name, namelen as u32) as i32 };
-    if rc < 0 {
-        LAST_WSA_ERR.store(10051, Ordering::Relaxed); // WSAENETUNREACH
+    let mut tmp = [0u8; 128];
+    let n = (namelen.max(0) as usize).min(tmp.len());
+    if !name.is_null() && n >= 2 {
+        unsafe { core::ptr::copy_nonoverlapping(name as *const u8, tmp.as_mut_ptr(), n) };
+        let fam = u16::from_le_bytes([tmp[0], tmp[1]]);
+        if fam == 23 {
+            let lf = 10u16.to_le_bytes();
+            tmp[0] = lf[0];
+            tmp[1] = lf[1];
+        }
     }
-    rc
+    const SYS_CONNECT: i64 = 42;
+    let rc = unsafe { crate::runtime::syscall(SYS_CONNECT, s as i32, tmp.as_ptr(), n as u32) };
+    if rc < 0 {
+        LAST_WSA_ERR.store(posix_errno_to_wsa((-rc) as i32), Ordering::Relaxed);
+        -1
+    } else {
+        LAST_WSA_ERR.store(0, Ordering::Relaxed);
+        0
+    }
 }
 
 extern "win64" fn ws2_ext_stub(_a0: u64, _a1: u64, _a2: u64, _a3: u64) -> i32 {
@@ -153,30 +244,76 @@ extern "win64" fn ws2_wsa_socket_w(
     ws2_socket(af, ty, proto)
 }
 
-extern "win64" fn ws2_wsa_send(
-    _s: u64,
-    _bufs: *const c_void,
-    _cnt: u32,
-    _sent: *mut u32,
-    _flags: u32,
+unsafe extern "win64" fn ws2_wsa_send(
+    s: u64,
+    bufs: *const WsaBuf,
+    cnt: u32,
+    sent_out: *mut u32,
+    flags: u32,
     _ovl: *mut c_void,
     _comp: *mut c_void,
 ) -> i32 {
-    LAST_WSA_ERR.store(10057, Ordering::Relaxed);
-    -1
+    let _g = SudGuard::enter();
+    if bufs.is_null() || cnt == 0 {
+        return 0;
+    }
+    let mut total = 0u32;
+    for i in 0..(cnt.min(16) as usize) {
+        let b = unsafe { &*bufs.add(i) };
+        if b.buf.is_null() || b.len == 0 {
+            continue;
+        }
+        let n = unsafe {
+            posix_send(
+                s as i32,
+                b.buf as *const c_void,
+                b.len as usize,
+                flags as i32,
+            )
+        };
+        if n < 0 {
+            let err = unsafe { *errno_location() };
+            LAST_WSA_ERR.store(posix_errno_to_wsa(err), Ordering::Relaxed);
+            if total > 0 {
+                break;
+            }
+            return -1;
+        }
+        total = total.saturating_add(n as u32);
+    }
+    if !sent_out.is_null() {
+        unsafe { *sent_out = total };
+    }
+    0
 }
 
-extern "win64" fn ws2_wsa_recv(
-    _s: u64,
-    _bufs: *mut c_void,
-    _cnt: u32,
-    _recvd: *mut u32,
+unsafe extern "win64" fn ws2_wsa_recv(
+    s: u64,
+    bufs: *const WsaBuf,
+    cnt: u32,
+    recvd_out: *mut u32,
     _flags: *mut u32,
     _ovl: *mut c_void,
     _comp: *mut c_void,
 ) -> i32 {
-    LAST_WSA_ERR.store(10057, Ordering::Relaxed);
-    -1
+    let _g = SudGuard::enter();
+    if bufs.is_null() || cnt == 0 {
+        return 0;
+    }
+    let b = unsafe { &*bufs };
+    if b.buf.is_null() || b.len == 0 {
+        return 0;
+    }
+    let n = unsafe { posix_recv(s as i32, b.buf as *mut c_void, b.len as usize, 0) };
+    if n < 0 {
+        let err = unsafe { *errno_location() };
+        LAST_WSA_ERR.store(posix_errno_to_wsa(err), Ordering::Relaxed);
+        return -1;
+    }
+    if !recvd_out.is_null() {
+        unsafe { *recvd_out = n as u32 };
+    }
+    0
 }
 
 extern "win64" fn ws2_wsa_poll(_fds: *mut c_void, _nfds: u32, _timeout: i32) -> i32 {
@@ -202,22 +339,36 @@ extern "win64" fn ws2_inet_addr(cp: *const u8) -> u32 {
     }
 }
 
-extern "win64" fn ws2_fd_is_set(_fd: u64, _set: *const c_void) -> i32 {
-    0
-}
-
 extern "win64" fn ws2_wsa_ret_zero(_a: u64) -> i32 {
     0
 }
 
 unsafe extern "win64" fn ws2_send(s: u64, buf: *const c_void, len: i32, flags: i32) -> i32 {
     let _g = SudGuard::enter();
-    unsafe { posix_send(s as i32, buf, len.max(0) as usize, flags) as i32 }
+    let n = unsafe { posix_send(s as i32, buf, len.max(0) as usize, flags) };
+    if n < 0 {
+        LAST_WSA_ERR.store(
+            posix_errno_to_wsa(unsafe { *errno_location() }),
+            Ordering::Relaxed,
+        );
+        -1
+    } else {
+        n as i32
+    }
 }
 
 unsafe extern "win64" fn ws2_recv(s: u64, buf: *mut c_void, len: i32, flags: i32) -> i32 {
     let _g = SudGuard::enter();
-    unsafe { posix_recv(s as i32, buf, len.max(0) as usize, flags) as i32 }
+    let n = unsafe { posix_recv(s as i32, buf, len.max(0) as usize, flags) };
+    if n < 0 {
+        LAST_WSA_ERR.store(
+            posix_errno_to_wsa(unsafe { *errno_location() }),
+            Ordering::Relaxed,
+        );
+        -1
+    } else {
+        n as i32
+    }
 }
 
 unsafe extern "win64" fn ws2_sendto(
@@ -300,26 +451,201 @@ extern "win64" fn ws2_htonl(v: u32) -> u32 {
     v.to_be()
 }
 
-extern "win64" fn ws2_select(
+unsafe extern "win64" fn ws2_select(
     _nfds: i32,
-    _rfds: *mut c_void,
-    _wfds: *mut c_void,
-    _efds: *mut c_void,
-    _timeout: *const c_void,
+    rfds: *mut WinFdSet,
+    wfds: *mut WinFdSet,
+    efds: *mut WinFdSet,
+    timeout: *const WinTimeVal,
 ) -> i32 {
+    let _g = SudGuard::enter();
+    let mut pfds: Vec<PollFd> = Vec::new();
+    let mut add_set = |set: *mut WinFdSet, ev: i16| {
+        if set.is_null() {
+            return;
+        }
+        let cnt = (unsafe { (*set).fd_count } as usize).min(64);
+        for i in 0..cnt {
+            let fd = unsafe { (*set).fd_array[i] } as i32;
+            if let Some(p) = pfds.iter_mut().find(|p| p.fd == fd) {
+                p.events |= ev;
+            } else {
+                pfds.push(PollFd {
+                    fd,
+                    events: ev,
+                    revents: 0,
+                });
+            }
+        }
+    };
+    add_set(rfds, 0x0001);
+    add_set(wfds, 0x0004);
+    add_set(efds, 0x0002);
+
+    let ms = if timeout.is_null() {
+        100
+    } else {
+        let tv = unsafe { &*timeout };
+        (tv.tv_sec.saturating_mul(1000) + tv.tv_usec / 1000).clamp(0, 1000)
+    };
+    if pfds.is_empty() {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(50) as u64));
+        }
+        return 0;
+    }
+    let rc = unsafe { posix_poll(pfds.as_mut_ptr(), pfds.len() as u64, ms) };
+    if rc <= 0 {
+        for set in [rfds, wfds, efds] {
+            if !set.is_null() {
+                unsafe { (*set).fd_count = 0 };
+            }
+        }
+        return rc;
+    }
+    let mut ready = 0i32;
+    let mut filter_set = |set: *mut WinFdSet, mask: i16| {
+        if set.is_null() {
+            return;
+        }
+        let cnt = (unsafe { (*set).fd_count } as usize).min(64);
+        let mut out_cnt = 0usize;
+        for i in 0..cnt {
+            let fd = unsafe { (*set).fd_array[i] };
+            if pfds
+                .iter()
+                .any(|p| p.fd == fd as i32 && (p.revents & mask) != 0)
+            {
+                unsafe { (*set).fd_array[out_cnt] = fd };
+                out_cnt += 1;
+                ready += 1;
+            }
+        }
+        unsafe { (*set).fd_count = out_cnt as u32 };
+    };
+    filter_set(rfds, 0x0001 | 0x0010 | 0x0008);
+    filter_set(wfds, 0x0004 | 0x0008);
+    filter_set(efds, 0x0002 | 0x0008);
+    ready
+}
+
+unsafe extern "win64" fn ws2_fd_is_set(fd: u64, set: *const WinFdSet) -> i32 {
+    if set.is_null() {
+        return 0;
+    }
+    let cnt = (unsafe { (*set).fd_count } as usize).min(64);
+    for i in 0..cnt {
+        if unsafe { (*set).fd_array[i] } == fd {
+            return 1;
+        }
+    }
     0
 }
 
-extern "win64" fn ws2_getaddrinfo(
-    _node: *const u8,
-    _svc: *const u8,
-    _hints: *const c_void,
-    _res: *mut *mut c_void,
+unsafe extern "win64" fn ws2_getaddrinfo(
+    node: *const u8,
+    svc: *const u8,
+    hints: *const WinAddrInfoA,
+    res: *mut *mut WinAddrInfoA,
 ) -> i32 {
-    11001 // WSAHOST_NOT_FOUND
+    let _g = SudGuard::enter();
+    if res.is_null() {
+        return 10022;
+    }
+    unsafe { *res = core::ptr::null_mut() };
+    let mut l_hints = LinuxAddrInfo {
+        ai_flags: 0,
+        ai_family: 0,
+        ai_socktype: 0,
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        _pad: 0,
+        ai_addr: core::ptr::null_mut(),
+        ai_canonname: core::ptr::null_mut(),
+        ai_next: core::ptr::null_mut(),
+    };
+    let l_hints_ptr = if !hints.is_null() {
+        let h = unsafe { &*hints };
+        l_hints.ai_family = match h.ai_family {
+            23 => 10,
+            other => other,
+        };
+        l_hints.ai_socktype = h.ai_socktype;
+        l_hints.ai_protocol = h.ai_protocol;
+        &l_hints as *const LinuxAddrInfo
+    } else {
+        core::ptr::null()
+    };
+
+    let mut raw_res: *mut LinuxAddrInfo = core::ptr::null_mut();
+    let rc = unsafe { posix_getaddrinfo(node, svc, l_hints_ptr, &mut raw_res) };
+    if rc != 0 || raw_res.is_null() {
+        return 11001; // WSAHOST_NOT_FOUND
+    }
+
+    let mut head: *mut WinAddrInfoA = core::ptr::null_mut();
+    let mut tail: *mut WinAddrInfoA = core::ptr::null_mut();
+    let mut cur = raw_res;
+    while !cur.is_null() {
+        let c = unsafe { &*cur };
+        let alen = (c.ai_addrlen as usize).min(128);
+        let win_node = crate::runtime::heap_alloc(core::mem::size_of::<WinAddrInfoA>(), true)
+            as *mut WinAddrInfoA;
+        if win_node.is_null() {
+            break;
+        }
+        let addr_copy = if !c.ai_addr.is_null() && alen >= 2 {
+            let buf = crate::runtime::heap_alloc(alen, true) as *mut u8;
+            if !buf.is_null() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(c.ai_addr, buf, alen);
+                    let fam = u16::from_le_bytes([*buf, *buf.add(1)]);
+                    if fam == 10 {
+                        let wf = 23u16.to_le_bytes();
+                        *buf = wf[0];
+                        *buf.add(1) = wf[1];
+                    }
+                }
+            }
+            buf
+        } else {
+            core::ptr::null_mut()
+        };
+        unsafe {
+            (*win_node).ai_flags = c.ai_flags;
+            (*win_node).ai_family = if c.ai_family == 10 { 23 } else { c.ai_family };
+            (*win_node).ai_socktype = c.ai_socktype;
+            (*win_node).ai_protocol = c.ai_protocol;
+            (*win_node).ai_addrlen = alen;
+            (*win_node).ai_canonname = core::ptr::null_mut();
+            (*win_node).ai_addr = addr_copy;
+            (*win_node).ai_next = core::ptr::null_mut();
+        }
+        if head.is_null() {
+            head = win_node;
+        } else {
+            unsafe { (*tail).ai_next = win_node };
+        }
+        tail = win_node;
+        cur = c.ai_next;
+    }
+    unsafe { posix_freeaddrinfo(raw_res) };
+    unsafe { *res = head };
+    0
 }
 
-extern "win64" fn ws2_freeaddrinfo(_res: *mut c_void) {}
+unsafe extern "win64" fn ws2_freeaddrinfo(mut res: *mut WinAddrInfoA) {
+    let _g = SudGuard::enter();
+    while !res.is_null() {
+        let next = unsafe { (*res).ai_next };
+        let addr = unsafe { (*res).ai_addr };
+        if !addr.is_null() {
+            let _ = crate::runtime::heap_free(addr as *mut c_void);
+        }
+        let _ = crate::runtime::heap_free(res as *mut c_void);
+        res = next;
+    }
+}
 
 unsafe extern "win64" fn ws2_get_host_name_w(name: *mut u16, namelen: i32) -> i32 {
     let _g = SudGuard::enter();
@@ -369,11 +695,11 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
             | ImportSymbol::Ordinal(15)
             | ImportSymbol::Name("htons")
             | ImportSymbol::Name("ntohs") => ws2_htons as *const () as usize,
-            ImportSymbol::Ordinal(10)
-            | ImportSymbol::Ordinal(11)
-            | ImportSymbol::Name("inet_addr") => ws2_inet_addr as *const () as usize,
-            ImportSymbol::Ordinal(12) | ImportSymbol::Name("ioctlsocket") => {
+            ImportSymbol::Ordinal(10) | ImportSymbol::Name("ioctlsocket") => {
                 ws2_ioctlsocket as *const () as usize
+            }
+            ImportSymbol::Ordinal(11) | ImportSymbol::Name("inet_addr") => {
+                ws2_inet_addr as *const () as usize
             }
             ImportSymbol::Ordinal(151) | ImportSymbol::Name("__WSAFDIsSet") => {
                 ws2_fd_is_set as *const () as usize
