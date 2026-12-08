@@ -290,10 +290,16 @@ pub fn apply_relocations(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportSymbol<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
 /// Walk the Import Directory and patch every IAT entry via `resolver(dll, symbol)`.
 pub fn resolve_imports<F>(image: &mut [u8], meta: &PeMeta, mut resolver: F) -> Result<(), PeError>
 where
-    F: FnMut(&str, &str) -> Option<u64>,
+    F: FnMut(&str, ImportSymbol<'_>) -> Option<u64>,
 {
     let (dir_rva, dir_size) = data_dir(image, meta, PE_DIR_IMPORT)?;
     if dir_rva == 0 || dir_size == 0 {
@@ -341,21 +347,22 @@ where
             if thunk == 0 {
                 break;
             }
-            if (thunk & PE_ORDINAL_FLAG64) != 0 {
-                return Err(PeError::OrdinalImportUnsupported);
-            }
-
-            let mut sym_buf = [0u8; 256];
-            let sym_len = {
-                let s = read_cstr(image, (thunk as usize) + 2)?;
-                let n = s.len().min(sym_buf.len() - 1);
-                sym_buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-                n
+            let addr = if (thunk & PE_ORDINAL_FLAG64) != 0 {
+                let ord = (thunk & 0xFFFF) as u16;
+                resolver(mod_name, ImportSymbol::Ordinal(ord)).ok_or(PeError::MissingImport)?
+            } else {
+                let mut sym_buf = [0u8; 256];
+                let sym_len = {
+                    let s = read_cstr(image, (thunk as usize) + 2)?;
+                    let n = s.len().min(sym_buf.len() - 1);
+                    sym_buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+                    n
+                };
+                let sym_name =
+                    core::str::from_utf8(&sym_buf[..sym_len]).map_err(|_| PeError::OutOfBounds)?;
+                resolver(mod_name, ImportSymbol::Name(sym_name)).ok_or(PeError::MissingImport)?
             };
-            let sym_name =
-                core::str::from_utf8(&sym_buf[..sym_len]).map_err(|_| PeError::OutOfBounds)?;
 
-            let addr = resolver(mod_name, sym_name).ok_or(PeError::MissingImport)?;
             let slot = image
                 .get_mut(iat_off..iat_off + 8)
                 .ok_or(PeError::OutOfBounds)?;
@@ -563,7 +570,7 @@ mod tests {
         let mut calls = 0;
         resolve_imports(&mut img, &meta, |dll, sym| {
             calls += 1;
-            if dll == "ntoskrnl.exe" && sym == "DbgPrint" {
+            if dll == "ntoskrnl.exe" && sym == ImportSymbol::Name("DbgPrint") {
                 Some(0xDEAD_BEEF_CAFE_BABE)
             } else {
                 None
@@ -573,7 +580,21 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(read_u64(&img, 0x2070).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
 
+        // Ordinal import support (e.g., WS2_32!#115 = WSAStartup)
+        let ord_thunk = PE_ORDINAL_FLAG64 | 115u64;
+        img[0x2060..0x2068].copy_from_slice(&ord_thunk.to_le_bytes());
+        resolve_imports(&mut img, &meta, |_, sym| {
+            if sym == ImportSymbol::Ordinal(115) {
+                Some(0x1122_3344_5566_7788)
+            } else {
+                None
+            }
+        })
+        .expect("resolve ordinal import");
+        assert_eq!(read_u64(&img, 0x2070).unwrap(), 0x1122_3344_5566_7788);
+
         // Missing import detected cleanly
+        img[0x2060..0x2068].copy_from_slice(&0x2080u64.to_le_bytes());
         img[0x2082..0x208B].copy_from_slice(b"Missing!\0");
         assert_eq!(
             resolve_imports(&mut img, &meta, |_, _| None).unwrap_err(),
