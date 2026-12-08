@@ -639,6 +639,7 @@ impl NtState {
         for base in [
             "\\registry\\user\\.default\\software\\microsoft\\windows\\currentversion\\explorer",
             "\\registry\\user\\s-1-5-21-0-0-0-1000\\software\\microsoft\\windows\\currentversion\\explorer",
+            "\\registry\\user\\s-1-5-21-1000-1000-1000-1001\\software\\microsoft\\windows\\currentversion\\explorer",
         ] {
             for sub in ["shell folders", "user shell folders"] {
                 let k = format!("{base}\\{sub}");
