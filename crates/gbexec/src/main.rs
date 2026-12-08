@@ -9,9 +9,11 @@
 //!   - Supports `--sysroot <Windows/System32>` (and `GLASSBONE_SYSROOT`) + clean-room
 //!     `extern "win64"` Win32, `msvcrt`, and Winsock shims
 
+mod advapi32;
 mod gdi32;
 mod msvcrt;
 mod runtime;
+mod stubs;
 mod user32;
 mod wayland;
 mod win32;
@@ -24,7 +26,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use glassbone_pe::{
     ExportTarget, ImportSymbol, PE_SCN_MEM_EXECUTE, PE_SCN_MEM_WRITE, PeMeta, apply_relocations,
     find_export, for_each_export, for_each_section, map_sections, parse_ntdll_syscall_stub,
-    resolve_imports, validate,
+    parse_tls_directory, resolve_imports, validate,
 };
 use glassbone_uapi::{
     GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, GLASSBONE_DEVICE_PATH,
@@ -34,10 +36,11 @@ use glassbone_uapi::{
     NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE,
 };
 use runtime::{
-    _exit, GB_FD, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROCESS_ARGS,
-    PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK, SUD_SELECTOR, TRACE_SYSCALLS, getpid,
-    handle_nt_alloc_vm, handle_nt_free_vm, handle_nt_protect_vm, invoke_kernel_nt_syscall, mmap,
-    mprotect, prctl, syscall,
+    _exit, ALLOW_STUBS, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED,
+    MAP_FIXED, MAP_PRIVATE, PROCESS_ARGS, PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK,
+    SUD_SELECTOR, TRACE_SYSCALLS, getpid, handle_nt_alloc_vm, handle_nt_free_vm,
+    handle_nt_protect_vm, invoke_kernel_nt_syscall, mark_sud_active_on_current_thread, mmap,
+    mprotect, prctl, register_dyn_loader, register_thread_spawner, syscall,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -51,6 +54,10 @@ const KUSER_SHARED_DATA_ADDR: usize = 0x7FFE_0000;
 const SSN_TABLE_SIZE: usize = 4096;
 const SSN_UNMAPPED: u32 = u32::MAX;
 
+const SIGILL: i32 = 4;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
+const SIGSEGV: i32 = 11;
 const SIGSYS: i32 = 31;
 const SA_SIGINFO: u64 = 0x0000_0004;
 const SA_RESTORER: u64 = 0x0400_0000;
@@ -61,14 +68,26 @@ const SYS_GETTID: i64 = 186;
 const ARCH_SET_GS: u64 = 0x1001;
 
 const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
+const PR_SYS_DISPATCH_OFF: u64 = 0;
 const PR_SYS_DISPATCH_ON: u64 = 1;
+
+static MAIN_PEB_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TLS_TEMPLATE: Mutex<Option<(Vec<u8>, usize)>> = Mutex::new(None);
 
 const REG_R8: usize = 0;
 const REG_R9: usize = 1;
 const REG_R10: usize = 2;
+const REG_RDI: usize = 8;
+const REG_RSI: usize = 9;
+const REG_RBP: usize = 10;
+const REG_RBX: usize = 11;
 const REG_RDX: usize = 12;
 const REG_RAX: usize = 13;
+const REG_RCX: usize = 14;
 const REG_RSP: usize = 15;
+const REG_RIP: usize = 16;
+const REG_ERR: usize = 19;
+const REG_CR2: usize = 22;
 
 #[repr(C)]
 struct KernelSigAction {
@@ -186,6 +205,67 @@ fn resolve_canonical_ssn(raw_ssn: u32) -> u32 {
     raw_ssn
 }
 
+unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c_void) {
+    SUD_SELECTOR.store(SUD_ALLOW, Ordering::Release);
+    let uc = unsafe { &*(uctx as *const UContext) };
+    let r = &uc.uc_mcontext.gregs;
+    let rip = r[REG_RIP] as u64;
+    let cr2 = r[REG_CR2] as u64;
+    let err = r[REG_ERR] as u64;
+    let rsp = r[REG_RSP] as u64;
+    let main_base = MAIN_IMAGE_BASE.load(Ordering::Relaxed);
+    let rel = rip.wrapping_sub(main_base);
+    let _ = writeln!(
+        std::io::stderr(),
+        "\n[gbexec] CRASH sig={sig} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "  RAX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x} RBX=0x{:016x}",
+        r[REG_RAX] as u64,
+        r[REG_RCX] as u64,
+        r[REG_RDX] as u64,
+        r[REG_RBX] as u64
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "  R8 =0x{:016x} R9 =0x{:016x} R10=0x{:016x} RSP=0x{:016x}",
+        r[REG_R8] as u64,
+        r[REG_R9] as u64,
+        r[REG_R10] as u64,
+        rsp
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "  RBP=0x{:016x} RSI=0x{:016x} RDI=0x{:016x}",
+        r[REG_RBP] as u64,
+        r[REG_RSI] as u64,
+        r[REG_RDI] as u64
+    );
+    if let Ok(st) = LOADER.try_lock() {
+        for m in &st.modules {
+            let start = m.base as u64;
+            let end = start + m.meta.size_of_image as u64;
+            if rip >= start && rip < end {
+                let rva = rip - start;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "  module: '{}' base=0x{start:x} RVA=0x{rva:x}",
+                    m.name
+                );
+                let avail = (end - rip).min(16) as usize;
+                let bytes = unsafe { core::slice::from_raw_parts(rip as *const u8, avail) };
+                let _ = write!(std::io::stderr(), "  code @RIP:");
+                for b in bytes {
+                    let _ = write!(std::io::stderr(), " {b:02x}");
+                }
+                let _ = writeln!(std::io::stderr());
+            }
+        }
+    }
+    unsafe { _exit(128 + sig) };
+}
+
 unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut c_void) {
     SUD_SELECTOR.store(SUD_ALLOW, Ordering::Release);
 
@@ -270,34 +350,45 @@ fn resolve_symbol(dll: &str, sym: ImportSymbol<'_>, depth: usize) -> Option<u64>
     if let Some(addr) = ws2::resolve_ws2_shim(dll, sym) {
         return Some(addr);
     }
+    // Ordinal imports on SHELL32 (e.g. SHELL32!#680 = IsUserAnAdmin)
+    if let ImportSymbol::Ordinal(ord) = sym
+        && let Some(addr) = advapi32::resolve_ordinal_shim(dll, ord)
+    {
+        return Some(addr);
+    }
 
     let sym_name = match sym {
         ImportSymbol::Name(s) => s,
         ImportSymbol::Ordinal(_) => return None,
     };
 
-    // 2. Try real Windows ISO DLL from --sysroot (e.g. ntdll.dll)
+    // 2. Always prefer real Windows ISO `ntdll.dll` from --sysroot when available
     let lower = dll.to_ascii_lowercase();
-    let effective_dll = if lower.starts_with("api-ms-win-core-rtlsupport-") {
-        "ntdll.dll"
-    } else if lower.starts_with("api-ms-win-core-") {
-        "kernelbase.dll"
-    } else {
-        dll
-    };
-
-    if let Some(addr) = find_export_in_loaded(effective_dll, sym_name, depth) {
-        return Some(addr);
-    }
-    if let Some(dll_path) = find_in_sysroot(effective_dll)
-        && let Some(pstr) = dll_path.to_str()
-        && load_pe_module(pstr, effective_dll).is_ok()
-        && let Some(addr) = find_export_in_loaded(effective_dll, sym_name, depth)
-    {
-        return Some(addr);
+    if lower == "ntdll.dll" || lower.starts_with("api-ms-win-core-rtlsupport-") {
+        if let Some(addr) = find_export_in_loaded("ntdll.dll", sym_name, depth) {
+            return Some(addr);
+        }
+        if let Some(dll_path) = find_in_sysroot("ntdll.dll")
+            && let Some(pstr) = dll_path.to_str()
+            && load_pe_module(pstr, "ntdll.dll").is_ok()
+            && let Some(addr) = find_export_in_loaded("ntdll.dll", sym_name, depth)
+        {
+            return Some(addr);
+        }
     }
 
-    // 3. Clean-room built-in shims (Win32 / USER32 / GDI32 / msvcrt)
+    // 3. Clean-room built-in shims (Win32 / USER32 / GDI32 / ADVAPI32 / SHELL32 / msvcrt)
+    if dll.eq_ignore_ascii_case("ntdll.dll") && sym_name == "RtlCaptureStackBackTrace" {
+        extern "win64" fn ntdll_capture_stack_back_trace(
+            _skip: u32,
+            _capture: u32,
+            _out: *mut *mut c_void,
+            _hash: *mut u32,
+        ) -> u16 {
+            0
+        }
+        return Some(ntdll_capture_stack_back_trace as *const () as usize as u64);
+    }
     if let Some(addr) = win32::resolve_win32_shim(dll, sym_name) {
         return Some(addr);
     }
@@ -307,10 +398,206 @@ fn resolve_symbol(dll: &str, sym: ImportSymbol<'_>, depth: usize) -> Option<u64>
     if let Some(addr) = gdi32::resolve_gdi32_shim(dll, sym_name) {
         return Some(addr);
     }
+    if let Some(addr) = advapi32::resolve_advapi_shell_shim(dll, sym_name) {
+        return Some(addr);
+    }
     if let Some(addr) = msvcrt::resolve_msvcrt_shim(dll, sym_name) {
         return Some(addr);
     }
+
+    // 4. Fallback to other real DLLs in --sysroot if not covered by built-in shims
+    if lower != "ntdll.dll" && !lower.starts_with("api-ms-win-core-") {
+        if let Some(addr) = find_export_in_loaded(dll, sym_name, depth) {
+            return Some(addr);
+        }
+        if let Some(dll_path) = find_in_sysroot(dll)
+            && let Some(pstr) = dll_path.to_str()
+            && load_pe_module(pstr, dll).is_ok()
+            && let Some(addr) = find_export_in_loaded(dll, sym_name, depth)
+        {
+            return Some(addr);
+        }
+    }
+
+    if ALLOW_STUBS.load(Ordering::Relaxed) != 0 {
+        return stubs::alloc_stub(dll, sym_name);
+    }
     None
+}
+
+struct SyntheticDll {
+    name: &'static str,
+    base: u64,
+}
+
+static SYNTHETIC_DLLS: Mutex<Vec<SyntheticDll>> = Mutex::new(Vec::new());
+
+fn get_or_alloc_synthetic_hmodule(canonical_name: &'static str) -> Option<u64> {
+    let mut list = SYNTHETIC_DLLS.lock().ok()?;
+    if let Some(existing) = list.iter().find(|d| d.name == canonical_name) {
+        return Some(existing.base);
+    }
+    let p = unsafe {
+        mmap(
+            ptr::null_mut(),
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == MAP_FAILED {
+        return None;
+    }
+    let base = p as *mut u8;
+    // Populate a minimal, structurally valid PE32+ header so PE scanners
+    // (e.g. reading e_lfanew at +0x3c and optional header data directories)
+    // inspect clean zeroed directories without faulting.
+    unsafe {
+        ptr::copy_nonoverlapping(0x5A4Du16.to_le_bytes().as_ptr(), base, 2); // MZ
+        ptr::copy_nonoverlapping(0x80u32.to_le_bytes().as_ptr(), base.add(0x3C), 4); // e_lfanew
+        ptr::copy_nonoverlapping(0x0000_4550u32.to_le_bytes().as_ptr(), base.add(0x80), 4); // PE\0\0
+        ptr::copy_nonoverlapping(0x8664u16.to_le_bytes().as_ptr(), base.add(0x84), 2); // AMD64
+        ptr::copy_nonoverlapping(240u16.to_le_bytes().as_ptr(), base.add(0x94), 2); // SizeOfOptionalHeader
+        ptr::copy_nonoverlapping(0x020Bu16.to_le_bytes().as_ptr(), base.add(0x98), 2); // PE32+
+        ptr::copy_nonoverlapping((base as u64).to_le_bytes().as_ptr(), base.add(0xB0), 8); // ImageBase
+        ptr::copy_nonoverlapping(4096u32.to_le_bytes().as_ptr(), base.add(0xD0), 4); // SizeOfImage
+        ptr::copy_nonoverlapping(0x200u32.to_le_bytes().as_ptr(), base.add(0xD4), 4); // SizeOfHeaders
+        ptr::copy_nonoverlapping(16u32.to_le_bytes().as_ptr(), base.add(0x104), 4); // NumberOfRvaAndSizes
+        mprotect(p, 4096, PROT_READ);
+    }
+    let addr = base as u64;
+    list.push(SyntheticDll {
+        name: canonical_name,
+        base: addr,
+    });
+    Some(addr)
+}
+
+fn find_synthetic_dll_name(hmod: u64) -> Option<&'static str> {
+    let list = SYNTHETIC_DLLS.lock().ok()?;
+    list.iter().find(|d| d.base == hmod).map(|d| d.name)
+}
+
+fn dyn_load_cb(name: &str) -> Option<u64> {
+    let norm = if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.dll")
+    };
+    let lower = norm.to_ascii_lowercase();
+    if let Ok(st) = LOADER.lock()
+        && let Some(m) = st
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&norm))
+    {
+        return Some(m.base as u64);
+    }
+    // Load real Windows ISO ntdll.dll if present; for built-in shimmed Win32 DLLs
+    // return a mapped minimal PE32+ header so GetProcAddress uses our shims cleanly.
+    if lower == "ntdll.dll"
+        && let Some(p) = find_in_sysroot(&norm)
+        && let Some(pstr) = p.to_str()
+        && let Ok((base, _)) = load_pe_module(pstr, &norm)
+    {
+        stubs::finalize_wx();
+        return Some(base as u64);
+    }
+    let canonical: Option<&'static str> = match lower.as_str() {
+        "kernel32.dll" | "kernelbase.dll" => Some("kernel32.dll"),
+        "user32.dll" => Some("user32.dll"),
+        "gdi32.dll" => Some("gdi32.dll"),
+        "advapi32.dll" => Some("advapi32.dll"),
+        "shell32.dll" => Some("shell32.dll"),
+        "ws2_32.dll" => Some("ws2_32.dll"),
+        "msvcrt.dll" | "ucrtbase.dll" => Some("msvcrt.dll"),
+        "ntdll.dll" => Some("ntdll.dll"),
+        "comctl32.dll" => Some("comctl32.dll"),
+        "ole32.dll" => Some("ole32.dll"),
+        "oleaut32.dll" => Some("oleaut32.dll"),
+        "winmm.dll" => Some("winmm.dll"),
+        "uxtheme.dll" => Some("uxtheme.dll"),
+        "dwmapi.dll" => Some("dwmapi.dll"),
+        "shlwapi.dll" => Some("shlwapi.dll"),
+        "version.dll" => Some("version.dll"),
+        "psapi.dll" => Some("psapi.dll"),
+        "crypt32.dll" => Some("crypt32.dll"),
+        "wintrust.dll" => Some("wintrust.dll"),
+        "iphlpapi.dll" => Some("iphlpapi.dll"),
+        "winhttp.dll" => Some("winhttp.dll"),
+        "wininet.dll" => Some("wininet.dll"),
+        "secur32.dll" => Some("secur32.dll"),
+        "userenv.dll" => Some("userenv.dll"),
+        "wtsapi32.dll" => Some("wtsapi32.dll"),
+        "imm32.dll" => Some("imm32.dll"),
+        "msimg32.dll" => Some("msimg32.dll"),
+        "bcrypt.dll" => Some("bcrypt.dll"),
+        "rpcrt4.dll" => Some("rpcrt4.dll"),
+        "powrprof.dll" => Some("powrprof.dll"),
+        "setupapi.dll" => Some("setupapi.dll"),
+        "wsock32.dll" => Some("wsock32.dll"),
+        "api-ms-win-shcore-scaling-l1-1-1.dll" | "shcore.dll" => Some("shcore.dll"),
+        _ => None,
+    };
+    if let Some(c) = canonical {
+        return get_or_alloc_synthetic_hmodule(c);
+    }
+    if let Some(p) = find_in_sysroot(&norm)
+        && let Some(pstr) = p.to_str()
+        && let Ok((base, _)) = load_pe_module(pstr, &norm)
+    {
+        stubs::finalize_wx();
+        return Some(base as u64);
+    }
+    None
+}
+
+fn dyn_proc_cb(hmod: u64, sym: &str) -> Option<u64> {
+    if let Some(dll) = find_synthetic_dll_name(hmod) {
+        // Keep core kernel/CRT DLLs strict in GetProcAddress so MSVC CRT
+        // feature probes cleanly see NULL for genuinely absent optional APIs.
+        // For delay-loaded UI/helper DLLs, allow logged stubs under --allow-stubs.
+        let strict_probe = matches!(dll, "kernel32.dll" | "ntdll.dll" | "msvcrt.dll");
+        let prev = if strict_probe {
+            ALLOW_STUBS.swap(0, Ordering::AcqRel)
+        } else {
+            ALLOW_STUBS.load(Ordering::Relaxed)
+        };
+        let imp = if let Some(ord_str) = sym.strip_prefix('#')
+            && let Ok(ord) = ord_str.parse::<u16>()
+        {
+            ImportSymbol::Ordinal(ord)
+        } else {
+            ImportSymbol::Name(sym)
+        };
+        let mut addr = resolve_symbol(dll, imp, 0);
+        if addr.is_none() && !strict_probe && prev != 0 {
+            addr = stubs::alloc_stub(dll, sym);
+        }
+        if strict_probe {
+            ALLOW_STUBS.store(prev, Ordering::Release);
+        }
+        stubs::finalize_wx();
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || ALLOW_STUBS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec] GetProcAddress({dll}, '{sym}') -> 0x{:x}",
+                addr.unwrap_or(0)
+            );
+        }
+        return addr;
+    }
+    let mod_name = LOADER.lock().ok().and_then(|st| {
+        st.modules
+            .iter()
+            .find(|m| m.base as u64 == hmod)
+            .map(|m| m.name.clone())
+    })?;
+    let addr = find_export_in_loaded(&mod_name, sym, 0);
+    stubs::finalize_wx();
+    addr
 }
 
 fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), String> {
@@ -355,6 +642,15 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
         if let Some(addr) = resolve_symbol(dll, sym, 0) {
             return Some(addr);
         }
+        if ALLOW_STUBS.load(Ordering::Relaxed) != 0 {
+            let sname = match sym {
+                ImportSymbol::Name(s) => s.to_string(),
+                ImportSymbol::Ordinal(o) => format!("#{o}"),
+            };
+            if let Some(addr) = stubs::alloc_stub(dll, &sname) {
+                return Some(addr);
+            }
+        }
         missing_desc = match sym {
             ImportSymbol::Name(s) => format!("{dll}!{s}"),
             ImportSymbol::Ordinal(o) => format!("{dll}!#{o}"),
@@ -365,6 +661,10 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
         return Err(format!("resolve_imports '{path}': {e:?} ({missing_desc})"));
     }
 
+    // Accumulate strict W^X page protections across sections (preventing adjacent
+    // read-only sections that share a 4KB page boundary from stripping PROT_EXEC).
+    let num_pages = aligned_size / 4096;
+    let mut page_prot = vec![PROT_READ; num_pages];
     for_each_section(img_slice, &meta, |s| {
         let vsize = if s.virtual_size != 0 {
             s.virtual_size
@@ -374,22 +674,22 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
         if vsize == 0 || s.virtual_address >= meta.size_of_image {
             return;
         }
-        let start = ((base as usize) + (s.virtual_address as usize)) & !4095;
-        let end =
-            (((base as usize) + (s.virtual_address as usize) + (vsize as usize)) + 4095) & !4095;
-        if end <= start {
-            return;
+        let first_pg = (s.virtual_address as usize) / 4096;
+        let last_pg = ((s.virtual_address as usize) + (vsize as usize))
+            .div_ceil(4096)
+            .min(num_pages);
+        for slot in &mut page_prot[first_pg..last_pg] {
+            if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
+                *slot = PROT_READ | PROT_EXEC;
+            } else if (s.characteristics & PE_SCN_MEM_WRITE) != 0 && (*slot & PROT_EXEC) == 0 {
+                *slot = PROT_READ | PROT_WRITE;
+            }
         }
-        let prot = if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
-            PROT_READ | PROT_EXEC
-        } else if (s.characteristics & PE_SCN_MEM_WRITE) != 0 {
-            PROT_READ | PROT_WRITE
-        } else {
-            PROT_READ
-        };
-        unsafe { mprotect(start as *mut c_void, end - start, prot) };
     })
     .map_err(|e| format!("section protect '{path}': {e:?}"))?;
+    for (pg, &prot) in page_prot.iter().enumerate() {
+        unsafe { mprotect((base as usize + pg * 4096) as *mut c_void, 4096, prot) };
+    }
 
     Ok((base as *mut u8, meta))
 }
@@ -427,12 +727,13 @@ fn setup_kuser_shared_data() -> Result<(), String> {
     Ok(())
 }
 
-fn setup_teb_peb(image_base: *mut u8) -> Result<(), String> {
-    let alloc_page = || -> Result<*mut u8, String> {
+fn setup_teb_peb(image_base: *mut u8, meta: &PeMeta) -> Result<Vec<u64>, String> {
+    let alloc_pages = |bytes: usize| -> Result<*mut u8, String> {
+        let aligned = (bytes + 4095) & !4095;
         let p = unsafe {
             mmap(
                 ptr::null_mut(),
-                4096,
+                aligned.max(4096),
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
@@ -440,15 +741,84 @@ fn setup_teb_peb(image_base: *mut u8) -> Result<(), String> {
             )
         };
         if p == MAP_FAILED {
-            Err("mmap TEB/PEB page failed".into())
+            Err("mmap TEB/PEB/TLS page failed".into())
         } else {
             Ok(p as *mut u8)
         }
     };
 
-    let teb = alloc_page()?;
-    let peb = alloc_page()?;
-    let params = alloc_page()?;
+    let teb = alloc_pages(4096)?;
+    let peb = alloc_pages(4096)?;
+    let params = alloc_pages(4096)?;
+    let tls_array = alloc_pages(4096)?;
+    let mut tls_callbacks = Vec::new();
+
+    let img_slice = unsafe { core::slice::from_raw_parts(image_base, meta.size_of_image as usize) };
+    if let Ok(Some(tls)) = parse_tls_directory(img_slice, meta) {
+        let raw_len = tls
+            .end_address_of_raw_data
+            .saturating_sub(tls.start_address_of_raw_data) as usize;
+        let total_len = raw_len
+            .saturating_add(tls.size_of_zero_fill as usize)
+            .max(64);
+        let tls_buf = alloc_pages(total_len)?;
+        let img_start = image_base as u64;
+        let img_end = img_start + meta.size_of_image as u64;
+        let mut tmpl_copy = vec![0u8; raw_len];
+        if raw_len > 0
+            && tls.start_address_of_raw_data >= img_start
+            && tls.end_address_of_raw_data <= img_end
+        {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    tls.start_address_of_raw_data as *const u8,
+                    tls_buf,
+                    raw_len,
+                );
+                ptr::copy_nonoverlapping(
+                    tls.start_address_of_raw_data as *const u8,
+                    tmpl_copy.as_mut_ptr(),
+                    raw_len,
+                );
+            }
+        }
+        if let Ok(mut g) = TLS_TEMPLATE.lock() {
+            *g = Some((tmpl_copy, total_len));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping((tls_buf as u64).to_le_bytes().as_ptr(), tls_array, 8);
+            if tls.address_of_index >= img_start && tls.address_of_index + 4 <= img_end {
+                *(tls.address_of_index as *mut u32) = 0;
+            }
+            if tls.address_of_callbacks >= img_start && tls.address_of_callbacks + 8 <= img_end {
+                let mut cb_ptr = tls.address_of_callbacks as *const u64;
+                for _ in 0..64 {
+                    if (cb_ptr as u64) + 8 > img_end {
+                        break;
+                    }
+                    let cb = *cb_ptr;
+                    if cb == 0 {
+                        break;
+                    }
+                    tls_callbacks.push(cb);
+                    cb_ptr = cb_ptr.add(1);
+                }
+            }
+        }
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || ALLOW_STUBS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec] initialized PE TLS (raw={raw_len}B, zero={}B, callbacks={})",
+                tls.size_of_zero_fill,
+                tls_callbacks.len()
+            );
+        }
+    }
+
+    let stack_probe = 0u64;
+    let cur_sp = (&stack_probe as *const u64) as u64;
+    let stack_base = (cur_sp + 0x1_0000) & !0xFFF;
+    let stack_limit = cur_sp.saturating_sub(0x40_0000) & !0xFFF;
 
     unsafe {
         let write_u64 = |p: *mut u8, off: usize, v: u64| {
@@ -467,14 +837,19 @@ fn setup_teb_peb(image_base: *mut u8) -> Result<(), String> {
 
         write_u64(peb, 0x10, image_base as u64);
         write_u64(peb, 0x20, params as u64);
+        write_u64(peb, 0x30, 0x1000_0000); // ProcessHeap
         write_u32(peb, 0x118, 10);
         write_u32(peb, 0x11C, 0);
         write_u16(peb, 0x120, 26100);
 
+        write_u64(teb, 0x08, stack_base);
+        write_u64(teb, 0x10, stack_limit);
         write_u64(teb, 0x30, teb as u64);
         write_u64(teb, 0x40, getpid() as u64);
         write_u64(teb, 0x48, syscall(SYS_GETTID) as u64);
+        write_u64(teb, 0x58, tls_array as u64);
         write_u64(teb, 0x60, peb as u64);
+        MAIN_PEB_ADDR.store(peb as u64, Ordering::Release);
 
         if syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as u64) != 0 {
             return Err(format!(
@@ -483,7 +858,112 @@ fn setup_teb_peb(image_base: *mut u8) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(tls_callbacks)
+}
+
+fn spawn_win32_thread_cb(start_addr: u64, param: u64) -> Option<(u64, u32)> {
+    use std::sync::{Arc, Condvar};
+    if start_addr == 0 {
+        return None;
+    }
+    let tid_ready = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
+    let tid_ready_c = Arc::clone(&tid_ready);
+    let done = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
+    let done_c = Arc::clone(&done);
+    let peb_addr = MAIN_PEB_ADDR.load(Ordering::Acquire);
+    let tls_tmpl = TLS_TEMPLATE.lock().ok().and_then(|g| g.clone());
+
+    let handle_id = win32::register_thread_waiter(Arc::clone(&done));
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            // Worker threads run Win32 shims directly without trapping Linux syscalls
+            unsafe {
+                prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+            }
+            mark_sud_active_on_current_thread(false);
+
+            let alloc_pg = |sz: usize| -> *mut u8 {
+                let aligned = ((sz.max(4096)) + 4095) & !4095;
+                let p = unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        aligned,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if p == MAP_FAILED {
+                    ptr::null_mut()
+                } else {
+                    p as *mut u8
+                }
+            };
+
+            let teb = alloc_pg(4096);
+            let tls_arr = alloc_pg(4096);
+            if !teb.is_null() && !tls_arr.is_null() {
+                if let Some((raw, total)) = tls_tmpl {
+                    let tbuf = alloc_pg(total);
+                    if !tbuf.is_null() {
+                        unsafe {
+                            if !raw.is_empty() {
+                                ptr::copy_nonoverlapping(raw.as_ptr(), tbuf, raw.len());
+                            }
+                            ptr::copy_nonoverlapping(
+                                (tbuf as u64).to_le_bytes().as_ptr(),
+                                tls_arr,
+                                8,
+                            );
+                        }
+                    }
+                }
+                let sp_probe = 0u64;
+                let cur_sp = (&sp_probe as *const u64) as u64;
+                let stack_base = (cur_sp + 0x1_0000) & !0xFFF;
+                let stack_limit = cur_sp.saturating_sub(0x18_0000) & !0xFFF;
+                let tid = unsafe { syscall(SYS_GETTID) as u32 };
+                unsafe {
+                    let wu64 = |off: usize, v: u64| {
+                        ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), teb.add(off), 8);
+                    };
+                    wu64(0x08, stack_base);
+                    wu64(0x10, stack_limit);
+                    wu64(0x30, teb as u64);
+                    wu64(0x40, getpid() as u64);
+                    wu64(0x48, tid as u64);
+                    wu64(0x58, tls_arr as u64);
+                    wu64(0x60, peb_addr);
+                    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as u64);
+                }
+                {
+                    let (lock, cvar) = &*tid_ready_c;
+                    if let Ok(mut g) = lock.lock() {
+                        *g = Some(tid);
+                        cvar.notify_all();
+                    }
+                }
+                let entry: extern "win64" fn(u64) -> u32 =
+                    unsafe { core::mem::transmute(start_addr) };
+                let exit_code = entry(param);
+                let (lock, cvar) = &*done_c;
+                if let Ok(mut g) = lock.lock() {
+                    *g = Some(exit_code);
+                    cvar.notify_all();
+                }
+            }
+        })
+        .ok()?;
+
+    let (lock, cvar) = &*tid_ready;
+    let mut g = lock.lock().ok()?;
+    while g.is_none() {
+        g = cvar.wait(g).ok()?;
+    }
+    Some((handle_id, g.unwrap_or(1)))
 }
 
 fn main() -> ExitCode {
@@ -503,6 +983,11 @@ fn main() -> ExitCode {
                 }
                 "--trace" => {
                     TRACE_SYSCALLS.store(1, Ordering::Relaxed);
+                    i += 1;
+                    continue;
+                }
+                "--allow-stubs" => {
+                    ALLOW_STUBS.store(1, Ordering::Relaxed);
                     i += 1;
                     continue;
                 }
@@ -537,6 +1022,11 @@ fn main() -> ExitCode {
     if let Ok(mut guard) = PROCESS_ARGS.lock() {
         *guard = guest_args;
     }
+    if let Ok(mut guard) = MAIN_EXE_PATH.lock() {
+        *guard = exe.clone();
+    }
+    register_dyn_loader(dyn_load_cb, dyn_proc_cb);
+    register_thread_spawner(spawn_win32_thread_cb);
 
     let dev_path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
     let file = match OpenOptions::new().read(true).write(true).open(dev_path) {
@@ -562,9 +1052,30 @@ fn main() -> ExitCode {
     };
     MAIN_IMAGE_BASE.store(base as u64, Ordering::Release);
 
-    if let Err(e) = setup_teb_peb(base) {
-        eprintln!("gbexec: {e}");
-        return ExitCode::FAILURE;
+    let tls_callbacks = match setup_teb_peb(base, &meta) {
+        Ok(cbs) => cbs,
+        Err(e) => {
+            eprintln!("gbexec: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let crash_sa = KernelSigAction {
+        handler: gb_crash_handler,
+        flags: SA_SIGINFO | SA_RESTORER,
+        restorer: gb_sigreturn_restorer,
+        mask: 0,
+    };
+    for sig in [SIGSEGV, SIGILL, SIGBUS, SIGFPE] {
+        unsafe {
+            syscall(
+                SYS_RT_SIGACTION,
+                sig,
+                &crash_sa as *const KernelSigAction,
+                0usize,
+                8usize,
+            );
+        }
     }
 
     let ksa = KernelSigAction {
@@ -612,12 +1123,29 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    stubs::finalize_wx();
+    if ALLOW_STUBS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[gbexec] loaded '{}' (base=0x{:x}, entry=+0x{:x}, active stubs={})",
+            exe,
+            base as usize,
+            meta.entry_rva,
+            stubs::stub_count()
+        );
+    }
+
     let entry_addr = unsafe { base.add(meta.entry_rva as usize) };
     let entry: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_addr) };
 
+    mark_sud_active_on_current_thread(true);
     SUD_SELECTOR.store(SUD_BLOCK, Ordering::Release);
+    for cb in tls_callbacks {
+        let f: extern "win64" fn(u64, u32, u64) = unsafe { core::mem::transmute(cb) };
+        f(base as u64, 1, 0);
+    }
     let code = entry();
     SUD_SELECTOR.store(SUD_ALLOW, Ordering::Release);
+    mark_sud_active_on_current_thread(false);
 
     ExitCode::from((code & 0xFF) as u8)
 }

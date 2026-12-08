@@ -264,6 +264,7 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
         cmd.args([
             "/Windows/System32/ntdll.dll",
             "/Windows/System32/kernelbase.dll",
+            "/Windows/System32/KernelBase.dll",
             "/Windows/System32/kernel32.dll",
             "/Windows/System32/ucrtbase.dll",
             "/Windows/System32/msvcrt.dll",

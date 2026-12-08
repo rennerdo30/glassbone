@@ -245,7 +245,7 @@ fn stroke_rect_raw(pixels: &mut [u32], w: u32, h: u32, r: WinRect, xrgb: u32, th
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_raw(
+pub(crate) fn draw_text_raw(
     pixels: &mut [u32],
     w: u32,
     h: u32,
@@ -523,6 +523,89 @@ pub unsafe fn draw_text_w_in_rect(hdc: *mut c_void, ptr: *const u16, len: i32, r
     });
 }
 
+extern "win64" fn gdi_get_device_caps(_hdc: *mut c_void, index: i32) -> i32 {
+    match index {
+        88 | 90 => 96, // LOGPIXELSX / LOGPIXELSY (96 DPI = 100% scale)
+        12 => 32,      // BITSPIXEL
+        14 => 1,       // PLANES
+        8 => 1920,     // HORZRES
+        10 => 1080,    // VERTRES
+        _ => 1,
+    }
+}
+
+extern "win64" fn gdi_create_compatible_dc(_hdc: *mut c_void) -> *mut c_void {
+    0x10000usize as *mut c_void
+}
+
+extern "win64" fn gdi_create_ic_w(
+    _driver: *const u16,
+    _dev: *const u16,
+    _port: *const u16,
+    _dm: *const c_void,
+) -> *mut c_void {
+    0x10000usize as *mut c_void
+}
+
+extern "win64" fn gdi_delete_dc(_hdc: *mut c_void) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn gdi_create_dib_section(
+    _hdc: *mut c_void,
+    bmi: *const u8,
+    _usage: u32,
+    ppv_bits: *mut *mut c_void,
+    _sec: *mut c_void,
+    _off: u32,
+) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let (w, h) = if !bmi.is_null() {
+        let bw = i32::from_le_bytes(unsafe { *(bmi.add(4) as *const [u8; 4]) }).unsigned_abs();
+        let bh = i32::from_le_bytes(unsafe { *(bmi.add(8) as *const [u8; 4]) }).unsigned_abs();
+        (bw.clamp(1, 4096), bh.clamp(1, 4096))
+    } else {
+        (64, 64)
+    };
+    let bytes = (w as usize) * (h as usize) * 4;
+    let buf = crate::runtime::heap_alloc(bytes, true);
+    if !ppv_bits.is_null() {
+        unsafe { *ppv_bits = buf };
+    }
+    alloc_obj(GdiObject::Brush(0))
+}
+
+unsafe extern "win64" fn gdi_get_text_extent_point32_w(
+    _hdc: *mut c_void,
+    _text: *const u16,
+    len: i32,
+    out_sz: *mut i32,
+) -> i32 {
+    if !out_sz.is_null() {
+        unsafe {
+            *out_sz = len.max(0) * 8;
+            *out_sz.add(1) = 16;
+        }
+    }
+    1
+}
+
+extern "win64" fn gdi_add_font_mem(
+    _pb: *const c_void,
+    _cb: u32,
+    _res: *mut c_void,
+    num_fonts: *mut u32,
+) -> *mut c_void {
+    if !num_fonts.is_null() {
+        unsafe { *num_fonts = 1 };
+    }
+    0x10FF_0001usize as *mut c_void
+}
+
+extern "win64" fn gdi_ret_one(_a: u64) -> i32 {
+    1
+}
+
 pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
     if !dll.eq_ignore_ascii_case("GDI32.dll") {
         return None;
@@ -532,6 +615,16 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreatePen" => gdi_create_pen as *const () as usize,
         "CreateFontW" => gdi_create_font_w as *const () as usize,
         "GetStockObject" => gdi_get_stock_object as *const () as usize,
+        "GetDeviceCaps" => gdi_get_device_caps as *const () as usize,
+        "CreateCompatibleDC" => gdi_create_compatible_dc as *const () as usize,
+        "CreateICW" => gdi_create_ic_w as *const () as usize,
+        "DeleteDC" => gdi_delete_dc as *const () as usize,
+        "CreateDIBSection" => gdi_create_dib_section as *const () as usize,
+        "GetTextExtentPoint32W" => gdi_get_text_extent_point32_w as *const () as usize,
+        "AddFontMemResourceEx" => gdi_add_font_mem as *const () as usize,
+        "RemoveFontMemResourceEx" | "ChoosePixelFormat" | "SetPixelFormat" | "SwapBuffers" => {
+            gdi_ret_one as *const () as usize
+        }
         "DeleteObject" => gdi_delete_object as *const () as usize,
         "SelectObject" => gdi_select_object as *const () as usize,
         "SetTextColor" => gdi_set_text_color as *const () as usize,

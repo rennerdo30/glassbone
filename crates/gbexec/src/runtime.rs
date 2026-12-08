@@ -1,6 +1,7 @@
 //! Shared runtime primitives for `gbexec`: SUD selector guard, `/dev/glassbone`
 //! NT 10.0 syscall bridge, virtual memory handlers, process heap, and UTF-16 helpers.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
@@ -28,7 +29,57 @@ pub static MAIN_IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 pub static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 
 pub static PROCESS_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
+pub static ALLOW_STUBS: AtomicU8 = AtomicU8::new(0);
+
 static HEAP_ALLOCS: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
+static TLS_SLOTS: Mutex<Option<Vec<Option<u64>>>> = Mutex::new(None);
+
+type DynLoadFn = fn(&str) -> Option<u64>;
+type DynProcFn = fn(u64, &str) -> Option<u64>;
+type ThreadSpawnFn = fn(u64, u64) -> Option<(u64, u32)>;
+
+static DYN_LOAD_FN: Mutex<Option<DynLoadFn>> = Mutex::new(None);
+static DYN_PROC_FN: Mutex<Option<DynProcFn>> = Mutex::new(None);
+static THREAD_SPAWN_FN: Mutex<Option<ThreadSpawnFn>> = Mutex::new(None);
+
+thread_local! {
+    static SUD_ACTIVE_ON_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn mark_sud_active_on_current_thread(active: bool) {
+    SUD_ACTIVE_ON_THREAD.with(|c| c.set(active));
+}
+
+pub fn register_dyn_loader(load_fn: DynLoadFn, proc_fn: DynProcFn) {
+    if let Ok(mut g) = DYN_LOAD_FN.lock() {
+        *g = Some(load_fn);
+    }
+    if let Ok(mut g) = DYN_PROC_FN.lock() {
+        *g = Some(proc_fn);
+    }
+}
+
+pub fn register_thread_spawner(spawn_fn: ThreadSpawnFn) {
+    if let Ok(mut g) = THREAD_SPAWN_FN.lock() {
+        *g = Some(spawn_fn);
+    }
+}
+
+pub fn spawn_win32_thread(start_addr: u64, param: u64) -> Option<(u64, u32)> {
+    let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
+    f(start_addr, param)
+}
+
+pub fn dyn_load_library(name: &str) -> Option<u64> {
+    let f = (*DYN_LOAD_FN.lock().ok()?)?;
+    f(name)
+}
+
+pub fn dyn_get_proc_address(hmod: u64, name: &str) -> Option<u64> {
+    let f = (*DYN_PROC_FN.lock().ok()?)?;
+    f(hmod, name)
+}
 
 unsafe extern "C" {
     pub fn mmap(
@@ -49,20 +100,27 @@ unsafe extern "C" {
     pub fn _exit(status: i32) -> !;
 }
 
-pub struct SudGuard(u8);
+pub struct SudGuard(u8, bool);
 
 impl SudGuard {
     #[inline]
     pub fn enter() -> Self {
-        let prev = SUD_SELECTOR.swap(SUD_ALLOW, Ordering::AcqRel);
-        Self(prev)
+        let active = SUD_ACTIVE_ON_THREAD.with(|c| c.get());
+        if active {
+            let prev = SUD_SELECTOR.swap(SUD_ALLOW, Ordering::AcqRel);
+            Self(prev, true)
+        } else {
+            Self(SUD_ALLOW, false)
+        }
     }
 }
 
 impl Drop for SudGuard {
     #[inline]
     fn drop(&mut self) {
-        SUD_SELECTOR.store(self.0, Ordering::Release);
+        if self.1 {
+            SUD_SELECTOR.store(self.0, Ordering::Release);
+        }
     }
 }
 
@@ -190,6 +248,112 @@ pub fn heap_free(ptr: *mut c_void) -> bool {
         return map.remove(&(ptr as usize)).is_some();
     }
     false
+}
+
+pub fn heap_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
+    if ptr.is_null() {
+        return heap_alloc(new_size, true);
+    }
+    let alloc_len = new_size.max(1);
+    if let Ok(mut guard) = HEAP_ALLOCS.lock()
+        && let Some(map) = guard.as_mut()
+        && let Some(old) = map.remove(&(ptr as usize))
+    {
+        let mut next = vec![0u8; alloc_len];
+        let copy_n = old.len().min(alloc_len);
+        next[..copy_n].copy_from_slice(&old[..copy_n]);
+        let new_ptr = next.as_mut_ptr() as usize;
+        map.insert(new_ptr, next);
+        return new_ptr as *mut c_void;
+    }
+    heap_alloc(alloc_len, true)
+}
+
+pub fn heap_size(ptr: *mut c_void) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    if let Ok(guard) = HEAP_ALLOCS.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some(buf) = map.get(&(ptr as usize))
+    {
+        return buf.len();
+    }
+    0
+}
+
+pub fn tls_alloc() -> u32 {
+    if let Ok(mut guard) = TLS_SLOTS.lock() {
+        let slots = guard.get_or_insert_with(Vec::new);
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(0);
+                return i as u32;
+            }
+        }
+        if slots.len() < 1024 {
+            let idx = slots.len() as u32;
+            slots.push(Some(0));
+            return idx;
+        }
+    }
+    u32::MAX
+}
+
+pub fn tls_get(idx: u32) -> u64 {
+    TLS_SLOTS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref()?.get(idx as usize).copied().flatten())
+        .unwrap_or(0)
+}
+
+pub fn tls_set(idx: u32, val: u64) -> bool {
+    if let Ok(mut guard) = TLS_SLOTS.lock()
+        && let Some(slots) = guard.as_mut()
+        && let Some(slot) = slots.get_mut(idx as usize)
+        && slot.is_some()
+    {
+        *slot = Some(val);
+        return true;
+    }
+    false
+}
+
+pub fn tls_free(idx: u32) -> bool {
+    if let Ok(mut guard) = TLS_SLOTS.lock()
+        && let Some(slots) = guard.as_mut()
+        && let Some(slot) = slots.get_mut(idx as usize)
+    {
+        *slot = None;
+        return true;
+    }
+    false
+}
+
+pub unsafe fn read_ansi_cstr(ptr: *const u8, max_bytes: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < max_bytes && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+pub unsafe fn write_ansi_cstr(dst: *mut u8, cap: usize, s: &str) -> usize {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+    }
+    n
 }
 
 pub unsafe fn read_wide_cstr(ptr: *const u16, max_chars: usize) -> String {

@@ -14,6 +14,7 @@ pub const PE_OPT_MAGIC_PE32PLUS: u16 = 0x020B;
 pub const PE_DIR_EXPORT: usize = 0;
 pub const PE_DIR_IMPORT: usize = 1;
 pub const PE_DIR_BASERELOC: usize = 5;
+pub const PE_DIR_TLS: usize = 9;
 
 pub const PE_REL_BASED_ABSOLUTE: u16 = 0;
 pub const PE_REL_BASED_HIGHLOW: u16 = 3;
@@ -465,6 +466,37 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsDirectory {
+    pub start_address_of_raw_data: u64,
+    pub end_address_of_raw_data: u64,
+    pub address_of_index: u64,
+    pub address_of_callbacks: u64,
+    pub size_of_zero_fill: u32,
+    pub characteristics: u32,
+}
+
+/// Parse the 64-bit PE TLS Directory (`IMAGE_DIRECTORY_ENTRY_TLS`, index 9)
+/// from a mapped (and relocated) PE32+ image.
+pub fn parse_tls_directory(image: &[u8], meta: &PeMeta) -> Result<Option<TlsDirectory>, PeError> {
+    let (dir_rva, dir_size) = data_dir(image, meta, PE_DIR_TLS)?;
+    if dir_rva == 0 || dir_size < 40 {
+        return Ok(None);
+    }
+    let off = dir_rva as usize;
+    if off.checked_add(40).is_none_or(|end| end > image.len()) {
+        return Err(PeError::OutOfBounds);
+    }
+    Ok(Some(TlsDirectory {
+        start_address_of_raw_data: read_u64(image, off)?,
+        end_address_of_raw_data: read_u64(image, off + 8)?,
+        address_of_index: read_u64(image, off + 16)?,
+        address_of_callbacks: read_u64(image, off + 24)?,
+        size_of_zero_fill: read_u32(image, off + 32)?,
+        characteristics: read_u32(image, off + 36)?,
+    }))
+}
+
 /// Inspect an x86_64 Windows `ntdll.dll` stub at `rva` for the standard
 /// `mov r10, rcx; mov eax, <ssn>` prologue (`4C 8B D1 B8 <u32>`) and return `<ssn>`.
 pub fn parse_ntdll_syscall_stub(image: &[u8], rva: u32) -> Option<u32> {
@@ -612,5 +644,32 @@ mod tests {
 
         let non_stub = [0x55u8, 0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90];
         assert_eq!(parse_ntdll_syscall_stub(&non_stub, 0), None);
+    }
+
+    #[test]
+    fn parses_tls_directory_when_present() {
+        let mut raw = build_synthetic_pe64();
+        let opt = 0x98;
+        // DataDir[TLS] (index 9) = RVA 0x20C0, size 40
+        raw[opt + 112 + 9 * 8..opt + 112 + 9 * 8 + 4].copy_from_slice(&0x20C0u32.to_le_bytes());
+        raw[opt + 112 + 9 * 8 + 4..opt + 112 + 9 * 8 + 8].copy_from_slice(&40u32.to_le_bytes());
+        // Section 1 raw starts at 0x400 -> RVA 0x2000, so RVA 0x20C0 -> raw 0x4C0
+        raw[0x4C0..0x4C8].copy_from_slice(&0x140002100u64.to_le_bytes()); // Start
+        raw[0x4C8..0x4D0].copy_from_slice(&0x140002140u64.to_le_bytes()); // End
+        raw[0x4D0..0x4D8].copy_from_slice(&0x140002180u64.to_le_bytes()); // AddressOfIndex
+        raw[0x4D8..0x4E0].copy_from_slice(&0x140002190u64.to_le_bytes()); // AddressOfCallBacks
+        raw[0x4E0..0x4E4].copy_from_slice(&16u32.to_le_bytes()); // SizeOfZeroFill
+
+        let meta = validate(&raw).expect("valid PE64");
+        let mut img = vec![0u8; meta.size_of_image as usize];
+        map_sections(&raw, &meta, &mut img).expect("map");
+        let tls = parse_tls_directory(&img, &meta)
+            .expect("parse tls")
+            .expect("some tls");
+        assert_eq!(tls.start_address_of_raw_data, 0x140002100);
+        assert_eq!(tls.end_address_of_raw_data, 0x140002140);
+        assert_eq!(tls.address_of_index, 0x140002180);
+        assert_eq!(tls.address_of_callbacks, 0x140002190);
+        assert_eq!(tls.size_of_zero_fill, 16);
     }
 }
