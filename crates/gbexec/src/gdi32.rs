@@ -683,6 +683,66 @@ extern "win64" fn gdi_ret_one(_a: u64) -> i32 {
     1
 }
 
+extern "win64" fn gdi_ret_zero(_a: u64) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn gdi_create_font_indirect_w(lf: *const u8) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let (px_height, bold) = if !lf.is_null() {
+        let h = i32::from_le_bytes(unsafe { *(lf as *const [u8; 4]) }).unsigned_abs();
+        let w = i32::from_le_bytes(unsafe { *(lf.add(16) as *const [u8; 4]) });
+        (h.clamp(11, 72), w >= 600)
+    } else {
+        (14, false)
+    };
+    alloc_obj(GdiObject::Font { px_height, bold })
+}
+
+unsafe extern "win64" fn gdi_get_text_metrics_w(_hdc: *mut c_void, tm: *mut u8) -> i32 {
+    if tm.is_null() {
+        return 0;
+    }
+    unsafe {
+        core::ptr::write_bytes(tm, 0, 60);
+        // tmHeight=16, tmAscent=13, tmDescent=3, tmAveCharWidth=8, tmMaxCharWidth=16
+        core::ptr::copy_nonoverlapping(16i32.to_le_bytes().as_ptr(), tm, 4);
+        core::ptr::copy_nonoverlapping(13i32.to_le_bytes().as_ptr(), tm.add(4), 4);
+        core::ptr::copy_nonoverlapping(3i32.to_le_bytes().as_ptr(), tm.add(8), 4);
+        core::ptr::copy_nonoverlapping(8i32.to_le_bytes().as_ptr(), tm.add(20), 4);
+        core::ptr::copy_nonoverlapping(16i32.to_le_bytes().as_ptr(), tm.add(24), 4);
+    }
+    1
+}
+
+unsafe extern "win64" fn gdi_get_text_extent_point32_a(
+    _hdc: *mut c_void,
+    text: *const u8,
+    len: i32,
+    out_sz: *mut i32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if !out_sz.is_null() {
+        let (w, h) = if !text.is_null() && len > 0 {
+            let slice = unsafe { core::slice::from_raw_parts(text, (len as usize).min(4096)) };
+            let s = String::from_utf8_lossy(slice);
+            fonts::measure_text_aa(&s, 14, false).unwrap_or((len * 8, 16))
+        } else {
+            (0, 16)
+        };
+        unsafe {
+            *out_sz = w;
+            *out_sz.add(1) = h;
+        }
+    }
+    1
+}
+
+extern "win64" fn gdi_create_dummy_obj() -> *mut c_void {
+    let _g = SudGuard::enter();
+    alloc_obj(GdiObject::Brush(0))
+}
+
 pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
     if !dll.eq_ignore_ascii_case("GDI32.dll") {
         return None;
@@ -691,16 +751,36 @@ pub fn resolve_gdi32_shim(dll: &str, sym: &str) -> Option<u64> {
         "CreateSolidBrush" => gdi_create_solid_brush as *const () as usize,
         "CreatePen" => gdi_create_pen as *const () as usize,
         "CreateFontW" => gdi_create_font_w as *const () as usize,
+        "CreateFontIndirectW" => gdi_create_font_indirect_w as *const () as usize,
         "GetStockObject" => gdi_get_stock_object as *const () as usize,
         "GetDeviceCaps" => gdi_get_device_caps as *const () as usize,
-        "CreateCompatibleDC" => gdi_create_compatible_dc as *const () as usize,
+        "CreateCompatibleDC" | "CreateDCW" => gdi_create_compatible_dc as *const () as usize,
         "CreateICW" => gdi_create_ic_w as *const () as usize,
         "DeleteDC" => gdi_delete_dc as *const () as usize,
         "CreateDIBSection" => gdi_create_dib_section as *const () as usize,
+        "CreateBitmap" | "CreateCompatibleBitmap" | "CreateRectRgn" | "GetCurrentObject" => {
+            gdi_create_dummy_obj as *const () as usize
+        }
         "GetTextExtentPoint32W" => gdi_get_text_extent_point32_w as *const () as usize,
+        "GetTextExtentPoint32A" => gdi_get_text_extent_point32_a as *const () as usize,
+        "GetTextMetricsW" => gdi_get_text_metrics_w as *const () as usize,
         "AddFontMemResourceEx" => gdi_add_font_mem as *const () as usize,
-        "RemoveFontMemResourceEx" | "ChoosePixelFormat" | "SetPixelFormat" | "SwapBuffers" => {
-            gdi_ret_one as *const () as usize
+        "RemoveFontMemResourceEx"
+        | "ChoosePixelFormat"
+        | "SetPixelFormat"
+        | "GetPixelFormat"
+        | "DescribePixelFormat"
+        | "SwapBuffers"
+        | "BitBlt"
+        | "StretchBlt"
+        | "CombineRgn"
+        | "GdiFlush"
+        | "SetBrushOrgEx"
+        | "SetPixel"
+        | "SetTextAlign"
+        | "SetStretchBltMode" => gdi_ret_one as *const () as usize,
+        "GetObjectA" | "GetDIBits" | "GetBitmapBits" | "GetICMProfileW" => {
+            gdi_ret_zero as *const () as usize
         }
         "DeleteObject" => gdi_delete_object as *const () as usize,
         "SelectObject" => gdi_select_object as *const () as usize,

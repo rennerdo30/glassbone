@@ -1,7 +1,7 @@
 //! Shared runtime primitives for `gbexec`: SUD selector guard, `/dev/glassbone`
 //! NT 10.0 syscall bridge, virtual memory handlers, process heap, and UTF-16 helpers.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
@@ -17,6 +17,7 @@ pub const PROT_EXEC: i32 = 4;
 pub const MAP_PRIVATE: i32 = 0x02;
 pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_ANONYMOUS: i32 = 0x20;
+pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
 pub const SUD_ALLOW: u8 = 0;
@@ -33,31 +34,69 @@ pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
 pub static ALLOW_STUBS: AtomicU8 = AtomicU8::new(0);
 
 static HEAP_ALLOCS: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
-static TLS_SLOTS: Mutex<Option<Vec<Option<u64>>>> = Mutex::new(None);
+static VM_RESERVATIONS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static TLS_SLOTS: Mutex<Option<Vec<bool>>> = Mutex::new(None);
 
 type DynLoadFn = fn(&str) -> Option<u64>;
+type DynFindFn = fn(&str) -> Option<u64>;
 type DynProcFn = fn(u64, &str) -> Option<u64>;
-type ThreadSpawnFn = fn(u64, u64) -> Option<(u64, u32)>;
+type ThreadSpawnFn = fn(u64, u64, bool) -> Option<(u64, u32)>;
 
 static DYN_LOAD_FN: Mutex<Option<DynLoadFn>> = Mutex::new(None);
+static DYN_FIND_FN: Mutex<Option<DynFindFn>> = Mutex::new(None);
 static DYN_PROC_FN: Mutex<Option<DynProcFn>> = Mutex::new(None);
 static THREAD_SPAWN_FN: Mutex<Option<ThreadSpawnFn>> = Mutex::new(None);
 
 thread_local! {
     static SUD_ACTIVE_ON_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_SUD_PTR: Cell<*const AtomicU8> = const { Cell::new(core::ptr::null()) };
+    static TLS_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
+    static THREAD_TLS_VALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn mark_sud_active_on_current_thread(active: bool) {
     SUD_ACTIVE_ON_THREAD.with(|c| c.set(active));
 }
 
-pub fn register_dyn_loader(load_fn: DynLoadFn, proc_fn: DynProcFn) {
+pub fn set_thread_sud_ptr(ptr: *const AtomicU8) {
+    THREAD_SUD_PTR.with(|c| c.set(ptr));
+}
+
+#[inline]
+pub fn sud_set(val: u8) {
+    let p = THREAD_SUD_PTR.with(|c| c.get());
+    if !p.is_null() {
+        unsafe { (*p).store(val, Ordering::Release) };
+    } else {
+        SUD_SELECTOR.store(val, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn sud_swap(val: u8) -> u8 {
+    let p = THREAD_SUD_PTR.with(|c| c.get());
+    if !p.is_null() {
+        unsafe { (*p).swap(val, Ordering::AcqRel) }
+    } else {
+        SUD_SELECTOR.swap(val, Ordering::AcqRel)
+    }
+}
+
+pub fn register_dyn_loader(load_fn: DynLoadFn, find_fn: DynFindFn, proc_fn: DynProcFn) {
     if let Ok(mut g) = DYN_LOAD_FN.lock() {
         *g = Some(load_fn);
+    }
+    if let Ok(mut g) = DYN_FIND_FN.lock() {
+        *g = Some(find_fn);
     }
     if let Ok(mut g) = DYN_PROC_FN.lock() {
         *g = Some(proc_fn);
     }
+}
+
+pub fn dyn_find_loaded_module(name: &str) -> Option<u64> {
+    let f = (*DYN_FIND_FN.lock().ok()?)?;
+    f(name)
 }
 
 pub fn register_thread_spawner(spawn_fn: ThreadSpawnFn) {
@@ -66,9 +105,9 @@ pub fn register_thread_spawner(spawn_fn: ThreadSpawnFn) {
     }
 }
 
-pub fn spawn_win32_thread(start_addr: u64, param: u64) -> Option<(u64, u32)> {
+pub fn spawn_win32_thread(start_addr: u64, param: u64, suspended: bool) -> Option<(u64, u32)> {
     let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
-    f(start_addr, param)
+    f(start_addr, param, suspended)
 }
 
 pub fn dyn_load_library(name: &str) -> Option<u64> {
@@ -107,7 +146,7 @@ impl SudGuard {
     pub fn enter() -> Self {
         let active = SUD_ACTIVE_ON_THREAD.with(|c| c.get());
         if active {
-            let prev = SUD_SELECTOR.swap(SUD_ALLOW, Ordering::AcqRel);
+            let prev = sud_swap(SUD_ALLOW);
             Self(prev, true)
         } else {
             Self(SUD_ALLOW, false)
@@ -119,17 +158,18 @@ impl Drop for SudGuard {
     #[inline]
     fn drop(&mut self) {
         if self.1 {
-            SUD_SELECTOR.store(self.0, Ordering::Release);
+            sud_set(self.0);
         }
     }
 }
 
 pub fn set_last_error(code: u32) {
+    TLS_LAST_ERROR.with(|c| c.set(code));
     LAST_ERROR.store(code, Ordering::Relaxed);
 }
 
 pub fn get_last_error() -> u32 {
-    LAST_ERROR.load(Ordering::Relaxed)
+    TLS_LAST_ERROR.with(|c| c.get())
 }
 
 pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
@@ -151,28 +191,127 @@ pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
 }
 
 pub unsafe fn handle_nt_alloc_vm(args: &[u64; 11]) -> i32 {
+    unsafe { handle_nt_alloc_vm_aligned(args, 0x10000) }
+}
+
+pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> i32 {
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[3] as *mut u64;
+    let alloc_type = args[4] as u32;
     let protect = args[5] as u32;
     if base_ptr.is_null() || size_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let req_size = (unsafe { *size_ptr }) as usize;
+    let hint_u64 = unsafe { *base_ptr };
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[gbexec-vm] AllocVM(hint={hint_u64:#x}, size={req_size:#x}, type={alloc_type:#x}, prot={protect:#x}, align={req_align:#x})"
+        );
+    }
     if req_size == 0 {
         return STATUS_INVALID_PARAMETER;
     }
     let aligned = (req_size + 4095) & !4095;
-    let mut prot = PROT_READ | PROT_WRITE;
-    if protect == 0x40 || protect == 0x20 {
-        prot |= PROT_EXEC;
+    let prot = match protect & 0xFF {
+        0x01 => 0, // PAGE_NOACCESS -> PROT_NONE
+        0x02 => PROT_READ,
+        0x10 => PROT_EXEC,
+        0x20 => PROT_READ | PROT_EXEC,
+        0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
+        _ => PROT_READ | PROT_WRITE,
+    };
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    // Commit-only on an already-reserved address: update protection in place.
+    if hint_u64 != 0 && (alloc_type & MEM_COMMIT) != 0 && (alloc_type & MEM_RESERVE) == 0 {
+        let page_base = (hint_u64 as usize) & !4095;
+        let page_end = ((hint_u64 as usize) + req_size + 4095) & !4095;
+        let len = page_end.saturating_sub(page_base).max(4096);
+        if unsafe { mprotect(page_base as *mut c_void, len, prot) } != 0 {
+            let m = unsafe {
+                mmap(
+                    page_base as *mut c_void,
+                    len,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if m == MAP_FAILED {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        unsafe {
+            *base_ptr = page_base as u64;
+            *size_ptr = len as u64;
+        }
+        return STATUS_SUCCESS;
     }
-    let hint = (unsafe { *base_ptr }) as *mut c_void;
-    let mapped = unsafe { mmap(hint, aligned, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
-    if mapped == MAP_FAILED {
+
+    // Exact-address reservation when caller specifies a non-zero BaseAddress + MEM_RESERVE
+    // (required by mimalloc / PartitionAlloc / tier0 aligned-segment allocators).
+    if hint_u64 != 0 && (alloc_type & MEM_RESERVE) != 0 {
+        const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
+        let req_base = (hint_u64 as usize) & !0xFFFF;
+        let m = unsafe {
+            mmap(
+                req_base as *mut c_void,
+                aligned,
+                prot,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if m == MAP_FAILED || (m as usize) != req_base {
+            if m != MAP_FAILED {
+                unsafe { munmap(m, aligned) };
+            }
+            return STATUS_CONFLICTING_ADDRESSES;
+        }
+        if let Ok(mut g) = VM_RESERVATIONS.lock() {
+            g.get_or_insert_with(HashMap::new).insert(req_base, aligned);
+        }
+        unsafe {
+            *base_ptr = req_base as u64;
+            *size_ptr = aligned as u64;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    // Windows NT guarantees >= 64KB (AllocationGranularity) alignment for all new reservations,
+    // and NtAllocateVirtualMemoryEx can request larger power-of-two alignments (e.g. 128KB/1MB
+    // for Windows 11 Segment Heap / Chromium PartitionAlloc).
+    let align = if req_align.is_power_of_two() && req_align >= 0x10000 {
+        req_align.min(0x0400_0000)
+    } else {
+        0x10000
+    };
+    let hint = (hint_u64 as usize & !(align - 1)) as *mut c_void;
+    let reserve_len = aligned.saturating_add(align);
+    let raw = unsafe { mmap(hint, reserve_len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    if raw == MAP_FAILED {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    let raw_addr = raw as usize;
+    let aligned_addr = (raw_addr + (align - 1)) & !(align - 1);
+    let lead = aligned_addr - raw_addr;
+    if lead > 0 {
+        unsafe { munmap(raw, lead) };
+    }
+    let tail_start = aligned_addr + aligned;
+    let tail_len = (raw_addr + reserve_len).saturating_sub(tail_start);
+    if tail_len > 0 {
+        unsafe { munmap(tail_start as *mut c_void, tail_len) };
+    }
+    if let Ok(mut g) = VM_RESERVATIONS.lock() {
+        g.get_or_insert_with(HashMap::new)
+            .insert(aligned_addr, aligned);
+    }
     unsafe {
-        *base_ptr = mapped as u64;
+        *base_ptr = aligned_addr as u64;
         *size_ptr = aligned as u64;
     }
     STATUS_SUCCESS
@@ -181,6 +320,7 @@ pub unsafe fn handle_nt_alloc_vm(args: &[u64; 11]) -> i32 {
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     let base_ptr = args[1] as *const u64;
     let size_ptr = args[2] as *const u64;
+    let free_type = args[3] as u32;
     if base_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -188,39 +328,118 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     if base == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let sz = if !size_ptr.is_null() && unsafe { *size_ptr } != 0 {
+    let req_sz = if !size_ptr.is_null() {
         (unsafe { *size_ptr }) as usize
     } else {
-        4096
+        0
     };
-    unsafe { munmap(base as *mut c_void, (sz + 4095) & !4095) };
+    let page_base = (base as usize) & !4095;
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
+        // Keep virtual range reserved (do NOT unmap) so subsequent MEM_COMMIT succeeds!
+        let len = (req_sz.max(4096) + 4095) & !4095;
+        unsafe { mprotect(page_base as *mut c_void, len, 0) };
+    } else {
+        // On Windows NT, MEM_RELEASE with RegionSize==0 unmaps the entire tracked reservation,
+        // while a non-zero RegionSize (used by ntdll Segment Heap to trim a reservation) unmaps
+        // only the requested byte range!
+        let len = if req_sz == 0 {
+            let tracked = VM_RESERVATIONS
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&page_base)))
+                .unwrap_or(4096);
+            (tracked.max(4096) + 4095) & !4095
+        } else {
+            let req_len = (req_sz + 4095) & !4095;
+            if let Ok(mut g) = VM_RESERVATIONS.lock()
+                && let Some(m) = g.as_mut()
+                && let Some(tracked) = m.remove(&page_base)
+                && tracked > req_len
+            {
+                m.insert(page_base + req_len, tracked - req_len);
+            }
+            req_len
+        };
+        unsafe { munmap(page_base as *mut c_void, len) };
+    }
     STATUS_SUCCESS
 }
 
 pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
-    let base_ptr = args[1] as *const u64;
-    let size_ptr = args[2] as *const u64;
+    let base_ptr = args[1] as *mut u64;
+    let size_ptr = args[2] as *mut u64;
     let new_prot = args[3] as u32;
     let old_prot = args[4] as *mut u32;
     if base_ptr.is_null() || size_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut prot = PROT_READ;
-    if new_prot == 0x04 || new_prot == 0x40 {
-        prot |= PROT_WRITE;
-    }
-    if new_prot == 0x20 || new_prot == 0x40 {
-        prot |= PROT_EXEC;
-    }
-    let base = ((unsafe { *base_ptr }) as usize) & !4095;
-    let len = (((unsafe { *size_ptr }) as usize) + 4095) & !4095;
-    if unsafe { mprotect(base as *mut c_void, len, prot) } != 0 {
+    let prot = match new_prot & 0xFF {
+        0x01 => 0,
+        0x02 => PROT_READ,
+        0x04 | 0x08 => PROT_READ | PROT_WRITE,
+        0x10 => PROT_EXEC,
+        0x20 => PROT_READ | PROT_EXEC,
+        0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
+        _ => PROT_READ | PROT_WRITE,
+    };
+    let raw_base = unsafe { *base_ptr } as usize;
+    let raw_size = (unsafe { *size_ptr } as usize).max(1);
+    let page_base = raw_base & !4095;
+    let page_end = (raw_base + raw_size + 4095) & !4095;
+    let len = page_end.saturating_sub(page_base).max(4096);
+    let prev_win_prot = if !old_prot.is_null() {
+        query_linux_page_win_prot(page_base)
+    } else {
+        0x04
+    };
+    if unsafe { mprotect(page_base as *mut c_void, len, prot) } != 0 {
         return STATUS_UNSUCCESSFUL;
     }
-    if !old_prot.is_null() {
-        unsafe { *old_prot = 0x04 };
+    unsafe {
+        *base_ptr = page_base as u64;
+        *size_ptr = len as u64;
+        if !old_prot.is_null() {
+            *old_prot = prev_win_prot;
+        }
     }
     STATUS_SUCCESS
+}
+
+fn query_linux_page_win_prot(addr: usize) -> u32 {
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else {
+                continue;
+            };
+            let Some(perms) = parts.next() else {
+                continue;
+            };
+            let Some((s_hex, e_hex)) = range.split_once('-') else {
+                continue;
+            };
+            if let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(s_hex, 16),
+                usize::from_str_radix(e_hex, 16),
+            ) && addr >= start
+                && addr < end
+            {
+                let r = perms.contains('r');
+                let w = perms.contains('w');
+                let x = perms.contains('x');
+                return match (r, w, x) {
+                    (_, true, true) => 0x40,      // PAGE_EXECUTE_READWRITE
+                    (_, false, true) => 0x20,     // PAGE_EXECUTE_READ
+                    (_, true, false) => 0x04,     // PAGE_READWRITE
+                    (true, false, false) => 0x02, // PAGE_READONLY
+                    _ => 0x01,                    // PAGE_NOACCESS
+                };
+            }
+        }
+    }
+    0x04
 }
 
 pub fn heap_alloc(size: usize, zero: bool) -> *mut c_void {
@@ -285,15 +504,21 @@ pub fn heap_size(ptr: *mut c_void) -> usize {
 pub fn tls_alloc() -> u32 {
     if let Ok(mut guard) = TLS_SLOTS.lock() {
         let slots = guard.get_or_insert_with(Vec::new);
-        for (i, slot) in slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(0);
+        for (i, used) in slots.iter_mut().enumerate() {
+            if !*used {
+                *used = true;
+                THREAD_TLS_VALS.with(|v| {
+                    let mut b = v.borrow_mut();
+                    if i < b.len() {
+                        b[i] = 0;
+                    }
+                });
                 return i as u32;
             }
         }
-        if slots.len() < 1024 {
+        if slots.len() < 1088 {
             let idx = slots.len() as u32;
-            slots.push(Some(0));
+            slots.push(true);
             return idx;
         }
     }
@@ -301,31 +526,32 @@ pub fn tls_alloc() -> u32 {
 }
 
 pub fn tls_get(idx: u32) -> u64 {
-    TLS_SLOTS
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref()?.get(idx as usize).copied().flatten())
-        .unwrap_or(0)
+    let i = idx as usize;
+    THREAD_TLS_VALS.with(|v| v.borrow().get(i).copied().unwrap_or(0))
 }
 
 pub fn tls_set(idx: u32, val: u64) -> bool {
-    if let Ok(mut guard) = TLS_SLOTS.lock()
-        && let Some(slots) = guard.as_mut()
-        && let Some(slot) = slots.get_mut(idx as usize)
-        && slot.is_some()
-    {
-        *slot = Some(val);
-        return true;
+    let i = idx as usize;
+    if i >= 1088 {
+        return false;
     }
-    false
+    THREAD_TLS_VALS.with(|v| {
+        let mut b = v.borrow_mut();
+        if b.len() <= i {
+            b.resize(i + 1, 0);
+        }
+        b[i] = val;
+    });
+    true
 }
 
 pub fn tls_free(idx: u32) -> bool {
+    let i = idx as usize;
     if let Ok(mut guard) = TLS_SLOTS.lock()
         && let Some(slots) = guard.as_mut()
-        && let Some(slot) = slots.get_mut(idx as usize)
+        && let Some(used) = slots.get_mut(i)
     {
-        *slot = None;
+        *used = false;
         return true;
     }
     false

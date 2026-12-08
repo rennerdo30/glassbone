@@ -105,7 +105,8 @@ fn read_section(buf: &[u8], meta: &PeMeta, idx: u16) -> Result<SectionInfo, PeEr
 
 /// Validate a raw PE32+ (AMD64) binary and return parsed metadata.
 pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
-    if raw.len() < 64 || raw.len() > 64 * 1024 * 1024 {
+    const MAX_PE_BYTES: usize = 512 * 1024 * 1024;
+    if raw.len() < 64 || raw.len() > MAX_PE_BYTES {
         return Err(PeError::NotPe64);
     }
     if read_u16(raw, 0)? != PE_DOS_SIGNATURE {
@@ -141,7 +142,7 @@ pub fn validate(raw: &[u8]) -> Result<PeMeta, PeError> {
 
     if size_of_image == 0
         || size_of_image < size_of_headers
-        || size_of_image > 64 * 1024 * 1024
+        || (size_of_image as usize) > MAX_PE_BYTES
         || (size_of_headers as usize) > raw.len()
         || entry_rva >= size_of_image
     {
@@ -495,6 +496,116 @@ pub fn parse_tls_directory(image: &[u8], meta: &PeMeta) -> Result<Option<TlsDire
         size_of_zero_fill: read_u32(image, off + 32)?,
         characteristics: read_u32(image, off + 36)?,
     }))
+}
+
+/// Find a section by its 8-byte ASCII name (e.g. `b".apiset"` or `b".pdata"`).
+pub fn find_section_by_name(
+    image: &[u8],
+    meta: &PeMeta,
+    name: &[u8],
+) -> Result<Option<SectionInfo>, PeError> {
+    for i in 0..meta.num_sections {
+        let off = meta.sections_offset + (i as usize) * 40;
+        let raw_name = image.get(off..off + 8).ok_or(PeError::OutOfBounds)?;
+        let len = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        if &raw_name[..len] == name {
+            return Ok(Some(read_section(image, meta, i)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve an exported symbol by ordinal from a mapped PE64 DLL.
+pub fn find_export_by_ordinal<'a>(
+    image: &'a [u8],
+    meta: &PeMeta,
+    ordinal: u16,
+) -> Result<Option<ExportTarget<'a>>, PeError> {
+    let (dir_rva, dir_size) = data_dir(image, meta, PE_DIR_EXPORT)?;
+    if dir_rva == 0 || dir_size < 40 {
+        return Ok(None);
+    }
+    let exp_off = dir_rva as usize;
+    let ord_base = read_u32(image, exp_off + 16)?;
+    let num_funcs = read_u32(image, exp_off + 20)? as usize;
+    let addr_funcs = read_u32(image, exp_off + 28)? as usize;
+    if (ordinal as u32) < ord_base {
+        return Ok(None);
+    }
+    let idx = (ordinal as u32 - ord_base) as usize;
+    if idx >= num_funcs {
+        return Ok(None);
+    }
+    let func_rva = read_u32(image, addr_funcs + idx * 4)?;
+    if func_rva == 0 {
+        return Ok(None);
+    }
+    if func_rva >= dir_rva && func_rva < dir_rva + dir_size {
+        let fwd = read_cstr(image, func_rva as usize)?;
+        return Ok(Some(ExportTarget::Forwarder(fwd)));
+    }
+    if func_rva >= meta.size_of_image {
+        return Err(PeError::OutOfBounds);
+    }
+    Ok(Some(ExportTarget::Rva(func_rva)))
+}
+
+/// Iterate every entry in a Windows 10/11 API Set Schema v6 `.apiset` section,
+/// yielding `(api_name_utf16le_bytes, hashed_len_bytes, default_host_utf16le_bytes)`.
+pub fn for_each_apiset_v6<'a, F>(section: &'a [u8], mut f: F) -> Result<(), PeError>
+where
+    F: FnMut(&'a [u8], usize, &'a [u8]),
+{
+    if section.len() < 28 {
+        return Err(PeError::OutOfBounds);
+    }
+    let version = read_u32(section, 0)?;
+    if version != 6 {
+        return Err(PeError::NotPe64);
+    }
+    let count = read_u32(section, 12)? as usize;
+    let entry_off = read_u32(section, 16)? as usize;
+
+    for i in 0..count {
+        let e = entry_off.checked_add(i * 24).ok_or(PeError::OutOfBounds)?;
+        if e + 24 > section.len() {
+            return Err(PeError::OutOfBounds);
+        }
+        let name_off = read_u32(section, e + 4)? as usize;
+        let name_len = read_u32(section, e + 8)? as usize;
+        let hashed_len = read_u32(section, e + 12)? as usize;
+        let val_off = read_u32(section, e + 16)? as usize;
+        let val_cnt = read_u32(section, e + 20)? as usize;
+        let name_bytes = section
+            .get(name_off..name_off.saturating_add(name_len))
+            .ok_or(PeError::OutOfBounds)?;
+        if val_cnt == 0 {
+            continue;
+        }
+        // Entry 0 (NameLength == 0) is the default host DLL; scan for it if >1.
+        let mut chosen_off = val_off;
+        for j in 0..val_cnt {
+            let v = val_off.checked_add(j * 20).ok_or(PeError::OutOfBounds)?;
+            if v + 20 > section.len() {
+                break;
+            }
+            let alias_len = read_u32(section, v + 8)?;
+            if alias_len == 0 {
+                chosen_off = v;
+                break;
+            }
+        }
+        if chosen_off + 20 > section.len() {
+            continue;
+        }
+        let host_off = read_u32(section, chosen_off + 12)? as usize;
+        let host_len = read_u32(section, chosen_off + 16)? as usize;
+        let host_bytes = section
+            .get(host_off..host_off.saturating_add(host_len))
+            .ok_or(PeError::OutOfBounds)?;
+        f(name_bytes, hashed_len.min(name_len), host_bytes);
+    }
+    Ok(())
 }
 
 /// Inspect an x86_64 Windows `ntdll.dll` stub at `rva` for the standard

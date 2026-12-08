@@ -122,6 +122,12 @@ impl WaylandWindow {
         if let Some(win) = Self::try_connect_wayland(title, w, h) {
             return win;
         }
+        Self::create_headless(w, h)
+    }
+
+    pub fn create_headless(width: u32, height: u32) -> Self {
+        let w = width.clamp(160, 3840);
+        let h = height.clamp(120, 2160);
 
         // Headless fallback: allocate an anonymous ARGB8888 surface so GDI still renders
         let pixel_bytes = (w as usize) * (h as usize) * 4;
@@ -352,6 +358,60 @@ impl WaylandWindow {
             None,
         );
         true
+    }
+
+    pub fn set_title(&self, title: &str) {
+        if !self.headless && self.sock_fd >= 0 && self.xdg_toplevel_id != 0 {
+            self.send_str_msg(self.xdg_toplevel_id, 2, title);
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.clamp(160, 3840);
+        let h = height.clamp(120, 2160);
+        if w == self.width && h == self.height {
+            return;
+        }
+        if !self.pixels.is_null() {
+            unsafe { munmap(self.pixels as *mut c_void, self.pixel_bytes) };
+            self.pixels = ptr::null_mut();
+            self.pixel_bytes = 0;
+        }
+        if self.headless || self.sock_fd < 0 {
+            let byte_size = (w as usize) * (h as usize) * 4;
+            let p = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    byte_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | 0x20,
+                    -1,
+                    0,
+                )
+            };
+            if p != MAP_FAILED {
+                self.pixels = p as *mut u32;
+                self.pixel_bytes = byte_size;
+                self.width = w;
+                self.height = h;
+            }
+            return;
+        }
+        if self.buffer_id != 0 {
+            // wl_buffer.destroy (opcode 0)
+            self.send_msg(self.buffer_id, 0, &[], None);
+            self.buffer_id = 0;
+        }
+        if self.pool_id != 0 {
+            // wl_shm_pool.destroy (opcode 1)
+            self.send_msg(self.pool_id, 1, &[], None);
+            self.pool_id = 0;
+        }
+        if self.shm_fd >= 0 {
+            unsafe { close(self.shm_fd) };
+            self.shm_fd = -1;
+        }
+        let _ = self.create_shm_buffer(w, h);
     }
 
     pub fn present(&mut self) {
