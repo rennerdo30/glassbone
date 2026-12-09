@@ -9,7 +9,7 @@
 use crate::gdi32::WinRect;
 use crate::opengl32::{self, GlSig};
 use crate::runtime::{
-    PROT_EXEC, PROT_READ, PROT_WRITE, SUD_BLOCK, SudGuard, alloc_low32_pages, mprotect,
+    PROT_EXEC, PROT_READ, PROT_WRITE, SUD_BLOCK, SudGuard, alloc_low32_pages, mprotect, munmap,
     read_ansi_cstr, sud_set, sud_swap,
 };
 use crate::{d3dkmt, gdi32, user32, ws2};
@@ -444,6 +444,9 @@ enum SpecialOp {
     WsaFdIsSet,
     WsaInetNtoa,
     WsaGetHostByName,
+    WsaGetAddrInfoA,
+    WsaGetAddrInfoW,
+    WsaFreeAddrInfo,
     UmdOpenAdapter,
     UmdAdapterCb(u8),
     UmdDeviceCb(u8),
@@ -639,7 +642,21 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "IsValidDpiAwarenessContext"
             | "User32InitializeImmEntryTable"
             | "SetRectEmpty"
-            | "IsRectEmpty",
+            | "IsRectEmpty"
+            | "CharLowerA"
+            | "CharLowerW"
+            | "CharUpperA"
+            | "CharUpperW"
+            | "CharNextA"
+            | "CharNextW"
+            | "IsCharAlphaA"
+            | "IsCharAlphaW"
+            | "IsCharAlphaNumericA"
+            | "IsCharAlphaNumericW"
+            | "IsCharLowerA"
+            | "IsCharLowerW"
+            | "IsCharUpperA"
+            | "IsCharUpperW",
         ) => (1, 0),
         (
             "user32.dll",
@@ -648,6 +665,11 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "ScreenToClient"
             | "InvertRect"
             | "CharLowerBuffA"
+            | "CharLowerBuffW"
+            | "CharUpperBuffA"
+            | "CharUpperBuffW"
+            | "CharPrevA"
+            | "CharPrevW"
             | "KillTimer"
             | "MapVirtualKeyA"
             | "MapVirtualKeyW"
@@ -743,7 +765,8 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "EnumDesktopWindows"
             | "OpenInputDesktop"
             | "GetNextDlgTabItem"
-            | "GetNextDlgGroupItem",
+            | "GetNextDlgGroupItem"
+            | "CharNextExA",
         ) => (3, 0),
         (
             "user32.dll",
@@ -773,6 +796,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "MapWindowPoints"
             | "EnumDisplayDevicesA"
             | "EnumDisplayDevicesW"
+            | "CharPrevExA"
             | "EnumDisplaySettingsExA"
             | "EnumDisplaySettingsExW"
             | "EnumDisplayMonitors"
@@ -1098,6 +1122,11 @@ pub fn register_pe32_export(
             ("ws2_32.dll", "__WSAFDIsSet") => Some((SpecialOp::WsaFdIsSet, 8)),
             ("ws2_32.dll", "inet_ntoa") => Some((SpecialOp::WsaInetNtoa, 4)),
             ("ws2_32.dll", "gethostbyname") => Some((SpecialOp::WsaGetHostByName, 4)),
+            ("ws2_32.dll", "getaddrinfo") => Some((SpecialOp::WsaGetAddrInfoA, 16)),
+            ("ws2_32.dll", "GetAddrInfoW") => Some((SpecialOp::WsaGetAddrInfoW, 16)),
+            ("ws2_32.dll", "freeaddrinfo" | "FreeAddrInfoW") => {
+                Some((SpecialOp::WsaFreeAddrInfo, 4))
+            }
             _ => None,
         };
         if let Some((op, ab)) = special {
@@ -1484,6 +1513,23 @@ unsafe fn run_wsprintf_a(args: *const u32) -> u64 {
         *dst.add(n) = 0;
     }
     n as u64
+}
+
+static ADDRINFO32_PAGES: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+
+unsafe fn read_utf16_cstr32(ptr: *const u16, max_chars: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut units = Vec::new();
+    for i in 0..max_chars {
+        let u = unsafe { *ptr.add(i) };
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
 }
 
 unsafe fn dispatch_special(op: SpecialOp, args: *const u32) -> u64 {
@@ -2001,6 +2047,119 @@ unsafe fn dispatch_special(op: SpecialOp, args: *const u32) -> u64 {
                     bva as u64
                 }
             })
+        }
+        SpecialOp::WsaGetAddrInfoA | SpecialOp::WsaGetAddrInfoW => {
+            #[repr(C)]
+            struct WinAddrInfo32 {
+                ai_flags: i32,
+                ai_family: i32,
+                ai_socktype: i32,
+                ai_protocol: i32,
+                ai_addrlen: u32,
+                ai_canonname: u32,
+                ai_addr: u32,
+                ai_next: u32,
+            }
+            let wide = matches!(op, SpecialOp::WsaGetAddrInfoW);
+            let res_ptr = a(3) as *mut u32;
+            if res_ptr.is_null() {
+                return 10022; // WSAEINVAL
+            }
+            unsafe { *res_ptr = 0 };
+            let node_s = if a(0) != 0 {
+                Some(if wide {
+                    unsafe { read_utf16_cstr32(a(0) as *const u16, 512) }
+                } else {
+                    unsafe { read_ansi_cstr(a(0) as *const u8, 512) }
+                })
+            } else {
+                None
+            };
+            let svc_s = if a(1) != 0 {
+                Some(if wide {
+                    unsafe { read_utf16_cstr32(a(1) as *const u16, 128) }
+                } else {
+                    unsafe { read_ansi_cstr(a(1) as *const u8, 128) }
+                })
+            } else {
+                None
+            };
+            let (fam, st, pr) = if a(2) != 0 {
+                let h = unsafe { &*(a(2) as *const WinAddrInfo32) };
+                (h.ai_family, h.ai_socktype, h.ai_protocol)
+            } else {
+                (0, 0, 0)
+            };
+            let Some(records) =
+                ws2::resolve_addrinfo_records(node_s.as_deref(), svc_s.as_deref(), fam, st, pr)
+            else {
+                return 11001; // WSAHOST_NOT_FOUND
+            };
+            let Some(page) = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE) else {
+                return 8; // WSA_NOT_ENOUGH_MEMORY
+            };
+            let base_va = page as u32;
+            unsafe { ptr::write_bytes(page, 0, 4096) };
+            let mut off = 0usize;
+            let mut prev_node: *mut WinAddrInfo32 = ptr::null_mut();
+            let mut head_va = 0u32;
+            for (flags, wfam, socktype, proto, sa) in &records {
+                let alen = sa.len().min(128);
+                let need = 32 + ((alen + 7) & !7);
+                if off + need > 4096 {
+                    break;
+                }
+                let node_va = base_va + off as u32;
+                let node_ptr = unsafe { page.add(off) as *mut WinAddrInfo32 };
+                let sa_off = off + 32;
+                let sa_va = if alen > 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(sa.as_ptr(), page.add(sa_off), alen);
+                    }
+                    base_va + sa_off as u32
+                } else {
+                    0
+                };
+                unsafe {
+                    (*node_ptr).ai_flags = *flags;
+                    (*node_ptr).ai_family = *wfam;
+                    (*node_ptr).ai_socktype = *socktype;
+                    (*node_ptr).ai_protocol = *proto;
+                    (*node_ptr).ai_addrlen = alen as u32;
+                    (*node_ptr).ai_canonname = 0;
+                    (*node_ptr).ai_addr = sa_va;
+                    (*node_ptr).ai_next = 0;
+                }
+                if head_va == 0 {
+                    head_va = node_va;
+                } else if !prev_node.is_null() {
+                    unsafe { (*prev_node).ai_next = node_va };
+                }
+                prev_node = node_ptr;
+                off += need;
+            }
+            if head_va == 0 {
+                unsafe { munmap(page as *mut c_void, 4096) };
+                return 11001;
+            }
+            if let Ok(mut g) = ADDRINFO32_PAGES.lock() {
+                g.get_or_insert_with(std::collections::HashSet::new)
+                    .insert(base_va);
+            }
+            unsafe { *res_ptr = head_va };
+            0
+        }
+        SpecialOp::WsaFreeAddrInfo => {
+            let va = u(0);
+            let owned = ADDRINFO32_PAGES
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|s| s.remove(&va)))
+                .unwrap_or(false);
+            if owned {
+                unsafe { munmap(va as usize as *mut c_void, 4096) };
+            }
+            0
         }
         SpecialOp::UmdOpenAdapter => unsafe {
             d3dkmt::umd_open_adapter_32(args, |name, kind, ab| {

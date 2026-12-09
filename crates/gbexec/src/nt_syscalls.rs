@@ -4292,6 +4292,71 @@ fn nt_query_value_key(args: &[u64; 11]) -> i32 {
     }
 }
 
+fn collect_reg_subkeys(st: &mut NtState, p: &str) -> Vec<String> {
+    sync_persisted_user_reg(st);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some((hive, nk)) = resolve_hive_key(st, p) {
+        let (s, _) = hive.key_counts(nk);
+        for i in 0..(s as usize) {
+            if let Some(name) = hive.subkey_name_at(nk, i) {
+                let lo = name.to_ascii_lowercase();
+                if seen.insert(lo) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    if let Some(subs) = st.reg_subkeys.get(p) {
+        for name in subs {
+            let lo = name.to_ascii_lowercase();
+            if seen.insert(lo) {
+                out.push(name.clone());
+            }
+        }
+    }
+    let prefix = format!("{p}\\");
+    for (k, _) in st.persisted_reg.keys().chain(st.reg_values.keys()) {
+        if let Some(rest) = k.strip_prefix(&prefix)
+            && let Some(child) = rest.split('\\').next()
+            && !child.is_empty()
+            && seen.insert(child.to_ascii_lowercase())
+        {
+            out.push(child.to_string());
+        }
+    }
+    out
+}
+
+fn collect_reg_values(st: &mut NtState, p: &str) -> Vec<(String, u32, Vec<u8>)> {
+    sync_persisted_user_reg(st);
+    let mut out: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    let mut idx_by_name: HashMap<String, usize> = HashMap::new();
+    if let Some((hive, nk)) = resolve_hive_key(st, p) {
+        let (_, vcnt) = hive.key_counts(nk);
+        for i in 0..(vcnt as usize) {
+            if let Some((name, ty, data)) = hive.value_at(nk, i) {
+                let lo = name.to_ascii_lowercase();
+                idx_by_name.insert(lo, out.len());
+                out.push((name, ty, data));
+            }
+        }
+    }
+    for ((k, vn), (ty, d)) in st.persisted_reg.iter().chain(st.reg_values.iter()) {
+        if k != p {
+            continue;
+        }
+        let lo = vn.to_ascii_lowercase();
+        if let Some(&pos) = idx_by_name.get(&lo) {
+            out[pos] = (vn.clone(), *ty, d.clone());
+        } else {
+            idx_by_name.insert(lo, out.len());
+            out.push((vn.clone(), *ty, d.clone()));
+        }
+    }
+    out
+}
+
 fn nt_enumerate_key(args: &[u64; 11]) -> i32 {
     let key_h = args[0];
     let index = (args[1] as u32) as usize;
@@ -4304,19 +4369,8 @@ fn nt_enumerate_key(args: &[u64; 11]) -> i32 {
             return None;
         };
         let p = path.trim_end_matches('\\').to_string();
-        let hive_cnt = if let Some((hive, nk)) = resolve_hive_key(st, &p) {
-            let (s, _) = hive.key_counts(nk);
-            if index < s as usize {
-                return hive.subkey_name_at(nk, index);
-            }
-            s as usize
-        } else {
-            0
-        };
-        st.reg_subkeys
-            .get(&p)
-            .and_then(|v| v.get(index.saturating_sub(hive_cnt)))
-            .cloned()
+        let subs = collect_reg_subkeys(st, &p);
+        subs.get(index).cloned()
     });
     let Some(name) = name_opt else {
         return STATUS_NO_MORE_ENTRIES;
@@ -4376,26 +4430,8 @@ fn nt_enumerate_value_key(args: &[u64; 11]) -> i32 {
             return None;
         };
         let p = path.trim_end_matches('\\').to_string();
-        sync_persisted_user_reg(st);
-        if let Some(v) = st
-            .persisted_reg
-            .iter()
-            .filter(|((k, _), _)| k == &p)
-            .nth(index)
-            .map(|((_, vn), (ty, d))| (vn.clone(), *ty, d.clone()))
-        {
-            return Some(v);
-        }
-        if let Some((hive, nk)) = resolve_hive_key(st, &p)
-            && let Some(v) = hive.value_at(nk, index)
-        {
-            return Some(v);
-        }
-        st.reg_values
-            .iter()
-            .filter(|((k, _), _)| k == &p)
-            .nth(index)
-            .map(|((_, vn), (ty, d))| (vn.clone(), *ty, d.clone()))
+        let vals = collect_reg_values(st, &p);
+        vals.get(index).cloned()
     });
     let Some((name, ty, data)) = val_opt else {
         return STATUS_NO_MORE_ENTRIES;
@@ -6528,7 +6564,7 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         12 | 18 | 20 => {
-            // TokenSessionId (1), TokenElevationType (1=Default), TokenElevation (1)
+            // TokenSessionId (1), TokenElevationType (2=TokenElevationTypeFull), TokenElevation (1=Elevated)
             let req = 4usize;
             if !ret.is_null() {
                 unsafe { *ret = req as u32 };
@@ -6536,11 +6572,12 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             if out.is_null() || len < req {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4) };
+            let val: u32 = if class == 18 { 2 } else { 1 };
+            unsafe { ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), out, 4) };
             STATUS_SUCCESS
         }
         25 => {
-            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (16B) + S-1-16-8192 (12B) = 28B
+            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (16B) + S-1-16-12288 (High Mandatory Level, 12B) = 28B
             let req = 28usize;
             if !ret.is_null() {
                 unsafe { *ret = req as u32 };
@@ -6553,8 +6590,8 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
                 let sid_ptr = out.add(16);
                 ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
                 ptr::copy_nonoverlapping(0x60u32.to_le_bytes().as_ptr(), out.add(8), 4);
-                let med_sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
-                ptr::copy_nonoverlapping(med_sid.as_ptr(), sid_ptr, med_sid.len());
+                let high_sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0];
+                ptr::copy_nonoverlapping(high_sid.as_ptr(), sid_ptr, high_sid.len());
             }
             STATUS_SUCCESS
         }
@@ -7443,6 +7480,95 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtCreateNamedPipeFile" => nt_create_named_pipe_file(args),
         "NtReadFile" => nt_read_file(args),
         "NtWriteFile" => nt_write_file(args),
+        "NtCopyFileChunk" => {
+            const SYS_PREAD64: i64 = 17;
+            const SYS_PWRITE64: i64 = 18;
+            let src_h = args[0];
+            let dst_h = args[1];
+            let ev_h = args[2];
+            let iosb = args[3] as *mut IoStatusBlock;
+            let length = (args[4] as u32) as usize;
+            let src_off_ptr = args[5] as *const i64;
+            let dst_off_ptr = args[6] as *const i64;
+            let (src_fd, dst_fd) = with_nt(|st| {
+                let s = match st.handles.get(&src_h) {
+                    Some(NtObject::File { file: Some(f), .. }) => Some(f.as_raw_fd()),
+                    _ => None,
+                };
+                let d = match st.handles.get(&dst_h) {
+                    Some(NtObject::File { file: Some(f), .. }) => Some(f.as_raw_fd()),
+                    _ => None,
+                };
+                (s, d)
+            });
+            let (Some(sfd), Some(dfd)) = (src_fd, dst_fd) else {
+                write_iosb(iosb, STATUS_INVALID_HANDLE, 0);
+                signal_nt_event_handle(ev_h);
+                return STATUS_INVALID_HANDLE;
+            };
+            let mut src_off = if !src_off_ptr.is_null() {
+                unsafe { *src_off_ptr }
+            } else {
+                0
+            };
+            let mut dst_off = if !dst_off_ptr.is_null() {
+                unsafe { *dst_off_ptr }
+            } else {
+                0
+            };
+            if src_off < 0 || dst_off < 0 {
+                write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
+                signal_nt_event_handle(ev_h);
+                return STATUS_INVALID_PARAMETER;
+            }
+            let mut buf = vec![0u8; length.clamp(1, 65536)];
+            let mut copied = 0usize;
+            while copied < length {
+                let want = (length - copied).min(buf.len());
+                let n = unsafe { syscall(SYS_PREAD64, sfd, buf.as_mut_ptr(), want, src_off) };
+                if n < 0 {
+                    write_iosb(iosb, STATUS_UNSUCCESSFUL, copied);
+                    signal_nt_event_handle(ev_h);
+                    return STATUS_UNSUCCESSFUL;
+                }
+                if n == 0 {
+                    break;
+                }
+                let got = n as usize;
+                let mut woff = 0usize;
+                while woff < got {
+                    let wn = unsafe {
+                        syscall(
+                            SYS_PWRITE64,
+                            dfd,
+                            buf.as_ptr().add(woff),
+                            got - woff,
+                            dst_off + woff as i64,
+                        )
+                    };
+                    if wn <= 0 {
+                        write_iosb(iosb, STATUS_UNSUCCESSFUL, copied + woff);
+                        signal_nt_event_handle(ev_h);
+                        return STATUS_UNSUCCESSFUL;
+                    }
+                    woff += wn as usize;
+                }
+                copied += got;
+                src_off += got as i64;
+                dst_off += got as i64;
+                if got < want {
+                    break;
+                }
+            }
+            let st = if copied == 0 && length > 0 {
+                STATUS_END_OF_FILE
+            } else {
+                STATUS_SUCCESS
+            };
+            write_iosb(iosb, st, copied);
+            signal_nt_event_handle(ev_h);
+            st
+        }
         "NtQueryInformationFile" => nt_query_information_file(args),
         "NtSetInformationFile" => nt_set_information_file(args),
         "NtQueryAttributesFile" => nt_query_attributes_file(args, false),
@@ -9165,14 +9291,9 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     return (0, 0, String::new());
                 };
                 let p = path.trim_end_matches('\\').to_string();
-                let extra_subs = st.reg_subkeys.get(&p).map_or(0, |v| v.len() as u32);
-                let extra_vals = st.reg_values.keys().filter(|(k, _)| k == &p).count() as u32;
-                if let Some((hive, nk)) = resolve_hive_key(st, &p) {
-                    let (s, v) = hive.key_counts(nk);
-                    (s + extra_subs, v + extra_vals, p)
-                } else {
-                    (extra_subs, extra_vals, p)
-                }
+                let s = collect_reg_subkeys(st, &p).len() as u32;
+                let v = collect_reg_values(st, &p).len() as u32;
+                (s, v, p)
             });
             if class == 3 {
                 // KeyNameInformation: NameLength(4), Name[]
@@ -10067,6 +10188,18 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             set_remote_thread_ctx64(tid, src, req_flags)
         }
         "NtSetSystemInformation" | "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
+        "NtQuerySecurityPolicy" => {
+            if diag_net_on() || TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let pol = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
+                let key = read_unicode_string(args[1] as *const UnicodeString).unwrap_or_default();
+                let val = read_unicode_string(args[2] as *const UnicodeString).unwrap_or_default();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-nt] NtQuerySecurityPolicy(policy='{pol}', key='{key}', val='{val}') -> STATUS_NOT_FOUND"
+                );
+            }
+            0xC000_0225u32 as i32 // STATUS_NOT_FOUND (no WDAC/AppLocker security policy configured)
+        }
         "NtRaiseHardError" => {
             let err_status = args[0] as u32;
             let nparams = (args[1] as u32).min(8) as usize;
@@ -11807,6 +11940,7 @@ fn spawn_scm_user_service(entry: &ScmServiceEntry, extra_args: &[String]) -> Res
         cmd.arg(a);
     }
     cmd.env("GLASSBONE_SCM_SERVICE_NAME", &entry.name);
+    cmd.env("GLASSBONE_SERVICE_NAME", &entry.name);
     if !entry.image_path.is_empty() {
         let mut full_cmd = entry.image_path.clone();
         for a in extra_args {
@@ -12033,8 +12167,8 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                 reply.extend_from_slice(&6u32.to_le_bytes()); // ERROR_INVALID_HANDLE
             }
         }
-        12 | 24 => {
-            // RCreateServiceW (12) / RCreateServiceA (24):
+        12 | 24 | 60 => {
+            // RCreateServiceW (12) / RCreateServiceA (24) / RCreateWowService (60):
             //   hSCManager[20], lpServiceName(wstr/astr), lpDisplayName(unique wstr/astr),
             //   dwDesiredAccess(u32), dwServiceType(u32), dwStartType(u32), dwErrorControl(u32),
             //   lpBinaryPathName(wstr/astr), ...
@@ -12063,6 +12197,12 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
             } else {
                 ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default()
             };
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-scm] CreateService(opnum={opnum}, name='{svc_name}', disp='{disp_name}', type=0x{svc_type:x}, start={start_type}, bin='{bin_path}')"
+                );
+            }
             if svc_name.is_empty() {
                 reply.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId (unique ptr = NULL)
                 reply.extend_from_slice(&[0u8; 20]);
@@ -12513,7 +12653,15 @@ fn handle_scm_alpc_message(
             } else {
                 0
             };
-            let stub_off = if (flags & 1) != 0 { 40usize } else { 24usize };
+            // Windows 10/11 LRPC_REQUEST_MESSAGE header is 64 bytes (0x40) after PORT_MESSAGE
+            // (for both 32-bit WoW64 and 64-bit rpcrt4.dll).
+            let stub_off = if payload.len() >= 64 {
+                64usize
+            } else if (flags & 1) != 0 {
+                40usize
+            } else {
+                24usize
+            };
             let stub = if stub_off < payload.len() {
                 &payload[stub_off..]
             } else {

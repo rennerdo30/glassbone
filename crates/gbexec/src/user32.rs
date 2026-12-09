@@ -6154,6 +6154,226 @@ unsafe extern "win64" fn u32_char_lower_buff_a(lpsz: *mut u8, cch: u32) -> u32 {
     cch
 }
 
+unsafe extern "win64" fn u32_char_lower_buff_w(lpsz: *mut u16, cch: u32) -> u32 {
+    if lpsz.is_null() {
+        return 0;
+    }
+    for i in 0..(cch as usize) {
+        unsafe {
+            let w = *lpsz.add(i);
+            if let Some(ch) = char::from_u32(w as u32)
+                && let Some(lo) = ch.to_lowercase().next()
+                && (lo as u32) <= 0xFFFF
+            {
+                *lpsz.add(i) = lo as u16;
+            }
+        }
+    }
+    cch
+}
+
+unsafe extern "win64" fn u32_char_upper_buff_a(lpsz: *mut u8, cch: u32) -> u32 {
+    if lpsz.is_null() {
+        return 0;
+    }
+    for i in 0..(cch as usize) {
+        unsafe {
+            let b = *lpsz.add(i);
+            if b.is_ascii_lowercase() {
+                *lpsz.add(i) = b - 32;
+            }
+        }
+    }
+    cch
+}
+
+unsafe extern "win64" fn u32_char_upper_buff_w(lpsz: *mut u16, cch: u32) -> u32 {
+    if lpsz.is_null() {
+        return 0;
+    }
+    for i in 0..(cch as usize) {
+        unsafe {
+            let w = *lpsz.add(i);
+            if let Some(ch) = char::from_u32(w as u32)
+                && let Some(up) = ch.to_uppercase().next()
+                && (up as u32) <= 0xFFFF
+            {
+                *lpsz.add(i) = up as u16;
+            }
+        }
+    }
+    cch
+}
+
+unsafe extern "win64" fn u32_char_lower_a(lpsz: *mut u8) -> *mut u8 {
+    let raw = lpsz as usize;
+    if raw < 0x10000 {
+        let b = (raw & 0xFF) as u8;
+        return (b.to_ascii_lowercase() as usize) as *mut u8;
+    }
+    let mut p = lpsz;
+    unsafe {
+        while *p != 0 {
+            if (*p).is_ascii_uppercase() {
+                *p += 32;
+            }
+            p = p.add(1);
+        }
+    }
+    lpsz
+}
+
+unsafe extern "win64" fn u32_char_lower_w(lpsz: *mut u16) -> *mut u16 {
+    let raw = lpsz as usize;
+    if raw < 0x10000 {
+        let w = (raw & 0xFFFF) as u16;
+        let out = char::from_u32(w as u32)
+            .and_then(|c| c.to_lowercase().next())
+            .filter(|&c| (c as u32) <= 0xFFFF)
+            .map(|c| c as u16)
+            .unwrap_or(w);
+        return (out as usize) as *mut u16;
+    }
+    let mut p = lpsz;
+    unsafe {
+        while *p != 0 {
+            if let Some(ch) = char::from_u32(*p as u32)
+                && let Some(lo) = ch.to_lowercase().next()
+                && (lo as u32) <= 0xFFFF
+            {
+                *p = lo as u16;
+            }
+            p = p.add(1);
+        }
+    }
+    lpsz
+}
+
+unsafe extern "win64" fn u32_char_upper_a(lpsz: *mut u8) -> *mut u8 {
+    let raw = lpsz as usize;
+    if raw < 0x10000 {
+        let b = (raw & 0xFF) as u8;
+        return (b.to_ascii_uppercase() as usize) as *mut u8;
+    }
+    let mut p = lpsz;
+    unsafe {
+        while *p != 0 {
+            if (*p).is_ascii_lowercase() {
+                *p -= 32;
+            }
+            p = p.add(1);
+        }
+    }
+    lpsz
+}
+
+unsafe extern "win64" fn u32_char_upper_w(lpsz: *mut u16) -> *mut u16 {
+    let raw = lpsz as usize;
+    if raw < 0x10000 {
+        let w = (raw & 0xFFFF) as u16;
+        let out = char::from_u32(w as u32)
+            .and_then(|c| c.to_uppercase().next())
+            .filter(|&c| (c as u32) <= 0xFFFF)
+            .map(|c| c as u16)
+            .unwrap_or(w);
+        return (out as usize) as *mut u16;
+    }
+    let mut p = lpsz;
+    unsafe {
+        while *p != 0 {
+            if let Some(ch) = char::from_u32(*p as u32)
+                && let Some(up) = ch.to_uppercase().next()
+                && (up as u32) <= 0xFFFF
+            {
+                *p = up as u16;
+            }
+            p = p.add(1);
+        }
+    }
+    lpsz
+}
+
+unsafe extern "win64" fn u32_char_next_a(lpsz: *const u8) -> *const u8 {
+    if lpsz.is_null() {
+        return ptr::null();
+    }
+    unsafe { if *lpsz == 0 { lpsz } else { lpsz.add(1) } }
+}
+
+unsafe extern "win64" fn u32_char_next_w(lpsz: *const u16) -> *const u16 {
+    if lpsz.is_null() {
+        return ptr::null();
+    }
+    unsafe { if *lpsz == 0 { lpsz } else { lpsz.add(1) } }
+}
+
+unsafe extern "win64" fn u32_char_next_ex_a(_cp: u16, lpsz: *const u8, _flags: u32) -> *const u8 {
+    unsafe { u32_char_next_a(lpsz) }
+}
+
+unsafe extern "win64" fn u32_char_prev_a(start: *const u8, current: *const u8) -> *const u8 {
+    if current.is_null() || start.is_null() {
+        return start;
+    }
+    if (current as usize) > (start as usize) {
+        unsafe { current.sub(1) }
+    } else {
+        start
+    }
+}
+
+unsafe extern "win64" fn u32_char_prev_w(start: *const u16, current: *const u16) -> *const u16 {
+    if current.is_null() || start.is_null() {
+        return start;
+    }
+    if (current as usize) > (start as usize) {
+        unsafe { current.sub(1) }
+    } else {
+        start
+    }
+}
+
+unsafe extern "win64" fn u32_char_prev_ex_a(
+    _cp: u16,
+    start: *const u8,
+    current: *const u8,
+    _flags: u32,
+) -> *const u8 {
+    unsafe { u32_char_prev_a(start, current) }
+}
+
+extern "win64" fn u32_is_char_alpha_a(ch: u8) -> i32 {
+    i32::from(ch.is_ascii_alphabetic())
+}
+
+extern "win64" fn u32_is_char_alpha_w(ch: u16) -> i32 {
+    i32::from(char::from_u32(ch as u32).is_some_and(|c| c.is_alphabetic()))
+}
+
+extern "win64" fn u32_is_char_alnum_a(ch: u8) -> i32 {
+    i32::from(ch.is_ascii_alphanumeric())
+}
+
+extern "win64" fn u32_is_char_alnum_w(ch: u16) -> i32 {
+    i32::from(char::from_u32(ch as u32).is_some_and(|c| c.is_alphanumeric()))
+}
+
+extern "win64" fn u32_is_char_lower_a(ch: u8) -> i32 {
+    i32::from(ch.is_ascii_lowercase())
+}
+
+extern "win64" fn u32_is_char_lower_w(ch: u16) -> i32 {
+    i32::from(char::from_u32(ch as u32).is_some_and(|c| c.is_lowercase()))
+}
+
+extern "win64" fn u32_is_char_upper_a(ch: u8) -> i32 {
+    i32::from(ch.is_ascii_uppercase())
+}
+
+extern "win64" fn u32_is_char_upper_w(ch: u16) -> i32 {
+    i32::from(char::from_u32(ch as u32).is_some_and(|c| c.is_uppercase()))
+}
+
 unsafe extern "win64" fn u32_vk_key_scan_a(ch: u8) -> i16 {
     if ch.is_ascii_lowercase() {
         (ch - 32) as i16
@@ -7885,6 +8105,27 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         }
         "LoadImageA" | "LoadImageW" => u32_load_image_w as *const () as usize,
         "CharLowerBuffA" => u32_char_lower_buff_a as *const () as usize,
+        "CharLowerBuffW" => u32_char_lower_buff_w as *const () as usize,
+        "CharUpperBuffA" => u32_char_upper_buff_a as *const () as usize,
+        "CharUpperBuffW" => u32_char_upper_buff_w as *const () as usize,
+        "CharLowerA" => u32_char_lower_a as *const () as usize,
+        "CharLowerW" => u32_char_lower_w as *const () as usize,
+        "CharUpperA" => u32_char_upper_a as *const () as usize,
+        "CharUpperW" => u32_char_upper_w as *const () as usize,
+        "CharNextA" => u32_char_next_a as *const () as usize,
+        "CharNextW" => u32_char_next_w as *const () as usize,
+        "CharNextExA" => u32_char_next_ex_a as *const () as usize,
+        "CharPrevA" => u32_char_prev_a as *const () as usize,
+        "CharPrevW" => u32_char_prev_w as *const () as usize,
+        "CharPrevExA" => u32_char_prev_ex_a as *const () as usize,
+        "IsCharAlphaA" => u32_is_char_alpha_a as *const () as usize,
+        "IsCharAlphaW" => u32_is_char_alpha_w as *const () as usize,
+        "IsCharAlphaNumericA" => u32_is_char_alnum_a as *const () as usize,
+        "IsCharAlphaNumericW" => u32_is_char_alnum_w as *const () as usize,
+        "IsCharLowerA" => u32_is_char_lower_a as *const () as usize,
+        "IsCharLowerW" => u32_is_char_lower_w as *const () as usize,
+        "IsCharUpperA" => u32_is_char_upper_a as *const () as usize,
+        "IsCharUpperW" => u32_is_char_upper_w as *const () as usize,
         "VkKeyScanA" => u32_vk_key_scan_a as *const () as usize,
         "MessageBoxA" => u32_message_box_a as *const () as usize,
         "MessageBoxW" => u32_message_box_w as *const () as usize,

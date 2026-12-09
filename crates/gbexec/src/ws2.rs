@@ -2119,6 +2119,42 @@ fn run_posix_getaddrinfo_utf8(
     }
 }
 
+pub(crate) type AddrInfoRecord = (i32, i32, i32, i32, Vec<u8>);
+
+pub(crate) fn resolve_addrinfo_records(
+    node_str: Option<&str>,
+    svc_str: Option<&str>,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+) -> Option<Vec<AddrInfoRecord>> {
+    let raw_res = run_posix_getaddrinfo_utf8(node_str, svc_str, family, socktype, protocol);
+    if raw_res.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cur = raw_res;
+    while !cur.is_null() {
+        let c = unsafe { &*cur };
+        let alen = (c.ai_addrlen as usize).min(128);
+        let mut sa = vec![0u8; alen];
+        if !c.ai_addr.is_null() && alen >= 2 {
+            unsafe { core::ptr::copy_nonoverlapping(c.ai_addr, sa.as_mut_ptr(), alen) };
+            let fam = u16::from_le_bytes([sa[0], sa[1]]);
+            if fam == 10 {
+                let wf = 23u16.to_le_bytes();
+                sa[0] = wf[0];
+                sa[1] = wf[1];
+            }
+        }
+        let win_fam = if c.ai_family == 10 { 23 } else { c.ai_family };
+        out.push((c.ai_flags, win_fam, c.ai_socktype, c.ai_protocol, sa));
+        cur = c.ai_next;
+    }
+    unsafe { posix_freeaddrinfo(raw_res) };
+    if out.is_empty() { None } else { Some(out) }
+}
+
 unsafe extern "win64" fn ws2_getaddrinfo_w(
     node: *const u16,
     svc: *const u16,
