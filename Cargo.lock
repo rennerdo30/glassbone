@@ -25,6 +25,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gbscmd"
+version = "0.2.0"
+dependencies = [
+ "glassbone-pe",
+ "glassbone-uapi",
+]
+
+[[package]]
 name = "glassbone-pe"
 version = "0.2.0"
 

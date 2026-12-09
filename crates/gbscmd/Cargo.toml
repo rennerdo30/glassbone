@@ -1,0 +1,10 @@
+[package]
+name = "gbscmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Glassbone privileged Service Control Manager (SCM) Ring-0 driver-loader daemon"
+
+[dependencies]
+glassbone-uapi = { path = "../glassbone-uapi" }
+glassbone-pe = { path = "../glassbone-pe" }

@@ -6,6 +6,7 @@ members = [
     "crates/gbctl",
     "crates/gbexec",
     "crates/gbgui",
+    "crates/gbscmd",
 ]
 
 [workspace.package]

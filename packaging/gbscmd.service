@@ -1,0 +1,18 @@
+[Unit]
+Description=Glassbone Privileged SCM Ring-0 Driver-Loader Daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gbscmd --socket /run/glassbone/scmd.sock --device /dev/glassbone --mode 0666
+RuntimeDirectory=glassbone
+RuntimeDirectoryMode=0755
+CapabilityBoundingSet=CAP_SYS_MODULE CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_MODULE CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=full
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

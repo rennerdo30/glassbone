@@ -5,10 +5,20 @@
 #![no_std]
 
 pub const GLASSBONE_DEVICE_PATH: &str = "/dev/glassbone\0";
+pub const GLASSBONE_SCMD_SOCK_PATH: &str = "/run/glassbone/scmd.sock";
 pub const GLASSBONE_MAX_NAME: usize = 128;
 pub const GLASSBONE_MAX_DRIVERS: usize = 32;
 pub const GLASSBONE_MAX_IMAGE_SZ: usize = 16 * 1024 * 1024;
 pub const GLASSBONE_MAX_IOCTL_BUF: usize = 64 * 1024;
+pub const GLASSBONE_SCMD_MAX_PATH: usize = 4096;
+
+/* Privileged SCM driver-loader daemon (gbscmd) wire protocol */
+pub const GB_SCMD_MAGIC: u32 = 0x4742_5343; // "GBSC"
+pub const GB_SCMD_VERSION: u16 = 1;
+pub const GB_SCMD_OP_PING: u16 = 0;
+pub const GB_SCMD_OP_LOAD_DRIVER: u16 = 1;
+pub const GB_SCMD_OP_UNLOAD_DRIVER: u16 = 2;
+pub const GB_SCMD_OP_DEVICE_IOCTL: u16 = 3;
 
 /* Windows 10/11 x64 NT System Service Numbers (SSNs) */
 pub const NT_SSN_READ_FILE: u32 = 0x0006;
@@ -166,6 +176,91 @@ pub struct ObjectAttributes {
     pub security_quality_of_service: u64,
 }
 
+/// Request header for the Glassbone privileged SCM driver-loader (`gbscmd`).
+/// Followed by `name_len` UTF-8 bytes and `payload_len` bytes (file path for
+/// `OP_LOAD_DRIVER`, input buffer for `OP_DEVICE_IOCTL`, or 0 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbScmdReqHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub flags: u32,
+    pub name_len: u32,
+    pub payload_len: u32,
+    pub ioctl_code: u32,
+    pub out_len: u32,
+}
+
+impl GbScmdReqHeader {
+    pub const SIZE: usize = 28;
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..6].copy_from_slice(&self.version.to_le_bytes());
+        b[6..8].copy_from_slice(&self.op.to_le_bytes());
+        b[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        b[12..16].copy_from_slice(&self.name_len.to_le_bytes());
+        b[16..20].copy_from_slice(&self.payload_len.to_le_bytes());
+        b[20..24].copy_from_slice(&self.ioctl_code.to_le_bytes());
+        b[24..28].copy_from_slice(&self.out_len.to_le_bytes());
+        b
+    }
+
+    pub fn from_le_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            magic: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            version: u16::from_le_bytes([b[4], b[5]]),
+            op: u16::from_le_bytes([b[6], b[7]]),
+            flags: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            name_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            payload_len: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            ioctl_code: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+            out_len: u32::from_le_bytes([b[24], b[25], b[26], b[27]]),
+        }
+    }
+}
+
+/// Response header for the Glassbone privileged SCM driver-loader (`gbscmd`).
+/// Followed by `dev_name_len` UTF-8 bytes and `out_bytes` payload bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbScmdRespHeader {
+    pub magic: u32,
+    pub errno: i32,
+    pub nt_status: i32,
+    pub driver_id: u32,
+    pub dev_name_len: u32,
+    pub out_bytes: u32,
+}
+
+impl GbScmdRespHeader {
+    pub const SIZE: usize = 24;
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..8].copy_from_slice(&self.errno.to_le_bytes());
+        b[8..12].copy_from_slice(&self.nt_status.to_le_bytes());
+        b[12..16].copy_from_slice(&self.driver_id.to_le_bytes());
+        b[16..20].copy_from_slice(&self.dev_name_len.to_le_bytes());
+        b[20..24].copy_from_slice(&self.out_bytes.to_le_bytes());
+        b
+    }
+
+    pub fn from_le_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            magic: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            errno: i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            nt_status: i32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            driver_id: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            dev_name_len: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            out_bytes: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+        }
+    }
+}
+
 /// Copy a UTF-8 string into a fixed NUL-terminated byte buffer.
 pub fn copy_str_to_fixed<const N: usize>(dst: &mut [u8; N], src: &str) {
     dst.fill(0);
@@ -193,5 +288,13 @@ mod tests {
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);
+        assert_eq!(
+            core::mem::size_of::<GbScmdReqHeader>(),
+            GbScmdReqHeader::SIZE
+        );
+        assert_eq!(
+            core::mem::size_of::<GbScmdRespHeader>(),
+            GbScmdRespHeader::SIZE
+        );
     }
 }
