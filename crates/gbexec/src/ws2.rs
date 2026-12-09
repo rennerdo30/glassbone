@@ -368,6 +368,9 @@ extern "win64" fn ws2_socket(af: i32, ty: i32, proto: i32) -> u64 {
         other => other,
     };
     let fd = unsafe { posix_socket(linux_af, ty, proto) };
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] socket(af={af}, ty={ty}, proto={proto}) -> {fd}");
+    }
     if fd < 0 {
         set_wsa_err(10047);
         u64::MAX
@@ -430,13 +433,13 @@ unsafe extern "win64" fn ws2_connect(s: u64, name: *const c_void, namelen: i32) 
     if rc < 0 {
         let err = unsafe { *errno_location() };
         let wsa = posix_errno_to_wsa(err);
-        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || ws2_trace_on() {
             eprintln!("[gbexec-ws2] connect(tid={tid}, fd={s}) -> -1 errno={err} wsa={wsa}");
         }
         set_wsa_err(wsa);
         -1
     } else {
-        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || ws2_trace_on() {
             eprintln!("[gbexec-ws2] connect(tid={tid}, fd={s}) -> OK");
         }
         set_wsa_err(0);
@@ -868,6 +871,11 @@ unsafe extern "win64" fn ws2_wsa_ioctl(
     _comp: *mut c_void,
 ) -> i32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!(
+            "[gbexec-ws2] WSAIoctl(s={s}, code=0x{code:08x}, in_len={in_len}, out_len={out_len})"
+        );
+    }
     // FIONREAD (0x4004667F)
     if code == 0x4004_667F && !out_buf.is_null() && out_len >= 4 {
         let mut avail: i32 = 0;
@@ -1964,6 +1972,23 @@ unsafe extern "win64" fn ws2_getaddrinfo(
 
     let mut raw_res: *mut LinuxAddrInfo = core::ptr::null_mut();
     let rc = unsafe { posix_getaddrinfo(node, svc, l_hints_ptr, &mut raw_res) };
+    if ws2_trace_on() {
+        let ns = if node.is_null() {
+            "<null>".to_string()
+        } else {
+            unsafe { core::ffi::CStr::from_ptr(node as *const core::ffi::c_char) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let ss = if svc.is_null() {
+            "<null>".to_string()
+        } else {
+            unsafe { core::ffi::CStr::from_ptr(svc as *const core::ffi::c_char) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        eprintln!("[gbexec-ws2] getaddrinfo('{ns}', '{ss}') -> rc={rc}");
+    }
     if rc != 0 || raw_res.is_null() {
         return 11001; // WSAHOST_NOT_FOUND
     }
@@ -2122,6 +2147,12 @@ unsafe extern "win64" fn ws2_getaddrinfo_w(
         (0, 0, 0)
     };
     let raw_res = run_posix_getaddrinfo_utf8(node_s.as_deref(), svc_s.as_deref(), fam, st, pr);
+    if ws2_trace_on() {
+        eprintln!(
+            "[gbexec-ws2] GetAddrInfoW({node_s:?}, {svc_s:?}, fam={fam}) -> ok={}",
+            !raw_res.is_null()
+        );
+    }
     if raw_res.is_null() {
         set_wsa_err(11001);
         return 11001;
@@ -2225,6 +2256,12 @@ unsafe extern "win64" fn ws2_getaddrinfo_ex_w(
         );
     }
     let raw_res = run_posix_getaddrinfo_utf8(node_s.as_deref(), svc_s.as_deref(), fam, st, pr);
+    if ws2_trace_on() {
+        eprintln!(
+            "[gbexec-ws2] GetAddrInfoW({node_s:?}, {svc_s:?}, fam={fam}) -> ok={}",
+            !raw_res.is_null()
+        );
+    }
     if raw_res.is_null() {
         set_wsa_err(11001);
         return 11001;
@@ -2781,6 +2818,17 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
         return Some(addr as u64);
     }
 
+    if dll.eq_ignore_ascii_case("glassbone_nlm64.dll") {
+        let addr: usize = match sym {
+            ImportSymbol::Name("DllGetClassObject") => {
+                nlm_dll_get_class_object as *const () as usize
+            }
+            ImportSymbol::Name("DllCanUnloadNow") => nlm_dll_can_unload_now as *const () as usize,
+            _ => return None,
+        };
+        return Some(addr as u64);
+    }
+
     if dll.eq_ignore_ascii_case("WSOCK32.dll") {
         return Some(ws2_wsa_ret_zero as *const () as usize as u64);
     }
@@ -2929,6 +2977,9 @@ unsafe extern "win64" fn iphlp_get_extended_tcp_table(
     _reserved: u32,
 ) -> u32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] GetIfTable()");
+    }
     if size_ptr.is_null() {
         return 87; // ERROR_INVALID_PARAMETER
     }
@@ -3147,6 +3198,9 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
     size_ptr: *mut u32,
 ) -> u32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] GetIfTable()");
+    }
     if size_ptr.is_null() {
         return 87;
     }
@@ -3402,6 +3456,12 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
             core::ptr::copy_nonoverlapping(25u32.to_le_bytes().as_ptr(), ap.add(0xDC), 4);
             let luid: u64 = ((if_type as u64) << 48) | (a.if_index as u64);
             core::ptr::copy_nonoverlapping(luid.to_le_bytes().as_ptr(), ap.add(0xE0), 8);
+            core::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), ap.add(0xF8), 4); // CompartmentId = NET_IF_COMPARTMENT_ID_PRIMARY
+            let mut net_guid = [0u8; 16];
+            net_guid[0..4].copy_from_slice(&a.if_index.to_le_bytes());
+            net_guid[4..10].copy_from_slice(&a.mac);
+            net_guid[15] = 1;
+            core::ptr::copy_nonoverlapping(net_guid.as_ptr(), ap.add(0xFC), 16); // NetworkGuid
             core::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), ap.add(0x10C), 4); // NET_IF_CONNECTION_DEDICATED
         }
     }
@@ -3411,6 +3471,9 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
 
 unsafe extern "win64" fn iphlp_get_adapters_info(buf: *mut u8, size_ptr: *mut u32) -> u32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] GetIfTable()");
+    }
     if size_ptr.is_null() {
         return 87;
     }
@@ -3483,6 +3546,9 @@ unsafe extern "win64" fn iphlp_get_adapters_info(buf: *mut u8, size_ptr: *mut u3
 
 unsafe extern "win64" fn iphlp_get_best_interface(_dst: u64, out_idx: *mut u32) -> u32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] GetBestInterface(dst=0x{_dst:x})");
+    }
     let adapters = collect_linux_adapters(0);
     let default_gw = read_linux_default_gateway();
     let best = default_gw
@@ -3500,6 +3566,9 @@ unsafe extern "win64" fn iphlp_get_best_interface(_dst: u64, out_idx: *mut u32) 
 
 unsafe extern "win64" fn iphlp_get_best_route(_dst: u32, _src: u32, out_row: *mut u8) -> u32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] GetBestRoute(dst=0x{_dst:x}, src=0x{_src:x})");
+    }
     if !out_row.is_null() {
         unsafe { core::ptr::write_bytes(out_row, 0, 56) };
         let adapters = collect_linux_adapters(2);
@@ -3533,6 +3602,9 @@ unsafe extern "win64" fn iphlp_get_if_table(
     _order: i32,
 ) -> u32 {
     let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-ws2] GetIfTable()");
+    }
     if size_ptr.is_null() {
         return 87;
     }
@@ -3640,4 +3712,472 @@ unsafe extern "win64" fn iphlp_free_mib_table(mem: *mut c_void) {
 
 extern "win64" fn iphlp_notify_pending() -> u32 {
     997 // ERROR_IO_PENDING
+}
+
+// ---------------------------------------------------------------------------
+// Linux-backed Windows Network List Manager (netprofm OS service provider)
+// Loaded via unmodified combase.dll as C:\Windows\System32\glassbone_nlm64.dll
+// for CLSID_NetworkListManager {DCB00C01-570F-4A9B-8D69-199FDBA5723B}.
+// ---------------------------------------------------------------------------
+
+/// Build a minimal, valid clean-room PE32+ DLL (`glassbone_nlm64.dll`) exporting
+/// `DllGetClassObject` and `DllCanUnloadNow` for `bridge_pe.rs`.
+pub fn build_glassbone_nlm_pe64() -> Vec<u8> {
+    let mut img = vec![0u8; 0x800];
+    let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    img[0] = b'M';
+    img[1] = b'Z';
+    w32(&mut img, 0x3C, 0x80);
+    let pe = 0x80;
+    img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    w16(&mut img, pe + 4, 0x8664); // AMD64
+    w16(&mut img, pe + 6, 2); // 2 sections (.text, .rdata)
+    w32(&mut img, pe + 8, 0x6700_0000); // non-zero TimeDateStamp
+    w16(&mut img, pe + 20, 0xF0); // SizeOfOptionalHeader
+    w16(&mut img, pe + 22, 0x2022); // DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    let opt = pe + 24;
+    w16(&mut img, opt, 0x020B); // PE32+
+    img[opt + 2] = 14;
+    w32(&mut img, opt + 4, 0x1000); // SizeOfCode
+    w32(&mut img, opt + 8, 0x1000); // SizeOfInitializedData
+    w32(&mut img, opt + 16, 0x1040); // AddressOfEntryPoint (DllMain)
+    w32(&mut img, opt + 20, 0x1000); // BaseOfCode
+    w64(&mut img, opt + 24, 0x1_8000_0000); // ImageBase
+    w32(&mut img, opt + 32, 0x1000); // SectionAlignment
+    w32(&mut img, opt + 36, 0x200); // FileAlignment
+    w16(&mut img, opt + 40, 6); // MajorOSVersion
+    w16(&mut img, opt + 48, 6); // MajorSubsystemVersion
+    w32(&mut img, opt + 56, 0x3000); // SizeOfImage
+    w32(&mut img, opt + 60, 0x400); // SizeOfHeaders
+    w16(&mut img, opt + 68, 2); // WINDOWS_GUI
+    w16(&mut img, opt + 70, 0x0160); // DYNAMIC_BASE | NX_COMPAT | HIGH_ENTROPY_VA
+    w64(&mut img, opt + 72, 0x10_0000);
+    w64(&mut img, opt + 80, 0x1000);
+    w64(&mut img, opt + 88, 0x10_0000);
+    w64(&mut img, opt + 96, 0x1000);
+    w32(&mut img, opt + 108, 16); // NumberOfRvaAndSizes
+    w32(&mut img, opt + 112, 0x2000); // Export RVA
+    w32(&mut img, opt + 116, 0x140); // Export Size
+    w32(&mut img, opt + 112 + 5 * 8, 0x2180); // BaseReloc RVA
+    w32(&mut img, opt + 116 + 5 * 8, 12); // BaseReloc Size
+
+    let sec0 = 0x188;
+    img[sec0..sec0 + 5].copy_from_slice(b".text");
+    w32(&mut img, sec0 + 8, 0x200);
+    w32(&mut img, sec0 + 12, 0x1000);
+    w32(&mut img, sec0 + 16, 0x200);
+    w32(&mut img, sec0 + 20, 0x400);
+    w32(&mut img, sec0 + 36, 0x6000_0020);
+
+    let sec1 = sec0 + 40;
+    img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+    w32(&mut img, sec1 + 8, 0x200);
+    w32(&mut img, sec1 + 12, 0x2000);
+    w32(&mut img, sec1 + 16, 0x200);
+    w32(&mut img, sec1 + 20, 0x600);
+    w32(&mut img, sec1 + 36, 0x4000_0040);
+
+    // .text @ file 0x400: 2 export stubs + DllMain @ +0x40
+    for k in 0..2usize {
+        let p = 0x400 + k * 0x20;
+        img[p] = 0xB8;
+        w32(&mut img, p + 1, 0x8000_4001); // E_NOTIMPL before bridge_pe patches
+        img[p + 5] = 0xC3;
+    }
+    img[0x440] = 0xB8;
+    w32(&mut img, 0x441, 1);
+    img[0x445] = 0xC3;
+
+    // .rdata @ file 0x600 (RVA 0x2000): IMAGE_EXPORT_DIRECTORY
+    // Sorted alphabetically for binary-search GetProcAddress!
+    let names = [
+        b"DllCanUnloadNow\0".as_slice(),
+        b"DllGetClassObject\0".as_slice(),
+    ];
+    w32(&mut img, 0x600 + 12, 0x2080); // DLL name RVA
+    w32(&mut img, 0x600 + 16, 1); // Base ordinal
+    w32(&mut img, 0x600 + 20, 2); // NumberOfFunctions
+    w32(&mut img, 0x600 + 24, 2); // NumberOfNames
+    w32(&mut img, 0x600 + 28, 0x2030); // EAT RVA
+    w32(&mut img, 0x600 + 32, 0x2040); // ENT RVA
+    w32(&mut img, 0x600 + 36, 0x2050); // EOT RVA
+    let dll_str = b"glassbone_nlm64.dll\0";
+    img[0x680..0x680 + dll_str.len()].copy_from_slice(dll_str);
+    let mut cur = 0x6A0usize;
+    for (i, n) in names.iter().enumerate() {
+        w32(&mut img, 0x630 + i * 4, 0x1000 + (i as u32) * 0x20);
+        w32(&mut img, 0x640 + i * 4, 0x2000 + (cur - 0x600) as u32);
+        w16(&mut img, 0x650 + i * 2, i as u16);
+        img[cur..cur + n.len()].copy_from_slice(n);
+        cur += n.len();
+    }
+    // Minimal BaseReloc block @ RVA 0x2180 (file 0x780) so ntdll!LdrRelocateImage accepts any load address
+    w32(&mut img, 0x780, 0x1000);
+    w32(&mut img, 0x784, 12);
+    w32(&mut img, 0x788, 0);
+    img
+}
+
+const IID_IUNKNOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_ICLASSFACTORY: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_IDISPATCH: [u8; 16] = [
+    0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+// {DCB00000-570F-4A9B-8D69-199FDBA5723B}
+const IID_INETWORKLISTMANAGER: [u8; 16] = [
+    0x00, 0x00, 0xb0, 0xdc, 0x0f, 0x57, 0x9b, 0x4a, 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b,
+];
+// {B196B284-B1B1-101A-9E6E-00DD0112296E}
+const IID_ICONNECTIONPOINTCONTAINER: [u8; 16] = [
+    0x84, 0xb2, 0x96, 0xb1, 0xb1, 0xb1, 0x1a, 0x10, 0x9e, 0x6e, 0x00, 0xdd, 0x01, 0x12, 0x29, 0x6e,
+];
+// {B196B286-B1B1-101A-9E6E-00DD0112296E}
+const IID_ICONNECTIONPOINT: [u8; 16] = [
+    0x86, 0xb2, 0x96, 0xb1, 0xb1, 0xb1, 0x1a, 0x10, 0x9e, 0x6e, 0x00, 0xdd, 0x01, 0x12, 0x29, 0x6e,
+];
+// {DCB00001-570F-4A9B-8D69-199FDBA5723B}
+const IID_INETWORKLISTMANAGEREVENTS: [u8; 16] = [
+    0x01, 0x00, 0xb0, 0xdc, 0x0f, 0x57, 0x9b, 0x4a, 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b,
+];
+
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const E_POINTER: i32 = 0x8000_4003u32 as i32;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+
+#[repr(transparent)]
+struct SyncPtr(*const c_void);
+unsafe impl Sync for SyncPtr {}
+
+#[repr(C)]
+struct ComObject {
+    vtable: *const SyncPtr,
+}
+
+unsafe impl Sync for ComObject {}
+
+extern "win64" fn com_addref(_this: *mut c_void) -> u32 {
+    2
+}
+extern "win64" fn com_release(_this: *mut c_void) -> u32 {
+    1
+}
+extern "win64" fn com_ret_notimpl(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+extern "win64" fn com_ret_ok(_this: *mut c_void) -> i32 {
+    S_OK
+}
+
+// --- IEnumNetworks / IEnumNetworkConnections (empty enumerator) ---
+unsafe extern "win64" fn nlm_enum_qi(
+    this: *mut c_void,
+    _riid: *const [u8; 16],
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *ppv = this };
+    S_OK
+}
+unsafe extern "win64" fn nlm_enum_next(
+    _this: *mut c_void,
+    _celt: u32,
+    _rgelt: *mut *mut c_void,
+    fetched: *mut u32,
+) -> i32 {
+    if !fetched.is_null() {
+        unsafe { *fetched = 0 };
+    }
+    S_FALSE
+}
+
+static NLM_ENUM_VTBL: [SyncPtr; 12] = [
+    SyncPtr(nlm_enum_qi as *const c_void),
+    SyncPtr(com_addref as *const c_void),
+    SyncPtr(com_release as *const c_void),
+    SyncPtr(com_ret_notimpl as *const c_void), // GetTypeInfoCount
+    SyncPtr(com_ret_notimpl as *const c_void), // GetTypeInfo
+    SyncPtr(com_ret_notimpl as *const c_void), // GetIDsOfNames
+    SyncPtr(com_ret_notimpl as *const c_void), // Invoke
+    SyncPtr(com_ret_notimpl as *const c_void), // get__NewEnum
+    SyncPtr(nlm_enum_next as *const c_void),   // Next
+    SyncPtr(com_ret_ok as *const c_void),      // Skip
+    SyncPtr(com_ret_ok as *const c_void),      // Reset
+    SyncPtr(com_ret_notimpl as *const c_void), // Clone
+];
+static NLM_ENUM_OBJ: ComObject = ComObject {
+    vtable: NLM_ENUM_VTBL.as_ptr(),
+};
+
+// --- IConnectionPoint ---
+unsafe extern "win64" fn nlm_cp_qi(
+    _this: *mut c_void,
+    riid: *const [u8; 16],
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let g = unsafe { *riid };
+    if g == IID_IUNKNOWN || g == IID_ICONNECTIONPOINT {
+        unsafe { *ppv = &NLM_CP_OBJ as *const ComObject as *mut c_void };
+        S_OK
+    } else {
+        unsafe { *ppv = core::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn nlm_cp_get_iid(_this: *mut c_void, out: *mut [u8; 16]) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = IID_INETWORKLISTMANAGEREVENTS };
+    S_OK
+}
+unsafe extern "win64" fn nlm_cp_get_cpc(_this: *mut c_void, ppv: *mut *mut c_void) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *ppv = &NLM_CPC_OBJ as *const ComObject as *mut c_void };
+    S_OK
+}
+unsafe extern "win64" fn nlm_cp_advise(
+    _this: *mut c_void,
+    _sink: *mut c_void,
+    cookie: *mut u32,
+) -> i32 {
+    static NEXT_COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if !cookie.is_null() {
+        unsafe { *cookie = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed) };
+    }
+    S_OK
+}
+extern "win64" fn nlm_cp_unadvise(_this: *mut c_void, _cookie: u32) -> i32 {
+    S_OK
+}
+
+static NLM_CP_VTBL: [SyncPtr; 8] = [
+    SyncPtr(nlm_cp_qi as *const c_void),
+    SyncPtr(com_addref as *const c_void),
+    SyncPtr(com_release as *const c_void),
+    SyncPtr(nlm_cp_get_iid as *const c_void),
+    SyncPtr(nlm_cp_get_cpc as *const c_void),
+    SyncPtr(nlm_cp_advise as *const c_void),
+    SyncPtr(nlm_cp_unadvise as *const c_void),
+    SyncPtr(com_ret_notimpl as *const c_void),
+];
+static NLM_CP_OBJ: ComObject = ComObject {
+    vtable: NLM_CP_VTBL.as_ptr(),
+};
+
+// --- IConnectionPointContainer ---
+unsafe extern "win64" fn nlm_cpc_find_cp(
+    _this: *mut c_void,
+    _riid: *const [u8; 16],
+    pp_cp: *mut *mut c_void,
+) -> i32 {
+    if pp_cp.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *pp_cp = &NLM_CP_OBJ as *const ComObject as *mut c_void };
+    S_OK
+}
+static NLM_CPC_VTBL: [SyncPtr; 5] = [
+    SyncPtr(nlm_qi as *const c_void),
+    SyncPtr(com_addref as *const c_void),
+    SyncPtr(com_release as *const c_void),
+    SyncPtr(com_ret_notimpl as *const c_void), // EnumConnectionPoints
+    SyncPtr(nlm_cpc_find_cp as *const c_void), // FindConnectionPoint
+];
+static NLM_CPC_OBJ: ComObject = ComObject {
+    vtable: NLM_CPC_VTBL.as_ptr(),
+};
+
+// --- INetworkListManager ---
+unsafe extern "win64" fn nlm_qi(
+    _this: *mut c_void,
+    riid: *const [u8; 16],
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let g = unsafe { *riid };
+    if g == IID_IUNKNOWN || g == IID_IDISPATCH || g == IID_INETWORKLISTMANAGER {
+        unsafe { *ppv = &NLM_OBJ as *const ComObject as *mut c_void };
+        S_OK
+    } else if g == IID_ICONNECTIONPOINTCONTAINER {
+        unsafe { *ppv = &NLM_CPC_OBJ as *const ComObject as *mut c_void };
+        S_OK
+    } else {
+        unsafe { *ppv = core::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn nlm_get_networks(
+    _this: *mut c_void,
+    _flags: u32,
+    pp_enum: *mut *mut c_void,
+) -> i32 {
+    if pp_enum.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *pp_enum = &NLM_ENUM_OBJ as *const ComObject as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn nlm_get_connections(_this: *mut c_void, pp_enum: *mut *mut c_void) -> i32 {
+    if pp_enum.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *pp_enum = &NLM_ENUM_OBJ as *const ComObject as *mut c_void };
+    S_OK
+}
+
+unsafe extern "win64" fn nlm_is_connected_to_internet(_this: *mut c_void, out: *mut i16) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let online = read_linux_default_gateway().is_some();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-nlm] INetworkListManager::get_IsConnectedToInternet() -> {online}");
+    }
+    unsafe { *out = if online { -1 } else { 0 } }; // VARIANT_TRUE / VARIANT_FALSE
+    S_OK
+}
+
+unsafe extern "win64" fn nlm_is_connected(_this: *mut c_void, out: *mut i16) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let up = collect_linux_adapters(0)
+        .iter()
+        .any(|a| !a.is_loopback && a.is_up);
+    if ws2_trace_on() {
+        eprintln!("[gbexec-nlm] INetworkListManager::get_IsConnected() -> {up}");
+    }
+    unsafe { *out = if up { -1 } else { 0 } };
+    S_OK
+}
+
+unsafe extern "win64" fn nlm_get_connectivity(_this: *mut c_void, out: *mut u32) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let has_gw = read_linux_default_gateway().is_some();
+    let has_up = collect_linux_adapters(0)
+        .iter()
+        .any(|a| !a.is_loopback && a.is_up);
+    // NLM_CONNECTIVITY_IPV4_SUBNET(0x10) | LOCALNETWORK(0x20) | INTERNET(0x40)
+    let flags: u32 = if has_gw {
+        0x0070
+    } else if has_up {
+        0x0030
+    } else {
+        0
+    };
+    if ws2_trace_on() {
+        eprintln!("[gbexec-nlm] INetworkListManager::GetConnectivity() -> 0x{flags:04x}");
+    }
+    unsafe { *out = flags };
+    S_OK
+}
+
+static NLM_VTBL: [SyncPtr; 16] = [
+    SyncPtr(nlm_qi as *const c_void),
+    SyncPtr(com_addref as *const c_void),
+    SyncPtr(com_release as *const c_void),
+    SyncPtr(com_ret_notimpl as *const c_void), // GetTypeInfoCount
+    SyncPtr(com_ret_notimpl as *const c_void), // GetTypeInfo
+    SyncPtr(com_ret_notimpl as *const c_void), // GetIDsOfNames
+    SyncPtr(com_ret_notimpl as *const c_void), // Invoke
+    SyncPtr(nlm_get_networks as *const c_void), // GetNetworks
+    SyncPtr(com_ret_notimpl as *const c_void), // GetNetwork
+    SyncPtr(nlm_get_connections as *const c_void), // GetNetworkConnections
+    SyncPtr(com_ret_notimpl as *const c_void), // GetNetworkConnection
+    SyncPtr(nlm_is_connected_to_internet as *const c_void), // get_IsConnectedToInternet
+    SyncPtr(nlm_is_connected as *const c_void), // get_IsConnected
+    SyncPtr(nlm_get_connectivity as *const c_void), // GetConnectivity
+    SyncPtr(com_ret_ok as *const c_void),      // SetSimulatedProfileInfo
+    SyncPtr(com_ret_ok as *const c_void),      // ClearSimulatedProfileInfo
+];
+static NLM_OBJ: ComObject = ComObject {
+    vtable: NLM_VTBL.as_ptr(),
+};
+
+// --- IClassFactory ---
+unsafe extern "win64" fn nlm_cf_qi(
+    _this: *mut c_void,
+    riid: *const [u8; 16],
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let g = unsafe { *riid };
+    if g == IID_IUNKNOWN || g == IID_ICLASSFACTORY {
+        unsafe { *ppv = &NLM_CF_OBJ as *const ComObject as *mut c_void };
+        S_OK
+    } else {
+        unsafe { *ppv = core::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn nlm_cf_create_instance(
+    _this: *mut c_void,
+    outer: *mut c_void,
+    riid: *const [u8; 16],
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !outer.is_null() {
+        return 0x8004_0110u32 as i32; // CLASS_E_NOAGGREGATION
+    }
+    unsafe { nlm_qi(core::ptr::null_mut(), riid, ppv) }
+}
+
+extern "win64" fn nlm_cf_lock_server(_this: *mut c_void, _lock: i32) -> i32 {
+    S_OK
+}
+
+static NLM_CF_VTBL: [SyncPtr; 5] = [
+    SyncPtr(nlm_cf_qi as *const c_void),
+    SyncPtr(com_addref as *const c_void),
+    SyncPtr(com_release as *const c_void),
+    SyncPtr(nlm_cf_create_instance as *const c_void),
+    SyncPtr(nlm_cf_lock_server as *const c_void),
+];
+static NLM_CF_OBJ: ComObject = ComObject {
+    vtable: NLM_CF_VTBL.as_ptr(),
+};
+
+unsafe extern "win64" fn nlm_dll_get_class_object(
+    _rclsid: *const [u8; 16],
+    riid: *const [u8; 16],
+    ppv: *mut *mut c_void,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if ws2_trace_on() {
+        eprintln!("[gbexec-nlm] glassbone_nlm64!DllGetClassObject() -> S_OK");
+    }
+    unsafe { nlm_cf_qi(core::ptr::null_mut(), riid, ppv) }
+}
+
+extern "win64" fn nlm_dll_can_unload_now() -> i32 {
+    S_FALSE
 }

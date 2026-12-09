@@ -169,6 +169,8 @@ pub struct WaylandWindow {
     seat_id: u32,
     icon_manager_id: u32,
     decoration_manager_id: u32,
+    cursor_shape_mgr_id: u32,
+    cursor_shape_dev_id: u32,
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
@@ -187,6 +189,8 @@ pub struct WaylandWindow {
     pointer_x: i32,
     pointer_y: i32,
     pointer_surface_id: u32,
+    pointer_enter_serial: u32,
+    cursor_shape: u32,
     last_button_serial: u32,
     popups: Vec<WaylandPopup>,
     rx_buf: Vec<u8>,
@@ -246,6 +250,8 @@ impl WaylandWindow {
             seat_id: 0,
             icon_manager_id: 0,
             decoration_manager_id: 0,
+            cursor_shape_mgr_id: 0,
+            cursor_shape_dev_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -263,6 +269,8 @@ impl WaylandWindow {
             pointer_x: 0,
             pointer_y: 0,
             pointer_surface_id: 0,
+            pointer_enter_serial: 0,
+            cursor_shape: 1, // default arrow
             last_button_serial: 0,
             popups: Vec::new(),
             rx_buf: Vec::new(),
@@ -272,6 +280,52 @@ impl WaylandWindow {
 
     pub fn is_wayland(&self) -> bool {
         !self.headless
+    }
+
+    pub fn has_pointer(&self) -> bool {
+        !self.headless && self.pointer_surface_id != 0
+    }
+
+    /// Update the active Wayland pointer cursor shape via `wp_cursor_shape_manager_v1`
+    /// (`shape == 0` hides the cursor via `wl_pointer.set_cursor(serial, 0, 0, 0)`).
+    pub fn set_cursor_shape(&mut self, shape: u32) {
+        self.cursor_shape = shape;
+        self.apply_cursor_shape();
+    }
+
+    fn apply_cursor_shape(&mut self) {
+        if self.headless
+            || self.sock_fd < 0
+            || self.pointer_id == 0
+            || self.pointer_enter_serial == 0
+        {
+            return;
+        }
+        if self.cursor_shape == 0 {
+            // wl_pointer.set_cursor(serial, surface=NULL, hotspot_x=0, hotspot_y=0) -> opcode 0
+            self.send_msg(
+                self.pointer_id,
+                0,
+                &[self.pointer_enter_serial, 0, 0, 0],
+                None,
+            );
+            return;
+        }
+        if self.cursor_shape_dev_id == 0 && self.cursor_shape_mgr_id != 0 {
+            let dev = self.alloc_id();
+            self.cursor_shape_dev_id = dev;
+            // wp_cursor_shape_manager_v1.get_pointer(new_id, pointer) -> opcode 1
+            self.send_msg(self.cursor_shape_mgr_id, 1, &[dev, self.pointer_id], None);
+        }
+        if self.cursor_shape_dev_id != 0 {
+            // wp_cursor_shape_device_v1.set_shape(serial, shape) -> opcode 1
+            self.send_msg(
+                self.cursor_shape_dev_id,
+                1,
+                &[self.pointer_enter_serial, self.cursor_shape],
+                None,
+            );
+        }
     }
 
     pub fn pixels_mut(&mut self) -> &mut [u32] {
@@ -341,6 +395,8 @@ impl WaylandWindow {
             seat_id: 0,
             icon_manager_id: 0,
             decoration_manager_id: 0,
+            cursor_shape_mgr_id: 0,
+            cursor_shape_dev_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -358,6 +414,8 @@ impl WaylandWindow {
             pointer_x: 0,
             pointer_y: 0,
             pointer_surface_id: 0,
+            pointer_enter_serial: 0,
+            cursor_shape: 1, // default arrow
             last_button_serial: 0,
             popups: Vec::new(),
             rx_buf: Vec::with_capacity(4096),
@@ -769,7 +827,7 @@ impl WaylandWindow {
         });
 
         for _ in 0..20 {
-            self.poll_and_dispatch(5);
+            self.poll_and_dispatch(2);
             if self
                 .popups
                 .iter()
@@ -780,6 +838,10 @@ impl WaylandWindow {
             }
         }
         true
+    }
+
+    pub fn has_popup(&self, hwnd_id: usize) -> bool {
+        self.popups.iter().any(|p| p.hwnd_id == hwnd_id)
     }
 
     pub fn present_popup(&mut self, hwnd_id: usize, dx: i32, dy: i32, w: u32, h: u32, src: &[u32]) {
@@ -1016,6 +1078,11 @@ impl WaylandWindow {
                         self.decoration_manager_id = id;
                         self.bind_global(2, global_name, iface, 1, id);
                     }
+                    "wp_cursor_shape_manager_v1" if self.cursor_shape_mgr_id == 0 => {
+                        let id = self.alloc_id();
+                        self.cursor_shape_mgr_id = id;
+                        self.bind_global(2, global_name, iface, 1, id);
+                    }
                     _ => {}
                 }
             }
@@ -1143,8 +1210,11 @@ impl WaylandWindow {
 
         // wl_pointer.enter (opcode 0): serial, surface, surface_x(fixed), surface_y(fixed)
         if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 0 && payload.len() >= 16 {
+            let serial = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
             let surf = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            self.pointer_enter_serial = serial;
             self.pointer_surface_id = surf;
+            self.apply_cursor_shape();
             self.pointer_x = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
             self.pointer_y = i32::from_ne_bytes(payload[12..16].try_into().unwrap()) >> 8;
             if let Some(hwnd_id) = self
@@ -1234,29 +1304,37 @@ impl WaylandWindow {
             return;
         }
 
-        // wl_pointer.axis (opcode 4): time, axis, value(fixed)
+        // wl_pointer.axis (opcode 4): time, axis, value(fixed 24.8)
         if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 4 && payload.len() >= 12 {
             let axis = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
-            let val = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
-            if axis == 0 && val != 0 {
-                if let Some(hwnd_id) = self
-                    .popups
-                    .iter()
-                    .find(|p| p.surface_id == self.pointer_surface_id)
-                    .map(|p| p.hwnd_id)
-                {
-                    self.events.push_back(WindowEvent::PopupPointerWheel {
-                        hwnd_id,
-                        x: self.pointer_x,
-                        y: self.pointer_y,
-                        delta_y: -val,
-                    });
+            let raw_fixed = i32::from_ne_bytes(payload[8..12].try_into().unwrap());
+            if raw_fixed != 0 {
+                // Convert 24.8 fixed-point scroll pixels to signed delta (preserve sub-pixel ticks)
+                let val = if raw_fixed.abs() >= 256 {
+                    raw_fixed / 256
                 } else {
-                    self.events.push_back(WindowEvent::PointerWheel {
-                        x: self.pointer_x,
-                        y: self.pointer_y,
-                        delta_y: -val,
-                    });
+                    raw_fixed.signum()
+                };
+                if axis == 0 {
+                    if let Some(hwnd_id) = self
+                        .popups
+                        .iter()
+                        .find(|p| p.surface_id == self.pointer_surface_id)
+                        .map(|p| p.hwnd_id)
+                    {
+                        self.events.push_back(WindowEvent::PopupPointerWheel {
+                            hwnd_id,
+                            x: self.pointer_x,
+                            y: self.pointer_y,
+                            delta_y: -val,
+                        });
+                    } else {
+                        self.events.push_back(WindowEvent::PointerWheel {
+                            x: self.pointer_x,
+                            y: self.pointer_y,
+                            delta_y: -val,
+                        });
+                    }
                 }
             }
         }

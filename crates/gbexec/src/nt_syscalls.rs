@@ -1060,7 +1060,11 @@ enum NtObject {
     DriverDevice {
         device_name: String,
     },
-    ScmAlpcPort,
+    ScmAlpcPort {
+        iocp: Arc<Mutex<Option<(IocpQueue, u64)>>>,
+        pending_replies: AlpcPendingReplies,
+        start_sent: Arc<std::sync::atomic::AtomicBool>,
+    },
     NamedPipeRoot,
     NamedPipeServer {
         listener: Arc<UnixListener>,
@@ -1165,7 +1169,15 @@ impl NtObject {
             Self::DriverDevice { device_name } => Self::DriverDevice {
                 device_name: device_name.clone(),
             },
-            Self::ScmAlpcPort => Self::ScmAlpcPort,
+            Self::ScmAlpcPort {
+                iocp,
+                pending_replies,
+                start_sent,
+            } => Self::ScmAlpcPort {
+                iocp: Arc::clone(iocp),
+                pending_replies: Arc::clone(pending_replies),
+                start_sent: Arc::clone(start_sent),
+            },
             Self::NamedPipeRoot => Self::NamedPipeRoot,
             Self::NamedPipeServer {
                 listener,
@@ -1219,8 +1231,46 @@ enum ScmHandleKind {
     Service(String), // lowercase service name
 }
 
+#[inline]
+fn norm_nt_handle(h: u64) -> u64 {
+    // Windows NT kernel ExMapHandleToPointer ignores the bottom 2 tag bits on all real
+    // handle-table entries (4-byte stride). KernelBase uses bit 1 (h | 2) to tag merged
+    // HKEY_CLASSES_ROOT handles before passing them back to NtOpenKeyEx/NtQueryValueKey/NtQueryKey.
+    if (NT_HANDLE_BASE..0x7FFF_0000).contains(&h) {
+        h & !3
+    } else {
+        h
+    }
+}
+
+struct HandleTable(HashMap<u64, NtObject>);
+
+impl HandleTable {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+    fn get(&self, h: &u64) -> Option<&NtObject> {
+        self.0.get(&norm_nt_handle(*h))
+    }
+    fn get_mut(&mut self, h: &u64) -> Option<&mut NtObject> {
+        self.0.get_mut(&norm_nt_handle(*h))
+    }
+    fn insert(&mut self, h: u64, obj: NtObject) -> Option<NtObject> {
+        self.0.insert(norm_nt_handle(h), obj)
+    }
+    fn remove(&mut self, h: &u64) -> Option<NtObject> {
+        self.0.remove(&norm_nt_handle(*h))
+    }
+    fn contains_key(&self, h: &u64) -> bool {
+        self.0.contains_key(&norm_nt_handle(*h))
+    }
+    fn keys(&self) -> std::collections::hash_map::Keys<'_, u64, NtObject> {
+        self.0.keys()
+    }
+}
+
 struct NtState {
-    handles: HashMap<u64, NtObject>,
+    handles: HandleTable,
     named_events: HashMap<String, u64>,
     named_mutants: HashMap<String, u64>,
     named_sections: HashMap<String, u64>,
@@ -1237,6 +1287,7 @@ struct NtState {
     persisted_reg: HashMap<(String, String), (u32, Vec<u8>)>,
     persisted_reg_mtime: Option<SystemTime>,
     reg_subkeys: HashMap<String, Vec<String>>,
+    wnf_states: HashMap<u64, (u32, Vec<u8>)>,
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
     thread_apcs: HashMap<u32, VecDeque<UserApc>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
@@ -1322,6 +1373,18 @@ impl NtState {
         let crypto = "\\registry\\machine\\software\\microsoft\\cryptography";
         put_sz(&mut reg_values, crypto, "MachineGuid", &machine_guid);
 
+        // Register Glassbone's Linux-backed Network List Manager (netprofm OS service)
+        // provider for CLSID_NetworkListManager so unmodified combase.dll activates
+        // INetworkListManager backed by real Linux /proc/net/route + getifaddrs state.
+        let nlm_inproc = "\\registry\\machine\\software\\classes\\clsid\\{dcb00c01-570f-4a9b-8d69-199fdba5723b}\\inprocserver32";
+        put_sz(
+            &mut reg_values,
+            nlm_inproc,
+            "",
+            "C:\\Windows\\System32\\glassbone_nlm64.dll",
+        );
+        put_sz(&mut reg_values, nlm_inproc, "ThreadingModel", "Both");
+
         let profile_linux = user_reg_path()
             .parent()
             .map(|p| p.join("profile"))
@@ -1374,7 +1437,7 @@ impl NtState {
         }
 
         Self {
-            handles: HashMap::new(),
+            handles: HandleTable::new(),
             named_events: HashMap::new(),
             named_mutants: HashMap::new(),
             named_sections: HashMap::new(),
@@ -1391,6 +1454,7 @@ impl NtState {
             persisted_reg: HashMap::new(),
             persisted_reg_mtime: None,
             reg_subkeys: HashMap::new(),
+            wnf_states: HashMap::new(),
             thread_alerts: HashMap::new(),
             thread_apcs: HashMap::new(),
             keyed_waiters: HashMap::new(),
@@ -1698,7 +1762,8 @@ fn read_unicode_string(us: *const UnicodeString) -> Option<String> {
     }
     let chars = ((u.length as usize) / 2).min(4096);
     let slice = unsafe { core::slice::from_raw_parts(u.buffer, chars) };
-    Some(String::from_utf16_lossy(slice))
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    Some(String::from_utf16_lossy(&slice[..end]))
 }
 
 fn read_obj_attr_path(oa: *const ObjectAttributes) -> (u64, String) {
@@ -1813,6 +1878,13 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
         let p = PathBuf::from("/tmp/glassbone_umd64.dll");
         if !p.exists() {
             let _ = std::fs::write(&p, crate::d3dkmt::build_glassbone_umd_pe64());
+        }
+        return p;
+    }
+    if raw_lc.ends_with("glassbone_nlm64.dll") {
+        let p = PathBuf::from("/tmp/glassbone_nlm64.dll");
+        if !p.exists() {
+            let _ = std::fs::write(&p, crate::ws2::build_glassbone_nlm_pe64());
         }
         return p;
     }
@@ -1943,6 +2015,13 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
     };
 
     let (root_h, raw_name) = read_obj_attr_path(oa);
+    if diag_net_on()
+        && raw_name.len() >= 8
+        && raw_name[..8].eq_ignore_ascii_case("\\device\\")
+        && !raw_name[8..].to_ascii_lowercase().starts_with("harddisk")
+    {
+        let _ = writeln!(std::io::stderr(), "[gbexec-dev] open('{raw_name}')");
+    }
     if raw_name.eq_ignore_ascii_case("\\Device\\ConDrv")
         || raw_name
             .to_ascii_lowercase()
@@ -3238,6 +3317,21 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             && let Ok(raw) = std::fs::read(&p)
             && let Ok(meta) = glassbone_pe::validate_any(&raw)
         {
+            // Reject PE images containing kernel-encrypted Warbird DRM code sections (`?g_Encry`),
+            // which require proprietary ntoskrnl/clipsp kernel decryption (`NtQuerySystemInformation(0xB9)`).
+            let mut has_warbird = false;
+            for si in 0..(meta.num_sections as usize) {
+                let off = meta.sections_offset + si * 40;
+                if let Some(sec_name) = raw.get(off..off + 8)
+                    && sec_name.starts_with(b"?g_Encry")
+                {
+                    has_warbird = true;
+                    break;
+                }
+            }
+            if has_warbird {
+                return STATUS_NOT_SUPPORTED;
+            }
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -4047,6 +4141,13 @@ fn nt_open_or_create_key(args: &[u64; 11], is_create: bool) -> i32 {
         )
     };
     let full_lower = full.to_ascii_lowercase();
+    if diag_net_on()
+        && full_lower.contains("\\clsid\\{")
+        && !full_lower.contains("\\inproc")
+        && !full_lower.contains("\\treatas")
+    {
+        let _ = writeln!(std::io::stderr(), "[gbexec-clsid] {full_lower}");
+    }
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
@@ -4798,6 +4899,7 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
+        0xB9 => STATUS_INVALID_INFO_CLASS, // SystemWarbird encrypted code-block decrypt (unsupported)
         _ => {
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len.min(64)) };
@@ -7537,6 +7639,12 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             let in_len = (args[7] as u32) as usize;
             let out_buf = args[8] as *mut u8;
             let out_len = (args[9] as u32) as usize;
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-nt] {name}(h=0x{h:x}, ioctl=0x{ioctl_code:x}, in={in_len}, out={out_len})"
+                );
+            }
             if matches_std_handle(h, GB_STD_OUTPUT_HANDLE)
                 || matches_std_handle(h, GB_STD_INPUT_HANDLE)
                 || matches_std_handle(h, GB_STD_ERROR_HANDLE)
@@ -9652,9 +9760,74 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtManageHotPatch" => STATUS_NOT_SUPPORTED,
+        "NtQueryWnfStateData" => {
+            // NtQueryWnfStateData(StateName, TypeId, ExplicitScope, ChangeStamp, Buffer, BufferSize)
+            let name_ptr = args[0] as *const u64;
+            let stamp_ptr = args[3] as *mut u32;
+            let buf_ptr = args[4] as *mut u8;
+            let sz_ptr = args[5] as *mut u32;
+            let state_name = if !name_ptr.is_null() {
+                unsafe { ptr::read_unaligned(name_ptr) }
+            } else {
+                0
+            };
+            let cap = if !sz_ptr.is_null() {
+                unsafe { *sz_ptr as usize }
+            } else {
+                0
+            };
+            let entry = with_nt(|st| st.wnf_states.get(&state_name).cloned());
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-wnf] NtQueryWnfStateData(name=0x{state_name:016x}, cap={cap}) -> found={}",
+                    entry.is_some()
+                );
+            }
+            if let Some((stamp, data)) = entry {
+                if !stamp_ptr.is_null() {
+                    unsafe { *stamp_ptr = stamp };
+                }
+                if !sz_ptr.is_null() {
+                    unsafe { *sz_ptr = data.len() as u32 };
+                }
+                if buf_ptr.is_null() || cap < data.len() {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                if !data.is_empty() {
+                    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, data.len()) };
+                }
+            } else {
+                if !stamp_ptr.is_null() {
+                    unsafe { *stamp_ptr = 0 };
+                }
+                if !sz_ptr.is_null() {
+                    unsafe { *sz_ptr = 0 };
+                }
+            }
+            STATUS_SUCCESS
+        }
+        "NtUpdateWnfStateData" => {
+            // NtUpdateWnfStateData(StateName, Buffer, Length, TypeId, ExplicitScope, MatchingChangeStamp, CheckStamp)
+            let name_ptr = args[0] as *const u64;
+            let buf_ptr = args[1] as *const u8;
+            let len = (args[2] as u32) as usize;
+            if !name_ptr.is_null() {
+                let state_name = unsafe { ptr::read_unaligned(name_ptr) };
+                let data = if !buf_ptr.is_null() && len > 0 {
+                    unsafe { core::slice::from_raw_parts(buf_ptr, len.min(65536)) }.to_vec()
+                } else {
+                    Vec::new()
+                };
+                with_nt(|st| {
+                    let e = st.wnf_states.entry(state_name).or_insert((0, Vec::new()));
+                    e.0 = e.0.wrapping_add(1).max(1);
+                    e.1 = data;
+                });
+            }
+            STATUS_SUCCESS
+        }
         "NtSetInformationKey"
-        | "NtQueryWnfStateData"
-        | "NtUpdateWnfStateData"
         | "NtSubscribeWnfStateChange"
         | "NtUnsubscribeWnfStateChange"
         | "NtApphelpCacheControl" => STATUS_SUCCESS,
@@ -10175,7 +10348,11 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 }
                 STATUS_SUCCESS
             } else if name.contains("ntsvcs") {
-                let h = alloc_handle(NtObject::ScmAlpcPort);
+                let h = alloc_handle(NtObject::ScmAlpcPort {
+                    iocp: Arc::new(Mutex::new(None)),
+                    pending_replies: Arc::new(Mutex::new(VecDeque::new())),
+                    start_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                });
                 if !out_port.is_null() {
                     unsafe { *out_port = h };
                 }
@@ -10189,6 +10366,12 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             } else if name.contains("coremessaging") {
                 STATUS_ACCESS_DENIED
             } else {
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-alpc] NtAlpcConnectPort('{name}') -> NOT_FOUND"
+                    );
+                }
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
         }
@@ -10203,7 +10386,11 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 }
                 STATUS_SUCCESS
             } else if name.contains("ntsvcs") {
-                let h = alloc_handle(NtObject::ScmAlpcPort);
+                let h = alloc_handle(NtObject::ScmAlpcPort {
+                    iocp: Arc::new(Mutex::new(None)),
+                    pending_replies: Arc::new(Mutex::new(VecDeque::new())),
+                    start_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                });
                 if !out_port.is_null() {
                     unsafe { *out_port = h };
                 }
@@ -10217,23 +10404,96 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             } else if name.contains("coremessaging") {
                 STATUS_ACCESS_DENIED
             } else {
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-alpc] NtAlpcConnectPortEx('{name}') -> NOT_FOUND"
+                    );
+                }
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
         }
-        "NtAlpcSetInformation"
-        | "NtAlpcQueryInformation"
+        "NtAlpcCreateResourceReserve" => {
+            // NtAlpcCreateResourceReserve(PortHandle, Flags, MessageSize, ResourceId)
+            static NEXT_ALPC_RES: AtomicU64 = AtomicU64::new(0x100);
+            let out_id = args[3] as *mut u64;
+            if !out_id.is_null() {
+                let id = NEXT_ALPC_RES.fetch_add(1, Ordering::Relaxed);
+                unsafe { *out_id = id };
+            }
+            STATUS_SUCCESS
+        }
+        "NtAlpcDeleteResourceReserve" => STATUS_SUCCESS,
+        "NtAlpcSetInformation" => {
+            // NtAlpcSetInformation(PortHandle, PortInformationClass, PortInformation, Length)
+            let port_h = args[0];
+            let info_class = args[1] as u32;
+            let info_buf = args[2] as *const u8;
+            let info_len = (args[3] as u32) as usize;
+            if info_class == 2 && !info_buf.is_null() && info_len >= 16 {
+                // ALPC_PORT_ASSOCIATE_COMPLETION_PORT:
+                //   +0x00 PVOID CompletionKey; +0x08 HANDLE CompletionPort;
+                let comp_key = unsafe { ptr::read_unaligned(info_buf as *const u64) };
+                let comp_port = unsafe { ptr::read_unaligned(info_buf.add(8) as *const u64) };
+                let pair = with_nt(|st| {
+                    let iocp_q = match st.handles.get(&comp_port) {
+                        Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
+                        _ => None,
+                    };
+                    let alpc_slot = match st.handles.get(&port_h) {
+                        Some(NtObject::ScmAlpcPort { iocp, .. }) => Some(Arc::clone(iocp)),
+                        _ => None,
+                    };
+                    (iocp_q, alpc_slot)
+                });
+                if let (Some(q), Some(slot)) = pair
+                    && let Ok(mut g) = slot.lock()
+                {
+                    *g = Some((q, comp_key));
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-scm] NtAlpcSetInformation(AssociateCompletionPort port={port_h:#x}, iocp={comp_port:#x}, key={comp_key:#x})"
+                        );
+                    }
+                }
+            }
+            STATUS_SUCCESS
+        }
+        "NtAlpcQueryInformation"
         | "NtAlpcDisconnectPort"
         | "NtAlpcDeleteSectionView"
         | "NtAlpcDeletePortSection" => STATUS_SUCCESS,
         "NtAlpcSendWaitReceivePort" => {
             let port_h = args[0];
             let send_msg = args[2] as *const u8;
+            let send_attr = args[3] as *const u8;
             let recv_msg = args[4] as *mut u8;
             let buf_len_ptr = args[5] as *mut usize;
-            let is_scm =
-                with_nt(|st| matches!(st.handles.get(&port_h), Some(NtObject::ScmAlpcPort)));
-            if is_scm {
-                return handle_scm_alpc_message(send_msg, recv_msg, buf_len_ptr);
+            let recv_attr = args[6] as *mut u8;
+            let scm_port = with_nt(|st| match st.handles.get(&port_h) {
+                Some(NtObject::ScmAlpcPort {
+                    iocp,
+                    pending_replies,
+                    start_sent,
+                }) => Some((
+                    Arc::clone(iocp),
+                    Arc::clone(pending_replies),
+                    Arc::clone(start_sent),
+                )),
+                _ => None,
+            });
+            if let Some((iocp_slot, pending_replies, start_sent)) = scm_port {
+                return handle_scm_alpc_message(
+                    send_msg,
+                    send_attr,
+                    recv_msg,
+                    buf_len_ptr,
+                    recv_attr,
+                    &iocp_slot,
+                    &pending_replies,
+                    &start_sent,
+                );
             }
             if !recv_msg.is_null() {
                 if !send_msg.is_null() && send_msg != recv_msg {
@@ -10776,15 +11036,24 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             if addr1 == 0 || addr2 == 0 {
                 return STATUS_INVALID_PARAMETER;
             }
+            let norm_mapped_path = |raw: &str| -> String {
+                let s = raw.replace('/', "\\");
+                let stripped = s
+                    .strip_prefix("\\??\\")
+                    .or_else(|| s.strip_prefix("\\\\?\\"))
+                    .or_else(|| s.strip_prefix("\\Device\\HarddiskVolume1\\"))
+                    .unwrap_or(&s);
+                stripped.to_ascii_lowercase()
+            };
             let same = with_nt(|st| {
                 let find_img = |a: u64| -> Option<&str> {
                     st.image_ranges
                         .iter()
-                        .find(|(lo, hi, _)| a >= *lo && a < *hi)
+                        .find(|(base, sz, _)| a >= *base && a < base.saturating_add(*sz))
                         .map(|(_, _, p)| p.as_str())
                 };
                 if let (Some(p1), Some(p2)) = (find_img(addr1), find_img(addr2)) {
-                    return p1.eq_ignore_ascii_case(p2);
+                    return norm_mapped_path(p1) == norm_mapped_path(p2);
                 }
                 let find_view = |a: u64| -> Option<usize> {
                     let au = a as usize;
@@ -11691,6 +11960,16 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
             reply.extend_from_slice(&h);
             reply.extend_from_slice(&0u32.to_le_bytes());
         }
+        54 => {
+            // ScmOpenServiceForStatus: (hSCManager[20], lpServiceName, flags)
+            // -> [out] SC_RPC_HANDLE (20B) + DWORD (0)
+            let mut off = 20usize;
+            let name =
+                ndr_read_conformant_wstr(stub, &mut off).unwrap_or_else(|| "service".to_string());
+            let h = alloc_scm_ctx_handle(ScmHandleKind::Service(name.to_ascii_lowercase()));
+            reply.extend_from_slice(&h);
+            reply.extend_from_slice(&0u32.to_le_bytes());
+        }
         16 | 28 | 65 => {
             // ROpenServiceW (16) / ROpenServiceA (28) / ROpenService2 (65)
             // (hSCManager[20], lpServiceName(conformant wstr/astr), dwDesiredAccess)
@@ -11987,13 +12266,151 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
     reply
 }
 
-fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: *mut usize) -> i32 {
-    if send_msg.is_null() || recv_msg.is_null() {
+fn diag_net_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_WS2").is_some())
+}
+
+fn build_scm_start_control_ndr() -> Vec<u8> {
+    // sechost.dll a2c45f7c-7d32-46ad-96f5-adafb486be74 opnum=1 (ScmReadControlMessage):
+    //   [out] LPWSTR *ServiceName (FC_UP -> FC_C_WSTRING)
+    //   [out] CONTROL_MESSAGE (48B struct, align 8):
+    //     +0x00 ControlCode = 0x51 (SERVICE_CONTROL_START_OWN)
+    //     +0x04 pad(4)
+    //     +0x08 ServiceStatusHandle (u64) = 1
+    //     +0x10..+0x20 4x u32 = 0
+    //     +0x20 UnionDiscriminator (u32) = 0 -> arm 0 (FC_UP NULL = 0u32)
+    //   [out, ret] DWORD = 0 (ERROR_SUCCESS)
+    let svc_name = std::env::var("GLASSBONE_SERVICE_NAME").unwrap_or_else(|_| {
+        std::env::args()
+            .next_back()
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Service".to_string())
+    });
+    let mut wchars: Vec<u16> = svc_name.encode_utf16().collect();
+    wchars.push(0);
+    let count = wchars.len() as u32;
+
+    let mut out = Vec::with_capacity(128);
+    // Param 2: unique pointer referent ID + conformant wide string
+    out.extend_from_slice(&0x0002_0000u32.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes()); // MaxCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // Offset
+    out.extend_from_slice(&count.to_le_bytes()); // ActualCount
+    for ch in &wchars {
+        out.extend_from_slice(&ch.to_le_bytes());
+    }
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
+    // Param 3: CONTROL_MESSAGE (align 8)
+    out.extend_from_slice(&0x51u32.to_le_bytes()); // +0x00 ControlCode = SERVICE_CONTROL_START_OWN
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x04 pad for u64
+    out.extend_from_slice(&1u64.to_le_bytes()); // +0x08 ServiceStatusHandle
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x10
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x14
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x18
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x1C
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x20 switch_is field (0)
+    out.extend_from_slice(&0u32.to_le_bytes()); // union switch_is on wire (0)
+    out.extend_from_slice(&0u32.to_le_bytes()); // arm 0: FC_UP = NULL
+    // Return DWORD = ERROR_SUCCESS (0)
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+#[inline]
+fn alpc_context_attr_offset(alloc_attrs: u32) -> usize {
+    // ALPC_MESSAGE_ATTRIBUTES header (8B) followed by optional attributes in bit order:
+    //   bit 31 (0x80000000): ALPC_SECURITY_ATTR (0x20B on x64)
+    //   bit 30 (0x40000000): ALPC_DATA_VIEW_ATTR (0x18B on x64)
+    //   bit 29 (0x20000000): ALPC_CONTEXT_ATTR (0x20B on x64: PortContext +0x00, MessageContext +0x08)
+    let mut off = 8usize;
+    if (alloc_attrs & 0x8000_0000) != 0 {
+        off += 0x20;
+    }
+    if (alloc_attrs & 0x4000_0000) != 0 {
+        off += 0x18;
+    }
+    off
+}
+
+type AlpcPendingReplies = Arc<Mutex<VecDeque<(Vec<u8>, u64)>>>;
+
+#[allow(clippy::too_many_arguments)]
+fn handle_scm_alpc_message(
+    send_msg: *const u8,
+    send_attr: *const u8,
+    recv_msg: *mut u8,
+    buf_len_ptr: *mut usize,
+    recv_attr: *mut u8,
+    iocp_slot: &Arc<Mutex<Option<(IocpQueue, u64)>>>,
+    pending_replies: &AlpcPendingReplies,
+    start_sent: &Arc<std::sync::atomic::AtomicBool>,
+) -> i32 {
+    // Async receive path (called by rpcrt4 threadpool worker after IOCP completion)
+    if send_msg.is_null() {
+        if recv_msg.is_null() {
+            return STATUS_SUCCESS;
+        }
+        let max_recv = if !buf_len_ptr.is_null() {
+            unsafe { *buf_len_ptr }
+        } else {
+            4096
+        };
+        let msg_opt = pending_replies.lock().ok().and_then(|mut q| q.pop_front());
+        let Some((msg, msg_ctx)) = msg_opt else {
+            return 0x0000_0103; // STATUS_PENDING
+        };
+        let copy_n = msg.len().min(max_recv);
+        unsafe {
+            ptr::copy_nonoverlapping(msg.as_ptr(), recv_msg, copy_n);
+        }
+        if !buf_len_ptr.is_null() {
+            unsafe { *buf_len_ptr = copy_n };
+        }
+        if !recv_attr.is_null() {
+            let alloc_attrs = unsafe { ptr::read_unaligned(recv_attr as *const u32) };
+            if (alloc_attrs & 0x2000_0000) != 0 {
+                let ctx_off = alpc_context_attr_offset(alloc_attrs);
+                unsafe {
+                    let valid = ptr::read_unaligned(recv_attr.add(4) as *const u32);
+                    ptr::write_unaligned(recv_attr.add(4) as *mut u32, valid | 0x2000_0000);
+                    ptr::write_bytes(recv_attr.add(ctx_off), 0, 0x20);
+                    ptr::write_unaligned(recv_attr.add(ctx_off + 8) as *mut u64, msg_ctx);
+                }
+            }
+        }
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec-scm] ALPC async recv delivered {copy_n} bytes (msg_ctx={msg_ctx:#x})"
+            );
+        }
         return STATUS_SUCCESS;
     }
+
+    let send_msg_ctx = if !send_attr.is_null() {
+        let alloc_attrs = unsafe { ptr::read_unaligned(send_attr as *const u32) };
+        let valid_attrs = unsafe { ptr::read_unaligned(send_attr.add(4) as *const u32) };
+        if (valid_attrs & 0x2000_0000) != 0 {
+            let ctx_off = alpc_context_attr_offset(alloc_attrs);
+            unsafe { ptr::read_unaligned(send_attr.add(ctx_off + 8) as *const u64) }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let send_data_len = unsafe { ptr::read_unaligned(send_msg as *const u16) } as usize;
     let send_total_len = unsafe { ptr::read_unaligned(send_msg.add(2) as *const u16) } as usize;
-    let max_recv = if !buf_len_ptr.is_null() {
+    let max_recv = if !recv_msg.is_null() && !buf_len_ptr.is_null() {
         unsafe { *buf_len_ptr }
     } else {
         4096
@@ -12013,30 +12430,27 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-scm] ALPC msg_type={msg_type} data_len={send_data_len} total_len={send_total_len}"
+            "[gbexec-scm] ALPC msg_type={msg_type} data_len={send_data_len} total_len={send_total_len} async={}",
+            recv_msg.is_null()
         );
     }
 
-    // Copy 40-byte PORT_MESSAGE header and mark as LPC_REPLY (2)
+    // Build 40-byte PORT_MESSAGE reply header + body
+    let mut header = [0u8; 40];
     unsafe {
-        if send_msg != recv_msg {
-            ptr::copy_nonoverlapping(send_msg, recv_msg, 40);
-        }
-        ptr::write_unaligned(recv_msg.add(4) as *mut u16, 2u16); // LPC_REPLY
+        ptr::copy_nonoverlapping(send_msg, header.as_mut_ptr(), 40);
     }
+    header[4..6].copy_from_slice(&2u16.to_le_bytes()); // LPC_REPLY
 
+    let mut reply_body: Option<Vec<u8>> = None;
     match msg_type {
         1 => {
             // Windows 10/11 ALPC LRPC_BIND_MESSAGE (lmtBind = 1, 72-byte body):
-            //   +0x00 MessageType(8)=1, +0x08 Flags(4), +0x0C InterfaceId.SyntaxGUID(16),
-            //   +0x1C InterfaceId.SyntaxVersion(4), +0x20 TransferSyntax(20),
-            //   +0x34..+0x3C ContextId(4).
             let mut iface_uuid = [0u8; 16];
             if payload.len() >= 0x1C {
                 iface_uuid.copy_from_slice(&payload[0x0C..0x1C]);
             }
             let ctx_id = with_nt(|st| {
-                // Use 0-based ContextId matching Windows rpcrt4 LRPC_BIND_MESSAGE BindingId
                 let id = st.scm_alpc_next_ctx;
                 st.scm_alpc_next_ctx = id.saturating_add(1);
                 st.scm_alpc_bindings.insert(id, iface_uuid);
@@ -12065,32 +12479,20 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
                 );
             }
             let ack_len = payload_len.max(72).min(max_recv.saturating_sub(40));
-            unsafe {
-                if send_msg != recv_msg && payload_len > 0 {
-                    ptr::copy_nonoverlapping(
-                        payload.as_ptr(),
-                        recv_msg.add(40),
-                        payload_len.min(ack_len),
-                    );
-                }
-                ptr::write_unaligned(recv_msg.add(40) as *mut u64, 1u64); // lmtBind / BindAck
-                if ack_len >= 12 {
-                    ptr::write_unaligned(recv_msg.add(48) as *mut u32, 0u32); // BindStatus = RPC_S_OK
-                }
-                if ack_len >= 0x40 {
-                    ptr::write_unaligned(recv_msg.add(40 + 0x3C) as *mut u32, ctx_id); // ContextId
-                }
-                ptr::write_unaligned(recv_msg as *mut u16, ack_len as u16);
-                ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + ack_len) as u16);
+            let mut body = vec![0u8; ack_len];
+            let copy_n = payload_len.min(ack_len);
+            body[..copy_n].copy_from_slice(&payload[..copy_n]);
+            body[0..8].copy_from_slice(&1u64.to_le_bytes()); // lmtBind / BindAck
+            if ack_len >= 12 {
+                body[8..12].copy_from_slice(&0u32.to_le_bytes()); // BindStatus = RPC_S_OK
             }
-            if !buf_len_ptr.is_null() {
-                unsafe { *buf_len_ptr = 40 + ack_len };
+            if ack_len >= 0x40 {
+                body[0x3C..0x40].copy_from_slice(&ctx_id.to_le_bytes()); // ContextId
             }
-            STATUS_SUCCESS
+            reply_body = Some(body);
         }
         0 => {
             // Windows 10/11 ALPC LRPC_REQUEST_MESSAGE (lmtRequest = 0):
-            //   +0x00 msg_type(8)=0, +0x08 Flags(4), +0x0C CallId(4), +0x10 BindingId(4), +0x14 ProcNum(4), +0x18 stub...
             let flags = if payload.len() >= 12 {
                 u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]])
             } else {
@@ -12121,6 +12523,11 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
                 0x81, 0xbb, 0x7a, 0x36, 0x44, 0x98, 0xf1, 0x35, 0xad, 0x32, 0x98, 0xf0, 0x38, 0x00,
                 0x10, 0x03,
             ];
+            // sechost.dll Service Control Dispatcher interface: a2c45f7c-7d32-46ad-96f5-adafb486be74
+            const SCM_CTRL_UUID: [u8; 16] = [
+                0x7c, 0x5f, 0xc4, 0xa2, 0x32, 0x7d, 0xad, 0x46, 0x96, 0xf5, 0xad, 0xaf, 0xb4, 0x86,
+                0xbe, 0x74,
+            ];
             let bound_uuid = with_nt(|st| {
                 st.scm_alpc_bindings
                     .get(&binding_id)
@@ -12128,6 +12535,7 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
                     .unwrap_or(SCMR_UUID)
             });
             let is_scmr = bound_uuid == SCMR_UUID || bound_uuid == [0u8; 16];
+            let is_scm_ctrl = bound_uuid == SCM_CTRL_UUID;
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 if is_scmr {
                     let _ = writeln!(
@@ -12138,7 +12546,7 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
                 } else {
                     let hex_preview: String = stub
                         .iter()
-                        .take(48)
+                        .take(64)
                         .map(|b| format!("{b:02x}"))
                         .collect::<Vec<_>>()
                         .join(" ");
@@ -12149,52 +12557,108 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
                     );
                 }
             }
-            let ndr_reply = if is_scmr {
-                dispatch_scmr_opnum(proc_num, stub)
+            let ndr_opt: Option<Vec<u8>> = if is_scmr {
+                Some(dispatch_scmr_opnum(proc_num, stub))
+            } else if is_scm_ctrl {
+                match proc_num {
+                    0 => {
+                        // ScmRegisterServiceCtrlDispatcher: [out] 20B CONTEXT_HANDLE + DWORD status=0
+                        let mut out = Vec::with_capacity(24);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&0x5343_4d01u32.to_le_bytes());
+                        out.extend_from_slice(&[
+                            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+                        ]);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        Some(out)
+                    }
+                    1 => {
+                        // ScmReadControlMessage: deliver SERVICE_CONTROL_START_OWN once, then stay pending
+                        if !start_sent.swap(true, Ordering::AcqRel) {
+                            Some(build_scm_start_control_ndr())
+                        } else {
+                            None
+                        }
+                    }
+                    2 => {
+                        // ScmCloseServiceCtrlDispatcher: [in,out] 20B zeroed CONTEXT_HANDLE + DWORD status=0
+                        let mut out = vec![0u8; 24];
+                        out[20..24].copy_from_slice(&0u32.to_le_bytes());
+                        Some(out)
+                    }
+                    _ => Some(0u32.to_le_bytes().to_vec()),
+                }
             } else {
-                // Non-SCMR SCM auxiliary interface (e.g., Service Control Dispatcher / Notify)
-                // Return RPC_S_OK / ERROR_SUCCESS (0) cleanly while we observe exact NDR reply layout.
-                0u32.to_le_bytes().to_vec()
+                Some(0u32.to_le_bytes().to_vec())
             };
-            // Windows 10/11 ALPC LRPC_RESPONSE_MESSAGE:
-            //   +0x00 msg_type(8)=3 (lmtResponse), +0x08 Flags(4)=0, +0x0C CallId(4),
-            //   +0x10 Reserved/DataEntries(8)=0, +0x18 ndr_reply
-            let resp_data_len = (24 + ndr_reply.len()).min(max_recv.saturating_sub(40));
-            unsafe {
-                ptr::write_bytes(recv_msg.add(40), 0, resp_data_len);
-                ptr::write_unaligned(recv_msg.add(40) as *mut u64, 3u64); // lmtResponse
-                ptr::write_unaligned(recv_msg.add(48) as *mut u32, 0u32); // Flags
-                ptr::write_unaligned(recv_msg.add(52) as *mut u32, call_id); // CallId
+            if let Some(ndr_reply) = ndr_opt {
+                let resp_data_len = (24 + ndr_reply.len()).min(max_recv.saturating_sub(40));
+                let mut body = vec![0u8; resp_data_len];
+                body[0..8].copy_from_slice(&3u64.to_le_bytes()); // lmtResponse
+                body[8..12].copy_from_slice(&0u32.to_le_bytes()); // Flags
+                body[12..16].copy_from_slice(&call_id.to_le_bytes()); // CallId
                 let copy_n = ndr_reply.len().min(resp_data_len.saturating_sub(24));
                 if copy_n > 0 {
-                    ptr::copy_nonoverlapping(ndr_reply.as_ptr(), recv_msg.add(64), copy_n);
+                    body[24..24 + copy_n].copy_from_slice(&ndr_reply[..copy_n]);
                 }
-                ptr::write_unaligned(recv_msg as *mut u16, resp_data_len as u16);
-                ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + resp_data_len) as u16);
+                reply_body = Some(body);
             }
-            if !buf_len_ptr.is_null() {
-                unsafe { *buf_len_ptr = 40 + resp_data_len };
-            }
-            STATUS_SUCCESS
         }
         _ => {
-            // Return LRPC_FAULT_MESSAGE (lmtFault = 2, Status = RPC_S_CALL_FAILED)
             let fault_len = 16usize.min(max_recv.saturating_sub(40));
-            unsafe {
-                ptr::write_bytes(recv_msg.add(40), 0, fault_len);
-                ptr::write_unaligned(recv_msg.add(40) as *mut u64, 2u64);
-                if fault_len >= 12 {
-                    ptr::write_unaligned(recv_msg.add(48) as *mut u32, 1726u32);
-                }
-                ptr::write_unaligned(recv_msg as *mut u16, fault_len as u16);
-                ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + fault_len) as u16);
+            let mut body = vec![0u8; fault_len];
+            body[0..8].copy_from_slice(&2u64.to_le_bytes()); // lmtFault
+            if fault_len >= 12 {
+                body[8..12].copy_from_slice(&1726u32.to_le_bytes()); // RPC_S_CALL_FAILED
             }
-            if !buf_len_ptr.is_null() {
-                unsafe { *buf_len_ptr = 40 + fault_len };
-            }
-            STATUS_SUCCESS
+            reply_body = Some(body);
         }
     }
+
+    let Some(body) = reply_body else {
+        // Pending async call (e.g., 2nd ScmReadControlMessage waiting for stop/shutdown)
+        return STATUS_SUCCESS;
+    };
+    let data_len = body.len();
+    let total_len = 40 + data_len;
+    header[0..2].copy_from_slice(&(data_len as u16).to_le_bytes());
+    header[2..4].copy_from_slice(&(total_len as u16).to_le_bytes());
+
+    if recv_msg.is_null() {
+        // Async send: queue full PORT_MESSAGE reply and notify associated IOCP
+        let mut full = Vec::with_capacity(total_len);
+        full.extend_from_slice(&header);
+        full.extend_from_slice(&body);
+        if let Ok(mut q) = pending_replies.lock() {
+            q.push_back((full, send_msg_ctx));
+        }
+        if let Ok(g) = iocp_slot.lock()
+            && let Some((ref iocp_q, comp_key)) = *g
+        {
+            let iocp_ptr = Arc::as_ptr(iocp_q) as usize;
+            let (ref lock, ref cv) = **iocp_q;
+            if let Ok(mut iq) = lock.lock() {
+                iq.push_back((comp_key, 0, STATUS_SUCCESS, total_len));
+                cv.notify_one();
+            }
+            if let Some(wf) = with_nt(|st| st.iocp_factories.get(&iocp_ptr).cloned()) {
+                maybe_spawn_wf_worker(&wf);
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+
+    let copy_body = data_len.min(max_recv.saturating_sub(40));
+    unsafe {
+        ptr::copy_nonoverlapping(header.as_ptr(), recv_msg, 40);
+        if copy_body > 0 {
+            ptr::copy_nonoverlapping(body.as_ptr(), recv_msg.add(40), copy_body);
+        }
+    }
+    if !buf_len_ptr.is_null() {
+        unsafe { *buf_len_ptr = 40 + copy_body };
+    }
+    STATUS_SUCCESS
 }
 
 #[cfg(test)]
