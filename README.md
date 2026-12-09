@@ -1,101 +1,219 @@
+<div align="center">
+
+<img src="crates/gbgui/data/glassbone.svg" width="96" alt="Glassbone logo">
+
 # Glassbone
 
-> Clean-room, zero-virtualization Windows NT 10.0/11 compatibility layer for Linux (`glassbone.ko`) — native `.exe` execution **and** native `.sys` drivers directly on the Linux kernel.
+**Run Windows `.exe` programs and `.sys` kernel drivers natively on Linux — no VM, no Wine.**
 
-**Glassbone** is an experimental, from-scratch Linux kernel module exploring how far native x86_64 Windows execution can be pushed directly on Linux — **with zero hypervisors, zero KVM, zero virtual machines, zero Wine, and zero ReactOS code.**
+A clean-room Windows NT 10.0 / 11 compatibility layer built as a loadable Linux kernel module (`glassbone.ko`), a pure-Rust user-mode runtime and a native Wayland control center.
 
-```text
-  Linux Userspace / Native Windows PE64 .exe (via binfmt_misc / gbctl)
-         │  Real Windows ISO System32 DLLs (ntdll, kernelbase, ...)
-         │  NT 10.0 syscalls (direct kernel trap) & /dev/glassbone
-  ───────┼────────────────────────────────────────────────── Ring 3 / Ring 0
-         ▼
-  ┌────────────────────────────────────────────────────────┐
-  │                     glassbone.ko                       │
-  │  ┌──────────────────┐      ┌────────────────────────┐  │
-  │  │ In-Kernel NT 10  │      │   Ring-0 PE64 Loader   │  │
-  │  │ Executive        │      │  (relocs / IAT / ABI)  │  │
-  │  │ • Object Manager │      └───────────┬────────────┘  │
-  │  │ • Handles / Sync │                  │ MS_ABI        │
-  │  │ • NT Syscalls    │      ┌───────────▼────────────┐  │
-  │  │ • PEB / TEB      │      │ Loaded Windows .sys    │  │
-  │  └────────┬─────────┘      │ Drivers (WDM/USB/HID)  │  │
-  │           │                └───────────┬────────────┘  │
-  └───────────┼────────────────────────────┼───────────────┘
-              ▼                            ▼
-          Linux Kernel (MM, VFS, Threads, USB, HID, DRM/Wayland)
+[![CI](https://github.com/rennerdo30/glassbone/actions/workflows/ci.yml/badge.svg)](https://github.com/rennerdo30/glassbone/actions/workflows/ci.yml)
+[![License: GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-blue.svg)](LICENSE)
+![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-informational)
+![Kernel module: C](https://img.shields.io/badge/kernel-C%20%2B%20Kbuild-555)
+![Userspace: Rust, zero crates.io deps](https://img.shields.io/badge/userspace-Rust%20%C2%B7%20zero%20deps-orange)
+![Status: experimental](https://img.shields.io/badge/status-experimental-yellow)
+
+[Install](#install) · [Quick start](#quick-start) · [Screenshots](#glassbone-control-center) · [How it works](#how-it-works) · [Status](#status) · [Building from source](#building-from-source)
+
+<img src="docs/images/control-center-dashboard.png" alt="Glassbone Control Center dashboard: glassbone.ko loaded, binfmt_misc registered, 3,300 Windows DLLs in the sysroot and one Windows driver running in Ring 0" width="860">
+
+</div>
+
+> [!WARNING]
+> Glassbone is experimental research software. It loads a kernel module and can run third-party Windows drivers in **Ring 0**: a bug there can crash your machine. Use a test system or a machine you are happy to reboot.
+
+## Why Glassbone
+
+- **Zero virtualization.** Windows code runs directly on your CPU as ordinary Linux processes and kernel code. No KVM, no hypervisor, no guest OS.
+- **Real Windows user mode.** Bring your own Windows 10/11 ISO: the unmodified Microsoft `ntdll.dll`, `kernelbase.dll`, `kernel32.dll`, `d3d11.dll` and friends run against Glassbone's NT syscall layer. Glassbone does not replace them the way Wine does.
+- **Windows drivers in Linux Ring 0.** Unmodified x86_64 `.sys` drivers are mapped, relocated and linked against a clean-room `ntoskrnl`/HAL/FltMgr export set (1,258 exports) with the exact Microsoft x64 ABI, and receive real IRPs.
+- **Native desktop integration.** `./program.exe` just works through `binfmt_misc`. Win32 windows become native Wayland windows, Direct3D/OpenGL go to Mesa and Vulkan, audio goes to PipeWire.
+- **Clean room.** Written from scratch against public NT 10.0 ABIs. No ReactOS code, no Microsoft headers or binaries in this repository.
+
+## Install
+
+One command on any recent x86_64 distribution (Arch, Debian/Ubuntu, Fedora, openSUSE):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rennerdo30/glassbone/main/install.sh | bash
 ```
 
-## Two Co-Equal Goals
+Run it as your normal user; it asks for `sudo` when it needs to. The installer:
 
-1. **Native Windows `.exe` Execution (No VM, No Wine)**
-   - Run real x86_64 Windows PE64 executables directly as Linux processes, backed by an in-kernel NT 10.0 executive (Object Manager, handles, virtual memory, sync, Registry, NT syscalls).
-   - Bring-Your-Own-Windows-ISO: mount your own Windows ISO (`install.wim`) so real Microsoft user-mode DLLs (`ntdll.dll`, `kernelbase.dll`, `kernel32.dll`, etc.) run natively against Glassbone's NT syscall layer, bridging display/GPU directly to Wayland + Vulkan.
-2. **Native Windows `.sys` Drivers in Linux Ring 0 (No VM)**
-   - Load unmodified x86_64 PE64 `.sys` kernel drivers directly into Linux Ring 0, resolve `ntoskrnl.exe` / WDM / KMDF imports with exact Microsoft x64 ABI (`ms_abi`), and bridge IRPs directly to Linux's USB/HID/PCI subsystems (e.g., Windows-only gaming headsets, keyboards, mice, audio interfaces).
+1. installs the build dependencies (compiler, kernel headers, DKMS, Rust ≥ 1.85 via your distro or rustup, MinGW-w64 for the samples),
+2. clones the source to `/opt/glassbone` and builds `glassbone.ko` and the Rust tools,
+3. installs the module with **DKMS** (rebuilt automatically on kernel updates) and loads it at boot,
+4. installs `gbexec`, `gbctl`, `gbscmd` and the **Glassbone Control Center** (`glassbone-ui`, with an app-menu entry) into `/usr/local`,
+5. registers a persistent `binfmt_misc` handler so Windows `.exe` files run directly.
 
-## Principles
+Import the DLLs from your own Windows 10/11 image in the same step (needs `wimlib`):
 
-- **Zero virtualization:** No KVM, no hypervisor, no VM runtime. Everything executes natively on the Linux kernel.
-- **Clean-room NT 10.0 / Windows 11:** Built from scratch targeting modern x86_64 NT 10.0 ABIs. Zero ReactOS code, zero proprietary binaries shipped.
-- **Any Linux distro:** Ships as a portable out-of-tree loadable Linux kernel module (`glassbone.ko`).
+```sh
+curl -fsSL https://raw.githubusercontent.com/rennerdo30/glassbone/main/install.sh | bash -s -- --iso ~/Downloads/Win11_24H2.iso
+```
 
-## Roadmap
+<details>
+<summary><b>Installer options</b></summary>
 
-1. **Milestone 1 — Ring-0 PE64 Loader & NT 10.0 Kernel Core** *(verified live on Linux 7.3)*
-   - PE32+ (PE64) parser, section mapper, base relocation engine, IAT/export resolver, strict W^X page protections, `MS_ABI` call boundary, tracked NT pool allocator, NT device/IRP dispatcher.
-   - Proves real x86_64 Windows `.sys` binary execution (`hello_drv.sys`) + IOCTLs live inside Linux Ring 0 with zero kernel warnings.
-2. **Milestone 2 — Native Windows `.exe` Execution (Zero-VM, Zero-Wine)** *(verified live on Linux 7.3)*
-   - User-mode PE64 `.exe`/`.dll` loader (`gbexec`) + `binfmt_misc` `MZ` handler + real x86_64 `PEB`/`TEB` on `%gs` (`ARCH_SET_GS`).
-   - Direct raw Windows NT 10.0 `syscall` interception via Linux `PR_SET_SYSCALL_USER_DISPATCH` → `glassbone.ko` in-kernel NT executive (`NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtDeviceIoControlFile`, `NtClose`, `NtQuerySystemInformation`, `NtQueryPerformanceCounter`, `NtDelayExecution`, `NtAllocateVirtualMemory`, `NtTerminateProcess`).
-   - Proved end-to-end: real Windows `hello_nt.exe` and `hello_win32.exe` launched directly via `./hello_nt.exe`, talking through `glassbone.ko` straight to `hello_drv.sys` in Linux Ring 0.
-3. **Milestone 3 — Zero-Dep Rust Workspace, Real Windows 11 `ntdll.dll` & First Unmodified Windows 11 `.exe`** *(verified live on Linux 7.3)*
-   - Zero-external-dependency Rust workspace (`glassbone-uapi`, `glassbone-pe`, `gbctl`, `gbexec`) + `gbctl import-iso` (`wimextract` Windows ISO importer).
-   - Maps real x64 `KUSER_SHARED_DATA` (`0x7FFE0000`), resolves forwarded exports, ordinal imports (`ImportSymbol::Ordinal`), and API Sets, and dynamically scans all 489+ syscall stubs out of real Windows 10/11 `ntdll.dll` at load time.
-   - Proved end-to-end:
-     - `hello_ntdll.exe` executes **real Microsoft Windows 11 24H2 `ntdll.dll` (`10.0.26100`)** natively on Linux — calling `ntdll!RtlGetNtVersionNumbers`, `ntdll!RtlInitUnicodeString`, `ntdll!NtCreateFile`, and `ntdll!NtDeviceIoControlFile` straight through `glassbone.ko` into `hello_drv.sys` in Linux Ring 0.
-     - **Unmodified Microsoft Windows 11 24H2 `hostname.exe`** (all 52 imports across `msvcrt`, `WS2_32` ordinal `#115`, `api-ms-win-core-*`, and real `ntdll.dll`) runs directly on Linux `7.3.7-arch1-1`, prints the Linux host's hostname, and exits `0` — zero VM, zero Wine.
-4. **Milestone 4 — Native Windows GUI on Linux Wayland (`USER32` + `GDI32` → `wl_shm` / `xdg_toplevel`)** *(verified live on KWin Wayland)*
-   - Zero-dependency pure-Rust Wayland wire client ([crates/gbexec/src/wayland.rs](crates/gbexec/src/wayland.rs)) using Unix sockets + `memfd_create` + `SCM_RIGHTS` + `xdg-shell` + `wl_seat` keyboard/pointer input.
-   - Clean-room Win32 `USER32.dll` window/message loop ([crates/gbexec/src/user32.rs](crates/gbexec/src/user32.rs)) and `GDI32.dll` software renderer ([crates/gbexec/src/gdi32.rs](crates/gbexec/src/gdi32.rs)).
-   - Proved end-to-end: genuine `IMAGE_SUBSYSTEM_WINDOWS_GUI` PE64 `hello_gui.exe` opens a live native window on KDE KWin Wayland, queries `WS2_32!GetHostNameW` and `hello_drv.sys` in Linux Ring 0 via `glassbone.ko`, and renders the live status with zero VM and zero Wine.
-5. **Milestone 5 — USB/HID `.sys` Driver Bridge, More Unmodified Windows Binaries & Vulkan/DX12** *(next)*
-   - Translate Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid` for real Windows peripheral drivers, expand Win32/`PEB.Ldr` coverage for `sort.exe`/`cmd.exe`, and bridge DirectX to native Linux Vulkan.
+| Option | What it does |
+| --- | --- |
+| `--iso FILE` | Import `System32` from your Windows ISO or `install.wim` into `/usr/local/share/glassbone/sysroot` |
+| `--full-sysroot` | With `--iso`: import every `System32` DLL instead of the core set |
+| `--prefix DIR` | Install prefix (default `/usr/local`) |
+| `--src DIR` | Where to clone the source (default `/opt/glassbone`) |
+| `--ref REF` | Branch or tag to install (default `main`) |
+| `--kernel KVER` | Build the module for another installed kernel |
+| `--with-scmd` | Enable the `gbscmd` service so Windows programs can install their own drivers. It exposes driver loading to every local user, so only use it on trusted machines |
+| `--no-deps` | Don't touch distro packages (bring your own toolchain and headers) |
+| `--no-dkms` | Install the module for the running kernel only |
+| `--no-module`, `--no-binfmt`, `--no-gui`, `--no-samples`, `--no-autoload` | Skip that part |
 
-## Repository Layout
+From a clone, run `./install.sh [options]` instead; it builds that checkout.
+
+</details>
+
+**Requirements:** x86_64 CPU, Linux 5.11 or newer (developed on 6.x/7.x), a Wayland session for GUI programs. **Secure Boot** blocks unsigned modules: enroll a MOK key for DKMS signing or turn Secure Boot off. On **immutable systems** (SteamOS, Fedora Atomic) where `/lib/modules` is read-only, the installer keeps the module under the prefix and loads it with a `glassbone-module.service` unit instead.
+
+**Uninstall:** `glassbone-uninstall` removes the module, tools, launcher, `binfmt_misc` entry and config. Your imported Windows DLLs are kept unless you add `--purge`.
+
+## Quick start
+
+```sh
+# Run Windows programs straight from the shell (binfmt_misc) or explicitly
+./hello.exe
+gbexec --sysroot /usr/local/share/glassbone/sysroot/Windows/System32 app.exe
+
+# Load an unmodified Windows driver into Ring 0 and talk to it
+sudo gbctl load /opt/glassbone/samples/hello_drv/hello_drv.sys
+gbctl list
+/opt/glassbone/samples/hello_app/hello_nt.exe     # NtDeviceIoControlFile -> hello_drv.sys
+
+# Import Windows DLLs later
+sudo gbctl import-iso Win11.iso /usr/local/share/glassbone/sysroot/Windows
+
+# Or do all of it from the desktop
+glassbone-ui
+```
+
+Output of the bundled sample right after `install.sh` (Linux 7.3):
+
+```text
+$ ./samples/hello_app/hello_nt.exe
+=== hello_nt.exe (Native x86_64 Windows PE64, Zero VM, Zero Wine) ===
+  TEB gs:[0x30] = 0x0000000018000000  PEB gs:[0x60] = 0x00007efdfe4a1000  NT 10.0 build 26300
+  NtQuerySystemInformation -> status=0x0000000000000000 cpus=4 page_size=4096 phys_pages=1512954
+  NtQueryPerformanceCounter -> ticks=611931819 freq=10000000 Hz
+  NtAllocateVirtualMemory -> status=0x0000000000000000 base=0x00007efdfe470000 size=8192
+  NtCreateFile(\Device\GlassboneHello) -> status=0x0000000000000000 handle=0x0000000000000100
+  NtDeviceIoControlFile -> status=0x0000000000000000 reply="hello_drv.sys [Ring0 NT10 #1]: direct NT syscall from hello_nt.exe!"
+```
+
+## Glassbone Control Center
+
+`glassbone-ui` is a native Wayland desktop app written in pure Rust: it speaks the Wayland wire protocol directly and loads only FreeType and xkbcommon at runtime. It shows the live state of `glassbone.ko`, `binfmt_misc`, your Windows sysroot and the graphics stack. You can launch programs (with OpenGL/Direct3D selection and syscall tracing), load and unload Ring-0 drivers, and follow `gbexec` and kernel logs. Actions that need root go through polkit. See [`crates/gbgui`](crates/gbgui/README.md).
+
+| Applications | Kernel drivers |
+| --- | --- |
+| <img src="docs/images/control-center-apps.png" alt="Applications page with the app library listing Command Prompt, Notepad and other Windows tools from the imported sysroot" width="420"> | <img src="docs/images/control-center-drivers.png" alt="Kernel drivers page with hello_drv.sys loaded in Ring 0 behind \Device\GlassboneHello" width="420"> |
+
+<details>
+<summary>Logs &amp; telemetry</summary>
+
+<img src="docs/images/control-center-logs.png" alt="Logs and telemetry page with Control Center activity log" width="640">
+
+</details>
+
+## How it works
+
+```text
+  Windows PE64 .exe  ──  real System32 DLLs from your ISO (ntdll, kernelbase, user32, d3d11, ...)
+         │  launched by binfmt_misc → gbexec (Rust): PE loader, TEB/PEB on %gs, WoW64 for 32-bit
+         │  every `syscall` in ntdll traps via PR_SET_SYSCALL_USER_DISPATCH
+  ───────┼──────────────────────────────────────────────────────────────── Ring 3 / Ring 0
+         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │                          glassbone.ko                            │
+  │  ┌───────────────────────────┐    ┌───────────────────────────┐  │
+  │  │ NT 10.0 executive         │    │ Ring-0 PE64 driver host   │  │
+  │  │ objects, handles, sync,   │    │ relocs / IAT / ms_abi,    │  │
+  │  │ files, sections, registry │    │ 1,258 ntoskrnl/HAL/FltMgr │  │
+  │  │ D3DKMT / WDDM kernel ABI  │    │ exports, WDM IRP dispatch │  │
+  │  └─────────────┬─────────────┘    └─────────────┬─────────────┘  │
+  └────────────────┼────────────────────────────────┼────────────────┘
+                   ▼                                ▼
+     Linux kernel: MM, VFS, threads, DRM, USB/HID — Wayland, Mesa/Vulkan, PipeWire
+```
+
+The rule that keeps Glassbone honest: **Windows user mode stays unmodified.** Glassbone implements the boundary *underneath* the real DLLs: NT syscalls, `win32u`/`D3DKMT` kernel calls, and clean-room user-mode display drivers backed by Linux Wayland, DRM, Mesa and Vulkan. It never swaps in third-party replacement DLLs. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Status
+
+| Area | State |
+| --- | --- |
+| Ring-0 PE64 `.sys` loader: relocations, imports, `ms_abi`, W^X, pool tracking, WDM IRP `CREATE`/`CLOSE`/`READ`/`WRITE`/`DEVICE_CONTROL` | ✅ working |
+| User-mode PE64 runner (`gbexec`): `binfmt_misc`, TEB/PEB, real `ntdll.dll` with syscall stubs scanned at load time, API Sets, SEH/VEH, APCs | ✅ working |
+| Unmodified Windows 11 console tools (for example `hostname.exe`) | ✅ working |
+| Win32 GUI: `USER32`/`GDI32` → Wayland (`xdg_toplevel`, popups, decorations, input, cursors), dialogs, multi-process HWND compositing | ✅ working |
+| 32-bit programs via hardware WoW64 | ✅ working |
+| Graphics: WDDM `D3DKMT` kernel ABI, Direct3D 9 / 11 user-mode drivers (DXBC → GLSL), OpenGL 4.3 via Mesa EGL, Vulkan swapchain, zero-copy GBM DMA-BUF presentation | 🧪 in progress |
+| Networking (Winsock, IPHLPAPI), Schannel TLS, WASAPI audio on PipeWire, DPAPI, persistent registry | 🧪 in progress |
+| Service Control Manager: `gbscmd` loads drivers on behalf of Windows installers | 🧪 in progress |
+| USB/HID IRP and URB bridge to Linux `usbcore`/`hid` for Windows-only peripherals | 🗺️ next |
+
+Complex real-world applications and games are under active bring-up; expect missing APIs.
+
+## Building from source
+
+Requirements: kernel headers for your running kernel, `gcc`, `make`, Rust ≥ 1.85 and, for the samples, `x86_64-w64-mingw32-gcc`.
+
+```sh
+git clone https://github.com/rennerdo30/glassbone.git && cd glassbone
+make module tools sample        # glassbone.ko, Rust tools, sample .exe/.sys
+cargo test --workspace          # host unit tests
+sudo insmod kernel/glassbone.ko
+sudo ./target/release/gbctl register-binfmt "$PWD/target/release/gbexec"
+./samples/hello_app/hello_win32.exe
+```
+
+Or install your working copy with `./install.sh`. The Rust workspace has **zero crates.io dependencies** and builds offline.
+
+<details>
+<summary><b>Repository layout</b></summary>
 
 | Path | Description |
 | --- | --- |
-| `kernel/` | Portable Linux kernel module (`glassbone.ko`) |
-| `include/` | Shared C UAPI header (`/dev/glassbone` IOCTLs) |
-| `crates/glassbone-uapi/` | `#![no_std]` Rust UAPI structs, IOCTL codes, and NT 10.0 SSNs |
-| `crates/glassbone-pe/` | `#![no_std]` safe Rust PE32+ (PE64) loader, relocation, IAT & export engine |
-| `crates/gbctl/` | Rust CLI for loading/unloading `.sys` drivers and managing `binfmt_misc` |
-| `crates/gbexec/` | Pure-Rust zero-VM, zero-Wine PE64 `.exe`/`.dll` runner (`TEB`/`PEB` + `PR_SET_SYSCALL_USER_DISPATCH`) |
-| `samples/hello_drv/` | Real x86_64 Windows `.sys` test driver (built with `x86_64-w64-mingw32-gcc`) |
-| `samples/hello_app/` | Real x86_64 Windows `.exe` apps (`hello_nt.exe` raw NT syscalls + `hello_win32.exe` `kernel32.dll`) |
-| `docs/` | Architecture notes and NT 10.0 ABI specs |
+| [`kernel/`](kernel) | Portable out-of-tree Linux kernel module `glassbone.ko`: NT executive, syscall table, Ring-0 PE loader and driver host |
+| [`include/`](include) | Shared C UAPI header for the `/dev/glassbone` ioctls |
+| [`crates/glassbone-uapi`](crates/glassbone-uapi) | `#![no_std]` Rust UAPI structs, ioctl codes and NT 10.0 syscall numbers |
+| [`crates/glassbone-pe`](crates/glassbone-pe) | `#![no_std]` PE32/PE32+ loader: sections, relocations, imports, exports |
+| [`crates/gbexec`](crates/gbexec) | User-mode runtime: PE runner, NT syscall bridge, Win32/Wayland, D3D/GL/Vulkan, audio, networking |
+| [`crates/gbctl`](crates/gbctl) | CLI: load/unload/list drivers, send ioctls, import Windows ISOs, manage `binfmt_misc` |
+| [`crates/gbscmd`](crates/gbscmd) | Privileged Service Control Manager daemon that loads Ring-0 drivers for Windows programs |
+| [`crates/gbgui`](crates/gbgui) | Glassbone Control Center, the native Wayland desktop UI |
+| [`samples/`](samples) | Real Windows binaries built with MinGW-w64: `hello_drv.sys`, `hello_nt.exe`, `hello_win32.exe`, `hello_ntdll.exe`, `hello_gui.exe`, `hello_dxgi.exe` |
+| [`packaging/`](packaging) | DKMS config and the `gbscmd` systemd unit |
+| [`install.sh`](install.sh), [`scripts/uninstall.sh`](scripts/uninstall.sh) | One-command installer and uninstaller |
+| [`docs/`](docs) | Architecture notes and NT 10.0 ABI details |
 
-## Quick Build (Linux x86_64)
+</details>
 
-Requires Linux kernel headers, `gcc`, `make`, Rust (`rustc`/`cargo`), and `x86_64-w64-mingw32-gcc`:
+## Contributing
 
-```sh
-make all
-sudo insmod kernel/glassbone.ko
-sudo ./target/release/gbctl load samples/hello_drv/hello_drv.sys
-sudo ./target/release/gbctl register-binfmt ./target/release/gbexec
-./samples/hello_app/hello_nt.exe
-./samples/hello_app/hello_win32.exe
-sudo ./target/release/gbctl unload '\Device\GlassboneHello'
-sudo ./target/release/gbctl unregister-binfmt
-sudo rmmod glassbone
-```
+Issues and pull requests are welcome. Please keep to the project rules:
 
-## Legal & Disclaimer
+- **Zero virtualization.** No KVM, hypervisors or VM-based execution.
+- **Clean room.** Never copy or derive from ReactOS or Microsoft proprietary headers or binaries.
+- **Rust for userspace.** Userspace stays in the zero-dependency Rust workspace, and the kernel module stays portable across Linux 6.x/7.x distributions.
+- **Keep Windows DLLs unmodified.** Bridge at the kernel/driver boundary instead.
 
-Glassbone is an independent open-source clean-room research project, not affiliated with or endorsed by Microsoft Corporation or the Linux Foundation. No proprietary operating system binaries, ISOs, or headers are included in this repository.
+CI builds `glassbone.ko`, the Rust workspace (`fmt`, `clippy -D warnings`, tests) and the MinGW samples on every push.
+
+## Legal
+
+Glassbone is an independent open-source clean-room research project. It is not affiliated with or endorsed by Microsoft Corporation or the Linux Foundation. Windows is a trademark of Microsoft Corporation. This repository contains no proprietary operating system binaries, ISOs or headers; you supply your own licensed Windows image.
 
 ## License
 
-Licensed under the **GNU General Public License v2.0** (`GPL-2.0-only`). See [LICENSE](LICENSE).
+[GNU General Public License v2.0 only](LICENSE) (`GPL-2.0-only`).

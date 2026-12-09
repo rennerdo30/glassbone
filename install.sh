@@ -25,6 +25,7 @@ readonly GB_MODLOAD_FILE="/etc/modules-load.d/glassbone.conf"
 readonly GB_PROFILE_FILE="/etc/profile.d/glassbone.sh"
 readonly GB_ENVD_FILE="/etc/environment.d/90-glassbone.conf"
 readonly GB_SCMD_UNIT="/etc/systemd/system/gbscmd.service"
+readonly GB_MODULE_UNIT="/etc/systemd/system/glassbone-module.service"
 readonly BINFMT_MNT="/proc/sys/fs/binfmt_misc"
 # Rust edition 2024 needs rustc 1.85; PR_SET_SYSCALL_USER_DISPATCH needs Linux 5.11.
 readonly MIN_RUST_MINOR=85
@@ -147,7 +148,8 @@ preflight() {
         have sudo || die "run as root or install sudo"
         SUDO=(sudo)
         info "using sudo for system changes"
-        sudo -v || die "sudo authentication failed"
+        # `sudo -v` asks for a password unless every sudoers rule is NOPASSWD.
+        sudo -n true 2>/dev/null || sudo -v || die "sudo authentication failed"
     fi
 
     if have apt-get; then PM=apt
@@ -208,23 +210,22 @@ install_deps() {
             as_root apt-get update -q </dev/null
             req=(build-essential git curl ca-certificates kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("linux-headers-${KVER}")
-            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
             opt=(wimtools)
+            [ "$DO_MODULE" -eq 1 ] && opt+=(linux-headers-amd64 linux-headers-generic)
             [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 fonts-noto-core fonts-dejavu-core pkexec policykit-1)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64)
             ;;
         dnf)
             req=(gcc make git curl kmod elfutils-libelf-devel)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-devel-${KVER}")
-            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
             opt=(wimlib-utils)
+            [ "$DO_MODULE" -eq 1 ] && opt+=(kernel-devel)
             [ "$DO_GUI" -eq 1 ] && opt+=(freetype libxkbcommon dejavu-sans-fonts dejavu-sans-mono-fonts polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw64-gcc)
             ;;
         pacman)
             req=(base-devel git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("$(arch_headers_pkg)")
-            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
             have cargo || req+=(rust)
             opt=(wimlib)
             [ "$DO_GUI" -eq 1 ] && opt+=(freetype2 libxkbcommon inter-font noto-fonts ttf-dejavu polkit)
@@ -233,12 +234,14 @@ install_deps() {
         zypper)
             req=(gcc make git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-${KVER##*-}-devel")
-            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
             opt=(wimtools)
             [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 dejavu-fonts noto-sans-fonts polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(cross-x86_64-w64-mingw32-gcc)
             ;;
     esac
+
+    # DKMS is optional: without it the module is installed for this kernel only.
+    [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && opt+=(dkms)
 
     if ! pm_install "${req[@]}"; then
         if [ "$PM" = pacman ]; then
@@ -250,7 +253,8 @@ install_deps() {
 }
 
 rust_minor() {
-    rustc --version 2>/dev/null | sed -n 's/^rustc 1\.\([0-9]*\).*/\1/p'
+    # `|| true`: with no rustc yet, pipefail would otherwise abort the installer.
+    { rustc --version 2>/dev/null || true; } | sed -n 's/^rustc 1\.\([0-9]*\).*/\1/p'
 }
 
 ensure_rust() {
@@ -330,6 +334,8 @@ build_all() {
 
     if [ "$DO_MODULE" -eq 1 ]; then
         local kdir="/lib/modules/${KVER}/build"
+        # Fedora/RHEL keep headers in /usr/src/kernels when the kernel itself is not installed.
+        [ -d "$kdir" ] || [ ! -d "/usr/src/kernels/${KVER}" ] || kdir="/usr/src/kernels/${KVER}"
         [ -d "$kdir" ] || die "kernel headers for ${KVER} not found at $kdir"
         info "kernel module for ${KVER}"
         nice make -C "$SRC" module KDIR="$kdir" >/dev/null
@@ -372,9 +378,12 @@ install_tools() {
 
     # The Control Center looks for kernel/glassbone.ko and samples/ in /opt/glassbone.
     if [ "$SRC" != "$GB_DEFAULT_SRC" ] && [ ! -e "$GB_DEFAULT_SRC" ]; then
-        as_root ln -s "$SRC" "$GB_DEFAULT_SRC"
-        OPT_LINK=1
-        info "$GB_DEFAULT_SRC -> $SRC"
+        if as_root ln -s "$SRC" "$GB_DEFAULT_SRC" 2>/dev/null; then
+            OPT_LINK=1
+            info "$GB_DEFAULT_SRC -> $SRC"
+        else
+            warn "could not link $GB_DEFAULT_SRC; start glassbone-ui with GLASSBONE_ROOT=$SRC"
+        fi
     fi
 }
 
@@ -388,10 +397,60 @@ dkms_remove_old() {
 
 module_loaded() { grep -q '^glassbone ' /proc/modules; }
 
+# Immutable systems (SteamOS, Fedora Atomic, ...) mount /lib/modules read-only:
+# keep the module under the prefix and insmod it at boot from a systemd unit.
+install_module_immutable() {
+    local ko="$PREFIX/lib/glassbone/${KVER}/glassbone.ko"
+    info "/lib/modules is read-only: installing to $ko"
+    as_root install -Dm644 "$SRC/kernel/glassbone.ko" "$ko"
+    MODULE_MODE="insmod"
+    if [ "$DO_AUTOLOAD" -eq 1 ] && have systemctl; then
+        local insmod
+        insmod="$(command -v insmod || echo /usr/bin/insmod)"
+        {
+            echo "[Unit]"
+            echo "Description=Load the Glassbone kernel module (glassbone.ko)"
+            echo "ConditionPathExists=$PREFIX/lib/glassbone/%v/glassbone.ko"
+            echo "After=local-fs.target"
+            echo
+            echo "[Service]"
+            echo "Type=oneshot"
+            echo "RemainAfterExit=yes"
+            echo "ExecStart=$insmod $PREFIX/lib/glassbone/%v/glassbone.ko"
+            echo
+            echo "[Install]"
+            echo "WantedBy=multi-user.target"
+        } | as_root tee "$GB_MODULE_UNIT" >/dev/null
+        as_root systemctl daemon-reload
+        as_root systemctl enable "$(basename "$GB_MODULE_UNIT")" >/dev/null 2>&1
+        info "loads at boot ($(basename "$GB_MODULE_UNIT"); re-run the installer after kernel updates)"
+    fi
+}
+
+load_module_now() {
+    [ "$KVER" = "$(uname -r)" ] || return 0
+    if module_loaded; then
+        as_root rmmod glassbone 2>/dev/null || warn "an older glassbone.ko is in use; reboot to load the new one"
+    fi
+    local ok=1
+    if [ "$MODULE_MODE" = "insmod" ]; then
+        as_root insmod "$PREFIX/lib/glassbone/${KVER}/glassbone.ko" 2>/dev/null || ok=0
+    else
+        as_root modprobe glassbone 2>/dev/null || ok=0
+    fi
+    if [ "$ok" -eq 1 ]; then
+        info "glassbone.ko loaded (/dev/glassbone)"
+    elif ! module_loaded; then
+        warn "could not load glassbone.ko; check 'sudo dmesg | tail' (Secure Boot blocks unsigned modules)"
+    fi
+}
+
 install_module() {
     [ "$DO_MODULE" -eq 1 ] || return 0
     step "Installing glassbone.ko"
-    if [ "$USE_DKMS" -eq 1 ] && have dkms; then
+    if ! as_root test -w "/lib/modules/${KVER}"; then
+        install_module_immutable
+    elif [ "$USE_DKMS" -eq 1 ] && have dkms; then
         local dsrc="/usr/src/glassbone-${VERSION}"
         dkms_remove_old
         as_root rm -rf "$dsrc"
@@ -411,21 +470,11 @@ install_module() {
         MODULE_MODE="extra"
     fi
 
-    if [ "$DO_AUTOLOAD" -eq 1 ]; then
+    if [ "$DO_AUTOLOAD" -eq 1 ] && [ "$MODULE_MODE" != "insmod" ]; then
         echo glassbone | as_root tee "$GB_MODLOAD_FILE" >/dev/null
         info "loads at boot ($GB_MODLOAD_FILE)"
     fi
-
-    if [ "$KVER" = "$(uname -r)" ]; then
-        if module_loaded; then
-            as_root rmmod glassbone 2>/dev/null || warn "an older glassbone.ko is in use; reboot to load the new one"
-        fi
-        if as_root modprobe glassbone 2>/dev/null; then
-            info "glassbone.ko loaded (/dev/glassbone)"
-        elif ! module_loaded; then
-            warn "modprobe glassbone failed; check 'sudo dmesg | tail' (Secure Boot blocks unsigned modules)"
-        fi
-    fi
+    load_module_now
 }
 
 install_binfmt() {

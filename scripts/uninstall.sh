@@ -18,6 +18,7 @@ readonly GB_SYSTEM_FILES=(
     /etc/profile.d/glassbone.sh
     /etc/environment.d/90-glassbone.conf
     /etc/systemd/system/gbscmd.service
+    /etc/systemd/system/glassbone-module.service
 )
 
 info() { printf '    %s\n' "$*"; }
@@ -59,10 +60,13 @@ main() {
 
     echo "==> Removing Glassbone${version:+ $version}"
 
-    if have systemctl && [ -f /etc/systemd/system/gbscmd.service ]; then
-        as_root systemctl disable --now gbscmd.service >/dev/null 2>&1 || true
-        info "stopped gbscmd.service"
-    fi
+    local unit
+    for unit in gbscmd.service glassbone-module.service; do
+        if have systemctl && [ -f "/etc/systemd/system/$unit" ]; then
+            as_root systemctl disable --now "$unit" >/dev/null 2>&1 || true
+            info "disabled $unit"
+        fi
+    done
 
     if [ -e "$BINFMT_MNT/$GB_BINFMT_NAME" ]; then
         echo -1 | as_root tee "$BINFMT_MNT/$GB_BINFMT_NAME" >/dev/null || true
@@ -92,6 +96,11 @@ main() {
         as_root depmod -a "$(basename "$(dirname "$(dirname "$ko")")")"
         info "removed $ko"
     done
+
+    if [ -d "$prefix/lib/glassbone" ]; then
+        as_root rm -rf "$prefix/lib/glassbone"
+        info "removed $prefix/lib/glassbone"
+    fi
 
     local f
     for f in gbctl gbexec gbscmd glassbone-ui; do
