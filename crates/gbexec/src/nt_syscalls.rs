@@ -489,6 +489,89 @@ pub fn find_image_for_addr(addr: u64) -> Option<(String, u64, u64)> {
     None
 }
 
+/// Look up an exported function address from an already-mapped Windows PE image
+/// (e.g. `crypt32.dll` -> `CertCreateCertificateContext`), matching the requested bitness.
+pub fn find_loaded_image_export(
+    dll_basename_lower: &str,
+    sym: &str,
+    want_pe32: bool,
+) -> Option<usize> {
+    let candidates: Vec<(u64, u64)> = {
+        let g = NT_STATE.lock().ok()?;
+        let st = g.as_ref()?;
+        st.image_ranges
+            .iter()
+            .filter(|(_, _, path)| {
+                path.rsplit(['\\', '/'])
+                    .next()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(dll_basename_lower))
+            })
+            .map(|(start, sz, _)| (*start, *sz))
+            .collect()
+    };
+    let expected_magic: u16 = if want_pe32 { 0x010B } else { 0x020B };
+    for (base_u64, size_u64) in candidates {
+        let base = base_u64 as usize;
+        let size = size_u64 as usize;
+        if base == 0 || size < 0x100 {
+            continue;
+        }
+        let img = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+        if img.get(0..2) != Some(b"MZ") {
+            continue;
+        }
+        let e_lfanew = u32::from_le_bytes(img.get(0x3C..0x40)?.try_into().ok()?) as usize;
+        if img.get(e_lfanew..e_lfanew + 4) != Some(b"PE\0\0") {
+            continue;
+        }
+        let opt_off = e_lfanew + 24;
+        let magic = u16::from_le_bytes(img.get(opt_off..opt_off + 2)?.try_into().ok()?);
+        if magic != expected_magic {
+            continue;
+        }
+        let dd_off = if want_pe32 {
+            opt_off + 96
+        } else {
+            opt_off + 112
+        };
+        let exp_rva = u32::from_le_bytes(img.get(dd_off..dd_off + 4)?.try_into().ok()?) as usize;
+        let exp_sz = u32::from_le_bytes(img.get(dd_off + 4..dd_off + 8)?.try_into().ok()?) as usize;
+        if exp_rva == 0 || exp_rva + 40 > size {
+            continue;
+        }
+        let num_names =
+            u32::from_le_bytes(img.get(exp_rva + 24..exp_rva + 28)?.try_into().ok()?) as usize;
+        let funcs_rva =
+            u32::from_le_bytes(img.get(exp_rva + 28..exp_rva + 32)?.try_into().ok()?) as usize;
+        let names_rva =
+            u32::from_le_bytes(img.get(exp_rva + 32..exp_rva + 36)?.try_into().ok()?) as usize;
+        let ords_rva =
+            u32::from_le_bytes(img.get(exp_rva + 36..exp_rva + 40)?.try_into().ok()?) as usize;
+        let sym_bytes = sym.as_bytes();
+        for i in 0..num_names {
+            let nrva_off = names_rva.checked_add(i * 4)?;
+            let nrva =
+                u32::from_le_bytes(img.get(nrva_off..nrva_off + 4)?.try_into().ok()?) as usize;
+            let tail = img.get(nrva..)?;
+            let max = tail.len().min(256);
+            let nul = tail[..max].iter().position(|&c| c == 0)?;
+            if &tail[..nul] == sym_bytes {
+                let ord_off = ords_rva.checked_add(i * 2)?;
+                let ord_idx =
+                    u16::from_le_bytes(img.get(ord_off..ord_off + 2)?.try_into().ok()?) as usize;
+                let fn_off = funcs_rva.checked_add(ord_idx * 4)?;
+                let fn_rva =
+                    u32::from_le_bytes(img.get(fn_off..fn_off + 4)?.try_into().ok()?) as usize;
+                if fn_rva == 0 || (fn_rva >= exp_rva && fn_rva < exp_rva + exp_sz) {
+                    return None;
+                }
+                return Some(base + fn_rva);
+            }
+        }
+    }
+    None
+}
+
 #[repr(C)]
 struct UnicodeString {
     length: u16,
@@ -1070,6 +1153,7 @@ enum NtObject {
         listener: Arc<UnixListener>,
         stream: Arc<Mutex<Option<File>>>,
         path: PathBuf,
+        overlapped: bool,
     },
     Process {
         child: Arc<Mutex<Option<std::process::Child>>>,
@@ -1183,10 +1267,12 @@ impl NtObject {
                 listener,
                 stream,
                 path,
+                overlapped,
             } => Self::NamedPipeServer {
                 listener: Arc::clone(listener),
                 stream: Arc::clone(stream),
                 path: path.clone(),
+                overlapped: *overlapped,
             },
             Self::Process { child, pid } => Self::Process {
                 child: Arc::clone(child),
@@ -1313,6 +1399,7 @@ struct NtState {
     scm_alpc_bindings: HashMap<u32, [u8; 16]>,
     scm_alpc_next_ctx: u32,
     thread_exec_state: HashMap<u32, u32>,
+    pipe_listeners: HashMap<PathBuf, std::sync::Weak<UnixListener>>,
 }
 
 impl NtState {
@@ -1480,6 +1567,7 @@ impl NtState {
             scm_alpc_bindings: HashMap::new(),
             scm_alpc_next_ctx: 0,
             thread_exec_state: HashMap::new(),
+            pipe_listeners: HashMap::new(),
         }
     }
 }
@@ -2116,6 +2204,7 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                 listener,
                 stream,
                 path,
+                ..
             }) => Some((
                 true,
                 Some((Arc::clone(listener), Arc::clone(stream))),
@@ -2383,15 +2472,33 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
             PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
         }
     };
-    let _ = std::fs::remove_file(&sock_path);
-    let Ok(listener) = UnixListener::bind(&sock_path) else {
-        write_iosb(iosb, STATUS_ACCESS_DENIED, 0);
-        return STATUS_ACCESS_DENIED;
+    // Multi-instance Windows NPFS semantics: multiple CreateNamedPipe calls for the
+    // same pipe name share a single underlying listening endpoint so a second instance
+    // never unlinks/steals the socket from an instance already waiting in ConnectNamedPipe.
+    let existing_listener =
+        with_nt(|st| st.pipe_listeners.get(&sock_path).and_then(|w| w.upgrade()));
+    let listener = if let Some(l) = existing_listener {
+        l
+    } else {
+        let _ = std::fs::remove_file(&sock_path);
+        let Ok(l) = UnixListener::bind(&sock_path) else {
+            write_iosb(iosb, STATUS_ACCESS_DENIED, 0);
+            return STATUS_ACCESS_DENIED;
+        };
+        let arc_l = Arc::new(l);
+        with_nt(|st| {
+            st.pipe_listeners
+                .insert(sock_path.clone(), Arc::downgrade(&arc_l));
+        });
+        arc_l
     };
+    let create_options = args[6] as u32;
+    let overlapped = (create_options & 0x30) == 0;
     let h = alloc_handle(NtObject::NamedPipeServer {
-        listener: Arc::new(listener),
+        listener,
         stream: Arc::new(Mutex::new(None)),
         path: sock_path,
+        overlapped,
     });
     if !out_handle.is_null() {
         unsafe { *out_handle = h };
@@ -4682,6 +4789,21 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             unsafe {
                 *out = 0;
                 *out.add(1) = 1;
+            }
+            STATUS_SUCCESS
+        }
+        0x67 => {
+            // SystemCodeIntegrityInformation (8 bytes):
+            // +0x00 Length = 8, +0x04 CodeIntegrityOptions = CODEINTEGRITY_OPTION_ENABLED (0x01)
+            if !ret_len.is_null() {
+                unsafe { *ret_len = 8 };
+            }
+            if out.is_null() || len < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(8u32.to_le_bytes().as_ptr(), out, 4);
+                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(4), 4);
             }
             STATUS_SUCCESS
         }
@@ -7855,36 +7977,88 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             let pipe_opt = with_nt(|st| match st.handles.get(&h) {
                 Some(NtObject::NamedPipeServer {
-                    listener, stream, ..
-                }) => Some((Arc::clone(listener), Arc::clone(stream))),
+                    listener,
+                    stream,
+                    overlapped,
+                    ..
+                }) => Some((Arc::clone(listener), Arc::clone(stream), *overlapped)),
                 _ => None,
             });
-            if let Some((listener, stream_slot)) = pipe_opt {
-                if ioctl_code == 0x0011_0008 {
-                    // FSCTL_PIPE_LISTEN (ConnectNamedPipe): if a client already connected via
-                    // CreateFile before ConnectNamedPipe, real Windows returns STATUS_PIPE_CONNECTED!
-                    let _ = listener.set_nonblocking(true);
-                    match listener.accept() {
-                        Ok((s, _)) => {
-                            let _ = listener.set_nonblocking(false);
-                            if let Ok(mut g) = stream_slot.lock() {
-                                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
-                            }
-                            const STATUS_PIPE_CONNECTED: i32 = 0xC000_00B2u32 as i32;
-                            write_iosb(iosb, STATUS_PIPE_CONNECTED, 0);
-                            return STATUS_PIPE_CONNECTED;
-                        }
-                        Err(_) => {
-                            let _ = listener.set_nonblocking(false);
-                            if let Ok((s, _)) = listener.accept()
-                                && let Ok(mut g) = stream_slot.lock()
-                            {
-                                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
-                            }
-                        }
+            if let Some((listener, stream_slot, overlapped)) = pipe_opt {
+                if ioctl_code == 0x0011_0004 {
+                    // FSCTL_PIPE_DISCONNECT (DisconnectNamedPipe)
+                    if let Ok(mut g) = stream_slot.lock() {
+                        *g = None;
                     }
+                    write_iosb(iosb, STATUS_SUCCESS, 0);
+                    let ev_h = args[1];
+                    if ev_h != 0 {
+                        signal_nt_event_handle(ev_h);
+                    }
+                    return STATUS_SUCCESS;
+                }
+                if ioctl_code == 0x0011_0008 {
+                    // FSCTL_PIPE_LISTEN (ConnectNamedPipe): check non-destructively with poll(0)
+                    // whether a client is already queued (so shared multi-instance listeners never
+                    // race on O_NONBLOCK).
+                    #[repr(C)]
+                    struct PipePollFd {
+                        fd: i32,
+                        events: i16,
+                        revents: i16,
+                    }
+                    unsafe extern "C" {
+                        #[link_name = "poll"]
+                        fn posix_pipe_poll(fds: *mut PipePollFd, nfds: u64, timeout: i32) -> i32;
+                    }
+                    let mut pfd = PipePollFd {
+                        fd: listener.as_raw_fd(),
+                        events: 1, // POLLIN
+                        revents: 0,
+                    };
+                    let already_ready =
+                        unsafe { posix_pipe_poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & 1) != 0;
+                    if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                        eprintln!(
+                            "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}, already_ready={already_ready}, ev={:#x})",
+                            args[1]
+                        );
+                    }
+                    if let Ok((s, _)) = listener.accept()
+                        && let Ok(mut g) = stream_slot.lock()
+                    {
+                        *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                    }
+                    let ev_h = args[1];
+                    if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                        eprintln!(
+                            "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}) ACCEPTED! already_ready={already_ready}"
+                        );
+                    }
+                    if already_ready || overlapped || args[1] != 0 || args[3] != 0 {
+                        const STATUS_PIPE_CONNECTED: i32 = 0xC000_00B2u32 as i32;
+                        write_iosb(iosb, STATUS_PIPE_CONNECTED, 0);
+                        if ev_h != 0 {
+                            signal_nt_event_handle(ev_h);
+                        }
+                        return STATUS_PIPE_CONNECTED;
+                    }
+                    write_iosb(iosb, STATUS_SUCCESS, 0);
+                    if ev_h != 0 {
+                        signal_nt_event_handle(ev_h);
+                    }
+                    return STATUS_SUCCESS;
+                }
+                if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                    eprintln!(
+                        "[gbexec-pipe] FSCTL_PIPE other ioctl={ioctl_code:#x} h={h:#x} in={in_len} out={out_len}"
+                    );
                 }
                 write_iosb(iosb, STATUS_SUCCESS, 0);
+                let ev_h = args[1];
+                if ev_h != 0 {
+                    signal_nt_event_handle(ev_h);
+                }
                 return STATUS_SUCCESS;
             }
             let drv_dev_opt = with_nt(|st| match st.handles.get(&h) {
@@ -11497,13 +11671,13 @@ fn load_driver_by_service_path(service_reg_path: &str) -> i32 {
         req.nt_status
     } else {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-drv] GLASSBONE_IOC_LOAD_DRIVER('{svc_name}') failed errno={errno} nt_status={:#x}",
-                req.nt_status as u32
-            );
-        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-drv] GLASSBONE_IOC_LOAD_DRIVER('{svc_name}', {}B from '{}') failed errno={errno} nt_status={:#x}",
+            raw.len(),
+            linux_path.display(),
+            req.nt_status as u32
+        );
         match errno {
             17 /* EEXIST */ => STATUS_IMAGE_ALREADY_LOADED,
             1 /* EPERM */ => STATUS_PRIVILEGE_NOT_HELD,

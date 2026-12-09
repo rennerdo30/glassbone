@@ -23,6 +23,7 @@ mod nt_syscalls;
 mod opengl32;
 mod regf;
 mod runtime;
+mod sspicli;
 mod stubs;
 mod user32;
 mod vulkan;

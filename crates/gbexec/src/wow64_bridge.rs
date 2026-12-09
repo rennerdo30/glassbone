@@ -447,6 +447,7 @@ enum SpecialOp {
     WsaGetAddrInfoA,
     WsaGetAddrInfoW,
     WsaFreeAddrInfo,
+    WsaWaitForMultipleEvents,
     UmdOpenAdapter,
     UmdAdapterCb(u8),
     UmdDeviceCb(u8),
@@ -462,6 +463,9 @@ enum BridgeAction {
         name: String,
     },
     Dpapi {
+        name: String,
+    },
+    SspiCli {
         name: String,
     },
     Win64Forward {
@@ -1071,6 +1075,22 @@ pub fn register_pe32_export(
         );
     }
 
+    // 1e. Clean-room SSPI / Schannel LSASS RPC boundary (SysWOW64\sspicli.dll)
+    if lower == "sspicli.dll"
+        && let ImportSymbol::Name(name) = sym
+    {
+        let ab = crate::sspicli::sspicli_stdcall_arg_bytes(name).unwrap_or(fallback_arg_bytes);
+        return (
+            register_action(
+                label,
+                BridgeAction::SspiCli {
+                    name: name.to_string(),
+                },
+            ),
+            ab,
+        );
+    }
+
     // 2. Special 32-bit struct-adapting or pointer-returning APIs
     let name_opt = match sym {
         ImportSymbol::Name(s) => Some(s),
@@ -1126,6 +1146,9 @@ pub fn register_pe32_export(
             ("ws2_32.dll", "GetAddrInfoW") => Some((SpecialOp::WsaGetAddrInfoW, 16)),
             ("ws2_32.dll", "freeaddrinfo" | "FreeAddrInfoW") => {
                 Some((SpecialOp::WsaFreeAddrInfo, 4))
+            }
+            ("ws2_32.dll", "WSAWaitForMultipleEvents") => {
+                Some((SpecialOp::WsaWaitForMultipleEvents, 20))
             }
             _ => None,
         };
@@ -2161,6 +2184,21 @@ unsafe fn dispatch_special(op: SpecialOp, args: *const u32) -> u64 {
             }
             0
         }
+        SpecialOp::WsaWaitForMultipleEvents => {
+            let count = u(0);
+            let events32 = a(1) as *const u32;
+            let wait_all = u(2) != 0;
+            let timeout = u(3);
+            if events32.is_null() || count == 0 {
+                return 0xFFFF_FFFF;
+            }
+            let n = (count as usize).min(64);
+            let mut h64 = [0u64; 64];
+            for (i, slot) in h64.iter_mut().enumerate().take(n) {
+                *slot = unsafe { *events32.add(i) } as u64;
+            }
+            crate::nt_syscalls::wait_multiple_events(&h64[..n], wait_all, timeout) as u64
+        }
         SpecialOp::UmdOpenAdapter => unsafe {
             d3dkmt::umd_open_adapter_32(args, |name, kind, ab| {
                 let id = register_action(
@@ -2202,6 +2240,17 @@ unsafe extern "C" fn gb_wow64_bridge_dispatch(bridge_id: u32, args32: *const u32
         },
         BridgeAction::D3dKmt { name } => unsafe { d3dkmt::dispatch_d3dkmt_32(&name, args32) },
         BridgeAction::Dpapi { name } => unsafe { crate::dpapi::dispatch_dpapi_32(&name, args32) },
+        BridgeAction::SspiCli { name } => unsafe {
+            crate::sspicli::dispatch_sspicli_32(&name, args32, |fn_name, ab| {
+                let id = register_action(
+                    format!("sspicli.dll!{fn_name}"),
+                    BridgeAction::SspiCli {
+                        name: fn_name.to_string(),
+                    },
+                );
+                alloc_dynamic_stub(id, ab)
+            })
+        },
         BridgeAction::Win64Forward {
             target,
             nargs,
