@@ -245,6 +245,7 @@ static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name);
 
 int gb_utf16_to_ascii(const UNICODE_STRING *ustr, char *dst, size_t dst_size)
 {
+	UNICODE_STRING hdr;
 	size_t chars;
 	size_t i;
 
@@ -252,16 +253,22 @@ int gb_utf16_to_ascii(const UNICODE_STRING *ustr, char *dst, size_t dst_size)
 		return -EINVAL;
 	dst[0] = '\0';
 
-	if (!ustr || !ustr->Buffer || ustr->Length == 0)
+	if (!ustr || copy_from_kernel_nofault(&hdr, ustr, sizeof(hdr)) != 0)
+		return 0;
+	if (!hdr.Buffer || hdr.Length == 0)
 		return 0;
 
-	chars = ustr->Length / sizeof(WCHAR);
+	chars = hdr.Length / sizeof(WCHAR);
 	if (chars >= dst_size)
 		chars = dst_size - 1;
 
 	for (i = 0; i < chars; i++) {
-		WCHAR ch = ustr->Buffer[i];
+		WCHAR ch = 0;
 
+		if (copy_from_kernel_nofault(&ch, &hdr.Buffer[i], sizeof(ch)) != 0) {
+			dst[0] = '\0';
+			return 0;
+		}
 		dst[i] = (ch < 0x80 && ch >= 0x20) ? (char)ch : '?';
 	}
 	dst[chars] = '\0';
@@ -1534,7 +1541,7 @@ static PVOID NTAPI nt_MmGetSystemRoutineAddress(PUNICODE_STRING routine_name)
 	char sym[128];
 	void *fn;
 
-	if (!routine_name || !routine_name->Buffer || routine_name->Length == 0)
+	if (!routine_name)
 		return NULL;
 	if (gb_utf16_to_ascii(routine_name, sym, sizeof(sym)) <= 0)
 		return NULL;
