@@ -98,28 +98,48 @@ pub struct Fonts {
 }
 
 const INTER_TTC: &str = "/usr/share/fonts/inter/Inter.ttc";
+// Font locations per distro family: Arch (`noto/`, `TTF/`), Debian/Ubuntu
+// (`truetype/<family>/`), Fedora (`dejavu-sans-fonts/`), openSUSE (`truetype/`).
 const SANS_REGULAR: &[&str] = &[
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/DejaVuSans.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
 ];
-const SANS_MEDIUM: &[&str] = &["/usr/share/fonts/noto/NotoSans-Medium.ttf"];
-const SANS_SEMIBOLD: &[&str] = &["/usr/share/fonts/noto/NotoSans-SemiBold.ttf"];
+const SANS_MEDIUM: &[&str] = &[
+    "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
+];
+const SANS_SEMIBOLD: &[&str] = &[
+    "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+];
 const SANS_BOLD: &[&str] = &[
     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/DejaVuSans-Bold.ttf",
 ];
 const MONO: &[&str] = &[
     "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
     "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/DejaVuSansMono.ttf",
 ];
 const SYMBOL_FALLBACK: &[&str] = &[
     "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
 ];
 
 unsafe fn read_cstr(p: *const u8) -> String {

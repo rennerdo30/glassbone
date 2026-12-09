@@ -1,0 +1,534 @@
+#!/usr/bin/env bash
+# Glassbone installer for Linux x86_64.
+#
+#   curl -fsSL https://raw.githubusercontent.com/rennerdo30/glassbone/main/install.sh | bash
+#   ./install.sh [options]                  # from a git checkout
+#
+# Installs build dependencies, builds glassbone.ko and the Rust tools, installs
+# the kernel module (DKMS when available), gbctl/gbexec/gbscmd, the Glassbone
+# Control Center (glassbone-ui) and a persistent binfmt_misc handler so Windows
+# .exe files run directly. Run as a normal user; sudo is used where needed.
+#
+# Everything is wrapped in main() so `curl | bash` works even though package
+# managers would otherwise read the rest of the script from stdin.
+set -euo pipefail
+
+readonly GB_REPO_URL="${GLASSBONE_REPO:-https://github.com/rennerdo30/glassbone.git}"
+readonly GB_DEFAULT_REF="main"
+readonly GB_DEFAULT_PREFIX="/usr/local"
+readonly GB_DEFAULT_SRC="/opt/glassbone"
+readonly GB_CONF_DIR="/etc/glassbone"
+readonly GB_CONF_FILE="${GB_CONF_DIR}/install.conf"
+readonly GB_BINFMT_NAME="glassbone_pe"
+readonly GB_BINFMT_FILE="/etc/binfmt.d/glassbone.conf"
+readonly GB_MODLOAD_FILE="/etc/modules-load.d/glassbone.conf"
+readonly GB_PROFILE_FILE="/etc/profile.d/glassbone.sh"
+readonly GB_ENVD_FILE="/etc/environment.d/90-glassbone.conf"
+readonly GB_SCMD_UNIT="/etc/systemd/system/gbscmd.service"
+readonly BINFMT_MNT="/proc/sys/fs/binfmt_misc"
+# Rust edition 2024 needs rustc 1.85; PR_SET_SYSCALL_USER_DISPATCH needs Linux 5.11.
+readonly MIN_RUST_MINOR=85
+readonly MIN_KERNEL_MAJOR=5
+readonly MIN_KERNEL_MINOR=11
+readonly RUSTUP_URL="https://sh.rustup.rs"
+readonly TOOLS=(gbctl gbexec gbscmd)
+
+# ---------------------------------------------------------------- output ---
+if [ -t 1 ]; then
+    C_BOLD=$'\033[1m'; C_BLUE=$'\033[34m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_OFF=$'\033[0m'
+else
+    C_BOLD=""; C_BLUE=""; C_YELLOW=""; C_RED=""; C_GREEN=""; C_OFF=""
+fi
+step() { printf '\n%s==>%s %s%s%s\n' "$C_BLUE" "$C_OFF" "$C_BOLD" "$*" "$C_OFF"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '%swarning:%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$C_RED" "$C_OFF" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+    cat <<EOF
+Glassbone installer
+
+usage: install.sh [options]
+
+  --prefix DIR      install prefix for binaries and launcher (default: ${GB_DEFAULT_PREFIX})
+  --src DIR         where to clone the source when not run from a checkout
+                    (default: ${GB_DEFAULT_SRC})
+  --ref REF         git branch or tag to install (default: ${GB_DEFAULT_REF})
+  --kernel KVER     build the module for this kernel (default: running kernel)
+  --iso FILE        import System32 DLLs from your own Windows ISO or install.wim
+  --full-sysroot    with --iso: import every System32 DLL, not just the core set
+  --with-scmd       also enable the gbscmd service (lets every local user load
+                    Ring-0 drivers through a 0666 socket; only on trusted machines)
+  --no-deps         do not install distro packages (you provide the toolchain)
+  --no-dkms         install the module for this kernel only, without DKMS
+  --no-module       skip the kernel module
+  --no-autoload     do not load glassbone.ko at boot
+  --no-binfmt       do not register .exe files with binfmt_misc
+  --no-gui          skip the Glassbone Control Center
+  --no-samples      skip the sample .exe/.sys binaries (need MinGW-w64)
+  -h, --help        show this help
+
+Options can also be passed through curl:  curl ... | bash -s -- --iso ~/Win11.iso
+EOF
+}
+
+# ------------------------------------------------------------------ state ---
+PREFIX="$GB_DEFAULT_PREFIX"
+SRC=""
+REF="$GB_DEFAULT_REF"
+KVER="$(uname -r)"
+ISO=""
+FULL_SYSROOT=0
+WITH_SCMD=0
+DO_DEPS=1
+USE_DKMS=1
+DO_MODULE=1
+DO_AUTOLOAD=1
+DO_BINFMT=1
+DO_GUI=1
+DO_SAMPLES=1
+SRC_CLONED=0
+OPT_LINK=0
+MODULE_MODE="none"
+VERSION=""
+BIN_DIR=""
+PM=""
+SUDO=()
+
+as_root() {
+    if [ ${#SUDO[@]} -eq 0 ]; then "$@"; else "${SUDO[@]}" "$@"; fi
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --prefix) PREFIX="${2:?--prefix needs a directory}"; shift ;;
+            --src) SRC="${2:?--src needs a directory}"; shift ;;
+            --ref) REF="${2:?--ref needs a branch or tag}"; shift ;;
+            --kernel) KVER="${2:?--kernel needs a kernel release}"; shift ;;
+            --iso) ISO="${2:?--iso needs a file}"; shift ;;
+            --full-sysroot) FULL_SYSROOT=1 ;;
+            --with-scmd) WITH_SCMD=1 ;;
+            --no-deps) DO_DEPS=0 ;;
+            --no-dkms) USE_DKMS=0 ;;
+            --no-module) DO_MODULE=0 ;;
+            --no-autoload) DO_AUTOLOAD=0 ;;
+            --no-binfmt) DO_BINFMT=0 ;;
+            --no-gui) DO_GUI=0 ;;
+            --no-samples) DO_SAMPLES=0 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    PREFIX="${PREFIX%/}"
+    if [ -n "$ISO" ]; then
+        [ -f "$ISO" ] || die "ISO/WIM not found: $ISO"
+        ISO="$(cd "$(dirname "$ISO")" && pwd)/$(basename "$ISO")"
+    fi
+}
+
+# ----------------------------------------------------------------- checks ---
+preflight() {
+    step "Checking system"
+    [ "$(uname -s)" = "Linux" ] || die "Glassbone runs on Linux only"
+    [ "$(uname -m)" = "x86_64" ] || die "Glassbone needs an x86_64 CPU (found $(uname -m))"
+
+    local major minor
+    major="$(uname -r | cut -d. -f1)"
+    minor="$(uname -r | cut -d. -f2)"
+    if [ "$major" -lt "$MIN_KERNEL_MAJOR" ] || { [ "$major" -eq "$MIN_KERNEL_MAJOR" ] && [ "$minor" -lt "$MIN_KERNEL_MINOR" ]; }; then
+        die "Linux ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}+ is required (running $(uname -r))"
+    fi
+    info "kernel $(uname -r), building module for ${KVER}"
+
+    if [ "$(id -u)" -ne 0 ]; then
+        have sudo || die "run as root or install sudo"
+        SUDO=(sudo)
+        info "using sudo for system changes"
+        sudo -v || die "sudo authentication failed"
+    fi
+
+    if have apt-get; then PM=apt
+    elif have dnf; then PM=dnf
+    elif have pacman; then PM=pacman
+    elif have zypper; then PM=zypper
+    else PM=""
+    fi
+    info "package manager: ${PM:-unknown}"
+
+    if [ "$DO_MODULE" -eq 1 ] && secure_boot_enforced; then
+        warn "Secure Boot / kernel lockdown is active: unsigned modules will not load."
+        warn "Enroll a MOK key for DKMS signing or disable Secure Boot to use glassbone.ko."
+    fi
+}
+
+secure_boot_enforced() {
+    if have mokutil && mokutil --sb-state 2>/dev/null | grep -i "SecureBoot enabled" >/dev/null; then
+        return 0
+    fi
+    [ -r /sys/kernel/security/lockdown ] && grep -q '\[integrity\]\|\[confidentiality\]' /sys/kernel/security/lockdown
+}
+
+# ------------------------------------------------------------ packages ---
+pm_install() {
+    case "$PM" in
+        apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" </dev/null ;;
+        dnf) as_root dnf install -y "$@" </dev/null ;;
+        pacman) as_root pacman -S --needed --noconfirm "$@" </dev/null ;;
+        zypper) as_root zypper --non-interactive install --no-recommends "$@" </dev/null ;;
+    esac
+}
+
+# Optional packages: try them together, then one by one so a single missing
+# name (they differ between releases) does not block the rest.
+pm_install_optional() {
+    pm_install "$@" >/dev/null 2>&1 && return 0
+    local p
+    for p in "$@"; do
+        pm_install "$p" >/dev/null 2>&1 || info "optional package not available: $p"
+    done
+}
+
+arch_headers_pkg() {
+    local owner
+    owner="$(pacman -Qqo "/usr/lib/modules/${KVER}/vmlinuz" 2>/dev/null || true)"
+    echo "${owner:-linux}-headers"
+}
+
+install_deps() {
+    [ "$DO_DEPS" -eq 1 ] || { step "Skipping distro packages (--no-deps)"; return; }
+    [ -n "$PM" ] || { warn "unknown package manager: install gcc, make, git, kernel headers and Rust yourself"; return; }
+    step "Installing build dependencies (${PM})"
+
+    local req=() opt=()
+    case "$PM" in
+        apt)
+            as_root apt-get update -q </dev/null
+            req=(build-essential git curl ca-certificates kmod)
+            [ "$DO_MODULE" -eq 1 ] && req+=("linux-headers-${KVER}")
+            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
+            opt=(wimtools)
+            [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 fonts-noto-core fonts-dejavu-core pkexec policykit-1)
+            [ "$DO_SAMPLES" -eq 1 ] && opt+=(gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64)
+            ;;
+        dnf)
+            req=(gcc make git curl kmod elfutils-libelf-devel)
+            [ "$DO_MODULE" -eq 1 ] && req+=("kernel-devel-${KVER}")
+            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
+            opt=(wimlib-utils)
+            [ "$DO_GUI" -eq 1 ] && opt+=(freetype libxkbcommon dejavu-sans-fonts dejavu-sans-mono-fonts polkit)
+            [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw64-gcc)
+            ;;
+        pacman)
+            req=(base-devel git curl kmod)
+            [ "$DO_MODULE" -eq 1 ] && req+=("$(arch_headers_pkg)")
+            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
+            have cargo || req+=(rust)
+            opt=(wimlib)
+            [ "$DO_GUI" -eq 1 ] && opt+=(freetype2 libxkbcommon inter-font noto-fonts ttf-dejavu polkit)
+            [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw-w64-gcc)
+            ;;
+        zypper)
+            req=(gcc make git curl kmod)
+            [ "$DO_MODULE" -eq 1 ] && req+=("kernel-${KVER##*-}-devel")
+            [ "$DO_MODULE" -eq 1 ] && [ "$USE_DKMS" -eq 1 ] && req+=(dkms)
+            opt=(wimtools)
+            [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 dejavu-fonts noto-sans-fonts polkit)
+            [ "$DO_SAMPLES" -eq 1 ] && opt+=(cross-x86_64-w64-mingw32-gcc)
+            ;;
+    esac
+
+    if ! pm_install "${req[@]}"; then
+        if [ "$PM" = pacman ]; then
+            die "pacman failed; run 'sudo pacman -Syu' first, then re-run the installer"
+        fi
+        die "could not install: ${req[*]} (for a custom kernel use --no-deps and install its headers yourself)"
+    fi
+    pm_install_optional "${opt[@]}"
+}
+
+rust_minor() {
+    rustc --version 2>/dev/null | sed -n 's/^rustc 1\.\([0-9]*\).*/\1/p'
+}
+
+ensure_rust() {
+    step "Checking Rust toolchain"
+    [ -d "$HOME/.cargo/bin" ] && export PATH="$HOME/.cargo/bin:$PATH"
+    local minor
+    minor="$(rust_minor)"
+    if have cargo && [ -n "$minor" ] && [ "$minor" -ge "$MIN_RUST_MINOR" ]; then
+        info "$(rustc --version)"
+        return
+    fi
+    if have rustup; then
+        info "updating the stable toolchain with rustup"
+        rustup toolchain install stable --profile minimal </dev/null
+        rustup default stable </dev/null
+    else
+        info "installing Rust with rustup (~/.cargo; your shell profile is left unchanged)"
+        curl --proto '=https' --tlsv1.2 -sSf "$RUSTUP_URL" | sh -s -- -y --profile minimal --no-modify-path
+        export PATH="$HOME/.cargo/bin:$PATH"
+    fi
+    minor="$(rust_minor)"
+    if [ -z "$minor" ] || [ "$minor" -lt "$MIN_RUST_MINOR" ]; then
+        die "Rust 1.${MIN_RUST_MINOR}+ is required"
+    fi
+    info "$(rustc --version)"
+}
+
+# --------------------------------------------------------------- source ---
+is_checkout() {
+    [ -f "$1/Cargo.toml" ] && [ -f "$1/kernel/Kbuild" ] && [ -f "$1/packaging/dkms.conf" ]
+}
+
+fetch_source() {
+    step "Getting the source"
+    local here=""
+    if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+        here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    fi
+    if [ -z "$SRC" ] && [ -n "$here" ] && is_checkout "$here"; then
+        SRC="$here"
+        info "using this checkout: $SRC"
+    else
+        SRC="${SRC:-$GB_DEFAULT_SRC}"
+        have git || die "git is required to download Glassbone"
+        if [ -d "$SRC/.git" ]; then
+            info "updating $SRC to ${REF}"
+            if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]; then
+                warn "$SRC has local changes; building it as is"
+            else
+                git -C "$SRC" fetch --depth 1 origin "$REF"
+                git -C "$SRC" checkout -q --detach FETCH_HEAD
+            fi
+        elif [ -e "$SRC" ] && [ -n "$(ls -A "$SRC" 2>/dev/null)" ]; then
+            die "$SRC exists and is not a Glassbone checkout; pass --src DIR"
+        else
+            info "cloning ${GB_REPO_URL} (${REF}) into $SRC"
+            as_root install -d -o "$(id -u)" -g "$(id -g)" "$SRC"
+            git clone -q --depth 1 --branch "$REF" "$GB_REPO_URL" "$SRC"
+            SRC_CLONED=1
+        fi
+        is_checkout "$SRC" || die "$SRC does not look like a Glassbone checkout"
+    fi
+    VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$SRC/Cargo.toml" | head -n 1)"
+    [ -n "$VERSION" ] || die "cannot read the version from $SRC/Cargo.toml"
+    info "Glassbone ${VERSION}"
+}
+
+# ---------------------------------------------------------------- build ---
+build_all() {
+    step "Building"
+    local target="${CARGO_TARGET_DIR:-$SRC/target}"
+    local pkgs=(-p gbctl -p gbexec -p gbscmd)
+    [ "$DO_GUI" -eq 1 ] && pkgs+=(-p gbgui)
+    info "Rust tools (cargo build --release)"
+    (cd "$SRC" && nice cargo build --release --locked "${pkgs[@]}")
+    BIN_DIR="$target/release"
+
+    if [ "$DO_MODULE" -eq 1 ]; then
+        local kdir="/lib/modules/${KVER}/build"
+        [ -d "$kdir" ] || die "kernel headers for ${KVER} not found at $kdir"
+        info "kernel module for ${KVER}"
+        nice make -C "$SRC" module KDIR="$kdir" >/dev/null
+    fi
+
+    if [ "$DO_SAMPLES" -eq 1 ]; then
+        if have x86_64-w64-mingw32-gcc; then
+            info "sample Windows binaries (MinGW-w64)"
+            nice make -C "$SRC" sample >/dev/null || warn "sample build failed (optional)"
+        else
+            info "MinGW-w64 not found; skipping sample binaries"
+        fi
+    fi
+}
+
+# -------------------------------------------------------------- install ---
+install_tools() {
+    step "Installing tools into ${PREFIX}"
+    local t
+    for t in "${TOOLS[@]}"; do
+        as_root install -Dm755 "$BIN_DIR/$t" "$PREFIX/bin/$t"
+        info "$PREFIX/bin/$t"
+    done
+    as_root install -Dm755 "$SRC/scripts/uninstall.sh" "$PREFIX/bin/glassbone-uninstall"
+    info "$PREFIX/bin/glassbone-uninstall"
+
+    if [ "$DO_GUI" -eq 1 ]; then
+        local data="$SRC/crates/gbgui/data"
+        as_root install -Dm755 "$BIN_DIR/gbgui" "$PREFIX/bin/glassbone-ui"
+        as_root install -Dm644 "$data/glassbone-ui.desktop" "$PREFIX/share/applications/glassbone-ui.desktop"
+        as_root install -Dm644 "$data/glassbone.svg" "$PREFIX/share/icons/hicolor/scalable/apps/glassbone.svg"
+        if have update-desktop-database; then
+            as_root update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true
+        fi
+        if have gtk-update-icon-cache; then
+            as_root gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
+        fi
+        info "$PREFIX/bin/glassbone-ui (Glassbone Control Center)"
+    fi
+
+    # The Control Center looks for kernel/glassbone.ko and samples/ in /opt/glassbone.
+    if [ "$SRC" != "$GB_DEFAULT_SRC" ] && [ ! -e "$GB_DEFAULT_SRC" ]; then
+        as_root ln -s "$SRC" "$GB_DEFAULT_SRC"
+        OPT_LINK=1
+        info "$GB_DEFAULT_SRC -> $SRC"
+    fi
+}
+
+dkms_remove_old() {
+    local v
+    for v in $(dkms status -m glassbone 2>/dev/null | sed -n 's/^glassbone[,/] *\([^,:]*\).*/\1/p' | sort -u); do
+        info "removing DKMS glassbone/$v"
+        as_root dkms remove -m glassbone -v "$v" --all >/dev/null 2>&1 || true
+    done
+}
+
+module_loaded() { grep -q '^glassbone ' /proc/modules; }
+
+install_module() {
+    [ "$DO_MODULE" -eq 1 ] || return 0
+    step "Installing glassbone.ko"
+    if [ "$USE_DKMS" -eq 1 ] && have dkms; then
+        local dsrc="/usr/src/glassbone-${VERSION}"
+        dkms_remove_old
+        as_root rm -rf "$dsrc"
+        as_root install -d "$dsrc/kernel" "$dsrc/include"
+        as_root cp "$SRC"/kernel/Kbuild "$SRC"/kernel/*.c "$SRC"/kernel/*.h "$SRC"/kernel/*.S "$dsrc/kernel/"
+        as_root cp "$SRC"/include/*.h "$dsrc/include/"
+        sed "s/@VERSION@/${VERSION}/" "$SRC/packaging/dkms.conf" | as_root tee "$dsrc/dkms.conf" >/dev/null
+        as_root dkms add -m glassbone -v "$VERSION" >/dev/null 2>&1 || true
+        info "DKMS build for ${KVER} (rebuilt automatically on kernel updates)"
+        as_root dkms install -m glassbone -v "$VERSION" -k "$KVER" >/dev/null \
+            || die "DKMS build failed; see /var/lib/dkms/glassbone/${VERSION}/build/make.log"
+        MODULE_MODE="dkms"
+    else
+        [ "$USE_DKMS" -eq 1 ] && warn "dkms not found: installing for ${KVER} only (re-run after kernel updates)"
+        as_root install -Dm644 "$SRC/kernel/glassbone.ko" "/lib/modules/${KVER}/extra/glassbone.ko"
+        as_root depmod -a "$KVER"
+        MODULE_MODE="extra"
+    fi
+
+    if [ "$DO_AUTOLOAD" -eq 1 ]; then
+        echo glassbone | as_root tee "$GB_MODLOAD_FILE" >/dev/null
+        info "loads at boot ($GB_MODLOAD_FILE)"
+    fi
+
+    if [ "$KVER" = "$(uname -r)" ]; then
+        if module_loaded; then
+            as_root rmmod glassbone 2>/dev/null || warn "an older glassbone.ko is in use; reboot to load the new one"
+        fi
+        if as_root modprobe glassbone 2>/dev/null; then
+            info "glassbone.ko loaded (/dev/glassbone)"
+        elif ! module_loaded; then
+            warn "modprobe glassbone failed; check 'sudo dmesg | tail' (Secure Boot blocks unsigned modules)"
+        fi
+    fi
+}
+
+install_binfmt() {
+    [ "$DO_BINFMT" -eq 1 ] || return 0
+    step "Registering Windows .exe files with binfmt_misc"
+    local gbexec="$PREFIX/bin/gbexec"
+    printf ':%s:M::MZ::%s:\n' "$GB_BINFMT_NAME" "$gbexec" | as_root tee "$GB_BINFMT_FILE" >/dev/null
+    info "persistent entry: $GB_BINFMT_FILE"
+    if [ ! -e "$BINFMT_MNT/register" ]; then
+        as_root mount -t binfmt_misc binfmt_misc "$BINFMT_MNT" 2>/dev/null || true
+    fi
+    if [ -e "$BINFMT_MNT/register" ]; then
+        [ -e "$BINFMT_MNT/$GB_BINFMT_NAME" ] && as_root "$PREFIX/bin/gbctl" unregister-binfmt >/dev/null
+        as_root "$PREFIX/bin/gbctl" register-binfmt "$gbexec" >/dev/null
+        info "active now: ./program.exe runs through gbexec"
+        local e others=()
+        for e in "$BINFMT_MNT"/*; do
+            case "$(basename "$e")" in register|status|"$GB_BINFMT_NAME") continue ;; esac
+            grep -qi '^magic 4d5a' "$e" 2>/dev/null && others+=("$(basename "$e")")
+        done
+        if [ ${#others[@]} -gt 0 ]; then
+            warn "other MZ handlers are registered too (${others[*]}, e.g. Wine); only one runs a given .exe"
+        fi
+    else
+        warn "binfmt_misc is not available; run programs with: gbexec program.exe"
+    fi
+}
+
+sysroot_dir() { echo "$PREFIX/share/glassbone/sysroot/Windows"; }
+
+install_sysroot() {
+    local root
+    root="$(sysroot_dir)"
+    if [ -n "$ISO" ]; then
+        step "Importing System32 from your Windows image"
+        have wimextract || die "wimextract not found: install wimlib (wimtools / wimlib-utils) to use --iso"
+        local extra=()
+        [ "$FULL_SYSROOT" -eq 1 ] && extra=(--full)
+        as_root "$PREFIX/bin/gbctl" import-iso "$ISO" "$root" "${extra[@]}"
+    fi
+    if [ -d "$root/System32" ]; then
+        # shellcheck disable=SC2016 # expanded later by the login shell, not here
+        printf '[ -n "${GLASSBONE_SYSROOT:-}" ] || export GLASSBONE_SYSROOT="%s"\n' "$root/System32" \
+            | as_root tee "$GB_PROFILE_FILE" >/dev/null
+        as_root install -d "$(dirname "$GB_ENVD_FILE")"
+        printf 'GLASSBONE_SYSROOT=%s\n' "$root/System32" | as_root tee "$GB_ENVD_FILE" >/dev/null
+        info "GLASSBONE_SYSROOT=$root/System32 (for new login sessions)"
+    fi
+}
+
+install_scmd() {
+    [ "$WITH_SCMD" -eq 1 ] || return 0
+    step "Enabling the gbscmd driver-loader service"
+    have systemctl || die "--with-scmd needs systemd"
+    warn "gbscmd lets every local user load Ring-0 drivers; use it only on a trusted machine"
+    sed "s#/usr/local/bin/gbscmd#$PREFIX/bin/gbscmd#" "$SRC/packaging/gbscmd.service" \
+        | as_root tee "$GB_SCMD_UNIT" >/dev/null
+    as_root systemctl daemon-reload
+    as_root systemctl enable --now gbscmd.service >/dev/null
+    info "gbscmd.service enabled"
+}
+
+write_conf() {
+    as_root install -d "$GB_CONF_DIR"
+    {
+        echo "# Written by the Glassbone installer; read by glassbone-uninstall."
+        echo "VERSION=$VERSION"
+        echo "PREFIX=$PREFIX"
+        echo "SRC=$SRC"
+        echo "SRC_CLONED=$SRC_CLONED"
+        echo "OPT_LINK=$OPT_LINK"
+        echo "MODULE_MODE=$MODULE_MODE"
+        echo "KVER=$KVER"
+        echo "SCMD=$WITH_SCMD"
+    } | as_root tee "$GB_CONF_FILE" >/dev/null
+}
+
+summary() {
+    step "${C_GREEN}Glassbone ${VERSION} is installed${C_OFF}"
+    [ "$DO_GUI" -eq 1 ] && info "Control Center:  glassbone-ui   (or 'Glassbone Control Center' in your app menu)"
+    info "Run a program:   ./program.exe   or   gbexec program.exe"
+    info "Load a driver:   sudo gbctl load driver.sys"
+    if [ ! -d "$(sysroot_dir)/System32" ]; then
+        info "Real Windows DLLs: re-run with --iso /path/to/Windows.iso, or"
+        info "                   sudo gbctl import-iso Windows.iso $(sysroot_dir)"
+    fi
+    info "Uninstall:       glassbone-uninstall"
+}
+
+main() {
+    parse_args "$@"
+    preflight
+    install_deps
+    ensure_rust
+    fetch_source
+    build_all
+    install_tools
+    install_module
+    install_binfmt
+    install_sysroot
+    install_scmd
+    write_conf
+    summary
+}
+
+main "$@"
