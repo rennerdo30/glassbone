@@ -1290,14 +1290,16 @@ unsafe extern "win64" fn w32_get_system_info(out: *mut u8) {
     if out.is_null() {
         return;
     }
+    let ncpu = crate::runtime::host_cpu_count();
+    let mask = crate::runtime::host_cpu_affinity_mask();
     unsafe {
         ptr::write_bytes(out, 0, 48);
         ptr::copy_nonoverlapping(9u16.to_le_bytes().as_ptr(), out, 2); // PROCESSOR_ARCHITECTURE_AMD64
         ptr::copy_nonoverlapping(4096u32.to_le_bytes().as_ptr(), out.add(4), 4);
         ptr::copy_nonoverlapping(0x10000u64.to_le_bytes().as_ptr(), out.add(8), 8);
         ptr::copy_nonoverlapping(0x7FFF_FFFE_FFFFu64.to_le_bytes().as_ptr(), out.add(16), 8);
-        ptr::copy_nonoverlapping(0xFu64.to_le_bytes().as_ptr(), out.add(24), 8);
-        ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), out.add(32), 4);
+        ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), out.add(24), 8);
+        ptr::copy_nonoverlapping(ncpu.to_le_bytes().as_ptr(), out.add(32), 4);
         ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), out.add(40), 4);
     }
 }
@@ -1306,15 +1308,27 @@ unsafe extern "win64" fn w32_global_memory_status_ex(out: *mut u8) -> i32 {
     if out.is_null() {
         return 0;
     }
-    let four_gb: u64 = 4 * 1024 * 1024 * 1024;
+    let mem = crate::runtime::host_mem_info();
+    let load_pct = mem
+        .total_bytes
+        .saturating_sub(mem.available_bytes)
+        .saturating_mul(100)
+        .checked_div(mem.total_bytes)
+        .unwrap_or(0)
+        .min(100) as u32;
+    let avail_page = mem.commit_limit_bytes.saturating_sub(mem.committed_bytes);
     unsafe {
         ptr::write_bytes(out, 0, 64);
         ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), out, 4);
-        ptr::copy_nonoverlapping(25u32.to_le_bytes().as_ptr(), out.add(4), 4);
-        ptr::copy_nonoverlapping(four_gb.to_le_bytes().as_ptr(), out.add(8), 8);
-        ptr::copy_nonoverlapping((four_gb / 2).to_le_bytes().as_ptr(), out.add(16), 8);
-        ptr::copy_nonoverlapping(four_gb.to_le_bytes().as_ptr(), out.add(24), 8);
-        ptr::copy_nonoverlapping((four_gb / 2).to_le_bytes().as_ptr(), out.add(32), 8);
+        ptr::copy_nonoverlapping(load_pct.to_le_bytes().as_ptr(), out.add(4), 4);
+        ptr::copy_nonoverlapping(mem.total_bytes.to_le_bytes().as_ptr(), out.add(8), 8);
+        ptr::copy_nonoverlapping(mem.available_bytes.to_le_bytes().as_ptr(), out.add(16), 8);
+        ptr::copy_nonoverlapping(
+            mem.commit_limit_bytes.to_le_bytes().as_ptr(),
+            out.add(24),
+            8,
+        );
+        ptr::copy_nonoverlapping(avail_page.to_le_bytes().as_ptr(), out.add(32), 8);
     }
     1
 }
@@ -3025,11 +3039,6 @@ unsafe extern "win64" fn w32_move_file_ex_w(src: *const u16, dst: *const u16, _f
     let s = win_path_to_linux(&unsafe { read_wide_cstr(src, 512) });
     let d = win_path_to_linux(&unsafe { read_wide_cstr(dst, 512) });
     let ok = std::fs::rename(Path::new(&s), Path::new(&d)).is_ok();
-    if (s.contains("steam_client_win64") || d.contains("steam_client_win64"))
-        && crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
-    {
-        eprintln!("[gbexec-fs] MoveFileExW('{s}' -> '{d}') = {ok}");
-    }
     i32::from(ok)
 }
 
@@ -3633,11 +3642,6 @@ unsafe extern "win64" fn w32_replace_file_w(
     let dst = win_path_to_linux(&unsafe { read_wide_cstr(replaced, 512) });
     let src = win_path_to_linux(&unsafe { read_wide_cstr(replacement, 512) });
     let ok = std::fs::rename(Path::new(&src), Path::new(&dst)).is_ok();
-    if (src.contains("steam_client_win64") || dst.contains("steam_client_win64"))
-        && crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
-    {
-        eprintln!("[gbexec-fs] ReplaceFileW('{src}' -> '{dst}') = {ok}");
-    }
     i32::from(ok)
 }
 

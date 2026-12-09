@@ -595,6 +595,7 @@ impl Gl11Backend {
                     .to_str()
                     .unwrap_or("?")
             };
+            crate::runtime::set_host_gpu_renderer(rstr);
             eprintln!("[glassbone-d3d11] Mesa EGL/GL 4.3 backend active: {rstr} / {vstr}");
 
             let mut be = Self {

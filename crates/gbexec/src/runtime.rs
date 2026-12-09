@@ -1411,6 +1411,293 @@ pub unsafe fn write_wide_cstr(dst: *mut u16, cap: usize, s: &str) -> usize {
     n
 }
 
+/* ---------------- Generic Linux Host Hardware Probing ---------------- */
+
+#[derive(Debug, Clone)]
+pub struct HostGpuInfo {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subsys_vendor_id: u32,
+    pub subsys_device_id: u32,
+    pub revision_id: u32,
+    pub vram_bytes: u64,
+    pub shared_bytes: u64,
+    pub description: String,
+    pub chip_type: String,
+    pub pnp_device_path: String,
+}
+
+fn parse_sysfs_hex(path: &std::path::Path) -> Option<u32> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+pub fn host_cpu_count() -> u32 {
+    static NCPU: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *NCPU.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| (n.get() as u32).clamp(1, 64))
+            .unwrap_or(4)
+    })
+}
+
+pub fn host_cpu_affinity_mask() -> u64 {
+    let n = host_cpu_count();
+    if n >= 64 {
+        u64::MAX
+    } else {
+        1u64.wrapping_shl(n) - 1
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HostMemInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub committed_bytes: u64,
+    pub shared_bytes: u64,
+    pub commit_limit_bytes: u64,
+}
+
+pub fn host_mem_info() -> HostMemInfo {
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    let mut free_kb = 0u64;
+    let mut committed_kb = 0u64;
+    let mut commit_limit_kb = 0u64;
+    let mut shmem_kb = 0u64;
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            let parse_kb = |prefix: &str| -> Option<u64> {
+                line.strip_prefix(prefix)?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            };
+            if let Some(v) = parse_kb("MemTotal:") {
+                total_kb = v;
+            } else if let Some(v) = parse_kb("MemAvailable:") {
+                avail_kb = v;
+            } else if let Some(v) = parse_kb("MemFree:") {
+                free_kb = v;
+            } else if let Some(v) = parse_kb("Committed_AS:") {
+                committed_kb = v;
+            } else if let Some(v) = parse_kb("CommitLimit:") {
+                commit_limit_kb = v;
+            } else if let Some(v) = parse_kb("Shmem:") {
+                shmem_kb = v;
+            }
+        }
+    }
+    let total_bytes = if total_kb > 0 {
+        total_kb.saturating_mul(1024)
+    } else {
+        4u64 * 1024 * 1024 * 1024
+    };
+    let available_bytes = if avail_kb > 0 {
+        avail_kb.saturating_mul(1024).min(total_bytes)
+    } else if free_kb > 0 {
+        free_kb.saturating_mul(1024).min(total_bytes)
+    } else {
+        total_bytes / 2
+    };
+    let committed_bytes = if committed_kb > 0 {
+        committed_kb.saturating_mul(1024)
+    } else {
+        total_bytes.saturating_sub(available_bytes)
+    };
+    let commit_limit_bytes = if commit_limit_kb > 0 {
+        commit_limit_kb.saturating_mul(1024).max(total_bytes)
+    } else {
+        total_bytes.saturating_add(total_bytes / 2)
+    };
+    HostMemInfo {
+        total_bytes,
+        available_bytes,
+        committed_bytes,
+        shared_bytes: shmem_kb.saturating_mul(1024),
+        commit_limit_bytes,
+    }
+}
+
+pub fn host_total_ram_bytes() -> u64 {
+    static RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| host_mem_info().total_bytes)
+}
+
+pub fn host_total_pages() -> u32 {
+    (host_total_ram_bytes() / 4096).min(u32::MAX as u64) as u32
+}
+
+pub fn host_display_modes() -> &'static [(u32, u32)] {
+    static MODES: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    MODES.get_or_init(|| {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            let mut connectors: Vec<std::path::PathBuf> =
+                entries.flatten().map(|e| e.path()).collect();
+            connectors.sort();
+            for p in connectors {
+                let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
+                if status.trim() != "connected" {
+                    continue;
+                }
+                if let Ok(modes) = std::fs::read_to_string(p.join("modes")) {
+                    for line in modes.lines() {
+                        if let Some((ws, hs)) = line.trim().split_once('x')
+                            && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+                            && w >= 640
+                            && h >= 480
+                            && !out.contains(&(w, h))
+                        {
+                            out.push((w, h));
+                        }
+                    }
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            out.extend_from_slice(&[
+                (1920, 1080),
+                (1600, 900),
+                (1280, 720),
+                (1024, 768),
+                (800, 600),
+            ]);
+        }
+        out
+    })
+}
+
+pub fn host_display_size() -> (u32, u32) {
+    host_display_modes()[0]
+}
+
+static GPU_RENDERER_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_host_gpu_renderer(renderer: &str) {
+    let clean = renderer.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = GPU_RENDERER_OVERRIDE.lock() {
+        *g = Some(clean.to_string());
+    }
+}
+
+pub fn host_gpu_info() -> HostGpuInfo {
+    static BASE: std::sync::OnceLock<HostGpuInfo> = std::sync::OnceLock::new();
+    let mut info = BASE
+        .get_or_init(|| {
+            let mut vendor_id = 0x1AF4u32;
+            let mut device_id = 0x1050u32;
+            let mut subsys_vendor_id = 0u32;
+            let mut subsys_device_id = 0u32;
+            let mut revision_id = 0u32;
+            let mut driver_name = String::new();
+            let mut vram_bytes = 0u64;
+
+            if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+                let mut cards: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.starts_with("card") && !s.contains('-'))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                cards.sort();
+                for card in cards {
+                    let dev = card.join("device");
+                    let Some(vid) = parse_sysfs_hex(&dev.join("vendor")) else {
+                        continue;
+                    };
+                    let Some(did) = parse_sysfs_hex(&dev.join("device")) else {
+                        continue;
+                    };
+                    vendor_id = vid;
+                    device_id = did;
+                    subsys_vendor_id =
+                        parse_sysfs_hex(&dev.join("subsystem_vendor")).unwrap_or(vid);
+                    subsys_device_id =
+                        parse_sysfs_hex(&dev.join("subsystem_device")).unwrap_or(did);
+                    revision_id = parse_sysfs_hex(&dev.join("revision")).unwrap_or(0);
+                    if let Ok(s) = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                        && let Ok(v) = s.trim().parse::<u64>()
+                        && v > 0
+                    {
+                        vram_bytes = v;
+                    }
+                    if let Ok(uev) = std::fs::read_to_string(dev.join("uevent")) {
+                        for line in uev.lines() {
+                            if let Some(d) = line.strip_prefix("DRIVER=") {
+                                driver_name = d.trim().to_string();
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+
+            let total_ram = host_total_ram_bytes();
+            let shared_bytes = (total_ram / 2).max(1024 * 1024 * 1024);
+            if vram_bytes == 0 {
+                // Virtual/UMA adapters without dedicated VRAM sysfs node share host RAM budget.
+                vram_bytes = (total_ram / 4).clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+            }
+            let vendor_label = match vendor_id {
+                0x1002 => "AMD",
+                0x10DE => "NVIDIA",
+                0x8086 => "Intel",
+                0x1AF4 => "VirtIO",
+                _ => "Linux DRM",
+            };
+            let chip_type = if driver_name.is_empty() {
+                format!("{vendor_label} GPU ({vendor_id:04X}:{device_id:04X})")
+            } else {
+                format!("{vendor_label} {driver_name} ({vendor_id:04X}:{device_id:04X})")
+            };
+            let description = format!("{chip_type} (Glassbone WDDM)");
+            let subsys_combined =
+                (subsys_device_id & 0xFFFF).wrapping_shl(16) | (subsys_vendor_id & 0xFFFF);
+            let pnp_device_path = format!(
+                "\\\\?\\PCI#VEN_{vendor_id:04X}&DEV_{device_id:04X}&SUBSYS_{subsys_combined:08X}&REV_{revision_id:02X}#3&00000000&0&00#{{1ca05180-a699-450a-9a0c-de4fbe3ddd89}}"
+            );
+            HostGpuInfo {
+                vendor_id,
+                device_id,
+                subsys_vendor_id,
+                subsys_device_id,
+                revision_id,
+                vram_bytes,
+                shared_bytes,
+                description,
+                chip_type,
+                pnp_device_path,
+            }
+        })
+        .clone();
+
+    if let Ok(g) = GPU_RENDERER_OVERRIDE.lock()
+        && let Some(ref r) = *g
+    {
+        info.chip_type = r.clone();
+        info.description = format!("{r} (Glassbone WDDM)");
+    }
+    info
+}
+
 #[cfg(test)]
 mod vm_tests {
     use super::*;

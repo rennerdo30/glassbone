@@ -645,12 +645,13 @@ pub unsafe fn draw_text_w_in_rect(hdc: *mut c_void, ptr: *const u16, len: i32, r
 }
 
 extern "win64" fn gdi_get_device_caps(_hdc: *mut c_void, index: i32) -> i32 {
+    let (w, h) = crate::runtime::host_display_size();
     match index {
-        88 | 90 => 96, // LOGPIXELSX / LOGPIXELSY (96 DPI = 100% scale)
-        12 => 32,      // BITSPIXEL
-        14 => 1,       // PLANES
-        8 => 1920,     // HORZRES
-        10 => 1080,    // VERTRES
+        88 | 90 => 96,  // LOGPIXELSX / LOGPIXELSY (96 DPI = 100% scale)
+        12 => 32,       // BITSPIXEL
+        14 => 1,        // PLANES
+        8 => w as i32,  // HORZRES
+        10 => h as i32, // VERTRES
         _ => 1,
     }
 }

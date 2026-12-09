@@ -6,14 +6,16 @@
 //! `dwrite`, `shell32`, `winhttp`, `wininet`, `rpcrt4`, etc.).
 //!
 //! For the narrow Linux hardware-boundary DLLs (`user32.dll`, `gdi32.dll`, `ws2_32.dll`,
-//! `dxgi.dll`, `d3d11.dll`, `vulkan-1.dll`), this module takes the real mapped Windows PE
-//! image (preserving authentic Microsoft headers, `.rsrc`, `.pdata`, `LOAD_CONFIG`, and
-//! Export Table), clears its Import/Reloc/DelayImport directories, patches `DllMain` to
-//! `mov eax, 1; ret`, and redirects every exported function into a 16-byte absolute
-//! trampoline pointing directly to Glassbone's pure-Rust Wayland / GDI / Vulkan / DXGI /
-//! POSIX-socket implementation.
+//! `mswsock.dll`, `iphlpapi.dll`, `opengl32.dll`, `vulkan-1.dll`, `dpapi.dll`, and
+//! Glassbone's WDDM user-mode display drivers `glassbone_umd32.dll` / `glassbone_umd64.dll`),
+//! this module takes the real mapped Windows PE image (preserving authentic Microsoft headers,
+//! `.rsrc`, `.pdata`, `LOAD_CONFIG`, and Export Table), clears its Import/Reloc/DelayImport
+//! directories, patches `DllMain` to `mov eax, 1; ret`, and redirects every exported function
+//! into a 16-byte absolute trampoline pointing directly to Glassbone's pure-Rust Linux
+//! hardware bridge. Microsoft's `dxgi.dll`, `d3d11.dll`, `d3d9.dll`, and `D3DCompiler_47.dll`
+//! run 100% unmodified on top of `gdi32!D3DKMT*` and `glassbone_umd*.dll`.
 
-use crate::{d3dkmt, dpapi, dxgi, gdi32, opengl32, user32, vulkan, wow64_bridge, ws2};
+use crate::{d3dkmt, dpapi, gdi32, opengl32, user32, vulkan, wow64_bridge, ws2};
 use glassbone_pe::{ImportSymbol, PE_DIR_EXPORT, PE_DIR_IMPORT, PE_SCN_MEM_EXECUTE, PeMeta};
 use std::collections::HashMap;
 
@@ -84,9 +86,6 @@ fn resolve_bridge_target(dll_name: &str, sym: ImportSymbol<'_>) -> u64 {
             return a;
         }
         if let Some(a) = d3dkmt::resolve_d3dkmt_shim(dll_name, s) {
-            return a;
-        }
-        if let Some(a) = dxgi::resolve_dxgi_d3d11_shim(dll_name, s) {
             return a;
         }
         if let Some(a) = opengl32::resolve_opengl32_shim(dll_name, s) {

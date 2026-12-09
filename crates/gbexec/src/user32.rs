@@ -370,9 +370,12 @@ fn ht_to_wl_resize_edge(hit: isize) -> u32 {
     }
 }
 
-fn is_chrome_child_surface_class(class_name: &str) -> bool {
+fn is_builtin_control_class(class_name: &str) -> bool {
     let lc = class_name.to_ascii_lowercase();
-    lc == "chrome_renderwidgethosthwnd" || lc == "chrome_widgetwin_1"
+    matches!(
+        lc.as_str(),
+        "button" | "edit" | "static" | "listbox" | "scrollbar" | "combobox"
+    )
 }
 
 fn is_descendant_visible(st: &User32State, hwnd_id: usize, root_id: usize) -> bool {
@@ -1224,9 +1227,7 @@ unsafe extern "win64" fn u32_create_window_ex_w(
 
     const WS_VISIBLE: u32 = 0x1000_0000;
     let is_message_only = (parent as isize) == -3
-        || title == "OleMainThreadWndName"
-        || cname.eq_ignore_ascii_case("OleMainThreadWndClass")
-        || cname.eq_ignore_ascii_case("Chrome_MessageWindow");
+        || ((style & WS_VISIBLE) == 0 && width <= 0 && height <= 0 && !is_ws_child);
     let show_now = !is_ws_child
         && !is_message_only
         && (style & WS_VISIBLE) != 0
@@ -1244,8 +1245,7 @@ unsafe extern "win64" fn u32_create_window_ex_w(
         let is_wl = wayland.is_wayland();
         let eff_parent = if is_ws_child { parent_id } else { 0 };
         let shm_fb = if !is_message_only
-            && (eff_parent == 0
-                || (w > 32 && h > 32 && is_chrome_child_surface_class(&lower_cname)))
+            && (eff_parent == 0 || (w > 32 && h > 32 && !is_builtin_control_class(&lower_cname)))
         {
             ShmFb::create(id, w, h)
         } else {
@@ -3103,7 +3103,7 @@ extern "win64" fn u32_set_window_pos(
                         && (win.parent_id == 0
                             || (win.wayland.width > 32
                                 && win.wayland.height > 32
-                                && is_chrome_child_surface_class(&win.class_name)))
+                                && !is_builtin_control_class(&win.class_name)))
                     {
                         win.shm_fb = ShmFb::create(id, win.wayland.width, win.wayland.height);
                         win.last_fb_seq = 0;
@@ -3561,15 +3561,18 @@ unsafe extern "win64" fn u32_get_monitor_info_a(_hmon: *mut c_void, out: *mut u8
         return 0;
     }
     // MONITORINFO (40 bytes) or MONITORINFOEXA (72 bytes: +40 szDevice[32])
+    let (dw, dh) = crate::runtime::host_display_size();
+    let (w, h) = (dw as i32, dh as i32);
+    let work_h = (h - 40).max(h / 2);
     unsafe {
         let cb = u32::from_le_bytes(*(out as *const [u8; 4]));
         let n = (cb as usize).clamp(40, 128);
         ptr::write_bytes(out, 0, n);
         ptr::copy_nonoverlapping((n as u32).to_le_bytes().as_ptr(), out, 4);
-        ptr::copy_nonoverlapping(1920i32.to_le_bytes().as_ptr(), out.add(12), 4);
-        ptr::copy_nonoverlapping(1080i32.to_le_bytes().as_ptr(), out.add(16), 4);
-        ptr::copy_nonoverlapping(1920i32.to_le_bytes().as_ptr(), out.add(28), 4);
-        ptr::copy_nonoverlapping(1040i32.to_le_bytes().as_ptr(), out.add(32), 4);
+        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), out.add(12), 4);
+        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), out.add(16), 4);
+        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), out.add(28), 4);
+        ptr::copy_nonoverlapping(work_h.to_le_bytes().as_ptr(), out.add(32), 4);
         ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(36), 4);
         if n >= 72 {
             let dev = b"\\\\.\\DISPLAY1\0";
@@ -3584,15 +3587,18 @@ unsafe extern "win64" fn u32_get_monitor_info_w(_hmon: *mut c_void, out: *mut u8
         return 0;
     }
     // MONITORINFO (40 bytes) or MONITORINFOEXW (104 bytes: +40 szDevice[32] UTF-16)
+    let (dw, dh) = crate::runtime::host_display_size();
+    let (w, h) = (dw as i32, dh as i32);
+    let work_h = (h - 40).max(h / 2);
     unsafe {
         let cb = u32::from_le_bytes(*(out as *const [u8; 4]));
         let n = (cb as usize).clamp(40, 128);
         ptr::write_bytes(out, 0, n);
         ptr::copy_nonoverlapping((n as u32).to_le_bytes().as_ptr(), out, 4);
-        ptr::copy_nonoverlapping(1920i32.to_le_bytes().as_ptr(), out.add(12), 4);
-        ptr::copy_nonoverlapping(1080i32.to_le_bytes().as_ptr(), out.add(16), 4);
-        ptr::copy_nonoverlapping(1920i32.to_le_bytes().as_ptr(), out.add(28), 4);
-        ptr::copy_nonoverlapping(1040i32.to_le_bytes().as_ptr(), out.add(32), 4);
+        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), out.add(12), 4);
+        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), out.add(16), 4);
+        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), out.add(28), 4);
+        ptr::copy_nonoverlapping(work_h.to_le_bytes().as_ptr(), out.add(32), 4);
         ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(36), 4);
         if n >= 104 {
             crate::runtime::write_wide_cstr(out.add(40) as *mut u16, 32, "\\\\.\\DISPLAY1");
@@ -3613,11 +3619,12 @@ unsafe extern "win64" fn u32_enum_display_monitors(
     if lpfn_enum == 0 {
         return 0;
     }
+    let (dw, dh) = crate::runtime::host_display_size();
     let rect = WinRect {
         left: 0,
         top: 0,
-        right: 1920,
-        bottom: 1080,
+        right: dw as i32,
+        bottom: dh as i32,
     };
     if crate::runtime::WOW64_MODE.load(core::sync::atomic::Ordering::Relaxed) != 0
         && lpfn_enum < 0x1_0000_0000
@@ -3655,23 +3662,20 @@ unsafe extern "win64" fn u32_enum_display_devices_w(
         return 0;
     }
     // DISPLAY_DEVICEW (840 bytes): +0 cb(4), +4 DeviceName[32](64), +68 DeviceString[128](256), +324 StateFlags(4)
+    let gpu = crate::runtime::host_gpu_info();
+    let pci_id = format!(
+        "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:04X}{:04X}&REV_{:02X}",
+        gpu.vendor_id, gpu.device_id, gpu.subsys_device_id, gpu.subsys_vendor_id, gpu.revision_id
+    );
     unsafe {
         let cb = u32::from_le_bytes(*(out as *const [u8; 4]));
         if cb >= 328 {
             ptr::write_bytes(out.add(4), 0, (cb as usize - 4).min(836));
             crate::runtime::write_wide_cstr(out.add(4) as *mut u16, 32, "\\\\.\\DISPLAY1");
-            crate::runtime::write_wide_cstr(
-                out.add(68) as *mut u16,
-                128,
-                "AMD Radeon RX 9070 XT (Glassbone WDDM)",
-            );
+            crate::runtime::write_wide_cstr(out.add(68) as *mut u16, 128, &gpu.description);
             ptr::copy_nonoverlapping(5u32.to_le_bytes().as_ptr(), out.add(324), 4);
             if cb >= 584 {
-                crate::runtime::write_wide_cstr(
-                    out.add(328) as *mut u16,
-                    128,
-                    "PCI\\VEN_1002&DEV_7550&SUBSYS_75501002&REV_00",
-                );
+                crate::runtime::write_wide_cstr(out.add(328) as *mut u16, 128, &pci_id);
             }
             if cb >= 840 {
                 crate::runtime::write_wide_cstr(
@@ -3695,18 +3699,25 @@ unsafe extern "win64" fn u32_enum_display_devices_a(
         return 0;
     }
     // DISPLAY_DEVICEA (424 bytes): +0 cb(4), +4 DeviceName[32], +36 DeviceString[128], +164 StateFlags(4)
+    let gpu = crate::runtime::host_gpu_info();
+    let pci_id = format!(
+        "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:04X}{:04X}&REV_{:02X}",
+        gpu.vendor_id, gpu.device_id, gpu.subsys_device_id, gpu.subsys_vendor_id, gpu.revision_id
+    );
     unsafe {
         let cb = u32::from_le_bytes(*(out as *const [u8; 4]));
         if cb >= 168 {
             ptr::write_bytes(out.add(4), 0, (cb as usize - 4).min(420));
             let dn = b"\\\\.\\DISPLAY1\0";
             ptr::copy_nonoverlapping(dn.as_ptr(), out.add(4), dn.len());
-            let ds = b"AMD Radeon RX 9070 XT (Glassbone WDDM)\0";
-            ptr::copy_nonoverlapping(ds.as_ptr(), out.add(36), ds.len());
+            let ds = gpu.description.as_bytes();
+            let ds_n = ds.len().min(127);
+            ptr::copy_nonoverlapping(ds.as_ptr(), out.add(36), ds_n);
             ptr::copy_nonoverlapping(5u32.to_le_bytes().as_ptr(), out.add(164), 4);
             if cb >= 296 {
-                let did = b"PCI\\VEN_1002&DEV_7550&SUBSYS_75501002&REV_00\0";
-                ptr::copy_nonoverlapping(did.as_ptr(), out.add(168), did.len());
+                let did = pci_id.as_bytes();
+                let did_n = did.len().min(127);
+                ptr::copy_nonoverlapping(did.as_ptr(), out.add(168), did_n);
             }
             if cb >= 424 {
                 let dkey = b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{474C4153-424F-4E45-5744-444D00000001}\\0000\0";
@@ -3803,10 +3814,11 @@ unsafe extern "win64" fn u32_get_user_obj_info_w(
 }
 
 extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
+    let (w, h) = crate::runtime::host_display_size();
     match idx {
-        0 | 78 => 1920, // SM_CXSCREEN / SM_CXVIRTUALSCREEN
-        1 | 79 => 1080, // SM_CYSCREEN / SM_CYVIRTUALSCREEN
-        80 => 1,        // SM_CMONITORS
+        0 | 78 => w as i32, // SM_CXSCREEN / SM_CXVIRTUALSCREEN
+        1 | 79 => h as i32, // SM_CYSCREEN / SM_CYVIRTUALSCREEN
+        80 => 1,            // SM_CMONITORS
         _ => 0,
     }
 }
@@ -5196,11 +5208,14 @@ unsafe extern "win64" fn u32_sys_params_info_w(
     _fwinini: u32,
 ) -> i32 {
     if action == 48 && !pv_param.is_null() {
+        let (dw, dh) = crate::runtime::host_display_size();
+        let w = dw as i32;
+        let work_h = (dh as i32 - 40).max(dh as i32 / 2);
         unsafe {
             ptr::copy_nonoverlapping(0i32.to_le_bytes().as_ptr(), pv_param, 4);
             ptr::copy_nonoverlapping(0i32.to_le_bytes().as_ptr(), pv_param.add(4), 4);
-            ptr::copy_nonoverlapping(1920i32.to_le_bytes().as_ptr(), pv_param.add(8), 4);
-            ptr::copy_nonoverlapping(1040i32.to_le_bytes().as_ptr(), pv_param.add(12), 4);
+            ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), pv_param.add(8), 4);
+            ptr::copy_nonoverlapping(work_h.to_le_bytes().as_ptr(), pv_param.add(12), 4);
         }
     }
     1
@@ -5295,14 +5310,6 @@ unsafe extern "win64" fn u32_union_rect(
     1
 }
 
-const DISPLAY_MODES: &[(u32, u32)] = &[
-    (1920, 1080),
-    (1600, 900),
-    (1280, 720),
-    (1024, 768),
-    (800, 600),
-];
-
 unsafe extern "win64" fn u32_enum_display_settings_w(
     _dev: *const c_void,
     mode: u32,
@@ -5311,9 +5318,10 @@ unsafe extern "win64" fn u32_enum_display_settings_w(
     if dm.is_null() {
         return 0;
     }
+    let modes = crate::runtime::host_display_modes();
     let (w, h) = if mode == u32::MAX || mode == u32::MAX - 1 {
-        DISPLAY_MODES[0]
-    } else if let Some(&wh) = DISPLAY_MODES.get(mode as usize) {
+        modes[0]
+    } else if let Some(&wh) = modes.get(mode as usize) {
         wh
     } else {
         return 0;
@@ -5340,9 +5348,10 @@ unsafe extern "win64" fn u32_enum_display_settings_a(
     if dm.is_null() {
         return 0;
     }
+    let modes = crate::runtime::host_display_modes();
     let (w, h) = if mode == u32::MAX || mode == u32::MAX - 1 {
-        DISPLAY_MODES[0]
-    } else if let Some(&wh) = DISPLAY_MODES.get(mode as usize) {
+        modes[0]
+    } else if let Some(&wh) = modes.get(mode as usize) {
         wh
     } else {
         return 0;
@@ -5585,7 +5594,7 @@ unsafe extern "win64" fn u32_query_display_config(
         }
         return 122; // ERROR_INSUFFICIENT_BUFFER
     }
-    let (w, h) = (1920u32, 1080u32);
+    let (w, h) = crate::runtime::host_display_size();
     unsafe {
         // DISPLAYCONFIG_PATH_INFO (72 bytes)
         ptr::write_bytes(path_array, 0, 72);
@@ -5668,7 +5677,8 @@ unsafe extern "win64" fn u32_display_config_get_device_info(req: *mut u8) -> i32
             ptr::write_bytes(req.add(20), 0, req_size - 20);
         }
     }
-    let (w, h) = (1920u32, 1080u32);
+    let (w, h) = crate::runtime::host_display_size();
+    let gpu = crate::runtime::host_gpu_info();
     let rc = match req_type {
         // DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME (1, size 84)
         1 if req_size >= 84 => {
@@ -5715,12 +5725,7 @@ unsafe extern "win64" fn u32_display_config_get_device_info(req: *mut u8) -> i32
         // DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME (4, size 276)
         4 if req_size >= 276 => {
             unsafe {
-                dc_write_utf16(
-                    req,
-                    20,
-                    128,
-                    "\\\\?\\PCI#VEN_1002&DEV_7550&SUBSYS_75501002&REV_00#3&00000000&0&00#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}",
-                );
+                dc_write_utf16(req, 20, 128, &gpu.pnp_device_path);
             }
             0
         }
@@ -5745,8 +5750,19 @@ unsafe extern "win64" fn u32_display_config_get_device_info(req: *mut u8) -> i32
             unsafe { dc_write_u32(req, 20, 1000) };
             0
         }
-        // Windows 11 internal/private DisplayConfig queries (negative i32 enum values, e.g. -21, -34):
-        // return ERROR_SUCCESS with zeroed payload so unmodified Win11 dxgi.dll proceeds cleanly.
+        // Windows 11 internal DISPLAYCONFIG_GET_MONITOR_INTERNAL_INFO (-21 = 0xFFFFFFEB, size 2056)
+        0xFFFF_FFEB if req_size >= 2056 => {
+            unsafe {
+                dc_write_utf16(req, 0x67C, 32, "\\\\.\\DISPLAY1");
+                dc_write_u32(req, 0x77C, 0); // VidPnTargetId
+                dc_write_u32(req, 0x7B0, w);
+                dc_write_u32(req, 0x7B4, h);
+                dc_write_u32(req, 0x7B8, 8); // bitsPerColorChannel
+            }
+            0
+        }
+        // Other Windows 11 internal DisplayConfig queries (e.g. -34 / 0xFFFFFFDE):
+        // return ERROR_SUCCESS with zeroed payload so CreateDXGIFactory1 succeeds cleanly.
         _ => 0,
     };
     if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {

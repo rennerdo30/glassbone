@@ -2470,10 +2470,10 @@ fn setup_kuser_shared_data() -> Result<(), String> {
         }
         // CyclesPerYield (u16 at +0x02D6): ntdll!RtlBackoff divides by this on lock contention!
         ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), base.add(0x02D6), 2);
-        write_u32(0x02E8, 4 * 1024 * 1024); // NumberOfPhysicalPages (16 GB) for GlobalMemoryStatusEx
+        write_u32(0x02E8, runtime::host_total_pages()); // NumberOfPhysicalPages for GlobalMemoryStatusEx
         write_u64(0x0300, 10_000_000); // QpcFrequency = 10 MHz
         write_u32(0x0308, 0);
-        write_u32(0x03C0, 4); // ActiveProcessorCount
+        write_u32(0x03C0, runtime::host_cpu_count()); // ActiveProcessorCount
     }
     // Keep KUSER_SHARED_DATA clocks ticking live (just like the NT kernel timer interrupt)
     // so GetTickCount64 / GetSystemTimeAsFileTime / QueryUnbiasedInterruptTime advance cleanly.
@@ -2661,7 +2661,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
             let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Local"));
             let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Roaming"));
             let prof_win = format!("Z:{}", prof_linux.replace('/', "\\"));
-            let env_entries = [
+            let mut env_entries = vec![
                 String::from("SystemRoot=C:\\Windows"),
                 String::from("windir=C:\\Windows"),
                 String::from("SystemDrive=C:"),
@@ -2674,6 +2674,38 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
                 String::from("TMP=Z:\\tmp"),
                 String::from("PATH=C:\\Windows\\System32;C:\\Windows"),
             ];
+            // Inherit all host/parent environment variables generically (just like POSIX/NT process
+            // inheritance), keeping the Windows-specific base keys above authoritative.
+            let reserved = [
+                "systemroot",
+                "windir",
+                "systemdrive",
+                "computername",
+                "username",
+                "userprofile",
+                "localappdata",
+                "appdata",
+                "temp",
+                "tmp",
+                "path",
+            ];
+            let mut total_u16: usize = env_entries
+                .iter()
+                .map(|s| s.encode_utf16().count() + 1)
+                .sum();
+            for (k, v) in env::vars() {
+                let kl = k.to_ascii_lowercase();
+                if k.is_empty() || k.contains('=') || reserved.iter().any(|&r| r == kl) {
+                    continue;
+                }
+                let entry = format!("{k}={v}");
+                let need = entry.encode_utf16().count() + 1;
+                if total_u16 + need + 1 >= 32760 {
+                    break;
+                }
+                total_u16 += need;
+                env_entries.push(entry);
+            }
             for kv in &env_entries {
                 for u in kv.encode_utf16().chain(core::iter::once(0)) {
                     *eptr.add(epos) = u;
@@ -3682,7 +3714,7 @@ fn main() -> ExitCode {
                     w32(peb32, 0x58, r64(peb, 0xA0) as u32); // AnsiCodePageData
                     w32(peb32, 0x5C, r64(peb, 0xA8) as u32); // OemCodePageData
                     w32(peb32, 0x60, r64(peb, 0xB0) as u32); // UnicodeCaseTableData
-                    w32(peb32, 0x64, 4); // NumberOfProcessors
+                    w32(peb32, 0x64, runtime::host_cpu_count()); // NumberOfProcessors
                     w64(peb32, 0x70, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout
                     w32(peb32, 0x88, 0); // NumberOfHeaps
                     w32(peb32, 0x8C, 16); // MaximumNumberOfHeaps

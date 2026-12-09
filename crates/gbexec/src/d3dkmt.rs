@@ -23,14 +23,6 @@ const ADAPTER_LUID_LO: u32 = 0x0001_0001;
 const ADAPTER_LUID_HI: u32 = 0;
 const UMD_ADAPTER_HANDLE: u32 = 0x4100_0001;
 
-const DISPLAY_MODES: &[(u32, u32)] = &[
-    (1920, 1080),
-    (1600, 900),
-    (1280, 720),
-    (1024, 768),
-    (800, 600),
-];
-
 /// Supported D3D9 pixel formats reported by `GetCaps(D3DDDICAPS_GETFORMATDATA)`.
 /// `(D3DFORMAT, D3DFORMAT_OP_* flags)`:
 /// - `0x0000_0001`: TEXTURE, `0x0000_0002`: VOLUMETEXTURE, `0x0000_0004`: CUBETEXTURE
@@ -573,11 +565,7 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
             let path = if is_wow64 {
                 "C:\\Windows\\SysWOW64\\glassbone_umd32.dll"
             } else {
-                let p = std::path::Path::new("/tmp/glassbone_umd64.dll");
-                if !p.exists() {
-                    let _ = std::fs::write(p, build_glassbone_umd_pe64());
-                }
-                "Z:\\tmp\\glassbone_umd64.dll"
+                "C:\\Windows\\System32\\glassbone_umd64.dll"
             };
             if sz >= 8 {
                 let cap = ((sz - 4) / 2).min(260);
@@ -590,10 +578,11 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
         }
         // KMTQAITYPE_GETSEGMENTSIZE
         3 => {
+            let gpu = crate::runtime::host_gpu_info();
             unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w64(0, 4u64 * 1024 * 1024 * 1024); // DedicatedVideoMemorySize = 4 GiB
+            w64(0, gpu.vram_bytes); // DedicatedVideoMemorySize
             w64(8, 0);
-            w64(16, 4u64 * 1024 * 1024 * 1024); // SharedSystemMemorySize = 4 GiB
+            w64(16, gpu.shared_bytes); // SharedSystemMemorySize
             STATUS_SUCCESS
         }
         // KMTQAITYPE_ADAPTERGUID
@@ -621,13 +610,10 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
         }
         // KMTQAITYPE_ADAPTERREGISTRYINFO (4 x [u16; 260] = 2080 bytes)
         8 => {
+            let gpu = crate::runtime::host_gpu_info();
             unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
             if sz >= 520 {
-                write_utf16_fixed(
-                    priv_ptr as *mut u16,
-                    260,
-                    "AMD Radeon RX 9070 XT (Glassbone WDDM)",
-                );
+                write_utf16_fixed(priv_ptr as *mut u16, 260, &gpu.description);
             }
             if sz >= 1040 {
                 write_utf16_fixed(unsafe { priv_ptr.add(520) as *mut u16 }, 260, "Glassbone");
@@ -643,7 +629,7 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
                 write_utf16_fixed(
                     unsafe { priv_ptr.add(1560) as *mut u16 },
                     260,
-                    "AMD Radeon RX 9070 XT",
+                    &gpu.chip_type,
                 );
             }
             STATUS_SUCCESS
@@ -651,7 +637,8 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
         // KMTQAITYPE_CURRENTDISPLAYMODE (VidPnSourceId(4) + D3DKMT_DISPLAYMODE(44))
         9 => {
             if sz >= 48 {
-                fill_display_mode(unsafe { priv_ptr.add(4) }, 1920, 1080, 22);
+                let (w, h) = crate::runtime::host_display_size();
+                fill_display_mode(unsafe { priv_ptr.add(4) }, w, h, 22);
             }
             STATUS_SUCCESS
         }
@@ -677,13 +664,14 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
         }
         // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS (31, D3DKMT_QUERY_DEVICE_IDS = 28 bytes)
         31 => {
+            let gpu = crate::runtime::host_gpu_info();
             unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
             w32(0, 0); // PhysicalAdapterIndex
-            w32(4, 0x1002); // VendorID (AMD)
-            w32(8, 0x7550); // DeviceID (RX 9070 XT)
-            w32(12, 0x1002); // SubVendorID
-            w32(16, 0x7550); // SubSystemID
-            w32(20, 0); // RevisionID
+            w32(4, gpu.vendor_id);
+            w32(8, gpu.device_id);
+            w32(12, gpu.subsys_vendor_id);
+            w32(16, gpu.subsys_device_id);
+            w32(20, gpu.revision_id);
             w32(24, 1); // BusType = PCI
             STATUS_SUCCESS
         }
@@ -746,11 +734,8 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
         }
         // KMTQAITYPE_DRIVER_DESCRIPTION (65/66/67, WCHAR[4096] = 8192 bytes)
         65..=67 => {
-            write_utf16_fixed(
-                priv_ptr as *mut u16,
-                (sz / 2).min(4096),
-                "AMD Radeon RX 9070 XT (Glassbone WDDM)",
-            );
+            let gpu = crate::runtime::host_gpu_info();
+            write_utf16_fixed(priv_ptr as *mut u16, (sz / 2).min(4096), &gpu.description);
             STATUS_SUCCESS
         }
         // Other capability queries (WDDM 1.2/1.3/2.x caps, directflip, MPO, etc.): zeroed success
@@ -873,7 +858,8 @@ pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
             } else {
                 let list_va = unsafe { *(p.add(8) as *const u32) };
                 let cap = unsafe { *(p.add(12) as *const u32) } as usize;
-                let total = DISPLAY_MODES.len(); // X8R8G8B8 (22) non-alpha display modes
+                let modes = crate::runtime::host_display_modes();
+                let total = modes.len(); // X8R8G8B8 (22) non-alpha display modes
                 if list_va == 0 {
                     unsafe {
                         ptr::copy_nonoverlapping(
@@ -885,7 +871,7 @@ pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
                 } else {
                     let dst = list_va as *mut u8;
                     let mut idx = 0usize;
-                    for &(w, h) in DISPLAY_MODES {
+                    for &(w, h) in modes {
                         if idx >= cap {
                             break;
                         }
@@ -1509,7 +1495,8 @@ fn dispatch_d3dkmt_64(name: &str, p: *mut u8) -> u32 {
             } else {
                 let list_ptr = unsafe { *(p.add(8) as *const *mut u8) };
                 let cap = unsafe { *(p.add(16) as *const u32) } as usize;
-                let total = DISPLAY_MODES.len();
+                let modes = crate::runtime::host_display_modes();
+                let total = modes.len();
                 if list_ptr.is_null() {
                     unsafe {
                         ptr::copy_nonoverlapping(
@@ -1520,7 +1507,7 @@ fn dispatch_d3dkmt_64(name: &str, p: *mut u8) -> u32 {
                     };
                 } else {
                     let mut idx = 0usize;
-                    for &(w, h) in DISPLAY_MODES {
+                    for &(w, h) in modes {
                         if idx >= cap {
                             break;
                         }

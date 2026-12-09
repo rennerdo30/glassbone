@@ -4474,17 +4474,12 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
                 ptr::write_bytes(out, 0, 64);
                 ptr::copy_nonoverlapping(156_250u32.to_le_bytes().as_ptr(), out.add(0x04), 4); // TimerResolution
                 ptr::copy_nonoverlapping(4096u32.to_le_bytes().as_ptr(), out.add(0x08), 4); // PageSize
-                ptr::copy_nonoverlapping(
-                    (4 * 1024u32 * 1024).to_le_bytes().as_ptr(),
-                    out.add(0x0C),
-                    4,
-                ); // NumberOfPhysicalPages (16GB)
+                let phys_pages = crate::runtime::host_total_pages();
+                let ncpu = crate::runtime::host_cpu_count();
+                let mask = crate::runtime::host_cpu_affinity_mask();
+                ptr::copy_nonoverlapping(phys_pages.to_le_bytes().as_ptr(), out.add(0x0C), 4); // NumberOfPhysicalPages
                 ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(0x10), 4); // LowestPhysicalPageNumber
-                ptr::copy_nonoverlapping(
-                    (4 * 1024u32 * 1024).to_le_bytes().as_ptr(),
-                    out.add(0x14),
-                    4,
-                ); // HighestPhysicalPageNumber
+                ptr::copy_nonoverlapping(phys_pages.to_le_bytes().as_ptr(), out.add(0x14), 4); // HighestPhysicalPageNumber
                 ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), out.add(0x18), 4); // AllocationGranularity
                 ptr::copy_nonoverlapping(0x10000u64.to_le_bytes().as_ptr(), out.add(0x20), 8); // MinimumUserModeAddress
                 ptr::copy_nonoverlapping(
@@ -4492,8 +4487,8 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
                     out.add(0x28),
                     8,
                 ); // MaximumUserModeAddress
-                ptr::copy_nonoverlapping(0xFu64.to_le_bytes().as_ptr(), out.add(0x30), 8); // ActiveProcessorsAffinityMask
-                *out.add(0x38) = 4; // NumberOfProcessors
+                ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), out.add(0x30), 8); // ActiveProcessorsAffinityMask
+                *out.add(0x38) = ncpu as u8; // NumberOfProcessors
             }
             STATUS_SUCCESS
         }
@@ -4537,22 +4532,17 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let n = len.min(SZ);
+            let mem = crate::runtime::host_mem_info();
+            let avail_pages = (mem.available_bytes / 4096).min(u32::MAX as u64) as u32;
+            let commit_pages = (mem.committed_bytes / 4096).min(u32::MAX as u64) as u32;
+            let limit_pages = (mem.commit_limit_bytes / 4096).min(u32::MAX as u64) as u32;
             unsafe {
                 ptr::write_bytes(out, 0, n);
-                // +0x30 AvailablePages (8GB = 2M pages), +0x34 CommittedPages (2GB),
-                // +0x38 CommitLimit (16GB = 4M pages), +0x3C PeakCommitment (2GB)
-                ptr::copy_nonoverlapping(
-                    (2 * 1024u32 * 1024).to_le_bytes().as_ptr(),
-                    out.add(0x30),
-                    4,
-                );
-                ptr::copy_nonoverlapping((512u32 * 1024).to_le_bytes().as_ptr(), out.add(0x34), 4);
-                ptr::copy_nonoverlapping(
-                    (4 * 1024u32 * 1024).to_le_bytes().as_ptr(),
-                    out.add(0x38),
-                    4,
-                );
-                ptr::copy_nonoverlapping((512u32 * 1024).to_le_bytes().as_ptr(), out.add(0x3C), 4);
+                // +0x30 AvailablePages, +0x34 CommittedPages, +0x38 CommitLimit, +0x3C PeakCommitment
+                ptr::copy_nonoverlapping(avail_pages.to_le_bytes().as_ptr(), out.add(0x30), 4);
+                ptr::copy_nonoverlapping(commit_pages.to_le_bytes().as_ptr(), out.add(0x34), 4);
+                ptr::copy_nonoverlapping(limit_pages.to_le_bytes().as_ptr(), out.add(0x38), 4);
+                ptr::copy_nonoverlapping(commit_pages.to_le_bytes().as_ptr(), out.add(0x3C), 4);
             }
             STATUS_SUCCESS
         }
@@ -4667,14 +4657,8 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             // SystemLogicalProcessorInformation (class 73): feeds KernelBase!GetLogicalProcessorInformation.
             // Each SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry is 32 bytes on x64:
             //   +0x00 ProcessorMask (u64), +0x08 Relationship (u32), +0x10 union (16 bytes)
-            let ncpu = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 64))
-                .unwrap_or(4);
-            let all_mask: u64 = if ncpu >= 64 {
-                u64::MAX
-            } else {
-                1u64.wrapping_shl(ncpu as u32).wrapping_sub(1)
-            };
+            let ncpu = crate::runtime::host_cpu_count() as usize;
+            let all_mask: u64 = crate::runtime::host_cpu_affinity_mask();
             // Emit: ncpu cores + ncpu L1I + ncpu L1D + ncpu L2 + 1 L3 + 1 NumaNode + 1 Package
             let mut recs: Vec<[u8; 32]> = Vec::with_capacity(ncpu * 4 + 3);
             for i in 0..ncpu {
@@ -4755,11 +4739,12 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             if out.is_null() || len < SZ {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let total_phys: u64 = 16 * 1024 * 1024 * 1024;
-            let avail_phys: u64 = 8 * 1024 * 1024 * 1024;
-            let committed: u64 = 2 * 1024 * 1024 * 1024;
-            let shared: u64 = 512 * 1024 * 1024;
-            let commit_limit: u64 = 24 * 1024 * 1024 * 1024;
+            let mem = crate::runtime::host_mem_info();
+            let total_phys: u64 = mem.total_bytes;
+            let avail_phys: u64 = mem.available_bytes;
+            let committed: u64 = mem.committed_bytes;
+            let shared: u64 = mem.shared_bytes;
+            let commit_limit: u64 = mem.commit_limit_bytes;
             unsafe {
                 ptr::write_bytes(out, 0, SZ);
                 ptr::copy_nonoverlapping(total_phys.to_le_bytes().as_ptr(), out, 8);
@@ -9049,14 +9034,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 } else {
                     4
                 };
-                let ncpu = std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(1, 64))
-                    .unwrap_or(4);
-                let all_mask: u64 = if ncpu >= 64 {
-                    u64::MAX
-                } else {
-                    1u64.wrapping_shl(ncpu as u32).wrapping_sub(1)
-                };
+                let ncpu = crate::runtime::host_cpu_count() as usize;
+                let all_mask: u64 = crate::runtime::host_cpu_affinity_mask();
                 let mut blob: Vec<u8> = Vec::new();
                 let push_core = |buf: &mut Vec<u8>| {
                     for i in 0..ncpu {
