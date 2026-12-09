@@ -1586,6 +1586,7 @@ enum NtObject {
     DriverDevice {
         device_name: String,
         file_id: Arc<u32>,
+        overlapped: bool,
     },
     ScmAlpcPort {
         iocp: Arc<Mutex<Option<(IocpQueue, u64)>>>,
@@ -1704,9 +1705,11 @@ impl NtObject {
             Self::DriverDevice {
                 device_name,
                 file_id,
+                overlapped,
             } => Self::DriverDevice {
                 device_name: device_name.clone(),
                 file_id: Arc::clone(file_id),
+                overlapped: *overlapped,
             },
             Self::ScmAlpcPort {
                 iocp,
@@ -2669,9 +2672,17 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
             write_iosb(iosb, st_v, 0);
             return st_v;
         }
+        let overlapped = (create_opts & 0x30) == 0;
+        if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+            eprintln!(
+                "[gbexec-drv] CREATE '{}' fid={} ovl={} opts={:#x} -> st={:#x}",
+                drv_dev, file_id, overlapped, create_opts, st_v as u32
+            );
+        }
         let h = alloc_handle(NtObject::DriverDevice {
             device_name: drv_dev,
             file_id: Arc::new(file_id as u32),
+            overlapped,
         });
         if !out_handle.is_null() {
             unsafe { *out_handle = h };
@@ -3180,10 +3191,58 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         Some(NtObject::DriverDevice {
             device_name,
             file_id,
-        }) => Some((device_name.clone(), **file_id)),
+            overlapped,
+        }) => Some((device_name.clone(), **file_id, *overlapped)),
         _ => None,
     });
-    if let Some((dev_name, file_id)) = drv_dev_opt {
+    if let Some((dev_name, file_id, overlapped)) = drv_dev_opt {
+        if overlapped && (ev_h != 0 || iocp_opt.is_some()) {
+            if ev_h != 0 {
+                reset_event(ev_h);
+            }
+            write_iosb(iosb, STATUS_PENDING, 0);
+            let iosb_addr = iosb as usize;
+            let buf_addr = buf as usize;
+            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                eprintln!(
+                    "[gbexec-drv] ASYNC READ '{}' fid={} len={} ev={:#x} iocp={}",
+                    dev_name,
+                    file_id,
+                    len,
+                    ev_h,
+                    iocp_opt.is_some()
+                );
+            }
+            let _ = std::thread::Builder::new()
+                .name("gb-drv-read".into())
+                .spawn(move || {
+                    let (st_v, n) = invoke_glassbone_driver_irp(
+                        &dev_name,
+                        GB_IRP_OP_READ,
+                        file_id,
+                        0,
+                        ptr::null(),
+                        0,
+                        buf_addr as *mut u8,
+                        len,
+                    );
+                    if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                        eprintln!(
+                            "[gbexec-drv] ASYNC READ DONE '{}' fid={} len={} -> st={:#x} n={}",
+                            dev_name, file_id, len, st_v as u32, n
+                        );
+                    }
+                    write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
+                    signal_nt_event_handle(ev_h);
+                    if st_v >= 0
+                        && let Some((iocp, key)) = iocp_opt
+                        && apc_ctx != 0
+                    {
+                        post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+                    }
+                });
+            return STATUS_PENDING;
+        }
         let (st_v, n) = invoke_glassbone_driver_irp(
             &dev_name,
             GB_IRP_OP_READ,
@@ -3194,6 +3253,12 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             buf,
             len,
         );
+        if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+            eprintln!(
+                "[gbexec-drv] READ '{}' fid={} len={} ovl={} ev={:#x} -> st={:#x} n={}",
+                dev_name, file_id, len, overlapped, ev_h, st_v as u32, n
+            );
+        }
         write_iosb(iosb, st_v, n);
         signal_nt_event_handle(ev_h);
         if st_v >= 0 {
@@ -3479,10 +3544,11 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         Some(NtObject::DriverDevice {
             device_name,
             file_id,
-        }) => Some((device_name.clone(), **file_id)),
+            overlapped,
+        }) => Some((device_name.clone(), **file_id, *overlapped)),
         _ => None,
     });
-    if let Some((dev_name, file_id)) = drv_dev_opt {
+    if let Some((dev_name, file_id, overlapped)) = drv_dev_opt {
         let (st_v, n) = invoke_glassbone_driver_irp(
             &dev_name,
             GB_IRP_OP_WRITE,
@@ -3493,6 +3559,12 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
             ptr::null_mut(),
             0,
         );
+        if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+            eprintln!(
+                "[gbexec-drv] WRITE '{}' fid={} len={} ovl={} ev={:#x} -> st={:#x} n={}",
+                dev_name, file_id, len, overlapped, ev_h, st_v as u32, n
+            );
+        }
         let iocp_modes = with_nt(|st| st.file_iocp_modes.get(&h).copied().unwrap_or(0));
         write_iosb(iosb, st_v, n);
         signal_nt_event_handle(ev_h);
@@ -9508,10 +9580,67 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 Some(NtObject::DriverDevice {
                     device_name,
                     file_id,
-                }) => Some((device_name.clone(), **file_id)),
+                    overlapped,
+                }) => Some((device_name.clone(), **file_id, *overlapped)),
                 _ => None,
             });
-            if let Some((dev_name, file_id)) = drv_dev_opt {
+            if let Some((dev_name, file_id, overlapped)) = drv_dev_opt {
+                let ev_h = args[1];
+                let apc_ctx = args[3];
+                let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
+                if overlapped && (ev_h != 0 || iocp_opt.is_some()) {
+                    const STATUS_PENDING: i32 = 0x0000_0103;
+                    if ev_h != 0 {
+                        reset_event(ev_h);
+                    }
+                    write_iosb(iosb, STATUS_PENDING, 0);
+                    let in_copy = if !in_buf.is_null() && in_len > 0 {
+                        unsafe { core::slice::from_raw_parts(in_buf, in_len) }.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let iosb_addr = iosb as usize;
+                    let out_addr = out_buf as usize;
+                    if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                        eprintln!(
+                            "[gbexec-drv] ASYNC IOCTL '{}' fid={} code={:#x} in={} out={} ev={:#x}",
+                            dev_name, file_id, ioctl_code, in_len, out_len, ev_h
+                        );
+                    }
+                    let _ = std::thread::Builder::new()
+                        .name("gb-drv-ioctl".into())
+                        .spawn(move || {
+                            let (st_v, bytes_ret) = invoke_glassbone_driver_irp(
+                                &dev_name,
+                                GB_IRP_OP_IOCTL,
+                                file_id,
+                                ioctl_code,
+                                if in_copy.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    in_copy.as_ptr()
+                                },
+                                in_copy.len(),
+                                out_addr as *mut u8,
+                                out_len,
+                            );
+                            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                                eprintln!(
+                                    "[gbexec-drv] ASYNC IOCTL DONE '{}' fid={} code={:#x} -> st={:#x} n={}",
+                                    dev_name, file_id, ioctl_code, st_v as u32, bytes_ret
+                                );
+                            }
+                            write_iosb(iosb_addr as *mut IoStatusBlock, st_v, bytes_ret);
+                            signal_nt_event_handle(ev_h);
+                            if st_v >= 0
+                                && let Some((iocp, key)) = iocp_opt
+                                && apc_ctx != 0
+                            {
+                                post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, bytes_ret));
+                            }
+                        });
+                    return STATUS_PENDING;
+                }
                 let (st_v, bytes_ret) = invoke_glassbone_driver_irp(
                     &dev_name,
                     GB_IRP_OP_IOCTL,
@@ -9522,8 +9651,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     out_buf,
                     out_len,
                 );
+                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                    eprintln!(
+                        "[gbexec-drv] IOCTL '{}' fid={} code={:#x} in={} out={} ovl={} ev={:#x} -> st={:#x} n={}",
+                        dev_name,
+                        file_id,
+                        ioctl_code,
+                        in_len,
+                        out_len,
+                        overlapped,
+                        ev_h,
+                        st_v as u32,
+                        bytes_ret
+                    );
+                }
                 write_iosb(iosb, st_v, bytes_ret);
-                let ev_h = args[1];
                 if ev_h != 0 {
                     signal_nt_event_handle(ev_h);
                 }
@@ -9978,6 +10120,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     Some(NtObject::DriverDevice {
                         device_name,
                         file_id,
+                        ..
                     }) if Arc::strong_count(&file_id) == 1 => {
                         closed_drv = Some((device_name, *file_id));
                     }
@@ -13190,7 +13333,9 @@ fn scmd_rpc_at(
     out_len: u32,
 ) -> Option<(GbScmdRespHeader, String, Vec<u8>)> {
     let mut stream = UnixStream::connect(sock_path).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    if op != GB_SCMD_OP_DEVICE_IOCTL {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    }
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let hdr = GbScmdReqHeader {
         magic: GB_SCMD_MAGIC,
