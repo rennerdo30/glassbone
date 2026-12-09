@@ -85,10 +85,11 @@ main() {
         local v
         for v in $(dkms status -m glassbone 2>/dev/null | sed -n 's/^glassbone[,/] *\([^,:]*\).*/\1/p' | sort -u); do
             as_root dkms remove -m glassbone -v "$v" --all >/dev/null 2>&1 || true
-            as_root rm -rf "/usr/src/glassbone-$v"
             info "removed DKMS glassbone/$v"
         done
     fi
+    # Also catches sources left behind by older versions or after dkms itself was removed.
+    as_root rm -rf /usr/src/glassbone-*
     local ko
     for ko in /lib/modules/*/extra/glassbone.ko; do
         [ -e "$ko" ] || continue

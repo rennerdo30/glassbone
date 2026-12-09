@@ -32,6 +32,7 @@ readonly MIN_RUST_MINOR=85
 readonly MIN_KERNEL_MAJOR=5
 readonly MIN_KERNEL_MINOR=11
 readonly RUSTUP_URL="https://sh.rustup.rs"
+readonly SUDO_KEEPALIVE_SECS=50
 readonly TOOLS=(gbctl gbexec gbscmd)
 
 # ---------------------------------------------------------------- output ---
@@ -96,6 +97,10 @@ VERSION=""
 BIN_DIR=""
 PM=""
 SUDO=()
+SUDO_KEEPALIVE_PID=""
+PREV_PREFIX=""
+PREV_SRC=""
+PREV_SRC_CLONED=""
 
 as_root() {
     if [ ${#SUDO[@]} -eq 0 ]; then "$@"; else "${SUDO[@]}" "$@"; fi
@@ -136,21 +141,32 @@ preflight() {
     [ "$(uname -s)" = "Linux" ] || die "Glassbone runs on Linux only"
     [ "$(uname -m)" = "x86_64" ] || die "Glassbone needs an x86_64 CPU (found $(uname -m))"
 
-    local major minor
-    major="$(uname -r | cut -d. -f1)"
-    minor="$(uname -r | cut -d. -f2)"
-    if [ "$major" -lt "$MIN_KERNEL_MAJOR" ] || { [ "$major" -eq "$MIN_KERNEL_MAJOR" ] && [ "$minor" -lt "$MIN_KERNEL_MINOR" ]; }; then
-        die "Linux ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}+ is required (running $(uname -r))"
-    fi
+    local k major minor
+    for k in "$(uname -r)" "$KVER"; do
+        major="${k%%.*}"
+        minor="$(echo "$k" | cut -d. -f2)"
+        if [ "$major" -lt "$MIN_KERNEL_MAJOR" ] || { [ "$major" -eq "$MIN_KERNEL_MAJOR" ] && [ "$minor" -lt "$MIN_KERNEL_MINOR" ]; }; then
+            die "Linux ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}+ is required (found $k)"
+        fi
+    done
     info "kernel $(uname -r), building module for ${KVER}"
 
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != root ]; then
+        # Building as root would leave root-owned files in the user's tree and install Rust for root.
+        die "run the installer as ${SUDO_USER} without sudo; it asks for sudo itself when needed"
+    fi
     if [ "$(id -u)" -ne 0 ]; then
         have sudo || die "run as root or install sudo"
         SUDO=(sudo)
         info "using sudo for system changes"
         # `sudo -v` asks for a password unless every sudoers rule is NOPASSWD.
         sudo -n true 2>/dev/null || sudo -v || die "sudo authentication failed"
+        # Keep the sudo timestamp fresh during long builds.
+        ( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep "$SUDO_KEEPALIVE_SECS"; done ) </dev/null >/dev/null 2>&1 &
+        SUDO_KEEPALIVE_PID=$!
+        trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
     fi
+    load_previous_install
 
     if have apt-get; then PM=apt
     elif have dnf; then PM=dnf
@@ -165,6 +181,25 @@ preflight() {
         warn "Enroll a MOK key for DKMS signing or disable Secure Boot to use glassbone.ko."
     fi
 }
+
+# State from an earlier run, so re-runs keep ownership info and clean up
+# whatever the previous options installed.
+conf_get() {
+    if [ -r "$GB_CONF_FILE" ]; then
+        sed -n "s/^$1=//p" "$GB_CONF_FILE" | tail -n 1
+    fi
+}
+
+load_previous_install() {
+    PREV_PREFIX="$(conf_get PREFIX)"
+    PREV_SRC="$(conf_get SRC)"
+    PREV_SRC_CLONED="$(conf_get SRC_CLONED)"
+    if [ -n "$PREV_PREFIX" ]; then
+        info "updating an existing install (${PREV_PREFIX})"
+    fi
+}
+
+have_systemd() { have systemctl && [ -d /run/systemd/system ]; }
 
 secure_boot_enforced() {
     if have mokutil && mokutil --sb-state 2>/dev/null | grep -i "SecureBoot enabled" >/dev/null; then
@@ -296,17 +331,27 @@ fetch_source() {
     if [ -z "$SRC" ] && [ -n "$here" ] && is_checkout "$here"; then
         SRC="$here"
         info "using this checkout: $SRC"
+        [ "$REF" = "$GB_DEFAULT_REF" ] || warn "--ref is ignored when running from a checkout"
     else
         SRC="${SRC:-$GB_DEFAULT_SRC}"
         have git || die "git is required to download Glassbone"
-        if [ -d "$SRC/.git" ]; then
+        local managed=0
+        if [ ! -L "$SRC" ] && [ "$PREV_SRC_CLONED" = "1" ] && [ "$PREV_SRC" = "$SRC" ]; then
+            managed=1
+        fi
+        if [ -d "$SRC/.git" ] && [ "$managed" -eq 1 ]; then
+            SRC_CLONED=1
             info "updating $SRC to ${REF}"
             if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]; then
                 warn "$SRC has local changes; building it as is"
             else
-                git -C "$SRC" fetch --depth 1 origin "$REF"
+                git -C "$SRC" fetch -q --depth 1 origin "$REF"
                 git -C "$SRC" checkout -q --detach FETCH_HEAD
             fi
+        elif is_checkout "$SRC"; then
+            # A checkout the installer did not clone (e.g. /opt/glassbone -> ~/src/glassbone):
+            # never move the user's branch; build it as it is.
+            info "using existing checkout $SRC (not updated; run git pull there to update)"
         elif [ -e "$SRC" ] && [ -n "$(ls -A "$SRC" 2>/dev/null)" ]; then
             die "$SRC exists and is not a Glassbone checkout; pass --src DIR"
         else
@@ -352,8 +397,27 @@ build_all() {
 }
 
 # -------------------------------------------------------------- install ---
+remove_gui_files() {
+    as_root rm -f "$1/bin/glassbone-ui" "$1/share/applications/glassbone-ui.desktop" \
+        "$1/share/icons/hicolor/scalable/apps/glassbone.svg"
+}
+
+# Removes what an earlier install put under another prefix.
+remove_prefix_files() {
+    local p="$1" t
+    for t in "${TOOLS[@]}" glassbone-uninstall; do
+        as_root rm -f "$p/bin/$t"
+    done
+    remove_gui_files "$p"
+    as_root rm -rf "$p/lib/glassbone"
+    info "removed the previous install from $p"
+}
+
 install_tools() {
     step "Installing tools into ${PREFIX}"
+    if [ -n "$PREV_PREFIX" ] && [ "$PREV_PREFIX" != "$PREFIX" ]; then
+        remove_prefix_files "$PREV_PREFIX"
+    fi
     local t
     for t in "${TOOLS[@]}"; do
         as_root install -Dm755 "$BIN_DIR/$t" "$PREFIX/bin/$t"
@@ -374,25 +438,51 @@ install_tools() {
             as_root gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
         fi
         info "$PREFIX/bin/glassbone-ui (Glassbone Control Center)"
+    else
+        remove_gui_files "$PREFIX"
     fi
 
     # The Control Center looks for kernel/glassbone.ko and samples/ in /opt/glassbone.
     if [ "$SRC" != "$GB_DEFAULT_SRC" ] && [ ! -e "$GB_DEFAULT_SRC" ]; then
         if as_root ln -s "$SRC" "$GB_DEFAULT_SRC" 2>/dev/null; then
-            OPT_LINK=1
             info "$GB_DEFAULT_SRC -> $SRC"
         else
             warn "could not link $GB_DEFAULT_SRC; start glassbone-ui with GLASSBONE_ROOT=$SRC"
         fi
     fi
+    # Recorded every run (not only when created) so uninstall finds the link after re-installs.
+    if [ "$SRC" != "$GB_DEFAULT_SRC" ] && [ -L "$GB_DEFAULT_SRC" ] && [ "$(readlink "$GB_DEFAULT_SRC")" = "$SRC" ]; then
+        OPT_LINK=1
+    fi
 }
 
 dkms_remove_old() {
     local v
-    for v in $(dkms status -m glassbone 2>/dev/null | sed -n 's/^glassbone[,/] *\([^,:]*\).*/\1/p' | sort -u); do
-        info "removing DKMS glassbone/$v"
-        as_root dkms remove -m glassbone -v "$v" --all >/dev/null 2>&1 || true
-    done
+    if have dkms; then
+        for v in $(dkms status -m glassbone 2>/dev/null | sed -n 's/^glassbone[,/] *\([^,:]*\).*/\1/p' | sort -u); do
+            info "removing DKMS glassbone/$v"
+            as_root dkms remove -m glassbone -v "$v" --all >/dev/null 2>&1 || true
+        done
+    fi
+    as_root rm -rf /usr/src/glassbone-*
+}
+
+# Every install mode removes the artifacts of the others, so switching between
+# DKMS, --no-dkms and the immutable path never leaves a stale module that wins.
+remove_module_artifacts() {
+    dkms_remove_old
+    local ko="/lib/modules/${KVER}/extra/glassbone.ko"
+    if [ -e "$ko" ] && as_root rm -f "$ko" 2>/dev/null; then
+        as_root depmod -a "$KVER"
+    fi
+    if [ -f "$GB_MODULE_UNIT" ]; then
+        if have_systemd; then
+            as_root systemctl disable "$(basename "$GB_MODULE_UNIT")" >/dev/null 2>&1 || true
+        fi
+        as_root rm -f "$GB_MODULE_UNIT"
+    fi
+    as_root rm -rf "$PREFIX/lib/glassbone"
+    as_root rm -f "$GB_MODLOAD_FILE"
 }
 
 module_loaded() { grep -q '^glassbone ' /proc/modules; }
@@ -405,8 +495,9 @@ install_module_immutable() {
     as_root install -Dm644 "$SRC/kernel/glassbone.ko" "$ko"
     MODULE_MODE="insmod"
     if [ "$DO_AUTOLOAD" -eq 1 ] && have systemctl; then
-        local insmod
+        local insmod unit
         insmod="$(command -v insmod || echo /usr/bin/insmod)"
+        unit="$(basename "$GB_MODULE_UNIT")"
         {
             echo "[Unit]"
             echo "Description=Load the Glassbone kernel module (glassbone.ko)"
@@ -421,9 +512,14 @@ install_module_immutable() {
             echo "[Install]"
             echo "WantedBy=multi-user.target"
         } | as_root tee "$GB_MODULE_UNIT" >/dev/null
-        as_root systemctl daemon-reload
-        as_root systemctl enable "$(basename "$GB_MODULE_UNIT")" >/dev/null 2>&1
-        info "loads at boot ($(basename "$GB_MODULE_UNIT"); re-run the installer after kernel updates)"
+        if have_systemd; then
+            as_root systemctl daemon-reload
+        fi
+        if as_root systemctl enable "$unit" >/dev/null 2>&1; then
+            info "loads at boot (${unit}; re-run the installer after kernel updates)"
+        else
+            warn "could not enable ${unit}; load the module with: sudo insmod $ko"
+        fi
     fi
 }
 
@@ -448,12 +544,14 @@ load_module_now() {
 install_module() {
     [ "$DO_MODULE" -eq 1 ] || return 0
     step "Installing glassbone.ko"
-    if ! as_root test -w "/lib/modules/${KVER}"; then
+    remove_module_artifacts
+    # A kernel whose /lib/modules dir does not exist yet (headers only): judge by /lib/modules.
+    local modroot="/lib/modules/${KVER}"
+    [ -d "$modroot" ] || modroot="/lib/modules"
+    if ! as_root test -w "$modroot"; then
         install_module_immutable
     elif [ "$USE_DKMS" -eq 1 ] && have dkms; then
         local dsrc="/usr/src/glassbone-${VERSION}"
-        dkms_remove_old
-        as_root rm -rf "$dsrc"
         as_root install -d "$dsrc/kernel" "$dsrc/include"
         as_root cp "$SRC"/kernel/Kbuild "$SRC"/kernel/*.c "$SRC"/kernel/*.h "$SRC"/kernel/*.S "$dsrc/kernel/"
         as_root cp "$SRC"/include/*.h "$dsrc/include/"
@@ -477,8 +575,21 @@ install_module() {
     load_module_now
 }
 
+remove_binfmt() {
+    if [ -e "$BINFMT_MNT/$GB_BINFMT_NAME" ]; then
+        echo -1 | as_root tee "$BINFMT_MNT/$GB_BINFMT_NAME" >/dev/null || true
+    fi
+    if [ -e "$GB_BINFMT_FILE" ]; then
+        as_root rm -f "$GB_BINFMT_FILE"
+        info "removed the binfmt_misc handler from an earlier install (--no-binfmt)"
+    fi
+}
+
 install_binfmt() {
-    [ "$DO_BINFMT" -eq 1 ] || return 0
+    if [ "$DO_BINFMT" -ne 1 ]; then
+        remove_binfmt
+        return 0
+    fi
     step "Registering Windows .exe files with binfmt_misc"
     local gbexec="$PREFIX/bin/gbexec"
     printf ':%s:M::MZ::%s:\n' "$GB_BINFMT_NAME" "$gbexec" | as_root tee "$GB_BINFMT_FILE" >/dev/null
@@ -513,7 +624,7 @@ install_sysroot() {
         have wimextract || die "wimextract not found: install wimlib (wimtools / wimlib-utils) to use --iso"
         local extra=()
         [ "$FULL_SYSROOT" -eq 1 ] && extra=(--full)
-        as_root "$PREFIX/bin/gbctl" import-iso "$ISO" "$root" "${extra[@]}"
+        as_root "$PREFIX/bin/gbctl" import-iso "$ISO" "$root" ${extra[@]+"${extra[@]}"}
     fi
     if [ -d "$root/System32" ]; then
         # shellcheck disable=SC2016 # expanded later by the login shell, not here
@@ -526,9 +637,19 @@ install_sysroot() {
 }
 
 install_scmd() {
-    [ "$WITH_SCMD" -eq 1 ] || return 0
+    if [ "$WITH_SCMD" -ne 1 ]; then
+        # Turning it off on a re-run must really close the 0666 driver-loader socket.
+        if [ -f "$GB_SCMD_UNIT" ]; then
+            if have_systemd; then
+                as_root systemctl disable --now gbscmd.service >/dev/null 2>&1 || true
+            fi
+            as_root rm -f "$GB_SCMD_UNIT"
+            info "disabled gbscmd.service from an earlier install"
+        fi
+        return 0
+    fi
     step "Enabling the gbscmd driver-loader service"
-    have systemctl || die "--with-scmd needs systemd"
+    have_systemd || die "--with-scmd needs a running systemd"
     warn "gbscmd lets every local user load Ring-0 drivers; use it only on a trusted machine"
     sed "s#/usr/local/bin/gbscmd#$PREFIX/bin/gbscmd#" "$SRC/packaging/gbscmd.service" \
         | as_root tee "$GB_SCMD_UNIT" >/dev/null
@@ -554,7 +675,9 @@ write_conf() {
 
 summary() {
     step "${C_GREEN}Glassbone ${VERSION} is installed${C_OFF}"
-    [ "$DO_GUI" -eq 1 ] && info "Control Center:  glassbone-ui   (or 'Glassbone Control Center' in your app menu)"
+    if [ "$DO_GUI" -eq 1 ]; then
+        info "Control Center:  glassbone-ui   (or 'Glassbone Control Center' in your app menu)"
+    fi
     info "Run a program:   ./program.exe   or   gbexec program.exe"
     info "Load a driver:   sudo gbctl load driver.sys"
     if [ ! -d "$(sysroot_dir)/System32" ]; then
