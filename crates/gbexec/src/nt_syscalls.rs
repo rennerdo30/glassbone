@@ -2467,7 +2467,8 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
 
     if trace_files_enabled() {
         let low = raw_name.to_ascii_lowercase();
-        if low.ends_with(".dll")
+        if trace_files_verbose()
+            || low.ends_with(".dll")
             || low.ends_with(".sys")
             || low.contains("battleye")
             || low.contains("beclient")
@@ -3381,9 +3382,39 @@ fn nt_set_information_file(args: &[u64; 11]) -> i32 {
     })
 }
 
+fn stable_volume_serial(vol_path: Option<&PathBuf>) -> u32 {
+    static MACHINE_HASH: OnceLock<u32> = OnceLock::new();
+    let base = *MACHINE_HASH.get_or_init(|| {
+        let mid = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
+        let mut h = 0x811c_9dc5u32;
+        for b in mid.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        if h == 0 { 0x1234_5678 } else { h }
+    });
+    // Distinguish C:\ (sysroot / drive_c) vs Z:\ (Linux root) deterministically without
+    // depending on Linux's boot-order-dependent anonymous st_dev minor numbers.
+    let salt: u32 = match vol_path.and_then(|p| p.to_str()) {
+        Some(s) if s.contains("glassbone-sysroot") || s.contains("drive_c") => 0x4300_0001,
+        _ => 0x5A00_0002,
+    };
+    base ^ salt
+}
+
 fn trace_files_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_FILES").is_some())
+}
+
+fn trace_files_verbose() -> bool {
+    static VERBOSE: OnceLock<bool> = OnceLock::new();
+    *VERBOSE.get_or_init(|| std::env::var("GLASSBONE_TRACE_FILES").is_ok_and(|v| v == "2"))
+}
+
+fn trace_errors_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_ERRORS").is_some())
 }
 
 fn nt_query_information_by_name(args: &[u64; 11]) -> i32 {
@@ -3531,37 +3562,65 @@ fn nt_query_attributes_file(args: &[u64; 11], full: bool) -> i32 {
 }
 
 fn win_wildcard_match(pattern: &str, name: &str) -> bool {
-    if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
+    if pattern.is_empty() || pattern == "*" || pattern == "*.*" || pattern == "<\"<" {
         return true;
     }
     let p: Vec<u8> = pattern.to_ascii_lowercase().into_bytes();
     let s: Vec<u8> = name.to_ascii_lowercase().into_bytes();
-    let (mut pi, mut si) = (0usize, 0usize);
-    let (mut star_p, mut star_s) = (None::<usize>, 0usize);
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == b'>' || p[pi] == s[si]) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && (p[pi] == b'*' || p[pi] == b'<') {
-            star_p = Some(pi);
-            star_s = si;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_s += 1;
-            si = star_s;
-        } else {
-            return false;
+    let plen = p.len();
+    let slen = s.len();
+    let last_dot = s.iter().rposition(|&c| c == b'.');
+
+    // Exact Windows NT FsRtlIsNameInExpression / MS-FSA 2.1.4.4 DP matcher:
+    //   '*' : 0+ any characters
+    //   '?' : any 1 character
+    //   '<' (DOS_STAR): 0+ characters, stopping before the final '.' in name
+    //   '>' (DOS_QM)  : 1 character != '.', or 0 chars before '.' or at end
+    //   '"' (DOS_DOT) : literal '.', or 0 chars before '.' or at end
+    let mut next_row = vec![false; slen + 1];
+    let mut cur_row = vec![false; slen + 1];
+    next_row[slen] = true;
+
+    for i in (0..plen).rev() {
+        cur_row.fill(false);
+        let pc = p[i];
+        for j in (0..=slen).rev() {
+            cur_row[j] = match pc {
+                b'*' => next_row[j] || (j < slen && cur_row[j + 1]),
+                b'<' => {
+                    next_row[j]
+                        || (j < slen
+                            && (s[j] != b'.' || last_dot.is_some_and(|ld| j < ld))
+                            && cur_row[j + 1])
+                }
+                b'"' => {
+                    if j == slen {
+                        next_row[j]
+                    } else if s[j] == b'.' {
+                        next_row[j + 1] || next_row[j]
+                    } else {
+                        false
+                    }
+                }
+                b'>' => {
+                    if j == slen || s[j] == b'.' {
+                        next_row[j]
+                    } else {
+                        next_row[j + 1]
+                    }
+                }
+                b'?' => j < slen && next_row[j + 1],
+                c => j < slen && s[j] == c && next_row[j + 1],
+            };
         }
+        core::mem::swap(&mut cur_row, &mut next_row);
     }
-    while pi < p.len() && (p[pi] == b'*' || p[pi] == b'<' || p[pi] == b'"') {
-        pi += 1;
-    }
-    pi == p.len()
+    next_row[0]
 }
 
 fn nt_query_directory_file(args: &[u64; 11], is_ex: bool) -> i32 {
     let h = args[0];
+    let ev_h = args[1];
     let iosb = args[4] as *mut IoStatusBlock;
     let buf = args[5] as *mut u8;
     let len = (args[6] as u32) as usize;
@@ -3573,10 +3632,10 @@ fn nt_query_directory_file(args: &[u64; 11], is_ex: bool) -> i32 {
         ((args[8] & 0xFF) != 0, (args[10] & 0xFF) != 0)
     };
     let pattern = read_unicode_string(args[9] as *const UnicodeString).unwrap_or_default();
-    if buf.is_null() || len < 64 {
+    if buf.is_null() || len < 16 {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    with_nt(|st| {
+    let status = with_nt(|st| {
         let Some(NtObject::File {
             path,
             dir_entries,
@@ -3601,6 +3660,16 @@ fn nt_query_directory_file(args: &[u64; 11], is_ex: bool) -> i32 {
                     }
                 }
             }
+            if trace_files_enabled() {
+                eprintln!(
+                    "[gbexec-file] QDIR '{}' pat='{}' class={} single={} -> {} entries",
+                    path.display(),
+                    pattern,
+                    class,
+                    return_single,
+                    dir_entries.len()
+                );
+            }
         }
         if *dir_cursor >= dir_entries.len() {
             let st_code = if first_scan && dir_entries.is_empty() {
@@ -3611,63 +3680,102 @@ fn nt_query_directory_file(args: &[u64; 11], is_ex: bool) -> i32 {
             write_iosb(iosb, st_code, 0);
             return st_code;
         }
-        let ent = &dir_entries[*dir_cursor];
-        *dir_cursor += 1;
-        let name = ent.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let meta = std::fs::metadata(ent).ok();
-        let fsize = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = meta
-            .as_ref()
-            .map(|m| unix_secs_to_filetime(m.mtime()))
-            .unwrap_or_else(current_filetime);
-        let attrs: u32 = if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            0x10
-        } else {
-            0x80
-        };
         let hdr_off = match class {
             1 => 64,   // FileDirectoryInformation
             2 => 68,   // FileFullDirectoryInformation
             3 => 94,   // FileBothDirectoryInformation
-            37 => 104, // FileIdBothDirectoryInformation
             12 => 12,  // FileNamesInformation
+            37 => 104, // FileIdBothDirectoryInformation
+            38 => 80,  // FileIdFullDirectoryInformation
+            60 => 88,  // FileIdExtdDirectoryInformation
+            63 => 114, // FileIdExtdBothDirectoryInformation
             _ => 94,
         };
-        let need = hdr_off + units.len() * 2;
-        if len < need {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        unsafe {
-            ptr::write_bytes(buf, 0, need);
-            if class == 12 {
-                ptr::copy_nonoverlapping(
-                    ((units.len() * 2) as u32).to_le_bytes().as_ptr(),
-                    buf.add(8),
-                    4,
-                );
+        let mut offset = 0usize;
+        let mut prev_entry_off: Option<usize> = None;
+        let mut wrote_any = false;
+        while *dir_cursor < dir_entries.len() {
+            let entry_off = if wrote_any { (offset + 7) & !7 } else { 0 };
+            let ent = &dir_entries[*dir_cursor];
+            let name = ent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let need = hdr_off + units.len() * 2;
+            if entry_off + need > len {
+                if !wrote_any {
+                    return STATUS_BUFFER_OVERFLOW;
+                }
+                break;
+            }
+            if let Some(prev) = prev_entry_off {
+                let delta = (entry_off - prev) as u32;
+                unsafe {
+                    ptr::copy_nonoverlapping(delta.to_le_bytes().as_ptr(), buf.add(prev), 4);
+                }
+            }
+            let meta = std::fs::metadata(ent).ok();
+            let fsize = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let alloc_sz = (fsize + 4095) & !4095;
+            let mtime = meta
+                .as_ref()
+                .map(|m| unix_secs_to_filetime(m.mtime()))
+                .unwrap_or_else(current_filetime);
+            let ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+            let attrs: u32 = if meta.as_ref().is_some_and(|m| m.is_dir()) {
+                0x10
             } else {
-                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(8), 8);
-                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(16), 8);
-                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(24), 8);
-                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(32), 8);
-                ptr::copy_nonoverlapping(fsize.to_le_bytes().as_ptr(), buf.add(40), 8);
-                ptr::copy_nonoverlapping(fsize.to_le_bytes().as_ptr(), buf.add(48), 8);
-                ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), buf.add(56), 4);
-                ptr::copy_nonoverlapping(
-                    ((units.len() * 2) as u32).to_le_bytes().as_ptr(),
-                    buf.add(60),
-                    4,
-                );
+                0x80
+            };
+            unsafe {
+                let dst = buf.add(entry_off);
+                ptr::write_bytes(dst, 0, need);
+                if class == 12 {
+                    ptr::copy_nonoverlapping(
+                        ((units.len() * 2) as u32).to_le_bytes().as_ptr(),
+                        dst.add(8),
+                        4,
+                    );
+                } else {
+                    ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), dst.add(8), 8);
+                    ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), dst.add(16), 8);
+                    ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), dst.add(24), 8);
+                    ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), dst.add(32), 8);
+                    ptr::copy_nonoverlapping(fsize.to_le_bytes().as_ptr(), dst.add(40), 8);
+                    ptr::copy_nonoverlapping(alloc_sz.to_le_bytes().as_ptr(), dst.add(48), 8);
+                    ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), dst.add(56), 4);
+                    ptr::copy_nonoverlapping(
+                        ((units.len() * 2) as u32).to_le_bytes().as_ptr(),
+                        dst.add(60),
+                        4,
+                    );
+                    match class {
+                        37 => {
+                            ptr::copy_nonoverlapping(ino.to_le_bytes().as_ptr(), dst.add(96), 8);
+                        }
+                        38 | 60 | 63 => {
+                            ptr::copy_nonoverlapping(ino.to_le_bytes().as_ptr(), dst.add(72), 8);
+                        }
+                        _ => {}
+                    }
+                }
+                for (i, &u) in units.iter().enumerate() {
+                    ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), dst.add(hdr_off + i * 2), 2);
+                }
             }
-            for (i, &u) in units.iter().enumerate() {
-                ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), buf.add(hdr_off + i * 2), 2);
+            prev_entry_off = Some(entry_off);
+            offset = entry_off + need;
+            wrote_any = true;
+            *dir_cursor += 1;
+            if return_single {
+                break;
             }
         }
-        let _ = return_single;
-        write_iosb(iosb, STATUS_SUCCESS, need);
+        write_iosb(iosb, STATUS_SUCCESS, offset);
         STATUS_SUCCESS
-    })
+    });
+    if ev_h != 0 {
+        let _ = set_event(ev_h);
+    }
+    status
 }
 
 fn nt_create_section(args: &[u64; 11]) -> i32 {
@@ -7551,6 +7659,40 @@ fn post_iocp_and_wake(iocp: &IocpQueue, pkt: (u64, u64, i32, usize)) {
 
 /// Dispatch any trapped Windows NT `syscall` by its dynamically scanned `ntdll.dll` export name.
 pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
+    let st = dispatch_nt_syscall_inner(name, raw_ssn, args);
+    if trace_errors_enabled() && st < 0 {
+        let u = st as u32;
+        // Skip routine probe/enumeration/query-size statuses to keep trace readable.
+        let benign = matches!(
+            u,
+            0x8000_0005 // STATUS_BUFFER_OVERFLOW
+            | 0x8000_0006 // STATUS_NO_MORE_FILES
+            | 0x8000_001A // STATUS_NO_MORE_ENTRIES
+            | 0xC000_0004 // STATUS_INFO_LENGTH_MISMATCH
+            | 0xC000_0023 // STATUS_BUFFER_TOO_SMALL
+        ) || (u == 0xC000_0034
+            && matches!(
+                name,
+                "NtOpenKey"
+                    | "NtOpenKeyEx"
+                    | "NtQueryValueKey"
+                    | "NtQueryAttributesFile"
+                    | "NtQueryFullAttributesFile"
+                    | "NtQueryInformationByName"
+                    | "NtOpenFile"
+                    | "NtCreateFile"
+            ));
+        if !benign {
+            eprintln!(
+                "[gbexec-err] {name}(a0={:#x}, a1={:#x}, a2={:#x}) -> {u:#010x}",
+                args[0], args[1], args[2]
+            );
+        }
+    }
+    st
+}
+
+fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
     if let Some(st) = crate::d3dkmt::dispatch_nt_gdi_dddi(name, args) {
         return st;
     }
@@ -8073,11 +8215,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 match class {
                     1 if len >= 18 => {
                         // FileFsVolumeInformation: VolumeCreationTime(8), VolumeSerialNumber(4), VolumeLabelLength(4), SupportsObjects(1)
-                        let serial = if vol_dev != 0 {
-                            (vol_dev as u32) ^ ((vol_dev >> 32) as u32) ^ 0x1234_5678
-                        } else {
-                            0x1234_5678u32
-                        };
+                        let _ = vol_dev;
+                        let serial = stable_volume_serial(vol_path.as_ref());
                         unsafe {
                             ptr::copy_nonoverlapping(serial.to_le_bytes().as_ptr(), buf.add(8), 4);
                         }
@@ -13855,5 +13994,23 @@ mod nt_core_tests {
 
         srv.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn nt_wildcard_matches_dos_dot_star_and_qm() {
+        // KernelBase!FindFirstFileExW("*.pkg") passes '<"pkg' (DOS_STAR + DOS_DOT + "pkg").
+        assert!(win_wildcard_match("<\"pkg", "w64_battery_056f_0.pkg"));
+        assert!(win_wildcard_match("<\"pkg", "foo.bar.pkg"));
+        assert!(!win_wildcard_match("<\"pkg", "foo_pkg"));
+        assert!(!win_wildcard_match("<\"pkg", "w64_battery_056f_0.txt"));
+        assert!(win_wildcard_match("*.pkg", "w64_battery_056f_0.pkg"));
+        assert!(win_wildcard_match("<\"<", "readme"));
+        assert!(win_wildcard_match("<\"<", "a.b"));
+        assert!(win_wildcard_match("foo\"", "foo"));
+        assert!(win_wildcard_match("foo\"", "foo."));
+        assert!(!win_wildcard_match("foo\"", "foo.txt"));
+        assert!(win_wildcard_match("foo>>>.txt", "foo.txt"));
+        assert!(win_wildcard_match("foo>>>.txt", "foo12.txt"));
+        assert!(!win_wildcard_match("foo>>>.txt", "foo1234.txt"));
     }
 }

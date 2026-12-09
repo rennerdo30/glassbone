@@ -1626,7 +1626,44 @@ unsafe extern "win64" fn ws2_sendto(
     tolen: i32,
 ) -> i32 {
     let _g = SudGuard::enter();
-    unsafe { posix_sendto(s as i32, buf, len.max(0) as usize, flags, to, tolen as u32) as i32 }
+    let mut tmp = [0u8; 128];
+    let (to_ptr, to_len) = if !to.is_null() && tolen >= 2 {
+        let copy_len = (tolen as usize).min(tmp.len());
+        unsafe { core::ptr::copy_nonoverlapping(to as *const u8, tmp.as_mut_ptr(), copy_len) };
+        let fam = u16::from_le_bytes([tmp[0], tmp[1]]);
+        if fam == 23 {
+            let lf = 10u16.to_le_bytes();
+            tmp[0] = lf[0];
+            tmp[1] = lf[1];
+        }
+        (tmp.as_ptr() as *const c_void, copy_len as u32)
+    } else {
+        (to, tolen.max(0) as u32)
+    };
+    const MSG_NOSIGNAL: i32 = 0x4000;
+    let n = unsafe {
+        posix_sendto(
+            s as i32,
+            buf,
+            len.max(0) as usize,
+            flags | MSG_NOSIGNAL,
+            to_ptr,
+            to_len,
+        )
+    };
+    if n < 0 {
+        let err = unsafe { *errno_location() };
+        if err == 11
+            && let Ok(mut g) = wsa_watches().lock()
+            && let Some(w) = g.get_mut(&(s as i32))
+        {
+            w.fired &= !0x02;
+        }
+        set_wsa_err(posix_errno_to_wsa(err));
+        -1
+    } else {
+        n as i32
+    }
 }
 
 unsafe extern "win64" fn ws2_recvfrom(
@@ -1638,7 +1675,7 @@ unsafe extern "win64" fn ws2_recvfrom(
     fromlen: *mut i32,
 ) -> i32 {
     let _g = SudGuard::enter();
-    unsafe {
+    let n = unsafe {
         posix_recvfrom(
             s as i32,
             buf,
@@ -1646,8 +1683,229 @@ unsafe extern "win64" fn ws2_recvfrom(
             flags,
             from,
             fromlen as *mut u32,
-        ) as i32
+        )
+    };
+    if n < 0 {
+        let err = unsafe { *errno_location() };
+        if err == 11
+            && let Ok(mut g) = wsa_watches().lock()
+            && let Some(w) = g.get_mut(&(s as i32))
+        {
+            w.fired &= !0x01;
+        }
+        set_wsa_err(posix_errno_to_wsa(err));
+        -1
+    } else {
+        if !from.is_null() {
+            let b = from as *mut u8;
+            let fam = unsafe { u16::from_le_bytes([*b, *b.add(1)]) };
+            if fam == 10 {
+                let wf = 23u16.to_le_bytes();
+                unsafe {
+                    *b = wf[0];
+                    *b.add(1) = wf[1];
+                }
+            }
+        }
+        n as i32
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ws2_wsa_send_to(
+    s: u64,
+    bufs: *const WsaBuf,
+    cnt: u32,
+    sent_out: *mut u32,
+    flags: u32,
+    to: *const c_void,
+    tolen: i32,
+    ovl: *mut WinOverlapped,
+    comp: *mut c_void,
+) -> i32 {
+    if to.is_null() || tolen <= 0 {
+        return unsafe { ws2_wsa_send(s, bufs, cnt, sent_out, flags, ovl, comp) };
+    }
+    let _g = SudGuard::enter();
+    if bufs.is_null() || cnt == 0 {
+        if !sent_out.is_null() {
+            unsafe { *sent_out = 0 };
+        }
+        return 0;
+    }
+    let mut flat = Vec::new();
+    for i in 0..(cnt.min(64) as usize) {
+        let b = unsafe { &*bufs.add(i) };
+        if !b.buf.is_null() && b.len > 0 {
+            flat.extend_from_slice(unsafe { core::slice::from_raw_parts(b.buf, b.len as usize) });
+        }
+    }
+    let rc = unsafe {
+        ws2_sendto(
+            s,
+            flat.as_ptr() as *const c_void,
+            flat.len() as i32,
+            flags as i32,
+            to,
+            tolen,
+        )
+    };
+    if rc < 0 {
+        return -1;
+    }
+    if !sent_out.is_null() {
+        unsafe { *sent_out = rc as u32 };
+    }
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = rc as usize;
+            let ev = (*ovl).h_event;
+            if (ev & !1) != 0 {
+                crate::nt_syscalls::set_event(ev & !1);
+            }
+            if (ev & 1) == 0 {
+                crate::nt_syscalls::post_socket_iocp(s, ovl as u64, 0, rc as usize, true);
+            }
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ws2_wsa_recv_from(
+    s: u64,
+    bufs: *const WsaBuf,
+    cnt: u32,
+    recvd_out: *mut u32,
+    flags: *mut u32,
+    from: *mut c_void,
+    fromlen: *mut i32,
+    ovl: *mut WinOverlapped,
+    comp: *mut c_void,
+) -> i32 {
+    if from.is_null() || fromlen.is_null() {
+        return unsafe { ws2_wsa_recv(s, bufs, cnt, recvd_out, flags, ovl, comp) };
+    }
+    let _g = SudGuard::enter();
+    if bufs.is_null() || cnt == 0 {
+        if !recvd_out.is_null() {
+            unsafe { *recvd_out = 0 };
+        }
+        return 0;
+    }
+    let b = unsafe { &*bufs };
+    if b.buf.is_null() || b.len == 0 {
+        if !recvd_out.is_null() {
+            unsafe { *recvd_out = 0 };
+        }
+        return 0;
+    }
+    const MSG_DONTWAIT: i32 = 0x40;
+    let in_flags = if !flags.is_null() {
+        unsafe { *flags as i32 }
+    } else {
+        0
+    };
+    let rflags = in_flags | if !ovl.is_null() { MSG_DONTWAIT } else { 0 };
+    let rc = unsafe { ws2_recvfrom(s, b.buf as *mut c_void, b.len as i32, rflags, from, fromlen) };
+    if rc < 0 {
+        let wsa = ws2_wsa_get_last_error();
+        if wsa == 10035 && !ovl.is_null() {
+            const SYS_DUP: i64 = 32;
+            const SYS_CLOSE: i64 = 3;
+            unsafe {
+                (*ovl).internal = 0x103;
+                (*ovl).internal_high = 0;
+                let ev = (*ovl).h_event & !1;
+                if ev != 0 {
+                    crate::nt_syscalls::reset_event(ev);
+                }
+            }
+            let dup_fd = unsafe { crate::runtime::syscall(SYS_DUP, s as i32) as i32 };
+            let buf_addr = b.buf as usize;
+            let buf_len = b.len as usize;
+            let from_addr = from as usize;
+            let fromlen_addr = fromlen as usize;
+            let ovl_addr = ovl as usize;
+            if dup_fd >= 0 {
+                let _ = std::thread::Builder::new()
+                    .name("gb-wsa-recvfrom".into())
+                    .spawn(move || {
+                        let mut pfd = PollFd {
+                            fd: dup_fd,
+                            events: 0x0001,
+                            revents: 0,
+                        };
+                        let _ = unsafe { posix_poll(&mut pfd, 1, 60_000) };
+                        let got = unsafe {
+                            posix_recvfrom(
+                                dup_fd,
+                                buf_addr as *mut c_void,
+                                buf_len,
+                                0,
+                                from_addr as *mut c_void,
+                                fromlen_addr as *mut u32,
+                            )
+                        };
+                        unsafe { crate::runtime::syscall(SYS_CLOSE, dup_fd) };
+                        if got >= 0 && from_addr != 0 {
+                            let fb = from_addr as *mut u8;
+                            let fam = unsafe { u16::from_le_bytes([*fb, *fb.add(1)]) };
+                            if fam == 10 {
+                                let wf = 23u16.to_le_bytes();
+                                unsafe {
+                                    *fb = wf[0];
+                                    *fb.add(1) = wf[1];
+                                }
+                            }
+                        }
+                        let (status, bytes) = if got >= 0 {
+                            (0i32, got as usize)
+                        } else {
+                            (0xC000_020Du32 as i32, 0usize)
+                        };
+                        let o = ovl_addr as *mut WinOverlapped;
+                        unsafe {
+                            (*o).internal_high = bytes;
+                            (*o).internal = (status as u32) as usize;
+                            let ev = (*o).h_event;
+                            if (ev & !1) != 0 {
+                                crate::nt_syscalls::set_event(ev & !1);
+                            }
+                            if (ev & 1) == 0 {
+                                crate::nt_syscalls::post_socket_iocp(
+                                    s,
+                                    ovl_addr as u64,
+                                    status,
+                                    bytes,
+                                    false,
+                                );
+                            }
+                        }
+                    });
+            }
+            set_wsa_err(997); // WSA_IO_PENDING
+        }
+        return -1;
+    }
+    if !recvd_out.is_null() {
+        unsafe { *recvd_out = rc as u32 };
+    }
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = rc as usize;
+            let ev = (*ovl).h_event;
+            if (ev & !1) != 0 {
+                crate::nt_syscalls::set_event(ev & !1);
+            }
+            if (ev & 1) == 0 {
+                crate::nt_syscalls::post_socket_iocp(s, ovl as u64, 0, rc as usize, true);
+            }
+        }
+    }
+    0
 }
 
 unsafe extern "win64" fn ws2_getsockname(s: u64, name: *mut c_void, namelen: *mut i32) -> i32 {
@@ -2800,12 +3058,10 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
             ImportSymbol::Name("WSASocketW") | ImportSymbol::Name("WSASocketA") => {
                 ws2_wsa_socket_w as *const () as usize
             }
-            ImportSymbol::Name("WSASend") | ImportSymbol::Name("WSASendTo") => {
-                ws2_wsa_send as *const () as usize
-            }
-            ImportSymbol::Name("WSARecv") | ImportSymbol::Name("WSARecvFrom") => {
-                ws2_wsa_recv as *const () as usize
-            }
+            ImportSymbol::Name("WSASend") => ws2_wsa_send as *const () as usize,
+            ImportSymbol::Name("WSASendTo") => ws2_wsa_send_to as *const () as usize,
+            ImportSymbol::Name("WSARecv") => ws2_wsa_recv as *const () as usize,
+            ImportSymbol::Name("WSARecvFrom") => ws2_wsa_recv_from as *const () as usize,
             ImportSymbol::Name("WSAPoll") => ws2_wsa_poll as *const () as usize,
             ImportSymbol::Name("WSACreateEvent") => ws2_wsa_create_event as *const () as usize,
             ImportSymbol::Name("WSACloseEvent") => ws2_wsa_close_event as *const () as usize,
