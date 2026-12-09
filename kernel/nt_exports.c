@@ -2649,7 +2649,8 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 	while (!gb_try_consume_dispatcher_object(object)) {
 		if (has_timeout && ktime_get_ns() >= deadline_ns)
 			return STATUS_TIMEOUT;
-		if (signal_pending(current) || kthread_should_stop())
+		if (signal_pending(current) ||
+		    ((current->flags & PF_KTHREAD) && kthread_should_stop()))
 			return STATUS_ALERTED;
 		usleep_range(500, 1000);
 	}
@@ -2727,7 +2728,8 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 			return STATUS_TIMEOUT;
 		if (has_timeout && ktime_get_ns() >= deadline_ns)
 			return STATUS_TIMEOUT;
-		if (signal_pending(current) || kthread_should_stop())
+		if (signal_pending(current) ||
+		    ((current->flags & PF_KTHREAD) && kthread_should_stop()))
 			return STATUS_ALERTED;
 		usleep_range(500, 1000);
 	}
