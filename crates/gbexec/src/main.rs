@@ -81,6 +81,7 @@ const SIGSYS: i32 = 31;
 const SA_SIGINFO: u64 = 0x0000_0004;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 
 const SYS_RT_SIGACTION: i64 = 13;
@@ -392,9 +393,77 @@ fn resolve_canonical_ssn(raw_ssn: u32) -> u32 {
     raw_ssn
 }
 
+thread_local! {
+    static TL_IN_SYSCALL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TL_SYSCALL_SSN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    static TL_SYSCALL_RIP: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static TL_SYSCALL_RSP: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static TL_SYSCALL_A0: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+struct SyscallTraceGuard;
+impl Drop for SyscallTraceGuard {
+    fn drop(&mut self) {
+        TL_IN_SYSCALL.set(false);
+    }
+}
+
 unsafe extern "C" fn gb_sigusr1_handler(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
     let prev = TRACE_SYSCALLS.load(Ordering::Relaxed);
     TRACE_SYSCALLS.store(u8::from(prev == 0), Ordering::Relaxed);
+}
+
+unsafe extern "C" fn gb_sigusr2_handler(_sig: i32, _info: *mut c_void, uctx: *mut c_void) {
+    let prev_sud = sud_swap(SUD_ALLOW);
+    let tid = unsafe { syscall(SYS_GETTID, 0, 0, 0, 0, 0, 0) } as u32;
+    let uc = unsafe { &*(uctx as *const UContext) };
+    let in_sys = TL_IN_SYSCALL.get();
+    let (win_rip, win_rsp, sys_desc) = if in_sys {
+        let ssn = TL_SYSCALL_SSN.get();
+        let name = resolve_ssn_name(ssn).unwrap_or("unknown");
+        let a0 = TL_SYSCALL_A0.get();
+        (
+            TL_SYSCALL_RIP.get(),
+            TL_SYSCALL_RSP.get(),
+            format!("{name}(a0={a0:#x})"),
+        )
+    } else {
+        (
+            uc.uc_mcontext.gregs[REG_RIP] as u64,
+            uc.uc_mcontext.gregs[REG_RSP] as u64,
+            String::from("user"),
+        )
+    };
+    let fmt_addr = |addr: u64| -> String {
+        if let Some((m, base, _)) = nt_syscalls::find_image_for_addr(addr) {
+            format!("{m}+0x{:x}", addr - base)
+        } else {
+            format!("{addr:#x}")
+        }
+    };
+    let mut frames = Vec::new();
+    if win_rsp > 0x1_0000 && (win_rsp & 7) == 0 {
+        let max_bytes = 0x1000usize.min(0x10000 - ((win_rsp as usize) & 0xFFFF));
+        let slots = max_bytes / 8;
+        for i in 0..slots {
+            let v = unsafe { *((win_rsp as *const u64).add(i)) };
+            if v > 0x1_0000
+                && let Some((m, base, _)) = nt_syscalls::find_image_for_addr(v)
+            {
+                frames.push(format!("{m}+0x{:x}", v - base));
+                if frames.len() >= 14 {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "[gbexec-bt] tid={tid} (0x{tid:x}) sys={sys_desc} rip={} rsp={win_rsp:#x} bt=[{}]",
+        fmt_addr(win_rip),
+        frames.join(", ")
+    );
+    sud_set(prev_sud);
 }
 
 #[unsafe(naked)]
@@ -1111,6 +1180,12 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     // Windows KiSystemCall64 masks EAX to 14 bits (stripping wow64cpu turbo-thunk high bits e.g. 0x7000e -> 0x000e).
     let raw_ssn = (uc.uc_mcontext.gregs[REG_RAX] as u32) & 0x3FFF;
     let ssn = resolve_canonical_ssn(raw_ssn);
+    TL_SYSCALL_SSN.set(raw_ssn);
+    TL_SYSCALL_RIP.set(uc.uc_mcontext.gregs[REG_RIP] as u64);
+    TL_SYSCALL_RSP.set(uc.uc_mcontext.gregs[REG_RSP] as u64);
+    TL_SYSCALL_A0.set(uc.uc_mcontext.gregs[REG_R10] as u64);
+    TL_IN_SYSCALL.set(true);
+    let _sys_guard = SyscallTraceGuard;
     let mut args = [0u64; 11];
     args[0] = uc.uc_mcontext.gregs[REG_R10] as u64;
     args[1] = uc.uc_mcontext.gregs[REG_RDX] as u64;
@@ -3406,7 +3481,13 @@ fn main() -> ExitCode {
     }
     let usr1_sa = KernelSigAction {
         handler: gb_sigusr1_handler,
-        flags: SA_SIGINFO | SA_RESTORER,
+        flags: SA_SIGINFO | SA_RESTORER | SA_RESTART,
+        restorer: gb_sigreturn_restorer,
+        mask: 0,
+    };
+    let usr2_sa = KernelSigAction {
+        handler: gb_sigusr2_handler,
+        flags: SA_SIGINFO | SA_RESTORER | SA_RESTART,
         restorer: gb_sigreturn_restorer,
         mask: 0,
     };
@@ -3415,6 +3496,13 @@ fn main() -> ExitCode {
             SYS_RT_SIGACTION,
             10i32, // SIGUSR1
             &usr1_sa as *const KernelSigAction,
+            0usize,
+            8usize,
+        );
+        syscall(
+            SYS_RT_SIGACTION,
+            12i32, // SIGUSR2
+            &usr2_sa as *const KernelSigAction,
             0usize,
             8usize,
         );

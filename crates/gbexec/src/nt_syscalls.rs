@@ -9753,28 +9753,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                             // +0x28 dwMode, +0x2C dwInterface (alt/enum).
                             let mut func_name = String::from("RNG");
                             if !in_buf.is_null() && in_len >= 48 {
-                                let mut fn_off_b = [0u8; 8];
-                                unsafe {
-                                    ptr::copy_nonoverlapping(
-                                        in_buf.add(0x18),
-                                        fn_off_b.as_mut_ptr(),
-                                        8,
-                                    );
-                                }
-                                let fn_off = u64::from_le_bytes(fn_off_b) as usize;
-                                if fn_off >= 48 && fn_off + 2 <= in_len {
-                                    let units = unsafe {
-                                        core::slice::from_raw_parts(
-                                            in_buf.add(fn_off) as *const u16,
-                                            (in_len - fn_off) / 2,
-                                        )
-                                    };
-                                    let end =
-                                        units.iter().position(|&c| c == 0).unwrap_or(units.len());
-                                    let s = String::from_utf16_lossy(&units[..end]);
-                                    if !s.is_empty() {
-                                        func_name = s;
-                                    }
+                                let raw_in = unsafe { core::slice::from_raw_parts(in_buf, in_len) };
+                                if let Some(s) = parse_ksec_cng_func_name(raw_in) {
+                                    func_name = s;
                                 }
                             }
                             let mut req_iface = 0u32;
@@ -14872,6 +14853,32 @@ fn handle_scm_alpc_message(
     STATUS_SUCCESS
 }
 
+/// Parse the optional UTF-16LE `pszFunction` offset from a KsecDD `IOCTL_KSEC_CNG_DISPATCH`
+/// (`0x00390400`, func `0x00020000` / `BCryptResolveProviders`) request buffer.
+/// Windows encodes `NULL` string pointers as `u64::MAX` (`0xFFFF_FFFF_FFFF_FFFF`); checked
+/// arithmetic ensures `u64::MAX` never wraps past the bounds check.
+fn parse_ksec_cng_func_name(in_buf: &[u8]) -> Option<String> {
+    if in_buf.len() < 48 {
+        return None;
+    }
+    let fn_off_u64 = u64::from_le_bytes(in_buf[0x18..0x20].try_into().ok()?);
+    let fn_off = usize::try_from(fn_off_u64).ok()?;
+    if fn_off < 48 || fn_off.checked_add(2).is_none_or(|end| end > in_buf.len()) {
+        return None;
+    }
+    let tail = &in_buf[fn_off..];
+    let mut units = Vec::with_capacity(tail.len() / 2);
+    for &chunk in tail.as_chunks::<2>().0 {
+        let ch = u16::from_le_bytes(chunk);
+        if ch == 0 {
+            break;
+        }
+        units.push(ch);
+    }
+    let s = String::from_utf16_lossy(&units);
+    if s.is_empty() { None } else { Some(s) }
+}
+
 #[cfg(test)]
 mod nt_core_tests {
     use super::*;
@@ -15256,5 +15263,27 @@ mod nt_core_tests {
         assert_eq!(&buf[..n3], b"LD123");
 
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn ksec_cng_func_name_handles_null_sentinel_and_utf16_offset() {
+        // NULL pszFunction is encoded as u64::MAX (0xFFFF_FFFF_FFFF_FFFF) in KsecDD 0x390400.
+        let mut null_req = vec![0u8; 48];
+        null_req[0x00..0x04].copy_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+        null_req[0x04..0x08].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        null_req[0x10..0x14].copy_from_slice(&6u32.to_le_bytes());
+        null_req[0x18..0x20].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(parse_ksec_cng_func_name(&null_req), None);
+
+        // Explicit UTF-16LE function name at offset 0x30.
+        let mut sha_req = vec![0u8; 48];
+        sha_req[0x18..0x20].copy_from_slice(&48u64.to_le_bytes());
+        for ch in "SHA256\0".encode_utf16() {
+            sha_req.extend_from_slice(&ch.to_le_bytes());
+        }
+        assert_eq!(
+            parse_ksec_cng_func_name(&sha_req).as_deref(),
+            Some("SHA256")
+        );
     }
 }
