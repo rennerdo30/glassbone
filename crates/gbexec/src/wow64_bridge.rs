@@ -701,7 +701,6 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "SetWindowTextW"
             | "GetWindowThreadProcessId"
             | "EnableWindow"
-            | "SetCursorPos"
             | "SetClipboardData"
             | "GetWindowInfo"
             | "ValidateRect"
@@ -731,6 +730,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             "GetWindowLongA" | "GetWindowLongW" | "GetWindowLongPtrA" | "GetWindowLongPtrW"
             | "EndDialog" | "GetDlgItem" | "IsDlgButtonChecked",
         ) => (2, 0b10), // arg1 signed i32!
+        ("user32.dll", "SetCursorPos") => (2, 0b11), // x, y signed i32!
         (
             "user32.dll",
             "FillRect"
@@ -754,6 +754,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "SetWindowRgn"
             | "AttachThreadInput"
             | "RegisterRawInputDevices"
+            | "GetRegisteredRawInputDevices"
             | "GetRawInputDeviceList"
             | "GetRawInputBuffer"
             | "DeleteMenu"
@@ -776,7 +777,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
         (
             "user32.dll",
             "SetWindowLongA" | "SetWindowLongW" | "SetWindowLongPtrA" | "SetWindowLongPtrW"
-            | "SetDlgItemTextA" | "SetDlgItemTextW" | "CheckDlgButton",
+            | "SetDlgItemTextA" | "SetDlgItemTextW" | "CheckDlgButton" | "DefRawInputProc",
         ) => (3, 0b10), // arg1 signed i32!
         (
             "user32.dll",
@@ -810,6 +811,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "SetLayeredWindowAttributes"
             | "FindWindowExW"
             | "GetRawInputDeviceInfoA"
+            | "GetRawInputDeviceInfoW"
             | "CallNextHookEx"
             | "SetWindowsHookExW"
             | "SetMenuItemInfoW"
@@ -841,7 +843,8 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "AdjustWindowRectExForDpi"
             | "GetUserObjectInformationW"
             | "CopyImage"
-            | "SetRect",
+            | "SetRect"
+            | "GetRawInputData",
         ) => (5, 0),
         ("user32.dll", "SendDlgItemMessageA" | "SendDlgItemMessageW") => (5, 0b10),
         (

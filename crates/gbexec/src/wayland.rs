@@ -26,6 +26,17 @@ const POLLIN: i16 = 0x0001;
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
+// DRM FourCC codes for zwp_linux_dmabuf_v1 zero-copy GPU presentation
+const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241; // 'AB24'
+const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258; // 'XB24'
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+const DRM_FORMAT_ABGR2101010: u32 = 0x3033_4241; // 'AB30'
+const DRM_FORMAT_XBGR2101010: u32 = 0x3033_4258; // 'XB30'
+const DRM_FORMAT_ARGB2101010: u32 = 0x3033_5241; // 'AR30'
+const DRM_FORMAT_XRGB2101010: u32 = 0x3033_5258; // 'XR30'
+const MAX_CACHED_DMABUF_BUFFERS: usize = 8;
+
 #[repr(C)]
 struct SockAddrUn {
     sun_family: u16,
@@ -134,6 +145,15 @@ pub enum WindowEvent {
     },
 }
 
+struct CachedDmabufBuffer {
+    tex_key: u64,
+    src_w: u32,
+    src_h: u32,
+    fourcc: u32,
+    modifier: u64,
+    buffer_id: u32,
+}
+
 struct WaylandPopup {
     hwnd_id: usize,
     width: u32,
@@ -174,6 +194,11 @@ pub struct WaylandWindow {
     decoration_manager_id: u32,
     cursor_shape_mgr_id: u32,
     cursor_shape_dev_id: u32,
+    dmabuf_id: u32,
+    viewporter_id: u32,
+    viewport_id: u32,
+    viewport_dest: Option<(i32, i32)>,
+    dmabuf_buffers: Vec<CachedDmabufBuffer>,
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
@@ -267,6 +292,11 @@ impl WaylandWindow {
             decoration_manager_id: 0,
             cursor_shape_mgr_id: 0,
             cursor_shape_dev_id: 0,
+            dmabuf_id: 0,
+            viewporter_id: 0,
+            viewport_id: 0,
+            viewport_dest: None,
+            dmabuf_buffers: Vec::new(),
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -435,6 +465,11 @@ impl WaylandWindow {
             decoration_manager_id: 0,
             cursor_shape_mgr_id: 0,
             cursor_shape_dev_id: 0,
+            dmabuf_id: 0,
+            viewporter_id: 0,
+            viewport_id: 0,
+            viewport_dest: None,
+            dmabuf_buffers: Vec::new(),
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -993,6 +1028,146 @@ impl WaylandWindow {
         let _ = self.create_shm_buffer(w, h);
     }
 
+    fn ensure_viewport(&mut self) -> u32 {
+        if self.viewport_id == 0 && self.viewporter_id != 0 && self.surface_id != 0 {
+            let vp = self.alloc_id();
+            self.viewport_id = vp;
+            // wp_viewporter.get_viewport(id, surface) -> opcode 1
+            self.send_msg(self.viewporter_id, 1, &[vp, self.surface_id], None);
+        }
+        self.viewport_id
+    }
+
+    fn set_viewport_destination(&mut self, dest_w: i32, dest_h: i32) {
+        if self.viewport_dest == Some((dest_w, dest_h)) {
+            return;
+        }
+        if dest_w == -1 && dest_h == -1 && self.viewport_id == 0 {
+            return;
+        }
+        let vp = self.ensure_viewport();
+        if vp != 0 {
+            // wp_viewport.set_destination(width, height) -> opcode 2
+            self.send_msg(vp, 2, &[dest_w as u32, dest_h as u32], None);
+            self.viewport_dest = Some((dest_w, dest_h));
+        }
+    }
+
+    /// Zero-copy GPU presentation via `zwp_linux_dmabuf_v1` + `wp_viewporter`.
+    ///
+    /// Imports `fd` (caller retains ownership; `SCM_RIGHTS` duplicates it over the Wayland
+    /// socket without closing `fd`) into a cached `wl_buffer` keyed by
+    /// `(tex_key, src_w, src_h, effective_fourcc, modifier)`, scales to the current surface
+    /// size on the compositor GPU via `wp_viewport.set_destination`, and commits.
+    /// Returns `false` if DMA-BUF is unavailable so the caller can fall back to `wl_shm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_dmabuf(
+        &mut self,
+        tex_key: u64,
+        fd: i32,
+        src_w: u32,
+        src_h: u32,
+        stride: u32,
+        offset: u32,
+        fourcc: u32,
+        modifier: u64,
+    ) -> bool {
+        if self.headless
+            || self.sock_fd < 0
+            || self.dmabuf_id == 0
+            || self.surface_id == 0
+            || fd < 0
+            || src_w == 0
+            || src_h == 0
+            || stride == 0
+        {
+            return false;
+        }
+        if env::var_os("GLASSBONE_DUMP_PPM").is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+
+        let effective_fourcc = opaque_dmabuf_fourcc(fourcc);
+
+        let buf_id = if let Some(idx) = self.dmabuf_buffers.iter().position(|b| {
+            b.tex_key == tex_key
+                && b.src_w == src_w
+                && b.src_h == src_h
+                && b.fourcc == effective_fourcc
+                && b.modifier == modifier
+        }) {
+            let entry = self.dmabuf_buffers.remove(idx);
+            let id = entry.buffer_id;
+            self.dmabuf_buffers.push(entry);
+            id
+        } else {
+            // Destroy any stale buffer previously imported for the same tex_key at another size/format
+            if let Some(old_idx) = self
+                .dmabuf_buffers
+                .iter()
+                .position(|b| b.tex_key == tex_key)
+            {
+                let old = self.dmabuf_buffers.remove(old_idx);
+                // wl_buffer.destroy() -> opcode 0
+                self.send_msg(old.buffer_id, 0, &[], None);
+            }
+            while self.dmabuf_buffers.len() >= MAX_CACHED_DMABUF_BUFFERS {
+                let oldest = self.dmabuf_buffers.remove(0);
+                // wl_buffer.destroy() -> opcode 0
+                self.send_msg(oldest.buffer_id, 0, &[], None);
+            }
+
+            let params_id = self.alloc_id();
+            let new_buf_id = self.alloc_id();
+            // zwp_linux_dmabuf_v1.create_params(params_id) -> opcode 1
+            self.send_msg(self.dmabuf_id, 1, &[params_id], None);
+            // zwp_linux_buffer_params_v1.add(fd, plane_idx=0, offset, stride, mod_hi, mod_lo) -> opcode 1
+            self.send_msg(
+                params_id,
+                1,
+                &[0, offset, stride, (modifier >> 32) as u32, modifier as u32],
+                Some(fd),
+            );
+            // zwp_linux_buffer_params_v1.create_immed(buffer_id, width, height, format, flags=0) -> opcode 3
+            // flags = 0: D3D11 VS negates gl_Position.y, so FBO/DMA-BUF row 0 is already top-of-frame.
+            self.send_msg(
+                params_id,
+                3,
+                &[new_buf_id, src_w, src_h, effective_fourcc, 0],
+                None,
+            );
+            // zwp_linux_buffer_params_v1.destroy() -> opcode 0
+            self.send_msg(params_id, 0, &[], None);
+
+            self.dmabuf_buffers.push(CachedDmabufBuffer {
+                tex_key,
+                src_w,
+                src_h,
+                fourcc: effective_fourcc,
+                modifier,
+                buffer_id: new_buf_id,
+            });
+            new_buf_id
+        };
+
+        if self.viewporter_id != 0 {
+            if src_w != self.width || src_h != self.height {
+                self.set_viewport_destination(self.width as i32, self.height as i32);
+            } else {
+                self.set_viewport_destination(-1, -1);
+            }
+        }
+
+        // wl_surface.attach(buffer, 0, 0) -> opcode 1
+        self.send_msg(self.surface_id, 1, &[buf_id, 0, 0], None);
+        // wl_surface.damage_buffer(0, 0, src_w, src_h) -> opcode 9
+        self.send_msg(self.surface_id, 9, &[0, 0, src_w, src_h], None);
+        // wl_surface.commit() -> opcode 6
+        self.send_msg(self.surface_id, 6, &[], None);
+        self.poll_and_dispatch(0);
+        true
+    }
+
     pub fn present(&mut self) {
         if let Ok(dump_path) = env::var("GLASSBONE_DUMP_PPM")
             && !dump_path.is_empty()
@@ -1002,6 +1177,10 @@ impl WaylandWindow {
 
         if self.headless || self.sock_fd < 0 || self.buffer_id == 0 {
             return;
+        }
+        // Reset any active wp_viewport destination size so wl_shm presents use 1:1 surface coords
+        if self.viewport_id != 0 {
+            self.set_viewport_destination(-1, -1);
         }
         // wl_surface.attach(buffer, 0, 0)
         self.send_msg(self.surface_id, 1, &[self.buffer_id, 0, 0], None);
@@ -1146,6 +1325,16 @@ impl WaylandWindow {
                     "wp_cursor_shape_manager_v1" if self.cursor_shape_mgr_id == 0 => {
                         let id = self.alloc_id();
                         self.cursor_shape_mgr_id = id;
+                        self.bind_global(2, global_name, iface, 1, id);
+                    }
+                    "zwp_linux_dmabuf_v1" if self.dmabuf_id == 0 && ver >= 2 => {
+                        let id = self.alloc_id();
+                        self.dmabuf_id = id;
+                        self.bind_global(2, global_name, iface, ver.min(4), id);
+                    }
+                    "wp_viewporter" if self.viewporter_id == 0 => {
+                        let id = self.alloc_id();
+                        self.viewporter_id = id;
                         self.bind_global(2, global_name, iface, 1, id);
                     }
                     _ => {}
@@ -1576,6 +1765,27 @@ impl Drop for WaylandWindow {
         for pid in popup_ids {
             self.close_popup(pid);
         }
+        if self.sock_fd >= 0 {
+            for cached in core::mem::take(&mut self.dmabuf_buffers) {
+                // wl_buffer.destroy() -> opcode 0
+                self.send_msg(cached.buffer_id, 0, &[], None);
+            }
+            if self.viewport_id != 0 {
+                // wp_viewport.destroy() -> opcode 0
+                self.send_msg(self.viewport_id, 0, &[], None);
+                self.viewport_id = 0;
+            }
+            if self.viewporter_id != 0 {
+                // wp_viewporter.destroy() -> opcode 0
+                self.send_msg(self.viewporter_id, 0, &[], None);
+                self.viewporter_id = 0;
+            }
+            if self.dmabuf_id != 0 {
+                // zwp_linux_dmabuf_v1.destroy() -> opcode 0
+                self.send_msg(self.dmabuf_id, 0, &[], None);
+                self.dmabuf_id = 0;
+            }
+        }
         if !self.pixels.is_null() {
             unsafe { munmap(self.pixels as *mut c_void, self.pixel_bytes) };
         }
@@ -1588,6 +1798,20 @@ impl Drop for WaylandWindow {
         if self.sock_fd >= 0 {
             unsafe { close(self.sock_fd) };
         }
+    }
+}
+
+/// Map alpha-bearing DRM FourCC formats to their opaque equivalents (`AB24`->`XB24`,
+/// `AR24`->`XR24`, `AB30`->`XB30`, `AR30`->`XR30`) so D3D11 backbuffers with alpha=0
+/// never render as transparent windows in Wayland compositors.
+#[inline]
+pub(crate) fn opaque_dmabuf_fourcc(fourcc: u32) -> u32 {
+    match fourcc {
+        DRM_FORMAT_ABGR8888 => DRM_FORMAT_XBGR8888,
+        DRM_FORMAT_ARGB8888 => DRM_FORMAT_XRGB8888,
+        DRM_FORMAT_ABGR2101010 => DRM_FORMAT_XBGR2101010,
+        DRM_FORMAT_ARGB2101010 => DRM_FORMAT_XRGB2101010,
+        other => other,
     }
 }
 
@@ -1968,5 +2192,58 @@ mod wayland_tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn dmabuf_opaque_fourcc_mapping_and_headless_guard() {
+        assert_eq!(
+            opaque_dmabuf_fourcc(DRM_FORMAT_ABGR8888),
+            DRM_FORMAT_XBGR8888
+        );
+        assert_eq!(
+            opaque_dmabuf_fourcc(DRM_FORMAT_ARGB8888),
+            DRM_FORMAT_XRGB8888
+        );
+        assert_eq!(
+            opaque_dmabuf_fourcc(DRM_FORMAT_ABGR2101010),
+            DRM_FORMAT_XBGR2101010
+        );
+        assert_eq!(
+            opaque_dmabuf_fourcc(DRM_FORMAT_ARGB2101010),
+            DRM_FORMAT_XRGB2101010
+        );
+        assert_eq!(opaque_dmabuf_fourcc(0x4834_4241), 0x4834_4241); // AB4H unchanged
+
+        let mut win = WaylandWindow::create_headless(1920, 1080);
+        assert!(!win.present_dmabuf(1, 5, 1920, 1080, 7680, 0, DRM_FORMAT_ABGR8888, 0));
+    }
+
+    #[test]
+    fn registry_binds_dmabuf_and_viewporter() {
+        let mut win = WaylandWindow::create_headless(640, 480);
+        let encode_global = |name: u32, iface: &str, ver: u32| -> Vec<u8> {
+            let str_len = iface.len() + 1;
+            let padded = (str_len + 3) & !3;
+            let mut p = Vec::new();
+            p.extend_from_slice(&name.to_ne_bytes());
+            p.extend_from_slice(&(str_len as u32).to_ne_bytes());
+            p.extend_from_slice(iface.as_bytes());
+            p.push(0);
+            p.resize(p.len() + (padded - str_len), 0);
+            p.extend_from_slice(&ver.to_ne_bytes());
+            p
+        };
+
+        // v1 dmabuf lacks create_immed -> must not bind
+        win.handle_event(2, 0, &encode_global(59, "zwp_linux_dmabuf_v1", 1));
+        assert_eq!(win.dmabuf_id, 0);
+
+        // v6 dmabuf -> binds cleanly
+        win.handle_event(2, 0, &encode_global(59, "zwp_linux_dmabuf_v1", 6));
+        assert_ne!(win.dmabuf_id, 0);
+
+        // v1 wp_viewporter -> binds cleanly
+        win.handle_event(2, 0, &encode_global(7, "wp_viewporter", 1));
+        assert_ne!(win.viewporter_id, 0);
     }
 }

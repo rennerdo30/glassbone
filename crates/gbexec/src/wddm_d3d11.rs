@@ -13,7 +13,8 @@ use crate::dxbc::{
     compile_shex_tokens_to_glsl,
 };
 use crate::runtime::SudGuard;
-use crate::user32::{get_hwnd_size, get_primary_hwnd, present_hwnd_pixels};
+use crate::user32::{get_hwnd_size, get_primary_hwnd, present_hwnd_dmabuf, present_hwnd_pixels};
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use std::collections::HashMap;
@@ -46,8 +47,19 @@ const UMD11_ADAPTER_MAGIC: usize = 0x4431_3141; // "D11A"
 const RTLD_LAZY: c_int = 1;
 const RTLD_GLOBAL: c_int = 0x100;
 
+const EGL_PLATFORM_GBM_MESA: u32 = 0x31D7;
 const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
 const EGL_OPENGL_API: u32 = 0x30A2;
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
+const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
+const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
+const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444;
+const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const GBM_BO_USE_RENDERING: u32 = 1 << 2;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
@@ -64,6 +76,9 @@ const EGL_CONTEXT_MAJOR_VERSION: i32 = 0x3098;
 const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
 const EGL_CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
 const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x0001;
+const EGL_CONTEXT_RELEASE_BEHAVIOR_KHR: i32 = 0x2097;
+const EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR: i32 = 0x0000;
+const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30B1;
 const EGL_NONE: i32 = 0x3038;
 
 const GL_NONE: u32 = 0;
@@ -285,6 +300,37 @@ const GL_ALL_BARRIER_BITS: u32 = 0xFFFF_FFFF;
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+}
+
+type FnGbmCreateDevice = unsafe extern "C" fn(c_int) -> *mut c_void;
+type FnGbmBoCreate = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
+type FnGbmBoGetFd = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnGbmBoGetStride = unsafe extern "C" fn(*mut c_void) -> u32;
+type FnGbmBoGetModifier = unsafe extern "C" fn(*mut c_void) -> u64;
+type FnGbmBoDestroy = unsafe extern "C" fn(*mut c_void);
+type FnGlEglImageTargetTex2D = unsafe extern "C" fn(u32, *mut c_void);
+
+struct GbmApi {
+    drm_fd: c_int,
+    dev: *mut c_void,
+    bo_create: FnGbmBoCreate,
+    bo_get_fd: FnGbmBoGetFd,
+    bo_get_stride: FnGbmBoGetStride,
+    bo_get_modifier: Option<FnGbmBoGetModifier>,
+    bo_destroy: FnGbmBoDestroy,
+}
+unsafe impl Send for GbmApi {}
+
+impl Drop for GbmApi {
+    fn drop(&mut self) {
+        if self.drm_fd >= 0 {
+            unsafe { close(self.drm_fd) };
+            self.drm_fd = -1;
+        }
+    }
 }
 
 type FnEglGetPlatformDisplay = unsafe extern "C" fn(u32, *mut c_void, *const isize) -> *mut c_void;
@@ -299,6 +345,13 @@ type FnEglCreateContext =
 type FnEglMakeCurrent =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
 type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type FnEglCreateImageKhr =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const i32) -> *mut c_void;
+type FnEglDestroyImageKhr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+type FnEglExportDmabufImageQueryMesa =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut u64) -> u32;
+type FnEglExportDmabufImageMesa =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut i32) -> u32;
 
 type FnGlViewport = unsafe extern "C" fn(i32, i32, i32, i32);
 type FnGlDepthRangef = unsafe extern "C" fn(f32, f32);
@@ -314,7 +367,6 @@ type FnGlClearBufferiv = unsafe extern "C" fn(u32, i32, *const i32);
 type FnGlClearBufferuiv = unsafe extern "C" fn(u32, i32, *const u32);
 type FnGlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
 type FnGlFlush = unsafe extern "C" fn();
-type FnGlFinish = unsafe extern "C" fn();
 type FnGlPixelStorei = unsafe extern "C" fn(u32, i32);
 type FnGlGenTextures = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteTextures = unsafe extern "C" fn(i32, *const u32);
@@ -428,7 +480,13 @@ struct Gl11Backend {
     dpy: *mut c_void,
     ctx: *mut c_void,
     surf: *mut c_void,
+    gbm: Option<GbmApi>,
     make_current: FnEglMakeCurrent,
+    egl_create_image_khr: Option<FnEglCreateImageKhr>,
+    egl_destroy_image_khr: Option<FnEglDestroyImageKhr>,
+    egl_export_dmabuf_query: Option<FnEglExportDmabufImageQueryMesa>,
+    egl_export_dmabuf_image: Option<FnEglExportDmabufImageMesa>,
+    egl_image_target_tex2d: Option<FnGlEglImageTargetTex2D>,
     viewport: FnGlViewport,
     depth_range_f: FnGlDepthRangef,
     scissor: FnGlScissor,
@@ -443,7 +501,6 @@ struct Gl11Backend {
     clear_buffer_uiv: FnGlClearBufferuiv,
     read_pixels: FnGlReadPixels,
     flush: FnGlFlush,
-    finish: FnGlFinish,
     pixel_store_i: FnGlPixelStorei,
     gen_textures: FnGlGenTextures,
     delete_textures: FnGlDeleteTextures,
@@ -542,6 +599,7 @@ struct Gl11Backend {
     color_mask_i: FnGlColorMaski,
     polygon_mode: FnGlPolygonMode,
     vao: u32,
+    enabled_attrib_mask: Cell<u32>,
     work_fbo: u32,
     read_fbo: u32,
     default_tex_2d: u32,
@@ -573,17 +631,81 @@ impl Gl11Backend {
             let make_current: FnEglMakeCurrent = core::mem::transmute(egl_sym("eglMakeCurrent"));
             let get_proc: FnEglGetProcAddress = core::mem::transmute(egl_sym("eglGetProcAddress"));
 
-            let dpy = get_plat_dpy(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null());
-            if dpy.is_null() {
-                return None;
+            // Prefer EGL_PLATFORM_GBM_MESA on /dev/dri/renderD128 so zero-copy GBM DMA-BUF
+            // presentation BOs can be allocated and shared directly with Wayland compositors
+            // (including virgl where glTexImage2D exports a 4KB guest stub BO).
+            let mut gbm_api: Option<GbmApi> = None;
+            let mut dpy = ptr::null_mut();
+            let lib_gbm = dlopen(c"libgbm.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+            if !lib_gbm.is_null() {
+                let drm_fd = open(c"/dev/dri/renderD128".as_ptr(), 2 /* O_RDWR */);
+                if drm_fd >= 0 {
+                    let p_create = dlsym(lib_gbm, c"gbm_create_device".as_ptr());
+                    let p_bo_create = dlsym(lib_gbm, c"gbm_bo_create".as_ptr());
+                    let p_bo_fd = dlsym(lib_gbm, c"gbm_bo_get_fd".as_ptr());
+                    let p_bo_stride = dlsym(lib_gbm, c"gbm_bo_get_stride".as_ptr());
+                    let p_bo_mod = dlsym(lib_gbm, c"gbm_bo_get_modifier".as_ptr());
+                    let p_bo_destroy = dlsym(lib_gbm, c"gbm_bo_destroy".as_ptr());
+                    if !p_create.is_null()
+                        && !p_bo_create.is_null()
+                        && !p_bo_fd.is_null()
+                        && !p_bo_stride.is_null()
+                        && !p_bo_destroy.is_null()
+                    {
+                        let gbm_create: FnGbmCreateDevice = core::mem::transmute(p_create);
+                        let gdev = gbm_create(drm_fd);
+                        if !gdev.is_null() {
+                            let gdpy = get_plat_dpy(EGL_PLATFORM_GBM_MESA, gdev, ptr::null());
+                            if !gdpy.is_null() {
+                                let (mut gmaj, mut gmin) = (0i32, 0i32);
+                                if egl_init(gdpy, &mut gmaj, &mut gmin) != 0 {
+                                    dpy = gdpy;
+                                    gbm_api = Some(GbmApi {
+                                        drm_fd,
+                                        dev: gdev,
+                                        bo_create: core::mem::transmute(p_bo_create),
+                                        bo_get_fd: core::mem::transmute(p_bo_fd),
+                                        bo_get_stride: core::mem::transmute(p_bo_stride),
+                                        bo_get_modifier: if p_bo_mod.is_null() {
+                                            None
+                                        } else {
+                                            Some(core::mem::transmute(p_bo_mod))
+                                        },
+                                        bo_destroy: core::mem::transmute(p_bo_destroy),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if gbm_api.is_none() {
+                        close(drm_fd);
+                    }
+                }
             }
-            let (mut maj, mut min) = (0i32, 0i32);
-            if egl_init(dpy, &mut maj, &mut min) == 0 {
-                return None;
+            if dpy.is_null() {
+                dpy = get_plat_dpy(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null());
+                if dpy.is_null() {
+                    return None;
+                }
+                let (mut maj, mut min) = (0i32, 0i32);
+                if egl_init(dpy, &mut maj, &mut min) == 0 {
+                    return None;
+                }
             }
             bind_api(EGL_OPENGL_API);
 
-            let cfg_attrs = [
+            let cfg_attrs_gbm = [
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_BIT,
+                EGL_RED_SIZE,
+                8,
+                EGL_GREEN_SIZE,
+                8,
+                EGL_BLUE_SIZE,
+                8,
+                EGL_NONE,
+            ];
+            let cfg_attrs_pbuf = [
                 EGL_SURFACE_TYPE,
                 EGL_PBUFFER_BIT,
                 EGL_RENDERABLE_TYPE,
@@ -604,12 +726,34 @@ impl Gl11Backend {
             ];
             let mut cfg: *mut c_void = ptr::null_mut();
             let mut ncfg = 0i32;
-            if choose_cfg(dpy, cfg_attrs.as_ptr(), &mut cfg, 1, &mut ncfg) == 0 || ncfg == 0 {
+            let cfg_ptr = if gbm_api.is_some() {
+                cfg_attrs_gbm.as_ptr()
+            } else {
+                cfg_attrs_pbuf.as_ptr()
+            };
+            if choose_cfg(dpy, cfg_ptr, &mut cfg, 1, &mut ncfg) == 0 || ncfg == 0 {
                 return None;
             }
-            let pbuf_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
-            let surf = create_pbuf(dpy, cfg, pbuf_attrs.as_ptr());
+            let surf = if gbm_api.is_some() {
+                ptr::null_mut()
+            } else {
+                let pbuf_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
+                create_pbuf(dpy, cfg, pbuf_attrs.as_ptr())
+            };
 
+            // Request EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR when supported so releasing the
+            // context between DDI calls does not trigger an implicit glFlush() on every draw.
+            let ctx_attrs_43_no_flush = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                4,
+                EGL_CONTEXT_MINOR_VERSION,
+                3,
+                EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                EGL_CONTEXT_RELEASE_BEHAVIOR_KHR,
+                EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR,
+                EGL_NONE,
+            ];
             let ctx_attrs_43 = [
                 EGL_CONTEXT_MAJOR_VERSION,
                 4,
@@ -619,12 +763,18 @@ impl Gl11Backend {
                 EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
                 EGL_NONE,
             ];
-            let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
+            let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43_no_flush.as_ptr());
+            if ctx.is_null() {
+                ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
+            }
             if ctx.is_null() {
                 let fallback = [EGL_NONE];
                 ctx = create_ctx(dpy, cfg, ptr::null_mut(), fallback.as_ptr());
             }
-            if surf.is_null() || ctx.is_null() || make_current(dpy, surf, surf, ctx) == 0 {
+            if (gbm_api.is_none() && surf.is_null())
+                || ctx.is_null()
+                || make_current(dpy, surf, surf, ctx) == 0
+            {
                 return None;
             }
 
@@ -655,13 +805,72 @@ impl Gl11Backend {
                     .unwrap_or("?")
             };
             crate::runtime::set_host_gpu_renderer(rstr);
-            eprintln!("[glassbone-d3d11] Mesa EGL/GL 4.3 backend active: {rstr} / {vstr}");
+            eprintln!(
+                "[glassbone-d3d11] Mesa EGL/GL 4.3 backend active: {rstr} / {vstr} (gbm={})",
+                gbm_api.is_some()
+            );
+
+            let egl_ext = |name: &str| -> *mut c_void {
+                let cs = CString::new(name).unwrap();
+                let p = get_proc(cs.as_ptr());
+                if !p.is_null() {
+                    p
+                } else {
+                    dlsym(lib_egl, cs.as_ptr())
+                }
+            };
+            let egl_create_image_khr: Option<FnEglCreateImageKhr> = {
+                let p = egl_ext("eglCreateImageKHR");
+                if p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute(p))
+                }
+            };
+            let egl_destroy_image_khr: Option<FnEglDestroyImageKhr> = {
+                let p = egl_ext("eglDestroyImageKHR");
+                if p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute(p))
+                }
+            };
+            let egl_export_dmabuf_query: Option<FnEglExportDmabufImageQueryMesa> = {
+                let p = egl_ext("eglExportDMABUFImageQueryMESA");
+                if p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute(p))
+                }
+            };
+            let egl_export_dmabuf_image: Option<FnEglExportDmabufImageMesa> = {
+                let p = egl_ext("eglExportDMABUFImageMESA");
+                if p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute(p))
+                }
+            };
+            let egl_image_target_tex2d: Option<FnGlEglImageTargetTex2D> = {
+                let p = egl_ext("glEGLImageTargetTexture2DOES");
+                if p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute(p))
+                }
+            };
 
             let mut be = Self {
                 dpy,
                 ctx,
                 surf,
+                gbm: gbm_api,
                 make_current,
+                egl_create_image_khr,
+                egl_destroy_image_khr,
+                egl_export_dmabuf_query,
+                egl_export_dmabuf_image,
+                egl_image_target_tex2d,
                 viewport: core::mem::transmute(gl_sym("glViewport")),
                 depth_range_f: core::mem::transmute(gl_sym("glDepthRangef")),
                 scissor: core::mem::transmute(gl_sym("glScissor")),
@@ -676,7 +885,6 @@ impl Gl11Backend {
                 clear_buffer_uiv: core::mem::transmute(gl_sym("glClearBufferuiv")),
                 read_pixels: core::mem::transmute(gl_sym("glReadPixels")),
                 flush: core::mem::transmute(gl_sym("glFlush")),
-                finish: core::mem::transmute(gl_sym("glFinish")),
                 pixel_store_i: core::mem::transmute(gl_sym("glPixelStorei")),
                 gen_textures: core::mem::transmute(gl_sym("glGenTextures")),
                 delete_textures: core::mem::transmute(gl_sym("glDeleteTextures")),
@@ -830,6 +1038,7 @@ impl Gl11Backend {
                 color_mask_i: core::mem::transmute(gl_sym("glColorMaski")),
                 polygon_mode: core::mem::transmute(gl_sym("glPolygonMode")),
                 vao: 0,
+                enabled_attrib_mask: Cell::new(0),
                 work_fbo: 0,
                 read_fbo: 0,
                 default_tex_2d: 0,
@@ -870,6 +1079,236 @@ impl Gl11Backend {
     fn release_current(&self) {
         unsafe {
             (self.make_current)(self.dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    fn has_dmabuf_export(&self) -> bool {
+        let direct = self.egl_create_image_khr.is_some()
+            && self.egl_destroy_image_khr.is_some()
+            && self.egl_export_dmabuf_query.is_some()
+            && self.egl_export_dmabuf_image.is_some();
+        let gbm = self.gbm.is_some()
+            && self.egl_create_image_khr.is_some()
+            && self.egl_destroy_image_khr.is_some()
+            && self.egl_image_target_tex2d.is_some();
+        direct || gbm
+    }
+
+    fn export_texture_dmabuf(&self, gl_tex: u32, height: u32) -> Option<ExportedDmabuf> {
+        let create_img = self.egl_create_image_khr?;
+        let destroy_img = self.egl_destroy_image_khr?;
+        let query_dmabuf = self.egl_export_dmabuf_query?;
+        let export_dmabuf = self.egl_export_dmabuf_image?;
+        let attrs = [EGL_NONE];
+        let egl_image = unsafe {
+            create_img(
+                self.dpy,
+                self.ctx,
+                EGL_GL_TEXTURE_2D_KHR,
+                gl_tex as usize as *mut c_void,
+                attrs.as_ptr(),
+            )
+        };
+        if egl_image.is_null() {
+            return None;
+        }
+        let mut fourcc = 0i32;
+        let mut num_planes = 0i32;
+        let mut modifier = 0u64;
+        let ok_q = unsafe {
+            query_dmabuf(
+                self.dpy,
+                egl_image,
+                &mut fourcc,
+                &mut num_planes,
+                &mut modifier,
+            )
+        };
+        if ok_q == 0 || num_planes != 1 || fourcc == 0 {
+            unsafe { destroy_img(self.dpy, egl_image) };
+            return None;
+        }
+        let mut fd = -1i32;
+        let mut stride = 0i32;
+        let mut offset = 0i32;
+        let ok_e = unsafe { export_dmabuf(self.dpy, egl_image, &mut fd, &mut stride, &mut offset) };
+        if ok_e == 0 || fd < 0 || stride <= 0 || offset < 0 {
+            if fd >= 0 {
+                unsafe { close(fd) };
+            }
+            unsafe { destroy_img(self.dpy, egl_image) };
+            return None;
+        }
+        // Verify the exported DMA-BUF backing store is large enough for the full image;
+        // some virtualized GL drivers (e.g. virgl) export a 4KB guest stub for glTexImage2D.
+        let required_bytes =
+            (offset as i64).saturating_add((stride as i64).saturating_mul(height as i64));
+        let fd_size = unsafe {
+            lseek(fd, 0, 2 /* SEEK_END */)
+        };
+        if fd_size < 0 || fd_size < required_bytes {
+            unsafe {
+                close(fd);
+                destroy_img(self.dpy, egl_image);
+            }
+            return None;
+        }
+        Some(ExportedDmabuf {
+            egl_image,
+            fd,
+            stride: stride as u32,
+            offset: offset as u32,
+            fourcc: fourcc as u32,
+            modifier: if modifier == DRM_FORMAT_MOD_INVALID {
+                0
+            } else {
+                modifier
+            },
+        })
+    }
+
+    fn destroy_exported_dmabuf(&self, dmabuf: ExportedDmabuf) {
+        if dmabuf.fd >= 0 {
+            unsafe { close(dmabuf.fd) };
+        }
+        if !dmabuf.egl_image.is_null()
+            && let Some(destroy_img) = self.egl_destroy_image_khr
+        {
+            unsafe { destroy_img(self.dpy, dmabuf.egl_image) };
+        }
+    }
+
+    fn create_gbm_present_slot(&self, w: u32, h: u32) -> Option<GbmPresentSlot> {
+        let gbm = self.gbm.as_ref()?;
+        let create_img = self.egl_create_image_khr?;
+        let destroy_img = self.egl_destroy_image_khr?;
+        let target_tex2d = self.egl_image_target_tex2d?;
+        let bo =
+            unsafe { (gbm.bo_create)(gbm.dev, w, h, DRM_FORMAT_XBGR8888, GBM_BO_USE_RENDERING) };
+        if bo.is_null() {
+            return None;
+        }
+        let fd = unsafe { (gbm.bo_get_fd)(bo) };
+        let stride = unsafe { (gbm.bo_get_stride)(bo) };
+        let raw_mod = gbm.bo_get_modifier.map(|f| unsafe { f(bo) }).unwrap_or(0);
+        let modifier = if raw_mod == DRM_FORMAT_MOD_INVALID {
+            0
+        } else {
+            raw_mod
+        };
+        let required_bytes = (stride as i64).saturating_mul(h as i64);
+        let fd_size = if fd >= 0 {
+            unsafe {
+                lseek(fd, 0, 2 /* SEEK_END */)
+            }
+        } else {
+            -1
+        };
+        if fd < 0 || stride == 0 || fd_size < required_bytes {
+            if fd >= 0 {
+                unsafe { close(fd) };
+            }
+            unsafe { (gbm.bo_destroy)(bo) };
+            return None;
+        }
+        let attrs_mod = [
+            EGL_WIDTH,
+            w as i32,
+            EGL_HEIGHT,
+            h as i32,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            DRM_FORMAT_XBGR8888 as i32,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            stride as i32,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            (modifier & 0xFFFF_FFFF) as i32,
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+            (modifier >> 32) as i32,
+            EGL_NONE,
+        ];
+        let attrs_linear = [
+            EGL_WIDTH,
+            w as i32,
+            EGL_HEIGHT,
+            h as i32,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            DRM_FORMAT_XBGR8888 as i32,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            stride as i32,
+            EGL_NONE,
+        ];
+        let attrs_ptr = if modifier != 0 {
+            attrs_mod.as_ptr()
+        } else {
+            attrs_linear.as_ptr()
+        };
+        let egl_image = unsafe {
+            create_img(
+                self.dpy,
+                ptr::null_mut(),
+                EGL_LINUX_DMA_BUF_EXT,
+                ptr::null_mut(),
+                attrs_ptr,
+            )
+        };
+        if egl_image.is_null() {
+            unsafe {
+                close(fd);
+                (gbm.bo_destroy)(bo);
+            }
+            return None;
+        }
+        let mut gl_tex = 0u32;
+        unsafe {
+            (self.gen_textures)(1, &mut gl_tex);
+            (self.bind_texture)(GL_TEXTURE_2D, gl_tex);
+            (self.tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (self.tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            target_tex2d(GL_TEXTURE_2D, egl_image);
+            (self.bind_texture)(GL_TEXTURE_2D, 0);
+        }
+        if gl_tex == 0 {
+            unsafe {
+                destroy_img(self.dpy, egl_image);
+                close(fd);
+                (gbm.bo_destroy)(bo);
+            }
+            return None;
+        }
+        Some(GbmPresentSlot {
+            bo,
+            egl_image,
+            gl_tex,
+            fd,
+            stride,
+            modifier,
+        })
+    }
+
+    fn destroy_gbm_present_slot(&self, slot: GbmPresentSlot) {
+        if slot.gl_tex != 0 {
+            unsafe { (self.delete_textures)(1, &slot.gl_tex) };
+        }
+        if !slot.egl_image.is_null()
+            && let Some(destroy_img) = self.egl_destroy_image_khr
+        {
+            unsafe { destroy_img(self.dpy, slot.egl_image) };
+        }
+        if slot.fd >= 0 {
+            unsafe { close(slot.fd) };
+        }
+        if !slot.bo.is_null()
+            && let Some(gbm) = self.gbm.as_ref()
+        {
+            unsafe { (gbm.bo_destroy)(slot.bo) };
         }
     }
 
@@ -1621,6 +2060,26 @@ struct D3d11Shader {
     compute_prog: u32,
 }
 
+struct ExportedDmabuf {
+    egl_image: *mut c_void,
+    fd: i32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+}
+unsafe impl Send for ExportedDmabuf {}
+
+struct GbmPresentSlot {
+    bo: *mut c_void,
+    egl_image: *mut c_void,
+    gl_tex: u32,
+    fd: i32,
+    stride: u32,
+    modifier: u64,
+}
+unsafe impl Send for GbmPresentSlot {}
+
 struct D3d11Device {
     resources: HashMap<u64, D3d11Resource>,
     rtvs: HashMap<u64, D3d11View>,
@@ -1672,12 +2131,38 @@ struct D3d11Device {
     stencil_ref: u32,
     rast_id: u64,
 
-    // Readback & diagnostics
+    // Readback, zero-copy DMA-BUF export cache & diagnostics
+    exported_dmabufs: HashMap<(u32, i32, u32, u32), Option<ExportedDmabuf>>,
+    gbm_present_slots: [Option<GbmPresentSlot>; 2],
+    gbm_present_size: (u32, u32),
+    gbm_present_failed: bool,
+    present_staging_tex: u32,
+    present_staging_size: (u32, u32),
+    dmabuf_logged: bool,
     readback_buf: Vec<u32>,
     flip_buf: Vec<u32>,
     draw_calls: u64,
     clear_calls: u64,
     present_frames: u64,
+}
+
+impl Drop for D3d11Device {
+    fn drop(&mut self) {
+        for (_, entry) in self.exported_dmabufs.drain() {
+            if let Some(exp) = entry
+                && exp.fd >= 0
+            {
+                unsafe { close(exp.fd) };
+            }
+        }
+        for slot in &mut self.gbm_present_slots {
+            if let Some(s) = slot.take()
+                && s.fd >= 0
+            {
+                unsafe { close(s.fd) };
+            }
+        }
+    }
 }
 
 impl D3d11Device {
@@ -1730,6 +2215,13 @@ impl D3d11Device {
             ds_id: 0,
             stencil_ref: 0,
             rast_id: 0,
+            exported_dmabufs: HashMap::new(),
+            gbm_present_slots: [None, None],
+            gbm_present_size: (0, 0),
+            gbm_present_failed: false,
+            present_staging_tex: 0,
+            present_staging_size: (0, 0),
+            dmabuf_logged: false,
             readback_buf: Vec::new(),
             flip_buf: Vec::new(),
             draw_calls: 0,
@@ -2956,53 +3448,83 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         }
     }
 
-    // Bind Vertex Array & Input Layout attributes
-    unsafe {
-        (gl.bind_vao)(gl.vao);
-        for loc in 0..16u32 {
-            (gl.disable_attrib)(loc);
+    // Bind Vertex Array & Input Layout attributes (stack-copied to avoid per-draw Vec clone,
+    // and only toggle changed attribute locations instead of disabling all 16 every draw).
+    unsafe { (gl.bind_vao)(gl.vao) };
+    let prev_mask = gl.enabled_attrib_mask.get();
+    let mut new_mask = 0u32;
+    let mut stack_elems = [InputElement {
+        slot: 0,
+        offset: 0,
+        format: 0,
+        step_rate: 0,
+        register: 0,
+        per_instance: false,
+    }; 32];
+    let mut n_stack = 0usize;
+    let mut overflow_elems: Option<Vec<InputElement>> = None;
+    if let Some(elems) = dev.layouts.get(&dev.ia_layout) {
+        if elems.len() <= stack_elems.len() {
+            n_stack = elems.len();
+            stack_elems[..n_stack].copy_from_slice(elems);
+        } else {
+            overflow_elems = Some(elems.clone());
         }
     }
-    if let Some(elems) = dev.layouts.get(&dev.ia_layout).cloned() {
-        for el in elems {
-            let slot = (el.slot as usize).min(15);
-            let (vb_id, stride, vb_off) = dev.ia_vbs[slot];
-            if vb_id == 0 {
-                continue;
-            }
-            if let Some(res) = dev.resources.get_mut(&vb_id) {
-                sync_resource_to_gl(gl, res);
-                let (comps, gl_ty, norm, is_int) = dxgi_vertex_format(el.format);
-                let byte_off = (vb_off + el.offset) as usize;
-                unsafe {
-                    (gl.bind_buffer)(GL_ARRAY_BUFFER, res.gl_buf);
+    let elem_slice: &[InputElement] = match overflow_elems.as_deref() {
+        Some(v) => v,
+        None => &stack_elems[..n_stack],
+    };
+    for &el in elem_slice {
+        let slot = (el.slot as usize).min(15);
+        let (vb_id, stride, vb_off) = dev.ia_vbs[slot];
+        if vb_id == 0 {
+            continue;
+        }
+        if let Some(res) = dev.resources.get_mut(&vb_id) {
+            sync_resource_to_gl(gl, res);
+            let (comps, gl_ty, norm, is_int) = dxgi_vertex_format(el.format);
+            let byte_off = (vb_off + el.offset) as usize;
+            let bit = if el.register < 32 {
+                1u32.wrapping_shl(el.register)
+            } else {
+                0
+            };
+            unsafe {
+                (gl.bind_buffer)(GL_ARRAY_BUFFER, res.gl_buf);
+                if bit == 0 || (prev_mask & bit) == 0 {
                     (gl.enable_attrib)(el.register);
-                    if is_int {
-                        (gl.attrib_iptr)(
-                            el.register,
-                            comps,
-                            gl_ty,
-                            stride as i32,
-                            byte_off as *const c_void,
-                        );
-                    } else {
-                        (gl.attrib_ptr)(
-                            el.register,
-                            comps,
-                            gl_ty,
-                            u8::from(norm),
-                            stride as i32,
-                            byte_off as *const c_void,
-                        );
-                    }
-                    (gl.attrib_divisor)(
+                }
+                new_mask |= bit;
+                if is_int {
+                    (gl.attrib_iptr)(
                         el.register,
-                        if el.per_instance { el.step_rate } else { 0 },
+                        comps,
+                        gl_ty,
+                        stride as i32,
+                        byte_off as *const c_void,
+                    );
+                } else {
+                    (gl.attrib_ptr)(
+                        el.register,
+                        comps,
+                        gl_ty,
+                        u8::from(norm),
+                        stride as i32,
+                        byte_off as *const c_void,
                     );
                 }
+                (gl.attrib_divisor)(el.register, if el.per_instance { el.step_rate } else { 0 });
             }
         }
     }
+    let mut to_disable = prev_mask & !new_mask;
+    while to_disable != 0 {
+        let loc = to_disable.trailing_zeros();
+        unsafe { (gl.disable_attrib)(loc) };
+        to_disable &= to_disable - 1;
+    }
+    gl.enabled_attrib_mask.set(new_mask);
 
     Some(prog)
 }
@@ -3233,19 +3755,47 @@ unsafe extern "win64" fn ddi_destroy_resource(hdev: *mut c_void, hres: *mut c_vo
     let dev_id = unsafe { read_drv_id(hdev) };
     let res_id = unsafe { read_drv_id(hres) };
     with_umd11(|st| {
-        let removed = st
-            .devices
-            .get_mut(&dev_id)
-            .and_then(|d| d.resources.remove(&res_id));
+        let mut stale_dmabufs: Vec<ExportedDmabuf> = Vec::new();
+        let removed = if let Some(d) = st.devices.get_mut(&dev_id) {
+            let r = d.resources.remove(&res_id);
+            if let Some(ref res) = r
+                && res.gl_tex != 0
+            {
+                let tex = res.gl_tex;
+                let keys: Vec<(u32, i32, u32, u32)> = d
+                    .exported_dmabufs
+                    .keys()
+                    .copied()
+                    .filter(|k| k.0 == tex)
+                    .collect();
+                for k in keys {
+                    if let Some(Some(exp)) = d.exported_dmabufs.remove(&k) {
+                        stale_dmabufs.push(exp);
+                    }
+                }
+            }
+            r
+        } else {
+            None
+        };
         if let Some(res) = removed
             && let Some(gl) = ensure_gl(st)
         {
+            for exp in stale_dmabufs {
+                gl.destroy_exported_dmabuf(exp);
+            }
             unsafe {
                 if res.gl_buf != 0 {
                     (gl.delete_buffers)(1, &res.gl_buf);
                 }
                 if res.gl_tex != 0 {
                     (gl.delete_textures)(1, &res.gl_tex);
+                }
+            }
+        } else {
+            for exp in stale_dmabufs {
+                if exp.fd >= 0 {
+                    unsafe { close(exp.fd) };
                 }
             }
         }
@@ -5665,8 +6215,9 @@ unsafe extern "win64" fn ddi_query_get_data(
         };
         match q.query_type {
             // D3D10DDI_QUERY_EVENT (0): BOOL (4 bytes)
+            // Flush rather than glFinish() to avoid a full synchronous virgl GPU stall on every poll.
             0 => {
-                unsafe { (gl_ref.finish)() };
+                unsafe { (gl_ref.flush)() };
                 if sz >= 4 {
                     unsafe { *(p_data as *mut u32) = 1 };
                 }
@@ -6327,7 +6878,27 @@ unsafe extern "win64" fn ddi_destroy_device(hdev: *mut c_void) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
     with_umd11(|st| {
-        st.devices.remove(&dev_id);
+        if let Some(mut dev) = st.devices.remove(&dev_id)
+            && (!dev.exported_dmabufs.is_empty()
+                || dev.gbm_present_slots.iter().any(|s| s.is_some())
+                || dev.present_staging_tex != 0)
+            && let Some(gl) = ensure_gl(st)
+        {
+            for (_, entry) in dev.exported_dmabufs.drain() {
+                if let Some(exp) = entry {
+                    gl.destroy_exported_dmabuf(exp);
+                }
+            }
+            for slot in &mut dev.gbm_present_slots {
+                if let Some(s) = slot.take() {
+                    gl.destroy_gbm_present_slot(s);
+                }
+            }
+            if dev.present_staging_tex != 0 {
+                unsafe { (gl.delete_textures)(1, &dev.present_staging_tex) };
+                dev.present_staging_tex = 0;
+            }
+        }
     });
 }
 
@@ -6352,45 +6923,22 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
             return;
         };
         let mut present_tex = 0u32;
+        let mut res_target = GL_TEXTURE_2D;
         let mut w = 0u32;
         let mut h = 0u32;
         let mut mip = 0i32;
+        let mut slice = 0i32;
         if let Some(res) = dev.resources.get_mut(&surf_id) {
             sync_resource_to_gl(gl_ref, res);
             present_tex = res.gl_tex;
-            let (m, _) = res.split_subresource(src_subres);
+            res_target = res.gl_target;
+            let (m, s) = res.split_subresource(src_subres);
             mip = m as i32;
+            slice = s as i32;
             w = (res.width >> m).max(1);
             h = (res.height >> m).max(1);
         }
         if present_tex != 0 && w > 0 && h > 0 {
-            let npix = (w as usize) * (h as usize);
-            dev.readback_buf.resize(npix, 0);
-            dev.flip_buf.resize(npix, 0);
-            unsafe {
-                (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
-                (gl_ref.fbo_tex_2d)(
-                    GL_READ_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    present_tex,
-                    mip,
-                );
-                (gl_ref.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
-                (gl_ref.read_pixels)(
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    GL_BGRA,
-                    GL_UNSIGNED_BYTE,
-                    dev.readback_buf.as_mut_ptr() as *mut c_void,
-                );
-            }
-            // FBO row 0 is already top-of-frame because VS negates gl_Position.y
-            for (d, &s) in dev.flip_buf.iter_mut().zip(dev.readback_buf.iter()) {
-                *d = s | 0xFF00_0000;
-            }
             let tracked = get_tracked_present_hwnd();
             let hwnd = if tracked != 0 && get_hwnd_size(tracked).is_some() {
                 if dxgi_ctx != 0 {
@@ -6404,14 +6952,272 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
             } else {
                 get_primary_hwnd()
             };
-            if hwnd != 0 {
-                present_hwnd_pixels(hwnd, w, h, &dev.flip_buf);
+
+            let mut dmabuf_presented = false;
+            if hwnd != 0 && gl_ref.has_dmabuf_export() && res_target == GL_TEXTURE_2D {
+                let mut export_tex = 0u32;
+                let mut used_direct = false;
+
+                // 1. Direct zero-copy export of mip 0 backbuffer texture (GL_RGBA8 / RGB10_A2 / RGBA16F)
+                if mip == 0 {
+                    let key = (present_tex, 0, w, h);
+                    if dev
+                        .exported_dmabufs
+                        .entry(key)
+                        .or_insert_with(|| gl_ref.export_texture_dmabuf(present_tex, h))
+                        .is_some()
+                    {
+                        export_tex = present_tex;
+                        used_direct = true;
+                    }
+                }
+
+                // 2. Zero-copy double-buffered GBM DMA-BUF swapchain (GPU-only FBO blit into
+                //    DRM-backed GBM BO, avoiding both CPU glReadPixels and virgl 4KB texture stubs).
+                if export_tex == 0 && gl_ref.gbm.is_some() {
+                    if dev.gbm_present_size != (w, h) {
+                        for slot in &mut dev.gbm_present_slots {
+                            if let Some(s) = slot.take() {
+                                gl_ref.destroy_gbm_present_slot(s);
+                            }
+                        }
+                        dev.gbm_present_size = (w, h);
+                        dev.gbm_present_failed = false;
+                    }
+                    if !dev.gbm_present_failed && dev.gbm_present_slots[0].is_none() {
+                        let s0 = gl_ref.create_gbm_present_slot(w, h);
+                        let s1 = if s0.is_some() {
+                            gl_ref.create_gbm_present_slot(w, h)
+                        } else {
+                            None
+                        };
+                        match (s0, s1) {
+                            (Some(a), Some(b)) => {
+                                dev.gbm_present_slots = [Some(a), Some(b)];
+                            }
+                            (a, b) => {
+                                if let Some(a) = a {
+                                    gl_ref.destroy_gbm_present_slot(a);
+                                }
+                                if let Some(b) = b {
+                                    gl_ref.destroy_gbm_present_slot(b);
+                                }
+                                dev.gbm_present_failed = true;
+                            }
+                        }
+                    }
+                    let slot_idx = (dev.present_frames as usize) & 1;
+                    if let Some(slot) = dev.gbm_present_slots[slot_idx].as_ref() {
+                        unsafe {
+                            (gl_ref.disable)(GL_SCISSOR_TEST);
+                            (gl_ref.disable)(GL_FRAMEBUFFER_SRGB);
+                            (gl_ref.color_mask)(1, 1, 1, 1);
+                            (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
+                            (gl_ref.fbo_tex_2d)(
+                                GL_READ_FRAMEBUFFER,
+                                GL_COLOR_ATTACHMENT0,
+                                GL_TEXTURE_2D,
+                                present_tex,
+                                mip,
+                            );
+                            (gl_ref.bind_fbo)(GL_DRAW_FRAMEBUFFER, gl_ref.work_fbo);
+                            (gl_ref.fbo_tex_2d)(
+                                GL_DRAW_FRAMEBUFFER,
+                                GL_COLOR_ATTACHMENT0,
+                                GL_TEXTURE_2D,
+                                slot.gl_tex,
+                                0,
+                            );
+                            (gl_ref.blit_fbo)(
+                                0,
+                                0,
+                                w as i32,
+                                h as i32,
+                                0,
+                                0,
+                                w as i32,
+                                h as i32,
+                                GL_COLOR_BUFFER_BIT,
+                                GL_NEAREST as u32,
+                            );
+                            (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, 0);
+                            (gl_ref.bind_fbo)(GL_DRAW_FRAMEBUFFER, 0);
+                            (gl_ref.flush)();
+                        }
+                        let tex_key = dev_id.wrapping_shl(32) ^ (slot.gl_tex as u64) ^ 0x4742_4D00;
+                        if present_hwnd_dmabuf(
+                            hwnd,
+                            tex_key,
+                            slot.fd,
+                            w,
+                            h,
+                            slot.stride,
+                            0,
+                            DRM_FORMAT_XBGR8888,
+                            slot.modifier,
+                        ) {
+                            if !dev.dmabuf_logged {
+                                dev.dmabuf_logged = true;
+                                eprintln!(
+                                    "[glassbone-d3d11] zero-copy DMA-BUF presentation active ({}x{}, fourcc=0x{:08x}, mod=0x{:x}, stride={}, gbm=true)",
+                                    w, h, DRM_FORMAT_XBGR8888, slot.modifier, slot.stride
+                                );
+                            }
+                            dmabuf_presented = true;
+                        }
+                    }
+                }
+
+                // 3. GPU-only staging copy for non-directly-exportable backbuffers when GBM is
+                //    unavailable (e.g. GL_SRGB8_ALPHA8 or non-zero mip on surfaceless EGL).
+                if !dmabuf_presented && export_tex == 0 {
+                    if dev.present_staging_tex == 0 || dev.present_staging_size != (w, h) {
+                        if dev.present_staging_tex != 0 {
+                            let old_tex = dev.present_staging_tex;
+                            let keys: Vec<(u32, i32, u32, u32)> = dev
+                                .exported_dmabufs
+                                .keys()
+                                .copied()
+                                .filter(|k| k.0 == old_tex)
+                                .collect();
+                            for k in keys {
+                                if let Some(Some(exp)) = dev.exported_dmabufs.remove(&k) {
+                                    gl_ref.destroy_exported_dmabuf(exp);
+                                }
+                            }
+                            unsafe { (gl_ref.delete_textures)(1, &old_tex) };
+                            dev.present_staging_tex = 0;
+                        }
+                        let mut stex = 0u32;
+                        unsafe {
+                            (gl_ref.gen_textures)(1, &mut stex);
+                            (gl_ref.bind_texture)(GL_TEXTURE_2D, stex);
+                            (gl_ref.tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                            (gl_ref.tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                            (gl_ref.tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                            (gl_ref.tex_param_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                            (gl_ref.tex_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA8 as i32,
+                                w as i32,
+                                h as i32,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                ptr::null(),
+                            );
+                        }
+                        dev.present_staging_tex = stex;
+                        dev.present_staging_size = (w, h);
+                    }
+                    if dev.present_staging_tex != 0 {
+                        unsafe {
+                            (gl_ref.copy_image_sub_data)(
+                                present_tex,
+                                GL_TEXTURE_2D,
+                                mip,
+                                0,
+                                0,
+                                slice,
+                                dev.present_staging_tex,
+                                GL_TEXTURE_2D,
+                                0,
+                                0,
+                                0,
+                                0,
+                                w as i32,
+                                h as i32,
+                                1,
+                            );
+                        }
+                        let stex = dev.present_staging_tex;
+                        let key = (stex, 0, w, h);
+                        if dev
+                            .exported_dmabufs
+                            .entry(key)
+                            .or_insert_with(|| gl_ref.export_texture_dmabuf(stex, h))
+                            .is_some()
+                        {
+                            export_tex = stex;
+                        }
+                    }
+                }
+
+                if !dmabuf_presented
+                    && export_tex != 0
+                    && let Some(Some(exp)) = dev.exported_dmabufs.get(&(export_tex, 0, w, h))
+                {
+                    // Submit queued GPU rendering without stalling the CPU pipeline
+                    unsafe { (gl_ref.flush)() };
+                    let tex_key = dev_id.wrapping_shl(32) ^ (export_tex as u64);
+                    if present_hwnd_dmabuf(
+                        hwnd,
+                        tex_key,
+                        exp.fd,
+                        w,
+                        h,
+                        exp.stride,
+                        exp.offset,
+                        exp.fourcc,
+                        exp.modifier,
+                    ) {
+                        if !dev.dmabuf_logged {
+                            dev.dmabuf_logged = true;
+                            eprintln!(
+                                "[glassbone-d3d11] zero-copy DMA-BUF presentation active ({}x{}, fourcc=0x{:08x}, mod=0x{:x}, stride={}, direct={})",
+                                w, h, exp.fourcc, exp.modifier, exp.stride, used_direct
+                            );
+                        }
+                        dmabuf_presented = true;
+                    }
+                }
             }
+
+            if !dmabuf_presented {
+                let npix = (w as usize) * (h as usize);
+                dev.readback_buf.resize(npix, 0);
+                dev.flip_buf.resize(npix, 0);
+                unsafe {
+                    (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
+                    (gl_ref.fbo_tex_2d)(
+                        GL_READ_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D,
+                        present_tex,
+                        mip,
+                    );
+                    (gl_ref.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+                    (gl_ref.read_pixels)(
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        GL_BGRA,
+                        GL_UNSIGNED_BYTE,
+                        dev.readback_buf.as_mut_ptr() as *mut c_void,
+                    );
+                }
+                // FBO row 0 is already top-of-frame because VS negates gl_Position.y
+                for (d, &s) in dev.flip_buf.iter_mut().zip(dev.readback_buf.iter()) {
+                    *d = s | 0xFF00_0000;
+                }
+                if hwnd != 0 {
+                    present_hwnd_pixels(hwnd, w, h, &dev.flip_buf);
+                }
+            }
+
             dev.present_frames += 1;
             if dev.present_frames <= 3 || dev.present_frames.is_multiple_of(120) {
                 eprintln!(
-                    "[glassbone-d3d11] Present frame #{} ({}x{}, draws={}, clears={}, hwnd=0x{:x})",
-                    dev.present_frames, w, h, dev.draw_calls, dev.clear_calls, hwnd
+                    "[glassbone-d3d11] Present frame #{} ({}x{}, draws={}, clears={}, hwnd=0x{:x}, dmabuf={})",
+                    dev.present_frames,
+                    w,
+                    h,
+                    dev.draw_calls,
+                    dev.clear_calls,
+                    hwnd,
+                    dmabuf_presented
                 );
             }
         }

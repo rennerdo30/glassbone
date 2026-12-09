@@ -48,6 +48,7 @@ const EM_LIMITTEXT: u32 = 0x00C5;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_CLICK: u32 = 0x00F5;
+const WM_INPUT: u32 = 0x00FF;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
@@ -59,12 +60,55 @@ const STM_SETIMAGE: u32 = 0x0172;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_RBUTTONDBLCLK: u32 = 0x0206;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MBUTTONDBLCLK: u32 = 0x0209;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_XBUTTONDBLCLK: u32 = 0x020D;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+const CS_DBLCLKS: u32 = 0x0008;
+
+// Win32 Raw Input constants (clean-room ABI values)
+const RIM_INPUT: usize = 0;
+const RIM_INPUTSINK: usize = 1;
+const RIM_TYPEMOUSE: u32 = 0;
+const RIM_TYPEKEYBOARD: u32 = 1;
+const RID_INPUT: u32 = 0x1000_0003;
+const RID_HEADER: u32 = 0x1000_0005;
+const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+const RIDI_DEVICENAME: u32 = 0x2000_0007;
+const RIDI_DEVICEINFO: u32 = 0x2000_000B;
+const RIDEV_REMOVE: u32 = 0x0000_0001;
+const RIDEV_PAGEONLY: u32 = 0x0000_0020;
+const RIDEV_NOLEGACY: u32 = 0x0000_0030;
+const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+const MOUSE_MOVE_RELATIVE: u16 = 0x0000;
+const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
+const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
+const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
+const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
+const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+const RI_MOUSE_BUTTON_4_DOWN: u16 = 0x0040;
+const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080;
+const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
+const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
+const RI_MOUSE_WHEEL: u16 = 0x0400;
+const RI_MOUSE_HWHEEL: u16 = 0x0800;
+const RAW_MOUSE_HANDLE: usize = 0x0001_0001;
+const RAW_KBD_HANDLE: usize = 0x0001_0002;
+const RAW_INPUT_RING_MAX: usize = 256;
+const RAW_MOUSE_DEVICENAME: &str =
+    r"\\?\HID#VID_045E&PID_00CB#6&12345678&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+const RAW_KBD_DEVICENAME: &str =
+    r"\\?\HID#VID_045E&PID_0750#6&12345678&0&0001#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}";
 
 const CW_USEDEFAULT: i32 = -2_147_483_648i32;
 
@@ -355,6 +399,26 @@ struct WindowEntry {
     shm_fb: Option<ShmFb>,
     last_fb_seq: u32,
     composite_dirty: bool,
+    present_w: u32,
+    present_h: u32,
+}
+
+/// Map Wayland surface-local pointer coordinates into the window's active swapchain
+/// coordinate space when a full-window D3D/DXGI swapchain is viewport-scaled onto a
+/// differently-sized compositor surface (e.g. a 1920x1080 fullscreen swapchain scaled
+/// via `wp_viewporter` onto a 2560x1392 Wayland surface). Identity for 1:1 windows.
+fn scale_surface_to_present(win: &WindowEntry, x: i32, y: i32) -> (i32, i32) {
+    let sw = win.wayland.width as i64;
+    let sh = win.wayland.height as i64;
+    let pw = win.present_w as i64;
+    let ph = win.present_h as i64;
+    if pw > 0 && ph > 0 && sw > 0 && sh > 0 && (pw != sw || ph != sh) {
+        let sx = ((x as i64) * pw + (sw / 2)) / sw;
+        let sy = ((y as i64) * ph + (sh / 2)) / sh;
+        (sx as i32, sy as i32)
+    } else {
+        (x, y)
+    }
 }
 
 fn ht_to_wl_resize_edge(hit: isize) -> u32 {
@@ -419,7 +483,53 @@ struct TimerEntry {
 
 struct QueuedMsg {
     target_tid: u32,
+    seq: u64,
     msg: WinMsg,
+}
+
+#[derive(Clone, Copy)]
+struct RawInputRegistration {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    hwnd_target: usize,
+}
+
+#[derive(Clone, Copy)]
+enum RawInputPayload {
+    Mouse {
+        us_flags: u16,
+        us_button_flags: u16,
+        us_button_data: u16,
+        ul_raw_buttons: u32,
+        l_last_x: i32,
+        l_last_y: i32,
+        ul_extra_information: u32,
+    },
+    Keyboard {
+        make_code: u16,
+        flags: u16,
+        reserved: u16,
+        vkey: u16,
+        message: u32,
+        extra_information: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct RawInputPacket {
+    h_device: usize,
+    wparam: usize,
+    payload: RawInputPayload,
+}
+
+#[derive(Clone, Copy)]
+struct LastClickInfo {
+    hwnd: usize,
+    button: u32,
+    time_ms: u32,
+    x: i32,
+    y: i32,
 }
 
 struct User32State {
@@ -427,6 +537,7 @@ struct User32State {
     next_atom: u16,
     classes: HashMap<String, usize>,
     class_cursors: HashMap<String, usize>,
+    class_styles: HashMap<String, u32>,
     wnd_class_cursors: HashMap<usize, usize>,
     atoms: HashMap<u16, String>,
     windows: HashMap<usize, WindowEntry>,
@@ -438,6 +549,8 @@ struct User32State {
     next_reg_msg: u32,
     timers: Vec<TimerEntry>,
     queue: VecDeque<QueuedMsg>,
+    next_msg_seq: u64,
+    pending_hit_tests: Vec<PendingHitTest>,
     quit_posted: bool,
     quit_code: usize,
     active_hwnd: usize,
@@ -447,11 +560,20 @@ struct User32State {
     cursor_display_count: i32,
     cursor_x: i32,
     cursor_y: i32,
+    raw_pointer_x: i32,
+    raw_pointer_y: i32,
+    clip_rect: Option<WinRect>,
+    last_click: Option<LastClickInfo>,
     last_msg_pos: u32,
     last_wl_serial: u32,
     mods_depressed: u32,
     mods_locked: u32,
     key_state: [u8; 256],
+    async_key_pressed: [bool; 256],
+    raw_input_devices: HashMap<(u16, u16), RawInputRegistration>,
+    raw_input_packets: HashMap<usize, RawInputPacket>,
+    raw_input_order: VecDeque<usize>,
+    next_raw_input_handle: usize,
     start_instant: std::time::Instant,
     auto_quit_after_frames: Option<u32>,
     frames_presented: u32,
@@ -472,6 +594,7 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
             next_atom: 0xC001,
             classes: HashMap::new(),
             class_cursors: HashMap::new(),
+            class_styles: HashMap::new(),
             wnd_class_cursors: HashMap::new(),
             atoms: HashMap::new(),
             windows: HashMap::new(),
@@ -483,6 +606,8 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
             next_reg_msg: 0xC001,
             timers: Vec::new(),
             queue: VecDeque::new(),
+            next_msg_seq: 1,
+            pending_hit_tests: Vec::new(),
             quit_posted: false,
             quit_code: 0,
             active_hwnd: 0,
@@ -492,11 +617,20 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
             cursor_display_count: 0,
             cursor_x: 0,
             cursor_y: 0,
+            raw_pointer_x: 0,
+            raw_pointer_y: 0,
+            clip_rect: None,
+            last_click: None,
             last_msg_pos: 0,
             last_wl_serial: 0,
             mods_depressed: 0,
             mods_locked: 0,
             key_state: [0u8; 256],
+            async_key_pressed: [false; 256],
+            raw_input_devices: HashMap::new(),
+            raw_input_packets: HashMap::new(),
+            raw_input_order: VecDeque::new(),
+            next_raw_input_handle: 0x2000_0001,
             start_instant: std::time::Instant::now(),
             auto_quit_after_frames: auto_quit,
             frames_presented: 0,
@@ -551,6 +685,8 @@ pub fn present_hwnd_now(hwnd: usize) {
                         dst[d_off..d_off + copy_w].copy_from_slice(&cpix[s_off..s_off + copy_w]);
                     }
                 }
+                rwin.present_w = 0;
+                rwin.present_h = 0;
                 rwin.wayland.present();
                 st.frames_presented += 1;
             }
@@ -578,6 +714,8 @@ pub fn present_hwnd_now(hwnd: usize) {
             }
             if let Some(win) = st.windows.get_mut(&hwnd) {
                 win.wayland.poll_and_dispatch(0);
+                win.present_w = 0;
+                win.present_h = 0;
                 win.wayland.present();
                 st.frames_presented += 1;
             }
@@ -617,6 +755,8 @@ pub fn present_hwnd_pixels(hwnd: usize, src_w: u32, src_h: u32, src: &[u32]) {
             {
                 // Scale swapchain image to fill the target window (matching Windows DWM flip-model
                 // presentation when swapchain backbuffer resolution differs from window size).
+                win.present_w = src_w;
+                win.present_h = src_h;
                 let x_map: Vec<usize> = (0..dst_w).map(|x| (x * sw) / dst_w).collect();
                 for y in 0..dst_h {
                     let sy = (y * sh) / dst_h;
@@ -627,6 +767,8 @@ pub fn present_hwnd_pixels(hwnd: usize, src_w: u32, src_h: u32, src: &[u32]) {
                     }
                 }
             } else {
+                win.present_w = 0;
+                win.present_h = 0;
                 let copy_w = dst_w.saturating_sub(ox_u).min(sw);
                 let copy_h = dst_h.saturating_sub(oy_u).min(sh);
                 for y in 0..copy_h {
@@ -647,6 +789,46 @@ pub fn present_hwnd_pixels(hwnd: usize, src_w: u32, src_h: u32, src: &[u32]) {
             }
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn present_hwnd_dmabuf(
+    hwnd: usize,
+    tex_key: u64,
+    fd: i32,
+    src_w: u32,
+    src_h: u32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+) -> bool {
+    with_user32(|st| {
+        let (root_id, ox, oy) = resolve_root_window(st, hwnd);
+        if ox != 0 || oy != 0 {
+            return false;
+        }
+        if let Some(win) = st.windows.get_mut(&root_id) {
+            win.wayland.poll_and_dispatch(0);
+            let ok = win
+                .wayland
+                .present_dmabuf(tex_key, fd, src_w, src_h, stride, offset, fourcc, modifier);
+            if ok {
+                win.present_w = src_w;
+                win.present_h = src_h;
+                st.frames_presented += 1;
+                if let Some(limit) = st.auto_quit_after_frames
+                    && st.frames_presented >= limit
+                {
+                    st.quit_posted = true;
+                    st.quit_code = 0;
+                }
+            }
+            ok
+        } else {
+            false
+        }
+    })
 }
 
 pub fn get_hwnd_size(hwnd: usize) -> Option<(u32, u32)> {
@@ -768,11 +950,12 @@ fn call_wnd_proc(wnd_proc: usize, hwnd: *mut c_void, msg: u32, wp: usize, lp: is
 
 /* ---------------- USER32.dll `extern "win64"` Exports ---------------- */
 
-fn register_class_name(name: String, proc: usize, h_cursor: usize) -> u16 {
+fn register_class_name(name: String, proc: usize, h_cursor: usize, style: u32) -> u16 {
     let key = name.to_ascii_lowercase();
     with_user32(|st| {
         st.classes.insert(key.clone(), proc);
         st.class_cursors.insert(key.clone(), h_cursor);
+        st.class_styles.insert(key.clone(), style);
         let atom = st.next_atom;
         st.next_atom = st.next_atom.wrapping_add(1).max(0xC001);
         st.atoms.insert(atom, key);
@@ -791,7 +974,12 @@ unsafe extern "win64" fn u32_register_class_ex_a(wc: *const WndClassExA) -> u16 
     } else {
         unsafe { read_ansi_cstr(wc_ref.lpsz_class_name, 256) }
     };
-    register_class_name(name, wc_ref.lpfn_wnd_proc, wc_ref.h_cursor as usize)
+    register_class_name(
+        name,
+        wc_ref.lpfn_wnd_proc,
+        wc_ref.h_cursor as usize,
+        wc_ref.style,
+    )
 }
 
 fn resolve_class_name_w(class_name: *const u16) -> String {
@@ -812,7 +1000,12 @@ unsafe extern "win64" fn u32_register_class_ex_w(wc: *const WndClassExW) -> u16 
     }
     let wc_ref = unsafe { &*wc };
     let name = resolve_class_name_w(wc_ref.lpsz_class_name);
-    register_class_name(name, wc_ref.lpfn_wnd_proc, wc_ref.h_cursor as usize)
+    register_class_name(
+        name,
+        wc_ref.lpfn_wnd_proc,
+        wc_ref.h_cursor as usize,
+        wc_ref.style,
+    )
 }
 
 fn strip_win32_mnemonic(s: &str) -> String {
@@ -1341,6 +1534,8 @@ unsafe extern "win64" fn u32_create_window_ex_w(
                 shm_fb,
                 last_fb_seq: 0,
                 composite_dirty: false,
+                present_w: 0,
+                present_h: 0,
             },
         );
         if eff_parent != 0 {
@@ -2062,18 +2257,314 @@ fn current_mk_flags(st: &User32State) -> usize {
     if (st.key_state[0x04] & 0x80) != 0 {
         mk |= 0x0010; // MK_MBUTTON
     }
+    if (st.key_state[0x05] & 0x80) != 0 {
+        mk |= 0x0020; // MK_XBUTTON1
+    }
+    if (st.key_state[0x06] & 0x80) != 0 {
+        mk |= 0x0040; // MK_XBUTTON2
+    }
     mk
+}
+
+fn current_raw_mouse_buttons(st: &User32State) -> u32 {
+    let mut b = 0u32;
+    if (st.key_state[0x01] & 0x80) != 0 {
+        b |= 0x01;
+    }
+    if (st.key_state[0x02] & 0x80) != 0 {
+        b |= 0x02;
+    }
+    if (st.key_state[0x04] & 0x80) != 0 {
+        b |= 0x04;
+    }
+    if (st.key_state[0x05] & 0x80) != 0 {
+        b |= 0x08;
+    }
+    if (st.key_state[0x06] & 0x80) != 0 {
+        b |= 0x10;
+    }
+    b
+}
+
+fn clamp_to_clip_rect(st: &User32State, x: i32, y: i32) -> (i32, i32) {
+    if let Some(rc) = st.clip_rect {
+        let max_x = (rc.right - 1).max(rc.left);
+        let max_y = (rc.bottom - 1).max(rc.top);
+        (x.clamp(rc.left, max_x), y.clamp(rc.top, max_y))
+    } else {
+        (x, y)
+    }
+}
+
+fn map_evdev_mouse_button(button: u32) -> Option<(usize, u32, u32, u32, u16, u16, usize)> {
+    match button {
+        0x110 => Some((
+            0x01,
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_LBUTTONDBLCLK,
+            RI_MOUSE_LEFT_BUTTON_DOWN,
+            RI_MOUSE_LEFT_BUTTON_UP,
+            0,
+        )),
+        0x111 => Some((
+            0x02,
+            WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+            WM_RBUTTONDBLCLK,
+            RI_MOUSE_RIGHT_BUTTON_DOWN,
+            RI_MOUSE_RIGHT_BUTTON_UP,
+            0,
+        )),
+        0x112 => Some((
+            0x04,
+            WM_MBUTTONDOWN,
+            WM_MBUTTONUP,
+            WM_MBUTTONDBLCLK,
+            RI_MOUSE_MIDDLE_BUTTON_DOWN,
+            RI_MOUSE_MIDDLE_BUTTON_UP,
+            0,
+        )),
+        0x113 => Some((
+            0x05,
+            WM_XBUTTONDOWN,
+            WM_XBUTTONUP,
+            WM_XBUTTONDBLCLK,
+            RI_MOUSE_BUTTON_4_DOWN,
+            RI_MOUSE_BUTTON_4_UP,
+            1,
+        )),
+        0x114 => Some((
+            0x06,
+            WM_XBUTTONDOWN,
+            WM_XBUTTONUP,
+            WM_XBUTTONDBLCLK,
+            RI_MOUSE_BUTTON_5_DOWN,
+            RI_MOUSE_BUTTON_5_UP,
+            2,
+        )),
+        _ => None,
+    }
+}
+
+fn window_has_dblclks(st: &User32State, hwnd: usize) -> bool {
+    st.windows
+        .get(&hwnd)
+        .and_then(|w| st.class_styles.get(&w.class_name.to_ascii_lowercase()))
+        .is_some_and(|&s| (s & CS_DBLCLKS) != 0)
+}
+
+fn check_double_click(
+    st: &mut User32State,
+    hwnd: usize,
+    button: u32,
+    now_ms: u32,
+    x: i32,
+    y: i32,
+) -> bool {
+    let is_dbl = if window_has_dblclks(st, hwnd)
+        && let Some(prev) = st.last_click
+    {
+        prev.hwnd == hwnd
+            && prev.button == button
+            && now_ms.wrapping_sub(prev.time_ms) <= 500
+            && (x - prev.x).abs() <= 4
+            && (y - prev.y).abs() <= 4
+    } else {
+        false
+    };
+    if is_dbl {
+        st.last_click = None;
+    } else {
+        st.last_click = Some(LastClickInfo {
+            hwnd,
+            button,
+            time_ms: now_ms,
+            x,
+            y,
+        });
+    }
+    is_dbl
+}
+
+fn raw_input_reg_for(
+    st: &User32State,
+    usage_page: u16,
+    usage: u16,
+) -> Option<RawInputRegistration> {
+    if let Some(&reg) = st.raw_input_devices.get(&(usage_page, usage)) {
+        return Some(reg);
+    }
+    if let Some(&reg) = st.raw_input_devices.get(&(usage_page, 0))
+        && (reg.flags & RIDEV_PAGEONLY) != 0
+    {
+        return Some(reg);
+    }
+    None
+}
+
+fn is_raw_input_nolegacy(st: &User32State, usage_page: u16, usage: u16) -> bool {
+    raw_input_reg_for(st, usage_page, usage)
+        .is_some_and(|r| (r.flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY)
+}
+
+fn resolve_raw_input_target(
+    st: &User32State,
+    reg: RawInputRegistration,
+    root_id: usize,
+) -> Option<(usize, usize)> {
+    let target = if reg.hwnd_target != 0 && st.windows.contains_key(&reg.hwnd_target) {
+        reg.hwnd_target
+    } else if st.focus_hwnd != 0 && st.windows.contains_key(&st.focus_hwnd) {
+        st.focus_hwnd
+    } else if st.active_hwnd != 0 && st.windows.contains_key(&st.active_hwnd) {
+        st.active_hwnd
+    } else if root_id != 0 && st.windows.contains_key(&root_id) {
+        root_id
+    } else {
+        return None;
+    };
+    let target_root = resolve_root_window(st, target).0;
+    let is_fg = st.active_hwnd == 0
+        || st.active_hwnd == target_root
+        || st.active_hwnd == root_id
+        || target == st.focus_hwnd;
+    let wparam = if is_fg { RIM_INPUT } else { RIM_INPUTSINK };
+    if wparam == RIM_INPUTSINK && (reg.flags & RIDEV_INPUTSINK) == 0 {
+        return None;
+    }
+    Some((target, wparam))
+}
+
+fn enqueue_raw_input_packet(
+    st: &mut User32State,
+    target_hwnd: usize,
+    wparam: usize,
+    h_device: usize,
+    payload: RawInputPayload,
+    now_ms: u32,
+) {
+    let handle = st.next_raw_input_handle;
+    let next = handle.wrapping_add(1);
+    st.next_raw_input_handle = if !(0x2000_0001..=0x7FFF_FFFE).contains(&next) {
+        0x2000_0001
+    } else {
+        next
+    };
+    while st.raw_input_order.len() >= RAW_INPUT_RING_MAX {
+        if let Some(old) = st.raw_input_order.pop_front() {
+            st.raw_input_packets.remove(&old);
+        }
+    }
+    st.raw_input_order.push_back(handle);
+    st.raw_input_packets.insert(
+        handle,
+        RawInputPacket {
+            h_device,
+            wparam,
+            payload,
+        },
+    );
+    push_wnd_msg(
+        st,
+        WinMsg {
+            hwnd: target_hwnd as *mut c_void,
+            message: WM_INPUT,
+            _pad0: 0,
+            wparam,
+            lparam: handle as isize,
+            time: now_ms,
+            pt_x: st.cursor_x,
+            pt_y: st.cursor_y,
+            _pad1: 0,
+        },
+    );
+}
+
+fn emit_raw_input_mouse(
+    st: &mut User32State,
+    root_id: usize,
+    now_ms: u32,
+    dx: i32,
+    dy: i32,
+    button_flags: u16,
+    button_data: u16,
+) {
+    let Some(reg) = raw_input_reg_for(st, 1, 2) else {
+        return;
+    };
+    let Some((target, wparam)) = resolve_raw_input_target(st, reg, root_id) else {
+        return;
+    };
+    let ul_raw_buttons = current_raw_mouse_buttons(st);
+    enqueue_raw_input_packet(
+        st,
+        target,
+        wparam,
+        RAW_MOUSE_HANDLE,
+        RawInputPayload::Mouse {
+            us_flags: MOUSE_MOVE_RELATIVE,
+            us_button_flags: button_flags,
+            us_button_data: button_data,
+            ul_raw_buttons,
+            l_last_x: dx,
+            l_last_y: dy,
+            ul_extra_information: 0,
+        },
+        now_ms,
+    );
+}
+
+fn emit_raw_input_keyboard(
+    st: &mut User32State,
+    root_id: usize,
+    now_ms: u32,
+    make_code: u16,
+    vkey: u16,
+    pressed: bool,
+) {
+    let Some(reg) = raw_input_reg_for(st, 1, 6) else {
+        return;
+    };
+    let Some((target, wparam)) = resolve_raw_input_target(st, reg, root_id) else {
+        return;
+    };
+    enqueue_raw_input_packet(
+        st,
+        target,
+        wparam,
+        RAW_KBD_HANDLE,
+        RawInputPayload::Keyboard {
+            make_code,
+            flags: if pressed { 0 } else { 1 },
+            reserved: 0,
+            vkey,
+            message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
+            extra_information: 0,
+        },
+        now_ms,
+    );
 }
 
 /// Pending synchronous hit-test check when a left mouse button is pressed on a native Wayland window.
 struct PendingHitTest {
+    owner_tid: u32,
+    seq: u64,
     root_id: usize,
     target_id: usize,
     x: i32,
     y: i32,
     lx: i32,
     ly: i32,
+    mk_flags: usize,
+    time_ms: u32,
     serial: u32,
+}
+
+fn alloc_msg_seq(st: &mut User32State) -> u64 {
+    let seq = st.next_msg_seq;
+    st.next_msg_seq = st.next_msg_seq.wrapping_add(1).max(1);
+    seq
 }
 
 fn push_wnd_msg(st: &mut User32State, msg: WinMsg) {
@@ -2082,10 +2573,44 @@ fn push_wnd_msg(st: &mut User32State, msg: WinMsg) {
         .get(&(msg.hwnd as usize))
         .map(|w| w.owner_tid)
         .unwrap_or(0);
+    let seq = alloc_msg_seq(st);
     st.queue.push_back(QueuedMsg {
         target_tid: tid,
+        seq,
         msg,
     });
+}
+
+fn insert_wnd_msg_at_seq(st: &mut User32State, seq: u64, msg: WinMsg) {
+    let tid = st
+        .windows
+        .get(&(msg.hwnd as usize))
+        .map(|w| w.owner_tid)
+        .unwrap_or(0);
+    let qm = QueuedMsg {
+        target_tid: tid,
+        seq,
+        msg,
+    };
+    if let Some(pos) = st.queue.iter().position(|existing| existing.seq > seq) {
+        st.queue.insert(pos, qm);
+    } else {
+        st.queue.push_back(qm);
+    }
+}
+
+fn poll_thread_wayland_events_deferred(st: &mut User32State, my_tid: u32) {
+    let ids: Vec<usize> = st.windows.keys().copied().collect();
+    for id in ids {
+        let is_mine = st.windows.get(&id).is_some_and(|w| w.owner_tid == my_tid);
+        if is_mine {
+            if let Some(win) = st.windows.get_mut(&id) {
+                win.wayland.poll_and_dispatch(0);
+            }
+            let hts = drain_wayland_events_in_state(st, id);
+            st.pending_hit_tests.extend(hts);
+        }
+    }
 }
 
 fn msg_for_tid(qm: &QueuedMsg, my_tid: u32) -> bool {
@@ -2242,20 +2767,37 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 }
             }
             WindowEvent::PointerMotion { x, y } => {
-                let (sx, sy) = st
+                let (win_sx, win_sy, x, y) = st
                     .windows
                     .get(&id)
-                    .map(|w| (w.screen_x + x, w.screen_y + y))
-                    .unwrap_or((x, y));
-                st.cursor_x = sx;
-                st.cursor_y = sy;
-                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
+                    .map(|w| {
+                        let (px, py) = scale_surface_to_present(w, x, y);
+                        (w.screen_x, w.screen_y, px, py)
+                    })
+                    .unwrap_or((0, 0, x, y));
+                let (sx, sy) = (win_sx + x, win_sy + y);
+                let dx = sx - st.raw_pointer_x;
+                let dy = sy - st.raw_pointer_y;
+                st.raw_pointer_x = sx;
+                st.raw_pointer_y = sy;
+                let (cx, cy) = clamp_to_clip_rect(st, sx, sy);
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+                st.last_msg_pos = (((cy as u32) & 0xFFFF) << 16) | ((cx as u32) & 0xFFFF);
+                if dx != 0 || dy != 0 {
+                    emit_raw_input_mouse(st, id, now_ms, dx, dy, 0, 0);
+                }
+                if is_raw_input_nolegacy(st, 1, 2) {
+                    continue;
+                }
+                let rx = cx - win_sx;
+                let ry = cy - win_sy;
                 let (target, lx, ly) =
                     if st.capture_hwnd != 0 && is_descendant_or_self(st, st.capture_hwnd, id) {
                         let (_, ox, oy) = resolve_root_window(st, st.capture_hwnd);
-                        (st.capture_hwnd, x - ox, y - oy)
+                        (st.capture_hwnd, rx - ox, ry - oy)
                     } else {
-                        find_deepest_child_at(st, id, x, y)
+                        find_deepest_child_at(st, id, rx, ry)
                     };
                 let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
                 let mk = current_mk_flags(st);
@@ -2267,8 +2809,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     back.msg.wparam = mk;
                     back.msg.lparam = lp;
                     back.msg.time = now_ms;
-                    back.msg.pt_x = sx;
-                    back.msg.pt_y = sy;
+                    back.msg.pt_x = cx;
+                    back.msg.pt_y = cy;
                     // Also keep any immediately preceding WM_SETCURSOR coordinates current
                     let qlen = st.queue.len();
                     if qlen >= 2
@@ -2276,8 +2818,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                         && prev.msg.hwnd == target as *mut c_void
                         && prev.msg.message == WM_SETCURSOR
                     {
-                        prev.msg.pt_x = sx;
-                        prev.msg.pt_y = sy;
+                        prev.msg.pt_x = cx;
+                        prev.msg.pt_y = cy;
                         prev.msg.time = now_ms;
                     }
                 } else {
@@ -2290,8 +2832,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: target,
                             lparam: (((WM_MOUSEMOVE as usize) << 16) | 1) as isize, // HTCLIENT
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2304,8 +2846,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: mk,
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2318,45 +2860,52 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 pressed,
                 serial,
             } => {
-                let (sx, sy) = st
+                let Some((vk_btn, msg_down, msg_up, msg_dblclk, ri_down, ri_up, xbtn_hi)) =
+                    map_evdev_mouse_button(button)
+                else {
+                    continue;
+                };
+                let (win_sx, win_sy, x, y) = st
                     .windows
                     .get(&id)
-                    .map(|w| (w.screen_x + x, w.screen_y + y))
-                    .unwrap_or((x, y));
-                st.cursor_x = sx;
-                st.cursor_y = sy;
-                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
+                    .map(|w| {
+                        let (px, py) = scale_surface_to_present(w, x, y);
+                        (w.screen_x, w.screen_y, px, py)
+                    })
+                    .unwrap_or((0, 0, x, y));
+                let (sx, sy) = (win_sx + x, win_sy + y);
+                st.raw_pointer_x = sx;
+                st.raw_pointer_y = sy;
+                let (cx, cy) = clamp_to_clip_rect(st, sx, sy);
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+                st.last_msg_pos = (((cy as u32) & 0xFFFF) << 16) | ((cx as u32) & 0xFFFF);
                 if pressed {
                     st.last_wl_serial = serial;
-                }
-                let (vk_btn, msg_down, msg_up) = match button {
-                    0x111 => (0x02usize, WM_RBUTTONDOWN, WM_RBUTTONUP),
-                    0x112 => (0x04usize, WM_MBUTTONDOWN, WM_MBUTTONUP),
-                    _ => (0x01usize, WM_LBUTTONDOWN, WM_LBUTTONUP),
-                };
-                if pressed {
                     st.key_state[vk_btn] |= 0x80;
+                    st.async_key_pressed[vk_btn] = true;
                 } else {
                     st.key_state[vk_btn] &= !0x80;
                 }
+                emit_raw_input_mouse(
+                    st,
+                    id,
+                    now_ms,
+                    0,
+                    0,
+                    if pressed { ri_down } else { ri_up },
+                    0,
+                );
+                let rx = cx - win_sx;
+                let ry = cy - win_sy;
                 let (target, lx, ly) =
                     if st.capture_hwnd != 0 && is_descendant_or_self(st, st.capture_hwnd, id) {
                         let (_, ox, oy) = resolve_root_window(st, st.capture_hwnd);
-                        (st.capture_hwnd, x - ox, y - oy)
+                        (st.capture_hwnd, rx - ox, ry - oy)
                     } else {
-                        find_deepest_child_at(st, id, x, y)
+                        find_deepest_child_at(st, id, rx, ry)
                     };
-                if pressed && button == 0x110 {
-                    hit_tests.push(PendingHitTest {
-                        root_id: id,
-                        target_id: target,
-                        x: sx,
-                        y: sy,
-                        lx,
-                        ly,
-                        serial,
-                    });
-                } else {
+                if is_raw_input_nolegacy(st, 1, 2) {
                     if pressed {
                         st.active_hwnd = id;
                         if st.focus_hwnd != target {
@@ -2372,8 +2921,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                                         wparam: target,
                                         lparam: 0,
                                         time: now_ms,
-                                        pt_x: sx,
-                                        pt_y: sy,
+                                        pt_x: cx,
+                                        pt_y: cy,
                                         _pad1: 0,
                                     },
                                 );
@@ -2387,25 +2936,89 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                                     wparam: old,
                                     lparam: 0,
                                     time: now_ms,
-                                    pt_x: sx,
-                                    pt_y: sy,
+                                    pt_x: cx,
+                                    pt_y: cy,
                                     _pad1: 0,
                                 },
                             );
                         }
                     }
+                    continue;
+                }
+                if pressed && button == 0x110 {
+                    let seq = alloc_msg_seq(st);
+                    let owner_tid = st.windows.get(&id).map(|w| w.owner_tid).unwrap_or(0);
+                    hit_tests.push(PendingHitTest {
+                        owner_tid,
+                        seq,
+                        root_id: id,
+                        target_id: target,
+                        x: cx,
+                        y: cy,
+                        lx,
+                        ly,
+                        mk_flags: current_mk_flags(st),
+                        time_ms: now_ms,
+                        serial,
+                    });
+                } else {
+                    let message = if pressed {
+                        st.active_hwnd = id;
+                        if st.focus_hwnd != target {
+                            let old = st.focus_hwnd;
+                            st.focus_hwnd = target;
+                            if old != 0 {
+                                push_wnd_msg(
+                                    st,
+                                    WinMsg {
+                                        hwnd: old as *mut c_void,
+                                        message: WM_KILLFOCUS,
+                                        _pad0: 0,
+                                        wparam: target,
+                                        lparam: 0,
+                                        time: now_ms,
+                                        pt_x: cx,
+                                        pt_y: cy,
+                                        _pad1: 0,
+                                    },
+                                );
+                            }
+                            push_wnd_msg(
+                                st,
+                                WinMsg {
+                                    hwnd: target as *mut c_void,
+                                    message: WM_SETFOCUS,
+                                    _pad0: 0,
+                                    wparam: old,
+                                    lparam: 0,
+                                    time: now_ms,
+                                    pt_x: cx,
+                                    pt_y: cy,
+                                    _pad1: 0,
+                                },
+                            );
+                        }
+                        if check_double_click(st, target, button, now_ms, cx, cy) {
+                            msg_dblclk
+                        } else {
+                            msg_down
+                        }
+                    } else {
+                        msg_up
+                    };
                     let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
+                    let wp = (xbtn_hi << 16) | current_mk_flags(st);
                     push_wnd_msg(
                         st,
                         WinMsg {
                             hwnd: target as *mut c_void,
-                            message: if pressed { msg_down } else { msg_up },
+                            message,
                             _pad0: 0,
-                            wparam: current_mk_flags(st),
+                            wparam: wp,
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2417,17 +3030,47 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 delta_x,
                 delta_y,
             } => {
-                let (sx, sy) = st
+                let (win_sx, win_sy, x, y) = st
                     .windows
                     .get(&id)
-                    .map(|w| (w.screen_x + x, w.screen_y + y))
-                    .unwrap_or((x, y));
-                st.cursor_x = sx;
-                st.cursor_y = sy;
-                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
-                let (target, _, _) = find_deepest_child_at(st, id, x, y);
+                    .map(|w| {
+                        let (px, py) = scale_surface_to_present(w, x, y);
+                        (w.screen_x, w.screen_y, px, py)
+                    })
+                    .unwrap_or((0, 0, x, y));
+                let (sx, sy) = (win_sx + x, win_sy + y);
+                let (cx, cy) = clamp_to_clip_rect(st, sx, sy);
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+                st.last_msg_pos = (((cy as u32) & 0xFFFF) << 16) | ((cx as u32) & 0xFFFF);
+                if delta_y != 0 {
+                    emit_raw_input_mouse(
+                        st,
+                        id,
+                        now_ms,
+                        0,
+                        0,
+                        RI_MOUSE_WHEEL,
+                        (delta_y as i16) as u16,
+                    );
+                }
+                if delta_x != 0 {
+                    emit_raw_input_mouse(
+                        st,
+                        id,
+                        now_ms,
+                        0,
+                        0,
+                        RI_MOUSE_HWHEEL,
+                        (delta_x as i16) as u16,
+                    );
+                }
+                if is_raw_input_nolegacy(st, 1, 2) {
+                    continue;
+                }
+                let (target, _, _) = find_deepest_child_at(st, id, cx - win_sx, cy - win_sy);
                 let mk = current_mk_flags(st);
-                let lp = pack_screen_lparam(sx, sy);
+                let lp = pack_screen_lparam(cx, cy);
                 if delta_y != 0 {
                     push_wnd_msg(
                         st,
@@ -2438,8 +3081,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: pack_wheel_wparam(delta_y, mk),
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2454,23 +3097,35 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: pack_wheel_wparam(delta_x, mk),
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
                 }
             }
             WindowEvent::PopupPointerMotion { hwnd_id, x, y } => {
-                let (sx, sy) = st
+                let (win_sx, win_sy) = st
                     .windows
                     .get(&hwnd_id)
-                    .map(|w| (w.screen_x + x, w.screen_y + y))
-                    .unwrap_or((x, y));
-                st.cursor_x = sx;
-                st.cursor_y = sy;
-                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
-                let (target, lx, ly) = find_deepest_child_at(st, hwnd_id, x, y);
+                    .map(|w| (w.screen_x, w.screen_y))
+                    .unwrap_or((0, 0));
+                let (sx, sy) = (win_sx + x, win_sy + y);
+                let dx = sx - st.raw_pointer_x;
+                let dy = sy - st.raw_pointer_y;
+                st.raw_pointer_x = sx;
+                st.raw_pointer_y = sy;
+                let (cx, cy) = clamp_to_clip_rect(st, sx, sy);
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+                st.last_msg_pos = (((cy as u32) & 0xFFFF) << 16) | ((cx as u32) & 0xFFFF);
+                if dx != 0 || dy != 0 {
+                    emit_raw_input_mouse(st, hwnd_id, now_ms, dx, dy, 0, 0);
+                }
+                if is_raw_input_nolegacy(st, 1, 2) {
+                    continue;
+                }
+                let (target, lx, ly) = find_deepest_child_at(st, hwnd_id, cx - win_sx, cy - win_sy);
                 let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
                 let mk = current_mk_flags(st);
                 if let Some(back) = st.queue.back_mut()
@@ -2480,16 +3135,16 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     back.msg.wparam = mk;
                     back.msg.lparam = lp;
                     back.msg.time = now_ms;
-                    back.msg.pt_x = sx;
-                    back.msg.pt_y = sy;
+                    back.msg.pt_x = cx;
+                    back.msg.pt_y = cy;
                     let qlen = st.queue.len();
                     if qlen >= 2
                         && let Some(prev) = st.queue.get_mut(qlen - 2)
                         && prev.msg.hwnd == target as *mut c_void
                         && prev.msg.message == WM_SETCURSOR
                     {
-                        prev.msg.pt_x = sx;
-                        prev.msg.pt_y = sy;
+                        prev.msg.pt_x = cx;
+                        prev.msg.pt_y = cy;
                         prev.msg.time = now_ms;
                     }
                 } else {
@@ -2502,8 +3157,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: target,
                             lparam: (((WM_MOUSEMOVE as usize) << 16) | 1) as isize, // HTCLIENT
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2516,8 +3171,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: mk,
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2531,40 +3186,65 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 pressed,
                 serial,
             } => {
-                let (sx, sy) = st
+                let Some((vk_btn, msg_down, msg_up, msg_dblclk, ri_down, ri_up, xbtn_hi)) =
+                    map_evdev_mouse_button(button)
+                else {
+                    continue;
+                };
+                let (win_sx, win_sy) = st
                     .windows
                     .get(&hwnd_id)
-                    .map(|w| (w.screen_x + x, w.screen_y + y))
-                    .unwrap_or((x, y));
-                st.cursor_x = sx;
-                st.cursor_y = sy;
-                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
+                    .map(|w| (w.screen_x, w.screen_y))
+                    .unwrap_or((0, 0));
+                let (sx, sy) = (win_sx + x, win_sy + y);
+                st.raw_pointer_x = sx;
+                st.raw_pointer_y = sy;
+                let (cx, cy) = clamp_to_clip_rect(st, sx, sy);
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+                st.last_msg_pos = (((cy as u32) & 0xFFFF) << 16) | ((cx as u32) & 0xFFFF);
                 if pressed {
                     st.last_wl_serial = serial;
-                }
-                let (vk_btn, msg_down, msg_up) = match button {
-                    0x111 => (0x02usize, WM_RBUTTONDOWN, WM_RBUTTONUP),
-                    0x112 => (0x04usize, WM_MBUTTONDOWN, WM_MBUTTONUP),
-                    _ => (0x01usize, WM_LBUTTONDOWN, WM_LBUTTONUP),
-                };
-                if pressed {
                     st.key_state[vk_btn] |= 0x80;
+                    st.async_key_pressed[vk_btn] = true;
                 } else {
                     st.key_state[vk_btn] &= !0x80;
                 }
-                let (target, lx, ly) = find_deepest_child_at(st, hwnd_id, x, y);
+                emit_raw_input_mouse(
+                    st,
+                    hwnd_id,
+                    now_ms,
+                    0,
+                    0,
+                    if pressed { ri_down } else { ri_up },
+                    0,
+                );
+                if is_raw_input_nolegacy(st, 1, 2) {
+                    continue;
+                }
+                let (target, lx, ly) = find_deepest_child_at(st, hwnd_id, cx - win_sx, cy - win_sy);
+                let message = if pressed {
+                    if check_double_click(st, target, button, now_ms, cx, cy) {
+                        msg_dblclk
+                    } else {
+                        msg_down
+                    }
+                } else {
+                    msg_up
+                };
                 let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as isize;
+                let wp = (xbtn_hi << 16) | current_mk_flags(st);
                 push_wnd_msg(
                     st,
                     WinMsg {
                         hwnd: target as *mut c_void,
-                        message: if pressed { msg_down } else { msg_up },
+                        message,
                         _pad0: 0,
-                        wparam: current_mk_flags(st),
+                        wparam: wp,
                         lparam: lp,
                         time: now_ms,
-                        pt_x: sx,
-                        pt_y: sy,
+                        pt_x: cx,
+                        pt_y: cy,
                         _pad1: 0,
                     },
                 );
@@ -2576,17 +3256,44 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 delta_x,
                 delta_y,
             } => {
-                let (sx, sy) = st
+                let (win_sx, win_sy) = st
                     .windows
                     .get(&hwnd_id)
-                    .map(|w| (w.screen_x + x, w.screen_y + y))
-                    .unwrap_or((x, y));
-                st.cursor_x = sx;
-                st.cursor_y = sy;
-                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
-                let (target, _, _) = find_deepest_child_at(st, hwnd_id, x, y);
+                    .map(|w| (w.screen_x, w.screen_y))
+                    .unwrap_or((0, 0));
+                let (sx, sy) = (win_sx + x, win_sy + y);
+                let (cx, cy) = clamp_to_clip_rect(st, sx, sy);
+                st.cursor_x = cx;
+                st.cursor_y = cy;
+                st.last_msg_pos = (((cy as u32) & 0xFFFF) << 16) | ((cx as u32) & 0xFFFF);
+                if delta_y != 0 {
+                    emit_raw_input_mouse(
+                        st,
+                        hwnd_id,
+                        now_ms,
+                        0,
+                        0,
+                        RI_MOUSE_WHEEL,
+                        (delta_y as i16) as u16,
+                    );
+                }
+                if delta_x != 0 {
+                    emit_raw_input_mouse(
+                        st,
+                        hwnd_id,
+                        now_ms,
+                        0,
+                        0,
+                        RI_MOUSE_HWHEEL,
+                        (delta_x as i16) as u16,
+                    );
+                }
+                if is_raw_input_nolegacy(st, 1, 2) {
+                    continue;
+                }
+                let (target, _, _) = find_deepest_child_at(st, hwnd_id, cx - win_sx, cy - win_sy);
                 let mk = current_mk_flags(st);
-                let lp = pack_screen_lparam(sx, sy);
+                let lp = pack_screen_lparam(cx, cy);
                 if delta_y != 0 {
                     push_wnd_msg(
                         st,
@@ -2597,8 +3304,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: pack_wheel_wparam(delta_y, mk),
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2613,8 +3320,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: pack_wheel_wparam(delta_x, mk),
                             lparam: lp,
                             time: now_ms,
-                            pt_x: sx,
-                            pt_y: sy,
+                            pt_x: cx,
+                            pt_y: cy,
                             _pad1: 0,
                         },
                     );
@@ -2642,15 +3349,19 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 let (vk, ch_lo, ch_hi) = evdev_to_win_key(code);
                 if pressed {
                     st.key_state[vk as usize] |= 0x80;
+                    st.async_key_pressed[vk as usize] = true;
                     if vk == 0x10 {
                         st.mods_depressed |= 1;
                         st.key_state[0xA0] |= 0x80;
+                        st.async_key_pressed[0xA0] = true;
                     } else if vk == 0x11 {
                         st.mods_depressed |= 4;
                         st.key_state[0xA2] |= 0x80;
+                        st.async_key_pressed[0xA2] = true;
                     } else if vk == 0x12 {
                         st.mods_depressed |= 8;
                         st.key_state[0xA4] |= 0x80;
+                        st.async_key_pressed[0xA4] = true;
                     } else if vk == 0x14 {
                         st.key_state[0x14] ^= 0x01;
                     }
@@ -2666,6 +3377,10 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                         st.mods_depressed &= !8;
                         st.key_state[0xA4] &= !0x80;
                     }
+                }
+                emit_raw_input_keyboard(st, id, now_ms, code as u16, vk as u16, pressed);
+                if is_raw_input_nolegacy(st, 1, 6) {
+                    continue;
                 }
                 let target = if is_descendant_or_self(st, st.focus_hwnd, id) {
                     st.focus_hwnd
@@ -2800,53 +3515,62 @@ fn process_pending_hit_tests(hit_tests: Vec<PendingHitTest>) {
             continue;
         }
         // Normal client-area click: activate, focus deepest child, and enqueue WM_LBUTTONDOWN
+        // (or WM_LBUTTONDBLCLK if CS_DBLCLKS is set) at the original press sequence number so a
+        // fast press+release in one Wayland batch ALWAYS delivers DOWN before UP!
         with_user32(|st| {
-            let now_ms = st.start_instant.elapsed().as_millis() as u32;
             st.active_hwnd = ht.root_id;
             if st.focus_hwnd != ht.target_id {
                 let old = st.focus_hwnd;
                 st.focus_hwnd = ht.target_id;
                 if old != 0 {
-                    push_wnd_msg(
+                    insert_wnd_msg_at_seq(
                         st,
+                        ht.seq,
                         WinMsg {
                             hwnd: old as *mut c_void,
                             message: WM_KILLFOCUS,
                             _pad0: 0,
                             wparam: ht.target_id,
                             lparam: 0,
-                            time: now_ms,
+                            time: ht.time_ms,
                             pt_x: ht.x,
                             pt_y: ht.y,
                             _pad1: 0,
                         },
                     );
                 }
-                push_wnd_msg(
+                insert_wnd_msg_at_seq(
                     st,
+                    ht.seq,
                     WinMsg {
                         hwnd: ht.target_id as *mut c_void,
                         message: WM_SETFOCUS,
                         _pad0: 0,
                         wparam: old,
                         lparam: 0,
-                        time: now_ms,
+                        time: ht.time_ms,
                         pt_x: ht.x,
                         pt_y: ht.y,
                         _pad1: 0,
                     },
                 );
             }
+            let msg_code = if check_double_click(st, ht.target_id, 0x110, ht.time_ms, ht.x, ht.y) {
+                WM_LBUTTONDBLCLK
+            } else {
+                WM_LBUTTONDOWN
+            };
             let lp = (((ht.ly & 0xFFFF) << 16) | (ht.lx & 0xFFFF)) as isize;
-            push_wnd_msg(
+            insert_wnd_msg_at_seq(
                 st,
+                ht.seq,
                 WinMsg {
                     hwnd: ht.target_id as *mut c_void,
-                    message: WM_LBUTTONDOWN,
+                    message: msg_code,
                     _pad0: 0,
-                    wparam: current_mk_flags(st),
+                    wparam: ht.mk_flags,
                     lparam: lp,
-                    time: now_ms,
+                    time: ht.time_ms,
                     pt_x: ht.x,
                     pt_y: ht.y,
                     _pad1: 0,
@@ -3066,6 +3790,15 @@ unsafe extern "win64" fn u32_peek_message_w(
         enqueue_due_timers(st);
         let ids: Vec<usize> = st.windows.keys().copied().collect();
         let mut hts = Vec::new();
+        let mut keep_hts = Vec::new();
+        for ht in st.pending_hit_tests.drain(..) {
+            if ht.owner_tid == my_tid || ht.owner_tid == 0 {
+                hts.push(ht);
+            } else {
+                keep_hts.push(ht);
+            }
+        }
+        st.pending_hit_tests = keep_hts;
         for id in ids {
             let is_mine = st.windows.get(&id).is_some_and(|w| w.owner_tid == my_tid);
             if is_mine {
@@ -3073,29 +3806,38 @@ unsafe extern "win64" fn u32_peek_message_w(
                     win.wayland.poll_and_dispatch(0);
                 }
                 hts.extend(drain_wayland_events_in_state(st, id));
-                if let Some(win) = st.windows.get_mut(&id)
+                let paint_owner = if let Some(win) = st.windows.get_mut(&id)
                     && win.needs_paint
                 {
                     win.needs_paint = false;
                     if !win.children.is_empty() || win.is_dialog {
                         render_child_controls(win);
+                        None
                     } else if win.wayland.is_wayland() {
-                        let owner = win.owner_tid;
-                        st.queue.push_back(QueuedMsg {
-                            target_tid: owner,
-                            msg: WinMsg {
-                                hwnd: id as *mut c_void,
-                                message: WM_PAINT,
-                                _pad0: 0,
-                                wparam: 0,
-                                lparam: 0,
-                                time: 0,
-                                pt_x: 0,
-                                pt_y: 0,
-                                _pad1: 0,
-                            },
-                        });
+                        Some(win.owner_tid)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(owner) = paint_owner {
+                    let seq = alloc_msg_seq(st);
+                    st.queue.push_back(QueuedMsg {
+                        target_tid: owner,
+                        seq,
+                        msg: WinMsg {
+                            hwnd: id as *mut c_void,
+                            message: WM_PAINT,
+                            _pad0: 0,
+                            wparam: 0,
+                            lparam: 0,
+                            time: 0,
+                            pt_x: 0,
+                            pt_y: 0,
+                            _pad1: 0,
+                        },
+                    });
                 }
             }
         }
@@ -3153,14 +3895,18 @@ unsafe extern "win64" fn u32_get_class_info_ex_w(
     let cname = resolve_class_name_w(name);
     let key = cname.to_ascii_lowercase();
     let found = with_user32(|st| {
-        st.classes
-            .get(&key)
-            .copied()
-            .map(|proc| (proc, st.class_cursors.get(&key).copied().unwrap_or(0)))
+        st.classes.get(&key).copied().map(|proc| {
+            (
+                proc,
+                st.class_cursors.get(&key).copied().unwrap_or(0),
+                st.class_styles.get(&key).copied().unwrap_or(0),
+            )
+        })
     });
-    if let Some((proc, h_cursor)) = found {
+    if let Some((proc, h_cursor, style)) = found {
         if !out.is_null() {
             unsafe {
+                (*out).style = style;
                 (*out).lpfn_wnd_proc = proc;
                 (*out).h_cursor = h_cursor as *mut c_void;
             }
@@ -3176,6 +3922,7 @@ unsafe extern "win64" fn u32_unregister_class_w(name: *const u16, _inst: *mut c_
     let cname = resolve_class_name_w(name);
     with_user32(|st| {
         st.class_cursors.remove(&cname);
+        st.class_styles.remove(&cname);
         i32::from(st.classes.remove(&cname).is_some())
     })
 }
@@ -3204,6 +3951,17 @@ extern "win64" fn u32_get_class_long_ptr_w(hwnd: *mut c_void, idx: i32) -> usize
                 .get(&id)
                 .and_then(|w| st.classes.get(&w.class_name.to_ascii_lowercase()).copied())
                 .unwrap_or(0)
+        }
+        -26 => {
+            // GCL_STYLE
+            st.windows
+                .get(&id)
+                .and_then(|w| {
+                    st.class_styles
+                        .get(&w.class_name.to_ascii_lowercase())
+                        .copied()
+                })
+                .unwrap_or(0) as usize
         }
         _ => 0,
     })
@@ -3238,6 +3996,18 @@ extern "win64" fn u32_set_class_long_ptr_w(hwnd: *mut c_void, idx: i32, val: isi
                 .map(|w| w.class_name.to_ascii_lowercase())
             {
                 st.classes.insert(cls, val as usize).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        -26 => {
+            // GCL_STYLE
+            if let Some(cls) = st
+                .windows
+                .get(&id)
+                .map(|w| w.class_name.to_ascii_lowercase())
+            {
+                st.class_styles.insert(cls, val as u32).unwrap_or(0) as usize
             } else {
                 0
             }
@@ -3672,25 +4442,31 @@ extern "win64" fn u32_move_window(
 
 fn enqueue_due_timers(st: &mut User32State) {
     let now = std::time::Instant::now();
+    let mut due = Vec::new();
     for t in &mut st.timers {
         if now >= t.next_fire {
             let ms = t.elapse_ms.max(10);
             t.next_fire = now + std::time::Duration::from_millis(ms);
-            st.queue.push_back(QueuedMsg {
-                target_tid: t.owner_tid,
-                msg: WinMsg {
-                    hwnd: t.hwnd as *mut c_void,
-                    message: WM_TIMER,
-                    _pad0: 0,
-                    wparam: t.id,
-                    lparam: t.proc as isize,
-                    time: 0,
-                    pt_x: 0,
-                    pt_y: 0,
-                    _pad1: 0,
-                },
-            });
+            due.push((t.owner_tid, t.hwnd, t.id, t.proc));
         }
+    }
+    for (owner_tid, hwnd, id, proc) in due {
+        let seq = alloc_msg_seq(st);
+        st.queue.push_back(QueuedMsg {
+            target_tid: owner_tid,
+            seq,
+            msg: WinMsg {
+                hwnd: hwnd as *mut c_void,
+                message: WM_TIMER,
+                _pad0: 0,
+                wparam: id,
+                lparam: proc as isize,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            },
+        });
     }
 }
 
@@ -3794,6 +4570,10 @@ extern "win64" fn u32_msg_wait_for_multiple_objects_ex(
                 }
             }
             st.queue.iter().any(|qm| msg_for_tid(qm, my_tid))
+                || st
+                    .pending_hit_tests
+                    .iter()
+                    .any(|ht| ht.owner_tid == my_tid || ht.owner_tid == 0)
         });
         if has_msg {
             return count;
@@ -3824,8 +4604,10 @@ extern "win64" fn u32_msg_wait_for_multiple_objects(
 extern "win64" fn u32_post_thread_message_w(tid: u32, msg: u32, wp: usize, lp: isize) -> i32 {
     let _g = SudGuard::enter();
     with_user32(|st| {
+        let seq = alloc_msg_seq(st);
         st.queue.push_back(QueuedMsg {
             target_tid: tid,
+            seq,
             msg: WinMsg {
                 hwnd: ptr::null_mut(),
                 message: msg,
@@ -4303,8 +5085,10 @@ extern "win64" fn u32_post_message_w(hwnd: *mut c_void, msg: u32, wp: usize, lp:
                 .map(|w| w.owner_tid)
                 .unwrap_or(0)
         };
+        let seq = alloc_msg_seq(st);
         st.queue.push_back(QueuedMsg {
             target_tid: tid,
+            seq,
             msg: WinMsg {
                 hwnd,
                 message: msg,
@@ -5070,6 +5854,15 @@ unsafe extern "win64" fn u32_get_message_w(
             enqueue_due_timers(st);
             let ids: Vec<usize> = st.windows.keys().copied().collect();
             let mut hts = Vec::new();
+            let mut keep_hts = Vec::new();
+            for ht in st.pending_hit_tests.drain(..) {
+                if ht.owner_tid == my_tid || ht.owner_tid == 0 {
+                    hts.push(ht);
+                } else {
+                    keep_hts.push(ht);
+                }
+            }
+            st.pending_hit_tests = keep_hts;
             for id in ids {
                 let is_mine = st.windows.get(&id).is_some_and(|w| w.owner_tid == my_tid);
                 if is_mine {
@@ -5077,30 +5870,39 @@ unsafe extern "win64" fn u32_get_message_w(
                         win.wayland.poll_and_dispatch(4);
                     }
                     hts.extend(drain_wayland_events_in_state(st, id));
-                    if let Some(win) = st.windows.get_mut(&id)
+                    let paint_owner = if let Some(win) = st.windows.get_mut(&id)
                         && win.needs_paint
                     {
                         win.needs_paint = false;
                         if !win.children.is_empty() || win.is_dialog {
                             render_child_controls(win);
+                            None
                         } else if win.wayland.is_wayland() {
                             win.update_dirty = true;
-                            let owner = win.owner_tid;
-                            st.queue.push_back(QueuedMsg {
-                                target_tid: owner,
-                                msg: WinMsg {
-                                    hwnd: id as *mut c_void,
-                                    message: WM_PAINT,
-                                    _pad0: 0,
-                                    wparam: 0,
-                                    lparam: 0,
-                                    time: 0,
-                                    pt_x: 0,
-                                    pt_y: 0,
-                                    _pad1: 0,
-                                },
-                            });
+                            Some(win.owner_tid)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(owner) = paint_owner {
+                        let seq = alloc_msg_seq(st);
+                        st.queue.push_back(QueuedMsg {
+                            target_tid: owner,
+                            seq,
+                            msg: WinMsg {
+                                hwnd: id as *mut c_void,
+                                message: WM_PAINT,
+                                _pad0: 0,
+                                wparam: 0,
+                                lparam: 0,
+                                time: 0,
+                                pt_x: 0,
+                                pt_y: 0,
+                                _pad1: 0,
+                            },
+                        });
                     }
                 }
             }
@@ -5650,7 +6452,7 @@ unsafe extern "win64" fn u32_register_class_a(wc: *const WndClassA) -> u16 {
     } else {
         unsafe { read_ansi_cstr(w.lpsz_class_name, 256) }.to_ascii_lowercase()
     };
-    register_class_name(name, w.lpfn_wnd_proc, w.h_cursor as usize)
+    register_class_name(name, w.lpfn_wnd_proc, w.h_cursor as usize, w.style)
 }
 
 unsafe extern "win64" fn u32_register_class_w(wc: *const WndClassW) -> u16 {
@@ -5660,7 +6462,7 @@ unsafe extern "win64" fn u32_register_class_w(wc: *const WndClassW) -> u16 {
     }
     let w = unsafe { &*wc };
     let name = resolve_class_name_w(w.lpsz_class_name);
-    register_class_name(name, w.lpfn_wnd_proc, w.h_cursor as usize)
+    register_class_name(name, w.lpfn_wnd_proc, w.h_cursor as usize, w.style)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5750,16 +6552,24 @@ unsafe extern "win64" fn u32_get_window_info(hwnd: *mut c_void, out: *mut u8) ->
     let id = hwnd as usize;
     let info = with_user32(|st| {
         let win = st.windows.get(&id)?;
+        let (root, rx, ry) = resolve_root_window(st, id);
+        let (sx, sy) = st
+            .windows
+            .get(&root)
+            .map(|rw| (rw.screen_x, rw.screen_y))
+            .unwrap_or((0, 0));
         let style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0) as u32;
         let ex_style = st.wnd_longs.get(&(id, -20)).copied().unwrap_or(0) as u32;
         Some((
+            sx + rx,
+            sy + ry,
             win.wayland.width as i32,
             win.wayland.height as i32,
             style,
             ex_style,
         ))
     });
-    let Some((w, h, style, ex_style)) = info else {
+    let Some((ox, oy, w, h, style, ex_style)) = info else {
         return 0;
     };
     // WINDOWINFO (60 bytes):
@@ -5768,10 +6578,14 @@ unsafe extern "win64" fn u32_get_window_info(hwnd: *mut c_void, out: *mut u8) ->
     unsafe {
         ptr::write_bytes(out, 0, 60);
         ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), out, 4);
-        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), out.add(12), 4);
-        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), out.add(16), 4);
-        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), out.add(28), 4);
-        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), out.add(32), 4);
+        ptr::copy_nonoverlapping(ox.to_le_bytes().as_ptr(), out.add(4), 4);
+        ptr::copy_nonoverlapping(oy.to_le_bytes().as_ptr(), out.add(8), 4);
+        ptr::copy_nonoverlapping((ox + w).to_le_bytes().as_ptr(), out.add(12), 4);
+        ptr::copy_nonoverlapping((oy + h).to_le_bytes().as_ptr(), out.add(16), 4);
+        ptr::copy_nonoverlapping(ox.to_le_bytes().as_ptr(), out.add(20), 4);
+        ptr::copy_nonoverlapping(oy.to_le_bytes().as_ptr(), out.add(24), 4);
+        ptr::copy_nonoverlapping((ox + w).to_le_bytes().as_ptr(), out.add(28), 4);
+        ptr::copy_nonoverlapping((oy + h).to_le_bytes().as_ptr(), out.add(32), 4);
         ptr::copy_nonoverlapping(style.to_le_bytes().as_ptr(), out.add(36), 4);
         ptr::copy_nonoverlapping(ex_style.to_le_bytes().as_ptr(), out.add(40), 4);
         ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(44), 4);
@@ -5850,12 +6664,72 @@ unsafe extern "win64" fn u32_get_window_rect(hwnd: *mut c_void, out: *mut WinRec
 
 unsafe extern "win64" fn u32_get_cursor_pos(pt: *mut i32) -> i32 {
     let _g = SudGuard::enter();
-    if !pt.is_null() {
-        let (cx, cy) = with_user32(|st| (st.cursor_x, st.cursor_y));
-        unsafe {
-            *pt = cx;
-            *pt.add(1) = cy;
+    if pt.is_null() {
+        return 0;
+    }
+    let my_tid = current_tid();
+    let (cx, cy) = with_user32(|st| {
+        poll_thread_wayland_events_deferred(st, my_tid);
+        (st.cursor_x, st.cursor_y)
+    });
+    unsafe {
+        *pt = cx;
+        *pt.add(1) = cy;
+    }
+    1
+}
+
+extern "win64" fn u32_set_cursor_pos(x: i32, y: i32) -> i32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| {
+        let (cx, cy) = clamp_to_clip_rect(st, x, y);
+        // Update virtual cursor coordinates WITHOUT touching raw_pointer_x/y so
+        // relative WM_INPUT deltas stay immune to game cursor-recentering warps!
+        st.cursor_x = cx;
+        st.cursor_y = cy;
+    });
+    1
+}
+
+unsafe extern "win64" fn u32_clip_cursor(rect: *const WinRect) -> i32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| {
+        if rect.is_null() {
+            st.clip_rect = None;
+            return 1;
         }
+        let rc = unsafe { *rect };
+        if rc.right < rc.left || rc.bottom < rc.top {
+            return 0;
+        }
+        st.clip_rect = Some(rc);
+        let (cx, cy) = clamp_to_clip_rect(st, st.cursor_x, st.cursor_y);
+        st.cursor_x = cx;
+        st.cursor_y = cy;
+        1
+    })
+}
+
+unsafe extern "win64" fn u32_get_clip_cursor(out: *mut WinRect) -> i32 {
+    let _g = SudGuard::enter();
+    if out.is_null() {
+        return 0;
+    }
+    let rc = with_user32(|st| {
+        if let Some(r) = st.clip_rect {
+            r
+        } else {
+            let (w, h) = crate::runtime::host_display_size();
+            WinRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            }
+        }
+    });
+    unsafe {
+        *out = rc;
     }
     1
 }
@@ -5881,6 +6755,30 @@ extern "win64" fn u32_get_key_state(vk: i32) -> i16 {
         out |= 0x8000;
     }
     if (s & 0x01) != 0 {
+        out |= 0x0001;
+    }
+    out as i16
+}
+
+extern "win64" fn u32_get_async_key_state(vk: i32) -> i16 {
+    let _g = SudGuard::enter();
+    if !(0..256).contains(&vk) {
+        return 0;
+    }
+    let my_tid = current_tid();
+    let (down, pressed_since) = with_user32(|st| {
+        poll_thread_wayland_events_deferred(st, my_tid);
+        let idx = vk as usize;
+        let d = (st.key_state[idx] & 0x80) != 0;
+        let p = st.async_key_pressed[idx];
+        st.async_key_pressed[idx] = false;
+        (d, p)
+    });
+    let mut out = 0u16;
+    if down {
+        out |= 0x8000;
+    }
+    if pressed_since {
         out |= 0x0001;
     }
     out as i16
@@ -5949,16 +6847,20 @@ unsafe extern "win64" fn u32_map_window_points(
         return 0;
     }
     let (dx, dy) = with_user32(|st| {
-        let (_, fx, fy) = if from.is_null() {
-            (0, 0, 0)
-        } else {
-            resolve_root_window(st, from as usize)
+        let screen_origin = |hwnd: *mut c_void| -> (i32, i32) {
+            if hwnd.is_null() {
+                return (0, 0);
+            }
+            let (root, rx, ry) = resolve_root_window(st, hwnd as usize);
+            let (sx, sy) = st
+                .windows
+                .get(&root)
+                .map(|rw| (rw.screen_x, rw.screen_y))
+                .unwrap_or((0, 0));
+            (sx + rx, sy + ry)
         };
-        let (_, tx, ty) = if to.is_null() {
-            (0, 0, 0)
-        } else {
-            resolve_root_window(st, to as usize)
-        };
+        let (fx, fy) = screen_origin(from);
+        let (tx, ty) = screen_origin(to);
         (fx - tx, fy - ty)
     });
     for i in 0..count as usize {
@@ -7566,6 +8468,8 @@ fn create_dialog_window_raw(
             shm_fb,
             last_fb_seq: 0,
             composite_dirty: false,
+            present_w: 0,
+            present_h: 0,
         };
         render_child_controls(&mut entry);
         st.windows.insert(id, entry);
@@ -8317,6 +9221,483 @@ extern "win64" fn u32_get_next_dlg_tab_item(
     })
 }
 
+/* ---------------- Win32 Raw Input API ---------------- */
+
+fn raw_input_payload_len(payload: &RawInputPayload) -> u32 {
+    match payload {
+        RawInputPayload::Mouse { .. } => 24,
+        RawInputPayload::Keyboard { .. } => 16,
+    }
+}
+
+fn raw_input_dw_type(payload: &RawInputPayload) -> u32 {
+    match payload {
+        RawInputPayload::Mouse { .. } => RIM_TYPEMOUSE,
+        RawInputPayload::Keyboard { .. } => RIM_TYPEKEYBOARD,
+    }
+}
+
+unsafe fn write_raw_input_packet(
+    pkt: &RawInputPacket,
+    ui_command: u32,
+    p_data: *mut u8,
+    cb_size_header: u32,
+) -> u32 {
+    let payload_len = raw_input_payload_len(&pkt.payload);
+    let total_size = cb_size_header + payload_len;
+    let dw_type = raw_input_dw_type(&pkt.payload);
+    unsafe {
+        if cb_size_header == 24 {
+            // x64 RAWINPUTHEADER (24 bytes): dwType(4), dwSize(4), hDevice(8), wParam(8)
+            ptr::copy_nonoverlapping(dw_type.to_le_bytes().as_ptr(), p_data, 4);
+            ptr::copy_nonoverlapping(total_size.to_le_bytes().as_ptr(), p_data.add(4), 4);
+            ptr::copy_nonoverlapping(
+                (pkt.h_device as u64).to_le_bytes().as_ptr(),
+                p_data.add(8),
+                8,
+            );
+            ptr::copy_nonoverlapping(
+                (pkt.wparam as u64).to_le_bytes().as_ptr(),
+                p_data.add(16),
+                8,
+            );
+        } else {
+            // x86 WoW64 RAWINPUTHEADER (16 bytes): dwType(4), dwSize(4), hDevice(4), wParam(4)
+            ptr::copy_nonoverlapping(dw_type.to_le_bytes().as_ptr(), p_data, 4);
+            ptr::copy_nonoverlapping(total_size.to_le_bytes().as_ptr(), p_data.add(4), 4);
+            ptr::copy_nonoverlapping(
+                (pkt.h_device as u32).to_le_bytes().as_ptr(),
+                p_data.add(8),
+                4,
+            );
+            ptr::copy_nonoverlapping(
+                (pkt.wparam as u32).to_le_bytes().as_ptr(),
+                p_data.add(12),
+                4,
+            );
+        }
+        if ui_command == RID_HEADER {
+            return cb_size_header;
+        }
+        let body = p_data.add(cb_size_header as usize);
+        match pkt.payload {
+            RawInputPayload::Mouse {
+                us_flags,
+                us_button_flags,
+                us_button_data,
+                ul_raw_buttons,
+                l_last_x,
+                l_last_y,
+                ul_extra_information,
+            } => {
+                // RAWMOUSE (24 bytes):
+                // +0 usFlags(2), +2 pad(2), +4 usButtonFlags(2), +6 usButtonData(2),
+                // +8 ulRawButtons(4), +12 lLastX(4), +16 lLastY(4), +20 ulExtraInformation(4)
+                ptr::copy_nonoverlapping(us_flags.to_le_bytes().as_ptr(), body, 2);
+                ptr::copy_nonoverlapping(0u16.to_le_bytes().as_ptr(), body.add(2), 2);
+                ptr::copy_nonoverlapping(us_button_flags.to_le_bytes().as_ptr(), body.add(4), 2);
+                ptr::copy_nonoverlapping(us_button_data.to_le_bytes().as_ptr(), body.add(6), 2);
+                ptr::copy_nonoverlapping(ul_raw_buttons.to_le_bytes().as_ptr(), body.add(8), 4);
+                ptr::copy_nonoverlapping(l_last_x.to_le_bytes().as_ptr(), body.add(12), 4);
+                ptr::copy_nonoverlapping(l_last_y.to_le_bytes().as_ptr(), body.add(16), 4);
+                ptr::copy_nonoverlapping(
+                    ul_extra_information.to_le_bytes().as_ptr(),
+                    body.add(20),
+                    4,
+                );
+            }
+            RawInputPayload::Keyboard {
+                make_code,
+                flags,
+                reserved,
+                vkey,
+                message,
+                extra_information,
+            } => {
+                // RAWKEYBOARD (16 bytes):
+                // +0 MakeCode(2), +2 Flags(2), +4 Reserved(2), +6 VKey(2),
+                // +8 Message(4), +12 ExtraInformation(4)
+                ptr::copy_nonoverlapping(make_code.to_le_bytes().as_ptr(), body, 2);
+                ptr::copy_nonoverlapping(flags.to_le_bytes().as_ptr(), body.add(2), 2);
+                ptr::copy_nonoverlapping(reserved.to_le_bytes().as_ptr(), body.add(4), 2);
+                ptr::copy_nonoverlapping(vkey.to_le_bytes().as_ptr(), body.add(6), 2);
+                ptr::copy_nonoverlapping(message.to_le_bytes().as_ptr(), body.add(8), 4);
+                ptr::copy_nonoverlapping(extra_information.to_le_bytes().as_ptr(), body.add(12), 4);
+            }
+        }
+    }
+    total_size
+}
+
+unsafe extern "win64" fn u32_register_raw_input_devices(
+    p_raw_input_devices: *const u8,
+    ui_num_devices: u32,
+    cb_size: u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if p_raw_input_devices.is_null() || ui_num_devices == 0 || (cb_size != 16 && cb_size != 12) {
+        return 0;
+    }
+    let mut parsed = Vec::with_capacity(ui_num_devices as usize);
+    for i in 0..ui_num_devices as usize {
+        let base = unsafe { p_raw_input_devices.add(i * cb_size as usize) };
+        let usage_page = unsafe { u16::from_le_bytes([*base, *base.add(1)]) };
+        let usage = unsafe { u16::from_le_bytes([*base.add(2), *base.add(3)]) };
+        let flags =
+            unsafe { u32::from_le_bytes([*base.add(4), *base.add(5), *base.add(6), *base.add(7)]) };
+        let hwnd_target = if cb_size == 16 {
+            let mut b = [0u8; 8];
+            unsafe { ptr::copy_nonoverlapping(base.add(8), b.as_mut_ptr(), 8) };
+            u64::from_le_bytes(b) as usize
+        } else {
+            let mut b = [0u8; 4];
+            unsafe { ptr::copy_nonoverlapping(base.add(8), b.as_mut_ptr(), 4) };
+            u32::from_le_bytes(b) as usize
+        };
+        parsed.push(RawInputRegistration {
+            usage_page,
+            usage,
+            flags,
+            hwnd_target,
+        });
+    }
+    with_user32(|st| {
+        for reg in parsed {
+            let key = (reg.usage_page, reg.usage);
+            if (reg.flags & RIDEV_REMOVE) != 0 {
+                st.raw_input_devices.remove(&key);
+            } else {
+                st.raw_input_devices.insert(key, reg);
+            }
+        }
+    });
+    1
+}
+
+unsafe extern "win64" fn u32_get_registered_raw_input_devices(
+    p_raw_input_devices: *mut u8,
+    pui_num_devices: *mut u32,
+    cb_size: u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if pui_num_devices.is_null() || (cb_size != 16 && cb_size != 12) {
+        return u32::MAX;
+    }
+    let regs: Vec<RawInputRegistration> =
+        with_user32(|st| st.raw_input_devices.values().copied().collect());
+    let count = regs.len() as u32;
+    if p_raw_input_devices.is_null() {
+        unsafe { *pui_num_devices = count };
+        return 0;
+    }
+    let cap = unsafe { *pui_num_devices };
+    if cap < count {
+        unsafe { *pui_num_devices = count };
+        return u32::MAX;
+    }
+    for (i, reg) in regs.iter().enumerate() {
+        let base = unsafe { p_raw_input_devices.add(i * cb_size as usize) };
+        unsafe {
+            ptr::copy_nonoverlapping(reg.usage_page.to_le_bytes().as_ptr(), base, 2);
+            ptr::copy_nonoverlapping(reg.usage.to_le_bytes().as_ptr(), base.add(2), 2);
+            ptr::copy_nonoverlapping(reg.flags.to_le_bytes().as_ptr(), base.add(4), 4);
+            if cb_size == 16 {
+                ptr::copy_nonoverlapping(
+                    (reg.hwnd_target as u64).to_le_bytes().as_ptr(),
+                    base.add(8),
+                    8,
+                );
+            } else {
+                ptr::copy_nonoverlapping(
+                    (reg.hwnd_target as u32).to_le_bytes().as_ptr(),
+                    base.add(8),
+                    4,
+                );
+            }
+        }
+    }
+    unsafe { *pui_num_devices = count };
+    count
+}
+
+unsafe extern "win64" fn u32_get_raw_input_device_list(
+    p_raw_input_device_list: *mut u8,
+    pui_num_devices: *mut u32,
+    cb_size: u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if pui_num_devices.is_null() || (cb_size != 16 && cb_size != 8) {
+        return u32::MAX;
+    }
+    const DEVICES: [(usize, u32); 2] = [
+        (RAW_MOUSE_HANDLE, RIM_TYPEMOUSE),
+        (RAW_KBD_HANDLE, RIM_TYPEKEYBOARD),
+    ];
+    let count = DEVICES.len() as u32;
+    if p_raw_input_device_list.is_null() {
+        unsafe { *pui_num_devices = count };
+        return 0;
+    }
+    let cap = unsafe { *pui_num_devices };
+    if cap < count {
+        unsafe { *pui_num_devices = count };
+        return u32::MAX;
+    }
+    for (i, &(h_dev, dw_type)) in DEVICES.iter().enumerate() {
+        let base = unsafe { p_raw_input_device_list.add(i * cb_size as usize) };
+        unsafe {
+            if cb_size == 16 {
+                ptr::copy_nonoverlapping((h_dev as u64).to_le_bytes().as_ptr(), base, 8);
+                ptr::copy_nonoverlapping(dw_type.to_le_bytes().as_ptr(), base.add(8), 4);
+                ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), base.add(12), 4);
+            } else {
+                ptr::copy_nonoverlapping((h_dev as u32).to_le_bytes().as_ptr(), base, 4);
+                ptr::copy_nonoverlapping(dw_type.to_le_bytes().as_ptr(), base.add(4), 4);
+            }
+        }
+    }
+    unsafe { *pui_num_devices = count };
+    count
+}
+
+unsafe fn raw_input_device_info_common(
+    h_device: *mut c_void,
+    ui_command: u32,
+    p_data: *mut u8,
+    pcb_size: *mut u32,
+    wide: bool,
+) -> u32 {
+    if pcb_size.is_null() {
+        return u32::MAX;
+    }
+    let h = h_device as usize;
+    let is_mouse = match h {
+        RAW_MOUSE_HANDLE => true,
+        RAW_KBD_HANDLE => false,
+        _ => return u32::MAX,
+    };
+    match ui_command {
+        RIDI_PREPARSEDDATA => {
+            unsafe { *pcb_size = 0 };
+            0
+        }
+        RIDI_DEVICENAME => {
+            let name = if is_mouse {
+                RAW_MOUSE_DEVICENAME
+            } else {
+                RAW_KBD_DEVICENAME
+            };
+            let needed_chars = (name.len() + 1) as u32;
+            if p_data.is_null() {
+                unsafe { *pcb_size = needed_chars };
+                return 0;
+            }
+            let cap = unsafe { *pcb_size };
+            if cap < needed_chars {
+                unsafe { *pcb_size = needed_chars };
+                return u32::MAX;
+            }
+            unsafe {
+                if wide {
+                    let out = p_data as *mut u16;
+                    for (i, ch) in name.encode_utf16().enumerate() {
+                        *out.add(i) = ch;
+                    }
+                    *out.add(name.len()) = 0;
+                } else {
+                    ptr::copy_nonoverlapping(name.as_ptr(), p_data, name.len());
+                    *p_data.add(name.len()) = 0;
+                }
+                *pcb_size = needed_chars;
+            }
+            needed_chars
+        }
+        RIDI_DEVICEINFO => {
+            const INFO_SIZE: u32 = 32;
+            if p_data.is_null() {
+                unsafe { *pcb_size = INFO_SIZE };
+                return 0;
+            }
+            let cap = unsafe { *pcb_size };
+            if cap < INFO_SIZE {
+                unsafe { *pcb_size = INFO_SIZE };
+                return u32::MAX;
+            }
+            unsafe {
+                ptr::write_bytes(p_data, 0, INFO_SIZE as usize);
+                ptr::copy_nonoverlapping(INFO_SIZE.to_le_bytes().as_ptr(), p_data, 4);
+                if is_mouse {
+                    // RID_DEVICE_INFO_MOUSE: dwId=1, dwNumberOfButtons=5, dwSampleRate=1000, fHasHorizontalWheel=1
+                    ptr::copy_nonoverlapping(
+                        RIM_TYPEMOUSE.to_le_bytes().as_ptr(),
+                        p_data.add(4),
+                        4,
+                    );
+                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p_data.add(8), 4);
+                    ptr::copy_nonoverlapping(5u32.to_le_bytes().as_ptr(), p_data.add(12), 4);
+                    ptr::copy_nonoverlapping(1000u32.to_le_bytes().as_ptr(), p_data.add(16), 4);
+                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p_data.add(20), 4);
+                } else {
+                    // RID_DEVICE_INFO_KEYBOARD: dwType=4, dwSubType=0, dwKeyboardMode=1,
+                    // dwNumberOfFunctionKeys=12, dwNumberOfIndicators=3, dwNumberOfKeysTotal=104
+                    ptr::copy_nonoverlapping(
+                        RIM_TYPEKEYBOARD.to_le_bytes().as_ptr(),
+                        p_data.add(4),
+                        4,
+                    );
+                    ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), p_data.add(8), 4);
+                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p_data.add(12), 4);
+                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p_data.add(16), 4);
+                    ptr::copy_nonoverlapping(12u32.to_le_bytes().as_ptr(), p_data.add(20), 4);
+                    ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), p_data.add(24), 4);
+                    ptr::copy_nonoverlapping(104u32.to_le_bytes().as_ptr(), p_data.add(28), 4);
+                }
+                *pcb_size = INFO_SIZE;
+            }
+            INFO_SIZE
+        }
+        _ => u32::MAX,
+    }
+}
+
+unsafe extern "win64" fn u32_get_raw_input_device_info_a(
+    h_device: *mut c_void,
+    ui_command: u32,
+    p_data: *mut u8,
+    pcb_size: *mut u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    unsafe { raw_input_device_info_common(h_device, ui_command, p_data, pcb_size, false) }
+}
+
+unsafe extern "win64" fn u32_get_raw_input_device_info_w(
+    h_device: *mut c_void,
+    ui_command: u32,
+    p_data: *mut u8,
+    pcb_size: *mut u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    unsafe { raw_input_device_info_common(h_device, ui_command, p_data, pcb_size, true) }
+}
+
+unsafe extern "win64" fn u32_get_raw_input_data(
+    h_raw_input: usize,
+    ui_command: u32,
+    p_data: *mut u8,
+    pcb_size: *mut u32,
+    cb_size_header: u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if pcb_size.is_null()
+        || (cb_size_header != 24 && cb_size_header != 16)
+        || (ui_command != RID_INPUT && ui_command != RID_HEADER)
+    {
+        return u32::MAX;
+    }
+    let Some(pkt) = with_user32(|st| st.raw_input_packets.get(&h_raw_input).copied()) else {
+        return u32::MAX;
+    };
+    let needed = if ui_command == RID_HEADER {
+        cb_size_header
+    } else {
+        cb_size_header + raw_input_payload_len(&pkt.payload)
+    };
+    if p_data.is_null() {
+        unsafe { *pcb_size = needed };
+        return 0;
+    }
+    let cap = unsafe { *pcb_size };
+    if cap < needed {
+        unsafe { *pcb_size = needed };
+        return u32::MAX;
+    }
+    let written = unsafe { write_raw_input_packet(&pkt, ui_command, p_data, cb_size_header) };
+    unsafe { *pcb_size = written };
+    written
+}
+
+unsafe extern "win64" fn u32_get_raw_input_buffer(
+    p_data: *mut u8,
+    pcb_size: *mut u32,
+    cb_size_header: u32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    if pcb_size.is_null() || (cb_size_header != 24 && cb_size_header != 16) {
+        return u32::MAX;
+    }
+    let my_tid = current_tid();
+    let align = if cb_size_header == 24 { 8u32 } else { 4u32 };
+    let align_up = |n: u32| -> u32 { (n + (align - 1)) & !(align - 1) };
+
+    if p_data.is_null() {
+        let needed = with_user32(|st| {
+            poll_thread_wayland_events_deferred(st, my_tid);
+            for qm in &st.queue {
+                if msg_for_tid(qm, my_tid)
+                    && qm.msg.message == WM_INPUT
+                    && let Some(pkt) = st.raw_input_packets.get(&(qm.msg.lparam as usize))
+                {
+                    return align_up(cb_size_header + raw_input_payload_len(&pkt.payload));
+                }
+            }
+            0
+        });
+        unsafe { *pcb_size = needed };
+        return 0;
+    }
+
+    let cap = unsafe { *pcb_size };
+    let (packets, first_needed) = with_user32(|st| {
+        poll_thread_wayland_events_deferred(st, my_tid);
+        let mut out = Vec::new();
+        let mut offset = 0u32;
+        let mut remaining = VecDeque::with_capacity(st.queue.len());
+        let mut stopped = false;
+        let mut needed_if_empty = 0u32;
+        while let Some(qm) = st.queue.pop_front() {
+            if !stopped
+                && msg_for_tid(&qm, my_tid)
+                && qm.msg.message == WM_INPUT
+                && let Some(&pkt) = st.raw_input_packets.get(&(qm.msg.lparam as usize))
+            {
+                let entry_size = align_up(cb_size_header + raw_input_payload_len(&pkt.payload));
+                if offset + entry_size <= cap {
+                    out.push((offset, pkt));
+                    offset += entry_size;
+                    continue;
+                } else {
+                    if out.is_empty() {
+                        needed_if_empty = entry_size;
+                    }
+                    stopped = true;
+                }
+            }
+            remaining.push_back(qm);
+        }
+        st.queue = remaining;
+        (out, needed_if_empty)
+    });
+
+    if first_needed != 0 {
+        unsafe { *pcb_size = first_needed };
+        return u32::MAX;
+    }
+    for (offset, pkt) in &packets {
+        unsafe {
+            write_raw_input_packet(pkt, RID_INPUT, p_data.add(*offset as usize), cb_size_header);
+        }
+    }
+    packets.len() as u32
+}
+
+extern "win64" fn u32_def_raw_input_proc(
+    _pa_raw_input: *const *const u8,
+    _n_input: i32,
+    _cb_size_header: u32,
+) -> isize {
+    0
+}
+
 pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
     if !dll.eq_ignore_ascii_case("USER32.dll") {
         return None;
@@ -8432,7 +9813,8 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "ChildWindowFromPoint" | "ChildWindowFromPointEx" => {
             u32_child_window_from_point as *const () as usize
         }
-        "GetKeyState" | "GetAsyncKeyState" => u32_get_key_state as *const () as usize,
+        "GetKeyState" => u32_get_key_state as *const () as usize,
+        "GetAsyncKeyState" => u32_get_async_key_state as *const () as usize,
         "GetKeyboardState" => u32_get_keyboard_state as *const () as usize,
         "GetMessagePos" => u32_get_message_pos as *const () as usize,
         "GetMessageTime" => u32_get_message_time as *const () as usize,
@@ -8543,6 +9925,19 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "ShowCursor" => u32_show_cursor as *const () as usize,
         "GetCursor" => u32_get_cursor as *const () as usize,
         "GetCursorInfo" => u32_get_cursor_info as *const () as usize,
+        "SetCursorPos" => u32_set_cursor_pos as *const () as usize,
+        "ClipCursor" => u32_clip_cursor as *const () as usize,
+        "GetClipCursor" => u32_get_clip_cursor as *const () as usize,
+        "RegisterRawInputDevices" => u32_register_raw_input_devices as *const () as usize,
+        "GetRegisteredRawInputDevices" => {
+            u32_get_registered_raw_input_devices as *const () as usize
+        }
+        "GetRawInputDeviceList" => u32_get_raw_input_device_list as *const () as usize,
+        "GetRawInputDeviceInfoA" => u32_get_raw_input_device_info_a as *const () as usize,
+        "GetRawInputDeviceInfoW" => u32_get_raw_input_device_info_w as *const () as usize,
+        "GetRawInputData" => u32_get_raw_input_data as *const () as usize,
+        "GetRawInputBuffer" => u32_get_raw_input_buffer as *const () as usize,
+        "DefRawInputProc" => u32_def_raw_input_proc as *const () as usize,
         "AllowSetForegroundWindow"
         | "IsWindowUnicode"
         | "IsProcessDPIAware"
@@ -8553,9 +9948,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "OpenClipboard"
         | "CloseClipboard"
         | "EmptyClipboard"
-        | "SetCursorPos"
-        | "ClipCursor"
-        | "GetClipCursor"
         | "TrackMouseEvent"
         | "FlashWindowEx"
         | "SetLayeredWindowAttributes"
@@ -8565,7 +9957,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "CloseDesktop"
         | "UnhookWindowsHookEx"
         | "UnhookWinEvent"
-        | "RegisterRawInputDevices"
         | "DestroyMenu"
         | "InsertMenuW"
         | "DeleteMenu"
@@ -8605,10 +9996,7 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "QueryDisplayConfig" => u32_query_display_config as *const () as usize,
         "DisplayConfigGetDeviceInfo" => u32_display_config_get_device_info as *const () as usize,
         "DisplayConfigSetDeviceInfo" => u32_display_config_set_device_info as *const () as usize,
-        "GetRawInputDeviceList"
-        | "GetRawInputDeviceInfoA"
-        | "GetRawInputBuffer"
-        | "CreatePopupMenu"
+        "CreatePopupMenu"
         | "GetMenu"
         | "GetMenuItemInfoW"
         | "TrackPopupMenu"
@@ -8640,6 +10028,9 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
     let _ = SUD_ALLOW;
     Some(addr as u64)
 }
+
+#[cfg(test)]
+static USER32_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod dialog_tests {
@@ -8933,6 +10324,7 @@ mod dialog_tests {
 
     #[test]
     fn dialog_controls_and_edit_replace_sel_lifecycle() {
+        let _guard = USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let raw = build_ex_dlg_template();
         let hdlg = unsafe {
             u32_create_dialog_indirect_param_w(ptr::null_mut(), raw.as_ptr(), ptr::null_mut(), 0, 0)
@@ -9035,6 +10427,7 @@ mod dialog_tests {
 
     #[test]
     fn wm_setcursor_preserves_cursor_when_class_hcursor_is_null() {
+        let _guard = USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cls_name: Vec<u16> = "NullCursorTestClass\0".encode_utf16().collect();
         let wc = WndClassExW {
             cb_size: core::mem::size_of::<WndClassExW>() as u32,
@@ -9100,5 +10493,712 @@ mod dialog_tests {
         assert_eq!(with_user32(|st| effective_cursor_shape(st)), 26); // IDC_SIZEWE -> ew_resize
 
         assert_eq!(u32_destroy_window(hwnd), 1);
+    }
+}
+
+#[cfg(test)]
+mod raw_input_tests {
+    use super::*;
+
+    fn make_test_window(cls: &str, style: u32) -> *mut c_void {
+        let cls_w: Vec<u16> = format!("{cls}\0").encode_utf16().collect();
+        let wc = WndClassExW {
+            cb_size: core::mem::size_of::<WndClassExW>() as u32,
+            style,
+            lpfn_wnd_proc: u32_def_window_proc_w as *const () as usize,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: ptr::null_mut(),
+            h_icon: ptr::null_mut(),
+            h_cursor: ptr::null_mut(),
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: cls_w.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        assert_ne!(unsafe { u32_register_class_ex_w(&wc) }, 0);
+        let hwnd = unsafe {
+            u32_create_window_ex_w(
+                0,
+                cls_w.as_ptr(),
+                ptr::null(),
+                0x1000_0000, // WS_VISIBLE
+                0,
+                0,
+                1920,
+                1080,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    fn reset_raw_input_state() {
+        with_user32(|st| {
+            st.raw_input_devices.clear();
+            st.raw_input_packets.clear();
+            st.raw_input_order.clear();
+            st.queue.clear();
+            st.pending_hit_tests.clear();
+            st.clip_rect = None;
+            st.cursor_x = 0;
+            st.cursor_y = 0;
+            st.raw_pointer_x = 0;
+            st.active_hwnd = 0;
+            st.focus_hwnd = 0;
+            st.raw_pointer_y = 0;
+            st.last_click = None;
+            st.key_state = [0u8; 256];
+            st.async_key_pressed = [false; 256];
+        });
+    }
+
+    fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([buf[off], buf[off + 1]])
+    }
+
+    fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+        i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ])
+    }
+
+    #[test]
+    fn raw_input_device_list_and_info_w_and_a() {
+        let _guard = USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_raw_input_state();
+
+        // NULL query reports 2 devices (mouse + keyboard)
+        let mut count = 0u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_device_list(ptr::null_mut(), &mut count, 16) },
+            0
+        );
+        assert_eq!(count, 2);
+
+        // Insufficient buffer returns u32::MAX and updates count
+        let mut small_buf = [0u8; 16];
+        let mut small_cnt = 1u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_device_list(small_buf.as_mut_ptr(), &mut small_cnt, 16) },
+            u32::MAX
+        );
+        assert_eq!(small_cnt, 2);
+
+        // x64 16-byte list
+        let mut list64 = [0u8; 32];
+        let mut cnt64 = 2u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_device_list(list64.as_mut_ptr(), &mut cnt64, 16) },
+            2
+        );
+        let h_mouse = read_u64_le(&list64, 0) as *mut c_void;
+        let ty_mouse = read_u32_le(&list64, 8);
+        let h_kbd = read_u64_le(&list64, 16) as *mut c_void;
+        let ty_kbd = read_u32_le(&list64, 24);
+        assert_eq!(h_mouse as usize, RAW_MOUSE_HANDLE);
+        assert_eq!(ty_mouse, RIM_TYPEMOUSE);
+        assert_eq!(h_kbd as usize, RAW_KBD_HANDLE);
+        assert_eq!(ty_kbd, RIM_TYPEKEYBOARD);
+
+        // x86 8-byte list
+        let mut list32 = [0u8; 16];
+        let mut cnt32 = 2u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_device_list(list32.as_mut_ptr(), &mut cnt32, 8) },
+            2
+        );
+        assert_eq!(read_u32_le(&list32, 0) as usize, RAW_MOUSE_HANDLE);
+        assert_eq!(read_u32_le(&list32, 4), RIM_TYPEMOUSE);
+        assert_eq!(read_u32_le(&list32, 8) as usize, RAW_KBD_HANDLE);
+        assert_eq!(read_u32_le(&list32, 12), RIM_TYPEKEYBOARD);
+
+        // GetRawInputDeviceInfoW: RIDI_DEVICENAME
+        let mut chars = 0u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_device_info_w(
+                    h_mouse,
+                    RIDI_DEVICENAME,
+                    ptr::null_mut(),
+                    &mut chars,
+                )
+            },
+            0
+        );
+        assert_eq!(chars as usize, RAW_MOUSE_DEVICENAME.len() + 1);
+        let mut wbuf = vec![0u16; chars as usize];
+        let written = unsafe {
+            u32_get_raw_input_device_info_w(
+                h_mouse,
+                RIDI_DEVICENAME,
+                wbuf.as_mut_ptr() as *mut u8,
+                &mut chars,
+            )
+        };
+        assert_eq!(written as usize, RAW_MOUSE_DEVICENAME.len() + 1);
+        let decoded = String::from_utf16(&wbuf[..wbuf.len() - 1]).unwrap();
+        assert_eq!(decoded, RAW_MOUSE_DEVICENAME);
+
+        // GetRawInputDeviceInfoW: RIDI_DEVICEINFO (mouse & keyboard)
+        let mut info = [0u8; 32];
+        let mut sz = 32u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_device_info_w(
+                    h_mouse,
+                    RIDI_DEVICEINFO,
+                    info.as_mut_ptr(),
+                    &mut sz,
+                )
+            },
+            32
+        );
+        assert_eq!(read_u32_le(&info, 0), 32); // cbSize
+        assert_eq!(read_u32_le(&info, 4), RIM_TYPEMOUSE);
+        assert_eq!(read_u32_le(&info, 8), 1); // dwId
+        assert_eq!(read_u32_le(&info, 12), 5); // dwNumberOfButtons
+        assert_eq!(read_u32_le(&info, 16), 1000); // dwSampleRate
+        assert_eq!(read_u32_le(&info, 20), 1); // fHasHorizontalWheel
+
+        let mut kinfo = [0u8; 32];
+        let mut ksz = 32u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_device_info_a(
+                    h_kbd,
+                    RIDI_DEVICEINFO,
+                    kinfo.as_mut_ptr(),
+                    &mut ksz,
+                )
+            },
+            32
+        );
+        assert_eq!(read_u32_le(&kinfo, 0), 32);
+        assert_eq!(read_u32_le(&kinfo, 4), RIM_TYPEKEYBOARD);
+        assert_eq!(read_u32_le(&kinfo, 8), 4); // dwType
+        assert_eq!(read_u32_le(&kinfo, 20), 12); // dwNumberOfFunctionKeys
+        assert_eq!(read_u32_le(&kinfo, 24), 3); // dwNumberOfIndicators
+        assert_eq!(read_u32_le(&kinfo, 28), 104); // dwNumberOfKeysTotal
+
+        // RIDI_PREPARSEDDATA -> 0 bytes
+        let mut prep_sz = 99u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_device_info_w(
+                    h_mouse,
+                    RIDI_PREPARSEDDATA,
+                    ptr::null_mut(),
+                    &mut prep_sz,
+                )
+            },
+            0
+        );
+        assert_eq!(prep_sz, 0);
+        assert_eq!(u32_def_raw_input_proc(ptr::null(), 0, 24), 0);
+    }
+
+    #[test]
+    fn raw_input_register_wm_input_and_get_raw_input_data_x64_and_x86() {
+        let _guard = USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_raw_input_state();
+
+        let hwnd = make_test_window("RawInputTestClass", 0);
+        let id = hwnd as usize;
+
+        // Register Mouse (1, 2) + Keyboard (1, 6) using x64 16-byte RAWINPUTDEVICE structs
+        let mut rids = [0u8; 32];
+        // Mouse
+        rids[0..2].copy_from_slice(&1u16.to_le_bytes());
+        rids[2..4].copy_from_slice(&2u16.to_le_bytes());
+        rids[4..8].copy_from_slice(&0u32.to_le_bytes());
+        rids[8..16].copy_from_slice(&(id as u64).to_le_bytes());
+        // Keyboard
+        rids[16..18].copy_from_slice(&1u16.to_le_bytes());
+        rids[18..20].copy_from_slice(&6u16.to_le_bytes());
+        rids[20..24].copy_from_slice(&0u32.to_le_bytes());
+        rids[24..32].copy_from_slice(&(id as u64).to_le_bytes());
+        assert_eq!(
+            unsafe { u32_register_raw_input_devices(rids.as_ptr(), 2, 16) },
+            1
+        );
+
+        // Verify GetRegisteredRawInputDevices (x86 12-byte format too!)
+        let mut reg_cnt = 0u32;
+        assert_eq!(
+            unsafe { u32_get_registered_raw_input_devices(ptr::null_mut(), &mut reg_cnt, 12) },
+            0
+        );
+        assert_eq!(reg_cnt, 2);
+        let mut reg_buf = [0u8; 24];
+        assert_eq!(
+            unsafe { u32_get_registered_raw_input_devices(reg_buf.as_mut_ptr(), &mut reg_cnt, 12) },
+            2
+        );
+
+        // Push Wayland events directly onto the test window and drain them
+        with_user32(|st| {
+            st.active_hwnd = id;
+            st.focus_hwnd = id;
+            let win = st.windows.get_mut(&id).unwrap();
+            win.wayland
+                .events
+                .push_back(WindowEvent::PointerMotion { x: 120, y: 80 });
+            win.wayland.events.push_back(WindowEvent::PointerButton {
+                x: 120,
+                y: 80,
+                button: 0x110, // Left
+                pressed: true,
+                serial: 1,
+            });
+            win.wayland.events.push_back(WindowEvent::PointerButton {
+                x: 120,
+                y: 80,
+                button: 0x113, // Side / X1
+                pressed: true,
+                serial: 2,
+            });
+            win.wayland.events.push_back(WindowEvent::PointerWheel {
+                x: 120,
+                y: 80,
+                delta_x: 0,
+                delta_y: 120,
+            });
+            win.wayland.events.push_back(WindowEvent::Key {
+                code: 30, // KEY_A -> VK 'A' (0x41)
+                pressed: true,
+            });
+            let _hts = drain_wayland_events_in_state(st, id);
+        });
+
+        // Collect all WM_INPUT handles in order
+        let handles: Vec<(usize, usize)> = with_user32(|st| {
+            st.queue
+                .iter()
+                .filter(|qm| qm.msg.message == WM_INPUT)
+                .map(|qm| (qm.msg.wparam, qm.msg.lparam as usize))
+                .collect()
+        });
+        assert_eq!(handles.len(), 5);
+        assert!(handles.iter().all(|&(wp, _)| wp == RIM_INPUT));
+
+        // 1. Motion packet: verify x64 (cbSizeHeader=24 -> 48B) AND x86 (cbSizeHeader=16 -> 40B)
+        let h_motion = handles[0].1;
+        let mut sz64 = 0u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_data(h_motion, RID_INPUT, ptr::null_mut(), &mut sz64, 24) },
+            0
+        );
+        assert_eq!(sz64, 48);
+        let mut buf64 = [0u8; 48];
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(h_motion, RID_INPUT, buf64.as_mut_ptr(), &mut sz64, 24)
+            },
+            48
+        );
+        assert_eq!(read_u32_le(&buf64, 0), RIM_TYPEMOUSE);
+        assert_eq!(read_u32_le(&buf64, 4), 48);
+        assert_eq!(read_u64_le(&buf64, 8) as usize, RAW_MOUSE_HANDLE);
+        assert_eq!(read_u64_le(&buf64, 16) as usize, RIM_INPUT);
+        assert_eq!(read_u16_le(&buf64, 24), MOUSE_MOVE_RELATIVE); // usFlags at +0
+        assert_eq!(read_u16_le(&buf64, 26), 0); // alignment pad at +2
+        assert_eq!(read_u16_le(&buf64, 28), 0); // usButtonFlags at +4
+        assert_eq!(read_i32_le(&buf64, 36), 120); // lLastX at +12
+        assert_eq!(read_i32_le(&buf64, 40), 80); // lLastY at +16
+
+        // Same packet via x86 WoW64 (cbSizeHeader=16 -> 40B)
+        let mut sz32 = 0u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_data(h_motion, RID_INPUT, ptr::null_mut(), &mut sz32, 16) },
+            0
+        );
+        assert_eq!(sz32, 40);
+        let mut buf32 = [0u8; 40];
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(h_motion, RID_INPUT, buf32.as_mut_ptr(), &mut sz32, 16)
+            },
+            40
+        );
+        assert_eq!(read_u32_le(&buf32, 0), RIM_TYPEMOUSE);
+        assert_eq!(read_u32_le(&buf32, 4), 40);
+        assert_eq!(read_u32_le(&buf32, 8) as usize, RAW_MOUSE_HANDLE);
+        assert_eq!(read_i32_le(&buf32, 28), 120); // 16 + 12 = lLastX
+        assert_eq!(read_i32_le(&buf32, 32), 80); // 16 + 16 = lLastY
+
+        // RID_HEADER query
+        let mut hdr_sz = 24u32;
+        let mut hdr = [0u8; 24];
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(h_motion, RID_HEADER, hdr.as_mut_ptr(), &mut hdr_sz, 24)
+            },
+            24
+        );
+        assert_eq!(read_u32_le(&hdr, 0), RIM_TYPEMOUSE);
+        assert_eq!(read_u32_le(&hdr, 4), 48);
+
+        // 2. Left click packet: RI_MOUSE_LEFT_BUTTON_DOWN at +4 in RAWMOUSE (offset 28)
+        let mut lbuf = [0u8; 48];
+        let mut lsz = 48u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(handles[1].1, RID_INPUT, lbuf.as_mut_ptr(), &mut lsz, 24)
+            },
+            48
+        );
+        assert_eq!(read_u16_le(&lbuf, 28), RI_MOUSE_LEFT_BUTTON_DOWN);
+
+        // 3. X1 side button packet: RI_MOUSE_BUTTON_4_DOWN
+        let mut xbuf = [0u8; 48];
+        let mut xsz = 48u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(handles[2].1, RID_INPUT, xbuf.as_mut_ptr(), &mut xsz, 24)
+            },
+            48
+        );
+        assert_eq!(read_u16_le(&xbuf, 28), RI_MOUSE_BUTTON_4_DOWN);
+
+        // 4. Wheel packet: RI_MOUSE_WHEEL + usButtonData = 120 at +6 in RAWMOUSE (offset 30)
+        let mut wbuf = [0u8; 48];
+        let mut wsz = 48u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(handles[3].1, RID_INPUT, wbuf.as_mut_ptr(), &mut wsz, 24)
+            },
+            48
+        );
+        assert_eq!(read_u16_le(&wbuf, 28), RI_MOUSE_WHEEL);
+        assert_eq!(read_u16_le(&wbuf, 30) as i16, 120);
+
+        // 5. Keyboard packet: x64=40B, x86=32B
+        let h_key = handles[4].1;
+        let mut kbuf64 = [0u8; 40];
+        let mut ksz64 = 40u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(h_key, RID_INPUT, kbuf64.as_mut_ptr(), &mut ksz64, 24)
+            },
+            40
+        );
+        assert_eq!(read_u32_le(&kbuf64, 0), RIM_TYPEKEYBOARD);
+        assert_eq!(read_u32_le(&kbuf64, 4), 40);
+        assert_eq!(read_u16_le(&kbuf64, 24), 30); // MakeCode
+        assert_eq!(read_u16_le(&kbuf64, 26), 0); // RI_KEY_MAKE
+        assert_eq!(read_u16_le(&kbuf64, 30), b'A' as u16); // VKey
+        assert_eq!(read_u32_le(&kbuf64, 32), WM_KEYDOWN); // Message
+
+        let mut kbuf32 = [0u8; 32];
+        let mut ksz32 = 32u32;
+        assert_eq!(
+            unsafe {
+                u32_get_raw_input_data(h_key, RID_INPUT, kbuf32.as_mut_ptr(), &mut ksz32, 16)
+            },
+            32
+        );
+        assert_eq!(read_u32_le(&kbuf32, 0), RIM_TYPEKEYBOARD);
+        assert_eq!(read_u32_le(&kbuf32, 4), 32);
+        assert_eq!(read_u16_le(&kbuf32, 22), b'A' as u16); // 16 + 6 = VKey
+
+        // GetRawInputBuffer drains all 5 queued WM_INPUT messages
+        let mut bsz = 0u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_buffer(ptr::null_mut(), &mut bsz, 24) },
+            0
+        );
+        assert_eq!(bsz, 48);
+        let mut ring_buf = vec![0u8; 512];
+        let mut cap = ring_buf.len() as u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_buffer(ring_buf.as_mut_ptr(), &mut cap, 24) },
+            5
+        );
+        // Queue should now contain 0 WM_INPUT messages
+        assert_eq!(
+            unsafe { u32_get_raw_input_buffer(ring_buf.as_mut_ptr(), &mut cap, 24) },
+            0
+        );
+
+        // RIDEV_REMOVE unregisters Mouse (1, 2)
+        let mut rem = [0u8; 16];
+        rem[0..2].copy_from_slice(&1u16.to_le_bytes());
+        rem[2..4].copy_from_slice(&2u16.to_le_bytes());
+        rem[4..8].copy_from_slice(&RIDEV_REMOVE.to_le_bytes());
+        assert_eq!(
+            unsafe { u32_register_raw_input_devices(rem.as_ptr(), 1, 16) },
+            1
+        );
+        let mut after_cnt = 0u32;
+        assert_eq!(
+            unsafe { u32_get_registered_raw_input_devices(ptr::null_mut(), &mut after_cnt, 16) },
+            0
+        );
+        assert_eq!(after_cnt, 1);
+
+        assert_eq!(u32_destroy_window(hwnd), 1);
+        reset_raw_input_state();
+    }
+
+    #[test]
+    fn get_async_key_state_fast_click_order_and_cursor_clip() {
+        let _guard = USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_raw_input_state();
+
+        let hwnd = make_test_window("AsyncKeyAndClickTestClass", CS_DBLCLKS);
+        let id = hwnd as usize;
+
+        // Register raw mouse so we verify SetCursorPos doesn't corrupt raw deltas
+        let mut rid = [0u8; 16];
+        rid[0..2].copy_from_slice(&1u16.to_le_bytes());
+        rid[2..4].copy_from_slice(&2u16.to_le_bytes());
+        rid[8..16].copy_from_slice(&(id as u64).to_le_bytes());
+        assert_eq!(
+            unsafe { u32_register_raw_input_devices(rid.as_ptr(), 1, 16) },
+            1
+        );
+
+        // Move to (100, 100), then recenter via SetCursorPos(500, 500), then move to (115, 105)
+        with_user32(|st| {
+            let win = st.windows.get_mut(&id).unwrap();
+            win.wayland
+                .events
+                .push_back(WindowEvent::PointerMotion { x: 100, y: 100 });
+            let _ = drain_wayland_events_in_state(st, id);
+        });
+        assert_eq!(u32_set_cursor_pos(500, 500), 1);
+        let mut pt = [0i32; 2];
+        assert_eq!(unsafe { u32_get_cursor_pos(pt.as_mut_ptr()) }, 1);
+        assert_eq!(pt, [500, 500]);
+
+        with_user32(|st| {
+            st.queue.clear();
+            let win = st.windows.get_mut(&id).unwrap();
+            win.wayland
+                .events
+                .push_back(WindowEvent::PointerMotion { x: 115, y: 105 });
+            let _ = drain_wayland_events_in_state(st, id);
+        });
+        let h_rel = with_user32(|st| {
+            st.queue
+                .iter()
+                .find(|qm| qm.msg.message == WM_INPUT)
+                .map(|qm| qm.msg.lparam as usize)
+                .unwrap()
+        });
+        let mut rbuf = [0u8; 48];
+        let mut rsz = 48u32;
+        assert_eq!(
+            unsafe { u32_get_raw_input_data(h_rel, RID_INPUT, rbuf.as_mut_ptr(), &mut rsz, 24) },
+            48
+        );
+        // True delta is (115 - 100, 105 - 100) = (15, 5), NOT (115 - 500, 105 - 500)!
+        assert_eq!(read_i32_le(&rbuf, 36), 15);
+        assert_eq!(read_i32_le(&rbuf, 40), 5);
+
+        // ClipCursor & GetClipCursor
+        let clip = WinRect {
+            left: 10,
+            top: 20,
+            right: 210,
+            bottom: 120,
+        };
+        assert_eq!(unsafe { u32_clip_cursor(&clip) }, 1);
+        let mut got_clip = WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        assert_eq!(unsafe { u32_get_clip_cursor(&mut got_clip) }, 1);
+        assert_eq!(got_clip.left, 10);
+        assert_eq!(got_clip.top, 20);
+        assert_eq!(got_clip.right, 210);
+        assert_eq!(got_clip.bottom, 120);
+        assert_eq!(u32_set_cursor_pos(999, 999), 1);
+        assert_eq!(unsafe { u32_get_cursor_pos(pt.as_mut_ptr()) }, 1);
+        assert_eq!(pt, [209, 119]);
+        assert_eq!(unsafe { u32_clip_cursor(ptr::null()) }, 1);
+
+        // Fast press + release of VK_LBUTTON in a single Wayland batch:
+        // 1) GetAsyncKeyState(VK_LBUTTON) sees bit 0 (0x0001) set after release, cleared on second read
+        // 2) WM_LBUTTONDOWN is delivered BEFORE WM_LBUTTONUP with MK_LBUTTON (0x0001) set!
+        with_user32(|st| {
+            st.queue.clear();
+            let win = st.windows.get_mut(&id).unwrap();
+            win.wayland.events.push_back(WindowEvent::PointerButton {
+                x: 50,
+                y: 60,
+                button: 0x110,
+                pressed: true,
+                serial: 10,
+            });
+            win.wayland.events.push_back(WindowEvent::PointerButton {
+                x: 50,
+                y: 60,
+                button: 0x110,
+                pressed: false,
+                serial: 11,
+            });
+        });
+
+        // GetAsyncKeyState polls events on current thread, sees latched press bit 0 (even though now up)
+        let ks_after_fast_click = u32_get_async_key_state(0x01) as u16;
+        assert_eq!(ks_after_fast_click & 0x0001, 0x0001);
+        assert_eq!(ks_after_fast_click & 0x8000, 0x0000);
+        // Second call clears bit 0
+        assert_eq!(u32_get_async_key_state(0x01), 0);
+
+        // Now pump PeekMessageW and confirm WM_LBUTTONDOWN arrives BEFORE WM_LBUTTONUP!
+        let mut msg = WinMsg {
+            hwnd: ptr::null_mut(),
+            message: 0,
+            _pad0: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            _pad1: 0,
+        };
+        let mut button_msgs = Vec::new();
+        while unsafe { u32_peek_message_w(&mut msg, ptr::null_mut(), 0, 0, 1) } != 0 {
+            if msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONUP {
+                button_msgs.push((msg.message, msg.wparam));
+            }
+        }
+        assert_eq!(button_msgs.len(), 2);
+        assert_eq!(button_msgs[0].0, WM_LBUTTONDOWN);
+        assert_eq!(button_msgs[0].1 & 0x0001, 0x0001); // MK_LBUTTON set on DOWN!
+        assert_eq!(button_msgs[1].0, WM_LBUTTONUP);
+        assert_eq!(button_msgs[1].1 & 0x0001, 0x0000);
+
+        // Held VK_LBUTTON sets both bit 15 (0x8000) and bit 0 (0x0001)
+        with_user32(|st| {
+            let win = st.windows.get_mut(&id).unwrap();
+            win.wayland.events.push_back(WindowEvent::PointerButton {
+                x: 50,
+                y: 60,
+                button: 0x110,
+                pressed: true,
+                serial: 12,
+            });
+        });
+        let ks_held = u32_get_async_key_state(0x01) as u16;
+        assert_eq!(ks_held, 0x8001);
+        // Subsequent poll while still held keeps bit 15 and clears bit 0
+        assert_eq!(u32_get_async_key_state(0x01) as u16, 0x8000);
+
+        // Verify MapWindowPoints matches ClientToScreen when root has non-zero screen_x/screen_y
+        with_user32(|st| {
+            let win = st.windows.get_mut(&id).unwrap();
+            win.screen_x = 120;
+            win.screen_y = 60;
+        });
+        let mut p1 = [30i32, 40i32];
+        let mut p2 = [30i32, 40i32];
+        assert_eq!(unsafe { u32_client_to_screen(hwnd, p1.as_mut_ptr()) }, 1);
+        assert_ne!(
+            unsafe { u32_map_window_points(hwnd, ptr::null_mut(), p2.as_mut_ptr(), 1) },
+            0
+        );
+        assert_eq!(p1, [150, 100]);
+        assert_eq!(p2, p1);
+
+        // Verify all new shims resolve
+        for sym in [
+            "RegisterRawInputDevices",
+            "GetRegisteredRawInputDevices",
+            "GetRawInputDeviceList",
+            "GetRawInputDeviceInfoA",
+            "GetRawInputDeviceInfoW",
+            "GetRawInputData",
+            "GetRawInputBuffer",
+            "DefRawInputProc",
+            "GetAsyncKeyState",
+            "SetCursorPos",
+            "ClipCursor",
+            "GetClipCursor",
+        ] {
+            assert!(
+                resolve_user32_shim("USER32.dll", sym).is_some(),
+                "missing shim for {sym}"
+            );
+        }
+
+        assert_eq!(u32_destroy_window(hwnd), 1);
+        reset_raw_input_state();
+    }
+
+    #[test]
+    fn scaled_swapchain_maps_surface_pointer_to_present_coords() {
+        let _guard = USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_raw_input_state();
+        let hwnd = make_test_window("ScaleTestWnd", 0);
+        let id = hwnd as usize;
+        with_user32(|st| {
+            let win = st.windows.get_mut(&id).unwrap();
+            win.wayland.resize(2560, 1392);
+        });
+
+        // 1:1 window (present_w == 0): coordinates pass through unchanged
+        with_user32(|st| {
+            let win = st.windows.get(&id).unwrap();
+            assert_eq!(scale_surface_to_present(win, 1280, 696), (1280, 696));
+        });
+
+        // Viewport-scaled 1920x1080 swapchain on 2560x1392 surface
+        with_user32(|st| {
+            let win = st.windows.get_mut(&id).unwrap();
+            win.present_w = 1920;
+            win.present_h = 1080;
+            assert_eq!(scale_surface_to_present(win, 0, 0), (0, 0));
+            assert_eq!(scale_surface_to_present(win, 1280, 696), (960, 540));
+            assert_eq!(scale_surface_to_present(win, 2560, 1392), (1920, 1080));
+            win.wayland
+                .events
+                .push_back(WindowEvent::PointerMotion { x: 1280, y: 696 });
+        });
+        let mut msg = WinMsg {
+            hwnd: ptr::null_mut(),
+            message: 0,
+            _pad0: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            _pad1: 0,
+        };
+        let mut got_move = None;
+        while unsafe { u32_peek_message_w(&mut msg, ptr::null_mut(), 0, 0, 1) } != 0 {
+            if msg.message == WM_MOUSEMOVE {
+                got_move = Some((msg.pt_x, msg.pt_y, msg.lparam));
+            }
+        }
+        assert_eq!(got_move, Some((960, 540, ((540isize) << 16) | 960isize)));
+
+        assert_eq!(u32_destroy_window(hwnd), 1);
+        reset_raw_input_state();
     }
 }
