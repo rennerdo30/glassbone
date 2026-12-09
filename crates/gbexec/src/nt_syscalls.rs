@@ -9170,6 +9170,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let h = args[0];
             let out_iosb = args[1] as *mut IoStatusBlock;
             IocpAsyncReactor::global().cancel_handle(h, None, true);
+            crate::ws2::cancel_socket_io(h as i32, None);
             write_iosb(out_iosb, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
@@ -9182,6 +9183,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             };
             let out_iosb = args[2] as *mut IoStatusBlock;
             IocpAsyncReactor::global().cancel_handle(h, target_iosb, true);
+            crate::ws2::cancel_socket_io(h as i32, target_iosb);
             write_iosb(out_iosb, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
