@@ -14,7 +14,12 @@
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
+#include "nt_exports.h"
 #include "nt_syscall.h"
+
+bool gb_trace_nt;
+module_param_named(trace_nt, gb_trace_nt, bool, 0644);
+MODULE_PARM_DESC(trace_nt, "Log Ring-0 NT driver IAT lookups and key NT kernel API calls");
 
 static long gb_ioctl_load(unsigned long arg)
 {

@@ -9,6 +9,9 @@
 
 struct gb_loaded_driver;
 
+/* Opt-in Ring-0 NT call tracing (/sys/module/glassbone/parameters/trace_nt) */
+extern bool gb_trace_nt;
+
 /* Subsystem init / teardown & per-driver cleanup */
 int  gb_nt_exports_init(void);
 void gb_nt_exports_exit(void);

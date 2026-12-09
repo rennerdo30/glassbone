@@ -31,6 +31,58 @@ static LIST_HEAD(gb_devices);
 static LIST_HEAD(gb_symlinks);
 static LIST_HEAD(gb_shutdowns);
 static u32 gb_next_driver_id = 1;
+static void *gb_synth_ntoskrnl;
+static void *gb_synth_hal;
+#define GB_SYNTH_MOD_SIZE 0x10000U
+
+static void *gb_build_synth_pe64(u32 image_size)
+{
+	u8 *img = vzalloc(PAGE_ALIGN(image_size));
+	u32 nt = 0x80;
+	u32 fh = nt + 4;
+	u32 opt = fh + 20;
+	u32 sec = opt + 240;
+
+	if (!img)
+		return NULL;
+	/* IMAGE_DOS_HEADER */
+	*(u16 *)(img + 0) = 0x5A4D; /* MZ */
+	*(u32 *)(img + 0x3C) = nt;
+	/* IMAGE_NT_HEADERS64 */
+	*(u32 *)(img + nt) = 0x00004550U; /* PE\0\0 */
+	*(u16 *)(img + fh + 0) = 0x8664;  /* AMD64 */
+	*(u16 *)(img + fh + 2) = 2;       /* NumberOfSections */
+	*(u16 *)(img + fh + 16) = 240;    /* SizeOfOptionalHeader */
+	*(u16 *)(img + fh + 18) = 0x2022; /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL */
+	/* OptionalHeader64 */
+	*(u16 *)(img + opt + 0) = 0x020B;             /* PE32+ */
+	*(u32 *)(img + opt + 16) = 0x1000;            /* AddressOfEntryPoint */
+	*(u64 *)(img + opt + 24) = (u64)(uintptr_t)img; /* ImageBase */
+	*(u32 *)(img + opt + 32) = 0x1000;            /* SectionAlignment */
+	*(u32 *)(img + opt + 36) = 0x200;             /* FileAlignment */
+	*(u16 *)(img + opt + 40) = 10;                /* MajorOperatingSystemVersion */
+	*(u16 *)(img + opt + 48) = 10;                /* MajorSubsystemVersion */
+	*(u32 *)(img + opt + 56) = image_size;        /* SizeOfImage */
+	*(u32 *)(img + opt + 60) = 0x400;             /* SizeOfHeaders */
+	*(u16 *)(img + opt + 68) = 1;                 /* IMAGE_SUBSYSTEM_NATIVE */
+	*(u32 *)(img + opt + 108) = 16;               /* NumberOfRvaAndSizes */
+	/* Section 0: .text */
+	memcpy(img + sec, ".text", 5);
+	*(u32 *)(img + sec + 8) = 0x7000;             /* VirtualSize */
+	*(u32 *)(img + sec + 12) = 0x1000;            /* VirtualAddress */
+	*(u32 *)(img + sec + 16) = 0x7000;            /* SizeOfRawData */
+	*(u32 *)(img + sec + 20) = 0x1000;            /* PointerToRawData */
+	*(u32 *)(img + sec + 36) = 0x60000020U;       /* CODE|R|X */
+	/* Section 1: PAGE */
+	sec += 40;
+	memcpy(img + sec, "PAGE", 4);
+	*(u32 *)(img + sec + 8) = image_size - 0x8000;
+	*(u32 *)(img + sec + 12) = 0x8000;
+	*(u32 *)(img + sec + 16) = image_size - 0x8000;
+	*(u32 *)(img + sec + 20) = 0x8000;
+	*(u32 *)(img + sec + 36) = 0x60000020U;
+	return img;
+}
 
 /*
  * Active driver during serialized DriverEntry / Dispatch / DriverUnload calls
@@ -517,9 +569,10 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 	memset(out, 0, needed);
 	out->NumberOfModules = count;
 
-	/* Module 0: synthetic ntoskrnl.exe */
-	out->Modules[idx].ImageBase = (PVOID)gb_host_query_modules;
-	out->Modules[idx].ImageSize = 0x00A00000U;
+	/* Module 0: synthetic ntoskrnl.exe (valid mapped PE64 image) */
+	out->Modules[idx].MappedBase = gb_synth_ntoskrnl;
+	out->Modules[idx].ImageBase = gb_synth_ntoskrnl;
+	out->Modules[idx].ImageSize = GB_SYNTH_MOD_SIZE;
 	out->Modules[idx].LoadOrderIndex = 0;
 	out->Modules[idx].LoadCount = 1;
 	strscpy((char *)out->Modules[idx].FullPathName,
@@ -528,9 +581,10 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 	out->Modules[idx].OffsetToFileName = 21;
 	idx++;
 
-	/* Module 1: synthetic hal.dll */
-	out->Modules[idx].ImageBase = (PVOID)gb_driver_host_init;
-	out->Modules[idx].ImageSize = 0x000A0000U;
+	/* Module 1: synthetic hal.dll (valid mapped PE64 image) */
+	out->Modules[idx].MappedBase = gb_synth_hal;
+	out->Modules[idx].ImageBase = gb_synth_hal;
+	out->Modules[idx].ImageSize = GB_SYNTH_MOD_SIZE;
 	out->Modules[idx].LoadOrderIndex = 1;
 	out->Modules[idx].LoadCount = 1;
 	strscpy((char *)out->Modules[idx].FullPathName,
@@ -970,6 +1024,16 @@ int gb_driver_host_init(void)
 	if (rc)
 		return rc;
 
+	gb_synth_ntoskrnl = gb_build_synth_pe64(GB_SYNTH_MOD_SIZE);
+	gb_synth_hal = gb_build_synth_pe64(GB_SYNTH_MOD_SIZE);
+	if (!gb_synth_ntoskrnl || !gb_synth_hal) {
+		vfree(gb_synth_ntoskrnl);
+		vfree(gb_synth_hal);
+		gb_synth_ntoskrnl = NULL;
+		gb_synth_hal = NULL;
+		return -ENOMEM;
+	}
+
 	return gb_nt_exports_init();
 }
 
@@ -997,4 +1061,8 @@ void gb_driver_host_exit(void)
 	mutex_unlock(&gb_host_lock);
 
 	gb_nt_exports_exit();
+	vfree(gb_synth_ntoskrnl);
+	vfree(gb_synth_hal);
+	gb_synth_ntoskrnl = NULL;
+	gb_synth_hal = NULL;
 }
