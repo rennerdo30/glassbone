@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = 0x80000;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const MSG_DONTWAIT: i32 = 0x40;
@@ -436,7 +437,7 @@ impl WaylandWindow {
             return None;
         }
 
-        let fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+        let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return None;
         }
@@ -1854,6 +1855,26 @@ impl Drop for WaylandWindow {
                 // wp_viewporter.destroy() -> opcode 0
                 self.send_msg(self.viewporter_id, 0, &[], None);
                 self.viewporter_id = 0;
+            }
+            if self.toplevel_decoration_id != 0 {
+                // zxdg_toplevel_decoration_v1.destroy() -> opcode 0
+                self.send_msg(self.toplevel_decoration_id, 0, &[], None);
+                self.toplevel_decoration_id = 0;
+            }
+            if self.xdg_toplevel_id != 0 {
+                // xdg_toplevel.destroy() -> opcode 0
+                self.send_msg(self.xdg_toplevel_id, 0, &[], None);
+                self.xdg_toplevel_id = 0;
+            }
+            if self.xdg_surface_id != 0 {
+                // xdg_surface.destroy() -> opcode 0
+                self.send_msg(self.xdg_surface_id, 0, &[], None);
+                self.xdg_surface_id = 0;
+            }
+            if self.surface_id != 0 {
+                // wl_surface.destroy() -> opcode 0
+                self.send_msg(self.surface_id, 0, &[], None);
+                self.surface_id = 0;
             }
             if self.dmabuf_id != 0 {
                 // zwp_linux_dmabuf_v1.destroy() -> opcode 0

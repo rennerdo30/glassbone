@@ -867,6 +867,18 @@ fn core_decrypt_message(ctx_id: u64, bufs: &mut [BufView]) -> i32 {
     }
     let _ = bio_drain(api, rbio);
 
+    if sspi_trace_on() && !plain.is_empty() && plain.starts_with(b"HTTP/") {
+        let first_line = plain
+            .split(|&b| b == b'\r' || b == b'\n')
+            .next()
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .unwrap_or_default();
+        eprintln!(
+            "[gbexec-sspi] DecryptMessage(ctx=0x{ctx_id:x}, {}B) -> '{first_line}'",
+            plain.len()
+        );
+    }
+
     if plain.is_empty() && got_eof {
         return SEC_I_CONTEXT_EXPIRED;
     }

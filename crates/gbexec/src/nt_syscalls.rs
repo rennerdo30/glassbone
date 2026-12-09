@@ -2434,6 +2434,13 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
             match OpenOptions::new().read(true).open(&linux_path) {
                 Ok(f) => f,
                 Err(_) => {
+                    if trace_files_enabled() {
+                        eprintln!(
+                            "[gbexec-file] OPEN FAIL '{}' -> '{}' (NOT_FOUND)",
+                            raw_name,
+                            linux_path.display()
+                        );
+                    }
                     write_iosb(iosb, STATUS_OBJECT_NAME_NOT_FOUND, 0);
                     return STATUS_OBJECT_NAME_NOT_FOUND;
                 }
@@ -2445,10 +2452,34 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
             } else {
                 STATUS_OBJECT_NAME_NOT_FOUND
             };
+            if trace_files_enabled() {
+                eprintln!(
+                    "[gbexec-file] OPEN FAIL '{}' -> '{}' (st={:#x})",
+                    raw_name,
+                    linux_path.display(),
+                    st as u32
+                );
+            }
             write_iosb(iosb, st, 0);
             return st;
         }
     };
+
+    if trace_files_enabled() {
+        let low = raw_name.to_ascii_lowercase();
+        if low.ends_with(".dll")
+            || low.ends_with(".sys")
+            || low.contains("battleye")
+            || low.contains("beclient")
+            || low.contains("pipe")
+        {
+            eprintln!(
+                "[gbexec-file] OPEN OK '{}' -> '{}'",
+                raw_name,
+                linux_path.display()
+            );
+        }
+    }
 
     let h = alloc_handle(NtObject::File {
         file: Some(file),
@@ -3348,6 +3379,123 @@ fn nt_set_information_file(args: &[u64; 11]) -> i32 {
             }
         }
     })
+}
+
+fn trace_files_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_FILES").is_some())
+}
+
+fn nt_query_information_by_name(args: &[u64; 11]) -> i32 {
+    let oa = args[0] as *const ObjectAttributes;
+    let iosb = args[1] as *mut IoStatusBlock;
+    let buf = args[2] as *mut u8;
+    let len = (args[3] as u32) as usize;
+    let class = args[4] as u32;
+    if buf.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (root_h, raw) = read_obj_attr_path(oa);
+    let path = nt_path_to_linux(root_h, &raw);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        write_iosb(iosb, STATUS_OBJECT_NAME_NOT_FOUND, 0);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    let mtime = unix_secs_to_filetime(meta.mtime());
+    let attrs: u32 = if meta.is_dir() { 0x10 } else { 0x80 };
+    let file_size = meta.len();
+    let alloc = (file_size + 4095) & !4095;
+    let ino = meta.ino();
+    match class {
+        4 => {
+            // FileBasicInformation (40 bytes)
+            if len < 40 {
+                write_iosb(iosb, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe {
+                ptr::write_bytes(buf, 0, 40);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf, 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(8), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(16), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(24), 8);
+                ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), buf.add(32), 4);
+            }
+            write_iosb(iosb, STATUS_SUCCESS, 40);
+            STATUS_SUCCESS
+        }
+        68 => {
+            // FileStatInformation (72 bytes)
+            if len < 72 {
+                write_iosb(iosb, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe {
+                ptr::write_bytes(buf, 0, 72);
+                ptr::copy_nonoverlapping(ino.to_le_bytes().as_ptr(), buf, 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(8), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(16), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(24), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(32), 8);
+                ptr::copy_nonoverlapping(alloc.to_le_bytes().as_ptr(), buf.add(40), 8);
+                ptr::copy_nonoverlapping(file_size.to_le_bytes().as_ptr(), buf.add(48), 8);
+                ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), buf.add(56), 4);
+                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), buf.add(64), 4);
+                ptr::copy_nonoverlapping(0x001F_01FFu32.to_le_bytes().as_ptr(), buf.add(68), 4);
+            }
+            write_iosb(iosb, STATUS_SUCCESS, 72);
+            STATUS_SUCCESS
+        }
+        70 => {
+            // FileStatLxInformation (100 bytes)
+            if len < 100 {
+                write_iosb(iosb, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe {
+                ptr::write_bytes(buf, 0, 100);
+                ptr::copy_nonoverlapping(ino.to_le_bytes().as_ptr(), buf, 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(8), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(16), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(24), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(32), 8);
+                ptr::copy_nonoverlapping(alloc.to_le_bytes().as_ptr(), buf.add(40), 8);
+                ptr::copy_nonoverlapping(file_size.to_le_bytes().as_ptr(), buf.add(48), 8);
+                ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), buf.add(56), 4);
+                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), buf.add(64), 4);
+                ptr::copy_nonoverlapping(0x001F_01FFu32.to_le_bytes().as_ptr(), buf.add(68), 4);
+                ptr::copy_nonoverlapping(meta.uid().to_le_bytes().as_ptr(), buf.add(76), 4);
+                ptr::copy_nonoverlapping(meta.gid().to_le_bytes().as_ptr(), buf.add(80), 4);
+                ptr::copy_nonoverlapping(meta.mode().to_le_bytes().as_ptr(), buf.add(84), 4);
+            }
+            write_iosb(iosb, STATUS_SUCCESS, 100);
+            STATUS_SUCCESS
+        }
+        76 => {
+            // FileStatBasicInformation (64 bytes)
+            if len < 64 {
+                write_iosb(iosb, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe {
+                ptr::write_bytes(buf, 0, 64);
+                ptr::copy_nonoverlapping(ino.to_le_bytes().as_ptr(), buf, 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(8), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(16), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(24), 8);
+                ptr::copy_nonoverlapping(mtime.to_le_bytes().as_ptr(), buf.add(32), 8);
+                ptr::copy_nonoverlapping(alloc.to_le_bytes().as_ptr(), buf.add(40), 8);
+                ptr::copy_nonoverlapping(file_size.to_le_bytes().as_ptr(), buf.add(48), 8);
+                ptr::copy_nonoverlapping(attrs.to_le_bytes().as_ptr(), buf.add(56), 4);
+            }
+            write_iosb(iosb, STATUS_SUCCESS, 64);
+            STATUS_SUCCESS
+        }
+        _ => {
+            write_iosb(iosb, STATUS_INVALID_INFO_CLASS, 0);
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
 }
 
 fn nt_query_attributes_file(args: &[u64; 11], full: bool) -> i32 {
@@ -7837,6 +7985,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
         "NtSetInformationFile" => nt_set_information_file(args),
         "NtQueryAttributesFile" => nt_query_attributes_file(args, false),
         "NtQueryFullAttributesFile" => nt_query_attributes_file(args, true),
+        "NtQueryInformationByName" => nt_query_information_by_name(args),
         "NtQueryDirectoryFile" => nt_query_directory_file(args, false),
         "NtQueryDirectoryFileEx" => nt_query_directory_file(args, true),
         "NtQueryVolumeInformationFile" => {
@@ -10716,6 +10865,62 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
+            STATUS_SUCCESS
+        }
+        "NtGetNextThread" => {
+            let proc_h = args[0];
+            let prev_thread_h = args[1];
+            let out_h = args[5] as *mut u64;
+            if out_h.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let target_pid = if proc_h == 0 || proc_h == u64::MAX {
+                unsafe { getpid() as u32 }
+            } else {
+                let Some(p) = with_nt(|st| match st.handles.get(&proc_h) {
+                    Some(NtObject::Process { pid, .. }) => Some(*pid),
+                    _ => None,
+                }) else {
+                    return STATUS_INVALID_HANDLE;
+                };
+                p
+            };
+            let prev_tid = if prev_thread_h == 0 {
+                None
+            } else {
+                match with_nt(|st| match st.handles.get(&prev_thread_h) {
+                    Some(NtObject::Thread { tid, .. }) => Some(*tid),
+                    _ => None,
+                }) {
+                    Some(t) => Some(t),
+                    None => return STATUS_INVALID_HANDLE,
+                }
+            };
+            let mut tids: Vec<u32> = std::fs::read_dir(format!("/proc/{target_pid}/task"))
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            tids.sort_unstable();
+            let next_tid = match prev_tid {
+                None => tids.first().copied(),
+                Some(pt) => tids.into_iter().find(|&t| t > pt),
+            };
+            let Some(tid) = next_tid else {
+                return STATUS_NO_MORE_ENTRIES;
+            };
+            let (done, gate) = with_nt(|st| {
+                st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
+                    (
+                        Arc::new((Mutex::new(None::<u32>), Condvar::new())),
+                        Arc::new((Mutex::new(false), Condvar::new())),
+                    )
+                })
+            });
+            let h = alloc_handle(NtObject::Thread { tid, done, gate });
+            unsafe { *out_h = h };
             STATUS_SUCCESS
         }
         "NtQueryDebugFilterState" => STATUS_SUCCESS,
