@@ -191,6 +191,7 @@ pub struct CompiledDxbc {
     pub cb_slots: Vec<(u32, u32)>,
     pub resources: Vec<ResourceBindingInfo>,
     pub samplers: Vec<u32>,
+    pub tex_samplers: BTreeMap<u32, u32>,
     pub uavs: Vec<UavBindingInfo>,
     pub thread_group: [u32; 3],
     pub rdef: Option<RdefInfo>,
@@ -623,6 +624,7 @@ struct ShaderEmitCtx {
     cb_decls: BTreeMap<u32, u32>,
     res_decls: BTreeMap<u32, ResourceBindingInfo>,
     samplers: BTreeSet<u32>,
+    tex_samplers: BTreeMap<u32, u32>,
     uav_decls: BTreeMap<u32, UavBindingInfo>,
     tgsm_decls: BTreeMap<u32, u32>,
     tgsm_strides: BTreeMap<u32, u32>,
@@ -666,6 +668,7 @@ impl ShaderEmitCtx {
             cb_decls: BTreeMap::new(),
             res_decls: BTreeMap::new(),
             samplers: BTreeSet::new(),
+            tex_samplers: BTreeMap::new(),
             uav_decls: BTreeMap::new(),
             tgsm_decls: BTreeMap::new(),
             tgsm_strides: BTreeMap::new(),
@@ -1139,7 +1142,7 @@ impl ShaderEmitCtx {
                     if sv == 1 {
                         let _ = writeln!(
                             out,
-                            "    gl_Position = vec4(o_reg{reg}.x, o_reg{reg}.y, o_reg{reg}.z * 2.0 - o_reg{reg}.w, o_reg{reg}.w);"
+                            "    gl_Position = vec4(o_reg{reg}.x, -o_reg{reg}.y, o_reg{reg}.z * 2.0 - o_reg{reg}.w, o_reg{reg}.w);"
                         );
                     } else {
                         let _ = writeln!(out, "    v_out{reg} = o_reg{reg};");
@@ -2069,7 +2072,7 @@ pub fn compile_shex_tokens_to_glsl(
                 stmt.push('}');
                 ctx.emit_line(&stmt);
             }
-            0xCB => {
+            0x82 | 0xCB => {
                 // f32tof16
                 let dst = decode_operand(tokens, &mut cur)?;
                 let a = decode_operand(tokens, &mut cur)?;
@@ -2091,7 +2094,7 @@ pub fn compile_shex_tokens_to_glsl(
                 };
                 ctx.store_uint(&dst, &rhs);
             }
-            0xCC => {
+            0x83 | 0xCC => {
                 // f16tof32
                 let dst = decode_operand(tokens, &mut cur)?;
                 let a = decode_operand(tokens, &mut cur)?;
@@ -2116,8 +2119,9 @@ pub fn compile_shex_tokens_to_glsl(
                 let dst = decode_operand(tokens, &mut cur)?;
                 let coord = decode_operand(tokens, &mut cur)?;
                 let res = decode_operand(tokens, &mut cur)?;
-                let _samp = decode_operand(tokens, &mut cur)?;
+                let samp = decode_operand(tokens, &mut cur)?;
                 let slot = res.first_imm();
+                ctx.tex_samplers.entry(slot).or_insert(samp.first_imm());
                 let tname = ctx.tex_name(slot);
                 let dim = ctx
                     .res_decls
@@ -2210,13 +2214,14 @@ pub fn compile_shex_tokens_to_glsl(
                     None
                 };
                 let res = decode_operand(tokens, &mut cur)?;
-                let _samp = decode_operand(tokens, &mut cur)?;
+                let samp = decode_operand(tokens, &mut cur)?;
                 let ref_op = if matches!(opcode, 0x7E | 0x80) {
                     Some(decode_operand(tokens, &mut cur)?)
                 } else {
                     None
                 };
                 let slot = res.first_imm();
+                ctx.tex_samplers.entry(slot).or_insert(samp.first_imm());
                 let tname = ctx.tex_name(slot);
                 let dim = ctx
                     .res_decls
@@ -2780,6 +2785,7 @@ pub fn compile_shex_tokens_to_glsl(
         cb_slots: ctx.cb_decls.into_iter().collect(),
         resources: ctx.res_decls.into_values().collect(),
         samplers: ctx.samplers.into_iter().collect(),
+        tex_samplers: ctx.tex_samplers,
         uavs: ctx.uav_decls.into_values().collect(),
         thread_group: ctx.thread_group,
         rdef,
@@ -2971,7 +2977,7 @@ mod tests {
         );
         assert!(compiled.glsl.contains("dot((v_in0).xyzw, (cb0[0]).xyzw)"));
         assert!(compiled.glsl.contains(
-            "gl_Position = vec4(o_reg0.x, o_reg0.y, o_reg0.z * 2.0 - o_reg0.w, o_reg0.w);"
+            "gl_Position = vec4(o_reg0.x, -o_reg0.y, o_reg0.z * 2.0 - o_reg0.w, o_reg0.w);"
         ));
         assert!(compiled.glsl.contains("v_out1 = o_reg1;"));
     }

@@ -371,6 +371,8 @@ type FnGlMemoryBarrier = unsafe extern "C" fn(u32);
 type FnGlDepthFunc = unsafe extern "C" fn(u32);
 type FnGlDepthMask = unsafe extern "C" fn(u8);
 type FnGlStencilMask = unsafe extern "C" fn(u32);
+type FnGlStencilFuncSeparate = unsafe extern "C" fn(u32, u32, i32, u32);
+type FnGlStencilOpSeparate = unsafe extern "C" fn(u32, u32, u32, u32);
 type FnGlGenQueries = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteQueries = unsafe extern "C" fn(i32, *const u32);
 type FnGlBeginQuery = unsafe extern "C" fn(u32, u32);
@@ -470,6 +472,8 @@ struct Gl11Backend {
     depth_func: FnGlDepthFunc,
     depth_mask: FnGlDepthMask,
     stencil_mask: FnGlStencilMask,
+    stencil_func_sep: FnGlStencilFuncSeparate,
+    stencil_op_sep: FnGlStencilOpSeparate,
     gen_queries: FnGlGenQueries,
     delete_queries: FnGlDeleteQueries,
     begin_query: FnGlBeginQuery,
@@ -703,6 +707,8 @@ impl Gl11Backend {
                 depth_func: core::mem::transmute(gl_sym("glDepthFunc")),
                 depth_mask: core::mem::transmute(gl_sym("glDepthMask")),
                 stencil_mask: core::mem::transmute(gl_sym("glStencilMask")),
+                stencil_func_sep: core::mem::transmute(gl_sym("glStencilFuncSeparate")),
+                stencil_op_sep: core::mem::transmute(gl_sym("glStencilOpSeparate")),
                 gen_queries: core::mem::transmute(gl_sym("glGenQueries")),
                 delete_queries: core::mem::transmute(gl_sym("glDeleteQueries")),
                 begin_query: core::mem::transmute(gl_sym("glBeginQuery")),
@@ -723,6 +729,7 @@ impl Gl11Backend {
 
             (be.gen_vaos)(1, &mut be.vao);
             (be.bind_vao)(be.vao);
+            (be.enable)(0x8D69); // GL_PRIMITIVE_RESTART_FIXED_INDEX (D3D11 strip-cut 0xFFFF / 0xFFFFFFFF)
             (be.gen_fbos)(1, &mut be.work_fbo);
             (be.gen_fbos)(1, &mut be.read_fbo);
 
@@ -1176,22 +1183,44 @@ fn dxgi_vertex_format(fmt: u32) -> (i32, u32, bool, bool) {
         8 => (3, GL_INT, false, true),             // R32G32B32_SINT
         10 => (4, GL_HALF_FLOAT, false, false),    // R16G16B16A16_FLOAT
         11 => (4, GL_UNSIGNED_SHORT, true, false), // R16G16B16A16_UNORM
+        12 => (4, GL_UNSIGNED_SHORT, false, true), // R16G16B16A16_UINT
         13 => (4, GL_SHORT, true, false),          // R16G16B16A16_SNORM
+        14 => (4, GL_SHORT, false, true),          // R16G16B16A16_SINT
         16 => (2, GL_FLOAT, false, false),         // R32G32_FLOAT
         17 => (2, GL_UNSIGNED_INT, false, true),   // R32G32_UINT
         18 => (2, GL_INT, false, true),            // R32G32_SINT
-        28 => (4, GL_UNSIGNED_BYTE, true, false),  // R8G8B8A8_UNORM
+        24 => (4, GL_UNSIGNED_INT_2_10_10_10_REV, true, false), // R10G10B10A2_UNORM
+        25 => (4, GL_UNSIGNED_INT_2_10_10_10_REV, false, true), // R10G10B10A2_UINT
+        28 | 29 => (4, GL_UNSIGNED_BYTE, true, false), // R8G8B8A8_UNORM(_SRGB)
         30 => (4, GL_UNSIGNED_BYTE, false, true),  // R8G8B8A8_UINT
         31 => (4, GL_BYTE, true, false),           // R8G8B8A8_SNORM
+        32 => (4, GL_BYTE, false, true),           // R8G8B8A8_SINT
         34 => (2, GL_HALF_FLOAT, false, false),    // R16G16_FLOAT
         35 => (2, GL_UNSIGNED_SHORT, true, false), // R16G16_UNORM
+        36 => (2, GL_UNSIGNED_SHORT, false, true), // R16G16_UINT
+        37 => (2, GL_SHORT, true, false),          // R16G16_SNORM
+        38 => (2, GL_SHORT, false, true),          // R16G16_SINT
         41 => (1, GL_FLOAT, false, false),         // R32_FLOAT
         42 => (1, GL_UNSIGNED_INT, false, true),   // R32_UINT
         43 => (1, GL_INT, false, true),            // R32_SINT
         49 => (2, GL_UNSIGNED_BYTE, true, false),  // R8G8_UNORM
+        50 => (2, GL_UNSIGNED_BYTE, false, true),  // R8G8_UINT
+        51 => (2, GL_BYTE, true, false),           // R8G8_SNORM
+        52 => (2, GL_BYTE, false, true),           // R8G8_SINT
+        54 => (1, GL_HALF_FLOAT, false, false),    // R16_FLOAT
+        56 => (1, GL_UNSIGNED_SHORT, true, false), // R16_UNORM
+        57 => (1, GL_UNSIGNED_SHORT, false, true), // R16_UINT
+        58 => (1, GL_SHORT, true, false),          // R16_SNORM
+        59 => (1, GL_SHORT, false, true),          // R16_SINT
         61 => (1, GL_UNSIGNED_BYTE, true, false),  // R8_UNORM
-        87 => (4, GL_UNSIGNED_BYTE, true, false),  // B8G8R8A8_UNORM
-        _ => (4, GL_FLOAT, false, false),
+        62 => (1, GL_UNSIGNED_BYTE, false, true),  // R8_UINT
+        63 => (1, GL_BYTE, true, false),           // R8_SNORM
+        64 => (1, GL_BYTE, false, true),           // R8_SINT
+        87 | 91 => (GL_BGRA as i32, GL_UNSIGNED_BYTE, true, false), // B8G8R8A8_UNORM(_SRGB)
+        other => {
+            eprintln!("[glassbone-d3d11] unhandled vertex DXGI_FORMAT {other}");
+            (4, GL_FLOAT, false, false)
+        }
     }
 }
 
@@ -1373,12 +1402,36 @@ impl Default for BlendStateDesc {
     }
 }
 
+fn d3d11_stencil_op_to_gl(op: u32) -> u32 {
+    match op {
+        1 => 0x1E00, // KEEP
+        2 => 0x0000, // ZERO
+        3 => 0x1E01, // REPLACE
+        4 => 0x1E02, // INCR_SAT -> GL_INCR
+        5 => 0x1E03, // DECR_SAT -> GL_DECR
+        6 => 0x150A, // INVERT
+        7 => 0x8507, // INCR -> GL_INCR_WRAP
+        8 => 0x8508, // DECR -> GL_DECR_WRAP
+        _ => 0x1E00,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DepthStencilStateDesc {
     depth_enable: bool,
     depth_write: bool,
     depth_func: u32,
     stencil_enable: bool,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    front_fail: u32,
+    front_depth_fail: u32,
+    front_pass: u32,
+    front_func: u32,
+    back_fail: u32,
+    back_depth_fail: u32,
+    back_pass: u32,
+    back_func: u32,
 }
 
 impl Default for DepthStencilStateDesc {
@@ -1388,6 +1441,16 @@ impl Default for DepthStencilStateDesc {
             depth_write: true,
             depth_func: 2, // LESS
             stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_fail: 1,
+            front_depth_fail: 1,
+            front_pass: 1,
+            front_func: 8, // ALWAYS
+            back_fail: 1,
+            back_depth_fail: 1,
+            back_pass: 1,
+            back_func: 8, // ALWAYS
         }
     }
 }
@@ -1463,6 +1526,7 @@ struct D3d11Device {
     blend_id: u64,
     blend_factor: [f32; 4],
     ds_id: u64,
+    stencil_ref: u32,
     rast_id: u64,
 
     // Readback & diagnostics
@@ -1520,6 +1584,7 @@ impl D3d11Device {
             blend_id: 0,
             blend_factor: [1.0; 4],
             ds_id: 0,
+            stencil_ref: 0,
             rast_id: 0,
             readback_buf: Vec::new(),
             flip_buf: Vec::new(),
@@ -1884,6 +1949,17 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
                 let default_filter = if fi.is_integer { GL_NEAREST } else { GL_LINEAR };
                 (gl.tex_param_i)(target, GL_TEXTURE_MIN_FILTER, default_filter);
                 (gl.tex_param_i)(target, GL_TEXTURE_MAG_FILTER, default_filter);
+                // D3D11 channel swizzle semantics for alpha-only and X-channel formats:
+                // - DXGI_FORMAT_A8_UNORM (65): samples as (0, 0, 0, A) from our GL_R8 store
+                // - DXGI_FORMAT_B8G8R8X8_* (88/92/93): alpha channel always reads 1.0
+                if res.format == 65 {
+                    (gl.tex_param_i)(target, 0x8E42, 0); // GL_TEXTURE_SWIZZLE_R = GL_ZERO
+                    (gl.tex_param_i)(target, 0x8E43, 0); // GL_TEXTURE_SWIZZLE_G = GL_ZERO
+                    (gl.tex_param_i)(target, 0x8E44, 0); // GL_TEXTURE_SWIZZLE_B = GL_ZERO
+                    (gl.tex_param_i)(target, 0x8E45, GL_RED as i32); // GL_TEXTURE_SWIZZLE_A = GL_RED
+                } else if matches!(res.format, 88 | 92 | 93) {
+                    (gl.tex_param_i)(target, 0x8E45, 1); // GL_TEXTURE_SWIZZLE_A = GL_ONE
+                }
                 if target == GL_TEXTURE_2D_ARRAY {
                     let slices = res.array_size.max(1) as i32;
                     for mip in 0..mips {
@@ -2161,14 +2237,13 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
     }
     let (rt_w, rt_h) = bind_render_targets(gl, dev);
 
-    // Viewport & Scissor
+    // Viewport & Scissor (D3D11 top-left origin: VS negates gl_Position.y so FBO row 0 == top)
     if dev.num_viewports > 0 {
         let (vx, vy, vw, vh) = dev.viewports[0];
-        let gl_y = (rt_h as f32 - (vy + vh)).round() as i32;
         unsafe {
             (gl.viewport)(
                 vx.round() as i32,
-                gl_y,
+                vy.round() as i32,
                 vw.round().max(1.0) as i32,
                 vh.round().max(1.0) as i32,
             )
@@ -2177,7 +2252,7 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         unsafe { (gl.viewport)(0, 0, rt_w as i32, rt_h as i32) };
     }
 
-    // Rasterizer state
+    // Rasterizer state (negating gl_Position.y flips screen-space winding: D3D11 CW -> GL_CCW)
     let rast = dev
         .rast_states
         .get(&dev.rast_id)
@@ -2192,7 +2267,7 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
                 GL_FILL_MODE
             },
         );
-        (gl.front_face)(if rast.front_ccw { GL_CCW } else { GL_CW });
+        (gl.front_face)(if rast.front_ccw { GL_CW } else { GL_CCW });
         match rast.cull_mode {
             1 => (gl.disable)(GL_CULL_FACE),
             2 => {
@@ -2207,7 +2282,7 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         if rast.scissor_enable && dev.num_scissors > 0 {
             let (l, t, r, b) = dev.scissors[0];
             (gl.enable)(GL_SCISSOR_TEST);
-            (gl.scissor)(l, (rt_h as i32) - b, (r - l).max(0), (b - t).max(0));
+            (gl.scissor)(l, t, (r - l).max(0), (b - t).max(0));
         } else {
             (gl.disable)(GL_SCISSOR_TEST);
         }
@@ -2226,6 +2301,23 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         }
         if ds.stencil_enable && dev.dsv_slot != 0 {
             (gl.enable)(GL_STENCIL_TEST);
+            let sref = dev.stencil_ref as i32;
+            let rmask = ds.stencil_read_mask as u32;
+            (gl.stencil_func_sep)(GL_FRONT, d3d11_cmp_to_gl(ds.front_func), sref, rmask);
+            (gl.stencil_func_sep)(GL_BACK, d3d11_cmp_to_gl(ds.back_func), sref, rmask);
+            (gl.stencil_op_sep)(
+                GL_FRONT,
+                d3d11_stencil_op_to_gl(ds.front_fail),
+                d3d11_stencil_op_to_gl(ds.front_depth_fail),
+                d3d11_stencil_op_to_gl(ds.front_pass),
+            );
+            (gl.stencil_op_sep)(
+                GL_BACK,
+                d3d11_stencil_op_to_gl(ds.back_fail),
+                d3d11_stencil_op_to_gl(ds.back_depth_fail),
+                d3d11_stencil_op_to_gl(ds.back_pass),
+            );
+            (gl.stencil_mask)(ds.stencil_write_mask as u32);
         } else {
             (gl.disable)(GL_STENCIL_TEST);
         }
@@ -2355,12 +2447,18 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
                 }
             } else {
                 let unit = PS_TEX_UNIT_BASE + slot as u32;
+                let samp_slot = dev
+                    .shaders
+                    .get(&dev.ps_id)
+                    .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
+                    .map(|s| (s as usize).min(15))
+                    .unwrap_or(slot);
                 unsafe {
                     (gl.active_texture)(GL_TEXTURE0 + unit);
                     (gl.bind_texture)(res.gl_target, res.gl_tex);
                     let gl_samp = dev
                         .samplers
-                        .get(&dev.ps_samplers[slot])
+                        .get(&dev.ps_samplers[samp_slot])
                         .copied()
                         .unwrap_or(0);
                     (gl.bind_sampler)(unit, gl_samp);
@@ -2378,12 +2476,18 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
                 }
             } else {
                 let unit = VS_TEX_UNIT_BASE + slot as u32;
+                let samp_slot = dev
+                    .shaders
+                    .get(&dev.vs_id)
+                    .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
+                    .map(|s| (s as usize).min(15))
+                    .unwrap_or(slot);
                 unsafe {
                     (gl.active_texture)(GL_TEXTURE0 + unit);
                     (gl.bind_texture)(res.gl_target, res.gl_tex);
                     let gl_samp = dev
                         .samplers
-                        .get(&dev.vs_samplers[slot])
+                        .get(&dev.vs_samplers[samp_slot])
                         .copied()
                         .unwrap_or(0);
                     (gl.bind_sampler)(unit, gl_samp);
@@ -3514,11 +3618,30 @@ unsafe extern "win64" fn ddi_create_ds_state(
     unsafe { write_drv_id(hstate, id) };
     let desc = if !p_desc.is_null() {
         unsafe {
+            // D3D10_DDI_DEPTH_STENCIL_DESC:
+            // +0 DepthEnable, +4 DepthWriteMask, +8 DepthFunc, +12 StencilEnable,
+            // +16 FrontEnable, +20 BackEnable, +24 StencilReadMask(u8), +25 StencilWriteMask(u8),
+            // +28 FrontFace{Fail, DepthFail, Pass, Func}, +44 BackFace{Fail, DepthFail, Pass, Func}
+            let pb = p_desc as *const u8;
+            let front_en = *p_desc.add(4) != 0;
+            let back_en = *p_desc.add(5) != 0;
+            let read_mask = *pb.add(24);
+            let write_mask = *pb.add(25);
             DepthStencilStateDesc {
                 depth_enable: *p_desc != 0,
                 depth_write: *p_desc.add(1) != 0,
                 depth_func: *p_desc.add(2),
                 stencil_enable: *p_desc.add(3) != 0,
+                stencil_read_mask: read_mask,
+                stencil_write_mask: write_mask,
+                front_fail: if front_en { *p_desc.add(7) } else { 1 },
+                front_depth_fail: if front_en { *p_desc.add(8) } else { 1 },
+                front_pass: if front_en { *p_desc.add(9) } else { 1 },
+                front_func: if front_en { *p_desc.add(10) } else { 8 },
+                back_fail: if back_en { *p_desc.add(11) } else { 1 },
+                back_depth_fail: if back_en { *p_desc.add(12) } else { 1 },
+                back_pass: if back_en { *p_desc.add(13) } else { 1 },
+                back_func: if back_en { *p_desc.add(14) } else { 8 },
             }
         }
     } else {
@@ -3614,11 +3737,14 @@ unsafe extern "win64" fn ddi_create_sampler(
                 (gl.gen_samplers)(1, &mut gl_samp);
                 let min_linear = (filter & 0x10) != 0 || (filter & 0x40) != 0;
                 let mag_linear = (filter & 0x04) != 0 || (filter & 0x40) != 0;
-                (gl.sampler_param_i)(
-                    gl_samp,
-                    GL_TEXTURE_MIN_FILTER,
-                    if min_linear { GL_LINEAR } else { GL_NEAREST },
-                );
+                let mip_linear = (filter & 0x01) != 0 || (filter & 0x40) != 0;
+                let min_filter = match (min_linear, mip_linear) {
+                    (true, true) => GL_LINEAR_MIPMAP_LINEAR,
+                    (true, false) => 0x2701, // GL_LINEAR_MIPMAP_NEAREST
+                    (false, true) => 0x2702, // GL_NEAREST_MIPMAP_LINEAR
+                    (false, false) => GL_NEAREST,
+                };
+                (gl.sampler_param_i)(gl_samp, GL_TEXTURE_MIN_FILTER, min_filter);
                 (gl.sampler_param_i)(
                     gl_samp,
                     GL_TEXTURE_MAG_FILTER,
@@ -4127,7 +4253,7 @@ unsafe extern "win64" fn ddi_set_blend_state(
 unsafe extern "win64" fn ddi_set_ds_state(
     hdev: *mut c_void,
     hstate: *mut c_void,
-    _stencil_ref: u32,
+    stencil_ref: u32,
 ) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
@@ -4135,6 +4261,7 @@ unsafe extern "win64" fn ddi_set_ds_state(
     with_umd11(|st| {
         if let Some(dev) = st.devices.get_mut(&dev_id) {
             dev.ds_id = id;
+            dev.stencil_ref = stencil_ref;
         }
     });
 }
@@ -4783,8 +4910,11 @@ unsafe extern "win64" fn ddi_draw_indexed(
         };
         if prepare_draw_pipeline(gl_ref, dev).is_some() {
             let (ib_id, fmt, ib_off) = dev.ia_ib;
-            if let Some(res) = dev.resources.get_mut(&ib_id) {
+            let ib_gl_buf = dev.resources.get_mut(&ib_id).map(|res| {
                 sync_resource_to_gl(gl_ref, res);
+                res.gl_buf
+            });
+            if let Some(gl_buf) = ib_gl_buf {
                 let (idx_ty, idx_sz) = if fmt == 42 {
                     (GL_UNSIGNED_INT, 4usize)
                 } else {
@@ -4793,7 +4923,7 @@ unsafe extern "win64" fn ddi_draw_indexed(
                 let byte_off = (ib_off as usize) + (start_index as usize) * idx_sz;
                 let mode = d3d11_topology_to_gl(dev.ia_topology);
                 unsafe {
-                    (gl_ref.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, res.gl_buf);
+                    (gl_ref.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, gl_buf);
                     (gl_ref.draw_elems_base)(
                         mode,
                         index_count as i32,
@@ -4829,8 +4959,11 @@ unsafe extern "win64" fn ddi_draw_indexed_instanced(
         };
         if prepare_draw_pipeline(gl_ref, dev).is_some() {
             let (ib_id, fmt, ib_off) = dev.ia_ib;
-            if let Some(res) = dev.resources.get_mut(&ib_id) {
+            let ib_gl_buf = dev.resources.get_mut(&ib_id).map(|res| {
                 sync_resource_to_gl(gl_ref, res);
+                res.gl_buf
+            });
+            if let Some(gl_buf) = ib_gl_buf {
                 let (idx_ty, idx_sz) = if fmt == 42 {
                     (GL_UNSIGNED_INT, 4usize)
                 } else {
@@ -4839,7 +4972,7 @@ unsafe extern "win64" fn ddi_draw_indexed_instanced(
                 let byte_off = (ib_off as usize) + (start_index as usize) * idx_sz;
                 let mode = d3d11_topology_to_gl(dev.ia_topology);
                 unsafe {
-                    (gl_ref.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, res.gl_buf);
+                    (gl_ref.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, gl_buf);
                     if let Some(f) = gl_ref.draw_elems_inst_base_inst {
                         f(
                             mode,
@@ -4921,12 +5054,18 @@ unsafe extern "win64" fn ddi_dispatch(hdev: *mut c_void, x: u32, y: u32, z: u32)
                     }
                 } else {
                     let unit = CS_TEX_UNIT_BASE + slot as u32;
+                    let samp_slot = dev
+                        .shaders
+                        .get(&dev.cs_id)
+                        .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
+                        .map(|s| (s as usize).min(15))
+                        .unwrap_or(slot);
                     unsafe {
                         (gl_ref.active_texture)(GL_TEXTURE0 + unit);
                         (gl_ref.bind_texture)(res.gl_target, res.gl_tex);
                         let gl_samp = dev
                             .samplers
-                            .get(&dev.cs_samplers[slot])
+                            .get(&dev.cs_samplers[samp_slot])
                             .copied()
                             .unwrap_or(0);
                         (gl_ref.bind_sampler)(unit, gl_samp);
@@ -5181,13 +5320,9 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                     dev.readback_buf.as_mut_ptr() as *mut c_void,
                 );
             }
-            let row = w as usize;
-            for y in 0..(h as usize) {
-                let src_row = &dev.readback_buf[(h as usize - 1 - y) * row..(h as usize - y) * row];
-                let dst_row = &mut dev.flip_buf[y * row..(y + 1) * row];
-                for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
-                    *d = s | 0xFF00_0000;
-                }
+            // FBO row 0 is already top-of-frame because VS negates gl_Position.y
+            for (d, &s) in dev.flip_buf.iter_mut().zip(dev.readback_buf.iter()) {
+                *d = s | 0xFF00_0000;
             }
             let tracked = get_tracked_present_hwnd();
             let hwnd = if tracked != 0 && get_hwnd_size(tracked).is_some() {

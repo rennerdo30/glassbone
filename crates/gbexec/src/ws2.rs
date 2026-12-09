@@ -140,7 +140,12 @@ struct WinWsaNetworkEvents {
     i_error_code: [i32; 10],
 }
 
+static TRACE_WS2_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn ws2_trace_on() -> bool {
+    if *TRACE_WS2_ENV.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_WS2").is_some()) {
+        return WS2_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 400;
+    }
     crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
         && WS2_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 60
 }
@@ -895,6 +900,14 @@ unsafe extern "win64" fn ws2_wsa_ioctl(
             0x11, 0x2e, 0xda, 0x7f, 0x30, 0x86, 0x6f, 0x43, 0xa0, 0x31, 0xf5, 0x36, 0xa6, 0xee,
             0xc1, 0x57,
         ];
+        const WSAID_WSARECVMSG: [u8; 16] = [
+            0xc8, 0xd7, 0x89, 0xf6, 0x1f, 0x6f, 0x6b, 0x43, 0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51,
+            0xc3, 0x22,
+        ];
+        const WSAID_WSASENDMSG: [u8; 16] = [
+            0x12, 0xe7, 0x41, 0xa4, 0x4f, 0x75, 0xca, 0x43, 0x84, 0xa7, 0x0d, 0x44, 0x4d, 0x56,
+            0x2d, 0x9e,
+        ];
         let fn_ptr = if !in_buf.is_null() && in_len >= 16 {
             let guid = unsafe { core::slice::from_raw_parts(in_buf as *const u8, 16) };
             if guid == WSAID_ACCEPTEX {
@@ -905,6 +918,10 @@ unsafe extern "win64" fn ws2_wsa_ioctl(
                 ws2_connect_ex as *const () as usize as u64
             } else if guid == WSAID_DISCONNECTEX {
                 ws2_disconnect_ex as *const () as usize as u64
+            } else if guid == WSAID_WSARECVMSG {
+                ws2_wsa_recv_msg as *const () as usize as u64
+            } else if guid == WSAID_WSASENDMSG {
+                ws2_wsa_send_msg as *const () as usize as u64
             } else {
                 ws2_ext_stub as *const () as usize as u64
             }
@@ -918,6 +935,108 @@ unsafe extern "win64" fn ws2_wsa_ioctl(
             }
         }
         return 0;
+    }
+    // SIO_GET_INTERFACE_LIST (0x4004747F): array of INTERFACE_INFO (76 bytes each)
+    if code == 0x4004_747F && !out_buf.is_null() {
+        const IFINFO_SZ: usize = 76; // u32 iiFlags + 3 * sockaddr_gen (24 bytes each)
+        let adapters = collect_linux_adapters(2);
+        let mut count = 0usize;
+        for a in &adapters {
+            for (af, sa, _) in &a.addrs {
+                if *af == 2 && sa.len() >= 16 && (count + 1) * IFINFO_SZ <= out_len as usize {
+                    let p = unsafe { (out_buf as *mut u8).add(count * IFINFO_SZ) };
+                    unsafe { core::ptr::write_bytes(p, 0, IFINFO_SZ) };
+                    let mut flags: u32 = 0;
+                    if a.is_up {
+                        flags |= 0x01; // IFF_UP
+                    }
+                    if a.is_loopback {
+                        flags |= 0x04; // IFF_LOOPBACK
+                    } else {
+                        flags |= 0x02 | 0x10; // IFF_BROADCAST | IFF_MULTICAST
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(flags.to_le_bytes().as_ptr(), p, 4);
+                        core::ptr::copy_nonoverlapping(sa.as_ptr(), p.add(4), 16); // iiAddress
+                        let bcast = if a.is_loopback {
+                            make_sockaddr_in([127, 255, 255, 255])
+                        } else {
+                            make_sockaddr_in([sa[4], sa[5], sa[6], 255])
+                        };
+                        core::ptr::copy_nonoverlapping(bcast.as_ptr(), p.add(28), 16); // iiBroadcastAddress
+                        let mask = if a.is_loopback {
+                            make_sockaddr_in([255, 0, 0, 0])
+                        } else {
+                            make_sockaddr_in([255, 255, 255, 0])
+                        };
+                        core::ptr::copy_nonoverlapping(mask.as_ptr(), p.add(52), 16); // iiNetmask
+                    }
+                    count += 1;
+                }
+            }
+        }
+        if !bytes_ret.is_null() {
+            unsafe { *bytes_ret = (count * IFINFO_SZ) as u32 };
+        }
+        return 0;
+    }
+    // SIO_ADDRESS_LIST_QUERY (0x48000016): SOCKET_ADDRESS_LIST
+    if code == 0x4800_0016 {
+        let adapters = collect_linux_adapters(2);
+        let mut addrs: Vec<Vec<u8>> = Vec::new();
+        for a in &adapters {
+            if !a.is_loopback && a.is_up {
+                for (af, sa, _) in &a.addrs {
+                    if *af == 2 && sa.len() >= 16 {
+                        addrs.push(sa.clone());
+                    }
+                }
+            }
+        }
+        let header_sz = 8 + addrs.len() * 16; // INT iAddressCount + 4 pad + SOCKET_ADDRESS[N] (16B each)
+        let need = header_sz + addrs.len() * 16;
+        if !bytes_ret.is_null() {
+            unsafe { *bytes_ret = need as u32 };
+        }
+        if out_buf.is_null() || (out_len as usize) < need {
+            set_wsa_err(10014); // WSAEFAULT
+            return -1;
+        }
+        let out_p = out_buf as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(out_p, 0, need);
+            *(out_p as *mut i32) = addrs.len() as i32;
+            for (i, sa) in addrs.iter().enumerate() {
+                let sa_off = header_sz + i * 16;
+                core::ptr::copy_nonoverlapping(sa.as_ptr(), out_p.add(sa_off), 16);
+                let sa_ptr = out_p.add(sa_off) as u64;
+                let ent = out_p.add(8 + i * 16);
+                core::ptr::copy_nonoverlapping(sa_ptr.to_le_bytes().as_ptr(), ent, 8);
+                core::ptr::copy_nonoverlapping(16i32.to_le_bytes().as_ptr(), ent.add(8), 4);
+            }
+        }
+        return 0;
+    }
+    // SIO_ROUTING_INTERFACE_QUERY (0xC8000014)
+    if code == 0xC800_0014 && !out_buf.is_null() && out_len >= 16 {
+        let adapters = collect_linux_adapters(2);
+        let sa = adapters
+            .iter()
+            .find(|a| !a.is_loopback && a.is_up)
+            .and_then(|a| a.addrs.iter().find(|(af, _, _)| *af == 2))
+            .map(|(_, s, _)| s.clone())
+            .unwrap_or_else(|| make_sockaddr_in([127, 0, 0, 1]).to_vec());
+        let n = sa.len().min(out_len as usize);
+        unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), out_buf as *mut u8, n) };
+        if !bytes_ret.is_null() {
+            unsafe { *bytes_ret = n as u32 };
+        }
+        return 0;
+    }
+    if ws2_trace_on() {
+        eprintln!(
+            "[gbexec-ws2] WSAIoctl(s={s}, code=0x{code:08x}, in_len={in_len}, out_len={out_len}) -> 0"
+        );
     }
     if !bytes_ret.is_null() {
         unsafe { *bytes_ret = 0 };
@@ -2241,6 +2360,279 @@ unsafe extern "win64" fn ws2_inet_ntop(
     dst
 }
 
+unsafe extern "win64" fn ws2_inet_pton(family: i32, src: *const u8, dst: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    if src.is_null() || dst.is_null() {
+        set_wsa_err(10014);
+        return -1;
+    }
+    let s = unsafe { crate::runtime::read_ansi_cstr(src, 128) };
+    if family == 2 {
+        if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+            unsafe { core::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst, 4) };
+            return 1;
+        }
+        return 0;
+    }
+    if family == 23 {
+        if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+            unsafe { core::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst, 16) };
+            return 1;
+        }
+        return 0;
+    }
+    set_wsa_err(10047); // WSAEAFNOSUPPORT
+    -1
+}
+
+unsafe extern "win64" fn ws2_inet_ntoa(in_addr: u32) -> *const u8 {
+    let _g = SudGuard::enter();
+    let b = in_addr.to_ne_bytes();
+    let s = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
+    static NTOA_BUF: Mutex<[u8; 32]> = Mutex::new([0u8; 32]);
+    let mut g = NTOA_BUF.lock().unwrap_or_else(|e| e.into_inner());
+    let n = s.len().min(31);
+    g[..n].copy_from_slice(&s.as_bytes()[..n]);
+    g[n] = 0;
+    // Leak-free static pointer backed by a fixed static buffer
+    static mut NTOA_OUT: [u8; 32] = [0u8; 32];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            g.as_ptr(),
+            core::ptr::addr_of_mut!(NTOA_OUT) as *mut u8,
+            32,
+        );
+        core::ptr::addr_of!(NTOA_OUT) as *const u8
+    }
+}
+
+unsafe extern "win64" fn ws2_gethostname_a(name: *mut u8, namelen: i32) -> i32 {
+    let _g = SudGuard::enter();
+    if name.is_null() || namelen <= 0 {
+        set_wsa_err(10014);
+        return -1;
+    }
+    let mut buf = [0u8; 256];
+    if unsafe { gethostname(buf.as_mut_ptr(), buf.len() - 1) } != 0 {
+        set_wsa_err(10014);
+        return -1;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    if end + 1 > namelen as usize {
+        set_wsa_err(10014);
+        return -1;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), name, end);
+        *name.add(end) = 0;
+    }
+    0
+}
+
+#[repr(C)]
+struct WinHostEnt {
+    h_name: *mut u8,
+    h_aliases: *mut *mut u8,
+    h_addrtype: i16,
+    h_length: i16,
+    h_addr_list: *mut *mut u8,
+}
+
+unsafe extern "win64" fn ws2_gethostbyname(name: *const u8) -> *mut WinHostEnt {
+    let _g = SudGuard::enter();
+    let host = if name.is_null() {
+        let mut buf = [0u8; 256];
+        if unsafe { gethostname(buf.as_mut_ptr(), buf.len() - 1) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        } else {
+            "localhost".to_string()
+        }
+    } else {
+        unsafe { crate::runtime::read_ansi_cstr(name, 256) }
+    };
+    let mut ips: Vec<[u8; 4]> = Vec::new();
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        ips.push(ip.octets());
+    } else if let Ok(iter) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0)) {
+        for sa in iter {
+            if let std::net::SocketAddr::V4(v4) = sa {
+                let o = v4.ip().octets();
+                if !ips.contains(&o) {
+                    ips.push(o);
+                }
+            }
+        }
+    }
+    if ips.is_empty() {
+        // If looking up local hostname, return our primary non-loopback IPv4 adapter address
+        for a in collect_linux_adapters(2) {
+            if !a.is_loopback && a.is_up {
+                for (af, sa, _) in &a.addrs {
+                    if *af == 2 && sa.len() >= 8 {
+                        ips.push([sa[4], sa[5], sa[6], sa[7]]);
+                    }
+                }
+            }
+        }
+    }
+    if ips.is_empty() {
+        set_wsa_err(11001); // WSAHOST_NOT_FOUND
+        return core::ptr::null_mut();
+    }
+    // Allocate a self-contained WinHostEnt blob on the process heap
+    let n_ips = ips.len().min(16);
+    let total = 64 + 256 + 16 + (n_ips + 1) * 8 + n_ips * 4;
+    let mem = crate::runtime::heap_alloc(total, true) as *mut u8;
+    if mem.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let name_p = mem.add(64);
+        let hbytes = host.as_bytes();
+        let nlen = hbytes.len().min(255);
+        core::ptr::copy_nonoverlapping(hbytes.as_ptr(), name_p, nlen);
+        let aliases_p = mem.add(320) as *mut *mut u8;
+        let addr_list_p = mem.add(336) as *mut *mut u8;
+        let addr_data_p = mem.add(336 + (n_ips + 1) * 8);
+        for (i, ip) in ips.iter().take(n_ips).enumerate() {
+            let dst_ip = addr_data_p.add(i * 4);
+            core::ptr::copy_nonoverlapping(ip.as_ptr(), dst_ip, 4);
+            *addr_list_p.add(i) = dst_ip;
+        }
+        let ent = mem as *mut WinHostEnt;
+        (*ent).h_name = name_p;
+        (*ent).h_aliases = aliases_p;
+        (*ent).h_addrtype = 2; // AF_INET
+        (*ent).h_length = 4;
+        (*ent).h_addr_list = addr_list_p;
+        ent
+    }
+}
+
+unsafe extern "win64" fn ws2_wsa_send_msg(
+    s: u64,
+    msg: *const u8,
+    flags: u32,
+    sent_out: *mut u32,
+    ovl: *mut WinOverlapped,
+    _comp: *mut c_void,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if msg.is_null() {
+        set_wsa_err(10014);
+        return -1;
+    }
+    // WSAMSG (x64): +0 name(8), +8 namelen(4), +16 lpBuffers(8), +24 dwBufferCount(4)
+    let name = unsafe { *(msg as *const *const c_void) };
+    let namelen = unsafe { *(msg.add(8) as *const i32) };
+    let bufs = unsafe { *(msg.add(16) as *const *const WsaBuf) };
+    let cnt = unsafe { *(msg.add(24) as *const u32) };
+    let mut flat = Vec::new();
+    if !bufs.is_null() {
+        for i in 0..(cnt as usize).min(64) {
+            let b = unsafe { &*bufs.add(i) };
+            if !b.buf.is_null() && b.len > 0 {
+                flat.extend_from_slice(unsafe {
+                    core::slice::from_raw_parts(b.buf, b.len as usize)
+                });
+            }
+        }
+    }
+    let rc = if !name.is_null() && namelen > 0 {
+        unsafe {
+            ws2_sendto(
+                s,
+                flat.as_ptr() as *const c_void,
+                flat.len() as i32,
+                flags as i32,
+                name,
+                namelen,
+            )
+        }
+    } else {
+        unsafe {
+            ws2_send(
+                s,
+                flat.as_ptr() as *const c_void,
+                flat.len() as i32,
+                flags as i32,
+            )
+        }
+    };
+    if rc < 0 {
+        return -1;
+    }
+    if !sent_out.is_null() {
+        unsafe { *sent_out = rc as u32 };
+    }
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = rc as usize;
+            if (*ovl).h_event != 0 {
+                crate::nt_syscalls::set_event((*ovl).h_event);
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "win64" fn ws2_wsa_recv_msg(
+    s: u64,
+    msg: *mut u8,
+    recvd_out: *mut u32,
+    ovl: *mut WinOverlapped,
+    _comp: *mut c_void,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if msg.is_null() {
+        set_wsa_err(10014);
+        return -1;
+    }
+    let name = unsafe { *(msg as *const *mut c_void) };
+    let namelen_ptr = unsafe { msg.add(8) as *mut i32 };
+    let bufs = unsafe { *(msg.add(16) as *const *const WsaBuf) };
+    let cnt = unsafe { *(msg.add(24) as *const u32) };
+    if bufs.is_null() || cnt == 0 {
+        if !recvd_out.is_null() {
+            unsafe { *recvd_out = 0 };
+        }
+        return 0;
+    }
+    let b0 = unsafe { &*bufs };
+    let rc = if !name.is_null() {
+        unsafe {
+            ws2_recvfrom(
+                s,
+                b0.buf as *mut c_void,
+                b0.len as i32,
+                0,
+                name,
+                namelen_ptr,
+            )
+        }
+    } else {
+        unsafe { ws2_recv(s, b0.buf as *mut c_void, b0.len as i32, 0) }
+    };
+    if rc < 0 {
+        return -1;
+    }
+    if !recvd_out.is_null() {
+        unsafe { *recvd_out = rc as u32 };
+    }
+    if !ovl.is_null() {
+        unsafe {
+            (*ovl).internal = 0;
+            (*ovl).internal_high = rc as usize;
+            if (*ovl).h_event != 0 {
+                crate::nt_syscalls::set_event((*ovl).h_event);
+            }
+        }
+    }
+    0
+}
+
 extern "win64" fn mswsock_get_socket_error_message_w(
     _err: u32,
     _buf: *mut u16,
@@ -2288,6 +2680,9 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
             }
             ImportSymbol::Ordinal(11) | ImportSymbol::Name("inet_addr") => {
                 ws2_inet_addr as *const () as usize
+            }
+            ImportSymbol::Ordinal(12) | ImportSymbol::Name("inet_ntoa") => {
+                ws2_inet_ntoa as *const () as usize
             }
             ImportSymbol::Ordinal(151) | ImportSymbol::Name("__WSAFDIsSet") => {
                 ws2_fd_is_set as *const () as usize
@@ -2353,18 +2748,24 @@ pub fn resolve_ws2_shim(dll: &str, sym: ImportSymbol<'_>) -> Option<u64> {
             ImportSymbol::Name("WSAGetOverlappedResult") => {
                 ws2_wsa_get_overlapped_result as *const () as usize
             }
-            ImportSymbol::Name("WSASendMsg")
-            | ImportSymbol::Name("WSADuplicateSocketW")
+            ImportSymbol::Name("WSASendMsg") => ws2_wsa_send_msg as *const () as usize,
+            ImportSymbol::Name("WSARecvMsg") => ws2_wsa_recv_msg as *const () as usize,
+            ImportSymbol::Ordinal(52) | ImportSymbol::Name("gethostbyname") => {
+                ws2_gethostbyname as *const () as usize
+            }
+            ImportSymbol::Ordinal(57) | ImportSymbol::Name("gethostname") => {
+                ws2_gethostname_a as *const () as usize
+            }
+            ImportSymbol::Name("WSADuplicateSocketW")
             | ImportSymbol::Name("WSAEnumNameSpaceProvidersW")
             | ImportSymbol::Name("WSALookupServiceBeginW")
             | ImportSymbol::Name("WSALookupServiceEnd")
             | ImportSymbol::Name("WSALookupServiceNextW")
             | ImportSymbol::Name("WSASetServiceW")
             | ImportSymbol::Name("WSCEnumProtocols")
-            | ImportSymbol::Name("WSCGetProviderPath")
-            | ImportSymbol::Ordinal(52)
-            | ImportSymbol::Ordinal(57) => ws2_wsa_ret_zero as *const () as usize,
+            | ImportSymbol::Name("WSCGetProviderPath") => ws2_wsa_ret_zero as *const () as usize,
             ImportSymbol::Name("inet_ntop") => ws2_inet_ntop as *const () as usize,
+            ImportSymbol::Name("inet_pton") => ws2_inet_pton as *const () as usize,
             ImportSymbol::Name("getaddrinfo") => ws2_getaddrinfo as *const () as usize,
             ImportSymbol::Name("GetAddrInfoW") => ws2_getaddrinfo_w as *const () as usize,
             ImportSymbol::Name("GetAddrInfoExW") => ws2_getaddrinfo_ex_w as *const () as usize,
@@ -2597,7 +2998,75 @@ struct LinuxAdapterInfo {
     if_index: u32,
     is_loopback: bool,
     is_up: bool,
+    mac: [u8; 6],
     addrs: Vec<(u16, Vec<u8>, u8)>, // (win_af, sockaddr_bytes, prefix_len)
+}
+
+fn read_linux_iface_mac(name: &str, fallback_idx: u32) -> [u8; 6] {
+    if let Ok(txt) = std::fs::read_to_string(format!("/sys/class/net/{name}/address")) {
+        let mut mac = [0u8; 6];
+        let mut count = 0usize;
+        for part in txt.trim().split(':') {
+            if count < 6
+                && let Ok(b) = u8::from_str_radix(part, 16)
+            {
+                mac[count] = b;
+                count += 1;
+            }
+        }
+        if count == 6 && mac.iter().any(|&b| b != 0) {
+            return mac;
+        }
+    }
+    [0x02u8, 0x42, 0xAC, 0x11, 0x00, (fallback_idx as u8) | 1]
+}
+
+fn read_linux_default_gateway() -> Option<(String, [u8; 4])> {
+    let txt = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in txt.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let Ok(dest) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        let Ok(gw) = u32::from_str_radix(cols[2], 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        // Default route: dest == 0, RTF_UP (0x1) | RTF_GATEWAY (0x2)
+        if dest == 0 && (flags & 0x3) == 0x3 && gw != 0 {
+            // /proc/net/route stores IPv4 in host-endian uint32 of network-byte-order bytes
+            return Some((cols[0].to_string(), gw.to_ne_bytes()));
+        }
+    }
+    None
+}
+
+fn read_linux_dns_servers() -> Vec<[u8; 4]> {
+    let mut out = Vec::new();
+    let Ok(txt) = std::fs::read_to_string("/etc/resolv.conf") else {
+        return out;
+    };
+    for line in txt.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("nameserver") else {
+            continue;
+        };
+        let Some(ip_str) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+            let octets = ip.octets();
+            if !out.contains(&octets) {
+                out.push(octets);
+            }
+        }
+    }
+    out
 }
 
 fn collect_linux_adapters(req_family: u32) -> Vec<LinuxAdapterInfo> {
@@ -2632,11 +3101,17 @@ fn collect_linux_adapters(req_family: u32) -> Vec<LinuxAdapterInfo> {
                     ));
                 } else {
                     let idx = (map.len() + 1) as u32;
+                    let mac = if is_lo {
+                        [0u8; 6]
+                    } else {
+                        read_linux_iface_mac(&name, idx)
+                    };
                     map.push(LinuxAdapterInfo {
                         name,
                         if_index: idx,
                         is_loopback: is_lo,
                         is_up,
+                        mac,
                         addrs: vec![(
                             win_af,
                             sa,
@@ -2649,7 +3124,19 @@ fn collect_linux_adapters(req_family: u32) -> Vec<LinuxAdapterInfo> {
         cur = ifa.ifa_next;
     }
     unsafe { posix_freeifaddrs(head) };
+    // Sort non-loopback UP interfaces ahead of loopback and reassign stable 1-based indices
+    map.sort_by_key(|a| (a.is_loopback, !a.is_up));
+    for (i, a) in map.iter_mut().enumerate() {
+        a.if_index = (i + 1) as u32;
+    }
     map
+}
+
+fn make_sockaddr_in(ip: [u8; 4]) -> [u8; 16] {
+    let mut sa = [0u8; 16];
+    sa[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    sa[4..8].copy_from_slice(&ip);
+    sa
 }
 
 unsafe extern "win64" fn iphlp_get_adapters_addresses(
@@ -2664,8 +3151,11 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
         return 87;
     }
     let adapters = collect_linux_adapters(family);
+    let default_gw = read_linux_default_gateway();
+    let dns_servers = read_linux_dns_servers();
     const ADAPTER_SZ: usize = 448;
     const UNICAST_SZ: usize = 64;
+    const ADDR_NODE_SZ: usize = 32; // IP_ADAPTER_DNS_SERVER_ADDRESS_XP / IP_ADAPTER_GATEWAY_ADDRESS_LH
     let mut need = 0usize;
     for a in &adapters {
         need += ADAPTER_SZ;
@@ -2675,9 +3165,24 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
         for (_, sa, _) in &a.addrs {
             need += UNICAST_SZ + ((sa.len() + 7) & !7);
         }
+        if !a.is_loopback && a.is_up {
+            need += dns_servers.len() * (ADDR_NODE_SZ + 16);
+            if default_gw
+                .as_ref()
+                .is_some_and(|(iface, _)| iface == &a.name)
+            {
+                need += ADDR_NODE_SZ + 16;
+            }
+        }
     }
     let need = need.max(64);
     let avail = unsafe { *size_ptr as usize };
+    if ws2_trace_on() {
+        eprintln!(
+            "[gbexec-ws2] GetAdaptersAddresses(fam={family}, flags=0x{_flags:x}, buf={out_buf:?}, avail={avail}, need={need}, n_adapters={})",
+            adapters.len()
+        );
+    }
     if out_buf.is_null() || avail < need {
         unsafe { *size_ptr = need as u32 };
         return 111; // ERROR_BUFFER_OVERFLOW
@@ -2742,7 +3247,14 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
 
         let mut first_uni_ptr = 0u64;
         let mut prev_uni_off: Option<usize> = None;
-        for (_, sa, prefix) in &a.addrs {
+        let mut has_v4 = false;
+        let mut has_v6 = false;
+        for (af, sa, prefix) in &a.addrs {
+            if *af == 2 {
+                has_v4 = true;
+            } else if *af == 23 {
+                has_v6 = true;
+            }
             let u_off = cursor;
             cursor += UNICAST_SZ;
             let sa_off = cursor;
@@ -2782,6 +3294,68 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
             prev_uni_off = Some(u_off);
         }
 
+        // Chain DNS server addresses (+0x30) and default gateway (+0x128) for non-loopback UP adapters
+        let mut first_dns_ptr = 0u64;
+        let mut first_gw_ptr = 0u64;
+        if !a.is_loopback && a.is_up {
+            let mut prev_dns_off: Option<usize> = None;
+            for &ip in &dns_servers {
+                let d_off = cursor;
+                cursor += ADDR_NODE_SZ;
+                let sa_off = cursor;
+                cursor += 16;
+                let sa = make_sockaddr_in(ip);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(sa.as_ptr(), out_buf.add(sa_off), 16);
+                    let dp = out_buf.add(d_off);
+                    core::ptr::copy_nonoverlapping(
+                        (ADDR_NODE_SZ as u32).to_le_bytes().as_ptr(),
+                        dp,
+                        4,
+                    );
+                    let sa_ptr = out_buf.add(sa_off) as u64;
+                    core::ptr::copy_nonoverlapping(sa_ptr.to_le_bytes().as_ptr(), dp.add(0x10), 8);
+                    core::ptr::copy_nonoverlapping(16i32.to_le_bytes().as_ptr(), dp.add(0x18), 4);
+                }
+                let d_ptr = unsafe { out_buf.add(d_off) } as u64;
+                if first_dns_ptr == 0 {
+                    first_dns_ptr = d_ptr;
+                }
+                if let Some(pd) = prev_dns_off {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            d_ptr.to_le_bytes().as_ptr(),
+                            out_buf.add(pd + 0x08),
+                            8,
+                        );
+                    }
+                }
+                prev_dns_off = Some(d_off);
+            }
+            if let Some((ref gw_if, gw_ip)) = default_gw
+                && gw_if == &a.name
+            {
+                let g_off = cursor;
+                cursor += ADDR_NODE_SZ;
+                let sa_off = cursor;
+                cursor += 16;
+                let sa = make_sockaddr_in(gw_ip);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(sa.as_ptr(), out_buf.add(sa_off), 16);
+                    let gp = out_buf.add(g_off);
+                    core::ptr::copy_nonoverlapping(
+                        (ADDR_NODE_SZ as u32).to_le_bytes().as_ptr(),
+                        gp,
+                        4,
+                    );
+                    let sa_ptr = out_buf.add(sa_off) as u64;
+                    core::ptr::copy_nonoverlapping(sa_ptr.to_le_bytes().as_ptr(), gp.add(0x10), 8);
+                    core::ptr::copy_nonoverlapping(16i32.to_le_bytes().as_ptr(), gp.add(0x18), 4);
+                }
+                first_gw_ptr = unsafe { out_buf.add(g_off) } as u64;
+            }
+        }
+
         unsafe {
             let ap = out_buf.add(base_off);
             core::ptr::copy_nonoverlapping((ADAPTER_SZ as u32).to_le_bytes().as_ptr(), ap, 4);
@@ -2789,44 +3363,166 @@ unsafe extern "win64" fn iphlp_get_adapters_addresses(
             let name_ptr = out_buf.add(name_off) as u64;
             core::ptr::copy_nonoverlapping(name_ptr.to_le_bytes().as_ptr(), ap.add(0x10), 8);
             core::ptr::copy_nonoverlapping(first_uni_ptr.to_le_bytes().as_ptr(), ap.add(0x18), 8);
+            core::ptr::copy_nonoverlapping(first_dns_ptr.to_le_bytes().as_ptr(), ap.add(0x30), 8);
             let dns_ptr = out_buf.add(dns_off) as u64;
             let desc_ptr = out_buf.add(desc_off) as u64;
             let fri_ptr = out_buf.add(friendly_off) as u64;
             core::ptr::copy_nonoverlapping(dns_ptr.to_le_bytes().as_ptr(), ap.add(0x38), 8);
             core::ptr::copy_nonoverlapping(desc_ptr.to_le_bytes().as_ptr(), ap.add(0x40), 8);
             core::ptr::copy_nonoverlapping(fri_ptr.to_le_bytes().as_ptr(), ap.add(0x48), 8);
-            let mac = [0x02u8, 0x42, 0xAC, 0x11, 0x00, (a.if_index as u8) | 1];
-            core::ptr::copy_nonoverlapping(mac.as_ptr(), ap.add(0x50), 6);
-            core::ptr::copy_nonoverlapping(6u32.to_le_bytes().as_ptr(), ap.add(0x58), 4);
+            core::ptr::copy_nonoverlapping(a.mac.as_ptr(), ap.add(0x50), 6);
+            let mac_len: u32 = if a.is_loopback { 0 } else { 6 };
+            core::ptr::copy_nonoverlapping(mac_len.to_le_bytes().as_ptr(), ap.add(0x58), 4);
+            let mut adapter_flags: u32 = 0;
+            if !a.is_loopback {
+                adapter_flags |= 0x04; // IP_ADAPTER_DHCP_ENABLED
+            }
+            if has_v4 {
+                adapter_flags |= 0x80; // IP_ADAPTER_IPV4_ENABLED
+            }
+            if has_v6 {
+                adapter_flags |= 0x100; // IP_ADAPTER_IPV6_ENABLED
+            }
+            core::ptr::copy_nonoverlapping(adapter_flags.to_le_bytes().as_ptr(), ap.add(0x5C), 4);
             core::ptr::copy_nonoverlapping(1500u32.to_le_bytes().as_ptr(), ap.add(0x60), 4);
             let if_type: u32 = if a.is_loopback { 24 } else { 6 };
             core::ptr::copy_nonoverlapping(if_type.to_le_bytes().as_ptr(), ap.add(0x64), 4);
             let oper: u32 = if a.is_up { 1 } else { 2 };
             core::ptr::copy_nonoverlapping(oper.to_le_bytes().as_ptr(), ap.add(0x68), 4);
             core::ptr::copy_nonoverlapping(a.if_index.to_le_bytes().as_ptr(), ap.add(0x6C), 4);
+            // IP_ADAPTER_ADDRESSES_LH fields (x64 Vista+):
+            // +0xB8 TransmitLinkSpeed(8), +0xC0 ReceiveLinkSpeed(8),
+            // +0xD0 FirstGatewayAddress(8), +0xD8 Ipv4Metric(4), +0xDC Ipv6Metric(4),
+            // +0xE0 Luid(8), +0x10C ConnectionType(4)
+            let link_speed: u64 = 1_000_000_000;
+            core::ptr::copy_nonoverlapping(link_speed.to_le_bytes().as_ptr(), ap.add(0xB8), 8);
+            core::ptr::copy_nonoverlapping(link_speed.to_le_bytes().as_ptr(), ap.add(0xC0), 8);
+            core::ptr::copy_nonoverlapping(first_gw_ptr.to_le_bytes().as_ptr(), ap.add(0xD0), 8);
+            core::ptr::copy_nonoverlapping(25u32.to_le_bytes().as_ptr(), ap.add(0xD8), 4);
+            core::ptr::copy_nonoverlapping(25u32.to_le_bytes().as_ptr(), ap.add(0xDC), 4);
+            let luid: u64 = ((if_type as u64) << 48) | (a.if_index as u64);
+            core::ptr::copy_nonoverlapping(luid.to_le_bytes().as_ptr(), ap.add(0xE0), 8);
+            core::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), ap.add(0x10C), 4); // NET_IF_CONNECTION_DEDICATED
         }
     }
     unsafe { *size_ptr = cursor as u32 };
     0
 }
 
-unsafe extern "win64" fn iphlp_get_adapters_info(_buf: *mut u8, size_ptr: *mut u32) -> u32 {
-    if !size_ptr.is_null() {
-        unsafe { *size_ptr = 0 };
+unsafe extern "win64" fn iphlp_get_adapters_info(buf: *mut u8, size_ptr: *mut u32) -> u32 {
+    let _g = SudGuard::enter();
+    if size_ptr.is_null() {
+        return 87;
     }
-    232 // ERROR_NO_DATA
+    let adapters: Vec<LinuxAdapterInfo> = collect_linux_adapters(2)
+        .into_iter()
+        .filter(|a| !a.is_loopback && a.is_up)
+        .collect();
+    if adapters.is_empty() {
+        unsafe { *size_ptr = 0 };
+        return 232; // ERROR_NO_DATA
+    }
+    // sizeof(IP_ADAPTER_INFO) on x64 is 704 bytes (0x2C0)
+    const INFO_SZ: usize = 704;
+    let need = adapters.len() * INFO_SZ;
+    if ws2_trace_on() {
+        eprintln!(
+            "[gbexec-ws2] GetAdaptersInfo(buf={buf:?}, avail={}, need={need}, n={})",
+            unsafe { *size_ptr },
+            adapters.len()
+        );
+    }
+    if buf.is_null() || (unsafe { *size_ptr } as usize) < need {
+        unsafe { *size_ptr = need as u32 };
+        return 111; // ERROR_BUFFER_OVERFLOW
+    }
+    let default_gw = read_linux_default_gateway();
+    unsafe { core::ptr::write_bytes(buf, 0, need) };
+    for (i, a) in adapters.iter().enumerate() {
+        let p = unsafe { buf.add(i * INFO_SZ) };
+        unsafe {
+            if i + 1 < adapters.len() {
+                let next_ptr = buf.add((i + 1) * INFO_SZ) as u64;
+                core::ptr::copy_nonoverlapping(next_ptr.to_le_bytes().as_ptr(), p, 8);
+            }
+            // +0x0C AdapterName[260]
+            let nlen = a.name.len().min(259);
+            core::ptr::copy_nonoverlapping(a.name.as_ptr(), p.add(0x0C), nlen);
+            // +0x110 Description[132]
+            let desc = b"Glassbone NIC";
+            core::ptr::copy_nonoverlapping(desc.as_ptr(), p.add(0x110), desc.len());
+            // +0x194 AddressLength(4), +0x198 Address[8], +0x1A0 Index(4), +0x1A4 Type(4), +0x1A8 DhcpEnabled(4)
+            core::ptr::copy_nonoverlapping(6u32.to_le_bytes().as_ptr(), p.add(0x194), 4);
+            core::ptr::copy_nonoverlapping(a.mac.as_ptr(), p.add(0x198), 6);
+            core::ptr::copy_nonoverlapping(a.if_index.to_le_bytes().as_ptr(), p.add(0x1A0), 4);
+            core::ptr::copy_nonoverlapping(6u32.to_le_bytes().as_ptr(), p.add(0x1A4), 4); // MIB_IF_TYPE_ETHERNET
+            core::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(0x1A8), 4);
+            // +0x1B8 IpAddressList (IP_ADDR_STRING: Next(8), IpAddress[16], IpMask[16], Context(4) = 48B)
+            if let Some((_, sa, _)) = a.addrs.iter().find(|(af, _, _)| *af == 2)
+                && sa.len() >= 8
+            {
+                let ip_s = format!("{}.{}.{}.{}", sa[4], sa[5], sa[6], sa[7]);
+                let ip_b = ip_s.as_bytes();
+                core::ptr::copy_nonoverlapping(ip_b.as_ptr(), p.add(0x1C0), ip_b.len().min(15));
+                let mask_b = b"255.255.255.0";
+                core::ptr::copy_nonoverlapping(mask_b.as_ptr(), p.add(0x1D0), mask_b.len());
+            }
+            // +0x1E8 GatewayList (IP_ADDR_STRING)
+            if let Some((ref gw_if, gw_ip)) = default_gw
+                && gw_if == &a.name
+            {
+                let gw_s = format!("{}.{}.{}.{}", gw_ip[0], gw_ip[1], gw_ip[2], gw_ip[3]);
+                let gw_b = gw_s.as_bytes();
+                core::ptr::copy_nonoverlapping(gw_b.as_ptr(), p.add(0x1F0), gw_b.len().min(15));
+            }
+        }
+    }
+    unsafe { *size_ptr = need as u32 };
+    0
 }
 
 unsafe extern "win64" fn iphlp_get_best_interface(_dst: u64, out_idx: *mut u32) -> u32 {
+    let _g = SudGuard::enter();
+    let adapters = collect_linux_adapters(0);
+    let default_gw = read_linux_default_gateway();
+    let best = default_gw
+        .as_ref()
+        .and_then(|(iface, _)| adapters.iter().find(|a| &a.name == iface))
+        .or_else(|| adapters.iter().find(|a| !a.is_loopback && a.is_up))
+        .or_else(|| adapters.first())
+        .map(|a| a.if_index)
+        .unwrap_or(1);
     if !out_idx.is_null() {
-        unsafe { *out_idx = 1 };
+        unsafe { *out_idx = best };
     }
     0
 }
 
 unsafe extern "win64" fn iphlp_get_best_route(_dst: u32, _src: u32, out_row: *mut u8) -> u32 {
+    let _g = SudGuard::enter();
     if !out_row.is_null() {
         unsafe { core::ptr::write_bytes(out_row, 0, 56) };
+        let adapters = collect_linux_adapters(2);
+        let default_gw = read_linux_default_gateway();
+        let best_idx = default_gw
+            .as_ref()
+            .and_then(|(iface, _)| adapters.iter().find(|a| &a.name == iface))
+            .or_else(|| adapters.iter().find(|a| !a.is_loopback && a.is_up))
+            .map(|a| a.if_index)
+            .unwrap_or(1);
+        let gw_u32 = default_gw
+            .as_ref()
+            .map(|(_, ip)| u32::from_ne_bytes(*ip))
+            .unwrap_or(0);
+        unsafe {
+            // MIB_IPFORWARDROW: +0x0C dwForwardNextHop, +0x10 dwForwardIfIndex,
+            // +0x14 dwForwardType=4 (INDIRECT), +0x18 dwForwardProto=3 (NETMGMT), +0x24 dwForwardMetric1=100
+            core::ptr::copy_nonoverlapping(gw_u32.to_le_bytes().as_ptr(), out_row.add(0x0C), 4);
+            core::ptr::copy_nonoverlapping(best_idx.to_le_bytes().as_ptr(), out_row.add(0x10), 4);
+            core::ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), out_row.add(0x14), 4);
+            core::ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), out_row.add(0x18), 4);
+            core::ptr::copy_nonoverlapping(100u32.to_le_bytes().as_ptr(), out_row.add(0x24), 4);
+        }
     }
     0
 }
@@ -2836,16 +3532,47 @@ unsafe extern "win64" fn iphlp_get_if_table(
     size_ptr: *mut u32,
     _order: i32,
 ) -> u32 {
+    let _g = SudGuard::enter();
     if size_ptr.is_null() {
         return 87;
     }
-    if table.is_null() || unsafe { *size_ptr } < 4 {
-        unsafe { *size_ptr = 4 };
-        return 122;
+    let adapters = collect_linux_adapters(0);
+    // sizeof(MIB_IFROW) == 860 bytes
+    const ROW_SZ: usize = 860;
+    let need = (4 + adapters.len() * ROW_SZ) as u32;
+    if table.is_null() || unsafe { *size_ptr } < need {
+        unsafe { *size_ptr = need };
+        return 122; // ERROR_INSUFFICIENT_BUFFER
     }
     unsafe {
-        *(table as *mut u32) = 0;
-        *size_ptr = 4;
+        core::ptr::write_bytes(table, 0, need as usize);
+        *(table as *mut u32) = adapters.len() as u32;
+        for (i, a) in adapters.iter().enumerate() {
+            let p = table.add(4 + i * ROW_SZ);
+            // +0x000 wszName[256] (512B), +0x200 dwIndex, +0x204 dwType, +0x208 dwMtu,
+            // +0x20C dwSpeed, +0x210 dwPhysAddrLen, +0x214 bPhysAddr[8],
+            // +0x21C dwAdminStatus=1, +0x220 dwOperStatus (5=OPERATIONAL, 0=NON_OPERATIONAL)
+            let wname: Vec<u16> = a.name.encode_utf16().take(255).collect();
+            for (j, &u) in wname.iter().enumerate() {
+                core::ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), p.add(j * 2), 2);
+            }
+            let if_type: u32 = if a.is_loopback { 24 } else { 6 };
+            core::ptr::copy_nonoverlapping(a.if_index.to_le_bytes().as_ptr(), p.add(0x200), 4);
+            core::ptr::copy_nonoverlapping(if_type.to_le_bytes().as_ptr(), p.add(0x204), 4);
+            core::ptr::copy_nonoverlapping(1500u32.to_le_bytes().as_ptr(), p.add(0x208), 4);
+            core::ptr::copy_nonoverlapping(
+                1_000_000_000u32.to_le_bytes().as_ptr(),
+                p.add(0x20C),
+                4,
+            );
+            let plen: u32 = if a.is_loopback { 0 } else { 6 };
+            core::ptr::copy_nonoverlapping(plen.to_le_bytes().as_ptr(), p.add(0x210), 4);
+            core::ptr::copy_nonoverlapping(a.mac.as_ptr(), p.add(0x214), 6);
+            core::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(0x21C), 4);
+            let oper: u32 = if a.is_up { 5 } else { 0 };
+            core::ptr::copy_nonoverlapping(oper.to_le_bytes().as_ptr(), p.add(0x220), 4);
+        }
+        *size_ptr = need;
     }
     0
 }
@@ -2855,8 +3582,52 @@ unsafe extern "win64" fn iphlp_get_if_table2(table_ptr: *mut *mut u8) -> u32 {
     if table_ptr.is_null() {
         return 87;
     }
-    let mem = crate::runtime::heap_alloc(16, true) as *mut u8;
-    unsafe { *table_ptr = mem };
+    let adapters = collect_linux_adapters(0);
+    // MIB_IF_TABLE2: NumEntries(u32) + 4B pad + Table[N] of MIB_IF_ROW2 (1352 bytes each)
+    const ROW2_SZ: usize = 1352;
+    let total = 8 + adapters.len() * ROW2_SZ;
+    let mem = crate::runtime::heap_alloc(total.max(16), true) as *mut u8;
+    if mem.is_null() {
+        return 8; // ERROR_NOT_ENOUGH_MEMORY
+    }
+    unsafe {
+        *(mem as *mut u32) = adapters.len() as u32;
+        for (i, a) in adapters.iter().enumerate() {
+            let p = mem.add(8 + i * ROW2_SZ);
+            let if_type: u32 = if a.is_loopback { 24 } else { 6 };
+            let luid: u64 = ((if_type as u64) << 48) | (a.if_index as u64);
+            // +0x000 InterfaceLuid(8), +0x008 InterfaceIndex(4), +0x00C InterfaceGuid(16),
+            // +0x01C Alias[257](514B), +0x21E Description[257](514B),
+            // +0x420 PhysicalAddressLength(4), +0x424 PhysicalAddress[32],
+            // +0x444 PermanentPhysicalAddress[32], +0x464 Mtu(4), +0x468 Type(4),
+            // +0x46C TunnelType(4), +0x470 MediaType(4), +0x474 PhysicalMediumType(4),
+            // +0x478 AccessType(4), +0x47C DirectionType(4), +0x480 Flags(1),
+            // +0x484 OperStatus(4), +0x488 AdminStatus(4), +0x48C MediaConnectState(4),
+            // +0x4A0 TransmitLinkSpeed(8), +0x4A8 ReceiveLinkSpeed(8)
+            core::ptr::copy_nonoverlapping(luid.to_le_bytes().as_ptr(), p, 8);
+            core::ptr::copy_nonoverlapping(a.if_index.to_le_bytes().as_ptr(), p.add(0x008), 4);
+            let wname: Vec<u16> = a.name.encode_utf16().take(256).collect();
+            for (j, &u) in wname.iter().enumerate() {
+                core::ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), p.add(0x01C + j * 2), 2);
+                core::ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), p.add(0x21E + j * 2), 2);
+            }
+            let plen: u32 = if a.is_loopback { 0 } else { 6 };
+            core::ptr::copy_nonoverlapping(plen.to_le_bytes().as_ptr(), p.add(0x420), 4);
+            core::ptr::copy_nonoverlapping(a.mac.as_ptr(), p.add(0x424), 6);
+            core::ptr::copy_nonoverlapping(a.mac.as_ptr(), p.add(0x444), 6);
+            core::ptr::copy_nonoverlapping(1500u32.to_le_bytes().as_ptr(), p.add(0x464), 4);
+            core::ptr::copy_nonoverlapping(if_type.to_le_bytes().as_ptr(), p.add(0x468), 4);
+            let oper: u32 = if a.is_up { 1 } else { 2 }; // IfOperStatusUp = 1
+            core::ptr::copy_nonoverlapping(oper.to_le_bytes().as_ptr(), p.add(0x484), 4);
+            core::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(0x488), 4); // NET_IF_ADMIN_STATUS_UP
+            let conn: u32 = if a.is_up { 1 } else { 2 }; // MediaConnectStateConnected = 1
+            core::ptr::copy_nonoverlapping(conn.to_le_bytes().as_ptr(), p.add(0x48C), 4);
+            let speed: u64 = 1_000_000_000;
+            core::ptr::copy_nonoverlapping(speed.to_le_bytes().as_ptr(), p.add(0x4A0), 8);
+            core::ptr::copy_nonoverlapping(speed.to_le_bytes().as_ptr(), p.add(0x4A8), 8);
+        }
+        *table_ptr = mem;
+    }
     0
 }
 

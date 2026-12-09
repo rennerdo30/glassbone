@@ -79,6 +79,7 @@ const SIGSYS: i32 = 31;
 const SA_SIGINFO: u64 = 0x0000_0004;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
 
 const SYS_RT_SIGACTION: i64 = 13;
 const SYS_RT_SIGPROCMASK: i64 = 14;
@@ -447,7 +448,7 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             REPEAT_EXC32_CNT.store(0, Ordering::Relaxed);
             0
         };
-        if rep < 4 {
+        if rep < 64 {
             let (exc_code, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
                     let kind = if (err & 0x10) != 0 {
@@ -576,15 +577,27 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
         static LAST_EXC_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         static LAST_EXC_RSP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         static REPEAT_EXC_CNT: AtomicU32 = AtomicU32::new(0);
-        let same_site = LAST_EXC_RIP.swap(rip, Ordering::Relaxed) == rip
+        // Intentional software traps (int 0x2d / int 0x2c / int3) advance RIP and may legitimately
+        // fire periodically from the same loop site (e.g. watchdog/heartbeat threads), so never
+        // trip the stuck-fault repeat breaker on them.
+        let is_sw_trap = (sig == SIGSEGV
+            && cr2 == 0
+            && rip > 0x1_0000
+            && matches!(err, 0x16A | 0x162 | 0x14A)
+            && unsafe { *(rip as *const u8) == 0xCD })
+            || (sig == 5 && rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC });
+        let same_site = !is_sw_trap
+            && LAST_EXC_RIP.swap(rip, Ordering::Relaxed) == rip
             && LAST_EXC_RSP.swap(rsp, Ordering::Relaxed) == rsp;
         let rep = if same_site {
             REPEAT_EXC_CNT.fetch_add(1, Ordering::Relaxed) + 1
         } else {
-            REPEAT_EXC_CNT.store(0, Ordering::Relaxed);
+            if !is_sw_trap {
+                REPEAT_EXC_CNT.store(0, Ordering::Relaxed);
+            }
             0
         };
-        if rep < 4 {
+        if rep < 64 {
             let (exc_code, exc_flags, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
                     // Authentic Windows x86_64 kernel software interrupt traps:
@@ -3319,7 +3332,7 @@ fn main() -> ExitCode {
     // DllMain can trap real NT syscalls cleanly.
     let ksa = KernelSigAction {
         handler: gb_sigsys_entry,
-        flags: SA_SIGINFO | SA_RESTORER,
+        flags: SA_SIGINFO | SA_RESTORER | SA_NODEFER,
         restorer: gb_sigreturn_restorer,
         mask: 0,
     };

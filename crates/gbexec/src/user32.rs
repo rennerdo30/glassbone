@@ -573,13 +573,38 @@ pub fn present_hwnd_pixels(hwnd: usize, src_w: u32, src_h: u32, src: &[u32]) {
             let dst = win.wayland.pixels_mut();
             let ox_u = ox.max(0) as usize;
             let oy_u = oy.max(0) as usize;
-            let copy_w = dst_w.saturating_sub(ox_u).min(src_w as usize);
-            let copy_h = dst_h.saturating_sub(oy_u).min(src_h as usize);
-            for y in 0..copy_h {
-                let s_off = y * (src_w as usize);
-                let d_off = (oy_u + y) * dst_w + ox_u;
-                if s_off + copy_w <= src.len() && d_off + copy_w <= dst.len() {
-                    dst[d_off..d_off + copy_w].copy_from_slice(&src[s_off..s_off + copy_w]);
+            let sw = src_w as usize;
+            let sh = src_h as usize;
+            if ox_u == 0
+                && oy_u == 0
+                && sw > 0
+                && sh > 0
+                && dst_w > 0
+                && dst_h > 0
+                && (sw != dst_w || sh != dst_h)
+                && sw.saturating_mul(sh) <= src.len()
+                && dst_w.saturating_mul(dst_h) <= dst.len()
+            {
+                // Scale swapchain image to fill the target window (matching Windows DWM flip-model
+                // presentation when swapchain backbuffer resolution differs from window size).
+                let x_map: Vec<usize> = (0..dst_w).map(|x| (x * sw) / dst_w).collect();
+                for y in 0..dst_h {
+                    let sy = (y * sh) / dst_h;
+                    let s_row = &src[sy * sw..(sy + 1) * sw];
+                    let d_row = &mut dst[y * dst_w..(y + 1) * dst_w];
+                    for (dx, &sx) in x_map.iter().enumerate() {
+                        d_row[dx] = s_row[sx];
+                    }
+                }
+            } else {
+                let copy_w = dst_w.saturating_sub(ox_u).min(sw);
+                let copy_h = dst_h.saturating_sub(oy_u).min(sh);
+                for y in 0..copy_h {
+                    let s_off = y * sw;
+                    let d_off = (oy_u + y) * dst_w + ox_u;
+                    if s_off + copy_w <= src.len() && d_off + copy_w <= dst.len() {
+                        dst[d_off..d_off + copy_w].copy_from_slice(&src[s_off..s_off + copy_w]);
+                    }
                 }
             }
             win.wayland.present();

@@ -1205,6 +1205,14 @@ struct ScmServiceEntry {
     pid: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct UserApc {
+    routine: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+}
+
 #[derive(Clone)]
 enum ScmHandleKind {
     Manager,
@@ -1230,6 +1238,7 @@ struct NtState {
     persisted_reg_mtime: Option<SystemTime>,
     reg_subkeys: HashMap<String, Vec<String>>,
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
+    thread_apcs: HashMap<u32, VecDeque<UserApc>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
     thread_wow64_ctx: HashMap<u32, Vec<u8>>,
@@ -1250,6 +1259,9 @@ struct NtState {
     scm_services: HashMap<String, ScmServiceEntry>,
     scm_handles: HashMap<u32, ScmHandleKind>,
     scm_next_id: u32,
+    scm_alpc_bindings: HashMap<u32, [u8; 16]>,
+    scm_alpc_next_ctx: u32,
+    thread_exec_state: HashMap<u32, u32>,
 }
 
 impl NtState {
@@ -1380,6 +1392,7 @@ impl NtState {
             persisted_reg_mtime: None,
             reg_subkeys: HashMap::new(),
             thread_alerts: HashMap::new(),
+            thread_apcs: HashMap::new(),
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
             thread_wow64_ctx: HashMap::new(),
@@ -1400,6 +1413,9 @@ impl NtState {
             scm_services: HashMap::new(),
             scm_handles: HashMap::new(),
             scm_next_id: 1,
+            scm_alpc_bindings: HashMap::new(),
+            scm_alpc_next_ctx: 0,
+            thread_exec_state: HashMap::new(),
         }
     }
 }
@@ -2353,6 +2369,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     let h = args[0];
     ensure_remote_handle_imported(h);
     let ev_h = args[1];
+    let apc_routine = args[2];
     let apc_ctx = args[3];
     let iosb = args[4] as *mut IoStatusBlock;
     let buf = args[5] as *mut u8;
@@ -2522,6 +2539,18 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     };
     write_iosb(iosb, st_v, n);
     signal_nt_event_handle(ev_h);
+    if st_v >= 0 && apc_routine != 0 {
+        let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+        queue_user_apc(
+            cur_tid,
+            UserApc {
+                routine: apc_routine,
+                arg1: apc_ctx,
+                arg2: iosb as u64,
+                arg3: 0,
+            },
+        );
+    }
     st_v
 }
 
@@ -2529,6 +2558,7 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
     let h = args[0];
     ensure_remote_handle_imported(h);
     let ev_h = args[1];
+    let apc_routine = args[2];
     let apc_ctx = args[3];
     let iosb = args[4] as *mut IoStatusBlock;
     let buf = args[5] as *const u8;
@@ -2608,6 +2638,17 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         && (iocp_modes & 1) == 0
     {
         post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+    } else if st_v >= 0 && apc_routine != 0 {
+        let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+        queue_user_apc(
+            cur_tid,
+            UserApc {
+                routine: apc_routine,
+                arg1: apc_ctx,
+                arg2: iosb as u64,
+                arg3: 0,
+            },
+        );
     }
     st_v
 }
@@ -5416,9 +5457,52 @@ fn shm_event_wait(shm_ptr: usize, manual: bool, deadline: Option<Instant>) -> i3
     }
 }
 
+const STATUS_USER_APC: i32 = 0x0000_00C0;
+
+fn queue_user_apc(tid: u32, apc: UserApc) {
+    if apc.routine == 0 {
+        return;
+    }
+    with_nt(|st| {
+        st.thread_apcs.entry(tid).or_default().push_back(apc);
+    });
+}
+
+fn has_pending_user_apcs() -> bool {
+    let tid = unsafe { syscall(SYS_GETTID) as u32 };
+    with_nt(|st| st.thread_apcs.get(&tid).is_some_and(|q| !q.is_empty()))
+}
+
+fn deliver_pending_user_apcs() -> bool {
+    let tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let batch: Vec<UserApc> = with_nt(|st| {
+        st.thread_apcs
+            .get_mut(&tid)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    });
+    if batch.is_empty() {
+        return false;
+    }
+    for apc in batch {
+        if apc.routine != 0 {
+            let f: extern "win64" fn(u64, u64, u64) =
+                unsafe { core::mem::transmute(apc.routine as usize) };
+            crate::runtime::sud_set(crate::runtime::SUD_BLOCK);
+            f(apc.arg1, apc.arg2, apc.arg3);
+            crate::runtime::sud_set(crate::runtime::SUD_ALLOW);
+        }
+    }
+    true
+}
+
 fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
     let h = args[0];
+    let alertable = (args[1] & 0xFF) != 0;
     ensure_remote_handle_imported(h);
+    if alertable && deliver_pending_user_apcs() {
+        return STATUS_USER_APC;
+    }
     let timeout = read_timeout_ms(args[2]);
     let deadline = timeout.map(|d| Instant::now() + d);
 
@@ -5535,16 +5619,29 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
             let (lock, cvar) = &*ev.unwrap();
             let mut sig = lock.lock().unwrap();
             while !*sig {
-                if let Some(dl) = deadline {
+                if alertable && has_pending_user_apcs() {
+                    drop(sig);
+                    let _ = deliver_pending_user_apcs();
+                    return STATUS_USER_APC;
+                }
+                let slice = if let Some(dl) = deadline {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         return STATUS_TIMEOUT;
                     }
-                    let (g, _) = cvar.wait_timeout(sig, rem).unwrap();
-                    sig = g;
+                    if alertable {
+                        rem.min(Duration::from_millis(5))
+                    } else {
+                        rem
+                    }
+                } else if alertable {
+                    Duration::from_millis(5)
                 } else {
                     sig = cvar.wait(sig).unwrap();
-                }
+                    continue;
+                };
+                let (g, _) = cvar.wait_timeout(sig, slice).unwrap();
+                sig = g;
             }
             if !manual {
                 *sig = false;
@@ -5617,9 +5714,13 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
     let count = (args[0] as u32).min(64) as usize;
     let handles_ptr = args[1] as *const u64;
     let wait_all = (args[2] as u32) == 0;
+    let alertable = (args[3] & 0xFF) != 0;
     let timeout = read_timeout_ms(args[4]);
     if count == 0 || handles_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if alertable && deliver_pending_user_apcs() {
+        return STATUS_USER_APC;
     }
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
@@ -9183,10 +9284,41 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        "NtSetInformationObject"
-        | "NtTestAlert"
-        | "NtYieldExecution"
-        | "NtGetCurrentProcessorNumber" => STATUS_SUCCESS,
+        "NtTestAlert" => {
+            let _ = deliver_pending_user_apcs();
+            STATUS_SUCCESS
+        }
+        "NtQueueApcThread" | "NtQueueApcThreadEx" | "NtQueueApcThreadEx2" => {
+            let h = args[0];
+            let (routine, a1, a2, a3) = match name {
+                "NtQueueApcThread" => (args[1], args[2], args[3], args[4]),
+                "NtQueueApcThreadEx" => (args[2], args[3], args[4], args[5]),
+                _ => (args[3], args[4], args[5], args[6]),
+            };
+            let target_tid = if h == u64::MAX - 1 || h == 0 {
+                unsafe { syscall(SYS_GETTID) as u32 }
+            } else {
+                with_nt(|st| match st.handles.get(&h) {
+                    Some(NtObject::Thread { tid, .. }) => *tid,
+                    _ => 0,
+                })
+            };
+            if target_tid != 0 && routine != 0 {
+                queue_user_apc(
+                    target_tid,
+                    UserApc {
+                        routine,
+                        arg1: a1,
+                        arg2: a2,
+                        arg3: a3,
+                    },
+                );
+            }
+            STATUS_SUCCESS
+        }
+        "NtSetInformationObject" | "NtYieldExecution" | "NtGetCurrentProcessorNumber" => {
+            STATUS_SUCCESS
+        }
         "NtQueryInformationThread" => {
             let h = args[0];
             let class = args[1] as u32;
@@ -9330,7 +9462,19 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        "NtDelayExecution" => invoke_kernel_nt_syscall(NT_SSN_DELAY_EXECUTION, *args),
+        "NtDelayExecution" => {
+            let alertable = (args[0] & 0xFF) != 0;
+            if alertable && deliver_pending_user_apcs() {
+                STATUS_USER_APC
+            } else {
+                let st = invoke_kernel_nt_syscall(NT_SSN_DELAY_EXECUTION, *args);
+                if alertable && deliver_pending_user_apcs() {
+                    STATUS_USER_APC
+                } else {
+                    st
+                }
+            }
+        }
         "NtTerminateProcess" => {
             const SYS_KILL: i64 = 62;
             if args[0] == 0 || args[0] == u64::MAX {
@@ -10609,6 +10753,57 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtWorkerFactoryWorkerReady" | "NtQueryInformationWorkerFactory" => STATUS_SUCCESS,
+        "NtSetThreadExecutionState" => {
+            let new_flags = args[0] as u32;
+            let prev_ptr = args[1] as *mut u32;
+            let tid = unsafe { syscall(SYS_GETTID) as u32 };
+            let prev = with_nt(|st| {
+                let entry = st.thread_exec_state.entry(tid).or_insert(0x8000_0000);
+                let old = *entry;
+                if (new_flags & 0x8000_0000) != 0 {
+                    *entry = new_flags;
+                }
+                old
+            });
+            if !prev_ptr.is_null() {
+                unsafe { ptr::write_unaligned(prev_ptr, prev) };
+            }
+            STATUS_SUCCESS
+        }
+        "NtAreMappedFilesTheSame" => {
+            let addr1 = args[0];
+            let addr2 = args[1];
+            if addr1 == 0 || addr2 == 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let same = with_nt(|st| {
+                let find_img = |a: u64| -> Option<&str> {
+                    st.image_ranges
+                        .iter()
+                        .find(|(lo, hi, _)| a >= *lo && a < *hi)
+                        .map(|(_, _, p)| p.as_str())
+                };
+                if let (Some(p1), Some(p2)) = (find_img(addr1), find_img(addr2)) {
+                    return p1.eq_ignore_ascii_case(p2);
+                }
+                let find_view = |a: u64| -> Option<usize> {
+                    let au = a as usize;
+                    st.mapped_views
+                        .iter()
+                        .find(|&(&base, &len)| au >= base && au < base.saturating_add(len))
+                        .map(|(&base, _)| base)
+                };
+                if let (Some(b1), Some(b2)) = (find_view(addr1), find_view(addr2)) {
+                    return b1 == b2;
+                }
+                false
+            });
+            if same {
+                STATUS_SUCCESS
+            } else {
+                0xC000_00D4u32 as i32 // STATUS_NOT_SAME_DEVICE
+            }
+        }
         _ => {
             static UNHANDLED_COUNT: AtomicU32 = AtomicU32::new(0);
             if UNHANDLED_COUNT.fetch_add(1, Ordering::Relaxed) < 64
@@ -11833,7 +12028,42 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
     match msg_type {
         1 => {
             // Windows 10/11 ALPC LRPC_BIND_MESSAGE (lmtBind = 1, 72-byte body):
-            // Reply with LPC_REPLY (2) + lmtBind (1) + BindStatus=0 + ContextId=1.
+            //   +0x00 MessageType(8)=1, +0x08 Flags(4), +0x0C InterfaceId.SyntaxGUID(16),
+            //   +0x1C InterfaceId.SyntaxVersion(4), +0x20 TransferSyntax(20),
+            //   +0x34..+0x3C ContextId(4).
+            let mut iface_uuid = [0u8; 16];
+            if payload.len() >= 0x1C {
+                iface_uuid.copy_from_slice(&payload[0x0C..0x1C]);
+            }
+            let ctx_id = with_nt(|st| {
+                // Use 0-based ContextId matching Windows rpcrt4 LRPC_BIND_MESSAGE BindingId
+                let id = st.scm_alpc_next_ctx;
+                st.scm_alpc_next_ctx = id.saturating_add(1);
+                st.scm_alpc_bindings.insert(id, iface_uuid);
+                id
+            });
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let d1 = u32::from_le_bytes([
+                    iface_uuid[0],
+                    iface_uuid[1],
+                    iface_uuid[2],
+                    iface_uuid[3],
+                ]);
+                let d2 = u16::from_le_bytes([iface_uuid[4], iface_uuid[5]]);
+                let d3 = u16::from_le_bytes([iface_uuid[6], iface_uuid[7]]);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-scm] ALPC lmtBind ctx_id={ctx_id} uuid={d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    iface_uuid[8],
+                    iface_uuid[9],
+                    iface_uuid[10],
+                    iface_uuid[11],
+                    iface_uuid[12],
+                    iface_uuid[13],
+                    iface_uuid[14],
+                    iface_uuid[15],
+                );
+            }
             let ack_len = payload_len.max(72).min(max_recv.saturating_sub(40));
             unsafe {
                 if send_msg != recv_msg && payload_len > 0 {
@@ -11848,7 +12078,7 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
                     ptr::write_unaligned(recv_msg.add(48) as *mut u32, 0u32); // BindStatus = RPC_S_OK
                 }
                 if ack_len >= 0x40 {
-                    ptr::write_unaligned(recv_msg.add(40 + 0x3C) as *mut u32, 1u32); // ContextId
+                    ptr::write_unaligned(recv_msg.add(40 + 0x3C) as *mut u32, ctx_id); // ContextId
                 }
                 ptr::write_unaligned(recv_msg as *mut u16, ack_len as u16);
                 ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + ack_len) as u16);
@@ -11871,6 +12101,11 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
             } else {
                 0
             };
+            let binding_id = if payload.len() >= 20 {
+                u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]])
+            } else {
+                1
+            };
             let proc_num = if payload.len() >= 24 {
                 u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]])
             } else {
@@ -11882,14 +12117,45 @@ fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: 
             } else {
                 &[]
             };
+            const SCMR_UUID: [u8; 16] = [
+                0x81, 0xbb, 0x7a, 0x36, 0x44, 0x98, 0xf1, 0x35, 0xad, 0x32, 0x98, 0xf0, 0x38, 0x00,
+                0x10, 0x03,
+            ];
+            let bound_uuid = with_nt(|st| {
+                st.scm_alpc_bindings
+                    .get(&binding_id)
+                    .copied()
+                    .unwrap_or(SCMR_UUID)
+            });
+            let is_scmr = bound_uuid == SCMR_UUID || bound_uuid == [0u8; 16];
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-scm] MS-SCMR opnum={proc_num} call_id={call_id} stub_len={}",
-                    stub.len()
-                );
+                if is_scmr {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-scm] MS-SCMR opnum={proc_num} bind={binding_id} call_id={call_id} stub_len={}",
+                        stub.len()
+                    );
+                } else {
+                    let hex_preview: String = stub
+                        .iter()
+                        .take(48)
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-scm] AUX-RPC opnum={proc_num} bind={binding_id} call_id={call_id} stub_len={} hex=[{hex_preview}]",
+                        stub.len()
+                    );
+                }
             }
-            let ndr_reply = dispatch_scmr_opnum(proc_num, stub);
+            let ndr_reply = if is_scmr {
+                dispatch_scmr_opnum(proc_num, stub)
+            } else {
+                // Non-SCMR SCM auxiliary interface (e.g., Service Control Dispatcher / Notify)
+                // Return RPC_S_OK / ERROR_SUCCESS (0) cleanly while we observe exact NDR reply layout.
+                0u32.to_le_bytes().to_vec()
+            };
             // Windows 10/11 ALPC LRPC_RESPONSE_MESSAGE:
             //   +0x00 msg_type(8)=3 (lmtResponse), +0x08 Flags(4)=0, +0x0C CallId(4),
             //   +0x10 Reserved/DataEntries(8)=0, +0x18 ndr_reply
