@@ -1022,13 +1022,19 @@ pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
             }
             STATUS_SUCCESS
         }
+        "D3DKMTWaitForVerticalBlankEvent" => {
+            let hwnd = get_tracked_present_hwnd();
+            if !crate::user32::wait_hwnd_vblank(hwnd) {
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            STATUS_SUCCESS
+        }
         "D3DKMTCloseAdapter"
         | "D3DKMTDestroyDevice"
         | "D3DKMTDestroyContext"
         | "D3DKMTDestroyAllocation"
         | "D3DKMTDestroyAllocation2"
         | "D3DKMTDestroySynchronizationObject"
-        | "D3DKMTWaitForVerticalBlankEvent"
         | "D3DKMTCheckOcclusion"
         | "D3DKMTCheckMonitorPowerState"
         | "D3DKMTSetDisplayMode"

@@ -411,6 +411,43 @@ unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut 
     );
 }
 
+/// Detect x86/x64 Ring-0 privileged instructions that raise `#GP(0)` (`SIGSEGV` with
+/// `cr2 == 0, err == 0` on Linux), which Windows NT delivers to user-mode SEH as
+/// `STATUS_PRIVILEGED_INSTRUCTION (0xC0000096)` rather than `STATUS_ACCESS_VIOLATION`.
+unsafe fn is_privileged_x86_instruction(rip: u64, is_64: bool) -> bool {
+    if rip < 0x1_0000 {
+        return false;
+    }
+    let mut off = 0usize;
+    while off < 4 {
+        let b = unsafe { *((rip + off as u64) as *const u8) };
+        let is_legacy = matches!(
+            b,
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3
+        );
+        let is_rex = is_64 && (0x40..=0x4F).contains(&b);
+        if is_legacy || is_rex {
+            off += 1;
+        } else {
+            break;
+        }
+    }
+    let b0 = unsafe { *((rip + off as u64) as *const u8) };
+    if matches!(
+        b0,
+        0x6C..=0x6F | 0xE4..=0xE7 | 0xEC..=0xEF | 0xF4 | 0xFA | 0xFB
+    ) {
+        return true;
+    }
+    if b0 == 0x0F {
+        let b1 = unsafe { *((rip + off as u64 + 1) as *const u8) };
+        if matches!(b1, 0x06 | 0x08 | 0x09 | 0x20..=0x23 | 0x30 | 0x32) {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c_void) {
     let prev_sud = sud_swap(SUD_ALLOW);
     let uc = unsafe { &mut *(uctx as *mut UContext) };
@@ -453,14 +490,19 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
         if rep < 64 {
             let (exc_code, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
-                    let kind = if (err & 0x10) != 0 {
-                        8u32
-                    } else if (err & 0x2) != 0 {
-                        1u32
+                    if cr2 == 0 && err == 0 && unsafe { is_privileged_x86_instruction(rip, false) }
+                    {
+                        (0xC000_0096u32, rip as u32, 0u32, 0u32, 0u32)
                     } else {
-                        0u32
-                    };
-                    (0xC000_0005u32, rip as u32, 2u32, kind, cr2 as u32)
+                        let kind = if (err & 0x10) != 0 {
+                            8u32
+                        } else if (err & 0x2) != 0 {
+                            1u32
+                        } else {
+                            0u32
+                        };
+                        (0xC000_0005u32, rip as u32, 2u32, kind, cr2 as u32)
+                    }
                 }
                 SIGILL => (0xC000_001Du32, rip as u32, 0u32, 0u32, 0u32),
                 SIGFPE => (0xC000_0094u32, rip as u32, 0u32, 0u32, 0u32),
@@ -632,14 +674,21 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                             (0xC000_0409u32, 1u32, rip, 1u32, g[REG_RCX] as u64, 0u64)
                         }
                         _ => {
-                            let kind = if (err & 0x10) != 0 {
-                                8u64
-                            } else if (err & 0x2) != 0 {
-                                1u64
+                            if cr2 == 0
+                                && err == 0
+                                && unsafe { is_privileged_x86_instruction(rip, true) }
+                            {
+                                (0xC000_0096u32, 0u32, rip, 0u32, 0u64, 0u64)
                             } else {
-                                0u64
-                            };
-                            (0xC000_0005u32, 0u32, rip, 2u32, kind, cr2)
+                                let kind = if (err & 0x10) != 0 {
+                                    8u64
+                                } else if (err & 0x2) != 0 {
+                                    1u64
+                                } else {
+                                    0u64
+                                };
+                                (0xC000_0005u32, 0u32, rip, 2u32, kind, cr2)
+                            }
                         }
                     }
                 }

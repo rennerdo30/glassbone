@@ -13,7 +13,9 @@ use crate::dxbc::{
     compile_shex_tokens_to_glsl,
 };
 use crate::runtime::SudGuard;
-use crate::user32::{get_hwnd_size, get_primary_hwnd, present_hwnd_dmabuf, present_hwnd_pixels};
+use crate::user32::{
+    get_hwnd_size, get_primary_hwnd, is_hwnd_dmabuf_busy, present_hwnd_dmabuf, present_hwnd_pixels,
+};
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
@@ -296,6 +298,8 @@ const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
 const GL_READ_WRITE: u32 = 0x88BA;
 const GL_ALL_BARRIER_BITS: u32 = 0xFFFF_FFFF;
+const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const GL_SYNC_FLUSH_COMMANDS_BIT: u32 = 0x0000_0001;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -367,6 +371,9 @@ type FnGlClearBufferiv = unsafe extern "C" fn(u32, i32, *const i32);
 type FnGlClearBufferuiv = unsafe extern "C" fn(u32, i32, *const u32);
 type FnGlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
 type FnGlFlush = unsafe extern "C" fn();
+type FnGlFenceSync = unsafe extern "C" fn(u32, u32) -> *mut c_void;
+type FnGlClientWaitSync = unsafe extern "C" fn(*mut c_void, u32, u64) -> u32;
+type FnGlDeleteSync = unsafe extern "C" fn(*mut c_void);
 type FnGlPixelStorei = unsafe extern "C" fn(u32, i32);
 type FnGlGenTextures = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteTextures = unsafe extern "C" fn(i32, *const u32);
@@ -501,6 +508,9 @@ struct Gl11Backend {
     clear_buffer_uiv: FnGlClearBufferuiv,
     read_pixels: FnGlReadPixels,
     flush: FnGlFlush,
+    fence_sync: Option<FnGlFenceSync>,
+    client_wait_sync: Option<FnGlClientWaitSync>,
+    delete_sync: Option<FnGlDeleteSync>,
     pixel_store_i: FnGlPixelStorei,
     gen_textures: FnGlGenTextures,
     delete_textures: FnGlDeleteTextures,
@@ -763,8 +773,10 @@ impl Gl11Backend {
                 EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
                 EGL_NONE,
             ];
+            let mut no_flush = true;
             let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43_no_flush.as_ptr());
             if ctx.is_null() {
+                no_flush = false;
                 ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
             }
             if ctx.is_null() {
@@ -806,7 +818,7 @@ impl Gl11Backend {
             };
             crate::runtime::set_host_gpu_renderer(rstr);
             eprintln!(
-                "[glassbone-d3d11] Mesa EGL/GL 4.3 backend active: {rstr} / {vstr} (gbm={})",
+                "[glassbone-d3d11] Mesa EGL/GL 4.3 backend active: {rstr} / {vstr} (gbm={}, no_flush={no_flush})",
                 gbm_api.is_some()
             );
 
@@ -885,6 +897,30 @@ impl Gl11Backend {
                 clear_buffer_uiv: core::mem::transmute(gl_sym("glClearBufferuiv")),
                 read_pixels: core::mem::transmute(gl_sym("glReadPixels")),
                 flush: core::mem::transmute(gl_sym("glFlush")),
+                fence_sync: {
+                    let p = gl_sym("glFenceSync");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
+                client_wait_sync: {
+                    let p = gl_sym("glClientWaitSync");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
+                delete_sync: {
+                    let p = gl_sym("glDeleteSync");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
                 pixel_store_i: core::mem::transmute(gl_sym("glPixelStorei")),
                 gen_textures: core::mem::transmute(gl_sym("glGenTextures")),
                 delete_textures: core::mem::transmute(gl_sym("glDeleteTextures")),
@@ -1290,10 +1326,16 @@ impl Gl11Backend {
             fd,
             stride,
             modifier,
+            fence: ptr::null_mut(),
         })
     }
 
     fn destroy_gbm_present_slot(&self, slot: GbmPresentSlot) {
+        if !slot.fence.is_null()
+            && let Some(del_sync) = self.delete_sync
+        {
+            unsafe { del_sync(slot.fence) };
+        }
         if slot.gl_tex != 0 {
             unsafe { (self.delete_textures)(1, &slot.gl_tex) };
         }
@@ -2077,6 +2119,7 @@ struct GbmPresentSlot {
     fd: i32,
     stride: u32,
     modifier: u64,
+    fence: *mut c_void,
 }
 unsafe impl Send for GbmPresentSlot {}
 
@@ -2133,12 +2176,14 @@ struct D3d11Device {
 
     // Readback, zero-copy DMA-BUF export cache & diagnostics
     exported_dmabufs: HashMap<(u32, i32, u32, u32), Option<ExportedDmabuf>>,
-    gbm_present_slots: [Option<GbmPresentSlot>; 2],
+    gbm_present_slots: [Option<GbmPresentSlot>; 3],
     gbm_present_size: (u32, u32),
     gbm_present_failed: bool,
     present_staging_tex: u32,
     present_staging_size: (u32, u32),
     dmabuf_logged: bool,
+    last_present_at: Option<Instant>,
+    frame_dts_us: Vec<u32>,
     readback_buf: Vec<u32>,
     flip_buf: Vec<u32>,
     draw_calls: u64,
@@ -2216,12 +2261,14 @@ impl D3d11Device {
             stencil_ref: 0,
             rast_id: 0,
             exported_dmabufs: HashMap::new(),
-            gbm_present_slots: [None, None],
+            gbm_present_slots: [None, None, None],
             gbm_present_size: (0, 0),
             gbm_present_failed: false,
             present_staging_tex: 0,
             present_staging_size: (0, 0),
             dmabuf_logged: false,
+            last_present_at: None,
+            frame_dts_us: Vec::with_capacity(128),
             readback_buf: Vec::new(),
             flip_buf: Vec::new(),
             draw_calls: 0,
@@ -6972,8 +7019,9 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                     }
                 }
 
-                // 2. Zero-copy double-buffered GBM DMA-BUF swapchain (GPU-only FBO blit into
-                //    DRM-backed GBM BO, avoiding both CPU glReadPixels and virgl 4KB texture stubs).
+                // 2. Zero-copy triple-buffered GBM DMA-BUF swapchain (GPU-only FBO blit into
+                //    DRM-backed GBM BO, with per-slot GLsync backpressure & wl_buffer.release
+                //    selection to keep GPU queue depth bounded and prevent frame-pacing stutter).
                 if export_tex == 0 && gl_ref.gbm.is_some() {
                     if dev.gbm_present_size != (w, h) {
                         for slot in &mut dev.gbm_present_slots {
@@ -6991,23 +7039,47 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                         } else {
                             None
                         };
-                        match (s0, s1) {
-                            (Some(a), Some(b)) => {
-                                dev.gbm_present_slots = [Some(a), Some(b)];
+                        let s2 = if s1.is_some() {
+                            gl_ref.create_gbm_present_slot(w, h)
+                        } else {
+                            None
+                        };
+                        match (s0, s1, s2) {
+                            (Some(a), Some(b), Some(c)) => {
+                                dev.gbm_present_slots = [Some(a), Some(b), Some(c)];
                             }
-                            (a, b) => {
-                                if let Some(a) = a {
-                                    gl_ref.destroy_gbm_present_slot(a);
-                                }
-                                if let Some(b) = b {
-                                    gl_ref.destroy_gbm_present_slot(b);
+                            (a, b, c) => {
+                                for s in [a, b, c].into_iter().flatten() {
+                                    gl_ref.destroy_gbm_present_slot(s);
                                 }
                                 dev.gbm_present_failed = true;
                             }
                         }
                     }
-                    let slot_idx = (dev.present_frames as usize) & 1;
-                    if let Some(slot) = dev.gbm_present_slots[slot_idx].as_ref() {
+                    let start_idx = (dev.present_frames as usize) % 3;
+                    let slot_idx = (0..3)
+                        .map(|off| (start_idx + off) % 3)
+                        .find(|&idx| {
+                            dev.gbm_present_slots[idx].as_ref().is_some_and(|s| {
+                                let k = dev_id.wrapping_shl(32) ^ (s.gl_tex as u64) ^ 0x4742_4D00;
+                                !is_hwnd_dmabuf_busy(hwnd, k)
+                            })
+                        })
+                        .unwrap_or(start_idx);
+                    if let Some(slot) = dev.gbm_present_slots[slot_idx].as_mut() {
+                        // Wait for any previous GPU work on this recycled slot (2-3 frames ago)
+                        // so virgl never builds up unbounded command-ring backlog.
+                        if !slot.fence.is_null() {
+                            if let Some(wait_sync) = gl_ref.client_wait_sync {
+                                unsafe {
+                                    wait_sync(slot.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 50_000_000);
+                                }
+                            }
+                            if let Some(del_sync) = gl_ref.delete_sync {
+                                unsafe { del_sync(slot.fence) };
+                            }
+                            slot.fence = ptr::null_mut();
+                        }
                         unsafe {
                             (gl_ref.disable)(GL_SCISSOR_TEST);
                             (gl_ref.disable)(GL_FRAMEBUFFER_SRGB);
@@ -7042,6 +7114,9 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                             );
                             (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, 0);
                             (gl_ref.bind_fbo)(GL_DRAW_FRAMEBUFFER, 0);
+                            if let Some(fence_sync) = gl_ref.fence_sync {
+                                slot.fence = fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                            }
                             (gl_ref.flush)();
                         }
                         let tex_key = dev_id.wrapping_shl(32) ^ (slot.gl_tex as u64) ^ 0x4742_4D00;
@@ -7059,7 +7134,7 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                             if !dev.dmabuf_logged {
                                 dev.dmabuf_logged = true;
                                 eprintln!(
-                                    "[glassbone-d3d11] zero-copy DMA-BUF presentation active ({}x{}, fourcc=0x{:08x}, mod=0x{:x}, stride={}, gbm=true)",
+                                    "[glassbone-d3d11] zero-copy DMA-BUF presentation active ({}x{}, fourcc=0x{:08x}, mod=0x{:x}, stride={}, gbm=true, slots=3)",
                                     w, h, DRM_FORMAT_XBGR8888, slot.modifier, slot.stride
                                 );
                             }
@@ -7207,10 +7282,30 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                 }
             }
 
+            let now = Instant::now();
+            if let Some(prev) = dev.last_present_at {
+                let dt_us = now.duration_since(prev).as_micros().min(u32::MAX as u128) as u32;
+                dev.frame_dts_us.push(dt_us);
+            }
+            dev.last_present_at = Some(now);
             dev.present_frames += 1;
             if dev.present_frames <= 3 || dev.present_frames.is_multiple_of(120) {
+                let pacing = if !dev.frame_dts_us.is_empty() {
+                    let mut s = dev.frame_dts_us.clone();
+                    s.sort_unstable();
+                    let avg = (s.iter().map(|&v| v as u64).sum::<u64>() as f64)
+                        / (s.len() as f64)
+                        / 1000.0;
+                    let p50 = (s[s.len() / 2] as f64) / 1000.0;
+                    let p95 = (s[(s.len() * 95) / 100] as f64) / 1000.0;
+                    let max = (*s.last().unwrap_or(&0) as f64) / 1000.0;
+                    dev.frame_dts_us.clear();
+                    format!(", dt_ms(avg={avg:.1}/p50={p50:.1}/p95={p95:.1}/max={max:.1})")
+                } else {
+                    String::new()
+                };
                 eprintln!(
-                    "[glassbone-d3d11] Present frame #{} ({}x{}, draws={}, clears={}, hwnd=0x{:x}, dmabuf={})",
+                    "[glassbone-d3d11] Present frame #{} ({}x{}, draws={}, clears={}, hwnd=0x{:x}, dmabuf={}{pacing})",
                     dev.present_frames,
                     w,
                     h,

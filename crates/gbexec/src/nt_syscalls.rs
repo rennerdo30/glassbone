@@ -1164,6 +1164,9 @@ enum NtObject {
         done: Arc<(Mutex<Option<u32>>, Condvar)>,
         gate: Arc<(Mutex<bool>, Condvar)>,
     },
+    DebugObject {
+        flags: u32,
+    },
 }
 
 impl NtObject {
@@ -1283,6 +1286,7 @@ impl NtObject {
                 done: Arc::clone(done),
                 gate: Arc::clone(gate),
             },
+            Self::DebugObject { flags } => Self::DebugObject { flags: *flags },
         }
     }
 }
@@ -8897,6 +8901,43 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
 
+        // ---- Debug Objects ----
+        "NtCreateDebugObject" => {
+            let out_h = args[0] as *mut u64;
+            let flags = args[3] as u32;
+            if out_h.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let h = alloc_handle(NtObject::DebugObject { flags });
+            unsafe { *out_h = h };
+            STATUS_SUCCESS
+        }
+        "NtSetInformationDebugObject" => {
+            let dbg_h = args[0];
+            let info_class = args[1] as u32;
+            let info_ptr = args[2] as *const u32;
+            let info_len = args[3] as usize;
+            let ret_len = args[4] as *mut u32;
+            let valid = with_nt(|st| {
+                if let Some(NtObject::DebugObject { flags }) = st.handles.get_mut(&dbg_h) {
+                    if info_class == 1 && !info_ptr.is_null() && info_len >= 4 {
+                        *flags = unsafe { *info_ptr };
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if !valid {
+                return STATUS_INVALID_HANDLE;
+            }
+            if !ret_len.is_null() {
+                unsafe { *ret_len = info_len.min(4) as u32 };
+            }
+            STATUS_SUCCESS
+        }
+        "NtRemoveProcessDebug" => 0xC000_0353u32 as i32, // STATUS_PORT_NOT_SET
+
         // ---- Sync Objects ----
         "NtCreateEvent" => {
             let out_h = args[0] as *mut u64;
@@ -13166,5 +13207,42 @@ mod nt_core_tests {
         let mut off = 36usize;
         let got_path = ndr_read_conformant_wstr(&q_ok_reply, &mut off).unwrap();
         assert_eq!(got_path, "Z:\\tmp\\gb_unit_svc_v2.exe");
+    }
+
+    #[test]
+    fn create_and_close_debug_object_roundtrip() {
+        let mut h = 0u64;
+        let mut args = [0u64; 11];
+        args[0] = (&mut h as *mut u64) as u64;
+        args[1] = 0x1F_000F;
+        args[3] = 1;
+        let st = dispatch_nt_syscall("NtCreateDebugObject", 0, &args);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_ne!(h, 0);
+
+        let flags = 0u32;
+        let mut ret_len = 0u32;
+        let mut set_args = [0u64; 11];
+        set_args[0] = h;
+        set_args[1] = 1;
+        set_args[2] = (&flags as *const u32) as u64;
+        set_args[3] = 4;
+        set_args[4] = (&mut ret_len as *mut u32) as u64;
+        let st_set = dispatch_nt_syscall("NtSetInformationDebugObject", 0, &set_args);
+        assert_eq!(st_set, STATUS_SUCCESS);
+        assert_eq!(ret_len, 4);
+
+        let mut close_args = [0u64; 11];
+        close_args[0] = h;
+        assert_eq!(
+            dispatch_nt_syscall("NtClose", 0, &close_args),
+            STATUS_SUCCESS
+        );
+        // Closing again or setting info on a closed DebugObject handle fails cleanly
+        set_args[4] = 0;
+        assert_eq!(
+            dispatch_nt_syscall("NtSetInformationDebugObject", 0, &set_args),
+            STATUS_INVALID_HANDLE
+        );
     }
 }

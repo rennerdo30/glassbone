@@ -152,6 +152,7 @@ struct CachedDmabufBuffer {
     fourcc: u32,
     modifier: u64,
     buffer_id: u32,
+    in_use: bool,
 }
 
 struct WaylandPopup {
@@ -199,6 +200,9 @@ pub struct WaylandWindow {
     viewport_id: u32,
     viewport_dest: Option<(i32, i32)>,
     dmabuf_buffers: Vec<CachedDmabufBuffer>,
+    frame_cb_id: u32,
+    frame_pending: bool,
+    last_frame_ms: u32,
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
@@ -297,6 +301,9 @@ impl WaylandWindow {
             viewport_id: 0,
             viewport_dest: None,
             dmabuf_buffers: Vec::new(),
+            frame_cb_id: 0,
+            frame_pending: false,
+            last_frame_ms: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -470,6 +477,9 @@ impl WaylandWindow {
             viewport_id: 0,
             viewport_dest: None,
             dmabuf_buffers: Vec::new(),
+            frame_cb_id: 0,
+            frame_pending: false,
+            last_frame_ms: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -1096,8 +1106,9 @@ impl WaylandWindow {
                 && b.fourcc == effective_fourcc
                 && b.modifier == modifier
         }) {
-            let entry = self.dmabuf_buffers.remove(idx);
+            let mut entry = self.dmabuf_buffers.remove(idx);
             let id = entry.buffer_id;
+            entry.in_use = true;
             self.dmabuf_buffers.push(entry);
             id
         } else {
@@ -1146,6 +1157,7 @@ impl WaylandWindow {
                 fourcc: effective_fourcc,
                 modifier,
                 buffer_id: new_buf_id,
+                in_use: true,
             });
             new_buf_id
         };
@@ -1162,10 +1174,52 @@ impl WaylandWindow {
         self.send_msg(self.surface_id, 1, &[buf_id, 0, 0], None);
         // wl_surface.damage_buffer(0, 0, src_w, src_h) -> opcode 9
         self.send_msg(self.surface_id, 9, &[0, 0, src_w, src_h], None);
+        // wl_surface.frame(callback) -> opcode 3 (only if no frame callback is already pending)
+        if !self.frame_pending {
+            let cb_id = self.alloc_id();
+            self.frame_cb_id = cb_id;
+            self.frame_pending = true;
+            self.send_msg(self.surface_id, 3, &[cb_id], None);
+        }
         // wl_surface.commit() -> opcode 6
         self.send_msg(self.surface_id, 6, &[], None);
         self.poll_and_dispatch(0);
         true
+    }
+
+    /// Returns true if the compositor has not yet sent `wl_buffer.release` for `tex_key`.
+    pub fn is_dmabuf_busy(&mut self, tex_key: u64) -> bool {
+        if !self.headless && self.sock_fd >= 0 {
+            self.poll_and_dispatch(0);
+        }
+        self.dmabuf_buffers
+            .iter()
+            .any(|b| b.tex_key == tex_key && b.in_use)
+    }
+
+    /// Returns `Some(sock_fd)` if a `wl_surface.frame` VSync callback is currently pending.
+    pub fn pending_frame_fd(&mut self) -> Option<i32> {
+        if self.headless || self.sock_fd < 0 {
+            return None;
+        }
+        self.poll_and_dispatch(0);
+        self.frame_pending.then_some(self.sock_fd)
+    }
+
+    /// Wait up to `max_wait_ms` for readable events on a Wayland socket fd without holding
+    /// any caller locks.
+    pub fn wait_fd_readable(fd: i32, timeout_ms: i32) {
+        if fd < 0 || timeout_ms <= 0 {
+            return;
+        }
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            poll(&mut pfd, 1, timeout_ms);
+        }
     }
 
     pub fn present(&mut self) {
@@ -1273,6 +1327,27 @@ impl WaylandWindow {
         // wl_callback.done (opcode 0) for initial registry sync
         if obj_id == self.sync_cb_id && self.sync_cb_id != 0 && opcode == 0 {
             self.sync_done = true;
+            return;
+        }
+
+        // wl_callback.done (opcode 0) for wl_surface.frame VSync callback
+        if obj_id == self.frame_cb_id && self.frame_cb_id != 0 && opcode == 0 {
+            self.frame_pending = false;
+            self.frame_cb_id = 0;
+            if payload.len() >= 4 {
+                self.last_frame_ms = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            }
+            return;
+        }
+
+        // wl_buffer.release (opcode 0) for cached DMA-BUF buffers
+        if opcode == 0
+            && let Some(buf) = self
+                .dmabuf_buffers
+                .iter_mut()
+                .find(|b| b.buffer_id == obj_id)
+        {
+            buf.in_use = false;
             return;
         }
 
@@ -2245,5 +2320,30 @@ mod wayland_tests {
         // v1 wp_viewporter -> binds cleanly
         win.handle_event(2, 0, &encode_global(7, "wp_viewporter", 1));
         assert_ne!(win.viewporter_id, 0);
+    }
+
+    #[test]
+    fn frame_callback_and_buffer_release_pacing() {
+        let mut win = WaylandWindow::create_headless(1920, 1080);
+        win.frame_cb_id = 42;
+        win.frame_pending = true;
+        win.dmabuf_buffers.push(CachedDmabufBuffer {
+            tex_key: 0xAA,
+            src_w: 1920,
+            src_h: 1080,
+            fourcc: DRM_FORMAT_XBGR8888,
+            modifier: 0,
+            buffer_id: 77,
+            in_use: true,
+        });
+        assert!(win.is_dmabuf_busy(0xAA));
+        // wl_buffer.release (opcode 0 on buffer_id 77) clears in_use
+        win.handle_event(77, 0, &[]);
+        assert!(!win.is_dmabuf_busy(0xAA));
+        // wl_callback.done (opcode 0 on frame_cb_id 42) clears frame_pending and records ms
+        win.handle_event(42, 0, &12345u32.to_ne_bytes());
+        assert!(!win.frame_pending);
+        assert_eq!(win.frame_cb_id, 0);
+        assert_eq!(win.last_frame_ms, 12345);
     }
 }

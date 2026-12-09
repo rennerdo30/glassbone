@@ -803,6 +803,9 @@ pub fn present_hwnd_dmabuf(
     fourcc: u32,
     modifier: u64,
 ) -> bool {
+    // Wait for the previous wl_surface.frame VSync callback WITHOUT holding the USER32
+    // lock so input/message-pump threads never stall during VBlank waits.
+    let _ = wait_hwnd_vblank(hwnd);
     with_user32(|st| {
         let (root_id, ox, oy) = resolve_root_window(st, hwnd);
         if ox != 0 || oy != 0 {
@@ -829,6 +832,47 @@ pub fn present_hwnd_dmabuf(
             false
         }
     })
+}
+
+pub fn is_hwnd_dmabuf_busy(hwnd: usize, tex_key: u64) -> bool {
+    with_user32(|st| {
+        let (root_id, _, _) = resolve_root_window(st, hwnd);
+        st.windows
+            .get_mut(&root_id)
+            .is_some_and(|w| w.wayland.is_dmabuf_busy(tex_key))
+    })
+}
+
+pub fn wait_hwnd_vblank(hwnd: usize) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(45);
+    loop {
+        let state = with_user32(|st| {
+            let target = if hwnd != 0 {
+                resolve_root_window(st, hwnd).0
+            } else {
+                st.active_hwnd
+            };
+            if let Some(win) = st.windows.get_mut(&target)
+                && win.wayland.is_wayland()
+            {
+                Some(win.wayland.pending_frame_fd())
+            } else {
+                None
+            }
+        });
+        match state {
+            None => return false,
+            Some(None) => return true,
+            Some(Some(fd)) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return true;
+                }
+                let rem_ms = (deadline - now).as_millis().clamp(1, 45) as i32;
+                WaylandWindow::wait_fd_readable(fd, rem_ms);
+            }
+        }
+    }
 }
 
 pub fn get_hwnd_size(hwnd: usize) -> Option<(u32, u32)> {
