@@ -5751,8 +5751,18 @@ unsafe extern "win64" fn u32_display_config_get_device_info(req: *mut u8) -> i32
             0
         }
         // Windows 11 internal DISPLAYCONFIG_GET_MONITOR_INTERNAL_INFO (-21 = 0xFFFFFFEB, size 2056)
+        // Populates both the adapter hardware IDs/description (+0x340..+0x45C, consumed by dxgi.dll
+        // for DXGI_ADAPTER_DESC1) and monitor target/mode info (+0x67C..+0x7BC).
         0xFFFF_FFEB if req_size >= 2056 => {
             unsafe {
+                dc_write_u32(req, 0x340, 1); // BusType = PCI
+                dc_write_u32(req, 0x344, gpu.vendor_id);
+                dc_write_u32(req, 0x348, gpu.device_id);
+                dc_write_u32(req, 0x34C, gpu.subsys_vendor_id);
+                dc_write_u32(req, 0x350, gpu.subsys_device_id);
+                dc_write_u32(req, 0x354, gpu.revision_id);
+                dc_write_u32(req, 0x358, 1); // PhysicalAdapterCount
+                dc_write_utf16(req, 0x35C, 128, &gpu.description);
                 dc_write_utf16(req, 0x67C, 32, "\\\\.\\DISPLAY1");
                 dc_write_u32(req, 0x77C, 0); // VidPnTargetId
                 dc_write_u32(req, 0x7B0, w);
