@@ -321,6 +321,55 @@ struct WindowEntry {
     popup_parent_hwnd: usize,
     shm_fb: Option<ShmFb>,
     last_fb_seq: u32,
+    composite_dirty: bool,
+}
+
+fn ht_to_wl_resize_edge(hit: isize) -> u32 {
+    match hit {
+        10 => 4,  // HTLEFT -> left
+        11 => 8,  // HTRIGHT -> right
+        12 => 1,  // HTTOP -> top
+        13 => 5,  // HTTOPLEFT -> top_left
+        14 => 9,  // HTTOPRIGHT -> top_right
+        15 => 2,  // HTBOTTOM -> bottom
+        16 => 6,  // HTBOTTOMLEFT -> bottom_left
+        17 => 10, // HTBOTTOMRIGHT -> bottom_right
+        _ => 0,
+    }
+}
+
+fn is_chrome_child_surface_class(class_name: &str) -> bool {
+    let lc = class_name.to_ascii_lowercase();
+    lc == "chrome_renderwidgethosthwnd" || lc == "chrome_widgetwin_1"
+}
+
+fn is_descendant_visible(st: &User32State, hwnd_id: usize, root_id: usize) -> bool {
+    const WS_VISIBLE: isize = 0x1000_0000;
+    let mut cur = hwnd_id;
+    for _ in 0..16 {
+        let Some(w) = st.windows.get(&cur) else {
+            return false;
+        };
+        if w.is_message_only {
+            return false;
+        }
+        let vis = st
+            .wnd_longs
+            .get(&(cur, -16))
+            .map(|&s| (s & WS_VISIBLE) != 0)
+            .unwrap_or(true);
+        if !vis {
+            return false;
+        }
+        if cur == root_id {
+            return true;
+        }
+        if w.parent_id == 0 {
+            return false;
+        }
+        cur = w.parent_id;
+    }
+    false
 }
 
 struct TimerEntry {
@@ -469,7 +518,9 @@ pub fn present_hwnd_now(hwnd: usize) {
             st.frames_presented += 1;
             return;
         }
-        if let Some((_, root_id, _, _, _, _)) = read_remote_hwnd_meta(hwnd)
+        if let Some(fb) = st.remote_fbs.get(&hwnd) {
+            fb.bump_seq();
+        } else if let Some((_, root_id, _, _, _, _)) = read_remote_hwnd_meta(hwnd)
             && let Some(fb) = st.remote_fbs.get(&root_id)
         {
             fb.bump_seq();
@@ -554,20 +605,27 @@ where
             f(dc, pixels, w, h, 0, 0);
             return;
         }
-        if let Some((_, root_id, ox, oy, _, _)) = read_remote_hwnd_meta(hwnd_id) {
-            let root_dims = read_remote_hwnd_meta(root_id).map(|(_, _, _, _, rw, rh)| (rw, rh));
-            let need_reopen = st.remote_fbs.get(&root_id).is_none_or(|fb| {
-                fb.w == 0 || fb.h == 0 || root_dims.is_some_and(|(rw, rh)| fb.w != rw || fb.h != rh)
+        if let Some((_, root_id, ox, oy, hw, hh)) = read_remote_hwnd_meta(hwnd_id) {
+            let own_exists =
+                hw > 32 && hh > 32 && std::path::Path::new(&ShmFb::path_for(hwnd_id)).exists();
+            let (fb_id, exp_dims, draw_ox, draw_oy) = if own_exists {
+                (hwnd_id, Some((hw, hh)), 0, 0)
+            } else {
+                let root_dims = read_remote_hwnd_meta(root_id).map(|(_, _, _, _, rw, rh)| (rw, rh));
+                (root_id, root_dims, ox, oy)
+            };
+            let need_reopen = st.remote_fbs.get(&fb_id).is_none_or(|fb| {
+                fb.w == 0 || fb.h == 0 || exp_dims.is_some_and(|(rw, rh)| fb.w != rw || fb.h != rh)
             });
-            if need_reopen && let Some(fb) = ShmFb::open(root_id) {
-                st.remote_fbs.insert(root_id, fb);
+            if need_reopen && let Some(fb) = ShmFb::open(fb_id) {
+                st.remote_fbs.insert(fb_id, fb);
             }
-            if let Some(fb) = st.remote_fbs.get_mut(&root_id) {
+            if let Some(fb) = st.remote_fbs.get_mut(&fb_id) {
                 let w = fb.w;
                 let h = fb.h;
                 let mut dc = GdiDcState::default();
                 let pixels = fb.pixels_mut();
-                f(&mut dc, pixels, w, h, ox, oy);
+                f(&mut dc, pixels, w, h, draw_ox, draw_oy);
             }
         }
     });
@@ -877,7 +935,10 @@ unsafe extern "win64" fn u32_create_window_ex_w(
         };
         let is_wl = wayland.is_wayland();
         let eff_parent = if is_ws_child { parent_id } else { 0 };
-        let shm_fb = if eff_parent == 0 && !is_message_only {
+        let shm_fb = if !is_message_only
+            && (eff_parent == 0
+                || (w > 32 && h > 32 && is_chrome_child_surface_class(&lower_cname)))
+        {
             ShmFb::create(id, w, h)
         } else {
             None
@@ -911,6 +972,7 @@ unsafe extern "win64" fn u32_create_window_ex_w(
                 popup_parent_hwnd: 0,
                 shm_fb,
                 last_fb_seq: 0,
+                composite_dirty: false,
             },
         );
         if eff_parent != 0 {
@@ -1097,6 +1159,12 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
             } else {
                 *style |= WS_VISIBLE;
             }
+        }
+        let (root_for_dirty, _, _) = resolve_root_window(st, id);
+        if root_for_dirty != id
+            && let Some(rw) = st.windows.get_mut(&root_for_dirty)
+        {
+            rw.composite_dirty = true;
         }
         if cmd == 0 {
             close_popup_for_hwnd_in_state(st, id);
@@ -1573,9 +1641,14 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 }
             }
             WindowEvent::PointerMotion { x, y } => {
-                st.cursor_x = x;
-                st.cursor_y = y;
-                st.last_msg_pos = (((y as u32) & 0xFFFF) << 16) | ((x as u32) & 0xFFFF);
+                let (sx, sy) = st
+                    .windows
+                    .get(&id)
+                    .map(|w| (w.screen_x + x, w.screen_y + y))
+                    .unwrap_or((x, y));
+                st.cursor_x = sx;
+                st.cursor_y = sy;
+                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
                 let (target, lx, ly) =
                     if st.capture_hwnd != 0 && is_descendant_or_self(st, st.capture_hwnd, id) {
                         let (_, ox, oy) = resolve_root_window(st, st.capture_hwnd);
@@ -1593,8 +1666,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     back.msg.wparam = mk;
                     back.msg.lparam = lp;
                     back.msg.time = now_ms;
-                    back.msg.pt_x = x;
-                    back.msg.pt_y = y;
+                    back.msg.pt_x = sx;
+                    back.msg.pt_y = sy;
                 } else {
                     push_wnd_msg(
                         st,
@@ -1605,8 +1678,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: mk,
                             lparam: lp,
                             time: now_ms,
-                            pt_x: x,
-                            pt_y: y,
+                            pt_x: sx,
+                            pt_y: sy,
                             _pad1: 0,
                         },
                     );
@@ -1619,9 +1692,14 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 pressed,
                 serial,
             } => {
-                st.cursor_x = x;
-                st.cursor_y = y;
-                st.last_msg_pos = (((y as u32) & 0xFFFF) << 16) | ((x as u32) & 0xFFFF);
+                let (sx, sy) = st
+                    .windows
+                    .get(&id)
+                    .map(|w| (w.screen_x + x, w.screen_y + y))
+                    .unwrap_or((x, y));
+                st.cursor_x = sx;
+                st.cursor_y = sy;
+                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
                 if pressed {
                     st.last_wl_serial = serial;
                 }
@@ -1646,8 +1724,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     hit_tests.push(PendingHitTest {
                         root_id: id,
                         target_id: target,
-                        x,
-                        y,
+                        x: sx,
+                        y: sy,
                         lx,
                         ly,
                         serial,
@@ -1668,8 +1746,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                                         wparam: target,
                                         lparam: 0,
                                         time: now_ms,
-                                        pt_x: x,
-                                        pt_y: y,
+                                        pt_x: sx,
+                                        pt_y: sy,
                                         _pad1: 0,
                                     },
                                 );
@@ -1683,8 +1761,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                                     wparam: old,
                                     lparam: 0,
                                     time: now_ms,
-                                    pt_x: x,
-                                    pt_y: y,
+                                    pt_x: sx,
+                                    pt_y: sy,
                                     _pad1: 0,
                                 },
                             );
@@ -1700,20 +1778,26 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                             wparam: current_mk_flags(st),
                             lparam: lp,
                             time: now_ms,
-                            pt_x: x,
-                            pt_y: y,
+                            pt_x: sx,
+                            pt_y: sy,
                             _pad1: 0,
                         },
                     );
                 }
             }
             WindowEvent::PointerWheel { x, y, delta_y } => {
-                st.cursor_x = x;
-                st.cursor_y = y;
+                let (sx, sy) = st
+                    .windows
+                    .get(&id)
+                    .map(|w| (w.screen_x + x, w.screen_y + y))
+                    .unwrap_or((x, y));
+                st.cursor_x = sx;
+                st.cursor_y = sy;
+                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
                 let (target, _, _) = find_deepest_child_at(st, id, x, y);
                 let wheel_delta = (delta_y.signum() * 120) as i16 as u16 as usize;
                 let wp = (wheel_delta << 16) | current_mk_flags(st);
-                let lp = (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize;
+                let lp = (((sy & 0xFFFF) << 16) | (sx & 0xFFFF)) as isize;
                 push_wnd_msg(
                     st,
                     WinMsg {
@@ -1723,8 +1807,8 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                         wparam: wp,
                         lparam: lp,
                         time: now_ms,
-                        pt_x: x,
-                        pt_y: y,
+                        pt_x: sx,
+                        pt_y: sy,
                         _pad1: 0,
                     },
                 );
@@ -1988,15 +2072,17 @@ fn process_pending_hit_tests(hit_tests: Vec<PendingHitTest>) {
                 hit = r;
             }
         }
-        if ht.y < 48 {
+        if ht.ly < 48 {
             static HT_LOG: AtomicU32 = AtomicU32::new(0);
             if HT_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
                 eprintln!(
-                    "[glassbone-hit] root=0x{:x} target=0x{:x} ({},{}) chain_len={} hit={}",
+                    "[glassbone-hit] root=0x{:x} target=0x{:x} screen=({},{}) local=({},{}) chain_len={} hit={}",
                     ht.root_id,
                     ht.target_id,
                     ht.x,
                     ht.y,
+                    ht.lx,
+                    ht.ly,
                     chain.len(),
                     hit
                 );
@@ -2007,6 +2093,17 @@ fn process_pending_hit_tests(hit_tests: Vec<PendingHitTest>) {
                 st.key_state[0x01] &= !0x80;
                 if let Some(root) = st.windows.get(&ht.root_id) {
                     root.wayland.start_interactive_move(ht.serial);
+                }
+            });
+            continue;
+        }
+        let resize_edges = ht_to_wl_resize_edge(hit);
+        if resize_edges != 0 {
+            with_user32(|st| {
+                st.key_state[0x01] &= !0x80;
+                if let Some(root) = st.windows.get(&ht.root_id) {
+                    root.wayland
+                        .start_interactive_resize(ht.serial, resize_edges);
                 }
             });
             continue;
@@ -2069,21 +2166,58 @@ fn process_pending_hit_tests(hit_tests: Vec<PendingHitTest>) {
 }
 
 fn sync_shm_fbs_in_state(st: &mut User32State) {
+    const WS_VISIBLE: isize = 0x1000_0000;
     let ids: Vec<usize> = st.windows.keys().copied().collect();
-    for id in ids {
-        let mut promoted_log: Option<(String, u32, u32, u32, bool)> = None;
-        let mut popup_present: Option<(usize, i32, i32, u32, u32, Vec<u32>)> = None;
-        const WS_VISIBLE: isize = 0x1000_0000;
-        let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
+    let mut dirty_roots: Vec<usize> = Vec::new();
+    let mut log_events: Vec<(usize, String, u32, u32, u32, bool)> = Vec::new();
+
+    for &id in &ids {
+        let updated = if let Some(win) = st.windows.get_mut(&id) {
+            let mut changed = false;
+            if let Some(ref fb) = win.shm_fb {
+                let seq = fb.seq();
+                if seq != win.last_fb_seq {
+                    win.last_fb_seq = seq;
+                    changed = true;
+                    if seq <= 3 {
+                        log_events.push((
+                            id,
+                            win.title.clone(),
+                            fb.w,
+                            fb.h,
+                            seq,
+                            win.wayland.is_wayland(),
+                        ));
+                    }
+                }
+            }
+            if win.composite_dirty {
+                win.composite_dirty = false;
+                changed = true;
+            }
+            changed
+        } else {
+            false
+        };
+        if updated {
+            let (root_id, _, _) = resolve_root_window(st, id);
+            if !dirty_roots.contains(&root_id) {
+                dirty_roots.push(root_id);
+            }
+        }
+    }
+
+    for root_id in dirty_roots {
+        let cur_style = st.wnd_longs.get(&(root_id, -16)).copied().unwrap_or(0);
         let is_visible = (cur_style & WS_VISIBLE) != 0;
         let existing_popup_parent = st
             .windows
-            .get(&id)
+            .get(&root_id)
             .map(|w| w.popup_parent_hwnd)
             .unwrap_or(0);
         let popup_target = if is_visible {
             if existing_popup_parent != 0 {
-                st.windows.get(&id).and_then(|win| {
+                st.windows.get(&root_id).and_then(|win| {
                     st.windows.get(&existing_popup_parent).map(|p| {
                         let dx = (win.screen_x - p.screen_x).clamp(-64, p.wayland.width as i32);
                         let dy = (win.screen_y - p.screen_y).clamp(-64, p.wayland.height as i32);
@@ -2091,88 +2225,109 @@ fn sync_shm_fbs_in_state(st: &mut User32State) {
                     })
                 })
             } else {
-                find_popup_parent_in_state(st, id)
+                find_popup_parent_in_state(st, root_id)
             }
         } else {
             None
         };
-        if let Some(win) = st.windows.get_mut(&id)
-            && let Some(ref fb) = win.shm_fb
-        {
-            let seq = fb.seq();
-            if seq != win.last_fb_seq {
-                win.last_fb_seq = seq;
-                if let Some((p_id, dx, dy)) = popup_target {
-                    let src = fb.pixels().to_vec();
-                    let sw = fb.w as usize;
-                    let sh = fb.h as usize;
-                    let dw = win.wayland.width as usize;
-                    let dh = win.wayland.height as usize;
-                    let dst = win.wayland.pixels_mut();
-                    let cw = sw.min(dw);
-                    let ch = sh.min(dh);
-                    for y in 0..ch {
-                        let s0 = y * sw;
-                        let d0 = y * dw;
-                        if s0 + cw <= src.len() && d0 + cw <= dst.len() {
-                            dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
-                        }
-                    }
-                    win.popup_parent_hwnd = p_id;
-                    popup_present = Some((p_id, dx, dy, fb.w, fb.h, src));
-                    st.frames_presented += 1;
-                    if seq <= 3 {
-                        promoted_log = Some((win.title.clone(), fb.w, fb.h, seq, true));
-                    }
-                } else {
-                    if !win.wayland.is_wayland()
-                        && !win.is_message_only
-                        && win.parent_id == 0
-                        && is_visible
-                    {
-                        let dec = style_wants_ssd(cur_style);
-                        let wl =
-                            WaylandWindow::create_with_decorations(&win.title, fb.w, fb.h, dec);
-                        if wl.is_wayland() {
-                            win.wayland = wl;
-                            st.active_hwnd = id;
-                            st.focus_hwnd = id;
-                        }
-                    }
-                    let src = fb.pixels();
-                    let sw = fb.w as usize;
-                    let sh = fb.h as usize;
-                    let dw = win.wayland.width as usize;
-                    let dh = win.wayland.height as usize;
-                    let dst = win.wayland.pixels_mut();
-                    let cw = sw.min(dw);
-                    let ch = sh.min(dh);
-                    for y in 0..ch {
-                        let s0 = y * sw;
-                        let d0 = y * dw;
-                        if s0 + cw <= src.len() && d0 + cw <= dst.len() {
-                            dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
-                        }
-                    }
-                    win.wayland.present();
-                    st.frames_presented += 1;
-                    if seq <= 3 {
-                        promoted_log =
-                            Some((win.title.clone(), fb.w, fb.h, seq, win.wayland.is_wayland()));
+
+        // Collect all visible painted layers belonging to root_id in Z-order
+        // (root first, then visible descendants sorted by HWND id ascending so
+        // embedded views like SteamBrowser composite cleanly above SP Desktop).
+        let mut layers: Vec<(usize, i32, i32, u32, u32)> = Vec::new();
+        for &cid in &ids {
+            let Some(cw) = st.windows.get(&cid) else {
+                continue;
+            };
+            if cw.last_fb_seq == 0 {
+                continue;
+            }
+            let Some(ref fb) = cw.shm_fb else {
+                continue;
+            };
+            let (r, ox, oy) = resolve_root_window(st, cid);
+            if r != root_id {
+                continue;
+            }
+            if cid != root_id && !is_descendant_visible(st, cid, root_id) {
+                continue;
+            }
+            layers.push((cid, ox, oy, fb.w, fb.h));
+        }
+        if layers.is_empty() {
+            continue;
+        }
+        layers.sort_by_key(|&(cid, _, _, _, _)| (usize::from(cid != root_id), cid));
+
+        let mut layer_pixels: Vec<(i32, i32, u32, u32, Vec<u32>)> =
+            Vec::with_capacity(layers.len());
+        for (cid, ox, oy, fw, fh) in layers {
+            if let Some(cw) = st.windows.get(&cid)
+                && let Some(ref fb) = cw.shm_fb
+            {
+                layer_pixels.push((ox, oy, fw, fh, fb.pixels().to_vec()));
+            }
+        }
+
+        let mut popup_present: Option<(usize, i32, i32, u32, u32, Vec<u32>)> = None;
+        if let Some(root) = st.windows.get_mut(&root_id) {
+            if popup_target.is_none()
+                && !root.wayland.is_wayland()
+                && !root.is_message_only
+                && root.parent_id == 0
+                && is_visible
+            {
+                let dec = style_wants_ssd(cur_style);
+                let rw = root.wayland.width.max(1);
+                let rh = root.wayland.height.max(1);
+                let wl = WaylandWindow::create_with_decorations(&root.title, rw, rh, dec);
+                if wl.is_wayland() {
+                    root.wayland = wl;
+                    st.active_hwnd = root_id;
+                    st.focus_hwnd = root_id;
+                }
+            }
+            let dw = root.wayland.width as usize;
+            let dh = root.wayland.height as usize;
+            let dst = root.wayland.pixels_mut();
+            for (ox, oy, fw, fh, src) in &layer_pixels {
+                let sw = *fw as usize;
+                let sh = *fh as usize;
+                let dx0 = (*ox).max(0) as usize;
+                let dy0 = (*oy).max(0) as usize;
+                if dx0 >= dw || dy0 >= dh {
+                    continue;
+                }
+                let cw = sw.min(dw - dx0);
+                let ch = sh.min(dh - dy0);
+                for y in 0..ch {
+                    let s0 = y * sw;
+                    let d0 = (dy0 + y) * dw + dx0;
+                    if s0 + cw <= src.len() && d0 + cw <= dst.len() {
+                        dst[d0..d0 + cw].copy_from_slice(&src[s0..s0 + cw]);
                     }
                 }
             }
+            if let Some((p_id, dx, dy)) = popup_target {
+                root.popup_parent_hwnd = p_id;
+                let snap = root.wayland.pixels_mut().to_vec();
+                popup_present = Some((p_id, dx, dy, root.wayland.width, root.wayland.height, snap));
+            } else {
+                root.wayland.present();
+            }
+            st.frames_presented += 1;
         }
         if let Some((p_id, dx, dy, w, h, src)) = popup_present
             && let Some(parent) = st.windows.get_mut(&p_id)
         {
-            parent.wayland.present_popup(id, dx, dy, w, h, &src);
+            parent.wayland.present_popup(root_id, dx, dy, w, h, &src);
         }
-        if let Some((title, w, h, seq, is_wl)) = promoted_log {
-            eprintln!(
-                "[glassbone-gui] ShmFb presented remote frame seq={seq} onto HWND=0x{id:x} ('{title}', {w}x{h}, wayland={is_wl})"
-            );
-        }
+    }
+
+    for (id, title, w, h, seq, is_wl) in log_events {
+        eprintln!(
+            "[glassbone-gui] ShmFb presented remote frame seq={seq} onto HWND=0x{id:x} ('{title}', {w}x{h}, wayland={is_wl})"
+        );
     }
 }
 
@@ -2393,7 +2548,12 @@ extern "win64" fn u32_set_window_pos(
                 let size_changed = cx as u32 != old_w || cy as u32 != old_h;
                 if size_changed {
                     win.wayland.resize(cx as u32, cy as u32);
-                    if win.parent_id == 0 && !win.is_message_only {
+                    if !win.is_message_only
+                        && (win.parent_id == 0
+                            || (win.wayland.width > 32
+                                && win.wayland.height > 32
+                                && is_chrome_child_surface_class(&win.class_name)))
+                    {
                         win.shm_fb = ShmFb::create(id, win.wayland.width, win.wayland.height);
                         win.last_fb_seq = 0;
                     }
@@ -2419,6 +2579,12 @@ extern "win64" fn u32_set_window_pos(
                 close_popup_for_hwnd_in_state(st, id);
                 if meta_changed {
                     republish_subtree_meta(st, id);
+                }
+                let (rid, _, _) = resolve_root_window(st, id);
+                if rid != id
+                    && let Some(rw) = st.windows.get_mut(&rid)
+                {
+                    rw.composite_dirty = true;
                 }
                 return None;
             }
@@ -2481,8 +2647,16 @@ extern "win64" fn u32_set_window_pos(
                     }
                 }
             }
-            if meta_changed {
-                republish_subtree_meta(st, id);
+            if meta_changed || (flags & SWP_SHOWWINDOW) != 0 {
+                if meta_changed {
+                    republish_subtree_meta(st, id);
+                }
+                let (rid, _, _) = resolve_root_window(st, id);
+                if rid != id
+                    && let Some(rw) = st.windows.get_mut(&rid)
+                {
+                    rw.composite_dirty = true;
+                }
             }
             return if (flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0 {
                 Some(res_now)
@@ -2577,6 +2751,7 @@ extern "win64" fn u32_set_parent(hwnd: *mut c_void, new_parent: *mut c_void) -> 
     };
     with_user32(|st| {
         let old = st.windows.get(&id).map(|w| w.parent_id).unwrap_or(0);
+        let (old_root, _, _) = resolve_root_window(st, id);
         if let Some(w) = st.windows.get_mut(&id) {
             w.parent_id = np;
             if (new_parent as isize) == -3 {
@@ -2587,6 +2762,15 @@ extern "win64" fn u32_set_parent(hwnd: *mut c_void, new_parent: *mut c_void) -> 
             st.child_to_parent.insert(id, np);
         } else {
             st.child_to_parent.remove(&id);
+        }
+        let (new_root, _, _) = resolve_root_window(st, id);
+        if let Some(rw) = st.windows.get_mut(&old_root) {
+            rw.composite_dirty = true;
+        }
+        if new_root != old_root
+            && let Some(rw) = st.windows.get_mut(&new_root)
+        {
+            rw.composite_dirty = true;
         }
         republish_subtree_meta(st, id);
         old as *mut c_void
@@ -3407,14 +3591,35 @@ extern "win64" fn u32_post_quit_message(code: i32) {
 
 extern "win64" fn u32_destroy_window(hwnd: *mut c_void) -> i32 {
     let _g = SudGuard::enter();
+    const WM_NCDESTROY: u32 = 0x0082;
     let id = hwnd as usize;
+    // Destroy child windows first (matching real Windows DestroyWindow order)
+    let child_ids: Vec<usize> = with_user32(|st| {
+        st.windows
+            .iter()
+            .filter_map(|(&cid, cw)| (cw.parent_id == id).then_some(cid))
+            .collect()
+    });
+    for cid in child_ids {
+        u32_destroy_window(cid as *mut c_void);
+    }
     let proc = with_user32(|st| st.windows.get(&id).map(|w| w.wnd_proc));
     if let Some(p) = proc {
         call_wnd_proc(p, hwnd, WM_DESTROY, 0, 0);
+        call_wnd_proc(p, hwnd, WM_NCDESTROY, 0, 0);
     }
     with_user32(|st| {
+        let (root_id, _, _) = resolve_root_window(st, id);
         close_popup_for_hwnd_in_state(st, id);
         st.windows.remove(&id);
+        st.child_to_parent.remove(&id);
+        if root_id != id
+            && let Some(rw) = st.windows.get_mut(&root_id)
+        {
+            rw.composite_dirty = true;
+        }
+        let _ = std::fs::remove_file(ShmFb::path_for(id));
+        let _ = std::fs::remove_file(format!("/dev/shm/gb_hwnd_{id:x}"));
     });
     1
 }
@@ -3450,6 +3655,19 @@ extern "win64" fn u32_def_window_proc_w(
             }
         });
         return 0;
+    }
+    if msg == WM_NCLBUTTONDOWN {
+        let edges = ht_to_wl_resize_edge(wp as isize);
+        if edges != 0 {
+            with_user32(|st| {
+                let (root_id, _, _) = resolve_root_window(st, hwnd as usize);
+                let serial = st.last_wl_serial;
+                if let Some(root) = st.windows.get(&root_id) {
+                    root.wayland.start_interactive_resize(serial, edges);
+                }
+            });
+            return 0;
+        }
     }
     if msg == WM_SYSCOMMAND && (wp & 0xFFF0) == 0xF060 {
         // SC_CLOSE
@@ -3617,6 +3835,17 @@ unsafe extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> isize {
                 let serial = st.last_wl_serial;
                 if let Some(root) = st.windows.get(&root_id) {
                     root.wayland.start_interactive_move(serial);
+                }
+            });
+            return 0;
+        }
+        let resize_edges = ht_to_wl_resize_edge(hit);
+        if resize_edges != 0 {
+            with_user32(|st| {
+                st.key_state[0x01] &= !0x80;
+                let serial = st.last_wl_serial;
+                if let Some(root) = st.windows.get(&root_id) {
+                    root.wayland.start_interactive_resize(serial, resize_edges);
                 }
             });
             return 0;

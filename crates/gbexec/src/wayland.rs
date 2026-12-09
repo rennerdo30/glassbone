@@ -548,6 +548,26 @@ impl WaylandWindow {
         }
     }
 
+    pub fn start_interactive_resize(&self, serial: u32, edges: u32) {
+        if self.headless
+            || self.sock_fd < 0
+            || self.xdg_toplevel_id == 0
+            || self.seat_id == 0
+            || edges == 0
+        {
+            return;
+        }
+        let s = if serial != 0 {
+            serial
+        } else {
+            self.last_button_serial
+        };
+        if s != 0 {
+            // xdg_toplevel.resize(seat, serial, edges) -> opcode 6
+            self.send_msg(self.xdg_toplevel_id, 6, &[self.seat_id, s, edges], None);
+        }
+    }
+
     pub fn set_icon_argb(&mut self, w: u32, h: u32, pixels: &[u32]) {
         if self.headless
             || self.sock_fd < 0
