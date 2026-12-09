@@ -29,7 +29,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -42,6 +42,7 @@ pub const STATUS_IMAGE_NOT_AT_BASE: i32 = 0x4000_0003;
 pub const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
 pub const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
 pub const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
+pub const STATUS_PIPE_BROKEN: i32 = 0xC000_014Bu32 as i32;
 pub const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
 pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
@@ -686,6 +687,378 @@ fn nt_due_time_to_instant(val: i64) -> Instant {
     }
 }
 
+#[repr(C)]
+struct PipePollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    #[link_name = "poll"]
+    fn posix_pipe_poll(fds: *mut PipePollFd, nfds: u64, timeout: i32) -> i32;
+}
+
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Native AF_UNIX listener supporting both `SOCK_STREAM` (`FILE_PIPE_BYTE_STREAM_TYPE`)
+/// and `SOCK_SEQPACKET` (`FILE_PIPE_MESSAGE_TYPE`) without mutating `O_NONBLOCK` on shared fds.
+struct UnixPipeListener {
+    file: File,
+    message_type: bool,
+}
+
+impl UnixPipeListener {
+    fn bind(path: &Path, message_type: bool) -> Result<Self, i32> {
+        const SYS_SOCKET: i64 = 41;
+        const SYS_BIND: i64 = 49;
+        const SYS_LISTEN: i64 = 50;
+        const AF_UNIX: i64 = 1;
+        const SOCK_STREAM: i64 = 1;
+        const SOCK_SEQPACKET: i64 = 5;
+        const SOCK_CLOEXEC: i64 = 0x80000;
+
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        if path_bytes.is_empty() || path_bytes.len() >= 108 {
+            return Err(36); // ENAMETOOLONG
+        }
+        let sock_ty = if message_type {
+            SOCK_SEQPACKET
+        } else {
+            SOCK_STREAM
+        };
+        let fd = unsafe { syscall(SYS_SOCKET, AF_UNIX, sock_ty | SOCK_CLOEXEC, 0i64) };
+        if fd < 0 {
+            return Err(last_errno());
+        }
+        let file = unsafe { File::from_raw_fd(fd as i32) };
+        let mut addr = [0u8; 110];
+        addr[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+        addr[2..2 + path_bytes.len()].copy_from_slice(path_bytes);
+        let addr_len = (2 + path_bytes.len() + 1) as i64;
+        let rc = unsafe {
+            syscall(
+                SYS_BIND,
+                file.as_raw_fd() as i64,
+                addr.as_ptr() as i64,
+                addr_len,
+            )
+        };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        let rc = unsafe { syscall(SYS_LISTEN, file.as_raw_fd() as i64, 64i64) };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        Ok(Self { file, message_type })
+    }
+
+    fn as_raw_fd(&self) -> i32 {
+        self.file.as_raw_fd()
+    }
+
+    fn is_message_type(&self) -> bool {
+        self.message_type
+    }
+
+    fn has_pending_client(&self) -> bool {
+        let mut pfd = PipePollFd {
+            fd: self.file.as_raw_fd(),
+            events: 1, // POLLIN
+            revents: 0,
+        };
+        unsafe { posix_pipe_poll(&mut pfd, 1, 0) > 0 && (pfd.revents & 1) != 0 }
+    }
+
+    fn accept_blocking(&self) -> Result<File, i32> {
+        const SYS_ACCEPT4: i64 = 288;
+        const SOCK_CLOEXEC: i64 = 0x80000;
+        loop {
+            let rc = unsafe {
+                syscall(
+                    SYS_ACCEPT4,
+                    self.file.as_raw_fd() as i64,
+                    0i64,
+                    0i64,
+                    SOCK_CLOEXEC,
+                )
+            };
+            if rc < 0 {
+                let err = last_errno();
+                if err == 4 {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(unsafe { File::from_raw_fd(rc as i32) });
+        }
+    }
+
+    fn accept_nonblocking(&self) -> Result<File, i32> {
+        const SYS_ACCEPT4: i64 = 288;
+        const SOCK_NONBLOCK: i64 = 0x800;
+        const SOCK_CLOEXEC: i64 = 0x80000;
+        const SYS_FCNTL: i64 = 72;
+        const F_GETFL: i64 = 3;
+        const F_SETFL: i64 = 4;
+        if !self.has_pending_client() {
+            return Err(11); // EAGAIN
+        }
+        let rc = unsafe {
+            syscall(
+                SYS_ACCEPT4,
+                self.file.as_raw_fd() as i64,
+                0i64,
+                0i64,
+                SOCK_NONBLOCK | SOCK_CLOEXEC,
+            )
+        };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        let fd = rc as i32;
+        // Clear O_NONBLOCK on the accepted client fd so synchronous reads block normally.
+        let fl = unsafe { syscall(SYS_FCNTL, fd as i64, F_GETFL, 0i64) };
+        if fl >= 0 {
+            unsafe { syscall(SYS_FCNTL, fd as i64, F_SETFL, fl & !SOCK_NONBLOCK) };
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+/// Connects to an AF_UNIX named pipe socket, automatically negotiating `SOCK_STREAM`
+/// or `SOCK_SEQPACKET` (retrying on `EPROTOTYPE`). Returns `(file, is_message_type)`.
+fn connect_unix_pipe(path: &Path) -> Result<(File, bool), i32> {
+    const SYS_SOCKET: i64 = 41;
+    const SYS_CONNECT: i64 = 42;
+    const AF_UNIX: i64 = 1;
+    const SOCK_STREAM: i64 = 1;
+    const SOCK_SEQPACKET: i64 = 5;
+    const SOCK_CLOEXEC: i64 = 0x80000;
+    const EPROTOTYPE: i32 = 91;
+
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    if path_bytes.is_empty() || path_bytes.len() >= 108 {
+        return Err(36);
+    }
+    let mut addr = [0u8; 110];
+    addr[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+    addr[2..2 + path_bytes.len()].copy_from_slice(path_bytes);
+    let addr_len = (2 + path_bytes.len() + 1) as i64;
+
+    for (sock_ty, is_msg) in [(SOCK_STREAM, false), (SOCK_SEQPACKET, true)] {
+        let fd = unsafe { syscall(SYS_SOCKET, AF_UNIX, sock_ty | SOCK_CLOEXEC, 0i64) };
+        if fd < 0 {
+            return Err(last_errno());
+        }
+        let file = unsafe { File::from_raw_fd(fd as i32) };
+        let rc = unsafe {
+            syscall(
+                SYS_CONNECT,
+                file.as_raw_fd() as i64,
+                addr.as_ptr() as i64,
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            return Ok((file, is_msg));
+        }
+        let err = last_errno();
+        if err == EPROTOTYPE && !is_msg {
+            continue;
+        }
+        return Err(err);
+    }
+    Err(EPROTOTYPE)
+}
+
+fn is_seqpacket_socket(fd: i32) -> bool {
+    const SYS_GETSOCKOPT: i64 = 55;
+    const SOL_SOCKET: i64 = 1;
+    const SO_TYPE: i64 = 3;
+    const SOCK_SEQPACKET: i32 = 5;
+    let mut ty: i32 = 0;
+    let mut optlen: u32 = 4;
+    let rc = unsafe {
+        syscall(
+            SYS_GETSOCKOPT,
+            fd as i64,
+            SOL_SOCKET,
+            SO_TYPE,
+            &mut ty as *mut i32 as i64,
+            &mut optlen as *mut u32 as i64,
+        )
+    };
+    rc == 0 && ty == SOCK_SEQPACKET
+}
+
+/// Reads from a `SOCK_SEQPACKET` named pipe while preserving exact Windows NT message
+/// boundaries and `STATUS_BUFFER_OVERFLOW` (`ERROR_MORE_DATA`) remainder semantics.
+fn read_seqpacket_pipe(
+    fd: i32,
+    rem_slot: &Arc<Mutex<Vec<u8>>>,
+    read_mode: u32,
+    nonblocking: bool,
+    dst: *mut u8,
+    len: usize,
+    eof_status: i32,
+) -> Result<(i32, usize), i32> {
+    const SYS_RECVFROM: i64 = 45;
+    const MSG_PEEK: i64 = 0x2;
+    const MSG_TRUNC: i64 = 0x20;
+    const MSG_DONTWAIT: i64 = 0x40;
+
+    if let Ok(mut rem) = rem_slot.lock()
+        && !rem.is_empty()
+    {
+        let take = len.min(rem.len());
+        if take > 0 {
+            unsafe { ptr::copy_nonoverlapping(rem.as_ptr(), dst, take) };
+            rem.drain(..take);
+        }
+        let st = if !rem.is_empty() && read_mode == 1 {
+            STATUS_BUFFER_OVERFLOW
+        } else {
+            STATUS_SUCCESS
+        };
+        return Ok((st, take));
+    }
+
+    let nb_flag = if nonblocking { MSG_DONTWAIT } else { 0 };
+    let mut dummy = [0u8; 1];
+    let peek_len = loop {
+        let rc = unsafe {
+            syscall(
+                SYS_RECVFROM,
+                fd as i64,
+                dummy.as_mut_ptr() as i64,
+                1i64,
+                MSG_PEEK | MSG_TRUNC | nb_flag,
+                0i64,
+                0i64,
+            )
+        };
+        if rc < 0 && last_errno() == 4 && !nonblocking {
+            continue;
+        }
+        break rc;
+    };
+    if peek_len < 0 {
+        let err = last_errno();
+        if nonblocking && (err == 11 || err == 4) {
+            return Err(err);
+        }
+        return Ok((eof_status, 0));
+    }
+    if peek_len == 0 {
+        let mut pfd = PipePollFd {
+            fd,
+            events: 1, // POLLIN
+            revents: 0,
+        };
+        let pr = unsafe { posix_pipe_poll(&mut pfd, 1, 0) };
+        if pr > 0 && (pfd.revents & 0x10) != 0 && (pfd.revents & 1) == 0 {
+            return Ok((eof_status, 0));
+        }
+        let got = unsafe {
+            syscall(
+                SYS_RECVFROM,
+                fd as i64,
+                dummy.as_mut_ptr() as i64,
+                0i64,
+                MSG_DONTWAIT,
+                0i64,
+                0i64,
+            )
+        };
+        if got == 0 && (pfd.revents & 0x10) != 0 {
+            return Ok((eof_status, 0));
+        }
+        return Ok((STATUS_SUCCESS, 0));
+    }
+
+    let msg_len = peek_len as usize;
+    if msg_len <= len {
+        let got = loop {
+            let rc = unsafe {
+                syscall(
+                    SYS_RECVFROM,
+                    fd as i64,
+                    dst as i64,
+                    len as i64,
+                    nb_flag,
+                    0i64,
+                    0i64,
+                )
+            };
+            if rc < 0 && last_errno() == 4 && !nonblocking {
+                continue;
+            }
+            break rc;
+        };
+        if got < 0 {
+            let err = last_errno();
+            if nonblocking && (err == 11 || err == 4) {
+                return Err(err);
+            }
+            return Ok((eof_status, 0));
+        }
+        if got == 0 && len > 0 {
+            return Ok((eof_status, 0));
+        }
+        return Ok((STATUS_SUCCESS, got as usize));
+    }
+
+    let mut full = vec![0u8; msg_len];
+    let got = loop {
+        let rc = unsafe {
+            syscall(
+                SYS_RECVFROM,
+                fd as i64,
+                full.as_mut_ptr() as i64,
+                full.len() as i64,
+                nb_flag,
+                0i64,
+                0i64,
+            )
+        };
+        if rc < 0 && last_errno() == 4 && !nonblocking {
+            continue;
+        }
+        break rc;
+    };
+    if got < 0 {
+        let err = last_errno();
+        if nonblocking && (err == 11 || err == 4) {
+            return Err(err);
+        }
+        return Ok((eof_status, 0));
+    }
+    let got = got as usize;
+    if got == 0 && len > 0 {
+        return Ok((eof_status, 0));
+    }
+    let take = len.min(got);
+    if take > 0 {
+        unsafe { ptr::copy_nonoverlapping(full.as_ptr(), dst, take) };
+    }
+    if got > take {
+        if let Ok(mut rem) = rem_slot.lock() {
+            rem.extend_from_slice(&full[take..got]);
+        }
+        let st = if read_mode == 1 {
+            STATUS_BUFFER_OVERFLOW
+        } else {
+            STATUS_SUCCESS
+        };
+        return Ok((st, take));
+    }
+    Ok((STATUS_SUCCESS, take))
+}
+
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct EpollEvent {
@@ -697,12 +1070,16 @@ enum PendingAsyncKind {
     Read {
         dup_fd: i32,
         eof_status: i32,
+        pipe_rem: Option<Arc<Mutex<Vec<u8>>>>,
+        pipe_read_mode: u32,
     },
     AcceptAndRead {
-        listener: Arc<UnixListener>,
+        listener: Arc<UnixPipeListener>,
         stream_slot: Arc<Mutex<Option<File>>>,
         listener_fd: i32,
         eof_status: i32,
+        pipe_rem: Option<Arc<Mutex<Vec<u8>>>>,
+        pipe_read_mode: u32,
     },
 }
 
@@ -918,7 +1295,7 @@ impl IocpAsyncReactor {
                 0i64,
             )
         };
-        if rc == -88 {
+        if rc < 0 && last_errno() == 88 {
             // ENOTSOCK (e.g. pipe2): epoll already told us it's readable.
             unsafe { syscall(Self::SYS_READ, fd as i64, dst as i64, len as i64) }
         } else {
@@ -928,7 +1305,59 @@ impl IocpAsyncReactor {
 
     fn finish_ready_op(&self, op: PendingAsyncOp, revents: u32) {
         match op.kind {
-            PendingAsyncKind::Read { dup_fd, eof_status } => {
+            PendingAsyncKind::Read {
+                dup_fd,
+                eof_status,
+                pipe_rem,
+                pipe_read_mode,
+            } => {
+                if let Some(ref rem_slot) = pipe_rem
+                    && is_seqpacket_socket(dup_fd)
+                {
+                    match read_seqpacket_pipe(
+                        dup_fd,
+                        rem_slot,
+                        pipe_read_mode,
+                        true,
+                        op.buf_addr as *mut u8,
+                        op.len,
+                        eof_status,
+                    ) {
+                        Err(_)
+                            if (revents & (Self::EPOLLHUP | Self::EPOLLERR | Self::EPOLLRDHUP))
+                                == 0 =>
+                        {
+                            self.reinsert_or_drop(PendingAsyncOp {
+                                kind: PendingAsyncKind::Read {
+                                    dup_fd,
+                                    eof_status,
+                                    pipe_rem,
+                                    pipe_read_mode,
+                                },
+                                ..op
+                            });
+                            return;
+                        }
+                        Err(_) => {
+                            self.epoll_del_and_close(dup_fd);
+                            write_iosb(op.iosb_addr as *mut IoStatusBlock, eof_status, 0);
+                            signal_nt_event_handle(op.ev_h);
+                            if op.apc_ctx != 0 {
+                                post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, eof_status, 0));
+                            }
+                            return;
+                        }
+                        Ok((st_v, n)) => {
+                            self.epoll_del_and_close(dup_fd);
+                            write_iosb(op.iosb_addr as *mut IoStatusBlock, st_v, n);
+                            signal_nt_event_handle(op.ev_h);
+                            if op.apc_ctx != 0 {
+                                post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, st_v, n));
+                            }
+                            return;
+                        }
+                    }
+                }
                 let mut tmp = vec![0u8; op.len.min(65536)];
                 let (dst_ptr, read_len) = if op.len <= tmp.len() {
                     (tmp.as_mut_ptr(), op.len)
@@ -936,12 +1365,18 @@ impl IocpAsyncReactor {
                     (op.buf_addr as *mut u8, op.len)
                 };
                 let rc = Self::try_read_nonblocking(dup_fd, dst_ptr, read_len);
-                if (rc == -11 || rc == -4)
+                if rc < 0
+                    && matches!(last_errno(), 11 | 4)
                     && (revents & (Self::EPOLLHUP | Self::EPOLLERR | Self::EPOLLRDHUP)) == 0
                 {
                     // Spurious wakeup on still-open socket: re-arm without dropping fd.
                     self.reinsert_or_drop(PendingAsyncOp {
-                        kind: PendingAsyncKind::Read { dup_fd, eof_status },
+                        kind: PendingAsyncKind::Read {
+                            dup_fd,
+                            eof_status,
+                            pipe_rem,
+                            pipe_read_mode,
+                        },
                         ..op
                     });
                     return;
@@ -970,18 +1405,17 @@ impl IocpAsyncReactor {
                 stream_slot,
                 listener_fd,
                 eof_status,
+                pipe_rem,
+                pipe_read_mode,
             } => {
                 let accepted_dup = {
                     let mut g = stream_slot.lock().unwrap();
                     if g.is_none() {
-                        let _ = listener.set_nonblocking(true);
-                        let res = listener.accept();
-                        let _ = listener.set_nonblocking(false);
-                        match res {
-                            Ok((s, _)) => {
-                                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                        match listener.accept_nonblocking() {
+                            Ok(f) => {
+                                *g = Some(f);
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            Err(11) | Err(4) => {
                                 drop(g);
                                 self.reinsert_or_drop(PendingAsyncOp {
                                     kind: PendingAsyncKind::AcceptAndRead {
@@ -989,6 +1423,8 @@ impl IocpAsyncReactor {
                                         stream_slot,
                                         listener_fd,
                                         eof_status,
+                                        pipe_rem,
+                                        pipe_read_mode,
                                     },
                                     ..op
                                 });
@@ -1016,6 +1452,8 @@ impl IocpAsyncReactor {
                             kind: PendingAsyncKind::Read {
                                 dup_fd: accepted_dup,
                                 eof_status,
+                                pipe_rem,
+                                pipe_read_mode,
                             },
                             ..op
                         },
@@ -1026,6 +1464,8 @@ impl IocpAsyncReactor {
                         kind: PendingAsyncKind::Read {
                             dup_fd: accepted_dup,
                             eof_status,
+                            pipe_rem,
+                            pipe_read_mode,
                         },
                         ..op
                     });
@@ -1052,7 +1492,7 @@ impl IocpAsyncReactor {
                 )
             };
             if n < 0 {
-                if n == -4 {
+                if last_errno() == 4 {
                     continue; // EINTR
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -1158,7 +1598,7 @@ enum NtObject {
         dir_scanned: bool,
     },
     NamedPipeServer {
-        listener: Arc<UnixListener>,
+        listener: Arc<UnixPipeListener>,
         stream: Arc<Mutex<Option<File>>>,
         path: PathBuf,
         overlapped: bool,
@@ -1423,7 +1863,9 @@ struct NtState {
     scm_alpc_bindings: HashMap<u32, [u8; 16]>,
     scm_alpc_next_ctx: u32,
     thread_exec_state: HashMap<u32, u32>,
-    pipe_listeners: HashMap<PathBuf, std::sync::Weak<UnixListener>>,
+    pipe_listeners: HashMap<PathBuf, std::sync::Weak<UnixPipeListener>>,
+    pipe_modes: HashMap<u64, (u32, u32)>,
+    pipe_msg_rem: HashMap<u64, Arc<Mutex<Vec<u8>>>>,
 }
 
 impl NtState {
@@ -1603,6 +2045,8 @@ impl NtState {
             scm_alpc_next_ctx: 0,
             thread_exec_state: HashMap::new(),
             pipe_listeners: HashMap::new(),
+            pipe_modes: HashMap::new(),
+            pipe_msg_rem: HashMap::new(),
         }
     }
 }
@@ -2291,20 +2735,16 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                 None
             };
             if let Some(sock_path) = connect_path {
-                if let Ok(client_stream) = UnixStream::connect(&sock_path) {
+                if let Ok((f, is_msg_pipe)) = connect_unix_pipe(&sock_path) {
                     // For anonymous CreatePipe (opening client end via server root handle),
                     // immediately accept the server end so both ends are connected right away.
                     if let Some((listener, stream_slot)) = srv_pair
                         && let Ok(mut g) = stream_slot.lock()
                         && g.is_none()
+                        && let Ok(accepted) = listener.accept_nonblocking()
                     {
-                        let _ = listener.set_nonblocking(true);
-                        if let Ok((s, _)) = listener.accept() {
-                            *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
-                        }
-                        let _ = listener.set_nonblocking(false);
+                        *g = Some(accepted);
                     }
-                    let f = unsafe { File::from_raw_fd(client_stream.into_raw_fd()) };
                     let h = alloc_handle(NtObject::File {
                         file: Some(f),
                         path: sock_path,
@@ -2313,6 +2753,12 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                         dir_cursor: 0,
                         dir_scanned: false,
                     });
+                    if is_msg_pipe {
+                        with_nt(|st| {
+                            st.pipe_modes.insert(h, (0, 0));
+                            st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+                        });
+                    }
                     if !out_handle.is_null() {
                         unsafe { *out_handle = h };
                     }
@@ -2328,15 +2774,15 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
     // Windows Named Pipe client open: \??\PIPE\<name>, \DosDevices\pipe\<name>,
     // \Global??\pipe\<name>, \Device\NamedPipe\<name>, or \\.\pipe\<name>
     if let Some(sock_path) = named_pipe_socket_path(&raw_name) {
-        if let Ok(stream) = UnixStream::connect(&sock_path) {
+        if let Ok((f, is_msg_pipe)) = connect_unix_pipe(&sock_path) {
             if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
                 eprintln!(
-                    "[gbexec-pipe] CLIENT OPEN '{}' -> '{}' OK",
+                    "[gbexec-pipe] CLIENT OPEN '{}' -> '{}' OK (msg_type={})",
                     raw_name,
-                    sock_path.display()
+                    sock_path.display(),
+                    is_msg_pipe
                 );
             }
-            let f = unsafe { File::from_raw_fd(stream.into_raw_fd()) };
             let h = alloc_handle(NtObject::File {
                 file: Some(f),
                 path: sock_path,
@@ -2345,6 +2791,14 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                 dir_cursor: 0,
                 dir_scanned: false,
             });
+            if is_msg_pipe {
+                with_nt(|st| {
+                    // Windows NT opens client pipe handles in BYTE_STREAM read mode until
+                    // SetNamedPipeHandleState / NtSetInformationFile(FilePipeInformation).
+                    st.pipe_modes.insert(h, (0, 0));
+                    st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+                });
+            }
             if !out_handle.is_null() {
                 unsafe { *out_handle = h };
             }
@@ -2604,6 +3058,11 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
     {
         let _ = std::fs::write(format!("/tmp/gb_ntpipe_name_{suffix}"), orig.as_bytes());
     }
+    let create_options = args[6] as u32;
+    let named_pipe_type = args[7] as u32;
+    let read_mode = args[8] as u32;
+    let completion_mode = args[9] as u32;
+    let is_message_type = named_pipe_type != 0;
     // Multi-instance Windows NPFS semantics: multiple CreateNamedPipe calls for the
     // same pipe name share a single underlying listening endpoint so a second instance
     // never unlinks/steals the socket from an instance already waiting in ConnectNamedPipe.
@@ -2613,7 +3072,7 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
         l
     } else {
         let _ = std::fs::remove_file(&sock_path);
-        let Ok(l) = UnixListener::bind(&sock_path) else {
+        let Ok(l) = UnixPipeListener::bind(&sock_path, is_message_type) else {
             write_iosb(iosb, STATUS_ACCESS_DENIED, 0);
             return STATUS_ACCESS_DENIED;
         };
@@ -2624,14 +3083,26 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
         });
         arc_l
     };
-    let create_options = args[6] as u32;
     let overlapped = (create_options & 0x30) == 0;
     let h = alloc_handle(NtObject::NamedPipeServer {
         listener,
         stream: Arc::new(Mutex::new(None)),
-        path: sock_path,
+        path: sock_path.clone(),
         overlapped,
     });
+    with_nt(|st| {
+        st.pipe_modes.insert(h, (read_mode, completion_mode));
+        if is_message_type {
+            st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+        }
+    });
+    if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+        eprintln!(
+            "[gbexec-pipe] CREATE '{}' -> '{}' h={h:#x} type={named_pipe_type} read_mode={read_mode} comp_mode={completion_mode} ovl={overlapped}",
+            raw_name,
+            sock_path.display()
+        );
+    }
     if !out_handle.is_null() {
         unsafe { *out_handle = h };
     }
@@ -2772,15 +3243,22 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     } else {
         STATUS_END_OF_FILE
     };
+    let (pipe_read_mode, pipe_comp_mode, pipe_rem_opt) = with_nt(|st| {
+        let (rm, cm) = st.pipe_modes.get(&h).copied().unwrap_or((0, 0));
+        let rem = st.pipe_msg_rem.get(&h).cloned();
+        (rm, cm, rem)
+    });
     let dup_fd = if let Some((listener, stream_slot)) = pipe_opt {
         let mut g = stream_slot.lock().unwrap();
         if g.is_none() {
-            let _ = listener.set_nonblocking(iocp_opt.is_some());
-            if let Ok((s, _)) = listener.accept() {
-                let _ = listener.set_nonblocking(false);
-                *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+            let accept_res = if iocp_opt.is_some() {
+                listener.accept_nonblocking()
             } else {
-                let _ = listener.set_nonblocking(false);
+                listener.accept_blocking()
+            };
+            if let Ok(accepted) = accept_res {
+                *g = Some(accepted);
+            } else {
                 if let Some((iocp, key)) = iocp_opt {
                     drop(g);
                     // Async accept + read on NamedPipeServer bound to IOCP via single epoll reactor
@@ -2804,6 +3282,8 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
                             stream_slot,
                             listener_fd,
                             eof_status,
+                            pipe_rem: pipe_rem_opt.clone(),
+                            pipe_read_mode,
                         },
                     });
                     return STATUS_PENDING;
@@ -2826,10 +3306,28 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_HANDLE;
     }
 
+    let is_seq_pipe = is_pipe && is_seqpacket_socket(dup_fd);
+    let seq_rem_slot = if is_seq_pipe {
+        Some(pipe_rem_opt.unwrap_or_else(|| {
+            with_nt(|st| {
+                Arc::clone(
+                    st.pipe_msg_rem
+                        .entry(h)
+                        .or_insert_with(|| Arc::new(Mutex::new(Vec::new()))),
+                )
+            })
+        }))
+    } else {
+        None
+    };
+    let has_buffered_rem = seq_rem_slot
+        .as_ref()
+        .is_some_and(|r| r.lock().is_ok_and(|v| !v.is_empty()));
+
     // If bound to an IOCP and no data is immediately readable, perform true NT async I/O
     // via our single epoll reactor (zero per-read OS threads, zero stale FD reuse).
     if let Some((iocp, key)) = iocp_opt {
-        if !fd_has_input_now(dup_fd) {
+        if !has_buffered_rem && !fd_has_input_now(dup_fd) {
             write_iosb(iosb, STATUS_PENDING, 0);
             IocpAsyncReactor::global().submit(PendingAsyncOp {
                 token: 0,
@@ -2841,10 +3339,77 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
                 iosb_addr: iosb as usize,
                 buf_addr: buf as usize,
                 len,
-                kind: PendingAsyncKind::Read { dup_fd, eof_status },
+                kind: PendingAsyncKind::Read {
+                    dup_fd,
+                    eof_status,
+                    pipe_rem: seq_rem_slot,
+                    pipe_read_mode,
+                },
             });
             return STATUS_PENDING;
         }
+        let (st_v, n) = if let Some(ref rem_slot) = seq_rem_slot {
+            let res = read_seqpacket_pipe(
+                dup_fd,
+                rem_slot,
+                pipe_read_mode,
+                false,
+                buf,
+                len,
+                eof_status,
+            );
+            unsafe { syscall(SYS_CLOSE, dup_fd) };
+            res.unwrap_or((eof_status, 0))
+        } else {
+            let mut f = unsafe { File::from_raw_fd(dup_fd) };
+            let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+            let res = if !byte_off_ptr.is_null() {
+                let off = unsafe { *byte_off_ptr };
+                if off >= 0 {
+                    match f.read_at(slice, off as u64) {
+                        Err(e) if e.raw_os_error() == Some(29) => f.read(slice), // ESPIPE
+                        other => other,
+                    }
+                } else {
+                    f.read(slice)
+                }
+            } else {
+                f.read(slice)
+            };
+            match res {
+                Ok(0) if len > 0 => (eof_status, 0),
+                Ok(n) => (STATUS_SUCCESS, n),
+                Err(_) => (eof_status, 0),
+            }
+        };
+        write_iosb(iosb, st_v, n);
+        signal_nt_event_handle(ev_h);
+        // Windows NT contract: synchronous failure NEVER posts to IOCP; synchronous success
+        // (and STATUS_BUFFER_OVERFLOW warning) posts unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
+        if (st_v >= 0 || st_v == STATUS_BUFFER_OVERFLOW) && apc_ctx != 0 && (iocp_modes & 1) == 0 {
+            post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+        }
+        return st_v;
+    }
+
+    // Synchronous read WITHOUT holding the global NT_STATE lock!
+    let (st_v, n) = if let Some(ref rem_slot) = seq_rem_slot {
+        let nowait = pipe_comp_mode != 0;
+        let res = read_seqpacket_pipe(
+            dup_fd,
+            rem_slot,
+            pipe_read_mode,
+            nowait,
+            buf,
+            len,
+            eof_status,
+        );
+        unsafe { syscall(SYS_CLOSE, dup_fd) };
+        match res {
+            Ok(pair) => pair,
+            Err(_) => (0xC000_00D9u32 as i32, 0), // STATUS_PIPE_EMPTY
+        }
+    } else {
         let mut f = unsafe { File::from_raw_fd(dup_fd) };
         let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
         let res = if !byte_off_ptr.is_null() {
@@ -2860,45 +3425,15 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         } else {
             f.read(slice)
         };
-        let (st_v, n) = match res {
+        match res {
             Ok(0) if len > 0 => (eof_status, 0),
             Ok(n) => (STATUS_SUCCESS, n),
             Err(_) => (eof_status, 0),
-        };
-        write_iosb(iosb, st_v, n);
-        signal_nt_event_handle(ev_h);
-        // Windows NT contract: synchronous failure NEVER posts to IOCP; synchronous success
-        // posts unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (bit 0) was set on this handle.
-        if st_v >= 0 && apc_ctx != 0 && (iocp_modes & 1) == 0 {
-            post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
         }
-        return st_v;
-    }
-
-    // Synchronous read WITHOUT holding the global NT_STATE lock!
-    let mut f = unsafe { File::from_raw_fd(dup_fd) };
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    let res = if !byte_off_ptr.is_null() {
-        let off = unsafe { *byte_off_ptr };
-        if off >= 0 {
-            match f.read_at(slice, off as u64) {
-                Err(e) if e.raw_os_error() == Some(29) => f.read(slice), // ESPIPE
-                other => other,
-            }
-        } else {
-            f.read(slice)
-        }
-    } else {
-        f.read(slice)
-    };
-    let (st_v, n) = match res {
-        Ok(0) if len > 0 => (eof_status, 0),
-        Ok(n) => (STATUS_SUCCESS, n),
-        Err(_) => (eof_status, 0),
     };
     write_iosb(iosb, st_v, n);
     signal_nt_event_handle(ev_h);
-    if st_v >= 0 && apc_routine != 0 {
+    if (st_v >= 0 || st_v == STATUS_BUFFER_OVERFLOW) && apc_routine != 0 {
         let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
         queue_user_apc(
             cur_tid,
@@ -2991,9 +3526,9 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
     let dup_fd = if let Some((listener, stream_slot)) = pipe_opt {
         let mut g = stream_slot.lock().unwrap();
         if g.is_none()
-            && let Ok((s, _)) = listener.accept()
+            && let Ok(accepted) = listener.accept_blocking()
         {
-            *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+            *g = Some(accepted);
         }
         g.as_ref()
             .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
@@ -3010,25 +3545,55 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_HANDLE;
     }
     let mut f = unsafe { File::from_raw_fd(dup_fd) };
-    let res = if !byte_off_ptr.is_null() {
-        let off = unsafe { *byte_off_ptr };
-        if off >= 0 {
-            match f.write_at(slice, off as u64) {
-                Err(e) if e.raw_os_error() == Some(29) => f.write(slice), // ESPIPE
-                other => other,
+    let (st_v, n) = if is_seqpacket_socket(f.as_raw_fd()) {
+        const SYS_SENDTO: i64 = 44;
+        const MSG_NOSIGNAL: i64 = 0x4000;
+        let rc = loop {
+            let r = unsafe {
+                syscall(
+                    SYS_SENDTO,
+                    f.as_raw_fd() as i64,
+                    buf as i64,
+                    len as i64,
+                    MSG_NOSIGNAL,
+                    0i64,
+                    0i64,
+                )
+            };
+            if r < 0 && last_errno() == 4 {
+                continue;
             }
-        } else if off == -1 {
-            let _ = f.seek(SeekFrom::End(0));
-            f.write(slice)
+            break r;
+        };
+        if rc >= 0 {
+            (STATUS_SUCCESS, rc as usize)
+        } else if matches!(last_errno(), 32 | 104) {
+            (STATUS_PIPE_BROKEN, 0)
         } else {
-            f.write(slice)
+            (STATUS_ACCESS_DENIED, 0)
         }
     } else {
-        f.write(slice)
-    };
-    let (st_v, n) = match res {
-        Ok(n) => (STATUS_SUCCESS, n),
-        Err(_) => (STATUS_ACCESS_DENIED, 0),
+        let res = if !byte_off_ptr.is_null() {
+            let off = unsafe { *byte_off_ptr };
+            if off >= 0 {
+                match f.write_at(slice, off as u64) {
+                    Err(e) if e.raw_os_error() == Some(29) => f.write(slice), // ESPIPE
+                    other => other,
+                }
+            } else if off == -1 {
+                let _ = f.seek(SeekFrom::End(0));
+                f.write(slice)
+            } else {
+                f.write(slice)
+            }
+        } else {
+            f.write(slice)
+        };
+        match res {
+            Ok(n) => (STATUS_SUCCESS, n),
+            Err(e) if matches!(e.raw_os_error(), Some(32) | Some(104)) => (STATUS_PIPE_BROKEN, 0),
+            Err(_) => (STATUS_ACCESS_DENIED, 0),
+        }
     };
     let iocp_modes = with_nt(|st| st.file_iocp_modes.get(&h).copied().unwrap_or(0));
     write_iosb(iosb, st_v, n);
@@ -3065,16 +3630,60 @@ fn nt_query_information_file(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_PARAMETER;
     }
     with_nt(|st| {
-        if matches!(st.handles.get(&h), Some(NtObject::NamedPipeServer { .. })) {
+        let pipe_info_opt = match st.handles.get(&h) {
+            Some(NtObject::NamedPipeServer { listener, .. }) => {
+                Some((true, listener.is_message_type()))
+            }
+            Some(NtObject::File { file, path, .. })
+                if matches!(class, 23 | 24)
+                    && (path.to_string_lossy().contains("gb_ntpipe_")
+                        || path.to_string_lossy().contains("gb_pipe_")) =>
+            {
+                let is_msg = file
+                    .as_ref()
+                    .is_some_and(|f| is_seqpacket_socket(f.as_raw_fd()));
+                Some((false, is_msg))
+            }
+            _ => None,
+        };
+        if let Some((is_server, is_msg_type)) = pipe_info_opt {
+            let (read_mode, comp_mode) = st.pipe_modes.get(&h).copied().unwrap_or((0, 0));
             unsafe { ptr::write_bytes(buf, 0, len) };
             let out_n = match class {
-                23 if len >= 8 => 8, // FilePipeInformation
-                24 if len >= 40 => {
-                    // FilePipeLocalInformation: NamedPipeState=3 (connected), quotas=65536
+                23 if len >= 8 => {
+                    // FilePipeInformation: +0 ReadMode, +4 CompletionMode
                     unsafe {
-                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(12), 4);
-                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(20), 4);
-                        ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), buf.add(28), 4);
+                        ptr::copy_nonoverlapping(read_mode.to_le_bytes().as_ptr(), buf, 4);
+                        ptr::copy_nonoverlapping(comp_mode.to_le_bytes().as_ptr(), buf.add(4), 4);
+                    }
+                    8
+                }
+                24 if len >= 40 => {
+                    // FilePipeLocalInformation:
+                    // +0 NamedPipeType (0=byte, 1=message)
+                    // +4 NamedPipeConfiguration (2=full-duplex)
+                    // +8 MaximumInstances (255), +12 CurrentInstances (1)
+                    // +16 InboundQuota (65536), +20 ReadDataAvailable
+                    // +24 OutboundQuota (65536), +28 WriteQuotaAvailable (65536)
+                    // +32 NamedPipeState (3=connected), +36 NamedPipeEnd (0=client, 1=server)
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            u32::from(is_msg_type).to_le_bytes().as_ptr(),
+                            buf,
+                            4,
+                        );
+                        ptr::copy_nonoverlapping(2u32.to_le_bytes().as_ptr(), buf.add(4), 4);
+                        ptr::copy_nonoverlapping(255u32.to_le_bytes().as_ptr(), buf.add(8), 4);
+                        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), buf.add(12), 4);
+                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(16), 4);
+                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(24), 4);
+                        ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), buf.add(28), 4);
+                        ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), buf.add(32), 4);
+                        ptr::copy_nonoverlapping(
+                            u32::from(is_server).to_le_bytes().as_ptr(),
+                            buf.add(36),
+                            4,
+                        );
                     }
                     40
                 }
@@ -3311,6 +3920,21 @@ fn nt_set_information_file(args: &[u64; 11]) -> i32 {
     let class = args[4] as u32;
     if buf.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if class == 23 && len >= 8 {
+        // FilePipeInformation (23): +0 ReadMode (0=BYTE, 1=MESSAGE), +4 CompletionMode (0=QUEUE, 1=COMPLETE)
+        let read_mode = unsafe { ptr::read_unaligned(buf as *const u32) };
+        let comp_mode = unsafe { ptr::read_unaligned(buf.add(4) as *const u32) };
+        with_nt(|st| {
+            st.pipe_modes.insert(h, (read_mode, comp_mode));
+        });
+        if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+            eprintln!(
+                "[gbexec-pipe] SET FilePipeInformation(h={h:#x}, read_mode={read_mode}, comp_mode={comp_mode})"
+            );
+        }
+        write_iosb(iosb, STATUS_SUCCESS, 0);
+        return STATUS_SUCCESS;
     }
     if class == 41 && len >= 1 {
         // FileIoCompletionNotificationInformation (41):
@@ -8526,25 +9150,28 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 const FIONREAD: i64 = 0x541B;
                 const SYS_RECVFROM: i64 = 45;
                 const MSG_PEEK_DONTWAIT: i64 = 0x42; // MSG_PEEK(0x2) | MSG_DONTWAIT(0x40)
-                let fd_opt = with_nt(|st| match st.handles.get(&h) {
-                    Some(NtObject::NamedPipeServer {
-                        listener, stream, ..
-                    }) => {
-                        if let Ok(mut g) = stream.lock() {
-                            if g.is_none() {
-                                let _ = listener.set_nonblocking(true);
-                                if let Ok((s, _)) = listener.accept() {
-                                    *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                const MSG_PEEK_TRUNC_DONTWAIT: i64 = 0x62; // MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT
+                let (fd_opt, rem_opt) = with_nt(|st| {
+                    let rem = st.pipe_msg_rem.get(&h).cloned();
+                    let fd = match st.handles.get(&h) {
+                        Some(NtObject::NamedPipeServer {
+                            listener, stream, ..
+                        }) => {
+                            if let Ok(mut g) = stream.lock() {
+                                if g.is_none()
+                                    && let Ok(accepted) = listener.accept_nonblocking()
+                                {
+                                    *g = Some(accepted);
                                 }
-                                let _ = listener.set_nonblocking(false);
+                                g.as_ref().map(|f| f.as_raw_fd())
+                            } else {
+                                None
                             }
-                            g.as_ref().map(|f| f.as_raw_fd())
-                        } else {
-                            None
                         }
-                    }
-                    Some(NtObject::File { file: Some(f), .. }) => Some(f.as_raw_fd()),
-                    _ => None,
+                        Some(NtObject::File { file: Some(f), .. }) => Some(f.as_raw_fd()),
+                        _ => None,
+                    };
+                    (fd, rem)
                 });
                 let Some(fd) = fd_opt else {
                     write_iosb(iosb, STATUS_INVALID_HANDLE, 0);
@@ -8563,9 +9190,60 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         &mut avail as *mut i32 as i64,
                     )
                 };
-                let avail_u32 = avail.max(0) as u32;
+                let sock_avail = avail.max(0) as u32;
+                let rem_snapshot = rem_opt
+                    .as_ref()
+                    .and_then(|r| r.lock().ok().map(|v| v.clone()))
+                    .unwrap_or_default();
+                let mut avail_u32 = sock_avail.saturating_add(rem_snapshot.len() as u32);
+                let mut msg_len_u32 = avail_u32;
                 let mut peeked = 0usize;
-                if out_len > 16 && avail_u32 > 0 {
+                if !rem_snapshot.is_empty() {
+                    msg_len_u32 = rem_snapshot.len() as u32;
+                    if out_len > 16 {
+                        let want = (out_len - 16).min(rem_snapshot.len());
+                        unsafe {
+                            ptr::copy_nonoverlapping(rem_snapshot.as_ptr(), out_buf.add(16), want);
+                        }
+                        peeked = want;
+                    }
+                } else if is_seqpacket_socket(fd) {
+                    let mut dummy = [0u8; 1];
+                    let next_len = unsafe {
+                        syscall(
+                            SYS_RECVFROM,
+                            fd as i64,
+                            dummy.as_mut_ptr() as i64,
+                            1i64,
+                            MSG_PEEK_TRUNC_DONTWAIT,
+                            0i64,
+                            0i64,
+                        )
+                    };
+                    if next_len > 0 {
+                        msg_len_u32 = next_len as u32;
+                        avail_u32 = avail_u32.max(msg_len_u32);
+                        if out_len > 16 {
+                            let want = (out_len - 16).min(msg_len_u32 as usize);
+                            let got = unsafe {
+                                syscall(
+                                    SYS_RECVFROM,
+                                    fd as i64,
+                                    out_buf.add(16) as i64,
+                                    want as i64,
+                                    MSG_PEEK_DONTWAIT,
+                                    0i64,
+                                    0i64,
+                                )
+                            };
+                            if got > 0 {
+                                peeked = got as usize;
+                            }
+                        }
+                    } else {
+                        msg_len_u32 = 0;
+                    }
+                } else if out_len > 16 && avail_u32 > 0 {
                     let want = (out_len - 16).min(avail_u32 as usize);
                     let got = unsafe {
                         syscall(
@@ -8590,10 +9268,106 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         out_buf.add(8),
                         4,
                     );
-                    ptr::copy_nonoverlapping(avail_u32.to_le_bytes().as_ptr(), out_buf.add(12), 4);
+                    ptr::copy_nonoverlapping(
+                        msg_len_u32.to_le_bytes().as_ptr(),
+                        out_buf.add(12),
+                        4,
+                    );
                 }
                 write_iosb(iosb, STATUS_SUCCESS, 16 + peeked);
                 return STATUS_SUCCESS;
+            }
+            if ioctl_code == 0x0011_C017 {
+                // FSCTL_PIPE_TRANSCEIVE (TransactNamedPipe): write in_buf then read reply into out_buf
+                const SYS_SENDTO: i64 = 44;
+                const MSG_NOSIGNAL: i64 = 0x4000;
+                let (dup_fd, pipe_read_mode, rem_opt) = with_nt(|st| {
+                    let (rm, _) = st.pipe_modes.get(&h).copied().unwrap_or((1, 0));
+                    let rem = st.pipe_msg_rem.get(&h).cloned();
+                    let dfd = match st.handles.get(&h) {
+                        Some(NtObject::NamedPipeServer { stream, .. }) => stream
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref()
+                                    .map(|f| unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 })
+                            })
+                            .unwrap_or(-1),
+                        Some(NtObject::File { file: Some(f), .. }) => unsafe {
+                            syscall(SYS_DUP, f.as_raw_fd()) as i32
+                        },
+                        _ => -1,
+                    };
+                    (dfd, rm, rem)
+                });
+                if dup_fd < 0 {
+                    write_iosb(iosb, STATUS_INVALID_HANDLE, 0);
+                    return STATUS_INVALID_HANDLE;
+                }
+                if !in_buf.is_null() && in_len > 0 {
+                    let wrc = unsafe {
+                        syscall(
+                            SYS_SENDTO,
+                            dup_fd as i64,
+                            in_buf as i64,
+                            in_len as i64,
+                            MSG_NOSIGNAL,
+                            0i64,
+                            0i64,
+                        )
+                    };
+                    if wrc < 0 {
+                        unsafe { syscall(SYS_CLOSE, dup_fd) };
+                        write_iosb(iosb, STATUS_PIPE_BROKEN, 0);
+                        return STATUS_PIPE_BROKEN;
+                    }
+                }
+                let (st_v, n) = if out_buf.is_null() || out_len == 0 {
+                    (STATUS_SUCCESS, 0)
+                } else if is_seqpacket_socket(dup_fd) {
+                    let rem_slot = rem_opt.unwrap_or_else(|| {
+                        with_nt(|st| {
+                            Arc::clone(
+                                st.pipe_msg_rem
+                                    .entry(h)
+                                    .or_insert_with(|| Arc::new(Mutex::new(Vec::new()))),
+                            )
+                        })
+                    });
+                    read_seqpacket_pipe(
+                        dup_fd,
+                        &rem_slot,
+                        pipe_read_mode.max(1),
+                        false,
+                        out_buf,
+                        out_len,
+                        STATUS_PIPE_BROKEN,
+                    )
+                    .unwrap_or((STATUS_PIPE_BROKEN, 0))
+                } else {
+                    let mut f = unsafe { File::from_raw_fd(dup_fd) };
+                    let slice = unsafe { core::slice::from_raw_parts_mut(out_buf, out_len) };
+                    let pair = match f.read(slice) {
+                        Ok(0) => (STATUS_PIPE_BROKEN, 0),
+                        Ok(n) => (STATUS_SUCCESS, n),
+                        Err(_) => (STATUS_PIPE_BROKEN, 0),
+                    };
+                    std::mem::forget(f);
+                    pair
+                };
+                unsafe { syscall(SYS_CLOSE, dup_fd) };
+                if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                    eprintln!(
+                        "[gbexec-pipe] FSCTL_PIPE_TRANSCEIVE(h={h:#x}, in={in_len}, out={out_len}) -> st={:#x} n={n}",
+                        st_v as u32
+                    );
+                }
+                write_iosb(iosb, st_v, n);
+                let ev_h = args[1];
+                if ev_h != 0 {
+                    signal_nt_event_handle(ev_h);
+                }
+                return st_v;
             }
             if ioctl_code == 0x0011_0018 {
                 // FSCTL_PIPE_WAIT (WaitNamedPipeW) on NamedPipeRoot:
@@ -8686,33 +9460,17 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     // FSCTL_PIPE_LISTEN (ConnectNamedPipe): check non-destructively with poll(0)
                     // whether a client is already queued (so shared multi-instance listeners never
                     // race on O_NONBLOCK).
-                    #[repr(C)]
-                    struct PipePollFd {
-                        fd: i32,
-                        events: i16,
-                        revents: i16,
-                    }
-                    unsafe extern "C" {
-                        #[link_name = "poll"]
-                        fn posix_pipe_poll(fds: *mut PipePollFd, nfds: u64, timeout: i32) -> i32;
-                    }
-                    let mut pfd = PipePollFd {
-                        fd: listener.as_raw_fd(),
-                        events: 1, // POLLIN
-                        revents: 0,
-                    };
-                    let already_ready =
-                        unsafe { posix_pipe_poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & 1) != 0;
+                    let already_ready = listener.has_pending_client();
                     if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
                         eprintln!(
                             "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}, already_ready={already_ready}, ev={:#x})",
                             args[1]
                         );
                     }
-                    if let Ok((s, _)) = listener.accept()
+                    if let Ok(accepted) = listener.accept_blocking()
                         && let Ok(mut g) = stream_slot.lock()
                     {
-                        *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
+                        *g = Some(accepted);
                     }
                     let ev_h = args[1];
                     if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
@@ -9171,6 +9929,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 st.event_wait_packets.remove(&h);
                 st.file_iocps.remove(&h);
                 st.file_iocp_modes.remove(&h);
+                st.pipe_modes.remove(&h);
+                st.pipe_msg_rem.remove(&h);
                 if let Some(sp) = st.section_paths.remove(&h)
                     && sp.starts_with("/dev/shm/gb_ntsec_anon_")
                     && !st.section_paths.values().any(|other| other == &sp)
@@ -9414,12 +10174,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         listener, stream, ..
                     }) => {
                         if let Ok(mut g) = stream.lock() {
-                            if g.is_none() {
-                                let _ = listener.set_nonblocking(true);
-                                if let Ok((s, _)) = listener.accept() {
-                                    *g = Some(unsafe { File::from_raw_fd(s.into_raw_fd()) });
-                                }
-                                let _ = listener.set_nonblocking(false);
+                            if g.is_none()
+                                && let Ok(accepted) = listener.accept_nonblocking()
+                            {
+                                *g = Some(accepted);
                             }
                             if let Some(ref f) = *g {
                                 let dfd = unsafe { syscall(SYS_DUP, f.as_raw_fd()) as i32 };
@@ -14176,7 +14934,7 @@ mod nt_core_tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         let srv = std::thread::spawn(move || {
             for expected_op in [
                 GB_SCMD_OP_LOAD_DRIVER,
@@ -14287,5 +15045,71 @@ mod nt_core_tests {
             named_pipe_socket_path("\\Device\\NamedPipe\\BattlEye"),
             Some(PathBuf::from("/tmp/gb_ntpipe_battleye"))
         );
+    }
+
+    #[test]
+    fn seqpacket_named_pipe_preserves_messages_and_short_read_remainder() {
+        let sock_path =
+            std::env::temp_dir().join(format!("gb_ntpipe_seq_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixPipeListener::bind(&sock_path, true).expect("bind seqpacket");
+        let (client, is_msg) = connect_unix_pipe(&sock_path).expect("connect seqpacket");
+        assert!(is_msg);
+        assert!(is_seqpacket_socket(client.as_raw_fd()));
+        let server = listener.accept_nonblocking().expect("accept seqpacket");
+        assert!(is_seqpacket_socket(server.as_raw_fd()));
+
+        // Send two back-to-back messages before the reader reads either.
+        let mut cw = client;
+        cw.write_all(b"HELLO").unwrap();
+        cw.write_all(b"WORLD123").unwrap();
+
+        let rem = Arc::new(Mutex::new(Vec::new()));
+        let mut buf = [0u8; 64];
+
+        // First read gets ONLY the first message ("HELLO"), never merged with "WORLD123".
+        let (st1, n1) = read_seqpacket_pipe(
+            server.as_raw_fd(),
+            &rem,
+            1,
+            false,
+            buf.as_mut_ptr(),
+            buf.len(),
+            STATUS_PIPE_BROKEN,
+        )
+        .unwrap();
+        assert_eq!(st1, STATUS_SUCCESS);
+        assert_eq!(&buf[..n1], b"HELLO");
+
+        // Short read (3 bytes) on second message ("WORLD123") returns STATUS_BUFFER_OVERFLOW
+        // and preserves the remaining 5 bytes for the next read.
+        let mut short = [0u8; 3];
+        let (st2, n2) = read_seqpacket_pipe(
+            server.as_raw_fd(),
+            &rem,
+            1,
+            false,
+            short.as_mut_ptr(),
+            short.len(),
+            STATUS_PIPE_BROKEN,
+        )
+        .unwrap();
+        assert_eq!(st2, STATUS_BUFFER_OVERFLOW);
+        assert_eq!(&short[..n2], b"WOR");
+
+        let (st3, n3) = read_seqpacket_pipe(
+            server.as_raw_fd(),
+            &rem,
+            1,
+            false,
+            buf.as_mut_ptr(),
+            buf.len(),
+            STATUS_PIPE_BROKEN,
+        )
+        .unwrap();
+        assert_eq!(st3, STATUS_SUCCESS);
+        assert_eq!(&buf[..n3], b"LD123");
+
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

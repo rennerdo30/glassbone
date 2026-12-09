@@ -1115,7 +1115,9 @@ impl ShaderEmitCtx {
 
         let mut all_in_regs: BTreeSet<u32> = self.decl_inputs.clone();
         for e in &self.inputs {
-            all_in_regs.insert(e.register);
+            if e.register != u32::MAX {
+                all_in_regs.insert(e.register);
+            }
         }
         for reg in all_in_regs {
             let sv = self.in_sv.get(&reg).copied().unwrap_or(0);
@@ -1147,7 +1149,9 @@ impl ShaderEmitCtx {
 
         let mut all_out_regs: BTreeSet<u32> = self.decl_outputs.clone();
         for e in &self.outputs {
-            all_out_regs.insert(e.register);
+            if e.register != u32::MAX {
+                all_out_regs.insert(e.register);
+            }
         }
         for &reg in &all_out_regs {
             let sv = self.out_sv.get(&reg).copied().unwrap_or(0);
@@ -4909,6 +4913,55 @@ mod tests {
             c_ps.glsl
                 .contains("layout(std430, binding = 8) readonly buffer SRV_BUF_0")
         );
+    }
+
+    #[test]
+    fn skips_sentinel_osgn_register_for_sv_depth() {
+        let mut ps = vec![5u32.wrapping_shl(4), 0];
+        // dcl_output oDepth (opcode 0x65, op_type=12 -> oDepth)
+        ps.push(op_hdr(0x65, 2, 0));
+        ps.push(12u32 << 12);
+        // mov oDepth, l(0.5)
+        ps.push(op_hdr(0x36, 4, 0));
+        ps.push(12u32 << 12);
+        ps.push(4u32 << 12); // immediate32 scalar
+        ps.push(0.5f32.to_bits());
+        // ret
+        ps.push(op_hdr(0x3E, 1, 0));
+        ps[1] = ps.len() as u32;
+
+        let osgn = vec![
+            SignatureElement {
+                stream: 0,
+                semantic_name: "SV_Target".into(),
+                semantic_index: 0,
+                system_value: 0,
+                component_type: ComponentType::Float32,
+                register: 0,
+                mask: 0xF,
+                rw_mask: 0xF,
+            },
+            SignatureElement {
+                stream: 0,
+                semantic_name: "SV_Depth".into(),
+                semantic_index: 0,
+                system_value: 0,
+                component_type: ComponentType::Float32,
+                register: u32::MAX,
+                mask: 0x1,
+                rw_mask: 0x1,
+            },
+        ];
+
+        let compiled = compile_shex_tokens_to_glsl(&ps, Vec::new(), osgn, None)
+            .expect("depth-writing PS with OSGN register=0xFFFFFFFF should compile");
+        assert!(!compiled.glsl.contains("4294967295"));
+        assert!(
+            compiled
+                .glsl
+                .contains("layout(location = 0) out vec4 o_rt0;")
+        );
+        assert!(compiled.glsl.contains("gl_FragDepth = o_depth;"));
     }
 
     #[test]
