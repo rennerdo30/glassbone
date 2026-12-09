@@ -12,7 +12,16 @@
 #include <linux/version.h>
 #include <linux/kprobes.h>
 #include <linux/random.h>
+#include <linux/timer.h>
+#include <linux/timekeeping.h>
+#include <linux/sched/signal.h>
+#include <linux/rcupdate.h>
+#include <linux/smp.h>
+#include <linux/delay.h>
+#include <linux/io.h>
 #include <asm/set_memory.h>
+#include <asm/pgtable.h>
+#include <asm/tlbflush.h>
 
 #include "driver_host.h"
 #include "pe_loader.h"
@@ -24,16 +33,325 @@ struct gb_shutdown_entry {
 	PDEVICE_OBJECT           dev_obj;
 };
 
+struct gb_nt_file_object {
+	struct list_head          list;
+	struct gb_loaded_driver  *owner;
+	struct gb_nt_device      *ndev;
+	u32                       file_id;
+	u8                        fo[216] __aligned(8);
+};
+
 static DEFINE_MUTEX(gb_host_lock);
 static DEFINE_SPINLOCK(gb_registry_lock);
 static LIST_HEAD(gb_drivers);
 static LIST_HEAD(gb_devices);
 static LIST_HEAD(gb_symlinks);
 static LIST_HEAD(gb_shutdowns);
+static LIST_HEAD(gb_file_objs);
 static u32 gb_next_driver_id = 1;
+static u32 gb_next_file_id = 1;
 static void *gb_synth_ntoskrnl;
 static void *gb_synth_hal;
 #define GB_SYNTH_MOD_SIZE 0x10000U
+
+/* ---------------- Ring-0 KUSER_SHARED_DATA (0xFFFFF78000000000) ---------------- */
+
+#define GB_KUSER_SHARED_VA        0xFFFFF78000000000ULL
+#define GB_KUSER_PML4_IDX         ((GB_KUSER_SHARED_VA >> 39) & 0x1FFULL) /* 495 */
+#define GB_KUSER_PML5_IDX         ((GB_KUSER_SHARED_VA >> 48) & 0x1FFULL) /* 511 */
+#define GB_NT_EPOCH_100NS         116444736000000000ULL
+
+typedef unsigned long (*gb_kallsyms_lookup_fn)(const char *name);
+typedef void (*gb_flush_tlb_all_fn)(void);
+
+static struct mm_struct *gb_init_mm;
+static gb_flush_tlb_all_fn gb_flush_tlb_all_sym;
+static u8 *gb_kuser_data_page;
+static u64 *gb_kuser_pt_page;
+static u64 *gb_kuser_pd_page;
+static u64 *gb_kuser_pdpt_page;
+static u64 gb_kuser_pml4_val;
+static bool gb_kuser_l5_mapped;
+static bool gb_kuser_mapped;
+static struct timer_list gb_kuser_timer;
+
+static void gb_kuser_write_ksystem_time(u8 *base, size_t off, u64 val)
+{
+	u32 lo = (u32)(val & 0xFFFFFFFFULL);
+	s32 hi = (s32)(val >> 32);
+
+	/* Canonical Windows KSYSTEM_TIME lock-free update order: High2 -> Low -> High1 */
+	WRITE_ONCE(*(s32 *)(base + off + 8), hi);
+	smp_wmb();
+	WRITE_ONCE(*(u32 *)(base + off + 0), lo);
+	smp_wmb();
+	WRITE_ONCE(*(s32 *)(base + off + 4), hi);
+}
+
+static void gb_kuser_update_times(void)
+{
+	u64 boot_ns;
+	u64 real_ns;
+	u64 intr_100ns;
+	u64 sys_100ns;
+	u64 ticks_ms;
+
+	if (!gb_kuser_data_page)
+		return;
+
+	boot_ns = ktime_get_boottime_ns();
+	real_ns = ktime_get_real_ns();
+	intr_100ns = boot_ns / 100ULL;
+	sys_100ns = (real_ns / 100ULL) + GB_NT_EPOCH_100NS;
+	ticks_ms = boot_ns / 1000000ULL;
+
+	WRITE_ONCE(*(u32 *)(gb_kuser_data_page + 0x000), (u32)ticks_ms);
+	gb_kuser_write_ksystem_time(gb_kuser_data_page, 0x008, intr_100ns);
+	gb_kuser_write_ksystem_time(gb_kuser_data_page, 0x014, sys_100ns);
+	gb_kuser_write_ksystem_time(gb_kuser_data_page, 0x320, ticks_ms);
+}
+
+static void gb_kuser_timer_cb(struct timer_list *t)
+{
+	gb_kuser_update_times();
+	if (READ_ONCE(gb_kuser_mapped))
+		mod_timer(t, jiffies + msecs_to_jiffies(10));
+}
+
+static void gb_kuser_flush_tlb_ipi(void *info)
+{
+	(void)info;
+	if (gb_flush_tlb_all_sym)
+		gb_flush_tlb_all_sym();
+}
+
+static void gb_kuser_populate_static(u8 *page)
+{
+	static const char sysroot[] = "C:\\Windows";
+	static const u8 features[] = {
+		2,  /* PF_COMPARE_EXCHANGE_DOUBLE */
+		3,  /* PF_MMX_INSTRUCTIONS_AVAILABLE */
+		6,  /* PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE) */
+		8,  /* PF_RDTSC_INSTRUCTION_AVAILABLE */
+		9,  /* PF_PAE_ENABLED */
+		10, /* PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2) */
+		12, /* PF_NX_ENABLED */
+		13, /* PF_SSE3_INSTRUCTIONS_AVAILABLE */
+		14, /* PF_COMPARE_EXCHANGE128 */
+		17, /* PF_XSAVE_ENABLED */
+		20, /* PF_SECOND_LEVEL_ADDRESS_TRANSLATION */
+		23, /* PF_FASTFAIL_AVAILABLE */
+		32, /* PF_RDTSCP_INSTRUCTION_AVAILABLE */
+		33, /* PF_RDPID_INSTRUCTION_AVAILABLE */
+	};
+	size_t i;
+
+	*(u32 *)(page + 0x004) = 0x0FA00000U; /* TickCountMultiplier (15.625 ms 24.8 fixed) */
+	*(u16 *)(page + 0x02C) = 0x8664U;     /* ImageNumberLow = AMD64 */
+	*(u16 *)(page + 0x02E) = 0x8664U;     /* ImageNumberHigh = AMD64 */
+	for (i = 0; i < sizeof(sysroot); i++)
+		*(u16 *)(page + 0x030 + (i * 2)) = (u16)(u8)sysroot[i];
+
+	*(u32 *)(page + 0x244) = 0x00200000U; /* LargePageMinimum = 2 MB */
+	*(u32 *)(page + 0x260) = 26100U;      /* NtBuildNumber (Windows 11 24H2) */
+	*(u32 *)(page + 0x264) = 1U;          /* NtProductType = NtProductWinNt */
+	*(u8  *)(page + 0x268) = 1U;          /* ProductTypeIsValid */
+	*(u32 *)(page + 0x26C) = 10U;         /* NtMajorVersion */
+	*(u32 *)(page + 0x270) = 0U;          /* NtMinorVersion */
+	for (i = 0; i < ARRAY_SIZE(features); i++)
+		page[0x274 + features[i]] = 1U;
+
+	*(u32 *)(page + 0x2C0) = 0U;          /* AlternativeArchitecture = StandardDesign */
+	*(u32 *)(page + 0x2D8) = 0x00000110U; /* SuiteMask */
+	*(u32 *)(page + 0x2DC) = 0U;          /* KdDebuggerEnabled = 0 */
+	*(u32 *)(page + 0x2E8) = num_online_cpus();
+	*(u32 *)(page + 0x2F0) = 1U;          /* ActiveConsoleId */
+	*(u64 *)(page + 0x308) = 10000000ULL; /* QpcFrequency = 10 MHz */
+	*(u32 *)(page + 0x330) = get_random_u32() | 1U; /* Cookie */
+	*(u32 *)(page + 0x3C0) = (u32)min_t(unsigned long, totalram_pages(), U32_MAX);
+	*(u8  *)(page + 0x3C6) = 0U;          /* QpcBypassEnabled = 0 */
+}
+
+static void gb_kuser_sync_all_mm(u64 expected_old, u64 new_val)
+{
+	struct task_struct *p;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		task_lock(p);
+		if (p->mm && p->mm->pgd) {
+			u64 *pgd = (u64 *)p->mm->pgd;
+
+			if (READ_ONCE(pgd[GB_KUSER_PML4_IDX]) == expected_old)
+				WRITE_ONCE(pgd[GB_KUSER_PML4_IDX], new_val);
+		}
+		task_unlock(p);
+	}
+	rcu_read_unlock();
+}
+
+static void *gb_lookup_symbol(const char *name);
+
+static int gb_kuser_shared_init(void)
+{
+	gb_kallsyms_lookup_fn lookup_sym;
+	u64 *init_pgd;
+	u64 pte_entry, pmd_entry, pud_entry, pml4_entry;
+	u32 verify_major = 0;
+	u32 verify_build = 0;
+
+	lookup_sym = (gb_kallsyms_lookup_fn)gb_lookup_symbol("kallsyms_lookup_name");
+	gb_flush_tlb_all_sym = (gb_flush_tlb_all_fn)gb_lookup_symbol("__flush_tlb_all");
+	if (!lookup_sym || !gb_flush_tlb_all_sym) {
+		pr_warn("glassbone: KUSER_SHARED_DATA skipped (kallsyms/flush_tlb unavailable)\n");
+		return 0;
+	}
+
+	gb_init_mm = (struct mm_struct *)lookup_sym("init_mm");
+	if (!gb_init_mm || !gb_init_mm->pgd) {
+		pr_warn("glassbone: KUSER_SHARED_DATA skipped (init_mm unavailable)\n");
+		return 0;
+	}
+
+	init_pgd = (u64 *)gb_init_mm->pgd;
+	gb_kuser_l5_mapped = pgtable_l5_enabled();
+
+	if (gb_kuser_l5_mapped) {
+		u64 pml5e = READ_ONCE(init_pgd[GB_KUSER_PML5_IDX]);
+		u64 *p4d_tbl;
+
+		if (!(pml5e & _PAGE_PRESENT)) {
+			pr_warn("glassbone: KUSER_SHARED_DATA skipped (L5 pml5[%llu] absent)\n",
+				GB_KUSER_PML5_IDX);
+			return 0;
+		}
+		p4d_tbl = (u64 *)phys_to_virt(pml5e & PTE_PFN_MASK);
+		if (READ_ONCE(p4d_tbl[GB_KUSER_PML4_IDX]) != 0) {
+			pr_warn("glassbone: KUSER_SHARED_DATA skipped (L5 slot %llu busy, KASAN?)\n",
+				GB_KUSER_PML4_IDX);
+			return 0;
+		}
+	} else {
+		if (READ_ONCE(init_pgd[GB_KUSER_PML4_IDX]) != 0) {
+			pr_warn("glassbone: KUSER_SHARED_DATA skipped (L4 pgd[%llu] busy, KASAN?)\n",
+				GB_KUSER_PML4_IDX);
+			return 0;
+		}
+	}
+
+	gb_kuser_data_page = (u8 *)get_zeroed_page(GFP_KERNEL);
+	gb_kuser_pt_page   = (u64 *)get_zeroed_page(GFP_KERNEL);
+	gb_kuser_pd_page   = (u64 *)get_zeroed_page(GFP_KERNEL);
+	gb_kuser_pdpt_page = (u64 *)get_zeroed_page(GFP_KERNEL);
+	if (!gb_kuser_data_page || !gb_kuser_pt_page ||
+	    !gb_kuser_pd_page || !gb_kuser_pdpt_page) {
+		free_page((unsigned long)gb_kuser_data_page);
+		free_page((unsigned long)gb_kuser_pt_page);
+		free_page((unsigned long)gb_kuser_pd_page);
+		free_page((unsigned long)gb_kuser_pdpt_page);
+		gb_kuser_data_page = NULL;
+		gb_kuser_pt_page = NULL;
+		gb_kuser_pd_page = NULL;
+		gb_kuser_pdpt_page = NULL;
+		return -ENOMEM;
+	}
+
+	gb_kuser_populate_static(gb_kuser_data_page);
+	gb_kuser_update_times();
+
+	/* Read-only, supervisor-only, non-executable, global leaf PTE */
+	pte_entry = pte_val(pfn_pte(PFN_DOWN(__pa(gb_kuser_data_page)),
+				    __pgprot(_PAGE_PRESENT | _PAGE_ACCESSED |
+					     _PAGE_GLOBAL | _PAGE_NX)));
+	pmd_entry = pte_val(pfn_pte(PFN_DOWN(__pa(gb_kuser_pt_page)),
+				    __pgprot(_PAGE_PRESENT | _PAGE_RW |
+					     _PAGE_ACCESSED | _PAGE_DIRTY)));
+	pud_entry = pte_val(pfn_pte(PFN_DOWN(__pa(gb_kuser_pd_page)),
+				    __pgprot(_PAGE_PRESENT | _PAGE_RW |
+					     _PAGE_ACCESSED | _PAGE_DIRTY)));
+	pml4_entry = pte_val(pfn_pte(PFN_DOWN(__pa(gb_kuser_pdpt_page)),
+				     __pgprot(_PAGE_PRESENT | _PAGE_RW |
+					      _PAGE_ACCESSED | _PAGE_DIRTY)));
+
+	gb_kuser_pt_page[0] = pte_entry;
+	gb_kuser_pd_page[0] = pmd_entry;
+	gb_kuser_pdpt_page[0] = pud_entry;
+	gb_kuser_pml4_val = pml4_entry;
+	smp_wmb();
+
+	if (gb_kuser_l5_mapped) {
+		u64 pml5e = READ_ONCE(init_pgd[GB_KUSER_PML5_IDX]);
+		u64 *p4d_tbl = (u64 *)phys_to_virt(pml5e & PTE_PFN_MASK);
+
+		WRITE_ONCE(p4d_tbl[GB_KUSER_PML4_IDX], pml4_entry);
+	} else {
+		WRITE_ONCE(init_pgd[GB_KUSER_PML4_IDX], pml4_entry);
+		gb_kuser_sync_all_mm(0, pml4_entry);
+	}
+
+	on_each_cpu(gb_kuser_flush_tlb_ipi, NULL, 1);
+	WRITE_ONCE(gb_kuser_mapped, true);
+
+	timer_setup(&gb_kuser_timer, gb_kuser_timer_cb, 0);
+	mod_timer(&gb_kuser_timer, jiffies + msecs_to_jiffies(10));
+
+	if (copy_from_kernel_nofault(&verify_major,
+				     (const void *)(uintptr_t)(GB_KUSER_SHARED_VA + 0x26C),
+				     sizeof(verify_major)) == 0 &&
+	    copy_from_kernel_nofault(&verify_build,
+				     (const void *)(uintptr_t)(GB_KUSER_SHARED_VA + 0x260),
+				     sizeof(verify_build)) == 0) {
+		pr_info("glassbone: mapped Ring-0 KUSER_SHARED_DATA at 0x%llx (%s, NtMajor=%u Build=%u)\n",
+			GB_KUSER_SHARED_VA,
+			gb_kuser_l5_mapped ? "5-level" : "4-level",
+			verify_major, verify_build);
+	} else {
+		pr_warn("glassbone: KUSER_SHARED_DATA verify read failed at 0x%llx\n",
+			GB_KUSER_SHARED_VA);
+	}
+	return 0;
+}
+
+static void gb_kuser_shared_exit(void)
+{
+	if (!gb_kuser_mapped)
+		return;
+
+	WRITE_ONCE(gb_kuser_mapped, false);
+	timer_delete_sync(&gb_kuser_timer);
+
+	if (gb_init_mm && gb_init_mm->pgd) {
+		u64 *init_pgd = (u64 *)gb_init_mm->pgd;
+
+		if (gb_kuser_l5_mapped) {
+			u64 pml5e = READ_ONCE(init_pgd[GB_KUSER_PML5_IDX]);
+
+			if (pml5e & _PAGE_PRESENT) {
+				u64 *p4d_tbl = (u64 *)phys_to_virt(pml5e & PTE_PFN_MASK);
+
+				if (READ_ONCE(p4d_tbl[GB_KUSER_PML4_IDX]) == gb_kuser_pml4_val)
+					WRITE_ONCE(p4d_tbl[GB_KUSER_PML4_IDX], 0);
+			}
+		} else {
+			if (READ_ONCE(init_pgd[GB_KUSER_PML4_IDX]) == gb_kuser_pml4_val)
+				WRITE_ONCE(init_pgd[GB_KUSER_PML4_IDX], 0);
+			synchronize_rcu();
+			gb_kuser_sync_all_mm(gb_kuser_pml4_val, 0);
+		}
+	}
+
+	on_each_cpu(gb_kuser_flush_tlb_ipi, NULL, 1);
+
+	free_page((unsigned long)gb_kuser_pdpt_page);
+	free_page((unsigned long)gb_kuser_pd_page);
+	free_page((unsigned long)gb_kuser_pt_page);
+	free_page((unsigned long)gb_kuser_data_page);
+	gb_kuser_pdpt_page = NULL;
+	gb_kuser_pd_page = NULL;
+	gb_kuser_pt_page = NULL;
+	gb_kuser_data_page = NULL;
+	gb_kuser_pml4_val = 0;
+}
 
 static void *gb_build_synth_pe64(u32 image_size)
 {
@@ -645,12 +963,13 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 {
 	struct gb_nt_symlink *sym, *sym_tmp;
 	struct gb_shutdown_entry *sd, *sd_tmp;
+	struct gb_nt_file_object *fobj, *fobj_tmp;
 	unsigned long flags;
 
 	/* Tear down timers, callbacks, threads, ERESOURCEs before freeing image */
 	gb_nt_exports_cleanup_driver(drv);
 
-	/* Clean up any symlinks or shutdown entries still owned by this driver */
+	/* Clean up any symlinks, shutdown entries, or open FILE_OBJECTs owned by this driver */
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	list_for_each_entry_safe(sym, sym_tmp, &gb_symlinks, list) {
 		if (sym->owner == drv) {
@@ -662,6 +981,12 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 		if (sd->owner == drv) {
 			list_del(&sd->list);
 			kfree(sd);
+		}
+	}
+	list_for_each_entry_safe(fobj, fobj_tmp, &gb_file_objs, list) {
+		if (fobj->owner == drv) {
+			list_del(&fobj->list);
+			kfree(fobj);
 		}
 	}
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
@@ -855,6 +1180,17 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 		drv_obj->DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
 		if (ndev)
 			strscpy(resp->device_name, ndev->name, sizeof(resp->device_name));
+		if (gb_trace_nt) {
+			int mj;
+
+			pr_info("glassbone[trace]: driver '%s' DeviceFlags=0x%x Unload=%px\n",
+				drv->name, drv_obj->DeviceObject->Flags, drv_obj->DriverUnload);
+			for (mj = 0; mj <= IRP_MJ_MAXIMUM_FUNCTION; mj++) {
+				if (drv_obj->MajorFunction[mj])
+					pr_info("glassbone[trace]: driver '%s' MajorFunction[0x%02x]=%px\n",
+						drv->name, mj, drv_obj->MajorFunction[mj]);
+			}
+		}
 	}
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
@@ -928,18 +1264,252 @@ int gb_host_list_drivers(struct gb_list_drivers *out)
 	return 0;
 }
 
+static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev)
+{
+	struct gb_nt_file_object *fobj;
+	unsigned long flags;
+	u32 id;
+
+	fobj = kzalloc(sizeof(*fobj), GFP_KERNEL);
+	if (!fobj)
+		return NULL;
+
+	fobj->owner = ndev->owner;
+	fobj->ndev = ndev;
+	/* Standard x64 NT FILE_OBJECT header fields */
+	*(s16 *)(fobj->fo + 0x00) = 5;    /* IO_TYPE_FILE */
+	*(s16 *)(fobj->fo + 0x02) = 216;  /* sizeof(FILE_OBJECT) */
+	*(PDEVICE_OBJECT *)(fobj->fo + 0x08) = ndev->dev_obj;
+	fobj->fo[0x42] = 1;               /* ReadAccess */
+	fobj->fo[0x43] = 1;               /* WriteAccess */
+	fobj->fo[0x45] = 1;               /* SharedRead */
+	fobj->fo[0x46] = 1;               /* SharedWrite */
+	*(u32 *)(fobj->fo + 0x48) = 0x02; /* FO_SYNCHRONOUS_IO */
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	id = gb_next_file_id++;
+	if (id == 0 || id > 0x00FFFFFFU) {
+		gb_next_file_id = 2;
+		id = 1;
+	}
+	fobj->file_id = id;
+	list_add_tail(&fobj->list, &gb_file_objs);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return fobj;
+}
+
+static struct gb_nt_file_object *gb_find_file_obj(struct gb_nt_device *ndev, u32 file_id)
+{
+	struct gb_nt_file_object *fobj, *res = NULL;
+	unsigned long flags;
+
+	if (file_id == 0)
+		return NULL;
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(fobj, &gb_file_objs, list) {
+		if (fobj->file_id == file_id && fobj->ndev == ndev) {
+			res = fobj;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return res;
+}
+
+static void gb_free_file_obj(struct gb_nt_file_object *fobj)
+{
+	unsigned long flags;
+
+	if (!fobj)
+		return;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_del(&fobj->list);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	kfree(fobj);
+}
+
+static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
+				       PDEVICE_OBJECT dev_obj,
+				       u8 major_fn,
+				       u32 ioctl_code,
+				       void *sys_buf,
+				       u32 in_len,
+				       u32 out_len,
+				       void *file_obj,
+				       ULONG_PTR *out_info)
+{
+	PDRIVER_DISPATCH dispatch;
+	IRP *irp;
+	IO_STACK_LOCATION *stack;
+	KEVENT *done_ev;
+	MDL *mdl = NULL;
+	u64 create_sec_ctx[4] = { 0 };
+	NTSTATUS st;
+	bool need_mdl = false;
+
+	if (!drv || !drv->drv_obj || !dev_obj || major_fn > IRP_MJ_MAXIMUM_FUNCTION)
+		return STATUS_INVALID_DEVICE_REQUEST;
+
+	dispatch = drv->drv_obj->MajorFunction[major_fn];
+	if (!dispatch) {
+		if (major_fn == IRP_MJ_CREATE ||
+		    major_fn == IRP_MJ_CLOSE ||
+		    major_fn == IRP_MJ_CLEANUP) {
+			if (out_info)
+				*out_info = 0;
+			return STATUS_SUCCESS;
+		}
+		return STATUS_NOT_IMPLEMENTED;
+	}
+
+	irp = kzalloc(sizeof(*irp), GFP_KERNEL);
+	stack = kzalloc(sizeof(*stack), GFP_KERNEL);
+	done_ev = kzalloc(sizeof(*done_ev), GFP_KERNEL);
+	if (!irp || !stack || !done_ev) {
+		kfree(irp);
+		kfree(stack);
+		kfree(done_ev);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	if (sys_buf) {
+		if ((major_fn == IRP_MJ_READ || major_fn == IRP_MJ_WRITE) &&
+		    (dev_obj->Flags & DO_DIRECT_IO)) {
+			need_mdl = true;
+		} else if (major_fn == IRP_MJ_DEVICE_CONTROL &&
+			   ((ioctl_code & 3U) == 1U || (ioctl_code & 3U) == 2U)) {
+			need_mdl = true;
+		}
+	}
+	if (need_mdl) {
+		mdl = kzalloc(sizeof(*mdl), GFP_KERNEL);
+		if (!mdl) {
+			kfree(irp);
+			kfree(stack);
+			kfree(done_ev);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		mdl->Size = sizeof(*mdl);
+		mdl->MdlFlags = MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED |
+				MDL_SOURCE_IS_NONPAGED_POOL;
+		mdl->MappedSystemVa = sys_buf;
+		mdl->StartVa = (PVOID)((uintptr_t)sys_buf & PAGE_MASK);
+		mdl->ByteOffset = (ULONG)((uintptr_t)sys_buf & ~PAGE_MASK);
+		mdl->ByteCount = (major_fn == IRP_MJ_WRITE) ? in_len : out_len;
+	}
+
+	done_ev->Header.Type = NotificationEvent;
+	done_ev->Header.SignalState = 0;
+
+	stack->MajorFunction = major_fn;
+	stack->DeviceObject = dev_obj;
+	stack->FileObject = file_obj;
+
+	if (major_fn == IRP_MJ_DEVICE_CONTROL) {
+		stack->Parameters.DeviceIoControl.IoControlCode = ioctl_code;
+		stack->Parameters.DeviceIoControl.InputBufferLength = in_len;
+		stack->Parameters.DeviceIoControl.OutputBufferLength = out_len;
+		stack->Parameters.DeviceIoControl.Type3InputBuffer = sys_buf;
+	} else if (major_fn == IRP_MJ_READ) {
+		stack->Parameters.ReadWrite.Length = out_len;
+		stack->Parameters.ReadWrite.Key = 0;
+		stack->Parameters.ReadWrite.ByteOffset = 0;
+	} else if (major_fn == IRP_MJ_WRITE) {
+		stack->Parameters.ReadWrite.Length = in_len;
+		stack->Parameters.ReadWrite.Key = 0;
+		stack->Parameters.ReadWrite.ByteOffset = 0;
+	} else if (major_fn == IRP_MJ_CREATE) {
+		stack->Parameters.Others.Arg1 = create_sec_ctx;
+	}
+
+	irp->Type = 6; /* IO_TYPE_IRP */
+	irp->Size = sizeof(*irp);
+	irp->MdlAddress = mdl;
+	irp->AssociatedIrp.SystemBuffer = sys_buf;
+	irp->UserBuffer = sys_buf;
+	irp->UserEvent = done_ev;
+	irp->RequestorMode = UserMode;
+	irp->StackCount = 1;
+	irp->CurrentLocation = 1;
+	irp->Tail.CurrentStackLocation = stack;
+	irp->Tail.OriginalFileObject = file_obj;
+	irp->IoStatus.Status = STATUS_NOT_IMPLEMENTED;
+	irp->IoStatus.Information = 0;
+
+	gb_active_drv = drv;
+	mutex_unlock(&gb_host_lock);
+	st = (NTSTATUS)gb_win64_call2(dispatch,
+				      (u64)(uintptr_t)dev_obj,
+				      (u64)(uintptr_t)irp);
+	if (st == STATUS_PENDING) {
+		unsigned long deadline = jiffies + msecs_to_jiffies(15000);
+
+		while (READ_ONCE(done_ev->Header.SignalState) == 0) {
+			if (signal_pending(current) || time_after(jiffies, deadline))
+				break;
+			msleep_interruptible(1);
+		}
+		if (READ_ONCE(done_ev->Header.SignalState) != 0)
+			st = irp->IoStatus.Status;
+		else
+			st = STATUS_TIMEOUT;
+	}
+	mutex_lock(&gb_host_lock);
+	gb_active_drv = NULL;
+
+	if (out_info)
+		*out_info = irp->IoStatus.Information;
+
+	/* Only free IRP structures if the driver is no longer holding a pending IRP */
+	if (st != STATUS_TIMEOUT) {
+		kfree(mdl);
+		kfree(done_ev);
+		kfree(stack);
+		kfree(irp);
+	}
+	return st;
+}
+
 int gb_host_device_ioctl(struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf)
 {
 	struct gb_nt_device *ndev;
 	struct gb_loaded_driver *drv;
-	PDRIVER_DISPATCH dispatch;
-	IRP irp;
-	IO_STACK_LOCATION stack;
+	struct gb_nt_file_object *fobj = NULL;
+	u8 fallback_fo[216] = { 0 };
+	void *fo_ptr;
 	void *sys_buf = NULL;
-	size_t sys_len;
+	size_t sys_len = 0;
+	u32 irp_op = req->reserved & GB_IRP_OP_MASK;
+	u32 file_id = req->reserved >> GB_IRP_FILE_ID_SHIFT;
+	u8 major_fn;
+	ULONG_PTR info = 0;
 	unsigned long flags;
 	NTSTATUS st;
+
+	switch (irp_op) {
+	case GB_IRP_OP_IOCTL:
+		major_fn = IRP_MJ_DEVICE_CONTROL;
+		break;
+	case GB_IRP_OP_CREATE:
+		major_fn = IRP_MJ_CREATE;
+		break;
+	case GB_IRP_OP_CLOSE:
+		major_fn = IRP_MJ_CLOSE;
+		break;
+	case GB_IRP_OP_READ:
+		major_fn = IRP_MJ_READ;
+		break;
+	case GB_IRP_OP_WRITE:
+		major_fn = IRP_MJ_WRITE;
+		break;
+	case GB_IRP_OP_CLEANUP:
+		major_fn = IRP_MJ_CLEANUP;
+		break;
+	default:
+		return -EINVAL;
+	}
 
 	mutex_lock(&gb_host_lock);
 	spin_lock_irqsave(&gb_registry_lock, flags);
@@ -951,62 +1521,84 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	}
 
 	drv = ndev->owner;
-	dispatch = drv->drv_obj->MajorFunction[IRP_MJ_DEVICE_CONTROL];
-	if (!dispatch) {
+
+	if (irp_op == GB_IRP_OP_CREATE) {
+		fobj = gb_alloc_file_obj(ndev);
+		if (!fobj) {
+			mutex_unlock(&gb_host_lock);
+			return -ENOMEM;
+		}
+		fo_ptr = fobj->fo;
+	} else {
+		fobj = gb_find_file_obj(ndev, file_id);
+		if (fobj) {
+			fo_ptr = fobj->fo;
+		} else {
+			*(s16 *)(fallback_fo + 0x00) = 5;
+			*(s16 *)(fallback_fo + 0x02) = 216;
+			*(PDEVICE_OBJECT *)(fallback_fo + 0x08) = ndev->dev_obj;
+			fo_ptr = fallback_fo;
+		}
+	}
+
+	if (irp_op == GB_IRP_OP_IOCTL || irp_op == GB_IRP_OP_READ || irp_op == GB_IRP_OP_WRITE) {
+		sys_len = max_t(size_t, req->in_len, req->out_len);
+		if (sys_len > 0) {
+			sys_buf = kzalloc(sys_len, GFP_KERNEL);
+			if (!sys_buf) {
+				mutex_unlock(&gb_host_lock);
+				return -ENOMEM;
+			}
+			if (in_buf && req->in_len > 0)
+				memcpy(sys_buf, in_buf, req->in_len);
+		}
+	}
+
+	if (irp_op == GB_IRP_OP_CLOSE) {
+		/* Standard NT teardown order: IRP_MJ_CLEANUP followed by IRP_MJ_CLOSE */
+		if (drv->drv_obj->MajorFunction[IRP_MJ_CLEANUP])
+			gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLEANUP,
+					       0, NULL, 0, 0, fo_ptr, NULL);
+		st = gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLOSE,
+					    0, NULL, 0, 0, fo_ptr, &info);
+		if (fobj)
+			gb_free_file_obj(fobj);
+	} else {
+		st = gb_dispatch_single_irp(drv, ndev->dev_obj, major_fn,
+					    req->ioctl_code, sys_buf,
+					    req->in_len, req->out_len,
+					    fo_ptr, &info);
+		if (irp_op == GB_IRP_OP_CREATE && !NT_SUCCESS(st)) {
+			gb_free_file_obj(fobj);
+			fobj = NULL;
+		}
+	}
+
+	if (gb_trace_nt) {
+		pr_info("glassbone[trace]: IRP mj=0x%02x dev='%s' code=0x%x in=%u out=%u fid=%u -> st=0x%08x info=%llu\n",
+			major_fn, ndev->name, req->ioctl_code, req->in_len, req->out_len,
+			fobj ? fobj->file_id : file_id, (u32)st, (u64)info);
+	}
+
+	if (st == STATUS_NOT_IMPLEMENTED && !drv->drv_obj->MajorFunction[major_fn]) {
+		kfree(sys_buf);
 		mutex_unlock(&gb_host_lock);
 		return -EOPNOTSUPP;
 	}
 
-	sys_len = max_t(size_t, req->in_len, req->out_len);
-	if (sys_len > 0) {
-		sys_buf = kzalloc(sys_len, GFP_KERNEL);
-		if (!sys_buf) {
-			mutex_unlock(&gb_host_lock);
-			return -ENOMEM;
-		}
-		if (in_buf && req->in_len > 0)
-			memcpy(sys_buf, in_buf, req->in_len);
-	}
-
-	memset(&irp, 0, sizeof(irp));
-	memset(&stack, 0, sizeof(stack));
-
-	stack.MajorFunction = IRP_MJ_DEVICE_CONTROL;
-	stack.DeviceObject = ndev->dev_obj;
-	stack.Parameters.DeviceIoControl.IoControlCode = req->ioctl_code;
-	stack.Parameters.DeviceIoControl.InputBufferLength = req->in_len;
-	stack.Parameters.DeviceIoControl.OutputBufferLength = req->out_len;
-	stack.Parameters.DeviceIoControl.Type3InputBuffer = sys_buf;
-
-	irp.Type = 6; /* IO_TYPE_IRP */
-	irp.Size = sizeof(irp);
-	irp.AssociatedIrp.SystemBuffer = sys_buf;
-	irp.UserBuffer = sys_buf;
-	irp.StackCount = 1;
-	irp.CurrentLocation = 1;
-	irp.Tail.CurrentStackLocation = &stack;
-	irp.IoStatus.Status = STATUS_NOT_IMPLEMENTED;
-	irp.IoStatus.Information = 0;
-
-	{
-		PDEVICE_OBJECT dev_obj = ndev->dev_obj;
-
-		gb_active_drv = drv;
-		mutex_unlock(&gb_host_lock);
-		st = (NTSTATUS)gb_win64_call2(dispatch,
-					      (u64)(uintptr_t)dev_obj,
-					      (u64)(uintptr_t)&irp);
-		mutex_lock(&gb_host_lock);
-		gb_active_drv = NULL;
-	}
-
 	req->nt_status = st;
-	req->bytes_returned = (u32)min_t(ULONG_PTR, irp.IoStatus.Information, req->out_len);
+	if (irp_op == GB_IRP_OP_CREATE) {
+		req->bytes_returned = fobj ? fobj->file_id : 0;
+	} else if (irp_op == GB_IRP_OP_WRITE) {
+		req->bytes_returned = (u32)min_t(ULONG_PTR, info, req->in_len);
+	} else {
+		req->bytes_returned = (u32)min_t(ULONG_PTR, info, req->out_len);
+		if (out_buf && req->bytes_returned > 0 && sys_buf)
+			memcpy(out_buf, sys_buf, req->bytes_returned);
+	}
 
-	if (out_buf && req->bytes_returned > 0 && sys_buf)
-		memcpy(out_buf, sys_buf, req->bytes_returned);
-
-	kfree(sys_buf);
+	if (st != STATUS_TIMEOUT)
+		kfree(sys_buf);
 	mutex_unlock(&gb_host_lock);
 	return 0;
 }
@@ -1032,6 +1624,15 @@ int gb_driver_host_init(void)
 		gb_synth_ntoskrnl = NULL;
 		gb_synth_hal = NULL;
 		return -ENOMEM;
+	}
+
+	rc = gb_kuser_shared_init();
+	if (rc) {
+		vfree(gb_synth_ntoskrnl);
+		vfree(gb_synth_hal);
+		gb_synth_ntoskrnl = NULL;
+		gb_synth_hal = NULL;
+		return rc;
 	}
 
 	return gb_nt_exports_init();
@@ -1061,6 +1662,7 @@ void gb_driver_host_exit(void)
 	mutex_unlock(&gb_host_lock);
 
 	gb_nt_exports_exit();
+	gb_kuser_shared_exit();
 	vfree(gb_synth_ntoskrnl);
 	vfree(gb_synth_hal);
 	gb_synth_ntoskrnl = NULL;

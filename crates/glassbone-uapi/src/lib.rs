@@ -20,6 +20,21 @@ pub const GB_SCMD_OP_LOAD_DRIVER: u16 = 1;
 pub const GB_SCMD_OP_UNLOAD_DRIVER: u16 = 2;
 pub const GB_SCMD_OP_DEVICE_IOCTL: u16 = 3;
 
+/* WDM IRP major operation selector packed into GbDeviceIoctl.reserved / GbScmdReqHeader.flags */
+pub const GB_IRP_OP_IOCTL: u32 = 0; // IRP_MJ_DEVICE_CONTROL
+pub const GB_IRP_OP_CREATE: u32 = 1; // IRP_MJ_CREATE
+pub const GB_IRP_OP_CLOSE: u32 = 2; // IRP_MJ_CLOSE (+ IRP_MJ_CLEANUP)
+pub const GB_IRP_OP_READ: u32 = 3; // IRP_MJ_READ
+pub const GB_IRP_OP_WRITE: u32 = 4; // IRP_MJ_WRITE
+pub const GB_IRP_OP_CLEANUP: u32 = 5; // IRP_MJ_CLEANUP
+pub const GB_IRP_OP_MASK: u32 = 0xFF;
+pub const GB_IRP_FILE_ID_SHIFT: u32 = 8;
+
+#[inline]
+pub const fn gb_irp_pack_flags(op: u32, file_id: u32) -> u32 {
+    (op & GB_IRP_OP_MASK) | (file_id & 0x00FF_FFFF).wrapping_shl(GB_IRP_FILE_ID_SHIFT)
+}
+
 /* Windows 10/11 x64 NT System Service Numbers (SSNs) */
 pub const NT_SSN_READ_FILE: u32 = 0x0006;
 pub const NT_SSN_DEVICE_IO_CONTROL_FILE: u32 = 0x0007;

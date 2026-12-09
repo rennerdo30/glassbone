@@ -72,16 +72,30 @@ struct gb_list_drivers {
 	struct gb_driver_info drivers[GLASSBONE_MAX_DRIVERS];
 };
 
+/*
+ * WDM IRP major operation selector packed into gb_device_ioctl.reserved:
+ *   bits [7:0]  = GB_IRP_OP_* (0 defaults to IRP_MJ_DEVICE_CONTROL)
+ *   bits [31:8] = per-open FILE_OBJECT id returned by GB_IRP_OP_CREATE (0 = none)
+ */
+#define GB_IRP_OP_IOCTL                 0U /* IRP_MJ_DEVICE_CONTROL */
+#define GB_IRP_OP_CREATE                1U /* IRP_MJ_CREATE */
+#define GB_IRP_OP_CLOSE                 2U /* IRP_MJ_CLOSE (+ IRP_MJ_CLEANUP) */
+#define GB_IRP_OP_READ                  3U /* IRP_MJ_READ */
+#define GB_IRP_OP_WRITE                 4U /* IRP_MJ_WRITE */
+#define GB_IRP_OP_CLEANUP               5U /* IRP_MJ_CLEANUP */
+#define GB_IRP_OP_MASK                  0xFFU
+#define GB_IRP_FILE_ID_SHIFT            8U
+
 struct gb_device_ioctl {
 	char device_name[GLASSBONE_MAX_NAME]; /* e.g. "\Device\GlassboneHello" */
 	__u32 ioctl_code;                     /* Windows CTL_CODE */
 	__u32 in_len;
 	__u64 in_ptr;                         /* userspace input buffer */
 	__u32 out_len;                        /* in: output buffer capacity */
-	__u32 bytes_returned;                 /* out: IoStatus.Information */
+	__u32 bytes_returned;                 /* out: IoStatus.Information (or file_id on CREATE) */
 	__u64 out_ptr;                        /* userspace output buffer */
 	__s32 nt_status;                      /* out: IoStatus.Status / return */
-	__u32 reserved;
+	__u32 reserved;                       /* in: (file_id << 8) | GB_IRP_OP_* */
 };
 
 /*

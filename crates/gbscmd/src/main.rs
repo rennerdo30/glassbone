@@ -8,13 +8,13 @@
 
 use core::ffi::{c_char, c_int, c_ulong, c_void};
 use glassbone_uapi::{
-    GB_SCMD_MAGIC, GB_SCMD_OP_DEVICE_IOCTL, GB_SCMD_OP_LOAD_DRIVER, GB_SCMD_OP_PING,
-    GB_SCMD_OP_UNLOAD_DRIVER, GB_SCMD_VERSION, GLASSBONE_IOC_DEVICE_IOCTL,
-    GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IMAGE_SZ,
-    GLASSBONE_MAX_IOCTL_BUF, GLASSBONE_MAX_NAME, GLASSBONE_SCMD_MAX_PATH, GLASSBONE_SCMD_SOCK_PATH,
-    GbDeviceIoctl, GbLoadDriver, GbScmdReqHeader, GbScmdRespHeader, GbUnloadDriver,
-    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, copy_str_to_fixed,
-    fixed_bytes_to_str,
+    GB_IRP_OP_CREATE, GB_IRP_OP_MASK, GB_IRP_OP_WRITE, GB_SCMD_MAGIC, GB_SCMD_OP_DEVICE_IOCTL,
+    GB_SCMD_OP_LOAD_DRIVER, GB_SCMD_OP_PING, GB_SCMD_OP_UNLOAD_DRIVER, GB_SCMD_VERSION,
+    GLASSBONE_IOC_DEVICE_IOCTL, GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER,
+    GLASSBONE_MAX_IMAGE_SZ, GLASSBONE_MAX_IOCTL_BUF, GLASSBONE_MAX_NAME, GLASSBONE_SCMD_MAX_PATH,
+    GLASSBONE_SCMD_SOCK_PATH, GbDeviceIoctl, GbLoadDriver, GbScmdReqHeader, GbScmdRespHeader,
+    GbUnloadDriver, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    copy_str_to_fixed, fixed_bytes_to_str,
 };
 use std::env;
 use std::ffi::CString;
@@ -80,18 +80,20 @@ impl DeviceBackend {
     }
 
     fn with_dev_fd<R>(&self, f: impl FnOnce(c_int) -> R) -> Result<R, i32> {
-        let mut guard = self.dev_file.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.device_path)
-            {
-                Ok(file) => *guard = Some(file),
-                Err(e) => return Err(e.raw_os_error().unwrap_or(ENOENT)),
+        let fd = {
+            let mut guard = self.dev_file.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.device_path)
+                {
+                    Ok(file) => *guard = Some(file),
+                    Err(e) => return Err(e.raw_os_error().unwrap_or(ENOENT)),
+                }
             }
-        }
-        let fd = guard.as_ref().unwrap().as_raw_fd();
+            guard.as_ref().unwrap().as_raw_fd()
+        };
         Ok(f(fd))
     }
 
@@ -312,6 +314,7 @@ impl DeviceBackend {
         &self,
         peer: UCred,
         device_name: &str,
+        irp_flags: u32,
         ioctl_code: u32,
         in_buf: &[u8],
         out_len: usize,
@@ -323,13 +326,36 @@ impl DeviceBackend {
         {
             return (err_resp(EINVAL, STATUS_INVALID_PARAMETER), Vec::new());
         }
+        let irp_op = irp_flags & GB_IRP_OP_MASK;
         if self.dry_run {
+            if irp_op == GB_IRP_OP_CREATE {
+                let resp = GbScmdRespHeader {
+                    magic: GB_SCMD_MAGIC,
+                    errno: 0,
+                    nt_status: STATUS_SUCCESS,
+                    driver_id: 1, // synthetic file_id
+                    dev_name_len: 0,
+                    out_bytes: 0,
+                };
+                return (resp, Vec::new());
+            }
+            if irp_op == GB_IRP_OP_WRITE {
+                let resp = GbScmdRespHeader {
+                    magic: GB_SCMD_MAGIC,
+                    errno: 0,
+                    nt_status: STATUS_SUCCESS,
+                    driver_id: in_buf.len() as u32,
+                    dev_name_len: 0,
+                    out_bytes: 0,
+                };
+                return (resp, Vec::new());
+            }
             let echo = in_buf.iter().take(out_len).copied().collect::<Vec<u8>>();
             let resp = GbScmdRespHeader {
                 magic: GB_SCMD_MAGIC,
                 errno: 0,
                 nt_status: STATUS_SUCCESS,
-                driver_id: 0,
+                driver_id: echo.len() as u32,
                 dev_name_len: 0,
                 out_bytes: echo.len() as u32,
             };
@@ -353,7 +379,7 @@ impl DeviceBackend {
                 out_buf.as_mut_ptr() as u64
             },
             nt_status: 0,
-            reserved: 0,
+            reserved: irp_flags,
         };
         copy_str_to_fixed(&mut req.device_name, device_name);
         let res = self.with_dev_fd(|fd| {
@@ -366,22 +392,22 @@ impl DeviceBackend {
         });
         match res {
             Ok(Ok(())) => {
-                let n = (req.bytes_returned as usize).min(out_buf.len());
-                out_buf.truncate(n);
+                let wire_out = (req.bytes_returned as usize).min(out_buf.len());
+                out_buf.truncate(wire_out);
                 let resp = GbScmdRespHeader {
                     magic: GB_SCMD_MAGIC,
                     errno: 0,
                     nt_status: req.nt_status,
-                    driver_id: 0,
+                    driver_id: req.bytes_returned,
                     dev_name_len: 0,
-                    out_bytes: n as u32,
+                    out_bytes: wire_out as u32,
                 };
                 (resp, out_buf)
             }
             Ok(Err(errno)) | Err(errno) => {
                 eprintln!(
-                    "[gbscmd] uid={} pid={} DEVICE_IOCTL '{}' code={:#x} -> FAIL errno={}",
-                    peer.uid, peer.pid, device_name, ioctl_code, errno
+                    "[gbscmd] uid={} pid={} DEVICE_IRP(op={}) '{}' code={:#x} -> FAIL errno={}",
+                    peer.uid, peer.pid, irp_op, device_name, ioctl_code, errno
                 );
                 (err_resp(errno, req.nt_status), Vec::new())
             }
@@ -416,8 +442,8 @@ fn read_peer_cred(stream: &UnixStream) -> UCred {
 }
 
 fn handle_client(mut stream: UnixStream, backend: &DeviceBackend) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let peer = read_peer_cred(&stream);
 
     let mut hdr_buf = [0u8; GbScmdReqHeader::SIZE];
@@ -510,6 +536,7 @@ fn handle_client(mut stream: UnixStream, backend: &DeviceBackend) {
             let (resp, out) = backend.handle_device_ioctl(
                 peer,
                 name,
+                req.flags,
                 req.ioctl_code,
                 &payload,
                 req.out_len as usize,
