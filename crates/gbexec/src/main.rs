@@ -88,7 +88,41 @@ const SYS_RT_SIGPROCMASK: i64 = 14;
 const SYS_SIGALTSTACK: i64 = 131;
 const SYS_ARCH_PRCTL: i64 = 158;
 const SYS_GETTID: i64 = 186;
+const SYS_CLOCK_GETTIME: i64 = 228;
+const CLOCK_MONOTONIC: i64 = 1;
 const ARCH_SET_GS: u64 = 0x1001;
+
+/// Async-signal-safe monotonic nanosecond timestamp for exception-loop detection.
+#[inline]
+unsafe fn monotonic_ns_signal_safe() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_CLOCK_GETTIME,
+            CLOCK_MONOTONIC as usize,
+            (&mut ts as *mut Timespec) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
 
 const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
 const PR_SYS_DISPATCH_OFF: u64 = 0;
@@ -478,13 +512,30 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             core::sync::atomic::AtomicU64::new(0);
         static LAST_EXC32_RSP: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
+        static LAST_EXC32_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         static REPEAT_EXC32_CNT: AtomicU32 = AtomicU32::new(0);
-        let same_site = LAST_EXC32_RIP.swap(rip, Ordering::Relaxed) == rip
-            && LAST_EXC32_RSP.swap(rsp, Ordering::Relaxed) == rsp;
+        let is_intentional_trap =
+            (sig == 5 && rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC })
+                || (sig == SIGSEGV
+                    && cr2 == 0
+                    && err == 0
+                    && unsafe { is_privileged_x86_instruction(rip, false) });
+        let same_site = if is_intentional_trap {
+            false
+        } else {
+            let now_ns = unsafe { monotonic_ns_signal_safe() };
+            let prev_ns = LAST_EXC32_NS.swap(now_ns, Ordering::Relaxed);
+            let prev_rip = LAST_EXC32_RIP.swap(rip, Ordering::Relaxed);
+            let prev_rsp = LAST_EXC32_RSP.swap(rsp, Ordering::Relaxed);
+            let rapid_repeat = now_ns == 0 || now_ns.saturating_sub(prev_ns) < 100_000_000;
+            rapid_repeat && prev_rip == rip && prev_rsp == rsp
+        };
         let rep = if same_site {
             REPEAT_EXC32_CNT.fetch_add(1, Ordering::Relaxed) + 1
         } else {
-            REPEAT_EXC32_CNT.store(0, Ordering::Relaxed);
+            if !is_intentional_trap {
+                REPEAT_EXC32_CNT.store(0, Ordering::Relaxed);
+            }
             0
         };
         if rep < 64 {
@@ -620,19 +671,32 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
     {
         static LAST_EXC_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         static LAST_EXC_RSP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        static LAST_EXC_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         static REPEAT_EXC_CNT: AtomicU32 = AtomicU32::new(0);
-        // Intentional software traps (int 0x2d / int 0x2c / int3) advance RIP and may legitimately
-        // fire periodically from the same loop site (e.g. watchdog/heartbeat threads), so never
-        // trip the stuck-fault repeat breaker on them.
+        // Intentional software traps (int 0x2d / int 0x2c / int3) and privileged-instruction
+        // SEH/VEH probes (e.g. `mov rax, cr2` inside `__try/__except`) legitimately fire
+        // periodically from the same loop site; likewise, faults separated by >100 ms are not
+        // tight stuck-fault loops and must reset the repeat counter.
         let is_sw_trap = (sig == SIGSEGV
             && cr2 == 0
             && rip > 0x1_0000
             && matches!(err, 0x16A | 0x162 | 0x14A)
             && unsafe { *(rip as *const u8) == 0xCD })
+            || (sig == SIGSEGV
+                && cr2 == 0
+                && err == 0
+                && unsafe { is_privileged_x86_instruction(rip, true) })
             || (sig == 5 && rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC });
-        let same_site = !is_sw_trap
-            && LAST_EXC_RIP.swap(rip, Ordering::Relaxed) == rip
-            && LAST_EXC_RSP.swap(rsp, Ordering::Relaxed) == rsp;
+        let same_site = if is_sw_trap {
+            false
+        } else {
+            let now_ns = unsafe { monotonic_ns_signal_safe() };
+            let prev_ns = LAST_EXC_NS.swap(now_ns, Ordering::Relaxed);
+            let prev_rip = LAST_EXC_RIP.swap(rip, Ordering::Relaxed);
+            let prev_rsp = LAST_EXC_RSP.swap(rsp, Ordering::Relaxed);
+            let rapid_repeat = now_ns == 0 || now_ns.saturating_sub(prev_ns) < 100_000_000;
+            rapid_repeat && prev_rip == rip && prev_rsp == rsp
+        };
         let rep = if same_site {
             REPEAT_EXC_CNT.fetch_add(1, Ordering::Relaxed) + 1
         } else {
