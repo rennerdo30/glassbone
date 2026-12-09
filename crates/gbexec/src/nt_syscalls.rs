@@ -6,16 +6,20 @@
 //! dispatcher works across Windows builds without hardcoded syscall numbers.
 
 use crate::runtime::{
-    _exit, MAIN_EXE_PATH, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE,
-    TRACE_SYSCALLS, getpid, handle_nt_alloc_vm, handle_nt_alloc_vm_aligned, handle_nt_free_vm,
-    handle_nt_protect_vm, invoke_kernel_nt_syscall, mmap, munmap, syscall,
+    _exit, GB_FD, MAIN_EXE_PATH, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE,
+    TRACE_SYSCALLS, WOW64_MODE, getpid, handle_nt_alloc_vm, handle_nt_alloc_vm_ex,
+    handle_nt_free_vm, handle_nt_protect_vm, invoke_kernel_nt_syscall, ioctl, is_guard_page,
+    lookup_vm_reservation, mmap, munmap, syscall,
 };
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, NT_SSN_DELAY_EXECUTION,
-    NT_SSN_QUERY_PERFORMANCE_COUNTER,
+    GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, GLASSBONE_IOC_DEVICE_IOCTL,
+    GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER,
+    GLASSBONE_MAX_IOCTL_BUF, GLASSBONE_MAX_NAME, GbDeviceIoctl, GbDriverInfo, GbListDrivers,
+    GbLoadDriver, GbUnloadDriver, NT_SSN_DELAY_EXECUTION, NT_SSN_QUERY_PERFORMANCE_COUNTER,
+    copy_str_to_fixed, fixed_bytes_to_str,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -277,7 +281,190 @@ pub fn unregister_thread_teb(tid: u32) {
     with_nt(|st| {
         st.thread_tebs.retain(|(t, _)| *t != tid);
         st.thread_sync.remove(&tid);
+        st.thread_dr.remove(&tid);
+        st.thread_ctx64.remove(&tid);
+        st.thread_wow64_ctx.remove(&tid);
     });
+}
+
+/// Resolve a thread handle (`-2` / `NtCurrentThread`, or `NtObject::Thread`) into
+/// `(tid, is_current_thread)`.
+pub fn resolve_thread_handle_tid(h: u64) -> Option<(u32, bool)> {
+    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+    if h == u64::MAX - 1 || h == 0xFFFF_FFFE {
+        return Some((cur_tid, true));
+    }
+    let tid = with_nt(|st| match st.handles.get(&h) {
+        Some(NtObject::Thread { tid, .. }) => Some(*tid),
+        _ => None,
+    })?;
+    Some((tid, tid == cur_tid))
+}
+
+pub fn get_thread_dr(tid: u32) -> [u64; 6] {
+    with_nt(|st| st.thread_dr.get(&tid).copied().unwrap_or([0u64; 6]))
+}
+
+pub fn save_thread_ctx64(tid: u32, ctx_bytes: &[u8]) {
+    if ctx_bytes.len() < 0x4D0 {
+        return;
+    }
+    with_nt(|st| {
+        st.thread_ctx64.insert(tid, ctx_bytes[..0x4D0].to_vec());
+    });
+}
+
+pub fn take_pending_thread_ctx64(tid: u32) -> Option<Vec<u8>> {
+    with_nt(|st| st.thread_ctx64.get(&tid).cloned())
+}
+
+/// Populate a 64-bit `CONTEXT` (0x4D0 bytes) for another thread from saved `thread_ctx64`,
+/// `thread_wow64_ctx`, `thread_tebs`, and `thread_dr`.
+pub fn get_remote_thread_ctx64(tid: u32, dst: *mut u8, req_flags: u32) -> i32 {
+    if dst.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (saved64, saved32, teb_opt, drs) = with_nt(|st| {
+        let s64 = st.thread_ctx64.get(&tid).cloned();
+        let s32 = st.thread_wow64_ctx.get(&tid).cloned();
+        let teb = st
+            .thread_tebs
+            .iter()
+            .find(|(t, _)| *t == tid)
+            .map(|(_, addr)| *addr);
+        let dr = st.thread_dr.get(&tid).copied().unwrap_or([0u64; 6]);
+        (s64, s32, teb, dr)
+    });
+    let mut buf = if let Some(s) = saved64
+        && s.len() >= 0x4D0
+    {
+        s[..0x4D0].to_vec()
+    } else {
+        let mut b = vec![0u8; 0x4D0];
+        // Safe defaults: segments, EFlags=0x202, MXCSR=0x1F80, stack from TEB64 if known
+        b[0x34..0x38].copy_from_slice(&0x1F80u32.to_le_bytes());
+        b[0x38..0x3A].copy_from_slice(&0x0033u16.to_le_bytes()); // SegCs
+        b[0x3A..0x3C].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegDs
+        b[0x3C..0x3E].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegEs
+        b[0x3E..0x40].copy_from_slice(&0x0053u16.to_le_bytes()); // SegFs
+        b[0x40..0x42].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegGs
+        b[0x42..0x44].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegSs
+        b[0x44..0x48].copy_from_slice(&0x0000_0202u32.to_le_bytes()); // EFlags
+        b[0x100..0x102].copy_from_slice(&0x027Fu16.to_le_bytes()); // FltSave.ControlWord
+        b[0x118..0x11C].copy_from_slice(&0x1F80u32.to_le_bytes()); // FltSave.MxCsr
+        if let Some(teb64) = teb_opt
+            && teb64 > 0x10000
+        {
+            let stk_base = unsafe { *((teb64 as usize + 0x08) as *const u64) };
+            if stk_base > 0x10000 {
+                b[0x98..0xA0].copy_from_slice(&stk_base.saturating_sub(0x80).to_le_bytes());
+            }
+        }
+        // If WoW64 context exists, project 32-bit GPRs/EIP/ESP into 64-bit slots as well
+        if let Some(c32) = saved32
+            && c32.len() >= 0xCC
+        {
+            let r32 = |off: usize| {
+                u32::from_le_bytes([c32[off], c32[off + 1], c32[off + 2], c32[off + 3]]) as u64
+            };
+            b[0xB0..0xB8].copy_from_slice(&r32(0x9C).to_le_bytes()); // Rdi
+            b[0xA8..0xB0].copy_from_slice(&r32(0xA0).to_le_bytes()); // Rsi
+            b[0x90..0x98].copy_from_slice(&r32(0xA4).to_le_bytes()); // Rbx
+            b[0x88..0x90].copy_from_slice(&r32(0xA8).to_le_bytes()); // Rdx
+            b[0x80..0x88].copy_from_slice(&r32(0xAC).to_le_bytes()); // Rcx
+            b[0x78..0x80].copy_from_slice(&r32(0xB0).to_le_bytes()); // Rax
+            b[0xA0..0xA8].copy_from_slice(&r32(0xB4).to_le_bytes()); // Rbp
+            b[0xF8..0x100].copy_from_slice(&r32(0xB8).to_le_bytes()); // Rip
+            b[0x44..0x48].copy_from_slice(&(r32(0xC0) as u32).to_le_bytes()); // EFlags
+            b[0x98..0xA0].copy_from_slice(&r32(0xC4).to_le_bytes()); // Rsp
+        }
+        b
+    };
+
+    // Always write requested ContextFlags back
+    buf[0x30..0x34].copy_from_slice(&(req_flags | 0x0010_0000).to_le_bytes());
+    if (req_flags & 0x10) != 0 {
+        // CONTEXT_DEBUG_REGISTERS
+        buf[0x48..0x50].copy_from_slice(&drs[0].to_le_bytes());
+        buf[0x50..0x58].copy_from_slice(&drs[1].to_le_bytes());
+        buf[0x58..0x60].copy_from_slice(&drs[2].to_le_bytes());
+        buf[0x60..0x68].copy_from_slice(&drs[3].to_le_bytes());
+        buf[0x68..0x70].copy_from_slice(&drs[4].to_le_bytes());
+        buf[0x70..0x78].copy_from_slice(&drs[5].to_le_bytes());
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr(), dst, 0x4D0);
+    }
+    STATUS_SUCCESS
+}
+
+/// Merge a 64-bit `CONTEXT` (0x4D0 bytes) into a remote thread's saved context & DR0-DR7.
+pub fn set_remote_thread_ctx64(tid: u32, src: *const u8, req_flags: u32) -> i32 {
+    if src.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let src_slice = unsafe { core::slice::from_raw_parts(src, 0x4D0) };
+    with_nt(|st| {
+        if (req_flags & 0x10) != 0 {
+            let r64 = |off: usize| -> u64 {
+                u64::from_le_bytes([
+                    src_slice[off],
+                    src_slice[off + 1],
+                    src_slice[off + 2],
+                    src_slice[off + 3],
+                    src_slice[off + 4],
+                    src_slice[off + 5],
+                    src_slice[off + 6],
+                    src_slice[off + 7],
+                ])
+            };
+            st.thread_dr.insert(
+                tid,
+                [
+                    r64(0x48),
+                    r64(0x50),
+                    r64(0x58),
+                    r64(0x60),
+                    r64(0x68),
+                    r64(0x70),
+                ],
+            );
+        }
+        let entry = st
+            .thread_ctx64
+            .entry(tid)
+            .or_insert_with(|| vec![0u8; 0x4D0]);
+        if entry.len() < 0x4D0 {
+            entry.resize(0x4D0, 0);
+        }
+        entry[0x30..0x34].copy_from_slice(&src_slice[0x30..0x34]);
+        if (req_flags & 0x01) != 0 {
+            // CONTEXT_CONTROL: SegCs, SegSs, EFlags, Rsp, Rip
+            entry[0x38..0x3A].copy_from_slice(&src_slice[0x38..0x3A]);
+            entry[0x42..0x44].copy_from_slice(&src_slice[0x42..0x44]);
+            entry[0x44..0x48].copy_from_slice(&src_slice[0x44..0x48]);
+            entry[0x98..0xA0].copy_from_slice(&src_slice[0x98..0xA0]);
+            entry[0xF8..0x100].copy_from_slice(&src_slice[0xF8..0x100]);
+        }
+        if (req_flags & 0x02) != 0 {
+            // CONTEXT_INTEGER: Rax..R15 (0x78..0xF8, preserving Rsp if control not set)
+            entry[0x78..0x98].copy_from_slice(&src_slice[0x78..0x98]);
+            entry[0xA0..0xF8].copy_from_slice(&src_slice[0xA0..0xF8]);
+        }
+        if (req_flags & 0x04) != 0 {
+            // CONTEXT_SEGMENTS
+            entry[0x3A..0x42].copy_from_slice(&src_slice[0x3A..0x42]);
+        }
+        if (req_flags & 0x08) != 0 {
+            // CONTEXT_FLOATING_POINT: MxCsr + FXSAVE (512 bytes including XMM0-XMM15)
+            entry[0x34..0x38].copy_from_slice(&src_slice[0x34..0x38]);
+            entry[0x100..0x300].copy_from_slice(&src_slice[0x100..0x300]);
+        }
+        if (req_flags & 0x10) != 0 {
+            entry[0x48..0x78].copy_from_slice(&src_slice[0x48..0x78]);
+        }
+    });
+    STATUS_SUCCESS
 }
 
 pub fn register_thread_done(
@@ -870,6 +1057,10 @@ enum NtObject {
     KsecDD,
     DeviceApi,
     NullDev,
+    DriverDevice {
+        device_name: String,
+    },
+    ScmAlpcPort,
     NamedPipeRoot,
     NamedPipeServer {
         listener: Arc<UnixListener>,
@@ -971,6 +1162,10 @@ impl NtObject {
             Self::KsecDD => Self::KsecDD,
             Self::DeviceApi => Self::DeviceApi,
             Self::NullDev => Self::NullDev,
+            Self::DriverDevice { device_name } => Self::DriverDevice {
+                device_name: device_name.clone(),
+            },
+            Self::ScmAlpcPort => Self::ScmAlpcPort,
             Self::NamedPipeRoot => Self::NamedPipeRoot,
             Self::NamedPipeServer {
                 listener,
@@ -999,6 +1194,22 @@ type ThreadSyncPair = (
     Arc<(Mutex<bool>, Condvar)>,
 );
 
+#[derive(Clone)]
+struct ScmServiceEntry {
+    name: String,
+    display_name: String,
+    image_path: String,
+    service_type: u32,
+    start_type: u32,
+    current_state: u32, // 1=STOPPED, 4=RUNNING
+}
+
+#[derive(Clone)]
+enum ScmHandleKind {
+    Manager,
+    Service(String), // lowercase service name
+}
+
 struct NtState {
     handles: HashMap<u64, NtObject>,
     named_events: HashMap<String, u64>,
@@ -1021,6 +1232,8 @@ struct NtState {
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
     thread_wow64_ctx: HashMap<u32, Vec<u8>>,
+    thread_ctx64: HashMap<u32, Vec<u8>>,
+    thread_dr: HashMap<u32, [u64; 6]>,
     thread_sync: HashMap<u32, ThreadSyncPair>,
     event_wait_packets: HashMap<u64, Vec<WaitAssoc>>,
     iocp_factories: HashMap<usize, Arc<WorkerFactoryState>>,
@@ -1033,6 +1246,9 @@ struct NtState {
     evpool_base: usize,
     remote_evpools: HashMap<u32, usize>,
     exported_fds: Vec<i32>,
+    scm_services: HashMap<String, ScmServiceEntry>,
+    scm_handles: HashMap<u32, ScmHandleKind>,
+    scm_next_id: u32,
 }
 
 impl NtState {
@@ -1166,6 +1382,8 @@ impl NtState {
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
             thread_wow64_ctx: HashMap::new(),
+            thread_ctx64: HashMap::new(),
+            thread_dr: HashMap::new(),
             thread_sync: HashMap::new(),
             event_wait_packets: HashMap::new(),
             iocp_factories: HashMap::new(),
@@ -1178,6 +1396,9 @@ impl NtState {
             evpool_base: 0,
             remote_evpools: HashMap::new(),
             exported_fds: Vec::new(),
+            scm_services: HashMap::new(),
+            scm_handles: HashMap::new(),
+            scm_next_id: 1,
         }
     }
 }
@@ -1474,6 +1695,17 @@ fn read_obj_attr_path(oa: *const ObjectAttributes) -> (u64, String) {
 
 fn write_iosb(iosb: *mut IoStatusBlock, status: i32, info: usize) {
     if !iosb.is_null() {
+        // In WoW64 processes, async syscalls pass the 32-bit IO_STATUS_BLOCK32 (8 bytes)
+        // directly below 4 GB; writing 16 bytes would clobber the adjacent 8 bytes in 32-bit
+        // memory (e.g. KernelBase!__dllonexit3 critical section right after its static IOSB!).
+        if WOW64_MODE.load(Ordering::Relaxed) != 0 && (iosb as usize) < 0x1_0000_0000 {
+            let p32 = iosb as *mut u32;
+            unsafe {
+                ptr::write_unaligned(p32, status as u32);
+                ptr::write_unaligned(p32.add(1), info as u32);
+            }
+            return;
+        }
         unsafe {
             (*iosb).status = (status as u32) as usize;
             (*iosb).information = info;
@@ -1536,10 +1768,18 @@ fn resolve_ci_path(base: &Path, rel: &str) -> PathBuf {
 /// Convert an NT object path (`\??\C:\Windows\...`, `\SystemRoot\...`, `\??\Z:\...`, etc.)
 /// into a host Linux `PathBuf`, resolving `C:\Windows\*` directly into the extracted Windows ISO sysroot.
 pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
-    if raw.to_ascii_lowercase().ends_with("glassbone_umd32.dll") {
+    let raw_lc = raw.to_ascii_lowercase();
+    if raw_lc.ends_with("glassbone_umd32.dll") {
         let p = PathBuf::from("/tmp/glassbone_umd32.dll");
         if !p.exists() {
             let _ = std::fs::write(&p, crate::d3dkmt::build_glassbone_umd_pe32());
+        }
+        return p;
+    }
+    if raw_lc.ends_with("glassbone_umd64.dll") {
+        let p = PathBuf::from("/tmp/glassbone_umd64.dll");
+        if !p.exists() {
+            let _ = std::fs::write(&p, crate::d3dkmt::build_glassbone_umd_pe64());
         }
         return p;
     }
@@ -1563,6 +1803,35 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
     }
 
     let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
+
+    // Handle NT volume device paths: \Device\HarddiskVolume1\... (returned by
+    // NtQueryVirtualMemory(MemoryMappedFilenameInformation) and ProcessImageFileName).
+    if s.len() >= 22 && s[..22].eq_ignore_ascii_case("\\Device\\HarddiskVolume") {
+        let after_pfx = &s[22..];
+        let rest = match after_pfx.find(['\\', '/']) {
+            Some(idx) => after_pfx[idx + 1..].trim_start_matches(['\\', '/']),
+            None => "",
+        };
+        if rest.len() >= 7
+            && rest[..7].eq_ignore_ascii_case("Windows")
+            && (rest.len() == 7 || matches!(rest.as_bytes()[7], b'\\' | b'/'))
+            && let Some(ref wr) = win_root
+        {
+            let sub = rest[7..].trim_start_matches(['\\', '/']);
+            return resolve_ci_path(wr, sub);
+        }
+        let linux_cand = resolve_ci_path(Path::new("/"), rest);
+        if linux_cand.exists() {
+            return linux_cand;
+        }
+        if let Some(wr_parent) = win_root.as_ref().and_then(|p| p.parent()) {
+            let c_cand = resolve_ci_path(wr_parent, rest);
+            if c_cand.exists() {
+                return c_cand;
+            }
+        }
+        return linux_cand;
+    }
 
     if s.len() >= 11 && s[..11].eq_ignore_ascii_case("\\SystemRoot") {
         let rest = s[11..].trim_start_matches(['\\', '/']);
@@ -1675,6 +1944,19 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
 
     if raw_name.eq_ignore_ascii_case("\\Device\\Null") || raw_name.eq_ignore_ascii_case("NUL") {
         let h = alloc_handle(NtObject::NullDev);
+        if !out_handle.is_null() {
+            unsafe { *out_handle = h };
+        }
+        write_iosb(iosb, STATUS_SUCCESS, 1);
+        return STATUS_SUCCESS;
+    }
+
+    // Kernel driver device open (\??\<DriverDevice> or \Device\<DriverDevice>) registered
+    // in `glassbone.ko` via `IoCreateDevice` / `NtLoadDriver`.
+    if let Some(drv_dev) = find_glassbone_driver_device(&raw_name) {
+        let h = alloc_handle(NtObject::DriverDevice {
+            device_name: drv_dev,
+        });
         if !out_handle.is_null() {
             unsafe { *out_handle = h };
         }
@@ -3431,21 +3713,84 @@ fn nt_query_virtual_memory(args: &[u64; 11]) -> i32 {
         }
         return STATUS_SUCCESS;
     }
-    if class != 0 || len < 48 {
+    if class == 3 {
+        // MemoryRegionInformation (48 bytes on x64):
+        // +0x00 AllocationBase, +0x08 AllocationProtect, +0x0C RegionType (bit0=Private, bit1=Mapped, bit2=Image),
+        // +0x10 RegionSize, +0x18 CommitSize
+        if !ret_len.is_null() {
+            unsafe { *ret_len = 48 };
+        }
+        if len < 48 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let (alloc_base, alloc_prot, region_type, region_size, commit_size) =
+            if let Some((ib, isz, _)) = img_match {
+                (ib, 0x80u32, 0x04u32, isz, isz)
+            } else if let Some((rb, rlen, rprot, _, _)) = lookup_vm_reservation(base as usize) {
+                (
+                    rb as u64,
+                    rprot.max(0x04),
+                    0x01u32,
+                    rlen as u64,
+                    rlen as u64,
+                )
+            } else {
+                let mv = with_nt(|st| {
+                    st.mapped_views
+                        .iter()
+                        .find(|&(&s, &sz)| {
+                            (base as usize) >= s && (base as usize) < s.saturating_add(sz)
+                        })
+                        .map(|(&s, &sz)| (s as u64, sz as u64))
+                });
+                if let Some((ms, msz)) = mv {
+                    (ms, 0x04u32, 0x02u32, msz, msz)
+                } else {
+                    return STATUS_INVALID_PARAMETER;
+                }
+            };
+        unsafe {
+            ptr::write_bytes(out, 0, 48);
+            ptr::copy_nonoverlapping(alloc_base.to_le_bytes().as_ptr(), out, 8);
+            ptr::copy_nonoverlapping(alloc_prot.to_le_bytes().as_ptr(), out.add(8), 4);
+            ptr::copy_nonoverlapping(region_type.to_le_bytes().as_ptr(), out.add(12), 4);
+            ptr::copy_nonoverlapping(region_size.to_le_bytes().as_ptr(), out.add(16), 8);
+            ptr::copy_nonoverlapping(commit_size.to_le_bytes().as_ptr(), out.add(24), 8);
+        }
+        return STATUS_SUCCESS;
+    }
+    if class != 0 {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if len < 48 {
+        if !ret_len.is_null() {
+            unsafe { *ret_len = 48 };
+        }
         return STATUS_INFO_LENGTH_MISMATCH;
     }
+    const USER_MAX_ADDR: u64 = 0x7FFF_FFFE_0000;
+    if base >= USER_MAX_ADDR {
+        return STATUS_INVALID_PARAMETER;
+    }
 
-    // Parse /proc/self/maps to return accurate MEMORY_BASIC_INFORMATION
-    let mut region_base = base;
-    let mut alloc_base = img_match.as_ref().map(|(s, _, _)| *s).unwrap_or(base);
-    let mut region_size = 0x1000u64;
+    let mapped_match = with_nt(|st| {
+        st.mapped_views
+            .iter()
+            .find(|&(&s, &sz)| (base as usize) >= s && (base as usize) < s.saturating_add(sz))
+            .map(|(&s, &sz)| (s as u64, sz as u64))
+    });
+    let res_match = lookup_vm_reservation(base as usize);
+
+    // Parse /proc/self/maps + VM_RESERVATIONS + IMAGE_RANGES + mapped_views for accurate
+    // Windows MEMORY_BASIC_INFORMATION (including exact MEM_FREE gap sizes).
+    let region_base = base;
+    let mut alloc_base = 0u64;
+    let mut alloc_protect = 0u32;
+    let mut region_size = USER_MAX_ADDR.saturating_sub(base).max(0x1000);
     let mut state = 0x10000u32; // MEM_FREE
     let mut protect = 0x01u32; // PAGE_NOACCESS
-    let mut mem_type = if img_match.is_some() {
-        0x100_0000u32
-    } else {
-        0u32
-    };
+    let mut mem_type = 0u32;
+
     if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
         for line in maps.lines() {
             let mut parts = line.split_whitespace();
@@ -3455,6 +3800,10 @@ fn nt_query_virtual_memory(args: &[u64; 11]) -> i32 {
             let Some(perms) = parts.next() else {
                 continue;
             };
+            let _off = parts.next();
+            let _dev = parts.next();
+            let _ino = parts.next();
+            let backing_path = parts.next().unwrap_or("");
             let Some((s_hex, e_hex)) = range.split_once('-') else {
                 continue;
             };
@@ -3465,30 +3814,70 @@ fn nt_query_virtual_memory(args: &[u64; 11]) -> i32 {
                 continue;
             };
             if start > base {
-                region_size = start - base;
+                region_size = start.min(USER_MAX_ADDR).saturating_sub(base).max(0x1000);
                 alloc_base = 0;
+                alloc_protect = 0;
+                state = 0x10000; // MEM_FREE
+                protect = 0x01; // PAGE_NOACCESS
+                mem_type = 0;
                 break;
             }
             if base >= start && base < end {
-                region_base = base;
-                if img_match.is_none() {
-                    alloc_base = start;
-                }
-                region_size = end - base;
-                state = 0x1000; // MEM_COMMIT
                 let r = perms.contains('r');
                 let w = perms.contains('w');
                 let x = perms.contains('x');
-                protect = match (r, w, x) {
-                    (_, true, true) => 0x40,
-                    (_, false, true) => 0x20,
-                    (_, true, false) => 0x04,
-                    (true, false, false) => 0x02,
-                    _ => 0x01,
+                let linux_prot = match (r, w, x) {
+                    (_, true, true) => 0x40,      // PAGE_EXECUTE_READWRITE
+                    (_, false, true) => 0x20,     // PAGE_EXECUTE_READ
+                    (_, true, false) => 0x04,     // PAGE_READWRITE
+                    (true, false, false) => 0x02, // PAGE_READONLY
+                    _ => 0x01,                    // PAGE_NOACCESS
                 };
-                if mem_type == 0 {
+                let mut reg_end = end;
+                if let Some((img_s, img_sz, _)) = img_match {
+                    alloc_base = img_s;
+                    alloc_protect = 0x80; // PAGE_EXECUTE_WRITECOPY
+                    state = 0x1000; // MEM_COMMIT
+                    protect = linux_prot;
+                    mem_type = 0x100_0000; // MEM_IMAGE
+                    reg_end = reg_end.min(img_s.saturating_add(img_sz));
+                } else if let Some((rb, _rlen, rprot, is_committed, run_end)) = res_match {
+                    alloc_base = rb as u64;
+                    alloc_protect = if rprot != 0 { rprot } else { 0x04 };
                     mem_type = 0x20000; // MEM_PRIVATE
+                    reg_end = reg_end.min(run_end as u64);
+                    if is_committed {
+                        state = 0x1000; // MEM_COMMIT
+                        protect = linux_prot;
+                    } else {
+                        state = 0x2000; // MEM_RESERVE
+                        protect = 0;
+                    }
+                } else if let Some((ms, msz)) = mapped_match {
+                    alloc_base = ms;
+                    alloc_protect = linux_prot;
+                    state = 0x1000; // MEM_COMMIT
+                    protect = linux_prot;
+                    mem_type = 0x40000; // MEM_MAPPED
+                    reg_end = reg_end.min(ms.saturating_add(msz));
+                } else {
+                    alloc_base = start;
+                    alloc_protect = linux_prot;
+                    state = 0x1000; // MEM_COMMIT
+                    protect = linux_prot;
+                    let is_mapped = perms.contains('s')
+                        || (!backing_path.is_empty() && !backing_path.starts_with('['));
+                    mem_type = if is_mapped { 0x40000 } else { 0x20000 };
                 }
+                if state == 0x1000 && is_guard_page(base as usize) {
+                    protect = 0x104; // PAGE_READWRITE | PAGE_GUARD
+                    let mut g_end = base.saturating_add(0x1000);
+                    while g_end < reg_end && is_guard_page(g_end as usize) {
+                        g_end = g_end.saturating_add(0x1000);
+                    }
+                    reg_end = g_end;
+                }
+                region_size = reg_end.saturating_sub(base).max(0x1000);
                 break;
             }
         }
@@ -3497,7 +3886,7 @@ fn nt_query_virtual_memory(args: &[u64; 11]) -> i32 {
         ptr::write_bytes(out, 0, 48);
         ptr::copy_nonoverlapping(region_base.to_le_bytes().as_ptr(), out, 8);
         ptr::copy_nonoverlapping(alloc_base.to_le_bytes().as_ptr(), out.add(8), 8);
-        ptr::copy_nonoverlapping(protect.to_le_bytes().as_ptr(), out.add(16), 4);
+        ptr::copy_nonoverlapping(alloc_protect.to_le_bytes().as_ptr(), out.add(16), 4);
         ptr::copy_nonoverlapping(region_size.to_le_bytes().as_ptr(), out.add(24), 8);
         ptr::copy_nonoverlapping(state.to_le_bytes().as_ptr(), out.add(32), 4);
         ptr::copy_nonoverlapping(protect.to_le_bytes().as_ptr(), out.add(36), 4);
@@ -4207,6 +4596,87 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
+        0x49 => {
+            // SystemLogicalProcessorInformation (class 73): feeds KernelBase!GetLogicalProcessorInformation.
+            // Each SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry is 32 bytes on x64:
+            //   +0x00 ProcessorMask (u64), +0x08 Relationship (u32), +0x10 union (16 bytes)
+            let ncpu = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 64))
+                .unwrap_or(4);
+            let all_mask: u64 = if ncpu >= 64 {
+                u64::MAX
+            } else {
+                1u64.wrapping_shl(ncpu as u32).wrapping_sub(1)
+            };
+            // Emit: ncpu cores + ncpu L1I + ncpu L1D + ncpu L2 + 1 L3 + 1 NumaNode + 1 Package
+            let mut recs: Vec<[u8; 32]> = Vec::with_capacity(ncpu * 4 + 3);
+            for i in 0..ncpu {
+                let mask = 1u64.wrapping_shl(i as u32);
+                // RelationProcessorCore (0)
+                let mut core_r = [0u8; 32];
+                core_r[0..8].copy_from_slice(&mask.to_le_bytes());
+                core_r[8..12].copy_from_slice(&0u32.to_le_bytes());
+                recs.push(core_r);
+                // L1 Instruction cache (RelationCache = 2, Level=1, Assoc=8, Line=64, Size=32KB, Type=1)
+                let mut l1i = [0u8; 32];
+                l1i[0..8].copy_from_slice(&mask.to_le_bytes());
+                l1i[8..12].copy_from_slice(&2u32.to_le_bytes());
+                l1i[16] = 1;
+                l1i[17] = 8;
+                l1i[18..20].copy_from_slice(&64u16.to_le_bytes());
+                l1i[20..24].copy_from_slice(&(32 * 1024u32).to_le_bytes());
+                l1i[24..28].copy_from_slice(&1u32.to_le_bytes());
+                recs.push(l1i);
+                // L1 Data cache (Level=1, Assoc=8, Line=64, Size=32KB, Type=2)
+                let mut l1d = l1i;
+                l1d[24..28].copy_from_slice(&2u32.to_le_bytes());
+                recs.push(l1d);
+                // L2 Unified cache (Level=2, Assoc=8, Line=64, Size=256KB, Type=0)
+                let mut l2 = [0u8; 32];
+                l2[0..8].copy_from_slice(&mask.to_le_bytes());
+                l2[8..12].copy_from_slice(&2u32.to_le_bytes());
+                l2[16] = 2;
+                l2[17] = 8;
+                l2[18..20].copy_from_slice(&64u16.to_le_bytes());
+                l2[20..24].copy_from_slice(&(256 * 1024u32).to_le_bytes());
+                l2[24..28].copy_from_slice(&0u32.to_le_bytes());
+                recs.push(l2);
+            }
+            // Shared L3 Unified cache (Level=3, Assoc=16, Line=64, Size=8MB, Type=0)
+            let mut l3 = [0u8; 32];
+            l3[0..8].copy_from_slice(&all_mask.to_le_bytes());
+            l3[8..12].copy_from_slice(&2u32.to_le_bytes());
+            l3[16] = 3;
+            l3[17] = 16;
+            l3[18..20].copy_from_slice(&64u16.to_le_bytes());
+            l3[20..24].copy_from_slice(&(8 * 1024 * 1024u32).to_le_bytes());
+            l3[24..28].copy_from_slice(&0u32.to_le_bytes());
+            recs.push(l3);
+            // RelationNumaNode (1)
+            let mut numa = [0u8; 32];
+            numa[0..8].copy_from_slice(&all_mask.to_le_bytes());
+            numa[8..12].copy_from_slice(&1u32.to_le_bytes());
+            recs.push(numa);
+            // RelationProcessorPackage (3)
+            let mut pkg = [0u8; 32];
+            pkg[0..8].copy_from_slice(&all_mask.to_le_bytes());
+            pkg[8..12].copy_from_slice(&3u32.to_le_bytes());
+            recs.push(pkg);
+
+            let needed = recs.len() * 32;
+            if !ret_len.is_null() {
+                unsafe { *ret_len = needed as u32 };
+            }
+            if out.is_null() || len < needed {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            for (idx, rec) in recs.iter().enumerate() {
+                unsafe {
+                    ptr::copy_nonoverlapping(rec.as_ptr(), out.add(idx * 32), 32);
+                }
+            }
+            STATUS_SUCCESS
+        }
         0xB6 => {
             // SystemMemoryUsageInformation (56 bytes on Win11 x64): feeds KernelBase!GlobalMemoryStatusEx
             // +0x00 TotalPhysicalBytes, +0x08 AvailableBytes, +0x10 ResidentAvailableBytes,
@@ -4357,6 +4827,17 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4) };
+            STATUS_SUCCESS
+        }
+        37 => {
+            // ProcessGroupInformation (class 0x25): array of USHORT processor group numbers ([0])
+            if !ret_len.is_null() {
+                unsafe { *ret_len = 2 };
+            }
+            if out.is_null() || len < 2 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            unsafe { ptr::copy_nonoverlapping(0u16.to_le_bytes().as_ptr(), out, 2) };
             STATUS_SUCCESS
         }
         36 => {
@@ -6278,6 +6759,9 @@ fn post_iocp_and_wake(iocp: &IocpQueue, pkt: (u64, u64, i32, usize)) {
 
 /// Dispatch any trapped Windows NT `syscall` by its dynamically scanned `ntdll.dll` export name.
 pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
+    if let Some(st) = crate::d3dkmt::dispatch_nt_gdi_dddi(name, args) {
+        return st;
+    }
     match name {
         // ---- Virtual Memory ----
         "NtAllocateVirtualMemory" => unsafe { handle_nt_alloc_vm(args) },
@@ -6290,6 +6774,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             mapped_args[4] = args[3]; // AllocationType
             mapped_args[5] = args[4]; // PageProtection
             let mut req_align = 0x10000usize;
+            let mut range_lo = 0usize;
+            let mut range_hi = 0usize;
             let ext_params = args[5] as *const u8;
             let ext_count = (args[6] as u32) as usize;
             if !ext_params.is_null() && ext_count <= 16 {
@@ -6307,15 +6793,24 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         // (+0x00 LowestStartingAddress, +0x08 HighestEndingAddress, +0x10 Alignment)
                         let req_p = u64::from_le_bytes(ptr_b) as *const u8;
                         if !req_p.is_null() {
+                            let mut lo_b = [0u8; 8];
                             let mut hi_b = [0u8; 8];
                             let mut al_b = [0u8; 8];
                             unsafe {
+                                ptr::copy_nonoverlapping(req_p, lo_b.as_mut_ptr(), 8);
                                 ptr::copy_nonoverlapping(req_p.add(0x08), hi_b.as_mut_ptr(), 8);
                                 ptr::copy_nonoverlapping(req_p.add(0x10), al_b.as_mut_ptr(), 8);
                             }
-                            let hi = u64::from_le_bytes(hi_b);
-                            if hi != 0 && hi <= 0xFFFF_FFFF {
-                                mapped_args[2] = 0x7FFF_FFFF;
+                            let lo = u64::from_le_bytes(lo_b) as usize;
+                            let hi = u64::from_le_bytes(hi_b) as usize;
+                            if lo != 0 {
+                                range_lo = lo;
+                            }
+                            if hi != 0 {
+                                range_hi = hi;
+                                if hi <= 0xFFFF_FFFF && lo == 0 {
+                                    mapped_args[2] = 0x7FFF_FFFF;
+                                }
                             }
                             let al = usize::from_le_bytes(al_b);
                             if al.is_power_of_two() && al > req_align {
@@ -6325,7 +6820,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     }
                 }
             }
-            unsafe { handle_nt_alloc_vm_aligned(&mapped_args, req_align) }
+            unsafe { handle_nt_alloc_vm_ex(&mapped_args, req_align, range_lo, range_hi) }
         }
         "NtFreeVirtualMemory" => unsafe { handle_nt_free_vm(args) },
         "NtProtectVirtualMemory" => unsafe { handle_nt_protect_vm(args) },
@@ -6917,6 +7412,21 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 write_iosb(iosb, STATUS_SUCCESS, 0);
                 return STATUS_SUCCESS;
             }
+            let drv_dev_opt = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::DriverDevice { device_name }) => Some(device_name.clone()),
+                _ => None,
+            });
+            if let Some(dev_name) = drv_dev_opt {
+                let (st_v, bytes_ret) = invoke_glassbone_driver_ioctl(
+                    &dev_name, ioctl_code, in_buf, in_len, out_buf, out_len,
+                );
+                write_iosb(iosb, st_v, bytes_ret);
+                let ev_h = args[1];
+                if ev_h != 0 {
+                    signal_nt_event_handle(ev_h);
+                }
+                return st_v;
+            }
             let is_devapi = with_nt(|st| matches!(st.handles.get(&h), Some(NtObject::DeviceApi)));
             if is_devapi {
                 // \Device\DeviceApi\CMApi (cfgmgr32.dll / setupapi.dll):
@@ -7167,6 +7677,12 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                         return STATUS_SUCCESS;
                     }
                 }
+            }
+            if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                eprintln!(
+                    "[gbexec-nt] NtDeviceIoControlFile UNHANDLED h=0x{h:x} ioctl=0x{:x} in={in_len} out={out_len} -> STATUS_NOT_SUPPORTED",
+                    args[5] as u32
+                );
             }
             write_iosb(iosb, STATUS_NOT_SUPPORTED, 0);
             STATUS_NOT_SUPPORTED
@@ -8197,8 +8713,8 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 true
             };
             if async_flag {
-                let iosb_idx = if name == "NtNotifyChangeKey" { 4 } else { 6 };
-                write_iosb(args[iosb_idx] as *mut IoStatusBlock, STATUS_PENDING, 0);
+                // On real Windows NT, STATUS_PENDING leaves IoStatusBlock untouched until the
+                // notification actually completes (never clobber an async caller's IOSB early).
                 STATUS_PENDING
             } else {
                 STATUS_NOT_SUPPORTED
@@ -8287,7 +8803,7 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             if class == 0x6B {
                 // SystemLogicalProcessorInformationEx:
                 // InputBuffer contains LOGICAL_PROCESSOR_RELATIONSHIP (u32):
-                //   0 = RelationProcessorCore, 4 = RelationGroup, 0xFFFF = RelationAll.
+                //   0=Core, 1=NumaNode, 2=Cache, 3=Package, 4=Group, 0xFFFF=RelationAll.
                 let rel = if !in_buf.is_null() && in_len >= 4 {
                     let mut b = [0u8; 4];
                     unsafe { ptr::copy_nonoverlapping(in_buf, b.as_mut_ptr(), 4) };
@@ -8295,58 +8811,107 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                 } else {
                     4
                 };
-                let ncpu: u32 = 4;
-                if rel == 0 {
-                    // RelationProcessorCore: ncpu * 48 bytes
-                    // +0: Relationship(0), +4: Size(48), +8: Flags(0), +9: EfficiencyClass(0),
-                    // +30: GroupCount(1), +32: GroupMask[0].Mask (u64), +40: Group(0)
-                    let needed = (ncpu as usize) * 48;
-                    if !ret_len.is_null() {
-                        unsafe { *ret_len = needed as u32 };
+                let ncpu = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 64))
+                    .unwrap_or(4);
+                let all_mask: u64 = if ncpu >= 64 {
+                    u64::MAX
+                } else {
+                    1u64.wrapping_shl(ncpu as u32).wrapping_sub(1)
+                };
+                let mut blob: Vec<u8> = Vec::new();
+                let push_core = |buf: &mut Vec<u8>| {
+                    for i in 0..ncpu {
+                        let mut rec = [0u8; 48];
+                        rec[0..4].copy_from_slice(&0u32.to_le_bytes()); // RelationProcessorCore
+                        rec[4..8].copy_from_slice(&48u32.to_le_bytes());
+                        rec[30..32].copy_from_slice(&1u16.to_le_bytes()); // GroupCount = 1
+                        rec[32..40].copy_from_slice(&1u64.wrapping_shl(i as u32).to_le_bytes());
+                        buf.extend_from_slice(&rec);
                     }
-                    if out.is_null() || len < needed {
-                        return STATUS_INFO_LENGTH_MISMATCH;
-                    }
-                    unsafe {
-                        ptr::write_bytes(out, 0, needed);
-                        for i in 0..ncpu as usize {
-                            let rec = out.add(i * 48);
-                            ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), rec, 4);
-                            ptr::copy_nonoverlapping(48u32.to_le_bytes().as_ptr(), rec.add(4), 4);
-                            ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), rec.add(30), 2);
-                            let mask = 1u64.wrapping_shl(i as u32);
-                            ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), rec.add(32), 8);
+                };
+                let push_numa = |buf: &mut Vec<u8>| {
+                    let mut rec = [0u8; 48];
+                    rec[0..4].copy_from_slice(&1u32.to_le_bytes()); // RelationNumaNode
+                    rec[4..8].copy_from_slice(&48u32.to_le_bytes());
+                    rec[32..40].copy_from_slice(&all_mask.to_le_bytes());
+                    buf.extend_from_slice(&rec);
+                };
+                let push_cache = |buf: &mut Vec<u8>| {
+                    // CACHE_RELATIONSHIP: 48 bytes (+0 rel=2, +4 sz=48, +8 level, +9 assoc, +10 line, +12 cacheSize, +16 type, +32 GroupMask)
+                    for i in 0..ncpu {
+                        let mask = 1u64.wrapping_shl(i as u32);
+                        for (lvl, assoc, csz, cty) in [
+                            (1u8, 8u8, 32 * 1024u32, 1u32),
+                            (1u8, 8u8, 32 * 1024u32, 2u32),
+                            (2u8, 8u8, 256 * 1024u32, 0u32),
+                        ] {
+                            let mut rec = [0u8; 48];
+                            rec[0..4].copy_from_slice(&2u32.to_le_bytes());
+                            rec[4..8].copy_from_slice(&48u32.to_le_bytes());
+                            rec[8] = lvl;
+                            rec[9] = assoc;
+                            rec[10..12].copy_from_slice(&64u16.to_le_bytes());
+                            rec[12..16].copy_from_slice(&csz.to_le_bytes());
+                            rec[16..20].copy_from_slice(&cty.to_le_bytes());
+                            rec[32..40].copy_from_slice(&mask.to_le_bytes());
+                            buf.extend_from_slice(&rec);
                         }
                     }
-                    STATUS_SUCCESS
-                } else {
-                    // RelationGroup (4) / fallback: 80 bytes (0x50)
-                    // +0: Relationship(4), +4: Size(80), +8: MaxGroupCount(1), +10: ActiveGroupCount(1),
-                    // +32: GroupInfo[0].MaxProcCount, +33: ActiveProcCount, +72: ActiveProcessorMask
-                    const GRP_SZ: usize = 80;
-                    if !ret_len.is_null() {
-                        unsafe { *ret_len = GRP_SZ as u32 };
+                    let mut l3 = [0u8; 48];
+                    l3[0..4].copy_from_slice(&2u32.to_le_bytes());
+                    l3[4..8].copy_from_slice(&48u32.to_le_bytes());
+                    l3[8] = 3;
+                    l3[9] = 16;
+                    l3[10..12].copy_from_slice(&64u16.to_le_bytes());
+                    l3[12..16].copy_from_slice(&(8 * 1024 * 1024u32).to_le_bytes());
+                    l3[32..40].copy_from_slice(&all_mask.to_le_bytes());
+                    buf.extend_from_slice(&l3);
+                };
+                let push_pkg = |buf: &mut Vec<u8>| {
+                    let mut rec = [0u8; 48];
+                    rec[0..4].copy_from_slice(&3u32.to_le_bytes()); // RelationProcessorPackage
+                    rec[4..8].copy_from_slice(&48u32.to_le_bytes());
+                    rec[30..32].copy_from_slice(&1u16.to_le_bytes());
+                    rec[32..40].copy_from_slice(&all_mask.to_le_bytes());
+                    buf.extend_from_slice(&rec);
+                };
+                let push_group = |buf: &mut Vec<u8>| {
+                    let mut rec = [0u8; 80];
+                    rec[0..4].copy_from_slice(&4u32.to_le_bytes()); // RelationGroup
+                    rec[4..8].copy_from_slice(&80u32.to_le_bytes());
+                    rec[8..10].copy_from_slice(&1u16.to_le_bytes());
+                    rec[10..12].copy_from_slice(&1u16.to_le_bytes());
+                    rec[32] = ncpu as u8;
+                    rec[33] = ncpu as u8;
+                    rec[72..80].copy_from_slice(&all_mask.to_le_bytes());
+                    buf.extend_from_slice(&rec);
+                };
+                match rel {
+                    0 => push_core(&mut blob),
+                    1 => push_numa(&mut blob),
+                    2 => push_cache(&mut blob),
+                    3 => push_pkg(&mut blob),
+                    0xFFFF => {
+                        push_core(&mut blob);
+                        push_cache(&mut blob);
+                        push_numa(&mut blob);
+                        push_pkg(&mut blob);
+                        push_group(&mut blob);
                     }
-                    if out.is_null() || len < GRP_SZ {
-                        return STATUS_INFO_LENGTH_MISMATCH;
-                    }
-                    unsafe {
-                        ptr::write_bytes(out, 0, GRP_SZ);
-                        ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), out, 4);
-                        ptr::copy_nonoverlapping(
-                            (GRP_SZ as u32).to_le_bytes().as_ptr(),
-                            out.add(4),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), out.add(8), 2);
-                        ptr::copy_nonoverlapping(1u16.to_le_bytes().as_ptr(), out.add(10), 2);
-                        *out.add(32) = ncpu as u8;
-                        *out.add(33) = ncpu as u8;
-                        let mask: u64 = 1u64.wrapping_shl(ncpu).wrapping_sub(1);
-                        ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), out.add(72), 8);
-                    }
-                    STATUS_SUCCESS
+                    _ => push_group(&mut blob),
                 }
+                let needed = blob.len();
+                if !ret_len.is_null() {
+                    unsafe { *ret_len = needed as u32 };
+                }
+                if out.is_null() || len < needed {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(blob.as_ptr(), out, needed);
+                }
+                STATUS_SUCCESS
             } else {
                 let mut sub = [0u64; 11];
                 sub[0] = args[0];
@@ -8641,6 +9206,10 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         "NtIsUILanguageComitted" => STATUS_SUCCESS,
+        "NtFlushProcessWriteBuffers" => {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            STATUS_SUCCESS
+        }
         "NtGetMUIRegistryInfo" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtQuerySecurityAttributesToken" => {
             // (TokenHandle, Attributes, NumberOfAttributes, Buffer, Length, ReturnLength)
@@ -8912,8 +9481,30 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        "NtAssignProcessToJobObject" | "NtSetInformationJobObject" | "NtGetContextThread" => {
-            STATUS_SUCCESS
+        "NtAssignProcessToJobObject" | "NtSetInformationJobObject" => STATUS_SUCCESS,
+        "NtGetContextThread" => {
+            let h = args[0];
+            let dst = args[1] as *mut u8;
+            if dst.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let Some((tid, _)) = resolve_thread_handle_tid(h) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let req_flags = unsafe { ptr::read_unaligned(dst.add(0x30) as *const u32) };
+            get_remote_thread_ctx64(tid, dst, req_flags)
+        }
+        "NtSetContextThread" => {
+            let h = args[0];
+            let src = args[1] as *const u8;
+            if src.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let Some((tid, _)) = resolve_thread_handle_tid(h) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
+            set_remote_thread_ctx64(tid, src, req_flags)
         }
         "NtSetSystemInformation" | "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
         "NtRaiseHardError" => {
@@ -9177,6 +9768,14 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
             }
             STATUS_OBJECT_NAME_NOT_FOUND
         }
+        "NtLoadDriver" => {
+            let svc_path = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
+            load_driver_by_service_path(&svc_path)
+        }
+        "NtUnloadDriver" => {
+            let svc_path = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
+            unload_driver_by_service_path(&svc_path)
+        }
         "NtAlpcConnectPort" => {
             let out_port = args[0] as *mut u64;
             let name = read_unicode_string(args[1] as *const UnicodeString)
@@ -9188,7 +9787,19 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
-            } else if name.contains("ntsvcs") || name.contains("coremessaging") {
+            } else if name.contains("ntsvcs") {
+                let h = alloc_handle(NtObject::ScmAlpcPort);
+                if !out_port.is_null() {
+                    unsafe { *out_port = h };
+                }
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-scm] NtAlpcConnectPort('{name}') -> handle={h:#x}"
+                    );
+                }
+                STATUS_SUCCESS
+            } else if name.contains("coremessaging") {
                 STATUS_ACCESS_DENIED
             } else {
                 STATUS_OBJECT_NAME_NOT_FOUND
@@ -9204,15 +9815,39 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
-            } else if name.contains("ntsvcs") || name.contains("coremessaging") {
+            } else if name.contains("ntsvcs") {
+                let h = alloc_handle(NtObject::ScmAlpcPort);
+                if !out_port.is_null() {
+                    unsafe { *out_port = h };
+                }
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-scm] NtAlpcConnectPortEx('{name}') -> handle={h:#x}"
+                    );
+                }
+                STATUS_SUCCESS
+            } else if name.contains("coremessaging") {
                 STATUS_ACCESS_DENIED
             } else {
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
         }
+        "NtAlpcSetInformation"
+        | "NtAlpcQueryInformation"
+        | "NtAlpcDisconnectPort"
+        | "NtAlpcDeleteSectionView"
+        | "NtAlpcDeletePortSection" => STATUS_SUCCESS,
         "NtAlpcSendWaitReceivePort" => {
+            let port_h = args[0];
             let send_msg = args[2] as *const u8;
             let recv_msg = args[4] as *mut u8;
+            let buf_len_ptr = args[5] as *mut usize;
+            let is_scm =
+                with_nt(|st| matches!(st.handles.get(&port_h), Some(NtObject::ScmAlpcPort)));
+            if is_scm {
+                return handle_scm_alpc_message(send_msg, recv_msg, buf_len_ptr);
+            }
             if !recv_msg.is_null() {
                 if !send_msg.is_null() && send_msg != recv_msg {
                     unsafe {
@@ -9862,5 +10497,844 @@ pub fn post_socket_iocp(sock: u64, ovl_ptr: u64, status: i32, bytes: usize, sync
             return; // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
         }
         post_iocp_and_wake(&q, (key, ovl_ptr, status, bytes));
+    }
+}
+
+/* ---------------- Kernel Driver Bridge (NtLoadDriver / /dev/glassbone) ---------------- */
+
+fn decode_utf16le_bytes(data: &[u8]) -> String {
+    let mut units = Vec::with_capacity(data.len() / 2);
+    for chunk in data.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn encode_utf16le_nul(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() + 1) * 2);
+    for u in s.encode_utf16().chain(core::iter::once(0u16)) {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+fn normalize_service_reg_key(raw_path: &str) -> (String, String) {
+    let trimmed = raw_path.trim().trim_end_matches('\\');
+    let svc_name = trimmed.rsplit('\\').next().unwrap_or(trimmed).to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    let key = if lower.starts_with("\\registry\\") {
+        lower.replace("\\controlset001\\", "\\currentcontrolset\\")
+    } else {
+        format!(
+            "\\registry\\machine\\system\\currentcontrolset\\services\\{}",
+            svc_name.to_ascii_lowercase()
+        )
+    };
+    (key, svc_name)
+}
+
+fn read_reg_value_raw(key_lower: &str, val_lower: &str) -> Option<(u32, Vec<u8>)> {
+    with_nt(|st| {
+        sync_persisted_user_reg(st);
+        let p = key_lower.trim_end_matches('\\').to_string();
+        let v = val_lower.to_string();
+        if let Some(found) = st.persisted_reg.get(&(p.clone(), v.clone())) {
+            return Some(found.clone());
+        }
+        if let Some(found) = st.reg_values.get(&(p.clone(), v.clone())) {
+            return Some(found.clone());
+        }
+        if let Some((hive, nk)) = resolve_hive_key(st, &p) {
+            return hive.query_value(nk, &v);
+        }
+        None
+    })
+}
+
+fn read_reg_string(key_lower: &str, val_lower: &str) -> Option<String> {
+    let (_, data) = read_reg_value_raw(key_lower, val_lower)?;
+    let s = decode_utf16le_bytes(&data);
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn read_reg_dword(key_lower: &str, val_lower: &str) -> Option<u32> {
+    let (_, data) = read_reg_value_raw(key_lower, val_lower)?;
+    if data.len() >= 4 {
+        Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+    } else {
+        None
+    }
+}
+
+fn expand_driver_image_path(image_path: &str, svc_name: &str) -> PathBuf {
+    let mut s = image_path.trim().trim_matches('"').to_string();
+    // Expand %SystemRoot% / %windir% case-insensitively
+    let lower = s.to_ascii_lowercase();
+    if let Some(idx) = lower.find("%systemroot%") {
+        s.replace_range(idx..idx + 12, "C:\\Windows");
+    } else if let Some(idx) = lower.find("%windir%") {
+        s.replace_range(idx..idx + 8, "C:\\Windows");
+    }
+    let low2 = s.to_ascii_lowercase();
+    if low2.starts_with("system32\\") || low2.starts_with("system32/") {
+        s = format!("C:\\Windows\\{s}");
+    }
+    let cand = nt_path_to_linux(0, &s);
+    if cand.is_file() {
+        return cand;
+    }
+    if let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) {
+        let fallback = resolve_ci_path(&wr, &format!("System32\\drivers\\{svc_name}.sys"));
+        if fallback.is_file() {
+            return fallback;
+        }
+    }
+    cand
+}
+
+fn load_driver_by_service_path(service_reg_path: &str) -> i32 {
+    const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061u32 as i32;
+    const STATUS_INVALID_IMAGE_FORMAT: i32 = 0xC000_007Bu32 as i32;
+    const STATUS_IMAGE_ALREADY_LOADED: i32 = 0xC000_010Eu32 as i32;
+
+    if service_reg_path.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (key_lower, svc_name) = normalize_service_reg_key(service_reg_path);
+    if svc_name.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let image_path = read_reg_string(&key_lower, "imagepath")
+        .or_else(|| {
+            with_nt(|st| {
+                st.scm_services
+                    .get(&svc_name.to_ascii_lowercase())
+                    .map(|e| e.image_path.clone())
+            })
+        })
+        .unwrap_or_else(|| format!("\\SystemRoot\\System32\\drivers\\{svc_name}.sys"));
+    let linux_path = expand_driver_image_path(&image_path, &svc_name);
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-drv] NtLoadDriver('{service_reg_path}' -> svc='{svc_name}', image='{image_path}' -> '{}')",
+            linux_path.display()
+        );
+    }
+    let Ok(raw) = std::fs::read(&linux_path) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    if raw.is_empty() || raw.len() > glassbone_uapi::GLASSBONE_MAX_IMAGE_SZ {
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    let mut req = GbLoadDriver {
+        name: [0u8; GLASSBONE_MAX_NAME],
+        image_ptr: raw.as_ptr() as u64,
+        image_size: raw.len() as u32,
+        flags: 0,
+        nt_status: 0,
+        driver_id: 0,
+        device_name: [0u8; GLASSBONE_MAX_NAME],
+    };
+    copy_str_to_fixed(&mut req.name, &svc_name);
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LOAD_DRIVER, &mut req) };
+    if rc == 0 {
+        let dev = fixed_bytes_to_str(&req.device_name);
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-drv] loaded PE64 driver '{svc_name}' into glassbone.ko (id={}, device='{dev}', status={:#x})",
+            req.driver_id,
+            req.nt_status as u32
+        );
+        req.nt_status
+    } else {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec-drv] GLASSBONE_IOC_LOAD_DRIVER('{svc_name}') failed errno={errno} nt_status={:#x}",
+                req.nt_status as u32
+            );
+        }
+        match errno {
+            17 /* EEXIST */ => STATUS_IMAGE_ALREADY_LOADED,
+            1 /* EPERM */ => STATUS_PRIVILEGE_NOT_HELD,
+            8 /* ENOEXEC */ | 22 /* EINVAL */ => STATUS_INVALID_IMAGE_FORMAT,
+            5 /* EIO */ if req.nt_status != 0 => req.nt_status,
+            _ => STATUS_UNSUCCESSFUL,
+        }
+    }
+}
+
+fn unload_driver_by_service_path(service_reg_path: &str) -> i32 {
+    const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061u32 as i32;
+    if service_reg_path.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (_, svc_name) = normalize_service_reg_key(service_reg_path);
+    if svc_name.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    let mut req = GbUnloadDriver {
+        name: [0u8; GLASSBONE_MAX_NAME],
+    };
+    copy_str_to_fixed(&mut req.name, &svc_name);
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_UNLOAD_DRIVER, &req) };
+    if rc == 0 {
+        STATUS_SUCCESS
+    } else {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        match errno {
+            2 /* ENOENT */ => STATUS_OBJECT_NAME_NOT_FOUND,
+            1 /* EPERM */ => STATUS_PRIVILEGE_NOT_HELD,
+            _ => STATUS_UNSUCCESSFUL,
+        }
+    }
+}
+
+fn extract_nt_device_leaf(raw_name: &str) -> Option<&str> {
+    let s = raw_name.trim().trim_end_matches('\\');
+    for pfx in [
+        "\\Device\\",
+        "\\??\\",
+        "\\\\.\\",
+        "\\DosDevices\\",
+        "\\Global??\\",
+    ] {
+        if s.len() > pfx.len() && s[..pfx.len()].eq_ignore_ascii_case(pfx) {
+            let rest = &s[pfx.len()..];
+            // Skip drive letters (`C:\...`) and pipes (`PIPE\...`) and sub-paths with backslashes
+            if (rest.len() >= 2 && rest.as_bytes()[1] == b':')
+                || rest.to_ascii_lowercase().starts_with("pipe")
+                || rest.to_ascii_lowercase().starts_with("namedpipe")
+                || rest.to_ascii_lowercase().starts_with("harddiskvolume")
+                || rest.contains('\\')
+            {
+                return None;
+            }
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn find_glassbone_driver_device(raw_name: &str) -> Option<String> {
+    let leaf = extract_nt_device_leaf(raw_name)?;
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return None;
+    }
+    let empty_info = GbDriverInfo {
+        driver_id: 0,
+        image_size: 0,
+        image_base: 0,
+        entry_point: 0,
+        alloc_count: 0,
+        flags: 0,
+        name: [0u8; GLASSBONE_MAX_NAME],
+        device_name: [0u8; GLASSBONE_MAX_NAME],
+    };
+    let mut list = GbListDrivers {
+        count: glassbone_uapi::GLASSBONE_MAX_DRIVERS as u32,
+        reserved: 0,
+        drivers: [empty_info; glassbone_uapi::GLASSBONE_MAX_DRIVERS],
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, &mut list) };
+    if rc != 0 {
+        return None;
+    }
+    let n = (list.count as usize).min(glassbone_uapi::GLASSBONE_MAX_DRIVERS);
+    let wanted_full = format!("\\Device\\{leaf}");
+    for drv in &list.drivers[..n] {
+        let dev = fixed_bytes_to_str(&drv.device_name);
+        if dev.is_empty() {
+            continue;
+        }
+        let dev_leaf = dev.rsplit('\\').next().unwrap_or(dev);
+        if dev.eq_ignore_ascii_case(&wanted_full)
+            || dev.eq_ignore_ascii_case(raw_name)
+            || dev_leaf.eq_ignore_ascii_case(leaf)
+        {
+            return Some(dev.to_string());
+        }
+    }
+    None
+}
+
+fn invoke_glassbone_driver_ioctl(
+    device_name: &str,
+    ioctl_code: u32,
+    in_buf: *const u8,
+    in_len: usize,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> (i32, usize) {
+    const STATUS_DEVICE_DOES_NOT_EXIST: i32 = 0xC000_00C0u32 as i32;
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return (STATUS_UNSUCCESSFUL, 0);
+    }
+    let clamped_in = in_len.min(GLASSBONE_MAX_IOCTL_BUF);
+    let clamped_out = out_len.min(GLASSBONE_MAX_IOCTL_BUF);
+    let mut req = GbDeviceIoctl {
+        device_name: [0u8; GLASSBONE_MAX_NAME],
+        ioctl_code,
+        in_len: clamped_in as u32,
+        in_ptr: if clamped_in > 0 && !in_buf.is_null() {
+            in_buf as u64
+        } else {
+            0
+        },
+        out_len: clamped_out as u32,
+        bytes_returned: 0,
+        out_ptr: if clamped_out > 0 && !out_buf.is_null() {
+            out_buf as u64
+        } else {
+            0
+        },
+        nt_status: 0,
+        reserved: 0,
+    };
+    copy_str_to_fixed(&mut req.device_name, device_name);
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_DEVICE_IOCTL, &mut req) };
+    if rc == 0 {
+        (req.nt_status, req.bytes_returned as usize)
+    } else {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let st = match errno {
+            2 /* ENOENT */ => STATUS_DEVICE_DOES_NOT_EXIST,
+            1 /* EPERM */ => STATUS_ACCESS_DENIED,
+            95 /* EOPNOTSUPP */ => STATUS_NOT_SUPPORTED,
+            _ => STATUS_UNSUCCESSFUL,
+        };
+        (st, 0)
+    }
+}
+
+/* ---------------- Clean-Room Windows SCM ALPC Boundary (\RPC Control\ntsvcs) ---------------- */
+
+fn persist_scm_service_to_registry(entry: &ScmServiceEntry) {
+    let key = format!(
+        "\\registry\\machine\\system\\currentcontrolset\\services\\{}",
+        entry.name.to_ascii_lowercase()
+    );
+    let parent = "\\registry\\machine\\system\\currentcontrolset\\services".to_string();
+    let img_bytes = encode_utf16le_nul(&entry.image_path);
+    let disp_bytes = encode_utf16le_nul(&entry.display_name);
+    with_nt(|st| {
+        sync_persisted_user_reg(st);
+        let subs = st.reg_subkeys.entry(parent).or_default();
+        if !subs.iter().any(|s| s.eq_ignore_ascii_case(&entry.name)) {
+            subs.push(entry.name.clone());
+        }
+        let pairs: [(&str, u32, Vec<u8>); 4] = [
+            ("imagepath", 2, img_bytes),
+            ("displayname", 1, disp_bytes),
+            ("type", 4, entry.service_type.to_le_bytes().to_vec()),
+            ("start", 4, entry.start_type.to_le_bytes().to_vec()),
+        ];
+        for (vname, vty, vdata) in pairs {
+            st.reg_values
+                .insert((key.clone(), vname.to_string()), (vty, vdata.clone()));
+            st.persisted_reg
+                .insert((key.clone(), vname.to_string()), (vty, vdata));
+        }
+        save_persisted_user_reg(st);
+    });
+}
+
+fn lookup_or_load_scm_service(svc_name: &str) -> Option<ScmServiceEntry> {
+    let lower = svc_name.to_ascii_lowercase();
+    if let Some(existing) = with_nt(|st| st.scm_services.get(&lower).cloned()) {
+        return Some(existing);
+    }
+    let key = format!("\\registry\\machine\\system\\currentcontrolset\\services\\{lower}");
+    let image_path = read_reg_string(&key, "imagepath")?;
+    let display_name = read_reg_string(&key, "displayname").unwrap_or_else(|| svc_name.to_string());
+    let service_type = read_reg_dword(&key, "type").unwrap_or(0x10);
+    let start_type = read_reg_dword(&key, "start").unwrap_or(3);
+    let entry = ScmServiceEntry {
+        name: svc_name.to_string(),
+        display_name,
+        image_path,
+        service_type,
+        start_type,
+        current_state: 1, // SERVICE_STOPPED
+    };
+    with_nt(|st| {
+        st.scm_services.insert(lower, entry.clone());
+    });
+    Some(entry)
+}
+
+fn alloc_scm_ctx_handle(kind: ScmHandleKind) -> [u8; 20] {
+    let id = with_nt(|st| {
+        let id = st.scm_next_id.max(1);
+        st.scm_next_id = id.wrapping_add(1).max(1);
+        st.scm_handles.insert(id, kind);
+        id
+    });
+    let mut h = [0u8; 20];
+    // Context handle UUID: deterministic non-zero tag + 4-byte handle ID
+    h[4..8].copy_from_slice(&id.to_le_bytes());
+    h[8..12].copy_from_slice(&0x5343_4D31u32.to_le_bytes()); // "SCM1"
+    h[12..16].copy_from_slice(&0x4742_4E54u32.to_le_bytes()); // "GBNT"
+    h
+}
+
+fn parse_scm_ctx_handle(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 20 {
+        return None;
+    }
+    let id = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if id == 0 { None } else { Some(id) }
+}
+
+fn ndr_read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
+    *off = (*off + 3) & !3;
+    if *off + 4 > buf.len() {
+        return None;
+    }
+    let v = u32::from_le_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]);
+    *off += 4;
+    Some(v)
+}
+
+fn ndr_read_conformant_wstr(buf: &[u8], off: &mut usize) -> Option<String> {
+    let _max_cnt = ndr_read_u32(buf, off)?;
+    let _offset = ndr_read_u32(buf, off)?;
+    let actual_cnt = ndr_read_u32(buf, off)? as usize;
+    let byte_len = actual_cnt.checked_mul(2)?;
+    if *off + byte_len > buf.len() {
+        return None;
+    }
+    let s = decode_utf16le_bytes(&buf[*off..*off + byte_len]);
+    *off += byte_len;
+    *off = (*off + 3) & !3;
+    Some(s)
+}
+
+fn ndr_read_unique_wstr(buf: &[u8], off: &mut usize) -> Option<Option<String>> {
+    let referent = ndr_read_u32(buf, off)?;
+    if referent == 0 {
+        return Some(None);
+    }
+    Some(Some(ndr_read_conformant_wstr(buf, off)?))
+}
+
+fn ntstatus_to_win32_scm(st: i32) -> u32 {
+    if st >= 0 {
+        return 0; // ERROR_SUCCESS
+    }
+    match st as u32 {
+        0xC000_0034 | 0xC000_000F => 2, // ERROR_FILE_NOT_FOUND
+        0xC000_003A => 3,               // ERROR_PATH_NOT_FOUND
+        0xC000_0022 | 0xC000_0061 => 5, // ERROR_ACCESS_DENIED
+        0xC000_000D => 87,              // ERROR_INVALID_PARAMETER
+        0xC000_010E => 1056,            // ERROR_SERVICE_ALREADY_RUNNING
+        0xC000_007B => 193,             // ERROR_BAD_EXE_FORMAT
+        _ => 31,                        // ERROR_GEN_FAILURE
+    }
+}
+
+fn build_service_status_bytes(svc_type: u32, state: u32) -> [u8; 28] {
+    let mut out = [0u8; 28];
+    out[0..4].copy_from_slice(&svc_type.to_le_bytes()); // dwServiceType
+    out[4..8].copy_from_slice(&state.to_le_bytes()); // dwCurrentState
+    out[8..12].copy_from_slice(&1u32.to_le_bytes()); // dwControlsAccepted (SERVICE_ACCEPT_STOP)
+    out
+}
+
+fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
+    let mut reply = Vec::new();
+    match opnum {
+        0 => {
+            // RCloseServiceHandle([in, out] LPSC_RPC_HANDLE hSCObject) -> DWORD
+            if let Some(id) = parse_scm_ctx_handle(stub) {
+                with_nt(|st| {
+                    st.scm_handles.remove(&id);
+                });
+            }
+            reply.extend_from_slice(&[0u8; 20]); // NULL out handle
+            reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
+        }
+        15 | 27 | 64 => {
+            // ROpenSCManagerW (15) / ROpenSCManagerA (27) / ROpenSCManager2 (64)
+            // -> [out] SC_RPC_HANDLE (20B) + DWORD (0)
+            let h = alloc_scm_ctx_handle(ScmHandleKind::Manager);
+            reply.extend_from_slice(&h);
+            reply.extend_from_slice(&0u32.to_le_bytes());
+        }
+        16 | 28 | 65 => {
+            // ROpenServiceW (16) / ROpenServiceA (28) / ROpenService2 (65)
+            // (hSCManager[20], lpServiceName(conformant wstr/str), dwDesiredAccess)
+            let mut off = 20usize;
+            let name = ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default();
+            if lookup_or_load_scm_service(&name).is_some() {
+                let h = alloc_scm_ctx_handle(ScmHandleKind::Service(name.to_ascii_lowercase()));
+                reply.extend_from_slice(&h);
+                reply.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                reply.extend_from_slice(&[0u8; 20]);
+                reply.extend_from_slice(&1060u32.to_le_bytes()); // ERROR_SERVICE_DOES_NOT_EXIST
+            }
+        }
+        12 => {
+            // RCreateServiceW:
+            //   hSCManager[20], lpServiceName(wstr), lpDisplayName(unique wstr),
+            //   dwDesiredAccess(u32), dwServiceType(u32), dwStartType(u32), dwErrorControl(u32),
+            //   lpBinaryPathName(wstr), ...
+            let mut off = 20usize;
+            let svc_name = ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default();
+            let disp_name = ndr_read_unique_wstr(stub, &mut off)
+                .flatten()
+                .unwrap_or_else(|| svc_name.clone());
+            let _desired = ndr_read_u32(stub, &mut off).unwrap_or(0);
+            let svc_type = ndr_read_u32(stub, &mut off).unwrap_or(0x10);
+            let start_type = ndr_read_u32(stub, &mut off).unwrap_or(3);
+            let _err_ctrl = ndr_read_u32(stub, &mut off).unwrap_or(1);
+            let bin_path = ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default();
+            if svc_name.is_empty() {
+                reply.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId (unique ptr = NULL)
+                reply.extend_from_slice(&[0u8; 20]);
+                reply.extend_from_slice(&87u32.to_le_bytes()); // ERROR_INVALID_PARAMETER
+            } else {
+                let entry = ScmServiceEntry {
+                    name: svc_name.clone(),
+                    display_name: disp_name,
+                    image_path: bin_path,
+                    service_type: svc_type,
+                    start_type,
+                    current_state: 1, // SERVICE_STOPPED
+                };
+                persist_scm_service_to_registry(&entry);
+                let lower = svc_name.to_ascii_lowercase();
+                with_nt(|st| {
+                    st.scm_services.insert(lower.clone(), entry);
+                });
+                let h = alloc_scm_ctx_handle(ScmHandleKind::Service(lower));
+                reply.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId = NULL
+                reply.extend_from_slice(&h);
+                reply.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        19 | 31 => {
+            // RStartServiceW (19) / RStartServiceA (31): hService[20], argc, argv
+            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
+                with_nt(|st| match st.scm_handles.get(&id) {
+                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
+                    _ => None,
+                })
+            });
+            let win_err = if let Some(entry) = svc_opt {
+                if (entry.service_type & 0x03) != 0 {
+                    // SERVICE_KERNEL_DRIVER (1) or SERVICE_FILE_SYSTEM_DRIVER (2) -> real NtLoadDriver!
+                    let nt_st = load_driver_by_service_path(&entry.name);
+                    let err = ntstatus_to_win32_scm(nt_st);
+                    if err == 0 || err == 1056 {
+                        with_nt(|st| {
+                            if let Some(e) =
+                                st.scm_services.get_mut(&entry.name.to_ascii_lowercase())
+                            {
+                                e.current_state = 4; // SERVICE_RUNNING
+                            }
+                        });
+                    }
+                    err
+                } else {
+                    with_nt(|st| {
+                        if let Some(e) = st.scm_services.get_mut(&entry.name.to_ascii_lowercase()) {
+                            e.current_state = 4; // SERVICE_RUNNING
+                        }
+                    });
+                    0
+                }
+            } else {
+                6 // ERROR_INVALID_HANDLE
+            };
+            reply.extend_from_slice(&win_err.to_le_bytes());
+        }
+        1 => {
+            // RControlService(hService[20], dwControl) -> [out] SERVICE_STATUS[28] + DWORD
+            let mut off = 20usize;
+            let ctrl = ndr_read_u32(stub, &mut off).unwrap_or(0);
+            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
+                with_nt(|st| match st.scm_handles.get(&id) {
+                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
+                    _ => None,
+                })
+            });
+            if let Some(mut entry) = svc_opt {
+                if ctrl == 1 {
+                    // SERVICE_CONTROL_STOP
+                    if (entry.service_type & 0x03) != 0 {
+                        let _ = unload_driver_by_service_path(&entry.name);
+                    }
+                    entry.current_state = 1; // SERVICE_STOPPED
+                    with_nt(|st| {
+                        if let Some(e) = st.scm_services.get_mut(&entry.name.to_ascii_lowercase()) {
+                            e.current_state = 1;
+                        }
+                    });
+                }
+                reply.extend_from_slice(&build_service_status_bytes(
+                    entry.service_type,
+                    entry.current_state,
+                ));
+                reply.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                reply.extend_from_slice(&[0u8; 28]);
+                reply.extend_from_slice(&6u32.to_le_bytes());
+            }
+        }
+        2 => {
+            // RDeleteService(hService[20]) -> DWORD
+            if let Some(id) = parse_scm_ctx_handle(stub) {
+                with_nt(|st| {
+                    if let Some(ScmHandleKind::Service(name)) = st.scm_handles.get(&id).cloned() {
+                        st.scm_services.remove(&name);
+                    }
+                });
+                reply.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                reply.extend_from_slice(&6u32.to_le_bytes());
+            }
+        }
+        6 => {
+            // RQueryServiceStatus(hService[20]) -> [out] SERVICE_STATUS[28] + DWORD
+            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
+                with_nt(|st| match st.scm_handles.get(&id) {
+                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
+                    _ => None,
+                })
+            });
+            if let Some(entry) = svc_opt {
+                reply.extend_from_slice(&build_service_status_bytes(
+                    entry.service_type,
+                    entry.current_state,
+                ));
+                reply.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                reply.extend_from_slice(&[0u8; 28]);
+                reply.extend_from_slice(&6u32.to_le_bytes());
+            }
+        }
+        40 => {
+            // RQueryServiceStatusEx(hService[20], InfoLevel, cbBufSize) -> conformant byte[36], pcbBytesNeeded, DWORD
+            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
+                with_nt(|st| match st.scm_handles.get(&id) {
+                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
+                    _ => None,
+                })
+            });
+            if let Some(entry) = svc_opt {
+                let mut ssp = [0u8; 36];
+                ssp[..28].copy_from_slice(&build_service_status_bytes(
+                    entry.service_type,
+                    entry.current_state,
+                ));
+                let pid = unsafe { getpid() as u32 };
+                ssp[28..32].copy_from_slice(&pid.to_le_bytes());
+                reply.extend_from_slice(&36u32.to_le_bytes()); // conformant array size
+                reply.extend_from_slice(&ssp);
+                reply.extend_from_slice(&36u32.to_le_bytes()); // pcbBytesNeeded
+                reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
+            } else {
+                reply.extend_from_slice(&0u32.to_le_bytes());
+                reply.extend_from_slice(&0u32.to_le_bytes());
+                reply.extend_from_slice(&6u32.to_le_bytes());
+            }
+        }
+        _ => {
+            reply.extend_from_slice(&120u32.to_le_bytes()); // ERROR_CALL_NOT_IMPLEMENTED
+        }
+    }
+    reply
+}
+
+fn handle_scm_alpc_message(send_msg: *const u8, recv_msg: *mut u8, buf_len_ptr: *mut usize) -> i32 {
+    if send_msg.is_null() || recv_msg.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let send_data_len = unsafe { ptr::read_unaligned(send_msg as *const u16) } as usize;
+    let send_total_len = unsafe { ptr::read_unaligned(send_msg.add(2) as *const u16) } as usize;
+    let max_recv = if !buf_len_ptr.is_null() {
+        unsafe { *buf_len_ptr }
+    } else {
+        4096
+    };
+    let payload_len = send_data_len
+        .min(send_total_len.saturating_sub(40))
+        .min(4096);
+    let payload = unsafe { core::slice::from_raw_parts(send_msg.add(40), payload_len) };
+    let msg_type = if payload.len() >= 8 {
+        u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ])
+    } else {
+        u64::MAX
+    };
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-scm] ALPC msg_type={msg_type} data_len={send_data_len} total_len={send_total_len}"
+        );
+    }
+
+    // Copy 40-byte PORT_MESSAGE header and mark as LPC_REPLY (2)
+    unsafe {
+        if send_msg != recv_msg {
+            ptr::copy_nonoverlapping(send_msg, recv_msg, 40);
+        }
+        ptr::write_unaligned(recv_msg.add(4) as *mut u16, 2u16); // LPC_REPLY
+    }
+
+    match msg_type {
+        1 => {
+            // Windows 10/11 ALPC LRPC_BIND_MESSAGE (lmtBind = 1, 72-byte body):
+            // Reply with LPC_REPLY (2) + lmtBind (1) + BindStatus=0 + ContextId=1.
+            let ack_len = payload_len.max(72).min(max_recv.saturating_sub(40));
+            unsafe {
+                if send_msg != recv_msg && payload_len > 0 {
+                    ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        recv_msg.add(40),
+                        payload_len.min(ack_len),
+                    );
+                }
+                ptr::write_unaligned(recv_msg.add(40) as *mut u64, 1u64); // lmtBind / BindAck
+                if ack_len >= 12 {
+                    ptr::write_unaligned(recv_msg.add(48) as *mut u32, 0u32); // BindStatus = RPC_S_OK
+                }
+                if ack_len >= 0x40 {
+                    ptr::write_unaligned(recv_msg.add(40 + 0x3C) as *mut u32, 1u32); // ContextId
+                }
+                ptr::write_unaligned(recv_msg as *mut u16, ack_len as u16);
+                ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + ack_len) as u16);
+            }
+            if !buf_len_ptr.is_null() {
+                unsafe { *buf_len_ptr = 40 + ack_len };
+            }
+            STATUS_SUCCESS
+        }
+        0 => {
+            // Windows 10/11 ALPC LRPC_REQUEST_MESSAGE (lmtRequest = 0):
+            //   +0x00 msg_type(8)=0, +0x08 Flags(4), +0x0C CallId(4), +0x10 BindingId(4), +0x14 ProcNum(4), +0x18 stub...
+            let flags = if payload.len() >= 12 {
+                u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]])
+            } else {
+                0
+            };
+            let call_id = if payload.len() >= 16 {
+                u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]])
+            } else {
+                0
+            };
+            let proc_num = if payload.len() >= 24 {
+                u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]])
+            } else {
+                0
+            };
+            let stub_off = if (flags & 1) != 0 { 40usize } else { 24usize };
+            let stub = if stub_off < payload.len() {
+                &payload[stub_off..]
+            } else {
+                &[]
+            };
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-scm] MS-SCMR opnum={proc_num} call_id={call_id} stub_len={}",
+                    stub.len()
+                );
+            }
+            let ndr_reply = dispatch_scmr_opnum(proc_num, stub);
+            // LRPC_RESPONSE_MESSAGE: +0x00 msg_type(8)=3, +0x08 Flags(4)=0, +0x0C CallId(4), +0x10 ndr_reply
+            let resp_data_len = (16 + ndr_reply.len()).min(max_recv.saturating_sub(40));
+            unsafe {
+                ptr::write_bytes(recv_msg.add(40), 0, resp_data_len);
+                ptr::write_unaligned(recv_msg.add(40) as *mut u64, 3u64); // lmtResponse
+                ptr::write_unaligned(recv_msg.add(48) as *mut u32, 0u32); // Flags
+                ptr::write_unaligned(recv_msg.add(52) as *mut u32, call_id); // CallId
+                let copy_n = ndr_reply.len().min(resp_data_len.saturating_sub(16));
+                if copy_n > 0 {
+                    ptr::copy_nonoverlapping(ndr_reply.as_ptr(), recv_msg.add(56), copy_n);
+                }
+                ptr::write_unaligned(recv_msg as *mut u16, resp_data_len as u16);
+                ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + resp_data_len) as u16);
+            }
+            if !buf_len_ptr.is_null() {
+                unsafe { *buf_len_ptr = 40 + resp_data_len };
+            }
+            STATUS_SUCCESS
+        }
+        _ => {
+            // Return LRPC_FAULT_MESSAGE (lmtFault = 2, Status = RPC_S_CALL_FAILED)
+            let fault_len = 16usize.min(max_recv.saturating_sub(40));
+            unsafe {
+                ptr::write_bytes(recv_msg.add(40), 0, fault_len);
+                ptr::write_unaligned(recv_msg.add(40) as *mut u64, 2u64);
+                if fault_len >= 12 {
+                    ptr::write_unaligned(recv_msg.add(48) as *mut u32, 1726u32);
+                }
+                ptr::write_unaligned(recv_msg as *mut u16, fault_len as u16);
+                ptr::write_unaligned(recv_msg.add(2) as *mut u16, (40 + fault_len) as u16);
+            }
+            if !buf_len_ptr.is_null() {
+                unsafe { *buf_len_ptr = 40 + fault_len };
+            }
+            STATUS_SUCCESS
+        }
+    }
+}
+
+#[cfg(test)]
+mod nt_core_tests {
+    use super::*;
+
+    #[test]
+    fn harddisk_volume_path_translates_windows_root() {
+        let p = nt_path_to_linux(0, "\\Device\\HarddiskVolume1\\var\\tmp");
+        assert_eq!(p, PathBuf::from("/var/tmp"));
+    }
+
+    #[test]
+    fn extract_device_leaf_filters_drives_and_pipes() {
+        assert_eq!(extract_nt_device_leaf("\\??\\BEDaisy"), Some("BEDaisy"));
+        assert_eq!(
+            extract_nt_device_leaf("\\Device\\GlassboneSample"),
+            Some("GlassboneSample")
+        );
+        assert_eq!(extract_nt_device_leaf("\\??\\C:\\Windows\\ntdll.dll"), None);
+        assert_eq!(extract_nt_device_leaf("\\??\\PIPE\\svcctl"), None);
+        assert_eq!(
+            extract_nt_device_leaf("\\Device\\HarddiskVolume1\\Windows\\System32\\ntdll.dll"),
+            None
+        );
+    }
+
+    #[test]
+    fn service_reg_key_normalizes_controlset() {
+        let (k, name) = normalize_service_reg_key(
+            "\\Registry\\Machine\\System\\ControlSet001\\Services\\BEDaisy",
+        );
+        assert_eq!(name, "BEDaisy");
+        assert_eq!(
+            k,
+            "\\registry\\machine\\system\\currentcontrolset\\services\\bedaisy"
+        );
     }
 }

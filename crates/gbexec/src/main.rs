@@ -422,6 +422,146 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
         return;
     }
 
+    // Dispatch hardware exceptions from 32-bit WoW64 Windows guest code (CS=0x23) directly to
+    // real unmodified SysWOW64\ntdll.dll!KiUserExceptionDispatcher with EXCEPTION_RECORD32 and
+    // WOW64_CONTEXT on the 32-bit stack so 32-bit VEH and FS:[0] SEH chains run authentically.
+    let ki32 = NTDLL32_KI_USER_EXC_DISP_ADDR.load(Ordering::Acquire);
+    if cs == 0x23
+        && prev_sud == SUD_BLOCK
+        && ki32 != 0
+        && rsp > 0x1_0000
+        && rsp < 0x1_0000_0000
+        && !(rip >= ki32 && rip < ki32 + 0x200)
+        && matches!(sig, SIGSEGV | SIGILL | SIGFPE | SIGBUS | 5)
+    {
+        static LAST_EXC32_RIP: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static LAST_EXC32_RSP: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static REPEAT_EXC32_CNT: AtomicU32 = AtomicU32::new(0);
+        let same_site = LAST_EXC32_RIP.swap(rip, Ordering::Relaxed) == rip
+            && LAST_EXC32_RSP.swap(rsp, Ordering::Relaxed) == rsp;
+        let rep = if same_site {
+            REPEAT_EXC32_CNT.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            REPEAT_EXC32_CNT.store(0, Ordering::Relaxed);
+            0
+        };
+        if rep < 4 {
+            let (exc_code, exc_addr, num_params, p0, p1) = match sig {
+                SIGSEGV => {
+                    let kind = if (err & 0x10) != 0 {
+                        8u32
+                    } else if (err & 0x2) != 0 {
+                        1u32
+                    } else {
+                        0u32
+                    };
+                    (0xC000_0005u32, rip as u32, 2u32, kind, cr2 as u32)
+                }
+                SIGILL => (0xC000_001Du32, rip as u32, 0u32, 0u32, 0u32),
+                SIGFPE => (0xC000_0094u32, rip as u32, 0u32, 0u32, 0u32),
+                SIGBUS => (0x8000_0002u32, rip as u32, 0u32, 0u32, 0u32),
+                5 => {
+                    let is_int3 = rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC };
+                    if is_int3 {
+                        (0x8000_0003u32, (rip - 1) as u32, 1u32, 0u32, 0u32)
+                    } else {
+                        (0x8000_0004u32, rip as u32, 0u32, 0u32, 0u32)
+                    }
+                }
+                _ => (0xC000_0005u32, rip as u32, 0u32, 0u32, 0u32),
+            };
+            let sp32 = (rsp as u32).wrapping_sub(0x380) & !0xF;
+            if sp32 > 0x1_0000 {
+                let er32_va = sp32 + 8;
+                let ctx32_va = sp32 + 8 + 80;
+                let tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let drs = nt_syscalls::get_thread_dr(tid);
+                let wow_fs_sel: u64;
+                unsafe {
+                    core::arch::asm!(
+                        "mov {}, gs:[0x1F88]",
+                        out(reg) wow_fs_sel,
+                        options(nostack, readonly)
+                    );
+                }
+                let fs_sel = if wow_fs_sel != 0 {
+                    wow_fs_sel as u32
+                } else {
+                    0x0053
+                };
+                unsafe {
+                    let sp_p = sp32 as usize as *mut u8;
+                    ptr::write_bytes(sp_p, 0, 0x380);
+                    let w32 = |p: *mut u8, off: usize, v: u32| {
+                        ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 4);
+                    };
+                    // Stack args for ntdll32!KiUserExceptionDispatcher: [esp+0]=ExceptionRecord, [esp+4]=Context
+                    w32(sp_p, 0, er32_va);
+                    w32(sp_p, 4, ctx32_va);
+
+                    // EXCEPTION_RECORD32 (80 bytes)
+                    let er = er32_va as usize as *mut u8;
+                    w32(er, 0x00, exc_code);
+                    w32(er, 0x04, 0);
+                    w32(er, 0x08, 0);
+                    w32(er, 0x0C, exc_addr);
+                    w32(er, 0x10, num_params);
+                    w32(er, 0x14, p0);
+                    w32(er, 0x18, p1);
+
+                    // WOW64_CONTEXT (0x2CC bytes)
+                    let c32 = ctx32_va as usize as *mut u8;
+                    w32(c32, 0x00, 0x0001_003F); // CONTEXT_i386 | FULL | FP | EXT
+                    w32(c32, 0x04, drs[0] as u32);
+                    w32(c32, 0x08, drs[1] as u32);
+                    w32(c32, 0x0C, drs[2] as u32);
+                    w32(c32, 0x10, drs[3] as u32);
+                    w32(c32, 0x14, drs[4] as u32);
+                    w32(c32, 0x18, drs[5] as u32);
+                    w32(c32, 0x1C, 0x027F); // FloatSave.ControlWord
+                    w32(c32, 0x24, 0xFFFF); // FloatSave.TagWord
+                    w32(c32, 0x8C, 0x2B); // SegGs
+                    w32(c32, 0x90, fs_sel); // SegFs
+                    w32(c32, 0x94, 0x2B); // SegEs
+                    w32(c32, 0x98, 0x2B); // SegDs
+                    let g = &uc.uc_mcontext.gregs;
+                    w32(c32, 0x9C, g[REG_RDI] as u32); // Edi
+                    w32(c32, 0xA0, g[REG_RSI] as u32); // Esi
+                    w32(c32, 0xA4, g[REG_RBX] as u32); // Ebx
+                    w32(c32, 0xA8, g[REG_RDX] as u32); // Edx
+                    w32(c32, 0xAC, g[REG_RCX] as u32); // Ecx
+                    w32(c32, 0xB0, g[REG_RAX] as u32); // Eax
+                    w32(c32, 0xB4, g[REG_RBP] as u32); // Ebp
+                    w32(c32, 0xB8, exc_addr); // Eip
+                    w32(c32, 0xBC, 0x23); // SegCs
+                    w32(c32, 0xC0, efl as u32); // EFlags
+                    w32(c32, 0xC4, rsp as u32); // Esp
+                    w32(c32, 0xC8, 0x2B); // SegSs
+                    if !uc.uc_mcontext.fpregs.is_null() {
+                        ptr::copy_nonoverlapping(uc.uc_mcontext.fpregs, c32.add(0xCC), 512);
+                    } else {
+                        w32(c32, 0xCC, 0x027F);
+                        w32(c32, 0xCC + 0x18, 0x1F80);
+                        w32(c32, 0xCC + 0x1C, 0xFFFF);
+                    }
+                }
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-exc32] dispatch sig={sig} code=0x{exc_code:08x} eip=0x{exc_addr:x} cr2=0x{cr2:x} -> ntdll32!KiUserExceptionDispatcher"
+                    );
+                }
+                uc.uc_mcontext.gregs[REG_RSP] = sp32 as i64;
+                uc.uc_mcontext.gregs[REG_RIP] = ki32 as i64;
+                uc.uc_mcontext.gregs[REG_EFL] = (efl & !0x500) as i64;
+                sud_set(SUD_BLOCK);
+                return;
+            }
+        }
+    }
+
     // Dispatch hardware exceptions from 64-bit Windows guest code to real unmodified
     // ntdll!KiUserExceptionDispatcher so VEH (AddVectoredExceptionHandler) and SEH
     // (.pdata unwind tables, e.g. Destiny 2 / anti-tamper / C++ exceptions) run authentically.
@@ -503,6 +643,14 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 w16(ctx, 0x40, 0x002B);
                 w16(ctx, 0x42, 0x002B);
                 w32(ctx, 0x44, efl as u32);
+                let tid = syscall(SYS_GETTID) as u32;
+                let drs = nt_syscalls::get_thread_dr(tid);
+                w64(ctx, 0x48, drs[0]);
+                w64(ctx, 0x50, drs[1]);
+                w64(ctx, 0x58, drs[2]);
+                w64(ctx, 0x60, drs[3]);
+                w64(ctx, 0x68, drs[4]);
+                w64(ctx, 0x70, drs[5]);
                 let g = &uc.uc_mcontext.gregs;
                 w64(ctx, 0x78, g[REG_RAX] as u64);
                 w64(ctx, 0x80, g[REG_RCX] as u64);
@@ -922,6 +1070,172 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 if u32::from_le_bytes(mx_b) != 0 {
                     unsafe { ptr::copy_nonoverlapping(ctx.add(0x100), uc.uc_mcontext.fpregs, 512) };
                 }
+            }
+            sud_set(SUD_BLOCK);
+            return;
+        }
+        if nt_name == "NtGetContextThread" && args[1] != 0 {
+            let h = args[0];
+            let dst = args[1] as *mut u8;
+            let status = if let Some((tid, is_cur)) = nt_syscalls::resolve_thread_handle_tid(h) {
+                let req_flags = unsafe { ptr::read_unaligned(dst.add(0x30) as *const u32) };
+                if is_cur {
+                    let drs = nt_syscalls::get_thread_dr(tid);
+                    let g = &uc.uc_mcontext.gregs;
+                    unsafe {
+                        let w16 = |off: usize, v: u16| {
+                            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), dst.add(off), 2);
+                        };
+                        let w32 = |off: usize, v: u32| {
+                            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), dst.add(off), 4);
+                        };
+                        let w64 = |off: usize, v: u64| {
+                            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), dst.add(off), 8);
+                        };
+                        w32(0x30, req_flags | 0x0010_0000);
+                        if (req_flags & 0x01) != 0 {
+                            // CONTEXT_CONTROL
+                            w16(0x38, 0x0033);
+                            w16(0x42, 0x002B);
+                            w32(0x44, g[REG_EFL] as u32);
+                            w64(0x98, g[REG_RSP] as u64);
+                            w64(0xF8, g[REG_RIP] as u64);
+                        }
+                        if (req_flags & 0x02) != 0 {
+                            // CONTEXT_INTEGER
+                            w64(0x78, g[REG_RAX] as u64);
+                            w64(0x80, g[REG_RCX] as u64);
+                            w64(0x88, g[REG_RDX] as u64);
+                            w64(0x90, g[REG_RBX] as u64);
+                            w64(0x98, g[REG_RSP] as u64);
+                            w64(0xA0, g[REG_RBP] as u64);
+                            w64(0xA8, g[REG_RSI] as u64);
+                            w64(0xB0, g[REG_RDI] as u64);
+                            w64(0xB8, g[REG_R8] as u64);
+                            w64(0xC0, g[REG_R9] as u64);
+                            w64(0xC8, g[REG_R10] as u64);
+                            w64(0xD0, g[REG_R11] as u64);
+                            w64(0xD8, g[REG_R12] as u64);
+                            w64(0xE0, g[REG_R13] as u64);
+                            w64(0xE8, g[REG_R14] as u64);
+                            w64(0xF0, g[REG_R15] as u64);
+                        }
+                        if (req_flags & 0x04) != 0 {
+                            // CONTEXT_SEGMENTS
+                            w16(0x3A, 0x002B);
+                            w16(0x3C, 0x002B);
+                            w16(0x3E, 0x0053);
+                            w16(0x40, 0x002B);
+                        }
+                        if (req_flags & 0x08) != 0 {
+                            // CONTEXT_FLOATING_POINT (FXSAVE + XMM0..XMM15 + MXCSR)
+                            let mxcsr = if !uc.uc_mcontext.fpregs.is_null() {
+                                ptr::copy_nonoverlapping(
+                                    uc.uc_mcontext.fpregs,
+                                    dst.add(0x100),
+                                    512,
+                                );
+                                ptr::read_unaligned(uc.uc_mcontext.fpregs.add(0x18) as *const u32)
+                            } else {
+                                ptr::write_bytes(dst.add(0x100), 0, 512);
+                                w16(0x100, 0x027F);
+                                w32(0x118, 0x1F80);
+                                0x1F80
+                            };
+                            w32(0x34, mxcsr);
+                        }
+                        if (req_flags & 0x10) != 0 {
+                            // CONTEXT_DEBUG_REGISTERS
+                            w64(0x48, drs[0]);
+                            w64(0x50, drs[1]);
+                            w64(0x58, drs[2]);
+                            w64(0x60, drs[3]);
+                            w64(0x68, drs[4]);
+                            w64(0x70, drs[5]);
+                        }
+                        nt_syscalls::save_thread_ctx64(
+                            tid,
+                            core::slice::from_raw_parts(dst, 0x4D0),
+                        );
+                    }
+                    nt_syscalls::STATUS_SUCCESS
+                } else {
+                    nt_syscalls::get_remote_thread_ctx64(tid, dst, req_flags)
+                }
+            } else {
+                nt_syscalls::STATUS_INVALID_HANDLE
+            };
+            uc.uc_mcontext.gregs[REG_RAX] = status as i64;
+            sud_set(SUD_BLOCK);
+            return;
+        }
+        if nt_name == "NtSetContextThread" && args[1] != 0 {
+            let h = args[0];
+            let src = args[1] as *const u8;
+            let mut rip_redirected = false;
+            let status = if let Some((tid, is_cur)) = nt_syscalls::resolve_thread_handle_tid(h) {
+                let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
+                nt_syscalls::set_remote_thread_ctx64(tid, src, req_flags);
+                if is_cur {
+                    let r64 = |off: usize| -> i64 {
+                        unsafe { ptr::read_unaligned(src.add(off) as *const i64) }
+                    };
+                    if (req_flags & 0x02) != 0 {
+                        // CONTEXT_INTEGER
+                        uc.uc_mcontext.gregs[REG_RCX] = r64(0x80);
+                        uc.uc_mcontext.gregs[REG_RDX] = r64(0x88);
+                        uc.uc_mcontext.gregs[REG_RBX] = r64(0x90);
+                        uc.uc_mcontext.gregs[REG_RBP] = r64(0xA0);
+                        uc.uc_mcontext.gregs[REG_RSI] = r64(0xA8);
+                        uc.uc_mcontext.gregs[REG_RDI] = r64(0xB0);
+                        uc.uc_mcontext.gregs[REG_R8] = r64(0xB8);
+                        uc.uc_mcontext.gregs[REG_R9] = r64(0xC0);
+                        uc.uc_mcontext.gregs[REG_R10] = r64(0xC8);
+                        uc.uc_mcontext.gregs[REG_R11] = r64(0xD0);
+                        uc.uc_mcontext.gregs[REG_R12] = r64(0xD8);
+                        uc.uc_mcontext.gregs[REG_R13] = r64(0xE0);
+                        uc.uc_mcontext.gregs[REG_R14] = r64(0xE8);
+                        uc.uc_mcontext.gregs[REG_R15] = r64(0xF0);
+                    }
+                    if (req_flags & 0x08) != 0 && !uc.uc_mcontext.fpregs.is_null() {
+                        let mxcsr = unsafe { ptr::read_unaligned(src.add(0x118) as *const u32) };
+                        if mxcsr != 0 {
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    src.add(0x100),
+                                    uc.uc_mcontext.fpregs,
+                                    512,
+                                );
+                            }
+                        }
+                    }
+                    if (req_flags & 0x01) != 0 {
+                        let new_rsp = r64(0x98);
+                        let new_rip = r64(0xF8);
+                        let new_efl =
+                            unsafe { ptr::read_unaligned(src.add(0x44) as *const u32) } as u64;
+                        if new_efl != 0 {
+                            let cur_efl = uc.uc_mcontext.gregs[REG_EFL] as u64;
+                            uc.uc_mcontext.gregs[REG_EFL] =
+                                ((cur_efl & !0x0000_0DD5) | (new_efl & 0x0000_0DD5)) as i64;
+                        }
+                        if new_rsp != 0 && new_rip != 0 && new_rip != uc.uc_mcontext.gregs[REG_RIP]
+                        {
+                            uc.uc_mcontext.gregs[REG_RSP] = new_rsp;
+                            uc.uc_mcontext.gregs[REG_RIP] = new_rip;
+                            if (req_flags & 0x02) != 0 {
+                                uc.uc_mcontext.gregs[REG_RAX] = r64(0x78);
+                            }
+                            rip_redirected = true;
+                        }
+                    }
+                }
+                nt_syscalls::STATUS_SUCCESS
+            } else {
+                nt_syscalls::STATUS_INVALID_HANDLE
+            };
+            if !rip_redirected {
+                uc.uc_mcontext.gregs[REG_RAX] = status as i64;
             }
             sud_set(SUD_BLOCK);
             return;
@@ -2489,6 +2803,39 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                                 w64(0x88, param); // Rdx = Argument
                                 w64(0x98, stk_top - 8); // Rsp
                                 w64(0xF8, rtl_start); // Rip = RtlUserThreadStart
+                                // Apply any NtSetContextThread overrides written while suspended
+                                if let Some(saved) = nt_syscalls::take_pending_thread_ctx64(tid)
+                                    && saved.len() >= 0x4D0
+                                {
+                                    let r64s = |off: usize| -> u64 {
+                                        u64::from_le_bytes([
+                                            saved[off],
+                                            saved[off + 1],
+                                            saved[off + 2],
+                                            saved[off + 3],
+                                            saved[off + 4],
+                                            saved[off + 5],
+                                            saved[off + 6],
+                                            saved[off + 7],
+                                        ])
+                                    };
+                                    let s_rcx = r64s(0x80);
+                                    let s_rdx = r64s(0x88);
+                                    let s_rip = r64s(0xF8);
+                                    let s_rsp = r64s(0x98);
+                                    if s_rcx != 0 {
+                                        w64(0x80, s_rcx);
+                                    }
+                                    if s_rdx != 0 {
+                                        w64(0x88, s_rdx);
+                                    }
+                                    if s_rip != 0 {
+                                        w64(0xF8, s_rip);
+                                    }
+                                    if s_rsp != 0 {
+                                        w64(0x98, s_rsp);
+                                    }
+                                }
                             }
                             let mut worker_wow_fs_sel: u16 = 0;
                             if wow64 {

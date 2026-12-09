@@ -21,7 +21,11 @@
 
 #define PE_DIR_EXPORT               0
 #define PE_DIR_IMPORT               1
+#define PE_DIR_EXCEPTION            3
 #define PE_DIR_BASERELOC            5
+#define PE_DIR_LOAD_CONFIG          10
+
+#define PE_DEFAULT_SECURITY_COOKIE64 0x00002B992DDFA232ULL
 
 #define PE_REL_BASED_ABSOLUTE       0
 #define PE_REL_BASED_HIGHLOW        3
@@ -127,6 +131,27 @@ struct pe_export_directory {
 	uint32_t AddressOfNameOrdinals;
 } __attribute__((packed));
 
+struct pe_load_config_dir64 {
+	uint32_t Size;
+	uint32_t TimeDateStamp;
+	uint16_t MajorVersion;
+	uint16_t MinorVersion;
+	uint32_t GlobalFlagsClear;
+	uint32_t GlobalFlagsSet;
+	uint32_t CriticalSectionDefaultTimeout;
+	uint64_t DeCommitFreeBlockThreshold;
+	uint64_t DeCommitTotalFreeThreshold;
+	uint64_t LockPrefixTable;
+	uint64_t MaximumAllocationSize;
+	uint64_t VirtualMemoryThreshold;
+	uint64_t ProcessAffinityMask;
+	uint32_t ProcessHeapFlags;
+	uint16_t CSDVersion;
+	uint16_t DependentLoadFlags;
+	uint64_t EditList;
+	uint64_t SecurityCookie; /* offset 0x58 */
+} __attribute__((packed));
+
 typedef void *(*gb_import_resolver_fn)(const char *module_name,
 				       const char *symbol_name,
 				       void *ctx);
@@ -138,6 +163,11 @@ struct gb_pe_image {
 	uint64_t preferred_base;
 	uint16_t subsystem;
 	uint16_t num_sections;
+	uint32_t exception_rva;
+	uint32_t exception_size;
+	uint32_t load_config_rva;
+	uint32_t load_config_size;
+	bool     has_rwx_sections;
 };
 
 /*
@@ -152,6 +182,9 @@ int gb_pe_map_sections(const uint8_t *raw, size_t raw_size,
 
 int gb_pe_apply_relocations(uint8_t *image_buf, uint32_t image_size,
 			    uint64_t preferred_base, uint64_t runtime_base);
+
+int gb_pe_init_security_cookie(uint8_t *image_buf, uint32_t image_size,
+			       uint64_t runtime_base, uint64_t random_cookie);
 
 int gb_pe_resolve_imports(uint8_t *image_buf, uint32_t image_size,
 			  gb_import_resolver_fn resolver, void *ctx,

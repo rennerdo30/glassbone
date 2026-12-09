@@ -28,8 +28,6 @@ pub fn is_bridge_dll_name(lower_basename: &str) -> bool {
             | "opengl32.dll"
             | "glassbone_umd32.dll"
             | "glassbone_umd64.dll"
-            | "dxgi.dll"
-            | "d3d11.dll"
             | "vulkan-1.dll"
             | "dpapi.dll"
     )

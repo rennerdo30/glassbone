@@ -24,31 +24,138 @@
 typedef int32_t   NTSTATUS;
 typedef uint8_t   BOOLEAN;
 typedef uint8_t   KIRQL;
-typedef uint8_t   CCHAR;
+typedef int8_t    CCHAR;
+typedef char      CHAR;
+typedef uint8_t   UCHAR;
+typedef int16_t   SHORT;
 typedef uint16_t  USHORT;
 typedef uint16_t  WCHAR;
 typedef uint32_t  ULONG;
 typedef int32_t   LONG;
+typedef int64_t   LONGLONG;
+typedef uint64_t  ULONGLONG;
 typedef uint64_t  ULONG64;
 typedef uint64_t  ULONG_PTR;
 typedef int64_t   LONG_PTR;
 typedef uint64_t  SIZE_T;
+typedef SIZE_T   *PSIZE_T;
 typedef uint64_t  POOL_FLAGS;
 typedef uint64_t  KSPIN_LOCK;
+typedef ULONG_PTR KAFFINITY;
+typedef KAFFINITY *PKAFFINITY;
+typedef CCHAR     KPROCESSOR_MODE;
+typedef LONG      KPRIORITY;
+typedef ULONG     ACCESS_MASK;
+typedef ULONG    *PULONG;
 typedef void     *PVOID;
 typedef void     *HANDLE;
+typedef HANDLE   *PHANDLE;
+typedef PVOID     PEPROCESS;
+typedef PVOID     PETHREAD;
+typedef PVOID     POBJECT_TYPE;
+
+typedef union _LARGE_INTEGER {
+	struct {
+		ULONG LowPart;
+		LONG  HighPart;
+	};
+	LONGLONG QuadPart;
+} LARGE_INTEGER, *PLARGE_INTEGER, PHYSICAL_ADDRESS, *PPHYSICAL_ADDRESS;
 
 /* Common NTSTATUS codes */
 #define STATUS_SUCCESS                  ((NTSTATUS)0x00000000L)
+#define STATUS_WAIT_0                   ((NTSTATUS)0x00000000L)
+#define STATUS_ABANDONED_WAIT_0         ((NTSTATUS)0x00000080L)
+#define STATUS_USER_APC                 ((NTSTATUS)0x000000C0L)
+#define STATUS_ALERTED                  ((NTSTATUS)0x00000101L)
+#define STATUS_TIMEOUT                  ((NTSTATUS)0x00000102L)
+#define STATUS_PENDING                  ((NTSTATUS)0x00000103L)
+#define STATUS_BUFFER_OVERFLOW          ((NTSTATUS)0x80000005L)
+#define STATUS_PARTIAL_COPY             ((NTSTATUS)0x8000000DL)
 #define STATUS_UNSUCCESSFUL             ((NTSTATUS)0xC0000001L)
 #define STATUS_NOT_IMPLEMENTED          ((NTSTATUS)0xC0000002L)
 #define STATUS_INVALID_INFO_CLASS       ((NTSTATUS)0xC0000003L)
+#define STATUS_INFO_LENGTH_MISMATCH     ((NTSTATUS)0xC0000004L)
+#define STATUS_ACCESS_VIOLATION         ((NTSTATUS)0xC0000005L)
+#define STATUS_INVALID_HANDLE           ((NTSTATUS)0xC0000008L)
+#define STATUS_INVALID_CID              ((NTSTATUS)0xC000000BL)
 #define STATUS_INVALID_PARAMETER        ((NTSTATUS)0xC000000DL)
 #define STATUS_NO_SUCH_DEVICE           ((NTSTATUS)0xC000000EL)
 #define STATUS_INVALID_DEVICE_REQUEST   ((NTSTATUS)0xC0000010L)
-#define STATUS_INSUFFICIENT_RESOURCES   ((NTSTATUS)0xC000009AL)
+#define STATUS_END_OF_FILE              ((NTSTATUS)0xC0000011L)
+#define STATUS_NO_MEMORY                ((NTSTATUS)0xC0000017L)
+#define STATUS_ACCESS_DENIED            ((NTSTATUS)0xC0000022L)
 #define STATUS_BUFFER_TOO_SMALL         ((NTSTATUS)0xC0000023L)
+#define STATUS_OBJECT_NAME_NOT_FOUND    ((NTSTATUS)0xC0000034L)
 #define STATUS_OBJECT_NAME_COLLISION    ((NTSTATUS)0xC0000035L)
+#define STATUS_OBJECT_PATH_NOT_FOUND    ((NTSTATUS)0xC000003AL)
+#define STATUS_INSUFFICIENT_RESOURCES   ((NTSTATUS)0xC000009AL)
+#define STATUS_NOT_FOUND                ((NTSTATUS)0xC0000225L)
+
+/* IRQL levels */
+#define PASSIVE_LEVEL                   0
+#define APC_LEVEL                       1
+#define DISPATCH_LEVEL                  2
+#define HIGH_LEVEL                      15
+
+/* Processor modes */
+#define KernelMode                      0
+#define UserMode                        1
+
+/* Wait types */
+#define WaitAll                         0
+#define WaitAny                         1
+
+/* Dispatcher object header types */
+#define NotificationEvent               0
+#define SynchronizationEvent            1
+#define MutantObject                    2
+#define TimerNotificationObject         8
+#define TimerSynchronizationObject      9
+
+/* MDL flags */
+#define MDL_MAPPED_TO_SYSTEM_VA         0x0001
+#define MDL_PAGES_LOCKED                0x0002
+#define MDL_SOURCE_IS_NONPAGED_POOL     0x0004
+#define MDL_ALLOCATED_FIXED_SIZE        0x0008
+#define MDL_PARTIAL                     0x0010
+#define MDL_PARTIAL_HAS_BEEN_MAPPED     0x0020
+#define MDL_IO_PAGE_READ                0x0040
+#define MDL_WRITE_OPERATION             0x0080
+
+/* MmCopyMemory flags */
+#define MM_COPY_MEMORY_PHYSICAL         0x00000001U
+#define MM_COPY_MEMORY_VIRTUAL          0x00000002U
+
+/* ObRegisterCallbacks filter version */
+#define OB_FLT_REGISTRATION_VERSION     0x0100U
+#define OB_OPERATION_HANDLE_CREATE      0x00000001U
+#define OB_OPERATION_HANDLE_DUPLICATE   0x00000002U
+#define OB_PREOP_SUCCESS                0
+
+/* MemoryBasicInformation constants */
+#define MEM_COMMIT                      0x00001000U
+#define MEM_RESERVE                     0x00002000U
+#define MEM_FREE                        0x00010000U
+#define MEM_PRIVATE                     0x00020000U
+#define MEM_MAPPED                      0x00040000U
+#define MEM_IMAGE                       0x01000000U
+
+#define NT_PAGE_NOACCESS                0x01U
+#define NT_PAGE_READONLY                0x02U
+#define NT_PAGE_READWRITE               0x04U
+#define NT_PAGE_EXECUTE                 0x10U
+#define NT_PAGE_EXECUTE_READ            0x20U
+#define NT_PAGE_EXECUTE_READWRITE       0x40U
+
+/* RTL_QUERY_REGISTRY flags */
+#define RTL_QUERY_REGISTRY_SUBKEY       0x00000001U
+#define RTL_QUERY_REGISTRY_TOPKEY       0x00000002U
+#define RTL_QUERY_REGISTRY_REQUIRED     0x00000004U
+#define RTL_QUERY_REGISTRY_NOVALUE      0x00000008U
+#define RTL_QUERY_REGISTRY_NOEXPAND     0x00000010U
+#define RTL_QUERY_REGISTRY_DIRECT       0x00000020U
+#define RTL_QUERY_REGISTRY_DELETE       0x00000040U
 
 #define NT_SUCCESS(s) (((NTSTATUS)(s)) >= 0)
 
@@ -289,5 +396,416 @@ static inline PIO_STACK_LOCATION gb_io_get_current_irp_stack_location(PIRP irp)
 {
 	return irp->Tail.CurrentStackLocation;
 }
+
+/* ---------------- Extended Clean-Room NT 10.0 Kernel Structures ---------------- */
+
+typedef struct _ANSI_STRING {
+	USHORT Length;
+	USHORT MaximumLength;
+	CHAR  *Buffer;
+} ANSI_STRING, *PANSI_STRING, STRING, *PSTRING;
+
+typedef struct _CLIENT_ID {
+	HANDLE UniqueProcess;
+	HANDLE UniqueThread;
+} CLIENT_ID, *PCLIENT_ID;
+
+typedef struct _OBJECT_ATTRIBUTES {
+	ULONG           Length;
+	ULONG           _pad0;
+	HANDLE          RootDirectory;
+	PUNICODE_STRING ObjectName;
+	ULONG           Attributes;
+	ULONG           _pad1;
+	PVOID           SecurityDescriptor;
+	PVOID           SecurityQualityOfService;
+} OBJECT_ATTRIBUTES, *POBJECT_ATTRIBUTES;
+
+typedef struct _PROCESSOR_NUMBER {
+	USHORT Group;
+	UCHAR  Number;
+	UCHAR  Reserved;
+} PROCESSOR_NUMBER, *PPROCESSOR_NUMBER;
+
+typedef struct _RTL_OSVERSIONINFOW {
+	ULONG dwOSVersionInfoSize;
+	ULONG dwMajorVersion;
+	ULONG dwMinorVersion;
+	ULONG dwBuildNumber;
+	ULONG dwPlatformId;
+	WCHAR szCSDVersion[128];
+} RTL_OSVERSIONINFOW, *PRTL_OSVERSIONINFOW;
+
+typedef struct _RTL_OSVERSIONINFOEXW {
+	ULONG  dwOSVersionInfoSize;
+	ULONG  dwMajorVersion;
+	ULONG  dwMinorVersion;
+	ULONG  dwBuildNumber;
+	ULONG  dwPlatformId;
+	WCHAR  szCSDVersion[128];
+	USHORT wServicePackMajor;
+	USHORT wServicePackMinor;
+	USHORT wSuiteMask;
+	UCHAR  wProductType;
+	UCHAR  wReserved;
+} RTL_OSVERSIONINFOEXW, *PRTL_OSVERSIONINFOEXW;
+
+typedef NTSTATUS (NTAPI *PRTL_QUERY_REGISTRY_ROUTINE)(
+	WCHAR *ValueName,
+	ULONG  ValueType,
+	PVOID  ValueData,
+	ULONG  ValueLength,
+	PVOID  Context,
+	PVOID  EntryContext
+);
+
+typedef struct _RTL_QUERY_REGISTRY_TABLE {
+	PRTL_QUERY_REGISTRY_ROUTINE QueryRoutine;
+	ULONG  Flags;
+	ULONG  _pad0;
+	WCHAR *Name;
+	PVOID  EntryContext;
+	ULONG  DefaultType;
+	ULONG  _pad1;
+	PVOID  DefaultData;
+	ULONG  DefaultLength;
+	ULONG  _pad2;
+} RTL_QUERY_REGISTRY_TABLE, *PRTL_QUERY_REGISTRY_TABLE;
+
+/* Memory Descriptor List (clean-room x64 NT 10.0 layout: 48 bytes) */
+typedef struct _MDL {
+	struct _MDL *Next;
+	SHORT        Size;
+	SHORT        MdlFlags;
+	USHORT       AllocationProcessorNumber;
+	USHORT       Reserved;
+	PEPROCESS    Process;
+	PVOID        MappedSystemVa;
+	PVOID        StartVa;
+	ULONG        ByteCount;
+	ULONG        ByteOffset;
+} MDL, *PMDL;
+
+typedef union _MM_COPY_ADDRESS {
+	PVOID            VirtualAddress;
+	PHYSICAL_ADDRESS PhysicalAddress;
+} MM_COPY_ADDRESS, *PMM_COPY_ADDRESS;
+
+/* Synchronization objects */
+typedef struct _KMUTANT {
+	DISPATCHER_HEADER Header;
+	LIST_ENTRY        MutantListEntry;
+	PETHREAD          OwnerThread;
+	BOOLEAN           Abandoned;
+	UCHAR             ApcDisable;
+	UCHAR             _pad[6];
+} KMUTANT, *PKMUTANT, KMUTEX, *PKMUTEX;
+
+typedef struct _FAST_MUTEX {
+	LONG     Count;
+	ULONG    _pad0;
+	PVOID    Owner;
+	ULONG    Contention;
+	ULONG    _pad1;
+	KEVENT   Event;
+	ULONG    OldIrql;
+	ULONG    _pad2;
+} FAST_MUTEX, *PFAST_MUTEX;
+
+typedef struct _ERESOURCE {
+	LIST_ENTRY SystemResourcesList;
+	PVOID      OwnerTable;
+	SHORT      ActiveCount;
+	USHORT     Flag;
+	ULONG      _pad0;
+	PVOID      SharedWaiters;
+	PVOID      ExclusiveWaiters;
+	ULONG_PTR  OwnerEntry[2];
+	ULONG      ActiveEntries;
+	ULONG      ContentionCount;
+	ULONG      NumberOfSharedWaiters;
+	ULONG      NumberOfExclusiveWaiters;
+	PVOID      Address;
+	KSPIN_LOCK SpinLock;
+} ERESOURCE, *PERESOURCE;
+
+typedef struct _KDPC *PKDPC;
+typedef void (NTAPI *PKDEFERRED_ROUTINE)(
+	PKDPC Dpc,
+	PVOID DeferredContext,
+	PVOID SystemArgument1,
+	PVOID SystemArgument2
+);
+
+typedef struct _KDPC {
+	ULONG              TargetInfoAsUlong;
+	ULONG              _pad0;
+	LIST_ENTRY         DpcListEntry;
+	ULONG_PTR          ProcessorHistory;
+	PKDEFERRED_ROUTINE DeferredRoutine;
+	PVOID              DeferredContext;
+	PVOID              SystemArgument1;
+	PVOID              SystemArgument2;
+	PVOID              DpcData;
+} KDPC;
+
+typedef struct _KTIMER {
+	DISPATCHER_HEADER Header;
+	ULONGLONG         DueTime;
+	LIST_ENTRY        TimerListEntry;
+	PKDPC             Dpc;
+	ULONG             Processor;
+	ULONG             Period;
+} KTIMER, *PKTIMER;
+
+typedef PVOID (NTAPI *PALLOCATE_FUNCTION)(
+	ULONG  PoolType,
+	SIZE_T NumberOfBytes,
+	ULONG  Tag
+);
+
+typedef void (NTAPI *PFREE_FUNCTION)(
+	PVOID Buffer
+);
+
+typedef struct _NPAGED_LOOKASIDE_LIST {
+	ULONGLONG          ListHead[2];
+	USHORT             Depth;
+	USHORT             MaximumDepth;
+	ULONG              TotalAllocates;
+	ULONG              AllocateMisses;
+	ULONG              TotalFrees;
+	ULONG              FreeMisses;
+	ULONG              Type;
+	ULONG              Tag;
+	ULONG              Size;
+	PALLOCATE_FUNCTION Allocate;
+	PFREE_FUNCTION     Free;
+	LIST_ENTRY         ListEntry;
+	ULONG              LastTotalAllocates;
+	ULONG              LastAllocateMisses;
+	ULONG              Future[2];
+	KSPIN_LOCK         Lock;
+} NPAGED_LOOKASIDE_LIST, *PNPAGED_LOOKASIDE_LIST;
+
+typedef struct _KLOCK_QUEUE_HANDLE {
+	PVOID      LockQueueNext;
+	KSPIN_LOCK *LockQueueLock;
+	KIRQL      OldIrql;
+	UCHAR      _pad[7];
+} KLOCK_QUEUE_HANDLE, *PKLOCK_QUEUE_HANDLE;
+
+/* Process / Thread / Image notification callbacks */
+typedef void (NTAPI *PKSTART_ROUTINE)(PVOID StartContext);
+
+typedef void (NTAPI *PCREATE_PROCESS_NOTIFY_ROUTINE)(
+	HANDLE  ParentId,
+	HANDLE  ProcessId,
+	BOOLEAN Create
+);
+
+typedef struct _PS_CREATE_NOTIFY_INFO {
+	SIZE_T          Size;
+	ULONG           Flags;
+	ULONG           _pad0;
+	HANDLE          ParentProcessId;
+	CLIENT_ID       CreatingThreadId;
+	PVOID           FileObject;
+	PUNICODE_STRING ImageFileName;
+	PUNICODE_STRING CommandLine;
+	NTSTATUS        CreationStatus;
+	ULONG           _pad1;
+} PS_CREATE_NOTIFY_INFO, *PPS_CREATE_NOTIFY_INFO;
+
+typedef void (NTAPI *PCREATE_PROCESS_NOTIFY_ROUTINE_EX)(
+	PEPROCESS              Process,
+	HANDLE                 ProcessId,
+	PPS_CREATE_NOTIFY_INFO CreateInfo
+);
+
+typedef void (NTAPI *PCREATE_THREAD_NOTIFY_ROUTINE)(
+	HANDLE  ProcessId,
+	HANDLE  ThreadId,
+	BOOLEAN Create
+);
+
+typedef struct _IMAGE_INFO {
+	ULONG_PTR Properties;
+	PVOID     ImageBase;
+	ULONG     ImageSelector;
+	ULONG     _pad0;
+	SIZE_T    ImageSize;
+	ULONG     ImageSectionNumber;
+	ULONG     _pad1;
+} IMAGE_INFO, *PIMAGE_INFO;
+
+typedef void (NTAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(
+	PUNICODE_STRING FullImageName,
+	HANDLE          ProcessId,
+	PIMAGE_INFO     ImageInfo
+);
+
+/* Object Manager callbacks */
+typedef ULONG OB_PREOP_CALLBACK_STATUS;
+
+typedef struct _OB_PRE_OPERATION_INFORMATION {
+	ULONG        Operation;
+	ULONG        Flags;
+	PVOID        Object;
+	POBJECT_TYPE ObjectType;
+	PVOID        CallContext;
+	PVOID        Parameters;
+} OB_PRE_OPERATION_INFORMATION, *POB_PRE_OPERATION_INFORMATION;
+
+typedef struct _OB_POST_OPERATION_INFORMATION {
+	ULONG        Operation;
+	ULONG        Flags;
+	PVOID        Object;
+	POBJECT_TYPE ObjectType;
+	PVOID        CallContext;
+	NTSTATUS     ReturnStatus;
+	ULONG        _pad0;
+	PVOID        Parameters;
+} OB_POST_OPERATION_INFORMATION, *POB_POST_OPERATION_INFORMATION;
+
+typedef OB_PREOP_CALLBACK_STATUS (NTAPI *POB_PRE_OPERATION_CALLBACK)(
+	PVOID                         RegistrationContext,
+	POB_PRE_OPERATION_INFORMATION OperationInformation
+);
+
+typedef void (NTAPI *POB_POST_OPERATION_CALLBACK)(
+	PVOID                          RegistrationContext,
+	POB_POST_OPERATION_INFORMATION OperationInformation
+);
+
+typedef struct _OB_OPERATION_REGISTRATION {
+	POBJECT_TYPE               *ObjectType;
+	ULONG                       Operations;
+	ULONG                       _pad0;
+	POB_PRE_OPERATION_CALLBACK  PreOperation;
+	POB_POST_OPERATION_CALLBACK PostOperation;
+} OB_OPERATION_REGISTRATION, *POB_OPERATION_REGISTRATION;
+
+typedef struct _OB_CALLBACK_REGISTRATION {
+	USHORT                     Version;
+	USHORT                     OperationRegistrationCount;
+	ULONG                      _pad0;
+	UNICODE_STRING             Altitude;
+	PVOID                      RegistrationContext;
+	POB_OPERATION_REGISTRATION OperationRegistration;
+} OB_CALLBACK_REGISTRATION, *POB_CALLBACK_REGISTRATION;
+
+/* Memory / Process / System / Registry query info structures */
+typedef struct _MEMORY_BASIC_INFORMATION {
+	PVOID  BaseAddress;
+	PVOID  AllocationBase;
+	ULONG  AllocationProtect;
+	USHORT PartitionId;
+	USHORT _pad0;
+	SIZE_T RegionSize;
+	ULONG  State;
+	ULONG  Protect;
+	ULONG  Type;
+	ULONG  _pad1;
+} MEMORY_BASIC_INFORMATION, *PMEMORY_BASIC_INFORMATION;
+
+typedef struct _PROCESS_BASIC_INFORMATION {
+	NTSTATUS  ExitStatus;
+	ULONG     _pad0;
+	PVOID     PebBaseAddress;
+	ULONG_PTR AffinityMask;
+	KPRIORITY BasePriority;
+	ULONG     _pad1;
+	ULONG_PTR UniqueProcessId;
+	ULONG_PTR InheritedFromUniqueProcessId;
+} PROCESS_BASIC_INFORMATION, *PPROCESS_BASIC_INFORMATION;
+
+typedef struct _RTL_PROCESS_MODULE_INFORMATION {
+	HANDLE Section;
+	PVOID  MappedBase;
+	PVOID  ImageBase;
+	ULONG  ImageSize;
+	ULONG  Flags;
+	USHORT LoadOrderIndex;
+	USHORT InitOrderIndex;
+	USHORT LoadCount;
+	USHORT OffsetToFileName;
+	UCHAR  FullPathName[256];
+} RTL_PROCESS_MODULE_INFORMATION, *PRTL_PROCESS_MODULE_INFORMATION;
+
+typedef struct _RTL_PROCESS_MODULES {
+	ULONG                          NumberOfModules;
+	ULONG                          _pad0;
+	RTL_PROCESS_MODULE_INFORMATION Modules[1];
+} RTL_PROCESS_MODULES, *PRTL_PROCESS_MODULES;
+
+typedef struct _SYSTEM_PROCESS_INFORMATION {
+	ULONG          NextEntryOffset;
+	ULONG          NumberOfThreads;
+	LARGE_INTEGER  WorkingSetPrivateSize;
+	ULONG          HardFaultCount;
+	ULONG          NumberOfThreadsHighWatermark;
+	ULONGLONG      CycleTime;
+	LARGE_INTEGER  CreateTime;
+	LARGE_INTEGER  UserTime;
+	LARGE_INTEGER  KernelTime;
+	UNICODE_STRING ImageName;
+	KPRIORITY      BasePriority;
+	ULONG          _pad0;
+	HANDLE         UniqueProcessId;
+	HANDLE         InheritedFromUniqueProcessId;
+	ULONG          HandleCount;
+	ULONG          SessionId;
+	ULONG_PTR      UniqueProcessKey;
+	SIZE_T         PeakVirtualSize;
+	SIZE_T         VirtualSize;
+	ULONG          PageFaultCount;
+	ULONG          _pad1;
+	SIZE_T         PeakWorkingSetSize;
+	SIZE_T         WorkingSetSize;
+	SIZE_T         QuotaPeakPagedPoolUsage;
+	SIZE_T         QuotaPagedPoolUsage;
+	SIZE_T         QuotaPeakNonPagedPoolUsage;
+	SIZE_T         QuotaNonPagedPoolUsage;
+	SIZE_T         PagefileUsage;
+	SIZE_T         PeakPagefileUsage;
+	SIZE_T         PrivatePageCount;
+	LARGE_INTEGER  ReadOperationCount;
+	LARGE_INTEGER  WriteOperationCount;
+	LARGE_INTEGER  OtherOperationCount;
+	LARGE_INTEGER  ReadTransferCount;
+	LARGE_INTEGER  WriteTransferCount;
+	LARGE_INTEGER  OtherTransferCount;
+} SYSTEM_PROCESS_INFORMATION, *PSYSTEM_PROCESS_INFORMATION;
+
+typedef struct _KEY_VALUE_BASIC_INFORMATION {
+	ULONG TitleIndex;
+	ULONG Type;
+	ULONG NameLength;
+	WCHAR Name[1];
+} KEY_VALUE_BASIC_INFORMATION, *PKEY_VALUE_BASIC_INFORMATION;
+
+typedef struct _KEY_VALUE_FULL_INFORMATION {
+	ULONG TitleIndex;
+	ULONG Type;
+	ULONG DataOffset;
+	ULONG DataLength;
+	ULONG NameLength;
+	WCHAR Name[1];
+} KEY_VALUE_FULL_INFORMATION, *PKEY_VALUE_FULL_INFORMATION;
+
+typedef struct _KEY_VALUE_PARTIAL_INFORMATION {
+	ULONG TitleIndex;
+	ULONG Type;
+	ULONG DataLength;
+	UCHAR Data[1];
+} KEY_VALUE_PARTIAL_INFORMATION, *PKEY_VALUE_PARTIAL_INFORMATION;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(MDL) == 48, "x64 MDL size");
+_Static_assert(sizeof(OBJECT_ATTRIBUTES) == 48, "x64 OBJECT_ATTRIBUTES size");
+_Static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION size");
+_Static_assert(sizeof(PROCESS_BASIC_INFORMATION) == 48, "x64 PROCESS_BASIC_INFORMATION size");
+#endif
 
 #endif /* _GLASSBONE_NT_ABI_H */

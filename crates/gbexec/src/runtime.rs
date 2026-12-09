@@ -46,10 +46,26 @@ pub static PROCESS_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
 pub static ALLOW_STUBS: AtomicU8 = AtomicU8::new(0);
 
+#[derive(Clone)]
+pub struct VmReservation {
+    pub len: usize,
+    pub alloc_prot: u32,
+    pub committed: Vec<(usize, usize)>,
+}
+
 static HEAP_ALLOCS: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
-static VM_RESERVATIONS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static VM_RESERVATIONS: Mutex<Option<HashMap<usize, VmReservation>>> = Mutex::new(None);
 static GUARD_PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 static TLS_SLOTS: Mutex<Option<Vec<bool>>> = Mutex::new(None);
+
+pub fn is_guard_page(page: usize) -> bool {
+    let pg = page & !4095;
+    GUARD_PAGES
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.contains(&pg)))
+        .unwrap_or(false)
+}
 
 pub fn register_guard_pages(page_base: usize, len: usize) {
     if let Ok(mut g) = GUARD_PAGES.lock() {
@@ -462,6 +478,59 @@ pub unsafe fn handle_nt_alloc_vm(args: &[u64; 11]) -> i32 {
     unsafe { handle_nt_alloc_vm_aligned(args, 0x10000) }
 }
 
+fn add_committed_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+        } else {
+            merged.push((s, e));
+        }
+    }
+    *ranges = merged;
+}
+
+fn remove_committed_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end || ranges.is_empty() {
+        return;
+    }
+    let mut next: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() + 1);
+    for (s, e) in ranges.drain(..) {
+        if e <= start || s >= end {
+            next.push((s, e));
+        } else {
+            if s < start {
+                next.push((s, start));
+            }
+            if e > end {
+                next.push((end, e));
+            }
+        }
+    }
+    *ranges = next;
+}
+
+fn clamp_committed_ranges(ranges: &[(usize, usize)], lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for &(s, e) in ranges {
+        let cs = s.max(lo);
+        let ce = e.min(hi);
+        if cs < ce {
+            out.push((cs, ce));
+        }
+    }
+    out
+}
+
 pub fn untrack_vm_range(base: usize, len: usize) {
     let end = base.saturating_add(len);
     if len == 0 {
@@ -470,38 +539,218 @@ pub fn untrack_vm_range(base: usize, len: usize) {
     if let Ok(mut g) = VM_RESERVATIONS.lock()
         && let Some(m) = g.as_mut()
     {
-        let overlapping: Vec<(usize, usize)> = m
+        let overlapping: Vec<(usize, VmReservation)> = m
             .iter()
-            .filter_map(|(&s, &l)| {
-                let e = s.saturating_add(l);
+            .filter_map(|(&s, r)| {
+                let e = s.saturating_add(r.len);
                 if s < end && e > base {
-                    Some((s, l))
+                    Some((s, r.clone()))
                 } else {
                     None
                 }
             })
             .collect();
-        for (s, l) in overlapping {
+        for (s, r) in overlapping {
             m.remove(&s);
-            let e = s.saturating_add(l);
+            let e = s.saturating_add(r.len);
             if s < base {
-                m.insert(s, base - s);
+                m.insert(
+                    s,
+                    VmReservation {
+                        len: base - s,
+                        alloc_prot: r.alloc_prot,
+                        committed: clamp_committed_ranges(&r.committed, s, base),
+                    },
+                );
             }
             if e > end {
-                m.insert(end, e - end);
+                m.insert(
+                    end,
+                    VmReservation {
+                        len: e - end,
+                        alloc_prot: r.alloc_prot,
+                        committed: clamp_committed_ranges(&r.committed, end, e),
+                    },
+                );
             }
         }
     }
 }
 
-pub fn track_vm_reservation(base: usize, len: usize) {
+pub fn track_vm_reservation_full(
+    base: usize,
+    len: usize,
+    alloc_prot: u32,
+    initially_committed: bool,
+) {
     if len == 0 {
         return;
     }
     untrack_vm_range(base, len);
+    let committed = if initially_committed {
+        vec![(base, base.saturating_add(len))]
+    } else {
+        Vec::new()
+    };
     if let Ok(mut g) = VM_RESERVATIONS.lock() {
-        g.get_or_insert_with(HashMap::new).insert(base, len);
+        g.get_or_insert_with(HashMap::new).insert(
+            base,
+            VmReservation {
+                len,
+                alloc_prot: alloc_prot & 0xFF,
+                committed,
+            },
+        );
     }
+}
+
+pub fn track_vm_reservation(base: usize, len: usize) {
+    track_vm_reservation_full(base, len, 0x04, false);
+}
+
+fn mark_vm_committed(base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    if len == 0 {
+        return;
+    }
+    if let Ok(mut g) = VM_RESERVATIONS.lock()
+        && let Some(m) = g.as_mut()
+    {
+        for (&s, r) in m.iter_mut() {
+            let e = s.saturating_add(r.len);
+            if s < end && e > base {
+                add_committed_range(&mut r.committed, base.max(s), end.min(e));
+            }
+        }
+    }
+}
+
+fn mark_vm_decommitted(base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    if len == 0 {
+        return;
+    }
+    if let Ok(mut g) = VM_RESERVATIONS.lock()
+        && let Some(m) = g.as_mut()
+    {
+        for (&s, r) in m.iter_mut() {
+            let e = s.saturating_add(r.len);
+            if s < end && e > base {
+                remove_committed_range(&mut r.committed, base.max(s), end.min(e));
+            }
+        }
+    }
+}
+
+/// Look up tracked Windows `NtAllocateVirtualMemory` reservation containing `addr`.
+/// Returns `(alloc_base, alloc_len, alloc_prot, is_committed_at_addr, state_run_end)`.
+pub fn lookup_vm_reservation(addr: usize) -> Option<(usize, usize, u32, bool, usize)> {
+    let g = VM_RESERVATIONS.lock().ok()?;
+    let m = g.as_ref()?;
+    for (&s, r) in m.iter() {
+        let e = s.saturating_add(r.len);
+        if addr >= s && addr < e {
+            for &(cs, ce) in &r.committed {
+                if addr >= cs && addr < ce {
+                    return Some((s, r.len, r.alloc_prot, true, ce.min(e)));
+                }
+                if cs > addr {
+                    return Some((s, r.len, r.alloc_prot, false, cs.min(e)));
+                }
+            }
+            return Some((s, r.len, r.alloc_prot, false, e));
+        }
+    }
+    None
+}
+
+/// Find and reserve an aligned free region `[cand, cand + len)` strictly inside `[lo, hi]`
+/// by scanning `/proc/self/maps` gaps and mapping with `MAP_FIXED_NOREPLACE`.
+pub fn alloc_vm_in_range(
+    lo: usize,
+    hi: usize,
+    len: usize,
+    align: usize,
+    prot: i32,
+) -> Option<usize> {
+    let align = align.max(0x10000);
+    if !align.is_power_of_two() || len == 0 {
+        return None;
+    }
+    let min_addr = lo.max(0x10000);
+    let max_addr = hi.min(0x7FFF_FFFE_FFFF);
+    if min_addr >= max_addr || len > max_addr - min_addr {
+        return None;
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut cursor = (min_addr.saturating_add(align - 1)) & !(align - 1);
+    for line in maps.lines() {
+        let Some(range) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some((s_hex, e_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(vma_start), Ok(vma_end)) = (
+            usize::from_str_radix(s_hex, 16),
+            usize::from_str_radix(e_hex, 16),
+        ) else {
+            continue;
+        };
+        if vma_end <= cursor {
+            continue;
+        }
+        if vma_start > cursor {
+            let gap_end = vma_start.min(max_addr);
+            if cursor.checked_add(len).is_some_and(|e| e <= gap_end) {
+                let m = unsafe {
+                    mmap(
+                        cursor as *mut c_void,
+                        len,
+                        prot,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                        -1,
+                        0,
+                    )
+                };
+                if m != MAP_FAILED && (m as usize) == cursor {
+                    return Some(cursor);
+                }
+                if m != MAP_FAILED {
+                    unsafe { munmap(m, len) };
+                }
+            }
+        }
+        if vma_end >= max_addr {
+            return None;
+        }
+        let next = (vma_end.saturating_add(align - 1)) & !(align - 1);
+        if next > cursor {
+            cursor = next;
+        }
+        if cursor >= max_addr {
+            return None;
+        }
+    }
+    if cursor.checked_add(len).is_some_and(|e| e <= max_addr) {
+        let m = unsafe {
+            mmap(
+                cursor as *mut c_void,
+                len,
+                prot,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if m != MAP_FAILED && (m as usize) == cursor {
+            return Some(cursor);
+        }
+        if m != MAP_FAILED {
+            unsafe { munmap(m, len) };
+        }
+    }
+    None
 }
 
 fn is_current_process_handle(h: u64) -> bool {
@@ -509,6 +758,15 @@ fn is_current_process_handle(h: u64) -> bool {
 }
 
 pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> i32 {
+    unsafe { handle_nt_alloc_vm_ex(args, req_align, 0, 0) }
+}
+
+pub unsafe fn handle_nt_alloc_vm_ex(
+    args: &[u64; 11],
+    req_align: usize,
+    range_lo: usize,
+    range_hi: usize,
+) -> i32 {
     if !is_current_process_handle(args[0]) {
         return STATUS_SUCCESS;
     }
@@ -523,7 +781,7 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
     let hint_u64 = unsafe { *base_ptr };
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
-            "[gbexec-vm] AllocVM(hint={hint_u64:#x}, size={req_size:#x}, type={alloc_type:#x}, prot={protect:#x}, align={req_align:#x})"
+            "[gbexec-vm] AllocVM(hint={hint_u64:#x}, size={req_size:#x}, type={alloc_type:#x}, prot={protect:#x}, align={req_align:#x}, range={range_lo:#x}..{range_hi:#x})"
         );
     }
     if req_size == 0 {
@@ -547,6 +805,8 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_RESET: u32 = 0x0008_0000;
     const MEM_RESET_UNDO: u32 = 0x0100_0000;
+    const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+    const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
     // Advisory discard/undo hints on already-committed memory: never remap or unmap!
     if (alloc_type & (MEM_RESET | MEM_RESET_UNDO)) != 0 {
         let page_base = (hint_u64 as usize) & !4095;
@@ -578,6 +838,7 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
+        mark_vm_committed(page_base, len);
         if is_guard {
             register_guard_pages(page_base, len);
         } else {
@@ -590,17 +851,26 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
         return STATUS_SUCCESS;
     }
 
+    let is_committed = (alloc_type & MEM_COMMIT) != 0
+        || ((alloc_type & (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)) == 0);
+    let map_prot = if is_committed { prot } else { 0 };
+
     // Exact-address reservation when caller specifies a non-zero BaseAddress + MEM_RESERVE
-    // (required by mimalloc / PartitionAlloc / tier0 aligned-segment allocators).
-    if hint_u64 != 0 && (alloc_type & MEM_RESERVE) != 0 {
+    // (required by mimalloc / PartitionAlloc / tier0 aligned-segment allocators / ±2GB hooks).
+    if hint_u64 != 0 && (alloc_type & (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)) != 0 {
         const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
-        const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
-        let req_base = if (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+        let is_placeholder_replace = (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0;
+        let req_base = if is_placeholder_replace {
             (hint_u64 as usize) & !4095
         } else {
             (hint_u64 as usize) & !0xFFFF
         };
-        let fix_flag = if (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 {
+        let req_end = ((hint_u64 as usize)
+            .saturating_add(req_size)
+            .saturating_add(4095))
+            & !4095;
+        let map_len = req_end.saturating_sub(req_base).max(4096);
+        let fix_flag = if is_placeholder_replace {
             MAP_FIXED
         } else {
             MAP_FIXED_NOREPLACE
@@ -608,8 +878,8 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
         let m = unsafe {
             mmap(
                 req_base as *mut c_void,
-                aligned,
-                prot,
+                map_len,
+                map_prot,
                 MAP_PRIVATE | MAP_ANONYMOUS | fix_flag,
                 -1,
                 0,
@@ -617,48 +887,107 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
         };
         if m == MAP_FAILED || (m as usize) != req_base {
             if m != MAP_FAILED {
-                unsafe { munmap(m, aligned) };
+                unsafe { munmap(m, map_len) };
             }
             return STATUS_CONFLICTING_ADDRESSES;
         }
-        track_vm_reservation(req_base, aligned);
+        track_vm_reservation_full(req_base, map_len, protect, is_committed);
+        if is_committed && is_guard {
+            register_guard_pages(req_base, map_len);
+        } else {
+            clear_guard_pages(req_base, map_len);
+        }
         unsafe {
             *base_ptr = req_base as u64;
+            *size_ptr = map_len as u64;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    let align = if req_align.is_power_of_two() && req_align >= 0x10000 {
+        req_align.min(0x0400_0000)
+    } else {
+        0x10000
+    };
+
+    // Explicit [LowestStartingAddress, HighestEndingAddress] requirement from NtAllocateVirtualMemoryEx
+    // (including ±2GB near-module allocations).
+    if hint_u64 == 0 && (range_lo != 0 || range_hi != 0) {
+        let lo = range_lo.max(0x10000);
+        let hi = if range_hi != 0 {
+            range_hi
+        } else {
+            0x7FFF_FFFE_FFFF
+        };
+        let Some(addr) = alloc_vm_in_range(lo, hi, aligned, align, map_prot) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        track_vm_reservation_full(addr, aligned, protect, is_committed);
+        if is_committed && is_guard {
+            register_guard_pages(addr, aligned);
+        }
+        unsafe {
+            *base_ptr = addr as u64;
             *size_ptr = aligned as u64;
         }
         return STATUS_SUCCESS;
     }
 
     // When ZeroBits != 0 (e.g. WoW64 32-bit allocations with ZeroBits = 0x7FFFFFFF or 32..34),
-    // allocate strictly below 2GB so 32-bit pointers never truncate.
+    // respect the upper address limit so 32-bit / truncated pointers never overflow.
     let zero_bits = args[2];
     if hint_u64 == 0 && zero_bits != 0 {
-        let Some(low) = alloc_low32_pages(aligned, 0, prot) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let max_limit: usize = if zero_bits >= 0x1_0000 {
+            (zero_bits as usize).min(0x7FFF_FFFE_FFFF)
+        } else if zero_bits < 48 {
+            ((1u64 << (64 - zero_bits)) - 1) as usize
+        } else {
+            0x7E00_0000
         };
-        let low_aligned = ((aligned) + 0xFFFF) & !0xFFFF;
-        if let Ok(mut g) = VM_RESERVATIONS.lock() {
-            g.get_or_insert_with(HashMap::new)
-                .insert(low as usize, low_aligned);
+        if max_limit <= 0x8000_0000 {
+            let Some(low) = alloc_low32_pages(aligned, 0, map_prot) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            let low_aligned = ((aligned) + 0xFFFF) & !0xFFFF;
+            track_vm_reservation_full(low as usize, low_aligned, protect, is_committed);
+            if is_committed && is_guard {
+                register_guard_pages(low as usize, aligned);
+            }
+            unsafe {
+                *base_ptr = low as u64;
+                *size_ptr = aligned as u64;
+            }
+            return STATUS_SUCCESS;
         }
-        unsafe {
-            *base_ptr = low as u64;
-            *size_ptr = aligned as u64;
+        if let Some(addr) = alloc_vm_in_range(0x10000, max_limit, aligned, align, map_prot) {
+            track_vm_reservation_full(addr, aligned, protect, is_committed);
+            if is_committed && is_guard {
+                register_guard_pages(addr, aligned);
+            }
+            unsafe {
+                *base_ptr = addr as u64;
+                *size_ptr = aligned as u64;
+            }
+            return STATUS_SUCCESS;
         }
-        return STATUS_SUCCESS;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     // Windows NT guarantees >= 64KB (AllocationGranularity) alignment for all new reservations,
     // and NtAllocateVirtualMemoryEx can request larger power-of-two alignments (e.g. 128KB/1MB
     // for Windows 11 Segment Heap / Chromium PartitionAlloc).
-    let align = if req_align.is_power_of_two() && req_align >= 0x10000 {
-        req_align.min(0x0400_0000)
-    } else {
-        0x10000
-    };
     let hint = (hint_u64 as usize & !(align - 1)) as *mut c_void;
     let reserve_len = aligned.saturating_add(align);
-    let raw = unsafe { mmap(hint, reserve_len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    let raw = unsafe {
+        mmap(
+            hint,
+            reserve_len,
+            map_prot,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
     if raw == MAP_FAILED {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -673,9 +1002,9 @@ pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> 
     if tail_len > 0 {
         unsafe { munmap(tail_start as *mut c_void, tail_len) };
     }
-    if let Ok(mut g) = VM_RESERVATIONS.lock() {
-        g.get_or_insert_with(HashMap::new)
-            .insert(aligned_addr, aligned);
+    track_vm_reservation_full(aligned_addr, aligned, protect, is_committed);
+    if is_committed && is_guard {
+        register_guard_pages(aligned_addr, aligned);
     }
     unsafe {
         *base_ptr = aligned_addr as u64;
@@ -691,10 +1020,7 @@ pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
     let aligned = ((reserve_size.max(0x10000)) + 0xFFFF) & !0xFFFF;
     if WOW64_MODE.load(Ordering::Relaxed) != 0 {
         let low = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)?;
-        if let Ok(mut g) = VM_RESERVATIONS.lock() {
-            g.get_or_insert_with(HashMap::new)
-                .insert(low as usize, aligned);
-        }
+        track_vm_reservation_full(low as usize, aligned, 0x04, true);
         return Some(low as u64);
     }
     let align = 0x10000usize;
@@ -723,10 +1049,7 @@ pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
     if tail_len > 0 {
         unsafe { munmap(tail_start as *mut c_void, tail_len) };
     }
-    if let Ok(mut g) = VM_RESERVATIONS.lock() {
-        g.get_or_insert_with(HashMap::new)
-            .insert(aligned_addr, aligned);
-    }
+    track_vm_reservation_full(aligned_addr, aligned, 0x04, true);
     Some(aligned_addr as u64)
 }
 
@@ -785,7 +1108,7 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
             let tracked = VM_RESERVATIONS
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().and_then(|m| m.get(&page_base).copied()))
+                .and_then(|g| g.as_ref().and_then(|m| m.get(&page_base).map(|r| r.len)))
                 .unwrap_or(4096);
             (tracked.max(4096) + 4095) & !4095
         } else {
@@ -800,6 +1123,8 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
                 *size_ptr = len as u64;
             }
         }
+        mark_vm_decommitted(page_base, len);
+        clear_guard_pages(page_base, len);
     } else {
         // On Windows NT, MEM_RELEASE with RegionSize==0 unmaps the entire tracked reservation,
         // while a non-zero RegionSize (used by ntdll Segment Heap / PartitionAlloc to trim a
@@ -809,7 +1134,7 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
             let tracked = VM_RESERVATIONS
                 .lock()
                 .ok()
-                .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&page_base)))
+                .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&page_base).map(|r| r.len)))
                 .unwrap_or(4096);
             (tracked.max(4096) + 4095) & !4095
         } else {
@@ -1084,4 +1409,39 @@ pub unsafe fn write_wide_cstr(dst: *mut u16, cap: usize, s: &str) -> usize {
     }
     unsafe { *dst.add(n) = 0 };
     n
+}
+
+#[cfg(test)]
+mod vm_tests {
+    use super::*;
+
+    #[test]
+    fn vm_reservation_tracks_reserve_commit_decommit_split() {
+        let base = 0x5555_0000_0000usize;
+        track_vm_reservation_full(base, 0x4_0000, 0x04, false);
+        assert_eq!(
+            lookup_vm_reservation(base),
+            Some((base, 0x4_0000, 0x04, false, base + 0x4_0000))
+        );
+        mark_vm_committed(base + 0x1_0000, 0x1_0000);
+        assert_eq!(
+            lookup_vm_reservation(base),
+            Some((base, 0x4_0000, 0x04, false, base + 0x1_0000))
+        );
+        assert_eq!(
+            lookup_vm_reservation(base + 0x1_0000),
+            Some((base, 0x4_0000, 0x04, true, base + 0x2_0000))
+        );
+        assert_eq!(
+            lookup_vm_reservation(base + 0x2_0000),
+            Some((base, 0x4_0000, 0x04, false, base + 0x4_0000))
+        );
+        mark_vm_decommitted(base + 0x1_0000, 0x1_0000);
+        assert_eq!(
+            lookup_vm_reservation(base + 0x1_0000),
+            Some((base, 0x4_0000, 0x04, false, base + 0x4_0000))
+        );
+        untrack_vm_range(base, 0x4_0000);
+        assert_eq!(lookup_vm_reservation(base), None);
+    }
 }

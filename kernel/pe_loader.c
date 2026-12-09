@@ -103,19 +103,29 @@ int gb_pe_validate(const uint8_t *raw, size_t raw_size,
 	    opt->AddressOfEntryPoint >= opt->SizeOfImage)
 		return -EINVAL;
 
+	bool has_rwx = false;
+
 	for (i = 0; i < fh->NumberOfSections; i++) {
 		uint32_t vsize = secs[i].VirtualSize ? secs[i].VirtualSize : secs[i].SizeOfRawData;
+		uint32_t copy_len = secs[i].SizeOfRawData;
+
+		if (vsize && copy_len > vsize)
+			copy_len = vsize;
 
 		if (secs[i].SizeOfRawData > 0 &&
-		    !range_ok(secs[i].PointerToRawData, secs[i].SizeOfRawData, raw_size))
+		    !range_ok(secs[i].PointerToRawData, copy_len, raw_size))
 			return -EINVAL;
 
 		if (!range_ok(secs[i].VirtualAddress, vsize, opt->SizeOfImage))
 			return -EINVAL;
 
-		if (secs[i].SizeOfRawData > 0 &&
-		    !range_ok(secs[i].VirtualAddress, secs[i].SizeOfRawData, opt->SizeOfImage))
+		if (copy_len > 0 &&
+		    !range_ok(secs[i].VirtualAddress, copy_len, opt->SizeOfImage))
 			return -EINVAL;
+
+		if ((secs[i].Characteristics & (PE_SCN_MEM_EXECUTE | PE_SCN_MEM_WRITE)) ==
+		    (PE_SCN_MEM_EXECUTE | PE_SCN_MEM_WRITE))
+			has_rwx = true;
 	}
 
 	memset(out_meta, 0, sizeof(*out_meta));
@@ -124,6 +134,15 @@ int gb_pe_validate(const uint8_t *raw, size_t raw_size,
 	out_meta->preferred_base = opt->ImageBase;
 	out_meta->subsystem = opt->Subsystem;
 	out_meta->num_sections = fh->NumberOfSections;
+	out_meta->has_rwx_sections = has_rwx;
+	if (opt->NumberOfRvaAndSizes > PE_DIR_EXCEPTION) {
+		out_meta->exception_rva = opt->DataDirectory[PE_DIR_EXCEPTION].VirtualAddress;
+		out_meta->exception_size = opt->DataDirectory[PE_DIR_EXCEPTION].Size;
+	}
+	if (opt->NumberOfRvaAndSizes > PE_DIR_LOAD_CONFIG) {
+		out_meta->load_config_rva = opt->DataDirectory[PE_DIR_LOAD_CONFIG].VirtualAddress;
+		out_meta->load_config_size = opt->DataDirectory[PE_DIR_LOAD_CONFIG].Size;
+	}
 	return 0;
 }
 
@@ -146,14 +165,19 @@ int gb_pe_map_sections(const uint8_t *raw, size_t raw_size,
 	memcpy(image_buf, raw, opt->SizeOfHeaders);
 
 	for (i = 0; i < fh->NumberOfSections; i++) {
-		if (secs[i].SizeOfRawData == 0)
+		uint32_t vsize = secs[i].VirtualSize;
+		uint32_t copy_len = secs[i].SizeOfRawData;
+
+		if (copy_len == 0)
 			continue;
-		if (!range_ok(secs[i].PointerToRawData, secs[i].SizeOfRawData, raw_size) ||
-		    !range_ok(secs[i].VirtualAddress, secs[i].SizeOfRawData, image_size))
+		if (vsize && copy_len > vsize)
+			copy_len = vsize;
+		if (!range_ok(secs[i].PointerToRawData, copy_len, raw_size) ||
+		    !range_ok(secs[i].VirtualAddress, copy_len, image_size))
 			return -EINVAL;
 		memcpy(image_buf + secs[i].VirtualAddress,
 		       raw + secs[i].PointerToRawData,
-		       secs[i].SizeOfRawData);
+		       copy_len);
 	}
 
 	return 0;
@@ -248,6 +272,69 @@ int gb_pe_apply_relocations(uint8_t *image_buf, uint32_t image_size,
 	return 0;
 }
 
+int gb_pe_init_security_cookie(uint8_t *image_buf, uint32_t image_size,
+			       uint64_t runtime_base, uint64_t random_cookie)
+{
+	const struct pe_optional_header64 *opt;
+	struct pe_data_directory dir;
+	struct pe_load_config_dir64 cfg;
+	uint64_t cookie_va;
+	uint64_t cookie_rva;
+	uint64_t existing;
+	uint64_t cookie;
+
+	if (!image_buf)
+		return -EINVAL;
+
+	opt = get_opt_hdr(image_buf, image_size, NULL, NULL);
+	if (!opt)
+		return -ENOEXEC;
+
+	if (opt->NumberOfRvaAndSizes <= PE_DIR_LOAD_CONFIG)
+		return 0;
+
+	dir = opt->DataDirectory[PE_DIR_LOAD_CONFIG];
+	if (dir.VirtualAddress == 0 || dir.Size < sizeof(cfg))
+		return 0;
+	if (!range_ok(dir.VirtualAddress, sizeof(cfg), image_size))
+		return 0;
+
+	memcpy(&cfg, image_buf + dir.VirtualAddress, sizeof(cfg));
+	if (cfg.Size < sizeof(cfg) || cfg.SecurityCookie == 0)
+		return 0;
+
+	cookie_va = cfg.SecurityCookie;
+	if (cookie_va < runtime_base || cookie_va >= runtime_base + (uint64_t)image_size)
+		return 0;
+
+	cookie_rva = cookie_va - runtime_base;
+	if (!range_ok((size_t)cookie_rva, sizeof(uint64_t), image_size))
+		return 0;
+
+	/* Windows x64 /GS cookies use low 48 bits and must never be 0 or default */
+	cookie = random_cookie & 0x0000FFFFFFFFFFFFULL;
+	if (cookie == 0 || cookie == PE_DEFAULT_SECURITY_COOKIE64)
+		cookie = 0x00002B992DDFA233ULL;
+
+	memcpy(&existing, image_buf + cookie_rva, sizeof(existing));
+	if (existing == 0 || existing == PE_DEFAULT_SECURITY_COOKIE64) {
+		memcpy(image_buf + cookie_rva, &cookie, sizeof(cookie));
+
+		/* Update adjacent __security_cookie_complement if present */
+		if (range_ok((size_t)cookie_rva + sizeof(uint64_t), sizeof(uint64_t), image_size)) {
+			uint64_t comp;
+
+			memcpy(&comp, image_buf + cookie_rva + sizeof(uint64_t), sizeof(comp));
+			if (comp == ~PE_DEFAULT_SECURITY_COOKIE64) {
+				comp = ~cookie;
+				memcpy(image_buf + cookie_rva + sizeof(uint64_t), &comp, sizeof(comp));
+			}
+		}
+	}
+
+	return 0;
+}
+
 static bool cstr_in_bounds(const uint8_t *buf, uint32_t size, uint32_t rva, size_t max_len)
 {
 	uint32_t pos = rva;
@@ -332,19 +419,38 @@ int gb_pe_resolve_imports(uint8_t *image_buf, uint32_t image_size,
 			if (thunk == 0)
 				break;
 
-			/* Ordinal imports not yet supported in Milestone 1 */
-			if (thunk & PE_ORDINAL_FLAG64)
-				return -EOPNOTSUPP;
+			char ord_buf[24];
 
-			if (thunk > (uint64_t)image_size - 3)
-				return -EINVAL;
+			if (thunk & PE_ORDINAL_FLAG64) {
+				uint16_t ord = (uint16_t)(thunk & 0xFFFFU);
+				char digits[8];
+				int nd = 0;
+				size_t p = 0;
 
-			hint_name_rva = (uint32_t)thunk;
-			/* Skip 2-byte hint field */
-			if (!cstr_in_bounds(image_buf, image_size, hint_name_rva + 2, 256))
-				return -EINVAL;
+				ord_buf[p++] = '#';
+				if (ord == 0) {
+					digits[nd++] = '0';
+				} else {
+					while (ord > 0 && nd < (int)sizeof(digits)) {
+						digits[nd++] = (char)('0' + (ord % 10));
+						ord /= 10;
+					}
+				}
+				while (nd > 0 && p + 1 < sizeof(ord_buf))
+					ord_buf[p++] = digits[--nd];
+				ord_buf[p] = '\0';
+				sym_name = ord_buf;
+			} else {
+				if (thunk > (uint64_t)image_size - 3)
+					return -EINVAL;
 
-			sym_name = (const char *)(image_buf + hint_name_rva + 2);
+				hint_name_rva = (uint32_t)thunk;
+				/* Skip 2-byte hint field */
+				if (!cstr_in_bounds(image_buf, image_size, hint_name_rva + 2, 256))
+					return -EINVAL;
+
+				sym_name = (const char *)(image_buf + hint_name_rva + 2);
+			}
 			addr = resolver(mod_name, sym_name, ctx);
 			if (!addr) {
 				if (missing_sym && missing_sym_len > 0) {

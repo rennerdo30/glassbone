@@ -29,6 +29,13 @@ struct gb_pool_alloc {
 	u32              tag;
 };
 
+struct gb_nt_symlink {
+	struct list_head          list;
+	struct gb_loaded_driver  *owner;
+	char                      sym_name[GLASSBONE_MAX_NAME];
+	char                      dev_name[GLASSBONE_MAX_NAME];
+};
+
 struct gb_loaded_driver {
 	struct list_head   list;
 	u32                id;
@@ -36,6 +43,9 @@ struct gb_loaded_driver {
 	void              *image_base;
 	u32                image_size;
 	u32                entry_rva;
+	u32                exception_rva;
+	u32                exception_size;
+	bool               has_rwx_sections;
 	DRIVER_OBJECT     *drv_obj;
 	struct list_head   devices;
 	struct list_head   allocs;
@@ -53,7 +63,7 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf);
 bool gb_host_device_exists(const char *name);
 
-/* Hooks called by nt_exports.c (IoCreateDevice / IoDeleteDevice) */
+/* Hooks called by nt_exports.c (Io* / ZwQuerySystemInformation) */
 NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
 				 ULONG dev_ext_size,
 				 PUNICODE_STRING dev_name,
@@ -63,7 +73,18 @@ NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
 				 PDEVICE_OBJECT *out_dev);
 void gb_host_unregister_device(PDEVICE_OBJECT dev_obj);
 
-/* Current driver context during DriverEntry / dispatch for pool attribution */
+NTSTATUS gb_host_register_symlink(const char *sym_name, const char *dev_name);
+NTSTATUS gb_host_unregister_symlink(const char *sym_name);
+PDEVICE_OBJECT gb_host_find_device_object(const char *name);
+NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
+			       PDRIVER_INITIALIZE init_fn);
+NTSTATUS gb_host_register_shutdown(PDEVICE_OBJECT dev_obj);
+void     gb_host_unregister_shutdown(PDEVICE_OBJECT dev_obj);
+NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
+			       ULONG out_len,
+			       PULONG ret_len);
+
+/* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
 
 #endif /* _GLASSBONE_DRIVER_HOST_H */

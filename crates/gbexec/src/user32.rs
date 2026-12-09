@@ -3397,10 +3397,6 @@ extern "win64" fn u32_ret_zero(_a: u64) -> i32 {
     0
 }
 
-extern "win64" fn u32_ret_not_supported(_a: u64) -> i32 {
-    50 // ERROR_NOT_SUPPORTED
-}
-
 extern "win64" fn u32_update_window(hwnd: *mut c_void) -> i32 {
     let _g = SudGuard::enter();
     let proc = with_user32(|st| st.windows.get(&(hwnd as usize)).map(|w| w.wnd_proc));
@@ -4774,6 +4770,245 @@ unsafe extern "win64" fn u32_vk_key_scan_a(ch: u8) -> i16 {
     }
 }
 
+const DISPLAYCONFIG_ADAPTER_LUID_LO: u32 = 0x0001_0001;
+const DISPLAYCONFIG_ADAPTER_LUID_HI: u32 = 0;
+
+unsafe fn dc_write_u32(p: *mut u8, off: usize, v: u32) {
+    unsafe { ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 4) };
+}
+
+unsafe fn dc_write_u64(p: *mut u8, off: usize, v: u64) {
+    unsafe { ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 8) };
+}
+
+unsafe fn dc_write_utf16(p: *mut u8, off: usize, cap_u16: usize, s: &str) {
+    let dst = unsafe { p.add(off) as *mut u16 };
+    unsafe { ptr::write_bytes(dst, 0, cap_u16) };
+    for (i, ch) in s.encode_utf16().take(cap_u16.saturating_sub(1)).enumerate() {
+        unsafe { *dst.add(i) = ch };
+    }
+}
+
+unsafe extern "win64" fn u32_get_display_config_buffer_sizes(
+    _flags: u32,
+    num_path_elements: *mut u32,
+    num_mode_elements: *mut u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if num_path_elements.is_null() || num_mode_elements.is_null() {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    unsafe {
+        *num_path_elements = 1;
+        *num_mode_elements = 2; // 1 source mode + 1 target mode
+    }
+    if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        eprintln!("[glassbone-u32] GetDisplayConfigBufferSizes -> 1 path, 2 modes");
+    }
+    0 // ERROR_SUCCESS
+}
+
+unsafe extern "win64" fn u32_query_display_config(
+    _flags: u32,
+    num_path_elements: *mut u32,
+    path_array: *mut u8,
+    num_mode_elements: *mut u32,
+    mode_array: *mut u8,
+    current_topology_id: *mut u32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    if num_path_elements.is_null()
+        || path_array.is_null()
+        || num_mode_elements.is_null()
+        || mode_array.is_null()
+    {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let path_cap = unsafe { *num_path_elements };
+    let mode_cap = unsafe { *num_mode_elements };
+    if path_cap < 1 || mode_cap < 2 {
+        unsafe {
+            *num_path_elements = 1;
+            *num_mode_elements = 2;
+        }
+        return 122; // ERROR_INSUFFICIENT_BUFFER
+    }
+    let (w, h) = (1920u32, 1080u32);
+    unsafe {
+        // DISPLAYCONFIG_PATH_INFO (72 bytes)
+        ptr::write_bytes(path_array, 0, 72);
+        // sourceInfo (20 bytes @ +0)
+        dc_write_u32(path_array, 0, DISPLAYCONFIG_ADAPTER_LUID_LO);
+        dc_write_u32(path_array, 4, DISPLAYCONFIG_ADAPTER_LUID_HI);
+        dc_write_u32(path_array, 8, 0); // id = VidPnSourceId 0
+        dc_write_u32(path_array, 12, 0); // modeInfoIdx = 0 (SOURCE)
+        dc_write_u32(path_array, 16, 1); // DISPLAYCONFIG_SOURCE_IN_USE
+        // targetInfo (48 bytes @ +20)
+        dc_write_u32(path_array, 20, DISPLAYCONFIG_ADAPTER_LUID_LO);
+        dc_write_u32(path_array, 24, DISPLAYCONFIG_ADAPTER_LUID_HI);
+        dc_write_u32(path_array, 28, 0); // id = VidPnTargetId 0
+        dc_write_u32(path_array, 32, 1); // modeInfoIdx = 1 (TARGET)
+        dc_write_u32(path_array, 36, 10); // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+        dc_write_u32(path_array, 40, 1); // DISPLAYCONFIG_ROTATION_IDENTITY
+        dc_write_u32(path_array, 44, 1); // DISPLAYCONFIG_SCALING_IDENTITY
+        dc_write_u32(path_array, 48, 60); // refreshRate.Numerator
+        dc_write_u32(path_array, 52, 1); // refreshRate.Denominator
+        dc_write_u32(path_array, 56, 1); // DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
+        dc_write_u32(path_array, 60, 1); // targetAvailable = TRUE
+        dc_write_u32(path_array, 64, 1); // DISPLAYCONFIG_TARGET_IN_USE
+        dc_write_u32(path_array, 68, 1); // flags = DISPLAYCONFIG_PATH_ACTIVE
+
+        // DISPLAYCONFIG_MODE_INFO[2] (2 * 64 = 128 bytes)
+        ptr::write_bytes(mode_array, 0, 128);
+        // [0]: SOURCE mode
+        dc_write_u32(mode_array, 0, 1); // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+        dc_write_u32(mode_array, 4, 0); // id
+        dc_write_u32(mode_array, 8, DISPLAYCONFIG_ADAPTER_LUID_LO);
+        dc_write_u32(mode_array, 12, DISPLAYCONFIG_ADAPTER_LUID_HI);
+        dc_write_u32(mode_array, 16, w);
+        dc_write_u32(mode_array, 20, h);
+        dc_write_u32(mode_array, 24, 4); // DISPLAYCONFIG_PIXELFORMAT_32BPP
+        dc_write_u32(mode_array, 28, 0); // position.x
+        dc_write_u32(mode_array, 32, 0); // position.y
+
+        // [1]: TARGET mode
+        let m1 = mode_array.add(64);
+        dc_write_u32(m1, 0, 2); // DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+        dc_write_u32(m1, 4, 0); // id
+        dc_write_u32(m1, 8, DISPLAYCONFIG_ADAPTER_LUID_LO);
+        dc_write_u32(m1, 12, DISPLAYCONFIG_ADAPTER_LUID_HI);
+        dc_write_u64(m1, 16, (w as u64) * (h as u64) * 60); // pixelRate
+        dc_write_u32(m1, 24, h * 60); // hSyncFreq.Numerator
+        dc_write_u32(m1, 28, 1); // hSyncFreq.Denominator
+        dc_write_u32(m1, 32, 60); // vSyncFreq.Numerator
+        dc_write_u32(m1, 36, 1); // vSyncFreq.Denominator
+        dc_write_u32(m1, 40, w); // activeSize.cx
+        dc_write_u32(m1, 44, h); // activeSize.cy
+        dc_write_u32(m1, 48, w); // totalSize.cx
+        dc_write_u32(m1, 52, h); // totalSize.cy
+        dc_write_u32(m1, 56, 255); // videoStandard = D3DKMDT_VSS_OTHER
+        dc_write_u32(m1, 60, 1); // scanLineOrdering = PROGRESSIVE
+
+        *num_path_elements = 1;
+        *num_mode_elements = 2;
+        if !current_topology_id.is_null() {
+            *current_topology_id = 1; // DISPLAYCONFIG_TOPOLOGY_INTERNAL
+        }
+    }
+    if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        eprintln!("[glassbone-u32] QueryDisplayConfig -> 1 path, 2 modes");
+    }
+    0 // ERROR_SUCCESS
+}
+
+unsafe extern "win64" fn u32_display_config_get_device_info(req: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    if req.is_null() {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let req_type = unsafe { *(req as *const u32) };
+    let req_size = unsafe { *(req.add(4) as *const u32) } as usize;
+    if req_size < 20 {
+        return 122; // ERROR_INSUFFICIENT_BUFFER
+    }
+    unsafe {
+        if req_size > 20 {
+            ptr::write_bytes(req.add(20), 0, req_size - 20);
+        }
+    }
+    let (w, h) = (1920u32, 1080u32);
+    let rc = match req_type {
+        // DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME (1, size 84)
+        1 if req_size >= 84 => {
+            unsafe { dc_write_utf16(req, 20, 32, "\\\\.\\DISPLAY1") };
+            0
+        }
+        // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME (2, size 420)
+        2 if req_size >= 420 => {
+            unsafe {
+                dc_write_u32(req, 20, 1); // flags: friendlyNameFromEdid
+                dc_write_u32(req, 24, 10); // outputTechnology: DP
+                *(req.add(28) as *mut u16) = 0x1E6D; // edidManufactureId
+                *(req.add(30) as *mut u16) = 0x0001; // edidProductCodeId
+                dc_write_u32(req, 32, 0); // connectorInstance
+                dc_write_utf16(req, 36, 64, "Glassbone Display");
+                dc_write_utf16(
+                    req,
+                    164,
+                    128,
+                    "\\\\?\\DISPLAY#GBD0001#1&00000000&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+                );
+            }
+            0
+        }
+        // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE (3, size 76)
+        3 if req_size >= 76 => {
+            unsafe {
+                dc_write_u32(req, 20, w);
+                dc_write_u32(req, 24, h);
+                dc_write_u64(req, 28, (w as u64) * (h as u64) * 60);
+                dc_write_u32(req, 36, h * 60);
+                dc_write_u32(req, 40, 1);
+                dc_write_u32(req, 44, 60);
+                dc_write_u32(req, 48, 1);
+                dc_write_u32(req, 52, w);
+                dc_write_u32(req, 56, h);
+                dc_write_u32(req, 60, w);
+                dc_write_u32(req, 64, h);
+                dc_write_u32(req, 68, 255);
+                dc_write_u32(req, 72, 1);
+            }
+            0
+        }
+        // DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME (4, size 276)
+        4 if req_size >= 276 => {
+            unsafe {
+                dc_write_utf16(
+                    req,
+                    20,
+                    128,
+                    "\\\\?\\PCI#VEN_1002&DEV_7550&SUBSYS_75501002&REV_00#3&00000000&0&00#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}",
+                );
+            }
+            0
+        }
+        // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE (6, size 24)
+        6 if req_size >= 24 => {
+            unsafe { dc_write_u32(req, 20, 10) };
+            0
+        }
+        // DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION (7, size 24)
+        7 if req_size >= 24 => 0,
+        // DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO (9, size 32)
+        9 if req_size >= 32 => {
+            unsafe {
+                dc_write_u32(req, 20, 0);
+                dc_write_u32(req, 24, 0); // RGB
+                dc_write_u32(req, 28, 8); // 8 bpc
+            }
+            0
+        }
+        // DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL (11, size 24)
+        11 if req_size >= 24 => {
+            unsafe { dc_write_u32(req, 20, 1000) };
+            0
+        }
+        // Windows 11 internal/private DisplayConfig queries (negative i32 enum values, e.g. -21, -34):
+        // return ERROR_SUCCESS with zeroed payload so unmodified Win11 dxgi.dll proceeds cleanly.
+        _ => 0,
+    };
+    if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[glassbone-u32] DisplayConfigGetDeviceInfo(type={req_type}, sz={req_size}) -> {rc}"
+        );
+    }
+    rc
+}
+
+unsafe extern "win64" fn u32_display_config_set_device_info(_req: *const u8) -> i32 {
+    0
+}
+
 pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
     if !dll.eq_ignore_ascii_case("USER32.dll") {
         return None;
@@ -4996,10 +5231,10 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "GetQueueStatus"
         | "ChangeDisplaySettingsExA"
         | "ChangeDisplaySettingsExW" => u32_ret_zero as *const () as usize,
-        "GetDisplayConfigBufferSizes"
-        | "QueryDisplayConfig"
-        | "DisplayConfigGetDeviceInfo"
-        | "DisplayConfigSetDeviceInfo" => u32_ret_not_supported as *const () as usize,
+        "GetDisplayConfigBufferSizes" => u32_get_display_config_buffer_sizes as *const () as usize,
+        "QueryDisplayConfig" => u32_query_display_config as *const () as usize,
+        "DisplayConfigGetDeviceInfo" => u32_display_config_get_device_info as *const () as usize,
+        "DisplayConfigSetDeviceInfo" => u32_display_config_set_device_info as *const () as usize,
         "GetRawInputDeviceList"
         | "GetRawInputDeviceInfoA"
         | "GetRawInputBuffer"
