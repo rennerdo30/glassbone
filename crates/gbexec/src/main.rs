@@ -14,6 +14,7 @@ mod bridge_pe;
 mod d3d9_shader;
 mod d3dkmt;
 mod dpapi;
+mod dxbc;
 mod dxgi;
 mod fonts;
 mod gdi32;
@@ -26,6 +27,7 @@ mod stubs;
 mod user32;
 mod vulkan;
 mod wayland;
+mod wddm_d3d11;
 mod wddm_d3d9;
 mod win32;
 mod wow64_bridge;
@@ -172,6 +174,7 @@ const REG_RAX: usize = 13;
 const REG_RCX: usize = 14;
 const REG_RSP: usize = 15;
 const REG_RIP: usize = 16;
+const REG_EFL: usize = 17;
 const REG_ERR: usize = 19;
 const REG_CR2: usize = 22;
 
@@ -219,6 +222,7 @@ struct KernelSigAction {
 #[repr(C)]
 struct MContext {
     gregs: [i64; 23],
+    fpregs: *mut u8,
 }
 
 #[repr(C)]
@@ -406,17 +410,141 @@ unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut 
 
 unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c_void) {
     let prev_sud = sud_swap(SUD_ALLOW);
-    let uc = unsafe { &*(uctx as *const UContext) };
-    let r = &uc.uc_mcontext.gregs;
-    let rip = r[REG_RIP] as u64;
-    let cr2 = r[REG_CR2] as u64;
-    let err = r[REG_ERR] as u64;
-    let rsp = r[REG_RSP] as u64;
-    let cs = (r[18] as u64) & 0xFFFF;
+    let uc = unsafe { &mut *(uctx as *mut UContext) };
+    let rip = uc.uc_mcontext.gregs[REG_RIP] as u64;
+    let cr2 = uc.uc_mcontext.gregs[REG_CR2] as u64;
+    let err = uc.uc_mcontext.gregs[REG_ERR] as u64;
+    let rsp = uc.uc_mcontext.gregs[REG_RSP] as u64;
+    let efl = uc.uc_mcontext.gregs[REG_EFL] as u64;
+    let cs = (uc.uc_mcontext.gregs[18] as u64) & 0xFFFF;
     if sig == SIGSEGV && runtime::try_handle_guard_page_fault(cr2, cs == 0x23) {
         sud_set(prev_sud);
         return;
     }
+
+    // Dispatch hardware exceptions from 64-bit Windows guest code to real unmodified
+    // ntdll!KiUserExceptionDispatcher so VEH (AddVectoredExceptionHandler) and SEH
+    // (.pdata unwind tables, e.g. Destiny 2 / anti-tamper / C++ exceptions) run authentically.
+    let ki_disp = KI_USER_EXC_DISP_ADDR.load(Ordering::Acquire);
+    if cs == 0x33
+        && prev_sud == SUD_BLOCK
+        && ki_disp != 0
+        && rsp > 0x1_0000
+        && !(rip >= ki_disp && rip < ki_disp + 0x200)
+        && matches!(sig, SIGSEGV | SIGILL | SIGFPE | SIGBUS | 5)
+    {
+        static LAST_EXC_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        static LAST_EXC_RSP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        static REPEAT_EXC_CNT: AtomicU32 = AtomicU32::new(0);
+        let same_site = LAST_EXC_RIP.swap(rip, Ordering::Relaxed) == rip
+            && LAST_EXC_RSP.swap(rsp, Ordering::Relaxed) == rsp;
+        let rep = if same_site {
+            REPEAT_EXC_CNT.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            REPEAT_EXC_CNT.store(0, Ordering::Relaxed);
+            0
+        };
+        if rep < 4 {
+            let (exc_code, exc_addr, num_params, p0, p1) = match sig {
+                SIGSEGV => {
+                    let kind = if (err & 0x10) != 0 {
+                        8u64
+                    } else if (err & 0x2) != 0 {
+                        1u64
+                    } else {
+                        0u64
+                    };
+                    (0xC000_0005u32, rip, 2u32, kind, cr2)
+                }
+                SIGILL => (0xC000_001Du32, rip, 0u32, 0u64, 0u64),
+                SIGFPE => (0xC000_0094u32, rip, 0u32, 0u64, 0u64),
+                SIGBUS => (0x8000_0002u32, rip, 0u32, 0u64, 0u64),
+                5 => {
+                    let is_int3 = rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC };
+                    if is_int3 {
+                        (0x8000_0003u32, rip - 1, 1u32, 0u64, 0u64)
+                    } else {
+                        (0x8000_0004u32, rip, 0u32, 0u64, 0u64)
+                    }
+                }
+                _ => (0xC000_0005u32, rip, 0u32, 0u64, 0u64),
+            };
+            // Reserve 128-byte red zone + CONTEXT (0x4D0) + EXCEPTION_RECORD (0x98) at [sp + 0x4F0]
+            let sp = (rsp.saturating_sub(0x680)) & !0xF;
+            let ctx = sp as *mut u8;
+            let er = (sp + 0x4F0) as *mut u8;
+            unsafe {
+                ptr::write_bytes(ctx, 0, 0x4D0);
+                ptr::write_bytes(er, 0, 0x98);
+                let w32 = |p: *mut u8, off: usize, v: u32| {
+                    ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 4);
+                };
+                let w16 = |p: *mut u8, off: usize, v: u16| {
+                    ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 2);
+                };
+                let w64 = |p: *mut u8, off: usize, v: u64| {
+                    ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 8);
+                };
+                // CONTEXT (CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT)
+                w32(ctx, 0x30, 0x0010_001F);
+                let mxcsr = if !uc.uc_mcontext.fpregs.is_null() {
+                    ptr::copy_nonoverlapping(uc.uc_mcontext.fpregs, ctx.add(0x100), 512);
+                    let mut b = [0u8; 4];
+                    ptr::copy_nonoverlapping(uc.uc_mcontext.fpregs.add(0x18), b.as_mut_ptr(), 4);
+                    u32::from_le_bytes(b)
+                } else {
+                    0x1F80
+                };
+                w32(ctx, 0x34, mxcsr);
+                w16(ctx, 0x38, 0x0033);
+                w16(ctx, 0x3A, 0x002B);
+                w16(ctx, 0x3C, 0x002B);
+                w16(ctx, 0x3E, 0x0053);
+                w16(ctx, 0x40, 0x002B);
+                w16(ctx, 0x42, 0x002B);
+                w32(ctx, 0x44, efl as u32);
+                let g = &uc.uc_mcontext.gregs;
+                w64(ctx, 0x78, g[REG_RAX] as u64);
+                w64(ctx, 0x80, g[REG_RCX] as u64);
+                w64(ctx, 0x88, g[REG_RDX] as u64);
+                w64(ctx, 0x90, g[REG_RBX] as u64);
+                w64(ctx, 0x98, rsp);
+                w64(ctx, 0xA0, g[REG_RBP] as u64);
+                w64(ctx, 0xA8, g[REG_RSI] as u64);
+                w64(ctx, 0xB0, g[REG_RDI] as u64);
+                w64(ctx, 0xB8, g[REG_R8] as u64);
+                w64(ctx, 0xC0, g[REG_R9] as u64);
+                w64(ctx, 0xC8, g[REG_R10] as u64);
+                w64(ctx, 0xD0, g[REG_R11] as u64);
+                w64(ctx, 0xD8, g[REG_R12] as u64);
+                w64(ctx, 0xE0, g[REG_R13] as u64);
+                w64(ctx, 0xE8, g[REG_R14] as u64);
+                w64(ctx, 0xF0, g[REG_R15] as u64);
+                w64(ctx, 0xF8, exc_addr);
+                // EXCEPTION_RECORD
+                w32(er, 0x00, exc_code);
+                w32(er, 0x04, 0);
+                w64(er, 0x08, 0);
+                w64(er, 0x10, exc_addr);
+                w32(er, 0x18, num_params);
+                w64(er, 0x20, p0);
+                w64(er, 0x28, p1);
+            }
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc] dispatch sig={sig} code=0x{exc_code:08x} rip=0x{exc_addr:x} cr2=0x{cr2:x} -> KiUserExceptionDispatcher"
+                );
+            }
+            uc.uc_mcontext.gregs[REG_RSP] = sp as i64;
+            uc.uc_mcontext.gregs[REG_RIP] = ki_disp as i64;
+            uc.uc_mcontext.gregs[REG_EFL] = (efl & !0x500) as i64; // clear TF + DF
+            sud_set(SUD_BLOCK);
+            return;
+        }
+    }
+
+    let r = &uc.uc_mcontext.gregs;
     let main_base = MAIN_IMAGE_BASE.load(Ordering::Relaxed);
     let rel = rip.wrapping_sub(main_base);
     let pid = unsafe { runtime::getpid() };
@@ -509,35 +637,86 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 let _ = writeln!(std::io::stderr());
             }
         }
-        let sp = rsp as *const u64;
-        let _ = write!(std::io::stderr(), "  stack:");
-        for i in 0..32usize {
-            let val = unsafe { *sp.add(i) };
-            let mut matched = false;
-            for m in &st.modules {
-                let start = m.base as u64;
-                let end = start + m.meta.size_of_image as u64;
-                if val >= start && val < end {
+        if cs == 0x23 {
+            let rdi = r[REG_RDI] as u64;
+            if rdi > 0x10000 && rdi < 0xF000_0000 {
+                let p = rdi as *const u32;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "  [RDI..+24]: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                    unsafe { *p },
+                    unsafe { *p.add(1) },
+                    unsafe { *p.add(2) },
+                    unsafe { *p.add(3) },
+                    unsafe { *p.add(4) },
+                    unsafe { *p.add(5) },
+                );
+            }
+            let _ = write!(std::io::stderr(), "  ebp-bt:");
+            let mut bp = r[REG_RBP] as u32;
+            for _ in 0..16 {
+                if bp < 0x10000 || (bp & 3) != 0 || bp > 0xF000_0000 {
+                    break;
+                }
+                let next_bp = unsafe { *(bp as usize as *const u32) };
+                let ret_ip = unsafe { *((bp as usize + 4) as *const u32) } as u64;
+                if let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(ret_ip) {
+                    let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
+                    let _ = write!(std::io::stderr(), " -> {}+0x{:x}", short, ret_ip - start);
+                } else {
+                    let _ = write!(std::io::stderr(), " -> 0x{ret_ip:x}");
+                }
+                if next_bp <= bp {
+                    break;
+                }
+                bp = next_bp;
+            }
+            let _ = writeln!(std::io::stderr());
+            let _ = write!(std::io::stderr(), "  stack:");
+            let sp32 = rsp as *const u32;
+            for i in 0..48usize {
+                let val = unsafe { *sp32.add(i) } as u64;
+                if let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(val) {
+                    let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
+                    let _ = write!(
+                        std::io::stderr(),
+                        " [+0x{:x}={} +0x{:x}]",
+                        i * 4,
+                        short,
+                        val - start
+                    );
+                }
+            }
+        } else {
+            let sp = rsp as *const u64;
+            for i in 0..32usize {
+                let val = unsafe { *sp.add(i) };
+                let mut matched = false;
+                for m in &st.modules {
+                    let start = m.base as u64;
+                    let end = start + m.meta.size_of_image as u64;
+                    if val >= start && val < end {
+                        let _ = write!(
+                            std::io::stderr(),
+                            " [+0x{:x}={} +0x{:x}]",
+                            i * 8,
+                            m.name,
+                            val - start
+                        );
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched && let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(val) {
+                    let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
                     let _ = write!(
                         std::io::stderr(),
                         " [+0x{:x}={} +0x{:x}]",
                         i * 8,
-                        m.name,
+                        short,
                         val - start
                     );
-                    matched = true;
-                    break;
                 }
-            }
-            if !matched && let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(val) {
-                let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
-                let _ = write!(
-                    std::io::stderr(),
-                    " [+0x{:x}={} +0x{:x}]",
-                    i * 8,
-                    short,
-                    val - start
-                );
             }
         }
         let _ = writeln!(std::io::stderr());
@@ -726,6 +905,24 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             uc.uc_mcontext.gregs[REG_R14] = r64(0xE8);
             uc.uc_mcontext.gregs[REG_R15] = r64(0xF0);
             uc.uc_mcontext.gregs[REG_RIP] = r64(0xF8);
+            let mut cf_b = [0u8; 4];
+            unsafe { ptr::copy_nonoverlapping(ctx.add(0x30), cf_b.as_mut_ptr(), 4) };
+            let ctx_flags = u32::from_le_bytes(cf_b);
+            let mut efl_b = [0u8; 4];
+            unsafe { ptr::copy_nonoverlapping(ctx.add(0x44), efl_b.as_mut_ptr(), 4) };
+            let new_efl = u32::from_le_bytes(efl_b) as u64;
+            if (ctx_flags & 0x01) != 0 && new_efl != 0 {
+                let cur_efl = uc.uc_mcontext.gregs[REG_EFL] as u64;
+                uc.uc_mcontext.gregs[REG_EFL] =
+                    ((cur_efl & !0x0000_0DD5) | (new_efl & 0x0000_0DD5)) as i64;
+            }
+            if (ctx_flags & 0x08) != 0 && !uc.uc_mcontext.fpregs.is_null() {
+                let mut mx_b = [0u8; 4];
+                unsafe { ptr::copy_nonoverlapping(ctx.add(0x118), mx_b.as_mut_ptr(), 4) };
+                if u32::from_le_bytes(mx_b) != 0 {
+                    unsafe { ptr::copy_nonoverlapping(ctx.add(0x100), uc.uc_mcontext.fpregs, 512) };
+                }
+            }
             sud_set(SUD_BLOCK);
             return;
         }
@@ -1613,12 +1810,15 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
         let last_pg = ((s.virtual_address as usize) + (vsize as usize))
             .div_ceil(4096)
             .min(num_pages);
+        let mut p = PROT_READ;
+        if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
+            p |= PROT_EXEC;
+        }
+        if (s.characteristics & PE_SCN_MEM_WRITE) != 0 {
+            p |= PROT_WRITE;
+        }
         for slot in &mut page_prot[first_pg..last_pg] {
-            if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
-                *slot = PROT_READ | PROT_EXEC;
-            } else if (s.characteristics & PE_SCN_MEM_WRITE) != 0 && (*slot & PROT_EXEC) == 0 {
-                *slot = PROT_READ | PROT_WRITE;
-            }
+            *slot |= p;
         }
     })
     .map_err(|e| format!("section protect '{path}': {e:?}"))?;
@@ -2746,14 +2946,15 @@ fn main() -> ExitCode {
                 let last_pg = ((s.virtual_address as usize) + (vsize as usize))
                     .div_ceil(4096)
                     .min(num_pages);
+                let mut p = PROT_READ;
+                if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
+                    p |= PROT_EXEC;
+                }
+                if (s.characteristics & PE_SCN_MEM_WRITE) != 0 {
+                    p |= PROT_WRITE;
+                }
                 for slot in &mut page_prot[first_pg..last_pg] {
-                    if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
-                        *slot = PROT_READ | PROT_EXEC;
-                    } else if (s.characteristics & PE_SCN_MEM_WRITE) != 0
-                        && (*slot & PROT_EXEC) == 0
-                    {
-                        *slot = PROT_READ | PROT_WRITE;
-                    }
+                    *slot |= p;
                 }
             })
             .map_err(|e| format!("section protect '{p}': {e:?}"))?;

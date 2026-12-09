@@ -5298,6 +5298,10 @@ fn ensure_csr_shared_section() -> (u64, u64) {
             write_us(0x10, 0x1200, "C:\\Windows\\System32"); // WindowsSystemDirectory
             write_us(0x20, 0x1400, "\\Sessions\\1\\BaseNamedObjects"); // NamedObjectDirectory
             write_us(0x30, 0x1600, "C:\\Windows\\SysWOW64"); // WindowsSys32x86Directory
+            // BSSD+0x170: kernel32!BaseDllInitialize relocates this pointer (via +0x9e8) into a
+            // global read during CreateProcess/CheckElevationEnabled; point it to a valid zeroed
+            // block inside the CSR shared section so 32-bit/64-bit kernel32 never dereferences NULL.
+            wu64(bssd, 0x170, (base as u64) + 0x1800);
             // Windows 11 KernelBase relocates BSSD UNICODE_STRING buffers by
             // (bssd - bssd[0x9e8] - PEB[0x380] + PEB[0x88]), so store bssd at +0x9e8 -> delta == 0!
             wu64(bssd, 0x9E8, bssd as u64);
