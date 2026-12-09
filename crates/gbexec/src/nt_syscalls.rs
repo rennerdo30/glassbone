@@ -1152,7 +1152,11 @@ enum NtObject {
         pending_replies: AlpcPendingReplies,
         start_sent: Arc<std::sync::atomic::AtomicBool>,
     },
-    NamedPipeRoot,
+    NamedPipeRoot {
+        dir_entries: Vec<String>,
+        dir_cursor: usize,
+        dir_scanned: bool,
+    },
     NamedPipeServer {
         listener: Arc<UnixListener>,
         stream: Arc<Mutex<Option<File>>>,
@@ -1273,7 +1277,15 @@ impl NtObject {
                 pending_replies: Arc::clone(pending_replies),
                 start_sent: Arc::clone(start_sent),
             },
-            Self::NamedPipeRoot => Self::NamedPipeRoot,
+            Self::NamedPipeRoot {
+                dir_entries,
+                dir_cursor,
+                dir_scanned,
+            } => Self::NamedPipeRoot {
+                dir_entries: dir_entries.clone(),
+                dir_cursor: *dir_cursor,
+                dir_scanned: *dir_scanned,
+            },
             Self::NamedPipeServer {
                 listener,
                 stream,
@@ -2224,15 +2236,24 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         return st_v;
     }
 
-    // Windows Named Pipe File System (NPFS) root open: \Device\NamedPipe\, \??\PIPE\, \\.\pipe\
-    // Used by real Windows 11 KernelBase!CreatePipe before NtCreateNamedPipeFile.
+    // Windows Named Pipe File System (NPFS) root open:
+    // \Device\NamedPipe\, \??\PIPE\, \DosDevices\pipe\, \Global??\pipe\, \\.\pipe\
     let lower_name = raw_name.to_ascii_lowercase();
     let trimmed_npfs = lower_name.trim_end_matches('\\');
     if trimmed_npfs == "\\device\\namedpipe"
         || trimmed_npfs == "\\??\\pipe"
+        || trimmed_npfs == "\\dosdevices\\pipe"
+        || trimmed_npfs == "\\global??\\pipe"
         || trimmed_npfs == "\\\\.\\pipe"
     {
-        let h = alloc_handle(NtObject::NamedPipeRoot);
+        let h = alloc_handle(NtObject::NamedPipeRoot {
+            dir_entries: Vec::new(),
+            dir_cursor: 0,
+            dir_scanned: false,
+        });
+        if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+            eprintln!("[gbexec-pipe] OPEN NPFS ROOT '{raw_name}' -> h={h:#x}");
+        }
         if !out_handle.is_null() {
             unsafe { *out_handle = h };
         }
@@ -2255,7 +2276,7 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                 Some((Arc::clone(listener), Arc::clone(stream))),
                 path.clone(),
             )),
-            Some(NtObject::NamedPipeRoot) => Some((false, None, PathBuf::new())),
+            Some(NtObject::NamedPipeRoot { .. }) => Some((false, None, PathBuf::new())),
             _ => None,
         });
         if let Some((is_srv, srv_pair, srv_path)) = root_pipe_info {
@@ -2304,9 +2325,17 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         }
     }
 
-    // Windows Named Pipe client open: \??\PIPE\<name> or \Device\NamedPipe\<name>
+    // Windows Named Pipe client open: \??\PIPE\<name>, \DosDevices\pipe\<name>,
+    // \Global??\pipe\<name>, \Device\NamedPipe\<name>, or \\.\pipe\<name>
     if let Some(sock_path) = named_pipe_socket_path(&raw_name) {
         if let Ok(stream) = UnixStream::connect(&sock_path) {
+            if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                eprintln!(
+                    "[gbexec-pipe] CLIENT OPEN '{}' -> '{}' OK",
+                    raw_name,
+                    sock_path.display()
+                );
+            }
             let f = unsafe { File::from_raw_fd(stream.into_raw_fd()) };
             let h = alloc_handle(NtObject::File {
                 file: Some(f),
@@ -2497,18 +2526,31 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
     STATUS_SUCCESS
 }
 
-fn named_pipe_socket_path(raw_name: &str) -> Option<PathBuf> {
-    let lower = raw_name.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("\\??\\pipe\\") {
-        r
-    } else if let Some(r) = lower.strip_prefix("\\device\\namedpipe\\") {
-        r
-    } else {
-        lower.strip_prefix("\\\\.\\pipe\\")?
-    };
-    if rest.is_empty() {
-        return None;
+fn extract_named_pipe_leaf(raw_name: &str) -> Option<&str> {
+    for pfx in [
+        "\\??\\pipe\\",
+        "\\dosdevices\\pipe\\",
+        "\\global??\\pipe\\",
+        "\\device\\namedpipe\\",
+        "\\\\.\\pipe\\",
+    ] {
+        if raw_name.len() > pfx.len()
+            && raw_name
+                .as_bytes()
+                .get(..pfx.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(pfx.as_bytes()))
+        {
+            let rest = &raw_name[pfx.len()..];
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
     }
+    None
+}
+
+fn named_pipe_socket_path(raw_name: &str) -> Option<PathBuf> {
+    let rest = extract_named_pipe_leaf(raw_name)?.to_ascii_lowercase();
     let mut path = String::from("/tmp/gb_ntpipe_");
     for ch in rest.chars().take(80) {
         path.push(
@@ -2527,20 +2569,27 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
     let oa = args[2] as *const ObjectAttributes;
     let iosb = args[3] as *mut IoStatusBlock;
     let (root_h, raw_name) = read_obj_attr_path(oa);
+    let mut orig_pipe_name: Option<String> = None;
     let sock_path = if raw_name.is_empty() {
         let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
         PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
     } else if let Some(p) = named_pipe_socket_path(&raw_name) {
+        orig_pipe_name = extract_named_pipe_leaf(&raw_name).map(|s| s.to_string());
         p
     } else {
         let is_npfs_root = root_h != 0
-            && with_nt(|st| matches!(st.handles.get(&root_h), Some(NtObject::NamedPipeRoot)));
+            && with_nt(|st| {
+                matches!(
+                    st.handles.get(&root_h),
+                    Some(NtObject::NamedPipeRoot { .. })
+                )
+            });
         if is_npfs_root {
-            named_pipe_socket_path(&format!(
-                "\\Device\\NamedPipe\\{}",
-                raw_name.trim_start_matches('\\')
-            ))
-            .unwrap_or_else(|| {
+            let leaf = raw_name.trim_start_matches('\\');
+            if !leaf.is_empty() {
+                orig_pipe_name = Some(leaf.to_string());
+            }
+            named_pipe_socket_path(&format!("\\Device\\NamedPipe\\{leaf}")).unwrap_or_else(|| {
                 let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
                 PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
             })
@@ -2549,6 +2598,12 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
             PathBuf::from(format!("/tmp/gb_ntpipe_anon_{}_{seq}", unsafe { getpid() }))
         }
     };
+    if let Some(orig) = orig_pipe_name
+        && let Some(fname) = sock_path.file_name().and_then(|s| s.to_str())
+        && let Some(suffix) = fname.strip_prefix("gb_ntpipe_")
+    {
+        let _ = std::fs::write(format!("/tmp/gb_ntpipe_name_{suffix}"), orig.as_bytes());
+    }
     // Multi-instance Windows NPFS semantics: multiple CreateNamedPipe calls for the
     // same pipe name share a single underlying listening endpoint so a second instance
     // never unlinks/steals the socket from an instance already waiting in ConnectNamedPipe.
@@ -3636,6 +3691,141 @@ fn nt_query_directory_file(args: &[u64; 11], is_ex: bool) -> i32 {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     let status = with_nt(|st| {
+        if let Some(NtObject::NamedPipeRoot {
+            dir_entries,
+            dir_cursor,
+            dir_scanned,
+        }) = st.handles.get_mut(&h)
+        {
+            let first_scan = restart || !*dir_scanned;
+            if first_scan {
+                dir_entries.clear();
+                *dir_cursor = 0;
+                *dir_scanned = true;
+                if let Ok(rd) = std::fs::read_dir("/tmp") {
+                    for ent in rd.flatten() {
+                        let ep = ent.path();
+                        let Some(fname) = ep.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let Some(suffix) = fname.strip_prefix("gb_ntpipe_") else {
+                            continue;
+                        };
+                        if suffix.starts_with("anon_") || suffix.starts_with("name_") {
+                            continue;
+                        }
+                        let is_sock =
+                            std::fs::metadata(&ep).is_ok_and(|m| (m.mode() & 0o170000) == 0o140000);
+                        if !is_sock {
+                            continue;
+                        }
+                        let display_name =
+                            std::fs::read_to_string(format!("/tmp/gb_ntpipe_name_{suffix}"))
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| suffix.to_string());
+                        if win_wildcard_match(&pattern, &display_name) {
+                            dir_entries.push(display_name);
+                        }
+                    }
+                }
+                dir_entries.sort();
+                if trace_files_enabled() || std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                    eprintln!(
+                        "[gbexec-pipe] QDIR NPFS pat='{}' class={} single={} -> {} pipes ({:?})",
+                        pattern,
+                        class,
+                        return_single,
+                        dir_entries.len(),
+                        &dir_entries[..dir_entries.len().min(8)]
+                    );
+                }
+            }
+            if *dir_cursor >= dir_entries.len() {
+                let st_code = if first_scan && dir_entries.is_empty() {
+                    STATUS_NO_SUCH_FILE
+                } else {
+                    STATUS_NO_MORE_FILES
+                };
+                write_iosb(iosb, st_code, 0);
+                return st_code;
+            }
+            let hdr_off = match class {
+                1 => 64,
+                2 => 68,
+                3 => 94,
+                12 => 12,
+                37 => 104,
+                38 => 80,
+                60 => 88,
+                63 => 114,
+                _ => 94,
+            };
+            let mut offset = 0usize;
+            let mut prev_entry_off: Option<usize> = None;
+            let mut wrote_any = false;
+            let now = current_filetime();
+            while *dir_cursor < dir_entries.len() {
+                let entry_off = if wrote_any { (offset + 7) & !7 } else { 0 };
+                let name = &dir_entries[*dir_cursor];
+                let units: Vec<u16> = name.encode_utf16().collect();
+                let need = hdr_off + units.len() * 2;
+                if entry_off + need > len {
+                    if !wrote_any {
+                        return STATUS_BUFFER_OVERFLOW;
+                    }
+                    break;
+                }
+                if let Some(prev) = prev_entry_off {
+                    let delta = (entry_off - prev) as u32;
+                    unsafe {
+                        ptr::copy_nonoverlapping(delta.to_le_bytes().as_ptr(), buf.add(prev), 4);
+                    }
+                }
+                unsafe {
+                    let dst = buf.add(entry_off);
+                    ptr::write_bytes(dst, 0, need);
+                    if class == 12 {
+                        ptr::copy_nonoverlapping(
+                            ((units.len() * 2) as u32).to_le_bytes().as_ptr(),
+                            dst.add(8),
+                            4,
+                        );
+                    } else {
+                        ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), dst.add(8), 8);
+                        ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), dst.add(16), 8);
+                        ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), dst.add(24), 8);
+                        ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), dst.add(32), 8);
+                        // Real NPFS sets EndOfFile = active instances (1), AllocationSize = max instances (255), Attrs = FILE_ATTRIBUTE_NORMAL (0x80)
+                        ptr::copy_nonoverlapping(1u64.to_le_bytes().as_ptr(), dst.add(40), 8);
+                        ptr::copy_nonoverlapping(255u64.to_le_bytes().as_ptr(), dst.add(48), 8);
+                        ptr::copy_nonoverlapping(0x80u32.to_le_bytes().as_ptr(), dst.add(56), 4);
+                        ptr::copy_nonoverlapping(
+                            ((units.len() * 2) as u32).to_le_bytes().as_ptr(),
+                            dst.add(60),
+                            4,
+                        );
+                    }
+                    for (i, &u) in units.iter().enumerate() {
+                        ptr::copy_nonoverlapping(
+                            u.to_le_bytes().as_ptr(),
+                            dst.add(hdr_off + i * 2),
+                            2,
+                        );
+                    }
+                }
+                prev_entry_off = Some(entry_off);
+                offset = entry_off + need;
+                wrote_any = true;
+                *dir_cursor += 1;
+                if return_single {
+                    break;
+                }
+            }
+            write_iosb(iosb, STATUS_SUCCESS, offset);
+            return STATUS_SUCCESS;
+        }
         let Some(NtObject::File {
             path,
             dir_entries,
@@ -8138,7 +8328,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let len = (args[3] as u32) as usize;
             let class = args[4] as u32;
             let (is_pipe_h, vol_path, vol_fd, vol_dev) = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::NamedPipeServer { .. } | NtObject::NamedPipeRoot) => {
+                Some(NtObject::NamedPipeServer { .. } | NtObject::NamedPipeRoot { .. }) => {
                     (true, None, None, 0u64)
                 }
                 Some(NtObject::File { file, path, .. }) => {
@@ -8404,6 +8594,71 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
                 write_iosb(iosb, STATUS_SUCCESS, 16 + peeked);
                 return STATUS_SUCCESS;
+            }
+            if ioctl_code == 0x0011_0018 {
+                // FSCTL_PIPE_WAIT (WaitNamedPipeW) on NamedPipeRoot:
+                // FILE_PIPE_WAIT_FOR_BUFFER: +0 Timeout(i64), +8 NameLength(u32), +12 TimeoutSpecified(u8), +14 Name[WCHAR]
+                let is_npfs_root = with_nt(|st| {
+                    matches!(st.handles.get(&h), Some(NtObject::NamedPipeRoot { .. }))
+                });
+                if is_npfs_root && !in_buf.is_null() && in_len >= 16 {
+                    let timeout_100ns = unsafe { ptr::read_unaligned(in_buf as *const i64) };
+                    let name_bytes =
+                        unsafe { ptr::read_unaligned(in_buf.add(8) as *const u32) } as usize;
+                    let timeout_spec = unsafe { *in_buf.add(12) } != 0;
+                    let max_bytes = in_len.saturating_sub(14);
+                    let u16_cnt = (name_bytes.min(max_bytes)) / 2;
+                    let mut units = Vec::with_capacity(u16_cnt);
+                    for i in 0..u16_cnt {
+                        units.push(unsafe {
+                            ptr::read_unaligned(in_buf.add(14 + i * 2) as *const u16)
+                        });
+                    }
+                    let pipe_leaf = String::from_utf16_lossy(&units);
+                    let sock_path = named_pipe_socket_path(&format!(
+                        "\\Device\\NamedPipe\\{}",
+                        pipe_leaf.trim_start_matches('\\')
+                    ));
+                    let wait_ms: u64 = if timeout_spec && timeout_100ns < 0 {
+                        ((-timeout_100ns) as u64 / 10_000).min(5_000)
+                    } else if timeout_spec && timeout_100ns == 0 {
+                        0
+                    } else {
+                        200
+                    };
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                    let mut exists = false;
+                    if let Some(ref sp) = sock_path {
+                        loop {
+                            if sp.exists() {
+                                exists = true;
+                                break;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    let st_code = if exists {
+                        STATUS_SUCCESS
+                    } else {
+                        STATUS_OBJECT_NAME_NOT_FOUND
+                    };
+                    if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                        eprintln!(
+                            "[gbexec-pipe] FSCTL_PIPE_WAIT(pipe='{}', wait_ms={}) -> {:#x}",
+                            pipe_leaf, wait_ms, st_code as u32
+                        );
+                    }
+                    write_iosb(iosb, st_code, 0);
+                    let ev_h = args[1];
+                    if ev_h != 0 {
+                        signal_nt_event_handle(ev_h);
+                    }
+                    return st_code;
+                }
             }
             let pipe_opt = with_nt(|st| match st.handles.get(&h) {
                 Some(NtObject::NamedPipeServer {
@@ -14012,5 +14267,25 @@ mod nt_core_tests {
         assert!(win_wildcard_match("foo>>>.txt", "foo.txt"));
         assert!(win_wildcard_match("foo>>>.txt", "foo12.txt"));
         assert!(!win_wildcard_match("foo>>>.txt", "foo1234.txt"));
+    }
+
+    #[test]
+    fn named_pipe_socket_path_handles_dosdevices_and_global() {
+        assert_eq!(
+            named_pipe_socket_path("\\DosDevices\\pipe\\BattlEye"),
+            Some(PathBuf::from("/tmp/gb_ntpipe_battleye"))
+        );
+        assert_eq!(
+            named_pipe_socket_path("\\Global??\\pipe\\BattlEye"),
+            Some(PathBuf::from("/tmp/gb_ntpipe_battleye"))
+        );
+        assert_eq!(
+            named_pipe_socket_path("\\??\\PIPE\\BattlEye"),
+            Some(PathBuf::from("/tmp/gb_ntpipe_battleye"))
+        );
+        assert_eq!(
+            named_pipe_socket_path("\\Device\\NamedPipe\\BattlEye"),
+            Some(PathBuf::from("/tmp/gb_ntpipe_battleye"))
+        );
     }
 }
