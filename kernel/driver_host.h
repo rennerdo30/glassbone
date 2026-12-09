@@ -87,4 +87,23 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
 
+/* 16-byte stack-aligned Windows x64 (ms_abi) Ring-0 call trampolines */
+u64 gb_win64_call4(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
+u64 gb_win64_call6(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
+
+static inline u64 gb_win64_call1(void *fn, u64 a1)
+{
+	return gb_win64_call4(fn, a1, 0, 0, 0);
+}
+
+static inline u64 gb_win64_call2(void *fn, u64 a1, u64 a2)
+{
+	return gb_win64_call4(fn, a1, a2, 0, 0);
+}
+
+static inline u64 gb_win64_call3(void *fn, u64 a1, u64 a2, u64 a3)
+{
+	return gb_win64_call4(fn, a1, a2, a3, 0);
+}
+
 #endif /* _GLASSBONE_DRIVER_HOST_H */

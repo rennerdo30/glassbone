@@ -436,7 +436,7 @@ NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 		}
 	}
 
-	st = init_fn(drv_obj, NULL);
+	st = (NTSTATUS)gb_win64_call2(init_fn, (u64)(uintptr_t)drv_obj, 0);
 	if (!NT_SUCCESS(st)) {
 		while (drv_obj->DeviceObject)
 			gb_host_unregister_device(drv_obj->DeviceObject);
@@ -769,8 +769,16 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	pr_info("glassbone: invoking DriverEntry for '%s' at %px (base=%px, size=%u)\n",
 		drv->name, entry_fn, drv->image_base, drv->image_size);
 
+	/*
+	 * Release gb_host_lock across DriverEntry so re-entrant driver calls
+	 * (or a faulting driver) never deadlock or poison the host mutex.
+	 */
 	gb_active_drv = drv;
-	st = entry_fn(drv_obj, &reg_path);
+	mutex_unlock(&gb_host_lock);
+	st = (NTSTATUS)gb_win64_call2(entry_fn,
+				      (u64)(uintptr_t)drv_obj,
+				      (u64)(uintptr_t)&reg_path);
+	mutex_lock(&gb_host_lock);
 	gb_active_drv = NULL;
 
 	pr_info("glassbone: DriverEntry('%s') returned NTSTATUS 0x%08x\n",
@@ -814,16 +822,21 @@ int gb_host_unload_driver(const char *name)
 		return -ENOENT;
 	}
 
-	if (drv->drv_obj && drv->drv_obj->DriverUnload) {
-		pr_info("glassbone: invoking DriverUnload for '%s'\n", drv->name);
-		gb_active_drv = drv;
-		drv->drv_obj->DriverUnload(drv->drv_obj);
-		gb_active_drv = NULL;
-	}
-
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	list_del(&drv->list);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
+
+	if (drv->drv_obj && drv->drv_obj->DriverUnload) {
+		PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
+
+		pr_info("glassbone: invoking DriverUnload for '%s'\n", drv->name);
+		gb_active_drv = drv;
+		mutex_unlock(&gb_host_lock);
+		gb_win64_call1(unload_fn, (u64)(uintptr_t)drv->drv_obj);
+		mutex_lock(&gb_host_lock);
+		gb_active_drv = NULL;
+	}
+
 	free_driver_locked(drv);
 	mutex_unlock(&gb_host_lock);
 	return 0;
@@ -921,9 +934,17 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	irp.IoStatus.Status = STATUS_NOT_IMPLEMENTED;
 	irp.IoStatus.Information = 0;
 
-	gb_active_drv = drv;
-	st = dispatch(ndev->dev_obj, &irp);
-	gb_active_drv = NULL;
+	{
+		PDEVICE_OBJECT dev_obj = ndev->dev_obj;
+
+		gb_active_drv = drv;
+		mutex_unlock(&gb_host_lock);
+		st = (NTSTATUS)gb_win64_call2(dispatch,
+					      (u64)(uintptr_t)dev_obj,
+					      (u64)(uintptr_t)&irp);
+		mutex_lock(&gb_host_lock);
+		gb_active_drv = NULL;
+	}
 
 	req->nt_status = st;
 	req->bytes_returned = (u32)min_t(ULONG_PTR, irp.IoStatus.Information, req->out_len);
@@ -959,14 +980,18 @@ void gb_driver_host_exit(void)
 
 	mutex_lock(&gb_host_lock);
 	list_for_each_entry_safe(drv, tmp, &gb_drivers, list) {
-		if (drv->drv_obj && drv->drv_obj->DriverUnload) {
-			gb_active_drv = drv;
-			drv->drv_obj->DriverUnload(drv->drv_obj);
-			gb_active_drv = NULL;
-		}
 		spin_lock_irqsave(&gb_registry_lock, flags);
 		list_del(&drv->list);
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		if (drv->drv_obj && drv->drv_obj->DriverUnload) {
+			PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
+
+			gb_active_drv = drv;
+			mutex_unlock(&gb_host_lock);
+			gb_win64_call1(unload_fn, (u64)(uintptr_t)drv->drv_obj);
+			mutex_lock(&gb_host_lock);
+			gb_active_drv = NULL;
+		}
 		free_driver_locked(drv);
 	}
 	mutex_unlock(&gb_host_lock);

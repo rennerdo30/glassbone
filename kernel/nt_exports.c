@@ -1813,7 +1813,7 @@ static int gb_sys_thread_trampoline(void *data)
 	struct gb_sys_thread *st = (struct gb_sys_thread *)data;
 	unsigned long flags;
 
-	st->start_routine(st->start_context);
+	gb_win64_call1(st->start_routine, (u64)(uintptr_t)st->start_context);
 
 	spin_lock_irqsave(&gb_sthread_lock, flags);
 	st->exited = true;
@@ -2308,7 +2308,11 @@ static void gb_dpc_work_fn(struct work_struct *w)
 	struct gb_dpc_work_item *item = container_of(w, struct gb_dpc_work_item, work);
 
 	if (item->routine)
-		item->routine(item->dpc, item->ctx, item->arg1, item->arg2);
+		gb_win64_call4(item->routine,
+			       (u64)(uintptr_t)item->dpc,
+			       (u64)(uintptr_t)item->ctx,
+			       (u64)(uintptr_t)item->arg1,
+			       (u64)(uintptr_t)item->arg2);
 	kfree(item);
 }
 
@@ -2353,8 +2357,11 @@ static void gb_timer_dpc_work_fn(struct work_struct *w)
 	PKDPC dpc = te->dpc;
 
 	if (dpc && dpc->DeferredRoutine)
-		dpc->DeferredRoutine(dpc, dpc->DeferredContext,
-				     dpc->SystemArgument1, dpc->SystemArgument2);
+		gb_win64_call4(dpc->DeferredRoutine,
+			       (u64)(uintptr_t)dpc,
+			       (u64)(uintptr_t)dpc->DeferredContext,
+			       (u64)(uintptr_t)dpc->SystemArgument1,
+			       (u64)(uintptr_t)dpc->SystemArgument2);
 }
 
 static void gb_linux_timer_cb(struct timer_list *t)
@@ -2961,9 +2968,14 @@ static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 				nt_RtlCopyUnicodeString((PUNICODE_STRING)ent->EntryContext, &src);
 			}
 		} else if (ent->QueryRoutine && ent->DefaultData) {
-			NTSTATUS st = ent->QueryRoutine(ent->Name, ent->DefaultType,
-							ent->DefaultData, ent->DefaultLength,
-							context, ent->EntryContext);
+			NTSTATUS st = (NTSTATUS)gb_win64_call6(
+				ent->QueryRoutine,
+				(u64)(uintptr_t)ent->Name,
+				(u64)ent->DefaultType,
+				(u64)(uintptr_t)ent->DefaultData,
+				(u64)ent->DefaultLength,
+				(u64)(uintptr_t)context,
+				(u64)(uintptr_t)ent->EntryContext);
 			if (!NT_SUCCESS(st))
 				return st;
 		}
@@ -5417,7 +5429,9 @@ static void gb_extimer_work_fn(struct work_struct *w)
 	struct gb_extimer_entry *et = container_of(w, struct gb_extimer_entry, work);
 
 	if (et->callback)
-		et->callback((PVOID)et, et->context);
+		gb_win64_call2(et->callback,
+			       (u64)(uintptr_t)et,
+			       (u64)(uintptr_t)et->context);
 }
 
 static void gb_extimer_cb(struct timer_list *t)
@@ -5695,10 +5709,15 @@ static void gb_io_workitem_fn(struct work_struct *w)
 
 	if (wi->is_ex) {
 		if (wi->routine_ex)
-			wi->routine_ex(wi->io_obj, wi->context, (PVOID)wi);
+			gb_win64_call3(wi->routine_ex,
+				       (u64)(uintptr_t)wi->io_obj,
+				       (u64)(uintptr_t)wi->context,
+				       (u64)(uintptr_t)wi);
 	} else {
 		if (wi->routine)
-			wi->routine((PDEVICE_OBJECT)wi->io_obj, wi->context);
+			gb_win64_call2(wi->routine,
+				       (u64)(uintptr_t)wi->io_obj,
+				       (u64)(uintptr_t)wi->context);
 	}
 }
 
@@ -5707,7 +5726,7 @@ static void gb_ex_work_fn(struct work_struct *w)
 	struct gb_ex_work_wrapper *ww = container_of(w, struct gb_ex_work_wrapper, work);
 
 	if (ww->fn)
-		ww->fn(ww->param);
+		gb_win64_call1(ww->fn, (u64)(uintptr_t)ww->param);
 	kfree(ww);
 }
 
@@ -5904,7 +5923,9 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 		fn = dev_obj->DriverObject->MajorFunction[sl->MajorFunction];
 
 	if (fn)
-		return fn(dev_obj, irp);
+		return (NTSTATUS)gb_win64_call2(fn,
+						(u64)(uintptr_t)dev_obj,
+						(u64)(uintptr_t)irp);
 
 	irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
 	irp->IoStatus.Information = 0;

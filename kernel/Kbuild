@@ -1,3 +1,3 @@
 obj-m += glassbone.o
-glassbone-y := glassbone_main.o pe_loader.o nt_exports.o driver_host.o nt_syscall.o
+glassbone-y := glassbone_main.o pe_loader.o nt_exports.o driver_host.o nt_syscall.o win64_call.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter
