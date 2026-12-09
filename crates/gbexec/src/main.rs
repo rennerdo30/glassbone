@@ -585,37 +585,74 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             0
         };
         if rep < 4 {
-            let (exc_code, exc_addr, num_params, p0, p1) = match sig {
+            let (exc_code, exc_flags, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
-                    let kind = if (err & 0x10) != 0 {
-                        8u64
-                    } else if (err & 0x2) != 0 {
-                        1u64
-                    } else {
-                        0u64
-                    };
-                    (0xC000_0005u32, rip, 2u32, kind, cr2)
+                    // Authentic Windows x86_64 kernel software interrupt traps:
+                    // Linux delivers #GP(vec*8+2) as SIGSEGV with cr2==0 for ring-3 `int N`.
+                    let int_op =
+                        if cr2 == 0 && rip > 0x1_0000 && matches!(err, 0x16A | 0x162 | 0x14A) {
+                            unsafe {
+                                let b0 = *(rip as *const u8);
+                                let b1 = *((rip + 1) as *const u8);
+                                if b0 == 0xCD { Some(b1) } else { None }
+                            }
+                        } else {
+                            None
+                        };
+                    match int_op {
+                        Some(0x2D) => {
+                            // KiDebugServiceTrap (`int 0x2d`): raises STATUS_BREAKPOINT at RIP+2
+                            // (hardware advances past 2-byte `cd 2d`, KiDebugServiceTrap does inc Rip,
+                            // KiDispatchException does dec Rip -> Context.Rip & ExceptionAddress = RIP+2).
+                            let g = &uc.uc_mcontext.gregs;
+                            (0x8000_0003u32, 0u32, rip + 2, 1u32, g[REG_RAX] as u64, 0u64)
+                        }
+                        Some(0x2C) => {
+                            // KiRaiseAssertion (`int 0x2c`): raises STATUS_ASSERTION_FAILURE
+                            (0xC000_0420u32, 0u32, rip + 2, 0u32, 0u64, 0u64)
+                        }
+                        Some(0x29) => {
+                            // KiRaiseSecurityCheckFailure (`int 0x29` / __fastfail)
+                            let g = &uc.uc_mcontext.gregs;
+                            (0xC000_0409u32, 1u32, rip, 1u32, g[REG_RCX] as u64, 0u64)
+                        }
+                        _ => {
+                            let kind = if (err & 0x10) != 0 {
+                                8u64
+                            } else if (err & 0x2) != 0 {
+                                1u64
+                            } else {
+                                0u64
+                            };
+                            (0xC000_0005u32, 0u32, rip, 2u32, kind, cr2)
+                        }
+                    }
                 }
-                SIGILL => (0xC000_001Du32, rip, 0u32, 0u64, 0u64),
-                SIGFPE => (0xC000_0094u32, rip, 0u32, 0u64, 0u64),
-                SIGBUS => (0x8000_0002u32, rip, 0u32, 0u64, 0u64),
+                SIGILL => (0xC000_001Du32, 0u32, rip, 0u32, 0u64, 0u64),
+                SIGFPE => (0xC000_0094u32, 0u32, rip, 0u32, 0u64, 0u64),
+                SIGBUS => (0x8000_0002u32, 0u32, rip, 0u32, 0u64, 0u64),
                 5 => {
                     let is_int3 = rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC };
                     if is_int3 {
-                        (0x8000_0003u32, rip - 1, 1u32, 0u64, 0u64)
+                        (0x8000_0003u32, 0u32, rip - 1, 1u32, 0u64, 0u64)
                     } else {
-                        (0x8000_0004u32, rip, 0u32, 0u64, 0u64)
+                        (0x8000_0004u32, 0u32, rip, 0u32, 0u64, 0u64)
                     }
                 }
-                _ => (0xC000_0005u32, rip, 0u32, 0u64, 0u64),
+                _ => (0xC000_0005u32, 0u32, rip, 0u32, 0u64, 0u64),
             };
-            // Reserve 128-byte red zone + CONTEXT (0x4D0) + EXCEPTION_RECORD (0x98) at [sp + 0x4F0]
+            // Reserve 128-byte red zone + CONTEXT (0x4D0 @ +0x000) + EXCEPTION_RECORD (0x98 @ +0x4F0)
+            // + x64 MACHINE_FRAME (40B @ +0x590: RIP, CS, EFlags, RSP, SS) required by
+            // ntdll!KiUserExceptionDispatcher's .pdata (UWOP_ALLOC_LARGE 0x590 + UWOP_PUSH_MACHFRAME)
+            // whenever RtlUnwindEx unwinds through a hardware exception frame!
             let sp = (rsp.saturating_sub(0x680)) & !0xF;
             let ctx = sp as *mut u8;
             let er = (sp + 0x4F0) as *mut u8;
+            let mf = (sp + 0x590) as *mut u8;
             unsafe {
                 ptr::write_bytes(ctx, 0, 0x4D0);
                 ptr::write_bytes(er, 0, 0x98);
+                ptr::write_bytes(mf, 0, 0x28);
                 let w32 = |p: *mut u8, off: usize, v: u32| {
                     ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 4);
                 };
@@ -642,7 +679,10 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 w16(ctx, 0x3E, 0x0053);
                 w16(ctx, 0x40, 0x002B);
                 w16(ctx, 0x42, 0x002B);
-                w32(ctx, 0x44, efl as u32);
+                // On #DB (SIGTRAP), authentic Windows KiDebugTrapOrFault clears TF (0x100)
+                // in TrapFrame->EFlags before building CONTEXT for KiUserExceptionDispatcher.
+                let ctx_efl = if sig == 5 { efl & !0x100 } else { efl };
+                w32(ctx, 0x44, ctx_efl as u32);
                 let tid = syscall(SYS_GETTID) as u32;
                 let drs = nt_syscalls::get_thread_dr(tid);
                 w64(ctx, 0x48, drs[0]);
@@ -671,18 +711,82 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 w64(ctx, 0xF8, exc_addr);
                 // EXCEPTION_RECORD
                 w32(er, 0x00, exc_code);
-                w32(er, 0x04, 0);
+                w32(er, 0x04, exc_flags);
                 w64(er, 0x08, 0);
                 w64(er, 0x10, exc_addr);
                 w32(er, 0x18, num_params);
                 w64(er, 0x20, p0);
                 w64(er, 0x28, p1);
+                // x64 MACHINE_FRAME at [sp + 0x590] for RtlUnwindEx -> KiUserExceptionDispatcher
+                w64(mf, 0x00, exc_addr);
+                w64(mf, 0x08, 0x0033);
+                w64(mf, 0x10, ctx_efl);
+                w64(mf, 0x18, rsp);
+                w64(mf, 0x20, 0x002B);
             }
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let g = &uc.uc_mcontext.gregs;
+                let mod_str = nt_syscalls::find_image_for_addr(exc_addr)
+                    .map(|(n, b, _)| {
+                        let short = n.rsplit(['/', '\\']).next().unwrap_or(&n);
+                        format!("{short}+0x{:x}", exc_addr - b)
+                    })
+                    .unwrap_or_else(|| format!("0x{exc_addr:x}"));
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[gbexec-exc] dispatch sig={sig} code=0x{exc_code:08x} rip=0x{exc_addr:x} cr2=0x{cr2:x} -> KiUserExceptionDispatcher"
+                    "[gbexec-exc] dispatch sig={sig} code=0x{exc_code:08x} rip=0x{exc_addr:x} ({mod_str}) cr2=0x{cr2:x} err=0x{err:x} -> KiUserExceptionDispatcher"
                 );
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc]   RAX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x} RBX=0x{:016x}",
+                    g[REG_RAX] as u64,
+                    g[REG_RCX] as u64,
+                    g[REG_RDX] as u64,
+                    g[REG_RBX] as u64,
+                );
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc]   RSP=0x{:016x} RBP=0x{:016x} RSI=0x{:016x} RDI=0x{:016x}",
+                    rsp,
+                    g[REG_RBP] as u64,
+                    g[REG_RSI] as u64,
+                    g[REG_RDI] as u64,
+                );
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc]   R8 =0x{:016x} R9 =0x{:016x} R10=0x{:016x} R11=0x{:016x}",
+                    g[REG_R8] as u64,
+                    g[REG_R9] as u64,
+                    g[REG_R10] as u64,
+                    g[REG_R11] as u64,
+                );
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc]   R12=0x{:016x} R13=0x{:016x} R14=0x{:016x} R15=0x{:016x} EFL=0x{:x}",
+                    g[REG_R12] as u64,
+                    g[REG_R13] as u64,
+                    g[REG_R14] as u64,
+                    g[REG_R15] as u64,
+                    efl,
+                );
+                if let Some((_, start, sz)) = nt_syscalls::find_image_for_addr(exc_addr) {
+                    let pre = exc_addr.saturating_sub(start).min(16) as usize;
+                    let avail = (start + sz - exc_addr).min(32) as usize;
+                    let pre_bytes = unsafe {
+                        core::slice::from_raw_parts((exc_addr - pre as u64) as *const u8, pre)
+                    };
+                    let bytes =
+                        unsafe { core::slice::from_raw_parts(exc_addr as *const u8, avail) };
+                    let _ = write!(std::io::stderr(), "[gbexec-exc]   code [-{pre}..+0]:");
+                    for b in pre_bytes {
+                        let _ = write!(std::io::stderr(), " {b:02x}");
+                    }
+                    let _ = write!(std::io::stderr(), " | @RIP:");
+                    for b in bytes {
+                        let _ = write!(std::io::stderr(), " {b:02x}");
+                    }
+                    let _ = writeln!(std::io::stderr());
+                }
             }
             uc.uc_mcontext.gregs[REG_RSP] = sp as i64;
             uc.uc_mcontext.gregs[REG_RIP] = ki_disp as i64;
@@ -1015,13 +1119,23 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             }
             let ki_disp = KI_USER_EXC_DISP_ADDR.load(Ordering::Acquire);
             if ki_disp != 0 {
-                // Place CONTEXT (0x4D0 bytes) at [sp + 0x000] and EXCEPTION_RECORD (0x98 bytes)
-                // at [sp + 0x4F0], matching ntdll!KiUserExceptionDispatcher's exact stack ABI.
+                // Place CONTEXT (0x4D0 bytes) at [sp + 0x000], EXCEPTION_RECORD (0x98 bytes)
+                // at [sp + 0x4F0], and x64 MACHINE_FRAME (40 bytes) at [sp + 0x590], matching
+                // ntdll!KiUserExceptionDispatcher's exact stack ABI and .pdata unwind info.
                 let cur_sp = uc.uc_mcontext.gregs[REG_RSP] as u64;
-                let sp = (cur_sp.saturating_sub(0x600)) & !0xF;
+                let sp = (cur_sp.saturating_sub(0x680)) & !0xF;
                 unsafe {
                     ptr::copy_nonoverlapping(ctx_src, sp as *mut u8, 0x4D0);
                     ptr::copy_nonoverlapping(er_src, (sp + 0x4F0) as *mut u8, 0x98);
+                    let mf = (sp + 0x590) as *mut u8;
+                    let c_rip = ptr::read_unaligned(ctx_src.add(0xF8) as *const u64);
+                    let c_rsp = ptr::read_unaligned(ctx_src.add(0x98) as *const u64);
+                    let c_efl = ptr::read_unaligned(ctx_src.add(0x44) as *const u32) as u64;
+                    ptr::write_unaligned(mf as *mut u64, c_rip);
+                    ptr::write_unaligned(mf.add(0x08) as *mut u64, 0x0033);
+                    ptr::write_unaligned(mf.add(0x10) as *mut u64, c_efl);
+                    ptr::write_unaligned(mf.add(0x18) as *mut u64, c_rsp);
+                    ptr::write_unaligned(mf.add(0x20) as *mut u64, 0x002B);
                 }
                 uc.uc_mcontext.gregs[REG_RSP] = sp as i64;
                 uc.uc_mcontext.gregs[REG_RIP] = ki_disp as i64;
@@ -1165,7 +1279,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             } else {
                 nt_syscalls::STATUS_INVALID_HANDLE
             };
-            uc.uc_mcontext.gregs[REG_RAX] = status as i64;
+            uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
             sud_set(SUD_BLOCK);
             return;
         }
@@ -1235,7 +1349,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 nt_syscalls::STATUS_INVALID_HANDLE
             };
             if !rip_redirected {
-                uc.uc_mcontext.gregs[REG_RAX] = status as i64;
+                uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
             }
             sud_set(SUD_BLOCK);
             return;
@@ -1251,7 +1365,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         }
     };
 
-    uc.uc_mcontext.gregs[REG_RAX] = status as i64;
+    uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
     sud_set(SUD_BLOCK);
 }
 
@@ -3363,16 +3477,25 @@ fn main() -> ExitCode {
                     0,
                 )
             } as *mut u8;
-            let stk_mem = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    2 * 1024 * 1024,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            } as u64;
+            let stk_mem = if exe_meta.is_pe32 {
+                // Microsoft's wow64.dll (e.g. whNtSetInformationFile) allocates scratch buffers
+                // from WOW64_TLS_TEMPLIST on the 64-bit stack and zero-extends 32-bit pointers
+                // (`mov %ebx, %eax`), so the WoW64 64-bit stack MUST live below 4 GB.
+                alloc_low32_pages(2 * 1024 * 1024, 0, PROT_READ | PROT_WRITE)
+                    .map(|p| p as u64)
+                    .unwrap_or(0)
+            } else {
+                unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        2 * 1024 * 1024,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    ) as u64
+                }
+            };
             let stk_base = stk_mem + 2 * 1024 * 1024;
             let stk_top = (stk_base - 0x88) & !0xF;
             // Point TEB StackBase/StackLimit to the real 2MB Windows stack so __chkstk works!

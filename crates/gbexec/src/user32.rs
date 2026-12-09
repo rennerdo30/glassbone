@@ -26,18 +26,36 @@ const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
+const WM_SETTEXT: u32 = 0x000C;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
+const WM_ERASEBKGND: u32 = 0x0014;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_SETFONT: u32 = 0x0030;
 const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_LINESCROLL: u32 = 0x00B6;
+const EM_SCROLLCARET: u32 = 0x00B7;
+const EM_GETLINECOUNT: u32 = 0x00BA;
+const EM_REPLACESEL: u32 = 0x00C2;
+const EM_LIMITTEXT: u32 = 0x00C5;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BM_CLICK: u32 = 0x00F5;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
+const WM_INITDIALOG: u32 = 0x0110;
+const WM_COMMAND: u32 = 0x0111;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_TIMER: u32 = 0x0113;
+const STM_SETIMAGE: u32 = 0x0172;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -141,12 +159,22 @@ impl Default for GdiDcState {
 
 struct ChildControl {
     id: usize,
+    ctrl_id: i32,
     class_name: String,
     text: String,
+    style: u32,
+    ex_style: u32,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
+    visible: bool,
+    enabled: bool,
+    checked: u32,
+    pressed: bool,
+    sel_start: usize,
+    sel_end: usize,
+    scroll_bottom: bool,
     progress_pos: u32,
     progress_max: u32,
 }
@@ -313,6 +341,10 @@ struct WindowEntry {
     needs_paint: bool,
     update_dirty: bool,
     is_message_only: bool,
+    is_dialog: bool,
+    dlg_proc: usize,
+    dlg_ended: bool,
+    dlg_result: isize,
     parent_id: usize,
     rel_x: i32,
     rel_y: i32,
@@ -724,15 +756,181 @@ unsafe extern "win64" fn u32_register_class_ex_w(wc: *const WndClassExW) -> u16 
     register_class_name(name, wc_ref.lpfn_wnd_proc)
 }
 
+fn strip_win32_mnemonic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                chars.next();
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn draw_rect_outline(pixels: &mut [u32], w: u32, h: u32, r: WinRect, color: u32) {
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    fill_rect_raw(
+        pixels,
+        w,
+        h,
+        WinRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.top + 1,
+        },
+        color,
+    );
+    fill_rect_raw(
+        pixels,
+        w,
+        h,
+        WinRect {
+            left: r.left,
+            top: r.bottom - 1,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        color,
+    );
+    fill_rect_raw(
+        pixels,
+        w,
+        h,
+        WinRect {
+            left: r.left,
+            top: r.top,
+            right: r.left + 1,
+            bottom: r.bottom,
+        },
+        color,
+    );
+    fill_rect_raw(
+        pixels,
+        w,
+        h,
+        WinRect {
+            left: r.right - 1,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        color,
+    );
+}
+
+fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(8);
+    let mut lines = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in line.split(' ') {
+            if cur.is_empty() {
+                if word.chars().count() <= limit {
+                    cur.push_str(word);
+                } else {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        if chunk.chars().count() >= limit {
+                            lines.push(core::mem::take(&mut chunk));
+                        }
+                    }
+                    cur = chunk;
+                }
+            } else if cur.chars().count() + 1 + word.chars().count() <= limit {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(core::mem::take(&mut cur));
+                if word.chars().count() <= limit {
+                    cur.push_str(word);
+                } else {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        if chunk.chars().count() >= limit {
+                            lines.push(core::mem::take(&mut chunk));
+                        }
+                    }
+                    cur = chunk;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_multiline_clipped(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    rect: WinRect,
+    text: &str,
+    fg: u32,
+    px_height: u32,
+    scroll_bottom: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let pad_x = 6i32;
+    let pad_y = 4i32;
+    let inner_w = (rect.right - rect.left - pad_x * 2).max(16);
+    let inner_h = (rect.bottom - rect.top - pad_y * 2).max(12);
+    let char_w = ((px_height as i32) * 6 / 10).max(7);
+    let line_h = (px_height as i32 + 3).max(12);
+    let max_chars = (inner_w / char_w).max(6) as usize;
+    let max_lines = (inner_h / line_h).max(1) as usize;
+
+    let lines = wrap_text_lines(text, max_chars);
+    let start_idx = if scroll_bottom && lines.len() > max_lines {
+        lines.len() - max_lines
+    } else {
+        0
+    };
+
+    for (row, line) in lines.iter().skip(start_idx).take(max_lines).enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let tx = rect.left + pad_x;
+        let ty = rect.top + pad_y + (row as i32) * line_h;
+        if ty + line_h > rect.bottom {
+            break;
+        }
+        let clipped: String = line.chars().take(max_chars).collect();
+        if !fonts::draw_text_aa(pixels, w, h, tx, ty, &clipped, fg, px_height, false) {
+            draw_text_raw(pixels, w, h, tx, ty, &clipped, fg, None, 1);
+        }
+    }
+}
+
 fn render_child_controls(win: &mut WindowEntry) {
-    if win.children.is_empty() {
+    if win.children.is_empty() && !win.is_dialog {
         return;
     }
     let w = win.wayland.width;
     let h = win.wayland.height;
     let pixels = win.wayland.pixels_mut();
 
-    // Clean dark Win32 dialog background + 1px accent border
+    // Clean dark Win32 dialog background + 1px accent bar + subtle frame border
     fill_rect_raw(
         pixels,
         w,
@@ -744,6 +942,18 @@ fn render_child_controls(win: &mut WindowEntry) {
             bottom: h as i32,
         },
         0xFF1B_2838,
+    );
+    draw_rect_outline(
+        pixels,
+        w,
+        h,
+        WinRect {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        },
+        0xFF31_465C,
     );
     fill_rect_raw(
         pixels,
@@ -758,41 +968,120 @@ fn render_child_controls(win: &mut WindowEntry) {
         0xFF66_C0F4,
     );
 
-    if !win.title.is_empty()
+    let top_clear = !win.is_dialog || win.children.iter().all(|c| !c.visible || c.y >= 24);
+    if top_clear
+        && !win.title.is_empty()
         && !fonts::draw_text_aa(pixels, w, h, 15, 6, &win.title, 0xFF66_C0F4, 15, true)
     {
         draw_text_raw(pixels, w, h, 14, 6, &win.title, 0xFF66_C0F4, None, 1);
     }
 
     for c in &win.children {
+        if !c.visible {
+            continue;
+        }
         let rect = WinRect {
             left: c.x,
             top: c.y,
             right: c.x + c.w,
             bottom: c.y + c.h,
         };
-        if c.class_name.contains("button") {
-            fill_rect_raw(pixels, w, h, rect, 0xFF2A_475E);
-            fill_rect_raw(
-                pixels,
-                w,
-                h,
-                WinRect {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.top + 1,
-                },
-                0xFF66_C0F4,
-            );
-            let (tw, th) =
-                fonts::measure_text_aa(&c.text, 13, false).unwrap_or((c.text.len() as i32 * 8, 13));
-            let tx = rect.left + ((c.w - tw) / 2).max(4);
-            let ty = rect.top + ((c.h - th) / 2).max(2);
-            if !fonts::draw_text_aa(pixels, w, h, tx, ty, &c.text, 0xFFFF_FFFF, 13, false) {
-                draw_text_raw(pixels, w, h, tx, ty, &c.text, 0xFFFF_FFFF, None, 1);
+        let lc = c.class_name.to_ascii_lowercase();
+        if lc.contains("button") {
+            let btn_type = c.style & 0x0F;
+            let label = strip_win32_mnemonic(&c.text);
+            let fg = if c.enabled { 0xFFFF_FFFF } else { 0xFF7B_8D9E };
+            if matches!(btn_type, 0x02 | 0x03 | 0x05 | 0x06 | 0x04 | 0x09) {
+                // Checkbox or Radio button
+                let box_sz = 14i32;
+                let bx = rect.left + 2;
+                let by = rect.top + ((c.h - box_sz) / 2).max(0);
+                let box_rect = WinRect {
+                    left: bx,
+                    top: by,
+                    right: bx + box_sz,
+                    bottom: by + box_sz,
+                };
+                fill_rect_raw(pixels, w, h, box_rect, 0xFF10_1822);
+                draw_rect_outline(
+                    pixels,
+                    w,
+                    h,
+                    box_rect,
+                    if c.enabled { 0xFF66_C0F4 } else { 0xFF47_596B },
+                );
+                if c.checked != 0 {
+                    fill_rect_raw(
+                        pixels,
+                        w,
+                        h,
+                        WinRect {
+                            left: bx + 3,
+                            top: by + 3,
+                            right: bx + box_sz - 3,
+                            bottom: by + box_sz - 3,
+                        },
+                        0xFF66_C0F4,
+                    );
+                }
+                let tx = bx + box_sz + 6;
+                let ty = rect.top + ((c.h - 13) / 2).max(0);
+                if !fonts::draw_text_aa(pixels, w, h, tx, ty, &label, fg, 13, false) {
+                    draw_text_raw(pixels, w, h, tx, ty, &label, fg, None, 1);
+                }
+            } else if btn_type == 0x07 {
+                // GroupBox
+                draw_rect_outline(pixels, w, h, rect, 0xFF3A_506B);
+                if !label.is_empty() {
+                    let tx = rect.left + 8;
+                    let ty = rect.top + 2;
+                    if !fonts::draw_text_aa(pixels, w, h, tx, ty, &label, 0xFF9E_B8CF, 12, false) {
+                        draw_text_raw(pixels, w, h, tx, ty, &label, 0xFF9E_B8CF, None, 1);
+                    }
+                }
+            } else {
+                // PushButton / DefPushButton
+                let bg = if !c.enabled {
+                    0xFF1E_2A36
+                } else if c.pressed {
+                    0xFF1B_374D
+                } else if btn_type == 0x01 || c.ctrl_id == 1 {
+                    0xFF2E_5270
+                } else {
+                    0xFF2A_475E
+                };
+                let border = if !c.enabled {
+                    0xFF3B_4D5E
+                } else if btn_type == 0x01 || c.ctrl_id == 1 {
+                    0xFF66_C0F4
+                } else {
+                    0xFF4B_7496
+                };
+                fill_rect_raw(pixels, w, h, rect, bg);
+                draw_rect_outline(pixels, w, h, rect, border);
+                let (tw, th) = fonts::measure_text_aa(&label, 13, false)
+                    .unwrap_or((label.len() as i32 * 8, 13));
+                let tx = rect.left + ((c.w - tw) / 2).max(4);
+                let ty = rect.top + ((c.h - th) / 2).max(2);
+                if !fonts::draw_text_aa(pixels, w, h, tx, ty, &label, fg, 13, false) {
+                    draw_text_raw(pixels, w, h, tx, ty, &label, fg, None, 1);
+                }
             }
-        } else if c.class_name.contains("progress") {
+        } else if lc.contains("edit") || lc.contains("richedit") || lc.contains("listbox") {
+            fill_rect_raw(pixels, w, h, rect, 0xFF10_1822);
+            draw_rect_outline(pixels, w, h, rect, 0xFF3A_506B);
+            draw_multiline_clipped(pixels, w, h, rect, &c.text, 0xFFDCE7F2, 13, c.scroll_bottom);
+        } else if lc.contains("combobox") {
+            fill_rect_raw(pixels, w, h, rect, 0xFF10_1822);
+            draw_rect_outline(pixels, w, h, rect, 0xFF3A_506B);
+            if !c.text.is_empty() {
+                let tx = rect.left + 6;
+                let ty = rect.top + ((c.h - 13) / 2).max(2);
+                if !fonts::draw_text_aa(pixels, w, h, tx, ty, &c.text, 0xFFE5_EEF5, 13, false) {
+                    draw_text_raw(pixels, w, h, tx, ty, &c.text, 0xFFE5_EEF5, None, 1);
+                }
+            }
+        } else if lc.contains("progress") {
             fill_rect_raw(pixels, w, h, rect, 0xFF10_1822);
             let max_v = c.progress_max.max(1);
             let pct = if c.progress_pos > 0 {
@@ -813,13 +1102,22 @@ fn render_child_controls(win: &mut WindowEntry) {
                 },
                 0xFF66_C0F4,
             );
+        } else if lc.contains("static") && (c.style & 0x1F) == 0x0E {
+            // SS_BITMAP image placeholder panel
+            fill_rect_raw(pixels, w, h, rect, 0xFF14_202E);
+            draw_rect_outline(pixels, w, h, rect, 0xFF2B_4159);
         } else if !c.text.is_empty() {
-            let tx = rect.left.max(15);
-            let ty = rect.top + 4;
-            if !fonts::draw_text_aa(pixels, w, h, tx, ty, &c.text, 0xFFE5_EEF5, 14, false) {
-                draw_text_raw(pixels, w, h, tx, ty, &c.text, 0xFFE5_EEF5, None, 1);
-            }
+            let label = strip_win32_mnemonic(&c.text);
+            draw_multiline_clipped(pixels, w, h, rect, &label, 0xFFE5_EEF5, 13, false);
         }
+    }
+    if let Some(ref mut fb) = win.shm_fb {
+        let src = win.wayland.pixels_mut();
+        let dst = fb.pixels_mut();
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        fb.bump_seq();
+        win.last_fb_seq = fb.seq();
     }
     win.wayland.present();
 }
@@ -890,12 +1188,22 @@ unsafe extern "win64" fn u32_create_window_ex_w(
                 st.next_hwnd += 1;
                 pwin.children.push(ChildControl {
                     id,
+                    ctrl_id: (menu as usize) as i32,
                     class_name: cname.clone(),
                     text: title.clone(),
+                    style,
+                    ex_style,
                     x: x.max(0),
                     y: y.max(0),
                     w: w as i32,
                     h: h as i32,
+                    visible: (style & 0x1000_0000) != 0,
+                    enabled: (style & 0x0800_0000) == 0,
+                    checked: 0,
+                    pressed: false,
+                    sel_start: 0,
+                    sel_end: 0,
+                    scroll_bottom: false,
                     progress_pos: 0,
                     progress_max: 100,
                 });
@@ -956,6 +1264,10 @@ unsafe extern "win64" fn u32_create_window_ex_w(
                 needs_paint: true,
                 update_dirty: true,
                 is_message_only,
+                is_dialog: false,
+                dlg_proc: 0,
+                dlg_ended: false,
+                dlg_result: 0,
                 parent_id: eff_parent,
                 rel_x: if is_ws_child { x.max(0) } else { 0 },
                 rel_y: if is_ws_child { y.max(0) } else { 0 },
@@ -984,6 +1296,9 @@ unsafe extern "win64" fn u32_create_window_ex_w(
         }
         st.wnd_longs.insert((id, -16), style as isize);
         st.wnd_longs.insert((id, -20), ex_style as isize);
+        if is_ws_child && !menu.is_null() {
+            st.wnd_longs.insert((id, -12), menu as isize);
+        }
         (id, proc, is_wl)
     });
 
@@ -1151,8 +1466,24 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
     const WS_VISIBLE: isize = 0x1000_0000;
     let id = hwnd as usize;
     let promoted = with_user32(|st| {
+        if !st.windows.contains_key(&id)
+            && let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get_mut(&pid)
+        {
+            if let Some(c) = pwin.children.iter_mut().find(|c| c.id == id) {
+                c.visible = cmd != 0;
+            }
+            pwin.needs_paint = true;
+            render_child_controls(pwin);
+            return None;
+        }
         let cur_style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
-        let decorated = style_wants_ssd(cur_style);
+        let is_dlg = st.windows.get(&id).is_some_and(|w| w.is_dialog);
+        let decorated = if is_dlg {
+            ((cur_style as u32) & 0x00C0_0000) == 0x00C0_0000
+        } else {
+            style_wants_ssd(cur_style)
+        };
         if let Some(style) = st.wnd_longs.get_mut(&(id, -16)) {
             if cmd == 0 {
                 *style &= !WS_VISIBLE;
@@ -1219,7 +1550,7 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                     win.update_dirty = true;
                     st.active_hwnd = id;
                     st.focus_hwnd = id;
-                    if !win.children.is_empty() {
+                    if !win.children.is_empty() || win.is_dialog {
                         render_child_controls(win);
                     }
                     return Some((win.title.clone(), win.wayland.width, win.wayland.height));
@@ -1234,7 +1565,7 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                 }
             }
             win.needs_paint = true;
-            if !win.children.is_empty() {
+            if !win.children.is_empty() || win.is_dialog {
                 render_child_controls(win);
             }
         }
@@ -1248,12 +1579,10 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
     1
 }
 
-unsafe extern "win64" fn u32_set_window_text_w(hwnd: *mut c_void, text: *const u16) -> i32 {
-    let _g = SudGuard::enter();
-    let s = unsafe { read_wide_cstr(text, 512) };
-    let id = hwnd as usize;
+fn set_hwnd_text(id: usize, s: String) -> i32 {
     if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        eprintln!("[glassbone-gui] SetWindowTextW(HWND=0x{id:x}, '{s}')");
+        let preview: String = s.chars().take(120).collect();
+        eprintln!("[glassbone-gui] SetWindowText(HWND=0x{id:x}, '{preview}')");
     }
     with_user32(|st| {
         if let Some(win) = st.windows.get_mut(&id) {
@@ -1261,17 +1590,214 @@ unsafe extern "win64" fn u32_set_window_text_w(hwnd: *mut c_void, text: *const u
             win.title = s;
             win.needs_paint = true;
             render_child_controls(win);
+            1
         } else if let Some(&pid) = st.child_to_parent.get(&id)
             && let Some(pwin) = st.windows.get_mut(&pid)
         {
             if let Some(c) = pwin.children.iter_mut().find(|c| c.id == id) {
+                let len = s.chars().count();
                 c.text = s;
+                c.sel_start = len;
+                c.sel_end = len;
+                c.scroll_bottom = false;
             }
             pwin.needs_paint = true;
             render_child_controls(pwin);
+            1
+        } else {
+            0
+        }
+    })
+}
+
+fn get_hwnd_text_in_state(st: &User32State, id: usize) -> String {
+    if let Some(win) = st.windows.get(&id) {
+        return win.title.clone();
+    }
+    if let Some(&pid) = st.child_to_parent.get(&id)
+        && let Some(pwin) = st.windows.get(&pid)
+        && let Some(c) = pwin.children.iter().find(|c| c.id == id)
+    {
+        return c.text.clone();
+    }
+    String::new()
+}
+
+unsafe extern "win64" fn u32_set_window_text_w(hwnd: *mut c_void, text: *const u16) -> i32 {
+    let _g = SudGuard::enter();
+    let s = unsafe { read_wide_cstr(text, 65536) };
+    set_hwnd_text(hwnd as usize, s)
+}
+
+fn send_message_impl(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize, is_ansi: bool) -> isize {
+    let id = hwnd as usize;
+    if msg == WM_SETTEXT {
+        let s = if is_ansi {
+            unsafe { read_ansi_cstr(lp as *const u8, 65536) }
+        } else {
+            unsafe { read_wide_cstr(lp as *const u16, 65536) }
+        };
+        return set_hwnd_text(id, s) as isize;
+    }
+    if msg == WM_GETTEXT {
+        let cap = wp;
+        if cap == 0 || lp == 0 {
+            return 0;
+        }
+        let s = with_user32(|st| get_hwnd_text_in_state(st, id));
+        return if is_ansi {
+            unsafe { crate::runtime::write_ansi_cstr(lp as *mut u8, cap, &s) as isize }
+        } else {
+            unsafe { crate::runtime::write_wide_cstr(lp as *mut u16, cap, &s) as isize }
+        };
+    }
+    if msg == WM_GETTEXTLENGTH {
+        let s = with_user32(|st| get_hwnd_text_in_state(st, id));
+        return if is_ansi {
+            s.len() as isize
+        } else {
+            s.encode_utf16().count() as isize
+        };
+    }
+
+    // Handle messages sent directly to built-in child controls (Button, Edit, Static, ProgressBar)
+    let child_parent = with_user32(|st| {
+        if !st.windows.contains_key(&id) {
+            st.child_to_parent.get(&id).copied()
+        } else {
+            None
         }
     });
-    1
+    if let Some(pid) = child_parent {
+        if msg == BM_CLICK {
+            let click_info = with_user32(|st| {
+                let pwin = st.windows.get_mut(&pid)?;
+                let c = pwin.children.iter_mut().find(|c| c.id == id)?;
+                let btn_type = c.style & 0x0F;
+                if matches!(btn_type, 0x03 | 0x06) {
+                    c.checked = u32::from(c.checked == 0);
+                }
+                let ctrl_id = c.ctrl_id;
+                render_child_controls(pwin);
+                Some(ctrl_id)
+            });
+            if let Some(ctrl_id) = click_info {
+                return send_message_impl(
+                    pid as *mut c_void,
+                    WM_COMMAND,
+                    (ctrl_id as u16) as usize,
+                    id as isize,
+                    false,
+                );
+            }
+            return 0;
+        }
+        return with_user32(|st| {
+            let Some(pwin) = st.windows.get_mut(&pid) else {
+                return 0;
+            };
+            let Some(c) = pwin.children.iter_mut().find(|c| c.id == id) else {
+                return 0;
+            };
+            match msg {
+                EM_GETSEL => {
+                    if wp != 0 {
+                        unsafe { *(wp as *mut u32) = c.sel_start as u32 };
+                    }
+                    if lp != 0 {
+                        unsafe { *(lp as *mut u32) = c.sel_end as u32 };
+                    }
+                    (((c.sel_end & 0xFFFF) << 16) | (c.sel_start & 0xFFFF)) as isize
+                }
+                EM_SETSEL => {
+                    let len = c.text.chars().count();
+                    let s = wp as i32;
+                    let e = lp as i32;
+                    if s < 0 {
+                        c.sel_start = len;
+                        c.sel_end = len;
+                    } else {
+                        let ss = (s as usize).min(len);
+                        let ee = if e < 0 { len } else { (e as usize).min(len) };
+                        c.sel_start = ss.min(ee);
+                        c.sel_end = ss.max(ee);
+                    }
+                    0
+                }
+                EM_REPLACESEL => {
+                    let repl = if lp == 0 {
+                        String::new()
+                    } else if is_ansi {
+                        unsafe { read_ansi_cstr(lp as *const u8, 65536) }
+                    } else {
+                        unsafe { read_wide_cstr(lp as *const u16, 65536) }
+                    };
+                    let chars: Vec<char> = c.text.chars().collect();
+                    let len = chars.len();
+                    let s = c.sel_start.min(len);
+                    let e = c.sel_end.min(len).max(s);
+                    let mut next = String::with_capacity(c.text.len() + repl.len());
+                    for &ch in &chars[..s] {
+                        next.push(ch);
+                    }
+                    next.push_str(&repl);
+                    let new_pos = s + repl.chars().count();
+                    for &ch in &chars[e..] {
+                        next.push(ch);
+                    }
+                    if !repl.is_empty() {
+                        let line_preview = repl.trim();
+                        if !line_preview.is_empty() {
+                            eprintln!("[glassbone-dlg-edit] ctrl={}: {line_preview}", c.ctrl_id);
+                        }
+                    }
+                    c.text = next;
+                    c.sel_start = new_pos;
+                    c.sel_end = new_pos;
+                    c.scroll_bottom = true;
+                    pwin.needs_paint = true;
+                    render_child_controls(pwin);
+                    0
+                }
+                EM_LINESCROLL | EM_SCROLLCARET => 1,
+                EM_GETLINECOUNT => c.text.split('\n').count().max(1) as isize,
+                EM_LIMITTEXT | WM_SETFONT | STM_SETIMAGE => 0,
+                BM_GETCHECK => c.checked as isize,
+                BM_SETCHECK => {
+                    c.checked = wp as u32;
+                    pwin.needs_paint = true;
+                    render_child_controls(pwin);
+                    0
+                }
+                0x0402 | 0x0406 => {
+                    // PBM_SETPOS / PBM_SETRANGE32
+                    if msg == 0x0402 {
+                        c.progress_pos = wp as u32;
+                    } else if lp > 0 {
+                        c.progress_max = lp as u32;
+                    }
+                    render_child_controls(pwin);
+                    0
+                }
+                _ => 0,
+            }
+        });
+    }
+
+    let info = with_user32(|st| {
+        st.windows
+            .get(&id)
+            .map(|w| (w.is_dialog, w.wnd_proc, w.dlg_proc))
+    });
+    if let Some((is_dialog, wnd_proc, _dlg_proc)) = info {
+        if is_dialog {
+            return dispatch_dialog_message(hwnd, msg, wp, lp);
+        }
+        if wnd_proc != 0 {
+            return call_wnd_proc(wnd_proc, hwnd, msg, wp, lp);
+        }
+    }
+    0
 }
 
 unsafe extern "win64" fn u32_send_message_w(
@@ -1281,36 +1807,17 @@ unsafe extern "win64" fn u32_send_message_w(
     lp: isize,
 ) -> isize {
     let _g = SudGuard::enter();
-    let id = hwnd as usize;
-    if msg == 0x000C {
-        // WM_SETTEXT
-        return unsafe { u32_set_window_text_w(hwnd, lp as *const u16) as isize };
-    }
-    if msg == 0x0402 || msg == 0x0406 {
-        // PBM_SETPOS / PBM_SETRANGE32
-        with_user32(|st| {
-            if let Some(&pid) = st.child_to_parent.get(&id)
-                && let Some(pwin) = st.windows.get_mut(&pid)
-            {
-                if let Some(c) = pwin.children.iter_mut().find(|c| c.id == id) {
-                    if msg == 0x0402 {
-                        c.progress_pos = wp as u32;
-                    } else if lp > 0 {
-                        c.progress_max = lp as u32;
-                    }
-                }
-                render_child_controls(pwin);
-            }
-        });
-        return 0;
-    }
-    let proc = with_user32(|st| st.windows.get(&id).map(|w| w.wnd_proc));
-    if let Some(p) = proc
-        && p != 0
-    {
-        return call_wnd_proc(p, hwnd, msg, wp, lp);
-    }
-    0
+    send_message_impl(hwnd, msg, wp, lp, false)
+}
+
+unsafe extern "win64" fn u32_send_message_a(
+    hwnd: *mut c_void,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    let _g = SudGuard::enter();
+    send_message_impl(hwnd, msg, wp, lp, true)
 }
 
 fn find_deepest_child_at(st: &User32State, root_id: usize, x: i32, y: i32) -> (usize, i32, i32) {
@@ -2356,7 +2863,7 @@ unsafe extern "win64" fn u32_peek_message_w(
                     && win.needs_paint
                 {
                     win.needs_paint = false;
-                    if !win.children.is_empty() {
+                    if !win.children.is_empty() || win.is_dialog {
                         render_child_controls(win);
                     } else if win.wayland.is_wayland() {
                         let owner = win.owner_tid;
@@ -2449,39 +2956,83 @@ unsafe extern "win64" fn u32_unregister_class_w(name: *const u16, _inst: *mut c_
 
 extern "win64" fn u32_set_window_long_ptr_w(hwnd: *mut c_void, idx: i32, val: isize) -> isize {
     let _g = SudGuard::enter();
+    let id = hwnd as usize;
     with_user32(|st| {
         if idx == -4
-            && let Some(win) = st.windows.get_mut(&(hwnd as usize))
+            && let Some(win) = st.windows.get_mut(&id)
         {
             let prev = win.wnd_proc as isize;
             win.wnd_proc = val as usize;
-            st.wnd_longs.insert((hwnd as usize, idx), val);
+            st.wnd_longs.insert((id, idx), val);
             return prev;
         }
-        if idx == -16
-            && let Some(win) = st.windows.get(&(hwnd as usize))
-            && win.parent_id == 0
-            && win.wayland.is_wayland()
+        if (idx == 4 || idx == 8)
+            && let Some(win) = st.windows.get_mut(&id)
+            && win.is_dialog
         {
-            win.wayland.set_decorated(style_wants_ssd(val));
+            let prev = win.dlg_proc as isize;
+            win.dlg_proc = val as usize;
+            st.wnd_longs.insert((id, idx), val);
+            return prev;
         }
-        st.wnd_longs.insert((hwnd as usize, idx), val).unwrap_or(0)
+        if idx == -16 {
+            if let Some(win) = st.windows.get(&id)
+                && win.parent_id == 0
+                && win.wayland.is_wayland()
+            {
+                let dec = if win.is_dialog {
+                    ((val as u32) & 0x00C0_0000) == 0x00C0_0000
+                } else {
+                    style_wants_ssd(val)
+                };
+                win.wayland.set_decorated(dec);
+            } else if let Some(&pid) = st.child_to_parent.get(&id)
+                && let Some(pwin) = st.windows.get_mut(&pid)
+                && let Some(c) = pwin.children.iter_mut().find(|c| c.id == id)
+            {
+                let prev = c.style as isize;
+                c.style = val as u32;
+                c.visible = (c.style & 0x1000_0000) != 0;
+                c.enabled = (c.style & 0x0800_0000) == 0;
+                st.wnd_longs.insert((id, idx), val);
+                render_child_controls(pwin);
+                return prev;
+            }
+        }
+        st.wnd_longs.insert((id, idx), val).unwrap_or(0)
     })
 }
 
 extern "win64" fn u32_get_window_long_ptr_w(hwnd: *mut c_void, idx: i32) -> isize {
     let _g = SudGuard::enter();
+    let id = hwnd as usize;
     with_user32(|st| {
         if idx == -4
-            && let Some(win) = st.windows.get(&(hwnd as usize))
+            && let Some(win) = st.windows.get(&id)
             && win.wnd_proc != 0
         {
             return win.wnd_proc as isize;
         }
-        st.wnd_longs
-            .get(&(hwnd as usize, idx))
-            .copied()
-            .unwrap_or(0)
+        if (idx == 4 || idx == 8)
+            && let Some(win) = st.windows.get(&id)
+            && win.is_dialog
+            && win.dlg_proc != 0
+        {
+            return win.dlg_proc as isize;
+        }
+        if !st.windows.contains_key(&id)
+            && let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get(&pid)
+            && let Some(c) = pwin.children.iter().find(|c| c.id == id)
+        {
+            match idx {
+                -16 => return c.style as isize,
+                -20 => return c.ex_style as isize,
+                -12 => return c.ctrl_id as isize,
+                _ => {}
+            }
+        }
+        st.wnd_longs.get(&(id, idx)).copied().unwrap_or(0)
     })
 }
 
@@ -3267,9 +3818,64 @@ extern "win64" fn u32_is_window_visible(hwnd: *mut c_void) -> i32 {
     with_user32(|st| {
         if let Some(&s) = st.wnd_longs.get(&(id, -16)) {
             i32::from((s & WS_VISIBLE) != 0)
+        } else if let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get(&pid)
+            && let Some(c) = pwin.children.iter().find(|c| c.id == id)
+        {
+            i32::from(c.visible)
         } else {
             i32::from(read_remote_hwnd_meta(id).is_some())
         }
+    })
+}
+
+extern "win64" fn u32_enable_window(hwnd: *mut c_void, enable: i32) -> i32 {
+    let _g = SudGuard::enter();
+    const WS_DISABLED: isize = 0x0800_0000;
+    let id = hwnd as usize;
+    let want_enabled = enable != 0;
+    with_user32(|st| {
+        if !st.windows.contains_key(&id)
+            && let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get_mut(&pid)
+            && let Some(c) = pwin.children.iter_mut().find(|c| c.id == id)
+        {
+            let was_disabled = !c.enabled;
+            c.enabled = want_enabled;
+            if want_enabled {
+                c.style &= !(WS_DISABLED as u32);
+            } else {
+                c.style |= WS_DISABLED as u32;
+            }
+            pwin.needs_paint = true;
+            render_child_controls(pwin);
+            return i32::from(was_disabled);
+        }
+        let entry = st.wnd_longs.entry((id, -16)).or_insert(0);
+        let was_disabled = (*entry & WS_DISABLED) != 0;
+        if want_enabled {
+            *entry &= !WS_DISABLED;
+        } else {
+            *entry |= WS_DISABLED;
+        }
+        i32::from(was_disabled)
+    })
+}
+
+extern "win64" fn u32_is_window_enabled(hwnd: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    const WS_DISABLED: isize = 0x0800_0000;
+    let id = hwnd as usize;
+    with_user32(|st| {
+        if !st.windows.contains_key(&id)
+            && let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get(&pid)
+            && let Some(c) = pwin.children.iter().find(|c| c.id == id)
+        {
+            return i32::from(c.enabled);
+        }
+        let style = st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0);
+        i32::from((style & WS_DISABLED) == 0)
     })
 }
 
@@ -3477,12 +4083,18 @@ unsafe extern "win64" fn u32_get_client_rect(hwnd: *mut c_void, out: *mut WinRec
         return 0;
     }
     let (w, h) = with_user32(|st| {
+        let id = hwnd as usize;
         st.windows
-            .get(&(hwnd as usize))
+            .get(&id)
             .map(|win| (win.wayland.width as i32, win.wayland.height as i32))
             .or_else(|| {
-                read_remote_hwnd_meta(hwnd as usize)
-                    .map(|(_, _, _, _, rw, rh)| (rw as i32, rh as i32))
+                let &pid = st.child_to_parent.get(&id)?;
+                let pwin = st.windows.get(&pid)?;
+                let c = pwin.children.iter().find(|c| c.id == id)?;
+                Some((c.w, c.h))
+            })
+            .or_else(|| {
+                read_remote_hwnd_meta(id).map(|(_, _, _, _, rw, rh)| (rw as i32, rh as i32))
             })
             .unwrap_or((0, 0))
     });
@@ -3599,15 +4211,26 @@ extern "win64" fn u32_destroy_window(hwnd: *mut c_void) -> i32 {
     for cid in child_ids {
         u32_destroy_window(cid as *mut c_void);
     }
-    let proc = with_user32(|st| st.windows.get(&id).map(|w| w.wnd_proc));
-    if let Some(p) = proc {
-        call_wnd_proc(p, hwnd, WM_DESTROY, 0, 0);
-        call_wnd_proc(p, hwnd, WM_NCDESTROY, 0, 0);
+    let (proc, is_dlg, dlg_proc) = with_user32(|st| {
+        st.windows
+            .get(&id)
+            .map(|w| (w.wnd_proc, w.is_dialog, w.dlg_proc))
+            .unwrap_or((0, false, 0))
+    });
+    if is_dlg && dlg_proc != 0 {
+        call_wnd_proc(dlg_proc, hwnd, WM_DESTROY, 0, 0);
+    } else if proc != 0 {
+        call_wnd_proc(proc, hwnd, WM_DESTROY, 0, 0);
+        call_wnd_proc(proc, hwnd, WM_NCDESTROY, 0, 0);
     }
     with_user32(|st| {
         let (root_id, _, _) = resolve_root_window(st, id);
         close_popup_for_hwnd_in_state(st, id);
-        st.windows.remove(&id);
+        if let Some(removed) = st.windows.remove(&id) {
+            for c in removed.children {
+                st.child_to_parent.remove(&c.id);
+            }
+        }
         st.child_to_parent.remove(&id);
         if root_id != id
             && let Some(rw) = st.windows.get_mut(&root_id)
@@ -3675,9 +4298,9 @@ extern "win64" fn u32_def_window_proc_w(
 
 unsafe extern "win64" fn u32_get_message_w(
     out_msg: *mut WinMsg,
-    _hwnd_filter: *mut c_void,
-    _min: u32,
-    _max: u32,
+    hwnd_filter: *mut c_void,
+    min_msg: u32,
+    max_msg: u32,
 ) -> i32 {
     let _g = SudGuard::enter();
     if out_msg.is_null() {
@@ -3702,25 +4325,28 @@ unsafe extern "win64" fn u32_get_message_w(
                     hts.extend(drain_wayland_events_in_state(st, id));
                     if let Some(win) = st.windows.get_mut(&id)
                         && win.needs_paint
-                        && win.wayland.is_wayland()
                     {
                         win.needs_paint = false;
-                        win.update_dirty = true;
-                        let owner = win.owner_tid;
-                        st.queue.push_back(QueuedMsg {
-                            target_tid: owner,
-                            msg: WinMsg {
-                                hwnd: id as *mut c_void,
-                                message: WM_PAINT,
-                                _pad0: 0,
-                                wparam: 0,
-                                lparam: 0,
-                                time: 0,
-                                pt_x: 0,
-                                pt_y: 0,
-                                _pad1: 0,
-                            },
-                        });
+                        if !win.children.is_empty() || win.is_dialog {
+                            render_child_controls(win);
+                        } else if win.wayland.is_wayland() {
+                            win.update_dirty = true;
+                            let owner = win.owner_tid;
+                            st.queue.push_back(QueuedMsg {
+                                target_tid: owner,
+                                msg: WinMsg {
+                                    hwnd: id as *mut c_void,
+                                    message: WM_PAINT,
+                                    _pad0: 0,
+                                    wparam: 0,
+                                    lparam: 0,
+                                    time: 0,
+                                    pt_x: 0,
+                                    pt_y: 0,
+                                    _pad1: 0,
+                                },
+                            });
+                        }
                     }
                 }
             }
@@ -3731,10 +4357,18 @@ unsafe extern "win64" fn u32_get_message_w(
         }
 
         let next = with_user32(|st| {
-            if let Some(pos) = st.queue.iter().position(|qm| msg_for_tid(qm, my_tid))
+            let matches_filter = |qm: &QueuedMsg| -> bool {
+                let t_ok = msg_for_tid(qm, my_tid);
+                let h_ok = hwnd_filter.is_null() || qm.msg.hwnd == hwnd_filter;
+                let r_ok = (min_msg == 0 && max_msg == 0)
+                    || (qm.msg.message >= min_msg && qm.msg.message <= max_msg);
+                t_ok && h_ok && r_ok
+            };
+            if let Some(pos) = st.queue.iter().position(matches_filter)
                 && let Some(qm) = st.queue.remove(pos)
             {
-                return Some((qm.msg, true));
+                let keep = qm.msg.message != WM_QUIT;
+                return Some((qm.msg, keep));
             }
             if st.quit_posted || st.windows.is_empty() {
                 let q = WinMsg {
@@ -3847,8 +4481,15 @@ unsafe extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> isize {
             return 0;
         }
     }
-    let proc = with_user32(|st| st.windows.get(&(m.hwnd as usize)).map(|w| w.wnd_proc));
-    if let Some(p) = proc {
+    let target_info = with_user32(|st| {
+        st.windows
+            .get(&(m.hwnd as usize))
+            .map(|w| (w.is_dialog, w.wnd_proc))
+    });
+    if let Some((is_dialog, p)) = target_info {
+        if is_dialog {
+            return dispatch_dialog_message(m.hwnd, m.message, m.wparam, m.lparam);
+        }
         if m.message == WM_SIZE && p != 0 {
             #[repr(C)]
             struct WindowPos {
@@ -3912,30 +4553,106 @@ extern "win64" fn u32_load_cursor_w(_inst: *mut c_void, _name: *const u16) -> *m
     ptr::dangling_mut::<c_void>()
 }
 
+fn run_message_box(text: &str, caption: &str, ty: u32) -> i32 {
+    let title = if caption.is_empty() {
+        "Message"
+    } else {
+        caption
+    };
+    eprintln!("[MessageBox] [{title}] {text}");
+    let has_wayland = env::var("WAYLAND_DISPLAY").is_ok();
+    let auto_quit = with_user32(|st| st.auto_quit_after_frames.is_some());
+    if !has_wayland || auto_quit || env::var("GLASSBONE_HEADLESS").is_ok() {
+        return match ty & 0x0F {
+            3 | 4 => 6, // MB_YESNOCANCEL / MB_YESNO -> IDYES
+            _ => 1,     // IDOK
+        };
+    }
+
+    let buttons: Vec<(i32, &str)> = match ty & 0x0F {
+        1 => vec![(1, "OK"), (2, "Cancel")],
+        2 => vec![(3, "Abort"), (4, "Retry"), (5, "Ignore")],
+        3 => vec![(6, "Yes"), (7, "No"), (2, "Cancel")],
+        4 => vec![(6, "Yes"), (7, "No")],
+        5 => vec![(4, "Retry"), (2, "Cancel")],
+        _ => vec![(1, "OK")],
+    };
+
+    let dlg_w = 420u32;
+    let line_count = wrap_text_lines(text, 52).len().clamp(1, 14) as i32;
+    let text_h = (line_count * 18 + 20).max(56);
+    let dlg_h = (text_h + 64) as u32;
+    let btn_w = 82i32;
+    let btn_h = 26i32;
+    let gap = 10i32;
+    let total_bw = (buttons.len() as i32) * btn_w + ((buttons.len() as i32) - 1).max(0) * gap;
+    let mut bx = ((dlg_w as i32) - total_bw) / 2;
+    let by = text_h + 18;
+
+    let mut items = vec![ParsedDialogItem {
+        id: -1,
+        class_name: "Static".to_string(),
+        text: text.to_string(),
+        style: 0x5000_0000,
+        ex_style: 0,
+        x: 16,
+        y: 16,
+        cx: (dlg_w as i32) - 32,
+        cy: text_h - 12,
+    }];
+    for (idx, (bid, label)) in buttons.iter().enumerate() {
+        items.push(ParsedDialogItem {
+            id: *bid,
+            class_name: "Button".to_string(),
+            text: (*label).to_string(),
+            style: 0x5001_0000 | if idx == 0 { 0x01 } else { 0x00 },
+            ex_style: 0,
+            x: bx,
+            y: by,
+            cx: btn_w,
+            cy: btn_h,
+        });
+        bx += btn_w + gap;
+    }
+
+    let dlg_hwnd = create_dialog_window_raw(
+        title,
+        0x90C8_00C0, // WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+        0,
+        dlg_w,
+        dlg_h,
+        &items,
+        0,
+        true,
+    );
+    if dlg_hwnd.is_null() {
+        return 1;
+    }
+    run_modal_dialog_loop(dlg_hwnd) as i32
+}
+
 unsafe extern "win64" fn u32_message_box_a(
     _hwnd: *mut c_void,
     text: *const u8,
     caption: *const u8,
-    _ty: u32,
+    ty: u32,
 ) -> i32 {
     let _g = SudGuard::enter();
-    let t = unsafe { read_ansi_cstr(text, 2048) };
+    let t = unsafe { read_ansi_cstr(text, 4096) };
     let c = unsafe { read_ansi_cstr(caption, 256) };
-    eprintln!("[MessageBoxA] [{c}] {t}");
-    1 // IDOK
+    run_message_box(&t, &c, ty)
 }
 
 unsafe extern "win64" fn u32_message_box_w(
     _hwnd: *mut c_void,
     text: *const u16,
     caption: *const u16,
-    _ty: u32,
+    ty: u32,
 ) -> i32 {
     let _g = SudGuard::enter();
-    let t = unsafe { read_wide_cstr(text, 2048) };
+    let t = unsafe { read_wide_cstr(text, 4096) };
     let c = unsafe { read_wide_cstr(caption, 256) };
-    eprintln!("[MessageBoxW] [{c}] {t}");
-    1 // IDOK
+    run_message_box(&t, &c, ty)
 }
 
 #[repr(C)]
@@ -4043,20 +4760,32 @@ unsafe extern "win64" fn u32_create_window_ex_a(
 
 unsafe extern "win64" fn u32_set_window_text_a(hwnd: *mut c_void, text: *const u8) -> i32 {
     let _g = SudGuard::enter();
-    let s = unsafe { read_ansi_cstr(text, 512) };
-    let wide: Vec<u16> = s.encode_utf16().chain(core::iter::once(0)).collect();
-    unsafe { u32_set_window_text_w(hwnd, wide.as_ptr()) }
+    let s = unsafe { read_ansi_cstr(text, 65536) };
+    set_hwnd_text(hwnd as usize, s)
 }
 
 unsafe extern "win64" fn u32_get_window_text_w(hwnd: *mut c_void, buf: *mut u16, cap: i32) -> i32 {
     let _g = SudGuard::enter();
-    let title = with_user32(|st| {
-        st.windows
-            .get(&(hwnd as usize))
-            .map(|w| w.title.clone())
-            .unwrap_or_default()
-    });
+    let title = with_user32(|st| get_hwnd_text_in_state(st, hwnd as usize));
     unsafe { crate::runtime::write_wide_cstr(buf, cap.max(0) as usize, &title) as i32 }
+}
+
+unsafe extern "win64" fn u32_get_window_text_a(hwnd: *mut c_void, buf: *mut u8, cap: i32) -> i32 {
+    let _g = SudGuard::enter();
+    let title = with_user32(|st| get_hwnd_text_in_state(st, hwnd as usize));
+    unsafe { crate::runtime::write_ansi_cstr(buf, cap.max(0) as usize, &title) as i32 }
+}
+
+extern "win64" fn u32_get_window_text_length_w(hwnd: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    let title = with_user32(|st| get_hwnd_text_in_state(st, hwnd as usize));
+    title.encode_utf16().count() as i32
+}
+
+extern "win64" fn u32_get_window_text_length_a(hwnd: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    let title = with_user32(|st| get_hwnd_text_in_state(st, hwnd as usize));
+    title.len() as i32
 }
 
 unsafe extern "win64" fn u32_get_window_info(hwnd: *mut c_void, out: *mut u8) -> i32 {
@@ -4143,6 +4872,11 @@ unsafe extern "win64" fn u32_get_window_rect(hwnd: *mut c_void, out: *mut WinRec
                 win.wayland.width as i32,
                 win.wayland.height as i32,
             )
+        } else if let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get(&pid)
+            && let Some(c) = pwin.children.iter().find(|c| c.id == id)
+        {
+            (pwin.screen_x + c.x, pwin.screen_y + c.y, c.w, c.h)
         } else if let Some((_, _, rx, ry, rw, rh)) = read_remote_hwnd_meta(id) {
             (rx, ry, rw as i32, rh as i32)
         } else {
@@ -4335,9 +5069,18 @@ extern "win64" fn u32_release_capture() -> i32 {
 unsafe extern "win64" fn u32_get_class_name_w(hwnd: *mut c_void, buf: *mut u16, cap: i32) -> i32 {
     let _g = SudGuard::enter();
     let cn = with_user32(|st| {
+        let id = hwnd as usize;
         st.windows
-            .get(&(hwnd as usize))
+            .get(&id)
             .map(|w| w.class_name.clone())
+            .or_else(|| {
+                let &pid = st.child_to_parent.get(&id)?;
+                let pwin = st.windows.get(&pid)?;
+                pwin.children
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.class_name.clone())
+            })
             .unwrap_or_default()
     });
     unsafe { crate::runtime::write_wide_cstr(buf, cap.max(0) as usize, &cn) as i32 }
@@ -4349,9 +5092,18 @@ unsafe extern "win64" fn u32_get_class_name_a(hwnd: *mut c_void, buf: *mut u8, c
         return 0;
     }
     let cn = with_user32(|st| {
+        let id = hwnd as usize;
         st.windows
-            .get(&(hwnd as usize))
+            .get(&id)
             .map(|w| w.class_name.clone())
+            .or_else(|| {
+                let &pid = st.child_to_parent.get(&id)?;
+                let pwin = st.windows.get(&pid)?;
+                pwin.children
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.class_name.clone())
+            })
             .unwrap_or_default()
     });
     let bytes = cn.as_bytes();
@@ -5009,6 +5761,1335 @@ unsafe extern "win64" fn u32_display_config_set_device_info(_req: *const u8) -> 
     0
 }
 
+/* ---------------- Win32 PE RT_DIALOG Resource & Dialog Manager ---------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialogTemplateId {
+    Id(u16),
+    Name(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedDialogItem {
+    id: i32,
+    class_name: String,
+    text: String,
+    style: u32,
+    ex_style: u32,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedDialogTemplate {
+    is_ex: bool,
+    style: u32,
+    ex_style: u32,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    title: String,
+    items: Vec<ParsedDialogItem>,
+}
+
+#[inline]
+fn dlu_to_px_x(dlu: i32) -> i32 {
+    (dlu * 7 + 2) / 4
+}
+
+#[inline]
+fn dlu_to_px_y(dlu: i32) -> i32 {
+    (dlu * 14 + 4) / 8
+}
+
+fn ordinal_to_control_class(ord: u16) -> String {
+    match ord {
+        0x0080 => "Button".to_string(),
+        0x0081 => "Edit".to_string(),
+        0x0082 => "Static".to_string(),
+        0x0083 => "ListBox".to_string(),
+        0x0084 => "ScrollBar".to_string(),
+        0x0085 => "ComboBox".to_string(),
+        other => format!("#{other}"),
+    }
+}
+
+enum TemplateSource<'a> {
+    Slice(&'a [u8]),
+    RawPtr(*const u8, usize),
+}
+
+struct TemplateCursor<'a> {
+    src: TemplateSource<'a>,
+    off: usize,
+}
+
+impl<'a> TemplateCursor<'a> {
+    fn from_slice(data: &'a [u8]) -> Self {
+        Self {
+            src: TemplateSource::Slice(data),
+            off: 0,
+        }
+    }
+
+    unsafe fn from_ptr(ptr: *const u8, max_len: usize) -> Self {
+        Self {
+            src: TemplateSource::RawPtr(ptr, max_len),
+            off: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self.src {
+            TemplateSource::Slice(s) => s.len(),
+            TemplateSource::RawPtr(_, max_len) => max_len,
+        }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        if self.off >= self.len() {
+            return None;
+        }
+        let v = match self.src {
+            TemplateSource::Slice(s) => s[self.off],
+            TemplateSource::RawPtr(p, _) => unsafe { *p.add(self.off) },
+        };
+        self.off += 1;
+        Some(v)
+    }
+
+    fn read_u16(&mut self) -> Option<u16> {
+        let b0 = self.read_u8()?;
+        let b1 = self.read_u8()?;
+        Some(u16::from_le_bytes([b0, b1]))
+    }
+
+    fn read_i16(&mut self) -> Option<i16> {
+        Some(self.read_u16()? as i16)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b0 = self.read_u8()?;
+        let b1 = self.read_u8()?;
+        let b2 = self.read_u8()?;
+        let b3 = self.read_u8()?;
+        Some(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    fn align4(&mut self) {
+        self.off = (self.off + 3) & !3;
+    }
+
+    fn skip(&mut self, n: usize) -> bool {
+        if self.off.saturating_add(n) > self.len() {
+            return false;
+        }
+        self.off += n;
+        true
+    }
+
+    fn read_utf16_z(&mut self) -> Option<String> {
+        let mut units = Vec::new();
+        for _ in 0..4096 {
+            let w = self.read_u16()?;
+            if w == 0 {
+                return Some(String::from_utf16_lossy(&units));
+            }
+            units.push(w);
+        }
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    fn read_sz_or_ord(&mut self) -> Option<(Option<u16>, String)> {
+        let first = self.read_u16()?;
+        if first == 0x0000 {
+            return Some((None, String::new()));
+        }
+        if first == 0xFFFF {
+            let ord = self.read_u16()?;
+            return Some((Some(ord), String::new()));
+        }
+        let mut units = vec![first];
+        for _ in 0..4096 {
+            let w = self.read_u16()?;
+            if w == 0 {
+                break;
+            }
+            units.push(w);
+        }
+        Some((None, String::from_utf16_lossy(&units)))
+    }
+}
+
+fn parse_dialog_template_cursor(cur: &mut TemplateCursor<'_>) -> Option<ParsedDialogTemplate> {
+    let w0 = cur.read_u16()?;
+    let w1 = cur.read_u16()?;
+    let is_ex = w0 == 1 && w1 == 0xFFFF;
+
+    let (style, ex_style, cdit, x, y, cx, cy) = if is_ex {
+        let _help_id = cur.read_u32()?;
+        let ex_style = cur.read_u32()?;
+        let style = cur.read_u32()?;
+        let cdit = cur.read_u16()?;
+        let x = cur.read_i16()? as i32;
+        let y = cur.read_i16()? as i32;
+        let cx = cur.read_i16()? as i32;
+        let cy = cur.read_i16()? as i32;
+        (style, ex_style, cdit, x, y, cx, cy)
+    } else {
+        let style = (w0 as u32) | ((w1 as u32) << 16);
+        let ex_style = cur.read_u32()?;
+        let cdit = cur.read_u16()?;
+        let x = cur.read_i16()? as i32;
+        let y = cur.read_i16()? as i32;
+        let cx = cur.read_i16()? as i32;
+        let cy = cur.read_i16()? as i32;
+        (style, ex_style, cdit, x, y, cx, cy)
+    };
+
+    // Menu, window class, title
+    let _menu = cur.read_sz_or_ord()?;
+    let _wnd_class = cur.read_sz_or_ord()?;
+    let title = cur.read_utf16_z()?;
+
+    // DS_SETFONT (0x40) / DS_SHELLFONT (0x48 = 0x40 | 0x08)
+    const DS_SETFONT: u32 = 0x0040;
+    if (style & DS_SETFONT) != 0 {
+        let _pointsize = cur.read_u16()?;
+        if is_ex {
+            let _weight = cur.read_u16()?;
+            let _italic = cur.read_u8()?;
+            let _charset = cur.read_u8()?;
+        }
+        let _typeface = cur.read_utf16_z()?;
+    }
+
+    let mut items = Vec::with_capacity((cdit as usize).min(256));
+    for _ in 0..(cdit as usize).min(256) {
+        cur.align4();
+        let (item_style, item_ex, ix, iy, icx, icy, item_id) = if is_ex {
+            let _help_id = cur.read_u32()?;
+            let item_ex = cur.read_u32()?;
+            let item_style = cur.read_u32()?;
+            let ix = cur.read_i16()? as i32;
+            let iy = cur.read_i16()? as i32;
+            let icx = cur.read_i16()? as i32;
+            let icy = cur.read_i16()? as i32;
+            let item_id = cur.read_u32()? as i32;
+            (item_style, item_ex, ix, iy, icx, icy, item_id)
+        } else {
+            let item_style = cur.read_u32()?;
+            let item_ex = cur.read_u32()?;
+            let ix = cur.read_i16()? as i32;
+            let iy = cur.read_i16()? as i32;
+            let icx = cur.read_i16()? as i32;
+            let icy = cur.read_i16()? as i32;
+            let raw_id = cur.read_u16()?;
+            let item_id = if raw_id == 0xFFFF { -1 } else { raw_id as i32 };
+            (item_style, item_ex, ix, iy, icx, icy, item_id)
+        };
+
+        let (cls_ord, cls_str) = cur.read_sz_or_ord()?;
+        let class_name = if let Some(ord) = cls_ord {
+            ordinal_to_control_class(ord)
+        } else if !cls_str.is_empty() {
+            cls_str
+        } else {
+            "Static".to_string()
+        };
+
+        let (txt_ord, txt_str) = cur.read_sz_or_ord()?;
+        let text = if let Some(_ord) = txt_ord {
+            // Resource ordinal (e.g. SS_BITMAP image ID) - keep display text empty
+            String::new()
+        } else {
+            txt_str
+        };
+
+        let extra_count = cur.read_u16()? as usize;
+        if extra_count > 0 && !cur.skip(extra_count) {
+            break;
+        }
+
+        items.push(ParsedDialogItem {
+            id: item_id,
+            class_name,
+            text,
+            style: item_style,
+            ex_style: item_ex,
+            x: ix,
+            y: iy,
+            cx: icx,
+            cy: icy,
+        });
+    }
+
+    Some(ParsedDialogTemplate {
+        is_ex,
+        style,
+        ex_style,
+        x,
+        y,
+        cx,
+        cy,
+        title,
+        items,
+    })
+}
+
+fn parse_dialog_template_bytes(data: &[u8]) -> Option<ParsedDialogTemplate> {
+    let mut cur = TemplateCursor::from_slice(data);
+    parse_dialog_template_cursor(&mut cur)
+}
+
+unsafe fn parse_dialog_template_ptr(ptr: *const u8) -> Option<ParsedDialogTemplate> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut cur = unsafe { TemplateCursor::from_ptr(ptr, 65536) };
+    parse_dialog_template_cursor(&mut cur)
+}
+
+fn read_le_u16(slice: &[u8], off: usize) -> Option<u16> {
+    let b = slice.get(off..off + 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_le_u32(slice: &[u8], off: usize) -> Option<u32> {
+    let b = slice.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_rsrc_dir_string(image: &[u8], rsrc_rva: usize, str_off: usize) -> Option<String> {
+    let abs = rsrc_rva.checked_add(str_off)?;
+    let len = read_le_u16(image, abs)? as usize;
+    let bytes = image.get(abs + 2..abs + 2 + len * 2)?;
+    let mut units = Vec::with_capacity(len);
+    for &[b0, b1] in bytes.as_chunks::<2>().0 {
+        units.push(u16::from_le_bytes([b0, b1]));
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn rsrc_dir_find_entry(
+    image: &[u8],
+    rsrc_rva: usize,
+    dir_off: usize,
+    want: &DialogTemplateId,
+) -> Option<u32> {
+    let dir_abs = rsrc_rva.checked_add(dir_off)?;
+    let num_named = read_le_u16(image, dir_abs + 12)? as usize;
+    let num_id = read_le_u16(image, dir_abs + 14)? as usize;
+    let total = (num_named + num_id).min(4096);
+    for i in 0..total {
+        let e_abs = dir_abs + 16 + i * 8;
+        let name_or_id = read_le_u32(image, e_abs)?;
+        let data_or_sub = read_le_u32(image, e_abs + 4)?;
+        let matched = match want {
+            DialogTemplateId::Id(id) => {
+                (name_or_id & 0x8000_0000) == 0 && (name_or_id & 0xFFFF) as u16 == *id
+            }
+            DialogTemplateId::Name(want_name) => {
+                if (name_or_id & 0x8000_0000) != 0 {
+                    read_rsrc_dir_string(image, rsrc_rva, (name_or_id & 0x7FFF_FFFF) as usize)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(want_name))
+                } else if let Some(num) = want_name
+                    .strip_prefix('#')
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    (name_or_id & 0xFFFF) as u16 == num
+                } else {
+                    false
+                }
+            }
+        };
+        if matched {
+            return Some(data_or_sub);
+        }
+    }
+    None
+}
+
+fn find_dialog_resource_in_image<'a>(
+    image: &'a [u8],
+    template: &DialogTemplateId,
+) -> Option<&'a [u8]> {
+    if image.len() < 0x40 || &image[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = read_le_u32(image, 0x3C)? as usize;
+    if image.get(pe_off..pe_off + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let opt_off = pe_off + 24;
+    let magic = read_le_u16(image, opt_off)?;
+    let (num_dd_off, dd_off) = match magic {
+        0x010B => (opt_off + 92, opt_off + 96),   // PE32
+        0x020B => (opt_off + 108, opt_off + 112), // PE32+
+        _ => return None,
+    };
+    let num_dd = read_le_u32(image, num_dd_off)?;
+    if num_dd <= 2 {
+        return None;
+    }
+    // DataDirectory[2] = IMAGE_DIRECTORY_ENTRY_RESOURCE
+    let rsrc_rva = read_le_u32(image, dd_off + 16)? as usize;
+    let rsrc_size = read_le_u32(image, dd_off + 20)? as usize;
+    if rsrc_rva == 0 || rsrc_size < 16 || rsrc_rva.checked_add(rsrc_size)? > image.len() {
+        return None;
+    }
+
+    // Level 1: RT_DIALOG (5)
+    let type_entry = rsrc_dir_find_entry(image, rsrc_rva, 0, &DialogTemplateId::Id(5))?;
+    if (type_entry & 0x8000_0000) == 0 {
+        return None;
+    }
+    let name_dir_off = (type_entry & 0x7FFF_FFFF) as usize;
+
+    // Level 2: Template ID or Name
+    let name_entry = rsrc_dir_find_entry(image, rsrc_rva, name_dir_off, template)?;
+
+    // Level 3: Language directory -> prefer en-US (0x0409), else primary English, else first leaf
+    let data_entry_off = if (name_entry & 0x8000_0000) != 0 {
+        let lang_dir_off = (name_entry & 0x7FFF_FFFF) as usize;
+        let lang_abs = rsrc_rva.checked_add(lang_dir_off)?;
+        let num_named = read_le_u16(image, lang_abs + 12)? as usize;
+        let num_id = read_le_u16(image, lang_abs + 14)? as usize;
+        let total = (num_named + num_id).min(256);
+        let mut best: Option<(u8, u32)> = None;
+        for i in 0..total {
+            let e_abs = lang_abs + 16 + i * 8;
+            let lang_id = read_le_u32(image, e_abs)?;
+            let dto = read_le_u32(image, e_abs + 4)?;
+            if (dto & 0x8000_0000) != 0 {
+                continue;
+            }
+            let prio = if lang_id == 0x0409 {
+                3
+            } else if (lang_id & 0x03FF) == 0x0009 {
+                2
+            } else {
+                1
+            };
+            if best.is_none_or(|(bp, _)| prio > bp) {
+                best = Some((prio, dto));
+            }
+        }
+        best?.1 as usize
+    } else {
+        name_entry as usize
+    };
+
+    let data_abs = rsrc_rva.checked_add(data_entry_off)?;
+    let data_rva = read_le_u32(image, data_abs)? as usize;
+    let data_size = read_le_u32(image, data_abs + 4)? as usize;
+    image.get(data_rva..data_rva.checked_add(data_size)?)
+}
+
+fn find_dialog_resource_at_base(
+    hinstance: *mut c_void,
+    template: &DialogTemplateId,
+) -> Option<Vec<u8>> {
+    let base = if (hinstance as usize) >= 0x10000 {
+        hinstance as usize
+    } else {
+        crate::runtime::MAIN_IMAGE_BASE.load(Ordering::Acquire) as usize
+    };
+    if base < 0x10000 {
+        return None;
+    }
+    unsafe {
+        let hdr = core::slice::from_raw_parts(base as *const u8, 0x1000);
+        if &hdr[0..2] != b"MZ" {
+            return None;
+        }
+        let pe_off = read_le_u32(hdr, 0x3C)? as usize;
+        if pe_off > 0x0F00 || hdr.get(pe_off..pe_off + 4)? != b"PE\0\0" {
+            return None;
+        }
+        let opt_off = pe_off + 24;
+        let magic = read_le_u16(hdr, opt_off)?;
+        if magic != 0x010B && magic != 0x020B {
+            return None;
+        }
+        let size_of_image = read_le_u32(hdr, opt_off + 56)? as usize;
+        if !(0x1000..=512 * 1024 * 1024).contains(&size_of_image) {
+            return None;
+        }
+        let image = core::slice::from_raw_parts(base as *const u8, size_of_image);
+        find_dialog_resource_in_image(image, template).map(|s| s.to_vec())
+    }
+}
+
+fn template_id_from_wide(lp_template: *const u16) -> DialogTemplateId {
+    let raw = lp_template as usize;
+    if raw < 0x10000 {
+        DialogTemplateId::Id(raw as u16)
+    } else {
+        DialogTemplateId::Name(unsafe { read_wide_cstr(lp_template, 256) })
+    }
+}
+
+fn template_id_from_ansi(lp_template: *const u8) -> DialogTemplateId {
+    let raw = lp_template as usize;
+    if raw < 0x10000 {
+        DialogTemplateId::Id(raw as u16)
+    } else {
+        DialogTemplateId::Name(unsafe { read_ansi_cstr(lp_template, 256) })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_dialog_window_raw(
+    title: &str,
+    style: u32,
+    ex_style: u32,
+    px_w: u32,
+    px_h: u32,
+    items: &[ParsedDialogItem],
+    dlg_proc: usize,
+    coords_are_pixels: bool,
+) -> *mut c_void {
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_DISABLED: u32 = 0x0800_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    let w = px_w.clamp(120, 1600);
+    let h = px_h.clamp(60, 1200);
+    let show_now = (style & WS_VISIBLE) != 0;
+    let decorated = (style & WS_CAPTION) == WS_CAPTION;
+
+    let (hwnd_id, is_wl, child_count) = with_user32(|st| {
+        let id = st.next_hwnd;
+        st.next_hwnd += 1;
+        let wayland = if show_now {
+            WaylandWindow::create_with_decorations(title, w, h, decorated)
+        } else {
+            WaylandWindow::create_headless(w, h)
+        };
+        let is_wl = wayland.is_wayland();
+        let shm_fb = ShmFb::create(id, w, h);
+
+        let mut children = Vec::with_capacity(items.len());
+        for item in items {
+            let cid = st.next_hwnd;
+            st.next_hwnd += 1;
+            let (cx, cy, cw, ch) = if coords_are_pixels {
+                (item.x, item.y, item.cx, item.cy)
+            } else {
+                (
+                    dlu_to_px_x(item.x),
+                    dlu_to_px_y(item.y),
+                    dlu_to_px_x(item.cx),
+                    dlu_to_px_y(item.cy),
+                )
+            };
+            let text_len = item.text.chars().count();
+            children.push(ChildControl {
+                id: cid,
+                ctrl_id: item.id,
+                class_name: item.class_name.clone(),
+                text: item.text.clone(),
+                style: item.style,
+                ex_style: item.ex_style,
+                x: cx.max(0),
+                y: cy.max(0),
+                w: cw.max(12),
+                h: ch.max(12),
+                visible: (item.style & WS_VISIBLE) != 0,
+                enabled: (item.style & WS_DISABLED) == 0,
+                checked: 0,
+                pressed: false,
+                sel_start: text_len,
+                sel_end: text_len,
+                scroll_bottom: false,
+                progress_pos: 0,
+                progress_max: 100,
+            });
+            st.child_to_parent.insert(cid, id);
+            st.wnd_longs.insert((cid, -16), item.style as isize);
+            st.wnd_longs.insert((cid, -20), item.ex_style as isize);
+            st.wnd_longs.insert((cid, -12), item.id as isize);
+        }
+        let child_count = children.len();
+
+        let mut entry = WindowEntry {
+            wnd_proc: 0,
+            owner_tid: current_tid(),
+            class_name: "#32770".to_string(),
+            title: title.to_string(),
+            wayland,
+            dc: GdiDcState::default(),
+            children,
+            needs_paint: true,
+            update_dirty: true,
+            is_message_only: false,
+            is_dialog: true,
+            dlg_proc,
+            dlg_ended: false,
+            dlg_result: 0,
+            parent_id: 0,
+            rel_x: 0,
+            rel_y: 0,
+            screen_x: 0,
+            screen_y: 0,
+            popup_parent_hwnd: 0,
+            shm_fb,
+            last_fb_seq: 0,
+            composite_dirty: false,
+        };
+        render_child_controls(&mut entry);
+        st.windows.insert(id, entry);
+        publish_hwnd_meta(id, id, 0, 0, w, h);
+        st.wnd_longs.insert((id, -16), style as isize);
+        st.wnd_longs.insert((id, -20), ex_style as isize);
+        if show_now {
+            st.active_hwnd = id;
+            st.focus_hwnd = id;
+        }
+        (id, is_wl, child_count)
+    });
+
+    eprintln!(
+        "[glassbone-dlg] Created dialog '{}' ({w}x{h}, items={child_count}, dlg_proc=0x{dlg_proc:x}, visible={show_now}, wayland={is_wl}) -> HWND=0x{hwnd_id:x}",
+        title
+    );
+    hwnd_id as *mut c_void
+}
+
+fn create_dialog_from_template(
+    tpl: &ParsedDialogTemplate,
+    dlg_proc: usize,
+    init_param: isize,
+) -> *mut c_void {
+    let px_w = dlu_to_px_x(tpl.cx).max(160) as u32;
+    let px_h = dlu_to_px_y(tpl.cy).max(80) as u32;
+    let hwnd = create_dialog_window_raw(
+        &tpl.title,
+        tpl.style,
+        tpl.ex_style,
+        px_w,
+        px_h,
+        &tpl.items,
+        dlg_proc,
+        false,
+    );
+    if hwnd.is_null() {
+        return ptr::null_mut();
+    }
+    let id = hwnd as usize;
+    let first_ctrl = with_user32(|st| {
+        st.windows
+            .get(&id)
+            .and_then(|w| {
+                w.children
+                    .iter()
+                    .find(|c| c.visible && c.enabled)
+                    .or_else(|| w.children.first())
+                    .map(|c| c.id)
+            })
+            .unwrap_or(0)
+    });
+
+    if dlg_proc != 0 {
+        let init_ret = call_wnd_proc(dlg_proc, hwnd, WM_INITDIALOG, first_ctrl, init_param);
+        if init_ret != 0 && first_ctrl != 0 {
+            with_user32(|st| {
+                st.focus_hwnd = first_ctrl;
+            });
+        }
+    }
+
+    // Re-render after WM_INITDIALOG (which typically sets initial control text / checkbox state)
+    with_user32(|st| {
+        if let Some(win) = st.windows.get_mut(&id) {
+            render_child_controls(win);
+        }
+    });
+    hwnd
+}
+
+fn dispatch_dialog_message(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
+    let id = hwnd as usize;
+    let (wnd_proc, dlg_proc) = with_user32(|st| {
+        st.windows
+            .get(&id)
+            .map(|w| (w.wnd_proc, w.dlg_proc))
+            .unwrap_or((0, 0))
+    });
+    if wnd_proc != 0 {
+        return call_wnd_proc(wnd_proc, hwnd, msg, wp, lp);
+    }
+
+    if dlg_proc != 0 {
+        let handled = call_wnd_proc(dlg_proc, hwnd, msg, wp, lp);
+        if msg == WM_INITDIALOG {
+            return handled;
+        }
+        if handled != 0 {
+            return with_user32(|st| st.wnd_longs.get(&(id, 0)).copied().unwrap_or(handled));
+        }
+    }
+
+    default_dialog_proc(hwnd, msg, wp, lp)
+}
+
+fn default_dialog_proc(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
+    let id = hwnd as usize;
+    match msg {
+        WM_PAINT => {
+            with_user32(|st| {
+                if let Some(win) = st.windows.get_mut(&id) {
+                    win.needs_paint = false;
+                    win.update_dirty = false;
+                    render_child_controls(win);
+                }
+            });
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_NCHITTEST => 1,
+        WM_MOUSEACTIVATE => 1,
+        WM_LBUTTONDOWN => {
+            let lx = (lp & 0xFFFF) as i16 as i32;
+            let ly = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            with_user32(|st| {
+                if let Some(win) = st.windows.get_mut(&id) {
+                    let mut changed = false;
+                    for c in &mut win.children {
+                        let is_btn = c.class_name.eq_ignore_ascii_case("button");
+                        let hit = c.visible
+                            && c.enabled
+                            && is_btn
+                            && lx >= c.x
+                            && lx < c.x + c.w
+                            && ly >= c.y
+                            && ly < c.y + c.h;
+                        if c.pressed != hit {
+                            c.pressed = hit;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        render_child_controls(win);
+                    }
+                }
+            });
+            0
+        }
+        WM_LBUTTONUP => {
+            let lx = (lp & 0xFFFF) as i16 as i32;
+            let ly = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let clicked: Option<(i32, usize)> = with_user32(|st| {
+                let win = st.windows.get_mut(&id)?;
+                let mut found = None;
+                let mut changed = false;
+                for c in &mut win.children {
+                    if c.pressed {
+                        c.pressed = false;
+                        changed = true;
+                    }
+                    let is_btn = c.class_name.eq_ignore_ascii_case("button");
+                    if c.visible
+                        && c.enabled
+                        && is_btn
+                        && lx >= c.x
+                        && lx < c.x + c.w
+                        && ly >= c.y
+                        && ly < c.y + c.h
+                    {
+                        let btn_type = c.style & 0x0F;
+                        if matches!(btn_type, 0x03 | 0x06) {
+                            c.checked = u32::from(c.checked == 0);
+                            changed = true;
+                        }
+                        found = Some((c.ctrl_id, c.id));
+                    }
+                }
+                if changed {
+                    render_child_controls(win);
+                }
+                found
+            });
+            if let Some((ctrl_id, ctrl_hwnd)) = clicked {
+                let has_dlg_proc =
+                    with_user32(|st| st.windows.get(&id).is_some_and(|w| w.dlg_proc != 0));
+                if has_dlg_proc {
+                    let cmd_wp = (ctrl_id as u16) as usize; // HIWORD=BN_CLICKED(0), LOWORD=ctrl_id
+                    dispatch_dialog_message(hwnd, WM_COMMAND, cmd_wp, ctrl_hwnd as isize);
+                } else {
+                    // Built-in modal dialog (e.g. MessageBox): clicking any button ends the dialog
+                    u32_end_dialog(hwnd, ctrl_id as isize);
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let has_dlg_proc =
+                with_user32(|st| st.windows.get(&id).is_some_and(|w| w.dlg_proc != 0));
+            if has_dlg_proc {
+                dispatch_dialog_message(hwnd, WM_COMMAND, 2, 0); // IDCANCEL
+            }
+            let still_open = with_user32(|st| st.windows.get(&id).is_some_and(|w| !w.dlg_ended));
+            if still_open {
+                u32_end_dialog(hwnd, 2); // IDCANCEL
+            }
+            0
+        }
+        WM_SYSCOMMAND if (wp & 0xFFF0) == 0xF060 => {
+            u32_post_message_w(hwnd, WM_CLOSE, 0, 0);
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn run_modal_dialog_loop(hwnd: *mut c_void) -> isize {
+    let id = hwnd as usize;
+    let already_ended = with_user32(|st| {
+        st.windows
+            .get(&id)
+            .map(|w| (w.dlg_ended, w.dlg_result))
+            .unwrap_or((true, 0))
+    });
+    if already_ended.0 {
+        u32_destroy_window(hwnd);
+        return already_ended.1;
+    }
+
+    u32_show_window(hwnd, 5); // SW_SHOW
+
+    let mut msg = WinMsg {
+        hwnd: ptr::null_mut(),
+        message: 0,
+        _pad0: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt_x: 0,
+        pt_y: 0,
+        _pad1: 0,
+    };
+
+    loop {
+        let ended = with_user32(|st| match st.windows.get(&id) {
+            Some(w) if w.dlg_ended => Some(w.dlg_result),
+            None => Some(0),
+            _ => None,
+        });
+        if let Some(res) = ended {
+            if with_user32(|st| st.windows.contains_key(&id)) {
+                u32_destroy_window(hwnd);
+            }
+            return res;
+        }
+
+        let got = unsafe { u32_peek_message_w(&mut msg, ptr::null_mut(), 0, 0, 1) };
+        if got != 0 {
+            if msg.message == WM_QUIT {
+                with_user32(|st| {
+                    st.quit_posted = true;
+                    st.quit_code = msg.wparam;
+                });
+                u32_destroy_window(hwnd);
+                return 0;
+            }
+            if unsafe { u32_is_dialog_message_w(hwnd, &msg) } == 0 {
+                u32_translate_message(&msg);
+                unsafe { u32_dispatch_message_w(&msg) };
+            }
+        } else {
+            let quit = with_user32(|st| st.quit_posted);
+            if quit {
+                u32_destroy_window(hwnd);
+                return 0;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+unsafe extern "win64" fn u32_create_dialog_param_w(
+    hinstance: *mut c_void,
+    lp_template: *const u16,
+    _hwnd_parent: *mut c_void,
+    lp_dialog_func: usize,
+    dw_init_param: isize,
+) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let tid = template_id_from_wide(lp_template);
+    let Some(bytes) = find_dialog_resource_at_base(hinstance, &tid) else {
+        eprintln!(
+            "[glassbone-dlg] CreateDialogParamW(hInst=0x{:x}, tpl={tid:?}) -> resource not found",
+            hinstance as usize
+        );
+        return ptr::null_mut();
+    };
+    let Some(tpl) = parse_dialog_template_bytes(&bytes) else {
+        eprintln!(
+            "[glassbone-dlg] CreateDialogParamW(tpl={tid:?}) -> failed to parse {} bytes",
+            bytes.len()
+        );
+        return ptr::null_mut();
+    };
+    create_dialog_from_template(&tpl, lp_dialog_func, dw_init_param)
+}
+
+unsafe extern "win64" fn u32_create_dialog_param_a(
+    hinstance: *mut c_void,
+    lp_template: *const u8,
+    _hwnd_parent: *mut c_void,
+    lp_dialog_func: usize,
+    dw_init_param: isize,
+) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let tid = template_id_from_ansi(lp_template);
+    let Some(bytes) = find_dialog_resource_at_base(hinstance, &tid) else {
+        eprintln!(
+            "[glassbone-dlg] CreateDialogParamA(hInst=0x{:x}, tpl={tid:?}) -> resource not found",
+            hinstance as usize
+        );
+        return ptr::null_mut();
+    };
+    let Some(tpl) = parse_dialog_template_bytes(&bytes) else {
+        return ptr::null_mut();
+    };
+    create_dialog_from_template(&tpl, lp_dialog_func, dw_init_param)
+}
+
+unsafe extern "win64" fn u32_create_dialog_indirect_param_w(
+    _hinstance: *mut c_void,
+    lp_template: *const u8,
+    _hwnd_parent: *mut c_void,
+    lp_dialog_func: usize,
+    dw_init_param: isize,
+) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let Some(tpl) = (unsafe { parse_dialog_template_ptr(lp_template) }) else {
+        return ptr::null_mut();
+    };
+    create_dialog_from_template(&tpl, lp_dialog_func, dw_init_param)
+}
+
+unsafe extern "win64" fn u32_dialog_box_param_w(
+    hinstance: *mut c_void,
+    lp_template: *const u16,
+    hwnd_parent: *mut c_void,
+    lp_dialog_func: usize,
+    dw_init_param: isize,
+) -> isize {
+    let _g = SudGuard::enter();
+    let hwnd = unsafe {
+        u32_create_dialog_param_w(
+            hinstance,
+            lp_template,
+            hwnd_parent,
+            lp_dialog_func,
+            dw_init_param,
+        )
+    };
+    if hwnd.is_null() {
+        return -1;
+    }
+    run_modal_dialog_loop(hwnd)
+}
+
+unsafe extern "win64" fn u32_dialog_box_param_a(
+    hinstance: *mut c_void,
+    lp_template: *const u8,
+    hwnd_parent: *mut c_void,
+    lp_dialog_func: usize,
+    dw_init_param: isize,
+) -> isize {
+    let _g = SudGuard::enter();
+    let hwnd = unsafe {
+        u32_create_dialog_param_a(
+            hinstance,
+            lp_template,
+            hwnd_parent,
+            lp_dialog_func,
+            dw_init_param,
+        )
+    };
+    if hwnd.is_null() {
+        return -1;
+    }
+    run_modal_dialog_loop(hwnd)
+}
+
+unsafe extern "win64" fn u32_dialog_box_indirect_param_w(
+    hinstance: *mut c_void,
+    lp_template: *const u8,
+    hwnd_parent: *mut c_void,
+    lp_dialog_func: usize,
+    dw_init_param: isize,
+) -> isize {
+    let _g = SudGuard::enter();
+    let hwnd = unsafe {
+        u32_create_dialog_indirect_param_w(
+            hinstance,
+            lp_template,
+            hwnd_parent,
+            lp_dialog_func,
+            dw_init_param,
+        )
+    };
+    if hwnd.is_null() {
+        return -1;
+    }
+    run_modal_dialog_loop(hwnd)
+}
+
+extern "win64" fn u32_end_dialog(hwnd: *mut c_void, result: isize) -> i32 {
+    let _g = SudGuard::enter();
+    let id = hwnd as usize;
+    with_user32(|st| {
+        if let Some(win) = st.windows.get_mut(&id) {
+            win.dlg_ended = true;
+            win.dlg_result = result;
+            1
+        } else {
+            0
+        }
+    })
+}
+
+extern "win64" fn u32_get_dlg_item(hdlg: *mut c_void, ctrl_id: i32) -> *mut c_void {
+    let _g = SudGuard::enter();
+    let id = hdlg as usize;
+    with_user32(|st| {
+        if let Some(win) = st.windows.get(&id)
+            && let Some(c) = win.children.iter().find(|c| c.ctrl_id == ctrl_id)
+        {
+            return c.id as *mut c_void;
+        }
+        // Fallback: check full WindowEntry children registered with GWLP_ID (-12)
+        for (&cid, cw) in &st.windows {
+            if cw.parent_id == id
+                && st.wnd_longs.get(&(cid, -12)).copied().unwrap_or(0) as i32 == ctrl_id
+            {
+                return cid as *mut c_void;
+            }
+        }
+        ptr::null_mut()
+    })
+}
+
+extern "win64" fn u32_get_dlg_ctrl_id(hwnd: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    let id = hwnd as usize;
+    with_user32(|st| {
+        if let Some(&pid) = st.child_to_parent.get(&id)
+            && let Some(pwin) = st.windows.get(&pid)
+            && let Some(c) = pwin.children.iter().find(|c| c.id == id)
+        {
+            return c.ctrl_id;
+        }
+        st.wnd_longs.get(&(id, -12)).copied().unwrap_or(0) as i32
+    })
+}
+
+unsafe extern "win64" fn u32_set_dlg_item_text_w(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    text: *const u16,
+) -> i32 {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        return 0;
+    }
+    unsafe { u32_set_window_text_w(ctrl, text) }
+}
+
+unsafe extern "win64" fn u32_set_dlg_item_text_a(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    text: *const u8,
+) -> i32 {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        return 0;
+    }
+    unsafe { u32_set_window_text_a(ctrl, text) }
+}
+
+unsafe extern "win64" fn u32_get_dlg_item_text_w(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    buf: *mut u16,
+    cap: i32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        if !buf.is_null() && cap > 0 {
+            unsafe { *buf = 0 };
+        }
+        return 0;
+    }
+    unsafe { u32_get_window_text_w(ctrl, buf, cap).max(0) as u32 }
+}
+
+unsafe extern "win64" fn u32_get_dlg_item_text_a(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    buf: *mut u8,
+    cap: i32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        if !buf.is_null() && cap > 0 {
+            unsafe { *buf = 0 };
+        }
+        return 0;
+    }
+    unsafe { u32_get_window_text_a(ctrl, buf, cap).max(0) as u32 }
+}
+
+extern "win64" fn u32_set_dlg_item_int(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    val: u32,
+    signed: i32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        return 0;
+    }
+    let s = if signed != 0 {
+        format!("{}", val as i32)
+    } else {
+        format!("{val}")
+    };
+    set_hwnd_text(ctrl as usize, s)
+}
+
+unsafe extern "win64" fn u32_get_dlg_item_int(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    translated: *mut i32,
+    signed: i32,
+) -> u32 {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        if !translated.is_null() {
+            unsafe { *translated = 0 };
+        }
+        return 0;
+    }
+    let txt = with_user32(|st| get_hwnd_text_in_state(st, ctrl as usize));
+    let trimmed = txt.trim();
+    let parsed = if signed != 0 {
+        trimmed.parse::<i32>().ok().map(|v| v as u32)
+    } else {
+        trimmed.parse::<u32>().ok()
+    };
+    if let Some(v) = parsed {
+        if !translated.is_null() {
+            unsafe { *translated = 1 };
+        }
+        v
+    } else {
+        if !translated.is_null() {
+            unsafe { *translated = 0 };
+        }
+        0
+    }
+}
+
+unsafe extern "win64" fn u32_send_dlg_item_message_w(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        return 0;
+    }
+    send_message_impl(ctrl, msg, wp, lp, false)
+}
+
+unsafe extern "win64" fn u32_send_dlg_item_message_a(
+    hdlg: *mut c_void,
+    ctrl_id: i32,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    let _g = SudGuard::enter();
+    let ctrl = u32_get_dlg_item(hdlg, ctrl_id);
+    if ctrl.is_null() {
+        return 0;
+    }
+    send_message_impl(ctrl, msg, wp, lp, true)
+}
+
+extern "win64" fn u32_check_dlg_button(hdlg: *mut c_void, ctrl_id: i32, check: u32) -> i32 {
+    let _g = SudGuard::enter();
+    let id = hdlg as usize;
+    with_user32(|st| {
+        let Some(win) = st.windows.get_mut(&id) else {
+            return 0;
+        };
+        let Some(c) = win.children.iter_mut().find(|c| c.ctrl_id == ctrl_id) else {
+            return 0;
+        };
+        c.checked = check;
+        win.needs_paint = true;
+        render_child_controls(win);
+        1
+    })
+}
+
+extern "win64" fn u32_is_dlg_button_checked(hdlg: *mut c_void, ctrl_id: i32) -> u32 {
+    let _g = SudGuard::enter();
+    let id = hdlg as usize;
+    with_user32(|st| {
+        st.windows
+            .get(&id)
+            .and_then(|w| w.children.iter().find(|c| c.ctrl_id == ctrl_id))
+            .map(|c| c.checked)
+            .unwrap_or(0)
+    })
+}
+
+extern "win64" fn u32_check_radio_button(
+    hdlg: *mut c_void,
+    first_id: i32,
+    last_id: i32,
+    check_id: i32,
+) -> i32 {
+    let _g = SudGuard::enter();
+    let id = hdlg as usize;
+    with_user32(|st| {
+        let Some(win) = st.windows.get_mut(&id) else {
+            return 0;
+        };
+        for c in &mut win.children {
+            if c.ctrl_id >= first_id && c.ctrl_id <= last_id {
+                c.checked = u32::from(c.ctrl_id == check_id);
+            }
+        }
+        win.needs_paint = true;
+        render_child_controls(win);
+        1
+    })
+}
+
+unsafe extern "win64" fn u32_is_dialog_message_w(hdlg: *mut c_void, msg: *const WinMsg) -> i32 {
+    let _g = SudGuard::enter();
+    if hdlg.is_null() || msg.is_null() {
+        return 0;
+    }
+    let dlg_id = hdlg as usize;
+    let m = unsafe { *msg };
+    let belongs = with_user32(|st| {
+        if !st.windows.contains_key(&dlg_id) {
+            return false;
+        }
+        let target = m.hwnd as usize;
+        target == dlg_id || st.child_to_parent.get(&target).copied() == Some(dlg_id)
+    });
+    if !belongs {
+        return 0;
+    }
+
+    if m.message == WM_KEYDOWN {
+        match m.wparam {
+            0x0D => {
+                // VK_RETURN -> trigger IDOK (1)
+                let ok_hwnd = u32_get_dlg_item(hdlg, 1);
+                dispatch_dialog_message(hdlg, WM_COMMAND, 1, ok_hwnd as isize);
+                return 1;
+            }
+            0x1B => {
+                // VK_ESCAPE -> trigger IDCANCEL (2)
+                let cancel_hwnd = u32_get_dlg_item(hdlg, 2);
+                dispatch_dialog_message(hdlg, WM_COMMAND, 2, cancel_hwnd as isize);
+                return 1;
+            }
+            _ => {}
+        }
+    }
+
+    if matches!(
+        m.message,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CLOSE | WM_PAINT | WM_COMMAND | WM_SYSCOMMAND
+    ) {
+        u32_translate_message(msg);
+        unsafe { u32_dispatch_message_w(msg) };
+        return 1;
+    }
+    0
+}
+
+extern "win64" fn u32_def_dlg_proc_w(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
+    let _g = SudGuard::enter();
+    default_dialog_proc(hwnd, msg, wp, lp)
+}
+
+unsafe extern "win64" fn u32_map_dialog_rect(_hdlg: *mut c_void, rect: *mut WinRect) -> i32 {
+    if rect.is_null() {
+        return 0;
+    }
+    unsafe {
+        (*rect).left = dlu_to_px_x((*rect).left);
+        (*rect).right = dlu_to_px_x((*rect).right);
+        (*rect).top = dlu_to_px_y((*rect).top);
+        (*rect).bottom = dlu_to_px_y((*rect).bottom);
+    }
+    1
+}
+
+extern "win64" fn u32_get_dialog_base_units() -> i32 {
+    (14 << 16) | 7
+}
+
+extern "win64" fn u32_get_next_dlg_tab_item(
+    hdlg: *mut c_void,
+    hctl: *mut c_void,
+    previous: i32,
+) -> *mut c_void {
+    let _g = SudGuard::enter();
+    const WS_TABSTOP: u32 = 0x0001_0000;
+    let id = hdlg as usize;
+    let cur_id = hctl as usize;
+    with_user32(|st| {
+        let Some(win) = st.windows.get(&id) else {
+            return ptr::null_mut();
+        };
+        let stops: Vec<usize> = win
+            .children
+            .iter()
+            .filter(|c| c.visible && c.enabled && (c.style & WS_TABSTOP) != 0)
+            .map(|c| c.id)
+            .collect();
+        if stops.is_empty() {
+            return ptr::null_mut();
+        }
+        if let Some(pos) = stops.iter().position(|&x| x == cur_id) {
+            let next = if previous != 0 {
+                (pos + stops.len() - 1) % stops.len()
+            } else {
+                (pos + 1) % stops.len()
+            };
+            stops[next] as *mut c_void
+        } else {
+            stops[0] as *mut c_void
+        }
+    })
+}
+
 pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
     if !dll.eq_ignore_ascii_case("USER32.dll") {
         return None;
@@ -5039,6 +7120,42 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "SetWindowTextW" => u32_set_window_text_w as *const () as usize,
         "SetWindowTextA" => u32_set_window_text_a as *const () as usize,
         "GetWindowTextW" => u32_get_window_text_w as *const () as usize,
+        "GetWindowTextA" => u32_get_window_text_a as *const () as usize,
+        "GetWindowTextLengthW" => u32_get_window_text_length_w as *const () as usize,
+        "GetWindowTextLengthA" => u32_get_window_text_length_a as *const () as usize,
+        "CreateDialogParamW" => u32_create_dialog_param_w as *const () as usize,
+        "CreateDialogParamA" => u32_create_dialog_param_a as *const () as usize,
+        "CreateDialogIndirectParamW" | "CreateDialogIndirectParamA" => {
+            u32_create_dialog_indirect_param_w as *const () as usize
+        }
+        "DialogBoxParamW" => u32_dialog_box_param_w as *const () as usize,
+        "DialogBoxParamA" => u32_dialog_box_param_a as *const () as usize,
+        "DialogBoxIndirectParamW" | "DialogBoxIndirectParamA" => {
+            u32_dialog_box_indirect_param_w as *const () as usize
+        }
+        "EndDialog" => u32_end_dialog as *const () as usize,
+        "GetDlgItem" => u32_get_dlg_item as *const () as usize,
+        "GetDlgCtrlID" => u32_get_dlg_ctrl_id as *const () as usize,
+        "SetDlgItemTextW" => u32_set_dlg_item_text_w as *const () as usize,
+        "SetDlgItemTextA" => u32_set_dlg_item_text_a as *const () as usize,
+        "GetDlgItemTextW" => u32_get_dlg_item_text_w as *const () as usize,
+        "GetDlgItemTextA" => u32_get_dlg_item_text_a as *const () as usize,
+        "SetDlgItemInt" => u32_set_dlg_item_int as *const () as usize,
+        "GetDlgItemInt" => u32_get_dlg_item_int as *const () as usize,
+        "SendDlgItemMessageW" => u32_send_dlg_item_message_w as *const () as usize,
+        "SendDlgItemMessageA" => u32_send_dlg_item_message_a as *const () as usize,
+        "CheckDlgButton" => u32_check_dlg_button as *const () as usize,
+        "IsDlgButtonChecked" => u32_is_dlg_button_checked as *const () as usize,
+        "CheckRadioButton" => u32_check_radio_button as *const () as usize,
+        "IsDialogMessageW" | "IsDialogMessageA" => u32_is_dialog_message_w as *const () as usize,
+        "DefDlgProcW" | "DefDlgProcA" => u32_def_dlg_proc_w as *const () as usize,
+        "MapDialogRect" => u32_map_dialog_rect as *const () as usize,
+        "GetDialogBaseUnits" => u32_get_dialog_base_units as *const () as usize,
+        "GetNextDlgTabItem" | "GetNextDlgGroupItem" => {
+            u32_get_next_dlg_tab_item as *const () as usize
+        }
+        "EnableWindow" => u32_enable_window as *const () as usize,
+        "IsWindowEnabled" => u32_is_window_enabled as *const () as usize,
         "CallWindowProcW" | "CallWindowProcA" => u32_call_window_proc_w as *const () as usize,
         "GetWindowInfo" => u32_get_window_info as *const () as usize,
         "SendMessageTimeoutA" | "SendMessageTimeoutW" => {
@@ -5086,7 +7203,8 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "MapVirtualKeyExA" | "MapVirtualKeyExW" => u32_map_virtual_key_ex_w as *const () as usize,
         "ToUnicode" | "ToUnicodeEx" => u32_to_unicode as *const () as usize,
         "GetKeyboardLayout" => u32_get_keyboard_layout as *const () as usize,
-        "SendMessageW" | "SendMessageA" => u32_send_message_w as *const () as usize,
+        "SendMessageW" => u32_send_message_w as *const () as usize,
+        "SendMessageA" => u32_send_message_a as *const () as usize,
         "GetDC" => u32_get_dc as *const () as usize,
         "ReleaseDC" => u32_release_dc as *const () as usize,
         "TranslateMessage" => u32_translate_message as *const () as usize,
@@ -5155,7 +7273,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "AllowSetForegroundWindow"
         | "IsWindowUnicode"
         | "IsProcessDPIAware"
-        | "EnableWindow"
         | "RedrawWindow"
         | "AdjustWindowRectEx"
         | "DestroyIcon"
@@ -5165,9 +7282,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "OpenClipboard"
         | "CloseClipboard"
         | "EmptyClipboard"
-        | "EndDialog"
-        | "SetDlgItemInt"
-        | "SetDlgItemTextA"
         | "SetCursorPos"
         | "SetCursor"
         | "ClipCursor"
@@ -5194,7 +7308,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "EnableNonClientDpiScaling"
         | "AdjustWindowRectExForDpi"
         | "IsValidDpiAwarenessContext"
-        | "MapDialogRect"
         | "GetCursorInfo"
         | "User32InitializeImmEntryTable"
         | "MessageBeep"
@@ -5203,20 +7316,12 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "SetParent" => u32_set_parent as *const () as usize,
         "GetParent" => u32_get_parent as *const () as usize,
         "GetAncestor" => u32_get_ancestor as *const () as usize,
-        "GetWindowTextLengthA"
-        | "GetWindowTextLengthW"
-        | "GetDlgItem"
-        | "GetDlgItemInt"
-        | "SetClipboardData"
+        "SetClipboardData"
         | "GetClipboardData"
         | "GetClipboardFormatNameA"
         | "GetClipboardSequenceNumber"
         | "IsClipboardFormatAvailable"
         | "EnumClipboardFormats"
-        | "DialogBoxParamA"
-        | "DialogBoxIndirectParamA"
-        | "DialogBoxIndirectParamW"
-        | "CreateDialogIndirectParamA"
         | "IsIconic"
         | "IsZoomed"
         | "GetWindow"
@@ -5258,8 +7363,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "InjectTouchInput"
         | "ExitWindowsEx"
         | "WaitForInputIdle"
-        | "IsDialogMessageA"
-        | "IsDialogMessageW"
         | "TranslateAcceleratorA"
         | "TranslateAcceleratorW"
         | "LoadStringA"
@@ -5271,4 +7374,335 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
     };
     let _ = SUD_ALLOW;
     Some(addr as u64)
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_i16(buf: &mut Vec<u8>, v: i16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_utf16_z(buf: &mut Vec<u8>, s: &str) {
+        for u in s.encode_utf16() {
+            push_u16(buf, u);
+        }
+        push_u16(buf, 0);
+    }
+
+    fn align4(buf: &mut Vec<u8>) {
+        while (buf.len() & 3) != 0 {
+            buf.push(0);
+        }
+    }
+
+    fn build_standard_dlg_template() -> Vec<u8> {
+        let mut b = Vec::new();
+        // style = WS_POPUP | WS_CAPTION | DS_SETFONT (0x80C0_0040)
+        push_u32(&mut b, 0x80C0_0040);
+        push_u32(&mut b, 0x0000_0008); // exStyle
+        push_u16(&mut b, 3); // cdit = 3
+        push_i16(&mut b, 10);
+        push_i16(&mut b, 20);
+        push_i16(&mut b, 240);
+        push_i16(&mut b, 120);
+        push_u16(&mut b, 0); // no menu
+        push_u16(&mut b, 0); // default dialog class
+        push_utf16_z(&mut b, "Classic Dialog");
+        push_u16(&mut b, 9); // pointsize
+        push_utf16_z(&mut b, "Segoe UI");
+
+        // Item 0: Static label (IDC_STATIC = 0xFFFF -> -1)
+        align4(&mut b);
+        push_u32(&mut b, 0x5000_0000);
+        push_u32(&mut b, 0);
+        push_i16(&mut b, 8);
+        push_i16(&mut b, 8);
+        push_i16(&mut b, 200);
+        push_i16(&mut b, 16);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0082); // Static
+        push_utf16_z(&mut b, "Enter name:");
+        push_u16(&mut b, 0); // extraCount
+
+        // Item 1: Edit control (id=1001)
+        align4(&mut b);
+        push_u32(&mut b, 0x5081_0000);
+        push_u32(&mut b, 0x0000_0200);
+        push_i16(&mut b, 8);
+        push_i16(&mut b, 28);
+        push_i16(&mut b, 220);
+        push_i16(&mut b, 40);
+        push_u16(&mut b, 1001);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0081); // Edit
+        push_u16(&mut b, 0); // empty text
+        push_u16(&mut b, 2); // extraCount = 2 bytes
+        push_u16(&mut b, 0x1234);
+
+        // Item 2: Button (IDOK=1)
+        align4(&mut b);
+        push_u32(&mut b, 0x5001_0001);
+        push_u32(&mut b, 0);
+        push_i16(&mut b, 160);
+        push_i16(&mut b, 90);
+        push_i16(&mut b, 60);
+        push_i16(&mut b, 18);
+        push_u16(&mut b, 1);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0080); // Button
+        push_utf16_z(&mut b, "&OK");
+        push_u16(&mut b, 0);
+        b
+    }
+
+    fn build_ex_dlg_template() -> Vec<u8> {
+        let mut b = Vec::new();
+        push_u16(&mut b, 1); // dlgVer
+        push_u16(&mut b, 0xFFFF); // signature
+        push_u32(&mut b, 0); // helpID
+        push_u32(&mut b, 0x0000_0008); // exStyle
+        push_u32(&mut b, 0x80C8_08C8); // style (DS_SHELLFONT | DS_SETFONT | WS_POPUP | WS_CAPTION)
+        push_u16(&mut b, 3); // cDlgItems
+        push_i16(&mut b, 0);
+        push_i16(&mut b, 0);
+        push_i16(&mut b, 311);
+        push_i16(&mut b, 106);
+        push_u16(&mut b, 0); // menu
+        push_u16(&mut b, 0); // class
+        push_utf16_z(&mut b, "BattlEye Launcher");
+        push_u16(&mut b, 8); // pointsize
+        push_u16(&mut b, 400); // weight
+        b.push(0); // italic
+        b.push(1); // charset
+        push_utf16_z(&mut b, "MS Shell Dlg");
+
+        // Item 0: Edit id=1001
+        align4(&mut b);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 0x50A1_0804);
+        push_i16(&mut b, 7);
+        push_i16(&mut b, 7);
+        push_i16(&mut b, 297);
+        push_i16(&mut b, 60);
+        push_u32(&mut b, 1001);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0081); // Edit
+        push_u16(&mut b, 0);
+        push_u16(&mut b, 0);
+
+        // Item 1: Static bitmap with ordinal title 0x0067
+        align4(&mut b);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 0x5000_000E);
+        push_i16(&mut b, 7);
+        push_i16(&mut b, 72);
+        push_i16(&mut b, 32);
+        push_i16(&mut b, 24);
+        push_u32(&mut b, 1003);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0082); // Static
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0067);
+        push_u16(&mut b, 0);
+
+        // Item 2: Button id=1 "I Accept"
+        align4(&mut b);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 0x5001_0000);
+        push_i16(&mut b, 220);
+        push_i16(&mut b, 80);
+        push_i16(&mut b, 75);
+        push_i16(&mut b, 18);
+        push_u32(&mut b, 1);
+        push_u16(&mut b, 0xFFFF);
+        push_u16(&mut b, 0x0080); // Button
+        push_utf16_z(&mut b, "I Accept");
+        push_u16(&mut b, 0);
+        b
+    }
+
+    fn build_synthetic_pe_with_dialog(
+        pe64: bool,
+        res_id: Option<u16>,
+        res_name: Option<&str>,
+        lang_id: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut img = vec![0u8; 0x3000];
+        img[0] = b'M';
+        img[1] = b'Z';
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let pe = 0x80usize;
+        img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let opt = pe + 24;
+        let magic: u16 = if pe64 { 0x020B } else { 0x010B };
+        img[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+        let img_len = img.len() as u32;
+        img[opt + 56..opt + 60].copy_from_slice(&img_len.to_le_bytes());
+        let (num_dd_off, dd_off) = if pe64 {
+            (opt + 108, opt + 112)
+        } else {
+            (opt + 92, opt + 96)
+        };
+        img[num_dd_off..num_dd_off + 4].copy_from_slice(&16u32.to_le_bytes());
+        let rsrc_rva = 0x1000usize;
+        let rsrc_sz = 0x1000usize;
+        img[dd_off + 16..dd_off + 20].copy_from_slice(&(rsrc_rva as u32).to_le_bytes());
+        img[dd_off + 20..dd_off + 24].copy_from_slice(&(rsrc_sz as u32).to_le_bytes());
+
+        // Level 1 dir at rsrc + 0x00: 1 ID entry (RT_DIALOG = 5) -> subdir at 0x40
+        img[rsrc_rva + 14..rsrc_rva + 16].copy_from_slice(&1u16.to_le_bytes());
+        img[rsrc_rva + 16..rsrc_rva + 20].copy_from_slice(&5u32.to_le_bytes());
+        img[rsrc_rva + 20..rsrc_rva + 24].copy_from_slice(&0x8000_0040u32.to_le_bytes());
+
+        // Level 2 dir at rsrc + 0x40 -> subdir at 0x80
+        let l2 = rsrc_rva + 0x40;
+        if let Some(name) = res_name {
+            img[l2 + 12..l2 + 14].copy_from_slice(&1u16.to_le_bytes());
+            let str_off = 0x200usize;
+            img[l2 + 16..l2 + 20].copy_from_slice(&(0x8000_0000u32 | str_off as u32).to_le_bytes());
+            let units: Vec<u16> = name.encode_utf16().collect();
+            img[rsrc_rva + str_off..rsrc_rva + str_off + 2]
+                .copy_from_slice(&(units.len() as u16).to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                let p = rsrc_rva + str_off + 2 + i * 2;
+                img[p..p + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        } else {
+            img[l2 + 14..l2 + 16].copy_from_slice(&1u16.to_le_bytes());
+            img[l2 + 16..l2 + 20].copy_from_slice(&(res_id.unwrap_or(101) as u32).to_le_bytes());
+        }
+        img[l2 + 20..l2 + 24].copy_from_slice(&0x8000_0080u32.to_le_bytes());
+
+        // Level 3 dir at rsrc + 0x80 -> data entry at 0xC0
+        let l3 = rsrc_rva + 0x80;
+        img[l3 + 14..l3 + 16].copy_from_slice(&1u16.to_le_bytes());
+        img[l3 + 16..l3 + 20].copy_from_slice(&lang_id.to_le_bytes());
+        img[l3 + 20..l3 + 24].copy_from_slice(&0xC0u32.to_le_bytes());
+
+        // Data entry at rsrc + 0xC0 -> payload at RVA 0x2000
+        let de = rsrc_rva + 0xC0;
+        let data_rva = 0x2000usize;
+        img[de..de + 4].copy_from_slice(&(data_rva as u32).to_le_bytes());
+        img[de + 4..de + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        img[data_rva..data_rva + payload.len()].copy_from_slice(payload);
+        img
+    }
+
+    #[test]
+    fn parse_standard_dlgtemplate_with_controls() {
+        let raw = build_standard_dlg_template();
+        let tpl = parse_dialog_template_bytes(&raw).expect("standard DLGTEMPLATE should parse");
+        assert!(!tpl.is_ex);
+        assert_eq!(tpl.title, "Classic Dialog");
+        assert_eq!((tpl.cx, tpl.cy), (240, 120));
+        assert_eq!(tpl.items.len(), 3);
+        assert_eq!(tpl.items[0].id, -1);
+        assert_eq!(tpl.items[0].class_name, "Static");
+        assert_eq!(tpl.items[0].text, "Enter name:");
+        assert_eq!(tpl.items[1].id, 1001);
+        assert_eq!(tpl.items[1].class_name, "Edit");
+        assert_eq!(tpl.items[1].text, "");
+        assert_eq!(tpl.items[2].id, 1);
+        assert_eq!(tpl.items[2].class_name, "Button");
+        assert_eq!(tpl.items[2].text, "&OK");
+    }
+
+    #[test]
+    fn parse_dlgtemplateex_battleye_style() {
+        let raw = build_ex_dlg_template();
+        let tpl = parse_dialog_template_bytes(&raw).expect("DLGTEMPLATEEX should parse");
+        assert!(tpl.is_ex);
+        assert_eq!(tpl.title, "BattlEye Launcher");
+        assert_eq!((tpl.cx, tpl.cy), (311, 106));
+        assert_eq!(tpl.items.len(), 3);
+        assert_eq!(tpl.items[0].id, 1001);
+        assert_eq!(tpl.items[0].class_name, "Edit");
+        assert_eq!(
+            (
+                tpl.items[0].x,
+                tpl.items[0].y,
+                tpl.items[0].cx,
+                tpl.items[0].cy
+            ),
+            (7, 7, 297, 60)
+        );
+        assert_eq!(tpl.items[1].id, 1003);
+        assert_eq!(tpl.items[1].class_name, "Static");
+        assert_eq!(tpl.items[1].text, "");
+        assert_eq!(tpl.items[2].id, 1);
+        assert_eq!(tpl.items[2].class_name, "Button");
+        assert_eq!(tpl.items[2].text, "I Accept");
+    }
+
+    #[test]
+    fn find_rt_dialog_in_pe32_and_pe64_images() {
+        let ex_raw = build_ex_dlg_template();
+        let pe32 = build_synthetic_pe_with_dialog(false, Some(101), None, 1031, &ex_raw);
+        let found32 = find_dialog_resource_in_image(&pe32, &DialogTemplateId::Id(101))
+            .expect("PE32 RT_DIALOG #101 should resolve");
+        assert_eq!(found32, ex_raw.as_slice());
+        assert!(find_dialog_resource_in_image(&pe32, &DialogTemplateId::Id(999)).is_none());
+
+        let std_raw = build_standard_dlg_template();
+        let pe64 = build_synthetic_pe_with_dialog(true, None, Some("ABOUT_DLG"), 0x0409, &std_raw);
+        let found64 =
+            find_dialog_resource_in_image(&pe64, &DialogTemplateId::Name("about_dlg".to_string()))
+                .expect("PE32+ named RT_DIALOG should resolve case-insensitively");
+        assert_eq!(found64, std_raw.as_slice());
+    }
+
+    #[test]
+    fn dialog_controls_and_edit_replace_sel_lifecycle() {
+        let raw = build_ex_dlg_template();
+        let hdlg = unsafe {
+            u32_create_dialog_indirect_param_w(ptr::null_mut(), raw.as_ptr(), ptr::null_mut(), 0, 0)
+        };
+        assert!(!hdlg.is_null());
+
+        let h_edit = u32_get_dlg_item(hdlg, 1001);
+        let h_btn = u32_get_dlg_item(hdlg, 1);
+        assert!(!h_edit.is_null());
+        assert!(!h_btn.is_null());
+        assert_eq!(u32_get_dlg_ctrl_id(h_edit), 1001);
+        assert_eq!(u32_get_dlg_ctrl_id(h_btn), 1);
+
+        let line1: Vec<u16> = "01:02:03: Starting BattlEye Service...\r\n"
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        let line2: Vec<u16> = "01:02:04: Launching game..."
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        unsafe {
+            u32_send_dlg_item_message_w(hdlg, 1001, EM_SETSEL, 0, -1);
+            u32_send_dlg_item_message_w(hdlg, 1001, EM_REPLACESEL, 0, line1.as_ptr() as isize);
+            u32_send_dlg_item_message_w(hdlg, 1001, EM_REPLACESEL, 0, line2.as_ptr() as isize);
+        }
+        let mut out = [0u16; 256];
+        let n = unsafe { u32_get_dlg_item_text_w(hdlg, 1001, out.as_mut_ptr(), 256) } as usize;
+        let text = String::from_utf16_lossy(&out[..n]);
+        assert!(text.contains("Starting BattlEye Service..."));
+        assert!(text.contains("Launching game..."));
+
+        assert_eq!(u32_check_dlg_button(hdlg, 1, 1), 1);
+        assert_eq!(u32_is_dlg_button_checked(hdlg, 1), 1);
+        assert_eq!(u32_end_dialog(hdlg, 1), 1);
+        assert_eq!(u32_destroy_window(hdlg), 1);
+    }
 }

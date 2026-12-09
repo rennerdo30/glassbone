@@ -11,7 +11,7 @@ use core::ffi::c_void;
 use core::ptr;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
@@ -92,6 +92,19 @@ struct WddmState {
 
 static WDDM_STATE: Mutex<Option<WddmState>> = Mutex::new(None);
 static NEXT_WDDM_HANDLE: AtomicU32 = AtomicU32::new(0x4200_0001);
+static LAST_PRESENT_HWND: AtomicUsize = AtomicUsize::new(0);
+
+/// Return the most recently observed valid target `HWND` from `D3DKMTPresent` /
+/// `D3DKMTCheckOcclusion` so multi-window DXGI swapchains present to their owning window.
+pub fn get_tracked_present_hwnd() -> usize {
+    LAST_PRESENT_HWND.load(Ordering::Relaxed)
+}
+
+fn record_present_hwnd(hwnd: usize) {
+    if hwnd != 0 && crate::user32::get_hwnd_size(hwnd).is_some() {
+        LAST_PRESENT_HWND.store(hwnd, Ordering::Relaxed);
+    }
+}
 
 fn with_wddm<R>(f: impl FnOnce(&mut WddmState) -> R) -> R {
     let mut g = WDDM_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -663,7 +676,7 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
             STATUS_SUCCESS
         }
         // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS (31, D3DKMT_QUERY_DEVICE_IDS = 28 bytes)
-        31 | 57 => {
+        31 => {
             unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
             w32(0, 0); // PhysicalAdapterIndex
             w32(4, 0x1002); // VendorID (AMD)
@@ -674,8 +687,65 @@ fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow
             w32(24, 1); // BusType = PCI
             STATUS_SUCCESS
         }
-        // KMTQAITYPE_DRIVER_DESCRIPTION (66, WCHAR[4096] = 8192 bytes)
-        66 | 67 => {
+        // KMTQAITYPE_QUERYREGISTRY (48, D3DDDI_QUERYREGISTRY_INFO >= 552 bytes)
+        48 => {
+            if sz >= 544 {
+                let qreg_type = unsafe { *(priv_ptr as *const u32) };
+                let vname_ptr = unsafe { priv_ptr.add(8) as *const u16 };
+                let mut vname = String::new();
+                for i in 0..260usize {
+                    let ch = unsafe { *vname_ptr.add(i) };
+                    if ch == 0 {
+                        break;
+                    }
+                    if let Some(c) = char::from_u32(ch as u32) {
+                        vname.push(c);
+                    }
+                }
+                if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    eprintln!(
+                        "[glassbone-wddm] QueryRegistry(qtype={qreg_type}, name='{vname}', sz={sz})"
+                    );
+                }
+                // D3DDDI_QUERYREGISTRY_STATUS_FAIL = 2 for unmapped keys so callers use defaults
+                w32(536, 0); // OutputValueSize
+                w32(540, 2); // Status = D3DDDI_QUERYREGISTRY_STATUS_FAIL
+            }
+            STATUS_SUCCESS
+        }
+        // KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID (60, WCHAR[40] = 80 bytes)
+        60 => {
+            write_utf16_fixed(
+                priv_ptr as *mut u16,
+                (sz / 2).min(40),
+                "{474C4153-424F-4E45-5744-444D00000001}",
+            );
+            STATUS_SUCCESS
+        }
+        // KMTQAITYPE_ADAPTERPERFDATA (61, 56 bytes)
+        61 => {
+            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
+            w64(8, 2_500_000_000); // MemoryFrequency
+            w64(16, 2_500_000_000); // MaxMemoryFrequency
+            w64(24, 2_500_000_000); // MaxMemoryFrequencyOC
+            w64(32, 256_000_000_000); // MemoryBandwidth
+            w64(40, 32_000_000_000); // PCIEBandwidth
+            w32(48, 1200); // FanRPM
+            w32(52, 450); // Power (0.1W)
+            STATUS_SUCCESS
+        }
+        // KMTQAITYPE_ADAPTERPERFDATACAPS (62, 64 bytes)
+        62 => {
+            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
+            w64(8, 256_000_000_000); // MaxMemoryBandwidth
+            w64(16, 32_000_000_000); // MaxPCIEBandwidth
+            w32(24, 3000); // MaxFanRPM
+            w32(28, 950); // TemperatureMax (0.1C)
+            w32(32, 850); // TemperatureWarning (0.1C)
+            STATUS_SUCCESS
+        }
+        // KMTQAITYPE_DRIVER_DESCRIPTION (65/66/67, WCHAR[4096] = 8192 bytes)
+        65..=67 => {
             write_utf16_fixed(
                 priv_ptr as *mut u16,
                 (sz / 2).min(4096),
@@ -1592,6 +1662,22 @@ fn dispatch_d3dkmt_64(name: &str, p: *mut u8) -> u32 {
             }
             STATUS_SUCCESS
         }
+        "D3DKMTPresent" => {
+            if !p.is_null() {
+                // D3DKMT_PRESENT (x64): +0 hContext/hDevice (4), +4 pad (4), +8 hWindow (8)
+                let hwnd = unsafe { *(p.add(8) as *const usize) };
+                record_present_hwnd(hwnd);
+            }
+            STATUS_SUCCESS
+        }
+        "D3DKMTCheckOcclusion" => {
+            if !p.is_null() {
+                // D3DKMT_CHECKOCCLUSION: +0 hWindow (8)
+                let hwnd = unsafe { *(p as *const usize) };
+                record_present_hwnd(hwnd);
+            }
+            STATUS_SUCCESS
+        }
         "D3DKMTCreateOverlay"
         | "D3DKMTFlipOverlay"
         | "D3DKMTUpdateOverlay"
@@ -1660,6 +1746,9 @@ win64_d3dkmt_fn!(
 win64_d3dkmt_fn!(win64_d3dkmt_create_alloc, "D3DKMTCreateAllocation");
 win64_d3dkmt_fn!(win64_d3dkmt_create_alloc2, "D3DKMTCreateAllocation2");
 win64_d3dkmt_fn!(win64_d3dkmt_query_vmem, "D3DKMTQueryVideoMemoryInfo");
+win64_d3dkmt_fn!(win64_d3dkmt_is_feature_enabled, "D3DKMTIsFeatureEnabled");
+win64_d3dkmt_fn!(win64_d3dkmt_present, "D3DKMTPresent");
+win64_d3dkmt_fn!(win64_d3dkmt_check_occlusion, "D3DKMTCheckOcclusion");
 
 unsafe extern "win64" fn win64_d3dkmt_ok(_p: *mut c_void) -> u32 {
     let _g = SudGuard::enter();
@@ -1710,6 +1799,9 @@ pub fn resolve_d3dkmt_shim(dll: &str, sym: &str) -> Option<u64> {
         "D3DKMTCreateAllocation" => win64_d3dkmt_create_alloc as *const () as usize,
         "D3DKMTCreateAllocation2" => win64_d3dkmt_create_alloc2 as *const () as usize,
         "D3DKMTQueryVideoMemoryInfo" => win64_d3dkmt_query_vmem as *const () as usize,
+        "D3DKMTIsFeatureEnabled" => win64_d3dkmt_is_feature_enabled as *const () as usize,
+        "D3DKMTPresent" => win64_d3dkmt_present as *const () as usize,
+        "D3DKMTCheckOcclusion" => win64_d3dkmt_check_occlusion as *const () as usize,
         "D3DKMTCreateOverlay"
         | "D3DKMTFlipOverlay"
         | "D3DKMTUpdateOverlay"

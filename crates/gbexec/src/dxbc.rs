@@ -6,6 +6,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Mutex;
+
+static LOGGED_UNKNOWN_OPCODES: Mutex<Option<BTreeSet<u32>>> = Mutex::new(None);
+
+fn log_unknown_opcode_once(opcode: u32) {
+    let mut g = LOGGED_UNKNOWN_OPCODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(BTreeSet::new);
+    if set.insert(opcode) {
+        eprintln!("[glassbone-dxbc] unhandled SM 4/5 opcode 0x{opcode:02x} (emitted safe no-op)");
+    }
+}
 
 /// Base uniform-buffer binding slots per stage so VS and PS CB slots never collide
 /// inside a linked OpenGL 4.3 program.
@@ -612,6 +625,7 @@ struct ShaderEmitCtx {
     samplers: BTreeSet<u32>,
     uav_decls: BTreeMap<u32, UavBindingInfo>,
     tgsm_decls: BTreeMap<u32, u32>,
+    tgsm_strides: BTreeMap<u32, u32>,
     ps_interp: BTreeMap<u32, u32>,
     in_sv: BTreeMap<u32, u32>,
     out_sv: BTreeMap<u32, u32>,
@@ -654,6 +668,7 @@ impl ShaderEmitCtx {
             samplers: BTreeSet::new(),
             uav_decls: BTreeMap::new(),
             tgsm_decls: BTreeMap::new(),
+            tgsm_strides: BTreeMap::new(),
             ps_interp: BTreeMap::new(),
             in_sv,
             out_sv,
@@ -691,6 +706,30 @@ impl ShaderEmitCtx {
                     format!("(int({reg}) + {off})")
                 }
             }
+        }
+    }
+
+    fn cb_name(&self, slot: u32) -> String {
+        if self.stage == ShaderStage::Pixel {
+            format!("ps_cb{slot}")
+        } else {
+            format!("cb{slot}")
+        }
+    }
+
+    fn tex_name(&self, slot: u32) -> String {
+        if self.stage == ShaderStage::Vertex {
+            format!("vs_t{slot}")
+        } else {
+            format!("t{slot}")
+        }
+    }
+
+    fn srv_buf_name(&self, slot: u32) -> String {
+        if self.stage == ShaderStage::Vertex {
+            format!("vs_t_buf{slot}")
+        } else {
+            format!("t_buf{slot}")
         }
     }
 
@@ -741,7 +780,7 @@ impl ShaderEmitCtx {
                     .get(1)
                     .map(|i| self.index_expr(i))
                     .unwrap_or_else(|| "0".into());
-                format!("cb{slot}[{elem}]")
+                format!("{}[{elem}]", self.cb_name(slot))
             }
             9 => {
                 let elem = op
@@ -966,7 +1005,16 @@ impl ShaderEmitCtx {
             match self.stage {
                 ShaderStage::Vertex => {
                     if sv != 1 {
-                        let _ = writeln!(out, "layout(location = {reg}) out vec4 v_out{reg};");
+                        let is_int = self.outputs.iter().any(|e| {
+                            e.register == reg
+                                && matches!(
+                                    e.component_type,
+                                    ComponentType::Uint32 | ComponentType::Sint32
+                                )
+                        });
+                        let qual = if is_int { "flat " } else { "" };
+                        let _ =
+                            writeln!(out, "layout(location = {reg}) {qual}out vec4 v_out{reg};");
                     }
                 }
                 ShaderStage::Pixel => {
@@ -984,9 +1032,14 @@ impl ShaderEmitCtx {
         for (&slot, &vec_count) in &self.cb_decls {
             let count = vec_count.clamp(1, 4096);
             let binding = cb_base + slot;
+            let (blk, var) = if self.stage == ShaderStage::Pixel {
+                (format!("PS_CB_{slot}"), format!("ps_cb{slot}"))
+            } else {
+                (format!("CB_{slot}"), format!("cb{slot}"))
+            };
             let _ = writeln!(
                 out,
-                "layout(std140, binding = {binding}) uniform CB_{slot} {{ vec4 cb{slot}[{count}]; }};"
+                "layout(std140, binding = {binding}) uniform {blk} {{ vec4 {var}[{count}]; }};"
             );
         }
 
@@ -998,16 +1051,22 @@ impl ShaderEmitCtx {
         for (&slot, info) in &self.res_decls {
             match info.dim {
                 ResourceDim::RawBuffer | ResourceDim::StructuredBuffer => {
+                    let (blk, var) = if self.stage == ShaderStage::Vertex {
+                        (format!("VS_SRV_BUF_{slot}"), format!("vs_t_buf{slot}"))
+                    } else {
+                        (format!("SRV_BUF_{slot}"), format!("t_buf{slot}"))
+                    };
                     let _ = writeln!(
                         out,
-                        "layout(std430, binding = {}) readonly buffer SRV_BUF_{slot} {{ uint t_buf{slot}[]; }};",
+                        "layout(std430, binding = {}) readonly buffer {blk} {{ uint {var}[]; }};",
                         slot + 8
                     );
                 }
                 _ => {
                     let unit = tex_base + slot;
                     let sty = info.dim.glsl_sampler_type();
-                    let _ = writeln!(out, "layout(binding = {unit}) uniform {sty} t{slot};");
+                    let tname = self.tex_name(slot);
+                    let _ = writeln!(out, "layout(binding = {unit}) uniform {sty} {tname};");
                 }
             }
         }
@@ -1345,6 +1404,7 @@ pub fn compile_shex_tokens_to_glsl(
                     let slot = op.first_imm();
                     let bytes = if cur < next_pc { tokens[cur] } else { 4 };
                     ctx.tgsm_decls.insert(slot, bytes.div_ceil(4));
+                    ctx.tgsm_strides.insert(slot, 4);
                 }
             }
             0xA0 => {
@@ -1358,6 +1418,7 @@ pub fn compile_shex_tokens_to_glsl(
                     };
                     ctx.tgsm_decls
                         .insert(slot, stride.saturating_mul(count).div_ceil(4));
+                    ctx.tgsm_strides.insert(slot, stride.max(4));
                 }
             }
             0xA1 => {
@@ -1862,20 +1923,202 @@ pub fn compile_shex_tokens_to_glsl(
                 let rhs = format!("bitCount({})", ctx.src_uint(&a, dst.write_mask));
                 ctx.store_int(&dst, &rhs);
             }
+            0x87 | 0x89 => {
+                // firstbit_hi (unsigned) / firstbit_shi (signed): bit offset from MSB, or -1 if 0 (or -1 for signed)
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                if let Some((lhs, m)) = ctx.dst_lhs(&dst) {
+                    let n = mask_count(m);
+                    let src_e = if opcode == 0x87 {
+                        ctx.src_uint(&a, m)
+                    } else {
+                        ctx.src_int(&a, m)
+                    };
+                    let ity = vec_ty(n, "i");
+                    if n == 1 {
+                        ctx.emit_line(&format!(
+                            "{{ int _gb_msb = findMSB({src_e}); {lhs} = intBitsToFloat((_gb_msb < 0) ? -1 : (31 - _gb_msb)); }}"
+                        ));
+                    } else {
+                        ctx.emit_line(&format!(
+                            "{{ {ity} _gb_msb = findMSB({src_e}); {lhs} = intBitsToFloat(mix({ity}(31) - _gb_msb, {ity}(-1), lessThan(_gb_msb, {ity}(0)))); }}"
+                        ));
+                    }
+                }
+            }
+            0x88 => {
+                // firstbit_lo
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let rhs = format!("findLSB({})", ctx.src_uint(&a, dst.write_mask));
+                ctx.store_int(&dst, &rhs);
+            }
+            0x8A | 0x8B => {
+                // ibfe / ubfe: dst, width, offset, value
+                let dst = decode_operand(tokens, &mut cur)?;
+                let width = decode_operand(tokens, &mut cur)?;
+                let offset = decode_operand(tokens, &mut cur)?;
+                let val = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let signed = opcode == 0x8A;
+                let mut comps = Vec::new();
+                for c in 0..4u32 {
+                    let bit = 1u8.wrapping_shl(c);
+                    if (m & bit) != 0 {
+                        let v_c = if signed {
+                            ctx.src_int(&val, bit)
+                        } else {
+                            ctx.src_uint(&val, bit)
+                        };
+                        let o_c = ctx.src_uint(&offset, bit);
+                        let w_c = ctx.src_uint(&width, bit);
+                        comps.push(format!(
+                            "bitfieldExtract({v_c}, int({o_c} & 31u), int({w_c} & 31u))"
+                        ));
+                    }
+                }
+                if signed {
+                    let rhs = if comps.len() == 1 {
+                        comps[0].clone()
+                    } else {
+                        format!("{}({})", vec_ty(comps.len(), "i"), comps.join(", "))
+                    };
+                    ctx.store_int(&dst, &rhs);
+                } else {
+                    let rhs = if comps.len() == 1 {
+                        comps[0].clone()
+                    } else {
+                        format!("{}({})", vec_ty(comps.len(), "u"), comps.join(", "))
+                    };
+                    ctx.store_uint(&dst, &rhs);
+                }
+            }
+            0x8C => {
+                // bfi: dst, width, offset, insert, base
+                let dst = decode_operand(tokens, &mut cur)?;
+                let width = decode_operand(tokens, &mut cur)?;
+                let offset = decode_operand(tokens, &mut cur)?;
+                let ins = decode_operand(tokens, &mut cur)?;
+                let base = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let mut comps = Vec::new();
+                for c in 0..4u32 {
+                    let bit = 1u8.wrapping_shl(c);
+                    if (m & bit) != 0 {
+                        let b_c = ctx.src_uint(&base, bit);
+                        let i_c = ctx.src_uint(&ins, bit);
+                        let o_c = ctx.src_uint(&offset, bit);
+                        let w_c = ctx.src_uint(&width, bit);
+                        comps.push(format!(
+                            "bitfieldInsert({b_c}, {i_c}, int({o_c} & 31u), int({w_c} & 31u))"
+                        ));
+                    }
+                }
+                let rhs = if comps.len() == 1 {
+                    comps[0].clone()
+                } else {
+                    format!("{}({})", vec_ty(comps.len(), "u"), comps.join(", "))
+                };
+                ctx.store_uint(&dst, &rhs);
+            }
             0x8D => {
                 let dst = decode_operand(tokens, &mut cur)?;
                 let a = decode_operand(tokens, &mut cur)?;
                 let rhs = format!("bitfieldReverse({})", ctx.src_uint(&a, dst.write_mask));
                 ctx.store_uint(&dst, &rhs);
             }
+            0x8E => {
+                // swapc: dst0, dst1, cond, a, b
+                let dst0 = decode_operand(tokens, &mut cur)?;
+                let dst1 = decode_operand(tokens, &mut cur)?;
+                let cond = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                let m = if !dst0.is_null() {
+                    dst0.write_mask
+                } else {
+                    dst1.write_mask
+                };
+                let n = mask_count(m);
+                let fty = vec_ty(n, "");
+                let uty = vec_ty(n, "u");
+                let c_u = ctx.src_uint(&cond, m);
+                let va = ctx.src_float(&a, m);
+                let vb = ctx.src_float(&b, m);
+                let lhs0 = ctx.dst_lhs(&dst0).map(|(l, _)| l);
+                let lhs1 = ctx.dst_lhs(&dst1).map(|(l, _)| l);
+                let (e0, e1) = if n == 1 {
+                    (
+                        "((_gb_sc != 0u) ? _gb_sb : _gb_sa)".to_string(),
+                        "((_gb_sc != 0u) ? _gb_sa : _gb_sb)".to_string(),
+                    )
+                } else {
+                    (
+                        format!("mix(_gb_sa, _gb_sb, notEqual(_gb_sc, {uty}(0u)))"),
+                        format!("mix(_gb_sb, _gb_sa, notEqual(_gb_sc, {uty}(0u)))"),
+                    )
+                };
+                let mut stmt =
+                    format!("{{ {uty} _gb_sc = {c_u}; {fty} _gb_sa = {va}; {fty} _gb_sb = {vb}; ");
+                if let Some(l0) = lhs0 {
+                    let _ = write!(stmt, "{l0} = {e0}; ");
+                }
+                if let Some(l1) = lhs1 {
+                    let _ = write!(stmt, "{l1} = {e1}; ");
+                }
+                stmt.push('}');
+                ctx.emit_line(&stmt);
+            }
+            0xCB => {
+                // f32tof16
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let mut comps = Vec::new();
+                for c in 0..4u32 {
+                    let bit = 1u8.wrapping_shl(c);
+                    if (m & bit) != 0 {
+                        comps.push(format!(
+                            "packHalf2x16(vec2({}, 0.0))",
+                            ctx.src_float(&a, bit)
+                        ));
+                    }
+                }
+                let rhs = if comps.len() == 1 {
+                    comps[0].clone()
+                } else {
+                    format!("{}({})", vec_ty(comps.len(), "u"), comps.join(", "))
+                };
+                ctx.store_uint(&dst, &rhs);
+            }
+            0xCC => {
+                // f16tof32
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let mut comps = Vec::new();
+                for c in 0..4u32 {
+                    let bit = 1u8.wrapping_shl(c);
+                    if (m & bit) != 0 {
+                        comps.push(format!("unpackHalf2x16({}).x", ctx.src_uint(&a, bit)));
+                    }
+                }
+                let rhs = if comps.len() == 1 {
+                    comps[0].clone()
+                } else {
+                    format!("{}({})", vec_ty(comps.len(), ""), comps.join(", "))
+                };
+                ctx.store_float(&dst, &rhs, sat);
+            }
 
             // ---------------- Texture Sampling & Loads ----------------
-            0x45 | 0x48 | 0x4A | 0x49 => {
+            0x45..=0x4A => {
                 let dst = decode_operand(tokens, &mut cur)?;
                 let coord = decode_operand(tokens, &mut cur)?;
                 let res = decode_operand(tokens, &mut cur)?;
                 let _samp = decode_operand(tokens, &mut cur)?;
                 let slot = res.first_imm();
+                let tname = ctx.tex_name(slot);
                 let dim = ctx
                     .res_decls
                     .get(&slot)
@@ -1888,48 +2131,135 @@ pub fn compile_shex_tokens_to_glsl(
                     _ => 0xF,
                 };
                 let c_expr = ctx.src_float(&coord, coord_mask);
+                let off_str = sample_offset.map(|off| match dim.coord_components() {
+                    1 => format!("{}", off[0]),
+                    2 => format!("ivec2({}, {})", off[0], off[1]),
+                    _ => format!("ivec3({}, {}, {})", off[0], off[1], off[2]),
+                });
                 let sample_call = match opcode {
                     0x45 => {
-                        if let Some(off) = sample_offset {
-                            let off_s = match dim.coord_components() {
-                                1 => format!("{}", off[0]),
-                                2 => format!("ivec2({}, {})", off[0], off[1]),
-                                _ => format!("ivec3({}, {}, {})", off[0], off[1], off[2]),
-                            };
-                            format!("textureOffset(t{slot}, {c_expr}, {off_s})")
+                        if let Some(off_s) = off_str {
+                            format!("textureOffset({tname}, {c_expr}, {off_s})")
                         } else {
-                            format!("texture(t{slot}, {c_expr})")
+                            format!("texture({tname}, {c_expr})")
                         }
+                    }
+                    0x46 => {
+                        // sample_c
+                        let ref_op = decode_operand(tokens, &mut cur)?;
+                        let ref_v = ctx.src_float(&ref_op, 0x1);
+                        let raw = if let Some(off_s) = off_str {
+                            format!("textureOffset({tname}, {c_expr}, {off_s}).x")
+                        } else {
+                            format!("texture({tname}, {c_expr}).x")
+                        };
+                        format!("vec4(float(({ref_v}) <= ({raw})))")
+                    }
+                    0x47 => {
+                        // sample_c_lz
+                        let ref_op = decode_operand(tokens, &mut cur)?;
+                        let ref_v = ctx.src_float(&ref_op, 0x1);
+                        let raw = if let Some(off_s) = off_str {
+                            format!("textureLodOffset({tname}, {c_expr}, 0.0, {off_s}).x")
+                        } else {
+                            format!("textureLod({tname}, {c_expr}, 0.0).x")
+                        };
+                        format!("vec4(float(({ref_v}) <= ({raw})))")
                     }
                     0x48 => {
                         let lod = decode_operand(tokens, &mut cur)?;
                         let lod_s = ctx.src_float(&lod, 0x1);
-                        format!("textureLod(t{slot}, {c_expr}, {lod_s})")
+                        if let Some(off_s) = off_str {
+                            format!("textureLodOffset({tname}, {c_expr}, {lod_s}, {off_s})")
+                        } else {
+                            format!("textureLod({tname}, {c_expr}, {lod_s})")
+                        }
                     }
                     0x4A => {
                         let bias = decode_operand(tokens, &mut cur)?;
                         let bias_s = ctx.src_float(&bias, 0x1);
-                        format!("texture(t{slot}, {c_expr}, {bias_s})")
+                        if let Some(off_s) = off_str {
+                            format!("textureOffset({tname}, {c_expr}, {off_s}, {bias_s})")
+                        } else {
+                            format!("texture({tname}, {c_expr}, {bias_s})")
+                        }
                     }
                     _ => {
                         let ddx = decode_operand(tokens, &mut cur)?;
                         let ddy = decode_operand(tokens, &mut cur)?;
-                        format!(
-                            "textureGrad(t{slot}, {c_expr}, {}, {})",
-                            ctx.src_float(&ddx, coord_mask),
-                            ctx.src_float(&ddy, coord_mask)
-                        )
+                        let dx_s = ctx.src_float(&ddx, coord_mask);
+                        let dy_s = ctx.src_float(&ddy, coord_mask);
+                        if let Some(off_s) = off_str {
+                            format!("textureGradOffset({tname}, {c_expr}, {dx_s}, {dy_s}, {off_s})")
+                        } else {
+                            format!("textureGrad({tname}, {c_expr}, {dx_s}, {dy_s})")
+                        }
                     }
                 };
                 let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
                 let rhs = format!("({sample_call}).{sw}");
                 ctx.store_float(&dst, &rhs, sat);
             }
+            0x6D | 0x7E | 0x7F | 0x80 => {
+                // gather4 / gather4_c / gather4_po / gather4_po_c
+                let dst = decode_operand(tokens, &mut cur)?;
+                let coord = decode_operand(tokens, &mut cur)?;
+                let prog_off = if matches!(opcode, 0x7F | 0x80) {
+                    Some(decode_operand(tokens, &mut cur)?)
+                } else {
+                    None
+                };
+                let res = decode_operand(tokens, &mut cur)?;
+                let _samp = decode_operand(tokens, &mut cur)?;
+                let ref_op = if matches!(opcode, 0x7E | 0x80) {
+                    Some(decode_operand(tokens, &mut cur)?)
+                } else {
+                    None
+                };
+                let slot = res.first_imm();
+                let tname = ctx.tex_name(slot);
+                let dim = ctx
+                    .res_decls
+                    .get(&slot)
+                    .map(|r| r.dim)
+                    .unwrap_or(ResourceDim::Texture2D);
+                let coord_mask = match dim.coord_components() {
+                    3 => 0x7,
+                    4 => 0xF,
+                    _ => 0x3,
+                };
+                let c_expr = ctx.src_float(&coord, coord_mask);
+                let comp = res.swizzle[0].min(3);
+                let gathered = if let Some(po) = prog_off {
+                    format!(
+                        "textureGatherOffset({tname}, {c_expr}, {}, {comp})",
+                        ctx.src_int(&po, 0x3)
+                    )
+                } else if let Some(off) = sample_offset {
+                    format!(
+                        "textureGatherOffset({tname}, {c_expr}, ivec2({}, {}), {comp})",
+                        off[0], off[1]
+                    )
+                } else {
+                    format!("textureGather({tname}, {c_expr}, {comp})")
+                };
+                let final_v4 = if let Some(ref_v) = ref_op {
+                    format!(
+                        "vec4(lessThanEqual(vec4({}), {gathered}))",
+                        ctx.src_float(&ref_v, 0x1)
+                    )
+                } else {
+                    gathered
+                };
+                let sw = swizzle_for_mask([0, 1, 2, 3], dst.write_mask);
+                ctx.store_float(&dst, &format!("({final_v4}).{sw}"), sat);
+            }
             0x2D => {
                 let dst = decode_operand(tokens, &mut cur)?;
                 let addr = decode_operand(tokens, &mut cur)?;
                 let res = decode_operand(tokens, &mut cur)?;
                 let slot = res.first_imm();
+                let tname = ctx.tex_name(slot);
                 let dim = ctx
                     .res_decls
                     .get(&slot)
@@ -1937,20 +2267,20 @@ pub fn compile_shex_tokens_to_glsl(
                     .unwrap_or(ResourceDim::Texture2D);
                 let fetch = match dim {
                     ResourceDim::Buffer => {
-                        format!("texelFetch(t{slot}, {})", ctx.src_int(&addr, 0x1))
+                        format!("texelFetch({tname}, {})", ctx.src_int(&addr, 0x1))
                     }
                     ResourceDim::Texture1D => format!(
-                        "texelFetch(t{slot}, {}, {})",
+                        "texelFetch({tname}, {}, {})",
                         ctx.src_int(&addr, 0x1),
                         ctx.src_int(&addr, 0x8)
                     ),
                     ResourceDim::Texture3D | ResourceDim::Texture2DArray => format!(
-                        "texelFetch(t{slot}, {}, {})",
+                        "texelFetch({tname}, {}, {})",
                         ctx.src_int(&addr, 0x7),
                         ctx.src_int(&addr, 0x8)
                     ),
                     _ => format!(
-                        "texelFetch(t{slot}, {}, {})",
+                        "texelFetch({tname}, {}, {})",
                         ctx.src_int(&addr, 0x3),
                         ctx.src_int(&addr, 0x8)
                     ),
@@ -1959,24 +2289,55 @@ pub fn compile_shex_tokens_to_glsl(
                 let rhs = format!("({fetch}).{sw}");
                 ctx.store_float(&dst, &rhs, sat);
             }
+            0x2E => {
+                // ld_ms dst, coord, res, sampleIdx
+                let dst = decode_operand(tokens, &mut cur)?;
+                let addr = decode_operand(tokens, &mut cur)?;
+                let res = decode_operand(tokens, &mut cur)?;
+                let samp_idx = decode_operand(tokens, &mut cur)?;
+                let slot = res.first_imm();
+                let tname = ctx.tex_name(slot);
+                let dim = ctx
+                    .res_decls
+                    .get(&slot)
+                    .map(|r| r.dim)
+                    .unwrap_or(ResourceDim::Texture2DMS);
+                let coord = if dim == ResourceDim::Texture2DMSArray {
+                    ctx.src_int(&addr, 0x7)
+                } else {
+                    ctx.src_int(&addr, 0x3)
+                };
+                let fetch = format!(
+                    "texelFetch({tname}, {coord}, {})",
+                    ctx.src_int(&samp_idx, 0x1)
+                );
+                let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
+                ctx.store_float(&dst, &format!("({fetch}).{sw}"), sat);
+            }
             0xA3 => {
                 let dst = decode_operand(tokens, &mut cur)?;
                 let addr = decode_operand(tokens, &mut cur)?;
                 let uav = decode_operand(tokens, &mut cur)?;
                 let slot = uav.first_imm();
-                let dim = ctx
-                    .uav_decls
-                    .get(&slot)
+                let info = ctx.uav_decls.get(&slot).cloned();
+                let dim = info
+                    .as_ref()
                     .map(|u| u.dim)
                     .unwrap_or(ResourceDim::Texture2D);
+                let ret_ty = info.as_ref().map(|u| u.return_type).unwrap_or(5);
                 let coord = match dim {
                     ResourceDim::Texture1D => ctx.src_int(&addr, 0x1),
                     ResourceDim::Texture3D => ctx.src_int(&addr, 0x7),
                     _ => ctx.src_int(&addr, 0x3),
                 };
                 let sw = swizzle_for_mask(uav.swizzle, dst.write_mask);
-                let rhs = format!("(vec4(imageLoad(uav{slot}, {coord}))).{sw}");
-                ctx.store_float(&dst, &rhs, sat);
+                match ret_ty {
+                    3 => ctx.store_int(&dst, &format!("(imageLoad(uav{slot}, {coord})).{sw}")),
+                    4 => ctx.store_uint(&dst, &format!("(imageLoad(uav{slot}, {coord})).{sw}")),
+                    _ => {
+                        ctx.store_float(&dst, &format!("(imageLoad(uav{slot}, {coord})).{sw}"), sat)
+                    }
+                }
             }
             0xA4 => {
                 let uav = decode_operand(tokens, &mut cur)?;
@@ -2006,12 +2367,17 @@ pub fn compile_shex_tokens_to_glsl(
                 let byte_off = decode_operand(tokens, &mut cur)?;
                 let val = decode_operand(tokens, &mut cur)?;
                 let slot = uav.first_imm();
+                let buf_name = if uav.op_type == 31 {
+                    format!("g{slot}")
+                } else {
+                    format!("uav_buf{slot}")
+                };
                 let base_idx = format!("({} >> 2u)", ctx.src_uint(&byte_off, 0x1));
                 for c in 0..4u32 {
                     let bit = 1u8.wrapping_shl(c);
                     if (uav.write_mask & bit) != 0 {
                         let v_c = ctx.src_uint(&val, bit);
-                        ctx.emit_line(&format!("uav_buf{slot}[{base_idx} + {c}u] = {v_c};"));
+                        ctx.emit_line(&format!("{buf_name}[{base_idx} + {c}u] = {v_c};"));
                     }
                 }
             }
@@ -2020,10 +2386,10 @@ pub fn compile_shex_tokens_to_glsl(
                 let byte_off = decode_operand(tokens, &mut cur)?;
                 let src = decode_operand(tokens, &mut cur)?;
                 let slot = src.first_imm();
-                let buf_name = if src.op_type == 30 {
-                    format!("uav_buf{slot}")
-                } else {
-                    format!("t_buf{slot}")
+                let buf_name = match src.op_type {
+                    30 => format!("uav_buf{slot}"),
+                    31 => format!("g{slot}"),
+                    _ => ctx.srv_buf_name(slot),
                 };
                 let base_idx = format!("({} >> 2u)", ctx.src_uint(&byte_off, 0x1));
                 let mut comps = Vec::new();
@@ -2040,36 +2406,272 @@ pub fn compile_shex_tokens_to_glsl(
                 };
                 ctx.store_uint(&dst, &rhs);
             }
+            0xA7 => {
+                // ld_structured dst, structIdx, byteOff, src
+                let dst = decode_operand(tokens, &mut cur)?;
+                let struct_idx = decode_operand(tokens, &mut cur)?;
+                let byte_off = decode_operand(tokens, &mut cur)?;
+                let src = decode_operand(tokens, &mut cur)?;
+                let slot = src.first_imm();
+                let (buf_name, stride) = match src.op_type {
+                    30 => (
+                        format!("uav_buf{slot}"),
+                        ctx.uav_decls
+                            .get(&slot)
+                            .map(|u| u.stride)
+                            .unwrap_or(4)
+                            .max(4),
+                    ),
+                    31 => (
+                        format!("g{slot}"),
+                        ctx.tgsm_strides.get(&slot).copied().unwrap_or(4).max(4),
+                    ),
+                    _ => (
+                        ctx.srv_buf_name(slot),
+                        ctx.res_decls
+                            .get(&slot)
+                            .map(|r| r.stride)
+                            .unwrap_or(4)
+                            .max(4),
+                    ),
+                };
+                let base_idx = format!(
+                    "(({} * {stride}u + {}) >> 2u)",
+                    ctx.src_uint(&struct_idx, 0x1),
+                    ctx.src_uint(&byte_off, 0x1)
+                );
+                let mut comps = Vec::new();
+                for c in 0..4u32 {
+                    if (dst.write_mask & (1u8.wrapping_shl(c))) != 0 {
+                        let sw = src.swizzle[c as usize].min(3);
+                        comps.push(format!("{buf_name}[{base_idx} + {sw}u]"));
+                    }
+                }
+                let rhs = if comps.len() == 1 {
+                    comps[0].clone()
+                } else {
+                    format!("{}({})", vec_ty(comps.len(), "u"), comps.join(", "))
+                };
+                ctx.store_uint(&dst, &rhs);
+            }
+            0xA8 => {
+                // store_structured dst, structIdx, byteOff, val
+                let dst = decode_operand(tokens, &mut cur)?;
+                let struct_idx = decode_operand(tokens, &mut cur)?;
+                let byte_off = decode_operand(tokens, &mut cur)?;
+                let val = decode_operand(tokens, &mut cur)?;
+                let slot = dst.first_imm();
+                let (buf_name, stride) = if dst.op_type == 31 {
+                    (
+                        format!("g{slot}"),
+                        ctx.tgsm_strides.get(&slot).copied().unwrap_or(4).max(4),
+                    )
+                } else {
+                    (
+                        format!("uav_buf{slot}"),
+                        ctx.uav_decls
+                            .get(&slot)
+                            .map(|u| u.stride)
+                            .unwrap_or(4)
+                            .max(4),
+                    )
+                };
+                let base_idx = format!(
+                    "(({} * {stride}u + {}) >> 2u)",
+                    ctx.src_uint(&struct_idx, 0x1),
+                    ctx.src_uint(&byte_off, 0x1)
+                );
+                for c in 0..4u32 {
+                    let bit = 1u8.wrapping_shl(c);
+                    if (dst.write_mask & bit) != 0 {
+                        let v_c = ctx.src_uint(&val, bit);
+                        ctx.emit_line(&format!("{buf_name}[{base_idx} + {c}u] = {v_c};"));
+                    }
+                }
+            }
+            0xA9..=0xB1 => {
+                // atomic_and/or/xor/cmp_store/iadd/imax/imin/umax/umin
+                let dst = decode_operand(tokens, &mut cur)?;
+                let addr = decode_operand(tokens, &mut cur)?;
+                let val0 = decode_operand(tokens, &mut cur)?;
+                let val1 = if opcode == 0xAC {
+                    Some(decode_operand(tokens, &mut cur)?)
+                } else {
+                    None
+                };
+                let slot = dst.first_imm();
+                let (buf_name, stride) = if dst.op_type == 31 {
+                    (
+                        format!("g{slot}"),
+                        ctx.tgsm_strides.get(&slot).copied().unwrap_or(4),
+                    )
+                } else {
+                    (
+                        format!("uav_buf{slot}"),
+                        ctx.uav_decls.get(&slot).map(|u| u.stride).unwrap_or(4),
+                    )
+                };
+                let idx = if stride > 4 {
+                    format!(
+                        "(({} * {stride}u + {}) >> 2u)",
+                        ctx.src_uint(&addr, 0x1),
+                        ctx.src_uint(&addr, 0x2)
+                    )
+                } else {
+                    format!("({} >> 2u)", ctx.src_uint(&addr, 0x1))
+                };
+                let v0 = ctx.src_uint(&val0, 0x1);
+                let call = match opcode {
+                    0xA9 => format!("atomicAnd({buf_name}[{idx}], {v0});"),
+                    0xAA => format!("atomicOr({buf_name}[{idx}], {v0});"),
+                    0xAB => format!("atomicXor({buf_name}[{idx}], {v0});"),
+                    0xAC => format!(
+                        "atomicCompSwap({buf_name}[{idx}], {v0}, {});",
+                        ctx.src_uint(val1.as_ref().unwrap(), 0x1)
+                    ),
+                    0xAD => format!("atomicAdd({buf_name}[{idx}], {v0});"),
+                    0xAE | 0xB0 => format!("atomicMax({buf_name}[{idx}], {v0});"),
+                    _ => format!("atomicMin({buf_name}[{idx}], {v0});"),
+                };
+                ctx.emit_line(&call);
+            }
+            0xB2 | 0xB3 => {
+                // imm_atomic_alloc / imm_atomic_consume
+                let ret_dst = decode_operand(tokens, &mut cur)?;
+                let _uav = decode_operand(tokens, &mut cur)?;
+                ctx.store_uint(&ret_dst, "0u");
+            }
+            0xB4..=0xBC => {
+                // imm_atomic_iadd/and/or/xor/exch/cmp_exch/imax/imin/umax/umin
+                let ret_dst = decode_operand(tokens, &mut cur)?;
+                let dst = decode_operand(tokens, &mut cur)?;
+                let addr = decode_operand(tokens, &mut cur)?;
+                let val0 = decode_operand(tokens, &mut cur)?;
+                let val1 = if opcode == 0xB9 {
+                    Some(decode_operand(tokens, &mut cur)?)
+                } else {
+                    None
+                };
+                let slot = dst.first_imm();
+                let (buf_name, stride) = if dst.op_type == 31 {
+                    (
+                        format!("g{slot}"),
+                        ctx.tgsm_strides.get(&slot).copied().unwrap_or(4),
+                    )
+                } else {
+                    (
+                        format!("uav_buf{slot}"),
+                        ctx.uav_decls.get(&slot).map(|u| u.stride).unwrap_or(4),
+                    )
+                };
+                let idx = if stride > 4 {
+                    format!(
+                        "(({} * {stride}u + {}) >> 2u)",
+                        ctx.src_uint(&addr, 0x1),
+                        ctx.src_uint(&addr, 0x2)
+                    )
+                } else {
+                    format!("({} >> 2u)", ctx.src_uint(&addr, 0x1))
+                };
+                let v0 = ctx.src_uint(&val0, 0x1);
+                let expr = match opcode {
+                    0xB4 => format!("atomicAdd({buf_name}[{idx}], {v0})"),
+                    0xB5 => format!("atomicAnd({buf_name}[{idx}], {v0})"),
+                    0xB6 => format!("atomicOr({buf_name}[{idx}], {v0})"),
+                    0xB7 => format!("atomicXor({buf_name}[{idx}], {v0})"),
+                    0xB8 => format!("atomicExchange({buf_name}[{idx}], {v0})"),
+                    0xB9 => format!(
+                        "atomicCompSwap({buf_name}[{idx}], {v0}, {})",
+                        ctx.src_uint(val1.as_ref().unwrap(), 0x1)
+                    ),
+                    0xBA | 0xBC => format!("atomicMax({buf_name}[{idx}], {v0})"),
+                    _ => format!("atomicMin({buf_name}[{idx}], {v0})"),
+                };
+                if ret_dst.is_null() {
+                    ctx.emit_line(&format!("{expr};"));
+                } else {
+                    ctx.store_uint(&ret_dst, &expr);
+                }
+            }
             0x3D => {
                 let dst = decode_operand(tokens, &mut cur)?;
                 let mip = decode_operand(tokens, &mut cur)?;
                 let res = decode_operand(tokens, &mut cur)?;
+                let ret_mod = (op_tok >> 11) & 0x3; // 0=float, 1=rcpFloat, 2=uint
                 let slot = res.first_imm();
+                let tname = ctx.tex_name(slot);
                 let dim = ctx
                     .res_decls
                     .get(&slot)
                     .map(|r| r.dim)
                     .unwrap_or(ResourceDim::Texture2D);
                 let mip_i = ctx.src_int(&mip, 0x1);
-                let sz_v4 = match dim {
-                    ResourceDim::Texture1D => {
-                        format!(
-                            "vec4(float(textureSize(t{slot}, {mip_i})), 0.0, 0.0, float(textureQueryLevels(t{slot})))"
-                        )
-                    }
-                    ResourceDim::Texture3D | ResourceDim::Texture2DArray => {
-                        format!(
-                            "vec4(vec3(textureSize(t{slot}, {mip_i})), float(textureQueryLevels(t{slot})))"
-                        )
-                    }
-                    _ => {
-                        format!(
-                            "vec4(vec2(textureSize(t{slot}, {mip_i})), 0.0, float(textureQueryLevels(t{slot})))"
-                        )
-                    }
-                };
                 let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
-                ctx.store_float(&dst, &format!("({sz_v4}).{sw}"), false);
+                if ret_mod == 2 {
+                    let sz_u4 = match dim {
+                        ResourceDim::Texture1D => format!(
+                            "uvec4(uint(textureSize({tname}, {mip_i})), 0u, 0u, uint(textureQueryLevels({tname})))"
+                        ),
+                        ResourceDim::Texture3D | ResourceDim::Texture2DArray => format!(
+                            "uvec4(uvec3(textureSize({tname}, {mip_i})), uint(textureQueryLevels({tname})))"
+                        ),
+                        _ => format!(
+                            "uvec4(uvec2(textureSize({tname}, {mip_i})), 0u, uint(textureQueryLevels({tname})))"
+                        ),
+                    };
+                    ctx.store_uint(&dst, &format!("({sz_u4}).{sw}"));
+                } else {
+                    let sz_v4 = match dim {
+                        ResourceDim::Texture1D => format!(
+                            "vec4(float(textureSize({tname}, {mip_i})), 0.0, 0.0, float(textureQueryLevels({tname})))"
+                        ),
+                        ResourceDim::Texture3D | ResourceDim::Texture2DArray => format!(
+                            "vec4(vec3(textureSize({tname}, {mip_i})), float(textureQueryLevels({tname})))"
+                        ),
+                        _ => format!(
+                            "vec4(vec2(textureSize({tname}, {mip_i})), 0.0, float(textureQueryLevels({tname})))"
+                        ),
+                    };
+                    if ret_mod == 1 {
+                        ctx.store_float(
+                            &dst,
+                            &format!("(1.0 / max(({sz_v4}).{sw}, 1e-30))"),
+                            false,
+                        );
+                    } else {
+                        ctx.store_float(&dst, &format!("({sz_v4}).{sw}"), false);
+                    }
+                }
+            }
+            0xCF => {
+                // bufinfo dst, src
+                let dst = decode_operand(tokens, &mut cur)?;
+                let src = decode_operand(tokens, &mut cur)?;
+                let slot = src.first_imm();
+                let (buf_name, stride) = if src.op_type == 30 {
+                    (
+                        format!("uav_buf{slot}"),
+                        ctx.uav_decls
+                            .get(&slot)
+                            .map(|u| u.stride)
+                            .unwrap_or(4)
+                            .max(4),
+                    )
+                } else {
+                    (
+                        ctx.srv_buf_name(slot),
+                        ctx.res_decls
+                            .get(&slot)
+                            .map(|r| r.stride)
+                            .unwrap_or(4)
+                            .max(4),
+                    )
+                };
+                let sd = (stride / 4).max(1);
+                let info_u4 =
+                    format!("uvec4(uint({buf_name}.length()) / {sd}u, {stride}u, 0u, 0u)");
+                let sw = swizzle_for_mask(src.swizzle, dst.write_mask);
+                ctx.store_uint(&dst, &format!("({info_u4}).{sw}"));
             }
 
             // ---------------- Control Flow ----------------
@@ -2149,6 +2751,9 @@ pub fn compile_shex_tokens_to_glsl(
                 ctx.emit_line(&format!("if ({c_u} {cmp}) {{ __GB_EPILOGUE__; return; }}"));
             }
             0xBE => {
+                if (op_tok & (1u32.wrapping_shl(12))) != 0 {
+                    ctx.emit_line("groupMemoryBarrier();");
+                }
                 if (op_tok & (1u32.wrapping_shl(11))) != 0 {
                     ctx.emit_line("barrier();");
                 }
@@ -2156,6 +2761,7 @@ pub fn compile_shex_tokens_to_glsl(
             }
             0x3A => {}
             other => {
+                log_unknown_opcode_once(other);
                 ctx.emit_line(&format!("// unhandled DXBC opcode 0x{other:02x}"));
             }
         }
@@ -2527,6 +3133,99 @@ mod tests {
         assert!(compiled.glsl.contains("gl_GlobalInvocationID"));
         assert!(compiled.glsl.contains("for (;;) {"));
         assert!(compiled.glsl.contains("imageStore(uav0,"));
+    }
+
+    #[test]
+    fn compiles_sm5_structured_atomics_bitops_and_unknown_opcode_safely() {
+        let mut toks = vec![5u32.wrapping_shl(16) | 5u32.wrapping_shl(4), 0];
+        let push_inst = |out: &mut Vec<u32>, op: u32, ctrls: u32, payload: &[u32]| {
+            out.push(op_hdr(op, (payload.len() + 1) as u32, ctrls));
+            out.extend_from_slice(payload);
+        };
+        push_inst(&mut toks, 0x9B, 0, &[64, 1, 1]);
+        push_inst(&mut toks, 0x68, 0, &[4]);
+        push_inst(&mut toks, 0xA2, 0, &[op_dst(7, 0xF), 0, 16]);
+        push_inst(&mut toks, 0x9E, 0, &[op_dst(30, 0xF), 0, 16]);
+        push_inst(&mut toks, 0xA0, 0, &[op_dst(31, 0xF), 0, 8, 64]);
+        push_inst(
+            &mut toks,
+            0xA7,
+            0,
+            &[
+                op_dst(0, 0x3),
+                0,
+                op_src_swz(32, [0, 0, 0, 0], 0),
+                op_imm32_4(),
+                0,
+                0,
+                0,
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                0,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0x88,
+            0,
+            &[op_dst(0, 0x1), 1, op_src_swz(0, [0, 0, 0, 0], 1), 0],
+        );
+        push_inst(
+            &mut toks,
+            0x87,
+            0,
+            &[op_dst(0, 0x2), 1, op_src_swz(0, [0, 0, 0, 0], 1), 0],
+        );
+        push_inst(
+            &mut toks,
+            0xA8,
+            0,
+            &[
+                op_dst(30, 0x3),
+                0,
+                op_src_swz(32, [0, 0, 0, 0], 0),
+                op_imm32_4(),
+                0,
+                0,
+                0,
+                0,
+                op_src_swz(0, [0, 1, 2, 3], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xAD,
+            0,
+            &[
+                op_dst(30, 0x1),
+                0,
+                op_src_swz(32, [0, 1, 0, 0], 0),
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xCF,
+            0,
+            &[op_dst(0, 0x3), 2, op_src_swz(7, [0, 1, 2, 3], 1), 0],
+        );
+        push_inst(&mut toks, 0x3FF, 0, &[]);
+        push_inst(&mut toks, 0x3E, 0, &[]);
+        toks[1] = toks.len() as u32;
+        let sh_bytes = tokens_to_bytes(&toks);
+        let dxbc = build_dxbc(&[(b"SHEX", &sh_bytes)]);
+
+        let compiled = compile_dxbc_to_glsl(&dxbc).expect("AAA CS compilation should succeed");
+        assert!(compiled.glsl.contains("t_buf0["));
+        assert!(compiled.glsl.contains("uav_buf0["));
+        assert!(compiled.glsl.contains("shared uint g0[128];"));
+        assert!(compiled.glsl.contains("findLSB("));
+        assert!(compiled.glsl.contains("findMSB("));
+        assert!(compiled.glsl.contains("atomicAdd(uav_buf0["));
+        assert!(compiled.glsl.contains("t_buf0.length()"));
+        assert!(compiled.glsl.contains("// unhandled DXBC opcode 0x3ff"));
     }
 
     #[test]

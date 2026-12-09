@@ -425,6 +425,8 @@ enum SpecialOp {
     TranslateMessage,
     DispatchMessageA,
     DispatchMessageW,
+    IsDialogMessageA,
+    IsDialogMessageW,
     BeginPaint,
     EndPaint,
     MonitorFromPoint,
@@ -574,7 +576,8 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "GetThreadDpiAwarenessContext"
             | "IsProcessDPIAware"
             | "SetProcessDPIAware"
-            | "CreatePopupMenu",
+            | "CreatePopupMenu"
+            | "GetDialogBaseUnits",
         ) => (0, 0),
         (
             "user32.dll",
@@ -596,7 +599,9 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "SetForegroundWindow"
             | "IsWindow"
             | "IsWindowVisible"
+            | "IsWindowEnabled"
             | "IsWindowUnicode"
+            | "GetDlgCtrlID"
             | "SetCursor"
             | "ShowCursor"
             | "ClipCursor"
@@ -673,8 +678,6 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "SetClipboardData"
             | "GetWindowInfo"
             | "ValidateRect"
-            | "EndDialog"
-            | "GetDlgItem"
             | "GetClassWord"
             | "VkKeyScanExA"
             | "FindWindowA"
@@ -687,8 +690,6 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "InjectTouchInput"
             | "RemovePropW"
             | "GetPropW"
-            | "IsDialogMessageA"
-            | "IsDialogMessageW"
             | "GetClassLongPtrA"
             | "GetClassLongA"
             | "GetClassLongW"
@@ -700,8 +701,9 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
         ) => (2, 0),
         (
             "user32.dll",
-            "GetWindowLongA" | "GetWindowLongW" | "GetWindowLongPtrA" | "GetWindowLongPtrW",
-        ) => (2, 0b10), // arg1 nIndex is signed i32!
+            "GetWindowLongA" | "GetWindowLongW" | "GetWindowLongPtrA" | "GetWindowLongPtrW"
+            | "EndDialog" | "GetDlgItem" | "IsDlgButtonChecked",
+        ) => (2, 0b10), // arg1 signed i32!
         (
             "user32.dll",
             "FillRect"
@@ -731,7 +733,6 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "EnableMenuItem"
             | "CheckMenuItem"
             | "SetPropW"
-            | "SetDlgItemTextA"
             | "GetClipboardFormatNameA"
             | "TranslateAcceleratorA"
             | "TranslateAcceleratorW"
@@ -740,12 +741,15 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "SetClassLongW"
             | "EnumChildWindows"
             | "EnumDesktopWindows"
-            | "OpenInputDesktop",
+            | "OpenInputDesktop"
+            | "GetNextDlgTabItem"
+            | "GetNextDlgGroupItem",
         ) => (3, 0),
         (
             "user32.dll",
-            "SetWindowLongA" | "SetWindowLongW" | "SetWindowLongPtrA" | "SetWindowLongPtrW",
-        ) => (3, 0b10), // arg1 nIndex is signed i32!
+            "SetWindowLongA" | "SetWindowLongW" | "SetWindowLongPtrA" | "SetWindowLongPtrW"
+            | "SetDlgItemTextA" | "SetDlgItemTextW" | "CheckDlgButton",
+        ) => (3, 0b10), // arg1 signed i32!
         (
             "user32.dll",
             "SystemParametersInfoA"
@@ -759,6 +763,8 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "PostThreadMessageW"
             | "DefWindowProcA"
             | "DefWindowProcW"
+            | "DefDlgProcA"
+            | "DefDlgProcW"
             | "SetTimer"
             | "MessageBoxA"
             | "MessageBoxW"
@@ -774,8 +780,6 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "RedrawWindow"
             | "SetLayeredWindowAttributes"
             | "FindWindowExW"
-            | "GetDlgItemInt"
-            | "SetDlgItemInt"
             | "GetRawInputDeviceInfoA"
             | "CallNextHookEx"
             | "SetWindowsHookExW"
@@ -784,6 +788,9 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "keybd_event"
             | "CreateIconFromResource",
         ) => (4, 0),
+        ("user32.dll", "GetDlgItemInt" | "SetDlgItemInt") => (4, 0b10),
+        ("user32.dll", "GetDlgItemTextA" | "GetDlgItemTextW") => (4, 0b1010),
+        ("user32.dll", "CheckRadioButton") => (4, 0b1110),
         (
             "user32.dll",
             "DrawTextA"
@@ -791,10 +798,14 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "CallWindowProcA"
             | "CallWindowProcW"
             | "SetCoalescableTimer"
+            | "CreateDialogParamA"
+            | "CreateDialogParamW"
+            | "CreateDialogIndirectParamA"
+            | "CreateDialogIndirectParamW"
             | "DialogBoxParamA"
+            | "DialogBoxParamW"
             | "DialogBoxIndirectParamA"
             | "DialogBoxIndirectParamW"
-            | "CreateDialogIndirectParamA"
             | "ChangeDisplaySettingsExA"
             | "ChangeDisplaySettingsExW"
             | "InsertMenuW"
@@ -802,6 +813,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "GetUserObjectInformationW"
             | "SetRect",
         ) => (5, 0),
+        ("user32.dll", "SendDlgItemMessageA" | "SendDlgItemMessageW") => (5, 0b10),
         (
             "user32.dll",
             "DrawTextExA"
@@ -1058,6 +1070,8 @@ pub fn register_pe32_export(
             ("user32.dll", "TranslateMessage") => Some((SpecialOp::TranslateMessage, 4)),
             ("user32.dll", "DispatchMessageA") => Some((SpecialOp::DispatchMessageA, 4)),
             ("user32.dll", "DispatchMessageW") => Some((SpecialOp::DispatchMessageW, 4)),
+            ("user32.dll", "IsDialogMessageA") => Some((SpecialOp::IsDialogMessageA, 8)),
+            ("user32.dll", "IsDialogMessageW") => Some((SpecialOp::IsDialogMessageW, 8)),
             ("user32.dll", "BeginPaint") => Some((SpecialOp::BeginPaint, 8)),
             ("user32.dll", "EndPaint") => Some((SpecialOp::EndPaint, 8)),
             ("user32.dll", "MonitorFromPoint") => Some((SpecialOp::MonitorFromPoint, 12)),
@@ -1633,6 +1647,29 @@ unsafe fn dispatch_special(op: SpecialOp, args: *const u32) -> u64 {
             };
             if let Some(t) = user32::resolve_user32_shim("USER32.dll", sym) {
                 unsafe { call_win64_raw(t, &[&m64 as *const Msg64 as usize]) }
+            } else {
+                0
+            }
+        }
+        SpecialOp::IsDialogMessageA | SpecialOp::IsDialogMessageW => {
+            let p32 = a(1) as *const Msg32;
+            if p32.is_null() {
+                return 0;
+            }
+            let r = unsafe { *p32 };
+            let m64 = Msg64 {
+                hwnd: r.hwnd as usize as *mut c_void,
+                message: r.message,
+                _pad0: 0,
+                wparam: r.wparam as usize,
+                lparam: r.lparam as isize,
+                time: r.time,
+                pt_x: r.pt_x,
+                pt_y: r.pt_y,
+                _pad1: 0,
+            };
+            if let Some(t) = user32::resolve_user32_shim("USER32.dll", "IsDialogMessageW") {
+                unsafe { call_win64_raw(t, &[a(0), &m64 as *const Msg64 as usize]) }
             } else {
                 0
             }
