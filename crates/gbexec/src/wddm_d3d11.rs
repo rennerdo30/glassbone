@@ -7,9 +7,10 @@
 
 use crate::d3dkmt::get_tracked_present_hwnd;
 use crate::dxbc::{
-    CS_CB_BINDING_BASE, CS_TEX_UNIT_BASE, CompiledDxbc, ComponentType, PS_CB_BINDING_BASE,
-    PS_TEX_UNIT_BASE, ShaderStage, SignatureElement, VS_CB_BINDING_BASE, VS_TEX_UNIT_BASE,
-    compile_dxbc_to_glsl, compile_shex_tokens_to_glsl,
+    CS_CB_BINDING_BASE, CS_SRV_BUF_BINDING_BASE, CS_TEX_UNIT_BASE, CompiledDxbc, ComponentType,
+    PS_CB_BINDING_BASE, PS_SRV_BUF_BINDING_BASE, PS_TEX_UNIT_BASE, ShaderStage, SignatureElement,
+    VS_CB_BINDING_BASE, VS_SRV_BUF_BINDING_BASE, VS_TEX_UNIT_BASE, compile_dxbc_to_glsl,
+    compile_shex_tokens_to_glsl,
 };
 use crate::runtime::SudGuard;
 use crate::user32::{get_hwnd_size, get_primary_hwnd, present_hwnd_pixels};
@@ -66,8 +67,13 @@ const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x0001;
 const EGL_NONE: i32 = 0x3038;
 
 const GL_NONE: u32 = 0;
+const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
+const GL_STENCIL_BUFFER_BIT: u32 = 0x0000_0400;
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
 const GL_FRAMEBUFFER_SRGB: u32 = 0x8DB9;
+const GL_SAMPLE_ALPHA_TO_COVERAGE: u32 = 0x809E;
+const GL_POLYGON_OFFSET_FILL: u32 = 0x8037;
+const GL_DEPTH_CLAMP: u32 = 0x864F;
 const GL_POINTS: u32 = 0x0000;
 const GL_LINES: u32 = 0x0001;
 const GL_LINE_STRIP: u32 = 0x0003;
@@ -217,13 +223,23 @@ const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE_3D: u32 = 0x806F;
 const GL_TEXTURE_CUBE_MAP: u32 = 0x8513;
 const GL_TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
+const GL_TEXTURE_1D_ARRAY: u32 = 0x8C18;
 const GL_TEXTURE_2D_ARRAY: u32 = 0x8C1A;
+const GL_TEXTURE_BUFFER: u32 = 0x8C2A;
+const GL_TEXTURE_CUBE_MAP_ARRAY: u32 = 0x9009;
+const GL_TEXTURE_2D_MULTISAMPLE: u32 = 0x9100;
+const GL_TEXTURE_2D_MULTISAMPLE_ARRAY: u32 = 0x9102;
+const GL_TEXTURE_MIN_LOD: u32 = 0x813A;
+const GL_TEXTURE_MAX_LOD: u32 = 0x813B;
 const GL_TEXTURE_BASE_LEVEL: u32 = 0x813C;
 const GL_TEXTURE_MAX_LEVEL: u32 = 0x813D;
+const GL_TEXTURE_LOD_BIAS: u32 = 0x8501;
+const GL_TEXTURE_MAX_ANISOTROPY: u32 = 0x84FE;
 const GL_TEXTURE_COMPARE_MODE: u32 = 0x884C;
 const GL_TEXTURE_COMPARE_FUNC: u32 = 0x884D;
 const GL_COMPARE_REF_TO_TEXTURE: i32 = 0x884E;
 const GL_SAMPLES_PASSED: u32 = 0x8914;
+const GL_TIMESTAMP: u32 = 0x8E28;
 const GL_QUERY_RESULT: u32 = 0x8866;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -234,6 +250,7 @@ const GL_TEXTURE_WRAP_R: u32 = 0x8072;
 const GL_TEXTURE_BORDER_COLOR: u32 = 0x1004;
 const GL_NEAREST: i32 = 0x2600;
 const GL_LINEAR: i32 = 0x2601;
+const GL_NEAREST_MIPMAP_NEAREST: i32 = 0x2700;
 const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703;
 const GL_REPEAT: i32 = 0x2901;
 const GL_MIRRORED_REPEAT: i32 = 0x8370;
@@ -246,6 +263,8 @@ const GL_UNIFORM_BUFFER: u32 = 0x8A11;
 const GL_SHADER_STORAGE_BUFFER: u32 = 0x90D2;
 const GL_COPY_READ_BUFFER: u32 = 0x8F36;
 const GL_COPY_WRITE_BUFFER: u32 = 0x8F37;
+const GL_DRAW_INDIRECT_BUFFER: u32 = 0x8F3F;
+const GL_DISPATCH_INDIRECT_BUFFER: u32 = 0x90EE;
 const GL_DYNAMIC_DRAW: u32 = 0x88E8;
 
 const GL_FRAGMENT_SHADER: u32 = 0x8B30;
@@ -282,9 +301,13 @@ type FnEglMakeCurrent =
 type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 
 type FnGlViewport = unsafe extern "C" fn(i32, i32, i32, i32);
+type FnGlDepthRangef = unsafe extern "C" fn(f32, f32);
 type FnGlScissor = unsafe extern "C" fn(i32, i32, i32, i32);
 type FnGlEnable = unsafe extern "C" fn(u32);
 type FnGlDisable = unsafe extern "C" fn(u32);
+type FnGlEnablei = unsafe extern "C" fn(u32, u32);
+type FnGlDisablei = unsafe extern "C" fn(u32, u32);
+type FnGlPolygonOffset = unsafe extern "C" fn(f32, f32);
 type FnGlClearBufferfv = unsafe extern "C" fn(u32, i32, *const f32);
 type FnGlClearBufferfi = unsafe extern "C" fn(u32, i32, f32, i32);
 type FnGlClearBufferiv = unsafe extern "C" fn(u32, i32, *const i32);
@@ -298,6 +321,7 @@ type FnGlDeleteTextures = unsafe extern "C" fn(i32, *const u32);
 type FnGlActiveTexture = unsafe extern "C" fn(u32);
 type FnGlBindTexture = unsafe extern "C" fn(u32, u32);
 type FnGlTexParameteri = unsafe extern "C" fn(u32, u32, i32);
+type FnGlTexParameterf = unsafe extern "C" fn(u32, u32, f32);
 type FnGlTexImage1D = unsafe extern "C" fn(u32, i32, i32, i32, i32, u32, u32, *const c_void);
 type FnGlTexSubImage1D = unsafe extern "C" fn(u32, i32, i32, i32, u32, u32, *const c_void);
 type FnGlTexImage2D = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
@@ -307,6 +331,10 @@ type FnGlTexImage3D =
     unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
 type FnGlTexSubImage3D =
     unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+type FnGlTexImage2DMultisample = unsafe extern "C" fn(u32, i32, u32, i32, i32, u8);
+type FnGlTexImage3DMultisample = unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, u8);
+type FnGlTexBuffer = unsafe extern "C" fn(u32, u32, u32);
+type FnGlTexBufferRange = unsafe extern "C" fn(u32, u32, u32, isize, isize);
 type FnGlCompressedTexImage2D =
     unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, *const c_void);
 type FnGlCompressedTexSubImage2D =
@@ -322,6 +350,7 @@ type FnGlGenSamplers = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteSamplers = unsafe extern "C" fn(i32, *const u32);
 type FnGlBindSampler = unsafe extern "C" fn(u32, u32);
 type FnGlSamplerParameteri = unsafe extern "C" fn(u32, u32, i32);
+type FnGlSamplerParameterf = unsafe extern "C" fn(u32, u32, f32);
 type FnGlSamplerParameterfv = unsafe extern "C" fn(u32, u32, *const f32);
 type FnGlBindImageTexture = unsafe extern "C" fn(u32, u32, i32, u8, i32, u32, u32);
 type FnGlGenFramebuffers = unsafe extern "C" fn(i32, *mut u32);
@@ -336,6 +365,7 @@ type FnGlBindBuffer = unsafe extern "C" fn(u32, u32);
 type FnGlBindBufferBase = unsafe extern "C" fn(u32, u32, u32);
 type FnGlBindBufferRange = unsafe extern "C" fn(u32, u32, u32, isize, isize);
 type FnGlBufferData = unsafe extern "C" fn(u32, isize, *const c_void, u32);
+type FnGlBufferSubData = unsafe extern "C" fn(u32, isize, isize, *const c_void);
 type FnGlGetBufferSubData = unsafe extern "C" fn(u32, isize, isize, *mut c_void);
 type FnGlCopyBufferSubData = unsafe extern "C" fn(u32, u32, isize, isize, isize);
 type FnGlGenVertexArrays = unsafe extern "C" fn(i32, *mut u32);
@@ -366,7 +396,10 @@ type FnGlDrawElementsInstancedBaseVertex =
     unsafe extern "C" fn(u32, i32, u32, *const c_void, i32, i32);
 type FnGlDrawElementsInstancedBaseVertexBaseInstance =
     unsafe extern "C" fn(u32, i32, u32, *const c_void, i32, i32, u32);
+type FnGlDrawArraysIndirect = unsafe extern "C" fn(u32, *const c_void);
+type FnGlDrawElementsIndirect = unsafe extern "C" fn(u32, u32, *const c_void);
 type FnGlDispatchCompute = unsafe extern "C" fn(u32, u32, u32);
+type FnGlDispatchComputeIndirect = unsafe extern "C" fn(isize);
 type FnGlMemoryBarrier = unsafe extern "C" fn(u32);
 type FnGlDepthFunc = unsafe extern "C" fn(u32);
 type FnGlDepthMask = unsafe extern "C" fn(u8);
@@ -377,13 +410,17 @@ type FnGlGenQueries = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteQueries = unsafe extern "C" fn(i32, *const u32);
 type FnGlBeginQuery = unsafe extern "C" fn(u32, u32);
 type FnGlEndQuery = unsafe extern "C" fn(u32);
+type FnGlQueryCounter = unsafe extern "C" fn(u32, u32);
 type FnGlGetQueryObjectui64v = unsafe extern "C" fn(u32, u32, *mut u64);
 type FnGlCullFace = unsafe extern "C" fn(u32);
 type FnGlFrontFace = unsafe extern "C" fn(u32);
 type FnGlBlendFuncSeparate = unsafe extern "C" fn(u32, u32, u32, u32);
+type FnGlBlendFuncSeparatei = unsafe extern "C" fn(u32, u32, u32, u32, u32);
 type FnGlBlendEquationSeparate = unsafe extern "C" fn(u32, u32);
+type FnGlBlendEquationSeparatei = unsafe extern "C" fn(u32, u32, u32);
 type FnGlBlendColor = unsafe extern "C" fn(f32, f32, f32, f32);
 type FnGlColorMask = unsafe extern "C" fn(u8, u8, u8, u8);
+type FnGlColorMaski = unsafe extern "C" fn(u32, u8, u8, u8, u8);
 type FnGlPolygonMode = unsafe extern "C" fn(u32, u32);
 type FnGlGetString = unsafe extern "C" fn(u32) -> *const u8;
 
@@ -393,9 +430,13 @@ struct Gl11Backend {
     surf: *mut c_void,
     make_current: FnEglMakeCurrent,
     viewport: FnGlViewport,
+    depth_range_f: FnGlDepthRangef,
     scissor: FnGlScissor,
     enable: FnGlEnable,
     disable: FnGlDisable,
+    enable_i: FnGlEnablei,
+    disable_i: FnGlDisablei,
+    polygon_offset: FnGlPolygonOffset,
     clear_buffer_fv: FnGlClearBufferfv,
     clear_buffer_fi: FnGlClearBufferfi,
     clear_buffer_iv: FnGlClearBufferiv,
@@ -409,12 +450,17 @@ struct Gl11Backend {
     active_texture: FnGlActiveTexture,
     bind_texture: FnGlBindTexture,
     tex_param_i: FnGlTexParameteri,
+    tex_param_f: FnGlTexParameterf,
     tex_image_1d: FnGlTexImage1D,
     tex_sub_image_1d: FnGlTexSubImage1D,
     tex_image_2d: FnGlTexImage2D,
     tex_sub_image_2d: FnGlTexSubImage2D,
     tex_image_3d: FnGlTexImage3D,
     tex_sub_image_3d: FnGlTexSubImage3D,
+    tex_image_2d_ms: FnGlTexImage2DMultisample,
+    tex_image_3d_ms: FnGlTexImage3DMultisample,
+    tex_buffer: FnGlTexBuffer,
+    tex_buffer_range: Option<FnGlTexBufferRange>,
     compressed_tex_image_2d: FnGlCompressedTexImage2D,
     compressed_tex_sub_image_2d: FnGlCompressedTexSubImage2D,
     compressed_tex_image_3d: FnGlCompressedTexImage3D,
@@ -425,6 +471,7 @@ struct Gl11Backend {
     delete_samplers: FnGlDeleteSamplers,
     bind_sampler: FnGlBindSampler,
     sampler_param_i: FnGlSamplerParameteri,
+    sampler_param_f: FnGlSamplerParameterf,
     sampler_param_fv: FnGlSamplerParameterfv,
     bind_image_texture: FnGlBindImageTexture,
     gen_fbos: FnGlGenFramebuffers,
@@ -439,6 +486,7 @@ struct Gl11Backend {
     bind_buffer_base: FnGlBindBufferBase,
     bind_buffer_range: FnGlBindBufferRange,
     buffer_data: FnGlBufferData,
+    buffer_sub_data: FnGlBufferSubData,
     get_buffer_sub_data: FnGlGetBufferSubData,
     copy_buffer_sub_data: FnGlCopyBufferSubData,
     gen_vaos: FnGlGenVertexArrays,
@@ -467,7 +515,10 @@ struct Gl11Backend {
     draw_elems_base: FnGlDrawElementsBaseVertex,
     draw_elems_inst_base: FnGlDrawElementsInstancedBaseVertex,
     draw_elems_inst_base_inst: Option<FnGlDrawElementsInstancedBaseVertexBaseInstance>,
+    draw_arrays_indirect: Option<FnGlDrawArraysIndirect>,
+    draw_elems_indirect: Option<FnGlDrawElementsIndirect>,
     dispatch_compute: FnGlDispatchCompute,
+    dispatch_compute_indirect: Option<FnGlDispatchComputeIndirect>,
     memory_barrier: FnGlMemoryBarrier,
     depth_func: FnGlDepthFunc,
     depth_mask: FnGlDepthMask,
@@ -478,13 +529,17 @@ struct Gl11Backend {
     delete_queries: FnGlDeleteQueries,
     begin_query: FnGlBeginQuery,
     end_query: FnGlEndQuery,
+    query_counter: Option<FnGlQueryCounter>,
     get_query_obj_ui64v: FnGlGetQueryObjectui64v,
     cull_face: FnGlCullFace,
     front_face: FnGlFrontFace,
     blend_func_sep: FnGlBlendFuncSeparate,
+    blend_func_sep_i: FnGlBlendFuncSeparatei,
     blend_eq_sep: FnGlBlendEquationSeparate,
+    blend_eq_sep_i: FnGlBlendEquationSeparatei,
     blend_color: FnGlBlendColor,
     color_mask: FnGlColorMask,
+    color_mask_i: FnGlColorMaski,
     polygon_mode: FnGlPolygonMode,
     vao: u32,
     work_fbo: u32,
@@ -608,9 +663,13 @@ impl Gl11Backend {
                 surf,
                 make_current,
                 viewport: core::mem::transmute(gl_sym("glViewport")),
+                depth_range_f: core::mem::transmute(gl_sym("glDepthRangef")),
                 scissor: core::mem::transmute(gl_sym("glScissor")),
                 enable: core::mem::transmute(gl_sym("glEnable")),
                 disable: core::mem::transmute(gl_sym("glDisable")),
+                enable_i: core::mem::transmute(gl_sym("glEnablei")),
+                disable_i: core::mem::transmute(gl_sym("glDisablei")),
+                polygon_offset: core::mem::transmute(gl_sym("glPolygonOffset")),
                 clear_buffer_fv: core::mem::transmute(gl_sym("glClearBufferfv")),
                 clear_buffer_fi: core::mem::transmute(gl_sym("glClearBufferfi")),
                 clear_buffer_iv: core::mem::transmute(gl_sym("glClearBufferiv")),
@@ -624,12 +683,24 @@ impl Gl11Backend {
                 active_texture: core::mem::transmute(gl_sym("glActiveTexture")),
                 bind_texture: core::mem::transmute(gl_sym("glBindTexture")),
                 tex_param_i: core::mem::transmute(gl_sym("glTexParameteri")),
+                tex_param_f: core::mem::transmute(gl_sym("glTexParameterf")),
                 tex_image_1d: core::mem::transmute(gl_sym("glTexImage1D")),
                 tex_sub_image_1d: core::mem::transmute(gl_sym("glTexSubImage1D")),
                 tex_image_2d: core::mem::transmute(gl_sym("glTexImage2D")),
                 tex_sub_image_2d: core::mem::transmute(gl_sym("glTexSubImage2D")),
                 tex_image_3d: core::mem::transmute(gl_sym("glTexImage3D")),
                 tex_sub_image_3d: core::mem::transmute(gl_sym("glTexSubImage3D")),
+                tex_image_2d_ms: core::mem::transmute(gl_sym("glTexImage2DMultisample")),
+                tex_image_3d_ms: core::mem::transmute(gl_sym("glTexImage3DMultisample")),
+                tex_buffer: core::mem::transmute(gl_sym("glTexBuffer")),
+                tex_buffer_range: {
+                    let p = gl_sym("glTexBufferRange");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
                 compressed_tex_image_2d: core::mem::transmute(gl_sym("glCompressedTexImage2D")),
                 compressed_tex_sub_image_2d: core::mem::transmute(gl_sym(
                     "glCompressedTexSubImage2D",
@@ -644,6 +715,7 @@ impl Gl11Backend {
                 delete_samplers: core::mem::transmute(gl_sym("glDeleteSamplers")),
                 bind_sampler: core::mem::transmute(gl_sym("glBindSampler")),
                 sampler_param_i: core::mem::transmute(gl_sym("glSamplerParameteri")),
+                sampler_param_f: core::mem::transmute(gl_sym("glSamplerParameterf")),
                 sampler_param_fv: core::mem::transmute(gl_sym("glSamplerParameterfv")),
                 bind_image_texture: core::mem::transmute(gl_sym("glBindImageTexture")),
                 gen_fbos: core::mem::transmute(gl_sym("glGenFramebuffers")),
@@ -658,6 +730,7 @@ impl Gl11Backend {
                 bind_buffer_base: core::mem::transmute(gl_sym("glBindBufferBase")),
                 bind_buffer_range: core::mem::transmute(gl_sym("glBindBufferRange")),
                 buffer_data: core::mem::transmute(gl_sym("glBufferData")),
+                buffer_sub_data: core::mem::transmute(gl_sym("glBufferSubData")),
                 get_buffer_sub_data: core::mem::transmute(gl_sym("glGetBufferSubData")),
                 copy_buffer_sub_data: core::mem::transmute(gl_sym("glCopyBufferSubData")),
                 gen_vaos: core::mem::transmute(gl_sym("glGenVertexArrays")),
@@ -702,7 +775,31 @@ impl Gl11Backend {
                         Some(core::mem::transmute(p))
                     }
                 },
+                draw_arrays_indirect: {
+                    let p = gl_sym("glDrawArraysIndirect");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
+                draw_elems_indirect: {
+                    let p = gl_sym("glDrawElementsIndirect");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
                 dispatch_compute: core::mem::transmute(gl_sym("glDispatchCompute")),
+                dispatch_compute_indirect: {
+                    let p = gl_sym("glDispatchComputeIndirect");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
                 memory_barrier: core::mem::transmute(gl_sym("glMemoryBarrier")),
                 depth_func: core::mem::transmute(gl_sym("glDepthFunc")),
                 depth_mask: core::mem::transmute(gl_sym("glDepthMask")),
@@ -713,13 +810,24 @@ impl Gl11Backend {
                 delete_queries: core::mem::transmute(gl_sym("glDeleteQueries")),
                 begin_query: core::mem::transmute(gl_sym("glBeginQuery")),
                 end_query: core::mem::transmute(gl_sym("glEndQuery")),
+                query_counter: {
+                    let p = gl_sym("glQueryCounter");
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                },
                 get_query_obj_ui64v: core::mem::transmute(gl_sym("glGetQueryObjectui64v")),
                 cull_face: core::mem::transmute(gl_sym("glCullFace")),
                 front_face: core::mem::transmute(gl_sym("glFrontFace")),
                 blend_func_sep: core::mem::transmute(gl_sym("glBlendFuncSeparate")),
+                blend_func_sep_i: core::mem::transmute(gl_sym("glBlendFuncSeparatei")),
                 blend_eq_sep: core::mem::transmute(gl_sym("glBlendEquationSeparate")),
+                blend_eq_sep_i: core::mem::transmute(gl_sym("glBlendEquationSeparatei")),
                 blend_color: core::mem::transmute(gl_sym("glBlendColor")),
                 color_mask: core::mem::transmute(gl_sym("glColorMask")),
+                color_mask_i: core::mem::transmute(gl_sym("glColorMaski")),
                 polygon_mode: core::mem::transmute(gl_sym("glPolygonMode")),
                 vao: 0,
                 work_fbo: 0,
@@ -801,11 +909,14 @@ impl Gl11Backend {
                 && let Some((loc_str, after)) = rest.split_once(") ")
                 && let Ok(loc) = loc_str.parse::<u32>()
             {
-                if after.starts_with("flat in ") {
+                if after.starts_with("flat ") {
                     ps_quals.insert(loc, "flat ");
-                } else if after.starts_with("noperspective in ") {
+                } else if after.starts_with("noperspective ") {
                     ps_quals.insert(loc, "noperspective ");
-                } else if after.starts_with("in ") {
+                } else if after.starts_with("in ")
+                    || after.starts_with("centroid ")
+                    || after.starts_with("sample ")
+                {
                     ps_quals.insert(loc, "");
                 }
             }
@@ -1299,6 +1410,7 @@ struct SubresourceData {
     slice_pitch: u32,
     data: Box<[u8]>,
     dirty_cpu: bool,
+    gpu_written: bool,
 }
 
 #[allow(dead_code)]
@@ -1341,6 +1453,21 @@ impl D3d11Resource {
         let slice = (subres / mips).min(self.array_size.max(1) - 1);
         (mip, slice)
     }
+
+    fn mark_all_gpu_written(&mut self) {
+        self.gpu_written = true;
+        for sr in &mut self.subresources {
+            sr.gpu_written = true;
+        }
+    }
+
+    fn mark_subresource_gpu_written(&mut self, subres: u32) {
+        self.gpu_written = true;
+        let idx = self.subresource_index(subres);
+        if let Some(sr) = self.subresources.get_mut(idx) {
+            sr.gpu_written = true;
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1350,9 +1477,11 @@ struct D3d11View {
     format: u32,
     dim: u32,
     mip_slice: u32,
+    mip_levels: u32,
     first_slice: u32,
     num_slices: u32,
     flags: u32,
+    tbo_tex: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1376,7 +1505,7 @@ struct InputElement {
 }
 
 #[derive(Clone, Copy)]
-struct BlendStateDesc {
+struct RtBlendDesc {
     enable: bool,
     src_color: u32,
     dst_color: u32,
@@ -1387,7 +1516,7 @@ struct BlendStateDesc {
     write_mask: u8,
 }
 
-impl Default for BlendStateDesc {
+impl Default for RtBlendDesc {
     fn default() -> Self {
         Self {
             enable: false,
@@ -1400,6 +1529,13 @@ impl Default for BlendStateDesc {
             write_mask: 0xF,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlendStateDesc {
+    alpha_to_coverage: bool,
+    independent_blend: bool,
+    rts: [RtBlendDesc; 8],
 }
 
 fn d3d11_stencil_op_to_gl(op: u32) -> u32 {
@@ -1460,6 +1596,9 @@ struct RasterizerStateDesc {
     fill_mode: u32,
     cull_mode: u32,
     front_ccw: bool,
+    depth_bias: i32,
+    slope_scaled_depth_bias: f32,
+    depth_clip_enable: bool,
     scissor_enable: bool,
 }
 
@@ -1469,6 +1608,9 @@ impl Default for RasterizerStateDesc {
             fill_mode: 3, // SOLID
             cull_mode: 3, // BACK
             front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: true,
             scissor_enable: false,
         }
     }
@@ -1516,10 +1658,11 @@ struct D3d11Device {
     ps_samplers: [u64; 16],
     cs_samplers: [u64; 16],
     cs_uavs: [u64; 8],
+    ps_uavs: [u64; 8],
     rtv_slots: [u64; 8],
     num_rtvs: usize,
     dsv_slot: u64,
-    viewports: [(f32, f32, f32, f32); 8],
+    viewports: [(f32, f32, f32, f32, f32, f32); 8],
     num_viewports: usize,
     scissors: [(i32, i32, i32, i32); 8],
     num_scissors: usize,
@@ -1574,10 +1717,11 @@ impl D3d11Device {
             ps_samplers: [0; 16],
             cs_samplers: [0; 16],
             cs_uavs: [0; 8],
+            ps_uavs: [0; 8],
             rtv_slots: [0; 8],
             num_rtvs: 0,
             dsv_slot: 0,
-            viewports: [(0.0, 0.0, 1280.0, 720.0); 8],
+            viewports: [(0.0, 0.0, 1280.0, 720.0, 0.0, 1.0); 8],
             num_viewports: 0,
             scissors: [(0, 0, 1280, 720); 8],
             num_scissors: 0,
@@ -1711,6 +1855,21 @@ fn upload_subresource_to_gl(
                     );
                 }
             }
+            GL_TEXTURE_1D_ARRAY => {
+                if !data_ptr.is_null() {
+                    (gl.tex_sub_image_2d)(
+                        GL_TEXTURE_1D_ARRAY,
+                        mip as i32,
+                        0,
+                        slice as i32,
+                        w,
+                        1,
+                        fi.format,
+                        fi.ty,
+                        data_ptr,
+                    );
+                }
+            }
             GL_TEXTURE_CUBE_MAP => {
                 let face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + (slice % 6);
                 if fi.is_compressed {
@@ -1754,11 +1913,11 @@ fn upload_subresource_to_gl(
                     (gl.tex_sub_image_2d)(face, mip as i32, 0, 0, w, h, fi.format, fi.ty, data_ptr);
                 }
             }
-            GL_TEXTURE_2D_ARRAY => {
+            GL_TEXTURE_2D_ARRAY | GL_TEXTURE_CUBE_MAP_ARRAY => {
                 if !data_ptr.is_null() {
                     if fi.is_compressed {
                         (gl.compressed_tex_sub_image_3d)(
-                            GL_TEXTURE_2D_ARRAY,
+                            res.gl_target,
                             mip as i32,
                             0,
                             0,
@@ -1772,7 +1931,7 @@ fn upload_subresource_to_gl(
                         );
                     } else {
                         (gl.tex_sub_image_3d)(
-                            GL_TEXTURE_2D_ARRAY,
+                            res.gl_target,
                             mip as i32,
                             0,
                             0,
@@ -1787,6 +1946,7 @@ fn upload_subresource_to_gl(
                     }
                 }
             }
+            GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY => {}
             GL_TEXTURE_3D => {
                 if fi.is_compressed {
                     if allocate {
@@ -1932,23 +2092,30 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
     } else {
         let fi = dxgi_format_to_gl(res.format, res.bind_flags);
         if res.gl_tex == 0 {
+            let is_msaa = res.sample_count > 1 && res.dim == 3;
             let target = match res.dim {
+                2 if res.array_size > 1 => GL_TEXTURE_1D_ARRAY,
                 2 => GL_TEXTURE_1D,
                 4 => GL_TEXTURE_3D,
+                5 if res.array_size > 6 => GL_TEXTURE_CUBE_MAP_ARRAY,
                 5 => GL_TEXTURE_CUBE_MAP,
+                3 if is_msaa && res.array_size > 1 => GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+                3 if is_msaa => GL_TEXTURE_2D_MULTISAMPLE,
                 3 if res.array_size > 1 => GL_TEXTURE_2D_ARRAY,
                 _ => GL_TEXTURE_2D,
             };
             res.gl_target = target;
-            let mips = res.mip_levels.max(1);
+            let mips = if is_msaa { 1 } else { res.mip_levels.max(1) };
             unsafe {
                 (gl.gen_textures)(1, &mut res.gl_tex);
                 (gl.bind_texture)(target, res.gl_tex);
-                (gl.tex_param_i)(target, GL_TEXTURE_BASE_LEVEL, 0);
-                (gl.tex_param_i)(target, GL_TEXTURE_MAX_LEVEL, (mips - 1) as i32);
-                let default_filter = if fi.is_integer { GL_NEAREST } else { GL_LINEAR };
-                (gl.tex_param_i)(target, GL_TEXTURE_MIN_FILTER, default_filter);
-                (gl.tex_param_i)(target, GL_TEXTURE_MAG_FILTER, default_filter);
+                if !is_msaa {
+                    (gl.tex_param_i)(target, GL_TEXTURE_BASE_LEVEL, 0);
+                    (gl.tex_param_i)(target, GL_TEXTURE_MAX_LEVEL, (mips - 1) as i32);
+                    let default_filter = if fi.is_integer { GL_NEAREST } else { GL_LINEAR };
+                    (gl.tex_param_i)(target, GL_TEXTURE_MIN_FILTER, default_filter);
+                    (gl.tex_param_i)(target, GL_TEXTURE_MAG_FILTER, default_filter);
+                }
                 // D3D11 channel swizzle semantics for alpha-only and X-channel formats:
                 // - DXGI_FORMAT_A8_UNORM (65): samples as (0, 0, 0, A) from our GL_R8 store
                 // - DXGI_FORMAT_B8G8R8X8_* (88/92/93): alpha channel always reads 1.0
@@ -1960,7 +2127,44 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
                 } else if matches!(res.format, 88 | 92 | 93) {
                     (gl.tex_param_i)(target, 0x8E45, 1); // GL_TEXTURE_SWIZZLE_A = GL_ONE
                 }
-                if target == GL_TEXTURE_2D_ARRAY {
+                if target == GL_TEXTURE_2D_MULTISAMPLE {
+                    let samples = res.sample_count.clamp(2, 8) as i32;
+                    (gl.tex_image_2d_ms)(
+                        GL_TEXTURE_2D_MULTISAMPLE,
+                        samples,
+                        fi.internal,
+                        res.width.max(1) as i32,
+                        res.height.max(1) as i32,
+                        1,
+                    );
+                } else if target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY {
+                    let samples = res.sample_count.clamp(2, 8) as i32;
+                    (gl.tex_image_3d_ms)(
+                        GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+                        samples,
+                        fi.internal,
+                        res.width.max(1) as i32,
+                        res.height.max(1) as i32,
+                        res.array_size.max(1) as i32,
+                        1,
+                    );
+                } else if target == GL_TEXTURE_1D_ARRAY {
+                    let slices = res.array_size.max(1) as i32;
+                    for mip in 0..mips {
+                        let mw = (res.width >> mip).max(1) as i32;
+                        (gl.tex_image_2d)(
+                            GL_TEXTURE_1D_ARRAY,
+                            mip as i32,
+                            fi.internal as i32,
+                            mw,
+                            slices,
+                            0,
+                            fi.format,
+                            fi.ty,
+                            ptr::null(),
+                        );
+                    }
+                } else if target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP_ARRAY {
                     let slices = res.array_size.max(1) as i32;
                     for mip in 0..mips {
                         let mw = (res.width >> mip).max(1);
@@ -1969,7 +2173,7 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
                             let (_, slice_sz, _) = fi.subresource_layout(mw, mh, 1);
                             let total_sz = (slice_sz as i32).saturating_mul(slices);
                             (gl.compressed_tex_image_3d)(
-                                GL_TEXTURE_2D_ARRAY,
+                                target,
                                 mip as i32,
                                 fi.internal,
                                 mw as i32,
@@ -1981,7 +2185,7 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
                             );
                         } else {
                             (gl.tex_image_3d)(
-                                GL_TEXTURE_2D_ARRAY,
+                                target,
                                 mip as i32,
                                 fi.internal as i32,
                                 mw as i32,
@@ -1996,17 +2200,28 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
                     }
                 }
             }
-            for i in 0..res.subresources.len() {
-                upload_subresource_to_gl(gl, res, fi, i, target != GL_TEXTURE_2D_ARRAY);
+            if !is_msaa {
+                let preallocated = matches!(
+                    target,
+                    GL_TEXTURE_1D_ARRAY | GL_TEXTURE_2D_ARRAY | GL_TEXTURE_CUBE_MAP_ARRAY
+                );
+                for i in 0..res.subresources.len() {
+                    upload_subresource_to_gl(gl, res, fi, i, !preallocated);
+                }
             }
             for sr in &mut res.subresources {
                 sr.dirty_cpu = false;
             }
         } else if res.subresources.iter().any(|sr| sr.dirty_cpu) {
-            unsafe { (gl.bind_texture)(res.gl_target, res.gl_tex) };
-            for i in 0..res.subresources.len() {
-                if res.subresources[i].dirty_cpu {
-                    upload_subresource_to_gl(gl, res, fi, i, false);
+            if !matches!(
+                res.gl_target,
+                GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+            ) {
+                unsafe { (gl.bind_texture)(res.gl_target, res.gl_tex) };
+                for i in 0..res.subresources.len() {
+                    if res.subresources[i].dirty_cpu {
+                        upload_subresource_to_gl(gl, res, fi, i, false);
+                    }
                 }
             }
             for sr in &mut res.subresources {
@@ -2017,7 +2232,12 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
 }
 
 fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx: usize) {
-    if !res.gpu_written {
+    let sub_written = res
+        .subresources
+        .get(sub_idx)
+        .map(|s| s.gpu_written)
+        .unwrap_or(false);
+    if !res.gpu_written && !sub_written {
         return;
     }
     if res.is_buffer() {
@@ -2034,15 +2254,21 @@ fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx:
                     sr.data.as_mut_ptr() as *mut c_void,
                 );
             }
+            sr.gpu_written = false;
         }
         res.gpu_written = false;
         return;
     }
-    if res.gl_tex == 0 {
+    if res.gl_tex == 0
+        || matches!(
+            res.gl_target,
+            GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+        )
+    {
         return;
     }
     let fi = dxgi_format_to_gl(res.format, res.bind_flags);
-    if fi.is_compressed || fi.is_depth {
+    if fi.is_compressed || (fi.is_depth && fi.has_stencil) {
         return;
     }
     let (mip, slice) = res.split_subresource(sub_idx as u32);
@@ -2053,12 +2279,20 @@ fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx:
     if sr.data.len() < needed {
         return;
     }
+    let att = if fi.is_depth {
+        GL_DEPTH_ATTACHMENT
+    } else {
+        GL_COLOR_ATTACHMENT0
+    };
     unsafe {
         (gl.bind_fbo)(GL_READ_FRAMEBUFFER, gl.read_fbo);
-        if res.gl_target == GL_TEXTURE_2D_ARRAY || res.gl_target == GL_TEXTURE_3D {
+        if matches!(
+            res.gl_target,
+            GL_TEXTURE_1D_ARRAY | GL_TEXTURE_2D_ARRAY | GL_TEXTURE_3D | GL_TEXTURE_CUBE_MAP_ARRAY
+        ) {
             (gl.fbo_tex_layer)(
                 GL_READ_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
+                att,
                 res.gl_tex,
                 mip as i32,
                 slice as i32,
@@ -2069,13 +2303,7 @@ fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx:
             } else {
                 GL_TEXTURE_2D
             };
-            (gl.fbo_tex_2d)(
-                GL_READ_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                tex_target,
-                res.gl_tex,
-                mip as i32,
-            );
+            (gl.fbo_tex_2d)(GL_READ_FRAMEBUFFER, att, tex_target, res.gl_tex, mip as i32);
         }
         (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 1);
         (gl.read_pixels)(
@@ -2088,7 +2316,60 @@ fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx:
             sr.data.as_mut_ptr() as *mut c_void,
         );
     }
-    res.gpu_written = false;
+    sr.gpu_written = false;
+    res.gpu_written = res.subresources.iter().any(|s| s.gpu_written);
+}
+
+fn attach_fbo_view_slice(
+    gl: &Gl11Backend,
+    fbo_target: u32,
+    attachment: u32,
+    res: &D3d11Resource,
+    mip_slice: u32,
+    slice: u32,
+) {
+    unsafe {
+        if matches!(
+            res.gl_target,
+            GL_TEXTURE_1D_ARRAY
+                | GL_TEXTURE_2D_ARRAY
+                | GL_TEXTURE_3D
+                | GL_TEXTURE_CUBE_MAP_ARRAY
+                | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+        ) {
+            (gl.fbo_tex_layer)(
+                fbo_target,
+                attachment,
+                res.gl_tex,
+                mip_slice as i32,
+                slice as i32,
+            );
+        } else if res.gl_target == GL_TEXTURE_CUBE_MAP {
+            (gl.fbo_tex_2d)(
+                fbo_target,
+                attachment,
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + (slice % 6),
+                res.gl_tex,
+                mip_slice as i32,
+            );
+        } else if res.gl_target == GL_TEXTURE_2D_MULTISAMPLE {
+            (gl.fbo_tex_2d)(
+                fbo_target,
+                attachment,
+                GL_TEXTURE_2D_MULTISAMPLE,
+                res.gl_tex,
+                0,
+            );
+        } else {
+            (gl.fbo_tex_2d)(
+                fbo_target,
+                attachment,
+                GL_TEXTURE_2D,
+                res.gl_tex,
+                mip_slice as i32,
+            );
+        }
+    }
 }
 
 fn attach_fbo_view(
@@ -2098,33 +2379,14 @@ fn attach_fbo_view(
     res: &D3d11Resource,
     view: D3d11View,
 ) {
-    unsafe {
-        if res.gl_target == GL_TEXTURE_2D_ARRAY || res.gl_target == GL_TEXTURE_3D {
-            (gl.fbo_tex_layer)(
-                fbo_target,
-                attachment,
-                res.gl_tex,
-                view.mip_slice as i32,
-                view.first_slice as i32,
-            );
-        } else if res.gl_target == GL_TEXTURE_CUBE_MAP {
-            (gl.fbo_tex_2d)(
-                fbo_target,
-                attachment,
-                GL_TEXTURE_CUBE_MAP_POSITIVE_X + (view.first_slice % 6),
-                res.gl_tex,
-                view.mip_slice as i32,
-            );
-        } else {
-            (gl.fbo_tex_2d)(
-                fbo_target,
-                attachment,
-                GL_TEXTURE_2D,
-                res.gl_tex,
-                view.mip_slice as i32,
-            );
-        }
-    }
+    attach_fbo_view_slice(
+        gl,
+        fbo_target,
+        attachment,
+        res,
+        view.mip_slice,
+        view.first_slice,
+    );
 }
 
 fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
@@ -2144,7 +2406,7 @@ fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
             && let Some(res) = dev.resources.get_mut(&view.res_id)
         {
             sync_resource_to_gl(gl, res);
-            res.gpu_written = true;
+            res.mark_all_gpu_written();
             let eff_fmt = if view.format != 0 {
                 view.format
             } else {
@@ -2231,6 +2493,209 @@ fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
     (rt_w, rt_h)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bind_srv_slot(
+    gl: &Gl11Backend,
+    dev: &mut D3d11Device,
+    srv_id: u64,
+    shader_id: u64,
+    stage_samplers: [u64; 16],
+    slot: usize,
+    tex_unit: u32,
+    ssbo_binding: u32,
+) {
+    if srv_id == 0 {
+        return;
+    }
+    let Some(mut view) = dev.srvs.get(&srv_id).copied() else {
+        return;
+    };
+    let Some(res) = dev.resources.get_mut(&view.res_id) else {
+        return;
+    };
+    sync_resource_to_gl(gl, res);
+    if res.is_buffer() {
+        let is_raw = (view.flags & 1) != 0;
+        let is_typed = view.format != 0 && !is_raw;
+        let fi = if is_typed {
+            dxgi_format_to_gl(view.format, 0)
+        } else {
+            GlFormatInfo::uncompressed(GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, 4)
+        };
+        let elem_stride = if is_typed {
+            fi.bpp.max(1) as isize
+        } else {
+            res.byte_stride.max(4) as isize
+        };
+        let off = (view.first_slice as isize).saturating_mul(elem_stride);
+        let total_len = res.subresources.first().map(|s| s.data.len()).unwrap_or(0) as isize;
+        let range_len = if view.num_slices > 0 {
+            (view.num_slices as isize)
+                .saturating_mul(elem_stride)
+                .min(total_len.saturating_sub(off))
+        } else {
+            total_len.saturating_sub(off)
+        };
+        let gl_buf = res.gl_buf;
+        unsafe {
+            if off > 0 && range_len > 0 {
+                (gl.bind_buffer_range)(
+                    GL_SHADER_STORAGE_BUFFER,
+                    ssbo_binding,
+                    gl_buf,
+                    off,
+                    range_len,
+                );
+            } else {
+                (gl.bind_buffer_base)(GL_SHADER_STORAGE_BUFFER, ssbo_binding, gl_buf);
+            }
+            if is_typed && gl_buf != 0 {
+                if view.tbo_tex == 0 {
+                    (gl.gen_textures)(1, &mut view.tbo_tex);
+                    if let Some(v_mut) = dev.srvs.get_mut(&srv_id) {
+                        v_mut.tbo_tex = view.tbo_tex;
+                    }
+                }
+                (gl.active_texture)(GL_TEXTURE0 + tex_unit);
+                (gl.bind_texture)(GL_TEXTURE_BUFFER, view.tbo_tex);
+                if off > 0
+                    && range_len > 0
+                    && let Some(tbr) = gl.tex_buffer_range
+                {
+                    tbr(GL_TEXTURE_BUFFER, fi.internal, gl_buf, off, range_len);
+                } else {
+                    (gl.tex_buffer)(GL_TEXTURE_BUFFER, fi.internal, gl_buf);
+                }
+                (gl.bind_sampler)(tex_unit, 0);
+            }
+        }
+    } else {
+        let gl_target = res.gl_target;
+        let gl_tex = res.gl_tex;
+        let samp_slot = dev
+            .shaders
+            .get(&shader_id)
+            .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
+            .map(|s| (s as usize).min(15))
+            .unwrap_or(slot);
+        unsafe {
+            (gl.active_texture)(GL_TEXTURE0 + tex_unit);
+            (gl.bind_texture)(gl_target, gl_tex);
+            let gl_samp = if matches!(
+                gl_target,
+                GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+            ) {
+                0
+            } else {
+                dev.samplers
+                    .get(&stage_samplers[samp_slot])
+                    .copied()
+                    .unwrap_or(0)
+            };
+            (gl.bind_sampler)(tex_unit, gl_samp);
+        }
+    }
+}
+
+fn bind_uav_slot(gl: &Gl11Backend, dev: &mut D3d11Device, uav_id: u64, slot: u32) {
+    if uav_id == 0 {
+        return;
+    }
+    let Some(mut view) = dev.uavs.get(&uav_id).copied() else {
+        return;
+    };
+    let Some(res) = dev.resources.get_mut(&view.res_id) else {
+        return;
+    };
+    sync_resource_to_gl(gl, res);
+    res.mark_all_gpu_written();
+    if res.is_buffer() {
+        let is_raw = (view.flags & 1) != 0;
+        let is_typed = view.format != 0 && !is_raw;
+        let fi = if is_typed {
+            dxgi_format_to_gl(view.format, 0)
+        } else {
+            GlFormatInfo::uncompressed(GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, 4)
+        };
+        let elem_stride = if is_typed {
+            fi.bpp.max(1) as isize
+        } else {
+            res.byte_stride.max(4) as isize
+        };
+        let off = (view.first_slice as isize).saturating_mul(elem_stride);
+        let total_len = res.subresources.first().map(|s| s.data.len()).unwrap_or(0) as isize;
+        let range_len = if view.num_slices > 0 {
+            (view.num_slices as isize)
+                .saturating_mul(elem_stride)
+                .min(total_len.saturating_sub(off))
+        } else {
+            total_len.saturating_sub(off)
+        };
+        let gl_buf = res.gl_buf;
+        unsafe {
+            if off > 0 && range_len > 0 {
+                (gl.bind_buffer_range)(GL_SHADER_STORAGE_BUFFER, slot, gl_buf, off, range_len);
+            } else {
+                (gl.bind_buffer_base)(GL_SHADER_STORAGE_BUFFER, slot, gl_buf);
+            }
+            if is_typed && gl_buf != 0 {
+                if view.tbo_tex == 0 {
+                    (gl.gen_textures)(1, &mut view.tbo_tex);
+                    if let Some(v_mut) = dev.uavs.get_mut(&uav_id) {
+                        v_mut.tbo_tex = view.tbo_tex;
+                    }
+                }
+                (gl.bind_texture)(GL_TEXTURE_BUFFER, view.tbo_tex);
+                if off > 0
+                    && range_len > 0
+                    && let Some(tbr) = gl.tex_buffer_range
+                {
+                    tbr(GL_TEXTURE_BUFFER, fi.internal, gl_buf, off, range_len);
+                } else {
+                    (gl.tex_buffer)(GL_TEXTURE_BUFFER, fi.internal, gl_buf);
+                }
+                (gl.bind_image_texture)(slot, view.tbo_tex, 0, 0, 0, GL_READ_WRITE, fi.internal);
+            }
+        }
+    } else {
+        let fi = dxgi_format_to_gl(
+            if view.format != 0 {
+                view.format
+            } else {
+                res.format
+            },
+            res.bind_flags,
+        );
+        let is_layered_target = matches!(
+            res.gl_target,
+            GL_TEXTURE_1D_ARRAY
+                | GL_TEXTURE_2D_ARRAY
+                | GL_TEXTURE_3D
+                | GL_TEXTURE_CUBE_MAP
+                | GL_TEXTURE_CUBE_MAP_ARRAY
+        );
+        let (layered, layer) = if is_layered_target && view.num_slices == 1 && view.first_slice > 0
+        {
+            (0u8, view.first_slice as i32)
+        } else if is_layered_target {
+            (1u8, 0i32)
+        } else {
+            (0u8, 0i32)
+        };
+        unsafe {
+            (gl.bind_image_texture)(
+                slot,
+                res.gl_tex,
+                view.mip_slice as i32,
+                layered,
+                layer,
+                GL_READ_WRITE,
+                fi.internal,
+            );
+        }
+    }
+}
+
 fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32> {
     if dev.predication_skip {
         return None;
@@ -2239,17 +2704,21 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
 
     // Viewport & Scissor (D3D11 top-left origin: VS negates gl_Position.y so FBO row 0 == top)
     if dev.num_viewports > 0 {
-        let (vx, vy, vw, vh) = dev.viewports[0];
+        let (vx, vy, vw, vh, min_d, max_d) = dev.viewports[0];
         unsafe {
             (gl.viewport)(
                 vx.round() as i32,
                 vy.round() as i32,
                 vw.round().max(1.0) as i32,
                 vh.round().max(1.0) as i32,
-            )
-        };
+            );
+            (gl.depth_range_f)(min_d.clamp(0.0, 1.0), max_d.clamp(0.0, 1.0));
+        }
     } else {
-        unsafe { (gl.viewport)(0, 0, rt_w as i32, rt_h as i32) };
+        unsafe {
+            (gl.viewport)(0, 0, rt_w as i32, rt_h as i32);
+            (gl.depth_range_f)(0.0, 1.0);
+        }
     }
 
     // Rasterizer state (negating gl_Position.y flips screen-space winding: D3D11 CW -> GL_CCW)
@@ -2278,6 +2747,17 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
                 (gl.enable)(GL_CULL_FACE);
                 (gl.cull_face)(GL_BACK);
             }
+        }
+        if rast.depth_bias != 0 || rast.slope_scaled_depth_bias != 0.0 {
+            (gl.enable)(GL_POLYGON_OFFSET_FILL);
+            (gl.polygon_offset)(rast.slope_scaled_depth_bias, rast.depth_bias as f32);
+        } else {
+            (gl.disable)(GL_POLYGON_OFFSET_FILL);
+        }
+        if rast.depth_clip_enable {
+            (gl.disable)(GL_DEPTH_CLAMP);
+        } else {
+            (gl.enable)(GL_DEPTH_CLAMP);
         }
         if rast.scissor_enable && dev.num_scissors > 0 {
             let (l, t, r, b) = dev.scissors[0];
@@ -2323,36 +2803,72 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         }
     }
 
-    // Blend state
+    // Blend state (supports IndependentBlendEnable per-RT blend & write masks + AlphaToCoverage)
     let blend = dev.blends.get(&dev.blend_id).copied().unwrap_or_default();
     unsafe {
-        if blend.enable {
-            (gl.enable)(GL_BLEND);
-            (gl.blend_func_sep)(
-                d3d11_blend_to_gl(blend.src_color),
-                d3d11_blend_to_gl(blend.dst_color),
-                d3d11_blend_to_gl(blend.src_alpha),
-                d3d11_blend_to_gl(blend.dst_alpha),
-            );
-            (gl.blend_eq_sep)(
-                d3d11_blend_op_to_gl(blend.op_color),
-                d3d11_blend_op_to_gl(blend.op_alpha),
-            );
-            (gl.blend_color)(
-                dev.blend_factor[0],
-                dev.blend_factor[1],
-                dev.blend_factor[2],
-                dev.blend_factor[3],
-            );
+        if blend.alpha_to_coverage {
+            (gl.enable)(GL_SAMPLE_ALPHA_TO_COVERAGE);
         } else {
-            (gl.disable)(GL_BLEND);
+            (gl.disable)(GL_SAMPLE_ALPHA_TO_COVERAGE);
         }
-        (gl.color_mask)(
-            u8::from((blend.write_mask & 1) != 0),
-            u8::from((blend.write_mask & 2) != 0),
-            u8::from((blend.write_mask & 4) != 0),
-            u8::from((blend.write_mask & 8) != 0),
+        (gl.blend_color)(
+            dev.blend_factor[0],
+            dev.blend_factor[1],
+            dev.blend_factor[2],
+            dev.blend_factor[3],
         );
+        if blend.independent_blend {
+            for (i, rt) in blend.rts.iter().enumerate() {
+                let idx = i as u32;
+                if rt.enable {
+                    (gl.enable_i)(GL_BLEND, idx);
+                    (gl.blend_func_sep_i)(
+                        idx,
+                        d3d11_blend_to_gl(rt.src_color),
+                        d3d11_blend_to_gl(rt.dst_color),
+                        d3d11_blend_to_gl(rt.src_alpha),
+                        d3d11_blend_to_gl(rt.dst_alpha),
+                    );
+                    (gl.blend_eq_sep_i)(
+                        idx,
+                        d3d11_blend_op_to_gl(rt.op_color),
+                        d3d11_blend_op_to_gl(rt.op_alpha),
+                    );
+                } else {
+                    (gl.disable_i)(GL_BLEND, idx);
+                }
+                (gl.color_mask_i)(
+                    idx,
+                    u8::from((rt.write_mask & 1) != 0),
+                    u8::from((rt.write_mask & 2) != 0),
+                    u8::from((rt.write_mask & 4) != 0),
+                    u8::from((rt.write_mask & 8) != 0),
+                );
+            }
+        } else {
+            let rt0 = blend.rts[0];
+            if rt0.enable {
+                (gl.enable)(GL_BLEND);
+                (gl.blend_func_sep)(
+                    d3d11_blend_to_gl(rt0.src_color),
+                    d3d11_blend_to_gl(rt0.dst_color),
+                    d3d11_blend_to_gl(rt0.src_alpha),
+                    d3d11_blend_to_gl(rt0.dst_alpha),
+                );
+                (gl.blend_eq_sep)(
+                    d3d11_blend_op_to_gl(rt0.op_color),
+                    d3d11_blend_op_to_gl(rt0.op_alpha),
+                );
+            } else {
+                (gl.disable)(GL_BLEND);
+            }
+            (gl.color_mask)(
+                u8::from((rt0.write_mask & 1) != 0),
+                u8::from((rt0.write_mask & 2) != 0),
+                u8::from((rt0.write_mask & 4) != 0),
+                u8::from((rt0.write_mask & 8) != 0),
+            );
+        }
     }
 
     // Link or fetch cached (VS, PS) GL program
@@ -2409,90 +2925,34 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         }
     }
 
-    // Bind PS & VS SRVs + samplers (supports textures, arrays, cubemaps, and structured/raw buffers)
+    // Bind PS & VS SRVs + samplers (textures, arrays, cubemaps, MSAA, typed TBO buffers, and SSBOs)
     for slot in 0..16usize {
-        if dev.ps_srvs[slot] != 0
-            && let Some(view) = dev.srvs.get(&dev.ps_srvs[slot]).copied()
-            && let Some(res) = dev.resources.get_mut(&view.res_id)
-        {
-            sync_resource_to_gl(gl, res);
-            if res.is_buffer() {
-                let stride = res.byte_stride.max(4) as isize;
-                let off = (view.first_slice as isize).saturating_mul(stride);
-                let total_len =
-                    res.subresources.first().map(|s| s.data.len()).unwrap_or(0) as isize;
-                let range_len = if view.num_slices > 0 {
-                    (view.num_slices as isize)
-                        .saturating_mul(stride)
-                        .min(total_len.saturating_sub(off))
-                } else {
-                    total_len.saturating_sub(off)
-                };
-                unsafe {
-                    if off > 0 && range_len > 0 {
-                        (gl.bind_buffer_range)(
-                            GL_SHADER_STORAGE_BUFFER,
-                            slot as u32 + 8,
-                            res.gl_buf,
-                            off,
-                            range_len,
-                        );
-                    } else {
-                        (gl.bind_buffer_base)(
-                            GL_SHADER_STORAGE_BUFFER,
-                            slot as u32 + 8,
-                            res.gl_buf,
-                        );
-                    }
-                }
-            } else {
-                let unit = PS_TEX_UNIT_BASE + slot as u32;
-                let samp_slot = dev
-                    .shaders
-                    .get(&dev.ps_id)
-                    .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
-                    .map(|s| (s as usize).min(15))
-                    .unwrap_or(slot);
-                unsafe {
-                    (gl.active_texture)(GL_TEXTURE0 + unit);
-                    (gl.bind_texture)(res.gl_target, res.gl_tex);
-                    let gl_samp = dev
-                        .samplers
-                        .get(&dev.ps_samplers[samp_slot])
-                        .copied()
-                        .unwrap_or(0);
-                    (gl.bind_sampler)(unit, gl_samp);
-                }
-            }
-        }
-        if dev.vs_srvs[slot] != 0
-            && let Some(view) = dev.srvs.get(&dev.vs_srvs[slot]).copied()
-            && let Some(res) = dev.resources.get_mut(&view.res_id)
-        {
-            sync_resource_to_gl(gl, res);
-            if res.is_buffer() {
-                unsafe {
-                    (gl.bind_buffer_base)(GL_SHADER_STORAGE_BUFFER, slot as u32 + 8, res.gl_buf);
-                }
-            } else {
-                let unit = VS_TEX_UNIT_BASE + slot as u32;
-                let samp_slot = dev
-                    .shaders
-                    .get(&dev.vs_id)
-                    .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
-                    .map(|s| (s as usize).min(15))
-                    .unwrap_or(slot);
-                unsafe {
-                    (gl.active_texture)(GL_TEXTURE0 + unit);
-                    (gl.bind_texture)(res.gl_target, res.gl_tex);
-                    let gl_samp = dev
-                        .samplers
-                        .get(&dev.vs_samplers[samp_slot])
-                        .copied()
-                        .unwrap_or(0);
-                    (gl.bind_sampler)(unit, gl_samp);
-                }
-            }
+        bind_srv_slot(
+            gl,
+            dev,
+            dev.ps_srvs[slot],
+            dev.ps_id,
+            dev.ps_samplers,
+            slot,
+            PS_TEX_UNIT_BASE + slot as u32,
+            PS_SRV_BUF_BINDING_BASE + slot as u32,
+        );
+        bind_srv_slot(
+            gl,
+            dev,
+            dev.vs_srvs[slot],
+            dev.vs_id,
+            dev.vs_samplers,
+            slot,
+            VS_TEX_UNIT_BASE + slot as u32,
+            VS_SRV_BUF_BINDING_BASE + ((slot as u32) & 7),
+        );
+    }
+
+    // Bind PS UAVs (if set via OMSetRenderTargetsAndUnorderedAccessViews)
+    for slot in 0..8usize {
+        if dev.ps_uavs[slot] != 0 {
+            bind_uav_slot(gl, dev, dev.ps_uavs[slot], slot as u32);
         }
     }
 
@@ -2735,6 +3195,7 @@ unsafe extern "win64" fn ddi_create_resource(
                 slice_pitch,
                 data,
                 dirty_cpu: true,
+                gpu_written: false,
             });
         }
 
@@ -2885,20 +3346,50 @@ unsafe extern "win64" fn ddi_resource_update_subresource_up(
     }
     let dev_id = unsafe { read_drv_id(hdev) };
     let res_id = unsafe { read_drv_id(h_dst_res) };
+    let box_opt = if !p_dst_box.is_null() {
+        unsafe {
+            Some([
+                *p_dst_box,
+                *p_dst_box.add(1),
+                *p_dst_box.add(2),
+                *p_dst_box.add(3),
+                *p_dst_box.add(4),
+                *p_dst_box.add(5),
+            ])
+        }
+    } else {
+        None
+    };
     with_umd11(|st| {
+        struct TexSubUpload {
+            gl_tex: u32,
+            gl_target: u32,
+            mip: u32,
+            slice: u32,
+            rect: [u32; 6],
+            fi: GlFormatInfo,
+            packed: Vec<u8>,
+        }
+        let mut partial_gl_upload = false;
+        let mut buf_sub: Option<(u32, isize, isize)> = None;
+        let mut tex_sub: Option<TexSubUpload> = None;
         if let Some(dev) = st.devices.get_mut(&dev_id)
             && let Some(res) = dev.resources.get_mut(&res_id)
         {
             let is_buf = res.is_buffer();
             let fi = dxgi_format_to_gl(res.format, res.bind_flags);
+            let (mip, slice) = res.split_subresource(dst_subres);
+            let gl_buf = res.gl_buf;
+            let gl_tex = res.gl_tex;
+            let gl_target = res.gl_target;
             let sub_idx = res.subresource_index(dst_subres);
             let Some(sr) = res.subresources.get_mut(sub_idx) else {
                 return;
             };
             if is_buf {
-                let (start, len) = if !p_dst_box.is_null() {
-                    let l = unsafe { *p_dst_box } as usize;
-                    let r = unsafe { *p_dst_box.add(3) } as usize;
+                let (start, len) = if let Some(b) = box_opt {
+                    let l = b[0] as usize;
+                    let r = b[3] as usize;
                     (l, r.saturating_sub(l))
                 } else {
                     (0, sr.data.len())
@@ -2912,19 +3403,21 @@ unsafe extern "win64" fn ddi_resource_update_subresource_up(
                             copy_n,
                         );
                     }
+                    if box_opt.is_some() && gl_buf != 0 && !sr.dirty_cpu {
+                        buf_sub = Some((gl_buf, start as isize, copy_n as isize));
+                        partial_gl_upload = true;
+                    }
                 }
             } else {
-                let (bx0, by0, bz0, bx1, by1, bz1) = if !p_dst_box.is_null() {
-                    unsafe {
-                        (
-                            (*p_dst_box).min(sr.width),
-                            (*p_dst_box.add(1)).min(sr.height),
-                            (*p_dst_box.add(2)).min(sr.depth),
-                            (*p_dst_box.add(3)).min(sr.width),
-                            (*p_dst_box.add(4)).min(sr.height),
-                            (*p_dst_box.add(5)).min(sr.depth),
-                        )
-                    }
+                let (bx0, by0, bz0, bx1, by1, bz1) = if let Some(b) = box_opt {
+                    (
+                        b[0].min(sr.width),
+                        b[1].min(sr.height),
+                        b[2].min(sr.depth),
+                        b[3].min(sr.width),
+                        b[4].min(sr.height),
+                        b[5].min(sr.depth),
+                    )
                 } else {
                     (0, 0, 0, sr.width, sr.height, sr.depth)
                 };
@@ -2961,6 +3454,20 @@ unsafe extern "win64" fn ddi_resource_update_subresource_up(
                     depth_pitch as usize
                 };
                 let z_count = bz1.saturating_sub(bz0).max(1) as usize;
+                let direct_sub = box_opt.is_some()
+                    && gl_tex != 0
+                    && !sr.dirty_cpu
+                    && bx1 > bx0
+                    && by1 > by0
+                    && !matches!(
+                        gl_target,
+                        GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+                    );
+                let mut packed = if direct_sub {
+                    Vec::with_capacity(copy_row_bytes * y_rows * z_count)
+                } else {
+                    Vec::new()
+                };
                 for z in 0..z_count {
                     for y in 0..y_rows {
                         let dst_off =
@@ -2975,12 +3482,203 @@ unsafe extern "win64" fn ddi_resource_update_subresource_up(
                                     n,
                                 );
                             }
+                            if direct_sub {
+                                packed.extend_from_slice(&sr.data[dst_off..dst_off + n]);
+                            }
+                        }
+                    }
+                }
+                if direct_sub && !packed.is_empty() {
+                    tex_sub = Some(TexSubUpload {
+                        gl_tex,
+                        gl_target,
+                        mip,
+                        slice,
+                        rect: [bx0, by0, bz0, bx1 - bx0, by1 - by0, z_count as u32],
+                        fi,
+                        packed,
+                    });
+                    partial_gl_upload = true;
+                }
+            }
+            if !partial_gl_upload {
+                sr.dirty_cpu = true;
+                sr.gpu_written = false;
+                res.gpu_written = res.subresources.iter().any(|s| s.gpu_written);
+            }
+        }
+        if partial_gl_upload && let Some(gl) = ensure_gl(st) {
+            let gl_ptr = gl as *const Gl11Backend;
+            let gl_ref = unsafe { &*gl_ptr };
+            if let Some((gl_buf, start, len)) = buf_sub
+                && let Some(dev) = st.devices.get(&dev_id)
+                && let Some(res) = dev.resources.get(&res_id)
+                && let Some(sr) = res.subresources.first()
+            {
+                unsafe {
+                    (gl_ref.bind_buffer)(GL_COPY_WRITE_BUFFER, gl_buf);
+                    (gl_ref.buffer_sub_data)(
+                        GL_COPY_WRITE_BUFFER,
+                        start,
+                        len,
+                        sr.data.as_ptr().add(start as usize) as *const c_void,
+                    );
+                }
+            } else if let Some(TexSubUpload {
+                gl_tex,
+                gl_target,
+                mip,
+                slice,
+                rect,
+                fi,
+                packed,
+            }) = tex_sub
+            {
+                let [x, y, z, w, h, d] = rect;
+                let p = packed.as_ptr() as *const c_void;
+                let sz = packed.len() as i32;
+                unsafe {
+                    (gl_ref.bind_texture)(gl_target, gl_tex);
+                    (gl_ref.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                    (gl_ref.pixel_store_i)(GL_UNPACK_ROW_LENGTH, 0);
+                    match gl_target {
+                        GL_TEXTURE_1D => {
+                            (gl_ref.tex_sub_image_1d)(
+                                GL_TEXTURE_1D,
+                                mip as i32,
+                                x as i32,
+                                w as i32,
+                                fi.format,
+                                fi.ty,
+                                p,
+                            );
+                        }
+                        GL_TEXTURE_1D_ARRAY => {
+                            (gl_ref.tex_sub_image_2d)(
+                                GL_TEXTURE_1D_ARRAY,
+                                mip as i32,
+                                x as i32,
+                                slice as i32,
+                                w as i32,
+                                1,
+                                fi.format,
+                                fi.ty,
+                                p,
+                            );
+                        }
+                        GL_TEXTURE_CUBE_MAP => {
+                            let face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + (slice % 6);
+                            if fi.is_compressed {
+                                (gl_ref.compressed_tex_sub_image_2d)(
+                                    face,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    w as i32,
+                                    h as i32,
+                                    fi.internal,
+                                    sz,
+                                    p,
+                                );
+                            } else {
+                                (gl_ref.tex_sub_image_2d)(
+                                    face, mip as i32, x as i32, y as i32, w as i32, h as i32,
+                                    fi.format, fi.ty, p,
+                                );
+                            }
+                        }
+                        GL_TEXTURE_2D_ARRAY | GL_TEXTURE_CUBE_MAP_ARRAY => {
+                            if fi.is_compressed {
+                                (gl_ref.compressed_tex_sub_image_3d)(
+                                    gl_target,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    slice as i32,
+                                    w as i32,
+                                    h as i32,
+                                    1,
+                                    fi.internal,
+                                    sz,
+                                    p,
+                                );
+                            } else {
+                                (gl_ref.tex_sub_image_3d)(
+                                    gl_target,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    slice as i32,
+                                    w as i32,
+                                    h as i32,
+                                    1,
+                                    fi.format,
+                                    fi.ty,
+                                    p,
+                                );
+                            }
+                        }
+                        GL_TEXTURE_3D => {
+                            if fi.is_compressed {
+                                (gl_ref.compressed_tex_sub_image_3d)(
+                                    GL_TEXTURE_3D,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    z as i32,
+                                    w as i32,
+                                    h as i32,
+                                    d as i32,
+                                    fi.internal,
+                                    sz,
+                                    p,
+                                );
+                            } else {
+                                (gl_ref.tex_sub_image_3d)(
+                                    GL_TEXTURE_3D,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    z as i32,
+                                    w as i32,
+                                    h as i32,
+                                    d as i32,
+                                    fi.format,
+                                    fi.ty,
+                                    p,
+                                );
+                            }
+                        }
+                        _ => {
+                            if fi.is_compressed {
+                                (gl_ref.compressed_tex_sub_image_2d)(
+                                    GL_TEXTURE_2D,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    w as i32,
+                                    h as i32,
+                                    fi.internal,
+                                    sz,
+                                    p,
+                                );
+                            } else {
+                                (gl_ref.tex_sub_image_2d)(
+                                    GL_TEXTURE_2D,
+                                    mip as i32,
+                                    x as i32,
+                                    y as i32,
+                                    w as i32,
+                                    h as i32,
+                                    fi.format,
+                                    fi.ty,
+                                    p,
+                                );
+                            }
                         }
                     }
                 }
             }
-            sr.dirty_cpu = true;
-            res.gpu_written = false;
         }
     });
 }
@@ -3026,7 +3724,7 @@ unsafe extern "win64" fn ddi_resource_copy(
         });
         let dst_info = dev.resources.get_mut(&dst_id).map(|r| {
             sync_resource_to_gl(gl_ref, r);
-            r.gpu_written = true;
+            r.mark_all_gpu_written();
             (
                 r.is_buffer(),
                 r.gl_buf,
@@ -3150,7 +3848,7 @@ unsafe extern "win64" fn ddi_resource_copy_region(
         });
         let dst_meta = dev.resources.get_mut(&dst_id).map(|r| {
             sync_resource_to_gl(gl_ref, r);
-            r.gpu_written = true;
+            r.mark_subresource_gpu_written(dst_subres);
             let (mip, slice) = r.split_subresource(dst_subres);
             let d_idx = r.subresource_index(dst_subres);
             let (dw, dh, dd, dlen) = r
@@ -3215,12 +3913,18 @@ unsafe extern "win64" fn ddi_resource_copy_region(
                     s.8.max(1) as i32,
                 )
             };
-            let src_z = if s.3 == GL_TEXTURE_2D_ARRAY || s.3 == GL_TEXTURE_CUBE_MAP {
+            let src_z = if matches!(
+                s.3,
+                GL_TEXTURE_2D_ARRAY | GL_TEXTURE_CUBE_MAP | GL_TEXTURE_CUBE_MAP_ARRAY
+            ) {
                 s.5 as i32
             } else {
                 sz
             };
-            let dst_z_eff = if d.3 == GL_TEXTURE_2D_ARRAY || d.3 == GL_TEXTURE_CUBE_MAP {
+            let dst_z_eff = if matches!(
+                d.3,
+                GL_TEXTURE_2D_ARRAY | GL_TEXTURE_CUBE_MAP | GL_TEXTURE_CUBE_MAP_ARRAY
+            ) {
                 d.5 as i32
             } else {
                 dst_z as i32
@@ -3281,58 +3985,96 @@ unsafe extern "win64" fn ddi_resolve_subresource(
         }
         let src_info = dev.resources.get_mut(&src_id).map(|r| {
             sync_resource_to_gl(gl_ref, r);
-            let (mip, _) = r.split_subresource(src_subres);
+            let (mip, slice) = r.split_subresource(src_subres);
+            let fi = dxgi_format_to_gl(r.format, r.bind_flags);
             (
                 r.gl_tex,
+                r.gl_target,
                 (r.width >> mip).max(1),
                 (r.height >> mip).max(1),
                 mip,
+                slice,
+                fi,
             )
         });
         let dst_info = dev.resources.get_mut(&dst_id).map(|r| {
             sync_resource_to_gl(gl_ref, r);
-            r.gpu_written = true;
-            let (mip, _) = r.split_subresource(dst_subres);
+            r.mark_subresource_gpu_written(dst_subres);
+            let (mip, slice) = r.split_subresource(dst_subres);
             (
                 r.gl_tex,
+                r.gl_target,
                 (r.width >> mip).max(1),
                 (r.height >> mip).max(1),
                 mip,
+                slice,
             )
         });
-        if let (Some((stex, sw, sh, smip)), Some((dtex, dw, dh, dmip))) = (src_info, dst_info)
+        if let (
+            Some((stex, stgt, sw, sh, smip, sslice, sfi)),
+            Some((dtex, dtgt, dw, dh, dmip, dslice)),
+        ) = (src_info, dst_info)
             && stex != 0
             && dtex != 0
         {
+            let (att, mask, filter) = if sfi.is_depth {
+                let m = if sfi.has_stencil {
+                    GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT
+                } else {
+                    GL_DEPTH_BUFFER_BIT
+                };
+                let a = if sfi.has_stencil {
+                    GL_DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    GL_DEPTH_ATTACHMENT
+                };
+                (a, m, GL_NEAREST as u32)
+            } else {
+                let f = if sfi.is_integer
+                    || matches!(
+                        stgt,
+                        GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+                    )
+                    || (sw == dw && sh == dh)
+                {
+                    GL_NEAREST as u32
+                } else {
+                    GL_LINEAR as u32
+                };
+                (GL_COLOR_ATTACHMENT0, GL_COLOR_BUFFER_BIT, f)
+            };
+            let attach_raw = |fbo_tgt: u32, tex: u32, tgt: u32, mip: u32, sl: u32| unsafe {
+                if matches!(
+                    tgt,
+                    GL_TEXTURE_1D_ARRAY
+                        | GL_TEXTURE_2D_ARRAY
+                        | GL_TEXTURE_3D
+                        | GL_TEXTURE_CUBE_MAP_ARRAY
+                        | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+                ) {
+                    (gl_ref.fbo_tex_layer)(fbo_tgt, att, tex, mip as i32, sl as i32);
+                } else if tgt == GL_TEXTURE_CUBE_MAP {
+                    (gl_ref.fbo_tex_2d)(
+                        fbo_tgt,
+                        att,
+                        GL_TEXTURE_CUBE_MAP_POSITIVE_X + (sl % 6),
+                        tex,
+                        mip as i32,
+                    );
+                } else if tgt == GL_TEXTURE_2D_MULTISAMPLE {
+                    (gl_ref.fbo_tex_2d)(fbo_tgt, att, GL_TEXTURE_2D_MULTISAMPLE, tex, 0);
+                } else {
+                    (gl_ref.fbo_tex_2d)(fbo_tgt, att, GL_TEXTURE_2D, tex, mip as i32);
+                }
+            };
             unsafe {
                 (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
-                (gl_ref.fbo_tex_2d)(
-                    GL_READ_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    stex,
-                    smip as i32,
-                );
+                attach_raw(GL_READ_FRAMEBUFFER, stex, stgt, smip, sslice);
                 (gl_ref.bind_fbo)(GL_DRAW_FRAMEBUFFER, gl_ref.work_fbo);
-                (gl_ref.fbo_tex_2d)(
-                    GL_DRAW_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    dtex,
-                    dmip as i32,
-                );
+                attach_raw(GL_DRAW_FRAMEBUFFER, dtex, dtgt, dmip, dslice);
                 (gl_ref.disable)(GL_SCISSOR_TEST);
                 (gl_ref.blit_fbo)(
-                    0,
-                    0,
-                    sw as i32,
-                    sh as i32,
-                    0,
-                    0,
-                    dw as i32,
-                    dh as i32,
-                    GL_COLOR_BUFFER_BIT,
-                    GL_LINEAR as u32,
+                    0, 0, sw as i32, sh as i32, 0, 0, dw as i32, dh as i32, mask, filter,
                 );
             }
         }
@@ -3341,7 +4083,15 @@ unsafe extern "win64" fn ddi_resolve_subresource(
 
 /* ---------------- Views (RTV, DSV, SRV, UAV) ---------------- */
 
-unsafe fn parse_view_desc(p: *const u8, is_dsv: bool) -> Option<D3d11View> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    Srv,
+    Rtv,
+    Dsv,
+    Uav,
+}
+
+unsafe fn parse_view_desc(p: *const u8, kind: ViewKind) -> Option<D3d11View> {
     if p.is_null() {
         return None;
     }
@@ -3349,43 +4099,56 @@ unsafe fn parse_view_desc(p: *const u8, is_dsv: bool) -> Option<D3d11View> {
         let h_res = *(p as *const *const c_void);
         let format = *(p.add(8) as *const u32);
         let dim = *(p.add(12) as *const u32);
-        if is_dsv {
-            // D3D11DDIARG_CREATEDEPTHSTENCILVIEW (x64):
-            // +16 Flags (u32), +20 MipSlice (u32), +24 FirstArraySlice (u32), +28 ArraySize (u32)
-            let flags = *(p.add(16) as *const u32);
-            let mip_slice = *(p.add(20) as *const u32);
-            let first_slice = *(p.add(24) as *const u32);
-            let num_slices = *(p.add(28) as *const u32);
-            Some(D3d11View {
-                res_id: read_drv_id(h_res),
-                format,
-                dim,
-                mip_slice,
-                first_slice,
-                num_slices,
-                flags,
-            })
-        } else {
-            let f0 = *(p.add(16) as *const u32);
-            let f1 = *(p.add(20) as *const u32);
-            let f2 = *(p.add(24) as *const u32);
-            let (mip_slice, first_slice, num_slices, flags) = if dim == 1 || dim == 6 {
-                // Buffer / BufferEx: +16 FirstElement, +20 NumElements, +24 Flags
-                (0, f0, f1, f2)
-            } else {
-                // Tex1D/2D/3D/Cube: +16 MipSlice/MostDetailedMip, +20 FirstArraySlice, +24 ArraySize/MipLevels
-                (f0, f1, f2, 0)
-            };
-            Some(D3d11View {
-                res_id: read_drv_id(h_res),
-                format,
-                dim,
-                mip_slice,
-                first_slice,
-                num_slices,
-                flags,
-            })
-        }
+        let (mip_slice, mip_levels, first_slice, num_slices, flags) = match kind {
+            ViewKind::Dsv => {
+                // D3D11DDIARG_CREATEDEPTHSTENCILVIEW (x64):
+                // +16 Flags, +20 MipSlice, +24 FirstArraySlice, +28 ArraySize
+                let flags = *(p.add(16) as *const u32);
+                let mip_slice = *(p.add(20) as *const u32);
+                let first_slice = *(p.add(24) as *const u32);
+                let num_slices = *(p.add(28) as *const u32);
+                (mip_slice, 1, first_slice, num_slices, flags)
+            }
+            ViewKind::Srv => {
+                let f0 = *(p.add(16) as *const u32);
+                let f1 = *(p.add(20) as *const u32);
+                let f2 = *(p.add(24) as *const u32);
+                let f3 = *(p.add(28) as *const u32);
+                match dim {
+                    // Buffer / BufferEx: +16 FirstElement, +20 NumElements, +24 Flags
+                    1 | 6 => (0, 1, f0, f1, f2),
+                    // Tex3D: +16 MostDetailedMip, +20 MipLevels
+                    4 => (f0, f1, 0, 1, 0),
+                    // TexCube / TexCubeArray: +16 MostDetailedMip, +20 MipLevels, +24 First2DArrayFace, +28 NumCubes
+                    5 => (f0, f1, f2, f3.saturating_mul(6), 0),
+                    // Tex1D / Tex2D / Array: +16 MostDetailedMip, +20 FirstArraySlice, +24 MipLevels, +28 ArraySize
+                    _ => (f0, f2, f1, f3, 0),
+                }
+            }
+            ViewKind::Rtv | ViewKind::Uav => {
+                let f0 = *(p.add(16) as *const u32);
+                let f1 = *(p.add(20) as *const u32);
+                let f2 = *(p.add(24) as *const u32);
+                if dim == 1 || dim == 6 {
+                    // Buffer / BufferEx: +16 FirstElement, +20 NumElements, +24 Flags
+                    (0, 1, f0, f1, f2)
+                } else {
+                    // Tex1D/2D/3D RTV/UAV: +16 MipSlice, +20 FirstArraySlice/FirstW, +24 ArraySize/WSize
+                    (f0, 1, f1, f2, 0)
+                }
+            }
+        };
+        Some(D3d11View {
+            res_id: read_drv_id(h_res),
+            format,
+            dim,
+            mip_slice,
+            mip_levels,
+            first_slice,
+            num_slices,
+            flags,
+            tbo_tex: 0,
+        })
     }
 }
 
@@ -3399,7 +4162,7 @@ unsafe extern "win64" fn ddi_create_rtv(
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = alloc_id();
     unsafe { write_drv_id(hrtv, id) };
-    if let Some(view) = unsafe { parse_view_desc(p_desc, false) } {
+    if let Some(view) = unsafe { parse_view_desc(p_desc, ViewKind::Rtv) } {
         with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
                 dev.rtvs.insert(id, view);
@@ -3429,7 +4192,7 @@ unsafe extern "win64" fn ddi_create_dsv(
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = alloc_id();
     unsafe { write_drv_id(hdsv, id) };
-    if let Some(view) = unsafe { parse_view_desc(p_desc, true) } {
+    if let Some(view) = unsafe { parse_view_desc(p_desc, ViewKind::Dsv) } {
         with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
                 dev.dsvs.insert(id, view);
@@ -3459,7 +4222,7 @@ unsafe extern "win64" fn ddi_create_srv(
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = alloc_id();
     unsafe { write_drv_id(hsrv, id) };
-    if let Some(view) = unsafe { parse_view_desc(p_desc, false) } {
+    if let Some(view) = unsafe { parse_view_desc(p_desc, ViewKind::Srv) } {
         with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
                 dev.srvs.insert(id, view);
@@ -3473,8 +4236,16 @@ unsafe extern "win64" fn ddi_destroy_srv(hdev: *mut c_void, hsrv: *mut c_void) {
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = unsafe { read_drv_id(hsrv) };
     with_umd11(|st| {
-        if let Some(dev) = st.devices.get_mut(&dev_id) {
-            dev.srvs.remove(&id);
+        let tbo = st
+            .devices
+            .get_mut(&dev_id)
+            .and_then(|d| d.srvs.remove(&id))
+            .map(|v| v.tbo_tex)
+            .unwrap_or(0);
+        if tbo != 0
+            && let Some(gl) = ensure_gl(st)
+        {
+            unsafe { (gl.delete_textures)(1, &tbo) };
         }
     });
 }
@@ -3489,7 +4260,7 @@ unsafe extern "win64" fn ddi_create_uav(
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = alloc_id();
     unsafe { write_drv_id(huav, id) };
-    if let Some(view) = unsafe { parse_view_desc(p_desc, false) } {
+    if let Some(view) = unsafe { parse_view_desc(p_desc, ViewKind::Uav) } {
         with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
                 dev.uavs.insert(id, view);
@@ -3503,8 +4274,16 @@ unsafe extern "win64" fn ddi_destroy_uav(hdev: *mut c_void, huav: *mut c_void) {
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = unsafe { read_drv_id(huav) };
     with_umd11(|st| {
-        if let Some(dev) = st.devices.get_mut(&dev_id) {
-            dev.uavs.remove(&id);
+        let tbo = st
+            .devices
+            .get_mut(&dev_id)
+            .and_then(|d| d.uavs.remove(&id))
+            .map(|v| v.tbo_tex)
+            .unwrap_or(0);
+        if tbo != 0
+            && let Some(gl) = ensure_gl(st)
+        {
+            unsafe { (gl.delete_textures)(1, &tbo) };
         }
     });
 }
@@ -3572,17 +4351,28 @@ unsafe extern "win64" fn ddi_create_blend_state(
     unsafe { write_drv_id(hstate, id) };
     let desc = if !p_desc.is_null() {
         unsafe {
-            // D3D10_1_DDI_BLEND_DESC: RenderTarget[0] starts at +8
-            let rt0 = p_desc.add(8);
+            // D3D10_1_DDI_BLEND_DESC:
+            // +0 AlphaToCoverageEnable, +4 IndependentBlendEnable, +8 RenderTarget[8] (32B each)
+            let alpha_to_coverage = *(p_desc as *const u32) != 0;
+            let independent_blend = *(p_desc.add(4) as *const u32) != 0;
+            let mut rts = [RtBlendDesc::default(); 8];
+            for (i, slot) in rts.iter_mut().enumerate() {
+                let rt = p_desc.add(8 + i * 32);
+                *slot = RtBlendDesc {
+                    enable: *(rt as *const u32) != 0,
+                    src_color: *(rt.add(4) as *const u32),
+                    dst_color: *(rt.add(8) as *const u32),
+                    op_color: *(rt.add(12) as *const u32),
+                    src_alpha: *(rt.add(16) as *const u32),
+                    dst_alpha: *(rt.add(20) as *const u32),
+                    op_alpha: *(rt.add(24) as *const u32),
+                    write_mask: *rt.add(28),
+                };
+            }
             BlendStateDesc {
-                enable: *(rt0 as *const u32) != 0,
-                src_color: *(rt0.add(4) as *const u32),
-                dst_color: *(rt0.add(8) as *const u32),
-                op_color: *(rt0.add(12) as *const u32),
-                src_alpha: *(rt0.add(16) as *const u32),
-                dst_alpha: *(rt0.add(20) as *const u32),
-                op_alpha: *(rt0.add(24) as *const u32),
-                write_mask: *rt0.add(28),
+                alpha_to_coverage,
+                independent_blend,
+                rts,
             }
         }
     } else {
@@ -3681,6 +4471,9 @@ unsafe extern "win64" fn ddi_create_rast_state(
                 fill_mode: *p_desc,
                 cull_mode: *p_desc.add(1),
                 front_ccw: *p_desc.add(2) != 0,
+                depth_bias: *p_desc.add(3) as i32,
+                slope_scaled_depth_bias: f32::from_bits(*p_desc.add(5)),
+                depth_clip_enable: *p_desc.add(6) != 0,
                 scissor_enable: *p_desc.add(7) != 0,
             }
         }
@@ -3715,34 +4508,44 @@ unsafe extern "win64" fn ddi_create_sampler(
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = alloc_id();
     unsafe { write_drv_id(hsamp, id) };
-    let (filter, addr_u, addr_v, addr_w, cmp_func, border) = if !p_desc.is_null() {
-        unsafe {
-            let b = p_desc.add(7) as *const f32;
-            (
-                *p_desc,
-                *p_desc.add(1),
-                *p_desc.add(2),
-                *p_desc.add(3),
-                *p_desc.add(6),
-                [*b, *b.add(1), *b.add(2), *b.add(3)],
-            )
-        }
-    } else {
-        (0x15, 3, 3, 3, 1, [0.0; 4])
-    };
+    let (filter, addr_u, addr_v, addr_w, lod_bias, max_aniso, cmp_func, border, min_lod, max_lod) =
+        if !p_desc.is_null() {
+            unsafe {
+                // D3D10_DDI_SAMPLER_DESC:
+                // +0 Filter, +4 AddrU, +8 AddrV, +12 AddrW, +16 MipLODBias(f32),
+                // +20 MaxAnisotropy(u32), +24 ComparisonFunc, +28 BorderColor[4],
+                // +44 MinLOD(f32), +48 MaxLOD(f32)
+                let b = p_desc.add(7) as *const f32;
+                (
+                    *p_desc,
+                    *p_desc.add(1),
+                    *p_desc.add(2),
+                    *p_desc.add(3),
+                    f32::from_bits(*p_desc.add(4)),
+                    *p_desc.add(5),
+                    *p_desc.add(6),
+                    [*b, *b.add(1), *b.add(2), *b.add(3)],
+                    f32::from_bits(*p_desc.add(11)),
+                    f32::from_bits(*p_desc.add(12)),
+                )
+            }
+        } else {
+            (0x15, 3, 3, 3, 0.0, 1, 1, [0.0; 4], -1000.0, 1000.0)
+        };
     with_umd11(|st| {
         let mut gl_samp = 0u32;
         if let Some(gl) = ensure_gl(st) {
             unsafe {
                 (gl.gen_samplers)(1, &mut gl_samp);
-                let min_linear = (filter & 0x10) != 0 || (filter & 0x40) != 0;
-                let mag_linear = (filter & 0x04) != 0 || (filter & 0x40) != 0;
-                let mip_linear = (filter & 0x01) != 0 || (filter & 0x40) != 0;
+                let is_aniso = (filter & 0x40) != 0;
+                let min_linear = (filter & 0x10) != 0 || is_aniso;
+                let mag_linear = (filter & 0x04) != 0 || is_aniso;
+                let mip_linear = (filter & 0x01) != 0 || is_aniso;
                 let min_filter = match (min_linear, mip_linear) {
                     (true, true) => GL_LINEAR_MIPMAP_LINEAR,
                     (true, false) => 0x2701, // GL_LINEAR_MIPMAP_NEAREST
                     (false, true) => 0x2702, // GL_NEAREST_MIPMAP_LINEAR
-                    (false, false) => GL_NEAREST,
+                    (false, false) => GL_NEAREST_MIPMAP_NEAREST,
                 };
                 (gl.sampler_param_i)(gl_samp, GL_TEXTURE_MIN_FILTER, min_filter);
                 (gl.sampler_param_i)(
@@ -3754,6 +4557,30 @@ unsafe extern "win64" fn ddi_create_sampler(
                 (gl.sampler_param_i)(gl_samp, GL_TEXTURE_WRAP_T, d3d11_addr_to_gl(addr_v));
                 (gl.sampler_param_i)(gl_samp, GL_TEXTURE_WRAP_R, d3d11_addr_to_gl(addr_w));
                 (gl.sampler_param_fv)(gl_samp, GL_TEXTURE_BORDER_COLOR, border.as_ptr());
+                if lod_bias.is_finite() {
+                    (gl.sampler_param_f)(gl_samp, GL_TEXTURE_LOD_BIAS, lod_bias.clamp(-16.0, 16.0));
+                }
+                if min_lod.is_finite() {
+                    (gl.sampler_param_f)(
+                        gl_samp,
+                        GL_TEXTURE_MIN_LOD,
+                        min_lod.clamp(-1000.0, 1000.0),
+                    );
+                }
+                if max_lod.is_finite() {
+                    (gl.sampler_param_f)(
+                        gl_samp,
+                        GL_TEXTURE_MAX_LOD,
+                        max_lod.clamp(-1000.0, 1000.0),
+                    );
+                }
+                if is_aniso && max_aniso > 1 {
+                    (gl.sampler_param_f)(
+                        gl_samp,
+                        GL_TEXTURE_MAX_ANISOTROPY,
+                        (max_aniso.clamp(1, 16)) as f32,
+                    );
+                }
                 // D3D11 comparison filters set bit 0x80
                 if (filter & 0x80) != 0 {
                     (gl.sampler_param_i)(
@@ -4277,7 +5104,7 @@ unsafe extern "win64" fn ddi_set_rast_state(hdev: *mut c_void, hstate: *mut c_vo
     });
 }
 
-unsafe extern "win64" fn ddi_set_render_targets(
+unsafe extern "win64" fn ddi_set_render_targets_10(
     hdev: *mut c_void,
     ph_rtvs: *const *const c_void,
     num_rtvs: u32,
@@ -4302,6 +5129,42 @@ unsafe extern "win64" fn ddi_set_render_targets(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ddi_set_render_targets_11(
+    hdev: *mut c_void,
+    ph_rtvs: *const *const c_void,
+    num_rtvs: u32,
+    _clear_slots: u32,
+    h_dsv: *mut c_void,
+    ph_uavs: *const *const c_void,
+    _p_uav_init_counts: *const u32,
+    uav_index: u32,
+    num_uavs: u32,
+    _uav_first_to_set: u32,
+    _uav_num_updated: u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let dsv_id = unsafe { read_drv_id(h_dsv) };
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            let n = (num_rtvs as usize).min(8);
+            dev.num_rtvs = n;
+            dev.rtv_slots = [0; 8];
+            if !ph_rtvs.is_null() {
+                for (i, slot) in dev.rtv_slots.iter_mut().enumerate().take(n) {
+                    *slot = unsafe { read_drv_id(*ph_rtvs.add(i)) };
+                }
+            }
+            dev.dsv_slot = dsv_id;
+            dev.ps_uavs = [0; 8];
+            if num_uavs > 0 && num_uavs <= 8 && uav_index < 8 && !ph_uavs.is_null() {
+                unsafe { set_handle_slots(&mut dev.ps_uavs, uav_index, num_uavs, ph_uavs) };
+            }
+        }
+    });
+}
+
 unsafe extern "win64" fn ddi_set_viewports(
     hdev: *mut c_void,
     num_vps: u32,
@@ -4318,7 +5181,14 @@ unsafe extern "win64" fn ddi_set_viewports(
                 for (i, slot) in dev.viewports.iter_mut().enumerate().take(n) {
                     unsafe {
                         let vp = p_vps.add(i * 6);
-                        *slot = (*vp, *vp.add(1), *vp.add(2), *vp.add(3));
+                        *slot = (
+                            *vp,
+                            *vp.add(1),
+                            *vp.add(2),
+                            *vp.add(3),
+                            *vp.add(4),
+                            *vp.add(5),
+                        );
                     }
                 }
             }
@@ -4386,7 +5256,7 @@ unsafe extern "win64" fn ddi_clear_rtv(
             && let Some(res) = dev.resources.get_mut(&view.res_id)
         {
             sync_resource_to_gl(gl_ref, res);
-            res.gpu_written = true;
+            res.mark_all_gpu_written();
             let eff_fmt = if view.format != 0 {
                 view.format
             } else {
@@ -4394,9 +5264,33 @@ unsafe extern "win64" fn ddi_clear_rtv(
             };
             let fi = dxgi_format_to_gl(eff_fmt, res.bind_flags);
             let att = GL_COLOR_ATTACHMENT0;
+            let max_slices = if res.gl_target == GL_TEXTURE_3D {
+                (res.depth >> view.mip_slice).max(1)
+            } else {
+                res.array_size.max(1)
+            };
+            let slice_start = view.first_slice.min(max_slices - 1);
+            let slice_cnt = if view.num_slices == 0 || view.num_slices == u32::MAX {
+                max_slices - slice_start
+            } else {
+                view.num_slices.min(max_slices - slice_start)
+            }
+            .max(1);
+            let is_signed_int = matches!(
+                fi.internal,
+                GL_R8I
+                    | GL_RG8I
+                    | GL_RGBA8I
+                    | GL_R16I
+                    | GL_RG16I
+                    | GL_RGBA16I
+                    | GL_R32I
+                    | GL_RG32I
+                    | GL_RGB32I
+                    | GL_RGBA32I
+            );
             unsafe {
                 (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
-                attach_fbo_view(gl_ref, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, res, view);
                 (gl_ref.draw_buffers)(1, &att);
                 (gl_ref.disable)(GL_SCISSOR_TEST);
                 if fi.is_srgb {
@@ -4405,7 +5299,37 @@ unsafe extern "win64" fn ddi_clear_rtv(
                     (gl_ref.disable)(GL_FRAMEBUFFER_SRGB);
                 }
                 (gl_ref.color_mask)(1, 1, 1, 1);
-                (gl_ref.clear_buffer_fv)(GL_COLOR, 0, rgba.as_ptr());
+                for s in slice_start..(slice_start + slice_cnt) {
+                    attach_fbo_view_slice(
+                        gl_ref,
+                        GL_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        res,
+                        view.mip_slice,
+                        s,
+                    );
+                    if fi.is_integer {
+                        if is_signed_int {
+                            let iv = [
+                                rgba[0] as i32,
+                                rgba[1] as i32,
+                                rgba[2] as i32,
+                                rgba[3] as i32,
+                            ];
+                            (gl_ref.clear_buffer_iv)(GL_COLOR, 0, iv.as_ptr());
+                        } else {
+                            let uv = [
+                                rgba[0].max(0.0) as u32,
+                                rgba[1].max(0.0) as u32,
+                                rgba[2].max(0.0) as u32,
+                                rgba[3].max(0.0) as u32,
+                            ];
+                            (gl_ref.clear_buffer_uiv)(GL_COLOR, 0, uv.as_ptr());
+                        }
+                    } else {
+                        (gl_ref.clear_buffer_fv)(GL_COLOR, 0, rgba.as_ptr());
+                    }
+                }
             }
         }
     });
@@ -4437,7 +5361,7 @@ unsafe extern "win64" fn ddi_clear_dsv(
             && let Some(res) = dev.resources.get_mut(&view.res_id)
         {
             sync_resource_to_gl(gl_ref, res);
-            res.gpu_written = true;
+            res.mark_all_gpu_written();
             let fi = dxgi_format_to_gl(
                 if view.format != 0 {
                     view.format
@@ -4451,25 +5375,35 @@ unsafe extern "win64" fn ddi_clear_dsv(
             } else {
                 GL_DEPTH_ATTACHMENT
             };
+            let max_slices = res.array_size.max(1);
+            let slice_start = view.first_slice.min(max_slices - 1);
+            let slice_cnt = if view.num_slices == 0 || view.num_slices == u32::MAX {
+                max_slices - slice_start
+            } else {
+                view.num_slices.min(max_slices - slice_start)
+            }
+            .max(1);
             unsafe {
                 (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
                 (gl_ref.fbo_tex_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-                attach_fbo_view(gl_ref, GL_FRAMEBUFFER, att, res, view);
                 let none = GL_NONE;
                 (gl_ref.draw_buffers)(1, &none);
                 (gl_ref.disable)(GL_SCISSOR_TEST);
                 (gl_ref.depth_mask)(1);
                 (gl_ref.stencil_mask)(0xFF);
-                match flags & 3 {
-                    3 if fi.has_stencil => {
-                        (gl_ref.clear_buffer_fi)(GL_DEPTH_STENCIL, 0, depth, stencil as i32)
+                for s in slice_start..(slice_start + slice_cnt) {
+                    attach_fbo_view_slice(gl_ref, GL_FRAMEBUFFER, att, res, view.mip_slice, s);
+                    match flags & 3 {
+                        3 if fi.has_stencil => {
+                            (gl_ref.clear_buffer_fi)(GL_DEPTH_STENCIL, 0, depth, stencil as i32)
+                        }
+                        2 if fi.has_stencil => {
+                            let st_val = stencil as i32;
+                            (gl_ref.clear_buffer_iv)(GL_STENCIL, 0, &st_val);
+                        }
+                        1 => (gl_ref.clear_buffer_fv)(GL_DEPTH, 0, &depth),
+                        _ => {}
                     }
-                    2 if fi.has_stencil => {
-                        let s = stencil as i32;
-                        (gl_ref.clear_buffer_iv)(GL_STENCIL, 0, &s);
-                    }
-                    1 => (gl_ref.clear_buffer_fv)(GL_DEPTH, 0, &depth),
-                    _ => {}
                 }
             }
         }
@@ -4597,7 +5531,7 @@ unsafe extern "win64" fn ddi_create_query(
     };
     with_umd11(|st| {
         let mut gl_query = 0u32;
-        if matches!(query_type, 1 | 5)
+        if matches!(query_type, 1 | 2 | 5)
             && let Some(gl) = ensure_gl(st)
         {
             unsafe { (gl.gen_queries)(1, &mut gl_query) };
@@ -4686,6 +5620,11 @@ unsafe extern "win64" fn ddi_query_end(hdev: *mut c_void, hquery: *mut c_void) {
             }
             if q.query_type == 0 {
                 unsafe { (gl_ref.flush)() };
+            } else if q.query_type == 2
+                && q.gl_query != 0
+                && let Some(qc) = gl_ref.query_counter
+            {
+                unsafe { qc(q.gl_query, GL_TIMESTAMP) };
             }
             q.end_timestamp_ns = now_ns;
             q.ended = true;
@@ -4747,11 +5686,20 @@ unsafe extern "win64" fn ddi_query_get_data(
             }
             // D3D10DDI_QUERY_TIMESTAMP (2): UINT64 (8 bytes)
             2 => {
-                let ts = if q.end_timestamp_ns != 0 {
+                let mut ts = if q.end_timestamp_ns != 0 {
                     q.end_timestamp_ns
                 } else {
                     now_ns
                 };
+                if q.gl_query != 0 && q.ended && gl_ref.query_counter.is_some() {
+                    let mut gpu_ns = 0u64;
+                    unsafe {
+                        (gl_ref.get_query_obj_ui64v)(q.gl_query, GL_QUERY_RESULT, &mut gpu_ns);
+                    }
+                    if gpu_ns != 0 {
+                        ts = gpu_ns;
+                    }
+                }
                 if sz >= 8 {
                     unsafe { *(p_data as *mut u64) = ts };
                 }
@@ -5000,6 +5948,145 @@ unsafe extern "win64" fn ddi_draw_indexed_instanced(
     });
 }
 
+unsafe extern "win64" fn ddi_draw_indexed_instanced_indirect(
+    hdev: *mut c_void,
+    hbuf_args: *mut c_void,
+    aligned_byte_offset: u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let args_id = unsafe { read_drv_id(hbuf_args) };
+    with_umd11(|st| {
+        let Some(gl) = ensure_gl(st) else {
+            return;
+        };
+        let gl_ptr = gl as *const Gl11Backend;
+        let gl_ref = unsafe { &*gl_ptr };
+        let Some(draw_indirect) = gl_ref.draw_elems_indirect else {
+            return;
+        };
+        let Some(dev) = st.devices.get_mut(&dev_id) else {
+            return;
+        };
+        if prepare_draw_pipeline(gl_ref, dev).is_some() {
+            let args_gl_buf = dev.resources.get_mut(&args_id).map(|res| {
+                sync_resource_to_gl(gl_ref, res);
+                res.gl_buf
+            });
+            let (ib_id, fmt, _) = dev.ia_ib;
+            let ib_gl_buf = dev.resources.get_mut(&ib_id).map(|res| {
+                sync_resource_to_gl(gl_ref, res);
+                res.gl_buf
+            });
+            if let (Some(abuf), Some(ibuf)) = (args_gl_buf, ib_gl_buf)
+                && abuf != 0
+                && ibuf != 0
+            {
+                let idx_ty = if fmt == 42 {
+                    GL_UNSIGNED_INT
+                } else {
+                    GL_UNSIGNED_SHORT
+                };
+                let mode = d3d11_topology_to_gl(dev.ia_topology);
+                unsafe {
+                    (gl_ref.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, ibuf);
+                    (gl_ref.bind_buffer)(GL_DRAW_INDIRECT_BUFFER, abuf);
+                    draw_indirect(mode, idx_ty, aligned_byte_offset as usize as *const c_void);
+                    (gl_ref.bind_buffer)(GL_DRAW_INDIRECT_BUFFER, 0);
+                }
+                dev.draw_calls += 1;
+            }
+        }
+    });
+}
+
+unsafe extern "win64" fn ddi_draw_instanced_indirect(
+    hdev: *mut c_void,
+    hbuf_args: *mut c_void,
+    aligned_byte_offset: u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let args_id = unsafe { read_drv_id(hbuf_args) };
+    with_umd11(|st| {
+        let Some(gl) = ensure_gl(st) else {
+            return;
+        };
+        let gl_ptr = gl as *const Gl11Backend;
+        let gl_ref = unsafe { &*gl_ptr };
+        let Some(draw_indirect) = gl_ref.draw_arrays_indirect else {
+            return;
+        };
+        let Some(dev) = st.devices.get_mut(&dev_id) else {
+            return;
+        };
+        if prepare_draw_pipeline(gl_ref, dev).is_some() {
+            let args_gl_buf = dev.resources.get_mut(&args_id).map(|res| {
+                sync_resource_to_gl(gl_ref, res);
+                res.gl_buf
+            });
+            if let Some(abuf) = args_gl_buf
+                && abuf != 0
+            {
+                let mode = d3d11_topology_to_gl(dev.ia_topology);
+                unsafe {
+                    (gl_ref.bind_buffer)(GL_DRAW_INDIRECT_BUFFER, abuf);
+                    draw_indirect(mode, aligned_byte_offset as usize as *const c_void);
+                    (gl_ref.bind_buffer)(GL_DRAW_INDIRECT_BUFFER, 0);
+                }
+                dev.draw_calls += 1;
+            }
+        }
+    });
+}
+
+fn prepare_compute_dispatch(gl_ref: &Gl11Backend, dev: &mut D3d11Device) -> bool {
+    if dev.predication_skip {
+        return false;
+    }
+    let prog = dev
+        .shaders
+        .get(&dev.cs_id)
+        .map(|s| s.compute_prog)
+        .unwrap_or(0);
+    if prog == 0 {
+        return false;
+    }
+    unsafe { (gl_ref.use_program)(prog) };
+    for slot in 0..14usize {
+        if dev.cs_cbs[slot] != 0
+            && let Some(res) = dev.resources.get_mut(&dev.cs_cbs[slot])
+        {
+            sync_resource_to_gl(gl_ref, res);
+            unsafe {
+                (gl_ref.bind_buffer_base)(
+                    GL_UNIFORM_BUFFER,
+                    CS_CB_BINDING_BASE + slot as u32,
+                    res.gl_buf,
+                );
+            }
+        }
+    }
+    for slot in 0..16usize {
+        bind_srv_slot(
+            gl_ref,
+            dev,
+            dev.cs_srvs[slot],
+            dev.cs_id,
+            dev.cs_samplers,
+            slot,
+            CS_TEX_UNIT_BASE + slot as u32,
+            CS_SRV_BUF_BINDING_BASE + slot as u32,
+        );
+    }
+    for slot in 0..8usize {
+        if dev.cs_uavs[slot] != 0 {
+            bind_uav_slot(gl_ref, dev, dev.cs_uavs[slot], slot as u32);
+        }
+    }
+    true
+}
+
 unsafe extern "win64" fn ddi_dispatch(hdev: *mut c_void, x: u32, y: u32, z: u32) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
@@ -5012,108 +6099,88 @@ unsafe extern "win64" fn ddi_dispatch(hdev: *mut c_void, x: u32, y: u32, z: u32)
         let Some(dev) = st.devices.get_mut(&dev_id) else {
             return;
         };
-        if dev.predication_skip {
-            return;
+        if prepare_compute_dispatch(gl_ref, dev) {
+            unsafe {
+                (gl_ref.dispatch_compute)(x.max(1), y.max(1), z.max(1));
+                (gl_ref.memory_barrier)(GL_ALL_BARRIER_BITS);
+            }
         }
-        let prog = dev
-            .shaders
-            .get(&dev.cs_id)
-            .map(|s| s.compute_prog)
-            .unwrap_or(0);
-        if prog == 0 {
+    });
+}
+
+unsafe extern "win64" fn ddi_dispatch_indirect(
+    hdev: *mut c_void,
+    hbuf_args: *mut c_void,
+    aligned_byte_offset: u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let args_id = unsafe { read_drv_id(hbuf_args) };
+    with_umd11(|st| {
+        let Some(gl) = ensure_gl(st) else {
             return;
-        }
-        unsafe { (gl_ref.use_program)(prog) };
-        for slot in 0..14usize {
-            if dev.cs_cbs[slot] != 0
-                && let Some(res) = dev.resources.get_mut(&dev.cs_cbs[slot])
-            {
+        };
+        let gl_ptr = gl as *const Gl11Backend;
+        let gl_ref = unsafe { &*gl_ptr };
+        let Some(dispatch_ind) = gl_ref.dispatch_compute_indirect else {
+            return;
+        };
+        let Some(dev) = st.devices.get_mut(&dev_id) else {
+            return;
+        };
+        if prepare_compute_dispatch(gl_ref, dev) {
+            let args_gl_buf = dev.resources.get_mut(&args_id).map(|res| {
                 sync_resource_to_gl(gl_ref, res);
+                res.gl_buf
+            });
+            if let Some(abuf) = args_gl_buf
+                && abuf != 0
+            {
                 unsafe {
-                    (gl_ref.bind_buffer_base)(
-                        GL_UNIFORM_BUFFER,
-                        CS_CB_BINDING_BASE + slot as u32,
-                        res.gl_buf,
+                    (gl_ref.bind_buffer)(GL_DISPATCH_INDIRECT_BUFFER, abuf);
+                    dispatch_ind(aligned_byte_offset as isize);
+                    (gl_ref.bind_buffer)(GL_DISPATCH_INDIRECT_BUFFER, 0);
+                    (gl_ref.memory_barrier)(GL_ALL_BARRIER_BITS);
+                }
+            }
+        }
+    });
+}
+
+unsafe extern "win64" fn ddi_set_resource_min_lod(
+    hdev: *mut c_void,
+    hres: *mut c_void,
+    min_lod: f32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let res_id = unsafe { read_drv_id(hres) };
+    with_umd11(|st| {
+        let Some(gl) = ensure_gl(st) else {
+            return;
+        };
+        let gl_ptr = gl as *const Gl11Backend;
+        let gl_ref = unsafe { &*gl_ptr };
+        if let Some(dev) = st.devices.get_mut(&dev_id)
+            && let Some(res) = dev.resources.get_mut(&res_id)
+            && !res.is_buffer()
+        {
+            sync_resource_to_gl(gl_ref, res);
+            if res.gl_tex != 0
+                && !matches!(
+                    res.gl_target,
+                    GL_TEXTURE_2D_MULTISAMPLE | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+                )
+            {
+                unsafe {
+                    (gl_ref.bind_texture)(res.gl_target, res.gl_tex);
+                    (gl_ref.tex_param_f)(
+                        res.gl_target,
+                        GL_TEXTURE_MIN_LOD,
+                        min_lod.clamp(0.0, 16.0),
                     );
                 }
             }
-        }
-        for slot in 0..16usize {
-            if dev.cs_srvs[slot] != 0
-                && let Some(view) = dev.srvs.get(&dev.cs_srvs[slot]).copied()
-                && let Some(res) = dev.resources.get_mut(&view.res_id)
-            {
-                sync_resource_to_gl(gl_ref, res);
-                if res.is_buffer() {
-                    unsafe {
-                        (gl_ref.bind_buffer_base)(
-                            GL_SHADER_STORAGE_BUFFER,
-                            slot as u32 + 8,
-                            res.gl_buf,
-                        );
-                    }
-                } else {
-                    let unit = CS_TEX_UNIT_BASE + slot as u32;
-                    let samp_slot = dev
-                        .shaders
-                        .get(&dev.cs_id)
-                        .and_then(|s| s.compiled.tex_samplers.get(&(slot as u32)).copied())
-                        .map(|s| (s as usize).min(15))
-                        .unwrap_or(slot);
-                    unsafe {
-                        (gl_ref.active_texture)(GL_TEXTURE0 + unit);
-                        (gl_ref.bind_texture)(res.gl_target, res.gl_tex);
-                        let gl_samp = dev
-                            .samplers
-                            .get(&dev.cs_samplers[samp_slot])
-                            .copied()
-                            .unwrap_or(0);
-                        (gl_ref.bind_sampler)(unit, gl_samp);
-                    }
-                }
-            }
-        }
-        for slot in 0..8usize {
-            if dev.cs_uavs[slot] != 0
-                && let Some(view) = dev.uavs.get(&dev.cs_uavs[slot]).copied()
-                && let Some(res) = dev.resources.get_mut(&view.res_id)
-            {
-                sync_resource_to_gl(gl_ref, res);
-                res.gpu_written = true;
-                if res.is_buffer() {
-                    unsafe {
-                        (gl_ref.bind_buffer_base)(
-                            GL_SHADER_STORAGE_BUFFER,
-                            slot as u32,
-                            res.gl_buf,
-                        );
-                    }
-                } else {
-                    let fi = dxgi_format_to_gl(
-                        if view.format != 0 {
-                            view.format
-                        } else {
-                            res.format
-                        },
-                        res.bind_flags,
-                    );
-                    unsafe {
-                        (gl_ref.bind_image_texture)(
-                            slot as u32,
-                            res.gl_tex,
-                            view.mip_slice as i32,
-                            0,
-                            0,
-                            GL_READ_WRITE,
-                            fi.internal,
-                        );
-                    }
-                }
-            }
-        }
-        unsafe {
-            (gl_ref.dispatch_compute)(x.max(1), y.max(1), z.max(1));
-            (gl_ref.memory_barrier)(GL_ALL_BARRIER_BITS);
         }
     });
 }
@@ -5507,7 +6574,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(25, ddi_resource_unmap as *const () as usize);
         set(26, ddi_vs_set_srvs as *const () as usize);
         set(27, ddi_vs_set_samplers as *const () as usize);
-        set(30, ddi_set_render_targets as *const () as usize);
+        set(
+            30,
+            if major >= 11 {
+                ddi_set_render_targets_11 as *const () as usize
+            } else {
+                ddi_set_render_targets_10 as *const () as usize
+            },
+        );
         set(33, ddi_set_blend_state as *const () as usize);
         set(34, ddi_set_ds_state as *const () as usize);
         set(35, ddi_set_rast_state as *const () as usize);
@@ -5570,11 +6644,19 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(99, ddi_destroy_device as *const () as usize);
         set(101, ddi_resource_copy as *const () as usize);
         set(102, ddi_resource_copy_region as *const () as usize);
+        set(
+            103,
+            ddi_draw_indexed_instanced_indirect as *const () as usize,
+        );
+        set(104, ddi_draw_instanced_indirect as *const () as usize);
         set(116, ddi_check_deferred_handle_sizes as *const () as usize);
         set(117, ddi_calc_deferred_handle_size as *const () as usize);
         set(118, ddi_calc_private_deferred_ctx as *const () as usize);
         set(121, ddi_calc_private_8 as *const () as usize);
         set(124, ddi_calc_private_shader as *const () as usize);
+        set(125, ddi_ps_set_shader as *const () as usize);
+        set(126, ddi_vs_set_shader as *const () as usize);
+        set(130, ddi_cs_set_shader as *const () as usize);
         set(131, ddi_create_compute_shader as *const () as usize);
         set(132, ddi_cs_set_shader as *const () as usize);
         set(133, ddi_cs_set_srvs as *const () as usize);
@@ -5587,6 +6669,8 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(140, ddi_clear_uav_float as *const () as usize);
         set(141, ddi_cs_set_uavs as *const () as usize);
         set(142, ddi_dispatch as *const () as usize);
+        set(143, ddi_dispatch_indirect as *const () as usize);
+        set(144, ddi_set_resource_min_lod as *const () as usize);
     }
 }
 

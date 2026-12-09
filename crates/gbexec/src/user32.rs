@@ -64,6 +64,7 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 
 const CW_USEDEFAULT: i32 = -2_147_483_648i32;
 
@@ -425,6 +426,8 @@ struct User32State {
     next_hwnd: usize,
     next_atom: u16,
     classes: HashMap<String, usize>,
+    class_cursors: HashMap<String, usize>,
+    wnd_class_cursors: HashMap<usize, usize>,
     atoms: HashMap<u16, String>,
     windows: HashMap<usize, WindowEntry>,
     remote_fbs: HashMap<usize, ShmFb>,
@@ -441,6 +444,7 @@ struct User32State {
     focus_hwnd: usize,
     capture_hwnd: usize,
     current_cursor: usize,
+    cursor_display_count: i32,
     cursor_x: i32,
     cursor_y: i32,
     last_msg_pos: u32,
@@ -467,6 +471,8 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
             next_hwnd: (pid_tag << 16) | 0x0001,
             next_atom: 0xC001,
             classes: HashMap::new(),
+            class_cursors: HashMap::new(),
+            wnd_class_cursors: HashMap::new(),
             atoms: HashMap::new(),
             windows: HashMap::new(),
             remote_fbs: HashMap::new(),
@@ -483,6 +489,7 @@ fn with_user32<R, F: FnOnce(&mut User32State) -> R>(f: F) -> R {
             focus_hwnd: 0,
             capture_hwnd: 0,
             current_cursor: HCURSOR_TAG | 32512,
+            cursor_display_count: 0,
             cursor_x: 0,
             cursor_y: 0,
             last_msg_pos: 0,
@@ -761,10 +768,11 @@ fn call_wnd_proc(wnd_proc: usize, hwnd: *mut c_void, msg: u32, wp: usize, lp: is
 
 /* ---------------- USER32.dll `extern "win64"` Exports ---------------- */
 
-fn register_class_name(name: String, proc: usize) -> u16 {
+fn register_class_name(name: String, proc: usize, h_cursor: usize) -> u16 {
     let key = name.to_ascii_lowercase();
     with_user32(|st| {
         st.classes.insert(key.clone(), proc);
+        st.class_cursors.insert(key.clone(), h_cursor);
         let atom = st.next_atom;
         st.next_atom = st.next_atom.wrapping_add(1).max(0xC001);
         st.atoms.insert(atom, key);
@@ -783,7 +791,7 @@ unsafe extern "win64" fn u32_register_class_ex_a(wc: *const WndClassExA) -> u16 
     } else {
         unsafe { read_ansi_cstr(wc_ref.lpsz_class_name, 256) }
     };
-    register_class_name(name, wc_ref.lpfn_wnd_proc)
+    register_class_name(name, wc_ref.lpfn_wnd_proc, wc_ref.h_cursor as usize)
 }
 
 fn resolve_class_name_w(class_name: *const u16) -> String {
@@ -804,7 +812,7 @@ unsafe extern "win64" fn u32_register_class_ex_w(wc: *const WndClassExW) -> u16 
     }
     let wc_ref = unsafe { &*wc };
     let name = resolve_class_name_w(wc_ref.lpsz_class_name);
-    register_class_name(name, wc_ref.lpfn_wnd_proc)
+    register_class_name(name, wc_ref.lpfn_wnd_proc, wc_ref.h_cursor as usize)
 }
 
 fn strip_win32_mnemonic(s: &str) -> String {
@@ -1596,6 +1604,7 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
             }
             return (prev_visible, None, None);
         }
+        let init_cursor_shape = effective_cursor_shape(st);
         if let Some(win) = st.windows.get_mut(&id) {
             if win.parent_id == 0 && !win.is_message_only && !win.wayland.is_wayland() {
                 let w = win.wayland.width.max(1);
@@ -1605,6 +1614,7 @@ extern "win64" fn u32_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
                 let old_h = win.wayland.height as usize;
                 let mut wl = WaylandWindow::create_with_decorations(&win.title, w, h, decorated);
                 if wl.is_wayland() {
+                    wl.set_cursor_shape(init_cursor_shape);
                     let nw = wl.width as usize;
                     let nh = wl.height as usize;
                     let dst = wl.pixels_mut();
@@ -2259,6 +2269,17 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     back.msg.time = now_ms;
                     back.msg.pt_x = sx;
                     back.msg.pt_y = sy;
+                    // Also keep any immediately preceding WM_SETCURSOR coordinates current
+                    let qlen = st.queue.len();
+                    if qlen >= 2
+                        && let Some(prev) = st.queue.get_mut(qlen - 2)
+                        && prev.msg.hwnd == target as *mut c_void
+                        && prev.msg.message == WM_SETCURSOR
+                    {
+                        prev.msg.pt_x = sx;
+                        prev.msg.pt_y = sy;
+                        prev.msg.time = now_ms;
+                    }
                 } else {
                     push_wnd_msg(
                         st,
@@ -2390,7 +2411,12 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     );
                 }
             }
-            WindowEvent::PointerWheel { x, y, delta_y } => {
+            WindowEvent::PointerWheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
                 let (sx, sy) = st
                     .windows
                     .get(&id)
@@ -2400,23 +2426,40 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 st.cursor_y = sy;
                 st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
                 let (target, _, _) = find_deepest_child_at(st, id, x, y);
-                let wheel_delta = (delta_y.signum() * 120) as i16 as u16 as usize;
-                let wp = (wheel_delta << 16) | current_mk_flags(st);
-                let lp = (((sy & 0xFFFF) << 16) | (sx & 0xFFFF)) as isize;
-                push_wnd_msg(
-                    st,
-                    WinMsg {
-                        hwnd: target as *mut c_void,
-                        message: WM_MOUSEWHEEL,
-                        _pad0: 0,
-                        wparam: wp,
-                        lparam: lp,
-                        time: now_ms,
-                        pt_x: sx,
-                        pt_y: sy,
-                        _pad1: 0,
-                    },
-                );
+                let mk = current_mk_flags(st);
+                let lp = pack_screen_lparam(sx, sy);
+                if delta_y != 0 {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_MOUSEWHEEL,
+                            _pad0: 0,
+                            wparam: pack_wheel_wparam(delta_y, mk),
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: sx,
+                            pt_y: sy,
+                            _pad1: 0,
+                        },
+                    );
+                }
+                if delta_x != 0 {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_MOUSEHWHEEL,
+                            _pad0: 0,
+                            wparam: pack_wheel_wparam(delta_x, mk),
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: sx,
+                            pt_y: sy,
+                            _pad1: 0,
+                        },
+                    );
+                }
             }
             WindowEvent::PopupPointerMotion { hwnd_id, x, y } => {
                 let (sx, sy) = st
@@ -2439,6 +2482,16 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     back.msg.time = now_ms;
                     back.msg.pt_x = sx;
                     back.msg.pt_y = sy;
+                    let qlen = st.queue.len();
+                    if qlen >= 2
+                        && let Some(prev) = st.queue.get_mut(qlen - 2)
+                        && prev.msg.hwnd == target as *mut c_void
+                        && prev.msg.message == WM_SETCURSOR
+                    {
+                        prev.msg.pt_x = sx;
+                        prev.msg.pt_y = sy;
+                        prev.msg.time = now_ms;
+                    }
                 } else {
                     push_wnd_msg(
                         st,
@@ -2520,6 +2573,7 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                 hwnd_id,
                 x,
                 y,
+                delta_x,
                 delta_y,
             } => {
                 let (sx, sy) = st
@@ -2529,24 +2583,42 @@ fn drain_wayland_events_in_state(st: &mut User32State, id: usize) -> Vec<Pending
                     .unwrap_or((x, y));
                 st.cursor_x = sx;
                 st.cursor_y = sy;
+                st.last_msg_pos = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
                 let (target, _, _) = find_deepest_child_at(st, hwnd_id, x, y);
-                let wheel_delta = (delta_y.signum() * 120) as i16 as u16 as usize;
-                let wp = (wheel_delta << 16) | current_mk_flags(st);
-                let lp = (((sy & 0xFFFF) << 16) | (sx & 0xFFFF)) as isize;
-                push_wnd_msg(
-                    st,
-                    WinMsg {
-                        hwnd: target as *mut c_void,
-                        message: WM_MOUSEWHEEL,
-                        _pad0: 0,
-                        wparam: wp,
-                        lparam: lp,
-                        time: now_ms,
-                        pt_x: sx,
-                        pt_y: sy,
-                        _pad1: 0,
-                    },
-                );
+                let mk = current_mk_flags(st);
+                let lp = pack_screen_lparam(sx, sy);
+                if delta_y != 0 {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_MOUSEWHEEL,
+                            _pad0: 0,
+                            wparam: pack_wheel_wparam(delta_y, mk),
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: sx,
+                            pt_y: sy,
+                            _pad1: 0,
+                        },
+                    );
+                }
+                if delta_x != 0 {
+                    push_wnd_msg(
+                        st,
+                        WinMsg {
+                            hwnd: target as *mut c_void,
+                            message: WM_MOUSEHWHEEL,
+                            _pad0: 0,
+                            wparam: pack_wheel_wparam(delta_x, mk),
+                            lparam: lp,
+                            time: now_ms,
+                            pt_x: sx,
+                            pt_y: sy,
+                            _pad1: 0,
+                        },
+                    );
+                }
             }
             WindowEvent::PopupDismissed { hwnd_id } => {
                 close_popup_for_hwnd_in_state(st, hwnd_id);
@@ -3079,10 +3151,19 @@ unsafe extern "win64" fn u32_get_class_info_ex_w(
 ) -> i32 {
     let _g = SudGuard::enter();
     let cname = resolve_class_name_w(name);
-    let found = with_user32(|st| st.classes.get(&cname.to_ascii_lowercase()).copied());
-    if let Some(proc) = found {
+    let key = cname.to_ascii_lowercase();
+    let found = with_user32(|st| {
+        st.classes
+            .get(&key)
+            .copied()
+            .map(|proc| (proc, st.class_cursors.get(&key).copied().unwrap_or(0)))
+    });
+    if let Some((proc, h_cursor)) = found {
         if !out.is_null() {
-            unsafe { (*out).lpfn_wnd_proc = proc };
+            unsafe {
+                (*out).lpfn_wnd_proc = proc;
+                (*out).h_cursor = h_cursor as *mut c_void;
+            }
         }
         1
     } else {
@@ -3093,7 +3174,76 @@ unsafe extern "win64" fn u32_get_class_info_ex_w(
 unsafe extern "win64" fn u32_unregister_class_w(name: *const u16, _inst: *mut c_void) -> i32 {
     let _g = SudGuard::enter();
     let cname = resolve_class_name_w(name);
-    with_user32(|st| i32::from(st.classes.remove(&cname).is_some()))
+    with_user32(|st| {
+        st.class_cursors.remove(&cname);
+        i32::from(st.classes.remove(&cname).is_some())
+    })
+}
+
+extern "win64" fn u32_get_class_long_ptr_w(hwnd: *mut c_void, idx: i32) -> usize {
+    let _g = SudGuard::enter();
+    let id = hwnd as usize;
+    with_user32(|st| match idx {
+        -12 => {
+            // GCLP_HCURSOR
+            if let Some(&h) = st.wnd_class_cursors.get(&id) {
+                return h;
+            }
+            st.windows
+                .get(&id)
+                .and_then(|w| {
+                    st.class_cursors
+                        .get(&w.class_name.to_ascii_lowercase())
+                        .copied()
+                })
+                .unwrap_or(0)
+        }
+        -24 => {
+            // GCLP_WNDPROC
+            st.windows
+                .get(&id)
+                .and_then(|w| st.classes.get(&w.class_name.to_ascii_lowercase()).copied())
+                .unwrap_or(0)
+        }
+        _ => 0,
+    })
+}
+
+extern "win64" fn u32_set_class_long_ptr_w(hwnd: *mut c_void, idx: i32, val: isize) -> usize {
+    let _g = SudGuard::enter();
+    let id = hwnd as usize;
+    with_user32(|st| match idx {
+        -12 => {
+            // GCLP_HCURSOR
+            let prev = st
+                .wnd_class_cursors
+                .get(&id)
+                .copied()
+                .or_else(|| {
+                    st.windows.get(&id).and_then(|w| {
+                        st.class_cursors
+                            .get(&w.class_name.to_ascii_lowercase())
+                            .copied()
+                    })
+                })
+                .unwrap_or(0);
+            st.wnd_class_cursors.insert(id, val as usize);
+            prev
+        }
+        -24 => {
+            // GCLP_WNDPROC
+            if let Some(cls) = st
+                .windows
+                .get(&id)
+                .map(|w| w.class_name.to_ascii_lowercase())
+            {
+                st.classes.insert(cls, val as usize).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    })
 }
 
 extern "win64" fn u32_set_window_long_ptr_w(hwnd: *mut c_void, idx: i32, val: isize) -> isize {
@@ -3348,12 +3498,14 @@ extern "win64" fn u32_set_window_pos(
                         None
                     };
                 }
+                let init_cursor_shape = effective_cursor_shape(st);
                 if let Some(win) = st.windows.get_mut(&id) {
                     let w = win.wayland.width.max(1);
                     let h = win.wayland.height.max(1);
                     let dec = style_wants_ssd(st.wnd_longs.get(&(id, -16)).copied().unwrap_or(0));
                     let mut wl = WaylandWindow::create_with_decorations(&win.title, w, h, dec);
                     if wl.is_wayland() {
+                        wl.set_cursor_shape(init_cursor_shape);
                         wl.present();
                         eprintln!(
                             "[glassbone-gui] SetWindowPos(HWND=0x{id:x}, '{}', {w}x{h}, SWP_SHOWWINDOW) -> promoted to native Wayland window",
@@ -3998,7 +4150,21 @@ extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
     match idx {
         0 | 78 => w as i32, // SM_CXSCREEN / SM_CXVIRTUALSCREEN
         1 | 79 => h as i32, // SM_CYSCREEN / SM_CYVIRTUALSCREEN
+        2 | 3 => 17,        // SM_CXVSCROLL / SM_CYHSCROLL
+        4 => 23,            // SM_CYCAPTION
+        5 | 6 => 1,         // SM_CXBORDER / SM_CYBORDER
+        11 | 12 => 32,      // SM_CXICON / SM_CYICON
+        13 | 14 => 32,      // SM_CXCURSOR / SM_CYCURSOR
+        19 => 1,            // SM_MOUSEPRESENT
+        32 | 33 => 4,       // SM_CXSIZEFRAME / SM_CYSIZEFRAME
+        36 | 37 => 4,       // SM_CXDOUBLECLK / SM_CYDOUBLECLK
+        43 => 5,            // SM_CMOUSEBUTTONS
+        49 | 50 => 16,      // SM_CXSMICON / SM_CYSMICON
+        68 | 69 => 4,       // SM_CXDRAG / SM_CYDRAG
+        75 => 1,            // SM_MOUSEWHEELPRESENT
         80 => 1,            // SM_CMONITORS
+        91 => 1,            // SM_MOUSEHORIZONTALWHEELPRESENT
+        92 => 4,            // SM_CXPADDEDBORDER
         _ => 0,
     }
 }
@@ -4788,7 +4954,9 @@ extern "win64" fn u32_def_window_proc_w(
     }
     if msg == WM_SETCURSOR {
         // Real Windows DefWindowProc bubbles WM_SETCURSOR to the parent window first;
-        // if unhandled, it sets the cursor based on LOWORD(lParam) hit-test code.
+        // if unhandled, for HTCLIENT it sets the window's class hCursor ONLY when non-NULL
+        // (windows with hCursor == NULL manage their own cursor via SetCursor, e.g. CEF/SDL);
+        // for non-client areas it sets the standard resize/arrow cursor.
         let parent = with_user32(|st| {
             st.windows
                 .get(&(hwnd as usize))
@@ -4802,6 +4970,27 @@ extern "win64" fn u32_def_window_proc_w(
             }
         }
         let ht = (_lp as usize) & 0xFFFF;
+        if ht == 1 {
+            let cls_cursor = with_user32(|st| {
+                let id = hwnd as usize;
+                if let Some(&h) = st.wnd_class_cursors.get(&id) {
+                    return h;
+                }
+                st.windows
+                    .get(&id)
+                    .and_then(|w| {
+                        st.class_cursors
+                            .get(&w.class_name.to_ascii_lowercase())
+                            .copied()
+                    })
+                    .unwrap_or(0)
+            });
+            if cls_cursor != 0 {
+                u32_set_cursor(cls_cursor as *mut c_void);
+                return 1;
+            }
+            return 0;
+        }
         let idc: usize = match ht {
             10 | 11 => 32644, // HTLEFT / HTRIGHT -> IDC_SIZEWE
             12 | 15 => 32645, // HTTOP / HTBOTTOM -> IDC_SIZENS
@@ -4812,7 +5001,7 @@ extern "win64" fn u32_def_window_proc_w(
         u32_set_cursor((HCURSOR_TAG | idc) as *mut c_void);
         return 1;
     }
-    if msg == WM_MOUSEWHEEL || msg == 0x020E {
+    if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
         // Real Windows DefWindowProc bubbles unhandled WM_MOUSEWHEEL / WM_MOUSEHWHEEL to the
         // parent window (e.g. Chrome_RenderWidgetHostHWND -> Chrome_WidgetWin_1).
         let parent = with_user32(|st| {
@@ -4969,10 +5158,47 @@ unsafe extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> isize {
     if msg.is_null() {
         return 0;
     }
-    let m = unsafe { *msg };
+    let mut m = unsafe { *msg };
     if m.message == WM_TIMER && m.lparam != 0 {
         call_wnd_proc(m.lparam as usize, m.hwnd, WM_TIMER, m.wparam, 0);
         return 0;
+    }
+    if m.message == WM_SETCURSOR {
+        // Run safe same-thread WM_NCHITTEST so borderless/custom-chrome windows receive the
+        // true hit-test code (HTLEFT/HTRIGHT/HTTOP/HTBOTTOM/corners/HTCAPTION) in LOWORD(lParam).
+        const HTTRANSPARENT: isize = -1;
+        let my_tid = current_tid();
+        let chain = with_user32(|st| {
+            let mut c = Vec::new();
+            let mut cur = m.hwnd as usize;
+            let (rid, _, _) = resolve_root_window(st, cur);
+            for _ in 0..16 {
+                let Some(w) = st.windows.get(&cur) else {
+                    break;
+                };
+                if w.owner_tid == my_tid && w.wnd_proc != 0 {
+                    c.push((cur, w.wnd_proc));
+                }
+                if cur == rid || w.parent_id == 0 {
+                    break;
+                }
+                cur = w.parent_id;
+            }
+            c
+        });
+        let screen_lp = pack_screen_lparam(m.pt_x, m.pt_y);
+        let mut hit = 1isize; // HTCLIENT
+        for &(hid, hproc) in &chain {
+            let r = call_wnd_proc(hproc, hid as *mut c_void, WM_NCHITTEST, 0, screen_lp);
+            if r != HTTRANSPARENT && r != 0 {
+                hit = r;
+                if r != 1 {
+                    break;
+                }
+            }
+        }
+        let hi_msg = (m.lparam as usize) & !0xFFFF;
+        m.lparam = (hi_msg | ((hit as u16) as usize)) as isize;
     }
     if m.message == WM_LBUTTONDOWN {
         // Run WM_NCHITTEST on this child window (safely on its owning thread!)
@@ -5117,32 +5343,69 @@ unsafe extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> isize {
 const WM_SETCURSOR: u32 = 0x0020;
 const HCURSOR_TAG: usize = 0x5C00_0000;
 
+/// Pack a Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` `wParam`:
+/// `HIWORD(wParam)` = signed `i16` wheel delta (clamped), `LOWORD(wParam)` = `MK_*` key flags.
+fn pack_wheel_wparam(delta: i32, mk_flags: usize) -> usize {
+    let clamped = delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as usize;
+    (clamped << 16) | (mk_flags & 0xFFFF)
+}
+
+/// Pack screen `(sx, sy)` coordinates into a Win32 `LPARAM` (`MAKELPARAM(sx, sy)`),
+/// zero-extending the 32-bit packed coordinates without sign-extending bit 31.
+fn pack_screen_lparam(sx: i32, sy: i32) -> isize {
+    ((((sy as u16) as usize) << 16) | ((sx as u16) as usize)) as isize
+}
+
+/// Map a Win32 `HCURSOR` handle (`0` = hidden, `HCURSOR_TAG | IDC_*`) to the exact
+/// Wayland `wp_cursor_shape_device_v1::shape` enum value (`cursor-shape-v1.xml`).
 fn hcursor_to_wp_shape(hcursor: usize) -> u32 {
     if hcursor == 0 {
-        return 0; // hide cursor
+        return 0; // hide cursor via wl_pointer.set_cursor(serial, NULL, 0, 0)
     }
     if (hcursor & !0xFFFF) == HCURSOR_TAG {
         return match hcursor & 0xFFFF {
-            32512 => 1,  // IDC_ARROW -> default
-            32513 => 9,  // IDC_IBEAM -> text
-            32514 => 6,  // IDC_WAIT -> wait
-            32515 => 8,  // IDC_CROSS -> crosshair
-            32516 => 1,  // IDC_UPARROW -> default
-            32642 => 24, // IDC_SIZENWSE -> nwse_resize
-            32643 => 23, // IDC_SIZENESW -> nesw_resize
-            32644 => 21, // IDC_SIZEWE -> ew_resize
-            32645 => 22, // IDC_SIZENS -> ns_resize
-            32646 => 13, // IDC_SIZEALL -> move
-            32648 => 15, // IDC_NO -> not_allowed
-            32649 => 4,  // IDC_HAND -> pointer
-            32650 => 5,  // IDC_APPSTARTING -> progress
-            32651 => 3,  // IDC_HELP -> help
-            32671 => 4,  // IDC_PIN -> pointer
-            32672 => 4,  // IDC_PERSON -> pointer
+            32512 => 1,  // IDC_ARROW -> default (1)
+            32513 => 9,  // IDC_IBEAM -> text (9)
+            32514 => 6,  // IDC_WAIT -> wait (6)
+            32515 => 8,  // IDC_CROSS -> crosshair (8)
+            32516 => 19, // IDC_UPARROW -> n_resize (19)
+            32642 => 29, // IDC_SIZENWSE -> nwse_resize (29)
+            32643 => 28, // IDC_SIZENESW -> nesw_resize (28)
+            32644 => 26, // IDC_SIZEWE -> ew_resize (26)
+            32645 => 27, // IDC_SIZENS -> ns_resize (27)
+            32646 => 32, // IDC_SIZEALL -> all_scroll (32)
+            32648 => 15, // IDC_NO -> not_allowed (15)
+            32649 => 4,  // IDC_HAND -> pointer (4)
+            32650 => 5,  // IDC_APPSTARTING -> progress (5)
+            32651 => 3,  // IDC_HELP -> help (3)
+            32671 => 4,  // IDC_PIN -> pointer (4)
+            32672 => 4,  // IDC_PERSON -> pointer (4)
             _ => 1,
         };
     }
     1 // custom cursor handle -> default arrow
+}
+
+fn effective_cursor_shape(st: &User32State) -> u32 {
+    if st.cursor_display_count < 0 {
+        0
+    } else {
+        hcursor_to_wp_shape(st.current_cursor)
+    }
+}
+
+fn apply_effective_cursor_in_state(st: &mut User32State) {
+    let shape = effective_cursor_shape(st);
+    let mut applied = false;
+    for win in st.windows.values_mut() {
+        if win.wayland.has_pointer() {
+            win.wayland.set_cursor_shape(shape);
+            applied = true;
+        }
+    }
+    if !applied && let Some(win) = st.windows.get_mut(&st.active_hwnd) {
+        win.wayland.set_cursor_shape(shape);
+    }
 }
 
 extern "win64" fn u32_load_cursor_w(inst: *mut c_void, name: *const u16) -> *mut c_void {
@@ -5163,37 +5426,85 @@ extern "win64" fn u32_load_image_w(
 ) -> *mut c_void {
     let raw = name as usize;
     if img_type == 2 && inst.is_null() && raw > 0 && raw < 0x10000 {
-        // IMAGE_CURSOR with OEM IDC_* resource id
+        // IMAGE_CURSOR with OEM IDC_* / OCR_* resource id
         return (HCURSOR_TAG | raw) as *mut c_void;
     }
     (HCURSOR_TAG | 32512) as *mut c_void
 }
 
+extern "win64" fn u32_copy_icon(h: *mut c_void) -> *mut c_void {
+    h
+}
+
+extern "win64" fn u32_copy_image(
+    h: *mut c_void,
+    _img_type: u32,
+    _cx: i32,
+    _cy: i32,
+    _flags: u32,
+) -> *mut c_void {
+    h
+}
+
 extern "win64" fn u32_set_cursor(hcursor: *mut c_void) -> *mut c_void {
     let _g = SudGuard::enter();
     let new_h = hcursor as usize;
-    let shape = hcursor_to_wp_shape(new_h);
     let prev = with_user32(|st| {
         let prev = st.current_cursor;
         st.current_cursor = new_h;
-        let mut applied = false;
-        for win in st.windows.values_mut() {
-            if win.wayland.has_pointer() {
-                win.wayland.set_cursor_shape(shape);
-                applied = true;
-            }
-        }
-        if !applied && let Some(win) = st.windows.get_mut(&st.active_hwnd) {
-            win.wayland.set_cursor_shape(shape);
-        }
+        apply_effective_cursor_in_state(st);
         prev
     });
     prev as *mut c_void
 }
 
+extern "win64" fn u32_show_cursor(b_show: i32) -> i32 {
+    let _g = SudGuard::enter();
+    with_user32(|st| {
+        if b_show != 0 {
+            st.cursor_display_count = st.cursor_display_count.saturating_add(1);
+        } else {
+            st.cursor_display_count = st.cursor_display_count.saturating_sub(1);
+        }
+        apply_effective_cursor_in_state(st);
+        st.cursor_display_count
+    })
+}
+
 extern "win64" fn u32_get_cursor() -> *mut c_void {
     let _g = SudGuard::enter();
     with_user32(|st| st.current_cursor) as *mut c_void
+}
+
+#[repr(C)]
+struct CursorInfo {
+    cb_size: u32,
+    flags: u32,
+    h_cursor: *mut c_void,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+unsafe extern "win64" fn u32_get_cursor_info(pci: *mut CursorInfo) -> i32 {
+    let _g = SudGuard::enter();
+    if pci.is_null() {
+        return 0;
+    }
+    let (visible, h_cursor, cx, cy) = with_user32(|st| {
+        (
+            st.cursor_display_count >= 0 && st.current_cursor != 0,
+            st.current_cursor as *mut c_void,
+            st.cursor_x,
+            st.cursor_y,
+        )
+    });
+    unsafe {
+        (*pci).flags = if visible { 1 } else { 0 }; // CURSOR_SHOWING
+        (*pci).h_cursor = h_cursor;
+        (*pci).pt_x = cx;
+        (*pci).pt_y = cy;
+    }
+    1
 }
 
 fn run_message_box(text: &str, caption: &str, ty: u32) -> i32 {
@@ -5339,7 +5650,7 @@ unsafe extern "win64" fn u32_register_class_a(wc: *const WndClassA) -> u16 {
     } else {
         unsafe { read_ansi_cstr(w.lpsz_class_name, 256) }.to_ascii_lowercase()
     };
-    register_class_name(name, w.lpfn_wnd_proc)
+    register_class_name(name, w.lpfn_wnd_proc, w.h_cursor as usize)
 }
 
 unsafe extern "win64" fn u32_register_class_w(wc: *const WndClassW) -> u16 {
@@ -5349,7 +5660,7 @@ unsafe extern "win64" fn u32_register_class_w(wc: *const WndClassW) -> u16 {
     }
     let w = unsafe { &*wc };
     let name = resolve_class_name_w(w.lpsz_class_name);
-    register_class_name(name, w.lpfn_wnd_proc)
+    register_class_name(name, w.lpfn_wnd_proc, w.h_cursor as usize)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5676,7 +5987,12 @@ extern "win64" fn u32_window_from_point(pt_packed: u64) -> *mut c_void {
         if root == 0 {
             return ptr::null_mut();
         }
-        find_deepest_child_at(st, root, x, y).0 as *mut c_void
+        let (sx, sy) = st
+            .windows
+            .get(&root)
+            .map(|w| (w.screen_x, w.screen_y))
+            .unwrap_or((0, 0));
+        find_deepest_child_at(st, root, x - sx, y - sy).0 as *mut c_void
     })
 }
 
@@ -5838,18 +6154,50 @@ unsafe extern "win64" fn u32_sys_params_info_w(
     pv_param: *mut u8,
     _fwinini: u32,
 ) -> i32 {
-    if action == 48 && !pv_param.is_null() {
-        let (dw, dh) = crate::runtime::host_display_size();
-        let w = dw as i32;
-        let work_h = (dh as i32 - 40).max(dh as i32 / 2);
-        unsafe {
-            ptr::copy_nonoverlapping(0i32.to_le_bytes().as_ptr(), pv_param, 4);
-            ptr::copy_nonoverlapping(0i32.to_le_bytes().as_ptr(), pv_param.add(4), 4);
-            ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), pv_param.add(8), 4);
-            ptr::copy_nonoverlapping(work_h.to_le_bytes().as_ptr(), pv_param.add(12), 4);
-        }
+    if pv_param.is_null() {
+        return 0;
     }
-    1
+    match action {
+        0x0030 => {
+            // SPI_GETWORKAREA (48)
+            let (dw, dh) = crate::runtime::host_display_size();
+            let w = dw as i32;
+            let work_h = (dh as i32 - 40).max(dh as i32 / 2);
+            unsafe {
+                ptr::copy_nonoverlapping(0i32.to_le_bytes().as_ptr(), pv_param, 4);
+                ptr::copy_nonoverlapping(0i32.to_le_bytes().as_ptr(), pv_param.add(4), 4);
+                ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), pv_param.add(8), 4);
+                ptr::copy_nonoverlapping(work_h.to_le_bytes().as_ptr(), pv_param.add(12), 4);
+            }
+            1
+        }
+        0x0068 => {
+            // SPI_GETWHEELSCROLLLINES (104): authentic Windows default is 3 lines/notch
+            unsafe { ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), pv_param, 4) };
+            1
+        }
+        0x006C => {
+            // SPI_GETWHEELSCROLLCHARS (108): authentic Windows default is 3 chars/notch
+            unsafe { ptr::copy_nonoverlapping(3u32.to_le_bytes().as_ptr(), pv_param, 4) };
+            1
+        }
+        0x0062 | 0x0064 => {
+            // SPI_GETMOUSEHOVERWIDTH / SPI_GETMOUSEHOVERHEIGHT
+            unsafe { ptr::copy_nonoverlapping(4u32.to_le_bytes().as_ptr(), pv_param, 4) };
+            1
+        }
+        0x0066 => {
+            // SPI_GETMOUSEHOVERTIME (400ms)
+            unsafe { ptr::copy_nonoverlapping(400u32.to_le_bytes().as_ptr(), pv_param, 4) };
+            1
+        }
+        0x0026 | 0x1042 | 0x2006 => {
+            // SPI_GETDRAGFULLWINDOWS / SPI_GETCLIENTAREAANIMATION / SPI_GETCARETWIDTH
+            unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), pv_param, 4) };
+            1
+        }
+        _ => 0,
+    }
 }
 
 unsafe extern "win64" fn u32_pt_in_rect(r: *const WinRect, pt_packed: u64) -> i32 {
@@ -8104,6 +8452,8 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
             u32_load_cursor_w as *const () as usize
         }
         "LoadImageA" | "LoadImageW" => u32_load_image_w as *const () as usize,
+        "CopyIcon" => u32_copy_icon as *const () as usize,
+        "CopyImage" => u32_copy_image as *const () as usize,
         "CharLowerBuffA" => u32_char_lower_buff_a as *const () as usize,
         "CharLowerBuffW" => u32_char_lower_buff_w as *const () as usize,
         "CharUpperBuffA" => u32_char_upper_buff_a as *const () as usize,
@@ -8133,7 +8483,12 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "UnregisterClassW" => u32_unregister_class_w as *const () as usize,
         "SetWindowLongPtrW" => u32_set_window_long_ptr_w as *const () as usize,
         "GetWindowLongPtrW" => u32_get_window_long_ptr_w as *const () as usize,
-        "SetClassLongPtrA" => u32_ret_zero as *const () as usize,
+        "SetClassLongPtrA" | "SetClassLongPtrW" | "SetClassLongA" | "SetClassLongW" => {
+            u32_set_class_long_ptr_w as *const () as usize
+        }
+        "GetClassLongPtrA" | "GetClassLongPtrW" | "GetClassLongA" | "GetClassLongW" => {
+            u32_get_class_long_ptr_w as *const () as usize
+        }
         "SetWindowPos" => u32_set_window_pos as *const () as usize,
         "MoveWindow" => u32_move_window as *const () as usize,
         "SetTimer" => u32_set_timer as *const () as usize,
@@ -8185,7 +8540,9 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         "GetProcessWindowStation" => u32_get_process_winsta as *const () as usize,
         "GetUserObjectInformationW" => u32_get_user_obj_info_w as *const () as usize,
         "SetCursor" => u32_set_cursor as *const () as usize,
+        "ShowCursor" => u32_show_cursor as *const () as usize,
         "GetCursor" => u32_get_cursor as *const () as usize,
+        "GetCursorInfo" => u32_get_cursor_info as *const () as usize,
         "AllowSetForegroundWindow"
         | "IsWindowUnicode"
         | "IsProcessDPIAware"
@@ -8220,7 +8577,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "EnableNonClientDpiScaling"
         | "AdjustWindowRectExForDpi"
         | "IsValidDpiAwarenessContext"
-        | "GetCursorInfo"
         | "User32InitializeImmEntryTable"
         | "MessageBeep"
         | "InvertRect"
@@ -8241,7 +8597,6 @@ pub fn resolve_user32_shim(dll: &str, sym: &str) -> Option<u64> {
         | "FindWindowW"
         | "GetClassWord"
         | "VkKeyScanExA"
-        | "GetClassLongPtrA"
         | "GetMessageExtraInfo"
         | "GetQueueStatus"
         | "ChangeDisplaySettingsExA"
@@ -8614,5 +8969,136 @@ mod dialog_tests {
         assert_eq!(u32_is_dlg_button_checked(hdlg, 1), 1);
         assert_eq!(u32_end_dialog(hdlg, 1), 1);
         assert_eq!(u32_destroy_window(hdlg), 1);
+    }
+
+    #[test]
+    fn cursor_shape_mapping_matches_wayland_protocol_v1() {
+        assert_eq!(hcursor_to_wp_shape(0), 0); // NULL -> hide
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32512), 1); // IDC_ARROW -> default
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32513), 9); // IDC_IBEAM -> text
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32514), 6); // IDC_WAIT -> wait
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32515), 8); // IDC_CROSS -> crosshair
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32516), 19); // IDC_UPARROW -> n_resize
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32642), 29); // IDC_SIZENWSE -> nwse_resize
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32643), 28); // IDC_SIZENESW -> nesw_resize
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32644), 26); // IDC_SIZEWE -> ew_resize
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32645), 27); // IDC_SIZENS -> ns_resize
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32646), 32); // IDC_SIZEALL -> all_scroll
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32648), 15); // IDC_NO -> not_allowed
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32649), 4); // IDC_HAND -> pointer
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32650), 5); // IDC_APPSTARTING -> progress
+        assert_eq!(hcursor_to_wp_shape(HCURSOR_TAG | 32651), 3); // IDC_HELP -> help
+    }
+
+    #[test]
+    fn wheel_wparam_and_screen_lparam_packing() {
+        // Positive notch (+120) with MK_CONTROL (0x0008)
+        let wp_up = pack_wheel_wparam(120, 0x0008);
+        assert_eq!((wp_up >> 16) as u16 as i16, 120);
+        assert_eq!(wp_up & 0xFFFF, 0x0008);
+
+        // Negative notch (-120) with MK_SHIFT (0x0004)
+        let wp_dn = pack_wheel_wparam(-120, 0x0004);
+        assert_eq!((wp_dn >> 16) as u16 as i16, -120);
+        assert_eq!(wp_dn & 0xFFFF, 0x0004);
+
+        // Screen coords (320, 480)
+        let lp_pos = pack_screen_lparam(320, 480);
+        assert_eq!((lp_pos as usize & 0xFFFF) as u16 as i16, 320);
+        assert_eq!(((lp_pos as usize >> 16) & 0xFFFF) as u16 as i16, 480);
+
+        // Negative multi-monitor screen coords (-10, -20) must not sign-extend upper 32 bits
+        let lp_neg = pack_screen_lparam(-10, -20);
+        assert_eq!((lp_neg as usize) >> 32, 0);
+        assert_eq!((lp_neg as usize & 0xFFFF) as u16 as i16, -10);
+        assert_eq!(((lp_neg as usize >> 16) & 0xFFFF) as u16 as i16, -20);
+    }
+
+    #[test]
+    fn wheel_system_parameters_and_metrics() {
+        let mut lines = 0u32;
+        let ok_v =
+            unsafe { u32_sys_params_info_w(0x0068, 0, (&mut lines as *mut u32) as *mut u8, 0) };
+        assert_eq!(ok_v, 1);
+        assert_eq!(lines, 3);
+
+        let mut chars = 0u32;
+        let ok_h =
+            unsafe { u32_sys_params_info_w(0x006C, 0, (&mut chars as *mut u32) as *mut u8, 0) };
+        assert_eq!(ok_h, 1);
+        assert_eq!(chars, 3);
+
+        assert_eq!(u32_get_system_metrics(19), 1); // SM_MOUSEPRESENT
+        assert_eq!(u32_get_system_metrics(75), 1); // SM_MOUSEWHEELPRESENT
+        assert_eq!(u32_get_system_metrics(91), 1); // SM_MOUSEHORIZONTALWHEELPRESENT
+    }
+
+    #[test]
+    fn wm_setcursor_preserves_cursor_when_class_hcursor_is_null() {
+        let cls_name: Vec<u16> = "NullCursorTestClass\0".encode_utf16().collect();
+        let wc = WndClassExW {
+            cb_size: core::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: u32_def_window_proc_w as *const () as usize,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: ptr::null_mut(),
+            h_icon: ptr::null_mut(),
+            h_cursor: ptr::null_mut(), // NULL class cursor (like Chromium/SDL)
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: cls_name.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        assert_ne!(unsafe { u32_register_class_ex_w(&wc) }, 0);
+        let hwnd = unsafe {
+            u32_create_window_ex_w(
+                0,
+                cls_name.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                200,
+                200,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+
+        let hand = u32_load_cursor_w(ptr::null_mut(), 32649usize as *const u16);
+        u32_set_cursor(hand);
+        assert_eq!(u32_get_cursor(), hand);
+
+        // DefWindowProcW(WM_SETCURSOR, HTCLIENT) must NOT overwrite IDC_HAND back to IDC_ARROW
+        let r = u32_def_window_proc_w(
+            hwnd,
+            WM_SETCURSOR,
+            hwnd as usize,
+            (((WM_MOUSEMOVE as usize) << 16) | 1) as isize,
+        );
+        assert_eq!(r, 0);
+        assert_eq!(u32_get_cursor(), hand);
+
+        // DefWindowProcW(WM_SETCURSOR, HTRIGHT=11) MUST set IDC_SIZEWE
+        let r2 = u32_def_window_proc_w(
+            hwnd,
+            WM_SETCURSOR,
+            hwnd as usize,
+            (((WM_MOUSEMOVE as usize) << 16) | 11) as isize,
+        );
+        assert_eq!(r2, 1);
+        assert_eq!(u32_get_cursor(), (HCURSOR_TAG | 32644) as *mut c_void);
+
+        // ShowCursor display counter hide/show
+        assert_eq!(u32_show_cursor(0), -1);
+        assert_eq!(with_user32(|st| effective_cursor_shape(st)), 0);
+        assert_eq!(u32_show_cursor(1), 0);
+        assert_eq!(with_user32(|st| effective_cursor_shape(st)), 26); // IDC_SIZEWE -> ew_resize
+
+        assert_eq!(u32_destroy_window(hwnd), 1);
     }
 }

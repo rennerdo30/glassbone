@@ -27,6 +27,7 @@ mod sspicli;
 mod stubs;
 mod user32;
 mod vulkan;
+mod wasapi;
 mod wayland;
 mod wddm_d3d11;
 mod wddm_d3d9;
@@ -1897,6 +1898,9 @@ fn resolve_symbol(dll: &str, sym: ImportSymbol<'_>, depth: usize) -> Option<u64>
         return Some(addr);
     }
     if let Some(addr) = vulkan::resolve_vulkan_shim(eff_dll, sym_name) {
+        return Some(addr);
+    }
+    if let Some(addr) = wasapi::resolve_wasapi_shim(eff_dll, sym_name) {
         return Some(addr);
     }
     if let Some(addr) = advapi32::resolve_advapi_shell_shim(eff_dll, sym_name) {

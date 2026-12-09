@@ -1472,6 +1472,17 @@ impl NtState {
         );
         put_sz(&mut reg_values, nlm_inproc, "ThreadingModel", "Both");
 
+        // Register Glassbone's PipeWire/PulseAudio-backed Core Audio / WASAPI provider
+        // for CLSID_MMDeviceEnumerator so unmodified combase.dll activates IMMDeviceEnumerator.
+        let audio_inproc = "\\registry\\machine\\software\\classes\\clsid\\{bcde0395-e52f-467c-8e3d-c4579291692e}\\inprocserver32";
+        put_sz(
+            &mut reg_values,
+            audio_inproc,
+            "",
+            "C:\\Windows\\System32\\glassbone_audio64.dll",
+        );
+        put_sz(&mut reg_values, audio_inproc, "ThreadingModel", "Both");
+
         let profile_linux = user_reg_path()
             .parent()
             .map(|p| p.join("profile"))
@@ -1973,6 +1984,13 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
         let p = PathBuf::from("/tmp/glassbone_nlm64.dll");
         if !p.exists() {
             let _ = std::fs::write(&p, crate::ws2::build_glassbone_nlm_pe64());
+        }
+        return p;
+    }
+    if raw_lc.ends_with("glassbone_audio64.dll") {
+        let p = PathBuf::from("/tmp/glassbone_audio64.dll");
+        if !p.exists() {
+            let _ = std::fs::write(&p, crate::wasapi::build_glassbone_audio_pe64());
         }
         return p;
     }
@@ -3722,6 +3740,10 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         }
         if !view_sz_ptr.is_null() {
             unsafe { *view_sz_ptr = aligned };
+        }
+        const STATUS_IMAGE_MACHINE_TYPE_MISMATCH: i32 = 0x4000_000E;
+        if meta.is_pe32 && crate::runtime::WOW64_MODE.load(Ordering::Relaxed) == 0 {
+            return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
         }
         if (mapped as u64) != meta.preferred_base {
             return STATUS_IMAGE_NOT_AT_BASE;

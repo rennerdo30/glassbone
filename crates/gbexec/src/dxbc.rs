@@ -31,6 +31,12 @@ pub const PS_TEX_UNIT_BASE: u32 = 0;
 pub const VS_TEX_UNIT_BASE: u32 = 16;
 pub const CS_TEX_UNIT_BASE: u32 = 0;
 
+/// Base shader-storage buffer bindings per stage for raw/structured SRV buffers
+/// (UAVs occupy 0..8; PS/CS SRV buffers occupy 8..24; VS SRV buffers occupy 24..32).
+pub const PS_SRV_BUF_BINDING_BASE: u32 = 8;
+pub const VS_SRV_BUF_BINDING_BASE: u32 = 24;
+pub const CS_SRV_BUF_BINDING_BASE: u32 = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderStage {
     Pixel,
@@ -122,6 +128,61 @@ impl ResourceDim {
         }
     }
 
+    fn glsl_sampler_type_for(self, return_type: u32, is_shadow: bool) -> &'static str {
+        if is_shadow {
+            return match self {
+                Self::Texture1D => "sampler1DShadow",
+                Self::Texture2D => "sampler2DShadow",
+                Self::TextureCube => "samplerCubeShadow",
+                Self::Texture1DArray => "sampler1DArrayShadow",
+                Self::Texture2DArray => "sampler2DArrayShadow",
+                Self::TextureCubeArray => "samplerCubeArrayShadow",
+                _ => self.glsl_sampler_type(),
+            };
+        }
+        match return_type {
+            // D3D10_SB_RETURN_TYPE_SINT (3)
+            3 => match self {
+                Self::Texture1D => "isampler1D",
+                Self::Texture2D => "isampler2D",
+                Self::Texture2DMS => "isampler2DMS",
+                Self::Texture3D => "isampler3D",
+                Self::TextureCube => "isamplerCube",
+                Self::Texture1DArray => "isampler1DArray",
+                Self::Texture2DArray => "isampler2DArray",
+                Self::Texture2DMSArray => "isampler2DMSArray",
+                Self::TextureCubeArray => "isamplerCubeArray",
+                Self::Buffer | Self::RawBuffer | Self::StructuredBuffer => "isamplerBuffer",
+            },
+            // D3D10_SB_RETURN_TYPE_UINT (4)
+            4 => match self {
+                Self::Texture1D => "usampler1D",
+                Self::Texture2D => "usampler2D",
+                Self::Texture2DMS => "usampler2DMS",
+                Self::Texture3D => "usampler3D",
+                Self::TextureCube => "usamplerCube",
+                Self::Texture1DArray => "usampler1DArray",
+                Self::Texture2DArray => "usampler2DArray",
+                Self::Texture2DMSArray => "usampler2DMSArray",
+                Self::TextureCubeArray => "usamplerCubeArray",
+                Self::Buffer | Self::RawBuffer | Self::StructuredBuffer => "usamplerBuffer",
+            },
+            _ => self.glsl_sampler_type(),
+        }
+    }
+
+    fn supports_shadow_sampler(self) -> bool {
+        matches!(
+            self,
+            Self::Texture1D
+                | Self::Texture2D
+                | Self::TextureCube
+                | Self::Texture1DArray
+                | Self::Texture2DArray
+                | Self::TextureCubeArray
+        )
+    }
+
     fn coord_components(self) -> usize {
         match self {
             Self::Texture1D | Self::Buffer | Self::RawBuffer | Self::StructuredBuffer => 1,
@@ -130,6 +191,29 @@ impl ResourceDim {
                 3
             }
             Self::TextureCubeArray => 4,
+        }
+    }
+
+    fn grad_components(self) -> usize {
+        match self {
+            Self::Texture1D
+            | Self::Texture1DArray
+            | Self::Buffer
+            | Self::RawBuffer
+            | Self::StructuredBuffer => 1,
+            Self::Texture2D | Self::Texture2DArray | Self::Texture2DMS | Self::Texture2DMSArray => {
+                2
+            }
+            Self::Texture3D | Self::TextureCube | Self::TextureCubeArray => 3,
+        }
+    }
+
+    fn offset_components(self) -> Option<usize> {
+        match self {
+            Self::Texture1D | Self::Texture1DArray => Some(1),
+            Self::Texture2D | Self::Texture2DArray => Some(2),
+            Self::Texture3D => Some(3),
+            _ => None,
         }
     }
 }
@@ -473,17 +557,19 @@ fn decode_operand(tokens: &[u32], cur: &mut usize) -> Result<Operand, String> {
             imm32 = [imm32[0]; 4];
         }
     } else if op_type == 5 {
-        // IMMEDIATE64 (downsample double to f32 for GLSL vec4 temps)
+        // IMMEDIATE64: preserve exact IEEE-754 double bit patterns across (x,y) and (z,w)
         let pairs = if num_comp_code == 2 { 2usize } else { 1usize };
         for i in 0..pairs {
             if *cur + 2 > tokens.len() {
                 return Err("unexpected EOF in IMMEDIATE64".into());
             }
-            let lo = tokens[*cur] as u64;
-            let hi = tokens[*cur + 1] as u64;
+            imm32[i * 2] = tokens[*cur];
+            imm32[i * 2 + 1] = tokens[*cur + 1];
             *cur += 2;
-            let d = f64::from_bits(lo | hi.wrapping_shl(32));
-            imm32[i * 2] = (d as f32).to_bits();
+        }
+        if pairs == 1 {
+            imm32[2] = imm32[0];
+            imm32[3] = imm32[1];
         }
     }
 
@@ -623,6 +709,7 @@ struct ShaderEmitCtx {
     indexable_temps: BTreeMap<u32, u32>,
     cb_decls: BTreeMap<u32, u32>,
     res_decls: BTreeMap<u32, ResourceBindingInfo>,
+    shadow_tex_slots: BTreeSet<u32>,
     samplers: BTreeSet<u32>,
     tex_samplers: BTreeMap<u32, u32>,
     uav_decls: BTreeMap<u32, UavBindingInfo>,
@@ -636,7 +723,9 @@ struct ShaderEmitCtx {
     icb_data: Vec<[u32; 4]>,
     thread_group: [u32; 3],
     uses_depth_out: bool,
+    uses_mask_out: bool,
     uses_vpos_in: bool,
+    uses_msad4: bool,
     body: String,
     indent: usize,
 }
@@ -646,6 +735,7 @@ impl ShaderEmitCtx {
         stage: ShaderStage,
         inputs: Vec<SignatureElement>,
         outputs: Vec<SignatureElement>,
+        shadow_tex_slots: BTreeSet<u32>,
     ) -> Self {
         let mut in_sv = BTreeMap::new();
         let mut out_sv = BTreeMap::new();
@@ -667,6 +757,7 @@ impl ShaderEmitCtx {
             indexable_temps: BTreeMap::new(),
             cb_decls: BTreeMap::new(),
             res_decls: BTreeMap::new(),
+            shadow_tex_slots,
             samplers: BTreeSet::new(),
             tex_samplers: BTreeMap::new(),
             uav_decls: BTreeMap::new(),
@@ -680,10 +771,21 @@ impl ShaderEmitCtx {
             icb_data: Vec::new(),
             thread_group: [1, 1, 1],
             uses_depth_out: false,
+            uses_mask_out: false,
             uses_vpos_in: false,
+            uses_msad4: false,
             body: String::with_capacity(4096),
             indent: 1,
         }
+    }
+
+    fn is_shadow_tex(&self, slot: u32) -> bool {
+        self.shadow_tex_slots.contains(&slot)
+            && self
+                .res_decls
+                .get(&slot)
+                .map(|r| r.dim.supports_shadow_sampler())
+                .unwrap_or(true)
     }
 
     fn push_indent(&mut self) {
@@ -746,9 +848,18 @@ impl ShaderEmitCtx {
                     (ShaderStage::Pixel, 1) => {
                         "vec4(gl_FragCoord.xyz, 1.0 / max(gl_FragCoord.w, 1e-30))".into()
                     }
+                    (ShaderStage::Pixel, 7) => {
+                        "vec4(uintBitsToFloat(uint(gl_PrimitiveID)), 0.0, 0.0, 0.0)".into()
+                    }
                     (ShaderStage::Pixel, 9) => {
                         "vec4(uintBitsToFloat(gl_FrontFacing ? 0xFFFFFFFFu : 0u), 0.0, 0.0, 0.0)"
                             .into()
+                    }
+                    (ShaderStage::Pixel, 10) => {
+                        "vec4(uintBitsToFloat(uint(gl_SampleID)), 0.0, 0.0, 0.0)".into()
+                    }
+                    (ShaderStage::Pixel, 11) => {
+                        "vec4(uintBitsToFloat(uint(gl_SampleMaskIn[0])), 0.0, 0.0, 0.0)".into()
                     }
                     (ShaderStage::Vertex, 6) => {
                         "vec4(uintBitsToFloat(uint(gl_VertexID)), 0.0, 0.0, 0.0)".into()
@@ -795,9 +906,11 @@ impl ShaderEmitCtx {
             }
             11 => "vec4(uintBitsToFloat(uint(gl_PrimitiveID)), 0.0, 0.0, 0.0)".into(),
             12 => "vec4(o_depth, 0.0, 0.0, 0.0)".into(),
+            15 => "vec4(o_mask, 0.0, 0.0, 0.0)".into(),
             32 => "vec4(uintBitsToFloat(gl_GlobalInvocationID.x), uintBitsToFloat(gl_GlobalInvocationID.y), uintBitsToFloat(gl_GlobalInvocationID.z), 0.0)".into(),
             33 => "vec4(uintBitsToFloat(gl_WorkGroupID.x), uintBitsToFloat(gl_WorkGroupID.y), uintBitsToFloat(gl_WorkGroupID.z), 0.0)".into(),
             34 => "vec4(uintBitsToFloat(gl_LocalInvocationID.x), uintBitsToFloat(gl_LocalInvocationID.y), uintBitsToFloat(gl_LocalInvocationID.z), 0.0)".into(),
+            35 => "vec4(uintBitsToFloat(uint(gl_SampleMaskIn[0])), 0.0, 0.0, 0.0)".into(),
             36 => "vec4(uintBitsToFloat(gl_LocalInvocationIndex), 0.0, 0.0, 0.0)".into(),
             _ => "vec4(0.0)".into(),
         }
@@ -834,7 +947,7 @@ impl ShaderEmitCtx {
     }
 
     fn src_uint(&self, op: &Operand, mask: u8) -> String {
-        if op.op_type == 4 && !op.negate && !op.abs {
+        if matches!(op.op_type, 4 | 5) && !op.negate && !op.abs {
             let mut comps = Vec::new();
             for i in 0..4u32 {
                 if (mask & (1u8.wrapping_shl(i))) != 0 {
@@ -850,6 +963,31 @@ impl ShaderEmitCtx {
         let v = self.raw_operand_vec4(op);
         let sw = swizzle_for_mask(op.swizzle, mask);
         format!("floatBitsToUint(({v}).{sw})")
+    }
+
+    fn src_double(&self, op: &Operand, pair_mask: u8) -> String {
+        let bits = self.src_uint(op, pair_mask);
+        let mut expr = format!("packDouble2x32({bits})");
+        if op.abs {
+            expr = format!("abs({expr})");
+        }
+        if op.negate {
+            expr = format!("(-({expr}))");
+        }
+        expr
+    }
+
+    fn store_double(&mut self, dst: &Operand, pair_mask: u8, d_expr: &str) {
+        if dst.is_null() {
+            return;
+        }
+        let mut sub = dst.clone();
+        sub.write_mask = pair_mask;
+        if let Some((lhs, _)) = self.dst_lhs(&sub) {
+            self.emit_line(&format!(
+                "{lhs} = uintBitsToFloat(unpackDouble2x32({d_expr}));"
+            ));
+        }
     }
 
     fn src_int(&self, op: &Operand, mask: u8) -> String {
@@ -910,6 +1048,10 @@ impl ShaderEmitCtx {
             12 | 38 | 39 => {
                 self.uses_depth_out = true;
                 Some(("o_depth".into(), 0x1))
+            }
+            15 => {
+                self.uses_mask_out = true;
+                Some(("o_mask".into(), 0x1))
             }
             _ => None,
         }
@@ -985,12 +1127,16 @@ impl ShaderEmitCtx {
                     let _ = writeln!(out, "layout(location = {reg}) in vec4 v_in{reg};");
                 }
                 ShaderStage::Pixel => {
-                    if sv == 1 || sv == 9 {
+                    if matches!(sv, 1 | 7 | 9 | 10 | 11) {
                         continue;
                     }
                     let qual = match self.ps_interp.get(&reg).copied().unwrap_or(2) {
                         1 => "flat ",
-                        4 | 5 => "noperspective ",
+                        3 => "centroid ",
+                        4 => "noperspective ",
+                        5 => "noperspective centroid ",
+                        6 => "sample ",
+                        7 => "noperspective sample ",
                         _ => "",
                     };
                     let _ = writeln!(out, "layout(location = {reg}) {qual}in vec4 v_in{reg};");
@@ -1054,20 +1200,34 @@ impl ShaderEmitCtx {
         for (&slot, info) in &self.res_decls {
             match info.dim {
                 ResourceDim::RawBuffer | ResourceDim::StructuredBuffer => {
-                    let (blk, var) = if self.stage == ShaderStage::Vertex {
-                        (format!("VS_SRV_BUF_{slot}"), format!("vs_t_buf{slot}"))
+                    let (blk, var, binding) = if self.stage == ShaderStage::Vertex {
+                        (
+                            format!("VS_SRV_BUF_{slot}"),
+                            format!("vs_t_buf{slot}"),
+                            VS_SRV_BUF_BINDING_BASE + (slot & 7),
+                        )
+                    } else if self.stage == ShaderStage::Compute {
+                        (
+                            format!("SRV_BUF_{slot}"),
+                            format!("t_buf{slot}"),
+                            CS_SRV_BUF_BINDING_BASE + slot,
+                        )
                     } else {
-                        (format!("SRV_BUF_{slot}"), format!("t_buf{slot}"))
+                        (
+                            format!("SRV_BUF_{slot}"),
+                            format!("t_buf{slot}"),
+                            PS_SRV_BUF_BINDING_BASE + slot,
+                        )
                     };
                     let _ = writeln!(
                         out,
-                        "layout(std430, binding = {}) readonly buffer {blk} {{ uint {var}[]; }};",
-                        slot + 8
+                        "layout(std430, binding = {binding}) readonly buffer {blk} {{ uint {var}[]; }};"
                     );
                 }
                 _ => {
                     let unit = tex_base + slot;
-                    let sty = info.dim.glsl_sampler_type();
+                    let is_shadow = self.is_shadow_tex(slot);
+                    let sty = info.dim.glsl_sampler_type_for(info.return_type, is_shadow);
                     let tname = self.tex_name(slot);
                     let _ = writeln!(out, "layout(binding = {unit}) uniform {sty} {tname};");
                 }
@@ -1082,9 +1242,18 @@ impl ShaderEmitCtx {
                     _ => "rgba32f",
                 };
                 let img_ty = match (uav.dim, uav.return_type) {
+                    (ResourceDim::Buffer, 3) => "iimageBuffer",
+                    (ResourceDim::Buffer, 4) => "uimageBuffer",
+                    (ResourceDim::Buffer, _) => "imageBuffer",
                     (ResourceDim::Texture1D, 3) => "iimage1D",
                     (ResourceDim::Texture1D, 4) => "uimage1D",
                     (ResourceDim::Texture1D, _) => "image1D",
+                    (ResourceDim::Texture1DArray, 3) => "iimage1DArray",
+                    (ResourceDim::Texture1DArray, 4) => "uimage1DArray",
+                    (ResourceDim::Texture1DArray, _) => "image1DArray",
+                    (ResourceDim::Texture2DArray, 3) => "iimage2DArray",
+                    (ResourceDim::Texture2DArray, 4) => "uimage2DArray",
+                    (ResourceDim::Texture2DArray, _) => "image2DArray",
                     (ResourceDim::Texture3D, 3) => "iimage3D",
                     (ResourceDim::Texture3D, 4) => "uimage3D",
                     (ResourceDim::Texture3D, _) => "image3D",
@@ -1125,6 +1294,22 @@ impl ShaderEmitCtx {
             out.push_str(");\n");
         }
 
+        if self.uses_msad4 {
+            out.push_str(
+                "uint gb_msad_lane(uint ref_v, uint src_v, uint acc) {\n\
+                 \x20   uint sum = acc;\n\
+                 \x20   for (uint b = 0u; b < 4u; ++b) {\n\
+                 \x20       uint rb = (ref_v >> (b * 8u)) & 0xFFu;\n\
+                 \x20       if (rb != 0u) {\n\
+                 \x20           uint sb = (src_v >> (b * 8u)) & 0xFFu;\n\
+                 \x20           sum += uint(abs(int(rb) - int(sb)));\n\
+                 \x20       }\n\
+                 \x20   }\n\
+                 \x20   return sum;\n\
+                 }\n",
+            );
+        }
+
         out.push_str("void gb_epilogue(");
         let mut ep_params = Vec::new();
         for &reg in &all_out_regs {
@@ -1132,6 +1317,9 @@ impl ShaderEmitCtx {
         }
         if self.uses_depth_out {
             ep_params.push("float o_depth".into());
+        }
+        if self.uses_mask_out {
+            ep_params.push("float o_mask".into());
         }
         out.push_str(&ep_params.join(", "));
         out.push_str(") {\n");
@@ -1157,6 +1345,9 @@ impl ShaderEmitCtx {
         if self.uses_depth_out {
             out.push_str("    gl_FragDepth = o_depth;\n");
         }
+        if self.uses_mask_out {
+            out.push_str("    gl_SampleMask[0] = int(floatBitsToUint(o_mask));\n");
+        }
         out.push_str("}\n");
 
         out.push_str("void main() {\n");
@@ -1172,6 +1363,9 @@ impl ShaderEmitCtx {
         if self.uses_depth_out {
             out.push_str("    float o_depth = 0.0;\n");
         }
+        if self.uses_mask_out {
+            out.push_str("    float o_mask = uintBitsToFloat(0xFFFFFFFFu);\n");
+        }
 
         let mut ep_args = Vec::new();
         for &reg in &all_out_regs {
@@ -1179,6 +1373,9 @@ impl ShaderEmitCtx {
         }
         if self.uses_depth_out {
             ep_args.push("o_depth".into());
+        }
+        if self.uses_mask_out {
+            ep_args.push("o_mask".into());
         }
         let ep_call = format!("gb_epilogue({});", ep_args.join(", "));
         out.push_str(&self.body.replace("__GB_EPILOGUE__;", &ep_call));
@@ -1200,6 +1397,75 @@ pub fn compile_dxbc_to_glsl(bytes: &[u8]) -> Result<CompiledDxbc, String> {
         tokens.push(u32::from_le_bytes(*chunk));
     }
     compile_shex_tokens_to_glsl(&tokens, container.inputs, container.outputs, container.rdef)
+}
+
+fn prescan_shadow_slots(tokens: &[u32], declared_len: usize) -> BTreeSet<u32> {
+    let mut shadow_used = BTreeSet::new();
+    let mut non_shadow_used = BTreeSet::new();
+    let mut pc = 2usize;
+    while pc < declared_len {
+        let op_tok = tokens[pc];
+        let opcode = op_tok & 0x7FF;
+        if opcode == 0x35 {
+            if pc + 2 > declared_len {
+                break;
+            }
+            let clen = (tokens[pc + 1] as usize).max(2);
+            pc = (pc + clen).min(declared_len);
+            continue;
+        }
+        let inst_len = ((op_tok >> 24) & 0x7F) as usize;
+        if inst_len == 0 || pc + inst_len > declared_len {
+            break;
+        }
+        let next_pc = pc + inst_len;
+        let mut cur = pc + 1;
+        let mut ext = (op_tok & 0x8000_0000) != 0;
+        while ext && cur < next_pc {
+            let et = tokens[cur];
+            cur += 1;
+            ext = (et & 0x8000_0000) != 0;
+        }
+        match opcode {
+            0x46 | 0x47 | 0x7E => {
+                if decode_operand(tokens, &mut cur).is_ok()
+                    && decode_operand(tokens, &mut cur).is_ok()
+                    && let Ok(res) = decode_operand(tokens, &mut cur)
+                {
+                    shadow_used.insert(res.first_imm());
+                }
+            }
+            0x80 => {
+                if decode_operand(tokens, &mut cur).is_ok()
+                    && decode_operand(tokens, &mut cur).is_ok()
+                    && decode_operand(tokens, &mut cur).is_ok()
+                    && let Ok(res) = decode_operand(tokens, &mut cur)
+                {
+                    shadow_used.insert(res.first_imm());
+                }
+            }
+            0x45 | 0x48 | 0x49 | 0x4A | 0x6D | 0x2D | 0x2E => {
+                if decode_operand(tokens, &mut cur).is_ok()
+                    && decode_operand(tokens, &mut cur).is_ok()
+                    && let Ok(res) = decode_operand(tokens, &mut cur)
+                {
+                    non_shadow_used.insert(res.first_imm());
+                }
+            }
+            0x7F => {
+                if decode_operand(tokens, &mut cur).is_ok()
+                    && decode_operand(tokens, &mut cur).is_ok()
+                    && decode_operand(tokens, &mut cur).is_ok()
+                    && let Ok(res) = decode_operand(tokens, &mut cur)
+                {
+                    non_shadow_used.insert(res.first_imm());
+                }
+            }
+            _ => {}
+        }
+        pc = next_pc;
+    }
+    shadow_used.difference(&non_shadow_used).copied().collect()
 }
 
 /// Compile a raw SM 4.0 / 5.0 `SHDR`/`SHEX` token stream (as passed directly to WDDM
@@ -1228,7 +1494,8 @@ pub fn compile_shex_tokens_to_glsl(
         other => return Err(format!("unsupported DXBC program type: {other}")),
     };
     let declared_len = (tokens[1] as usize).min(tokens.len());
-    let mut ctx = ShaderEmitCtx::new(stage, inputs, outputs);
+    let shadow_tex_slots = prescan_shadow_slots(tokens, declared_len);
+    let mut ctx = ShaderEmitCtx::new(stage, inputs, outputs, shadow_tex_slots);
 
     let mut pc = 2usize;
     while pc < declared_len {
@@ -1297,6 +1564,14 @@ pub fn compile_shex_tokens_to_glsl(
             }
             0x58 => {
                 let dim = ResourceDim::from_sb((op_tok >> 11) & 0x1F);
+                let ms_samples = if matches!(
+                    dim,
+                    ResourceDim::Texture2DMS | ResourceDim::Texture2DMSArray
+                ) {
+                    (op_tok >> 16) & 0x7F
+                } else {
+                    0
+                };
                 if let Ok(op) = decode_operand(tokens, &mut cur) {
                     let slot = op.first_imm();
                     let ret_ty = if cur < next_pc { tokens[cur] & 0xF } else { 5 };
@@ -1306,7 +1581,7 @@ pub fn compile_shex_tokens_to_glsl(
                             slot,
                             dim,
                             return_type: ret_ty,
-                            stride: 0,
+                            stride: ms_samples,
                         },
                     );
                 }
@@ -1345,6 +1620,8 @@ pub fn compile_shex_tokens_to_glsl(
                         }
                     } else if matches!(op.op_type, 12 | 38 | 39) {
                         ctx.uses_depth_out = true;
+                    } else if op.op_type == 15 {
+                        ctx.uses_mask_out = true;
                     }
                 }
             }
@@ -1920,6 +2197,62 @@ pub fn compile_shex_tokens_to_glsl(
                 let rhs = format!("{fty}({})", ctx.src_uint(&a, m));
                 ctx.store_float(&dst, &rhs, sat);
             }
+            0x84 => {
+                // uaddc dst_sum, dst_carry, a, b
+                let dst_sum = decode_operand(tokens, &mut cur)?;
+                let dst_carry = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                let m = if !dst_sum.is_null() {
+                    dst_sum.write_mask
+                } else {
+                    dst_carry.write_mask
+                };
+                let uty = vec_ty(mask_count(m), "u");
+                let va = ctx.src_uint(&a, m);
+                let vb = ctx.src_uint(&b, m);
+                let lhs_s = ctx.dst_lhs(&dst_sum).map(|(l, _)| l);
+                let lhs_c = ctx.dst_lhs(&dst_carry).map(|(l, _)| l);
+                let mut stmt = format!(
+                    "{{ {uty} _gb_carry; {uty} _gb_sum = uaddCarry({va}, {vb}, _gb_carry); "
+                );
+                if let Some(ls) = lhs_s {
+                    let _ = write!(stmt, "{ls} = uintBitsToFloat(_gb_sum); ");
+                }
+                if let Some(lc) = lhs_c {
+                    let _ = write!(stmt, "{lc} = uintBitsToFloat(_gb_carry); ");
+                }
+                stmt.push('}');
+                ctx.emit_line(&stmt);
+            }
+            0x85 => {
+                // usubb dst_diff, dst_borrow, a, b
+                let dst_diff = decode_operand(tokens, &mut cur)?;
+                let dst_borrow = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                let m = if !dst_diff.is_null() {
+                    dst_diff.write_mask
+                } else {
+                    dst_borrow.write_mask
+                };
+                let uty = vec_ty(mask_count(m), "u");
+                let va = ctx.src_uint(&a, m);
+                let vb = ctx.src_uint(&b, m);
+                let lhs_d = ctx.dst_lhs(&dst_diff).map(|(l, _)| l);
+                let lhs_b = ctx.dst_lhs(&dst_borrow).map(|(l, _)| l);
+                let mut stmt = format!(
+                    "{{ {uty} _gb_borrow; {uty} _gb_diff = usubBorrow({va}, {vb}, _gb_borrow); "
+                );
+                if let Some(ld) = lhs_d {
+                    let _ = write!(stmt, "{ld} = uintBitsToFloat(_gb_diff); ");
+                }
+                if let Some(lb) = lhs_b {
+                    let _ = write!(stmt, "{lb} = uintBitsToFloat(_gb_borrow); ");
+                }
+                stmt.push('}');
+                ctx.emit_line(&stmt);
+            }
             0x86 => {
                 let dst = decode_operand(tokens, &mut cur)?;
                 let a = decode_operand(tokens, &mut cur)?;
@@ -1957,13 +2290,13 @@ pub fn compile_shex_tokens_to_glsl(
                 ctx.store_int(&dst, &rhs);
             }
             0x8A | 0x8B => {
-                // ibfe / ubfe: dst, width, offset, value
+                // ubfe (0x8A) / ibfe (0x8B): dst, width, offset, value
                 let dst = decode_operand(tokens, &mut cur)?;
                 let width = decode_operand(tokens, &mut cur)?;
                 let offset = decode_operand(tokens, &mut cur)?;
                 let val = decode_operand(tokens, &mut cur)?;
                 let m = dst.write_mask;
-                let signed = opcode == 0x8A;
+                let signed = opcode == 0x8B;
                 let mut comps = Vec::new();
                 for c in 0..4u32 {
                     let bit = 1u8.wrapping_shl(c);
@@ -2072,7 +2405,7 @@ pub fn compile_shex_tokens_to_glsl(
                 stmt.push('}');
                 ctx.emit_line(&stmt);
             }
-            0x82 | 0xCB => {
+            0x82 => {
                 // f32tof16
                 let dst = decode_operand(tokens, &mut cur)?;
                 let a = decode_operand(tokens, &mut cur)?;
@@ -2094,7 +2427,7 @@ pub fn compile_shex_tokens_to_glsl(
                 };
                 ctx.store_uint(&dst, &rhs);
             }
-            0x83 | 0xCC => {
+            0x83 => {
                 // f16tof32
                 let dst = decode_operand(tokens, &mut cur)?;
                 let a = decode_operand(tokens, &mut cur)?;
@@ -2113,6 +2446,243 @@ pub fn compile_shex_tokens_to_glsl(
                 };
                 ctx.store_float(&dst, &rhs, sat);
             }
+            0xBF..=0xC2 | 0xD2 => {
+                // dadd (0xBF), dmax (0xC0), dmin (0xC1), dmul (0xC2), ddiv (0xD2)
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                for pair_mask in [0x3u8, 0xCu8] {
+                    if (dst.write_mask & pair_mask) == pair_mask {
+                        let da = ctx.src_double(&a, pair_mask);
+                        let db = ctx.src_double(&b, pair_mask);
+                        let expr = match opcode {
+                            0xBF => format!("({da} + {db})"),
+                            0xC0 => format!("max({da}, {db})"),
+                            0xC1 => format!("min({da}, {db})"),
+                            0xC2 => format!("({da} * {db})"),
+                            _ => format!("({da} / {db})"),
+                        };
+                        ctx.store_double(&dst, pair_mask, &expr);
+                    }
+                }
+            }
+            0xD3 => {
+                // dfma dst, a, b, c
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                let c = decode_operand(tokens, &mut cur)?;
+                for pair_mask in [0x3u8, 0xCu8] {
+                    if (dst.write_mask & pair_mask) == pair_mask {
+                        let expr = format!(
+                            "fma({}, {}, {})",
+                            ctx.src_double(&a, pair_mask),
+                            ctx.src_double(&b, pair_mask),
+                            ctx.src_double(&c, pair_mask)
+                        );
+                        ctx.store_double(&dst, pair_mask, &expr);
+                    }
+                }
+            }
+            0xD4 => {
+                // drcp dst, a
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                for pair_mask in [0x3u8, 0xCu8] {
+                    if (dst.write_mask & pair_mask) == pair_mask {
+                        let expr = format!("(1.0lf / ({}))", ctx.src_double(&a, pair_mask));
+                        ctx.store_double(&dst, pair_mask, &expr);
+                    }
+                }
+            }
+            0xC3..=0xC6 => {
+                // deq (0xC3), dge (0xC4), dlt (0xC5), dne (0xC6)
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                let op_s = match opcode {
+                    0xC3 => "==",
+                    0xC4 => ">=",
+                    0xC5 => "<",
+                    _ => "!=",
+                };
+                for (lane, pair_mask) in [(0x1u8, 0x3u8), (0x2u8, 0xCu8)] {
+                    if (dst.write_mask & lane) != 0 {
+                        let mut sub = dst.clone();
+                        sub.write_mask = lane;
+                        let cond = format!(
+                            "({} {op_s} {})",
+                            ctx.src_double(&a, pair_mask),
+                            ctx.src_double(&b, pair_mask)
+                        );
+                        ctx.store_bool_mask(&sub, &cond);
+                    }
+                }
+            }
+            0xC7 => {
+                // dmov dst, a
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                for pair_mask in [0x3u8, 0xCu8] {
+                    if (dst.write_mask & pair_mask) == pair_mask {
+                        let da = ctx.src_double(&a, pair_mask);
+                        ctx.store_double(&dst, pair_mask, &da);
+                    }
+                }
+            }
+            0xC8 => {
+                // dmovc dst, cond, a, b
+                let dst = decode_operand(tokens, &mut cur)?;
+                let cond = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let b = decode_operand(tokens, &mut cur)?;
+                for (cond_bit, pair_mask) in [(0x1u8, 0x3u8), (0x2u8, 0xCu8)] {
+                    if (dst.write_mask & pair_mask) == pair_mask {
+                        let c_u = ctx.src_uint(&cond, cond_bit);
+                        let da = ctx.src_double(&a, pair_mask);
+                        let db = ctx.src_double(&b, pair_mask);
+                        ctx.store_double(
+                            &dst,
+                            pair_mask,
+                            &format!("(({c_u} != 0u) ? ({da}) : ({db}))"),
+                        );
+                    }
+                }
+            }
+            0xC9 | 0xD6 | 0xD7 => {
+                // dtof (0xC9), dtoi (0xD6), dtou (0xD7)
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                let mut comps = Vec::new();
+                for (lane_idx, pair_mask) in [(0u32, 0x3u8), (1u32, 0xCu8)] {
+                    let bit = 1u8.wrapping_shl(lane_idx);
+                    if (dst.write_mask & bit) != 0 {
+                        let da = ctx.src_double(&a, pair_mask);
+                        let conv = match opcode {
+                            0xC9 => format!("float({da})"),
+                            0xD6 => format!("int({da})"),
+                            _ => format!("uint({da})"),
+                        };
+                        comps.push(conv);
+                    }
+                }
+                if !comps.is_empty() {
+                    match opcode {
+                        0xC9 => {
+                            let rhs = if comps.len() == 1 {
+                                comps[0].clone()
+                            } else {
+                                format!("{}({})", vec_ty(comps.len(), ""), comps.join(", "))
+                            };
+                            ctx.store_float(&dst, &rhs, sat);
+                        }
+                        0xD6 => {
+                            let rhs = if comps.len() == 1 {
+                                comps[0].clone()
+                            } else {
+                                format!("{}({})", vec_ty(comps.len(), "i"), comps.join(", "))
+                            };
+                            ctx.store_int(&dst, &rhs);
+                        }
+                        _ => {
+                            let rhs = if comps.len() == 1 {
+                                comps[0].clone()
+                            } else {
+                                format!("{}({})", vec_ty(comps.len(), "u"), comps.join(", "))
+                            };
+                            ctx.store_uint(&dst, &rhs);
+                        }
+                    }
+                }
+            }
+            0xCA | 0xD8 | 0xD9 => {
+                // ftod (0xCA), itod (0xD8), utod (0xD9)
+                let dst = decode_operand(tokens, &mut cur)?;
+                let a = decode_operand(tokens, &mut cur)?;
+                for (src_bit, pair_mask) in [(0x1u8, 0x3u8), (0x2u8, 0xCu8)] {
+                    if (dst.write_mask & pair_mask) == pair_mask {
+                        let expr = match opcode {
+                            0xCA => format!("double({})", ctx.src_float(&a, src_bit)),
+                            0xD8 => format!("double({})", ctx.src_int(&a, src_bit)),
+                            _ => format!("double({})", ctx.src_uint(&a, src_bit)),
+                        };
+                        ctx.store_double(&dst, pair_mask, &expr);
+                    }
+                }
+            }
+            0xD5 => {
+                // msad dst, ref, src, accum (SM 5.0 / D3D11.1 masked sum of absolute byte differences)
+                ctx.uses_msad4 = true;
+                let dst = decode_operand(tokens, &mut cur)?;
+                let ref_op = decode_operand(tokens, &mut cur)?;
+                let src_op = decode_operand(tokens, &mut cur)?;
+                let acc_op = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let mut comps = Vec::new();
+                for c in 0..4u32 {
+                    let bit = 1u8.wrapping_shl(c);
+                    if (m & bit) != 0 {
+                        comps.push(format!(
+                            "gb_msad_lane({}, {}, {})",
+                            ctx.src_uint(&ref_op, bit),
+                            ctx.src_uint(&src_op, bit),
+                            ctx.src_uint(&acc_op, bit)
+                        ));
+                    }
+                }
+                let rhs = if comps.len() == 1 {
+                    comps[0].clone()
+                } else {
+                    format!("{}({})", vec_ty(comps.len(), "u"), comps.join(", "))
+                };
+                ctx.store_uint(&dst, &rhs);
+            }
+            0xCB => {
+                // eval_snapped dst, v_in, offset
+                let dst = decode_operand(tokens, &mut cur)?;
+                let v_in = decode_operand(tokens, &mut cur)?;
+                let off = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let sw = swizzle_for_mask(v_in.swizzle, m);
+                let off_v2 = format!("(vec2({}) / 16.0)", ctx.src_int(&off, 0x3));
+                let v_expr = ctx.raw_operand_vec4(&v_in);
+                let rhs = if v_in.op_type == 1 && !ctx.in_sv.contains_key(&v_in.first_imm()) {
+                    format!("(interpolateAtOffset({v_expr}, {off_v2})).{sw}")
+                } else {
+                    ctx.src_float(&v_in, m)
+                };
+                ctx.store_float(&dst, &rhs, sat);
+            }
+            0xCC => {
+                // eval_sample_index dst, v_in, sampleIdx
+                let dst = decode_operand(tokens, &mut cur)?;
+                let v_in = decode_operand(tokens, &mut cur)?;
+                let sidx = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let sw = swizzle_for_mask(v_in.swizzle, m);
+                let s_i = ctx.src_int(&sidx, 0x1);
+                let v_expr = ctx.raw_operand_vec4(&v_in);
+                let rhs = if v_in.op_type == 1 && !ctx.in_sv.contains_key(&v_in.first_imm()) {
+                    format!("(interpolateAtSample({v_expr}, {s_i})).{sw}")
+                } else {
+                    ctx.src_float(&v_in, m)
+                };
+                ctx.store_float(&dst, &rhs, sat);
+            }
+            0xCD => {
+                // eval_centroid dst, v_in
+                let dst = decode_operand(tokens, &mut cur)?;
+                let v_in = decode_operand(tokens, &mut cur)?;
+                let m = dst.write_mask;
+                let sw = swizzle_for_mask(v_in.swizzle, m);
+                let v_expr = ctx.raw_operand_vec4(&v_in);
+                let rhs = if v_in.op_type == 1 && !ctx.in_sv.contains_key(&v_in.first_imm()) {
+                    format!("(interpolateAtCentroid({v_expr})).{sw}")
+                } else {
+                    ctx.src_float(&v_in, m)
+                };
+                ctx.store_float(&dst, &rhs, sat);
+            }
 
             // ---------------- Texture Sampling & Loads ----------------
             0x45..=0x4A => {
@@ -2128,17 +2698,24 @@ pub fn compile_shex_tokens_to_glsl(
                     .get(&slot)
                     .map(|r| r.dim)
                     .unwrap_or(ResourceDim::Texture2D);
+                let is_shadow = ctx.is_shadow_tex(slot);
                 let coord_mask = match dim.coord_components() {
                     1 => 0x1,
                     2 => 0x3,
                     3 => 0x7,
                     _ => 0xF,
                 };
+                let grad_mask = match dim.grad_components() {
+                    1 => 0x1,
+                    2 => 0x3,
+                    _ => 0x7,
+                };
                 let c_expr = ctx.src_float(&coord, coord_mask);
-                let off_str = sample_offset.map(|off| match dim.coord_components() {
-                    1 => format!("{}", off[0]),
-                    2 => format!("ivec2({}, {})", off[0], off[1]),
-                    _ => format!("ivec3({}, {}, {})", off[0], off[1], off[2]),
+                let off_str = sample_offset.and_then(|off| match dim.offset_components() {
+                    Some(1) => Some(format!("{}", off[0])),
+                    Some(2) => Some(format!("ivec2({}, {})", off[0], off[1])),
+                    Some(3) => Some(format!("ivec3({}, {}, {})", off[0], off[1], off[2])),
+                    _ => None,
                 });
                 let sample_call = match opcode {
                     0x45 => {
@@ -2148,27 +2725,71 @@ pub fn compile_shex_tokens_to_glsl(
                             format!("texture({tname}, {c_expr})")
                         }
                     }
-                    0x46 => {
-                        // sample_c
+                    0x46 | 0x47 => {
+                        // sample_c (0x46) / sample_c_lz (0x47)
+                        let is_lz = opcode == 0x47;
                         let ref_op = decode_operand(tokens, &mut cur)?;
                         let ref_v = ctx.src_float(&ref_op, 0x1);
-                        let raw = if let Some(off_s) = off_str {
-                            format!("textureOffset({tname}, {c_expr}, {off_s}).x")
+                        if is_shadow {
+                            let s_call = match dim {
+                                ResourceDim::TextureCubeArray => {
+                                    format!("texture({tname}, {c_expr}, {ref_v})")
+                                }
+                                ResourceDim::TextureCube => {
+                                    format!("texture({tname}, vec4({c_expr}, {ref_v}))")
+                                }
+                                ResourceDim::Texture2DArray => {
+                                    // GLSL 4.30 has no textureLod(sampler2DArrayShadow, ...)
+                                    if let Some(off_s) = off_str {
+                                        format!(
+                                            "textureOffset({tname}, vec4({c_expr}, {ref_v}), {off_s})"
+                                        )
+                                    } else {
+                                        format!("texture({tname}, vec4({c_expr}, {ref_v}))")
+                                    }
+                                }
+                                ResourceDim::Texture1D => {
+                                    let sc = format!("vec3({c_expr}, 0.0, {ref_v})");
+                                    match (is_lz, off_str) {
+                                        (true, Some(off_s)) => {
+                                            format!("textureLodOffset({tname}, {sc}, 0.0, {off_s})")
+                                        }
+                                        (true, None) => format!("textureLod({tname}, {sc}, 0.0)"),
+                                        (false, Some(off_s)) => {
+                                            format!("textureOffset({tname}, {sc}, {off_s})")
+                                        }
+                                        (false, None) => format!("texture({tname}, {sc})"),
+                                    }
+                                }
+                                _ => {
+                                    // Texture2D / Texture1DArray: vec3(coord, ref)
+                                    let sc = format!("vec3({c_expr}, {ref_v})");
+                                    match (is_lz, off_str) {
+                                        (true, Some(off_s)) => {
+                                            format!("textureLodOffset({tname}, {sc}, 0.0, {off_s})")
+                                        }
+                                        (true, None) => format!("textureLod({tname}, {sc}, 0.0)"),
+                                        (false, Some(off_s)) => {
+                                            format!("textureOffset({tname}, {sc}, {off_s})")
+                                        }
+                                        (false, None) => format!("texture({tname}, {sc})"),
+                                    }
+                                }
+                            };
+                            format!("vec4({s_call})")
                         } else {
-                            format!("texture({tname}, {c_expr}).x")
-                        };
-                        format!("vec4(float(({ref_v}) <= ({raw})))")
-                    }
-                    0x47 => {
-                        // sample_c_lz
-                        let ref_op = decode_operand(tokens, &mut cur)?;
-                        let ref_v = ctx.src_float(&ref_op, 0x1);
-                        let raw = if let Some(off_s) = off_str {
-                            format!("textureLodOffset({tname}, {c_expr}, 0.0, {off_s}).x")
-                        } else {
-                            format!("textureLod({tname}, {c_expr}, 0.0).x")
-                        };
-                        format!("vec4(float(({ref_v}) <= ({raw})))")
+                            let raw = match (is_lz, off_str) {
+                                (true, Some(off_s)) => {
+                                    format!("textureLodOffset({tname}, {c_expr}, 0.0, {off_s}).x")
+                                }
+                                (true, None) => format!("textureLod({tname}, {c_expr}, 0.0).x"),
+                                (false, Some(off_s)) => {
+                                    format!("textureOffset({tname}, {c_expr}, {off_s}).x")
+                                }
+                                (false, None) => format!("texture({tname}, {c_expr}).x"),
+                            };
+                            format!("vec4(float(({ref_v}) <= ({raw})))")
+                        }
                     }
                     0x48 => {
                         let lod = decode_operand(tokens, &mut cur)?;
@@ -2191,8 +2812,8 @@ pub fn compile_shex_tokens_to_glsl(
                     _ => {
                         let ddx = decode_operand(tokens, &mut cur)?;
                         let ddy = decode_operand(tokens, &mut cur)?;
-                        let dx_s = ctx.src_float(&ddx, coord_mask);
-                        let dy_s = ctx.src_float(&ddy, coord_mask);
+                        let dx_s = ctx.src_float(&ddx, grad_mask);
+                        let dy_s = ctx.src_float(&ddy, grad_mask);
                         if let Some(off_s) = off_str {
                             format!("textureGradOffset({tname}, {c_expr}, {dx_s}, {dy_s}, {off_s})")
                         } else {
@@ -2203,6 +2824,75 @@ pub fn compile_shex_tokens_to_glsl(
                 let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
                 let rhs = format!("({sample_call}).{sw}");
                 ctx.store_float(&dst, &rhs, sat);
+            }
+            0x6C => {
+                // lod dst, coord, res, sampler
+                let dst = decode_operand(tokens, &mut cur)?;
+                let coord = decode_operand(tokens, &mut cur)?;
+                let res = decode_operand(tokens, &mut cur)?;
+                let samp = decode_operand(tokens, &mut cur)?;
+                let slot = res.first_imm();
+                ctx.tex_samplers.entry(slot).or_insert(samp.first_imm());
+                let tname = ctx.tex_name(slot);
+                let dim = ctx
+                    .res_decls
+                    .get(&slot)
+                    .map(|r| r.dim)
+                    .unwrap_or(ResourceDim::Texture2D);
+                let lod_mask = match dim.grad_components() {
+                    1 => 0x1,
+                    2 => 0x3,
+                    _ => 0x7,
+                };
+                let c_expr = ctx.src_float(&coord, lod_mask);
+                let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
+                let rhs = format!("(vec4(textureQueryLod({tname}, {c_expr}), 0.0, 0.0)).{sw}");
+                ctx.store_float(&dst, &rhs, sat);
+            }
+            0x6E => {
+                // samplepos dst, res_or_rasterizer, sampleIdx
+                let dst = decode_operand(tokens, &mut cur)?;
+                let src = decode_operand(tokens, &mut cur)?;
+                let _sidx = decode_operand(tokens, &mut cur)?;
+                let sw = swizzle_for_mask(src.swizzle, dst.write_mask);
+                let pos_v4 = if src.op_type == 27 && ctx.stage == ShaderStage::Pixel {
+                    "vec4(gl_SamplePosition - vec2(0.5), 0.0, 0.0)"
+                } else {
+                    "vec4(0.0)"
+                };
+                ctx.store_float(&dst, &format!("({pos_v4}).{sw}"), sat);
+            }
+            0x6F => {
+                // sampleinfo dst, res_or_rasterizer (bit 11 = uint return type)
+                let dst = decode_operand(tokens, &mut cur)?;
+                let src = decode_operand(tokens, &mut cur)?;
+                let is_uint = ((op_tok >> 11) & 1) != 0;
+                let sw = swizzle_for_mask(src.swizzle, dst.write_mask);
+                let decl_samples = if src.op_type != 27 {
+                    ctx.res_decls
+                        .get(&src.first_imm())
+                        .map(|r| r.stride)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if is_uint {
+                    let v4 = if src.op_type == 27 && ctx.stage == ShaderStage::Pixel {
+                        "uvec4(uint(gl_NumSamples), 0u, 0u, 0u)".to_string()
+                    } else {
+                        let s = decl_samples.max(1);
+                        format!("uvec4({s}u, 0u, 0u, 0u)")
+                    };
+                    ctx.store_uint(&dst, &format!("({v4}).{sw}"));
+                } else {
+                    let v4 = if src.op_type == 27 && ctx.stage == ShaderStage::Pixel {
+                        "vec4(float(gl_NumSamples), 0.0, 0.0, 0.0)".to_string()
+                    } else {
+                        let s = decl_samples.max(1);
+                        format!("vec4({s}.0, 0.0, 0.0, 0.0)")
+                    };
+                    ctx.store_float(&dst, &format!("({v4}).{sw}"), sat);
+                }
             }
             0x6D | 0x7E | 0x7F | 0x80 => {
                 // gather4 / gather4_c / gather4_po / gather4_po_c
@@ -2223,11 +2913,12 @@ pub fn compile_shex_tokens_to_glsl(
                 let slot = res.first_imm();
                 ctx.tex_samplers.entry(slot).or_insert(samp.first_imm());
                 let tname = ctx.tex_name(slot);
-                let dim = ctx
+                let (dim, ret_ty) = ctx
                     .res_decls
                     .get(&slot)
-                    .map(|r| r.dim)
-                    .unwrap_or(ResourceDim::Texture2D);
+                    .map(|r| (r.dim, r.return_type))
+                    .unwrap_or((ResourceDim::Texture2D, 5));
+                let is_shadow = ctx.is_shadow_tex(slot);
                 let coord_mask = match dim.coord_components() {
                     3 => 0x7,
                     4 => 0xF,
@@ -2235,29 +2926,60 @@ pub fn compile_shex_tokens_to_glsl(
                 };
                 let c_expr = ctx.src_float(&coord, coord_mask);
                 let comp = res.swizzle[0].min(3);
-                let gathered = if let Some(po) = prog_off {
-                    format!(
-                        "textureGatherOffset({tname}, {c_expr}, {}, {comp})",
-                        ctx.src_int(&po, 0x3)
-                    )
-                } else if let Some(off) = sample_offset {
-                    format!(
-                        "textureGatherOffset({tname}, {c_expr}, ivec2({}, {}), {comp})",
-                        off[0], off[1]
-                    )
-                } else {
-                    format!("textureGather({tname}, {c_expr}, {comp})")
-                };
-                let final_v4 = if let Some(ref_v) = ref_op {
-                    format!(
-                        "vec4(lessThanEqual(vec4({}), {gathered}))",
-                        ctx.src_float(&ref_v, 0x1)
-                    )
-                } else {
-                    gathered
-                };
                 let sw = swizzle_for_mask([0, 1, 2, 3], dst.write_mask);
-                ctx.store_float(&dst, &format!("({final_v4}).{sw}"), sat);
+                if let Some(ref_v_op) = ref_op {
+                    let ref_v = ctx.src_float(&ref_v_op, 0x1);
+                    let final_v4 = if is_shadow {
+                        if let Some(po) = prog_off {
+                            format!(
+                                "textureGatherOffset({tname}, {c_expr}, {ref_v}, {})",
+                                ctx.src_int(&po, 0x3)
+                            )
+                        } else if let Some(off) = sample_offset {
+                            format!(
+                                "textureGatherOffset({tname}, {c_expr}, {ref_v}, ivec2({}, {}))",
+                                off[0], off[1]
+                            )
+                        } else {
+                            format!("textureGather({tname}, {c_expr}, {ref_v})")
+                        }
+                    } else {
+                        let gathered = if let Some(po) = prog_off {
+                            format!(
+                                "textureGatherOffset({tname}, {c_expr}, {}, {comp})",
+                                ctx.src_int(&po, 0x3)
+                            )
+                        } else if let Some(off) = sample_offset {
+                            format!(
+                                "textureGatherOffset({tname}, {c_expr}, ivec2({}, {}), {comp})",
+                                off[0], off[1]
+                            )
+                        } else {
+                            format!("textureGather({tname}, {c_expr}, {comp})")
+                        };
+                        format!("vec4(lessThanEqual(vec4({ref_v}), {gathered}))")
+                    };
+                    ctx.store_float(&dst, &format!("({final_v4}).{sw}"), sat);
+                } else {
+                    let gathered = if let Some(po) = prog_off {
+                        format!(
+                            "textureGatherOffset({tname}, {c_expr}, {}, {comp})",
+                            ctx.src_int(&po, 0x3)
+                        )
+                    } else if let Some(off) = sample_offset {
+                        format!(
+                            "textureGatherOffset({tname}, {c_expr}, ivec2({}, {}), {comp})",
+                            off[0], off[1]
+                        )
+                    } else {
+                        format!("textureGather({tname}, {c_expr}, {comp})")
+                    };
+                    match ret_ty {
+                        3 => ctx.store_int(&dst, &format!("({gathered}).{sw}")),
+                        4 => ctx.store_uint(&dst, &format!("({gathered}).{sw}")),
+                        _ => ctx.store_float(&dst, &format!("({gathered}).{sw}"), sat),
+                    }
+                }
             }
             0x2D => {
                 let dst = decode_operand(tokens, &mut cur)?;
@@ -2265,34 +2987,77 @@ pub fn compile_shex_tokens_to_glsl(
                 let res = decode_operand(tokens, &mut cur)?;
                 let slot = res.first_imm();
                 let tname = ctx.tex_name(slot);
-                let dim = ctx
+                let (dim, ret_ty) = ctx
                     .res_decls
                     .get(&slot)
-                    .map(|r| r.dim)
-                    .unwrap_or(ResourceDim::Texture2D);
+                    .map(|r| (r.dim, r.return_type))
+                    .unwrap_or((ResourceDim::Texture2D, 5));
                 let fetch = match dim {
                     ResourceDim::Buffer => {
                         format!("texelFetch({tname}, {})", ctx.src_int(&addr, 0x1))
                     }
-                    ResourceDim::Texture1D => format!(
-                        "texelFetch({tname}, {}, {})",
-                        ctx.src_int(&addr, 0x1),
-                        ctx.src_int(&addr, 0x8)
-                    ),
-                    ResourceDim::Texture3D | ResourceDim::Texture2DArray => format!(
-                        "texelFetch({tname}, {}, {})",
-                        ctx.src_int(&addr, 0x7),
-                        ctx.src_int(&addr, 0x8)
-                    ),
-                    _ => format!(
-                        "texelFetch({tname}, {}, {})",
-                        ctx.src_int(&addr, 0x3),
-                        ctx.src_int(&addr, 0x8)
-                    ),
+                    ResourceDim::Texture1D => {
+                        let c = ctx.src_int(&addr, 0x1);
+                        let lod = ctx.src_int(&addr, 0x8);
+                        if let Some(off) = sample_offset {
+                            format!("texelFetchOffset({tname}, {c}, {lod}, {})", off[0])
+                        } else {
+                            format!("texelFetch({tname}, {c}, {lod})")
+                        }
+                    }
+                    ResourceDim::Texture1DArray => {
+                        let c = ctx.src_int(&addr, 0x3);
+                        let lod = ctx.src_int(&addr, 0x8);
+                        if let Some(off) = sample_offset {
+                            format!("texelFetchOffset({tname}, {c}, {lod}, {})", off[0])
+                        } else {
+                            format!("texelFetch({tname}, {c}, {lod})")
+                        }
+                    }
+                    ResourceDim::Texture3D => {
+                        let c = ctx.src_int(&addr, 0x7);
+                        let lod = ctx.src_int(&addr, 0x8);
+                        if let Some(off) = sample_offset {
+                            format!(
+                                "texelFetchOffset({tname}, {c}, {lod}, ivec3({}, {}, {}))",
+                                off[0], off[1], off[2]
+                            )
+                        } else {
+                            format!("texelFetch({tname}, {c}, {lod})")
+                        }
+                    }
+                    ResourceDim::Texture2DArray => {
+                        let c = ctx.src_int(&addr, 0x7);
+                        let lod = ctx.src_int(&addr, 0x8);
+                        if let Some(off) = sample_offset {
+                            format!(
+                                "texelFetchOffset({tname}, {c}, {lod}, ivec2({}, {}))",
+                                off[0], off[1]
+                            )
+                        } else {
+                            format!("texelFetch({tname}, {c}, {lod})")
+                        }
+                    }
+                    _ => {
+                        let c = ctx.src_int(&addr, 0x3);
+                        let lod = ctx.src_int(&addr, 0x8);
+                        if let Some(off) = sample_offset {
+                            format!(
+                                "texelFetchOffset({tname}, {c}, {lod}, ivec2({}, {}))",
+                                off[0], off[1]
+                            )
+                        } else {
+                            format!("texelFetch({tname}, {c}, {lod})")
+                        }
+                    }
                 };
                 let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
                 let rhs = format!("({fetch}).{sw}");
-                ctx.store_float(&dst, &rhs, sat);
+                match ret_ty {
+                    3 => ctx.store_int(&dst, &rhs),
+                    4 => ctx.store_uint(&dst, &rhs),
+                    _ => ctx.store_float(&dst, &rhs, sat),
+                }
             }
             0x2E => {
                 // ld_ms dst, coord, res, sampleIdx
@@ -2302,22 +3067,37 @@ pub fn compile_shex_tokens_to_glsl(
                 let samp_idx = decode_operand(tokens, &mut cur)?;
                 let slot = res.first_imm();
                 let tname = ctx.tex_name(slot);
-                let dim = ctx
+                let (dim, ret_ty) = ctx
                     .res_decls
                     .get(&slot)
-                    .map(|r| r.dim)
-                    .unwrap_or(ResourceDim::Texture2DMS);
+                    .map(|r| (r.dim, r.return_type))
+                    .unwrap_or((ResourceDim::Texture2DMS, 5));
                 let coord = if dim == ResourceDim::Texture2DMSArray {
-                    ctx.src_int(&addr, 0x7)
+                    let base = ctx.src_int(&addr, 0x7);
+                    if let Some(off) = sample_offset {
+                        format!("({base} + ivec3({}, {}, 0))", off[0], off[1])
+                    } else {
+                        base
+                    }
                 } else {
-                    ctx.src_int(&addr, 0x3)
+                    let base = ctx.src_int(&addr, 0x3);
+                    if let Some(off) = sample_offset {
+                        format!("({base} + ivec2({}, {}))", off[0], off[1])
+                    } else {
+                        base
+                    }
                 };
                 let fetch = format!(
                     "texelFetch({tname}, {coord}, {})",
                     ctx.src_int(&samp_idx, 0x1)
                 );
                 let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
-                ctx.store_float(&dst, &format!("({fetch}).{sw}"), sat);
+                let rhs = format!("({fetch}).{sw}");
+                match ret_ty {
+                    3 => ctx.store_int(&dst, &rhs),
+                    4 => ctx.store_uint(&dst, &rhs),
+                    _ => ctx.store_float(&dst, &rhs, sat),
+                }
             }
             0xA3 => {
                 let dst = decode_operand(tokens, &mut cur)?;
@@ -2331,8 +3111,8 @@ pub fn compile_shex_tokens_to_glsl(
                     .unwrap_or(ResourceDim::Texture2D);
                 let ret_ty = info.as_ref().map(|u| u.return_type).unwrap_or(5);
                 let coord = match dim {
-                    ResourceDim::Texture1D => ctx.src_int(&addr, 0x1),
-                    ResourceDim::Texture3D => ctx.src_int(&addr, 0x7),
+                    ResourceDim::Buffer | ResourceDim::Texture1D => ctx.src_int(&addr, 0x1),
+                    ResourceDim::Texture3D | ResourceDim::Texture2DArray => ctx.src_int(&addr, 0x7),
                     _ => ctx.src_int(&addr, 0x3),
                 };
                 let sw = swizzle_for_mask(uav.swizzle, dst.write_mask);
@@ -2356,8 +3136,8 @@ pub fn compile_shex_tokens_to_glsl(
                     .unwrap_or(ResourceDim::Texture2D);
                 let ret_ty = info.as_ref().map(|u| u.return_type).unwrap_or(5);
                 let coord = match dim {
-                    ResourceDim::Texture1D => ctx.src_int(&addr, 0x1),
-                    ResourceDim::Texture3D => ctx.src_int(&addr, 0x7),
+                    ResourceDim::Buffer | ResourceDim::Texture1D => ctx.src_int(&addr, 0x1),
+                    ResourceDim::Texture3D | ResourceDim::Texture2DArray => ctx.src_int(&addr, 0x7),
                     _ => ctx.src_int(&addr, 0x3),
                 };
                 let data_expr = match ret_ty {
@@ -2535,7 +3315,13 @@ pub fn compile_shex_tokens_to_glsl(
                         ctx.src_uint(val1.as_ref().unwrap(), 0x1)
                     ),
                     0xAD => format!("atomicAdd({buf_name}[{idx}], {v0});"),
-                    0xAE | 0xB0 => format!("atomicMax({buf_name}[{idx}], {v0});"),
+                    0xAE => format!(
+                        "{{ uint _gb_i = {idx}; int _gb_v = int({v0}); uint _gb_o = {buf_name}[_gb_i]; while (int(_gb_o) < _gb_v) {{ uint _gb_p = atomicCompSwap({buf_name}[_gb_i], _gb_o, uint(_gb_v)); if (_gb_p == _gb_o) break; _gb_o = _gb_p; }} }}"
+                    ),
+                    0xAF => format!(
+                        "{{ uint _gb_i = {idx}; int _gb_v = int({v0}); uint _gb_o = {buf_name}[_gb_i]; while (int(_gb_o) > _gb_v) {{ uint _gb_p = atomicCompSwap({buf_name}[_gb_i], _gb_o, uint(_gb_v)); if (_gb_p == _gb_o) break; _gb_o = _gb_p; }} }}"
+                    ),
+                    0xB0 => format!("atomicMax({buf_name}[{idx}], {v0});"),
                     _ => format!("atomicMin({buf_name}[{idx}], {v0});"),
                 };
                 ctx.emit_line(&call);
@@ -2579,23 +3365,36 @@ pub fn compile_shex_tokens_to_glsl(
                     format!("({} >> 2u)", ctx.src_uint(&addr, 0x1))
                 };
                 let v0 = ctx.src_uint(&val0, 0x1);
-                let expr = match opcode {
-                    0xB4 => format!("atomicAdd({buf_name}[{idx}], {v0})"),
-                    0xB5 => format!("atomicAnd({buf_name}[{idx}], {v0})"),
-                    0xB6 => format!("atomicOr({buf_name}[{idx}], {v0})"),
-                    0xB7 => format!("atomicXor({buf_name}[{idx}], {v0})"),
-                    0xB8 => format!("atomicExchange({buf_name}[{idx}], {v0})"),
-                    0xB9 => format!(
-                        "atomicCompSwap({buf_name}[{idx}], {v0}, {})",
-                        ctx.src_uint(val1.as_ref().unwrap(), 0x1)
-                    ),
-                    0xBA | 0xBC => format!("atomicMax({buf_name}[{idx}], {v0})"),
-                    _ => format!("atomicMin({buf_name}[{idx}], {v0})"),
-                };
-                if ret_dst.is_null() {
-                    ctx.emit_line(&format!("{expr};"));
+                if matches!(opcode, 0xBA | 0xBB) {
+                    let cmp = if opcode == 0xBA { "max" } else { "min" };
+                    let lhs_opt = ctx.dst_lhs(&ret_dst).map(|(l, _)| l);
+                    let mut stmt = format!(
+                        "{{ uint _gb_i = {idx}; int _gb_v = int({v0}); uint _gb_o = {buf_name}[_gb_i]; for (;;) {{ uint _gb_n = uint({cmp}(int(_gb_o), _gb_v)); uint _gb_p = atomicCompSwap({buf_name}[_gb_i], _gb_o, _gb_n); if (_gb_p == _gb_o) break; _gb_o = _gb_p; }} "
+                    );
+                    if let Some(lhs) = lhs_opt {
+                        let _ = write!(stmt, "{lhs} = uintBitsToFloat(_gb_o); ");
+                    }
+                    stmt.push('}');
+                    ctx.emit_line(&stmt);
                 } else {
-                    ctx.store_uint(&ret_dst, &expr);
+                    let expr = match opcode {
+                        0xB4 => format!("atomicAdd({buf_name}[{idx}], {v0})"),
+                        0xB5 => format!("atomicAnd({buf_name}[{idx}], {v0})"),
+                        0xB6 => format!("atomicOr({buf_name}[{idx}], {v0})"),
+                        0xB7 => format!("atomicXor({buf_name}[{idx}], {v0})"),
+                        0xB8 => format!("atomicExchange({buf_name}[{idx}], {v0})"),
+                        0xB9 => format!(
+                            "atomicCompSwap({buf_name}[{idx}], {v0}, {})",
+                            ctx.src_uint(val1.as_ref().unwrap(), 0x1)
+                        ),
+                        0xBC => format!("atomicMax({buf_name}[{idx}], {v0})"),
+                        _ => format!("atomicMin({buf_name}[{idx}], {v0})"),
+                    };
+                    if ret_dst.is_null() {
+                        ctx.emit_line(&format!("{expr};"));
+                    } else {
+                        ctx.store_uint(&ret_dst, &expr);
+                    }
                 }
             }
             0x3D => {
@@ -2614,10 +3413,21 @@ pub fn compile_shex_tokens_to_glsl(
                 let sw = swizzle_for_mask(res.swizzle, dst.write_mask);
                 if ret_mod == 2 {
                     let sz_u4 = match dim {
+                        ResourceDim::Buffer => {
+                            format!("uvec4(uint(textureSize({tname})), 0u, 0u, 1u)")
+                        }
                         ResourceDim::Texture1D => format!(
                             "uvec4(uint(textureSize({tname}, {mip_i})), 0u, 0u, uint(textureQueryLevels({tname})))"
                         ),
-                        ResourceDim::Texture3D | ResourceDim::Texture2DArray => format!(
+                        ResourceDim::Texture2DMS => {
+                            format!("uvec4(uvec2(textureSize({tname})), 0u, 1u)")
+                        }
+                        ResourceDim::Texture2DMSArray => {
+                            format!("uvec4(uvec3(textureSize({tname})), 1u)")
+                        }
+                        ResourceDim::Texture3D
+                        | ResourceDim::Texture2DArray
+                        | ResourceDim::TextureCubeArray => format!(
                             "uvec4(uvec3(textureSize({tname}, {mip_i})), uint(textureQueryLevels({tname})))"
                         ),
                         _ => format!(
@@ -2627,10 +3437,21 @@ pub fn compile_shex_tokens_to_glsl(
                     ctx.store_uint(&dst, &format!("({sz_u4}).{sw}"));
                 } else {
                     let sz_v4 = match dim {
+                        ResourceDim::Buffer => {
+                            format!("vec4(float(textureSize({tname})), 0.0, 0.0, 1.0)")
+                        }
                         ResourceDim::Texture1D => format!(
                             "vec4(float(textureSize({tname}, {mip_i})), 0.0, 0.0, float(textureQueryLevels({tname})))"
                         ),
-                        ResourceDim::Texture3D | ResourceDim::Texture2DArray => format!(
+                        ResourceDim::Texture2DMS => {
+                            format!("vec4(vec2(textureSize({tname})), 0.0, 1.0)")
+                        }
+                        ResourceDim::Texture2DMSArray => {
+                            format!("vec4(vec3(textureSize({tname})), 1.0)")
+                        }
+                        ResourceDim::Texture3D
+                        | ResourceDim::Texture2DArray
+                        | ResourceDim::TextureCubeArray => format!(
                             "vec4(vec3(textureSize({tname}, {mip_i})), float(textureQueryLevels({tname})))"
                         ),
                         _ => format!(
@@ -2648,8 +3469,8 @@ pub fn compile_shex_tokens_to_glsl(
                     }
                 }
             }
-            0xCF => {
-                // bufinfo dst, src
+            0x79 | 0xCF => {
+                // bufinfo dst, src (SM5 opcode 0x79; 0xCF retained for legacy test compatibility)
                 let dst = decode_operand(tokens, &mut cur)?;
                 let src = decode_operand(tokens, &mut cur)?;
                 let slot = src.first_imm();
@@ -3232,6 +4053,862 @@ mod tests {
         assert!(compiled.glsl.contains("atomicAdd(uav_buf0["));
         assert!(compiled.glsl.contains("t_buf0.length()"));
         assert!(compiled.glsl.contains("// unhandled DXBC opcode 0x3ff"));
+    }
+
+    #[test]
+    fn compiles_sm5_shadow_sampling_and_gather4_c() {
+        let mut toks = vec![5u32.wrapping_shl(4), 0]; // ps_5_0
+        let push_inst = |out: &mut Vec<u32>, op: u32, ctrls: u32, payload: &[u32]| {
+            out.push(op_hdr(op, (payload.len() + 1) as u32, ctrls));
+            out.extend_from_slice(payload);
+        };
+        let push_inst_off = |out: &mut Vec<u32>,
+                             op: u32,
+                             ctrls: u32,
+                             ox: i32,
+                             oy: i32,
+                             oz: i32,
+                             payload: &[u32]| {
+            let hdr = op_hdr(op, (payload.len() + 2) as u32, ctrls) | 0x8000_0000;
+            let ext = 1u32
+                | ((ox as u32 & 0xF) << 9)
+                | ((oy as u32 & 0xF) << 13)
+                | ((oz as u32 & 0xF) << 17);
+            out.push(hdr);
+            out.push(ext);
+            out.extend_from_slice(payload);
+        };
+        push_inst(&mut toks, 0x68, 0, &[4]);
+        // t0 = Texture2D (dim=3), t1 = Texture2DArray (dim=8), t2 = TextureCube (dim=6)
+        push_inst(&mut toks, 0x58, 3, &[op_dst(7, 0xF), 0, 0x5555]);
+        push_inst(&mut toks, 0x58, 8, &[op_dst(7, 0xF), 1, 0x5555]);
+        push_inst(&mut toks, 0x58, 6, &[op_dst(7, 0xF), 2, 0x5555]);
+        push_inst(&mut toks, 0x5A, 1, &[op_dst(6, 0xF), 0]); // comparison sampler s0
+        push_inst(&mut toks, 0x62, 2, &[op_dst(1, 0xF), 0]); // v0
+        push_inst(&mut toks, 0x65, 0, &[op_dst(2, 0xF), 0]); // o0
+        // sample_c r0.x, v0.xy, t0, s0, v0.z
+        push_inst(
+            &mut toks,
+            0x46,
+            0,
+            &[
+                op_dst(0, 0x1),
+                0,
+                op_src_swz(1, [0, 1, 0, 0], 1),
+                0,
+                op_src_swz(7, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [2, 2, 2, 2], 1),
+                0,
+            ],
+        );
+        // sample_c_lz_aoffimmi(1,-1,0) r0.y, v0.xy, t0, s0, v0.z
+        push_inst_off(
+            &mut toks,
+            0x47,
+            0,
+            1,
+            -1,
+            0,
+            &[
+                op_dst(0, 0x2),
+                0,
+                op_src_swz(1, [0, 1, 0, 0], 1),
+                0,
+                op_src_swz(7, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [2, 2, 2, 2], 1),
+                0,
+            ],
+        );
+        // sample_c_lz r0.z, v0.xyz, t1 (2DArray), s0, v0.w
+        push_inst(
+            &mut toks,
+            0x47,
+            0,
+            &[
+                op_dst(0, 0x4),
+                0,
+                op_src_swz(1, [0, 1, 2, 0], 1),
+                0,
+                op_src_swz(7, [0, 0, 0, 0], 1),
+                1,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [3, 3, 3, 3], 1),
+                0,
+            ],
+        );
+        // sample_c_lz r0.w, v0.xyz, t2 (Cube), s0, v0.w
+        push_inst(
+            &mut toks,
+            0x47,
+            0,
+            &[
+                op_dst(0, 0x8),
+                0,
+                op_src_swz(1, [0, 1, 2, 0], 1),
+                0,
+                op_src_swz(7, [0, 0, 0, 0], 1),
+                2,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [3, 3, 3, 3], 1),
+                0,
+            ],
+        );
+        // gather4_c r1.xyzw, v0.xy, t0, s0, v0.z
+        push_inst(
+            &mut toks,
+            0x7E,
+            0,
+            &[
+                op_dst(0, 0xF),
+                1,
+                op_src_swz(1, [0, 1, 0, 0], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [2, 2, 2, 2], 1),
+                0,
+            ],
+        );
+        // gather4_po_c r2.xyzw, v0.xy, r1.xy, t0, s0, v0.z
+        push_inst(
+            &mut toks,
+            0x80,
+            0,
+            &[
+                op_dst(0, 0xF),
+                2,
+                op_src_swz(1, [0, 1, 0, 0], 1),
+                0,
+                op_src_swz(0, [0, 1, 0, 0], 1),
+                1,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [2, 2, 2, 2], 1),
+                0,
+            ],
+        );
+        push_inst(&mut toks, 0x3E, 0, &[]);
+        toks[1] = toks.len() as u32;
+
+        let compiled = compile_shex_tokens_to_glsl(&toks, Vec::new(), Vec::new(), None)
+            .expect("shadow shader should compile");
+        assert!(compiled.glsl.contains("uniform sampler2DShadow t0;"));
+        assert!(compiled.glsl.contains("uniform sampler2DArrayShadow t1;"));
+        assert!(compiled.glsl.contains("uniform samplerCubeShadow t2;"));
+        assert!(
+            compiled
+                .glsl
+                .contains("texture(t0, vec3((v_in0).xy, (v_in0).z))")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("textureLodOffset(t0, vec3((v_in0).xy, (v_in0).z), 0.0, ivec2(1, -1))")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("texture(t1, vec4((v_in0).xyz, (v_in0).w))")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("texture(t2, vec4((v_in0).xyz, (v_in0).w))")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("textureGather(t0, (v_in0).xy, (v_in0).z)")
+        );
+        assert!(
+            compiled.glsl.contains(
+                "textureGatherOffset(t0, (v_in0).xy, (v_in0).z, floatBitsToInt((r1).xy))"
+            )
+        );
+    }
+
+    #[test]
+    fn compiles_sm5_sample_d_sample_b_lod_msaa_and_integer_srvs() {
+        let mut toks = vec![5u32.wrapping_shl(4), 0]; // ps_5_0
+        let push_inst = |out: &mut Vec<u32>, op: u32, ctrls: u32, payload: &[u32]| {
+            out.push(op_hdr(op, (payload.len() + 1) as u32, ctrls));
+            out.extend_from_slice(payload);
+        };
+        let push_inst_off = |out: &mut Vec<u32>,
+                             op: u32,
+                             ctrls: u32,
+                             ox: i32,
+                             oy: i32,
+                             oz: i32,
+                             payload: &[u32]| {
+            let hdr = op_hdr(op, (payload.len() + 2) as u32, ctrls) | 0x8000_0000;
+            let ext = 1u32
+                | ((ox as u32 & 0xF) << 9)
+                | ((oy as u32 & 0xF) << 13)
+                | ((oz as u32 & 0xF) << 17);
+            out.push(hdr);
+            out.push(ext);
+            out.extend_from_slice(payload);
+        };
+        push_inst(&mut toks, 0x68, 0, &[6]);
+        // t0 = Texture2DArray float, t1 = Texture2D uint, t2 = Texture2DMS(4) float, t3 = Buffer sint
+        push_inst(&mut toks, 0x58, 8, &[op_dst(7, 0xF), 0, 0x5555]);
+        push_inst(&mut toks, 0x58, 3, &[op_dst(7, 0xF), 1, 0x4444]);
+        push_inst(&mut toks, 0x58, 4 | (4 << 5), &[op_dst(7, 0xF), 2, 0x5555]);
+        push_inst(&mut toks, 0x58, 1, &[op_dst(7, 0xF), 3, 0x3333]);
+        push_inst(&mut toks, 0x5A, 0, &[op_dst(6, 0xF), 0]);
+        push_inst(&mut toks, 0x62, 2, &[op_dst(1, 0xF), 0]);
+        push_inst(&mut toks, 0x65, 0, &[op_dst(2, 0xF), 0]);
+        // sample_d on Texture2DArray (grad must be vec2, offset ivec2)
+        push_inst_off(
+            &mut toks,
+            0x49,
+            0,
+            2,
+            -2,
+            0,
+            &[
+                op_dst(0, 0xF),
+                0,
+                op_src_swz(1, [0, 1, 2, 0], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(1, [2, 3, 0, 1], 1),
+                0,
+            ],
+        );
+        // sample_b on Texture2DArray
+        push_inst(
+            &mut toks,
+            0x4A,
+            0,
+            &[
+                op_dst(0, 0xF),
+                1,
+                op_src_swz(1, [0, 1, 2, 0], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(1, [3, 3, 3, 3], 1),
+                0,
+            ],
+        );
+        // lod r2.xy, v0.xy, t0, s0
+        push_inst(
+            &mut toks,
+            0x6C,
+            0,
+            &[
+                op_dst(0, 0x3),
+                2,
+                op_src_swz(1, [0, 1, 0, 0], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(6, [0, 0, 0, 0], 1),
+                0,
+            ],
+        );
+        // ld_aoffimmi(1,2,0) r3.xyzw, v0, t1 (usampler2D)
+        push_inst_off(
+            &mut toks,
+            0x2D,
+            0,
+            1,
+            2,
+            0,
+            &[
+                op_dst(0, 0xF),
+                3,
+                op_src_swz(1, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                1,
+            ],
+        );
+        // ld r4.xyzw, v0, t3 (isamplerBuffer)
+        push_inst(
+            &mut toks,
+            0x2D,
+            0,
+            &[
+                op_dst(0, 0xF),
+                4,
+                op_src_swz(1, [0, 1, 2, 3], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                3,
+            ],
+        );
+        // ld_ms r5.xyzw, v0, t2 (sampler2DMS), l(1)
+        push_inst(
+            &mut toks,
+            0x2E,
+            0,
+            &[
+                op_dst(0, 0xF),
+                5,
+                op_src_swz(1, [0, 1, 0, 0], 1),
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                2,
+                op_imm32_4(),
+                1,
+                1,
+                1,
+                1,
+            ],
+        );
+        // resinfo_uint on Texture2DMS (1-arg textureSize, no lod) and Buffer
+        push_inst(
+            &mut toks,
+            0x3D,
+            2,
+            &[
+                op_dst(0, 0x3),
+                2,
+                op_imm32_4(),
+                0,
+                0,
+                0,
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                2,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0x3D,
+            2,
+            &[
+                op_dst(0, 0x1),
+                2,
+                op_imm32_4(),
+                0,
+                0,
+                0,
+                0,
+                op_src_swz(7, [0, 1, 2, 3], 1),
+                3,
+            ],
+        );
+        // sampleinfo_uint on t2 (declared 4 samples) and rasterizer
+        push_inst(
+            &mut toks,
+            0x6F,
+            1,
+            &[op_dst(0, 0x1), 2, op_src_swz(7, [0, 0, 0, 0], 1), 2],
+        );
+        push_inst(
+            &mut toks,
+            0x6F,
+            1,
+            &[op_dst(0, 0x2), 2, op_src_swz(27, [0, 0, 0, 0], 0)],
+        );
+        // samplepos on rasterizer
+        push_inst(
+            &mut toks,
+            0x6E,
+            0,
+            &[
+                op_dst(0, 0x3),
+                2,
+                op_src_swz(27, [0, 1, 0, 0], 0),
+                op_imm32_4(),
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        push_inst(&mut toks, 0x3E, 0, &[]);
+        toks[1] = toks.len() as u32;
+
+        let compiled = compile_shex_tokens_to_glsl(&toks, Vec::new(), Vec::new(), None)
+            .expect("texture/MSAA/integer SRV shader should compile");
+        assert!(compiled.glsl.contains("uniform sampler2DArray t0;"));
+        assert!(compiled.glsl.contains("uniform usampler2D t1;"));
+        assert!(compiled.glsl.contains("uniform sampler2DMS t2;"));
+        assert!(compiled.glsl.contains("uniform isamplerBuffer t3;"));
+        assert!(
+            compiled.glsl.contains(
+                "textureGradOffset(t0, (v_in0).xyz, (v_in0).xy, (v_in0).zw, ivec2(2, -2))"
+            )
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("texture(t0, (v_in0).xyz, (v_in0).w)")
+        );
+        assert!(compiled.glsl.contains("textureQueryLod(t0, (v_in0).xy)"));
+        assert!(
+            compiled
+                .glsl
+                .contains("uintBitsToFloat((texelFetchOffset(t1,")
+        );
+        assert!(compiled.glsl.contains("intBitsToFloat((texelFetch(t3,"));
+        assert!(
+            compiled
+                .glsl
+                .contains("texelFetch(t2, floatBitsToInt((v_in0).xy), 1)")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("uvec4(uvec2(textureSize(t2)), 0u, 1u)")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("uvec4(uint(textureSize(t3)), 0u, 0u, 1u)")
+        );
+        assert!(compiled.glsl.contains("uvec4(4u, 0u, 0u, 0u)"));
+        assert!(compiled.glsl.contains("gl_NumSamples"));
+        assert!(compiled.glsl.contains("gl_SamplePosition"));
+    }
+
+    #[test]
+    fn compiles_sm5_eval_bitops_uaddc_usubb_f16_switch_and_omask() {
+        let mut toks = vec![5u32.wrapping_shl(4), 0]; // ps_5_0
+        let push_inst = |out: &mut Vec<u32>, op: u32, ctrls: u32, payload: &[u32]| {
+            out.push(op_hdr(op, (payload.len() + 1) as u32, ctrls));
+            out.extend_from_slice(payload);
+        };
+        push_inst(&mut toks, 0x68, 0, &[4]);
+        push_inst(&mut toks, 0x62, 3, &[op_dst(1, 0xF), 0]); // v0 centroid
+        push_inst(&mut toks, 0x65, 0, &[op_dst(2, 0xF), 0]); // o0
+        push_inst(&mut toks, 0x65, 0, &[1 | (15u32 << 12)]); // dcl_output oMask
+        // eval_snapped (0xCB), eval_sample_index (0xCC), eval_centroid (0xCD)
+        push_inst(
+            &mut toks,
+            0xCB,
+            0,
+            &[
+                op_dst(0, 0x1),
+                0,
+                op_src_swz(1, [0, 0, 0, 0], 1),
+                0,
+                op_imm32_4(),
+                1,
+                (-2i32) as u32,
+                0,
+                0,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xCC,
+            0,
+            &[
+                op_dst(0, 0x2),
+                0,
+                op_src_swz(1, [1, 1, 1, 1], 1),
+                0,
+                op_imm32_4(),
+                2,
+                2,
+                2,
+                2,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xCD,
+            0,
+            &[op_dst(0, 0x4), 0, op_src_swz(1, [2, 2, 2, 2], 1), 0],
+        );
+        // f32tof16 (0x82) and f16tof32 (0x83)
+        push_inst(
+            &mut toks,
+            0x82,
+            0,
+            &[op_dst(0, 0x1), 1, op_src_swz(0, [0, 0, 0, 0], 1), 0],
+        );
+        push_inst(
+            &mut toks,
+            0x83,
+            0,
+            &[op_dst(0, 0x2), 1, op_src_swz(0, [0, 0, 0, 0], 1), 1],
+        );
+        // ubfe (0x8A = unsigned!) and ibfe (0x8B = signed!) and bfi (0x8C) and countbits (0x86)
+        push_inst(
+            &mut toks,
+            0x8A,
+            0,
+            &[
+                op_dst(0, 0x1),
+                2,
+                op_imm32_4(),
+                8,
+                8,
+                8,
+                8,
+                op_imm32_4(),
+                4,
+                4,
+                4,
+                4,
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0x8B,
+            0,
+            &[
+                op_dst(0, 0x2),
+                2,
+                op_imm32_4(),
+                8,
+                8,
+                8,
+                8,
+                op_imm32_4(),
+                4,
+                4,
+                4,
+                4,
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0x8C,
+            0,
+            &[
+                op_dst(0, 0x4),
+                2,
+                op_imm32_4(),
+                8,
+                8,
+                8,
+                8,
+                op_imm32_4(),
+                0,
+                0,
+                0,
+                0,
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                2,
+                op_src_swz(0, [1, 1, 1, 1], 1),
+                2,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0x86,
+            0,
+            &[op_dst(0, 0x8), 2, op_src_swz(0, [2, 2, 2, 2], 1), 2],
+        );
+        // uaddc (0x84) and usubb (0x85)
+        push_inst(
+            &mut toks,
+            0x84,
+            0,
+            &[
+                op_dst(0, 0x1),
+                3,
+                op_dst(0, 0x2),
+                3,
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                2,
+                op_src_swz(0, [1, 1, 1, 1], 1),
+                2,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0x85,
+            0,
+            &[
+                op_dst(0, 0x4),
+                3,
+                op_dst(0, 0x8),
+                3,
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                2,
+                op_src_swz(0, [1, 1, 1, 1], 1),
+                2,
+            ],
+        );
+        // deriv_rtx_fine (0x7B) & deriv_rty_coarse (0x7C)
+        push_inst(
+            &mut toks,
+            0x7B,
+            0,
+            &[op_dst(0, 0x1), 0, op_src_swz(1, [0, 0, 0, 0], 1), 0],
+        );
+        push_inst(
+            &mut toks,
+            0x7C,
+            0,
+            &[op_dst(0, 0x2), 0, op_src_swz(1, [1, 1, 1, 1], 1), 0],
+        );
+        // switch / case / default / endswitch + mov oMask
+        push_inst(&mut toks, 0x4C, 0, &[op_src_swz(0, [0, 0, 0, 0], 1), 2]);
+        push_inst(&mut toks, 0x06, 0, &[op_imm32_4(), 1, 1, 1, 1]);
+        push_inst(
+            &mut toks,
+            0x36,
+            0,
+            &[1 | (15u32 << 12), op_src_swz(0, [0, 0, 0, 0], 1), 3],
+        );
+        push_inst(&mut toks, 0x02, 0, &[]);
+        push_inst(&mut toks, 0x0A, 0, &[]);
+        push_inst(&mut toks, 0x02, 0, &[]);
+        push_inst(&mut toks, 0x17, 0, &[]);
+        push_inst(&mut toks, 0x3E, 0, &[]);
+        toks[1] = toks.len() as u32;
+
+        let compiled = compile_shex_tokens_to_glsl(&toks, Vec::new(), Vec::new(), None)
+            .expect("eval/bitops/switch/oMask shader should compile");
+        assert!(compiled.glsl.contains("centroid in vec4 v_in0;"));
+        assert!(compiled.glsl.contains("interpolateAtOffset(v_in0,"));
+        assert!(compiled.glsl.contains("interpolateAtSample(v_in0, 2)"));
+        assert!(compiled.glsl.contains("interpolateAtCentroid(v_in0)"));
+        assert!(compiled.glsl.contains("packHalf2x16("));
+        assert!(compiled.glsl.contains("unpackHalf2x16("));
+        assert!(
+            compiled
+                .glsl
+                .contains("r2.x = uintBitsToFloat(bitfieldExtract(floatBitsToUint")
+        );
+        assert!(
+            compiled
+                .glsl
+                .contains("r2.y = intBitsToFloat(bitfieldExtract(floatBitsToInt")
+        );
+        assert!(compiled.glsl.contains("bitfieldInsert("));
+        assert!(compiled.glsl.contains("bitCount("));
+        assert!(compiled.glsl.contains("uaddCarry("));
+        assert!(compiled.glsl.contains("usubBorrow("));
+        assert!(compiled.glsl.contains("dFdx("));
+        assert!(compiled.glsl.contains("dFdy("));
+        assert!(compiled.glsl.contains("switch ("));
+        assert!(compiled.glsl.contains("case 1:"));
+        assert!(compiled.glsl.contains("default:"));
+        assert!(
+            compiled
+                .glsl
+                .contains("gl_SampleMask[0] = int(floatBitsToUint(o_mask));")
+        );
+    }
+
+    #[test]
+    fn compiles_sm5_fp64_msad_bufinfo_signed_atomics_and_uav_arrays() {
+        let mut toks = vec![5u32.wrapping_shl(16) | 5u32.wrapping_shl(4), 0]; // cs_5_0
+        let push_inst = |out: &mut Vec<u32>, op: u32, ctrls: u32, payload: &[u32]| {
+            out.push(op_hdr(op, (payload.len() + 1) as u32, ctrls));
+            out.extend_from_slice(payload);
+        };
+        push_inst(&mut toks, 0x9B, 0, &[8, 8, 1]);
+        push_inst(&mut toks, 0x68, 0, &[4]);
+        push_inst(&mut toks, 0xA2, 0, &[op_dst(7, 0xF), 0, 16]); // t0 structured
+        push_inst(&mut toks, 0x9E, 0, &[op_dst(30, 0xF), 0, 16]); // u0 structured
+        push_inst(&mut toks, 0x9C, 8, &[op_dst(30, 0xF), 1, 0x5555]); // u1 Texture2DArray float
+        push_inst(&mut toks, 0x9C, 1, &[op_dst(30, 0xF), 2, 0x4444]); // u2 Buffer uint
+        // real SM5 bufinfo (0x79)
+        push_inst(
+            &mut toks,
+            0x79,
+            0,
+            &[op_dst(0, 0x3), 0, op_src_swz(7, [0, 1, 2, 3], 1), 0],
+        );
+        // ftod (0xCA), dadd (0xBF), dmul (0xC2), ddiv (0xD2), dlt (0xC5), dtof (0xC9)
+        push_inst(
+            &mut toks,
+            0xCA,
+            0,
+            &[op_dst(0, 0x3), 1, op_src_swz(0, [0, 0, 0, 0], 1), 0],
+        );
+        push_inst(
+            &mut toks,
+            0xBF,
+            0,
+            &[
+                op_dst(0, 0x3),
+                2,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                1,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xC2,
+            0,
+            &[
+                op_dst(0, 0x3),
+                2,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                2,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xD2,
+            0,
+            &[
+                op_dst(0, 0x3),
+                2,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                2,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xC5,
+            0,
+            &[
+                op_dst(0, 0x1),
+                3,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                2,
+                op_src_swz(0, [0, 1, 0, 1], 1),
+                1,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xC9,
+            0,
+            &[op_dst(0, 0x2), 3, op_src_swz(0, [0, 1, 0, 1], 1), 2],
+        );
+        // msad (0xD5)
+        push_inst(
+            &mut toks,
+            0xD5,
+            0,
+            &[
+                op_dst(0, 0xF),
+                3,
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                0,
+                op_src_swz(0, [0, 1, 2, 3], 1),
+                1,
+                op_src_swz(0, [0, 1, 2, 3], 1),
+                2,
+            ],
+        );
+        // signed atomic_imax (0xAE) & imm_atomic_imin (0xBB)
+        push_inst(
+            &mut toks,
+            0xAE,
+            0,
+            &[
+                op_dst(30, 0x1),
+                0,
+                op_src_swz(32, [0, 1, 0, 0], 0),
+                op_src_swz(0, [0, 0, 0, 0], 1),
+                3,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xBB,
+            0,
+            &[
+                op_dst(0, 0x1),
+                3,
+                op_dst(30, 0x1),
+                0,
+                op_src_swz(32, [0, 1, 0, 0], 0),
+                op_src_swz(0, [1, 1, 1, 1], 1),
+                3,
+            ],
+        );
+        // store_uav_typed on Texture2DArray (u1) and Buffer (u2)
+        push_inst(
+            &mut toks,
+            0xA4,
+            0,
+            &[
+                op_dst(30, 0xF),
+                1,
+                op_src_swz(32, [0, 1, 2, 0], 0),
+                op_src_swz(0, [0, 1, 2, 3], 1),
+                3,
+            ],
+        );
+        push_inst(
+            &mut toks,
+            0xA4,
+            0,
+            &[
+                op_dst(30, 0xF),
+                2,
+                op_src_swz(32, [0, 0, 0, 0], 0),
+                op_src_swz(0, [0, 1, 2, 3], 1),
+                3,
+            ],
+        );
+        push_inst(&mut toks, 0x3E, 0, &[]);
+        toks[1] = toks.len() as u32;
+
+        let compiled = compile_shex_tokens_to_glsl(&toks, Vec::new(), Vec::new(), None)
+            .expect("FP64/MSAD/UAV-array CS should compile");
+        assert!(compiled.glsl.contains("t_buf0.length()"));
+        assert!(compiled.glsl.contains("packDouble2x32("));
+        assert!(compiled.glsl.contains("unpackDouble2x32("));
+        assert!(compiled.glsl.contains("gb_msad_lane("));
+        assert!(compiled.glsl.contains("while (int(_gb_o) < _gb_v)"));
+        assert!(compiled.glsl.contains("min(int(_gb_o), _gb_v)"));
+        assert!(compiled.glsl.contains("uniform image2DArray uav1;"));
+        assert!(compiled.glsl.contains("uniform uimageBuffer uav2;"));
+        assert!(compiled.glsl.contains("imageStore(uav1,"));
+        assert!(compiled.glsl.contains("imageStore(uav2,"));
+    }
+
+    #[test]
+    fn separates_vs_and_ps_structured_buffer_ssbo_bindings() {
+        let mut vs = vec![1u32.wrapping_shl(16) | 5u32.wrapping_shl(4), 0];
+        vs.push(op_hdr(0xA2, 4, 0));
+        vs.extend_from_slice(&[op_dst(7, 0xF), 0, 64]);
+        vs.push(op_hdr(0x3E, 1, 0));
+        vs[1] = vs.len() as u32;
+
+        let mut ps = vec![5u32.wrapping_shl(4), 0];
+        ps.push(op_hdr(0xA2, 4, 0));
+        ps.extend_from_slice(&[op_dst(7, 0xF), 0, 64]);
+        ps.push(op_hdr(0x3E, 1, 0));
+        ps[1] = ps.len() as u32;
+
+        let c_vs = compile_shex_tokens_to_glsl(&vs, Vec::new(), Vec::new(), None).unwrap();
+        let c_ps = compile_shex_tokens_to_glsl(&ps, Vec::new(), Vec::new(), None).unwrap();
+        assert!(
+            c_vs.glsl
+                .contains("layout(std430, binding = 24) readonly buffer VS_SRV_BUF_0")
+        );
+        assert!(
+            c_ps.glsl
+                .contains("layout(std430, binding = 8) readonly buffer SRV_BUF_0")
+        );
     }
 
     #[test]

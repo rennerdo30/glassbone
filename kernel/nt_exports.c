@@ -67,15 +67,30 @@ struct gb_object_type_stub {
 	char name[24];
 };
 
-static struct gb_object_type_stub gb_type_process_obj = { 0x50524F43U, "Process" };
-static struct gb_object_type_stub gb_type_thread_obj  = { 0x54485244U, "Thread" };
-static struct gb_object_type_stub gb_type_file_obj    = { 0x46494C45U, "File" };
-static struct gb_object_type_stub gb_type_event_obj   = { 0x45564E54U, "Event" };
+static struct gb_object_type_stub gb_type_process_obj   = { 0x50524F43U, "Process" };
+static struct gb_object_type_stub gb_type_thread_obj    = { 0x54485244U, "Thread" };
+static struct gb_object_type_stub gb_type_file_obj      = { 0x46494C45U, "File" };
+static struct gb_object_type_stub gb_type_event_obj     = { 0x45564E54U, "Event" };
+static struct gb_object_type_stub gb_type_device_obj    = { 0x44455643U, "Device" };
+static struct gb_object_type_stub gb_type_driver_obj    = { 0x44525652U, "Driver" };
+static struct gb_object_type_stub gb_type_semaphore_obj = { 0x53454D41U, "Semaphore" };
 
-static POBJECT_TYPE gb_ps_process_type  = &gb_type_process_obj;
-static POBJECT_TYPE gb_ps_thread_type   = &gb_type_thread_obj;
-static POBJECT_TYPE gb_io_file_type     = &gb_type_file_obj;
-static POBJECT_TYPE gb_ex_event_type    = &gb_type_event_obj;
+static POBJECT_TYPE gb_ps_process_type   = &gb_type_process_obj;
+static POBJECT_TYPE gb_ps_thread_type    = &gb_type_thread_obj;
+static POBJECT_TYPE gb_io_file_type      = &gb_type_file_obj;
+static POBJECT_TYPE gb_ex_event_type     = &gb_type_event_obj;
+static POBJECT_TYPE gb_io_device_type    = &gb_type_device_obj;
+static POBJECT_TYPE gb_io_driver_type    = &gb_type_driver_obj;
+static POBJECT_TYPE gb_ex_semaphore_type = &gb_type_semaphore_obj;
+
+/* NT kernel global data exports */
+static ULONG     gb_nt_build_number         = 0xF0004A65U; /* Retail NT 10.0.19045 */
+static BOOLEAN   gb_kd_debugger_enabled     = 0;
+static BOOLEAN   gb_kd_debugger_not_present = 1;
+static CCHAR     gb_ke_number_processors    = 1;
+static ULONG_PTR gb_mm_user_probe_address   = 0x00007FFFFFFF0000ULL;
+static PEPROCESS gb_ps_initial_system_process;
+static ULONG     gb_init_safe_boot_mode;
 
 /* ---------------- Global Subsystems & Tracking Registries ---------------- */
 
@@ -104,6 +119,7 @@ enum gb_khandle_kind {
 	GB_KHND_THREAD,
 	GB_KHND_FILE,
 	GB_KHND_REGKEY,
+	GB_KHND_EVENT,
 };
 
 struct gb_sys_thread {
@@ -133,6 +149,7 @@ struct gb_khandle_entry {
 	struct gb_sys_thread    *sthread;
 	struct file             *filp;
 	struct gb_reg_key       *regkey;
+	PKEVENT                  kevent;
 };
 
 static DEFINE_SPINLOCK(gb_khandle_lock);
@@ -431,6 +448,9 @@ static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
 		break;
 	case GB_KHND_REGKEY:
 		kfree(ent->regkey);
+		break;
+	case GB_KHND_EVENT:
+		kfree(ent->kevent);
 		break;
 	default:
 		break;
@@ -1345,6 +1365,15 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 			*out_object = f;
+			return STATUS_SUCCESS;
+		}
+		break;
+	case GB_KHND_EVENT:
+		if (ent->kevent) {
+			PVOID ev = (PVOID)ent->kevent;
+
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+			*out_object = ev;
 			return STATUS_SUCCESS;
 		}
 		break;
@@ -2536,6 +2565,9 @@ static bool gb_try_consume_dispatcher_object(PVOID obj)
 				return true;
 			}
 			return false;
+		}
+		if (hdr->Type == SemaphoreObject) {
+			return __sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1);
 		}
 		return true; /* NotificationEvent / TimerNotificationObject */
 	}
@@ -3937,6 +3969,10 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 	if (!irp)
 		return;
 	irp->PendingReturned = 0;
+	if (irp->UserIosb)
+		*irp->UserIosb = irp->IoStatus;
+	if (irp->UserEvent)
+		nt_KeSetEvent(irp->UserEvent, 0, 0);
 }
 
 static PEPROCESS NTAPI nt_IoGetCurrentProcess(void)
@@ -4258,6 +4294,2983 @@ static void NTAPI nt_chkstk(void)
 {
 }
 
+static ULONG NTAPI nt_C_specific_handler(PVOID exc_rec, PVOID frame, PVOID ctx, PVOID disp_ctx)
+{
+	(void)exc_rec;
+	(void)frame;
+	(void)ctx;
+	(void)disp_ctx;
+	return 1; /* ExceptionContinueSearch */
+}
+
+static ULONG NTAPI nt_GSHandlerCheck(PVOID exc_rec, PVOID frame, PVOID ctx, PVOID disp_ctx)
+{
+	(void)exc_rec;
+	(void)frame;
+	(void)ctx;
+	(void)disp_ctx;
+	return 1; /* ExceptionContinueSearch */
+}
+
+static int NTAPI nt_purecall(void)
+{
+	pr_warn("glassbone: driver invoked _purecall\n");
+	return 0;
+}
+
+/* ---------------- Wide-Char MS_ABI Formatter & Extended Kernel CRT ---------------- */
+
+static void wbuf_append_ch(WCHAR *buf, size_t cap, size_t *pos, WCHAR c)
+{
+	if (buf && cap > 0 && *pos + 1 < cap)
+		buf[*pos] = c;
+	(*pos)++;
+}
+
+static void wbuf_append_astr(WCHAR *buf, size_t cap, size_t *pos, const char *s)
+{
+	if (!s)
+		s = "(null)";
+	while (*s)
+		wbuf_append_ch(buf, cap, pos, (WCHAR)(unsigned char)*s++);
+}
+
+static void wbuf_append_wstr(WCHAR *buf, size_t cap, size_t *pos, const WCHAR *ws)
+{
+	if (!ws) {
+		wbuf_append_astr(buf, cap, pos, "(null)");
+		return;
+	}
+	while (*ws)
+		wbuf_append_ch(buf, cap, pos, *ws++);
+}
+
+static void wbuf_append_u64(WCHAR *buf, size_t cap, size_t *pos,
+			    u64 val, unsigned int base, bool upper,
+			    int min_width, WCHAR pad)
+{
+	static const char lo[] = "0123456789abcdef";
+	static const char hi[] = "0123456789ABCDEF";
+	const char *digits = upper ? hi : lo;
+	char tmp[32];
+	int n = 0;
+
+	if (val == 0) {
+		tmp[n++] = '0';
+	} else {
+		while (val > 0 && n < (int)sizeof(tmp)) {
+			tmp[n++] = digits[val % base];
+			val /= base;
+		}
+	}
+	while (n < min_width) {
+		wbuf_append_ch(buf, cap, pos, pad);
+		min_width--;
+	}
+	while (n > 0)
+		wbuf_append_ch(buf, cap, pos, (WCHAR)(unsigned char)tmp[--n]);
+}
+
+static size_t gb_format_ms_va_w(WCHAR *out, size_t cap, const WCHAR *fmt,
+				__builtin_ms_va_list ap)
+{
+	size_t pos = 0;
+
+	if (!fmt) {
+		if (out && cap > 0)
+			out[0] = 0;
+		return 0;
+	}
+
+	while (*fmt) {
+		WCHAR pad = ' ';
+		int width = 0;
+		int lmod = 0;
+		bool hmod = false;
+
+		if (*fmt != '%') {
+			wbuf_append_ch(out, cap, &pos, *fmt++);
+			continue;
+		}
+		fmt++;
+		if (*fmt == '%') {
+			wbuf_append_ch(out, cap, &pos, *fmt++);
+			continue;
+		}
+		if (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#')
+			fmt++;
+		if (*fmt == '0') {
+			pad = '0';
+			fmt++;
+		}
+		while (*fmt >= '0' && *fmt <= '9') {
+			width = width * 10 + (*fmt - '0');
+			fmt++;
+		}
+		if (*fmt == '.') {
+			fmt++;
+			while (*fmt >= '0' && *fmt <= '9')
+				fmt++;
+		}
+		if (*fmt == 'w' && fmt[1] == 'Z') {
+			const UNICODE_STRING *u = __builtin_va_arg(ap, const UNICODE_STRING *);
+
+			if (u && u->Buffer && u->Length > 0) {
+				USHORT i, n = u->Length / sizeof(WCHAR);
+
+				for (i = 0; i < n; i++)
+					wbuf_append_ch(out, cap, &pos, u->Buffer[i]);
+			}
+			fmt += 2;
+			continue;
+		}
+		if (*fmt == 'Z') {
+			const ANSI_STRING *a = __builtin_va_arg(ap, const ANSI_STRING *);
+
+			if (a && a->Buffer && a->Length > 0) {
+				USHORT i;
+
+				for (i = 0; i < a->Length; i++)
+					wbuf_append_ch(out, cap, &pos, (WCHAR)(unsigned char)a->Buffer[i]);
+			}
+			fmt++;
+			continue;
+		}
+		if (*fmt == 'I' && fmt[1] == '6' && fmt[2] == '4') {
+			lmod = 2;
+			fmt += 3;
+		} else if (*fmt == 'z') {
+			lmod = 2;
+			fmt++;
+		} else {
+			while (*fmt == 'l') {
+				lmod++;
+				fmt++;
+			}
+			if (*fmt == 'h') {
+				hmod = true;
+				fmt++;
+			}
+		}
+
+		switch (*fmt++) {
+		case 's': {
+			if (hmod) {
+				const char *s = __builtin_va_arg(ap, const char *);
+
+				wbuf_append_astr(out, cap, &pos, s);
+			} else {
+				const WCHAR *ws = __builtin_va_arg(ap, const WCHAR *);
+
+				wbuf_append_wstr(out, cap, &pos, ws);
+			}
+			break;
+		}
+		case 'S': {
+			const char *s = __builtin_va_arg(ap, const char *);
+
+			wbuf_append_astr(out, cap, &pos, s);
+			break;
+		}
+		case 'c': {
+			int ch = __builtin_va_arg(ap, int);
+
+			wbuf_append_ch(out, cap, &pos, (WCHAR)ch);
+			break;
+		}
+		case 'd':
+		case 'i': {
+			s64 v = (lmod >= 2)
+				? __builtin_va_arg(ap, s64)
+				: (s64)__builtin_va_arg(ap, s32);
+
+			if (v < 0) {
+				wbuf_append_ch(out, cap, &pos, '-');
+				wbuf_append_u64(out, cap, &pos, (u64)(-(v + 1)) + 1ULL,
+						10, false, width, pad);
+			} else {
+				wbuf_append_u64(out, cap, &pos, (u64)v, 10, false, width, pad);
+			}
+			break;
+		}
+		case 'u': {
+			u64 v = (lmod >= 2)
+				? __builtin_va_arg(ap, u64)
+				: (u64)__builtin_va_arg(ap, u32);
+
+			wbuf_append_u64(out, cap, &pos, v, 10, false, width, pad);
+			break;
+		}
+		case 'x':
+		case 'X': {
+			bool upper = (fmt[-1] == 'X');
+			u64 v = (lmod >= 2)
+				? __builtin_va_arg(ap, u64)
+				: (u64)__builtin_va_arg(ap, u32);
+
+			wbuf_append_u64(out, cap, &pos, v, 16, upper, width, pad);
+			break;
+		}
+		case 'p': {
+			u64 v = (u64)(uintptr_t)__builtin_va_arg(ap, void *);
+
+			wbuf_append_astr(out, cap, &pos, "0x");
+			wbuf_append_u64(out, cap, &pos, v, 16, false, 16, '0');
+			break;
+		}
+		case '\0':
+			fmt--;
+			break;
+		default:
+			wbuf_append_ch(out, cap, &pos, '?');
+			break;
+		}
+	}
+
+	if (out && cap > 0) {
+		size_t term = (pos < cap) ? pos : (cap - 1);
+
+		out[term] = 0;
+	}
+	return pos;
+}
+
+static int NTAPI nt_vsnwprintf(WCHAR *buf, size_t count, const WCHAR *fmt,
+			       __builtin_ms_va_list ap)
+{
+	return (int)gb_format_ms_va_w(buf, count, fmt, ap);
+}
+
+static int NTAPI nt_snwprintf(WCHAR *buf, size_t count, const WCHAR *fmt, ...)
+{
+	__builtin_ms_va_list ap;
+	size_t n;
+
+	__builtin_ms_va_start(ap, fmt);
+	n = gb_format_ms_va_w(buf, count, fmt, ap);
+	__builtin_ms_va_end(ap);
+	return (int)n;
+}
+
+static int NTAPI nt_swprintf(WCHAR *buf, const WCHAR *fmt, ...)
+{
+	__builtin_ms_va_list ap;
+	size_t n;
+
+	__builtin_ms_va_start(ap, fmt);
+	n = gb_format_ms_va_w(buf, 2048, fmt, ap);
+	__builtin_ms_va_end(ap);
+	return (int)n;
+}
+
+static int NTAPI nt_wcsnicmp(const WCHAR *s1, const WCHAR *s2, SIZE_T n)
+{
+	SIZE_T i;
+
+	if (!s1 || !s2)
+		return (s1 == s2) ? 0 : (s1 ? 1 : -1);
+	for (i = 0; i < n; i++) {
+		WCHAR c1 = gb_upcase_wchar(s1[i]);
+		WCHAR c2 = gb_upcase_wchar(s2[i]);
+
+		if (c1 != c2 || c1 == 0)
+			return (int)c1 - (int)c2;
+	}
+	return 0;
+}
+
+static int NTAPI nt_wcsncmp(const WCHAR *s1, const WCHAR *s2, SIZE_T n)
+{
+	SIZE_T i;
+
+	if (!s1 || !s2)
+		return (s1 == s2) ? 0 : (s1 ? 1 : -1);
+	for (i = 0; i < n; i++) {
+		if (s1[i] != s2[i] || s1[i] == 0)
+			return (int)s1[i] - (int)s2[i];
+	}
+	return 0;
+}
+
+static const WCHAR *NTAPI nt_wcschr(const WCHAR *s, WCHAR c)
+{
+	if (!s)
+		return NULL;
+	while (*s) {
+		if (*s == c)
+			return s;
+		s++;
+	}
+	return (c == 0) ? s : NULL;
+}
+
+static const WCHAR *NTAPI nt_wcsrchr(const WCHAR *s, WCHAR c)
+{
+	const WCHAR *last = NULL;
+
+	if (!s)
+		return NULL;
+	while (*s) {
+		if (*s == c)
+			last = s;
+		s++;
+	}
+	return (c == 0) ? s : last;
+}
+
+static const WCHAR *NTAPI nt_wcsstr(const WCHAR *haystack, const WCHAR *needle)
+{
+	SIZE_T nlen;
+
+	if (!haystack || !needle)
+		return NULL;
+	if (!*needle)
+		return haystack;
+	nlen = nt_wcslen(needle);
+	while (*haystack) {
+		if (*haystack == *needle && nt_wcsncmp(haystack, needle, nlen) == 0)
+			return haystack;
+		haystack++;
+	}
+	return NULL;
+}
+
+static WCHAR *NTAPI nt_wcscpy(WCHAR *dst, const WCHAR *src)
+{
+	SIZE_T i = 0;
+
+	if (!dst || !src)
+		return dst;
+	while ((dst[i] = src[i]) != 0)
+		i++;
+	return dst;
+}
+
+static WCHAR *NTAPI nt_wcsncpy(WCHAR *dst, const WCHAR *src, SIZE_T n)
+{
+	SIZE_T i = 0;
+
+	if (!dst || !src)
+		return dst;
+	for (; i < n && src[i]; i++)
+		dst[i] = src[i];
+	for (; i < n; i++)
+		dst[i] = 0;
+	return dst;
+}
+
+static const char *NTAPI nt_strrchr(const char *s, int c)
+{
+	if (!s)
+		return NULL;
+	return strrchr(s, c);
+}
+
+static int NTAPI nt_memcpy_s(PVOID dst, SIZE_T dst_sz, const void *src, SIZE_T count)
+{
+	if (count == 0)
+		return 0;
+	if (!dst || !src || count > dst_sz) {
+		if (dst && dst_sz > 0)
+			memset(dst, 0, dst_sz);
+		return 22; /* EINVAL */
+	}
+	memcpy(dst, src, count);
+	return 0;
+}
+
+/* ---------------- Version, Hardware, Timing, Semaphores & Processor APIs ---------------- */
+
+static BOOLEAN NTAPI nt_PsGetVersion(PULONG major, PULONG minor,
+				     PULONG build, PUNICODE_STRING csd)
+{
+	if (major)
+		*major = 10;
+	if (minor)
+		*minor = 0;
+	if (build)
+		*build = 19045;
+	if (csd)
+		csd->Length = 0;
+	return 0; /* FALSE = free/retail build */
+}
+
+static ULONGLONG NTAPI nt_KeQueryInterruptTime(void)
+{
+	return (ULONGLONG)(ktime_get_ns() / 100ULL);
+}
+
+static ULONGLONG NTAPI nt_KeQueryInterruptTimePrecise(ULONG64 *qpc_ts)
+{
+	u64 t = ktime_get_ns() / 100ULL;
+
+	if (qpc_ts)
+		*qpc_ts = t;
+	return (ULONGLONG)t;
+}
+
+static ULONGLONG NTAPI nt_KeQueryUnbiasedInterruptTime(void)
+{
+	return (ULONGLONG)(ktime_get_ns() / 100ULL);
+}
+
+static void NTAPI nt_KeQueryTickCount(PLARGE_INTEGER tick_count)
+{
+	if (tick_count)
+		tick_count->QuadPart = (LONGLONG)(ktime_get_ns() / 15625000ULL);
+}
+
+static ULONG NTAPI nt_KeQueryMaximumProcessorCountEx(USHORT group_num)
+{
+	(void)group_num;
+	return (ULONG)num_possible_cpus();
+}
+
+static ULONG NTAPI nt_KeQueryMaximumProcessorCount(void)
+{
+	return (ULONG)num_possible_cpus();
+}
+
+static NTSTATUS NTAPI nt_KeGetProcessorNumberFromIndex(ULONG proc_index,
+						       PPROCESSOR_NUMBER proc_num)
+{
+	if (!proc_num || proc_index >= (ULONG)num_possible_cpus())
+		return STATUS_INVALID_PARAMETER;
+	proc_num->Group = 0;
+	proc_num->Number = (UCHAR)proc_index;
+	proc_num->Reserved = 0;
+	return STATUS_SUCCESS;
+}
+
+static ULONG NTAPI nt_KeGetProcessorIndexFromNumber(PPROCESSOR_NUMBER proc_num)
+{
+	if (!proc_num || proc_num->Group != 0 || proc_num->Number >= num_possible_cpus())
+		return 0xFFFFFFFFU; /* INVALID_PROCESSOR_INDEX */
+	return (ULONG)proc_num->Number;
+}
+
+static void NTAPI nt_KeStallExecutionProcessor(ULONG microsecs)
+{
+	ULONG rem = min(microsecs, 100000U);
+
+	while (rem > 0) {
+		ULONG chunk = min(rem, 1000U);
+
+		udelay(chunk);
+		rem -= chunk;
+	}
+}
+
+static BOOLEAN NTAPI nt_KeIsExecutingDpc(void)
+{
+	return (in_softirq() || in_interrupt()) ? 1 : 0;
+}
+
+static void NTAPI nt_KeFlushQueuedDpcs(void)
+{
+	if (gb_dpc_wq)
+		flush_workqueue(gb_dpc_wq);
+}
+
+static void NTAPI nt_KeBugCheckEx(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
+				  ULONG_PTR p3, ULONG_PTR p4)
+{
+	pr_err("glassbone: driver invoked KeBugCheckEx(0x%08x, 0x%llx, 0x%llx, 0x%llx, 0x%llx)\n",
+	       code, (unsigned long long)p1, (unsigned long long)p2,
+	       (unsigned long long)p3, (unsigned long long)p4);
+	if (gb_nt_thread_driver())
+		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
+}
+
+static void NTAPI nt_KeBugCheck(ULONG code)
+{
+	nt_KeBugCheckEx(code, 0, 0, 0, 0);
+}
+
+static KPRIORITY NTAPI nt_KeSetPriorityThread(PETHREAD thread, KPRIORITY priority)
+{
+	(void)thread;
+	(void)priority;
+	return 8;
+}
+
+static KPROCESSOR_MODE NTAPI nt_ExGetPreviousMode(void)
+{
+	return KernelMode;
+}
+
+static LONG NTAPI nt_KeReadStateEvent(PKEVENT event)
+{
+	if (!event)
+		return 0;
+	return READ_ONCE(event->Header.SignalState);
+}
+
+static BOOLEAN NTAPI nt_KeReadStateTimer(PKTIMER timer)
+{
+	if (!timer)
+		return 0;
+	return READ_ONCE(timer->Header.SignalState) ? 1 : 0;
+}
+
+static void NTAPI nt_KeInitializeSemaphore(PKSEMAPHORE sem, LONG count, LONG limit)
+{
+	if (!sem)
+		return;
+	memset(sem, 0, sizeof(*sem));
+	sem->Header.Type = SemaphoreObject;
+	sem->Header.SignalState = count;
+	sem->Limit = limit > 0 ? limit : 1;
+}
+
+static LONG NTAPI nt_KeReleaseSemaphore(PKSEMAPHORE sem, KPRIORITY inc,
+					LONG adjustment, BOOLEAN wait)
+{
+	LONG prev;
+
+	(void)inc;
+	(void)wait;
+	if (!sem || adjustment <= 0)
+		return 0;
+	prev = __sync_fetch_and_add(&sem->Header.SignalState, adjustment);
+	if (sem->Limit > 0 && prev + adjustment > sem->Limit)
+		__sync_lock_test_and_set(&sem->Header.SignalState, sem->Limit);
+	return prev;
+}
+
+static BOOLEAN NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_time,
+					      ULONG period, ULONG tolerable_delay,
+					      PKDPC dpc)
+{
+	(void)tolerable_delay;
+	return nt_KeSetTimerEx(timer, due_time, (LONG)period, dpc);
+}
+
+/* ---------------- Process Attach, Probe, Memory & Object Extensions ---------------- */
+
+static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_state)
+{
+	if (!apc_state)
+		return;
+	memset(apc_state, 0, sizeof(*apc_state));
+	apc_state->Process = process;
+}
+
+static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
+{
+	if (!apc_state)
+		return;
+	apc_state->Process = NULL;
+}
+
+static void NTAPI nt_ProbeForRead(const void *addr, SIZE_T len, ULONG alignment)
+{
+	unsigned long start = (unsigned long)addr;
+
+	if (len == 0)
+		return;
+	if (alignment > 1 && (start & (alignment - 1)))
+		pr_warn_ratelimited("glassbone: ProbeForRead misaligned %p (align=%u)\n",
+				    addr, alignment);
+	if (start + len < start || start + len > gb_mm_user_probe_address)
+		pr_warn_ratelimited("glassbone: ProbeForRead out-of-range %p+%zu\n",
+				    addr, (size_t)len);
+}
+
+static void NTAPI nt_ProbeForWrite(PVOID addr, SIZE_T len, ULONG alignment)
+{
+	nt_ProbeForRead(addr, len, alignment);
+}
+
+static void NTAPI nt_MmBuildMdlForNonPagedPool(PMDL mdl)
+{
+	if (!mdl)
+		return;
+	mdl->MappedSystemVa = (u8 *)mdl->StartVa + mdl->ByteOffset;
+	mdl->MdlFlags |= MDL_SOURCE_IS_NONPAGED_POOL | MDL_MAPPED_TO_SYSTEM_VA;
+}
+
+static PVOID NTAPI nt_MmMapIoSpaceEx(PHYSICAL_ADDRESS phys_addr,
+				     SIZE_T num_bytes,
+				     ULONG protect)
+{
+	(void)protect;
+	return nt_MmMapIoSpace(phys_addr, num_bytes, 0);
+}
+
+static PVOID NTAPI nt_MmLockPagableDataSection(PVOID addr_within_section)
+{
+	return addr_within_section;
+}
+
+static void NTAPI nt_MmUnlockPagableImageSection(PVOID image_section_handle)
+{
+	(void)image_section_handle;
+}
+
+static void NTAPI nt_MmPageEntireDriver(PVOID addr_within_section)
+{
+	(void)addr_within_section;
+}
+
+static void NTAPI nt_MmResetDriverPaging(PVOID addr_within_section)
+{
+	(void)addr_within_section;
+}
+
+static void NTAPI nt_IoBuildPartialMdl(PMDL src_mdl, PMDL dst_mdl,
+				       PVOID va, ULONG length)
+{
+	if (!src_mdl || !dst_mdl)
+		return;
+	memset(dst_mdl, 0, sizeof(*dst_mdl));
+	dst_mdl->Size = sizeof(*dst_mdl);
+	dst_mdl->Process = src_mdl->Process;
+	dst_mdl->StartVa = (PVOID)((unsigned long)va & PAGE_MASK);
+	dst_mdl->ByteOffset = (ULONG)offset_in_page(va);
+	dst_mdl->ByteCount = length ? length : src_mdl->ByteCount;
+	dst_mdl->MdlFlags = MDL_PARTIAL | (src_mdl->MdlFlags & MDL_PAGES_LOCKED);
+	if (src_mdl->MappedSystemVa) {
+		unsigned long src_base = (unsigned long)src_mdl->StartVa + src_mdl->ByteOffset;
+		unsigned long delta = ((unsigned long)va >= src_base) ? ((unsigned long)va - src_base) : 0;
+
+		dst_mdl->MappedSystemVa = (u8 *)src_mdl->MappedSystemVa + delta;
+		dst_mdl->MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED | MDL_MAPPED_TO_SYSTEM_VA;
+	}
+}
+
+static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
+					       ULONG handle_attrs,
+					       PVOID passed_access_state,
+					       ACCESS_MASK desired_access,
+					       POBJECT_TYPE obj_type,
+					       KPROCESSOR_MODE access_mode,
+					       PHANDLE out_handle)
+{
+	HANDLE h;
+	u32 magic = 0;
+
+	(void)handle_attrs;
+	(void)passed_access_state;
+	(void)desired_access;
+	(void)access_mode;
+
+	if (!object || !out_handle)
+		return STATUS_INVALID_PARAMETER;
+	*out_handle = NULL;
+
+	if (copy_from_kernel_nofault(&magic, object, sizeof(magic)) == 0 &&
+	    magic == GB_KOBJ_STHREAD_MAGIC) {
+		struct gb_sys_thread *st = (struct gb_sys_thread *)object;
+
+		refcount_inc(&st->refcnt);
+		h = gb_khandle_alloc(GB_KHND_THREAD, NULL, st, NULL, NULL);
+		if (!h) {
+			gb_sthread_put(st);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		*out_handle = h;
+		return STATUS_SUCCESS;
+	}
+
+	if (!obj_type || obj_type == gb_ps_process_type || obj_type == gb_ps_thread_type) {
+		struct task_struct *t = (struct task_struct *)object;
+
+		get_task_struct(t);
+		h = gb_khandle_alloc(GB_KHND_PROCESS, t, NULL, NULL, NULL);
+		if (!h) {
+			put_task_struct(t);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		*out_handle = h;
+		return STATUS_SUCCESS;
+	}
+
+	return STATUS_OBJECT_TYPE_MISMATCH;
+}
+
+static NTSTATUS NTAPI nt_ObReferenceObjectByPointer(PVOID object,
+						    ACCESS_MASK desired_access,
+						    POBJECT_TYPE obj_type,
+						    KPROCESSOR_MODE access_mode)
+{
+	(void)desired_access;
+	(void)obj_type;
+	(void)access_mode;
+	if (!object)
+		return STATUS_INVALID_PARAMETER;
+	nt_ObfReferenceObject(object);
+	return STATUS_SUCCESS;
+}
+
+static LONG_PTR NTAPI nt_ObfReferenceObjectWithTag(PVOID object, ULONG tag)
+{
+	(void)tag;
+	return nt_ObfReferenceObject(object);
+}
+
+static LONG_PTR NTAPI nt_ObfDereferenceObjectWithTag(PVOID object, ULONG tag)
+{
+	(void)tag;
+	return nt_ObfDereferenceObject(object);
+}
+
+static BOOLEAN NTAPI nt_IoIs32bitProcess(PIRP irp)
+{
+	(void)irp;
+	return 0;
+}
+
+static BOOLEAN NTAPI nt_IoIsWdmVersionAvailable(UCHAR major_ver, UCHAR minor_ver)
+{
+	if (major_ver < 6)
+		return 1;
+	if (major_ver == 6 && minor_ver == 0)
+		return 1;
+	return 0;
+}
+
+static PEPROCESS NTAPI nt_IoGetRequestorProcess(PIRP irp)
+{
+	(void)irp;
+	return (PEPROCESS)current->group_leader;
+}
+
+static ULONG NTAPI nt_IoGetRequestorProcessId(PIRP irp)
+{
+	(void)irp;
+	return (ULONG)task_tgid_vnr(current);
+}
+
+/* ---------------- PushLocks, Rundown, RW Spinlocks, Guarded Mutex, SList, LookasideEx ---------------- */
+
+static void NTAPI nt_ExInitializePushLock(PEX_PUSH_LOCK push_lock)
+{
+	if (push_lock)
+		*push_lock = 0;
+}
+
+static BOOLEAN NTAPI nt_ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG flags)
+{
+	(void)flags;
+	if (!push_lock)
+		return 0;
+	return __sync_bool_compare_and_swap(push_lock, 0, 1) ? 1 : 0;
+}
+
+static void NTAPI nt_ExAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG flags)
+{
+	(void)flags;
+	if (!push_lock)
+		return;
+	while (!__sync_bool_compare_and_swap(push_lock, 0, 1)) {
+		if (in_atomic())
+			cpu_relax();
+		else
+			usleep_range(20, 80);
+	}
+}
+
+static void NTAPI nt_ExReleasePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG flags)
+{
+	(void)flags;
+	if (push_lock)
+		__sync_lock_test_and_set(push_lock, 0);
+}
+
+static void NTAPI nt_ExAcquirePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG flags)
+{
+	(void)flags;
+	if (!push_lock)
+		return;
+	for (;;) {
+		ULONG_PTR cur = READ_ONCE(*push_lock);
+
+		/* Bit 0 = exclusive lock; bits [63:4] = shared reader count */
+		if ((cur & 1ULL) == 0) {
+			if (__sync_bool_compare_and_swap(push_lock, cur, cur + 16ULL))
+				return;
+		}
+		if (in_atomic())
+			cpu_relax();
+		else
+			usleep_range(20, 80);
+	}
+}
+
+static void NTAPI nt_ExReleasePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG flags)
+{
+	(void)flags;
+	if (!push_lock)
+		return;
+	for (;;) {
+		ULONG_PTR cur = READ_ONCE(*push_lock);
+
+		if (cur < 16ULL)
+			return;
+		if (__sync_bool_compare_and_swap(push_lock, cur, cur - 16ULL))
+			return;
+	}
+}
+
+/* Rundown protection: bit 0 = rundown active, bits [63:1] = ref count */
+static void NTAPI nt_ExInitializeRundownProtection(PEX_RUNDOWN_REF ref)
+{
+	if (ref)
+		ref->Count = 0;
+}
+
+static void NTAPI nt_ExReInitializeRundownProtection(PEX_RUNDOWN_REF ref)
+{
+	if (ref)
+		__sync_lock_test_and_set(&ref->Count, 0);
+}
+
+static BOOLEAN NTAPI nt_ExAcquireRundownProtection(PEX_RUNDOWN_REF ref)
+{
+	if (!ref)
+		return 0;
+	for (;;) {
+		ULONG_PTR cur = READ_ONCE(ref->Count);
+
+		if (cur & 1ULL)
+			return 0;
+		if (__sync_bool_compare_and_swap(&ref->Count, cur, cur + 2ULL))
+			return 1;
+	}
+}
+
+static void NTAPI nt_ExReleaseRundownProtection(PEX_RUNDOWN_REF ref)
+{
+	if (!ref)
+		return;
+	for (;;) {
+		ULONG_PTR cur = READ_ONCE(ref->Count);
+
+		if ((cur & ~1ULL) == 0)
+			return;
+		if (__sync_bool_compare_and_swap(&ref->Count, cur, cur - 2ULL))
+			return;
+	}
+}
+
+static void NTAPI nt_ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF ref)
+{
+	if (!ref)
+		return;
+	__sync_fetch_and_or(&ref->Count, 1ULL);
+	while ((READ_ONCE(ref->Count) & ~1ULL) != 0) {
+		if (in_atomic())
+			cpu_relax();
+		else
+			usleep_range(50, 200);
+	}
+}
+
+static void NTAPI nt_ExRundownCompleted(PEX_RUNDOWN_REF ref)
+{
+	if (ref)
+		__sync_lock_test_and_set(&ref->Count, 1ULL);
+}
+
+/* Reader-writer EX_SPIN_LOCK: -1 = exclusive writer, >0 = reader count, 0 = unlocked */
+static void NTAPI nt_ExAcquireSpinLockExclusiveAtDpcLevel(PEX_SPIN_LOCK lock)
+{
+	if (!lock)
+		return;
+	while (!__sync_bool_compare_and_swap(lock, 0, -1))
+		cpu_relax();
+}
+
+static void NTAPI nt_ExReleaseSpinLockExclusiveFromDpcLevel(PEX_SPIN_LOCK lock)
+{
+	if (lock)
+		__sync_lock_test_and_set(lock, 0);
+}
+
+static KIRQL NTAPI nt_ExAcquireSpinLockExclusive(PEX_SPIN_LOCK lock)
+{
+	KIRQL old = nt_KfRaiseIrql(DISPATCH_LEVEL);
+
+	nt_ExAcquireSpinLockExclusiveAtDpcLevel(lock);
+	return old;
+}
+
+static void NTAPI nt_ExReleaseSpinLockExclusive(PEX_SPIN_LOCK lock, KIRQL old_irql)
+{
+	nt_ExReleaseSpinLockExclusiveFromDpcLevel(lock);
+	nt_KeLowerIrql(old_irql);
+}
+
+static void NTAPI nt_ExAcquireSpinLockSharedAtDpcLevel(PEX_SPIN_LOCK lock)
+{
+	if (!lock)
+		return;
+	for (;;) {
+		LONG cur = READ_ONCE(*lock);
+
+		if (cur >= 0 && __sync_bool_compare_and_swap(lock, cur, cur + 1))
+			return;
+		cpu_relax();
+	}
+}
+
+static void NTAPI nt_ExReleaseSpinLockSharedFromDpcLevel(PEX_SPIN_LOCK lock)
+{
+	if (lock)
+		__sync_fetch_and_sub(lock, 1);
+}
+
+static KIRQL NTAPI nt_ExAcquireSpinLockShared(PEX_SPIN_LOCK lock)
+{
+	KIRQL old = nt_KfRaiseIrql(DISPATCH_LEVEL);
+
+	nt_ExAcquireSpinLockSharedAtDpcLevel(lock);
+	return old;
+}
+
+static void NTAPI nt_ExReleaseSpinLockShared(PEX_SPIN_LOCK lock, KIRQL old_irql)
+{
+	nt_ExReleaseSpinLockSharedFromDpcLevel(lock);
+	nt_KeLowerIrql(old_irql);
+}
+
+/* FastMutexUnsafe & GuardedMutex */
+static void NTAPI nt_ExAcquireFastMutexUnsafe(PFAST_MUTEX fm)
+{
+	if (!fm)
+		return;
+	while (!__sync_bool_compare_and_swap(&fm->Count, 1, 0)) {
+		if (in_atomic())
+			cpu_relax();
+		else
+			usleep_range(50, 150);
+	}
+	fm->Owner = current;
+}
+
+static void NTAPI nt_ExReleaseFastMutexUnsafe(PFAST_MUTEX fm)
+{
+	if (!fm)
+		return;
+	fm->Owner = NULL;
+	__sync_lock_test_and_set(&fm->Count, 1);
+}
+
+static void NTAPI nt_KeInitializeGuardedMutex(PKGUARDED_MUTEX gm)
+{
+	nt_ExInitializeFastMutex(gm);
+}
+
+static void NTAPI nt_KeAcquireGuardedMutex(PKGUARDED_MUTEX gm)
+{
+	nt_ExAcquireFastMutex(gm);
+}
+
+static void NTAPI nt_KeReleaseGuardedMutex(PKGUARDED_MUTEX gm)
+{
+	nt_ExReleaseFastMutex(gm);
+}
+
+/* Interlocked Singly-Linked Lists (SLIST_HEADER: Alignment=depth, Region=head ptr) */
+static DEFINE_SPINLOCK(gb_slist_lock);
+
+static void NTAPI nt_InitializeSListHead(PSLIST_HEADER head)
+{
+	if (!head)
+		return;
+	head->Alignment = 0;
+	head->Region = 0;
+}
+
+static PSLIST_ENTRY NTAPI nt_ExpInterlockedPushEntrySList(PSLIST_HEADER head,
+							  PSLIST_ENTRY entry)
+{
+	PSLIST_ENTRY prev;
+	unsigned long flags;
+
+	if (!head || !entry)
+		return NULL;
+	spin_lock_irqsave(&gb_slist_lock, flags);
+	prev = (PSLIST_ENTRY)(uintptr_t)head->Region;
+	entry->Next = prev;
+	head->Region = (ULONGLONG)(uintptr_t)entry;
+	head->Alignment = (head->Alignment & ~0xFFFFULL) |
+			  ((head->Alignment + 1ULL) & 0xFFFFULL);
+	spin_unlock_irqrestore(&gb_slist_lock, flags);
+	return prev;
+}
+
+static PSLIST_ENTRY NTAPI nt_ExpInterlockedPopEntrySList(PSLIST_HEADER head)
+{
+	PSLIST_ENTRY top;
+	unsigned long flags;
+
+	if (!head)
+		return NULL;
+	spin_lock_irqsave(&gb_slist_lock, flags);
+	top = (PSLIST_ENTRY)(uintptr_t)head->Region;
+	if (top) {
+		head->Region = (ULONGLONG)(uintptr_t)top->Next;
+		if ((head->Alignment & 0xFFFFULL) > 0)
+			head->Alignment = (head->Alignment & ~0xFFFFULL) |
+					  ((head->Alignment - 1ULL) & 0xFFFFULL);
+	}
+	spin_unlock_irqrestore(&gb_slist_lock, flags);
+	return top;
+}
+
+static PSLIST_ENTRY NTAPI nt_ExpInterlockedFlushSList(PSLIST_HEADER head)
+{
+	PSLIST_ENTRY first;
+	unsigned long flags;
+
+	if (!head)
+		return NULL;
+	spin_lock_irqsave(&gb_slist_lock, flags);
+	first = (PSLIST_ENTRY)(uintptr_t)head->Region;
+	head->Region = 0;
+	head->Alignment &= ~0xFFFFULL;
+	spin_unlock_irqrestore(&gb_slist_lock, flags);
+	return first;
+}
+
+static USHORT NTAPI nt_ExQueryDepthSList(PSLIST_HEADER head)
+{
+	if (!head)
+		return 0;
+	return (USHORT)(READ_ONCE(head->Alignment) & 0xFFFFULL);
+}
+
+/* LookasideListEx */
+static NTSTATUS NTAPI nt_ExInitializeLookasideListEx(PLOOKASIDE_LIST_EX la,
+						     PALLOCATE_FUNCTION_EX alloc_fn,
+						     PFREE_FUNCTION_EX free_fn,
+						     ULONG pool_type,
+						     ULONG flags,
+						     SIZE_T size,
+						     ULONG tag,
+						     USHORT depth)
+{
+	(void)flags;
+	if (!la || size == 0)
+		return STATUS_INVALID_PARAMETER;
+	memset(la, 0, sizeof(*la));
+	la->AllocateEx = alloc_fn;
+	la->FreeEx = free_fn;
+	la->Type = pool_type;
+	la->Size = (ULONG)size;
+	la->Tag = tag;
+	la->MaximumDepth = depth ? depth : 4;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_ExDeleteLookasideListEx(PLOOKASIDE_LIST_EX la)
+{
+	if (la)
+		memset(la, 0, sizeof(*la));
+}
+
+static PVOID NTAPI nt_ExAllocateFromLookasideListEx(PLOOKASIDE_LIST_EX la)
+{
+	if (!la || la->Size == 0)
+		return NULL;
+	la->TotalAllocates++;
+	la->AllocateMisses++;
+	if (la->AllocateEx)
+		return la->AllocateEx(la->Type, la->Size, la->Tag, la);
+	return gb_pool_alloc_common(la->Size, la->Tag, false);
+}
+
+static void NTAPI nt_ExFreeToLookasideListEx(PLOOKASIDE_LIST_EX la, PVOID entry)
+{
+	if (!entry)
+		return;
+	if (la) {
+		la->TotalFrees++;
+		la->FreeMisses++;
+		if (la->FreeEx) {
+			la->FreeEx(entry, la);
+			return;
+		}
+	}
+	nt_ExFreePool(entry);
+}
+
+/* ExAllocateTimer / ExSetTimer / ExCancelTimer / ExDeleteTimer */
+struct gb_extimer_entry {
+	struct list_head         list;
+	struct gb_loaded_driver *owner;
+	PEXT_CALLBACK            callback;
+	PVOID                    context;
+	struct timer_list        ltimer;
+	struct work_struct       work;
+	u32                      period_ms;
+	bool                     active;
+};
+
+static DEFINE_SPINLOCK(gb_extimer_lock);
+static LIST_HEAD(gb_extimers);
+
+static void gb_extimer_work_fn(struct work_struct *w)
+{
+	struct gb_extimer_entry *et = container_of(w, struct gb_extimer_entry, work);
+
+	if (et->callback)
+		et->callback((PVOID)et, et->context);
+}
+
+static void gb_extimer_cb(struct timer_list *t)
+{
+	struct gb_extimer_entry *et = gb_from_timer(et, t, ltimer);
+
+	if (et->callback && gb_dpc_wq)
+		queue_work(gb_dpc_wq, &et->work);
+	if (et->active && et->period_ms > 0)
+		mod_timer(&et->ltimer, jiffies + msecs_to_jiffies(et->period_ms));
+	else
+		et->active = false;
+}
+
+static PVOID NTAPI nt_ExAllocateTimer(PEXT_CALLBACK callback,
+				      PVOID callback_ctx,
+				      ULONG attributes)
+{
+	struct gb_extimer_entry *et;
+	unsigned long flags;
+
+	(void)attributes;
+	et = kzalloc(sizeof(*et), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!et)
+		return NULL;
+
+	et->owner = gb_current_driver();
+	et->callback = callback;
+	et->context = callback_ctx;
+	timer_setup(&et->ltimer, gb_extimer_cb, 0);
+	INIT_WORK(&et->work, gb_extimer_work_fn);
+
+	spin_lock_irqsave(&gb_extimer_lock, flags);
+	list_add_tail(&et->list, &gb_extimers);
+	spin_unlock_irqrestore(&gb_extimer_lock, flags);
+	return (PVOID)et;
+}
+
+static BOOLEAN NTAPI nt_ExSetTimer(PVOID timer, LONGLONG due_time,
+				   LONGLONG period, PVOID parameters)
+{
+	struct gb_extimer_entry *et = (struct gb_extimer_entry *)timer;
+	bool was_active;
+	u64 usecs;
+
+	(void)parameters;
+	if (!et)
+		return 0;
+
+	was_active = et->active;
+	et->period_ms = (period > 0) ? (u32)(period / 10000LL) : 0;
+	et->active = true;
+	usecs = gb_nt_timeout_to_usecs(due_time);
+	mod_timer(&et->ltimer, jiffies + usecs_to_jiffies(usecs));
+	return was_active ? 1 : 0;
+}
+
+static BOOLEAN NTAPI nt_ExCancelTimer(PVOID timer, PVOID parameters)
+{
+	struct gb_extimer_entry *et = (struct gb_extimer_entry *)timer;
+	bool was_active;
+
+	(void)parameters;
+	if (!et)
+		return 0;
+	was_active = et->active;
+	et->active = false;
+	gb_timer_delete_sync(&et->ltimer);
+	return was_active ? 1 : 0;
+}
+
+static BOOLEAN NTAPI nt_ExDeleteTimer(PVOID timer, BOOLEAN cancel,
+				      BOOLEAN wait, PEXT_DELETE_PARAMETERS params)
+{
+	struct gb_extimer_entry *et = (struct gb_extimer_entry *)timer;
+	struct gb_extimer_entry *iter, *tmp;
+	bool found = false;
+	bool was_active = false;
+	unsigned long flags;
+
+	(void)cancel;
+	(void)wait;
+	if (!et)
+		return 0;
+
+	spin_lock_irqsave(&gb_extimer_lock, flags);
+	list_for_each_entry_safe(iter, tmp, &gb_extimers, list) {
+		if (iter == et) {
+			was_active = iter->active;
+			iter->active = false;
+			list_del(&iter->list);
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_extimer_lock, flags);
+
+	if (found) {
+		gb_timer_delete_sync(&et->ltimer);
+		cancel_work_sync(&et->work);
+		if (params && params->DeleteCallback)
+			params->DeleteCallback(params->DeleteContext);
+		kfree(et);
+	}
+	return was_active ? 1 : 0;
+}
+
+/* ExUuidCreate (RFC 4122 version 4 UUID) */
+static NTSTATUS NTAPI nt_ExUuidCreate(PGUID uuid)
+{
+	if (!uuid)
+		return STATUS_INVALID_PARAMETER;
+	get_random_bytes(uuid, sizeof(*uuid));
+	uuid->Data3 = (USHORT)((uuid->Data3 & 0x0FFFU) | 0x4000U);
+	uuid->Data4[0] = (UCHAR)((uuid->Data4[0] & 0x3FU) | 0x80U);
+	return STATUS_SUCCESS;
+}
+
+/* ExCreateCallback / ExRegisterCallback / ExUnregisterCallback / ExNotifyCallback */
+struct gb_ex_callback_obj {
+	struct list_head list;
+	char             name[128];
+	struct list_head regs;
+};
+
+struct gb_ex_callback_reg {
+	struct list_head         list;
+	struct gb_loaded_driver *owner;
+	PCALLBACK_FUNCTION       fn;
+	PVOID                    ctx;
+};
+
+static DEFINE_SPINLOCK(gb_excb_lock);
+static LIST_HEAD(gb_excb_objs);
+
+static NTSTATUS NTAPI nt_ExCreateCallback(PVOID *out_cb_obj,
+					  POBJECT_ATTRIBUTES obj_attr,
+					  BOOLEAN create,
+					  BOOLEAN allow_multiple)
+{
+	struct gb_ex_callback_obj *obj;
+	char name[128] = "";
+	unsigned long flags;
+
+	(void)allow_multiple;
+	if (!out_cb_obj)
+		return STATUS_INVALID_PARAMETER;
+	*out_cb_obj = NULL;
+
+	if (obj_attr && obj_attr->ObjectName)
+		gb_utf16_to_ascii(obj_attr->ObjectName, name, sizeof(name));
+
+	if (name[0]) {
+		spin_lock_irqsave(&gb_excb_lock, flags);
+		list_for_each_entry(obj, &gb_excb_objs, list) {
+			if (strcasecmp(obj->name, name) == 0) {
+				spin_unlock_irqrestore(&gb_excb_lock, flags);
+				*out_cb_obj = obj;
+				return STATUS_SUCCESS;
+			}
+		}
+		spin_unlock_irqrestore(&gb_excb_lock, flags);
+	}
+
+	if (!create)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	if (!obj)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	strscpy(obj->name, name, sizeof(obj->name));
+	INIT_LIST_HEAD(&obj->regs);
+
+	spin_lock_irqsave(&gb_excb_lock, flags);
+	list_add_tail(&obj->list, &gb_excb_objs);
+	spin_unlock_irqrestore(&gb_excb_lock, flags);
+
+	*out_cb_obj = obj;
+	return STATUS_SUCCESS;
+}
+
+static PVOID NTAPI nt_ExRegisterCallback(PVOID cb_obj, PCALLBACK_FUNCTION fn, PVOID ctx)
+{
+	struct gb_ex_callback_obj *obj = (struct gb_ex_callback_obj *)cb_obj;
+	struct gb_ex_callback_reg *reg;
+	unsigned long flags;
+
+	if (!obj || !fn)
+		return NULL;
+	reg = kzalloc(sizeof(*reg), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!reg)
+		return NULL;
+
+	reg->owner = gb_current_driver();
+	reg->fn = fn;
+	reg->ctx = ctx;
+
+	spin_lock_irqsave(&gb_excb_lock, flags);
+	list_add_tail(&reg->list, &obj->regs);
+	spin_unlock_irqrestore(&gb_excb_lock, flags);
+	return (PVOID)reg;
+}
+
+static void NTAPI nt_ExUnregisterCallback(PVOID cb_reg)
+{
+	struct gb_ex_callback_obj *obj;
+	struct gb_ex_callback_reg *reg, *tmp;
+	unsigned long flags;
+
+	if (!cb_reg)
+		return;
+	spin_lock_irqsave(&gb_excb_lock, flags);
+	list_for_each_entry(obj, &gb_excb_objs, list) {
+		list_for_each_entry_safe(reg, tmp, &obj->regs, list) {
+			if ((PVOID)reg == cb_reg) {
+				list_del(&reg->list);
+				spin_unlock_irqrestore(&gb_excb_lock, flags);
+				kfree(reg);
+				return;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&gb_excb_lock, flags);
+}
+
+static void NTAPI nt_ExNotifyCallback(PVOID cb_obj, PVOID arg1, PVOID arg2)
+{
+	struct gb_ex_callback_obj *obj = (struct gb_ex_callback_obj *)cb_obj;
+	struct gb_ex_callback_reg *reg;
+	PCALLBACK_FUNCTION fns[16];
+	PVOID ctxs[16];
+	size_t n = 0, i;
+	unsigned long flags;
+
+	if (!obj)
+		return;
+	spin_lock_irqsave(&gb_excb_lock, flags);
+	list_for_each_entry(reg, &obj->regs, list) {
+		if (n < ARRAY_SIZE(fns)) {
+			fns[n] = reg->fn;
+			ctxs[n] = reg->ctx;
+			n++;
+		}
+	}
+	spin_unlock_irqrestore(&gb_excb_lock, flags);
+
+	for (i = 0; i < n; i++) {
+		if (fns[i])
+			fns[i](ctxs[i], arg1, arg2);
+	}
+}
+
+/* ---------------- I/O Work Items, IRPs, Device Stack, RemoveLock, ErrorLog, Power, WMI ---------------- */
+
+struct gb_io_workitem {
+	struct work_struct      work;
+	PVOID                   io_obj;
+	PIO_WORKITEM_ROUTINE    routine;
+	PIO_WORKITEM_ROUTINE_EX routine_ex;
+	PVOID                   context;
+	bool                    is_ex;
+	bool                    heap_alloc;
+};
+
+struct gb_ex_work_wrapper {
+	struct work_struct     work;
+	PWORKER_THREAD_ROUTINE fn;
+	PVOID                  param;
+};
+
+static void gb_io_workitem_fn(struct work_struct *w)
+{
+	struct gb_io_workitem *wi = container_of(w, struct gb_io_workitem, work);
+
+	if (wi->is_ex) {
+		if (wi->routine_ex)
+			wi->routine_ex(wi->io_obj, wi->context, (PVOID)wi);
+	} else {
+		if (wi->routine)
+			wi->routine((PDEVICE_OBJECT)wi->io_obj, wi->context);
+	}
+}
+
+static void gb_ex_work_fn(struct work_struct *w)
+{
+	struct gb_ex_work_wrapper *ww = container_of(w, struct gb_ex_work_wrapper, work);
+
+	if (ww->fn)
+		ww->fn(ww->param);
+	kfree(ww);
+}
+
+static ULONG NTAPI nt_IoSizeofWorkItem(void)
+{
+	return (ULONG)sizeof(struct gb_io_workitem);
+}
+
+static void NTAPI nt_IoInitializeWorkItem(PVOID io_obj, PVOID wi_mem)
+{
+	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
+
+	if (!wi)
+		return;
+	memset(wi, 0, sizeof(*wi));
+	wi->io_obj = io_obj;
+	wi->heap_alloc = false;
+	INIT_WORK(&wi->work, gb_io_workitem_fn);
+}
+
+static void NTAPI nt_IoUninitializeWorkItem(PVOID wi_mem)
+{
+	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
+
+	if (wi)
+		flush_work(&wi->work);
+}
+
+static PVOID NTAPI nt_IoAllocateWorkItem(PDEVICE_OBJECT dev_obj)
+{
+	struct gb_io_workitem *wi;
+
+	wi = kzalloc(sizeof(*wi), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!wi)
+		return NULL;
+	wi->io_obj = (PVOID)dev_obj;
+	wi->heap_alloc = true;
+	INIT_WORK(&wi->work, gb_io_workitem_fn);
+	return (PVOID)wi;
+}
+
+static void NTAPI nt_IoFreeWorkItem(PVOID wi_mem)
+{
+	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
+
+	if (!wi)
+		return;
+	flush_work(&wi->work);
+	if (wi->heap_alloc)
+		kfree(wi);
+}
+
+static void NTAPI nt_IoQueueWorkItem(PVOID wi_mem, PIO_WORKITEM_ROUTINE routine,
+				     ULONG queue_type, PVOID context)
+{
+	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
+
+	(void)queue_type;
+	if (!wi || !routine || !gb_dpc_wq)
+		return;
+	wi->routine = routine;
+	wi->routine_ex = NULL;
+	wi->context = context;
+	wi->is_ex = false;
+	queue_work(gb_dpc_wq, &wi->work);
+}
+
+static void NTAPI nt_IoQueueWorkItemEx(PVOID wi_mem, PIO_WORKITEM_ROUTINE_EX routine,
+				       ULONG queue_type, PVOID context)
+{
+	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
+
+	(void)queue_type;
+	if (!wi || !routine || !gb_dpc_wq)
+		return;
+	wi->routine = NULL;
+	wi->routine_ex = routine;
+	wi->context = context;
+	wi->is_ex = true;
+	queue_work(gb_dpc_wq, &wi->work);
+}
+
+static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
+{
+	struct gb_ex_work_wrapper *ww;
+
+	(void)queue_type;
+	if (!item || !item->WorkerRoutine || !gb_dpc_wq)
+		return;
+	ww = kmalloc(sizeof(*ww), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!ww)
+		return;
+	INIT_WORK(&ww->work, gb_ex_work_fn);
+	ww->fn = item->WorkerRoutine;
+	ww->param = item->Parameter;
+	queue_work(gb_dpc_wq, &ww->work);
+}
+
+/* IRP Allocation, Reuse, Cancellation & Dispatch */
+static DEFINE_SPINLOCK(gb_cancel_spinlock);
+
+static void NTAPI nt_IoAcquireCancelSpinLock(KIRQL *old_irql)
+{
+	KIRQL prev = nt_KfRaiseIrql(DISPATCH_LEVEL);
+
+	spin_lock(&gb_cancel_spinlock);
+	if (old_irql)
+		*old_irql = prev;
+}
+
+static void NTAPI nt_IoReleaseCancelSpinLock(KIRQL old_irql)
+{
+	spin_unlock(&gb_cancel_spinlock);
+	nt_KeLowerIrql(old_irql);
+}
+
+static PIRP NTAPI nt_IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
+{
+	size_t total_sz;
+	u8 *mem;
+	PIRP irp;
+	PIO_STACK_LOCATION stacks;
+
+	(void)charge_quota;
+	if (stack_size <= 0)
+		stack_size = 1;
+	total_sz = sizeof(IRP) + (size_t)stack_size * sizeof(IO_STACK_LOCATION);
+	mem = kzalloc(total_sz, in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!mem)
+		return NULL;
+
+	irp = (PIRP)mem;
+	stacks = (PIO_STACK_LOCATION)(mem + sizeof(IRP));
+	irp->Type = 6; /* IO_TYPE_IRP */
+	irp->Size = (USHORT)total_sz;
+	irp->StackCount = stack_size;
+	irp->CurrentLocation = (CCHAR)(stack_size + 1);
+	irp->Tail.CurrentStackLocation = stacks + stack_size;
+	return irp;
+}
+
+static void NTAPI nt_IoFreeIrp(PIRP irp)
+{
+	kfree(irp);
+}
+
+static void NTAPI nt_IoReuseIrp(PIRP irp, NTSTATUS status)
+{
+	CCHAR stack_count;
+	USHORT size;
+	PIO_STACK_LOCATION stacks;
+
+	if (!irp)
+		return;
+	stack_count = irp->StackCount > 0 ? irp->StackCount : 1;
+	size = irp->Size;
+	memset(irp, 0, sizeof(*irp) + (size_t)stack_count * sizeof(IO_STACK_LOCATION));
+	stacks = (PIO_STACK_LOCATION)((u8 *)irp + sizeof(IRP));
+	irp->Type = 6;
+	irp->Size = size;
+	irp->StackCount = stack_count;
+	irp->CurrentLocation = (CCHAR)(stack_count + 1);
+	irp->Tail.CurrentStackLocation = stacks + stack_count;
+	irp->IoStatus.Status = status;
+}
+
+static BOOLEAN NTAPI nt_IoCancelIrp(PIRP irp)
+{
+	if (!irp)
+		return 0;
+	irp->Cancel = 1;
+	return 1;
+}
+
+static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
+{
+	PIO_STACK_LOCATION sl;
+	PDRIVER_DISPATCH fn = NULL;
+
+	if (!dev_obj || !irp)
+		return STATUS_INVALID_PARAMETER;
+	if (irp->CurrentLocation <= 1 || !irp->Tail.CurrentStackLocation) {
+		irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+		nt_IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return STATUS_INVALID_DEVICE_REQUEST;
+	}
+
+	irp->CurrentLocation--;
+	irp->Tail.CurrentStackLocation--;
+	sl = irp->Tail.CurrentStackLocation;
+	sl->DeviceObject = dev_obj;
+
+	if (dev_obj->DriverObject && sl->MajorFunction <= IRP_MJ_MAXIMUM_FUNCTION)
+		fn = dev_obj->DriverObject->MajorFunction[sl->MajorFunction];
+
+	if (fn)
+		return fn(dev_obj, irp);
+
+	irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+	irp->IoStatus.Information = 0;
+	nt_IoCompleteRequest(irp, IO_NO_INCREMENT);
+	return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static BOOLEAN NTAPI nt_IoForwardIrpSynchronously(PDEVICE_OBJECT dev_obj, PIRP irp)
+{
+	if (!dev_obj || !irp)
+		return 0;
+	nt_IofCallDriver(dev_obj, irp);
+	return 1;
+}
+
+static PIRP NTAPI nt_IoBuildDeviceIoControlRequest(ULONG ioctl_code,
+						   PDEVICE_OBJECT dev_obj,
+						   PVOID in_buf,
+						   ULONG in_len,
+						   PVOID out_buf,
+						   ULONG out_len,
+						   BOOLEAN internal_ioctl,
+						   PKEVENT event,
+						   PIO_STATUS_BLOCK iosb)
+{
+	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
+	PIRP irp = nt_IoAllocateIrp(stack_sz, 0);
+	PIO_STACK_LOCATION next_sl;
+
+	if (!irp)
+		return NULL;
+	irp->UserEvent = event;
+	irp->UserIosb = iosb;
+	irp->AssociatedIrp.SystemBuffer = in_buf ? in_buf : out_buf;
+	irp->UserBuffer = out_buf;
+
+	next_sl = irp->Tail.CurrentStackLocation - 1;
+	next_sl->MajorFunction = internal_ioctl ? IRP_MJ_INTERNAL_DEVICE_CONTROL : IRP_MJ_DEVICE_CONTROL;
+	next_sl->Parameters.DeviceIoControl.IoControlCode = ioctl_code;
+	next_sl->Parameters.DeviceIoControl.InputBufferLength = in_len;
+	next_sl->Parameters.DeviceIoControl.OutputBufferLength = out_len;
+	next_sl->Parameters.DeviceIoControl.Type3InputBuffer = in_buf;
+	return irp;
+}
+
+static PIRP NTAPI nt_IoBuildSynchronousFsdRequest(ULONG major_fn,
+						  PDEVICE_OBJECT dev_obj,
+						  PVOID buffer,
+						  ULONG length,
+						  PLARGE_INTEGER starting_offset,
+						  PKEVENT event,
+						  PIO_STATUS_BLOCK iosb)
+{
+	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
+	PIRP irp = nt_IoAllocateIrp(stack_sz, 0);
+	PIO_STACK_LOCATION next_sl;
+
+	if (!irp)
+		return NULL;
+	irp->UserEvent = event;
+	irp->UserIosb = iosb;
+	irp->AssociatedIrp.SystemBuffer = buffer;
+	irp->UserBuffer = buffer;
+
+	next_sl = irp->Tail.CurrentStackLocation - 1;
+	next_sl->MajorFunction = (uint8_t)major_fn;
+	next_sl->Parameters.ReadWrite.Length = length;
+	next_sl->Parameters.ReadWrite.ByteOffset = starting_offset ? starting_offset->QuadPart : 0;
+	return irp;
+}
+
+/* Device Stack Helpers */
+static PDEVICE_OBJECT NTAPI nt_IoAttachDeviceToDeviceStack(PDEVICE_OBJECT src_dev,
+							   PDEVICE_OBJECT target_dev)
+{
+	PDEVICE_OBJECT top = target_dev;
+
+	if (!src_dev || !target_dev)
+		return NULL;
+	while (top->AttachedDevice)
+		top = top->AttachedDevice;
+	top->AttachedDevice = src_dev;
+	src_dev->StackSize = (CCHAR)(top->StackSize + 1);
+	return top;
+}
+
+static void NTAPI nt_IoDetachDevice(PDEVICE_OBJECT target_dev)
+{
+	if (target_dev)
+		target_dev->AttachedDevice = NULL;
+}
+
+static PDEVICE_OBJECT NTAPI nt_IoGetAttachedDeviceReference(PDEVICE_OBJECT dev_obj)
+{
+	PDEVICE_OBJECT top = dev_obj;
+
+	if (!top)
+		return NULL;
+	while (top->AttachedDevice)
+		top = top->AttachedDevice;
+	top->ReferenceCount++;
+	return top;
+}
+
+static PDEVICE_OBJECT NTAPI nt_IoGetRelatedDeviceObject(PVOID file_obj)
+{
+	(void)file_obj;
+	return NULL;
+}
+
+/* IO_REMOVE_LOCK */
+static void NTAPI nt_IoInitializeRemoveLockEx(PIO_REMOVE_LOCK lock,
+					      ULONG alloc_tag,
+					      ULONG max_locked_min,
+					      ULONG high_watermark,
+					      ULONG rem_lock_size)
+{
+	(void)alloc_tag;
+	(void)max_locked_min;
+	(void)high_watermark;
+	(void)rem_lock_size;
+	if (!lock)
+		return;
+	memset(lock, 0, sizeof(*lock));
+	lock->Common.Removed = 0;
+	lock->Common.IoCount = 1;
+	nt_KeInitializeEvent(&lock->Common.RemoveEvent, NotificationEvent, 0);
+}
+
+static NTSTATUS NTAPI nt_IoAcquireRemoveLockEx(PIO_REMOVE_LOCK lock,
+					       PVOID tag,
+					       const char *file,
+					       ULONG line,
+					       ULONG rem_lock_size)
+{
+	(void)tag;
+	(void)file;
+	(void)line;
+	(void)rem_lock_size;
+	if (!lock)
+		return STATUS_INVALID_PARAMETER;
+	__sync_fetch_and_add(&lock->Common.IoCount, 1);
+	if (READ_ONCE(lock->Common.Removed)) {
+		if (__sync_sub_and_fetch(&lock->Common.IoCount, 1) == 0)
+			nt_KeSetEvent(&lock->Common.RemoveEvent, 0, 0);
+		return STATUS_DELETE_PENDING;
+	}
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_IoReleaseRemoveLockEx(PIO_REMOVE_LOCK lock, PVOID tag, ULONG rem_lock_size)
+{
+	(void)tag;
+	(void)rem_lock_size;
+	if (!lock)
+		return;
+	if (__sync_sub_and_fetch(&lock->Common.IoCount, 1) == 0)
+		nt_KeSetEvent(&lock->Common.RemoveEvent, 0, 0);
+}
+
+static void NTAPI nt_IoReleaseRemoveLockAndWaitEx(PIO_REMOVE_LOCK lock,
+						  PVOID tag,
+						  ULONG rem_lock_size)
+{
+	(void)tag;
+	(void)rem_lock_size;
+	if (!lock)
+		return;
+	WRITE_ONCE(lock->Common.Removed, 1);
+	if (__sync_sub_and_fetch(&lock->Common.IoCount, 2) > 0)
+		nt_KeWaitForSingleObject(&lock->Common.RemoveEvent, 0, KernelMode, 0, NULL);
+}
+
+/* Error Log, Power, WMI, FileSystem & Device Interface */
+static PVOID NTAPI nt_IoAllocateErrorLogEntry(PVOID io_obj, UCHAR entry_size)
+{
+	(void)io_obj;
+	if (entry_size == 0)
+		return NULL;
+	return kzalloc(entry_size, in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+}
+
+static void NTAPI nt_IoWriteErrorLogEntry(PVOID entry)
+{
+	kfree(entry);
+}
+
+static void NTAPI nt_IoFreeErrorLogEntry(PVOID entry)
+{
+	kfree(entry);
+}
+
+static NTSTATUS NTAPI nt_IoWMIRegistrationControl(PDEVICE_OBJECT dev_obj, ULONG action)
+{
+	(void)dev_obj;
+	(void)action;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_IoWMIWriteEvent(PVOID wnode_event_item)
+{
+	nt_ExFreePool(wnode_event_item);
+	return STATUS_SUCCESS;
+}
+
+static ULONG NTAPI nt_IoWMIDeviceObjectToProviderId(PDEVICE_OBJECT dev_obj)
+{
+	return (ULONG)(uintptr_t)dev_obj;
+}
+
+static NTSTATUS NTAPI nt_PoCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
+{
+	return nt_IofCallDriver(dev_obj, irp);
+}
+
+static void NTAPI nt_PoStartNextPowerIrp(PIRP irp)
+{
+	(void)irp;
+}
+
+static ULONG NTAPI nt_PoSetPowerState(PDEVICE_OBJECT dev_obj, ULONG type, ULONG state)
+{
+	(void)dev_obj;
+	(void)type;
+	return state;
+}
+
+static NTSTATUS NTAPI nt_PoRequestPowerIrp(PDEVICE_OBJECT dev_obj,
+					   UCHAR minor_fn,
+					   ULONG power_state,
+					   PVOID completion_fn,
+					   PVOID ctx,
+					   PIRP *out_irp)
+{
+	(void)dev_obj;
+	(void)minor_fn;
+	(void)power_state;
+	(void)completion_fn;
+	(void)ctx;
+	if (out_irp)
+		*out_irp = NULL;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_IoRegisterFileSystem(PDEVICE_OBJECT dev_obj)
+{
+	(void)dev_obj;
+}
+
+static void NTAPI nt_IoUnregisterFileSystem(PDEVICE_OBJECT dev_obj)
+{
+	(void)dev_obj;
+}
+
+static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
+						   const GUID *iface_class_guid,
+						   PUNICODE_STRING ref_str,
+						   PUNICODE_STRING symbolic_link_name)
+{
+	static const char stub_link[] = "\\??\\GlassboneInterface";
+	size_t nchars = sizeof(stub_link) - 1;
+	WCHAR *buf;
+
+	(void)pdo;
+	(void)iface_class_guid;
+	(void)ref_str;
+	if (!symbolic_link_name)
+		return STATUS_INVALID_PARAMETER;
+	buf = gb_pool_alloc_common((nchars + 1) * sizeof(WCHAR), 0x66496F49U, true);
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	gb_ascii_to_utf16(stub_link, buf, nchars + 1);
+	symbolic_link_name->Buffer = buf;
+	symbolic_link_name->Length = (USHORT)(nchars * sizeof(WCHAR));
+	symbolic_link_name->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link_name,
+						   BOOLEAN enable)
+{
+	(void)symbolic_link_name;
+	(void)enable;
+	return STATUS_SUCCESS;
+}
+
+/* ---------------- ETW & Windows 10/11 Feature Configuration ---------------- */
+
+static atomic64_t gb_etw_reg_seq = ATOMIC64_INIT(0x45545700ULL);
+
+static NTSTATUS NTAPI nt_EtwRegister(const GUID *provider_id,
+				     PVOID enable_cb,
+				     PVOID cb_ctx,
+				     ULONGLONG *reg_handle)
+{
+	(void)provider_id;
+	(void)enable_cb;
+	(void)cb_ctx;
+	if (!reg_handle)
+		return STATUS_INVALID_PARAMETER;
+	*reg_handle = (ULONGLONG)atomic64_inc_return(&gb_etw_reg_seq);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_EtwUnregister(ULONGLONG reg_handle)
+{
+	(void)reg_handle;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_EtwWriteTransfer(ULONGLONG reg_handle,
+					  const void *event_desc,
+					  const GUID *activity_id,
+					  const GUID *related_activity_id,
+					  ULONG user_data_count,
+					  PVOID user_data)
+{
+	(void)reg_handle;
+	(void)event_desc;
+	(void)activity_id;
+	(void)related_activity_id;
+	(void)user_data_count;
+	(void)user_data;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_EtwWrite(ULONGLONG reg_handle,
+				  const void *event_desc,
+				  const GUID *activity_id,
+				  ULONG user_data_count,
+				  PVOID user_data)
+{
+	return nt_EtwWriteTransfer(reg_handle, event_desc, activity_id, NULL,
+				   user_data_count, user_data);
+}
+
+static NTSTATUS NTAPI nt_EtwSetInformation(ULONGLONG reg_handle,
+					   ULONG info_class,
+					   PVOID info,
+					   ULONG info_len)
+{
+	(void)reg_handle;
+	(void)info_class;
+	(void)info;
+	(void)info_len;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_EtwActivityIdControl(ULONG control_code, PGUID activity_id)
+{
+	if (!activity_id)
+		return STATUS_INVALID_PARAMETER;
+	if (control_code == 3 || control_code == 4) /* CREATE_ID / CREATE_SET_ID */
+		return nt_ExUuidCreate(activity_id);
+	memset(activity_id, 0, sizeof(*activity_id));
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlQueryFeatureConfiguration(ULONG feature_id,
+						      ULONG config_type,
+						      ULONGLONG *change_stamp,
+						      PVOID feature_config)
+{
+	(void)feature_id;
+	(void)config_type;
+	if (change_stamp)
+		*change_stamp = 1ULL;
+	if (feature_config)
+		memset(feature_config, 0, 12);
+	return STATUS_NOT_FOUND;
+}
+
+static ULONGLONG NTAPI nt_RtlQueryFeatureConfigurationChangeStamp(void)
+{
+	return 1ULL;
+}
+
+static NTSTATUS NTAPI nt_RtlRegisterFeatureConfigurationChangeNotification(PVOID cb,
+									   PVOID ctx,
+									   ULONGLONG *stamp,
+									   PVOID *out_reg)
+{
+	(void)cb;
+	(void)ctx;
+	if (stamp)
+		*stamp = 1ULL;
+	if (out_reg)
+		*out_reg = &gb_type_event_obj;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_RtlUnregisterFeatureConfigurationChangeNotification(PVOID reg)
+{
+	(void)reg;
+}
+
+static NTSTATUS NTAPI nt_RtlRegisterFeatureUsageProvider(PVOID provider, PVOID *out_reg)
+{
+	(void)provider;
+	if (out_reg)
+		*out_reg = &gb_type_event_obj;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_RtlUnregisterFeatureUsageProvider(PVOID reg)
+{
+	(void)reg;
+}
+
+static NTSTATUS NTAPI nt_RtlArmFeatureUsageProviderFlushNotification(PVOID reg, PVOID cb, PVOID ctx)
+{
+	(void)reg;
+	(void)cb;
+	(void)ctx;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlRecordFeatureUsage(PVOID report, ULONG count)
+{
+	(void)report;
+	(void)count;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlNotifyFeatureUsage(PVOID report)
+{
+	(void)report;
+	return STATUS_SUCCESS;
+}
+
+/* ---------------- RTL Extended Strings, GUIDs, BitMaps, Security Descriptors & Registry ---------------- */
+
+static BOOLEAN NTAPI nt_RtlPrefixUnicodeString(const UNICODE_STRING *prefix,
+					       const UNICODE_STRING *str,
+					       BOOLEAN case_insensitive)
+{
+	USHORT n, i;
+
+	if (!prefix || !str)
+		return 0;
+	if (prefix->Length == 0)
+		return 1;
+	if (!prefix->Buffer || !str->Buffer || prefix->Length > str->Length)
+		return 0;
+
+	n = prefix->Length / sizeof(WCHAR);
+	for (i = 0; i < n; i++) {
+		WCHAR c1 = prefix->Buffer[i];
+		WCHAR c2 = str->Buffer[i];
+
+		if (case_insensitive) {
+			c1 = gb_upcase_wchar(c1);
+			c2 = gb_upcase_wchar(c2);
+		}
+		if (c1 != c2)
+			return 0;
+	}
+	return 1;
+}
+
+static NTSTATUS NTAPI nt_RtlAppendUnicodeStringToString(PUNICODE_STRING dst,
+							const UNICODE_STRING *src)
+{
+	if (!dst)
+		return STATUS_INVALID_PARAMETER;
+	if (!src || src->Length == 0)
+		return STATUS_SUCCESS;
+	if (!dst->Buffer || !src->Buffer)
+		return STATUS_INVALID_PARAMETER;
+	if ((ULONG)dst->Length + (ULONG)src->Length > dst->MaximumLength)
+		return STATUS_BUFFER_TOO_SMALL;
+
+	memcpy((u8 *)dst->Buffer + dst->Length, src->Buffer, src->Length);
+	dst->Length = (USHORT)(dst->Length + src->Length);
+	if ((ULONG)dst->Length + sizeof(WCHAR) <= dst->MaximumLength)
+		dst->Buffer[dst->Length / sizeof(WCHAR)] = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlAppendUnicodeToString(PUNICODE_STRING dst, const WCHAR *src)
+{
+	UNICODE_STRING tmp;
+
+	if (!src)
+		return STATUS_SUCCESS;
+	nt_RtlInitUnicodeString(&tmp, src);
+	return nt_RtlAppendUnicodeStringToString(dst, &tmp);
+}
+
+static NTSTATUS NTAPI nt_RtlUnicodeStringToInteger(const UNICODE_STRING *str,
+						   ULONG base,
+						   PULONG value)
+{
+	USHORT i = 0, n;
+	ULONG acc = 0;
+	bool neg = false;
+
+	if (!str || !value)
+		return STATUS_INVALID_PARAMETER;
+	*value = 0;
+	if (!str->Buffer || str->Length == 0)
+		return STATUS_SUCCESS;
+
+	n = str->Length / sizeof(WCHAR);
+	while (i < n && (str->Buffer[i] == ' ' || str->Buffer[i] == '\t'))
+		i++;
+	if (i < n && (str->Buffer[i] == '+' || str->Buffer[i] == '-')) {
+		neg = (str->Buffer[i] == '-');
+		i++;
+	}
+	if (base == 0) {
+		base = 10;
+		if (i + 1 < n && str->Buffer[i] == '0') {
+			WCHAR p = str->Buffer[i + 1];
+
+			if (p == 'x' || p == 'X') {
+				base = 16;
+				i += 2;
+			} else if (p == 'o' || p == 'O') {
+				base = 8;
+				i += 2;
+			} else if (p == 'b' || p == 'B') {
+				base = 2;
+				i += 2;
+			}
+		}
+	}
+	if (base != 2 && base != 8 && base != 10 && base != 16)
+		return STATUS_INVALID_PARAMETER;
+
+	for (; i < n; i++) {
+		WCHAR c = str->Buffer[i];
+		ULONG d;
+
+		if (c >= '0' && c <= '9')
+			d = (ULONG)(c - '0');
+		else if (c >= 'a' && c <= 'f')
+			d = (ULONG)(c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F')
+			d = (ULONG)(c - 'A' + 10);
+		else
+			break;
+		if (d >= base)
+			break;
+		acc = acc * base + d;
+	}
+	*value = neg ? (ULONG)(-(LONG)acc) : acc;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlIntegerToUnicodeString(ULONG value,
+						   ULONG base,
+						   PUNICODE_STRING str)
+{
+	static const char digits[] = "0123456789ABCDEF";
+	char tmp[36];
+	int n = 0, i;
+
+	if (!str || !str->Buffer)
+		return STATUS_INVALID_PARAMETER;
+	if (base == 0)
+		base = 10;
+	if (base != 2 && base != 8 && base != 10 && base != 16)
+		return STATUS_INVALID_PARAMETER;
+
+	if (value == 0) {
+		tmp[n++] = '0';
+	} else {
+		while (value > 0 && n < (int)sizeof(tmp)) {
+			tmp[n++] = digits[value % base];
+			value /= base;
+		}
+	}
+	if ((ULONG)n * sizeof(WCHAR) > str->MaximumLength)
+		return STATUS_BUFFER_OVERFLOW;
+
+	for (i = 0; i < n; i++)
+		str->Buffer[i] = (WCHAR)(unsigned char)tmp[n - 1 - i];
+	str->Length = (USHORT)(n * sizeof(WCHAR));
+	if ((ULONG)(n + 1) * sizeof(WCHAR) <= str->MaximumLength)
+		str->Buffer[n] = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlStringFromGUID(const GUID *guid, PUNICODE_STRING out_str)
+{
+	char ascii[40];
+	WCHAR *buf;
+
+	if (!guid || !out_str)
+		return STATUS_INVALID_PARAMETER;
+	snprintf(ascii, sizeof(ascii),
+		 "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+		 guid->Data1, guid->Data2, guid->Data3,
+		 guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3],
+		 guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7]);
+	buf = gb_pool_alloc_common(39 * sizeof(WCHAR), 0x44495547U, true);
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	gb_ascii_to_utf16(ascii, buf, 39);
+	out_str->Buffer = buf;
+	out_str->Length = 38 * sizeof(WCHAR);
+	out_str->MaximumLength = 39 * sizeof(WCHAR);
+	return STATUS_SUCCESS;
+}
+
+static int gb_hex_val(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static bool gb_parse_hex_u32(const char *s, int n, u32 *out)
+{
+	u32 v = 0;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		int d = gb_hex_val(s[i]);
+
+		if (d < 0)
+			return false;
+		v = (v << 4) | (u32)d;
+	}
+	*out = v;
+	return true;
+}
+
+static NTSTATUS NTAPI nt_RtlGUIDFromString(const UNICODE_STRING *str, PGUID guid)
+{
+	char a[48];
+	u32 d1, d2, d3, b;
+	int i;
+
+	if (!str || !guid)
+		return STATUS_INVALID_PARAMETER;
+	if (gb_utf16_to_ascii(str, a, sizeof(a)) < 38)
+		return STATUS_INVALID_PARAMETER;
+	if (a[0] != '{' || a[9] != '-' || a[14] != '-' || a[19] != '-' || a[24] != '-' || a[37] != '}')
+		return STATUS_INVALID_PARAMETER;
+
+	if (!gb_parse_hex_u32(a + 1, 8, &d1) ||
+	    !gb_parse_hex_u32(a + 10, 4, &d2) ||
+	    !gb_parse_hex_u32(a + 15, 4, &d3))
+		return STATUS_INVALID_PARAMETER;
+
+	guid->Data1 = d1;
+	guid->Data2 = (USHORT)d2;
+	guid->Data3 = (USHORT)d3;
+
+	if (!gb_parse_hex_u32(a + 20, 2, &b))
+		return STATUS_INVALID_PARAMETER;
+	guid->Data4[0] = (UCHAR)b;
+	if (!gb_parse_hex_u32(a + 22, 2, &b))
+		return STATUS_INVALID_PARAMETER;
+	guid->Data4[1] = (UCHAR)b;
+	for (i = 0; i < 6; i++) {
+		if (!gb_parse_hex_u32(a + 25 + i * 2, 2, &b))
+			return STATUS_INVALID_PARAMETER;
+		guid->Data4[2 + i] = (UCHAR)b;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* RTL_BITMAP */
+static void NTAPI nt_RtlInitializeBitMap(PRTL_BITMAP bm, PULONG buf, ULONG size_bits)
+{
+	if (!bm)
+		return;
+	bm->SizeOfBitMap = size_bits;
+	bm->Buffer = buf;
+}
+
+static void NTAPI nt_RtlClearAllBits(PRTL_BITMAP bm)
+{
+	if (!bm || !bm->Buffer || bm->SizeOfBitMap == 0)
+		return;
+	memset(bm->Buffer, 0, ((size_t)bm->SizeOfBitMap + 31) / 32 * sizeof(ULONG));
+}
+
+static void NTAPI nt_RtlSetAllBits(PRTL_BITMAP bm)
+{
+	if (!bm || !bm->Buffer || bm->SizeOfBitMap == 0)
+		return;
+	memset(bm->Buffer, 0xFF, ((size_t)bm->SizeOfBitMap + 31) / 32 * sizeof(ULONG));
+}
+
+static void NTAPI nt_RtlSetBit(PRTL_BITMAP bm, ULONG bit)
+{
+	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
+		return;
+	bm->Buffer[bit >> 5] |= (1U << (bit & 31));
+}
+
+static void NTAPI nt_RtlClearBit(PRTL_BITMAP bm, ULONG bit)
+{
+	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
+		return;
+	bm->Buffer[bit >> 5] &= ~(1U << (bit & 31));
+}
+
+static BOOLEAN NTAPI nt_RtlTestBit(const RTL_BITMAP *bm, ULONG bit)
+{
+	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
+		return 0;
+	return (bm->Buffer[bit >> 5] & (1U << (bit & 31))) ? 1 : 0;
+}
+
+static ULONG NTAPI nt_RtlNumberOfSetBits(const RTL_BITMAP *bm)
+{
+	ULONG i, count = 0;
+
+	if (!bm || !bm->Buffer)
+		return 0;
+	for (i = 0; i < bm->SizeOfBitMap; i++) {
+		if (bm->Buffer[i >> 5] & (1U << (i & 31)))
+			count++;
+	}
+	return count;
+}
+
+static ULONG NTAPI nt_RtlFindClearBitsAndSet(PRTL_BITMAP bm, ULONG num_to_find, ULONG hint_index)
+{
+	ULONG start, i, run = 0;
+
+	if (!bm || !bm->Buffer || num_to_find == 0 || num_to_find > bm->SizeOfBitMap)
+		return 0xFFFFFFFFU;
+	start = (hint_index < bm->SizeOfBitMap) ? hint_index : 0;
+
+	for (i = 0; i < bm->SizeOfBitMap; i++) {
+		ULONG idx = (start + i) % bm->SizeOfBitMap;
+
+		if (idx == 0)
+			run = 0;
+		if (!nt_RtlTestBit(bm, idx)) {
+			run++;
+			if (run == num_to_find) {
+				ULONG base = idx + 1 - num_to_find;
+				ULONG k;
+
+				for (k = 0; k < num_to_find; k++)
+					nt_RtlSetBit(bm, base + k);
+				return base;
+			}
+		} else {
+			run = 0;
+		}
+	}
+	return 0xFFFFFFFFU;
+}
+
+/* Security Descriptors, ACLs & SIDs */
+static ULONG NTAPI nt_RtlLengthRequiredSid(ULONG sub_auth_count)
+{
+	return (ULONG)(offsetof(SID, SubAuthority) + sub_auth_count * sizeof(ULONG));
+}
+
+static ULONG NTAPI nt_RtlLengthSid(PSID sid)
+{
+	if (!sid)
+		return 0;
+	return nt_RtlLengthRequiredSid(sid->SubAuthorityCount);
+}
+
+static NTSTATUS NTAPI nt_RtlInitializeSid(PSID sid,
+					  PSID_IDENTIFIER_AUTHORITY ident_auth,
+					  UCHAR sub_auth_count)
+{
+	if (!sid || !ident_auth || sub_auth_count > 15)
+		return STATUS_INVALID_PARAMETER;
+	sid->Revision = SID_REVISION;
+	sid->SubAuthorityCount = sub_auth_count;
+	memcpy(&sid->IdentifierAuthority, ident_auth, sizeof(*ident_auth));
+	return STATUS_SUCCESS;
+}
+
+static PULONG NTAPI nt_RtlSubAuthoritySid(PSID sid, ULONG sub_auth_idx)
+{
+	if (!sid)
+		return NULL;
+	return &sid->SubAuthority[sub_auth_idx];
+}
+
+static BOOLEAN NTAPI nt_RtlEqualSid(PSID s1, PSID s2)
+{
+	ULONG len1, len2;
+
+	if (!s1 || !s2)
+		return 0;
+	len1 = nt_RtlLengthSid(s1);
+	len2 = nt_RtlLengthSid(s2);
+	if (len1 != len2 || len1 == 0)
+		return 0;
+	return memcmp(s1, s2, len1) == 0 ? 1 : 0;
+}
+
+static NTSTATUS NTAPI nt_RtlCreateSecurityDescriptor(PSECURITY_DESCRIPTOR sd, ULONG revision)
+{
+	if (!sd)
+		return STATUS_INVALID_PARAMETER;
+	if (revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_REVISION_MISMATCH;
+	memset(sd, 0, sizeof(*sd));
+	sd->Revision = SECURITY_DESCRIPTOR_REVISION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlSetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
+						      BOOLEAN dacl_present,
+						      PACL dacl,
+						      BOOLEAN dacl_defaulted)
+{
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	if (sd->Control & SE_SELF_RELATIVE)
+		return STATUS_BAD_DESCRIPTOR_FORMAT;
+	if (dacl_present) {
+		sd->Control |= SE_DACL_PRESENT;
+		sd->Dacl = dacl;
+		if (dacl_defaulted)
+			sd->Control |= SE_DACL_DEFAULTED;
+		else
+			sd->Control &= ~SE_DACL_DEFAULTED;
+	} else {
+		sd->Control &= ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED);
+		sd->Dacl = NULL;
+	}
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlGetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
+						      BOOLEAN *dacl_present,
+						      PACL *dacl,
+						      BOOLEAN *dacl_defaulted)
+{
+	if (!sd || !dacl_present || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	if (sd->Control & SE_DACL_PRESENT) {
+		*dacl_present = 1;
+		if (dacl)
+			*dacl = sd->Dacl;
+		if (dacl_defaulted)
+			*dacl_defaulted = (sd->Control & SE_DACL_DEFAULTED) ? 1 : 0;
+	} else {
+		*dacl_present = 0;
+		if (dacl)
+			*dacl = NULL;
+		if (dacl_defaulted)
+			*dacl_defaulted = 0;
+	}
+	return STATUS_SUCCESS;
+}
+
+static ULONG NTAPI nt_RtlLengthSecurityDescriptor(PSECURITY_DESCRIPTOR sd)
+{
+	ULONG total = sizeof(SECURITY_DESCRIPTOR);
+
+	if (!sd)
+		return 0;
+	if (!(sd->Control & SE_SELF_RELATIVE)) {
+		if (sd->Owner)
+			total += nt_RtlLengthSid((PSID)sd->Owner);
+		if (sd->Group)
+			total += nt_RtlLengthSid((PSID)sd->Group);
+		if (sd->Dacl)
+			total += sd->Dacl->AclSize;
+		if (sd->Sacl)
+			total += sd->Sacl->AclSize;
+	}
+	return total;
+}
+
+static NTSTATUS NTAPI nt_RtlCreateAcl(PACL acl, ULONG acl_len, ULONG acl_rev)
+{
+	if (!acl || acl_len < sizeof(ACL) || acl_len > 0xFFFFU)
+		return STATUS_INVALID_PARAMETER;
+	if (acl_rev < ACL_REVISION)
+		return STATUS_REVISION_MISMATCH;
+	memset(acl, 0, acl_len);
+	acl->AclRevision = (UCHAR)acl_rev;
+	acl->AclSize = (USHORT)acl_len;
+	acl->AceCount = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
+						ACCESS_MASK access_mask, PSID sid)
+{
+	ULONG sid_len, ace_size;
+	size_t off;
+	USHORT i;
+	PACCESS_ALLOWED_ACE ace;
+
+	(void)ace_rev;
+	if (!acl || !sid)
+		return STATUS_INVALID_PARAMETER;
+	sid_len = nt_RtlLengthSid(sid);
+	ace_size = ALIGN((ULONG)(offsetof(ACCESS_ALLOWED_ACE, SidStart) + sid_len), 4);
+
+	off = sizeof(ACL);
+	for (i = 0; i < acl->AceCount; i++) {
+		PACE_HEADER hdr;
+
+		if (off + sizeof(ACE_HEADER) > acl->AclSize)
+			return STATUS_INVALID_ACL;
+		hdr = (PACE_HEADER)((u8 *)acl + off);
+		if (hdr->AceSize < sizeof(ACE_HEADER) || off + hdr->AceSize > acl->AclSize)
+			return STATUS_INVALID_ACL;
+		off += hdr->AceSize;
+	}
+
+	if (off + ace_size > acl->AclSize)
+		return STATUS_ALLOTTED_SPACE_EXCEEDED;
+
+	ace = (PACCESS_ALLOWED_ACE)((u8 *)acl + off);
+	ace->Header.AceType = ACCESS_ALLOWED_ACE_TYPE;
+	ace->Header.AceFlags = 0;
+	ace->Header.AceSize = (USHORT)ace_size;
+	ace->Mask = access_mask;
+	memcpy(&ace->SidStart, sid, sid_len);
+	acl->AceCount++;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlQueryRegistryValuesEx(ULONG relative_to,
+						  const WCHAR *path,
+						  PRTL_QUERY_REGISTRY_TABLE query_table,
+						  PVOID context,
+						  PVOID environment)
+{
+	return nt_RtlQueryRegistryValues(relative_to, path, query_table, context, environment);
+}
+
+static NTSTATUS NTAPI nt_RtlWriteRegistryValue(ULONG relative_to,
+					       const WCHAR *path,
+					       const WCHAR *value_name,
+					       ULONG value_type,
+					       PVOID value_data,
+					       ULONG value_len)
+{
+	(void)relative_to;
+	(void)path;
+	(void)value_name;
+	(void)value_type;
+	(void)value_data;
+	(void)value_len;
+	return STATUS_SUCCESS;
+}
+
+/* ---------------- Additional Zw* Executive Calls (File, Registry, Event, Wait) ---------------- */
+
+static NTSTATUS NTAPI nt_ZwOpenFile(PHANDLE file_handle,
+				    ACCESS_MASK desired_access,
+				    POBJECT_ATTRIBUTES obj_attr,
+				    PIO_STATUS_BLOCK iosb,
+				    ULONG share_access,
+				    ULONG open_opts)
+{
+	return nt_ZwCreateFile(file_handle, desired_access, obj_attr, iosb,
+			       NULL, 0, share_access, 1 /* FILE_OPEN */,
+			       open_opts, NULL, 0);
+}
+
+static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle,
+						PIO_STATUS_BLOCK iosb,
+						PVOID file_info,
+						ULONG length,
+						ULONG info_class)
+{
+	struct gb_khandle_entry *ent;
+	struct file *filp = NULL;
+	struct inode *inode;
+	unsigned long flags;
+	NTSTATUS st = STATUS_INVALID_INFO_CLASS;
+	ULONG written = 0;
+
+	if (!file_info)
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	ent = gb_khandle_find_locked(file_handle);
+	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
+		filp = get_file(ent->filp);
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+	if (!filp)
+		return STATUS_INVALID_HANDLE;
+
+	inode = file_inode(filp);
+	switch (info_class) {
+	case 4: { /* FileBasicInformation */
+		FILE_BASIC_INFORMATION bi;
+
+		if (length < sizeof(bi)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&bi, 0, sizeof(bi));
+		bi.FileAttributes = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
+		memcpy(file_info, &bi, sizeof(bi));
+		written = sizeof(bi);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 5: { /* FileStandardInformation */
+		FILE_STANDARD_INFORMATION si;
+		loff_t sz = i_size_read(inode);
+
+		if (length < sizeof(si)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&si, 0, sizeof(si));
+		si.EndOfFile.QuadPart = (LONGLONG)sz;
+		si.AllocationSize.QuadPart = (LONGLONG)ALIGN((u64)sz, 4096ULL);
+		si.NumberOfLinks = inode->i_nlink;
+		si.Directory = S_ISDIR(inode->i_mode) ? 1 : 0;
+		memcpy(file_info, &si, sizeof(si));
+		written = sizeof(si);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 14: { /* FilePositionInformation */
+		FILE_POSITION_INFORMATION pi;
+
+		if (length < sizeof(pi)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		pi.CurrentByteOffset.QuadPart = (LONGLONG)filp->f_pos;
+		memcpy(file_info, &pi, sizeof(pi));
+		written = sizeof(pi);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	default:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	}
+
+	fput(filp);
+	if (iosb) {
+		iosb->Status = st;
+		iosb->Information = written;
+	}
+	return st;
+}
+
+static NTSTATUS NTAPI nt_ZwCreateKey(PHANDLE key_handle,
+				     ACCESS_MASK desired_access,
+				     POBJECT_ATTRIBUTES obj_attr,
+				     ULONG title_index,
+				     PUNICODE_STRING class_str,
+				     ULONG create_opts,
+				     PULONG disposition)
+{
+	NTSTATUS st;
+
+	(void)title_index;
+	(void)class_str;
+	(void)create_opts;
+	st = nt_ZwOpenKey(key_handle, desired_access, obj_attr);
+	if (NT_SUCCESS(st) && disposition)
+		*disposition = 2; /* REG_OPENED_EXISTING_KEY */
+	return st;
+}
+
+static NTSTATUS NTAPI nt_ZwSetValueKey(HANDLE key_handle,
+				       PUNICODE_STRING value_name,
+				       ULONG title_index,
+				       ULONG type,
+				       PVOID data,
+				       ULONG data_size)
+{
+	struct gb_khandle_entry *ent;
+	unsigned long flags;
+
+	(void)value_name;
+	(void)title_index;
+	(void)type;
+	(void)data;
+	(void)data_size;
+
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	ent = gb_khandle_find_locked(key_handle);
+	if (!ent || ent->kind != GB_KHND_REGKEY) {
+		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		return STATUS_INVALID_HANDLE;
+	}
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_ZwEnumerateKey(HANDLE key_handle,
+					ULONG index,
+					ULONG info_class,
+					PVOID key_info,
+					ULONG length,
+					PULONG result_len)
+{
+	(void)key_handle;
+	(void)index;
+	(void)info_class;
+	(void)key_info;
+	(void)length;
+	if (result_len)
+		*result_len = 0;
+	return STATUS_NO_MORE_ENTRIES;
+}
+
+static NTSTATUS NTAPI nt_ZwEnumerateValueKey(HANDLE key_handle,
+					     ULONG index,
+					     ULONG info_class,
+					     PVOID val_info,
+					     ULONG length,
+					     PULONG result_len)
+{
+	(void)key_handle;
+	(void)index;
+	(void)info_class;
+	(void)val_info;
+	(void)length;
+	if (result_len)
+		*result_len = 0;
+	return STATUS_NO_MORE_ENTRIES;
+}
+
+static NTSTATUS NTAPI nt_ZwDeleteValueKey(HANDLE key_handle, PUNICODE_STRING value_name)
+{
+	(void)key_handle;
+	(void)value_name;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_ZwDeleteKey(HANDLE key_handle)
+{
+	(void)key_handle;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_ZwQueryKey(HANDLE key_handle,
+				    ULONG info_class,
+				    PVOID key_info,
+				    ULONG length,
+				    PULONG result_len)
+{
+	(void)key_handle;
+	(void)info_class;
+	if (result_len)
+		*result_len = 0;
+	if (key_info && length > 0)
+		memset(key_info, 0, length);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_ZwCreateEvent(PHANDLE event_handle,
+				       ACCESS_MASK desired_access,
+				       POBJECT_ATTRIBUTES obj_attr,
+				       ULONG event_type,
+				       BOOLEAN initial_state)
+{
+	struct gb_khandle_entry *ent;
+	PKEVENT ev;
+	unsigned long flags;
+	u64 h;
+
+	(void)desired_access;
+	(void)obj_attr;
+	if (!event_handle)
+		return STATUS_INVALID_PARAMETER;
+	*event_handle = NULL;
+
+	ev = kzalloc(sizeof(*ev), GFP_KERNEL);
+	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
+	if (!ev || !ent) {
+		kfree(ev);
+		kfree(ent);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	nt_KeInitializeEvent(ev, event_type, initial_state);
+
+	ent->kind = GB_KHND_EVENT;
+	ent->owner = gb_current_driver();
+	ent->kevent = ev;
+
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	h = gb_next_khandle;
+	gb_next_khandle += 4ULL;
+	ent->handle = h;
+	list_add_tail(&ent->list, &gb_khandles);
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+	*event_handle = (HANDLE)(uintptr_t)h;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_ZwWaitForSingleObject(HANDLE handle,
+					       BOOLEAN alertable,
+					       PLARGE_INTEGER timeout)
+{
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = nt_ObReferenceObjectByHandle(handle, 0, NULL, KernelMode, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = nt_KeWaitForSingleObject(obj, 0, KernelMode, alertable, timeout);
+	nt_ObfDereferenceObject(obj);
+	return st;
+}
+
+/* ---------------- Extended fltmgr.sys & ndis.sys Shims ---------------- */
+
+static NTSTATUS NTAPI flt_FltAllocateContext(PVOID filter, ULONG ctx_type,
+					     SIZE_T ctx_size, ULONG pool_type,
+					     PVOID *out_ctx)
+{
+	(void)filter;
+	(void)ctx_type;
+	(void)pool_type;
+	if (!out_ctx || ctx_size == 0)
+		return STATUS_INVALID_PARAMETER;
+	*out_ctx = gb_pool_alloc_common(ctx_size, 0x78436C46U, true);
+	return *out_ctx ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static void NTAPI flt_FltReleaseContext(PVOID ctx)
+{
+	nt_ExFreePool(ctx);
+}
+
+static NTSTATUS NTAPI flt_FltObjectReference(PVOID flt_obj)
+{
+	(void)flt_obj;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI flt_FltObjectDereference(PVOID flt_obj)
+{
+	(void)flt_obj;
+}
+
+static NTSTATUS NTAPI flt_FltClose(HANDLE file_handle)
+{
+	return nt_ZwClose(file_handle);
+}
+
+static NTSTATUS NTAPI flt_FltGetFileNameInformationUnsafe(PVOID file_obj,
+							  PVOID instance,
+							  ULONG name_options,
+							  PVOID *out_info)
+{
+	(void)file_obj;
+	(void)instance;
+	(void)name_options;
+	if (out_info)
+		*out_info = NULL;
+	return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS NTAPI flt_FltQueryInformationFile(PVOID instance,
+						  PVOID file_obj,
+						  PVOID file_info,
+						  ULONG length,
+						  ULONG info_class,
+						  PULONG len_returned)
+{
+	(void)instance;
+	(void)file_obj;
+	(void)file_info;
+	(void)length;
+	(void)info_class;
+	if (len_returned)
+		*len_returned = 0;
+	return STATUS_NOT_IMPLEMENTED;
+}
+
+static NTSTATUS NTAPI flt_FltSetInstanceContext(PVOID instance, ULONG flags,
+						PVOID new_ctx, PVOID *old_ctx)
+{
+	(void)instance;
+	(void)flags;
+	(void)new_ctx;
+	if (old_ctx)
+		*old_ctx = NULL;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI flt_FltGetInstanceContext(PVOID instance, PVOID *out_ctx)
+{
+	(void)instance;
+	if (out_ctx)
+		*out_ctx = NULL;
+	return STATUS_NOT_FOUND;
+}
+
+static void NTAPI ndis_NdisInitializeEvent(PKEVENT event)
+{
+	nt_KeInitializeEvent(event, NotificationEvent, 0);
+}
+
+static void NTAPI ndis_NdisSetEvent(PKEVENT event)
+{
+	nt_KeSetEvent(event, 0, 0);
+}
+
+static void NTAPI ndis_NdisResetEvent(PKEVENT event)
+{
+	nt_KeResetEvent(event);
+}
+
+static BOOLEAN NTAPI ndis_NdisWaitEvent(PKEVENT event, ULONG ms_to_wait)
+{
+	LARGE_INTEGER timeout;
+	PLARGE_INTEGER ptimeout = NULL;
+
+	if (ms_to_wait > 0) {
+		timeout.QuadPart = -((LONGLONG)ms_to_wait * 10000LL);
+		ptimeout = &timeout;
+	}
+	return nt_KeWaitForSingleObject(event, 0, KernelMode, 0, ptimeout) == STATUS_WAIT_0 ? 1 : 0;
+}
+
+static PVOID NTAPI ndis_NdisAllocateRWLock(HANDLE ndis_handle)
+{
+	(void)ndis_handle;
+	return gb_pool_alloc_common(sizeof(EX_SPIN_LOCK), 0x7752644EU, true);
+}
+
+static void NTAPI ndis_NdisFreeRWLock(PVOID lock)
+{
+	nt_ExFreePool(lock);
+}
+
+static void NTAPI ndis_NdisAcquireRWLockRead(PVOID lock, PVOID lock_state, ULONG flags)
+{
+	(void)lock_state;
+	(void)flags;
+	nt_ExAcquireSpinLockSharedAtDpcLevel((PEX_SPIN_LOCK)lock);
+}
+
+static void NTAPI ndis_NdisAcquireRWLockWrite(PVOID lock, PVOID lock_state, ULONG flags)
+{
+	(void)lock_state;
+	(void)flags;
+	nt_ExAcquireSpinLockExclusiveAtDpcLevel((PEX_SPIN_LOCK)lock);
+}
+
+static void NTAPI ndis_NdisReleaseRWLock(PVOID lock, PVOID lock_state)
+{
+	PEX_SPIN_LOCK sl = (PEX_SPIN_LOCK)lock;
+
+	(void)lock_state;
+	if (!sl)
+		return;
+	if (READ_ONCE(*sl) < 0)
+		nt_ExReleaseSpinLockExclusiveFromDpcLevel(sl);
+	else
+		nt_ExReleaseSpinLockSharedFromDpcLevel(sl);
+}
+
 /* ---------------- Export Lookup Tables ---------------- */
 
 struct nt_export_entry {
@@ -4461,6 +7474,227 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "__security_check_cookie",            (void *)nt_security_check_cookie },
 	{ "__chkstk",                           (void *)nt_chkstk },
 	{ "___chkstk_ms",                       (void *)nt_chkstk },
+	{ "__C_specific_handler",               (void *)nt_C_specific_handler },
+	{ "__GSHandlerCheck",                   (void *)nt_GSHandlerCheck },
+	{ "_purecall",                          (void *)nt_purecall },
+
+	/* Kernel Global Data Exports */
+	{ "NtBuildNumber",                      (void *)&gb_nt_build_number },
+	{ "KdDebuggerEnabled",                  (void *)&gb_kd_debugger_enabled },
+	{ "KdDebuggerNotPresent",               (void *)&gb_kd_debugger_not_present },
+	{ "KeNumberProcessors",                 (void *)&gb_ke_number_processors },
+	{ "MmUserProbeAddress",                 (void *)&gb_mm_user_probe_address },
+	{ "IoDeviceObjectType",                 (void *)&gb_io_device_type },
+	{ "IoDriverObjectType",                 (void *)&gb_io_driver_type },
+	{ "ExSemaphoreObjectType",              (void *)&gb_ex_semaphore_type },
+	{ "PsInitialSystemProcess",             (void *)&gb_ps_initial_system_process },
+	{ "InitSafeBootMode",                   (void *)&gb_init_safe_boot_mode },
+
+	/* Wide-Char Formatting & Extended Kernel CRT */
+	{ "_vsnwprintf",                        (void *)nt_vsnwprintf },
+	{ "_snwprintf",                         (void *)nt_snwprintf },
+	{ "swprintf",                           (void *)nt_swprintf },
+	{ "_wcsnicmp",                          (void *)nt_wcsnicmp },
+	{ "wcsncmp",                            (void *)nt_wcsncmp },
+	{ "wcschr",                             (void *)nt_wcschr },
+	{ "wcsrchr",                            (void *)nt_wcsrchr },
+	{ "wcsstr",                             (void *)nt_wcsstr },
+	{ "wcscpy",                             (void *)nt_wcscpy },
+	{ "wcsncpy",                            (void *)nt_wcsncpy },
+	{ "strrchr",                            (void *)nt_strrchr },
+	{ "memcpy_s",                           (void *)nt_memcpy_s },
+
+	/* Version, Timing, Processor, Semaphore & BugCheck APIs */
+	{ "PsGetVersion",                       (void *)nt_PsGetVersion },
+	{ "KeQueryInterruptTime",               (void *)nt_KeQueryInterruptTime },
+	{ "KeQueryInterruptTimePrecise",        (void *)nt_KeQueryInterruptTimePrecise },
+	{ "KeQueryUnbiasedInterruptTime",       (void *)nt_KeQueryUnbiasedInterruptTime },
+	{ "KeQueryTickCount",                   (void *)nt_KeQueryTickCount },
+	{ "KeQueryMaximumProcessorCountEx",     (void *)nt_KeQueryMaximumProcessorCountEx },
+	{ "KeQueryMaximumProcessorCount",       (void *)nt_KeQueryMaximumProcessorCount },
+	{ "KeGetProcessorNumberFromIndex",      (void *)nt_KeGetProcessorNumberFromIndex },
+	{ "KeGetProcessorIndexFromNumber",      (void *)nt_KeGetProcessorIndexFromNumber },
+	{ "KeStallExecutionProcessor",          (void *)nt_KeStallExecutionProcessor },
+	{ "KeIsExecutingDpc",                   (void *)nt_KeIsExecutingDpc },
+	{ "KeFlushQueuedDpcs",                  (void *)nt_KeFlushQueuedDpcs },
+	{ "KeBugCheckEx",                       (void *)nt_KeBugCheckEx },
+	{ "KeBugCheck",                         (void *)nt_KeBugCheck },
+	{ "KeSetPriorityThread",                (void *)nt_KeSetPriorityThread },
+	{ "ExGetPreviousMode",                  (void *)nt_ExGetPreviousMode },
+	{ "KeReadStateEvent",                   (void *)nt_KeReadStateEvent },
+	{ "KeReadStateTimer",                   (void *)nt_KeReadStateTimer },
+	{ "KeInitializeSemaphore",              (void *)nt_KeInitializeSemaphore },
+	{ "KeReleaseSemaphore",                 (void *)nt_KeReleaseSemaphore },
+	{ "KeSetCoalescableTimer",              (void *)nt_KeSetCoalescableTimer },
+
+	/* Process Attach, Probe, Memory & Object Extensions */
+	{ "KeStackAttachProcess",               (void *)nt_KeStackAttachProcess },
+	{ "KeUnstackDetachProcess",             (void *)nt_KeUnstackDetachProcess },
+	{ "ProbeForRead",                       (void *)nt_ProbeForRead },
+	{ "ProbeForWrite",                      (void *)nt_ProbeForWrite },
+	{ "MmBuildMdlForNonPagedPool",          (void *)nt_MmBuildMdlForNonPagedPool },
+	{ "MmMapIoSpaceEx",                     (void *)nt_MmMapIoSpaceEx },
+	{ "MmLockPagableDataSection",           (void *)nt_MmLockPagableDataSection },
+	{ "MmUnlockPagableImageSection",        (void *)nt_MmUnlockPagableImageSection },
+	{ "MmPageEntireDriver",                 (void *)nt_MmPageEntireDriver },
+	{ "MmResetDriverPaging",                (void *)nt_MmResetDriverPaging },
+	{ "IoBuildPartialMdl",                  (void *)nt_IoBuildPartialMdl },
+	{ "ObOpenObjectByPointer",              (void *)nt_ObOpenObjectByPointer },
+	{ "ObReferenceObjectByPointer",         (void *)nt_ObReferenceObjectByPointer },
+	{ "ObfReferenceObjectWithTag",          (void *)nt_ObfReferenceObjectWithTag },
+	{ "ObfDereferenceObjectWithTag",        (void *)nt_ObfDereferenceObjectWithTag },
+	{ "IoIs32bitProcess",                   (void *)nt_IoIs32bitProcess },
+	{ "IoIsWdmVersionAvailable",            (void *)nt_IoIsWdmVersionAvailable },
+	{ "IoGetRequestorProcess",              (void *)nt_IoGetRequestorProcess },
+	{ "IoGetRequestorProcessId",            (void *)nt_IoGetRequestorProcessId },
+
+	/* PushLocks, Rundown, RW Spinlocks, Guarded Mutex, SList, LookasideEx, ExTimers, Callbacks */
+	{ "ExInitializePushLock",               (void *)nt_ExInitializePushLock },
+	{ "ExTryAcquirePushLockExclusiveEx",    (void *)nt_ExTryAcquirePushLockExclusiveEx },
+	{ "ExAcquirePushLockExclusiveEx",       (void *)nt_ExAcquirePushLockExclusiveEx },
+	{ "ExReleasePushLockExclusiveEx",       (void *)nt_ExReleasePushLockExclusiveEx },
+	{ "ExAcquirePushLockSharedEx",          (void *)nt_ExAcquirePushLockSharedEx },
+	{ "ExReleasePushLockSharedEx",          (void *)nt_ExReleasePushLockSharedEx },
+	{ "ExInitializeRundownProtection",      (void *)nt_ExInitializeRundownProtection },
+	{ "ExReInitializeRundownProtection",    (void *)nt_ExReInitializeRundownProtection },
+	{ "ExAcquireRundownProtection",         (void *)nt_ExAcquireRundownProtection },
+	{ "ExReleaseRundownProtection",         (void *)nt_ExReleaseRundownProtection },
+	{ "ExWaitForRundownProtectionRelease",  (void *)nt_ExWaitForRundownProtectionRelease },
+	{ "ExRundownCompleted",                 (void *)nt_ExRundownCompleted },
+	{ "ExAcquireSpinLockExclusive",         (void *)nt_ExAcquireSpinLockExclusive },
+	{ "ExReleaseSpinLockExclusive",         (void *)nt_ExReleaseSpinLockExclusive },
+	{ "ExAcquireSpinLockShared",            (void *)nt_ExAcquireSpinLockShared },
+	{ "ExReleaseSpinLockShared",            (void *)nt_ExReleaseSpinLockShared },
+	{ "ExAcquireSpinLockExclusiveAtDpcLevel",     (void *)nt_ExAcquireSpinLockExclusiveAtDpcLevel },
+	{ "ExReleaseSpinLockExclusiveFromDpcLevel",   (void *)nt_ExReleaseSpinLockExclusiveFromDpcLevel },
+	{ "ExAcquireSpinLockSharedAtDpcLevel",        (void *)nt_ExAcquireSpinLockSharedAtDpcLevel },
+	{ "ExReleaseSpinLockSharedFromDpcLevel",      (void *)nt_ExReleaseSpinLockSharedFromDpcLevel },
+	{ "ExAcquireFastMutexUnsafe",           (void *)nt_ExAcquireFastMutexUnsafe },
+	{ "ExReleaseFastMutexUnsafe",           (void *)nt_ExReleaseFastMutexUnsafe },
+	{ "KeInitializeGuardedMutex",           (void *)nt_KeInitializeGuardedMutex },
+	{ "KeAcquireGuardedMutex",              (void *)nt_KeAcquireGuardedMutex },
+	{ "KeReleaseGuardedMutex",              (void *)nt_KeReleaseGuardedMutex },
+	{ "InitializeSListHead",                (void *)nt_InitializeSListHead },
+	{ "ExpInterlockedPushEntrySList",       (void *)nt_ExpInterlockedPushEntrySList },
+	{ "ExpInterlockedPopEntrySList",        (void *)nt_ExpInterlockedPopEntrySList },
+	{ "ExpInterlockedFlushSList",           (void *)nt_ExpInterlockedFlushSList },
+	{ "ExQueryDepthSList",                  (void *)nt_ExQueryDepthSList },
+	{ "ExInitializeLookasideListEx",        (void *)nt_ExInitializeLookasideListEx },
+	{ "ExDeleteLookasideListEx",            (void *)nt_ExDeleteLookasideListEx },
+	{ "ExAllocateFromLookasideListEx",      (void *)nt_ExAllocateFromLookasideListEx },
+	{ "ExFreeToLookasideListEx",            (void *)nt_ExFreeToLookasideListEx },
+	{ "ExAllocateTimer",                    (void *)nt_ExAllocateTimer },
+	{ "ExSetTimer",                         (void *)nt_ExSetTimer },
+	{ "ExCancelTimer",                      (void *)nt_ExCancelTimer },
+	{ "ExDeleteTimer",                      (void *)nt_ExDeleteTimer },
+	{ "ExUuidCreate",                       (void *)nt_ExUuidCreate },
+	{ "ExCreateCallback",                   (void *)nt_ExCreateCallback },
+	{ "ExRegisterCallback",                 (void *)nt_ExRegisterCallback },
+	{ "ExUnregisterCallback",               (void *)nt_ExUnregisterCallback },
+	{ "ExNotifyCallback",                   (void *)nt_ExNotifyCallback },
+
+	/* I/O Manager: Work Items, IRPs, Device Stack, RemoveLock, ErrorLog, Power, WMI */
+	{ "IoSizeofWorkItem",                   (void *)nt_IoSizeofWorkItem },
+	{ "IoInitializeWorkItem",               (void *)nt_IoInitializeWorkItem },
+	{ "IoUninitializeWorkItem",             (void *)nt_IoUninitializeWorkItem },
+	{ "IoAllocateWorkItem",                 (void *)nt_IoAllocateWorkItem },
+	{ "IoFreeWorkItem",                     (void *)nt_IoFreeWorkItem },
+	{ "IoQueueWorkItem",                    (void *)nt_IoQueueWorkItem },
+	{ "IoQueueWorkItemEx",                  (void *)nt_IoQueueWorkItemEx },
+	{ "ExQueueWorkItem",                    (void *)nt_ExQueueWorkItem },
+	{ "IoAcquireCancelSpinLock",            (void *)nt_IoAcquireCancelSpinLock },
+	{ "IoReleaseCancelSpinLock",            (void *)nt_IoReleaseCancelSpinLock },
+	{ "IoAllocateIrp",                      (void *)nt_IoAllocateIrp },
+	{ "IoFreeIrp",                          (void *)nt_IoFreeIrp },
+	{ "IoReuseIrp",                         (void *)nt_IoReuseIrp },
+	{ "IoCancelIrp",                        (void *)nt_IoCancelIrp },
+	{ "IofCallDriver",                      (void *)nt_IofCallDriver },
+	{ "IoCallDriver",                       (void *)nt_IofCallDriver },
+	{ "IoForwardIrpSynchronously",          (void *)nt_IoForwardIrpSynchronously },
+	{ "IoBuildDeviceIoControlRequest",      (void *)nt_IoBuildDeviceIoControlRequest },
+	{ "IoBuildSynchronousFsdRequest",       (void *)nt_IoBuildSynchronousFsdRequest },
+	{ "IoAttachDeviceToDeviceStack",        (void *)nt_IoAttachDeviceToDeviceStack },
+	{ "IoDetachDevice",                     (void *)nt_IoDetachDevice },
+	{ "IoGetAttachedDeviceReference",       (void *)nt_IoGetAttachedDeviceReference },
+	{ "IoGetRelatedDeviceObject",           (void *)nt_IoGetRelatedDeviceObject },
+	{ "IoInitializeRemoveLockEx",           (void *)nt_IoInitializeRemoveLockEx },
+	{ "IoAcquireRemoveLockEx",              (void *)nt_IoAcquireRemoveLockEx },
+	{ "IoReleaseRemoveLockEx",              (void *)nt_IoReleaseRemoveLockEx },
+	{ "IoReleaseRemoveLockAndWaitEx",       (void *)nt_IoReleaseRemoveLockAndWaitEx },
+	{ "IoAllocateErrorLogEntry",            (void *)nt_IoAllocateErrorLogEntry },
+	{ "IoWriteErrorLogEntry",               (void *)nt_IoWriteErrorLogEntry },
+	{ "IoFreeErrorLogEntry",                (void *)nt_IoFreeErrorLogEntry },
+	{ "IoWMIRegistrationControl",           (void *)nt_IoWMIRegistrationControl },
+	{ "IoWMIWriteEvent",                    (void *)nt_IoWMIWriteEvent },
+	{ "IoWMIDeviceObjectToProviderId",      (void *)nt_IoWMIDeviceObjectToProviderId },
+	{ "PoCallDriver",                       (void *)nt_PoCallDriver },
+	{ "PoStartNextPowerIrp",                (void *)nt_PoStartNextPowerIrp },
+	{ "PoSetPowerState",                    (void *)nt_PoSetPowerState },
+	{ "PoRequestPowerIrp",                  (void *)nt_PoRequestPowerIrp },
+	{ "IoRegisterFileSystem",               (void *)nt_IoRegisterFileSystem },
+	{ "IoUnregisterFileSystem",             (void *)nt_IoUnregisterFileSystem },
+	{ "IoRegisterDeviceInterface",          (void *)nt_IoRegisterDeviceInterface },
+	{ "IoSetDeviceInterfaceState",          (void *)nt_IoSetDeviceInterfaceState },
+
+	/* ETW & Windows 10/11 Feature Configuration */
+	{ "EtwRegister",                        (void *)nt_EtwRegister },
+	{ "EtwUnregister",                      (void *)nt_EtwUnregister },
+	{ "EtwWriteTransfer",                   (void *)nt_EtwWriteTransfer },
+	{ "EtwWrite",                           (void *)nt_EtwWrite },
+	{ "EtwSetInformation",                  (void *)nt_EtwSetInformation },
+	{ "EtwActivityIdControl",               (void *)nt_EtwActivityIdControl },
+	{ "RtlQueryFeatureConfiguration",       (void *)nt_RtlQueryFeatureConfiguration },
+	{ "RtlQueryFeatureConfigurationChangeStamp",          (void *)nt_RtlQueryFeatureConfigurationChangeStamp },
+	{ "RtlRegisterFeatureConfigurationChangeNotification", (void *)nt_RtlRegisterFeatureConfigurationChangeNotification },
+	{ "RtlUnregisterFeatureConfigurationChangeNotification", (void *)nt_RtlUnregisterFeatureConfigurationChangeNotification },
+	{ "RtlRegisterFeatureUsageProvider",    (void *)nt_RtlRegisterFeatureUsageProvider },
+	{ "RtlUnregisterFeatureUsageProvider",  (void *)nt_RtlUnregisterFeatureUsageProvider },
+	{ "RtlArmFeatureUsageProviderFlushNotification",      (void *)nt_RtlArmFeatureUsageProviderFlushNotification },
+	{ "RtlRecordFeatureUsage",              (void *)nt_RtlRecordFeatureUsage },
+	{ "RtlNotifyFeatureUsage",              (void *)nt_RtlNotifyFeatureUsage },
+
+	/* RTL Strings, GUIDs, BitMaps, Security Descriptors & Registry */
+	{ "RtlPrefixUnicodeString",             (void *)nt_RtlPrefixUnicodeString },
+	{ "RtlAppendUnicodeStringToString",     (void *)nt_RtlAppendUnicodeStringToString },
+	{ "RtlAppendUnicodeToString",           (void *)nt_RtlAppendUnicodeToString },
+	{ "RtlUnicodeStringToInteger",          (void *)nt_RtlUnicodeStringToInteger },
+	{ "RtlIntegerToUnicodeString",          (void *)nt_RtlIntegerToUnicodeString },
+	{ "RtlStringFromGUID",                  (void *)nt_RtlStringFromGUID },
+	{ "RtlGUIDFromString",                  (void *)nt_RtlGUIDFromString },
+	{ "RtlInitializeBitMap",                (void *)nt_RtlInitializeBitMap },
+	{ "RtlClearAllBits",                    (void *)nt_RtlClearAllBits },
+	{ "RtlSetAllBits",                      (void *)nt_RtlSetAllBits },
+	{ "RtlSetBit",                          (void *)nt_RtlSetBit },
+	{ "RtlClearBit",                        (void *)nt_RtlClearBit },
+	{ "RtlTestBit",                         (void *)nt_RtlTestBit },
+	{ "RtlNumberOfSetBits",                 (void *)nt_RtlNumberOfSetBits },
+	{ "RtlFindClearBitsAndSet",             (void *)nt_RtlFindClearBitsAndSet },
+	{ "RtlLengthRequiredSid",               (void *)nt_RtlLengthRequiredSid },
+	{ "RtlLengthSid",                       (void *)nt_RtlLengthSid },
+	{ "RtlInitializeSid",                   (void *)nt_RtlInitializeSid },
+	{ "RtlSubAuthoritySid",                 (void *)nt_RtlSubAuthoritySid },
+	{ "RtlEqualSid",                        (void *)nt_RtlEqualSid },
+	{ "RtlCreateSecurityDescriptor",        (void *)nt_RtlCreateSecurityDescriptor },
+	{ "RtlSetDaclSecurityDescriptor",       (void *)nt_RtlSetDaclSecurityDescriptor },
+	{ "RtlGetDaclSecurityDescriptor",       (void *)nt_RtlGetDaclSecurityDescriptor },
+	{ "RtlLengthSecurityDescriptor",        (void *)nt_RtlLengthSecurityDescriptor },
+	{ "RtlCreateAcl",                       (void *)nt_RtlCreateAcl },
+	{ "RtlAddAccessAllowedAce",             (void *)nt_RtlAddAccessAllowedAce },
+	{ "RtlQueryRegistryValuesEx",           (void *)nt_RtlQueryRegistryValuesEx },
+	{ "RtlWriteRegistryValue",              (void *)nt_RtlWriteRegistryValue },
+
+	/* Additional Kernel Zw* Executive Calls */
+	{ "ZwOpenFile",                         (void *)nt_ZwOpenFile },
+	{ "ZwQueryInformationFile",             (void *)nt_ZwQueryInformationFile },
+	{ "ZwCreateKey",                        (void *)nt_ZwCreateKey },
+	{ "ZwSetValueKey",                      (void *)nt_ZwSetValueKey },
+	{ "ZwEnumerateKey",                     (void *)nt_ZwEnumerateKey },
+	{ "ZwEnumerateValueKey",                (void *)nt_ZwEnumerateValueKey },
+	{ "ZwDeleteValueKey",                   (void *)nt_ZwDeleteValueKey },
+	{ "ZwDeleteKey",                        (void *)nt_ZwDeleteKey },
+	{ "ZwQueryKey",                         (void *)nt_ZwQueryKey },
+	{ "ZwCreateEvent",                      (void *)nt_ZwCreateEvent },
+	{ "ZwWaitForSingleObject",              (void *)nt_ZwWaitForSingleObject },
 };
 
 static const struct nt_export_entry fltmgr_exports[] = {
@@ -4477,6 +7711,15 @@ static const struct nt_export_entry fltmgr_exports[] = {
 	{ "FltBuildDefaultSecurityDescriptor",  (void *)flt_FltBuildDefaultSecurityDescriptor },
 	{ "FltFreeSecurityDescriptor",          (void *)flt_FltFreeSecurityDescriptor },
 	{ "FltGetRoutineAddress",               (void *)flt_FltGetRoutineAddress },
+	{ "FltAllocateContext",                 (void *)flt_FltAllocateContext },
+	{ "FltReleaseContext",                  (void *)flt_FltReleaseContext },
+	{ "FltObjectReference",                 (void *)flt_FltObjectReference },
+	{ "FltObjectDereference",               (void *)flt_FltObjectDereference },
+	{ "FltClose",                           (void *)flt_FltClose },
+	{ "FltGetFileNameInformationUnsafe",    (void *)flt_FltGetFileNameInformationUnsafe },
+	{ "FltQueryInformationFile",            (void *)flt_FltQueryInformationFile },
+	{ "FltSetInstanceContext",              (void *)flt_FltSetInstanceContext },
+	{ "FltGetInstanceContext",              (void *)flt_FltGetInstanceContext },
 };
 
 static const struct nt_export_entry ndis_exports[] = {
@@ -4489,6 +7732,15 @@ static const struct nt_export_entry ndis_exports[] = {
 	{ "NdisReleaseSpinLock",                (void *)ndis_NdisReleaseSpinLock },
 	{ "NdisMSleep",                         (void *)ndis_NdisMSleep },
 	{ "NdisGetCurrentSystemTime",           (void *)ndis_NdisGetCurrentSystemTime },
+	{ "NdisInitializeEvent",                (void *)ndis_NdisInitializeEvent },
+	{ "NdisSetEvent",                       (void *)ndis_NdisSetEvent },
+	{ "NdisResetEvent",                     (void *)ndis_NdisResetEvent },
+	{ "NdisWaitEvent",                      (void *)ndis_NdisWaitEvent },
+	{ "NdisAllocateRWLock",                 (void *)ndis_NdisAllocateRWLock },
+	{ "NdisFreeRWLock",                     (void *)ndis_NdisFreeRWLock },
+	{ "NdisAcquireRWLockRead",              (void *)ndis_NdisAcquireRWLockRead },
+	{ "NdisAcquireRWLockWrite",             (void *)ndis_NdisAcquireRWLockWrite },
+	{ "NdisReleaseRWLock",                  (void *)ndis_NdisReleaseRWLock },
 };
 
 static const struct nt_export_entry cng_exports[] = {
@@ -4582,6 +7834,8 @@ void *gb_resolve_nt_export(const char *module_name,
 
 int gb_nt_exports_init(void)
 {
+	gb_ke_number_processors = (CCHAR)min_t(unsigned int, num_online_cpus(), 64U);
+	gb_ps_initial_system_process = (PEPROCESS)&init_task;
 	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	if (!gb_dpc_wq)
 		return -ENOMEM;
@@ -4591,18 +7845,22 @@ int gb_nt_exports_init(void)
 void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 {
 	struct gb_timer_entry *te, *te_tmp;
+	struct gb_extimer_entry *et, *et_tmp;
 	struct gb_notify_entry *ne, *ne_tmp;
 	struct gb_ob_callback_reg *ob, *ob_tmp;
+	struct gb_ex_callback_obj *cbo;
+	struct gb_ex_callback_reg *cbr, *cbr_tmp;
 	struct gb_eresource_entry *er, *er_tmp;
 	struct gb_khandle_entry *kh, *kh_tmp;
 	LIST_HEAD(dead_timers);
+	LIST_HEAD(dead_extimers);
 	LIST_HEAD(dead_handles);
 	unsigned long flags;
 
 	if (!drv)
 		return;
 
-	/* 1. Cancel and reclaim all active KTIMERs owned by this driver */
+	/* 1. Cancel and reclaim all active KTIMERs and EX_TIMERs owned by this driver */
 	spin_lock_irqsave(&gb_timer_lock, flags);
 	list_for_each_entry_safe(te, te_tmp, &gb_timers, list) {
 		if (te->owner == drv) {
@@ -4619,11 +7877,27 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		kfree(te);
 	}
 
-	/* Flush any pending DPC work items before driver code is freed */
+	spin_lock_irqsave(&gb_extimer_lock, flags);
+	list_for_each_entry_safe(et, et_tmp, &gb_extimers, list) {
+		if (et->owner == drv) {
+			et->active = false;
+			list_move(&et->list, &dead_extimers);
+		}
+	}
+	spin_unlock_irqrestore(&gb_extimer_lock, flags);
+
+	list_for_each_entry_safe(et, et_tmp, &dead_extimers, list) {
+		gb_timer_delete_sync(&et->ltimer);
+		cancel_work_sync(&et->work);
+		list_del(&et->list);
+		kfree(et);
+	}
+
+	/* Flush any pending DPC/WorkItem callbacks before driver code is freed */
 	if (gb_dpc_wq)
 		flush_workqueue(gb_dpc_wq);
 
-	/* 2. Remove notification and ObCallback registrations */
+	/* 2. Remove notification, ObCallback, and ExCallback registrations */
 	spin_lock_irqsave(&gb_notify_lock, flags);
 	list_for_each_entry_safe(ne, ne_tmp, &gb_notifies, list) {
 		if (ne->owner == drv) {
@@ -4639,6 +7913,17 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		}
 	}
 	spin_unlock_irqrestore(&gb_notify_lock, flags);
+
+	spin_lock_irqsave(&gb_excb_lock, flags);
+	list_for_each_entry(cbo, &gb_excb_objs, list) {
+		list_for_each_entry_safe(cbr, cbr_tmp, &cbo->regs, list) {
+			if (cbr->owner == drv) {
+				list_del(&cbr->list);
+				kfree(cbr);
+			}
+		}
+	}
+	spin_unlock_irqrestore(&gb_excb_lock, flags);
 
 	/* 3. Reclaim any leaked ERESOURCE backing rw_semaphores */
 	spin_lock_irqsave(&gb_eres_lock, flags);
@@ -4668,6 +7953,8 @@ void gb_nt_exports_exit(void)
 {
 	struct gb_task_ref *tr, *tr_tmp;
 	struct gb_khandle_entry *kh, *kh_tmp;
+	struct gb_ex_callback_obj *cbo, *cbo_tmp;
+	struct gb_ex_callback_reg *cbr, *cbr_tmp;
 	LIST_HEAD(dead_handles);
 	unsigned long flags;
 
@@ -4675,6 +7962,17 @@ void gb_nt_exports_exit(void)
 		destroy_workqueue(gb_dpc_wq);
 		gb_dpc_wq = NULL;
 	}
+
+	spin_lock_irqsave(&gb_excb_lock, flags);
+	list_for_each_entry_safe(cbo, cbo_tmp, &gb_excb_objs, list) {
+		list_for_each_entry_safe(cbr, cbr_tmp, &cbo->regs, list) {
+			list_del(&cbr->list);
+			kfree(cbr);
+		}
+		list_del(&cbo->list);
+		kfree(cbo);
+	}
+	spin_unlock_irqrestore(&gb_excb_lock, flags);
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	list_splice_init(&gb_khandles, &dead_handles);

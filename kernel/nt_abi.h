@@ -70,8 +70,10 @@ typedef union _LARGE_INTEGER {
 #define STATUS_ALERTED                  ((NTSTATUS)0x00000101L)
 #define STATUS_TIMEOUT                  ((NTSTATUS)0x00000102L)
 #define STATUS_PENDING                  ((NTSTATUS)0x00000103L)
+#define STATUS_DATATYPE_MISALIGNMENT    ((NTSTATUS)0x80000002L)
 #define STATUS_BUFFER_OVERFLOW          ((NTSTATUS)0x80000005L)
 #define STATUS_PARTIAL_COPY             ((NTSTATUS)0x8000000DL)
+#define STATUS_NO_MORE_ENTRIES          ((NTSTATUS)0x8000001AL)
 #define STATUS_UNSUCCESSFUL             ((NTSTATUS)0xC0000001L)
 #define STATUS_NOT_IMPLEMENTED          ((NTSTATUS)0xC0000002L)
 #define STATUS_INVALID_INFO_CLASS       ((NTSTATUS)0xC0000003L)
@@ -83,13 +85,23 @@ typedef union _LARGE_INTEGER {
 #define STATUS_NO_SUCH_DEVICE           ((NTSTATUS)0xC000000EL)
 #define STATUS_INVALID_DEVICE_REQUEST   ((NTSTATUS)0xC0000010L)
 #define STATUS_END_OF_FILE              ((NTSTATUS)0xC0000011L)
+#define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
 #define STATUS_NO_MEMORY                ((NTSTATUS)0xC0000017L)
 #define STATUS_ACCESS_DENIED            ((NTSTATUS)0xC0000022L)
 #define STATUS_BUFFER_TOO_SMALL         ((NTSTATUS)0xC0000023L)
+#define STATUS_OBJECT_TYPE_MISMATCH     ((NTSTATUS)0xC0000024L)
 #define STATUS_OBJECT_NAME_NOT_FOUND    ((NTSTATUS)0xC0000034L)
 #define STATUS_OBJECT_NAME_COLLISION    ((NTSTATUS)0xC0000035L)
 #define STATUS_OBJECT_PATH_NOT_FOUND    ((NTSTATUS)0xC000003AL)
+#define STATUS_DELETE_PENDING           ((NTSTATUS)0xC0000056L)
+#define STATUS_REVISION_MISMATCH        ((NTSTATUS)0xC0000059L)
+#define STATUS_INVALID_ACL              ((NTSTATUS)0xC0000077L)
+#define STATUS_INVALID_SID              ((NTSTATUS)0xC0000078L)
+#define STATUS_INTEGER_OVERFLOW         ((NTSTATUS)0xC0000095L)
+#define STATUS_ALLOTTED_SPACE_EXCEEDED  ((NTSTATUS)0xC0000099L)
 #define STATUS_INSUFFICIENT_RESOURCES   ((NTSTATUS)0xC000009AL)
+#define STATUS_BAD_DESCRIPTOR_FORMAT    ((NTSTATUS)0xC00000E7L)
+#define STATUS_CANCELLED                ((NTSTATUS)0xC0000120L)
 #define STATUS_NOT_FOUND                ((NTSTATUS)0xC0000225L)
 
 /* IRQL levels */
@@ -110,6 +122,7 @@ typedef union _LARGE_INTEGER {
 #define NotificationEvent               0
 #define SynchronizationEvent            1
 #define MutantObject                    2
+#define SemaphoreObject                 5
 #define TimerNotificationObject         8
 #define TimerSynchronizationObject      9
 
@@ -801,11 +814,220 @@ typedef struct _KEY_VALUE_PARTIAL_INFORMATION {
 	UCHAR Data[1];
 } KEY_VALUE_PARTIAL_INFORMATION, *PKEY_VALUE_PARTIAL_INFORMATION;
 
+/* Semaphores, APC state, SLists, PushLocks, Rundown, Guarded Mutex */
+typedef struct _KSEMAPHORE {
+	DISPATCHER_HEADER Header;
+	LONG              Limit;
+	ULONG             _pad0;
+} KSEMAPHORE, *PKSEMAPHORE;
+
+typedef struct _KAPC_STATE {
+	LIST_ENTRY ApcListHead[2];
+	PEPROCESS  Process;
+	UCHAR      InProgressFlags;
+	UCHAR      KernelApcPending;
+	UCHAR      UserApcPendingAll;
+	UCHAR      _pad[5];
+} KAPC_STATE, *PKAPC_STATE;
+
+typedef struct _SLIST_ENTRY {
+	struct _SLIST_ENTRY *Next;
+} SLIST_ENTRY, *PSLIST_ENTRY;
+
+typedef struct _SLIST_HEADER {
+	ULONGLONG Alignment;
+	ULONGLONG Region;
+} __attribute__((aligned(16))) SLIST_HEADER, *PSLIST_HEADER;
+
+typedef ULONG_PTR EX_PUSH_LOCK, *PEX_PUSH_LOCK;
+typedef LONG      EX_SPIN_LOCK, *PEX_SPIN_LOCK;
+typedef FAST_MUTEX KGUARDED_MUTEX, *PKGUARDED_MUTEX;
+
+typedef union _EX_RUNDOWN_REF {
+	ULONG_PTR Count;
+	PVOID     Ptr;
+} EX_RUNDOWN_REF, *PEX_RUNDOWN_REF;
+
+typedef struct _GUID {
+	ULONG  Data1;
+	USHORT Data2;
+	USHORT Data3;
+	UCHAR  Data4[8];
+} GUID, *PGUID;
+
+typedef struct _RTL_BITMAP {
+	ULONG  SizeOfBitMap;
+	ULONG  _pad0;
+	PULONG Buffer;
+} RTL_BITMAP, *PRTL_BITMAP;
+
+typedef PVOID (NTAPI *PALLOCATE_FUNCTION_EX)(
+	ULONG  PoolType,
+	SIZE_T NumberOfBytes,
+	ULONG  Tag,
+	PVOID  Lookaside
+);
+
+typedef void (NTAPI *PFREE_FUNCTION_EX)(
+	PVOID Buffer,
+	PVOID Lookaside
+);
+
+typedef struct _LOOKASIDE_LIST_EX {
+	ULONGLONG             ListHead[2];
+	USHORT                Depth;
+	USHORT                MaximumDepth;
+	ULONG                 TotalAllocates;
+	ULONG                 AllocateMisses;
+	ULONG                 TotalFrees;
+	ULONG                 FreeMisses;
+	ULONG                 Type;
+	ULONG                 Tag;
+	ULONG                 Size;
+	PALLOCATE_FUNCTION_EX AllocateEx;
+	PFREE_FUNCTION_EX     FreeEx;
+	LIST_ENTRY            ListEntry;
+	ULONG                 LastTotalAllocates;
+	ULONG                 LastAllocateMisses;
+	ULONG                 LastAllocateHits;
+	ULONG                 Future;
+} LOOKASIDE_LIST_EX, *PLOOKASIDE_LIST_EX;
+
+typedef struct _IO_REMOVE_LOCK_COMMON_BLOCK {
+	BOOLEAN Removed;
+	BOOLEAN Reserved[3];
+	LONG    IoCount;
+	KEVENT  RemoveEvent;
+} IO_REMOVE_LOCK_COMMON_BLOCK;
+
+typedef struct _IO_REMOVE_LOCK {
+	IO_REMOVE_LOCK_COMMON_BLOCK Common;
+} IO_REMOVE_LOCK, *PIO_REMOVE_LOCK;
+
+typedef void (NTAPI *PWORKER_THREAD_ROUTINE)(PVOID Parameter);
+
+typedef struct _WORK_QUEUE_ITEM {
+	LIST_ENTRY             List;
+	PWORKER_THREAD_ROUTINE WorkerRoutine;
+	PVOID                  Parameter;
+} WORK_QUEUE_ITEM, *PWORK_QUEUE_ITEM;
+
+typedef void (NTAPI *PIO_WORKITEM_ROUTINE)(
+	PDEVICE_OBJECT DeviceObject,
+	PVOID          Context
+);
+
+typedef void (NTAPI *PIO_WORKITEM_ROUTINE_EX)(
+	PVOID IoObject,
+	PVOID Context,
+	PVOID IoWorkItem
+);
+
+typedef void (NTAPI *PEXT_CALLBACK)(
+	PVOID Timer,
+	PVOID Context
+);
+
+typedef void (NTAPI *PEXT_DELETE_CALLBACK)(
+	PVOID Context
+);
+
+typedef struct _EXT_DELETE_PARAMETERS {
+	ULONG                Version;
+	ULONG                Reserved;
+	PEXT_DELETE_CALLBACK DeleteCallback;
+	PVOID                DeleteContext;
+} EXT_DELETE_PARAMETERS, *PEXT_DELETE_PARAMETERS;
+
+typedef void (NTAPI *PCALLBACK_FUNCTION)(
+	PVOID CallbackContext,
+	PVOID Argument1,
+	PVOID Argument2
+);
+
+/* Security descriptors, ACLs, ACEs, SIDs */
+#define SECURITY_DESCRIPTOR_REVISION    1
+#define ACL_REVISION                    2
+#define SID_REVISION                    1
+#define SE_DACL_PRESENT                 0x0004U
+#define SE_DACL_DEFAULTED               0x0008U
+#define SE_SELF_RELATIVE                0x8000U
+#define ACCESS_ALLOWED_ACE_TYPE         0
+
+typedef struct _SID_IDENTIFIER_AUTHORITY {
+	UCHAR Value[6];
+} SID_IDENTIFIER_AUTHORITY, *PSID_IDENTIFIER_AUTHORITY;
+
+typedef struct _SID {
+	UCHAR                    Revision;
+	UCHAR                    SubAuthorityCount;
+	SID_IDENTIFIER_AUTHORITY IdentifierAuthority;
+	ULONG                    SubAuthority[1];
+} SID, *PSID;
+
+typedef struct _ACL {
+	UCHAR  AclRevision;
+	UCHAR  Sbz1;
+	USHORT AclSize;
+	USHORT AceCount;
+	USHORT Sbz2;
+} ACL, *PACL;
+
+typedef struct _ACE_HEADER {
+	UCHAR  AceType;
+	UCHAR  AceFlags;
+	USHORT AceSize;
+} ACE_HEADER, *PACE_HEADER;
+
+typedef struct _ACCESS_ALLOWED_ACE {
+	ACE_HEADER  Header;
+	ACCESS_MASK Mask;
+	ULONG       SidStart;
+} ACCESS_ALLOWED_ACE, *PACCESS_ALLOWED_ACE;
+
+typedef struct _SECURITY_DESCRIPTOR {
+	UCHAR  Revision;
+	UCHAR  Sbz1;
+	USHORT Control;
+	ULONG  _pad0;
+	PVOID  Owner;
+	PVOID  Group;
+	PACL   Sacl;
+	PACL   Dacl;
+} SECURITY_DESCRIPTOR, *PSECURITY_DESCRIPTOR;
+
+/* File information structs for ZwQueryInformationFile */
+typedef struct _FILE_BASIC_INFORMATION {
+	LARGE_INTEGER CreationTime;
+	LARGE_INTEGER LastAccessTime;
+	LARGE_INTEGER LastWriteTime;
+	LARGE_INTEGER ChangeTime;
+	ULONG         FileAttributes;
+	ULONG         _pad0;
+} FILE_BASIC_INFORMATION, *PFILE_BASIC_INFORMATION;
+
+typedef struct _FILE_STANDARD_INFORMATION {
+	LARGE_INTEGER AllocationSize;
+	LARGE_INTEGER EndOfFile;
+	ULONG         NumberOfLinks;
+	BOOLEAN       DeletePending;
+	BOOLEAN       Directory;
+	UCHAR         _pad0[2];
+} FILE_STANDARD_INFORMATION, *PFILE_STANDARD_INFORMATION;
+
+typedef struct _FILE_POSITION_INFORMATION {
+	LARGE_INTEGER CurrentByteOffset;
+} FILE_POSITION_INFORMATION, *PFILE_POSITION_INFORMATION;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(MDL) == 48, "x64 MDL size");
 _Static_assert(sizeof(OBJECT_ATTRIBUTES) == 48, "x64 OBJECT_ATTRIBUTES size");
 _Static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION size");
 _Static_assert(sizeof(PROCESS_BASIC_INFORMATION) == 48, "x64 PROCESS_BASIC_INFORMATION size");
+_Static_assert(sizeof(KAPC_STATE) == 48, "x64 KAPC_STATE size");
+_Static_assert(sizeof(SLIST_HEADER) == 16, "x64 SLIST_HEADER size");
+_Static_assert(sizeof(GUID) == 16, "x64 GUID size");
+_Static_assert(sizeof(SECURITY_DESCRIPTOR) == 40, "x64 SECURITY_DESCRIPTOR size");
 #endif
 
 #endif /* _GLASSBONE_NT_ABI_H */

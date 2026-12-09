@@ -106,6 +106,7 @@ pub enum WindowEvent {
     PointerWheel {
         x: i32,
         y: i32,
+        delta_x: i32,
         delta_y: i32,
     },
     PopupPointerMotion {
@@ -125,6 +126,7 @@ pub enum WindowEvent {
         hwnd_id: usize,
         x: i32,
         y: i32,
+        delta_x: i32,
         delta_y: i32,
     },
     PopupDismissed {
@@ -167,6 +169,7 @@ pub struct WaylandWindow {
     shm_id: u32,
     xdg_wm_base_id: u32,
     seat_id: u32,
+    seat_version: u32,
     icon_manager_id: u32,
     decoration_manager_id: u32,
     cursor_shape_mgr_id: u32,
@@ -191,7 +194,18 @@ pub struct WaylandWindow {
     pointer_surface_id: u32,
     pointer_enter_serial: u32,
     cursor_shape: u32,
+    last_applied_cursor_shape: Option<u32>,
     last_button_serial: u32,
+    pending_axis_v120_x: i32,
+    pending_axis_v120_y: i32,
+    pending_axis_discrete_x: i32,
+    pending_axis_discrete_y: i32,
+    pending_axis_fixed_x: i32,
+    pending_axis_fixed_y: i32,
+    pending_axis_has_v120_x: bool,
+    pending_axis_has_v120_y: bool,
+    pending_axis_has_discrete_x: bool,
+    pending_axis_has_discrete_y: bool,
     popups: Vec<WaylandPopup>,
     rx_buf: Vec<u8>,
     pub events: VecDeque<WindowEvent>,
@@ -248,6 +262,7 @@ impl WaylandWindow {
             shm_id: 0,
             xdg_wm_base_id: 0,
             seat_id: 0,
+            seat_version: 0,
             icon_manager_id: 0,
             decoration_manager_id: 0,
             cursor_shape_mgr_id: 0,
@@ -271,7 +286,18 @@ impl WaylandWindow {
             pointer_surface_id: 0,
             pointer_enter_serial: 0,
             cursor_shape: 1, // default arrow
+            last_applied_cursor_shape: None,
             last_button_serial: 0,
+            pending_axis_v120_x: 0,
+            pending_axis_v120_y: 0,
+            pending_axis_discrete_x: 0,
+            pending_axis_discrete_y: 0,
+            pending_axis_fixed_x: 0,
+            pending_axis_fixed_y: 0,
+            pending_axis_has_v120_x: false,
+            pending_axis_has_v120_y: false,
+            pending_axis_has_discrete_x: false,
+            pending_axis_has_discrete_y: false,
             popups: Vec::new(),
             rx_buf: Vec::new(),
             events: VecDeque::new(),
@@ -289,7 +315,12 @@ impl WaylandWindow {
     /// Update the active Wayland pointer cursor shape via `wp_cursor_shape_manager_v1`
     /// (`shape == 0` hides the cursor via `wl_pointer.set_cursor(serial, 0, 0, 0)`).
     pub fn set_cursor_shape(&mut self, shape: u32) {
-        self.cursor_shape = shape;
+        let clamped = if shape == 0 || (1..=34).contains(&shape) {
+            shape
+        } else {
+            1
+        };
+        self.cursor_shape = clamped;
         self.apply_cursor_shape();
     }
 
@@ -297,8 +328,12 @@ impl WaylandWindow {
         if self.headless
             || self.sock_fd < 0
             || self.pointer_id == 0
+            || self.pointer_surface_id == 0
             || self.pointer_enter_serial == 0
         {
+            return;
+        }
+        if self.last_applied_cursor_shape == Some(self.cursor_shape) {
             return;
         }
         if self.cursor_shape == 0 {
@@ -309,6 +344,7 @@ impl WaylandWindow {
                 &[self.pointer_enter_serial, 0, 0, 0],
                 None,
             );
+            self.last_applied_cursor_shape = Some(0);
             return;
         }
         if self.cursor_shape_dev_id == 0 && self.cursor_shape_mgr_id != 0 {
@@ -325,6 +361,7 @@ impl WaylandWindow {
                 &[self.pointer_enter_serial, self.cursor_shape],
                 None,
             );
+            self.last_applied_cursor_shape = Some(self.cursor_shape);
         }
     }
 
@@ -393,6 +430,7 @@ impl WaylandWindow {
             shm_id: 0,
             xdg_wm_base_id: 0,
             seat_id: 0,
+            seat_version: 0,
             icon_manager_id: 0,
             decoration_manager_id: 0,
             cursor_shape_mgr_id: 0,
@@ -416,7 +454,18 @@ impl WaylandWindow {
             pointer_surface_id: 0,
             pointer_enter_serial: 0,
             cursor_shape: 1, // default arrow
+            last_applied_cursor_shape: None,
             last_button_serial: 0,
+            pending_axis_v120_x: 0,
+            pending_axis_v120_y: 0,
+            pending_axis_discrete_x: 0,
+            pending_axis_discrete_y: 0,
+            pending_axis_fixed_x: 0,
+            pending_axis_fixed_y: 0,
+            pending_axis_has_v120_x: false,
+            pending_axis_has_v120_y: false,
+            pending_axis_has_discrete_x: false,
+            pending_axis_has_discrete_y: false,
             popups: Vec::new(),
             rx_buf: Vec::with_capacity(4096),
             events: VecDeque::new(),
@@ -1028,6 +1077,20 @@ impl WaylandWindow {
     }
 
     fn handle_event(&mut self, obj_id: u32, opcode: u16, payload: &[u8]) {
+        // wl_display.error (obj_id == 1, opcode == 0): object_id:u32, code:u32, message:str
+        if obj_id == 1 && opcode == 0 && payload.len() >= 12 {
+            let err_obj = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let err_code = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            let str_len = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as usize;
+            let msg = if str_len > 0 && 12 + str_len <= payload.len() {
+                core::str::from_utf8(&payload[12..12 + str_len - 1]).unwrap_or("")
+            } else {
+                ""
+            };
+            eprintln!("[glassbone-wl] wl_display.error(obj={err_obj}, code={err_code}): {msg}");
+            return;
+        }
+
         // wl_callback.done (opcode 0) for initial registry sync
         if obj_id == self.sync_cb_id && self.sync_cb_id != 0 && opcode == 0 {
             self.sync_done = true;
@@ -1065,8 +1128,10 @@ impl WaylandWindow {
                     }
                     "wl_seat" if self.seat_id == 0 => {
                         let id = self.alloc_id();
+                        let bind_ver = ver.min(8);
                         self.seat_id = id;
-                        self.bind_global(2, global_name, iface, ver.min(5), id);
+                        self.seat_version = bind_ver;
+                        self.bind_global(2, global_name, iface, bind_ver, id);
                     }
                     "xdg_toplevel_icon_manager_v1" if self.icon_manager_id == 0 => {
                         let id = self.alloc_id();
@@ -1214,6 +1279,7 @@ impl WaylandWindow {
             let surf = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
             self.pointer_enter_serial = serial;
             self.pointer_surface_id = surf;
+            self.last_applied_cursor_shape = None;
             self.apply_cursor_shape();
             self.pointer_x = i32::from_ne_bytes(payload[8..12].try_into().unwrap()) >> 8;
             self.pointer_y = i32::from_ne_bytes(payload[12..16].try_into().unwrap()) >> 8;
@@ -1242,6 +1308,7 @@ impl WaylandWindow {
             let surf = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
             if self.pointer_surface_id == surf {
                 self.pointer_surface_id = 0;
+                self.last_applied_cursor_shape = None;
             }
             return;
         }
@@ -1309,34 +1376,109 @@ impl WaylandWindow {
             let axis = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
             let raw_fixed = i32::from_ne_bytes(payload[8..12].try_into().unwrap());
             if raw_fixed != 0 {
-                // Convert 24.8 fixed-point scroll pixels to signed delta (preserve sub-pixel ticks)
-                let val = if raw_fixed.abs() >= 256 {
-                    raw_fixed / 256
-                } else {
-                    raw_fixed.signum()
-                };
                 if axis == 0 {
-                    if let Some(hwnd_id) = self
-                        .popups
-                        .iter()
-                        .find(|p| p.surface_id == self.pointer_surface_id)
-                        .map(|p| p.hwnd_id)
-                    {
-                        self.events.push_back(WindowEvent::PopupPointerWheel {
-                            hwnd_id,
-                            x: self.pointer_x,
-                            y: self.pointer_y,
-                            delta_y: -val,
-                        });
-                    } else {
-                        self.events.push_back(WindowEvent::PointerWheel {
-                            x: self.pointer_x,
-                            y: self.pointer_y,
-                            delta_y: -val,
-                        });
-                    }
+                    self.pending_axis_fixed_y = self.pending_axis_fixed_y.saturating_add(raw_fixed);
+                } else if axis == 1 {
+                    self.pending_axis_fixed_x = self.pending_axis_fixed_x.saturating_add(raw_fixed);
+                }
+                if self.seat_version < 5 {
+                    self.flush_pending_axis();
                 }
             }
+            return;
+        }
+
+        // wl_pointer.frame (opcode 5): commit accumulated pointer axis events
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 5 {
+            self.flush_pending_axis();
+            return;
+        }
+
+        // wl_pointer.axis_discrete (opcode 8, wl_seat v5..v7): axis, discrete(i32)
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 8 && payload.len() >= 8 {
+            let axis = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let discrete = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            if discrete != 0 {
+                if axis == 0 {
+                    self.pending_axis_discrete_y =
+                        self.pending_axis_discrete_y.saturating_add(discrete);
+                    self.pending_axis_has_discrete_y = true;
+                } else if axis == 1 {
+                    self.pending_axis_discrete_x =
+                        self.pending_axis_discrete_x.saturating_add(discrete);
+                    self.pending_axis_has_discrete_x = true;
+                }
+            }
+            return;
+        }
+
+        // wl_pointer.axis_value120 (opcode 10, wl_seat v8+): axis, value120(i32)
+        if obj_id == self.pointer_id && self.pointer_id != 0 && opcode == 10 && payload.len() >= 8 {
+            let axis = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            let value120 = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
+            if value120 != 0 {
+                if axis == 0 {
+                    self.pending_axis_v120_y = self.pending_axis_v120_y.saturating_add(value120);
+                    self.pending_axis_has_v120_y = true;
+                } else if axis == 1 {
+                    self.pending_axis_v120_x = self.pending_axis_v120_x.saturating_add(value120);
+                    self.pending_axis_has_v120_x = true;
+                }
+            }
+        }
+    }
+
+    fn flush_pending_axis(&mut self) {
+        let delta_y = wl_axis_to_win32_delta(
+            self.pending_axis_has_v120_y,
+            self.pending_axis_v120_y,
+            self.pending_axis_has_discrete_y,
+            self.pending_axis_discrete_y,
+            self.pending_axis_fixed_y,
+            true, // Wayland vertical +down -> Win32 WM_MOUSEWHEEL -down
+        );
+        let delta_x = wl_axis_to_win32_delta(
+            self.pending_axis_has_v120_x,
+            self.pending_axis_v120_x,
+            self.pending_axis_has_discrete_x,
+            self.pending_axis_discrete_x,
+            self.pending_axis_fixed_x,
+            false, // Wayland horizontal +right -> Win32 WM_MOUSEHWHEEL +right
+        );
+        self.pending_axis_v120_x = 0;
+        self.pending_axis_v120_y = 0;
+        self.pending_axis_discrete_x = 0;
+        self.pending_axis_discrete_y = 0;
+        self.pending_axis_fixed_x = 0;
+        self.pending_axis_fixed_y = 0;
+        self.pending_axis_has_v120_x = false;
+        self.pending_axis_has_v120_y = false;
+        self.pending_axis_has_discrete_x = false;
+        self.pending_axis_has_discrete_y = false;
+
+        if delta_x == 0 && delta_y == 0 {
+            return;
+        }
+        if let Some(hwnd_id) = self
+            .popups
+            .iter()
+            .find(|p| p.surface_id == self.pointer_surface_id)
+            .map(|p| p.hwnd_id)
+        {
+            self.events.push_back(WindowEvent::PopupPointerWheel {
+                hwnd_id,
+                x: self.pointer_x,
+                y: self.pointer_y,
+                delta_x,
+                delta_y,
+            });
+        } else {
+            self.events.push_back(WindowEvent::PointerWheel {
+                x: self.pointer_x,
+                y: self.pointer_y,
+                delta_x,
+                delta_y,
+            });
         }
     }
 
@@ -1702,4 +1844,129 @@ pub fn extract_pe_icon_argb(exe_path: &str) -> Option<(u32, u32, Vec<u32>)> {
     }
 
     best.map(|(_, w, h, px)| (w, h, px))
+}
+
+/// Convert accumulated Wayland `wl_pointer` axis events (`axis_value120`, `axis_discrete`,
+/// or `axis` 24.8 fixed-point surface pixels) into a Win32 `WHEEL_DELTA` (120-unit) delta
+/// clamped to `i16::MIN..=i16::MAX`.
+///
+/// Sign convention:
+/// - Vertical (`invert_sign = true`): Wayland `+down` -> Win32 `WM_MOUSEWHEEL` `-down` (`+up`).
+/// - Horizontal (`invert_sign = false`): Wayland `+right` -> Win32 `WM_MOUSEHWHEEL` `+right`.
+pub fn wl_axis_to_win32_delta(
+    has_v120: bool,
+    v120: i32,
+    has_discrete: bool,
+    discrete: i32,
+    fixed_24_8: i32,
+    invert_sign: bool,
+) -> i32 {
+    let raw: i64 = if has_v120 {
+        v120 as i64
+    } else if has_discrete {
+        (discrete as i64).saturating_mul(120)
+    } else if fixed_24_8 != 0 {
+        // 15.0 surface pixels (15 * 256 fixed) corresponds to 1 standard wheel detent (120).
+        let scaled = ((fixed_24_8 as i64) * 120) / (15 * 256);
+        if scaled != 0 {
+            scaled
+        } else {
+            fixed_24_8.signum() as i64
+        }
+    } else {
+        0
+    };
+    let signed = if invert_sign { -raw } else { raw };
+    signed.clamp(i16::MIN as i64, i16::MAX as i64) as i32
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::*;
+
+    #[test]
+    fn axis_value120_vertical_and_horizontal_signs() {
+        // Wayland vertical +120 (scroll down) -> Win32 -120
+        assert_eq!(
+            wl_axis_to_win32_delta(true, 120, false, 0, 3840, true),
+            -120
+        );
+        // Wayland vertical -120 (scroll up) -> Win32 +120
+        assert_eq!(
+            wl_axis_to_win32_delta(true, -120, false, 0, -3840, true),
+            120
+        );
+        // High-resolution wheel step (1/4 notch = 30)
+        assert_eq!(wl_axis_to_win32_delta(true, 30, false, 0, 960, true), -30);
+        // Wayland horizontal +120 (scroll right) -> Win32 WM_MOUSEHWHEEL +120
+        assert_eq!(
+            wl_axis_to_win32_delta(true, 120, false, 0, 3840, false),
+            120
+        );
+        // Wayland horizontal -120 (scroll left) -> Win32 WM_MOUSEHWHEEL -120
+        assert_eq!(
+            wl_axis_to_win32_delta(true, -120, false, 0, -3840, false),
+            -120
+        );
+    }
+
+    #[test]
+    fn axis_discrete_and_fixed_fallback() {
+        // Multi-tick discrete wheel (2 detents down -> -240)
+        assert_eq!(wl_axis_to_win32_delta(false, 0, true, 2, 7680, true), -240);
+        // Pure 24.8 fixed-point (15.0 px = 3840 -> 120)
+        assert_eq!(wl_axis_to_win32_delta(false, 0, false, 0, 3840, true), -120);
+        // Tiny sub-pixel touchpad delta must never truncate to zero
+        assert_eq!(wl_axis_to_win32_delta(false, 0, false, 0, 16, true), -1);
+        assert_eq!(wl_axis_to_win32_delta(false, 0, false, 0, -16, false), -1);
+        // Clamping to i16 range
+        assert_eq!(
+            wl_axis_to_win32_delta(true, 100_000, false, 0, 0, false),
+            i16::MAX as i32
+        );
+        assert_eq!(
+            wl_axis_to_win32_delta(true, 100_000, false, 0, 0, true),
+            i16::MIN as i32
+        );
+    }
+
+    #[test]
+    fn wl_pointer_frame_coalesces_axis_and_value120() {
+        let mut win = WaylandWindow::create_headless(640, 480);
+        win.pointer_id = 9;
+        win.seat_version = 8;
+        win.pointer_x = 120;
+        win.pointer_y = 240;
+
+        // Send wl_pointer.axis (opcode 4: time=1, axis=0, value=15.0=3840)
+        let mut p_axis = [0u8; 12];
+        p_axis[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        p_axis[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        p_axis[8..12].copy_from_slice(&3840i32.to_ne_bytes());
+        win.handle_event(9, 4, &p_axis);
+
+        // Send wl_pointer.axis_value120 (opcode 10: axis=0, value120=120)
+        let mut p_v120 = [0u8; 8];
+        p_v120[0..4].copy_from_slice(&0u32.to_ne_bytes());
+        p_v120[4..8].copy_from_slice(&120i32.to_ne_bytes());
+        win.handle_event(9, 10, &p_v120);
+
+        // Before frame: nothing emitted yet (prevents double counting!)
+        assert!(win.events.is_empty());
+
+        // Send wl_pointer.frame (opcode 5)
+        win.handle_event(9, 5, &[]);
+        assert_eq!(win.events.len(), 1);
+        match win.events.pop_front().unwrap() {
+            WindowEvent::PointerWheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                assert_eq!((x, y, delta_x, delta_y), (120, 240, 0, -120));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

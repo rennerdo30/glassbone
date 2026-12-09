@@ -617,6 +617,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "UpdateWindow"
             | "GetDC"
             | "DestroyIcon"
+            | "CopyIcon"
             | "DestroyCursor"
             | "DestroyMenu"
             | "CloseDesktop"
@@ -839,6 +840,7 @@ fn known_win32_sig(dll_lower: &str, sym: ImportSymbol<'_>) -> Option<(u8, u16)> 
             | "InsertMenuW"
             | "AdjustWindowRectExForDpi"
             | "GetUserObjectInformationW"
+            | "CopyImage"
             | "SetRect",
         ) => (5, 0),
         ("user32.dll", "SendDlgItemMessageA" | "SendDlgItemMessageW") => (5, 0b10),
