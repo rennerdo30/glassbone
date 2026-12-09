@@ -752,6 +752,12 @@ impl Gl11Backend {
         }
     }
 
+    fn release_current(&self) {
+        unsafe {
+            (self.make_current)(self.dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
     fn compile_gl_shader(&self, stage: u32, src: &str) -> Result<u32, String> {
         unsafe {
             let sh = (self.create_shader)(stage);
@@ -831,7 +837,9 @@ impl Gl11Backend {
 
     fn link_graphics_program(&self, vs_src: &str, ps_src: &str) -> Result<u32, String> {
         let patched_vs = Self::match_vs_interp_qualifiers(vs_src, ps_src);
-        let vs = self.compile_gl_shader(GL_VERTEX_SHADER, &patched_vs)?;
+        let vs = self
+            .compile_gl_shader(GL_VERTEX_SHADER, &patched_vs)
+            .map_err(|e| format!("VS compile: {e}"))?;
         let ps = match self.compile_gl_shader(GL_FRAGMENT_SHADER, ps_src) {
             Ok(s) => s,
             Err(e) => {
@@ -1526,6 +1534,7 @@ struct UmdD3d11State {
     devices: HashMap<u64, D3d11Device>,
     gl: Option<Gl11Backend>,
     gl_tried: bool,
+    gl_bound_this_call: bool,
 }
 
 static UMD_D3D11: Mutex<Option<UmdD3d11State>> = Mutex::new(None);
@@ -1541,17 +1550,32 @@ fn with_umd11<R>(f: impl FnOnce(&mut UmdD3d11State) -> R) -> R {
         devices: HashMap::new(),
         gl: None,
         gl_tried: false,
+        gl_bound_this_call: false,
     });
-    f(st)
+    let res = f(st);
+    if st.gl_bound_this_call {
+        st.gl_bound_this_call = false;
+        if let Some(gl) = st.gl.as_ref() {
+            gl.release_current();
+        }
+    }
+    res
 }
 
 fn ensure_gl(st: &mut UmdD3d11State) -> Option<&Gl11Backend> {
     if !st.gl_tried {
         st.gl_tried = true;
         st.gl = Gl11Backend::init();
+        if st.gl.is_some() {
+            st.gl_bound_this_call = true;
+        }
+        return st.gl.as_ref();
     }
     if let Some(gl) = st.gl.as_ref() {
-        gl.ensure_current();
+        if !st.gl_bound_this_call {
+            gl.ensure_current();
+            st.gl_bound_this_call = true;
+        }
         Some(gl)
     } else {
         None

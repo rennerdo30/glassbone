@@ -949,7 +949,7 @@ impl ShaderEmitCtx {
         } else {
             let u = vec_ty(n, "u");
             self.emit_line(&format!(
-                "{lhs} = uintBitsToFloat(mix({u}(0u), {u}(0xFFFFFFFFu), {cond_expr}));"
+                "{lhs} = uintBitsToFloat(({u}({cond_expr}) * 0xFFFFFFFFu));"
             ));
         }
     }
@@ -1941,7 +1941,7 @@ pub fn compile_shex_tokens_to_glsl(
                         ));
                     } else {
                         ctx.emit_line(&format!(
-                            "{{ {ity} _gb_msb = findMSB({src_e}); {lhs} = intBitsToFloat(mix({ity}(31) - _gb_msb, {ity}(-1), lessThan(_gb_msb, {ity}(0)))); }}"
+                            "{{ {ity} _gb_msb = findMSB({src_e}); {ity} _gb_neg = {ity}(lessThan(_gb_msb, {ity}(0))); {lhs} = intBitsToFloat((_gb_neg * {ity}(-1)) + (({ity}(1) - _gb_neg) * ({ity}(31) - _gb_msb))); }}"
                         ));
                     }
                 }

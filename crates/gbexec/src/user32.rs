@@ -5326,16 +5326,18 @@ unsafe extern "win64" fn u32_enum_display_settings_w(
     } else {
         return 0;
     };
-    // DEVMODEW (dmSize == 220): +72 dmFields(4), +168 dmBitsPerPel(4), +172 dmPelsWidth(4), +176 dmPelsHeight(4), +184 dmDisplayFrequency(4)
+    // DEVMODEW (220 bytes): +64 dmSpecVersion(2), +68 dmSize(2), +72 dmFields(4),
+    // +168 dmBitsPerPel(4), +172 dmPelsWidth(4), +176 dmPelsHeight(4), +184 dmDisplayFrequency(4).
+    // Note: Real Win32 callers (including Win11 dxgi.dll) may pass legacy dmSize (e.g. 0x9c = 156)
+    // in a 220-byte DEVMODEW buffer and still expect all core fields including dmDisplayFrequency.
     unsafe {
-        let dm_size = u16::from_le_bytes(*(dm.add(68) as *const [u8; 2]));
-        if dm_size >= 188 || dm_size == 0 {
-            ptr::copy_nonoverlapping(0x005C_0000u32.to_le_bytes().as_ptr(), dm.add(72), 4);
-            ptr::copy_nonoverlapping(32u32.to_le_bytes().as_ptr(), dm.add(168), 4);
-            ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), dm.add(172), 4);
-            ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dm.add(176), 4);
-            ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), dm.add(184), 4);
-        }
+        ptr::copy_nonoverlapping(0x0401u16.to_le_bytes().as_ptr(), dm.add(64), 2);
+        ptr::copy_nonoverlapping(220u16.to_le_bytes().as_ptr(), dm.add(68), 2);
+        ptr::copy_nonoverlapping(0x005C_0000u32.to_le_bytes().as_ptr(), dm.add(72), 4);
+        ptr::copy_nonoverlapping(32u32.to_le_bytes().as_ptr(), dm.add(168), 4);
+        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), dm.add(172), 4);
+        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dm.add(176), 4);
+        ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), dm.add(184), 4);
     }
     1
 }
@@ -5356,16 +5358,16 @@ unsafe extern "win64" fn u32_enum_display_settings_a(
     } else {
         return 0;
     };
-    // DEVMODEA (dmSize == 156): +40 dmFields(4), +104 dmBitsPerPel(4), +108 dmPelsWidth(4), +112 dmPelsHeight(4), +120 dmDisplayFrequency(4)
+    // DEVMODEA (156 bytes): +32 dmSpecVersion(2), +36 dmSize(2), +40 dmFields(4),
+    // +104 dmBitsPerPel(4), +108 dmPelsWidth(4), +112 dmPelsHeight(4), +120 dmDisplayFrequency(4)
     unsafe {
-        let dm_size = u16::from_le_bytes(*(dm.add(36) as *const [u8; 2]));
-        if dm_size >= 124 || dm_size == 0 {
-            ptr::copy_nonoverlapping(0x005C_0000u32.to_le_bytes().as_ptr(), dm.add(40), 4);
-            ptr::copy_nonoverlapping(32u32.to_le_bytes().as_ptr(), dm.add(104), 4);
-            ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), dm.add(108), 4);
-            ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dm.add(112), 4);
-            ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), dm.add(120), 4);
-        }
+        ptr::copy_nonoverlapping(0x0401u16.to_le_bytes().as_ptr(), dm.add(32), 2);
+        ptr::copy_nonoverlapping(156u16.to_le_bytes().as_ptr(), dm.add(36), 2);
+        ptr::copy_nonoverlapping(0x005C_0000u32.to_le_bytes().as_ptr(), dm.add(40), 4);
+        ptr::copy_nonoverlapping(32u32.to_le_bytes().as_ptr(), dm.add(104), 4);
+        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), dm.add(108), 4);
+        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dm.add(112), 4);
+        ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), dm.add(120), 4);
     }
     1
 }
