@@ -382,8 +382,11 @@ static void gb_sthread_put(struct gb_sys_thread *st)
 {
 	if (!st)
 		return;
-	if (refcount_dec_and_test(&st->refcnt))
+	if (refcount_dec_and_test(&st->refcnt)) {
+		if (st->kthread)
+			put_task_struct(st->kthread);
 		kfree(st);
+	}
 }
 
 static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
@@ -1867,6 +1870,7 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 
+	get_task_struct(kt);
 	st->kthread = kt;
 	spin_lock_irqsave(&gb_sthread_lock, flags);
 	list_add_tail(&st->list, &gb_sthreads);
@@ -2638,7 +2642,7 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 	while (!gb_try_consume_dispatcher_object(object)) {
 		if (has_timeout && ktime_get_ns() >= deadline_ns)
 			return STATUS_TIMEOUT;
-		if (signal_pending(current))
+		if (signal_pending(current) || kthread_should_stop())
 			return STATUS_ALERTED;
 		usleep_range(500, 1000);
 	}
@@ -2716,7 +2720,7 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 			return STATUS_TIMEOUT;
 		if (has_timeout && ktime_get_ns() >= deadline_ns)
 			return STATUS_TIMEOUT;
-		if (signal_pending(current))
+		if (signal_pending(current) || kthread_should_stop())
 			return STATUS_ALERTED;
 		usleep_range(500, 1000);
 	}
@@ -15333,6 +15337,28 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	/* Flush any pending DPC/WorkItem callbacks before driver code is freed */
 	if (gb_dpc_wq)
 		flush_workqueue(gb_dpc_wq);
+
+	/* 1b. Stop and join any system threads still running in this driver before freeing code */
+	for (;;) {
+		struct gb_sys_thread *st = NULL, *iter;
+
+		spin_lock_irqsave(&gb_sthread_lock, flags);
+		list_for_each_entry(iter, &gb_sthreads, list) {
+			if (iter->owner == drv && !iter->exited && iter->kthread &&
+			    iter->kthread != current) {
+				refcount_inc(&iter->refcnt);
+				list_del_init(&iter->list);
+				st = iter;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&gb_sthread_lock, flags);
+
+		if (!st)
+			break;
+		kthread_stop(st->kthread);
+		gb_sthread_put(st);
+	}
 
 	/* 2. Remove notification, ObCallback, and ExCallback registrations */
 	spin_lock_irqsave(&gb_notify_lock, flags);

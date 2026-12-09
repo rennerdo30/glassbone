@@ -46,6 +46,7 @@ struct gb_loaded_driver {
 	u32                exception_rva;
 	u32                exception_size;
 	bool               has_rwx_sections;
+	bool               unloading;
 	DRIVER_OBJECT     *drv_obj;
 	struct list_head   devices;
 	struct list_head   allocs;

@@ -1200,9 +1200,20 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	return 0;
 }
 
+static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
+				       PDEVICE_OBJECT dev_obj,
+				       u8 major_fn,
+				       u32 ioctl_code,
+				       void *sys_buf,
+				       u32 in_len,
+				       u32 out_len,
+				       void *file_obj,
+				       ULONG_PTR *out_info);
+
 int gb_host_unload_driver(const char *name)
 {
 	struct gb_loaded_driver *drv;
+	struct gb_nt_file_object *fobj;
 	unsigned long flags;
 
 	mutex_lock(&gb_host_lock);
@@ -1211,10 +1222,48 @@ int gb_host_unload_driver(const char *name)
 		mutex_unlock(&gb_host_lock);
 		return -ENOENT;
 	}
+	if (drv->unloading) {
+		mutex_unlock(&gb_host_lock);
+		return -EBUSY;
+	}
+	drv->unloading = true;
 
-	spin_lock_irqsave(&gb_registry_lock, flags);
-	list_del(&drv->list);
-	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	/*
+	 * Standard NT I/O Manager teardown order: close any still-open FILE_OBJECTs
+	 * (IRP_MJ_CLEANUP + IRP_MJ_CLOSE) before invoking DriverUnload so drivers
+	 * waiting on open handles or pending IRPs wake up cleanly.
+	 */
+	for (;;) {
+		struct gb_nt_device *ndev = NULL;
+		void *fo_ptr = NULL;
+
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		fobj = NULL;
+		list_for_each_entry(fobj, &gb_file_objs, list) {
+			if (fobj->owner == drv) {
+				list_del(&fobj->list);
+				ndev = fobj->ndev;
+				fo_ptr = fobj->fo;
+				break;
+			}
+		}
+		if (!fo_ptr)
+			fobj = NULL;
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+
+		if (!fobj)
+			break;
+
+		if (ndev && ndev->dev_obj && drv->drv_obj) {
+			if (drv->drv_obj->MajorFunction[IRP_MJ_CLEANUP])
+				gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLEANUP,
+						       0, NULL, 0, 0, fo_ptr, NULL);
+			if (drv->drv_obj->MajorFunction[IRP_MJ_CLOSE])
+				gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLOSE,
+						       0, NULL, 0, 0, fo_ptr, NULL);
+		}
+		kfree(fobj);
+	}
 
 	if (drv->drv_obj && drv->drv_obj->DriverUnload) {
 		PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
@@ -1226,6 +1275,10 @@ int gb_host_unload_driver(const char *name)
 		mutex_lock(&gb_host_lock);
 		gb_active_drv = NULL;
 	}
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_del(&drv->list);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
 	free_driver_locked(drv);
 	mutex_unlock(&gb_host_lock);
@@ -1515,7 +1568,7 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	ndev = find_device_by_name_locked(req->device_name);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
-	if (!ndev || !ndev->owner || !ndev->owner->drv_obj) {
+	if (!ndev || !ndev->owner || !ndev->owner->drv_obj || ndev->owner->unloading) {
 		mutex_unlock(&gb_host_lock);
 		return -ENOENT;
 	}
