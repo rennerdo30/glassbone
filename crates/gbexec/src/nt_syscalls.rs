@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod alpc;
+
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_WAIT_0: i32 = 0;
 pub const STATUS_TIMEOUT: i32 = 0x0000_0102;
@@ -1797,6 +1799,8 @@ enum NtObject {
         pending_replies: AlpcPendingReplies,
         start_sent: Arc<std::sync::atomic::AtomicBool>,
     },
+    /// Cross-process ALPC port (connection, server or client communication port).
+    AlpcPort(Arc<alpc::AlpcPort>),
     NamedPipeRoot {
         dir_entries: Vec<String>,
         dir_cursor: usize,
@@ -1924,6 +1928,7 @@ impl NtObject {
                 pending_replies: Arc::clone(pending_replies),
                 start_sent: Arc::clone(start_sent),
             },
+            Self::AlpcPort(p) => Self::AlpcPort(Arc::clone(p)),
             Self::NamedPipeRoot {
                 dir_entries,
                 dir_cursor,
@@ -4591,7 +4596,16 @@ fn nt_query_attributes_file(args: &[u64; 11], full: bool) -> i32 {
     }
     let (root_h, raw) = read_obj_attr_path(oa);
     let path = nt_path_to_linux(root_h, &raw);
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let meta = std::fs::metadata(&path);
+    if trace_files_enabled() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-file] QATTR '{raw}' (root={root_h:#x}) -> '{}' {}",
+            path.display(),
+            if meta.is_ok() { "OK" } else { "NOT_FOUND" }
+        );
+    }
+    let Ok(meta) = meta else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
     let mtime = unix_secs_to_filetime(meta.mtime());
@@ -12974,6 +12988,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 STATUS_SUCCESS
             } else if name.contains("coremessaging") {
                 STATUS_ACCESS_DENIED
+            } else if let Some(st) = alpc::connect_port(args) {
+                st
             } else {
                 if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
                     let _ = writeln!(
@@ -13012,6 +13028,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 STATUS_SUCCESS
             } else if name.contains("coremessaging") {
                 STATUS_ACCESS_DENIED
+            } else if let Some(st) = alpc::connect_port_ex(args) {
+                st
             } else {
                 if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
                     let _ = writeln!(
@@ -13022,6 +13040,17 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
         }
+        "NtAlpcCreatePort" => alpc::create_port(args),
+        "NtAlpcAcceptConnectPort" => alpc::accept_connect_port(args),
+        "NtAlpcCreatePortSection" => alpc::create_port_section(args),
+        "NtAlpcCreateSectionView" => alpc::create_section_view(args),
+        "NtAlpcCreateSecurityContext" => alpc::create_security_context(args),
+        "NtAlpcOpenSenderProcess" => alpc::open_sender_process(args),
+        "NtAlpcDeleteSecurityContext"
+        | "NtAlpcRevokeSecurityContext"
+        | "NtAlpcImpersonateClientOfPort"
+        | "NtAlpcImpersonateClientContainerOfPort"
+        | "NtAlpcCancelMessage" => STATUS_SUCCESS,
         "NtAlpcCreateResourceReserve" => {
             // NtAlpcCreateResourceReserve(PortHandle, Flags, MessageSize, ResourceId)
             static NEXT_ALPC_RES: AtomicU64 = AtomicU64::new(0x100);
@@ -13039,6 +13068,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let info_class = args[1] as u32;
             let info_buf = args[2] as *const u8;
             let info_len = (args[3] as u32) as usize;
+            if alpc::is_port(port_h) {
+                return alpc::set_information(args);
+            }
             if info_class == 2 && !info_buf.is_null() && info_len >= 16 {
                 // ALPC_PORT_ASSOCIATE_COMPLETION_PORT:
                 //   +0x00 PVOID CompletionKey; +0x08 HANDLE CompletionPort;
@@ -13069,12 +13101,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtAlpcQueryInformation"
-        | "NtAlpcDisconnectPort"
-        | "NtAlpcDeleteSectionView"
-        | "NtAlpcDeletePortSection" => STATUS_SUCCESS,
+        "NtAlpcQueryInformation" => alpc::query_information(args),
+        "NtAlpcDisconnectPort" => alpc::disconnect_port(args),
+        "NtAlpcDeleteSectionView" => alpc::delete_section_view(args),
+        "NtAlpcDeletePortSection" => alpc::delete_port_section(args),
         "NtAlpcSendWaitReceivePort" => {
             let port_h = args[0];
+            if alpc::is_port(port_h) {
+                return alpc::send_wait_receive(args);
+            }
             let send_msg = args[2] as *const u8;
             let send_attr = args[3] as *const u8;
             let recv_msg = args[4] as *mut u8;
@@ -15263,18 +15298,10 @@ fn build_scm_start_control_ndr() -> Vec<u8> {
 
 #[inline]
 fn alpc_context_attr_offset(alloc_attrs: u32) -> usize {
-    // ALPC_MESSAGE_ATTRIBUTES header (8B) followed by optional attributes in bit order:
-    //   bit 31 (0x80000000): ALPC_SECURITY_ATTR (0x20B on x64)
-    //   bit 30 (0x40000000): ALPC_DATA_VIEW_ATTR (0x18B on x64)
-    //   bit 29 (0x20000000): ALPC_CONTEXT_ATTR (0x20B on x64: PortContext +0x00, MessageContext +0x08)
-    let mut off = 8usize;
-    if (alloc_attrs & 0x8000_0000) != 0 {
-        off += 0x20;
-    }
-    if (alloc_attrs & 0x4000_0000) != 0 {
-        off += 0x18;
-    }
-    off
+    // ALPC_CONTEXT_ATTR (PortContext +0x00, MessageContext +0x08); callers check the bit.
+    const ALPC_MESSAGE_CONTEXT_ATTRIBUTE: u32 = 0x2000_0000;
+    const ALPC_ATTR_HEADER_LEN: usize = 8;
+    alpc::attr_offset(alloc_attrs, ALPC_MESSAGE_CONTEXT_ATTRIBUTE).unwrap_or(ALPC_ATTR_HEADER_LEN)
 }
 
 type AlpcPendingReplies = Arc<Mutex<VecDeque<(Vec<u8>, u64)>>>;
