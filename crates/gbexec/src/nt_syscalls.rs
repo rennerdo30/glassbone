@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
+mod lsa;
 
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_WAIT_0: i32 = 0;
@@ -13201,7 +13202,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
-            } else if name.contains("ntsvcs") {
+            } else if name.contains("ntsvcs") || name.contains("lsarpc_endpoint") {
                 let h = alloc_handle(NtObject::ScmAlpcPort {
                     iocp: Arc::new(Mutex::new(None)),
                     pending_replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -13241,7 +13242,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
-            } else if name.contains("ntsvcs") {
+            } else if name.contains("ntsvcs") || name.contains("lsarpc_endpoint") {
                 let h = alloc_handle(NtObject::ScmAlpcPort {
                     iocp: Arc::new(Mutex::new(None)),
                     pending_replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -15670,6 +15671,8 @@ fn handle_scm_alpc_message(
                     iface_uuid[14],
                     iface_uuid[15],
                 );
+                let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = writeln!(std::io::stderr(), "[gbexec-scm] ALPC lmtBind payload={hex}");
             }
             let ack_len = payload_len.max(72).min(max_recv.saturating_sub(40));
             let mut body = vec![0u8; ack_len];
@@ -15681,6 +15684,21 @@ fn handle_scm_alpc_message(
             }
             if ack_len >= 0x40 {
                 body[0x3C..0x40].copy_from_slice(&ctx_id.to_le_bytes()); // ContextId
+            }
+            // +0x20: transfer syntaxes offered (bit 0 = NDR20, bit 1 = NDR64). These stubs are
+            // NDR20, so accept only that one when the client offers several.
+            const BIND_SYNTAX_MASK_OFF: usize = 0x20;
+            const SYNTAX_NDR20: u32 = 0x1;
+            if ack_len >= BIND_SYNTAX_MASK_OFF + 4 {
+                let offered = u32::from_le_bytes(
+                    body[BIND_SYNTAX_MASK_OFF..BIND_SYNTAX_MASK_OFF + 4]
+                        .try_into()
+                        .expect("4 bytes"),
+                );
+                if offered & SYNTAX_NDR20 != 0 {
+                    body[BIND_SYNTAX_MASK_OFF..BIND_SYNTAX_MASK_OFF + 4]
+                        .copy_from_slice(&SYNTAX_NDR20.to_le_bytes());
+                }
             }
             reply_body = Some(body);
         }
@@ -15737,6 +15755,7 @@ fn handle_scm_alpc_message(
             });
             let is_scmr = bound_uuid == SCMR_UUID || bound_uuid == [0u8; 16];
             let is_scm_ctrl = bound_uuid == SCM_CTRL_UUID;
+            let is_lsa = bound_uuid == lsa::LSARPC_UUID;
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 if is_scmr {
                     let _ = writeln!(
@@ -15758,8 +15777,15 @@ fn handle_scm_alpc_message(
                     );
                 }
             }
+            let mut rpc_fault: Option<u32> = None;
             let ndr_opt: Option<Vec<u8>> = if is_scmr {
                 Some(dispatch_scmr_opnum(proc_num, stub))
+            } else if is_lsa {
+                let r = lsa::dispatch(proc_num, stub);
+                if r.is_none() {
+                    rpc_fault = Some(lsa::RPC_S_PROCNUM_OUT_OF_RANGE);
+                }
+                r
             } else if is_scm_ctrl {
                 match proc_num {
                     0 => {
@@ -15801,6 +15827,16 @@ fn handle_scm_alpc_message(
                 let copy_n = ndr_reply.len().min(resp_data_len.saturating_sub(24));
                 if copy_n > 0 {
                     body[24..24 + copy_n].copy_from_slice(&ndr_reply[..copy_n]);
+                }
+                reply_body = Some(body);
+            } else if let Some(status) = rpc_fault {
+                // lmtFault: RPC status + the failed call's id
+                let fault_len = 16usize.min(max_recv.saturating_sub(40));
+                let mut body = vec![0u8; fault_len];
+                body[0..8].copy_from_slice(&2u64.to_le_bytes());
+                if fault_len >= 16 {
+                    body[8..12].copy_from_slice(&status.to_le_bytes());
+                    body[12..16].copy_from_slice(&call_id.to_le_bytes());
                 }
                 reply_body = Some(body);
             }

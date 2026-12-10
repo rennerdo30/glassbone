@@ -1598,7 +1598,9 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             sud_set(SUD_BLOCK);
             return;
         }
-        if nt_name == "NtRaiseHardError" && (args[0] as u32) == 0xD000_0409 {
+        if (nt_name == "NtRaiseHardError" && (args[0] as u32) == 0xD000_0409)
+            || backtrace_requested_for(nt_name)
+        {
             let cur_rsp = uc.uc_mcontext.gregs[REG_RSP] as usize;
             let cur_rip = uc.uc_mcontext.gregs[REG_RIP] as u64;
             let mut mods: Vec<(u64, u64, String)> = Vec::new();
@@ -1630,7 +1632,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 }
             }
             let mut bt = format!(
-                "[gbexec-harderr-bt] pid={} rip={:#x} rsp={:#x}",
+                "[gbexec-syscall-bt] {nt_name} pid={} rip={:#x} rsp={:#x}",
                 std::process::id(),
                 cur_rip,
                 cur_rsp
@@ -1664,6 +1666,20 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
 
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
     sud_set(SUD_BLOCK);
+}
+
+/// `GLASSBONE_BT_SYSCALL=NtFoo,NtBar` prints a module-relative stack scan whenever one of
+/// those syscalls is trapped (diagnostics for "who calls this?").
+fn backtrace_requested_for(nt_name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            env::var("GLASSBONE_BT_SYSCALL")
+                .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_default()
+        })
+        .iter()
+        .any(|n| n == nt_name)
 }
 
 /// Build `PEB->ActivationContextData` from the image manifest, as Windows process creation
