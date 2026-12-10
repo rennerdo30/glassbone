@@ -2584,6 +2584,102 @@ fn read_unicode_string(us: *const UnicodeString) -> Option<String> {
     Some(String::from_utf16_lossy(&slice[..end]))
 }
 
+/// CNG interfaces under which the system configuration lists `function`
+/// (`Control\Cryptography\Configuration\Local\Default\<interface>\<function>`), as cng.sys
+/// resolves providers. Empty when the function is not configured or no hive is mounted.
+fn cng_function_interfaces(function: &str) -> Vec<u32> {
+    const CNG_DEFAULT_CONTEXT: &str = "\\registry\\machine\\system\\currentcontrolset\\control\\cryptography\\configuration\\local\\default";
+    const CNG_INTERFACES: std::ops::RangeInclusive<u32> = 1..=8;
+    let function = function.to_ascii_lowercase();
+    with_nt(|st| {
+        CNG_INTERFACES
+            .filter(|i| {
+                resolve_hive_key(st, &format!("{CNG_DEFAULT_CONTEXT}\\{i:08x}\\{function}"))
+                    .is_some()
+            })
+            .collect()
+    })
+}
+
+/// Access check with audit alarm, under gbexec's token model (as `NtAccessCheck`: the caller
+/// holds every right). Generic rights are mapped through the object's GENERIC_MAPPING and
+/// MAXIMUM_ALLOWED becomes the mapping's GenericAll. No audit is generated.
+fn srm_access_check_audit(
+    desired: u32,
+    mapping: *const u32,
+    granted: *mut u32,
+    status: *mut i32,
+    generate_on_close: *mut u8,
+) -> i32 {
+    const GENERIC_BITS: [u32; 4] = [0x8000_0000, 0x4000_0000, 0x2000_0000, 0x1000_0000];
+    const GENERIC_ALL_INDEX: usize = 3;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const FULL_STANDARD_AND_SPECIFIC: u32 = 0x001F_0FFF;
+    let map: Option<[u32; 4]> = (!mapping.is_null())
+        .then(|| core::array::from_fn(|i| unsafe { ptr::read_unaligned(mapping.add(i)) }));
+    let mut access = desired;
+    if let Some(m) = map {
+        for (bit, mapped) in GENERIC_BITS.iter().zip(m) {
+            if access & bit != 0 {
+                access = (access & !bit) | mapped;
+            }
+        }
+    }
+    if access & MAXIMUM_ALLOWED != 0 {
+        access &= !MAXIMUM_ALLOWED;
+        access |= map.map_or(FULL_STANDARD_AND_SPECIFIC, |m| m[GENERIC_ALL_INDEX]);
+    }
+    if granted.is_null() || status.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        *granted = access;
+        *status = STATUS_SUCCESS;
+        if !generate_on_close.is_null() {
+            *generate_on_close = 0;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `GLASSBONE_DBGPRINT`: enable the kernel debug filter so DbgPrint(Ex) text reaches stderr
+/// (the role a kernel debugger plays on Windows).
+pub fn dbgprint_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GLASSBONE_DBGPRINT").is_some())
+}
+
+/// The one volume device gbexec exposes; C: and Z: (the Linux root) both live on it.
+const VOLUME_DEVICE: &str = "\\Device\\HarddiskVolume1";
+
+/// Symbolic links of the object manager namespace and their targets. Names that are
+/// not links fail like they do on Windows: device objects with a type mismatch, the
+/// rest (for example drive letters that do not exist) as not found.
+fn symlink_target(name: &str) -> Result<String, i32> {
+    const STATUS_OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024u32 as i32;
+    const DOS_DEVICE_PREFIXES: [&str; 3] = ["\\??\\", "\\dosdevices\\", "\\global??\\"];
+    const DRIVE_LINKS: [&str; 3] = ["c:", "z:", "harddiskvolume1"];
+    let lower = name.trim_end_matches('\\').to_ascii_lowercase();
+    match lower.as_str() {
+        "\\knowndlls\\knowndllpath" => return Ok("C:\\Windows\\System32".into()),
+        "\\knowndlls32\\knowndllpath" => return Ok("C:\\Windows\\SysWOW64".into()),
+        "\\systemroot" => return Ok(format!("{VOLUME_DEVICE}\\Windows")),
+        "\\dosdevices" => return Ok("\\??".into()),
+        _ => {}
+    }
+    if let Some(dev) = DOS_DEVICE_PREFIXES
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+        && DRIVE_LINKS.contains(&dev)
+    {
+        return Ok(VOLUME_DEVICE.into());
+    }
+    if lower.starts_with("\\device\\") {
+        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+    }
+    Err(STATUS_OBJECT_NAME_NOT_FOUND)
+}
+
 fn read_obj_attr_path(oa: *const ObjectAttributes) -> (u64, String) {
     if oa.is_null() {
         return (0, String::new());
@@ -5840,6 +5936,9 @@ fn resolve_hive_key<'a>(
     full_lower: &str,
 ) -> Option<(&'a crate::regf::RegfHive, u32)> {
     let p = full_lower.trim_end_matches('\\');
+    if st.persisted_reg.hive_masked(p) {
+        return None; // deleted by NtDeleteKey
+    }
     for (prefix, hive) in [
         ("\\registry\\machine\\sam", st.hive_sam.as_ref()),
         ("\\registry\\machine\\security", st.hive_security.as_ref()),
@@ -5921,43 +6020,33 @@ fn nt_open_or_create_key(args: &[u64; 11], is_create: bool) -> i32 {
             full_lower
         );
     }
-    if !is_create {
-        let ok = with_nt(|st| {
-            let p = full_lower.trim_end_matches('\\');
-            if matches!(
-                p,
-                "\\registry"
-                    | "\\registry\\machine"
-                    | "\\registry\\machine\\software"
-                    | "\\registry\\machine\\system"
-                    | "\\registry\\machine\\system\\currentcontrolset"
-                    | "\\registry\\user"
-                    | "\\registry\\user\\.default"
-            ) {
-                return true;
-            }
-            if resolve_hive_key(st, p).is_some() {
-                return true;
-            }
-            sync_persisted_user_reg(st);
-            if st.persisted_reg.key_exists(p) {
-                return true;
-            }
-            let prefix = format!("{p}\\");
-            st.reg_values
-                .keys()
-                .any(|(k, _)| k == p || k.starts_with(&prefix))
-        });
-        if !ok {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        }
+    const REG_CREATED_NEW_KEY: u32 = 1;
+    const REG_OPENED_EXISTING_KEY: u32 = 2;
+    let key_path = full_lower.trim_end_matches('\\').to_string();
+    let existed = with_nt(|st| reg_key_exists(st, &key_path));
+    if !is_create && !existed {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if is_create && !existed {
+        // NtCreateKey(.., TitleIndex, Class, ..): the class is fixed when the key is created.
+        // LSA keeps its boot key in the class names of Control\Lsa\{JD,Skew1,GBG,Data}.
+        let class: Vec<u16> = read_unicode_string(args[4] as *const UnicodeString)
+            .unwrap_or_default()
+            .encode_utf16()
+            .collect();
+        with_nt(|st| persist_reg_create_key(st, &key_path, &class));
     }
     let h = alloc_handle(NtObject::RegKey { path: full_lower });
     if !out_h.is_null() {
         unsafe { *out_h = h };
     }
     if is_create && args[6] != 0 {
-        unsafe { *(args[6] as *mut u32) = 1 }; // REG_CREATED_NEW_KEY
+        let disposition = if existed {
+            REG_OPENED_EXISTING_KEY
+        } else {
+            REG_CREATED_NEW_KEY
+        };
+        unsafe { *(args[6] as *mut u32) = disposition };
     }
     STATUS_SUCCESS
 }
@@ -6065,6 +6154,11 @@ fn collect_reg_subkeys(st: &mut NtState, p: &str) -> Vec<String> {
         for i in 0..(s as usize) {
             if let Some(name) = hive.subkey_name_at(nk, i) {
                 let lo = name.to_ascii_lowercase();
+                if !st.persisted_reg.masked.is_empty()
+                    && st.persisted_reg.hive_masked(&format!("{p}\\{lo}"))
+                {
+                    continue; // deleted; listed again below if it was re-created
+                }
                 if seen.insert(lo) {
                     out.push(name);
                 }
@@ -6306,6 +6400,7 @@ fn user_reg_path() -> PathBuf {
 //
 // `user_reg.bin` is "GBREG001" followed by records {klen, vlen, type, dlen, key, value, data}.
 // Writers append one record per change (later records win); a deletion appends a tombstone.
+// Key creation and key deletion are records with reserved types and an empty value name.
 // Readers apply only bytes they have not seen yet, keyed by inode. When dead records dominate,
 // the journal is compacted under an exclusive lock and replaced by rename (new inode).
 
@@ -6313,6 +6408,10 @@ const REG_JOURNAL_MAGIC: &[u8; 8] = b"GBREG001";
 const REG_RECORD_HEADER_LEN: usize = 16;
 /// Record type marking a deleted value.
 const REG_TOMBSTONE_TYPE: u32 = u32::MAX;
+/// Record type for NtCreateKey of a new key; data is its class name (UTF-16LE, may be empty).
+const REG_KEY_CREATE_TYPE: u32 = u32::MAX - 1;
+/// Record type for NtDeleteKey.
+const REG_KEY_DELETE_TYPE: u32 = u32::MAX - 2;
 /// Compact once the journal holds this many more records than live values...
 const REG_COMPACT_MIN_DEAD: usize = 4096;
 /// ...and dead records outnumber live ones.
@@ -6331,9 +6430,85 @@ struct RegOverlay {
     by_key: HashMap<String, HashSet<String>>,
     /// key path -> direct child key names (every ancestor of a stored key is indexed)
     children: HashMap<String, HashSet<String>>,
+    /// Keys created by NtCreateKey -> class name (UTF-16, may be empty).
+    created: HashMap<String, Vec<u16>>,
+    /// Canonical paths of deleted keys: the read-only hive's copy is hidden from then on,
+    /// even when the key is created again.
+    masked: HashSet<String>,
+}
+
+/// Canonical spelling for hive masks: `CurrentControlSet` is the link to `ControlSet001`.
+fn canonical_reg_path(p: &str) -> String {
+    const CCS: &str = "\\registry\\machine\\system\\currentcontrolset";
+    const CS1: &str = "\\registry\\machine\\system\\controlset001";
+    match p.strip_prefix(CCS) {
+        Some(rest) if rest.is_empty() || rest.starts_with('\\') => format!("{CS1}{rest}"),
+        _ => p.to_string(),
+    }
 }
 
 impl RegOverlay {
+    /// Record `key` under each ancestor's child set.
+    fn index_ancestors(&mut self, key: &str) {
+        let mut path = key;
+        while let Some(i) = path.rfind('\\') {
+            let (parent, child) = (&path[..i], &path[i + 1..]);
+            if parent.is_empty() {
+                break;
+            }
+            let set = self.children.entry(parent.to_string()).or_default();
+            if !set.insert(child.to_string()) {
+                break; // ancestors above are already indexed
+            }
+            path = parent;
+        }
+    }
+
+    /// NtCreateKey made `key` (it exists without values from now on).
+    fn create_key(&mut self, key: String, class: Vec<u16>) {
+        self.index_ancestors(&key);
+        self.created.insert(key, class);
+    }
+
+    /// NtDeleteKey: drop the key's values and class, unlink it from its parent and hide
+    /// the hive's copy of it.
+    fn delete_key(&mut self, key: &str) {
+        for val in self.by_key.remove(key).unwrap_or_default() {
+            self.values.remove(&(key.to_string(), val));
+        }
+        self.created.remove(key);
+        self.children.remove(key);
+        if let Some(i) = key.rfind('\\')
+            && let Some(set) = self.children.get_mut(&key[..i])
+        {
+            set.remove(&key[i + 1..]);
+        }
+        self.masked.insert(canonical_reg_path(key));
+    }
+
+    /// The hive's copy of `key` was deleted (directly or with an ancestor).
+    fn hive_masked(&self, key: &str) -> bool {
+        if self.masked.is_empty() {
+            return false;
+        }
+        let canon = canonical_reg_path(key);
+        let mut path = canon.as_str();
+        loop {
+            if self.masked.contains(path) {
+                return true;
+            }
+            match path.rfind('\\') {
+                Some(i) if i > 0 => path = &path[..i],
+                _ => return false,
+            }
+        }
+    }
+
+    /// Class of a key created through the overlay (the hive's class does not apply).
+    fn class_of(&self, key: &str) -> Option<&Vec<u16>> {
+        self.created.get(key)
+    }
+
     fn get(&self, key: &str, val: &str) -> Option<&(u32, Vec<u8>)> {
         self.values.get(&(key.to_string(), val.to_string()))
     }
@@ -6344,18 +6519,7 @@ impl RegOverlay {
 
     fn insert(&mut self, key: String, val: String, ty: u32, data: Vec<u8>) {
         if !self.by_key.contains_key(&key) {
-            let mut path = key.as_str();
-            while let Some(i) = path.rfind('\\') {
-                let (parent, child) = (&path[..i], &path[i + 1..]);
-                if parent.is_empty() {
-                    break;
-                }
-                let set = self.children.entry(parent.to_string()).or_default();
-                if !set.insert(child.to_string()) {
-                    break; // ancestors above are already indexed
-                }
-                path = parent;
-            }
+            self.index_ancestors(&key);
         }
         self.by_key
             .entry(key.clone())
@@ -6379,15 +6543,20 @@ impl RegOverlay {
         self.values.clear();
         self.by_key.clear();
         self.children.clear();
+        self.created.clear();
+        self.masked.clear();
     }
 
+    /// Live journal records: values, created keys and deletion masks.
     fn len(&self) -> usize {
-        self.values.len()
+        self.values.len() + self.created.len() + self.masked.len()
     }
 
-    /// The key holds values or has stored descendants.
+    /// The key holds values, was created, or has stored descendants.
     fn key_exists(&self, key: &str) -> bool {
-        self.by_key.contains_key(key) || self.children.contains_key(key)
+        self.by_key.contains_key(key)
+            || self.children.contains_key(key)
+            || self.created.contains_key(key)
     }
 
     fn subkeys<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a String> + 'a {
@@ -6451,6 +6620,16 @@ fn apply_reg_records(buf: &[u8], map: &mut RegOverlay) -> (usize, usize) {
         let v = String::from_utf8_lossy(&buf[body + klen..body + klen + vlen]).into_owned();
         if ty == REG_TOMBSTONE_TYPE {
             map.remove(&k, &v);
+        } else if ty == REG_KEY_CREATE_TYPE {
+            let units = buf[body + klen + vlen..end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|ch| u16::from_le_bytes(*ch))
+                .collect();
+            map.create_key(k, units);
+        } else if ty == REG_KEY_DELETE_TYPE {
+            map.delete_key(&k);
         } else {
             map.insert(k, v, ty, buf[body + klen + vlen..end].to_vec());
         }
@@ -6513,7 +6692,19 @@ fn compact_persisted_user_reg(st: &mut NtState) {
     let path = user_reg_path();
     st.persisted_reg_pos = None;
     sync_persisted_user_reg(st);
+    // Masks first: replaying a deletion after a re-creation would undo the re-creation.
     let mut out = REG_JOURNAL_MAGIC.to_vec();
+    for k in &st.persisted_reg.masked {
+        out.extend_from_slice(&reg_record(k, "", REG_KEY_DELETE_TYPE, &[]));
+    }
+    for (k, class) in &st.persisted_reg.created {
+        out.extend_from_slice(&reg_record(
+            k,
+            "",
+            REG_KEY_CREATE_TYPE,
+            &utf16_le_bytes(class),
+        ));
+    }
     for ((k, v), (ty, d)) in st.persisted_reg.iter() {
         out.extend_from_slice(&reg_record(k, v, *ty, d));
     }
@@ -6565,6 +6756,73 @@ fn persist_reg_set(st: &mut NtState, key: &str, val: &str, ty: u32, data: &[u8])
 
 fn persist_reg_delete(st: &mut NtState, key: &str, val: &str) {
     append_persisted_user_reg(st, key, val, REG_TOMBSTONE_TYPE, &[]);
+}
+
+fn persist_reg_create_key(st: &mut NtState, key: &str, class: &[u16]) {
+    append_persisted_user_reg(st, key, "", REG_KEY_CREATE_TYPE, &utf16_le_bytes(class));
+}
+
+/// NtDeleteKey: a key with subkeys cannot be deleted; hive roots never.
+fn nt_delete_key(key_h: u64) -> i32 {
+    const STATUS_CANNOT_DELETE: i32 = 0xC000_0121u32 as i32;
+    const HIVE_ROOTS: [&str; 9] = [
+        "\\registry",
+        "\\registry\\machine",
+        "\\registry\\machine\\software",
+        "\\registry\\machine\\system",
+        "\\registry\\machine\\sam",
+        "\\registry\\machine\\security",
+        "\\registry\\user",
+        "\\registry\\user\\.default",
+        "\\registry\\machine\\system\\currentcontrolset",
+    ];
+    with_nt(|st| {
+        let Some(NtObject::RegKey { path }) = st.handles.get(&key_h) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let p = path.trim_end_matches('\\').to_string();
+        if HIVE_ROOTS.contains(&p.as_str()) || !collect_reg_subkeys(st, &p).is_empty() {
+            return STATUS_CANNOT_DELETE;
+        }
+        append_persisted_user_reg(st, &p, "", REG_KEY_DELETE_TYPE, &[]);
+        st.reg_values.retain(|(k, _), _| k != &p);
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(std::io::stderr(), "[gbexec-reg] NtDeleteKey('{p}')");
+        }
+        STATUS_SUCCESS
+    })
+}
+
+fn utf16_le_bytes(units: &[u16]) -> Vec<u8> {
+    units.iter().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// The key exists in a mounted hive, the persisted overlay, or the in-memory values.
+fn reg_key_exists(st: &mut NtState, path: &str) -> bool {
+    let p = path.trim_end_matches('\\');
+    if matches!(
+        p,
+        "\\registry"
+            | "\\registry\\machine"
+            | "\\registry\\machine\\software"
+            | "\\registry\\machine\\system"
+            | "\\registry\\machine\\system\\currentcontrolset"
+            | "\\registry\\user"
+            | "\\registry\\user\\.default"
+    ) {
+        return true;
+    }
+    if resolve_hive_key(st, p).is_some() {
+        return true;
+    }
+    sync_persisted_user_reg(st);
+    if st.persisted_reg.key_exists(p) {
+        return true;
+    }
+    let prefix = format!("{p}\\");
+    st.reg_values
+        .keys()
+        .any(|(k, _)| k == p || k.starts_with(&prefix))
 }
 
 fn nt_set_value_key(args: &[u64; 11]) -> i32 {
@@ -7248,8 +7506,10 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
 /// Notification events the NT kernel creates during boot, with their initial state.
 /// (`\SECURITY` events come from security initialization; the memory-condition events from
 /// the memory manager, which reports ample free memory.)
-const KERNEL_NAMED_EVENTS: [(&str, bool); 11] = [
+const KERNEL_NAMED_EVENTS: [(&str, bool); 12] = [
     ("\\security\\lsa_authentication_initialized", false),
+    // Set once a hard-error port is registered (csrss); none is, so it stays clear.
+    ("\\kernelobjects\\systemerrorportready", false),
     ("\\kernelobjects\\lowmemorycondition", false),
     ("\\kernelobjects\\highmemorycondition", true),
     ("\\kernelobjects\\lowpagedpoolcondition", false),
@@ -10541,6 +10801,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                                     req_iface = v;
                                 }
                             }
+                            let configured = if req_iface == 0 {
+                                cng_function_interfaces(&func_name)
+                            } else {
+                                Vec::new()
+                            };
                             let ifaces: &[u32] = if req_iface != 0 {
                                 match req_iface {
                                     1 => &[1],
@@ -10552,6 +10817,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                                     7 => &[7],
                                     _ => &[6],
                                 }
+                            } else if !configured.is_empty() {
+                                &configured
                             } else {
                                 let up = func_name.to_ascii_uppercase();
                                 if up.starts_with("SHA") || up.starts_with("MD") {
@@ -11922,7 +12189,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtQueryValueKey" => nt_query_value_key(args),
         "NtSetValueKey" => nt_set_value_key(args),
         "NtDeleteValueKey" => nt_delete_value_key(args),
-        "NtDeleteKey" => STATUS_SUCCESS,
+        "NtDeleteKey" => nt_delete_key(args[0]),
         "NtNotifyChangeKey" | "NtNotifyChangeMultipleKeys" => {
             // Asynchronous registry watch must reset its Event and return STATUS_PENDING
             // until a change occurs; returning STATUS_SUCCESS causes Win32 threadpools to spin.
@@ -11971,9 +12238,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 let p = path.trim_end_matches('\\').to_string();
                 let s = collect_reg_subkeys(st, &p).len() as u32;
                 let v = collect_reg_values(st, &p).len() as u32;
-                let cls = resolve_hive_key(st, &p)
-                    .map(|(hive, nk)| hive.class_name(nk))
-                    .unwrap_or_default();
+                sync_persisted_user_reg(st);
+                let cls = match st.persisted_reg.class_of(&p) {
+                    Some(c) => c.clone(),
+                    None => resolve_hive_key(st, &p)
+                        .map(|(hive, nk)| hive.class_name(nk))
+                        .unwrap_or_default(),
+                };
                 (s, v, p, cls)
             });
             // KEY_BASIC/NODE/FULL_INFORMATION: names and class data follow fixed headers.
@@ -12682,6 +12953,30 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
+        // (SubsystemName, HandleId, GenerateOnClose): the SRM writes a close audit only when
+        // the open asked for one; no audit policy is active, so there is nothing to record.
+        "NtCloseObjectAuditAlarm" => STATUS_SUCCESS,
+        // (SubsystemName, HandleId, ObjectTypeName, ObjectName, SecurityDescriptor,
+        //  DesiredAccess, GenericMapping, ObjectCreation, GrantedAccess, AccessStatus,
+        //  GenerateOnClose)
+        "NtAccessCheckAndAuditAlarm" => srm_access_check_audit(
+            args[5] as u32,
+            args[6] as *const u32,
+            args[8] as *mut u32,
+            args[9] as *mut i32,
+            args[10] as *mut u8,
+        ),
+        // (SubsystemName, HandleId, ObjectTypeName, ObjectName, SecurityDescriptor,
+        //  PrincipalSelfSid, DesiredAccess, AuditType, Flags, ObjectTypeList,
+        //  ObjectTypeListLength, GenericMapping, ObjectCreation, GrantedAccess, AccessStatus,
+        //  GenerateOnClose)
+        "NtAccessCheckByTypeAndAuditAlarm" => srm_access_check_audit(
+            args[6] as u32,
+            crate::nt_syscall_stack_arg(11) as *const u32,
+            crate::nt_syscall_stack_arg(13) as *mut u32,
+            crate::nt_syscall_stack_arg(14) as *mut i32,
+            crate::nt_syscall_stack_arg(15) as *mut u8,
+        ),
         "NtPrivilegeCheck" => {
             // (ClientToken, RequiredPrivileges: PRIVILEGE_SET*, Result: BOOLEAN*)
             // Same token model as NtAccessCheck: the caller holds every privilege, so each
@@ -12919,6 +13214,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             } else {
                 format!("{root_name}\\{raw}")
             };
+            let resolved = symlink_target(&full);
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-ob] NtOpenSymbolicLinkObject('{full}') -> {resolved:x?}"
+                );
+            }
+            if let Err(status) = resolved {
+                return status;
+            }
             let h = alloc_handle(NtObject::SymLink(full));
             if !out_h.is_null() {
                 unsafe { *out_h = h };
@@ -12933,15 +13238,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 Some(NtObject::SymLink(s)) => s.clone(),
                 _ => String::new(),
             });
-            let lower_link = link_name.to_ascii_lowercase();
-            let target =
-                if lower_link.contains("knowndlls32") && lower_link.contains("knowndllpath") {
-                    "C:\\Windows\\SysWOW64"
-                } else if lower_link.contains("knowndllpath") {
-                    "C:\\Windows\\System32"
-                } else {
-                    "\\Device\\HarddiskVolume1"
-                };
+            let Ok(target) = symlink_target(&link_name) else {
+                return STATUS_INVALID_HANDLE;
+            };
             let units: Vec<u16> = target.encode_utf16().collect();
             let byte_len = (units.len() * 2) as u32;
             if !ret_len.is_null() {
@@ -13231,7 +13530,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             unsafe { *out_h = h };
             STATUS_SUCCESS
         }
-        "NtQueryDebugFilterState" => STATUS_SUCCESS,
+        // Returns TRUE when DbgPrintEx output for (ComponentId, Level) is enabled.
+        "NtQueryDebugFilterState" => i32::from(dbgprint_enabled()),
         "NtResumeThread" => {
             let h = args[0];
             let prev = args[1] as *mut u32;
@@ -13292,7 +13592,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtSetSecurityObject" | "NtTraceEvent" | "NtSetWnfProcessNotificationEvent" => {
             STATUS_SUCCESS
         }
-        "NtTraceControl" => STATUS_NOT_SUPPORTED,
+        "NtTraceControl" => {
+            // EtwRegisterSecurityProvider: LSA's audit subsystem (lsaadt) announces itself as
+            // the security event provider; the kernel records it and returns success.
+            const ETW_REGISTER_SECURITY_PROVIDER: u64 = 0x18;
+            if args[0] == ETW_REGISTER_SECURITY_PROVIDER {
+                STATUS_SUCCESS
+            } else {
+                STATUS_NOT_SUPPORTED
+            }
+        }
         "NtConnectPort" => nt_connect_port(args, false),
         "NtSecureConnectPort" => nt_connect_port(args, true),
         "NtRequestWaitReplyPort" => nt_request_wait_reply_port(args),
@@ -13456,6 +13765,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtAlpcCreateSectionView" => alpc::create_section_view(args),
         "NtAlpcCreateSecurityContext" => alpc::create_security_context(args),
         "NtAlpcOpenSenderProcess" => alpc::open_sender_process(args),
+        "NtAlpcQueryInformationMessage" => alpc::query_information_message(args),
         "NtAlpcDeleteSecurityContext"
         | "NtAlpcRevokeSecurityContext"
         | "NtAlpcImpersonateClientOfPort"
@@ -16319,6 +16629,72 @@ mod nt_core_tests {
         let mut map = RegOverlay::default();
         assert_eq!(apply_reg_records(&buf, &mut map), (whole, 1));
         assert_eq!(map.get("k", "v"), Some(&(1, b"data".to_vec())));
+    }
+
+    #[test]
+    fn symlinks_resolve_existing_drives_and_reject_devices() {
+        assert_eq!(
+            symlink_target("\\DosDevices\\C:"),
+            Ok(VOLUME_DEVICE.to_string())
+        );
+        assert_eq!(symlink_target("\\??\\Z:"), Ok(VOLUME_DEVICE.to_string()));
+        assert_eq!(
+            symlink_target("\\KnownDlls\\KnownDllPath"),
+            Ok("C:\\Windows\\System32".to_string())
+        );
+        assert_eq!(
+            symlink_target("\\DosDevices\\Q:"),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        // A device is not a link: following C: ends at the volume instead of looping.
+        assert_eq!(symlink_target(VOLUME_DEVICE), Err(0xC000_0024u32 as i32));
+    }
+
+    #[test]
+    fn registry_journal_keeps_key_class_names() {
+        let key = "\\registry\\machine\\system\\controlset001\\control\\lsa\\jd";
+        let class: Vec<u16> = "1a2b3c4d".encode_utf16().collect();
+        let buf = reg_record(key, "", REG_KEY_CREATE_TYPE, &utf16_le_bytes(&class));
+        let mut map = RegOverlay::default();
+        assert_eq!(apply_reg_records(&buf, &mut map), (buf.len(), 1));
+        assert_eq!(map.class_of(key), Some(&class));
+        assert!(map.key_exists(key));
+        assert!(
+            map.subkeys("\\registry\\machine\\system\\controlset001\\control\\lsa")
+                .any(|c| c == "jd")
+        );
+        assert!(
+            map.values_of(key).next().is_none(),
+            "a class is not a value"
+        );
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn registry_journal_delete_masks_hive_and_recreate_keeps_new_class() {
+        let lsa = "\\registry\\machine\\system\\currentcontrolset\\control\\lsa";
+        let jd = format!("{lsa}\\jd");
+        let class: Vec<u16> = "5c2a6a45".encode_utf16().collect();
+        let mut buf = reg_record(&jd, "lookup", 3, b"old");
+        buf.extend(reg_record(&jd, "", REG_KEY_DELETE_TYPE, &[]));
+        let mut map = RegOverlay::default();
+        apply_reg_records(&buf, &mut map);
+        assert!(!map.key_exists(&jd));
+        assert!(map.get(&jd, "lookup").is_none());
+        assert!(!map.subkeys(lsa).any(|c| c == "jd"));
+        // The hive copy is hidden under either spelling of the control set.
+        assert!(map.hive_masked("\\registry\\machine\\system\\controlset001\\control\\lsa\\jd"));
+        assert!(map.hive_masked(&format!("{jd}\\child")));
+        assert!(!map.hive_masked(lsa));
+
+        let again = reg_record(&jd, "", REG_KEY_CREATE_TYPE, &utf16_le_bytes(&class));
+        apply_reg_records(&again, &mut map);
+        assert!(map.key_exists(&jd));
+        assert_eq!(map.class_of(&jd), Some(&class));
+        assert!(
+            map.hive_masked(&jd),
+            "a re-created key does not show the old hive data"
+        );
     }
 
     #[test]

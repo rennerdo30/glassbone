@@ -402,6 +402,19 @@ thread_local! {
     static TL_SYSCALL_A0: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
+/// Argument `index` (0-based) of the NT syscall being handled on this thread, for syscalls
+/// with more parameters than the dispatcher's register/stack copy holds. x64 passes the
+/// first four in registers and the rest at [rsp+0x28 + 8*(index-4)] (rsp at the syscall).
+pub(crate) fn nt_syscall_stack_arg(index: usize) -> u64 {
+    const FIRST_STACK_ARG: usize = 4;
+    const STACK_ARG_SLOT: usize = 5; // return address + 32-byte home area
+    let rsp = TL_SYSCALL_RSP.get() as *const u64;
+    if rsp.is_null() || index < FIRST_STACK_ARG {
+        return 0;
+    }
+    unsafe { *rsp.add(STACK_ARG_SLOT + index - FIRST_STACK_ARG) }
+}
+
 struct SyscallTraceGuard;
 impl Drop for SyscallTraceGuard {
     fn drop(&mut self) {
@@ -775,6 +788,39 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             }
             0
         };
+        // DebugService(BREAKPOINT_PRINT, Buffer, Length, ComponentId, Level) is `int 0x2d; int3`.
+        // Without a kernel debugger the kernel consumes the print and resumes after the int3;
+        // no exception reaches user mode. GLASSBONE_DBGPRINT copies the text to stderr.
+        const BREAKPOINT_PRINT: i64 = 1;
+        const DEBUG_SERVICE_LEN: u64 = 3; // cd 2d cc
+        const MAX_DBGPRINT: usize = 512;
+        if sig == SIGSEGV
+            && cr2 == 0
+            && rip > 0x1_0000
+            && matches!(err, 0x16A | 0x162 | 0x14A)
+            && unsafe { *(rip as *const u8) == 0xCD && *((rip + 1) as *const u8) == 0x2D }
+            && uc.uc_mcontext.gregs[REG_RAX] == BREAKPOINT_PRINT
+        {
+            let g = &uc.uc_mcontext.gregs;
+            let (buf, len) = (g[REG_RCX] as u64, (g[REG_RDX] as u64 & 0xFFFF) as usize);
+            if nt_syscalls::dbgprint_enabled() && buf > 0x1_0000 && len > 0 {
+                let text = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
+                let mut line = [0u8; MAX_DBGPRINT + 32];
+                let prefix = b"[gbexec-dbgprint] ";
+                let n = text.len().min(MAX_DBGPRINT);
+                line[..prefix.len()].copy_from_slice(prefix);
+                line[prefix.len()..prefix.len() + n].copy_from_slice(&text[..n]);
+                let mut end = prefix.len() + n;
+                if text.get(n.wrapping_sub(1)) != Some(&b'\n') {
+                    line[end] = b'\n';
+                    end += 1;
+                }
+                unsafe { syscall(1i64, 2i64, line.as_ptr(), end) };
+            }
+            uc.uc_mcontext.gregs[REG_RIP] = (rip + DEBUG_SERVICE_LEN) as i64;
+            uc.uc_mcontext.gregs[REG_RAX] = 0;
+            return;
+        }
         if rep < 64 {
             let (exc_code, exc_flags, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
@@ -1672,6 +1718,28 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 }
             }
             eprintln!("{bt}");
+            // GLASSBONE_BT_EXCEPTION=<code>: find EXCEPTION_RECORDs with that code on the stack
+            // and print their ExceptionAddress (who raised it; stack scans are noisy).
+            const EXCEPTION_RECORD_ADDRESS_OFF: usize = 0x10;
+            if let Some(code) = env::var("GLASSBONE_BT_EXCEPTION")
+                .ok()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            {
+                for k in 0..scan * 2 {
+                    let at = cur_rsp + k * 4;
+                    if unsafe { *(at as *const u32) } != code || !at.is_multiple_of(8) {
+                        continue;
+                    }
+                    let addr = unsafe { *((at + EXCEPTION_RECORD_ADDRESS_OFF) as *const u64) };
+                    if let Some((sb, _, nm)) = mods.iter().find(|(s, e, _)| addr >= *s && addr < *e)
+                    {
+                        eprintln!(
+                            "[gbexec-syscall-bt] exception {code:#x} record at {at:#x}: raised at {nm}+{:#x}",
+                            addr - *sb
+                        );
+                    }
+                }
+            }
         }
         nt_syscalls::dispatch_nt_syscall(nt_name, raw_ssn, &args)
     } else {

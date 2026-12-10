@@ -1425,6 +1425,50 @@ pub(super) fn query_information(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
+/// NtAlpcQueryInformationMessage(PortHandle, PortMessage, MessageInformationClass,
+///     MessageInformation, Length, ReturnLength): facts about a received message's sender.
+/// Every process runs with the same token model, so the sender's user SID is the one
+/// `NtQueryInformationToken(TokenUser)` reports and its token was never modified.
+pub(super) fn query_information_message(args: &[u64; 11]) -> i32 {
+    const ALPC_MESSAGE_SID_INFORMATION: u32 = 0;
+    const ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION: u32 = 1;
+    const USER_SID_MAX_LEN: usize = 68; // SECURITY_MAX_SID_SIZE
+    const LUID_LEN: usize = 8;
+    const UNMODIFIED_TOKEN_ID: u64 = 0;
+    let class = args[2] as u32;
+    let buf = args[3] as *mut u8;
+    let len = (args[4] as u32) as usize;
+    let ret = args[5] as *mut u32;
+    alpc_trace!(
+        "NtAlpcQueryInformationMessage(port={:#x}, class={class}, len={len})",
+        args[0]
+    );
+    let need = match class {
+        ALPC_MESSAGE_SID_INFORMATION => {
+            let mut sid = [0u8; USER_SID_MAX_LEN];
+            let n = super::write_user_sid(sid.as_mut_ptr());
+            if !buf.is_null() && len >= n {
+                unsafe { ptr::copy_nonoverlapping(sid.as_ptr(), buf, n) };
+            }
+            n
+        }
+        ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION => {
+            if !buf.is_null() && len >= LUID_LEN {
+                unsafe { wr_u64(buf, 0, UNMODIFIED_TOKEN_ID) };
+            }
+            LUID_LEN
+        }
+        _ => return STATUS_NOT_SUPPORTED,
+    };
+    if !ret.is_null() {
+        unsafe { *ret = need as u32 };
+    }
+    if buf.is_null() || len < need {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    STATUS_SUCCESS
+}
+
 /// NtAlpcDisconnectPort(PortHandle, Flags)
 pub(super) fn disconnect_port(args: &[u64; 11]) -> i32 {
     if let Some(port) = port_of(args[0])

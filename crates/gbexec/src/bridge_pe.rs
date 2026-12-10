@@ -20,6 +20,21 @@ use glassbone_pe::{ImportSymbol, PE_DIR_EXPORT, PE_DIR_IMPORT, PE_SCN_MEM_EXECUT
 use std::collections::HashMap;
 
 pub fn is_bridge_dll_name(lower_basename: &str) -> bool {
+    // GLASSBONE_NO_BRIDGE=ws2_32.dll,mswsock.dll keeps those real Windows DLLs unpatched
+    // (the bridges are debt to retire; this runs the real binary against the kernel side).
+    static UNBRIDGED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let unbridged = UNBRIDGED.get_or_init(|| {
+        std::env::var("GLASSBONE_NO_BRIDGE")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if unbridged.iter().any(|n| n == lower_basename) {
+        return false;
+    }
     matches!(
         lower_basename,
         "user32.dll"
