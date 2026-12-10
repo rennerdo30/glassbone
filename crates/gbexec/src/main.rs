@@ -3027,7 +3027,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
                 })
                 .unwrap_or_else(|| "/tmp".to_string());
             let prof_linux = format!("{state_base}/glassbone/profile");
-            let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Local"));
+            let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Local/Temp"));
             let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Roaming"));
             let prof_win = format!("Z:{}", prof_linux.replace('/', "\\"));
             let mut env_entries = vec![

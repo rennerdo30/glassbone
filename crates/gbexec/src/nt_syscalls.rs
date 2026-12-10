@@ -2048,7 +2048,8 @@ struct NtState {
     hive_default: Option<crate::regf::RegfHive>,
     reg_values: HashMap<(String, String), (u32, Vec<u8>)>,
     persisted_reg: HashMap<(String, String), (u32, Vec<u8>)>,
-    persisted_reg_mtime: Option<SystemTime>,
+    /// Registry journal read position: (inode, bytes consumed, records consumed).
+    persisted_reg_pos: Option<(u64, u64, usize)>,
     reg_subkeys: HashMap<String, Vec<String>>,
     wnf_states: HashMap<u64, (u32, Vec<u8>)>,
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
@@ -2174,7 +2175,7 @@ impl NtState {
         let local_app = profile_linux.join("AppData").join("Local");
         let roaming_app = profile_linux.join("AppData").join("Roaming");
         let docs_dir = profile_linux.join("Documents");
-        let _ = std::fs::create_dir_all(&local_app);
+        let _ = std::fs::create_dir_all(local_app.join("Temp"));
         let _ = std::fs::create_dir_all(&roaming_app);
         let _ = std::fs::create_dir_all(&docs_dir);
         let to_win = |p: &Path| format!("Z:{}", p.to_string_lossy().replace('/', "\\"));
@@ -2235,7 +2236,7 @@ impl NtState {
             hive_default: None,
             reg_values,
             persisted_reg: HashMap::new(),
-            persisted_reg_mtime: None,
+            persisted_reg_pos: None,
             reg_subkeys: HashMap::new(),
             wnf_states: HashMap::new(),
             thread_alerts: HashMap::new(),
@@ -2667,6 +2668,30 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, pfx: &str) -> Option<&'a str> 
 
 /// Convert an NT object path (`\??\C:\Windows\...`, `\SystemRoot\...`, `\??\Z:\...`, etc.)
 /// into a host Linux `PathBuf`, resolving `C:\Windows\*` directly into the extracted Windows ISO sysroot.
+/// Linux directory backing the writable `C:` drive.
+fn drive_c_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".local/state/glassbone/drive_c")
+}
+
+/// `%SystemRoot%` subdirectories Windows keeps writable. The sysroot is a read-only image,
+/// so these live under `drive_c\Windows` instead.
+const WRITABLE_WINDOWS_DIRS: [&str; 1] = ["Temp"];
+
+/// Resolve `sub` (a path below `C:\Windows`) against the sysroot or its writable overlay.
+fn resolve_windows_subpath(win_root: &Path, sub: &str) -> PathBuf {
+    let first = sub.split(['\\', '/']).next().unwrap_or("");
+    if let Some(dir) = WRITABLE_WINDOWS_DIRS
+        .iter()
+        .find(|d| d.eq_ignore_ascii_case(first))
+    {
+        let overlay = drive_c_dir().join("Windows");
+        let _ = std::fs::create_dir_all(overlay.join(dir));
+        return resolve_ci_path(&overlay, sub);
+    }
+    resolve_ci_path(win_root, sub)
+}
+
 pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
     let raw_lc = raw.to_ascii_lowercase();
     if raw_lc.ends_with("glassbone_umd32.dll") {
@@ -2730,7 +2755,7 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
             && let Some(ref wr) = win_root
         {
             let sub = after_win.trim_start_matches(['\\', '/']);
-            return resolve_ci_path(wr, sub);
+            return resolve_windows_subpath(wr, sub);
         }
         let linux_cand = resolve_ci_path(Path::new("/"), rest);
         if linux_cand.exists() {
@@ -2748,13 +2773,13 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
     if let Some(after_sysroot) = strip_prefix_ignore_ascii_case(s, "\\SystemRoot") {
         let rest = after_sysroot.trim_start_matches(['\\', '/']);
         if let Some(wr) = win_root {
-            return resolve_ci_path(&wr, rest);
+            return resolve_windows_subpath(&wr, rest);
         }
     }
     if let Some(after_cwin) = strip_prefix_ignore_ascii_case(s, "C:\\Windows") {
         let rest = after_cwin.trim_start_matches(['\\', '/']);
         if let Some(wr) = win_root {
-            return resolve_ci_path(&wr, rest);
+            return resolve_windows_subpath(&wr, rest);
         }
     }
     if s.len() >= 2 && s.as_bytes()[1] == b':' {
@@ -2766,7 +2791,7 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
                 && let Some(ref wr) = win_root
             {
                 let sub = after_win.trim_start_matches(['\\', '/']);
-                return resolve_ci_path(wr, sub);
+                return resolve_windows_subpath(wr, sub);
             }
             if let Some(wr_parent) = win_root.as_ref().and_then(|p| p.parent()) {
                 let sys_cand = resolve_ci_path(wr_parent, rest);
@@ -2774,8 +2799,7 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
                     return sys_cand;
                 }
             }
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            let drive_c = PathBuf::from(home).join(".local/state/glassbone/drive_c");
+            let drive_c = drive_c_dir();
             let _ = std::fs::create_dir_all(&drive_c);
             return resolve_ci_path(&drive_c, rest);
         }
@@ -6229,69 +6253,179 @@ fn user_reg_path() -> PathBuf {
     }
 }
 
+// ---- persisted registry journal ----
+//
+// `user_reg.bin` is "GBREG001" followed by records {klen, vlen, type, dlen, key, value, data}.
+// Writers append one record per change (later records win); a deletion appends a tombstone.
+// Readers apply only bytes they have not seen yet, keyed by inode. When dead records dominate,
+// the journal is compacted under an exclusive lock and replaced by rename (new inode).
+
+const REG_JOURNAL_MAGIC: &[u8; 8] = b"GBREG001";
+const REG_RECORD_HEADER_LEN: usize = 16;
+/// Record type marking a deleted value.
+const REG_TOMBSTONE_TYPE: u32 = u32::MAX;
+/// Compact once the journal holds this many more records than live values...
+const REG_COMPACT_MIN_DEAD: usize = 4096;
+/// ...and dead records outnumber live ones.
+const REG_COMPACT_DEAD_RATIO: usize = 1;
+const SYS_FLOCK: i64 = 73;
+const LOCK_SH: i64 = 1;
+const LOCK_EX: i64 = 2;
+
+fn reg_record(key: &str, val: &str, ty: u32, data: &[u8]) -> Vec<u8> {
+    let (kb, vb) = (key.as_bytes(), val.as_bytes());
+    let mut out = Vec::with_capacity(REG_RECORD_HEADER_LEN + kb.len() + vb.len() + data.len());
+    out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(kb);
+    out.extend_from_slice(vb);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Apply complete records from `buf` to `map`; returns (bytes consumed, records applied).
+fn apply_reg_records(
+    buf: &[u8],
+    map: &mut HashMap<(String, String), (u32, Vec<u8>)>,
+) -> (usize, usize) {
+    let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().expect("4 bytes")) as usize;
+    let (mut off, mut n) = (0usize, 0usize);
+    while off + REG_RECORD_HEADER_LEN <= buf.len() {
+        let (klen, vlen, ty, dlen) = (
+            u32_at(off),
+            u32_at(off + 4),
+            u32_at(off + 8) as u32,
+            u32_at(off + 12),
+        );
+        let body = off + REG_RECORD_HEADER_LEN;
+        let Some(end) = body
+            .checked_add(klen)
+            .and_then(|x| x.checked_add(vlen))
+            .and_then(|x| x.checked_add(dlen))
+            .filter(|&e| e <= buf.len())
+        else {
+            break; // incomplete tail: another process is mid-append
+        };
+        let k = String::from_utf8_lossy(&buf[body..body + klen]).into_owned();
+        let v = String::from_utf8_lossy(&buf[body + klen..body + klen + vlen]).into_owned();
+        if ty == REG_TOMBSTONE_TYPE {
+            map.remove(&(k, v));
+        } else {
+            map.insert((k, v), (ty, buf[body + klen + vlen..end].to_vec()));
+        }
+        off = end;
+        n += 1;
+    }
+    (off, n)
+}
+
+/// Run `f` while holding a shared or exclusive lock on the journal's lock file.
+fn with_reg_lock<R>(exclusive: bool, f: impl FnOnce() -> R) -> R {
+    let lock_path = user_reg_path().with_extension("lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .ok();
+    if let Some(l) = &lock {
+        let op = if exclusive { LOCK_EX } else { LOCK_SH };
+        unsafe { syscall(SYS_FLOCK, i64::from(l.as_raw_fd()), op) };
+    }
+    f() // the lock is released when `lock` is dropped (fd closed)
+}
+
 fn sync_persisted_user_reg(st: &mut NtState) {
     let path = user_reg_path();
     let Ok(meta) = std::fs::metadata(&path) else {
         return;
     };
-    let mtime = meta.modified().ok();
-    if mtime.is_some() && mtime == st.persisted_reg_mtime {
-        return;
-    }
-    let Ok(raw) = std::fs::read(&path) else {
+    let (ino, len) = (meta.ino(), meta.len());
+    let (start, base_records) = match st.persisted_reg_pos {
+        Some((i, pos, _)) if i == ino && pos == len => return,
+        Some((i, pos, recs)) if i == ino && pos < len => (pos, recs),
+        _ => (0, 0),
+    };
+    let Ok(mut f) = File::open(&path) else {
         return;
     };
-    if raw.len() < 8 || &raw[..8] != b"GBREG001" {
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
         return;
     }
-    let mut off = 8usize;
-    let mut loaded = HashMap::new();
-    while off + 16 <= raw.len() {
-        let klen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
-        let vlen = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()) as usize;
-        let ty = u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap());
-        let dlen = u32::from_le_bytes(raw[off + 12..off + 16].try_into().unwrap()) as usize;
-        off += 16;
-        if off + klen + vlen + dlen > raw.len() {
-            break;
+    let body_start = if start == 0 {
+        if buf.len() < REG_JOURNAL_MAGIC.len()
+            || &buf[..REG_JOURNAL_MAGIC.len()] != REG_JOURNAL_MAGIC
+        {
+            return;
         }
-        let k = String::from_utf8_lossy(&raw[off..off + klen]).into_owned();
-        off += klen;
-        let v = String::from_utf8_lossy(&raw[off..off + vlen]).into_owned();
-        off += vlen;
-        let d = raw[off..off + dlen].to_vec();
-        off += dlen;
-        loaded.insert((k, v), (ty, d));
-    }
-    st.persisted_reg = loaded;
-    st.persisted_reg_mtime = mtime;
+        st.persisted_reg.clear();
+        REG_JOURNAL_MAGIC.len()
+    } else {
+        0
+    };
+    let (used, recs) = apply_reg_records(&buf[body_start..], &mut st.persisted_reg);
+    st.persisted_reg_pos = Some((ino, start + (body_start + used) as u64, base_records + recs));
 }
 
-fn save_persisted_user_reg(st: &mut NtState) {
+/// Rewrite the journal with only live values (caller holds the exclusive lock).
+fn compact_persisted_user_reg(st: &mut NtState) {
     let path = user_reg_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut out = Vec::with_capacity(4096);
-    out.extend_from_slice(b"GBREG001");
+    st.persisted_reg_pos = None;
+    sync_persisted_user_reg(st);
+    let mut out = REG_JOURNAL_MAGIC.to_vec();
     for ((k, v), (ty, d)) in &st.persisted_reg {
-        let kb = k.as_bytes();
-        let vb = v.as_bytes();
-        out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(vb.len() as u32).to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(&(d.len() as u32).to_le_bytes());
-        out.extend_from_slice(kb);
-        out.extend_from_slice(vb);
-        out.extend_from_slice(d);
+        out.extend_from_slice(&reg_record(k, v, *ty, d));
     }
     let pid = unsafe { getpid() as u32 };
     let tmp = path.with_extension(format!("bin.{pid}.tmp"));
     if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-        st.persisted_reg_mtime = std::fs::metadata(&path)
+        st.persisted_reg_pos = std::fs::metadata(&path)
             .ok()
-            .and_then(|m| m.modified().ok());
+            .map(|m| (m.ino(), m.len(), st.persisted_reg.len()));
     }
+}
+
+/// Append one change to the journal and apply it locally.
+fn append_persisted_user_reg(st: &mut NtState, key: &str, val: &str, ty: u32, data: &[u8]) {
+    let path = user_reg_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let journal_missing = || {
+        std::fs::metadata(&path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true)
+    };
+    if journal_missing() {
+        with_reg_lock(true, || {
+            if journal_missing() {
+                let _ = std::fs::write(&path, REG_JOURNAL_MAGIC);
+            }
+        });
+    }
+    let rec = reg_record(key, val, ty, data);
+    with_reg_lock(false, || {
+        if let Ok(mut f) = OpenOptions::new().append(true).open(&path) {
+            // One O_APPEND write per record keeps concurrent appenders from interleaving.
+            let _ = f.write_all(&rec);
+        }
+    });
+    sync_persisted_user_reg(st);
+    let recs = st.persisted_reg_pos.map(|(_, _, r)| r).unwrap_or(0);
+    let dead = recs.saturating_sub(st.persisted_reg.len());
+    if dead >= REG_COMPACT_MIN_DEAD && dead > st.persisted_reg.len() * REG_COMPACT_DEAD_RATIO {
+        with_reg_lock(true, || compact_persisted_user_reg(st));
+    }
+}
+
+fn persist_reg_set(st: &mut NtState, key: &str, val: &str, ty: u32, data: &[u8]) {
+    append_persisted_user_reg(st, key, val, ty, data);
+}
+
+fn persist_reg_delete(st: &mut NtState, key: &str, val: &str) {
+    append_persisted_user_reg(st, key, val, REG_TOMBSTONE_TYPE, &[]);
 }
 
 fn nt_set_value_key(args: &[u64; 11]) -> i32 {
@@ -6310,11 +6444,8 @@ fn nt_set_value_key(args: &[u64; 11]) -> i32 {
     with_nt(|st| {
         if let Some(NtObject::RegKey { path }) = st.handles.get(&key_h) {
             let p = path.trim_end_matches('\\').to_string();
-            sync_persisted_user_reg(st);
-            st.reg_values
-                .insert((p.clone(), val_name.clone()), (ty, data.clone()));
-            st.persisted_reg.insert((p, val_name), (ty, data));
-            save_persisted_user_reg(st);
+            persist_reg_set(st, &p, &val_name, ty, &data);
+            st.reg_values.insert((p, val_name), (ty, data));
             STATUS_SUCCESS
         } else {
             STATUS_INVALID_HANDLE
@@ -6332,8 +6463,11 @@ fn nt_delete_value_key(args: &[u64; 11]) -> i32 {
             let p = path.trim_end_matches('\\').to_string();
             sync_persisted_user_reg(st);
             st.reg_values.remove(&(p.clone(), val_name.clone()));
-            if st.persisted_reg.remove(&(p, val_name)).is_some() {
-                save_persisted_user_reg(st);
+            if st
+                .persisted_reg
+                .contains_key(&(p.clone(), val_name.clone()))
+            {
+                persist_reg_delete(st, &p, &val_name);
             }
             STATUS_SUCCESS
         } else {
@@ -14374,12 +14508,10 @@ fn persist_scm_service_to_registry(entry: &ScmServiceEntry) {
             ("start", 4, entry.start_type.to_le_bytes().to_vec()),
         ];
         for (vname, vty, vdata) in pairs {
+            persist_reg_set(st, &key, vname, vty, &vdata);
             st.reg_values
-                .insert((key.clone(), vname.to_string()), (vty, vdata.clone()));
-            st.persisted_reg
                 .insert((key.clone(), vname.to_string()), (vty, vdata));
         }
-        save_persisted_user_reg(st);
     });
 }
 
@@ -15857,6 +15989,59 @@ mod nt_core_tests {
             dispatch_nt_syscall("NtSetInformationDebugObject", 0, &set_args),
             STATUS_INVALID_HANDLE
         );
+    }
+
+    #[test]
+    fn registry_journal_records_skip_torn_tails() {
+        let mut buf = reg_record("k", "v", 1, b"data");
+        let whole = buf.len();
+        buf.extend_from_slice(&reg_record("k", "w", 1, b"more")[..10]);
+        let mut map = HashMap::new();
+        assert_eq!(apply_reg_records(&buf, &mut map), (whole, 1));
+        assert_eq!(
+            map.get(&("k".into(), "v".into())),
+            Some(&(1, b"data".to_vec()))
+        );
+    }
+
+    #[test]
+    fn registry_journal_appends_and_replays_other_writers() {
+        let key = format!(
+            "\\registry\\machine\\software\\gbtest_journal_{}",
+            std::process::id()
+        );
+        let path = user_reg_path();
+        with_nt(|st| persist_reg_set(st, &key, "a", 1, b"one"));
+        let before = std::fs::read(&path).unwrap();
+        with_nt(|st| persist_reg_set(st, &key, "a", 1, b"two"));
+        let after = std::fs::read(&path).unwrap();
+        // Appended, not rewritten: the earlier bytes are untouched.
+        assert!(after.len() > before.len());
+        assert_eq!(&after[..before.len()], &before[..]);
+
+        // Another process appends a record; our next sync picks up only the new tail.
+        let other = reg_record(&key, "b", 4, &7u32.to_le_bytes());
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&other)
+            .unwrap();
+        with_nt(|st| {
+            sync_persisted_user_reg(st);
+            let a = st.persisted_reg.get(&(key.clone(), "a".into())).cloned();
+            let b = st.persisted_reg.get(&(key.clone(), "b".into())).cloned();
+            assert_eq!(a, Some((1, b"two".to_vec())));
+            assert_eq!(b, Some((4, 7u32.to_le_bytes().to_vec())));
+        });
+
+        // Deletion is a tombstone that a fresh reader honours.
+        with_nt(|st| persist_reg_delete(st, &key, "a"));
+        let raw = std::fs::read(&path).unwrap();
+        let mut fresh = HashMap::new();
+        apply_reg_records(&raw[REG_JOURNAL_MAGIC.len()..], &mut fresh);
+        assert!(!fresh.contains_key(&(key.clone(), "a".into())));
+        assert!(fresh.contains_key(&(key.clone(), "b".into())));
     }
 
     #[test]
