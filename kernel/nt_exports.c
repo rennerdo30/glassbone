@@ -33,6 +33,7 @@
 #include <linux/preempt.h>
 #include <linux/uaccess.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/file.h>
 #include <linux/io.h>
 #include <linux/random.h>
@@ -120,6 +121,7 @@ enum gb_khandle_kind {
 	GB_KHND_FILE,
 	GB_KHND_REGKEY,
 	GB_KHND_EVENT,
+	GB_KHND_SECTION,
 };
 
 struct gb_sys_thread {
@@ -150,7 +152,19 @@ struct gb_khandle_entry {
 	struct file             *filp;
 	struct gb_reg_key       *regkey;
 	PKEVENT                  kevent;
+	ULONG                    sec_alloc_attrs;
+	u64                      sec_max_sz;
 };
+
+struct gb_ksec_view {
+	struct list_head         list;
+	struct gb_loaded_driver *owner;
+	void                    *va;
+	size_t                   size;
+};
+
+static DEFINE_SPINLOCK(gb_ksec_view_lock);
+static LIST_HEAD(gb_ksec_views);
 
 static DEFINE_SPINLOCK(gb_khandle_lock);
 static LIST_HEAD(gb_khandles);
@@ -237,6 +251,290 @@ struct gb_ob_callback_reg {
 static DEFINE_SPINLOCK(gb_notify_lock);
 static LIST_HEAD(gb_notifies);
 static LIST_HEAD(gb_ob_callbacks);
+static DECLARE_RWSEM(gb_notify_exec_rwsem);
+
+/* Per-process Windows NT image / PEB metadata registered by gbexec */
+struct gb_win_proc {
+	struct list_head    list;
+	pid_t               tgid;
+	struct task_struct *leader;
+	u64                 peb_addr;
+	u64              wow64_peb_addr;
+	u64              image_base;
+	u32              image_size;
+	u32              flags;
+	char             image_path[GLASSBONE_MAX_WIN_PATH];
+	char             image_basename[GLASSBONE_MAX_NAME];
+	char             command_line[GLASSBONE_MAX_WIN_PATH];
+};
+
+static DEFINE_SPINLOCK(gb_win_proc_lock);
+static LIST_HEAD(gb_win_procs);
+
+/* Per-task KeStackAttachProcess stack (supports nested attach & kthread_use_mm) */
+struct gb_attach_frame {
+	struct list_head    list;
+	struct task_struct *caller;
+	struct task_struct *target;
+	struct mm_struct   *target_mm;
+	bool                used_kthread_mm;
+};
+
+static DEFINE_SPINLOCK(gb_attach_lock);
+static LIST_HEAD(gb_attach_frames);
+
+static struct task_struct *gb_get_attached_task(void)
+{
+	struct gb_attach_frame *af;
+	struct task_struct *res = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_attach_lock, flags);
+	list_for_each_entry(af, &gb_attach_frames, list) {
+		if (af->caller == current && af->target) {
+			res = af->target;
+			get_task_struct(res);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_attach_lock, flags);
+	return res;
+}
+
+static struct gb_win_proc *gb_win_proc_find_locked(pid_t tgid)
+{
+	struct gb_win_proc *wp;
+
+	list_for_each_entry(wp, &gb_win_procs, list) {
+		if (wp->tgid == tgid)
+			return wp;
+	}
+	return NULL;
+}
+
+struct gb_notify_snap {
+	enum gb_notify_kind kind;
+	PVOID               routine;
+};
+
+static size_t gb_snapshot_notifies(struct gb_notify_snap *out, size_t max_n,
+				   bool want_proc, bool want_image)
+{
+	struct gb_notify_entry *ent;
+	unsigned long flags;
+	size_t n = 0;
+
+	spin_lock_irqsave(&gb_notify_lock, flags);
+	list_for_each_entry(ent, &gb_notifies, list) {
+		bool match = false;
+
+		if (ent->owner && ent->owner->unloading)
+			continue;
+		if (want_proc && (ent->kind == GB_NOTIFY_PROC ||
+				  ent->kind == GB_NOTIFY_PROC_EX ||
+				  ent->kind == GB_NOTIFY_PROC_EX2))
+			match = true;
+		else if (want_image && ent->kind == GB_NOTIFY_IMAGE)
+			match = true;
+		if (match && n < max_n) {
+			out[n].kind = ent->kind;
+			out[n].routine = ent->routine;
+			n++;
+		}
+	}
+	spin_unlock_irqrestore(&gb_notify_lock, flags);
+	return n;
+}
+
+int gb_nt_register_process(const struct gb_register_process *req)
+{
+	struct gb_win_proc *wp;
+	struct gb_notify_snap snaps[32];
+	pid_t tgid = task_tgid_vnr(current);
+	pid_t ppid;
+	const char *base;
+	unsigned long flags;
+	size_t n_proc, n_img, i;
+	WCHAR *img_w = NULL;
+	WCHAR *cmd_w = NULL;
+
+	if (!req)
+		return -EINVAL;
+
+	wp = kzalloc(sizeof(*wp), GFP_KERNEL);
+	if (!wp)
+		return -ENOMEM;
+
+	wp->tgid = tgid;
+	wp->leader = current->group_leader;
+	wp->peb_addr = req->peb_addr;
+	wp->wow64_peb_addr = req->wow64_peb_addr;
+	wp->image_base = req->image_base;
+	wp->image_size = req->image_size;
+	wp->flags = req->flags;
+	strscpy(wp->image_path, req->image_path, sizeof(wp->image_path));
+	strscpy(wp->command_line, req->command_line, sizeof(wp->command_line));
+
+	base = strrchr(wp->image_path, '\\');
+	if (!base)
+		base = strrchr(wp->image_path, '/');
+	strscpy(wp->image_basename, base ? base + 1 : wp->image_path,
+		sizeof(wp->image_basename));
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	{
+		struct gb_win_proc *old = gb_win_proc_find_locked(tgid);
+
+		if (old) {
+			list_del(&old->list);
+			kfree(old);
+		}
+	}
+	list_add_tail(&wp->list, &gb_win_procs);
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+
+	rcu_read_lock();
+	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
+	rcu_read_unlock();
+
+	down_read(&gb_notify_exec_rwsem);
+	n_proc = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), true, false);
+	if (n_proc > 0) {
+		UNICODE_STRING img_u, cmd_u;
+		PS_CREATE_NOTIFY_INFO info;
+		size_t img_chars = strlen(req->image_path);
+		size_t cmd_chars = strlen(req->command_line);
+
+		img_w = kcalloc(img_chars + 1, sizeof(WCHAR), GFP_KERNEL);
+		cmd_w = kcalloc(cmd_chars + 1, sizeof(WCHAR), GFP_KERNEL);
+		if (img_w && cmd_w) {
+			gb_ascii_to_utf16(req->image_path, img_w, img_chars + 1);
+			gb_ascii_to_utf16(req->command_line, cmd_w, cmd_chars + 1);
+
+			img_u.Length = (USHORT)(img_chars * sizeof(WCHAR));
+			img_u.MaximumLength = (USHORT)((img_chars + 1) * sizeof(WCHAR));
+			img_u.Buffer = img_w;
+
+			cmd_u.Length = (USHORT)(cmd_chars * sizeof(WCHAR));
+			cmd_u.MaximumLength = (USHORT)((cmd_chars + 1) * sizeof(WCHAR));
+			cmd_u.Buffer = cmd_w;
+
+			memset(&info, 0, sizeof(info));
+			info.Size = sizeof(info);
+			info.Flags = 1; /* FileOpenNameAvailable */
+			info.ParentProcessId = (HANDLE)(uintptr_t)ppid;
+			info.CreatingThreadId.UniqueProcess = (HANDLE)(uintptr_t)ppid;
+			info.CreatingThreadId.UniqueThread = (HANDLE)(uintptr_t)ppid;
+			info.ImageFileName = &img_u;
+			info.CommandLine = &cmd_u;
+			info.CreationStatus = STATUS_SUCCESS;
+
+			for (i = 0; i < n_proc; i++) {
+				if (unlikely(gb_trace_nt))
+					pr_info("glassbone[trace]: PsNotify CREATE pid=%d ppid=%d kind=%d fn=%px img='%s'\n",
+						tgid, ppid, (int)snaps[i].kind,
+						snaps[i].routine, req->image_path);
+				if (snaps[i].kind == GB_NOTIFY_PROC) {
+					gb_win64_call3(snaps[i].routine,
+						       (u64)(uintptr_t)ppid,
+						       (u64)(uintptr_t)tgid,
+						       1ULL);
+				} else {
+					gb_win64_call3(snaps[i].routine,
+						       (u64)(uintptr_t)current->group_leader,
+						       (u64)(uintptr_t)tgid,
+						       (u64)(uintptr_t)&info);
+				}
+			}
+		}
+	}
+
+	n_img = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), false, true);
+	if (n_img > 0 && req->image_base != 0) {
+		UNICODE_STRING img_u;
+		IMAGE_INFO iinfo;
+		size_t img_chars = strlen(req->image_path);
+
+		if (!img_w) {
+			img_w = kcalloc(img_chars + 1, sizeof(WCHAR), GFP_KERNEL);
+			if (img_w)
+				gb_ascii_to_utf16(req->image_path, img_w, img_chars + 1);
+		}
+		if (img_w) {
+			img_u.Length = (USHORT)(img_chars * sizeof(WCHAR));
+			img_u.MaximumLength = (USHORT)((img_chars + 1) * sizeof(WCHAR));
+			img_u.Buffer = img_w;
+
+			memset(&iinfo, 0, sizeof(iinfo));
+			iinfo.ImageBase = (PVOID)(uintptr_t)req->image_base;
+			iinfo.ImageSize = (SIZE_T)req->image_size;
+
+			for (i = 0; i < n_img; i++) {
+				if (unlikely(gb_trace_nt))
+					pr_info("glassbone[trace]: PsNotify IMAGE pid=%d fn=%px base=0x%llx img='%s'\n",
+						tgid, snaps[i].routine,
+						(unsigned long long)req->image_base,
+						req->image_path);
+				gb_win64_call3(snaps[i].routine,
+					       (u64)(uintptr_t)&img_u,
+					       (u64)(uintptr_t)tgid,
+					       (u64)(uintptr_t)&iinfo);
+			}
+		}
+	}
+	up_read(&gb_notify_exec_rwsem);
+
+	kfree(cmd_w);
+	kfree(img_w);
+	return 0;
+}
+
+void gb_nt_unregister_current_process(void)
+{
+	struct gb_win_proc *wp;
+	struct gb_notify_snap snaps[32];
+	pid_t tgid = task_tgid_vnr(current);
+	pid_t ppid;
+	unsigned long flags;
+	size_t n_proc, i;
+	bool was_registered = false;
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	wp = gb_win_proc_find_locked(tgid);
+	if (wp) {
+		list_del(&wp->list);
+		kfree(wp);
+		was_registered = true;
+	}
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+
+	if (!was_registered)
+		return;
+
+	rcu_read_lock();
+	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
+	rcu_read_unlock();
+
+	down_read(&gb_notify_exec_rwsem);
+	n_proc = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), true, false);
+	for (i = 0; i < n_proc; i++) {
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: PsNotify EXIT pid=%d kind=%d fn=%px\n",
+				tgid, (int)snaps[i].kind, snaps[i].routine);
+		if (snaps[i].kind == GB_NOTIFY_PROC) {
+			gb_win64_call3(snaps[i].routine,
+				       (u64)(uintptr_t)ppid,
+				       (u64)(uintptr_t)tgid,
+				       0ULL);
+		} else {
+			gb_win64_call3(snaps[i].routine,
+				       (u64)(uintptr_t)current->group_leader,
+				       (u64)(uintptr_t)tgid,
+				       0ULL);
+		}
+	}
+	up_read(&gb_notify_exec_rwsem);
+}
 
 /* Forward declaration for MmGetSystemRoutineAddress */
 static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name);
@@ -455,6 +753,10 @@ static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
 	case GB_KHND_FILE:
 		if (ent->filp)
 			filp_close(ent->filp, NULL);
+		break;
+	case GB_KHND_SECTION:
+		if (ent->filp)
+			fput(ent->filp);
 		break;
 	case GB_KHND_REGKEY:
 		kfree(ent->regkey);
@@ -962,6 +1264,9 @@ static NTSTATUS gb_notify_add_or_remove(enum gb_notify_kind kind,
 			}
 		}
 		spin_unlock_irqrestore(&gb_notify_lock, flags);
+	/* Wait for any in-flight PsNotify / ObCallback invocations to finish before driver code is freed */
+	down_write(&gb_notify_exec_rwsem);
+	up_write(&gb_notify_exec_rwsem);
 		return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 	}
 
@@ -976,6 +1281,9 @@ static NTSTATUS gb_notify_add_or_remove(enum gb_notify_kind kind,
 	spin_lock_irqsave(&gb_notify_lock, flags);
 	list_add_tail(&ent->list, &gb_notifies);
 	spin_unlock_irqrestore(&gb_notify_lock, flags);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PsNotify register kind=%d routine=%px\n",
+			(int)kind, routine);
 	return STATUS_SUCCESS;
 }
 
@@ -1071,6 +1379,10 @@ static NTSTATUS NTAPI nt_ObRegisterCallbacks(POB_CALLBACK_REGISTRATION reg,
 	list_add_tail(&entry->list, &gb_ob_callbacks);
 	spin_unlock_irqrestore(&gb_notify_lock, flags);
 
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ObRegisterCallbacks ops=%u ctx=%px\n",
+			reg->OperationRegistrationCount, reg->RegistrationContext);
+
 	*out_handle = entry;
 	return STATUS_SUCCESS;
 }
@@ -1088,6 +1400,9 @@ static void NTAPI nt_ObUnRegisterCallbacks(PVOID reg_handle)
 		if ((PVOID)entry == reg_handle) {
 			list_del(&entry->list);
 			spin_unlock_irqrestore(&gb_notify_lock, flags);
+	/* Wait for any in-flight PsNotify / ObCallback invocations to finish before driver code is freed */
+	down_write(&gb_notify_exec_rwsem);
+	up_write(&gb_notify_exec_rwsem);
 			kfree(entry->ops);
 			kfree(entry);
 			return;
@@ -1165,24 +1480,66 @@ static const char *NTAPI nt_PsGetProcessImageFileName(PEPROCESS process)
 
 static PVOID NTAPI nt_PsGetProcessWow64Process(PEPROCESS process)
 {
-	(void)process;
-	return NULL;
+	struct task_struct *task = (struct task_struct *)process;
+	struct gb_win_proc *wp;
+	unsigned long flags;
+	u64 peb32 = 0;
+
+	if (!task)
+		return NULL;
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+	if (wp)
+		peb32 = wp->wow64_peb_addr;
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PsGetProcessWow64Process(pid=%d) -> %#llx\n",
+			task_tgid_vnr(task), (unsigned long long)peb32);
+	return (PVOID)(uintptr_t)peb32;
 }
 
 static PVOID NTAPI nt_PsGetProcessPeb(PEPROCESS process)
 {
-	(void)process;
-	return NULL;
+	struct task_struct *task = (struct task_struct *)process;
+	struct gb_win_proc *wp;
+	unsigned long flags;
+	u64 peb = 0;
+
+	if (!task)
+		return NULL;
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+	if (wp)
+		peb = wp->peb_addr;
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PsGetProcessPeb(pid=%d) -> %#llx\n",
+			task_tgid_vnr(task), (unsigned long long)peb);
+	return (PVOID)(uintptr_t)peb;
 }
 
 static PVOID NTAPI nt_PsGetProcessSectionBaseAddress(PEPROCESS process)
 {
 	struct task_struct *task = (struct task_struct *)process;
+	struct gb_win_proc *wp;
 	struct mm_struct *mm;
 	unsigned long base = 0;
+	unsigned long flags;
 
 	if (!task)
 		return NULL;
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+	if (wp && wp->image_base)
+		base = (unsigned long)wp->image_base;
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	if (base) {
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: PsGetProcessSectionBaseAddress(pid=%d) -> %#lx\n",
+				task_tgid_vnr(task), base);
+		return (PVOID)base;
+	}
 
 	mm = get_task_mm(task);
 	if (!mm)
@@ -1190,6 +1547,9 @@ static PVOID NTAPI nt_PsGetProcessSectionBaseAddress(PEPROCESS process)
 
 	base = mm->start_code;
 	mmput(mm);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PsGetProcessSectionBaseAddress(pid=%d) -> %#lx\n",
+			task_tgid_vnr(task), base);
 	return (PVOID)base;
 }
 
@@ -1461,6 +1821,11 @@ static NTSTATUS NTAPI nt_MmCopyVirtualMemory(PEPROCESS src_proc,
 
 	if (return_size)
 		*return_size = done;
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: MmCopyVirtualMemory(src=%d:%px dst=%d:%px len=%zu) -> done=%zu\n",
+			task_tgid_vnr(src_task), src_addr, task_tgid_vnr(dst_task), dst_addr,
+			(size_t)buf_size, (size_t)done);
 
 	if (done == buf_size)
 		return STATUS_SUCCESS;
@@ -1736,7 +2101,28 @@ static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
 		return;
 
 	gup_flags = (operation == 0) ? 0 : FOLL_WRITE;
-	pinned = pin_user_pages_fast(start_va, (int)nr_pages, gup_flags, pages);
+	{
+		struct task_struct *attached = gb_get_attached_task();
+		struct mm_struct *target_mm = NULL;
+
+		if (attached) {
+			target_mm = get_task_mm(attached);
+			put_task_struct(attached);
+		}
+		if (target_mm && target_mm != current->mm) {
+			mmap_read_lock(target_mm);
+			pinned = (int)pin_user_pages_remote(target_mm, start_va, nr_pages,
+							     gup_flags, pages, NULL);
+			mmap_read_unlock(target_mm);
+		} else {
+			pinned = pin_user_pages_fast(start_va, (int)nr_pages, gup_flags, pages);
+		}
+		if (target_mm)
+			mmput(target_mm);
+	}
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: MmProbeAndLockPages(va=%#lx nr=%lu op=%u) -> pinned=%d\n",
+			start_va, nr_pages, operation, pinned);
 	if (pinned != (int)nr_pages) {
 		if (pinned > 0)
 			unpin_user_pages(pages, (unsigned long)pinned);
@@ -1882,6 +2268,10 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	spin_lock_irqsave(&gb_sthread_lock, flags);
 	list_add_tail(&st->list, &gb_sthreads);
 	spin_unlock_irqrestore(&gb_sthread_lock, flags);
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PsCreateSystemThread routine=%px ctx=%px tid=%d\n",
+			start_routine, start_context, task_pid_vnr(kt));
 
 	if (client_id) {
 		client_id->UniqueProcess = (HANDLE)(uintptr_t)task_tgid_vnr(kt);
@@ -2136,9 +2526,9 @@ static LONG NTAPI nt_KeReleaseMutex(PKMUTEX mutex, BOOLEAN wait)
 	(void)wait;
 	if (!mutex)
 		return 0;
-	prev = __sync_fetch_and_add(&mutex->Header.SignalState, 1);
-	if (prev + 1 >= 1)
+	if (READ_ONCE(mutex->Header.SignalState) == 0)
 		mutex->OwnerThread = NULL;
+	prev = __sync_fetch_and_add(&mutex->Header.SignalState, 1);
 	return prev;
 }
 
@@ -2573,21 +2963,26 @@ static bool gb_try_consume_dispatcher_object(PVOID obj)
 		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)obj;
 		LONG state = READ_ONCE(hdr->SignalState);
 
+		if (hdr->Type == MutantObject) {
+			PKMUTEX mtx = (PKMUTEX)obj;
+
+			if (state <= 0 && READ_ONCE(mtx->OwnerThread) == (PETHREAD)current) {
+				__sync_sub_and_fetch(&hdr->SignalState, 1);
+				return true;
+			}
+			if (state > 0 &&
+			    __sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1)) {
+				WRITE_ONCE(mtx->OwnerThread, (PETHREAD)current);
+				return true;
+			}
+			return false;
+		}
 		if (state <= 0)
 			return false;
 
 		if (hdr->Type == SynchronizationEvent ||
 		    hdr->Type == TimerSynchronizationObject) {
 			return __sync_bool_compare_and_swap(&hdr->SignalState, state, 0);
-		}
-		if (hdr->Type == MutantObject) {
-			PKMUTEX mtx = (PKMUTEX)obj;
-
-			if (__sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1)) {
-				mtx->OwnerThread = (PETHREAD)current;
-				return true;
-			}
-			return false;
 		}
 		if (hdr->Type == SemaphoreObject) {
 			return __sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1);
@@ -2644,6 +3039,15 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 			return STATUS_TIMEOUT;
 		has_timeout = true;
 		deadline_ns = ktime_get_ns() + gb_nt_timeout_to_usecs(timeout->QuadPart) * 1000ULL;
+	}
+
+	if (unlikely(gb_trace_nt)) {
+		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)object;
+
+		pr_info_ratelimited("glassbone[trace]: KeWaitForSingleObject blocking tid=%d obj=%px type=%u state=%d timeout=%lld\n",
+				    task_pid_vnr(current), object, hdr->Type,
+				    READ_ONCE(hdr->SignalState),
+				    timeout ? timeout->QuadPart : 0LL);
 	}
 
 	while (!gb_try_consume_dispatcher_object(object)) {
@@ -3181,20 +3585,283 @@ static int NTAPI nt_memcmp(const void *s1, const void *s2, SIZE_T n)
 static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 {
 	const char *p = nt_path;
+	const char *prefix = "";
 	size_t i = 0;
+
+	if (!nt_path || !out || out_sz == 0)
+		return;
+	out[0] = '\0';
 
 	if (strncasecmp(p, "\\??\\", 4) == 0 || strncasecmp(p, "\\\\?\\", 4) == 0)
 		p += 4;
-	if ((p[0] == 'Z' || p[0] == 'z') && p[1] == ':')
+	else if (strncasecmp(p, "\\DosDevices\\", 12) == 0)
+		p += 12;
+	else if (strncasecmp(p, "\\Global??\\", 10) == 0)
+		p += 10;
+
+	if (strncasecmp(p, "\\SystemRoot\\", 12) == 0) {
+		p += 12;
+		snprintf(out, out_sz, "%s/Windows/",
+			 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+		i = strlen(out);
+	} else if (strncasecmp(p, "\\SystemRoot", 11) == 0 && p[11] == '\0') {
+		snprintf(out, out_sz, "%s/Windows",
+			 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+		return;
+	} else if (strncasecmp(p, "\\Device\\HarddiskVolume", 22) == 0) {
+		const char *slash = strchr(p + 22, '\\');
+
+		if (slash) {
+			p = slash + 1;
+			if (strncasecmp(p, "Windows\\", 8) == 0 || strcasecmp(p, "Windows") == 0) {
+				snprintf(out, out_sz, "%s/",
+					 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+				i = strlen(out);
+			} else if (strncasecmp(p, "Program Files", 13) == 0 ||
+				   strncasecmp(p, "ProgramData", 11) == 0 ||
+				   strncasecmp(p, "Users", 5) == 0) {
+				snprintf(out, out_sz, "%s/",
+					 gb_drive_c_dir ? gb_drive_c_dir : "/home/tom/.local/state/glassbone/drive_c");
+				i = strlen(out);
+			} else {
+				prefix = "/";
+			}
+		}
+	} else if ((p[0] == 'C' || p[0] == 'c') && p[1] == ':') {
 		p += 2;
-	else if (strncasecmp(p, "\\SystemRoot\\", 12) == 0)
-		p += 11;
+		if (*p == '\\' || *p == '/')
+			p++;
+		if (strncasecmp(p, "Windows\\", 8) == 0 || strcasecmp(p, "Windows") == 0) {
+			snprintf(out, out_sz, "%s/",
+				 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+			i = strlen(out);
+		} else {
+			snprintf(out, out_sz, "%s/",
+				 gb_drive_c_dir ? gb_drive_c_dir : "/home/tom/.local/state/glassbone/drive_c");
+			i = strlen(out);
+		}
+	} else if ((p[0] == 'Z' || p[0] == 'z') && p[1] == ':') {
+		p += 2;
+		if (*p != '\\' && *p != '/')
+			prefix = "/";
+	}
+
+	if (prefix[0] && i + 1 < out_sz)
+		out[i++] = prefix[0];
 
 	while (*p && i + 1 < out_sz) {
 		out[i++] = (*p == '\\') ? '/' : *p;
 		p++;
 	}
 	out[i] = '\0';
+}
+
+struct gb_ci_match_ctx {
+	struct dir_context ctx;
+	const char        *target;
+	size_t             target_len;
+	char              *matched;
+	size_t             matched_sz;
+	bool               found;
+};
+
+static bool gb_ci_filldir(struct dir_context *ctx, const char *name, int namelen,
+			  loff_t offset, u64 ino, unsigned int d_type)
+{
+	struct gb_ci_match_ctx *mc = container_of(ctx, struct gb_ci_match_ctx, ctx);
+
+	(void)offset;
+	(void)ino;
+	(void)d_type;
+	if ((size_t)namelen == mc->target_len && strncasecmp(name, mc->target, mc->target_len) == 0) {
+		size_t copy = min_t(size_t, (size_t)namelen, mc->matched_sz - 1);
+
+		memcpy(mc->matched, name, copy);
+		mc->matched[copy] = '\0';
+		mc->found = true;
+		return false;
+	}
+	return true;
+}
+
+static bool gb_path_exists_exact(const char *path)
+{
+	struct file *f = filp_open(path, O_RDONLY, 0);
+
+	if (!IS_ERR(f)) {
+		filp_close(f, NULL);
+		return true;
+	}
+	f = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
+	if (!IS_ERR(f)) {
+		filp_close(f, NULL);
+		return true;
+	}
+	return false;
+}
+
+static bool gb_resolve_linux_path_ci(const char *path, char *resolved, size_t resolved_sz)
+{
+	const char *p = path;
+	char seg[NAME_MAX + 1];
+	char cand[NAME_MAX + 1];
+	char match[NAME_MAX + 1];
+	char *probe;
+	size_t cur_len = 0;
+
+	if (!path || path[0] != '/' || !resolved || resolved_sz < 4)
+		return false;
+
+	probe = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!probe)
+		return false;
+
+	resolved[0] = '/';
+	resolved[1] = '\0';
+	cur_len = 1;
+	p++;
+
+	while (*p) {
+		const char *slash = strchr(p, '/');
+		size_t slen = slash ? (size_t)(slash - p) : strlen(p);
+		struct file *dir;
+		struct gb_ci_match_ctx mc;
+		bool matched = false;
+		size_t k;
+
+		if (slen == 0) {
+			if (!slash)
+				break;
+			p = slash + 1;
+			continue;
+		}
+		if (slen >= sizeof(seg)) {
+			kfree(probe);
+			return false;
+		}
+		memcpy(seg, p, slen);
+		seg[slen] = '\0';
+
+		/* Fast O(1) probes before scanning directory: exact, all-lower, Capitalized */
+		for (k = 0; k < 3 && !matched; k++) {
+			size_t j;
+
+			if (k == 0) {
+				memcpy(cand, seg, slen + 1);
+			} else if (k == 1) {
+				for (j = 0; j < slen; j++)
+					cand[j] = (char)tolower((unsigned char)seg[j]);
+				cand[slen] = '\0';
+			} else {
+				cand[0] = (char)toupper((unsigned char)seg[0]);
+				for (j = 1; j < slen; j++)
+					cand[j] = (char)tolower((unsigned char)seg[j]);
+				cand[slen] = '\0';
+			}
+			snprintf(probe, PATH_MAX, "%s%s%s", resolved,
+				 (cur_len > 1) ? "/" : "", cand);
+			if (gb_path_exists_exact(probe)) {
+				strscpy(match, cand, sizeof(match));
+				matched = true;
+			}
+		}
+
+		if (!matched) {
+			dir = filp_open(resolved, O_RDONLY | O_DIRECTORY, 0);
+			if (IS_ERR(dir)) {
+				kfree(probe);
+				return false;
+			}
+
+			mc.ctx.actor = gb_ci_filldir;
+			mc.ctx.pos = 0;
+			mc.target = seg;
+			mc.target_len = slen;
+			mc.matched = match;
+			mc.matched_sz = sizeof(match);
+			mc.found = false;
+
+			/* Loop iterate_dir until match or EOF (FUSE/virtiofs returns 1 chunk per call) */
+			for (k = 0; k < 512 && !mc.found; k++) {
+				loff_t prev_pos = mc.ctx.pos;
+				int rc = iterate_dir(dir, &mc.ctx);
+
+				if (rc < 0 || mc.found || mc.ctx.pos == prev_pos)
+					break;
+			}
+			filp_close(dir, NULL);
+			matched = mc.found;
+		}
+
+		if (!matched) {
+			if (unlikely(gb_trace_nt))
+				pr_info("glassbone[trace]: ci_miss resolved='%s' seg='%s' (path='%s')\n",
+					resolved, seg, path);
+			kfree(probe);
+			return false;
+		}
+
+		if (cur_len > 1) {
+			if (cur_len + 1 >= resolved_sz) {
+				kfree(probe);
+				return false;
+			}
+			resolved[cur_len++] = '/';
+		}
+		if (cur_len + strlen(match) >= resolved_sz) {
+			kfree(probe);
+			return false;
+		}
+		strcpy(resolved + cur_len, match);
+		cur_len += strlen(match);
+
+		if (!slash)
+			break;
+		p = slash + 1;
+	}
+	kfree(probe);
+	return true;
+}
+
+static struct file *gb_open_nt_file_inner(const char *linux_path, int open_flags)
+{
+	struct file *filp;
+	char *ci_path;
+
+	filp = filp_open(linux_path, open_flags, 0644);
+	if (!IS_ERR(filp))
+		return filp;
+	if (open_flags != O_RDONLY) {
+		filp = filp_open(linux_path, O_RDONLY, 0);
+		if (!IS_ERR(filp))
+			return filp;
+	}
+
+	ci_path = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!ci_path)
+		return filp;
+	if (gb_resolve_linux_path_ci(linux_path, ci_path, PATH_MAX)) {
+		filp = filp_open(ci_path, open_flags, 0644);
+		if (IS_ERR(filp) && open_flags != O_RDONLY)
+			filp = filp_open(ci_path, O_RDONLY, 0);
+	}
+	kfree(ci_path);
+	return filp;
+}
+
+static struct file *gb_open_nt_file(const char *linux_path, int open_flags)
+{
+#ifdef scoped_with_init_fs
+	if (current->flags & PF_KTHREAD) {
+		struct file *filp;
+
+		scoped_with_init_fs() {
+			filp = gb_open_nt_file_inner(linux_path, open_flags);
+		}
+		return filp;
+	}
+#endif
+	return gb_open_nt_file_inner(linux_path, open_flags);
 }
 
 static NTSTATUS NTAPI nt_ZwClose(HANDLE handle)
@@ -3257,59 +3924,107 @@ static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
 	return STATUS_SUCCESS;
 }
 
+static size_t gb_proc_image_name(struct task_struct *p, char *dst, size_t dst_sz)
+{
+	struct gb_win_proc *wp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	wp = gb_win_proc_find_locked(task_tgid_vnr(p));
+	if (wp && wp->image_basename[0]) {
+		strscpy(dst, wp->image_basename, dst_sz);
+		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+		return strlen(dst);
+	}
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	strscpy(dst, p->comm, min_t(size_t, dst_sz, TASK_COMM_LEN));
+	return strlen(dst);
+}
+
 static NTSTATUS gb_query_system_processes(PVOID buf, ULONG buf_len, PULONG ret_len)
 {
-	struct task_struct *p;
+	struct task_struct *p, *t;
 	ULONG needed = 0;
 	ULONG offset = 0;
 	SYSTEM_PROCESS_INFORMATION *prev = NULL;
+	char name_a[GLASSBONE_MAX_NAME];
 
 	/* Pass 1: measure required buffer size under RCU */
 	rcu_read_lock();
 	for_each_process(p) {
-		size_t namelen = strnlen(p->comm, TASK_COMM_LEN);
-		ULONG entry_sz = ALIGN((ULONG)(sizeof(SYSTEM_PROCESS_INFORMATION) +
-					       (namelen + 1) * sizeof(WCHAR)), 8);
+		size_t namelen = gb_proc_image_name(p, name_a, sizeof(name_a));
+		ULONG nthreads = 0;
+		ULONG entry_sz;
+
+		for_each_thread(p, t)
+			nthreads++;
+		entry_sz = ALIGN((ULONG)(sizeof(SYSTEM_PROCESS_INFORMATION) +
+					 (size_t)nthreads * sizeof(SYSTEM_THREAD_INFORMATION) +
+					 (namelen + 1) * sizeof(WCHAR)), 8);
 
 		needed += entry_sz;
 	}
 	rcu_read_unlock();
 
+	/* Add headroom so concurrent thread creation between Pass 1 & Pass 2 rarely retries */
 	if (ret_len)
-		*ret_len = needed;
+		*ret_len = needed + 4096;
 	if (!buf || buf_len < needed)
 		return STATUS_INFO_LENGTH_MISMATCH;
 
-	memset(buf, 0, needed);
+	memset(buf, 0, min_t(ULONG, buf_len, needed + 4096));
 
-	/* Pass 2: fill entries */
+	/* Pass 2: fill entries with real SYSTEM_THREAD_INFORMATION arrays */
 	rcu_read_lock();
 	for_each_process(p) {
-		size_t namelen = strnlen(p->comm, TASK_COMM_LEN);
-		ULONG entry_sz = ALIGN((ULONG)(sizeof(SYSTEM_PROCESS_INFORMATION) +
-					       (namelen + 1) * sizeof(WCHAR)), 8);
+		size_t namelen = gb_proc_image_name(p, name_a, sizeof(name_a));
+		ULONG nthreads = 0;
+		ULONG tidx = 0;
+		ULONG entry_sz;
 		SYSTEM_PROCESS_INFORMATION *spi;
+		SYSTEM_THREAD_INFORMATION *threads;
 		WCHAR *name_buf;
+		pid_t pid = task_tgid_vnr(p);
+
+		for_each_thread(p, t)
+			nthreads++;
+		entry_sz = ALIGN((ULONG)(sizeof(SYSTEM_PROCESS_INFORMATION) +
+					 (size_t)nthreads * sizeof(SYSTEM_THREAD_INFORMATION) +
+					 (namelen + 1) * sizeof(WCHAR)), 8);
 
 		if (offset + entry_sz > buf_len) {
 			rcu_read_unlock();
 			if (ret_len)
-				*ret_len = offset + entry_sz;
+				*ret_len = offset + entry_sz + 4096;
 			return STATUS_INFO_LENGTH_MISMATCH;
 		}
 
 		spi = (SYSTEM_PROCESS_INFORMATION *)((u8 *)buf + offset);
-		name_buf = (WCHAR *)((u8 *)spi + sizeof(SYSTEM_PROCESS_INFORMATION));
-		gb_ascii_to_utf16(p->comm, name_buf, namelen + 1);
+		threads = (SYSTEM_THREAD_INFORMATION *)((u8 *)spi + sizeof(SYSTEM_PROCESS_INFORMATION));
+		name_buf = (WCHAR *)((u8 *)threads + (size_t)nthreads * sizeof(SYSTEM_THREAD_INFORMATION));
+		gb_ascii_to_utf16(name_a, name_buf, namelen + 1);
 
-		spi->NumberOfThreads = (ULONG)get_nr_threads(p);
+		spi->NumberOfThreads = nthreads;
 		spi->ImageName.Length = (USHORT)(namelen * sizeof(WCHAR));
 		spi->ImageName.MaximumLength = (USHORT)((namelen + 1) * sizeof(WCHAR));
 		spi->ImageName.Buffer = name_buf;
 		spi->BasePriority = 8;
-		spi->UniqueProcessId = (HANDLE)(uintptr_t)task_tgid_vnr(p);
+		spi->UniqueProcessId = (HANDLE)(uintptr_t)pid;
 		spi->InheritedFromUniqueProcessId =
 			(HANDLE)(uintptr_t)task_tgid_vnr(rcu_dereference(p->real_parent));
+		spi->SessionId = 1;
+
+		for_each_thread(p, t) {
+			if (tidx >= nthreads)
+				break;
+			threads[tidx].ClientId.UniqueProcess = (HANDLE)(uintptr_t)pid;
+			threads[tidx].ClientId.UniqueThread = (HANDLE)(uintptr_t)task_pid_vnr(t);
+			threads[tidx].Priority = 8;
+			threads[tidx].BasePriority = 8;
+			threads[tidx].ThreadState = task_is_running(t) ? 2U : 5U;
+			tidx++;
+		}
+		spi->NumberOfThreads = tidx;
 
 		if (prev)
 			prev->NextEntryOffset = (ULONG)((u8 *)spi - (u8 *)prev);
@@ -3328,7 +4043,7 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 						  ULONG sys_info_len,
 						  PULONG ret_len)
 {
-	if (unlikely(gb_trace_nt))
+	if (unlikely(gb_trace_nt) && info_class != 5)
 		pr_info("glassbone[trace]: ZwQuerySystemInformation(class=%u, len=%u)\n",
 			info_class, sys_info_len);
 
@@ -3398,8 +4113,15 @@ static struct task_struct *gb_resolve_proc_handle(HANDLE proc_handle, bool *need
 	u64 hv = (u64)(uintptr_t)proc_handle;
 
 	*need_put = false;
-	if (hv == ~0ULL)
+	if (hv == ~0ULL) {
+		struct task_struct *attached = gb_get_attached_task();
+
+		if (attached) {
+			*need_put = true;
+			return attached;
+		}
 		return current->group_leader;
+	}
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(proc_handle);
@@ -3437,6 +4159,7 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		}
 		memset(&pbi, 0, sizeof(pbi));
 		pbi.ExitStatus = STATUS_PENDING;
+		pbi.PebBaseAddress = nt_PsGetProcessPeb((PEPROCESS)task);
 		pbi.AffinityMask = ~0ULL;
 		pbi.BasePriority = 8;
 		pbi.UniqueProcessId = (ULONG_PTR)task_tgid_vnr(task);
@@ -3462,7 +4185,7 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		break;
 	}
 	case 26: { /* ProcessWow64Information */
-		ULONG_PTR wow64 = 0;
+		ULONG_PTR wow64 = (ULONG_PTR)nt_PsGetProcessWow64Process((PEPROCESS)task);
 
 		if (ret_len)
 			*ret_len = sizeof(wow64);
@@ -3476,11 +4199,20 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 	}
 	case 27: /* ProcessImageFileName */
 	case 43: { /* ProcessImageFileNameWin32 */
-		char path_a[64];
+		char path_a[GLASSBONE_MAX_WIN_PATH];
+		struct gb_win_proc *wp;
+		unsigned long flags;
 		size_t nchars;
 		ULONG needed;
 
-		snprintf(path_a, sizeof(path_a), "\\Device\\HarddiskVolume1\\%s", task->comm);
+		path_a[0] = '\0';
+		spin_lock_irqsave(&gb_win_proc_lock, flags);
+		wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+		if (wp && wp->image_path[0])
+			strscpy(path_a, wp->image_path, sizeof(path_a));
+		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+		if (!path_a[0])
+			snprintf(path_a, sizeof(path_a), "\\Device\\HarddiskVolume1\\%s", task->comm);
 		nchars = strlen(path_a);
 		needed = (ULONG)(sizeof(UNICODE_STRING) + (nchars + 1) * sizeof(WCHAR));
 		if (ret_len)
@@ -3506,6 +4238,9 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		break;
 	}
 
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ZwQueryInformationProcess(pid=%d, class=%u, len=%u) -> st=0x%08x\n",
+			task_tgid_vnr(task), info_class, proc_info_len, (u32)st);
 	if (need_put)
 		put_task_struct(task);
 	return st;
@@ -3544,12 +4279,12 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 	MEMORY_BASIC_INFORMATION mbi;
 	unsigned long addr = (unsigned long)base_addr & PAGE_MASK;
 
-	if (info_class != 0) /* MemoryBasicInformation */
+	if (info_class != 0 && info_class != 2) {
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: ZwQueryVirtualMemory(addr=%px class=%u) -> INVALID_INFO_CLASS\n",
+				base_addr, info_class);
 		return STATUS_INVALID_INFO_CLASS;
-	if (ret_len)
-		*ret_len = sizeof(mbi);
-	if (!mem_info || mem_info_len < sizeof(mbi))
-		return STATUS_INFO_LENGTH_MISMATCH;
+	}
 
 	task = gb_resolve_proc_handle(proc_handle, &need_put);
 	if (!task)
@@ -3560,6 +4295,68 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 		put_task_struct(task);
 	if (!mm)
 		return STATUS_INVALID_PARAMETER;
+
+	if (info_class == 2) { /* MemoryMappedFilenameInformation */
+		char *path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
+		char nt_buf[GLASSBONE_MAX_WIN_PATH];
+		NTSTATUS st = STATUS_FILE_INVALID;
+
+		if (!path_buf) {
+			mmput(mm);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		mmap_read_lock(mm);
+		vma = find_vma(mm, addr);
+		if (vma && vma->vm_start <= addr && vma->vm_file) {
+			char *dp = d_path(&vma->vm_file->f_path, path_buf, PATH_MAX);
+
+			if (!IS_ERR(dp)) {
+				size_t i = 0, j = 0;
+
+				snprintf(nt_buf, sizeof(nt_buf), "\\Device\\HarddiskVolume1");
+				j = strlen(nt_buf);
+				while (dp[i] && j + 1 < sizeof(nt_buf)) {
+					nt_buf[j++] = (dp[i] == '/') ? '\\' : dp[i];
+					i++;
+				}
+				nt_buf[j] = '\0';
+				st = STATUS_SUCCESS;
+			}
+		}
+		mmap_read_unlock(mm);
+		mmput(mm);
+		kfree(path_buf);
+
+		if (st == STATUS_SUCCESS) {
+			size_t nchars = strlen(nt_buf);
+			SIZE_T needed = sizeof(UNICODE_STRING) + (nchars + 1) * sizeof(WCHAR);
+
+			if (ret_len)
+				*ret_len = needed;
+			if (!mem_info || mem_info_len < needed) {
+				st = STATUS_BUFFER_OVERFLOW;
+			} else {
+				PUNICODE_STRING u = (PUNICODE_STRING)mem_info;
+				WCHAR *wb = (WCHAR *)((u8 *)mem_info + sizeof(UNICODE_STRING));
+
+				gb_ascii_to_utf16(nt_buf, wb, nchars + 1);
+				u->Length = (USHORT)(nchars * sizeof(WCHAR));
+				u->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
+				u->Buffer = wb;
+			}
+		}
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: ZwQueryVirtualMemory(addr=%px class=2) -> st=0x%08x\n",
+				base_addr, (u32)st);
+		return st;
+	}
+
+	if (ret_len)
+		*ret_len = sizeof(mbi);
+	if (!mem_info || mem_info_len < sizeof(mbi)) {
+		mmput(mm);
+		return STATUS_INFO_LENGTH_MISMATCH;
+	}
 
 	memset(&mbi, 0, sizeof(mbi));
 	mbi.BaseAddress = (PVOID)addr;
@@ -3606,8 +4403,8 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 				      PVOID ea_buf,
 				      ULONG ea_len)
 {
-	char nt_path[GLASSBONE_MAX_NAME];
-	char linux_path[GLASSBONE_MAX_NAME];
+	char nt_path[GLASSBONE_MAX_WIN_PATH];
+	char linux_path[GLASSBONE_MAX_WIN_PATH];
 	struct file *filp;
 	HANDLE h;
 	int open_flags = O_RDWR;
@@ -3633,16 +4430,16 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 	if (create_disp == 0 || create_disp == 5)
 		open_flags |= O_TRUNC;
 
-	filp = filp_open(linux_path, open_flags, 0644);
+	filp = gb_open_nt_file(linux_path, open_flags);
 	if (IS_ERR(filp)) {
-		filp = filp_open(linux_path, O_RDONLY, 0);
-		if (IS_ERR(filp)) {
-			if (iosb) {
-				iosb->Status = STATUS_OBJECT_NAME_NOT_FOUND;
-				iosb->Information = 0;
-			}
-			return STATUS_OBJECT_NAME_NOT_FOUND;
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: ZwCreateFile('%s' -> '%s') -> NOT_FOUND (%ld)\n",
+				nt_path, linux_path, PTR_ERR(filp));
+		if (iosb) {
+			iosb->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+			iosb->Information = 0;
 		}
+		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 
 	h = gb_khandle_alloc(GB_KHND_FILE, NULL, NULL, filp, NULL);
@@ -3656,6 +4453,9 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		iosb->Status = STATUS_SUCCESS;
 		iosb->Information = 1; /* FILE_OPENED */
 	}
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ZwCreateFile('%s' -> '%s') -> OK h=%px\n",
+			nt_path, linux_path, h);
 	return STATUS_SUCCESS;
 }
 
@@ -3799,6 +4599,8 @@ static NTSTATUS NTAPI nt_ZwOpenKey(PHANDLE key_handle,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	*key_handle = h;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ZwOpenKey('%s') -> h=%px\n", rk->path, h);
 	return STATUS_SUCCESS;
 }
 
@@ -3905,6 +4707,9 @@ static NTSTATUS NTAPI nt_ZwQueryValueKey(HANDLE key_handle,
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
 
 	gb_utf16_to_ascii(value_name, vname, sizeof(vname));
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ZwQueryValueKey(h=%px, val='%s', class=%u)\n",
+			key_handle, vname, info_class);
 
 	if (strcasecmp(vname, "CurrentBuild") == 0 ||
 	    strcasecmp(vname, "CurrentBuildNumber") == 0) {
@@ -5634,16 +6439,76 @@ static BOOLEAN NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_t
 
 static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_state)
 {
+	struct task_struct *target = (struct task_struct *)process;
+	struct gb_attach_frame *af;
+	struct mm_struct *mm = NULL;
+	bool used_kthread_mm = false;
+	unsigned long flags;
+
 	if (!apc_state)
 		return;
 	memset(apc_state, 0, sizeof(*apc_state));
 	apc_state->Process = process;
+	if (!target)
+		return;
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: KeStackAttachProcess(caller=%d kthread=%d -> target=%d '%s')\n",
+			task_pid_vnr(current), !!(current->flags & PF_KTHREAD),
+			task_tgid_vnr(target), target->comm);
+
+	mm = get_task_mm(target);
+	if ((current->flags & PF_KTHREAD) && mm) {
+		kthread_use_mm(mm);
+		used_kthread_mm = true;
+	}
+
+	af = kzalloc(sizeof(*af), GFP_KERNEL);
+	if (!af) {
+		if (used_kthread_mm)
+			kthread_unuse_mm(mm);
+		if (mm)
+			mmput(mm);
+		return;
+	}
+	get_task_struct(target);
+	af->caller = current;
+	af->target = target;
+	af->target_mm = mm;
+	af->used_kthread_mm = used_kthread_mm;
+
+	spin_lock_irqsave(&gb_attach_lock, flags);
+	list_add(&af->list, &gb_attach_frames);
+	spin_unlock_irqrestore(&gb_attach_lock, flags);
 }
 
 static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
 {
+	struct gb_attach_frame *af, *found = NULL;
+	unsigned long flags;
+
 	if (!apc_state)
 		return;
+
+	spin_lock_irqsave(&gb_attach_lock, flags);
+	list_for_each_entry(af, &gb_attach_frames, list) {
+		if (af->caller == current) {
+			list_del(&af->list);
+			found = af;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_attach_lock, flags);
+
+	if (found) {
+		if (found->used_kthread_mm && found->target_mm)
+			kthread_unuse_mm(found->target_mm);
+		if (found->target_mm)
+			mmput(found->target_mm);
+		if (found->target)
+			put_task_struct(found->target);
+		kfree(found);
+	}
 	apc_state->Process = NULL;
 }
 
@@ -8405,17 +9270,38 @@ static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
 {
 	PUNICODE_STRING ustr = (PUNICODE_STRING)name_info;
 	WCHAR *wbuf;
-	static const char fallback[] = "\\Device\\Glassbone";
-	size_t nchars = sizeof(fallback) - 1;
-	ULONG needed = (ULONG)(sizeof(UNICODE_STRING) + (nchars + 1) * sizeof(WCHAR));
+	char resolved[GLASSBONE_MAX_WIN_PATH];
+	size_t nchars;
+	ULONG needed;
 
-	(void)object;
+	resolved[0] = '\0';
+	if (object && !gb_host_lookup_object_name(object, resolved, sizeof(resolved))) {
+		/* Safe pointer-equality check against registered Windows processes (never deref unknown obj) */
+		struct gb_win_proc *wp;
+		unsigned long flags;
+
+		spin_lock_irqsave(&gb_win_proc_lock, flags);
+		list_for_each_entry(wp, &gb_win_procs, list) {
+			if ((PVOID)wp->leader == object && wp->image_path[0]) {
+				strscpy(resolved, wp->image_path, sizeof(resolved));
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	}
+	if (!resolved[0])
+		strscpy(resolved, "\\Device\\Glassbone", sizeof(resolved));
+
+	nchars = strlen(resolved);
+	needed = (ULONG)(sizeof(UNICODE_STRING) + (nchars + 1) * sizeof(WCHAR));
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ObQueryNameString(obj=%px) -> '%s'\n", object, resolved);
 	if (ret_len)
 		*ret_len = needed;
 	if (!name_info || len < needed)
 		return STATUS_INFO_LENGTH_MISMATCH;
 	wbuf = (WCHAR *)(ustr + 1);
-	gb_ascii_to_utf16(fallback, wbuf, nchars + 1);
+	gb_ascii_to_utf16(resolved, wbuf, nchars + 1);
 	ustr->Length = (USHORT)(nchars * sizeof(WCHAR));
 	ustr->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
 	ustr->Buffer = wbuf;
@@ -8696,6 +9582,8 @@ static BOOLEAN NTAPI nt_KeInsertQueueApc(PVOID apc, PVOID a1, PVOID a2, LONG inc
 	(void)a1;
 	(void)a2;
 	(void)inc;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: KeInsertQueueApc(apc=%px)\n", apc);
 	return 1;
 }
 
@@ -9121,15 +10009,51 @@ static NTSTATUS NTAPI nt_ZwCreateSection(PHANDLE sec_h, ACCESS_MASK access,
 					 POBJECT_ATTRIBUTES obj_attr, PLARGE_INTEGER max_sz,
 					 ULONG page_prot, ULONG alloc_attrs, HANDLE file_h)
 {
+	struct gb_khandle_entry *fent, *sent;
+	struct file *filp = NULL;
+	unsigned long flags;
+	HANDLE h;
+
 	(void)access;
-	(void)obj_attr;
-	(void)max_sz;
 	(void)page_prot;
-	(void)alloc_attrs;
-	(void)file_h;
 	if (!sec_h)
 		return STATUS_INVALID_PARAMETER;
-	*sec_h = (HANDLE)(uintptr_t)0x53454300ULL;
+	*sec_h = NULL;
+
+	if (file_h) {
+		spin_lock_irqsave(&gb_khandle_lock, flags);
+		fent = gb_khandle_find_locked(file_h);
+		if (fent && fent->kind == GB_KHND_FILE && fent->filp)
+			filp = get_file(fent->filp);
+		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		if (!filp)
+			return STATUS_INVALID_HANDLE;
+	}
+
+	h = gb_khandle_alloc(GB_KHND_SECTION, NULL, NULL, filp, NULL);
+	if (!h) {
+		if (filp)
+			fput(filp);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	sent = gb_khandle_find_locked(h);
+	if (sent) {
+		sent->sec_alloc_attrs = alloc_attrs;
+		sent->sec_max_sz = max_sz ? (u64)max_sz->QuadPart : 0;
+	}
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+	if (unlikely(gb_trace_nt)) {
+		char sname[128] = "";
+
+		if (obj_attr && obj_attr->ObjectName)
+			gb_utf16_to_ascii(obj_attr->ObjectName, sname, sizeof(sname));
+		pr_info("glassbone[trace]: ZwCreate/OpenSection('%s', file_h=%px, attrs=0x%x) -> h=%px\n",
+			sname, file_h, alloc_attrs, h);
+	}
+	*sec_h = h;
 	return STATUS_SUCCESS;
 }
 
@@ -9139,28 +10063,207 @@ static NTSTATUS NTAPI nt_ZwOpenSection(PHANDLE sec_h, ACCESS_MASK access,
 	return nt_ZwCreateSection(sec_h, access, obj_attr, NULL, 0, 0, NULL);
 }
 
+static void *gb_map_pe_image_from_file(struct file *filp, size_t fsz, size_t *out_sz)
+{
+	u8 *raw;
+	u8 *img = NULL;
+	loff_t pos = 0;
+	ssize_t nread;
+	u32 e_lfanew;
+	u16 num_sec, opt_sz, opt_magic;
+	u32 sz_img, sz_hdrs;
+	u32 sec_off;
+	u16 i;
+
+	if (fsz < 0x100 || fsz > (64U << 20))
+		return NULL;
+	raw = vmalloc(fsz);
+	if (!raw)
+		return NULL;
+
+	while ((size_t)pos < fsz) {
+		nread = kernel_read(filp, raw + pos, fsz - (size_t)pos, &pos);
+		if (nread <= 0)
+			break;
+	}
+	if ((size_t)pos < 0x100 || raw[0] != 'M' || raw[1] != 'Z')
+		goto out_free;
+
+	memcpy(&e_lfanew, raw + 0x3C, sizeof(e_lfanew));
+	if (e_lfanew < 0x40 || (size_t)e_lfanew + 24 + 96 > (size_t)pos)
+		goto out_free;
+	if (memcmp(raw + e_lfanew, "PE\0\0", 4) != 0)
+		goto out_free;
+
+	memcpy(&num_sec, raw + e_lfanew + 6, sizeof(num_sec));
+	memcpy(&opt_sz, raw + e_lfanew + 20, sizeof(opt_sz));
+	memcpy(&opt_magic, raw + e_lfanew + 24, sizeof(opt_magic));
+	if (opt_magic != 0x20B && opt_magic != 0x10B)
+		goto out_free;
+
+	memcpy(&sz_img, raw + e_lfanew + 24 + 56, sizeof(sz_img));
+	memcpy(&sz_hdrs, raw + e_lfanew + 24 + 60, sizeof(sz_hdrs));
+	if (sz_img < PAGE_SIZE || sz_img > (128U << 20))
+		goto out_free;
+
+	img = vzalloc(ALIGN(sz_img, PAGE_SIZE));
+	if (!img)
+		goto out_free;
+
+	if (sz_hdrs > 0) {
+		size_t ch = min_t(size_t, sz_hdrs, min_t(size_t, (size_t)pos, sz_img));
+
+		memcpy(img, raw, ch);
+	}
+
+	sec_off = e_lfanew + 24 + opt_sz;
+	for (i = 0; i < num_sec; i++) {
+		size_t sh = (size_t)sec_off + (size_t)i * 40;
+		u32 va, raw_sz, raw_ptr;
+
+		if (sh + 40 > (size_t)pos)
+			break;
+		memcpy(&va, raw + sh + 12, sizeof(va));
+		memcpy(&raw_sz, raw + sh + 16, sizeof(raw_sz));
+		memcpy(&raw_ptr, raw + sh + 20, sizeof(raw_ptr));
+		if (raw_sz == 0 || (size_t)raw_ptr >= (size_t)pos || va >= sz_img)
+			continue;
+		{
+			size_t avail = min_t(size_t, raw_sz, (size_t)pos - raw_ptr);
+			size_t room = sz_img - va;
+			size_t copy = min_t(size_t, avail, room);
+
+			memcpy(img + va, raw + raw_ptr, copy);
+		}
+	}
+
+	*out_sz = ALIGN(sz_img, PAGE_SIZE);
+out_free:
+	vfree(raw);
+	return img;
+}
+
 static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *base_addr,
 					    ULONG_PTR zero_bits, SIZE_T commit_sz,
 					    PLARGE_INTEGER sec_off, PSIZE_T view_sz,
 					    ULONG inherit_disp, ULONG alloc_type, ULONG prot)
 {
-	(void)sec_h;
-	(void)proc_h;
-	(void)base_addr;
+	struct gb_khandle_entry *ent;
+	struct file *filp = NULL;
+	ULONG alloc_attrs = 0;
+	unsigned long flags;
+	loff_t fsz;
+	void *va = NULL;
+	size_t mapped_sz = 0;
+	struct gb_ksec_view *sv;
+
 	(void)zero_bits;
 	(void)commit_sz;
-	(void)sec_off;
-	(void)view_sz;
 	(void)inherit_disp;
 	(void)alloc_type;
 	(void)prot;
-	return STATUS_NOT_SUPPORTED;
+
+	if (!base_addr || !view_sz)
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	ent = gb_khandle_find_locked(sec_h);
+	if (ent && ent->kind == GB_KHND_SECTION && ent->filp) {
+		filp = get_file(ent->filp);
+		alloc_attrs = ent->sec_alloc_attrs;
+	}
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+	if (!filp) {
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: ZwMapViewOfSection(sec=%px proc=%px) -> NOT_SUPPORTED (no file)\n",
+				sec_h, proc_h);
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	fsz = i_size_read(file_inode(filp));
+	if (fsz <= 0 || fsz > (64LL << 20)) {
+		fput(filp);
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	if (alloc_attrs & 0x01000000U) { /* SEC_IMAGE */
+		va = gb_map_pe_image_from_file(filp, (size_t)fsz, &mapped_sz);
+	}
+	if (!va) {
+		loff_t pos = (sec_off && sec_off->QuadPart >= 0) ? (loff_t)sec_off->QuadPart : 0;
+		size_t want;
+
+		if (pos >= fsz) {
+			fput(filp);
+			return STATUS_INVALID_PARAMETER;
+		}
+		want = (size_t)(fsz - pos);
+		if (*view_sz > 0 && *view_sz < want)
+			want = *view_sz;
+		mapped_sz = ALIGN(want, PAGE_SIZE);
+		va = vzalloc(mapped_sz);
+		if (va) {
+			size_t done = 0;
+
+			while (done < want) {
+				ssize_t nr = kernel_read(filp, (u8 *)va + done, want - done, &pos);
+
+				if (nr <= 0)
+					break;
+				done += (size_t)nr;
+			}
+		}
+	}
+	fput(filp);
+
+	if (!va)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	sv = kzalloc(sizeof(*sv), GFP_KERNEL);
+	if (!sv) {
+		vfree(va);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	sv->owner = gb_current_driver();
+	sv->va = va;
+	sv->size = mapped_sz;
+
+	spin_lock_irqsave(&gb_ksec_view_lock, flags);
+	list_add_tail(&sv->list, &gb_ksec_views);
+	spin_unlock_irqrestore(&gb_ksec_view_lock, flags);
+
+	*base_addr = va;
+	*view_sz = mapped_sz;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ZwMapViewOfSection(sec=%px attrs=0x%x) -> OK va=%px sz=%zu\n",
+			sec_h, alloc_attrs, va, mapped_sz);
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ZwUnmapViewOfSection(HANDLE proc_h, PVOID base_addr)
 {
+	struct gb_ksec_view *sv, *found = NULL;
+	unsigned long flags;
+
 	(void)proc_h;
-	(void)base_addr;
+	if (!base_addr)
+		return STATUS_SUCCESS;
+
+	spin_lock_irqsave(&gb_ksec_view_lock, flags);
+	list_for_each_entry(sv, &gb_ksec_views, list) {
+		if (sv->va == base_addr) {
+			list_del(&sv->list);
+			found = sv;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ksec_view_lock, flags);
+
+	if (found) {
+		vfree(found->va);
+		kfree(found);
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -9439,6 +10542,9 @@ static ULONG NTAPI nt_RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags
 	(void)callers;
 	(void)count;
 	(void)flags;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: RtlWalkFrameChain(count=%u flags=%u) -> 0\n",
+			count, flags);
 	return 0;
 }
 
@@ -11154,6 +12260,8 @@ static BOOLEAN NTAPI nt_ExEnumHandleTable(PVOID handle_table, void *enum_proc,
 	(void)handle_table;
 	(void)enum_proc;
 	(void)enum_param;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ExEnumHandleTable(ht=%px)\n", handle_table);
 	if (out_handle)
 		*out_handle = NULL;
 	return 0;
@@ -11457,8 +12565,7 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 static NTSTATUS NTAPI nt_MmUnmapViewOfSection(PEPROCESS proc, PVOID base_addr)
 {
 	(void)proc;
-	(void)base_addr;
-	return STATUS_SUCCESS;
+	return nt_ZwUnmapViewOfSection(NULL, base_addr);
 }
 
 static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -15385,6 +16492,9 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		}
 	}
 	spin_unlock_irqrestore(&gb_notify_lock, flags);
+	/* Wait for any in-flight PsNotify / ObCallback invocations to finish before driver code is freed */
+	down_write(&gb_notify_exec_rwsem);
+	up_write(&gb_notify_exec_rwsem);
 
 	spin_lock_irqsave(&gb_excb_lock, flags);
 	list_for_each_entry(cbo, &gb_excb_objs, list) {
@@ -15418,6 +16528,25 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	list_for_each_entry_safe(kh, kh_tmp, &dead_handles, list) {
 		list_del(&kh->list);
 		gb_khandle_free_entry(kh);
+	}
+
+	/* 5. Unmap any leaked kernel section views owned by this driver */
+	{
+		struct gb_ksec_view *sv, *sv_tmp;
+		LIST_HEAD(dead_views);
+
+		spin_lock_irqsave(&gb_ksec_view_lock, flags);
+		list_for_each_entry_safe(sv, sv_tmp, &gb_ksec_views, list) {
+			if (sv->owner == drv)
+				list_move(&sv->list, &dead_views);
+		}
+		spin_unlock_irqrestore(&gb_ksec_view_lock, flags);
+
+		list_for_each_entry_safe(sv, sv_tmp, &dead_views, list) {
+			list_del(&sv->list);
+			vfree(sv->va);
+			kfree(sv);
+		}
 	}
 }
 
@@ -15465,4 +16594,15 @@ void gb_nt_exports_exit(void)
 		kfree(tr);
 	}
 	spin_unlock_irqrestore(&gb_task_ref_lock, flags);
+
+	{
+		struct gb_win_proc *wp, *wp_tmp;
+
+		spin_lock_irqsave(&gb_win_proc_lock, flags);
+		list_for_each_entry_safe(wp, wp_tmp, &gb_win_procs, list) {
+			list_del(&wp->list);
+			kfree(wp);
+		}
+		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	}
 }

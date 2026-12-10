@@ -77,6 +77,7 @@ void gb_host_unregister_device(PDEVICE_OBJECT dev_obj);
 NTSTATUS gb_host_register_symlink(const char *sym_name, const char *dev_name);
 NTSTATUS gb_host_unregister_symlink(const char *sym_name);
 PDEVICE_OBJECT gb_host_find_device_object(const char *name);
+bool gb_host_lookup_object_name(PVOID object, char *out, size_t out_sz);
 NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 			       PDRIVER_INITIALIZE init_fn);
 NTSTATUS gb_host_register_shutdown(PDEVICE_OBJECT dev_obj);

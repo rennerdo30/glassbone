@@ -21,6 +21,14 @@ bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
 MODULE_PARM_DESC(trace_nt, "Log Ring-0 NT driver IAT lookups and key NT kernel API calls");
 
+char *gb_sysroot_dir = "/var/glassbone/glassbone-sysroot";
+module_param_named(sysroot, gb_sysroot_dir, charp, 0644);
+MODULE_PARM_DESC(sysroot, "Linux path to Windows sysroot containing Windows/System32");
+
+char *gb_drive_c_dir = "/home/tom/.local/state/glassbone/drive_c";
+module_param_named(drive_c, gb_drive_c_dir, charp, 0644);
+MODULE_PARM_DESC(drive_c, "Linux path to Glassbone C: drive root");
+
 static long gb_ioctl_load(unsigned long arg)
 {
 	struct gb_load_driver req;
@@ -178,9 +186,30 @@ static int gb_dev_open(struct inode *inode, struct file *filp)
 static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
+	gb_nt_unregister_current_process();
 	gb_nt_process_destroy(filp->private_data);
 	filp->private_data = NULL;
 	return 0;
+}
+
+static long gb_ioctl_register_process(unsigned long arg)
+{
+	struct gb_register_process *req;
+	int rc;
+
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+
+	if (copy_from_user(req, (void __user *)arg, sizeof(*req))) {
+		kfree(req);
+		return -EFAULT;
+	}
+	req->image_path[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
+	req->command_line[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
+	rc = gb_nt_register_process(req);
+	kfree(req);
+	return rc;
 }
 
 static long gb_ioctl_nt_syscall(struct file *filp, unsigned long arg)
@@ -214,6 +243,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_device(arg);
 	case GLASSBONE_IOC_NT_SYSCALL:
 		return gb_ioctl_nt_syscall(filp, arg);
+	case GLASSBONE_IOC_REGISTER_PROCESS:
+		return gb_ioctl_register_process(arg);
 	default:
 		return -ENOTTY;
 	}

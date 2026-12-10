@@ -5,17 +5,24 @@
 #ifndef _GLASSBONE_NT_EXPORTS_H
 #define _GLASSBONE_NT_EXPORTS_H
 
+#include "../include/glassbone_uapi.h"
 #include "nt_abi.h"
 
 struct gb_loaded_driver;
 
 /* Opt-in Ring-0 NT call tracing (/sys/module/glassbone/parameters/trace_nt) */
 extern bool gb_trace_nt;
+extern char *gb_sysroot_dir;
+extern char *gb_drive_c_dir;
 
 /* Subsystem init / teardown & per-driver cleanup */
 int  gb_nt_exports_init(void);
 void gb_nt_exports_exit(void);
 void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv);
+
+/* Per-process Windows metadata & PsSetCreateProcessNotifyRoutine dispatch */
+int  gb_nt_register_process(const struct gb_register_process *req);
+void gb_nt_unregister_current_process(void);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);

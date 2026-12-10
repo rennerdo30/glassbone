@@ -3235,11 +3235,56 @@ fn bind_uav_slot(gl: &Gl11Backend, dev: &mut D3d11Device, uav_id: u64, slot: u32
     }
 }
 
+fn trace_d3d11_frame_target() -> u64 {
+    static TARGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("GLASSBONE_TRACE_D3D11_FRAME")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32> {
     if dev.predication_skip {
         return None;
     }
     let (rt_w, rt_h) = bind_render_targets(gl, dev);
+    let trace_frame = trace_d3d11_frame_target();
+    if trace_frame != 0 && dev.present_frames == trace_frame {
+        let rt0_info = if dev.num_rtvs > 0 && dev.rtv_slots[0] != 0 {
+            dev.rtvs.get(&dev.rtv_slots[0]).and_then(|v| {
+                dev.resources
+                    .get(&v.res_id)
+                    .map(|r| (v.res_id, r.width, r.height, v.format, r.format))
+            })
+        } else {
+            None
+        };
+        let ds_en = dev
+            .ds_states
+            .get(&dev.ds_id)
+            .map(|d| (d.depth_enable, d.depth_write, d.depth_func))
+            .unwrap_or((false, false, 0));
+        let bl_en = dev
+            .blends
+            .get(&dev.blend_id)
+            .map(|b| (b.rts[0].enable, b.rts[0].src_color, b.rts[0].dst_color))
+            .unwrap_or((false, 0, 0));
+        eprintln!(
+            "[glassbone-d3d11-f{}] DRAW nrt={} rt0={:?} dsv={} vs=0x{:x} ps=0x{:x} rt={}x{} ds={:?} bl={:?}",
+            trace_frame,
+            dev.num_rtvs,
+            rt0_info,
+            dev.dsv_slot != 0,
+            dev.vs_id,
+            dev.ps_id,
+            rt_w,
+            rt_h,
+            ds_en,
+            bl_en
+        );
+    }
 
     // Viewport & Scissor (D3D11 top-left origin: VS negates gl_Position.y so FBO row 0 == top)
     if dev.num_viewports > 0 {
@@ -6698,6 +6743,13 @@ unsafe extern "win64" fn ddi_dispatch(hdev: *mut c_void, x: u32, y: u32, z: u32)
             return;
         };
         if prepare_compute_dispatch(gl_ref, dev) {
+            let trace_frame = trace_d3d11_frame_target();
+            if trace_frame != 0 && dev.present_frames == trace_frame {
+                eprintln!(
+                    "[glassbone-d3d11-f{}] DISPATCH cs=0x{:x} ({},{},{})",
+                    trace_frame, dev.cs_id, x, y, z
+                );
+            }
             unsafe {
                 (gl_ref.dispatch_compute)(x.max(1), y.max(1), z.max(1));
                 (gl_ref.memory_barrier)(GL_ALL_BARRIER_BITS);

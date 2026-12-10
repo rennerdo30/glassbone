@@ -75,6 +75,34 @@ static bool gb_kuser_l5_mapped;
 static bool gb_kuser_mapped;
 static struct timer_list gb_kuser_timer;
 
+/*
+ * How the KUSER_SHARED_DATA page got mapped. With CONFIG_RANDOMIZE_MEMORY the
+ * kernel can place vmalloc/vmemmap/direct-map over PML4 slot 495, so the slot
+ * is often already populated; we then map below it instead of skipping.
+ */
+enum gb_kuser_map_mode {
+	GB_KUSER_MAP_NONE = 0,
+	GB_KUSER_MAP_TOP,      /* we own the whole PML4 (or P4D) slot */
+	GB_KUSER_MAP_VMALLOC,  /* VA reserved as a VM_IOREMAP vmalloc area */
+	GB_KUSER_MAP_SUBTABLE, /* we own one empty PUD/PMD/PTE entry below a shared slot */
+};
+
+/* Reserved vmalloc span: the data page plus vmalloc's trailing guard page. */
+#define GB_KUSER_VM_RESERVE       (2UL * PAGE_SIZE)
+
+typedef struct vm_struct *(*gb_get_vm_area_caller_fn)(unsigned long size,
+						       unsigned long flags,
+						       unsigned long start,
+						       unsigned long end,
+						       const void *caller);
+typedef int (*gb_ioremap_page_range_fn)(unsigned long addr, unsigned long end,
+					phys_addr_t phys_addr, pgprot_t prot);
+
+static enum gb_kuser_map_mode gb_kuser_mode;
+static struct vm_struct *gb_kuser_vm_area;
+static u64 *gb_kuser_owned_slot;
+static u64 gb_kuser_owned_val;
+
 static void gb_kuser_write_ksystem_time(u8 *base, size_t off, u64 val)
 {
 	u32 lo = (u32)(val & 0xFFFFFFFFULL);
@@ -192,10 +220,102 @@ static void gb_kuser_sync_all_mm(u64 expected_old, u64 new_val)
 
 static void *gb_lookup_symbol(const char *name);
 
+static void gb_kuser_free_pages(void)
+{
+	free_page((unsigned long)gb_kuser_data_page);
+	free_page((unsigned long)gb_kuser_pt_page);
+	free_page((unsigned long)gb_kuser_pd_page);
+	free_page((unsigned long)gb_kuser_pdpt_page);
+	gb_kuser_data_page = NULL;
+	gb_kuser_pt_page = NULL;
+	gb_kuser_pd_page = NULL;
+	gb_kuser_pdpt_page = NULL;
+}
+
+/* The VA lies inside the (randomized) vmalloc range: reserve it there and map it. */
+static int gb_kuser_map_vmalloc(gb_kallsyms_lookup_fn lookup_sym)
+{
+	gb_get_vm_area_caller_fn get_area;
+	gb_ioremap_page_range_fn map_range;
+	struct vm_struct *area;
+	int rc;
+
+	get_area = (gb_get_vm_area_caller_fn)lookup_sym("__get_vm_area_caller");
+	map_range = (gb_ioremap_page_range_fn)lookup_sym("ioremap_page_range");
+	if (!get_area || !map_range)
+		return -ENOSYS;
+
+	area = get_area(PAGE_SIZE, VM_IOREMAP, (unsigned long)GB_KUSER_SHARED_VA,
+			(unsigned long)GB_KUSER_SHARED_VA + GB_KUSER_VM_RESERVE,
+			__builtin_return_address(0));
+	if (!area)
+		return -EBUSY;
+	if ((u64)(uintptr_t)area->addr != GB_KUSER_SHARED_VA) {
+		free_vm_area(area);
+		return -EBUSY;
+	}
+	rc = map_range((unsigned long)GB_KUSER_SHARED_VA,
+		       (unsigned long)GB_KUSER_SHARED_VA + PAGE_SIZE,
+		       __pa(gb_kuser_data_page), PAGE_KERNEL_RO);
+	if (rc) {
+		free_vm_area(area);
+		return rc;
+	}
+	gb_kuser_vm_area = area;
+	return 0;
+}
+
+/*
+ * The PML4 slot is shared kernel page-table state (direct map / vmemmap):
+ * install our table chain at the first empty level. KUSER_SHARED_DATA is
+ * 512 GB aligned, so the index is 0 at every level below the PML4.
+ */
+static int gb_kuser_map_subtable(u64 top_entry, u64 pud_entry, u64 pmd_entry,
+				 u64 pte_entry)
+{
+	const u64 level_entries[] = { pud_entry, pmd_entry, pte_entry };
+	u64 entry = top_entry;
+	size_t level;
+
+	for (level = 0; level < ARRAY_SIZE(level_entries); level++) {
+		u64 *slot;
+		u64 cur;
+
+		if (!(entry & _PAGE_PRESENT) || (entry & _PAGE_PSE))
+			return -EBUSY;
+		slot = (u64 *)phys_to_virt(entry & PTE_PFN_MASK);
+		cur = READ_ONCE(*slot);
+		if (cur == 0) {
+			WRITE_ONCE(*slot, level_entries[level]);
+			gb_kuser_owned_slot = slot;
+			gb_kuser_owned_val = level_entries[level];
+			return 0;
+		}
+		entry = cur;
+	}
+	return -EBUSY;
+}
+
+static const char *gb_kuser_mode_name(enum gb_kuser_map_mode mode)
+{
+	switch (mode) {
+	case GB_KUSER_MAP_TOP:
+		return "own PML4 slot";
+	case GB_KUSER_MAP_VMALLOC:
+		return "vmalloc reservation";
+	case GB_KUSER_MAP_SUBTABLE:
+		return "shared PML4 slot";
+	default:
+		return "none";
+	}
+}
+
 static int gb_kuser_shared_init(void)
 {
 	gb_kallsyms_lookup_fn lookup_sym;
 	u64 *init_pgd;
+	u64 *top_slot;
+	u64 top_entry;
 	u64 pte_entry, pmd_entry, pud_entry, pml4_entry;
 	u32 verify_major = 0;
 	u32 verify_build = 0;
@@ -218,25 +338,15 @@ static int gb_kuser_shared_init(void)
 
 	if (gb_kuser_l5_mapped) {
 		u64 pml5e = READ_ONCE(init_pgd[GB_KUSER_PML5_IDX]);
-		u64 *p4d_tbl;
 
 		if (!(pml5e & _PAGE_PRESENT)) {
 			pr_warn("glassbone: KUSER_SHARED_DATA skipped (L5 pml5[%llu] absent)\n",
 				GB_KUSER_PML5_IDX);
 			return 0;
 		}
-		p4d_tbl = (u64 *)phys_to_virt(pml5e & PTE_PFN_MASK);
-		if (READ_ONCE(p4d_tbl[GB_KUSER_PML4_IDX]) != 0) {
-			pr_warn("glassbone: KUSER_SHARED_DATA skipped (L5 slot %llu busy, KASAN?)\n",
-				GB_KUSER_PML4_IDX);
-			return 0;
-		}
+		top_slot = (u64 *)phys_to_virt(pml5e & PTE_PFN_MASK) + GB_KUSER_PML4_IDX;
 	} else {
-		if (READ_ONCE(init_pgd[GB_KUSER_PML4_IDX]) != 0) {
-			pr_warn("glassbone: KUSER_SHARED_DATA skipped (L4 pgd[%llu] busy, KASAN?)\n",
-				GB_KUSER_PML4_IDX);
-			return 0;
-		}
+		top_slot = init_pgd + GB_KUSER_PML4_IDX;
 	}
 
 	gb_kuser_data_page = (u8 *)get_zeroed_page(GFP_KERNEL);
@@ -245,14 +355,7 @@ static int gb_kuser_shared_init(void)
 	gb_kuser_pdpt_page = (u64 *)get_zeroed_page(GFP_KERNEL);
 	if (!gb_kuser_data_page || !gb_kuser_pt_page ||
 	    !gb_kuser_pd_page || !gb_kuser_pdpt_page) {
-		free_page((unsigned long)gb_kuser_data_page);
-		free_page((unsigned long)gb_kuser_pt_page);
-		free_page((unsigned long)gb_kuser_pd_page);
-		free_page((unsigned long)gb_kuser_pdpt_page);
-		gb_kuser_data_page = NULL;
-		gb_kuser_pt_page = NULL;
-		gb_kuser_pd_page = NULL;
-		gb_kuser_pdpt_page = NULL;
+		gb_kuser_free_pages();
 		return -ENOMEM;
 	}
 
@@ -276,17 +379,29 @@ static int gb_kuser_shared_init(void)
 	gb_kuser_pt_page[0] = pte_entry;
 	gb_kuser_pd_page[0] = pmd_entry;
 	gb_kuser_pdpt_page[0] = pud_entry;
-	gb_kuser_pml4_val = pml4_entry;
 	smp_wmb();
 
-	if (gb_kuser_l5_mapped) {
-		u64 pml5e = READ_ONCE(init_pgd[GB_KUSER_PML5_IDX]);
-		u64 *p4d_tbl = (u64 *)phys_to_virt(pml5e & PTE_PFN_MASK);
-
-		WRITE_ONCE(p4d_tbl[GB_KUSER_PML4_IDX], pml4_entry);
+	top_entry = READ_ONCE(*top_slot);
+	if (top_entry == 0) {
+		gb_kuser_pml4_val = pml4_entry;
+		WRITE_ONCE(*top_slot, pml4_entry);
+		if (!gb_kuser_l5_mapped)
+			gb_kuser_sync_all_mm(0, pml4_entry);
+		gb_kuser_mode = GB_KUSER_MAP_TOP;
 	} else {
-		WRITE_ONCE(init_pgd[GB_KUSER_PML4_IDX], pml4_entry);
-		gb_kuser_sync_all_mm(0, pml4_entry);
+		bool in_vmalloc = is_vmalloc_addr((const void *)(uintptr_t)GB_KUSER_SHARED_VA);
+		int rc = in_vmalloc ? gb_kuser_map_vmalloc(lookup_sym)
+				    : gb_kuser_map_subtable(top_entry, pud_entry,
+							    pmd_entry, pte_entry);
+
+		if (rc) {
+			pr_warn("glassbone: KUSER_SHARED_DATA skipped (PML4 slot %llu busy, %s, rc=%d)\n",
+				GB_KUSER_PML4_IDX,
+				in_vmalloc ? "vmalloc range" : "direct map/vmemmap", rc);
+			gb_kuser_free_pages();
+			return 0;
+		}
+		gb_kuser_mode = in_vmalloc ? GB_KUSER_MAP_VMALLOC : GB_KUSER_MAP_SUBTABLE;
 	}
 
 	on_each_cpu(gb_kuser_flush_tlb_ipi, NULL, 1);
@@ -301,9 +416,10 @@ static int gb_kuser_shared_init(void)
 	    copy_from_kernel_nofault(&verify_build,
 				     (const void *)(uintptr_t)(GB_KUSER_SHARED_VA + 0x260),
 				     sizeof(verify_build)) == 0) {
-		pr_info("glassbone: mapped Ring-0 KUSER_SHARED_DATA at 0x%llx (%s, NtMajor=%u Build=%u)\n",
+		pr_info("glassbone: mapped Ring-0 KUSER_SHARED_DATA at 0x%llx (%s, %s, NtMajor=%u Build=%u)\n",
 			GB_KUSER_SHARED_VA,
 			gb_kuser_l5_mapped ? "5-level" : "4-level",
+			gb_kuser_mode_name(gb_kuser_mode),
 			verify_major, verify_build);
 	} else {
 		pr_warn("glassbone: KUSER_SHARED_DATA verify read failed at 0x%llx\n",
@@ -320,7 +436,16 @@ static void gb_kuser_shared_exit(void)
 	WRITE_ONCE(gb_kuser_mapped, false);
 	timer_delete_sync(&gb_kuser_timer);
 
-	if (gb_init_mm && gb_init_mm->pgd) {
+	if (gb_kuser_mode == GB_KUSER_MAP_VMALLOC) {
+		/* remove_vm_area() unmaps the page and flushes the range */
+		free_vm_area(gb_kuser_vm_area);
+		gb_kuser_vm_area = NULL;
+	} else if (gb_kuser_mode == GB_KUSER_MAP_SUBTABLE) {
+		if (READ_ONCE(*gb_kuser_owned_slot) == gb_kuser_owned_val)
+			WRITE_ONCE(*gb_kuser_owned_slot, 0);
+		gb_kuser_owned_slot = NULL;
+		gb_kuser_owned_val = 0;
+	} else if (gb_init_mm && gb_init_mm->pgd) {
 		u64 *init_pgd = (u64 *)gb_init_mm->pgd;
 
 		if (gb_kuser_l5_mapped) {
@@ -342,15 +467,9 @@ static void gb_kuser_shared_exit(void)
 
 	on_each_cpu(gb_kuser_flush_tlb_ipi, NULL, 1);
 
-	free_page((unsigned long)gb_kuser_pdpt_page);
-	free_page((unsigned long)gb_kuser_pd_page);
-	free_page((unsigned long)gb_kuser_pt_page);
-	free_page((unsigned long)gb_kuser_data_page);
-	gb_kuser_pdpt_page = NULL;
-	gb_kuser_pd_page = NULL;
-	gb_kuser_pt_page = NULL;
-	gb_kuser_data_page = NULL;
+	gb_kuser_free_pages();
 	gb_kuser_pml4_val = 0;
+	gb_kuser_mode = GB_KUSER_MAP_NONE;
 }
 
 static void *gb_build_synth_pe64(u32 image_size)
@@ -773,6 +892,36 @@ PDEVICE_OBJECT gb_host_find_device_object(const char *name)
 	return dobj;
 }
 
+bool gb_host_lookup_object_name(PVOID object, char *out, size_t out_sz)
+{
+	struct gb_loaded_driver *drv;
+	struct gb_nt_device *ndev;
+	unsigned long flags;
+	bool found = false;
+
+	if (!object || !out || out_sz < 2)
+		return false;
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(ndev, &gb_devices, list) {
+		if ((PVOID)ndev->dev_obj == object) {
+			strscpy(out, ndev->name, out_sz);
+			found = true;
+			goto out_unlock;
+		}
+	}
+	list_for_each_entry(drv, &gb_drivers, list) {
+		if ((PVOID)drv->drv_obj == object) {
+			snprintf(out, out_sz, "\\Driver\\%s", drv->name);
+			found = true;
+			goto out_unlock;
+		}
+	}
+out_unlock:
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return found;
+}
+
 NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 			       PDRIVER_INITIALIZE init_fn)
 {
@@ -894,7 +1043,7 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 	out->Modules[idx].LoadOrderIndex = 0;
 	out->Modules[idx].LoadCount = 1;
 	strscpy((char *)out->Modules[idx].FullPathName,
-		"\\SystemRoot\\system32\\ntoskrnl.exe",
+		"\\SystemRoot\\System32\\ntoskrnl.exe",
 		sizeof(out->Modules[idx].FullPathName));
 	out->Modules[idx].OffsetToFileName = 21;
 	idx++;
@@ -906,7 +1055,7 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 	out->Modules[idx].LoadOrderIndex = 1;
 	out->Modules[idx].LoadCount = 1;
 	strscpy((char *)out->Modules[idx].FullPathName,
-		"\\SystemRoot\\system32\\hal.dll",
+		"\\SystemRoot\\System32\\hal.dll",
 		sizeof(out->Modules[idx].FullPathName));
 	out->Modules[idx].OffsetToFileName = 21;
 	idx++;
@@ -1492,6 +1641,9 @@ static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
 
 	gb_active_drv = drv;
 	mutex_unlock(&gb_host_lock);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IRP ENTER tid=%d mj=0x%02x code=0x%x in=%u out=%u\n",
+			task_pid_vnr(current), major_fn, ioctl_code, in_len, out_len);
 	st = (NTSTATUS)gb_win64_call2(dispatch,
 				      (u64)(uintptr_t)dev_obj,
 				      (u64)(uintptr_t)irp);

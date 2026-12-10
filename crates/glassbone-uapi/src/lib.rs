@@ -10,6 +10,7 @@ pub const GLASSBONE_MAX_NAME: usize = 128;
 pub const GLASSBONE_MAX_DRIVERS: usize = 32;
 pub const GLASSBONE_MAX_IMAGE_SZ: usize = 16 * 1024 * 1024;
 pub const GLASSBONE_MAX_IOCTL_BUF: usize = 64 * 1024;
+pub const GLASSBONE_MAX_WIN_PATH: usize = 512;
 pub const GLASSBONE_SCMD_MAX_PATH: usize = 4096;
 
 /* Privileged SCM driver-loader daemon (gbscmd) wire protocol */
@@ -100,6 +101,12 @@ pub const GLASSBONE_IOC_NT_SYSCALL: u64 = ioc(
     5,
     core::mem::size_of::<GbNtSyscall>(),
 );
+pub const GLASSBONE_IOC_REGISTER_PROCESS: u64 = ioc(
+    IOC_WRITE,
+    b'G',
+    6,
+    core::mem::size_of::<GbRegisterProcess>(),
+);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -160,6 +167,18 @@ pub struct GbNtSyscall {
     pub ssn: u32,
     pub nt_status: i32,
     pub args: [u64; 11],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbRegisterProcess {
+    pub peb_addr: u64,
+    pub wow64_peb_addr: u64,
+    pub image_base: u64,
+    pub image_size: u32,
+    pub flags: u32,
+    pub image_path: [u8; GLASSBONE_MAX_WIN_PATH],
+    pub command_line: [u8; GLASSBONE_MAX_WIN_PATH],
 }
 
 #[repr(C)]
@@ -300,6 +319,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbUnloadDriver>(), 128);
         assert_eq!(core::mem::size_of::<GbDeviceIoctl>(), 168);
         assert_eq!(core::mem::size_of::<GbNtSyscall>(), 96);
+        assert_eq!(core::mem::size_of::<GbRegisterProcess>(), 1056);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

@@ -108,10 +108,28 @@ struct gb_nt_syscall {
 	__u64 args[11];  /* in: r10, rdx, r8, r9, stack[0..6] */
 };
 
-#define GLASSBONE_IOC_LOAD_DRIVER   _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
-#define GLASSBONE_IOC_UNLOAD_DRIVER _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
-#define GLASSBONE_IOC_LIST_DRIVERS  _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
-#define GLASSBONE_IOC_DEVICE_IOCTL  _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
-#define GLASSBONE_IOC_NT_SYSCALL    _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
+#define GLASSBONE_MAX_WIN_PATH 512
+
+/*
+ * Per-process Windows NT image / PEB metadata registered by gbexec once the
+ * PE image and PEB are mapped, enabling PsGetProcessPeb, ProcessImageFileName,
+ * PsSetCreateProcessNotifyRoutineEx, and PsSetLoadImageNotifyRoutine.
+ */
+struct gb_register_process {
+	__u64 peb_addr;
+	__u64 wow64_peb_addr;
+	__u64 image_base;
+	__u32 image_size;
+	__u32 flags; /* bit 0 = is_wow64 */
+	char  image_path[GLASSBONE_MAX_WIN_PATH];
+	char  command_line[GLASSBONE_MAX_WIN_PATH];
+};
+
+#define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
+#define GLASSBONE_IOC_UNLOAD_DRIVER    _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
+#define GLASSBONE_IOC_LIST_DRIVERS     _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
+#define GLASSBONE_IOC_DEVICE_IOCTL     _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
+#define GLASSBONE_IOC_NT_SYSCALL       _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
+#define GLASSBONE_IOC_REGISTER_PROCESS _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
 
 #endif /* _GLASSBONE_UAPI_H */

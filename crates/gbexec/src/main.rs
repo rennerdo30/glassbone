@@ -804,7 +804,47 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                         Some(0x29) => {
                             // KiRaiseSecurityCheckFailure (`int 0x29` / __fastfail)
                             let g = &uc.uc_mcontext.gregs;
-                            (0xC000_0409u32, 1u32, rip, 1u32, g[REG_RCX] as u64, 0u64)
+                            let rcx_v = g[REG_RCX] as u64;
+                            let ret0 = if rsp > 0x10000 {
+                                unsafe { *(rsp as *const u64) }
+                            } else {
+                                0
+                            };
+                            let mut buf = [0u8; 160];
+                            let mut pos = 0usize;
+                            fn push_s(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+                                let n = s.len().min(buf.len().saturating_sub(*pos));
+                                buf[*pos..*pos + n].copy_from_slice(&s[..n]);
+                                *pos += n;
+                            }
+                            fn push_hex(buf: &mut [u8], pos: &mut usize, v: u64) {
+                                let mut tmp = [0u8; 18];
+                                tmp[0] = b'0';
+                                tmp[1] = b'x';
+                                let hex = b"0123456789abcdef";
+                                let mut d = 16usize;
+                                while d > 1 && (v >> ((d - 1) * 4)) == 0 {
+                                    d -= 1;
+                                }
+                                for i in 0..d {
+                                    let nib = ((v >> ((d - 1 - i) * 4)) & 0xF) as usize;
+                                    tmp[2 + i] = hex[nib];
+                                }
+                                push_s(buf, pos, &tmp[..2 + d]);
+                            }
+                            push_s(&mut buf, &mut pos, b"[gbexec-fastfail] rip=");
+                            push_hex(&mut buf, &mut pos, rip);
+                            push_s(&mut buf, &mut pos, b" rcx=");
+                            push_hex(&mut buf, &mut pos, rcx_v);
+                            push_s(&mut buf, &mut pos, b" rsp=");
+                            push_hex(&mut buf, &mut pos, rsp);
+                            push_s(&mut buf, &mut pos, b" ret0=");
+                            push_hex(&mut buf, &mut pos, ret0);
+                            push_s(&mut buf, &mut pos, b"\n");
+                            unsafe {
+                                syscall(1i64, 2i64, buf.as_ptr(), pos);
+                            }
+                            (0xC000_0409u32, 1u32, rip, 1u32, rcx_v, 0u64)
                         }
                         _ => {
                             if cr2 == 0
@@ -1557,10 +1597,63 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             sud_set(SUD_BLOCK);
             return;
         }
+        if nt_name == "NtRaiseHardError" && (args[0] as u32) == 0xD000_0409 {
+            let cur_rsp = uc.uc_mcontext.gregs[REG_RSP] as usize;
+            let cur_rip = uc.uc_mcontext.gregs[REG_RIP] as u64;
+            let mut mods: Vec<(u64, u64, String)> = Vec::new();
+            let peb: u64;
+            unsafe {
+                core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly));
+            }
+            if peb > 0x10000 {
+                let ldr = unsafe { *((peb as usize + 0x18) as *const u64) };
+                if ldr > 0x10000 {
+                    let head = ldr + 0x10;
+                    let mut cur = unsafe { *(head as *const u64) };
+                    let mut guard = 0usize;
+                    while cur > 0x10000 && cur != head && guard < 256 {
+                        guard += 1;
+                        let base = unsafe { *((cur as usize + 0x30) as *const u64) };
+                        let sz = unsafe { *((cur as usize + 0x40) as *const u32) } as u64;
+                        let len_b = unsafe { *((cur as usize + 0x58) as *const u16) } as usize;
+                        let buf_p = unsafe { *((cur as usize + 0x60) as *const u64) };
+                        if base > 0x10000 && sz > 0 && buf_p > 0x10000 && len_b <= 256 {
+                            let sl = unsafe {
+                                core::slice::from_raw_parts(buf_p as *const u16, len_b / 2)
+                            };
+                            let nm = String::from_utf16_lossy(sl);
+                            mods.push((base, base + sz, nm));
+                        }
+                        cur = unsafe { *(cur as *const u64) };
+                    }
+                }
+            }
+            let mut bt = format!(
+                "[gbexec-harderr-bt] pid={} rip={:#x} rsp={:#x}",
+                std::process::id(),
+                cur_rip,
+                cur_rsp
+            );
+            let mut hits = 0usize;
+            for k in 0..768usize {
+                let q = unsafe { *((cur_rsp + k * 8) as *const u64) };
+                if let Some((sb, _, nm)) = mods.iter().find(|(s, e, _)| q >= *s && q < *e) {
+                    bt.push_str(&format!(" {nm}+{:#x}", q - *sb));
+                    hits += 1;
+                    if hits >= 24 {
+                        break;
+                    }
+                }
+            }
+            eprintln!("{bt}");
+        }
         nt_syscalls::dispatch_nt_syscall(nt_name, raw_ssn, &args)
     } else {
         match ssn {
-            NT_SSN_TERMINATE_PROCESS => unsafe { _exit(args[1] as i32) },
+            NT_SSN_TERMINATE_PROCESS => {
+                nt_syscalls::record_process_exit_code(unsafe { getpid() as u32 }, args[1] as u32);
+                unsafe { _exit(args[1] as i32) }
+            }
             NT_SSN_ALLOCATE_VIRTUAL_MEMORY => unsafe { handle_nt_alloc_vm(&args) },
             NT_SSN_FREE_VIRTUAL_MEMORY => unsafe { handle_nt_free_vm(&args) },
             NT_SSN_PROTECT_VIRTUAL_MEMORY => unsafe { handle_nt_protect_vm(&args) },
@@ -3431,6 +3524,26 @@ fn main() -> ExitCode {
     if let Ok(mut guard) = MAIN_EXE_PATH.lock() {
         *guard = exe.clone();
     }
+    // Set Linux task->comm to the Windows executable basename (max 15 bytes, matching
+    // NT EPROCESS.ImageFileName[15]) so kernel ZwQuerySystemInformation(SystemProcessInformation),
+    // PsGetProcessImageFileName, and ProcessImageFileName report the real Windows .exe name.
+    if let Some(fname) = exe.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+        let mut comm = [0u8; 16];
+        let n = fname.len().min(15);
+        comm[..n].copy_from_slice(&fname.as_bytes()[..n]);
+        unsafe {
+            const SYS_PRCTL: i64 = 157;
+            const PR_SET_NAME: i64 = 15;
+            syscall(
+                SYS_PRCTL,
+                PR_SET_NAME,
+                comm.as_ptr() as i64,
+                0i64,
+                0i64,
+                0i64,
+            );
+        }
+    }
     register_dyn_loader(dyn_load_cb, dyn_find_loaded_cb, dyn_proc_cb);
     register_thread_spawner(spawn_win32_thread_cb);
     {
@@ -4096,6 +4209,37 @@ fn main() -> ExitCode {
                     "[gbexec-wow64] initialized 32-bit WoW64 environment (PEB32=0x{:x}, TEB32=0x{:x}, FS=0x{:x}, stk32=0x{:x}..0x{:x})",
                     peb32 as u64, teb32 as u64, sel, stk32_limit, stk32_base
                 );
+            }
+            {
+                let mut reg = glassbone_uapi::GbRegisterProcess {
+                    peb_addr: peb as u64,
+                    wow64_peb_addr: nt_syscalls::get_peb32_address(),
+                    image_base: exe_base as u64,
+                    image_size: exe_meta.size_of_image,
+                    flags: u32::from(exe_meta.is_pe32),
+                    image_path: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
+                    command_line: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
+                };
+                let nt_img_path = format!(
+                    "\\Device\\HarddiskVolume1\\{}",
+                    exe.trim_start_matches('/').replace('/', "\\")
+                );
+                glassbone_uapi::copy_str_to_fixed(&mut reg.image_path, &nt_img_path);
+                let cmdline_str = PROCESS_ARGS
+                    .lock()
+                    .map(|g| g.join(" "))
+                    .unwrap_or_else(|_| exe.clone());
+                glassbone_uapi::copy_str_to_fixed(&mut reg.command_line, &cmdline_str);
+                let gb_fd = GB_FD.load(Ordering::Acquire);
+                if gb_fd >= 0 {
+                    unsafe {
+                        let _ = runtime::ioctl(
+                            gb_fd,
+                            glassbone_uapi::GLASSBONE_IOC_REGISTER_PROCESS,
+                            &reg,
+                        );
+                    }
+                }
             }
             eprintln!(
                 "[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk (ntdll=0x{:x}, exe=0x{:x}, entry=+0x{:x}, mode={})",

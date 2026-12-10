@@ -48,6 +48,20 @@ pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+pub const STATUS_HANDLE_NOT_CLOSABLE: i32 = 0xC000_0235u32 as i32;
+/// OBJECT_INFORMATION_CLASS values used by NtQueryObject / NtSetInformationObject.
+const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
+const OBJECT_HANDLE_FLAG_INFORMATION_CLASS: u32 = 4;
+/// sizeof(OBJECT_HANDLE_FLAG_INFORMATION) = { BOOLEAN Inherit; BOOLEAN ProtectFromClose; }
+const OBJECT_HANDLE_FLAG_INFO_LEN: usize = 2;
+/// sizeof(OBJECT_BASIC_INFORMATION) on x64.
+const OBJECT_BASIC_INFO_LEN: usize = 56;
+/// Internal handle-flag bits (match kernel32 HANDLE_FLAG_INHERIT / HANDLE_FLAG_PROTECT_FROM_CLOSE).
+const HANDLE_FLAG_INHERIT: u8 = 0x1;
+const HANDLE_FLAG_PROTECT_FROM_CLOSE: u8 = 0x2;
+/// OBJECT_BASIC_INFORMATION.Attributes bits.
+const OBJ_PROTECT_CLOSE_ATTR: u32 = 0x1;
+const OBJ_INHERIT_ATTR: u32 = 0x2;
 pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 pub const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
 pub const STATUS_END_OF_FILE: i32 = 0xC000_0011u32 as i32;
@@ -708,6 +722,7 @@ fn last_errno() -> i32 {
 struct UnixPipeListener {
     file: File,
     message_type: bool,
+    accept_mu: Mutex<()>,
 }
 
 impl UnixPipeListener {
@@ -753,7 +768,11 @@ impl UnixPipeListener {
         if rc < 0 {
             return Err(last_errno());
         }
-        Ok(Self { file, message_type })
+        Ok(Self {
+            file,
+            message_type,
+            accept_mu: Mutex::new(()),
+        })
     }
 
     fn as_raw_fd(&self) -> i32 {
@@ -804,6 +823,7 @@ impl UnixPipeListener {
         const SYS_FCNTL: i64 = 72;
         const F_GETFL: i64 = 3;
         const F_SETFL: i64 = 4;
+        let _guard = self.accept_mu.lock().unwrap_or_else(|e| e.into_inner());
         if !self.has_pending_client() {
             return Err(11); // EAGAIN
         }
@@ -1073,6 +1093,11 @@ enum PendingAsyncKind {
         pipe_rem: Option<Arc<Mutex<Vec<u8>>>>,
         pipe_read_mode: u32,
     },
+    AcceptOnly {
+        listener: Arc<UnixPipeListener>,
+        stream_slot: Arc<Mutex<Option<File>>>,
+        listener_fd: i32,
+    },
     AcceptAndRead {
         listener: Arc<UnixPipeListener>,
         stream_slot: Arc<Mutex<Option<File>>>,
@@ -1087,6 +1112,7 @@ impl PendingAsyncKind {
     fn watched_fd(&self) -> i32 {
         match self {
             Self::Read { dup_fd, .. } => *dup_fd,
+            Self::AcceptOnly { listener_fd, .. } => *listener_fd,
             Self::AcceptAndRead { listener_fd, .. } => *listener_fd,
         }
     }
@@ -1095,14 +1121,87 @@ impl PendingAsyncKind {
 struct PendingAsyncOp {
     token: u64,
     handle: u64,
-    iocp: IocpQueue,
+    iocp: Option<IocpQueue>,
     key: u64,
     apc_ctx: u64,
+    apc_routine: u64,
+    caller_tid: u32,
     ev_h: u64,
     iosb_addr: usize,
     buf_addr: usize,
     len: usize,
     kind: PendingAsyncKind,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_pending_fields(
+    handle: u64,
+    iocp: Option<&IocpQueue>,
+    key: u64,
+    apc_ctx: u64,
+    apc_routine: u64,
+    caller_tid: u32,
+    ev_h: u64,
+    iosb_addr: usize,
+    st_v: i32,
+    n: usize,
+) {
+    write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
+    signal_nt_event_handle(ev_h);
+    signal_file_object_event(handle);
+    if let Some(iocp) = iocp
+        && apc_ctx != 0
+    {
+        post_iocp_and_wake(iocp, (key, apc_ctx, st_v, n));
+    } else if apc_routine != 0 && caller_tid != 0 {
+        queue_user_apc(
+            caller_tid,
+            UserApc {
+                routine: apc_routine,
+                arg1: apc_ctx,
+                arg2: iosb_addr as u64,
+                arg3: 0,
+            },
+        );
+    }
+}
+
+fn complete_pending_op(op: &PendingAsyncOp, st_v: i32, n: usize) {
+    complete_pending_fields(
+        op.handle,
+        op.iocp.as_ref(),
+        op.key,
+        op.apc_ctx,
+        op.apc_routine,
+        op.caller_tid,
+        op.ev_h,
+        op.iosb_addr,
+        st_v,
+        n,
+    );
+}
+
+fn reset_file_object_event(h: u64) {
+    let ev = with_nt(|st| {
+        Arc::clone(
+            st.file_events
+                .entry(h)
+                .or_insert_with(|| Arc::new((Mutex::new(true), Condvar::new()))),
+        )
+    });
+    if let Ok(mut g) = ev.0.lock() {
+        *g = false;
+    }
+}
+
+fn signal_file_object_event(h: u64) {
+    let ev_opt = with_nt(|st| st.file_events.get(&h).cloned());
+    if let Some(ev) = ev_opt
+        && let Ok(mut g) = ev.0.lock()
+    {
+        *g = true;
+        ev.1.notify_all();
+    }
 }
 
 struct IocpReactorState {
@@ -1252,15 +1351,7 @@ impl IocpAsyncReactor {
         };
         if post_cancelled {
             for op in cancelled {
-                write_iosb(
-                    op.iosb_addr as *mut IoStatusBlock,
-                    Self::STATUS_CANCELLED,
-                    0,
-                );
-                signal_nt_event_handle(op.ev_h);
-                if op.apc_ctx != 0 {
-                    post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, Self::STATUS_CANCELLED, 0));
-                }
+                complete_pending_op(&op, Self::STATUS_CANCELLED, 0);
             }
         }
     }
@@ -1340,20 +1431,50 @@ impl IocpAsyncReactor {
                         }
                         Err(_) => {
                             self.epoll_del_and_close(dup_fd);
-                            write_iosb(op.iosb_addr as *mut IoStatusBlock, eof_status, 0);
-                            signal_nt_event_handle(op.ev_h);
-                            if op.apc_ctx != 0 {
-                                post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, eof_status, 0));
+                            if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                                eprintln!(
+                                    "[gbexec-pipe] ASYNC READ DONE pid={} h={:#x} -> st={:#x} n=0",
+                                    std::process::id(),
+                                    op.handle,
+                                    eof_status as u32
+                                );
                             }
+                            complete_pending_fields(
+                                op.handle,
+                                op.iocp.as_ref(),
+                                op.key,
+                                op.apc_ctx,
+                                op.apc_routine,
+                                op.caller_tid,
+                                op.ev_h,
+                                op.iosb_addr,
+                                eof_status,
+                                0,
+                            );
                             return;
                         }
                         Ok((st_v, n)) => {
                             self.epoll_del_and_close(dup_fd);
-                            write_iosb(op.iosb_addr as *mut IoStatusBlock, st_v, n);
-                            signal_nt_event_handle(op.ev_h);
-                            if op.apc_ctx != 0 {
-                                post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, st_v, n));
+                            if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                                eprintln!(
+                                    "[gbexec-pipe] ASYNC READ DONE pid={} h={:#x} -> st={:#x} n={n}",
+                                    std::process::id(),
+                                    op.handle,
+                                    st_v as u32
+                                );
                             }
+                            complete_pending_fields(
+                                op.handle,
+                                op.iocp.as_ref(),
+                                op.key,
+                                op.apc_ctx,
+                                op.apc_routine,
+                                op.caller_tid,
+                                op.ev_h,
+                                op.iosb_addr,
+                                st_v,
+                                n,
+                            );
                             return;
                         }
                     }
@@ -1394,10 +1515,86 @@ impl IocpAsyncReactor {
                         ptr::copy_nonoverlapping(tmp.as_ptr(), op.buf_addr as *mut u8, n);
                     }
                 }
-                write_iosb(op.iosb_addr as *mut IoStatusBlock, st_v, n);
-                signal_nt_event_handle(op.ev_h);
-                if op.apc_ctx != 0 {
-                    post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, st_v, n));
+                complete_pending_fields(
+                    op.handle,
+                    op.iocp.as_ref(),
+                    op.key,
+                    op.apc_ctx,
+                    op.apc_routine,
+                    op.caller_tid,
+                    op.ev_h,
+                    op.iosb_addr,
+                    st_v,
+                    n,
+                );
+            }
+            PendingAsyncKind::AcceptOnly {
+                listener,
+                stream_slot,
+                listener_fd,
+            } => {
+                let accept_res = {
+                    let mut g = stream_slot.lock().unwrap();
+                    if g.is_some() {
+                        Ok(())
+                    } else {
+                        match listener.accept_nonblocking() {
+                            Ok(f) => {
+                                *g = Some(f);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                match accept_res {
+                    Err(11) | Err(4) => {
+                        self.reinsert_or_drop(PendingAsyncOp {
+                            kind: PendingAsyncKind::AcceptOnly {
+                                listener,
+                                stream_slot,
+                                listener_fd,
+                            },
+                            ..op
+                        });
+                    }
+                    Ok(()) => {
+                        self.epoll_del_and_close(listener_fd);
+                        if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                            eprintln!(
+                                "[gbexec-pipe] ASYNC ACCEPT DONE pid={} h={:#x} -> st=0x0",
+                                std::process::id(),
+                                op.handle
+                            );
+                        }
+                        complete_pending_fields(
+                            op.handle,
+                            op.iocp.as_ref(),
+                            op.key,
+                            op.apc_ctx,
+                            op.apc_routine,
+                            op.caller_tid,
+                            op.ev_h,
+                            op.iosb_addr,
+                            STATUS_SUCCESS,
+                            0,
+                        );
+                    }
+                    Err(_) => {
+                        self.epoll_del_and_close(listener_fd);
+                        complete_pending_fields(
+                            op.handle,
+                            op.iocp.as_ref(),
+                            op.key,
+                            op.apc_ctx,
+                            op.apc_routine,
+                            op.caller_tid,
+                            op.ev_h,
+                            op.iosb_addr,
+                            0xC000_014Bu32 as i32,
+                            0,
+                        );
+                    }
                 }
             }
             PendingAsyncKind::AcceptAndRead {
@@ -1439,11 +1636,18 @@ impl IocpAsyncReactor {
                 };
                 self.epoll_del_and_close(listener_fd);
                 if accepted_dup < 0 {
-                    write_iosb(op.iosb_addr as *mut IoStatusBlock, eof_status, 0);
-                    signal_nt_event_handle(op.ev_h);
-                    if op.apc_ctx != 0 {
-                        post_iocp_and_wake(&op.iocp, (op.key, op.apc_ctx, eof_status, 0));
-                    }
+                    complete_pending_fields(
+                        op.handle,
+                        op.iocp.as_ref(),
+                        op.key,
+                        op.apc_ctx,
+                        op.apc_routine,
+                        op.caller_tid,
+                        op.ev_h,
+                        op.iosb_addr,
+                        eof_status,
+                        0,
+                    );
                     return;
                 }
                 if fd_has_input_now(accepted_dup) {
@@ -1826,6 +2030,7 @@ struct NtState {
     handles: HandleTable,
     named_events: HashMap<String, u64>,
     named_mutants: HashMap<String, u64>,
+    named_semaphores: HashMap<String, u64>,
     named_sections: HashMap<String, u64>,
     mapped_views: HashMap<usize, usize>,
     image_ranges: Vec<(u64, u64, String)>,
@@ -1869,6 +2074,11 @@ struct NtState {
     pipe_listeners: HashMap<PathBuf, std::sync::Weak<UnixPipeListener>>,
     pipe_modes: HashMap<u64, (u32, u32)>,
     pipe_msg_rem: HashMap<u64, Arc<Mutex<Vec<u8>>>>,
+    overlapped_files: HashSet<u64>,
+    file_events: HashMap<u64, Arc<(Mutex<bool>, Condvar)>>,
+    /// Per-handle OBJECT_HANDLE_FLAG_INFORMATION bits (HANDLE_FLAG_INHERIT /
+    /// HANDLE_FLAG_PROTECT_FROM_CLOSE), keyed by normalized handle value.
+    handle_flags: HashMap<u64, u8>,
 }
 
 impl NtState {
@@ -2007,6 +2217,7 @@ impl NtState {
             handles: HandleTable::new(),
             named_events: HashMap::new(),
             named_mutants: HashMap::new(),
+            named_semaphores: HashMap::new(),
             named_sections: HashMap::new(),
             mapped_views: HashMap::new(),
             image_ranges: Vec::new(),
@@ -2050,6 +2261,9 @@ impl NtState {
             pipe_listeners: HashMap::new(),
             pipe_modes: HashMap::new(),
             pipe_msg_rem: HashMap::new(),
+            overlapped_files: HashSet::new(),
+            file_events: HashMap::new(),
+            handle_flags: HashMap::new(),
         }
     }
 }
@@ -2433,6 +2647,19 @@ fn resolve_ci_path(base: &Path, rel: &str) -> PathBuf {
     cur
 }
 
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
+    debug_assert!(pfx.is_ascii());
+    let head = s.as_bytes().get(..pfx.len())?;
+    if head.eq_ignore_ascii_case(pfx.as_bytes()) {
+        // Because `pfx` is pure ASCII and matched byte-for-byte, `pfx.len()`
+        // is guaranteed to fall on a UTF-8 char boundary in `s`.
+        Some(&s[pfx.len()..])
+    } else {
+        None
+    }
+}
+
 /// Convert an NT object path (`\??\C:\Windows\...`, `\SystemRoot\...`, `\??\Z:\...`, etc.)
 /// into a host Linux `PathBuf`, resolving `C:\Windows\*` directly into the extracted Windows ISO sysroot.
 pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
@@ -2478,8 +2705,8 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
 
     let mut s = raw.trim();
     for pfx in ["\\??\\", "\\\\?\\", "\\DosDevices\\", "\\Global??\\"] {
-        if s.len() >= pfx.len() && s[..pfx.len()].eq_ignore_ascii_case(pfx) {
-            s = &s[pfx.len()..];
+        if let Some(rest) = strip_prefix_ignore_ascii_case(s, pfx) {
+            s = rest;
             break;
         }
     }
@@ -2488,18 +2715,16 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
 
     // Handle NT volume device paths: \Device\HarddiskVolume1\... (returned by
     // NtQueryVirtualMemory(MemoryMappedFilenameInformation) and ProcessImageFileName).
-    if s.len() >= 22 && s[..22].eq_ignore_ascii_case("\\Device\\HarddiskVolume") {
-        let after_pfx = &s[22..];
+    if let Some(after_pfx) = strip_prefix_ignore_ascii_case(s, "\\Device\\HarddiskVolume") {
         let rest = match after_pfx.find(['\\', '/']) {
             Some(idx) => after_pfx[idx + 1..].trim_start_matches(['\\', '/']),
             None => "",
         };
-        if rest.len() >= 7
-            && rest[..7].eq_ignore_ascii_case("Windows")
-            && (rest.len() == 7 || matches!(rest.as_bytes()[7], b'\\' | b'/'))
+        if let Some(after_win) = strip_prefix_ignore_ascii_case(rest, "Windows")
+            && (after_win.is_empty() || matches!(after_win.as_bytes()[0], b'\\' | b'/'))
             && let Some(ref wr) = win_root
         {
-            let sub = rest[7..].trim_start_matches(['\\', '/']);
+            let sub = after_win.trim_start_matches(['\\', '/']);
             return resolve_ci_path(wr, sub);
         }
         let linux_cand = resolve_ci_path(Path::new("/"), rest);
@@ -2515,14 +2740,14 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
         return linux_cand;
     }
 
-    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("\\SystemRoot") {
-        let rest = s[11..].trim_start_matches(['\\', '/']);
+    if let Some(after_sysroot) = strip_prefix_ignore_ascii_case(s, "\\SystemRoot") {
+        let rest = after_sysroot.trim_start_matches(['\\', '/']);
         if let Some(wr) = win_root {
             return resolve_ci_path(&wr, rest);
         }
     }
-    if s.len() >= 10 && s[..10].eq_ignore_ascii_case("C:\\Windows") {
-        let rest = s[10..].trim_start_matches(['\\', '/']);
+    if let Some(after_cwin) = strip_prefix_ignore_ascii_case(s, "C:\\Windows") {
+        let rest = after_cwin.trim_start_matches(['\\', '/']);
         if let Some(wr) = win_root {
             return resolve_ci_path(&wr, rest);
         }
@@ -2531,12 +2756,11 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
         let drive = s.as_bytes()[0].to_ascii_uppercase();
         let rest = s[2..].trim_start_matches(['\\', '/']);
         if drive == b'C' || drive == b'X' {
-            if rest.len() >= 7
-                && rest[..7].eq_ignore_ascii_case("Windows")
-                && (rest.len() == 7 || matches!(rest.as_bytes()[7], b'\\' | b'/'))
+            if let Some(after_win) = strip_prefix_ignore_ascii_case(rest, "Windows")
+                && (after_win.is_empty() || matches!(after_win.as_bytes()[0], b'\\' | b'/'))
                 && let Some(ref wr) = win_root
             {
-                let sub = rest[7..].trim_start_matches(['\\', '/']);
+                let sub = after_win.trim_start_matches(['\\', '/']);
                 return resolve_ci_path(wr, sub);
             }
             if let Some(wr_parent) = win_root.as_ref().and_then(|p| p.parent()) {
@@ -2593,9 +2817,8 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
 
     let (root_h, raw_name) = read_obj_attr_path(oa);
     if diag_net_on()
-        && raw_name.len() >= 8
-        && raw_name[..8].eq_ignore_ascii_case("\\device\\")
-        && !raw_name[8..].to_ascii_lowercase().starts_with("harddisk")
+        && let Some(dev_tail) = strip_prefix_ignore_ascii_case(&raw_name, "\\device\\")
+        && strip_prefix_ignore_ascii_case(dev_tail, "harddisk").is_none()
     {
         let _ = writeln!(std::io::stderr(), "[gbexec-dev] open('{raw_name}')");
     }
@@ -2764,10 +2987,16 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                         dir_cursor: 0,
                         dir_scanned: false,
                     });
-                    if is_msg_pipe {
+                    let client_ovl = (create_opts & 0x30) == 0;
+                    if is_msg_pipe || client_ovl {
                         with_nt(|st| {
-                            st.pipe_modes.insert(h, (0, 0));
-                            st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+                            if is_msg_pipe {
+                                st.pipe_modes.insert(h, (0, 0));
+                                st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+                            }
+                            if client_ovl {
+                                st.overlapped_files.insert(h);
+                            }
                         });
                     }
                     if !out_handle.is_null() {
@@ -2802,12 +3031,18 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                 dir_cursor: 0,
                 dir_scanned: false,
             });
-            if is_msg_pipe {
+            let client_ovl = (create_opts & 0x30) == 0;
+            if is_msg_pipe || client_ovl {
                 with_nt(|st| {
-                    // Windows NT opens client pipe handles in BYTE_STREAM read mode until
-                    // SetNamedPipeHandleState / NtSetInformationFile(FilePipeInformation).
-                    st.pipe_modes.insert(h, (0, 0));
-                    st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+                    if is_msg_pipe {
+                        // Windows NT opens client pipe handles in BYTE_STREAM read mode until
+                        // SetNamedPipeHandleState / NtSetInformationFile(FilePipeInformation).
+                        st.pipe_modes.insert(h, (0, 0));
+                        st.pipe_msg_rem.insert(h, Arc::new(Mutex::new(Vec::new())));
+                    }
+                    if client_ovl {
+                        st.overlapped_files.insert(h);
+                    }
                 });
             }
             if !out_handle.is_null() {
@@ -3221,8 +3456,8 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
                         GB_IRP_OP_READ,
                         file_id,
                         0,
-                        ptr::null(),
-                        0,
+                        buf_addr as *const u8,
+                        len,
                         buf_addr as *mut u8,
                         len,
                     );
@@ -3248,8 +3483,8 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             GB_IRP_OP_READ,
             file_id,
             0,
-            ptr::null(),
-            0,
+            buf as *const u8,
+            len,
             buf,
             len,
         );
@@ -3284,10 +3519,15 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     }
     let pipe_opt = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::NamedPipeServer {
-            listener, stream, ..
-        }) => Some((Arc::clone(listener), Arc::clone(stream))),
+            listener,
+            stream,
+            overlapped,
+            ..
+        }) => Some((Arc::clone(listener), Arc::clone(stream), *overlapped)),
         _ => None,
     });
+    let is_file_overlapped = with_nt(|st| st.overlapped_files.contains(&h));
+    let is_overlapped = pipe_opt.as_ref().is_some_and(|(_, _, ovl)| *ovl) || is_file_overlapped;
     let is_pipe = pipe_opt.is_some()
         || with_nt(|st| match st.handles.get(&h) {
             Some(NtObject::File { file, path, .. }) => {
@@ -3303,6 +3543,18 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             }
             _ => false,
         });
+    let use_async = iocp_opt.is_some() || (is_overlapped && is_pipe);
+    if use_async {
+        if ev_h != 0 {
+            reset_event(ev_h);
+        }
+        reset_file_object_event(h);
+    }
+    let caller_tid = if apc_routine != 0 {
+        unsafe { syscall(SYS_GETTID) as u32 }
+    } else {
+        0
+    };
     let eof_status = if is_pipe {
         STATUS_PIPE_BROKEN
     } else {
@@ -3313,10 +3565,10 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         let rem = st.pipe_msg_rem.get(&h).cloned();
         (rm, cm, rem)
     });
-    let dup_fd = if let Some((listener, stream_slot)) = pipe_opt {
+    let dup_fd = if let Some((listener, stream_slot, _)) = pipe_opt {
         let mut g = stream_slot.lock().unwrap();
         if g.is_none() {
-            let accept_res = if iocp_opt.is_some() {
+            let accept_res = if use_async {
                 listener.accept_nonblocking()
             } else {
                 listener.accept_blocking()
@@ -3324,20 +3576,26 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             if let Ok(accepted) = accept_res {
                 *g = Some(accepted);
             } else {
-                if let Some((iocp, key)) = iocp_opt {
+                if use_async {
                     drop(g);
-                    // Async accept + read on NamedPipeServer bound to IOCP via single epoll reactor
+                    // Async accept + read on NamedPipeServer via single epoll reactor
                     let listener_fd = unsafe { syscall(SYS_DUP, listener.as_raw_fd()) as i32 };
                     if listener_fd < 0 {
                         return STATUS_INVALID_HANDLE;
                     }
+                    let (iocp_q, key) = match iocp_opt {
+                        Some((q, k)) => (Some(q), k),
+                        None => (None, 0),
+                    };
                     write_iosb(iosb, STATUS_PENDING, 0);
                     IocpAsyncReactor::global().submit(PendingAsyncOp {
                         token: 0,
                         handle: h,
-                        iocp,
+                        iocp: iocp_q,
                         key,
                         apc_ctx,
+                        apc_routine,
+                        caller_tid,
                         ev_h,
                         iosb_addr: iosb as usize,
                         buf_addr: buf as usize,
@@ -3389,17 +3647,29 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         .as_ref()
         .is_some_and(|r| r.lock().is_ok_and(|v| !v.is_empty()));
 
-    // If bound to an IOCP and no data is immediately readable, perform true NT async I/O
-    // via our single epoll reactor (zero per-read OS threads, zero stale FD reuse).
-    if let Some((iocp, key)) = iocp_opt {
+    // If bound to an IOCP or opened overlapped on a pipe/socket and no data is immediately
+    // readable, perform true NT async I/O via our single epoll reactor (zero per-read OS threads).
+    if use_async {
         if !has_buffered_rem && !fd_has_input_now(dup_fd) {
+            let (iocp_q, key) = match iocp_opt {
+                Some((q, k)) => (Some(q), k),
+                None => (None, 0),
+            };
+            if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() && is_pipe {
+                eprintln!(
+                    "[gbexec-pipe] ASYNC READ PENDING pid={} h={h:#x} len={len} ev={ev_h:#x}",
+                    std::process::id()
+                );
+            }
             write_iosb(iosb, STATUS_PENDING, 0);
             IocpAsyncReactor::global().submit(PendingAsyncOp {
                 token: 0,
                 handle: h,
-                iocp,
+                iocp: iocp_q,
                 key,
                 apc_ctx,
+                apc_routine,
+                caller_tid,
                 ev_h,
                 iosb_addr: iosb as usize,
                 buf_addr: buf as usize,
@@ -3414,17 +3684,19 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             return STATUS_PENDING;
         }
         let (st_v, n) = if let Some(ref rem_slot) = seq_rem_slot {
-            let res = read_seqpacket_pipe(
-                dup_fd,
-                rem_slot,
-                pipe_read_mode,
-                false,
-                buf,
-                len,
-                eof_status,
-            );
+            let res =
+                read_seqpacket_pipe(dup_fd, rem_slot, pipe_read_mode, true, buf, len, eof_status);
             unsafe { syscall(SYS_CLOSE, dup_fd) };
-            res.unwrap_or((eof_status, 0))
+            let pair = res.unwrap_or((eof_status, 0));
+            if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                eprintln!(
+                    "[gbexec-pipe] READ(imm) pid={} h={h:#x} len={len} -> st={:#x} n={}",
+                    std::process::id(),
+                    pair.0 as u32,
+                    pair.1
+                );
+            }
+            pair
         } else {
             let mut f = unsafe { File::from_raw_fd(dup_fd) };
             let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
@@ -3448,11 +3720,26 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             }
         };
         write_iosb(iosb, st_v, n);
-        signal_nt_event_handle(ev_h);
-        // Windows NT contract: synchronous failure NEVER posts to IOCP; synchronous success
-        // (and STATUS_BUFFER_OVERFLOW warning) posts unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
-        if (st_v >= 0 || st_v == STATUS_BUFFER_OVERFLOW) && apc_ctx != 0 && (iocp_modes & 1) == 0 {
-            post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+        signal_file_object_event(h);
+        if st_v >= 0 || st_v == STATUS_BUFFER_OVERFLOW {
+            signal_nt_event_handle(ev_h);
+            // Windows NT contract: synchronous failure NEVER posts to IOCP; synchronous success
+            // (and STATUS_BUFFER_OVERFLOW warning) posts unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
+            if let Some((iocp, key)) = iocp_opt {
+                if apc_ctx != 0 && (iocp_modes & 1) == 0 {
+                    post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
+                }
+            } else if apc_routine != 0 && caller_tid != 0 {
+                queue_user_apc(
+                    caller_tid,
+                    UserApc {
+                        routine: apc_routine,
+                        arg1: apc_ctx,
+                        arg2: iosb as u64,
+                        arg3: 0,
+                    },
+                );
+            }
         }
         return st_v;
     }
@@ -3470,10 +3757,18 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             eof_status,
         );
         unsafe { syscall(SYS_CLOSE, dup_fd) };
-        match res {
+        let (st_v, n) = match res {
             Ok(pair) => pair,
             Err(_) => (0xC000_00D9u32 as i32, 0), // STATUS_PIPE_EMPTY
+        };
+        if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+            eprintln!(
+                "[gbexec-pipe] READ pid={} h={h:#x} len={len} -> st={:#x} n={n}",
+                std::process::id(),
+                st_v as u32
+            );
         }
+        (st_v, n)
     } else {
         let mut f = unsafe { File::from_raw_fd(dup_fd) };
         let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
@@ -3637,13 +3932,21 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
             }
             break r;
         };
-        if rc >= 0 {
+        let (st_v, n) = if rc >= 0 {
             (STATUS_SUCCESS, rc as usize)
         } else if matches!(last_errno(), 32 | 104) {
             (STATUS_PIPE_BROKEN, 0)
         } else {
             (STATUS_ACCESS_DENIED, 0)
+        };
+        if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+            eprintln!(
+                "[gbexec-pipe] WRITE pid={} h={h:#x} len={len} -> st={:#x} n={n}",
+                std::process::id(),
+                st_v as u32
+            );
         }
+        (st_v, n)
     } else {
         let res = if !byte_off_ptr.is_null() {
             let off = unsafe { *byte_off_ptr };
@@ -6354,6 +6657,33 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
     }
 }
 
+pub fn record_process_exit_code(pid: u32, code: u32) {
+    if pid == 0 {
+        return;
+    }
+    let path = format!("/dev/shm/gb_exit_{pid}");
+    let _ = std::fs::write(&path, code.to_le_bytes());
+}
+
+fn read_process_exit_code(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    let path = format!("/dev/shm/gb_exit_{pid}");
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() >= 4 {
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    } else {
+        None
+    }
+}
+
+fn clear_process_exit_code(pid: u32) {
+    if pid != 0 {
+        let _ = std::fs::remove_file(format!("/dev/shm/gb_exit_{pid}"));
+    }
+}
+
 fn nt_query_information_process(args: &[u64; 11]) -> i32 {
     let proc_h = args[0];
     ensure_remote_handle_imported(proc_h);
@@ -6400,7 +6730,9 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                 {
                     match c.try_wait() {
                         Ok(Some(es)) => {
-                            if let Some(code) = es.code() {
+                            if let Some(full_code) = read_process_exit_code(pid) {
+                                full_code
+                            } else if let Some(code) = es.code() {
                                 code as u32
                             } else {
                                 match es.signal() {
@@ -6413,10 +6745,10 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                         }
                         _ => 259u32, // STILL_ACTIVE
                     }
-                } else if Path::new(&format!("/proc/{pid}")).exists() {
+                } else if pid_is_alive_non_zombie(pid) {
                     259u32 // STILL_ACTIVE
                 } else {
-                    0u32
+                    read_process_exit_code(pid).unwrap_or(0)
                 };
                 let pp = std::fs::read_to_string(format!("/proc/{pid}/status"))
                     .ok()
@@ -7061,7 +7393,7 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
             {
                 matches!(c.try_wait(), Ok(Some(_)))
             } else {
-                !Path::new(&format!("/proc/{pid}")).exists()
+                !pid_is_alive_non_zombie(pid)
             };
             if done {
                 return STATUS_WAIT_0;
@@ -7150,6 +7482,14 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
         Some(NtObject::Thread { done, .. }) => {
             Some((3u8, None, None, None, Some(Arc::clone(done)), false, 0))
         }
+        Some(
+            NtObject::File { .. }
+            | NtObject::NamedPipeServer { .. }
+            | NtObject::DriverDevice { .. },
+        ) => st
+            .file_events
+            .get(&h)
+            .map(|ev| (0u8, Some(Arc::clone(ev)), None, None, None, true, 0)),
         _ => None,
     });
     let Some((kind, ev, mut_s, sem_s, thr_d, manual, shm_ptr)) = obj_kind else {
@@ -7364,7 +7704,21 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                     {
                         matches!(c.try_wait(), Ok(Some(_)))
                     } else {
-                        !Path::new(&format!("/proc/{pid}")).exists()
+                        !pid_is_alive_non_zombie(*pid)
+                    }
+                }
+                Some(
+                    NtObject::File { .. }
+                    | NtObject::NamedPipeServer { .. }
+                    | NtObject::DriverDevice { .. },
+                ) => {
+                    if let Some(ev) = st.file_events.get(&h) {
+                        if first_ev.is_none() {
+                            first_ev = Some(Arc::clone(ev));
+                        }
+                        ev.0.lock().is_ok_and(|g| *g)
+                    } else {
+                        true
                     }
                 }
                 _ => true,
@@ -8174,7 +8528,7 @@ pub fn poll_nt_handles_ready(handles: &[u64]) -> Option<usize> {
                 {
                     matches!(c.try_wait(), Ok(Some(_)))
                 } else {
-                    !Path::new(&format!("/proc/{pid}")).exists()
+                    !pid_is_alive_non_zombie(*pid)
                 }
             }
             _ => false,
@@ -8446,6 +8800,17 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         return STATUS_UNSUCCESSFUL;
     };
     let pid = child.id();
+    clear_process_exit_code(pid);
+    if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+        eprintln!(
+            "[gbexec-proc] parent={} spawned child={} exe='{}' cmd='{}' proc_flags=0x{:x}",
+            std::process::id(),
+            pid,
+            linux_exe.display(),
+            cmdline,
+            proc_flags
+        );
+    }
     let shared_child = Arc::new(Mutex::new(Some(child)));
     let proc_h = alloc_handle(NtObject::Process {
         child: Arc::clone(&shared_child),
@@ -8810,6 +9175,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_h = h };
                 }
                 return STATUS_SUCCESS;
+            }
+            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+                let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+                if let Ok(mut g) = set.lock()
+                    && g.len() < 32
+                    && g.insert(format!("{root_name}|{raw}"))
+                {
+                    eprintln!(
+                        "[gbexec-sec] pid={} NtOpenSection(root='{}', '{}') -> NOT_FOUND",
+                        std::process::id(),
+                        root_name,
+                        raw
+                    );
+                }
             }
             STATUS_OBJECT_NAME_NOT_FOUND
         }
@@ -9520,8 +9900,20 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             if let Some((listener, stream_slot, overlapped)) = pipe_opt {
                 if ioctl_code == 0x0011_0004 {
                     // FSCTL_PIPE_DISCONNECT (DisconnectNamedPipe)
+                    IocpAsyncReactor::global().cancel_handle(h, None, true);
                     if let Ok(mut g) = stream_slot.lock() {
                         *g = None;
+                    }
+                    if let Some(rem) = with_nt(|st| st.pipe_msg_rem.get(&h).cloned())
+                        && let Ok(mut v) = rem.lock()
+                    {
+                        v.clear();
+                    }
+                    if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                        eprintln!(
+                            "[gbexec-pipe] FSCTL_PIPE_DISCONNECT pid={} h={h:#x}",
+                            std::process::id()
+                        );
                     }
                     write_iosb(iosb, STATUS_SUCCESS, 0);
                     let ev_h = args[1];
@@ -9531,34 +9923,103 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     return STATUS_SUCCESS;
                 }
                 if ioctl_code == 0x0011_0008 {
-                    // FSCTL_PIPE_LISTEN (ConnectNamedPipe): check non-destructively with poll(0)
-                    // whether a client is already queued (so shared multi-instance listeners never
-                    // race on O_NONBLOCK).
-                    let already_ready = listener.has_pending_client();
+                    // FSCTL_PIPE_LISTEN (ConnectNamedPipe): true NT overlapped vs sync semantics.
+                    const STATUS_PENDING: i32 = 0x0000_0103;
+                    const STATUS_PIPE_CONNECTED: i32 = 0xC000_00B2u32 as i32;
+                    let ev_h = args[1];
+                    let apc_routine = args[2];
+                    let apc_ctx = args[3];
+                    let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
+                    let use_async = overlapped || iocp_opt.is_some();
+                    if ev_h != 0 {
+                        reset_event(ev_h);
+                    }
+                    if use_async {
+                        reset_file_object_event(h);
+                    }
+                    if stream_slot.lock().is_ok_and(|g| g.is_some()) {
+                        write_iosb(iosb, STATUS_PIPE_CONNECTED, 0);
+                        signal_file_object_event(h);
+                        if ev_h != 0 {
+                            signal_nt_event_handle(ev_h);
+                        }
+                        return STATUS_PIPE_CONNECTED;
+                    }
+                    if use_async {
+                        match listener.accept_nonblocking() {
+                            Ok(accepted) => {
+                                if let Ok(mut g) = stream_slot.lock() {
+                                    *g = Some(accepted);
+                                }
+                                if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                                    eprintln!(
+                                        "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}, ev={ev_h:#x}) ACCEPTED IMMEDIATELY"
+                                    );
+                                }
+                                write_iosb(iosb, STATUS_PIPE_CONNECTED, 0);
+                                signal_file_object_event(h);
+                                if ev_h != 0 {
+                                    signal_nt_event_handle(ev_h);
+                                }
+                                return STATUS_PIPE_CONNECTED;
+                            }
+                            Err(11) | Err(4) => {
+                                let listener_fd =
+                                    unsafe { syscall(SYS_DUP, listener.as_raw_fd()) as i32 };
+                                if listener_fd < 0 {
+                                    return STATUS_INVALID_HANDLE;
+                                }
+                                let (iocp_q, key) = match iocp_opt {
+                                    Some((q, k)) => (Some(q), k),
+                                    None => (None, 0),
+                                };
+                                let caller_tid = if apc_routine != 0 {
+                                    unsafe { syscall(SYS_GETTID) as u32 }
+                                } else {
+                                    0
+                                };
+                                if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+                                    eprintln!(
+                                        "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}, ev={ev_h:#x}) PENDING"
+                                    );
+                                }
+                                write_iosb(iosb, STATUS_PENDING, 0);
+                                IocpAsyncReactor::global().submit(PendingAsyncOp {
+                                    token: 0,
+                                    handle: h,
+                                    iocp: iocp_q,
+                                    key,
+                                    apc_ctx,
+                                    apc_routine,
+                                    caller_tid,
+                                    ev_h,
+                                    iosb_addr: iosb as usize,
+                                    buf_addr: 0,
+                                    len: 0,
+                                    kind: PendingAsyncKind::AcceptOnly {
+                                        listener,
+                                        stream_slot,
+                                        listener_fd,
+                                    },
+                                });
+                                return STATUS_PENDING;
+                            }
+                            Err(_) => {
+                                write_iosb(iosb, 0xC000_014Bu32 as i32, 0);
+                                return 0xC000_014Bu32 as i32;
+                            }
+                        }
+                    }
                     if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
-                        eprintln!(
-                            "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}, already_ready={already_ready}, ev={:#x})",
-                            args[1]
-                        );
+                        eprintln!("[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}, sync, ev={ev_h:#x})");
                     }
                     if let Ok(accepted) = listener.accept_blocking()
                         && let Ok(mut g) = stream_slot.lock()
                     {
                         *g = Some(accepted);
                     }
-                    let ev_h = args[1];
                     if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
-                        eprintln!(
-                            "[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}) ACCEPTED! already_ready={already_ready}"
-                        );
-                    }
-                    if already_ready || overlapped || args[1] != 0 || args[3] != 0 {
-                        const STATUS_PIPE_CONNECTED: i32 = 0xC000_00B2u32 as i32;
-                        write_iosb(iosb, STATUS_PIPE_CONNECTED, 0);
-                        if ev_h != 0 {
-                            signal_nt_event_handle(ev_h);
-                        }
-                        return STATUS_PIPE_CONNECTED;
+                        eprintln!("[gbexec-pipe] FSCTL_PIPE_LISTEN(h={h:#x}) ACCEPTED (sync)");
                     }
                     write_iosb(iosb, STATUS_SUCCESS, 0);
                     if ev_h != 0 {
@@ -10034,6 +10495,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtClose" => {
             let h = args[0];
+            // Authentic ObCloseHandle: a handle marked HANDLE_FLAG_PROTECT_FROM_CLOSE stays
+            // open and the call fails; otherwise its flag entry dies with the handle.
+            let protected = with_nt(|st| {
+                let key = norm_nt_handle(h);
+                let flags = st.handle_flags.get(&key).copied().unwrap_or(0);
+                if flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+                    true
+                } else {
+                    st.handle_flags.remove(&key);
+                    false
+                }
+            });
+            if protected {
+                return STATUS_HANDLE_NOT_CLOSABLE;
+            }
             ensure_remote_handle_imported(h);
             let pid = unsafe { getpid() as u32 };
             let _ = std::fs::remove_file(format!("/dev/shm/gb_htab_{pid}_{h:x}"));
@@ -10056,6 +10532,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 st.file_iocp_modes.remove(&h);
                 st.pipe_modes.remove(&h);
                 st.pipe_msg_rem.remove(&h);
+                st.overlapped_files.remove(&h);
+                if let Some(ev) = st.file_events.remove(&h)
+                    && let Ok(mut g) = ev.0.lock()
+                {
+                    *g = true;
+                    ev.1.notify_all();
+                }
                 if let Some(sp) = st.section_paths.remove(&h)
                     && sp.starts_with("/dev/shm/gb_ntsec_anon_")
                     && !st.section_paths.values().any(|other| other == &sp)
@@ -10084,6 +10567,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 st.named_sections.retain(|_, v| *v != h);
                 st.named_events.retain(|_, v| *v != h);
                 st.named_mutants.retain(|_, v| *v != h);
+                st.named_semaphores.retain(|_, v| *v != h);
                 if st.evpool_base != 0 && h >= NT_HANDLE_BASE {
                     let idx = ((h - NT_HANDLE_BASE) / 4) as usize;
                     if idx < EVPOOL_SLOTS {
@@ -10466,14 +10950,45 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtQueryObject" => {
+            let h = args[0];
+            let class = args[1] as u32;
             let out = args[2] as *mut u8;
-            let len = args[3] as usize;
+            let len = (args[3] as u32) as usize;
             let ret = args[4] as *mut u32;
+            let flags = with_nt(|st| {
+                st.handle_flags
+                    .get(&norm_nt_handle(h))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            if class == OBJECT_HANDLE_FLAG_INFORMATION_CLASS {
+                if !ret.is_null() {
+                    unsafe { *ret = OBJECT_HANDLE_FLAG_INFO_LEN as u32 };
+                }
+                if out.is_null() || len < OBJECT_HANDLE_FLAG_INFO_LEN {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                unsafe {
+                    *out = u8::from(flags & HANDLE_FLAG_INHERIT != 0);
+                    *out.add(1) = u8::from(flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0);
+                }
+                return STATUS_SUCCESS;
+            }
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len) };
             }
+            if class == OBJECT_BASIC_INFORMATION_CLASS && !out.is_null() && len >= 4 {
+                let mut attrs = 0u32;
+                if flags & HANDLE_FLAG_INHERIT != 0 {
+                    attrs |= OBJ_INHERIT_ATTR;
+                }
+                if flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+                    attrs |= OBJ_PROTECT_CLOSE_ATTR;
+                }
+                unsafe { (out as *mut u32).write_unaligned(attrs) };
+            }
             if !ret.is_null() {
-                unsafe { *ret = len.min(56) as u32 };
+                unsafe { *ret = len.min(OBJECT_BASIC_INFO_LEN) as u32 };
             }
             STATUS_SUCCESS
         }
@@ -10582,7 +11097,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtOpenEvent" => {
             let out_h = args[0] as *mut u64;
             let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || trace_errors_enabled() {
                 let _ = writeln!(std::io::stderr(), "[gbexec-nt] NtOpenEvent('{raw}')");
             }
             let lower = raw.to_ascii_lowercase();
@@ -10828,12 +11343,33 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtCreateSemaphore" => {
+            const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
             let out_h = args[0] as *mut u64;
+            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
             let init = args[3] as i32;
             let max = args[4] as i32;
+            if !raw.is_empty() {
+                let lower = raw.to_ascii_lowercase();
+                let existing = with_nt(|st| {
+                    let sh = st.named_semaphores.get(&lower).copied()?;
+                    st.handles.get(&sh).map(NtObject::clone_for_dup)
+                });
+                if let Some(cloned) = existing {
+                    let nh = alloc_handle(cloned);
+                    if !out_h.is_null() {
+                        unsafe { *out_h = nh };
+                    }
+                    return STATUS_OBJECT_NAME_EXISTS;
+                }
+            }
             let h = alloc_handle(NtObject::Semaphore {
                 state: Arc::new((Mutex::new((init, max.max(1))), Condvar::new())),
             });
+            if !raw.is_empty() {
+                with_nt(|st| {
+                    st.named_semaphores.insert(raw.to_ascii_lowercase(), h);
+                });
+            }
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -10842,15 +11378,24 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtReleaseSemaphore" => {
             let h = args[0];
             let cnt = args[1] as i32;
-            with_nt(|st| {
+            let prev_ptr = args[2] as *mut i32;
+            let prev_opt = with_nt(|st| {
                 if let Some(NtObject::Semaphore { state, .. }) = st.handles.get(&h) {
                     let (lock, cvar) = &**state;
                     if let Ok(mut g) = lock.lock() {
+                        let prev = g.0;
                         g.0 = (g.0 + cnt).min(g.1);
                         cvar.notify_all();
+                        return Some(prev);
                     }
                 }
+                None
             });
+            if let Some(prev) = prev_opt
+                && !prev_ptr.is_null()
+            {
+                unsafe { *prev_ptr = prev };
+            }
             STATUS_SUCCESS
         }
         "NtCreateKeyedEvent" => {
@@ -11359,9 +11904,36 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtSetInformationObject" | "NtYieldExecution" | "NtGetCurrentProcessorNumber" => {
+        "NtSetInformationObject" => {
+            let h = args[0];
+            let class = args[1] as u32;
+            let info = args[2] as *const u8;
+            let len = (args[3] as u32) as usize;
+            if class != OBJECT_HANDLE_FLAG_INFORMATION_CLASS {
+                return STATUS_SUCCESS;
+            }
+            if info.is_null() || len < OBJECT_HANDLE_FLAG_INFO_LEN {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let (inherit, protect) = unsafe { (*info != 0, *info.add(1) != 0) };
+            let mut flags = 0u8;
+            if inherit {
+                flags |= HANDLE_FLAG_INHERIT;
+            }
+            if protect {
+                flags |= HANDLE_FLAG_PROTECT_FROM_CLOSE;
+            }
+            with_nt(|st| {
+                let key = norm_nt_handle(h);
+                if flags == 0 {
+                    st.handle_flags.remove(&key);
+                } else {
+                    st.handle_flags.insert(key, flags);
+                }
+            });
             STATUS_SUCCESS
         }
+        "NtYieldExecution" | "NtGetCurrentProcessorNumber" => STATUS_SUCCESS,
         "NtQueryInformationThread" => {
             let h = args[0];
             let class = args[1] as u32;
@@ -11520,13 +12092,14 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtTerminateProcess" => {
             const SYS_KILL: i64 = 62;
+            let code = args[1] as u32;
             if args[0] == 0 || args[0] == u64::MAX {
-                let code = args[1] as u32;
+                let my_pid = unsafe { getpid() as u32 };
+                record_process_exit_code(my_pid, code);
                 if code != 0 && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                    let pid = unsafe { getpid() };
                     let _ = writeln!(
                         std::io::stderr(),
-                        "[gbexec-nt] NtTerminateProcess(pid={pid}, h={:#x}, code=0x{code:08x} ({code}))",
+                        "[gbexec-nt] NtTerminateProcess(pid={my_pid}, h={:#x}, code=0x{code:08x} ({code}))",
                         args[0]
                     );
                 }
@@ -11538,6 +12111,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 _ => None,
             });
             if let Some((ch, pid)) = proc_opt {
+                record_process_exit_code(pid, code);
                 let mut killed = false;
                 if let Ok(mut g) = ch.lock()
                     && let Some(c) = g.as_mut()
@@ -11626,7 +12200,27 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtOpenSemaphore" => STATUS_OBJECT_NAME_NOT_FOUND,
+        "NtOpenSemaphore" => {
+            let out_h = args[0] as *mut u64;
+            let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || trace_errors_enabled() {
+                let _ = writeln!(std::io::stderr(), "[gbexec-nt] NtOpenSemaphore('{raw}')");
+            }
+            let lower = raw.to_ascii_lowercase();
+            let existing = with_nt(|st| {
+                let sh = st.named_semaphores.get(&lower).copied()?;
+                st.handles.get(&sh).map(NtObject::clone_for_dup)
+            });
+            if let Some(cloned) = existing {
+                let nh = alloc_handle(cloned);
+                if !out_h.is_null() {
+                    unsafe { *out_h = nh };
+                }
+                STATUS_SUCCESS
+            } else {
+                STATUS_OBJECT_NAME_NOT_FOUND
+            }
+        }
         "NtQueryLicenseValue" | "NtQueryMultipleValueKey" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtQueryInstallUILanguage" => {
             let out = args[0] as *mut u16;
@@ -11956,12 +12550,24 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 unsafe { getpid() as u32 }
             };
             if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
+                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                    eprintln!(
+                        "[gbexec-proc] pid={} NtOpenProcess(target={pid}) -> INVALID_PARAMETER",
+                        std::process::id()
+                    );
+                }
                 return STATUS_INVALID_PARAMETER;
             }
             let h = alloc_handle(NtObject::Process {
                 child: Arc::new(Mutex::new(None)),
                 pid,
             });
+            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                eprintln!(
+                    "[gbexec-proc] pid={} NtOpenProcess(target={pid}) -> h={h:#x}",
+                    std::process::id()
+                );
+            }
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -13558,13 +14164,14 @@ fn extract_nt_device_leaf(raw_name: &str) -> Option<&str> {
         "\\DosDevices\\",
         "\\Global??\\",
     ] {
-        if s.len() > pfx.len() && s[..pfx.len()].eq_ignore_ascii_case(pfx) {
-            let rest = &s[pfx.len()..];
+        if let Some(rest) = strip_prefix_ignore_ascii_case(s, pfx)
+            && !rest.is_empty()
+        {
             // Skip drive letters (`C:\...`) and pipes (`PIPE\...`) and sub-paths with backslashes
             if (rest.len() >= 2 && rest.as_bytes()[1] == b':')
-                || rest.to_ascii_lowercase().starts_with("pipe")
-                || rest.to_ascii_lowercase().starts_with("namedpipe")
-                || rest.to_ascii_lowercase().starts_with("harddiskvolume")
+                || strip_prefix_ignore_ascii_case(rest, "pipe").is_some()
+                || strip_prefix_ignore_ascii_case(rest, "namedpipe").is_some()
+                || strip_prefix_ignore_ascii_case(rest, "harddiskvolume").is_some()
                 || rest.contains('\\')
             {
                 return None;
@@ -13741,9 +14348,114 @@ fn persist_scm_service_to_registry(entry: &ScmServiceEntry) {
     });
 }
 
+fn scm_service_state_path(svc_name: &str) -> PathBuf {
+    let clean: String = svc_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    PathBuf::from(format!("/tmp/gb_scm_svc_{clean}.state"))
+}
+
+fn write_scm_service_state(svc_name: &str, pid: u32, state: u32) {
+    let _ = std::fs::write(scm_service_state_path(svc_name), format!("{pid} {state}\n"));
+}
+
+fn clear_scm_service_state(svc_name: &str) {
+    let _ = std::fs::remove_file(scm_service_state_path(svc_name));
+}
+
+fn pid_is_alive_non_zombie(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    let state_ch = stat[rparen + 1..].trim_start().chars().next();
+    !matches!(state_ch, None | Some('Z' | 'X' | 'x'))
+}
+
+fn is_glassbone_driver_loaded(svc_name: &str) -> bool {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return false;
+    }
+    let empty_info = GbDriverInfo {
+        driver_id: 0,
+        image_size: 0,
+        image_base: 0,
+        entry_point: 0,
+        alloc_count: 0,
+        flags: 0,
+        name: [0u8; GLASSBONE_MAX_NAME],
+        device_name: [0u8; GLASSBONE_MAX_NAME],
+    };
+    let mut list = GbListDrivers {
+        count: glassbone_uapi::GLASSBONE_MAX_DRIVERS as u32,
+        reserved: 0,
+        drivers: [empty_info; glassbone_uapi::GLASSBONE_MAX_DRIVERS],
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, &mut list) };
+    if rc != 0 {
+        return false;
+    }
+    let n = (list.count as usize).min(glassbone_uapi::GLASSBONE_MAX_DRIVERS);
+    for drv in &list.drivers[..n] {
+        let name = fixed_bytes_to_str(&drv.name);
+        if name.eq_ignore_ascii_case(svc_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn refresh_live_scm_service_state(entry: &mut ScmServiceEntry) {
+    if (entry.service_type & 0x03) != 0 {
+        if is_glassbone_driver_loaded(&entry.name) {
+            entry.current_state = 4; // SERVICE_RUNNING
+        } else {
+            entry.current_state = 1; // SERVICE_STOPPED
+        }
+        return;
+    }
+    let path = scm_service_state_path(&entry.name);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut parts = text.split_whitespace();
+        if let (Some(pid_s), Some(st_s)) = (parts.next(), parts.next())
+            && let (Ok(pid), Ok(state)) = (pid_s.parse::<u32>(), st_s.parse::<u32>())
+        {
+            if pid_is_alive_non_zombie(pid) {
+                entry.pid = Some(pid);
+                entry.current_state = state;
+                return;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Some(pid) = entry.pid
+        && !pid_is_alive_non_zombie(pid)
+    {
+        entry.pid = None;
+        entry.current_state = 1;
+    }
+}
+
 fn lookup_or_load_scm_service(svc_name: &str) -> Option<ScmServiceEntry> {
     let lower = svc_name.to_ascii_lowercase();
-    if let Some(existing) = with_nt(|st| st.scm_services.get(&lower).cloned()) {
+    if let Some(mut existing) = with_nt(|st| st.scm_services.get(&lower).cloned()) {
+        refresh_live_scm_service_state(&mut existing);
+        with_nt(|st| {
+            st.scm_services.insert(lower, existing.clone());
+        });
         return Some(existing);
     }
     let key = format!("\\registry\\machine\\system\\currentcontrolset\\services\\{lower}");
@@ -13751,7 +14463,7 @@ fn lookup_or_load_scm_service(svc_name: &str) -> Option<ScmServiceEntry> {
     let display_name = read_reg_string(&key, "displayname").unwrap_or_else(|| svc_name.to_string());
     let service_type = read_reg_dword(&key, "type").unwrap_or(0x10);
     let start_type = read_reg_dword(&key, "start").unwrap_or(3);
-    let entry = ScmServiceEntry {
+    let mut entry = ScmServiceEntry {
         name: svc_name.to_string(),
         display_name,
         image_path,
@@ -13760,6 +14472,7 @@ fn lookup_or_load_scm_service(svc_name: &str) -> Option<ScmServiceEntry> {
         current_state: 1, // SERVICE_STOPPED
         pid: None,
     };
+    refresh_live_scm_service_state(&mut entry);
     with_nt(|st| {
         st.scm_services.insert(lower, entry.clone());
     });
@@ -14004,6 +14717,7 @@ fn spawn_scm_user_service(entry: &ScmServiceEntry, extra_args: &[String]) -> Res
     match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
+            clear_process_exit_code(pid);
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -14060,13 +14774,23 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
             let _svc_type = ndr_read_u32(stub, &mut off).unwrap_or(0);
             let new_state = ndr_read_u32(stub, &mut off).unwrap_or(4);
             if let Some(id) = parse_scm_ctx_handle(stub) {
-                with_nt(|st| {
-                    if let Some(ScmHandleKind::Service(name)) = st.scm_handles.get(&id).cloned()
-                        && let Some(e) = st.scm_services.get_mut(&name)
-                    {
-                        e.current_state = new_state;
+                let svc_name_opt = with_nt(|st| {
+                    if let Some(ScmHandleKind::Service(name)) = st.scm_handles.get(&id).cloned() {
+                        if let Some(e) = st.scm_services.get_mut(&name) {
+                            e.current_state = new_state;
+                        }
+                        Some(name)
+                    } else {
+                        None
                     }
                 });
+                if let Some(name) = svc_name_opt {
+                    if new_state == 1 {
+                        clear_scm_service_state(&name);
+                    } else {
+                        write_scm_service_state(&name, unsafe { getpid() as u32 }, new_state);
+                    }
+                }
             }
             reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
         }
@@ -14309,7 +15033,8 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                     _ => None,
                 })
             });
-            let win_err = if let Some(entry) = svc_opt {
+            let win_err = if let Some(mut entry) = svc_opt {
+                refresh_live_scm_service_state(&mut entry);
                 if (entry.service_type & 0x03) != 0 {
                     // SERVICE_KERNEL_DRIVER (1) or SERVICE_FILE_SYSTEM_DRIVER (2) -> real NtLoadDriver!
                     let nt_st = load_driver_by_service_path(&entry.name);
@@ -14324,10 +15049,14 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                         });
                     }
                     err
+                } else if entry.current_state == 4 && entry.pid.is_some_and(pid_is_alive_non_zombie)
+                {
+                    1056 // ERROR_SERVICE_ALREADY_RUNNING
                 } else if !entry.image_path.is_empty() {
                     // SERVICE_WIN32_OWN_PROCESS (0x10) / SHARE_PROCESS (0x20): spawn via /proc/self/exe
                     match spawn_scm_user_service(&entry, &extra_args) {
                         Ok(pid) => {
+                            write_scm_service_state(&entry.name, pid, 4);
                             with_nt(|st| {
                                 if let Some(e) =
                                     st.scm_services.get_mut(&entry.name.to_ascii_lowercase())
@@ -14368,6 +15097,8 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                     // SERVICE_CONTROL_STOP
                     if (entry.service_type & 0x03) != 0 {
                         let _ = unload_driver_by_service_path(&entry.name);
+                    } else {
+                        clear_scm_service_state(&entry.name);
                     }
                     entry.current_state = 1; // SERVICE_STOPPED
                     with_nt(|st| {
@@ -14408,7 +15139,17 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                     _ => None,
                 })
             });
-            if let Some(entry) = svc_opt {
+            if let Some(mut entry) = svc_opt {
+                refresh_live_scm_service_state(&mut entry);
+                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                    eprintln!(
+                        "[gbexec-scm] QueryServiceStatus('{}', pid={}) -> state={} svc_pid={:?}",
+                        entry.name,
+                        std::process::id(),
+                        entry.current_state,
+                        entry.pid
+                    );
+                }
                 reply.extend_from_slice(&build_service_status_bytes(
                     entry.service_type,
                     entry.current_state,
@@ -14427,13 +15168,23 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                     _ => None,
                 })
             });
-            if let Some(entry) = svc_opt {
+            if let Some(mut entry) = svc_opt {
+                refresh_live_scm_service_state(&mut entry);
+                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
+                    eprintln!(
+                        "[gbexec-scm] QueryServiceStatusEx('{}', pid={}) -> state={} svc_pid={:?}",
+                        entry.name,
+                        std::process::id(),
+                        entry.current_state,
+                        entry.pid
+                    );
+                }
                 let mut ssp = [0u8; 36];
                 ssp[..28].copy_from_slice(&build_service_status_bytes(
                     entry.service_type,
                     entry.current_state,
                 ));
-                let pid = entry.pid.unwrap_or_else(|| unsafe { getpid() as u32 });
+                let pid = entry.pid.unwrap_or(0);
                 ssp[28..32].copy_from_slice(&pid.to_le_bytes());
                 reply.extend_from_slice(&36u32.to_le_bytes()); // conformant array size
                 reply.extend_from_slice(&ssp);
@@ -15082,6 +15833,58 @@ mod nt_core_tests {
     }
 
     #[test]
+    fn handle_flag_protect_from_close_roundtrip() {
+        let mut h = 0u64;
+        let mut args = [0u64; 11];
+        args[0] = (&mut h as *mut u64) as u64;
+        args[1] = 0x1F_000F;
+        assert_eq!(
+            dispatch_nt_syscall("NtCreateDebugObject", 0, &args),
+            STATUS_SUCCESS
+        );
+
+        let query = |h: u64| -> (i32, [u8; 2], u32) {
+            let mut info = [0xAAu8; 2];
+            let mut ret_len = 0u32;
+            let mut q = [0u64; 11];
+            q[0] = h;
+            q[1] = OBJECT_HANDLE_FLAG_INFORMATION_CLASS as u64;
+            q[2] = info.as_mut_ptr() as u64;
+            q[3] = info.len() as u64;
+            q[4] = (&mut ret_len as *mut u32) as u64;
+            (dispatch_nt_syscall("NtQueryObject", 0, &q), info, ret_len)
+        };
+        let set = |h: u64, info: [u8; 2]| -> i32 {
+            let mut s = [0u64; 11];
+            s[0] = h;
+            s[1] = OBJECT_HANDLE_FLAG_INFORMATION_CLASS as u64;
+            s[2] = info.as_ptr() as u64;
+            s[3] = info.len() as u64;
+            dispatch_nt_syscall("NtSetInformationObject", 0, &s)
+        };
+
+        assert_eq!(query(h), (STATUS_SUCCESS, [0, 0], 2));
+        assert_eq!(set(h, [0, 1]), STATUS_SUCCESS);
+        assert_eq!(query(h), (STATUS_SUCCESS, [0, 1], 2));
+
+        let mut close_args = [0u64; 11];
+        close_args[0] = h;
+        assert_eq!(
+            dispatch_nt_syscall("NtClose", 0, &close_args),
+            STATUS_HANDLE_NOT_CLOSABLE
+        );
+        // Still open: flags are intact; clearing protection lets the close succeed.
+        assert_eq!(query(h), (STATUS_SUCCESS, [0, 1], 2));
+        assert_eq!(set(h, [1, 0]), STATUS_SUCCESS);
+        assert_eq!(query(h), (STATUS_SUCCESS, [1, 0], 2));
+        assert_eq!(
+            dispatch_nt_syscall("NtClose", 0, &close_args),
+            STATUS_SUCCESS
+        );
+        assert_eq!(query(h), (STATUS_SUCCESS, [0, 0], 2));
+    }
+
+    #[test]
     fn scmd_rpc_delegates_load_ioctl_and_unload() {
         let sock_path = std::env::temp_dir().join(format!(
             "gbexec_scmd_client_test_{}.sock",
@@ -15287,5 +16090,136 @@ mod nt_core_tests {
             parse_ksec_cng_func_name(&sha_req).as_deref(),
             Some("SHA256")
         );
+    }
+
+    #[test]
+    fn nt_device_leaf_and_path_translation_handle_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 where ASCII prefix lengths (4, 8, 10, 11, 12, 22) land mid-character.
+        assert_eq!(extract_nt_device_leaf("abcdef蝮xyz"), None);
+        assert_eq!(extract_nt_device_leaf("\\??\\蝮"), Some("蝮"));
+        assert_eq!(
+            extract_nt_device_leaf("\\Device\\BattlEye"),
+            Some("BattlEye")
+        );
+        assert_eq!(extract_nt_device_leaf("\\Device\\PIPE\\foo"), None);
+        assert_eq!(extract_nt_device_leaf("蝮蝮蝮蝮蝮蝮蝮蝮"), None);
+        let _ = nt_path_to_linux(0, "abcdef蝮xyz");
+        let _ = nt_path_to_linux(0, "蝮蝮蝮蝮蝮蝮蝮蝮");
+        let _ = nt_path_to_linux(0, "\\Device\\HarddiskVolume1\\蝮test");
+    }
+
+    #[test]
+    fn overlapped_named_pipe_read_without_iocp_pends_and_signals_event() {
+        let sock_path =
+            std::env::temp_dir().join(format!("gb_ntpipe_ovl_ev_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = Arc::new(UnixPipeListener::bind(&sock_path, true).expect("bind seqpacket"));
+        let (mut client, is_msg) = connect_unix_pipe(&sock_path).expect("connect seqpacket");
+        assert!(is_msg);
+        let server_stream = listener.accept_nonblocking().expect("accept");
+
+        let pipe_h = alloc_handle(NtObject::NamedPipeServer {
+            listener,
+            stream: Arc::new(Mutex::new(Some(server_stream))),
+            path: sock_path.clone(),
+            overlapped: true,
+        });
+        with_nt(|st| {
+            st.pipe_modes.insert(pipe_h, (1, 0));
+            st.pipe_msg_rem
+                .insert(pipe_h, Arc::new(Mutex::new(Vec::new())));
+        });
+        let ev_state = Arc::new((Mutex::new(true), Condvar::new()));
+        let ev_h = alloc_handle(NtObject::Event {
+            state: Arc::clone(&ev_state),
+            manual_reset: true,
+            shm_ptr: 0,
+        });
+
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut buf = [0u8; 64];
+        let mut args = [0u64; 11];
+        args[0] = pipe_h;
+        args[1] = ev_h;
+        args[4] = &mut iosb as *mut IoStatusBlock as u64;
+        args[5] = buf.as_mut_ptr() as u64;
+        args[6] = buf.len() as u64;
+
+        // With no client data yet, overlapped NtReadFile must return STATUS_PENDING
+        // and reset the manual-reset event rather than blocking the calling thread.
+        let st = nt_read_file(&args);
+        assert_eq!(st, 0x0000_0103); // STATUS_PENDING
+        assert!(!*ev_state.0.lock().unwrap());
+
+        // Client writes a message; epoll reactor must complete IOSB and signal ev_h.
+        client.write_all(b"ASYNC_OK").unwrap();
+        let mut g = ev_state.0.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !*g {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for overlapped pipe event"
+            );
+            let (ng, _) = ev_state.1.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+        drop(g);
+        assert_eq!(iosb.status, STATUS_SUCCESS as usize);
+        assert_eq!(iosb.information, 8);
+        assert_eq!(&buf[..8], b"ASYNC_OK");
+
+        IocpAsyncReactor::global().cancel_handle(pipe_h, None, false);
+        with_nt(|st| {
+            st.handles.remove(&pipe_h);
+            st.handles.remove(&ev_h);
+            st.pipe_modes.remove(&pipe_h);
+            st.pipe_msg_rem.remove(&pipe_h);
+        });
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn scm_live_service_state_syncs_across_processes() {
+        let svc = format!("gb_test_svc_{}", std::process::id());
+        let my_pid = std::process::id();
+        write_scm_service_state(&svc, my_pid, 4);
+        let mut entry = ScmServiceEntry {
+            name: svc.clone(),
+            display_name: svc.clone(),
+            image_path: "C:\\Windows\\System32\\svchost.exe".into(),
+            service_type: 0x10,
+            start_type: 3,
+            current_state: 1,
+            pid: None,
+        };
+        refresh_live_scm_service_state(&mut entry);
+        assert_eq!(entry.current_state, 4);
+        assert_eq!(entry.pid, Some(my_pid));
+
+        clear_scm_service_state(&svc);
+        entry.pid = Some(999_999_999);
+        refresh_live_scm_service_state(&mut entry);
+        assert_eq!(entry.current_state, 1);
+        assert_eq!(entry.pid, None);
+    }
+
+    #[test]
+    fn process_exit_code_preserves_full_32bit_dword() {
+        let fake_pid = 0x7FFF_0000u32 | (std::process::id() & 0xFFFF);
+        clear_process_exit_code(fake_pid);
+        assert_eq!(read_process_exit_code(fake_pid), None);
+
+        // Full 32-bit Windows exit codes (e.g. child PID 5700 = 0x1644, which Linux _exit truncates to 68).
+        record_process_exit_code(fake_pid, 5700);
+        assert_eq!(read_process_exit_code(fake_pid), Some(5700));
+
+        record_process_exit_code(fake_pid, 0xC000_0005);
+        assert_eq!(read_process_exit_code(fake_pid), Some(0xC000_0005));
+
+        clear_process_exit_code(fake_pid);
     }
 }
