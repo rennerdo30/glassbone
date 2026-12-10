@@ -2047,7 +2047,7 @@ struct NtState {
     hive_system: Option<crate::regf::RegfHive>,
     hive_default: Option<crate::regf::RegfHive>,
     reg_values: HashMap<(String, String), (u32, Vec<u8>)>,
-    persisted_reg: HashMap<(String, String), (u32, Vec<u8>)>,
+    persisted_reg: RegOverlay,
     /// Registry journal read position: (inode, bytes consumed, records consumed).
     persisted_reg_pos: Option<(u64, u64, usize)>,
     reg_subkeys: HashMap<String, Vec<String>>,
@@ -2235,7 +2235,7 @@ impl NtState {
             hive_system: None,
             hive_default: None,
             reg_values,
-            persisted_reg: HashMap::new(),
+            persisted_reg: RegOverlay::default(),
             persisted_reg_pos: None,
             reg_subkeys: HashMap::new(),
             wnf_states: HashMap::new(),
@@ -5901,10 +5901,13 @@ fn nt_open_or_create_key(args: &[u64; 11], is_create: bool) -> i32 {
                 return true;
             }
             sync_persisted_user_reg(st);
+            if st.persisted_reg.key_exists(p) {
+                return true;
+            }
+            let prefix = format!("{p}\\");
             st.reg_values
                 .keys()
-                .chain(st.persisted_reg.keys())
-                .any(|(k, _)| k == p || k.starts_with(&format!("{p}\\")))
+                .any(|(k, _)| k == p || k.starts_with(&prefix))
         });
         if !ok {
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -5936,7 +5939,7 @@ fn nt_query_value_key(args: &[u64; 11]) -> i32 {
         };
         let p = path.trim_end_matches('\\').to_string();
         sync_persisted_user_reg(st);
-        if let Some(v) = st.persisted_reg.get(&(p.clone(), val_name.clone())) {
+        if let Some(v) = st.persisted_reg.get(&p, &val_name) {
             return Some(v.clone());
         }
         if let Some(v) = st.reg_values.get(&(p.clone(), val_name.clone())) {
@@ -6037,8 +6040,13 @@ fn collect_reg_subkeys(st: &mut NtState, p: &str) -> Vec<String> {
             }
         }
     }
+    for child in st.persisted_reg.subkeys(p) {
+        if seen.insert(child.to_ascii_lowercase()) {
+            out.push(child.clone());
+        }
+    }
     let prefix = format!("{p}\\");
-    for (k, _) in st.persisted_reg.keys().chain(st.reg_values.keys()) {
+    for (k, _) in st.reg_values.keys() {
         if let Some(rest) = k.strip_prefix(&prefix)
             && let Some(child) = rest.split('\\').next()
             && !child.is_empty()
@@ -6064,10 +6072,12 @@ fn collect_reg_values(st: &mut NtState, p: &str) -> Vec<(String, u32, Vec<u8>)> 
             }
         }
     }
-    for ((k, vn), (ty, d)) in st.persisted_reg.iter().chain(st.reg_values.iter()) {
-        if k != p {
-            continue;
-        }
+    let local = st
+        .reg_values
+        .iter()
+        .filter(|((k, _), _)| k == p)
+        .map(|((_, vn), d)| (vn, d));
+    for (vn, (ty, d)) in st.persisted_reg.values_of(p).chain(local) {
         let lo = vn.to_ascii_lowercase();
         if let Some(&pos) = idx_by_name.get(&lo) {
             out[pos] = (vn.clone(), *ty, d.clone());
@@ -6272,6 +6282,99 @@ const SYS_FLOCK: i64 = 73;
 const LOCK_SH: i64 = 1;
 const LOCK_EX: i64 = 2;
 
+/// Persisted registry values with indexes for key existence, per-key values and subkeys,
+/// so lookups stay O(1) when the overlay holds hundreds of thousands of values.
+/// Key paths are the lower-case NT paths used as handle names.
+#[derive(Default)]
+struct RegOverlay {
+    values: HashMap<(String, String), (u32, Vec<u8>)>,
+    /// key path -> value names stored under it
+    by_key: HashMap<String, HashSet<String>>,
+    /// key path -> direct child key names (every ancestor of a stored key is indexed)
+    children: HashMap<String, HashSet<String>>,
+}
+
+impl RegOverlay {
+    fn get(&self, key: &str, val: &str) -> Option<&(u32, Vec<u8>)> {
+        self.values.get(&(key.to_string(), val.to_string()))
+    }
+
+    fn contains(&self, key: &str, val: &str) -> bool {
+        self.get(key, val).is_some()
+    }
+
+    fn insert(&mut self, key: String, val: String, ty: u32, data: Vec<u8>) {
+        if !self.by_key.contains_key(&key) {
+            let mut path = key.as_str();
+            while let Some(i) = path.rfind('\\') {
+                let (parent, child) = (&path[..i], &path[i + 1..]);
+                if parent.is_empty() {
+                    break;
+                }
+                let set = self.children.entry(parent.to_string()).or_default();
+                if !set.insert(child.to_string()) {
+                    break; // ancestors above are already indexed
+                }
+                path = parent;
+            }
+        }
+        self.by_key
+            .entry(key.clone())
+            .or_default()
+            .insert(val.clone());
+        self.values.insert((key, val), (ty, data));
+    }
+
+    fn remove(&mut self, key: &str, val: &str) {
+        if self
+            .values
+            .remove(&(key.to_string(), val.to_string()))
+            .is_some()
+            && let Some(set) = self.by_key.get_mut(key)
+        {
+            set.remove(val);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.by_key.clear();
+        self.children.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// The key holds values or has stored descendants.
+    fn key_exists(&self, key: &str) -> bool {
+        self.by_key.contains_key(key) || self.children.contains_key(key)
+    }
+
+    fn subkeys<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a String> + 'a {
+        self.children.get(key).into_iter().flatten()
+    }
+
+    fn values_of<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a (u32, Vec<u8>))> + 'a {
+        self.by_key
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(move |v| {
+                self.values
+                    .get_key_value(&(key.to_string(), v.clone()))
+                    .map(|((_, name), d)| (name, d))
+            })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&(String, String), &(u32, Vec<u8>))> {
+        self.values.iter()
+    }
+}
+
 fn reg_record(key: &str, val: &str, ty: u32, data: &[u8]) -> Vec<u8> {
     let (kb, vb) = (key.as_bytes(), val.as_bytes());
     let mut out = Vec::with_capacity(REG_RECORD_HEADER_LEN + kb.len() + vb.len() + data.len());
@@ -6286,10 +6389,7 @@ fn reg_record(key: &str, val: &str, ty: u32, data: &[u8]) -> Vec<u8> {
 }
 
 /// Apply complete records from `buf` to `map`; returns (bytes consumed, records applied).
-fn apply_reg_records(
-    buf: &[u8],
-    map: &mut HashMap<(String, String), (u32, Vec<u8>)>,
-) -> (usize, usize) {
+fn apply_reg_records(buf: &[u8], map: &mut RegOverlay) -> (usize, usize) {
     let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().expect("4 bytes")) as usize;
     let (mut off, mut n) = (0usize, 0usize);
     while off + REG_RECORD_HEADER_LEN <= buf.len() {
@@ -6311,9 +6411,9 @@ fn apply_reg_records(
         let k = String::from_utf8_lossy(&buf[body..body + klen]).into_owned();
         let v = String::from_utf8_lossy(&buf[body + klen..body + klen + vlen]).into_owned();
         if ty == REG_TOMBSTONE_TYPE {
-            map.remove(&(k, v));
+            map.remove(&k, &v);
         } else {
-            map.insert((k, v), (ty, buf[body + klen + vlen..end].to_vec()));
+            map.insert(k, v, ty, buf[body + klen + vlen..end].to_vec());
         }
         off = end;
         n += 1;
@@ -6375,7 +6475,7 @@ fn compact_persisted_user_reg(st: &mut NtState) {
     st.persisted_reg_pos = None;
     sync_persisted_user_reg(st);
     let mut out = REG_JOURNAL_MAGIC.to_vec();
-    for ((k, v), (ty, d)) in &st.persisted_reg {
+    for ((k, v), (ty, d)) in st.persisted_reg.iter() {
         out.extend_from_slice(&reg_record(k, v, *ty, d));
     }
     let pid = unsafe { getpid() as u32 };
@@ -6463,10 +6563,7 @@ fn nt_delete_value_key(args: &[u64; 11]) -> i32 {
             let p = path.trim_end_matches('\\').to_string();
             sync_persisted_user_reg(st);
             st.reg_values.remove(&(p.clone(), val_name.clone()));
-            if st
-                .persisted_reg
-                .contains_key(&(p.clone(), val_name.clone()))
-            {
+            if st.persisted_reg.contains(&p, &val_name) {
                 persist_reg_delete(st, &p, &val_name);
             }
             STATUS_SUCCESS
@@ -14027,7 +14124,7 @@ fn read_reg_value_raw(key_lower: &str, val_lower: &str) -> Option<(u32, Vec<u8>)
         sync_persisted_user_reg(st);
         let p = key_lower.trim_end_matches('\\').to_string();
         let v = val_lower.to_string();
-        if let Some(found) = st.persisted_reg.get(&(p.clone(), v.clone())) {
+        if let Some(found) = st.persisted_reg.get(&p, &v) {
             return Some(found.clone());
         }
         if let Some(found) = st.reg_values.get(&(p.clone(), v.clone())) {
@@ -15996,12 +16093,44 @@ mod nt_core_tests {
         let mut buf = reg_record("k", "v", 1, b"data");
         let whole = buf.len();
         buf.extend_from_slice(&reg_record("k", "w", 1, b"more")[..10]);
-        let mut map = HashMap::new();
+        let mut map = RegOverlay::default();
         assert_eq!(apply_reg_records(&buf, &mut map), (whole, 1));
-        assert_eq!(
-            map.get(&("k".into(), "v".into())),
-            Some(&(1, b"data".to_vec()))
+        assert_eq!(map.get("k", "v"), Some(&(1, b"data".to_vec())));
+    }
+
+    #[test]
+    fn registry_overlay_indexes_keys_subkeys_and_values() {
+        let mut o = RegOverlay::default();
+        o.insert(
+            "\\registry\\machine\\software\\vendor\\app".into(),
+            "path".into(),
+            1,
+            b"x".to_vec(),
         );
+        o.insert(
+            "\\registry\\machine\\software\\vendor\\tool".into(),
+            "".into(),
+            4,
+            vec![1, 0, 0, 0],
+        );
+        assert!(o.key_exists("\\registry\\machine\\software\\vendor"));
+        assert!(o.key_exists("\\registry\\machine\\software\\vendor\\app"));
+        assert!(!o.key_exists("\\registry\\machine\\software\\other"));
+        let mut subs: Vec<&String> = o.subkeys("\\registry\\machine\\software\\vendor").collect();
+        subs.sort();
+        assert_eq!(subs, ["app", "tool"]);
+        let vals: Vec<&String> = o
+            .values_of("\\registry\\machine\\software\\vendor\\app")
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(vals, ["path"]);
+        o.remove("\\registry\\machine\\software\\vendor\\app", "path");
+        assert_eq!(
+            o.values_of("\\registry\\machine\\software\\vendor\\app")
+                .count(),
+            0
+        );
+        assert_eq!(o.len(), 1);
     }
 
     #[test]
@@ -16029,8 +16158,8 @@ mod nt_core_tests {
             .unwrap();
         with_nt(|st| {
             sync_persisted_user_reg(st);
-            let a = st.persisted_reg.get(&(key.clone(), "a".into())).cloned();
-            let b = st.persisted_reg.get(&(key.clone(), "b".into())).cloned();
+            let a = st.persisted_reg.get(&key, "a").cloned();
+            let b = st.persisted_reg.get(&key, "b").cloned();
             assert_eq!(a, Some((1, b"two".to_vec())));
             assert_eq!(b, Some((4, 7u32.to_le_bytes().to_vec())));
         });
@@ -16038,10 +16167,10 @@ mod nt_core_tests {
         // Deletion is a tombstone that a fresh reader honours.
         with_nt(|st| persist_reg_delete(st, &key, "a"));
         let raw = std::fs::read(&path).unwrap();
-        let mut fresh = HashMap::new();
+        let mut fresh = RegOverlay::default();
         apply_reg_records(&raw[REG_JOURNAL_MAGIC.len()..], &mut fresh);
-        assert!(!fresh.contains_key(&(key.clone(), "a".into())));
-        assert!(fresh.contains_key(&(key.clone(), "b".into())));
+        assert!(!fresh.contains(&key, "a"));
+        assert!(fresh.contains(&key, "b"));
     }
 
     #[test]
