@@ -9,6 +9,7 @@
 //!   - Supports `--sysroot <Windows/System32>` (and `GLASSBONE_SYSROOT`) + clean-room
 //!     `extern "win64"` Win32, `msvcrt`, and Winsock shims
 
+mod actctx;
 mod advapi32;
 mod bridge_pe;
 mod d3d9_shader;
@@ -1663,6 +1664,75 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
 
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
     sud_set(SUD_BLOCK);
+}
+
+/// Build `PEB->ActivationContextData` from the image manifest, as Windows process creation
+/// does, so ntdll resolves the application's private-assembly DLLs.
+fn install_process_activation_context(peb: *mut u8, base: *mut u8, meta: &PeMeta) {
+    const PEB_ACTIVATION_CONTEXT_DATA: usize = 0x2F8;
+    let trace = TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        || std::env::var_os("GLASSBONE_TRACE_ACTCTX").is_some();
+    let Some(exe) = MAIN_EXE_PATH.lock().ok().map(|s| s.clone()) else {
+        return;
+    };
+    let image = unsafe { core::slice::from_raw_parts(base, meta.size_of_image as usize) };
+    let Some(raw) = actctx::process_manifest(
+        image,
+        meta.opt_offset + meta.data_dir_offset,
+        std::path::Path::new(&exe),
+    ) else {
+        if trace {
+            eprintln!("[gbexec-actctx] '{exe}': no process manifest");
+        }
+        return;
+    };
+    let Some(manifest) = actctx::parse_manifest(&raw) else {
+        if trace {
+            eprintln!(
+                "[gbexec-actctx] '{exe}': manifest ({} bytes) has no <assembly>",
+                raw.len()
+            );
+        }
+        return;
+    };
+    let win_exe = format!("Z:{}", exe.replace('/', "\\"));
+    let Some(sep) = win_exe.rfind('\\') else {
+        return;
+    };
+    let blob = actctx::build(&manifest, &win_exe[..=sep], &win_exe);
+    let mem = unsafe {
+        mmap(
+            ptr::null_mut(),
+            blob.len(),
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mem == MAP_FAILED {
+        return;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(blob.as_ptr(), mem as *mut u8, blob.len());
+        mprotect(mem, blob.len(), PROT_READ);
+        ptr::copy_nonoverlapping(
+            (mem as u64).to_le_bytes().as_ptr(),
+            peb.add(PEB_ACTIVATION_CONTEXT_DATA),
+            8,
+        );
+    }
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        || std::env::var_os("GLASSBONE_TRACE_ACTCTX").is_some()
+    {
+        eprintln!(
+            "[gbexec-actctx] process default context: {} bytes, {} private files, {} dependent assemblies not resolved ({:?})",
+            blob.len(),
+            manifest.files.len(),
+            manifest.dependencies.len(),
+            manifest.dependencies
+        );
+    }
 }
 
 fn find_in_dir_ci(dir: &std::path::Path, dll_name: &str) -> Option<PathBuf> {
@@ -3809,6 +3879,7 @@ fn main() -> ExitCode {
             // Leave PEB->Ldr NULL so real ntdll!LdrpInitializeProcess builds its own authentic Ldr!
             ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), peb.add(0x18), 8);
         }
+        install_process_activation_context(peb, exe_base, &exe_meta);
 
         if let Some(ldr_init) =
             find_export_in_loaded("ntdll.dll", ImportSymbol::Name("LdrInitializeThunk"), 0)
