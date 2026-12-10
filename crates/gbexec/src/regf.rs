@@ -288,6 +288,35 @@ impl RegfHive {
         self.read_vk(vk_off)
     }
 
+    /// The key's class name (UTF-16 code units). LSA derives its boot key from the class
+    /// names of `Control\Lsa\{JD,Skew1,GBG,Data}`.
+    pub fn class_name(&self, nk_cell: u32) -> Vec<u16> {
+        const NK_CLASS_OFFSET: usize = 0x30;
+        const NK_CLASS_LENGTH: usize = 0x4A;
+        const NO_CELL: u32 = u32::MAX;
+        let Some(c) = self.cell(nk_cell) else {
+            return Vec::new();
+        };
+        if c.get(0..2) != Some(b"nk") {
+            return Vec::new();
+        }
+        let off = Self::read_u32(c, NK_CLASS_OFFSET).unwrap_or(NO_CELL);
+        let len = usize::from(Self::read_u16(c, NK_CLASS_LENGTH).unwrap_or(0));
+        if off == NO_CELL || len == 0 {
+            return Vec::new();
+        }
+        self.cell(off)
+            .and_then(|cls| cls.get(..len))
+            .map(|raw| {
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|ch| u16::from_le_bytes(*ch))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn key_counts(&self, nk_cell: u32) -> (u32, u32) {
         let Some(c) = self.cell(nk_cell) else {
             return (0, 0);

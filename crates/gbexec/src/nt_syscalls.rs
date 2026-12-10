@@ -36,7 +36,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
-mod lsa;
 
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_WAIT_0: i32 = 0;
@@ -244,23 +243,51 @@ fn load_linux_root_certs_into_registry(st: &mut NtState) -> usize {
     count
 }
 
+/// `\Registry\Machine` (HKLM) in handle-name form.
+const MACHINE_KEY: &str = "\\registry\\machine";
+
 pub fn set_windows_root(root: PathBuf) {
     let cfg = root.join("System32").join("config");
     let sw = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SOFTWARE"));
     let sys = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SYSTEM"));
     let def = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "DEFAULT"));
-    let loaded_cnt =
-        usize::from(sw.is_some()) + usize::from(sys.is_some()) + usize::from(def.is_some());
+    // The kernel's configuration manager also mounts the SAM and SECURITY hives under
+    // \Registry\Machine at boot (LSA's policy database and the account database).
+    let sam = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SAM"));
+    let security = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SECURITY"));
+    let loaded_cnt = [
+        sw.is_some(),
+        sys.is_some(),
+        def.is_some(),
+        sam.is_some(),
+        security.is_some(),
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
     let ca_cnt = with_nt(|st| {
+        let machine = st.reg_subkeys.entry(MACHINE_KEY.to_string()).or_default();
+        for (name, present) in [
+            ("SAM", sam.is_some()),
+            ("SECURITY", security.is_some()),
+            ("SOFTWARE", sw.is_some()),
+            ("SYSTEM", sys.is_some()),
+        ] {
+            if present && !machine.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                machine.push(name.to_string());
+            }
+        }
         st.hive_software = sw;
         st.hive_system = sys;
         st.hive_default = def;
+        st.hive_sam = sam;
+        st.hive_security = security;
         load_linux_root_certs_into_registry(st)
     });
     if loaded_cnt > 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT) + {ca_cnt} Linux Root CAs"
+            "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT/SAM/SECURITY) + {ca_cnt} Linux Root CAs"
         );
     }
     if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {
@@ -2047,6 +2074,8 @@ struct NtState {
     hive_software: Option<crate::regf::RegfHive>,
     hive_system: Option<crate::regf::RegfHive>,
     hive_default: Option<crate::regf::RegfHive>,
+    hive_sam: Option<crate::regf::RegfHive>,
+    hive_security: Option<crate::regf::RegfHive>,
     reg_values: HashMap<(String, String), (u32, Vec<u8>)>,
     persisted_reg: RegOverlay,
     /// Registry journal read position: (inode, bytes consumed, records consumed).
@@ -2119,10 +2148,6 @@ impl NtState {
         put_sz(&mut reg_values, cp, "ACP", "1252");
         put_sz(&mut reg_values, cp, "OEMCP", "437");
         put_sz(&mut reg_values, cp, "MACCP", "10000");
-
-        let lang = "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\language";
-        put_sz(&mut reg_values, lang, "Default", "0409");
-        put_sz(&mut reg_values, lang, "InstallLanguage", "0409");
 
         // Derive a stable Windows MachineGuid from Linux /etc/machine-id
         let mid_hex: String = std::fs::read_to_string("/etc/machine-id")
@@ -2235,6 +2260,8 @@ impl NtState {
             hive_software: None,
             hive_system: None,
             hive_default: None,
+            hive_sam: None,
+            hive_security: None,
             reg_values,
             persisted_reg: RegOverlay::default(),
             persisted_reg_pos: None,
@@ -5813,6 +5840,17 @@ fn resolve_hive_key<'a>(
     full_lower: &str,
 ) -> Option<(&'a crate::regf::RegfHive, u32)> {
     let p = full_lower.trim_end_matches('\\');
+    for (prefix, hive) in [
+        ("\\registry\\machine\\sam", st.hive_sam.as_ref()),
+        ("\\registry\\machine\\security", st.hive_security.as_ref()),
+    ] {
+        if let Some(rest) = p.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('\\'))
+        {
+            let hive = hive?;
+            return Some((hive, hive.find_key(rest.trim_start_matches('\\'))?));
+        }
+    }
     if let Some(rest) = p.strip_prefix("\\registry\\machine\\software") {
         let hive = st.hive_software.as_ref()?;
         let rel = rest.trim_start_matches('\\');
@@ -7205,6 +7243,31 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
     }
+}
+
+/// Notification events the NT kernel creates during boot, with their initial state.
+/// (`\SECURITY` events come from security initialization; the memory-condition events from
+/// the memory manager, which reports ample free memory.)
+const KERNEL_NAMED_EVENTS: [(&str, bool); 11] = [
+    ("\\security\\lsa_authentication_initialized", false),
+    ("\\kernelobjects\\lowmemorycondition", false),
+    ("\\kernelobjects\\highmemorycondition", true),
+    ("\\kernelobjects\\lowpagedpoolcondition", false),
+    ("\\kernelobjects\\highpagedpoolcondition", true),
+    ("\\kernelobjects\\lownonpagedpoolcondition", false),
+    ("\\kernelobjects\\highnonpagedpoolcondition", true),
+    ("\\kernelobjects\\lowcommitcondition", false),
+    ("\\kernelobjects\\highcommitcondition", true),
+    ("\\kernelobjects\\maximumcommitcondition", false),
+    ("\\kernelobjects\\physicalmemorychange", false),
+];
+
+/// Initial state if `lower` (a lower-case object path) names a kernel-created event.
+fn kernel_named_event(lower: &str) -> Option<bool> {
+    KERNEL_NAMED_EVENTS
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, initial)| *initial)
 }
 
 fn open_shm_named_event(
@@ -10624,10 +10687,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
 
         // ---- Handles ----
         "NtQueryDefaultLocale" => {
+            // (UserProfile: BOOLEAN, DefaultLocaleId: LCID*)
+            let user = (args[0] & 0xFF) != 0;
             let out = args[1] as *mut u32;
-            if !out.is_null() {
-                unsafe { *out = 0x0409 };
+            if out.is_null() {
+                return STATUS_INVALID_PARAMETER;
             }
+            unsafe { *out = default_locale_id(user) };
             STATUS_SUCCESS
         }
         "NtRaiseException" => {
@@ -11407,9 +11473,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_h = h };
                 }
                 STATUS_SUCCESS
-            } else if let Some((shm_ptr, manual_reset, _)) =
-                open_shm_named_event(&raw, false, false, false)
-            {
+            } else if let Some((shm_ptr, manual_reset, _)) = match kernel_named_event(&lower) {
+                // Created by the kernel at boot: materialize the shared object on first open.
+                // Owner 0 marks it permanent (it never dies with an opener).
+                Some(initial) => open_shm_named_event(&raw, true, true, initial).inspect(|ev| {
+                    const SHM_EVENT_OWNER_OFF: usize = 8;
+                    let owner = unsafe { &*((ev.0 + SHM_EVENT_OWNER_OFF) as *const AtomicU32) };
+                    owner.store(0, Ordering::Release);
+                }),
+                None => open_shm_named_event(&raw, false, false, false),
+            } {
                 // Cross-process named event created by another Glassbone process
                 let h = alloc_handle(NtObject::Event {
                     state: Arc::new((Mutex::new(false), Condvar::new())),
@@ -11891,15 +11964,88 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let out = args[2] as *mut u8;
             let len = (args[3] as u32) as usize;
             let ret = args[4] as *mut u32;
-            let (sub_cnt, val_cnt, key_path) = with_nt(|st| {
+            let (sub_cnt, val_cnt, key_path, class_units) = with_nt(|st| {
                 let Some(NtObject::RegKey { path }) = st.handles.get(&key_h) else {
-                    return (0, 0, String::new());
+                    return (0, 0, String::new(), Vec::new());
                 };
                 let p = path.trim_end_matches('\\').to_string();
                 let s = collect_reg_subkeys(st, &p).len() as u32;
                 let v = collect_reg_values(st, &p).len() as u32;
-                (s, v, p)
+                let cls = resolve_hive_key(st, &p)
+                    .map(|(hive, nk)| hive.class_name(nk))
+                    .unwrap_or_default();
+                (s, v, p, cls)
             });
+            // KEY_BASIC/NODE/FULL_INFORMATION: names and class data follow fixed headers.
+            const KEY_BASIC_INFORMATION: u32 = 0;
+            const KEY_NODE_INFORMATION: u32 = 1;
+            const KEY_FULL_INFORMATION: u32 = 2;
+            const KEY_BASIC_HEADER: usize = 16;
+            const KEY_NODE_HEADER: usize = 24;
+            const KEY_FULL_HEADER: usize = 44;
+            const MAX_NAME_BYTES: u32 = 512;
+            const MAX_VALUE_DATA: u32 = 4096;
+            const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+            if matches!(
+                class,
+                KEY_BASIC_INFORMATION | KEY_NODE_INFORMATION | KEY_FULL_INFORMATION
+            ) {
+                let leaf: Vec<u8> = key_path
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let cls: Vec<u8> = class_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+                let mut rec = Vec::new();
+                match class {
+                    KEY_BASIC_INFORMATION => {
+                        rec.resize(KEY_BASIC_HEADER, 0);
+                        rec[12..16].copy_from_slice(&(leaf.len() as u32).to_le_bytes());
+                        rec.extend_from_slice(&leaf);
+                    }
+                    KEY_NODE_INFORMATION => {
+                        rec.resize(KEY_NODE_HEADER, 0);
+                        let class_off = KEY_NODE_HEADER + leaf.len();
+                        rec[12..16].copy_from_slice(&(class_off as u32).to_le_bytes());
+                        rec[16..20].copy_from_slice(&(cls.len() as u32).to_le_bytes());
+                        rec[20..24].copy_from_slice(&(leaf.len() as u32).to_le_bytes());
+                        rec.extend_from_slice(&leaf);
+                        rec.extend_from_slice(&cls);
+                    }
+                    _ => {
+                        rec.resize(KEY_FULL_HEADER, 0);
+                        rec[12..16].copy_from_slice(&(KEY_FULL_HEADER as u32).to_le_bytes());
+                        rec[16..20].copy_from_slice(&(cls.len() as u32).to_le_bytes());
+                        rec[20..24].copy_from_slice(&sub_cnt.to_le_bytes());
+                        rec[24..28].copy_from_slice(&MAX_NAME_BYTES.to_le_bytes());
+                        rec[28..32].copy_from_slice(&(cls.len() as u32).to_le_bytes());
+                        rec[32..36].copy_from_slice(&val_cnt.to_le_bytes());
+                        rec[36..40].copy_from_slice(&MAX_NAME_BYTES.to_le_bytes());
+                        rec[40..44].copy_from_slice(&MAX_VALUE_DATA.to_le_bytes());
+                        rec.extend_from_slice(&cls);
+                    }
+                }
+                let header = match class {
+                    KEY_BASIC_INFORMATION => KEY_BASIC_HEADER,
+                    KEY_NODE_INFORMATION => KEY_NODE_HEADER,
+                    _ => KEY_FULL_HEADER,
+                };
+                if !ret.is_null() {
+                    unsafe { *ret = rec.len() as u32 };
+                }
+                if out.is_null() || len < header {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                let n = rec.len().min(len);
+                unsafe { ptr::copy_nonoverlapping(rec.as_ptr(), out, n) };
+                return if n < rec.len() {
+                    STATUS_BUFFER_OVERFLOW
+                } else {
+                    STATUS_SUCCESS
+                };
+            }
             if class == 3 {
                 // KeyNameInformation: NameLength(4), Name[]
                 let units: Vec<u16> = key_path.encode_utf16().collect();
@@ -11921,16 +12067,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len) };
-                if class == 2 && len >= 44 {
-                    // KeyFullInformation: SubKeys(+20), MaxNameLen(+24), Values(+32), MaxValueNameLen(+36), MaxValueDataLen(+40)
-                    unsafe {
-                        ptr::copy_nonoverlapping(sub_cnt.to_le_bytes().as_ptr(), out.add(20), 4);
-                        ptr::copy_nonoverlapping(256u32.to_le_bytes().as_ptr(), out.add(24), 4);
-                        ptr::copy_nonoverlapping(val_cnt.to_le_bytes().as_ptr(), out.add(32), 4);
-                        ptr::copy_nonoverlapping(256u32.to_le_bytes().as_ptr(), out.add(36), 4);
-                        ptr::copy_nonoverlapping(4096u32.to_le_bytes().as_ptr(), out.add(40), 4);
-                    }
-                } else if class == 4 && len >= 40 {
+                if class == 4 && len >= 40 {
                     // KeyCachedInformation: SubKeys(+12), MaxNameLen(+16), Values(+20), MaxValueNameLen(+24), MaxValueDataLen(+28), NameLength(+32)
                     let name_len = (key_path.rsplit('\\').next().unwrap_or("").len() * 2) as u32;
                     unsafe {
@@ -12468,14 +12605,25 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
         }
         "NtQueryLicenseValue" | "NtQueryMultipleValueKey" => STATUS_OBJECT_NAME_NOT_FOUND,
-        "NtQueryInstallUILanguage" => {
+        "NtQueryInstallUILanguage" | "NtQueryDefaultUILanguage" => {
+            // The kernel reads these from Control\Nls\Language at boot: InstallLanguage is the
+            // language Windows was installed in, Default the system UI language.
             let out = args[0] as *mut u16;
-            if !out.is_null() {
-                unsafe { *out = 0x0409 };
+            if out.is_null() {
+                return STATUS_INVALID_PARAMETER;
             }
+            let value = if name == "NtQueryInstallUILanguage" {
+                "installlanguage"
+            } else {
+                "default"
+            };
+            unsafe { *out = nls_language_id(value) };
             STATUS_SUCCESS
         }
         "NtIsUILanguageComitted" => STATUS_SUCCESS,
+        // Registry changes are appended to the journal as they happen, so a flush has nothing
+        // left to write.
+        "NtFlushKey" => STATUS_SUCCESS,
         "NtFlushProcessWriteBuffers" => {
             core::sync::atomic::fence(Ordering::SeqCst);
             STATUS_SUCCESS
@@ -12532,6 +12680,36 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             if !access_st.is_null() {
                 unsafe { *access_st = STATUS_SUCCESS };
             }
+            STATUS_SUCCESS
+        }
+        "NtPrivilegeCheck" => {
+            // (ClientToken, RequiredPrivileges: PRIVILEGE_SET*, Result: BOOLEAN*)
+            // Same token model as NtAccessCheck: the caller holds every privilege, so each
+            // requested one is marked used for access and the check passes.
+            const PRIVILEGE_SET_HEADER_LEN: usize = 8;
+            const LUID_AND_ATTRIBUTES_LEN: usize = 12;
+            const LUID_LEN: usize = 8;
+            const SE_PRIVILEGE_USED_FOR_ACCESS: u32 = 0x8000_0000;
+            const MAX_PRIVILEGES: usize = 64;
+            let set = args[1] as *mut u8;
+            let result = args[2] as *mut u8;
+            if set.is_null() || result.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let count =
+                (unsafe { ptr::read_unaligned(set as *const u32) } as usize).min(MAX_PRIVILEGES);
+            for i in 0..count {
+                let attr = unsafe {
+                    set.add(PRIVILEGE_SET_HEADER_LEN + i * LUID_AND_ATTRIBUTES_LEN + LUID_LEN)
+                } as *mut u32;
+                unsafe {
+                    ptr::write_unaligned(
+                        attr,
+                        ptr::read_unaligned(attr) | SE_PRIVILEGE_USED_FOR_ACCESS,
+                    )
+                };
+            }
+            unsafe { *result = 1 };
             STATUS_SUCCESS
         }
         "NtManageHotPatch" => STATUS_NOT_SUPPORTED,
@@ -13202,7 +13380,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
-            } else if name.contains("ntsvcs") || name.contains("lsarpc_endpoint") {
+            } else if name.contains("ntsvcs") {
                 let h = alloc_handle(NtObject::ScmAlpcPort {
                     iocp: Arc::new(Mutex::new(None)),
                     pending_replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -13242,7 +13420,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_port = h };
                 }
                 STATUS_SUCCESS
-            } else if name.contains("ntsvcs") || name.contains("lsarpc_endpoint") {
+            } else if name.contains("ntsvcs") {
                 let h = alloc_handle(NtObject::ScmAlpcPort {
                     iocp: Arc::new(Mutex::new(None)),
                     pending_replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -14142,6 +14320,33 @@ fn read_reg_string(key_lower: &str, val_lower: &str) -> Option<String> {
     let (_, data) = read_reg_value_raw(key_lower, val_lower)?;
     let s = decode_utf16le_bytes(&data);
     if s.is_empty() { None } else { Some(s) }
+}
+
+/// Used only when the registry has no usable value (en-US).
+const FALLBACK_LANGID: u16 = 0x0409;
+
+/// A LANGID from `Control\Nls\Language` (hex string such as "0809"), as the kernel reads it.
+fn nls_language_id(value: &str) -> u16 {
+    const NLS_LANGUAGE_KEY: &str =
+        "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\language";
+    read_reg_string(NLS_LANGUAGE_KEY, value)
+        .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+        .unwrap_or(FALLBACK_LANGID)
+}
+
+/// The system locale (`Control\Nls\Locale` default value) or the user's locale
+/// (`Control Panel\International\Locale`), both hex LCID strings.
+fn default_locale_id(user: bool) -> u32 {
+    const SYSTEM_LOCALE_KEY: &str =
+        "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\locale";
+    const USER_LOCALE_KEY: &str = "\\registry\\user\\.default\\control panel\\international";
+    let raw = if user {
+        read_reg_string(USER_LOCALE_KEY, "locale")
+    } else {
+        read_reg_string(SYSTEM_LOCALE_KEY, "")
+    };
+    raw.and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
+        .unwrap_or(u32::from(FALLBACK_LANGID))
 }
 
 fn read_reg_dword(key_lower: &str, val_lower: &str) -> Option<u32> {
@@ -15755,7 +15960,6 @@ fn handle_scm_alpc_message(
             });
             let is_scmr = bound_uuid == SCMR_UUID || bound_uuid == [0u8; 16];
             let is_scm_ctrl = bound_uuid == SCM_CTRL_UUID;
-            let is_lsa = bound_uuid == lsa::LSARPC_UUID;
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 if is_scmr {
                     let _ = writeln!(
@@ -15777,15 +15981,8 @@ fn handle_scm_alpc_message(
                     );
                 }
             }
-            let mut rpc_fault: Option<u32> = None;
             let ndr_opt: Option<Vec<u8>> = if is_scmr {
                 Some(dispatch_scmr_opnum(proc_num, stub))
-            } else if is_lsa {
-                let r = lsa::dispatch(proc_num, stub);
-                if r.is_none() {
-                    rpc_fault = Some(lsa::RPC_S_PROCNUM_OUT_OF_RANGE);
-                }
-                r
             } else if is_scm_ctrl {
                 match proc_num {
                     0 => {
@@ -15827,16 +16024,6 @@ fn handle_scm_alpc_message(
                 let copy_n = ndr_reply.len().min(resp_data_len.saturating_sub(24));
                 if copy_n > 0 {
                     body[24..24 + copy_n].copy_from_slice(&ndr_reply[..copy_n]);
-                }
-                reply_body = Some(body);
-            } else if let Some(status) = rpc_fault {
-                // lmtFault: RPC status + the failed call's id
-                let fault_len = 16usize.min(max_recv.saturating_sub(40));
-                let mut body = vec![0u8; fault_len];
-                body[0..8].copy_from_slice(&2u64.to_le_bytes());
-                if fault_len >= 16 {
-                    body[8..12].copy_from_slice(&status.to_le_bytes());
-                    body[12..16].copy_from_slice(&call_id.to_le_bytes());
                 }
                 reply_body = Some(body);
             }

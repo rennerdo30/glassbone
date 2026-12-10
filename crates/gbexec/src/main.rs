@@ -1637,13 +1637,36 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 cur_rip,
                 cur_rsp
             );
+            // Scan up to the thread's stack base (TEB.NtTib.StackBase) so deep stacks are
+            // covered without reading past the stack; GLASSBONE_BT_DEPTH caps the frames.
+            const DEFAULT_BT_FRAMES: usize = 24;
+            const MAX_SCAN_QWORDS: usize = 16 * 1024;
+            const TEB_STACK_BASE_OFF: u64 = 0x08;
+            let max_frames = env::var("GLASSBONE_BT_DEPTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_BT_FRAMES);
+            let teb: u64;
+            unsafe {
+                core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly));
+            }
+            let stack_base = if teb > 0x10000 {
+                unsafe { *((teb + TEB_STACK_BASE_OFF) as *const u64) as usize }
+            } else {
+                0
+            };
+            let scan = if stack_base > cur_rsp {
+                ((stack_base - cur_rsp) / 8).min(MAX_SCAN_QWORDS)
+            } else {
+                768
+            };
             let mut hits = 0usize;
-            for k in 0..768usize {
+            for k in 0..scan {
                 let q = unsafe { *((cur_rsp + k * 8) as *const u64) };
                 if let Some((sb, _, nm)) = mods.iter().find(|(s, e, _)| q >= *s && q < *e) {
                     bt.push_str(&format!(" {nm}+{:#x}", q - *sb));
                     hits += 1;
-                    if hits >= 24 {
+                    if hits >= max_frames {
                         break;
                     }
                 }

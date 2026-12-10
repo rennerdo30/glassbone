@@ -838,8 +838,22 @@ pub(super) fn is_port(h: u64) -> bool {
     port_of(h).is_some()
 }
 
+/// The port namespace is shared by every user's processes, like `/tmp` itself.
+const SOCKET_DIR_MODE: u32 = 0o1777;
+
+fn ensure_socket_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::create_dir_all(SOCKET_DIR).is_ok()
+        && let Ok(meta) = std::fs::metadata(SOCKET_DIR)
+        && meta.permissions().mode() & 0o7777 != SOCKET_DIR_MODE
+    {
+        let _ =
+            std::fs::set_permissions(SOCKET_DIR, std::fs::Permissions::from_mode(SOCKET_DIR_MODE));
+    }
+}
+
 fn bind_listener(path: &Path) -> Result<UnixListener, i32> {
-    let _ = std::fs::create_dir_all(SOCKET_DIR);
+    ensure_socket_dir();
     match UnixListener::bind(path) {
         Ok(l) => Ok(l),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -918,16 +932,23 @@ pub(super) fn create_port(args: &[u64; 11]) -> i32 {
 fn connect_by_name(name: &str, args: &[u64; 11]) -> Option<i32> {
     let key = port_key(name)?;
     let path = socket_path(&key);
-    if !path.exists() {
+    if !path.exists() && !kernel_srm::ensure_port(&key) {
         return None;
     }
     let out_h = args[0] as *mut u64;
     let conn_msg = args[6] as *mut u8;
     let buf_len = args[7] as *mut usize;
     let timeout = read_timeout_ms(args[10]);
-    let Ok(stream) = UnixStream::connect(&path) else {
-        let _ = std::fs::remove_file(&path);
-        return None;
+    let stream = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(_) => {
+            // Stale socket from a dead server; kernel-owned ports are re-created here.
+            let _ = std::fs::remove_file(&path);
+            if !kernel_srm::ensure_port(&key) {
+                return None;
+            }
+            UnixStream::connect(&path).ok()?
+        }
     };
     let inbox = Arc::new(Inbox::default());
     let Ok(conn) = Conn::new(&stream, Arc::clone(&inbox)) else {
@@ -1562,6 +1583,145 @@ pub(super) fn open_sender_process(args: &[u64; 11]) -> i32 {
     a[2] = args[5];
     a[3] = client_id.as_ptr() as u64;
     dispatch_nt_syscall("NtOpenProcess", 0, &a)
+}
+
+/// Accept a pending connection request on a port this process serves internally.
+fn accept_internal(msg_id: u32, port_context: u64) -> bool {
+    let Some(conn) = with_alpc(|g| g.pending_connects.remove(&msg_id)) else {
+        return false;
+    };
+    conn.port_context.store(port_context, Ordering::Relaxed);
+    conn.established.store(true, Ordering::Release);
+    let (pid, tid) = current_ids();
+    conn.send(&Frame {
+        kind: FRAME_ACCEPT,
+        pid,
+        tid,
+        ..Frame::default()
+    })
+}
+
+/// Reply to a request received on a port this process serves internally.
+fn reply_internal(msg_id: u32, data: Vec<u8>) -> bool {
+    let Some((conn, remote_id)) = with_alpc(|g| g.awaiting_reply.remove(&msg_id)) else {
+        return false;
+    };
+    let (pid, tid) = current_ids();
+    conn.send(&Frame {
+        kind: FRAME_REPLY,
+        pid,
+        tid,
+        msg_id: remote_id,
+        data,
+        ..Frame::default()
+    })
+}
+
+/// Kernel-owned ALPC ports. The Security Reference Monitor (part of ntoskrnl) serves
+/// `\SeRmCommandPort` for LSA and connects back to LSA's `\SeLsaCommandPort`. Glassbone's
+/// kernel emulation runs inside each process, so the first process that connects (lsass)
+/// hosts the SRM server.
+mod kernel_srm {
+    use super::*;
+
+    /// Object-manager key of `\SeRmCommandPort`.
+    const SRM_PORT_KEY: &str = "sermcommandport";
+    /// LSA's command port, which the SRM connects to once LSA has connected.
+    const LSA_COMMAND_PORT: &str = "\\SeLsaCommandPort";
+    /// RM_COMMAND_MESSAGE body starts with the command number.
+    const RM_COMMAND_NUMBER_LEN: usize = 4;
+    const STATUS_SUCCESS_U32: u32 = 0;
+    /// Attempts (and spacing) for the SRM's connection back to LSA.
+    const CONNECT_BACK_ATTEMPTS: u32 = 50;
+    const CONNECT_BACK_RETRY: Duration = Duration::from_millis(100);
+
+    static SERVER: OnceLock<Option<Arc<AlpcPort>>> = OnceLock::new();
+
+    /// Start the SRM port if `key` names it. Returns whether the port is now served here.
+    pub(super) fn ensure_port(key: &str) -> bool {
+        key == SRM_PORT_KEY && SERVER.get_or_init(start).is_some()
+    }
+
+    fn start() -> Option<Arc<AlpcPort>> {
+        let path = socket_path(SRM_PORT_KEY);
+        let listener = bind_listener(&path).ok()?;
+        let inbox = Arc::new(Inbox::default());
+        let meta = Arc::new(Listener {
+            fd: listener.as_raw_fd(),
+            path,
+            closed: AtomicBool::new(false),
+        });
+        spawn_acceptor(listener, Arc::clone(&meta), Arc::clone(&inbox));
+        let port = Arc::new(AlpcPort {
+            kind: PortKind::Connection,
+            inbox,
+            conn: None,
+            listener: Some(meta),
+            context: AtomicU64::new(0),
+            sequence: AtomicU32::new(0),
+        });
+        let served = Arc::clone(&port);
+        std::thread::Builder::new()
+            .name("gb-kernel-srm".into())
+            .spawn(move || serve(&served))
+            .ok()?;
+        alpc_trace!("kernel: serving \\SeRmCommandPort");
+        Some(port)
+    }
+
+    fn serve(port: &AlpcPort) {
+        let any = |_: &InMsg| true;
+        let connected_back = AtomicBool::new(false);
+        loop {
+            let Ok(m) = port.inbox.pop_matching(&any, MAX_PORT_MESSAGE_TOTAL, None) else {
+                continue;
+            };
+            match m.msg_type & LPC_TYPE_MASK {
+                LPC_CONNECTION_REQUEST => {
+                    let ok = accept_internal(m.msg_id, 0);
+                    alpc_trace!("kernel SRM: accepted LSA (pid {}) ok={ok}", m.pid);
+                    if ok && !connected_back.swap(true, Ordering::AcqRel) {
+                        let _ = std::thread::Builder::new()
+                            .name("gb-kernel-srm-lsa".into())
+                            .spawn(connect_to_lsa);
+                    }
+                }
+                LPC_REQUEST => {
+                    let command = m
+                        .data
+                        .get(..RM_COMMAND_NUMBER_LEN)
+                        .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+                        .unwrap_or(0);
+                    alpc_trace!("kernel SRM: command {command} ({} bytes)", m.data.len());
+                    reply_internal(m.msg_id, STATUS_SUCCESS_U32.to_le_bytes().to_vec());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The SRM's connection to LSA's command port (kept open for the process lifetime).
+    fn connect_to_lsa() {
+        for _ in 0..CONNECT_BACK_ATTEMPTS {
+            let mut h = 0u64;
+            let name: Vec<u16> = LSA_COMMAND_PORT.encode_utf16().collect();
+            let us = UnicodeString {
+                length: (name.len() * 2) as u16,
+                maximum_length: (name.len() * 2) as u16,
+                _pad: 0,
+                buffer: name.as_ptr(),
+            };
+            let mut args = [0u64; 11];
+            args[0] = (&mut h as *mut u64) as u64;
+            args[1] = (&us as *const UnicodeString) as u64;
+            let st = connect_port(&args).unwrap_or(STATUS_OBJECT_NAME_NOT_FOUND);
+            alpc_trace!("kernel SRM: connect to \\SeLsaCommandPort -> {st:#x}");
+            if st == STATUS_SUCCESS {
+                return;
+            }
+            std::thread::sleep(CONNECT_BACK_RETRY);
+        }
+    }
 }
 
 #[cfg(test)]
