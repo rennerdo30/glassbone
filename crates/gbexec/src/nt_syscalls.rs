@@ -2798,6 +2798,25 @@ fn drive_c_dir() -> PathBuf {
     PathBuf::from(home).join(".local/state/glassbone/drive_c")
 }
 
+/// Win32 name of a host file as Windows code sees it: the sysroot is `C:\Windows`, the
+/// writable drive_c is `C:\`, and the rest of the Linux tree is `Z:\`.
+fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -> String {
+    let strip = |root: &Path| -> Option<String> {
+        let r = root.to_string_lossy();
+        let r = r.trim_end_matches('/');
+        let rest = host.get(r.len()..)?;
+        (host[..r.len()].eq_ignore_ascii_case(r) && (rest.is_empty() || rest.starts_with('/')))
+            .then(|| rest.replace('/', "\\"))
+    };
+    if let Some(rest) = windows_root.and_then(strip) {
+        return format!("C:\\Windows{rest}");
+    }
+    if let Some(rest) = strip(drive_c) {
+        return format!("C:{}", if rest.is_empty() { "\\" } else { &rest });
+    }
+    format!("Z:{}", host.replace('/', "\\"))
+}
+
 /// `%SystemRoot%` subdirectories Windows keeps writable. The sysroot is a read-only image,
 /// so these live under `drive_c\Windows` instead.
 const WRITABLE_WINDOWS_DIRS: [&str; 1] = ["Temp"];
@@ -7462,13 +7481,13 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                     .map(|s| s.clone())
                     .unwrap_or_else(|_| "/app.exe".into())
             };
+            let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
+            let win32 = host_path_to_win32(&linux_exe, win_root.as_deref(), &drive_c_dir());
             let p = if class == 27 {
-                format!(
-                    "\\Device\\HarddiskVolume1\\{}",
-                    linux_exe.trim_start_matches('/').replace('/', "\\")
-                )
+                // The NT name: both drives live on the one volume device.
+                format!("{VOLUME_DEVICE}{}", &win32[2..])
             } else {
-                format!("Z:{}", linux_exe.replace('/', "\\"))
+                win32
             };
             let units: Vec<u16> = p.encode_utf16().chain(core::iter::once(0)).collect();
             let need = 16 + units.len() * 2;
@@ -11723,23 +11742,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_h = h };
                 }
                 STATUS_SUCCESS
-            } else if lower.contains("svcctrlstartevent")
-                || lower.contains("sc_autostartcomplete")
-                || lower.contains("system_ready")
-            {
-                // Standard Windows OS boot-complete kernel events (signaled once OS is up)
-                let h = alloc_handle(NtObject::Event {
-                    state: Arc::new((Mutex::new(true), Condvar::new())),
-                    manual_reset: true,
-                    shm_ptr: 0,
-                });
-                with_nt(|st| {
-                    st.named_events.insert(lower, h);
-                });
-                if !out_h.is_null() {
-                    unsafe { *out_h = h };
-                }
-                STATUS_SUCCESS
             } else if let Some((shm_ptr, manual_reset, _)) = match kernel_named_event(&lower) {
                 // Created by the kernel at boot: materialize the shared object on first open.
                 // Owner 0 marks it permanent (it never dies with an opener).
@@ -13201,6 +13203,36 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 unsafe { *out_h = h };
             }
             STATUS_SUCCESS
+        }
+        "NtQueryDirectoryObject" => {
+            // (DirectoryHandle, Buffer, Length, ReturnSingleEntry, RestartScan, Context,
+            //  ReturnLength). gbexec's namespace keeps no enumerable objects in directories
+            // (no driver or file-system objects under \Driver and \FileSystem), so every
+            // directory lists empty.
+            const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
+            let context = args[5] as *mut u32;
+            let ret_len = args[6] as *mut u32;
+            let Some(dir) = with_nt(|st| match st.handles.get(&args[0]) {
+                Some(NtObject::NamedDirectory(s)) => Some(s.clone()),
+                _ => None,
+            }) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-ob] NtQueryDirectoryObject('{dir}')"
+                );
+            }
+            unsafe {
+                if !context.is_null() {
+                    *context = 0;
+                }
+                if !ret_len.is_null() {
+                    *ret_len = 0;
+                }
+            }
+            STATUS_NO_MORE_ENTRIES
         }
         "NtOpenSymbolicLinkObject" => {
             let out_h = args[0] as *mut u64;
@@ -16629,6 +16661,44 @@ mod nt_core_tests {
         let mut map = RegOverlay::default();
         assert_eq!(apply_reg_records(&buf, &mut map), (whole, 1));
         assert_eq!(map.get("k", "v"), Some(&(1, b"data".to_vec())));
+    }
+
+    #[test]
+    fn host_paths_map_to_the_drives_windows_code_sees() {
+        let root = Path::new("/srv/sysroot/Windows");
+        let drive_c = Path::new("/home/u/.local/state/glassbone/drive_c");
+        assert_eq!(
+            host_path_to_win32(
+                "/srv/sysroot/Windows/System32/lsass.exe",
+                Some(root),
+                drive_c
+            ),
+            "C:\\Windows\\System32\\lsass.exe"
+        );
+        assert_eq!(
+            host_path_to_win32(
+                "/srv/sysroot/windows/system32/lsass.exe",
+                Some(root),
+                drive_c
+            ),
+            "C:\\Windows\\system32\\lsass.exe"
+        );
+        assert_eq!(
+            host_path_to_win32(
+                "/home/u/.local/state/glassbone/drive_c/Program Files/app.exe",
+                Some(root),
+                drive_c
+            ),
+            "C:\\Program Files\\app.exe"
+        );
+        assert_eq!(
+            host_path_to_win32("/srv/sysroot/WindowsApps/x.exe", Some(root), drive_c),
+            "Z:\\srv\\sysroot\\WindowsApps\\x.exe"
+        );
+        assert_eq!(
+            host_path_to_win32("/opt/steam/steam.exe", None, drive_c),
+            "Z:\\opt\\steam\\steam.exe"
+        );
     }
 
     #[test]

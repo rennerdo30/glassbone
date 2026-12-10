@@ -457,7 +457,44 @@ unsafe extern "C" fn gb_sigusr2_handler(_sig: i32, _info: *mut c_void, uctx: *mu
     };
     let mut frames = Vec::new();
     if win_rsp > 0x1_0000 && (win_rsp & 7) == 0 {
-        let max_bytes = 0x1000usize.min(0x10000 - ((win_rsp as usize) & 0xFFFF));
+        // Up to the thread's stack base (TEB.NtTib.StackBase) when known; GLASSBONE_BT_DEPTH
+        // raises the frame count for deep stacks.
+        const DEFAULT_FRAMES: usize = 14;
+        const MAX_SCAN_BYTES: usize = 0x20000;
+        const TEB_STACK_BASE_OFF: u64 = 0x08;
+        let max_frames = env::var("GLASSBONE_BT_DEPTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_FRAMES);
+        // gbexec's own helper threads have no TEB (GS base 0): ask the kernel first.
+        const SYS_ARCH_PRCTL: i64 = 158;
+        const ARCH_GET_GS: i64 = 0x1004;
+        const TEB_SELF_OFF: u64 = 0x30;
+        let mut gs_base: u64 = 0;
+        unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut gs_base as *mut u64 as i64) };
+        let teb = if gs_base > 0x1_0000 {
+            unsafe { *((gs_base + TEB_SELF_OFF) as *const u64) }
+        } else {
+            0
+        };
+        // Only trust the TEB bounds when RSP is on that stack (a thread interrupted in host
+        // code runs on another stack).
+        const TEB_STACK_LIMIT_OFF: u64 = 0x10;
+        let (stack_base, stack_limit) = if teb > 0x1_0000 {
+            unsafe {
+                (
+                    *((teb + TEB_STACK_BASE_OFF) as *const u64),
+                    *((teb + TEB_STACK_LIMIT_OFF) as *const u64),
+                )
+            }
+        } else {
+            (0, 0)
+        };
+        let max_bytes = if stack_base > win_rsp && win_rsp >= stack_limit {
+            ((stack_base - win_rsp) as usize).min(MAX_SCAN_BYTES)
+        } else {
+            0x1000usize.min(0x10000 - ((win_rsp as usize) & 0xFFFF))
+        };
         let slots = max_bytes / 8;
         for i in 0..slots {
             let v = unsafe { *((win_rsp as *const u64).add(i)) };
@@ -465,7 +502,7 @@ unsafe extern "C" fn gb_sigusr2_handler(_sig: i32, _info: *mut c_void, uctx: *mu
                 && let Some((m, base, _)) = nt_syscalls::find_image_for_addr(v)
             {
                 frames.push(format!("{m}+0x{:x}", v - base));
-                if frames.len() >= 14 {
+                if frames.len() >= max_frames {
                     break;
                 }
             }
