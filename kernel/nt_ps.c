@@ -26,9 +26,11 @@
 #include <linux/string.h>
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
+#include <linux/workqueue.h>
 
 #include "nt_ps.h"
 #include "win_fpu.h"
+#include "nt_ob.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -140,6 +142,8 @@ struct gb_ps_object {
 	bool                 pid_hashed;
 	u32                  session_id; /* processes */
 	PVOID               *tls;      /* threads: PsTls values, GB_PS_TLS_SLOTS entries */
+	void                *handle_table; /* processes: the object manager's table */
+	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
@@ -239,6 +243,8 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 
 	put_pid(obj->pid);
 	kfree(obj->tls);
+	/* Only left at module unload; process exit closes the handles first */
+	gb_ob_free_handle_table_memory(obj->handle_table);
 	kfree(obj);
 }
 
@@ -771,12 +777,50 @@ void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_
 }
 
 /* Unhash one object whose task is gone; called with gb_ps_lock held. */
+static void gb_ps_teardown_handles(struct work_struct *work)
+{
+	struct gb_ps_object *obj = container_of(work, struct gb_ps_object, teardown);
+
+	gb_ob_destroy_handle_table(obj->body, xchg(&obj->handle_table, NULL));
+	gb_ps_put(obj);
+}
+
+void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void))
+{
+	struct gb_ps_object *obj;
+	void *table, *fresh;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	rcu_read_unlock();
+	if (!obj || !obj->is_process)
+		return NULL;
+	table = READ_ONCE(obj->handle_table);
+	if (table || !create)
+		return table;
+	fresh = create();
+	if (!fresh)
+		return NULL;
+	table = cmpxchg(&obj->handle_table, NULL, fresh);
+	if (table) {
+		gb_ob_free_handle_table_memory(fresh);
+		return table;
+	}
+	return fresh;
+}
+
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
 {
 	WRITE_ONCE(obj->pid_hashed, false);
 	hash_del_rcu(&obj->by_pid);
 	if (obj->is_process) {
 		gb_ps_mark_process_exited(obj);
+		if (READ_ONCE(obj->handle_table)) {
+			/* Closing handles runs type procedures: in a worker, holding the object */
+			refcount_inc(&obj->refs);
+			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
+			queue_work(system_unbound_wq, &obj->teardown);
+		}
 	} else {
 		if (*(s32 *)gb_ps_at(obj, L.ethread_exit_status) == STATUS_PENDING)
 			gb_ps_mark_thread_exited(obj, STATUS_SUCCESS);

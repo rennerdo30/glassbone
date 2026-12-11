@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrint
+    ObCreateObjectType
+    ObCreateObject
+    ObInsertObject
+    ObQueryNameInfo
+    ObReferenceObjectByHandle
+    ObGetObjectType
+    ObfDereferenceObject
+    ZwClose

@@ -44,6 +44,7 @@
 #include "nt_abi.h"
 #include "nt_exports.h"
 #include "nt_ps.h"
+#include "nt_ob.h"
 #include "driver_host.h"
 
 /* Portable Linux 6.x / 7.x timer helpers */
@@ -1466,7 +1467,8 @@ static LONG_PTR NTAPI nt_ObfReferenceObject(PVOID object)
 {
 	if (!object)
 		return 0;
-	gb_ps_reference(object);
+	if (!gb_ps_reference(object) && gb_ob_is_object(object))
+		gb_ob_reference(object);
 	return 1;
 }
 
@@ -1474,7 +1476,8 @@ static LONG_PTR NTAPI nt_ObfDereferenceObject(PVOID object)
 {
 	if (!object)
 		return 0;
-	gb_ps_dereference(object);
+	if (!gb_ps_dereference(object) && gb_ob_is_object(object))
+		gb_ob_dereference(object);
 	return 0;
 }
 
@@ -1515,6 +1518,12 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 			return STATUS_INSUFFICIENT_RESOURCES;
 		*out_object = thread;
 		return STATUS_SUCCESS;
+	}
+	{
+		NTSTATUS st = gb_ob_reference_by_handle(handle, obj_type, out_object, NULL);
+
+		if (st != STATUS_INVALID_HANDLE)
+			return st;
 	}
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
@@ -3668,6 +3677,9 @@ static NTSTATUS NTAPI nt_ZwClose(HANDLE handle)
 
 	if (!handle)
 		return STATUS_INVALID_HANDLE;
+	/* Object manager handles first; the legacy table is migrated per object kind */
+	if (gb_ob_close_handle(handle) == STATUS_SUCCESS)
+		return STATUS_SUCCESS;
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(handle);
@@ -8576,7 +8588,6 @@ static NTSTATUS NTAPI nt_ZwWaitForSingleObject(HANDLE handle,
 #define STATUS_NO_MORE_FILES            ((NTSTATUS)0x80000006U)
 #endif
 #ifndef STATUS_NOT_SUPPORTED
-#define STATUS_NOT_SUPPORTED            ((NTSTATUS)0xC00000BBU)
 #endif
 #ifndef STATUS_VARIABLE_NOT_FOUND
 #define STATUS_VARIABLE_NOT_FOUND       ((NTSTATUS)0xC0000100U)
@@ -8585,7 +8596,6 @@ static NTSTATUS NTAPI nt_ZwWaitForSingleObject(HANDLE handle,
 #define STATUS_INVALID_IMAGE_FORMAT     ((NTSTATUS)0xC000007BU)
 #endif
 #ifndef STATUS_NAME_TOO_LONG
-#define STATUS_NAME_TOO_LONG            ((NTSTATUS)0xC0000106U)
 #endif
 #ifndef STATUS_FLT_NO_DEVICE_OBJECT
 #define STATUS_FLT_NO_DEVICE_OBJECT     ((NTSTATUS)0xC01C0019U)
@@ -9100,8 +9110,9 @@ static ULONG gb_generic_object_type = 0x54595045U;
 
 static PVOID NTAPI nt_ObGetObjectType(PVOID object)
 {
-	(void)object;
-	return &gb_generic_object_type;
+	POBJECT_TYPE type = gb_ob_type_of(object);
+
+	return type ? type : &gb_generic_object_type;
 }
 
 static NTSTATUS NTAPI nt_ObCloseHandle(HANDLE handle, KPROCESSOR_MODE prev_mode)
@@ -12523,7 +12534,7 @@ static void NTAPI nt_ObDereferenceObjectWithTag(PVOID obj, ULONG tag)
 
 static BOOLEAN NTAPI nt_ObIsKernelHandle(HANDLE h)
 {
-	return ((uintptr_t)h >= 0x80000000ULL) ? 1 : 0;
+	return (gb_ob_is_kernel_handle(h) || (uintptr_t)h >= 0x80000000ULL) ? 1 : 0;
 }
 
 static NTSTATUS NTAPI nt_ObDuplicateObject(PEPROCESS src_proc, HANDLE src_h,
@@ -16113,6 +16124,7 @@ static void *lookup_in_table(const struct nt_export_entry *tbl,
 /* The ntoskrnl.exe tables of the subsystem files */
 static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_ps_export_table,
+	&gb_ob_export_table,
 };
 
 static void *gb_ntoskrnl_lookup(const char *symbol_name)
@@ -16214,10 +16226,16 @@ int gb_nt_exports_init(void)
 	rc = gb_ps_init();
 	if (rc)
 		return rc;
+	rc = gb_ob_init();
+	if (rc) {
+		gb_ps_exit();
+		return rc;
+	}
 	gb_ps_initial_system_process = gb_ps_system_process();
 	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	if (!gb_dpc_wq) {
 		gb_ps_exit();
+		gb_ob_exit();
 		return -ENOMEM;
 	}
 	return 0;
@@ -16420,4 +16438,5 @@ void gb_nt_exports_exit(void)
 
 	gb_ps_initial_system_process = NULL;
 	gb_ps_exit();
+	gb_ob_exit();
 }

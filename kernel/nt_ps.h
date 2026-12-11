@@ -154,6 +154,9 @@ void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_
 /* The PWIN32_CALLOUTS_FPNS win32k registered with PsEstablishWin32Callouts, or NULL */
 PVOID gb_ps_get_win32_callouts(void);
 
+/* The object manager's handle table of a process, created with `create` on first use */
+void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void));
+
 /* The Windows session a process belongs to */
 u32 gb_ps_process_session_id(PEPROCESS process);
 

@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * The object manager of the glassbone NT kernel (docs/KERNEL.md, stage K1):
+ * object types, objects with a real _OBJECT_HEADER, reference counts, handle
+ * tables and the object namespace.
+ */
+#ifndef _GLASSBONE_NT_OB_H
+#define _GLASSBONE_NT_OB_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+/* OBJECT_ATTRIBUTES.Attributes */
+#define GB_OBJ_INHERIT             0x00000002U
+#define GB_OBJ_PERMANENT           0x00000010U
+#define GB_OBJ_EXCLUSIVE           0x00000020U
+#define GB_OBJ_CASE_INSENSITIVE    0x00000040U
+#define GB_OBJ_OPENIF              0x00000080U
+#define GB_OBJ_OPENLINK            0x00000100U
+#define GB_OBJ_KERNEL_HANDLE       0x00000200U
+
+/* _OBJECT_TYPE_INITIALIZER (0x78 bytes, Windows 10/11 x64) */
+struct gb_object_type_initializer {
+	u16 Length;
+	u16 ObjectTypeFlags;
+	u32 ObjectTypeCode;
+	u32 InvalidAttributes;
+	u32 GenericMapping[4];
+	u32 ValidAccessMask;
+	u32 RetainAccess;
+	u32 PoolType;
+	u32 DefaultPagedPoolCharge;
+	u32 DefaultNonPagedPoolCharge;
+	PVOID DumpProcedure;
+	PVOID OpenProcedure;
+	PVOID CloseProcedure;
+	PVOID DeleteProcedure;
+	PVOID ParseProcedure;
+	PVOID SecurityProcedure;
+	PVOID QueryNameProcedure;
+	PVOID OkayToCloseProcedure;
+	u32 WaitObjectFlagMask;
+	u16 WaitObjectFlagOffset;
+	u16 WaitObjectPointerOffset;
+};
+
+/* ObjectTypeFlags bits */
+#define GB_OBTYPE_CASE_INSENSITIVE   BIT(0)
+#define GB_OBTYPE_UNNAMED_ONLY       BIT(1)
+#define GB_OBTYPE_MAINTAIN_HANDLES   BIT(4)
+
+/* Procedures of kernel-implemented types are C functions, not Windows code. */
+struct gb_ob_native_procs {
+	void (*delete_proc)(PVOID object);
+	void (*close_proc)(PEPROCESS process, PVOID object, ULONG handle_count);
+};
+
+int  gb_ob_init(void);
+void gb_ob_exit(void);
+
+/* Types */
+NTSTATUS gb_ob_create_type(const WCHAR *name, const struct gb_object_type_initializer *init,
+			   const struct gb_ob_native_procs *native, POBJECT_TYPE *out);
+POBJECT_TYPE gb_ob_type_of(PVOID object);
+const UNICODE_STRING *gb_ob_type_name(POBJECT_TYPE type);
+
+/* Objects: the body pointer is the object. */
+bool     gb_ob_is_object(const void *object);
+NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULONG attributes,
+			     HANDLE root, ULONG body_size, PVOID *out);
+void     gb_ob_reference(PVOID object);
+void     gb_ob_dereference(PVOID object);
+
+/* Insert a created object into the namespace (when named) and a handle table. */
+NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
+		      PVOID *new_object, PHANDLE handle);
+
+/* Handles of the calling process (kernel handles: GB_OBJ_KERNEL_HANDLE / System). */
+NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
+			     PHANDLE handle);
+NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
+				   ACCESS_MASK *granted);
+NTSTATUS gb_ob_close_handle(HANDLE handle);
+bool     gb_ob_is_kernel_handle(HANDLE handle);
+
+/* Closes every handle of a process whose task is gone; may run Windows procedures. */
+void gb_ob_destroy_handle_table(PEPROCESS process, void *table);
+/* Frees a table's memory only (module unload, after all drivers are gone). */
+void gb_ob_free_handle_table_memory(void *table);
+
+/* Namespace */
+NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
+				 POBJECT_TYPE type, PVOID *object);
+NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars);
+
+/* The kernel's own types */
+extern POBJECT_TYPE gb_ob_directory_type;
+extern POBJECT_TYPE gb_ob_symlink_type;
+extern POBJECT_TYPE gb_ob_type_type;
+
+#endif /* _GLASSBONE_NT_OB_H */
