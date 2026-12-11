@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Layout-exact NT thread and process objects (_ETHREAD / _EPROCESS).
+ *
+ * Objects are allocated with a zeroed 0x30-byte object header in front of the
+ * body, as the Windows object manager does. The body pointer is the PETHREAD
+ * or PEPROCESS handed to drivers.
+ *
+ * Lifetime: a table reference keeps an object alive while its Linux task (or
+ * thread group) exists; drivers add references through ObReferenceObject and
+ * the PsLookup* routines. gb_ps_reap() drops the table reference of objects
+ * whose tasks are gone. Readers find objects under RCU without locking.
+ */
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/hashtable.h>
+#include <linux/spinlock.h>
+#include <linux/rcupdate.h>
+#include <linux/refcount.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/sched/task_stack.h>
+#include <linux/ktime.h>
+#include <linux/string.h>
+#include <linux/atomic.h>
+
+#include "nt_ps.h"
+
+/* ntkrnlmp.pdb, Windows 11 build 26300 */
+const struct gb_ps_layout gb_ps_layout = {
+	.kthread_size                              = 0x4c0,
+	.kthread_initial_stack                     = 0x028,
+	.kthread_stack_limit                       = 0x030,
+	.kthread_stack_base                        = 0x038,
+	.kthread_misc_flags                        = 0x074,
+	.kthread_apc_state                         = 0x098,
+	.kthread_teb                               = 0x0f0,
+	.kthread_state                             = 0x184,
+	.kthread_win32_thread                      = 0x1c8,
+	.kthread_process                           = 0x220,
+	.kthread_previous_mode                     = 0x232,
+	.kthread_base_priority                     = 0x233,
+	.kthread_priority                          = 0x0c3,
+	.ethread_size                              = 0x798,
+	.ethread_create_time                       = 0x4c0,
+	.ethread_exit_time                         = 0x4c8,
+	.ethread_start_address                     = 0x4e0,
+	.ethread_cid                               = 0x508,
+	.ethread_win32_start_address               = 0x560,
+	.ethread_thread_list_entry                 = 0x578,
+	.ethread_cross_thread_flags                = 0x5a0,
+	.ethread_exit_status                       = 0x5d8,
+	.kprocess_thread_list_head                 = 0x030,
+	.kprocess_base_priority                    = 0x090,
+	.eprocess_size                             = 0x840,
+	.eprocess_unique_process_id                = 0x1d0,
+	.eprocess_active_process_links             = 0x1d8,
+	.eprocess_flags                            = 0x1f4,
+	.eprocess_create_time                      = 0x1f8,
+	.eprocess_win32_process                    = 0x298,
+	.eprocess_section_base_address             = 0x2b0,
+	.eprocess_win32_window_station             = 0x2c8,
+	.eprocess_inherited_from_unique_process_id = 0x2d0,
+	.eprocess_peb                              = 0x2e0,
+	.eprocess_image_file_name                  = 0x338,
+	.eprocess_thread_list_head                 = 0x370,
+	.eprocess_active_threads                   = 0x380,
+	.eprocess_exit_status                      = 0x554,
+	.eprocess_exit_time                        = 0x5c0,
+	.eprocess_sequence_number                  = 0x678,
+	.eprocess_dxg_process                      = 0x6e0,
+	.eprocess_machine                          = 0x6ec,
+};
+
+#define L gb_ps_layout
+
+/* The Windows object header in front of every object body */
+#define GB_OBJECT_HEADER_SIZE 0x30
+
+/* KTHREAD.ApcState: ApcListHead[2] (two LIST_ENTRYs), then Process */
+#define GB_APC_STATE_LIST_COUNT 2
+#define GB_APC_STATE_PROCESS    0x20
+
+/* KTHREAD.MiscFlags and ETHREAD.CrossThreadFlags bits */
+#define GB_KTHREAD_MISC_SYSTEM_THREAD  BIT(10)
+#define GB_KTHREAD_MISC_APC_QUEUEABLE  BIT(14)
+#define GB_ETHREAD_CROSS_TERMINATED    BIT(0)
+#define GB_ETHREAD_CROSS_INSERTED      BIT(1)
+
+/* EPROCESS.Flags bits */
+#define GB_EPROCESS_FLAG_EXITING BIT(2)
+
+/* KTHREAD_STATE Running */
+#define GB_KTHREAD_STATE_RUNNING 2
+
+/* Normal thread and process priority */
+#define GB_PS_NORMAL_PRIORITY 8
+
+/* IMAGE_FILE_MACHINE_AMD64 */
+#define GB_PS_MACHINE_AMD64 0x8664
+
+/* Seconds between 1601-01-01 and 1970-01-01, in 100 ns units */
+#define GB_PS_NT_EPOCH_BIAS_100NS 116444736000000000ULL
+#define GB_PS_NS_PER_100NS        100ULL
+
+/* Sweep dead tasks after this many object creations */
+#define GB_PS_REAP_INTERVAL 64
+
+#define GB_PS_HASH_BITS 9
+
+struct gb_ps_object {
+	struct hlist_node    by_body;  /* until the object is freed */
+	struct hlist_node    by_pid;   /* while its task exists */
+	struct rcu_head      rcu;
+	refcount_t           refs;
+	struct pid          *pid;      /* NULL for the System process */
+	struct gb_ps_object *process;  /* threads: the owning process, referenced */
+	struct gb_ps_object *reap_next;
+	bool                 is_process;
+	bool                 pid_hashed;
+	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
+	u8                   body[] __aligned(16);
+};
+
+static DEFINE_SPINLOCK(gb_ps_lock);
+static DEFINE_HASHTABLE(gb_ps_by_body, GB_PS_HASH_BITS);
+static DEFINE_HASHTABLE(gb_ps_by_tid, GB_PS_HASH_BITS);
+static DEFINE_HASHTABLE(gb_ps_by_tgid, GB_PS_HASH_BITS);
+static struct gb_ps_object *gb_ps_system;
+static atomic_t gb_ps_created = ATOMIC_INIT(0);
+static atomic64_t gb_ps_sequence = ATOMIC64_INIT(0);
+
+static gfp_t gb_ps_gfp(void)
+{
+	return (in_atomic() || irqs_disabled()) ? GFP_ATOMIC : GFP_KERNEL;
+}
+
+static void *gb_ps_at(struct gb_ps_object *obj, u32 offset)
+{
+	return obj->body + offset;
+}
+
+static void gb_ps_init_list(struct gb_ps_object *obj, u32 offset)
+{
+	LIST_ENTRY *head = gb_ps_at(obj, offset);
+
+	head->Flink = head;
+	head->Blink = head;
+}
+
+static void gb_ps_list_insert_tail(LIST_ENTRY *head, LIST_ENTRY *entry)
+{
+	LIST_ENTRY *last = head->Blink;
+
+	entry->Flink = head;
+	entry->Blink = last;
+	last->Flink = entry;
+	head->Blink = entry;
+}
+
+static void gb_ps_list_remove(LIST_ENTRY *entry)
+{
+	entry->Blink->Flink = entry->Flink;
+	entry->Flink->Blink = entry->Blink;
+	entry->Flink = entry;
+	entry->Blink = entry;
+}
+
+static u64 gb_ps_nt_time_now(void)
+{
+	return ktime_get_real_ns() / GB_PS_NS_PER_100NS + GB_PS_NT_EPOCH_BIAS_100NS;
+}
+
+/* Windows system time at which a task started */
+static u64 gb_ps_task_start_time(struct task_struct *task)
+{
+	u64 age_ns = ktime_get_boottime_ns() - task->start_boottime;
+
+	return gb_ps_nt_time_now() - age_ns / GB_PS_NS_PER_100NS;
+}
+
+static struct gb_ps_object *gb_ps_from_body(const void *body)
+{
+	struct gb_ps_object *obj;
+
+	if (!body)
+		return NULL;
+	hash_for_each_possible_rcu(gb_ps_by_body, obj, by_body, (unsigned long)body) {
+		if (obj->body == body)
+			return obj;
+	}
+	return NULL;
+}
+
+static struct gb_ps_object *gb_ps_find_pid(bool process, struct pid *pid)
+{
+	struct gb_ps_object *obj;
+
+	if (process) {
+		hash_for_each_possible_rcu(gb_ps_by_tgid, obj, by_pid, (unsigned long)pid) {
+			if (obj->pid == pid && READ_ONCE(obj->pid_hashed))
+				return obj;
+		}
+	} else {
+		hash_for_each_possible_rcu(gb_ps_by_tid, obj, by_pid, (unsigned long)pid) {
+			if (obj->pid == pid && READ_ONCE(obj->pid_hashed))
+				return obj;
+		}
+	}
+	return NULL;
+}
+
+static void gb_ps_free_rcu(struct rcu_head *head)
+{
+	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
+
+	put_pid(obj->pid);
+	kfree(obj);
+}
+
+static void gb_ps_put(struct gb_ps_object *obj)
+{
+	struct gb_ps_object *process;
+	unsigned long flags;
+
+	if (!refcount_dec_and_test(&obj->refs))
+		return;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	hash_del_rcu(&obj->by_body);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	process = obj->process;
+	call_rcu(&obj->rcu, gb_ps_free_rcu);
+	if (process)
+		gb_ps_put(process);
+}
+
+static struct gb_ps_object *gb_ps_alloc(bool process)
+{
+	u32 body_size = process ? L.eprocess_size : L.ethread_size;
+	struct gb_ps_object *obj;
+
+	obj = kzalloc(sizeof(*obj) + body_size, gb_ps_gfp());
+	if (!obj)
+		return NULL;
+	refcount_set(&obj->refs, 1);
+	obj->is_process = process;
+	return obj;
+}
+
+static void gb_ps_set_image_file_name(struct gb_ps_object *proc, const char *name)
+{
+	char *dst = gb_ps_at(proc, L.eprocess_image_file_name);
+
+	memset(dst, 0, GB_PS_IMAGE_FILE_NAME_LEN + 1);
+	strscpy(dst, name, GB_PS_IMAGE_FILE_NAME_LEN + 1);
+}
+
+static void gb_ps_init_process_body(struct gb_ps_object *proc, u64 process_id,
+				    u64 parent_id, u64 create_time, const char *name)
+{
+	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)proc->body;
+
+	hdr->Type = ProcessObject;
+	gb_ps_init_list(proc, offsetof(DISPATCHER_HEADER, WaitListHead));
+	gb_ps_init_list(proc, L.kprocess_thread_list_head);
+	*(s8 *)gb_ps_at(proc, L.kprocess_base_priority) = GB_PS_NORMAL_PRIORITY;
+
+	*(u64 *)gb_ps_at(proc, L.eprocess_unique_process_id) = process_id;
+	gb_ps_init_list(proc, L.eprocess_active_process_links);
+	*(u64 *)gb_ps_at(proc, L.eprocess_create_time) = create_time;
+	*(u64 *)gb_ps_at(proc, L.eprocess_inherited_from_unique_process_id) = parent_id;
+	gb_ps_set_image_file_name(proc, name);
+	gb_ps_init_list(proc, L.eprocess_thread_list_head);
+	*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) = STATUS_PENDING;
+	*(u64 *)gb_ps_at(proc, L.eprocess_sequence_number) =
+		(u64)atomic64_inc_return(&gb_ps_sequence);
+	*(u16 *)gb_ps_at(proc, L.eprocess_machine) = GB_PS_MACHINE_AMD64;
+}
+
+static void gb_ps_mark_process_exited(struct gb_ps_object *proc)
+{
+	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)proc->body;
+
+	*(u32 *)gb_ps_at(proc, L.eprocess_flags) |= GB_EPROCESS_FLAG_EXITING;
+	*(u64 *)gb_ps_at(proc, L.eprocess_exit_time) = gb_ps_nt_time_now();
+	if (*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) == STATUS_PENDING)
+		*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) = STATUS_SUCCESS;
+	WRITE_ONCE(hdr->SignalState, 1);
+}
+
+static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS status)
+{
+	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)thread->body;
+
+	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = status;
+	*(u64 *)gb_ps_at(thread, L.ethread_exit_time) = gb_ps_nt_time_now();
+	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) |= GB_ETHREAD_CROSS_TERMINATED;
+	WRITE_ONCE(hdr->SignalState, 1);
+}
+
+static void gb_ps_maybe_reap(void)
+{
+	if (atomic_inc_return(&gb_ps_created) % GB_PS_REAP_INTERVAL == 0 &&
+	    !in_atomic() && !irqs_disabled())
+		gb_ps_reap();
+}
+
+/* Find an object by pid and take a reference, under RCU. */
+static struct gb_ps_object *gb_ps_find_pid_get(bool process, struct pid *pid)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_find_pid(process, pid);
+	if (obj && !refcount_inc_not_zero(&obj->refs))
+		obj = NULL;
+	rcu_read_unlock();
+	return obj;
+}
+
+/* The process object of a user thread group, created on first use; referenced. */
+static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
+{
+	struct pid *tgid = task_tgid(task);
+	struct gb_ps_object *proc, *existing;
+	unsigned long flags;
+	u64 parent_id;
+
+	proc = gb_ps_find_pid_get(true, tgid);
+	if (proc)
+		return proc;
+
+	proc = gb_ps_alloc(true);
+	if (!proc)
+		return NULL;
+	/* One reference for the table, one for the caller */
+	refcount_set(&proc->refs, 2);
+	proc->pid = get_pid(tgid);
+
+	rcu_read_lock();
+	parent_id = (u64)task_tgid_vnr(rcu_dereference(task->real_parent));
+	rcu_read_unlock();
+	gb_ps_init_process_body(proc, (u64)pid_vnr(tgid), parent_id,
+				gb_ps_task_start_time(task->group_leader), task->group_leader->comm);
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	existing = gb_ps_find_pid(true, tgid);
+	if (existing) {
+		/* Hashed under the lock, so the table still holds its reference */
+		refcount_inc(&existing->refs);
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		put_pid(proc->pid);
+		kfree(proc);
+		return existing;
+	}
+	proc->pid_hashed = true;
+	hash_add_rcu(gb_ps_by_tgid, &proc->by_pid, (unsigned long)tgid);
+	hash_add_rcu(gb_ps_by_body, &proc->by_body, (unsigned long)proc->body);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	gb_ps_maybe_reap();
+	return proc;
+}
+
+static void gb_ps_init_thread_body(struct gb_ps_object *thread, struct task_struct *task,
+				   struct gb_ps_object *proc)
+{
+	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)thread->body;
+	bool system = task->flags & PF_KTHREAD;
+	u64 stack_limit = (u64)(uintptr_t)task_stack_page(task);
+	u64 stack_base = stack_limit + THREAD_SIZE;
+	u32 misc = GB_KTHREAD_MISC_APC_QUEUEABLE;
+	CLIENT_ID *cid = gb_ps_at(thread, L.ethread_cid);
+	int i;
+
+	hdr->Type = ThreadObject;
+	gb_ps_init_list(thread, offsetof(DISPATCHER_HEADER, WaitListHead));
+	*(u64 *)gb_ps_at(thread, L.kthread_initial_stack) = stack_base;
+	*(u64 *)gb_ps_at(thread, L.kthread_stack_limit) = stack_limit;
+	*(u64 *)gb_ps_at(thread, L.kthread_stack_base) = stack_base;
+	if (system)
+		misc |= GB_KTHREAD_MISC_SYSTEM_THREAD;
+	*(u32 *)gb_ps_at(thread, L.kthread_misc_flags) = misc;
+	for (i = 0; i < GB_APC_STATE_LIST_COUNT; i++)
+		gb_ps_init_list(thread, L.kthread_apc_state + i * sizeof(LIST_ENTRY));
+	*(void **)gb_ps_at(thread, L.kthread_apc_state + GB_APC_STATE_PROCESS) = proc->body;
+	*(u8 *)gb_ps_at(thread, L.kthread_state) = GB_KTHREAD_STATE_RUNNING;
+	*(void **)gb_ps_at(thread, L.kthread_process) = proc->body;
+	*(s8 *)gb_ps_at(thread, L.kthread_previous_mode) = system ? KernelMode : UserMode;
+	*(s8 *)gb_ps_at(thread, L.kthread_base_priority) = GB_PS_NORMAL_PRIORITY;
+	*(s8 *)gb_ps_at(thread, L.kthread_priority) = GB_PS_NORMAL_PRIORITY;
+
+	*(u64 *)gb_ps_at(thread, L.ethread_create_time) = gb_ps_task_start_time(task);
+	cid->UniqueProcess = (HANDLE)(uintptr_t)
+		*(u64 *)gb_ps_at(proc, L.eprocess_unique_process_id);
+	cid->UniqueThread = (HANDLE)(uintptr_t)pid_vnr(thread->pid);
+	gb_ps_init_list(thread, L.ethread_thread_list_entry);
+	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) = GB_ETHREAD_CROSS_INSERTED;
+	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = STATUS_PENDING;
+}
+
+/* The thread object of a task, created on first use; referenced. */
+static struct gb_ps_object *gb_ps_thread_get(struct task_struct *task)
+{
+	struct pid *tid = task_pid(task);
+	struct gb_ps_object *thread, *proc, *existing;
+	unsigned long flags;
+
+	thread = gb_ps_find_pid_get(false, tid);
+	if (thread)
+		return thread;
+
+	if (task->flags & PF_KTHREAD) {
+		proc = gb_ps_system;
+		refcount_inc(&proc->refs);
+	} else {
+		proc = gb_ps_user_process_get(task);
+		if (!proc)
+			return NULL;
+	}
+	thread = gb_ps_alloc(false);
+	if (!thread) {
+		gb_ps_put(proc);
+		return NULL;
+	}
+	/* One reference for the table, one for the caller */
+	refcount_set(&thread->refs, 2);
+	thread->pid = get_pid(tid);
+	gb_ps_init_thread_body(thread, task, proc);
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	existing = gb_ps_find_pid(false, tid);
+	if (existing) {
+		refcount_inc(&existing->refs);
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		put_pid(thread->pid);
+		kfree(thread);
+		gb_ps_put(proc);
+		return existing;
+	}
+	/* The thread keeps the caller's process reference */
+	thread->process = proc;
+	gb_ps_list_insert_tail(gb_ps_at(proc, L.eprocess_thread_list_head),
+			       gb_ps_at(thread, L.ethread_thread_list_entry));
+	(*(u32 *)gb_ps_at(proc, L.eprocess_active_threads))++;
+	thread->pid_hashed = true;
+	hash_add_rcu(gb_ps_by_tid, &thread->by_pid, (unsigned long)tid);
+	hash_add_rcu(gb_ps_by_body, &thread->by_body, (unsigned long)thread->body);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	gb_ps_maybe_reap();
+	return thread;
+}
+
+PETHREAD gb_ps_reference_thread_of_task(struct task_struct *task)
+{
+	struct gb_ps_object *thread = task ? gb_ps_thread_get(task) : NULL;
+
+	return thread ? (PETHREAD)thread->body : NULL;
+}
+
+PEPROCESS gb_ps_reference_process_of_task(struct task_struct *task)
+{
+	struct gb_ps_object *proc;
+
+	if (!task)
+		return NULL;
+	if (task->flags & PF_KTHREAD) {
+		refcount_inc(&gb_ps_system->refs);
+		return (PEPROCESS)gb_ps_system->body;
+	}
+	proc = gb_ps_user_process_get(task);
+	return proc ? (PEPROCESS)proc->body : NULL;
+}
+
+/*
+ * The unreferenced variants: the table keeps the objects alive as long as the
+ * task exists, which always holds for the calling task.
+ */
+PETHREAD gb_ps_thread_of_task(struct task_struct *task)
+{
+	PETHREAD thread = gb_ps_reference_thread_of_task(task);
+
+	if (thread)
+		gb_ps_dereference(thread);
+	return thread;
+}
+
+PEPROCESS gb_ps_process_of_task(struct task_struct *task)
+{
+	PEPROCESS process = gb_ps_reference_process_of_task(task);
+
+	if (process)
+		gb_ps_dereference(process);
+	return process;
+}
+
+PETHREAD gb_ps_current_thread(void)
+{
+	struct gb_ps_object *thread;
+
+	/* Fast path: the calling task's object exists and cannot go away under it */
+	rcu_read_lock();
+	thread = gb_ps_find_pid(false, task_pid(current));
+	rcu_read_unlock();
+	if (likely(thread))
+		return (PETHREAD)thread->body;
+	return gb_ps_thread_of_task(current);
+}
+
+/* Like PsGetCurrentProcess: the process the thread is attached to */
+PEPROCESS gb_ps_current_process(void)
+{
+	PETHREAD thread = gb_ps_current_thread();
+
+	return thread ? gb_ps_thread_apc_process(thread) : NULL;
+}
+
+PEPROCESS gb_ps_system_process(void)
+{
+	return (PEPROCESS)gb_ps_system->body;
+}
+
+PETHREAD gb_ps_lookup_thread(HANDLE thread_id)
+{
+	pid_t nr = (pid_t)(uintptr_t)thread_id;
+	struct task_struct *task;
+	struct gb_ps_object *thread;
+	struct pid *pid;
+
+	if (nr <= 0)
+		return NULL;
+	pid = find_get_pid(nr);
+	if (!pid)
+		return NULL;
+	task = get_pid_task(pid, PIDTYPE_PID);
+	put_pid(pid);
+	if (!task)
+		return NULL;
+	thread = gb_ps_thread_get(task);
+	put_task_struct(task);
+	return thread ? (PETHREAD)thread->body : NULL;
+}
+
+PEPROCESS gb_ps_lookup_process(HANDLE process_id)
+{
+	pid_t nr = (pid_t)(uintptr_t)process_id;
+	struct task_struct *task;
+	struct gb_ps_object *proc = NULL;
+	struct pid *pid;
+
+	if (nr == GB_PS_SYSTEM_PROCESS_ID) {
+		refcount_inc(&gb_ps_system->refs);
+		return (PEPROCESS)gb_ps_system->body;
+	}
+	if (nr <= 0)
+		return NULL;
+	pid = find_get_pid(nr);
+	if (!pid)
+		return NULL;
+	task = get_pid_task(pid, PIDTYPE_TGID);
+	put_pid(pid);
+	if (!task)
+		return NULL;
+	/* Linux kernel threads are part of the System process, not processes of their own */
+	if (!(task->flags & PF_KTHREAD))
+		proc = gb_ps_user_process_get(task);
+	put_task_struct(task);
+	return proc ? (PEPROCESS)proc->body : NULL;
+}
+
+bool gb_ps_is_thread(const void *object)
+{
+	struct gb_ps_object *obj;
+	bool res;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	res = obj && !obj->is_process;
+	rcu_read_unlock();
+	return res;
+}
+
+bool gb_ps_is_process(const void *object)
+{
+	struct gb_ps_object *obj;
+	bool res;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	res = obj && obj->is_process;
+	rcu_read_unlock();
+	return res;
+}
+
+bool gb_ps_reference(PVOID object)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	if (obj && !refcount_inc_not_zero(&obj->refs))
+		WARN_ONCE(1, "glassbone: reference to a freed NT object %px\n", object);
+	rcu_read_unlock();
+	return obj != NULL;
+}
+
+bool gb_ps_dereference(PVOID object)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	rcu_read_unlock();
+	if (!obj)
+		return false;
+	/* The caller's reference keeps the object alive until this put */
+	gb_ps_put(obj);
+	return true;
+}
+
+struct task_struct *gb_ps_get_task(PVOID object)
+{
+	struct gb_ps_object *obj;
+	struct task_struct *task = NULL;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	if (obj && obj->pid)
+		task = get_pid_task(obj->pid, obj->is_process ? PIDTYPE_TGID : PIDTYPE_PID);
+	rcu_read_unlock();
+	return task;
+}
+
+PEPROCESS gb_ps_thread_process(PETHREAD thread)
+{
+	if (!thread)
+		return NULL;
+	return *(PEPROCESS *)gb_ps_field(thread, L.kthread_process);
+}
+
+PEPROCESS gb_ps_thread_apc_process(PETHREAD thread)
+{
+	if (!thread)
+		return NULL;
+	return *(PEPROCESS *)gb_ps_field(thread, L.kthread_apc_state + GB_APC_STATE_PROCESS);
+}
+
+void gb_ps_set_thread_apc_process(PETHREAD thread, PEPROCESS process)
+{
+	if (thread)
+		WRITE_ONCE(*(PEPROCESS *)gb_ps_field(thread, L.kthread_apc_state +
+						      GB_APC_STATE_PROCESS), process);
+}
+
+HANDLE gb_ps_thread_process_id(PETHREAD thread)
+{
+	if (!thread)
+		return NULL;
+	return ((CLIENT_ID *)gb_ps_field(thread, L.ethread_cid))->UniqueProcess;
+}
+
+HANDLE gb_ps_thread_id(PETHREAD thread)
+{
+	if (!thread)
+		return NULL;
+	return ((CLIENT_ID *)gb_ps_field(thread, L.ethread_cid))->UniqueThread;
+}
+
+HANDLE gb_ps_process_id(PEPROCESS process)
+{
+	if (!process)
+		return NULL;
+	return (HANDLE)(uintptr_t)*(u64 *)gb_ps_field(process, L.eprocess_unique_process_id);
+}
+
+bool gb_ps_is_system_thread(PETHREAD thread)
+{
+	return thread &&
+	       (*(u32 *)gb_ps_field(thread, L.kthread_misc_flags) & GB_KTHREAD_MISC_SYSTEM_THREAD);
+}
+
+bool gb_ps_signaled(PVOID object)
+{
+	DISPATCHER_HEADER *hdr = object;
+	struct gb_ps_object *obj;
+	bool gone = false;
+
+	if (!object)
+		return false;
+	if (READ_ONCE(hdr->SignalState) > 0)
+		return true;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	if (obj && obj->pid)
+		gone = !pid_task(obj->pid, obj->is_process ? PIDTYPE_TGID : PIDTYPE_PID);
+	rcu_read_unlock();
+	if (!gone)
+		return false;
+
+	/* The task is gone: the sweep marks its objects as terminated */
+	gb_ps_reap();
+	return READ_ONCE(hdr->SignalState) > 0;
+}
+
+void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process)
+		gb_ps_mark_thread_exited(obj, status);
+	rcu_read_unlock();
+}
+
+void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_name)
+{
+	PEPROCESS process = gb_ps_current_process();
+
+	if (!process || process == gb_ps_system_process())
+		return;
+	*(u64 *)gb_ps_field(process, L.eprocess_peb) = peb;
+	*(u64 *)gb_ps_field(process, L.eprocess_section_base_address) = image_base;
+	if (image_name && image_name[0]) {
+		struct gb_ps_object *proc;
+
+		rcu_read_lock();
+		proc = gb_ps_from_body(process);
+		if (proc)
+			gb_ps_set_image_file_name(proc, image_name);
+		rcu_read_unlock();
+	}
+}
+
+/* Unhash one object whose task is gone; called with gb_ps_lock held. */
+static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
+{
+	WRITE_ONCE(obj->pid_hashed, false);
+	hash_del_rcu(&obj->by_pid);
+	if (obj->is_process) {
+		gb_ps_mark_process_exited(obj);
+	} else {
+		if (*(s32 *)gb_ps_at(obj, L.ethread_exit_status) == STATUS_PENDING)
+			gb_ps_mark_thread_exited(obj, STATUS_SUCCESS);
+		gb_ps_list_remove(gb_ps_at(obj, L.ethread_thread_list_entry));
+		(*(u32 *)gb_ps_at(obj->process, L.eprocess_active_threads))--;
+	}
+	obj->reap_next = *victims;
+	*victims = obj;
+}
+
+void gb_ps_reap(void)
+{
+	struct gb_ps_object *obj, *victims = NULL;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	int bkt;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	rcu_read_lock();
+	hash_for_each_safe(gb_ps_by_tid, bkt, tmp, obj, by_pid) {
+		if (!pid_task(obj->pid, PIDTYPE_PID))
+			gb_ps_unhash_locked(obj, &victims);
+	}
+	hash_for_each_safe(gb_ps_by_tgid, bkt, tmp, obj, by_pid) {
+		if (!pid_task(obj->pid, PIDTYPE_TGID))
+			gb_ps_unhash_locked(obj, &victims);
+	}
+	rcu_read_unlock();
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	while (victims) {
+		obj = victims;
+		victims = obj->reap_next;
+		gb_ps_put(obj);
+	}
+}
+
+int gb_ps_init(void)
+{
+	gb_ps_system = gb_ps_alloc(true);
+	if (!gb_ps_system)
+		return -ENOMEM;
+	gb_ps_init_process_body(gb_ps_system, GB_PS_SYSTEM_PROCESS_ID, 0,
+				gb_ps_task_start_time(&init_task), "System");
+	hash_add_rcu(gb_ps_by_body, &gb_ps_system->by_body, (unsigned long)gb_ps_system->body);
+	return 0;
+}
+
+void gb_ps_exit(void)
+{
+	struct gb_ps_object *obj;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	int bkt;
+
+	/* All drivers are gone: free every object regardless of outstanding references. */
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	hash_for_each_safe(gb_ps_by_body, bkt, tmp, obj, by_body) {
+		hash_del_rcu(&obj->by_body);
+		if (obj->pid_hashed)
+			hash_del_rcu(&obj->by_pid);
+		call_rcu(&obj->rcu, gb_ps_free_rcu);
+	}
+	gb_ps_system = NULL;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	rcu_barrier();
+}

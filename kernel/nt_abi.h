@@ -123,7 +123,9 @@ typedef union _LARGE_INTEGER {
 #define NotificationEvent               0
 #define SynchronizationEvent            1
 #define MutantObject                    2
+#define ProcessObject                   3
 #define SemaphoreObject                 5
+#define ThreadObject                    6
 #define TimerNotificationObject         8
 #define TimerSynchronizationObject      9
 

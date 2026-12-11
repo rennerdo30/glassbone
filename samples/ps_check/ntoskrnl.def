@@ -1,0 +1,23 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrint
+    PsGetCurrentThread
+    PsGetCurrentProcess
+    PsGetCurrentThreadId
+    PsGetCurrentProcessId
+    PsGetThreadId
+    PsGetProcessId
+    PsGetThreadProcess
+    PsIsSystemThread
+    PsGetThreadExitStatus
+    PsLookupProcessByProcessId
+    PsLookupThreadByThreadId
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    KeWaitForSingleObject
+    KeStackAttachProcess
+    KeUnstackDetachProcess
+    ZwClose
+    PsInitialSystemProcess DATA

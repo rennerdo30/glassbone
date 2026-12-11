@@ -43,6 +43,7 @@
 
 #include "nt_abi.h"
 #include "nt_exports.h"
+#include "nt_ps.h"
 #include "driver_host.h"
 
 /* Portable Linux 6.x / 7.x timer helpers */
@@ -100,18 +101,7 @@ static struct workqueue_struct *gb_dpc_wq;
 /* Per-CPU logical IRQL state (kept non-atomic-safe for sleeping helpers) */
 static DEFINE_PER_CPU(KIRQL, gb_cpu_irql);
 
-/* Tracked task_struct references handed out by PsLookup* / ObRef* */
-struct gb_task_ref {
-	struct list_head    list;
-	struct task_struct *task;
-	u32                 refs;
-};
-
-static DEFINE_SPINLOCK(gb_task_ref_lock);
-static LIST_HEAD(gb_task_refs);
-
 /* Tracked kernel handles (ZwOpenProcess, PsCreateSystemThread, ZwCreateFile, ZwOpenKey) */
-#define GB_KOBJ_STHREAD_MAGIC 0x47425354U /* 'GBST' */
 #define GB_KOBJ_REGKEY_MAGIC  0x4742524BU /* 'GBRK' */
 
 enum gb_khandle_kind {
@@ -124,12 +114,13 @@ enum gb_khandle_kind {
 	GB_KHND_SECTION,
 };
 
+/* Bookkeeping of a PsCreateSystemThread thread; drivers see its ETHREAD. */
 struct gb_sys_thread {
-	u32                      magic; /* GB_KOBJ_MAGIC */
 	refcount_t               refcnt;
 	struct list_head         list;
 	struct gb_loaded_driver *owner;
 	struct task_struct      *kthread;
+	PETHREAD                 ethread; /* referenced */
 	PKSTART_ROUTINE          start_routine;
 	PVOID                    start_context;
 	struct completion        done;
@@ -147,8 +138,7 @@ struct gb_khandle_entry {
 	u64                      handle;
 	enum gb_khandle_kind     kind;
 	struct gb_loaded_driver *owner;
-	struct task_struct      *task;
-	struct gb_sys_thread    *sthread;
+	PVOID                    object; /* GB_KHND_PROCESS / _THREAD: referenced NT object */
 	struct file             *filp;
 	struct gb_reg_key       *regkey;
 	PKEVENT                  kevent;
@@ -277,6 +267,7 @@ struct gb_attach_frame {
 	struct task_struct *caller;
 	struct task_struct *target;
 	struct mm_struct   *target_mm;
+	PKAPC_STATE         apc_state; /* the caller's, identifies the frame */
 	bool                used_kthread_mm;
 };
 
@@ -392,6 +383,7 @@ int gb_nt_register_process(const struct gb_register_process *req)
 	}
 	list_add_tail(&wp->list, &gb_win_procs);
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	gb_ps_set_current_process_image(req->peb_addr, req->image_base, wp->image_basename);
 
 	rcu_read_lock();
 	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
@@ -441,7 +433,7 @@ int gb_nt_register_process(const struct gb_register_process *req)
 						       1ULL);
 				} else {
 					gb_win64_call3(snaps[i].routine,
-						       (u64)(uintptr_t)current->group_leader,
+						       (u64)(uintptr_t)gb_ps_current_process(),
 						       (u64)(uintptr_t)tgid,
 						       (u64)(uintptr_t)&info);
 				}
@@ -528,7 +520,7 @@ void gb_nt_unregister_current_process(void)
 				       0ULL);
 		} else {
 			gb_win64_call3(snaps[i].routine,
-				       (u64)(uintptr_t)current->group_leader,
+				       (u64)(uintptr_t)gb_ps_current_process(),
 				       (u64)(uintptr_t)tgid,
 				       0ULL);
 		}
@@ -598,105 +590,24 @@ static WCHAR gb_upcase_wchar(WCHAR c)
 	return c;
 }
 
-/* ---------------- Task Refcount & Kernel Handle Helpers ---------------- */
-
-static void gb_task_ref_record(struct task_struct *task)
-{
-	struct gb_task_ref *rec;
-	unsigned long flags;
-
-	if (!task)
-		return;
-
-	spin_lock_irqsave(&gb_task_ref_lock, flags);
-	list_for_each_entry(rec, &gb_task_refs, list) {
-		if (rec->task == task) {
-			rec->refs++;
-			spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-			return;
-		}
-	}
-	spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-
-	rec = kmalloc(sizeof(*rec), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
-	if (!rec)
-		return;
-	rec->task = task;
-	rec->refs = 1;
-
-	spin_lock_irqsave(&gb_task_ref_lock, flags);
-	{
-		struct gb_task_ref *iter;
-
-		list_for_each_entry(iter, &gb_task_refs, list) {
-			if (iter->task == task) {
-				iter->refs++;
-				spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-				kfree(rec);
-				return;
-			}
-		}
-		list_add(&rec->list, &gb_task_refs);
-	}
-	spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-}
-
-static bool gb_task_ref_release(PVOID obj)
-{
-	struct gb_task_ref *rec, *tmp;
-	struct task_struct *to_put = NULL;
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_task_ref_lock, flags);
-	list_for_each_entry_safe(rec, tmp, &gb_task_refs, list) {
-		if ((PVOID)rec->task == obj) {
-			to_put = rec->task;
-			rec->refs--;
-			if (rec->refs == 0) {
-				list_del(&rec->list);
-				kfree(rec);
-			}
-			spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-			put_task_struct(to_put);
-			return true;
-		}
-	}
-	spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-	return false;
-}
-
-static bool gb_task_ref_inc_if_tracked(PVOID obj)
-{
-	struct gb_task_ref *rec;
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_task_ref_lock, flags);
-	list_for_each_entry(rec, &gb_task_refs, list) {
-		if ((PVOID)rec->task == obj) {
-			get_task_struct(rec->task);
-			rec->refs++;
-			spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-			return true;
-		}
-	}
-	spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-	return false;
-}
+/* ---------------- Kernel Handle Helpers ---------------- */
 
 static void gb_sthread_put(struct gb_sys_thread *st)
 {
 	if (!st)
 		return;
 	if (refcount_dec_and_test(&st->refcnt)) {
+		if (st->ethread)
+			gb_ps_dereference(st->ethread);
 		if (st->kthread)
 			put_task_struct(st->kthread);
 		kfree(st);
 	}
 }
 
+/* `object` is a referenced NT process or thread object; the handle takes over the reference. */
 static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
-			       struct task_struct *task,
-			       struct gb_sys_thread *sthread,
+			       PVOID object,
 			       struct file *filp,
 			       struct gb_reg_key *regkey)
 {
@@ -710,8 +621,7 @@ static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
 
 	ent->kind = kind;
 	ent->owner = gb_current_driver();
-	ent->task = task;
-	ent->sthread = sthread;
+	ent->object = object;
 	ent->filp = filp;
 	ent->regkey = regkey;
 
@@ -743,12 +653,9 @@ static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
 		return;
 	switch (ent->kind) {
 	case GB_KHND_PROCESS:
-		if (ent->task)
-			put_task_struct(ent->task);
-		break;
 	case GB_KHND_THREAD:
-		if (ent->sthread)
-			gb_sthread_put(ent->sthread);
+		if (ent->object)
+			gb_ps_dereference(ent->object);
 		break;
 	case GB_KHND_FILE:
 		if (ent->filp)
@@ -1415,226 +1322,151 @@ static void NTAPI nt_ObUnRegisterCallbacks(PVOID reg_handle)
 
 static PEPROCESS NTAPI nt_PsGetCurrentProcess(void)
 {
-	return (PEPROCESS)current->group_leader;
+	return gb_ps_current_process();
 }
 
 static HANDLE NTAPI nt_PsGetCurrentProcessId(void)
 {
-	return (HANDLE)(uintptr_t)task_tgid_vnr(current);
+	return gb_ps_thread_process_id(gb_ps_current_thread());
 }
 
 static PETHREAD NTAPI nt_PsGetCurrentThread(void)
 {
-	return (PETHREAD)current;
+	return gb_ps_current_thread();
 }
 
 static HANDLE NTAPI nt_PsGetCurrentThreadId(void)
 {
-	return (HANDLE)(uintptr_t)task_pid_vnr(current);
+	return gb_ps_thread_id(gb_ps_current_thread());
 }
 
 static HANDLE NTAPI nt_PsGetProcessId(PEPROCESS process)
 {
-	struct task_struct *task = (struct task_struct *)process;
-
-	if (!task)
-		return NULL;
-	return (HANDLE)(uintptr_t)task_tgid_vnr(task);
+	return gb_ps_process_id(process);
 }
 
 static HANDLE NTAPI nt_PsGetThreadId(PETHREAD thread)
 {
-	struct task_struct *task = (struct task_struct *)thread;
-
-	if (!task)
-		return NULL;
-	return (HANDLE)(uintptr_t)task_pid_vnr(task);
+	return gb_ps_thread_id(thread);
 }
 
 static HANDLE NTAPI nt_PsGetThreadProcessId(PETHREAD thread)
 {
-	struct task_struct *task = (struct task_struct *)thread;
-
-	if (!task)
-		return NULL;
-	return (HANDLE)(uintptr_t)task_tgid_vnr(task);
+	return gb_ps_thread_process_id(thread);
 }
 
 static PEPROCESS NTAPI nt_PsGetThreadProcess(PETHREAD thread)
 {
-	struct task_struct *task = (struct task_struct *)thread;
-
-	if (!task)
-		return NULL;
-	return (PEPROCESS)task->group_leader;
+	return gb_ps_thread_process(thread);
 }
 
 static const char *NTAPI nt_PsGetProcessImageFileName(PEPROCESS process)
 {
-	struct task_struct *task = (struct task_struct *)process;
-
-	if (!task)
+	if (!process)
 		return "";
-	return task->comm;
+	return gb_ps_field(process, gb_ps_layout.eprocess_image_file_name);
+}
+
+/* The Linux thread group id of a process object, for the gbexec registry */
+static pid_t gb_process_tgid(PEPROCESS process)
+{
+	return (pid_t)(uintptr_t)gb_ps_process_id(process);
+}
+
+/*
+ * The referenced Linux task of a process object; NULL means the calling
+ * process. Returns NULL for the System process, which has no user memory.
+ */
+static struct task_struct *gb_process_task_get(PEPROCESS process)
+{
+	if (!process) {
+		get_task_struct(current);
+		return current;
+	}
+	return gb_ps_get_task(process);
 }
 
 static PVOID NTAPI nt_PsGetProcessWow64Process(PEPROCESS process)
 {
-	struct task_struct *task = (struct task_struct *)process;
 	struct gb_win_proc *wp;
 	unsigned long flags;
 	u64 peb32 = 0;
 
-	if (!task)
+	if (!process)
 		return NULL;
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+	wp = gb_win_proc_find_locked(gb_process_tgid(process));
 	if (wp)
 		peb32 = wp->wow64_peb_addr;
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: PsGetProcessWow64Process(pid=%d) -> %#llx\n",
-			task_tgid_vnr(task), (unsigned long long)peb32);
+			gb_process_tgid(process), (unsigned long long)peb32);
 	return (PVOID)(uintptr_t)peb32;
 }
 
 static PVOID NTAPI nt_PsGetProcessPeb(PEPROCESS process)
 {
-	struct task_struct *task = (struct task_struct *)process;
-	struct gb_win_proc *wp;
-	unsigned long flags;
-	u64 peb = 0;
+	u64 peb;
 
-	if (!task)
+	if (!process)
 		return NULL;
-	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
-	if (wp)
-		peb = wp->peb_addr;
-	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	peb = *(u64 *)gb_ps_field(process, gb_ps_layout.eprocess_peb);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: PsGetProcessPeb(pid=%d) -> %#llx\n",
-			task_tgid_vnr(task), (unsigned long long)peb);
+			gb_process_tgid(process), (unsigned long long)peb);
 	return (PVOID)(uintptr_t)peb;
 }
 
 static PVOID NTAPI nt_PsGetProcessSectionBaseAddress(PEPROCESS process)
 {
-	struct task_struct *task = (struct task_struct *)process;
-	struct gb_win_proc *wp;
+	struct task_struct *task;
 	struct mm_struct *mm;
-	unsigned long base = 0;
-	unsigned long flags;
+	unsigned long base;
 
-	if (!task)
+	if (!process)
 		return NULL;
 
-	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
-	if (wp && wp->image_base)
-		base = (unsigned long)wp->image_base;
-	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-	if (base) {
-		if (unlikely(gb_trace_nt))
-			pr_info("glassbone[trace]: PsGetProcessSectionBaseAddress(pid=%d) -> %#lx\n",
-				task_tgid_vnr(task), base);
-		return (PVOID)base;
+	base = *(u64 *)gb_ps_field(process, gb_ps_layout.eprocess_section_base_address);
+	if (!base) {
+		/* Not registered by gbexec: the start of the Linux executable */
+		task = gb_ps_get_task(process);
+		mm = task ? get_task_mm(task) : NULL;
+		if (task)
+			put_task_struct(task);
+		if (!mm)
+			return NULL;
+		base = mm->start_code;
+		mmput(mm);
 	}
-
-	mm = get_task_mm(task);
-	if (!mm)
-		return NULL;
-
-	base = mm->start_code;
-	mmput(mm);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: PsGetProcessSectionBaseAddress(pid=%d) -> %#lx\n",
-			task_tgid_vnr(task), base);
+			gb_process_tgid(process), base);
 	return (PVOID)base;
 }
 
 static NTSTATUS NTAPI nt_PsLookupProcessByProcessId(HANDLE process_id, PEPROCESS *out_proc)
 {
-	struct pid *pid;
-	struct task_struct *task;
-	pid_t nr = (pid_t)(uintptr_t)process_id;
-
 	if (!out_proc)
 		return STATUS_INVALID_PARAMETER;
-	*out_proc = NULL;
-
-	if (nr <= 0)
-		return STATUS_INVALID_CID;
-
-	pid = find_get_pid(nr);
-	if (!pid)
-		return STATUS_INVALID_CID;
-
-	task = get_pid_task(pid, PIDTYPE_TGID);
-	put_pid(pid);
-	if (!task)
-		return STATUS_INVALID_CID;
-
-	gb_task_ref_record(task);
-	*out_proc = (PEPROCESS)task;
-	return STATUS_SUCCESS;
+	*out_proc = gb_ps_lookup_process(process_id);
+	return *out_proc ? STATUS_SUCCESS : STATUS_INVALID_CID;
 }
 
 static NTSTATUS NTAPI nt_PsLookupThreadByThreadId(HANDLE thread_id, PETHREAD *out_thread)
 {
-	struct pid *pid;
-	struct task_struct *task;
-	pid_t nr = (pid_t)(uintptr_t)thread_id;
-
 	if (!out_thread)
 		return STATUS_INVALID_PARAMETER;
-	*out_thread = NULL;
-
-	if (nr <= 0)
-		return STATUS_INVALID_CID;
-
-	pid = find_get_pid(nr);
-	if (!pid)
-		return STATUS_INVALID_CID;
-
-	task = get_pid_task(pid, PIDTYPE_PID);
-	put_pid(pid);
-	if (!task)
-		return STATUS_INVALID_CID;
-
-	gb_task_ref_record(task);
-	*out_thread = (PETHREAD)task;
-	return STATUS_SUCCESS;
+	*out_thread = gb_ps_lookup_thread(thread_id);
+	return *out_thread ? STATUS_SUCCESS : STATUS_INVALID_CID;
 }
 
+/* Process and thread objects are counted; the other objects live as long as their owners. */
 static LONG_PTR NTAPI nt_ObfReferenceObject(PVOID object)
 {
 	if (!object)
 		return 0;
-
-	if (gb_task_ref_inc_if_tracked(object))
-		return 1;
-
-	if (object == (PVOID)current || object == (PVOID)current->group_leader) {
-		struct task_struct *t = (struct task_struct *)object;
-
-		get_task_struct(t);
-		gb_task_ref_record(t);
-		return 1;
-	}
-
-	{
-		u32 magic = 0;
-
-		if (copy_from_kernel_nofault(&magic, object, sizeof(magic)) == 0 &&
-		    magic == GB_KOBJ_STHREAD_MAGIC) {
-			struct gb_sys_thread *st = (struct gb_sys_thread *)object;
-
-			refcount_inc(&st->refcnt);
-			return (LONG_PTR)refcount_read(&st->refcnt);
-		}
-	}
-
+	gb_ps_reference(object);
 	return 1;
 }
 
@@ -1642,22 +1474,7 @@ static LONG_PTR NTAPI nt_ObfDereferenceObject(PVOID object)
 {
 	if (!object)
 		return 0;
-
-	if (gb_task_ref_release(object))
-		return 0;
-
-	{
-		u32 magic = 0;
-
-		if (copy_from_kernel_nofault(&magic, object, sizeof(magic)) == 0 &&
-		    magic == GB_KOBJ_STHREAD_MAGIC) {
-			struct gb_sys_thread *st = (struct gb_sys_thread *)object;
-
-			gb_sthread_put(st);
-			return 0;
-		}
-	}
-
+	gb_ps_dereference(object);
 	return 0;
 }
 
@@ -1683,20 +1500,20 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 
 	/* NtCurrentProcess() == (HANDLE)-1 */
 	if (hv == ~0ULL) {
-		struct task_struct *t = current->group_leader;
+		PEPROCESS process = gb_ps_current_process();
 
-		get_task_struct(t);
-		gb_task_ref_record(t);
-		*out_object = (PVOID)t;
+		if (!process || !gb_ps_reference(process))
+			return STATUS_INSUFFICIENT_RESOURCES;
+		*out_object = process;
 		return STATUS_SUCCESS;
 	}
 	/* NtCurrentThread() == (HANDLE)-2 */
 	if (hv == ~1ULL) {
-		struct task_struct *t = current;
+		PETHREAD thread = gb_ps_current_thread();
 
-		get_task_struct(t);
-		gb_task_ref_record(t);
-		*out_object = (PVOID)t;
+		if (!thread || !gb_ps_reference(thread))
+			return STATUS_INSUFFICIENT_RESOURCES;
+		*out_object = thread;
 		return STATUS_SUCCESS;
 	}
 
@@ -1709,23 +1526,12 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 
 	switch (ent->kind) {
 	case GB_KHND_PROCESS:
-		if (ent->task) {
-			struct task_struct *t = ent->task;
-
-			get_task_struct(t);
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			gb_task_ref_record(t);
-			*out_object = (PVOID)t;
-			return STATUS_SUCCESS;
-		}
-		break;
 	case GB_KHND_THREAD:
-		if (ent->sthread) {
-			struct gb_sys_thread *st = ent->sthread;
+		if (ent->object && gb_ps_reference(ent->object)) {
+			PVOID obj = ent->object;
 
-			refcount_inc(&st->refcnt);
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			*out_object = (PVOID)st;
+			*out_object = obj;
 			return STATUS_SUCCESS;
 		}
 		break;
@@ -1767,8 +1573,9 @@ static NTSTATUS NTAPI nt_MmCopyVirtualMemory(PEPROCESS src_proc,
 					     KPROCESSOR_MODE prev_mode,
 					     PSIZE_T return_size)
 {
-	struct task_struct *src_task = src_proc ? (struct task_struct *)src_proc : current;
-	struct task_struct *dst_task = dst_proc ? (struct task_struct *)dst_proc : current;
+	/* NULL for the System process, which has no user address space */
+	struct task_struct *src_task = gb_process_task_get(src_proc);
+	struct task_struct *dst_task = gb_process_task_get(dst_proc);
 	u8 *bounce;
 	SIZE_T done = 0;
 	SIZE_T chunk_cap = PAGE_SIZE;
@@ -1777,14 +1584,18 @@ static NTSTATUS NTAPI nt_MmCopyVirtualMemory(PEPROCESS src_proc,
 
 	if (return_size)
 		*return_size = 0;
-	if (buf_size == 0)
-		return STATUS_SUCCESS;
-	if (!src_addr || !dst_addr)
-		return STATUS_ACCESS_VIOLATION;
-
-	bounce = kmalloc(chunk_cap, GFP_KERNEL);
-	if (!bounce)
+	bounce = (buf_size && src_addr && dst_addr) ? kmalloc(chunk_cap, GFP_KERNEL) : NULL;
+	if (!bounce) {
+		if (src_task)
+			put_task_struct(src_task);
+		if (dst_task)
+			put_task_struct(dst_task);
+		if (buf_size == 0)
+			return STATUS_SUCCESS;
+		if (!src_addr || !dst_addr)
+			return STATUS_ACCESS_VIOLATION;
 		return STATUS_INSUFFICIENT_RESOURCES;
+	}
 
 	while (done < buf_size) {
 		SIZE_T chunk = min_t(SIZE_T, buf_size - done, chunk_cap);
@@ -1798,6 +1609,8 @@ static NTSTATUS NTAPI nt_MmCopyVirtualMemory(PEPROCESS src_proc,
 				break;
 			nread = (int)chunk;
 		} else {
+			if (!src_task)
+				break;
 			nread = access_process_vm(src_task, s_va, bounce, (int)chunk, 0);
 			if (nread <= 0)
 				break;
@@ -1807,6 +1620,8 @@ static NTSTATUS NTAPI nt_MmCopyVirtualMemory(PEPROCESS src_proc,
 			memcpy((void *)d_va, bounce, (size_t)nread);
 			nwritten = nread;
 		} else {
+			if (!dst_task)
+				break;
 			nwritten = access_process_vm(dst_task, d_va, bounce, nread, FOLL_WRITE);
 			if (nwritten <= 0)
 				break;
@@ -1824,8 +1639,13 @@ static NTSTATUS NTAPI nt_MmCopyVirtualMemory(PEPROCESS src_proc,
 
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: MmCopyVirtualMemory(src=%d:%px dst=%d:%px len=%zu) -> done=%zu\n",
-			task_tgid_vnr(src_task), src_addr, task_tgid_vnr(dst_task), dst_addr,
+			src_task ? task_tgid_vnr(src_task) : 0, src_addr,
+			dst_task ? task_tgid_vnr(dst_task) : 0, dst_addr,
 			(size_t)buf_size, (size_t)done);
+	if (src_task)
+		put_task_struct(src_task);
+	if (dst_task)
+		put_task_struct(dst_task);
 
 	if (done == buf_size)
 		return STATUS_SUCCESS;
@@ -1971,7 +1791,7 @@ static PMDL NTAPI nt_IoAllocateMdl(PVOID va,
 	mdl->StartVa = (PVOID)((unsigned long)va & PAGE_MASK);
 	mdl->ByteOffset = (ULONG)offset_in_page(va);
 	mdl->ByteCount = length;
-	mdl->Process = (PEPROCESS)current->group_leader;
+	mdl->Process = gb_ps_current_process();
 	if (va && gb_is_kernel_va((unsigned long)va)) {
 		mdl->MappedSystemVa = va;
 		mdl->MdlFlags = MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL;
@@ -2209,19 +2029,28 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 
 /* ---------------- System Threads (PsCreateSystemThread / PsTerminateSystemThread) ---------------- */
 
-static int gb_sys_thread_trampoline(void *data)
+/* Marks a system thread as finished: its ETHREAD becomes signaled. */
+static void gb_sys_thread_finish(struct gb_sys_thread *st, NTSTATUS exit_status)
 {
-	struct gb_sys_thread *st = (struct gb_sys_thread *)data;
 	unsigned long flags;
 
-	gb_win64_call1(st->start_routine, (u64)(uintptr_t)st->start_context);
-
 	spin_lock_irqsave(&gb_sthread_lock, flags);
+	st->exit_status = exit_status;
 	st->exited = true;
 	list_del_init(&st->list);
 	spin_unlock_irqrestore(&gb_sthread_lock, flags);
 
+	gb_ps_thread_terminated(st->ethread, exit_status);
 	complete_all(&st->done);
+}
+
+static int gb_sys_thread_trampoline(void *data)
+{
+	struct gb_sys_thread *st = (struct gb_sys_thread *)data;
+
+	gb_win64_call1(st->start_routine, (u64)(uintptr_t)st->start_context);
+
+	gb_sys_thread_finish(st, STATUS_SUCCESS);
 	gb_sthread_put(st);
 	return 0;
 }
@@ -2249,8 +2078,7 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	if (!st)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
-	st->magic = GB_KOBJ_STHREAD_MAGIC;
-	refcount_set(&st->refcnt, 2); /* 1 for kthread trampoline, 1 for caller/handle */
+	refcount_set(&st->refcnt, 1); /* the kthread trampoline's */
 	INIT_LIST_HEAD(&st->list);
 	init_completion(&st->done);
 	st->owner = gb_current_driver();
@@ -2265,6 +2093,16 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 
 	get_task_struct(kt);
 	st->kthread = kt;
+	st->ethread = gb_ps_reference_thread_of_task(kt);
+	if (!st->ethread) {
+		/* Never woken: the trampoline does not run */
+		kthread_stop(kt);
+		gb_sthread_put(st);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	*(PVOID *)gb_ps_field(st->ethread, gb_ps_layout.ethread_start_address) = start_routine;
+	*(PVOID *)gb_ps_field(st->ethread, gb_ps_layout.ethread_win32_start_address) =
+		start_routine;
 	spin_lock_irqsave(&gb_sthread_lock, flags);
 	list_add_tail(&st->list, &gb_sthreads);
 	spin_unlock_irqrestore(&gb_sthread_lock, flags);
@@ -2274,22 +2112,19 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 			start_routine, start_context, task_pid_vnr(kt));
 
 	if (client_id) {
-		client_id->UniqueProcess = (HANDLE)(uintptr_t)task_tgid_vnr(kt);
-		client_id->UniqueThread = (HANDLE)(uintptr_t)task_pid_vnr(kt);
+		client_id->UniqueProcess = gb_ps_thread_process_id(st->ethread);
+		client_id->UniqueThread = gb_ps_thread_id(st->ethread);
 	}
 
 	if (thread_handle) {
-		HANDLE h = gb_khandle_alloc(GB_KHND_THREAD, NULL, st, NULL, NULL);
+		HANDLE h = NULL;
 
-		if (!h) {
-			/* Release handle ref; thread itself still owns ref 1 */
-			gb_sthread_put(st);
-			*thread_handle = NULL;
-		} else {
-			*thread_handle = h;
+		if (gb_ps_reference(st->ethread)) {
+			h = gb_khandle_alloc(GB_KHND_THREAD, st->ethread, NULL, NULL);
+			if (!h)
+				gb_ps_dereference(st->ethread);
 		}
-	} else {
-		gb_sthread_put(st);
+		*thread_handle = h;
 	}
 
 	wake_up_process(kt);
@@ -2305,16 +2140,13 @@ static NTSTATUS NTAPI nt_PsTerminateSystemThread(NTSTATUS exit_status)
 	list_for_each_entry(iter, &gb_sthreads, list) {
 		if (iter->kthread == current) {
 			st = iter;
-			st->exit_status = exit_status;
-			st->exited = true;
-			list_del_init(&st->list);
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&gb_sthread_lock, flags);
 
 	if (st) {
-		complete_all(&st->done);
+		gb_sys_thread_finish(st, exit_status);
 		gb_sthread_put(st);
 	}
 
@@ -2550,7 +2382,7 @@ static void NTAPI nt_ExAcquireFastMutex(PFAST_MUTEX fm)
 		else
 			usleep_range(50, 150);
 	}
-	fm->Owner = current;
+	fm->Owner = gb_ps_current_thread();
 	fm->OldIrql = nt_KfRaiseIrql(APC_LEVEL);
 }
 
@@ -2947,32 +2779,26 @@ static NTSTATUS NTAPI nt_KeDelayExecutionThread(KPROCESSOR_MODE wait_mode,
 
 static bool gb_try_consume_dispatcher_object(PVOID obj)
 {
-	u32 magic = 0;
-
 	if (!obj)
 		return false;
-
-	if (copy_from_kernel_nofault(&magic, obj, sizeof(magic)) == 0 &&
-	    magic == GB_KOBJ_STHREAD_MAGIC) {
-		struct gb_sys_thread *st = (struct gb_sys_thread *)obj;
-
-		return completion_done(&st->done);
-	}
 
 	{
 		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)obj;
 		LONG state = READ_ONCE(hdr->SignalState);
 
+		/* Threads and processes are signaled once they terminated */
+		if (hdr->Type == ThreadObject || hdr->Type == ProcessObject)
+			return gb_ps_signaled(obj);
 		if (hdr->Type == MutantObject) {
 			PKMUTEX mtx = (PKMUTEX)obj;
 
-			if (state <= 0 && READ_ONCE(mtx->OwnerThread) == (PETHREAD)current) {
+			if (state <= 0 && READ_ONCE(mtx->OwnerThread) == gb_ps_current_thread()) {
 				__sync_sub_and_fetch(&hdr->SignalState, 1);
 				return true;
 			}
 			if (state > 0 &&
 			    __sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1)) {
-				WRITE_ONCE(mtx->OwnerThread, (PETHREAD)current);
+				WRITE_ONCE(mtx->OwnerThread, gb_ps_current_thread());
 				return true;
 			}
 			return false;
@@ -2999,7 +2825,6 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 {
 	u64 deadline_ns = 0;
 	bool has_timeout = false;
-	u32 magic = 0;
 
 	(void)wait_reason;
 	(void)wait_mode;
@@ -3007,29 +2832,6 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 
 	if (!object)
 		return STATUS_INVALID_PARAMETER;
-
-	/* Fast path for gb_sys_thread using real Linux completion */
-	if (copy_from_kernel_nofault(&magic, object, sizeof(magic)) == 0 &&
-	    magic == GB_KOBJ_STHREAD_MAGIC) {
-		struct gb_sys_thread *st = (struct gb_sys_thread *)object;
-
-		if (!timeout) {
-			if (wait_for_completion_interruptible(&st->done) != 0)
-				return STATUS_ALERTED;
-			return STATUS_WAIT_0;
-		}
-		if (timeout->QuadPart == 0)
-			return completion_done(&st->done) ? STATUS_WAIT_0 : STATUS_TIMEOUT;
-		{
-			u64 usecs = gb_nt_timeout_to_usecs(timeout->QuadPart);
-			unsigned long j = usecs_to_jiffies(usecs);
-			long rem = wait_for_completion_interruptible_timeout(&st->done, j ? j : 1);
-
-			if (rem < 0)
-				return STATUS_ALERTED;
-			return rem > 0 ? STATUS_WAIT_0 : STATUS_TIMEOUT;
-		}
-	}
 
 	if (gb_try_consume_dispatcher_object(object))
 		return STATUS_WAIT_0;
@@ -3100,25 +2902,20 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 			bool all_ready = true;
 
 			for (i = 0; i < count; i++) {
-				u32 magic = 0;
+				DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)objects[i];
 
-				if (!objects[i]) {
+				if (!hdr) {
 					all_ready = false;
 					break;
 				}
-				if (copy_from_kernel_nofault(&magic, objects[i], sizeof(magic)) == 0 &&
-				    magic == GB_KOBJ_STHREAD_MAGIC) {
-					if (!completion_done(&((struct gb_sys_thread *)objects[i])->done)) {
+				if (hdr->Type == ThreadObject || hdr->Type == ProcessObject) {
+					if (!gb_ps_signaled(hdr)) {
 						all_ready = false;
 						break;
 					}
-				} else {
-					DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)objects[i];
-
-					if (READ_ONCE(hdr->SignalState) <= 0) {
-						all_ready = false;
-						break;
-					}
+				} else if (READ_ONCE(hdr->SignalState) <= 0) {
+					all_ready = false;
+					break;
 				}
 			}
 			if (all_ready) {
@@ -3890,10 +3687,8 @@ static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
 				       POBJECT_ATTRIBUTES obj_attr,
 				       PCLIENT_ID client_id)
 {
-	struct pid *pid;
-	struct task_struct *task;
+	PEPROCESS process;
 	HANDLE h;
-	pid_t nr;
 
 	(void)desired_access;
 	(void)obj_attr;
@@ -3902,22 +3697,13 @@ static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
 		return STATUS_INVALID_PARAMETER;
 	*proc_handle = NULL;
 
-	nr = (pid_t)(uintptr_t)client_id->UniqueProcess;
-	if (nr <= 0)
+	process = gb_ps_lookup_process(client_id->UniqueProcess);
+	if (!process)
 		return STATUS_INVALID_CID;
 
-	pid = find_get_pid(nr);
-	if (!pid)
-		return STATUS_INVALID_CID;
-
-	task = get_pid_task(pid, PIDTYPE_TGID);
-	put_pid(pid);
-	if (!task)
-		return STATUS_INVALID_CID;
-
-	h = gb_khandle_alloc(GB_KHND_PROCESS, task, NULL, NULL, NULL);
+	h = gb_khandle_alloc(GB_KHND_PROCESS, process, NULL, NULL);
 	if (!h) {
-		put_task_struct(task);
+		gb_ps_dereference(process);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	*proc_handle = h;
@@ -4125,10 +3911,9 @@ static struct task_struct *gb_resolve_proc_handle(HANDLE proc_handle, bool *need
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(proc_handle);
-	if (ent && ent->kind == GB_KHND_PROCESS && ent->task) {
-		task = ent->task;
-		get_task_struct(task);
-		*need_put = true;
+	if (ent && ent->kind == GB_KHND_PROCESS && ent->object) {
+		task = gb_ps_get_task(ent->object);
+		*need_put = task != NULL;
 	}
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
 	return task;
@@ -4442,7 +4227,7 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 
-	h = gb_khandle_alloc(GB_KHND_FILE, NULL, NULL, filp, NULL);
+	h = gb_khandle_alloc(GB_KHND_FILE, NULL, filp, NULL);
 	if (!h) {
 		filp_close(filp, NULL);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -4593,7 +4378,7 @@ static NTSTATUS NTAPI nt_ZwOpenKey(PHANDLE key_handle,
 	rk->magic = GB_KOBJ_REGKEY_MAGIC;
 	gb_utf16_to_ascii(obj_attr->ObjectName, rk->path, sizeof(rk->path));
 
-	h = gb_khandle_alloc(GB_KHND_REGKEY, NULL, NULL, NULL, rk);
+	h = gb_khandle_alloc(GB_KHND_REGKEY, NULL, NULL, rk);
 	if (!h) {
 		kfree(rk);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -4824,7 +4609,7 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 
 static PEPROCESS NTAPI nt_IoGetCurrentProcess(void)
 {
-	return (PEPROCESS)current->group_leader;
+	return gb_ps_current_process();
 }
 
 static NTSTATUS NTAPI nt_IoCreateDriver(PUNICODE_STRING driver_name,
@@ -6437,9 +6222,15 @@ static BOOLEAN NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_t
 
 /* ---------------- Process Attach, Probe, Memory & Object Extensions ---------------- */
 
+/*
+ * Attaching switches the thread's ApcState.Process (what PsGetCurrentProcess
+ * reports) and, for kernel threads, the Linux address space. The caller's
+ * KAPC_STATE keeps the previous process, as Windows saves the old state there.
+ */
 static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_state)
 {
-	struct task_struct *target = (struct task_struct *)process;
+	PETHREAD thread = gb_ps_current_thread();
+	struct task_struct *target;
 	struct gb_attach_frame *af;
 	struct mm_struct *mm = NULL;
 	bool used_kthread_mm = false;
@@ -6448,7 +6239,13 @@ static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_sta
 	if (!apc_state)
 		return;
 	memset(apc_state, 0, sizeof(*apc_state));
-	apc_state->Process = process;
+	apc_state->Process = gb_ps_thread_apc_process(thread);
+	if (!process)
+		return;
+	gb_ps_set_thread_apc_process(thread, process);
+
+	/* NULL for the System process: kernel memory only, nothing to switch */
+	target = gb_ps_get_task(process);
 	if (!target)
 		return;
 
@@ -6469,13 +6266,14 @@ static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_sta
 			kthread_unuse_mm(mm);
 		if (mm)
 			mmput(mm);
+		put_task_struct(target);
 		return;
 	}
-	get_task_struct(target);
 	af->caller = current;
 	af->target = target;
 	af->target_mm = mm;
 	af->used_kthread_mm = used_kthread_mm;
+	af->apc_state = apc_state;
 
 	spin_lock_irqsave(&gb_attach_lock, flags);
 	list_add(&af->list, &gb_attach_frames);
@@ -6492,7 +6290,7 @@ static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
 
 	spin_lock_irqsave(&gb_attach_lock, flags);
 	list_for_each_entry(af, &gb_attach_frames, list) {
-		if (af->caller == current) {
+		if (af->caller == current && af->apc_state == apc_state) {
 			list_del(&af->list);
 			found = af;
 			break;
@@ -6509,6 +6307,7 @@ static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
 			put_task_struct(found->target);
 		kfree(found);
 	}
+	gb_ps_set_thread_apc_process(gb_ps_current_thread(), apc_state->Process);
 	apc_state->Process = NULL;
 }
 
@@ -6596,8 +6395,8 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 					       KPROCESSOR_MODE access_mode,
 					       PHANDLE out_handle)
 {
+	enum gb_khandle_kind kind;
 	HANDLE h;
-	u32 magic = 0;
 
 	(void)handle_attrs;
 	(void)passed_access_state;
@@ -6608,34 +6407,25 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 		return STATUS_INVALID_PARAMETER;
 	*out_handle = NULL;
 
-	if (copy_from_kernel_nofault(&magic, object, sizeof(magic)) == 0 &&
-	    magic == GB_KOBJ_STHREAD_MAGIC) {
-		struct gb_sys_thread *st = (struct gb_sys_thread *)object;
+	if (gb_ps_is_process(object))
+		kind = GB_KHND_PROCESS;
+	else if (gb_ps_is_thread(object))
+		kind = GB_KHND_THREAD;
+	else
+		return STATUS_OBJECT_TYPE_MISMATCH;
+	if ((obj_type == gb_ps_process_type && kind != GB_KHND_PROCESS) ||
+	    (obj_type == gb_ps_thread_type && kind != GB_KHND_THREAD))
+		return STATUS_OBJECT_TYPE_MISMATCH;
 
-		refcount_inc(&st->refcnt);
-		h = gb_khandle_alloc(GB_KHND_THREAD, NULL, st, NULL, NULL);
-		if (!h) {
-			gb_sthread_put(st);
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
-		*out_handle = h;
-		return STATUS_SUCCESS;
+	if (!gb_ps_reference(object))
+		return STATUS_INVALID_PARAMETER;
+	h = gb_khandle_alloc(kind, object, NULL, NULL);
+	if (!h) {
+		gb_ps_dereference(object);
+		return STATUS_INSUFFICIENT_RESOURCES;
 	}
-
-	if (!obj_type || obj_type == gb_ps_process_type || obj_type == gb_ps_thread_type) {
-		struct task_struct *t = (struct task_struct *)object;
-
-		get_task_struct(t);
-		h = gb_khandle_alloc(GB_KHND_PROCESS, t, NULL, NULL, NULL);
-		if (!h) {
-			put_task_struct(t);
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
-		*out_handle = h;
-		return STATUS_SUCCESS;
-	}
-
-	return STATUS_OBJECT_TYPE_MISMATCH;
+	*out_handle = h;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ObReferenceObjectByPointer(PVOID object,
@@ -6682,7 +6472,7 @@ static BOOLEAN NTAPI nt_IoIsWdmVersionAvailable(UCHAR major_ver, UCHAR minor_ver
 static PEPROCESS NTAPI nt_IoGetRequestorProcess(PIRP irp)
 {
 	(void)irp;
-	return (PEPROCESS)current->group_leader;
+	return gb_ps_current_process();
 }
 
 static ULONG NTAPI nt_IoGetRequestorProcessId(PIRP irp)
@@ -6895,7 +6685,7 @@ static void NTAPI nt_ExAcquireFastMutexUnsafe(PFAST_MUTEX fm)
 		else
 			usleep_range(50, 150);
 	}
-	fm->Owner = current;
+	fm->Owner = gb_ps_current_thread();
 }
 
 static void NTAPI nt_ExReleaseFastMutexUnsafe(PFAST_MUTEX fm)
@@ -9068,25 +8858,20 @@ static NTSTATUS NTAPI nt_IoCreateFileSpecifyDeviceObjectHint(PHANDLE file_handle
 /* Extended Ps* Process & Thread Manager APIs */
 static HANDLE NTAPI nt_PsGetProcessInheritedFromUniqueProcessId(PEPROCESS proc)
 {
-	struct task_struct *t = (struct task_struct *)proc;
-	pid_t ppid = 0;
-
-	if (!t)
-		t = current;
-	rcu_read_lock();
-	if (t->real_parent)
-		ppid = task_tgid_nr(t->real_parent);
-	rcu_read_unlock();
-	return (HANDLE)(uintptr_t)ppid;
+	if (!proc)
+		proc = gb_ps_current_process();
+	if (!proc)
+		return NULL;
+	return *(HANDLE *)gb_ps_field(proc,
+				      gb_ps_layout.eprocess_inherited_from_unique_process_id);
 }
 
 static NTSTATUS NTAPI nt_PsGetProcessExitStatus(PEPROCESS proc)
 {
-	struct task_struct *t = (struct task_struct *)proc;
-
-	if (!t)
+	if (!proc)
 		return STATUS_INVALID_PARAMETER;
-	return (t->exit_state != 0) ? STATUS_SUCCESS : STATUS_PENDING;
+	gb_ps_signaled(proc);
+	return *(NTSTATUS *)gb_ps_field(proc, gb_ps_layout.eprocess_exit_status);
 }
 
 static ULONG NTAPI nt_PsGetProcessSessionId(PEPROCESS proc)
@@ -9102,13 +8887,11 @@ static ULONG NTAPI nt_PsGetCurrentProcessSessionId(void)
 
 static LONGLONG NTAPI nt_PsGetProcessCreateTimeQuadPart(PEPROCESS proc)
 {
-	struct task_struct *t = (struct task_struct *)proc;
-	u64 boot_100ns = 116444736000000000ULL;
-
-	if (!t)
-		t = current;
-	return (LONGLONG)(boot_100ns + ktime_get_real_ns() / 100ULL -
-			  (ktime_get_boottime_ns() - t->start_boottime) / 100ULL);
+	if (!proc)
+		proc = gb_ps_current_process();
+	if (!proc)
+		return 0;
+	return *(LONGLONG *)gb_ps_field(proc, gb_ps_layout.eprocess_create_time);
 }
 
 static BOOLEAN NTAPI nt_PsIsProtectedProcess(PEPROCESS proc)
@@ -9125,26 +8908,27 @@ static BOOLEAN NTAPI nt_PsIsProtectedProcessLight(PEPROCESS proc)
 
 static BOOLEAN NTAPI nt_PsIsSystemThread(PETHREAD thread)
 {
-	struct task_struct *t = (struct task_struct *)thread;
-
-	if (!t)
-		t = current;
-	return (t->flags & PF_KTHREAD) ? 1 : 0;
+	if (!thread)
+		thread = gb_ps_current_thread();
+	return gb_ps_is_system_thread(thread) ? 1 : 0;
 }
 
 static BOOLEAN NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
 {
-	struct task_struct *t = (struct task_struct *)thread;
-
-	if (!t)
-		t = current;
-	return (t->flags & PF_EXITING) ? 1 : 0;
+	if (!thread)
+		thread = gb_ps_current_thread();
+	if (!thread)
+		return 0;
+	if (thread == gb_ps_current_thread())
+		return (current->flags & PF_EXITING) ? 1 : 0;
+	return gb_ps_signaled(thread) ? 1 : 0;
 }
 
 static PVOID NTAPI nt_PsGetThreadTeb(PETHREAD thread)
 {
-	(void)thread;
-	return NULL;
+	if (!thread)
+		return NULL;
+	return *(PVOID *)gb_ps_field(thread, gb_ps_layout.kthread_teb);
 }
 
 static PVOID NTAPI nt_PsGetProcessDebugPort(PEPROCESS proc)
@@ -9184,7 +8968,6 @@ static void NTAPI nt_PsDereferencePrimaryToken(PVOID token)
 
 static NTSTATUS NTAPI nt_PsQueryFullProcessImageName(PEPROCESS proc, PUNICODE_STRING *out_name)
 {
-	struct task_struct *t = (struct task_struct *)proc;
 	PUNICODE_STRING ustr;
 	WCHAR *buf;
 	char path_a[96];
@@ -9192,9 +8975,12 @@ static NTSTATUS NTAPI nt_PsQueryFullProcessImageName(PEPROCESS proc, PUNICODE_ST
 
 	if (!out_name)
 		return STATUS_INVALID_PARAMETER;
-	if (!t)
-		t = current;
-	snprintf(path_a, sizeof(path_a), "\\Device\\HarddiskVolume1\\Windows\\System32\\%s", t->comm);
+	if (!proc)
+		proc = gb_ps_current_process();
+	if (!proc)
+		return STATUS_INVALID_PARAMETER;
+	snprintf(path_a, sizeof(path_a), "\\Device\\HarddiskVolume1\\Windows\\System32\\%s",
+		 nt_PsGetProcessImageFileName(proc));
 	ustr = gb_pool_alloc_common(sizeof(UNICODE_STRING) + sizeof(path_a) * sizeof(WCHAR),
 				    0x6D497350U, true);
 	if (!ustr)
@@ -9788,14 +9574,14 @@ static NTSTATUS NTAPI nt_ZwReadVirtualMemory(HANDLE proc_h,
 	if (!buffer || nbytes == 0)
 		return STATUS_INVALID_PARAMETER;
 	if (proc_h == (HANDLE)(uintptr_t)-1) {
-		proc_obj = current;
+		proc_obj = NULL; /* the calling process */
 	} else {
 		st = nt_ObReferenceObjectByHandle(proc_h, 0, NULL, KernelMode, &proc_obj, NULL);
 		if (!NT_SUCCESS(st))
 			return st;
 	}
 	st = nt_MmCopyVirtualMemory((PEPROCESS)proc_obj, base_addr,
-				    (PEPROCESS)current, buffer,
+				    NULL, buffer,
 				    nbytes, KernelMode, &copied);
 	if (proc_h != (HANDLE)(uintptr_t)-1)
 		nt_ObfDereferenceObject(proc_obj);
@@ -9817,13 +9603,13 @@ static NTSTATUS NTAPI nt_ZwWriteVirtualMemory(HANDLE proc_h,
 	if (!buffer || nbytes == 0)
 		return STATUS_INVALID_PARAMETER;
 	if (proc_h == (HANDLE)(uintptr_t)-1) {
-		proc_obj = current;
+		proc_obj = NULL; /* the calling process */
 	} else {
 		st = nt_ObReferenceObjectByHandle(proc_h, 0, NULL, KernelMode, &proc_obj, NULL);
 		if (!NT_SUCCESS(st))
 			return st;
 	}
-	st = nt_MmCopyVirtualMemory((PEPROCESS)current, buffer,
+	st = nt_MmCopyVirtualMemory(NULL, buffer,
 				    (PEPROCESS)proc_obj, base_addr,
 				    nbytes, KernelMode, &copied);
 	if (proc_h != (HANDLE)(uintptr_t)-1)
@@ -10030,7 +9816,7 @@ static NTSTATUS NTAPI nt_ZwCreateSection(PHANDLE sec_h, ACCESS_MASK access,
 			return STATUS_INVALID_HANDLE;
 	}
 
-	h = gb_khandle_alloc(GB_KHND_SECTION, NULL, NULL, filp, NULL);
+	h = gb_khandle_alloc(GB_KHND_SECTION, NULL, filp, NULL);
 	if (!h) {
 		if (filp)
 			fput(filp);
@@ -11378,22 +11164,24 @@ static PVOID NTAPI nt_PsGetCurrentThreadStackBase(void)
 
 static NTSTATUS NTAPI nt_PsGetThreadExitStatus(PETHREAD thread)
 {
-	struct task_struct *t = (struct task_struct *)thread;
-
-	if (!t)
+	if (!thread)
 		return STATUS_INVALID_PARAMETER;
-	return (t->exit_state != 0) ? STATUS_SUCCESS : STATUS_PENDING;
+	gb_ps_signaled(thread);
+	return *(NTSTATUS *)gb_ps_field(thread, gb_ps_layout.ethread_exit_status);
 }
 
 static LONGLONG NTAPI nt_PsGetThreadCreateTime(PETHREAD thread)
 {
-	return nt_PsGetProcessCreateTimeQuadPart((PEPROCESS)thread);
+	if (!thread)
+		return 0;
+	return *(LONGLONG *)gb_ps_field(thread, gb_ps_layout.ethread_create_time);
 }
 
 static PVOID NTAPI nt_PsGetThreadWin32Thread(PETHREAD thread)
 {
-	(void)thread;
-	return NULL;
+	if (!thread)
+		return NULL;
+	return *(PVOID *)gb_ps_field(thread, gb_ps_layout.kthread_win32_thread);
 }
 
 static NTSTATUS NTAPI nt_PsLookupProcessThreadByCid(PCLIENT_ID cid, PEPROCESS *proc, PETHREAD *th)
@@ -12676,8 +12464,9 @@ static PVOID NTAPI nt_PsGetProcessJob(PEPROCESS proc)
 
 static PVOID NTAPI nt_PsGetProcessWin32Process(PEPROCESS proc)
 {
-	(void)proc;
-	return NULL;
+	if (!proc)
+		return NULL;
+	return *(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process);
 }
 
 static BOOLEAN NTAPI nt_PsIsProcessBeingDebugged(PEPROCESS proc)
@@ -14520,9 +14309,7 @@ static LONGLONG NTAPI nt_PsGetProcessExitTime(void)
 
 static BOOLEAN NTAPI nt_PsGetProcessExitProcessCalled(PEPROCESS proc)
 {
-	struct task_struct *t = (struct task_struct *)proc;
-
-	return (t && (t->exit_state != 0 || (t->flags & PF_EXITING))) ? 1 : 0;
+	return (proc && gb_ps_signaled(proc)) ? 1 : 0;
 }
 
 static NTSTATUS NTAPI nt_KeQueryAuxiliaryCounterFrequency(PULONGLONG freq)
@@ -16408,11 +16195,18 @@ void *gb_resolve_nt_export(const char *module_name,
 
 int gb_nt_exports_init(void)
 {
+	int rc;
+
 	gb_ke_number_processors = (CCHAR)min_t(unsigned int, num_online_cpus(), 64U);
-	gb_ps_initial_system_process = (PEPROCESS)&init_task;
+	rc = gb_ps_init();
+	if (rc)
+		return rc;
+	gb_ps_initial_system_process = gb_ps_system_process();
 	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	if (!gb_dpc_wq)
+	if (!gb_dpc_wq) {
+		gb_ps_exit();
 		return -ENOMEM;
+	}
 	return 0;
 }
 
@@ -16569,7 +16363,6 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 
 void gb_nt_exports_exit(void)
 {
-	struct gb_task_ref *tr, *tr_tmp;
 	struct gb_khandle_entry *kh, *kh_tmp;
 	struct gb_ex_callback_obj *cbo, *cbo_tmp;
 	struct gb_ex_callback_reg *cbr, *cbr_tmp;
@@ -16601,17 +16394,6 @@ void gb_nt_exports_exit(void)
 		gb_khandle_free_entry(kh);
 	}
 
-	spin_lock_irqsave(&gb_task_ref_lock, flags);
-	list_for_each_entry_safe(tr, tr_tmp, &gb_task_refs, list) {
-		list_del(&tr->list);
-		while (tr->refs > 0) {
-			put_task_struct(tr->task);
-			tr->refs--;
-		}
-		kfree(tr);
-	}
-	spin_unlock_irqrestore(&gb_task_ref_lock, flags);
-
 	{
 		struct gb_win_proc *wp, *wp_tmp;
 
@@ -16622,4 +16404,7 @@ void gb_nt_exports_exit(void)
 		}
 		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	}
+
+	gb_ps_initial_system_process = NULL;
+	gb_ps_exit();
 }
