@@ -64,6 +64,90 @@ static long gb_ioctl_load(unsigned long arg)
 	return rc;
 }
 
+/* GLASSBONE_IOC_LOAD_IMAGE_SET: copy the set into the kernel, load it, report back. */
+static long gb_ioctl_load_image_set(unsigned long arg)
+{
+	struct gb_load_image_set req;
+	struct gb_image_set_entry *entries = NULL;
+	struct gb_image_alias *aliases = NULL;
+	char *report = NULL;
+	u32 i, loaded = 0;
+	long rc;
+
+	if (!capable(CAP_SYS_MODULE))
+		return -EPERM;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (req.entry_count == 0 || req.entry_count > GLASSBONE_MAX_IMAGE_SET ||
+	    req.alias_count > GLASSBONE_MAX_IMAGE_ALIASES ||
+	    req.report_len > GLASSBONE_MAX_IMAGE_REPORT)
+		return -EINVAL;
+
+	entries = kvcalloc(req.entry_count, sizeof(*entries), GFP_KERNEL);
+	aliases = kvcalloc(req.alias_count ? req.alias_count : 1, sizeof(*aliases), GFP_KERNEL);
+	report = req.report_len ? kvzalloc(req.report_len, GFP_KERNEL) : NULL;
+	rc = -ENOMEM;
+	if (!entries || !aliases || (req.report_len && !report))
+		goto out;
+	rc = -EFAULT;
+	if (copy_from_user(entries, (void __user *)(uintptr_t)req.entries_ptr,
+			   (size_t)req.entry_count * sizeof(*entries)) ||
+	    (req.alias_count &&
+	     copy_from_user(aliases, (void __user *)(uintptr_t)req.aliases_ptr,
+			    (size_t)req.alias_count * sizeof(*aliases))))
+		goto out;
+	for (i = 0; i < req.alias_count; i++) {
+		aliases[i].from[GLASSBONE_MAX_NAME - 1] = '\0';
+		aliases[i].to[GLASSBONE_MAX_NAME - 1] = '\0';
+	}
+	/* Replace each user pointer with a kernel copy of the image. */
+	for (loaded = 0; loaded < req.entry_count; loaded++) {
+		struct gb_image_set_entry *e = &entries[loaded];
+		void __user *src = (void __user *)(uintptr_t)e->image_ptr;
+		u8 *raw;
+
+		e->name[GLASSBONE_MAX_NAME - 1] = '\0';
+		rc = -EINVAL;
+		if (e->name[0] == '\0' || e->image_size == 0 ||
+		    e->image_size > GLASSBONE_MAX_IMAGE_SZ || !src)
+			goto out;
+		rc = -ENOMEM;
+		raw = vmalloc(e->image_size);
+		if (!raw)
+			goto out;
+		e->image_ptr = (u64)(uintptr_t)raw;
+		rc = -EFAULT;
+		if (copy_from_user(raw, src, e->image_size)) {
+			loaded++;
+			goto out;
+		}
+	}
+
+	rc = gb_host_load_image_set(&req, entries, aliases, report);
+
+	/* The images are mapped now; drop the raw copies (user pointers are not echoed). */
+	for (i = 0; i < req.entry_count; i++) {
+		vfree((void *)(uintptr_t)entries[i].image_ptr);
+		entries[i].image_ptr = 0;
+	}
+	loaded = 0;
+	if ((req.report_used &&
+	     copy_to_user((void __user *)(uintptr_t)req.report_ptr, report, req.report_used)) ||
+	    copy_to_user((void __user *)(uintptr_t)req.entries_ptr, entries,
+			 (size_t)req.entry_count * sizeof(*entries)) ||
+	    copy_to_user((void __user *)arg, &req, sizeof(req)))
+		rc = rc ? rc : -EFAULT;
+out:
+	if (entries) {
+		for (i = 0; i < loaded && i < req.entry_count; i++)
+			vfree((void *)(uintptr_t)entries[i].image_ptr);
+	}
+	kvfree(entries);
+	kvfree(aliases);
+	kvfree(report);
+	return rc;
+}
+
 static long gb_ioctl_unload(unsigned long arg)
 {
 	struct gb_unload_driver req;
@@ -245,6 +329,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_nt_syscall(filp, arg);
 	case GLASSBONE_IOC_REGISTER_PROCESS:
 		return gb_ioctl_register_process(arg);
+	case GLASSBONE_IOC_LOAD_IMAGE_SET:
+		return gb_ioctl_load_image_set(arg);
 	default:
 		return -ENOTTY;
 	}

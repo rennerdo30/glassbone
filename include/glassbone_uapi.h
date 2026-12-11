@@ -125,11 +125,53 @@ struct gb_register_process {
 	char  command_line[GLASSBONE_MAX_WIN_PATH];
 };
 
+/*
+ * A set of real Windows kernel images loaded together, the way MmLoadSystemImage loads
+ * an image and its import closure: all images are mapped first, then every import is
+ * bound against the images of the set (cycles allowed), already loaded drivers and the
+ * emulated ntoskrnl/HAL. Imports of API-set names follow the aliases (API set -> host
+ * module, from the image's apisetschema.dll). Unresolved imports are all reported; then
+ * nothing is initialized. Otherwise the entries are initialized in array order.
+ */
+#define GLASSBONE_MAX_IMAGE_SET      64U
+#define GLASSBONE_MAX_IMAGE_ALIASES  512U
+#define GLASSBONE_MAX_IMAGE_REPORT   (1024U * 1024U)
+
+#define GB_IMAGE_CALL_DRIVER_ENTRY   0x1U /* boot/service driver: DriverEntry */
+#define GB_IMAGE_CALL_DLL_INITIALIZE 0x2U /* export driver: DllInitialize, if exported */
+
+struct gb_image_set_entry {
+	char  name[GLASSBONE_MAX_NAME]; /* module name as importers name it, e.g. "win32kbase.sys" */
+	__u64 image_ptr;                /* userspace pointer to the PE64 file */
+	__u32 image_size;
+	__u32 flags;                    /* GB_IMAGE_CALL_* */
+	__s32 nt_status;                /* out: DriverEntry / DllInitialize result */
+	__u32 reserved;
+};
+
+struct gb_image_alias {
+	char from[GLASSBONE_MAX_NAME]; /* imported name, e.g. "ext-ms-win-core-win32k-dxgk-l1-1-0.dll" */
+	char to[GLASSBONE_MAX_NAME];   /* hosting module, e.g. "dxgkrnl.sys" */
+};
+
+struct gb_load_image_set {
+	__u64 entries_ptr;   /* struct gb_image_set_entry[entry_count] (in/out) */
+	__u64 aliases_ptr;   /* struct gb_image_alias[alias_count] */
+	__u64 report_ptr;    /* out: "module!symbol\n" per unresolved import */
+	__u32 entry_count;
+	__u32 alias_count;
+	__u32 report_len;    /* in: report buffer size */
+	__u32 report_used;   /* out: bytes written */
+	__u32 missing_count; /* out: unresolved imports over the whole set */
+	__s32 failed_index;  /* out: entry whose initialization failed, -1 if none */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER    _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS     _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
 #define GLASSBONE_IOC_DEVICE_IOCTL     _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
 #define GLASSBONE_IOC_NT_SYSCALL       _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
 #define GLASSBONE_IOC_REGISTER_PROCESS _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
+#define GLASSBONE_IOC_LOAD_IMAGE_SET   _IOWR(GLASSBONE_IOC_MAGIC, 7, struct gb_load_image_set)
 
 #endif /* _GLASSBONE_UAPI_H */

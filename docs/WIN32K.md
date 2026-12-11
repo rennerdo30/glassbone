@@ -1,0 +1,61 @@
+# Windowing and graphics: the real win32k in glassbone.ko
+
+Owner decision (2026-12-11): GUI programs run on Microsoft's real kernel-mode window
+manager and graphics drivers. Glassbone emulates only the NT kernel underneath them.
+The user32/gdi32 bridges in gbexec are debt and are retired as this lands.
+
+## What runs where
+
+| Layer | Binary | Source |
+|---|---|---|
+| User mode | user32, gdi32, gdi32full, win32u, the application | the imported Windows image, unmodified |
+| Session drivers | win32k.sys, win32kbase.sys, win32kfull.sys | the image, loaded by glassbone.ko's `.sys` host |
+| Graphics kernel | dxgkrnl.sys (hosts the `ext-ms-win-core-win32k-*` API sets), display driver | the image |
+| Helpers | watchdog.sys, hidparse.sys, msrpc.sys, cng.sys, WppRecorder.sys, werkernel.sys, wmilib.sys, ksecdd.sys | the image |
+| NT kernel | ntoskrnl/HAL exports, sessions, W32 callouts, user-mode callbacks | glassbone.ko (emulated) |
+
+The win32k drivers need 321 ntoskrnl/HAL functions glassbone.ko does not export yet
+(measured on build 26100/26300 with `drvgap.py`); everything else they import comes from
+the real drivers of the set.
+
+## How Windows does it, and the glassbone equivalent
+
+1. **Loading.** smss calls `NtSetSystemInformation(SystemExtendServiceTableInformation,
+   "\SystemRoot\System32\win32k.sys")`. MmLoadSystemImage loads the image and, recursively,
+   every image it imports (cycles allowed: win32kbase and win32k.sys import each other),
+   resolving `ext-ms-*` API sets through the API set schema, calls `DllInitialize` of
+   export drivers, then win32k's DriverEntry. Boot drivers (cng, dxgkrnl, ...) are already
+   loaded with their own DriverEntry.
+   *Glassbone:* glassbone.ko gets a module loader with the same rules: map all images of
+   the dependency closure first, then resolve imports against loaded images, API set hosts
+   (parsed from the image's `apisetschema.dll`) and the emulated ntoskrnl, report every
+   unresolved import at once.
+2. **System service table.** win32k registers its service table
+   (`KeAddSystemServiceTable` / the W32 service descriptor). User32's `NtUser*`/`NtGdi*`
+   syscalls (numbers 0x1000+) go there. *Glassbone:* gbexec forwards those syscalls to
+   glassbone.ko, which calls the real table entry in the calling thread's context.
+3. **Process and thread callouts.** `PsEstablishWin32Callouts` gives the kernel win32k's
+   process/thread init routines; the first win32k syscall of a thread converts it to a
+   GUI thread (`PsConvertToGuiThread`). *Glassbone:* emulated EPROCESS/ETHREAD per Linux
+   task with the Win32Process/Win32Thread slots win32k uses.
+4. **Shared memory.** win32k maps its shared section and the desktop heap into every GUI
+   process (user32 reads window and class structures there through `ulClientDelta`).
+   *Glassbone:* session-space views backed by shared pages mapped into the client.
+5. **User-mode callbacks.** win32k calls user32 (`KeUserModeCallback` ->
+   `KiUserCallbackDispatcher` -> `NtCallbackReturn`). *Glassbone:* the ioctl that carries
+   a win32k syscall returns to gbexec with a callback request; gbexec runs the callback in
+   the same thread and resumes the kernel side with its result.
+6. **Display.** win32k draws through dxgkrnl and a display driver onto the framebuffer.
+   *Glassbone:* the display driver's framebuffer is presented on Wayland.
+
+## Milestones
+
+1. Driver-set loader in glassbone.ko (closure loading, cross-image imports, API sets,
+   complete unresolved-import report).
+2. The missing ntoskrnl/HAL exports, until every driver of the set reaches and passes its
+   DriverEntry / DllInitialize.
+3. win32k service table and syscall forwarding from gbexec; W32 callouts; GUI thread
+   conversion; `NtUserProcessConnect` (user32's DLL init) succeeds with the real user32.
+4. User-mode callbacks; window creation and the message loop.
+5. Display output: dxgkrnl + display driver, presented on Wayland.
+6. csrss (real) for the parts of the window station/desktop setup Windows does there.

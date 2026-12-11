@@ -1,5 +1,7 @@
 //! `gbctl`: Rust control CLI for Glassbone (`/dev/glassbone` + `binfmt_misc`).
 
+mod sysimage;
+
 use glassbone_uapi::{
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_DEVICE_IOCTL, GLASSBONE_IOC_LIST_DRIVERS,
     GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_DRIVERS,
@@ -25,6 +27,7 @@ fn usage(prog: &str) {
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
+         \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
          \x20 {prog} register-binfmt <path-to-gbexec>\n\
          \x20 {prog} unregister-binfmt"
     );
@@ -369,6 +372,14 @@ fn main() -> ExitCode {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }
         "import-iso" if args.len() >= 4 => cmd_import_iso(&args[2], &args[3], &args[4..]),
+        "load-system-image" if args.len() >= 4 => {
+            let with: Vec<String> = args[4..]
+                .chunks(2)
+                .filter(|p| p.len() == 2 && p[0] == "--with")
+                .map(|p| p[1].clone())
+                .collect();
+            sysimage::cmd_load_system_image(&args[2], &args[3], &with)
+        }
         "register-binfmt" if args.len() >= 3 => cmd_register_binfmt(&args[2]),
         "unregister-binfmt" => cmd_unregister_binfmt(),
         _ => {

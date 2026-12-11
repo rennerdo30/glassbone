@@ -48,6 +48,8 @@ struct gb_loaded_driver {
 	bool               has_rwx_sections;
 	bool               unloading;
 	DRIVER_OBJECT     *drv_obj;
+	/* \Registry\Machine\System\CurrentControlSet\Services\<name>, kept for the driver */
+	UNICODE_STRING     reg_path;
 	struct list_head   devices;
 	struct list_head   allocs;
 	spinlock_t         alloc_lock;
@@ -58,6 +60,10 @@ void gb_driver_host_exit(void);
 
 int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 			struct gb_load_driver *resp);
+int gb_host_load_image_set(struct gb_load_image_set *req,
+			   struct gb_image_set_entry *entries,
+			   const struct gb_image_alias *aliases,
+			   char *report);
 int gb_host_unload_driver(const char *name);
 int gb_host_list_drivers(struct gb_list_drivers *out);
 int gb_host_device_ioctl(struct gb_device_ioctl *req,

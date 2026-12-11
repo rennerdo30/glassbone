@@ -16353,6 +16353,23 @@ static bool mod_name_is_ntoskrnl(const char *mod)
 	       strcasecmp(mod, "ntkrpamp.exe") == 0;
 }
 
+void *gb_lookup_nt_export(const char *module_name, const char *symbol_name)
+{
+	if (!module_name || !symbol_name)
+		return NULL;
+	if (mod_name_is_ntoskrnl(module_name))
+		return lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
+	if (strcasecmp(module_name, "fltmgr.sys") == 0)
+		return lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
+	if (strcasecmp(module_name, "ndis.sys") == 0)
+		return lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
+	if (strcasecmp(module_name, "cng.sys") == 0 || strcasecmp(module_name, "ksecdd.sys") == 0)
+		return lookup_in_table(cng_exports, ARRAY_SIZE(cng_exports), symbol_name);
+	if (strcasecmp(module_name, "wdmsec.sys") == 0)
+		return lookup_in_table(wdmsec_exports, ARRAY_SIZE(wdmsec_exports), symbol_name);
+	return NULL;
+}
+
 void *gb_resolve_nt_export(const char *module_name,
 			   const char *symbol_name,
 			   void *ctx)

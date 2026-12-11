@@ -108,6 +108,52 @@ pub const GLASSBONE_IOC_REGISTER_PROCESS: u64 = ioc(
     core::mem::size_of::<GbRegisterProcess>(),
 );
 
+pub const GLASSBONE_IOC_LOAD_IMAGE_SET: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    7,
+    core::mem::size_of::<GbLoadImageSet>(),
+);
+
+/* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
+pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
+pub const GLASSBONE_MAX_IMAGE_ALIASES: usize = 512;
+pub const GLASSBONE_MAX_IMAGE_REPORT: usize = 1024 * 1024;
+pub const GB_IMAGE_CALL_DRIVER_ENTRY: u32 = 0x1;
+pub const GB_IMAGE_CALL_DLL_INITIALIZE: u32 = 0x2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbImageSetEntry {
+    pub name: [u8; GLASSBONE_MAX_NAME],
+    pub image_ptr: u64,
+    pub image_size: u32,
+    pub flags: u32,
+    pub nt_status: i32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbImageAlias {
+    pub from: [u8; GLASSBONE_MAX_NAME],
+    pub to: [u8; GLASSBONE_MAX_NAME],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbLoadImageSet {
+    pub entries_ptr: u64,
+    pub aliases_ptr: u64,
+    pub report_ptr: u64,
+    pub entry_count: u32,
+    pub alias_count: u32,
+    pub report_len: u32,
+    pub report_used: u32,
+    pub missing_count: u32,
+    pub failed_index: i32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GbLoadDriver {
@@ -320,6 +366,9 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbDeviceIoctl>(), 168);
         assert_eq!(core::mem::size_of::<GbNtSyscall>(), 96);
         assert_eq!(core::mem::size_of::<GbRegisterProcess>(), 1056);
+        assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);
+        assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
+        assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

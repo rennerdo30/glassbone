@@ -193,4 +193,23 @@ int gb_pe_resolve_imports(uint8_t *image_buf, uint32_t image_size,
 void *gb_pe_find_export(const uint8_t *image_buf, uint32_t image_size,
 			const char *symbol_name);
 
+/* Called for each unresolved import; return true to keep resolving the rest. */
+typedef bool (*gb_missing_import_fn)(const char *module_name, const char *symbol_name,
+				     void *ctx);
+
+/*
+ * Resolve every import. Returns the number of unresolved imports (0 = all bound;
+ * resolution stops early when on_missing is NULL or returns false) or -errno.
+ */
+int gb_pe_resolve_imports_ex(uint8_t *image_buf, uint32_t image_size,
+			     gb_import_resolver_fn resolver, void *ctx,
+			     gb_missing_import_fn on_missing, void *missing_ctx);
+
+void *gb_pe_find_export_ordinal(const uint8_t *image_buf, uint32_t image_size,
+				uint32_t ordinal);
+
+/* "module.symbol" when the named export is a forwarder, else NULL. */
+const char *gb_pe_find_forwarder(const uint8_t *image_buf, uint32_t image_size,
+				 const char *symbol_name);
+
 #endif /* _GLASSBONE_PE_LOADER_H */

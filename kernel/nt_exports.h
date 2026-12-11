@@ -32,6 +32,9 @@ void *gb_resolve_nt_export(const char *module_name,
 			   const char *symbol_name,
 			   void *ctx);
 
+/* The same lookup without logging; NULL when the emulated module lacks the symbol */
+void *gb_lookup_nt_export(const char *module_name, const char *symbol_name);
+
 /* Tracked pool helpers (called by driver_host during unload cleanup) */
 void gb_pool_free_all_for_driver(struct gb_loaded_driver *drv);
 u32  gb_pool_count_for_driver(struct gb_loaded_driver *drv);

@@ -1150,6 +1150,7 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 		kfree(drv->drv_obj->DriverName.Buffer);
 		kfree(drv->drv_obj);
 	}
+	kfree(drv->reg_path.Buffer);
 	if (drv->image_base)
 		gb_exec_free(drv->image_base, drv->image_size);
 	kfree(drv);
@@ -1347,6 +1348,326 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	mutex_unlock(&gb_host_lock);
 	return 0;
+}
+
+/* ---------------- System image sets (MmLoadSystemImage semantics) ---------------- */
+
+/* "win32kbase.sys" -> "win32kbase": the name Windows uses for \Driver\ and Services\. */
+static void gb_image_base_name(const char *module, char *out, size_t out_sz)
+{
+	const char *dot = strrchr(module, '.');
+	size_t n = dot ? (size_t)(dot - module) : strlen(module);
+
+	if (n >= out_sz)
+		n = out_sz - 1;
+	memcpy(out, module, n);
+	out[n] = '\0';
+}
+
+/* \Driver\<base> and \Registry\Machine\System\CurrentControlSet\Services\<base>. */
+static int gb_setup_driver_names(struct gb_loaded_driver *drv)
+{
+	char base[GLASSBONE_MAX_NAME];
+	char buf[GLASSBONE_MAX_NAME + 64];
+	int n;
+
+	gb_image_base_name(drv->name, base, sizeof(base));
+	n = snprintf(buf, sizeof(buf), "\\Driver\\%s", base);
+	drv->drv_obj->DriverName.Buffer = kcalloc((size_t)n + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!drv->drv_obj->DriverName.Buffer)
+		return -ENOMEM;
+	gb_ascii_to_utf16(buf, drv->drv_obj->DriverName.Buffer, (size_t)n + 1);
+	drv->drv_obj->DriverName.Length = (USHORT)(n * sizeof(WCHAR));
+	drv->drv_obj->DriverName.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+
+	n = snprintf(buf, sizeof(buf),
+		     "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%s", base);
+	drv->reg_path.Buffer = kcalloc((size_t)n + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!drv->reg_path.Buffer)
+		return -ENOMEM;
+	gb_ascii_to_utf16(buf, drv->reg_path.Buffer, (size_t)n + 1);
+	drv->reg_path.Length = (USHORT)(n * sizeof(WCHAR));
+	drv->reg_path.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+	return 0;
+}
+
+/* Map, relocate and cookie one image of a set (imports are bound later). */
+static struct gb_loaded_driver *gb_map_set_image(const struct gb_image_set_entry *ent,
+						 const u8 *raw)
+{
+	struct gb_pe_image meta;
+	struct gb_loaded_driver *drv;
+
+	if (gb_pe_validate(raw, ent->image_size, &meta)) {
+		pr_err("glassbone: '%s' is not a valid PE64 image\n", ent->name);
+		return NULL;
+	}
+	drv = kzalloc(sizeof(*drv), GFP_KERNEL);
+	if (!drv)
+		return NULL;
+	drv->drv_obj = kzalloc(sizeof(*drv->drv_obj), GFP_KERNEL);
+	INIT_LIST_HEAD(&drv->devices);
+	INIT_LIST_HEAD(&drv->allocs);
+	spin_lock_init(&drv->alloc_lock);
+	strscpy(drv->name, ent->name, sizeof(drv->name));
+	drv->id = gb_next_driver_id++;
+	drv->image_size = meta.size_of_image;
+	drv->entry_rva = meta.entry_rva;
+	drv->exception_rva = meta.exception_rva;
+	drv->exception_size = meta.exception_size;
+	drv->has_rwx_sections = meta.has_rwx_sections;
+	drv->image_base = drv->drv_obj ? gb_image_alloc(meta.size_of_image) : NULL;
+	if (!drv->image_base ||
+	    gb_pe_map_sections(raw, ent->image_size, drv->image_base, meta.size_of_image) ||
+	    gb_pe_apply_relocations(drv->image_base, meta.size_of_image, meta.preferred_base,
+				    (u64)(uintptr_t)drv->image_base) ||
+	    gb_setup_driver_names(drv)) {
+		pr_err("glassbone: mapping '%s' failed\n", ent->name);
+		free_driver_locked(drv);
+		return NULL;
+	}
+	gb_pe_init_security_cookie(drv->image_base, meta.size_of_image,
+				   (u64)(uintptr_t)drv->image_base, get_random_u64());
+	drv->drv_obj->Type = 4; /* IO_TYPE_DRIVER */
+	drv->drv_obj->Size = sizeof(*drv->drv_obj);
+	drv->drv_obj->DriverStart = drv->image_base;
+	drv->drv_obj->DriverSize = drv->image_size;
+	drv->drv_obj->DriverInit = (PDRIVER_INITIALIZE)((u8 *)drv->image_base + drv->entry_rva);
+	drv->drv_obj->gb_private = drv;
+	return drv;
+}
+
+struct gb_set_ctx {
+	struct gb_loaded_driver       **drvs;
+	u32                             count;
+	const struct gb_image_alias    *aliases;
+	u32                             alias_count;
+	char                           *report;
+	u32                             report_len;
+	u32                             report_used;
+	u32                             missing;
+};
+
+static void *gb_image_export(const struct gb_loaded_driver *drv, const char *sym)
+{
+	unsigned long ord;
+
+	if (sym[0] == '#')
+		return kstrtoul(sym + 1, 10, &ord) ? NULL :
+			gb_pe_find_export_ordinal(drv->image_base, drv->image_size, (u32)ord);
+	return gb_pe_find_export(drv->image_base, drv->image_size, sym);
+}
+
+/*
+ * An API-set extension the installation has no host for (e.g. ext-ms-win-ntos-ksr on a
+ * SKU without kernel soft restart). Drivers test such extensions for presence before use
+ * (ApiSetQueryApiSetPresence / ...IsPresent); calls that still arrive fail cleanly.
+ */
+static NTSTATUS NTAPI gb_api_set_absent(void)
+{
+	return (NTSTATUS)0xC00000BBU; /* STATUS_NOT_SUPPORTED */
+}
+
+#define GB_MAX_FORWARD_DEPTH 4
+
+/* The image named host, from the set or the loaded drivers. */
+static struct gb_loaded_driver *gb_set_find_image(struct gb_set_ctx *sc, const char *host)
+{
+	struct gb_loaded_driver *drv, *res = NULL;
+	unsigned long flags;
+	u32 i;
+
+	for (i = 0; i < sc->count; i++) {
+		if (sc->drvs[i] && strcasecmp(sc->drvs[i]->name, host) == 0)
+			return sc->drvs[i];
+	}
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(drv, &gb_drivers, list) {
+		if (strcasecmp(drv->name, host) == 0) {
+			res = drv;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return res;
+}
+
+static void *gb_set_resolve_depth(struct gb_set_ctx *sc, const char *module, const char *sym,
+				  int depth)
+{
+	struct gb_loaded_driver *img;
+	const char *host = module;
+	const char *fwd, *dot;
+	char fwd_mod[GLASSBONE_MAX_NAME];
+	void *fn;
+	u32 i;
+
+	for (i = 0; i < sc->alias_count; i++) {
+		if (strcasecmp(sc->aliases[i].from, module) == 0) {
+			host = sc->aliases[i].to;
+			if (host[0] == '\0')
+				return (void *)gb_api_set_absent;
+			break;
+		}
+	}
+	img = gb_set_find_image(sc, host);
+	if (!img)
+		return gb_lookup_nt_export(host, sym);
+	fn = gb_image_export(img, sym);
+	if (fn || sym[0] == '#' || depth >= GB_MAX_FORWARD_DEPTH)
+		return fn;
+	/* Export forwarders ("win32k.DxDdGetDxgkWin32kInterface") name a kernel module. */
+	fwd = gb_pe_find_forwarder(img->image_base, img->image_size, sym);
+	dot = fwd ? strchr(fwd, '.') : NULL;
+	if (!dot || (size_t)(dot - fwd) + sizeof(".sys") > sizeof(fwd_mod))
+		return NULL;
+	snprintf(fwd_mod, sizeof(fwd_mod), "%.*s.sys", (int)(dot - fwd), fwd);
+	if (gb_set_find_image(sc, fwd_mod))
+		return gb_set_resolve_depth(sc, fwd_mod, dot + 1, depth + 1);
+	snprintf(fwd_mod, sizeof(fwd_mod), "%.*s.dll", (int)(dot - fwd), fwd);
+	return gb_set_resolve_depth(sc, fwd_mod, dot + 1, depth + 1);
+}
+
+/* Bind an import: the set's images, then loaded drivers, then the emulated kernel. */
+static void *gb_set_resolve(const char *module, const char *sym, void *ctx)
+{
+	return gb_set_resolve_depth(ctx, module, sym, 0);
+}
+
+static bool gb_set_note_missing(const char *module, const char *sym, void *ctx)
+{
+	struct gb_set_ctx *sc = ctx;
+	int n;
+
+	sc->missing++;
+	if (sc->report && sc->report_used < sc->report_len) {
+		n = snprintf(sc->report + sc->report_used, sc->report_len - sc->report_used,
+			     "%s!%s\n", module, sym);
+		if (n > 0)
+			sc->report_used = min_t(u32, sc->report_used + (u32)n, sc->report_len);
+	}
+	return true;
+}
+
+int gb_host_load_image_set(struct gb_load_image_set *req,
+			   struct gb_image_set_entry *entries,
+			   const struct gb_image_alias *aliases,
+			   char *report)
+{
+	struct gb_set_ctx sc = {
+		.count = req->entry_count,
+		.aliases = aliases,
+		.alias_count = req->alias_count,
+		.report = report,
+		.report_len = req->report_len,
+	};
+	unsigned long flags;
+	u32 i;
+	int rc = 0;
+
+	req->failed_index = -1;
+	req->missing_count = 0;
+	req->report_used = 0;
+	sc.drvs = kcalloc(req->entry_count, sizeof(*sc.drvs), GFP_KERNEL);
+	if (!sc.drvs)
+		return -ENOMEM;
+
+	mutex_lock(&gb_host_lock);
+	/* 1. Map every image that is not loaded yet. */
+	for (i = 0; i < req->entry_count; i++) {
+		const u8 *raw = (const u8 *)(uintptr_t)entries[i].image_ptr;
+
+		if (find_driver_locked(entries[i].name))
+			continue;
+		sc.drvs[i] = gb_map_set_image(&entries[i], raw);
+		if (!sc.drvs[i]) {
+			req->failed_index = (s32)i;
+			rc = -ENOEXEC;
+			goto discard;
+		}
+	}
+	/* 2. Bind every import of every new image; collect all that cannot be bound. */
+	for (i = 0; i < req->entry_count; i++) {
+		int n;
+
+		if (!sc.drvs[i])
+			continue;
+		n = gb_pe_resolve_imports_ex(sc.drvs[i]->image_base, sc.drvs[i]->image_size,
+					     gb_set_resolve, &sc, gb_set_note_missing, &sc);
+		if (n < 0) {
+			req->failed_index = (s32)i;
+			rc = n;
+			goto discard;
+		}
+	}
+	req->missing_count = sc.missing;
+	req->report_used = sc.report_used;
+	if (sc.missing) {
+		pr_info("glassbone: image set has %u unresolved imports; nothing loaded\n",
+			sc.missing);
+		goto discard;
+	}
+	/* 3. Protect and publish, then initialize in the given order. */
+	for (i = 0; i < req->entry_count; i++) {
+		if (!sc.drvs[i])
+			continue;
+		rc = gb_image_protect_wx(sc.drvs[i]->image_base, sc.drvs[i]->image_size);
+		if (rc) {
+			req->failed_index = (s32)i;
+			goto discard;
+		}
+	}
+	for (i = 0; i < req->entry_count; i++) {
+		if (!sc.drvs[i])
+			continue;
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		list_add_tail(&sc.drvs[i]->list, &gb_drivers);
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+	}
+	for (i = 0; i < req->entry_count; i++) {
+		struct gb_loaded_driver *drv = sc.drvs[i];
+		void *init = NULL;
+		NTSTATUS st = 0;
+
+		if (!drv)
+			continue;
+		if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
+			init = drv->drv_obj->DriverInit;
+		else if (entries[i].flags & GB_IMAGE_CALL_DLL_INITIALIZE)
+			init = gb_pe_find_export(drv->image_base, drv->image_size, "DllInitialize");
+		if (!init)
+			continue;
+		pr_info("glassbone: initializing '%s' (%s)\n", drv->name,
+			entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY ? "DriverEntry" : "DllInitialize");
+		gb_active_drv = drv;
+		mutex_unlock(&gb_host_lock);
+		if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
+			st = (NTSTATUS)gb_win64_call2(init, (u64)(uintptr_t)drv->drv_obj,
+						      (u64)(uintptr_t)&drv->reg_path);
+		else
+			st = (NTSTATUS)gb_win64_call1(init, (u64)(uintptr_t)&drv->reg_path);
+		mutex_lock(&gb_host_lock);
+		gb_active_drv = NULL;
+		entries[i].nt_status = st;
+		pr_info("glassbone: '%s' initialization returned 0x%08x\n", drv->name, (u32)st);
+		if (!NT_SUCCESS(st)) {
+			/* Images stay loaded: the set may be partially usable and is inspectable. */
+			req->failed_index = (s32)i;
+			break;
+		}
+	}
+	mutex_unlock(&gb_host_lock);
+	kfree(sc.drvs);
+	return 0;
+
+discard:
+	for (i = 0; i < req->entry_count; i++) {
+		if (sc.drvs[i])
+			free_driver_locked(sc.drvs[i]);
+	}
+	mutex_unlock(&gb_host_lock);
+	kfree(sc.drvs);
+	return rc;
 }
 
 static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
