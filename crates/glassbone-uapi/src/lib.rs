@@ -150,6 +150,40 @@ pub struct GbHandleOp {
     pub kind: u32,
 }
 
+/* NT system services of the kernel, looked up by name and called by id */
+pub const GB_SERVICE_NAME_MAX: usize = 64;
+pub const GB_SERVICE_MAX_ARGS: usize = 17;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbServiceLookup {
+    pub name: [u8; GB_SERVICE_NAME_MAX],
+    /// Out: service id, -1 when the kernel does not implement the service.
+    pub service: i32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbServiceCall {
+    pub service: u32,
+    pub nt_status: i32,
+    pub args: [u64; GB_SERVICE_MAX_ARGS],
+}
+
+pub const GLASSBONE_IOC_SERVICE_LOOKUP: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    9,
+    core::mem::size_of::<GbServiceLookup>(),
+);
+pub const GLASSBONE_IOC_SERVICE_CALL: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    10,
+    core::mem::size_of::<GbServiceCall>(),
+);
+
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
 pub const GLASSBONE_MAX_IMAGE_ALIASES: usize = 512;
@@ -405,6 +439,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);
         assert_eq!(core::mem::size_of::<GbHandleOp>(), 32);
+        assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
+        assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

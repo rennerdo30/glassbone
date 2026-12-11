@@ -25,9 +25,12 @@
 #include <linux/string.h>
 #include <linux/list.h>
 #include <linux/log2.h>
+#include <linux/uaccess.h>
+#include <linux/mm.h>
 
 #include "nt_ob.h"
 #include "../include/glassbone_uapi.h"
+#include "nt_services.h"
 #include "nt_ps.h"
 #include "nt_exports.h"
 #include "driver_host.h"
@@ -1350,4 +1353,378 @@ void gb_ob_exit(void)
 	gb_ob_type_count = 0;
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
 	rcu_barrier();
+}
+
+/* ---- System services of the object manager (called from user mode) ---- */
+
+#define GB_OB_SVC_MAX_TARGET 1024
+
+/* Reads a user UNICODE_STRING into `buf` (at most `cap` characters). */
+static NTSTATUS gb_ob_read_user_ustr(u64 uptr, WCHAR *buf, size_t cap, size_t *chars)
+{
+	UNICODE_STRING us;
+	size_t n;
+
+	if (!uptr || copy_from_user(&us, (const void __user *)(uintptr_t)uptr, sizeof(us)))
+		return STATUS_ACCESS_VIOLATION;
+	n = us.Length / sizeof(WCHAR);
+	if (n > cap)
+		return STATUS_NAME_TOO_LONG;
+	if (n && copy_from_user(buf, (const void __user *)us.Buffer, n * sizeof(WCHAR)))
+		return STATUS_ACCESS_VIOLATION;
+	*chars = n;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * The full path an OBJECT_ATTRIBUTES from user mode names: RootDirectory's
+ * path, a backslash and ObjectName, or ObjectName alone.
+ */
+static NTSTATUS gb_ob_user_path(u64 oa_ptr, WCHAR *path, size_t *chars, ULONG *attributes)
+{
+	OBJECT_ATTRIBUTES oa;
+	size_t n = 0, rn;
+	NTSTATUS st;
+
+	if (!oa_ptr || copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+		return STATUS_ACCESS_VIOLATION;
+	/* User mode cannot create kernel handles */
+	*attributes = oa.Attributes & ~GB_OBJ_KERNEL_HANDLE;
+	if (oa.RootDirectory) {
+		PVOID root;
+		UNICODE_STRING rname;
+
+		st = gb_ob_reference_by_handle(oa.RootDirectory, gb_ob_directory_type, &root, NULL);
+		if (st)
+			return st;
+		st = gb_ob_query_name(root, &rname, path, GB_OB_MAX_NAME);
+		gb_ob_dereference(root);
+		if (st)
+			return st;
+		n = rname.Length / sizeof(WCHAR);
+		if (n == 1)
+			n = 0;          /* the root itself: "\" + name */
+		if (n + 1 >= GB_OB_MAX_NAME)
+			return STATUS_NAME_TOO_LONG;
+		path[n++] = '\\';
+	}
+	if (!oa.ObjectName)
+		return n ? STATUS_SUCCESS : STATUS_OBJECT_NAME_INVALID;
+	st = gb_ob_read_user_ustr((u64)(uintptr_t)oa.ObjectName, path + n,
+				  GB_OB_MAX_NAME - 1 - n, &rn);
+	if (st)
+		return st;
+	*chars = n + rn;
+	path[*chars] = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ob_put_user_handle(u64 out, HANDLE h)
+{
+	if (out && copy_to_user((void __user *)(uintptr_t)out, &h, sizeof(h))) {
+		gb_ob_close_handle(h);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* Creates a named object of a kernel type from user mode and returns a handle. */
+static NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
+				 POBJECT_TYPE type, ULONG body_size,
+				 void (*init)(PVOID body, const void *ctx), const void *ctx)
+{
+	WCHAR *path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	UNICODE_STRING name;
+	size_t chars = 0;
+	ULONG attributes;
+	PVOID body;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_user_path(oa_ptr, path, &chars, &attributes);
+	if (st == STATUS_OBJECT_NAME_INVALID)
+		chars = 0;          /* unnamed */
+	else if (st)
+		goto out;
+	name.Buffer = path;
+	name.Length = name.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+	st = gb_ob_create_object(type, chars ? &name : NULL, attributes, NULL, body_size, &body);
+	if (st)
+		goto out;
+	if (init)
+		init(body, ctx);
+	st = gb_ob_insert(body, access, 0, NULL, &h);
+	if (st >= 0) {
+		NTSTATUS put = gb_ob_put_user_handle(out_handle, h);
+
+		if (put)
+			st = put;
+	}
+out:
+	kfree(path);
+	return st;
+}
+
+/* Opens a named object of `type` from user mode. */
+static NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
+			       POBJECT_TYPE type, ULONG extra_attributes)
+{
+	WCHAR *path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	UNICODE_STRING name;
+	size_t chars = 0;
+	ULONG attributes;
+	PVOID object;
+	HANDLE h;
+	NTSTATUS st;
+
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_user_path(oa_ptr, path, &chars, &attributes);
+	if (st)
+		goto out;
+	name.Buffer = path;
+	name.Length = name.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+	st = gb_ob_reference_by_name(&name, attributes | extra_attributes, type, &object);
+	if (st)
+		goto out;
+	st = gb_ob_create_handle(object, access, attributes, &h);
+	gb_ob_dereference(object);
+	if (!st)
+		st = gb_ob_put_user_handle(out_handle, h);
+out:
+	kfree(path);
+	return st;
+}
+
+static void gb_ob_init_dir_body(PVOID body, const void *ctx)
+{
+	(void)ctx;
+	gb_ob_dir_init(body);
+}
+
+/* NtCreateDirectoryObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
+NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a)
+{
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ob_directory_type,
+				sizeof(struct gb_ob_dir), gb_ob_init_dir_body, NULL);
+}
+
+/* NtCreateDirectoryObjectEx(..., HANDLE ShadowDirectory, ULONG Flags): no shadow directories */
+NTSTATUS gb_svc_NtCreateDirectoryObjectEx(const u64 *a)
+{
+	return gb_svc_NtCreateDirectoryObject(a);
+}
+
+NTSTATUS gb_svc_NtOpenDirectoryObject(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ob_directory_type, 0);
+}
+
+static void gb_ob_init_link_body(PVOID body, const void *ctx)
+{
+	const UNICODE_STRING *target = ctx;
+	struct gb_ob_symlink *sl = body;
+
+	memcpy(sl->buf, target->Buffer, target->Length);
+	sl->target.Buffer = sl->buf;
+	sl->target.Length = target->Length;
+	sl->target.MaximumLength = (USHORT)sizeof(sl->buf);
+}
+
+/* NtCreateSymbolicLinkObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING) */
+NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a)
+{
+	WCHAR *buf = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	UNICODE_STRING target;
+	size_t chars;
+	NTSTATUS st;
+
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_read_user_ustr(a[3], buf, GB_OB_MAX_NAME - 1, &chars);
+	if (!st) {
+		target.Buffer = buf;
+		target.Length = target.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+		st = gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ob_symlink_type,
+				      sizeof(struct gb_ob_symlink), gb_ob_init_link_body, &target);
+	}
+	kfree(buf);
+	return st;
+}
+
+NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ob_symlink_type, GB_OBJ_OPENLINK);
+}
+
+/* NtQuerySymbolicLinkObject(HANDLE, PUNICODE_STRING LinkTarget, PULONG ReturnedLength) */
+NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a)
+{
+	struct gb_ob_symlink *sl;
+	UNICODE_STRING out;
+	PVOID object;
+	ULONG needed;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_ob_symlink_type, &object, NULL);
+	if (st)
+		return st;
+	sl = object;
+	needed = sl->target.Length + sizeof(WCHAR);
+	if (a[2] && copy_to_user((void __user *)(uintptr_t)a[2], &needed, sizeof(needed))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+	if (!a[1] || copy_from_user(&out, (const void __user *)(uintptr_t)a[1], sizeof(out))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+	if (out.MaximumLength < sl->target.Length) {
+		st = STATUS_BUFFER_TOO_SMALL;
+		goto out;
+	}
+	if (copy_to_user((void __user *)out.Buffer, sl->target.Buffer, sl->target.Length)) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+	if (out.MaximumLength >= needed) {
+		WCHAR nul = 0;
+
+		if (copy_to_user((u8 __user *)out.Buffer + sl->target.Length, &nul, sizeof(nul))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out;
+		}
+	}
+	out.Length = sl->target.Length;
+	if (copy_to_user((void __user *)(uintptr_t)a[1], &out, sizeof(out)))
+		st = STATUS_ACCESS_VIOLATION;
+out:
+	gb_ob_dereference(object);
+	return st;
+}
+
+/*
+ * NtQueryDirectoryObject(HANDLE, PVOID Buffer, ULONG Length, BOOLEAN ReturnSingleEntry,
+ *                        BOOLEAN RestartScan, PULONG Context, PULONG ReturnLength)
+ * The buffer gets OBJECT_DIRECTORY_INFORMATION entries (Name, TypeName), a zeroed
+ * terminator entry, then the string data.
+ */
+NTSTATUS gb_svc_NtQueryDirectoryObject(const u64 *a)
+{
+	struct gb_ob_entry_snap {
+		WCHAR  name[GB_OB_MAX_NAME];
+		size_t name_chars;
+		const UNICODE_STRING *type;
+	};
+	u8 __user *ubuf = (u8 __user *)(uintptr_t)a[1];
+	ULONG length = (ULONG)a[2], context = 0, index, taken = 0, used;
+	bool single = (u8)a[3], restart = (u8)a[4];
+	struct gb_ob_entry_snap *snap = NULL;
+	struct gb_ob_object *dir, *o;
+	size_t count = 0, i, strings;
+	unsigned long flags;
+	u8 *kbuf = NULL;
+	PVOID object;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_ob_directory_type, &object,
+				       NULL);
+	if (st)
+		return st;
+	dir = gb_ob_of(object);
+	if (!restart && a[5] &&
+	    copy_from_user(&context, (const void __user *)(uintptr_t)a[5], sizeof(context))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+
+	/* Snapshot the entries from the context on */
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	list_for_each_entry(o, &((struct gb_ob_dir *)dir->body)->entries, dir_link)
+		count++;
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	snap = kvcalloc(count ? count : 1, sizeof(*snap), GFP_KERNEL);
+	if (!snap) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	i = 0;
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	list_for_each_entry(o, &((struct gb_ob_dir *)dir->body)->entries, dir_link) {
+		if (i >= count)
+			break;
+		snap[i].name_chars = min_t(size_t, o->name_info.Name.Length / sizeof(WCHAR),
+					   GB_OB_MAX_NAME - 1);
+		memcpy(snap[i].name, o->name_info.Name.Buffer, snap[i].name_chars * sizeof(WCHAR));
+		snap[i].type = gb_ob_type_name(gb_ob_rec(o)->body);
+		i++;
+	}
+	count = i;
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+
+	if (context >= count) {
+		st = STATUS_NO_MORE_ENTRIES;
+		goto out;
+	}
+	kbuf = kvzalloc(length ? length : 1, GFP_KERNEL);
+	if (!kbuf) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	/* Entries first, strings from the end of the entry array on */
+	for (index = context; index < count; index++) {
+		ULONG n = index - context + 1;
+		ULONG head = (n + 1) * (ULONG)(2 * sizeof(UNICODE_STRING));
+
+		strings = 0;
+		for (i = context; i <= index; i++)
+			strings += (snap[i].name_chars + 1) * sizeof(WCHAR) +
+				   snap[i].type->Length + sizeof(WCHAR);
+		if (head + strings > length)
+			break;
+		taken = n;
+		if (single)
+			break;
+	}
+	if (!taken) {
+		ULONG need = 3 * (ULONG)(2 * sizeof(UNICODE_STRING)) +
+			     (ULONG)((snap[context].name_chars + 1) * sizeof(WCHAR)) +
+			     snap[context].type->Length + sizeof(WCHAR);
+
+		st = STATUS_BUFFER_TOO_SMALL;
+		if (a[6] && copy_to_user((void __user *)(uintptr_t)a[6], &need, sizeof(need)))
+			st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+	used = (taken + 1) * (ULONG)(2 * sizeof(UNICODE_STRING));
+	for (i = 0; i < taken; i++) {
+		UNICODE_STRING *e = (UNICODE_STRING *)(kbuf + i * 2 * sizeof(UNICODE_STRING));
+		struct gb_ob_entry_snap *s = &snap[context + i];
+		ULONG nb = (ULONG)(s->name_chars * sizeof(WCHAR));
+
+		memcpy(kbuf + used, s->name, nb);
+		e[0].Buffer = (WCHAR *)(ubuf + used);
+		e[0].Length = (USHORT)nb;
+		e[0].MaximumLength = (USHORT)(nb + sizeof(WCHAR));
+		used += nb + sizeof(WCHAR);
+		memcpy(kbuf + used, s->type->Buffer, s->type->Length);
+		e[1].Buffer = (WCHAR *)(ubuf + used);
+		e[1].Length = s->type->Length;
+		e[1].MaximumLength = (USHORT)(s->type->Length + sizeof(WCHAR));
+		used += s->type->Length + sizeof(WCHAR);
+	}
+	context += taken;
+	if (copy_to_user(ubuf, kbuf, used) ||
+	    (a[5] && copy_to_user((void __user *)(uintptr_t)a[5], &context, sizeof(context))) ||
+	    (a[6] && copy_to_user((void __user *)(uintptr_t)a[6], &used, sizeof(used))))
+		st = STATUS_ACCESS_VIOLATION;
+	else
+		st = (context < count && !single) ? STATUS_MORE_ENTRIES : STATUS_SUCCESS;
+out:
+	kvfree(kbuf);
+	kvfree(snap);
+	gb_ob_dereference(object);
+	return st;
 }

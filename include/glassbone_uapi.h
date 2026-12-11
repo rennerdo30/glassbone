@@ -190,6 +190,27 @@ struct gb_handle_op {
 	__u32 kind;       /* out */
 };
 
+/*
+ * NT system services of the kernel, called by name: gbexec looks each name of
+ * its ntdll's system call stubs up once (GLASSBONE_IOC_SERVICE_LOOKUP) and
+ * forwards the calls the kernel implements (GLASSBONE_IOC_SERVICE_CALL) in
+ * the calling thread, with the caller's user-mode pointers.
+ */
+#define GB_SERVICE_NAME_MAX 64
+#define GB_SERVICE_MAX_ARGS 17
+
+struct gb_service_lookup {
+	char  name[GB_SERVICE_NAME_MAX];
+	__s32 service;  /* out: service id, -1 when the kernel does not implement it */
+	__u32 reserved;
+};
+
+struct gb_service_call {
+	__u32 service;
+	__s32 nt_status; /* out */
+	__u64 args[GB_SERVICE_MAX_ARGS];
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER    _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS     _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -198,5 +219,7 @@ struct gb_handle_op {
 #define GLASSBONE_IOC_REGISTER_PROCESS _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
 #define GLASSBONE_IOC_LOAD_IMAGE_SET   _IOWR(GLASSBONE_IOC_MAGIC, 7, struct gb_load_image_set)
 #define GLASSBONE_IOC_HANDLE           _IOWR(GLASSBONE_IOC_MAGIC, 8, struct gb_handle_op)
+#define GLASSBONE_IOC_SERVICE_LOOKUP   _IOWR(GLASSBONE_IOC_MAGIC, 9, struct gb_service_lookup)
+#define GLASSBONE_IOC_SERVICE_CALL     _IOWR(GLASSBONE_IOC_MAGIC, 10, struct gb_service_call)
 
 #endif /* _GLASSBONE_UAPI_H */

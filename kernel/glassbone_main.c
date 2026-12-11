@@ -18,6 +18,7 @@
 #include "nt_syscall.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
+#include "nt_services.h"
 
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
@@ -331,6 +332,33 @@ static long gb_ioctl_handle(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_service_lookup(unsigned long arg)
+{
+	struct gb_service_lookup req;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	gb_service_lookup_ioctl(&req);
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+static long gb_ioctl_service_call(unsigned long arg)
+{
+	struct gb_service_call req;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	rc = gb_service_call_ioctl(&req);
+	if (rc)
+		return rc;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -350,6 +378,10 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_load_image_set(arg);
 	case GLASSBONE_IOC_HANDLE:
 		return gb_ioctl_handle(arg);
+	case GLASSBONE_IOC_SERVICE_LOOKUP:
+		return gb_ioctl_service_lookup(arg);
+	case GLASSBONE_IOC_SERVICE_CALL:
+		return gb_ioctl_service_call(arg);
 	default:
 		return -ENOTTY;
 	}

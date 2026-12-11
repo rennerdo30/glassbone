@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * NT system services of the glassbone kernel, called by name from gbexec
+ * (docs/KERNEL.md). Each service takes the caller's arguments as passed to
+ * the system call; pointers are user-mode pointers of the calling process.
+ */
+#ifndef _GLASSBONE_NT_SERVICES_H
+#define _GLASSBONE_NT_SERVICES_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+struct gb_service_lookup;
+struct gb_service_call;
+
+int gb_service_lookup_ioctl(struct gb_service_lookup *req);
+int gb_service_call_ioctl(struct gb_service_call *req);
+
+/* Object manager (nt_ob.c) */
+NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a);
+NTSTATUS gb_svc_NtCreateDirectoryObjectEx(const u64 *a);
+NTSTATUS gb_svc_NtOpenDirectoryObject(const u64 *a);
+NTSTATUS gb_svc_NtQueryDirectoryObject(const u64 *a);
+NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
+NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
+NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
+
+#endif /* _GLASSBONE_NT_SERVICES_H */
