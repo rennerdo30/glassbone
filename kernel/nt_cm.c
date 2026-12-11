@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The configuration manager of the glassbone NT kernel (docs/KERNEL.md, K5),
- * read side. Booting loads the machine hives of the installation and mounts
- * them under \REGISTRY\MACHINE and \REGISTRY\USER\.DEFAULT. Keys are objects
- * of type "Key"; their bodies name a hive cell (or a key above the hives).
- * The services serve programs (user-mode buffers), the Zw* exports drivers.
+ * The configuration manager of the glassbone NT kernel (docs/KERNEL.md, K5).
+ *
+ * Booting loads the machine hives of the installation and mounts them under
+ * \REGISTRY\MACHINE and \REGISTRY\USER\.DEFAULT; changes live in the overlay
+ * (cm_overlay.c), journaled next to the hives. Keys are objects of type
+ * "Key" whose body holds the key's canonical path (CurrentControlSet
+ * resolved) and its hive cell, if the hive has the key.
+ *
+ * The system services serve programs (user-mode buffers); the Zw* exports
+ * serve drivers (kernel buffers). Both run the same operations.
  */
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
-#include <linux/mutex.h>
 #include <linux/rwsem.h>
 
 #include "nt_cm.h"
 #include "cm_hive.h"
+#include "cm_overlay.h"
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_exports.h"
@@ -24,6 +29,7 @@
 #define GB_CM_MAX_NAME   256
 #define GB_CM_MAX_MOUNTS 16
 #define GB_CM_LINUX_PATH 640
+#define GB_CM_CCS_MAX    999
 
 /* KEY_INFORMATION_CLASS */
 #define GB_KEY_BASIC  0
@@ -38,30 +44,38 @@
 #define GB_KV_FULL_ALIGN64    3
 #define GB_KV_PARTIAL_ALIGN64 4
 
+/* Header sizes of the information structures */
+#define GB_KEY_BASIC_HDR    0x10
+#define GB_KEY_NODE_HDR     0x18
+#define GB_KEY_FULL_HDR     0x2c
+#define GB_KEY_NAME_HDR     0x04
+#define GB_KEY_CACHED_HDR   0x24
+#define GB_KV_BASIC_HDR     0x0c
+#define GB_KV_FULL_HDR      0x14
+#define GB_KV_PARTIAL_HDR   0x0c
+#define GB_KV_PARTIAL64_HDR 0x08
+
 #define GB_REG_DWORD 4
 
-/* Header sizes of the information structures */
-#define GB_KEY_BASIC_HDR   0x10
-#define GB_KEY_NODE_HDR    0x18
-#define GB_KEY_FULL_HDR    0x2c
-#define GB_KEY_NAME_HDR    0x04
-#define GB_KEY_CACHED_HDR  0x24
-#define GB_KV_BASIC_HDR    0x0c
-#define GB_KV_FULL_HDR     0x14
-#define GB_KV_PARTIAL_HDR  0x0c
-#define GB_KV_PARTIAL64_HDR 0x08
+/* NtCreateKey options and dispositions */
+#define GB_REG_OPTION_VOLATILE     0x1
+#define GB_REG_CREATED_NEW_KEY     1
+#define GB_REG_OPENED_EXISTING_KEY 2
 
 struct gb_cm_mount {
 	WCHAR           path[GB_CM_MAX_PATH];
 	size_t          chars;
 	struct gb_hive *hive;
-	u32             control_set;  /* SYSTEM: the cell CurrentControlSet links to */
+	u32             control_set;        /* SYSTEM: cell CurrentControlSet links to */
+	WCHAR           ccs_name[16];       /* e.g. ControlSet001 */
+	size_t          ccs_chars;
 };
 
 /* Body of a Key object */
 struct gb_cm_key {
-	struct gb_hive *hive;     /* NULL above the hives (\REGISTRY, \REGISTRY\MACHINE, ...) */
-	u32             cell;
+	struct gb_hive *hive;    /* the mount's hive; NULL above the hives */
+	u32             cell;    /* the hive's copy, GB_HCELL_NIL when only the overlay has it */
+	bool            is_volatile;
 	size_t          chars;
 	WCHAR           path[GB_CM_MAX_PATH];
 };
@@ -71,7 +85,7 @@ static struct gb_cm_mount gb_cm_mounts[GB_CM_MAX_MOUNTS];
 static unsigned int gb_cm_mount_count;
 static POBJECT_TYPE gb_cm_key_type;
 
-/* Keys above the hives, each with the mounts directly below it */
+/* Keys above the hives */
 static const WCHAR *const gb_cm_virtual[] = {
 	L"\\REGISTRY", L"\\REGISTRY\\MACHINE", L"\\REGISTRY\\USER",
 };
@@ -110,79 +124,132 @@ static bool gb_eq_ci(const WCHAR *a, size_t an, const WCHAR *b, size_t bn)
 
 /* ---- Resolution ---- */
 
-static NTSTATUS gb_cm_resolve_locked(const WCHAR *path, size_t chars, struct gb_cm_key *key)
+static bool gb_cm_is_virtual(const WCHAR *p, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(gb_cm_virtual); i++)
+		if (gb_eq_ci(p, n, gb_cm_virtual[i], gb_wlen(gb_cm_virtual[i])))
+			return true;
+	return false;
+}
+
+/*
+ * Resolves a key path into `key` with the canonical path (CurrentControlSet
+ * replaced by the control set) and the hive cell. A key exists when the hive
+ * has it and no deletion hides it, or when the overlay created it.
+ */
+static NTSTATUS gb_cm_resolve_locked(const WCHAR *in, size_t chars, struct gb_cm_key *key)
 {
 	static const WCHAR ccs[] = L"CurrentControlSet";
 	struct gb_cm_mount *m = NULL;
-	size_t i, pos, best = 0;
+	size_t i, pos, best = 0, out;
+	WCHAR *src;
 	u32 cell;
 
-	while (chars > 1 && path[chars - 1] == '\\')
+	while (chars > 1 && in[chars - 1] == '\\')
 		chars--;
 	if (chars >= GB_CM_MAX_PATH)
 		return STATUS_OBJECT_NAME_INVALID;
 	key->hive = NULL;
-	key->cell = 0;
-	if (path != key->path)
-		memcpy(key->path, path, chars * sizeof(WCHAR));
-	key->chars = chars;
+	key->cell = GB_HCELL_NIL;
+	key->is_volatile = false;
 
 	for (i = 0; i < gb_cm_mount_count; i++) {
 		if (gb_cm_mounts[i].chars > best &&
-		    gb_prefix_ci(path, chars, gb_cm_mounts[i].path, gb_cm_mounts[i].chars)) {
+		    gb_prefix_ci(in, chars, gb_cm_mounts[i].path, gb_cm_mounts[i].chars)) {
 			m = &gb_cm_mounts[i];
 			best = m->chars;
 		}
 	}
 	if (!m) {
-		for (i = 0; i < ARRAY_SIZE(gb_cm_virtual); i++)
-			if (gb_eq_ci(path, chars, gb_cm_virtual[i], gb_wlen(gb_cm_virtual[i])))
-				return STATUS_SUCCESS;
+		if (in != key->path)
+			memcpy(key->path, in, chars * sizeof(WCHAR));
+		key->chars = chars;
+		if (gb_cm_is_virtual(key->path, chars))
+			return STATUS_SUCCESS;
+		/* e.g. \REGISTRY\USER\<sid> keys the overlay created */
+		if (gb_cmo_key_created(key->path, chars) && !gb_cmo_key_masked(key->path, chars)) {
+			key->is_volatile = gb_cmo_key_volatile(key->path, chars);
+			return STATUS_SUCCESS;
+		}
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 
+	/* Rebuild the path component by component (in and key->path may alias) */
+	src = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!src)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	memcpy(src, in, chars * sizeof(WCHAR));
+	memcpy(key->path, m->path, m->chars * sizeof(WCHAR));
+	out = m->chars;
 	key->hive = m->hive;
 	cell = m->hive->root;
 	pos = m->chars;
 	while (pos < chars) {
 		size_t start = ++pos, n;
+		const WCHAR *comp;
 
-		while (pos < chars && path[pos] != '\\')
+		while (pos < chars && src[pos] != '\\')
 			pos++;
 		n = pos - start;
 		if (!n)
 			continue;
+		comp = src + start;
 		if (cell == m->hive->root && m->control_set != GB_HCELL_NIL &&
-		    gb_eq_ci(path + start, n, ccs, ARRAY_SIZE(ccs) - 1))
+		    gb_eq_ci(comp, n, ccs, ARRAY_SIZE(ccs) - 1)) {
+			comp = m->ccs_name;
+			n = m->ccs_chars;
 			cell = m->control_set;
-		else
-			cell = gb_hive_find_subkey(m->hive, cell, path + start, n);
-		if (cell == GB_HCELL_NIL)
-			return pos < chars ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
+		} else if (cell != GB_HCELL_NIL) {
+			cell = gb_hive_find_subkey(m->hive, cell, comp, n);
+		}
+		if (out + 1 + n >= GB_CM_MAX_PATH) {
+			kfree(src);
+			return STATUS_OBJECT_NAME_INVALID;
+		}
+		key->path[out++] = '\\';
+		memcpy(key->path + out, comp, n * sizeof(WCHAR));
+		out += n;
+		if (cell != GB_HCELL_NIL && gb_cmo_key_masked(key->path, out))
+			cell = GB_HCELL_NIL;
+		if (cell == GB_HCELL_NIL && !gb_cmo_key_created(key->path, out)) {
+			kfree(src);
+			key->chars = out;
+			return pos < chars ? STATUS_OBJECT_PATH_NOT_FOUND :
+					     STATUS_OBJECT_NAME_NOT_FOUND;
+		}
 	}
+	kfree(src);
+	key->chars = out;
 	key->cell = cell;
+	key->is_volatile = gb_cmo_key_volatile(key->path, key->chars);
 	return STATUS_SUCCESS;
 }
 
-/* ---- Boot: loading the machine hives ---- */
+/* ---- Boot ---- */
 
-static u32 gb_cm_find_control_set(struct gb_hive *h)
+static u32 gb_cm_find_control_set(struct gb_cm_mount *m)
 {
 	static const WCHAR select[] = L"Select", current_name[] = L"Current";
+	static const WCHAR base[] = L"ControlSet";
+	struct gb_hive *h = m->hive;
 	struct gb_hive_value v;
-	WCHAR name[] = L"ControlSet000";
 	u32 sel, cur = 0;
+	size_t n = ARRAY_SIZE(base) - 1;
 
 	sel = gb_hive_find_subkey(h, h->root, select, ARRAY_SIZE(select) - 1);
 	if (sel == GB_HCELL_NIL ||
 	    !gb_hive_find_value(h, sel, current_name, ARRAY_SIZE(current_name) - 1, &v) ||
 	    v.type != GB_REG_DWORD || gb_hive_value_data(h, &v, (u8 *)&cur, sizeof(cur)) != 4 ||
-	    !cur || cur > 999)
+	    !cur || cur > GB_CM_CCS_MAX)
 		return GB_HCELL_NIL;
-	name[10] = '0' + cur / 100;
-	name[11] = '0' + cur / 10 % 10;
-	name[12] = '0' + cur % 10;
-	return gb_hive_find_subkey(h, h->root, name, ARRAY_SIZE(name) - 1);
+	memcpy(m->ccs_name, base, n * sizeof(WCHAR));
+	m->ccs_name[n++] = '0' + cur / 100;
+	m->ccs_name[n++] = '0' + cur / 10 % 10;
+	m->ccs_name[n++] = '0' + cur % 10;
+	m->ccs_chars = n;
+	return gb_hive_find_subkey(h, h->root, m->ccs_name, n);
 }
 
 static int gb_cm_mount(const char *root, const char *file, const WCHAR *nt_path)
@@ -196,19 +263,31 @@ static int gb_cm_mount(const char *root, const char *file, const WCHAR *nt_path)
 		return -ENOMEM;
 	snprintf(path, GB_CM_LINUX_PATH, "%s/System32/config/%s", root, file);
 	rc = gb_hive_load(path, &h);
-	if (rc) {
+	if (rc)
 		pr_warn("glassbone: registry hive %s not loaded (%d)\n", path, rc);
-		kfree(path);
-		return rc;
-	}
 	kfree(path);
+	if (rc)
+		return rc;
 	m = &gb_cm_mounts[gb_cm_mount_count++];
 	m->chars = gb_wlen(nt_path);
 	memcpy(m->path, nt_path, (m->chars + 1) * sizeof(WCHAR));
 	m->hive = h;
 	m->control_set = GB_HCELL_NIL;
-	if (!strcmp(file, "SYSTEM"))
-		m->control_set = gb_cm_find_control_set(h);
+	if (!strcmp(file, "SYSTEM")) {
+		m->control_set = gb_cm_find_control_set(m);
+		if (m->control_set != GB_HCELL_NIL) {
+			WCHAR *target = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+			size_t n = m->chars;
+
+			if (target) {
+				memcpy(target, m->path, n * sizeof(WCHAR));
+				target[n++] = '\\';
+				memcpy(target + n, m->ccs_name, m->ccs_chars * sizeof(WCHAR));
+				gb_cmo_set_control_set(target, n + m->ccs_chars);
+				kfree(target);
+			}
+		}
+	}
 	return 0;
 }
 
@@ -221,56 +300,62 @@ int gb_cm_boot(struct gb_boot *req)
 		{ "SECURITY", L"\\REGISTRY\\MACHINE\\SECURITY" },
 		{ "DEFAULT",  L"\\REGISTRY\\USER\\.DEFAULT" },
 	};
+	char *journal;
 	size_t i;
+	int rc;
 
 	req->system_root[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
-	req->hives_loaded = 0;
+	req->import_journal[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
+	req->hives_loaded = req->records_replayed = req->records_imported = 0;
+	journal = kmalloc(GB_CM_LINUX_PATH, GFP_KERNEL);
+	if (!journal)
+		return -ENOMEM;
 	down_write(&gb_cm_lock);
 	if (gb_cm_mount_count) {
 		up_write(&gb_cm_lock);
+		kfree(journal);
 		req->nt_status = STATUS_OBJECT_NAME_COLLISION; /* booted already */
 		return 0;
 	}
 	for (i = 0; i < ARRAY_SIZE(hives); i++)
 		if (!gb_cm_mount(req->system_root, hives[i].file, hives[i].nt))
 			req->hives_loaded++;
+	/* The kernel's own journal lives next to the hives */
+	snprintf(journal, GB_CM_LINUX_PATH, "%s/System32/config/GLASSBONE.journal",
+		 req->system_root);
+	rc = gb_cmo_attach_journal(journal, &req->records_replayed);
+	if (rc)
+		pr_warn("glassbone: registry journal %s: %d (changes are not persisted)\n",
+			journal, rc);
+	if (!rc && req->import_journal[0]) {
+		rc = gb_cmo_import_journal(req->import_journal, &req->records_imported);
+		if (rc)
+			pr_warn("glassbone: importing %s: %d\n", req->import_journal, rc);
+	}
 	up_write(&gb_cm_lock);
+	kfree(journal);
 	req->nt_status = req->hives_loaded ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
-	pr_info("glassbone: booted on %s: %u registry hives\n", req->system_root,
-		req->hives_loaded);
+	pr_info("glassbone: booted on %s: %u hives, %u journal records, %u imported\n",
+		req->system_root, req->hives_loaded, req->records_replayed,
+		req->records_imported);
 	return 0;
 }
 
 /* ---- Key objects ---- */
 
-/* Opens a key by full path into a referenced Key object. */
-static NTSTATUS gb_cm_open_path(const WCHAR *path, size_t chars, PVOID *out)
+static NTSTATUS gb_cm_new_key_object(const struct gb_cm_key *key, PVOID *out)
 {
-	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
 	PVOID body;
-	NTSTATUS st;
+	NTSTATUS st = gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key), &body);
 
-	if (!key)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	down_read(&gb_cm_lock);
-	st = gb_cm_resolve_locked(path, chars, key);
-	up_read(&gb_cm_lock);
-	if (!st)
-		st = gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key), &body);
-	if (!st) {
-		memcpy(body, key, sizeof(*key));
-		/* Unnamed in the object namespace: the registry path lives in the body */
-		st = gb_ob_insert(body, 0, 0, out, NULL);
-		if (st < 0)
-			*out = NULL;
-		else
-			st = STATUS_SUCCESS;
-	}
-	kfree(key);
-	return st;
+	if (st)
+		return st;
+	memcpy(body, key, sizeof(*key));
+	st = gb_ob_insert(body, 0, 0, out, NULL);
+	return st < 0 ? st : STATUS_SUCCESS;
 }
 
-/* The full path for an OBJECT_ATTRIBUTES: a root key's path plus the name, or the name. */
+/* The full path for a name relative to a key handle (or absolute). */
 static NTSTATUS gb_cm_compose(HANDLE root, const WCHAR *name, size_t chars, WCHAR *out,
 			      size_t *out_chars)
 {
@@ -295,24 +380,14 @@ static NTSTATUS gb_cm_compose(HANDLE root, const WCHAR *name, size_t chars, WCHA
 	}
 	if (n + chars >= GB_CM_MAX_PATH)
 		return STATUS_OBJECT_NAME_INVALID;
-	memcpy(out + n, name, chars * sizeof(WCHAR));
+	if (chars)
+		memcpy(out + n, name, chars * sizeof(WCHAR));
 	*out_chars = n + chars;
 	return STATUS_SUCCESS;
 }
 
-/* ---- Information records (built in kernel memory) ---- */
+/* ---- Merged views of the hive and the overlay ---- */
 
-static void gb_put32(u8 *b, u32 off, u32 v)
-{
-	memcpy(b + off, &v, sizeof(v));
-}
-
-static void gb_put64(u8 *b, u32 off, u64 v)
-{
-	memcpy(b + off, &v, sizeof(v));
-}
-
-/* The last component of a key path */
 static const WCHAR *gb_cm_leaf(const struct gb_cm_key *k, size_t *chars)
 {
 	size_t i = k->chars;
@@ -323,14 +398,13 @@ static const WCHAR *gb_cm_leaf(const struct gb_cm_key *k, size_t *chars)
 	return k->path + i;
 }
 
-/* Subkey names and counts of a key above the hives come from the mounts. */
-static u32 gb_cm_virtual_children(const struct gb_cm_key *k, u32 index, WCHAR *name,
-				  size_t *chars)
+/* Children of keys above the hives: the next components of mounts and deeper virtual keys */
+static bool gb_cm_virtual_child(const struct gb_cm_key *k, u32 index, WCHAR *name,
+				size_t *chars)
 {
 	u32 found = 0;
-	size_t i, v;
+	size_t v;
 
-	/* children are the next components of the mounts and of deeper virtual keys */
 	for (v = 0; v < ARRAY_SIZE(gb_cm_virtual) + gb_cm_mount_count; v++) {
 		const WCHAR *p = v < ARRAY_SIZE(gb_cm_virtual) ? gb_cm_virtual[v] :
 				 gb_cm_mounts[v - ARRAY_SIZE(gb_cm_virtual)].path;
@@ -343,38 +417,261 @@ static u32 gb_cm_virtual_children(const struct gb_cm_key *k, u32 index, WCHAR *n
 		while (start + n < pn && p[start + n] != '\\')
 			n++;
 		if (start + n != pn)
-			continue;      /* only direct children */
-		if (found++ == index && name) {
-			for (i = 0; i < n; i++)
-				name[i] = p[start + i];
+			continue;
+		if (found++ == index) {
+			memcpy(name, p + start, n * sizeof(WCHAR));
 			*chars = n;
+			return true;
 		}
 	}
-	return found;
+	return false;
 }
 
-/* Builds KEY_*_INFORMATION; returns the full size, copying at most `cap` bytes. */
+static u32 gb_cm_virtual_child_count(const struct gb_cm_key *k)
+{
+	WCHAR name[GB_CM_MAX_NAME];
+	size_t n;
+	u32 i = 0;
+
+	while (gb_cm_virtual_child(k, i, name, &n))
+		i++;
+	return i;
+}
+
+/* Whether the hive copy of child `name` of key `k` is visible */
+static bool gb_cm_hive_child_visible(const struct gb_cm_key *k, const WCHAR *name, size_t n)
+{
+	WCHAR *path = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	bool visible = false;
+
+	if (path && k->chars + 1 + n < GB_CM_MAX_PATH) {
+		memcpy(path, k->path, k->chars * sizeof(WCHAR));
+		path[k->chars] = '\\';
+		memcpy(path + k->chars + 1, name, n * sizeof(WCHAR));
+		visible = !gb_cmo_key_masked(path, k->chars + 1 + n);
+	}
+	kfree(path);
+	return visible;
+}
+
+/* Subkey `index` of a key: visible hive subkeys, then keys only the overlay has. */
+static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
+{
+	u32 i, seen = 0;
+
+	if (!k->hive) {
+		u32 virt = gb_cm_virtual_child_count(k), j;
+		WCHAR other[GB_CM_MAX_NAME];
+		size_t on;
+
+		if (index < virt)
+			return gb_cm_virtual_child(k, index, name, chars);
+		seen = virt;
+		for (i = 0; gb_cmo_child_at(k->path, k->chars, i, name, chars); i++) {
+			bool dup = false;
+
+			/* the overlay indexes mounts too when it holds keys below them */
+			for (j = 0; j < virt && !dup; j++)
+				dup = gb_cm_virtual_child(k, j, other, &on) &&
+				      gb_eq_ci(other, on, name, *chars);
+			if (!dup && seen++ == index)
+				return true;
+		}
+		return false;
+	}
+	if (k->cell != GB_HCELL_NIL) {
+		for (i = 0;; i++) {
+			u32 sub = gb_hive_subkey_at(k->hive, k->cell, i);
+
+			if (sub == GB_HCELL_NIL)
+				break;
+			*chars = gb_hive_key_name(k->hive, sub, name, GB_CM_MAX_NAME);
+			if (!gb_cm_hive_child_visible(k, name, *chars))
+				continue;
+			if (seen++ == index)
+				return true;
+		}
+	}
+	for (i = 0; gb_cmo_child_at(k->path, k->chars, i, name, chars); i++) {
+		/* children the hive lists already were counted above */
+		if (k->cell != GB_HCELL_NIL &&
+		    gb_hive_find_subkey(k->hive, k->cell, name, *chars) != GB_HCELL_NIL &&
+		    gb_cm_hive_child_visible(k, name, *chars))
+			continue;
+		if (seen++ == index)
+			return true;
+	}
+	return false;
+}
+
+static u32 gb_cm_subkey_count(const struct gb_cm_key *k, u32 *max_name)
+{
+	WCHAR name[GB_CM_MAX_NAME];
+	size_t chars;
+	u32 n = 0;
+
+	*max_name = 0;
+	while (gb_cm_subkey_at(k, n, name, &chars)) {
+		*max_name = max_t(u32, *max_name, (u32)(chars * sizeof(WCHAR)));
+		n++;
+	}
+	return n;
+}
+
+/* A value seen through the overlay */
+struct gb_cm_value {
+	WCHAR                name[GB_CM_MAX_NAME];
+	size_t               name_chars;
+	u32                  type;
+	u32                  len;
+	const u8            *data;          /* overlay data, or NULL: read from the hive */
+	struct gb_hive_value hv;
+};
+
+static void gb_cm_value_from_hive(struct gb_cm_value *out, const struct gb_hive_value *hv)
+{
+	size_t i, n = hv->name_ascii ? hv->name_len : hv->name_len / 2u;
+
+	n = min_t(size_t, n, GB_CM_MAX_NAME);
+	for (i = 0; i < n; i++) {
+		if (hv->name_ascii) {
+			out->name[i] = hv->name[i];
+		} else {
+			u16 w;
+
+			memcpy(&w, hv->name + 2 * i, 2);
+			out->name[i] = w;
+		}
+	}
+	out->name_chars = n;
+	out->type = hv->type;
+	out->len = hv->data_len;
+	out->data = NULL;
+	out->hv = *hv;
+}
+
+static void gb_cm_value_from_overlay(struct gb_cm_value *out, const struct gb_cmo_value_ref *r)
+{
+	out->name_chars = min_t(size_t, r->name_chars, GB_CM_MAX_NAME);
+	memcpy(out->name, r->name, out->name_chars * sizeof(WCHAR));
+	out->type = r->type;
+	out->len = r->len;
+	out->data = r->data;
+}
+
+static u32 gb_cm_value_data(const struct gb_cm_key *k, const struct gb_cm_value *v, u8 *dst,
+			    u32 cap)
+{
+	u32 n = min(cap, v->len);
+
+	if (v->data) {
+		memcpy(dst, v->data, n);
+		return n;
+	}
+	return gb_hive_value_data(k->hive, &v->hv, dst, n);
+}
+
+static bool gb_cm_find_value(const struct gb_cm_key *k, const WCHAR *name, size_t n,
+			     struct gb_cm_value *out)
+{
+	struct gb_cmo_value_ref r;
+	struct gb_hive_value hv;
+
+	switch (gb_cmo_get_value(k->path, k->chars, name, n, &r)) {
+	case GB_CMO_PRESENT:
+		gb_cm_value_from_overlay(out, &r);
+		return true;
+	case GB_CMO_DELETED:
+		return false;
+	default:
+		break;
+	}
+	if (k->cell == GB_HCELL_NIL || !gb_hive_find_value(k->hive, k->cell, name, n, &hv))
+		return false;
+	gb_cm_value_from_hive(out, &hv);
+	return true;
+}
+
+/* Value `index`: the overlay's values, then the hive's the overlay does not override. */
+static bool gb_cm_value_at(const struct gb_cm_key *k, u32 index, struct gb_cm_value *out)
+{
+	struct gb_cmo_value_ref r;
+	struct gb_hive_value hv;
+	u32 own = gb_cmo_value_count(k->path, k->chars), i, seen = own;
+
+	if (index < own && gb_cmo_value_at(k->path, k->chars, index, &r)) {
+		gb_cm_value_from_overlay(out, &r);
+		return true;
+	}
+	if (k->cell == GB_HCELL_NIL)
+		return false;
+	for (i = 0; gb_hive_value_at(k->hive, k->cell, i, &hv); i++) {
+		gb_cm_value_from_hive(out, &hv);
+		if (gb_cmo_get_value(k->path, k->chars, out->name, out->name_chars, &r) !=
+		    GB_CMO_ABSENT)
+			continue;
+		if (seen++ == index)
+			return true;
+	}
+	return false;
+}
+
+/* ---- Information records ---- */
+
+static void gb_put32(u8 *b, u32 off, u32 v)
+{
+	memcpy(b + off, &v, sizeof(v));
+}
+
+static void gb_put64(u8 *b, u32 off, u64 v)
+{
+	memcpy(b + off, &v, sizeof(v));
+}
+
+static void gb_copy_clamped(u8 *buf, u32 cap, u32 off, const void *src, u32 len)
+{
+	if (cap > off)
+		memcpy(buf + off, src, min(len, cap - off));
+}
+
 static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, u32 cap,
 				 u32 *needed)
 {
 	struct gb_hive_key info = { 0 };
-	WCHAR name[GB_CM_MAX_NAME];
-	size_t name_chars = 0;
+	struct gb_cm_value *v;
 	const WCHAR *leaf;
 	const u8 *class_bytes = NULL;
 	u16 class_len = 0;
-	u32 hdr, size, nb;
+	u32 hdr, size, nb, max_name, values = 0, max_vname = 0, max_vdata = 0;
+	size_t leaf_chars;
 
-	if (k->hive) {
+	if (k->cell != GB_HCELL_NIL) {
 		if (!gb_hive_key_info(k->hive, k->cell, &info))
 			return STATUS_INTERNAL_ERROR;
 		class_bytes = gb_hive_key_class(k->hive, k->cell, &class_len);
-	} else {
-		info.subkeys = gb_cm_virtual_children(k, U32_MAX, NULL, NULL);
 	}
-	leaf = gb_cm_leaf(k, &name_chars);
-	memcpy(name, leaf, min(name_chars, ARRAY_SIZE(name)) * sizeof(WCHAR));
-	nb = (u32)(name_chars * sizeof(WCHAR));
+	if (!class_bytes)
+		class_bytes = gb_cmo_key_class(k->path, k->chars, &class_len);
+	if (!class_bytes)
+		class_len = 0;
+	info.subkeys = gb_cm_subkey_count(k, &max_name);
+	info.max_name = max_name;
+	if (k->hive && (klass == GB_KEY_FULL || klass == GB_KEY_CACHED)) {
+		v = kmalloc(sizeof(*v), GFP_KERNEL);
+		if (!v)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		while (gb_cm_value_at(k, values, v)) {
+			max_vname = max_t(u32, max_vname, (u32)(v->name_chars * sizeof(WCHAR)));
+			max_vdata = max(max_vdata, v->len);
+			values++;
+		}
+		kfree(v);
+	}
+	info.values = values;
+	info.max_value_name = max_vname;
+	info.max_value_data = max_vdata;
+	leaf = gb_cm_leaf(k, &leaf_chars);
+	nb = (u32)(leaf_chars * sizeof(WCHAR));
 
 	memset(buf, 0, cap);
 	switch (klass) {
@@ -383,7 +680,7 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		size = hdr + nb;
 		gb_put64(buf, 0, info.last_write);
 		gb_put32(buf, 0xc, nb);
-		memcpy(buf + hdr, name, min(nb, cap > hdr ? cap - hdr : 0));
+		gb_copy_clamped(buf, cap, hdr, leaf, nb);
 		break;
 	case GB_KEY_NODE:
 		hdr = GB_KEY_NODE_HDR;
@@ -392,9 +689,9 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		gb_put32(buf, 0xc, class_len ? hdr + nb : U32_MAX);
 		gb_put32(buf, 0x10, class_len);
 		gb_put32(buf, 0x14, nb);
-		memcpy(buf + hdr, name, min(nb, cap > hdr ? cap - hdr : 0));
-		if (class_len && cap > hdr + nb)
-			memcpy(buf + hdr + nb, class_bytes, min_t(u32, class_len, cap - hdr - nb));
+		gb_copy_clamped(buf, cap, hdr, leaf, nb);
+		if (class_len)
+			gb_copy_clamped(buf, cap, hdr + nb, class_bytes, class_len);
 		break;
 	case GB_KEY_FULL:
 		hdr = GB_KEY_FULL_HDR;
@@ -408,15 +705,15 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		gb_put32(buf, 0x20, info.values);
 		gb_put32(buf, 0x24, info.max_value_name);
 		gb_put32(buf, 0x28, info.max_value_data);
-		if (class_len && cap > hdr)
-			memcpy(buf + hdr, class_bytes, min_t(u32, class_len, cap - hdr));
+		if (class_len)
+			gb_copy_clamped(buf, cap, hdr, class_bytes, class_len);
 		break;
 	case GB_KEY_NAME:
 		hdr = GB_KEY_NAME_HDR;
 		nb = (u32)(k->chars * sizeof(WCHAR));
 		size = hdr + nb;
 		gb_put32(buf, 0, nb);
-		memcpy(buf + hdr, k->path, min(nb, cap > hdr ? cap - hdr : 0));
+		gb_copy_clamped(buf, cap, hdr, k->path, nb);
 		break;
 	case GB_KEY_CACHED:
 		hdr = GB_KEY_CACHED_HDR;
@@ -438,27 +735,11 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 	return cap < size ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-/* Builds KEY_VALUE_*_INFORMATION for a hive value. */
-static NTSTATUS gb_cm_value_record(const struct gb_hive *h, const struct gb_hive_value *v,
+static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm_value *v,
 				   u32 klass, u8 *buf, u32 cap, u32 *needed)
 {
-	WCHAR name[GB_CM_MAX_NAME];
-	size_t chars = 0, i;
-	u32 hdr, nb, data_off, size;
+	u32 hdr, nb = (u32)(v->name_chars * sizeof(WCHAR)), data_off, size;
 
-	for (i = 0; i < (v->name_ascii ? v->name_len : v->name_len / 2u) && i < ARRAY_SIZE(name);
-	     i++) {
-		if (v->name_ascii) {
-			name[i] = v->name[i];
-		} else {
-			u16 w;
-
-			memcpy(&w, v->name + 2 * i, 2);
-			name[i] = w;
-		}
-		chars++;
-	}
-	nb = (u32)(chars * sizeof(WCHAR));
 	memset(buf, 0, cap);
 	switch (klass) {
 	case GB_KV_BASIC:
@@ -466,36 +747,36 @@ static NTSTATUS gb_cm_value_record(const struct gb_hive *h, const struct gb_hive
 		size = hdr + nb;
 		gb_put32(buf, 4, v->type);
 		gb_put32(buf, 8, nb);
-		memcpy(buf + hdr, name, min(nb, cap > hdr ? cap - hdr : 0));
+		gb_copy_clamped(buf, cap, hdr, v->name, nb);
 		break;
 	case GB_KV_FULL:
 	case GB_KV_FULL_ALIGN64:
 		hdr = GB_KV_FULL_HDR;
 		data_off = ALIGN(hdr + nb, klass == GB_KV_FULL ? 4 : 8);
-		size = data_off + v->data_len;
+		size = data_off + v->len;
 		gb_put32(buf, 4, v->type);
 		gb_put32(buf, 8, data_off);
-		gb_put32(buf, 0xc, v->data_len);
+		gb_put32(buf, 0xc, v->len);
 		gb_put32(buf, 0x10, nb);
-		memcpy(buf + hdr, name, min(nb, cap > hdr ? cap - hdr : 0));
+		gb_copy_clamped(buf, cap, hdr, v->name, nb);
 		if (cap > data_off)
-			gb_hive_value_data(h, v, buf + data_off, cap - data_off);
+			gb_cm_value_data(k, v, buf + data_off, cap - data_off);
 		break;
 	case GB_KV_PARTIAL:
 		hdr = GB_KV_PARTIAL_HDR;
-		size = hdr + v->data_len;
+		size = hdr + v->len;
 		gb_put32(buf, 4, v->type);
-		gb_put32(buf, 8, v->data_len);
+		gb_put32(buf, 8, v->len);
 		if (cap > hdr)
-			gb_hive_value_data(h, v, buf + hdr, cap - hdr);
+			gb_cm_value_data(k, v, buf + hdr, cap - hdr);
 		break;
 	case GB_KV_PARTIAL_ALIGN64:
 		hdr = GB_KV_PARTIAL64_HDR;
-		size = hdr + v->data_len;
+		size = hdr + v->len;
 		gb_put32(buf, 0, v->type);
-		gb_put32(buf, 4, v->data_len);
+		gb_put32(buf, 4, v->len);
 		if (cap > hdr)
-			gb_hive_value_data(h, v, buf + hdr, cap - hdr);
+			gb_cm_value_data(k, v, buf + hdr, cap - hdr);
 		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
@@ -506,22 +787,59 @@ static NTSTATUS gb_cm_value_record(const struct gb_hive *h, const struct gb_hive
 	return cap < size ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-/* ---- Core operations (kernel pointers) ---- */
+/* ---- Operations (kernel pointers) ---- */
+
+/* Runs `fn` on the current state of the key behind a handle. */
+static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
+			       NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
+{
+	struct gb_cm_key *cur, *k;
+	PVOID obj;
+	NTSTATUS st = gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL);
+
+	if (st)
+		return st;
+	k = obj;
+	cur = kmalloc(sizeof(*cur), GFP_KERNEL);
+	if (!cur) {
+		gb_ob_dereference(obj);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (write)
+		down_write(&gb_cm_lock);
+	else
+		down_read(&gb_cm_lock);
+	memcpy(cur->path, k->path, k->chars * sizeof(WCHAR));
+	st = gb_cm_resolve_locked(cur->path, k->chars, cur);
+	st = st ? STATUS_KEY_DELETED : fn(cur, ctx);
+	if (write)
+		up_write(&gb_cm_lock);
+	else
+		up_read(&gb_cm_lock);
+	kfree(cur);
+	gb_ob_dereference(obj);
+	return st;
+}
 
 NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
 			PHANDLE out)
 {
-	WCHAR *path = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
+	PVOID obj = NULL;
 	size_t n;
-	PVOID obj;
 	NTSTATUS st;
 
-	if (!path)
+	if (!key)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_cm_compose(root, name, chars, path, &n);
+	st = gb_cm_compose(root, name, chars, key->path, &n);
+	if (!st) {
+		down_read(&gb_cm_lock);
+		st = gb_cm_resolve_locked(key->path, n, key);
+		up_read(&gb_cm_lock);
+	}
 	if (!st)
-		st = gb_cm_open_path(path, n, &obj);
-	kfree(path);
+		st = gb_cm_new_key_object(key, &obj);
+	kfree(key);
 	if (st)
 		return st;
 	st = gb_ob_create_handle(obj, 0, attributes, out);
@@ -529,125 +847,266 @@ NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attr
 	return st;
 }
 
-NTSTATUS gb_cm_query_key(HANDLE h, u32 klass, u8 *buf, u32 cap, u32 *needed)
+NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
+			  const u8 *class_data, u16 class_len, ULONG options, PHANDLE out,
+			  ULONG *disposition)
 {
-	PVOID obj;
-	NTSTATUS st = gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL);
+	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
+	struct gb_cm_key *parent = kmalloc(sizeof(*parent), GFP_KERNEL);
+	PVOID obj = NULL;
+	size_t n, pn;
+	NTSTATUS st;
 
+	if (!key || !parent) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	st = gb_cm_compose(root, name, chars, key->path, &n);
+	if (st)
+		goto out;
+	down_write(&gb_cm_lock);
+	st = gb_cm_resolve_locked(key->path, n, key);
+	if (!st) {
+		if (disposition)
+			*disposition = GB_REG_OPENED_EXISTING_KEY;
+	} else if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+		/* The parent must exist; the key path is canonical up to it */
+		pn = key->chars;
+		while (pn > 0 && key->path[pn - 1] != '\\')
+			pn--;
+		if (pn < 2) {
+			st = STATUS_OBJECT_NAME_INVALID;
+		} else {
+			memcpy(parent->path, key->path, (pn - 1) * sizeof(WCHAR));
+			st = gb_cm_resolve_locked(parent->path, pn - 1, parent);
+			if (!st && !parent->hive && !gb_cmo_key_created(parent->path, parent->chars))
+				st = STATUS_ACCESS_DENIED; /* nothing directly above the hives */
+			if (!st && parent->is_volatile && !(options & GB_REG_OPTION_VOLATILE))
+				st = STATUS_CHILD_MUST_BE_VOLATILE;
+			if (!st)
+				st = gb_cmo_create_key(key->path, key->chars, class_data, class_len,
+						       options & GB_REG_OPTION_VOLATILE);
+			if (!st)
+				st = gb_cm_resolve_locked(key->path, key->chars, key);
+			if (!st && disposition)
+				*disposition = GB_REG_CREATED_NEW_KEY;
+		}
+	}
+	up_write(&gb_cm_lock);
+	if (!st)
+		st = gb_cm_new_key_object(key, &obj);
+out:
+	kfree(parent);
+	kfree(key);
 	if (st)
 		return st;
-	down_read(&gb_cm_lock);
-	st = gb_cm_key_record(obj, klass, buf, cap, needed);
-	up_read(&gb_cm_lock);
+	st = gb_ob_create_handle(obj, 0, attributes, out);
 	gb_ob_dereference(obj);
+	return st;
+}
+
+struct gb_cm_op {
+	u32          klass;
+	u8          *buf;
+	u32          cap;
+	u32         *needed;
+	u32          index;
+	const WCHAR *name;
+	size_t       chars;
+	u32          type;
+	const u8    *data;
+	u32          len;
+};
+
+static NTSTATUS gb_cm_do_query_key(struct gb_cm_key *k, void *p)
+{
+	struct gb_cm_op *c = p;
+
+	return gb_cm_key_record(k, c->klass, c->buf, c->cap, c->needed);
+}
+
+NTSTATUS gb_cm_query_key(HANDLE h, u32 klass, u8 *buf, u32 cap, u32 *needed)
+{
+	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed };
+
+	return gb_cm_with_key(h, false, gb_cm_do_query_key, &c);
+}
+
+static NTSTATUS gb_cm_do_enumerate_key(struct gb_cm_key *k, void *p)
+{
+	struct gb_cm_op *c = p;
+	struct gb_cm_key *sub = kmalloc(sizeof(*sub), GFP_KERNEL);
+	WCHAR name[GB_CM_MAX_NAME];
+	size_t n;
+	NTSTATUS st;
+
+	if (!sub)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (!gb_cm_subkey_at(k, c->index, name, &n) || k->chars + 1 + n >= GB_CM_MAX_PATH) {
+		kfree(sub);
+		return STATUS_NO_MORE_ENTRIES;
+	}
+	memcpy(sub->path, k->path, k->chars * sizeof(WCHAR));
+	sub->path[k->chars] = '\\';
+	memcpy(sub->path + k->chars + 1, name, n * sizeof(WCHAR));
+	st = gb_cm_resolve_locked(sub->path, k->chars + 1 + n, sub);
+	if (!st)
+		st = gb_cm_key_record(sub, c->klass, c->buf, c->cap, c->needed);
+	kfree(sub);
 	return st;
 }
 
 NTSTATUS gb_cm_enumerate_key(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap, u32 *needed)
 {
-	struct gb_cm_key *k, *sub;
-	PVOID obj;
-	NTSTATUS st = gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL);
+	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
+			      .index = index };
 
-	if (st)
-		return st;
-	k = obj;
-	sub = kmalloc(sizeof(*sub), GFP_KERNEL);
-	if (!sub) {
-		gb_ob_dereference(obj);
+	return gb_cm_with_key(h, false, gb_cm_do_enumerate_key, &c);
+}
+
+static NTSTATUS gb_cm_do_query_value(struct gb_cm_key *k, void *p)
+{
+	struct gb_cm_op *c = p;
+	struct gb_cm_value *v = kmalloc(sizeof(*v), GFP_KERNEL);
+	NTSTATUS st;
+
+	if (!v)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	down_read(&gb_cm_lock);
-	*sub = *k;
-	if (k->hive) {
-		sub->cell = gb_hive_subkey_at(k->hive, k->cell, index);
-		st = sub->cell == GB_HCELL_NIL ? STATUS_NO_MORE_ENTRIES : STATUS_SUCCESS;
-		if (!st) {
-			size_t n = gb_hive_key_name(k->hive, sub->cell, sub->path + k->chars + 1,
-						    GB_CM_MAX_PATH - k->chars - 2);
-
-			sub->path[k->chars] = '\\';
-			sub->chars = k->chars + 1 + n;
-		}
-	} else {
-		size_t n = 0;
-
-		if (index >= gb_cm_virtual_children(k, index, sub->path + k->chars + 1, &n)) {
-			st = STATUS_NO_MORE_ENTRIES;
-		} else {
-			sub->path[k->chars] = '\\';
-			sub->chars = k->chars + 1 + n;
-			st = gb_cm_resolve_locked(sub->path, sub->chars, sub);
-		}
-	}
-	if (!st)
-		st = gb_cm_key_record(sub, klass, buf, cap, needed);
-	up_read(&gb_cm_lock);
-	kfree(sub);
-	gb_ob_dereference(obj);
+	if (!k->hive || !gb_cm_find_value(k, c->name, c->chars, v))
+		st = STATUS_OBJECT_NAME_NOT_FOUND;
+	else
+		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
+	kfree(v);
 	return st;
 }
 
 NTSTATUS gb_cm_query_value(HANDLE h, const WCHAR *name, size_t chars, u32 klass, u8 *buf,
 			   u32 cap, u32 *needed)
 {
-	struct gb_hive_value v;
-	struct gb_cm_key *k;
-	PVOID obj;
-	NTSTATUS st = gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL);
+	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
+			      .name = name, .chars = chars };
 
-	if (st)
-		return st;
-	k = obj;
-	down_read(&gb_cm_lock);
-	if (!k->hive || !gb_hive_find_value(k->hive, k->cell, name, chars, &v))
-		st = STATUS_OBJECT_NAME_NOT_FOUND;
+	return gb_cm_with_key(h, false, gb_cm_do_query_value, &c);
+}
+
+static NTSTATUS gb_cm_do_enumerate_value(struct gb_cm_key *k, void *p)
+{
+	struct gb_cm_op *c = p;
+	struct gb_cm_value *v = kmalloc(sizeof(*v), GFP_KERNEL);
+	NTSTATUS st;
+
+	if (!v)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (!k->hive || !gb_cm_value_at(k, c->index, v))
+		st = STATUS_NO_MORE_ENTRIES;
 	else
-		st = gb_cm_value_record(k->hive, &v, klass, buf, cap, needed);
-	up_read(&gb_cm_lock);
-	gb_ob_dereference(obj);
+		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
+	kfree(v);
 	return st;
 }
 
 NTSTATUS gb_cm_enumerate_value(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap, u32 *needed)
 {
-	struct gb_hive_value v;
-	struct gb_cm_key *k;
-	PVOID obj;
-	NTSTATUS st = gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL);
+	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
+			      .index = index };
 
-	if (st)
-		return st;
-	k = obj;
-	down_read(&gb_cm_lock);
-	if (!k->hive || !gb_hive_value_at(k->hive, k->cell, index, &v))
-		st = STATUS_NO_MORE_ENTRIES;
+	return gb_cm_with_key(h, false, gb_cm_do_enumerate_value, &c);
+}
+
+static NTSTATUS gb_cm_do_set_value(struct gb_cm_key *k, void *p)
+{
+	struct gb_cm_op *c = p;
+
+	if (!k->hive && !gb_cmo_key_created(k->path, k->chars))
+		return STATUS_ACCESS_DENIED;
+	return gb_cmo_set_value(k->path, k->chars, c->name, c->chars, c->type, c->data, c->len,
+				k->is_volatile);
+}
+
+NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, const u8 *data,
+			 u32 len)
+{
+	struct gb_cm_op c = { .name = name, .chars = chars, .type = type, .data = data,
+			      .len = len };
+
+	return gb_cm_with_key(h, true, gb_cm_do_set_value, &c);
+}
+
+static NTSTATUS gb_cm_do_delete_value(struct gb_cm_key *k, void *p)
+{
+	struct gb_cm_op *c = p;
+	struct gb_cm_value *v = kmalloc(sizeof(*v), GFP_KERNEL);
+	NTSTATUS st;
+
+	if (!v)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (!gb_cm_find_value(k, c->name, c->chars, v))
+		st = STATUS_OBJECT_NAME_NOT_FOUND;
 	else
-		st = gb_cm_value_record(k->hive, &v, klass, buf, cap, needed);
-	up_read(&gb_cm_lock);
-	gb_ob_dereference(obj);
+		st = gb_cmo_delete_value(k->path, k->chars, c->name, c->chars, k->is_volatile);
+	kfree(v);
 	return st;
+}
+
+NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars)
+{
+	struct gb_cm_op c = { .name = name, .chars = chars };
+
+	return gb_cm_with_key(h, true, gb_cm_do_delete_value, &c);
+}
+
+static NTSTATUS gb_cm_do_delete_key(struct gb_cm_key *k, void *p)
+{
+	WCHAR name[GB_CM_MAX_NAME];
+	size_t n;
+
+	/* Hive roots and the keys above them stay */
+	if (!k->hive ? !gb_cmo_key_created(k->path, k->chars) : k->cell == k->hive->root)
+		return STATUS_ACCESS_DENIED;
+	if (gb_cm_subkey_at(k, 0, name, &n))
+		return STATUS_CANNOT_DELETE;
+	return gb_cmo_delete_key(k->path, k->chars);
+}
+
+NTSTATUS gb_cm_delete_key(HANDLE h)
+{
+	return gb_cm_with_key(h, true, gb_cm_do_delete_key, NULL);
+}
+
+/* Every change is in the journal already; flushing checks the handle. */
+static NTSTATUS gb_cm_do_nothing(struct gb_cm_key *k, void *p)
+{
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_cm_flush_key(HANDLE h)
+{
+	return gb_cm_with_key(h, false, gb_cm_do_nothing, NULL);
 }
 
 /* ---- System services (user-mode pointers) ---- */
 
 #define GB_CM_RECORD_MAX (1024U * 1024U)
+#define GB_CM_DATA_MAX   (16U * 1024U * 1024U)
 
-static NTSTATUS gb_cm_user_name(u64 uptr, WCHAR *buf, size_t cap, size_t *chars)
+static NTSTATUS gb_cm_user_ustr(u64 uptr, WCHAR *buf, size_t cap, size_t *chars)
 {
 	UNICODE_STRING us;
 
-	if (!uptr || copy_from_user(&us, (const void __user *)(uintptr_t)uptr, sizeof(us)))
+	*chars = 0;
+	if (!uptr)
+		return STATUS_SUCCESS;
+	if (copy_from_user(&us, (const void __user *)(uintptr_t)uptr, sizeof(us)))
 		return STATUS_ACCESS_VIOLATION;
 	*chars = us.Length / sizeof(WCHAR);
 	if (*chars > cap)
 		return STATUS_OBJECT_NAME_INVALID;
-	if (*chars && copy_from_user(buf, (const void __user *)us.Buffer, us.Length))
+	if (*chars && copy_from_user(buf, (const void __user *)us.Buffer,
+				     *chars * sizeof(WCHAR)))
 		return STATUS_ACCESS_VIOLATION;
 	return STATUS_SUCCESS;
 }
 
-/* Runs a record builder into a kernel buffer and copies the result to user mode. */
 static NTSTATUS gb_cm_to_user(NTSTATUS st, const u8 *kbuf, u32 cap, u32 needed, u64 ubuf,
 			      u64 uret)
 {
@@ -666,31 +1125,40 @@ static u8 *gb_cm_kbuf(u32 cap)
 	return kvzalloc(max(cap, 1U), GFP_KERNEL);
 }
 
+static NTSTATUS gb_cm_put_handle(u64 uptr, HANDLE h)
+{
+	if (copy_to_user((void __user *)(uintptr_t)uptr, &h, sizeof(h))) {
+		gb_ob_close_handle(h);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* Reads the OBJECT_ATTRIBUTES of a key open or create from user mode. */
+static NTSTATUS gb_cm_user_oa(u64 uptr, OBJECT_ATTRIBUTES *oa, WCHAR *name, size_t *chars)
+{
+	if (!uptr || copy_from_user(oa, (const void __user *)(uintptr_t)uptr, sizeof(*oa)))
+		return STATUS_ACCESS_VIOLATION;
+	oa->Attributes &= ~GB_OBJ_KERNEL_HANDLE;
+	return gb_cm_user_ustr((u64)(uintptr_t)oa->ObjectName, name, GB_CM_MAX_PATH - 1, chars);
+}
+
 /* NtOpenKey(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
 NTSTATUS gb_svc_NtOpenKey(const u64 *a)
 {
 	WCHAR *name = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
 	OBJECT_ATTRIBUTES oa;
-	size_t chars = 0;
+	size_t chars;
 	HANDLE h = NULL;
 	NTSTATUS st;
 
 	if (!name)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (!a[2] || copy_from_user(&oa, (const void __user *)(uintptr_t)a[2], sizeof(oa))) {
-		st = STATUS_ACCESS_VIOLATION;
-		goto out;
-	}
-	st = oa.ObjectName ? gb_cm_user_name((u64)(uintptr_t)oa.ObjectName, name,
-					     GB_CM_MAX_PATH - 1, &chars) : STATUS_SUCCESS;
+	st = gb_cm_user_oa(a[2], &oa, name, &chars);
 	if (!st)
-		st = gb_cm_open_key(oa.RootDirectory, name, chars,
-				    oa.Attributes & ~GB_OBJ_KERNEL_HANDLE, &h);
-	if (!st && copy_to_user((void __user *)(uintptr_t)a[0], &h, sizeof(h))) {
-		gb_ob_close_handle(h);
-		st = STATUS_ACCESS_VIOLATION;
-	}
-out:
+		st = gb_cm_open_key(oa.RootDirectory, name, chars, oa.Attributes, &h);
+	if (!st)
+		st = gb_cm_put_handle(a[0], h);
 	kfree(name);
 	return st;
 }
@@ -699,6 +1167,38 @@ out:
 NTSTATUS gb_svc_NtOpenKeyEx(const u64 *a)
 {
 	return gb_svc_NtOpenKey(a);
+}
+
+/*
+ * NtCreateKey(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG TitleIndex,
+ *             PUNICODE_STRING Class, ULONG CreateOptions, PULONG Disposition)
+ */
+NTSTATUS gb_svc_NtCreateKey(const u64 *a)
+{
+	WCHAR *name = kmalloc_array(GB_CM_MAX_PATH * 2, sizeof(WCHAR), GFP_KERNEL);
+	OBJECT_ATTRIBUTES oa;
+	size_t chars, class_chars = 0;
+	ULONG disposition = 0;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!name)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_cm_user_oa(a[2], &oa, name, &chars);
+	if (!st)
+		st = gb_cm_user_ustr(a[4], name + GB_CM_MAX_PATH, GB_CM_MAX_PATH - 1, &class_chars);
+	if (!st)
+		st = gb_cm_create_key(oa.RootDirectory, name, chars, oa.Attributes,
+				      (const u8 *)(name + GB_CM_MAX_PATH),
+				      (u16)(class_chars * sizeof(WCHAR)), (ULONG)a[5], &h,
+				      &disposition);
+	if (!st)
+		st = gb_cm_put_handle(a[0], h);
+	if (!st && a[6] &&
+	    copy_to_user((void __user *)(uintptr_t)a[6], &disposition, sizeof(disposition)))
+		st = STATUS_ACCESS_VIOLATION;
+	kfree(name);
+	return st;
 }
 
 /* NtQueryKey(HANDLE, KEY_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
@@ -737,11 +1237,10 @@ NTSTATUS gb_svc_NtQueryValueKey(const u64 *a)
 {
 	u32 cap = min_t(u32, (u32)a[4], GB_CM_RECORD_MAX), needed = 0;
 	WCHAR name[GB_CM_MAX_NAME];
-	size_t chars = 0;
+	size_t chars;
 	u8 *kbuf;
-	NTSTATUS st;
+	NTSTATUS st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &chars);
 
-	st = a[1] ? gb_cm_user_name(a[1], name, ARRAY_SIZE(name), &chars) : STATUS_SUCCESS;
 	if (st)
 		return st;
 	kbuf = gb_cm_kbuf(cap);
@@ -770,6 +1269,165 @@ NTSTATUS gb_svc_NtEnumerateValueKey(const u64 *a)
 	return st;
 }
 
+/* NtSetValueKey(HANDLE, PUNICODE_STRING, ULONG TitleIndex, ULONG Type, PVOID, ULONG) */
+NTSTATUS gb_svc_NtSetValueKey(const u64 *a)
+{
+	WCHAR name[GB_CM_MAX_NAME];
+	u32 len = (u32)a[5];
+	size_t chars;
+	u8 *data;
+	NTSTATUS st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &chars);
+
+	if (st)
+		return st;
+	if (len > GB_CM_DATA_MAX)
+		return STATUS_INVALID_PARAMETER;
+	data = kvmalloc(max(len, 1U), GFP_KERNEL);
+	if (!data)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (len && copy_from_user(data, (const void __user *)(uintptr_t)a[4], len))
+		st = STATUS_ACCESS_VIOLATION;
+	else
+		st = gb_cm_set_value((HANDLE)(uintptr_t)a[0], name, chars, (u32)a[3], data, len);
+	kvfree(data);
+	return st;
+}
+
+/* NtDeleteValueKey(HANDLE, PUNICODE_STRING) */
+NTSTATUS gb_svc_NtDeleteValueKey(const u64 *a)
+{
+	WCHAR name[GB_CM_MAX_NAME];
+	size_t chars;
+	NTSTATUS st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &chars);
+
+	return st ? st : gb_cm_delete_value((HANDLE)(uintptr_t)a[0], name, chars);
+}
+
+/* NtDeleteKey(HANDLE) */
+NTSTATUS gb_svc_NtDeleteKey(const u64 *a)
+{
+	return gb_cm_delete_key((HANDLE)(uintptr_t)a[0]);
+}
+
+/* NtFlushKey(HANDLE) */
+NTSTATUS gb_svc_NtFlushKey(const u64 *a)
+{
+	return gb_cm_flush_key((HANDLE)(uintptr_t)a[0]);
+}
+
+/* ---- Zw* exports for drivers (kernel pointers) ---- */
+
+static NTSTATUS NTAPI cm_ZwOpenKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
+{
+	if (!out || !oa)
+		return STATUS_INVALID_PARAMETER;
+	return gb_cm_open_key(oa->RootDirectory, oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+			      oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+			      oa->Attributes, out);
+}
+
+static NTSTATUS NTAPI cm_ZwOpenKeyEx(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
+				     ULONG options)
+{
+	return cm_ZwOpenKey(out, access, oa);
+}
+
+static NTSTATUS NTAPI cm_ZwCreateKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
+				     ULONG title_index, PUNICODE_STRING klass, ULONG options,
+				     PULONG disposition)
+{
+	if (!out || !oa)
+		return STATUS_INVALID_PARAMETER;
+	return gb_cm_create_key(oa->RootDirectory, oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+				oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+				oa->Attributes, klass ? (const u8 *)klass->Buffer : NULL,
+				klass ? klass->Length : 0, options, out, disposition);
+}
+
+static NTSTATUS NTAPI cm_ZwQueryKey(HANDLE h, ULONG klass, PVOID buf, ULONG len, PULONG ret)
+{
+	u32 needed = 0;
+	NTSTATUS st = gb_cm_query_key(h, klass, buf, len, &needed);
+
+	if (ret)
+		*ret = needed;
+	return st;
+}
+
+static NTSTATUS NTAPI cm_ZwEnumerateKey(HANDLE h, ULONG index, ULONG klass, PVOID buf,
+					ULONG len, PULONG ret)
+{
+	u32 needed = 0;
+	NTSTATUS st = gb_cm_enumerate_key(h, index, klass, buf, len, &needed);
+
+	if (ret)
+		*ret = needed;
+	return st;
+}
+
+static NTSTATUS NTAPI cm_ZwQueryValueKey(HANDLE h, PUNICODE_STRING name, ULONG klass,
+					 PVOID buf, ULONG len, PULONG ret)
+{
+	u32 needed = 0;
+	NTSTATUS st = gb_cm_query_value(h, name ? name->Buffer : NULL,
+					name ? name->Length / sizeof(WCHAR) : 0, klass, buf, len,
+					&needed);
+
+	if (ret)
+		*ret = needed;
+	return st;
+}
+
+static NTSTATUS NTAPI cm_ZwEnumerateValueKey(HANDLE h, ULONG index, ULONG klass, PVOID buf,
+					     ULONG len, PULONG ret)
+{
+	u32 needed = 0;
+	NTSTATUS st = gb_cm_enumerate_value(h, index, klass, buf, len, &needed);
+
+	if (ret)
+		*ret = needed;
+	return st;
+}
+
+static NTSTATUS NTAPI cm_ZwSetValueKey(HANDLE h, PUNICODE_STRING name, ULONG title_index,
+				       ULONG type, PVOID data, ULONG len)
+{
+	return gb_cm_set_value(h, name ? name->Buffer : NULL,
+			       name ? name->Length / sizeof(WCHAR) : 0, type, data, len);
+}
+
+static NTSTATUS NTAPI cm_ZwDeleteValueKey(HANDLE h, PUNICODE_STRING name)
+{
+	return gb_cm_delete_value(h, name ? name->Buffer : NULL,
+				  name ? name->Length / sizeof(WCHAR) : 0);
+}
+
+static NTSTATUS NTAPI cm_ZwDeleteKey(HANDLE h)
+{
+	return gb_cm_delete_key(h);
+}
+
+static NTSTATUS NTAPI cm_ZwFlushKey(HANDLE h)
+{
+	return gb_cm_flush_key(h);
+}
+
+static const struct nt_export_entry gb_cm_exports[] = {
+	{ "ZwOpenKey",           (void *)cm_ZwOpenKey },
+	{ "ZwOpenKeyEx",         (void *)cm_ZwOpenKeyEx },
+	{ "ZwCreateKey",         (void *)cm_ZwCreateKey },
+	{ "ZwQueryKey",          (void *)cm_ZwQueryKey },
+	{ "ZwEnumerateKey",      (void *)cm_ZwEnumerateKey },
+	{ "ZwQueryValueKey",     (void *)cm_ZwQueryValueKey },
+	{ "ZwEnumerateValueKey", (void *)cm_ZwEnumerateValueKey },
+	{ "ZwSetValueKey",       (void *)cm_ZwSetValueKey },
+	{ "ZwDeleteValueKey",    (void *)cm_ZwDeleteValueKey },
+	{ "ZwDeleteKey",         (void *)cm_ZwDeleteKey },
+	{ "ZwFlushKey",          (void *)cm_ZwFlushKey },
+};
+
+const struct gb_export_table gb_cm_export_table = GB_EXPORT_TABLE(gb_cm_exports);
+
 /* ---- Init ---- */
 
 static const struct gb_object_type_initializer gb_cm_key_type_init = {
@@ -781,6 +1439,8 @@ int gb_cm_init(void)
 {
 	struct gb_ob_native_procs none = { 0 };
 
+	if (gb_cmo_init())
+		return -ENOMEM;
 	return gb_ob_create_type(L"Key", &gb_cm_key_type_init, &none, &gb_cm_key_type) ? -ENOMEM
 										      : 0;
 }
@@ -794,5 +1454,6 @@ void gb_cm_exit(void)
 		gb_hive_free(gb_cm_mounts[i].hive);
 	gb_cm_mount_count = 0;
 	gb_cm_key_type = NULL;
+	gb_cmo_exit();
 	up_write(&gb_cm_lock);
 }

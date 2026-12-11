@@ -1,0 +1,71 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Changes to the registry on top of the loaded hives (docs/KERNEL.md, K5):
+ * created keys, deleted keys (which hide the hive's copy), set and deleted
+ * values. Non-volatile changes are appended to a journal next to the hives
+ * and replayed at boot.
+ *
+ * Key paths are full NT paths with CurrentControlSet already resolved;
+ * comparisons ignore case.
+ */
+#ifndef _GLASSBONE_CM_OVERLAY_H
+#define _GLASSBONE_CM_OVERLAY_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+/* Result of looking a value up */
+enum gb_cmo_lookup {
+	GB_CMO_ABSENT,    /* the overlay says nothing: ask the hive */
+	GB_CMO_DELETED,   /* deleted: the hive's value is hidden */
+	GB_CMO_PRESENT,   /* the overlay holds the value */
+};
+
+struct gb_cmo_value_ref {
+	const WCHAR *name;
+	size_t       name_chars;
+	u32          type;
+	const u8    *data;
+	u32          len;
+};
+
+int  gb_cmo_init(void);
+void gb_cmo_exit(void);
+
+/* The full path SYSTEM\CurrentControlSet links to (journal keys are rewritten through it) */
+void gb_cmo_set_control_set(const WCHAR *target, size_t chars);
+
+/* Persistence: opens (creating) the journal at `path` and replays it. */
+int  gb_cmo_attach_journal(const char *path, unsigned int *replayed);
+/* Replays the records of another journal (gbexec's former user_reg.bin) and persists them. */
+int  gb_cmo_import_journal(const char *path, unsigned int *imported);
+
+/* All functions below expect the configuration manager's lock held (write for changes). */
+
+/* The key's hive copy is hidden by a deletion of it or an ancestor. */
+bool gb_cmo_key_masked(const WCHAR *path, size_t chars);
+/* The key exists in the overlay (created and not deleted since). */
+bool gb_cmo_key_created(const WCHAR *path, size_t chars);
+/* The key was created volatile (its changes are not journaled) */
+bool gb_cmo_key_volatile(const WCHAR *path, size_t chars);
+const u8 *gb_cmo_key_class(const WCHAR *path, size_t chars, u16 *len);
+/* Names of keys created below `path`, by index; false past the end. */
+bool gb_cmo_child_at(const WCHAR *path, size_t chars, u32 index, WCHAR *name,
+		     size_t *name_chars);
+u32  gb_cmo_child_count(const WCHAR *path, size_t chars);
+
+NTSTATUS gb_cmo_create_key(const WCHAR *path, size_t chars, const u8 *class_data,
+			   u16 class_len, bool is_volatile);
+NTSTATUS gb_cmo_delete_key(const WCHAR *path, size_t chars);
+
+enum gb_cmo_lookup gb_cmo_get_value(const WCHAR *path, size_t chars, const WCHAR *name,
+				    size_t name_chars, struct gb_cmo_value_ref *out);
+/* Present values of the key by index (deleted ones skipped); false past the end. */
+bool gb_cmo_value_at(const WCHAR *path, size_t chars, u32 index, struct gb_cmo_value_ref *out);
+u32  gb_cmo_value_count(const WCHAR *path, size_t chars);
+NTSTATUS gb_cmo_set_value(const WCHAR *path, size_t chars, const WCHAR *name,
+			  size_t name_chars, u32 type, const u8 *data, u32 len, bool is_volatile);
+NTSTATUS gb_cmo_delete_value(const WCHAR *path, size_t chars, const WCHAR *name,
+			     size_t name_chars, bool is_volatile);
+
+#endif /* _GLASSBONE_CM_OVERLAY_H */

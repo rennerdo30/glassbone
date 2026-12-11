@@ -1,0 +1,728 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Registry changes on top of the loaded hives (see cm_overlay.h).
+ *
+ * Journal format (shared with the journal gbexec kept before the registry
+ * moved into the kernel): "GBREG001", then records
+ * {u32 key_len, u32 value_len, u32 type, u32 data_len, key, value, data}
+ * with key and value names in UTF-8. Special types: a deleted value, a
+ * created key (data: its class, UTF-16LE) and a deleted key. Later records
+ * win.
+ */
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/string.h>
+#include <linux/hashtable.h>
+#include <linux/jhash.h>
+#include <linux/fs.h>
+#include <linux/nls.h>
+#include <linux/list.h>
+
+#include "cm_overlay.h"
+
+#define GB_CMO_MAGIC          "GBREG001"
+#define GB_CMO_MAGIC_LEN      8
+#define GB_CMO_RECORD_HDR     16
+#define GB_CMO_TOMBSTONE      0xFFFFFFFFU
+#define GB_CMO_KEY_CREATE     0xFFFFFFFEU
+#define GB_CMO_KEY_DELETE     0xFFFFFFFDU
+#define GB_CMO_HASH_BITS      14
+#define GB_CMO_MAX_PATH       512
+#define GB_CMO_MAX_NAME       16383
+#define GB_CMO_MAX_DATA       (16U * 1024U * 1024U)
+#define GB_CMO_UTF8_PER_UTF16 3
+#define GB_CMO_MAX_JOURNAL    (1024LL * 1024 * 1024)
+
+struct gb_cmo_val {
+	struct list_head link;
+	WCHAR           *name;
+	u16              name_chars;
+	bool             deleted;
+	u32              type;
+	u32              len;
+	u8              *data;
+};
+
+struct gb_cmo_child {
+	struct list_head link;
+	u16              chars;
+	WCHAR            name[];
+};
+
+struct gb_cmo_key {
+	struct hlist_node node;
+	WCHAR            *path;
+	u16               chars;
+	bool              created;
+	bool              masked;      /* the hive's copy is hidden */
+	bool              is_volatile; /* created volatile: its changes are not journaled */
+	u16               class_len;
+	u8               *klass;
+	u32               live_values;
+	struct list_head  values;
+	struct list_head  children;    /* keys created below this one */
+	u32               child_count;
+};
+
+static DEFINE_HASHTABLE(gb_cmo_keys, GB_CMO_HASH_BITS);
+static struct file *gb_cmo_journal;
+static bool gb_cmo_any_mask;
+
+/* SYSTEM\CurrentControlSet is stored under the control set it links to */
+static const WCHAR gb_cmo_ccs_prefix[] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet";
+static WCHAR gb_cmo_ccs_target[GB_CMO_MAX_PATH];
+static size_t gb_cmo_ccs_target_chars;
+
+void gb_cmo_set_control_set(const WCHAR *target, size_t chars)
+{
+	if (chars >= GB_CMO_MAX_PATH)
+		return;
+	memcpy(gb_cmo_ccs_target, target, chars * sizeof(WCHAR));
+	gb_cmo_ccs_target_chars = chars;
+}
+
+/* Rewrites a journal key path through the CurrentControlSet link, in place. */
+static void gb_cmo_canonical(WCHAR *p, size_t *n)
+{
+	size_t pn = ARRAY_SIZE(gb_cmo_ccs_prefix) - 1, i, rest;
+
+	if (!gb_cmo_ccs_target_chars || *n < pn || (*n > pn && p[pn] != '\\'))
+		return;
+	for (i = 0; i < pn; i++)
+		if ((p[i] >= 'a' && p[i] <= 'z' ? p[i] - 32 : p[i]) !=
+		    (gb_cmo_ccs_prefix[i] >= 'a' && gb_cmo_ccs_prefix[i] <= 'z' ?
+		     gb_cmo_ccs_prefix[i] - 32 : gb_cmo_ccs_prefix[i]))
+			return;
+	rest = *n - pn;
+	if (gb_cmo_ccs_target_chars + rest >= GB_CMO_MAX_PATH)
+		return;
+	memmove(p + gb_cmo_ccs_target_chars, p + pn, rest * sizeof(WCHAR));
+	memcpy(p, gb_cmo_ccs_target, gb_cmo_ccs_target_chars * sizeof(WCHAR));
+	*n = gb_cmo_ccs_target_chars + rest;
+}
+
+static WCHAR gb_cmo_up(WCHAR c)
+{
+	return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
+}
+
+static bool gb_cmo_eq(const WCHAR *a, size_t an, const WCHAR *b, size_t bn)
+{
+	size_t i;
+
+	if (an != bn)
+		return false;
+	for (i = 0; i < an; i++)
+		if (gb_cmo_up(a[i]) != gb_cmo_up(b[i]))
+			return false;
+	return true;
+}
+
+static u32 gb_cmo_hash(const WCHAR *p, size_t n)
+{
+	u32 h = 0;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		h = jhash_1word(gb_cmo_up(p[i]), h);
+	return h;
+}
+
+static struct gb_cmo_key *gb_cmo_find(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k;
+
+	hash_for_each_possible(gb_cmo_keys, k, node, gb_cmo_hash(p, n))
+		if (gb_cmo_eq(k->path, k->chars, p, n))
+			return k;
+	return NULL;
+}
+
+static struct gb_cmo_key *gb_cmo_get(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	if (k || n >= GB_CMO_MAX_PATH)
+		return k;
+	k = kzalloc(sizeof(*k), GFP_KERNEL);
+	if (!k)
+		return NULL;
+	k->path = kmalloc_array(n + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!k->path) {
+		kfree(k);
+		return NULL;
+	}
+	memcpy(k->path, p, n * sizeof(WCHAR));
+	k->path[n] = 0;
+	k->chars = (u16)n;
+	INIT_LIST_HEAD(&k->values);
+	INIT_LIST_HEAD(&k->children);
+	hash_add(gb_cmo_keys, &k->node, gb_cmo_hash(p, n));
+	return k;
+}
+
+static size_t gb_cmo_parent_len(const WCHAR *p, size_t n)
+{
+	while (n > 0 && p[n - 1] != '\\')
+		n--;
+	return n ? n - 1 : 0;
+}
+
+static struct gb_cmo_child *gb_cmo_find_child(struct gb_cmo_key *parent, const WCHAR *name,
+					      size_t n)
+{
+	struct gb_cmo_child *c;
+
+	list_for_each_entry(c, &parent->children, link)
+		if (gb_cmo_eq(c->name, c->chars, name, n))
+			return c;
+	return NULL;
+}
+
+/* Lists the key under each ancestor so enumeration finds it. */
+static int gb_cmo_index_ancestors(const WCHAR *p, size_t n)
+{
+	while (n > 0) {
+		size_t pn = gb_cmo_parent_len(p, n);
+		struct gb_cmo_key *parent;
+		struct gb_cmo_child *c;
+
+		if (!pn)
+			break;
+		parent = gb_cmo_get(p, pn);
+		if (!parent)
+			return -ENOMEM;
+		if (gb_cmo_find_child(parent, p + pn + 1, n - pn - 1))
+			break;  /* ancestors above are indexed already */
+		c = kmalloc(struct_size(c, name, n - pn - 1), GFP_KERNEL);
+		if (!c)
+			return -ENOMEM;
+		c->chars = (u16)(n - pn - 1);
+		memcpy(c->name, p + pn + 1, c->chars * sizeof(WCHAR));
+		list_add_tail(&c->link, &parent->children);
+		parent->child_count++;
+		n = pn;
+	}
+	return 0;
+}
+
+static void gb_cmo_unindex(const WCHAR *p, size_t n)
+{
+	size_t pn = gb_cmo_parent_len(p, n);
+	struct gb_cmo_key *parent = pn ? gb_cmo_find(p, pn) : NULL;
+	struct gb_cmo_child *c;
+
+	if (!parent)
+		return;
+	c = gb_cmo_find_child(parent, p + pn + 1, n - pn - 1);
+	if (c) {
+		list_del(&c->link);
+		kfree(c);
+		parent->child_count--;
+	}
+}
+
+static void gb_cmo_free_value(struct gb_cmo_val *v)
+{
+	list_del(&v->link);
+	kfree(v->name);
+	kvfree(v->data);
+	kfree(v);
+}
+
+static struct gb_cmo_val *gb_cmo_find_value(struct gb_cmo_key *k, const WCHAR *name, size_t n)
+{
+	struct gb_cmo_val *v;
+
+	list_for_each_entry(v, &k->values, link)
+		if (gb_cmo_eq(v->name, v->name_chars, name, n))
+			return v;
+	return NULL;
+}
+
+/* ---- Journal ---- */
+
+static int gb_cmo_utf8(const WCHAR *s, size_t n, u8 **out, size_t *len)
+{
+	u8 *buf = kmalloc(n * GB_CMO_UTF8_PER_UTF16 + 1, GFP_KERNEL);
+	int got;
+
+	if (!buf)
+		return -ENOMEM;
+	got = utf16s_to_utf8s((const wchar_t *)s, n, UTF16_LITTLE_ENDIAN, buf,
+			      n * GB_CMO_UTF8_PER_UTF16);
+	if (got < 0) {
+		kfree(buf);
+		return got;
+	}
+	*out = buf;
+	*len = got;
+	return 0;
+}
+
+static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t vn, u32 type,
+			  const u8 *data, u32 dlen)
+{
+	u8 *kb = NULL, *vb = NULL, *rec;
+	size_t kl = 0, vl = 0, total;
+	u32 hdr[4];
+	loff_t pos;
+
+	if (!gb_cmo_journal)
+		return;
+	if (gb_cmo_utf8(key, kn, &kb, &kl) || (vn && gb_cmo_utf8(val, vn, &vb, &vl)))
+		goto out;
+	total = GB_CMO_RECORD_HDR + kl + vl + dlen;
+	rec = kvmalloc(total, GFP_KERNEL);
+	if (!rec)
+		goto out;
+	hdr[0] = (u32)kl;
+	hdr[1] = (u32)vl;
+	hdr[2] = type;
+	hdr[3] = dlen;
+	memcpy(rec, hdr, sizeof(hdr));
+	memcpy(rec + GB_CMO_RECORD_HDR, kb, kl);
+	if (vl)
+		memcpy(rec + GB_CMO_RECORD_HDR + kl, vb, vl);
+	if (dlen)
+		memcpy(rec + GB_CMO_RECORD_HDR + kl + vl, data, dlen);
+	pos = i_size_read(file_inode(gb_cmo_journal));
+	if (kernel_write(gb_cmo_journal, rec, total, &pos) != (ssize_t)total)
+		pr_warn_ratelimited("glassbone: registry journal write failed\n");
+	kvfree(rec);
+out:
+	kfree(kb);
+	kfree(vb);
+}
+
+/* ---- Changes (no journaling) ---- */
+
+static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
+				 bool is_volatile)
+{
+	struct gb_cmo_key *k = gb_cmo_get(p, n);
+
+	if (!k || gb_cmo_index_ancestors(p, n))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	kfree(k->klass);
+	k->klass = NULL;
+	k->class_len = 0;
+	if (cls_len) {
+		k->klass = kmemdup(cls, cls_len, GFP_KERNEL);
+		if (k->klass)
+			k->class_len = cls_len;
+	}
+	k->created = true;
+	k->is_volatile = is_volatile;
+	return STATUS_SUCCESS;
+}
+
+static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_get(p, n);
+	struct gb_cmo_val *v, *tmp;
+
+	if (!k)
+		return;
+	list_for_each_entry_safe(v, tmp, &k->values, link)
+		gb_cmo_free_value(v);
+	k->live_values = 0;
+	k->created = false;
+	k->masked = true;
+	gb_cmo_any_mask = true;
+	kfree(k->klass);
+	k->klass = NULL;
+	k->class_len = 0;
+	gb_cmo_unindex(p, n);
+}
+
+static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type,
+			      const u8 *data, u32 len, bool deleted)
+{
+	struct gb_cmo_key *k = gb_cmo_get(p, n);
+	struct gb_cmo_val *v;
+	u8 *copy = NULL;
+
+	if (!k)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (!deleted && len) {
+		copy = kvmalloc(len, GFP_KERNEL);
+		if (!copy)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		memcpy(copy, data, len);
+	}
+	v = gb_cmo_find_value(k, name, nn);
+	if (!v) {
+		v = kzalloc(sizeof(*v), GFP_KERNEL);
+		if (v)
+			v->name = kmalloc_array(nn + 1, sizeof(WCHAR), GFP_KERNEL);
+		if (!v || !v->name) {
+			kfree(v);
+			kvfree(copy);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memcpy(v->name, name, nn * sizeof(WCHAR));
+		v->name[nn] = 0;
+		v->name_chars = (u16)nn;
+		v->deleted = true;
+		list_add_tail(&v->link, &k->values);
+	}
+	if (v->deleted && !deleted)
+		k->live_values++;
+	else if (!v->deleted && deleted)
+		k->live_values--;
+	kvfree(v->data);
+	v->data = copy;
+	v->len = deleted ? 0 : len;
+	v->type = type;
+	v->deleted = deleted;
+	if (!deleted && gb_cmo_index_ancestors(p, n))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	return STATUS_SUCCESS;
+}
+
+/* ---- Queries ---- */
+
+bool gb_cmo_key_masked(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k;
+
+	if (!gb_cmo_any_mask)
+		return false;
+	while (n > 0) {
+		k = gb_cmo_find(p, n);
+		if (k && k->masked)
+			return true;
+		n = gb_cmo_parent_len(p, n);
+	}
+	return false;
+}
+
+bool gb_cmo_key_created(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k && (k->created || k->live_values || k->child_count);
+}
+
+bool gb_cmo_key_volatile(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k && k->created && k->is_volatile;
+}
+
+const u8 *gb_cmo_key_class(const WCHAR *p, size_t n, u16 *len)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	if (!k || !k->created || !k->class_len)
+		return NULL;
+	*len = k->class_len;
+	return k->klass;
+}
+
+bool gb_cmo_child_at(const WCHAR *p, size_t n, u32 index, WCHAR *name, size_t *name_chars)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_child *c;
+	u32 i = 0;
+
+	if (!k)
+		return false;
+	list_for_each_entry(c, &k->children, link) {
+		if (i++ == index) {
+			memcpy(name, c->name, c->chars * sizeof(WCHAR));
+			*name_chars = c->chars;
+			return true;
+		}
+	}
+	return false;
+}
+
+u32 gb_cmo_child_count(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k ? k->child_count : 0;
+}
+
+enum gb_cmo_lookup gb_cmo_get_value(const WCHAR *p, size_t n, const WCHAR *name, size_t nn,
+				    struct gb_cmo_value_ref *out)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_val *v;
+
+	if (!k)
+		return GB_CMO_ABSENT;
+	v = gb_cmo_find_value(k, name, nn);
+	if (!v)
+		return GB_CMO_ABSENT;
+	if (v->deleted)
+		return GB_CMO_DELETED;
+	out->name = v->name;
+	out->name_chars = v->name_chars;
+	out->type = v->type;
+	out->data = v->data;
+	out->len = v->len;
+	return GB_CMO_PRESENT;
+}
+
+bool gb_cmo_value_at(const WCHAR *p, size_t n, u32 index, struct gb_cmo_value_ref *out)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_val *v;
+	u32 i = 0;
+
+	if (!k)
+		return false;
+	list_for_each_entry(v, &k->values, link) {
+		if (v->deleted)
+			continue;
+		if (i++ == index) {
+			out->name = v->name;
+			out->name_chars = v->name_chars;
+			out->type = v->type;
+			out->data = v->data;
+			out->len = v->len;
+			return true;
+		}
+	}
+	return false;
+}
+
+u32 gb_cmo_value_count(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k ? k->live_values : 0;
+}
+
+/* ---- Changes (journaled unless volatile) ---- */
+
+NTSTATUS gb_cmo_create_key(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
+			   bool is_volatile)
+{
+	NTSTATUS st = gb_cmo_do_create(p, n, cls, cls_len, is_volatile);
+
+	if (!st && !is_volatile)
+		gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_CREATE, cls, cls_len);
+	return st;
+}
+
+NTSTATUS gb_cmo_delete_key(const WCHAR *p, size_t n)
+{
+	gb_cmo_do_delete_key(p, n);
+	gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_cmo_set_value(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type,
+			  const u8 *data, u32 len, bool is_volatile)
+{
+	NTSTATUS st;
+
+	if (len > GB_CMO_MAX_DATA || nn > GB_CMO_MAX_NAME)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_cmo_do_set(p, n, name, nn, type, data, len, false);
+	if (!st && !is_volatile)
+		gb_cmo_append(p, n, name, nn, type, data, len);
+	return st;
+}
+
+NTSTATUS gb_cmo_delete_value(const WCHAR *p, size_t n, const WCHAR *name, size_t nn,
+			     bool is_volatile)
+{
+	NTSTATUS st = gb_cmo_do_set(p, n, name, nn, 0, NULL, 0, true);
+
+	if (!st && !is_volatile)
+		gb_cmo_append(p, n, name, nn, GB_CMO_TOMBSTONE, NULL, 0);
+	return st;
+}
+
+/* ---- Replay ---- */
+
+static int gb_cmo_utf16(const u8 *s, size_t len, WCHAR *out, size_t cap, size_t *chars)
+{
+	int got = utf8s_to_utf16s(s, len, UTF16_LITTLE_ENDIAN, (wchar_t *)out, cap);
+
+	if (got < 0)
+		return got;
+	*chars = got;
+	return 0;
+}
+
+/* Applies the records of `buf`; returns the number applied. */
+static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist)
+{
+	WCHAR *key = kmalloc_array(GB_CMO_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	WCHAR *val = kmalloc_array(GB_CMO_MAX_NAME + 1, sizeof(WCHAR), GFP_KERNEL);
+	size_t off = GB_CMO_MAGIC_LEN, kn, vn;
+	unsigned int applied = 0;
+
+	if (!key || !val)
+		goto out;
+	while (off + GB_CMO_RECORD_HDR <= len) {
+		u32 hdr[4];
+		const u8 *body;
+		size_t end;
+
+		memcpy(hdr, buf + off, sizeof(hdr));
+		body = buf + off + GB_CMO_RECORD_HDR;
+		end = off + GB_CMO_RECORD_HDR + (size_t)hdr[0] + hdr[1] + hdr[3];
+		if (end > len)
+			break;  /* incomplete tail */
+		off = end;
+		if (gb_cmo_utf16(body, hdr[0], key, GB_CMO_MAX_PATH - 1, &kn) ||
+		    gb_cmo_utf16(body + hdr[0], hdr[1], val, GB_CMO_MAX_NAME, &vn))
+			continue;
+		gb_cmo_canonical(key, &kn);
+		switch (hdr[2]) {
+		case GB_CMO_TOMBSTONE:
+			if (persist)
+				gb_cmo_delete_value(key, kn, val, vn, false);
+			else
+				gb_cmo_do_set(key, kn, val, vn, 0, NULL, 0, true);
+			break;
+		case GB_CMO_KEY_CREATE:
+			if (persist)
+				gb_cmo_create_key(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3], false);
+			else
+				gb_cmo_do_create(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3],
+						 false);
+			break;
+		case GB_CMO_KEY_DELETE:
+			if (persist)
+				gb_cmo_delete_key(key, kn);
+			else
+				gb_cmo_do_delete_key(key, kn);
+			break;
+		default:
+			if (persist)
+				gb_cmo_set_value(key, kn, val, vn, hdr[2], body + hdr[0] + hdr[1],
+						 hdr[3], false);
+			else
+				gb_cmo_do_set(key, kn, val, vn, hdr[2], body + hdr[0] + hdr[1],
+					      hdr[3], false);
+			break;
+		}
+		applied++;
+	}
+out:
+	kfree(key);
+	kfree(val);
+	return applied;
+}
+
+static int gb_cmo_read_file(struct file *f, u8 **out, size_t *len)
+{
+	loff_t size = i_size_read(file_inode(f)), pos = 0;
+	u8 *buf;
+
+	if (size > GB_CMO_MAX_JOURNAL)
+		return -EFBIG;
+	buf = vmalloc(size ? size : 1);
+	if (!buf)
+		return -ENOMEM;
+	while (pos < size) {
+		ssize_t got = kernel_read(f, buf + pos, size - pos, &pos);
+
+		if (got <= 0) {
+			vfree(buf);
+			return got < 0 ? (int)got : -EIO;
+		}
+	}
+	*out = buf;
+	*len = size;
+	return 0;
+}
+
+int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
+{
+	struct file *f = filp_open(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
+	size_t len;
+	u8 *buf;
+	int rc;
+
+	*replayed = 0;
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	rc = gb_cmo_read_file(f, &buf, &len);
+	if (rc) {
+		filp_close(f, NULL);
+		return rc;
+	}
+	if (len == 0) {
+		loff_t pos = 0;
+
+		if (kernel_write(f, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN, &pos) != GB_CMO_MAGIC_LEN)
+			rc = -EIO;
+	} else if (len < GB_CMO_MAGIC_LEN || memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
+		rc = -EINVAL;
+	} else {
+		*replayed = gb_cmo_replay(buf, len, false);
+	}
+	vfree(buf);
+	if (rc) {
+		filp_close(f, NULL);
+		return rc;
+	}
+	gb_cmo_journal = f;
+	return 0;
+}
+
+int gb_cmo_import_journal(const char *path, unsigned int *imported)
+{
+	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
+	size_t len;
+	u8 *buf;
+	int rc;
+
+	*imported = 0;
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	rc = gb_cmo_read_file(f, &buf, &len);
+	filp_close(f, NULL);
+	if (rc)
+		return rc;
+	if (len >= GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN))
+		*imported = gb_cmo_replay(buf, len, true);
+	else
+		rc = -EINVAL;
+	vfree(buf);
+	return rc;
+}
+
+/* ---- Init ---- */
+
+int gb_cmo_init(void)
+{
+	return 0;
+}
+
+void gb_cmo_exit(void)
+{
+	struct gb_cmo_key *k;
+	struct hlist_node *tmp;
+	int bkt;
+
+	if (gb_cmo_journal) {
+		filp_close(gb_cmo_journal, NULL);
+		gb_cmo_journal = NULL;
+	}
+	hash_for_each_safe(gb_cmo_keys, bkt, tmp, k, node) {
+		struct gb_cmo_val *v, *vt;
+		struct gb_cmo_child *c, *ct;
+
+		list_for_each_entry_safe(v, vt, &k->values, link)
+			gb_cmo_free_value(v);
+		list_for_each_entry_safe(c, ct, &k->children, link)
+			kfree(c);
+		hash_del(&k->node);
+		kfree(k->klass);
+		kfree(k->path);
+		kfree(k);
+	}
+	gb_cmo_any_mask = false;
+}

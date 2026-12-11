@@ -32,5 +32,10 @@ NTSTATUS gb_svc_NtQueryKey(const u64 *a);
 NTSTATUS gb_svc_NtEnumerateKey(const u64 *a);
 NTSTATUS gb_svc_NtQueryValueKey(const u64 *a);
 NTSTATUS gb_svc_NtEnumerateValueKey(const u64 *a);
+NTSTATUS gb_svc_NtCreateKey(const u64 *a);
+NTSTATUS gb_svc_NtSetValueKey(const u64 *a);
+NTSTATUS gb_svc_NtDeleteValueKey(const u64 *a);
+NTSTATUS gb_svc_NtDeleteKey(const u64 *a);
+NTSTATUS gb_svc_NtFlushKey(const u64 *a);
 
 #endif /* _GLASSBONE_NT_SERVICES_H */

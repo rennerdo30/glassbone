@@ -43,6 +43,7 @@ struct gb_export_table {
 /* ntoskrnl.exe exports implemented outside nt_exports.c, one table per subsystem file */
 extern const struct gb_export_table gb_ps_export_table;
 extern const struct gb_export_table gb_ob_export_table;
+extern const struct gb_export_table gb_cm_export_table;
 
 /* Resolve an ntoskrnl.exe / hal.dll / fltmgr.sys / ndis.sys / cng.sys symbol */
 void *gb_resolve_nt_export(const char *module_name,

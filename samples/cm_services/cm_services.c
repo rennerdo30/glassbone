@@ -5,7 +5,8 @@
  * forwards them.
  *
  * Build: cc -O2 -Wall -Wextra -I../../include -o cm_services cm_services.c
- * Run (root): cm_services /path/to/Windows
+ * Run (root): cm_services /path/to/Windows [write|verify]
+ * ("write", then reload the module and run "verify" to check the journal)
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -125,6 +126,102 @@ static int close_handle(uint64_t h)
 	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0;
 }
 
+#define TEST_KEY "\\Registry\\Machine\\Software\\GlassboneTest"
+#define TEST_DWORD 0x12345678u
+#define REG_DWORD_TYPE 4
+#define REG_CREATED_NEW_KEY 1
+#define REG_OPENED_EXISTING_KEY 2
+#define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
+
+static int32_t create_key(const char *path, uint64_t *h, uint32_t *disposition)
+{
+	uint16_t buf[NAME_CHARS];
+	struct ustr u;
+	struct oattr oa = { .length = sizeof(oa), .name = &u, .attributes = OBJ_CASE_INSENSITIVE };
+
+	struct gb_service_lookup lk = { 0 };
+	struct gb_service_call call = { 0 };
+
+	make_ustr(&u, buf, path);
+	strncpy(lk.name, "NtCreateKey", sizeof(lk.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) || lk.service < 0)
+		return -1;
+	call.service = (uint32_t)lk.service;
+	call.args[0] = (uint64_t)(uintptr_t)h;
+	call.args[1] = KEY_READ;
+	call.args[2] = (uint64_t)(uintptr_t)&oa;
+	call.args[6] = (uint64_t)(uintptr_t)disposition;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
+		return -2;
+	return call.nt_status;
+}
+
+static int32_t set_dword(uint64_t key, const char *value, uint32_t data)
+{
+	uint16_t nbuf[NAME_CHARS];
+	struct ustr u;
+
+	make_ustr(&u, nbuf, value);
+	return service("NtSetValueKey", key, (uint64_t)(uintptr_t)&u, 0, REG_DWORD_TYPE,
+		       (uint64_t)(uintptr_t)&data, sizeof(data));
+}
+
+static int32_t get_dword(uint64_t key, const char *value, uint32_t *data)
+{
+	uint16_t nbuf[NAME_CHARS];
+	uint8_t rec[64];
+	struct ustr u;
+	uint32_t ret = 0;
+	int32_t st;
+
+	make_ustr(&u, nbuf, value);
+	st = service("NtQueryValueKey", key, (uint64_t)(uintptr_t)&u, KV_PARTIAL,
+		     (uint64_t)(uintptr_t)rec, sizeof(rec), (uint64_t)(uintptr_t)&ret);
+	if (!st)
+		memcpy(data, rec + 12, 4);
+	return st;
+}
+
+/* Phase "write": creates the test key and a value; phase "verify" (after a module reload)
+ * finds both through the journal, then deletes them again. */
+static void check_writes(const char *phase)
+{
+	uint64_t key = 0;
+	uint32_t disposition = 0, data = 0;
+	uint16_t nbuf[NAME_CHARS];
+	struct ustr u;
+	int32_t st;
+
+	if (!strcmp(phase, "write")) {
+		st = create_key(TEST_KEY, &key, &disposition);
+		check(st == STATUS_SUCCESS && disposition == REG_CREATED_NEW_KEY, "NtCreateKey creates");
+		check(set_dword(key, "Answer", TEST_DWORD) == STATUS_SUCCESS, "NtSetValueKey");
+		check(get_dword(key, "answer", &data) == STATUS_SUCCESS && data == TEST_DWORD,
+		      "the value reads back (names ignore case)");
+		check(set_dword(key, "Temp", 1) == STATUS_SUCCESS, "a second value");
+		make_ustr(&u, nbuf, "Temp");
+		check(service("NtDeleteValueKey", key, (uint64_t)(uintptr_t)&u, 0, 0, 0, 0) ==
+		      STATUS_SUCCESS && get_dword(key, "Temp", &data) == STATUS_OBJECT_NAME_NOT_FOUND,
+		      "NtDeleteValueKey");
+		close_handle(key);
+		st = create_key(TEST_KEY, &key, &disposition);
+		check(st == STATUS_SUCCESS && disposition == REG_OPENED_EXISTING_KEY,
+		      "NtCreateKey opens the existing key");
+		close_handle(key);
+		return;
+	}
+	st = open_key(TEST_KEY, 0, &key);
+	check(st == STATUS_SUCCESS, "the created key survives a reboot (journal)");
+	check(get_dword(key, "Answer", &data) == STATUS_SUCCESS && data == TEST_DWORD,
+	      "so does its value");
+	check(get_dword(key, "Temp", &data) == STATUS_OBJECT_NAME_NOT_FOUND,
+	      "and the deletion of the other value");
+	check(service("NtDeleteKey", key, 0, 0, 0, 0, 0) == STATUS_SUCCESS, "NtDeleteKey");
+	close_handle(key);
+	check(open_key(TEST_KEY, 0, &key) == STATUS_OBJECT_NAME_NOT_FOUND,
+	      "a deleted key is gone");
+}
+
 int main(int argc, char **argv)
 {
 	struct gb_boot boot = { 0 };
@@ -136,7 +233,7 @@ int main(int argc, char **argv)
 	int saw_software = 0;
 
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s <Windows directory>\n", argv[0]);
+		fprintf(stderr, "usage: %s <Windows directory> [write|verify]\n", argv[0]);
 		return 2;
 	}
 	g_fd = open("/dev/glassbone", O_RDWR);
@@ -199,6 +296,8 @@ int main(int argc, char **argv)
 	close_handle(lsa);
 	close_handle(cv);
 	close_handle(machine);
+	if (argc > 2)
+		check_writes(argv[2]);
 	printf("%d failures\n", g_failures);
 	return g_failures ? 1 : 0;
 }

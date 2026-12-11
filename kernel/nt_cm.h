@@ -24,5 +24,13 @@ NTSTATUS gb_cm_enumerate_key(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap, u
 NTSTATUS gb_cm_query_value(HANDLE h, const WCHAR *name, size_t chars, u32 klass, u8 *buf,
 			   u32 cap, u32 *needed);
 NTSTATUS gb_cm_enumerate_value(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap, u32 *needed);
+NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
+			  const u8 *class_data, u16 class_len, ULONG options, PHANDLE out,
+			  ULONG *disposition);
+NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, const u8 *data,
+			 u32 len);
+NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars);
+NTSTATUS gb_cm_delete_key(HANDLE h);
+NTSTATUS gb_cm_flush_key(HANDLE h);
 
 #endif /* _GLASSBONE_NT_CM_H */

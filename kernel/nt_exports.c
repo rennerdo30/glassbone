@@ -16126,16 +16126,20 @@ static void *lookup_in_table(const struct nt_export_entry *tbl,
 static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_ps_export_table,
 	&gb_ob_export_table,
+	&gb_cm_export_table,
 };
 
+/* The subsystem tables come first: they replace the older implementations in this file. */
 static void *gb_ntoskrnl_lookup(const char *symbol_name)
 {
-	void *fn = lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
+	void *fn = NULL;
 	size_t i;
 
 	for (i = 0; !fn && i < ARRAY_SIZE(gb_ntoskrnl_extra_tables); i++)
 		fn = lookup_in_table(gb_ntoskrnl_extra_tables[i]->entries,
 				     gb_ntoskrnl_extra_tables[i]->count, symbol_name);
+	if (!fn)
+		fn = lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
 	return fn;
 }
 

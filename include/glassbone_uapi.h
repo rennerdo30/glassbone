@@ -217,9 +217,12 @@ struct gb_service_call {
  * <system_root>/System32/config, as the NT kernel does at boot.
  */
 struct gb_boot {
-	char  system_root[GLASSBONE_MAX_WIN_PATH]; /* Linux path of the Windows directory */
-	__s32 nt_status;                          /* out */
-	__u32 hives_loaded;                       /* out */
+	char  system_root[GLASSBONE_MAX_WIN_PATH];    /* Linux path of the Windows directory */
+	char  import_journal[GLASSBONE_MAX_WIN_PATH]; /* optional: gbexec's former registry journal */
+	__s32 nt_status;                             /* out */
+	__u32 hives_loaded;                          /* out */
+	__u32 records_replayed;                      /* out: from the kernel's own journal */
+	__u32 records_imported;                      /* out: from import_journal */
 };
 
 #define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)

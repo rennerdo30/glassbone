@@ -25,7 +25,7 @@ fn usage(prog: &str) {
          \x20 {prog} load <driver.sys> [name]\n\
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
-         \x20 {prog} boot <Windows-dir>\n\
+         \x20 {prog} boot <Windows-dir> [--import-journal <user_reg.bin>]\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
@@ -90,21 +90,28 @@ fn cmd_load(path: &str, custom_name: Option<&str>) -> Result<(), String> {
 }
 
 /// Boots the kernel on an installation: its configuration manager loads the machine hives.
-fn cmd_boot(windows_dir: &str) -> Result<(), String> {
+fn cmd_boot(windows_dir: &str, import_journal: Option<&str>) -> Result<(), String> {
     let mut req = GbBoot {
         system_root: [0; GLASSBONE_MAX_WIN_PATH],
+        import_journal: [0; GLASSBONE_MAX_WIN_PATH],
         nt_status: 0,
         hives_loaded: 0,
+        records_replayed: 0,
+        records_imported: 0,
     };
     copy_str_to_fixed(&mut req.system_root, windows_dir);
+    if let Some(j) = import_journal {
+        copy_str_to_fixed(&mut req.import_journal, j);
+    }
     let file = open_gb()?;
     let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_BOOT, &mut req) };
     if rc < 0 {
         return Err(format!("boot failed: {}", std::io::Error::last_os_error()));
     }
     println!(
-        "booted on {windows_dir}: {} registry hives (NTSTATUS=0x{:08x})",
-        req.hives_loaded, req.nt_status as u32
+        "booted on {windows_dir}: {} registry hives, {} journal records, {} imported \
+         (NTSTATUS=0x{:08x})",
+        req.hives_loaded, req.records_replayed, req.records_imported, req.nt_status as u32
     );
     Ok(())
 }
@@ -390,7 +397,13 @@ fn main() -> ExitCode {
         "load" if args.len() >= 3 => cmd_load(&args[2], args.get(3).map(String::as_str)),
         "unload" if args.len() >= 3 => cmd_unload(&args[2]),
         "list" => cmd_list(),
-        "boot" if args.len() >= 3 => cmd_boot(&args[2]),
+        "boot" if args.len() >= 3 => cmd_boot(
+            &args[2],
+            args.iter()
+                .position(|a| a == "--import-journal")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str),
+        ),
         "ioctl" if args.len() >= 4 => {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }

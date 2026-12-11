@@ -30,6 +30,11 @@ static const struct gb_service gb_services[] = {
 	{ "NtEnumerateKey",             gb_svc_NtEnumerateKey },
 	{ "NtQueryValueKey",            gb_svc_NtQueryValueKey },
 	{ "NtEnumerateValueKey",        gb_svc_NtEnumerateValueKey },
+	{ "NtCreateKey",                gb_svc_NtCreateKey },
+	{ "NtSetValueKey",              gb_svc_NtSetValueKey },
+	{ "NtDeleteValueKey",           gb_svc_NtDeleteValueKey },
+	{ "NtDeleteKey",                gb_svc_NtDeleteKey },
+	{ "NtFlushKey",                 gb_svc_NtFlushKey },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)
