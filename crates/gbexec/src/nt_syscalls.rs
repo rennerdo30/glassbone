@@ -13611,6 +13611,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             unsafe { ptr::write_unaligned(out, name ^ WNF_STATE_KEY) };
             STATUS_SUCCESS
         }
+        "NtDeleteWnfStateName" => {
+            // (StateName*): drop the name's data.
+            let name_ptr = args[0] as *const u64;
+            if name_ptr.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let state_name = unsafe { ptr::read_unaligned(name_ptr) };
+            with_nt(|st| st.wnf_states.remove(&state_name));
+            STATUS_SUCCESS
+        }
         "NtSetInformationKey"
         | "NtSubscribeWnfStateChange"
         | "NtUnsubscribeWnfStateChange"
@@ -14036,6 +14046,18 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         let attr_id = u64::from_le_bytes(attr_b);
                         let sz = usize::from_le_bytes(sz_b);
                         let val_ptr = u64::from_le_bytes(val_b) as *mut u8;
+                        const PS_ATTRIBUTE_TEB_ADDRESS: u64 = 0x10004;
+                        if attr_id == PS_ATTRIBUTE_TEB_ADDRESS && !val_ptr.is_null() && sz >= 8 {
+                            // CreateRemoteThreadEx copies per-thread state into the new TEB.
+                            let teb = with_nt(|st| {
+                                st.thread_tebs
+                                    .iter()
+                                    .find(|(t, _)| *t == tid)
+                                    .map(|(_, teb)| *teb)
+                                    .unwrap_or(0)
+                            });
+                            unsafe { ptr::write_unaligned(val_ptr as *mut u64, teb) };
+                        }
                         if attr_id == 0x10003 && !val_ptr.is_null() && sz >= 16 {
                             let pid = unsafe { getpid() } as u64;
                             unsafe {
