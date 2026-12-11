@@ -2,7 +2,7 @@
 /*
  * Exercises the object manager's system services of glassbone.ko from a Linux
  * process, the way gbexec forwards them: directories, relative names,
- * symbolic links, directory enumeration and handle closing.
+ * symbolic links, directory enumeration, handle duplication and closing.
  *
  * Build: cc -O2 -Wall -Wextra -I../../include -o ob_services ob_services.c
  */
@@ -21,6 +21,7 @@
 #define STATUS_SUCCESS 0
 #define STATUS_OBJECT_NAME_COLLISION ((int32_t)0xC0000035)
 #define STATUS_NO_MORE_ENTRIES ((int32_t)0x8000001A)
+#define STATUS_INVALID_PARAMETER ((int32_t)0xC000000D)
 #define NAME_MAX_CHARS 128
 
 struct ustr {
@@ -87,6 +88,22 @@ static int close_handle(uint64_t h)
 	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0;
 }
 
+static uint32_t handle_kind(uint64_t h)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_QUERY, .handle = h };
+
+	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 ? op.kind : GB_HANDLE_KIND_NONE;
+}
+
+/* NtDuplicateObject of a kernel object into this process */
+static uint64_t duplicate(uint64_t h, uint32_t options, int32_t *status)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_DUPLICATE, .handle = h, .kind = options };
+
+	*status = ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) ? -1 : op.nt_status;
+	return *status ? 0 : op.handle;
+}
+
 static int32_t create_dir(const char *path, uint64_t root, uint64_t *h)
 {
 	uint16_t buf[NAME_MAX_CHARS];
@@ -102,7 +119,7 @@ static int32_t create_dir(const char *path, uint64_t root, uint64_t *h)
 int main(void)
 {
 	uint16_t buf[NAME_MAX_CHARS], tbuf[NAME_MAX_CHARS], qbuf[NAME_MAX_CHARS];
-	uint64_t dir = 0, sub = 0, dup = 0, link = 0, opened = 0, enum_dir = 0;
+	uint64_t dir = 0, sub = 0, dup = 0, link = 0, opened = 0, enum_dir = 0, copy, moved;
 	struct ustr name, target, out;
 	struct oattr oa;
 	uint8_t list[4096];
@@ -120,6 +137,22 @@ int main(void)
 	check(st == STATUS_OBJECT_NAME_COLLISION, "names are case-insensitive and unique");
 	st = create_dir("Child", dir, &sub);
 	check(st == STATUS_SUCCESS, "a name relative to a directory handle");
+
+	copy = duplicate(dir, GB_DUPLICATE_SAME_ACCESS, &st);
+	check(st == STATUS_SUCCESS && copy >= 0x20000 && copy != dir &&
+	      handle_kind(copy) == GB_HANDLE_KIND_KERNEL, "a kernel handle duplicates");
+	moved = duplicate(copy, GB_DUPLICATE_SAME_ACCESS | GB_DUPLICATE_CLOSE_SOURCE, &st);
+	check(st == STATUS_SUCCESS && handle_kind(copy) == GB_HANDLE_KIND_NONE &&
+	      handle_kind(moved) == GB_HANDLE_KIND_KERNEL, "DUPLICATE_CLOSE_SOURCE closes the source");
+	{
+		struct gb_handle_op op = { .op = GB_HANDLE_OP_RESERVE };
+
+		ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
+		duplicate(op.handle, GB_DUPLICATE_SAME_ACCESS, &st);
+		check(op.nt_status == STATUS_SUCCESS && st == STATUS_INVALID_PARAMETER,
+		      "gbexec's own objects are not duplicated by the kernel");
+		close_handle(op.handle);
+	}
 
 	make_ustr(&name, buf, "\\GbTestDir\\Link");
 	make_ustr(&target, tbuf, "\\GbTestDir\\Child");
@@ -158,6 +191,9 @@ int main(void)
 	check(close_handle(link) && close_handle(opened) && close_handle(enum_dir),
 	      "handles close");
 	check(close_handle(sub) && close_handle(dir), "directory handles close");
+	st = create_dir("\\GbTestDir", 0, &dup);
+	check(st == STATUS_OBJECT_NAME_COLLISION, "a duplicated handle keeps the name");
+	check(close_handle(moved), "the duplicate closes");
 	st = create_dir("\\GbTestDir", 0, &dir);
 	check(st == STATUS_SUCCESS, "temporary names leave with their last handle");
 	close_handle(dir);

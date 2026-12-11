@@ -37,6 +37,12 @@
 #define GB_KEY_FULL   2
 #define GB_KEY_NAME   3
 #define GB_KEY_CACHED 4
+#define GB_KEY_FLAGS          5
+#define GB_KEY_VIRTUALIZATION 6
+#define GB_KEY_HANDLE_TAGS    7
+#define GB_KEY_TRUST          8
+#define GB_KEY_LAYER          9
+#define GB_KEY_FLAGS_SIZE     12
 /* KEY_VALUE_INFORMATION_CLASS */
 #define GB_KV_BASIC           0
 #define GB_KV_FULL            1
@@ -81,6 +87,7 @@ struct gb_cm_key {
 };
 
 static DECLARE_RWSEM(gb_cm_lock);
+static char gb_cm_system_root[GLASSBONE_MAX_WIN_PATH];
 static struct gb_cm_mount gb_cm_mounts[GB_CM_MAX_MOUNTS];
 static unsigned int gb_cm_mount_count;
 static POBJECT_TYPE gb_cm_key_type;
@@ -311,12 +318,17 @@ int gb_cm_boot(struct gb_boot *req)
 	if (!journal)
 		return -ENOMEM;
 	down_write(&gb_cm_lock);
-	if (gb_cm_mount_count) {
+	if (gb_cm_mount_count || !req->system_root[0]) {
+		/* Booted already, or a query: report the installation booted on */
+		strscpy(req->system_root, gb_cm_system_root, sizeof(req->system_root));
+		req->hives_loaded = gb_cm_mount_count;
 		up_write(&gb_cm_lock);
 		kfree(journal);
-		req->nt_status = STATUS_OBJECT_NAME_COLLISION; /* booted already */
+		req->nt_status = gb_cm_mount_count ? STATUS_OBJECT_NAME_COLLISION :
+						     STATUS_OBJECT_NAME_NOT_FOUND;
 		return 0;
 	}
+	strscpy(gb_cm_system_root, req->system_root, sizeof(gb_cm_system_root));
 	for (i = 0; i < ARRAY_SIZE(hives); i++)
 		if (!gb_cm_mount(req->system_root, hives[i].file, hives[i].nt))
 			req->hives_loaded++;
@@ -327,7 +339,8 @@ int gb_cm_boot(struct gb_boot *req)
 	if (rc)
 		pr_warn("glassbone: registry journal %s: %d (changes are not persisted)\n",
 			journal, rc);
-	if (!rc && req->import_journal[0]) {
+	/* Imported once: a journal that has records already carries the import */
+	if (!rc && req->import_journal[0] && !req->records_replayed) {
 		rc = gb_cmo_import_journal(req->import_journal, &req->records_imported);
 		if (rc)
 			pr_warn("glassbone: importing %s: %d\n", req->import_journal, rc);
@@ -726,6 +739,17 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		gb_put32(buf, 0x1c, info.max_value_data);
 		gb_put32(buf, 0x20, nb);
 		break;
+	case GB_KEY_FLAGS:
+		/* Wow64Flags, KeyFlags, ControlFlags: no redirection, no flags */
+		hdr = size = GB_KEY_FLAGS_SIZE;
+		break;
+	case GB_KEY_VIRTUALIZATION:
+	case GB_KEY_HANDLE_TAGS:
+	case GB_KEY_TRUST:
+	case GB_KEY_LAYER:
+		/* not virtualized, no handle tags, no trust or layer flags */
+		hdr = size = sizeof(u32);
+		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
 	}
@@ -821,6 +845,17 @@ static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
 	return st;
 }
 
+/*
+ * The configuration manager's parse routine reports any missing component as
+ * STATUS_OBJECT_NAME_NOT_FOUND (ERROR_FILE_NOT_FOUND); callers rely on it, e.g.
+ * RegCreateKeyEx creating missing intermediate keys one by one, or the RPC runtime
+ * reading optional keys. The resolver's PATH_NOT_FOUND stays internal.
+ */
+static NTSTATUS gb_cm_service_status(NTSTATUS st)
+{
+	return st == STATUS_OBJECT_PATH_NOT_FOUND ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+}
+
 NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
 			PHANDLE out)
 {
@@ -834,7 +869,7 @@ NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attr
 	st = gb_cm_compose(root, name, chars, key->path, &n);
 	if (!st) {
 		down_read(&gb_cm_lock);
-		st = gb_cm_resolve_locked(key->path, n, key);
+		st = gb_cm_service_status(gb_cm_resolve_locked(key->path, n, key));
 		up_read(&gb_cm_lock);
 	}
 	if (!st)
@@ -893,6 +928,7 @@ NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG at
 		}
 	}
 	up_write(&gb_cm_lock);
+	st = gb_cm_service_status(st);
 	if (!st)
 		st = gb_cm_new_key_object(key, &obj);
 out:

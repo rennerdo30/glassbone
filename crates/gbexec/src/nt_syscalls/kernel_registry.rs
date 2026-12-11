@@ -1,0 +1,117 @@
+//! Registry system calls served by the kernel's configuration manager (docs/KERNEL.md, K5).
+//!
+//! When glassbone.ko booted on the installation this process runs from, the machine keys
+//! (`\Registry\Machine`, `\Registry\User\.Default`) live in the kernel: opens and creates of
+//! those paths, and every call on a handle of the kernel's (its handle table tells), go there. Two areas stay
+//! with gbexec until their owners exist: the user's own hive (`\Registry\User\<sid>`, loaded
+//! with NtLoadKey by the real profile service at logon) and the root certificates gbexec
+//! publishes from the Linux trust store.
+
+use super::{ObjectAttributes, read_unicode_string};
+use crate::runtime::{kernel_boot_root, kernel_handle_kind, kernel_service, kernel_service_call};
+use glassbone_uapi::GB_HANDLE_KIND_KERNEL;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Key paths (lower case) the kernel serves.
+const KERNEL_PREFIXES: [&str; 2] = ["\\registry\\machine", "\\registry\\user\\.default"];
+/// Below the kernel's keys, but published by gbexec (the Linux trust store).
+const GBEXEC_EXCEPTIONS: [&str; 1] =
+    ["\\registry\\machine\\software\\microsoft\\systemcertificates\\root\\certificates"];
+
+/// Turns the kernel registry on when the kernel booted on `windows_root`.
+pub fn init(windows_root: &Path) {
+    let Some(booted) = kernel_boot_root() else {
+        eprintln!(
+            "[gbexec-reg] glassbone.ko has not booted an installation (gbctl boot); \
+             using gbexec's registry"
+        );
+        return;
+    };
+    let same = match (
+        Path::new(&booted).canonicalize(),
+        windows_root.canonicalize(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        eprintln!(
+            "[gbexec-reg] glassbone.ko booted on {booted}, this process runs from {}; \
+             using gbexec's registry",
+            windows_root.display()
+        );
+        return;
+    }
+    ACTIVE.store(true, Ordering::Release);
+    eprintln!("[gbexec-reg] machine keys served by glassbone.ko ({booted})");
+}
+
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+fn is_kernel_path(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let p = lower.trim_end_matches('\\');
+    KERNEL_PREFIXES.iter().any(|k| under(p, k)) && !GBEXEC_EXCEPTIONS.iter().any(|e| under(p, e))
+}
+
+/// A handle to a kernel object: opened here, inherited or duplicated into this process.
+/// Pseudo handles (predefined HKEY values) never reach the kernel.
+fn is_kernel_key(h: u64) -> bool {
+    h != 0 && kernel_handle_kind(h) == GB_HANDLE_KIND_KERNEL
+}
+
+/// Whether the kernel serves this registry system call.
+pub fn routes(name: &str, args: &[u64; 11]) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    match name {
+        "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" => {
+            let oa = args[2] as *const ObjectAttributes;
+            if oa.is_null() {
+                return false;
+            }
+            let a = unsafe { &*oa };
+            if a.root_directory != 0 {
+                return is_kernel_key(a.root_directory);
+            }
+            read_unicode_string(a.object_name).is_some_and(|n| is_kernel_path(&n))
+        }
+        _ => is_kernel_key(args[0]),
+    }
+}
+
+/// Runs the system call in the kernel.
+pub fn call(name: &str, args: &[u64; 11]) -> i32 {
+    const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+    let Some(id) = kernel_service(name) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    let status = kernel_service_call(id, args);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let what = match name {
+            "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" if args[2] != 0 => {
+                let a = unsafe { &*(args[2] as *const ObjectAttributes) };
+                format!(
+                    "root={:#x} '{}'",
+                    a.root_directory,
+                    read_unicode_string(a.object_name).unwrap_or_default()
+                )
+            }
+            "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => format!(
+                "h={:#x} '{}'",
+                args[0],
+                read_unicode_string(args[1] as *const _).unwrap_or_default()
+            ),
+            _ => format!("h={:#x} {:#x}", args[0], args[1]),
+        };
+        eprintln!("[gbexec-reg] kernel {name}({what}) -> {:#x}", status as u32);
+    }
+    status
+}

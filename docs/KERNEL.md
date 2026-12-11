@@ -79,3 +79,11 @@ for csrss. The stages without that dependency go first:
 - Changes are kept in the kernel and persisted; the journal gbexec kept so far
   (`user_reg.bin`) is imported once so existing state (e.g. lsass's policy database) is not
   lost.
+- State: `gbctl boot <Windows-dir>` boots the configuration manager; a gbexec process
+  running from the same installation sends the machine keys' system calls to the kernel
+  (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
+  services.exe and the svchost groups run on it. gbexec still serves the user's own hive
+  (until the real profile service loads it with `NtLoadKey`) and the root certificates it
+  publishes from the Linux trust store.
+- Kernel handles of any type duplicate through the kernel's object manager
+  (`GB_HANDLE_OP_DUPLICATE`); the source must be a handle of the calling process.

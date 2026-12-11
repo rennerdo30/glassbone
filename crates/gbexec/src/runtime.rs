@@ -5,8 +5,11 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_RESERVE, GB_HANDLE_OP_RESERVE_IN, GLASSBONE_IOC_HANDLE,
-    GLASSBONE_IOC_NT_SYSCALL, GbHandleOp, GbNtSyscall, STATUS_INSUFFICIENT_RESOURCES,
+    GB_DUPLICATE_CLOSE_SOURCE, GB_DUPLICATE_SAME_ACCESS, GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE,
+    GB_HANDLE_OP_DUPLICATE, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE, GB_HANDLE_OP_RESERVE_IN,
+    GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL,
+    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_MAX_WIN_PATH, GbBoot,
+    GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup, STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
 };
 use std::collections::HashMap;
@@ -527,6 +530,132 @@ pub fn kernel_close_handle(h: u64) -> Option<u32> {
         ..Default::default()
     };
     kernel_handle_op(&mut op).map(|()| op.kind)
+}
+
+/// The kind of an entry of this process's kernel handle table (`GB_HANDLE_KIND_*`);
+/// `GB_HANDLE_KIND_NONE` when the kernel is not attached.
+pub fn kernel_handle_kind(h: u64) -> u32 {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return GB_HANDLE_KIND_NONE;
+    }
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_QUERY,
+        handle: h,
+        ..Default::default()
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
+    if rc == 0 {
+        op.kind
+    } else {
+        GB_HANDLE_KIND_NONE
+    }
+}
+
+/// NtDuplicateObject of a kernel object: duplicates this process's handle `h` into the
+/// process `target_pid` (0: this process). `options` are NtDuplicateObject's
+/// (DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS). Returns the new handle or the NTSTATUS.
+pub fn kernel_duplicate_handle(
+    h: u64,
+    target_pid: u32,
+    access: u32,
+    inherit: bool,
+    options: u32,
+) -> Result<u64, i32> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_DUPLICATE,
+        handle: h,
+        target_pid,
+        access,
+        attributes: if inherit { OBJ_INHERIT } else { 0 },
+        kind: options & (GB_DUPLICATE_CLOSE_SOURCE | GB_DUPLICATE_SAME_ACCESS),
+        ..Default::default()
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
+    if rc != 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    if nt_success(op.nt_status) {
+        Ok(op.handle)
+    } else {
+        Err(op.nt_status)
+    }
+}
+
+/* ---- System services of the kernel (docs/KERNEL.md) ---- */
+
+static KERNEL_SERVICES: Mutex<Option<HashMap<String, Option<u32>>>> = Mutex::new(None);
+
+/// The kernel's id of the system service `name`, `None` when the kernel does not provide it.
+pub fn kernel_service(name: &str) -> Option<u32> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return None;
+    }
+    let mut guard = KERNEL_SERVICES.lock().ok()?;
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some(id) = cache.get(name) {
+        return *id;
+    }
+    let mut req = GbServiceLookup {
+        name: [0; GB_SERVICE_NAME_MAX],
+        service: -1,
+        reserved: 0,
+    };
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(GB_SERVICE_NAME_MAX - 1);
+    req.name[..n].copy_from_slice(&bytes[..n]);
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_SERVICE_LOOKUP, &mut req) };
+    let id = (rc == 0 && req.service >= 0).then_some(req.service as u32);
+    cache.insert(name.to_string(), id);
+    id
+}
+
+/// Calls a system service of the kernel in this thread with the system call's arguments.
+pub fn kernel_service_call(id: u32, args: &[u64; 11]) -> i32 {
+    let fd = GB_FD.load(Ordering::Acquire);
+    let mut req = GbServiceCall {
+        service: id,
+        ..Default::default()
+    };
+    req.args[..args.len()].copy_from_slice(args);
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &mut req) };
+    if rc < 0 {
+        STATUS_UNSUCCESSFUL
+    } else {
+        req.nt_status
+    }
+}
+
+/// The Linux path of the installation the kernel booted on, `None` when it did not boot.
+pub fn kernel_boot_root() -> Option<String> {
+    const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return None;
+    }
+    let mut req = GbBoot {
+        system_root: [0; GLASSBONE_MAX_WIN_PATH],
+        import_journal: [0; GLASSBONE_MAX_WIN_PATH],
+        nt_status: 0,
+        hives_loaded: 0,
+        records_replayed: 0,
+        records_imported: 0,
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_BOOT, &mut req) };
+    if rc != 0 || req.nt_status != STATUS_OBJECT_NAME_COLLISION {
+        return None;
+    }
+    let end = req
+        .system_root
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(GLASSBONE_MAX_WIN_PATH);
+    Some(String::from_utf8_lossy(&req.system_root[..end]).into_owned())
 }
 
 pub unsafe fn handle_nt_alloc_vm(args: &[u64; 11]) -> i32 {

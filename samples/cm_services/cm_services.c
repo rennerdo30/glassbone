@@ -261,6 +261,17 @@ int main(int argc, char **argv)
 	check(st == STATUS_SUCCESS, "CurrentControlSet follows Select\\Current");
 	st = open_key("JD", lsa, &sub);
 	check(st == STATUS_SUCCESS, "a key relative to a key handle");
+	{
+		uint64_t missing = 0;
+		uint32_t disposition = 0;
+
+		/* Cm reports a missing component anywhere as NAME_NOT_FOUND, never PATH_NOT_FOUND */
+		st = open_key("GbNoSuchKey\\Sub", lsa, &missing);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND, "a missing intermediate key is NAME_NOT_FOUND");
+		st = create_key("\\REGISTRY\\MACHINE\\SOFTWARE\\GbNoSuchKey\\Sub", &missing, &disposition);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND,
+		      "NtCreateKey below a missing parent is NAME_NOT_FOUND");
+	}
 	st = service("NtQueryKey", lsa, KEY_FULL, (uint64_t)(uintptr_t)rec, sizeof(rec),
 		     (uint64_t)(uintptr_t)&ret, 0);
 	{

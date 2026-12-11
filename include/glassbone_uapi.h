@@ -175,6 +175,11 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_CLOSE      2 /* close; `kind` tells who owned the object */
 #define GB_HANDLE_OP_RESERVE_IN 3 /* entry in process `target_pid` (duplication) */
 #define GB_HANDLE_OP_QUERY      4 /* kind of an entry */
+#define GB_HANDLE_OP_DUPLICATE  5 /* a kernel object's handle into process target_pid (0: self) */
+
+/* GB_HANDLE_OP_DUPLICATE options, passed in `kind` */
+#define GB_DUPLICATE_CLOSE_SOURCE 0x1
+#define GB_DUPLICATE_SAME_ACCESS  0x2
 
 #define GB_HANDLE_KIND_NONE   0
 #define GB_HANDLE_KIND_GBEXEC 1
@@ -187,7 +192,7 @@ struct gb_handle_op {
 	__u32 target_pid;
 	__u32 access;
 	__s32 nt_status;  /* out */
-	__u32 kind;       /* out */
+	__u32 kind;       /* out; in: GB_DUPLICATE_* for GB_HANDLE_OP_DUPLICATE */
 };
 
 /*
@@ -214,7 +219,8 @@ struct gb_service_call {
 /*
  * Boots the kernel on a Windows installation: the configuration manager loads
  * the machine hives (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT) from
- * <system_root>/System32/config, as the NT kernel does at boot.
+ * <system_root>/System32/config, as the NT kernel does at boot (root only).
+ * An empty system_root asks which installation the kernel booted on.
  */
 struct gb_boot {
 	char  system_root[GLASSBONE_MAX_WIN_PATH];    /* Linux path of the Windows directory */

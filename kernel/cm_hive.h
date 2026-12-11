@@ -23,8 +23,9 @@ struct gb_hive_value {
 	bool      name_ascii;  /* 8-bit name, else UTF-16LE */
 	u32       type;
 	u32       data_len;
-	const u8 *data;        /* contiguous data; NULL when split into big-data segments */
-	u32       data_cell;   /* big data ("db") cell when data is NULL */
+	const u8 *data;        /* contiguous data in the hive; NULL when inline or big data */
+	u32       data_cell;   /* big data ("db") cell, GB_HCELL_NIL otherwise */
+	bool      is_inline;   /* the data sits in inline_data (copies of this struct keep it) */
 	u8        inline_data[4];
 };
 

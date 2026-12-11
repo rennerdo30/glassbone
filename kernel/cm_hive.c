@@ -336,6 +336,7 @@ static bool gb_hive_read_vk(const struct gb_hive *h, u32 vk, struct gb_hive_valu
 	if (!c || sz < GB_VK_NAME || c[0] != 'v' || c[1] != 'k')
 		return false;
 	memset(v, 0, sizeof(*v));
+	v->data_cell = GB_HCELL_NIL;
 	v->name_len = gb_u16(c, sz, GB_VK_NAME_LEN);
 	if (GB_VK_NAME + v->name_len > sz)
 		return false;
@@ -351,7 +352,7 @@ static bool gb_hive_read_vk(const struct gb_hive *h, u32 vk, struct gb_hive_valu
 		if (v->data_len > GB_VK_INLINE_MAX)
 			v->data_len = GB_VK_INLINE_MAX;
 		memcpy(v->inline_data, &data_off, sizeof(v->inline_data));
-		v->data = v->inline_data;
+		v->is_inline = true;
 		return true;
 	}
 	{
@@ -410,6 +411,10 @@ u32 gb_hive_value_data(const struct gb_hive *h, const struct gb_hive_value *v, u
 	u32 want = min(cap, v->data_len), done = 0, dsz, lsz, count, i;
 	const u8 *db, *list;
 
+	if (v->is_inline) {
+		memcpy(dst, v->inline_data, want);
+		return want;
+	}
 	if (v->data) {
 		memcpy(dst, v->data, want);
 		return want;

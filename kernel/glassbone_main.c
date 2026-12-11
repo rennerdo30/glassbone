@@ -338,13 +338,14 @@ static long gb_ioctl_boot(unsigned long arg)
 	struct gb_boot *req;
 	long rc = 0;
 
-	if (!capable(CAP_SYS_ADMIN))
-		return -EPERM;
 	req = kzalloc(sizeof(*req), GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
 	if (copy_from_user(req, (void __user *)arg, sizeof(*req)))
 		rc = -EFAULT;
+	/* Booting needs privilege; an empty system root only asks what was booted */
+	else if (req->system_root[0] && !capable(CAP_SYS_ADMIN))
+		rc = -EPERM;
 	else if (gb_cm_boot(req))
 		rc = -EIO;
 	else if (copy_to_user((void __user *)arg, req, sizeof(*req)))

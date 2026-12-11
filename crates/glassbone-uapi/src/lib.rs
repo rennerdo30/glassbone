@@ -131,6 +131,13 @@ pub const GB_HANDLE_OP_CLOSE: u32 = 2;
 pub const GB_HANDLE_OP_RESERVE_IN: u32 = 3;
 /// Report the kind of an entry.
 pub const GB_HANDLE_OP_QUERY: u32 = 4;
+/// Duplicate a kernel object's handle into process `target_pid` (0: this process); the
+/// options go in `kind`.
+pub const GB_HANDLE_OP_DUPLICATE: u32 = 5;
+/// GB_HANDLE_OP_DUPLICATE: close the source handle.
+pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+/// GB_HANDLE_OP_DUPLICATE: keep the source's granted access.
+pub const GB_DUPLICATE_SAME_ACCESS: u32 = 0x2;
 /// The entry is free.
 pub const GB_HANDLE_KIND_NONE: u32 = 0;
 /// The entry refers to an object gbexec implements.

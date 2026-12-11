@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
+mod kernel_registry;
 mod token;
 
 pub const STATUS_SUCCESS: i32 = 0;
@@ -292,6 +293,8 @@ pub fn set_windows_root(root: PathBuf) {
             "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT/SAM/SECURITY) + {ca_cnt} Linux Root CAs"
         );
     }
+    // The kernel serves the machine keys when it booted on this installation (K5)
+    kernel_registry::init(&root);
     if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {
         *g = Some(root);
     }
@@ -11696,6 +11699,37 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let src_pid = resolve_proc_pid(src_proc).unwrap_or(my_pid);
             let dst_pid = resolve_proc_pid(dst_proc).unwrap_or(my_pid);
 
+            // Kernel objects are duplicated by the kernel's object manager
+            if src_pid == my_pid
+                && crate::runtime::kernel_handle_kind(src) == glassbone_uapi::GB_HANDLE_KIND_KERNEL
+            {
+                const OBJ_INHERIT: u64 = 0x2;
+                const DUPLICATE_CLOSE_SOURCE: u32 = 0x0001;
+                if dst_proc == 0 {
+                    // No target process: only DUPLICATE_CLOSE_SOURCE does anything
+                    if (options & DUPLICATE_CLOSE_SOURCE) != 0 {
+                        crate::runtime::kernel_close_handle(src);
+                    }
+                    return STATUS_SUCCESS;
+                }
+                let target = if dst_pid == my_pid { 0 } else { dst_pid };
+                return match crate::runtime::kernel_duplicate_handle(
+                    src,
+                    target,
+                    desired_access,
+                    (args[5] & OBJ_INHERIT) != 0,
+                    options,
+                ) {
+                    Ok(h) => {
+                        if !dst.is_null() {
+                            unsafe { *dst = h };
+                        }
+                        STATUS_SUCCESS
+                    }
+                    Err(status) => status,
+                };
+            }
+
             if src_pid == my_pid {
                 ensure_remote_handle_imported(src);
             }
@@ -12664,6 +12698,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
 
         // ---- Registry ----
+        "NtOpenKey"
+        | "NtOpenKeyEx"
+        | "NtCreateKey"
+        | "NtQueryValueKey"
+        | "NtSetValueKey"
+        | "NtDeleteValueKey"
+        | "NtDeleteKey"
+        | "NtEnumerateKey"
+        | "NtEnumerateValueKey"
+        | "NtQueryKey"
+        | "NtFlushKey"
+            if kernel_registry::routes(name, args) =>
+        {
+            kernel_registry::call(name, args)
+        }
         "NtOpenKey" | "NtOpenKeyEx" => nt_open_or_create_key(args, false),
         "NtCreateKey" => nt_open_or_create_key(args, true),
         "NtQueryValueKey" => nt_query_value_key(args),

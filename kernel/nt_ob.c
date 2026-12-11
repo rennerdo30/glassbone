@@ -73,7 +73,15 @@
 #define GB_OB_KERNEL_HANDLE_EXT 0xFFFFFFFF00000000ULL
 
 /* OB_OPEN_REASON */
-#define GB_OB_CREATE_HANDLE 0
+#define GB_OB_CREATE_HANDLE    0
+#define GB_OB_DUPLICATE_HANDLE 2
+
+/* ACCESS_MASK generic rights, mapped by the type's GenericMapping (Read, Write, Execute, All) */
+#define GB_GENERIC_READ     0x80000000U
+#define GB_GENERIC_WRITE    0x40000000U
+#define GB_GENERIC_EXECUTE  0x20000000U
+#define GB_GENERIC_ALL      0x10000000U
+#define GB_MAXIMUM_ALLOWED  0x02000000U
 
 struct gb_ob_name_info {          /* _OBJECT_HEADER_NAME_INFO */
 	PVOID          Directory;
@@ -160,6 +168,24 @@ static struct gb_ob_type_rec *gb_ob_rec(struct gb_ob_object *o)
 static struct gb_object_type_initializer *gb_ob_init_of(struct gb_ob_type_rec *rec)
 {
 	return (struct gb_object_type_initializer *)((u8 *)rec->body + GB_OBT_TYPE_INFO);
+}
+
+/* RtlMapGenericMask; MAXIMUM_ALLOWED grants everything the type defines (no security yet, K4) */
+static ACCESS_MASK gb_ob_map_generic(const struct gb_object_type_initializer *init,
+				     ACCESS_MASK access)
+{
+	static const ACCESS_MASK generic[4] = { GB_GENERIC_READ, GB_GENERIC_WRITE,
+						GB_GENERIC_EXECUTE, GB_GENERIC_ALL };
+	ACCESS_MASK out = access & ~(GB_GENERIC_READ | GB_GENERIC_WRITE | GB_GENERIC_EXECUTE |
+				     GB_GENERIC_ALL | GB_MAXIMUM_ALLOWED);
+	int i;
+
+	if (access & GB_MAXIMUM_ALLOWED)
+		access |= GB_GENERIC_ALL;
+	for (i = 0; i < 4; i++)
+		if (access & generic[i])
+			out |= init->GenericMapping[i];
+	return out;
 }
 
 static void gb_ob_type_count_add(struct gb_ob_type_rec *rec, u32 field, u32 hw_field, int delta)
@@ -919,6 +945,85 @@ static u32 gb_ob_entry_kind(struct gb_ob_handle_table *t, HANDLE handle)
 	return kind;
 }
 
+/*
+ * NtDuplicateObject for a kernel object: the calling process's `handle` into
+ * the process `target_pid` (0: the calling process).
+ */
+static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
+{
+	HANDLE src = (HANDLE)(uintptr_t)op->handle;
+	struct gb_ob_handle_table *t;
+	struct gb_ob_type_rec *rec;
+	struct gb_ob_object *o;
+	ACCESS_MASK granted;
+	PEPROCESS target;
+	PVOID object, open;
+	size_t index;
+	s64 handles;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(src, NULL, &object, &granted);
+	if (st)
+		return st;
+	/* gbexec duplicates the objects it implements itself (GB_HANDLE_OP_RESERVE_IN) */
+	if (object == gb_ob_gbexec_object) {
+		gb_ob_dereference(object);
+		return STATUS_INVALID_PARAMETER;
+	}
+	target = op->target_pid ? gb_ps_lookup_process((HANDLE)(uintptr_t)op->target_pid) :
+				  gb_ps_current_process();
+	if (!target) {
+		gb_ob_dereference(object);
+		return STATUS_INVALID_CID;
+	}
+	if (op->target_pid)
+		t = gb_ob_process_table(target);
+	else
+		t = gb_ob_current_table(false);
+	if (!t) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+
+	o = gb_ob_of(object);
+	rec = gb_ob_rec(o);
+	if (!(op->kind & GB_DUPLICATE_SAME_ACCESS)) {
+		granted = op->access;
+		if (rec->body)
+			granted = gb_ob_map_generic(gb_ob_init_of(rec), granted);
+	}
+	handles = atomic64_inc_return(gb_ob_handles(o));
+	open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
+	if (open) {
+		u64 access = granted;
+
+		st = (NTSTATUS)gb_win64_call6(open, GB_OB_DUPLICATE_HANDLE, UserMode,
+					      (u64)(uintptr_t)target, (u64)(uintptr_t)object,
+					      (u64)(uintptr_t)&access, (u64)handles);
+		if (st < 0) {
+			atomic64_dec(gb_ob_handles(o));
+			goto out;
+		}
+	}
+	/* The source's reference moves into the new entry */
+	st = gb_ob_table_add(t, object, granted, op->attributes & GB_OBJ_INHERIT, &index);
+	if (st) {
+		atomic64_dec(gb_ob_handles(o));
+		goto out;
+	}
+	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
+	object = NULL;
+	op->handle = (u64)(uintptr_t)gb_ob_handle_value(index, t == gb_ob_kernel_table);
+	if (op->kind & GB_DUPLICATE_CLOSE_SOURCE)
+		gb_ob_close_handle(src);
+out:
+	if (object)
+		gb_ob_dereference(object);
+	if (op->target_pid)
+		gb_ps_dereference(target);
+	return st;
+}
+
 /* GLASSBONE_IOC_HANDLE: gbexec's view of its process's handle table. */
 int gb_ob_handle_ioctl(struct gb_handle_op *op)
 {
@@ -955,6 +1060,9 @@ int gb_ob_handle_ioctl(struct gb_handle_op *op)
 			op->nt_status = STATUS_INVALID_HANDLE;
 		else
 			op->nt_status = gb_ob_close_handle(handle);
+		return 0;
+	case GB_HANDLE_OP_DUPLICATE:
+		op->nt_status = gb_ob_duplicate_kernel(op);
 		return 0;
 	default:
 		return -EINVAL;
