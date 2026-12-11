@@ -49,6 +49,8 @@ bool gb_cmo_key_created(const WCHAR *path, size_t chars);
 /* The key was created volatile (its changes are not journaled) */
 bool gb_cmo_key_volatile(const WCHAR *path, size_t chars);
 const u8 *gb_cmo_key_class(const WCHAR *path, size_t chars, u16 *len);
+/* FILETIME of the overlay's last change to the key (values, subkeys, creation), 0 if none */
+u64  gb_cmo_key_time(const WCHAR *path, size_t chars);
 /* Names of keys created below `path`, by index; false past the end. */
 bool gb_cmo_child_at(const WCHAR *path, size_t chars, u32 index, WCHAR *name,
 		     size_t *name_chars);

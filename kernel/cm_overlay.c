@@ -18,6 +18,7 @@
 #include <linux/fs.h>
 #include <linux/nls.h>
 #include <linux/list.h>
+#include <linux/timekeeping.h>
 
 #include "cm_overlay.h"
 
@@ -33,6 +34,8 @@
 #define GB_CMO_MAX_DATA       (16U * 1024U * 1024U)
 #define GB_CMO_UTF8_PER_UTF16 3
 #define GB_CMO_MAX_JOURNAL    (1024LL * 1024 * 1024)
+#define GB_CMO_NT_EPOCH_100NS 116444736000000000ULL /* 1601 to 1970 in FILETIME units */
+#define GB_CMO_NS_PER_100NS   100U
 
 struct gb_cmo_val {
 	struct list_head link;
@@ -63,11 +66,33 @@ struct gb_cmo_key {
 	struct list_head  values;
 	struct list_head  children;    /* keys created below this one */
 	u32               child_count;
+	u64               last_write;  /* FILETIME of the last change, 0: none */
 };
 
 static DEFINE_HASHTABLE(gb_cmo_keys, GB_CMO_HASH_BITS);
 static struct file *gb_cmo_journal;
 static bool gb_cmo_any_mask;
+/*
+ * Journal records carry no time: while replaying, changes are dated with the
+ * journal's own modification time (the last moment anything was written).
+ */
+static u64 gb_cmo_replay_time;
+
+static u64 gb_cmo_filetime(struct timespec64 ts)
+{
+	return (u64)ts.tv_sec * (NSEC_PER_SEC / GB_CMO_NS_PER_100NS) +
+	       ts.tv_nsec / GB_CMO_NS_PER_100NS + GB_CMO_NT_EPOCH_100NS;
+}
+
+static u64 gb_cmo_now(void)
+{
+	struct timespec64 ts;
+
+	if (gb_cmo_replay_time)
+		return gb_cmo_replay_time;
+	ktime_get_real_ts64(&ts);
+	return gb_cmo_filetime(ts);
+}
 
 /* SYSTEM\CurrentControlSet is stored under the control set it links to */
 static const WCHAR gb_cmo_ccs_prefix[] = L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet";
@@ -167,6 +192,16 @@ static size_t gb_cmo_parent_len(const WCHAR *p, size_t n)
 	while (n > 0 && p[n - 1] != '\\')
 		n--;
 	return n ? n - 1 : 0;
+}
+
+/* A subkey was created or deleted: the parent's LastWriteTime moves, as in NT */
+static void gb_cmo_touch_parent(const WCHAR *p, size_t n)
+{
+	size_t pn = gb_cmo_parent_len(p, n);
+	struct gb_cmo_key *parent = pn ? gb_cmo_get(p, pn) : NULL;
+
+	if (parent)
+		parent->last_write = gb_cmo_now();
 }
 
 static struct gb_cmo_child *gb_cmo_find_child(struct gb_cmo_key *parent, const WCHAR *name,
@@ -315,6 +350,8 @@ static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cl
 	}
 	k->created = true;
 	k->is_volatile = is_volatile;
+	k->last_write = gb_cmo_now();
+	gb_cmo_touch_parent(p, n);
 	return STATUS_SUCCESS;
 }
 
@@ -334,7 +371,9 @@ static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
 	kfree(k->klass);
 	k->klass = NULL;
 	k->class_len = 0;
+	k->last_write = 0;
 	gb_cmo_unindex(p, n);
+	gb_cmo_touch_parent(p, n);
 }
 
 static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type,
@@ -377,6 +416,7 @@ static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_
 	v->len = deleted ? 0 : len;
 	v->type = type;
 	v->deleted = deleted;
+	k->last_write = gb_cmo_now();
 	if (!deleted && gb_cmo_index_ancestors(p, n))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	return STATUS_SUCCESS;
@@ -411,6 +451,13 @@ bool gb_cmo_key_volatile(const WCHAR *p, size_t n)
 	struct gb_cmo_key *k = gb_cmo_find(p, n);
 
 	return k && k->created && k->is_volatile;
+}
+
+u64 gb_cmo_key_time(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k ? k->last_write : 0;
 }
 
 const u8 *gb_cmo_key_class(const WCHAR *p, size_t n, u16 *len)
@@ -661,7 +708,9 @@ int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
 	} else if (len < GB_CMO_MAGIC_LEN || memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
 		rc = -EINVAL;
 	} else {
+		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(f)));
 		*replayed = gb_cmo_replay(buf, len, false);
+		gb_cmo_replay_time = 0;
 	}
 	vfree(buf);
 	if (rc) {
@@ -675,6 +724,7 @@ int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
 int gb_cmo_import_journal(const char *path, unsigned int *imported)
 {
 	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
+	u64 written;
 	size_t len;
 	u8 *buf;
 	int rc;
@@ -682,13 +732,16 @@ int gb_cmo_import_journal(const char *path, unsigned int *imported)
 	*imported = 0;
 	if (IS_ERR(f))
 		return PTR_ERR(f);
+	written = gb_cmo_filetime(inode_get_mtime(file_inode(f)));
 	rc = gb_cmo_read_file(f, &buf, &len);
 	filp_close(f, NULL);
 	if (rc)
 		return rc;
-	if (len >= GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN))
+	if (len >= GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
+		gb_cmo_replay_time = written;
 		*imported = gb_cmo_replay(buf, len, true);
-	else
+		gb_cmo_replay_time = 0;
+	} else
 		rc = -EINVAL;
 	vfree(buf);
 	return rc;

@@ -667,6 +667,8 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		class_bytes = gb_cmo_key_class(k->path, k->chars, &class_len);
 	if (!class_bytes)
 		class_len = 0;
+	/* The hive's time until the overlay changed the key */
+	info.last_write = max(info.last_write, gb_cmo_key_time(k->path, k->chars));
 	info.subkeys = gb_cm_subkey_count(k, &max_name);
 	info.max_name = max_name;
 	if (k->hive && (klass == GB_KEY_FULL || klass == GB_KEY_CACHED)) {

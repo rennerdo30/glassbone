@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <linux/types.h>
@@ -182,20 +183,53 @@ static int32_t get_dword(uint64_t key, const char *value, uint32_t *data)
 	return st;
 }
 
+/* LastWriteTime of a key (KeyBasicInformation), 0 on failure */
+static uint64_t key_time(uint64_t key)
+{
+	uint8_t rec[256];
+	uint32_t ret = 0;
+	uint64_t t = 0;
+
+	if (service("NtQueryKey", key, KEY_BASIC, (uint64_t)(uintptr_t)rec, sizeof(rec),
+		    (uint64_t)(uintptr_t)&ret, 0) == STATUS_SUCCESS)
+		memcpy(&t, rec, sizeof(t));
+	return t;
+}
+
+/* Now as a FILETIME */
+#define NT_EPOCH_100NS 116444736000000000ULL
+#define FILETIME_PER_SEC 10000000ULL
+#define CLOCK_SLACK_SEC 60
+
+static uint64_t filetime_now(void)
+{
+	return (uint64_t)time(NULL) * FILETIME_PER_SEC + NT_EPOCH_100NS;
+}
+
 /* Phase "write": creates the test key and a value; phase "verify" (after a module reload)
  * finds both through the journal, then deletes them again. */
 static void check_writes(const char *phase)
 {
-	uint64_t key = 0;
+	uint64_t key = 0, software = 0, created, changed;
 	uint32_t disposition = 0, data = 0;
 	uint16_t nbuf[NAME_CHARS];
 	struct ustr u;
 	int32_t st;
 
 	if (!strcmp(phase, "write")) {
+		uint64_t now = filetime_now(), slack = CLOCK_SLACK_SEC * FILETIME_PER_SEC;
+
 		st = create_key(TEST_KEY, &key, &disposition);
 		check(st == STATUS_SUCCESS && disposition == REG_CREATED_NEW_KEY, "NtCreateKey creates");
+		created = key_time(key);
+		check(created + slack > now && created < now + slack,
+		      "a created key's LastWriteTime is the creation time");
+		open_key("\\Registry\\Machine\\Software", 0, &software);
+		check(key_time(software) >= created, "creating a subkey updates the parent's time");
+		close_handle(software);
 		check(set_dword(key, "Answer", TEST_DWORD) == STATUS_SUCCESS, "NtSetValueKey");
+		changed = key_time(key);
+		check(changed >= created, "setting a value updates the key's time");
 		check(get_dword(key, "answer", &data) == STATUS_SUCCESS && data == TEST_DWORD,
 		      "the value reads back (names ignore case)");
 		check(set_dword(key, "Temp", 1) == STATUS_SUCCESS, "a second value");
@@ -212,6 +246,7 @@ static void check_writes(const char *phase)
 	}
 	st = open_key(TEST_KEY, 0, &key);
 	check(st == STATUS_SUCCESS, "the created key survives a reboot (journal)");
+	check(key_time(key) != 0, "a replayed key has a LastWriteTime");
 	check(get_dword(key, "Answer", &data) == STATUS_SUCCESS && data == TEST_DWORD,
 	      "so does its value");
 	check(get_dword(key, "Temp", &data) == STATUS_OBJECT_NAME_NOT_FOUND,
