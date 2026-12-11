@@ -5,12 +5,13 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_DUPLICATE_CLOSE_SOURCE, GB_DUPLICATE_SAME_ACCESS, GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE,
-    GB_HANDLE_OP_DUPLICATE, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE, GB_HANDLE_OP_RESERVE_IN,
-    GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL,
-    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_MAX_WIN_PATH, GbBoot,
-    GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
+    GB_DUPLICATE_CLOSE_SOURCE, GB_DUPLICATE_SAME_ACCESS, GB_HANDLE_KIND_KERNEL,
+    GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_DUPLICATE, GB_HANDLE_OP_QUERY,
+    GB_HANDLE_OP_RESERVE, GB_HANDLE_OP_RESERVE_IN, GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT,
+    GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL, GLASSBONE_IOC_SERVICE_CALL,
+    GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_MAX_WIN_PATH, GbBoot, GbHandleOp, GbNtSyscall,
+    GbServiceCall, GbServiceLookup, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -552,38 +553,46 @@ pub fn kernel_handle_kind(h: u64) -> u32 {
     }
 }
 
-/// NtDuplicateObject of a kernel object: duplicates this process's handle `h` into the
-/// process `target_pid` (0: this process). `options` are NtDuplicateObject's
-/// (DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS). Returns the new handle or the NTSTATUS.
-pub fn kernel_duplicate_handle(
-    h: u64,
-    target_pid: u32,
-    access: u32,
-    inherit: bool,
-    options: u32,
-) -> Result<u64, i32> {
+/// What NtDuplicateObject duplicates and where to.
+pub struct KernelDuplicate {
+    /// Process of `handle` (0: this process).
+    pub source_pid: u32,
+    pub handle: u64,
+    /// Process that receives the new handle (0: this process).
+    pub target_pid: u32,
+    pub access: u32,
+    pub inherit: bool,
+    /// NtDuplicateObject's options (DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS).
+    pub options: u32,
+}
+
+/// NtDuplicateObject of a kernel object through the kernel's object manager. `None` when
+/// the source handle is not a kernel object's (an object gbexec implements, or no entry),
+/// otherwise the new handle or the NTSTATUS.
+pub fn kernel_duplicate_handle(d: &KernelDuplicate) -> Option<Result<u64, i32>> {
     let fd = GB_FD.load(Ordering::Acquire);
     if fd < 0 {
-        return Err(STATUS_UNSUCCESSFUL);
+        return None;
     }
     let mut op = GbHandleOp {
         op: GB_HANDLE_OP_DUPLICATE,
-        handle: h,
-        target_pid,
-        access,
-        attributes: if inherit { OBJ_INHERIT } else { 0 },
-        kind: options & (GB_DUPLICATE_CLOSE_SOURCE | GB_DUPLICATE_SAME_ACCESS),
+        handle: d.handle,
+        source_pid: d.source_pid,
+        target_pid: d.target_pid,
+        access: d.access,
+        attributes: if d.inherit { OBJ_INHERIT } else { 0 },
+        options: d.options & (GB_DUPLICATE_CLOSE_SOURCE | GB_DUPLICATE_SAME_ACCESS),
         ..Default::default()
     };
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
-    if rc != 0 {
-        return Err(STATUS_UNSUCCESSFUL);
+    if rc != 0 || op.kind != GB_HANDLE_KIND_KERNEL {
+        return None;
     }
-    if nt_success(op.nt_status) {
+    Some(if nt_success(op.nt_status) {
         Ok(op.handle)
     } else {
         Err(op.nt_status)
-    }
+    })
 }
 
 /* ---- System services of the kernel (docs/KERNEL.md) ---- */

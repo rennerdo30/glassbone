@@ -175,9 +175,9 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_CLOSE      2 /* close; `kind` tells who owned the object */
 #define GB_HANDLE_OP_RESERVE_IN 3 /* entry in process `target_pid` (duplication) */
 #define GB_HANDLE_OP_QUERY      4 /* kind of an entry */
-#define GB_HANDLE_OP_DUPLICATE  5 /* a kernel object's handle into process target_pid (0: self) */
+#define GB_HANDLE_OP_DUPLICATE  5 /* a kernel object's handle of source_pid into target_pid */
 
-/* GB_HANDLE_OP_DUPLICATE options, passed in `kind` */
+/* GB_HANDLE_OP_DUPLICATE options */
 #define GB_DUPLICATE_CLOSE_SOURCE 0x1
 #define GB_DUPLICATE_SAME_ACCESS  0x2
 
@@ -192,7 +192,9 @@ struct gb_handle_op {
 	__u32 target_pid;
 	__u32 access;
 	__s32 nt_status;  /* out */
-	__u32 kind;       /* out; in: GB_DUPLICATE_* for GB_HANDLE_OP_DUPLICATE */
+	__u32 kind;       /* out: kind of the entry (DUPLICATE: of the source) */
+	__u32 source_pid; /* DUPLICATE: process of `handle`, 0: the caller (target_pid alike) */
+	__u32 options;    /* DUPLICATE: GB_DUPLICATE_* */
 };
 
 /*

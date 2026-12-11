@@ -131,8 +131,8 @@ pub const GB_HANDLE_OP_CLOSE: u32 = 2;
 pub const GB_HANDLE_OP_RESERVE_IN: u32 = 3;
 /// Report the kind of an entry.
 pub const GB_HANDLE_OP_QUERY: u32 = 4;
-/// Duplicate a kernel object's handle into process `target_pid` (0: this process); the
-/// options go in `kind`.
+/// Duplicate a kernel object's handle of process `source_pid` into process `target_pid`
+/// (0: this process, for either); `kind` returns the kind of the source entry.
 pub const GB_HANDLE_OP_DUPLICATE: u32 = 5;
 /// GB_HANDLE_OP_DUPLICATE: close the source handle.
 pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
@@ -155,6 +155,10 @@ pub struct GbHandleOp {
     pub access: u32,
     pub nt_status: i32,
     pub kind: u32,
+    /// GB_HANDLE_OP_DUPLICATE: the process of `handle` (0: this process).
+    pub source_pid: u32,
+    /// GB_HANDLE_OP_DUPLICATE: `GB_DUPLICATE_*`.
+    pub options: u32,
 }
 
 /// Boots the kernel on a Windows installation: the machine hives of
@@ -468,7 +472,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);
-        assert_eq!(core::mem::size_of::<GbHandleOp>(), 32);
+        assert_eq!(core::mem::size_of::<GbHandleOp>(), 40);
         assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
         assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);

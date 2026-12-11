@@ -776,10 +776,10 @@ static struct gb_ob_handle_table *gb_ob_table_for(HANDLE handle)
 	return gb_ob_current_table(gb_ob_is_kernel_handle(handle));
 }
 
-NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
-				   ACCESS_MASK *granted)
+/* References the object of a handle of the table `t`. */
+static NTSTATUS gb_ob_table_reference(struct gb_ob_handle_table *t, HANDLE handle,
+				      PVOID *object, ACCESS_MASK *granted)
 {
-	struct gb_ob_handle_table *t = gb_ob_table_for(handle);
 	long i = gb_ob_handle_index(handle);
 	unsigned long flags;
 	PVOID obj = NULL;
@@ -797,6 +797,20 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 	spin_unlock_irqrestore(&t->lock, flags);
 	if (!obj)
 		return STATUS_INVALID_HANDLE;
+	*object = obj;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
+				   ACCESS_MASK *granted)
+{
+	PVOID obj;
+	NTSTATUS st;
+
+	*object = NULL;
+	st = gb_ob_table_reference(gb_ob_table_for(handle), handle, &obj, granted);
+	if (st)
+		return st;
 	if (type && gb_ob_rec(gb_ob_of(obj))->body != type) {
 		gb_ob_dereference(obj);
 		return STATUS_OBJECT_TYPE_MISMATCH;
@@ -824,9 +838,10 @@ static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
 	gb_ob_dereference(object);
 }
 
-NTSTATUS gb_ob_close_handle(HANDLE handle)
+/* Closes a handle of the table `t`, which belongs to `process`. */
+static NTSTATUS gb_ob_table_close(struct gb_ob_handle_table *t, PEPROCESS process,
+				  HANDLE handle)
 {
-	struct gb_ob_handle_table *t = gb_ob_table_for(handle);
 	long i = gb_ob_handle_index(handle);
 	struct gb_ob_type_rec *rec;
 	unsigned long flags;
@@ -844,7 +859,7 @@ NTSTATUS gb_ob_close_handle(HANDLE handle)
 	rec = gb_ob_rec(gb_ob_of(obj));
 	okay = rec->body ? gb_ob_init_of(rec)->OkayToCloseProcedure : NULL;
 	if (okay &&
-	    !(u8)gb_win64_call4(okay, (u64)(uintptr_t)gb_ps_current_process(),
+	    !(u8)gb_win64_call4(okay, (u64)(uintptr_t)process,
 				(u64)(uintptr_t)obj, (u64)(uintptr_t)handle, KernelMode))
 		return STATUS_HANDLE_NOT_CLOSABLE;
 
@@ -856,8 +871,13 @@ NTSTATUS gb_ob_close_handle(HANDLE handle)
 	spin_unlock_irqrestore(&t->lock, flags);
 	if (!obj)
 		return STATUS_INVALID_HANDLE;
-	gb_ob_handle_closed(gb_ps_current_process(), obj);
+	gb_ob_handle_closed(process, obj);
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_close_handle(HANDLE handle)
+{
+	return gb_ob_table_close(gb_ob_table_for(handle), gb_ps_current_process(), handle);
 }
 
 /* Closes every handle of a process whose task is gone (called from a worker). */
@@ -946,40 +966,56 @@ static u32 gb_ob_entry_kind(struct gb_ob_handle_table *t, HANDLE handle)
 }
 
 /*
- * NtDuplicateObject for a kernel object: the calling process's `handle` into
- * the process `target_pid` (0: the calling process).
+ * NtDuplicateObject for a kernel object: `handle` of the process `source_pid`
+ * into the process `target_pid` (0: the calling process, for either). `kind`
+ * returns the kind of the source entry, so gbexec can duplicate the objects it
+ * still implements itself.
  */
 static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 {
 	HANDLE src = (HANDLE)(uintptr_t)op->handle;
-	struct gb_ob_handle_table *t;
+	struct gb_ob_handle_table *st_table, *t;
+	PEPROCESS source, target = NULL;
 	struct gb_ob_type_rec *rec;
 	struct gb_ob_object *o;
 	ACCESS_MASK granted;
-	PEPROCESS target;
-	PVOID object, open;
+	PVOID object = NULL, open;
 	size_t index;
 	s64 handles;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(src, NULL, &object, &granted);
+	op->kind = GB_HANDLE_KIND_NONE;
+	if (op->source_pid) {
+		/* Another process's kernel handles are System's; only process handles qualify */
+		if (gb_ob_is_kernel_handle(src))
+			return STATUS_INVALID_HANDLE;
+		source = gb_ps_lookup_process((HANDLE)(uintptr_t)op->source_pid);
+		if (!source)
+			return STATUS_INVALID_CID;
+		st_table = gb_ob_process_table(source);
+	} else {
+		source = gb_ps_current_process();
+		st_table = gb_ob_table_for(src);
+	}
+	st = gb_ob_table_reference(st_table, src, &object, &granted);
 	if (st)
-		return st;
+		goto out;
+	op->kind = object == gb_ob_gbexec_object ? GB_HANDLE_KIND_GBEXEC : GB_HANDLE_KIND_KERNEL;
 	/* gbexec duplicates the objects it implements itself (GB_HANDLE_OP_RESERVE_IN) */
-	if (object == gb_ob_gbexec_object) {
-		gb_ob_dereference(object);
-		return STATUS_INVALID_PARAMETER;
+	if (op->kind == GB_HANDLE_KIND_GBEXEC) {
+		st = STATUS_INVALID_PARAMETER;
+		goto out;
 	}
-	target = op->target_pid ? gb_ps_lookup_process((HANDLE)(uintptr_t)op->target_pid) :
-				  gb_ps_current_process();
-	if (!target) {
-		gb_ob_dereference(object);
-		return STATUS_INVALID_CID;
-	}
-	if (op->target_pid)
-		t = gb_ob_process_table(target);
-	else
+	if (op->target_pid) {
+		target = gb_ps_lookup_process((HANDLE)(uintptr_t)op->target_pid);
+		t = target ? gb_ob_process_table(target) : NULL;
+		if (!target) {
+			st = STATUS_INVALID_CID;
+			goto out;
+		}
+	} else {
 		t = gb_ob_current_table(false);
+	}
 	if (!t) {
 		st = STATUS_INSUFFICIENT_RESOURCES;
 		goto out;
@@ -987,7 +1023,7 @@ static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 
 	o = gb_ob_of(object);
 	rec = gb_ob_rec(o);
-	if (!(op->kind & GB_DUPLICATE_SAME_ACCESS)) {
+	if (!(op->options & GB_DUPLICATE_SAME_ACCESS)) {
 		granted = op->access;
 		if (rec->body)
 			granted = gb_ob_map_generic(gb_ob_init_of(rec), granted);
@@ -998,8 +1034,10 @@ static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 		u64 access = granted;
 
 		st = (NTSTATUS)gb_win64_call6(open, GB_OB_DUPLICATE_HANDLE, UserMode,
-					      (u64)(uintptr_t)target, (u64)(uintptr_t)object,
-					      (u64)(uintptr_t)&access, (u64)handles);
+					      (u64)(uintptr_t)(target ? target :
+							       gb_ps_current_process()),
+					      (u64)(uintptr_t)object, (u64)(uintptr_t)&access,
+					      (u64)handles);
 		if (st < 0) {
 			atomic64_dec(gb_ob_handles(o));
 			goto out;
@@ -1014,13 +1052,15 @@ static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
 	object = NULL;
 	op->handle = (u64)(uintptr_t)gb_ob_handle_value(index, t == gb_ob_kernel_table);
-	if (op->kind & GB_DUPLICATE_CLOSE_SOURCE)
-		gb_ob_close_handle(src);
+	if (op->options & GB_DUPLICATE_CLOSE_SOURCE)
+		gb_ob_table_close(st_table, source, src);
 out:
 	if (object)
 		gb_ob_dereference(object);
-	if (op->target_pid)
+	if (target)
 		gb_ps_dereference(target);
+	if (op->source_pid)
+		gb_ps_dereference(source);
 	return st;
 }
 

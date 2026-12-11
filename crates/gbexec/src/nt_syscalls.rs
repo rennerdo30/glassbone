@@ -11699,35 +11699,39 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let src_pid = resolve_proc_pid(src_proc).unwrap_or(my_pid);
             let dst_pid = resolve_proc_pid(dst_proc).unwrap_or(my_pid);
 
-            // Kernel objects are duplicated by the kernel's object manager
-            if src_pid == my_pid
-                && crate::runtime::kernel_handle_kind(src) == glassbone_uapi::GB_HANDLE_KIND_KERNEL
-            {
+            // Kernel objects are duplicated by the kernel's object manager, out of this
+            // process or another one; it declines handles of objects gbexec implements.
+            // (Pseudo handles of the current process and thread stay with gbexec.)
+            if src != u64::MAX && src != u64::MAX - 1 {
                 const OBJ_INHERIT: u64 = 0x2;
-                const DUPLICATE_CLOSE_SOURCE: u32 = 0x0001;
-                if dst_proc == 0 {
-                    // No target process: only DUPLICATE_CLOSE_SOURCE does anything
-                    if (options & DUPLICATE_CLOSE_SOURCE) != 0 {
-                        crate::runtime::kernel_close_handle(src);
-                    }
-                    return STATUS_SUCCESS;
-                }
-                let target = if dst_pid == my_pid { 0 } else { dst_pid };
-                return match crate::runtime::kernel_duplicate_handle(
-                    src,
-                    target,
-                    desired_access,
-                    (args[5] & OBJ_INHERIT) != 0,
+                let request = crate::runtime::KernelDuplicate {
+                    source_pid: if src_pid == my_pid { 0 } else { src_pid },
+                    handle: src,
+                    // No target process (only DUPLICATE_CLOSE_SOURCE has an effect): the
+                    // duplicate lands here and is closed again below
+                    target_pid: if dst_pid == my_pid || dst_proc == 0 {
+                        0
+                    } else {
+                        dst_pid
+                    },
+                    access: desired_access,
+                    inherit: (args[5] & OBJ_INHERIT) != 0,
                     options,
-                ) {
-                    Ok(h) => {
+                };
+                match crate::runtime::kernel_duplicate_handle(&request) {
+                    Some(Ok(h)) if dst_proc == 0 => {
+                        crate::runtime::kernel_close_handle(h);
+                        return STATUS_SUCCESS;
+                    }
+                    Some(Ok(h)) => {
                         if !dst.is_null() {
                             unsafe { *dst = h };
                         }
-                        STATUS_SUCCESS
+                        return STATUS_SUCCESS;
                     }
-                    Err(status) => status,
-                };
+                    Some(Err(status)) => return status,
+                    None => {}
+                }
             }
 
             if src_pid == my_pid {

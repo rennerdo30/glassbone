@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <linux/types.h>
@@ -95,13 +96,38 @@ static uint32_t handle_kind(uint64_t h)
 	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 ? op.kind : GB_HANDLE_KIND_NONE;
 }
 
-/* NtDuplicateObject of a kernel object into this process */
-static uint64_t duplicate(uint64_t h, uint32_t options, int32_t *status)
+/* NtDuplicateObject of a kernel object of process `source_pid` (0: this one) into this process */
+static uint64_t duplicate_from(pid_t source_pid, uint64_t h, uint32_t options, int32_t *status)
 {
-	struct gb_handle_op op = { .op = GB_HANDLE_OP_DUPLICATE, .handle = h, .kind = options };
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_DUPLICATE, .handle = h,
+				   .source_pid = (uint32_t)source_pid, .options = options };
 
 	*status = ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) ? -1 : op.nt_status;
 	return *status ? 0 : op.handle;
+}
+
+static uint64_t duplicate(uint64_t h, uint32_t options, int32_t *status)
+{
+	return duplicate_from(0, h, options, status);
+}
+
+/* A child process pulls the parent's handle `h`; true when it got a kernel handle. */
+static int child_pulls(uint64_t h, uint32_t options)
+{
+	pid_t parent = getpid(), child = fork();
+	int wstatus = 0;
+
+	if (child == 0) {
+		int32_t st;
+		uint64_t mine = duplicate_from(parent, h, options, &st);
+		int ok = st == STATUS_SUCCESS && handle_kind(mine) == GB_HANDLE_KIND_KERNEL;
+
+		/* closed here, not by the process teardown, so the name's lifetime stays exact */
+		_exit(ok && close_handle(mine) ? 0 : 1);
+	}
+	if (child < 0 || waitpid(child, &wstatus, 0) != child)
+		return 0;
+	return WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
 }
 
 static int32_t create_dir(const char *path, uint64_t root, uint64_t *h)
@@ -153,6 +179,13 @@ int main(void)
 		      "gbexec's own objects are not duplicated by the kernel");
 		close_handle(op.handle);
 	}
+	check(child_pulls(moved, GB_DUPLICATE_SAME_ACCESS) &&
+	      handle_kind(moved) == GB_HANDLE_KIND_KERNEL,
+	      "another process duplicates a kernel handle out of this one");
+	copy = duplicate(moved, GB_DUPLICATE_SAME_ACCESS, &st);
+	check(child_pulls(copy, GB_DUPLICATE_SAME_ACCESS | GB_DUPLICATE_CLOSE_SOURCE) &&
+	      handle_kind(copy) == GB_HANDLE_KIND_NONE,
+	      "and DUPLICATE_CLOSE_SOURCE closes the handle in the source process");
 
 	make_ustr(&name, buf, "\\GbTestDir\\Link");
 	make_ustr(&target, tbuf, "\\GbTestDir\\Child");
