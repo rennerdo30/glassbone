@@ -1,0 +1,57 @@
+# One NT kernel: glassbone.ko
+
+Owner decision (2026-12-12): all NT kernel state lives in `glassbone.ko`. Until now the
+kernel was split in two. `gbexec` emulated the executive per process in user space (handle
+table, events, tokens, registry, ALPC, WNF, I/O completion, sections, processes), sharing
+state between processes through files and `/dev/shm`. `glassbone.ko` hosted real Windows
+drivers with its own, separate objects. Real drivers such as win32k call `Ob*`, `Zw*` and
+`Se*` on the very state user programs use, so the split cannot stay.
+
+## Target
+
+| Component | Role |
+|---|---|
+| `glassbone.ko` | The NT kernel: object manager, per-process handle tables, object namespace, dispatcher objects and waits, processes and threads, tokens and access checks, registry, ALPC, WNF, I/O completion and worker factories, sections, the I/O manager with real and emulated drivers. |
+| `gbexec` | Process loader (maps the image and ntdll, builds PEB/TEB) and the system call trap (Syscall User Dispatch). It forwards every NT system call to the kernel and implements no kernel object of its own. Linux-specific services the kernel needs from user space (Wayland display, audio devices) stay where Linux puts them. |
+
+System calls reach the kernel through `GLASSBONE_IOC_NT_SYSCALL` in the calling thread's
+context, so `current` is the calling Windows thread, as on Windows. The kernel's service
+table is built per Windows build from the names of the image's `ntdll.dll` stubs (the
+service number of `NtClose` is the one ntdll uses), the way `KiServiceTable` belongs to
+one `ntoskrnl` build.
+
+## Kernel objects
+
+Every object has a real `_OBJECT_HEADER` (0x30 bytes in front of the body) and belongs to
+an `_OBJECT_TYPE` with its `OBJECT_TYPE_INITIALIZER` procedures. Drivers create types and
+objects with `ObCreateObjectType`, `ObCreateObject`, `ObInsertObject`; the kernel's own
+types (Process, Thread, Event, Key, Token, ALPC Port, Desktop, ...) use the same code.
+Handles are entries of the owning process's handle table (System's table for kernel
+handles), so a handle win32k creates in a GUI process is an ordinary handle of that
+process and `NtClose`, `NtDuplicateObject` and `NtQueryObject` work on it.
+
+## Migration stages
+
+Each stage moves one area into the kernel and leaves lsass, services.exe and the svchost
+groups running.
+
+1. **K1: object manager.** Object headers, types, reference counts, handle tables per
+   process, the namespace (directories, symbolic links, `\??`, `\Sessions\<n>`),
+   `NtClose`/`NtDuplicateObject`/`NtQueryObject`, `Ob*` exports. gbexec's handles become
+   kernel handles; objects gbexec still implements are held in the kernel table as
+   references to gbexec-side objects until their stage moves them.
+2. **K2: dispatcher objects and waits.** Events, mutants, semaphores, timers, keyed events,
+   `NtWaitFor*Object(s)`, `NtSignalAndWaitForSingleObject`, APC delivery. Named objects
+   no longer need `/dev/shm`.
+3. **K3: processes and threads.** `NtCreateUserProcess`, `NtCreateThreadEx`, terminate,
+   query/set information, the existing `_EPROCESS`/`_ETHREAD` objects become the only ones.
+4. **K4: security.** Token objects (today `nt_syscalls/token.rs`), privileges, access checks,
+   impersonation; `Se*` exports work on the same tokens.
+5. **K5: registry.** The configuration manager with the image's hives; `Zw*Key` from drivers
+   and `Nt*Key` from programs reach the same keys.
+6. **K6: ALPC, WNF, I/O completion, worker factories.**
+7. **K7: sections and files.** Section objects, mapped views, the file objects of the I/O
+   manager.
+
+The win32k milestones (`docs/WIN32K.md`) continue on top: the `Ob*`, `Ps*`, `Se*` and `Zw*`
+routines win32k imports are the kernel's own.
