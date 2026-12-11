@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
+mod token;
 
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_WAIT_0: i32 = 0;
@@ -1798,6 +1799,7 @@ enum NtObject {
     },
     Token {
         impersonation: bool,
+        data: Arc<TokenData>,
     },
     Directory,
     NamedDirectory(String),
@@ -1943,8 +1945,12 @@ impl NtObject {
                 manual_reset: *manual_reset,
             },
             Self::RegKey { path } => Self::RegKey { path: path.clone() },
-            Self::Token { impersonation } => Self::Token {
+            Self::Token {
+                impersonation,
+                data,
+            } => Self::Token {
                 impersonation: *impersonation,
+                data: Arc::clone(data),
             },
             Self::Directory => Self::Directory,
             Self::NamedDirectory(s) => Self::NamedDirectory(s.clone()),
@@ -2560,6 +2566,13 @@ fn import_handle_from_spec(spec: &str) -> Option<(NtObject, Option<String>)> {
                 None,
             ))
         }
+        "tok" if parts.len() >= 3 => Some((
+            NtObject::Token {
+                impersonation: parts[1] == "1",
+                data: Arc::new(TokenData::from_spec(&parts[2..].join(" "))?),
+            },
+            None,
+        )),
         _ => None,
     }
 }
@@ -9058,57 +9071,115 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
-/// S-1-5-21-1000-1000-1000-1001: the interactive user every non-system process runs as.
-const DEFAULT_USER_SID: [u8; 28] = [
-    1, 5, 0, 0, 0, 0, 0, 5, // S-1-5 (SECURITY_NT_AUTHORITY)
-    21, 0, 0, 0, // 21 (SECURITY_NT_NON_UNIQUE)
-    0xE8, 0x03, 0, 0, // 1000
-    0xE8, 0x03, 0, 0, // 1000
-    0xE8, 0x03, 0, 0, // 1000
-    0xE9, 0x03, 0, 0, // 1001
-];
-/// S-1-5-18 (LocalSystem).
-const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
-/// S-1-5-32-544 (BUILTIN\Administrators): the default owner of LocalSystem's objects.
-const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
-const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
-const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+use token::{TokenData, process_token};
 
-/// Whether this process's primary token is LocalSystem. Windows starts its system
-/// processes (smss, wininit, services, lsass) with the boot SYSTEM token and children
-/// inherit their parent's token; gbexec takes the boot token from `GLASSBONE_TOKEN=system`
-/// and child processes inherit it with the environment.
-fn token_is_local_system() -> bool {
-    static SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SYSTEM.get_or_init(|| {
-        std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system"))
-    })
-}
-
-/// TokenUser's SID.
-fn token_user_sid() -> &'static [u8] {
-    if token_is_local_system() {
-        &LOCAL_SYSTEM_SID
-    } else {
-        &DEFAULT_USER_SID
-    }
-}
-
-/// TokenOwner's SID (the default owner of new objects).
-fn token_owner_sid() -> &'static [u8] {
-    if token_is_local_system() {
-        &ADMINISTRATORS_SID
-    } else {
-        &DEFAULT_USER_SID
-    }
-}
-
+/// This process's user SID (TokenUser), for the places that report "who is calling".
 fn write_user_sid(dst: *mut u8) -> usize {
-    let sid = token_user_sid();
-    unsafe { ptr::copy_nonoverlapping(sid.as_ptr(), dst, sid.len()) };
-    sid.len()
+    let t = process_token();
+    unsafe { ptr::copy_nonoverlapping(t.user.as_ptr(), dst, t.user.len()) };
+    t.user.len()
 }
 
+/// The token behind a handle: a token object's own data, else (pseudo handles such as
+/// NtCurrentProcessToken) this process's token.
+fn token_data_for_handle(h: u64) -> Arc<TokenData> {
+    ensure_remote_handle_imported(h);
+    with_nt(|st| match st.handles.get(&h) {
+        Some(NtObject::Token { data, .. }) => Some(Arc::clone(data)),
+        _ => None,
+    })
+    .unwrap_or_else(process_token)
+}
+
+const TOKEN_PRIVILEGES_CLASS: u32 = 3;
+const TOKEN_STATISTICS_CLASS: u32 = 10;
+
+/// TOKEN_GROUPS { GroupCount; SID_AND_ATTRIBUTES[] (16 bytes) } followed by the SIDs.
+fn write_token_groups(t: &TokenData, out: *mut u8, len: usize, ret: *mut u32) -> i32 {
+    const ARRAY_OFF: usize = 8;
+    const ENTRY_LEN: usize = 16;
+    let sids_off = ARRAY_OFF + t.groups.len() * ENTRY_LEN;
+    let req = sids_off + t.groups.iter().map(|(s, _)| s.len()).sum::<usize>();
+    if !ret.is_null() {
+        unsafe { *ret = req as u32 };
+    }
+    if out.is_null() || len < req {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        ptr::write_bytes(out, 0, req);
+        ptr::write_unaligned(out as *mut u32, t.groups.len() as u32);
+        let mut sid_at = sids_off;
+        for (i, (sid, attrs)) in t.groups.iter().enumerate() {
+            let e = out.add(ARRAY_OFF + i * ENTRY_LEN);
+            ptr::write_unaligned(e as *mut u64, out.add(sid_at) as u64);
+            ptr::write_unaligned(e.add(8) as *mut u32, *attrs);
+            ptr::copy_nonoverlapping(sid.as_ptr(), out.add(sid_at), sid.len());
+            sid_at += sid.len();
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// TOKEN_PRIVILEGES { PrivilegeCount; LUID_AND_ATTRIBUTES[] (12 bytes each) }.
+fn write_token_privileges(t: &TokenData, out: *mut u8, len: usize, ret: *mut u32) -> i32 {
+    const ENTRY_LEN: usize = 12;
+    let req = 4 + t.privileges.len() * ENTRY_LEN;
+    if !ret.is_null() {
+        unsafe { *ret = req as u32 };
+    }
+    if out.is_null() || len < req {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        ptr::write_unaligned(out as *mut u32, t.privileges.len() as u32);
+        for (i, &(luid, attrs)) in t.privileges.iter().enumerate() {
+            let e = out.add(4 + i * ENTRY_LEN);
+            ptr::write_unaligned(e as *mut u64, luid);
+            ptr::write_unaligned(e.add(8) as *mut u32, attrs);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// TOKEN_STATISTICS: the logon session (AuthenticationId) is what LSA keys callers by.
+fn write_token_statistics(
+    t: &TokenData,
+    impersonation: bool,
+    out: *mut u8,
+    len: usize,
+    ret: *mut u32,
+) -> i32 {
+    const TOKEN_STATISTICS_LEN: usize = 56;
+    const TOKEN_ID: u64 = 0x0001_0001;
+    const TOKEN_PRIMARY: u32 = 1;
+    const TOKEN_IMPERSONATION: u32 = 2;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const DYNAMIC_CHARGED: u32 = 0x1000;
+    if !ret.is_null() {
+        unsafe { *ret = TOKEN_STATISTICS_LEN as u32 };
+    }
+    if out.is_null() || len < TOKEN_STATISTICS_LEN {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    let (kind, level) = if impersonation {
+        (TOKEN_IMPERSONATION, SECURITY_IMPERSONATION)
+    } else {
+        (TOKEN_PRIMARY, 0)
+    };
+    unsafe {
+        ptr::write_bytes(out, 0, TOKEN_STATISTICS_LEN);
+        ptr::write_unaligned(out as *mut u64, TOKEN_ID); // TokenId
+        ptr::write_unaligned(out.add(8) as *mut u64, t.auth_id); // AuthenticationId
+        ptr::write_unaligned(out.add(16) as *mut i64, i64::MAX); // ExpirationTime
+        ptr::write_unaligned(out.add(24) as *mut u32, kind);
+        ptr::write_unaligned(out.add(28) as *mut u32, level);
+        ptr::write_unaligned(out.add(32) as *mut u32, DYNAMIC_CHARGED);
+        ptr::write_unaligned(out.add(40) as *mut u32, t.groups.len() as u32);
+        ptr::write_unaligned(out.add(44) as *mut u32, t.privileges.len() as u32);
+    }
+    STATUS_SUCCESS
+}
 /// A `{ PSID, ... }` token structure of `header` bytes followed by the SID it points to.
 fn write_token_sid_struct(
     out: *mut u8,
@@ -9139,45 +9210,31 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
     let out = args[2] as *mut u8;
     let len = (args[3] as u32) as usize;
     let ret = args[4] as *mut u32;
+    let t = token_data_for_handle(tok_h);
+    let is_imp = with_nt(|st| {
+        matches!(
+            st.handles.get(&tok_h),
+            Some(NtObject::Token {
+                impersonation: true,
+                ..
+            })
+        )
+    });
     match class {
         1 => {
             // TokenUser: TOKEN_USER { SID_AND_ATTRIBUTES } (16B) + SID
             const TOKEN_USER_LEN: usize = 16;
-            write_token_sid_struct(out, len, ret, TOKEN_USER_LEN, token_user_sid())
+            write_token_sid_struct(out, len, ret, TOKEN_USER_LEN, &t.user)
         }
-        2 => {
-            // TokenGroups: 1 built-in group S-1-5-32-544 (BUILTIN\Administrators, SE_GROUP_ENABLED|MANDATORY)
-            // Layout (x64): +0 GroupCount(4), +4 pad(4), +8 Sid*(8), +16 Attrs(4), +20 pad(4), +24 SID(16) = 40B
-            let req = 40usize;
-            if !ret.is_null() {
-                unsafe { *ret = req as u32 };
-            }
-            if out.is_null() || len < req {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            unsafe {
-                ptr::write_bytes(out, 0, req);
-                let sid_ptr = out.add(24);
-                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4);
-                ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out.add(8), 8);
-                ptr::copy_nonoverlapping(0x0000_0007u32.to_le_bytes().as_ptr(), out.add(16), 4);
-                // S-1-5-32-544 (Revision=1, SubAuthorityCount=2, Authority=5, SubAuth={32, 544})
-                *sid_ptr = 1;
-                *sid_ptr.add(1) = 2;
-                *sid_ptr.add(7) = 5;
-                ptr::copy_nonoverlapping(32u32.to_le_bytes().as_ptr(), sid_ptr.add(8), 4);
-                ptr::copy_nonoverlapping(544u32.to_le_bytes().as_ptr(), sid_ptr.add(12), 4);
-            }
-            STATUS_SUCCESS
-        }
+        2 => write_token_groups(&t, out, len, ret),
         4 | 5 => {
             // TokenOwner / TokenPrimaryGroup: PSID (8B) + SID
             const TOKEN_OWNER: u32 = 4;
             const TOKEN_OWNER_LEN: usize = 8;
             let sid = if class == TOKEN_OWNER {
-                token_owner_sid()
+                &t.owner
             } else {
-                token_user_sid()
+                &t.primary_group
             };
             write_token_sid_struct(out, len, ret, TOKEN_OWNER_LEN, sid)
         }
@@ -9199,6 +9256,8 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
+        TOKEN_PRIVILEGES_CLASS => write_token_privileges(&t, out, len, ret),
+        TOKEN_STATISTICS_CLASS => write_token_statistics(&t, is_imp, out, len, ret),
         8 | 9 => {
             // TokenType (1=Primary, 2=Impersonation) / TokenImpersonationLevel (2=SecurityImpersonation)
             let req = 4usize;
@@ -9208,14 +9267,6 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             if out.is_null() || len < req {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            let is_imp = with_nt(|st| {
-                matches!(
-                    st.handles.get(&tok_h),
-                    Some(NtObject::Token {
-                        impersonation: true
-                    })
-                )
-            });
             let val: u32 = if class == 8 {
                 if is_imp { 2 } else { 1 }
             } else {
@@ -9225,7 +9276,9 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         12 | 18 | 20 => {
-            // TokenSessionId (1), TokenElevationType (2=TokenElevationTypeFull), TokenElevation (1=Elevated)
+            // TokenSessionId, TokenElevationType (2=TokenElevationTypeFull), TokenElevation (1=Elevated)
+            const TOKEN_SESSION_ID: u32 = 12;
+            const TOKEN_ELEVATION_TYPE: u32 = 18;
             let req = 4usize;
             if !ret.is_null() {
                 unsafe { *ret = req as u32 };
@@ -9233,13 +9286,16 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             if out.is_null() || len < req {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            let val: u32 = if class == 18 { 2 } else { 1 };
+            let val: u32 = match class {
+                TOKEN_SESSION_ID => t.session_id,
+                TOKEN_ELEVATION_TYPE => 2,
+                _ => 1,
+            };
             unsafe { ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), out, 4) };
             STATUS_SUCCESS
         }
         25 => {
-            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (16B) + S-1-16-<level> (12B) = 28B;
-            // High for the user, System for LocalSystem.
+            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (16B) + S-1-16-<level> (12B) = 28B
             let req = 28usize;
             if !ret.is_null() {
                 unsafe { *ret = req as u32 };
@@ -9252,11 +9308,7 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
                 let sid_ptr = out.add(16);
                 ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
                 ptr::copy_nonoverlapping(0x60u32.to_le_bytes().as_ptr(), out.add(8), 4);
-                let rid = if token_is_local_system() {
-                    SECURITY_MANDATORY_SYSTEM_RID
-                } else {
-                    SECURITY_MANDATORY_HIGH_RID
-                };
+                let rid = t.integrity_rid();
                 let mut label_sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0];
                 label_sid[8..12].copy_from_slice(&rid.to_le_bytes());
                 ptr::copy_nonoverlapping(label_sid.as_ptr(), sid_ptr, label_sid.len());
@@ -9516,6 +9568,8 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     let mut client_id_out: *mut u8 = ptr::null_mut();
     let mut image_info_out: (*mut u8, usize) = (ptr::null_mut(), 0);
     let mut explicit_inherit: Vec<u64> = Vec::new();
+    const PS_ATTRIBUTE_TOKEN_NUMBER: u64 = 0x0002;
+    let mut child_token: Option<Arc<TokenData>> = None;
 
     if !attr_list.is_null() {
         let mut total_b = [0u8; 8];
@@ -9544,6 +9598,9 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
             } else if (attr_id & 0xFFFF) == 0x0006 && val_ptr != 0 && sz >= 64 {
                 // PS_ATTRIBUTE_IMAGE_INFO (SECTION_IMAGE_INFORMATION)
                 image_info_out = (val_ptr as *mut u8, sz);
+            } else if (attr_id & 0xFFFF) == PS_ATTRIBUTE_TOKEN_NUMBER && val_ptr != 0 {
+                // PS_ATTRIBUTE_TOKEN (CreateProcessAsUser): the child's primary token.
+                child_token = Some(token_data_for_handle(val_ptr));
             } else if (attr_id & 0xFFFF) == 0x000B && val_ptr != 0 && sz >= 8 {
                 // PS_ATTRIBUTE_HANDLE_LIST (PsAttributeHandleList = 11): array of HANDLE values to inherit
                 let count = (sz / 8).min(64);
@@ -9635,6 +9692,9 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     } else {
         cmd.env_remove("GLASSBONE_WIN_CMDLINE");
     }
+    // The child's primary token: the one passed in, else a copy of this process's.
+    let token = child_token.unwrap_or_else(process_token);
+    cmd.env("GLASSBONE_TOKEN_SPEC", token.to_spec());
     if let Some(ref raw_env) = win_env_bytes {
         let my_pid = unsafe { getpid() as u32 };
         let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -11800,6 +11860,14 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         st.mutant_paths.get(&src).map(|mp| format!("mtx_path {mp}"))
                     }
                     Some(NtObject::Process { pid, .. }) => Some(format!("proc {pid}")),
+                    Some(NtObject::Token {
+                        impersonation,
+                        data,
+                    }) => Some(format!(
+                        "tok {} {}",
+                        u8::from(*impersonation),
+                        data.to_spec()
+                    )),
                     None if src == u64::MAX => Some(format!("proc {my_pid}")),
                     _ => None,
                 });
@@ -13200,40 +13268,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtOpenProcessToken" => {
-            let out_h = args[2] as *mut u64;
+        // Another process's token is not known here; its handle reports this process's.
+        // Threads do not track impersonation yet: a thread token is the process token.
+        "NtOpenProcessToken"
+        | "NtOpenProcessTokenEx"
+        | "NtOpenThreadToken"
+        | "NtOpenThreadTokenEx" => {
+            let out_idx = match name {
+                "NtOpenProcessToken" => 2,
+                "NtOpenProcessTokenEx" | "NtOpenThreadToken" => 3,
+                _ => 4,
+            };
+            let out_h = args[out_idx] as *mut u64;
             let h = alloc_handle(NtObject::Token {
-                impersonation: false,
-            });
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
-        "NtOpenProcessTokenEx" => {
-            let out_h = args[3] as *mut u64;
-            let h = alloc_handle(NtObject::Token {
-                impersonation: false,
-            });
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
-        "NtOpenThreadToken" => {
-            let out_h = args[3] as *mut u64;
-            let h = alloc_handle(NtObject::Token {
-                impersonation: true,
-            });
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
-        "NtOpenThreadTokenEx" => {
-            let out_h = args[4] as *mut u64;
-            let h = alloc_handle(NtObject::Token {
-                impersonation: true,
+                impersonation: name.starts_with("NtOpenThread"),
+                data: process_token(),
             });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
@@ -13241,12 +13290,65 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtDuplicateToken" => {
-            // args[4] = TokenType (1=Primary, 2=Impersonation), args[5] = NewTokenHandle
+            // (ExistingToken, DesiredAccess, ObjectAttributes, EffectiveOnly, TokenType
+            //  (1=Primary, 2=Impersonation), NewTokenHandle): same identity, new type.
             let is_imp = (args[4] as u32) != 1;
             let out_h = args[5] as *mut u64;
             let h = alloc_handle(NtObject::Token {
                 impersonation: is_imp,
+                data: token_data_for_handle(args[0]),
             });
+            if !out_h.is_null() {
+                unsafe { *out_h = h };
+            }
+            STATUS_SUCCESS
+        }
+        // NtCreateToken(TokenHandle, DesiredAccess, ObjectAttributes, Type, AuthenticationId,
+        //   ExpirationTime, User, Groups, Privileges, Owner, PrimaryGroup, DefaultDacl, Source)
+        // NtCreateTokenEx(..., Privileges, UserAttributes, DeviceAttributes, DeviceGroups,
+        //   MandatoryPolicy, Owner, PrimaryGroup, DefaultDacl, Source): LSA builds logon tokens.
+        "NtCreateToken" | "NtCreateTokenEx" => {
+            const TOKEN_PRIMARY: u32 = 1;
+            let (owner_idx, pgroup_idx) = if name == "NtCreateToken" {
+                (9, 10)
+            } else {
+                (13, 14)
+            };
+            let stack_or_reg = |i: usize| {
+                if i < args.len() {
+                    args[i]
+                } else {
+                    crate::nt_syscall_stack_arg(i)
+                }
+            };
+            let data = unsafe {
+                token::from_create_args(
+                    args[4] as *const u8,
+                    args[6] as *const u8,
+                    args[7] as *const u8,
+                    args[8] as *const u8,
+                    stack_or_reg(owner_idx) as *const u8,
+                    stack_or_reg(pgroup_idx) as *const u8,
+                )
+            };
+            let Some(data) = data else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-tok] {name}(user={}, logon={:#x}, groups={}, privileges={})",
+                    data.user.len(),
+                    data.auth_id,
+                    data.groups.len(),
+                    data.privileges.len()
+                );
+            }
+            let h = alloc_handle(NtObject::Token {
+                impersonation: args[3] as u32 != TOKEN_PRIMARY,
+                data: Arc::new(data),
+            });
+            let out_h = args[0] as *mut u64;
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -13481,6 +13583,34 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
+        "NtCreateWnfStateName" => {
+            // (StateName*, NameLifetime, DataScope, PersistData, TypeId, MaximumStateSize,
+            //  SecurityDescriptor): a new name with Windows' layout (version 1, lifetime,
+            //  scope, unique sequence) and its XOR key; the sequence starts from the pid so
+            //  names from different processes never collide.
+            const WNF_STATE_KEY: u64 = 0x41C6_4E6D_A3BC_0074;
+            const WNF_VERSION: u64 = 1;
+            const LIFETIME_SHIFT: u32 = 4;
+            const SCOPE_SHIFT: u32 = 6;
+            const PERMANENT_SHIFT: u32 = 10;
+            const SEQUENCE_SHIFT: u32 = 11;
+            const LIFETIME_MASK: u64 = 0x3;
+            const SCOPE_MASK: u64 = 0xF;
+            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let out = args[0] as *mut u64;
+            if out.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let seq =
+                (u64::from(std::process::id()) << 20) | SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let name = WNF_VERSION
+                | ((args[1] & LIFETIME_MASK) << LIFETIME_SHIFT)
+                | ((args[2] & SCOPE_MASK) << SCOPE_SHIFT)
+                | (u64::from(args[3] & 0xFF != 0) << PERMANENT_SHIFT)
+                | (seq << SEQUENCE_SHIFT);
+            unsafe { ptr::write_unaligned(out, name ^ WNF_STATE_KEY) };
+            STATUS_SUCCESS
+        }
         "NtSetInformationKey"
         | "NtSubscribeWnfStateChange"
         | "NtUnsubscribeWnfStateChange"
@@ -13590,7 +13720,44 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtQueryInformationToken" => nt_query_information_token(args),
-        "NtAdjustPrivilegesToken" | "NtSetInformationToken" => STATUS_SUCCESS,
+        "NtSetInformationToken" => {
+            // (TokenHandle, Class, Info, Length): LSA places logon tokens in their session.
+            const TOKEN_SESSION_ID: u32 = 12;
+            if args[1] as u32 == TOKEN_SESSION_ID && args[2] != 0 && args[3] >= 4 {
+                let session = unsafe { ptr::read_unaligned(args[2] as *const u32) };
+                with_nt(|st| {
+                    if let Some(NtObject::Token { data, .. }) = st.handles.get_mut(&args[0]) {
+                        let mut d = (**data).clone();
+                        d.session_id = session;
+                        *data = Arc::new(d);
+                    }
+                });
+            }
+            STATUS_SUCCESS
+        }
+        "NtAdjustPrivilegesToken" => STATUS_SUCCESS,
+        "NtAdjustGroupsToken" => {
+            // (TokenHandle, ResetToDefault, NewState: TOKEN_GROUPS, BufferLength,
+            //  PreviousState, ReturnLength): enable or disable the named groups.
+            const EMPTY_TOKEN_GROUPS_LEN: u32 = 8;
+            let changes = unsafe { token::group_changes(args[2] as *const u8) };
+            let reset = args[1] & 0xFF != 0;
+            with_nt(|st| {
+                if let Some(NtObject::Token { data, .. }) = st.handles.get_mut(&args[0]) {
+                    let mut d = (**data).clone();
+                    d.adjust_groups(reset, &changes);
+                    *data = Arc::new(d);
+                }
+            });
+            // Previous state is reported as "no groups changed".
+            if args[4] != 0 && args[3] >= u64::from(EMPTY_TOKEN_GROUPS_LEN) {
+                unsafe { ptr::write_bytes(args[4] as *mut u8, 0, EMPTY_TOKEN_GROUPS_LEN as usize) };
+            }
+            if args[5] != 0 {
+                unsafe { *(args[5] as *mut u32) = EMPTY_TOKEN_GROUPS_LEN };
+            }
+            STATUS_SUCCESS
+        }
         "NtAllocateLocallyUniqueId" => {
             let out = args[0] as *mut u64;
             if !out.is_null() {
@@ -14130,6 +14297,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
                 STATUS_SUCCESS
             } else if name.contains("ntsvcs") {
+                // A real services.exe owns \RPC Control\ntsvcs when it runs; the built-in
+                // SCM (debt) only stands in when there is none.
+                if let Some(st) = alpc::connect_port(args) {
+                    return st;
+                }
                 let h = alloc_handle(NtObject::ScmAlpcPort {
                     iocp: Arc::new(Mutex::new(None)),
                     pending_replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -14170,6 +14342,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
                 STATUS_SUCCESS
             } else if name.contains("ntsvcs") {
+                // Real services.exe first; the built-in SCM (debt) only without one.
+                if let Some(st) = alpc::connect_port_ex(args) {
+                    return st;
+                }
                 let h = alloc_handle(NtObject::ScmAlpcPort {
                     iocp: Arc::new(Mutex::new(None)),
                     pending_replies: Arc::new(Mutex::new(VecDeque::new())),
@@ -14205,6 +14381,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtAlpcCreateSectionView" => alpc::create_section_view(args),
         "NtAlpcCreateSecurityContext" => alpc::create_security_context(args),
         "NtAlpcOpenSenderProcess" => alpc::open_sender_process(args),
+        "NtAlpcOpenSenderThread" => alpc::open_sender_thread(args),
         "NtAlpcQueryInformationMessage" => alpc::query_information_message(args),
         "NtAlpcDeleteSecurityContext"
         | "NtAlpcRevokeSecurityContext"
@@ -17177,30 +17354,67 @@ mod nt_core_tests {
     }
 
     #[test]
-    fn token_sid_structures_point_at_their_variable_length_sid() {
+    fn token_queries_report_the_handle_token() {
+        let system = token::TokenData::local_system();
         let mut buf = [0u8; 64];
         let mut need = 0u32;
         assert_eq!(
-            write_token_sid_struct(ptr::null_mut(), 0, &mut need, 16, &LOCAL_SYSTEM_SID),
+            write_token_sid_struct(ptr::null_mut(), 0, &mut need, 16, &system.user),
             STATUS_BUFFER_TOO_SMALL
         );
         assert_eq!(need, 28);
         assert_eq!(
-            write_token_sid_struct(
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut need,
-                16,
-                &LOCAL_SYSTEM_SID
-            ),
+            write_token_sid_struct(buf.as_mut_ptr(), buf.len(), &mut need, 16, &system.user),
             STATUS_SUCCESS
         );
         let sid_ptr = u64::from_le_bytes(buf[0..8].try_into().unwrap());
         assert_eq!(sid_ptr, buf.as_ptr() as u64 + 16);
-        assert_eq!(&buf[16..28], &LOCAL_SYSTEM_SID);
+        assert_eq!(&buf[16..28], system.user.as_slice());
         // Tests run without GLASSBONE_TOKEN: the interactive user.
-        assert_eq!(token_user_sid(), &DEFAULT_USER_SID);
-        assert_eq!(token_owner_sid(), &DEFAULT_USER_SID);
+        assert!(!process_token().is_local_system());
+
+        // A created token's identity is what a query on its handle returns.
+        let h = alloc_handle(NtObject::Token {
+            impersonation: false,
+            data: Arc::new(system.clone()),
+        });
+        let query = |class: u32| {
+            let mut out = vec![0u8; 1024];
+            let mut got = 0u32;
+            let mut a = [0u64; 11];
+            a[0] = h;
+            a[1] = u64::from(class);
+            a[2] = out.as_mut_ptr() as u64;
+            a[3] = out.len() as u64;
+            a[4] = (&mut got as *mut u32) as u64;
+            assert_eq!(nt_query_information_token(&a), STATUS_SUCCESS);
+            out.truncate(got as usize);
+            out
+        };
+        assert_eq!(&query(1)[16..28], system.user.as_slice());
+        let groups = query(2);
+        assert_eq!(
+            u32::from_le_bytes(groups[0..4].try_into().unwrap()) as usize,
+            system.groups.len()
+        );
+        let privs = query(TOKEN_PRIVILEGES_CLASS);
+        assert_eq!(
+            u32::from_le_bytes(privs[0..4].try_into().unwrap()) as usize,
+            system.privileges.len()
+        );
+        let stats = query(TOKEN_STATISTICS_CLASS);
+        assert_eq!(
+            u64::from_le_bytes(stats[8..16].try_into().unwrap()),
+            token::SYSTEM_LOGON_LUID
+        );
+
+        // Cross-process duplication carries the identity in a "tok" spec.
+        let spec = format!("tok 0 {}", system.to_spec());
+        let (obj, _) = import_handle_from_spec(&spec).unwrap();
+        assert!(matches!(obj, NtObject::Token { data, impersonation: false } if *data == system));
+        let mut a = [0u64; 11];
+        a[0] = h;
+        assert_eq!(dispatch_nt_syscall("NtClose", 0, &a), STATUS_SUCCESS);
     }
 
     #[test]

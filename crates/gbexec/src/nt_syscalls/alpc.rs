@@ -932,7 +932,8 @@ pub(super) fn create_port(args: &[u64; 11]) -> i32 {
 fn connect_by_name(name: &str, args: &[u64; 11]) -> Option<i32> {
     let key = port_key(name)?;
     let path = socket_path(&key);
-    if !path.exists() && !kernel_srm::ensure_port(&key) {
+    let kernel_port = |key: &str| kernel_srm::ensure_port(key) || kernel_power::ensure_port(key);
+    if !path.exists() && !kernel_port(&key) {
         return None;
     }
     let out_h = args[0] as *mut u64;
@@ -944,7 +945,7 @@ fn connect_by_name(name: &str, args: &[u64; 11]) -> Option<i32> {
         Err(_) => {
             // Stale socket from a dead server; kernel-owned ports are re-created here.
             let _ = std::fs::remove_file(&path);
-            if !kernel_srm::ensure_port(&key) {
+            if !kernel_port(&key) {
                 return None;
             }
             UnixStream::connect(&path).ok()?
@@ -1631,6 +1632,27 @@ pub(super) fn open_sender_process(args: &[u64; 11]) -> i32 {
     dispatch_nt_syscall("NtOpenProcess", 0, &a)
 }
 
+/// NtAlpcOpenSenderThread(ThreadHandle, PortHandle, PortMessage, Flags, DesiredAccess,
+///     ObjectAttributes): open the thread named by the message's ClientId.
+pub(super) fn open_sender_thread(args: &[u64; 11]) -> i32 {
+    let msg = args[2] as *const u8;
+    if msg.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let client_id: [u64; 2] = unsafe {
+        [
+            rd_u64(msg, PM_UNIQUE_PROCESS),
+            rd_u64(msg, PM_UNIQUE_THREAD),
+        ]
+    };
+    let mut a = [0u64; 11];
+    a[0] = args[0];
+    a[1] = args[4];
+    a[2] = args[5];
+    a[3] = client_id.as_ptr() as u64;
+    dispatch_nt_syscall("NtOpenThread", 0, &a)
+}
+
 /// Accept a pending connection request on a port this process serves internally.
 fn accept_internal(msg_id: u32, port_context: u64) -> bool {
     let Some(conn) = with_alpc(|g| g.pending_connects.remove(&msg_id)) else {
@@ -1766,6 +1788,71 @@ mod kernel_srm {
                 return;
             }
             std::thread::sleep(CONNECT_BACK_RETRY);
+        }
+    }
+}
+
+/// The kernel Power Manager's `\PowerPort`. The user-mode power service (umpo.dll in
+/// svchost) connects to it and sends its power messages there; the kernel sends power
+/// notifications back. Glassbone's machine has no power transitions to report, so the
+/// kernel side accepts the connection and acknowledges requests. Like the SRM port, it is
+/// served by the first process that connects.
+mod kernel_power {
+    use super::*;
+
+    const POWER_PORT_KEY: &str = "powerport";
+    const STATUS_SUCCESS_U32: u32 = 0;
+
+    static SERVER: OnceLock<Option<Arc<AlpcPort>>> = OnceLock::new();
+
+    /// Start the power port if `key` names it. Returns whether the port is now served here.
+    pub(super) fn ensure_port(key: &str) -> bool {
+        key == POWER_PORT_KEY && SERVER.get_or_init(start).is_some()
+    }
+
+    fn start() -> Option<Arc<AlpcPort>> {
+        let path = socket_path(POWER_PORT_KEY);
+        let listener = bind_listener(&path).ok()?;
+        let inbox = Arc::new(Inbox::default());
+        let meta = Arc::new(Listener {
+            fd: listener.as_raw_fd(),
+            path,
+            closed: AtomicBool::new(false),
+        });
+        spawn_acceptor(listener, Arc::clone(&meta), Arc::clone(&inbox));
+        let port = Arc::new(AlpcPort {
+            kind: PortKind::Connection,
+            inbox,
+            conn: None,
+            listener: Some(meta),
+            context: AtomicU64::new(0),
+            sequence: AtomicU32::new(0),
+        });
+        let served = Arc::clone(&port);
+        std::thread::Builder::new()
+            .name("gb-kernel-power".into())
+            .spawn(move || serve(&served))
+            .ok()?;
+        alpc_trace!("kernel: serving \\PowerPort");
+        Some(port)
+    }
+
+    fn serve(port: &AlpcPort) {
+        let any = |_: &InMsg| true;
+        loop {
+            let Ok(m) = port.inbox.pop_matching(&any, MAX_PORT_MESSAGE_TOTAL, None) else {
+                continue;
+            };
+            match m.msg_type & LPC_TYPE_MASK {
+                LPC_CONNECTION_REQUEST => {
+                    let ok = accept_internal(m.msg_id, 0);
+                    alpc_trace!("kernel power: accepted pid {} ok={ok}", m.pid);
+                }
+                LPC_REQUEST => {
+                    reply_internal(m.msg_id, STATUS_SUCCESS_U32.to_le_bytes().to_vec());
+                }
+                _ => alpc_trace!("kernel power: message ({} bytes)", m.data.len()),
+            }
         }
     }
 }
