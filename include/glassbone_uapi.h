@@ -211,6 +211,17 @@ struct gb_service_call {
 	__u64 args[GB_SERVICE_MAX_ARGS];
 };
 
+/*
+ * Boots the kernel on a Windows installation: the configuration manager loads
+ * the machine hives (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT) from
+ * <system_root>/System32/config, as the NT kernel does at boot.
+ */
+struct gb_boot {
+	char  system_root[GLASSBONE_MAX_WIN_PATH]; /* Linux path of the Windows directory */
+	__s32 nt_status;                          /* out */
+	__u32 hives_loaded;                       /* out */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER    _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS     _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -221,5 +232,6 @@ struct gb_service_call {
 #define GLASSBONE_IOC_HANDLE           _IOWR(GLASSBONE_IOC_MAGIC, 8, struct gb_handle_op)
 #define GLASSBONE_IOC_SERVICE_LOOKUP   _IOWR(GLASSBONE_IOC_MAGIC, 9, struct gb_service_lookup)
 #define GLASSBONE_IOC_SERVICE_CALL     _IOWR(GLASSBONE_IOC_MAGIC, 10, struct gb_service_call)
+#define GLASSBONE_IOC_BOOT             _IOWR(GLASSBONE_IOC_MAGIC, 11, struct gb_boot)
 
 #endif /* _GLASSBONE_UAPI_H */

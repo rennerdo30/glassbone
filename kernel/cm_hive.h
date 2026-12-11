@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Registry hive files (regf) of the configuration manager (docs/KERNEL.md, K5).
+ */
+#ifndef _GLASSBONE_CM_HIVE_H
+#define _GLASSBONE_CM_HIVE_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+#define GB_HCELL_NIL 0xFFFFFFFFU
+
+struct gb_hive {
+	u8    *data;     /* the whole file */
+	size_t len;
+	u32    root;     /* root key cell */
+};
+
+/* A value of a key */
+struct gb_hive_value {
+	const u8 *name;        /* raw name bytes */
+	u16       name_len;    /* bytes */
+	bool      name_ascii;  /* 8-bit name, else UTF-16LE */
+	u32       type;
+	u32       data_len;
+	const u8 *data;        /* contiguous data; NULL when split into big-data segments */
+	u32       data_cell;   /* big data ("db") cell when data is NULL */
+	u8        inline_data[4];
+};
+
+/* A key's facts */
+struct gb_hive_key {
+	u16 flags;
+	u64 last_write;        /* FILETIME */
+	u32 subkeys;
+	u32 values;
+	u32 max_name;          /* bytes, longest subkey name (UTF-16) */
+	u32 max_class;
+	u32 max_value_name;
+	u32 max_value_data;
+	u32 class_cell;
+	u16 class_len;
+};
+
+int  gb_hive_load(const char *path, struct gb_hive **out);
+void gb_hive_free(struct gb_hive *hive);
+
+bool gb_hive_key_info(const struct gb_hive *h, u32 nk, struct gb_hive_key *out);
+/* The key's name as UTF-16 into buf (at most cap characters); returns characters */
+size_t gb_hive_key_name(const struct gb_hive *h, u32 nk, WCHAR *buf, size_t cap);
+/* A subkey by name (case-insensitive) or index; GB_HCELL_NIL when absent */
+u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars);
+u32 gb_hive_subkey_at(const struct gb_hive *h, u32 nk, u32 index);
+/* A value by name (case-insensitive) or index */
+bool gb_hive_find_value(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars,
+			struct gb_hive_value *out);
+bool gb_hive_value_at(const struct gb_hive *h, u32 nk, u32 index, struct gb_hive_value *out);
+/* Copies up to `cap` bytes of a value's data; returns bytes copied */
+u32 gb_hive_value_data(const struct gb_hive *h, const struct gb_hive_value *v, u8 *dst, u32 cap);
+/* The class name bytes of a key (UTF-16LE), NULL when none */
+const u8 *gb_hive_key_class(const struct gb_hive *h, u32 nk, u16 *len);
+
+#endif /* _GLASSBONE_CM_HIVE_H */

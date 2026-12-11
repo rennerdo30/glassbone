@@ -45,6 +45,7 @@
 #include "nt_exports.h"
 #include "nt_ps.h"
 #include "nt_ob.h"
+#include "nt_cm.h"
 #include "driver_host.h"
 
 /* Portable Linux 6.x / 7.x timer helpers */
@@ -16231,9 +16232,16 @@ int gb_nt_exports_init(void)
 		gb_ps_exit();
 		return rc;
 	}
+	rc = gb_cm_init();
+	if (rc) {
+		gb_ps_exit();
+		gb_ob_exit();
+		return rc;
+	}
 	gb_ps_initial_system_process = gb_ps_system_process();
 	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	if (!gb_dpc_wq) {
+		gb_cm_exit();
 		gb_ps_exit();
 		gb_ob_exit();
 		return -ENOMEM;
@@ -16437,6 +16445,7 @@ void gb_nt_exports_exit(void)
 	}
 
 	gb_ps_initial_system_process = NULL;
+	gb_cm_exit();
 	gb_ps_exit();
 	gb_ob_exit();
 }

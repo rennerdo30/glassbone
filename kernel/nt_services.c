@@ -24,6 +24,12 @@ static const struct gb_service gb_services[] = {
 	{ "NtCreateSymbolicLinkObject", gb_svc_NtCreateSymbolicLinkObject },
 	{ "NtOpenSymbolicLinkObject",   gb_svc_NtOpenSymbolicLinkObject },
 	{ "NtQuerySymbolicLinkObject",  gb_svc_NtQuerySymbolicLinkObject },
+	{ "NtOpenKey",                  gb_svc_NtOpenKey },
+	{ "NtOpenKeyEx",                gb_svc_NtOpenKeyEx },
+	{ "NtQueryKey",                 gb_svc_NtQueryKey },
+	{ "NtEnumerateKey",             gb_svc_NtEnumerateKey },
+	{ "NtQueryValueKey",            gb_svc_NtQueryValueKey },
+	{ "NtEnumerateValueKey",        gb_svc_NtEnumerateValueKey },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)

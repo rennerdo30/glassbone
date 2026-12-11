@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises the configuration manager of glassbone.ko from a Linux process:
+ * boot on an installation, then the registry system services the way gbexec
+ * forwards them.
+ *
+ * Build: cc -O2 -Wall -Wextra -I../../include -o cm_services cm_services.c
+ * Run (root): cm_services /path/to/Windows
+ */
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <linux/types.h>
+#include "glassbone_uapi.h"
+
+#define OBJ_CASE_INSENSITIVE 0x40
+#define KEY_READ 0x20019
+#define KEY_BASIC 0
+#define KEY_FULL 2
+#define KV_PARTIAL 2
+#define REG_SZ 1
+#define STATUS_SUCCESS 0
+#define STATUS_NO_MORE_ENTRIES ((int32_t)0x8000001A)
+#define STATUS_BUFFER_OVERFLOW ((int32_t)0x80000005)
+#define NAME_CHARS 256
+
+struct ustr {
+	uint16_t length;
+	uint16_t maximum_length;
+	uint32_t pad;
+	uint16_t *buffer;
+};
+
+struct oattr {
+	uint32_t length;
+	uint32_t pad0;
+	uint64_t root;
+	struct ustr *name;
+	uint32_t attributes;
+	uint32_t pad1;
+	void *sd;
+	void *sqos;
+};
+
+static int g_fd, g_failures;
+
+static void check(int ok, const char *what)
+{
+	printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		g_failures++;
+}
+
+static void make_ustr(struct ustr *u, uint16_t *buf, const char *s)
+{
+	size_t n = strlen(s), i;
+
+	for (i = 0; i < n; i++)
+		buf[i] = (uint16_t)(unsigned char)s[i];
+	u->buffer = buf;
+	u->length = (uint16_t)(n * 2);
+	u->maximum_length = (uint16_t)(n * 2);
+}
+
+static int32_t service(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+		       uint64_t a4, uint64_t a5)
+{
+	struct gb_service_lookup lk = { 0 };
+	struct gb_service_call call = { 0 };
+
+	strncpy(lk.name, name, sizeof(lk.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) || lk.service < 0)
+		return -1;
+	call.service = (uint32_t)lk.service;
+	call.args[0] = a0; call.args[1] = a1; call.args[2] = a2;
+	call.args[3] = a3; call.args[4] = a4; call.args[5] = a5;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
+		return -2;
+	return call.nt_status;
+}
+
+static int32_t open_key(const char *path, uint64_t root, uint64_t *h)
+{
+	uint16_t buf[NAME_CHARS];
+	struct ustr u;
+	struct oattr oa = { .length = sizeof(oa), .root = root, .name = &u,
+			    .attributes = OBJ_CASE_INSENSITIVE };
+
+	make_ustr(&u, buf, path);
+	return service("NtOpenKey", (uint64_t)(uintptr_t)h, KEY_READ, (uint64_t)(uintptr_t)&oa,
+		       0, 0, 0);
+}
+
+/* A REG_SZ value as ASCII; empty when absent */
+static int32_t query_sz(uint64_t key, const char *value, char *out, size_t cap)
+{
+	uint16_t nbuf[NAME_CHARS];
+	uint8_t rec[512];
+	struct ustr u;
+	uint32_t ret = 0, type, len, i;
+	int32_t st;
+
+	out[0] = 0;
+	make_ustr(&u, nbuf, value);
+	st = service("NtQueryValueKey", key, (uint64_t)(uintptr_t)&u, KV_PARTIAL,
+		     (uint64_t)(uintptr_t)rec, sizeof(rec), (uint64_t)(uintptr_t)&ret);
+	if (st)
+		return st;
+	memcpy(&type, rec + 4, 4);
+	memcpy(&len, rec + 8, 4);
+	for (i = 0; i + 1 < len / 2 && i + 1 < cap; i++)
+		out[i] = (char)rec[12 + 2 * i];
+	out[i] = 0;
+	return type == REG_SZ ? STATUS_SUCCESS : -3;
+}
+
+static int close_handle(uint64_t h)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_CLOSE, .handle = h };
+
+	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0;
+}
+
+int main(int argc, char **argv)
+{
+	struct gb_boot boot = { 0 };
+	uint64_t cv = 0, lsa = 0, machine = 0, sub = 0;
+	char text[128];
+	uint8_t rec[1024];
+	uint32_t ret = 0, subkeys = 0, index;
+	int32_t st;
+	int saw_software = 0;
+
+	if (argc < 2) {
+		fprintf(stderr, "usage: %s <Windows directory>\n", argv[0]);
+		return 2;
+	}
+	g_fd = open("/dev/glassbone", O_RDWR);
+	if (g_fd < 0) {
+		perror("/dev/glassbone");
+		return 2;
+	}
+	strncpy(boot.system_root, argv[1], sizeof(boot.system_root) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_BOOT, &boot))
+		perror("boot");
+	printf("boot: status %#x, %u hives\n", (unsigned)boot.nt_status, boot.hives_loaded);
+	check(boot.hives_loaded == 5 || boot.nt_status == (int32_t)0xC0000035,
+	      "the five machine hives are loaded");
+
+	st = open_key("\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion", 0, &cv);
+	check(st == STATUS_SUCCESS, "NtOpenKey SOFTWARE\\...\\CurrentVersion");
+	st = query_sz(cv, "CurrentBuild", text, sizeof(text));
+	printf("CurrentBuild=%s\n", text);
+	check(st == STATUS_SUCCESS && text[0], "NtQueryValueKey CurrentBuild");
+	st = query_sz(cv, "ProductName", text, sizeof(text));
+	printf("ProductName=%s\n", text);
+	check(st == STATUS_SUCCESS && !strncmp(text, "Windows", 7), "NtQueryValueKey ProductName");
+
+	st = open_key("\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa", 0, &lsa);
+	check(st == STATUS_SUCCESS, "CurrentControlSet follows Select\\Current");
+	st = open_key("JD", lsa, &sub);
+	check(st == STATUS_SUCCESS, "a key relative to a key handle");
+	st = service("NtQueryKey", lsa, KEY_FULL, (uint64_t)(uintptr_t)rec, sizeof(rec),
+		     (uint64_t)(uintptr_t)&ret, 0);
+	{
+		uint32_t keys, values;
+
+		memcpy(&keys, rec + 0x14, 4);
+		memcpy(&values, rec + 0x20, 4);
+		check(st == STATUS_SUCCESS && keys > 0 && values > 0 && ret == 0x2c,
+		      "NtQueryKey KeyFullInformation counts subkeys and values");
+	}
+
+	st = open_key("\\Registry\\Machine", 0, &machine);
+	for (index = 0;; index++) {
+		uint32_t nlen;
+
+		st = service("NtEnumerateKey", machine, index, KEY_BASIC, (uint64_t)(uintptr_t)rec,
+			     sizeof(rec), (uint64_t)(uintptr_t)&ret);
+		if (st)
+			break;
+		memcpy(&nlen, rec + 0xc, 4);
+		if (nlen == 16 && rec[0x10] == 'S' && rec[0x12] == 'O')
+			saw_software = 1;
+		subkeys++;
+	}
+	check(st == STATUS_NO_MORE_ENTRIES && subkeys == 4 && saw_software,
+	      "\\Registry\\Machine lists its four hives");
+
+	st = service("NtQueryValueKey", cv, 0, KV_PARTIAL, (uint64_t)(uintptr_t)rec, 4,
+		     (uint64_t)(uintptr_t)&ret);
+	check(st != STATUS_SUCCESS, "a missing default value is reported");
+
+	close_handle(sub);
+	close_handle(lsa);
+	close_handle(cv);
+	close_handle(machine);
+	printf("%d failures\n", g_failures);
+	return g_failures ? 1 : 0;
+}

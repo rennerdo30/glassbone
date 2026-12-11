@@ -150,6 +150,24 @@ pub struct GbHandleOp {
     pub kind: u32,
 }
 
+/// Boots the kernel on a Windows installation: the machine hives of
+/// `<system_root>/System32/config` are loaded, as the NT kernel loads them at boot.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbBoot {
+    /// Linux path of the installation's Windows directory, NUL-terminated.
+    pub system_root: [u8; GLASSBONE_MAX_WIN_PATH],
+    pub nt_status: i32,
+    pub hives_loaded: u32,
+}
+
+pub const GLASSBONE_IOC_BOOT: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    11,
+    core::mem::size_of::<GbBoot>(),
+);
+
 /* NT system services of the kernel, looked up by name and called by id */
 pub const GB_SERVICE_NAME_MAX: usize = 64;
 pub const GB_SERVICE_MAX_ARGS: usize = 17;
@@ -441,6 +459,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbHandleOp>(), 32);
         assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
         assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
+        assert_eq!(core::mem::size_of::<GbBoot>(), 520);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

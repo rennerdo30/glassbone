@@ -3,10 +3,11 @@
 mod sysimage;
 
 use glassbone_uapi::{
-    GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_DEVICE_IOCTL, GLASSBONE_IOC_LIST_DRIVERS,
-    GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_DRIVERS,
-    GLASSBONE_MAX_IMAGE_SZ, GbDeviceIoctl, GbDriverInfo, GbListDrivers, GbLoadDriver,
-    GbUnloadDriver, copy_str_to_fixed, fixed_bytes_to_str,
+    GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_DEVICE_IOCTL,
+    GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER,
+    GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_IMAGE_SZ, GLASSBONE_MAX_WIN_PATH, GbBoot, GbDeviceIoctl,
+    GbDriverInfo, GbListDrivers, GbLoadDriver, GbUnloadDriver, copy_str_to_fixed,
+    fixed_bytes_to_str,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -24,6 +25,7 @@ fn usage(prog: &str) {
          \x20 {prog} load <driver.sys> [name]\n\
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
+         \x20 {prog} boot <Windows-dir>\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
@@ -83,6 +85,26 @@ fn cmd_load(path: &str, custom_name: Option<&str>) -> Result<(), String> {
         fixed_bytes_to_str(&req.name),
         req.nt_status as u32,
         if dev.is_empty() { "(none)" } else { dev }
+    );
+    Ok(())
+}
+
+/// Boots the kernel on an installation: its configuration manager loads the machine hives.
+fn cmd_boot(windows_dir: &str) -> Result<(), String> {
+    let mut req = GbBoot {
+        system_root: [0; GLASSBONE_MAX_WIN_PATH],
+        nt_status: 0,
+        hives_loaded: 0,
+    };
+    copy_str_to_fixed(&mut req.system_root, windows_dir);
+    let file = open_gb()?;
+    let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_BOOT, &mut req) };
+    if rc < 0 {
+        return Err(format!("boot failed: {}", std::io::Error::last_os_error()));
+    }
+    println!(
+        "booted on {windows_dir}: {} registry hives (NTSTATUS=0x{:08x})",
+        req.hives_loaded, req.nt_status as u32
     );
     Ok(())
 }
@@ -368,6 +390,7 @@ fn main() -> ExitCode {
         "load" if args.len() >= 3 => cmd_load(&args[2], args.get(3).map(String::as_str)),
         "unload" if args.len() >= 3 => cmd_unload(&args[2]),
         "list" => cmd_list(),
+        "boot" if args.len() >= 3 => cmd_boot(&args[2]),
         "ioctl" if args.len() >= 4 => {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }

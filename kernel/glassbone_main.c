@@ -19,6 +19,7 @@
 #include "win_fpu.h"
 #include "nt_ob.h"
 #include "nt_services.h"
+#include "nt_cm.h"
 
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
@@ -332,6 +333,26 @@ static long gb_ioctl_handle(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_boot(unsigned long arg)
+{
+	struct gb_boot *req;
+	long rc = 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+	if (copy_from_user(req, (void __user *)arg, sizeof(*req)))
+		rc = -EFAULT;
+	else if (gb_cm_boot(req))
+		rc = -EIO;
+	else if (copy_to_user((void __user *)arg, req, sizeof(*req)))
+		rc = -EFAULT;
+	kfree(req);
+	return rc;
+}
+
 static long gb_ioctl_service_lookup(unsigned long arg)
 {
 	struct gb_service_lookup req;
@@ -382,6 +403,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_service_lookup(arg);
 	case GLASSBONE_IOC_SERVICE_CALL:
 		return gb_ioctl_service_call(arg);
+	case GLASSBONE_IOC_BOOT:
+		return gb_ioctl_boot(arg);
 	default:
 		return -ENOTTY;
 	}

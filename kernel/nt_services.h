@@ -25,4 +25,12 @@ NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
 
+/* Configuration manager (nt_cm.c) */
+NTSTATUS gb_svc_NtOpenKey(const u64 *a);
+NTSTATUS gb_svc_NtOpenKeyEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryKey(const u64 *a);
+NTSTATUS gb_svc_NtEnumerateKey(const u64 *a);
+NTSTATUS gb_svc_NtQueryValueKey(const u64 *a);
+NTSTATUS gb_svc_NtEnumerateValueKey(const u64 *a);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */
