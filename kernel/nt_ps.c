@@ -243,7 +243,7 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 
 	put_pid(obj->pid);
 	kfree(obj->tls);
-	/* Only left at module unload; process exit closes the handles first */
+	/* Process exit closed the handles (only module unload leaves entries) */
 	gb_ob_free_handle_table_memory(obj->handle_table);
 	kfree(obj);
 }
@@ -781,7 +781,8 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 {
 	struct gb_ps_object *obj = container_of(work, struct gb_ps_object, teardown);
 
-	gb_ob_destroy_handle_table(obj->body, xchg(&obj->handle_table, NULL));
+	/* The table stays until the object is freed: other processes may still hold it */
+	gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	gb_ps_put(obj);
 }
 
@@ -789,6 +790,8 @@ void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void))
 {
 	struct gb_ps_object *obj;
 	void *table, *fresh;
+	unsigned long flags;
+	bool installed;
 
 	rcu_read_lock();
 	obj = gb_ps_from_body(process);
@@ -801,12 +804,18 @@ void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void))
 	fresh = create();
 	if (!fresh)
 		return NULL;
-	table = cmpxchg(&obj->handle_table, NULL, fresh);
-	if (table) {
+	/*
+	 * Under the lock the exit path unhashes with: a process that exited
+	 * without a table gets none, its teardown would never close it.
+	 */
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	table = READ_ONCE(obj->pid_hashed) ? cmpxchg(&obj->handle_table, NULL, fresh) :
+					     READ_ONCE(obj->handle_table);
+	installed = READ_ONCE(obj->handle_table) == fresh;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (!installed)
 		gb_ob_free_handle_table_memory(fresh);
-		return table;
-	}
-	return fresh;
+	return installed ? fresh : table;
 }
 
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)

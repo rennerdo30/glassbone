@@ -125,11 +125,17 @@ struct gb_ob_handle_entry {
 	u32         attributes;
 };
 
+/*
+ * A process's table lives as long as its EPROCESS (callers hold a reference or
+ * are the process); when the task is gone the teardown closes the handles and
+ * marks it dead, and nothing is inserted any more. Entries change under `lock`.
+ */
 struct gb_ob_handle_table {
 	spinlock_t                 lock;
 	struct gb_ob_handle_entry *entries;
 	size_t                     count;
 	size_t                     next;    /* allocation cursor */
+	bool                       dead;    /* the process exited: no new entries */
 };
 
 static DEFINE_SPINLOCK(gb_ob_lock);       /* object hash, types, namespace */
@@ -638,9 +644,14 @@ static NTSTATUS gb_ob_table_reserve(struct gb_ob_handle_table *t, size_t index)
 	size_t cap;
 
 	for (;;) {
+		bool dead;
+
 		spin_lock_irqsave(&t->lock, flags);
 		cap = t->count;
+		dead = t->dead;
 		spin_unlock_irqrestore(&t->lock, flags);
+		if (dead)
+			return STATUS_PROCESS_IS_TERMINATING;
 		if (index < cap)
 			return STATUS_SUCCESS;
 		cap = max_t(size_t, cap ? cap * 2 : GB_OB_TABLE_INITIAL,
@@ -651,7 +662,7 @@ static NTSTATUS gb_ob_table_reserve(struct gb_ob_handle_table *t, size_t index)
 		if (!grown)
 			return STATUS_INSUFFICIENT_RESOURCES;
 		spin_lock_irqsave(&t->lock, flags);
-		if (t->count < cap) {
+		if (!t->dead && t->count < cap) {
 			if (t->count)
 				memcpy(grown, t->entries, t->count * sizeof(*grown));
 			swap(t->entries, grown);
@@ -695,6 +706,10 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 
 	for (;;) {
 		spin_lock_irqsave(&t->lock, flags);
+		if (t->dead) {
+			spin_unlock_irqrestore(&t->lock, flags);
+			return STATUS_PROCESS_IS_TERMINATING;
+		}
 		/*
 		 * Values are handed out in increasing order and reused only once the
 		 * table is at its limit: gbexec keeps per-handle state keyed by value
@@ -722,7 +737,7 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 		if (!grown)
 			return STATUS_INSUFFICIENT_RESOURCES;
 		spin_lock_irqsave(&t->lock, flags);
-		if (t->count == cap) {
+		if (!t->dead && t->count == cap) {
 			if (cap)
 				memcpy(grown, t->entries, cap * sizeof(*grown));
 			swap(t->entries, grown);
@@ -880,23 +895,32 @@ NTSTATUS gb_ob_close_handle(HANDLE handle)
 	return gb_ob_table_close(gb_ob_table_for(handle), gb_ps_current_process(), handle);
 }
 
-/* Closes every handle of a process whose task is gone (called from a worker). */
+/*
+ * Closes every handle of a process whose task is gone (called from a worker).
+ * The entries leave the table under its lock, so other processes duplicating
+ * into it see a dead, empty table; the table itself is freed with the EPROCESS.
+ */
 void gb_ob_destroy_handle_table(PEPROCESS process, void *table)
 {
 	struct gb_ob_handle_table *t = table;
-	size_t i;
+	struct gb_ob_handle_entry *entries;
+	unsigned long flags;
+	size_t i, count;
 
 	if (!t)
 		return;
-	for (i = 0; i < t->count; i++) {
-		PVOID obj = t->entries[i].object;
-
-		t->entries[i].object = NULL;
-		if (obj)
-			gb_ob_handle_closed(process, obj);
-	}
-	kfree(t->entries);
-	kfree(t);
+	spin_lock_irqsave(&t->lock, flags);
+	t->dead = true;
+	entries = t->entries;
+	count = t->count;
+	t->entries = NULL;
+	t->count = 0;
+	t->next = 0;
+	spin_unlock_irqrestore(&t->lock, flags);
+	for (i = 0; i < count; i++)
+		if (entries[i].object)
+			gb_ob_handle_closed(process, entries[i].object);
+	kfree(entries);
 }
 
 void gb_ob_free_handle_table_memory(void *table)
