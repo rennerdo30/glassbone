@@ -721,14 +721,21 @@ static bool gb_cm_value_at(const struct gb_cm_key *k, u32 index, struct gb_cm_va
 
 /* ---- Information records ---- */
 
-static void gb_put32(u8 *b, u32 off, u32 v)
+/*
+ * Record fields go into the caller's buffer only where they fit: a size probe
+ * (a buffer shorter than the record's header) gets the needed size, and no
+ * byte is written past `cap`.
+ */
+static void gb_put32(u8 *b, u32 cap, u32 off, u32 v)
 {
-	memcpy(b + off, &v, sizeof(v));
+	if (off + sizeof(v) <= cap)
+		memcpy(b + off, &v, sizeof(v));
 }
 
-static void gb_put64(u8 *b, u32 off, u64 v)
+static void gb_put64(u8 *b, u32 cap, u32 off, u64 v)
 {
-	memcpy(b + off, &v, sizeof(v));
+	if (off + sizeof(v) <= cap)
+		memcpy(b + off, &v, sizeof(v));
 }
 
 static void gb_copy_clamped(u8 *buf, u32 cap, u32 off, const void *src, u32 len)
@@ -786,17 +793,17 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 	case GB_KEY_BASIC:
 		hdr = GB_KEY_BASIC_HDR;
 		size = hdr + nb;
-		gb_put64(buf, 0, info.last_write);
-		gb_put32(buf, 0xc, nb);
+		gb_put64(buf, cap, 0, info.last_write);
+		gb_put32(buf, cap, 0xc, nb);
 		gb_copy_clamped(buf, cap, hdr, leaf, nb);
 		break;
 	case GB_KEY_NODE:
 		hdr = GB_KEY_NODE_HDR;
 		size = hdr + nb + class_len;
-		gb_put64(buf, 0, info.last_write);
-		gb_put32(buf, 0xc, class_len ? hdr + nb : U32_MAX);
-		gb_put32(buf, 0x10, class_len);
-		gb_put32(buf, 0x14, nb);
+		gb_put64(buf, cap, 0, info.last_write);
+		gb_put32(buf, cap, 0xc, class_len ? hdr + nb : U32_MAX);
+		gb_put32(buf, cap, 0x10, class_len);
+		gb_put32(buf, cap, 0x14, nb);
 		gb_copy_clamped(buf, cap, hdr, leaf, nb);
 		if (class_len)
 			gb_copy_clamped(buf, cap, hdr + nb, class_bytes, class_len);
@@ -804,15 +811,15 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 	case GB_KEY_FULL:
 		hdr = GB_KEY_FULL_HDR;
 		size = hdr + class_len;
-		gb_put64(buf, 0, info.last_write);
-		gb_put32(buf, 0xc, class_len ? hdr : U32_MAX);
-		gb_put32(buf, 0x10, class_len);
-		gb_put32(buf, 0x14, info.subkeys);
-		gb_put32(buf, 0x18, info.max_name);
-		gb_put32(buf, 0x1c, info.max_class);
-		gb_put32(buf, 0x20, info.values);
-		gb_put32(buf, 0x24, info.max_value_name);
-		gb_put32(buf, 0x28, info.max_value_data);
+		gb_put64(buf, cap, 0, info.last_write);
+		gb_put32(buf, cap, 0xc, class_len ? hdr : U32_MAX);
+		gb_put32(buf, cap, 0x10, class_len);
+		gb_put32(buf, cap, 0x14, info.subkeys);
+		gb_put32(buf, cap, 0x18, info.max_name);
+		gb_put32(buf, cap, 0x1c, info.max_class);
+		gb_put32(buf, cap, 0x20, info.values);
+		gb_put32(buf, cap, 0x24, info.max_value_name);
+		gb_put32(buf, cap, 0x28, info.max_value_data);
 		if (class_len)
 			gb_copy_clamped(buf, cap, hdr, class_bytes, class_len);
 		break;
@@ -820,19 +827,19 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		hdr = GB_KEY_NAME_HDR;
 		nb = (u32)(k->chars * sizeof(WCHAR));
 		size = hdr + nb;
-		gb_put32(buf, 0, nb);
+		gb_put32(buf, cap, 0, nb);
 		gb_copy_clamped(buf, cap, hdr, k->path, nb);
 		break;
 	case GB_KEY_CACHED:
 		hdr = GB_KEY_CACHED_HDR;
 		size = hdr;
-		gb_put64(buf, 0, info.last_write);
-		gb_put32(buf, 0xc, info.subkeys);
-		gb_put32(buf, 0x10, info.max_name);
-		gb_put32(buf, 0x14, info.values);
-		gb_put32(buf, 0x18, info.max_value_name);
-		gb_put32(buf, 0x1c, info.max_value_data);
-		gb_put32(buf, 0x20, nb);
+		gb_put64(buf, cap, 0, info.last_write);
+		gb_put32(buf, cap, 0xc, info.subkeys);
+		gb_put32(buf, cap, 0x10, info.max_name);
+		gb_put32(buf, cap, 0x14, info.values);
+		gb_put32(buf, cap, 0x18, info.max_value_name);
+		gb_put32(buf, cap, 0x1c, info.max_value_data);
+		gb_put32(buf, cap, 0x20, nb);
 		break;
 	case GB_KEY_FLAGS:
 		/* Wow64Flags, KeyFlags, ControlFlags: no redirection, no flags */
@@ -864,8 +871,8 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 	case GB_KV_BASIC:
 		hdr = GB_KV_BASIC_HDR;
 		size = hdr + nb;
-		gb_put32(buf, 4, v->type);
-		gb_put32(buf, 8, nb);
+		gb_put32(buf, cap, 4, v->type);
+		gb_put32(buf, cap, 8, nb);
 		gb_copy_clamped(buf, cap, hdr, v->name, nb);
 		break;
 	case GB_KV_FULL:
@@ -873,10 +880,10 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 		hdr = GB_KV_FULL_HDR;
 		data_off = ALIGN(hdr + nb, klass == GB_KV_FULL ? 4 : 8);
 		size = data_off + v->len;
-		gb_put32(buf, 4, v->type);
-		gb_put32(buf, 8, data_off);
-		gb_put32(buf, 0xc, v->len);
-		gb_put32(buf, 0x10, nb);
+		gb_put32(buf, cap, 4, v->type);
+		gb_put32(buf, cap, 8, data_off);
+		gb_put32(buf, cap, 0xc, v->len);
+		gb_put32(buf, cap, 0x10, nb);
 		gb_copy_clamped(buf, cap, hdr, v->name, nb);
 		if (cap > data_off)
 			gb_cm_value_data(k, v, buf + data_off, cap - data_off);
@@ -884,16 +891,16 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 	case GB_KV_PARTIAL:
 		hdr = GB_KV_PARTIAL_HDR;
 		size = hdr + v->len;
-		gb_put32(buf, 4, v->type);
-		gb_put32(buf, 8, v->len);
+		gb_put32(buf, cap, 4, v->type);
+		gb_put32(buf, cap, 8, v->len);
 		if (cap > hdr)
 			gb_cm_value_data(k, v, buf + hdr, cap - hdr);
 		break;
 	case GB_KV_PARTIAL_ALIGN64:
 		hdr = GB_KV_PARTIAL64_HDR;
 		size = hdr + v->len;
-		gb_put32(buf, 0, v->type);
-		gb_put32(buf, 4, v->len);
+		gb_put32(buf, cap, 0, v->type);
+		gb_put32(buf, cap, 4, v->len);
 		if (cap > hdr)
 			gb_cm_value_data(k, v, buf + hdr, cap - hdr);
 		break;

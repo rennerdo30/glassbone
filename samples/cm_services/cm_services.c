@@ -337,6 +337,10 @@ int main(int argc, char **argv)
 	st = service("NtQueryValueKey", cv, 0, KV_PARTIAL, (uint64_t)(uintptr_t)rec, 4,
 		     (uint64_t)(uintptr_t)&ret);
 	check(st != STATUS_SUCCESS, "a missing default value is reported");
+	/* A size probe: no buffer, the needed size back (the kernel writes nothing past it) */
+	ret = 0;
+	st = service("NtQueryKey", lsa, KEY_FULL, 0, 0, (uint64_t)(uintptr_t)&ret, 0);
+	check(st == (int32_t)0xC0000023 && ret >= 0x2c, "NtQueryKey with no buffer asks for the size");
 
 	close_handle(sub);
 	close_handle(lsa);
