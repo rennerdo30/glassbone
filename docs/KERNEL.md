@@ -55,3 +55,27 @@ groups running.
 
 The win32k milestones (`docs/WIN32K.md`) continue on top: the `Ob*`, `Ps*`, `Se*` and `Zw*`
 routines win32k imports are the kernel's own.
+
+### Order
+
+The namespace has content only the boot creates: smss.exe makes `\Sessions\<n>`,
+`\KnownDlls` and the session links, csrss.exe `\Sessions\<n>\BaseNamedObjects`. gbexec
+answered those names itself (name-only directories). Switching the namespace system calls
+to the kernel therefore waits for the real boot (smss, csrss, wininit), which needs win32k
+for csrss. The stages without that dependency go first:
+
+1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
+   namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
+2. K5 registry, K4 tokens, K2 waits and unnamed dispatcher objects.
+3. Real boot through smss.exe; then the namespace switch and named objects.
+
+### K5: the configuration manager
+
+- Hives are loaded the way the kernel loads them at boot: SYSTEM, SOFTWARE, SAM, SECURITY
+  and DEFAULT from `\SystemRoot\System32\Config` of the booted installation, mounted under
+  `\REGISTRY\MACHINE` and `\REGISTRY\USER\.DEFAULT`; user hives arrive through `NtLoadKey`.
+- Keys are objects of type `Key`; `Nt*Key` from programs and `Zw*Key` from drivers use the
+  same keys, including `CurrentControlSet` and the other registry links.
+- Changes are kept in the kernel and persisted; the journal gbexec kept so far
+  (`user_reg.bin`) is imported once so existing state (e.g. lsass's policy database) is not
+  lost.
