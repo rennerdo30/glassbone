@@ -79,7 +79,10 @@ for csrss. The stages without that dependency go first:
 - Changes are kept in the kernel and persisted; the journal gbexec kept so far
   (`user_reg.bin`) is imported once so existing state (e.g. lsass's policy database) is not
   lost.
-- State: `gbctl boot <Windows-dir>` boots the configuration manager; a gbexec process
+- The kernel boots on the installation the module parameter `system_root` names (the
+  boot loader's NtSystemRoot), at load or, when its filesystem is not mounted yet, at the
+  next open of `/dev/glassbone`; the installer sets it for a Windows directory with hives.
+- State: the configuration manager runs on the booted installation; a gbexec process
   running from the same installation sends the machine keys' system calls to the kernel
   (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
   services.exe and the svchost groups run on it. gbexec still serves the user's own hive

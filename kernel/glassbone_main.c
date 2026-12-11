@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/capability.h>
+#include <linux/mutex.h>
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
@@ -259,11 +260,46 @@ out:
 	return rc;
 }
 
+/*
+ * The installation the kernel boots on, as the boot loader passes NtSystemRoot
+ * to the NT kernel: the configuration manager loads its hives. Tried at load;
+ * when its filesystem is not there yet, again at each open of /dev/glassbone
+ * until a boot succeeded (gbctl boot does the same by hand).
+ */
+static char *gb_system_root;
+module_param_named(system_root, gb_system_root, charp, 0444);
+MODULE_PARM_DESC(system_root, "Linux path of the Windows directory the kernel boots on");
+
+static DEFINE_MUTEX(gb_boot_mutex);
+static bool gb_booted;
+
+static void gb_boot_configured(void)
+{
+	struct gb_boot *req;
+
+	if (!gb_system_root || !gb_system_root[0] || READ_ONCE(gb_booted))
+		return;
+	mutex_lock(&gb_boot_mutex);
+	if (!gb_booted) {
+		req = kzalloc(sizeof(*req), GFP_KERNEL);
+		if (req) {
+			strscpy(req->system_root, gb_system_root, sizeof(req->system_root));
+			/* COLLISION: booted already (gbctl boot) */
+			if (!gb_cm_boot(req) && (req->nt_status == STATUS_SUCCESS ||
+						 req->nt_status == STATUS_OBJECT_NAME_COLLISION))
+				WRITE_ONCE(gb_booted, true);
+			kfree(req);
+		}
+	}
+	mutex_unlock(&gb_boot_mutex);
+}
+
 static int gb_dev_open(struct inode *inode, struct file *filp)
 {
 	struct gb_nt_process *proc;
 
 	(void)inode;
+	gb_boot_configured();
 	proc = gb_nt_process_create();
 	if (!proc)
 		return -ENOMEM;
@@ -449,6 +485,7 @@ static int __init glassbone_init(void)
 	}
 
 	pr_info("glassbone: NT 10.0 zero-VM kernel host ready (/dev/glassbone)\n");
+	gb_boot_configured();
 	return 0;
 }
 

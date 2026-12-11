@@ -328,10 +328,19 @@ int gb_cm_boot(struct gb_boot *req)
 						     STATUS_OBJECT_NAME_NOT_FOUND;
 		return 0;
 	}
-	strscpy(gb_cm_system_root, req->system_root, sizeof(gb_cm_system_root));
 	for (i = 0; i < ARRAY_SIZE(hives); i++)
 		if (!gb_cm_mount(req->system_root, hives[i].file, hives[i].nt))
 			req->hives_loaded++;
+	if (!req->hives_loaded) {
+		/* Nothing booted: a later attempt (e.g. once the filesystem is there) starts over */
+		up_write(&gb_cm_lock);
+		kfree(journal);
+		req->nt_status = STATUS_OBJECT_NAME_NOT_FOUND;
+		pr_warn_ratelimited("glassbone: no registry hives in %s/System32/config\n",
+				    req->system_root);
+		return 0;
+	}
+	strscpy(gb_cm_system_root, req->system_root, sizeof(gb_cm_system_root));
 	/* The kernel's own journal lives next to the hives */
 	snprintf(journal, GB_CM_LINUX_PATH, "%s/System32/config/GLASSBONE.journal",
 		 req->system_root);
@@ -347,7 +356,7 @@ int gb_cm_boot(struct gb_boot *req)
 	}
 	up_write(&gb_cm_lock);
 	kfree(journal);
-	req->nt_status = req->hives_loaded ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+	req->nt_status = STATUS_SUCCESS;
 	pr_info("glassbone: booted on %s: %u hives, %u journal records, %u imported\n",
 		req->system_root, req->hives_loaded, req->records_replayed,
 		req->records_imported);

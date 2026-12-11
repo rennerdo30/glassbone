@@ -15,6 +15,7 @@ readonly BINFMT_MNT="/proc/sys/fs/binfmt_misc"
 readonly GB_SYSTEM_FILES=(
     /etc/binfmt.d/glassbone.conf
     /etc/modules-load.d/glassbone.conf
+    /etc/modprobe.d/glassbone.conf
     /etc/profile.d/glassbone.sh
     /etc/environment.d/90-glassbone.conf
     /etc/systemd/system/gbscmd.service

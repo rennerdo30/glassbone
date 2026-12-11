@@ -22,6 +22,7 @@ readonly GB_CONF_FILE="${GB_CONF_DIR}/install.conf"
 readonly GB_BINFMT_NAME="glassbone_pe"
 readonly GB_BINFMT_FILE="/etc/binfmt.d/glassbone.conf"
 readonly GB_MODLOAD_FILE="/etc/modules-load.d/glassbone.conf"
+readonly GB_MODPROBE_FILE="/etc/modprobe.d/glassbone.conf"
 readonly GB_PROFILE_FILE="/etc/profile.d/glassbone.sh"
 readonly GB_ENVD_FILE="/etc/environment.d/90-glassbone.conf"
 readonly GB_SCMD_UNIT="/etc/systemd/system/gbscmd.service"
@@ -482,7 +483,7 @@ remove_module_artifacts() {
         as_root rm -f "$GB_MODULE_UNIT"
     fi
     as_root rm -rf "$PREFIX/lib/glassbone"
-    as_root rm -f "$GB_MODLOAD_FILE"
+    as_root rm -f "$GB_MODLOAD_FILE" "$GB_MODPROBE_FILE"
 }
 
 module_loaded() { grep -q '^glassbone ' /proc/modules; }
@@ -616,6 +617,37 @@ install_binfmt() {
 
 sysroot_dir() { echo "$PREFIX/share/glassbone/sysroot/Windows"; }
 
+# A Windows directory with registry hives is an installation the kernel boots on: the
+# module parameter system_root names it (as the boot loader names NtSystemRoot to NT),
+# and the module loaded now boots on it right away.
+configure_system_root() {
+    local win="$1"
+    [ -f "$win/System32/config/SYSTEM" ] || return 0
+    case "$win" in
+        *[[:space:]]*)
+            warn "$win contains whitespace; boot it by hand: sudo gbctl boot \"$win\""
+            return 0
+            ;;
+    esac
+    case "$MODULE_MODE" in
+        insmod)
+            [ -f "$GB_MODULE_UNIT" ] || return 0
+            as_root sed -i "s|^\(ExecStart=.*/glassbone\.ko\).*|\1 system_root=$win|" "$GB_MODULE_UNIT"
+            if have_systemd; then
+                as_root systemctl daemon-reload
+            fi
+            ;;
+        dkms | extra)
+            printf 'options glassbone system_root=%s\n' "$win" | as_root tee "$GB_MODPROBE_FILE" >/dev/null
+            ;;
+        *) return 0 ;;
+    esac
+    info "glassbone.ko boots on $win (registry hives)"
+    if module_loaded; then
+        as_root "$PREFIX/bin/gbctl" boot "$win" >/dev/null || warn "gbctl boot $win failed"
+    fi
+}
+
 install_sysroot() {
     local root
     root="$(sysroot_dir)"
@@ -633,6 +665,7 @@ install_sysroot() {
         as_root install -d "$(dirname "$GB_ENVD_FILE")"
         printf 'GLASSBONE_SYSROOT=%s\n' "$root/System32" | as_root tee "$GB_ENVD_FILE" >/dev/null
         info "GLASSBONE_SYSROOT=$root/System32 (for new login sessions)"
+        configure_system_root "$root"
     fi
 }
 
