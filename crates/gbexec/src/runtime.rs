@@ -5,8 +5,9 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GLASSBONE_IOC_NT_SYSCALL, GbNtSyscall, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_RESERVE, GB_HANDLE_OP_RESERVE_IN, GLASSBONE_IOC_HANDLE,
+    GLASSBONE_IOC_NT_SYSCALL, GbHandleOp, GbNtSyscall, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -472,6 +473,60 @@ pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
     } else {
         req.nt_status
     }
+}
+
+/* ---- The kernel's handle table (docs/KERNEL.md, K1) ---- */
+
+/// OBJ_INHERIT
+const OBJ_INHERIT: u32 = 0x2;
+
+fn kernel_handle_op(op: &mut GbHandleOp) -> Option<()> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return None;
+    }
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, op as *mut GbHandleOp) };
+    if rc != 0 || (!nt_success(op.nt_status) && op.op != GB_HANDLE_OP_CLOSE) {
+        eprintln!(
+            "[gbexec-handle] op {} handle {:#x} pid {} failed: rc={rc} status={:#x}",
+            op.op, op.handle, op.target_pid, op.nt_status as u32
+        );
+    }
+    (rc == 0 && nt_success(op.nt_status)).then_some(())
+}
+
+/// Reserves an entry of this process's kernel handle table for an object gbexec implements,
+/// at `at` (0: any free value). `None` when the kernel is not attached (unit tests) or the
+/// value is taken.
+pub fn kernel_reserve_handle(at: u64, inherit: bool) -> Option<u64> {
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_RESERVE,
+        handle: at,
+        attributes: if inherit { OBJ_INHERIT } else { 0 },
+        ..Default::default()
+    };
+    kernel_handle_op(&mut op).map(|()| op.handle)
+}
+
+/// Reserves an entry in another process's handle table (handle duplication into it).
+pub fn kernel_reserve_handle_in(pid: u32) -> Option<u64> {
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_RESERVE_IN,
+        target_pid: pid,
+        ..Default::default()
+    };
+    kernel_handle_op(&mut op).map(|()| op.handle)
+}
+
+/// Closes an entry of the kernel handle table; returns the entry's kind (`GB_HANDLE_KIND_*`),
+/// `None` when the kernel holds no such handle.
+pub fn kernel_close_handle(h: u64) -> Option<u32> {
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_CLOSE,
+        handle: h,
+        ..Default::default()
+    };
+    kernel_handle_op(&mut op).map(|()| op.kind)
 }
 
 pub unsafe fn handle_nt_alloc_vm(args: &[u64; 11]) -> i32 {

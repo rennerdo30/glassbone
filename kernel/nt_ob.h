@@ -88,6 +88,10 @@ void gb_ob_destroy_handle_table(PEPROCESS process, void *table);
 /* Frees a table's memory only (module unload, after all drivers are gone). */
 void gb_ob_free_handle_table_memory(void *table);
 
+/* GLASSBONE_IOC_HANDLE; returns -errno for malformed requests */
+struct gb_handle_op;
+int gb_ob_handle_ioctl(struct gb_handle_op *op);
+
 /* Namespace */
 NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 				 POBJECT_TYPE type, PVOID *object);

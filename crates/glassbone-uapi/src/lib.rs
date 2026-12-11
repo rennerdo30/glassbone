@@ -115,6 +115,41 @@ pub const GLASSBONE_IOC_LOAD_IMAGE_SET: u64 = ioc(
     core::mem::size_of::<GbLoadImageSet>(),
 );
 
+pub const GLASSBONE_IOC_HANDLE: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    8,
+    core::mem::size_of::<GbHandleOp>(),
+);
+
+/* Handle table operations: the kernel owns every handle value of a Windows process */
+/// Reserve an entry for an object gbexec still implements (at `handle`, or a free value).
+pub const GB_HANDLE_OP_RESERVE: u32 = 1;
+/// Close an entry; `kind` tells whether gbexec owned the object.
+pub const GB_HANDLE_OP_CLOSE: u32 = 2;
+/// Reserve an entry in the process `target_pid` (cross-process duplication).
+pub const GB_HANDLE_OP_RESERVE_IN: u32 = 3;
+/// Report the kind of an entry.
+pub const GB_HANDLE_OP_QUERY: u32 = 4;
+/// The entry is free.
+pub const GB_HANDLE_KIND_NONE: u32 = 0;
+/// The entry refers to an object gbexec implements.
+pub const GB_HANDLE_KIND_GBEXEC: u32 = 1;
+/// The entry refers to a kernel object.
+pub const GB_HANDLE_KIND_KERNEL: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GbHandleOp {
+    pub op: u32,
+    pub attributes: u32,
+    pub handle: u64,
+    pub target_pid: u32,
+    pub access: u32,
+    pub nt_status: i32,
+    pub kind: u32,
+}
+
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
 pub const GLASSBONE_MAX_IMAGE_ALIASES: usize = 512;
@@ -369,6 +404,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);
+        assert_eq!(core::mem::size_of::<GbHandleOp>(), 32);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

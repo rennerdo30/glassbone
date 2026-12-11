@@ -24,8 +24,10 @@
 #include <linux/atomic.h>
 #include <linux/string.h>
 #include <linux/list.h>
+#include <linux/log2.h>
 
 #include "nt_ob.h"
+#include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
 #include "nt_exports.h"
 #include "driver_host.h"
@@ -55,6 +57,13 @@
 #define GB_OB_MAX_REPARSE   32
 #define GB_OB_HANDLE_STEP   4
 #define GB_OB_TABLE_INITIAL 64
+#define GB_OB_TABLE_MAX     (1U << 20)
+
+/*
+ * First process handle value. gbexec used 0x20000 for its own table and
+ * still tells its handles from pseudo handles by it during the migration.
+ */
+#define GB_OB_USER_HANDLE_BASE 0x20000ULL
 
 /* Kernel handles: bit 31 set and sign-extended, like Windows' KERNEL_HANDLE_MASK */
 #define GB_OB_KERNEL_HANDLE_BIT 0x80000000ULL
@@ -109,6 +118,7 @@ struct gb_ob_handle_table {
 	spinlock_t                 lock;
 	struct gb_ob_handle_entry *entries;
 	size_t                     count;
+	size_t                     next;    /* allocation cursor */
 };
 
 static DEFINE_SPINLOCK(gb_ob_lock);       /* object hash, types, namespace */
@@ -572,11 +582,10 @@ bool gb_ob_is_kernel_handle(HANDLE handle)
 
 static HANDLE gb_ob_handle_value(size_t index, bool kernel)
 {
-	u64 v = (u64)(index + 1) * GB_OB_HANDLE_STEP;
-
 	if (kernel)
-		v |= GB_OB_KERNEL_HANDLE_EXT | GB_OB_KERNEL_HANDLE_BIT;
-	return (HANDLE)(uintptr_t)v;
+		return (HANDLE)(uintptr_t)((u64)(index + 1) * GB_OB_HANDLE_STEP |
+					   GB_OB_KERNEL_HANDLE_EXT | GB_OB_KERNEL_HANDLE_BIT);
+	return (HANDLE)(uintptr_t)(GB_OB_USER_HANDLE_BASE + (u64)index * GB_OB_HANDLE_STEP);
 }
 
 static long gb_ob_handle_index(HANDLE handle)
@@ -584,13 +593,67 @@ static long gb_ob_handle_index(HANDLE handle)
 	u64 raw = (u64)(uintptr_t)handle;
 	u64 v = raw & ~(GB_OB_KERNEL_HANDLE_EXT | GB_OB_KERNEL_HANDLE_BIT);
 
-	/* Process handles stay below 2^31; kernel handles are sign-extended */
-	if (raw >> 31 && !gb_ob_is_kernel_handle(handle))
+	if (gb_ob_is_kernel_handle(handle))
+		return (v && !(v % GB_OB_HANDLE_STEP)) ? (long)(v / GB_OB_HANDLE_STEP) - 1 : -1;
+	/* Process handles stay below 2^31 */
+	if (raw >> 31 || raw < GB_OB_USER_HANDLE_BASE || raw % GB_OB_HANDLE_STEP)
 		return -1;
+	return (long)((raw - GB_OB_USER_HANDLE_BASE) / GB_OB_HANDLE_STEP);
+}
 
-	if (!v || v % GB_OB_HANDLE_STEP)
-		return -1;
-	return (long)(v / GB_OB_HANDLE_STEP) - 1;
+/* Grows a table so that `index` exists. */
+static NTSTATUS gb_ob_table_reserve(struct gb_ob_handle_table *t, size_t index)
+{
+	struct gb_ob_handle_entry *grown;
+	unsigned long flags;
+	size_t cap;
+
+	for (;;) {
+		spin_lock_irqsave(&t->lock, flags);
+		cap = t->count;
+		spin_unlock_irqrestore(&t->lock, flags);
+		if (index < cap)
+			return STATUS_SUCCESS;
+		cap = max_t(size_t, cap ? cap * 2 : GB_OB_TABLE_INITIAL,
+			    roundup_pow_of_two(index + 1));
+		if (cap > GB_OB_TABLE_MAX)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		grown = kcalloc(cap, sizeof(*grown), GFP_KERNEL);
+		if (!grown)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		spin_lock_irqsave(&t->lock, flags);
+		if (t->count < cap) {
+			if (t->count)
+				memcpy(grown, t->entries, t->count * sizeof(*grown));
+			swap(t->entries, grown);
+			t->count = cap;
+		}
+		spin_unlock_irqrestore(&t->lock, flags);
+		kfree(grown);
+	}
+}
+
+/* Stores a referenced object at a given index; fails when the entry is in use. */
+static NTSTATUS gb_ob_table_add_at(struct gb_ob_handle_table *t, size_t index, PVOID object,
+				   ACCESS_MASK access, u32 attributes)
+{
+	unsigned long flags;
+	NTSTATUS st = gb_ob_table_reserve(t, index);
+
+	if (st)
+		return st;
+	spin_lock_irqsave(&t->lock, flags);
+	if (t->entries[index].object) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		t->entries[index].object = object;
+		t->entries[index].access = access;
+		t->entries[index].attributes = attributes;
+		if (index >= t->next)
+			t->next = index + 1;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return st;
 }
 
 /* Stores a referenced object in a table; the reference moves into the entry. */
@@ -603,18 +666,28 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 
 	for (;;) {
 		spin_lock_irqsave(&t->lock, flags);
-		for (i = 0; i < t->count; i++) {
-			if (!t->entries[i].object) {
-				t->entries[i].object = object;
-				t->entries[i].access = access;
-				t->entries[i].attributes = attributes;
+		/*
+		 * Values are handed out in increasing order and reused only once the
+		 * table is at its limit: gbexec keeps per-handle state keyed by value
+		 * and does not expect a closed value to come back soon.
+		 */
+		cap = t->count;
+		for (i = t->next; i < cap || (cap >= GB_OB_TABLE_MAX && i < cap + t->next); i++) {
+			size_t at = i % cap;
+
+			if (!t->entries[at].object) {
+				t->entries[at].object = object;
+				t->entries[at].access = access;
+				t->entries[at].attributes = attributes;
+				t->next = at + 1;
 				spin_unlock_irqrestore(&t->lock, flags);
-				*index_out = i;
+				*index_out = at;
 				return STATUS_SUCCESS;
 			}
 		}
-		cap = t->count;
 		spin_unlock_irqrestore(&t->lock, flags);
+		if (cap >= GB_OB_TABLE_MAX)
+			return STATUS_INSUFFICIENT_RESOURCES;
 
 		grown = kcalloc(cap ? cap * 2 : GB_OB_TABLE_INITIAL, sizeof(*grown), GFP_KERNEL);
 		if (!grown)
@@ -785,6 +858,104 @@ void gb_ob_free_handle_table_memory(void *table)
 		return;
 	kfree(t->entries);
 	kfree(t);
+}
+
+/* ---- Entries for objects gbexec still implements (docs/KERNEL.md, K1) ---- */
+
+/* Every such entry refers to this one permanent object of type GlassboneUserObject. */
+static POBJECT_TYPE gb_ob_gbexec_type;
+static PVOID gb_ob_gbexec_object;
+
+static struct gb_ob_handle_table *gb_ob_process_table(PEPROCESS process)
+{
+	if (!process || process == gb_ps_system_process())
+		return NULL;
+	return gb_ps_process_handle_table(process, gb_ob_table_ctor);
+}
+
+static NTSTATUS gb_ob_reserve_gbexec(struct gb_ob_handle_table *t, u64 *handle, u32 access,
+				     u32 attributes)
+{
+	size_t index;
+	long at = -1;
+	NTSTATUS st;
+
+	if (*handle) {
+		at = gb_ob_handle_index((HANDLE)(uintptr_t)*handle);
+		if (at < 0 || gb_ob_is_kernel_handle((HANDLE)(uintptr_t)*handle))
+			return STATUS_INVALID_PARAMETER;
+	}
+	gb_ob_reference(gb_ob_gbexec_object);
+	if (at >= 0) {
+		st = gb_ob_table_add_at(t, (size_t)at, gb_ob_gbexec_object, access, attributes);
+		index = (size_t)at;
+	} else {
+		st = gb_ob_table_add(t, gb_ob_gbexec_object, access, attributes, &index);
+	}
+	if (st) {
+		gb_ob_dereference(gb_ob_gbexec_object);
+		return st;
+	}
+	*handle = (u64)(uintptr_t)gb_ob_handle_value(index, false);
+	return STATUS_SUCCESS;
+}
+
+static u32 gb_ob_entry_kind(struct gb_ob_handle_table *t, HANDLE handle)
+{
+	long i = gb_ob_handle_index(handle);
+	unsigned long flags;
+	u32 kind = GB_HANDLE_KIND_NONE;
+
+	if (!t || i < 0)
+		return kind;
+	spin_lock_irqsave(&t->lock, flags);
+	if ((size_t)i < t->count && t->entries[i].object)
+		kind = t->entries[i].object == gb_ob_gbexec_object ? GB_HANDLE_KIND_GBEXEC :
+								      GB_HANDLE_KIND_KERNEL;
+	spin_unlock_irqrestore(&t->lock, flags);
+	return kind;
+}
+
+/* GLASSBONE_IOC_HANDLE: gbexec's view of its process's handle table. */
+int gb_ob_handle_ioctl(struct gb_handle_op *op)
+{
+	struct gb_ob_handle_table *t;
+	HANDLE handle = (HANDLE)(uintptr_t)op->handle;
+	u32 attributes = op->attributes & GB_OBJ_INHERIT;
+	PEPROCESS target;
+
+	op->nt_status = STATUS_SUCCESS;
+	switch (op->op) {
+	case GB_HANDLE_OP_RESERVE:
+		t = gb_ob_process_table(gb_ps_current_process());
+		op->nt_status = t ? gb_ob_reserve_gbexec(t, &op->handle, op->access, attributes) :
+				    STATUS_INSUFFICIENT_RESOURCES;
+		return 0;
+	case GB_HANDLE_OP_RESERVE_IN:
+		target = gb_ps_lookup_process((HANDLE)(uintptr_t)op->target_pid);
+		if (!target) {
+			op->nt_status = STATUS_INVALID_CID;
+			return 0;
+		}
+		t = gb_ob_process_table(target);
+		op->handle = 0;
+		op->nt_status = t ? gb_ob_reserve_gbexec(t, &op->handle, op->access, attributes) :
+				    STATUS_INSUFFICIENT_RESOURCES;
+		gb_ps_dereference(target);
+		return 0;
+	case GB_HANDLE_OP_QUERY:
+		op->kind = gb_ob_entry_kind(gb_ob_table_for(handle), handle);
+		return 0;
+	case GB_HANDLE_OP_CLOSE:
+		op->kind = gb_ob_entry_kind(gb_ob_table_for(handle), handle);
+		if (op->kind == GB_HANDLE_KIND_NONE)
+			op->nt_status = STATUS_INVALID_HANDLE;
+		else
+			op->nt_status = gb_ob_close_handle(handle);
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 /* ---- Insert ---- */
@@ -1134,6 +1305,13 @@ int gb_ob_init(void)
 	if (gb_ob_make_link(L"\\??", L"\\GLOBAL??") ||
 	    gb_ob_make_link(L"\\DosDevices", L"\\??"))
 		goto nomem;
+	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
+	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &dir_procs,
+			      &gb_ob_gbexec_type) ||
+	    gb_ob_create_object(gb_ob_gbexec_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, 0,
+				&gb_ob_gbexec_object))
+		goto nomem;
+	gb_ob_of(gb_ob_gbexec_object)->inserted = true;
 	return 0;
 
 nomem:
@@ -1166,6 +1344,8 @@ void gb_ob_exit(void)
 	}
 	gb_ob_root = NULL;
 	gb_ob_types_dir = NULL;
+	gb_ob_gbexec_type = NULL;
+	gb_ob_gbexec_object = NULL;
 	memset(gb_ob_types, 0, sizeof(gb_ob_types));
 	gb_ob_type_count = 0;
 	spin_unlock_irqrestore(&gb_ob_lock, flags);

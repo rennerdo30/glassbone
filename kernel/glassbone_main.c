@@ -17,6 +17,7 @@
 #include "nt_exports.h"
 #include "nt_syscall.h"
 #include "win_fpu.h"
+#include "nt_ob.h"
 
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
@@ -315,6 +316,21 @@ static long gb_ioctl_nt_syscall(struct file *filp, unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_handle(unsigned long arg)
+{
+	struct gb_handle_op op;
+	int rc;
+
+	if (copy_from_user(&op, (void __user *)arg, sizeof(op)))
+		return -EFAULT;
+	rc = gb_ob_handle_ioctl(&op);
+	if (rc)
+		return rc;
+	if (copy_to_user((void __user *)arg, &op, sizeof(op)))
+		return -EFAULT;
+	return 0;
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -332,6 +348,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_register_process(arg);
 	case GLASSBONE_IOC_LOAD_IMAGE_SET:
 		return gb_ioctl_load_image_set(arg);
+	case GLASSBONE_IOC_HANDLE:
+		return gb_ioctl_handle(arg);
 	default:
 		return -ENOTTY;
 	}

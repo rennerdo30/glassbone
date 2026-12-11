@@ -22,7 +22,8 @@ use glassbone_uapi::{
     GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IOCTL_BUF, GLASSBONE_MAX_NAME,
     GLASSBONE_SCMD_SOCK_PATH, GbDeviceIoctl, GbDriverInfo, GbListDrivers, GbLoadDriver,
     GbScmdReqHeader, GbScmdRespHeader, GbUnloadDriver, NT_SSN_DELAY_EXECUTION,
-    NT_SSN_QUERY_PERFORMANCE_COUNTER, copy_str_to_fixed, fixed_bytes_to_str, gb_irp_pack_flags,
+    NT_SSN_QUERY_PERFORMANCE_COUNTER, STATUS_INSUFFICIENT_RESOURCES, copy_str_to_fixed,
+    fixed_bytes_to_str, gb_irp_pack_flags,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -2577,8 +2578,13 @@ fn import_handle_from_spec(spec: &str) -> Option<(NtObject, Option<String>)> {
     }
 }
 
+/// Values the kernel hands out for gbexec objects; the win32 tables use their own ranges above.
+const KERNEL_HANDLE_RANGE: std::ops::Range<u64> = NT_HANDLE_BASE..0x2000_0000;
+
+/// Takes over a handle another process duplicated into this one: the kernel reserved its
+/// value in our table, the source left the object's description in /dev/shm.
 fn ensure_remote_handle_imported(h: u64) {
-    if h < 0x4000_0000 {
+    if !KERNEL_HANDLE_RANGE.contains(&h) {
         return;
     }
     let already = with_nt(|st| st.handles.contains_key(&h));
@@ -2604,8 +2610,11 @@ fn ensure_remote_handle_imported(h: u64) {
     }
 }
 
+/// A handle for an object gbexec implements. The kernel owns the process's handle values
+/// (docs/KERNEL.md, K1); without the kernel (unit tests) gbexec counts them itself.
 fn alloc_handle(obj: NtObject) -> u64 {
-    let h = NEXT_NT_HANDLE.fetch_add(4, Ordering::Relaxed);
+    let h = crate::runtime::kernel_reserve_handle(0, false)
+        .unwrap_or_else(|| NEXT_NT_HANDLE.fetch_add(4, Ordering::Relaxed));
     with_nt(|st| {
         st.handles.insert(h, obj);
     });
@@ -9546,6 +9555,13 @@ pub fn init_inherited_handles() {
             }
             _ => continue,
         };
+        // Inherited handles keep their values, in the kernel's table too
+        if crate::runtime::kernel_reserve_handle(h, true).is_none()
+            && GB_FD.load(Ordering::Acquire) >= 0
+        {
+            eprintln!("gbexec: inherited handle {h:#x} is taken in the kernel table");
+            continue;
+        }
         with_nt(|st| {
             st.handles.insert(h, obj);
         });
@@ -11627,6 +11643,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 (existed, closed_drv)
             });
             let (existed, closed_drv) = existed;
+            // The handle's entry in the kernel's table goes with it
+            let existed = crate::runtime::kernel_close_handle(h).is_some() || existed;
             if let Some((dev_name, file_id)) = closed_drv {
                 let _ = invoke_glassbone_driver_irp(
                     &dev_name,
@@ -11780,9 +11798,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
 
             // Push a handle from our process into another process (e.g. Browser -> Mojo child)
             if src_pid == my_pid && dst_pid != my_pid {
-                let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let remote_h =
-                    0x4000_0000u64 | (((my_pid as u64) & 0x3FFF) << 14) | ((seq & 0xFFF) << 2);
                 let export_spec: Option<String> = with_nt(|st| match st.handles.get(&src) {
                     Some(NtObject::Section { size, readonly, .. }) => {
                         let mut ro = *readonly;
@@ -11874,9 +11889,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 match export_spec.as_deref() {
                     Some("DENY") => return STATUS_ACCESS_DENIED,
                     Some(spec) => {
+                        // The kernel picks the value in the target's handle table
+                        let Some(remote_h) = crate::runtime::kernel_reserve_handle_in(dst_pid)
+                        else {
+                            return STATUS_INSUFFICIENT_RESOURCES;
+                        };
                         let dup_path = format!("/dev/shm/gb_dup_{dst_pid}_{remote_h:x}");
                         let _ = std::fs::write(&dup_path, spec);
                         if (options & 1) != 0 {
+                            crate::runtime::kernel_close_handle(src);
                             with_nt(|st| {
                                 st.section_paths.remove(&src);
                                 if let Some(NtObject::Section { fd: Some(fd), .. }) =

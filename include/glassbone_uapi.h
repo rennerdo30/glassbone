@@ -166,6 +166,30 @@ struct gb_load_image_set {
 	__s32 failed_index;  /* out: entry whose initialization failed, -1 if none */
 };
 
+/*
+ * Handle table operations. The kernel owns every handle value of a Windows
+ * process; objects gbexec still implements occupy entries of kind GBEXEC
+ * until their migration stage (docs/KERNEL.md) moves them into the kernel.
+ */
+#define GB_HANDLE_OP_RESERVE    1 /* entry for a gbexec object, at `handle` or a free value */
+#define GB_HANDLE_OP_CLOSE      2 /* close; `kind` tells who owned the object */
+#define GB_HANDLE_OP_RESERVE_IN 3 /* entry in process `target_pid` (duplication) */
+#define GB_HANDLE_OP_QUERY      4 /* kind of an entry */
+
+#define GB_HANDLE_KIND_NONE   0
+#define GB_HANDLE_KIND_GBEXEC 1
+#define GB_HANDLE_KIND_KERNEL 2
+
+struct gb_handle_op {
+	__u32 op;
+	__u32 attributes; /* OBJ_INHERIT */
+	__u64 handle;     /* in/out */
+	__u32 target_pid;
+	__u32 access;
+	__s32 nt_status;  /* out */
+	__u32 kind;       /* out */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER    _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS     _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -173,5 +197,6 @@ struct gb_load_image_set {
 #define GLASSBONE_IOC_NT_SYSCALL       _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
 #define GLASSBONE_IOC_REGISTER_PROCESS _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
 #define GLASSBONE_IOC_LOAD_IMAGE_SET   _IOWR(GLASSBONE_IOC_MAGIC, 7, struct gb_load_image_set)
+#define GLASSBONE_IOC_HANDLE           _IOWR(GLASSBONE_IOC_MAGIC, 8, struct gb_handle_op)
 
 #endif /* _GLASSBONE_UAPI_H */
