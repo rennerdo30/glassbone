@@ -16,6 +16,7 @@
 #include "driver_host.h"
 #include "nt_exports.h"
 #include "nt_syscall.h"
+#include "win_fpu.h"
 
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
@@ -354,13 +355,22 @@ static int __init glassbone_init(void)
 {
 	int rc;
 
-	rc = gb_driver_host_init();
+	/* Before any Windows code runs */
+	rc = gb_wfpu_init();
 	if (rc)
 		return rc;
+
+	rc = gb_driver_host_init();
+	if (rc) {
+		gb_wfpu_exit_module();
+		return rc;
+	}
 
 	rc = misc_register(&gb_misc_dev);
 	if (rc) {
 		pr_err("glassbone: misc_register failed (%d)\n", rc);
+		gb_driver_host_exit();
+		gb_wfpu_exit_module();
 		return rc;
 	}
 
@@ -372,6 +382,7 @@ static void __exit glassbone_exit(void)
 {
 	misc_deregister(&gb_misc_dev);
 	gb_driver_host_exit();
+	gb_wfpu_exit_module();
 	pr_info("glassbone: unloaded cleanly\n");
 }
 

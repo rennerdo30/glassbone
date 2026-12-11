@@ -6960,7 +6960,8 @@ static BOOLEAN NTAPI nt_ExDeleteTimer(PVOID timer, BOOLEAN cancel,
 		gb_timer_delete_sync(&et->ltimer);
 		cancel_work_sync(&et->work);
 		if (params && params->DeleteCallback)
-			params->DeleteCallback(params->DeleteContext);
+			gb_win64_call1((void *)params->DeleteCallback,
+				       (u64)(uintptr_t)params->DeleteContext);
 		kfree(et);
 	}
 	return was_active ? 1 : 0;

@@ -42,6 +42,8 @@ DECLSPEC_IMPORT NTSTATUS NTAPI KeWaitForSingleObject(PVOID object, ULONG reason,
 DECLSPEC_IMPORT void NTAPI KeStackAttachProcess(PEPROCESS process, PKAPC_STATE state);
 DECLSPEC_IMPORT void NTAPI KeUnstackDetachProcess(PKAPC_STATE state);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwClose(HANDLE handle);
+DECLSPEC_IMPORT NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable,
+						     PLARGE_INTEGER interval);
 DECLSPEC_IMPORT PEPROCESS PsInitialSystemProcess;
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
@@ -132,6 +134,32 @@ static void check_gs(void)
 	__asm__ volatile("movq %%gs:0x30, %%rdi\n\tmovq %%rdi, %0" : "=m"(value) : : "rdi");
 	check(value == (uint64_t)(uintptr_t)PsGetThreadTeb((PETHREAD)(uintptr_t)thread),
 	      "gs:[0x30] is the TEB");
+}
+
+/* 10 ms, relative (negative) in 100 ns units */
+#define SLEEP_INTERVAL (-100000LL)
+#define SLEEP_ROUNDS   20
+
+/*
+ * xmm6 is callee-saved in the Windows x64 ABI: it must survive calls that
+ * sleep, while other tasks run SIMD code on the same CPU.
+ */
+static void check_fpu(void)
+{
+	static const uint64_t pattern[2] = { 0x0123456789abcdefULL, 0xfedcba9876543210ULL };
+	uint64_t seen[2] = { 0, 0 };
+	LARGE_INTEGER interval;
+	int round, intact = 1;
+
+	interval.QuadPart = SLEEP_INTERVAL;
+	for (round = 0; round < SLEEP_ROUNDS; round++) {
+		__asm__ volatile("movdqu %0, %%xmm6" : : "m"(pattern) : "xmm6");
+		KeDelayExecutionThread(KernelMode, 0, &interval);
+		__asm__ volatile("movdqu %%xmm6, %0" : "=m"(seen));
+		if (seen[0] != pattern[0] || seen[1] != pattern[1])
+			intact = 0;
+	}
+	check(intact, "xmm6 survives sleeps while other tasks use SIMD");
 }
 
 static void check_current(void)
@@ -239,6 +267,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv_obj, PUNICODE_STRING reg_path)
 	drv_obj->DriverUnload = PsCheckUnload;
 	check_current();
 	check_gs();
+	check_fpu();
 	check_system();
 	check_system_thread();
 	DbgPrint("ps_check.sys: %d failures\n", g_failures);

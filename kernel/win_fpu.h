@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Floating-point/SIMD state of Windows kernel code running in Linux ring 0.
+ *
+ * Windows x64 kernel code uses SSE freely (xmm6-15 are callee-saved) and may
+ * be preempted, sleep or take page faults while values live in xmm registers.
+ * Linux does not preserve kernel-mode FPU registers across those events, so
+ * every task running Windows code gets its own FPU context: entering Windows
+ * code moves the task's user FPU state to memory, marks the CPU's kernel FPU
+ * as in use (interrupt-context FPU users fall back to integer code), and a
+ * preempt notifier saves and restores the Windows registers when the task is
+ * switched out and back in.
+ */
+#ifndef _GLASSBONE_WIN_FPU_H
+#define _GLASSBONE_WIN_FPU_H
+
+#include <linux/types.h>
+#include <linux/preempt.h>
+
+/* XSAVE area for x87, SSE and AVX (legacy 512 + header 64 + AVX 256), rounded up */
+#define GB_WFPU_AREA_SIZE 1024
+
+/* Per-thread context, embedded in the thread object (nt_ps.c) */
+struct gb_wfpu_thread {
+	struct preempt_notifier notifier;
+	unsigned int            depth;   /* nesting of Windows calls in task context */
+	u8                      area[GB_WFPU_AREA_SIZE] __aligned(64);
+};
+
+/* What one entry did, so the matching exit can undo it */
+struct gb_wfpu_frame {
+	u8 mode;
+	u8 irq_slot;
+};
+
+int  gb_wfpu_init(void);
+void gb_wfpu_exit_module(void);
+
+void gb_wfpu_enter(struct gb_wfpu_frame *frame);
+void gb_wfpu_leave(struct gb_wfpu_frame *frame);
+
+#endif /* _GLASSBONE_WIN_FPU_H */

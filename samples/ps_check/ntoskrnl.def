@@ -21,4 +21,5 @@ EXPORTS
     KeStackAttachProcess
     KeUnstackDetachProcess
     ZwClose
+    KeDelayExecutionThread
     PsInitialSystemProcess DATA

@@ -27,6 +27,7 @@
 #include <linux/atomic.h>
 
 #include "nt_ps.h"
+#include "win_fpu.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -120,6 +121,7 @@ struct gb_ps_object {
 	struct gb_ps_object *reap_next;
 	bool                 is_process;
 	bool                 pid_hashed;
+	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
 };
@@ -510,6 +512,15 @@ PETHREAD gb_ps_current_thread(void)
 	if (likely(thread))
 		return (PETHREAD)thread->body;
 	return gb_ps_thread_of_task(current);
+}
+
+struct gb_wfpu_thread *gb_ps_current_wfpu(void)
+{
+	PETHREAD thread = gb_ps_current_thread();
+
+	if (!thread)
+		return NULL;
+	return &container_of((u8 *)thread, struct gb_ps_object, body[0])->wfpu;
 }
 
 /* Like PsGetCurrentProcess: the process the thread is attached to */

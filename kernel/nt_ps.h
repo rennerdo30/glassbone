@@ -127,6 +127,9 @@ void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 /* Fills in the Windows identity of the calling process after gbexec registered it. */
 void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_name);
 
+/* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
+struct gb_wfpu_thread *gb_ps_current_wfpu(void);
+
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);
 

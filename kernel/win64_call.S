@@ -15,11 +15,11 @@
 	.text
 
 /*
- * u64 gb_win64_call4(void *fn, u64 a1, u64 a2, u64 a3, u64 a4)
+ * u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4)
  *   SysV in:  %rdi=fn, %rsi=a1, %rdx=a2, %rcx=a3, %r8=a4
  *   Win64 out: %rcx=a1, %rdx=a2, %r8=a3, %r9=a4, [rsp+0..32)=home space
  */
-SYM_FUNC_START(gb_win64_call4)
+SYM_FUNC_START(gb_win64_call4_raw)
 	pushq	%rbp
 	movq	%rsp, %rbp
 	andq	$-16, %rsp
@@ -32,14 +32,14 @@ SYM_FUNC_START(gb_win64_call4)
 	movq	%rbp, %rsp
 	popq	%rbp
 	RET
-SYM_FUNC_END(gb_win64_call4)
+SYM_FUNC_END(gb_win64_call4_raw)
 
 /*
- * u64 gb_win64_call6(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
+ * u64 gb_win64_call6_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
  *   SysV in:  %rdi=fn, %rsi=a1, %rdx=a2, %rcx=a3, %r8=a4, %r9=a5, 16(%rbp)=a6
  *   Win64 out: %rcx=a1, %rdx=a2, %r8=a3, %r9=a4, 32(%rsp)=a5, 40(%rsp)=a6
  */
-SYM_FUNC_START(gb_win64_call6)
+SYM_FUNC_START(gb_win64_call6_raw)
 	pushq	%rbp
 	movq	%rsp, %rbp
 	andq	$-16, %rsp
@@ -55,4 +55,4 @@ SYM_FUNC_START(gb_win64_call6)
 	movq	%rbp, %rsp
 	popq	%rbp
 	RET
-SYM_FUNC_END(gb_win64_call6)
+SYM_FUNC_END(gb_win64_call6_raw)
