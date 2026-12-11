@@ -24,6 +24,7 @@
 #include <asm/tlbflush.h>
 
 #include "driver_host.h"
+#include "gs_fixup.h"
 #include "pe_loader.h"
 #include "nt_exports.h"
 
@@ -575,9 +576,15 @@ static int gb_exec_mem_init(void)
 	return 0;
 }
 
+/* An image allocation: SizeOfImage, then the page of GS stubs (gs_fixup.c). */
 static void *gb_image_alloc(size_t size)
 {
-	return vzalloc(PAGE_ALIGN(size));
+	return vzalloc(PAGE_ALIGN(size) + GB_GS_STUB_AREA_SIZE);
+}
+
+static u8 *gb_image_gs_stubs(u8 *base, u32 image_size)
+{
+	return base + PAGE_ALIGN(image_size);
 }
 
 static int gb_image_protect_wx(u8 *base, u32 image_size)
@@ -657,12 +664,21 @@ static int gb_image_protect_wx(u8 *base, u32 image_size)
 	}
 
 	kvfree(page_flags);
+	if (!rc) {
+		unsigned long stubs = (unsigned long)gb_image_gs_stubs(base, image_size);
+		int stub_pages = GB_GS_STUB_AREA_SIZE / PAGE_SIZE;
+
+		rc = gb_set_mem_ro(stubs, stub_pages);
+		if (!rc)
+			rc = gb_set_mem_x(stubs, stub_pages);
+	}
 	return rc;
 }
 
+/* Frees an image allocation (gb_image_alloc) of an image of SizeOfImage `size`. */
 static void gb_exec_free(void *mem, size_t size)
 {
-	size_t aligned = PAGE_ALIGN(size);
+	size_t aligned = PAGE_ALIGN(size) + GB_GS_STUB_AREA_SIZE;
 	int numpages = (int)(aligned >> PAGE_SHIFT);
 
 	if (!mem)
@@ -1229,6 +1245,15 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 		return rc;
 	}
 
+	rc = gb_gs_fixup_image(drv->image_base, meta.size_of_image,
+			       gb_image_gs_stubs(drv->image_base, meta.size_of_image), drv->name);
+	if (rc < 0) {
+		pr_err("glassbone: binding the GS reads of '%s' failed (%d)\n", drv->name, rc);
+		free_driver_locked(drv);
+		mutex_unlock(&gb_host_lock);
+		return rc;
+	}
+
 	/* Initialize /GS __security_cookie from LOAD_CONFIG before locking pages */
 	gb_pe_init_security_cookie(drv->image_base, meta.size_of_image,
 				   (u64)(uintptr_t)drv->image_base,
@@ -1421,6 +1446,9 @@ static struct gb_loaded_driver *gb_map_set_image(const struct gb_image_set_entry
 	    gb_pe_map_sections(raw, ent->image_size, drv->image_base, meta.size_of_image) ||
 	    gb_pe_apply_relocations(drv->image_base, meta.size_of_image, meta.preferred_base,
 				    (u64)(uintptr_t)drv->image_base) ||
+	    gb_gs_fixup_image(drv->image_base, meta.size_of_image,
+			      gb_image_gs_stubs(drv->image_base, meta.size_of_image),
+			      drv->name) < 0 ||
 	    gb_setup_driver_names(drv)) {
 		pr_err("glassbone: mapping '%s' failed\n", ent->name);
 		free_driver_locked(drv);

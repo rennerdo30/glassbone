@@ -9,6 +9,7 @@ EXPORTS
     PsGetProcessId
     PsGetThreadProcess
     PsIsSystemThread
+    PsGetThreadTeb
     PsGetThreadExitStatus
     PsLookupProcessByProcessId
     PsLookupThreadByThreadId

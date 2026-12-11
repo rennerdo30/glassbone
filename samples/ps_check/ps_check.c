@@ -23,6 +23,7 @@ DECLSPEC_IMPORT HANDLE NTAPI PsGetThreadId(PETHREAD thread);
 DECLSPEC_IMPORT HANDLE NTAPI PsGetProcessId(PEPROCESS process);
 DECLSPEC_IMPORT PEPROCESS NTAPI PsGetThreadProcess(PETHREAD thread);
 DECLSPEC_IMPORT BOOLEAN NTAPI PsIsSystemThread(PETHREAD thread);
+DECLSPEC_IMPORT PVOID NTAPI PsGetThreadTeb(PETHREAD thread);
 DECLSPEC_IMPORT NTSTATUS NTAPI PsGetThreadExitStatus(PETHREAD thread);
 DECLSPEC_IMPORT NTSTATUS NTAPI PsLookupProcessByProcessId(HANDLE id, PEPROCESS *process);
 DECLSPEC_IMPORT NTSTATUS NTAPI PsLookupThreadByThreadId(HANDLE id, PETHREAD *thread);
@@ -61,8 +62,18 @@ DECLSPEC_IMPORT PEPROCESS PsInitialSystemProcess;
 
 #define FIELD(obj, off, type) (*(type *)((uint8_t *)(obj) + (off)))
 
+/* KeGetCurrentThread() as the WDK inlines it */
+static inline PETHREAD gs_current_thread(void)
+{
+	PETHREAD thread;
+
+	__asm__ volatile("movq %%gs:0x188, %0" : "=r"(thread));
+	return thread;
+}
+
 struct worker_report {
 	PETHREAD  thread;
+	PETHREAD  gs_thread;
 	PEPROCESS process;
 	HANDLE    process_id;
 	BOOLEAN   system_thread;
@@ -84,11 +95,43 @@ static void NTAPI Worker(PVOID context)
 	struct worker_report *report = context;
 
 	report->thread = PsGetCurrentThread();
+	report->gs_thread = gs_current_thread();
 	report->process = PsGetCurrentProcess();
 	report->process_id = PsGetCurrentProcessId();
 	report->system_thread = PsIsSystemThread(report->thread);
 	report->previous_mode = FIELD(report->thread, KTHREAD_PREVIOUS_MODE, KPROCESSOR_MODE);
 	PsTerminateSystemThread(TEST_EXIT_STATUS);
+}
+
+#define CANARY_RCX 0x1111111111111111ULL
+#define CANARY_RDX 0x2222222222222222ULL
+
+/* The loader rewrites gs:[0x188] / gs:[0x30] reads; check every register path. */
+static void check_gs(void)
+{
+	uint64_t thread = (uint64_t)(uintptr_t)PsGetCurrentThread();
+	uint64_t rcx = CANARY_RCX, rdx = CANARY_RDX, value = 0;
+	unsigned char zero_flag = 0;
+
+	__asm__ volatile("movq %%gs:0x188, %%rax\n\tmovq %%rax, %0" : "=m"(value) : : "rax");
+	check(value == thread, "gs:[0x188] into rax");
+	__asm__ volatile("cmp %%rcx, %%rcx\n\t"
+			 "movq %%gs:0x188, %%rbx\n\t"
+			 "sete %%al\n\t"
+			 "movb %%al, %1\n\t"
+			 "movq %%rbx, %0"
+			 : "=m"(value), "=m"(zero_flag), "+c"(rcx), "+d"(rdx)
+			 : : "rax", "rbx", "cc");
+	check(value == thread, "gs:[0x188] into rbx");
+	check(zero_flag == 1, "a gs read keeps the flags");
+	check(rcx == CANARY_RCX && rdx == CANARY_RDX, "a gs read keeps the other registers");
+	__asm__ volatile("movq %%gs:0x188, %%r11\n\tmovq %%r11, %0" : "=m"(value) : : "r11");
+	check(value == thread, "gs:[0x188] into r11");
+	__asm__ volatile("movq %%gs:0x188, %%r14\n\tmovq %%r14, %0" : "=m"(value) : : "r14");
+	check(value == thread, "gs:[0x188] into r14");
+	__asm__ volatile("movq %%gs:0x30, %%rdi\n\tmovq %%rdi, %0" : "=m"(value) : : "rdi");
+	check(value == (uint64_t)(uintptr_t)PsGetThreadTeb((PETHREAD)(uintptr_t)thread),
+	      "gs:[0x30] is the TEB");
 }
 
 static void check_current(void)
@@ -171,6 +214,7 @@ static void check_system_thread(void)
 		check(KeWaitForSingleObject(thread, WAIT_EXECUTIVE, KernelMode, 0, NULL) ==
 		      STATUS_SUCCESS, "KeWaitForSingleObject(thread)");
 		check(g_worker.thread == thread, "the thread object is the thread's PsGetCurrentThread");
+		check(g_worker.gs_thread == thread, "gs:[0x188] in a system thread");
 		check(PsGetThreadExitStatus(thread) == TEST_EXIT_STATUS, "PsGetThreadExitStatus");
 		check(cid.UniqueThread == PsGetThreadId(thread), "CLIENT_ID.UniqueThread");
 		ObfDereferenceObject(thread);
@@ -194,6 +238,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv_obj, PUNICODE_STRING reg_path)
 
 	drv_obj->DriverUnload = PsCheckUnload;
 	check_current();
+	check_gs();
 	check_system();
 	check_system_thread();
 	DbgPrint("ps_check.sys: %d failures\n", g_failures);
