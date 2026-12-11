@@ -24,6 +24,7 @@ fn usage(prog: &str) {
          \x20 {prog} list\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
+         \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
          \x20 {prog} register-binfmt <path-to-gbexec>\n\
          \x20 {prog} unregister-binfmt"
     );
@@ -200,9 +201,16 @@ fn cmd_ioctl(device: &str, code_str: &str, payload: Option<&str>) -> Result<(), 
     Ok(())
 }
 
+/// `import-iso`: take Windows from the user's own installation media.
+///
+/// Default: the System32 DLLs (core set, or every DLL with `--full`) into `<dest>/System32`.
+/// `--image`: apply the complete Windows image (the whole drive: Windows with its setup
+/// programs and registry hives, Program Files, ProgramData, Users) into `<dest>`, so the
+/// image can finish its own setup under glassbone. The sysroot is then `<dest>/Windows`.
 fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String> {
     let mut index = "1".to_string();
     let mut full = false;
+    let mut image = false;
     let mut i = 0;
     while i < extra.len() {
         match extra[i].as_str() {
@@ -214,6 +222,10 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
                 full = true;
                 i += 1;
             }
+            "--image" => {
+                image = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -223,7 +235,12 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
         return Err(format!("source not found: {src}"));
     }
     let out_sys32 = Path::new(dest).join("System32");
-    fs::create_dir_all(&out_sys32).map_err(|e| format!("create {}: {e}", out_sys32.display()))?;
+    let out_dir = if image {
+        PathBuf::from(dest)
+    } else {
+        out_sys32.clone()
+    };
+    fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
     let is_iso = src_path
         .extension()
@@ -261,23 +278,29 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
         src_path.to_path_buf()
     };
 
-    let mut cmd = Command::new("wimextract");
+    let tool = if image { "wimapply" } else { "wimextract" };
+    let mut cmd = Command::new(tool);
     cmd.arg(&wim_path).arg(&index);
-    if full {
-        cmd.arg("/Windows/System32/*.dll");
+    if image {
+        // The whole image, as Windows setup lays it onto the system drive.
+        cmd.arg(&out_dir).arg("--no-acls");
     } else {
-        cmd.args([
-            "/Windows/System32/ntdll.dll",
-            "/Windows/System32/kernelbase.dll",
-            "/Windows/System32/KernelBase.dll",
-            "/Windows/System32/kernel32.dll",
-            "/Windows/System32/ucrtbase.dll",
-            "/Windows/System32/msvcrt.dll",
-        ]);
+        if full {
+            cmd.arg("/Windows/System32/*.dll");
+        } else {
+            cmd.args([
+                "/Windows/System32/ntdll.dll",
+                "/Windows/System32/kernelbase.dll",
+                "/Windows/System32/KernelBase.dll",
+                "/Windows/System32/kernel32.dll",
+                "/Windows/System32/ucrtbase.dll",
+                "/Windows/System32/msvcrt.dll",
+            ]);
+        }
+        cmd.arg(format!("--dest-dir={}", out_dir.display()))
+            .arg("--no-acls")
+            .arg("--nullglob");
     }
-    cmd.arg(format!("--dest-dir={}", out_sys32.display()))
-        .arg("--no-acls")
-        .arg("--nullglob");
 
     let status = cmd.status();
     if let Some(mnt) = mounted_dir {
@@ -285,16 +308,25 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
         let _ = fs::remove_dir(&mnt);
     }
 
-    let status = status.map_err(|e| format!("failed to run wimextract (install wimlib): {e}"))?;
+    let status = status.map_err(|e| format!("failed to run {tool} (install wimlib): {e}"))?;
     if !status.success() {
-        return Err(format!("wimextract exited with {status}"));
+        return Err(format!("{tool} exited with {status}"));
     }
 
-    println!(
-        "imported Windows System32 DLLs -> {} (use GLASSBONE_SYSROOT={})",
-        out_sys32.display(),
-        out_sys32.display()
-    );
+    if image {
+        let sysroot = out_dir.join("Windows").join("System32");
+        println!(
+            "applied the Windows image -> {} (use GLASSBONE_SYSROOT={})",
+            out_dir.display(),
+            sysroot.display()
+        );
+    } else {
+        println!(
+            "imported Windows System32 DLLs -> {} (use GLASSBONE_SYSROOT={})",
+            out_sys32.display(),
+            out_sys32.display()
+        );
+    }
     Ok(())
 }
 
