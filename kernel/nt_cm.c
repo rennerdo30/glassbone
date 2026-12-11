@@ -451,26 +451,80 @@ static u32 gb_cm_virtual_child_count(const struct gb_cm_key *k)
 	return i;
 }
 
-/* Whether the hive copy of child `name` of key `k` is visible */
-static bool gb_cm_hive_child_visible(const struct gb_cm_key *k, const WCHAR *name, size_t n)
+/* Whether the hive copy of child `name` of key `k` is visible; `scratch` holds GB_CM_MAX_PATH */
+static bool gb_cm_hive_child_visible(const struct gb_cm_key *k, const WCHAR *name, size_t n,
+				     WCHAR *scratch)
 {
-	WCHAR *path = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
-	bool visible = false;
-
-	if (path && k->chars + 1 + n < GB_CM_MAX_PATH) {
-		memcpy(path, k->path, k->chars * sizeof(WCHAR));
-		path[k->chars] = '\\';
-		memcpy(path + k->chars + 1, name, n * sizeof(WCHAR));
-		visible = !gb_cmo_key_masked(path, k->chars + 1 + n);
-	}
-	kfree(path);
-	return visible;
+	if (k->chars + 1 + n >= GB_CM_MAX_PATH)
+		return false;
+	memcpy(scratch, k->path, k->chars * sizeof(WCHAR));
+	scratch[k->chars] = '\\';
+	memcpy(scratch + k->chars + 1, name, n * sizeof(WCHAR));
+	/* k resolved through the hive, so neither it nor an ancestor is deleted */
+	return !gb_cmo_key_masked_self(scratch, k->chars + 1 + n);
 }
 
-/* Subkey `index` of a key: visible hive subkeys, then keys only the overlay has. */
-static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
+/* One pass over the hive subkeys of a key some of whose children were deleted */
+struct gb_cm_visible_walk {
+	const struct gb_cm_key *k;
+	WCHAR                  *scratch;
+	WCHAR                  *name;      /* out: the name of subkey `want` */
+	size_t                  chars;
+	u32                     want;      /* U32_MAX: count only */
+	u32                     seen;      /* visible subkeys so far */
+	u32                     max_name;  /* bytes */
+};
+
+static bool gb_cm_visit_visible(const struct gb_hive *h, u32 sub, u32 index, void *ctx)
 {
-	u32 i, seen = 0;
+	struct gb_cm_visible_walk *w = ctx;
+
+	w->chars = gb_hive_key_name(h, sub, w->name, GB_CM_MAX_NAME);
+	if (!gb_cm_hive_child_visible(w->k, w->name, w->chars, w->scratch))
+		return false;
+	w->max_name = max_t(u32, w->max_name, (u32)(w->chars * sizeof(WCHAR)));
+	return w->seen++ == w->want;
+}
+
+/* Hive subkeys of `k` that a deletion does not hide; with `name`, finds the `index`th */
+static u32 gb_cm_hive_children(const struct gb_cm_key *k, u32 index, WCHAR *name,
+			       size_t *chars, u32 *max_name, WCHAR *scratch, bool *found)
+{
+	u32 n = k->cell != GB_HCELL_NIL ? gb_hive_subkey_count(k->hive, k->cell) : 0;
+	struct gb_cm_visible_walk w = { .k = k, .scratch = scratch, .name = name, .want = index };
+
+	*found = false;
+	if (!n)
+		return 0;
+	/* Without deleted children the hive's list is the answer, by index */
+	if (!gb_cmo_children_masked(k->path, k->chars) && (!max_name || index != U32_MAX)) {
+		if (index < n) {
+			u32 sub = gb_hive_subkey_at(k->hive, k->cell, index);
+
+			if (sub == GB_HCELL_NIL)
+				return n;
+			*chars = gb_hive_key_name(k->hive, sub, name, GB_CM_MAX_NAME);
+			*found = true;
+		}
+		return n;
+	}
+	*found = gb_hive_walk_subkeys(k->hive, k->cell, gb_cm_visit_visible, &w) != GB_HCELL_NIL;
+	if (*found)
+		*chars = w.chars;
+	if (max_name)
+		*max_name = w.max_name;
+	return w.seen;
+}
+
+/*
+ * Subkey `index` of a key: visible hive subkeys, then keys only the overlay has.
+ * `scratch` holds GB_CM_MAX_PATH characters.
+ */
+static bool gb_cm_subkey_at_buf(const struct gb_cm_key *k, u32 index, WCHAR *name,
+				size_t *chars, WCHAR *scratch)
+{
+	u32 i, seen;
+	bool found;
 
 	if (!k->hive) {
 		u32 virt = gb_cm_virtual_child_count(k), j;
@@ -492,24 +546,14 @@ static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, s
 		}
 		return false;
 	}
-	if (k->cell != GB_HCELL_NIL) {
-		for (i = 0;; i++) {
-			u32 sub = gb_hive_subkey_at(k->hive, k->cell, i);
-
-			if (sub == GB_HCELL_NIL)
-				break;
-			*chars = gb_hive_key_name(k->hive, sub, name, GB_CM_MAX_NAME);
-			if (!gb_cm_hive_child_visible(k, name, *chars))
-				continue;
-			if (seen++ == index)
-				return true;
-		}
-	}
+	seen = gb_cm_hive_children(k, index, name, chars, NULL, scratch, &found);
+	if (found)
+		return true;
 	for (i = 0; gb_cmo_child_at(k->path, k->chars, i, name, chars); i++) {
 		/* children the hive lists already were counted above */
 		if (k->cell != GB_HCELL_NIL &&
 		    gb_hive_find_subkey(k->hive, k->cell, name, *chars) != GB_HCELL_NIL &&
-		    gb_cm_hive_child_visible(k, name, *chars))
+		    gb_cm_hive_child_visible(k, name, *chars, scratch))
 			continue;
 		if (seen++ == index)
 			return true;
@@ -517,17 +561,45 @@ static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, s
 	return false;
 }
 
+static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
+{
+	WCHAR *scratch = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	bool ok = scratch && gb_cm_subkey_at_buf(k, index, name, chars, scratch);
+
+	kfree(scratch);
+	return ok;
+}
+
 static u32 gb_cm_subkey_count(const struct gb_cm_key *k, u32 *max_name)
 {
+	WCHAR *scratch = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
 	WCHAR name[GB_CM_MAX_NAME];
 	size_t chars;
-	u32 n = 0;
+	u32 n = 0, i;
+	bool found;
 
 	*max_name = 0;
-	while (gb_cm_subkey_at(k, n, name, &chars)) {
+	if (!scratch)
+		return 0;
+	if (!k->hive) {
+		while (gb_cm_subkey_at_buf(k, n, name, &chars, scratch)) {
+			*max_name = max_t(u32, *max_name, (u32)(chars * sizeof(WCHAR)));
+			n++;
+		}
+		kfree(scratch);
+		return n;
+	}
+	/* One pass over the hive's subkeys, then the keys only the overlay has */
+	n = gb_cm_hive_children(k, U32_MAX, name, &chars, max_name, scratch, &found);
+	for (i = 0; gb_cmo_child_at(k->path, k->chars, i, name, &chars); i++) {
+		if (k->cell != GB_HCELL_NIL &&
+		    gb_hive_find_subkey(k->hive, k->cell, name, chars) != GB_HCELL_NIL &&
+		    gb_cm_hive_child_visible(k, name, chars, scratch))
+			continue;
 		*max_name = max_t(u32, *max_name, (u32)(chars * sizeof(WCHAR)));
 		n++;
 	}
+	kfree(scratch);
 	return n;
 }
 
@@ -610,8 +682,17 @@ static bool gb_cm_value_at(const struct gb_cm_key *k, u32 index, struct gb_cm_va
 {
 	struct gb_cmo_value_ref r;
 	struct gb_hive_value hv;
-	u32 own = gb_cmo_value_count(k->path, k->chars), i, seen = own;
+	u32 own, i, seen;
 
+	/* The overlay leaves the key's values alone: the hive's list is the answer, by index */
+	if (!gb_cmo_value_entries(k->path, k->chars)) {
+		if (k->cell == GB_HCELL_NIL || !gb_hive_value_at(k->hive, k->cell, index, &hv))
+			return false;
+		gb_cm_value_from_hive(out, &hv);
+		return true;
+	}
+	own = gb_cmo_value_count(k->path, k->chars);
+	seen = own;
 	if (index < own && gb_cmo_value_at(k->path, k->chars, index, &r)) {
 		gb_cm_value_from_overlay(out, &r);
 		return true;
@@ -669,8 +750,11 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		class_len = 0;
 	/* The hive's time until the overlay changed the key */
 	info.last_write = max(info.last_write, gb_cmo_key_time(k->path, k->chars));
-	info.subkeys = gb_cm_subkey_count(k, &max_name);
-	info.max_name = max_name;
+	/* Only the full and cached records report counts; the others skip the walk */
+	if (klass == GB_KEY_FULL || klass == GB_KEY_CACHED) {
+		info.subkeys = gb_cm_subkey_count(k, &max_name);
+		info.max_name = max_name;
+	}
 	if (k->hive && (klass == GB_KEY_FULL || klass == GB_KEY_CACHED)) {
 		v = kmalloc(sizeof(*v), GFP_KERNEL);
 		if (!v)

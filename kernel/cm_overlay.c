@@ -63,6 +63,8 @@ struct gb_cmo_key {
 	u16               class_len;
 	u8               *klass;
 	u32               live_values;
+	u32               value_entries;   /* values set or deleted here (the list's length) */
+	u32               masked_children; /* children whose hive copy a deletion hides */
 	struct list_head  values;
 	struct list_head  children;    /* keys created below this one */
 	u32               child_count;
@@ -365,7 +367,15 @@ static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
 	list_for_each_entry_safe(v, tmp, &k->values, link)
 		gb_cmo_free_value(v);
 	k->live_values = 0;
+	k->value_entries = 0;
 	k->created = false;
+	if (!k->masked) {
+		size_t pn = gb_cmo_parent_len(p, n);
+		struct gb_cmo_key *parent = pn ? gb_cmo_get(p, pn) : NULL;
+
+		if (parent)
+			parent->masked_children++;
+	}
 	k->masked = true;
 	gb_cmo_any_mask = true;
 	kfree(k->klass);
@@ -406,6 +416,7 @@ static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_
 		v->name_chars = (u16)nn;
 		v->deleted = true;
 		list_add_tail(&v->link, &k->values);
+		k->value_entries++;
 	}
 	if (v->deleted && !deleted)
 		k->live_values++;
@@ -437,6 +448,33 @@ bool gb_cmo_key_masked(const WCHAR *p, size_t n)
 		n = gb_cmo_parent_len(p, n);
 	}
 	return false;
+}
+
+bool gb_cmo_key_masked_self(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k;
+
+	if (!gb_cmo_any_mask)
+		return false;
+	k = gb_cmo_find(p, n);
+	return k && k->masked;
+}
+
+bool gb_cmo_children_masked(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k;
+
+	if (!gb_cmo_any_mask)
+		return false;
+	k = gb_cmo_find(p, n);
+	return k && k->masked_children;
+}
+
+u32 gb_cmo_value_entries(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k ? k->value_entries : 0;
 }
 
 bool gb_cmo_key_created(const WCHAR *p, size_t n)

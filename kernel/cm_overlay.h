@@ -44,6 +44,12 @@ int  gb_cmo_import_journal(const char *path, unsigned int *imported);
 
 /* The key's hive copy is hidden by a deletion of it or an ancestor. */
 bool gb_cmo_key_masked(const WCHAR *path, size_t chars);
+/* The key itself was deleted (its ancestors are not looked at). */
+bool gb_cmo_key_masked_self(const WCHAR *path, size_t chars);
+/* Some child of the key was deleted, so its hive subkeys need a visibility check. */
+bool gb_cmo_children_masked(const WCHAR *path, size_t chars);
+/* Values of the key the overlay sets or deletes; 0: the hive's values are the key's. */
+u32  gb_cmo_value_entries(const WCHAR *path, size_t chars);
 /* The key exists in the overlay (created and not deleted since). */
 bool gb_cmo_key_created(const WCHAR *path, size_t chars);
 /* The key was created volatile (its changes are not journaled) */

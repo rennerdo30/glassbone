@@ -281,7 +281,6 @@ static u32 gb_hive_walk_list(const struct gb_hive *h, u32 list, int depth, u32 *
 struct gb_find_ctx {
 	const WCHAR *name;
 	size_t       chars;
-	u32          want_index;
 };
 
 static bool gb_visit_name(const struct gb_hive *h, u32 nk, u32 index, void *ctx)
@@ -299,33 +298,183 @@ static bool gb_visit_name(const struct gb_hive *h, u32 nk, u32 index, void *ctx)
 			       f->name, f->chars);
 }
 
-static bool gb_visit_index(const struct gb_hive *h, u32 nk, u32 index, void *ctx)
+/*
+ * A name lookup reads a key cell only for entries whose list hint can match:
+ * "lh" lists keep a hash of the upcased name (h = h * 37 + c), "lf" lists the
+ * first four characters. Hints are used for ASCII names only, where upcasing
+ * is exact; other names are compared in full.
+ */
+#define GB_LH_HASH_MUL  37U
+#define GB_LF_HINT_LEN  4
+
+struct gb_lookup {
+	const WCHAR *name;
+	size_t       chars;
+	bool         hinted;  /* the name is ASCII: hints are reliable */
+	u32          hash;
+};
+
+static bool gb_lf_hint_differs(const u8 *hint, const struct gb_lookup *q)
 {
-	return index == ((struct gb_find_ctx *)ctx)->want_index;
+	size_t i;
+
+	for (i = 0; i < GB_LF_HINT_LEN && i < q->chars; i++)
+		if (hint[i] && gb_upcase(hint[i]) != gb_upcase(q->name[i]))
+			return true;
+	return false;
+}
+
+static bool gb_name_matches(const struct gb_hive *h, u32 nk, const struct gb_lookup *q)
+{
+	struct gb_find_ctx f = { .name = q->name, .chars = q->chars };
+
+	return gb_visit_name(h, nk, 0, &f);
+}
+
+static u32 gb_hive_find_in_list(const struct gb_hive *h, u32 list, int depth,
+				const struct gb_lookup *q)
+{
+	u32 sz, count, i, cell;
+	const u8 *c;
+
+	if (depth > GB_LIST_MAX_DEPTH)
+		return GB_HCELL_NIL;
+	c = gb_cell(h, list, &sz);
+	if (!c || sz < 4)
+		return GB_HCELL_NIL;
+	count = gb_u16(c, sz, 2);
+	if (c[0] == 'r' && c[1] == 'i') {
+		for (i = 0; i < count; i++) {
+			cell = gb_hive_find_in_list(h, gb_u32(c, sz, 4 + i * 4, GB_HCELL_NIL),
+						    depth + 1, q);
+			if (cell != GB_HCELL_NIL)
+				return cell;
+		}
+		return GB_HCELL_NIL;
+	}
+	if (c[0] == 'l' && c[1] == 'i') {
+		for (i = 0; i < count; i++) {
+			cell = gb_u32(c, sz, 4 + i * 4, GB_HCELL_NIL);
+			if (gb_name_matches(h, cell, q))
+				return cell;
+		}
+		return GB_HCELL_NIL;
+	}
+	if (c[0] != 'l' || (c[1] != 'f' && c[1] != 'h'))
+		return GB_HCELL_NIL;
+	for (i = 0; i < count; i++) {
+		u32 off = 4 + i * 8;
+
+		if (off + 8 > sz)
+			break;
+		if (q->hinted &&
+		    (c[1] == 'h' ? gb_u32(c, sz, off + 4, 0) != q->hash :
+				   gb_lf_hint_differs(c + off + 4, q)))
+			continue;
+		cell = gb_u32(c, sz, off, GB_HCELL_NIL);
+		if (gb_name_matches(h, cell, q))
+			return cell;
+	}
+	return GB_HCELL_NIL;
 }
 
 u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars)
 {
-	struct gb_find_ctx f = { .name = name, .chars = chars };
+	struct gb_lookup q = { .name = name, .chars = chars, .hinted = true };
+	u32 sz;
+	size_t i;
+	const u8 *c = gb_nk(h, nk, &sz);
+
+	if (!c || !gb_u32(c, sz, GB_NK_SUBKEYS, 0))
+		return GB_HCELL_NIL;
+	for (i = 0; i < chars; i++) {
+		if (name[i] >= 0x80)
+			q.hinted = false;
+		q.hash = q.hash * GB_LH_HASH_MUL + gb_upcase(name[i]);
+	}
+	return gb_hive_find_in_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &q);
+}
+
+/* Entries of a subkey list (an "ri" list counts the entries of its sublists) */
+static u32 gb_hive_list_entries(const struct gb_hive *h, u32 list, int depth)
+{
+	u32 sz, count, i, total = 0;
+	const u8 *c;
+
+	if (depth > GB_LIST_MAX_DEPTH)
+		return 0;
+	c = gb_cell(h, list, &sz);
+	if (!c || sz < 4)
+		return 0;
+	count = gb_u16(c, sz, 2);
+	if (c[0] != 'r' || c[1] != 'i')
+		return count;
+	for (i = 0; i < count; i++)
+		total += gb_hive_list_entries(h, gb_u32(c, sz, 4 + i * 4, GB_HCELL_NIL), depth + 1);
+	return total;
+}
+
+/* Entry `index` of a subkey list: direct in lf/lh/li lists, by sublist sizes in ri lists */
+static u32 gb_hive_list_at(const struct gb_hive *h, u32 list, int depth, u32 index)
+{
+	u32 sz, count, i, step;
+	const u8 *c;
+
+	if (depth > GB_LIST_MAX_DEPTH)
+		return GB_HCELL_NIL;
+	c = gb_cell(h, list, &sz);
+	if (!c || sz < 4)
+		return GB_HCELL_NIL;
+	count = gb_u16(c, sz, 2);
+	if (c[0] == 'r' && c[1] == 'i') {
+		for (i = 0; i < count; i++) {
+			u32 sub = gb_u32(c, sz, 4 + i * 4, GB_HCELL_NIL);
+			u32 n = gb_hive_list_entries(h, sub, depth + 1);
+
+			if (index < n)
+				return gb_hive_list_at(h, sub, depth + 1, index);
+			index -= n;
+		}
+		return GB_HCELL_NIL;
+	}
+	if (c[0] == 'l' && (c[1] == 'f' || c[1] == 'h'))
+		step = 8;
+	else if (c[0] == 'l' && c[1] == 'i')
+		step = 4;
+	else
+		return GB_HCELL_NIL;
+	return index < count ? gb_u32(c, sz, 4 + index * step, GB_HCELL_NIL) : GB_HCELL_NIL;
+}
+
+u32 gb_hive_subkey_at(const struct gb_hive *h, u32 nk, u32 index)
+{
+	u32 sz;
+	const u8 *c = gb_nk(h, nk, &sz);
+
+	if (!c || index >= gb_u32(c, sz, GB_NK_SUBKEYS, 0))
+		return GB_HCELL_NIL;
+	return gb_hive_list_at(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, index);
+}
+
+u32 gb_hive_subkey_count(const struct gb_hive *h, u32 nk)
+{
+	u32 sz;
+	const u8 *c = gb_nk(h, nk, &sz);
+
+	return c ? gb_u32(c, sz, GB_NK_SUBKEYS, 0) : 0;
+}
+
+u32 gb_hive_walk_subkeys(const struct gb_hive *h, u32 nk,
+			 bool (*visit)(const struct gb_hive *h, u32 sub, u32 index, void *ctx),
+			 void *ctx)
+{
 	u32 sz, index = 0;
 	const u8 *c = gb_nk(h, nk, &sz);
 
 	if (!c || !gb_u32(c, sz, GB_NK_SUBKEYS, 0))
 		return GB_HCELL_NIL;
 	return gb_hive_walk_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &index,
-				 gb_visit_name, &f);
-}
-
-u32 gb_hive_subkey_at(const struct gb_hive *h, u32 nk, u32 index)
-{
-	struct gb_find_ctx f = { .want_index = index };
-	u32 sz, i = 0;
-	const u8 *c = gb_nk(h, nk, &sz);
-
-	if (!c || index >= gb_u32(c, sz, GB_NK_SUBKEYS, 0))
-		return GB_HCELL_NIL;
-	return gb_hive_walk_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &i,
-				 gb_visit_index, &f);
+				 visit, ctx);
 }
 
 static bool gb_hive_read_vk(const struct gb_hive *h, u32 vk, struct gb_hive_value *v)

@@ -52,6 +52,11 @@ size_t gb_hive_key_name(const struct gb_hive *h, u32 nk, WCHAR *buf, size_t cap)
 /* A subkey by name (case-insensitive) or index; GB_HCELL_NIL when absent */
 u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars);
 u32 gb_hive_subkey_at(const struct gb_hive *h, u32 nk, u32 index);
+u32 gb_hive_subkey_count(const struct gb_hive *h, u32 nk);
+/* Visits the subkeys in order until `visit` returns true; returns that subkey or GB_HCELL_NIL */
+u32 gb_hive_walk_subkeys(const struct gb_hive *h, u32 nk,
+			 bool (*visit)(const struct gb_hive *h, u32 sub, u32 index, void *ctx),
+			 void *ctx);
 /* A value by name (case-insensitive) or index */
 bool gb_hive_find_value(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars,
 			struct gb_hive_value *out);
