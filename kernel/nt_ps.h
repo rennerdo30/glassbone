@@ -34,7 +34,12 @@ struct gb_ps_layout {
 	u32 kthread_previous_mode;
 	u32 kthread_base_priority;
 	u32 kthread_priority;
+	u32 kthread_kernel_apc_disable;
+	u32 kthread_special_apc_disable;
 	u32 ethread_size;
+	u32 ethread_io_boost_count;
+	u32 ethread_kernel_stack_reference;
+	u32 ethread_win32k_priority_floor;
 	u32 ethread_create_time;
 	u32 ethread_exit_time;
 	u32 ethread_start_address;
@@ -44,7 +49,9 @@ struct gb_ps_layout {
 	u32 ethread_cross_thread_flags;
 	u32 ethread_exit_status;
 	u32 kprocess_thread_list_head;
+	u32 kprocess_flags;
 	u32 kprocess_base_priority;
+	u32 kprocess_freeze_count;
 	u32 eprocess_size;
 	u32 eprocess_unique_process_id;
 	u32 eprocess_active_process_links;
@@ -63,7 +70,24 @@ struct gb_ps_layout {
 	u32 eprocess_sequence_number;
 	u32 eprocess_dxg_process;
 	u32 eprocess_machine;
+	u32 eprocess_job;
+	u32 eprocess_wow64_process;
+	u32 eprocess_protection;
+	u32 eprocess_flags3;
+	u32 eprocess_win32k_filter_set;
+	u32 eprocess_mitigation_flags;
+	u32 ejob_ui_restrictions_class;
+	u32 ejob_session_id;
+	u32 ejob_root_job;
 };
+
+/* EPROCESS.Flags3.SystemProcess */
+#define GB_EPROCESS_FLAGS3_SYSTEM_PROCESS BIT(12)
+
+/* Session of the System process and of system processes */
+#define GB_PS_SYSTEM_SESSION 0
+/* Session of interactive processes until gbexec reports another */
+#define GB_PS_INTERACTIVE_SESSION 1
 
 extern const struct gb_ps_layout gb_ps_layout;
 
@@ -126,6 +150,20 @@ void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 
 /* Fills in the Windows identity of the calling process after gbexec registered it. */
 void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_name);
+
+/* The PWIN32_CALLOUTS_FPNS win32k registered with PsEstablishWin32Callouts, or NULL */
+PVOID gb_ps_get_win32_callouts(void);
+
+/* The Windows session a process belongs to */
+u32 gb_ps_process_session_id(PEPROCESS process);
+
+/* PsTls slots: indices GB_PS_TLS_FIRST_SLOT .. GB_PS_TLS_SLOTS - 1 */
+#define GB_PS_TLS_FIRST_SLOT 1
+#define GB_PS_TLS_SLOTS      0xf0
+NTSTATUS gb_ps_tls_alloc(PVOID callback, ULONG *index);
+NTSTATUS gb_ps_tls_free(ULONG index, void (*run)(PVOID callback, PVOID value));
+NTSTATUS gb_ps_tls_get(ULONG index, PVOID *value);
+NTSTATUS gb_ps_tls_set(ULONG index, PVOID value);
 
 /* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
 struct gb_wfpu_thread *gb_ps_current_wfpu(void);

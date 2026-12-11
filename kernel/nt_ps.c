@@ -25,6 +25,7 @@
 #include <linux/ktime.h>
 #include <linux/string.h>
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 
 #include "nt_ps.h"
 #include "win_fpu.h"
@@ -44,7 +45,12 @@ const struct gb_ps_layout gb_ps_layout = {
 	.kthread_previous_mode                     = 0x232,
 	.kthread_base_priority                     = 0x233,
 	.kthread_priority                          = 0x0c3,
+	.kthread_kernel_apc_disable                = 0x1e4,
+	.kthread_special_apc_disable               = 0x1e6,
 	.ethread_size                              = 0x798,
+	.ethread_io_boost_count                    = 0x5e0,
+	.ethread_kernel_stack_reference            = 0x5ec,
+	.ethread_win32k_priority_floor             = 0x723,
 	.ethread_create_time                       = 0x4c0,
 	.ethread_exit_time                         = 0x4c8,
 	.ethread_start_address                     = 0x4e0,
@@ -54,7 +60,9 @@ const struct gb_ps_layout gb_ps_layout = {
 	.ethread_cross_thread_flags                = 0x5a0,
 	.ethread_exit_status                       = 0x5d8,
 	.kprocess_thread_list_head                 = 0x030,
+	.kprocess_flags                            = 0x088,
 	.kprocess_base_priority                    = 0x090,
+	.kprocess_freeze_count                     = 0x150,
 	.eprocess_size                             = 0x840,
 	.eprocess_unique_process_id                = 0x1d0,
 	.eprocess_active_process_links             = 0x1d8,
@@ -73,6 +81,15 @@ const struct gb_ps_layout gb_ps_layout = {
 	.eprocess_sequence_number                  = 0x678,
 	.eprocess_dxg_process                      = 0x6e0,
 	.eprocess_machine                          = 0x6ec,
+	.eprocess_job                              = 0x2a0,
+	.eprocess_wow64_process                    = 0x310,
+	.eprocess_protection                       = 0x5fa,
+	.eprocess_flags3                           = 0x5fc,
+	.eprocess_win32k_filter_set                = 0x6e8,
+	.eprocess_mitigation_flags                 = 0x750,
+	.ejob_ui_restrictions_class                = 0x220,
+	.ejob_session_id                           = 0x240,
+	.ejob_root_job                             = 0x520,
 };
 
 #define L gb_ps_layout
@@ -121,6 +138,8 @@ struct gb_ps_object {
 	struct gb_ps_object *reap_next;
 	bool                 is_process;
 	bool                 pid_hashed;
+	u32                  session_id; /* processes */
+	PVOID               *tls;      /* threads: PsTls values, GB_PS_TLS_SLOTS entries */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
@@ -219,6 +238,7 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
 
 	put_pid(obj->pid);
+	kfree(obj->tls);
 	kfree(obj);
 }
 
@@ -348,6 +368,7 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	rcu_read_unlock();
 	gb_ps_init_process_body(proc, (u64)pid_vnr(tgid), parent_id,
 				gb_ps_task_start_time(task->group_leader), task->group_leader->comm);
+	proc->session_id = GB_PS_INTERACTIVE_SESSION;
 
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	existing = gb_ps_find_pid(true, tgid);
@@ -793,6 +814,133 @@ void gb_ps_reap(void)
 	}
 }
 
+u32 gb_ps_process_session_id(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+	u32 session = GB_PS_INTERACTIVE_SESSION;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process)
+		session = obj->session_id;
+	rcu_read_unlock();
+	return session;
+}
+
+/* ---- PsTls: kernel thread-local storage slots ---- */
+
+static DECLARE_BITMAP(gb_ps_tls_used, GB_PS_TLS_SLOTS);
+static PVOID gb_ps_tls_callbacks[GB_PS_TLS_SLOTS];
+
+static bool gb_ps_tls_index_valid(ULONG index)
+{
+	return index >= GB_PS_TLS_FIRST_SLOT && index < GB_PS_TLS_SLOTS;
+}
+
+NTSTATUS gb_ps_tls_alloc(PVOID callback, ULONG *index)
+{
+	unsigned long flags;
+	unsigned long slot;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	slot = find_next_zero_bit(gb_ps_tls_used, GB_PS_TLS_SLOTS, GB_PS_TLS_FIRST_SLOT);
+	if (slot < GB_PS_TLS_SLOTS) {
+		__set_bit(slot, gb_ps_tls_used);
+		gb_ps_tls_callbacks[slot] = callback;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (slot >= GB_PS_TLS_SLOTS)
+		return STATUS_NO_MEMORY;
+	*index = (ULONG)slot;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * Frees a slot. Like RtlpFlsFree, the slot's callback runs for every thread's
+ * non-NULL value; `run` calls it (it is Windows code).
+ */
+NTSTATUS gb_ps_tls_free(ULONG index, void (*run)(PVOID callback, PVOID value))
+{
+	struct gb_ps_object *obj;
+	PVOID callback, *values = NULL;
+	size_t n = 0, cap = 0, i;
+	unsigned long flags;
+	int bkt;
+
+	if (!gb_ps_tls_index_valid(index))
+		return STATUS_INVALID_PARAMETER;
+	for (;;) {
+		spin_lock_irqsave(&gb_ps_lock, flags);
+		n = 0;
+		hash_for_each(gb_ps_by_body, bkt, obj, by_body) {
+			if (obj->is_process || !obj->tls || !obj->tls[index])
+				continue;
+			if (n < cap)
+				values[n] = obj->tls[index];
+			n++;
+		}
+		if (n <= cap)
+			break;
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		kfree(values);
+		cap = n;
+		values = kcalloc(cap, sizeof(*values), GFP_KERNEL);
+		if (!values)
+			return STATUS_NO_MEMORY;
+	}
+	hash_for_each(gb_ps_by_body, bkt, obj, by_body) {
+		if (!obj->is_process && obj->tls)
+			obj->tls[index] = NULL;
+	}
+	callback = gb_ps_tls_callbacks[index];
+	gb_ps_tls_callbacks[index] = NULL;
+	__clear_bit(index, gb_ps_tls_used);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	for (i = 0; callback && i < n; i++)
+		run(callback, values[i]);
+	kfree(values);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_tls_get(ULONG index, PVOID *value)
+{
+	struct gb_ps_object *obj;
+	PETHREAD thread = gb_ps_current_thread();
+
+	if (!gb_ps_tls_index_valid(index) || !value)
+		return STATUS_INVALID_PARAMETER;
+	*value = NULL;
+	if (!thread)
+		return STATUS_SUCCESS;
+	obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	if (obj->tls)
+		*value = READ_ONCE(obj->tls[index]);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_tls_set(ULONG index, PVOID value)
+{
+	struct gb_ps_object *obj;
+	PETHREAD thread = gb_ps_current_thread();
+	PVOID *tls;
+
+	if (!gb_ps_tls_index_valid(index))
+		return STATUS_INVALID_PARAMETER;
+	if (!thread)
+		return STATUS_NO_MEMORY;
+	obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	if (!obj->tls) {
+		tls = kcalloc(GB_PS_TLS_SLOTS, sizeof(*tls), gb_ps_gfp());
+		if (!tls)
+			return STATUS_NO_MEMORY;
+		/* Only the thread itself installs its array */
+		obj->tls = tls;
+	}
+	WRITE_ONCE(obj->tls[index], value);
+	return STATUS_SUCCESS;
+}
+
 int gb_ps_init(void)
 {
 	gb_ps_system = gb_ps_alloc(true);
@@ -800,6 +948,8 @@ int gb_ps_init(void)
 		return -ENOMEM;
 	gb_ps_init_process_body(gb_ps_system, GB_PS_SYSTEM_PROCESS_ID, 0,
 				gb_ps_task_start_time(&init_task), "System");
+	*(u32 *)gb_ps_at(gb_ps_system, L.eprocess_flags3) |= GB_EPROCESS_FLAGS3_SYSTEM_PROCESS;
+	gb_ps_system->session_id = GB_PS_SYSTEM_SESSION;
 	hash_add_rcu(gb_ps_by_body, &gb_ps_system->by_body, (unsigned long)gb_ps_system->body);
 	return 0;
 }

@@ -92,6 +92,9 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 			       ULONG out_len,
 			       PULONG ret_len);
 
+/* A 32-bit field of KUSER_SHARED_DATA; 0 when the page does not exist */
+u32 gb_kuser_read_u32(u32 offset);
+
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
 

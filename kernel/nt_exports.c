@@ -8877,13 +8877,14 @@ static NTSTATUS NTAPI nt_PsGetProcessExitStatus(PEPROCESS proc)
 
 static ULONG NTAPI nt_PsGetProcessSessionId(PEPROCESS proc)
 {
-	(void)proc;
-	return 1;
+	if (!proc)
+		proc = gb_ps_current_process();
+	return gb_ps_process_session_id(proc);
 }
 
 static ULONG NTAPI nt_PsGetCurrentProcessSessionId(void)
 {
-	return 1;
+	return gb_ps_process_session_id(gb_ps_current_process());
 }
 
 static LONGLONG NTAPI nt_PsGetProcessCreateTimeQuadPart(PEPROCESS proc)
@@ -14776,11 +14777,6 @@ static void NTAPI ndis_NdisReleaseRWLock(PVOID lock, PVOID lock_state)
 
 /* ---------------- Export Lookup Tables ---------------- */
 
-struct nt_export_entry {
-	const char *name;
-	void       *fn;
-};
-
 static const struct nt_export_entry ntoskrnl_exports[] = {
 	/* Debug & Formatted Output */
 	{ "DbgPrint",                           (void *)nt_DbgPrint },
@@ -16114,9 +16110,25 @@ static void *lookup_in_table(const struct nt_export_entry *tbl,
 	return NULL;
 }
 
-static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name)
+/* The ntoskrnl.exe tables of the subsystem files */
+static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
+	&gb_ps_export_table,
+};
+
+static void *gb_ntoskrnl_lookup(const char *symbol_name)
 {
 	void *fn = lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
+	size_t i;
+
+	for (i = 0; !fn && i < ARRAY_SIZE(gb_ntoskrnl_extra_tables); i++)
+		fn = lookup_in_table(gb_ntoskrnl_extra_tables[i]->entries,
+				     gb_ntoskrnl_extra_tables[i]->count, symbol_name);
+	return fn;
+}
+
+static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name)
+{
+	void *fn = gb_ntoskrnl_lookup(symbol_name);
 
 	if (fn)
 		return fn;
@@ -16146,7 +16158,7 @@ void *gb_lookup_nt_export(const char *module_name, const char *symbol_name)
 	if (!module_name || !symbol_name)
 		return NULL;
 	if (mod_name_is_ntoskrnl(module_name))
-		return lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
+		return gb_ntoskrnl_lookup(symbol_name);
 	if (strcasecmp(module_name, "fltmgr.sys") == 0)
 		return lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
 	if (strcasecmp(module_name, "ndis.sys") == 0)
@@ -16169,7 +16181,7 @@ void *gb_resolve_nt_export(const char *module_name,
 		return NULL;
 
 	if (mod_name_is_ntoskrnl(module_name)) {
-		fn = lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
+		fn = gb_ntoskrnl_lookup(symbol_name);
 	} else if (strcasecmp(module_name, "fltmgr.sys") == 0) {
 		fn = lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
 	} else if (strcasecmp(module_name, "ndis.sys") == 0) {

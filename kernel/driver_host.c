@@ -57,6 +57,15 @@ static void *gb_synth_hal;
 
 /* ---------------- Ring-0 KUSER_SHARED_DATA (0xFFFFF78000000000) ---------------- */
 
+static u8 *gb_kuser_data_page;
+
+u32 gb_kuser_read_u32(u32 offset)
+{
+	if (!gb_kuser_data_page || offset > PAGE_SIZE - sizeof(u32))
+		return 0;
+	return READ_ONCE(*(u32 *)(gb_kuser_data_page + offset));
+}
+
 #define GB_KUSER_SHARED_VA        0xFFFFF78000000000ULL
 #define GB_KUSER_PML4_IDX         ((GB_KUSER_SHARED_VA >> 39) & 0x1FFULL) /* 495 */
 #define GB_KUSER_PML5_IDX         ((GB_KUSER_SHARED_VA >> 48) & 0x1FFULL) /* 511 */
@@ -67,7 +76,6 @@ typedef void (*gb_flush_tlb_all_fn)(void);
 
 static struct mm_struct *gb_init_mm;
 static gb_flush_tlb_all_fn gb_flush_tlb_all_sym;
-static u8 *gb_kuser_data_page;
 static u64 *gb_kuser_pt_page;
 static u64 *gb_kuser_pd_page;
 static u64 *gb_kuser_pdpt_page;

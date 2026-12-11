@@ -27,6 +27,22 @@ void gb_nt_unregister_current_process(void);
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);
 
+/* One exported symbol of an emulated module */
+struct nt_export_entry {
+	const char *name;
+	void       *fn;
+};
+
+struct gb_export_table {
+	const struct nt_export_entry *entries;
+	size_t                        count;
+};
+
+#define GB_EXPORT_TABLE(arr) { (arr), ARRAY_SIZE(arr) }
+
+/* ntoskrnl.exe exports implemented outside nt_exports.c, one table per subsystem file */
+extern const struct gb_export_table gb_ps_export_table;
+
 /* Resolve an ntoskrnl.exe / hal.dll / fltmgr.sys / ndis.sys / cng.sys symbol */
 void *gb_resolve_nt_export(const char *module_name,
 			   const char *symbol_name,
