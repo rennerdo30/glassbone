@@ -143,6 +143,7 @@ struct gb_ps_object {
 	u32                  session_id; /* processes */
 	PVOID               *tls;      /* threads: PsTls values, GB_PS_TLS_SLOTS entries */
 	void                *handle_table; /* processes: the object manager's table */
+	u64                  etw_notification; /* processes: ETW notification event handle */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
@@ -865,6 +866,19 @@ void gb_ps_reap(void)
 		victims = obj->reap_next;
 		gb_ps_put(obj);
 	}
+}
+
+bool gb_ps_set_etw_notification(PEPROCESS process, u64 event_handle)
+{
+	struct gb_ps_object *obj;
+	bool set = false;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process)
+		set = !cmpxchg(&obj->etw_notification, 0, event_handle);
+	rcu_read_unlock();
+	return set;
 }
 
 u32 gb_ps_process_session_id(PEPROCESS process)

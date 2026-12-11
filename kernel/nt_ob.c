@@ -683,7 +683,10 @@ static NTSTATUS gb_ob_table_add_at(struct gb_ob_handle_table *t, size_t index, P
 	if (st)
 		return st;
 	spin_lock_irqsave(&t->lock, flags);
-	if (t->entries[index].object) {
+	/* The table may have died between the growth and now */
+	if (t->dead || index >= t->count) {
+		st = STATUS_PROCESS_IS_TERMINATING;
+	} else if (t->entries[index].object) {
 		st = STATUS_INVALID_PARAMETER;
 	} else {
 		t->entries[index].object = object;
@@ -938,6 +941,11 @@ void gb_ob_free_handle_table_memory(void *table)
 /* Every such entry refers to this one permanent object of type GlassboneUserObject. */
 static POBJECT_TYPE gb_ob_gbexec_type;
 static PVOID gb_ob_gbexec_object;
+
+bool gb_ob_is_gbexec_object(PVOID object)
+{
+	return object && object == gb_ob_gbexec_object;
+}
 
 static struct gb_ob_handle_table *gb_ob_process_table(PEPROCESS process)
 {

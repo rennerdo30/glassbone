@@ -14300,8 +14300,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtTraceControl" => {
-            // EtwRegisterSecurityProvider: LSA's audit subsystem (lsaadt) announces itself as
-            // the security event provider; the kernel records it and returns success.
+            // Event tracing is the kernel's (glassbone.ko, nt_etw.c): provider registration,
+            // notification events, activity ids.
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                return crate::runtime::kernel_service_call(id, args);
+            }
+            // Without the kernel: EtwRegisterSecurityProvider only (LSA's audit subsystem)
             const ETW_REGISTER_SECURITY_PROVIDER: u64 = 0x18;
             if args[0] == ETW_REGISTER_SECURITY_PROVIDER {
                 STATUS_SUCCESS

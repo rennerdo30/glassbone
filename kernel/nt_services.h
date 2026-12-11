@@ -38,4 +38,7 @@ NTSTATUS gb_svc_NtDeleteValueKey(const u64 *a);
 NTSTATUS gb_svc_NtDeleteKey(const u64 *a);
 NTSTATUS gb_svc_NtFlushKey(const u64 *a);
 
+/* Event tracing (nt_etw.c) */
+NTSTATUS gb_svc_NtTraceControl(const u64 *a);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */

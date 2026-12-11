@@ -89,4 +89,14 @@ for csrss. The stages without that dependency go first:
   (until the real profile service loads it with `NtLoadKey`) and the root certificates it
   publishes from the Linux trust store.
 - Kernel handles of any type duplicate through the kernel's object manager
-  (`GB_HANDLE_OP_DUPLICATE`); the source must be a handle of the calling process.
+  (`GB_HANDLE_OP_DUPLICATE`), out of the calling process or another one.
+
+### Event tracing
+
+`NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates
+`EtwRegistration` objects (EventRegister), each process registers its notification event
+once, activity ids are created, and LSA's security provider is accepted. There are no trace
+sessions yet, so no provider is enabled and no notification is queued; the session and
+consumer functions report STATUS_NOT_SUPPORTED. Before this, every EventRegister failed
+(ntdll's once-per-process notification setup failed), and services that check it stopped:
+the Power service failed its start and held the svchost startup up for about 50 s.

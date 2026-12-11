@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises NtTraceControl of glassbone.ko the way ntdll's ETW code calls it:
+ * the notification event (EtwpRegisterTpNotificationOnce), provider
+ * registration (EtwpRegisterProvider) and activity ids.
+ *
+ * Build: cc -O2 -Wall -Wextra -I../../include -o etw_services etw_services.c
+ */
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <linux/types.h>
+#include "glassbone_uapi.h"
+
+#define STATUS_SUCCESS                0
+#define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
+#define STATUS_OBJECT_TYPE_MISMATCH   ((int32_t)0xC0000024)
+#define STATUS_ALREADY_REGISTERED     ((int32_t)0xC0000718)
+#define STATUS_NOT_SUPPORTED          ((int32_t)0xC00000BB)
+#define ETW_ACTIVITY_ID_CREATE        12
+#define ETW_REGISTER_GUIDS            15
+#define ETW_ADD_NOTIFICATION_EVENT    27
+#define ETW_START_LOGGER              1
+#define REG_BUFFER                    0xa0
+#define REG_TYPE_EVENT                3
+#define REG_HANDLE                    0x18
+#define REG_ENABLE_INFO               0x28
+#define OBJ_CASE_INSENSITIVE          0x40
+
+struct ustr {
+	uint16_t length;
+	uint16_t maximum_length;
+	uint32_t pad;
+	uint16_t *buffer;
+};
+
+struct oattr {
+	uint32_t length;
+	uint32_t pad0;
+	uint64_t root;
+	struct ustr *name;
+	uint32_t attributes;
+	uint32_t pad1;
+	void *sd;
+	void *sqos;
+};
+
+static int g_fd, g_failures;
+
+static void check(int ok, const char *what)
+{
+	printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		g_failures++;
+}
+
+static int32_t service(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+		       uint64_t a4, uint64_t a5)
+{
+	struct gb_service_lookup lk = { 0 };
+	struct gb_service_call call = { 0 };
+
+	strncpy(lk.name, name, sizeof(lk.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) || lk.service < 0)
+		return -1;
+	call.service = (uint32_t)lk.service;
+	call.args[0] = a0; call.args[1] = a1; call.args[2] = a2;
+	call.args[3] = a3; call.args[4] = a4; call.args[5] = a5;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
+		return -2;
+	return call.nt_status;
+}
+
+static int32_t trace_control(uint32_t fn, void *in, uint32_t in_len, void *out, uint32_t out_len,
+			     uint32_t *ret)
+{
+	return service("NtTraceControl", fn, (uint64_t)(uintptr_t)in, in_len,
+		       (uint64_t)(uintptr_t)out, out_len, (uint64_t)(uintptr_t)ret);
+}
+
+static uint32_t handle_kind(uint64_t h)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_QUERY, .handle = h };
+
+	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 ? op.kind : GB_HANDLE_KIND_NONE;
+}
+
+static int close_handle(uint64_t h)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_CLOSE, .handle = h };
+
+	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0;
+}
+
+int main(void)
+{
+	static const uint8_t guid[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+					  0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+	uint8_t buf[REG_BUFFER], zero[REG_BUFFER - REG_ENABLE_INFO] = { 0 };
+	struct gb_handle_op event = { .op = GB_HANDLE_OP_RESERVE };
+	uint64_t reg, dir = 0;
+	uint32_t ret = 0, handle32;
+	uint8_t id1[16], id2[16];
+	int32_t st;
+
+	g_fd = open("/dev/glassbone", O_RDWR);
+	if (g_fd < 0) {
+		perror("/dev/glassbone");
+		return 2;
+	}
+
+	/* The notification event: a handle of this process (events are gbexec's before K2) */
+	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &event);
+	handle32 = (uint32_t)event.handle;
+	st = trace_control(ETW_ADD_NOTIFICATION_EVENT, &handle32, sizeof(handle32), NULL, 0, &ret);
+	check(st == STATUS_SUCCESS, "EtwAddNotificationEvent takes the process's event");
+	st = trace_control(ETW_ADD_NOTIFICATION_EVENT, &handle32, sizeof(handle32), NULL, 0, &ret);
+	check(st == STATUS_ALREADY_REGISTERED, "one notification event per process");
+	{
+		uint16_t name[] = { '\\', 'G', 'b', 'E', 't', 'w', 'D', 'i', 'r' };
+		struct ustr u = { sizeof(name), sizeof(name), 0, name };
+		struct oattr oa = { .length = sizeof(oa), .name = &u,
+				    .attributes = OBJ_CASE_INSENSITIVE };
+
+		service("NtCreateDirectoryObject", (uint64_t)(uintptr_t)&dir, 0xf000f,
+			(uint64_t)(uintptr_t)&oa, 0, 0, 0);
+		handle32 = (uint32_t)dir;
+		st = trace_control(ETW_ADD_NOTIFICATION_EVENT, &handle32, sizeof(handle32), NULL, 0,
+				   &ret);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH, "a directory is not an event");
+		close_handle(dir);
+	}
+
+	/* Provider registration, as EtwpRegisterProvider fills the buffer */
+	memset(buf, 0, sizeof(buf));
+	memcpy(buf, guid, sizeof(guid));
+	buf[0x10] = REG_TYPE_EVENT;
+	st = trace_control(ETW_REGISTER_GUIDS, buf, sizeof(buf), buf, 0x20, &ret);
+	check(st == STATUS_BUFFER_TOO_SMALL && ret == REG_BUFFER, "a short buffer asks for 0xa0 bytes");
+	memset(buf + REG_ENABLE_INFO, 0xcc, sizeof(buf) - REG_ENABLE_INFO);
+	st = trace_control(ETW_REGISTER_GUIDS, buf, sizeof(buf), buf, sizeof(buf), &ret);
+	memcpy(&reg, buf + REG_HANDLE, sizeof(reg));
+	check(st == STATUS_SUCCESS && ret == REG_BUFFER && reg >= 0x20000 &&
+	      handle_kind(reg) == GB_HANDLE_KIND_KERNEL,
+	      "EtwRegisterGuids returns an EtwRegistration handle");
+	check(!memcmp(buf + REG_ENABLE_INFO, zero, sizeof(zero)),
+	      "no session enables the provider");
+	check(close_handle(reg), "the registration closes (EventUnregister)");
+
+	st = trace_control(ETW_ACTIVITY_ID_CREATE, id1, sizeof(id1), id1, sizeof(id1), &ret);
+	st |= trace_control(ETW_ACTIVITY_ID_CREATE, id2, sizeof(id2), id2, sizeof(id2), &ret);
+	check(st == STATUS_SUCCESS && ret == 16 && memcmp(id1, id2, sizeof(id1)),
+	      "activity ids are new each time");
+	check(trace_control(ETW_START_LOGGER, NULL, 0, NULL, 0, &ret) == STATUS_NOT_SUPPORTED,
+	      "sessions are not supported yet");
+
+	close_handle(event.handle);
+	printf("%d failures\n", g_failures);
+	return g_failures ? 1 : 0;
+}

@@ -82,6 +82,8 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 				   ACCESS_MASK *granted);
 NTSTATUS gb_ob_close_handle(HANDLE handle);
 bool     gb_ob_is_kernel_handle(HANDLE handle);
+/* The object of the entries gbexec owns (objects it still implements, docs/KERNEL.md) */
+bool     gb_ob_is_gbexec_object(PVOID object);
 
 /* Closes every handle of a process whose task is gone; may run Windows procedures. */
 void gb_ob_destroy_handle_table(PEPROCESS process, void *table);
