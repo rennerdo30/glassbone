@@ -753,8 +753,37 @@ pub fn alloc_vm_in_range(
     None
 }
 
+/// The pseudo handle, or an opened process handle that names this process.
 fn is_current_process_handle(h: u64) -> bool {
-    h == u64::MAX || h == 0xFFFF_FFFF || h == 0
+    h == u64::MAX || h == 0xFFFF_FFFF || h == 0 || crate::nt_syscalls::process_handle_is_current(h)
+}
+
+/// NtAllocateVirtualMemory in another process: pages from its remote-VM arena, at an
+/// address the kernel picks (a requested base cannot be honored across processes).
+unsafe fn remote_alloc_vm(args: &[u64; 11]) -> i32 {
+    const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
+    const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+    let base_ptr = args[1] as *mut u64;
+    let size_ptr = args[3] as *mut u64;
+    if base_ptr.is_null() || size_ptr.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(pid) = crate::nt_syscalls::process_handle_pid(args[0]) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if unsafe { *base_ptr } != 0 {
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+    match crate::remote_vm::alloc(pid, unsafe { *size_ptr } as usize) {
+        Ok((addr, size)) => {
+            unsafe {
+                *base_ptr = addr;
+                *size_ptr = size as u64;
+            }
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> i32 {
@@ -768,7 +797,7 @@ pub unsafe fn handle_nt_alloc_vm_ex(
     range_hi: usize,
 ) -> i32 {
     if !is_current_process_handle(args[0]) {
-        return STATUS_SUCCESS;
+        return unsafe { remote_alloc_vm(args) };
     }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[3] as *mut u64;
@@ -1054,10 +1083,19 @@ pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
 }
 
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
-    if !is_current_process_handle(args[0]) {
-        return STATUS_SUCCESS;
-    }
+    const MEM_RELEASE_TYPE: u32 = 0x8000;
     let base_ptr = args[1] as *mut u64;
+    if !is_current_process_handle(args[0]) {
+        // Another process's memory: only arena runs another process gave it can be
+        // released from here.
+        let Some(pid) = crate::nt_syscalls::process_handle_pid(args[0]) else {
+            return STATUS_SUCCESS;
+        };
+        if base_ptr.is_null() || args[3] as u32 & MEM_RELEASE_TYPE == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return crate::remote_vm::free(pid, unsafe { *base_ptr });
+    }
     let size_ptr = args[2] as *mut u64;
     let free_type = args[3] as u32;
     if base_ptr.is_null() {
@@ -1066,6 +1104,15 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     let base = unsafe { *base_ptr };
     if base == 0 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if crate::remote_vm::in_own_arena(base) {
+        // A buffer another process (LSA) allocated here: back to the arena.
+        // Decommitting keeps the run (its pages stay mapped and zero-cost until touched).
+        return if free_type & MEM_RELEASE_TYPE == 0 || crate::remote_vm::free_own(base) {
+            STATUS_SUCCESS
+        } else {
+            crate::remote_vm::STATUS_MEMORY_NOT_ALLOCATED
+        };
     }
     let req_sz = if !size_ptr.is_null() {
         (unsafe { *size_ptr }) as usize

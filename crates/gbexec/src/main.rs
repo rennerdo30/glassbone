@@ -14,6 +14,7 @@ mod advapi32;
 mod bridge_pe;
 mod d3d9_shader;
 mod d3dkmt;
+mod diag_break;
 mod dpapi;
 mod dxbc;
 mod dxgi;
@@ -23,6 +24,7 @@ mod msvcrt;
 mod nt_syscalls;
 mod opengl32;
 mod regf;
+mod remote_vm;
 mod runtime;
 mod sspicli;
 mod stubs;
@@ -75,6 +77,7 @@ const SSN_TABLE_SIZE: usize = 8192;
 const SSN_UNMAPPED: u32 = u32::MAX;
 
 const SIGILL: i32 = 4;
+const SIGTRAP: i32 = 5;
 const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
 const SIGSEGV: i32 = 11;
@@ -455,59 +458,7 @@ unsafe extern "C" fn gb_sigusr2_handler(_sig: i32, _info: *mut c_void, uctx: *mu
             format!("{addr:#x}")
         }
     };
-    let mut frames = Vec::new();
-    if win_rsp > 0x1_0000 && (win_rsp & 7) == 0 {
-        // Up to the thread's stack base (TEB.NtTib.StackBase) when known; GLASSBONE_BT_DEPTH
-        // raises the frame count for deep stacks.
-        const DEFAULT_FRAMES: usize = 14;
-        const MAX_SCAN_BYTES: usize = 0x20000;
-        const TEB_STACK_BASE_OFF: u64 = 0x08;
-        let max_frames = env::var("GLASSBONE_BT_DEPTH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_FRAMES);
-        // gbexec's own helper threads have no TEB (GS base 0): ask the kernel first.
-        const SYS_ARCH_PRCTL: i64 = 158;
-        const ARCH_GET_GS: i64 = 0x1004;
-        const TEB_SELF_OFF: u64 = 0x30;
-        let mut gs_base: u64 = 0;
-        unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut gs_base as *mut u64 as i64) };
-        let teb = if gs_base > 0x1_0000 {
-            unsafe { *((gs_base + TEB_SELF_OFF) as *const u64) }
-        } else {
-            0
-        };
-        // Only trust the TEB bounds when RSP is on that stack (a thread interrupted in host
-        // code runs on another stack).
-        const TEB_STACK_LIMIT_OFF: u64 = 0x10;
-        let (stack_base, stack_limit) = if teb > 0x1_0000 {
-            unsafe {
-                (
-                    *((teb + TEB_STACK_BASE_OFF) as *const u64),
-                    *((teb + TEB_STACK_LIMIT_OFF) as *const u64),
-                )
-            }
-        } else {
-            (0, 0)
-        };
-        let max_bytes = if stack_base > win_rsp && win_rsp >= stack_limit {
-            ((stack_base - win_rsp) as usize).min(MAX_SCAN_BYTES)
-        } else {
-            0x1000usize.min(0x10000 - ((win_rsp as usize) & 0xFFFF))
-        };
-        let slots = max_bytes / 8;
-        for i in 0..slots {
-            let v = unsafe { *((win_rsp as *const u64).add(i)) };
-            if v > 0x1_0000
-                && let Some((m, base, _)) = nt_syscalls::find_image_for_addr(v)
-            {
-                frames.push(format!("{m}+0x{:x}", v - base));
-                if frames.len() >= max_frames {
-                    break;
-                }
-            }
-        }
-    }
+    let frames = scan_stack_frames(win_rsp);
     let _ = writeln!(
         std::io::stderr(),
         "[gbexec-bt] tid={tid} (0x{tid:x}) sys={sys_desc} rip={} rsp={win_rsp:#x} bt=[{}]",
@@ -515,6 +466,74 @@ unsafe extern "C" fn gb_sigusr2_handler(_sig: i32, _info: *mut c_void, uctx: *mu
         frames.join(", ")
     );
     sud_set(prev_sud);
+}
+
+/// Module-relative return-address candidates on the Windows stack at `rsp` (a stack scan,
+/// so it includes stale values). Scans up to TEB.NtTib.StackBase when `rsp` is on the TEB's
+/// stack; GLASSBONE_BT_DEPTH raises the frame count for deep stacks.
+fn scan_stack_frames(rsp: u64) -> Vec<String> {
+    const DEFAULT_FRAMES: usize = 14;
+    const MAX_SCAN_BYTES: usize = 0x20000;
+    const TEB_STACK_BASE_OFF: u64 = 0x08;
+    const TEB_STACK_LIMIT_OFF: u64 = 0x10;
+    const TEB_SELF_OFF: u64 = 0x30;
+    const SYS_ARCH_PRCTL: i64 = 158;
+    const ARCH_GET_GS: i64 = 0x1004;
+    let mut frames = Vec::new();
+    if rsp <= 0x1_0000 || (rsp & 7) != 0 {
+        return frames;
+    }
+    let max_frames = env::var("GLASSBONE_BT_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_FRAMES);
+    // gbexec's own helper threads have no TEB (GS base 0): ask the kernel first.
+    let mut gs_base: u64 = 0;
+    unsafe { syscall(SYS_ARCH_PRCTL, ARCH_GET_GS, &mut gs_base as *mut u64 as i64) };
+    let teb = if gs_base > 0x1_0000 {
+        unsafe { *((gs_base + TEB_SELF_OFF) as *const u64) }
+    } else {
+        0
+    };
+    // Only trust the TEB bounds when RSP is on that stack (a thread interrupted in host
+    // code runs on another stack).
+    let (stack_base, stack_limit) = if teb > 0x1_0000 {
+        unsafe {
+            (
+                *((teb + TEB_STACK_BASE_OFF) as *const u64),
+                *((teb + TEB_STACK_LIMIT_OFF) as *const u64),
+            )
+        }
+    } else {
+        (0, 0)
+    };
+    let max_bytes = if stack_base > rsp && rsp >= stack_limit {
+        ((stack_base - rsp) as usize).min(MAX_SCAN_BYTES)
+    } else {
+        0x1000usize.min(0x10000 - ((rsp as usize) & 0xFFFF))
+    };
+    for i in 0..max_bytes / 8 {
+        let v = unsafe { *((rsp as *const u64).add(i)) };
+        if v > 0x1_0000
+            && let Some((m, base, _)) = nt_syscalls::find_image_for_addr(v)
+        {
+            frames.push(format!("{m}+0x{:x}", v - base));
+            if frames.len() >= max_frames {
+                break;
+            }
+        }
+    }
+    frames
+}
+
+/// `GLASSBONE_BT_EXCEPTION=<hex code>`: the exception code whose dispatch gets a stack scan.
+fn bt_exception_code() -> Option<u32> {
+    static CODE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CODE.get_or_init(|| {
+        env::var("GLASSBONE_BT_EXCEPTION")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+    })
 }
 
 #[unsafe(naked)]
@@ -856,6 +875,11 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             }
             uc.uc_mcontext.gregs[REG_RIP] = (rip + DEBUG_SERVICE_LEN) as i64;
             uc.uc_mcontext.gregs[REG_RAX] = 0;
+            sud_set(prev_sud);
+            return;
+        }
+        if sig == SIGTRAP && diag_break::hit(rip.wrapping_sub(1), uc) {
+            sud_set(prev_sud);
             return;
         }
         if rep < 64 {
@@ -1108,6 +1132,16 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                     }
                     let _ = writeln!(std::io::stderr());
                 }
+            }
+            if bt_exception_code() == Some(exc_code) {
+                let at = nt_syscalls::find_image_for_addr(exc_addr)
+                    .map(|(n, b, _)| format!("{n}+0x{:x}", exc_addr - b))
+                    .unwrap_or_else(|| format!("{exc_addr:#x}"));
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc-bt] code=0x{exc_code:08x} at {at} cr2=0x{cr2:x} rsp=0x{rsp:x} bt=[{}]",
+                    scan_stack_frames(rsp).join(", ")
+                );
             }
             uc.uc_mcontext.gregs[REG_RSP] = sp as i64;
             uc.uc_mcontext.gregs[REG_RIP] = ki_disp as i64;
@@ -1758,10 +1792,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             // GLASSBONE_BT_EXCEPTION=<code>: find EXCEPTION_RECORDs with that code on the stack
             // and print their ExceptionAddress (who raised it; stack scans are noisy).
             const EXCEPTION_RECORD_ADDRESS_OFF: usize = 0x10;
-            if let Some(code) = env::var("GLASSBONE_BT_EXCEPTION")
-                .ok()
-                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-            {
+            if let Some(code) = bt_exception_code() {
                 for k in 0..scan * 2 {
                     let at = cur_rsp + k * 4;
                     if unsafe { *(at as *const u32) } != code || !at.is_multiple_of(8) {
@@ -4010,7 +4041,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let (nt_base, _nt_meta) = match map_raw_pe(ntdll_str, "ntdll.dll") {
+        let (nt_base, nt_meta) = match map_raw_pe(ntdll_str, "ntdll.dll") {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("gbexec: {e}");
@@ -4018,6 +4049,12 @@ fn main() -> ExitCode {
             }
         };
         MAIN_IMAGE_BASE.store(exe_base as u64, Ordering::Release);
+        diag_break::arm(&exe, exe_base as u64, u64::from(exe_meta.size_of_image));
+        diag_break::arm(
+            "ntdll.dll",
+            nt_base as u64,
+            u64::from(nt_meta.size_of_image),
+        );
         unsafe {
             ptr::copy_nonoverlapping((exe_base as u64).to_le_bytes().as_ptr(), peb.add(0x10), 8);
             // Leave PEB->Ldr NULL so real ntdll!LdrpInitializeProcess builds its own authentic Ldr!
@@ -4456,6 +4493,8 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            // Before any Windows code: other processes (LSA) may allocate memory here.
+            remote_vm::init_own_arena(exe_meta.is_pe32);
             eprintln!(
                 "[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk (ntdll=0x{:x}, exe=0x{:x}, entry=+0x{:x}, mode={})",
                 nt_base as u64,

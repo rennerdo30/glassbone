@@ -1427,8 +1427,10 @@ pub(super) fn query_information(args: &[u64; 11]) -> i32 {
 
 /// NtAlpcQueryInformationMessage(PortHandle, PortMessage, MessageInformationClass,
 ///     MessageInformation, Length, ReturnLength): facts about a received message's sender.
-/// Every process runs with the same token model, so the sender's user SID is the one
-/// `NtQueryInformationToken(TokenUser)` reports and its token was never modified.
+/// The sender's user SID is reported as this process's TokenUser: right for the calls
+/// within one process and between processes of the same identity (the system processes
+/// among themselves), not yet for a user process calling a LocalSystem server. Tokens are
+/// never modified.
 pub(super) fn query_information_message(args: &[u64; 11]) -> i32 {
     const ALPC_MESSAGE_SID_INFORMATION: u32 = 0;
     const ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION: u32 = 1;
@@ -2059,6 +2061,80 @@ mod tests {
         assert_eq!(msg_type(&closed), LPC_PORT_CLOSED);
         close(server_comm);
         close(listen);
+    }
+
+    /// rpcrt4 replies from thread-pool callbacks through TpCallbackSendAlpcMessageOnCompletion:
+    /// the reply rides in WORKER_FACTORY_DEFERRED_WORK on the worker's next wait.
+    #[test]
+    fn worker_factory_wait_sends_deferred_reply() {
+        const DEFERRED_WORK_LEN: usize = 0x18;
+        const DEFERRED_ALPC_SEND: u32 = 0x1;
+        let name = unique_name("deferred");
+        let listen = create(&name);
+        let client = spawn_connect(name.clone(), b"");
+        let (_, req) = recv(listen, None);
+        let server_comm = accept(listen, &req, 0, true);
+        let (_, client_port, _) = client.join().unwrap();
+
+        let caller = std::thread::spawn(move || {
+            let mut m = msg_with(b"call");
+            let mut reply = Vec::new();
+            let st = send(
+                client_port,
+                ALPC_MSGFLG_SYNC_REQUEST,
+                &mut m,
+                Some(&mut reply),
+            );
+            (st, reply)
+        });
+        let (st, req) = recv(listen, None);
+        assert_eq!(st, STATUS_SUCCESS);
+
+        let mut iocp = 0u64;
+        let mut a = [0u64; 11];
+        a[0] = (&mut iocp as *mut u64) as u64;
+        assert_eq!(
+            dispatch_nt_syscall("NtCreateIoCompletion", 0, &a),
+            STATUS_SUCCESS
+        );
+        let mut wf = 0u64;
+        let mut a = [0u64; 11];
+        a[0] = (&mut wf as *mut u64) as u64;
+        a[3] = iocp;
+        assert_eq!(
+            dispatch_nt_syscall("NtCreateWorkerFactory", 0, &a),
+            STATUS_SUCCESS
+        );
+        // A pending release makes the wait return at once.
+        let mut a = [0u64; 11];
+        a[0] = wf;
+        dispatch_nt_syscall("NtReleaseWorkerFactoryWorker", 0, &a);
+
+        let mut rep = msg_with(b"done");
+        rep[0x18..0x1C].copy_from_slice(&msg_id(&req).to_le_bytes());
+        let mut dw = [0u8; DEFERRED_WORK_LEN];
+        dw[0..8].copy_from_slice(&(rep.as_ptr() as u64).to_le_bytes());
+        dw[8..16].copy_from_slice(&listen.to_le_bytes());
+        dw[0x14..0x18].copy_from_slice(&DEFERRED_ALPC_SEND.to_le_bytes());
+        let mut packets = [0u8; 32];
+        let mut got = 0u32;
+        let mut a = [0u64; 11];
+        a[0] = wf;
+        a[1] = packets.as_mut_ptr() as u64;
+        a[2] = 1;
+        a[3] = (&mut got as *mut u32) as u64;
+        a[4] = dw.as_ptr() as u64;
+        assert_eq!(
+            dispatch_nt_syscall("NtWaitForWorkViaWorkerFactory", 0, &a),
+            STATUS_SUCCESS
+        );
+
+        let (st, reply) = caller.join().unwrap();
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(payload(&reply), b"done");
+        for h in [wf, iocp, client_port, server_comm, listen] {
+            close(h);
+        }
     }
 
     #[test]

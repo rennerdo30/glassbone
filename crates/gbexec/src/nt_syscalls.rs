@@ -1855,6 +1855,35 @@ enum NtObject {
 }
 
 impl NtObject {
+    /// The Windows object type name (`ObjectTypeInformation.TypeName`).
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::File { .. }
+            | Self::KsecDD
+            | Self::DeviceApi
+            | Self::NullDev
+            | Self::DriverDevice { .. }
+            | Self::NamedPipeRoot { .. }
+            | Self::NamedPipeServer { .. } => "File",
+            Self::Section { .. } | Self::ImageSection { .. } => "Section",
+            Self::Event { .. } => "Event",
+            Self::Mutant { .. } => "Mutant",
+            Self::Semaphore { .. } => "Semaphore",
+            Self::Timer { .. } => "Timer",
+            Self::RegKey { .. } => "Key",
+            Self::Token { .. } => "Token",
+            Self::Directory | Self::NamedDirectory(_) => "Directory",
+            Self::SymLink(_) => "SymbolicLink",
+            Self::IoCompletion { .. } => "IoCompletion",
+            Self::WorkerFactory { .. } => "TpWorkerFactory",
+            Self::WaitCompletionPacket { .. } => "WaitCompletionPacket",
+            Self::ScmAlpcPort { .. } | Self::AlpcPort(_) => "ALPC Port",
+            Self::Process { .. } => "Process",
+            Self::Thread { .. } => "Thread",
+            Self::DebugObject { .. } => "DebugObject",
+        }
+    }
+
     fn clone_for_dup(&self) -> Self {
         match self {
             Self::File {
@@ -2817,19 +2846,26 @@ fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -
     format!("Z:{}", host.replace('/', "\\"))
 }
 
-/// `%SystemRoot%` subdirectories Windows keeps writable. The sysroot is a read-only image,
-/// so these live under `drive_c\Windows` instead.
-const WRITABLE_WINDOWS_DIRS: [&str; 1] = ["Temp"];
+/// `%SystemRoot%` subtrees Windows writes at run time. The sysroot is a read-only image,
+/// so these live under `drive_c\Windows` instead. `System32\Microsoft\Protect` holds the
+/// DPAPI master keys lsass creates for SYSTEM.
+const WRITABLE_WINDOWS_DIRS: [&str; 2] = ["Temp", "System32\\Microsoft\\Protect"];
+
+/// The writable subtree `sub` (a path below `C:\Windows`) lies in, if any.
+fn writable_windows_dir(sub: &str) -> Option<&'static str> {
+    let sub = sub.replace('/', "\\");
+    WRITABLE_WINDOWS_DIRS.into_iter().find(|d| {
+        sub.get(..d.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(d))
+            && matches!(sub.as_bytes().get(d.len()), None | Some(b'\\'))
+    })
+}
 
 /// Resolve `sub` (a path below `C:\Windows`) against the sysroot or its writable overlay.
 fn resolve_windows_subpath(win_root: &Path, sub: &str) -> PathBuf {
-    let first = sub.split(['\\', '/']).next().unwrap_or("");
-    if let Some(dir) = WRITABLE_WINDOWS_DIRS
-        .iter()
-        .find(|d| d.eq_ignore_ascii_case(first))
-    {
+    if let Some(dir) = writable_windows_dir(sub) {
         let overlay = drive_c_dir().join("Windows");
-        let _ = std::fs::create_dir_all(overlay.join(dir));
+        let _ = std::fs::create_dir_all(overlay.join(dir.replace('\\', "/")));
         return resolve_ci_path(&overlay, sub);
     }
     resolve_ci_path(win_root, sub)
@@ -5463,6 +5499,7 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             st.image_ranges
                 .push((mapped as u64, aligned as u64, win_path.clone()));
         });
+        crate::diag_break::arm(&base_name, mapped as u64, aligned as u64);
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
                 std::io::stderr(),
@@ -7224,6 +7261,10 @@ pub fn record_process_exit_code(pid: u32, code: u32) {
     }
     let path = format!("/dev/shm/gb_exit_{pid}");
     let _ = std::fs::write(&path, code.to_le_bytes());
+    if pid == std::process::id() {
+        // This process is exiting: nobody may allocate in it any more.
+        crate::remote_vm::remove_own_arena();
+    }
 }
 
 fn read_process_exit_code(pid: u32) -> Option<u32> {
@@ -7652,6 +7693,235 @@ fn shm_event_reset(shm_ptr: usize) {
 
 fn shm_event_is_set(shm_ptr: usize) -> bool {
     shm_ptr != 0 && unsafe { (*(shm_ptr as *const AtomicU32)).load(Ordering::Acquire) != 0 }
+}
+
+/// The Linux pid a process handle names: the pseudo handle (and the legacy 0) is this
+/// process, a Process object its target.
+pub(crate) fn process_handle_pid(h: u64) -> Option<i32> {
+    const CURRENT_PROCESS: u64 = u64::MAX;
+    const CURRENT_PROCESS_32: u64 = 0xFFFF_FFFF;
+    if h == 0 || h == CURRENT_PROCESS || h == CURRENT_PROCESS_32 {
+        return Some(unsafe { getpid() });
+    }
+    if h < NT_HANDLE_BASE {
+        return None;
+    }
+    with_nt(|st| match st.handles.get(&h) {
+        Some(NtObject::Process { pid, .. }) => Some(*pid as i32),
+        _ => None,
+    })
+}
+
+/// Whether `h` names this process (the pseudo handle or an opened handle to itself).
+pub(crate) fn process_handle_is_current(h: u64) -> bool {
+    process_handle_pid(h) == Some(unsafe { getpid() })
+}
+
+/// Copy `len` bytes from this process's `src` to `dst` in process `pid`.
+fn write_process_memory(pid: i32, dst: *mut u8, src: *const u8, len: usize) -> i32 {
+    const SYS_PROCESS_VM_WRITEV: i64 = 311;
+    const STATUS_PARTIAL_COPY: i32 = 0x8000_000Du32 as i32;
+    #[repr(C)]
+    struct Iovec {
+        base: *const u8,
+        len: usize,
+    }
+    if len == 0 {
+        return STATUS_SUCCESS;
+    }
+    if pid == unsafe { getpid() } {
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+        return STATUS_SUCCESS;
+    }
+    let local = Iovec { base: src, len };
+    let remote = Iovec { base: dst, len };
+    let n = unsafe {
+        syscall(
+            SYS_PROCESS_VM_WRITEV,
+            i64::from(pid),
+            &local as *const Iovec as i64,
+            1i64,
+            &remote as *const Iovec as i64,
+            1i64,
+            0i64,
+        )
+    };
+    if n == len as i64 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_PARTIAL_COPY
+    }
+}
+
+/// KsecDD's client-memory ioctls, which lsasrv uses to hand results to its callers:
+/// IOCTL_KSEC_ALLOC_VM { HANDLE Process; ULONG Size } -> PVOID,
+/// IOCTL_KSEC_FREE_VM { HANDLE Process; PVOID Address },
+/// IOCTL_KSEC_COPY_VM { HANDLE Process; PVOID Client; PVOID Local; ULONG Size; ULONG ToClient }.
+/// Another process's memory comes from its remote-VM arena (see `remote_vm`).
+fn ksec_client_vm_ioctl(code: u32, input: &[u8], out: *mut u8, out_len: usize) -> i32 {
+    const IOCTL_KSEC_ALLOC_VM: u32 = 0x0039_004C;
+    const IOCTL_KSEC_FREE_VM: u32 = 0x0039_0050;
+    const IOCTL_KSEC_COPY_VM: u32 = 0x0039_0054;
+    const MEM_COMMIT_RESERVE: u64 = 0x3000;
+    const MEM_RELEASE: u64 = 0x8000;
+    const PAGE_READWRITE: u64 = 0x04;
+    const CURRENT_PROCESS: u64 = u64::MAX;
+    let u64_at = |o: usize| {
+        input
+            .get(o..o + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u32_at = |o: usize| {
+        input
+            .get(o..o + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let Some(proc_h) = u64_at(0) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(pid) = process_handle_pid(proc_h) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let is_self = pid == unsafe { getpid() };
+    match code {
+        IOCTL_KSEC_ALLOC_VM => {
+            let (Some(size), true) = (u32_at(8), out_len >= 8 && !out.is_null()) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if !is_self {
+                return match crate::remote_vm::alloc(pid, size as usize) {
+                    Ok((addr, _)) => {
+                        unsafe { ptr::write_unaligned(out as *mut u64, addr) };
+                        STATUS_SUCCESS
+                    }
+                    Err(st) => st,
+                };
+            }
+            let mut base = 0u64;
+            let mut sz = u64::from(size);
+            let mut a = [0u64; 11];
+            a[0] = CURRENT_PROCESS;
+            a[1] = (&mut base as *mut u64) as u64;
+            a[3] = (&mut sz as *mut u64) as u64;
+            a[4] = MEM_COMMIT_RESERVE;
+            a[5] = PAGE_READWRITE;
+            let st = unsafe { crate::runtime::handle_nt_alloc_vm(&a) };
+            if st == STATUS_SUCCESS {
+                unsafe { ptr::write_unaligned(out as *mut u64, base) };
+            }
+            st
+        }
+        IOCTL_KSEC_FREE_VM => {
+            let Some(addr) = u64_at(8) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if !is_self {
+                return crate::remote_vm::free(pid, addr);
+            }
+            let mut base = addr;
+            let mut sz = 0u64;
+            let mut a = [0u64; 11];
+            a[0] = CURRENT_PROCESS;
+            a[1] = (&mut base as *mut u64) as u64;
+            a[2] = (&mut sz as *mut u64) as u64;
+            a[3] = MEM_RELEASE;
+            unsafe { crate::runtime::handle_nt_free_vm(&a) }
+        }
+        IOCTL_KSEC_COPY_VM => {
+            let (Some(client), Some(local), Some(size), Some(to_client)) =
+                (u64_at(8), u64_at(16), u32_at(24), u32_at(28))
+            else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            if client == 0 || local == 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if to_client != 0 {
+                write_process_memory(pid, client as *mut u8, local as *const u8, size as usize)
+            } else if is_self {
+                unsafe {
+                    ptr::copy_nonoverlapping(client as *const u8, local as *mut u8, size as usize)
+                };
+                STATUS_SUCCESS
+            } else {
+                STATUS_NOT_SUPPORTED
+            }
+        }
+        _ => STATUS_NOT_SUPPORTED,
+    }
+}
+
+/// OBJECT_TYPE_INFORMATION (0x68 bytes) followed by the type name it points to. Callers ask
+/// with a zero-length buffer first and expect STATUS_INFO_LENGTH_MISMATCH plus the size.
+fn write_object_type_information(name: &str, out: *mut u8, len: usize, ret: *mut u32) -> i32 {
+    const OBJECT_TYPE_INFORMATION_LEN: usize = 0x68;
+    const NAME_ALIGN: usize = 8;
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    let name_bytes = wide.len() * 2;
+    let need = (OBJECT_TYPE_INFORMATION_LEN + name_bytes + 2).next_multiple_of(NAME_ALIGN);
+    if !ret.is_null() {
+        unsafe { *ret = need as u32 };
+    }
+    if out.is_null() || len < need {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    unsafe {
+        ptr::write_bytes(out, 0, need);
+        let buf = out.add(OBJECT_TYPE_INFORMATION_LEN);
+        ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, buf, name_bytes);
+        // UNICODE_STRING { Length, MaximumLength, Buffer }
+        ptr::write_unaligned(out as *mut u16, name_bytes as u16);
+        ptr::write_unaligned(out.add(2) as *mut u16, (name_bytes + 2) as u16);
+        ptr::write_unaligned(out.add(8) as *mut u64, buf as u64);
+    }
+    STATUS_SUCCESS
+}
+
+/// NtQueryEvent(EventBasicInformation): EVENT_BASIC_INFORMATION { EventType, EventState }.
+fn nt_query_event(h: u64, class: u32, out: *mut u8, len: u64, ret: *mut u32) -> i32 {
+    const EVENT_BASIC_INFORMATION: u32 = 0;
+    const EVENT_BASIC_INFORMATION_LEN: usize = 8;
+    const NOTIFICATION_EVENT: u32 = 0;
+    const SYNCHRONIZATION_EVENT: u32 = 1;
+    const STATUS_OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024u32 as i32;
+    if class != EVENT_BASIC_INFORMATION {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if (len as usize) < EVENT_BASIC_INFORMATION_LEN {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    ensure_remote_handle_imported(h);
+    let info = with_nt(|st| match st.handles.get(&h) {
+        Some(NtObject::Event {
+            state,
+            manual_reset,
+            shm_ptr,
+        }) => {
+            let signaled = if *shm_ptr != 0 {
+                shm_event_is_set(*shm_ptr)
+            } else {
+                state.0.lock().map(|g| *g).unwrap_or(false)
+            };
+            Some((*manual_reset, signaled))
+        }
+        _ => None,
+    });
+    let Some((manual_reset, signaled)) = info else {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    };
+    let kind = if manual_reset {
+        NOTIFICATION_EVENT
+    } else {
+        SYNCHRONIZATION_EVENT
+    };
+    unsafe {
+        ptr::write_unaligned(out as *mut u32, kind);
+        ptr::write_unaligned(out.add(4) as *mut i32, i32::from(signaled));
+        if !ret.is_null() {
+            *ret = EVENT_BASIC_INFORMATION_LEN as u32;
+        }
+    }
+    STATUS_SUCCESS
 }
 
 fn shm_event_try_consume(shm_ptr: usize, manual: bool) -> bool {
@@ -8788,18 +9058,79 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
+/// S-1-5-21-1000-1000-1000-1001: the interactive user every non-system process runs as.
+const DEFAULT_USER_SID: [u8; 28] = [
+    1, 5, 0, 0, 0, 0, 0, 5, // S-1-5 (SECURITY_NT_AUTHORITY)
+    21, 0, 0, 0, // 21 (SECURITY_NT_NON_UNIQUE)
+    0xE8, 0x03, 0, 0, // 1000
+    0xE8, 0x03, 0, 0, // 1000
+    0xE8, 0x03, 0, 0, // 1000
+    0xE9, 0x03, 0, 0, // 1001
+];
+/// S-1-5-18 (LocalSystem).
+const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+/// S-1-5-32-544 (BUILTIN\Administrators): the default owner of LocalSystem's objects.
+const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
+const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+
+/// Whether this process's primary token is LocalSystem. Windows starts its system
+/// processes (smss, wininit, services, lsass) with the boot SYSTEM token and children
+/// inherit their parent's token; gbexec takes the boot token from `GLASSBONE_TOKEN=system`
+/// and child processes inherit it with the environment.
+fn token_is_local_system() -> bool {
+    static SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| {
+        std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system"))
+    })
+}
+
+/// TokenUser's SID.
+fn token_user_sid() -> &'static [u8] {
+    if token_is_local_system() {
+        &LOCAL_SYSTEM_SID
+    } else {
+        &DEFAULT_USER_SID
+    }
+}
+
+/// TokenOwner's SID (the default owner of new objects).
+fn token_owner_sid() -> &'static [u8] {
+    if token_is_local_system() {
+        &ADMINISTRATORS_SID
+    } else {
+        &DEFAULT_USER_SID
+    }
+}
+
 fn write_user_sid(dst: *mut u8) -> usize {
-    // S-1-5-21-1000-1000-1000-1001 (28 bytes: Revision=1, SubAuthCount=5, Authority=5, 5*u32)
-    let sid: [u8; 28] = [
-        1, 5, 0, 0, 0, 0, 0, 5, // S-1-5 (SECURITY_NT_AUTHORITY)
-        21, 0, 0, 0, // 21 (SECURITY_NT_NON_UNIQUE)
-        0xE8, 0x03, 0, 0, // 1000
-        0xE8, 0x03, 0, 0, // 1000
-        0xE8, 0x03, 0, 0, // 1000
-        0xE9, 0x03, 0, 0, // 1001
-    ];
+    let sid = token_user_sid();
     unsafe { ptr::copy_nonoverlapping(sid.as_ptr(), dst, sid.len()) };
     sid.len()
+}
+
+/// A `{ PSID, ... }` token structure of `header` bytes followed by the SID it points to.
+fn write_token_sid_struct(
+    out: *mut u8,
+    len: usize,
+    ret: *mut u32,
+    header: usize,
+    sid: &[u8],
+) -> i32 {
+    let req = header + sid.len();
+    if !ret.is_null() {
+        unsafe { *ret = req as u32 };
+    }
+    if out.is_null() || len < req {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    unsafe {
+        ptr::write_bytes(out, 0, header);
+        let sid_ptr = out.add(header);
+        ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
+        ptr::copy_nonoverlapping(sid.as_ptr(), sid_ptr, sid.len());
+    }
+    STATUS_SUCCESS
 }
 
 fn nt_query_information_token(args: &[u64; 11]) -> i32 {
@@ -8810,21 +9141,9 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
     let ret = args[4] as *mut u32;
     match class {
         1 => {
-            // TokenUser: TOKEN_USER (16B) + SID (28B) = 44B
-            let req = 44usize;
-            if !ret.is_null() {
-                unsafe { *ret = req as u32 };
-            }
-            if out.is_null() || len < req {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            unsafe {
-                ptr::write_bytes(out, 0, req);
-                let sid_ptr = out.add(16);
-                ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
-                write_user_sid(sid_ptr);
-            }
-            STATUS_SUCCESS
+            // TokenUser: TOKEN_USER { SID_AND_ATTRIBUTES } (16B) + SID
+            const TOKEN_USER_LEN: usize = 16;
+            write_token_sid_struct(out, len, ret, TOKEN_USER_LEN, token_user_sid())
         }
         2 => {
             // TokenGroups: 1 built-in group S-1-5-32-544 (BUILTIN\Administrators, SE_GROUP_ENABLED|MANDATORY)
@@ -8852,21 +9171,15 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         4 | 5 => {
-            // TokenOwner / TokenPrimaryGroup: PSID (8B) + SID (28B) = 36B
-            let req = 36usize;
-            if !ret.is_null() {
-                unsafe { *ret = req as u32 };
-            }
-            if out.is_null() || len < req {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            unsafe {
-                ptr::write_bytes(out, 0, req);
-                let sid_ptr = out.add(8);
-                ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
-                write_user_sid(sid_ptr);
-            }
-            STATUS_SUCCESS
+            // TokenOwner / TokenPrimaryGroup: PSID (8B) + SID
+            const TOKEN_OWNER: u32 = 4;
+            const TOKEN_OWNER_LEN: usize = 8;
+            let sid = if class == TOKEN_OWNER {
+                token_owner_sid()
+            } else {
+                token_user_sid()
+            };
+            write_token_sid_struct(out, len, ret, TOKEN_OWNER_LEN, sid)
         }
         6 => {
             // TokenDefaultDacl: PACL (8B) + valid empty 8B ACL = 16B
@@ -8925,7 +9238,8 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         25 => {
-            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (16B) + S-1-16-12288 (High Mandatory Level, 12B) = 28B
+            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (16B) + S-1-16-<level> (12B) = 28B;
+            // High for the user, System for LocalSystem.
             let req = 28usize;
             if !ret.is_null() {
                 unsafe { *ret = req as u32 };
@@ -8938,8 +9252,14 @@ fn nt_query_information_token(args: &[u64; 11]) -> i32 {
                 let sid_ptr = out.add(16);
                 ptr::copy_nonoverlapping((sid_ptr as u64).to_le_bytes().as_ptr(), out, 8);
                 ptr::copy_nonoverlapping(0x60u32.to_le_bytes().as_ptr(), out.add(8), 4);
-                let high_sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0];
-                ptr::copy_nonoverlapping(high_sid.as_ptr(), sid_ptr, high_sid.len());
+                let rid = if token_is_local_system() {
+                    SECURITY_MANDATORY_SYSTEM_RID
+                } else {
+                    SECURITY_MANDATORY_HIGH_RID
+                };
+                let mut label_sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0];
+                label_sid[8..12].copy_from_slice(&rid.to_le_bytes());
+                ptr::copy_nonoverlapping(label_sid.as_ptr(), sid_ptr, label_sid.len());
             }
             STATUS_SUCCESS
         }
@@ -9453,6 +9773,43 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         }
     }
     STATUS_SUCCESS
+}
+
+/// `NtWaitForWorkViaWorkerFactory`'s fifth argument, WORKER_FACTORY_DEFERRED_WORK: work the
+/// kernel does for the worker before it waits. ntdll fills it from
+/// `TpCallbackSendAlpcMessageOnCompletion`; rpcrt4 sends its LRPC replies this way, so a
+/// dropped deferred send leaves the RPC client waiting forever.
+fn run_worker_factory_deferred_work(deferred: u64) {
+    const DW_ALPC_SEND_MESSAGE: usize = 0x00;
+    const DW_ALPC_SEND_MESSAGE_PORT: usize = 0x08;
+    const DW_ALPC_SEND_MESSAGE_FLAGS: usize = 0x10;
+    const DW_FLAGS: usize = 0x14;
+    const DW_FLAG_ALPC_SEND: u32 = 0x1;
+    if deferred == 0 {
+        return;
+    }
+    let p = deferred as *const u8;
+    let flags = unsafe { ptr::read_unaligned(p.add(DW_FLAGS) as *const u32) };
+    if flags & DW_FLAG_ALPC_SEND == 0 {
+        return;
+    }
+    let msg = unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE) as *const u64) };
+    let port = unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE_PORT) as *const u64) };
+    let send_flags =
+        unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE_FLAGS) as *const u32) };
+    if msg == 0 || !alpc::is_port(port) {
+        return;
+    }
+    let mut a = [0u64; 11];
+    a[0] = port;
+    a[1] = u64::from(send_flags);
+    a[2] = msg;
+    let st = alpc::send_wait_receive(&a);
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || st != STATUS_SUCCESS {
+        eprintln!(
+            "[gbexec-nt] worker factory deferred ALPC send (port={port:#x}, flags={send_flags:#x}) -> {st:#x}"
+        );
+    }
 }
 
 fn maybe_spawn_wf_worker(wf: &Arc<WorkerFactoryState>) {
@@ -10942,6 +11299,22 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         write_iosb(iosb, STATUS_SUCCESS, out_len);
                         return STATUS_SUCCESS;
                     }
+                    // IOCTL_KSEC_ALLOC_VM / FREE_VM / COPY_VM
+                    0x0039_004C | 0x0039_0050 | 0x0039_0054 => {
+                        let input = if in_buf.is_null() {
+                            &[][..]
+                        } else {
+                            unsafe { core::slice::from_raw_parts(in_buf, in_len) }
+                        };
+                        let st = ksec_client_vm_ioctl(ioctl_code, input, out_buf, out_len);
+                        let written = if st == STATUS_SUCCESS && ioctl_code == 0x0039_004C {
+                            8
+                        } else {
+                            0
+                        };
+                        write_iosb(iosb, st, written);
+                        return st;
+                    }
                     // IOCTL_KSEC_ENCRYPT_MEMORY* / DECRYPT_MEMORY*
                     0x0039_0014 | 0x0039_0018 | 0x0039_001C | 0x0039_0020 | 0x0039_0024
                     | 0x0039_0028 => {
@@ -11571,6 +11944,22 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     *out.add(1) = u8::from(flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0);
                 }
                 return STATUS_SUCCESS;
+            }
+            const OBJECT_TYPE_INFORMATION_CLASS: u32 = 2;
+            const CURRENT_PROCESS: u64 = u64::MAX;
+            const CURRENT_THREAD: u64 = u64::MAX - 1;
+            if class == OBJECT_TYPE_INFORMATION_CLASS {
+                let type_name = match h {
+                    CURRENT_PROCESS => Some("Process"),
+                    CURRENT_THREAD => Some("Thread"),
+                    _ => {
+                        ensure_remote_handle_imported(h);
+                        with_nt(|st| st.handles.get(&h).map(NtObject::type_name))
+                    }
+                };
+                if let Some(name) = type_name {
+                    return write_object_type_information(name, out, len, ret);
+                }
             }
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len) };
@@ -12785,8 +13174,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let h = args[0];
             let exit_code = args[1] as u32;
             let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
-            let main_pid = unsafe { getpid() as u32 };
-            if (h == 0 || h == u64::MAX - 1) && cur_tid != main_pid {
+            if h == 0 || h == u64::MAX - 1 {
+                // Windows ends the process with its last thread only; the main thread may
+                // exit early (lsass does after init). Linux keeps the process alive while
+                // any thread runs, so the main thread can leave with SYS_exit too.
+                let others_alive = with_nt(|st| st.thread_tebs.iter().any(|(t, _)| *t != cur_tid));
+                if !others_alive {
+                    record_process_exit_code(unsafe { getpid() as u32 }, exit_code);
+                    unsafe { _exit(exit_code as i32) };
+                }
                 let done_opt =
                     with_nt(|st| st.thread_sync.get(&cur_tid).map(|(d, _)| Arc::clone(d)));
                 if let Some(done) = done_opt {
@@ -12957,7 +13353,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         // (SubsystemName, HandleId, GenerateOnClose): the SRM writes a close audit only when
         // the open asked for one; no audit policy is active, so there is nothing to record.
-        "NtCloseObjectAuditAlarm" => STATUS_SUCCESS,
+        // Audit-only services: gbexec keeps no security audit log.
+        "NtCloseObjectAuditAlarm" | "NtPrivilegedServiceAuditAlarm" => STATUS_SUCCESS,
+        "NtQueryEvent" => nt_query_event(
+            args[0],
+            args[1] as u32,
+            args[2] as *mut u8,
+            args[3],
+            args[4] as *mut u32,
+        ),
         // (SubsystemName, HandleId, ObjectTypeName, ObjectName, SecurityDescriptor,
         //  DesiredAccess, GenericMapping, ObjectCreation, GrantedAccess, AccessStatus,
         //  GenerateOnClose)
@@ -13145,22 +13549,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
         }
         "NtWriteVirtualMemory" => {
-            let proc_h = args[0];
             let base = args[1] as *mut u8;
             let buf = args[2] as *const u8;
             let len = (args[3] as u32) as usize;
             let ret = args[4] as *mut usize;
-            if (proc_h == 0 || proc_h == u64::MAX) && !base.is_null() && !buf.is_null() {
-                if len > 0 {
-                    unsafe { ptr::copy_nonoverlapping(buf, base, len) };
-                }
-                if !ret.is_null() {
-                    unsafe { *ret = len };
-                }
-                STATUS_SUCCESS
-            } else {
-                STATUS_ACCESS_DENIED
+            let Some(pid) = process_handle_pid(args[0]) else {
+                return STATUS_ACCESS_DENIED;
+            };
+            if base.is_null() || buf.is_null() {
+                return STATUS_ACCESS_DENIED;
             }
+            let st = write_process_memory(pid, base, buf, len);
+            if !ret.is_null() {
+                unsafe { *ret = if st == STATUS_SUCCESS { len } else { 0 } };
+            }
+            st
         }
         "NtPowerInformation" => {
             let level = args[0] as u32;
@@ -13195,9 +13598,14 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtOpenDirectoryObject" => {
+        // Directory objects are name-only here (their contents live in the subsystems that
+        // own them), so creating one and opening one are the same operation.
+        "NtOpenDirectoryObject" | "NtCreateDirectoryObject" | "NtCreateDirectoryObjectEx" => {
             let out_h = args[0] as *mut u64;
             let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(std::io::stderr(), "[gbexec-ob] {name}('{raw}')");
+            }
             let h = alloc_handle(NtObject::NamedDirectory(raw));
             if !out_h.is_null() {
                 unsafe { *out_h = h };
@@ -14119,6 +14527,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let Some(wf) = wf_opt else {
                 return STATUS_INVALID_HANDLE;
             };
+            run_worker_factory_deferred_work(args[4]);
             let (lock, cvar) = &*wf.iocp;
             let mut guard = lock.lock().unwrap();
             loop {
@@ -16661,6 +17070,137 @@ mod nt_core_tests {
         let mut map = RegOverlay::default();
         assert_eq!(apply_reg_records(&buf, &mut map), (whole, 1));
         assert_eq!(map.get("k", "v"), Some(&(1, b"data".to_vec())));
+    }
+
+    #[test]
+    fn ksec_client_vm_ioctls_allocate_copy_and_free_in_this_process() {
+        const CURRENT_PROCESS: u64 = u64::MAX;
+        const ALLOC_VM: u32 = 0x0039_004C;
+        const FREE_VM: u32 = 0x0039_0050;
+        const COPY_VM: u32 = 0x0039_0054;
+        const SIZE: u32 = 64;
+        assert!(process_handle_is_current(CURRENT_PROCESS));
+
+        let mut alloc_in = Vec::new();
+        alloc_in.extend_from_slice(&CURRENT_PROCESS.to_le_bytes());
+        alloc_in.extend_from_slice(&SIZE.to_le_bytes());
+        alloc_in.extend_from_slice(&0u32.to_le_bytes());
+        let mut addr = 0u64;
+        assert_eq!(
+            ksec_client_vm_ioctl(ALLOC_VM, &alloc_in, (&mut addr as *mut u64).cast(), 8),
+            STATUS_SUCCESS
+        );
+        assert_ne!(addr, 0);
+
+        let local = *b"lsa hands this to its caller";
+        let mut copy_in = Vec::new();
+        copy_in.extend_from_slice(&CURRENT_PROCESS.to_le_bytes());
+        copy_in.extend_from_slice(&addr.to_le_bytes());
+        copy_in.extend_from_slice(&(local.as_ptr() as u64).to_le_bytes());
+        copy_in.extend_from_slice(&(local.len() as u32).to_le_bytes());
+        copy_in.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            ksec_client_vm_ioctl(COPY_VM, &copy_in, ptr::null_mut(), 0),
+            STATUS_SUCCESS
+        );
+        let copied = unsafe { std::slice::from_raw_parts(addr as *const u8, local.len()) };
+        assert_eq!(copied, &local);
+
+        let mut free_in = Vec::new();
+        free_in.extend_from_slice(&CURRENT_PROCESS.to_le_bytes());
+        free_in.extend_from_slice(&addr.to_le_bytes());
+        assert_eq!(
+            ksec_client_vm_ioctl(FREE_VM, &free_in, ptr::null_mut(), 0),
+            STATUS_SUCCESS
+        );
+    }
+
+    #[test]
+    fn writable_windows_subtrees_match_whole_components() {
+        assert_eq!(writable_windows_dir("temp\\x.tmp"), Some("Temp"));
+        assert_eq!(writable_windows_dir("Temp"), Some("Temp"));
+        assert_eq!(writable_windows_dir("Templates"), None);
+        assert_eq!(
+            writable_windows_dir("system32/microsoft/protect/S-1-5-18/User"),
+            Some("System32\\Microsoft\\Protect")
+        );
+        assert_eq!(writable_windows_dir("System32\\Microsoft"), None);
+        assert_eq!(writable_windows_dir("System32\\kernel32.dll"), None);
+    }
+
+    #[test]
+    fn query_event_reports_type_and_state() {
+        const NOTIFICATION_EVENT: u64 = 0;
+        let mut h = 0u64;
+        let mut a = [0u64; 11];
+        a[0] = (&mut h as *mut u64) as u64;
+        a[3] = NOTIFICATION_EVENT;
+        assert_eq!(dispatch_nt_syscall("NtCreateEvent", 0, &a), STATUS_SUCCESS);
+        let query = |h: u64| {
+            let mut info = [0u32; 2];
+            let mut got = 0u32;
+            let mut a = [0u64; 11];
+            a[0] = h;
+            a[2] = info.as_mut_ptr() as u64;
+            a[3] = 8;
+            a[4] = (&mut got as *mut u32) as u64;
+            let st = dispatch_nt_syscall("NtQueryEvent", 0, &a);
+            (st, info, got)
+        };
+        assert_eq!(query(h), (STATUS_SUCCESS, [0, 0], 8));
+        let mut a = [0u64; 11];
+        a[0] = h;
+        assert_eq!(dispatch_nt_syscall("NtSetEvent", 0, &a), STATUS_SUCCESS);
+        assert_eq!(query(h), (STATUS_SUCCESS, [0, 1], 8));
+
+        // ObjectTypeInformation: size probe first, then the "Event" type name.
+        const OBJECT_TYPE_INFORMATION: u64 = 2;
+        let mut need = 0u32;
+        let mut q = [0u64; 11];
+        q[0] = h;
+        q[1] = OBJECT_TYPE_INFORMATION;
+        q[4] = (&mut need as *mut u32) as u64;
+        assert_eq!(
+            dispatch_nt_syscall("NtQueryObject", 0, &q),
+            STATUS_INFO_LENGTH_MISMATCH
+        );
+        let mut buf = vec![0u8; need as usize];
+        q[2] = buf.as_mut_ptr() as u64;
+        q[3] = u64::from(need);
+        assert_eq!(dispatch_nt_syscall("NtQueryObject", 0, &q), STATUS_SUCCESS);
+        let name_len = usize::from(u16::from_le_bytes([buf[0], buf[1]]));
+        let name_ptr = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as *const u16;
+        let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len / 2) };
+        assert_eq!(String::from_utf16_lossy(name), "Event");
+
+        assert_eq!(dispatch_nt_syscall("NtClose", 0, &a), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn token_sid_structures_point_at_their_variable_length_sid() {
+        let mut buf = [0u8; 64];
+        let mut need = 0u32;
+        assert_eq!(
+            write_token_sid_struct(ptr::null_mut(), 0, &mut need, 16, &LOCAL_SYSTEM_SID),
+            STATUS_BUFFER_TOO_SMALL
+        );
+        assert_eq!(need, 28);
+        assert_eq!(
+            write_token_sid_struct(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut need,
+                16,
+                &LOCAL_SYSTEM_SID
+            ),
+            STATUS_SUCCESS
+        );
+        let sid_ptr = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        assert_eq!(sid_ptr, buf.as_ptr() as u64 + 16);
+        assert_eq!(&buf[16..28], &LOCAL_SYSTEM_SID);
+        // Tests run without GLASSBONE_TOKEN: the interactive user.
+        assert_eq!(token_user_sid(), &DEFAULT_USER_SID);
+        assert_eq!(token_owner_sid(), &DEFAULT_USER_SID);
     }
 
     #[test]
