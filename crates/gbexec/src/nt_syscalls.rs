@@ -9699,6 +9699,10 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     if let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) {
         cmd.arg("--sysroot").arg(wr.join("System32"));
     }
+    // A traced process's children are traced from their first system call
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        cmd.arg("--trace");
+    }
     cmd.arg(&linux_exe);
     let parsed = parse_windows_cmdline(&cmdline);
     if parsed.len() > 1 {
