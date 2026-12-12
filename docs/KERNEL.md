@@ -42,7 +42,11 @@ groups running.
    references to gbexec-side objects until their stage moves them.
 2. **K2: dispatcher objects and waits.** Events, mutants, semaphores, timers, keyed events,
    `NtWaitFor*Object(s)`, `NtSignalAndWaitForSingleObject`, APC delivery. Named objects
-   no longer need `/dev/shm`.
+   no longer need `/dev/shm`. Until then gbexec's named objects are `/dev/shm/gb_*` files
+   that outlive their last handle (until the Linux machine reboots): a named event stays
+   signaled into the next run, and a service that insists on creating a fresh named object
+   fails on a leftover one (rpcss refuses an existing ROT hint table, and RpcSs stops with
+   access denied). A new system start needs those files removed first.
 3. **K3: processes and threads.** `NtCreateUserProcess`, `NtCreateThreadEx`, terminate,
    query/set information, the existing `_EPROCESS`/`_ETHREAD` objects become the only ones.
 4. **K4: security.** Token objects (today `nt_syscalls/token.rs`), privileges, access checks,
