@@ -1823,6 +1823,14 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         }
     };
 
+    // Error and warning statuses (severity bit set) name the call that failed in traces.
+    if status < 0 && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-nt] ssn=0x{raw_ssn:04x} -> status=0x{:08x}",
+            status as u32
+        );
+    }
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
     sud_set(SUD_BLOCK);
 }
@@ -3762,6 +3770,27 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
+
+    // GLASSBONE_TRACE_DIR: a traced process (and its traced children) writes its diagnostics
+    // to <dir>/<pid>-<image>.log instead of the shared stderr.
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && let Some(dir) = env::var_os("GLASSBONE_TRACE_DIR").filter(|d| !d.is_empty())
+    {
+        const SYS_DUP2: i64 = 33;
+        const STDERR_FD: i64 = 2;
+        let image = exe.rsplit(['/', '\\']).next().unwrap_or("image");
+        let path = PathBuf::from(&dir).join(format!("{}-{image}.log", std::process::id()));
+        match fs::File::create(&path) {
+            Ok(f) => unsafe {
+                syscall(
+                    SYS_DUP2,
+                    i64::from(std::os::fd::AsRawFd::as_raw_fd(&f)),
+                    STDERR_FD,
+                );
+            },
+            Err(e) => eprintln!("[gbexec] trace file {}: {e}", path.display()),
+        }
+    }
 
     if let Ok(mut guard) = PROCESS_ARGS.lock() {
         *guard = guest_args;
