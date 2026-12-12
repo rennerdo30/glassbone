@@ -149,6 +149,30 @@ macro_rules! alpc_trace {
     };
 }
 
+/// GLASSBONE_TRACE_ALPC_DATA=<n>: the first n bytes of every sent message, in hex.
+fn trace_data(msg_id: u32, data: &[u8]) {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("GLASSBONE_TRACE_ALPC_DATA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    if limit == 0 {
+        return;
+    }
+    let hex: String = data
+        .iter()
+        .take(limit)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let _ = writeln!(
+        std::io::stderr(),
+        "[gbexec-alpc] data (msg_id={msg_id}, {} bytes): {hex}",
+        data.len()
+    );
+}
+
 fn current_ids() -> (u32, u32) {
     let pid = unsafe { getpid() } as u32;
     let tid = unsafe { syscall(SYS_GETTID) } as u32;
@@ -1430,6 +1454,7 @@ pub(super) fn send_wait_receive(args: &[u64; 11]) -> i32 {
         let data = unsafe { core::slice::from_raw_parts(send_msg.add(PORT_MESSAGE_LEN), data_len) }
             .to_vec();
         let attrs = read_send_attrs(send_attr);
+        trace_data(msg_id, &data);
         let view = attrs
             .view
             .and_then(|(base, size)| with_alpc(|g| g.view_ref(base, size)));
