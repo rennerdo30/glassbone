@@ -47,6 +47,7 @@
 #include "nt_ob.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
+#include "nt_services.h"
 #include "driver_host.h"
 
 /* Portable Linux 6.x / 7.x timer helpers */
@@ -16459,6 +16460,7 @@ void gb_nt_exports_exit(void)
 
 	gb_ps_initial_system_process = NULL;
 	gb_etw_exit();
+	gb_license_exit();
 	gb_cm_exit();
 	gb_ps_exit();
 	gb_ob_exit();

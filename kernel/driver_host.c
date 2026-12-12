@@ -27,6 +27,7 @@
 #include "gs_fixup.h"
 #include "pe_loader.h"
 #include "nt_exports.h"
+#include "nt_services.h"
 
 struct gb_shutdown_entry {
 	struct list_head         list;
@@ -2168,6 +2169,20 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 bool gb_host_device_exists(const char *name)
 {
 	return gb_host_find_device_object(name) != NULL;
+}
+
+/*
+ * NtSerializeBoot(): ntoskrnl checks SeTcbPrivilege for user-mode callers,
+ * then PnpSerializeBoot waits for PnpSystemDeviceEnumerationComplete once the
+ * boot drivers are initialized. Drivers here are loaded and started by the
+ * host as a whole, so no device enumeration is in flight once user mode
+ * runs and the wait is already satisfied. The privilege check joins the
+ * kernel's tokens (K4).
+ */
+NTSTATUS gb_svc_NtSerializeBoot(const u64 *a)
+{
+	(void)a;
+	return STATUS_SUCCESS;
 }
 
 int gb_driver_host_init(void)

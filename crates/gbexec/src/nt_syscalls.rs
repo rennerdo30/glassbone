@@ -13453,7 +13453,24 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 STATUS_OBJECT_NAME_NOT_FOUND
             }
         }
-        "NtQueryLicenseValue" | "NtQueryMultipleValueKey" => STATUS_OBJECT_NAME_NOT_FOUND,
+        // License values are the kernel's (glassbone.ko, nt_license.c: the installation's
+        // ProductPolicy).
+        "NtQueryLicenseValue" => {
+            let status = match crate::runtime::kernel_service(name) {
+                Some(id) => crate::runtime::kernel_service_call(id, args),
+                None => STATUS_OBJECT_NAME_NOT_FOUND,
+            };
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let value = read_unicode_string(args[0] as *const UnicodeString);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-nt] NtQueryLicenseValue('{}') -> {status:#x}",
+                    value.unwrap_or_default()
+                );
+            }
+            status
+        }
+        "NtQueryMultipleValueKey" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtQueryInstallUILanguage" | "NtQueryDefaultUILanguage" => {
             // The kernel reads these from Control\Nls\Language at boot: InstallLanguage is the
             // language Windows was installed in, Default the system UI language.
@@ -13689,8 +13706,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             unsafe { ptr::write_unaligned(out, name ^ WNF_STATE_KEY) };
             STATUS_SUCCESS
         }
-        "NtDeleteWnfStateName" => {
-            // (StateName*): drop the name's data.
+        "NtDeleteWnfStateName" | "NtDeleteWnfStateData" => {
+            // NtDeleteWnfStateName(StateName*) / NtDeleteWnfStateData(StateName*,
+            // ExplicitScope): drop the name's data. ntoskrnl!ExpWnfDeleteStateData frees the
+            // data without touching the change stamp or notifying subscribers, so a later
+            // query sees no data and stamp 0, as for a name never written.
             let name_ptr = args[0] as *const u64;
             if name_ptr.is_null() {
                 return STATUS_INVALID_PARAMETER;
@@ -14313,6 +14333,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 STATUS_NOT_SUPPORTED
             }
         }
+        // The Plug and Play manager is the kernel's (glassbone.ko, driver_host.c).
+        "NtSerializeBoot" => match crate::runtime::kernel_service(name) {
+            Some(id) => crate::runtime::kernel_service_call(id, args),
+            None => STATUS_NOT_IMPLEMENTED,
+        },
         "NtConnectPort" => nt_connect_port(args, false),
         "NtSecureConnectPort" => nt_connect_port(args, true),
         "NtRequestWaitReplyPort" => nt_request_wait_reply_port(args),

@@ -102,3 +102,14 @@ sessions yet, so no provider is enabled and no notification is queued; the sessi
 consumer functions report STATUS_NOT_SUPPORTED. Before this, every EventRegister failed
 (ntdll's once-per-process notification setup failed), and services that check it stopped:
 the Power service failed its start and held the svchost startup up for about 50 s.
+
+### Other executive services
+
+- `NtQueryLicenseValue` (`nt_license.c`) answers from the booted installation's license
+  policy, the `ProductPolicy` value of `ProductOptions`, cached at the first query: exact
+  names in a sorted index, as ntoskrnl's `SLQueryLicenseValueInternal`. The names ntoskrnl
+  answers from kernel providers (expiration date and similar) are not cached values and are
+  not found here.
+- `NtSerializeBoot` (`driver_host.c`) returns at once: ntoskrnl waits until Plug and Play has
+  enumerated the system devices, and the driver host has no enumeration in flight once user
+  mode runs. Its SeTcbPrivilege check waits for K4.

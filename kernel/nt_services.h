@@ -41,4 +41,11 @@ NTSTATUS gb_svc_NtFlushKey(const u64 *a);
 /* Event tracing (nt_etw.c) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a);
 
+/* Plug and Play (driver_host.c) */
+NTSTATUS gb_svc_NtSerializeBoot(const u64 *a);
+
+/* License values (nt_license.c) */
+NTSTATUS gb_svc_NtQueryLicenseValue(const u64 *a);
+void gb_license_exit(void);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */
