@@ -14,7 +14,8 @@
 //! * Queued messages post a completion packet to an associated I/O completion port, which
 //!   is how the rpcrt4 thread pool drives LRPC servers and asynchronous clients.
 //!
-//! Large payloads travel in section views backed by shared `/dev/shm` files.
+//! Large payloads travel in section views backed by unlinked `/dev/shm` files; a message
+//! carries its section's descriptor (SCM_RIGHTS), so the view outlives the sender's handle.
 
 use super::{
     IocpQueue, NtObject, ObjectAttributes, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE,
@@ -30,7 +31,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -229,16 +230,31 @@ fn read_send_attrs(attr: *const u8) -> SendAttrs {
 // ---- shared section views ----
 
 /// A view of a shared section as carried between processes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// A message holds a reference to its section, as on Windows: the sender may delete its
+/// port section right after sending (rpcrt4 does for large replies), so the backing file
+/// travels as a descriptor (SCM_RIGHTS) next to the frame. `path` names it for traces and
+/// is the fallback when no descriptor came along.
+#[derive(Clone, Debug)]
 struct ViewRef {
     path: String,
     offset: u64,
     size: u64,
+    fd: Option<Arc<OwnedFd>>,
 }
+
+impl PartialEq for ViewRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.offset == other.offset && self.size == other.size
+    }
+}
+
+impl Eq for ViewRef {}
 
 struct SectionInfo {
     path: String,
     size: usize,
+    fd: Arc<OwnedFd>,
 }
 
 struct ViewInfo {
@@ -249,15 +265,21 @@ struct ViewInfo {
     /// Start and length of the underlying mmap (page aligned).
     map_base: u64,
     map_len: usize,
+    fd: Arc<OwnedFd>,
 }
 
-/// Map `size` bytes of `path` at `offset` shared read/write; returns (base, map_base, map_len).
-fn map_shared(path: &str, offset: u64, size: usize) -> Option<(u64, u64, usize)> {
-    let file = std::fs::OpenOptions::new()
+/// Open a section's backing file read/write.
+fn open_section_file(path: &str) -> Option<Arc<OwnedFd>> {
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
-        .ok()?;
+        .ok()
+        .map(|f| Arc::new(OwnedFd::from(f)))
+}
+
+/// Map `size` bytes of `fd` at `offset` shared read/write; returns (base, map_base, map_len).
+fn map_shared(fd: &OwnedFd, offset: u64, size: usize) -> Option<(u64, u64, usize)> {
     let page = PAGE_SIZE as u64;
     let aligned = offset & !(page - 1);
     let delta = (offset - aligned) as usize;
@@ -268,7 +290,7 @@ fn map_shared(path: &str, offset: u64, size: usize) -> Option<(u64, u64, usize)>
             map_len,
             PROT_READ | PROT_WRITE,
             MAP_SHARED,
-            file.as_raw_fd(),
+            fd.as_raw_fd(),
             aligned as i64,
         )
     };
@@ -338,6 +360,7 @@ impl Frame {
             path: String::from_utf8_lossy(&body[FRAME_HEADER_LEN + data_len..]).into_owned(),
             offset: u64_at(28),
             size: u64_at(36),
+            fd: None,
         });
         Some(Self {
             kind: body[0],
@@ -353,16 +376,169 @@ impl Frame {
     }
 }
 
+// Descriptor passing (x86_64 Linux ABI).
+
+#[repr(C)]
+struct IoVec {
+    base: *mut c_void,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut c_void,
+    name_len: u32,
+    iov: *mut IoVec,
+    iov_len: usize,
+    control: *mut c_void,
+    control_len: usize,
+    flags: i32,
+}
+
+/// struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; }
+const CMSG_HDR_LEN: usize = 16;
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+const MSG_NOSIGNAL: i32 = 0x4000;
+const EINTR: i32 = 4;
+const SYS_SENDMSG: i64 = 46;
+const SYS_RECVMSG: i64 = 47;
+/// Room for a few descriptors; a frame carries at most one, extras are closed.
+const CMSG_BUF_LEN: usize = 64;
+
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Write `bytes` to the stream with `fd` attached to its first byte.
+fn send_with_fd(stream: &mut UnixStream, bytes: &[u8], fd: &OwnedFd) -> bool {
+    let mut control = [0u64; CMSG_BUF_LEN / 8];
+    let cbytes = control.as_mut_ptr().cast::<u8>();
+    let raw = fd.as_raw_fd();
+    unsafe {
+        ptr::write_unaligned(cbytes.cast::<usize>(), CMSG_HDR_LEN + 4);
+        ptr::write_unaligned(cbytes.add(8).cast::<i32>(), SOL_SOCKET);
+        ptr::write_unaligned(cbytes.add(12).cast::<i32>(), SCM_RIGHTS);
+        ptr::write_unaligned(cbytes.add(CMSG_HDR_LEN).cast::<i32>(), raw);
+    }
+    let mut iov = IoVec {
+        base: bytes.as_ptr() as *mut c_void,
+        len: bytes.len(),
+    };
+    let msg = MsgHdr {
+        name: ptr::null_mut(),
+        name_len: 0,
+        iov: &mut iov,
+        iov_len: 1,
+        control: cbytes.cast(),
+        // CMSG_SPACE(sizeof(int)) on x86_64.
+        control_len: (CMSG_HDR_LEN + 4).div_ceil(8) * 8,
+        flags: 0,
+    };
+    let sent = loop {
+        let n = unsafe {
+            syscall(
+                SYS_SENDMSG,
+                i64::from(stream.as_raw_fd()),
+                &msg as *const MsgHdr,
+                i64::from(MSG_NOSIGNAL),
+            )
+        };
+        if n >= 0 {
+            break n as usize;
+        }
+        if last_errno() != EINTR {
+            return false;
+        }
+    };
+    // The descriptor went with the first chunk; the rest is plain stream data.
+    sent >= bytes.len() || stream.write_all(&bytes[sent..]).is_ok()
+}
+
+/// Fill `buf` from the stream, keeping a descriptor that arrives with the data.
+fn recv_exact_with_fd(stream: &UnixStream, buf: &mut [u8]) -> Option<Option<OwnedFd>> {
+    let mut got = 0usize;
+    let mut fd: Option<OwnedFd> = None;
+    while got < buf.len() {
+        let mut control = [0u64; CMSG_BUF_LEN / 8];
+        let mut iov = IoVec {
+            base: unsafe { buf.as_mut_ptr().add(got) }.cast(),
+            len: buf.len() - got,
+        };
+        let mut msg = MsgHdr {
+            name: ptr::null_mut(),
+            name_len: 0,
+            iov: &mut iov,
+            iov_len: 1,
+            control: control.as_mut_ptr().cast(),
+            control_len: CMSG_BUF_LEN,
+            flags: 0,
+        };
+        let n = unsafe {
+            syscall(
+                SYS_RECVMSG,
+                i64::from(stream.as_raw_fd()),
+                &mut msg as *mut MsgHdr,
+                i64::from(MSG_CMSG_CLOEXEC),
+            )
+        };
+        if n < 0 {
+            if last_errno() == EINTR {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            return None;
+        }
+        got += n as usize;
+        // Walk the control messages; keep the first descriptor, close any others.
+        let cbytes = control.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        while off + CMSG_HDR_LEN <= msg.control_len {
+            let (len, level, kind) = unsafe {
+                (
+                    ptr::read_unaligned(cbytes.add(off).cast::<usize>()),
+                    ptr::read_unaligned(cbytes.add(off + 8).cast::<i32>()),
+                    ptr::read_unaligned(cbytes.add(off + 12).cast::<i32>()),
+                )
+            };
+            if len < CMSG_HDR_LEN || off + len > msg.control_len {
+                break;
+            }
+            if level == SOL_SOCKET && kind == SCM_RIGHTS {
+                for i in 0..(len - CMSG_HDR_LEN) / 4 {
+                    let raw = unsafe {
+                        ptr::read_unaligned(cbytes.add(off + CMSG_HDR_LEN + i * 4).cast::<i32>())
+                    };
+                    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+                    if fd.is_none() {
+                        fd = Some(owned);
+                    }
+                }
+            }
+            off += len.div_ceil(8) * 8;
+        }
+    }
+    Some(fd)
+}
+
 fn read_frame(rd: &mut UnixStream) -> Option<Frame> {
     let mut len_buf = [0u8; 4];
-    rd.read_exact(&mut len_buf).ok()?;
+    // A frame's descriptor is attached to its first byte (see `send_with_fd`).
+    let fd = recv_exact_with_fd(rd, &mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_LEN {
         return None;
     }
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body).ok()?;
-    Frame::decode(&body)
+    let mut f = Frame::decode(&body)?;
+    if let (Some(v), Some(fd)) = (f.view.as_mut(), fd) {
+        v.fd = Some(Arc::new(fd));
+    }
+    Some(f)
 }
 
 /// Normalized object-manager key for a port name (`rpc control\<endpoint>` for LRPC).
@@ -524,9 +700,13 @@ impl Conn {
             return false;
         }
         let bytes = f.encode();
+        let fd = f.view.as_ref().and_then(|v| v.fd.clone());
         self.writer
             .lock()
-            .map(|mut w| w.write_all(&bytes).is_ok())
+            .map(|mut w| match &fd {
+                Some(fd) => send_with_fd(&mut w, &bytes, fd),
+                None => w.write_all(&bytes).is_ok(),
+            })
             .unwrap_or(false)
     }
 
@@ -776,6 +956,7 @@ impl AlpcGlobal {
                 path: v.path.clone(),
                 offset: v.offset + (base - vb),
                 size: if size == 0 { end - base } else { size },
+                fd: Some(Arc::clone(&v.fd)),
             })
         })
     }
@@ -1189,7 +1370,11 @@ fn deliver(
         valid |= ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
     }
     if let (Some(off), Some(v)) = (attr_offset(allocated, ALPC_MESSAGE_VIEW_ATTRIBUTE), &m.view) {
-        if let Some((base, map_base, map_len)) = map_shared(&v.path, v.offset, v.size as usize) {
+        let mapped =
+            v.fd.clone()
+                .or_else(|| open_section_file(&v.path))
+                .and_then(|fd| map_shared(&fd, v.offset, v.size as usize).map(|m| (m, fd)));
+        if let Some(((base, map_base, map_len), fd)) = mapped {
             with_alpc(|g| {
                 g.views.insert(
                     base,
@@ -1199,6 +1384,7 @@ fn deliver(
                         size: v.size as usize,
                         map_base,
                         map_len,
+                        fd,
                     },
                 )
             });
@@ -1492,7 +1678,7 @@ pub(super) fn create_port_section(args: &[u64; 11]) -> i32 {
     if out_h.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (path, size) = if nt_section != 0 {
+    let (path, size, fd) = if nt_section != 0 {
         let known = with_nt(|st| st.section_paths.get(&nt_section).cloned());
         let Some(p) = known else {
             alpc_trace!("port section over unnamed NT section {nt_section:#x} unsupported");
@@ -1501,7 +1687,10 @@ pub(super) fn create_port_section(args: &[u64; 11]) -> i32 {
         let len = std::fs::metadata(&p)
             .map(|m| m.len() as usize)
             .unwrap_or(size);
-        (p, if size == 0 { len } else { size.min(len) })
+        let Some(fd) = open_section_file(&p) else {
+            return STATUS_NO_MEMORY;
+        };
+        (p, if size == 0 { len } else { size.min(len) }, fd)
     } else {
         if size == 0 {
             return STATUS_INVALID_VIEW_SIZE;
@@ -1513,23 +1702,25 @@ pub(super) fn create_port_section(args: &[u64; 11]) -> i32 {
             NEXT_FILE.fetch_add(1, Ordering::Relaxed)
         );
         let rounded = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let ok = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(&p)
-            .and_then(|f| f.set_len(rounded as u64))
-            .is_ok();
-        if !ok {
+            .and_then(|f| f.set_len(rounded as u64).map(|()| f));
+        // The section lives on in descriptors (ours, views, messages in flight); without a
+        // name nothing is left in /dev/shm when processes exit.
+        let _ = std::fs::remove_file(&p);
+        let Ok(file) = file else {
             return STATUS_NO_MEMORY;
-        }
-        (p, rounded)
+        };
+        (p, rounded, Arc::new(OwnedFd::from(file)))
     };
     let h = with_alpc(|g| {
         g.next_section += 1;
         let h = g.next_section;
-        g.sections.insert(h, SectionInfo { path, size });
+        g.sections.insert(h, SectionInfo { path, size, fd });
         h
     });
     unsafe { *out_h = h };
@@ -1547,9 +1738,11 @@ pub(super) fn create_section_view(args: &[u64; 11]) -> i32 {
     }
     let sec_h = unsafe { rd_u64(view, VIEW_SECTION_HANDLE) };
     let want = unsafe { rd_u64(view, VIEW_SIZE) } as usize;
-    let Some((path, sec_size)) =
-        with_alpc(|g| g.sections.get(&sec_h).map(|s| (s.path.clone(), s.size)))
-    else {
+    let Some((path, sec_size, fd)) = with_alpc(|g| {
+        g.sections
+            .get(&sec_h)
+            .map(|s| (s.path.clone(), s.size, Arc::clone(&s.fd)))
+    }) else {
         return STATUS_INVALID_HANDLE;
     };
     let size = if want == 0 {
@@ -1557,7 +1750,7 @@ pub(super) fn create_section_view(args: &[u64; 11]) -> i32 {
     } else {
         want.min(sec_size)
     };
-    let Some((base, map_base, map_len)) = map_shared(&path, 0, size) else {
+    let Some((base, map_base, map_len)) = map_shared(&fd, 0, size) else {
         return STATUS_NO_MEMORY;
     };
     with_alpc(|g| {
@@ -1569,6 +1762,7 @@ pub(super) fn create_section_view(args: &[u64; 11]) -> i32 {
                 size,
                 map_base,
                 map_len,
+                fd,
             },
         )
     });
@@ -1593,12 +1787,8 @@ pub(super) fn delete_section_view(args: &[u64; 11]) -> i32 {
 
 /// NtAlpcDeletePortSection(PortHandle, Flags, SectionHandle)
 pub(super) fn delete_port_section(args: &[u64; 11]) -> i32 {
-    if let Some(s) = with_alpc(|g| g.sections.remove(&args[2]))
-        && s.path.starts_with(&format!("{SECTION_DIR}/gb_alpcsec_"))
-    {
-        // Mapped views (ours or a peer's) stay valid after the name is removed.
-        let _ = std::fs::remove_file(&s.path);
-    }
+    // Views and messages in flight hold their own references to the backing file.
+    with_alpc(|g| g.sections.remove(&args[2]));
     STATUS_SUCCESS
 }
 
@@ -2068,6 +2258,7 @@ mod tests {
                 path: "/dev/shm/x".into(),
                 offset: 0x1000,
                 size: 0x2000,
+                fd: None,
             }),
         };
         let enc = f.encode();
@@ -2075,6 +2266,60 @@ mod tests {
         let plain = Frame { view: None, ..f };
         let enc = plain.encode();
         assert_eq!(Frame::decode(&enc[4..]), Some(plain));
+    }
+
+    #[test]
+    fn view_survives_its_section_name_between_frames() {
+        // The sender deletes its section (the file name) right after sending, as rpcrt4
+        // does for large replies; the receiver maps the view through the passed descriptor.
+        let path = std::env::temp_dir().join(format!("gb_alpc_fdtest_{}", unsafe { getpid() }));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut page = vec![0u8; PAGE_SIZE];
+        page[..5].copy_from_slice(b"reply");
+        file.write_all(&page).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let with_view = Frame {
+            kind: FRAME_REPLY,
+            msg_id: 3,
+            data: b"hdr".to_vec(),
+            view: Some(ViewRef {
+                path: path.display().to_string(),
+                offset: 0,
+                size: PAGE_SIZE as u64,
+                fd: Some(Arc::new(OwnedFd::from(file))),
+            }),
+            ..Frame::default()
+        };
+        let plain = Frame {
+            kind: FRAME_MESSAGE,
+            msg_id: 4,
+            data: b"next".to_vec(),
+            ..Frame::default()
+        };
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let fd = with_view.view.as_ref().and_then(|v| v.fd.clone()).unwrap();
+        assert!(send_with_fd(&mut tx, &with_view.encode(), &fd));
+        drop(fd);
+        tx.write_all(&plain.encode()).unwrap();
+        drop(with_view);
+
+        let got = read_frame(&mut rx).unwrap();
+        let v = got.view.as_ref().unwrap();
+        let fd = v.fd.clone().expect("descriptor travels with the frame");
+        let (base, map_base, map_len) = map_shared(&fd, v.offset, v.size as usize).unwrap();
+        let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, 5) };
+        assert_eq!(bytes, b"reply");
+        unsafe { munmap(map_base as *mut c_void, map_len) };
+
+        let next = read_frame(&mut rx).unwrap();
+        assert_eq!(next, plain);
+        assert!(next.view.is_none());
     }
 
     #[test]
