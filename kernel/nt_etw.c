@@ -2,8 +2,9 @@
 /*
  * Event Tracing for Windows: NtTraceControl as user-mode providers use it
  * (see nt_etw.h). Layouts and status codes follow ntdll's EtwpRegisterProvider,
- * EtwpRegisterTpNotificationOnce and EtwEventActivityIdControl and the
- * kernel's EtwpRegisterUMProvider and EtwpAddNotificationEvent of the image.
+ * EtwpRegisterTpNotificationOnce, EtwEventActivityIdControl and
+ * EtwpSetProviderTraits and the kernel's EtwpRegisterUMProvider,
+ * EtwpAddNotificationEvent and EtwpSetProviderTraitsUm of the image.
  *
  * There are no trace sessions yet, so no provider is enabled: a registration
  * reports empty enable information and no notification is ever queued. The
@@ -11,6 +12,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/random.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
@@ -24,6 +26,22 @@
 #define GB_ETW_REGISTER_GUIDS          15
 #define GB_ETW_REGISTER_SECURITY_PROV  24
 #define GB_ETW_ADD_NOTIFICATION_EVENT  27
+#define GB_ETW_SET_PROVIDER_TRAITS     30
+
+/*
+ * EtwSetProviderTraitsCode input (ntdll!EtwpSetProviderTraits passes 0x18
+ * bytes): registration handle @0, traits pointer @8, traits length (u16)
+ * @0x10. The output is enable information (0x78 bytes) ntdll applies when
+ * the length returned is not zero.
+ */
+#define GB_ETW_TRAITS_INPUT    0x18
+#define GB_ETW_TRAITS_HANDLE   0x00
+#define GB_ETW_TRAITS_POINTER  0x08
+#define GB_ETW_TRAITS_LENGTH   0x10
+/* Traits blob: u16 total size, provider name (NUL-terminated), then traits of
+ * u16 size, u8 type, data */
+#define GB_ETW_TRAITS_SIZE_LEN  2
+#define GB_ETW_TRAIT_HEADER     3
 
 /*
  * EtwRegisterGuidsCode buffer (input and output, ntdll passes 0xa0 bytes):
@@ -57,6 +75,7 @@ struct gb_etw_registration {
 	u32 type;
 	u32 flags;
 	u64 context;  /* the registering process's own pointer */
+	u32 traits_set;  /* provider traits are set once per registration */
 };
 
 static POBJECT_TYPE gb_etw_registration_type;
@@ -137,6 +156,90 @@ static NTSTATUS gb_etw_register(u64 in, u32 in_len, u64 out, u32 out_len, u32 *r
 	return STATUS_SUCCESS;
 }
 
+/* The checks of ntoskrnl!EtwpSetProviderTraitsUm on a traits blob */
+static bool gb_etw_traits_valid(const u8 *t, u32 len)
+{
+	u32 off;
+
+	if (len < GB_ETW_TRAIT_HEADER || *(const u16 *)t != len)
+		return false;
+	off = GB_ETW_TRAITS_SIZE_LEN +
+	      strnlen((const char *)t + GB_ETW_TRAITS_SIZE_LEN, len - GB_ETW_TRAITS_SIZE_LEN) + 1;
+	if (off > len)
+		return false;
+	while (off < len) {
+		u16 size;
+
+		if (len - off < GB_ETW_TRAIT_HEADER)
+			return false;
+		size = *(const u16 *)(t + off);
+		if (size < GB_ETW_TRAIT_HEADER || size > len - off)
+			return false;
+		off += size;
+	}
+	return true;
+}
+
+/*
+ * EtwSetProviderTraitsCode (EventSetInformation(EventProviderSetTraits), which
+ * TraceLogging providers call right after registering): the traits go with
+ * the registration, once. Traits select provider groups for sessions; with
+ * no sessions nothing gets enabled, so no enable information is returned.
+ */
+static NTSTATUS gb_etw_set_traits(u64 in, u32 in_len, u32 *ret)
+{
+	u8 req[GB_ETW_TRAITS_INPUT];
+	struct gb_etw_registration *reg;
+	ACCESS_MASK granted = 0;
+	u64 handle, uptr;
+	PVOID object;
+	u16 len;
+	u8 *traits;
+	NTSTATUS st;
+
+	*ret = 0;
+	if (!in || in_len < GB_ETW_TRAITS_INPUT)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(req, (const void __user *)in, sizeof(req)))
+		return STATUS_ACCESS_VIOLATION;
+	memcpy(&handle, req + GB_ETW_TRAITS_HANDLE, sizeof(handle));
+	memcpy(&uptr, req + GB_ETW_TRAITS_POINTER, sizeof(uptr));
+	memcpy(&len, req + GB_ETW_TRAITS_LENGTH, sizeof(len));
+	if (!uptr || !len)
+		return STATUS_INVALID_PARAMETER;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle, gb_etw_registration_type,
+				       &object, &granted);
+	if (st)
+		return st;
+	if (!(granted & GB_TRACELOG_REGISTER_GUIDS)) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	reg = object;
+	if (READ_ONCE(reg->traits_set)) {
+		st = STATUS_UNSUCCESSFUL;
+		goto out;
+	}
+	traits = kmalloc(len, GFP_KERNEL);
+	if (!traits) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	if (copy_from_user(traits, (const void __user *)uptr, len))
+		st = STATUS_ACCESS_VIOLATION;
+	else if (!gb_etw_traits_valid(traits, len))
+		st = STATUS_INVALID_PARAMETER;
+	kfree(traits);
+	if (st)
+		goto out;
+	if (cmpxchg(&reg->traits_set, 0, 1))
+		st = STATUS_UNSUCCESSFUL;
+out:
+	gb_ob_dereference(object);
+	return st;
+}
+
 /* EtwActivityIdCreate: a new activity id (a GUID callers treat as opaque) */
 static NTSTATUS gb_etw_activity_id(u64 out, u32 out_len, u32 *ret)
 {
@@ -166,6 +269,9 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 		break;
 	case GB_ETW_ACTIVITY_ID_CREATE:
 		st = gb_etw_activity_id(a[3], out_len, &ret);
+		break;
+	case GB_ETW_SET_PROVIDER_TRAITS:
+		st = gb_etw_set_traits(a[1], in_len, &ret);
 		break;
 	case GB_ETW_REGISTER_SECURITY_PROV:
 		/* LSA's audit subsystem announces itself; the kernel records nothing more */

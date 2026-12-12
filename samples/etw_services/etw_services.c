@@ -2,7 +2,8 @@
 /*
  * Exercises NtTraceControl of glassbone.ko the way ntdll's ETW code calls it:
  * the notification event (EtwpRegisterTpNotificationOnce), provider
- * registration (EtwpRegisterProvider) and activity ids.
+ * registration (EtwpRegisterProvider), provider traits (EtwpSetProviderTraits)
+ * and activity ids.
  *
  * Build: cc -O2 -Wall -Wextra -I../../include -o etw_services etw_services.c
  */
@@ -17,6 +18,8 @@
 #include "glassbone_uapi.h"
 
 #define STATUS_SUCCESS                0
+#define STATUS_UNSUCCESSFUL           ((int32_t)0xC0000001)
+#define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
 #define STATUS_OBJECT_TYPE_MISMATCH   ((int32_t)0xC0000024)
 #define STATUS_ALREADY_REGISTERED     ((int32_t)0xC0000718)
@@ -24,7 +27,10 @@
 #define ETW_ACTIVITY_ID_CREATE        12
 #define ETW_REGISTER_GUIDS            15
 #define ETW_ADD_NOTIFICATION_EVENT    27
+#define ETW_SET_PROVIDER_TRAITS       30
 #define ETW_START_LOGGER              1
+#define TRAITS_INPUT                  0x18
+#define TRAITS_OUTPUT                 0x78
 #define REG_BUFFER                    0xa0
 #define REG_TYPE_EVENT                3
 #define REG_HANDLE                    0x18
@@ -149,6 +155,37 @@ int main(void)
 	      "EtwRegisterGuids returns an EtwRegistration handle");
 	check(!memcmp(buf + REG_ENABLE_INFO, zero, sizeof(zero)),
 	      "no session enables the provider");
+
+	/* Provider traits, as TraceLoggingRegister sets them (EtwpSetProviderTraits) */
+	{
+		/* size, "GbTest\0", one trait {size 19, type 1 (provider group), group GUID} */
+		uint8_t traits[2 + 7 + 19] = { sizeof(traits), 0, 'G', 'b', 'T', 'e', 's', 't', 0,
+					       19, 0, 1 };
+		uint8_t bad[sizeof(traits)], req[TRAITS_INPUT] = { 0 }, out[TRAITS_OUTPUT];
+		uint64_t p = (uint64_t)(uintptr_t)traits;
+		uint16_t len = sizeof(traits);
+
+		memcpy(traits + 12, guid, sizeof(guid));
+		memcpy(bad, traits, sizeof(bad));
+		bad[9] = 40; /* the trait runs past the blob */
+		memcpy(req, &reg, sizeof(reg));
+		memcpy(req + 0x10, &len, sizeof(len));
+
+		p = (uint64_t)(uintptr_t)bad;
+		memcpy(req + 8, &p, sizeof(p));
+		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
+		check(st == STATUS_INVALID_PARAMETER, "malformed traits are refused");
+		p = (uint64_t)(uintptr_t)traits;
+		memcpy(req + 8, &p, sizeof(p));
+		ret = 0xdead;
+		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
+		check(st == STATUS_SUCCESS && ret == 0, "traits are set, nothing gets enabled");
+		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
+		check(st == STATUS_UNSUCCESSFUL, "traits are set once per registration");
+		memcpy(req, &event.handle, sizeof(event.handle));
+		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH, "traits need a registration handle");
+	}
 	check(close_handle(reg), "the registration closes (EventUnregister)");
 
 	st = trace_control(ETW_ACTIVITY_ID_CREATE, id1, sizeof(id1), id1, sizeof(id1), &ret);

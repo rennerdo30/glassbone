@@ -94,8 +94,10 @@ for csrss. The stages without that dependency go first:
 ### Event tracing
 
 `NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates
-`EtwRegistration` objects (EventRegister), each process registers its notification event
-once, activity ids are created, and LSA's security provider is accepted. There are no trace
+`EtwRegistration` objects (EventRegister), providers set their traits once per
+registration (TraceLogging providers do right after registering; the Local Session Manager
+stops when that fails), each process registers its notification event once, activity ids
+are created, and LSA's security provider is accepted. There are no trace
 sessions yet, so no provider is enabled and no notification is queued; the session and
 consumer functions report STATUS_NOT_SUPPORTED. Before this, every EventRegister failed
 (ntdll's once-per-process notification setup failed), and services that check it stopped:
