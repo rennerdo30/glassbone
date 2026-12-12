@@ -29,6 +29,9 @@
 #define STATUS_NO_MORE_ENTRIES ((int32_t)0x8000001A)
 #define STATUS_BUFFER_OVERFLOW ((int32_t)0x80000005)
 #define NAME_CHARS 256
+#define BIG_DATA_SEGMENT 16344
+#define BIG_VALUE_CAP (256 * 1024)
+#define POLICY_END_MARKER 0x45
 
 struct ustr {
 	uint16_t length;
@@ -341,6 +344,30 @@ int main(int argc, char **argv)
 	ret = 0;
 	st = service("NtQueryKey", lsa, KEY_FULL, 0, 0, (uint64_t)(uintptr_t)&ret, 0);
 	check(st == (int32_t)0xC0000023 && ret >= 0x2c, "NtQueryKey with no buffer asks for the size");
+
+	{
+		/* A value above 16344 bytes is stored in big data segments of 16344 bytes each;
+		 * the license policy is one: total size first, end marker 0x45 last */
+		static uint8_t big[BIG_VALUE_CAP];
+		uint64_t opts = 0;
+		uint32_t len = 0, total = 0, marker = 0;
+		uint16_t nbuf[NAME_CHARS];
+		struct ustr u;
+
+		st = open_key("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ProductOptions", 0,
+			      &opts);
+		make_ustr(&u, nbuf, "ProductPolicy");
+		st = service("NtQueryValueKey", opts, (uint64_t)(uintptr_t)&u, KV_PARTIAL,
+			     (uint64_t)(uintptr_t)big, sizeof(big), (uint64_t)(uintptr_t)&ret);
+		memcpy(&len, big + 8, 4);
+		if (!st && len > BIG_DATA_SEGMENT && len <= sizeof(big) - 12) {
+			memcpy(&total, big + 12, 4);
+			memcpy(&marker, big + 12 + len - 4, 4);
+		}
+		check(st == STATUS_SUCCESS && len > BIG_DATA_SEGMENT && total == len &&
+		      marker == POLICY_END_MARKER, "a big data value reads back whole");
+		close_handle(opts);
+	}
 
 	close_handle(sub);
 	close_handle(lsa);

@@ -53,6 +53,8 @@
 #define GB_VK_DATA_LEN_MASK 0x7fffffffU
 #define GB_VK_INLINE_MAX    4
 #define GB_BIG_DATA_MIN     16344U
+/* Bytes of value data in each big data segment */
+#define GB_BIG_DATA_SEGMENT 16344U
 #define GB_LIST_MAX_DEPTH   4
 
 static const u8 *gb_cell(const struct gb_hive *h, u32 off, u32 *size)
@@ -579,7 +581,8 @@ u32 gb_hive_value_data(const struct gb_hive *h, const struct gb_hive_value *v, u
 
 		if (!seg)
 			break;
-		take = min(want - done, ssz);
+		/* The segment's cell is larger than its data (cells are 8-byte aligned) */
+		take = min3(want - done, ssz, GB_BIG_DATA_SEGMENT);
 		memcpy(dst + done, seg, take);
 		done += take;
 	}
