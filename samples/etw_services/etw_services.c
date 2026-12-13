@@ -22,13 +22,20 @@
 #define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
 #define STATUS_OBJECT_TYPE_MISMATCH   ((int32_t)0xC0000024)
+#define STATUS_OBJECT_NAME_COLLISION  ((int32_t)0xC0000035)
+#define STATUS_WMI_INSTANCE_NOT_FOUND ((int32_t)0xC0000295)
 #define STATUS_ALREADY_REGISTERED     ((int32_t)0xC0000718)
 #define STATUS_NOT_SUPPORTED          ((int32_t)0xC00000BB)
+#define ETW_START_LOGGER              1
+#define ETW_STOP_LOGGER               2
+#define ETW_QUERY_LOGGER              3
+#define ETW_UPDATE_LOGGER             4
+#define ETW_FLUSH_LOGGER              5
 #define ETW_ACTIVITY_ID_CREATE        12
 #define ETW_REGISTER_GUIDS            15
 #define ETW_ADD_NOTIFICATION_EVENT    27
 #define ETW_SET_PROVIDER_TRAITS       30
-#define ETW_START_LOGGER              1
+#define WLI_SIZE                      0xb0
 #define TRAITS_INPUT                  0x18
 #define TRAITS_OUTPUT                 0x78
 #define REG_BUFFER                    0xa0
@@ -192,8 +199,54 @@ int main(void)
 	st |= trace_control(ETW_ACTIVITY_ID_CREATE, id2, sizeof(id2), id2, sizeof(id2), &ret);
 	check(st == STATUS_SUCCESS && ret == 16 && memcmp(id1, id2, sizeof(id1)),
 	      "activity ids are new each time");
-	check(trace_control(ETW_START_LOGGER, NULL, 0, NULL, 0, &ret) == STATUS_NOT_SUPPORTED,
-	      "sessions are not supported yet");
+
+	/* Trace sessions: Start, duplicate collision, Query, Update, Flush, Stop */
+	{
+		uint8_t sbuf[0x200];
+		uint16_t sname[] = { 'G', 'b', 'T', 'e', 's', 't', 'S', 'e', 's', 's' };
+		uint64_t handle = 0;
+
+		memset(sbuf, 0, sizeof(sbuf));
+		*(uint32_t *)(sbuf + 0x00) = sizeof(sbuf);
+		*(uint32_t *)(sbuf + 0x40) = 0x10000190U; /* independent + real-time */
+		*(uint16_t *)(sbuf + 0x90) = sizeof(sname);
+		*(uint16_t *)(sbuf + 0x92) = sizeof(sname) + 2;
+		*(uint64_t *)(sbuf + 0x98) = (uint64_t)(uintptr_t)(sbuf + WLI_SIZE);
+		memcpy(sbuf + WLI_SIZE, sname, sizeof(sname));
+
+		st = trace_control(ETW_QUERY_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_WMI_INSTANCE_NOT_FOUND,
+		      "QueryLogger returns WMI_INSTANCE_NOT_FOUND before start");
+
+		st = trace_control(ETW_START_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		memcpy(&handle, sbuf + 0x08, sizeof(handle));
+		check(st == STATUS_SUCCESS && handle > 0 && ret >= WLI_SIZE,
+		      "StartLogger starts session and assigns HistoricalContext handle");
+
+		st = trace_control(ETW_START_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_OBJECT_NAME_COLLISION,
+		      "StartLogger rejects duplicate session name");
+
+		*(uint32_t *)(sbuf + 0x44) = 5; /* FlushTimer = 5 */
+		st = trace_control(ETW_UPDATE_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_SUCCESS && *(uint32_t *)(sbuf + 0x44) == 5,
+		      "UpdateLogger updates FlushTimer");
+
+		st = trace_control(ETW_FLUSH_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_SUCCESS, "FlushLogger succeeds on active session");
+
+		st = trace_control(ETW_QUERY_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_SUCCESS && *(uint32_t *)(sbuf + 0x44) == 5 &&
+		      *(uint64_t *)(sbuf + 0x08) == handle,
+		      "QueryLogger returns live session state");
+
+		st = trace_control(ETW_STOP_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_SUCCESS, "StopLogger stops active session");
+
+		st = trace_control(ETW_QUERY_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
+		check(st == STATUS_WMI_INSTANCE_NOT_FOUND,
+		      "QueryLogger returns WMI_INSTANCE_NOT_FOUND after stop");
+	}
 
 	close_handle(event.handle);
 	printf("%d failures\n", g_failures);

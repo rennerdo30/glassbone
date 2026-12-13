@@ -119,12 +119,15 @@ for csrss. The stages without that dependency go first:
 `NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates
 `EtwRegistration` objects (EventRegister), providers set their traits once per
 registration (TraceLogging providers do right after registering; the Local Session Manager
-stops when that fails), each process registers its notification event once, activity ids
-are created, and LSA's security provider is accepted. There are no trace
-sessions yet, so no provider is enabled and no notification is queued; the session and
-consumer functions report STATUS_NOT_SUPPORTED. Before this, every EventRegister failed
-(ntdll's once-per-process notification setup failed), and services that check it stopped:
-the Power service failed its start and held the svchost startup up for about 50 s.
+stops when that fails), each process registers its notification event once (accepting real
+K2 kernel `Event` handles), activity ids are created, LSA's security provider is accepted,
+and trace sessions (`EtwStartLoggerCode`, `EtwStopLoggerCode`, `EtwQueryLoggerCode`,
+`EtwUpdateLoggerCode`, `EtwFlushLoggerCode`) manage up to 63 live sessions with
+`WMI_LOGGER_INFORMATION` (`0xb0` bytes + inline `LoggerName`/`LogFileName` fixups) and
+`STATUS_WMI_INSTANCE_NOT_FOUND` / `STATUS_OBJECT_NAME_COLLISION` semantics. This unblocks
+`SystemEventsBroker` (`UBPM` session), `SleepStudyTraceSession`, and `SCM` so
+`SystemEventsBroker` reaches `RUNNING`. Provider enable/consumer notification delivery
+(`EtwSendDataBlock` / `EtwRealtimeConnect`) follows next.
 
 ### Other executive services
 

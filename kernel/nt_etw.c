@@ -11,10 +11,14 @@
  * session and consumer functions report STATUS_NOT_SUPPORTED.
  */
 #include <linux/kernel.h>
+#include <linux/mutex.h>
+#include <linux/pid.h>
 #include <linux/random.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/ktime.h>
 
 #include "nt_etw.h"
 #include "nt_ke.h"
@@ -23,11 +27,61 @@
 #include "nt_services.h"
 
 /* ETWTRACECONTROLCODE */
+#define GB_ETW_START_LOGGER            1
+#define GB_ETW_STOP_LOGGER             2
+#define GB_ETW_QUERY_LOGGER            3
+#define GB_ETW_UPDATE_LOGGER           4
+#define GB_ETW_FLUSH_LOGGER            5
 #define GB_ETW_ACTIVITY_ID_CREATE      12
 #define GB_ETW_REGISTER_GUIDS          15
 #define GB_ETW_REGISTER_SECURITY_PROV  24
 #define GB_ETW_ADD_NOTIFICATION_EVENT  27
 #define GB_ETW_SET_PROVIDER_TRAITS     30
+
+#ifndef STATUS_OBJECT_NAME_COLLISION
+#define STATUS_OBJECT_NAME_COLLISION   ((NTSTATUS)0xC0000035)
+#endif
+#ifndef STATUS_NO_SYSTEM_RESOURCES
+#define STATUS_NO_SYSTEM_RESOURCES     ((NTSTATUS)0xC000009A)
+#endif
+#ifndef STATUS_WMI_INSTANCE_NOT_FOUND
+#define STATUS_WMI_INSTANCE_NOT_FOUND  ((NTSTATUS)0xC0000295)
+#endif
+
+/*
+ * _WMI_LOGGER_INFORMATION (0xb0 bytes on Windows 10/11 x64, verified against
+ * sechost!EtwpFixupLoggerStrings and sechost!EtwpCopyInfoToProperties).
+ */
+#define GB_ETW_LOGGER_INFO_SIZE        0xb0U
+#define GB_ETW_WLI_BUFFER_SIZE         0x00U
+#define GB_ETW_WLI_PROVIDER_ID         0x04U
+#define GB_ETW_WLI_HISTORICAL_CTX      0x08U
+#define GB_ETW_WLI_TIMESTAMP           0x10U
+#define GB_ETW_WLI_GUID                0x18U
+#define GB_ETW_WLI_CLIENT_CTX          0x28U
+#define GB_ETW_WLI_FLAGS               0x2cU
+#define GB_ETW_WLI_BUF_KB              0x30U
+#define GB_ETW_WLI_MIN_BUFFERS         0x34U
+#define GB_ETW_WLI_MAX_BUFFERS         0x38U
+#define GB_ETW_WLI_MAX_FILE_SIZE       0x3cU
+#define GB_ETW_WLI_LOG_FILE_MODE       0x40U
+#define GB_ETW_WLI_FLUSH_TIMER         0x44U
+#define GB_ETW_WLI_ENABLE_FLAGS        0x48U
+#define GB_ETW_WLI_AGE_LIMIT           0x4cU
+#define GB_ETW_WLI_NUM_BUFFERS         0x60U
+#define GB_ETW_WLI_FREE_BUFFERS        0x64U
+#define GB_ETW_WLI_EVENTS_LOST         0x68U
+#define GB_ETW_WLI_BUFFERS_WRITTEN     0x6cU
+#define GB_ETW_WLI_LOG_BUFS_LOST       0x70U
+#define GB_ETW_WLI_RT_BUFS_LOST        0x74U
+#define GB_ETW_WLI_LOGGER_TID          0x78U
+#define GB_ETW_WLI_LOG_FILE_NAME       0x80U
+#define GB_ETW_WLI_LOGGER_NAME         0x90U
+#define GB_ETW_WLI_EXTENSION           0xa0U
+
+#define GB_ETW_MAX_SESSIONS            64U
+#define GB_ETW_MAX_NAME_CHARS          255U
+#define GB_ETW_NT_EPOCH_BIAS_100NS     116444736000000000ULL
 
 /*
  * EtwSetProviderTraitsCode input (ntdll!EtwpSetProviderTraits passes 0x18
@@ -80,6 +134,365 @@ struct gb_etw_registration {
 };
 
 static POBJECT_TYPE gb_etw_registration_type;
+
+/* Kernel ETW trace sessions (LoggerId 1..GB_ETW_MAX_SESSIONS-1) */
+struct gb_etw_session {
+	bool  active;
+	u16   logger_id;
+	u64   handle;
+	u8    guid[GB_ETW_GUID_SIZE];
+	u32   client_context;
+	u32   wnode_flags;
+	u32   buffer_size_kb;
+	u32   min_buffers;
+	u32   max_buffers;
+	u32   max_file_size;
+	u32   log_file_mode;
+	u32   flush_timer;
+	u32   enable_flags;
+	s32   age_limit;
+	u32   num_buffers;
+	u32   free_buffers;
+	u32   events_lost;
+	u32   buffers_written;
+	u32   log_bufs_lost;
+	u32   rt_bufs_lost;
+	u32   provider_id;
+	u64   owner_pid;
+	WCHAR name[GB_ETW_MAX_NAME_CHARS + 1];
+	u16   name_chars;
+	WCHAR log_file[GB_ETW_MAX_NAME_CHARS + 1];
+	u16   log_file_chars;
+};
+
+static DEFINE_MUTEX(gb_etw_sessions_lock);
+static struct gb_etw_session *gb_etw_sessions;
+
+static WCHAR gb_etw_upcase(WCHAR c)
+{
+	return (c >= 'a' && c <= 'z') ? (WCHAR)(c - ('a' - 'A')) : c;
+}
+
+static bool gb_etw_name_eq(const WCHAR *a, u16 alen, const WCHAR *b, u16 blen)
+{
+	u16 i;
+
+	if (alen != blen)
+		return false;
+	for (i = 0; i < alen; i++) {
+		if (gb_etw_upcase(a[i]) != gb_etw_upcase(b[i]))
+			return false;
+	}
+	return true;
+}
+
+static bool gb_etw_guid_zero(const u8 *g)
+{
+	static const u8 z[GB_ETW_GUID_SIZE] = { 0 };
+
+	return memcmp(g, z, GB_ETW_GUID_SIZE) == 0;
+}
+
+static NTSTATUS gb_etw_read_ustr(const u8 *hdr, u32 off, WCHAR *dst, u16 *out_chars)
+{
+	UNICODE_STRING us;
+	u16 chars;
+
+	*out_chars = 0;
+	dst[0] = 0;
+	memcpy(&us, hdr + off, sizeof(us));
+	if (!us.Length || !us.Buffer)
+		return STATUS_SUCCESS;
+	chars = us.Length / sizeof(WCHAR);
+	if (chars > GB_ETW_MAX_NAME_CHARS)
+		chars = GB_ETW_MAX_NAME_CHARS;
+	if (copy_from_user(dst, (const void __user *)us.Buffer, chars * sizeof(WCHAR)))
+		return STATUS_ACCESS_VIOLATION;
+	while (chars > 0 && dst[chars - 1] == 0)
+		chars--;
+	dst[chars] = 0;
+	*out_chars = chars;
+	return STATUS_SUCCESS;
+}
+
+static struct gb_etw_session *gb_etw_find_session_locked(u64 hist_ctx, const WCHAR *name,
+							 u16 name_chars, const u8 *guid)
+{
+	u32 i;
+	u16 id = (u16)(hist_ctx & 0xffffU);
+
+	if (id > 0 && id < GB_ETW_MAX_SESSIONS && gb_etw_sessions[id].active)
+		return &gb_etw_sessions[id];
+	if (name_chars > 0) {
+		for (i = 1; i < GB_ETW_MAX_SESSIONS; i++) {
+			if (gb_etw_sessions[i].active &&
+			    gb_etw_name_eq(gb_etw_sessions[i].name, gb_etw_sessions[i].name_chars,
+					   name, name_chars))
+				return &gb_etw_sessions[i];
+		}
+	}
+	if (guid && !gb_etw_guid_zero(guid)) {
+		for (i = 1; i < GB_ETW_MAX_SESSIONS; i++) {
+			if (gb_etw_sessions[i].active &&
+			    memcmp(gb_etw_sessions[i].guid, guid, GB_ETW_GUID_SIZE) == 0)
+				return &gb_etw_sessions[i];
+		}
+	}
+	return NULL;
+}
+
+static NTSTATUS gb_etw_write_logger_info(const struct gb_etw_session *s, u64 out_uaddr,
+					 u32 out_len, u32 *ret)
+{
+	u32 name_bytes = s->name_chars * sizeof(WCHAR);
+	u32 name_max = s->name_chars ? name_bytes + sizeof(WCHAR) : 0;
+	u32 file_bytes = s->log_file_chars * sizeof(WCHAR);
+	u32 file_max = s->log_file_chars ? file_bytes + sizeof(WCHAR) : 0;
+	u32 total = GB_ETW_LOGGER_INFO_SIZE;
+	u8 *kout;
+	s64 now_nt;
+	u32 off;
+
+	if (out_len < GB_ETW_LOGGER_INFO_SIZE || !out_uaddr) {
+		*ret = GB_ETW_LOGGER_INFO_SIZE + name_max + file_max;
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+
+	if (name_max && total + name_max <= out_len)
+		total += name_max;
+	else
+		name_max = 0;
+
+	if (file_max && total + file_max <= out_len)
+		total += file_max;
+	else
+		file_max = 0;
+
+	kout = kzalloc(total, GFP_KERNEL);
+	if (!kout)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	now_nt = (s64)(ktime_get_real_ns() / 100ULL + GB_ETW_NT_EPOCH_BIAS_100NS);
+
+	*(u32 *)(kout + GB_ETW_WLI_BUFFER_SIZE) = total;
+	*(u32 *)(kout + GB_ETW_WLI_PROVIDER_ID) = s->provider_id;
+	*(u64 *)(kout + GB_ETW_WLI_HISTORICAL_CTX) = s->handle;
+	*(s64 *)(kout + GB_ETW_WLI_TIMESTAMP) = now_nt;
+	memcpy(kout + GB_ETW_WLI_GUID, s->guid, GB_ETW_GUID_SIZE);
+	*(u32 *)(kout + GB_ETW_WLI_CLIENT_CTX) = s->client_context;
+	*(u32 *)(kout + GB_ETW_WLI_FLAGS) = s->wnode_flags;
+	*(u32 *)(kout + GB_ETW_WLI_BUF_KB) = s->buffer_size_kb;
+	*(u32 *)(kout + GB_ETW_WLI_MIN_BUFFERS) = s->min_buffers;
+	*(u32 *)(kout + GB_ETW_WLI_MAX_BUFFERS) = s->max_buffers;
+	*(u32 *)(kout + GB_ETW_WLI_MAX_FILE_SIZE) = s->max_file_size;
+	*(u32 *)(kout + GB_ETW_WLI_LOG_FILE_MODE) = s->log_file_mode;
+	*(u32 *)(kout + GB_ETW_WLI_FLUSH_TIMER) = s->flush_timer;
+	*(u32 *)(kout + GB_ETW_WLI_ENABLE_FLAGS) = s->enable_flags;
+	*(s32 *)(kout + GB_ETW_WLI_AGE_LIMIT) = s->age_limit;
+	*(u32 *)(kout + GB_ETW_WLI_NUM_BUFFERS) = s->num_buffers;
+	*(u32 *)(kout + GB_ETW_WLI_FREE_BUFFERS) = s->free_buffers;
+	*(u32 *)(kout + GB_ETW_WLI_EVENTS_LOST) = s->events_lost;
+	*(u32 *)(kout + GB_ETW_WLI_BUFFERS_WRITTEN) = s->buffers_written;
+	*(u32 *)(kout + GB_ETW_WLI_LOG_BUFS_LOST) = s->log_bufs_lost;
+	*(u32 *)(kout + GB_ETW_WLI_RT_BUFS_LOST) = s->rt_bufs_lost;
+	*(u64 *)(kout + GB_ETW_WLI_LOGGER_TID) = s->owner_pid;
+	*(u32 *)(kout + GB_ETW_WLI_EXTENSION) = s->provider_id;
+
+	off = GB_ETW_LOGGER_INFO_SIZE;
+	if (name_max) {
+		UNICODE_STRING *u = (UNICODE_STRING *)(kout + GB_ETW_WLI_LOGGER_NAME);
+
+		u->Length = (USHORT)name_bytes;
+		u->MaximumLength = (USHORT)name_max;
+		u->Buffer = (WCHAR *)(uintptr_t)(out_uaddr + off);
+		memcpy(kout + off, s->name, name_bytes);
+		off += name_max;
+	}
+	if (file_max) {
+		UNICODE_STRING *u = (UNICODE_STRING *)(kout + GB_ETW_WLI_LOG_FILE_NAME);
+
+		u->Length = (USHORT)file_bytes;
+		u->MaximumLength = (USHORT)file_max;
+		u->Buffer = (WCHAR *)(uintptr_t)(out_uaddr + off);
+		memcpy(kout + off, s->log_file, file_bytes);
+	}
+
+	if (copy_to_user((void __user *)(uintptr_t)out_uaddr, kout, total)) {
+		kfree(kout);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	kfree(kout);
+	*ret = total;
+	return STATUS_SUCCESS;
+}
+
+/* EtwStartLoggerCode / Stop / Query / Update / Flush (fn = 1..5) */
+static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
+{
+	struct gb_etw_ctl_tmp {
+		u8                    hdr[GB_ETW_LOGGER_INFO_SIZE];
+		WCHAR                 name[GB_ETW_MAX_NAME_CHARS + 1];
+		WCHAR                 log_file[GB_ETW_MAX_NAME_CHARS + 1];
+		struct gb_etw_session snap;
+	} *tmp;
+	u16 name_chars = 0, file_chars = 0;
+	u64 hist_ctx;
+	const u8 *guid;
+	struct gb_etw_session *s;
+	NTSTATUS st;
+
+	if (!in || in_len < GB_ETW_LOGGER_INFO_SIZE)
+		return STATUS_INVALID_PARAMETER;
+	if (!out || out_len < GB_ETW_LOGGER_INFO_SIZE) {
+		*ret = GB_ETW_LOGGER_INFO_SIZE;
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+
+	tmp = kmalloc(sizeof(*tmp), GFP_KERNEL);
+	if (!tmp)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	if (copy_from_user(tmp->hdr, (const void __user *)(uintptr_t)in, sizeof(tmp->hdr))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out_free;
+	}
+
+	st = gb_etw_read_ustr(tmp->hdr, GB_ETW_WLI_LOGGER_NAME, tmp->name, &name_chars);
+	if (st)
+		goto out_free;
+	st = gb_etw_read_ustr(tmp->hdr, GB_ETW_WLI_LOG_FILE_NAME, tmp->log_file, &file_chars);
+	if (st)
+		goto out_free;
+
+	hist_ctx = *(const u64 *)(tmp->hdr + GB_ETW_WLI_HISTORICAL_CTX);
+	guid = tmp->hdr + GB_ETW_WLI_GUID;
+
+	mutex_lock(&gb_etw_sessions_lock);
+	if (!gb_etw_sessions) {
+		mutex_unlock(&gb_etw_sessions_lock);
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out_free;
+	}
+
+	switch (fn) {
+	case GB_ETW_START_LOGGER: {
+		u32 i, free_id = 0;
+
+		if (name_chars > 0 &&
+		    gb_etw_find_session_locked(0, tmp->name, name_chars, NULL)) {
+			mutex_unlock(&gb_etw_sessions_lock);
+			st = STATUS_OBJECT_NAME_COLLISION;
+			goto out_free;
+		}
+		for (i = 1; i < GB_ETW_MAX_SESSIONS; i++) {
+			if (!gb_etw_sessions[i].active) {
+				free_id = i;
+				break;
+			}
+		}
+		if (!free_id) {
+			mutex_unlock(&gb_etw_sessions_lock);
+			st = STATUS_NO_SYSTEM_RESOURCES;
+			goto out_free;
+		}
+		s = &gb_etw_sessions[free_id];
+		memset(s, 0, sizeof(*s));
+		s->active = true;
+		s->logger_id = (u16)free_id;
+		s->handle = (u64)free_id;
+		if (gb_etw_guid_zero(guid))
+			get_random_bytes(s->guid, GB_ETW_GUID_SIZE);
+		else
+			memcpy(s->guid, guid, GB_ETW_GUID_SIZE);
+		s->client_context = *(const u32 *)(tmp->hdr + GB_ETW_WLI_CLIENT_CTX);
+		if (s->client_context == 0 || s->client_context > 3)
+			s->client_context = 1;
+		s->wnode_flags = *(const u32 *)(tmp->hdr + GB_ETW_WLI_FLAGS);
+		s->buffer_size_kb = *(const u32 *)(tmp->hdr + GB_ETW_WLI_BUF_KB);
+		if (!s->buffer_size_kb)
+			s->buffer_size_kb = 64;
+		s->min_buffers = *(const u32 *)(tmp->hdr + GB_ETW_WLI_MIN_BUFFERS);
+		if (!s->min_buffers)
+			s->min_buffers = 2;
+		s->max_buffers = *(const u32 *)(tmp->hdr + GB_ETW_WLI_MAX_BUFFERS);
+		if (s->max_buffers < s->min_buffers)
+			s->max_buffers = s->min_buffers + 2;
+		s->max_file_size = *(const u32 *)(tmp->hdr + GB_ETW_WLI_MAX_FILE_SIZE);
+		s->log_file_mode = *(const u32 *)(tmp->hdr + GB_ETW_WLI_LOG_FILE_MODE);
+		s->flush_timer = *(const u32 *)(tmp->hdr + GB_ETW_WLI_FLUSH_TIMER);
+		s->enable_flags = *(const u32 *)(tmp->hdr + GB_ETW_WLI_ENABLE_FLAGS);
+		s->age_limit = *(const s32 *)(tmp->hdr + GB_ETW_WLI_AGE_LIMIT);
+		s->num_buffers = s->min_buffers;
+		s->free_buffers = s->min_buffers;
+		s->provider_id = *(const u32 *)(tmp->hdr + GB_ETW_WLI_PROVIDER_ID);
+		s->owner_pid = (u64)task_tgid_vnr(current);
+		memcpy(s->name, tmp->name, (name_chars + 1) * sizeof(WCHAR));
+		s->name_chars = name_chars;
+		memcpy(s->log_file, tmp->log_file, (file_chars + 1) * sizeof(WCHAR));
+		s->log_file_chars = file_chars;
+		tmp->snap = *s;
+		break;
+	}
+	case GB_ETW_STOP_LOGGER:
+		s = gb_etw_find_session_locked(hist_ctx, tmp->name, name_chars, guid);
+		if (!s) {
+			mutex_unlock(&gb_etw_sessions_lock);
+			st = STATUS_WMI_INSTANCE_NOT_FOUND;
+			goto out_free;
+		}
+		tmp->snap = *s;
+		s->active = false;
+		break;
+	case GB_ETW_QUERY_LOGGER:
+	case GB_ETW_FLUSH_LOGGER:
+		s = gb_etw_find_session_locked(hist_ctx, tmp->name, name_chars, guid);
+		if (!s) {
+			mutex_unlock(&gb_etw_sessions_lock);
+			st = STATUS_WMI_INSTANCE_NOT_FOUND;
+			goto out_free;
+		}
+		tmp->snap = *s;
+		break;
+	case GB_ETW_UPDATE_LOGGER: {
+		u32 new_max_buf, new_flush, new_flags, new_mode;
+
+		s = gb_etw_find_session_locked(hist_ctx, tmp->name, name_chars, guid);
+		if (!s) {
+			mutex_unlock(&gb_etw_sessions_lock);
+			st = STATUS_WMI_INSTANCE_NOT_FOUND;
+			goto out_free;
+		}
+		new_max_buf = *(const u32 *)(tmp->hdr + GB_ETW_WLI_MAX_BUFFERS);
+		new_flush = *(const u32 *)(tmp->hdr + GB_ETW_WLI_FLUSH_TIMER);
+		new_flags = *(const u32 *)(tmp->hdr + GB_ETW_WLI_ENABLE_FLAGS);
+		new_mode = *(const u32 *)(tmp->hdr + GB_ETW_WLI_LOG_FILE_MODE);
+		if (new_max_buf >= s->min_buffers)
+			s->max_buffers = new_max_buf;
+		if (new_flush)
+			s->flush_timer = new_flush;
+		if (new_flags)
+			s->enable_flags = new_flags;
+		if (new_mode)
+			s->log_file_mode = new_mode;
+		if (file_chars > 0) {
+			memcpy(s->log_file, tmp->log_file, (file_chars + 1) * sizeof(WCHAR));
+			s->log_file_chars = file_chars;
+		}
+		tmp->snap = *s;
+		break;
+	}
+	default:
+		mutex_unlock(&gb_etw_sessions_lock);
+		st = STATUS_NOT_SUPPORTED;
+		goto out_free;
+	}
+	mutex_unlock(&gb_etw_sessions_lock);
+
+	st = gb_etw_write_logger_info(&tmp->snap, out, out_len, ret);
+out_free:
+	kfree(tmp);
+	return st;
+}
 
 static NTSTATUS gb_etw_put_length(u64 uptr, u32 len)
 {
@@ -266,6 +679,13 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 	NTSTATUS st;
 
 	switch (fn) {
+	case GB_ETW_START_LOGGER:
+	case GB_ETW_STOP_LOGGER:
+	case GB_ETW_QUERY_LOGGER:
+	case GB_ETW_UPDATE_LOGGER:
+	case GB_ETW_FLUSH_LOGGER:
+		st = gb_etw_logger_control(fn, a[1], in_len, a[3], out_len, &ret);
+		break;
 	case GB_ETW_ADD_NOTIFICATION_EVENT:
 		st = gb_etw_add_notification_event(a[1], in_len);
 		break;
@@ -301,11 +721,23 @@ int gb_etw_init(void)
 {
 	struct gb_ob_native_procs none = { 0 };
 
-	return gb_ob_create_type(L"EtwRegistration", &gb_etw_registration_init, &none,
-				 &gb_etw_registration_type) ? -ENOMEM : 0;
+	gb_etw_sessions = kvcalloc(GB_ETW_MAX_SESSIONS, sizeof(*gb_etw_sessions), GFP_KERNEL);
+	if (!gb_etw_sessions)
+		return -ENOMEM;
+	if (gb_ob_create_type(L"EtwRegistration", &gb_etw_registration_init, &none,
+			      &gb_etw_registration_type)) {
+		kvfree(gb_etw_sessions);
+		gb_etw_sessions = NULL;
+		return -ENOMEM;
+	}
+	return 0;
 }
 
 void gb_etw_exit(void)
 {
+	mutex_lock(&gb_etw_sessions_lock);
+	kvfree(gb_etw_sessions);
+	gb_etw_sessions = NULL;
+	mutex_unlock(&gb_etw_sessions_lock);
 	gb_etw_registration_type = NULL;
 }
