@@ -1,0 +1,868 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Kernel dispatcher object types (Event, Mutant, Semaphore, Timer) and their
+ * NT system services (docs/KERNEL.md, stage K2).
+ *
+ * Each object's Object Manager body begins with its DISPATCHER_HEADER
+ * (KEVENT, KMUTANT, KSEMAPHORE, KTIMER), so pointers referenced via
+ * ObReferenceObjectByHandle pass directly into gb_ke_wait() and drivers'
+ * KeWaitFor* routines.
+ */
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/hrtimer.h>
+#include <linux/ktime.h>
+#include <linux/uaccess.h>
+#include <linux/version.h>
+#include <linux/build_bug.h>
+
+#include "nt_ke.h"
+#include "nt_ob.h"
+#include "nt_ps.h"
+#include "nt_services.h"
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+#define gb_hrtimer_setup(t, fn, clk, mode) hrtimer_setup(t, fn, clk, mode)
+#else
+static inline void gb_hrtimer_setup(struct hrtimer *t,
+				    enum hrtimer_restart (*fn)(struct hrtimer *),
+				    clockid_t clk, enum hrtimer_mode mode)
+{
+	hrtimer_init(t, clk, mode);
+	t->function = fn;
+}
+#endif
+
+/* Standard and specific access rights */
+#define GB_SYNCHRONIZE              0x00100000U
+#define GB_STANDARD_RIGHTS_READ     0x00020000U
+#define GB_STANDARD_RIGHTS_WRITE    0x00020000U
+#define GB_STANDARD_RIGHTS_EXECUTE  0x00020000U
+#define GB_STANDARD_RIGHTS_REQUIRED 0x000F0000U
+
+#define GB_EVENT_QUERY_STATE        0x0001U
+#define GB_EVENT_MODIFY_STATE       0x0002U
+#define GB_EVENT_ALL_ACCESS         (GB_STANDARD_RIGHTS_REQUIRED | GB_SYNCHRONIZE | 0x3U)
+
+#define GB_MUTANT_QUERY_STATE       0x0001U
+#define GB_MUTANT_ALL_ACCESS        (GB_STANDARD_RIGHTS_REQUIRED | GB_SYNCHRONIZE | 0x1U)
+
+#define GB_SEMAPHORE_QUERY_STATE    0x0001U
+#define GB_SEMAPHORE_MODIFY_STATE   0x0002U
+#define GB_SEMAPHORE_ALL_ACCESS     (GB_STANDARD_RIGHTS_REQUIRED | GB_SYNCHRONIZE | 0x3U)
+
+#define GB_TIMER_QUERY_STATE        0x0001U
+#define GB_TIMER_MODIFY_STATE       0x0002U
+#define GB_TIMER_ALL_ACCESS         (GB_STANDARD_RIGHTS_REQUIRED | GB_SYNCHRONIZE | 0x3U)
+
+#define GB_NS_PER_100NS             100ULL
+
+#ifndef STATUS_INVALID_PARAMETER_1
+#define STATUS_INVALID_PARAMETER_1  ((NTSTATUS)0xC00000EF)
+#endif
+#ifndef STATUS_INVALID_PARAMETER_3
+#define STATUS_INVALID_PARAMETER_3  ((NTSTATUS)0xC00000F1)
+#endif
+
+POBJECT_TYPE gb_ke_event_type;
+POBJECT_TYPE gb_ke_mutant_type;
+POBJECT_TYPE gb_ke_semaphore_type;
+POBJECT_TYPE gb_ke_timer_type;
+
+/* Kernel Timer object body: KTIMER at offset 0 so body IS a DISPATCHER_HEADER */
+struct gb_ke_timer_obj {
+	KTIMER         ktimer;
+	struct hrtimer hrtimer;
+	struct mutex   ctl_lock; /* serializes NtSetTimer / NtCancelTimer */
+	spinlock_t     lock;     /* protects active, due_mono, period_ms vs hrtimer callback */
+	ktime_t        due_mono;
+	u32            period_ms;
+	bool           active;
+};
+
+/* NT query information structs (exact x64 Windows layouts) */
+struct gb_event_basic_info {
+	u32 event_type;
+	s32 event_state;
+};
+
+struct gb_mutant_basic_info {
+	s32 current_count;
+	u8  owned_by_caller;
+	u8  abandoned_state;
+	u8  pad[2];
+};
+
+struct gb_semaphore_basic_info {
+	s32 current_count;
+	s32 maximum_count;
+};
+
+struct gb_timer_basic_info {
+	s64 remaining_time;
+	u8  timer_state;
+	u8  pad[7];
+};
+
+/* ---- Timer hrtimer callback & object lifecycle ---- */
+
+static enum hrtimer_restart ke_timer_hr_cb(struct hrtimer *hr)
+{
+	struct gb_ke_timer_obj *t = container_of(hr, struct gb_ke_timer_obj, hrtimer);
+	unsigned long flags;
+	enum hrtimer_restart ret = HRTIMER_NORESTART;
+
+	spin_lock_irqsave(&t->lock, flags);
+	if (!t->active) {
+		spin_unlock_irqrestore(&t->lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	gb_ke_signal_object(&t->ktimer.Header);
+	if (t->period_ms > 0) {
+		ktime_t period = ms_to_ktime(t->period_ms);
+
+		hrtimer_forward_now(hr, period);
+		t->due_mono = hrtimer_get_expires(hr);
+		ret = HRTIMER_RESTART;
+	} else {
+		t->active = false;
+		t->due_mono = 0;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return ret;
+}
+
+static void ke_mutant_delete(PVOID object)
+{
+	gb_ke_release_mutant((PKMUTANT)object, true, NULL);
+}
+
+static void ke_timer_delete(PVOID object)
+{
+	struct gb_ke_timer_obj *t = object;
+	unsigned long flags;
+
+	spin_lock_irqsave(&t->lock, flags);
+	t->active = false;
+	spin_unlock_irqrestore(&t->lock, flags);
+	hrtimer_cancel(&t->hrtimer);
+	mutex_destroy(&t->ctl_lock);
+}
+
+/* ---- Type registration ---- */
+
+static const WCHAR ke_event_name[]     = { 'E', 'v', 'e', 'n', 't', 0 };
+static const WCHAR ke_mutant_name[]    = { 'M', 'u', 't', 'a', 'n', 't', 0 };
+static const WCHAR ke_semaphore_name[] = { 'S', 'e', 'm', 'a', 'p', 'h', 'o', 'r', 'e', 0 };
+static const WCHAR ke_timer_name[]     = { 'T', 'i', 'm', 'e', 'r', 0 };
+
+int gb_ke_obj_init(void)
+{
+	struct gb_object_type_initializer init;
+	struct gb_ob_native_procs native;
+	NTSTATUS st;
+
+	BUILD_BUG_ON(offsetof(struct gb_ke_timer_obj, ktimer) != 0);
+	BUILD_BUG_ON(sizeof(struct gb_event_basic_info) != 8);
+	BUILD_BUG_ON(sizeof(struct gb_mutant_basic_info) != 8);
+	BUILD_BUG_ON(sizeof(struct gb_semaphore_basic_info) != 8);
+	BUILD_BUG_ON(sizeof(struct gb_timer_basic_info) != 16);
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE;
+	init.GenericMapping[0] = GB_STANDARD_RIGHTS_READ | GB_EVENT_QUERY_STATE;
+	init.GenericMapping[1] = GB_STANDARD_RIGHTS_WRITE | GB_EVENT_MODIFY_STATE;
+	init.GenericMapping[2] = GB_STANDARD_RIGHTS_EXECUTE | GB_SYNCHRONIZE;
+	init.GenericMapping[3] = GB_EVENT_ALL_ACCESS;
+	init.ValidAccessMask = GB_EVENT_ALL_ACCESS;
+	init.DefaultNonPagedPoolCharge = sizeof(KEVENT);
+	st = gb_ob_create_type(ke_event_name, &init, NULL, &gb_ke_event_type);
+	if (st)
+		return -ENOMEM;
+
+	memset(&init, 0, sizeof(init));
+	memset(&native, 0, sizeof(native));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE;
+	init.GenericMapping[0] = GB_STANDARD_RIGHTS_READ | GB_MUTANT_QUERY_STATE;
+	init.GenericMapping[1] = GB_STANDARD_RIGHTS_WRITE;
+	init.GenericMapping[2] = GB_STANDARD_RIGHTS_EXECUTE | GB_SYNCHRONIZE;
+	init.GenericMapping[3] = GB_MUTANT_ALL_ACCESS;
+	init.ValidAccessMask = GB_MUTANT_ALL_ACCESS;
+	init.DefaultNonPagedPoolCharge = sizeof(KMUTANT);
+	native.delete_proc = ke_mutant_delete;
+	st = gb_ob_create_type(ke_mutant_name, &init, &native, &gb_ke_mutant_type);
+	if (st)
+		return -ENOMEM;
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE;
+	init.GenericMapping[0] = GB_STANDARD_RIGHTS_READ | GB_SEMAPHORE_QUERY_STATE;
+	init.GenericMapping[1] = GB_STANDARD_RIGHTS_WRITE | GB_SEMAPHORE_MODIFY_STATE;
+	init.GenericMapping[2] = GB_STANDARD_RIGHTS_EXECUTE | GB_SYNCHRONIZE;
+	init.GenericMapping[3] = GB_SEMAPHORE_ALL_ACCESS;
+	init.ValidAccessMask = GB_SEMAPHORE_ALL_ACCESS;
+	init.DefaultNonPagedPoolCharge = sizeof(KSEMAPHORE);
+	st = gb_ob_create_type(ke_semaphore_name, &init, NULL, &gb_ke_semaphore_type);
+	if (st)
+		return -ENOMEM;
+
+	memset(&init, 0, sizeof(init));
+	memset(&native, 0, sizeof(native));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE;
+	init.GenericMapping[0] = GB_STANDARD_RIGHTS_READ | GB_TIMER_QUERY_STATE;
+	init.GenericMapping[1] = GB_STANDARD_RIGHTS_WRITE | GB_TIMER_MODIFY_STATE;
+	init.GenericMapping[2] = GB_STANDARD_RIGHTS_EXECUTE | GB_SYNCHRONIZE;
+	init.GenericMapping[3] = GB_TIMER_ALL_ACCESS;
+	init.ValidAccessMask = GB_TIMER_ALL_ACCESS;
+	init.DefaultNonPagedPoolCharge = sizeof(struct gb_ke_timer_obj);
+	native.delete_proc = ke_timer_delete;
+	st = gb_ob_create_type(ke_timer_name, &init, &native, &gb_ke_timer_type);
+	if (st)
+		return -ENOMEM;
+
+	return 0;
+}
+
+void gb_ke_obj_exit(void)
+{
+	gb_ke_event_type = NULL;
+	gb_ke_mutant_type = NULL;
+	gb_ke_semaphore_type = NULL;
+	gb_ke_timer_type = NULL;
+}
+
+/* ---- Helpers ---- */
+
+static bool ke_obj_is_waitable(PVOID object)
+{
+	POBJECT_TYPE t = gb_ob_type_of(object);
+
+	return t == gb_ke_event_type ||
+	       t == gb_ke_mutant_type ||
+	       t == gb_ke_semaphore_type ||
+	       t == gb_ke_timer_type ||
+	       gb_ps_is_process(object) ||
+	       gb_ps_is_thread(object);
+}
+
+static NTSTATUS ke_ref_typed(u64 handle_val, POBJECT_TYPE type, ACCESS_MASK needed, PVOID *out)
+{
+	ACCESS_MASK granted = 0;
+	PVOID obj;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle_val, type, &obj, &granted);
+	if (st)
+		return st;
+	if (needed && (granted & needed) != needed) {
+		gb_ob_dereference(obj);
+		return STATUS_ACCESS_DENIED;
+	}
+	*out = obj;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS ke_put_long_opt(u64 uptr, LONG val)
+{
+	if (uptr && copy_to_user((void __user *)(uintptr_t)uptr, &val, sizeof(val)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS ke_put_bool_opt(u64 uptr, bool val)
+{
+	u8 b = val ? 1 : 0;
+
+	if (uptr && copy_to_user((void __user *)(uintptr_t)uptr, &b, sizeof(b)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS ke_put_query_out(u64 ubuf, u32 ulen, u64 uret, const void *kbuf, u32 klen)
+{
+	if (ulen != klen)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!ubuf || copy_to_user((void __user *)(uintptr_t)ubuf, kbuf, klen))
+		return STATUS_ACCESS_VIOLATION;
+	if (uret && copy_to_user((void __user *)(uintptr_t)uret, &klen, sizeof(klen)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+/* ---- Event system services ---- */
+
+struct ke_event_init_ctx {
+	u32  type;
+	bool state;
+};
+
+static void ke_init_event_body(PVOID body, const void *ctx)
+{
+	const struct ke_event_init_ctx *c = ctx;
+
+	gb_ke_initialize_event((PKEVENT)body, c->type, c->state);
+}
+
+/* NtCreateEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, EVENT_TYPE, BOOLEAN) */
+NTSTATUS gb_svc_NtCreateEvent(const u64 *a)
+{
+	struct ke_event_init_ctx ctx;
+	u32 type = (u32)a[3];
+
+	if (type != NotificationEvent && type != SynchronizationEvent)
+		return STATUS_INVALID_PARAMETER;
+	ctx.type = type;
+	ctx.state = ((u8)a[4]) != 0;
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type,
+				sizeof(KEVENT), ke_init_event_body, &ctx);
+}
+
+/* NtOpenEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
+NTSTATUS gb_svc_NtOpenEvent(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type, 0);
+}
+
+/* NtSetEvent(HANDLE, PLONG PreviousState) */
+NTSTATUS gb_svc_NtSetEvent(const u64 *a)
+{
+	PVOID obj;
+	LONG prev;
+	NTSTATUS st;
+
+	st = ke_ref_typed(a[0], gb_ke_event_type, GB_EVENT_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	prev = gb_ke_set_event((PKEVENT)obj);
+	gb_ob_dereference(obj);
+	return ke_put_long_opt(a[1], prev);
+}
+
+/* NtResetEvent(HANDLE, PLONG PreviousState) */
+NTSTATUS gb_svc_NtResetEvent(const u64 *a)
+{
+	PVOID obj;
+	LONG prev;
+	NTSTATUS st;
+
+	st = ke_ref_typed(a[0], gb_ke_event_type, GB_EVENT_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	prev = gb_ke_reset_event((PKEVENT)obj);
+	gb_ob_dereference(obj);
+	return ke_put_long_opt(a[1], prev);
+}
+
+/* NtClearEvent(HANDLE) */
+NTSTATUS gb_svc_NtClearEvent(const u64 *a)
+{
+	PVOID obj;
+	NTSTATUS st;
+
+	st = ke_ref_typed(a[0], gb_ke_event_type, GB_EVENT_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	(void)gb_ke_reset_event((PKEVENT)obj);
+	gb_ob_dereference(obj);
+	return STATUS_SUCCESS;
+}
+
+/* NtPulseEvent(HANDLE, PLONG PreviousState) */
+NTSTATUS gb_svc_NtPulseEvent(const u64 *a)
+{
+	PVOID obj;
+	LONG prev;
+	NTSTATUS st;
+
+	st = ke_ref_typed(a[0], gb_ke_event_type, GB_EVENT_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	prev = gb_ke_pulse_event((PKEVENT)obj);
+	gb_ob_dereference(obj);
+	return ke_put_long_opt(a[1], prev);
+}
+
+/* NtQueryEvent(HANDLE, EVENT_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQueryEvent(const u64 *a)
+{
+	struct gb_event_basic_info info;
+	PKEVENT ev;
+	PVOID obj;
+	NTSTATUS st;
+
+	if ((u32)a[1] != 0)
+		return STATUS_INVALID_INFO_CLASS;
+	st = ke_ref_typed(a[0], gb_ke_event_type, GB_EVENT_QUERY_STATE, &obj);
+	if (st)
+		return st;
+	ev = obj;
+	info.event_type = (ev->Header.Type == SynchronizationEvent) ?
+		SynchronizationEvent : NotificationEvent;
+	info.event_state = gb_ke_read_state(&ev->Header);
+	gb_ob_dereference(obj);
+	return ke_put_query_out(a[2], (u32)a[3], a[4], &info, sizeof(info));
+}
+
+/* ---- Mutant system services ---- */
+
+static void ke_init_mutant_body(PVOID body, const void *ctx)
+{
+	bool owned = *(const bool *)ctx;
+
+	gb_ke_initialize_mutant((PKMUTANT)body, owned);
+}
+
+/* NtCreateMutant(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, BOOLEAN InitialOwner) */
+NTSTATUS gb_svc_NtCreateMutant(const u64 *a)
+{
+	bool owned = ((u8)a[3]) != 0;
+
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_mutant_type,
+				sizeof(KMUTANT), ke_init_mutant_body, &owned);
+}
+
+/* NtOpenMutant(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
+NTSTATUS gb_svc_NtOpenMutant(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_mutant_type, 0);
+}
+
+/* NtReleaseMutant(HANDLE, PLONG PreviousCount) */
+NTSTATUS gb_svc_NtReleaseMutant(const u64 *a)
+{
+	PVOID obj;
+	LONG prev = 0;
+	NTSTATUS st;
+
+	/* In NT, NtReleaseMutant requires no access right; ownership is checked. */
+	st = ke_ref_typed(a[0], gb_ke_mutant_type, 0, &obj);
+	if (st)
+		return st;
+	st = gb_ke_release_mutant((PKMUTANT)obj, false, &prev);
+	gb_ob_dereference(obj);
+	if (st)
+		return st;
+	return ke_put_long_opt(a[1], prev);
+}
+
+/* NtQueryMutant(HANDLE, MUTANT_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQueryMutant(const u64 *a)
+{
+	struct gb_mutant_basic_info info = { 0 };
+	LONG count = 0;
+	bool owned = false, abandoned = false;
+	PVOID obj;
+	NTSTATUS st;
+
+	if ((u32)a[1] != 0)
+		return STATUS_INVALID_INFO_CLASS;
+	st = ke_ref_typed(a[0], gb_ke_mutant_type, GB_MUTANT_QUERY_STATE, &obj);
+	if (st)
+		return st;
+	gb_ke_query_mutant((PKMUTANT)obj, &count, &owned, &abandoned);
+	gb_ob_dereference(obj);
+	info.current_count = count;
+	info.owned_by_caller = owned ? 1 : 0;
+	info.abandoned_state = abandoned ? 1 : 0;
+	return ke_put_query_out(a[2], (u32)a[3], a[4], &info, sizeof(info));
+}
+
+/* ---- Semaphore system services ---- */
+
+struct ke_sem_init_ctx {
+	LONG count;
+	LONG limit;
+};
+
+static void ke_init_sem_body(PVOID body, const void *ctx)
+{
+	const struct ke_sem_init_ctx *c = ctx;
+
+	gb_ke_initialize_semaphore((PKSEMAPHORE)body, c->count, c->limit);
+}
+
+/* NtCreateSemaphore(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, LONG InitialCount, LONG MaxCount) */
+NTSTATUS gb_svc_NtCreateSemaphore(const u64 *a)
+{
+	struct ke_sem_init_ctx ctx;
+
+	ctx.count = (LONG)(u32)a[3];
+	ctx.limit = (LONG)(u32)a[4];
+	if (ctx.limit <= 0 || ctx.count < 0 || ctx.count > ctx.limit)
+		return STATUS_INVALID_PARAMETER;
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_semaphore_type,
+				sizeof(KSEMAPHORE), ke_init_sem_body, &ctx);
+}
+
+/* NtOpenSemaphore(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
+NTSTATUS gb_svc_NtOpenSemaphore(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_semaphore_type, 0);
+}
+
+/* NtReleaseSemaphore(HANDLE, LONG ReleaseCount, PLONG PreviousCount) */
+NTSTATUS gb_svc_NtReleaseSemaphore(const u64 *a)
+{
+	LONG adj = (LONG)(u32)a[1];
+	LONG prev = 0;
+	PVOID obj;
+	NTSTATUS st;
+
+	if (adj <= 0)
+		return STATUS_INVALID_PARAMETER;
+	st = ke_ref_typed(a[0], gb_ke_semaphore_type, GB_SEMAPHORE_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	st = gb_ke_release_semaphore((PKSEMAPHORE)obj, adj, &prev);
+	gb_ob_dereference(obj);
+	if (st)
+		return st;
+	return ke_put_long_opt(a[2], prev);
+}
+
+/* NtQuerySemaphore(HANDLE, SEMAPHORE_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQuerySemaphore(const u64 *a)
+{
+	struct gb_semaphore_basic_info info;
+	PKSEMAPHORE sem;
+	PVOID obj;
+	NTSTATUS st;
+
+	if ((u32)a[1] != 0)
+		return STATUS_INVALID_INFO_CLASS;
+	st = ke_ref_typed(a[0], gb_ke_semaphore_type, GB_SEMAPHORE_QUERY_STATE, &obj);
+	if (st)
+		return st;
+	sem = obj;
+	info.current_count = gb_ke_read_state(&sem->Header);
+	info.maximum_count = sem->Limit;
+	gb_ob_dereference(obj);
+	return ke_put_query_out(a[2], (u32)a[3], a[4], &info, sizeof(info));
+}
+
+/* ---- Timer system services ---- */
+
+static void ke_init_timer_body(PVOID body, const void *ctx)
+{
+	struct gb_ke_timer_obj *t = body;
+	u32 type = *(const u32 *)ctx;
+
+	gb_ke_initialize_timer(&t->ktimer, type);
+	gb_hrtimer_setup(&t->hrtimer, ke_timer_hr_cb, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	mutex_init(&t->ctl_lock);
+	spin_lock_init(&t->lock);
+	t->due_mono = 0;
+	t->period_ms = 0;
+	t->active = false;
+}
+
+/* NtCreateTimer(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, TIMER_TYPE) */
+NTSTATUS gb_svc_NtCreateTimer(const u64 *a)
+{
+	u32 type = (u32)a[3];
+
+	if (type != 0 && type != 1)
+		return STATUS_INVALID_PARAMETER;
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_timer_type,
+				sizeof(struct gb_ke_timer_obj), ke_init_timer_body, &type);
+}
+
+/* NtOpenTimer(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
+NTSTATUS gb_svc_NtOpenTimer(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_timer_type, 0);
+}
+
+/*
+ * NtSetTimer(HANDLE TimerHandle, PLARGE_INTEGER DueTime, PTIMER_APC_ROUTINE TimerApcRoutine,
+ *            PVOID TimerContext, BOOLEAN ResumeTimer, LONG Period, PBOOLEAN PreviousState)
+ */
+NTSTATUS gb_svc_NtSetTimer(const u64 *a)
+{
+	struct gb_ke_timer_obj *t;
+	s64 due_nt = 0;
+	LONG period = (LONG)(u32)a[5];
+	ktime_t deadline = 0;
+	unsigned long flags;
+	bool prev_state, future;
+	PVOID obj;
+	NTSTATUS st;
+
+	if (period < 0)
+		return STATUS_INVALID_PARAMETER;
+	if (!a[1] || copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
+		return STATUS_ACCESS_VIOLATION;
+
+	st = ke_ref_typed(a[0], gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	t = obj;
+
+	mutex_lock(&t->ctl_lock);
+	/* Disarm any prior hrtimer before re-configuring */
+	spin_lock_irqsave(&t->lock, flags);
+	t->active = false;
+	spin_unlock_irqrestore(&t->lock, flags);
+	hrtimer_cancel(&t->hrtimer);
+
+	future = gb_ke_compute_deadline(due_nt, &deadline);
+
+	spin_lock_irqsave(&t->lock, flags);
+	prev_state = gb_ke_read_state(&t->ktimer.Header) != 0;
+	gb_ke_unsignal_object(&t->ktimer.Header);
+	t->ktimer.Period = (ULONG)period;
+	t->period_ms = (u32)period;
+
+	if (!future) {
+		/* Already due: signal immediately and arm periodic tick if requested */
+		gb_ke_signal_object(&t->ktimer.Header);
+		if (period > 0) {
+			ktime_t next = ktime_add_ms(ktime_get(), (u32)period);
+
+			t->due_mono = next;
+			t->active = true;
+			hrtimer_start(&t->hrtimer, next, HRTIMER_MODE_ABS);
+		} else {
+			t->due_mono = 0;
+			t->active = false;
+		}
+	} else {
+		t->due_mono = deadline;
+		t->active = true;
+		hrtimer_start(&t->hrtimer, deadline, HRTIMER_MODE_ABS);
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	mutex_unlock(&t->ctl_lock);
+
+	gb_ob_dereference(obj);
+	return ke_put_bool_opt(a[6], prev_state);
+}
+
+/* NtCancelTimer(HANDLE TimerHandle, PBOOLEAN CurrentState) */
+NTSTATUS gb_svc_NtCancelTimer(const u64 *a)
+{
+	struct gb_ke_timer_obj *t;
+	unsigned long flags;
+	bool cur_state;
+	PVOID obj;
+	NTSTATUS st;
+
+	st = ke_ref_typed(a[0], gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	t = obj;
+
+	mutex_lock(&t->ctl_lock);
+	spin_lock_irqsave(&t->lock, flags);
+	t->active = false;
+	t->due_mono = 0;
+	spin_unlock_irqrestore(&t->lock, flags);
+	hrtimer_cancel(&t->hrtimer);
+	cur_state = gb_ke_read_state(&t->ktimer.Header) != 0;
+	mutex_unlock(&t->ctl_lock);
+
+	gb_ob_dereference(obj);
+	return ke_put_bool_opt(a[1], cur_state);
+}
+
+/* NtQueryTimer(HANDLE, TIMER_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQueryTimer(const u64 *a)
+{
+	struct gb_timer_basic_info info = { 0 };
+	struct gb_ke_timer_obj *t;
+	unsigned long flags;
+	PVOID obj;
+	NTSTATUS st;
+
+	if ((u32)a[1] != 0)
+		return STATUS_INVALID_INFO_CLASS;
+	st = ke_ref_typed(a[0], gb_ke_timer_type, GB_TIMER_QUERY_STATE, &obj);
+	if (st)
+		return st;
+	t = obj;
+
+	spin_lock_irqsave(&t->lock, flags);
+	info.timer_state = gb_ke_read_state(&t->ktimer.Header) ? 1 : 0;
+	if (t->active) {
+		ktime_t now = ktime_get();
+
+		if (ktime_compare(t->due_mono, now) > 0)
+			info.remaining_time = ktime_to_ns(ktime_sub(t->due_mono, now)) /
+					      GB_NS_PER_100NS;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+
+	gb_ob_dereference(obj);
+	return ke_put_query_out(a[2], (u32)a[3], a[4], &info, sizeof(info));
+}
+
+/* ---- Wait and Delay system services ---- */
+
+static NTSTATUS ke_ref_waitable(u64 handle_val, PVOID *out)
+{
+	ACCESS_MASK granted = 0;
+	PVOID obj;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle_val, NULL, &obj, &granted);
+	if (st)
+		return st;
+	if (!ke_obj_is_waitable(obj)) {
+		gb_ob_dereference(obj);
+		return STATUS_INVALID_HANDLE;
+	}
+	if (!(granted & GB_SYNCHRONIZE)) {
+		gb_ob_dereference(obj);
+		return STATUS_ACCESS_DENIED;
+	}
+	*out = obj;
+	return STATUS_SUCCESS;
+}
+
+/* NtWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout) */
+NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
+{
+	bool alertable = ((u8)a[1]) != 0;
+	s64 timeout_val = 0;
+	const s64 *timeout = NULL;
+	PVOID obj;
+	NTSTATUS st;
+
+	if (a[2]) {
+		if (copy_from_user(&timeout_val, (const void __user *)(uintptr_t)a[2],
+				   sizeof(timeout_val)))
+			return STATUS_ACCESS_VIOLATION;
+		timeout = &timeout_val;
+	}
+	st = ke_ref_waitable(a[0], &obj);
+	if (st)
+		return st;
+	st = gb_ke_wait(1, &obj, WaitAny, UserMode, alertable, timeout);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/*
+ * NtWaitForMultipleObjects(ULONG Count, PHANDLE Handles, WAIT_TYPE WaitType,
+ *                          BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+ */
+NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
+{
+	u32 count = (u32)a[0];
+	u32 wait_type = (u32)a[2];
+	bool alertable = ((u8)a[3]) != 0;
+	s64 timeout_val = 0;
+	const s64 *timeout = NULL;
+	u64 handles[GB_KE_MAXIMUM_WAIT_OBJECTS];
+	PVOID objects[GB_KE_MAXIMUM_WAIT_OBJECTS];
+	u32 i, refd = 0;
+	NTSTATUS st;
+
+	if (count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS)
+		return STATUS_INVALID_PARAMETER_1;
+	if (wait_type != WaitAll && wait_type != WaitAny)
+		return STATUS_INVALID_PARAMETER_3;
+	if (!a[1] || copy_from_user(handles, (const void __user *)(uintptr_t)a[1],
+				    count * sizeof(u64)))
+		return STATUS_ACCESS_VIOLATION;
+	if (a[4]) {
+		if (copy_from_user(&timeout_val, (const void __user *)(uintptr_t)a[4],
+				   sizeof(timeout_val)))
+			return STATUS_ACCESS_VIOLATION;
+		timeout = &timeout_val;
+	}
+
+	for (i = 0; i < count; i++) {
+		st = ke_ref_waitable(handles[i], &objects[i]);
+		if (st)
+			goto out_deref;
+		refd++;
+	}
+
+	st = gb_ke_wait(count, objects, wait_type, UserMode, alertable, timeout);
+
+out_deref:
+	for (i = 0; i < refd; i++)
+		gb_ob_dereference(objects[i]);
+	return st;
+}
+
+/*
+ * NtSignalAndWaitForSingleObject(HANDLE SignalHandle, HANDLE WaitHandle,
+ *                                BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+ */
+NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
+{
+	bool alertable = ((u8)a[2]) != 0;
+	s64 timeout_val = 0;
+	const s64 *timeout = NULL;
+	ACCESS_MASK sig_granted = 0;
+	PVOID sig_obj = NULL, wait_obj = NULL;
+	POBJECT_TYPE sig_type;
+	NTSTATUS st;
+
+	if (a[3]) {
+		if (copy_from_user(&timeout_val, (const void __user *)(uintptr_t)a[3],
+				   sizeof(timeout_val)))
+			return STATUS_ACCESS_VIOLATION;
+		timeout = &timeout_val;
+	}
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], NULL, &sig_obj, &sig_granted);
+	if (st)
+		return st;
+
+	sig_type = gb_ob_type_of(sig_obj);
+	if (sig_type == gb_ke_event_type) {
+		if (!(sig_granted & GB_EVENT_MODIFY_STATE)) {
+			st = STATUS_ACCESS_DENIED;
+			goto out_sig;
+		}
+	} else if (sig_type == gb_ke_semaphore_type) {
+		if (!(sig_granted & GB_SEMAPHORE_MODIFY_STATE)) {
+			st = STATUS_ACCESS_DENIED;
+			goto out_sig;
+		}
+	} else if (sig_type != gb_ke_mutant_type) {
+		st = STATUS_OBJECT_TYPE_MISMATCH;
+		goto out_sig;
+	}
+
+	/* Validate WaitHandle before mutating SignalHandle */
+	st = ke_ref_waitable(a[1], &wait_obj);
+	if (st)
+		goto out_sig;
+
+	if (sig_type == gb_ke_event_type)
+		(void)gb_ke_set_event((PKEVENT)sig_obj);
+	else if (sig_type == gb_ke_semaphore_type)
+		st = gb_ke_release_semaphore((PKSEMAPHORE)sig_obj, 1, NULL);
+	else
+		st = gb_ke_release_mutant((PKMUTANT)sig_obj, false, NULL);
+
+	if (!st)
+		st = gb_ke_wait(1, &wait_obj, WaitAny, UserMode, alertable, timeout);
+
+	gb_ob_dereference(wait_obj);
+out_sig:
+	gb_ob_dereference(sig_obj);
+	return st;
+}
+
+/* NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval) */
+NTSTATUS gb_svc_NtDelayExecution(const u64 *a)
+{
+	bool alertable = ((u8)a[0]) != 0;
+	s64 interval = 0;
+
+	if (!a[1] || copy_from_user(&interval, (const void __user *)(uintptr_t)a[1],
+				    sizeof(interval)))
+		return STATUS_ACCESS_VIOLATION;
+	return gb_ke_delay(UserMode, alertable, interval);
+}

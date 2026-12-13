@@ -1,0 +1,119 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * The dispatcher of the glassbone NT kernel (docs/KERNEL.md, stage K2):
+ * dispatcher objects (events, mutants, semaphores, timers, processes and
+ * threads) and the waits on them. Every object keeps its waiters on the
+ * DISPATCHER_HEADER's WaitListHead; a state change satisfies waits and wakes
+ * the waiting tasks, the way ntoskrnl's KiWaitTest and KiUnwaitThread do.
+ */
+#ifndef _GLASSBONE_NT_KE_H
+#define _GLASSBONE_NT_KE_H
+
+#include <linux/types.h>
+#include <linux/ktime.h>
+#include "nt_abi.h"
+
+/* Wait statuses the dispatcher returns besides STATUS_WAIT_0 + n and STATUS_TIMEOUT */
+#ifndef STATUS_ABANDONED_WAIT_0
+#define STATUS_ABANDONED_WAIT_0       ((NTSTATUS)0x00000080)
+#endif
+#ifndef STATUS_USER_APC
+#define STATUS_USER_APC               ((NTSTATUS)0x000000C0)
+#endif
+#ifndef STATUS_KERNEL_APC
+#define STATUS_KERNEL_APC             ((NTSTATUS)0x00000100)
+#endif
+#ifndef STATUS_ALERTED
+#define STATUS_ALERTED                ((NTSTATUS)0x00000101)
+#endif
+#ifndef STATUS_MUTANT_NOT_OWNED
+#define STATUS_MUTANT_NOT_OWNED       ((NTSTATUS)0xC0000046)
+#endif
+#ifndef STATUS_SEMAPHORE_LIMIT_EXCEEDED
+#define STATUS_SEMAPHORE_LIMIT_EXCEEDED ((NTSTATUS)0xC0000047)
+#endif
+#ifndef STATUS_MUTANT_LIMIT_EXCEEDED
+#define STATUS_MUTANT_LIMIT_EXCEEDED  ((NTSTATUS)0xC0000191)
+#endif
+
+/* MAXIMUM_WAIT_OBJECTS */
+#define GB_KE_MAXIMUM_WAIT_OBJECTS 64
+
+struct gb_ke_waiter;
+
+/* Per-thread dispatcher state (part of the thread object, nt_ps.c) */
+struct gb_ke_thread {
+	LIST_ENTRY           mutants;          /* KTHREAD.MutantListHead: owned mutants */
+	struct gb_ke_waiter *waiter;           /* the wait in progress, NULL when none */
+	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
+};
+
+int  gb_ke_init(void);
+void gb_ke_exit(void);
+int  gb_ke_obj_init(void);
+void gb_ke_obj_exit(void);
+
+/* Object manager dispatcher types (nt_ke_obj.c) */
+extern POBJECT_TYPE gb_ke_event_type;
+extern POBJECT_TYPE gb_ke_mutant_type;
+extern POBJECT_TYPE gb_ke_semaphore_type;
+extern POBJECT_TYPE gb_ke_timer_type;
+
+/* Converts an NT timeout (100ns relative/absolute) to monotonic ktime. False if already elapsed. */
+bool gb_ke_compute_deadline(s64 nt_timeout, ktime_t *out_deadline);
+
+/* Initializes a thread's dispatcher state (when its object is created). */
+void gb_ke_thread_init(struct gb_ke_thread *kt);
+
+/* Events (NotificationEvent / SynchronizationEvent) */
+void gb_ke_initialize_event(PKEVENT event, u32 type, bool state);
+LONG gb_ke_set_event(PKEVENT event);
+LONG gb_ke_reset_event(PKEVENT event);
+LONG gb_ke_pulse_event(PKEVENT event);
+
+/* Semaphores; STATUS_SEMAPHORE_LIMIT_EXCEEDED leaves the count unchanged */
+void     gb_ke_initialize_semaphore(PKSEMAPHORE sem, LONG count, LONG limit);
+NTSTATUS gb_ke_release_semaphore(PKSEMAPHORE sem, LONG adjustment, LONG *previous);
+
+/*
+ * Mutants: `owned` makes the calling thread the owner. Releasing needs the
+ * owner unless `abandon` (the object is deleted or its owner ends).
+ */
+void     gb_ke_initialize_mutant(PKMUTANT mutant, bool owned);
+NTSTATUS gb_ke_release_mutant(PKMUTANT mutant, bool abandon, LONG *previous);
+/* The owner of a mutant, NULL when free (KeQueryOwnerMutant) */
+PETHREAD gb_ke_mutant_owner(PKMUTANT mutant);
+/* Atomic snapshot of mutant state for NtQueryMutant */
+void     gb_ke_query_mutant(PKMUTANT mutant, LONG *count, bool *owned_by_caller, bool *abandoned);
+
+/* Timers: KTIMER objects signal through gb_ke_signal_object when they expire. */
+void gb_ke_initialize_timer(PKTIMER timer, u32 type);
+
+/* Sets a non-event object (timer, process, thread) signaled and satisfies its waits. */
+void gb_ke_signal_object(DISPATCHER_HEADER *object);
+/* Clears an object's signal state (a timer being set again). */
+void gb_ke_unsignal_object(DISPATCHER_HEADER *object);
+
+/* Whether an object is signaled for the calling thread (KeReadState*). */
+LONG gb_ke_read_state(DISPATCHER_HEADER *object);
+
+/*
+ * Waits for `count` objects (WaitAny / WaitAll) of the calling thread.
+ * `timeout`: NULL waits forever, otherwise an NT time (negative: relative in
+ * 100 ns units, positive: absolute system time, 0: test only). A user-mode
+ * wait that a Linux signal interrupts ends with STATUS_KERNEL_APC: the system
+ * call wrapper waits again once the signal is handled.
+ */
+NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_MODE mode,
+		    bool alertable, const s64 *timeout);
+
+/* Waits for nothing but the timeout or an alert (KeDelayExecutionThread). */
+NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval);
+
+/* A user APC was queued for `thread`: an alertable user-mode wait ends with STATUS_USER_APC. */
+void gb_ke_user_apc_queued(PETHREAD thread);
+
+/* `thread` ended: the mutants it owns are abandoned (KiRundownThread). */
+void gb_ke_thread_exited(PETHREAD thread);
+
+#endif /* _GLASSBONE_NT_KE_H */

@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises glassbone.ko stage K2 dispatcher objects and NT system services:
+ * Event (Notification & Synchronization), Mutant (recursive ownership,
+ * cross-thread contention, thread-exit abandonment), Semaphore (count/limit),
+ * Timer (one-shot, periodic, cancel, query), NtWaitForSingleObject,
+ * NtWaitForMultipleObjects (WaitAny & WaitAll, duplicate handling),
+ * NtSignalAndWaitForSingleObject, NtDelayExecution, and access mask checks.
+ *
+ * Build: cc -O2 -Wall -Wextra -pthread -I../../include -o ke_services ke_services.c
+ */
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <linux/types.h>
+#include "glassbone_uapi.h"
+
+#define STATUS_SUCCESS                  0
+#define STATUS_WAIT_0                   0
+#define STATUS_ABANDONED_WAIT_0         ((int32_t)0x00000080)
+#define STATUS_TIMEOUT                  ((int32_t)0x00000102)
+#define STATUS_OBJECT_NAME_EXISTS       ((int32_t)0x40000000)
+#define STATUS_INVALID_INFO_CLASS       ((int32_t)0xC0000003)
+#define STATUS_INFO_LENGTH_MISMATCH     ((int32_t)0xC0000004)
+#define STATUS_INVALID_HANDLE           ((int32_t)0xC0000008)
+#define STATUS_INVALID_PARAMETER        ((int32_t)0xC000000D)
+#define STATUS_ACCESS_DENIED            ((int32_t)0xC0000022)
+#define STATUS_OBJECT_TYPE_MISMATCH     ((int32_t)0xC0000024)
+#define STATUS_MUTANT_NOT_OWNED         ((int32_t)0xC0000046)
+#define STATUS_SEMAPHORE_LIMIT_EXCEEDED ((int32_t)0xC0000047)
+
+#define SYNCHRONIZE                     0x00100000U
+#define GENERIC_ALL                     0x10000000U
+#define EVENT_ALL_ACCESS                0x001F0003U
+#define EVENT_MODIFY_STATE              0x0002U
+#define MUTANT_ALL_ACCESS               0x001F0001U
+#define SEMAPHORE_ALL_ACCESS            0x001F0003U
+#define TIMER_ALL_ACCESS                0x001F0003U
+#define OBJ_CASE_INSENSITIVE            0x40U
+#define OBJ_OPENIF                      0x80U
+
+#define WaitAll                         0
+#define WaitAny                         1
+#define NotificationEvent               0
+#define SynchronizationEvent            1
+#define NotificationTimer               0
+#define SynchronizationTimer            1
+
+struct ustr {
+	uint16_t length;
+	uint16_t maximum_length;
+	uint32_t pad;
+	uint16_t *buffer;
+};
+
+struct oattr {
+	uint32_t length;
+	uint32_t pad0;
+	uint64_t root;
+	struct ustr *name;
+	uint32_t attributes;
+	uint32_t pad1;
+	void *sd;
+	void *sqos;
+};
+
+struct event_basic_info {
+	uint32_t event_type;
+	int32_t  event_state;
+};
+
+struct mutant_basic_info {
+	int32_t current_count;
+	uint8_t owned_by_caller;
+	uint8_t abandoned_state;
+	uint8_t pad[2];
+};
+
+struct sem_basic_info {
+	int32_t current_count;
+	int32_t maximum_count;
+};
+
+struct timer_basic_info {
+	int64_t remaining_time;
+	uint8_t timer_state;
+	uint8_t pad[7];
+};
+
+static int g_fd, g_failures;
+
+static void check(int ok, const char *what)
+{
+	printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+	if (!ok)
+		g_failures++;
+}
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static int32_t svc(const char *name, uint64_t a0, uint64_t a1, uint64_t a2,
+		   uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+	struct gb_service_lookup lk = { 0 };
+	struct gb_service_call call = { 0 };
+
+	strncpy(lk.name, name, sizeof(lk.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) || lk.service < 0)
+		return -1;
+	call.service = (uint32_t)lk.service;
+	call.args[0] = a0; call.args[1] = a1; call.args[2] = a2;
+	call.args[3] = a3; call.args[4] = a4; call.args[5] = a5;
+	call.args[6] = a6;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
+		return -2;
+	return call.nt_status;
+}
+
+static int close_handle(uint64_t h)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_CLOSE, .handle = h };
+
+	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0;
+}
+
+/* ---- Thread helpers ---- */
+
+struct wake_arg {
+	uint64_t handle;
+	int      delay_ms;
+	int      kind; /* 0=event, 1=sem, 2=abandon_mutant */
+	uint64_t ready_ev;
+};
+
+static void *worker_signal(void *p)
+{
+	struct wake_arg *a = p;
+
+	if (a->kind == 2) {
+		/* Acquire mutant, signal ready_ev, then exit without releasing -> abandon! */
+		int32_t st = svc("NtWaitForSingleObject", a->handle, 0, 0, 0, 0, 0, 0);
+
+		if (st == STATUS_WAIT_0) {
+			svc("NtSetEvent", a->ready_ev, 0, 0, 0, 0, 0, 0);
+			usleep(20000);
+		}
+		return NULL;
+	}
+
+	usleep((useconds_t)a->delay_ms * 1000U);
+	if (a->kind == 0)
+		svc("NtSetEvent", a->handle, 0, 0, 0, 0, 0, 0);
+	else if (a->kind == 1)
+		svc("NtReleaseSemaphore", a->handle, 1, 0, 0, 0, 0, 0);
+	return NULL;
+}
+
+struct waiter_arg {
+	uint64_t handle;
+	int32_t  status;
+};
+
+static void *worker_wait(void *p)
+{
+	struct waiter_arg *a = p;
+	int64_t timeout = -20000000LL; /* 2 s */
+
+	a->status = svc("NtWaitForSingleObject", a->handle, 0,
+			(uint64_t)(uintptr_t)&timeout, 0, 0, 0, 0);
+	return NULL;
+}
+
+int main(void)
+{
+	int32_t st;
+	int32_t prev = 0;
+	uint32_t retlen = 0;
+	int64_t zero_to = 0;
+	int64_t short_to = -500000LL; /* 50 ms */
+	int64_t long_to = -20000000LL; /* 2 s */
+
+	g_fd = open("/dev/glassbone", O_RDWR);
+	if (g_fd < 0) {
+		perror("/dev/glassbone");
+		return 2;
+	}
+
+	/* 1. NotificationEvent & SynchronizationEvent */
+	{
+		uint64_t ev_n = 0, ev_s = 0, ev_ro = 0;
+		struct event_basic_info info;
+
+		st = svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev_n, GENERIC_ALL, 0,
+			 NotificationEvent, 0, 0, 0);
+		check(st == STATUS_SUCCESS && ev_n >= 0x20000, "NtCreateEvent (Notification, unsignaled)");
+
+		st = svc("NtWaitForSingleObject", ev_n, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_TIMEOUT, "unsignaled NotificationEvent times out immediately");
+
+		st = svc("NtSetEvent", ev_n, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && prev == 0, "NtSetEvent returns previous state 0");
+
+		/* NotificationEvent stays signaled across multiple waits */
+		st = svc("NtWaitForSingleObject", ev_n, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "NotificationEvent wait #1 succeeds");
+		st = svc("NtWaitForSingleObject", ev_n, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "NotificationEvent wait #2 stays signaled");
+
+		st = svc("NtQueryEvent", ev_n, 0, (uint64_t)(uintptr_t)&info, sizeof(info),
+			 (uint64_t)(uintptr_t)&retlen, 0, 0);
+		check(st == STATUS_SUCCESS && retlen == sizeof(info) &&
+		      info.event_type == NotificationEvent && info.event_state == 1,
+		      "NtQueryEvent reports type=Notification, state=1");
+
+		st = svc("NtResetEvent", ev_n, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && prev == 1, "NtResetEvent returns previous state 1");
+		st = svc("NtWaitForSingleObject", ev_n, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_TIMEOUT, "reset NotificationEvent times out");
+
+		/* SynchronizationEvent auto-resets on wait */
+		st = svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev_s, EVENT_ALL_ACCESS, 0,
+			 SynchronizationEvent, 1, 0, 0);
+		check(st == STATUS_SUCCESS, "NtCreateEvent (Synchronization, signaled)");
+		st = svc("NtWaitForSingleObject", ev_s, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "SynchronizationEvent wait #1 consumes signal");
+		st = svc("NtWaitForSingleObject", ev_s, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_TIMEOUT, "SynchronizationEvent auto-resets after wait");
+
+		/* Access mask enforcement: EVENT_MODIFY_STATE without SYNCHRONIZE */
+		st = svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev_ro, EVENT_MODIFY_STATE, 0,
+			 NotificationEvent, 1, 0, 0);
+		check(st == STATUS_SUCCESS, "NtCreateEvent with EVENT_MODIFY_STATE only");
+		st = svc("NtWaitForSingleObject", ev_ro, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_ACCESS_DENIED, "wait without SYNCHRONIZE fails with ACCESS_DENIED");
+
+		/* Pulse wakes waiting threads and leaves event unsignaled */
+		{
+			pthread_t t1, t2;
+			struct waiter_arg w1 = { .handle = ev_n }, w2 = { .handle = ev_n };
+
+			pthread_create(&t1, NULL, worker_wait, &w1);
+			pthread_create(&t2, NULL, worker_wait, &w2);
+			usleep(30000);
+			st = svc("NtPulseEvent", ev_n, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0, 0);
+			pthread_join(t1, NULL);
+			pthread_join(t2, NULL);
+			check(st == STATUS_SUCCESS && prev == 0 &&
+			      w1.status == STATUS_WAIT_0 && w2.status == STATUS_WAIT_0,
+			      "NtPulseEvent wakes all waiters on NotificationEvent");
+			st = svc("NtWaitForSingleObject", ev_n, 0, (uint64_t)(uintptr_t)&zero_to,
+				 0, 0, 0, 0);
+			check(st == STATUS_TIMEOUT, "NtPulseEvent leaves event unsignaled");
+		}
+
+		/* Named event create + OBJ_OPENIF + NtOpenEvent */
+		{
+			uint16_t ename[] = { '\\', 'G', 'b', 'K', '2', 'E', 'v', 'e', 'n', 't' };
+			struct ustr u = { sizeof(ename), sizeof(ename), 0, ename };
+			struct oattr oa = { .length = sizeof(oa), .name = &u,
+					    .attributes = OBJ_CASE_INSENSITIVE | OBJ_OPENIF };
+			uint64_t h1 = 0, h2 = 0, h3 = 0;
+
+			st = svc("NtCreateEvent", (uint64_t)(uintptr_t)&h1, EVENT_ALL_ACCESS,
+				 (uint64_t)(uintptr_t)&oa, NotificationEvent, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "named NtCreateEvent creates new object");
+			st = svc("NtCreateEvent", (uint64_t)(uintptr_t)&h2, EVENT_ALL_ACCESS,
+				 (uint64_t)(uintptr_t)&oa, NotificationEvent, 0, 0, 0);
+			check(st == STATUS_OBJECT_NAME_EXISTS, "OBJ_OPENIF opens existing named event");
+			st = svc("NtOpenEvent", (uint64_t)(uintptr_t)&h3, EVENT_ALL_ACCESS,
+				 (uint64_t)(uintptr_t)&oa, 0, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "NtOpenEvent opens named event");
+			svc("NtSetEvent", h1, 0, 0, 0, 0, 0, 0);
+			st = svc("NtWaitForSingleObject", h3, 0, (uint64_t)(uintptr_t)&zero_to,
+				 0, 0, 0, 0);
+			check(st == STATUS_WAIT_0, "signal on h1 is visible through h3");
+			close_handle(h3);
+			close_handle(h2);
+			close_handle(h1);
+		}
+
+		close_handle(ev_ro);
+		close_handle(ev_s);
+		close_handle(ev_n);
+	}
+
+	/* 2. Mutant: recursion, not-owned error, cross-thread exit abandonment */
+	{
+		uint64_t mut = 0, ready = 0;
+		struct mutant_basic_info minfo;
+		pthread_t th;
+		struct wake_arg wa;
+
+		st = svc("NtCreateMutant", (uint64_t)(uintptr_t)&mut, MUTANT_ALL_ACCESS, 0, 1, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtCreateMutant (InitialOwner=TRUE)");
+
+		/* Recursive acquire */
+		st = svc("NtWaitForSingleObject", mut, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "Mutant recursive acquire succeeds");
+		st = svc("NtQueryMutant", mut, 0, (uint64_t)(uintptr_t)&minfo, sizeof(minfo),
+			 (uint64_t)(uintptr_t)&retlen, 0, 0);
+		check(st == STATUS_SUCCESS && minfo.current_count == -1 &&
+		      minfo.owned_by_caller == 1 && minfo.abandoned_state == 0,
+		      "NtQueryMutant shows count=-1, owned_by_caller=1");
+
+		st = svc("NtReleaseMutant", mut, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && prev == -1, "first NtReleaseMutant prev=-1");
+		st = svc("NtReleaseMutant", mut, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && prev == 0, "second NtReleaseMutant prev=0 (now free)");
+		st = svc("NtReleaseMutant", mut, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0, 0);
+		check(st == STATUS_MUTANT_NOT_OWNED, "releasing unowned mutant fails with MUTANT_NOT_OWNED");
+
+		/* Cross-thread abandonment via sched_process_exit */
+		svc("NtCreateEvent", (uint64_t)(uintptr_t)&ready, EVENT_ALL_ACCESS, 0,
+		    NotificationEvent, 0, 0, 0);
+		wa.handle = mut;
+		wa.delay_ms = 0;
+		wa.kind = 2;
+		wa.ready_ev = ready;
+		pthread_create(&th, NULL, worker_signal, &wa);
+		svc("NtWaitForSingleObject", ready, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		/* Now wait on the mutant while worker exits without releasing it */
+		st = svc("NtWaitForSingleObject", mut, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		pthread_join(th, NULL);
+		check(st == STATUS_ABANDONED_WAIT_0,
+		      "exiting thread abandons owned mutant -> STATUS_ABANDONED_WAIT_0");
+		st = svc("NtReleaseMutant", mut, 0, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "new owner can release abandoned mutant");
+
+		close_handle(ready);
+		close_handle(mut);
+	}
+
+	/* 3. Semaphore: counts, limit exceeded, blocking wakeup */
+	{
+		uint64_t sem = 0;
+		struct sem_basic_info sinfo;
+		pthread_t th;
+		struct wake_arg wa;
+
+		st = svc("NtCreateSemaphore", (uint64_t)(uintptr_t)&sem, SEMAPHORE_ALL_ACCESS, 0,
+			 3, 2, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER, "NtCreateSemaphore rejects initial > max");
+
+		st = svc("NtCreateSemaphore", (uint64_t)(uintptr_t)&sem, SEMAPHORE_ALL_ACCESS, 0,
+			 1, 2, 0, 0);
+		check(st == STATUS_SUCCESS, "NtCreateSemaphore (1, 2)");
+		st = svc("NtReleaseSemaphore", sem, 2, (uint64_t)(uintptr_t)&prev, 0, 0, 0, 0);
+		check(st == STATUS_SEMAPHORE_LIMIT_EXCEEDED, "NtReleaseSemaphore rejects > max");
+		st = svc("NtQuerySemaphore", sem, 0, (uint64_t)(uintptr_t)&sinfo, sizeof(sinfo),
+			 (uint64_t)(uintptr_t)&retlen, 0, 0);
+		check(st == STATUS_SUCCESS && sinfo.current_count == 1 && sinfo.maximum_count == 2,
+		      "failed release leaves semaphore count unchanged");
+
+		st = svc("NtWaitForSingleObject", sem, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "semaphore consume 1 -> 0");
+
+		wa.handle = sem;
+		wa.delay_ms = 40;
+		wa.kind = 1;
+		wa.ready_ev = 0;
+		pthread_create(&th, NULL, worker_signal, &wa);
+		st = svc("NtWaitForSingleObject", sem, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		pthread_join(th, NULL);
+		check(st == STATUS_WAIT_0, "blocking semaphore wait woken by NtReleaseSemaphore");
+		close_handle(sem);
+	}
+
+	/* 4. Timer: one-shot, query, cancel, periodic */
+	{
+		uint64_t tmr = 0, ptmr = 0;
+		struct timer_basic_info tinfo;
+		int64_t due = -600000LL; /* 60 ms */
+		int64_t t0, elapsed;
+		uint8_t prev_b = 99;
+
+		st = svc("NtCreateTimer", (uint64_t)(uintptr_t)&tmr, TIMER_ALL_ACCESS, 0,
+			 NotificationTimer, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtCreateTimer (Notification)");
+
+		t0 = now_ms();
+		st = svc("NtSetTimer", tmr, (uint64_t)(uintptr_t)&due, 0, 0, 0, 0,
+			 (uint64_t)(uintptr_t)&prev_b);
+		check(st == STATUS_SUCCESS && prev_b == 0, "NtSetTimer (60 ms) prev=0");
+
+		st = svc("NtQueryTimer", tmr, 0, (uint64_t)(uintptr_t)&tinfo, sizeof(tinfo),
+			 (uint64_t)(uintptr_t)&retlen, 0, 0);
+		check(st == STATUS_SUCCESS && tinfo.timer_state == 0 && tinfo.remaining_time > 0,
+		      "NtQueryTimer shows pending remaining time");
+
+		st = svc("NtWaitForSingleObject", tmr, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		elapsed = now_ms() - t0;
+		check(st == STATUS_WAIT_0 && elapsed >= 50 && elapsed < 1000,
+		      "NotificationTimer fires after ~60 ms");
+
+		st = svc("NtCancelTimer", tmr, (uint64_t)(uintptr_t)&prev_b, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && prev_b == 1,
+		      "NtCancelTimer reports signaled state=1 after firing");
+
+		/* Periodic SynchronizationTimer: fires 3 times at 30 ms period */
+		svc("NtCreateTimer", (uint64_t)(uintptr_t)&ptmr, TIMER_ALL_ACCESS, 0,
+		    SynchronizationTimer, 0, 0, 0);
+		due = -300000LL; /* 30 ms */
+		t0 = now_ms();
+		st = svc("NtSetTimer", ptmr, (uint64_t)(uintptr_t)&due, 0, 0, 0, 30, 0);
+		check(st == STATUS_SUCCESS, "NtSetTimer periodic 30 ms");
+		st = svc("NtWaitForSingleObject", ptmr, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		st |= svc("NtWaitForSingleObject", ptmr, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		st |= svc("NtWaitForSingleObject", ptmr, 0, (uint64_t)(uintptr_t)&long_to, 0, 0, 0, 0);
+		elapsed = now_ms() - t0;
+		check(st == STATUS_WAIT_0 && elapsed >= 75 && elapsed < 1000,
+		      "periodic SynchronizationTimer delivers 3 ticks");
+		svc("NtCancelTimer", ptmr, 0, 0, 0, 0, 0, 0);
+
+		close_handle(ptmr);
+		close_handle(tmr);
+	}
+
+	/* 5. WaitForMultipleObjects (WaitAny & WaitAll) + SignalAndWait + DelayExecution */
+	{
+		uint64_t e0 = 0, e1 = 0;
+		uint64_t handles[2];
+		pthread_t th;
+		struct wake_arg wa;
+		int64_t t0, elapsed;
+
+		svc("NtCreateEvent", (uint64_t)(uintptr_t)&e0, EVENT_ALL_ACCESS, 0,
+		    SynchronizationEvent, 0, 0, 0);
+		svc("NtCreateEvent", (uint64_t)(uintptr_t)&e1, EVENT_ALL_ACCESS, 0,
+		    SynchronizationEvent, 0, 0, 0);
+		handles[0] = e0;
+		handles[1] = e1;
+
+		/* WaitAny wakes with index 1 when e1 is signaled */
+		wa.handle = e1;
+		wa.delay_ms = 35;
+		wa.kind = 0;
+		wa.ready_ev = 0;
+		pthread_create(&th, NULL, worker_signal, &wa);
+		st = svc("NtWaitForMultipleObjects", 2, (uint64_t)(uintptr_t)handles, WaitAny, 0,
+			 (uint64_t)(uintptr_t)&long_to, 0, 0);
+		pthread_join(th, NULL);
+		check(st == STATUS_WAIT_0 + 1, "WaitAny returns STATUS_WAIT_0 + 1 for second handle");
+
+		/* WaitAll rejects duplicate objects */
+		{
+			uint64_t dup[2] = { e0, e0 };
+
+			st = svc("NtWaitForMultipleObjects", 2, (uint64_t)(uintptr_t)dup, WaitAll, 0,
+				 (uint64_t)(uintptr_t)&zero_to, 0, 0);
+			check(st == STATUS_INVALID_PARAMETER, "WaitAll rejects duplicate objects");
+		}
+
+		/* WaitAll waits for BOTH e0 and e1 without prematurely consuming e0 */
+		svc("NtSetEvent", e0, 0, 0, 0, 0, 0, 0);
+		st = svc("NtWaitForMultipleObjects", 2, (uint64_t)(uintptr_t)handles, WaitAll, 0,
+			 (uint64_t)(uintptr_t)&short_to, 0, 0);
+		check(st == STATUS_TIMEOUT, "WaitAll times out when only e0 is signaled");
+		/* e0 must NOT have been consumed by the timed-out WaitAll */
+		wa.handle = e1;
+		wa.delay_ms = 35;
+		wa.kind = 0;
+		pthread_create(&th, NULL, worker_signal, &wa);
+		st = svc("NtWaitForMultipleObjects", 2, (uint64_t)(uintptr_t)handles, WaitAll, 0,
+			 (uint64_t)(uintptr_t)&long_to, 0, 0);
+		pthread_join(th, NULL);
+		check(st == STATUS_WAIT_0, "WaitAll wakes atomically once e1 is also signaled");
+
+		/* NtSignalAndWaitForSingleObject */
+		svc("NtSetEvent", e1, 0, 0, 0, 0, 0, 0);
+		st = svc("NtSignalAndWaitForSingleObject", e0, e1, 0,
+			 (uint64_t)(uintptr_t)&zero_to, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "NtSignalAndWaitForSingleObject succeeds");
+		st = svc("NtWaitForSingleObject", e0, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "SignalHandle e0 was signaled by SignalAndWait");
+
+		/* NtDelayExecution */
+		t0 = now_ms();
+		st = svc("NtDelayExecution", 0, (uint64_t)(uintptr_t)&short_to, 0, 0, 0, 0, 0);
+		elapsed = now_ms() - t0;
+		check(st == STATUS_SUCCESS && elapsed >= 40 && elapsed < 1000,
+		      "NtDelayExecution sleeps ~50 ms");
+
+		close_handle(e1);
+		close_handle(e0);
+	}
+
+	/* 6. Non-waitable handle check */
+	{
+		uint16_t dname[] = { '\\', 'G', 'b', 'K', '2', 'D', 'i', 'r' };
+		struct ustr u = { sizeof(dname), sizeof(dname), 0, dname };
+		struct oattr oa = { .length = sizeof(oa), .name = &u,
+				    .attributes = OBJ_CASE_INSENSITIVE };
+		uint64_t dir = 0;
+
+		st = svc("NtCreateDirectoryObject", (uint64_t)(uintptr_t)&dir, 0x001F000F,
+			 (uint64_t)(uintptr_t)&oa, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "created Directory for negative wait check");
+		st = svc("NtWaitForSingleObject", dir, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_INVALID_HANDLE, "waiting on Directory fails with INVALID_HANDLE");
+		close_handle(dir);
+	}
+
+	/* 7. ETW notification event integration with real kernel Event handles */
+	{
+		uint64_t ev_ro = 0, ev_ok = 0;
+		uint32_t h32, ret = 0;
+
+		svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev_ro, 0x0001U /* QUERY only */, 0,
+		    NotificationEvent, 0, 0, 0);
+		h32 = (uint32_t)ev_ro;
+		st = svc("NtTraceControl", 27, (uint64_t)(uintptr_t)&h32, sizeof(h32), 0, 0,
+			 (uint64_t)(uintptr_t)&ret, 0);
+		check(st == STATUS_ACCESS_DENIED,
+		      "EtwAddNotificationEvent refuses kernel Event without EVENT_MODIFY_STATE");
+
+		svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev_ok, EVENT_ALL_ACCESS, 0,
+		    NotificationEvent, 0, 0, 0);
+		h32 = (uint32_t)ev_ok;
+		st = svc("NtTraceControl", 27, (uint64_t)(uintptr_t)&h32, sizeof(h32), 0, 0,
+			 (uint64_t)(uintptr_t)&ret, 0);
+		check(st == STATUS_SUCCESS,
+		      "EtwAddNotificationEvent accepts real kernel Event handle");
+
+		close_handle(ev_ok);
+		close_handle(ev_ro);
+	}
+
+	/* 8. NtQueryObject on kernel Event handle (Basic, Name, Type) */
+	{
+		uint64_t ev = 0;
+		uint8_t qbuf[256];
+		uint32_t qret = 0;
+
+		svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev, EVENT_ALL_ACCESS, 0,
+		    NotificationEvent, 0, 0, 0);
+		memset(qbuf, 0, sizeof(qbuf));
+		st = svc("NtQueryObject", ev, 2 /* ObjectTypeInformation */,
+			 (uint64_t)(uintptr_t)qbuf, sizeof(qbuf), (uint64_t)(uintptr_t)&qret, 0, 0);
+		{
+			uint16_t len = *(uint16_t *)qbuf;
+			uint64_t buf_ptr = *(uint64_t *)(qbuf + 8);
+			const uint16_t *w = (const uint16_t *)(uintptr_t)buf_ptr;
+			int ok = (st == STATUS_SUCCESS && len == 10 && buf_ptr == (uint64_t)(uintptr_t)(qbuf + 0x68) &&
+				  w[0] == 'E' && w[1] == 'v' && w[2] == 'e' && w[3] == 'n' && w[4] == 't' && w[5] == 0);
+			check(ok, "NtQueryObject(ObjectTypeInformation) reports 'Event'");
+		}
+		st = svc("NtQueryObject", ev, 0 /* ObjectBasicInformation */,
+			 (uint64_t)(uintptr_t)qbuf, 0x38, (uint64_t)(uintptr_t)&qret, 0, 0);
+		check(st == STATUS_SUCCESS && qret == 0x38 && *(uint32_t *)(qbuf + 4) == EVENT_ALL_ACCESS,
+		      "NtQueryObject(ObjectBasicInformation) reports GrantedAccess");
+		close_handle(ev);
+	}
+
+	printf("%d failures\n", g_failures);
+	return g_failures ? 1 : 0;
+}

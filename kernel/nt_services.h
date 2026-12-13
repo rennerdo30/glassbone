@@ -24,6 +24,7 @@ NTSTATUS gb_svc_NtQueryDirectoryObject(const u64 *a);
 NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
+NTSTATUS gb_svc_NtQueryObject(const u64 *a);
 
 /* Configuration manager (nt_cm.c) */
 NTSTATUS gb_svc_NtOpenKey(const u64 *a);
@@ -37,6 +38,32 @@ NTSTATUS gb_svc_NtSetValueKey(const u64 *a);
 NTSTATUS gb_svc_NtDeleteValueKey(const u64 *a);
 NTSTATUS gb_svc_NtDeleteKey(const u64 *a);
 NTSTATUS gb_svc_NtFlushKey(const u64 *a);
+
+/* Dispatcher objects and waits (nt_ke_obj.c) */
+NTSTATUS gb_svc_NtCreateEvent(const u64 *a);
+NTSTATUS gb_svc_NtOpenEvent(const u64 *a);
+NTSTATUS gb_svc_NtSetEvent(const u64 *a);
+NTSTATUS gb_svc_NtResetEvent(const u64 *a);
+NTSTATUS gb_svc_NtClearEvent(const u64 *a);
+NTSTATUS gb_svc_NtPulseEvent(const u64 *a);
+NTSTATUS gb_svc_NtQueryEvent(const u64 *a);
+NTSTATUS gb_svc_NtCreateMutant(const u64 *a);
+NTSTATUS gb_svc_NtOpenMutant(const u64 *a);
+NTSTATUS gb_svc_NtReleaseMutant(const u64 *a);
+NTSTATUS gb_svc_NtQueryMutant(const u64 *a);
+NTSTATUS gb_svc_NtCreateSemaphore(const u64 *a);
+NTSTATUS gb_svc_NtOpenSemaphore(const u64 *a);
+NTSTATUS gb_svc_NtReleaseSemaphore(const u64 *a);
+NTSTATUS gb_svc_NtQuerySemaphore(const u64 *a);
+NTSTATUS gb_svc_NtCreateTimer(const u64 *a);
+NTSTATUS gb_svc_NtOpenTimer(const u64 *a);
+NTSTATUS gb_svc_NtSetTimer(const u64 *a);
+NTSTATUS gb_svc_NtCancelTimer(const u64 *a);
+NTSTATUS gb_svc_NtQueryTimer(const u64 *a);
+NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a);
+NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a);
+NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a);
+NTSTATUS gb_svc_NtDelayExecution(const u64 *a);
 
 /* Event tracing (nt_etw.c) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a);

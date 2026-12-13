@@ -764,6 +764,8 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 
 	if (!t)
 		return STATUS_INSUFFICIENT_RESOURCES;
+	if (rec->body && gb_ob_init_of(rec)->GenericMapping[3])
+		access = gb_ob_map_generic(gb_ob_init_of(rec), access);
 	handles = atomic64_inc_return(gb_ob_handles(o));
 	if (open) {
 		u64 granted = access;
@@ -1608,26 +1610,31 @@ static NTSTATUS gb_ob_put_user_handle(u64 out, HANDLE h)
 	return STATUS_SUCCESS;
 }
 
-/* Creates a named object of a kernel type from user mode and returns a handle. */
-static NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
-				 POBJECT_TYPE type, ULONG body_size,
-				 void (*init)(PVOID body, const void *ctx), const void *ctx)
+/* Creates a named or unnamed object of a kernel type from user mode and returns a handle. */
+NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
+			  POBJECT_TYPE type, ULONG body_size,
+			  void (*init)(PVOID body, const void *ctx), const void *ctx)
 {
-	WCHAR *path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	WCHAR *path;
 	UNICODE_STRING name;
 	size_t chars = 0;
-	ULONG attributes;
+	ULONG attributes = 0;
 	PVOID body;
 	HANDLE h = NULL;
 	NTSTATUS st;
 
+	if (!out_handle)
+		return STATUS_ACCESS_VIOLATION;
+	path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
 	if (!path)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_ob_user_path(oa_ptr, path, &chars, &attributes);
-	if (st == STATUS_OBJECT_NAME_INVALID)
-		chars = 0;          /* unnamed */
-	else if (st)
-		goto out;
+	if (oa_ptr) {
+		st = gb_ob_user_path(oa_ptr, path, &chars, &attributes);
+		if (st == STATUS_OBJECT_NAME_INVALID)
+			chars = 0;          /* unnamed */
+		else if (st)
+			goto out;
+	}
 	name.Buffer = path;
 	name.Length = name.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
 	st = gb_ob_create_object(type, chars ? &name : NULL, attributes, NULL, body_size, &body);
@@ -1648,10 +1655,10 @@ out:
 }
 
 /* Opens a named object of `type` from user mode. */
-static NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
-			       POBJECT_TYPE type, ULONG extra_attributes)
+NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
+			POBJECT_TYPE type, ULONG extra_attributes)
 {
-	WCHAR *path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	WCHAR *path;
 	UNICODE_STRING name;
 	size_t chars = 0;
 	ULONG attributes;
@@ -1659,6 +1666,9 @@ static NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 	HANDLE h;
 	NTSTATUS st;
 
+	if (!out_handle)
+		return STATUS_ACCESS_VIOLATION;
+	path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
 	if (!path)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	st = gb_ob_user_path(oa_ptr, path, &chars, &attributes);
@@ -1905,6 +1915,157 @@ NTSTATUS gb_svc_NtQueryDirectoryObject(const u64 *a)
 out:
 	kvfree(kbuf);
 	kvfree(snap);
+	gb_ob_dereference(object);
+	return st;
+}
+
+/*
+ * NtQueryObject(HANDLE Handle, OBJECT_INFORMATION_CLASS Class,
+ *               PVOID ObjectInformation, ULONG Length, PULONG ReturnLength)
+ * Supports ObjectBasicInformation (0), ObjectNameInformation (1), and
+ * ObjectTypeInformation (2) for kernel object manager handles.
+ */
+NTSTATUS gb_svc_NtQueryObject(const u64 *a)
+{
+	u32 info_class = (u32)a[1];
+	u8 __user *ubuf = (u8 __user *)(uintptr_t)a[2];
+	u32 ulen = (u32)a[3];
+	u32 __user *uret = (u32 __user *)(uintptr_t)a[4];
+	ACCESS_MASK granted = 0;
+	PVOID object;
+	struct gb_ob_object *o;
+	struct gb_ob_type_rec *rec;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], NULL, &object, &granted);
+	if (st)
+		return st;
+	o = gb_ob_of(object);
+	rec = gb_ob_rec(o);
+
+	switch (info_class) {
+	case 0: { /* ObjectBasicInformation (PUBLIC_OBJECT_BASIC_INFORMATION, 0x38 bytes) */
+		u32 buf[14] = { 0 };
+		u32 need = sizeof(buf);
+
+		if (uret && copy_to_user(uret, &need, sizeof(need))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (!ubuf || ulen < need) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		buf[0] = o->attributes;
+		buf[1] = granted;
+		buf[2] = (u32)atomic64_read(gb_ob_handles(o));
+		buf[3] = (u32)atomic64_read(gb_ob_pointers(o));
+		if (copy_to_user(ubuf, buf, need))
+			st = STATUS_ACCESS_VIOLATION;
+		break;
+	}
+	case 1: { /* ObjectNameInformation (UNICODE_STRING + UTF-16LE name) */
+		WCHAR *kname = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+		UNICODE_STRING ustr = { 0 };
+		u32 name_bytes = 0, need;
+
+		if (!kname) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			break;
+		}
+		if (gb_ob_query_name(object, &ustr, kname, GB_OB_MAX_NAME) == STATUS_SUCCESS &&
+		    ustr.Length > 0) {
+			name_bytes = ustr.Length;
+			need = sizeof(UNICODE_STRING) + name_bytes + sizeof(WCHAR);
+		} else {
+			need = sizeof(UNICODE_STRING);
+		}
+		if (uret && copy_to_user(uret, &need, sizeof(need))) {
+			kfree(kname);
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (!ubuf || ulen < need) {
+			kfree(kname);
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (name_bytes > 0) {
+			UNICODE_STRING out_u;
+			WCHAR nul = 0;
+
+			out_u.Length = (USHORT)name_bytes;
+			out_u.MaximumLength = (USHORT)(name_bytes + sizeof(WCHAR));
+			out_u.Buffer = (WCHAR __force *)(ubuf + sizeof(UNICODE_STRING));
+			if (copy_to_user(ubuf, &out_u, sizeof(out_u)) ||
+			    copy_to_user(ubuf + sizeof(UNICODE_STRING), kname, name_bytes) ||
+			    copy_to_user(ubuf + sizeof(UNICODE_STRING) + name_bytes, &nul,
+					 sizeof(nul)))
+				st = STATUS_ACCESS_VIOLATION;
+		} else {
+			UNICODE_STRING empty = { 0 };
+
+			if (copy_to_user(ubuf, &empty, sizeof(empty)))
+				st = STATUS_ACCESS_VIOLATION;
+		}
+		kfree(kname);
+		break;
+	}
+	case 2: { /* ObjectTypeInformation (PUBLIC_OBJECT_TYPE_INFORMATION, 0x68 + TypeName) */
+		const UNICODE_STRING *tname = gb_ob_type_name(rec->body);
+		const struct gb_object_type_initializer *init =
+			rec->body ? gb_ob_init_of(rec) : NULL;
+		u32 name_bytes = tname ? tname->Length : 0;
+		u32 hdr_len = 0x68;
+		u32 need = ALIGN(hdr_len + name_bytes + sizeof(WCHAR), 8);
+		u8 *kbuf;
+
+		if (uret && copy_to_user(uret, &need, sizeof(need))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (!ubuf || ulen < need) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		kbuf = kzalloc(need, GFP_KERNEL);
+		if (!kbuf) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			break;
+		}
+		if (tname && name_bytes > 0) {
+			UNICODE_STRING *out_u = (UNICODE_STRING *)kbuf;
+
+			out_u->Length = (USHORT)name_bytes;
+			out_u->MaximumLength = (USHORT)(name_bytes + sizeof(WCHAR));
+			out_u->Buffer = (WCHAR __force *)(ubuf + hdr_len);
+			memcpy(kbuf + hdr_len, tname->Buffer, name_bytes);
+		}
+		if (rec->body) {
+			*(u32 *)(kbuf + 0x10) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_OBJECTS));
+			*(u32 *)(kbuf + 0x14) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HANDLES));
+			*(u32 *)(kbuf + 0x28) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HW_OBJECTS));
+			*(u32 *)(kbuf + 0x2c) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HW_HANDLES));
+			kbuf[0x5a] = *((u8 *)rec->body + GB_OBT_INDEX);
+		}
+		if (init) {
+			*(u32 *)(kbuf + 0x40) = init->InvalidAttributes;
+			memcpy(kbuf + 0x44, init->GenericMapping, sizeof(init->GenericMapping));
+			*(u32 *)(kbuf + 0x54) = init->ValidAccessMask;
+			*(u32 *)(kbuf + 0x5c) = init->PoolType;
+			*(u32 *)(kbuf + 0x60) = init->DefaultPagedPoolCharge;
+			*(u32 *)(kbuf + 0x64) = init->DefaultNonPagedPoolCharge;
+		}
+		if (copy_to_user(ubuf, kbuf, need))
+			st = STATUS_ACCESS_VIOLATION;
+		kfree(kbuf);
+		break;
+	}
+	default:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	}
+
 	gb_ob_dereference(object);
 	return st;
 }

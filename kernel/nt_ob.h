@@ -99,6 +99,13 @@ NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 				 POBJECT_TYPE type, PVOID *object);
 NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars);
 
+/* User-mode create/open service helpers (for kernel object types) */
+NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
+			  POBJECT_TYPE type, ULONG body_size,
+			  void (*init)(PVOID body, const void *ctx), const void *ctx);
+NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
+			POBJECT_TYPE type, ULONG extra_attributes);
+
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;
 extern POBJECT_TYPE gb_ob_symlink_type;

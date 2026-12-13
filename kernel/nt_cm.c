@@ -1571,6 +1571,8 @@ const struct gb_export_table gb_cm_export_table = GB_EXPORT_TABLE(gb_cm_exports)
 static const struct gb_object_type_initializer gb_cm_key_type_init = {
 	.Length = sizeof(struct gb_object_type_initializer),
 	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
+	.GenericMapping = { 0x00020019U, 0x00020006U, 0x00020019U, 0x000F003FU },
+	.ValidAccessMask = 0x000F003FU,
 };
 
 int gb_cm_init(void)

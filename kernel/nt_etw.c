@@ -17,6 +17,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_etw.h"
+#include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
@@ -96,6 +97,7 @@ static NTSTATUS gb_etw_put_length(u64 uptr, u32 len)
 static NTSTATUS gb_etw_add_notification_event(u64 in, u32 in_len)
 {
 	u32 handle = 0;
+	ACCESS_MASK granted = 0;
 	PVOID object;
 	NTSTATUS st;
 
@@ -103,12 +105,15 @@ static NTSTATUS gb_etw_add_notification_event(u64 in, u32 in_len)
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&handle, (const void __user *)in, sizeof(handle)))
 		return STATUS_ACCESS_VIOLATION;
-	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle, NULL, &object, NULL);
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle, NULL, &object, &granted);
 	if (st)
 		return st;
-	/* A kernel object is not an event: the kernel has no Event type before K2 */
-	if (!gb_ob_is_gbexec_object(object))
+	if (gb_ob_type_of(object) == gb_ke_event_type) {
+		if (!(granted & GB_EVENT_MODIFY_STATE))
+			st = STATUS_ACCESS_DENIED;
+	} else if (!gb_ob_is_gbexec_object(object)) {
 		st = STATUS_OBJECT_TYPE_MISMATCH;
+	}
 	gb_ob_dereference(object);
 	if (st)
 		return st;

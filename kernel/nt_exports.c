@@ -43,6 +43,7 @@
 
 #include "nt_abi.h"
 #include "nt_exports.h"
+#include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_ob.h"
 #include "nt_cm.h"
@@ -2324,56 +2325,56 @@ static void NTAPI nt_KeLeaveCriticalRegion(void)
 
 static void NTAPI nt_KeInitializeEvent(PKEVENT event, ULONG type, BOOLEAN state)
 {
-	if (!event)
-		return;
-	memset(event, 0, sizeof(*event));
-	event->Header.Type = (uint8_t)type;
-	event->Header.SignalState = state ? 1 : 0;
+	gb_ke_initialize_event(event, type, state != 0);
 }
 
 static LONG NTAPI nt_KeSetEvent(PKEVENT event, LONG increment, BOOLEAN wait)
 {
 	(void)increment;
 	(void)wait;
-	if (!event)
-		return 0;
-	return __sync_lock_test_and_set(&event->Header.SignalState, 1);
+	return gb_ke_set_event(event);
 }
 
 static void NTAPI nt_KeClearEvent(PKEVENT event)
 {
-	if (event)
-		__sync_lock_test_and_set(&event->Header.SignalState, 0);
+	(void)gb_ke_reset_event(event);
 }
 
 static LONG NTAPI nt_KeResetEvent(PKEVENT event)
 {
-	if (!event)
-		return 0;
-	return __sync_lock_test_and_set(&event->Header.SignalState, 0);
+	return gb_ke_reset_event(event);
 }
 
 static void NTAPI nt_KeInitializeMutex(PKMUTEX mutex, ULONG level)
 {
 	(void)level;
-	if (!mutex)
-		return;
-	memset(mutex, 0, sizeof(*mutex));
-	mutex->Header.Type = MutantObject;
-	mutex->Header.SignalState = 1; /* initially unowned/signaled */
+	gb_ke_initialize_mutant(mutex, false);
+}
+
+static void NTAPI nt_KeInitializeMutant(PKMUTANT mutant, BOOLEAN initial_owner)
+{
+	gb_ke_initialize_mutant(mutant, initial_owner != 0);
+}
+
+static LONG NTAPI nt_KeReleaseMutant(PKMUTANT mutant, KPRIORITY increment,
+				     BOOLEAN abandoned, BOOLEAN wait)
+{
+	LONG prev = 0;
+
+	(void)increment;
+	(void)wait;
+	(void)gb_ke_release_mutant(mutant, abandoned != 0, &prev);
+	return prev;
 }
 
 static LONG NTAPI nt_KeReleaseMutex(PKMUTEX mutex, BOOLEAN wait)
 {
-	LONG prev;
+	return nt_KeReleaseMutant(mutex, 1, 0, wait);
+}
 
-	(void)wait;
-	if (!mutex)
-		return 0;
-	if (READ_ONCE(mutex->Header.SignalState) == 0)
-		mutex->OwnerThread = NULL;
-	prev = __sync_fetch_and_add(&mutex->Header.SignalState, 1);
-	return prev;
+static PETHREAD NTAPI nt_KeQueryOwnerMutant(PKMUTANT mutant)
+{
+	return gb_ke_mutant_owner(mutant);
 }
 
 static void NTAPI nt_ExInitializeFastMutex(PFAST_MUTEX fm)
@@ -2619,7 +2620,7 @@ static void gb_linux_timer_cb(struct timer_list *t)
 	struct gb_timer_entry *te = gb_from_timer(te, t, ltimer);
 
 	if (te->ktimer)
-		__sync_lock_test_and_set(&te->ktimer->Header.SignalState, 1);
+		gb_ke_signal_object(&te->ktimer->Header);
 
 	if (te->dpc && te->dpc->DeferredRoutine && gb_dpc_wq)
 		queue_work(gb_dpc_wq, &te->dpc_work);
@@ -2678,11 +2679,7 @@ static struct gb_timer_entry *gb_timer_get_or_init(PKTIMER kt)
 
 static void NTAPI nt_KeInitializeTimerEx(PKTIMER timer, ULONG type)
 {
-	if (!timer)
-		return;
-	memset(timer, 0, sizeof(*timer));
-	timer->Header.Type = (type == 1) ? TimerSynchronizationObject : TimerNotificationObject;
-	timer->Header.SignalState = 0;
+	gb_ke_initialize_timer(timer, type);
 }
 
 static void NTAPI nt_KeInitializeTimer(PKTIMER timer)
@@ -2722,7 +2719,7 @@ static BOOLEAN NTAPI nt_KeSetTimerEx(PKTIMER timer,
 		return 0;
 
 	was_active = te->active;
-	__sync_lock_test_and_set(&timer->Header.SignalState, 0);
+	gb_ke_unsignal_object(&timer->Header);
 	timer->Dpc = dpc;
 	timer->Period = (ULONG)(period_ms > 0 ? period_ms : 0);
 
@@ -2768,65 +2765,9 @@ static NTSTATUS NTAPI nt_KeDelayExecutionThread(KPROCESSOR_MODE wait_mode,
 						BOOLEAN alertable,
 						PLARGE_INTEGER interval)
 {
-	u64 usecs;
-
-	(void)wait_mode;
-	(void)alertable;
 	if (!interval)
 		return STATUS_INVALID_PARAMETER;
-
-	usecs = gb_nt_timeout_to_usecs(interval->QuadPart);
-	if (usecs == 0) {
-		cond_resched();
-		return STATUS_SUCCESS;
-	}
-	if (usecs > 30000000ULL)
-		usecs = 30000000ULL;
-	if (usecs >= 1000ULL)
-		msleep_interruptible((unsigned int)(usecs / 1000ULL));
-	else
-		usleep_range((unsigned long)usecs, (unsigned long)usecs + 50);
-	return STATUS_SUCCESS;
-}
-
-static bool gb_try_consume_dispatcher_object(PVOID obj)
-{
-	if (!obj)
-		return false;
-
-	{
-		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)obj;
-		LONG state = READ_ONCE(hdr->SignalState);
-
-		/* Threads and processes are signaled once they terminated */
-		if (hdr->Type == ThreadObject || hdr->Type == ProcessObject)
-			return gb_ps_signaled(obj);
-		if (hdr->Type == MutantObject) {
-			PKMUTEX mtx = (PKMUTEX)obj;
-
-			if (state <= 0 && READ_ONCE(mtx->OwnerThread) == gb_ps_current_thread()) {
-				__sync_sub_and_fetch(&hdr->SignalState, 1);
-				return true;
-			}
-			if (state > 0 &&
-			    __sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1)) {
-				WRITE_ONCE(mtx->OwnerThread, gb_ps_current_thread());
-				return true;
-			}
-			return false;
-		}
-		if (state <= 0)
-			return false;
-
-		if (hdr->Type == SynchronizationEvent ||
-		    hdr->Type == TimerSynchronizationObject) {
-			return __sync_bool_compare_and_swap(&hdr->SignalState, state, 0);
-		}
-		if (hdr->Type == SemaphoreObject) {
-			return __sync_bool_compare_and_swap(&hdr->SignalState, state, state - 1);
-		}
-		return true; /* NotificationEvent / TimerNotificationObject */
-	}
+	return gb_ke_delay(wait_mode, alertable != 0, interval->QuadPart);
 }
 
 static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
@@ -2835,44 +2776,21 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 					       BOOLEAN alertable,
 					       PLARGE_INTEGER timeout)
 {
-	u64 deadline_ns = 0;
-	bool has_timeout = false;
-
 	(void)wait_reason;
-	(void)wait_mode;
-	(void)alertable;
-
 	if (!object)
 		return STATUS_INVALID_PARAMETER;
-
-	if (gb_try_consume_dispatcher_object(object))
-		return STATUS_WAIT_0;
-
-	if (timeout) {
-		if (timeout->QuadPart == 0)
-			return STATUS_TIMEOUT;
-		has_timeout = true;
-		deadline_ns = ktime_get_ns() + gb_nt_timeout_to_usecs(timeout->QuadPart) * 1000ULL;
-	}
 
 	if (unlikely(gb_trace_nt)) {
 		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)object;
 
-		pr_info_ratelimited("glassbone[trace]: KeWaitForSingleObject blocking tid=%d obj=%px type=%u state=%d timeout=%lld\n",
+		pr_info_ratelimited("glassbone[trace]: KeWaitForSingleObject tid=%d obj=%px type=%u state=%d timeout=%lld\n",
 				    task_pid_vnr(current), object, hdr->Type,
 				    READ_ONCE(hdr->SignalState),
 				    timeout ? timeout->QuadPart : 0LL);
 	}
 
-	while (!gb_try_consume_dispatcher_object(object)) {
-		if (has_timeout && ktime_get_ns() >= deadline_ns)
-			return STATUS_TIMEOUT;
-		if (signal_pending(current) ||
-		    ((current->flags & PF_KTHREAD) && kthread_should_stop()))
-			return STATUS_ALERTED;
-		usleep_range(500, 1000);
-	}
-	return STATUS_WAIT_0;
+	return gb_ke_wait(1, &object, WaitAny, wait_mode, alertable != 0,
+			  timeout ? &timeout->QuadPart : NULL);
 }
 
 static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
@@ -2884,68 +2802,14 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 						  PLARGE_INTEGER timeout,
 						  PVOID wait_block_array)
 {
-	u64 deadline_ns = 0;
-	bool has_timeout = false;
-	ULONG i;
-
 	(void)wait_reason;
-	(void)wait_mode;
-	(void)alertable;
 	(void)wait_block_array;
 
-	if (count == 0 || count > 64 || !objects)
+	if (count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS || !objects)
 		return STATUS_INVALID_PARAMETER;
 
-	if (timeout) {
-		if (timeout->QuadPart != 0) {
-			has_timeout = true;
-			deadline_ns = ktime_get_ns() +
-				      gb_nt_timeout_to_usecs(timeout->QuadPart) * 1000ULL;
-		}
-	}
-
-	for (;;) {
-		if (wait_type == WaitAny) {
-			for (i = 0; i < count; i++) {
-				if (gb_try_consume_dispatcher_object(objects[i]))
-					return (NTSTATUS)(STATUS_WAIT_0 + i);
-			}
-		} else {
-			bool all_ready = true;
-
-			for (i = 0; i < count; i++) {
-				DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)objects[i];
-
-				if (!hdr) {
-					all_ready = false;
-					break;
-				}
-				if (hdr->Type == ThreadObject || hdr->Type == ProcessObject) {
-					if (!gb_ps_signaled(hdr)) {
-						all_ready = false;
-						break;
-					}
-				} else if (READ_ONCE(hdr->SignalState) <= 0) {
-					all_ready = false;
-					break;
-				}
-			}
-			if (all_ready) {
-				for (i = 0; i < count; i++)
-					gb_try_consume_dispatcher_object(objects[i]);
-				return STATUS_WAIT_0;
-			}
-		}
-
-		if (timeout && timeout->QuadPart == 0)
-			return STATUS_TIMEOUT;
-		if (has_timeout && ktime_get_ns() >= deadline_ns)
-			return STATUS_TIMEOUT;
-		if (signal_pending(current) ||
-		    ((current->flags & PF_KTHREAD) && kthread_should_stop()))
-			return STATUS_ALERTED;
-		usleep_range(500, 1000);
-	}
+	return gb_ke_wait(count, objects, wait_type, wait_mode, alertable != 0,
+			  timeout ? &timeout->QuadPart : NULL);
 }
 
 /* ---------------- RTL String, Version, Random, Registry & Memory Helpers ---------------- */
@@ -6190,40 +6054,29 @@ static KPROCESSOR_MODE NTAPI nt_ExGetPreviousMode(void)
 
 static LONG NTAPI nt_KeReadStateEvent(PKEVENT event)
 {
-	if (!event)
-		return 0;
-	return READ_ONCE(event->Header.SignalState);
+	return event ? gb_ke_read_state(&event->Header) : 0;
 }
 
 static BOOLEAN NTAPI nt_KeReadStateTimer(PKTIMER timer)
 {
-	if (!timer)
-		return 0;
-	return READ_ONCE(timer->Header.SignalState) ? 1 : 0;
+	return (timer && gb_ke_read_state(&timer->Header) != 0) ? 1 : 0;
 }
 
 static void NTAPI nt_KeInitializeSemaphore(PKSEMAPHORE sem, LONG count, LONG limit)
 {
-	if (!sem)
-		return;
-	memset(sem, 0, sizeof(*sem));
-	sem->Header.Type = SemaphoreObject;
-	sem->Header.SignalState = count;
-	sem->Limit = limit > 0 ? limit : 1;
+	gb_ke_initialize_semaphore(sem, count, limit > 0 ? limit : 1);
 }
 
 static LONG NTAPI nt_KeReleaseSemaphore(PKSEMAPHORE sem, KPRIORITY inc,
 					LONG adjustment, BOOLEAN wait)
 {
-	LONG prev;
+	LONG prev = 0;
 
 	(void)inc;
 	(void)wait;
 	if (!sem || adjustment <= 0)
 		return 0;
-	prev = __sync_fetch_and_add(&sem->Header.SignalState, adjustment);
-	if (sem->Limit > 0 && prev + adjustment > sem->Limit)
-		__sync_lock_test_and_set(&sem->Header.SignalState, sem->Limit);
+	(void)gb_ke_release_semaphore(sem, adjustment, &prev);
 	return prev;
 }
 
@@ -11933,12 +11786,12 @@ static NTSTATUS NTAPI nt_ZwQueryDefaultLocale(BOOLEAN user_profile, PULONG local
 
 static LONG NTAPI nt_KeReadStateMutex(PVOID mutex)
 {
-	return mutex ? ((const KEVENT *)mutex)->Header.SignalState : 1;
+	return mutex ? gb_ke_read_state(&((PKMUTANT)mutex)->Header) : 1;
 }
 
 static LONG NTAPI nt_KeReadStateSemaphore(PVOID sem)
 {
-	return sem ? ((const KEVENT *)sem)->Header.SignalState : 0;
+	return sem ? gb_ke_read_state(&((PKSEMAPHORE)sem)->Header) : 0;
 }
 
 static LONG NTAPI nt_KeQueryPriorityThread(PETHREAD thread)
@@ -12733,10 +12586,9 @@ static ULONGLONG NTAPI nt_KeQueryTimerDueTime(PVOID timer)
 
 static LONG NTAPI nt_KePulseEvent(PKEVENT ev, LONG inc, BOOLEAN wait)
 {
-	LONG prev = nt_KeSetEvent(ev, inc, wait);
-
-	nt_KeClearEvent(ev);
-	return prev;
+	(void)inc;
+	(void)wait;
+	return gb_ke_pulse_event(ev);
 }
 
 static BOOLEAN NTAPI nt_KeTestSpinLock(PVOID lock)
@@ -14900,7 +14752,10 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KeClearEvent",                       (void *)nt_KeClearEvent },
 	{ "KeResetEvent",                       (void *)nt_KeResetEvent },
 	{ "KeInitializeMutex",                  (void *)nt_KeInitializeMutex },
+	{ "KeInitializeMutant",                 (void *)nt_KeInitializeMutant },
 	{ "KeReleaseMutex",                     (void *)nt_KeReleaseMutex },
+	{ "KeReleaseMutant",                    (void *)nt_KeReleaseMutant },
+	{ "KeQueryOwnerMutant",                 (void *)nt_KeQueryOwnerMutant },
 	{ "ExInitializeFastMutex",              (void *)nt_ExInitializeFastMutex },
 	{ "ExAcquireFastMutex",                 (void *)nt_ExAcquireFastMutex },
 	{ "ExReleaseFastMutex",                 (void *)nt_ExReleaseFastMutex },
@@ -16230,25 +16085,42 @@ int gb_nt_exports_init(void)
 	int rc;
 
 	gb_ke_number_processors = (CCHAR)min_t(unsigned int, num_online_cpus(), 64U);
-	rc = gb_ps_init();
+	rc = gb_ke_init();
 	if (rc)
 		return rc;
+	rc = gb_ps_init();
+	if (rc) {
+		gb_ke_exit();
+		return rc;
+	}
 	rc = gb_ob_init();
 	if (rc) {
 		gb_ps_exit();
+		gb_ke_exit();
+		return rc;
+	}
+	rc = gb_ke_obj_init();
+	if (rc) {
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
 		return rc;
 	}
 	rc = gb_cm_init();
 	if (rc) {
+		gb_ke_obj_exit();
 		gb_ps_exit();
 		gb_ob_exit();
+		gb_ke_exit();
 		return rc;
 	}
 	rc = gb_etw_init();
 	if (rc) {
 		gb_cm_exit();
+		gb_ke_obj_exit();
 		gb_ps_exit();
 		gb_ob_exit();
+		gb_ke_exit();
 		return rc;
 	}
 	gb_ps_initial_system_process = gb_ps_system_process();
@@ -16256,8 +16128,10 @@ int gb_nt_exports_init(void)
 	if (!gb_dpc_wq) {
 		gb_etw_exit();
 		gb_cm_exit();
+		gb_ke_obj_exit();
 		gb_ps_exit();
 		gb_ob_exit();
+		gb_ke_exit();
 		return -ENOMEM;
 	}
 	return 0;
@@ -16462,6 +16336,8 @@ void gb_nt_exports_exit(void)
 	gb_etw_exit();
 	gb_license_exit();
 	gb_cm_exit();
+	gb_ke_obj_exit();
 	gb_ps_exit();
 	gb_ob_exit();
+	gb_ke_exit();
 }

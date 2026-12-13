@@ -27,8 +27,10 @@
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
 #include <linux/workqueue.h>
+#include <linux/tracepoint.h>
 
 #include "nt_ps.h"
+#include "nt_ke.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
 
@@ -146,6 +148,7 @@ struct gb_ps_object {
 	u64                  etw_notification; /* processes: ETW notification event handle */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
+	struct gb_ke_thread  ke;       /* threads: dispatcher state (mutants, active wait, APC) */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
 };
@@ -277,6 +280,8 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 		return NULL;
 	refcount_set(&obj->refs, 1);
 	obj->is_process = process;
+	if (!process)
+		gb_ke_thread_init(&obj->ke);
 	return obj;
 }
 
@@ -318,7 +323,7 @@ static void gb_ps_mark_process_exited(struct gb_ps_object *proc)
 	*(u64 *)gb_ps_at(proc, L.eprocess_exit_time) = gb_ps_nt_time_now();
 	if (*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) == STATUS_PENDING)
 		*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) = STATUS_SUCCESS;
-	WRITE_ONCE(hdr->SignalState, 1);
+	gb_ke_signal_object(hdr);
 }
 
 static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS status)
@@ -328,7 +333,8 @@ static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS statu
 	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = status;
 	*(u64 *)gb_ps_at(thread, L.ethread_exit_time) = gb_ps_nt_time_now();
 	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) |= GB_ETHREAD_CROSS_TERMINATED;
-	WRITE_ONCE(hdr->SignalState, 1);
+	gb_ke_thread_exited((PETHREAD)thread->body);
+	gb_ke_signal_object(hdr);
 }
 
 static void gb_ps_maybe_reap(void)
@@ -549,6 +555,13 @@ struct gb_wfpu_thread *gb_ps_current_wfpu(void)
 	if (!thread)
 		return NULL;
 	return &container_of((u8 *)thread, struct gb_ps_object, body[0])->wfpu;
+}
+
+struct gb_ke_thread *gb_ps_thread_ke(PETHREAD thread)
+{
+	if (!thread)
+		return NULL;
+	return &container_of((u8 *)thread, struct gb_ps_object, body[0])->ke;
 }
 
 /* Like PsGetCurrentProcess: the process the thread is attached to */
@@ -1008,6 +1021,57 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value)
 	return STATUS_SUCCESS;
 }
 
+static struct tracepoint *gb_ps_exit_tp;
+
+static void gb_ps_find_exit_tp(struct tracepoint *tp, void *priv)
+{
+	struct tracepoint **out = priv;
+
+	if (!strcmp(tp->name, "sched_process_exit"))
+		*out = tp;
+}
+
+/*
+ * Runs in do_exit() for every exiting Linux task. When the task has an NT
+ * thread or process object, unhash it right away so waiters on the thread or
+ * process wake immediately and mutants owned by the thread are abandoned.
+ */
+static void gb_ps_exit_probe(void *data, struct task_struct *p)
+{
+	struct gb_ps_object *thread, *proc = NULL, *victims = NULL, *obj;
+	struct pid *tid = task_pid(p);
+	struct pid *tgid = task_tgid(p);
+	bool group_dead = !p->signal || atomic_read(&p->signal->live) == 0;
+	unsigned long flags;
+
+	(void)data;
+
+	rcu_read_lock();
+	thread = gb_ps_find_pid(false, tid);
+	if (group_dead)
+		proc = gb_ps_find_pid(true, tgid);
+	rcu_read_unlock();
+	if (!thread && !proc)
+		return;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	thread = gb_ps_find_pid(false, tid);
+	if (thread)
+		gb_ps_unhash_locked(thread, &victims);
+	if (group_dead) {
+		proc = gb_ps_find_pid(true, tgid);
+		if (proc)
+			gb_ps_unhash_locked(proc, &victims);
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	while (victims) {
+		obj = victims;
+		victims = obj->reap_next;
+		gb_ps_put(obj);
+	}
+}
+
 int gb_ps_init(void)
 {
 	gb_ps_system = gb_ps_alloc(true);
@@ -1018,6 +1082,12 @@ int gb_ps_init(void)
 	*(u32 *)gb_ps_at(gb_ps_system, L.eprocess_flags3) |= GB_EPROCESS_FLAGS3_SYSTEM_PROCESS;
 	gb_ps_system->session_id = GB_PS_SYSTEM_SESSION;
 	hash_add_rcu(gb_ps_by_body, &gb_ps_system->by_body, (unsigned long)gb_ps_system->body);
+
+	gb_ps_exit_tp = NULL;
+	for_each_kernel_tracepoint(gb_ps_find_exit_tp, &gb_ps_exit_tp);
+	if (gb_ps_exit_tp &&
+	    tracepoint_probe_register(gb_ps_exit_tp, (void *)gb_ps_exit_probe, NULL))
+		gb_ps_exit_tp = NULL;
 	return 0;
 }
 
@@ -1027,6 +1097,12 @@ void gb_ps_exit(void)
 	struct hlist_node *tmp;
 	unsigned long flags;
 	int bkt;
+
+	if (gb_ps_exit_tp) {
+		tracepoint_probe_unregister(gb_ps_exit_tp, (void *)gb_ps_exit_probe, NULL);
+		tracepoint_synchronize_unregister();
+		gb_ps_exit_tp = NULL;
+	}
 
 	/* All drivers are gone: free every object regardless of outstanding references. */
 	spin_lock_irqsave(&gb_ps_lock, flags);

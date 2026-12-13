@@ -174,6 +174,10 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value);
 /* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
 struct gb_wfpu_thread *gb_ps_current_wfpu(void);
 
+/* The thread's dispatcher state (nt_ke.c). */
+struct gb_ke_thread;
+struct gb_ke_thread *gb_ps_thread_ke(PETHREAD thread);
+
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);
 
