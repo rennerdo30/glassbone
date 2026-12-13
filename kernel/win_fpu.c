@@ -245,6 +245,127 @@ u64 gb_win64_call6(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 	return ret;
 }
 
+u64 gb_win64_call_varargs(void *fn, const u64 *args, u32 nargs)
+{
+	struct gb_wfpu_frame frame;
+	u64 ret;
+
+	gb_wfpu_enter(&frame);
+	ret = gb_win64_call_varargs_raw(fn, args, nargs);
+	gb_wfpu_leave(&frame);
+	return ret;
+}
+
+struct gb_bc_trap {
+	struct task_struct *task;
+	u64 save[8];
+	bool active;
+	bool triggered;
+};
+
+static struct gb_bc_trap gb_bc_traps[8];
+static DEFINE_SPINLOCK(gb_bc_trap_lock);
+
+u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2)
+{
+	struct gb_wfpu_frame frame;
+	struct gb_bc_trap *slot = NULL;
+	unsigned long flags;
+	bool triggered = false;
+	u64 ret;
+	int i;
+
+	spin_lock_irqsave(&gb_bc_trap_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_bc_traps); i++) {
+		if (!gb_bc_traps[i].active) {
+			slot = &gb_bc_traps[i];
+			slot->task = current;
+			slot->active = true;
+			slot->triggered = false;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
+
+	if (!slot)
+		return gb_win64_call4(fn, a1, a2, 0, 0);
+
+	gb_wfpu_enter(&frame);
+	ret = gb_win64_call2_catch_raw(fn, a1, a2, slot->save);
+
+	spin_lock_irqsave(&gb_bc_trap_lock, flags);
+	triggered = slot->triggered;
+	slot->active = false;
+	slot->task = NULL;
+	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
+
+	if (!triggered)
+		gb_wfpu_leave(&frame);
+	return ret;
+}
+
+u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs)
+{
+	struct gb_wfpu_frame frame;
+	struct gb_bc_trap *slot = NULL;
+	unsigned long flags;
+	bool triggered = false;
+	u64 ret;
+	int i;
+
+	spin_lock_irqsave(&gb_bc_trap_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_bc_traps); i++) {
+		if (!gb_bc_traps[i].active) {
+			slot = &gb_bc_traps[i];
+			slot->task = current;
+			slot->active = true;
+			slot->triggered = false;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
+
+	if (!slot)
+		return gb_win64_call_varargs(fn, args, nargs);
+
+	gb_wfpu_enter(&frame);
+	ret = gb_win64_call_varargs_uac_raw(fn, args, nargs, slot->save);
+
+	spin_lock_irqsave(&gb_bc_trap_lock, flags);
+	triggered = slot->triggered;
+	slot->active = false;
+	slot->task = NULL;
+	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
+
+	if (!triggered)
+		gb_wfpu_leave(&frame);
+	return ret;
+}
+
+void gb_win64_try_bugcheck_unwind(u64 retval)
+{
+	u64 save[8];
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	spin_lock_irqsave(&gb_bc_trap_lock, flags);
+	for (i = (int)ARRAY_SIZE(gb_bc_traps) - 1; i >= 0; i--) {
+		if (gb_bc_traps[i].active && gb_bc_traps[i].task == current) {
+			memcpy(save, gb_bc_traps[i].save, sizeof(save));
+			gb_bc_traps[i].triggered = true;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
+
+	if (found) {
+		gb_wfpu_unwind_current();
+		gb_win64_bugcheck_unwind_raw(save, retval);
+	}
+}
+
 static unsigned long gb_wfpu_kallsyms(const char *name)
 {
 	typedef unsigned long (*kallsyms_fn)(const char *name);

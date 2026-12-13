@@ -29,6 +29,7 @@
 #include "nt_exports.h"
 #include "nt_ps.h"
 #include "nt_services.h"
+#include "nt_win32k_exports.h"
 
 struct gb_shutdown_entry {
 	struct list_head         list;
@@ -577,6 +578,28 @@ bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size,
 	}
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return found;
+}
+
+PVOID gb_host_find_image_base_for_ptr(PVOID ptr)
+{
+	struct gb_loaded_driver *drv;
+	unsigned long flags;
+	uintptr_t addr = (uintptr_t)ptr;
+	PVOID base = NULL;
+
+	if (!ptr)
+		return NULL;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(drv, &gb_drivers, list) {
+		uintptr_t lo = (uintptr_t)drv->image_base;
+
+		if (addr >= lo && addr < lo + drv->image_size) {
+			base = drv->image_base;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return base;
 }
 
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path)
@@ -1650,6 +1673,10 @@ static void *gb_set_resolve_depth(struct gb_set_ctx *sc, const char *module, con
 	if (gb_set_find_image(sc, fwd_mod))
 		return gb_set_resolve_depth(sc, fwd_mod, dot + 1, depth + 1);
 	snprintf(fwd_mod, sizeof(fwd_mod), "%.*s.dll", (int)(dot - fwd), fwd);
+	fn = gb_set_resolve_depth(sc, fwd_mod, dot + 1, depth + 1);
+	if (fn)
+		return fn;
+	snprintf(fwd_mod, sizeof(fwd_mod), "%.*s.exe", (int)(dot - fwd), fwd);
 	return gb_set_resolve_depth(sc, fwd_mod, dot + 1, depth + 1);
 }
 
@@ -1776,10 +1803,26 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 			if (thr && sys_proc)
 				gb_ps_set_thread_apc_process(thr, sys_proc);
 			if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
-				st = (NTSTATUS)gb_win64_call2(init, (u64)(uintptr_t)drv->drv_obj,
-							      (u64)(uintptr_t)&drv->reg_path);
+				st = (NTSTATUS)gb_win64_call2_catch(init, (u64)(uintptr_t)drv->drv_obj,
+								    (u64)(uintptr_t)&drv->reg_path);
 			else
-				st = (NTSTATUS)gb_win64_call1(init, (u64)(uintptr_t)&drv->reg_path);
+				st = (NTSTATUS)gb_win64_call2_catch(init, (u64)(uintptr_t)&drv->reg_path, 0);
+			/*
+			 * On Windows 11, ntoskrnl invokes win32k.sys!Win32kKernelExportsSet
+			 * (binding the 8 Kf* kernel callbacks) and Win32kSystemTableAdd
+			 * (registering the W32pServiceTable 0x1000+ via KeAddSystemServiceTable)
+			 * after win32k's DriverEntry succeeds.
+			 */
+			if (NT_SUCCESS(st) && (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)) {
+				void *set_kexp = gb_pe_find_export(drv->image_base, drv->image_size,
+								   "Win32kKernelExportsSet");
+				void *add_tbl = gb_pe_find_export(drv->image_base, drv->image_size,
+								  "Win32kSystemTableAdd");
+				if (set_kexp)
+					gb_w32_register_kernel_exports(set_kexp);
+				if (add_tbl)
+					(void)gb_win64_call2_catch(add_tbl, 0, 0);
+			}
 			if (thr && prev_proc)
 				gb_ps_set_thread_apc_process(thr, prev_proc);
 		}

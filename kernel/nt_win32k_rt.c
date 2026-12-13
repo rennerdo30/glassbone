@@ -26,7 +26,11 @@
 #include <linux/ctype.h>
 #include <linux/string.h>
 #include <linux/sched.h>
+#include <linux/preempt.h>
+#include <asm/msr.h>
+#include <asm/processor.h>
 
+#include "../include/glassbone_uapi.h"
 #include "nt_win32k_exports.h"
 #include "nt_ob.h"
 #include "nt_ke.h"
@@ -43,6 +47,9 @@
 #endif
 #ifndef STATUS_RESOURCE_NAME_NOT_FOUND
 #define STATUS_RESOURCE_NAME_NOT_FOUND ((NTSTATUS)0xC000008BL)
+#endif
+#ifndef STATUS_INVALID_SYSTEM_SERVICE
+#define STATUS_INVALID_SYSTEM_SERVICE ((NTSTATUS)0xC000001CL)
 #endif
 
 POBJECT_TYPE gb_ex_window_station_type;
@@ -61,18 +68,292 @@ static DEFINE_MUTEX(gb_w32rt_lock);
 static BOOLEAN NTAPI rt_KeAddSystemServiceTable(PVOID base, PVOID count, ULONG limit,
 						UCHAR *number, ULONG index)
 {
+	PVOID img_base;
+
 	if (index >= ARRAY_SIZE(gb_w32_ssdt))
 		return 0;
+	img_base = gb_host_find_image_base_for_ptr(base);
 	mutex_lock(&gb_w32rt_lock);
 	gb_w32_ssdt[index].base = base;
+	gb_w32_ssdt[index].image_base = img_base;
 	gb_w32_ssdt[index].count = count;
 	gb_w32_ssdt[index].limit = limit;
 	gb_w32_ssdt[index].number = number;
 	gb_w32_ssdt[index].registered = (base != NULL);
 	mutex_unlock(&gb_w32rt_lock);
-	pr_info("glassbone: KeAddSystemServiceTable(index=%u, base=%px, limit=%u)\n",
-		index, base, limit);
+	pr_info("glassbone: KeAddSystemServiceTable(index=%u, base=%px, img=%px, limit=%u)\n",
+		index, base, img_base, limit);
 	return 1;
+}
+
+/*
+ * Windows 11 unified W32CalloutDispatch parameter block passed to the
+ * win32k.sys callback registered via PsEstablishWin32Callouts.
+ *   +0x00 state:  2 = current session
+ *   +0x10 object: PEPROCESS (callout 0) or PETHREAD (callout 1)
+ *   +0x18 flags:  callout 0: 1=create, 0=exit; callout 1: 0=init, 1=exit
+ */
+struct gb_w32_callout_params {
+	u32  state;
+	u32  pad0;
+	u64  session_ptr;
+	PVOID object;
+	u32  flags;
+	u32  pad1;
+	u64  extra[8];
+};
+
+static DEFINE_MUTEX(gb_w32_gui_conv_lock);
+
+static void gb_w32_sync_current_teb(PETHREAD thr)
+{
+	u32 lo = 0, hi = 0;
+	u64 gs;
+
+	if (!thr)
+		return;
+	preempt_disable();
+	rdmsr(MSR_KERNEL_GS_BASE, lo, hi);
+	preempt_enable();
+	gs = ((u64)hi << 32) | (u64)lo;
+	if (gs >= 0x10000ULL && gs < TASK_SIZE_MAX)
+		WRITE_ONCE(*(u64 *)gb_ps_field(thr, gb_ps_layout.kthread_teb), gs);
+}
+
+static NTSTATUS gb_w32_invoke_callout(u32 callout_id, PVOID object, u32 flags)
+{
+	PVOID callout_fn = gb_ps_get_win32_callouts();
+	struct gb_w32_callout_params params;
+	u64 cargs[3];
+
+	if (!callout_fn)
+		return STATUS_NOT_SUPPORTED;
+	memset(&params, 0, sizeof(params));
+	params.state = 2; /* current session */
+	params.object = object;
+	params.flags = flags;
+	cargs[0] = 0;
+	cargs[1] = (u64)callout_id;
+	cargs[2] = (u64)(uintptr_t)&params;
+	return (NTSTATUS)gb_win64_call_varargs_uac(callout_fn, cargs, 3);
+}
+
+static NTSTATUS gb_w32_ensure_gui_thread(void)
+{
+	PETHREAD thr = gb_ps_current_thread();
+	PEPROCESS proc = gb_ps_current_process();
+	NTSTATUS st = STATUS_SUCCESS;
+	PVOID w32p, w32t;
+
+	if (!thr || !proc)
+		return STATUS_NO_MEMORY;
+	gb_w32_sync_current_teb(thr);
+
+	w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
+	w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
+	if (w32p && w32t)
+		return STATUS_SUCCESS;
+
+	mutex_lock(&gb_w32_gui_conv_lock);
+	/* Align interactive GUI processes onto the initialized win32k session (Session 0). */
+	if (gb_ps_process_session_id(proc) != GB_PS_SYSTEM_SESSION)
+		gb_ps_set_process_session_id(proc, GB_PS_SYSTEM_SESSION);
+
+	w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
+	if (!w32p) {
+		st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
+		if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
+			pr_info("glassbone: W32 ProcessCallout(create, pid=%d) -> 0x%08x (w32p=%px)\n",
+				current->tgid, (u32)st,
+				READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)));
+		if (!NT_SUCCESS(st)) {
+			/* Clear any transient pointers left behind if a bugcheck unwound mid-callout. */
+			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+			WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
+			goto out;
+		}
+	}
+
+	w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
+	if (!w32t) {
+		st = gb_w32_invoke_callout(1, thr, 0); /* ThreadCallout Initialize */
+		if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
+			pr_info("glassbone: W32 ThreadCallout(init, tid=%d) -> 0x%08x (w32t=%px)\n",
+				current->pid, (u32)st,
+				READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)));
+		if (!NT_SUCCESS(st))
+			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+	}
+out:
+	mutex_unlock(&gb_w32_gui_conv_lock);
+	return st;
+}
+
+void gb_w32_teardown_current_process(void)
+{
+	PETHREAD thr;
+	PEPROCESS proc;
+
+	if (!gb_w32_ssdt[1].registered || !gb_ps_get_win32_callouts())
+		return;
+	thr = gb_ps_current_thread();
+	proc = gb_ps_current_process();
+	if (!thr || !proc)
+		return;
+
+	if (!mutex_trylock(&gb_w32_gui_conv_lock))
+		return;
+	if (READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread))) {
+		(void)gb_w32_invoke_callout(1, thr, 1); /* ThreadCallout Exit */
+		WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+	}
+	if (READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process))) {
+		(void)gb_w32_invoke_callout(0, proc, 0); /* ProcessCallout Exit */
+		WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
+	}
+	mutex_unlock(&gb_w32_gui_conv_lock);
+}
+
+int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
+{
+	struct gb_w32_service_table tbl;
+	u32 idx, nargs, min_args;
+	u32 rva;
+	void *fn;
+	NTSTATUS st;
+
+	mutex_lock(&gb_w32rt_lock);
+	tbl = gb_w32_ssdt[1];
+	mutex_unlock(&gb_w32rt_lock);
+
+	if (!tbl.registered || !tbl.base || !tbl.image_base)
+		return -ENOSYS;
+
+	if (req->ssn < 0x1000U) {
+		req->ret = (u64)(u32)STATUS_INVALID_SYSTEM_SERVICE;
+		return 0;
+	}
+	idx = req->ssn - 0x1000U;
+	if (idx >= tbl.limit) {
+		req->ret = (u64)(u32)STATUS_INVALID_SYSTEM_SERVICE;
+		return 0;
+	}
+
+	st = gb_w32_ensure_gui_thread();
+	if (!NT_SUCCESS(st)) {
+		req->ret = (u64)(u32)st;
+		return 0;
+	}
+
+	rva = ((const u32 *)tbl.base)[idx];
+	fn = (u8 *)tbl.image_base + rva;
+	nargs = req->nargs;
+	if (tbl.number) {
+		min_args = 4U + (u32)(tbl.number[idx] / 4U);
+		if (nargs < min_args)
+			nargs = min_args;
+	}
+	if (nargs > GB_SERVICE_MAX_ARGS)
+		nargs = GB_SERVICE_MAX_ARGS;
+
+	req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[w32]: ssn=0x%04x fn=%px nargs=%u -> 0x%llx\n",
+			req->ssn, fn, nargs, (unsigned long long)req->ret);
+	return 0;
+}
+
+/*
+ * Kernel callback table passed to win32k.sys!Win32kKernelExportsSet (v1.5, 8
+ * entries) by ntoskrnl during win32k initialization:
+ *   [0] KfIsProcessDeepFrozen
+ *   [1] KfGetProcessEffectiveUILimits
+ *   [2] KfGetJobIdentity
+ *   [3] KfGetJobProvidingUILimit
+ *   [4] KfSetJobUILimits
+ *   [5] KfReportLearningModeViolation
+ *   [6] KfGetProcessAntiTamperIdentity
+ *   [7] KfGetProcessAntiTamperUIPolicy
+ */
+static BOOLEAN NTAPI rt_KfIsProcessDeepFrozen(PEPROCESS proc)
+{
+	(void)proc;
+	return 0;
+}
+
+static ULONG NTAPI rt_KfGetProcessEffectiveUILimits(PEPROCESS proc)
+{
+	(void)proc;
+	return 0;
+}
+
+static u64 NTAPI rt_KfGetJobIdentity(PVOID job)
+{
+	(void)job;
+	return 0;
+}
+
+static PVOID NTAPI rt_KfGetJobProvidingUILimit(PEPROCESS proc, ULONG limit)
+{
+	(void)proc;
+	(void)limit;
+	return NULL;
+}
+
+static NTSTATUS NTAPI rt_KfSetJobUILimits(PVOID job, ULONG limits)
+{
+	(void)job;
+	(void)limits;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI rt_KfReportLearningModeViolation(u64 a, u64 b, u64 c, u64 d)
+{
+	(void)a;
+	(void)b;
+	(void)c;
+	(void)d;
+}
+
+static u64 NTAPI rt_KfGetProcessAntiTamperIdentity(PEPROCESS proc)
+{
+	(void)proc;
+	return 0;
+}
+
+static ULONG NTAPI rt_KfGetProcessAntiTamperUIPolicy(PEPROCESS proc)
+{
+	(void)proc;
+	return 0;
+}
+
+void gb_w32_register_kernel_exports(void *set_fn)
+{
+	struct {
+		u32 major;
+		u32 minor;
+	} ver = { 1, 5 };
+	static PVOID const kf_table[8] = {
+		(PVOID)rt_KfIsProcessDeepFrozen,
+		(PVOID)rt_KfGetProcessEffectiveUILimits,
+		(PVOID)rt_KfGetJobIdentity,
+		(PVOID)rt_KfGetJobProvidingUILimit,
+		(PVOID)rt_KfSetJobUILimits,
+		(PVOID)rt_KfReportLearningModeViolation,
+		(PVOID)rt_KfGetProcessAntiTamperIdentity,
+		(PVOID)rt_KfGetProcessAntiTamperUIPolicy,
+	};
+	u64 args[3];
+	NTSTATUS st;
+
+	if (!set_fn)
+		return;
+	args[0] = (u64)(uintptr_t)&ver;
+	args[1] = (u64)(uintptr_t)kf_table;
+	args[2] = ARRAY_SIZE(kf_table);
+	st = (NTSTATUS)gb_win64_call_varargs_uac(set_fn, args, 3);
+	pr_info("glassbone: Win32kKernelExportsSet(v%u.%u, %zu) -> 0x%08x\n",
+		ver.major, ver.minor, ARRAY_SIZE(kf_table), (u32)st);
 }
 
 static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG in_len,
@@ -233,6 +514,8 @@ struct gb_fast_res_entry {
 	struct list_head node;
 	PVOID res;
 	struct rw_semaphore rw;
+	struct task_struct *excl_owner;
+	u32 excl_depth;
 };
 
 static LIST_HEAD(gb_fast_resources);
@@ -305,11 +588,19 @@ static BOOLEAN NTAPI rt_ExAcquireFastResourceExclusive(PVOID res, PVOID owner_en
 		*(u8 *)owner_entry = 1; /* exclusive flag */
 	if (!e)
 		return 1;
-	if (wait) {
-		down_write(&e->rw);
+	if (READ_ONCE(e->excl_owner) == current) {
+		e->excl_depth++;
 		return 1;
 	}
-	return down_write_trylock(&e->rw) ? 1 : 0;
+	if (wait) {
+		down_write(&e->rw);
+	} else {
+		if (!down_write_trylock(&e->rw))
+			return 0;
+	}
+	WRITE_ONCE(e->excl_owner, current);
+	e->excl_depth = 1;
+	return 1;
 }
 
 static BOOLEAN NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry,
@@ -321,6 +612,12 @@ static BOOLEAN NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry
 		*(u8 *)owner_entry = 0; /* shared flag */
 	if (!e)
 		return 1;
+	if (READ_ONCE(e->excl_owner) == current) {
+		if (owner_entry)
+			*(u8 *)owner_entry = 1;
+		e->excl_depth++;
+		return 1;
+	}
 	if (wait) {
 		down_read(&e->rw);
 		return 1;
@@ -335,10 +632,17 @@ static void NTAPI rt_ExReleaseFastResource(PVOID res, PVOID owner_entry)
 
 	if (!e)
 		return;
-	if (excl)
+	if (excl || READ_ONCE(e->excl_owner) == current) {
+		if (e->excl_depth > 1) {
+			e->excl_depth--;
+			return;
+		}
+		e->excl_depth = 0;
+		WRITE_ONCE(e->excl_owner, NULL);
 		up_write(&e->rw);
-	else
+	} else {
 		up_read(&e->rw);
+	}
 }
 
 static BOOLEAN NTAPI rt_ExIsFastResourceContended(PVOID res)
@@ -459,6 +763,7 @@ struct gb_silo_ctx {
 struct gb_silo_monitor {
 	struct list_head node;
 	u32 slot;
+	bool monitor_host;
 	PVOID create_cb;
 	PVOID term_cb;
 	bool started;
@@ -630,8 +935,9 @@ static NTSTATUS NTAPI rt_PsGetPermanentSiloContext(PVOID silo, ULONG slot, PVOID
 	return STATUS_SUCCESS;
 }
 
-/* SILO_MONITOR_REGISTRATION: +0 Version(u8), +1 MonitorHost(u8), +2 MonitorExistingSilos(u8),
- * +8 DriverObject, +16 DriverName, +24 CreateCallback, +32 TerminateCallback */
+/* WDK x64 SILO_MONITOR_REGISTRATION:
+ * +0x00 Version(u8), +0x01 MonitorHost(u8), +0x02 MonitorExistingSilos(u8),
+ * +0x08 DriverObjectName(PUNICODE_STRING), +0x10 CreateCallback, +0x18 TerminateCallback */
 static NTSTATUS NTAPI rt_PsRegisterSiloMonitor(PVOID reg_ptr, PVOID *out_mon)
 {
 	struct gb_silo_monitor *m;
@@ -649,8 +955,9 @@ static NTSTATUS NTAPI rt_PsRegisterSiloMonitor(PVOID reg_ptr, PVOID *out_mon)
 		return STATUS_NO_MEMORY;
 	}
 	m->slot = slot;
-	m->create_cb = *(PVOID *)((u8 *)reg_ptr + 24);
-	m->term_cb = *(PVOID *)((u8 *)reg_ptr + 32);
+	m->monitor_host = (*(u8 *)((u8 *)reg_ptr + 1)) != 0;
+	m->create_cb = *(PVOID *)((u8 *)reg_ptr + 16);
+	m->term_cb = *(PVOID *)((u8 *)reg_ptr + 24);
 	mutex_lock(&gb_w32rt_lock);
 	list_add_tail(&m->node, &gb_silo_monitors);
 	mutex_unlock(&gb_w32rt_lock);
@@ -665,7 +972,7 @@ static NTSTATUS NTAPI rt_PsStartSiloMonitor(PVOID mon_ptr)
 	if (!m)
 		return STATUS_INVALID_PARAMETER;
 	m->started = true;
-	if (m->create_cb) {
+	if (m->monitor_host && m->create_cb) {
 		NTSTATUS st = (NTSTATUS)gb_win64_call1(m->create_cb, 0 /* Host Silo */);
 
 		if (!NT_SUCCESS(st))
@@ -1025,21 +1332,76 @@ static NTSTATUS NTAPI rt_RtlQueryAtomInAtomTable(PVOID tbl_ptr, u16 atom, PULONG
 
 /* ---- 6. Kernel Heaps (RtlCreateHeap / RtlAllocateHeap / RtlFreeHeap / RtlDestroyHeap) ---- */
 
+struct gb_kheap_block {
+	struct list_head node;
+	size_t off;
+	size_t size;
+	bool used;
+};
+
 struct gb_kheap {
+	struct list_head node;
 	u32 magic;
 	u32 flags;
+	PVOID handle;     /* heap_base if in-place, else this struct */
+	u8 *base;         /* non-NULL for section-backed in-place heaps */
+	size_t capacity;
+	struct mutex lock;
+	struct list_head blocks;
 };
 
 #define GB_KHEAP_MAGIC 0x48454150U
+
+static LIST_HEAD(gb_kheaps);
+static DEFINE_MUTEX(gb_kheap_list_lock);
+
+static struct gb_kheap *gb_kheap_find_locked(PVOID handle)
+{
+	struct gb_kheap *h;
+
+	if (!handle)
+		return NULL;
+	list_for_each_entry(h, &gb_kheaps, node) {
+		if (h->handle == handle)
+			return h;
+	}
+	return NULL;
+}
+
+static struct gb_kheap *gb_kheap_find_by_ptr_locked(PVOID ptr)
+{
+	struct gb_kheap *h;
+	uintptr_t addr = (uintptr_t)ptr;
+
+	if (!ptr)
+		return NULL;
+	list_for_each_entry(h, &gb_kheaps, node) {
+		if (h->base) {
+			uintptr_t lo = (uintptr_t)h->base;
+
+			if (addr >= lo && addr < lo + h->capacity)
+				return h;
+		}
+	}
+	return NULL;
+}
+
+static void gb_kheap_free_meta(struct gb_kheap *h)
+{
+	struct gb_kheap_block *b, *tmp;
+
+	list_for_each_entry_safe(b, tmp, &h->blocks, node) {
+		list_del(&b->node);
+		kfree(b);
+	}
+	kfree(h);
+}
 
 static PVOID NTAPI rt_RtlCreateHeap(ULONG flags, PVOID heap_base, SIZE_T reserve,
 				    SIZE_T commit, PVOID lock, PVOID params)
 {
 	struct gb_kheap *h;
 
-	(void)heap_base;
-	(void)reserve;
-	(void)commit;
 	(void)lock;
 	(void)params;
 	h = kzalloc(sizeof(*h), GFP_KERNEL);
@@ -1047,26 +1409,153 @@ static PVOID NTAPI rt_RtlCreateHeap(ULONG flags, PVOID heap_base, SIZE_T reserve
 		return NULL;
 	h->magic = GB_KHEAP_MAGIC;
 	h->flags = flags;
-	return h;
+	mutex_init(&h->lock);
+	INIT_LIST_HEAD(&h->blocks);
+
+	if (heap_base) {
+		struct gb_kheap_block *init_blk;
+		size_t cap = reserve ? (size_t)reserve : (commit ? (size_t)commit : 0x10000);
+		size_t hdr_off = (cap > 0x200) ? 0x100 : 0x40;
+
+		if (cap <= hdr_off + 32) {
+			kfree(h);
+			return NULL;
+		}
+		init_blk = kzalloc(sizeof(*init_blk), GFP_KERNEL);
+		if (!init_blk) {
+			kfree(h);
+			return NULL;
+		}
+		/* Reserve header bytes at start of section heap so offsets are non-zero. */
+		memset(heap_base, 0, hdr_off);
+		init_blk->off = hdr_off;
+		init_blk->size = cap - hdr_off;
+		init_blk->used = false;
+		list_add_tail(&init_blk->node, &h->blocks);
+
+		h->base = (u8 *)heap_base;
+		h->capacity = cap;
+		h->handle = heap_base;
+	} else {
+		h->base = NULL;
+		h->capacity = 0;
+		h->handle = h;
+	}
+
+	mutex_lock(&gb_kheap_list_lock);
+	list_add_tail(&h->node, &gb_kheaps);
+	mutex_unlock(&gb_kheap_list_lock);
+
+	return h->handle;
 }
 
 static PVOID NTAPI rt_RtlDestroyHeap(PVOID heap)
 {
-	kfree(heap);
+	struct gb_kheap *h;
+
+	if (!heap)
+		return NULL;
+	mutex_lock(&gb_kheap_list_lock);
+	h = gb_kheap_find_locked(heap);
+	if (h)
+		list_del(&h->node);
+	mutex_unlock(&gb_kheap_list_lock);
+	if (h)
+		gb_kheap_free_meta(h);
 	return NULL;
 }
 
 static PVOID NTAPI rt_RtlAllocateHeap(PVOID heap, ULONG flags, SIZE_T size)
 {
-	(void)heap;
+	struct gb_kheap *h;
+	size_t need = ALIGN(size ? (size_t)size : 16, 16);
+
 	(void)flags;
+	mutex_lock(&gb_kheap_list_lock);
+	h = gb_kheap_find_locked(heap);
+	if (h && h->base) {
+		struct gb_kheap_block *b;
+		PVOID res = NULL;
+
+		mutex_lock(&h->lock);
+		list_for_each_entry(b, &h->blocks, node) {
+			if (!b->used && b->size >= need) {
+				if (b->size >= need + 32) {
+					struct gb_kheap_block *rem = kzalloc(sizeof(*rem), GFP_KERNEL);
+
+					if (rem) {
+						rem->off = b->off + need;
+						rem->size = b->size - need;
+						rem->used = false;
+						b->size = need;
+						list_add(&rem->node, &b->node);
+					}
+				}
+				b->used = true;
+				res = h->base + b->off;
+				memset(res, 0, need);
+				break;
+			}
+		}
+		mutex_unlock(&h->lock);
+		mutex_unlock(&gb_kheap_list_lock);
+		if (!res)
+			pr_warn_ratelimited("glassbone: RtlAllocateHeap(base=%px, cap=0x%zx, need=0x%zx) OOM\n",
+					    h->base, h->capacity, need);
+		return res;
+	}
+	mutex_unlock(&gb_kheap_list_lock);
 	return kvzalloc(size ? size : 16, GFP_KERNEL);
 }
 
 static BOOLEAN NTAPI rt_RtlFreeHeap(PVOID heap, ULONG flags, PVOID ptr)
 {
-	(void)heap;
+	struct gb_kheap *h;
+
 	(void)flags;
+	if (!ptr)
+		return 1;
+
+	mutex_lock(&gb_kheap_list_lock);
+	h = gb_kheap_find_locked(heap);
+	if (!h || !h->base)
+		h = gb_kheap_find_by_ptr_locked(ptr);
+	if (h && h->base) {
+		struct gb_kheap_block *b;
+		size_t off = (size_t)((u8 *)ptr - h->base);
+
+		mutex_lock(&h->lock);
+		list_for_each_entry(b, &h->blocks, node) {
+			if (b->off == off && b->used) {
+				b->used = false;
+				/* Coalesce with next free block */
+				if (b->node.next != &h->blocks) {
+					struct gb_kheap_block *nxt =
+						list_next_entry(b, node);
+					if (!nxt->used && b->off + b->size == nxt->off) {
+						b->size += nxt->size;
+						list_del(&nxt->node);
+						kfree(nxt);
+					}
+				}
+				/* Coalesce with previous free block */
+				if (b->node.prev != &h->blocks) {
+					struct gb_kheap_block *prv =
+						list_prev_entry(b, node);
+					if (!prv->used && prv->off + prv->size == b->off) {
+						prv->size += b->size;
+						list_del(&b->node);
+						kfree(b);
+					}
+				}
+				break;
+			}
+		}
+		mutex_unlock(&h->lock);
+		mutex_unlock(&gb_kheap_list_lock);
+		return 1;
+	}
+	mutex_unlock(&gb_kheap_list_lock);
 	kvfree(ptr);
 	return 1;
 }
@@ -1186,6 +1675,33 @@ static NTSTATUS NTAPI rt_RtlRunOnceComplete(u64 *run_once, ULONG flags, PVOID ct
 	}
 	WRITE_ONCE(*run_once, ((u64)(uintptr_t)ctx & ~3ULL) | 2ULL);
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI rt_RtlRunOnceExecuteOnce(u64 *run_once, PVOID init_fn,
+					       PVOID param, PVOID *ctx)
+{
+	PVOID local_ctx = NULL;
+	NTSTATUS st;
+
+	if (!run_once || !init_fn)
+		return STATUS_INVALID_PARAMETER;
+	st = rt_RtlRunOnceBeginInitialize(run_once, 0, &local_ctx);
+	if (st == STATUS_SUCCESS) {
+		if (ctx)
+			*ctx = local_ctx;
+		return STATUS_SUCCESS;
+	}
+	if (st != STATUS_PENDING)
+		return st;
+	if ((ULONG)gb_win64_call3(init_fn, (u64)(uintptr_t)run_once,
+				  (u64)(uintptr_t)param, (u64)(uintptr_t)&local_ctx)) {
+		rt_RtlRunOnceComplete(run_once, 0, local_ctx);
+		if (ctx)
+			*ctx = local_ctx;
+		return STATUS_SUCCESS;
+	}
+	rt_RtlRunOnceComplete(run_once, 4U, NULL);
+	return STATUS_UNSUCCESSFUL;
 }
 
 /* ---- 8. MmLoadSystemImage & LdrResFindResource ---- */
@@ -1464,6 +1980,17 @@ void gb_win32k_exports_exit(void)
 	}
 	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
 
+	{
+		struct gb_kheap *kh, *khtmp;
+
+		mutex_lock(&gb_kheap_list_lock);
+		list_for_each_entry_safe(kh, khtmp, &gb_kheaps, node) {
+			list_del(&kh->node);
+			gb_kheap_free_meta(kh);
+		}
+		mutex_unlock(&gb_kheap_list_lock);
+	}
+
 	gb_win32k_kwnf_exit();
 	gb_ex_window_station_type = NULL;
 	gb_ex_desktop_type = NULL;
@@ -1563,6 +2090,7 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "RtlAvlRemoveNode",                          (void *)rt_RtlAvlRemoveNode },
 	{ "RtlRunOnceBeginInitialize",                 (void *)rt_RtlRunOnceBeginInitialize },
 	{ "RtlRunOnceComplete",                        (void *)rt_RtlRunOnceComplete },
+	{ "RtlRunOnceExecuteOnce",                     (void *)rt_RtlRunOnceExecuteOnce },
 
 	/* Mm* System Images / Session Views & LdrRes* */
 	{ "MmLoadSystemImage",                         (void *)rt_MmLoadSystemImage },

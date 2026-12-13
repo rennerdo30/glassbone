@@ -329,7 +329,8 @@ PVOID gb_ps_get_win32_callouts(void)
 
 static void NTAPI ps_PsEstablishWin32Callouts(PVOID callouts)
 {
-	cmpxchg(&gb_ps_win32_callouts, NULL, callouts);
+	if (cmpxchg(&gb_ps_win32_callouts, NULL, callouts) == NULL && callouts)
+		pr_info("glassbone: PsEstablishWin32Callouts(%px)\n", callouts);
 }
 
 /* Windows bugchecks here (win32k is never unloaded); glassbone can unload it. */

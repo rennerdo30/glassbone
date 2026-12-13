@@ -22,9 +22,10 @@ extern POBJECT_TYPE gb_ex_core_messaging_type;
 extern POBJECT_TYPE gb_ex_activation_type;
 extern POBJECT_TYPE gb_ex_raw_input_manager_type;
 
-/* Real W32 SSDT registered via KeAddSystemServiceTable (Milestone 3 ready) */
+/* Real W32 SSDT registered via KeAddSystemServiceTable (Milestone 3) */
 struct gb_w32_service_table {
 	PVOID base;
+	PVOID image_base;
 	PVOID count;
 	ULONG limit;
 	UCHAR *number;
@@ -32,6 +33,11 @@ struct gb_w32_service_table {
 };
 
 extern struct gb_w32_service_table gb_w32_ssdt[4];
+
+struct gb_w32_syscall;
+int  gb_w32_syscall_ioctl(struct gb_w32_syscall *req);
+void gb_w32_teardown_current_process(void);
+void gb_w32_register_kernel_exports(void *set_fn);
 
 /* Runtime exports implemented in nt_win32k_rt.c */
 extern const struct gb_export_table gb_win32k_rt_export_table;

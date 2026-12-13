@@ -10,6 +10,7 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/highmem.h>
 #include <linux/string.h>
 #include <linux/spinlock.h>
@@ -56,6 +57,7 @@
 #include "nt_etw.h"
 #include "nt_services.h"
 #include "nt_win32k_exports.h"
+#include "pe_loader.h"
 #include "win_fpu.h"
 #include "driver_host.h"
 
@@ -83,15 +85,12 @@ struct gb_object_type_stub {
 };
 
 static struct gb_object_type_stub gb_type_file_obj      = { 0x46494C45U, "File" };
-static struct gb_object_type_stub gb_type_event_obj     = { 0x45564E54U, "Event" };
 static struct gb_object_type_stub gb_type_device_obj    = { 0x44455643U, "Device" };
 static struct gb_object_type_stub gb_type_driver_obj    = { 0x44525652U, "Driver" };
-static struct gb_object_type_stub gb_type_semaphore_obj = { 0x53454D41U, "Semaphore" };
+static u32 gb_opaque_handle_sentinel                    = 0x47425354U;
 
-static POBJECT_TYPE gb_ex_event_type     = &gb_type_event_obj;
 static POBJECT_TYPE gb_io_device_type    = &gb_type_device_obj;
 static POBJECT_TYPE gb_io_driver_type    = &gb_type_driver_obj;
-static POBJECT_TYPE gb_ex_semaphore_type = &gb_type_semaphore_obj;
 
 /* NT kernel global data exports */
 static ULONG     gb_nt_build_number         = 0xF0004A65U; /* Retail NT 10.0.19045 */
@@ -185,13 +184,14 @@ struct gb_mdl_ext {
 static DEFINE_SPINLOCK(gb_mdl_lock);
 static LIST_HEAD(gb_mdl_exts);
 
-/* Tracked ERESOURCE rw_semaphores */
+/* Tracked ERESOURCE rw_semaphores (recursive for exclusive owner, matching NT) */
 struct gb_eresource_entry {
 	struct list_head         list;
 	struct gb_loaded_driver *owner;
 	PERESOURCE               res;
 	struct rw_semaphore      rwsem;
 	struct task_struct      *excl_owner;
+	u32                      excl_depth;
 };
 
 static DEFINE_SPINLOCK(gb_eres_lock);
@@ -2486,13 +2486,19 @@ static BOOLEAN NTAPI nt_ExAcquireResourceExclusiveLite(PERESOURCE res, BOOLEAN w
 	ent = gb_eres_get_or_init(res);
 	if (!ent)
 		return 0;
+	if (READ_ONCE(ent->excl_owner) == current) {
+		ent->excl_depth++;
+		res->ActiveCount++;
+		return 1;
+	}
 	if (wait) {
 		down_write(&ent->rwsem);
 	} else {
 		if (!down_write_trylock(&ent->rwsem))
 			return 0;
 	}
-	ent->excl_owner = current;
+	WRITE_ONCE(ent->excl_owner, current);
+	ent->excl_depth = 1;
 	res->ActiveCount = 1;
 	return 1;
 }
@@ -2506,6 +2512,11 @@ static BOOLEAN NTAPI nt_ExAcquireResourceSharedLite(PERESOURCE res, BOOLEAN wait
 	ent = gb_eres_get_or_init(res);
 	if (!ent)
 		return 0;
+	if (READ_ONCE(ent->excl_owner) == current) {
+		ent->excl_depth++;
+		res->ActiveCount++;
+		return 1;
+	}
 	if (wait) {
 		down_read(&ent->rwsem);
 	} else {
@@ -2529,8 +2540,15 @@ static void NTAPI nt_ExReleaseResourceLite(PERESOURCE res)
 	if (!ent)
 		return;
 
-	if (ent->excl_owner == current) {
-		ent->excl_owner = NULL;
+	if (READ_ONCE(ent->excl_owner) == current) {
+		if (ent->excl_depth > 1) {
+			ent->excl_depth--;
+			if (res->ActiveCount > 0)
+				res->ActiveCount--;
+			return;
+		}
+		ent->excl_depth = 0;
+		WRITE_ONCE(ent->excl_owner, NULL);
 		res->ActiveCount = 0;
 		up_write(&ent->rwsem);
 	} else {
@@ -3790,6 +3808,25 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		memcpy(sys_info, &ci, sizeof(ci));
 		return STATUS_SUCCESS;
 	}
+	case 117: { /* SystemBootEntropyInformation (0x75, BOOT_ENTROPY_NT_RESULT = 0x448 bytes) */
+		u8 *out = (u8 *)sys_info;
+
+		if (ret_len)
+			*ret_len = 0x448U;
+		if (!sys_info || sys_info_len < 0x448U)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		memset(out, 0, 0x448U);
+		*(u32 *)(out + 0x00) = 10U; /* maxEntropySources */
+		/* Source 0: seed source with 64 bytes from Linux kernel CSPRNG */
+		*(u32 *)(out + 0x08 + 0x00) = 1U;  /* SourceId = BootEntropySourceSeedfile */
+		*(u64 *)(out + 0x08 + 0x08) = 1ULL;/* Policy */
+		*(u32 *)(out + 0x08 + 0x10) = 1U;  /* ResultCode = Success */
+		*(s32 *)(out + 0x08 + 0x14) = 0;   /* ResultStatus = STATUS_SUCCESS */
+		*(u32 *)(out + 0x08 + 0x20) = 64U; /* EntropyLength */
+		get_random_bytes(out + 0x08 + 0x24, 64);
+		get_random_bytes(out + 0x418, 48); /* SeedBytesForCng */
+		return STATUS_SUCCESS;
+	}
 	default:
 		return STATUS_INVALID_INFO_CLASS;
 	}
@@ -4773,7 +4810,7 @@ static NTSTATUS NTAPI cng_BCryptOpenAlgorithmProvider(PVOID *out_alg,
 	(void)flags;
 	if (!out_alg)
 		return STATUS_INVALID_PARAMETER;
-	*out_alg = &gb_type_event_obj;
+	*out_alg = &gb_opaque_handle_sentinel;
 	return STATUS_SUCCESS;
 }
 
@@ -4812,7 +4849,7 @@ static NTSTATUS NTAPI cng_BCryptCreateHash(PVOID alg, PVOID *out_hash,
 	(void)flags;
 	if (!out_hash)
 		return STATUS_INVALID_PARAMETER;
-	*out_hash = &gb_type_event_obj;
+	*out_hash = &gb_opaque_handle_sentinel;
 	return STATUS_SUCCESS;
 }
 
@@ -6066,19 +6103,31 @@ static void NTAPI nt_KeFlushQueuedDpcs(void)
 		flush_workqueue(gb_dpc_wq);
 }
 
+static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
+			       ULONG_PTR p3, ULONG_PTR p4, void *ret_addr)
+{
+	PVOID img_base = gb_host_find_image_base_for_ptr(ret_addr);
+
+	pr_err("glassbone: driver invoked KeBugCheckEx(0x%08x, 0x%llx, 0x%llx, 0x%llx, 0x%llx) caller=%px (img=%px +0x%lx)\n",
+	       code, (unsigned long long)p1, (unsigned long long)p2,
+	       (unsigned long long)p3, (unsigned long long)p4,
+	       ret_addr, img_base,
+	       img_base ? (unsigned long)((u8 *)ret_addr - (u8 *)img_base) : 0UL);
+	dump_stack();
+	if (gb_nt_thread_driver())
+		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
+	gb_win64_try_bugcheck_unwind((u64)(u32)STATUS_UNSUCCESSFUL);
+}
+
 static void NTAPI nt_KeBugCheckEx(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 				  ULONG_PTR p3, ULONG_PTR p4)
 {
-	pr_err("glassbone: driver invoked KeBugCheckEx(0x%08x, 0x%llx, 0x%llx, 0x%llx, 0x%llx)\n",
-	       code, (unsigned long long)p1, (unsigned long long)p2,
-	       (unsigned long long)p3, (unsigned long long)p4);
-	if (gb_nt_thread_driver())
-		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
+	gb_bugcheck_common(code, p1, p2, p3, p4, __builtin_return_address(0));
 }
 
 static void NTAPI nt_KeBugCheck(ULONG code)
 {
-	nt_KeBugCheckEx(code, 0, 0, 0, 0);
+	gb_bugcheck_common(code, 0, 0, 0, 0, __builtin_return_address(0));
 }
 
 static KPRIORITY NTAPI nt_KeSetPriorityThread(PETHREAD thread, KPRIORITY priority)
@@ -6320,7 +6369,11 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 		kind = GB_KHND_PROCESS;
 	else if (gb_ps_is_thread(object))
 		kind = GB_KHND_THREAD;
-	else
+	else if (gb_ob_is_object(object)) {
+		if (obj_type && gb_ob_type_of(object) != obj_type)
+			return STATUS_OBJECT_TYPE_MISMATCH;
+		return gb_ob_create_handle(object, desired_access, handle_attrs, out_handle);
+	} else
 		return STATUS_OBJECT_TYPE_MISMATCH;
 	if ((obj_type == gb_ps_process_type && kind != GB_KHND_PROCESS) ||
 	    (obj_type == gb_ps_thread_type && kind != GB_KHND_THREAD))
@@ -7650,7 +7703,7 @@ static NTSTATUS NTAPI nt_RtlRegisterFeatureConfigurationChangeNotification(PVOID
 	if (stamp)
 		*stamp = 1ULL;
 	if (out_reg)
-		*out_reg = &gb_type_event_obj;
+		*out_reg = &gb_opaque_handle_sentinel;
 	return STATUS_SUCCESS;
 }
 
@@ -7663,7 +7716,7 @@ static NTSTATUS NTAPI nt_RtlRegisterFeatureUsageProvider(PVOID provider, PVOID *
 {
 	(void)provider;
 	if (out_reg)
-		*out_reg = &gb_type_event_obj;
+		*out_reg = &gb_opaque_handle_sentinel;
 	return STATUS_SUCCESS;
 }
 
@@ -8436,39 +8489,33 @@ static NTSTATUS NTAPI nt_ZwCreateEvent(PHANDLE event_handle,
 				       ULONG event_type,
 				       BOOLEAN initial_state)
 {
-	struct gb_khandle_entry *ent;
-	PKEVENT ev;
-	unsigned long flags;
-	u64 h;
+	const UNICODE_STRING *name = (obj_attr && obj_attr->ObjectName &&
+				      obj_attr->ObjectName->Length > 0) ?
+				     obj_attr->ObjectName : NULL;
+	ULONG attrs = (obj_attr ? obj_attr->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	HANDLE root = obj_attr ? obj_attr->RootDirectory : NULL;
+	PVOID obj = NULL;
+	NTSTATUS st;
 
-	(void)desired_access;
-	(void)obj_attr;
 	if (!event_handle)
 		return STATUS_INVALID_PARAMETER;
 	*event_handle = NULL;
-
-	ev = kzalloc(sizeof(*ev), GFP_KERNEL);
-	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
-	if (!ev || !ent) {
-		kfree(ev);
-		kfree(ent);
+	if (!gb_ke_event_type)
 		return STATUS_INSUFFICIENT_RESOURCES;
+
+	st = gb_ob_create_object(gb_ke_event_type, name, attrs, root, sizeof(KEVENT), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ke_initialize_event((PKEVENT)obj, event_type, initial_state != 0);
+	st = gb_ob_insert(obj, desired_access ? desired_access : 0x001F0003U,
+			  0, NULL, event_handle);
+	if (!NT_SUCCESS(st) && name && unlikely(gb_trace_nt)) {
+		char nbuf[128];
+
+		gb_utf16_to_ascii(name, nbuf, sizeof(nbuf));
+		pr_info("glassbone[trace]: ZwCreateEvent('%s') failed: 0x%08x\n", nbuf, (u32)st);
 	}
-	nt_KeInitializeEvent(ev, event_type, initial_state);
-
-	ent->kind = GB_KHND_EVENT;
-	ent->owner = gb_current_driver();
-	ent->kevent = ev;
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	h = gb_next_khandle;
-	gb_next_khandle += 4ULL;
-	ent->handle = h;
-	list_add_tail(&ent->list, &gb_khandles);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	*event_handle = (HANDLE)(uintptr_t)h;
-	return STATUS_SUCCESS;
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwWaitForSingleObject(HANDLE handle,
@@ -8845,6 +8892,11 @@ static PVOID NTAPI nt_PsGetThreadTeb(PETHREAD thread)
 	if (!thread)
 		return NULL;
 	return *(PVOID *)gb_ps_field(thread, gb_ps_layout.kthread_teb);
+}
+
+static PVOID NTAPI nt_PsGetCurrentThreadTeb(void)
+{
+	return nt_PsGetThreadTeb(gb_ps_current_thread());
 }
 
 static PVOID NTAPI nt_PsGetProcessDebugPort(PEPROCESS proc)
@@ -9544,10 +9596,48 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 
 	(void)proc_h;
 	(void)zero_bits;
-	(void)alloc_type;
 	(void)protect;
 	if (!base_addr || !region_sz || *region_sz == 0)
 		return STATUS_INVALID_PARAMETER;
+	/*
+	 * Committing pages inside an already-mapped user view (e.g. win32kbase
+	 * committing a SEC_RESERVE GDI shared handle table view after
+	 * MmMapViewOfSection): shmem-backed views are already demand-backed.
+	 */
+	if (*base_addr && !(alloc_type & 0x2000U) && (alloc_type & 0x1000U)) {
+		unsigned long addr = (unsigned long)(uintptr_t)*base_addr;
+		unsigned long aligned = addr & PAGE_MASK;
+		SIZE_T end = PAGE_ALIGN((addr - aligned) + *region_sz);
+
+		*base_addr = (PVOID)(uintptr_t)aligned;
+		*region_sz = end;
+		return STATUS_SUCCESS;
+	}
+	/*
+	 * User-mode allocation in the current process (e.g. win32kbase allocating
+	 * GDI RGNATTR / DCATTR client-side attribute blocks): back with a real
+	 * anonymous user VMA via vm_mmap so win32k's MmUserProbeAddress checks
+	 * and user-mode gdi32full.dll both see a valid user address.
+	 */
+	if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm) {
+		unsigned long len = PAGE_ALIGN(*region_sz);
+		unsigned long hint = (unsigned long)(uintptr_t)*base_addr & PAGE_MASK;
+		unsigned long prot = PROT_READ | PROT_WRITE;
+		unsigned long addr;
+
+		if (len == 0)
+			len = PAGE_SIZE;
+		if ((protect & 0xFFU) == 0x02U) /* PAGE_READONLY */
+			prot = PROT_READ;
+		else if (protect & 0xF0U)
+			prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+		addr = vm_mmap(NULL, hint, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+		if (IS_ERR_VALUE(addr))
+			return STATUS_INSUFFICIENT_RESOURCES;
+		*base_addr = (PVOID)(uintptr_t)addr;
+		*region_sz = len;
+		return STATUS_SUCCESS;
+	}
 	p = gb_pool_alloc_common(*region_sz, 0x4D56775AU, true);
 	if (!p)
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -9560,11 +9650,15 @@ static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 					     PSIZE_T region_sz,
 					     ULONG free_type)
 {
-	(void)proc_h;
-	(void)region_sz;
-	(void)free_type;
 	if (base_addr && *base_addr) {
-		nt_ExFreePool(*base_addr);
+		unsigned long addr = (unsigned long)(uintptr_t)*base_addr;
+
+		if (addr >= (unsigned long)TASK_SIZE_MAX) {
+			nt_ExFreePool(*base_addr);
+		} else if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm &&
+			   (free_type & 0x8000U) && region_sz && *region_sz) {
+			vm_munmap(addr & PAGE_MASK, PAGE_ALIGN(*region_sz));
+		}
 		*base_addr = NULL;
 	}
 	return STATUS_SUCCESS;
@@ -9709,61 +9803,25 @@ static NTSTATUS NTAPI nt_ZwCreateSection(PHANDLE sec_h, ACCESS_MASK access,
 					 POBJECT_ATTRIBUTES obj_attr, PLARGE_INTEGER max_sz,
 					 ULONG page_prot, ULONG alloc_attrs, HANDLE file_h)
 {
-	struct gb_khandle_entry *fent, *sent;
-	struct file *filp = NULL;
-	unsigned long flags;
-	HANDLE h;
+	NTSTATUS st;
 
-	(void)access;
-	(void)page_prot;
-	if (!sec_h)
-		return STATUS_INVALID_PARAMETER;
-	*sec_h = NULL;
-
-	if (file_h) {
-		filp = gb_file_ref_filp(file_h, NULL);
-		if (!filp) {
-			spin_lock_irqsave(&gb_khandle_lock, flags);
-			fent = gb_khandle_find_locked(file_h);
-			if (fent && fent->kind == GB_KHND_FILE && fent->filp)
-				filp = get_file(fent->filp);
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		}
-		if (!filp)
-			return STATUS_INVALID_HANDLE;
-	}
-
-	h = gb_khandle_alloc(GB_KHND_SECTION, NULL, filp, NULL);
-	if (!h) {
-		if (filp)
-			fput(filp);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	sent = gb_khandle_find_locked(h);
-	if (sent) {
-		sent->sec_alloc_attrs = alloc_attrs;
-		sent->sec_max_sz = max_sz ? (u64)max_sz->QuadPart : 0;
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
+	st = gb_section_create_handle_kernel(sec_h, access, obj_attr, max_sz,
+					     page_prot, alloc_attrs, file_h);
 	if (unlikely(gb_trace_nt)) {
 		char sname[128] = "";
 
 		if (obj_attr && obj_attr->ObjectName)
 			gb_utf16_to_ascii(obj_attr->ObjectName, sname, sizeof(sname));
-		pr_info("glassbone[trace]: ZwCreate/OpenSection('%s', file_h=%px, attrs=0x%x) -> h=%px\n",
-			sname, file_h, alloc_attrs, h);
+		pr_info("glassbone[trace]: ZwCreateSection('%s', file_h=%px, attrs=0x%x) -> st=0x%x h=%px\n",
+			sname, file_h, alloc_attrs, (u32)st, sec_h ? *sec_h : NULL);
 	}
-	*sec_h = h;
-	return STATUS_SUCCESS;
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwOpenSection(PHANDLE sec_h, ACCESS_MASK access,
 				       POBJECT_ATTRIBUTES obj_attr)
 {
-	return nt_ZwCreateSection(sec_h, access, obj_attr, NULL, 0, 0, NULL);
+	return gb_section_open_handle_kernel(sec_h, access, obj_attr);
 }
 
 static void *gb_map_pe_image_from_file(struct file *filp, size_t fsz, size_t *out_sz)
@@ -9869,6 +9927,25 @@ static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *
 	if (!base_addr || !view_sz)
 		return STATUS_INVALID_PARAMETER;
 
+	/* Check real Stage K7a Object Manager Section handles first */
+	{
+		PVOID sec_obj = NULL;
+
+		if (NT_SUCCESS(gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type,
+							 &sec_obj, NULL))) {
+			NTSTATUS st;
+
+			if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm)
+				st = gb_section_map_process(sec_obj, gb_ps_current_process(),
+							    base_addr, zero_bits, sec_off,
+							    view_sz, prot ? prot : NT_PAGE_READWRITE);
+			else
+				st = gb_section_map_system(sec_obj, base_addr, view_sz);
+			gb_ob_dereference(sec_obj);
+			return st;
+		}
+	}
+
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(sec_h);
 	if (ent && ent->kind == GB_KHND_SECTION && ent->filp) {
@@ -9952,6 +10029,13 @@ static NTSTATUS NTAPI nt_ZwUnmapViewOfSection(HANDLE proc_h, PVOID base_addr)
 	(void)proc_h;
 	if (!base_addr)
 		return STATUS_SUCCESS;
+
+	if ((uintptr_t)base_addr < TASK_SIZE_MAX && current->mm) {
+		NTSTATUS st = gb_section_unmap_process(gb_ps_current_process(), base_addr);
+
+		if (NT_SUCCESS(st))
+			return st;
+	}
 
 	spin_lock_irqsave(&gb_ksec_view_lock, flags);
 	list_for_each_entry(sv, &gb_ksec_views, list) {
@@ -10062,11 +10146,50 @@ static NTSTATUS NTAPI nt_ZwQuerySecurityObject(HANDLE handle, ULONG sec_info,
 	return STATUS_SUCCESS;
 }
 
+static PVOID NTAPI nt_RtlImageDirectoryEntryToData(PVOID base, BOOLEAN mapped_as_image,
+						   USHORT dir_entry, PULONG size);
+
+struct gb_sys_gdi_driver_info {
+	UNICODE_STRING DriverName;
+	PVOID          ImageAddress;
+	PVOID          SectionPointer;
+	PVOID          EntryPoint;
+	PVOID          ExportSectionPointer;
+	ULONG          ImageLength;
+};
+
 static NTSTATUS NTAPI nt_ZwSetSystemInformation(ULONG info_class, PVOID info, ULONG len)
 {
-	(void)info_class;
-	(void)info;
-	(void)len;
+	/* SystemLoadGdiDriverInformation (0x1A) / SystemLoadGdiDriverInSystemSpace (0x36) */
+	if (info_class == 0x1AU || info_class == 0x36U) {
+		struct gb_sys_gdi_driver_info *gdi = info;
+		char ascii[256];
+		PVOID base = NULL, entry = NULL;
+		u32 sz = 0;
+
+		if (!gdi || len < 0x30U)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (gb_utf16_to_ascii(&gdi->DriverName, ascii, sizeof(ascii)) <= 0)
+			return STATUS_INVALID_PARAMETER;
+		if (!gb_host_find_loaded_image(ascii, &base, &sz, &entry)) {
+			pr_info("glassbone: ZwSetSystemInformation(0x%x, '%s') -> NOT FOUND\n",
+				info_class, ascii);
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+		}
+		gdi->ImageAddress = base;
+		gdi->SectionPointer = base;
+		gdi->EntryPoint = entry;
+		{
+			ULONG exp_sz = 0;
+			gdi->ExportSectionPointer = nt_RtlImageDirectoryEntryToData(base, 1, 0,
+										    &exp_sz);
+		}
+		if (len >= sizeof(*gdi))
+			gdi->ImageLength = sz;
+		pr_info("glassbone: ZwSetSystemInformation(0x%x, '%s') -> %px (entry=%px)\n",
+			info_class, ascii, base, entry);
+		return STATUS_SUCCESS;
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -10177,8 +10300,200 @@ static ULONG NTAPI nt_SeTokenType(PVOID token)
 	return gb_se_token_type_of(token);
 }
 
-static u8 gb_se_exports_blob[256];
-static PVOID gb_se_exports_ptr = gb_se_exports_blob;
+/* Static well-known NT SIDs for the kernel SeExports table (WDK SE_EXPORTS layout) */
+struct gb_sid_1 { u8 rev; u8 count; u8 auth[6]; u32 sub[1]; };
+struct gb_sid_2 { u8 rev; u8 count; u8 auth[6]; u32 sub[2]; };
+struct gb_sid_0 { u8 rev; u8 count; u8 auth[6]; };
+
+static const struct gb_sid_1 gb_sid_null             = { 1, 1, {0,0,0,0,0,0},  { 0 } };
+static const struct gb_sid_1 gb_sid_world            = { 1, 1, {0,0,0,0,0,1},  { 0 } };
+static const struct gb_sid_1 gb_sid_local            = { 1, 1, {0,0,0,0,0,2},  { 0 } };
+static const struct gb_sid_1 gb_sid_creator_owner    = { 1, 1, {0,0,0,0,0,3},  { 0 } };
+static const struct gb_sid_1 gb_sid_creator_group    = { 1, 1, {0,0,0,0,0,3},  { 1 } };
+static const struct gb_sid_1 gb_sid_owner_rights     = { 1, 1, {0,0,0,0,0,3},  { 4 } };
+static const struct gb_sid_0 gb_sid_nt_authority     = { 1, 0, {0,0,0,0,0,5} };
+static const struct gb_sid_1 gb_sid_dialup           = { 1, 1, {0,0,0,0,0,5},  { 1 } };
+static const struct gb_sid_1 gb_sid_network          = { 1, 1, {0,0,0,0,0,5},  { 2 } };
+static const struct gb_sid_1 gb_sid_batch            = { 1, 1, {0,0,0,0,0,5},  { 3 } };
+static const struct gb_sid_1 gb_sid_interactive      = { 1, 1, {0,0,0,0,0,5},  { 4 } };
+static const struct gb_sid_1 gb_sid_anon_logon       = { 1, 1, {0,0,0,0,0,5},  { 7 } };
+static const struct gb_sid_1 gb_sid_auth_users       = { 1, 1, {0,0,0,0,0,5},  { 11 } };
+static const struct gb_sid_1 gb_sid_restricted       = { 1, 1, {0,0,0,0,0,5},  { 12 } };
+static const struct gb_sid_1 gb_sid_iuser            = { 1, 1, {0,0,0,0,0,5},  { 17 } };
+static const struct gb_sid_1 gb_sid_local_system     = { 1, 1, {0,0,0,0,0,5},  { 18 } };
+static const struct gb_sid_1 gb_sid_local_service    = { 1, 1, {0,0,0,0,0,5},  { 19 } };
+static const struct gb_sid_1 gb_sid_network_service  = { 1, 1, {0,0,0,0,0,5},  { 20 } };
+static const struct gb_sid_2 gb_sid_alias_admins     = { 1, 2, {0,0,0,0,0,5},  { 32, 544 } };
+static const struct gb_sid_2 gb_sid_alias_users      = { 1, 2, {0,0,0,0,0,5},  { 32, 545 } };
+static const struct gb_sid_2 gb_sid_alias_guests     = { 1, 2, {0,0,0,0,0,5},  { 32, 546 } };
+static const struct gb_sid_2 gb_sid_alias_power      = { 1, 2, {0,0,0,0,0,5},  { 32, 547 } };
+static const struct gb_sid_2 gb_sid_alias_acct_ops   = { 1, 2, {0,0,0,0,0,5},  { 32, 548 } };
+static const struct gb_sid_2 gb_sid_alias_sys_ops    = { 1, 2, {0,0,0,0,0,5},  { 32, 549 } };
+static const struct gb_sid_2 gb_sid_alias_print_ops  = { 1, 2, {0,0,0,0,0,5},  { 32, 550 } };
+static const struct gb_sid_2 gb_sid_alias_backup_ops = { 1, 2, {0,0,0,0,0,5},  { 32, 551 } };
+static const struct gb_sid_2 gb_sid_all_app_pkgs     = { 1, 2, {0,0,0,0,0,15}, { 2, 1 } };
+static const struct gb_sid_2 gb_sid_app_silo         = { 1, 2, {0,0,0,0,0,15}, { 2, 2 } };
+static const struct gb_sid_1 gb_sid_ml_untrusted     = { 1, 1, {0,0,0,0,0,16}, { 0 } };
+static const struct gb_sid_1 gb_sid_ml_low           = { 1, 1, {0,0,0,0,0,16}, { 0x1000 } };
+static const struct gb_sid_1 gb_sid_ml_medium        = { 1, 1, {0,0,0,0,0,16}, { 0x2000 } };
+static const struct gb_sid_1 gb_sid_ml_high          = { 1, 1, {0,0,0,0,0,16}, { 0x3000 } };
+static const struct gb_sid_1 gb_sid_ml_system        = { 1, 1, {0,0,0,0,0,16}, { 0x4000 } };
+static const struct gb_sid_2 gb_sid_proc_trust_tcb   = { 1, 2, {0,0,0,0,0,19}, { 512, 8192 } };
+static const struct gb_sid_1 gb_sid_um_drivers       = { 1, 1, {0,0,0,0,0,5},  { 84 } };
+static const struct gb_sid_1 gb_sid_trusted_inst     = { 1, 1, {0,0,0,0,0,5},  { 80 } };
+
+struct gb_se_exports_s {
+	LUID SeCreateTokenPrivilege;                /* 0x000 */
+	LUID SeAssignPrimaryTokenPrivilege;         /* 0x008 */
+	LUID SeLockMemoryPrivilege;                 /* 0x010 */
+	LUID SeIncreaseQuotaPrivilege;              /* 0x018 */
+	LUID SeUnsolicitedInputPrivilege;           /* 0x020 */
+	LUID SeTcbPrivilege;                        /* 0x028 */
+	LUID SeSecurityPrivilege;                   /* 0x030 */
+	LUID SeTakeOwnershipPrivilege;              /* 0x038 */
+	LUID SeLoadDriverPrivilege;                 /* 0x040 */
+	LUID SeCreatePagefilePrivilege;             /* 0x048 */
+	LUID SeIncreaseBasePriorityPrivilege;       /* 0x050 */
+	LUID SeSystemProfilePrivilege;              /* 0x058 */
+	LUID SeSystemtimePrivilege;                 /* 0x060 */
+	LUID SeProfileSingleProcessPrivilege;       /* 0x068 */
+	LUID SeCreatePermanentPrivilege;            /* 0x070 */
+	LUID SeBackupPrivilege;                     /* 0x078 */
+	LUID SeRestorePrivilege;                    /* 0x080 */
+	LUID SeShutdownPrivilege;                   /* 0x088 */
+	LUID SeDebugPrivilege;                      /* 0x090 */
+	LUID SeAuditPrivilege;                      /* 0x098 */
+	LUID SeSystemEnvironmentPrivilege;          /* 0x0a0 */
+	LUID SeChangeNotifyPrivilege;               /* 0x0a8 */
+	LUID SeRemoteShutdownPrivilege;             /* 0x0b0 */
+	const void *SeNullSid;                      /* 0x0b8 */
+	const void *SeWorldSid;                     /* 0x0c0 */
+	const void *SeLocalSid;                     /* 0x0c8 */
+	const void *SeCreatorOwnerSid;              /* 0x0d0 */
+	const void *SeCreatorGroupSid;              /* 0x0d8 */
+	const void *SeNtAuthoritySid;               /* 0x0e0 */
+	const void *SeDialupSid;                    /* 0x0e8 */
+	const void *SeNetworkSid;                   /* 0x0f0 */
+	const void *SeBatchSid;                     /* 0x0f8 */
+	const void *SeInteractiveSid;               /* 0x100 */
+	const void *SeLocalSystemSid;               /* 0x108 */
+	const void *SeAliasAdminsSid;               /* 0x110 */
+	const void *SeAliasUsersSid;                /* 0x118 */
+	const void *SeAliasGuestsSid;               /* 0x120 */
+	const void *SeAliasPowerUsersSid;           /* 0x128 */
+	const void *SeAliasAccountOpsSid;           /* 0x130 */
+	const void *SeAliasSystemOpsSid;            /* 0x138 */
+	const void *SeAliasPrintOpsSid;             /* 0x140 */
+	const void *SeAliasBackupOpsSid;            /* 0x148 */
+	const void *SeAuthenticatedUsersSid;        /* 0x150 */
+	const void *SeRestrictedSid;                /* 0x158 */
+	const void *SeAnonymousLogonSid;            /* 0x160 */
+	LUID SeUndockPrivilege;                     /* 0x168 */
+	LUID SeSyncAgentPrivilege;                  /* 0x170 */
+	LUID SeEnableDelegationPrivilege;           /* 0x178 */
+	const void *SeLocalServiceSid;              /* 0x180 */
+	const void *SeNetworkServiceSid;            /* 0x188 */
+	LUID SeManageVolumePrivilege;               /* 0x190 */
+	LUID SeImpersonatePrivilege;                /* 0x198 */
+	LUID SeCreateGlobalPrivilege;               /* 0x1a0 */
+	LUID SeTrustedCredManAccessPrivilege;       /* 0x1a8 */
+	LUID SeRelabelPrivilege;                    /* 0x1b0 */
+	LUID SeIncreaseWorkingSetPrivilege;         /* 0x1b8 */
+	LUID SeTimeZonePrivilege;                   /* 0x1c0 */
+	LUID SeCreateSymbolicLinkPrivilege;         /* 0x1c8 */
+	const void *SeIUserSid;                     /* 0x1d0 */
+	const void *SeUntrustedMandatorySid;        /* 0x1d8 */
+	const void *SeLowMandatorySid;              /* 0x1e0 */
+	const void *SeMediumMandatorySid;           /* 0x1e8 */
+	const void *SeHighMandatorySid;             /* 0x1f0 */
+	const void *SeSystemMandatorySid;           /* 0x1f8 */
+	const void *SeOwnerRightsSid;               /* 0x200 */
+	const void *SeAllAppPackagesSid;            /* 0x208 */
+	const void *SeUserModeDriversSid;           /* 0x210 */
+	const void *SeProcTrustWinTcbSid;           /* 0x218 */
+	const void *SeTrustedInstallerSid;          /* 0x220 */
+	LUID SeDelegateSessionUserImpersonatePrivilege; /* 0x228 */
+	const void *SeAppSiloSid;                   /* 0x230 */
+	const void *SeAppSiloVolumeRootMinimalCapabilitySid; /* 0x238 */
+	const void *SeAppSiloProfilesRootMinimalCapabilitySid; /* 0x240 */
+};
+
+static struct gb_se_exports_s gb_se_exports_table = {
+	.SeCreateTokenPrivilege                = { 2, 0 },
+	.SeAssignPrimaryTokenPrivilege         = { 3, 0 },
+	.SeLockMemoryPrivilege                 = { 4, 0 },
+	.SeIncreaseQuotaPrivilege              = { 5, 0 },
+	.SeUnsolicitedInputPrivilege           = { 6, 0 },
+	.SeTcbPrivilege                        = { 7, 0 },
+	.SeSecurityPrivilege                   = { 8, 0 },
+	.SeTakeOwnershipPrivilege              = { 9, 0 },
+	.SeLoadDriverPrivilege                 = { 10, 0 },
+	.SeCreatePagefilePrivilege             = { 15, 0 },
+	.SeIncreaseBasePriorityPrivilege       = { 14, 0 },
+	.SeSystemProfilePrivilege              = { 11, 0 },
+	.SeSystemtimePrivilege                 = { 12, 0 },
+	.SeProfileSingleProcessPrivilege       = { 13, 0 },
+	.SeCreatePermanentPrivilege            = { 16, 0 },
+	.SeBackupPrivilege                     = { 17, 0 },
+	.SeRestorePrivilege                    = { 18, 0 },
+	.SeShutdownPrivilege                   = { 19, 0 },
+	.SeDebugPrivilege                      = { 20, 0 },
+	.SeAuditPrivilege                      = { 21, 0 },
+	.SeSystemEnvironmentPrivilege          = { 22, 0 },
+	.SeChangeNotifyPrivilege               = { 23, 0 },
+	.SeRemoteShutdownPrivilege             = { 24, 0 },
+	.SeNullSid                             = &gb_sid_null,
+	.SeWorldSid                            = &gb_sid_world,
+	.SeLocalSid                            = &gb_sid_local,
+	.SeCreatorOwnerSid                     = &gb_sid_creator_owner,
+	.SeCreatorGroupSid                     = &gb_sid_creator_group,
+	.SeNtAuthoritySid                      = &gb_sid_nt_authority,
+	.SeDialupSid                           = &gb_sid_dialup,
+	.SeNetworkSid                          = &gb_sid_network,
+	.SeBatchSid                            = &gb_sid_batch,
+	.SeInteractiveSid                      = &gb_sid_interactive,
+	.SeLocalSystemSid                      = &gb_sid_local_system,
+	.SeAliasAdminsSid                      = &gb_sid_alias_admins,
+	.SeAliasUsersSid                       = &gb_sid_alias_users,
+	.SeAliasGuestsSid                      = &gb_sid_alias_guests,
+	.SeAliasPowerUsersSid                  = &gb_sid_alias_power,
+	.SeAliasAccountOpsSid                  = &gb_sid_alias_acct_ops,
+	.SeAliasSystemOpsSid                   = &gb_sid_alias_sys_ops,
+	.SeAliasPrintOpsSid                    = &gb_sid_alias_print_ops,
+	.SeAliasBackupOpsSid                   = &gb_sid_alias_backup_ops,
+	.SeAuthenticatedUsersSid               = &gb_sid_auth_users,
+	.SeRestrictedSid                       = &gb_sid_restricted,
+	.SeAnonymousLogonSid                   = &gb_sid_anon_logon,
+	.SeUndockPrivilege                     = { 25, 0 },
+	.SeSyncAgentPrivilege                  = { 26, 0 },
+	.SeEnableDelegationPrivilege           = { 27, 0 },
+	.SeLocalServiceSid                     = &gb_sid_local_service,
+	.SeNetworkServiceSid                   = &gb_sid_network_service,
+	.SeManageVolumePrivilege               = { 28, 0 },
+	.SeImpersonatePrivilege                = { 29, 0 },
+	.SeCreateGlobalPrivilege               = { 30, 0 },
+	.SeTrustedCredManAccessPrivilege       = { 31, 0 },
+	.SeRelabelPrivilege                    = { 32, 0 },
+	.SeIncreaseWorkingSetPrivilege         = { 33, 0 },
+	.SeTimeZonePrivilege                   = { 34, 0 },
+	.SeCreateSymbolicLinkPrivilege         = { 35, 0 },
+	.SeIUserSid                            = &gb_sid_iuser,
+	.SeUntrustedMandatorySid               = &gb_sid_ml_untrusted,
+	.SeLowMandatorySid                     = &gb_sid_ml_low,
+	.SeMediumMandatorySid                  = &gb_sid_ml_medium,
+	.SeHighMandatorySid                    = &gb_sid_ml_high,
+	.SeSystemMandatorySid                  = &gb_sid_ml_system,
+	.SeOwnerRightsSid                      = &gb_sid_owner_rights,
+	.SeAllAppPackagesSid                   = &gb_sid_all_app_pkgs,
+	.SeUserModeDriversSid                  = &gb_sid_um_drivers,
+	.SeProcTrustWinTcbSid                  = &gb_sid_proc_trust_tcb,
+	.SeTrustedInstallerSid                 = &gb_sid_trusted_inst,
+	.SeDelegateSessionUserImpersonatePrivilege = { 36, 0 },
+	.SeAppSiloSid                          = &gb_sid_app_silo,
+	.SeAppSiloVolumeRootMinimalCapabilitySid   = &gb_sid_app_silo,
+	.SeAppSiloProfilesRootMinimalCapabilitySid = &gb_sid_app_silo,
+};
+static PVOID gb_se_exports_ptr = &gb_se_exports_table;
 
 static NTSTATUS NTAPI nt_CmRegisterCallback(PVOID fn, PVOID ctx, PLARGE_INTEGER cookie)
 {
@@ -11006,19 +11321,52 @@ static void NTAPI nt_ExInitializeRundownProtectionCacheAware(PVOID run_ref, SIZE
 
 static void NTAPI nt_ExConvertExclusiveToSharedLite(PVOID res)
 {
-	(void)res;
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+
+	if (!res)
+		return;
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	ent = gb_eres_find_locked((PERESOURCE)res);
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	if (ent && READ_ONCE(ent->excl_owner) == current && ent->excl_depth == 1) {
+		ent->excl_depth = 0;
+		WRITE_ONCE(ent->excl_owner, NULL);
+		downgrade_write(&ent->rwsem);
+	}
 }
 
 static BOOLEAN NTAPI nt_ExIsResourceAcquiredExclusiveLite(PVOID res)
 {
-	(void)res;
-	return 0;
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+	BOOLEAN held;
+
+	if (!res)
+		return 0;
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	ent = gb_eres_find_locked((PERESOURCE)res);
+	held = (ent && READ_ONCE(ent->excl_owner) == current && ent->excl_depth > 0) ? 1 : 0;
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	return held;
 }
 
 static ULONG NTAPI nt_ExIsResourceAcquiredSharedLite(PVOID res)
 {
-	(void)res;
-	return 0;
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+	ULONG cnt;
+
+	if (!res)
+		return 0;
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	ent = gb_eres_find_locked((PERESOURCE)res);
+	if (ent && READ_ONCE(ent->excl_owner) == current)
+		cnt = ent->excl_depth;
+	else
+		cnt = ((PERESOURCE)res)->ActiveCount > 0 ? (ULONG)((PERESOURCE)res)->ActiveCount : 0;
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	return cnt;
 }
 
 static PVOID NTAPI nt_ExEnterCriticalRegionAndAcquireResourceExclusive(PVOID res)
@@ -11709,7 +12057,28 @@ static NTSTATUS NTAPI nt_ZwClearEvent(HANDLE ev_h)
 
 static NTSTATUS NTAPI nt_ZwOpenEvent(PHANDLE ev_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
 {
-	return nt_ZwCreateEvent(ev_h, access, oa, 0, 0);
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!ev_h || !oa || !oa->ObjectName || oa->ObjectName->Length == 0)
+		return STATUS_INVALID_PARAMETER;
+	*ev_h = NULL;
+	st = gb_ob_reference_by_name(oa->ObjectName, oa->Attributes | GB_OBJ_CASE_INSENSITIVE,
+				     gb_ke_event_type, &obj);
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_nt)) {
+			char nbuf[128];
+
+			gb_utf16_to_ascii(oa->ObjectName, nbuf, sizeof(nbuf));
+			pr_info("glassbone[trace]: ZwOpenEvent('%s', root=%px) failed: 0x%08x\n",
+				nbuf, oa->RootDirectory, (u32)st);
+		}
+		return st;
+	}
+	st = gb_ob_create_handle(obj, access ? access : 0x001F0003U,
+				 (oa->Attributes & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, ev_h);
+	gb_ob_dereference(obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwFlushVirtualMemory(HANDLE proc_h, PVOID *base, PSIZE_T sz,
@@ -11816,14 +12185,27 @@ static NTSTATUS NTAPI nt_ZwCreateDirectoryObject(PHANDLE dir_h, ACCESS_MASK acce
 	return nt_ZwOpenDirectoryObject(dir_h, access, oa);
 }
 
+static u8 gb_power_display_off;
+
 static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_len,
 					    PVOID out_buf, ULONG out_len)
 {
-	(void)level;
 	(void)in_buf;
 	(void)in_len;
 	if (out_buf && out_len > 0)
 		memset(out_buf, 0, out_len);
+	/*
+	 * POWER_INFORMATION_LEVEL 41 (0x29, Win32kPowerInitialize / SessionPowerInit):
+	 * win32kbase.sys expects a 0x40-byte output block whose +0x08 qword is a
+	 * PBOOLEAN indicating whether the session display is powered off, and +0x18
+	 * dword is the power source (1 = AC).
+	 */
+	if (level == 41 && out_buf) {
+		if (out_len >= 16)
+			*(u64 *)((u8 *)out_buf + 8) = (u64)(uintptr_t)&gb_power_display_off;
+		if (out_len >= 0x1c)
+			*(u32 *)((u8 *)out_buf + 0x18) = 1;
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -12240,23 +12622,16 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 					    PLARGE_INTEGER sec_off, PSIZE_T view_sz,
 					    ULONG inherit_disp, ULONG alloc_type, ULONG prot)
 {
-	(void)sec_obj;
-	(void)proc;
-	(void)base_addr;
-	(void)zero_bits;
 	(void)commit_sz;
-	(void)sec_off;
-	(void)view_sz;
 	(void)inherit_disp;
 	(void)alloc_type;
-	(void)prot;
-	return STATUS_NOT_SUPPORTED;
+	return gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
+				      sec_off, view_sz, prot);
 }
 
 static NTSTATUS NTAPI nt_MmUnmapViewOfSection(PEPROCESS proc, PVOID base_addr)
 {
-	(void)proc;
-	return nt_ZwUnmapViewOfSection(NULL, base_addr);
+	return gb_section_unmap_process(proc, base_addr);
 }
 
 static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -12964,17 +13339,49 @@ static void NTAPI nt_RtlFillMemoryUlong(void *dst, SIZE_T len, ULONG pat)
 
 static ULONG NTAPI nt_RtlFindClearBits(PRTL_BITMAP bm, ULONG num, ULONG hint)
 {
-	(void)bm;
-	(void)num;
-	(void)hint;
+	ULONG start, i, run = 0;
+
+	if (!bm || !bm->Buffer || num == 0 || num > bm->SizeOfBitMap)
+		return 0xFFFFFFFFU;
+	start = (hint < bm->SizeOfBitMap) ? hint : 0;
+
+	for (i = 0; i < bm->SizeOfBitMap; i++) {
+		ULONG idx = (start + i) % bm->SizeOfBitMap;
+
+		if (idx == 0)
+			run = 0;
+		if (!nt_RtlTestBit(bm, idx)) {
+			run++;
+			if (run == num)
+				return idx + 1 - num;
+		} else {
+			run = 0;
+		}
+	}
 	return 0xFFFFFFFFU;
 }
 
 static ULONG NTAPI nt_RtlFindSetBits(PRTL_BITMAP bm, ULONG num, ULONG hint)
 {
-	(void)bm;
-	(void)num;
-	(void)hint;
+	ULONG start, i, run = 0;
+
+	if (!bm || !bm->Buffer || num == 0 || num > bm->SizeOfBitMap)
+		return 0xFFFFFFFFU;
+	start = (hint < bm->SizeOfBitMap) ? hint : 0;
+
+	for (i = 0; i < bm->SizeOfBitMap; i++) {
+		ULONG idx = (start + i) % bm->SizeOfBitMap;
+
+		if (idx == 0)
+			run = 0;
+		if (nt_RtlTestBit(bm, idx)) {
+			run++;
+			if (run == num)
+				return idx + 1 - num;
+		} else {
+			run = 0;
+		}
+	}
 	return 0xFFFFFFFFU;
 }
 
@@ -13241,35 +13648,107 @@ static NTSTATUS NTAPI nt_ZwWaitForMultipleObjects(ULONG count, HANDLE *handles, 
 static NTSTATUS NTAPI nt_ZwCreateMutant(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 					BOOLEAN initial_owner)
 {
-	return nt_ZwCreateEvent(h, access, oa, 1, initial_owner ? 0 : 1);
+	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
+				     oa->ObjectName : NULL;
+	ULONG attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	HANDLE root = oa ? oa->RootDirectory : NULL;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!h)
+		return STATUS_INVALID_PARAMETER;
+	*h = NULL;
+	if (!gb_ke_mutant_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_create_object(gb_ke_mutant_type, name, attrs, root, sizeof(KMUTANT), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ke_initialize_mutant((PKMUTANT)obj, initial_owner != 0);
+	return gb_ob_insert(obj, access ? access : 0x001F0001U, 0, NULL, h);
 }
 
 static NTSTATUS NTAPI nt_ZwOpenMutant(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
 {
-	return nt_ZwCreateEvent(h, access, oa, 1, 1);
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!h || !oa || !oa->ObjectName || oa->ObjectName->Length == 0)
+		return STATUS_INVALID_PARAMETER;
+	*h = NULL;
+	st = gb_ob_reference_by_name(oa->ObjectName, oa->Attributes | GB_OBJ_CASE_INSENSITIVE,
+				     gb_ke_mutant_type, &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(obj, access ? access : 0x001F0001U,
+				 (oa->Attributes & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, h);
+	gb_ob_dereference(obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwReleaseMutant(HANDLE h, PLONG prev_cnt)
 {
-	return nt_ZwSetEvent(h, prev_cnt);
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = nt_ObReferenceObjectByHandle(h, 0, gb_ke_mutant_type, KernelMode, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ke_release_mutant((PKMUTANT)obj, false, prev_cnt);
+	nt_ObfDereferenceObject(obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateSemaphore(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 					   LONG init_cnt, LONG max_cnt)
 {
-	(void)max_cnt;
-	return nt_ZwCreateEvent(h, access, oa, 1, init_cnt > 0 ? 1 : 0);
+	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
+				     oa->ObjectName : NULL;
+	ULONG attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	HANDLE root = oa ? oa->RootDirectory : NULL;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!h || max_cnt <= 0 || init_cnt < 0 || init_cnt > max_cnt)
+		return STATUS_INVALID_PARAMETER;
+	*h = NULL;
+	if (!gb_ke_semaphore_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_create_object(gb_ke_semaphore_type, name, attrs, root, sizeof(KSEMAPHORE), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ke_initialize_semaphore((PKSEMAPHORE)obj, init_cnt, max_cnt);
+	return gb_ob_insert(obj, access ? access : 0x001F0003U, 0, NULL, h);
 }
 
 static NTSTATUS NTAPI nt_ZwOpenSemaphore(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
 {
-	return nt_ZwCreateEvent(h, access, oa, 1, 1);
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!h || !oa || !oa->ObjectName || oa->ObjectName->Length == 0)
+		return STATUS_INVALID_PARAMETER;
+	*h = NULL;
+	st = gb_ob_reference_by_name(oa->ObjectName, oa->Attributes | GB_OBJ_CASE_INSENSITIVE,
+				     gb_ke_semaphore_type, &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(obj, access ? access : 0x001F0003U,
+				 (oa->Attributes & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, h);
+	gb_ob_dereference(obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwReleaseSemaphore(HANDLE h, LONG rel_cnt, PLONG prev_cnt)
 {
-	(void)rel_cnt;
-	return nt_ZwSetEvent(h, prev_cnt);
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = nt_ObReferenceObjectByHandle(h, 0, gb_ke_semaphore_type, KernelMode, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ke_release_semaphore((PKSEMAPHORE)obj, rel_cnt, prev_cnt);
+	nt_ObfDereferenceObject(obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateTimer(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -14740,7 +15219,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsProcessType",                      (void *)&gb_ps_process_type },
 	{ "PsThreadType",                       (void *)&gb_ps_thread_type },
 	{ "IoFileObjectType",                   (void *)&gb_io_file_object_type },
-	{ "ExEventObjectType",                  (void *)&gb_ex_event_type },
+	{ "ExEventObjectType",                  (void *)&gb_ke_event_type },
 
 	/* Process, Thread & Memory Introspection */
 	{ "PsGetCurrentProcess",                (void *)nt_PsGetCurrentProcess },
@@ -14913,7 +15392,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "MmUserProbeAddress",                 (void *)&gb_mm_user_probe_address },
 	{ "IoDeviceObjectType",                 (void *)&gb_io_device_type },
 	{ "IoDriverObjectType",                 (void *)&gb_io_driver_type },
-	{ "ExSemaphoreObjectType",              (void *)&gb_ex_semaphore_type },
+	{ "ExSemaphoreObjectType",              (void *)&gb_ke_semaphore_type },
 	{ "PsInitialSystemProcess",             (void *)&gb_ps_initial_system_process },
 	{ "InitSafeBootMode",                   (void *)&gb_init_safe_boot_mode },
 
@@ -15423,7 +15902,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ObReferenceObjectSafe",              (void *)nt_ObReferenceObjectSafe },
 	{ "PsGetCurrentThreadProcess",          (void *)nt_PsGetCurrentProcess },
 	{ "PsGetCurrentThreadProcessId",        (void *)nt_PsGetCurrentProcessId },
-	{ "PsGetCurrentThreadTeb",              (void *)nt_PsGetThreadTeb },
+	{ "PsGetCurrentThreadTeb",              (void *)nt_PsGetCurrentThreadTeb },
 	{ "PsGetCurrentThreadStackLimit",       (void *)nt_PsGetCurrentThreadStackLimit },
 	{ "PsGetCurrentThreadStackBase",        (void *)nt_PsGetCurrentThreadStackBase },
 	{ "PsGetThreadExitStatus",              (void *)nt_PsGetThreadExitStatus },
@@ -16129,6 +16608,14 @@ void *gb_resolve_nt_export(const char *module_name,
 	} else if (strcasecmp(module_name, "wdmsec.sys") == 0) {
 		fn = lookup_in_table(wdmsec_exports, ARRAY_SIZE(wdmsec_exports), symbol_name);
 	} else {
+		PVOID base = NULL;
+		u32 sz = 0;
+
+		if (gb_host_find_loaded_image(module_name, &base, &sz, NULL)) {
+			fn = gb_pe_find_export(base, sz, symbol_name);
+			if (fn)
+				return fn;
+		}
 		pr_warn("glassbone: unsupported import module '%s' (symbol '%s')\n",
 			module_name, symbol_name);
 		return NULL;

@@ -1120,13 +1120,13 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 
 	if (!out_info || !alloc_zero)
 		return STATUS_INVALID_PARAMETER;
-	*out_info = NULL;
 	if (!tok || !gb_ob_is_object(tok))
 		return STATUS_INVALID_PARAMETER;
 
 	down_read(&tok->lock);
 	switch (info_class) {
 	case GB_TOKEN_INFO_USER:
+		*out_info = NULL;
 		buf = alloc_zero(16 + tok->user.len);
 		if (!buf) {
 			up_read(&tok->lock);
@@ -1136,7 +1136,34 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		memcpy(buf + 16, tok->user.bytes, tok->user.len);
 		*out_info = buf;
 		break;
+	case GB_TOKEN_INFO_GROUPS: {
+		size_t hdr_sz = 8 + (size_t)tok->group_count * 16;
+		size_t sids_sz = 0, off;
+		u32 i;
+
+		*out_info = NULL;
+		for (i = 0; i < tok->group_count; i++)
+			sids_sz += ALIGN((size_t)tok->groups[i].sid.len, 4);
+		buf = alloc_zero(hdr_sz + sids_sz);
+		if (!buf) {
+			up_read(&tok->lock);
+			return STATUS_NO_MEMORY;
+		}
+		*(u32 *)buf = tok->group_count;
+		off = hdr_sz;
+		for (i = 0; i < tok->group_count; i++) {
+			struct gb_sid_and_attrs_u *sa =
+				(struct gb_sid_and_attrs_u *)(buf + 8 + (size_t)i * 16);
+			memcpy(buf + off, tok->groups[i].sid.bytes, tok->groups[i].sid.len);
+			sa->sid = (u64)(uintptr_t)(buf + off);
+			sa->attributes = tok->groups[i].attributes;
+			off += ALIGN((size_t)tok->groups[i].sid.len, 4);
+		}
+		*out_info = buf;
+		break;
+	}
 	case GB_TOKEN_INFO_OWNER:
+		*out_info = NULL;
 		buf = alloc_zero(8 + tok->owner.len);
 		if (!buf) {
 			up_read(&tok->lock);
@@ -1147,6 +1174,7 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		*out_info = buf;
 		break;
 	case GB_TOKEN_INFO_PRIMARY_GROUP:
+		*out_info = NULL;
 		buf = alloc_zero(8 + tok->primary_group.len);
 		if (!buf) {
 			up_read(&tok->lock);
@@ -1156,16 +1184,8 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		memcpy(buf + 8, tok->primary_group.bytes, tok->primary_group.len);
 		*out_info = buf;
 		break;
-	case GB_TOKEN_INFO_SESSION_ID:
-		buf = alloc_zero(sizeof(u32));
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u32 *)buf = tok->session_id;
-		*out_info = buf;
-		break;
 	case GB_TOKEN_INFO_INTEGRITY_LEVEL:
+		*out_info = NULL;
 		buf = alloc_zero(16 + tok->integrity.len);
 		if (!buf) {
 			up_read(&tok->lock);
@@ -1176,8 +1196,54 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		memcpy(buf + 16, tok->integrity.bytes, tok->integrity.len);
 		*out_info = buf;
 		break;
+	case GB_TOKEN_INFO_APP_CONTAINER_SID:
+		*out_info = NULL;
+		buf = alloc_zero(8); /* TOKEN_APPCONTAINER_INFORMATION { PSID = NULL } */
+		if (!buf) {
+			up_read(&tok->lock);
+			return STATUS_NO_MEMORY;
+		}
+		*out_info = buf;
+		break;
+	/*
+	 * Scalar ULONG classes in SeQueryInformationToken: Windows writes a 4-byte
+	 * ULONG directly into *TokenInformation (not a pool allocation and not an
+	 * 8-byte pointer write, since callers pass &ULONG on the stack).
+	 */
+	case GB_TOKEN_INFO_SESSION_ID:
+		*(u32 *)out_info = tok->session_id;
+		break;
+	case GB_TOKEN_INFO_SANDBOX_INERT:
+		*(u32 *)out_info = tok->sandbox_inert;
+		break;
+	case GB_TOKEN_INFO_ELEVATION_TYPE:
+		*(u32 *)out_info = tok->elevation_type;
+		break;
+	case GB_TOKEN_INFO_ELEVATION:
+		*(u32 *)out_info = tok->elevated;
+		break;
+	case GB_TOKEN_INFO_HAS_RESTRICTIONS:
+	case GB_TOKEN_INFO_IS_RESTRICTED:
+		*(u32 *)out_info = tok->is_restricted;
+		break;
+	case GB_TOKEN_INFO_MANDATORY_POLICY:
+		*(u32 *)out_info = tok->mandatory_policy;
+		break;
+	case GB_TOKEN_INFO_VIRTUALIZATION_ALLOWED:
+	case GB_TOKEN_INFO_VIRTUALIZATION_ENABLED:
+	case GB_TOKEN_INFO_UI_ACCESS:
+	case GB_TOKEN_INFO_IS_APP_CONTAINER:
+	case GB_TOKEN_INFO_APP_CONTAINER_NUMBER:
+	case GB_TOKEN_INFO_IS_LESS_PRIV_AC:
+	case GB_TOKEN_INFO_IS_SANDBOXED:
+	case GB_TOKEN_INFO_IS_APP_SILO:
+	case GB_TOKEN_INFO_LEARNING_MODE:
+		*(u32 *)out_info = 0;
+		break;
 	default:
 		up_read(&tok->lock);
+		pr_info_ratelimited("glassbone: SeQueryInformationToken(class=%u) -> STATUS_INVALID_INFO_CLASS\n",
+				    info_class);
 		return STATUS_INVALID_INFO_CLASS;
 	}
 	up_read(&tok->lock);

@@ -222,6 +222,22 @@ pub const GLASSBONE_IOC_SERVICE_CALL: u64 = ioc(
     core::mem::size_of::<GbServiceCall>(),
 );
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbW32Syscall {
+    pub ssn: u32,
+    pub nargs: u32,
+    pub ret: u64,
+    pub args: [u64; GB_SERVICE_MAX_ARGS],
+}
+
+pub const GLASSBONE_IOC_W32_SYSCALL: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    12,
+    core::mem::size_of::<GbW32Syscall>(),
+);
+
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
 pub const GLASSBONE_MAX_IMAGE_ALIASES: usize = 512;

@@ -21,6 +21,7 @@
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_cm.h"
+#include "nt_win32k_exports.h"
 
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
@@ -310,6 +311,7 @@ static int gb_dev_open(struct inode *inode, struct file *filp)
 static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
+	gb_w32_teardown_current_process();
 	gb_nt_unregister_current_process();
 	gb_nt_process_destroy(filp->private_data);
 	filp->private_data = NULL;
@@ -417,6 +419,21 @@ static long gb_ioctl_service_call(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_w32_syscall(unsigned long arg)
+{
+	struct gb_w32_syscall req;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	rc = gb_w32_syscall_ioctl(&req);
+	if (rc)
+		return rc;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -442,6 +459,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_service_call(arg);
 	case GLASSBONE_IOC_BOOT:
 		return gb_ioctl_boot(arg);
+	case GLASSBONE_IOC_W32_SYSCALL:
+		return gb_ioctl_w32_syscall(arg);
 	default:
 		return -ENOTTY;
 	}

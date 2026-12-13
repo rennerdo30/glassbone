@@ -827,9 +827,113 @@ static struct {
 	.HashFactor  = 31,
 };
 
+static DEFINE_MUTEX(gb_apiset_lock);
+static void *gb_apiset_schema_buf;
+
+/*
+ * Load the real binary API_SET_NAMESPACE v6 (.apiset section) from the
+ * Windows installation's System32/apisetschema.dll. win32k.sys and
+ * win32kbase.sys query this schema via PsQueryCurrentApiSetSchema() to
+ * resolve ext-ms-win-* host drivers (win32kbase.sys, win32kfull.sys, etc.).
+ */
+static void *gb_load_real_apiset_schema(void)
+{
+	const char *sysroot = gb_cm_get_system_root();
+	char *path;
+	struct file *filp = NULL;
+	u8 *hdr = NULL;
+	void *blob = NULL;
+	loff_t pos = 0;
+	ssize_t rd;
+	u32 pe_off, sec_off;
+	u16 num_sec, opt_sz, i;
+
+	if (!sysroot || !sysroot[0])
+		return NULL;
+
+	path = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!path)
+		return NULL;
+
+	snprintf(path, PATH_MAX, "%s/System32/apisetschema.dll", sysroot);
+	filp = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(filp)) {
+		snprintf(path, PATH_MAX, "%s/system32/apisetschema.dll", sysroot);
+		filp = filp_open(path, O_RDONLY, 0);
+	}
+	kfree(path);
+	if (IS_ERR(filp))
+		return NULL;
+
+	hdr = kmalloc(4096, GFP_KERNEL);
+	if (!hdr)
+		goto out_fput;
+
+	rd = kernel_read(filp, hdr, 4096, &pos);
+	if (rd < 0x100 || hdr[0] != 'M' || hdr[1] != 'Z')
+		goto out_hdr;
+
+	pe_off = *(u32 *)(hdr + 0x3c);
+	if (pe_off > 2048 || pe_off + 24 > (u32)rd)
+		goto out_hdr;
+	if (memcmp(hdr + pe_off, "PE\0\0", 4) != 0)
+		goto out_hdr;
+
+	num_sec = *(u16 *)(hdr + pe_off + 6);
+	opt_sz  = *(u16 *)(hdr + pe_off + 20);
+	sec_off = pe_off + 24 + opt_sz;
+
+	for (i = 0; i < num_sec; i++) {
+		u32 off = sec_off + (u32)i * 40;
+		u32 raw_sz, raw_ptr;
+
+		if (off + 40 > (u32)rd)
+			break;
+		if (memcmp(hdr + off, ".apiset", 7) != 0)
+			continue;
+		raw_sz  = *(u32 *)(hdr + off + 16);
+		raw_ptr = *(u32 *)(hdr + off + 20);
+		if (raw_sz < 28 || raw_sz > (4U << 20))
+			break;
+		blob = vmalloc(raw_sz);
+		if (!blob)
+			break;
+		pos = (loff_t)raw_ptr;
+		rd = kernel_read(filp, blob, raw_sz, &pos);
+		if (rd != (ssize_t)raw_sz) {
+			vfree(blob);
+			blob = NULL;
+		} else {
+			u32 ver = *(u32 *)blob;
+			u32 cnt = *((u32 *)blob + 3);
+			pr_info("glassbone: loaded real apisetschema.dll .apiset (v%u, %u entries, %u bytes)\n",
+				ver, cnt, raw_sz);
+		}
+		break;
+	}
+
+out_hdr:
+	kfree(hdr);
+out_fput:
+	fput(filp);
+	return blob;
+}
+
 static PVOID NTAPI w32_PsQueryCurrentApiSetSchema(void)
 {
-	return &gb_empty_apiset_schema;
+	void *p = READ_ONCE(gb_apiset_schema_buf);
+
+	if (likely(p))
+		return p;
+	mutex_lock(&gb_apiset_lock);
+	p = gb_apiset_schema_buf;
+	if (!p) {
+		p = gb_load_real_apiset_schema();
+		if (p)
+			WRITE_ONCE(gb_apiset_schema_buf, p);
+	}
+	mutex_unlock(&gb_apiset_lock);
+	return p ? p : (PVOID)&gb_empty_apiset_schema;
 }
 
 static NTSTATUS NTAPI w32_PsImpersonateClient(PETHREAD thread, PVOID token,
@@ -930,12 +1034,11 @@ static NTSTATUS NTAPI w32_SeIsParentOfChildAppContainer(PVOID parent_sid, PVOID 
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_SeSecurityAttributePresent(PVOID token, PUNICODE_STRING name,
-						     BOOLEAN *present)
+static BOOLEAN NTAPI w32_SeSecurityAttributePresent(PVOID token, PUNICODE_STRING name)
 {
-	if (present)
-		*present = 0;
-	return STATUS_SUCCESS;
+	(void)token;
+	(void)name;
+	return 0;
 }
 
 static NTSTATUS NTAPI w32_SeConvertStringSecurityDescriptorToSecurityDescriptor(
@@ -1350,8 +1453,9 @@ static LONG NTAPI w32_ExSystemExceptionFilter(void)
 	return 1; /* EXCEPTION_EXECUTE_HANDLER */
 }
 
-/* Secure Kernel (Sk*) and VSL exports — Glassbone is not VBS/VTL1 */
-static BOOLEAN NTAPI w32_SkIsSecureKernel(void) { return 0; }
+/* Secure Kernel (Sk*) and VSL exports — Glassbone is VTL0 (not VBS/VTL1).
+ * SkIsSecureKernel returns NTSTATUS (STATUS_SUCCESS iff running in VTL1). */
+static NTSTATUS NTAPI w32_SkIsSecureKernel(void) { return STATUS_NOT_SUPPORTED; }
 
 static NTSTATUS NTAPI w32_SkQuerySecureKernelInformation(ULONG info_class, PVOID buf,
 							 ULONG len, PULONG ret_len)
@@ -1375,16 +1479,21 @@ static PVOID NTAPI w32_SkAllocatePool(ULONG pool_type, SIZE_T bytes, ULONG tag)
 	return kzalloc(bytes ? bytes : 16, GFP_KERNEL);
 }
 
-static void NTAPI w32_SkFreePool(PVOID ptr)
+static void NTAPI w32_SkFreePool(ULONG pool_type, PVOID ptr)
 {
+	(void)pool_type;
 	kfree(ptr);
 }
 
-static NTSTATUS NTAPI w32_VslExchangeEntropy(PVOID buf, ULONG len)
+static NTSTATUS NTAPI w32_VslExchangeEntropy(ULONG flags, PVOID in_buf, ULONG in_len,
+					     PVOID out_buf, ULONG out_len)
 {
-	if (buf && len)
-		get_random_bytes(buf, len);
-	return STATUS_SUCCESS;
+	(void)flags;
+	(void)in_buf;
+	(void)in_len;
+	(void)out_buf;
+	(void)out_len;
+	return STATUS_NOT_SUPPORTED;
 }
 
 /* =========================================================================
@@ -2453,4 +2562,11 @@ void gb_win32k_kwnf_exit(void)
 		kfree(e);
 	}
 	spin_unlock_irqrestore(&gb_kwnf_lock, flags);
+
+	mutex_lock(&gb_apiset_lock);
+	if (gb_apiset_schema_buf) {
+		vfree(gb_apiset_schema_buf);
+		gb_apiset_schema_buf = NULL;
+	}
+	mutex_unlock(&gb_apiset_lock);
 }

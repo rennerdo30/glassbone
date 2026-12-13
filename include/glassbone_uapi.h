@@ -221,6 +221,18 @@ struct gb_service_call {
 };
 
 /*
+ * Win32k (W32pServiceTable, SSN 0x1000+) system call forwarded directly to
+ * Microsoft's win32k.sys loaded in Ring-0. Unlike NT syscalls, W32 syscalls
+ * may return full 64-bit handles/pointers/ULONG_PTR.
+ */
+struct gb_w32_syscall {
+	__u32 ssn;                       /* in: 0x1000+ service number */
+	__u32 nargs;                     /* in: argument count in args[] (clamped to 17) */
+	__u64 ret;                       /* out: full 64-bit RAX return value */
+	__u64 args[GB_SERVICE_MAX_ARGS]; /* in: r10, rdx, r8, r9, stack[0..12] */
+};
+
+/*
  * Boots the kernel on a Windows installation: the configuration manager loads
  * the machine hives (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT) from
  * <system_root>/System32/config, as the NT kernel does at boot (root only).
@@ -246,5 +258,6 @@ struct gb_boot {
 #define GLASSBONE_IOC_SERVICE_LOOKUP   _IOWR(GLASSBONE_IOC_MAGIC, 9, struct gb_service_lookup)
 #define GLASSBONE_IOC_SERVICE_CALL     _IOWR(GLASSBONE_IOC_MAGIC, 10, struct gb_service_call)
 #define GLASSBONE_IOC_BOOT             _IOWR(GLASSBONE_IOC_MAGIC, 11, struct gb_boot)
+#define GLASSBONE_IOC_W32_SYSCALL      _IOWR(GLASSBONE_IOC_MAGIC, 12, struct gb_w32_syscall)
 
 #endif /* _GLASSBONE_UAPI_H */

@@ -100,15 +100,24 @@ u32 gb_kuser_read_u32(u32 offset);
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
 bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry);
+PVOID gb_host_find_image_base_for_ptr(PVOID ptr);
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);
 
 /* 16-byte stack-aligned Windows x64 (ms_abi) Ring-0 call trampolines (win64_call.S) */
 u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
 u64 gb_win64_call6_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
+u64 gb_win64_call_varargs_raw(void *fn, const u64 *args, u32 nargs);
+u64 gb_win64_call_varargs_uac_raw(void *fn, const u64 *args, u32 nargs, u64 save[8]);
+u64 gb_win64_call2_catch_raw(void *fn, u64 a1, u64 a2, u64 save[8]);
+void __noreturn gb_win64_bugcheck_unwind_raw(const u64 save[8], u64 retval);
 
 /* Calls into Windows code with its FPU context set up (win_fpu.c) */
 u64 gb_win64_call4(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
 u64 gb_win64_call6(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
+u64 gb_win64_call_varargs(void *fn, const u64 *args, u32 nargs);
+u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs);
+u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2);
+void gb_win64_try_bugcheck_unwind(u64 retval);
 
 static inline u64 gb_win64_call1(void *fn, u64 a1)
 {
