@@ -95,6 +95,25 @@ for csrss. The stages without that dependency go first:
 - Kernel handles of any type duplicate through the kernel's object manager
   (`GB_HANDLE_OP_DUPLICATE`), out of the calling process or another one.
 
+### K2: the dispatcher
+
+- `nt_ke.c` implements the NT kernel dispatcher: wait blocks linked directly onto each
+  object's `DISPATCHER_HEADER.WaitListHead`, serialized under one leaf dispatcher spinlock
+  for atomic `WaitAll`, with real Linux sleeping (`schedule()` / `schedule_hrtimeout_range`)
+  and `sched_process_exit` tracepoint hooks in `nt_ps.c` that signal exiting processes/threads
+  and abandon owned mutants (`STATUS_ABANDONED_WAIT_0`). All Ring-0 `Ke*` dispatcher exports
+  in `nt_exports.c` delegate to it.
+- `nt_ke_obj.c` registers real Object Manager types (`Event`, `Mutant`, `Semaphore`, `Timer`
+  backed by Linux `hrtimer`) and exposes their NT system services (`NtCreate*/NtOpen*/NtQuery*`,
+  `NtSet/Reset/Clear/PulseEvent`, `NtReleaseMutant`, `NtReleaseSemaphore`, `NtSet/CancelTimer`,
+  `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtSignalAndWaitForSingleObject`,
+  `NtDelayExecution`), alongside `NtQueryObject` (`Basic`, `Name`, `Type`) in `nt_ob.c`.
+- `gbexec` routes unnamed dispatcher objects, operations on `GB_HANDLE_KIND_KERNEL` handles,
+  and `NtDelayExecution` to `glassbone.ko` (`nt_syscalls/kernel_sync.rs`), restarting on
+  `STATUS_KERNEL_APC` while delivering pending user APCs. Named dispatcher objects under
+  gbexec's temporary namespace follow when the namespace directories switch to the kernel.
+  `lsass.exe`, `services.exe`, and the `svchost` groups run on it.
+
 ### Event tracing
 
 `NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates

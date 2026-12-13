@@ -38,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
 mod kernel_registry;
+mod kernel_sync;
 mod token;
 
 pub const STATUS_SUCCESS: i32 = 0;
@@ -2638,6 +2639,34 @@ fn read_unicode_string(us: *const UnicodeString) -> Option<String> {
     Some(String::from_utf16_lossy(&slice[..end]))
 }
 
+/// Traces an NtTraceControl logger call (start, stop, query, update, flush): the session
+/// name, provider GUID and log file mode of its WMI_LOGGER_INFORMATION (sechost's
+/// EtwpCopyPropertiesToInfo layout).
+fn trace_etw_logger_call(args: &[u64; 11], status: i32) {
+    const ETW_LOGGER_FUNCTIONS: std::ops::RangeInclusive<u64> = 1..=5;
+    const INFO_MIN: u64 = 0xa0;
+    const INFO_GUID: usize = 0x18;
+    const INFO_LOG_FILE_MODE: usize = 0x40;
+    const INFO_LOGGER_NAME: usize = 0x90;
+    let (function, info, in_len) = (args[0], args[1] as *const u8, args[2]);
+    if !ETW_LOGGER_FUNCTIONS.contains(&function) || info.is_null() || in_len < INFO_MIN {
+        return;
+    }
+    let (guid, mode, logger) = unsafe {
+        (
+            core::ptr::read_unaligned(info.add(INFO_GUID) as *const [u8; 16]),
+            core::ptr::read_unaligned(info.add(INFO_LOG_FILE_MODE) as *const u32),
+            read_unicode_string(info.add(INFO_LOGGER_NAME) as *const UnicodeString),
+        )
+    };
+    let guid: String = guid.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = writeln!(
+        std::io::stderr(),
+        "[gbexec-nt] NtTraceControl(fn={function}, logger='{}', guid={guid}, mode={mode:#x}, len={in_len:#x}) -> {status:#x}",
+        logger.unwrap_or_default()
+    );
+}
+
 /// CNG interfaces under which the system configuration lists `function`
 /// (`Control\Cryptography\Configuration\Local\Default\<interface>\<function>`), as cng.sys
 /// resolves providers. Empty when the function is not configured or no hive is mounted.
@@ -3589,8 +3618,20 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
+fn fire_wait_packets(h: u64) {
+    let assocs = with_nt(|st| st.event_wait_packets.remove(&h).unwrap_or_default());
+    for a in assocs {
+        post_iocp_and_wake(&a.iocp, (a.key_ctx, a.apc_ctx, a.status, a.info));
+    }
+}
+
 fn signal_nt_event_handle(ev_h: u64) {
     if ev_h == 0 {
+        return;
+    }
+    if kernel_sync::is_kernel_handle(ev_h) {
+        kernel_sync::set_event(ev_h);
+        fire_wait_packets(ev_h);
         return;
     }
     let ev_opt = with_nt(|st| match st.handles.get(&ev_h) {
@@ -8258,6 +8299,9 @@ fn deliver_pending_user_apcs() -> bool {
 fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
     let h = args[0];
     let alertable = (args[1] & 0xFF) != 0;
+    if kernel_sync::is_kernel_handle(h) {
+        return kernel_sync::wait_single(args);
+    }
     ensure_remote_handle_imported(h);
     if alertable && deliver_pending_user_apcs() {
         return STATUS_USER_APC;
@@ -8492,8 +8536,15 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
         let h = unsafe { *handles_ptr.add(i) };
-        ensure_remote_handle_imported(h);
         handles.push(h);
+    }
+    if handles.iter().all(|&h| kernel_sync::is_kernel_handle(h)) {
+        return kernel_sync::wait_multiple(args);
+    }
+    for &h in &handles {
+        if !kernel_sync::is_kernel_handle(h) {
+            ensure_remote_handle_imported(h);
+        }
     }
     let deadline = timeout.map(|d| Instant::now() + d);
     let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
@@ -8504,26 +8555,51 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
         let mut first_ev: Option<Arc<(Mutex<bool>, Condvar)>> = None;
 
         for (idx, &h) in handles.iter().enumerate() {
-            let ready = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::Event {
-                    state,
-                    manual_reset,
-                    shm_ptr,
-                }) => {
-                    if *shm_ptr != 0 {
-                        if wait_all {
-                            shm_event_is_set(*shm_ptr)
+            let ready = if kernel_sync::is_kernel_handle(h) {
+                if wait_all {
+                    kernel_sync::is_signaled_non_consuming(h)
+                } else {
+                    kernel_sync::try_wait_single(h)
+                }
+            } else {
+                with_nt(|st| match st.handles.get(&h) {
+                    Some(NtObject::Event {
+                        state,
+                        manual_reset,
+                        shm_ptr,
+                    }) => {
+                        if *shm_ptr != 0 {
+                            if wait_all {
+                                shm_event_is_set(*shm_ptr)
+                            } else {
+                                shm_event_try_consume(*shm_ptr, *manual_reset)
+                            }
                         } else {
-                            shm_event_try_consume(*shm_ptr, *manual_reset)
+                            if first_ev.is_none() {
+                                first_ev = Some(Arc::clone(state));
+                            }
+                            if let Ok(mut g) = state.0.lock() {
+                                if *g {
+                                    if !wait_all && !*manual_reset {
+                                        *g = false;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
                         }
-                    } else {
-                        if first_ev.is_none() {
-                            first_ev = Some(Arc::clone(state));
-                        }
-                        if let Ok(mut g) = state.0.lock() {
-                            if *g {
-                                if !wait_all && !*manual_reset {
-                                    *g = false;
+                    }
+                    Some(NtObject::Mutant { state, shm_ptr }) => {
+                        if *shm_ptr != 0 {
+                            shm_mutant_try_acquire(*shm_ptr, cur_tid, !wait_all)
+                        } else if let Ok(mut g) = state.0.lock() {
+                            if g.1 == 0 || g.0 == cur_tid {
+                                if !wait_all {
+                                    g.0 = cur_tid;
+                                    g.1 += 1;
                                 }
                                 true
                             } else {
@@ -8533,79 +8609,62 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                             false
                         }
                     }
-                }
-                Some(NtObject::Mutant { state, shm_ptr }) => {
-                    if *shm_ptr != 0 {
-                        shm_mutant_try_acquire(*shm_ptr, cur_tid, !wait_all)
-                    } else if let Ok(mut g) = state.0.lock() {
-                        if g.1 == 0 || g.0 == cur_tid {
-                            if !wait_all {
-                                g.0 = cur_tid;
-                                g.1 += 1;
+                    Some(NtObject::Semaphore { state }) => {
+                        if let Ok(mut g) = state.0.lock() {
+                            if g.0 > 0 {
+                                if !wait_all {
+                                    g.0 -= 1;
+                                }
+                                true
+                            } else {
+                                false
                             }
-                            true
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
-                }
-                Some(NtObject::Semaphore { state }) => {
-                    if let Ok(mut g) = state.0.lock() {
-                        if g.0 > 0 {
-                            if !wait_all {
-                                g.0 -= 1;
+                    Some(NtObject::Timer {
+                        state,
+                        manual_reset,
+                    }) => {
+                        if let Ok(mut g) = state.0.lock() {
+                            let now = Instant::now();
+                            if wait_all {
+                                g.is_ready_now(now)
+                            } else {
+                                g.try_consume(*manual_reset, now)
                             }
-                            true
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
-                }
-                Some(NtObject::Timer {
-                    state,
-                    manual_reset,
-                }) => {
-                    if let Ok(mut g) = state.0.lock() {
-                        let now = Instant::now();
-                        if wait_all {
-                            g.is_ready_now(now)
+                    Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
+                    Some(NtObject::Process { child, pid }) => {
+                        if let Ok(mut g) = child.lock()
+                            && let Some(c) = g.as_mut()
+                        {
+                            matches!(c.try_wait(), Ok(Some(_)))
                         } else {
-                            g.try_consume(*manual_reset, now)
+                            !pid_is_alive_non_zombie(*pid)
                         }
-                    } else {
-                        false
                     }
-                }
-                Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
-                Some(NtObject::Process { child, pid }) => {
-                    if let Ok(mut g) = child.lock()
-                        && let Some(c) = g.as_mut()
-                    {
-                        matches!(c.try_wait(), Ok(Some(_)))
-                    } else {
-                        !pid_is_alive_non_zombie(*pid)
-                    }
-                }
-                Some(
-                    NtObject::File { .. }
-                    | NtObject::NamedPipeServer { .. }
-                    | NtObject::DriverDevice { .. },
-                ) => {
-                    if let Some(ev) = st.file_events.get(&h) {
-                        if first_ev.is_none() {
-                            first_ev = Some(Arc::clone(ev));
+                    Some(
+                        NtObject::File { .. }
+                        | NtObject::NamedPipeServer { .. }
+                        | NtObject::DriverDevice { .. },
+                    ) => {
+                        if let Some(ev) = st.file_events.get(&h) {
+                            if first_ev.is_none() {
+                                first_ev = Some(Arc::clone(ev));
+                            }
+                            ev.0.lock().is_ok_and(|g| *g)
+                        } else {
+                            true
                         }
-                        ev.0.lock().is_ok_and(|g| *g)
-                    } else {
-                        true
                     }
-                }
-                _ => true,
-            });
+                    _ => true,
+                })
+            };
             if ready {
                 if !wait_all {
                     return STATUS_WAIT_0 + idx as i32;
@@ -8621,6 +8680,10 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
         if wait_all && all_ready {
             // Consume auto-reset events / mutants / semaphores when WaitAll succeeds
             for &h in &handles {
+                if kernel_sync::is_kernel_handle(h) {
+                    let _ = kernel_sync::try_wait_single(h);
+                    continue;
+                }
                 with_nt(|st| match st.handles.get(&h) {
                     Some(NtObject::Event {
                         state,
@@ -9444,6 +9507,12 @@ pub fn map_section_for_dib(sec_h: u64, offset: usize, bytes: usize) -> Option<*m
 pub fn poll_nt_handles_ready(handles: &[u64]) -> Option<usize> {
     let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
     for (idx, &h) in handles.iter().enumerate() {
+        if kernel_sync::is_kernel_handle(h) {
+            if kernel_sync::try_wait_single(h) {
+                return Some(idx);
+            }
+            continue;
+        }
         ensure_remote_handle_imported(h);
         let ready = with_nt(|st| match st.handles.get(&h) {
             Some(NtObject::Event {
@@ -12051,6 +12120,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
+        "NtQueryObject" if kernel_sync::routes(name, args) => kernel_sync::call(name, args),
         "NtQueryObject" => {
             let h = args[0];
             let class = args[1] as u32;
@@ -12149,6 +12219,48 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtRemoveProcessDebug" => 0xC000_0353u32 as i32, // STATUS_PORT_NOT_SET
 
         // ---- Sync Objects ----
+        // ---- Dispatcher objects and waits (stage K2) ----
+        "NtCreateEvent"
+        | "NtOpenEvent"
+        | "NtSetEvent"
+        | "NtResetEvent"
+        | "NtClearEvent"
+        | "NtPulseEvent"
+        | "NtQueryEvent"
+        | "NtCreateMutant"
+        | "NtOpenMutant"
+        | "NtReleaseMutant"
+        | "NtQueryMutant"
+        | "NtCreateSemaphore"
+        | "NtOpenSemaphore"
+        | "NtReleaseSemaphore"
+        | "NtQuerySemaphore"
+        | "NtCreateTimer"
+        | "NtOpenTimer"
+        | "NtSetTimer"
+        | "NtSetTimerEx"
+        | "NtCancelTimer"
+        | "NtCancelTimer2"
+        | "NtQueryTimer"
+        | "NtSignalAndWaitForSingleObject"
+        | "NtDelayExecution"
+            if kernel_sync::routes(name, args) =>
+        {
+            let st = kernel_sync::call(name, args);
+            if st >= 0
+                && matches!(
+                    name,
+                    "NtSetEvent"
+                        | "NtPulseEvent"
+                        | "NtReleaseSemaphore"
+                        | "NtReleaseMutant"
+                        | "NtSignalAndWaitForSingleObject"
+                )
+            {
+                fire_wait_packets(args[0]);
+            }
+            st
+        }
         "NtCreateEvent" => {
             let out_h = args[0] as *mut u64;
             let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
@@ -12737,15 +12849,20 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 args[3]
             };
             if ev_h != 0 {
-                with_nt(|st| {
-                    if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&ev_h) {
-                        if *shm_ptr != 0 {
-                            shm_event_reset(*shm_ptr);
-                        } else if let Ok(mut g) = state.0.lock() {
-                            *g = false;
+                if kernel_sync::is_kernel_handle(ev_h) {
+                    kernel_sync::reset_event(ev_h);
+                } else {
+                    with_nt(|st| {
+                        if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&ev_h)
+                        {
+                            if *shm_ptr != 0 {
+                                shm_event_reset(*shm_ptr);
+                            } else if let Ok(mut g) = state.0.lock() {
+                                *g = false;
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
             let async_flag = if name == "NtNotifyChangeKey" {
                 args[9] != 0
@@ -14323,7 +14440,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             // Event tracing is the kernel's (glassbone.ko, nt_etw.c): provider registration,
             // notification events, activity ids.
             if let Some(id) = crate::runtime::kernel_service(name) {
-                return crate::runtime::kernel_service_call(id, args);
+                let status = crate::runtime::kernel_service_call(id, args);
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    trace_etw_logger_call(args, status);
+                }
+                return status;
             }
             // Without the kernel: EtwRegisterSecurityProvider only (LSA's audit subsystem)
             const ETW_REGISTER_SECURITY_PROVIDER: u64 = 0x18;
@@ -14661,41 +14782,44 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let io_st = args[5] as i32;
             let io_inf = args[6] as usize;
             let out_sig = args[7] as *mut u8;
+            let kernel_sig =
+                kernel_sync::is_kernel_handle(target_h) && kernel_sync::try_wait_single(target_h);
             let (iocp_opt, already_sig) = with_nt(|st| {
                 let iocp = match st.handles.get(&iocp_h) {
                     Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
                     _ => None,
                 };
-                let signaled = match st.handles.get(&target_h) {
-                    Some(NtObject::Event {
-                        state,
-                        manual_reset,
-                        shm_ptr,
-                    }) => {
-                        if *shm_ptr != 0 {
-                            if shm_event_is_set(*shm_ptr) {
-                                if !*manual_reset {
-                                    shm_event_reset(*shm_ptr);
+                let signaled = kernel_sig
+                    || match st.handles.get(&target_h) {
+                        Some(NtObject::Event {
+                            state,
+                            manual_reset,
+                            shm_ptr,
+                        }) => {
+                            if *shm_ptr != 0 {
+                                if shm_event_is_set(*shm_ptr) {
+                                    if !*manual_reset {
+                                        shm_event_reset(*shm_ptr);
+                                    }
+                                    true
+                                } else {
+                                    false
                                 }
-                                true
+                            } else if let Ok(mut g) = state.0.lock() {
+                                if *g {
+                                    if !*manual_reset {
+                                        *g = false;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
                             }
-                        } else if let Ok(mut g) = state.0.lock() {
-                            if *g {
-                                if !*manual_reset {
-                                    *g = false;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
                         }
-                    }
-                    _ => false,
-                };
+                        _ => false,
+                    };
                 if let Some(NtObject::WaitCompletionPacket {
                     target_h: t,
                     iocp: pi,
@@ -15213,6 +15337,11 @@ pub fn set_event(h: u64) -> bool {
     if h == 0 {
         return false;
     }
+    if kernel_sync::is_kernel_handle(h) {
+        let ok = kernel_sync::set_event(h);
+        fire_wait_packets(h);
+        return ok;
+    }
     ensure_remote_handle_imported(h);
     let (found, assocs, shm_ptr) = with_nt(|st| {
         let mut ok = false;
@@ -15240,6 +15369,9 @@ pub fn set_event(h: u64) -> bool {
 pub fn reset_event(h: u64) -> bool {
     if h == 0 {
         return false;
+    }
+    if kernel_sync::is_kernel_handle(h) {
+        return kernel_sync::reset_event(h);
     }
     ensure_remote_handle_imported(h);
     with_nt(|st| {
