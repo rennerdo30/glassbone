@@ -176,6 +176,8 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_RESERVE_IN 3 /* entry in process `target_pid` (duplication) */
 #define GB_HANDLE_OP_QUERY      4 /* kind of an entry */
 #define GB_HANDLE_OP_DUPLICATE  5 /* a kernel object's handle of source_pid into target_pid */
+#define GB_HANDLE_OP_OPEN_PROCESS_TOKEN 6 /* open source_pid's primary Token into caller */
+#define GB_HANDLE_OP_SET_PROCESS_TOKEN  7 /* set target_pid's primary Token from caller handle */
 
 /* GB_HANDLE_OP_DUPLICATE options */
 #define GB_DUPLICATE_CLOSE_SOURCE 0x1

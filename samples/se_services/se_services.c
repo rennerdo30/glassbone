@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises the Stage K4 Security & Token subsystem of glassbone.ko:
+ *   - Token Object Manager type (NtQueryObject ObjectTypeInformation == "Token")
+ *   - NtOpenProcessToken[Ex], NtOpenThreadToken[Ex], pseudo token handles (-4/-5/-6)
+ *   - NtCreateToken / NtCreateTokenEx / NtDuplicateToken / NtFilterToken
+ *   - NtQueryInformationToken / NtSetInformationToken
+ *   - NtAdjustPrivilegesToken / NtAdjustGroupsToken / NtPrivilegeCheck / NtCompareTokens
+ *   - NtSetInformationThread(ThreadImpersonationToken) / NtSetInformationProcess(ProcessAccessToken)
+ *   - NtAccessCheck / NtAccessCheckAndAuditAlarm (ALLOW/DENY ACEs, GENERIC_MAPPING, MAXIMUM_ALLOWED)
+ *   - GB_HANDLE_OP_OPEN_PROCESS_TOKEN / GB_HANDLE_OP_SET_PROCESS_TOKEN
+ *
+ * Build: cc -O2 -Wall -Wextra -I../../include -o se_services se_services.c
+ */
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <linux/types.h>
+#include "glassbone_uapi.h"
+
+#define STATUS_SUCCESS                0
+#define STATUS_NOT_ALL_ASSIGNED       ((int32_t)0x00000106)
+#define STATUS_INVALID_INFO_CLASS     ((int32_t)0xC0000003)
+#define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
+#define STATUS_ACCESS_DENIED          ((int32_t)0xC0000022)
+#define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
+#define STATUS_NO_TOKEN               ((int32_t)0xC000007C)
+#define STATUS_BAD_IMPERSONATION      ((int32_t)0xC00000A5)
+#define STATUS_BAD_TOKEN_TYPE         ((int32_t)0xC00000A7)
+#define STATUS_NOT_FOUND              ((int32_t)0xC0000225)
+
+#define CURRENT_PROCESS               ((uint64_t)-1LL)
+#define CURRENT_THREAD                ((uint64_t)-2LL)
+#define CURRENT_PROCESS_TOKEN         ((uint64_t)-4LL)
+#define CURRENT_THREAD_TOKEN          ((uint64_t)-5LL)
+#define CURRENT_EFFECTIVE_TOKEN       ((uint64_t)-6LL)
+
+#define TOKEN_PRIMARY                 1U
+#define TOKEN_IMPERSONATION           2U
+#define SEC_IDENTIFICATION            1U
+#define SEC_IMPERSONATION             2U
+#define SEC_DELEGATION                3U
+
+#define SE_GROUP_MANDATORY            0x01U
+#define SE_GROUP_ENABLED_BY_DEFAULT   0x02U
+#define SE_GROUP_ENABLED              0x04U
+#define SE_GROUP_USE_FOR_DENY_ONLY    0x10U
+
+#define SE_PRIV_ENABLED_BY_DEFAULT    0x01U
+#define SE_PRIV_ENABLED               0x02U
+#define SE_PRIV_REMOVED               0x04U
+#define SE_PRIV_USED_FOR_ACCESS       0x80000000U
+
+struct sid_and_attrs {
+	uint64_t sid;
+	uint32_t attrs;
+	uint32_t pad;
+};
+
+struct __attribute__((packed)) luid_and_attrs {
+	uint64_t luid;
+	uint32_t attrs;
+};
+
+struct sqos {
+	uint32_t length;
+	uint32_t level;
+	uint8_t  tracking;
+	uint8_t  effective_only;
+	uint16_t pad;
+};
+
+struct oattr {
+	uint32_t length;
+	uint32_t pad0;
+	uint64_t root;
+	void    *name;
+	uint32_t attrs;
+	uint32_t pad1;
+	void    *sd;
+	void    *sqos;
+};
+
+struct generic_map {
+	uint32_t read;
+	uint32_t write;
+	uint32_t exec;
+	uint32_t all;
+};
+
+static int g_fd, g_pass, g_fail;
+
+#define CHECK(cond, fmt, ...) do { \
+	if (cond) { \
+		g_pass++; \
+	} else { \
+		g_fail++; \
+		fprintf(stderr, "FAIL: " fmt "\n", ##__VA_ARGS__); \
+	} \
+} while (0)
+
+static int32_t svc_id(const char *name)
+{
+	struct gb_service_lookup req;
+
+	memset(&req, 0, sizeof(req));
+	strncpy(req.name, name, sizeof(req.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &req) < 0)
+		return -1;
+	return req.service;
+}
+
+static int32_t svc_call(const char *name, const uint64_t *args, size_t n)
+{
+	struct gb_service_call req;
+	int32_t id = svc_id(name);
+
+	if (id < 0) {
+		fprintf(stderr, "service not found: %s\n", name);
+		return -1;
+	}
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)id;
+	if (n > GB_SERVICE_MAX_ARGS)
+		n = GB_SERVICE_MAX_ARGS;
+	if (n)
+		memcpy(req.args, args, n * sizeof(uint64_t));
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return -1;
+	return req.nt_status;
+}
+
+static void close_handle(uint64_t h)
+{
+	struct gb_handle_op op;
+
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_CLOSE;
+	op.handle = h;
+	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
+}
+
+static int utf16_eq_ascii(const uint16_t *u, uint16_t bytes, const char *s)
+{
+	size_t n = strlen(s), i;
+
+	if (bytes != n * 2)
+		return 0;
+	for (i = 0; i < n; i++) {
+		if (u[i] != (uint16_t)(unsigned char)s[i])
+			return 0;
+	}
+	return 1;
+}
+
+static const uint8_t SID_EVERYONE[12] = { 1, 1, 0, 0, 0, 0, 0, 1,  0, 0, 0, 0 };
+static const uint8_t SID_CUSTOM_A[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0 };
+static const uint8_t SID_CUSTOM_B[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 88, 0, 0, 0 };
+static const uint8_t SID_ADMINS[16]   = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0 };
+
+static uint64_t make_custom_token(uint32_t token_type, uint64_t auth_id, int with_priv20)
+{
+	uint64_t h = 0;
+	int64_t exp = 0x7FFFFFFFFFFFFFFFLL;
+	struct sid_and_attrs user = { (uint64_t)(uintptr_t)SID_CUSTOM_A, 0, 0 };
+	struct {
+		uint32_t count;
+		uint32_t pad;
+		struct sid_and_attrs g[2];
+	} groups;
+	struct __attribute__((packed)) {
+		uint32_t count;
+		struct luid_and_attrs p[2];
+	} privs;
+	uint64_t owner = (uint64_t)(uintptr_t)SID_CUSTOM_A;
+	uint64_t pgroup = (uint64_t)(uintptr_t)SID_EVERYONE;
+	uint8_t source[16];
+	uint64_t a[13];
+	int32_t st;
+
+	groups.count = 2;
+	groups.pad = 0;
+	groups.g[0].sid = (uint64_t)(uintptr_t)SID_EVERYONE;
+	groups.g[0].attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED;
+	groups.g[0].pad = 0;
+	groups.g[1].sid = (uint64_t)(uintptr_t)SID_CUSTOM_B;
+	groups.g[1].attrs = SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED;
+	groups.g[1].pad = 0;
+
+	privs.count = with_priv20 ? 2 : 1;
+	privs.p[0].luid = 23; /* SeChangeNotifyPrivilege */
+	privs.p[0].attrs = SE_PRIV_ENABLED_BY_DEFAULT | SE_PRIV_ENABLED;
+	privs.p[1].luid = 20; /* SeDebugPrivilege */
+	privs.p[1].attrs = 0; /* present, disabled */
+
+	memset(source, 0, sizeof(source));
+	memcpy(source, "GBTEST  ", 8);
+	*(uint64_t *)(source + 8) = 0x4242;
+
+	a[0] = (uint64_t)(uintptr_t)&h;
+	a[1] = 0x000F01FF;
+	a[2] = 0;
+	a[3] = token_type;
+	a[4] = (uint64_t)(uintptr_t)&auth_id;
+	a[5] = (uint64_t)(uintptr_t)&exp;
+	a[6] = (uint64_t)(uintptr_t)&user;
+	a[7] = (uint64_t)(uintptr_t)&groups;
+	a[8] = (uint64_t)(uintptr_t)&privs;
+	a[9] = (uint64_t)(uintptr_t)&owner;
+	a[10] = (uint64_t)(uintptr_t)&pgroup;
+	a[11] = 0;
+	a[12] = (uint64_t)(uintptr_t)source;
+
+	st = svc_call("NtCreateToken", a, 13);
+	CHECK(st == STATUS_SUCCESS && h != 0, "NtCreateToken failed: 0x%x", st);
+	return h;
+}
+
+static void test_open_and_query_type(void)
+{
+	uint64_t tok = 0;
+	uint64_t a[5];
+	uint8_t buf[256];
+	uint32_t ret = 0, val = 0;
+	int32_t st;
+
+	a[0] = CURRENT_PROCESS;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&tok;
+	st = svc_call("NtOpenProcessToken", a, 3);
+	CHECK(st == STATUS_SUCCESS && tok != 0, "NtOpenProcessToken: 0x%x", st);
+
+	/* NtQueryObject(ObjectTypeInformation = 2) -> "Token" */
+	memset(buf, 0, sizeof(buf));
+	a[0] = tok;
+	a[1] = 2;
+	a[2] = (uint64_t)(uintptr_t)buf;
+	a[3] = sizeof(buf);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryObject", a, 5);
+	CHECK(st == STATUS_SUCCESS, "NtQueryObject(Token, Type): 0x%x", st);
+	{
+		uint16_t name_len = *(uint16_t *)buf;
+		uint16_t *name_ptr = *(uint16_t **)(buf + 8);
+		CHECK(name_ptr != NULL && utf16_eq_ascii(name_ptr, name_len, "Token"),
+		      "ObjectTypeInformation != Token (len=%u)", name_len);
+	}
+
+	/* TokenType == Primary, TokenImpersonationLevel -> STATUS_INVALID_INFO_CLASS */
+	a[0] = tok;
+	a[1] = 8;
+	a[2] = (uint64_t)(uintptr_t)&val;
+	a[3] = sizeof(val);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && val == TOKEN_PRIMARY, "TokenType=%u st=0x%x", val, st);
+
+	a[1] = 9;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_INVALID_INFO_CLASS, "Primary TokenImpersonationLevel expected INVALID_INFO_CLASS got 0x%x", st);
+
+	/* Pseudo handle -4 works directly */
+	val = 0;
+	a[0] = CURRENT_PROCESS_TOKEN;
+	a[1] = 20; /* TokenElevation */
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && val == 1, "Pseudo -4 TokenElevation=%u st=0x%x", val, st);
+
+	/* Pseudo handle -5 fails with STATUS_NO_TOKEN when not impersonating */
+	a[0] = CURRENT_THREAD_TOKEN;
+	a[1] = 8;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_NO_TOKEN, "Pseudo -5 expected NO_TOKEN got 0x%x", st);
+
+	close_handle(tok);
+}
+
+static void test_impersonation_and_duplicate(void)
+{
+	uint64_t tok_prim = make_custom_token(TOKEN_PRIMARY, 0x99887766ULL, 1);
+	uint64_t tok_imp = 0, tok_id = 0, tok_eff = 0, opened = 0;
+	struct sqos q = { sizeof(q), SEC_IMPERSONATION, 0, 0, 0 };
+	struct oattr oa;
+	uint64_t a[6];
+	uint32_t ret = 0, val = 0;
+	uint8_t stats[56];
+	int32_t st;
+
+	/* NtOpenThreadToken fails before impersonating */
+	a[0] = CURRENT_THREAD;
+	a[1] = 0x000F01FF;
+	a[2] = 1;
+	a[3] = (uint64_t)(uintptr_t)&opened;
+	st = svc_call("NtOpenThreadToken", a, 4);
+	CHECK(st == STATUS_NO_TOKEN, "NtOpenThreadToken before imp: 0x%x", st);
+
+	/* Setting a PRIMARY token as ThreadImpersonationToken is rejected */
+	a[0] = CURRENT_THREAD;
+	a[1] = 5; /* ThreadImpersonationToken */
+	a[2] = (uint64_t)(uintptr_t)&tok_prim;
+	a[3] = sizeof(tok_prim);
+	st = svc_call("NtSetInformationThread", a, 4);
+	CHECK(st == STATUS_BAD_TOKEN_TYPE, "SetThreadImp(Primary) expected BAD_TOKEN_TYPE got 0x%x", st);
+
+	/* Duplicate primary -> Impersonation (SecurityImpersonation) */
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.sqos = &q;
+	a[0] = tok_prim;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = 0;
+	a[4] = TOKEN_IMPERSONATION;
+	a[5] = (uint64_t)(uintptr_t)&tok_imp;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(st == STATUS_SUCCESS && tok_imp != 0, "NtDuplicateToken(Imp): 0x%x", st);
+
+	/* Cannot raise impersonation level above source (Impersonation -> Delegation) */
+	q.level = SEC_DELEGATION;
+	a[0] = tok_imp;
+	a[5] = (uint64_t)(uintptr_t)&tok_id;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(st == STATUS_BAD_IMPERSONATION, "Raise imp level expected BAD_IMPERSONATION got 0x%x", st);
+
+	/* EffectiveOnly strips disabled priv (priv 20) */
+	q.level = SEC_IDENTIFICATION;
+	a[0] = tok_prim;
+	a[3] = 1; /* EffectiveOnly */
+	a[5] = (uint64_t)(uintptr_t)&tok_eff;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(st == STATUS_SUCCESS && tok_eff != 0, "NtDuplicateToken(EffectiveOnly): 0x%x", st);
+
+	memset(stats, 0, sizeof(stats));
+	a[0] = tok_eff;
+	a[1] = 10; /* TokenStatistics */
+	a[2] = (uint64_t)(uintptr_t)stats;
+	a[3] = sizeof(stats);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && *(uint32_t *)(stats + 44) == 1,
+	      "EffectiveOnly priv count expected 1 got %u", *(uint32_t *)(stats + 44));
+
+	/* Impersonate tok_imp on current thread */
+	a[0] = CURRENT_THREAD;
+	a[1] = 5;
+	a[2] = (uint64_t)(uintptr_t)&tok_imp;
+	a[3] = sizeof(tok_imp);
+	st = svc_call("NtSetInformationThread", a, 4);
+	CHECK(st == STATUS_SUCCESS, "NtSetInformationThread(Imp): 0x%x", st);
+
+	/* NtOpenThreadToken now succeeds and matches auth_id 0x99887766 */
+	a[0] = CURRENT_THREAD;
+	a[1] = 0x000F01FF;
+	a[2] = 1;
+	a[3] = (uint64_t)(uintptr_t)&opened;
+	st = svc_call("NtOpenThreadToken", a, 4);
+	CHECK(st == STATUS_SUCCESS && opened != 0, "NtOpenThreadToken while imp: 0x%x", st);
+
+	memset(stats, 0, sizeof(stats));
+	a[0] = opened;
+	a[1] = 10;
+	a[2] = (uint64_t)(uintptr_t)stats;
+	a[3] = sizeof(stats);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && *(uint64_t *)(stats + 8) == 0x99887766ULL &&
+	      *(uint32_t *)(stats + 24) == TOKEN_IMPERSONATION &&
+	      *(uint32_t *)(stats + 28) == SEC_IMPERSONATION,
+	      "Impersonated token stats mismatch: auth=0x%llx type=%u lvl=%u",
+	      (unsigned long long)*(uint64_t *)(stats + 8),
+	      *(uint32_t *)(stats + 24), *(uint32_t *)(stats + 28));
+
+	/* Pseudo handle -5 and -6 see the impersonation token */
+	val = 0;
+	a[0] = CURRENT_THREAD_TOKEN;
+	a[1] = 9; /* TokenImpersonationLevel */
+	a[2] = (uint64_t)(uintptr_t)&val;
+	a[3] = sizeof(val);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && val == SEC_IMPERSONATION, "Pseudo -5 imp level=%u", val);
+
+	/* Revert to self */
+	uint64_t null_h = 0;
+	a[0] = CURRENT_THREAD;
+	a[1] = 5;
+	a[2] = (uint64_t)(uintptr_t)&null_h;
+	a[3] = sizeof(null_h);
+	st = svc_call("NtSetInformationThread", a, 4);
+	CHECK(st == STATUS_SUCCESS, "Revert to self: 0x%x", st);
+
+	a[0] = CURRENT_THREAD;
+	a[1] = 0x000F01FF;
+	a[2] = 1;
+	a[3] = (uint64_t)(uintptr_t)&opened;
+	st = svc_call("NtOpenThreadToken", a, 4);
+	CHECK(st == STATUS_NO_TOKEN, "After revert expected NO_TOKEN got 0x%x", st);
+
+	close_handle(tok_eff);
+	close_handle(tok_imp);
+	close_handle(tok_prim);
+}
+
+static void test_privileges_groups_filter_compare(void)
+{
+	uint64_t t1 = make_custom_token(TOKEN_PRIMARY, 0x1111ULL, 1);
+	uint64_t t2 = make_custom_token(TOKEN_PRIMARY, 0x2222ULL, 1);
+	uint64_t t_filt = 0;
+	uint64_t a[6];
+	int32_t st;
+	uint8_t eq = 0, res = 0;
+
+	/* Compare identical identity tokens */
+	a[0] = t1;
+	a[1] = t2;
+	a[2] = (uint64_t)(uintptr_t)&eq;
+	st = svc_call("NtCompareTokens", a, 3);
+	CHECK(st == STATUS_SUCCESS && eq == 1, "NtCompareTokens equal: st=0x%x eq=%u", st, eq);
+
+	/* PrivilegeCheck: priv 20 is present but disabled -> FALSE */
+	struct __attribute__((packed)) {
+		uint32_t count;
+		uint32_t control;
+		struct luid_and_attrs p[2];
+	} pset;
+	pset.count = 1;
+	pset.control = 1; /* PRIVILEGE_SET_ALL_NECESSARY */
+	pset.p[0].luid = 20;
+	pset.p[0].attrs = 0;
+	a[0] = t1;
+	a[1] = (uint64_t)(uintptr_t)&pset;
+	a[2] = (uint64_t)(uintptr_t)&res;
+	st = svc_call("NtPrivilegeCheck", a, 3);
+	CHECK(st == STATUS_SUCCESS && res == 0, "PrivCheck disabled priv20: res=%u", res);
+
+	/* Enable priv 20 + ask for missing priv 99 -> STATUS_NOT_ALL_ASSIGNED */
+	struct __attribute__((packed)) {
+		uint32_t count;
+		struct luid_and_attrs p[2];
+	} adj, prev;
+	uint32_t ret = 0;
+	adj.count = 2;
+	adj.p[0].luid = 20;
+	adj.p[0].attrs = SE_PRIV_ENABLED;
+	adj.p[1].luid = 99;
+	adj.p[1].attrs = SE_PRIV_ENABLED;
+	memset(&prev, 0, sizeof(prev));
+	a[0] = t1;
+	a[1] = 0;
+	a[2] = (uint64_t)(uintptr_t)&adj;
+	a[3] = sizeof(prev);
+	a[4] = (uint64_t)(uintptr_t)&prev;
+	a[5] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtAdjustPrivilegesToken", a, 6);
+	CHECK(st == STATUS_NOT_ALL_ASSIGNED && prev.count == 1 && prev.p[0].luid == 20 &&
+	      prev.p[0].attrs == 0,
+	      "NtAdjustPrivilegesToken: st=0x%x prev_cnt=%u", st, prev.count);
+
+	/* Now PrivilegeCheck for priv 20 succeeds and sets USED_FOR_ACCESS */
+	pset.p[0].attrs = 0;
+	a[0] = t1;
+	a[1] = (uint64_t)(uintptr_t)&pset;
+	a[2] = (uint64_t)(uintptr_t)&res;
+	st = svc_call("NtPrivilegeCheck", a, 3);
+	CHECK(st == STATUS_SUCCESS && res == 1 && (pset.p[0].attrs & SE_PRIV_USED_FOR_ACCESS),
+	      "PrivCheck enabled priv20: res=%u attrs=0x%x", res, pset.p[0].attrs);
+
+	/* Compare now differs because t1 has priv20 enabled and t2 does not */
+	eq = 1;
+	a[0] = t1;
+	a[1] = t2;
+	a[2] = (uint64_t)(uintptr_t)&eq;
+	st = svc_call("NtCompareTokens", a, 3);
+	CHECK(st == STATUS_SUCCESS && eq == 0, "NtCompareTokens unequal: eq=%u", eq);
+
+	/* AdjustGroups: try disabling mandatory Everyone and optional CustomB */
+	struct {
+		uint32_t count;
+		uint32_t pad;
+		struct sid_and_attrs g[2];
+	} gadj;
+	gadj.count = 2;
+	gadj.pad = 0;
+	gadj.g[0].sid = (uint64_t)(uintptr_t)SID_EVERYONE;
+	gadj.g[0].attrs = 0;
+	gadj.g[0].pad = 0;
+	gadj.g[1].sid = (uint64_t)(uintptr_t)SID_CUSTOM_B;
+	gadj.g[1].attrs = 0;
+	gadj.g[1].pad = 0;
+	a[0] = t1;
+	a[1] = 0;
+	a[2] = (uint64_t)(uintptr_t)&gadj;
+	a[3] = 0;
+	a[4] = 0;
+	a[5] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtAdjustGroupsToken", a, 6);
+	CHECK(st == STATUS_SUCCESS, "NtAdjustGroupsToken: 0x%x", st);
+
+	uint8_t gbuf[256];
+	a[0] = t1;
+	a[1] = 2; /* TokenGroups */
+	a[2] = (uint64_t)(uintptr_t)gbuf;
+	a[3] = sizeof(gbuf);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS, "Query TokenGroups: 0x%x", st);
+	{
+		struct sid_and_attrs *ga = (struct sid_and_attrs *)(gbuf + 8);
+		CHECK((ga[0].attrs & SE_GROUP_ENABLED) != 0, "Mandatory group disabled!");
+		CHECK((ga[1].attrs & SE_GROUP_ENABLED) == 0, "Optional group not disabled!");
+	}
+
+	/* FilterToken with DISABLE_MAX_PRIVILEGE keeps only SeChangeNotifyPrivilege (23) */
+	a[0] = t1;
+	a[1] = 1; /* DISABLE_MAX_PRIVILEGE */
+	a[2] = 0;
+	a[3] = 0;
+	a[4] = 0;
+	a[5] = (uint64_t)(uintptr_t)&t_filt;
+	st = svc_call("NtFilterToken", a, 6);
+	CHECK(st == STATUS_SUCCESS && t_filt != 0, "NtFilterToken: 0x%x", st);
+
+	pset.count = 1;
+	pset.p[0].luid = 20;
+	pset.p[0].attrs = 0;
+	a[0] = t_filt;
+	a[1] = (uint64_t)(uintptr_t)&pset;
+	a[2] = (uint64_t)(uintptr_t)&res;
+	st = svc_call("NtPrivilegeCheck", a, 3);
+	CHECK(st == STATUS_SUCCESS && res == 0, "Filtered token still had priv20!");
+
+	/* SetInformationToken(TokenSessionId) round-trip */
+	uint32_t sess = 7, got_sess = 0;
+	a[0] = t1;
+	a[1] = 12;
+	a[2] = (uint64_t)(uintptr_t)&sess;
+	a[3] = sizeof(sess);
+	st = svc_call("NtSetInformationToken", a, 4);
+	CHECK(st == STATUS_SUCCESS, "Set SessionId: 0x%x", st);
+
+	a[0] = t1;
+	a[1] = 12;
+	a[2] = (uint64_t)(uintptr_t)&got_sess;
+	a[3] = sizeof(got_sess);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && got_sess == 7, "SessionId roundtrip got %u", got_sess);
+
+	close_handle(t_filt);
+	close_handle(t2);
+	close_handle(t1);
+}
+
+static void test_access_check(void)
+{
+	uint64_t tok = make_custom_token(TOKEN_IMPERSONATION, 0x3333ULL, 0);
+	struct generic_map map = { 0x0001, 0x0002, 0x0004, 0x000F };
+	uint8_t sd_buf[128];
+	uint8_t pset[20];
+	uint32_t pset_len = sizeof(pset), granted = 0;
+	int32_t acc_st = 0, st;
+	uint64_t a[8];
+
+	/*
+	 * Build a self-relative SECURITY_DESCRIPTOR with:
+	 *   ACE 0: DENY  0x0002 (WRITE) to SID_CUSTOM_B
+	 *   ACE 1: ALLOW 0x0007 (READ|WRITE|EXEC) to SID_EVERYONE
+	 *   ACE 2: ALLOW 0x0008 to SID_ADMINS (not in token!)
+	 */
+	memset(sd_buf, 0, sizeof(sd_buf));
+	sd_buf[0] = 1; /* Revision */
+	*(uint16_t *)(sd_buf + 2) = 0x8004; /* SE_SELF_RELATIVE | SE_DACL_PRESENT */
+	*(uint32_t *)(sd_buf + 16) = 20;    /* Dacl offset */
+
+	uint8_t *acl = sd_buf + 20;
+	uint16_t ace0_sz = 8 + sizeof(SID_CUSTOM_B);
+	uint16_t ace1_sz = 8 + sizeof(SID_EVERYONE);
+	uint16_t ace2_sz = 8 + sizeof(SID_ADMINS);
+	uint16_t acl_sz = 8 + ace0_sz + ace1_sz + ace2_sz;
+	acl[0] = 2; /* ACL_REVISION */
+	*(uint16_t *)(acl + 2) = acl_sz;
+	*(uint16_t *)(acl + 4) = 3; /* AceCount */
+
+	uint8_t *p = acl + 8;
+	p[0] = 1; /* ACCESS_DENIED_ACE_TYPE */
+	*(uint16_t *)(p + 2) = ace0_sz;
+	*(uint32_t *)(p + 4) = 0x0002;
+	memcpy(p + 8, SID_CUSTOM_B, sizeof(SID_CUSTOM_B));
+	p += ace0_sz;
+
+	p[0] = 0; /* ACCESS_ALLOWED_ACE_TYPE */
+	*(uint16_t *)(p + 2) = ace1_sz;
+	*(uint32_t *)(p + 4) = 0x0007;
+	memcpy(p + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+	p += ace1_sz;
+
+	p[0] = 0;
+	*(uint16_t *)(p + 2) = ace2_sz;
+	*(uint32_t *)(p + 4) = 0x0008;
+	memcpy(p + 8, SID_ADMINS, sizeof(SID_ADMINS));
+
+	/* Request GENERIC_READ (maps to 0x0001) -> ALLOWED */
+	pset_len = sizeof(pset);
+	a[0] = (uint64_t)(uintptr_t)sd_buf;
+	a[1] = tok;
+	a[2] = 0x80000000U; /* GENERIC_READ */
+	a[3] = (uint64_t)(uintptr_t)&map;
+	a[4] = (uint64_t)(uintptr_t)pset;
+	a[5] = (uint64_t)(uintptr_t)&pset_len;
+	a[6] = (uint64_t)(uintptr_t)&granted;
+	a[7] = (uint64_t)(uintptr_t)&acc_st;
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0001,
+	      "AccessCheck GENERIC_READ: st=0x%x acc=0x%x granted=0x%x", st, acc_st, granted);
+
+	/* Request GENERIC_WRITE (maps to 0x0002) -> DENIED by ACE 0 */
+	pset_len = sizeof(pset);
+	a[2] = 0x40000000U; /* GENERIC_WRITE */
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+	      "AccessCheck GENERIC_WRITE expected DENIED: acc=0x%x granted=0x%x", acc_st, granted);
+
+	/* Request 0x0008 (only granted to ADMINS) -> DENIED */
+	pset_len = sizeof(pset);
+	a[2] = 0x0008;
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED,
+	      "AccessCheck ADMINS-only expected DENIED: acc=0x%x", acc_st);
+
+	/* Request MAXIMUM_ALLOWED -> grants 0x0005 (0x0007 minus denied 0x0002) */
+	pset_len = sizeof(pset);
+	a[2] = 0x02000000U; /* MAXIMUM_ALLOWED */
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0005,
+	      "AccessCheck MAXIMUM_ALLOWED expected 0x5 got 0x%x (acc=0x%x)", granted, acc_st);
+
+	/* QuerySecurityAttributesToken returns Version=1, Count=0 for 0 attrs and NOT_FOUND for >0 */
+	uint8_t sec_attr[16];
+	uint32_t ret = 0;
+	uint64_t qa[6] = { tok, 0, 0, (uint64_t)(uintptr_t)sec_attr, sizeof(sec_attr),
+			   (uint64_t)(uintptr_t)&ret };
+	st = svc_call("NtQuerySecurityAttributesToken", qa, 6);
+	CHECK(st == STATUS_SUCCESS && *(uint16_t *)sec_attr == 1 && *(uint32_t *)(sec_attr + 4) == 0,
+	      "QuerySecurityAttributesToken(0): st=0x%x", st);
+	qa[2] = 1;
+	st = svc_call("NtQuerySecurityAttributesToken", qa, 6);
+	CHECK(st == STATUS_NOT_FOUND, "QuerySecurityAttributesToken(1) expected NOT_FOUND got 0x%x", st);
+
+	close_handle(tok);
+}
+
+static void test_process_token_replace_and_handle_ioctl(void)
+{
+	uint64_t custom = make_custom_token(TOKEN_PRIMARY, 0xCAFEBABEULL, 0);
+	uint64_t pat[2] = { custom, 0 };
+	uint64_t a[5];
+	struct gb_handle_op op;
+	uint8_t stats[56];
+	uint32_t ret = 0;
+	int32_t st;
+
+	/* Replace current process primary token via NtSetInformationProcess(ProcessAccessToken=9) */
+	a[0] = CURRENT_PROCESS;
+	a[1] = 9;
+	a[2] = (uint64_t)(uintptr_t)pat;
+	a[3] = sizeof(pat);
+	st = svc_call("NtSetInformationProcess", a, 4);
+	CHECK(st == STATUS_SUCCESS, "NtSetInformationProcess(ProcessAccessToken): 0x%x", st);
+
+	/* Open via GB_HANDLE_OP_OPEN_PROCESS_TOKEN (self pid) and verify auth_id == 0xCAFEBABE */
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_OPEN_PROCESS_TOKEN;
+	op.source_pid = (uint32_t)getpid();
+	op.access = 0x000F01FF;
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 &&
+	      op.nt_status == STATUS_SUCCESS && op.handle != 0 &&
+	      op.kind == GB_HANDLE_KIND_KERNEL,
+	      "GB_HANDLE_OP_OPEN_PROCESS_TOKEN: st=0x%x h=0x%llx kind=%u",
+	      op.nt_status, (unsigned long long)op.handle, op.kind);
+
+	memset(stats, 0, sizeof(stats));
+	a[0] = op.handle;
+	a[1] = 10;
+	a[2] = (uint64_t)(uintptr_t)stats;
+	a[3] = sizeof(stats);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && *(uint64_t *)(stats + 8) == 0xCAFEBABEULL,
+	      "Replaced process token auth_id=0x%llx",
+	      (unsigned long long)*(uint64_t *)(stats + 8));
+
+	close_handle(op.handle);
+	close_handle(custom);
+}
+
+int main(void)
+{
+	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
+	if (g_fd < 0) {
+		perror("open " GLASSBONE_DEVICE_PATH);
+		return 1;
+	}
+
+	test_open_and_query_type();
+	test_impersonation_and_duplicate();
+	test_privileges_groups_filter_compare();
+	test_access_check();
+	test_process_token_replace_and_handle_ioctl();
+
+	close(g_fd);
+	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail ? 1 : 0;
+}

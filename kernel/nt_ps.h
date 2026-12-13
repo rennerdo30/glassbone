@@ -158,7 +158,17 @@ PVOID gb_ps_get_win32_callouts(void);
 void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void));
 
 /* The Windows session a process belongs to */
-u32 gb_ps_process_session_id(PEPROCESS process);
+u32  gb_ps_process_session_id(PEPROCESS process);
+void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id);
+
+/* Per-process primary token and per-thread impersonation token (referenced Token objects). */
+PVOID gb_ps_get_primary_token(PEPROCESS process);
+bool  gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token);
+void  gb_ps_set_primary_token(PEPROCESS process, PVOID token);
+PVOID gb_ps_get_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
+				    BOOLEAN *effective_only, u32 *level);
+void  gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_on_open,
+				    BOOLEAN effective_only, u32 level);
 
 /* EtwpAddDataSource's notification event: one per process; false when one is set already */
 bool gb_ps_set_etw_notification(PEPROCESS process, u64 event_handle);

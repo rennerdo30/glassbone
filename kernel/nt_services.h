@@ -75,4 +75,28 @@ NTSTATUS gb_svc_NtSerializeBoot(const u64 *a);
 NTSTATUS gb_svc_NtQueryLicenseValue(const u64 *a);
 void gb_license_exit(void);
 
+/* Security and tokens (nt_se.c) */
+NTSTATUS gb_svc_NtOpenProcessToken(const u64 *a);
+NTSTATUS gb_svc_NtOpenProcessTokenEx(const u64 *a);
+NTSTATUS gb_svc_NtOpenThreadToken(const u64 *a);
+NTSTATUS gb_svc_NtOpenThreadTokenEx(const u64 *a);
+NTSTATUS gb_svc_NtDuplicateToken(const u64 *a);
+NTSTATUS gb_svc_NtCreateToken(const u64 *a);
+NTSTATUS gb_svc_NtCreateTokenEx(const u64 *a);
+NTSTATUS gb_svc_NtFilterToken(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationToken(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationToken(const u64 *a);
+NTSTATUS gb_svc_NtAdjustPrivilegesToken(const u64 *a);
+NTSTATUS gb_svc_NtAdjustGroupsToken(const u64 *a);
+NTSTATUS gb_svc_NtPrivilegeCheck(const u64 *a);
+NTSTATUS gb_svc_NtCompareTokens(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheck(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheckByType(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a);
+NTSTATUS gb_svc_NtPrivilegedServiceAuditAlarm(const u64 *a);
+NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationThread(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */

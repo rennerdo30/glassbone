@@ -1,0 +1,138 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Security reference monitor and Token object type of the glassbone NT kernel
+ * (docs/KERNEL.md, stage K4).
+ *
+ * Implements the Object Manager Token type, per-process primary tokens,
+ * per-thread impersonation tokens, Ring-0 Se* / Ps*Token kernel interfaces,
+ * and the NT token/access-check system services.
+ */
+#ifndef _GLASSBONE_NT_SE_H
+#define _GLASSBONE_NT_SE_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+/* Token access rights */
+#define GB_TOKEN_ASSIGN_PRIMARY    0x0001U
+#define GB_TOKEN_DUPLICATE         0x0002U
+#define GB_TOKEN_IMPERSONATE       0x0004U
+#define GB_TOKEN_QUERY             0x0008U
+#define GB_TOKEN_QUERY_SOURCE      0x0010U
+#define GB_TOKEN_ADJUST_PRIVILEGES 0x0020U
+#define GB_TOKEN_ADJUST_GROUPS     0x0040U
+#define GB_TOKEN_ADJUST_DEFAULT    0x0080U
+#define GB_TOKEN_ADJUST_SESSIONID  0x0100U
+#define GB_TOKEN_ALL_ACCESS        0x000F01FFU
+#define GB_TOKEN_READ              0x00020008U
+#define GB_TOKEN_WRITE             0x000200E0U
+#define GB_TOKEN_EXECUTE           0x00020000U
+
+/* Token types & impersonation levels */
+#define GB_TOKEN_PRIMARY           1U
+#define GB_TOKEN_IMPERSONATION     2U
+
+#define GB_SEC_ANONYMOUS           0U
+#define GB_SEC_IDENTIFICATION      1U
+#define GB_SEC_IMPERSONATION       2U
+#define GB_SEC_DELEGATION          3U
+
+/* Group attributes */
+#define GB_SE_GROUP_MANDATORY          0x00000001U
+#define GB_SE_GROUP_ENABLED_BY_DEFAULT 0x00000002U
+#define GB_SE_GROUP_ENABLED            0x00000004U
+#define GB_SE_GROUP_OWNER              0x00000008U
+#define GB_SE_GROUP_USE_FOR_DENY_ONLY  0x00000010U
+#define GB_SE_GROUP_INTEGRITY          0x00000020U
+#define GB_SE_GROUP_INTEGRITY_ENABLED  0x00000040U
+#define GB_SE_GROUP_LOGON_ID           0xC0000000U
+
+/* Privilege attributes */
+#define GB_SE_PRIV_ENABLED_BY_DEFAULT  0x00000001U
+#define GB_SE_PRIV_ENABLED             0x00000002U
+#define GB_SE_PRIV_REMOVED             0x00000004U
+#define GB_SE_PRIV_USED_FOR_ACCESS     0x80000000U
+
+/* Security NTSTATUS codes not in nt_abi.h */
+#ifndef STATUS_NOT_ALL_ASSIGNED
+#define STATUS_NOT_ALL_ASSIGNED        ((NTSTATUS)0x00000106L)
+#endif
+#ifndef STATUS_NO_IMPERSONATION_TOKEN
+#define STATUS_NO_IMPERSONATION_TOKEN  ((NTSTATUS)0xC000005CL)
+#endif
+#ifndef STATUS_NO_SUCH_LOGON_SESSION
+#define STATUS_NO_SUCH_LOGON_SESSION   ((NTSTATUS)0xC000005FL)
+#endif
+#ifndef STATUS_NO_SUCH_PRIVILEGE
+#define STATUS_NO_SUCH_PRIVILEGE       ((NTSTATUS)0xC0000060L)
+#endif
+#ifndef STATUS_PRIVILEGE_NOT_HELD
+#define STATUS_PRIVILEGE_NOT_HELD      ((NTSTATUS)0xC0000061L)
+#endif
+#ifndef STATUS_NO_TOKEN
+#define STATUS_NO_TOKEN                ((NTSTATUS)0xC000007CL)
+#endif
+#ifndef STATUS_BAD_IMPERSONATION_LEVEL
+#define STATUS_BAD_IMPERSONATION_LEVEL ((NTSTATUS)0xC00000A5L)
+#endif
+#ifndef STATUS_CANT_OPEN_ANONYMOUS
+#define STATUS_CANT_OPEN_ANONYMOUS     ((NTSTATUS)0xC00000A6L)
+#endif
+
+/* Windows SECURITY_SUBJECT_CONTEXT (32 bytes on x64) */
+struct gb_se_subject_context {
+	PVOID client_token;
+	u32   impersonation_level;
+	u32   _pad;
+	PVOID primary_token;
+	PVOID process_audit_id;
+};
+
+/* Windows GENERIC_MAPPING (16 bytes) */
+struct gb_generic_mapping {
+	u32 generic_read;
+	u32 generic_write;
+	u32 generic_execute;
+	u32 generic_all;
+};
+
+/* The Object Manager Token type */
+extern POBJECT_TYPE gb_se_token_type;
+
+int  gb_se_init(void);
+void gb_se_exit(void);
+
+/* Kernel-mode process/thread token management (Ring-0 Ps* / Se* backing) */
+PVOID gb_se_reference_primary_token(PEPROCESS process);
+PVOID gb_se_reference_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
+					  BOOLEAN *effective_only, u32 *level);
+void  gb_se_dereference_token(PVOID token);
+void  gb_se_revert_to_self(PETHREAD thread);
+
+void     gb_se_capture_subject_context(struct gb_se_subject_context *ctx);
+void     gb_se_capture_subject_context_ex(PETHREAD thread, PEPROCESS process,
+					  struct gb_se_subject_context *ctx);
+void     gb_se_release_subject_context(struct gb_se_subject_context *ctx);
+
+u32      gb_se_token_type_of(PVOID token);
+BOOLEAN  gb_se_token_is_admin(PVOID token);
+NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);
+BOOLEAN  gb_se_single_privilege_check(u64 luid, u8 previous_mode);
+BOOLEAN  gb_se_privilege_check_kernel(const void *required_privs,
+				      struct gb_se_subject_context *ctx,
+				      u8 access_mode);
+NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
+					PVOID (*alloc_zero)(size_t), PVOID *out_info);
+BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
+				   BOOLEAN subject_locked, u32 desired_access,
+				   u32 previously_granted, PVOID *privileges_out,
+				   const struct gb_generic_mapping *mapping,
+				   u8 access_mode, u32 *granted_access,
+				   NTSTATUS *access_status);
+
+/* Handle ioctl helpers (for GB_HANDLE_OP_OPEN_PROCESS_TOKEN / SET_PROCESS_TOKEN) */
+NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,
+				      HANDLE *out_handle);
+NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle);
+
+#endif /* _GLASSBONE_NT_SE_H */

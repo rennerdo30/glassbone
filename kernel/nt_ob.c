@@ -32,6 +32,7 @@
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
 #include "nt_ps.h"
+#include "nt_se.h"
 #include "nt_exports.h"
 #include "driver_host.h"
 
@@ -1137,6 +1138,18 @@ int gb_ob_handle_ioctl(struct gb_handle_op *op)
 		return 0;
 	case GB_HANDLE_OP_DUPLICATE:
 		op->nt_status = gb_ob_duplicate_kernel(op);
+		return 0;
+	case GB_HANDLE_OP_OPEN_PROCESS_TOKEN: {
+		HANDLE h = NULL;
+
+		op->nt_status = gb_se_open_process_token_pid(op->source_pid, op->access,
+							     attributes, &h);
+		op->handle = (u64)(uintptr_t)h;
+		op->kind = NT_SUCCESS(op->nt_status) ? GB_HANDLE_KIND_KERNEL : GB_HANDLE_KIND_NONE;
+		return 0;
+	}
+	case GB_HANDLE_OP_SET_PROCESS_TOKEN:
+		op->nt_status = gb_se_set_process_token_pid(op->target_pid, handle);
 		return 0;
 	default:
 		return -EINVAL;

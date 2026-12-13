@@ -46,6 +46,7 @@
 #include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_ob.h"
+#include "nt_se.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_services.h"
@@ -8821,17 +8822,14 @@ static void NTAPI nt_PsReleaseProcessExitSynchronization(PEPROCESS proc)
 	(void)proc;
 }
 
-static ULONG gb_dummy_system_token = 0x544F4B4EU;
-
 static PVOID NTAPI nt_PsReferencePrimaryToken(PEPROCESS proc)
 {
-	(void)proc;
-	return &gb_dummy_system_token;
+	return gb_se_reference_primary_token(proc);
 }
 
 static void NTAPI nt_PsDereferencePrimaryToken(PVOID token)
 {
-	(void)token;
+	gb_se_dereference_token(token);
 }
 
 static NTSTATUS NTAPI nt_PsQueryFullProcessImageName(PEPROCESS proc, PUNICODE_STRING *out_name)
@@ -10062,11 +10060,16 @@ static NTSTATUS NTAPI nt_ZwQueryLicenseValue(PUNICODE_STRING name, PULONG type,
 }
 
 /* Security (Se*) & Configuration Manager (Cm*) APIs */
+static PVOID gb_se_pool_alloc_zero(size_t size)
+{
+	return gb_pool_alloc_common(size, 0x6B546553U, true);
+}
+
 static BOOLEAN NTAPI nt_SeSinglePrivilegeCheck(LUID priv, KPROCESSOR_MODE prev_mode)
 {
-	(void)priv;
-	(void)prev_mode;
-	return 1;
+	u64 luid = ((u64)(u32)priv.HighPart << 32) | (u64)priv.LowPart;
+
+	return gb_se_single_privilege_check(luid, (u8)prev_mode);
 }
 
 static NTSTATUS NTAPI nt_SeLocateProcessImageName(PEPROCESS proc, PUNICODE_STRING *out_name)
@@ -10076,53 +10079,52 @@ static NTSTATUS NTAPI nt_SeLocateProcessImageName(PEPROCESS proc, PUNICODE_STRIN
 
 static NTSTATUS NTAPI nt_SeQueryAuthenticationIdToken(PVOID token, PLUID auth_id)
 {
-	(void)token;
+	u64 id = 0;
+	NTSTATUS st;
+
 	if (!auth_id)
 		return STATUS_INVALID_PARAMETER;
-	auth_id->LowPart = 0x3E7U; /* SYSTEM_LUID */
-	auth_id->HighPart = 0;
-	return STATUS_SUCCESS;
+	st = gb_se_query_auth_id(token, &id);
+	if (NT_SUCCESS(st)) {
+		auth_id->LowPart = (ULONG)(id & 0xFFFFFFFFULL);
+		auth_id->HighPart = (LONG)(id >> 32);
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_SeQueryInformationToken(PVOID token, ULONG info_class, PVOID *out_info)
 {
-	(void)token;
-	(void)info_class;
-	if (!out_info)
-		return STATUS_INVALID_PARAMETER;
-	*out_info = gb_pool_alloc_common(64, 0x6B546553U, true);
-	return *out_info ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+	return gb_se_query_information_kernel(token, info_class, gb_se_pool_alloc_zero, out_info);
 }
 
 static void NTAPI nt_SeCaptureSubjectContext(PVOID ctx)
 {
-	if (ctx)
-		memset(ctx, 0, 32);
+	gb_se_capture_subject_context(ctx);
+}
+
+static void NTAPI nt_SeCaptureSubjectContextEx(PETHREAD thread, PEPROCESS proc, PVOID ctx)
+{
+	gb_se_capture_subject_context_ex(thread, proc, ctx);
 }
 
 static void NTAPI nt_SeReleaseSubjectContext(PVOID ctx)
 {
-	(void)ctx;
+	gb_se_release_subject_context(ctx);
 }
 
 static BOOLEAN NTAPI nt_SePrivilegeCheck(PVOID req_privs, PVOID subj_ctx, KPROCESSOR_MODE mode)
 {
-	(void)req_privs;
-	(void)subj_ctx;
-	(void)mode;
-	return 1;
+	return gb_se_privilege_check_kernel(req_privs, subj_ctx, (u8)mode);
 }
 
 static BOOLEAN NTAPI nt_SeTokenIsAdmin(PVOID token)
 {
-	(void)token;
-	return 1;
+	return gb_se_token_is_admin(token);
 }
 
 static ULONG NTAPI nt_SeTokenType(PVOID token)
 {
-	(void)token;
-	return 1; /* TokenPrimary */
+	return gb_se_token_type_of(token);
 }
 
 static u8 gb_se_exports_blob[256];
@@ -11080,18 +11082,23 @@ static NTSTATUS NTAPI nt_PsLookupProcessThreadByCid(PCLIENT_ID cid, PEPROCESS *p
 static PVOID NTAPI nt_PsReferenceImpersonationToken(PETHREAD thread, PBOOLEAN copy_on_open,
 						    PBOOLEAN effective_only, PULONG level)
 {
-	(void)thread;
-	if (copy_on_open)
-		*copy_on_open = 0;
-	if (effective_only)
-		*effective_only = 0;
+	u32 imp_level = 0;
+	PVOID tok = gb_se_reference_impersonation_token(thread, copy_on_open, effective_only,
+							&imp_level);
+
 	if (level)
-		*level = 2; /* SecurityImpersonation */
-	return NULL;
+		*level = tok ? imp_level : 0;
+	return tok;
 }
 
 static void NTAPI nt_PsRevertToSelf(void)
 {
+	gb_se_revert_to_self(NULL);
+}
+
+static void NTAPI nt_PsRevertThreadToSelf(PETHREAD thread)
+{
+	gb_se_revert_to_self(thread);
 }
 
 static void NTAPI nt_IoGetStackLimits(PULONG_PTR low, PULONG_PTR high)
@@ -11963,11 +11970,9 @@ static LIST_ENTRY gb_ps_active_process_head = {
 };
 static ULONG gb_section_obj_type_val = 0x53454354U;
 static ULONG gb_lpc_obj_type_val     = 0x4C504350U;
-static ULONG gb_token_obj_type_val   = 0x544F4B4EU;
 static ULONG gb_key_obj_type_val     = 0x4B455954U;
 static PVOID gb_mm_section_obj_type  = &gb_section_obj_type_val;
 static PVOID gb_lpc_port_obj_type    = &gb_lpc_obj_type_val;
-static PVOID gb_se_token_obj_type    = &gb_token_obj_type_val;
 static PVOID gb_cm_key_obj_type      = &gb_key_obj_type_val;
 static BOOLEAN gb_kd_entered_debugger;
 static BOOLEAN gb_kd_pitch_debugger = 1;
@@ -12019,19 +12024,8 @@ static BOOLEAN NTAPI nt_SeAccessCheck(PVOID sd, PVOID subj_ctx, BOOLEAN locked,
 				      PVOID *privs, PVOID generic_map, KPROCESSOR_MODE mode,
 				      ACCESS_MASK *granted, NTSTATUS *status)
 {
-	(void)sd;
-	(void)subj_ctx;
-	(void)locked;
-	(void)prev_granted;
-	(void)generic_map;
-	(void)mode;
-	if (privs)
-		*privs = NULL;
-	if (granted)
-		*granted = desired;
-	if (status)
-		*status = STATUS_SUCCESS;
-	return 1;
+	return gb_se_access_check_kernel(sd, subj_ctx, locked, desired, prev_granted, privs,
+					 generic_map, (u8)mode, granted, status);
 }
 
 static void NTAPI nt_SeLockSubjectContext(PVOID subj_ctx)
@@ -15280,6 +15274,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "SeQueryAuthenticationIdToken",       (void *)nt_SeQueryAuthenticationIdToken },
 	{ "SeQueryInformationToken",            (void *)nt_SeQueryInformationToken },
 	{ "SeCaptureSubjectContext",            (void *)nt_SeCaptureSubjectContext },
+	{ "SeCaptureSubjectContextEx",          (void *)nt_SeCaptureSubjectContextEx },
 	{ "SeReleaseSubjectContext",            (void *)nt_SeReleaseSubjectContext },
 	{ "SePrivilegeCheck",                   (void *)nt_SePrivilegeCheck },
 	{ "SeTokenIsAdmin",                     (void *)nt_SeTokenIsAdmin },
@@ -15373,6 +15368,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsReferenceImpersonationToken",      (void *)nt_PsReferenceImpersonationToken },
 	{ "PsDereferenceImpersonationToken",    (void *)nt_PsDereferencePrimaryToken },
 	{ "PsRevertToSelf",                     (void *)nt_PsRevertToSelf },
+	{ "PsRevertThreadToSelf",               (void *)nt_PsRevertThreadToSelf },
 	{ "IoGetStackLimits",                   (void *)nt_IoGetStackLimits },
 	{ "IoGetInitialStack",                  (void *)nt_IoGetInitialStack },
 	{ "IoGetDeviceInterfaces",              (void *)nt_IoGetDeviceInterfaces },
@@ -15517,7 +15513,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KeInvalidateAllCaches",              (void *)nt_KeInvalidateAllCaches },
 	{ "MmSectionObjectType",                (void *)&gb_mm_section_obj_type },
 	{ "LpcPortObjectType",                  (void *)&gb_lpc_port_obj_type },
-	{ "SeTokenObjectType",                  (void *)&gb_se_token_obj_type },
+	{ "SeTokenObjectType",                  (void *)&gb_se_token_type },
 	{ "CmKeyObjectType",                    (void *)&gb_cm_key_obj_type },
 	{ "SeCreateAccessState",                (void *)nt_SeCreateAccessState },
 	{ "SeDeleteAccessState",                (void *)nt_SeDeleteAccessState },
@@ -16106,8 +16102,17 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
+	rc = gb_se_init();
+	if (rc) {
+		gb_ke_obj_exit();
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
+		return rc;
+	}
 	rc = gb_cm_init();
 	if (rc) {
+		gb_se_exit();
 		gb_ke_obj_exit();
 		gb_ps_exit();
 		gb_ob_exit();
@@ -16117,6 +16122,7 @@ int gb_nt_exports_init(void)
 	rc = gb_etw_init();
 	if (rc) {
 		gb_cm_exit();
+		gb_se_exit();
 		gb_ke_obj_exit();
 		gb_ps_exit();
 		gb_ob_exit();
@@ -16128,6 +16134,7 @@ int gb_nt_exports_init(void)
 	if (!gb_dpc_wq) {
 		gb_etw_exit();
 		gb_cm_exit();
+		gb_se_exit();
 		gb_ke_obj_exit();
 		gb_ps_exit();
 		gb_ob_exit();
@@ -16338,6 +16345,7 @@ void gb_nt_exports_exit(void)
 	gb_cm_exit();
 	gb_ke_obj_exit();
 	gb_ps_exit();
+	gb_se_exit();
 	gb_ob_exit();
 	gb_ke_exit();
 }

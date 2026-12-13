@@ -143,6 +143,11 @@ struct gb_ps_object {
 	bool                 is_process;
 	bool                 pid_hashed;
 	u32                  session_id; /* processes */
+	PVOID                primary_token; /* processes: referenced Token object, or NULL */
+	PVOID                impersonation_token; /* threads: referenced Token object, or NULL */
+	u32                  impersonation_level; /* threads: SECURITY_IMPERSONATION_LEVEL */
+	bool                 imp_copy_on_open; /* threads */
+	bool                 imp_effective_only; /* threads */
 	PVOID               *tls;      /* threads: PsTls values, GB_PS_TLS_SLOTS entries */
 	void                *handle_table; /* processes: the object manager's table */
 	u64                  etw_notification; /* processes: ETW notification event handle */
@@ -245,6 +250,10 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 {
 	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
 
+	if (obj->primary_token)
+		gb_ob_dereference(obj->primary_token);
+	if (obj->impersonation_token)
+		gb_ob_dereference(obj->impersonation_token);
 	put_pid(obj->pid);
 	kfree(obj->tls);
 	/* Process exit closed the handles (only module unload leaves entries) */
@@ -361,7 +370,9 @@ static struct gb_ps_object *gb_ps_find_pid_get(bool process, struct pid *pid)
 static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 {
 	struct pid *tgid = task_tgid(task);
-	struct gb_ps_object *proc, *existing;
+	struct pid *parent_tgid = NULL;
+	struct gb_ps_object *proc, *existing, *parent_obj;
+	PVOID inherited_tok = NULL;
 	unsigned long flags;
 	u64 parent_id;
 
@@ -377,7 +388,13 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	proc->pid = get_pid(tgid);
 
 	rcu_read_lock();
-	parent_id = (u64)task_tgid_vnr(rcu_dereference(task->real_parent));
+	{
+		struct task_struct *parent = rcu_dereference(task->real_parent);
+
+		parent_id = (u64)task_tgid_vnr(parent);
+		if (parent)
+			parent_tgid = get_pid(task_tgid(parent));
+	}
 	rcu_read_unlock();
 	gb_ps_init_process_body(proc, (u64)pid_vnr(tgid), parent_id,
 				gb_ps_task_start_time(task->group_leader), task->group_leader->comm);
@@ -389,14 +406,25 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 		/* Hashed under the lock, so the table still holds its reference */
 		refcount_inc(&existing->refs);
 		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		put_pid(parent_tgid);
 		put_pid(proc->pid);
 		kfree(proc);
 		return existing;
+	}
+	if (parent_tgid) {
+		parent_obj = gb_ps_find_pid(true, parent_tgid);
+		if (parent_obj && parent_obj->primary_token) {
+			inherited_tok = parent_obj->primary_token;
+			gb_ob_reference(inherited_tok);
+			proc->primary_token = inherited_tok;
+			proc->session_id = parent_obj->session_id;
+		}
 	}
 	proc->pid_hashed = true;
 	hash_add_rcu(gb_ps_by_tgid, &proc->by_pid, (unsigned long)tgid);
 	hash_add_rcu(gb_ps_by_body, &proc->by_body, (unsigned long)proc->body);
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	put_pid(parent_tgid);
 
 	gb_ps_maybe_reap();
 	return proc;
@@ -902,9 +930,134 @@ u32 gb_ps_process_session_id(PEPROCESS process)
 	rcu_read_lock();
 	obj = gb_ps_from_body(process);
 	if (obj && obj->is_process)
-		session = obj->session_id;
+		session = READ_ONCE(obj->session_id);
 	rcu_read_unlock();
 	return session;
+}
+
+void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process)
+		WRITE_ONCE(obj->session_id, session_id);
+	rcu_read_unlock();
+}
+
+PVOID gb_ps_get_primary_token(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+	PVOID tok = NULL;
+	unsigned long flags;
+
+	if (!process)
+		return NULL;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && obj->primary_token) {
+		tok = obj->primary_token;
+		gb_ob_reference(tok);
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return tok;
+}
+
+bool gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token)
+{
+	struct gb_ps_object *obj;
+	bool installed = false;
+	unsigned long flags;
+
+	if (!process || !token)
+		return false;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && !obj->primary_token) {
+		gb_ob_reference(token);
+		obj->primary_token = token;
+		installed = true;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return installed;
+}
+
+void gb_ps_set_primary_token(PEPROCESS process, PVOID token)
+{
+	struct gb_ps_object *obj;
+	PVOID old = NULL;
+	unsigned long flags;
+
+	if (!process)
+		return;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process) {
+		old = obj->primary_token;
+		if (token)
+			gb_ob_reference(token);
+		obj->primary_token = token;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (old)
+		gb_ob_dereference(old);
+}
+
+PVOID gb_ps_get_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
+				    BOOLEAN *effective_only, u32 *level)
+{
+	struct gb_ps_object *obj;
+	PVOID tok = NULL;
+	unsigned long flags;
+
+	if (!thread)
+		return NULL;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process && obj->impersonation_token) {
+		tok = obj->impersonation_token;
+		gb_ob_reference(tok);
+		if (copy_on_open)
+			*copy_on_open = obj->imp_copy_on_open ? 1 : 0;
+		if (effective_only)
+			*effective_only = obj->imp_effective_only ? 1 : 0;
+		if (level)
+			*level = obj->impersonation_level;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return tok;
+}
+
+void gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_on_open,
+				   BOOLEAN effective_only, u32 level)
+{
+	struct gb_ps_object *obj;
+	PVOID old = NULL;
+	unsigned long flags;
+
+	if (!thread)
+		return;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process) {
+		old = obj->impersonation_token;
+		if (token) {
+			gb_ob_reference(token);
+			obj->impersonation_token = token;
+			obj->imp_copy_on_open = copy_on_open != 0;
+			obj->imp_effective_only = effective_only != 0;
+			obj->impersonation_level = level;
+		} else {
+			obj->impersonation_token = NULL;
+			obj->imp_copy_on_open = false;
+			obj->imp_effective_only = false;
+			obj->impersonation_level = 0;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (old)
+		gb_ob_dereference(old);
 }
 
 /* ---- PsTls: kernel thread-local storage slots ---- */
