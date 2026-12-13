@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises the Stage K6c Kernel ALPC subsystem of glassbone.ko:
+ *   - ALPC Port first-class Object Manager type (NtQueryObject == "ALPC Port")
+ *   - Cross-process NtAlpcCreatePort / NtAlpcConnectPort / NtAlpcAcceptConnectPort
+ *   - Synchronous & asynchronous NtAlpcSendWaitReceivePort + PortContext / MessageContext
+ *   - Direct completion delivery to K6b kernel IoCompletion port
+ *   - Cross-process shmem section views (NtAlpcCreatePortSection / NtAlpcCreateSectionView
+ *     / ALPC_MESSAGE_VIEW_ATTRIBUTE / NtAlpcDeleteSectionView / NtAlpcDeletePortSection)
+ *   - Native Ring-0 NtAlpcOpenSenderProcess, NtAlpcOpenSenderThread,
+ *     NtAlpcImpersonateClientOfPort, and NtAlpcQueryInformationMessage(SID)
+ *   - Built-in kernel \PowerPort & \SeRmCommandPort
+ *
+ * Build: cc -O2 -Wall -Wextra -I../../include -o alpc_services alpc_services.c
+ */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <linux/types.h>
+#include "glassbone_uapi.h"
+
+#define STATUS_SUCCESS              0
+#define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
+
+#define ALPC_MSGFLG_SYNC_REQUEST    0x00020000U
+#define ALPC_ATTR_VIEW              0x40000000U
+#define ALPC_ATTR_CONTEXT           0x20000000U
+
+struct ustr {
+	uint16_t len;
+	uint16_t max_len;
+	uint32_t pad;
+	uint64_t buf;
+};
+
+struct oattr {
+	uint32_t length;
+	uint32_t pad0;
+	uint64_t root;
+	uint64_t name;
+	uint32_t attrs;
+	uint32_t pad1;
+	uint64_t sd;
+	uint64_t sqos;
+};
+
+struct port_msg {
+	uint16_t data_len;
+	uint16_t total_len;
+	uint16_t type;
+	uint16_t data_info_off;
+	uint64_t pid;
+	uint64_t tid;
+	uint32_t msg_id;
+	uint32_t pad0;
+	uint32_t cb_id;
+	uint32_t pad1;
+};
+
+struct attr_hdr {
+	uint32_t allocated;
+	uint32_t valid;
+};
+
+struct view_attr {
+	uint32_t flags;
+	uint32_t pad;
+	uint64_t section_handle;
+	uint64_t view_base;
+	uint64_t view_size;
+};
+
+struct ctx_attr {
+	uint64_t port_ctx;
+	uint64_t msg_ctx;
+	uint32_t seq;
+	uint32_t msg_id;
+	uint32_t cb_id;
+	uint32_t pad;
+};
+
+struct iosb {
+	int32_t  status;
+	uint32_t pad;
+	uint64_t info;
+};
+
+static int g_fd = -1;
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+	if (cond) { \
+		g_pass++; \
+	} else { \
+		fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
+		g_fail++; \
+	} \
+} while (0)
+
+static int32_t svc_lookup(const char *name)
+{
+	struct gb_service_lookup req;
+
+	memset(&req, 0, sizeof(req));
+	snprintf(req.name, sizeof(req.name), "%s", name);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &req) < 0)
+		return -1;
+	return req.service;
+}
+
+static int32_t svc_call11(int32_t id, const uint64_t a[11])
+{
+	struct gb_service_call req;
+
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)id;
+	memcpy(req.args, a, 11 * sizeof(uint64_t));
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return (int32_t)0xC0000001;
+	return req.nt_status;
+}
+
+static void close_handle(uint64_t h)
+{
+	struct gb_handle_op op;
+
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_CLOSE;
+	op.handle = h;
+	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
+}
+
+static void make_ustr(struct ustr *u, uint16_t *wbuf, const char *s)
+{
+	size_t n = strlen(s), i;
+
+	for (i = 0; i < n; i++)
+		wbuf[i] = (uint16_t)(unsigned char)s[i];
+	wbuf[n] = 0;
+	u->len = (uint16_t)(n * 2);
+	u->max_len = (uint16_t)((n + 1) * 2);
+	u->pad = 0;
+	u->buf = (uint64_t)(uintptr_t)wbuf;
+}
+
+static int ustr_eq(const struct ustr *u, const char *s)
+{
+	size_t n = strlen(s), i;
+	const uint16_t *w = (const uint16_t *)(uintptr_t)u->buf;
+
+	if (!w || u->len != n * 2)
+		return 0;
+	for (i = 0; i < n; i++) {
+		if (w[i] != (uint16_t)(unsigned char)s[i])
+			return 0;
+	}
+	return 1;
+}
+
+int main(void)
+{
+	int32_t s_create, s_conn, s_accept, s_swr, s_set_info, s_q_info, s_q_msg;
+	int32_t s_sec_create, s_sec_del, s_view_create, s_view_del;
+	int32_t s_open_proc, s_imp, s_q_obj, s_iocp_create, s_iocp_rm;
+	int32_t s_open_ttok, s_set_thrd;
+
+	g_fd = open("/dev/glassbone", O_RDWR);
+	if (g_fd < 0) {
+		perror("open /dev/glassbone");
+		return 1;
+	}
+
+	s_create      = svc_lookup("NtAlpcCreatePort");
+	s_conn        = svc_lookup("NtAlpcConnectPort");
+	s_accept      = svc_lookup("NtAlpcAcceptConnectPort");
+	s_swr         = svc_lookup("NtAlpcSendWaitReceivePort");
+	s_set_info    = svc_lookup("NtAlpcSetInformation");
+	s_q_info      = svc_lookup("NtAlpcQueryInformation");
+	s_q_msg       = svc_lookup("NtAlpcQueryInformationMessage");
+	s_sec_create  = svc_lookup("NtAlpcCreatePortSection");
+	s_sec_del     = svc_lookup("NtAlpcDeletePortSection");
+	s_view_create = svc_lookup("NtAlpcCreateSectionView");
+	s_view_del    = svc_lookup("NtAlpcDeleteSectionView");
+	s_open_proc   = svc_lookup("NtAlpcOpenSenderProcess");
+	s_imp         = svc_lookup("NtAlpcImpersonateClientOfPort");
+	s_q_obj       = svc_lookup("NtQueryObject");
+	s_iocp_create = svc_lookup("NtCreateIoCompletion");
+	s_iocp_rm     = svc_lookup("NtRemoveIoCompletion");
+	s_open_ttok   = svc_lookup("NtOpenThreadToken");
+	s_set_thrd    = svc_lookup("NtSetInformationThread");
+
+	CHECK(s_create >= 0 && s_conn >= 0 && s_accept >= 0 && s_swr >= 0,
+	      "lookup core ALPC services");
+	CHECK(s_sec_create >= 0 && s_view_create >= 0 && s_open_proc >= 0 && s_imp >= 0,
+	      "lookup section/view/security ALPC services");
+
+	/* 1. Missing port returns OBJECT_NAME_NOT_FOUND */
+	{
+		uint16_t w[64];
+		struct ustr us;
+		uint64_t h = 0;
+		make_ustr(&us, w, "\\RPC Control\\nonexistent_k6c_test");
+		uint64_t a[11] = { (uint64_t)(uintptr_t)&h, (uint64_t)(uintptr_t)&us, 0 };
+		CHECK(svc_call11(s_conn, a) == STATUS_OBJECT_NAME_NOT_FOUND,
+		      "connect to missing port -> STATUS_OBJECT_NAME_NOT_FOUND");
+	}
+
+	/* 2. Built-in kernel \PowerPort accepts and replies STATUS_SUCCESS */
+	{
+		uint16_t w[64];
+		struct ustr us;
+		uint64_t ph = 0;
+		make_ustr(&us, w, "\\PowerPort");
+		uint64_t a[11] = { (uint64_t)(uintptr_t)&ph, (uint64_t)(uintptr_t)&us, 0 };
+		CHECK(svc_call11(s_conn, a) == STATUS_SUCCESS && ph != 0,
+		      "connect to built-in \\PowerPort");
+
+		uint8_t sbuf[64], rbuf[64];
+		memset(sbuf, 0, sizeof(sbuf));
+		memset(rbuf, 0, sizeof(rbuf));
+		struct port_msg *sm = (struct port_msg *)sbuf;
+		sm->data_len = 4;
+		sm->total_len = sizeof(*sm) + 4;
+		sm->type = 1;
+		uint64_t rlen = sizeof(rbuf);
+		uint64_t swa[11] = { ph, ALPC_MSGFLG_SYNC_REQUEST, (uint64_t)(uintptr_t)sbuf, 0,
+				     (uint64_t)(uintptr_t)rbuf, (uint64_t)(uintptr_t)&rlen, 0 };
+		CHECK(svc_call11(s_swr, swa) == STATUS_SUCCESS && rlen == sizeof(*sm) + 4,
+		      "sync request to built-in \\PowerPort succeeds");
+		close_handle(ph);
+	}
+
+	/* 3. Cross-process ALPC server + client + IOCP + shmem View + Impersonate + OpenSender */
+	char pname[96];
+	snprintf(pname, sizeof(pname), "\\RPC Control\\k6c_test_%d", (int)getpid());
+	uint16_t wname[128];
+	struct ustr u_name;
+	make_ustr(&u_name, wname, pname);
+	struct oattr oa;
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = (uint64_t)(uintptr_t)&u_name;
+
+	uint64_t listen_h = 0, iocp_h = 0;
+	{
+		uint64_t a[11] = { (uint64_t)(uintptr_t)&listen_h, (uint64_t)(uintptr_t)&oa, 0 };
+		CHECK(svc_call11(s_create, a) == STATUS_SUCCESS && listen_h != 0,
+		      "NtAlpcCreatePort");
+
+		uint8_t tbuf[256];
+		memset(tbuf, 0, sizeof(tbuf));
+		uint64_t qa[11] = { listen_h, 2, (uint64_t)(uintptr_t)tbuf, sizeof(tbuf), 0 };
+		CHECK(svc_call11(s_q_obj, qa) == STATUS_SUCCESS &&
+		      ustr_eq((struct ustr *)tbuf, "ALPC Port"),
+		      "NtQueryObject(Type) == ALPC Port");
+
+		uint64_t ia[11] = { (uint64_t)(uintptr_t)&iocp_h, 0x001F0003U, 0, 1, 0 };
+		CHECK(svc_call11(s_iocp_create, ia) == STATUS_SUCCESS && iocp_h != 0,
+		      "create IoCompletion for ALPC server");
+
+		uint64_t assoc[2] = { 0xCAFEBABEULL, iocp_h };
+		uint64_t sa[11] = { listen_h, 2, (uint64_t)(uintptr_t)assoc, sizeof(assoc), 0 };
+		CHECK(svc_call11(s_set_info, sa) == STATUS_SUCCESS,
+		      "NtAlpcSetInformation(AssociateCompletionPort)");
+	}
+
+	pid_t cpid = fork();
+	if (cpid == 0) {
+		int cfd = open("/dev/glassbone", O_RDWR);
+		if (cfd < 0)
+			_exit(10);
+		g_fd = cfd;
+
+		uint64_t ch = 0;
+		uint8_t cmsg[128];
+		memset(cmsg, 0, sizeof(cmsg));
+		struct port_msg *cm = (struct port_msg *)cmsg;
+		memcpy(cmsg + sizeof(*cm), "HELLO", 6);
+		cm->data_len = 6;
+		cm->total_len = sizeof(*cm) + 6;
+		uint64_t clen = sizeof(cmsg);
+		uint64_t ca[11] = { (uint64_t)(uintptr_t)&ch, (uint64_t)(uintptr_t)&u_name,
+				    0, 0, 0, 0, (uint64_t)(uintptr_t)cmsg,
+				    (uint64_t)(uintptr_t)&clen, 0, 0, 0 };
+		if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !ch)
+			_exit(11);
+		if (strcmp((char *)(cmsg + sizeof(*cm)), "WELCOME") != 0)
+			_exit(12);
+
+		/* Allocate shmem port section + view and send large payload in view! */
+		uint64_t sec_h = 0, sec_sz = 0;
+		uint64_t sa[11] = { ch, 0, 0, 8192, (uint64_t)(uintptr_t)&sec_h,
+				    (uint64_t)(uintptr_t)&sec_sz, 0 };
+		if (svc_call11(s_sec_create, sa) != STATUS_SUCCESS || !sec_h)
+			_exit(13);
+
+		struct view_attr va;
+		memset(&va, 0, sizeof(va));
+		va.section_handle = sec_h;
+		va.view_size = 8192;
+		uint64_t vca[11] = { ch, 0, (uint64_t)(uintptr_t)&va, 0 };
+		if (svc_call11(s_view_create, vca) != STATUS_SUCCESS || !va.view_base)
+			_exit(14);
+		memcpy((void *)(uintptr_t)va.view_base, "SHMEM-ZERO-COPY-K6C", 20);
+
+		/* Sync request carrying both inline payload and ALPC_DATA_VIEW_ATTR */
+		uint8_t sbuf[128], rbuf[128];
+		uint8_t sattr[8 + sizeof(struct view_attr) + sizeof(struct ctx_attr)];
+		memset(sbuf, 0, sizeof(sbuf));
+		memset(rbuf, 0, sizeof(rbuf));
+		memset(sattr, 0, sizeof(sattr));
+		struct port_msg *sm = (struct port_msg *)sbuf;
+		memcpy(sbuf + sizeof(*sm), "PING", 5);
+		sm->data_len = 5;
+		sm->total_len = sizeof(*sm) + 5;
+		sm->type = 1;
+
+		struct attr_hdr *sh = (struct attr_hdr *)sattr;
+		sh->allocated = ALPC_ATTR_VIEW | ALPC_ATTR_CONTEXT;
+		sh->valid = ALPC_ATTR_VIEW | ALPC_ATTR_CONTEXT;
+		struct view_attr *sv = (struct view_attr *)(sattr + 8);
+		*sv = va;
+		struct ctx_attr *sc = (struct ctx_attr *)(sattr + 8 + sizeof(struct view_attr));
+		sc->msg_ctx = 0x99887766ULL;
+
+		uint64_t rlen = sizeof(rbuf);
+		uint64_t swa[11] = { ch, ALPC_MSGFLG_SYNC_REQUEST, (uint64_t)(uintptr_t)sbuf,
+				     (uint64_t)(uintptr_t)sattr, (uint64_t)(uintptr_t)rbuf,
+				     (uint64_t)(uintptr_t)&rlen, 0, 0 };
+		if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+			_exit(15);
+		if (strcmp((char *)(rbuf + sizeof(*sm)), "PONG-OK") != 0)
+			_exit(16);
+
+		uint64_t vda[11] = { ch, 0, va.view_base, 0 };
+		svc_call11(s_view_del, vda);
+		uint64_t sda[11] = { ch, 0, sec_h, 0 };
+		svc_call11(s_sec_del, sda);
+		close_handle(ch);
+		close(cfd);
+		_exit(0);
+	}
+
+	/* Server receives completion notification on IoCompletion for LPC_CONNECTION_REQUEST */
+	uint64_t ck = 0, ca_ctx = 0;
+	struct iosb io;
+	int64_t to_3s = -30000000LL;
+	{
+		uint64_t ra[11] = { iocp_h, (uint64_t)(uintptr_t)&ck,
+				    (uint64_t)(uintptr_t)&ca_ctx, (uint64_t)(uintptr_t)&io,
+				    (uint64_t)(uintptr_t)&to_3s, 0 };
+		CHECK(svc_call11(s_iocp_rm, ra) == STATUS_SUCCESS && ck == 0xCAFEBABEULL,
+		      "LPC_CONNECTION_REQUEST posted completion to kernel IoCompletion");
+	}
+
+	uint8_t rbuf[256];
+	uint64_t rlen = sizeof(rbuf);
+	memset(rbuf, 0, sizeof(rbuf));
+	{
+		uint64_t swa[11] = { listen_h, 0, 0, 0, (uint64_t)(uintptr_t)rbuf,
+				     (uint64_t)(uintptr_t)&rlen, 0, (uint64_t)(uintptr_t)&to_3s };
+		struct port_msg *rm = (struct port_msg *)rbuf;
+		CHECK(svc_call11(s_swr, swa) == STATUS_SUCCESS && (rm->type & 0xFF) == 10 &&
+		      rm->pid == (uint64_t)cpid && strcmp((char *)(rbuf + sizeof(*rm)), "HELLO") == 0,
+		      "server received LPC_CONNECTION_REQUEST with child PID and HELLO");
+	}
+
+	/* Accept connection with PortContext = 0x12345678 and reply "WELCOME" */
+	uint64_t srv_comm_h = 0;
+	{
+		struct port_msg *rm = (struct port_msg *)rbuf;
+		memcpy(rbuf + sizeof(*rm), "WELCOME", 8);
+		rm->data_len = 8;
+		rm->total_len = sizeof(*rm) + 8;
+		uint64_t aa[11] = { (uint64_t)(uintptr_t)&srv_comm_h, listen_h, 0, 0, 0,
+				    0x12345678ULL, (uint64_t)(uintptr_t)rbuf, 0, 1 };
+		CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && srv_comm_h != 0,
+		      "NtAlpcAcceptConnectPort");
+
+		uint8_t qinfo[16];
+		memset(qinfo, 0, sizeof(qinfo));
+		uint64_t qa[11] = { srv_comm_h, 0, (uint64_t)(uintptr_t)qinfo, sizeof(qinfo), 0 };
+		CHECK(svc_call11(s_q_info, qa) == STATUS_SUCCESS &&
+		      *(uint64_t *)(qinfo + 8) == 0x12345678ULL,
+		      "NtAlpcQueryInformation returns PortContext");
+	}
+
+	/* Server receives completion on IoCompletion for client's PING + shmem View! */
+	{
+		uint64_t ra[11] = { iocp_h, (uint64_t)(uintptr_t)&ck,
+				    (uint64_t)(uintptr_t)&ca_ctx, (uint64_t)(uintptr_t)&io,
+				    (uint64_t)(uintptr_t)&to_3s, 0 };
+		CHECK(svc_call11(s_iocp_rm, ra) == STATUS_SUCCESS && ck == 0xCAFEBABEULL,
+		      "client request posted completion to kernel IoCompletion");
+	}
+
+	uint8_t rattr[8 + sizeof(struct view_attr) + sizeof(struct ctx_attr)];
+	memset(rbuf, 0, sizeof(rbuf));
+	memset(rattr, 0, sizeof(rattr));
+	((struct attr_hdr *)rattr)->allocated = ALPC_ATTR_VIEW | ALPC_ATTR_CONTEXT;
+	rlen = sizeof(rbuf);
+	{
+		uint64_t swa[11] = { listen_h, 0, 0, 0, (uint64_t)(uintptr_t)rbuf,
+				     (uint64_t)(uintptr_t)&rlen, (uint64_t)(uintptr_t)rattr,
+				     (uint64_t)(uintptr_t)&to_3s };
+		struct port_msg *rm = (struct port_msg *)rbuf;
+		struct attr_hdr *rh = (struct attr_hdr *)rattr;
+		struct view_attr *rv = (struct view_attr *)(rattr + 8);
+		struct ctx_attr *rc = (struct ctx_attr *)(rattr + 8 + sizeof(struct view_attr));
+
+		CHECK(svc_call11(s_swr, swa) == STATUS_SUCCESS &&
+		      strcmp((char *)(rbuf + sizeof(*rm)), "PING") == 0,
+		      "server received PING request");
+		CHECK((rh->valid & ALPC_ATTR_CONTEXT) && rc->port_ctx == 0x12345678ULL,
+		      "received ALPC_CONTEXT_ATTR carries PortContext");
+		CHECK((rh->valid & ALPC_ATTR_VIEW) && rv->view_base != 0 &&
+		      strcmp((char *)(uintptr_t)rv->view_base, "SHMEM-ZERO-COPY-K6C") == 0,
+		      "received ALPC_DATA_VIEW_ATTR mapped child's exact shmem pages!");
+
+		/* Real Ring-0 NtAlpcOpenSenderProcess, NtAlpcImpersonateClientOfPort, QuerySID */
+		uint64_t sproc_h = 0;
+		uint64_t opa[11] = { (uint64_t)(uintptr_t)&sproc_h, listen_h,
+				     (uint64_t)(uintptr_t)rbuf, 0, 0x0400U, 0 };
+		CHECK(svc_call11(s_open_proc, opa) == STATUS_SUCCESS && sproc_h != 0,
+		      "NtAlpcOpenSenderProcess opens real kernel Process handle");
+		close_handle(sproc_h);
+
+		uint8_t sid[68];
+		uint32_t sid_len = 0;
+		uint64_t qma[11] = { listen_h, (uint64_t)(uintptr_t)rbuf, 0,
+				     (uint64_t)(uintptr_t)sid, sizeof(sid),
+				     (uint64_t)(uintptr_t)&sid_len };
+		CHECK(svc_call11(s_q_msg, qma) == STATUS_SUCCESS && sid_len >= 12 && sid[0] == 1,
+		      "NtAlpcQueryInformationMessage(SID) returns real sender SID");
+
+		uint64_t impa[11] = { listen_h, (uint64_t)(uintptr_t)rbuf, 0 };
+		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
+		      "NtAlpcImpersonateClientOfPort impersonates sender token");
+		uint64_t ttok = 0;
+		uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1,
+				     (uint64_t)(uintptr_t)&ttok, 0 };
+		CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
+		      "NtOpenThreadToken succeeds during ALPC client impersonation");
+		close_handle(ttok);
+		uint64_t z = 0;
+		uint64_t rva[11] = { (uint64_t)-2LL, 5, (uint64_t)(uintptr_t)&z, sizeof(z), 0 };
+		svc_call11(s_set_thrd, rva);
+
+		/* Unmap receiver view + send reply "PONG-OK" */
+		if (rv->view_base) {
+			uint64_t vda[11] = { listen_h, 0, rv->view_base, 0 };
+			svc_call11(s_view_del, vda);
+		}
+		memcpy(rbuf + sizeof(*rm), "PONG-OK", 8);
+		rm->data_len = 8;
+		rm->total_len = sizeof(*rm) + 8;
+		uint64_t repa[11] = { listen_h, 0, (uint64_t)(uintptr_t)rbuf, 0, 0, 0, 0, 0 };
+		CHECK(svc_call11(s_swr, repa) == STATUS_SUCCESS, "server replies PONG-OK");
+	}
+
+	int wst = 0;
+	waitpid(cpid, &wst, 0);
+	CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "child ALPC client exited cleanly (0)");
+
+	close_handle(srv_comm_h);
+	close_handle(listen_h);
+	close_handle(iocp_h);
+	close(g_fd);
+	printf("alpc_services: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail ? 1 : 0;
+}

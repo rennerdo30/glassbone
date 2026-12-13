@@ -3162,6 +3162,45 @@ NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len)
 	return STATUS_SUCCESS;
 }
 
+size_t gb_se_copy_token_user_sid(PVOID token, u8 *out, size_t cap)
+{
+	struct gb_se_token *tok = token;
+	size_t len = 0;
+
+	if (!tok || !gb_ob_is_object(tok))
+		return 0;
+	down_read(&tok->lock);
+	len = tok->user.len;
+	if (out && cap >= len && len > 0)
+		memcpy(out, tok->user.bytes, len);
+	up_read(&tok->lock);
+	return len;
+}
+
+NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level)
+{
+	struct gb_se_token *src = token;
+	struct gb_se_token *imp = NULL;
+	PETHREAD cur = gb_ps_current_thread();
+	NTSTATUS st;
+
+	if (!cur)
+		return STATUS_INVALID_HANDLE;
+	if (!src || !gb_ob_is_object(src))
+		return STATUS_NO_TOKEN;
+	if (src->token_type == GB_TOKEN_IMPERSONATION) {
+		gb_ps_set_impersonation_token(cur, src, 0, 0,
+					      min_t(u32, level, src->impersonation_level));
+		return STATUS_SUCCESS;
+	}
+	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level, false, &imp);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ps_set_impersonation_token(cur, imp, 0, 0, level);
+	gb_ob_dereference(imp);
+	return STATUS_SUCCESS;
+}
+
 /* ---- Module init / exit ---- */
 
 int gb_se_init(void)

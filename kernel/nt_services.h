@@ -140,4 +140,28 @@ NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a);
 NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a);
 NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a);
 
+/* ALPC ports and cross-process messaging (nt_alpc.c) */
+NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a);
+NTSTATUS gb_svc_NtAlpcConnectPort(const u64 *a);
+NTSTATUS gb_svc_NtAlpcConnectPortEx(const u64 *a);
+NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a);
+NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a);
+NTSTATUS gb_svc_NtAlpcSetInformation(const u64 *a);
+NTSTATUS gb_svc_NtAlpcQueryInformation(const u64 *a);
+NTSTATUS gb_svc_NtAlpcQueryInformationMessage(const u64 *a);
+NTSTATUS gb_svc_NtAlpcDisconnectPort(const u64 *a);
+NTSTATUS gb_svc_NtAlpcCreatePortSection(const u64 *a);
+NTSTATUS gb_svc_NtAlpcDeletePortSection(const u64 *a);
+NTSTATUS gb_svc_NtAlpcCreateSectionView(const u64 *a);
+NTSTATUS gb_svc_NtAlpcDeleteSectionView(const u64 *a);
+NTSTATUS gb_svc_NtAlpcCreateSecurityContext(const u64 *a);
+NTSTATUS gb_svc_NtAlpcDeleteSecurityContext(const u64 *a);
+NTSTATUS gb_svc_NtAlpcRevokeSecurityContext(const u64 *a);
+NTSTATUS gb_svc_NtAlpcCreateResourceReserve(const u64 *a);
+NTSTATUS gb_svc_NtAlpcDeleteResourceReserve(const u64 *a);
+NTSTATUS gb_svc_NtAlpcCancelMessage(const u64 *a);
+NTSTATUS gb_svc_NtAlpcOpenSenderProcess(const u64 *a);
+NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a);
+NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */
