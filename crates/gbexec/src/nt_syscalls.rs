@@ -41,6 +41,7 @@ mod kernel_alpc;
 mod kernel_iocp;
 mod kernel_ps;
 mod kernel_registry;
+mod kernel_section;
 mod kernel_security;
 mod kernel_sync;
 mod kernel_wnf;
@@ -10138,6 +10139,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         return st;
     }
     if let Some(st) = kernel_alpc::try_dispatch(name, args) {
+        return st;
+    }
+    if let Some(st) = kernel_section::try_dispatch(name, args) {
         return st;
     }
     match name {

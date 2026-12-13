@@ -70,7 +70,7 @@ for csrss. The stages without that dependency go first:
 
 1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
    namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
-2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done).
+2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7a kernel Section objects and mapped views (done; K7b File objects next).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
 ### K5: the configuration manager
@@ -206,6 +206,26 @@ for csrss. The stages without that dependency go first:
   (`\PowerPort`) ports. `gbexec` routes all `NtAlpc*` syscalls and deferred worker-factory
   ALPC sends to `glassbone.ko` (`nt_syscalls/kernel_alpc.rs`). `lsass.exe`, `services.exe`,
   `sc.exe`, and all 7 running Windows 11 services communicate purely over Ring-0 kernel ALPC.
+
+### K7a: sections and mapped views
+
+- `nt_section.c` registers the real Object Manager `Section` type (`MmSectionObjectType`,
+  exported directly to Ring-0 drivers alongside `LpcPortObjectType` -> `gb_alpc_port_type`)
+  and implements anonymous and named pagefile-backed sections over kernel shmem
+  (`shmem_file_setup`), automatically unlinking named sections when their last handle closes
+  so leftover shared sections (such as `rpcss`'s ROT hint table) never leak across runs.
+- Exposes `NtCreateSection[Ex]`, `NtOpenSection`, `NtMapViewOfSection[Ex]` (64KB allocation
+  granularity via `vm_mmap`/`vm_munmap`, `PAGE_WRITECOPY` via `MAP_PRIVATE`),
+  `NtUnmapViewOfSection[Ex]` (including `MEM_PRESERVE_PLACEHOLDER` and interior-address unmap),
+  `NtQuerySection`, `NtExtendSection` (`vfs_truncate`), and `NtAreMappedFilesTheSame`.
+- Connects directly into `NtAlpcCreatePortSection` (`gb_section_ref_file`) so ALPC port
+  sections accept real kernel `Section` handles, wires `MmCreateSection` /
+  `MmMapViewInSystemSpace` / `MmMapViewInSessionSpace` / `MmUnmapViewInSystemSpace`, and
+  cleans per-process view records in `gb_ps_teardown_handles`.
+- `gbexec` routes pagefile-backed section creation, named section open, and all view/query/
+  extend calls on kernel section handles to `glassbone.ko` (`nt_syscalls/kernel_section.rs`),
+  keeping `SEC_IMAGE` PE loading and pre-csrss/WoW64 sections (`KnownDlls32`, `SharedSection`)
+  on `gbexec`. `lsass.exe`, `services.exe`, and all 7 running Windows 11 services run on it.
 
 ### Event tracing
 
