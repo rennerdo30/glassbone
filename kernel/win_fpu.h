@@ -38,5 +38,6 @@ void gb_wfpu_exit_module(void);
 
 void gb_wfpu_enter(struct gb_wfpu_frame *frame);
 void gb_wfpu_leave(struct gb_wfpu_frame *frame);
+void gb_wfpu_unwind_current(void);
 
 #endif /* _GLASSBONE_WIN_FPU_H */

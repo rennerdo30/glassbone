@@ -55,6 +55,8 @@
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_services.h"
+#include "nt_win32k_exports.h"
+#include "win_fpu.h"
 #include "driver_host.h"
 
 /* Portable Linux 6.x / 7.x timer helpers */
@@ -2166,7 +2168,15 @@ static NTSTATUS NTAPI nt_PsTerminateSystemThread(NTSTATUS exit_status)
 		gb_sthread_put(st);
 	}
 
+	gb_wfpu_unwind_current();
 	kthread_complete_and_exit(NULL, (long)exit_status);
+}
+
+static void gb_maybe_terminate_stopping_kthread(NTSTATUS status)
+{
+	if (status == STATUS_ALERTED && (current->flags & PF_KTHREAD) &&
+	    kthread_should_stop())
+		nt_PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 /* ---------------- Time, IRQL, Spinlocks, Events, Mutexes, ERESOURCE, Timers, DPCs ---------------- */
@@ -2768,9 +2778,13 @@ static NTSTATUS NTAPI nt_KeDelayExecutionThread(KPROCESSOR_MODE wait_mode,
 						BOOLEAN alertable,
 						PLARGE_INTEGER interval)
 {
+	NTSTATUS st;
+
 	if (!interval)
 		return STATUS_INVALID_PARAMETER;
-	return gb_ke_delay(wait_mode, alertable != 0, interval->QuadPart);
+	st = gb_ke_delay(wait_mode, alertable != 0, interval->QuadPart);
+	gb_maybe_terminate_stopping_kthread(st);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
@@ -2779,6 +2793,8 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 					       BOOLEAN alertable,
 					       PLARGE_INTEGER timeout)
 {
+	NTSTATUS st;
+
 	(void)wait_reason;
 	if (!object)
 		return STATUS_INVALID_PARAMETER;
@@ -2792,8 +2808,10 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 				    timeout ? timeout->QuadPart : 0LL);
 	}
 
-	return gb_ke_wait(1, &object, WaitAny, wait_mode, alertable != 0,
-			  timeout ? &timeout->QuadPart : NULL);
+	st = gb_ke_wait(1, &object, WaitAny, wait_mode, alertable != 0,
+			timeout ? &timeout->QuadPart : NULL);
+	gb_maybe_terminate_stopping_kthread(st);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
@@ -2805,14 +2823,18 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 						  PLARGE_INTEGER timeout,
 						  PVOID wait_block_array)
 {
+	NTSTATUS st;
+
 	(void)wait_reason;
 	(void)wait_block_array;
 
 	if (count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS || !objects)
 		return STATUS_INVALID_PARAMETER;
 
-	return gb_ke_wait(count, objects, wait_type, wait_mode, alertable != 0,
-			  timeout ? &timeout->QuadPart : NULL);
+	st = gb_ke_wait(count, objects, wait_type, wait_mode, alertable != 0,
+			timeout ? &timeout->QuadPart : NULL);
+	gb_maybe_terminate_stopping_kthread(st);
+	return st;
 }
 
 /* ---------------- RTL String, Version, Random, Registry & Memory Helpers ---------------- */
@@ -13605,8 +13627,18 @@ static NTSTATUS NTAPI nt_ZwMakeTemporaryObject(HANDLE h)
 
 static NTSTATUS NTAPI nt_ZwLoadDriver(PUNICODE_STRING drv_svc_name)
 {
-	(void)drv_svc_name;
-	return STATUS_NOT_SUPPORTED;
+	char path_a[256];
+	const char *leaf;
+	const char *p;
+
+	if (!drv_svc_name || gb_utf16_to_ascii(drv_svc_name, path_a, sizeof(path_a)) <= 0)
+		return STATUS_INVALID_PARAMETER;
+	leaf = path_a;
+	for (p = path_a; *p; p++) {
+		if (*p == '\\' || *p == '/')
+			leaf = p + 1;
+	}
+	return gb_host_init_driver_by_name(leaf, drv_svc_name);
 }
 
 static NTSTATUS NTAPI nt_ZwUnloadDriver(PUNICODE_STRING drv_svc_name)
@@ -16013,6 +16045,8 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,
+	&gb_win32k_rt_export_table,
+	&gb_win32k_export_table,
 };
 
 /* The subsystem tables come first: they replace the older implementations in this file. */
@@ -16227,9 +16261,26 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
+	rc = gb_win32k_exports_init();
+	if (rc) {
+		gb_etw_exit();
+		gb_cm_exit();
+		gb_section_exit();
+		gb_file_exit();
+		gb_alpc_exit();
+		gb_iocp_exit();
+		gb_se_exit();
+		gb_ke_obj_exit();
+		gb_ps_types_exit();
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
+		return rc;
+	}
 	gb_ps_initial_system_process = gb_ps_system_process();
 	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	if (!gb_dpc_wq) {
+		gb_win32k_exports_exit();
 		gb_etw_exit();
 		gb_cm_exit();
 		gb_section_exit();
@@ -16443,6 +16494,7 @@ void gb_nt_exports_exit(void)
 	}
 
 	gb_ps_initial_system_process = NULL;
+	gb_win32k_exports_exit();
 	gb_section_exit();
 	gb_file_exit();
 	gb_alpc_exit();

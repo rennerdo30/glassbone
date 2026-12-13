@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Win32k / dxgkrnl / cng / msrpc Ring-0 NT kernel exports and runtime
+ * subsystems (docs/WIN32K.md, Milestone 2).
+ */
+#ifndef _GLASSBONE_NT_WIN32K_EXPORTS_H
+#define _GLASSBONE_NT_WIN32K_EXPORTS_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+#include "nt_exports.h"
+
+int  gb_win32k_exports_init(void);
+void gb_win32k_exports_exit(void);
+void gb_win32k_kwnf_exit(void);
+
+/* Real Win32k Object Manager types */
+extern POBJECT_TYPE gb_ex_window_station_type;
+extern POBJECT_TYPE gb_ex_desktop_type;
+extern POBJECT_TYPE gb_ex_composition_type;
+extern POBJECT_TYPE gb_ex_core_messaging_type;
+extern POBJECT_TYPE gb_ex_activation_type;
+extern POBJECT_TYPE gb_ex_raw_input_manager_type;
+
+/* Real W32 SSDT registered via KeAddSystemServiceTable (Milestone 3 ready) */
+struct gb_w32_service_table {
+	PVOID base;
+	PVOID count;
+	ULONG limit;
+	UCHAR *number;
+	bool registered;
+};
+
+extern struct gb_w32_service_table gb_w32_ssdt[4];
+
+/* Runtime exports implemented in nt_win32k_rt.c */
+extern const struct gb_export_table gb_win32k_rt_export_table;
+
+/* Remaining Win32k/HAL/Zw/PoFx/Io/Se/Rtl exports implemented in nt_win32k_exports.c */
+extern const struct gb_export_table gb_win32k_export_table;
+
+/* Assembly IEEE-754 sqrt thunks in win64_call.S */
+extern void gb_win_sqrt(void);
+extern void gb_win_sqrtf(void);
+
+#endif /* _GLASSBONE_NT_WIN32K_EXPORTS_H */

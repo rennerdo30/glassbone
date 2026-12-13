@@ -11,6 +11,7 @@
  */
 #include <linux/linkage.h>
 #include <asm/nospec-branch.h>
+#include <asm/ibt.h>
 
 	.text
 
@@ -56,3 +57,20 @@ SYM_FUNC_START(gb_win64_call6_raw)
 	popq	%rbp
 	RET
 SYM_FUNC_END(gb_win64_call6_raw)
+
+/*
+ * Win64 math exports (called from Windows PE64 drivers while FPU/SSE is active):
+ *   double sqrt(double x)  : %xmm0 -> %xmm0
+ *   float  sqrtf(float x)  : %xmm0 -> %xmm0
+ */
+SYM_FUNC_START(gb_win_sqrt)
+	ENDBR
+	sqrtsd	%xmm0, %xmm0
+	RET
+SYM_FUNC_END(gb_win_sqrt)
+
+SYM_FUNC_START(gb_win_sqrtf)
+	ENDBR
+	sqrtss	%xmm0, %xmm0
+	RET
+SYM_FUNC_END(gb_win_sqrtf)

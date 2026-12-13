@@ -333,9 +333,10 @@ static void NTAPI ps_PsEstablishWin32Callouts(PVOID callouts)
 }
 
 /* Windows bugchecks here (win32k is never unloaded); glassbone can unload it. */
-static void NTAPI ps_PsUnEstablishWin32Callouts(void)
+static BOOLEAN NTAPI ps_PsUnEstablishWin32Callouts(void)
 {
 	WRITE_ONCE(gb_ps_win32_callouts, NULL);
+	return 1;
 }
 
 /* ---- Kernel TLS ---- */

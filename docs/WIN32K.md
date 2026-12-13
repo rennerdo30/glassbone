@@ -50,11 +50,18 @@ the real drivers of the set.
 
 ## Milestones
 
-1. Driver-set loader in glassbone.ko (closure loading, cross-image imports, API sets,
+1. **Done** — Driver-set loader in glassbone.ko (closure loading, cross-image imports, API sets,
    complete unresolved-import report).
-2. The missing ntoskrnl/HAL exports, until every driver of the set reaches and passes its
-   DriverEntry / DllInitialize.
-3. win32k service table and syscall forwarding from gbexec; W32 callouts; GUI thread
+2. **Done** — The missing ntoskrnl/HAL exports (`kernel/nt_win32k_rt.c`, `kernel/nt_win32k_exports.c`,
+   `kernel/win64_call.S`), Session-0 `DriverEntry`/`DllInitialize` execution, `ZwLoadDriver`
+   dispatch for pre-loaded dependency drivers, and clean reverse/kthread teardown on `rmmod`.
+   All 13 images of the Windows 11 `win32k.sys` closure (`msrpc.sys`, `ksecdd.sys`,
+   `werkernel.sys`, `watchdog.sys`, `wmilib.sys`, `dxgkrnl.sys`, `wpprecorder.sys`,
+   `symcryptk.dll`, `cng.sys`, `win32k.sys`, `hidparse.sys`, `win32kbase.sys`, `win32kfull.sys`)
+   bind with **0 unresolved imports**; `msrpc.sys`, `wmilib.sys`, `wpprecorder.sys`, `hidparse.sys`,
+   `dxgkrnl.sys` (creating `\Device\DxgKrnl`), and `win32k.sys` (establishing Win32 callouts)
+   all initialize with `STATUS_SUCCESS` (`0x00000000`) and unload cleanly on `rmmod glassbone`.
+3. **Next** — win32k service table and syscall forwarding from gbexec; W32 callouts; GUI thread
    conversion; `NtUserProcessConnect` (user32's DLL init) succeeds with the real user32.
 4. User-mode callbacks; window creation and the message loop.
 5. Display output: dxgkrnl + display driver, presented on Wayland.

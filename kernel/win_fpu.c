@@ -207,6 +207,22 @@ void gb_wfpu_leave(struct gb_wfpu_frame *frame)
 	}
 }
 
+void gb_wfpu_unwind_current(void)
+{
+	struct gb_wfpu_thread *t;
+
+	if (!gb_wfpu_ready || in_interrupt())
+		return;
+	t = gb_ps_current_wfpu();
+	if (!t || !t->depth)
+		return;
+	preempt_disable();
+	preempt_notifier_unregister(&t->notifier);
+	t->depth = 0;
+	gb_wfpu_set_cpu_busy(false);
+	preempt_enable();
+}
+
 u64 gb_win64_call4(void *fn, u64 a1, u64 a2, u64 a3, u64 a4)
 {
 	struct gb_wfpu_frame frame;

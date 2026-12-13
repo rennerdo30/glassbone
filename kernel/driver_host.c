@@ -27,6 +27,7 @@
 #include "gs_fixup.h"
 #include "pe_loader.h"
 #include "nt_exports.h"
+#include "nt_ps.h"
 #include "nt_services.h"
 
 struct gb_shutdown_entry {
@@ -544,6 +545,93 @@ struct gb_loaded_driver *gb_current_driver(void)
 	if (drv)
 		return drv;
 	return gb_active_drv;
+}
+
+bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry)
+{
+	struct gb_loaded_driver *drv;
+	const char *leaf = name;
+	const char *p;
+	unsigned long flags;
+	bool found = false;
+
+	if (!name || !name[0])
+		return false;
+	for (p = name; *p; p++) {
+		if (*p == '\\' || *p == '/')
+			leaf = p + 1;
+	}
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(drv, &gb_drivers, list) {
+		if (!strcasecmp(drv->name, leaf)) {
+			if (out_base)
+				*out_base = drv->image_base;
+			if (out_size)
+				*out_size = drv->image_size;
+			if (out_entry)
+				*out_entry = drv->entry_rva ?
+					     ((u8 *)drv->image_base + drv->entry_rva) : NULL;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return found;
+}
+
+NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path)
+{
+	struct gb_loaded_driver *drv = NULL, *iter;
+	struct gb_loaded_driver *prev_active;
+	char with_sys[GLASSBONE_MAX_NAME];
+	unsigned long flags;
+	NTSTATUS st;
+
+	if (!svc_name || !svc_name[0])
+		return STATUS_INVALID_PARAMETER;
+
+	snprintf(with_sys, sizeof(with_sys), "%s.sys", svc_name);
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(iter, &gb_drivers, list) {
+		if (!strcasecmp(iter->name, svc_name) || !strcasecmp(iter->name, with_sys)) {
+			drv = iter;
+			break;
+		}
+	}
+	if (!drv) {
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		pr_info("glassbone: ZwLoadDriver('%s'): not loaded\n", svc_name);
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	if (drv->initialized) {
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		return (NTSTATUS)0xC000010EL; /* STATUS_IMAGE_ALREADY_LOADED */
+	}
+	drv->initialized = true;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+
+	if (!drv->drv_obj || !drv->drv_obj->DriverInit)
+		return STATUS_SUCCESS;
+
+	pr_info("glassbone: ZwLoadDriver initializing '%s' (DriverEntry)\n", drv->name);
+	prev_active = gb_active_drv;
+	gb_active_drv = drv;
+	{
+		PETHREAD thr = gb_ps_current_thread();
+		PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
+		PEPROCESS sys_proc = gb_ps_system_process();
+
+		if (thr && sys_proc)
+			gb_ps_set_thread_apc_process(thr, sys_proc);
+		st = (NTSTATUS)gb_win64_call2(drv->drv_obj->DriverInit,
+					      (u64)(uintptr_t)drv->drv_obj,
+					      (u64)(uintptr_t)(reg_path ? reg_path : &drv->reg_path));
+		if (thr && prev_proc)
+			gb_ps_set_thread_apc_process(thr, prev_proc);
+	}
+	gb_active_drv = prev_active;
+	pr_info("glassbone: ZwLoadDriver '%s' returned 0x%08x\n", drv->name, (u32)st);
+	return st;
 }
 
 /*
@@ -1622,6 +1710,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 			rc = -ENOEXEC;
 			goto discard;
 		}
+		sc.drvs[i]->from_image_set = true;
 	}
 	/* 2. Bind every import of every new image; collect all that cannot be bound. */
 	for (i = 0; i < req->entry_count; i++) {
@@ -1676,13 +1765,24 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 			continue;
 		pr_info("glassbone: initializing '%s' (%s)\n", drv->name,
 			entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY ? "DriverEntry" : "DllInitialize");
+		drv->initialized = true;
 		gb_active_drv = drv;
 		mutex_unlock(&gb_host_lock);
-		if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
-			st = (NTSTATUS)gb_win64_call2(init, (u64)(uintptr_t)drv->drv_obj,
-						      (u64)(uintptr_t)&drv->reg_path);
-		else
-			st = (NTSTATUS)gb_win64_call1(init, (u64)(uintptr_t)&drv->reg_path);
+		{
+			PETHREAD thr = gb_ps_current_thread();
+			PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
+			PEPROCESS sys_proc = gb_ps_system_process();
+
+			if (thr && sys_proc)
+				gb_ps_set_thread_apc_process(thr, sys_proc);
+			if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
+				st = (NTSTATUS)gb_win64_call2(init, (u64)(uintptr_t)drv->drv_obj,
+							      (u64)(uintptr_t)&drv->reg_path);
+			else
+				st = (NTSTATUS)gb_win64_call1(init, (u64)(uintptr_t)&drv->reg_path);
+			if (thr && prev_proc)
+				gb_ps_set_thread_apc_process(thr, prev_proc);
+		}
 		mutex_lock(&gb_host_lock);
 		gb_active_drv = NULL;
 		entries[i].nt_status = st;
@@ -2218,22 +2318,50 @@ int gb_driver_host_init(void)
 void gb_driver_host_exit(void)
 {
 	struct gb_loaded_driver *drv, *tmp;
+	LIST_HEAD(unloading);
 	unsigned long flags;
 
 	mutex_lock(&gb_host_lock);
-	list_for_each_entry_safe(drv, tmp, &gb_drivers, list) {
-		spin_lock_irqsave(&gb_registry_lock, flags);
-		list_del(&drv->list);
-		spin_unlock_irqrestore(&gb_registry_lock, flags);
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_splice_init(&gb_drivers, &unloading);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+
+	/*
+	 * Phase 1: run every DriverUnload in reverse load order while all
+	 * imported driver images are still mapped (e.g. win32k -> dxgkrnl ->
+	 * watchdog), attached to the System process (Session 0).
+	 */
+	list_for_each_entry_reverse(drv, &unloading, list) {
+		/*
+		 * System image sets (session/boot driver closures like win32k +
+		 * dxgkrnl) are never dynamically unloaded on NT shutdown; reclaim
+		 * their resources directly in Phase 2 instead.
+		 */
+		if (drv->from_image_set)
+			continue;
 		if (drv->drv_obj && drv->drv_obj->DriverUnload) {
 			PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
+			PETHREAD thr;
+			PEPROCESS prev_proc, sys_proc;
 
 			gb_active_drv = drv;
 			mutex_unlock(&gb_host_lock);
+			thr = gb_ps_current_thread();
+			prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
+			sys_proc = gb_ps_system_process();
+			if (thr && sys_proc)
+				gb_ps_set_thread_apc_process(thr, sys_proc);
 			gb_win64_call1(unload_fn, (u64)(uintptr_t)drv->drv_obj);
+			if (thr && prev_proc)
+				gb_ps_set_thread_apc_process(thr, prev_proc);
 			mutex_lock(&gb_host_lock);
 			gb_active_drv = NULL;
 		}
+	}
+
+	/* Phase 2: unmap and free all driver images once every unload has returned. */
+	list_for_each_entry_safe_reverse(drv, tmp, &unloading, list) {
+		list_del(&drv->list);
 		free_driver_locked(drv);
 	}
 	mutex_unlock(&gb_host_lock);

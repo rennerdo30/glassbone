@@ -46,6 +46,8 @@ struct gb_loaded_driver {
 	u32                exception_rva;
 	u32                exception_size;
 	bool               has_rwx_sections;
+	bool               initialized;
+	bool               from_image_set;
 	bool               unloading;
 	DRIVER_OBJECT     *drv_obj;
 	/* \Registry\Machine\System\CurrentControlSet\Services\<name>, kept for the driver */
@@ -97,6 +99,8 @@ u32 gb_kuser_read_u32(u32 offset);
 
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
+bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry);
+NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);
 
 /* 16-byte stack-aligned Windows x64 (ms_abi) Ring-0 call trampolines (win64_call.S) */
 u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
