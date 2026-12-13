@@ -4501,10 +4501,7 @@ fn main() -> ExitCode {
                     image_path: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
                     command_line: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
                 };
-                let nt_img_path = format!(
-                    "\\Device\\HarddiskVolume1\\{}",
-                    exe.trim_start_matches('/').replace('/', "\\")
-                );
+                let nt_img_path = nt_syscalls::nt_image_path_for_host(&exe);
                 glassbone_uapi::copy_str_to_fixed(&mut reg.image_path, &nt_img_path);
                 let cmdline_str = PROCESS_ARGS
                     .lock()

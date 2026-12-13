@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
+mod kernel_ps;
 mod kernel_registry;
 mod kernel_security;
 mod kernel_sync;
@@ -351,10 +352,14 @@ pub fn resolve_thread_handle_tid(h: u64) -> Option<(u32, bool)> {
     if h == u64::MAX - 1 || h == 0xFFFF_FFFE {
         return Some((cur_tid, true));
     }
-    let tid = with_nt(|st| match st.handles.get(&h) {
-        Some(NtObject::Thread { tid, .. }) => Some(*tid),
-        _ => None,
-    })?;
+    let tid = if let Some(tid) = kernel_ps::kernel_thread_tid(h) {
+        tid
+    } else {
+        with_nt(|st| match st.handles.get(&h) {
+            Some(NtObject::Thread { tid, .. }) => Some(*tid),
+            _ => None,
+        })?
+    };
     Some((tid, tid == cur_tid))
 }
 
@@ -7764,6 +7769,18 @@ fn shm_event_is_set(shm_ptr: usize) -> bool {
     shm_ptr != 0 && unsafe { (*(shm_ptr as *const AtomicU32)).load(Ordering::Acquire) != 0 }
 }
 
+/// Converts a Linux host executable path into its NT `\Device\HarddiskVolume1\...`
+/// image path using the active Windows root directory.
+pub fn nt_image_path_for_host(host: &str) -> String {
+    let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
+    let win32 = host_path_to_win32(host, win_root.as_deref(), &drive_c_dir());
+    if win32.len() >= 2 && win32.as_bytes()[1] == b':' {
+        format!("{VOLUME_DEVICE}{}", &win32[2..])
+    } else {
+        format!("{VOLUME_DEVICE}\\{}", win32.trim_start_matches('\\'))
+    }
+}
+
 /// The Linux pid a process handle names: the pseudo handle (and the legacy 0) is this
 /// process, a Process object its target.
 pub(crate) fn process_handle_pid(h: u64) -> Option<i32> {
@@ -7773,7 +7790,10 @@ pub(crate) fn process_handle_pid(h: u64) -> Option<i32> {
         return Some(unsafe { getpid() });
     }
     if h < NT_HANDLE_BASE {
-        return None;
+        return kernel_ps::kernel_process_pid(h).map(|p| p as i32);
+    }
+    if let Some(pid) = kernel_ps::kernel_process_pid(h) {
+        return Some(pid as i32);
     }
     with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::Process { pid, .. }) => Some(*pid as i32),
@@ -10064,6 +10084,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
     if kernel_security::routes(name, args) {
         return kernel_security::call(name, args);
     }
+    if let Some(st) = kernel_ps::try_dispatch(name, args) {
+        return st;
+    }
     match name {
         // ---- Virtual Memory ----
         "NtAllocateVirtualMemory" => unsafe { handle_nt_alloc_vm(args) },
@@ -11782,6 +11805,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let resolve_proc_pid = |ph: u64| -> Option<u32> {
                 if ph == u64::MAX || ph == 0 {
                     Some(my_pid)
+                } else if let Some(pid) = kernel_ps::kernel_process_pid(ph) {
+                    Some(pid)
                 } else {
                     with_nt(|st| match st.handles.get(&ph) {
                         Some(NtObject::Process { pid, .. }) => Some(*pid),

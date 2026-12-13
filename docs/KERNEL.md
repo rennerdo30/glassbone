@@ -70,7 +70,7 @@ for csrss. The stages without that dependency go first:
 
 1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
    namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
-2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done).
+2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
 ### K5: the configuration manager
@@ -113,6 +113,35 @@ for csrss. The stages without that dependency go first:
   `STATUS_KERNEL_APC` while delivering pending user APCs. Named dispatcher objects under
   gbexec's temporary namespace follow when the namespace directories switch to the kernel.
   `lsass.exe`, `services.exe`, and the `svchost` groups run on it.
+
+### K3: processes and threads
+
+- `nt_ps.c` registers real Object Manager types `Process` (`PsProcessType`) and `Thread`
+  (`PsThreadType`) with standard `PROCESS_GENERIC_MAPPING` / `THREAD_GENERIC_MAPPING` and
+  exports them directly to Ring-0 drivers (`nt_exports.c`). The layout-exact `_EPROCESS` and
+  `_ETHREAD` structures now carry a matching 0x30-byte `_OBJECT_HEADER` and participate
+  natively in `nt_ob.c` handle tables (`NtClose`, `NtDuplicateObject`, `NtQueryObject`),
+  `nt_ke_obj.c` waits (`NtWaitForSingleObject` / `NtWaitForMultipleObjects` woken on exit by
+  the `sched_process_exit` tracepoint), and `nt_se.c` token operations (`NtOpenProcessToken`,
+  `NtOpenThreadToken`, `NtSetInformationProcess(ProcessAccessToken)`,
+  `NtSetInformationThread(ThreadImpersonationToken)`).
+- `nt_ps_svc.c` implements the NT process & thread system services directly against kernel
+  `_EPROCESS` / `_ETHREAD` objects: `NtOpenProcess`, `NtOpenThread`, `NtTerminateProcess`
+  (cross-process termination with 32-bit `ExitStatus` propagation), `NtQueryInformationProcess`
+  (`Basic`, `Times`, `DebugPort`, `HandleCount`, `Session`, `Wow64`, `ImageFileName`,
+  `ImageFileNameWin32`, `DebugObjectHandle`, `DebugFlags`, `Cookie`, `Protection`,
+  `Subsystem`), `NtSetInformationProcess` (`ProcessAccessToken`), `NtQueryInformationThread`
+  (`Basic`, `Times`, `Win32StartAddress`, `IsIoPending`, `IsTerminated`,
+  `ThreadNameInformation`), `NtSetInformationThread` (`Priority`, `BasePriority`,
+  `ImpersonationToken`, `Win32StartAddress`, `IdealProcessor`, `HideFromDebugger`,
+  `ThreadNameInformation`), `NtGetNextProcess`, `NtGetNextThread`, `NtReadVirtualMemory`, and
+  `NtWriteVirtualMemory` (backed by `access_process_vm` with handle access-mask enforcement).
+- `gbexec` routes Stage K3 process/thread syscalls to `glassbone.ko`
+  (`nt_syscalls/kernel_ps.rs`), registers canonical `\Device\HarddiskVolume1\...` image paths
+  via `GLASSBONE_IOC_REGISTER_PROCESS`, and resolves `GB_HANDLE_KIND_KERNEL` Process/Thread
+  handles uniformly in `process_handle_pid`, `resolve_thread_handle_tid`, and
+  `NtDuplicateObject`. `lsass.exe`, `services.exe`, and all 7 running Windows 11 services run
+  on it.
 
 ### K4: security and tokens
 
