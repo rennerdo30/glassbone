@@ -22,6 +22,7 @@
 #include <linux/string.h>
 
 #include "nt_ke.h"
+#include "nt_iocp.h"
 #include "nt_ps.h"
 
 /* 100 ns intervals between 1601-01-01 (NT epoch) and 1970-01-01 (Unix epoch) */
@@ -306,6 +307,7 @@ LONG gb_ke_set_event(PKEVENT event)
 	if (!prev || !ke_list_empty(&event->Header.WaitListHead))
 		ke_satisfy_waiters_locked(&event->Header);
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
+	gb_iocp_on_object_signaled(&event->Header);
 	return prev;
 }
 
@@ -373,6 +375,7 @@ NTSTATUS gb_ke_release_semaphore(PKSEMAPHORE sem, LONG adjustment, LONG *previou
 	if (prev == 0 || !ke_list_empty(&sem->Header.WaitListHead))
 		ke_satisfy_waiters_locked(&sem->Header);
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
+	gb_iocp_on_object_signaled(&sem->Header);
 	return STATUS_SUCCESS;
 }
 
@@ -423,6 +426,9 @@ NTSTATUS gb_ke_release_mutant(PKMUTANT mutant, bool abandon, LONG *previous)
 			mutant->Abandoned = 1;
 			mutant->Header.SignalState = 1;
 			ke_satisfy_waiters_locked(&mutant->Header);
+			spin_unlock_irqrestore(&gb_ke_lock, flags);
+			gb_iocp_on_object_signaled(&mutant->Header);
+			return STATUS_SUCCESS;
 		}
 		spin_unlock_irqrestore(&gb_ke_lock, flags);
 		return STATUS_SUCCESS;
@@ -439,6 +445,9 @@ NTSTATUS gb_ke_release_mutant(PKMUTANT mutant, bool abandon, LONG *previous)
 		ke_list_del(&mutant->MutantListEntry);
 		mutant->OwnerThread = NULL;
 		ke_satisfy_waiters_locked(&mutant->Header);
+		spin_unlock_irqrestore(&gb_ke_lock, flags);
+		gb_iocp_on_object_signaled(&mutant->Header);
+		return STATUS_SUCCESS;
 	}
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
 	return STATUS_SUCCESS;
@@ -497,6 +506,7 @@ void gb_ke_signal_object(DISPATCHER_HEADER *object)
 	object->SignalState = 1;
 	ke_satisfy_waiters_locked(object);
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
+	gb_iocp_on_object_signaled(object);
 }
 
 void gb_ke_unsignal_object(DISPATCHER_HEADER *object)
@@ -525,6 +535,28 @@ LONG gb_ke_read_state(DISPATCHER_HEADER *object)
 	state = object->SignalState;
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
 	return state;
+}
+
+bool gb_ke_try_consume(DISPATCHER_HEADER *object)
+{
+	unsigned long flags;
+	bool ok = false;
+
+	if (!object)
+		return false;
+	if ((object->Type == ProcessObject || object->Type == ThreadObject) &&
+	    READ_ONCE(object->SignalState) <= 0)
+		gb_ps_signaled(object);
+
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	if (object->SignalState > 0) {
+		bool abandoned = false;
+
+		ke_consume_locked(object, NULL, &abandoned);
+		ok = true;
+	}
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+	return ok;
 }
 
 NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_MODE mode,

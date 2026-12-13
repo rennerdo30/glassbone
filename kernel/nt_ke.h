@@ -96,6 +96,8 @@ void gb_ke_unsignal_object(DISPATCHER_HEADER *object);
 
 /* Whether an object is signaled for the calling thread (KeReadState*). */
 LONG gb_ke_read_state(DISPATCHER_HEADER *object);
+/* Atomically tests and consumes a signal state (used by WaitCompletionPacket). */
+bool gb_ke_try_consume(DISPATCHER_HEADER *object);
 
 /*
  * Waits for `count` objects (WaitAny / WaitAll) of the calling thread.

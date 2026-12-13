@@ -110,4 +110,34 @@ NTSTATUS gb_svc_NtGetNextThread(const u64 *a);
 NTSTATUS gb_svc_NtReadVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtWriteVirtualMemory(const u64 *a);
 
+/* Windows Notification Facility (nt_wnf.c) */
+NTSTATUS gb_svc_NtCreateWnfStateName(const u64 *a);
+NTSTATUS gb_svc_NtDeleteWnfStateName(const u64 *a);
+NTSTATUS gb_svc_NtQueryWnfStateData(const u64 *a);
+NTSTATUS gb_svc_NtUpdateWnfStateData(const u64 *a);
+NTSTATUS gb_svc_NtDeleteWnfStateData(const u64 *a);
+NTSTATUS gb_svc_NtQueryWnfStateNameInformation(const u64 *a);
+NTSTATUS gb_svc_NtSubscribeWnfStateChange(const u64 *a);
+NTSTATUS gb_svc_NtUnsubscribeWnfStateChange(const u64 *a);
+NTSTATUS gb_svc_NtSetWnfProcessNotificationEvent(const u64 *a);
+NTSTATUS gb_svc_NtGetCompleteWnfStateSubscription(const u64 *a);
+
+/* I/O completion ports, wait completion packets, and worker factories (nt_iocp.c) */
+NTSTATUS gb_svc_NtCreateIoCompletion(const u64 *a);
+NTSTATUS gb_svc_NtSetIoCompletion(const u64 *a);
+NTSTATUS gb_svc_NtSetIoCompletionEx(const u64 *a);
+NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a);
+NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryIoCompletion(const u64 *a);
+NTSTATUS gb_svc_NtCreateWaitCompletionPacket(const u64 *a);
+NTSTATUS gb_svc_NtAssociateWaitCompletionPacket(const u64 *a);
+NTSTATUS gb_svc_NtCancelWaitCompletionPacket(const u64 *a);
+NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a);
+NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a);
+NTSTATUS gb_svc_NtShutdownWorkerFactory(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a);
+NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a);
+NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */

@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises the Stage K6b I/O Completion, WaitCompletionPacket, and WorkerFactory
+ * subsystem of glassbone.ko:
+ *   - IoCompletion / WaitCompletionPacket / TpWorkerFactory Object Manager types
+ *   - NtCreateIoCompletion / NtSetIoCompletion / NtSetIoCompletionEx /
+ *     NtRemoveIoCompletion / NtRemoveIoCompletionEx / NtQueryIoCompletion
+ *   - NtAssociateWaitCompletionPacket on unsignaled + signaled kernel Event & Timer
+ *     (verifying native Ring-0 firing from nt_ke.c on Event signal & hrtimer expiry!)
+ *   - NtCancelWaitCompletionPacket (armed cancel -> SUCCESS, queued remove -> SUCCESS,
+ *     already popped -> STATUS_PENDING, unassociated -> STATUS_CANCELLED)
+ *   - NtCreateWorkerFactory / NtReleaseWorkerFactoryWorker /
+ *     NtWaitForWorkViaWorkerFactory / NtQueryInformationWorkerFactory /
+ *     NtSetInformationWorkerFactory / NtShutdownWorkerFactory
+ *
+ * Build: cc -O2 -Wall -Wextra -pthread -I../../include -o iocp_services iocp_services.c
+ */
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <linux/types.h>
+#include "glassbone_uapi.h"
+
+#define STATUS_SUCCESS          0
+#define STATUS_TIMEOUT          ((int32_t)0x00000102)
+#define STATUS_PENDING          ((int32_t)0x00000103)
+#define STATUS_CANCELLED        ((int32_t)0xC0000120)
+
+struct iosb {
+	int32_t  status;
+	uint32_t pad;
+	uint64_t info;
+};
+
+struct iocp_entry {
+	uint64_t key;
+	uint64_t apc;
+	int32_t  status;
+	uint32_t pad;
+	uint64_t info;
+};
+
+struct ustr {
+	uint16_t len;
+	uint16_t max_len;
+	uint32_t pad;
+	uint64_t buf;
+};
+
+struct wf_basic {
+	int64_t  timeout;
+	int64_t  retry_timeout;
+	int64_t  idle_timeout;
+	uint8_t  paused;
+	uint8_t  timer_set;
+	uint8_t  queued_to_ex;
+	uint8_t  may_create;
+	uint8_t  create_in_progress;
+	uint8_t  inserted;
+	uint8_t  shutdown;
+	uint8_t  pad0;
+	uint32_t binding_count;
+	uint32_t thread_min;
+	uint32_t thread_max;
+	uint32_t pending_workers;
+	uint32_t waiting_workers;
+	uint32_t total_workers;
+	uint32_t release_count;
+	int64_t  infinite_wait_goal;
+	uint64_t start_routine;
+	uint64_t start_param;
+	uint64_t process_id;
+	uint64_t stack_reserve;
+	uint64_t stack_commit;
+	int32_t  last_status;
+	uint32_t pad1;
+};
+
+static int g_fd = -1;
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+	if (cond) { \
+		g_pass++; \
+	} else { \
+		fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
+		g_fail++; \
+	} \
+} while (0)
+
+static int32_t svc_lookup(const char *name)
+{
+	struct gb_service_lookup req;
+
+	memset(&req, 0, sizeof(req));
+	snprintf(req.name, sizeof(req.name), "%s", name);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &req) < 0)
+		return -1;
+	return req.service;
+}
+
+static int32_t svc_call(int32_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+			uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	struct gb_service_call req;
+
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)id;
+	req.args[0] = a0;
+	req.args[1] = a1;
+	req.args[2] = a2;
+	req.args[3] = a3;
+	req.args[4] = a4;
+	req.args[5] = a5;
+	req.args[6] = a6;
+	req.args[7] = a7;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return (int32_t)0xC0000001;
+	return req.nt_status;
+}
+
+static void close_handle(uint64_t h)
+{
+	struct gb_handle_op op;
+
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_CLOSE;
+	op.handle = h;
+	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
+}
+
+static int ustr_eq(const struct ustr *u, const char *s)
+{
+	size_t n = strlen(s), i;
+	const uint16_t *w = (const uint16_t *)(uintptr_t)u->buf;
+
+	if (!w || u->len != n * 2)
+		return 0;
+	for (i = 0; i < n; i++) {
+		if (w[i] != (uint16_t)(unsigned char)s[i])
+			return 0;
+	}
+	return 1;
+}
+
+struct wf_thread_ctx {
+	int32_t s_wf_wait;
+	uint64_t wf_h;
+	uint64_t got_key;
+	uint32_t got_zero_release;
+	int32_t  final_st;
+};
+
+static void *wf_worker_fn(void *arg)
+{
+	struct wf_thread_ctx *c = arg;
+	struct iocp_entry pkts[4];
+	uint32_t n = 0;
+	int32_t st;
+
+	/* First wake: posted IOCP packet */
+	memset(pkts, 0, sizeof(pkts));
+	st = svc_call(c->s_wf_wait, c->wf_h, (uint64_t)(uintptr_t)pkts, 4,
+		      (uint64_t)(uintptr_t)&n, 0, 0, 0, 0);
+	if (st == STATUS_SUCCESS && n == 1)
+		c->got_key = pkts[0].key;
+
+	/* Second wake: ReleaseWorkerFactoryWorker (zeroed mini-packet) */
+	memset(pkts, 0xAA, sizeof(pkts));
+	n = 0;
+	st = svc_call(c->s_wf_wait, c->wf_h, (uint64_t)(uintptr_t)pkts, 4,
+		      (uint64_t)(uintptr_t)&n, 0, 0, 0, 0);
+	if (st == STATUS_SUCCESS && n == 1 && pkts[0].key == 0 && pkts[0].apc == 0)
+		c->got_zero_release = 1;
+
+	/* Third wake: Shutdown -> STATUS_TIMEOUT */
+	n = 99;
+	c->final_st = svc_call(c->s_wf_wait, c->wf_h, (uint64_t)(uintptr_t)pkts, 4,
+			       (uint64_t)(uintptr_t)&n, 0, 0, 0, 0);
+	return NULL;
+}
+
+int main(void)
+{
+	int32_t s_iocp_create, s_iocp_set, s_iocp_rm, s_iocp_rm_ex, s_iocp_q;
+	int32_t s_wp_create, s_wp_assoc, s_wp_cancel;
+	int32_t s_wf_create, s_wf_rel, s_wf_wait, s_wf_shut, s_wf_q, s_wf_set;
+	int32_t s_ev_create, s_ev_set, s_tmr_create, s_tmr_set, s_q_obj;
+
+	g_fd = open("/dev/glassbone", O_RDWR);
+	if (g_fd < 0) {
+		perror("open /dev/glassbone");
+		return 1;
+	}
+
+	s_iocp_create = svc_lookup("NtCreateIoCompletion");
+	s_iocp_set    = svc_lookup("NtSetIoCompletion");
+	s_iocp_rm     = svc_lookup("NtRemoveIoCompletion");
+	s_iocp_rm_ex  = svc_lookup("NtRemoveIoCompletionEx");
+	s_iocp_q      = svc_lookup("NtQueryIoCompletion");
+	s_wp_create   = svc_lookup("NtCreateWaitCompletionPacket");
+	s_wp_assoc    = svc_lookup("NtAssociateWaitCompletionPacket");
+	s_wp_cancel   = svc_lookup("NtCancelWaitCompletionPacket");
+	s_wf_create   = svc_lookup("NtCreateWorkerFactory");
+	s_wf_rel      = svc_lookup("NtReleaseWorkerFactoryWorker");
+	s_wf_wait     = svc_lookup("NtWaitForWorkViaWorkerFactory");
+	s_wf_shut     = svc_lookup("NtShutdownWorkerFactory");
+	s_wf_q        = svc_lookup("NtQueryInformationWorkerFactory");
+	s_wf_set      = svc_lookup("NtSetInformationWorkerFactory");
+	s_ev_create   = svc_lookup("NtCreateEvent");
+	s_ev_set      = svc_lookup("NtSetEvent");
+	s_tmr_create  = svc_lookup("NtCreateTimer");
+	s_tmr_set     = svc_lookup("NtSetTimer");
+	s_q_obj       = svc_lookup("NtQueryObject");
+
+	CHECK(s_iocp_create >= 0 && s_iocp_set >= 0 && s_iocp_rm >= 0 && s_iocp_rm_ex >= 0,
+	      "lookup IoCompletion services");
+	CHECK(s_wp_create >= 0 && s_wp_assoc >= 0 && s_wp_cancel >= 0,
+	      "lookup WaitCompletionPacket services");
+	CHECK(s_wf_create >= 0 && s_wf_rel >= 0 && s_wf_wait >= 0 && s_wf_shut >= 0,
+	      "lookup WorkerFactory services");
+
+	/* 1. IoCompletion type, post, query depth, remove & batch remove */
+	uint64_t iocp_h = 0;
+	int32_t st;
+	uint8_t tbuf[256];
+
+	st = svc_call(s_iocp_create, (uint64_t)(uintptr_t)&iocp_h, 0x001F0003U, 0, 2, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && iocp_h != 0, "NtCreateIoCompletion");
+
+	memset(tbuf, 0, sizeof(tbuf));
+	st = svc_call(s_q_obj, iocp_h, 2, (uint64_t)(uintptr_t)tbuf, sizeof(tbuf), 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && ustr_eq((struct ustr *)tbuf, "IoCompletion"),
+	      "NtQueryObject(Type) == IoCompletion");
+
+	int64_t zero_to = 0;
+	uint64_t k = 0, a = 0;
+	struct iosb io;
+	st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
+		      (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0);
+	CHECK(st == STATUS_TIMEOUT, "empty IoCompletion times out immediately");
+
+	st = svc_call(s_iocp_set, iocp_h, 0x1111, 0x2222, 0x1234, 0x5678, 0, 0, 0);
+	st |= svc_call(s_iocp_set, iocp_h, 0x3333, 0x4444, 0, 99, 0, 0, 0);
+	st |= svc_call(s_iocp_set, iocp_h, 0x5555, 0x6666, 0, 100, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS, "NtSetIoCompletion x3");
+
+	uint32_t depth = 0;
+	st = svc_call(s_iocp_q, iocp_h, 0, (uint64_t)(uintptr_t)&depth, sizeof(depth), 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && depth == 3, "NtQueryIoCompletion depth == 3");
+
+	st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
+		      (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && k == 0x1111 && a == 0x2222 &&
+	      io.status == 0x1234 && io.info == 0x5678, "NtRemoveIoCompletion FIFO #1");
+
+	struct iocp_entry batch[4];
+	uint32_t removed = 0;
+	memset(batch, 0, sizeof(batch));
+	st = svc_call(s_iocp_rm_ex, iocp_h, (uint64_t)(uintptr_t)batch, 4,
+		      (uint64_t)(uintptr_t)&removed, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && removed == 2 && batch[0].key == 0x3333 &&
+	      batch[1].key == 0x5555, "NtRemoveIoCompletionEx pops remaining 2");
+
+	/* 2. WaitCompletionPacket: native firing from Event signal AND hrtimer expiry! */
+	uint64_t wp_h = 0, ev_h = 0, tmr_h = 0;
+	uint8_t already_sig = 99;
+
+	st = svc_call(s_wp_create, (uint64_t)(uintptr_t)&wp_h, 0x001F0001U, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && wp_h != 0, "NtCreateWaitCompletionPacket");
+
+	st = svc_call(s_ev_create, (uint64_t)(uintptr_t)&ev_h, 0x001F0003U, 0,
+		      1 /* SynchronizationEvent */, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && ev_h != 0, "create SynchronizationEvent");
+
+	st = svc_call(s_wp_assoc, wp_h, iocp_h, ev_h, 0xBEEF, 0xCAFE, 0, 42,
+		      (uint64_t)(uintptr_t)&already_sig);
+	CHECK(st == STATUS_SUCCESS && already_sig == 0, "associate unsignaled Event");
+
+	/* Signal Event -> kernel nt_ke.c fires WaitCompletionPacket into iocp_h! */
+	st = svc_call(s_ev_set, ev_h, 0, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS, "NtSetEvent triggers WaitCompletionPacket");
+
+	int64_t short_to = -10000000LL;
+	k = a = 0;
+	st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
+		      (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&short_to, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && k == 0xBEEF && a == 0xCAFE && io.info == 42,
+	      "WaitCompletionPacket delivered packet on Event signal");
+
+	/* Cancel after already popped -> STATUS_PENDING; second cancel -> STATUS_CANCELLED */
+	st = svc_call(s_wp_cancel, wp_h, 1, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_PENDING, "CancelWaitCompletionPacket after pop -> STATUS_PENDING");
+	st = svc_call(s_wp_cancel, wp_h, 1, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_CANCELLED, "second CancelWaitCompletionPacket -> STATUS_CANCELLED");
+
+	/* Associate with a 40ms kernel Timer -> hrtimer softirq fires WaitCompletionPacket! */
+	st = svc_call(s_tmr_create, (uint64_t)(uintptr_t)&tmr_h, 0x001F0003U, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && tmr_h != 0, "create kernel Timer");
+	int64_t due_40ms = -400000LL;
+	st = svc_call(s_tmr_set, tmr_h, (uint64_t)(uintptr_t)&due_40ms, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS, "arm 40ms Timer");
+
+	already_sig = 99;
+	st = svc_call(s_wp_assoc, wp_h, iocp_h, tmr_h, 0x71E0, 0x9999, 0, 77,
+		      (uint64_t)(uintptr_t)&already_sig);
+	CHECK(st == STATUS_SUCCESS && already_sig == 0, "associate 40ms Timer");
+
+	int64_t wait_1s = -10000000LL;
+	k = a = 0;
+	st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
+		      (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&wait_1s, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && k == 0x71E0 && a == 0x9999 && io.info == 77,
+	      "hrtimer expiry natively fired WaitCompletionPacket into IoCompletion!");
+
+	/* Associate with already-signaled Timer, then cancel with RemoveSignaledPacket=TRUE */
+	already_sig = 0;
+	st = svc_call(s_wp_assoc, wp_h, iocp_h, tmr_h, 0xD00D, 0xF00D, 0, 1,
+		      (uint64_t)(uintptr_t)&already_sig);
+	CHECK(st == STATUS_SUCCESS && already_sig == 1, "already-signaled Timer sets AlreadySignaled=1");
+	st = svc_call(s_wp_cancel, wp_h, 1, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS, "CancelWaitCompletionPacket(remove=1) removes queued packet");
+	st = svc_call(s_iocp_q, iocp_h, 0, (uint64_t)(uintptr_t)&depth, sizeof(depth), 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && depth == 0, "queue depth back to 0 after cancel-remove");
+
+	close_handle(tmr_h);
+	close_handle(ev_h);
+	close_handle(wp_h);
+
+	/* 3. TpWorkerFactory: create, query/set, live worker thread wakeups & shutdown */
+	uint64_t wf_h = 0;
+	st = svc_call(s_wf_create, (uint64_t)(uintptr_t)&wf_h, 0x001F00FFU, 0, iocp_h,
+		      (uint64_t)-1LL, 0x140001000ULL, 0x200000ULL, 8);
+	CHECK(st == STATUS_SUCCESS && wf_h != 0, "NtCreateWorkerFactory");
+
+	memset(tbuf, 0, sizeof(tbuf));
+	st = svc_call(s_q_obj, wf_h, 2, (uint64_t)(uintptr_t)tbuf, sizeof(tbuf), 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && ustr_eq((struct ustr *)tbuf, "TpWorkerFactory"),
+	      "NtQueryObject(Type) == TpWorkerFactory");
+
+	uint32_t min_t = 2;
+	st = svc_call(s_wf_set, wf_h, 4, (uint64_t)(uintptr_t)&min_t, sizeof(min_t), 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS, "NtSetInformationWorkerFactory(ThreadMinimum=2)");
+
+	struct wf_basic wfb;
+	memset(&wfb, 0, sizeof(wfb));
+	st = svc_call(s_wf_q, wf_h, 7, (uint64_t)(uintptr_t)&wfb, sizeof(wfb), 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && wfb.thread_min == 2 && wfb.thread_max == 8 &&
+	      wfb.start_routine == 0x140001000ULL && wfb.start_param == 0x200000ULL,
+	      "NtQueryInformationWorkerFactory(Basic)");
+
+	struct wf_thread_ctx wctx;
+	memset(&wctx, 0, sizeof(wctx));
+	wctx.s_wf_wait = s_wf_wait;
+	wctx.wf_h = wf_h;
+	pthread_t pt;
+	CHECK(pthread_create(&pt, NULL, wf_worker_fn, &wctx) == 0, "spawn wf worker thread");
+	usleep(40000);
+	svc_call(s_iocp_set, iocp_h, 0xFACEFEEDULL, 1, 0, 2, 0, 0, 0);
+	usleep(40000);
+	svc_call(s_wf_rel, wf_h, 0, 0, 0, 0, 0, 0, 0);
+	usleep(40000);
+	int32_t pend = -1;
+	st = svc_call(s_wf_shut, wf_h, (uint64_t)(uintptr_t)&pend, 0, 0, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS && pend == 0, "NtShutdownWorkerFactory");
+	pthread_join(pt, NULL);
+	CHECK(wctx.got_key == 0xFACEFEEDULL, "worker received IOCP packet via WorkerFactory");
+	CHECK(wctx.got_zero_release == 1, "worker received zero mini-packet from ReleaseWorker");
+	CHECK(wctx.final_st == STATUS_TIMEOUT, "worker exited with STATUS_TIMEOUT on shutdown");
+
+	close_handle(wf_h);
+	close_handle(iocp_h);
+	close(g_fd);
+	printf("iocp_services: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail ? 1 : 0;
+}

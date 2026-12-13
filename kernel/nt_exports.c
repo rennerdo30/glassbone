@@ -47,6 +47,8 @@
 #include "nt_ps.h"
 #include "nt_ob.h"
 #include "nt_se.h"
+#include "nt_wnf.h"
+#include "nt_iocp.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_services.h"
@@ -16117,8 +16119,19 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
+	rc = gb_iocp_init();
+	if (rc) {
+		gb_se_exit();
+		gb_ke_obj_exit();
+		gb_ps_types_exit();
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
+		return rc;
+	}
 	rc = gb_cm_init();
 	if (rc) {
+		gb_iocp_exit();
 		gb_se_exit();
 		gb_ke_obj_exit();
 		gb_ps_types_exit();
@@ -16130,6 +16143,7 @@ int gb_nt_exports_init(void)
 	rc = gb_etw_init();
 	if (rc) {
 		gb_cm_exit();
+		gb_iocp_exit();
 		gb_se_exit();
 		gb_ke_obj_exit();
 		gb_ps_types_exit();
@@ -16143,6 +16157,7 @@ int gb_nt_exports_init(void)
 	if (!gb_dpc_wq) {
 		gb_etw_exit();
 		gb_cm_exit();
+		gb_iocp_exit();
 		gb_se_exit();
 		gb_ke_obj_exit();
 		gb_ps_types_exit();
@@ -16350,11 +16365,13 @@ void gb_nt_exports_exit(void)
 	}
 
 	gb_ps_initial_system_process = NULL;
+	gb_wnf_exit();
 	gb_etw_exit();
 	gb_license_exit();
 	gb_cm_exit();
 	gb_ke_obj_exit();
 	gb_ps_exit();
+	gb_iocp_exit();
 	gb_se_exit();
 	gb_ps_types_exit();
 	gb_ob_exit();

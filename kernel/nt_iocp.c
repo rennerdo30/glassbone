@@ -1,0 +1,1254 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Kernel I/O Completion Ports, Wait Completion Packets, and Worker Factories
+ * (docs/KERNEL.md, stage K6b).
+ *
+ * Implements three first-class Object Manager types:
+ *   - IoCompletion (DISPATCHER_HEADER at offset 0, SignalState == queue depth)
+ *   - WaitCompletionPacket (fires natively from nt_ke.c on any kernel Event,
+ *     Timer, Process, Thread, Mutant, or Semaphore without IRQ allocation)
+ *   - TpWorkerFactory (bound to a kernel IoCompletion object; drives ntdll's
+ *     TppWorkerThread pool directly in Ring 0)
+ */
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/list.h>
+#include <linux/wait.h>
+#include <linux/sched/signal.h>
+#include <linux/ktime.h>
+#include <linux/uaccess.h>
+
+#include "nt_iocp.h"
+#include "nt_ke.h"
+#include "nt_ob.h"
+#include "nt_ps.h"
+#include "nt_services.h"
+
+#define GB_IOCP_ALL_ACCESS        0x001F0003U
+#define GB_WAIT_PKT_ALL_ACCESS    0x001F0001U
+#define GB_WF_ALL_ACCESS          0x001F00FFU
+#define GB_OBJ_INHERIT            0x00000002U
+
+#define GB_STATUS_KERNEL_APC      ((NTSTATUS)0x00000100L)
+
+#define GB_WF_INFO_TIMEOUT        0U
+#define GB_WF_INFO_RETRY_TIMEOUT  1U
+#define GB_WF_INFO_IDLE_TIMEOUT   2U
+#define GB_WF_INFO_THREAD_MAX     3U
+#define GB_WF_INFO_THREAD_MIN     4U
+#define GB_WF_INFO_BASIC          7U
+#define GB_WF_INFO_THREAD_SOFTMAX 11U
+
+POBJECT_TYPE gb_io_completion_type;
+POBJECT_TYPE gb_wait_pkt_type;
+POBJECT_TYPE gb_wf_type;
+
+/* Exact x64 FILE_IO_COMPLETION_INFORMATION (32 bytes) */
+struct gb_iocp_entry_u {
+	u64 key_context;
+	u64 apc_context;
+	s32 io_status;
+	u32 _pad;
+	u64 io_info;
+};
+
+/* Exact x64 WORKER_FACTORY_BASIC_INFORMATION (120 bytes) */
+struct gb_wf_basic_info_u {
+	s64 timeout;
+	s64 retry_timeout;
+	s64 idle_timeout;
+	u8  paused;
+	u8  timer_set;
+	u8  queued_to_ex_worker;
+	u8  may_create;
+	u8  create_in_progress;
+	u8  inserted_into_queue;
+	u8  shutdown;
+	u8  _pad0;
+	u32 binding_count;
+	u32 thread_minimum;
+	u32 thread_maximum;
+	u32 pending_worker_count;
+	u32 waiting_worker_count;
+	u32 total_worker_count;
+	u32 release_count;
+	s64 infinite_wait_goal;
+	u64 start_routine;
+	u64 start_parameter;
+	u64 process_id;
+	u64 stack_reserve;
+	u64 stack_commit;
+	s32 last_thread_creation_status;
+	u32 _pad1;
+};
+
+struct gb_iocp_packet {
+	struct list_head node;
+	u64 key_ctx;
+	u64 apc_ctx;
+	s32 status;
+	u64 info;
+	bool is_inline; /* embedded inside gb_wait_pkt_obj; do not kfree */
+	struct gb_wait_pkt_obj *owner_wait_pkt;
+};
+
+struct gb_iocp_obj {
+	DISPATCHER_HEADER header; /* offset 0: Type=QueueObject(4), SignalState=depth */
+	spinlock_t lock;
+	wait_queue_head_t wq;
+	struct list_head packets;
+	u32 depth;
+	u32 max_concurrency;
+};
+
+struct gb_wait_pkt_obj {
+	struct list_head global_node; /* in gb_wait_pkts while armed */
+	bool armed;                   /* waiting for target_obj to signal */
+	bool associated;              /* associated (armed or already fired) */
+	bool in_iocp_queue;           /* inline_pkt currently sits in iocp->packets */
+	PVOID target_obj;             /* referenced waitable object */
+	PVOID iocp_obj;               /* referenced gb_iocp_obj */
+	struct gb_iocp_packet inline_pkt;
+};
+
+struct gb_wf_obj {
+	spinlock_t lock;
+	PVOID iocp_obj; /* referenced gb_iocp_obj */
+	u64 start_routine;
+	u64 start_param;
+	u64 stack_reserve;
+	u64 stack_commit;
+	u64 process_id;
+	s64 timeout;
+	s64 retry_timeout;
+	s64 idle_timeout;
+	u32 min_threads;
+	u32 max_threads;
+	u32 waiting_workers;
+	u32 total_workers;
+	u32 pending_releases;
+	bool shutdown;
+};
+
+/* Global list of armed WaitCompletionPackets (IRQ-safe spinlock, never held across sleep). */
+static DEFINE_SPINLOCK(gb_wait_pkt_lock);
+static LIST_HEAD(gb_wait_pkts);
+
+/* ---- Object Manager Delete Procedures ---- */
+
+static void gb_iocp_delete(PVOID obj)
+{
+	struct gb_iocp_obj *iocp = obj;
+	struct gb_iocp_packet *pkt, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&iocp->lock, flags);
+	list_for_each_entry_safe(pkt, tmp, &iocp->packets, node) {
+		list_del_init(&pkt->node);
+		if (pkt->is_inline && pkt->owner_wait_pkt)
+			pkt->owner_wait_pkt->in_iocp_queue = false;
+		else if (!pkt->is_inline)
+			kfree(pkt);
+	}
+	iocp->depth = 0;
+	spin_unlock_irqrestore(&iocp->lock, flags);
+}
+
+static void gb_wait_pkt_detach_refs(struct gb_wait_pkt_obj *wp)
+{
+	PVOID old_target = NULL, old_iocp = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	if (wp->armed) {
+		list_del_init(&wp->global_node);
+		wp->armed = false;
+	}
+	if (wp->in_iocp_queue && wp->iocp_obj) {
+		struct gb_iocp_obj *iocp = wp->iocp_obj;
+
+		spin_lock(&iocp->lock);
+		if (wp->in_iocp_queue) {
+			list_del_init(&wp->inline_pkt.node);
+			wp->in_iocp_queue = false;
+			if (iocp->depth > 0)
+				iocp->depth--;
+			WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+		}
+		spin_unlock(&iocp->lock);
+	}
+	wp->associated = false;
+	old_target = wp->target_obj;
+	old_iocp = wp->iocp_obj;
+	wp->target_obj = NULL;
+	wp->iocp_obj = NULL;
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+
+	if (old_target)
+		gb_ob_dereference(old_target);
+	if (old_iocp)
+		gb_ob_dereference(old_iocp);
+}
+
+static void gb_wait_pkt_delete(PVOID obj)
+{
+	gb_wait_pkt_detach_refs((struct gb_wait_pkt_obj *)obj);
+}
+
+static void gb_wf_delete(PVOID obj)
+{
+	struct gb_wf_obj *wf = obj;
+
+	if (wf->iocp_obj) {
+		gb_ob_dereference(wf->iocp_obj);
+		wf->iocp_obj = NULL;
+	}
+}
+
+static const struct gb_ob_native_procs gb_iocp_procs = {
+	.delete_proc = gb_iocp_delete,
+};
+
+static const struct gb_ob_native_procs gb_wait_pkt_procs = {
+	.delete_proc = gb_wait_pkt_delete,
+};
+
+static const struct gb_ob_native_procs gb_wf_procs = {
+	.delete_proc = gb_wf_delete,
+};
+
+/* ---- Core Queue Helpers ---- */
+
+static void gb_iocp_enqueue_locked(struct gb_iocp_obj *iocp, struct gb_iocp_packet *pkt)
+{
+	list_add_tail(&pkt->node, &iocp->packets);
+	iocp->depth++;
+	WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+	wake_up_interruptible(&iocp->wq);
+}
+
+NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
+		      NTSTATUS status, u64 info)
+{
+	struct gb_iocp_obj *iocp = iocp_obj;
+	struct gb_iocp_packet *pkt;
+	unsigned long flags;
+
+	if (!iocp)
+		return STATUS_INVALID_HANDLE;
+
+	pkt = kmalloc(sizeof(*pkt), in_atomic() || irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!pkt)
+		return STATUS_NO_MEMORY;
+	INIT_LIST_HEAD(&pkt->node);
+	pkt->key_ctx = key_ctx;
+	pkt->apc_ctx = apc_ctx;
+	pkt->status = status;
+	pkt->info = info;
+	pkt->is_inline = false;
+	pkt->owner_wait_pkt = NULL;
+
+	spin_lock_irqsave(&iocp->lock, flags);
+	gb_iocp_enqueue_locked(iocp, pkt);
+	spin_unlock_irqrestore(&iocp->lock, flags);
+
+	/* Also signal any thread waiting on the IoCompletion handle directly. */
+	gb_ke_signal_object(&iocp->header);
+	return STATUS_SUCCESS;
+}
+
+static u32 gb_iocp_pop_batch(struct gb_iocp_obj *iocp, struct gb_iocp_entry_u *out, u32 max_cnt)
+{
+	u32 n = 0;
+	unsigned long flags;
+
+	spin_lock_irqsave(&iocp->lock, flags);
+	while (n < max_cnt && !list_empty(&iocp->packets)) {
+		struct gb_iocp_packet *pkt = list_first_entry(&iocp->packets,
+							      struct gb_iocp_packet, node);
+
+		list_del_init(&pkt->node);
+		if (iocp->depth > 0)
+			iocp->depth--;
+		out[n].key_context = pkt->key_ctx;
+		out[n].apc_context = pkt->apc_ctx;
+		out[n].io_status = pkt->status;
+		out[n]._pad = 0;
+		out[n].io_info = pkt->info;
+		if (pkt->is_inline && pkt->owner_wait_pkt)
+			pkt->owner_wait_pkt->in_iocp_queue = false;
+		else if (!pkt->is_inline)
+			kfree(pkt);
+		n++;
+	}
+	WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+	spin_unlock_irqrestore(&iocp->lock, flags);
+	return n;
+}
+
+/*
+ * Invoked by nt_ke.c outside gb_ke_lock whenever a dispatcher object transitions
+ * to signaled. Fires any armed WaitCompletionPackets targeting `hdr` using their
+ * pre-allocated inline packet (zero allocation, IRQ-safe).
+ */
+void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr)
+{
+	struct gb_wait_pkt_obj *wp, *tmp;
+	unsigned long flags;
+
+	if (!hdr)
+		return;
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	if (list_empty(&gb_wait_pkts)) {
+		spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+		return;
+	}
+	list_for_each_entry_safe(wp, tmp, &gb_wait_pkts, global_node) {
+		struct gb_iocp_obj *iocp;
+
+		if (wp->target_obj != (PVOID)hdr)
+			continue;
+		if (!gb_ke_try_consume(hdr))
+			break;
+
+		list_del_init(&wp->global_node);
+		wp->armed = false;
+		iocp = wp->iocp_obj;
+		if (iocp && !wp->in_iocp_queue) {
+			spin_lock(&iocp->lock);
+			wp->in_iocp_queue = true;
+			gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
+			spin_unlock(&iocp->lock);
+		}
+	}
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+}
+
+static bool gb_iocp_is_waitable_target(PVOID obj)
+{
+	POBJECT_TYPE t = gb_ob_type_of(obj);
+
+	return t == gb_ke_event_type || t == gb_ke_mutant_type ||
+	       t == gb_ke_semaphore_type || t == gb_ke_timer_type ||
+	       t == gb_ps_process_type || t == gb_ps_thread_type ||
+	       t == gb_io_completion_type;
+}
+
+static NTSTATUS gb_iocp_write_handle_user(u64 out_ptr, HANDLE h)
+{
+	u64 v = (u64)(uintptr_t)h;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	return copy_to_user((void __user *)(uintptr_t)out_ptr, &v, sizeof(v)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout)
+{
+	ktime_t deadline = 0;
+
+	if (!nt_timeout) {
+		return wait_event_interruptible(iocp->wq, READ_ONCE(iocp->depth) > 0);
+	}
+	if (!gb_ke_compute_deadline(*nt_timeout, &deadline))
+		return -ETIMEDOUT;
+
+	for (;;) {
+		ktime_t now, rem;
+		int rc;
+
+		if (READ_ONCE(iocp->depth) > 0)
+			return 0;
+		now = ktime_get();
+		if (ktime_compare(now, deadline) >= 0)
+			return -ETIMEDOUT;
+		rem = ktime_sub(deadline, now);
+		rc = wait_event_interruptible_hrtimeout(iocp->wq, READ_ONCE(iocp->depth) > 0, rem);
+		if (rc == 0)
+			return 0;
+		if (rc == -ETIME)
+			return -ETIMEDOUT;
+		return rc; /* -ERESTARTSYS */
+	}
+}
+
+/* ---- IoCompletion System Services ---- */
+
+/* NtCreateIoCompletion(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG NumberOfConcurrentThreads) */
+NTSTATUS gb_svc_NtCreateIoCompletion(const u64 *a)
+{
+	u64 out_ptr = a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	u32 max_conc = (u32)a[3];
+	ULONG handle_attrs = 0;
+	PVOID obj = NULL;
+	struct gb_iocp_obj *iocp;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+
+	st = gb_ob_create_object(gb_io_completion_type, NULL, handle_attrs, NULL,
+				 sizeof(*iocp), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	iocp = obj;
+	iocp->header.Type = 4; /* QueueObject */
+	iocp->header.Size = sizeof(DISPATCHER_HEADER) / sizeof(u32);
+	iocp->header.SignalState = 0;
+	iocp->header.WaitListHead.Flink = &iocp->header.WaitListHead;
+	iocp->header.WaitListHead.Blink = &iocp->header.WaitListHead;
+	spin_lock_init(&iocp->lock);
+	init_waitqueue_head(&iocp->wq);
+	INIT_LIST_HEAD(&iocp->packets);
+	iocp->depth = 0;
+	iocp->max_concurrency = max_conc;
+
+	st = gb_ob_create_handle(obj, desired ? desired : GB_IOCP_ALL_ACCESS, handle_attrs, &h);
+	gb_ob_dereference(obj);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_iocp_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/* NtSetIoCompletion(HANDLE, PVOID KeyContext, PVOID ApcContext, NTSTATUS IoStatus, ULONG_PTR Info) */
+NTSTATUS gb_svc_NtSetIoCompletion(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_iocp_post(obj, a[1], a[2], (NTSTATUS)(u32)a[3], a[4]);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/* NtSetIoCompletionEx(HANDLE, HANDLE PacketReserve, PVOID Key, PVOID Apc, NTSTATUS Status, ULONG_PTR Info) */
+NTSTATUS gb_svc_NtSetIoCompletionEx(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_iocp_post(obj, a[2], a[3], (NTSTATUS)(u32)a[4], a[5]);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/* NtRemoveIoCompletion(HANDLE, PVOID *Key, PVOID *Apc, PIO_STATUS_BLOCK Iosb, PLARGE_INTEGER Timeout) */
+NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u64 key_ptr = a[1];
+	u64 apc_ptr = a[2];
+	u64 iosb_ptr = a[3];
+	u64 to_ptr = a[4];
+	s64 to_val = 0;
+	const s64 *timeout = NULL;
+	PVOID obj = NULL;
+	struct gb_iocp_obj *iocp;
+	struct gb_iocp_entry_u entry;
+	NTSTATUS st;
+
+	if (to_ptr) {
+		if (copy_from_user(&to_val, (const void __user *)(uintptr_t)to_ptr, sizeof(to_val)))
+			return STATUS_ACCESS_VIOLATION;
+		timeout = &to_val;
+	}
+
+	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	iocp = obj;
+
+	for (;;) {
+		int rc;
+
+		if (gb_iocp_pop_batch(iocp, &entry, 1) == 1)
+			break;
+		rc = gb_iocp_wait_for_data(iocp, timeout);
+		if (rc == -ETIMEDOUT) {
+			gb_ob_dereference(obj);
+			return STATUS_TIMEOUT;
+		}
+		if (rc < 0) {
+			gb_ob_dereference(obj);
+			return GB_STATUS_KERNEL_APC;
+		}
+	}
+	gb_ob_dereference(obj);
+
+	if (key_ptr &&
+	    copy_to_user((void __user *)(uintptr_t)key_ptr, &entry.key_context, sizeof(u64)))
+		return STATUS_ACCESS_VIOLATION;
+	if (apc_ptr &&
+	    copy_to_user((void __user *)(uintptr_t)apc_ptr, &entry.apc_context, sizeof(u64)))
+		return STATUS_ACCESS_VIOLATION;
+	if (iosb_ptr) {
+		IO_STATUS_BLOCK iosb;
+
+		memset(&iosb, 0, sizeof(iosb));
+		iosb.Status = entry.io_status;
+		iosb.Information = entry.io_info;
+		if (copy_to_user((void __user *)(uintptr_t)iosb_ptr, &iosb, sizeof(iosb)))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* NtRemoveIoCompletionEx(HANDLE, PFILE_IO_COMPLETION_INFO, ULONG Count, PULONG Removed, PLARGE_INTEGER Timeout, BOOLEAN Alertable) */
+NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u64 out_ptr = a[1];
+	u32 count = (u32)a[2];
+	u64 num_ptr = a[3];
+	u64 to_ptr = a[4];
+	bool alertable = (a[5] & 0xFF) != 0;
+	s64 to_val = 0;
+	const s64 *timeout = NULL;
+	PVOID obj = NULL;
+	struct gb_iocp_obj *iocp;
+	struct gb_iocp_entry_u stack_entries[16];
+	struct gb_iocp_entry_u *entries = stack_entries;
+	u32 n = 0;
+	NTSTATUS st;
+
+	if (count == 0 || !out_ptr || !num_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (count > 4096)
+		count = 4096;
+	if (to_ptr) {
+		if (copy_from_user(&to_val, (const void __user *)(uintptr_t)to_ptr, sizeof(to_val)))
+			return STATUS_ACCESS_VIOLATION;
+		timeout = &to_val;
+	}
+
+	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	iocp = obj;
+
+	if (count > ARRAY_SIZE(stack_entries)) {
+		entries = kmalloc_array(count, sizeof(*entries), GFP_KERNEL);
+		if (!entries) {
+			gb_ob_dereference(obj);
+			return STATUS_NO_MEMORY;
+		}
+	}
+
+	for (;;) {
+		int rc;
+
+		n = gb_iocp_pop_batch(iocp, entries, count);
+		if (n > 0)
+			break;
+		rc = gb_iocp_wait_for_data(iocp, timeout);
+		if (rc == -ETIMEDOUT) {
+			u32 zero = 0;
+
+			if (entries != stack_entries)
+				kfree(entries);
+			gb_ob_dereference(obj);
+			if (copy_to_user((void __user *)(uintptr_t)num_ptr, &zero, sizeof(zero)))
+				return STATUS_ACCESS_VIOLATION;
+			return STATUS_TIMEOUT;
+		}
+		if (rc < 0) {
+			if (entries != stack_entries)
+				kfree(entries);
+			gb_ob_dereference(obj);
+			return alertable ? STATUS_USER_APC : GB_STATUS_KERNEL_APC;
+		}
+	}
+	gb_ob_dereference(obj);
+
+	if (copy_to_user((void __user *)(uintptr_t)out_ptr, entries, n * sizeof(*entries)) ||
+	    copy_to_user((void __user *)(uintptr_t)num_ptr, &n, sizeof(n)))
+		st = STATUS_ACCESS_VIOLATION;
+	else
+		st = STATUS_SUCCESS;
+
+	if (entries != stack_entries)
+		kfree(entries);
+	return st;
+}
+
+/* NtQueryIoCompletion(HANDLE, IO_COMPLETION_INFO_CLASS, PVOID Buffer, ULONG Length, PULONG ReturnLength) */
+NTSTATUS gb_svc_NtQueryIoCompletion(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	u64 ret_ptr = a[4];
+	PVOID obj = NULL;
+	struct gb_iocp_obj *iocp;
+	u32 depth;
+	u32 need = sizeof(u32);
+	NTSTATUS st;
+
+	if (info_class != 0)
+		return STATUS_INVALID_INFO_CLASS;
+	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	iocp = obj;
+	depth = READ_ONCE(iocp->depth);
+	gb_ob_dereference(obj);
+
+	if (ret_ptr && copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
+		return STATUS_ACCESS_VIOLATION;
+	if (buf_len != sizeof(u32))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!buf_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	return copy_to_user((void __user *)(uintptr_t)buf_ptr, &depth, sizeof(depth)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+/* ---- WaitCompletionPacket System Services ---- */
+
+/* NtCreateWaitCompletionPacket(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
+NTSTATUS gb_svc_NtCreateWaitCompletionPacket(const u64 *a)
+{
+	u64 out_ptr = a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	ULONG handle_attrs = 0;
+	PVOID obj = NULL;
+	struct gb_wait_pkt_obj *wp;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+
+	st = gb_ob_create_object(gb_wait_pkt_type, NULL, handle_attrs, NULL, sizeof(*wp), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	wp = obj;
+	INIT_LIST_HEAD(&wp->global_node);
+	INIT_LIST_HEAD(&wp->inline_pkt.node);
+	wp->inline_pkt.is_inline = true;
+	wp->inline_pkt.owner_wait_pkt = wp;
+
+	st = gb_ob_create_handle(obj, desired ? desired : GB_WAIT_PKT_ALL_ACCESS, handle_attrs, &h);
+	gb_ob_dereference(obj);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_iocp_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/*
+ * NtAssociateWaitCompletionPacket(HANDLE WaitPacket, HANDLE IoCompletion,
+ *                                 HANDLE TargetObject, PVOID KeyContext,
+ *                                 PVOID ApcContext, NTSTATUS IoStatus,
+ *                                 ULONG_PTR IoStatusInfo, PBOOLEAN AlreadySignaled)
+ */
+NTSTATUS gb_svc_NtAssociateWaitCompletionPacket(const u64 *a)
+{
+	HANDLE pkt_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE iocp_h = (HANDLE)(uintptr_t)a[1];
+	HANDLE target_h = (HANDLE)(uintptr_t)a[2];
+	u64 key_ctx = a[3];
+	u64 apc_ctx = a[4];
+	NTSTATUS io_st = (NTSTATUS)(u32)a[5];
+	u64 io_info = a[6];
+	u64 sig_ptr = a[7];
+	PVOID wp_obj = NULL, iocp_obj = NULL, target_obj = NULL;
+	struct gb_wait_pkt_obj *wp;
+	struct gb_iocp_obj *iocp;
+	u8 already_sig = 0;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp_obj, NULL);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(wp_obj);
+		return st;
+	}
+	st = gb_ob_reference_by_handle(target_h, NULL, &target_obj, NULL);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(wp_obj);
+		return st;
+	}
+	if (!gb_iocp_is_waitable_target(target_obj)) {
+		gb_ob_dereference(target_obj);
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(wp_obj);
+		return STATUS_OBJECT_TYPE_MISMATCH;
+	}
+
+	wp = wp_obj;
+	iocp = iocp_obj;
+
+	/* Clear any previous association cleanly before installing the new one. */
+	gb_wait_pkt_detach_refs(wp);
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	wp->target_obj = target_obj; /* ownership of ref transferred */
+	wp->iocp_obj = iocp_obj;     /* ownership of ref transferred */
+	wp->associated = true;
+	wp->inline_pkt.key_ctx = key_ctx;
+	wp->inline_pkt.apc_ctx = apc_ctx;
+	wp->inline_pkt.status = io_st;
+	wp->inline_pkt.info = io_info;
+	wp->inline_pkt.is_inline = true;
+	wp->inline_pkt.owner_wait_pkt = wp;
+
+	if (gb_ke_try_consume((DISPATCHER_HEADER *)target_obj)) {
+		already_sig = 1;
+		wp->armed = false;
+		spin_lock(&iocp->lock);
+		wp->in_iocp_queue = true;
+		gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
+		spin_unlock(&iocp->lock);
+	} else {
+		wp->armed = true;
+		list_add_tail(&wp->global_node, &gb_wait_pkts);
+	}
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+
+	gb_ob_dereference(wp_obj);
+
+	if (sig_ptr && copy_to_user((void __user *)(uintptr_t)sig_ptr, &already_sig, 1))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+/* NtCancelWaitCompletionPacket(HANDLE WaitPacket, BOOLEAN RemoveSignaledPacket) */
+NTSTATUS gb_svc_NtCancelWaitCompletionPacket(const u64 *a)
+{
+	HANDLE pkt_h = (HANDLE)(uintptr_t)a[0];
+	bool remove_sig = (a[1] & 0xFF) != 0;
+	PVOID wp_obj = NULL, old_target = NULL, old_iocp = NULL;
+	struct gb_wait_pkt_obj *wp;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wp = wp_obj;
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	if (!wp->associated) {
+		st = STATUS_CANCELLED;
+	} else if (wp->armed) {
+		list_del_init(&wp->global_node);
+		wp->armed = false;
+		wp->associated = false;
+		old_target = wp->target_obj;
+		old_iocp = wp->iocp_obj;
+		wp->target_obj = NULL;
+		wp->iocp_obj = NULL;
+		st = STATUS_SUCCESS;
+	} else if (remove_sig && wp->in_iocp_queue && wp->iocp_obj) {
+		struct gb_iocp_obj *iocp = wp->iocp_obj;
+
+		spin_lock(&iocp->lock);
+		if (wp->in_iocp_queue) {
+			list_del_init(&wp->inline_pkt.node);
+			wp->in_iocp_queue = false;
+			if (iocp->depth > 0)
+				iocp->depth--;
+			WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+			st = STATUS_SUCCESS;
+		} else {
+			st = STATUS_PENDING;
+		}
+		spin_unlock(&iocp->lock);
+		wp->associated = false;
+		old_target = wp->target_obj;
+		old_iocp = wp->iocp_obj;
+		wp->target_obj = NULL;
+		wp->iocp_obj = NULL;
+	} else {
+		/* Already popped by a worker thread (or remove_sig == FALSE). */
+		wp->associated = false;
+		old_target = wp->target_obj;
+		old_iocp = wp->iocp_obj;
+		wp->target_obj = NULL;
+		wp->iocp_obj = NULL;
+		st = STATUS_PENDING;
+	}
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+
+	if (old_target)
+		gb_ob_dereference(old_target);
+	if (old_iocp)
+		gb_ob_dereference(old_iocp);
+	gb_ob_dereference(wp_obj);
+	return st;
+}
+
+/* ---- WorkerFactory System Services ---- */
+
+/*
+ * NtCreateWorkerFactory(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, HANDLE IoCompletion,
+ *                       HANDLE WorkerProcess, PVOID StartRoutine, PVOID StartParameter,
+ *                       ULONG MaxThreadCount, SIZE_T StackReserve, SIZE_T StackCommit)
+ */
+NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
+{
+	u64 out_ptr = a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	HANDLE iocp_h = (HANDLE)(uintptr_t)a[3];
+	u64 start_routine = a[5];
+	u64 start_param = a[6];
+	u32 max_threads = (u32)a[7];
+	u64 stack_reserve = a[8];
+	u64 stack_commit = a[9];
+	ULONG handle_attrs = 0;
+	PVOID iocp_obj = NULL, wf_obj = NULL;
+	struct gb_wf_obj *wf;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+
+	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_ob_create_object(gb_wf_type, NULL, handle_attrs, NULL, sizeof(*wf), &wf_obj);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(iocp_obj);
+		return st;
+	}
+	wf = wf_obj;
+	spin_lock_init(&wf->lock);
+	wf->iocp_obj = iocp_obj; /* ref transferred */
+	wf->start_routine = start_routine;
+	wf->start_param = start_param;
+	wf->stack_reserve = stack_reserve;
+	wf->stack_commit = stack_commit;
+	wf->process_id = (u64)(uintptr_t)gb_ps_process_id(gb_ps_current_process());
+	wf->max_threads = max_threads ? max_threads : 4U;
+
+	st = gb_ob_create_handle(wf_obj, desired ? desired : GB_WF_ALL_ACCESS, handle_attrs, &h);
+	gb_ob_dereference(wf_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_iocp_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/* NtReleaseWorkerFactoryWorker(HANDLE WorkerFactory) */
+NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a)
+{
+	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
+	PVOID obj = NULL;
+	struct gb_wf_obj *wf;
+	struct gb_iocp_obj *iocp;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wf = obj;
+	iocp = wf->iocp_obj;
+
+	spin_lock_irqsave(&wf->lock, flags);
+	wf->pending_releases++;
+	spin_unlock_irqrestore(&wf->lock, flags);
+
+	if (iocp)
+		wake_up_interruptible(&iocp->wq);
+	gb_ob_dereference(obj);
+	return STATUS_SUCCESS;
+}
+
+/* NtShutdownWorkerFactory(HANDLE WorkerFactory, PLONG PendingWorkerCount) */
+NTSTATUS gb_svc_NtShutdownWorkerFactory(const u64 *a)
+{
+	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
+	u64 pending_ptr = a[1];
+	PVOID obj = NULL;
+	struct gb_wf_obj *wf;
+	struct gb_iocp_obj *iocp;
+	s32 pending = 0;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wf = obj;
+	iocp = wf->iocp_obj;
+
+	spin_lock_irqsave(&wf->lock, flags);
+	wf->shutdown = true;
+	spin_unlock_irqrestore(&wf->lock, flags);
+
+	if (iocp)
+		wake_up_interruptible_all(&iocp->wq);
+	gb_ob_dereference(obj);
+
+	if (pending_ptr &&
+	    copy_to_user((void __user *)(uintptr_t)pending_ptr, &pending, sizeof(pending)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+/* NtQueryInformationWorkerFactory(HANDLE, WORKERFACTORYINFOCLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a)
+{
+	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	u64 ret_ptr = a[4];
+	PVOID obj = NULL;
+	struct gb_wf_obj *wf;
+	struct gb_wf_basic_info_u info;
+	u32 need = sizeof(info);
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wf = obj;
+
+	if (info_class != GB_WF_INFO_BASIC) {
+		gb_ob_dereference(obj);
+		return STATUS_INVALID_INFO_CLASS;
+	}
+
+	memset(&info, 0, sizeof(info));
+	spin_lock_irqsave(&wf->lock, flags);
+	info.timeout = wf->timeout;
+	info.retry_timeout = wf->retry_timeout;
+	info.idle_timeout = wf->idle_timeout;
+	info.may_create = wf->shutdown ? 0 : 1;
+	info.shutdown = wf->shutdown ? 1 : 0;
+	info.binding_count = 1;
+	info.thread_minimum = wf->min_threads;
+	info.thread_maximum = wf->max_threads;
+	info.waiting_worker_count = wf->waiting_workers;
+	info.total_worker_count = wf->total_workers;
+	info.release_count = wf->pending_releases;
+	info.start_routine = wf->start_routine;
+	info.start_parameter = wf->start_param;
+	info.process_id = wf->process_id;
+	info.stack_reserve = wf->stack_reserve;
+	info.stack_commit = wf->stack_commit;
+	spin_unlock_irqrestore(&wf->lock, flags);
+	gb_ob_dereference(obj);
+
+	if (ret_ptr && copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
+		return STATUS_ACCESS_VIOLATION;
+	if (buf_len < sizeof(info))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!buf_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	return copy_to_user((void __user *)(uintptr_t)buf_ptr, &info, sizeof(info)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+/* NtSetInformationWorkerFactory(HANDLE, WORKERFACTORYINFOCLASS, PVOID, ULONG) */
+NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a)
+{
+	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 info_ptr = a[2];
+	u32 len = (u32)a[3];
+	PVOID obj = NULL;
+	struct gb_wf_obj *wf;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wf = obj;
+
+	switch (info_class) {
+	case GB_WF_INFO_TIMEOUT:
+	case GB_WF_INFO_RETRY_TIMEOUT:
+	case GB_WF_INFO_IDLE_TIMEOUT: {
+		s64 v = 0;
+
+		if (info_ptr && len >= sizeof(v)) {
+			if (copy_from_user(&v, (const void __user *)(uintptr_t)info_ptr, sizeof(v))) {
+				gb_ob_dereference(obj);
+				return STATUS_ACCESS_VIOLATION;
+			}
+			spin_lock_irqsave(&wf->lock, flags);
+			if (info_class == GB_WF_INFO_TIMEOUT)
+				wf->timeout = v;
+			else if (info_class == GB_WF_INFO_RETRY_TIMEOUT)
+				wf->retry_timeout = v;
+			else
+				wf->idle_timeout = v;
+			spin_unlock_irqrestore(&wf->lock, flags);
+		}
+		break;
+	}
+	case GB_WF_INFO_THREAD_MAX:
+	case GB_WF_INFO_THREAD_MIN:
+	case GB_WF_INFO_THREAD_SOFTMAX: {
+		u32 v = 0;
+
+		if (info_ptr && len >= sizeof(v)) {
+			if (copy_from_user(&v, (const void __user *)(uintptr_t)info_ptr, sizeof(v))) {
+				gb_ob_dereference(obj);
+				return STATUS_ACCESS_VIOLATION;
+			}
+			spin_lock_irqsave(&wf->lock, flags);
+			if (info_class == GB_WF_INFO_THREAD_MIN)
+				wf->min_threads = v;
+			else if (v > 0)
+				wf->max_threads = v;
+			spin_unlock_irqrestore(&wf->lock, flags);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+
+	gb_ob_dereference(obj);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a)
+{
+	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ob_dereference(obj);
+	return STATUS_SUCCESS;
+}
+
+static bool gb_wf_has_work(struct gb_wf_obj *wf, struct gb_iocp_obj *iocp)
+{
+	return READ_ONCE(wf->shutdown) || READ_ONCE(iocp->depth) > 0 ||
+	       READ_ONCE(wf->pending_releases) > 0;
+}
+
+/*
+ * NtWaitForWorkViaWorkerFactory(HANDLE WorkerFactory, PFILE_IO_COMPLETION_INFO MiniPackets,
+ *                               ULONG Count, PULONG PacketsReturned, PVOID DeferredWork)
+ */
+NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
+{
+	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
+	u64 out_ptr = a[1];
+	u32 count = (u32)a[2];
+	u64 ret_ptr = a[3];
+	PVOID obj = NULL;
+	struct gb_wf_obj *wf;
+	struct gb_iocp_obj *iocp;
+	struct gb_iocp_entry_u stack_entries[16];
+	struct gb_iocp_entry_u *entries = stack_entries;
+	unsigned long flags;
+	u32 n = 0;
+	NTSTATUS st;
+
+	if (count == 0)
+		count = 1;
+	if (count > 256)
+		count = 256;
+
+	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wf = obj;
+	iocp = wf->iocp_obj;
+	if (!iocp) {
+		gb_ob_dereference(obj);
+		return STATUS_INVALID_HANDLE;
+	}
+
+	if (count > ARRAY_SIZE(stack_entries)) {
+		entries = kmalloc_array(count, sizeof(*entries), GFP_KERNEL);
+		if (!entries) {
+			gb_ob_dereference(obj);
+			return STATUS_NO_MEMORY;
+		}
+	}
+
+	spin_lock_irqsave(&wf->lock, flags);
+	wf->waiting_workers++;
+	if (wf->waiting_workers > wf->total_workers)
+		wf->total_workers = wf->waiting_workers;
+	spin_unlock_irqrestore(&wf->lock, flags);
+
+	for (;;) {
+		int rc;
+
+		if (READ_ONCE(wf->shutdown)) {
+			u32 zero = 0;
+
+			st = STATUS_TIMEOUT;
+			if (ret_ptr &&
+			    copy_to_user((void __user *)(uintptr_t)ret_ptr, &zero, sizeof(zero)))
+				st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+
+		n = gb_iocp_pop_batch(iocp, entries, count);
+		if (n > 0) {
+			st = STATUS_SUCCESS;
+			break;
+		}
+
+		spin_lock_irqsave(&wf->lock, flags);
+		if (wf->pending_releases > 0) {
+			wf->pending_releases--;
+			spin_unlock_irqrestore(&wf->lock, flags);
+			memset(&entries[0], 0, sizeof(entries[0]));
+			n = 1;
+			st = STATUS_SUCCESS;
+			break;
+		}
+		spin_unlock_irqrestore(&wf->lock, flags);
+
+		rc = wait_event_interruptible(iocp->wq, gb_wf_has_work(wf, iocp));
+		if (rc < 0) {
+			st = GB_STATUS_KERNEL_APC;
+			break;
+		}
+	}
+
+	spin_lock_irqsave(&wf->lock, flags);
+	if (wf->waiting_workers > 0)
+		wf->waiting_workers--;
+	spin_unlock_irqrestore(&wf->lock, flags);
+
+	if (st == STATUS_SUCCESS && n > 0) {
+		if ((out_ptr && copy_to_user((void __user *)(uintptr_t)out_ptr, entries,
+					     n * sizeof(*entries))) ||
+		    (ret_ptr && copy_to_user((void __user *)(uintptr_t)ret_ptr, &n, sizeof(n))))
+			st = STATUS_ACCESS_VIOLATION;
+	}
+
+	if (entries != stack_entries)
+		kfree(entries);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/* ---- Module init / exit ---- */
+
+int gb_iocp_init(void)
+{
+	static const WCHAR iocp_name[] = {
+		'I', 'o', 'C', 'o', 'm', 'p', 'l', 'e', 't', 'i', 'o', 'n', 0
+	};
+	static const WCHAR wp_name[] = {
+		'W', 'a', 'i', 't', 'C', 'o', 'm', 'p', 'l', 'e', 't', 'i', 'o', 'n',
+		'P', 'a', 'c', 'k', 'e', 't', 0
+	};
+	static const WCHAR wf_name[] = {
+		'T', 'p', 'W', 'o', 'r', 'k', 'e', 'r', 'F', 'a', 'c', 't', 'o', 'r', 'y', 0
+	};
+	struct gb_object_type_initializer init;
+	NTSTATUS st;
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020001U;
+	init.GenericMapping[1] = 0x00020002U;
+	init.GenericMapping[2] = 0x00120000U;
+	init.GenericMapping[3] = GB_IOCP_ALL_ACCESS;
+	init.ValidAccessMask = GB_IOCP_ALL_ACCESS;
+	st = gb_ob_create_type(iocp_name, &init, &gb_iocp_procs, &gb_io_completion_type);
+	if (!NT_SUCCESS(st))
+		return -ENOMEM;
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020001U;
+	init.GenericMapping[1] = 0x00020001U;
+	init.GenericMapping[2] = 0x00020000U;
+	init.GenericMapping[3] = GB_WAIT_PKT_ALL_ACCESS;
+	init.ValidAccessMask = GB_WAIT_PKT_ALL_ACCESS;
+	st = gb_ob_create_type(wp_name, &init, &gb_wait_pkt_procs, &gb_wait_pkt_type);
+	if (!NT_SUCCESS(st)) {
+		gb_io_completion_type = NULL;
+		return -ENOMEM;
+	}
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020080U;
+	init.GenericMapping[1] = 0x0002007FU;
+	init.GenericMapping[2] = 0x00120000U;
+	init.GenericMapping[3] = GB_WF_ALL_ACCESS;
+	init.ValidAccessMask = GB_WF_ALL_ACCESS;
+	st = gb_ob_create_type(wf_name, &init, &gb_wf_procs, &gb_wf_type);
+	if (!NT_SUCCESS(st)) {
+		gb_wait_pkt_type = NULL;
+		gb_io_completion_type = NULL;
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+void gb_iocp_exit(void)
+{
+	gb_wf_type = NULL;
+	gb_wait_pkt_type = NULL;
+	gb_io_completion_type = NULL;
+}
