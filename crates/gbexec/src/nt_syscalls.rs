@@ -37,10 +37,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
+mod kernel_iocp;
 mod kernel_ps;
 mod kernel_registry;
 mod kernel_security;
 mod kernel_sync;
+mod kernel_wnf;
 mod token;
 
 pub const STATUS_SUCCESS: i32 = 0;
@@ -660,10 +662,16 @@ struct IoStatusBlock {
     information: usize,
 }
 
-type IocpQueue = Arc<(Mutex<VecDeque<(u64, u64, i32, usize)>>, Condvar)>;
+type LocalIocpQueue = Arc<(Mutex<VecDeque<(u64, u64, i32, usize)>>, Condvar)>;
+
+#[derive(Clone)]
+pub(crate) enum IocpQueue {
+    Kernel(u64),
+    Local(LocalIocpQueue),
+}
 
 struct WorkerFactoryState {
-    iocp: IocpQueue,
+    iocp: LocalIocpQueue,
     start_routine: u64,
     start_param: u64,
     max_threads: u32,
@@ -1818,7 +1826,7 @@ enum NtObject {
     NamedDirectory(String),
     SymLink(String),
     IoCompletion {
-        queue: IocpQueue,
+        queue: LocalIocpQueue,
     },
     WorkerFactory {
         wf: Arc<WorkerFactoryState>,
@@ -1979,7 +1987,7 @@ impl NtObject {
                 associated,
             } => Self::WaitCompletionPacket {
                 target_h: *target_h,
-                iocp: iocp.as_ref().map(Arc::clone),
+                iocp: iocp.clone(),
                 apc_ctx: *apc_ctx,
                 associated: *associated,
             },
@@ -4614,11 +4622,15 @@ fn nt_set_information_file(args: &[u64; 11]) -> i32 {
         }
         let port_h = u64::from_le_bytes(port_b);
         let key = u64::from_le_bytes(key_b);
+        let iocp_q = if port_h == 0 {
+            None
+        } else {
+            lookup_iocp_handle(port_h)
+        };
         with_nt(|st| {
             if port_h == 0 {
                 st.file_iocps.remove(&h);
-            } else if let Some(NtObject::IoCompletion { queue }) = st.handles.get(&port_h) {
-                let q = Arc::clone(queue);
+            } else if let Some(q) = iocp_q {
                 st.file_iocps.insert(h, (q, key));
             }
         });
@@ -10027,18 +10039,43 @@ fn maybe_spawn_wf_worker(wf: &Arc<WorkerFactoryState>) {
     }
 }
 
-fn post_iocp_and_wake(iocp: &IocpQueue, pkt: (u64, u64, i32, usize)) {
-    {
-        let (lock, cvar) = &**iocp;
-        if let Ok(mut q) = lock.lock() {
-            q.push_back(pkt);
-            cvar.notify_one();
-        }
+pub(crate) fn lookup_iocp_handle(h: u64) -> Option<IocpQueue> {
+    if kernel_sync::is_kernel_handle(h) {
+        return Some(IocpQueue::Kernel(h));
     }
-    let key = Arc::as_ptr(iocp) as usize;
-    let wf_opt = with_nt(|st| st.iocp_factories.get(&key).cloned());
-    if let Some(wf) = wf_opt {
-        maybe_spawn_wf_worker(&wf);
+    with_nt(|st| match st.handles.get(&h) {
+        Some(NtObject::IoCompletion { queue }) => Some(IocpQueue::Local(Arc::clone(queue))),
+        _ => None,
+    })
+}
+
+pub(crate) fn has_legacy_wait_packet_assoc(pkt_h: u64) -> bool {
+    with_nt(|st| {
+        st.event_wait_packets
+            .values()
+            .any(|v| v.iter().any(|a| a.pkt_h == pkt_h))
+    })
+}
+
+fn post_iocp_and_wake(iocp: &IocpQueue, pkt: (u64, u64, i32, usize)) {
+    match iocp {
+        IocpQueue::Kernel(h) => {
+            let _ = kernel_iocp::post_packet(*h, pkt.0, pkt.1, pkt.2, pkt.3);
+        }
+        IocpQueue::Local(q) => {
+            {
+                let (lock, cvar) = &**q;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.push_back(pkt);
+                    cvar.notify_one();
+                }
+            }
+            let key = Arc::as_ptr(q) as usize;
+            let wf_opt = with_nt(|st| st.iocp_factories.get(&key).cloned());
+            if let Some(wf) = wf_opt {
+                maybe_spawn_wf_worker(&wf);
+            }
+        }
     }
 }
 
@@ -10085,6 +10122,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         return kernel_security::call(name, args);
     }
     if let Some(st) = kernel_ps::try_dispatch(name, args) {
+        return st;
+    }
+    if let Some(st) = kernel_wnf::try_dispatch(name, args) {
+        return st;
+    }
+    if let Some(st) = kernel_iocp::try_dispatch(name, args) {
         return st;
     }
     match name {
@@ -12762,7 +12805,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 _ => None,
             });
             if let Some(q) = q_opt {
-                post_iocp_and_wake(&q, (key_ctx, apc_ctx, st_val, info));
+                post_iocp_and_wake(&IocpQueue::Local(q), (key_ctx, apc_ctx, st_val, info));
             }
             STATUS_SUCCESS
         }
@@ -14708,17 +14751,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 //   +0x00 PVOID CompletionKey; +0x08 HANDLE CompletionPort;
                 let comp_key = unsafe { ptr::read_unaligned(info_buf as *const u64) };
                 let comp_port = unsafe { ptr::read_unaligned(info_buf.add(8) as *const u64) };
-                let pair = with_nt(|st| {
-                    let iocp_q = match st.handles.get(&comp_port) {
-                        Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
-                        _ => None,
-                    };
-                    let alpc_slot = match st.handles.get(&port_h) {
-                        Some(NtObject::ScmAlpcPort { iocp, .. }) => Some(Arc::clone(iocp)),
-                        _ => None,
-                    };
-                    (iocp_q, alpc_slot)
+                let iocp_q = lookup_iocp_handle(comp_port);
+                let alpc_slot = with_nt(|st| match st.handles.get(&port_h) {
+                    Some(NtObject::ScmAlpcPort { iocp, .. }) => Some(Arc::clone(iocp)),
+                    _ => None,
                 });
+                let pair = (iocp_q, alpc_slot);
                 if let (Some(q), Some(slot)) = pair
                     && let Ok(mut g) = slot.lock()
                 {
@@ -14829,11 +14867,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let out_sig = args[7] as *mut u8;
             let kernel_sig =
                 kernel_sync::is_kernel_handle(target_h) && kernel_sync::try_wait_single(target_h);
+            let iocp_resolved = lookup_iocp_handle(iocp_h);
             let (iocp_opt, already_sig) = with_nt(|st| {
-                let iocp = match st.handles.get(&iocp_h) {
-                    Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
-                    _ => None,
-                };
+                let iocp = iocp_resolved.clone();
                 let signaled = kernel_sig
                     || match st.handles.get(&target_h) {
                         Some(NtObject::Event {
@@ -14873,7 +14909,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }) = st.handles.get_mut(&pkt_h)
                 {
                     *t = Some(target_h);
-                    *pi = iocp.as_ref().map(Arc::clone);
+                    *pi = iocp.clone();
                     *pa = apc_ctx;
                     *associated = true;
                 }
@@ -14883,7 +14919,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         .or_default()
                         .push(WaitAssoc {
                             pkt_h,
-                            iocp: Arc::clone(q),
+                            iocp: q.clone(),
                             key_ctx,
                             apc_ctx,
                             status: io_st,
@@ -14924,8 +14960,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     let before = vec.len();
                     vec.retain(|a| a.pkt_h != pkt_h);
                     removed_wait = vec.len() < before;
+                } else {
+                    for vec in st.event_wait_packets.values_mut() {
+                        let before = vec.len();
+                        vec.retain(|a| a.pkt_h != pkt_h);
+                        if vec.len() < before {
+                            removed_wait = true;
+                        }
+                    }
                 }
-                (was_assoc, removed_wait, iocp, apc)
+                (was_assoc || removed_wait, removed_wait, iocp, apc)
             });
             if !was_assoc {
                 return 0xC000_0120u32 as i32; // STATUS_CANCELLED (not associated)
@@ -14934,7 +14978,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 return STATUS_SUCCESS;
             }
             if remove_sig
-                && let Some(q) = iocp_opt
+                && let Some(IocpQueue::Local(q)) = iocp_opt
                 && let Ok(mut guard) = q.0.lock()
                 && let Some(pos) = guard.iter().position(|(_, a, _, _)| *a == apc)
             {
@@ -17293,15 +17337,7 @@ fn handle_scm_alpc_message(
         if let Ok(g) = iocp_slot.lock()
             && let Some((ref iocp_q, comp_key)) = *g
         {
-            let iocp_ptr = Arc::as_ptr(iocp_q) as usize;
-            let (ref lock, ref cv) = **iocp_q;
-            if let Ok(mut iq) = lock.lock() {
-                iq.push_back((comp_key, 0, STATUS_SUCCESS, total_len));
-                cv.notify_one();
-            }
-            if let Some(wf) = with_nt(|st| st.iocp_factories.get(&iocp_ptr).cloned()) {
-                maybe_spawn_wf_worker(&wf);
-            }
+            post_iocp_and_wake(iocp_q, (comp_key, 0, STATUS_SUCCESS, total_len));
         }
         return STATUS_SUCCESS;
     }

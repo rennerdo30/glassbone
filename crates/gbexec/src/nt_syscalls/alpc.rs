@@ -21,7 +21,8 @@ use super::{
     IocpQueue, NtObject, ObjectAttributes, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
     STATUS_TIMEOUT, SYS_GETTID, UnicodeString, alloc_handle, dispatch_nt_syscall,
-    post_iocp_and_wake, read_obj_attr_path, read_timeout_ms, read_unicode_string, with_nt,
+    lookup_iocp_handle, post_iocp_and_wake, read_obj_attr_path, read_timeout_ms,
+    read_unicode_string, with_nt,
 };
 use crate::runtime::{
     MAP_FAILED, PROT_READ, PROT_WRITE, TRACE_SYSCALLS, getpid, mmap, munmap, syscall,
@@ -1585,10 +1586,7 @@ pub(super) fn set_information(args: &[u64; 11]) -> i32 {
     }
     let key = unsafe { rd_u64(buf, ASSOC_COMPLETION_KEY) };
     let iocp_h = unsafe { rd_u64(buf, ASSOC_COMPLETION_PORT) };
-    let Some(q) = with_nt(|st| match st.handles.get(&iocp_h) {
-        Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
-        _ => None,
-    }) else {
+    let Some(q) = lookup_iocp_handle(iocp_h) else {
         return STATUS_INVALID_HANDLE;
     };
     if let Ok(mut g) = port.inbox.iocp.lock() {
