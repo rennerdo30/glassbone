@@ -61,8 +61,19 @@ the real drivers of the set.
    bind with **0 unresolved imports**; `msrpc.sys`, `wmilib.sys`, `wpprecorder.sys`, `hidparse.sys`,
    `dxgkrnl.sys` (creating `\Device\DxgKrnl`), and `win32k.sys` (establishing Win32 callouts)
    all initialize with `STATUS_SUCCESS` (`0x00000000`) and unload cleanly on `rmmod glassbone`.
-3. **Next** — win32k service table and syscall forwarding from gbexec; W32 callouts; GUI thread
-   conversion; `NtUserProcessConnect` (user32's DLL init) succeeds with the real user32.
-4. User-mode callbacks; window creation and the message loop.
+3. **Done** — Real `cng.sys` (`\Device\CNG`, CSPRNG boot entropy via `SystemBootEntropyInformation`)
+   + full 14-image `win32k` bring-up (`win32k.sys`, `win32kbase.sys`, `win32kfull.sys`,
+   `win32kbase_rs.sys`) returning `STATUS_SUCCESS`; `Win32kKernelExportsSet` (v1.5, 8 `Kf*`
+   callbacks) and `Win32kSystemTableAdd` registering both real W32 SSDTs (`W32pServiceTable` and
+   `W32pServiceTableFilter`, 1,499 entries, `0x1000..0x15da`); `GLASSBONE_IOC_W32_SYSCALL` with
+   SMAP-safe user-access Win64 varargs dispatch, automatic GUI process/thread conversion and
+   teardown via `W32CalloutDispatch` (`ProcessCallout`/`ThreadCallout`), shmem-shared user/session
+   section views (`GdiSharedHandleTable` mapped into `PEB+0xf8` by real `GdiProcessCallout`),
+   user-mode `ZwAllocateVirtualMemory` + `ObOpenObjectByPointer` for K2 OB objects, and `gbexec`
+   `0x1000+` syscall forwarding. Verified with `samples/w32_services` (live `NtGdiInit`,
+   `NtGdiCreateSolidBrush`, `NtGdiCreateBitmap`, `NtGdiDeleteObjectApp`, `NtUserGetThreadState`)
+   and unmodified Windows 11 `win32u.dll` under `gbexec`.
+4. **Next** — `csrss.exe`/`winsrv` session init (`NtUserInitialize`, `CsrClientConnectToServer` ->
+   `NtUserProcessConnect` for unmodified `user32.dll`/`gdi32.dll`), `KeUserModeCallback` round-trip,
+   window creation, and the message loop.
 5. Display output: dxgkrnl + display driver, presented on Wayland.
-6. csrss (real) for the parts of the window station/desktop setup Windows does there.

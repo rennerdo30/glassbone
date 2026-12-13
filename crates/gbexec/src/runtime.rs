@@ -10,9 +10,10 @@ use glassbone_uapi::{
     GB_HANDLE_OP_OPEN_PROCESS_TOKEN, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
     GB_HANDLE_OP_RESERVE_IN, GB_HANDLE_OP_SET_PROCESS_TOKEN, GB_SERVICE_MAX_ARGS,
     GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL,
-    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_MAX_WIN_PATH, GbBoot,
-    GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
+    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_IOC_W32_SYSCALL,
+    GLASSBONE_MAX_WIN_PATH, GbBoot, GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup,
+    GbW32Syscall, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -478,6 +479,24 @@ pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
     } else {
         req.nt_status
     }
+}
+
+/// Forward a Win32k (`0x1000+`) syscall to Microsoft's `win32k.sys` loaded in `glassbone.ko`.
+/// Returns `Some(rax)` when `win32k.sys` is loaded and handled the call, or `None` when
+/// no W32 SSDT is registered (`-ENOSYS`) so the caller falls back to existing paths.
+pub fn invoke_kernel_w32_syscall(ssn: u32, args: [u64; GB_SERVICE_MAX_ARGS]) -> Option<u64> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return None;
+    }
+    let mut req = GbW32Syscall {
+        ssn,
+        nargs: GB_SERVICE_MAX_ARGS as u32,
+        ret: 0,
+        args,
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_W32_SYSCALL, &mut req) };
+    if rc == 0 { Some(req.ret) } else { None }
 }
 
 /* ---- The kernel's handle table (docs/KERNEL.md, K1) ---- */

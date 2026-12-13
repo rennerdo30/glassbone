@@ -1355,6 +1355,40 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         args[4 + i] = unsafe { *rsp.add(5 + i) };
     }
 
+    if raw_ssn >= 0x1000 {
+        let mut w32_args = [0u64; glassbone_uapi::GB_SERVICE_MAX_ARGS];
+        w32_args[..11].copy_from_slice(&args);
+        let teb: u64;
+        unsafe {
+            core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly));
+        }
+        let stack_base = if teb > 0x10000 {
+            unsafe { *((teb + 0x08) as *const u64) as usize }
+        } else {
+            0
+        };
+        for i in 7..(glassbone_uapi::GB_SERVICE_MAX_ARGS - 4) {
+            let slot = unsafe { rsp.add(5 + i) } as usize;
+            if stack_base == 0 || slot + 8 <= stack_base {
+                w32_args[4 + i] = unsafe { *(slot as *const u64) };
+            }
+        }
+        if let Some(w32_ret) = runtime::invoke_kernel_w32_syscall(raw_ssn, w32_args) {
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let nm = resolve_ssn_name(raw_ssn).unwrap_or("?");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x}",
+                    w32_args[0],
+                    w32_args[1]
+                );
+            }
+            uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
+            sud_set(SUD_BLOCK);
+            return;
+        }
+    }
+
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
