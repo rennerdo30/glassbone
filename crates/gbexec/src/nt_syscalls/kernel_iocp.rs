@@ -252,6 +252,9 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                     let _ = deliver_pending_user_apcs();
                     continue;
                 }
+                if st == STATUS_SUCCESS {
+                    maybe_spawn_for_wf(args[0]);
+                }
                 return Some(st);
             }
         }

@@ -70,7 +70,7 @@ for csrss. The stages without that dependency go first:
 
 1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
    namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
-2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly).
+2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
 ### K5: the configuration manager
@@ -172,6 +172,40 @@ for csrss. The stages without that dependency go first:
   `glassbone.ko` (`nt_syscalls/kernel_security.rs`), including real client-token impersonation
   in `NtAlpcImpersonateClientOfPort` and cross-process token open/set via `GB_HANDLE_OP_*`.
   `lsass.exe`, `services.exe`, and the 7 running Windows 11 services run on kernel tokens.
+
+### K6: WNF, I/O completion, worker factories, and ALPC
+
+- **K6a — Windows Notification Facility (`nt_wnf.c`):** System-, session-, and process-scoped
+  state store with monotonic `ChangeStamp` and optional CAS (`MatchingChangeStamp`),
+  cross-process subscriptions, process notification event registration
+  (`NtSetWnfProcessNotificationEvent` accepting K2 kernel `Event` handles), and
+  `NtGetCompleteWnfStateSubscription` writing the exact 48-byte Windows 11 26100
+  `_WNF_DELIVERY_DESCRIPTOR` with inline payload at `StateDataOffset = 0x30` and the fired
+  event mask (`WNF_STATE_DATA_CHANGED`). `gbexec` routes all `Nt*Wnf*` syscalls to
+  `glassbone.ko` (`nt_syscalls/kernel_wnf.rs`), carrying live cross-process `WNF_SCM_*`
+  notifications from `services.exe` to `RpcEpMap.dll`.
+- **K6b — I/O completion, wait completion packets, and worker factories (`nt_iocp.c`):**
+  Registers real Object Manager types `IoCompletion`, `WaitCompletionPacket`, and
+  `TpWorkerFactory`. `WaitCompletionPacket` embeds an IRQ-safe inline wait block directly in
+  `nt_ke.c` (`gb_iocp_on_object_signaled` + `gb_ke_try_consume`) so any kernel Event, Timer,
+  Process, Thread, Mutant, or Semaphore signal posts directly to the target `IoCompletion`
+  port. `TpWorkerFactory` coordinates thread-pool queues, `MinThreads` / `MaxThreads`, and
+  `NtWaitForWorkViaWorkerFactory` (including deferred ALPC sends). `gbexec` routes all
+  `Nt*IoCompletion*`, `Nt*WaitCompletionPacket`, and `Nt*WorkerFactory*` syscalls to
+  `glassbone.ko` (`nt_syscalls/kernel_iocp.rs`).
+- **K6c — Advanced Local Procedure Call (`nt_alpc.c`):** Registers the real Object Manager
+  `ALPC Port` type and implements all 23 `NtAlpc*` system services directly in kernel memory
+  with zero Unix domain sockets (`/tmp/gb_alpc` is no longer created): named connection ports,
+  client/server communication ports, connection handshakes, synchronous requests, asynchronous
+  requests/replies, datagrams, direct completion posting to K6b kernel `IoCompletion` ports,
+  shmem-backed port sections and section views (`shmem_file_setup` + `vm_mmap`/`vm_munmap`
+  with page-aligned sub-page view offsets), real Ring-0 sender token impersonation
+  (`NtAlpcImpersonateClientOfPort`), `NtAlpcOpenSenderProcess`, `NtAlpcOpenSenderThread`,
+  `NtAlpcQueryInformationMessage` (sender user SID), and the built-in kernel Security
+  Reference Monitor (`\SeRmCommandPort` <-> `\SeLsaCommandPort`) and Power Manager
+  (`\PowerPort`) ports. `gbexec` routes all `NtAlpc*` syscalls and deferred worker-factory
+  ALPC sends to `glassbone.ko` (`nt_syscalls/kernel_alpc.rs`). `lsass.exe`, `services.exe`,
+  `sc.exe`, and all 7 running Windows 11 services communicate purely over Ring-0 kernel ALPC.
 
 ### Event tracing
 

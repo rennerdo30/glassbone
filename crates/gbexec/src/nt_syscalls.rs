@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
+mod kernel_alpc;
 mod kernel_iocp;
 mod kernel_ps;
 mod kernel_registry;
@@ -9998,14 +9999,20 @@ fn run_worker_factory_deferred_work(deferred: u64) {
     let port = unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE_PORT) as *const u64) };
     let send_flags =
         unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE_FLAGS) as *const u32) };
-    if msg == 0 || !alpc::is_port(port) {
+    if msg == 0 {
         return;
     }
     let mut a = [0u64; 11];
     a[0] = port;
     a[1] = u64::from(send_flags);
     a[2] = msg;
-    let st = alpc::send_wait_receive(&a);
+    let st = if kernel_alpc::is_available() && kernel_sync::is_kernel_handle(port) {
+        kernel_alpc::send_wait_receive(&a)
+    } else if alpc::is_port(port) {
+        alpc::send_wait_receive(&a)
+    } else {
+        return;
+    };
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || st != STATUS_SUCCESS {
         eprintln!(
             "[gbexec-nt] worker factory deferred ALPC send (port={port:#x}, flags={send_flags:#x}) -> {st:#x}"
@@ -10128,6 +10135,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         return st;
     }
     if let Some(st) = kernel_iocp::try_dispatch(name, args) {
+        return st;
+    }
+    if let Some(st) = kernel_alpc::try_dispatch(name, args) {
         return st;
     }
     match name {

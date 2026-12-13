@@ -455,6 +455,12 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
         "NtCreateTokenEx" => return call_with_stack_args(name, args, 17),
         "NtAccessCheckByTypeAndAuditAlarm" => return call_with_stack_args(name, args, 16),
         "NtAlpcImpersonateClientOfPort" | "NtAlpcImpersonateClientContainerOfPort" => {
+            if super::kernel_alpc::is_available() && super::kernel_sync::is_kernel_handle(args[0]) {
+                let Some(id) = kernel_service(name) else {
+                    return STATUS_NOT_IMPLEMENTED;
+                };
+                return kernel_service_call(id, args);
+            }
             return impersonate_alpc_client(args);
         }
         _ => {}
