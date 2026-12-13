@@ -50,6 +50,7 @@
 #include "nt_wnf.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
+#include "nt_file.h"
 #include "nt_section.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
@@ -85,7 +86,6 @@ static struct gb_object_type_stub gb_type_device_obj    = { 0x44455643U, "Device
 static struct gb_object_type_stub gb_type_driver_obj    = { 0x44525652U, "Driver" };
 static struct gb_object_type_stub gb_type_semaphore_obj = { 0x53454D41U, "Semaphore" };
 
-static POBJECT_TYPE gb_io_file_type      = &gb_type_file_obj;
 static POBJECT_TYPE gb_ex_event_type     = &gb_type_event_obj;
 static POBJECT_TYPE gb_io_device_type    = &gb_type_device_obj;
 static POBJECT_TYPE gb_io_driver_type    = &gb_type_driver_obj;
@@ -4088,6 +4088,10 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		return STATUS_INVALID_PARAMETER;
 	*file_handle = NULL;
 
+	if (gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb,
+				  create_disp, create_opts) == STATUS_SUCCESS)
+		return STATUS_SUCCESS;
+
 	if (gb_utf16_to_ascii(obj_attr->ObjectName, nt_path, sizeof(nt_path)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 
@@ -4149,6 +4153,12 @@ static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
 
 	if (!buffer && length > 0)
 		return STATUS_INVALID_PARAMETER;
+	{
+		NTSTATUS fst = gb_file_read_kernel(file_handle, iosb, buffer, length, byte_offset);
+
+		if (fst != STATUS_INVALID_HANDLE)
+			return fst;
+	}
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(file_handle);
@@ -4210,6 +4220,12 @@ static NTSTATUS NTAPI nt_ZwWriteFile(HANDLE file_handle,
 
 	if (!buffer && length > 0)
 		return STATUS_INVALID_PARAMETER;
+	{
+		NTSTATUS fst = gb_file_write_kernel(file_handle, iosb, buffer, length, byte_offset);
+
+		if (fst != STATUS_INVALID_HANDLE)
+			return fst;
+	}
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(file_handle);
@@ -8208,6 +8224,13 @@ static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle,
 
 	if (!file_info)
 		return STATUS_INVALID_PARAMETER;
+	{
+		NTSTATUS fst = gb_file_query_info_kernel(file_handle, iosb, file_info,
+							 length, info_class);
+
+		if (fst != STATUS_INVALID_HANDLE)
+			return fst;
+	}
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(file_handle);
@@ -9676,11 +9699,14 @@ static NTSTATUS NTAPI nt_ZwCreateSection(PHANDLE sec_h, ACCESS_MASK access,
 	*sec_h = NULL;
 
 	if (file_h) {
-		spin_lock_irqsave(&gb_khandle_lock, flags);
-		fent = gb_khandle_find_locked(file_h);
-		if (fent && fent->kind == GB_KHND_FILE && fent->filp)
-			filp = get_file(fent->filp);
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		filp = gb_file_ref_filp(file_h, NULL);
+		if (!filp) {
+			spin_lock_irqsave(&gb_khandle_lock, flags);
+			fent = gb_khandle_find_locked(file_h);
+			if (fent && fent->kind == GB_KHND_FILE && fent->filp)
+				filp = get_file(fent->filp);
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		}
 		if (!filp)
 			return STATUS_INVALID_HANDLE;
 	}
@@ -12224,14 +12250,17 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 	if (!sec_obj)
 		return STATUS_INVALID_PARAMETER;
 	if (file_h) {
-		struct gb_khandle_entry *fent;
-		unsigned long flags;
+		filp = gb_file_ref_filp(file_h, NULL);
+		if (!filp) {
+			struct gb_khandle_entry *fent;
+			unsigned long flags;
 
-		spin_lock_irqsave(&gb_khandle_lock, flags);
-		fent = gb_khandle_find_locked(file_h);
-		if (fent && fent->kind == GB_KHND_FILE && fent->filp)
-			filp = get_file(fent->filp);
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+			spin_lock_irqsave(&gb_khandle_lock, flags);
+			fent = gb_khandle_find_locked(file_h);
+			if (fent && fent->kind == GB_KHND_FILE && fent->filp)
+				filp = get_file(fent->filp);
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		}
 	}
 	st = gb_section_create_kernel(sec_obj, max_sz ? (u64)max_sz->QuadPart : 0,
 				      page_prot, alloc_attrs, filp);
@@ -14678,7 +14707,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ObGetFilterVersion",                 (void *)nt_ObGetFilterVersion },
 	{ "PsProcessType",                      (void *)&gb_ps_process_type },
 	{ "PsThreadType",                       (void *)&gb_ps_thread_type },
-	{ "IoFileObjectType",                   (void *)&gb_io_file_type },
+	{ "IoFileObjectType",                   (void *)&gb_io_file_object_type },
 	{ "ExEventObjectType",                  (void *)&gb_ex_event_type },
 
 	/* Process, Thread & Memory Introspection */
@@ -16144,8 +16173,21 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
+	rc = gb_file_init();
+	if (rc) {
+		gb_alpc_exit();
+		gb_iocp_exit();
+		gb_se_exit();
+		gb_ke_obj_exit();
+		gb_ps_types_exit();
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
+		return rc;
+	}
 	rc = gb_section_init();
 	if (rc) {
+		gb_file_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16159,6 +16201,7 @@ int gb_nt_exports_init(void)
 	rc = gb_cm_init();
 	if (rc) {
 		gb_section_exit();
+		gb_file_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16173,6 +16216,7 @@ int gb_nt_exports_init(void)
 	if (rc) {
 		gb_cm_exit();
 		gb_section_exit();
+		gb_file_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16189,6 +16233,7 @@ int gb_nt_exports_init(void)
 		gb_etw_exit();
 		gb_cm_exit();
 		gb_section_exit();
+		gb_file_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16399,6 +16444,7 @@ void gb_nt_exports_exit(void)
 
 	gb_ps_initial_system_process = NULL;
 	gb_section_exit();
+	gb_file_exit();
 	gb_alpc_exit();
 	gb_wnf_exit();
 	gb_etw_exit();

@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Kernel File objects and I/O system services (docs/KERNEL.md, stage K7b).
+ */
+#ifndef _GLASSBONE_NT_FILE_H
+#define _GLASSBONE_NT_FILE_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+struct file;
+
+extern POBJECT_TYPE gb_io_file_object_type;
+
+int gb_file_init(void);
+void gb_file_exit(void);
+
+/* Returns a referenced Linux struct file* for a kernel File handle (for nt_section.c). */
+struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir);
+
+/* Kernel-pointer helpers for Ring-0 Zw*File exports in nt_exports.c. */
+NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
+			       POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
+			       ULONG create_disp, ULONG create_opts);
+NTSTATUS gb_file_read_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, PVOID buf,
+			     ULONG len, PLARGE_INTEGER byte_off);
+NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *buf,
+			      ULONG len, PLARGE_INTEGER byte_off);
+NTSTATUS gb_file_query_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
+				   PVOID info, ULONG len, ULONG info_class);
+NTSTATUS gb_file_set_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
+				 const void *info, ULONG len, ULONG info_class);
+NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb);
+
+/* NT system services */
+NTSTATUS gb_svc_NtCreateFile(const u64 *a);
+NTSTATUS gb_svc_NtOpenFile(const u64 *a);
+NTSTATUS gb_svc_NtReadFile(const u64 *a);
+NTSTATUS gb_svc_NtWriteFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationFile(const u64 *a);
+NTSTATUS gb_svc_NtFlushBuffersFile(const u64 *a);
+NTSTATUS gb_svc_NtFlushBuffersFileEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryDirectoryFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryDirectoryFileEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryAttributesFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryFullAttributesFile(const u64 *a);
+NTSTATUS gb_svc_NtDeleteFile(const u64 *a);
+
+#endif /* _GLASSBONE_NT_FILE_H */

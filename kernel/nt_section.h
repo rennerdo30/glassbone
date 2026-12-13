@@ -38,5 +38,6 @@ NTSTATUS gb_svc_NtUnmapViewOfSectionEx(const u64 *a);
 NTSTATUS gb_svc_NtQuerySection(const u64 *a);
 NTSTATUS gb_svc_NtExtendSection(const u64 *a);
 NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a);
+NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a);
 
 #endif /* _GLASSBONE_NT_SECTION_H */

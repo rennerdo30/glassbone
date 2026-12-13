@@ -41,6 +41,7 @@ static inline struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #endif
 
 #include "nt_section.h"
+#include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
@@ -78,6 +79,7 @@ static inline struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_STATUS_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000L)
 #define GB_STATUS_NOT_MAPPED_VIEW    ((NTSTATUS)0xC0000019L)
 #define GB_STATUS_INVALID_VIEW_SIZE  ((NTSTATUS)0xC000001FL)
+#define GB_STATUS_INVALID_FILE_SEC   ((NTSTATUS)0xC0000020L)
 #define GB_STATUS_INVALID_PAGE_PROT  ((NTSTATUS)0xC0000045L)
 #define GB_STATUS_NOT_SAME_DEVICE    ((NTSTATUS)0xC00000D4L)
 
@@ -106,6 +108,7 @@ struct gb_section {
 struct gb_sec_view {
 	struct list_head node;
 	u32 tgid;
+	u32 win_prot;
 	u64 base;
 	u64 size;
 	struct gb_section *sec; /* referenced via gb_ob_reference */
@@ -495,8 +498,6 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		return STATUS_INVALID_PARAMETER;
 	if (!gb_sec_prot_valid(page_prot))
 		return GB_STATUS_INVALID_PAGE_PROT;
-	if (file_h != NULL)
-		return STATUS_NOT_IMPLEMENTED;
 	if (alloc_attrs & GB_SEC_IMAGE)
 		return STATUS_NOT_IMPLEMENTED;
 
@@ -545,13 +546,35 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		}
 	}
 
-	final_sz = req_sz ? PAGE_ALIGN(req_sz) : PAGE_SIZE;
-	if (final_sz == 0 || final_sz > GB_SEC_MAX_SHMEM_SIZE)
-		return STATUS_NO_MEMORY;
+	if (file_h != NULL) {
+		bool is_dir = false;
+		loff_t fsz;
+		bool ro = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 
-	file = gb_sec_shmem_setup("gb_sec", (loff_t)final_sz);
-	if (IS_ERR(file))
-		return STATUS_NO_MEMORY;
+		file = gb_file_ref_filp(file_h, &is_dir);
+		if (!file)
+			return STATUS_NOT_IMPLEMENTED;
+		if (is_dir) {
+			fput(file);
+			return GB_STATUS_INVALID_FILE_SEC;
+		}
+		fsz = i_size_read(file_inode(file));
+		final_sz = req_sz ? req_sz : (fsz > 0 ? (u64)fsz : PAGE_SIZE);
+		if (!ro && final_sz > (u64)fsz) {
+			if (vfs_truncate(&file->f_path, (loff_t)final_sz) != 0) {
+				fput(file);
+				return STATUS_ACCESS_DENIED;
+			}
+		}
+	} else {
+		final_sz = req_sz ? PAGE_ALIGN(req_sz) : PAGE_SIZE;
+		if (final_sz == 0 || final_sz > GB_SEC_MAX_SHMEM_SIZE)
+			return STATUS_NO_MEMORY;
+
+		file = gb_sec_shmem_setup("gb_sec", (loff_t)final_sz);
+		if (IS_ERR(file))
+			return STATUS_NO_MEMORY;
+	}
 
 	st = gb_ob_create_object(gb_mm_section_object_type, NULL, handle_attrs, NULL,
 				 sizeof(*sec), &obj);
@@ -564,9 +587,10 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 	sec->file = file;
 	sec->max_size = final_sz;
 	sec->page_prot = page_prot ? page_prot : GB_PAGE_READWRITE;
-	sec->alloc_attrs = alloc_attrs ? alloc_attrs : GB_SEC_COMMIT;
+	sec->alloc_attrs = alloc_attrs ? alloc_attrs :
+			   (file_h ? GB_SEC_FILE : GB_SEC_COMMIT);
 	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY;
-	sec->is_file_backed = false;
+	sec->is_file_backed = (file_h != NULL);
 
 	if (has_name) {
 		PVOID existing = NULL;
@@ -804,6 +828,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		return STATUS_NO_MEMORY;
 	}
 	v->tgid = (u32)task_tgid_vnr(current);
+	v->win_prot = win_prot ? win_prot : GB_PAGE_READWRITE;
 	v->base = (u64)mapped;
 	v->size = aligned_len;
 	v->sec = sec; /* sec_obj ref transferred */
@@ -1034,6 +1059,89 @@ NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a)
 	mutex_unlock(&gb_sec_lock);
 
 	return (in1 && in1 == in2) ? STATUS_SUCCESS : GB_STATUS_NOT_SAME_DEVICE;
+}
+
+/*
+ * NtQueryVirtualMemory(HANDLE ProcessHandle, PVOID BaseAddress, ULONG Class,
+ *                      PVOID Buffer, SIZE_T Length, PSIZE_T ReturnLength)
+ * Serves MemoryBasicInformation (0) and MemoryRegionInformation (3) for views
+ * mapped by glassbone.ko; returns STATUS_NOT_MAPPED_VIEW for all other regions
+ * so gbexec handles private VM and SEC_IMAGE mappings.
+ */
+NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	u64 query_addr = a[1];
+	u32 info_class = (u32)a[2];
+	u64 out_ptr = a[3];
+	u64 out_len = a[4];
+	u64 ret_ptr = a[5];
+	u32 tgid = (u32)task_tgid_vnr(current);
+	struct gb_sec_view *v;
+	u64 v_base = 0, v_size = 0;
+	u32 v_prot = GB_PAGE_READWRITE;
+	bool found = false;
+
+	if (!out_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (info_class != 0 && info_class != 3)
+		return GB_STATUS_NOT_MAPPED_VIEW;
+	if (!gb_sec_is_current_process_handle(proc_h))
+		return GB_STATUS_NOT_MAPPED_VIEW;
+
+	mutex_lock(&gb_sec_lock);
+	list_for_each_entry(v, &gb_sec_views, node) {
+		if (v->tgid == tgid && query_addr >= v->base && query_addr < v->base + v->size) {
+			v_base = v->base;
+			v_size = v->size;
+			v_prot = v->win_prot;
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&gb_sec_lock);
+
+	if (!found)
+		return GB_STATUS_NOT_MAPPED_VIEW;
+
+	{
+		u64 need = 48;
+		u8 buf[48];
+
+		if (ret_ptr &&
+		    copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
+			return STATUS_ACCESS_VIOLATION;
+		if (out_len < sizeof(buf))
+			return STATUS_INFO_LENGTH_MISMATCH;
+
+		memset(buf, 0, sizeof(buf));
+		if (info_class == 0) {
+			/* MEMORY_BASIC_INFORMATION */
+			u64 page_base = query_addr & PAGE_MASK;
+			u64 rem = (v_base + v_size) - page_base;
+			u32 state = 0x1000U;   /* MEM_COMMIT */
+			u32 mtype = 0x40000U;  /* MEM_MAPPED */
+
+			memcpy(buf + 0, &page_base, 8);
+			memcpy(buf + 8, &v_base, 8);
+			memcpy(buf + 16, &v_prot, 4);
+			memcpy(buf + 24, &rem, 8);
+			memcpy(buf + 32, &state, 4);
+			memcpy(buf + 36, &v_prot, 4);
+			memcpy(buf + 40, &mtype, 4);
+		} else {
+			/* MEMORY_REGION_INFORMATION (class 3) */
+			u32 rtype = 0x02U; /* MappedDataFile */
+
+			memcpy(buf + 0, &v_base, 8);
+			memcpy(buf + 8, &v_prot, 4);
+			memcpy(buf + 12, &rtype, 4);
+			memcpy(buf + 16, &v_size, 8);
+			memcpy(buf + 24, &v_size, 8);
+		}
+		return copy_to_user((void __user *)(uintptr_t)out_ptr, buf, sizeof(buf)) ?
+			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	}
 }
 
 /* ---- Module init / exit ---- */

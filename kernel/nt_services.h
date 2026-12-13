@@ -175,5 +175,21 @@ NTSTATUS gb_svc_NtUnmapViewOfSectionEx(const u64 *a);
 NTSTATUS gb_svc_NtQuerySection(const u64 *a);
 NTSTATUS gb_svc_NtExtendSection(const u64 *a);
 NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a);
+NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a);
+
+/* Files and I/O (nt_file.c) */
+NTSTATUS gb_svc_NtCreateFile(const u64 *a);
+NTSTATUS gb_svc_NtOpenFile(const u64 *a);
+NTSTATUS gb_svc_NtReadFile(const u64 *a);
+NTSTATUS gb_svc_NtWriteFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationFile(const u64 *a);
+NTSTATUS gb_svc_NtFlushBuffersFile(const u64 *a);
+NTSTATUS gb_svc_NtFlushBuffersFileEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryDirectoryFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryDirectoryFileEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryAttributesFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryFullAttributesFile(const u64 *a);
+NTSTATUS gb_svc_NtDeleteFile(const u64 *a);
 
 #endif /* _GLASSBONE_NT_SERVICES_H */

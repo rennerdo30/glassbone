@@ -92,6 +92,11 @@ static struct gb_cm_mount gb_cm_mounts[GB_CM_MAX_MOUNTS];
 static unsigned int gb_cm_mount_count;
 static POBJECT_TYPE gb_cm_key_type;
 
+const char *gb_cm_get_system_root(void)
+{
+	return gb_cm_system_root[0] ? gb_cm_system_root : NULL;
+}
+
 /* Keys above the hives */
 static const WCHAR *const gb_cm_virtual[] = {
 	L"\\REGISTRY", L"\\REGISTRY\\MACHINE", L"\\REGISTRY\\USER",

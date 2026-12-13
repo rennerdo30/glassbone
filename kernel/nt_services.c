@@ -153,6 +153,20 @@ static const struct gb_service gb_services[] = {
 	{ "NtQuerySection",             gb_svc_NtQuerySection },
 	{ "NtExtendSection",            gb_svc_NtExtendSection },
 	{ "NtAreMappedFilesTheSame",    gb_svc_NtAreMappedFilesTheSame },
+	{ "NtQueryVirtualMemory",       gb_svc_NtQueryVirtualMemory },
+	{ "NtCreateFile",               gb_svc_NtCreateFile },
+	{ "NtOpenFile",                 gb_svc_NtOpenFile },
+	{ "NtReadFile",                 gb_svc_NtReadFile },
+	{ "NtWriteFile",                gb_svc_NtWriteFile },
+	{ "NtQueryInformationFile",     gb_svc_NtQueryInformationFile },
+	{ "NtSetInformationFile",       gb_svc_NtSetInformationFile },
+	{ "NtFlushBuffersFile",         gb_svc_NtFlushBuffersFile },
+	{ "NtFlushBuffersFileEx",       gb_svc_NtFlushBuffersFileEx },
+	{ "NtQueryDirectoryFile",       gb_svc_NtQueryDirectoryFile },
+	{ "NtQueryDirectoryFileEx",     gb_svc_NtQueryDirectoryFileEx },
+	{ "NtQueryAttributesFile",      gb_svc_NtQueryAttributesFile },
+	{ "NtQueryFullAttributesFile",  gb_svc_NtQueryFullAttributesFile },
+	{ "NtDeleteFile",               gb_svc_NtDeleteFile },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)
