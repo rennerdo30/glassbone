@@ -49,7 +49,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
     }
     match name {
         "NtAlpcCreatePort" => call_kernel(name, args),
-        "NtAlpcConnectPort" | "NtAlpcConnectPortEx" => {
+        "NtAlpcConnectPort" | "NtAlpcConnectPortEx" | "NtConnectPort" | "NtSecureConnectPort" => {
             loop {
                 let st = call_kernel(name, args)?;
                 if st == STATUS_KERNEL_APC {
@@ -57,10 +57,23 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                     continue;
                 }
                 // If no real server registered this port in glassbone.ko, fall back to
-                // gbexec so standalone processes without lsass/services can still use
+                // gbexec so standalone processes without lsass/services/csrss can still use
                 // built-in fallback stubs when applicable.
                 if st == STATUS_OBJECT_NAME_NOT_FOUND {
                     return None;
+                }
+                return Some(st);
+            }
+        }
+        "NtRequestWaitReplyPort" => {
+            if !kernel_sync::is_kernel_handle(args[0]) {
+                return None;
+            }
+            loop {
+                let st = call_kernel(name, args)?;
+                if st == STATUS_KERNEL_APC {
+                    let _ = deliver_pending_user_apcs();
+                    continue;
                 }
                 return Some(st);
             }
@@ -126,6 +139,12 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         "NtAlpcOpenSenderProcess" | "NtAlpcOpenSenderThread" => {
             if !kernel_sync::is_kernel_handle(args[1]) {
+                return None;
+            }
+            call_kernel(name, args)
+        }
+        "NtSetDefaultHardErrorPort" => {
+            if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
             }
             call_kernel(name, args)

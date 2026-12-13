@@ -23,10 +23,11 @@ struct gb_nt_device {
 };
 
 struct gb_pool_alloc {
-	struct list_head list;
-	void            *ptr;
-	size_t           size;
-	u32              tag;
+	struct list_head  list;
+	struct hlist_node hnode;
+	void             *ptr;
+	size_t            size;
+	u32               tag;
 };
 
 struct gb_nt_symlink {
@@ -50,6 +51,7 @@ struct gb_loaded_driver {
 	bool               from_image_set;
 	bool               unloading;
 	DRIVER_OBJECT     *drv_obj;
+	DEVICE_OBJECT     *pnp_pdo;
 	/* \Registry\Machine\System\CurrentControlSet\Services\<name>, kept for the driver */
 	UNICODE_STRING     reg_path;
 	struct list_head   devices;
@@ -102,6 +104,7 @@ struct gb_loaded_driver *gb_current_driver(void);
 bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry);
 PVOID gb_host_find_image_base_for_ptr(PVOID ptr);
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);
+bool gb_host_pdo_service_name(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
 
 /* 16-byte stack-aligned Windows x64 (ms_abi) Ring-0 call trampolines (win64_call.S) */
 u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
@@ -110,6 +113,7 @@ u64 gb_win64_call_varargs_raw(void *fn, const u64 *args, u32 nargs);
 u64 gb_win64_call_varargs_uac_raw(void *fn, const u64 *args, u32 nargs, u64 save[8]);
 u64 gb_win64_call2_catch_raw(void *fn, u64 a1, u64 a2, u64 save[8]);
 void __noreturn gb_win64_bugcheck_unwind_raw(const u64 save[8], u64 retval);
+void gb_uac_rearm(void);
 
 /* Calls into Windows code with its FPU context set up (win_fpu.c) */
 u64 gb_win64_call4(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
@@ -118,6 +122,7 @@ u64 gb_win64_call_varargs(void *fn, const u64 *args, u32 nargs);
 u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs);
 u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2);
 void gb_win64_try_bugcheck_unwind(u64 retval);
+void gb_uac_restore_if_active(void);
 
 static inline u64 gb_win64_call1(void *fn, u64 a1)
 {

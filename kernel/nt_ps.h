@@ -204,6 +204,15 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value);
 /* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
 struct gb_wfpu_thread *gb_ps_current_wfpu(void);
 
+/*
+ * Temporary kthread identity alias: lets a W32 syscall worker kthread execute
+ * win32k with the caller's PETHREAD/PEPROCESS identity while retaining its own
+ * per-kthread FPU preempt-notifier context.
+ */
+void gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
+			     struct gb_wfpu_thread *wfpu);
+void gb_ps_clear_kthread_alias(struct task_struct *kthread);
+
 /* The thread's dispatcher state (nt_ke.c). */
 struct gb_ke_thread;
 struct gb_ke_thread *gb_ps_thread_ke(PETHREAD thread);

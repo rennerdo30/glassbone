@@ -7,10 +7,12 @@
  * drivers call directly into Linux Ring 0 without trampoline overhead.
  */
 #include <linux/kernel.h>
+#include <linux/hashtable.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
+#include <linux/pagemap.h>
 #include <linux/highmem.h>
 #include <linux/string.h>
 #include <linux/spinlock.h>
@@ -184,14 +186,27 @@ struct gb_mdl_ext {
 static DEFINE_SPINLOCK(gb_mdl_lock);
 static LIST_HEAD(gb_mdl_exts);
 
-/* Tracked ERESOURCE rw_semaphores (recursive for exclusive owner, matching NT) */
+/* Tracked ERESOURCE locks with NT-authentic owner, recursive, and cross-thread release semantics */
+#define GB_ERES_MAX_SHARED 32
+
+struct gb_eres_shared_slot {
+	u64 owner;
+	u32 count;
+};
+
 struct gb_eresource_entry {
-	struct list_head         list;
-	struct gb_loaded_driver *owner;
-	PERESOURCE               res;
-	struct rw_semaphore      rwsem;
-	struct task_struct      *excl_owner;
-	u32                      excl_depth;
+	struct list_head           list;
+	struct gb_loaded_driver   *owner;
+	PERESOURCE                 res;
+	spinlock_t                 lock;
+	wait_queue_head_t          wq;
+	u64                        excl_owner;
+	struct task_struct        *excl_task;
+	u32                        excl_depth;
+	u32                        total_shared;
+	u32                        waiters_excl;
+	u32                        waiters_shared;
+	struct gb_eres_shared_slot shared[GB_ERES_MAX_SHARED];
 };
 
 static DEFINE_SPINLOCK(gb_eres_lock);
@@ -275,7 +290,9 @@ struct gb_attach_frame {
 	struct task_struct *caller;
 	struct task_struct *target;
 	struct mm_struct   *target_mm;
-	PKAPC_STATE         apc_state; /* the caller's, identifies the frame */
+	struct mm_struct   *prev_mm;
+	PEPROCESS           prev_process;
+	PKAPC_STATE         apc_state; /* the caller's, or NULL for legacy KeAttachProcess */
 	bool                used_kthread_mm;
 };
 
@@ -394,6 +411,14 @@ int gb_nt_register_process(const struct gb_register_process *req)
 	gb_ps_set_current_process_image(req->peb_addr, req->wow64_peb_addr,
 					req->image_base, wp->image_basename,
 					req->image_path);
+	if (req->flags & GB_PROC_FLAG_HAS_SESSION) {
+		PEPROCESS cur_p = gb_ps_current_process();
+
+		if (cur_p)
+			gb_ps_set_process_session_id(
+				cur_p,
+				(req->flags >> GB_PROC_SESSION_SHIFT) & GB_PROC_SESSION_MASK);
+	}
 
 	rcu_read_lock();
 	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
@@ -761,7 +786,10 @@ static size_t gb_format_ms_va(char *out, size_t cap, const char *fmt,
 	while (*fmt) {
 		char pad = ' ';
 		int width = 0;
+		int prec = -1;
 		int lmod = 0;
+		bool hmod = false;
+		bool wmod = false;
 
 		if (*fmt != '%') {
 			buf_append_ch(out, cap, &pos, *fmt++);
@@ -772,20 +800,36 @@ static size_t gb_format_ms_va(char *out, size_t cap, const char *fmt,
 			buf_append_ch(out, cap, &pos, *fmt++);
 			continue;
 		}
-		if (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#')
-			fmt++;
-		if (*fmt == '0') {
-			pad = '0';
+		while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#' || *fmt == '0') {
+			if (*fmt == '0')
+				pad = '0';
 			fmt++;
 		}
-		while (*fmt >= '0' && *fmt <= '9') {
-			width = width * 10 + (*fmt - '0');
+		if (*fmt == '*') {
+			width = __builtin_va_arg(ap, int);
+			if (width < 0)
+				width = -width;
 			fmt++;
+		} else {
+			while (*fmt >= '0' && *fmt <= '9') {
+				width = width * 10 + (*fmt - '0');
+				fmt++;
+			}
 		}
 		if (*fmt == '.') {
 			fmt++;
-			while (*fmt >= '0' && *fmt <= '9')
+			if (*fmt == '*') {
+				prec = __builtin_va_arg(ap, int);
+				if (prec < 0)
+					prec = -1;
 				fmt++;
+			} else {
+				prec = 0;
+				while (*fmt >= '0' && *fmt <= '9') {
+					prec = prec * 10 + (*fmt - '0');
+					fmt++;
+				}
+			}
 		}
 		if (*fmt == 'w' && fmt[1] == 'Z') {
 			const UNICODE_STRING *u = __builtin_va_arg(ap, const UNICODE_STRING *);
@@ -810,23 +854,61 @@ static size_t gb_format_ms_va(char *out, size_t cap, const char *fmt,
 		if (*fmt == 'I' && fmt[1] == '6' && fmt[2] == '4') {
 			lmod = 2;
 			fmt += 3;
-		} else if (*fmt == 'z') {
+		} else if (*fmt == 'I' && fmt[1] == '3' && fmt[2] == '2') {
+			lmod = 0;
+			fmt += 3;
+		} else if (*fmt == 'I' || *fmt == 'z' || *fmt == 't' || *fmt == 'j') {
 			lmod = 2;
+			fmt++;
+		} else if (*fmt == 'w') {
+			wmod = true;
 			fmt++;
 		} else {
 			while (*fmt == 'l') {
 				lmod++;
 				fmt++;
 			}
-			if (*fmt == 'h')
+			while (*fmt == 'h') {
+				hmod = true;
 				fmt++;
+			}
 		}
 
 		switch (*fmt++) {
 		case 's': {
-			const char *s = __builtin_va_arg(ap, const char *);
+			if (wmod || (lmod == 1 && !hmod)) {
+				const WCHAR *ws = __builtin_va_arg(ap, const WCHAR *);
 
-			buf_append_str(out, cap, &pos, s);
+				if (!ws) {
+					buf_append_str(out, cap, &pos, "(null)");
+				} else {
+					int rem = prec;
+
+					while (*ws && rem != 0) {
+						WCHAR ch = *ws++;
+
+						buf_append_ch(out, cap, &pos,
+							      (ch < 0x80 && ch >= 0x20) ? (char)ch : '?');
+						if (rem > 0)
+							rem--;
+					}
+				}
+			} else {
+				const char *s = __builtin_va_arg(ap, const char *);
+
+				if (!s) {
+					buf_append_str(out, cap, &pos, "(null)");
+				} else if (prec >= 0) {
+					int rem = prec;
+
+					while (*s && rem > 0) {
+						buf_append_ch(out, cap, &pos, *s++);
+						rem--;
+					}
+				} else {
+					buf_append_str(out, cap, &pos, s);
+				}
+			}
 			break;
 		}
 		case 'S': {
@@ -835,11 +917,15 @@ static size_t gb_format_ms_va(char *out, size_t cap, const char *fmt,
 			if (!ws) {
 				buf_append_str(out, cap, &pos, "(null)");
 			} else {
-				while (*ws) {
+				int rem = prec;
+
+				while (*ws && rem != 0) {
 					WCHAR ch = *ws++;
 
 					buf_append_ch(out, cap, &pos,
 						      (ch < 0x80 && ch >= 0x20) ? (char)ch : '?');
+					if (rem > 0)
+						rem--;
 				}
 			}
 			break;
@@ -970,6 +1056,10 @@ static int NTAPI nt_sprintf(char *buf, const char *fmt, ...)
 
 /* ---------------- Pool Memory Allocator & Lookaside Lists ---------------- */
 
+static DEFINE_SPINLOCK(gb_pool_lock);
+static DEFINE_HASHTABLE(gb_pool_hash, 12);
+static LIST_HEAD(gb_pool_orphans);
+
 static PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
 {
 	struct gb_loaded_driver *drv = gb_current_driver();
@@ -988,18 +1078,17 @@ static PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
 	if (!ptr)
 		return NULL;
 
-	if (drv) {
-		rec = kmalloc(sizeof(*rec), base_gfp);
-		if (rec) {
-			unsigned long flags;
+	rec = kmalloc(sizeof(*rec), base_gfp);
+	if (rec) {
+		unsigned long flags;
 
-			rec->ptr = ptr;
-			rec->size = num_bytes;
-			rec->tag = tag;
-			spin_lock_irqsave(&drv->alloc_lock, flags);
-			list_add(&rec->list, &drv->allocs);
-			spin_unlock_irqrestore(&drv->alloc_lock, flags);
-		}
+		rec->ptr = ptr;
+		rec->size = num_bytes;
+		rec->tag = tag;
+		spin_lock_irqsave(&gb_pool_lock, flags);
+		hash_add(gb_pool_hash, &rec->hnode, (unsigned long)ptr);
+		list_add(&rec->list, drv ? &drv->allocs : &gb_pool_orphans);
+		spin_unlock_irqrestore(&gb_pool_lock, flags);
 	}
 
 	return ptr;
@@ -1038,27 +1127,29 @@ static PVOID NTAPI nt_ExAllocatePoolZero(ULONG pool_type, SIZE_T num_bytes, ULON
 
 static void NTAPI nt_ExFreePoolWithTag(PVOID ptr, ULONG tag)
 {
-	struct gb_loaded_driver *drv = gb_current_driver();
-	struct gb_pool_alloc *rec, *tmp;
+	struct gb_pool_alloc *rec, *found = NULL;
+	struct hlist_node *tmp;
 	unsigned long flags;
 
 	(void)tag;
 	if (!ptr)
 		return;
 
-	if (drv) {
-		spin_lock_irqsave(&drv->alloc_lock, flags);
-		list_for_each_entry_safe(rec, tmp, &drv->allocs, list) {
-			if (rec->ptr == ptr) {
-				list_del(&rec->list);
-				kfree(rec);
-				break;
-			}
+	spin_lock_irqsave(&gb_pool_lock, flags);
+	hash_for_each_possible_safe(gb_pool_hash, rec, tmp, hnode, (unsigned long)ptr) {
+		if (rec->ptr == ptr) {
+			hash_del(&rec->hnode);
+			list_del(&rec->list);
+			found = rec;
+			break;
 		}
-		spin_unlock_irqrestore(&drv->alloc_lock, flags);
 	}
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
 
-	kvfree(ptr);
+	if (found) {
+		kfree(found);
+		kvfree(ptr);
+	}
 }
 
 static void NTAPI nt_ExFreePool(PVOID ptr)
@@ -1100,8 +1191,15 @@ static PVOID NTAPI nt_ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST l
 		return NULL;
 	lookaside->TotalAllocates++;
 	lookaside->AllocateMisses++;
-	if (lookaside->Allocate)
-		return lookaside->Allocate(lookaside->Type, lookaside->Size, lookaside->Tag);
+	if (lookaside->Allocate) {
+		if (lookaside->Allocate == nt_ExAllocatePoolWithTag)
+			return gb_pool_alloc_common(lookaside->Size, lookaside->Tag, false);
+		return (PVOID)(uintptr_t)gb_win64_call3(
+			(void *)lookaside->Allocate,
+			(u64)lookaside->Type,
+			(u64)lookaside->Size,
+			(u64)lookaside->Tag);
+	}
 	return gb_pool_alloc_common(lookaside->Size, lookaside->Tag, false);
 }
 
@@ -1112,7 +1210,11 @@ static void NTAPI nt_ExFreeToNPagedLookasideList(PNPAGED_LOOKASIDE_LIST lookasid
 	if (lookaside) {
 		lookaside->TotalFrees++;
 		if (lookaside->Free) {
-			lookaside->Free(entry);
+			if (lookaside->Free == nt_ExFreePool) {
+				nt_ExFreePool(entry);
+				return;
+			}
+			gb_win64_call1((void *)lookaside->Free, (u64)(uintptr_t)entry);
 			return;
 		}
 	}
@@ -1121,22 +1223,23 @@ static void NTAPI nt_ExFreeToNPagedLookasideList(PNPAGED_LOOKASIDE_LIST lookasid
 
 void gb_pool_free_all_for_driver(struct gb_loaded_driver *drv)
 {
+	LIST_HEAD(to_free);
 	struct gb_pool_alloc *rec, *tmp;
 	unsigned long flags;
 	u32 leaked = 0;
 
-	spin_lock_irqsave(&drv->alloc_lock, flags);
-	list_for_each_entry_safe(rec, tmp, &drv->allocs, list) {
-		list_del(&rec->list);
-		spin_unlock_irqrestore(&drv->alloc_lock, flags);
+	spin_lock_irqsave(&gb_pool_lock, flags);
+	list_splice_init(&drv->allocs, &to_free);
+	list_for_each_entry(rec, &to_free, list)
+		hash_del(&rec->hnode);
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
 
+	list_for_each_entry_safe(rec, tmp, &to_free, list) {
+		list_del(&rec->list);
 		kvfree(rec->ptr);
 		kfree(rec);
 		leaked++;
-
-		spin_lock_irqsave(&drv->alloc_lock, flags);
 	}
-	spin_unlock_irqrestore(&drv->alloc_lock, flags);
 
 	if (leaked > 0)
 		pr_warn("glassbone: driver '%s' leaked %u pool allocation(s); reclaimed\n",
@@ -1149,10 +1252,10 @@ u32 gb_pool_count_for_driver(struct gb_loaded_driver *drv)
 	unsigned long flags;
 	u32 count = 0;
 
-	spin_lock_irqsave(&drv->alloc_lock, flags);
+	spin_lock_irqsave(&gb_pool_lock, flags);
 	list_for_each_entry(rec, &drv->allocs, list)
 		count++;
-	spin_unlock_irqrestore(&drv->alloc_lock, flags);
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
 	return count;
 }
 
@@ -1497,14 +1600,16 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 						   PVOID *out_object,
 						   PVOID handle_info)
 {
+	struct gb_obj_handle_info {
+		ULONG HandleAttributes;
+		ACCESS_MASK GrantedAccess;
+	} *hi = handle_info;
 	struct gb_khandle_entry *ent;
 	unsigned long flags;
 	u64 hv = (u64)(uintptr_t)handle;
 
 	(void)desired_access;
-	(void)obj_type;
 	(void)access_mode;
-	(void)handle_info;
 
 	if (!out_object)
 		return STATUS_INVALID_PARAMETER;
@@ -1517,6 +1622,10 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 		if (!process || !gb_ps_reference(process))
 			return STATUS_INSUFFICIENT_RESOURCES;
 		*out_object = process;
+		if (hi) {
+			hi->HandleAttributes = 0;
+			hi->GrantedAccess = 0x001FFFFFU;
+		}
 		return STATUS_SUCCESS;
 	}
 	/* NtCurrentThread() == (HANDLE)-2 */
@@ -1526,19 +1635,37 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 		if (!thread || !gb_ps_reference(thread))
 			return STATUS_INSUFFICIENT_RESOURCES;
 		*out_object = thread;
+		if (hi) {
+			hi->HandleAttributes = 0;
+			hi->GrantedAccess = 0x001FFFFFU;
+		}
 		return STATUS_SUCCESS;
 	}
 	{
-		NTSTATUS st = gb_ob_reference_by_handle(handle, obj_type, out_object, NULL);
+		ACCESS_MASK granted = 0;
+		NTSTATUS st = gb_ob_reference_by_handle(handle, obj_type, out_object, &granted);
 
-		if (st != STATUS_INVALID_HANDLE)
+		if (st != STATUS_INVALID_HANDLE) {
+			if (NT_SUCCESS(st) && hi) {
+				hi->HandleAttributes = 0;
+				hi->GrantedAccess = granted;
+			}
 			return st;
+		}
 	}
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(handle);
 	if (!ent) {
 		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		if (unlikely(gb_trace_nt)) {
+			void *ra = __builtin_return_address(0);
+			PVOID img = gb_host_find_image_base_for_ptr(ra);
+
+			pr_info("glassbone[trace]: ObReferenceObjectByHandle(h=0x%llx type=%px) -> INVALID_HANDLE caller=%px(img=%px+0x%lx)\n",
+				(unsigned long long)hv, obj_type, ra, img,
+				img ? (unsigned long)((u8 *)ra - (u8 *)img) : 0UL);
+		}
 		return STATUS_INVALID_HANDLE;
 	}
 
@@ -1550,6 +1677,10 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 			*out_object = obj;
+			if (hi) {
+				hi->HandleAttributes = 0;
+				hi->GrantedAccess = 0x001FFFFFU;
+			}
 			return STATUS_SUCCESS;
 		}
 		break;
@@ -1559,6 +1690,10 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 			*out_object = f;
+			if (hi) {
+				hi->HandleAttributes = 0;
+				hi->GrantedAccess = 0x001F01FFU;
+			}
 			return STATUS_SUCCESS;
 		}
 		break;
@@ -1568,6 +1703,10 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 			*out_object = ev;
+			if (hi) {
+				hi->HandleAttributes = 0;
+				hi->GrantedAccess = 0x001F0003U;
+			}
 			return STATUS_SUCCESS;
 		}
 		break;
@@ -1733,9 +1872,11 @@ static BOOLEAN NTAPI nt_MmIsAddressValid(PVOID va)
 	pagefault_disable();
 	if (__get_user(probe, (const u8 __user *)va) == 0) {
 		pagefault_enable();
+		gb_uac_restore_if_active();
 		return 1;
 	}
 	pagefault_enable();
+	gb_uac_restore_if_active();
 	return 0;
 }
 
@@ -1775,21 +1916,50 @@ static PHYSICAL_ADDRESS NTAPI nt_MmGetPhysicalAddress(PVOID base_addr)
 	return pa;
 }
 
+/* Virtual UEFI GOP boot framebuffer backing SystemBootGraphicsInformation (0x7E) */
+#define GB_BOOT_FB_PHYS   0xE0000000ULL
+#define GB_BOOT_FB_WIDTH  1280U
+#define GB_BOOT_FB_HEIGHT 720U
+#define GB_BOOT_FB_SIZE   ((size_t)GB_BOOT_FB_WIDTH * GB_BOOT_FB_HEIGHT * 4U)
+static void *gb_boot_fb;
+
+static void *gb_boot_fb_ensure(void)
+{
+	if (!gb_boot_fb)
+		gb_boot_fb = vzalloc(GB_BOOT_FB_SIZE);
+	return gb_boot_fb;
+}
+
 static PVOID NTAPI nt_MmMapIoSpace(PHYSICAL_ADDRESS phys_addr,
 				   SIZE_T num_bytes,
 				   ULONG cache_type)
 {
+	u64 pa = (u64)phys_addr.QuadPart;
+
 	(void)cache_type;
 	if (num_bytes == 0)
 		return NULL;
+	if (pa >= GB_BOOT_FB_PHYS && pa < GB_BOOT_FB_PHYS + GB_BOOT_FB_SIZE) {
+		u64 off = pa - GB_BOOT_FB_PHYS;
+		void *fb = gb_boot_fb_ensure();
+
+		if (!fb || off + num_bytes > GB_BOOT_FB_SIZE)
+			return NULL;
+		return (u8 *)fb + off;
+	}
 	return (PVOID)ioremap((resource_size_t)phys_addr.QuadPart, num_bytes);
 }
 
 static void NTAPI nt_MmUnmapIoSpace(PVOID base_addr, SIZE_T num_bytes)
 {
 	(void)num_bytes;
-	if (base_addr)
-		iounmap((void __iomem *)base_addr);
+	if (!base_addr)
+		return;
+	if (gb_boot_fb &&
+	    (uintptr_t)base_addr >= (uintptr_t)gb_boot_fb &&
+	    (uintptr_t)base_addr < (uintptr_t)gb_boot_fb + GB_BOOT_FB_SIZE)
+		return;
+	iounmap((void __iomem *)base_addr);
 }
 
 static PMDL NTAPI nt_IoAllocateMdl(PVOID va,
@@ -1799,20 +1969,40 @@ static PMDL NTAPI nt_IoAllocateMdl(PVOID va,
 				   PIRP irp)
 {
 	PMDL mdl;
+	u64 span_bytes = (u64)offset_in_page(va) + (u64)length;
+	size_t npages = (size_t)((span_bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+	size_t alloc_sz;
 
 	(void)charge_quota;
-	mdl = kzalloc(sizeof(*mdl), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (npages == 0)
+		npages = 1;
+	if (npages > (256U * 1024U))
+		return NULL;
+	alloc_sz = sizeof(*mdl) + npages * sizeof(ULONG_PTR);
+	mdl = kvzalloc(alloc_sz, in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!mdl)
 		return NULL;
 
-	mdl->Size = sizeof(*mdl);
+	mdl->Size = (int16_t)min_t(size_t, alloc_sz, 0x7FF8U);
 	mdl->StartVa = (PVOID)((unsigned long)va & PAGE_MASK);
 	mdl->ByteOffset = (ULONG)offset_in_page(va);
 	mdl->ByteCount = length;
 	mdl->Process = gb_ps_current_process();
 	if (va && gb_is_kernel_va((unsigned long)va)) {
+		ULONG_PTR *pfns = (ULONG_PTR *)(mdl + 1);
+		size_t i;
+		unsigned long base = (unsigned long)va & PAGE_MASK;
+
 		mdl->MappedSystemVa = va;
 		mdl->MdlFlags = MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL;
+		for (i = 0; i < npages; i++) {
+			void *pg_va = (void *)(base + i * PAGE_SIZE);
+
+			if (is_vmalloc_addr(pg_va))
+				pfns[i] = vmalloc_to_pfn(pg_va);
+			else if (virt_addr_valid(pg_va))
+				pfns[i] = page_to_pfn(virt_to_page(pg_va));
+		}
 	}
 	if (irp && !secondary_buf)
 		irp->MdlAddress = mdl;
@@ -1905,7 +2095,7 @@ static void NTAPI nt_IoFreeMdl(PMDL mdl)
 		}
 	}
 	spin_unlock_irqrestore(&gb_mdl_lock, flags);
-	kfree(mdl);
+	kvfree(mdl);
 }
 
 static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
@@ -2174,9 +2364,16 @@ static NTSTATUS NTAPI nt_PsTerminateSystemThread(NTSTATUS exit_status)
 
 static void gb_maybe_terminate_stopping_kthread(NTSTATUS status)
 {
-	if (status == STATUS_ALERTED && (current->flags & PF_KTHREAD) &&
-	    kthread_should_stop())
-		nt_PsTerminateSystemThread(STATUS_SUCCESS);
+	if (status != STATUS_ALERTED && !gb_ke_is_unloading() &&
+	    !gb_w32_current_frame_aborted())
+		return;
+	if ((current->flags & PF_KTHREAD) &&
+	    (kthread_should_stop() || gb_ke_is_unloading() ||
+	     gb_w32_current_frame_aborted())) {
+		if (gb_nt_thread_driver() || strncmp(current->comm, "gb_nt_sys", 9) == 0)
+			nt_PsTerminateSystemThread(STATUS_SUCCESS);
+		gb_win64_try_bugcheck_unwind((u64)(u32)STATUS_PROCESS_IS_TERMINATING);
+	}
 }
 
 /* ---------------- Time, IRQL, Spinlocks, Events, Mutexes, ERESOURCE, Timers, DPCs ---------------- */
@@ -2436,6 +2633,13 @@ static struct gb_eresource_entry *gb_eres_find_locked(PERESOURCE res)
 	return NULL;
 }
 
+static u64 gb_eres_current_owner(void)
+{
+	PVOID thr = gb_ps_current_thread();
+
+	return thr ? (u64)(uintptr_t)thr : (u64)(uintptr_t)current;
+}
+
 static struct gb_eresource_entry *gb_eres_get_or_init(PERESOURCE res)
 {
 	struct gb_eresource_entry *ent;
@@ -2447,12 +2651,13 @@ static struct gb_eresource_entry *gb_eres_get_or_init(PERESOURCE res)
 	if (ent)
 		return ent;
 
-	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
+	ent = kzalloc(sizeof(*ent), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!ent)
 		return NULL;
 	ent->owner = gb_current_driver();
 	ent->res = res;
-	init_rwsem(&ent->rwsem);
+	spin_lock_init(&ent->lock);
+	init_waitqueue_head(&ent->wq);
 
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	{
@@ -2469,6 +2674,62 @@ static struct gb_eresource_entry *gb_eres_get_or_init(PERESOURCE res)
 	return ent;
 }
 
+static struct gb_eres_shared_slot *gb_eres_find_shared_locked(struct gb_eresource_entry *ent,
+							      u64 owner)
+{
+	int i;
+
+	for (i = 0; i < GB_ERES_MAX_SHARED; i++) {
+		if (ent->shared[i].count > 0 && ent->shared[i].owner == owner)
+			return &ent->shared[i];
+	}
+	return NULL;
+}
+
+static bool gb_eres_add_shared_locked(struct gb_eresource_entry *ent, u64 owner, u32 delta)
+{
+	int i;
+	struct gb_eres_shared_slot *slot = gb_eres_find_shared_locked(ent, owner);
+
+	if (slot) {
+		slot->count += delta;
+		ent->total_shared += delta;
+		return true;
+	}
+	for (i = 0; i < GB_ERES_MAX_SHARED; i++) {
+		if (ent->shared[i].count == 0) {
+			ent->shared[i].owner = owner;
+			ent->shared[i].count = delta;
+			ent->total_shared += delta;
+			return true;
+		}
+	}
+	ent->total_shared += delta;
+	return false;
+}
+
+static bool gb_eres_can_excl(struct gb_eresource_entry *ent)
+{
+	unsigned long flags;
+	bool ok;
+
+	spin_lock_irqsave(&ent->lock, flags);
+	ok = (ent->excl_depth == 0 && ent->total_shared == 0);
+	spin_unlock_irqrestore(&ent->lock, flags);
+	return ok;
+}
+
+static bool gb_eres_can_shared(struct gb_eresource_entry *ent, bool wait_for_excl)
+{
+	unsigned long flags;
+	bool ok;
+
+	spin_lock_irqsave(&ent->lock, flags);
+	ok = (ent->excl_depth == 0 && (!wait_for_excl || ent->waiters_excl == 0));
+	spin_unlock_irqrestore(&ent->lock, flags);
+	return ok;
+}
+
 static NTSTATUS NTAPI nt_ExInitializeResourceLite(PERESOURCE res)
 {
 	if (!res)
@@ -2477,60 +2738,165 @@ static NTSTATUS NTAPI nt_ExInitializeResourceLite(PERESOURCE res)
 	return gb_eres_get_or_init(res) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
+static NTSTATUS NTAPI nt_ExReinitializeResourceLite(PERESOURCE res)
+{
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+
+	if (!res)
+		return STATUS_INVALID_PARAMETER;
+	memset(res, 0, sizeof(*res));
+	ent = gb_eres_get_or_init(res);
+	if (!ent)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	spin_lock_irqsave(&ent->lock, flags);
+	ent->excl_owner = 0;
+	ent->excl_task = NULL;
+	ent->excl_depth = 0;
+	ent->total_shared = 0;
+	memset(ent->shared, 0, sizeof(ent->shared));
+	spin_unlock_irqrestore(&ent->lock, flags);
+	wake_up_all(&ent->wq);
+	return STATUS_SUCCESS;
+}
+
 static BOOLEAN NTAPI nt_ExAcquireResourceExclusiveLite(PERESOURCE res, BOOLEAN wait)
 {
 	struct gb_eresource_entry *ent;
+	unsigned long flags;
+	u64 me;
 
 	if (!res)
 		return 0;
 	ent = gb_eres_get_or_init(res);
 	if (!ent)
 		return 0;
-	if (READ_ONCE(ent->excl_owner) == current) {
+	me = gb_eres_current_owner();
+
+	spin_lock_irqsave(&ent->lock, flags);
+	if (ent->excl_depth > 0 && ent->excl_owner == me) {
 		ent->excl_depth++;
-		res->ActiveCount++;
+		res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
+		spin_unlock_irqrestore(&ent->lock, flags);
 		return 1;
 	}
-	if (wait) {
-		down_write(&ent->rwsem);
-	} else {
-		if (!down_write_trylock(&ent->rwsem))
+	while (ent->excl_depth > 0 || ent->total_shared > 0) {
+		long rc;
+
+		if (!wait) {
+			spin_unlock_irqrestore(&ent->lock, flags);
 			return 0;
+		}
+		ent->waiters_excl++;
+		spin_unlock_irqrestore(&ent->lock, flags);
+
+		rc = wait_event_killable_timeout(ent->wq, gb_eres_can_excl(ent),
+						 msecs_to_jiffies(5000));
+
+		spin_lock_irqsave(&ent->lock, flags);
+		if (ent->waiters_excl > 0)
+			ent->waiters_excl--;
+		if (rc == -ERESTARTSYS) {
+			spin_unlock_irqrestore(&ent->lock, flags);
+			return 0;
+		}
+		if (rc == 0 && (ent->excl_depth > 0 || ent->total_shared > 0)) {
+			pr_warn_ratelimited(
+				"glassbone: ERESOURCE %p excl wait >5s pid=%d (excl=%#llx/pid=%d depth=%u shared=%u)\n",
+				res, current->pid, ent->excl_owner,
+				ent->excl_task ? ent->excl_task->pid : 0,
+				ent->excl_depth, ent->total_shared);
+		}
 	}
-	WRITE_ONCE(ent->excl_owner, current);
+	ent->excl_owner = me;
+	ent->excl_task = current;
 	ent->excl_depth = 1;
 	res->ActiveCount = 1;
+	spin_unlock_irqrestore(&ent->lock, flags);
+	return 1;
+}
+
+static BOOLEAN gb_eres_acquire_shared(PERESOURCE res, BOOLEAN wait, bool wait_for_excl)
+{
+	struct gb_eresource_entry *ent;
+	struct gb_eres_shared_slot *slot;
+	unsigned long flags;
+	u64 me;
+
+	if (!res)
+		return 0;
+	ent = gb_eres_get_or_init(res);
+	if (!ent)
+		return 0;
+	me = gb_eres_current_owner();
+
+	spin_lock_irqsave(&ent->lock, flags);
+	if (ent->excl_depth > 0 && ent->excl_owner == me) {
+		ent->excl_depth++;
+		res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
+		spin_unlock_irqrestore(&ent->lock, flags);
+		return 1;
+	}
+	slot = gb_eres_find_shared_locked(ent, me);
+	if (slot) {
+		slot->count++;
+		ent->total_shared++;
+		res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
+		spin_unlock_irqrestore(&ent->lock, flags);
+		return 1;
+	}
+	while (ent->excl_depth > 0 || (wait_for_excl && ent->waiters_excl > 0)) {
+		long rc;
+
+		if (!wait) {
+			spin_unlock_irqrestore(&ent->lock, flags);
+			return 0;
+		}
+		ent->waiters_shared++;
+		spin_unlock_irqrestore(&ent->lock, flags);
+
+		rc = wait_event_killable_timeout(ent->wq,
+						 gb_eres_can_shared(ent, wait_for_excl),
+						 msecs_to_jiffies(5000));
+
+		spin_lock_irqsave(&ent->lock, flags);
+		if (ent->waiters_shared > 0)
+			ent->waiters_shared--;
+		if (rc == -ERESTARTSYS) {
+			spin_unlock_irqrestore(&ent->lock, flags);
+			return 0;
+		}
+		if (rc == 0 && ent->excl_depth > 0) {
+			pr_warn_ratelimited(
+				"glassbone: ERESOURCE %p shared wait >5s pid=%d (excl=%#llx/pid=%d depth=%u)\n",
+				res, current->pid, ent->excl_owner,
+				ent->excl_task ? ent->excl_task->pid : 0,
+				ent->excl_depth);
+		}
+	}
+	gb_eres_add_shared_locked(ent, me, 1);
+	res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
+	spin_unlock_irqrestore(&ent->lock, flags);
 	return 1;
 }
 
 static BOOLEAN NTAPI nt_ExAcquireResourceSharedLite(PERESOURCE res, BOOLEAN wait)
 {
-	struct gb_eresource_entry *ent;
-
-	if (!res)
-		return 0;
-	ent = gb_eres_get_or_init(res);
-	if (!ent)
-		return 0;
-	if (READ_ONCE(ent->excl_owner) == current) {
-		ent->excl_depth++;
-		res->ActiveCount++;
-		return 1;
-	}
-	if (wait) {
-		down_read(&ent->rwsem);
-	} else {
-		if (!down_read_trylock(&ent->rwsem))
-			return 0;
-	}
-	__sync_fetch_and_add(&res->ActiveCount, 1);
-	return 1;
+	return gb_eres_acquire_shared(res, wait, false);
 }
 
-static void NTAPI nt_ExReleaseResourceLite(PERESOURCE res)
+static BOOLEAN NTAPI nt_ExAcquireSharedWaitForExclusive(PERESOURCE res, BOOLEAN wait)
+{
+	return gb_eres_acquire_shared(res, wait, true);
+}
+
+static void NTAPI nt_ExReleaseResourceForThreadLite(PERESOURCE res, ULONG_PTR thread_id)
 {
 	struct gb_eresource_entry *ent;
+	struct gb_eres_shared_slot *slot;
 	unsigned long flags;
+	u64 owner;
+	bool wake = false;
 
 	if (!res)
 		return;
@@ -2540,27 +2906,160 @@ static void NTAPI nt_ExReleaseResourceLite(PERESOURCE res)
 	if (!ent)
 		return;
 
-	if (READ_ONCE(ent->excl_owner) == current) {
-		if (ent->excl_depth > 1) {
-			ent->excl_depth--;
-			if (res->ActiveCount > 0)
-				res->ActiveCount--;
-			return;
+	owner = thread_id ? (u64)thread_id : gb_eres_current_owner();
+
+	spin_lock_irqsave(&ent->lock, flags);
+	if (ent->excl_depth > 0 &&
+	    (ent->excl_owner == owner ||
+	     (thread_id == 0 && ent->excl_task == current))) {
+		ent->excl_depth--;
+		if (ent->excl_depth == 0) {
+			ent->excl_owner = 0;
+			ent->excl_task = NULL;
+			wake = true;
 		}
-		ent->excl_depth = 0;
-		WRITE_ONCE(ent->excl_owner, NULL);
-		res->ActiveCount = 0;
-		up_write(&ent->rwsem);
+	} else if ((slot = gb_eres_find_shared_locked(ent, owner)) != NULL) {
+		slot->count--;
+		if (slot->count == 0)
+			slot->owner = 0;
+		if (ent->total_shared > 0)
+			ent->total_shared--;
+		if (ent->total_shared == 0)
+			wake = true;
+	} else if (ent->total_shared > 0) {
+		/* Overflow shared slot (more than GB_ERES_MAX_SHARED readers) */
+		ent->total_shared--;
+		if (ent->total_shared == 0)
+			wake = true;
+	} else if (thread_id != 0 && ent->excl_depth > 0) {
+		/* Owner pointer mismatch on cross-thread release */
+		ent->excl_depth--;
+		if (ent->excl_depth == 0) {
+			ent->excl_owner = 0;
+			ent->excl_task = NULL;
+			wake = true;
+		}
 	} else {
-		__sync_fetch_and_sub(&res->ActiveCount, 1);
-		up_read(&ent->rwsem);
+		pr_debug("glassbone: ERESOURCE %p release while unlocked (owner=%#llx pid=%d)\n",
+			 res, owner, current->pid);
 	}
+	res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
+	spin_unlock_irqrestore(&ent->lock, flags);
+	if (wake)
+		wake_up_all(&ent->wq);
 }
 
-static void NTAPI nt_ExReleaseResourceForThreadLite(PERESOURCE res, ULONG_PTR thread_id)
+static void NTAPI nt_ExReleaseResourceLite(PERESOURCE res)
 {
-	(void)thread_id;
-	nt_ExReleaseResourceLite(res);
+	nt_ExReleaseResourceForThreadLite(res, 0);
+}
+
+static void NTAPI nt_ExSetResourceOwnerPointerEx(PERESOURCE res, PVOID owner_ptr, ULONG flags_in)
+{
+	struct gb_eresource_entry *ent;
+	struct gb_eres_shared_slot *slot;
+	unsigned long flags;
+	u64 me, dst;
+
+	(void)flags_in;
+	if (!res || !owner_ptr)
+		return;
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	ent = gb_eres_find_locked(res);
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	if (!ent)
+		return;
+
+	me = gb_eres_current_owner();
+	dst = (u64)(uintptr_t)owner_ptr;
+	spin_lock_irqsave(&ent->lock, flags);
+	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
+		ent->excl_owner = dst;
+	} else if ((slot = gb_eres_find_shared_locked(ent, me)) != NULL) {
+		slot->owner = dst;
+	}
+	spin_unlock_irqrestore(&ent->lock, flags);
+}
+
+static void NTAPI nt_ExSetResourceOwnerPointer(PERESOURCE res, PVOID owner_ptr)
+{
+	nt_ExSetResourceOwnerPointerEx(res, owner_ptr, 0);
+}
+
+static ULONG NTAPI nt_ExGetExclusiveWaiterCount(PERESOURCE res)
+{
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+	ULONG cnt = 0;
+
+	if (!res)
+		return 0;
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	ent = gb_eres_find_locked(res);
+	if (ent)
+		cnt = READ_ONCE(ent->waiters_excl);
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	return cnt;
+}
+
+static ULONG NTAPI nt_ExGetSharedWaiterCount(PERESOURCE res)
+{
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+	ULONG cnt = 0;
+
+	if (!res)
+		return 0;
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	ent = gb_eres_find_locked(res);
+	if (ent)
+		cnt = READ_ONCE(ent->waiters_shared);
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	return cnt;
+}
+
+static void gb_eres_release_for_task(struct task_struct *task)
+{
+	struct gb_eresource_entry *ent;
+	unsigned long flags, eflags;
+	u64 me;
+
+	if (!task)
+		return;
+	me = gb_eres_current_owner();
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	list_for_each_entry(ent, &gb_eresources, list) {
+		bool wake = false;
+
+		spin_lock_irqsave(&ent->lock, eflags);
+		if (ent->excl_depth > 0 &&
+		    (ent->excl_task == task || ent->excl_owner == me)) {
+			ent->excl_depth = 0;
+			ent->excl_owner = 0;
+			ent->excl_task = NULL;
+			wake = true;
+		}
+		{
+			struct gb_eres_shared_slot *slot = gb_eres_find_shared_locked(ent, me);
+
+			if (slot) {
+				if (ent->total_shared >= slot->count)
+					ent->total_shared -= slot->count;
+				else
+					ent->total_shared = 0;
+				slot->count = 0;
+				slot->owner = 0;
+				if (ent->total_shared == 0)
+					wake = true;
+			}
+		}
+		if (ent->res)
+			ent->res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
+		spin_unlock_irqrestore(&ent->lock, eflags);
+		if (wake)
+			wake_up_all(&ent->wq);
+	}
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
 }
 
 static NTSTATUS NTAPI nt_ExDeleteResourceLite(PERESOURCE res)
@@ -2589,7 +3088,7 @@ static void gb_dpc_work_fn(struct work_struct *w)
 {
 	struct gb_dpc_work_item *item = container_of(w, struct gb_dpc_work_item, work);
 
-	if (item->routine)
+	if (item->routine && !gb_ke_is_unloading())
 		gb_win64_call4(item->routine,
 			       (u64)(uintptr_t)item->dpc,
 			       (u64)(uintptr_t)item->ctx,
@@ -2638,7 +3137,7 @@ static void gb_timer_dpc_work_fn(struct work_struct *w)
 	struct gb_timer_entry *te = container_of(w, struct gb_timer_entry, dpc_work);
 	PKDPC dpc = te->dpc;
 
-	if (dpc && dpc->DeferredRoutine)
+	if (dpc && dpc->DeferredRoutine && !gb_ke_is_unloading())
 		gb_win64_call4(dpc->DeferredRoutine,
 			       (u64)(uintptr_t)dpc,
 			       (u64)(uintptr_t)dpc->DeferredContext,
@@ -2649,6 +3148,11 @@ static void gb_timer_dpc_work_fn(struct work_struct *w)
 static void gb_linux_timer_cb(struct timer_list *t)
 {
 	struct gb_timer_entry *te = gb_from_timer(te, t, ltimer);
+
+	if (gb_ke_is_unloading()) {
+		te->active = false;
+		return;
+	}
 
 	if (te->ktimer)
 		gb_ke_signal_object(&te->ktimer->Header);
@@ -2800,6 +3304,7 @@ static NTSTATUS NTAPI nt_KeDelayExecutionThread(KPROCESSOR_MODE wait_mode,
 
 	if (!interval)
 		return STATUS_INVALID_PARAMETER;
+	gb_maybe_terminate_stopping_kthread(STATUS_SUCCESS);
 	st = gb_ke_delay(wait_mode, alertable != 0, interval->QuadPart);
 	gb_maybe_terminate_stopping_kthread(st);
 	return st;
@@ -2816,14 +3321,18 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 	(void)wait_reason;
 	if (!object)
 		return STATUS_INVALID_PARAMETER;
+	gb_maybe_terminate_stopping_kthread(STATUS_SUCCESS);
 
 	if (unlikely(gb_trace_nt)) {
 		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)object;
+		void *ra = __builtin_return_address(0);
+		PVOID img = gb_host_find_image_base_for_ptr(ra);
 
-		pr_info_ratelimited("glassbone[trace]: KeWaitForSingleObject tid=%d obj=%px type=%u state=%d timeout=%lld\n",
+		pr_info_ratelimited("glassbone[trace]: KeWaitForSingleObject tid=%d obj=%px type=%u state=%d timeout=%lld caller=%px(img=%px+0x%lx)\n",
 				    task_pid_vnr(current), object, hdr->Type,
 				    READ_ONCE(hdr->SignalState),
-				    timeout ? timeout->QuadPart : 0LL);
+				    timeout ? timeout->QuadPart : 0LL,
+				    ra, img, img ? (unsigned long)((u8 *)ra - (u8 *)img) : 0UL);
 	}
 
 	st = gb_ke_wait(1, &object, WaitAny, wait_mode, alertable != 0,
@@ -2848,6 +3357,22 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 
 	if (count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS || !objects)
 		return STATUS_INVALID_PARAMETER;
+	gb_maybe_terminate_stopping_kthread(STATUS_SUCCESS);
+
+	if (unlikely(gb_trace_nt)) {
+		DISPATCHER_HEADER *h0 = (DISPATCHER_HEADER *)objects[0];
+		DISPATCHER_HEADER *h1 = count > 1 ? (DISPATCHER_HEADER *)objects[1] : NULL;
+		void *ra = __builtin_return_address(0);
+		PVOID img = gb_host_find_image_base_for_ptr(ra);
+
+		pr_info_ratelimited("glassbone[trace]: KeWaitForMultipleObjects tid=%d cnt=%u o0=%px(t=%u,s=%d) o1=%px(t=%u,s=%d) mode=%u alert=%u to=%lld caller=%px(img=%px+0x%lx)\n",
+				    task_pid_vnr(current), count,
+				    objects[0], h0 ? h0->Type : 0, h0 ? READ_ONCE(h0->SignalState) : -1,
+				    count > 1 ? objects[1] : NULL, h1 ? h1->Type : 0, h1 ? READ_ONCE(h1->SignalState) : -1,
+				    wait_mode, alertable,
+				    timeout ? timeout->QuadPart : 0LL,
+				    ra, img, img ? (unsigned long)((u8 *)ra - (u8 *)img) : 0UL);
+	}
 
 	st = gb_ke_wait(count, objects, wait_type, wait_mode, alertable != 0,
 			timeout ? &timeout->QuadPart : NULL);
@@ -3077,53 +3602,402 @@ static ULONG NTAPI nt_RtlRandomEx(PULONG seed)
 	return (ULONG)s;
 }
 
+static size_t gb_wstr_len(const WCHAR *s, size_t max_chars)
+{
+	size_t n = 0;
+
+	if (!s)
+		return 0;
+	while (n < max_chars && s[n])
+		n++;
+	return n;
+}
+
+static size_t gb_rtl_reg_build_path(ULONG relative_to, const WCHAR *path,
+				    WCHAR *out, size_t max_chars)
+{
+	static const char *const prefixes[] = {
+		"",                                                          /* 0: ABSOLUTE */
+		"\\Registry\\Machine\\System\\CurrentControlSet\\Services",  /* 1: SERVICES */
+		"\\Registry\\Machine\\System\\CurrentControlSet\\Control",   /* 2: CONTROL */
+		"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion", /* 3 */
+		"\\Registry\\Machine\\Hardware\\DeviceMap",                  /* 4: DEVICEMAP */
+		"\\Registry\\User\\.Default",                                /* 5: USER */
+	};
+	ULONG base = relative_to & 0x00FFFFFFU;
+	size_t pos = 0;
+	size_t plen = gb_wstr_len(path, 512);
+
+	if (base < ARRAY_SIZE(prefixes) && prefixes[base][0]) {
+		int n = gb_ascii_to_utf16(prefixes[base], out, max_chars - 1);
+
+		if (n > 0)
+			pos = (size_t)n;
+		if (plen > 0 && path[0] != '\\' && pos + 1 < max_chars)
+			out[pos++] = '\\';
+	}
+	if (plen > 0) {
+		size_t copy = min(plen, max_chars - 1 - pos);
+
+		memcpy(out + pos, path, copy * sizeof(WCHAR));
+		pos += copy;
+	}
+	out[pos] = 0;
+	return pos;
+}
+
+static NTSTATUS gb_rtl_reg_open_or_create(ULONG relative_to, const WCHAR *path,
+					  bool create, HANDLE *out_h, bool *out_close)
+{
+	WCHAR *full;
+	size_t n;
+	NTSTATUS st;
+
+	*out_h = NULL;
+	*out_close = false;
+	if (relative_to & 0x40000000U) { /* RTL_REGISTRY_HANDLE */
+		*out_h = (HANDLE)path;
+		return *out_h ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+	}
+
+	full = kmalloc_array(512, sizeof(WCHAR), GFP_KERNEL);
+	if (!full)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	n = gb_rtl_reg_build_path(relative_to, path, full, 512);
+	if (n == 0) {
+		kfree(full);
+		return STATUS_OBJECT_NAME_INVALID;
+	}
+
+	st = gb_cm_open_key(NULL, full, n, 0x00000240U, out_h);
+	if (!NT_SUCCESS(st) && create) {
+		ULONG disp = 0;
+		size_t seg;
+
+		/* Create any missing intermediate components cleanly */
+		for (seg = 1; seg <= n; seg++) {
+			if (seg == n || full[seg] == '\\') {
+				HANDLE tmp = NULL;
+				NTSTATUS cst = gb_cm_open_key(NULL, full, seg, 0x00000240U, &tmp);
+
+				if (!NT_SUCCESS(cst)) {
+					cst = gb_cm_create_key(NULL, full, seg, 0x00000240U,
+							       NULL, 0, 0, &tmp, &disp);
+					if (cst == STATUS_CHILD_MUST_BE_VOLATILE)
+						cst = gb_cm_create_key(NULL, full, seg, 0x00000240U,
+								       NULL, 0, 1, &tmp, &disp);
+				}
+				if (NT_SUCCESS(cst)) {
+					if (seg == n) {
+						*out_h = tmp;
+						st = STATUS_SUCCESS;
+					} else {
+						gb_ob_close_handle(tmp);
+					}
+				} else if (seg == n) {
+					st = cst;
+				}
+			}
+		}
+	}
+	kfree(full);
+	if (NT_SUCCESS(st))
+		*out_close = true;
+	return st;
+}
+
+static NTSTATUS gb_rtl_reg_invoke_cb(PRTL_QUERY_REGISTRY_TABLE ent,
+				     WCHAR *name,
+				     ULONG vtype,
+				     const void *vdata,
+				     ULONG vlen,
+				     PVOID context)
+{
+	if (vtype == 7 /* REG_MULTI_SZ */ &&
+	    !(ent->Flags & RTL_QUERY_REGISTRY_NOEXPAND) &&
+	    vdata && vlen >= sizeof(WCHAR)) {
+		const WCHAR *p = (const WCHAR *)vdata;
+		const WCHAR *end = p + (vlen / sizeof(WCHAR));
+
+		while (p < end && *p != 0) {
+			const WCHAR *q = p;
+			NTSTATUS cb_st;
+
+			while (q < end && *q != 0)
+				q++;
+			cb_st = (NTSTATUS)gb_win64_call6(
+				ent->QueryRoutine,
+				(u64)(uintptr_t)name,
+				1ULL /* REG_SZ */,
+				(u64)(uintptr_t)p,
+				(u64)((size_t)(q - p + (q < end ? 1 : 0)) * sizeof(WCHAR)),
+				(u64)(uintptr_t)context,
+				(u64)(uintptr_t)ent->EntryContext);
+			if (!NT_SUCCESS(cb_st))
+				return cb_st;
+			p = (q < end) ? (q + 1) : end;
+		}
+		return STATUS_SUCCESS;
+	}
+	return (NTSTATUS)gb_win64_call6(
+		ent->QueryRoutine,
+		(u64)(uintptr_t)name,
+		(u64)vtype,
+		(u64)(uintptr_t)vdata,
+		(u64)vlen,
+		(u64)(uintptr_t)context,
+		(u64)(uintptr_t)ent->EntryContext);
+}
+
 static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 						const WCHAR *path,
 						PRTL_QUERY_REGISTRY_TABLE query_table,
 						PVOID context,
 						PVOID environment)
 {
+	HANDLE root_h = NULL, cur_h = NULL;
+	bool close_root = false, close_cur = false;
+	NTSTATUS st, ret = STATUS_SUCCESS;
+	u8 *vbuf = NULL;
+	WCHAR *ename = NULL;
 	size_t idx;
 
-	(void)relative_to;
-	(void)path;
 	(void)environment;
-
 	if (!query_table)
 		return STATUS_INVALID_PARAMETER;
 
-	for (idx = 0; idx < 64; idx++) {
+	st = gb_rtl_reg_open_or_create(relative_to, path, false, &root_h, &close_root);
+	if (unlikely(gb_trace_nt)) {
+		char p_a[160] = "<handle>";
+
+		if (!(relative_to & 0x40000000U) && path) {
+			size_t pn = gb_wstr_len(path, 150);
+			UNICODE_STRING u = { (USHORT)(pn * 2), (USHORT)(pn * 2), (WCHAR *)path };
+
+			gb_utf16_to_ascii(&u, p_a, sizeof(p_a));
+		}
+		pr_info("glassbone[trace]: RtlQueryRegistryValues(rel=0x%x, '%s') open->0x%08x\n",
+			relative_to, p_a, (u32)st);
+	}
+	if (!NT_SUCCESS(st)) {
+		if (relative_to & 0x80000000U) /* RTL_REGISTRY_OPTIONAL */
+			return STATUS_SUCCESS;
+		return st;
+	}
+	cur_h = root_h;
+
+	vbuf = kmalloc(8192, GFP_KERNEL);
+	ename = kmalloc_array(260, sizeof(WCHAR), GFP_KERNEL);
+	if (!vbuf || !ename) {
+		kfree(vbuf);
+		kfree(ename);
+		if (close_root)
+			gb_ob_close_handle(root_h);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	for (idx = 0; idx < 256; idx++) {
 		PRTL_QUERY_REGISTRY_TABLE ent = &query_table[idx];
+		bool have_val = false;
+		ULONG vtype = 0, vlen = 0;
+		ULONG expected_type = (ent->Flags & 0x00000100U) ?
+				      ((ent->DefaultType >> 24) & 0xFFU) : 0U;
+		const void *vdata = NULL;
 
 		if (!ent->QueryRoutine && !ent->Name)
 			break;
 
-		if ((ent->Flags & RTL_QUERY_REGISTRY_DIRECT) && ent->EntryContext &&
-		    ent->DefaultData && ent->DefaultLength > 0) {
-			if (ent->DefaultType == 4) { /* REG_DWORD */
-				if (ent->DefaultLength >= sizeof(ULONG))
-					*(ULONG *)ent->EntryContext = *(const ULONG *)ent->DefaultData;
-			} else if (ent->DefaultType == 1) { /* REG_SZ */
-				UNICODE_STRING src;
-
-				nt_RtlInitUnicodeString(&src, (const WCHAR *)ent->DefaultData);
-				nt_RtlCopyUnicodeString((PUNICODE_STRING)ent->EntryContext, &src);
+		if (ent->Flags & RTL_QUERY_REGISTRY_TOPKEY) {
+			if (close_cur) {
+				gb_ob_close_handle(cur_h);
+				close_cur = false;
 			}
-		} else if (ent->QueryRoutine && ent->DefaultData) {
-			NTSTATUS st = (NTSTATUS)gb_win64_call6(
-				ent->QueryRoutine,
-				(u64)(uintptr_t)ent->Name,
-				(u64)ent->DefaultType,
-				(u64)(uintptr_t)ent->DefaultData,
-				(u64)ent->DefaultLength,
-				(u64)(uintptr_t)context,
-				(u64)(uintptr_t)ent->EntryContext);
-			if (!NT_SUCCESS(st))
-				return st;
+			cur_h = root_h;
+		}
+
+		if (ent->Flags & RTL_QUERY_REGISTRY_SUBKEY) {
+			if (close_cur) {
+				gb_ob_close_handle(cur_h);
+				close_cur = false;
+			}
+			cur_h = root_h;
+			if (root_h && ent->Name && ent->Name[0]) {
+				HANDLE sub = NULL;
+				size_t sn = gb_wstr_len(ent->Name, 256);
+
+				if (NT_SUCCESS(gb_cm_open_key(root_h, ent->Name, sn, 0x00000240U, &sub))) {
+					cur_h = sub;
+					close_cur = true;
+				} else {
+					cur_h = NULL;
+				}
+			}
+			continue;
+		}
+
+		/* Name == NULL with QueryRoutine: enumerate every value in cur_h */
+		if (!ent->Name && ent->QueryRoutine && !(ent->Flags & RTL_QUERY_REGISTRY_DIRECT)) {
+			u32 vidx;
+
+			if (ent->Flags & RTL_QUERY_REGISTRY_NOVALUE) {
+				NTSTATUS cb_st = gb_rtl_reg_invoke_cb(ent, NULL, 0, NULL, 0, context);
+
+				if (!NT_SUCCESS(cb_st)) {
+					ret = cb_st;
+					break;
+				}
+				continue;
+			}
+			for (vidx = 0; cur_h && vidx < 4096; vidx++) {
+				u32 needed = 0;
+				NTSTATUS est = gb_cm_enumerate_value(
+					cur_h, vidx, 1 /* KeyValueFullInformation */,
+					vbuf, 8192, &needed);
+				u32 etype, doff, dlen, nlen;
+				size_t nchars;
+				NTSTATUS cb_st;
+
+				if (est == STATUS_NO_MORE_ENTRIES)
+					break;
+				if (!NT_SUCCESS(est) || needed < 20)
+					continue;
+				etype = *(const u32 *)(vbuf + 4);
+				doff = *(const u32 *)(vbuf + 8);
+				dlen = *(const u32 *)(vbuf + 12);
+				nlen = *(const u32 *)(vbuf + 16);
+				if (20U + nlen > 8192U || (u64)doff + dlen > 8192U)
+					continue;
+				nchars = min((size_t)(nlen / sizeof(WCHAR)), (size_t)259);
+				memcpy(ename, vbuf + 20, nchars * sizeof(WCHAR));
+				ename[nchars] = 0;
+				cb_st = gb_rtl_reg_invoke_cb(
+					ent, ename, etype,
+					dlen ? (vbuf + doff) : NULL, dlen, context);
+				if (!NT_SUCCESS(cb_st)) {
+					ret = cb_st;
+					break;
+				}
+			}
+			if (!NT_SUCCESS(ret))
+				break;
+			continue;
+		}
+
+		if (cur_h && ent->Name && !(ent->Flags & RTL_QUERY_REGISTRY_NOVALUE)) {
+			u32 needed = 0;
+			size_t vn = gb_wstr_len(ent->Name, 256);
+			NTSTATUS qst = gb_cm_query_value(cur_h, ent->Name, vn,
+							 2 /* KeyValuePartialInformation */,
+							 vbuf, 8192, &needed);
+
+			if (unlikely(gb_trace_nt)) {
+				char vn_a[96];
+				UNICODE_STRING vu = { (USHORT)(vn * 2), (USHORT)(vn * 2),
+						      (WCHAR *)ent->Name };
+
+				gb_utf16_to_ascii(&vu, vn_a, sizeof(vn_a));
+				pr_info("glassbone[trace]:   RtlQueryReg val '%s' flags=0x%x -> 0x%08x\n",
+					vn_a, ent->Flags, (u32)qst);
+			}
+			if (NT_SUCCESS(qst) && needed >= 12) {
+				vtype = *(const u32 *)(vbuf + 4);
+				vlen = *(const u32 *)(vbuf + 8);
+				if (12U + vlen <= 8192U) {
+					if (expected_type != 0 && vtype != expected_type) {
+						ret = STATUS_OBJECT_TYPE_MISMATCH;
+						break;
+					}
+					vdata = vbuf + 12;
+					have_val = true;
+				}
+			}
+		}
+
+		if (!have_val) {
+			ULONG def_type = ent->DefaultType & 0x00FFFFFFU;
+
+			if (ent->DefaultData && def_type != 0) {
+				vtype = def_type;
+				vdata = ent->DefaultData;
+				vlen = ent->DefaultLength;
+				if (vlen == 0) {
+					if (vtype == 1 || vtype == 2)
+						vlen = (ULONG)((gb_wstr_len((const WCHAR *)vdata, 1024) + 1) *
+							       sizeof(WCHAR));
+					else if (vtype == 4)
+						vlen = sizeof(ULONG);
+					else if (vtype == 11)
+						vlen = sizeof(u64);
+				}
+				have_val = true;
+			} else if (ent->Flags & RTL_QUERY_REGISTRY_REQUIRED) {
+				ret = STATUS_OBJECT_NAME_NOT_FOUND;
+				break;
+			} else {
+				continue;
+			}
+		}
+
+		if (ent->Flags & RTL_QUERY_REGISTRY_DIRECT) {
+			if (!ent->EntryContext)
+				continue;
+			if (vtype == 4 && vlen >= sizeof(ULONG)) { /* REG_DWORD */
+				*(ULONG *)ent->EntryContext = *(const ULONG *)vdata;
+			} else if (vtype == 11 && vlen >= sizeof(u64)) { /* REG_QWORD */
+				*(u64 *)ent->EntryContext = *(const u64 *)vdata;
+			} else if (vtype == 1 || vtype == 2) { /* REG_SZ / REG_EXPAND_SZ */
+				PUNICODE_STRING dst = (PUNICODE_STRING)ent->EntryContext;
+				size_t bytes = vlen;
+
+				if (bytes >= sizeof(WCHAR) &&
+				    ((const WCHAR *)vdata)[bytes / sizeof(WCHAR) - 1] == 0)
+					bytes -= sizeof(WCHAR);
+				if (!dst->Buffer) {
+					dst->Buffer = gb_pool_alloc_common(bytes + sizeof(WCHAR),
+									   0x67655252U, true);
+					if (dst->Buffer)
+						dst->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+				}
+				if (dst->Buffer && dst->MaximumLength >= sizeof(WCHAR)) {
+					size_t cp = min(bytes, (size_t)dst->MaximumLength - sizeof(WCHAR));
+
+					memcpy(dst->Buffer, vdata, cp);
+					dst->Buffer[cp / sizeof(WCHAR)] = 0;
+					dst->Length = (USHORT)cp;
+				}
+			} else if (vtype == 3) { /* REG_BINARY */
+				LONG cap = *(LONG *)ent->EntryContext;
+
+				if (cap < 0) {
+					size_t cp = min((size_t)vlen, (size_t)(-cap));
+
+					memcpy(ent->EntryContext, vdata, cp);
+				} else if (cap >= 8) {
+					size_t cp = min((size_t)vlen, (size_t)(cap - 8));
+
+					((ULONG *)ent->EntryContext)[0] = (ULONG)cp;
+					((ULONG *)ent->EntryContext)[1] = vtype;
+					memcpy((u8 *)ent->EntryContext + 8, vdata, cp);
+				}
+			}
+		} else if (ent->QueryRoutine) {
+			NTSTATUS cb_st = gb_rtl_reg_invoke_cb(
+				ent, ent->Name, vtype, vdata, vlen, context);
+
+			if (!NT_SUCCESS(cb_st)) {
+				ret = cb_st;
+				break;
+			}
 		}
 	}
 
-	return STATUS_SUCCESS;
+	kfree(vbuf);
+	kfree(ename);
+	if (close_cur)
+		gb_ob_close_handle(cur_h);
+	if (close_root)
+		gb_ob_close_handle(root_h);
+	return ret;
 }
 
 static void NTAPI nt_RtlCopyMemory(PVOID dst, const void *src, SIZE_T len)
@@ -3795,6 +4669,19 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 	case 11: /* SystemModuleInformation */
 		return gb_host_query_modules((PRTL_PROCESS_MODULES)sys_info,
 					     sys_info_len, ret_len);
+	case 90: { /* SystemBootEnvironmentInformation (32 bytes) */
+		u8 be[32];
+
+		if (ret_len)
+			*ret_len = sizeof(be);
+		if (!sys_info || sys_info_len < sizeof(be))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		memset(be, 0, sizeof(be));
+		be[0] = 0x47; be[1] = 0x42; /* synthetic boot GUID */
+		*(u32 *)(be + 16) = 2U;     /* FirmwareTypeUefi */
+		memcpy(sys_info, be, sizeof(be));
+		return STATUS_SUCCESS;
+	}
 	case 103: { /* SystemCodeIntegrityInformation */
 		struct {
 			ULONG Length;
@@ -3825,6 +4712,51 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		*(u32 *)(out + 0x08 + 0x20) = 64U; /* EntropyLength */
 		get_random_bytes(out + 0x08 + 0x24, 64);
 		get_random_bytes(out + 0x418, 48); /* SeedBytesForCng */
+		return STATUS_SUCCESS;
+	}
+	case 126: { /* SystemBootGraphicsInformation (0x7E, 32 bytes) */
+		struct {
+			int64_t FrameBuffer;
+			ULONG   Width;
+			ULONG   Height;
+			ULONG   PixelStride;
+			ULONG   Flags;
+			ULONG   Format;
+			ULONG   _pad;
+		} bg;
+
+		if (ret_len)
+			*ret_len = sizeof(bg);
+		if (!sys_info || sys_info_len < sizeof(bg))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!gb_boot_fb_ensure())
+			return STATUS_INSUFFICIENT_RESOURCES;
+		memset(&bg, 0, sizeof(bg));
+		bg.FrameBuffer = (int64_t)GB_BOOT_FB_PHYS;
+		bg.Width = GB_BOOT_FB_WIDTH;
+		bg.Height = GB_BOOT_FB_HEIGHT;
+		bg.PixelStride = GB_BOOT_FB_WIDTH;
+		bg.Flags = 0;
+		bg.Format = 4; /* SystemPixelFormatB8G8R8X8 -> D3DDDIFMT_X8R8G8B8 (32-bpp) */
+		memcpy(sys_info, &bg, sizeof(bg));
+		return STATUS_SUCCESS;
+	}
+	case 184: { /* SystemPhysicalMemoryInformation (0xB8, 24 bytes) */
+		struct {
+			u64 TotalPhysicalBytes;
+			u64 LowestPhysicalAddress;
+			u64 HighestPhysicalAddress;
+		} pm;
+		u64 total_bytes = (u64)totalram_pages() * (u64)PAGE_SIZE;
+
+		if (ret_len)
+			*ret_len = sizeof(pm);
+		if (!sys_info || sys_info_len < sizeof(pm))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		pm.TotalPhysicalBytes = total_bytes;
+		pm.LowestPhysicalAddress = 0;
+		pm.HighestPhysicalAddress = total_bytes ? (total_bytes - 1ULL) : 0ULL;
+		memcpy(sys_info, &pm, sizeof(pm));
 		return STATUS_SUCCESS;
 	}
 	default:
@@ -4557,11 +5489,73 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 	(void)priority_boost;
 	if (!irp)
 		return;
-	irp->PendingReturned = 0;
+
+	while (irp->CurrentLocation <= irp->StackCount) {
+		PIO_STACK_LOCATION sl = irp->Tail.CurrentStackLocation;
+		uint8_t ctrl = sl ? sl->Control : 0;
+		PVOID cb = sl ? sl->CompletionRoutine : NULL;
+		PVOID ctx = sl ? sl->Context : NULL;
+		PDEVICE_OBJECT dev;
+
+		irp->PendingReturned = (ctrl & SL_PENDING_RETURNED) ? 1 : 0;
+		if (sl) {
+			sl->Control = 0;
+			sl->CompletionRoutine = NULL;
+			sl->Context = NULL;
+		}
+		irp->CurrentLocation++;
+		irp->Tail.CurrentStackLocation++;
+
+		dev = (irp->CurrentLocation <= irp->StackCount)
+			? irp->Tail.CurrentStackLocation->DeviceObject
+			: NULL;
+
+		if (cb) {
+			bool call = false;
+
+			if (NT_SUCCESS(irp->IoStatus.Status) && (ctrl & SL_INVOKE_ON_SUCCESS))
+				call = true;
+			else if (!NT_SUCCESS(irp->IoStatus.Status) && (ctrl & SL_INVOKE_ON_ERROR))
+				call = true;
+			else if (irp->Cancel && (ctrl & SL_INVOKE_ON_CANCEL))
+				call = true;
+			if (call) {
+				NTSTATUS cst = (NTSTATUS)gb_win64_call3(
+					cb,
+					(u64)(uintptr_t)dev,
+					(u64)(uintptr_t)irp,
+					(u64)(uintptr_t)ctx);
+				if (cst == (NTSTATUS)0xC0000016L)
+					return;
+			}
+		}
+	}
+
 	if (irp->UserIosb)
 		*irp->UserIosb = irp->IoStatus;
+	if ((irp->Flags & 0x00000010U /* IRP_BUFFERED_IO */) &&
+	    (irp->Flags & 0x00000040U /* IRP_INPUT_OPERATION */) &&
+	    irp->UserBuffer && irp->AssociatedIrp.SystemBuffer &&
+	    NT_SUCCESS(irp->IoStatus.Status) && irp->IoStatus.Information > 0) {
+		memcpy(irp->UserBuffer, irp->AssociatedIrp.SystemBuffer,
+		       (size_t)irp->IoStatus.Information);
+	}
+	if ((irp->Flags & 0x00000020U /* IRP_DEALLOCATE_BUFFER */) &&
+	    irp->AssociatedIrp.SystemBuffer) {
+		nt_ExFreePool(irp->AssociatedIrp.SystemBuffer);
+		irp->AssociatedIrp.SystemBuffer = NULL;
+	}
+	if ((irp->Flags & 0x00000080U /* GB_IRP_FREE_MDL */) && irp->MdlAddress) {
+		nt_IoFreeMdl(irp->MdlAddress);
+		irp->MdlAddress = NULL;
+	}
 	if (irp->UserEvent)
 		nt_KeSetEvent(irp->UserEvent, 0, 0);
+}
+
+void gb_nt_complete_request(PIRP irp, CCHAR priority_boost)
+{
+	nt_IoCompleteRequest(irp, priority_boost);
 }
 
 static PEPROCESS NTAPI nt_IoGetCurrentProcess(void)
@@ -4578,23 +5572,89 @@ static NTSTATUS NTAPI nt_IoCreateDriver(PUNICODE_STRING driver_name,
 static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 						  ACCESS_MASK desired_access,
 						  PVOID *out_file_obj,
+						  PDEVICE_OBJECT *out_dev_obj);
+
+/* Real Device Interface registry (IoRegisterDeviceInterface / IoSetDeviceInterfaceState / IoGetDeviceInterfaces) */
+struct gb_dev_iface_entry {
+	struct list_head         list;
+	struct gb_loaded_driver *owner;
+	PDEVICE_OBJECT           pdo;
+	GUID                     guid;
+	bool                     enabled;
+	char                     link[GLASSBONE_MAX_NAME];
+};
+
+static DEFINE_SPINLOCK(gb_dev_iface_lock);
+static LIST_HEAD(gb_dev_ifaces);
+static atomic_t gb_dev_iface_seq = ATOMIC_INIT(1);
+
+static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
+{
+	struct gb_dev_iface_entry *ent;
+	PDEVICE_OBJECT pdo = NULL;
+	unsigned long flags;
+
+	if (!link_name || !link_name[0])
+		return NULL;
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (strcasecmp(ent->link, link_name) == 0) {
+			pdo = ent->pdo;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	if (!pdo)
+		return NULL;
+	while (pdo->AttachedDevice)
+		pdo = pdo->AttachedDevice;
+	return pdo;
+}
+
+static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
+						  ACCESS_MASK desired_access,
+						  PVOID *out_file_obj,
 						  PDEVICE_OBJECT *out_dev_obj)
 {
 	char name_a[GLASSBONE_MAX_NAME];
-	PDEVICE_OBJECT dobj;
+	PDEVICE_OBJECT dobj, top;
+	u8 *fo = NULL;
 
 	(void)desired_access;
 	if (!obj_name || !out_dev_obj)
 		return STATUS_INVALID_PARAMETER;
 
 	gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a));
-	dobj = gb_host_find_device_object(name_a);
+	dobj = gb_dev_iface_lookup_device(name_a);
+	if (!dobj)
+		dobj = gb_host_find_device_object(name_a);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoGetDeviceObjectPointer('%s') -> dev=%px\n",
+			name_a, dobj);
 	if (!dobj)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 
-	*out_dev_obj = dobj;
-	if (out_file_obj)
-		*out_file_obj = &gb_type_file_obj;
+	top = dobj;
+	while (top->AttachedDevice)
+		top = top->AttachedDevice;
+
+	if (out_file_obj) {
+		fo = gb_pool_alloc_common(0xD8, 0x656C6946U /* 'File' */, true);
+		if (!fo)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		*(s16 *)(fo + 0x00) = 5;    /* IO_TYPE_FILE */
+		*(s16 *)(fo + 0x02) = 0xD8; /* sizeof(FILE_OBJECT) */
+		*(PDEVICE_OBJECT *)(fo + 0x08) = dobj;
+		*out_file_obj = fo;
+	}
+	*out_dev_obj = top;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_IoValidateDeviceIoControlAccess(PIRP irp, ULONG required_access)
+{
+	(void)irp;
+	(void)required_access;
 	return STATUS_SUCCESS;
 }
 
@@ -4979,6 +6039,7 @@ static size_t gb_format_ms_va_w(WCHAR *out, size_t cap, const WCHAR *fmt,
 	while (*fmt) {
 		WCHAR pad = ' ';
 		int width = 0;
+		int prec = -1;
 		int lmod = 0;
 		bool hmod = false;
 
@@ -4991,20 +6052,36 @@ static size_t gb_format_ms_va_w(WCHAR *out, size_t cap, const WCHAR *fmt,
 			wbuf_append_ch(out, cap, &pos, *fmt++);
 			continue;
 		}
-		if (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#')
-			fmt++;
-		if (*fmt == '0') {
-			pad = '0';
+		while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#' || *fmt == '0') {
+			if (*fmt == '0')
+				pad = '0';
 			fmt++;
 		}
-		while (*fmt >= '0' && *fmt <= '9') {
-			width = width * 10 + (*fmt - '0');
+		if (*fmt == '*') {
+			width = __builtin_va_arg(ap, int);
+			if (width < 0)
+				width = -width;
 			fmt++;
+		} else {
+			while (*fmt >= '0' && *fmt <= '9') {
+				width = width * 10 + (*fmt - '0');
+				fmt++;
+			}
 		}
 		if (*fmt == '.') {
 			fmt++;
-			while (*fmt >= '0' && *fmt <= '9')
+			if (*fmt == '*') {
+				prec = __builtin_va_arg(ap, int);
+				if (prec < 0)
+					prec = -1;
 				fmt++;
+			} else {
+				prec = 0;
+				while (*fmt >= '0' && *fmt <= '9') {
+					prec = prec * 10 + (*fmt - '0');
+					fmt++;
+				}
+			}
 		}
 		if (*fmt == 'w' && fmt[1] == 'Z') {
 			const UNICODE_STRING *u = __builtin_va_arg(ap, const UNICODE_STRING *);
@@ -5033,15 +6110,20 @@ static size_t gb_format_ms_va_w(WCHAR *out, size_t cap, const WCHAR *fmt,
 		if (*fmt == 'I' && fmt[1] == '6' && fmt[2] == '4') {
 			lmod = 2;
 			fmt += 3;
-		} else if (*fmt == 'z') {
+		} else if (*fmt == 'I' && fmt[1] == '3' && fmt[2] == '2') {
+			lmod = 0;
+			fmt += 3;
+		} else if (*fmt == 'I' || *fmt == 'z' || *fmt == 't' || *fmt == 'j') {
 			lmod = 2;
+			fmt++;
+		} else if (*fmt == 'w') {
 			fmt++;
 		} else {
 			while (*fmt == 'l') {
 				lmod++;
 				fmt++;
 			}
-			if (*fmt == 'h') {
+			while (*fmt == 'h') {
 				hmod = true;
 				fmt++;
 			}
@@ -5052,18 +6134,51 @@ static size_t gb_format_ms_va_w(WCHAR *out, size_t cap, const WCHAR *fmt,
 			if (hmod) {
 				const char *s = __builtin_va_arg(ap, const char *);
 
-				wbuf_append_astr(out, cap, &pos, s);
+				if (!s) {
+					wbuf_append_astr(out, cap, &pos, "(null)");
+				} else if (prec >= 0) {
+					int rem = prec;
+
+					while (*s && rem > 0) {
+						wbuf_append_ch(out, cap, &pos, (WCHAR)(unsigned char)*s++);
+						rem--;
+					}
+				} else {
+					wbuf_append_astr(out, cap, &pos, s);
+				}
 			} else {
 				const WCHAR *ws = __builtin_va_arg(ap, const WCHAR *);
 
-				wbuf_append_wstr(out, cap, &pos, ws);
+				if (!ws) {
+					wbuf_append_astr(out, cap, &pos, "(null)");
+				} else if (prec >= 0) {
+					int rem = prec;
+
+					while (*ws && rem > 0) {
+						wbuf_append_ch(out, cap, &pos, *ws++);
+						rem--;
+					}
+				} else {
+					wbuf_append_wstr(out, cap, &pos, ws);
+				}
 			}
 			break;
 		}
 		case 'S': {
 			const char *s = __builtin_va_arg(ap, const char *);
 
-			wbuf_append_astr(out, cap, &pos, s);
+			if (!s) {
+				wbuf_append_astr(out, cap, &pos, "(null)");
+			} else if (prec >= 0) {
+				int rem = prec;
+
+				while (*s && rem > 0) {
+					wbuf_append_ch(out, cap, &pos, (WCHAR)(unsigned char)*s++);
+					rem--;
+				}
+			} else {
+				wbuf_append_astr(out, cap, &pos, s);
+			}
 			break;
 		}
 		case 'c': {
@@ -6114,6 +7229,8 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 	       ret_addr, img_base,
 	       img_base ? (unsigned long)((u8 *)ret_addr - (u8 *)img_base) : 0UL);
 	dump_stack();
+	gb_eres_release_for_task(current);
+	gb_fast_res_release_for_task(current);
 	if (gb_nt_thread_driver())
 		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
 	gb_win64_try_bugcheck_unwind((u64)(u32)STATUS_UNSUCCESSFUL);
@@ -6185,51 +7302,61 @@ static BOOLEAN NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_t
  * reports) and, for kernel threads, the Linux address space. The caller's
  * KAPC_STATE keeps the previous process, as Windows saves the old state there.
  */
-static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_state)
+static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 {
 	PETHREAD thread = gb_ps_current_thread();
-	struct task_struct *target;
+	PEPROCESS prev_proc = gb_ps_thread_apc_process(thread);
+	struct task_struct *target = NULL;
 	struct gb_attach_frame *af;
 	struct mm_struct *mm = NULL;
+	struct mm_struct *prev_mm = NULL;
 	bool used_kthread_mm = false;
 	unsigned long flags;
 
-	if (!apc_state)
-		return;
-	memset(apc_state, 0, sizeof(*apc_state));
-	apc_state->Process = gb_ps_thread_apc_process(thread);
+	if (apc_state) {
+		memset(apc_state, 0, sizeof(*apc_state));
+		apc_state->Process = prev_proc;
+	}
 	if (!process)
 		return;
 	gb_ps_set_thread_apc_process(thread, process);
 
 	/* NULL for the System process: kernel memory only, nothing to switch */
 	target = gb_ps_get_task(process);
-	if (!target)
-		return;
+	if (target) {
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: KeStackAttachProcess(caller=%d kthread=%d -> target=%d '%s')\n",
+				task_pid_vnr(current), !!(current->flags & PF_KTHREAD),
+				task_tgid_vnr(target), target->comm);
 
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: KeStackAttachProcess(caller=%d kthread=%d -> target=%d '%s')\n",
-			task_pid_vnr(current), !!(current->flags & PF_KTHREAD),
-			task_tgid_vnr(target), target->comm);
-
-	mm = get_task_mm(target);
-	if ((current->flags & PF_KTHREAD) && mm) {
-		kthread_use_mm(mm);
-		used_kthread_mm = true;
+		mm = get_task_mm(target);
+		if ((current->flags & PF_KTHREAD) && mm && mm != current->mm) {
+			prev_mm = current->mm;
+			if (prev_mm)
+				kthread_unuse_mm(prev_mm);
+			kthread_use_mm(mm);
+			used_kthread_mm = true;
+		}
 	}
 
 	af = kzalloc(sizeof(*af), GFP_KERNEL);
 	if (!af) {
-		if (used_kthread_mm)
+		if (used_kthread_mm) {
 			kthread_unuse_mm(mm);
+			if (prev_mm)
+				kthread_use_mm(prev_mm);
+		}
 		if (mm)
 			mmput(mm);
-		put_task_struct(target);
+		if (target)
+			put_task_struct(target);
 		return;
 	}
 	af->caller = current;
 	af->target = target;
 	af->target_mm = mm;
+	af->prev_mm = prev_mm;
+	af->prev_process = prev_proc;
 	af->used_kthread_mm = used_kthread_mm;
 	af->apc_state = apc_state;
 
@@ -6238,13 +7365,11 @@ static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_sta
 	spin_unlock_irqrestore(&gb_attach_lock, flags);
 }
 
-static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
+static void gb_ke_detach_common(PKAPC_STATE apc_state)
 {
 	struct gb_attach_frame *af, *found = NULL;
+	PEPROCESS restore_proc = apc_state ? apc_state->Process : NULL;
 	unsigned long flags;
-
-	if (!apc_state)
-		return;
 
 	spin_lock_irqsave(&gb_attach_lock, flags);
 	list_for_each_entry(af, &gb_attach_frames, list) {
@@ -6257,16 +7382,36 @@ static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
 	spin_unlock_irqrestore(&gb_attach_lock, flags);
 
 	if (found) {
-		if (found->used_kthread_mm && found->target_mm)
+		if (!apc_state)
+			restore_proc = found->prev_process;
+		if (found->used_kthread_mm && found->target_mm) {
 			kthread_unuse_mm(found->target_mm);
+			if (found->prev_mm)
+				kthread_use_mm(found->prev_mm);
+		}
 		if (found->target_mm)
 			mmput(found->target_mm);
 		if (found->target)
 			put_task_struct(found->target);
 		kfree(found);
 	}
-	gb_ps_set_thread_apc_process(gb_ps_current_thread(), apc_state->Process);
-	apc_state->Process = NULL;
+	gb_ps_set_thread_apc_process(gb_ps_current_thread(), restore_proc);
+	if (apc_state)
+		apc_state->Process = NULL;
+}
+
+static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_state)
+{
+	if (!apc_state)
+		return;
+	gb_ke_attach_common(process, apc_state);
+}
+
+static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
+{
+	if (!apc_state)
+		return;
+	gb_ke_detach_common(apc_state);
 }
 
 static void NTAPI nt_ProbeForRead(const void *addr, SIZE_T len, ULONG alignment)
@@ -6461,14 +7606,26 @@ static BOOLEAN NTAPI nt_ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock,
 
 static void NTAPI nt_ExAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG flags)
 {
+	u32 spins = 0;
+
 	(void)flags;
 	if (!push_lock)
 		return;
-	while (!__sync_bool_compare_and_swap(push_lock, 0, 1)) {
+	while (!__sync_bool_compare_and_swap(push_lock, 0ULL, 1ULL)) {
+		if (++spins == 50) {
+			void *ra = __builtin_return_address(0);
+			u64 base = (u64)(uintptr_t)gb_host_find_image_base_for_ptr(ra);
+
+			pr_warn("glassbone: ExAcquirePushLockExclusiveEx stall tid=%d lock=%px val=0x%llx caller=%px(img=%llx+0x%llx)\n",
+				current->pid, push_lock, (u64)READ_ONCE(*push_lock),
+				ra, base, base ? ((u64)(uintptr_t)ra - base) : 0ULL);
+		}
+		if (fatal_signal_pending(current))
+			return;
 		if (in_atomic())
 			cpu_relax();
 		else
-			usleep_range(20, 80);
+			schedule_timeout_killable(1);
 	}
 }
 
@@ -6476,26 +7633,51 @@ static void NTAPI nt_ExReleasePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG
 {
 	(void)flags;
 	if (push_lock)
-		__sync_lock_test_and_set(push_lock, 0);
+		__sync_lock_test_and_set(push_lock, 0ULL);
 }
 
 static void NTAPI nt_ExAcquirePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG flags)
 {
+	u32 spins = 0;
+
 	(void)flags;
 	if (!push_lock)
 		return;
+	/*
+	 * Authentic NT EX_PUSH_LOCK layout:
+	 *   0                 = unlocked
+	 *   0x1               = exclusive (LOCK=1, ShareCount=0)
+	 *   (N * 0x10) | 0x1  = shared by N >= 1 readers (LOCK=1, ShareCount=N)
+	 */
 	for (;;) {
 		ULONG_PTR cur = READ_ONCE(*push_lock);
 
-		/* Bit 0 = exclusive lock; bits [63:4] = shared reader count */
-		if ((cur & 1ULL) == 0) {
-			if (__sync_bool_compare_and_swap(push_lock, cur, cur + 16ULL))
+		if (cur == 0ULL) {
+			if (__sync_bool_compare_and_swap(push_lock, 0ULL, 0x11ULL))
 				return;
+			continue;
 		}
+		if ((cur & ~0xFULL) != 0ULL) {
+			ULONG_PTR next = (cur + 0x10ULL) | 1ULL;
+
+			if (__sync_bool_compare_and_swap(push_lock, cur, next))
+				return;
+			continue;
+		}
+		if (++spins == 50) {
+			void *ra = __builtin_return_address(0);
+			u64 base = (u64)(uintptr_t)gb_host_find_image_base_for_ptr(ra);
+
+			pr_warn("glassbone: ExAcquirePushLockSharedEx stall tid=%d lock=%px val=0x%llx caller=%px(img=%llx+0x%llx)\n",
+				current->pid, push_lock, (u64)cur,
+				ra, base, base ? ((u64)(uintptr_t)ra - base) : 0ULL);
+		}
+		if (fatal_signal_pending(current))
+			return;
 		if (in_atomic())
 			cpu_relax();
 		else
-			usleep_range(20, 80);
+			schedule_timeout_killable(1);
 	}
 }
 
@@ -6506,10 +7688,16 @@ static void NTAPI nt_ExReleasePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG fl
 		return;
 	for (;;) {
 		ULONG_PTR cur = READ_ONCE(*push_lock);
+		ULONG_PTR share = cur & ~0xFULL;
+		ULONG_PTR next;
 
-		if (cur < 16ULL)
+		if (cur == 0ULL)
 			return;
-		if (__sync_bool_compare_and_swap(push_lock, cur, cur - 16ULL))
+		if (share > 0x10ULL)
+			next = (cur - 0x10ULL) | 1ULL;
+		else
+			next = 0ULL;
+		if (__sync_bool_compare_and_swap(push_lock, cur, next))
 			return;
 	}
 }
@@ -6779,7 +7967,10 @@ static PVOID NTAPI nt_ExAllocateFromLookasideListEx(PLOOKASIDE_LIST_EX la)
 	la->TotalAllocates++;
 	la->AllocateMisses++;
 	if (la->AllocateEx)
-		return la->AllocateEx(la->Type, la->Size, la->Tag, la);
+		return (PVOID)(uintptr_t)gb_win64_call4(
+			(void *)la->AllocateEx,
+			(u64)la->Type, (u64)la->Size, (u64)la->Tag,
+			(u64)(uintptr_t)la);
 	return gb_pool_alloc_common(la->Size, la->Tag, false);
 }
 
@@ -6791,7 +7982,9 @@ static void NTAPI nt_ExFreeToLookasideListEx(PLOOKASIDE_LIST_EX la, PVOID entry)
 		la->TotalFrees++;
 		la->FreeMisses++;
 		if (la->FreeEx) {
-			la->FreeEx(entry, la);
+			gb_win64_call2((void *)la->FreeEx,
+				       (u64)(uintptr_t)entry,
+				       (u64)(uintptr_t)la);
 			return;
 		}
 	}
@@ -6817,7 +8010,7 @@ static void gb_extimer_work_fn(struct work_struct *w)
 {
 	struct gb_extimer_entry *et = container_of(w, struct gb_extimer_entry, work);
 
-	if (et->callback)
+	if (et->callback && !gb_ke_is_unloading())
 		gb_win64_call2(et->callback,
 			       (u64)(uintptr_t)et,
 			       (u64)(uintptr_t)et->context);
@@ -6827,6 +8020,10 @@ static void gb_extimer_cb(struct timer_list *t)
 {
 	struct gb_extimer_entry *et = gb_from_timer(et, t, ltimer);
 
+	if (gb_ke_is_unloading()) {
+		et->active = false;
+		return;
+	}
 	if (et->callback && gb_dpc_wq)
 		queue_work(gb_dpc_wq, &et->work);
 	if (et->active && et->period_ms > 0)
@@ -7083,6 +8280,8 @@ struct gb_io_workitem {
 	PIO_WORKITEM_ROUTINE    routine;
 	PIO_WORKITEM_ROUTINE_EX routine_ex;
 	PVOID                   context;
+	struct task_struct     *running_task;
+	bool                    free_deferred;
 	bool                    is_ex;
 	bool                    heap_alloc;
 };
@@ -7096,7 +8295,11 @@ struct gb_ex_work_wrapper {
 static void gb_io_workitem_fn(struct work_struct *w)
 {
 	struct gb_io_workitem *wi = container_of(w, struct gb_io_workitem, work);
+	bool free_after;
 
+	if (gb_ke_is_unloading())
+		return;
+	WRITE_ONCE(wi->running_task, current);
 	if (wi->is_ex) {
 		if (wi->routine_ex)
 			gb_win64_call3(wi->routine_ex,
@@ -7109,13 +8312,17 @@ static void gb_io_workitem_fn(struct work_struct *w)
 				       (u64)(uintptr_t)wi->io_obj,
 				       (u64)(uintptr_t)wi->context);
 	}
+	WRITE_ONCE(wi->running_task, NULL);
+	free_after = READ_ONCE(wi->free_deferred);
+	if (free_after && wi->heap_alloc)
+		kfree(wi);
 }
 
 static void gb_ex_work_fn(struct work_struct *w)
 {
 	struct gb_ex_work_wrapper *ww = container_of(w, struct gb_ex_work_wrapper, work);
 
-	if (ww->fn)
+	if (ww->fn && !gb_ke_is_unloading())
 		gb_win64_call1(ww->fn, (u64)(uintptr_t)ww->param);
 	kfree(ww);
 }
@@ -7141,8 +8348,11 @@ static void NTAPI nt_IoUninitializeWorkItem(PVOID wi_mem)
 {
 	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
 
-	if (wi)
-		flush_work(&wi->work);
+	if (!wi)
+		return;
+	if (READ_ONCE(wi->running_task) == current)
+		return;
+	flush_work(&wi->work);
 }
 
 static PVOID NTAPI nt_IoAllocateWorkItem(PDEVICE_OBJECT dev_obj)
@@ -7164,6 +8374,10 @@ static void NTAPI nt_IoFreeWorkItem(PVOID wi_mem)
 
 	if (!wi)
 		return;
+	if (READ_ONCE(wi->running_task) == current) {
+		WRITE_ONCE(wi->free_deferred, true);
+		return;
+	}
 	flush_work(&wi->work);
 	if (wi->heap_alloc)
 		kfree(wi);
@@ -7312,10 +8526,19 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 	if (dev_obj->DriverObject && sl->MajorFunction <= IRP_MJ_MAXIMUM_FUNCTION)
 		fn = dev_obj->DriverObject->MajorFunction[sl->MajorFunction];
 
-	if (fn)
-		return (NTSTATUS)gb_win64_call2(fn,
-						(u64)(uintptr_t)dev_obj,
-						(u64)(uintptr_t)irp);
+	if (fn) {
+		u8 major = sl->MajorFunction;
+		u32 ioctl_c = (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL)
+			      ? sl->Parameters.DeviceIoControl.IoControlCode : 0U;
+		NTSTATUS st = (NTSTATUS)gb_win64_call2(fn,
+						       (u64)(uintptr_t)dev_obj,
+						       (u64)(uintptr_t)irp);
+		if (unlikely(gb_trace_nt) &&
+		    (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL))
+			pr_info("glassbone[trace]: IofCallDriver(major=0x%x ioctl=0x%08x dev=%px) -> 0x%08x\n",
+				major, ioctl_c, dev_obj, (u32)st);
+		return st;
+	}
 
 	irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
 	irp->IoStatus.Information = 0;
@@ -7323,11 +8546,48 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 	return STATUS_INVALID_DEVICE_REQUEST;
 }
 
+PIRP gb_nt_alloc_irp(CCHAR stack_size)
+{
+	return nt_IoAllocateIrp(stack_size, 0);
+}
+
+void gb_nt_free_irp(PIRP irp)
+{
+	nt_IoFreeIrp(irp);
+}
+
+NTSTATUS gb_nt_call_driver(PDEVICE_OBJECT dev_obj, PIRP irp)
+{
+	return nt_IofCallDriver(dev_obj, irp);
+}
+
+static NTSTATUS NTAPI gb_fwd_sync_completion(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
+{
+	(void)dev;
+	(void)irp;
+	if (ctx)
+		nt_KeSetEvent((PKEVENT)ctx, 0, 0);
+	return (NTSTATUS)0xC0000016L; /* STATUS_MORE_PROCESSING_REQUIRED */
+}
+
 static BOOLEAN NTAPI nt_IoForwardIrpSynchronously(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
-	if (!dev_obj || !irp)
+	KEVENT ev;
+	PIO_STACK_LOCATION cur, next;
+	NTSTATUS st;
+
+	if (!dev_obj || !irp || irp->CurrentLocation <= 1)
 		return 0;
-	nt_IofCallDriver(dev_obj, irp);
+	nt_KeInitializeEvent(&ev, NotificationEvent, 0);
+	cur = irp->Tail.CurrentStackLocation;
+	next = cur - 1;
+	*next = *cur;
+	next->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+	next->CompletionRoutine = (PVOID)gb_fwd_sync_completion;
+	next->Context = &ev;
+	st = nt_IofCallDriver(dev_obj, irp);
+	if (st == STATUS_PENDING)
+		nt_KeWaitForSingleObject(&ev, 0, KernelMode, 0, NULL);
 	return 1;
 }
 
@@ -7344,13 +8604,55 @@ static PIRP NTAPI nt_IoBuildDeviceIoControlRequest(ULONG ioctl_code,
 	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
 	PIRP irp = nt_IoAllocateIrp(stack_sz, 0);
 	PIO_STACK_LOCATION next_sl;
+	ULONG method = ioctl_code & 3U;
 
 	if (!irp)
 		return NULL;
 	irp->UserEvent = event;
 	irp->UserIosb = iosb;
-	irp->AssociatedIrp.SystemBuffer = in_buf ? in_buf : out_buf;
 	irp->UserBuffer = out_buf;
+
+	if (method == 0 /* METHOD_BUFFERED */) {
+		size_t sz = max((size_t)in_len, (size_t)out_len);
+
+		if (sz > 0) {
+			void *sb = gb_pool_alloc_common(sz, 0x66426F49U, true);
+
+			if (!sb) {
+				nt_IoFreeIrp(irp);
+				return NULL;
+			}
+			if (in_buf && in_len > 0)
+				memcpy(sb, in_buf, in_len);
+			irp->AssociatedIrp.SystemBuffer = sb;
+			irp->Flags |= 0x00000010U /* IRP_BUFFERED_IO */ |
+				      0x00000020U /* IRP_DEALLOCATE_BUFFER */;
+			if (out_buf && out_len > 0)
+				irp->Flags |= 0x00000040U /* IRP_INPUT_OPERATION */;
+		}
+	} else if (method == 1 /* METHOD_IN_DIRECT */ || method == 2 /* METHOD_OUT_DIRECT */) {
+		if (in_buf && in_len > 0) {
+			void *sb = gb_pool_alloc_common(in_len, 0x66426F49U, false);
+
+			if (!sb) {
+				nt_IoFreeIrp(irp);
+				return NULL;
+			}
+			memcpy(sb, in_buf, in_len);
+			irp->AssociatedIrp.SystemBuffer = sb;
+			irp->Flags |= 0x00000010U | 0x00000020U;
+		}
+		if (out_buf && out_len > 0) {
+			PMDL mdl = nt_IoAllocateMdl(out_buf, out_len, 0, 0, NULL);
+
+			if (mdl) {
+				mdl->MappedSystemVa = out_buf;
+				mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+				irp->MdlAddress = mdl;
+				irp->Flags |= 0x00000080U /* GB_IRP_FREE_MDL */;
+			}
+		}
+	}
 
 	next_sl = irp->Tail.CurrentStackLocation - 1;
 	next_sl->MajorFunction = internal_ioctl ? IRP_MJ_INTERNAL_DEVICE_CONTROL : IRP_MJ_DEVICE_CONTROL;
@@ -7358,6 +8660,9 @@ static PIRP NTAPI nt_IoBuildDeviceIoControlRequest(ULONG ioctl_code,
 	next_sl->Parameters.DeviceIoControl.InputBufferLength = in_len;
 	next_sl->Parameters.DeviceIoControl.OutputBufferLength = out_len;
 	next_sl->Parameters.DeviceIoControl.Type3InputBuffer = in_buf;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoBuildDeviceIoControlRequest(ioctl=0x%08x dev=%px in=%u out=%u int=%u)\n",
+			ioctl_code, dev_obj, in_len, out_len, internal_ioctl);
 	return irp;
 }
 
@@ -7399,6 +8704,8 @@ static PDEVICE_OBJECT NTAPI nt_IoAttachDeviceToDeviceStack(PDEVICE_OBJECT src_de
 		top = top->AttachedDevice;
 	top->AttachedDevice = src_dev;
 	src_dev->StackSize = (CCHAR)(top->StackSize + 1);
+	if (src_dev->DeviceObjectExtension)
+		src_dev->DeviceObjectExtension->AttachedTo = top;
 	return top;
 }
 
@@ -7422,8 +8729,16 @@ static PDEVICE_OBJECT NTAPI nt_IoGetAttachedDeviceReference(PDEVICE_OBJECT dev_o
 
 static PDEVICE_OBJECT NTAPI nt_IoGetRelatedDeviceObject(PVOID file_obj)
 {
-	(void)file_obj;
-	return NULL;
+	PDEVICE_OBJECT dobj;
+
+	if (!file_obj || file_obj == &gb_type_file_obj)
+		return NULL;
+	dobj = *(PDEVICE_OBJECT *)((u8 *)file_obj + 0x08);
+	if (!dobj)
+		return NULL;
+	while (dobj->AttachedDevice)
+		dobj = dobj->AttachedDevice;
+	return dobj;
 }
 
 /* IO_REMOVE_LOCK */
@@ -7575,30 +8890,86 @@ static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
 						   PUNICODE_STRING ref_str,
 						   PUNICODE_STRING symbolic_link_name)
 {
-	static const char stub_link[] = "\\??\\GlassboneInterface";
-	size_t nchars = sizeof(stub_link) - 1;
+	struct gb_dev_iface_entry *ent;
+	char svc[64];
+	char ref_a[48];
+	size_t nchars;
 	WCHAR *buf;
+	unsigned long flags;
+	u32 seq;
 
-	(void)pdo;
-	(void)iface_class_guid;
-	(void)ref_str;
-	if (!symbolic_link_name)
+	if (!iface_class_guid || !symbolic_link_name)
 		return STATUS_INVALID_PARAMETER;
-	buf = gb_pool_alloc_common((nchars + 1) * sizeof(WCHAR), 0x66496F49U, true);
-	if (!buf)
+
+	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
+	if (!ent)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	gb_ascii_to_utf16(stub_link, buf, nchars + 1);
+
+	ent->owner = gb_current_driver();
+	ent->pdo = pdo;
+	ent->guid = *iface_class_guid;
+	ent->enabled = false;
+	seq = (u32)atomic_inc_return(&gb_dev_iface_seq);
+	if (!gb_host_pdo_service_name(pdo, svc, sizeof(svc)))
+		snprintf(svc, sizeof(svc), "DEV%u", seq);
+	ref_a[0] = '\0';
+	if (ref_str && ref_str->Buffer && ref_str->Length > 0)
+		gb_utf16_to_ascii(ref_str, ref_a, sizeof(ref_a));
+
+	snprintf(ent->link, sizeof(ent->link),
+		 "\\??\\ROOT#%s#%04u#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}%s%s",
+		 svc, seq,
+		 iface_class_guid->Data1, iface_class_guid->Data2, iface_class_guid->Data3,
+		 iface_class_guid->Data4[0], iface_class_guid->Data4[1],
+		 iface_class_guid->Data4[2], iface_class_guid->Data4[3],
+		 iface_class_guid->Data4[4], iface_class_guid->Data4[5],
+		 iface_class_guid->Data4[6], iface_class_guid->Data4[7],
+		 ref_a[0] ? "\\" : "", ref_a);
+
+	nchars = strlen(ent->link);
+	buf = gb_pool_alloc_common((nchars + 1) * sizeof(WCHAR), 0x66496F49U, true);
+	if (!buf) {
+		kfree(ent);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	gb_ascii_to_utf16(ent->link, buf, nchars + 1);
 	symbolic_link_name->Buffer = buf;
 	symbolic_link_name->Length = (USHORT)(nchars * sizeof(WCHAR));
 	symbolic_link_name->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_add_tail(&ent->list, &gb_dev_ifaces);
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoRegisterDeviceInterface(pdo=%px) -> '%s'\n",
+			pdo, ent->link);
 	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link_name,
 						   BOOLEAN enable)
 {
-	(void)symbolic_link_name;
-	(void)enable;
+	char link_a[GLASSBONE_MAX_NAME];
+	struct gb_dev_iface_entry *ent;
+	unsigned long flags;
+
+	if (!symbolic_link_name || !symbolic_link_name->Buffer)
+		return STATUS_INVALID_PARAMETER;
+	gb_utf16_to_ascii(symbolic_link_name, link_a, sizeof(link_a));
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (strcasecmp(ent->link, link_a) == 0) {
+			ent->enabled = (enable != 0);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoSetDeviceInterfaceState('%s', enable=%u)\n",
+			link_a, (unsigned int)enable);
 	return STATUS_SUCCESS;
 }
 
@@ -8042,6 +9413,147 @@ static ULONG NTAPI nt_RtlNumberOfSetBits(const RTL_BITMAP *bm)
 	return count;
 }
 
+static ULONG NTAPI nt_RtlFindNextForwardRunClear(const RTL_BITMAP *bm, ULONG from_idx,
+						PULONG start_run_idx)
+{
+	ULONG i, start, len = 0;
+
+	if (start_run_idx)
+		*start_run_idx = 0;
+	if (!bm || !bm->Buffer || from_idx >= bm->SizeOfBitMap)
+		return 0;
+	i = from_idx;
+	while (i < bm->SizeOfBitMap && nt_RtlTestBit(bm, i))
+		i++;
+	if (i >= bm->SizeOfBitMap) {
+		if (start_run_idx)
+			*start_run_idx = bm->SizeOfBitMap;
+		return 0;
+	}
+	start = i;
+	while (i < bm->SizeOfBitMap && !nt_RtlTestBit(bm, i)) {
+		len++;
+		i++;
+	}
+	if (start_run_idx)
+		*start_run_idx = start;
+	return len;
+}
+
+/* RTL_BITMAP_EX (64-bit Windows 10/11 extended bitmap) */
+typedef struct _GB_RTL_BITMAP_EX {
+	ULONG64  SizeOfBitMap;
+	ULONG64 *Buffer;
+} GB_RTL_BITMAP_EX, *PGB_RTL_BITMAP_EX;
+
+static void NTAPI nt_RtlInitializeBitMapEx(PGB_RTL_BITMAP_EX bm, ULONG64 *buf, ULONG64 size_bits)
+{
+	if (!bm)
+		return;
+	bm->SizeOfBitMap = size_bits;
+	bm->Buffer = buf;
+}
+
+static void NTAPI nt_RtlClearAllBitsEx(PGB_RTL_BITMAP_EX bm)
+{
+	if (!bm || !bm->Buffer || bm->SizeOfBitMap == 0)
+		return;
+	memset(bm->Buffer, 0, (size_t)(((bm->SizeOfBitMap + 63ULL) / 64ULL) * sizeof(ULONG64)));
+}
+
+static void NTAPI nt_RtlSetBitEx(PGB_RTL_BITMAP_EX bm, ULONG64 bit)
+{
+	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
+		return;
+	bm->Buffer[bit / 64ULL] |= BIT_ULL(bit & 63ULL);
+}
+
+static void NTAPI nt_RtlClearBitEx(PGB_RTL_BITMAP_EX bm, ULONG64 bit)
+{
+	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
+		return;
+	bm->Buffer[bit / 64ULL] &= ~BIT_ULL(bit & 63ULL);
+}
+
+static bool gb_bm_ex_test(const GB_RTL_BITMAP_EX *bm, ULONG64 bit)
+{
+	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
+		return false;
+	return (bm->Buffer[bit / 64ULL] & BIT_ULL(bit & 63ULL)) != 0ULL;
+}
+
+static BOOLEAN NTAPI nt_RtlAreBitsClearEx(const GB_RTL_BITMAP_EX *bm, ULONG64 start, ULONG64 count)
+{
+	ULONG64 i;
+
+	if (!bm || !bm->Buffer || count == 0 || start >= bm->SizeOfBitMap ||
+	    count > bm->SizeOfBitMap - start)
+		return 0;
+	for (i = 0; i < count; i++) {
+		if (gb_bm_ex_test(bm, start + i))
+			return 0;
+	}
+	return 1;
+}
+
+static ULONG64 NTAPI nt_RtlFindSetBitsEx(const GB_RTL_BITMAP_EX *bm, ULONG64 count, ULONG64 hint)
+{
+	ULONG64 start, i, run = 0;
+
+	if (!bm || !bm->Buffer || count == 0 || count > bm->SizeOfBitMap)
+		return ~0ULL;
+	start = (hint < bm->SizeOfBitMap) ? hint : 0ULL;
+	for (i = 0; i < bm->SizeOfBitMap; i++) {
+		ULONG64 idx = (start + i) % bm->SizeOfBitMap;
+
+		if (idx == 0)
+			run = 0;
+		if (gb_bm_ex_test(bm, idx)) {
+			if (++run == count)
+				return idx + 1ULL - count;
+		} else {
+			run = 0;
+		}
+	}
+	return ~0ULL;
+}
+
+static void NTAPI nt_RtlCopyBitMapEx(const GB_RTL_BITMAP_EX *src, PGB_RTL_BITMAP_EX dst,
+				     ULONG64 bit_off)
+{
+	ULONG64 i, n;
+
+	if (!src || !src->Buffer || !dst || !dst->Buffer || bit_off >= dst->SizeOfBitMap)
+		return;
+	n = min(src->SizeOfBitMap, dst->SizeOfBitMap - bit_off);
+	for (i = 0; i < n; i++) {
+		if (gb_bm_ex_test(src, i))
+			nt_RtlSetBitEx(dst, bit_off + i);
+		else
+			nt_RtlClearBitEx(dst, bit_off + i);
+	}
+}
+
+static void NTAPI nt_RtlIntersectBitMapsEx(PGB_RTL_BITMAP_EX bm1, const GB_RTL_BITMAP_EX *bm2)
+{
+	ULONG64 i, n;
+
+	if (!bm1 || !bm1->Buffer || !bm2 || !bm2->Buffer)
+		return;
+	n = min(bm1->SizeOfBitMap, bm2->SizeOfBitMap);
+	for (i = 0; i < n; i++) {
+		if (gb_bm_ex_test(bm1, i) && !gb_bm_ex_test(bm2, i))
+			nt_RtlClearBitEx(bm1, i);
+	}
+	for (; i < bm1->SizeOfBitMap; i++)
+		nt_RtlClearBitEx(bm1, i);
+}
+
+static SIZE_T NTAPI nt_RtlNumberOfSetBitsUlongPtr(ULONG_PTR target)
+{
+	return (SIZE_T)hweight_long(target);
+}
+
 static ULONG NTAPI nt_RtlFindClearBitsAndSet(PRTL_BITMAP bm, ULONG num_to_find, ULONG hint_index)
 {
 	ULONG start, i, run = 0;
@@ -8261,13 +9773,29 @@ static NTSTATUS NTAPI nt_RtlWriteRegistryValue(ULONG relative_to,
 					       PVOID value_data,
 					       ULONG value_len)
 {
-	(void)relative_to;
-	(void)path;
-	(void)value_name;
-	(void)value_type;
-	(void)value_data;
-	(void)value_len;
-	return STATUS_SUCCESS;
+	HANDLE h = NULL;
+	bool close_h = false;
+	NTSTATUS st;
+	size_t vn;
+
+	if (!value_name)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_rtl_reg_open_or_create(relative_to, path, true, &h, &close_h);
+	if (!NT_SUCCESS(st))
+		return st;
+	vn = gb_wstr_len(value_name, 256);
+	st = gb_cm_set_value(h, value_name, vn, value_type, (const u8 *)value_data, value_len);
+	if (unlikely(gb_trace_nt)) {
+		char vn_a[96];
+		UNICODE_STRING u = { (USHORT)(vn * 2), (USHORT)(vn * 2), (WCHAR *)value_name };
+
+		gb_utf16_to_ascii(&u, vn_a, sizeof(vn_a));
+		pr_info("glassbone[trace]: RtlWriteRegistryValue(rel=%u, '%s', type=%u, len=%u) -> 0x%08x\n",
+			relative_to, vn_a, value_type, value_len, (u32)st);
+	}
+	if (close_h)
+		gb_ob_close_handle(h);
+	return st;
 }
 
 /* ---------------- Additional Zw* Executive Calls (File, Registry, Event, Wait) ---------------- */
@@ -8492,7 +10020,7 @@ static NTSTATUS NTAPI nt_ZwCreateEvent(PHANDLE event_handle,
 	const UNICODE_STRING *name = (obj_attr && obj_attr->ObjectName &&
 				      obj_attr->ObjectName->Length > 0) ?
 				     obj_attr->ObjectName : NULL;
-	ULONG attrs = (obj_attr ? obj_attr->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	ULONG attrs = obj_attr ? obj_attr->Attributes : 0;
 	HANDLE root = obj_attr ? obj_attr->RootDirectory : NULL;
 	PVOID obj = NULL;
 	NTSTATUS st;
@@ -8883,7 +10411,8 @@ static BOOLEAN NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
 	if (!thread)
 		return 0;
 	if (thread == gb_ps_current_thread())
-		return (current->flags & PF_EXITING) ? 1 : 0;
+		return ((current->flags & PF_EXITING) || fatal_signal_pending(current) ||
+			gb_w32_current_frame_aborted()) ? 1 : 0;
 	return gb_ps_signaled(thread) ? 1 : 0;
 }
 
@@ -9002,15 +10531,93 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	if (!obj_attr || !obj_attr->ObjectName || !out_handle)
+	if (!obj_attr || !out_handle)
 		return STATUS_INVALID_PARAMETER;
 	*out_handle = NULL;
+
+	if (obj_attr->RootDirectory) {
+		PVOID root_obj = NULL;
+
+		st = gb_ob_reference_by_handle(obj_attr->RootDirectory, NULL, &root_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (gb_ex_window_station_type &&
+		    gb_ob_type_of(root_obj) == gb_ex_window_station_type) {
+			WCHAR *rem_buf = NULL, *comp_buf = NULL;
+			UNICODE_STRING rem_us, comp_us, root_us;
+			size_t rchars = 0, nchars = 0;
+
+			memset(&rem_us, 0, sizeof(rem_us));
+			memset(&comp_us, 0, sizeof(comp_us));
+			memset(&root_us, 0, sizeof(root_us));
+
+			if (obj_attr->ObjectName && obj_attr->ObjectName->Length > 0 &&
+			    obj_attr->ObjectName->Buffer) {
+				nchars = obj_attr->ObjectName->Length / sizeof(WCHAR);
+				rem_buf = kmalloc_array(nchars + 1, sizeof(WCHAR), GFP_KERNEL);
+				if (!rem_buf) {
+					gb_ob_dereference(root_obj);
+					return STATUS_INSUFFICIENT_RESOURCES;
+				}
+				memcpy(rem_buf, obj_attr->ObjectName->Buffer,
+				       nchars * sizeof(WCHAR));
+				rem_buf[nchars] = 0;
+				rem_us.Buffer = rem_buf;
+				rem_us.Length = (USHORT)(nchars * sizeof(WCHAR));
+				rem_us.MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
+			}
+
+			comp_buf = kmalloc_array(512, sizeof(WCHAR), GFP_KERNEL);
+			if (comp_buf) {
+				if (NT_SUCCESS(gb_ob_query_name(root_obj, &root_us,
+								comp_buf, 256))) {
+					rchars = root_us.Length / sizeof(WCHAR);
+					if (nchars > 0 && rchars + 1 + nchars < 512) {
+						comp_buf[rchars] = '\\';
+						memcpy(comp_buf + rchars + 1, rem_buf,
+						       nchars * sizeof(WCHAR));
+						rchars += 1 + nchars;
+					}
+					comp_buf[rchars] = 0;
+					comp_us.Buffer = comp_buf;
+					comp_us.Length = (USHORT)(rchars * sizeof(WCHAR));
+					comp_us.MaximumLength =
+						(USHORT)((rchars + 1) * sizeof(WCHAR));
+				}
+			}
+
+			st = gb_w32_parse_window_station(root_obj, obj_type, access_state,
+							 access_mode, obj_attr->Attributes,
+							 comp_us.Length ? &comp_us : &rem_us,
+							 &rem_us, parse_ctx,
+							 obj_attr->SecurityQualityOfService,
+							 &obj);
+			kfree(rem_buf);
+			kfree(comp_buf);
+			gb_ob_dereference(root_obj);
+			if (!NT_SUCCESS(st))
+				return st;
+			if (!obj)
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+			st = gb_ob_create_handle(obj, desired_access ? desired_access : 0x001F01FFU,
+						 obj_attr->Attributes, out_handle);
+			gb_ob_dereference(obj);
+			if (unlikely(gb_trace_nt))
+				pr_info("glassbone[trace]: ObOpenObjectByName(winsta_parse) -> 0x%08x h=%px\n",
+					(u32)st, *out_handle);
+			return st;
+		}
+		gb_ob_dereference(root_obj);
+	}
+
+	if (!obj_attr->ObjectName)
+		return STATUS_INVALID_PARAMETER;
 	st = nt_ObReferenceObjectByName(obj_attr->ObjectName, obj_attr->Attributes,
 					access_state, desired_access, obj_type,
 					access_mode, parse_ctx, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
-	return nt_ObOpenObjectByPointer(obj, 0, access_state, desired_access,
+	return nt_ObOpenObjectByPointer(obj, obj_attr->Attributes, access_state, desired_access,
 					obj_type, access_mode, out_handle);
 }
 
@@ -9026,7 +10633,34 @@ static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
 	ULONG needed;
 
 	resolved[0] = '\0';
-	if (object && !gb_host_lookup_object_name(object, resolved, sizeof(resolved))) {
+	if (object && gb_file_query_object_name(object, resolved, sizeof(resolved))) {
+		/* Real K7b File object NT path */
+	} else if (object && gb_ob_is_object(object)) {
+		WCHAR *ob_w = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
+
+		if (ob_w) {
+			UNICODE_STRING ob_us;
+
+			memset(&ob_us, 0, sizeof(ob_us));
+			if (NT_SUCCESS(gb_ob_query_name(object, &ob_us, ob_w, 256)) &&
+			    ob_us.Length > 0)
+				gb_utf16_to_ascii(&ob_us, resolved, sizeof(resolved));
+			kfree(ob_w);
+		}
+		if (!resolved[0]) {
+			if (unlikely(gb_trace_nt))
+				pr_info("glassbone[trace]: ObQueryNameString(obj=%px) -> '' (unnamed)\n",
+					object);
+			if (ret_len)
+				*ret_len = sizeof(UNICODE_STRING);
+			if (!name_info || len < sizeof(UNICODE_STRING))
+				return STATUS_INFO_LENGTH_MISMATCH;
+			ustr->Length = 0;
+			ustr->MaximumLength = 0;
+			ustr->Buffer = NULL;
+			return STATUS_SUCCESS;
+		}
+	} else if (object && !gb_host_lookup_object_name(object, resolved, sizeof(resolved))) {
 		/* Safe pointer-equality check against registered Windows processes (never deref unknown obj) */
 		struct gb_win_proc *wp;
 		unsigned long flags;
@@ -9122,9 +10756,99 @@ static PVOID NTAPI nt_MmAllocateContiguousMemorySpecifyCache(SIZE_T num_bytes,
 	return gb_pool_alloc_common(num_bytes, 0x676E7443U, true);
 }
 
+static PVOID NTAPI nt_MmAllocateContiguousNodeMemory(SIZE_T num_bytes,
+						     PHYSICAL_ADDRESS lowest,
+						     PHYSICAL_ADDRESS highest,
+						     PHYSICAL_ADDRESS boundary,
+						     ULONG protect,
+						     ULONG preferred_node)
+{
+	(void)lowest;
+	(void)highest;
+	(void)boundary;
+	(void)protect;
+	(void)preferred_node;
+	return gb_pool_alloc_common(num_bytes, 0x676E7443U, true);
+}
+
+static NTSTATUS NTAPI nt_PoDisableSleepStates(ULONG states, ULONG flags, PVOID *out_handle)
+{
+	u32 *tok;
+
+	(void)flags;
+	if (!out_handle)
+		return STATUS_INVALID_PARAMETER;
+	tok = kzalloc(sizeof(*tok), GFP_KERNEL);
+	if (!tok)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	*tok = states;
+	*out_handle = tok;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_PoReenableSleepStates(PVOID handle)
+{
+	kfree(handle);
+}
+
 static void NTAPI nt_MmFreeContiguousMemory(PVOID base)
 {
 	nt_ExFreePool(base);
+}
+
+static void NTAPI nt_MmFreeContiguousMemorySpecifyCache(PVOID base, SIZE_T num_bytes,
+						       ULONG cache_type)
+{
+	(void)num_bytes;
+	(void)cache_type;
+	nt_ExFreePool(base);
+}
+
+static BOOLEAN NTAPI nt_MmIsIoSpaceActive(PHYSICAL_ADDRESS start, SIZE_T num_bytes)
+{
+	u64 s = (u64)start.QuadPart;
+	u64 e = s + (u64)num_bytes;
+
+	if (s < (GB_BOOT_FB_PHYS + GB_BOOT_FB_SIZE) && e > GB_BOOT_FB_PHYS)
+		return 1;
+	return 0;
+}
+
+static PMDL NTAPI nt_MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS low,
+					     PHYSICAL_ADDRESS high,
+					     PHYSICAL_ADDRESS skip,
+					     SIZE_T total_bytes,
+					     ULONG cache_type,
+					     ULONG flags);
+
+static PMDL NTAPI nt_MmAllocatePagesForMdl(PHYSICAL_ADDRESS low,
+					   PHYSICAL_ADDRESS high,
+					   PHYSICAL_ADDRESS skip,
+					   SIZE_T total_bytes)
+{
+	return nt_MmAllocatePagesForMdlEx(low, high, skip, total_bytes, 1, 0);
+}
+
+static struct {
+	u32 tag;
+} gb_ps_partition_type_obj = { 0x74726150U };
+static PVOID gb_ps_partition_type = &gb_ps_partition_type_obj;
+
+static BOOLEAN NTAPI nt_PsIsProcessCommitRelinquished(PEPROCESS proc)
+{
+	(void)proc;
+	return 0;
+}
+
+static NTSTATUS NTAPI nt_ZwManagePartition(HANDLE target, HANDLE src, ULONG info_class,
+					   PVOID info, ULONG len)
+{
+	(void)target;
+	(void)src;
+	(void)info_class;
+	if (info && len > 0)
+		memset(info, 0, len);
+	return STATUS_SUCCESS;
 }
 
 static PVOID NTAPI nt_MmAllocateNonCachedMemory(SIZE_T num_bytes)
@@ -9232,17 +10956,12 @@ static ULONG NTAPI nt_MmQuerySystemSize(void)
 /* Extended Ke* & Ex* Synchronization, Processor & APC APIs */
 static void NTAPI nt_KeAttachProcess(PEPROCESS proc)
 {
-	KAPC_STATE st;
-
-	nt_KeStackAttachProcess(proc, &st);
+	gb_ke_attach_common(proc, NULL);
 }
 
 static void NTAPI nt_KeDetachProcess(void)
 {
-	KAPC_STATE st;
-
-	memset(&st, 0, sizeof(st));
-	nt_KeUnstackDetachProcess(&st);
+	gb_ke_detach_common(NULL);
 }
 
 static ULONG_PTR NTAPI nt_KeQueryActiveProcessors(void)
@@ -9447,26 +11166,22 @@ static BOOLEAN NTAPI nt_KeTestAlertThread(KPROCESSOR_MODE mode)
 
 static void NTAPI nt_ExAcquirePushLockExclusive(PULONG_PTR push_lock)
 {
-	if (!push_lock)
-		return;
-	while (!__sync_bool_compare_and_swap(push_lock, 0, 1))
-		cpu_relax();
+	nt_ExAcquirePushLockExclusiveEx(push_lock, 0);
 }
 
 static void NTAPI nt_ExReleasePushLockExclusive(PULONG_PTR push_lock)
 {
-	if (push_lock)
-		__sync_lock_release(push_lock);
+	nt_ExReleasePushLockExclusiveEx(push_lock, 0);
 }
 
 static void NTAPI nt_ExAcquirePushLockShared(PULONG_PTR push_lock)
 {
-	nt_ExAcquirePushLockExclusive(push_lock);
+	nt_ExAcquirePushLockSharedEx(push_lock, 0);
 }
 
 static void NTAPI nt_ExReleasePushLockShared(PULONG_PTR push_lock)
 {
-	nt_ExReleasePushLockExclusive(push_lock);
+	nt_ExReleasePushLockSharedEx(push_lock, 0);
 }
 
 static void NTAPI nt_ExSystemTimeToLocalTime(PLARGE_INTEGER sys_time, PLARGE_INTEGER local_time)
@@ -9602,13 +11317,22 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 	/*
 	 * Committing pages inside an already-mapped user view (e.g. win32kbase
 	 * committing a SEC_RESERVE GDI shared handle table view after
-	 * MmMapViewOfSection): shmem-backed views are already demand-backed.
+	 * MmMapViewOfSection): fault the PTEs in via Linux's exception table
+	 * before Ring-0 win32k writes directly to the user address.
 	 */
 	if (*base_addr && !(alloc_type & 0x2000U) && (alloc_type & 0x1000U)) {
 		unsigned long addr = (unsigned long)(uintptr_t)*base_addr;
 		unsigned long aligned = addr & PAGE_MASK;
 		SIZE_T end = PAGE_ALIGN((addr - aligned) + *region_sz);
 
+		if (current->mm && aligned < (unsigned long)TASK_SIZE_MAX &&
+		    end > 0 && end <= (64UL << 20)) {
+			if ((protect & 0xFFU) == 0x02U)
+				fault_in_readable((const char __user *)aligned, end);
+			else
+				fault_in_writeable((char __user *)aligned, end);
+			gb_uac_restore_if_active();
+		}
 		*base_addr = (PVOID)(uintptr_t)aligned;
 		*region_sz = end;
 		return STATUS_SUCCESS;
@@ -9616,13 +11340,14 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 	/*
 	 * User-mode allocation in the current process (e.g. win32kbase allocating
 	 * GDI RGNATTR / DCATTR client-side attribute blocks): back with a real
-	 * anonymous user VMA via vm_mmap so win32k's MmUserProbeAddress checks
-	 * and user-mode gdi32full.dll both see a valid user address.
+	 * anonymous user VMA via vm_mmap with MAP_POPULATE so both present PTEs
+	 * and MmUserProbeAddress checks succeed for Ring-0 win32k and user mode.
 	 */
 	if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm) {
 		unsigned long len = PAGE_ALIGN(*region_sz);
 		unsigned long hint = (unsigned long)(uintptr_t)*base_addr & PAGE_MASK;
 		unsigned long prot = PROT_READ | PROT_WRITE;
+		unsigned long flags = MAP_PRIVATE | MAP_ANONYMOUS;
 		unsigned long addr;
 
 		if (len == 0)
@@ -9631,9 +11356,16 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 			prot = PROT_READ;
 		else if (protect & 0xF0U)
 			prot = PROT_READ | PROT_WRITE | PROT_EXEC;
-		addr = vm_mmap(NULL, hint, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, 0);
-		if (IS_ERR_VALUE(addr))
+		if ((prot & PROT_READ) && len <= (64UL << 20))
+			flags |= MAP_POPULATE;
+		addr = vm_mmap(NULL, hint, len, prot, flags, 0);
+		if (IS_ERR_VALUE(addr)) {
+			gb_uac_restore_if_active();
 			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		if ((prot & PROT_WRITE) && len <= (64UL << 20))
+			fault_in_writeable((char __user *)addr, len);
+		gb_uac_restore_if_active();
 		*base_addr = (PVOID)(uintptr_t)addr;
 		*region_sz = len;
 		return STATUS_SUCCESS;
@@ -9722,8 +11454,16 @@ static NTSTATUS NTAPI nt_ZwDuplicateObject(HANDLE src_proc, HANDLE src_h,
 static NTSTATUS NTAPI nt_ZwQueryObject(HANDLE handle, ULONG info_class,
 				       PVOID info, ULONG len, PULONG ret_len)
 {
-	if (info_class == 1) /* ObjectNameInformation */
-		return nt_ObQueryNameString(handle, info, len, ret_len);
+	if (info_class == 1) { /* ObjectNameInformation */
+		PVOID obj = NULL;
+		NTSTATUS st = gb_ob_reference_by_handle(handle, NULL, &obj, NULL);
+
+		if (!NT_SUCCESS(st))
+			return st;
+		st = nt_ObQueryNameString(obj, info, len, ret_len);
+		gb_ob_dereference(obj);
+		return st;
+	}
 	if (ret_len)
 		*ret_len = 0;
 	if (info && len > 0)
@@ -9934,14 +11674,24 @@ static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *
 		if (NT_SUCCESS(gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type,
 							 &sec_obj, NULL))) {
 			NTSTATUS st;
+			PVOID target_proc = NULL;
 
-			if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm)
+			if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm) {
 				st = gb_section_map_process(sec_obj, gb_ps_current_process(),
 							    base_addr, zero_bits, sec_off,
 							    view_sz, prot ? prot : NT_PAGE_READWRITE);
-			else
+			} else if (proc_h != (HANDLE)(LONG_PTR)-1 && proc_h != NULL &&
+				   NT_SUCCESS(gb_ob_reference_by_handle(proc_h, gb_ps_process_type,
+									&target_proc, NULL))) {
+				st = gb_section_map_process(sec_obj, target_proc,
+							    base_addr, zero_bits, sec_off,
+							    view_sz, prot ? prot : NT_PAGE_READWRITE);
+				gb_ob_dereference(target_proc);
+			} else {
 				st = gb_section_map_system(sec_obj, base_addr, view_sz);
+			}
 			gb_ob_dereference(sec_obj);
+			gb_uac_restore_if_active();
 			return st;
 		}
 	}
@@ -10057,12 +11807,87 @@ static NTSTATUS NTAPI nt_ZwUnmapViewOfSection(HANDLE proc_h, PVOID base_addr)
 static NTSTATUS NTAPI nt_ZwOpenDirectoryObject(PHANDLE dir_h, ACCESS_MASK access,
 					       POBJECT_ATTRIBUTES obj_attr)
 {
-	(void)access;
-	(void)obj_attr;
+	const UNICODE_STRING *name;
+	ULONG attrs;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
 	if (!dir_h)
 		return STATUS_INVALID_PARAMETER;
-	*dir_h = (HANDLE)(uintptr_t)0x44495200ULL;
-	return STATUS_SUCCESS;
+	*dir_h = NULL;
+	if (!obj_attr || !obj_attr->ObjectName || obj_attr->ObjectName->Length == 0)
+		return STATUS_OBJECT_NAME_INVALID;
+	name = obj_attr->ObjectName;
+	attrs = obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE;
+
+	if (obj_attr->RootDirectory) {
+		PVOID root_obj = NULL;
+		WCHAR *rbuf = NULL;
+		WCHAR *full = NULL;
+		UNICODE_STRING root_us, full_us;
+		size_t rchars, nchars, total;
+		bool need_sep;
+
+		st = gb_ob_reference_by_handle(obj_attr->RootDirectory, NULL, &root_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		rbuf = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
+		if (!rbuf) {
+			gb_ob_dereference(root_obj);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memset(&root_us, 0, sizeof(root_us));
+		st = gb_ob_query_name(root_obj, &root_us, rbuf, 256);
+		gb_ob_dereference(root_obj);
+		if (!NT_SUCCESS(st)) {
+			kfree(rbuf);
+			return st;
+		}
+		rchars = root_us.Length / sizeof(WCHAR);
+		nchars = name->Length / sizeof(WCHAR);
+		need_sep = (rchars > 0 && rbuf[rchars - 1] != '\\' &&
+			    nchars > 0 && name->Buffer[0] != '\\');
+		total = rchars + (need_sep ? 1 : 0) + nchars;
+		full = kmalloc_array(total + 1, sizeof(WCHAR), GFP_KERNEL);
+		if (!full) {
+			kfree(rbuf);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memcpy(full, rbuf, rchars * sizeof(WCHAR));
+		if (need_sep)
+			full[rchars] = '\\';
+		memcpy(full + rchars + (need_sep ? 1 : 0), name->Buffer, nchars * sizeof(WCHAR));
+		full[total] = 0;
+		kfree(rbuf);
+		full_us.Length = (USHORT)(total * sizeof(WCHAR));
+		full_us.MaximumLength = (USHORT)((total + 1) * sizeof(WCHAR));
+		full_us.Buffer = full;
+		st = gb_ob_reference_by_name(&full_us, attrs, gb_ob_directory_type, &obj);
+		kfree(full);
+	} else {
+		st = gb_ob_reference_by_name(name, attrs, gb_ob_directory_type, &obj);
+	}
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_nt)) {
+			char nbuf[128];
+
+			gb_utf16_to_ascii(name, nbuf, sizeof(nbuf));
+			pr_info("glassbone[trace]: ZwOpenDirectoryObject(root=%px '%s') -> 0x%08x\n",
+				obj_attr->RootDirectory, nbuf, (u32)st);
+		}
+		return st;
+	}
+
+	st = gb_ob_create_handle(obj, access ? access : 0x000F000FU, attrs, dir_h);
+	gb_ob_dereference(obj);
+	if (unlikely(gb_trace_nt)) {
+		char nbuf[128];
+
+		gb_utf16_to_ascii(name, nbuf, sizeof(nbuf));
+		pr_info("glassbone[trace]: ZwOpenDirectoryObject(root=%px '%s') -> 0x%08x h=%px\n",
+			obj_attr->RootDirectory, nbuf, (u32)st, *dir_h);
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwQueryDirectoryObject(HANDLE dir_h, PVOID buf, ULONG len,
@@ -10084,23 +11909,31 @@ static NTSTATUS NTAPI nt_ZwQueryDirectoryObject(HANDLE dir_h, PVOID buf, ULONG l
 static NTSTATUS NTAPI nt_ZwOpenSymbolicLinkObject(PHANDLE link_h, ACCESS_MASK access,
 						  POBJECT_ATTRIBUTES obj_attr)
 {
-	(void)access;
-	(void)obj_attr;
-	if (!link_h)
-		return STATUS_INVALID_PARAMETER;
-	*link_h = (HANDLE)(uintptr_t)0x53594D00ULL;
-	return STATUS_SUCCESS;
+	NTSTATUS st = gb_ob_open_symlink_kernel(link_h, access, obj_attr);
+
+	if (unlikely(gb_trace_nt) && obj_attr && obj_attr->ObjectName) {
+		char nbuf[128];
+
+		gb_utf16_to_ascii(obj_attr->ObjectName, nbuf, sizeof(nbuf));
+		pr_info("glassbone[trace]: ZwOpenSymbolicLinkObject('%s') -> 0x%08x h=%px\n",
+			nbuf, (u32)st, link_h ? *link_h : NULL);
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwQuerySymbolicLinkObject(HANDLE link_h, PUNICODE_STRING target,
 						   PULONG ret_len)
 {
-	(void)link_h;
-	if (ret_len)
-		*ret_len = 0;
-	if (target)
-		target->Length = 0;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
+	NTSTATUS st = gb_ob_query_symlink_kernel(link_h, target, ret_len);
+
+	if (unlikely(gb_trace_nt) && NT_SUCCESS(st) && target) {
+		char nbuf[128];
+
+		gb_utf16_to_ascii(target, nbuf, sizeof(nbuf));
+		pr_info("glassbone[trace]: ZwQuerySymbolicLinkObject(h=%px) -> '%s'\n",
+			link_h, nbuf);
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwOpenProcessTokenEx(HANDLE proc_h, ACCESS_MASK access,
@@ -10610,9 +12443,31 @@ static PVOID NTAPI nt_RtlPcToFileHeader(PVOID pc_val, PVOID *base_of_image)
 static PVOID NTAPI nt_RtlImageNtHeader(PVOID base)
 {
 	const u8 *b = (const u8 *)base;
-	u32 lfanew;
+	u8 mz[2];
+	u32 lfanew = 0, sig = 0;
 
-	if (!b || !nt_MmIsAddressValid((PVOID)b))
+	if (!b)
+		return NULL;
+	if (!gb_is_kernel_va((unsigned long)b)) {
+		if (copy_from_user(mz, (const void __user *)b, 2) ||
+		    mz[0] != 0x4D || mz[1] != 0x5A) {
+			gb_uac_restore_if_active();
+			return NULL;
+		}
+		if (copy_from_user(&lfanew, (const void __user *)(b + 0x3c), 4) ||
+		    lfanew > 0x100000U) {
+			gb_uac_restore_if_active();
+			return NULL;
+		}
+		if (copy_from_user(&sig, (const void __user *)(b + lfanew), 4) ||
+		    sig != 0x00004550U) {
+			gb_uac_restore_if_active();
+			return NULL;
+		}
+		gb_uac_restore_if_active();
+		return (PVOID)(b + lfanew);
+	}
+	if (!nt_MmIsAddressValid((PVOID)b))
 		return NULL;
 	if (b[0] != 0x4D || b[1] != 0x5A)
 		return NULL;
@@ -11323,49 +13178,82 @@ static void NTAPI nt_ExConvertExclusiveToSharedLite(PVOID res)
 {
 	struct gb_eresource_entry *ent;
 	unsigned long flags;
+	u64 me;
+	bool wake = false;
 
 	if (!res)
 		return;
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	ent = gb_eres_find_locked((PERESOURCE)res);
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
-	if (ent && READ_ONCE(ent->excl_owner) == current && ent->excl_depth == 1) {
+	if (!ent)
+		return;
+
+	me = gb_eres_current_owner();
+	spin_lock_irqsave(&ent->lock, flags);
+	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
+		u32 depth = ent->excl_depth;
+
 		ent->excl_depth = 0;
-		WRITE_ONCE(ent->excl_owner, NULL);
-		downgrade_write(&ent->rwsem);
+		ent->excl_owner = 0;
+		ent->excl_task = NULL;
+		gb_eres_add_shared_locked(ent, me, depth);
+		((PERESOURCE)res)->ActiveCount = (SHORT)ent->total_shared;
+		wake = true;
 	}
+	spin_unlock_irqrestore(&ent->lock, flags);
+	if (wake)
+		wake_up_all(&ent->wq);
 }
 
 static BOOLEAN NTAPI nt_ExIsResourceAcquiredExclusiveLite(PVOID res)
 {
 	struct gb_eresource_entry *ent;
 	unsigned long flags;
-	BOOLEAN held;
+	BOOLEAN held = 0;
+	u64 me;
 
 	if (!res)
 		return 0;
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	ent = gb_eres_find_locked((PERESOURCE)res);
-	held = (ent && READ_ONCE(ent->excl_owner) == current && ent->excl_depth > 0) ? 1 : 0;
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	if (!ent)
+		return 0;
+
+	me = gb_eres_current_owner();
+	spin_lock_irqsave(&ent->lock, flags);
+	held = (ent->excl_depth > 0 &&
+		(ent->excl_owner == me || ent->excl_task == current)) ? 1 : 0;
+	spin_unlock_irqrestore(&ent->lock, flags);
 	return held;
 }
 
 static ULONG NTAPI nt_ExIsResourceAcquiredSharedLite(PVOID res)
 {
 	struct gb_eresource_entry *ent;
+	struct gb_eres_shared_slot *slot;
 	unsigned long flags;
-	ULONG cnt;
+	ULONG cnt = 0;
+	u64 me;
 
 	if (!res)
 		return 0;
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	ent = gb_eres_find_locked((PERESOURCE)res);
-	if (ent && READ_ONCE(ent->excl_owner) == current)
-		cnt = ent->excl_depth;
-	else
-		cnt = ((PERESOURCE)res)->ActiveCount > 0 ? (ULONG)((PERESOURCE)res)->ActiveCount : 0;
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
+	if (!ent)
+		return 0;
+
+	me = gb_eres_current_owner();
+	spin_lock_irqsave(&ent->lock, flags);
+	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
+		cnt = ent->excl_depth;
+	} else {
+		slot = gb_eres_find_shared_locked(ent, me);
+		cnt = slot ? slot->count : 0;
+	}
+	spin_unlock_irqrestore(&ent->lock, flags);
 	return cnt;
 }
 
@@ -11373,14 +13261,21 @@ static PVOID NTAPI nt_ExEnterCriticalRegionAndAcquireResourceExclusive(PVOID res
 {
 	nt_KeEnterCriticalRegion();
 	nt_ExAcquireResourceExclusiveLite(res, 1);
-	return res;
+	return (PVOID)(uintptr_t)gb_eres_current_owner();
 }
 
 static PVOID NTAPI nt_ExEnterCriticalRegionAndAcquireResourceShared(PVOID res)
 {
 	nt_KeEnterCriticalRegion();
 	nt_ExAcquireResourceSharedLite(res, 1);
-	return res;
+	return (PVOID)(uintptr_t)gb_eres_current_owner();
+}
+
+static PVOID NTAPI nt_ExEnterPriorityRegionAndAcquireResourceShared(PVOID res)
+{
+	nt_KeEnterCriticalRegion();
+	nt_ExAcquireResourceSharedLite(res, 1);
+	return (PVOID)(uintptr_t)gb_eres_current_owner();
 }
 
 static void NTAPI nt_ExReleaseResourceAndLeaveCriticalRegion(PVOID res)
@@ -11519,31 +13414,164 @@ static PVOID NTAPI nt_IoGetInitialStack(void)
 }
 
 static NTSTATUS NTAPI nt_IoGetDeviceInterfaces(PVOID iface_guid, PDEVICE_OBJECT pdo,
-					       ULONG flags, WCHAR **sym_list)
+					       ULONG flags_in, WCHAR **sym_list)
 {
-	WCHAR *empty;
+	struct gb_dev_iface_entry *ent;
+	unsigned long flags;
+	size_t total_chars = 1; /* trailing double-NUL */
+	WCHAR *buf, *dst;
+	u32 matched = 0;
 
-	(void)iface_guid;
-	(void)pdo;
-	(void)flags;
-	if (!sym_list)
+	if (!iface_guid || !sym_list)
 		return STATUS_INVALID_PARAMETER;
-	empty = gb_pool_alloc_common(sizeof(WCHAR) * 2, 0x66496F49U, true);
-	if (!empty)
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (memcmp(&ent->guid, iface_guid, sizeof(GUID)) != 0)
+			continue;
+		if (pdo && ent->pdo != pdo)
+			continue;
+		if (!(flags_in & 1U) && !ent->enabled)
+			continue;
+		total_chars += strlen(ent->link) + 1;
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+
+	buf = gb_pool_alloc_common((total_chars + 1) * sizeof(WCHAR), 0x66496F49U, true);
+	if (!buf)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	*sym_list = empty;
+
+	dst = buf;
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		size_t n;
+
+		if (memcmp(&ent->guid, iface_guid, sizeof(GUID)) != 0)
+			continue;
+		if (pdo && ent->pdo != pdo)
+			continue;
+		if (!(flags_in & 1U) && !ent->enabled)
+			continue;
+		n = strlen(ent->link);
+		if ((size_t)(dst - buf) + n + 2 > total_chars + 1)
+			break;
+		gb_ascii_to_utf16(ent->link, dst, n + 1);
+		dst += n + 1;
+		matched++;
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	*dst = 0;
+
+	if (unlikely(gb_trace_nt)) {
+		const GUID *g = (const GUID *)iface_guid;
+
+		pr_info("glassbone[trace]: IoGetDeviceInterfaces({%08x-%04x-%04x-...}, pdo=%px, flags=%u) -> %u match(es)\n",
+			g->Data1, g->Data2, g->Data3, pdo, flags_in, matched);
+	}
+	*sym_list = buf;
 	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULONG buf_len,
 					     PVOID buf, PULONG res_len)
 {
-	(void)dev;
-	(void)prop;
-	(void)buf_len;
-	(void)buf;
-	if (res_len)
+	char ascii[128];
+	WCHAR wide[128];
+	const char *str = NULL;
+	bool multi_sz = false;
+	ULONG need = 0;
+
+	if (!dev || !res_len)
+		return STATUS_INVALID_PARAMETER;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoGetDeviceProperty(dev=%px prop=%u len=%u)\n",
+			dev, prop, buf_len);
+
+	switch (prop) {
+	case 0: /* DevicePropertyDeviceDescription */
+		str = "Glassbone Root Device";
+		break;
+	case 1: /* DevicePropertyHardwareID */
+	case 2: /* DevicePropertyCompatibleIDs */
+	{
+		char svc[64];
+
+		if (gb_host_pdo_service_name(dev, svc, sizeof(svc)))
+			snprintf(ascii, sizeof(ascii), "ROOT\\%s", svc);
+		else
+			strscpy(ascii, "ROOT\\UNKNOWN", sizeof(ascii));
+		str = ascii;
+		multi_sz = true;
+		break;
+	}
+	case 5: /* DevicePropertyClassName */
+		str = "Display";
+		break;
+	case 6: /* DevicePropertyClassGuid */
+		str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+		break;
+	case 7: /* DevicePropertyDriverKeyName */
+		str = "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+		break;
+	case 8: /* DevicePropertyManufacturer */
+		str = "Microsoft";
+		break;
+	case 11: /* DevicePropertyPhysicalDeviceObjectName */
+		snprintf(ascii, sizeof(ascii), "\\Device\\NTPNP_ROOT_%p", dev);
+		str = ascii;
+		break;
+	case 12: /* DevicePropertyBusTypeGuid */
+	{
+		static const u8 root_bus_guid[16] = {
+			0xc8, 0xeb, 0xdf, 0xc8, 0x05, 0x62, 0xd0, 0x11,
+			0x9b, 0x05, 0x00, 0xa0, 0xc9, 0x11, 0xe8, 0xc3
+		};
+		*res_len = 16;
+		if (!buf || buf_len < 16)
+			return STATUS_BUFFER_TOO_SMALL;
+		memcpy(buf, root_bus_guid, 16);
+		return STATUS_SUCCESS;
+	}
+	case 13: /* DevicePropertyLegacyBusType */
+	case 14: /* DevicePropertyBusNumber */
+	case 16: /* DevicePropertyAddress */
+	case 17: /* DevicePropertyUINumber */
+	{
+		u32 val = 0;
+		*res_len = sizeof(u32);
+		if (!buf || buf_len < sizeof(u32))
+			return STATUS_BUFFER_TOO_SMALL;
+		memcpy(buf, &val, sizeof(u32));
+		return STATUS_SUCCESS;
+	}
+	case 15: /* DevicePropertyEnumeratorName */
+		str = "ROOT";
+		break;
+	default:
 		*res_len = 0;
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+
+	if (str) {
+		int n = gb_ascii_to_utf16(str, wide, ARRAY_SIZE(wide) - 2);
+
+		if (n < 0)
+			n = 0;
+		wide[n] = 0;
+		if (multi_sz) {
+			wide[n + 1] = 0;
+			need = (ULONG)((n + 2) * sizeof(WCHAR));
+		} else {
+			need = (ULONG)((n + 1) * sizeof(WCHAR));
+		}
+		*res_len = need;
+		if (!buf || buf_len < need)
+			return STATUS_BUFFER_TOO_SMALL;
+		memcpy(buf, wide, need);
+		return STATUS_SUCCESS;
+	}
+
+	*res_len = 0;
 	return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
@@ -11551,8 +13579,6 @@ static NTSTATUS NTAPI nt_IoGetDevicePropertyData(PDEVICE_OBJECT pdo, PVOID prop_
 						 ULONG flags, ULONG size, PVOID data,
 						 PULONG req_sz, PULONG type)
 {
-	(void)pdo;
-	(void)prop_key;
 	(void)lcid;
 	(void)flags;
 	(void)size;
@@ -11561,18 +13587,51 @@ static NTSTATUS NTAPI nt_IoGetDevicePropertyData(PDEVICE_OBJECT pdo, PVOID prop_
 		*req_sz = 0;
 	if (type)
 		*type = 0;
+	if (unlikely(gb_trace_nt)) {
+		const u32 *pk = (const u32 *)prop_key;
+
+		pr_info("glassbone[trace]: IoGetDevicePropertyData(pdo=%px key=%08x-%08x-%08x-%08x pid=%u)\n",
+			pdo, pk ? pk[0] : 0, pk ? pk[1] : 0, pk ? pk[2] : 0, pk ? pk[3] : 0,
+			pk ? pk[4] : 0);
+	}
 	return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_type,
 						 ACCESS_MASK access, PHANDLE reg_h)
 {
+	WCHAR wide[192];
+	const char *path;
+	ULONG disp = 0;
+	NTSTATUS st;
+	int n;
+
 	(void)dev;
-	(void)key_type;
 	(void)access;
-	if (reg_h)
-		*reg_h = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
+	if (!reg_h)
+		return STATUS_INVALID_PARAMETER;
+	*reg_h = NULL;
+
+	/*
+	 * PLUGPLAY_REGKEY_DEVICE = 1, PLUGPLAY_REGKEY_DRIVER = 2.
+	 * Use the real CM registry so driver parameter queries & writes succeed.
+	 */
+	if (key_type & 2)
+		path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+	else
+		path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\GraphicsDrivers";
+
+	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide) - 1);
+	if (n <= 0)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_cm_open_key(NULL, wide, (size_t)n, 0x00000240U, reg_h);
+	if (!NT_SUCCESS(st))
+		st = gb_cm_create_key(NULL, wide, (size_t)n, 0x00000240U,
+				      NULL, 0, 1 /* REG_OPTION_VOLATILE */, reg_h, &disp);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoOpenDeviceRegistryKey(dev=%px type=%u '%s') -> 0x%08x h=%px\n",
+			dev, key_type, path, (u32)st, *reg_h);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_flags,
@@ -12182,7 +14241,16 @@ static NTSTATUS NTAPI nt_ZwTerminateThread(HANDLE th_h, NTSTATUS exit_status)
 static NTSTATUS NTAPI nt_ZwCreateDirectoryObject(PHANDLE dir_h, ACCESS_MASK access,
 						 POBJECT_ATTRIBUTES oa)
 {
-	return nt_ZwOpenDirectoryObject(dir_h, access, oa);
+	NTSTATUS st = gb_ob_create_directory_kernel(dir_h, access, oa);
+
+	if (unlikely(gb_trace_nt) && oa && oa->ObjectName) {
+		char nbuf[128];
+
+		gb_utf16_to_ascii(oa->ObjectName, nbuf, sizeof(nbuf));
+		pr_info("glassbone[trace]: ZwCreateDirectoryObject(root=%px '%s') -> 0x%08x h=%px\n",
+			oa->RootDirectory, nbuf, (u32)st, dir_h ? *dir_h : NULL);
+	}
+	return st;
 }
 
 static u8 gb_power_display_off;
@@ -12622,11 +14690,15 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 					    PLARGE_INTEGER sec_off, PSIZE_T view_sz,
 					    ULONG inherit_disp, ULONG alloc_type, ULONG prot)
 {
+	NTSTATUS st;
+
 	(void)commit_sz;
 	(void)inherit_disp;
 	(void)alloc_type;
-	return gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
-				      sec_off, view_sz, prot);
+	st = gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
+				    sec_off, view_sz, prot);
+	gb_uac_restore_if_active();
+	return st;
 }
 
 static NTSTATUS NTAPI nt_MmUnmapViewOfSection(PEPROCESS proc, PVOID base_addr)
@@ -13095,10 +15167,23 @@ static void NTAPI nt_ExFreePool2(PVOID p, ULONG tag, PVOID ext, ULONG ext_cnt)
 
 static SIZE_T NTAPI nt_ExQueryPoolBlockSize(PVOID p, PBOOLEAN quota)
 {
-	(void)p;
+	struct gb_pool_alloc *rec;
+	unsigned long flags;
+	SIZE_T sz = PAGE_SIZE;
+
 	if (quota)
 		*quota = 0;
-	return PAGE_SIZE;
+	if (!p)
+		return 0;
+	spin_lock_irqsave(&gb_pool_lock, flags);
+	hash_for_each_possible(gb_pool_hash, rec, hnode, (unsigned long)p) {
+		if (rec->ptr == p) {
+			sz = rec->size;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
+	return sz;
 }
 
 static ULONG NTAPI nt_ExSetTimerResolution(ULONG desired, BOOLEAN set_res)
@@ -13201,21 +15286,31 @@ static ULONGLONG NTAPI nt_RtlGetEnabledExtendedFeatures(ULONGLONG mask)
 
 static ULONG NTAPI nt_RtlNtStatusToDosError(NTSTATUS st)
 {
+	ULONG dos = 31; /* ERROR_GEN_FAILURE */
+
 	if (st == STATUS_SUCCESS)
 		return 0;
 	if (st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND)
-		return 2; /* ERROR_FILE_NOT_FOUND */
-	if (st == STATUS_ACCESS_DENIED)
-		return 5;
-	if (st == STATUS_INVALID_HANDLE)
-		return 6;
-	if (st == STATUS_INSUFFICIENT_RESOURCES)
-		return 8;
-	if (st == STATUS_INVALID_PARAMETER)
-		return 87;
-	if (st == STATUS_BUFFER_TOO_SMALL || st == STATUS_INFO_LENGTH_MISMATCH)
-		return 122;
-	return 31; /* ERROR_GEN_FAILURE */
+		dos = 2; /* ERROR_FILE_NOT_FOUND */
+	else if (st == STATUS_ACCESS_DENIED)
+		dos = 5;
+	else if (st == STATUS_INVALID_HANDLE)
+		dos = 6;
+	else if (st == STATUS_INSUFFICIENT_RESOURCES)
+		dos = 8;
+	else if (st == STATUS_NO_MEMORY)
+		dos = 14; /* ERROR_OUTOFMEMORY */
+	else if (st == STATUS_NOT_SUPPORTED)
+		dos = 50; /* ERROR_NOT_SUPPORTED */
+	else if (st == STATUS_INVALID_PARAMETER)
+		dos = 87;
+	else if (st == STATUS_BUFFER_TOO_SMALL || st == STATUS_INFO_LENGTH_MISMATCH)
+		dos = 122;
+	else if (st == STATUS_OBJECT_NAME_INVALID)
+		dos = 123;
+	else if (st == STATUS_OBJECT_NAME_COLLISION)
+		dos = 183; /* ERROR_ALREADY_EXISTS */
+	return dos;
 }
 
 static NTSTATUS NTAPI nt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dst_bytes, PULONG res_bytes,
@@ -13930,12 +16025,6 @@ static PVOID NTAPI nt_PsGetProcessSecurityPort(PEPROCESS proc)
 	return NULL;
 }
 
-static PVOID NTAPI nt_PsGetProcessDxgProcess(PEPROCESS proc)
-{
-	(void)proc;
-	return NULL;
-}
-
 static NTSTATUS NTAPI nt_PsChargeProcessPoolQuota(PEPROCESS proc, ULONG pool_type, ULONG_PTR amt)
 {
 	(void)proc;
@@ -14323,13 +16412,15 @@ static NTSTATUS NTAPI nt_ObSetHandleAttributes(HANDLE h, PVOID info, KPROCESSOR_
 static BOOLEAN NTAPI nt_ObFindHandleForObject(PEPROCESS proc, PVOID obj, PVOID obj_type,
 					      PVOID info, PHANDLE out_h)
 {
-	(void)proc;
-	(void)obj;
-	(void)obj_type;
-	(void)info;
-	if (out_h)
-		*out_h = NULL;
-	return 0;
+	struct gb_obj_handle_info {
+		ULONG HandleAttributes;
+		ACCESS_MASK GrantedAccess;
+	} *hinfo = (struct gb_obj_handle_info *)info;
+	ULONG match_attrs = hinfo ? hinfo->HandleAttributes : 0;
+	ACCESS_MASK match_access = hinfo ? hinfo->GrantedAccess : 0;
+
+	return gb_ob_find_handle_for_object(proc, obj, (POBJECT_TYPE)obj_type,
+					    match_attrs, match_access, out_h) ? 1 : 0;
 }
 
 static NTSTATUS NTAPI nt_ObQueryTypeName(PVOID obj, PUNICODE_STRING name, ULONG len, PULONG needed)
@@ -15328,6 +17419,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlRandom",                          (void *)nt_RtlRandomEx },
 	{ "RtlQueryRegistryValues",             (void *)nt_RtlQueryRegistryValues },
 	{ "RtlCopyMemory",                      (void *)nt_RtlCopyMemory },
+	{ "RtlCopyMemoryNonTemporal",           (void *)nt_RtlCopyMemory },
 	{ "RtlMoveMemory",                      (void *)nt_RtlMoveMemory },
 	{ "RtlZeroMemory",                      (void *)nt_RtlZeroMemory },
 	{ "RtlFillMemory",                      (void *)nt_RtlFillMemory },
@@ -15606,6 +17698,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoUnregisterFileSystem",             (void *)nt_IoUnregisterFileSystem },
 	{ "IoRegisterDeviceInterface",          (void *)nt_IoRegisterDeviceInterface },
 	{ "IoSetDeviceInterfaceState",          (void *)nt_IoSetDeviceInterfaceState },
+	{ "IoValidateDeviceIoControlAccess",    (void *)nt_IoValidateDeviceIoControlAccess },
 
 	/* ETW & Windows 10/11 Feature Configuration */
 	{ "EtwRegister",                        (void *)nt_EtwRegister },
@@ -15639,6 +17732,16 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlClearBit",                        (void *)nt_RtlClearBit },
 	{ "RtlTestBit",                         (void *)nt_RtlTestBit },
 	{ "RtlNumberOfSetBits",                 (void *)nt_RtlNumberOfSetBits },
+	{ "RtlFindNextForwardRunClear",         (void *)nt_RtlFindNextForwardRunClear },
+	{ "RtlInitializeBitMapEx",              (void *)nt_RtlInitializeBitMapEx },
+	{ "RtlClearAllBitsEx",                  (void *)nt_RtlClearAllBitsEx },
+	{ "RtlSetBitEx",                        (void *)nt_RtlSetBitEx },
+	{ "RtlClearBitEx",                      (void *)nt_RtlClearBitEx },
+	{ "RtlAreBitsClearEx",                  (void *)nt_RtlAreBitsClearEx },
+	{ "RtlFindSetBitsEx",                   (void *)nt_RtlFindSetBitsEx },
+	{ "RtlCopyBitMapEx",                    (void *)nt_RtlCopyBitMapEx },
+	{ "RtlIntersectBitMapsEx",              (void *)nt_RtlIntersectBitMapsEx },
+	{ "RtlNumberOfSetBitsUlongPtr",         (void *)nt_RtlNumberOfSetBitsUlongPtr },
 	{ "RtlFindClearBitsAndSet",             (void *)nt_RtlFindClearBitsAndSet },
 	{ "RtlLengthRequiredSid",               (void *)nt_RtlLengthRequiredSid },
 	{ "RtlLengthSid",                       (void *)nt_RtlLengthSid },
@@ -15713,10 +17816,19 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "MmGetSystemAddressForMdlSafe",       (void *)nt_MmGetSystemAddressForMdlSafe },
 	{ "MmAllocateContiguousMemory",         (void *)nt_MmAllocateContiguousMemory },
 	{ "MmAllocateContiguousMemorySpecifyCache", (void *)nt_MmAllocateContiguousMemorySpecifyCache },
+	{ "MmAllocateContiguousNodeMemory",     (void *)nt_MmAllocateContiguousNodeMemory },
+	{ "PoDisableSleepStates",               (void *)nt_PoDisableSleepStates },
+	{ "PoReenableSleepStates",              (void *)nt_PoReenableSleepStates },
 	{ "MmFreeContiguousMemory",             (void *)nt_MmFreeContiguousMemory },
+	{ "MmFreeContiguousMemorySpecifyCache", (void *)nt_MmFreeContiguousMemorySpecifyCache },
+	{ "MmIsIoSpaceActive",                  (void *)nt_MmIsIoSpaceActive },
 	{ "MmAllocateNonCachedMemory",          (void *)nt_MmAllocateNonCachedMemory },
 	{ "MmFreeNonCachedMemory",              (void *)nt_MmFreeNonCachedMemory },
+	{ "MmAllocatePagesForMdl",              (void *)nt_MmAllocatePagesForMdl },
 	{ "MmAllocatePagesForMdlEx",            (void *)nt_MmAllocatePagesForMdlEx },
+	{ "PsPartitionType",                    (void *)&gb_ps_partition_type },
+	{ "PsIsProcessCommitRelinquished",      (void *)nt_PsIsProcessCommitRelinquished },
+	{ "ZwManagePartition",                  (void *)nt_ZwManagePartition },
 	{ "MmFreePagesFromMdl",                 (void *)nt_MmFreePagesFromMdl },
 	{ "MmSecureVirtualMemory",              (void *)nt_MmSecureVirtualMemory },
 	{ "MmUnsecureVirtualMemory",            (void *)nt_MmUnsecureVirtualMemory },
@@ -15880,13 +17992,20 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExReleaseRundownProtectionCacheAware",    (void *)nt_ExReleaseRundownProtection },
 	{ "ExWaitForRundownProtectionReleaseCacheAware", (void *)nt_ExWaitForRundownProtectionRelease },
 	{ "ExAcquireSharedStarveExclusive",     (void *)nt_ExAcquireResourceSharedLite },
-	{ "ExAcquireSharedWaitForExclusive",    (void *)nt_ExAcquireResourceSharedLite },
+	{ "ExAcquireSharedWaitForExclusive",    (void *)nt_ExAcquireSharedWaitForExclusive },
+	{ "ExReinitializeResourceLite",         (void *)nt_ExReinitializeResourceLite },
+	{ "ExSetResourceOwnerPointer",          (void *)nt_ExSetResourceOwnerPointer },
+	{ "ExSetResourceOwnerPointerEx",        (void *)nt_ExSetResourceOwnerPointerEx },
+	{ "ExGetExclusiveWaiterCount",          (void *)nt_ExGetExclusiveWaiterCount },
+	{ "ExGetSharedWaiterCount",             (void *)nt_ExGetSharedWaiterCount },
 	{ "ExConvertExclusiveToSharedLite",     (void *)nt_ExConvertExclusiveToSharedLite },
 	{ "ExIsResourceAcquiredExclusiveLite",  (void *)nt_ExIsResourceAcquiredExclusiveLite },
 	{ "ExIsResourceAcquiredSharedLite",     (void *)nt_ExIsResourceAcquiredSharedLite },
 	{ "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)nt_ExEnterCriticalRegionAndAcquireResourceExclusive },
 	{ "ExEnterCriticalRegionAndAcquireResourceShared",    (void *)nt_ExEnterCriticalRegionAndAcquireResourceShared },
+	{ "ExEnterPriorityRegionAndAcquireResourceShared",    (void *)nt_ExEnterPriorityRegionAndAcquireResourceShared },
 	{ "ExReleaseResourceAndLeaveCriticalRegion",          (void *)nt_ExReleaseResourceAndLeaveCriticalRegion },
+	{ "ExReleaseResourceAndLeavePriorityRegion",          (void *)nt_ExReleaseResourceAndLeaveCriticalRegion },
 	{ "KeAcquireInStackQueuedSpinLockAtDpcLevel",         (void *)nt_KeAcquireInStackQueuedSpinLock },
 	{ "KeReleaseInStackQueuedSpinLockFromDpcLevel",       (void *)nt_KeReleaseInStackQueuedSpinLock },
 	{ "KeTryToAcquireSpinLockAtDpcLevel",   (void *)nt_KeTryToAcquireSpinLockAtDpcLevel },
@@ -15894,6 +18013,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KeReleaseGuardedMutexUnsafe",        (void *)nt_KeReleaseGuardedMutex },
 	{ "ExInitializePagedLookasideList",     (void *)nt_ExInitializeNPagedLookasideList },
 	{ "ExDeletePagedLookasideList",         (void *)nt_ExDeleteNPagedLookasideList },
+	{ "ExAllocateFromPagedLookasideList",   (void *)nt_ExAllocateFromNPagedLookasideList },
+	{ "ExFreeToPagedLookasideList",         (void *)nt_ExFreeToNPagedLookasideList },
 	{ "ExInterlockedPopEntrySList",         (void *)nt_ExpInterlockedPopEntrySList },
 	{ "ExInterlockedPushEntrySList",        (void *)nt_ExpInterlockedPushEntrySList },
 	{ "ExInterlockedFlushSList",            (void *)nt_ExpInterlockedFlushSList },
@@ -16235,7 +18356,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsGetProcessPriorityClass",          (void *)nt_PsGetProcessPriorityClass },
 	{ "PsSetProcessPriorityClass",          (void *)nt_PsSetProcessPriorityClass },
 	{ "PsGetProcessSecurityPort",           (void *)nt_PsGetProcessSecurityPort },
-	{ "PsGetProcessDxgProcess",             (void *)nt_PsGetProcessDxgProcess },
 	{ "PsChargeProcessPoolQuota",           (void *)nt_PsChargeProcessPoolQuota },
 	{ "PsReturnProcessPoolQuota",           (void *)nt_PsReturnProcessPoolQuota },
 	{ "MmAllocateIndependentPages",         (void *)nt_MmAllocateIndependentPages },
@@ -16785,6 +18905,69 @@ int gb_nt_exports_init(void)
 	return 0;
 }
 
+void gb_nt_exports_quiesce_all(void)
+{
+	struct gb_timer_entry *te, *te_tmp;
+	struct gb_extimer_entry *et, *et_tmp;
+	LIST_HEAD(dead_timers);
+	LIST_HEAD(dead_extimers);
+	unsigned long flags;
+
+	/* Cancel all timers and EX_TIMERs while every driver image is still mapped */
+	spin_lock_irqsave(&gb_timer_lock, flags);
+	list_for_each_entry_safe(te, te_tmp, &gb_timers, list) {
+		te->active = false;
+		list_move(&te->list, &dead_timers);
+	}
+	spin_unlock_irqrestore(&gb_timer_lock, flags);
+
+	list_for_each_entry_safe(te, te_tmp, &dead_timers, list) {
+		gb_timer_delete_sync(&te->ltimer);
+		cancel_work_sync(&te->dpc_work);
+		list_del(&te->list);
+		kfree(te);
+	}
+
+	spin_lock_irqsave(&gb_extimer_lock, flags);
+	list_for_each_entry_safe(et, et_tmp, &gb_extimers, list) {
+		et->active = false;
+		list_move(&et->list, &dead_extimers);
+	}
+	spin_unlock_irqrestore(&gb_extimer_lock, flags);
+
+	list_for_each_entry_safe(et, et_tmp, &dead_extimers, list) {
+		gb_timer_delete_sync(&et->ltimer);
+		cancel_work_sync(&et->work);
+		list_del(&et->list);
+		kfree(et);
+	}
+
+	/* Flush all pending DPC / IO_WORKITEM / EX_WORK_ITEM callbacks */
+	if (gb_dpc_wq)
+		flush_workqueue(gb_dpc_wq);
+
+	/* Stop and join every driver system thread before any image is unmapped */
+	for (;;) {
+		struct gb_sys_thread *st = NULL, *iter;
+
+		spin_lock_irqsave(&gb_sthread_lock, flags);
+		list_for_each_entry(iter, &gb_sthreads, list) {
+			if (!iter->exited && iter->kthread && iter->kthread != current) {
+				refcount_inc(&iter->refcnt);
+				list_del_init(&iter->list);
+				st = iter;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&gb_sthread_lock, flags);
+
+		if (!st)
+			break;
+		kthread_stop(st->kthread);
+		gb_sthread_put(st);
+	}
+}
+
 void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 {
 	struct gb_timer_entry *te, *te_tmp;
@@ -16893,6 +19076,19 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	}
 	spin_unlock_irqrestore(&gb_excb_lock, flags);
 
+	{
+		struct gb_dev_iface_entry *di, *di_tmp;
+
+		spin_lock_irqsave(&gb_dev_iface_lock, flags);
+		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
+			if (di->owner == drv) {
+				list_del(&di->list);
+				kfree(di);
+			}
+		}
+		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	}
+
 	/* 3. Reclaim any leaked ERESOURCE backing rw_semaphores */
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	list_for_each_entry_safe(er, er_tmp, &gb_eresources, list) {
@@ -16980,7 +19176,37 @@ void gb_nt_exports_exit(void)
 		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	}
 
+	{
+		struct gb_dev_iface_entry *di, *di_tmp;
+
+		spin_lock_irqsave(&gb_dev_iface_lock, flags);
+		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
+			list_del(&di->list);
+			kfree(di);
+		}
+		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	}
+
+	{
+		LIST_HEAD(orphan_pool);
+		struct gb_pool_alloc *rec, *rtmp;
+
+		spin_lock_irqsave(&gb_pool_lock, flags);
+		list_splice_init(&gb_pool_orphans, &orphan_pool);
+		list_for_each_entry(rec, &orphan_pool, list)
+			hash_del(&rec->hnode);
+		spin_unlock_irqrestore(&gb_pool_lock, flags);
+
+		list_for_each_entry_safe(rec, rtmp, &orphan_pool, list) {
+			list_del(&rec->list);
+			kvfree(rec->ptr);
+			kfree(rec);
+		}
+	}
+
 	gb_ps_initial_system_process = NULL;
+	vfree(gb_boot_fb);
+	gb_boot_fb = NULL;
 	gb_win32k_exports_exit();
 	gb_section_exit();
 	gb_file_exit();
@@ -16988,9 +19214,9 @@ void gb_nt_exports_exit(void)
 	gb_wnf_exit();
 	gb_etw_exit();
 	gb_license_exit();
+	gb_ps_exit();
 	gb_cm_exit();
 	gb_ke_obj_exit();
-	gb_ps_exit();
 	gb_iocp_exit();
 	gb_se_exit();
 	gb_ps_types_exit();

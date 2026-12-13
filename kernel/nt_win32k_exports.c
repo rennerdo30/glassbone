@@ -22,7 +22,9 @@
 
 #include "nt_win32k_exports.h"
 #include "nt_ob.h"
+#include "nt_alpc.h"
 #include "nt_ke.h"
+#include "driver_host.h"
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_iocp.h"
@@ -133,6 +135,78 @@ static ULONG NTAPI w32_HalSetBusDataByOffset(ULONG bus_data_type, ULONG bus_numb
 
 static NTSTATUS NTAPI w32_x86BiosCall(ULONG interrupt_number, PVOID registers)
 {
+	(void)interrupt_number;
+	(void)registers;
+	return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS NTAPI w32_x86BiosAllocateBuffer(ULONG *size, USHORT *seg, USHORT *off)
+{
+	(void)size;
+	if (seg)
+		*seg = 0;
+	if (off)
+		*off = 0;
+	return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS NTAPI w32_x86BiosFreeBuffer(USHORT seg, USHORT off)
+{
+	(void)seg;
+	(void)off;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI w32_x86BiosReadMemory(USHORT seg, USHORT off, PVOID buf, ULONG size)
+{
+	(void)seg;
+	(void)off;
+	if (buf && size)
+		memset(buf, 0, size);
+	return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS NTAPI w32_x86BiosWriteMemory(USHORT seg, USHORT off, PVOID buf, ULONG size)
+{
+	(void)seg;
+	(void)off;
+	(void)buf;
+	(void)size;
+	return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS NTAPI w32_KsrQueryMetadata(PVOID handle, PVOID guid, PVOID ctx,
+					   PVOID buf, SIZE_T *size)
+{
+	(void)handle;
+	(void)guid;
+	(void)ctx;
+	(void)buf;
+	if (size)
+		*size = 0;
+	return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS NTAPI w32_KsrEnumeratePersistedMemory(PVOID guid, PVOID cb, PVOID ctx)
+{
+	(void)guid;
+	(void)cb;
+	(void)ctx;
+	return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS NTAPI w32_KsrFreePersistedMemoryBlock(PVOID guid, PVOID addr)
+{
+	(void)guid;
+	(void)addr;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI w32_KsrGetFirmwareInformation(PVOID info, SIZE_T *size)
+{
+	(void)info;
+	if (size)
+		*size = 0;
 	return STATUS_NOT_SUPPORTED;
 }
 
@@ -532,13 +606,31 @@ static NTSTATUS NTAPI w32_ZwAlpcQueryInformationMessage(HANDLE port_h, PVOID por
 
 static NTSTATUS NTAPI w32_LpcRequestPort(PVOID port_obj, PVOID msg)
 {
-	return STATUS_PORT_DISCONNECTED;
+	NTSTATUS st = gb_alpc_kernel_request_port(port_obj, msg);
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: LpcRequestPort(port=%px) -> 0x%08x\n",
+			port_obj, (u32)st);
+	gb_uac_restore_if_active();
+	return st;
 }
 
-static NTSTATUS NTAPI w32_LpcSendWaitReceivePort(PVOID port_obj, PVOID send_msg,
-						 PVOID recv_msg, PVOID ctx)
+static NTSTATUS NTAPI w32_LpcSendWaitReceivePort(PVOID port_obj, ULONG flags,
+						 PVOID send_msg, PVOID recv_msg,
+						 ULONG_PTR *buf_len, PLARGE_INTEGER timeout)
 {
-	return STATUS_PORT_DISCONNECTED;
+	NTSTATUS st;
+	size_t len = buf_len ? (size_t)(*buf_len) : 0;
+
+	st = gb_alpc_kernel_send_wait_reply(port_obj, send_msg, recv_msg,
+					    buf_len ? &len : NULL, timeout);
+	if (buf_len)
+		*buf_len = (ULONG_PTR)len;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: LpcSendWaitReceivePort(port=%px flags=0x%x send=%px recv=%px len=%zu) -> 0x%08x\n",
+			port_obj, flags, send_msg, recv_msg, len, (u32)st);
+	gb_uac_restore_if_active();
+	return st;
 }
 
 /* =========================================================================
@@ -560,10 +652,9 @@ static NTSTATUS NTAPI w32_IoSetIoCompletionEx(PVOID iocp_obj, PVOID key_ctx, PVO
 static NTSTATUS NTAPI w32_ZwCreateIoCompletion(PHANDLE iocp_h, ACCESS_MASK access,
 					       POBJECT_ATTRIBUTES oa, ULONG concurrency)
 {
-	if (!iocp_h)
-		return STATUS_INVALID_PARAMETER;
-	*iocp_h = w32_kalpc_alloc_handle();
-	return STATUS_SUCCESS;
+	ULONG attrs = oa ? oa->Attributes : 0;
+
+	return gb_iocp_create_kernel(iocp_h, access, attrs, concurrency);
 }
 
 static NTSTATUS NTAPI w32_ZwSetIoCompletionEx(HANDLE iocp_h, HANDLE reserve_h, PVOID key_ctx,
@@ -572,31 +663,31 @@ static NTSTATUS NTAPI w32_ZwSetIoCompletionEx(HANDLE iocp_h, HANDLE reserve_h, P
 {
 	PVOID obj = NULL;
 
+	(void)reserve_h;
 	if (gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &obj, NULL) == STATUS_SUCCESS) {
 		NTSTATUS st = gb_iocp_post(obj, (u64)(uintptr_t)key_ctx,
 					   (u64)(uintptr_t)apc_ctx, io_status, (u64)io_info);
 		gb_ob_dereference(obj);
 		return st;
 	}
-	return STATUS_SUCCESS;
+	return STATUS_INVALID_HANDLE;
 }
 
 static NTSTATUS NTAPI w32_ZwRemoveIoCompletionEx(HANDLE iocp_h, PVOID entries, ULONG count,
 						 PULONG removed, PLARGE_INTEGER timeout,
 						 BOOLEAN alertable)
 {
-	if (removed)
-		*removed = 0;
-	return STATUS_TIMEOUT;
+	const s64 *to = timeout ? &timeout->QuadPart : NULL;
+
+	return gb_iocp_remove_ex_kernel(iocp_h, entries, count, removed, to, alertable != 0);
 }
 
 static NTSTATUS NTAPI w32_ZwCreateWaitCompletionPacket(PHANDLE pkt_h, ACCESS_MASK access,
 						       POBJECT_ATTRIBUTES oa)
 {
-	if (!pkt_h)
-		return STATUS_INVALID_PARAMETER;
-	*pkt_h = w32_kalpc_alloc_handle();
-	return STATUS_SUCCESS;
+	ULONG attrs = oa ? oa->Attributes : 0;
+
+	return gb_wait_pkt_create_kernel(pkt_h, access, attrs);
 }
 
 static NTSTATUS NTAPI w32_ZwAssociateWaitCompletionPacket(HANDLE pkt_h, HANDLE iocp_h,
@@ -604,14 +695,15 @@ static NTSTATUS NTAPI w32_ZwAssociateWaitCompletionPacket(HANDLE pkt_h, HANDLE i
 							  PVOID apc_ctx, NTSTATUS io_status,
 							  ULONG_PTR io_info, BOOLEAN *signaled)
 {
-	if (signaled)
-		*signaled = 0;
-	return STATUS_SUCCESS;
+	return gb_wait_pkt_associate_kernel(pkt_h, iocp_h, target_h,
+					    (u64)(uintptr_t)key_ctx,
+					    (u64)(uintptr_t)apc_ctx,
+					    io_status, (u64)io_info, signaled);
 }
 
 static NTSTATUS NTAPI w32_ZwCancelWaitCompletionPacket(HANDLE pkt_h, BOOLEAN remove_signaled)
 {
-	return STATUS_SUCCESS;
+	return gb_wait_pkt_cancel_kernel(pkt_h, remove_signaled != 0);
 }
 
 /* Kernel-mode WNF state store (lightweight in-kernel cache for Ring-0 Ex*Wnf* / Zw*Wnf*) */
@@ -734,7 +826,7 @@ static NTSTATUS NTAPI w32_ExSubscribeWnfStateChange(PVOID *sub_out, const u64 *s
 
 	if (!sub_out)
 		return STATUS_INVALID_PARAMETER;
-	sub = kzalloc(64, GFP_KERNEL);
+	sub = kzalloc(256, GFP_KERNEL);
 	if (!sub)
 		return STATUS_NO_MEMORY;
 	if (change_stamp)
@@ -1357,8 +1449,22 @@ static void NTAPI w32_PoSetUserPresent(ULONG flags) {}
 
 static NTSTATUS NTAPI w32_PoRequestShutdownEvent(PVOID *event_out)
 {
-	if (event_out)
-		*event_out = NULL;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!event_out)
+		return STATUS_SUCCESS;
+	*event_out = NULL;
+	if (!gb_ke_event_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_create_object(gb_ke_event_type, NULL, 0, NULL,
+				 sizeof(KEVENT), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ke_initialize_event((PKEVENT)obj, NotificationEvent, false);
+	*event_out = obj;
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PoRequestShutdownEvent -> 0x00000000 ev=%px\n", obj);
 	return STATUS_SUCCESS;
 }
 
@@ -1381,6 +1487,28 @@ static NTSTATUS NTAPI w32_PcwRegister(PVOID *reg_out, PVOID info)
 	if (reg_out)
 		*reg_out = (PVOID)(uintptr_t)0x1;
 	return STATUS_SUCCESS;
+}
+
+static void NTAPI w32_PcwUnregister(PVOID reg)
+{
+	(void)reg;
+}
+
+static NTSTATUS NTAPI w32_PcwCreateInstance(PVOID *inst_out, PVOID reg, PUNICODE_STRING name,
+					    ULONG count, PVOID data)
+{
+	(void)reg;
+	(void)name;
+	(void)count;
+	(void)data;
+	if (inst_out)
+		*inst_out = (PVOID)(uintptr_t)0x2;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI w32_PcwCloseInstance(PVOID inst)
+{
+	(void)inst;
 }
 
 static NTSTATUS NTAPI w32_PcwAddInstance(PVOID buf, PUNICODE_STRING name, ULONG id,
@@ -1418,12 +1546,9 @@ static NTSTATUS NTAPI w32_DifRegisterClassDriverPlugin(PVOID info)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_ExGetFirmwareType(PULONG fw_type)
+static ULONG NTAPI w32_ExGetFirmwareType(void)
 {
-	if (!fw_type)
-		return STATUS_INVALID_PARAMETER;
-	*fw_type = 2; /* FirmwareTypeUefi */
-	return STATUS_SUCCESS;
+	return 2; /* FirmwareTypeUefi */
 }
 
 static BOOLEAN NTAPI w32_ExIsManufacturingModeEnabled(void) { return 0; }
@@ -2324,6 +2449,14 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	/* HAL.dll & Global data */
 	{ "HalSetBusDataByOffset",               (void *)w32_HalSetBusDataByOffset },
 	{ "x86BiosCall",                         (void *)w32_x86BiosCall },
+	{ "x86BiosAllocateBuffer",               (void *)w32_x86BiosAllocateBuffer },
+	{ "x86BiosFreeBuffer",                   (void *)w32_x86BiosFreeBuffer },
+	{ "x86BiosReadMemory",                   (void *)w32_x86BiosReadMemory },
+	{ "x86BiosWriteMemory",                  (void *)w32_x86BiosWriteMemory },
+	{ "KsrQueryMetadata",                    (void *)w32_KsrQueryMetadata },
+	{ "KsrEnumeratePersistedMemory",         (void *)w32_KsrEnumeratePersistedMemory },
+	{ "KsrFreePersistedMemoryBlock",         (void *)w32_KsrFreePersistedMemoryBlock },
+	{ "KsrGetFirmwareInformation",           (void *)w32_KsrGetFirmwareInformation },
 	{ "HalDispatchTable",                    (void *)&gb_hal_dispatch_table },
 	{ "KiBugCheckData",                      (void *)gb_ki_bugcheck_data },
 	{ "NlsAnsiCodePage",                     (void *)&gb_nls_ansi_code_page },
@@ -2462,6 +2595,9 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "TtmNotifyDeviceDeparture",            (void *)w32_TtmNotifyDeviceDeparture },
 	{ "TtmNotifyDeviceInput",                (void *)w32_TtmNotifyDeviceInput },
 	{ "PcwRegister",                         (void *)w32_PcwRegister },
+	{ "PcwUnregister",                       (void *)w32_PcwUnregister },
+	{ "PcwCreateInstance",                   (void *)w32_PcwCreateInstance },
+	{ "PcwCloseInstance",                    (void *)w32_PcwCloseInstance },
 	{ "PcwAddInstance",                      (void *)w32_PcwAddInstance },
 	{ "EtwpDisableStackWalkApc",             (void *)w32_EtwpDisableStackWalkApc },
 	{ "EtwpReenableStackWalkApc",            (void *)w32_EtwpReenableStackWalkApc },

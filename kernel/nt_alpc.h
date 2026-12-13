@@ -14,4 +14,9 @@ extern POBJECT_TYPE gb_alpc_port_type;
 int  gb_alpc_init(void);
 void gb_alpc_exit(void);
 
+NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *msg);
+NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,
+					void *recv_msg, size_t *io_buf_len,
+					const LARGE_INTEGER *timeout);
+
 #endif /* _GLASSBONE_NT_ALPC_H */

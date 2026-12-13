@@ -2157,6 +2157,30 @@ out_free:
 	return st;
 }
 
+bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
+{
+	struct gb_file *f;
+	const char *p;
+
+	if (!object || !out || cap < 2 || !gb_io_file_object_type ||
+	    !gb_ob_is_object(object) || gb_ob_type_of(object) != gb_io_file_object_type)
+		return false;
+	f = object;
+	if (!f->nt_name || !f->nt_name[0])
+		return false;
+	p = f->nt_name;
+	if (strncasecmp(p, "\\??\\C:", 6) == 0) {
+		snprintf(out, cap, "\\Device\\HarddiskVolume1%s", p + 6);
+	} else if (strncasecmp(p, "\\DosDevices\\C:", 14) == 0) {
+		snprintf(out, cap, "\\Device\\HarddiskVolume1%s", p + 14);
+	} else if (strncasecmp(p, "\\SystemRoot", 11) == 0) {
+		snprintf(out, cap, "\\Device\\HarddiskVolume1\\Windows%s", p + 11);
+	} else {
+		strscpy(out, p, cap);
+	}
+	return true;
+}
+
 /* ---- Module init / exit ---- */
 
 int gb_file_init(void)

@@ -30,6 +30,22 @@ pub fn is_kernel_handle(h: u64) -> bool {
     h != 0 && h != u64::MAX && h != u64::MAX - 1 && kernel_handle_kind(h) == GB_HANDLE_KIND_KERNEL
 }
 
+fn is_kernel_namespace_path(oa_ptr: u64) -> bool {
+    if oa_ptr == 0 {
+        return false;
+    }
+    let oa = unsafe { &*(oa_ptr as *const ObjectAttributes) };
+    if oa.root_directory != 0 {
+        return is_kernel_handle(oa.root_directory);
+    }
+    read_unicode_string(oa.object_name).is_some_and(|n| {
+        let low = n.to_ascii_lowercase();
+        low.starts_with("\\kernelobjects\\")
+            || low.starts_with("\\sessions\\")
+            || low.starts_with("\\basenamedobjects\\")
+    })
+}
+
 fn is_kernel_create_target(oa_ptr: u64) -> bool {
     if oa_ptr == 0 {
         return true;
@@ -39,14 +55,11 @@ fn is_kernel_create_target(oa_ptr: u64) -> bool {
         return is_kernel_handle(oa.root_directory);
     }
     read_unicode_string(oa.object_name).is_none_or(|n| n.is_empty())
+        || is_kernel_namespace_path(oa_ptr)
 }
 
 fn is_kernel_open_target(oa_ptr: u64) -> bool {
-    if oa_ptr == 0 {
-        return false;
-    }
-    let oa = unsafe { &*(oa_ptr as *const ObjectAttributes) };
-    oa.root_directory != 0 && is_kernel_handle(oa.root_directory)
+    is_kernel_namespace_path(oa_ptr)
 }
 
 /// Whether `glassbone.ko` serves this dispatcher system call.

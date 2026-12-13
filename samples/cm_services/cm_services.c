@@ -334,8 +334,8 @@ int main(int argc, char **argv)
 			saw_software = 1;
 		subkeys++;
 	}
-	check(st == STATUS_NO_MORE_ENTRIES && subkeys == 4 && saw_software,
-	      "\\Registry\\Machine lists its four hives");
+	check(st == STATUS_NO_MORE_ENTRIES && subkeys == 5 && saw_software,
+	      "\\Registry\\Machine lists its five hives (HARDWARE, SAM, SECURITY, SOFTWARE, SYSTEM)");
 
 	st = service("NtQueryValueKey", cv, 0, KV_PARTIAL, (uint64_t)(uintptr_t)rec, 4,
 		     (uint64_t)(uintptr_t)&ret);

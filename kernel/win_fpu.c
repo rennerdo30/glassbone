@@ -115,6 +115,7 @@ static void gb_wfpu_sched_in(struct preempt_notifier *pn, int cpu)
 
 	gb_wfpu_set_cpu_busy(true);
 	gb_wfpu_restore(t->area);
+	gb_uac_restore_if_active();
 }
 
 static struct preempt_ops gb_wfpu_ops = {
@@ -261,9 +262,10 @@ struct gb_bc_trap {
 	u64 save[8];
 	bool active;
 	bool triggered;
+	bool uac;
 };
 
-static struct gb_bc_trap gb_bc_traps[8];
+static struct gb_bc_trap gb_bc_traps[64];
 static DEFINE_SPINLOCK(gb_bc_trap_lock);
 
 u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2)
@@ -282,6 +284,7 @@ u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2)
 			slot->task = current;
 			slot->active = true;
 			slot->triggered = false;
+			slot->uac = false;
 			break;
 		}
 	}
@@ -320,6 +323,7 @@ u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs)
 			slot->task = current;
 			slot->active = true;
 			slot->triggered = false;
+			slot->uac = true;
 			break;
 		}
 	}
@@ -334,12 +338,33 @@ u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs)
 	spin_lock_irqsave(&gb_bc_trap_lock, flags);
 	triggered = slot->triggered;
 	slot->active = false;
+	slot->uac = false;
 	slot->task = NULL;
 	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
 
 	if (!triggered)
 		gb_wfpu_leave(&frame);
+	gb_uac_restore_if_active();
 	return ret;
+}
+
+void gb_uac_restore_if_active(void)
+{
+	unsigned long flags;
+	bool active = false;
+	int i;
+
+	spin_lock_irqsave(&gb_bc_trap_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_bc_traps); i++) {
+		if (gb_bc_traps[i].active && gb_bc_traps[i].uac &&
+		    gb_bc_traps[i].task == current) {
+			active = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
+	if (active)
+		gb_uac_rearm();
 }
 
 void gb_win64_try_bugcheck_unwind(u64 retval)

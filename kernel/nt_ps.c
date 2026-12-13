@@ -27,6 +27,7 @@
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
 #include <linux/workqueue.h>
+#include <linux/version.h>
 #include <linux/tracepoint.h>
 #include <linux/random.h>
 
@@ -577,9 +578,95 @@ PEPROCESS gb_ps_process_of_task(struct task_struct *task)
 	return process;
 }
 
+struct gb_ps_kthread_alias {
+	struct task_struct *kthread;
+	PETHREAD target;
+	struct gb_wfpu_thread *wfpu;
+};
+
+#define GB_PS_MAX_KTHREAD_ALIASES 64
+static struct gb_ps_kthread_alias gb_ps_kthread_aliases[GB_PS_MAX_KTHREAD_ALIASES];
+static DEFINE_SPINLOCK(gb_ps_alias_lock);
+
+void gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
+			     struct gb_wfpu_thread *wfpu)
+{
+	unsigned long flags;
+	int i, empty = -1;
+
+	spin_lock_irqsave(&gb_ps_alias_lock, flags);
+	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
+		if (gb_ps_kthread_aliases[i].kthread == kthread) {
+			WRITE_ONCE(gb_ps_kthread_aliases[i].target, target);
+			WRITE_ONCE(gb_ps_kthread_aliases[i].wfpu, wfpu);
+			spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
+			return;
+		}
+		if (empty < 0 && !gb_ps_kthread_aliases[i].kthread)
+			empty = i;
+	}
+	if (empty >= 0) {
+		WRITE_ONCE(gb_ps_kthread_aliases[empty].target, target);
+		WRITE_ONCE(gb_ps_kthread_aliases[empty].wfpu, wfpu);
+		smp_wmb();
+		WRITE_ONCE(gb_ps_kthread_aliases[empty].kthread, kthread);
+	}
+	spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
+}
+
+void gb_ps_clear_kthread_alias(struct task_struct *kthread)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&gb_ps_alias_lock, flags);
+	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
+		if (gb_ps_kthread_aliases[i].kthread == kthread) {
+			WRITE_ONCE(gb_ps_kthread_aliases[i].kthread, NULL);
+			WRITE_ONCE(gb_ps_kthread_aliases[i].target, NULL);
+			WRITE_ONCE(gb_ps_kthread_aliases[i].wfpu, NULL);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
+}
+
+static inline PETHREAD gb_ps_lookup_kthread_alias(struct task_struct *kthread)
+{
+	int i;
+
+	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
+		if (READ_ONCE(gb_ps_kthread_aliases[i].kthread) == kthread) {
+			smp_rmb();
+			return READ_ONCE(gb_ps_kthread_aliases[i].target);
+		}
+	}
+	return NULL;
+}
+
+static inline struct gb_wfpu_thread *gb_ps_lookup_kthread_wfpu(struct task_struct *kthread)
+{
+	int i;
+
+	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
+		if (READ_ONCE(gb_ps_kthread_aliases[i].kthread) == kthread) {
+			smp_rmb();
+			return READ_ONCE(gb_ps_kthread_aliases[i].wfpu);
+		}
+	}
+	return NULL;
+}
+
 PETHREAD gb_ps_current_thread(void)
 {
 	struct gb_ps_object *thread;
+
+	if (unlikely(current->flags & PF_KTHREAD)) {
+		PETHREAD aliased = gb_ps_lookup_kthread_alias(current);
+
+		if (aliased)
+			return aliased;
+	}
 
 	/* Fast path: the calling task's object exists and cannot go away under it */
 	rcu_read_lock();
@@ -592,8 +679,15 @@ PETHREAD gb_ps_current_thread(void)
 
 struct gb_wfpu_thread *gb_ps_current_wfpu(void)
 {
-	PETHREAD thread = gb_ps_current_thread();
+	PETHREAD thread;
 
+	if (unlikely(current->flags & PF_KTHREAD)) {
+		struct gb_wfpu_thread *w = gb_ps_lookup_kthread_wfpu(current);
+
+		if (w)
+			return w;
+	}
+	thread = gb_ps_current_thread();
 	if (!thread)
 		return NULL;
 	return &container_of((u8 *)thread, struct gb_ps_object, body[0])->wfpu;
@@ -737,8 +831,28 @@ struct task_struct *gb_ps_get_task(PVOID object)
 
 	rcu_read_lock();
 	obj = gb_ps_from_body(object);
-	if (obj && obj->pid)
+	if (obj && obj->pid) {
 		task = get_pid_task(obj->pid, obj->is_process ? PIDTYPE_TGID : PIDTYPE_PID);
+		if (task && obj->is_process && !READ_ONCE(task->mm)) {
+			/*
+			 * Multi-threaded Windows processes such as csrss.exe terminate
+			 * their initial thread while worker threads stay alive; Linux
+			 * keeps the leader as a zombie with mm == NULL.  Pick a live
+			 * sibling thread in the same thread group that still owns mm.
+			 */
+			struct task_struct *t;
+
+			for_each_thread(task, t) {
+				if (READ_ONCE(t->mm) &&
+				    !(READ_ONCE(t->flags) & PF_EXITING) &&
+				    refcount_inc_not_zero(&t->usage)) {
+					put_task_struct(task);
+					task = t;
+					break;
+				}
+			}
+		}
+	}
 	rcu_read_unlock();
 	return task;
 }
@@ -1088,7 +1202,11 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 			/* Closing handles runs type procedures: in a worker, holding the object */
 			refcount_inc(&obj->refs);
 			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+			queue_work(system_dfl_wq, &obj->teardown);
+#else
 			queue_work(system_unbound_wq, &obj->teardown);
+#endif
 		}
 	} else {
 		if (*(s32 *)gb_ps_at(obj, L.ethread_exit_status) == STATUS_PENDING)

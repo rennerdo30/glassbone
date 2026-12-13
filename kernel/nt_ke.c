@@ -20,10 +20,13 @@
 #include <linux/hrtimer.h>
 #include <linux/kthread.h>
 #include <linux/string.h>
+#include <linux/atomic.h>
+#include <linux/list.h>
 
 #include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_ps.h"
+#include "nt_win32k_exports.h"
 
 /* 100 ns intervals between 1601-01-01 (NT epoch) and 1970-01-01 (Unix epoch) */
 #define GB_KE_NT_EPOCH_BIAS_100NS 116444736000000000ULL
@@ -44,6 +47,7 @@ struct gb_ke_wait_block {
 };
 
 struct gb_ke_waiter {
+	struct list_head         active_node;
 	struct task_struct      *task;
 	PETHREAD                 thread;
 	u32                      wait_type;
@@ -56,6 +60,8 @@ struct gb_ke_waiter {
 };
 
 static DEFINE_SPINLOCK(gb_ke_lock);
+static LIST_HEAD(gb_ke_active_waiters);
+static atomic_t gb_ke_unloading = ATOMIC_INIT(0);
 
 /* ---- Windows LIST_ENTRY helpers ---- */
 
@@ -105,6 +111,7 @@ static bool ke_is_notification_type(u8 type)
 	return type == NotificationEvent ||
 	       type == TimerNotificationObject ||
 	       type == ProcessObject ||
+	       type == QueueObject ||
 	       type == ThreadObject;
 }
 
@@ -267,7 +274,27 @@ bool gb_ke_compute_deadline(s64 nt_timeout, ktime_t *out_deadline)
 
 int gb_ke_init(void)
 {
+	atomic_set(&gb_ke_unloading, 0);
 	return 0;
+}
+
+void gb_ke_begin_unload(void)
+{
+	struct gb_ke_waiter *w;
+	unsigned long flags;
+
+	atomic_set(&gb_ke_unloading, 1);
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	list_for_each_entry(w, &gb_ke_active_waiters, active_node) {
+		if (w->mode == KernelMode && w->task)
+			wake_up_process(w->task);
+	}
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+}
+
+bool gb_ke_is_unloading(void)
+{
+	return atomic_read(&gb_ke_unloading) != 0;
 }
 
 void gb_ke_exit(void)
@@ -520,6 +547,19 @@ void gb_ke_unsignal_object(DISPATCHER_HEADER *object)
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
 }
 
+void gb_ke_update_signal_state(DISPATCHER_HEADER *object, LONG state)
+{
+	unsigned long flags;
+
+	if (!object)
+		return;
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	object->SignalState = state;
+	if (state > 0)
+		ke_satisfy_waiters_locked(object);
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+}
+
 LONG gb_ke_read_state(DISPATCHER_HEADER *object)
 {
 	unsigned long flags;
@@ -697,6 +737,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 
 	if (kt)
 		kt->waiter = &w;
+	list_add_tail(&w.active_node, &gb_ke_active_waiters);
 
 	for (;;) {
 		if (w.satisfied) {
@@ -708,12 +749,15 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			status = STATUS_USER_APC;
 			break;
 		}
-		if (mode == UserMode && signal_pending(current)) {
+		if (mode == UserMode &&
+		    (signal_pending(current) || gb_w32_current_frame_aborted())) {
 			status = STATUS_KERNEL_APC;
 			break;
 		}
 		if (mode == KernelMode &&
-		    (((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
+		    (atomic_read(&gb_ke_unloading) ||
+		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
+		     gb_w32_current_frame_aborted() ||
 		     fatal_signal_pending(current))) {
 			status = STATUS_ALERTED;
 			break;
@@ -738,6 +782,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 	}
 
 	__set_current_state(TASK_RUNNING);
+	list_del(&w.active_node);
 	if (kt && kt->waiter == &w)
 		kt->waiter = NULL;
 	ke_unlink_waiter_locked(&w);
@@ -781,6 +826,7 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	if (kt)
 		kt->waiter = &w;
+	list_add_tail(&w.active_node, &gb_ke_active_waiters);
 
 	for (;;) {
 		if (alertable && mode == UserMode && kt && kt->user_apc_pending) {
@@ -788,12 +834,15 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 			status = STATUS_USER_APC;
 			break;
 		}
-		if (mode == UserMode && signal_pending(current)) {
+		if (mode == UserMode &&
+		    (signal_pending(current) || gb_w32_current_frame_aborted())) {
 			status = STATUS_KERNEL_APC;
 			break;
 		}
 		if (mode == KernelMode &&
-		    (((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
+		    (atomic_read(&gb_ke_unloading) ||
+		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
+		     gb_w32_current_frame_aborted() ||
 		     fatal_signal_pending(current))) {
 			status = STATUS_ALERTED;
 			break;
@@ -816,6 +865,7 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 	}
 
 	__set_current_state(TASK_RUNNING);
+	list_del(&w.active_node);
 	if (kt && kt->waiter == &w)
 		kt->waiter = NULL;
 	spin_unlock_irqrestore(&gb_ke_lock, flags);

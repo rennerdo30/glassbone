@@ -54,6 +54,7 @@ static inline struct file *gb_shmem_file_setup(const char *name, loff_t size)
 #include "nt_iocp.h"
 #include "nt_section.h"
 #include "nt_services.h"
+#include "nt_win32k_exports.h"
 
 /* ---- NT ALPC ABI constants (exact x64 Windows 11 26100 layouts) ---- */
 
@@ -187,6 +188,10 @@ struct gb_alpc_conn {
 	int connect_state; /* 0 = pending, 1 = accepted, -1 = rejected/lost */
 	u8 *connect_reply;
 	u32 connect_reply_len;
+	u64 client_view_remote_base;
+	struct file *server_view_file;
+	u64 server_view_off;
+	u64 server_view_size;
 	u32 server_pid;
 	u32 server_tid;
 };
@@ -360,6 +365,8 @@ static void gb_alpc_conn_put(struct gb_alpc_conn *c)
 		return;
 	gb_alpc_inbox_put(c->server_inbox);
 	gb_alpc_inbox_put(c->client_inbox);
+	if (c->server_view_file)
+		fput(c->server_view_file);
 	kfree(c->connect_reply);
 	kfree(c);
 }
@@ -396,8 +403,10 @@ static void gb_alpc_capture_sender(struct gb_alpc_msg *m)
 	PEPROCESS proc = gb_ps_current_process();
 	PETHREAD thrd = gb_ps_current_thread();
 
-	m->sender_pid = (u32)task_tgid_vnr(current);
-	m->sender_tid = (u32)task_pid_vnr(current);
+	m->sender_pid = proc ? (u32)(uintptr_t)gb_ps_process_id(proc) :
+			       (u32)task_tgid_vnr(current);
+	m->sender_tid = thrd ? (u32)(uintptr_t)gb_ps_thread_id(thrd) :
+			       (u32)task_pid_vnr(current);
 	if (proc && gb_ps_reference(proc))
 		m->sender_proc = proc;
 	if (thrd && gb_ps_reference(thrd))
@@ -482,14 +491,40 @@ static bool gb_alpc_read_ustr_key(u64 ustr_ptr, char *out_key, size_t cap)
 	return pos > 0;
 }
 
+static bool gb_alpc_append_wstr_norm(const WCHAR *wbuf, size_t nchars,
+				     char *out_key, size_t cap, size_t *io_pos)
+{
+	size_t i = 0, pos = *io_pos;
+
+	while (i < nchars && (wbuf[i] == '\\' || wbuf[i] == '/'))
+		i++;
+	for (; i < nchars && pos + 1 < cap; i++) {
+		WCHAR c = wbuf[i];
+
+		if (c == '/')
+			c = '\\';
+		if (c < 128)
+			out_key[pos++] = (char)tolower((unsigned char)c);
+	}
+	while (pos > 0 && out_key[pos - 1] == '\\')
+		pos--;
+	out_key[pos] = '\0';
+	*io_pos = pos;
+	return pos > 0;
+}
+
 static bool gb_alpc_read_oa_key(u64 oa_ptr, char *out_key, size_t cap, ULONG *out_attrs)
 {
 	OBJECT_ATTRIBUTES oa;
+	UNICODE_STRING us;
+	WCHAR *wbuf = NULL;
+	size_t nchars, pos = 0;
+	bool is_abs = false;
 
 	out_key[0] = '\0';
 	if (out_attrs)
 		*out_attrs = 0;
-	if (!oa_ptr)
+	if (!oa_ptr || cap < 2)
 		return false;
 	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
 		return false;
@@ -497,7 +532,52 @@ static bool gb_alpc_read_oa_key(u64 oa_ptr, char *out_key, size_t cap, ULONG *ou
 		*out_attrs = oa.Attributes & GB_OBJ_INHERIT;
 	if (!oa.ObjectName)
 		return false;
-	return gb_alpc_read_ustr_key((u64)(uintptr_t)oa.ObjectName, out_key, cap);
+	if (copy_from_user(&us, (const void __user *)oa.ObjectName, sizeof(us)))
+		return false;
+	if (!us.Buffer || us.Length < 2)
+		return false;
+	nchars = us.Length / sizeof(WCHAR);
+	if (nchars > 255)
+		nchars = 255;
+	wbuf = kmalloc_array(nchars, sizeof(WCHAR), GFP_KERNEL);
+	if (!wbuf)
+		return false;
+	if (copy_from_user(wbuf, (const void __user *)us.Buffer, nchars * sizeof(WCHAR))) {
+		kfree(wbuf);
+		return false;
+	}
+	is_abs = (wbuf[0] == '\\' || wbuf[0] == '/');
+
+	if (!is_abs && oa.RootDirectory) {
+		PVOID dir_obj = NULL;
+
+		if (NT_SUCCESS(gb_ob_reference_by_handle(oa.RootDirectory, NULL,
+							 &dir_obj, NULL))) {
+			WCHAR *dir_wbuf = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
+
+			if (dir_wbuf) {
+				UNICODE_STRING dir_us;
+
+				memset(&dir_us, 0, sizeof(dir_us));
+				if (NT_SUCCESS(gb_ob_query_name(dir_obj, &dir_us, dir_wbuf, 256)) &&
+				    dir_us.Length >= sizeof(WCHAR)) {
+					gb_alpc_append_wstr_norm(dir_wbuf,
+								 dir_us.Length / sizeof(WCHAR),
+								 out_key, cap, &pos);
+					if (pos > 0 && pos + 1 < cap) {
+						out_key[pos++] = '\\';
+						out_key[pos] = '\0';
+					}
+				}
+				kfree(dir_wbuf);
+			}
+			gb_ob_dereference(dir_obj);
+		}
+	}
+
+	gb_alpc_append_wstr_norm(wbuf, nchars, out_key, cap, &pos);
+	kfree(wbuf);
+	return pos > 0;
 }
 
 static struct gb_alpc_port *gb_alpc_find_port_locked(const char *key)
@@ -816,6 +896,9 @@ static NTSTATUS gb_alpc_deliver_msg(struct gb_alpc_port *port, struct gb_alpc_ms
 					list_add_tail(&v->node, &gb_alpc_views);
 					mutex_unlock(&gb_alpc_lock);
 				}
+				if (m->conn &&
+				    (m->msg_type & GB_LPC_TYPE_MASK) == GB_LPC_CONNECTION_REQUEST)
+					WRITE_ONCE(m->conn->client_view_remote_base, user_base);
 				memset(&va, 0, sizeof(va));
 				va.view_base = user_base;
 				va.view_size = m->view_size;
@@ -846,22 +929,43 @@ static NTSTATUS gb_alpc_write_handle_user(u64 out_ptr, HANDLE h)
 
 /* ---- NT ALPC System Services ---- */
 
+/* ALPC_PORT_ATTRIBUTES prefix (first 24 bytes: Flags, SecurityQos, MaxMessageLength) */
+struct gb_alpc_port_attrs_u {
+	u32 flags;
+	u32 qos_len;
+	u32 qos_imp;
+	u8  qos_ctx;
+	u8  qos_eff;
+	u16 qos_pad;
+	u64 max_msg_len;
+};
+
 /* NtAlpcCreatePort(PHANDLE PortHandle, POBJECT_ATTRIBUTES OA, PALPC_PORT_ATTRIBUTES PortAttrs) */
 NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 {
 	u64 out_ptr = a[0];
 	u64 oa_ptr = a[1];
+	u64 pa_ptr = a[2];
 	char key[256];
 	ULONG handle_attrs = 0;
 	bool has_name;
 	PVOID obj = NULL;
 	struct gb_alpc_port *port;
 	HANDLE h = NULL;
+	u32 max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
 	NTSTATUS st;
 
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
 	has_name = gb_alpc_read_oa_key(oa_ptr, key, sizeof(key), &handle_attrs);
+	if (pa_ptr) {
+		struct gb_alpc_port_attrs_u pa;
+
+		if (!copy_from_user(&pa, (const void __user *)(uintptr_t)pa_ptr, sizeof(pa)) &&
+		    pa.max_msg_len >= GB_PORT_MESSAGE_LEN &&
+		    pa.max_msg_len <= GB_MAX_PORT_MESSAGE_TOTAL)
+			max_msg_len = (u32)pa.max_msg_len;
+	}
 
 	st = gb_ob_create_object(gb_alpc_port_type, NULL, handle_attrs, NULL, sizeof(*port), &obj);
 	if (!NT_SUCCESS(st))
@@ -873,7 +977,7 @@ NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 	port->header.WaitListHead.Blink = &port->header.WaitListHead;
 	port->kind = GB_ALPC_CONNECTION;
 	INIT_LIST_HEAD(&port->reg_node);
-	port->max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
+	port->max_msg_len = max_msg_len;
 	port->inbox = gb_alpc_inbox_alloc();
 	if (!port->inbox) {
 		gb_ob_dereference(obj);
@@ -1177,6 +1281,309 @@ NTSTATUS gb_svc_NtAlpcConnectPortEx(const u64 *a)
 	return gb_alpc_connect_common(key, a);
 }
 
+/* x64 legacy LPC PORT_VIEW (0x30 = 48 bytes) & REMOTE_PORT_VIEW (0x18 = 24 bytes) */
+struct gb_lpc_port_view_u {
+	u32 length;
+	u32 _pad0;
+	u64 section_handle;
+	u32 section_offset;
+	u32 _pad1;
+	u64 view_size;
+	u64 view_base;
+	u64 view_remote_base;
+};
+
+struct gb_lpc_remote_view_u {
+	u32 length;
+	u32 _pad0;
+	u64 view_size;
+	u64 view_base;
+};
+
+/*
+ * Legacy LPC NtConnectPort / NtSecureConnectPort (used by ntdll!CsrpConnectToServer
+ * to connect to csrss.exe's \Windows\ApiPort over ALPC with shared capture views).
+ */
+static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
+{
+	u64 out_ptr = a[0];
+	u64 name_ptr = a[1];
+	u64 cli_view_ptr = a[3];
+	u64 srv_view_ptr = secure ? a[5] : a[4];
+	u64 max_msg_ptr = secure ? a[6] : a[5];
+	u64 conn_info_ptr = secure ? a[7] : a[6];
+	u64 conn_len_ptr = secure ? a[8] : a[7];
+	char key[256];
+	struct gb_alpc_port *srv, *cli_port;
+	struct gb_alpc_inbox *srv_inbox = NULL, *cli_inbox = NULL;
+	struct gb_alpc_conn *conn = NULL;
+	struct gb_alpc_msg *msg = NULL;
+	struct gb_alpc_pending_conn *pc = NULL;
+	struct gb_lpc_port_view_u cv;
+	struct file *cli_view_file = NULL;
+	u64 cli_view_off = 0, cli_view_size = 0, cli_view_base = 0;
+	u8 *req_data = NULL;
+	u32 req_len = 0, max_msg = 0x200;
+	u32 msg_id;
+	int wait_rc = 0;
+	PVOID port_obj = NULL;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr || !gb_alpc_read_ustr_key(name_ptr, key, sizeof(key)))
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	mutex_lock(&gb_alpc_lock);
+	srv = gb_alpc_find_port_locked(key);
+	if (srv && srv->inbox) {
+		srv_inbox = srv->inbox;
+		gb_alpc_inbox_get(srv_inbox);
+		if (srv->max_msg_len > 0)
+			max_msg = srv->max_msg_len;
+	}
+	mutex_unlock(&gb_alpc_lock);
+	if (!srv_inbox)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	if (conn_info_ptr && conn_len_ptr) {
+		if (copy_from_user(&req_len, (const void __user *)(uintptr_t)conn_len_ptr,
+				   sizeof(req_len))) {
+			gb_alpc_inbox_put(srv_inbox);
+			return STATUS_ACCESS_VIOLATION;
+		}
+		if (req_len > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN) {
+			gb_alpc_inbox_put(srv_inbox);
+			return STATUS_INVALID_PARAMETER;
+		}
+		if (req_len > 0) {
+			req_data = kmalloc(req_len, GFP_KERNEL);
+			if (!req_data) {
+				gb_alpc_inbox_put(srv_inbox);
+				return STATUS_NO_MEMORY;
+			}
+			if (copy_from_user(req_data, (const void __user *)(uintptr_t)conn_info_ptr,
+					   req_len)) {
+				kfree(req_data);
+				gb_alpc_inbox_put(srv_inbox);
+				return STATUS_ACCESS_VIOLATION;
+			}
+		}
+	}
+
+	memset(&cv, 0, sizeof(cv));
+	if (cli_view_ptr) {
+		if (copy_from_user(&cv, (const void __user *)(uintptr_t)cli_view_ptr, sizeof(cv))) {
+			kfree(req_data);
+			gb_alpc_inbox_put(srv_inbox);
+			return STATUS_ACCESS_VIOLATION;
+		}
+		if (cv.section_handle) {
+			u64 sec_sz = 0;
+
+			cli_view_file = gb_section_ref_file((HANDLE)(uintptr_t)cv.section_handle,
+							    &sec_sz);
+			if (cli_view_file) {
+				u64 off = (u64)cv.section_offset;
+				u64 page_off = off & PAGE_MASK;
+				u64 delta = off - page_off;
+				u64 vsz = cv.view_size ? cv.view_size :
+					  (sec_sz > off ? sec_sz - off : PAGE_SIZE);
+				u64 map_len = PAGE_ALIGN(delta + vsz);
+				unsigned long mapped;
+
+				mapped = vm_mmap(cli_view_file, 0, map_len,
+						 PROT_READ | PROT_WRITE, MAP_SHARED, page_off);
+				if (!IS_ERR_VALUE(mapped)) {
+					cli_view_base = mapped + delta;
+					cli_view_off = off;
+					cli_view_size = vsz;
+				} else {
+					fput(cli_view_file);
+					cli_view_file = NULL;
+				}
+			}
+		}
+	}
+
+	cli_inbox = gb_alpc_inbox_alloc();
+	if (!cli_inbox) {
+		if (cli_view_file)
+			fput(cli_view_file);
+		kfree(req_data);
+		gb_alpc_inbox_put(srv_inbox);
+		return STATUS_NO_MEMORY;
+	}
+	conn = gb_alpc_conn_alloc(srv_inbox, cli_inbox);
+	gb_alpc_inbox_put(srv_inbox);
+	if (!conn) {
+		if (cli_view_file)
+			fput(cli_view_file);
+		gb_alpc_inbox_put(cli_inbox);
+		kfree(req_data);
+		return STATUS_NO_MEMORY;
+	}
+
+	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+	pc = kzalloc(sizeof(*pc), GFP_KERNEL);
+	if (!msg || !pc) {
+		kfree(msg);
+		kfree(pc);
+		if (cli_view_file)
+			fput(cli_view_file);
+		kfree(req_data);
+		gb_alpc_conn_put(conn);
+		gb_alpc_inbox_put(cli_inbox);
+		return STATUS_NO_MEMORY;
+	}
+
+	msg_id = gb_alpc_alloc_msg_id();
+	msg->conn_id = conn->id;
+	msg->conn = conn;
+	gb_alpc_conn_get(conn);
+	msg->msg_id = msg_id;
+	msg->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED;
+	gb_alpc_capture_sender(msg);
+	msg->data = req_data;
+	msg->data_len = req_len;
+	msg->view_file = cli_view_file; /* ref transferred */
+	msg->view_offset = cli_view_off;
+	msg->view_size = cli_view_size;
+	req_data = NULL;
+	cli_view_file = NULL;
+
+	pc->msg_id = msg_id;
+	pc->conn = conn;
+	gb_alpc_conn_get(conn);
+
+	mutex_lock(&gb_alpc_lock);
+	list_add_tail(&pc->node, &gb_alpc_pending_conns);
+	mutex_unlock(&gb_alpc_lock);
+
+	gb_alpc_inbox_push(conn->server_inbox, msg);
+
+	wait_rc = wait_event_interruptible(conn->connect_wq,
+					   READ_ONCE(conn->connect_state) != 0);
+	if (wait_rc < 0) {
+		mutex_lock(&gb_alpc_lock);
+		gb_alpc_fail_conn_locked(conn);
+		mutex_unlock(&gb_alpc_lock);
+		gb_alpc_conn_put(conn);
+		gb_alpc_inbox_put(cli_inbox);
+		return GB_STATUS_KERNEL_APC;
+	}
+	if (READ_ONCE(conn->connect_state) != 1) {
+		gb_alpc_conn_put(conn);
+		gb_alpc_inbox_put(cli_inbox);
+		return GB_STATUS_PORT_CONNECTION_REFUSED;
+	}
+
+	if (cli_view_ptr && cli_view_base) {
+		cv.view_size = cli_view_size;
+		cv.view_base = cli_view_base;
+		cv.view_remote_base = READ_ONCE(conn->client_view_remote_base);
+		if (copy_to_user((void __user *)(uintptr_t)cli_view_ptr, &cv, sizeof(cv))) {
+			gb_alpc_conn_put(conn);
+			gb_alpc_inbox_put(cli_inbox);
+			return STATUS_ACCESS_VIOLATION;
+		}
+	}
+	if (srv_view_ptr && conn->server_view_file && conn->server_view_size > 0) {
+		u64 page_off = conn->server_view_off & PAGE_MASK;
+		u64 delta = conn->server_view_off - page_off;
+		u64 map_len = PAGE_ALIGN(delta + conn->server_view_size);
+		unsigned long mapped = vm_mmap(conn->server_view_file, 0, map_len,
+					       PROT_READ | PROT_WRITE, MAP_SHARED, page_off);
+
+		if (!IS_ERR_VALUE(mapped)) {
+			struct gb_lpc_remote_view_u rv;
+
+			memset(&rv, 0, sizeof(rv));
+			rv.length = sizeof(rv);
+			rv.view_size = conn->server_view_size;
+			rv.view_base = mapped + delta;
+			if (copy_to_user((void __user *)(uintptr_t)srv_view_ptr, &rv, sizeof(rv))) {
+				gb_alpc_conn_put(conn);
+				gb_alpc_inbox_put(cli_inbox);
+				return STATUS_ACCESS_VIOLATION;
+			}
+		}
+	}
+	if (max_msg_ptr &&
+	    copy_to_user((void __user *)(uintptr_t)max_msg_ptr, &max_msg, sizeof(max_msg))) {
+		gb_alpc_conn_put(conn);
+		gb_alpc_inbox_put(cli_inbox);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	if (conn_info_ptr && conn_len_ptr) {
+		u32 copy_n = min_t(u32, req_len, conn->connect_reply_len);
+
+		if (copy_n > 0 && conn->connect_reply &&
+		    copy_to_user((void __user *)(uintptr_t)conn_info_ptr,
+				 conn->connect_reply, copy_n)) {
+			gb_alpc_conn_put(conn);
+			gb_alpc_inbox_put(cli_inbox);
+			return STATUS_ACCESS_VIOLATION;
+		}
+		if (copy_to_user((void __user *)(uintptr_t)conn_len_ptr, &copy_n, sizeof(copy_n))) {
+			gb_alpc_conn_put(conn);
+			gb_alpc_inbox_put(cli_inbox);
+			return STATUS_ACCESS_VIOLATION;
+		}
+	}
+
+	st = gb_ob_create_object(gb_alpc_port_type, NULL, 0, NULL, sizeof(*cli_port), &port_obj);
+	if (!NT_SUCCESS(st)) {
+		gb_alpc_conn_put(conn);
+		gb_alpc_inbox_put(cli_inbox);
+		return st;
+	}
+	cli_port = port_obj;
+	cli_port->header.Type = NotificationEvent;
+	cli_port->header.Size = sizeof(DISPATCHER_HEADER) / sizeof(u32);
+	cli_port->header.WaitListHead.Flink = &cli_port->header.WaitListHead;
+	cli_port->header.WaitListHead.Blink = &cli_port->header.WaitListHead;
+	cli_port->kind = GB_ALPC_CLIENT_COMM;
+	INIT_LIST_HEAD(&cli_port->reg_node);
+	cli_port->inbox = cli_inbox; /* ref transferred */
+	cli_port->conn = conn;       /* ref transferred */
+	cli_port->max_msg_len = max_msg;
+
+	st = gb_ob_create_handle(port_obj, GB_ALPC_PORT_ALL_ACCESS, 0, &h);
+	gb_ob_dereference(port_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_alpc_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+NTSTATUS gb_svc_NtConnectPort(const u64 *a)
+{
+	return gb_alpc_legacy_connect(a, false);
+}
+
+NTSTATUS gb_svc_NtSecureConnectPort(const u64 *a)
+{
+	return gb_alpc_legacy_connect(a, true);
+}
+
+NTSTATUS gb_svc_NtRequestWaitReplyPort(const u64 *a)
+{
+	u64 swr[11];
+
+	memset(swr, 0, sizeof(swr));
+	swr[0] = a[0]; /* PortHandle */
+	swr[1] = GB_ALPC_MSGFLG_SYNC_REQUEST;
+	swr[2] = a[1]; /* RequestMessage */
+	swr[4] = a[2]; /* ReplyMessage */
+	return gb_svc_NtAlpcSendWaitReceivePort(swr);
+}
+
+static void gb_alpc_read_send_attrs(u64 send_attr_ptr, u64 *out_msg_ctx,
+				    struct file **out_view_file, u64 *out_view_off,
+				    u64 *out_view_sz);
+
 /*
  * NtAlpcAcceptConnectPort(PHANDLE PortHandle, HANDLE ConnectionPort, ULONG Flags,
  *                         POBJECT_ATTRIBUTES OA, PALPC_PORT_ATTRIBUTES PortAttrs,
@@ -1189,7 +1596,10 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 	HANDLE listen_h = (HANDLE)(uintptr_t)a[1];
 	u64 port_context = a[5];
 	u64 req_ptr = a[6];
+	u64 conn_attr_ptr = a[7];
 	bool accept = (a[8] & 0xFF) != 0;
+	u64 dummy_msg_ctx = 0, srv_view_off = 0, srv_view_sz = 0;
+	struct file *srv_view_file = NULL;
 	PVOID listen_obj = NULL, srv_obj = NULL;
 	struct gb_alpc_port *listen_port, *srv_port;
 	struct gb_port_message_u pm;
@@ -1293,6 +1703,10 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 		return st;
 	}
 
+	if (conn_attr_ptr)
+		gb_alpc_read_send_attrs(conn_attr_ptr, &dummy_msg_ctx,
+					&srv_view_file, &srv_view_off, &srv_view_sz);
+
 	spin_lock_irqsave(&conn->lock, flags);
 	conn->port_context = port_context;
 	conn->established = true;
@@ -1300,6 +1714,9 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 	conn->server_tid = (u32)task_pid_vnr(current);
 	conn->connect_reply = reply_data;
 	conn->connect_reply_len = reply_len;
+	conn->server_view_file = srv_view_file;
+	conn->server_view_off = srv_view_off;
+	conn->server_view_size = srv_view_sz;
 	conn->connect_state = 1;
 	wake_up_interruptible_all(&conn->connect_wq);
 	spin_unlock_irqrestore(&conn->lock, flags);
@@ -1545,7 +1962,8 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 			mutex_unlock(&gb_alpc_lock);
 
 			if (!found_sw) {
-				if (READ_ONCE(aw->conn->disconnected)) {
+				if (!aw->reply_inbox ||
+				    (aw->conn && READ_ONCE(aw->conn->disconnected))) {
 					gb_alpc_msg_free(rep);
 					st = GB_STATUS_PORT_DISCONNECTED;
 				} else {
@@ -1553,8 +1971,10 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				}
 			}
 
-			gb_alpc_conn_put(aw->conn);
-			gb_alpc_inbox_put(aw->reply_inbox);
+			if (aw->conn)
+				gb_alpc_conn_put(aw->conn);
+			if (aw->reply_inbox)
+				gb_alpc_inbox_put(aw->reply_inbox);
 			if (aw->sender_proc)
 				gb_ps_dereference(aw->sender_proc);
 			if (aw->sender_thread)
@@ -2412,6 +2832,29 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 	return st;
 }
 
+static PVOID gb_alpc_hard_error_port;
+
+/* NtSetDefaultHardErrorPort(HANDLE DefaultHardErrorPort) */
+NTSTATUS gb_svc_NtSetDefaultHardErrorPort(const u64 *a)
+{
+	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
+	PVOID port_obj = NULL, old_obj = NULL;
+	NTSTATUS st;
+
+	if (!port_h)
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	mutex_lock(&gb_alpc_lock);
+	old_obj = gb_alpc_hard_error_port;
+	gb_alpc_hard_error_port = port_obj;
+	mutex_unlock(&gb_alpc_lock);
+	if (old_obj)
+		gb_ob_dereference(old_obj);
+	return STATUS_SUCCESS;
+}
+
 /* ---- Module init / exit ---- */
 
 int gb_alpc_init(void)
@@ -2444,11 +2887,14 @@ void gb_alpc_exit(void)
 	struct gb_alpc_awaiting *aw, *awtmp;
 	struct gb_alpc_section *sec, *stmp;
 	struct gb_alpc_view *v, *vtmp;
+	PVOID he_port = NULL;
 
 	WRITE_ONCE(gb_alpc_exiting, true);
 	cancel_delayed_work_sync(&gb_alpc_srm_work);
 
 	mutex_lock(&gb_alpc_lock);
+	he_port = gb_alpc_hard_error_port;
+	gb_alpc_hard_error_port = NULL;
 	if (gb_alpc_srm_lsa_conn) {
 		gb_alpc_conn_put(gb_alpc_srm_lsa_conn);
 		gb_alpc_srm_lsa_conn = NULL;
@@ -2481,6 +2927,205 @@ void gb_alpc_exit(void)
 		kfree(v);
 	}
 	mutex_unlock(&gb_alpc_lock);
+	if (he_port)
+		gb_ob_dereference(he_port);
 
 	gb_alpc_port_type = NULL;
+}
+
+static struct gb_alpc_inbox *gb_alpc_target_inbox_for_port(struct gb_alpc_port *port)
+{
+	if (!port)
+		return NULL;
+	if (port->kind == GB_ALPC_CONNECTION)
+		return port->inbox;
+	if (!port->conn || READ_ONCE(port->conn->disconnected))
+		return NULL;
+	return (port->kind == GB_ALPC_CLIENT_COMM) ?
+		port->conn->server_inbox : port->conn->client_inbox;
+}
+
+NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *kmsg)
+{
+	struct gb_alpc_port *port;
+	struct gb_alpc_inbox *dst;
+	struct gb_port_message_u pm;
+	struct gb_alpc_msg *msg;
+	u8 *payload = NULL;
+
+	if (!port_obj || !kmsg || gb_ob_type_of(port_obj) != gb_alpc_port_type)
+		return STATUS_INVALID_HANDLE;
+	port = port_obj;
+	dst = gb_alpc_target_inbox_for_port(port);
+	if (!dst)
+		return GB_STATUS_PORT_DISCONNECTED;
+
+	memcpy(&pm, kmsg, sizeof(pm));
+	if (pm.data_length > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN)
+		return STATUS_INVALID_PARAMETER;
+	if (pm.data_length > 0) {
+		payload = kmemdup((const u8 *)kmsg + GB_PORT_MESSAGE_LEN,
+				  pm.data_length, GFP_KERNEL);
+		if (!payload)
+			return STATUS_NO_MEMORY;
+	}
+
+	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+	if (!msg) {
+		kfree(payload);
+		return STATUS_NO_MEMORY;
+	}
+	msg->msg_id = gb_alpc_alloc_msg_id();
+	msg->callback_id = pm.callback_id;
+	msg->msg_type = GB_LPC_DATAGRAM | (pm.type & 0x8000U);
+	if (port->conn) {
+		msg->conn_id = port->conn->id;
+		msg->conn = port->conn;
+		gb_alpc_conn_get(port->conn);
+		msg->port_context = (port->kind == GB_ALPC_CLIENT_COMM) ?
+				    READ_ONCE(port->conn->port_context) : 0;
+	}
+	gb_alpc_capture_sender(msg);
+	msg->data = payload;
+	msg->data_len = pm.data_length;
+	gb_alpc_inbox_push(dst, msg);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,
+					void *recv_msg, size_t *io_buf_len,
+					const LARGE_INTEGER *timeout)
+{
+	struct gb_alpc_port *port;
+	struct gb_alpc_inbox *dst;
+	struct gb_port_message_u pm;
+	struct gb_alpc_msg *msg;
+	struct gb_alpc_awaiting *aw;
+	struct gb_alpc_sync_waiter sw;
+	u8 *payload = NULL;
+	u32 new_id;
+	unsigned long wait_jiffies = msecs_to_jiffies(5000);
+	int wait_rc;
+
+	if (!port_obj || !send_msg || gb_ob_type_of(port_obj) != gb_alpc_port_type)
+		return STATUS_INVALID_HANDLE;
+	if (!recv_msg)
+		return gb_alpc_kernel_request_port(port_obj, send_msg);
+
+	if (timeout && timeout->QuadPart < 0) {
+		u64 rel_ms = div_u64((u64)(-timeout->QuadPart) + 9999ULL, 10000ULL);
+
+		wait_jiffies = msecs_to_jiffies((unsigned int)min_t(u64, rel_ms, 30000ULL));
+	}
+
+	port = port_obj;
+	dst = gb_alpc_target_inbox_for_port(port);
+	if (!dst)
+		return GB_STATUS_PORT_DISCONNECTED;
+
+	memcpy(&pm, send_msg, sizeof(pm));
+	if (pm.data_length > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN)
+		return STATUS_INVALID_PARAMETER;
+	if (pm.data_length > 0) {
+		payload = kmemdup((const u8 *)send_msg + GB_PORT_MESSAGE_LEN,
+				  pm.data_length, GFP_KERNEL);
+		if (!payload)
+			return STATUS_NO_MEMORY;
+	}
+
+	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+	aw = kzalloc(sizeof(*aw), GFP_KERNEL);
+	if (!msg || !aw) {
+		kfree(msg);
+		kfree(aw);
+		kfree(payload);
+		return STATUS_NO_MEMORY;
+	}
+
+	new_id = gb_alpc_alloc_msg_id();
+	msg->msg_id = new_id;
+	msg->callback_id = pm.callback_id;
+	msg->msg_type = GB_LPC_REQUEST | GB_LPC_CONTINUATION_REQUIRED | (pm.type & 0x8000U);
+	if (port->conn) {
+		msg->conn_id = port->conn->id;
+		msg->conn = port->conn;
+		gb_alpc_conn_get(port->conn);
+		msg->port_context = (port->kind == GB_ALPC_CLIENT_COMM) ?
+				    READ_ONCE(port->conn->port_context) : 0;
+	}
+	gb_alpc_capture_sender(msg);
+	msg->data = payload;
+	msg->data_len = pm.data_length;
+
+	aw->msg_id = new_id;
+	if (port->conn) {
+		aw->conn_id = port->conn->id;
+		aw->conn = port->conn;
+		gb_alpc_conn_get(port->conn);
+	}
+	if (msg->sender_proc && gb_ps_reference(msg->sender_proc))
+		aw->sender_proc = msg->sender_proc;
+	if (msg->sender_thread && gb_ps_reference(msg->sender_thread))
+		aw->sender_thread = msg->sender_thread;
+	if (msg->sender_token) {
+		gb_ob_reference(msg->sender_token);
+		aw->sender_token = msg->sender_token;
+	}
+
+	memset(&sw, 0, sizeof(sw));
+	INIT_LIST_HEAD(&sw.node);
+	sw.msg_id = new_id;
+	init_waitqueue_head(&sw.wq);
+
+	mutex_lock(&gb_alpc_lock);
+	list_add_tail(&aw->node, &gb_alpc_awaiting_list);
+	list_add_tail(&sw.node, &gb_alpc_sync_waiters);
+	mutex_unlock(&gb_alpc_lock);
+
+	gb_alpc_inbox_push(dst, msg);
+
+	wait_rc = wait_event_interruptible_timeout(sw.wq,
+						   READ_ONCE(sw.done) ||
+						   gb_w32_current_frame_aborted(),
+						   wait_jiffies);
+	mutex_lock(&gb_alpc_lock);
+	list_del_init(&sw.node);
+	mutex_unlock(&gb_alpc_lock);
+
+	if (wait_rc <= 0 || !sw.reply) {
+		if (sw.reply)
+			gb_alpc_msg_free(sw.reply);
+		return wait_rc < 0 ? GB_STATUS_KERNEL_APC : STATUS_TIMEOUT;
+	}
+
+	{
+		struct gb_port_message_u rpm;
+		size_t total = GB_PORT_MESSAGE_LEN + sw.reply->data_len;
+		size_t cap = (io_buf_len && *io_buf_len >= GB_PORT_MESSAGE_LEN) ?
+			     *io_buf_len : GB_MAX_PORT_MESSAGE_TOTAL;
+		size_t copy_data = sw.reply->data_len;
+
+		if (total > cap) {
+			if (io_buf_len)
+				*io_buf_len = total;
+			gb_alpc_msg_free(sw.reply);
+			return STATUS_BUFFER_TOO_SMALL;
+		}
+		memset(&rpm, 0, sizeof(rpm));
+		rpm.data_length = (u16)copy_data;
+		rpm.total_length = (u16)total;
+		rpm.type = (u16)sw.reply->msg_type;
+		rpm.unique_process = sw.reply->sender_pid;
+		rpm.unique_thread = sw.reply->sender_tid;
+		rpm.message_id = sw.reply->msg_id;
+		rpm.callback_id = sw.reply->callback_id;
+		memcpy(recv_msg, &rpm, sizeof(rpm));
+		if (copy_data > 0 && sw.reply->data)
+			memcpy((u8 *)recv_msg + GB_PORT_MESSAGE_LEN,
+			       sw.reply->data, copy_data);
+		if (io_buf_len)
+			*io_buf_len = total;
+		gb_alpc_msg_free(sw.reply);
+	}
+	return STATUS_SUCCESS;
 }

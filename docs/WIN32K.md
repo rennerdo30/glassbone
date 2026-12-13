@@ -73,7 +73,25 @@ the real drivers of the set.
    `0x1000+` syscall forwarding. Verified with `samples/w32_services` (live `NtGdiInit`,
    `NtGdiCreateSolidBrush`, `NtGdiCreateBitmap`, `NtGdiDeleteObjectApp`, `NtUserGetThreadState`)
    and unmodified Windows 11 `win32u.dll` under `gbexec`.
-4. **Next** — `csrss.exe`/`winsrv` session init (`NtUserInitialize`, `CsrClientConnectToServer` ->
-   `NtUserProcessConnect` for unmodified `user32.dll`/`gdi32.dll`), `KeUserModeCallback` round-trip,
-   window creation, and the message loop.
-5. Display output: dxgkrnl + display driver, presented on Wayland.
+4. **Done** — Full 18-driver Win32k + WDDM closure (`cng.sys`, `win32k.sys`, `win32kbase.sys`,
+   `win32kfull.sys`, `win32kbase_rs.sys`, `dxgkrnl.sys`, `dxgmms2.sys`, `cdd.dll`,
+   `BasicDisplay.sys`, `BasicRender.sys`) with PnP `AddDevice`/`IRP_MN_START_DEVICE` and
+   `NtUserInitialize` (`0x14a9`) returning `STATUS_SUCCESS`; live unmodified Windows 11
+   `csrss.exe` + `csrsrv.dll` + `basesrv.dll` + `winsrv.dll` + `winsrvext.dll` creating
+   `\Windows\ApiPort` and `\Windows\SbApiPort`, attaching sessions (`SbCreateSession`), and
+   connecting unmodified `user32.dll` + `gdi32.dll` + `gdi32full.dll` + `win32u.dll` via
+   `CsrClientConnectToServer` -> `NtUserProcessConnect`; full `KeUserModeCallback` ->
+   `ntdll!KiUserCallbackDispatcher` -> `PEB->KernelCallbackTable` -> `NtCallbackReturn`
+   round-trip over a warm `gb_w32` kthread pool with clean abort/unwind on exit and `rmmod`;
+   real `WindowStation` (`WinSta0`), `Desktop` (`Default`, mapped desktop heap into client
+   processes, `#32769` desktop window and `HWND_MESSAGE`), `RawInputThread`, `DesktopThread`,
+   `IoCompletion`/`QueueObject` dispatcher waking, `ObFindHandleForObject`, and `KDPC` x64 ABI
+   alignment. Verified live on Linux 7.3.8 with unmodified Windows 11 `user32.dll`/`gdi32.dll`:
+   `GetSystemMetrics` (`1024x768`), `CreateSolidBrush`, `CreateRectRgn`/`GetRgnBox`,
+   `CreateCompatibleDC`, `CreateWindowStationW`/`SetProcessWindowStation`,
+   `CreateDesktopW`/`SetThreadDesktop`, `RegisterClassExW`, `CreateWindowExW` (`WM_NCCREATE` +
+   `WM_CREATE` via `KeUserModeCallback`), `SendMessageW`, `GetWindowRect`,
+   `PostMessageW`/`GetMessageW`/`DispatchMessageW`/`PostQuitMessage`, `DestroyWindow`
+   (`WM_DESTROY`), all 13 `samples/*_services` suites, 2x live 7/7 Windows 11 service chains,
+   and clean `rmmod glassbone` with zero warnings or kernel oopses.
+5. **Next** — Display output: dxgkrnl + display driver, presented on Wayland.

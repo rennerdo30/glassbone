@@ -578,31 +578,64 @@ NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULON
 {
 	struct gb_ob_object *o;
 	int index = gb_ob_type_index(type);
+	WCHAR *rbuf = NULL;
+	size_t rchars = 0;
 
 	if (index < 0 || !out)
 		return STATUS_INVALID_PARAMETER;
 	*out = NULL;
-	if (root)
-		return STATUS_NOT_SUPPORTED; /* relative names arrive with the handle-based callers */
+	if (root && name && name->Length && name->Buffer && name->Buffer[0] != '\\') {
+		PVOID root_obj = NULL;
+		UNICODE_STRING rname;
+		NTSTATUS rst;
+
+		rst = gb_ob_reference_by_handle(root, NULL, &root_obj, NULL);
+		if (!NT_SUCCESS(rst))
+			return rst;
+		rbuf = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+		if (!rbuf) {
+			gb_ob_dereference(root_obj);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		rst = gb_ob_query_name(root_obj, &rname, rbuf, GB_OB_MAX_NAME);
+		gb_ob_dereference(root_obj);
+		if (!NT_SUCCESS(rst)) {
+			kfree(rbuf);
+			return rst;
+		}
+		rchars = rname.Length / sizeof(WCHAR);
+	}
 	o = gb_ob_alloc((unsigned int)index, body_size);
-	if (!o)
+	if (!o) {
+		kfree(rbuf);
 		return STATUS_INSUFFICIENT_RESOURCES;
+	}
 	o->attributes = attributes;
 	if (name && name->Length) {
 		/* Captured until ObInsertObject puts it into the namespace */
 		size_t chars = name->Length / sizeof(WCHAR);
+		bool need_sep = rchars > 0 && rbuf[rchars - 1] != '\\';
+		size_t total = rchars + (need_sep ? 1 : 0) + chars;
 
-		o->name_buf = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
+		o->name_buf = kmalloc_array(total + 1, sizeof(WCHAR), GFP_KERNEL);
 		if (!o->name_buf) {
+			kfree(rbuf);
 			gb_ob_dereference(o->body);
 			return STATUS_INSUFFICIENT_RESOURCES;
 		}
-		memcpy(o->name_buf, name->Buffer, chars * sizeof(WCHAR));
-		o->name_buf[chars] = 0;
+		if (rchars) {
+			memcpy(o->name_buf, rbuf, rchars * sizeof(WCHAR));
+			if (need_sep)
+				o->name_buf[rchars] = '\\';
+		}
+		memcpy(o->name_buf + rchars + (need_sep ? 1 : 0),
+		       name->Buffer, chars * sizeof(WCHAR));
+		o->name_buf[total] = 0;
 		o->name_info.Name.Buffer = o->name_buf;
-		o->name_info.Name.Length = (USHORT)(chars * sizeof(WCHAR));
-		o->name_info.Name.MaximumLength = (USHORT)((chars + 1) * sizeof(WCHAR));
+		o->name_info.Name.Length = (USHORT)(total * sizeof(WCHAR));
+		o->name_info.Name.MaximumLength = (USHORT)((total + 1) * sizeof(WCHAR));
 	}
+	kfree(rbuf);
 	if (attributes & GB_OBJ_KERNEL_HANDLE)
 		o->header[GB_OB_HEADER_FLAGS] |= GB_OB_FLAG_KERNEL_OBJECT;
 	gb_ob_type_count_add(&gb_ob_types[index], GB_OBT_OBJECTS, GB_OBT_HW_OBJECTS, 1);
@@ -971,6 +1004,53 @@ void gb_ob_free_handle_table_memory(void *table)
 	kfree(t);
 }
 
+bool gb_ob_find_handle_for_object(PEPROCESS process, PVOID object, POBJECT_TYPE type,
+				  ULONG match_attrs, ACCESS_MASK match_access,
+				  PHANDLE out_handle)
+{
+	struct gb_ob_handle_table *t;
+	bool kernel = false;
+	unsigned long flags;
+	size_t i;
+
+	if (out_handle)
+		*out_handle = NULL;
+	if (!process)
+		process = gb_ps_current_process();
+	if (!process || process == gb_ps_system_process()) {
+		t = gb_ob_kernel_table;
+		kernel = true;
+	} else {
+		t = gb_ps_process_handle_table(process, NULL);
+	}
+	if (!t)
+		return false;
+
+	spin_lock_irqsave(&t->lock, flags);
+	if (!t->dead) {
+		for (i = 0; i < t->count; i++) {
+			struct gb_ob_handle_entry *e = &t->entries[i];
+
+			if (!e->object)
+				continue;
+			if (object && e->object != object)
+				continue;
+			if (type && gb_ob_type_of(e->object) != type)
+				continue;
+			if (match_attrs && (e->attributes & match_attrs) != match_attrs)
+				continue;
+			if (match_access && (e->access & match_access) != match_access)
+				continue;
+			if (out_handle)
+				*out_handle = gb_ob_handle_value(i, kernel);
+			spin_unlock_irqrestore(&t->lock, flags);
+			return true;
+		}
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return false;
+}
+
 /* ---- Entries for objects gbexec still implements (docs/KERNEL.md, K1) ---- */
 
 /* Every such entry refers to this one permanent object of type GlassboneUserObject. */
@@ -1192,6 +1272,7 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 		      PVOID *new_object, PHANDLE handle)
 {
 	struct gb_ob_object *o = gb_ob_of(object), *existing = NULL, *dir = NULL;
+	ULONG handle_attrs = o->attributes;
 	WCHAR *leaf = NULL;
 	size_t leaf_chars = 0;
 	NTSTATUS st = STATUS_SUCCESS, lookup;
@@ -1250,7 +1331,7 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 	kfree(leaf);
 
 	if (handle) {
-		NTSTATUS hs = gb_ob_create_handle(object, access, o->attributes, handle);
+		NTSTATUS hs = gb_ob_create_handle(object, access, handle_attrs, handle);
 
 		if (hs) {
 			gb_ob_dereference(object);
@@ -1444,23 +1525,36 @@ static NTSTATUS NTAPI ob_ObCreateObject(KPROCESSOR_MODE probe_mode, POBJECT_TYPE
 					PVOID parse_context, ULONG body_size,
 					ULONG paged_charge, ULONG nonpaged_charge, PVOID *object)
 {
+	NTSTATUS st;
+
 	(void)probe_mode;
 	(void)owner_mode;
 	(void)parse_context;
 	(void)paged_charge;
 	(void)nonpaged_charge;
-	return gb_ob_create_object(type, attrs ? attrs->ObjectName : NULL,
-				   attrs ? attrs->Attributes : 0,
-				   attrs ? attrs->RootDirectory : NULL, body_size, object);
+	st = gb_ob_create_object(type, attrs ? attrs->ObjectName : NULL,
+				 attrs ? attrs->Attributes : 0,
+				 attrs ? attrs->RootDirectory : NULL, body_size, object);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ObCreateObject(type=%px, root=%px, sz=%u) -> 0x%08x obj=%px\n",
+			type, attrs ? attrs->RootDirectory : NULL, body_size,
+			(u32)st, object ? *object : NULL);
+	return st;
 }
 
 static NTSTATUS NTAPI ob_ObInsertObject(PVOID object, PVOID access_state, ACCESS_MASK access,
 					ULONG pointer_bias, PVOID *new_object, PHANDLE handle)
 {
+	NTSTATUS st;
+
 	(void)access_state;
 	if (!object || !gb_ob_is_object(object))
 		return STATUS_INVALID_PARAMETER;
-	return gb_ob_insert(object, access, pointer_bias, new_object, handle);
+	st = gb_ob_insert(object, access, pointer_bias, new_object, handle);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ObInsertObject(obj=%px) -> 0x%08x h=%px\n",
+			object, (u32)st, handle ? *handle : NULL);
+	return st;
 }
 
 static PVOID NTAPI ob_ObQueryNameInfo(PVOID object)
@@ -1510,7 +1604,8 @@ int gb_ob_init(void)
 {
 	static const WCHAR *const dirs[] = {
 		L"\\Device", L"\\Driver", L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
-		L"\\Callback", L"\\Security", L"\\ArcName",
+		L"\\Callback", L"\\Security", L"\\ArcName", L"\\Sessions", L"\\BaseNamedObjects",
+		L"\\UMDFCommunicationPorts",
 	};
 	struct gb_ob_native_procs dir_procs = { 0 };
 	struct gb_ob_object *root;
@@ -1553,7 +1648,9 @@ int gb_ob_init(void)
 		if (gb_ob_make_dir(dirs[i], NULL))
 			goto nomem;
 	if (gb_ob_make_link(L"\\??", L"\\GLOBAL??") ||
-	    gb_ob_make_link(L"\\DosDevices", L"\\??"))
+	    gb_ob_make_link(L"\\DosDevices", L"\\??") ||
+	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1"))
 		goto nomem;
 	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
 	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &dir_procs,
@@ -1759,6 +1856,27 @@ static void gb_ob_init_dir_body(PVOID body, const void *ctx)
 	gb_ob_dir_init(body);
 }
 
+NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
+				       POBJECT_ATTRIBUTES oa)
+{
+	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
+				     oa->ObjectName : NULL;
+	ULONG attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	HANDLE root = oa ? oa->RootDirectory : NULL;
+	PVOID body = NULL;
+	NTSTATUS st;
+
+	if (!dir_h)
+		return STATUS_INVALID_PARAMETER;
+	*dir_h = NULL;
+	st = gb_ob_create_object(gb_ob_directory_type, name, attrs, root,
+				 sizeof(struct gb_ob_dir), &body);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ob_dir_init(body);
+	return gb_ob_insert(body, access ? access : 0x000F000FU, 0, NULL, dir_h);
+}
+
 /* NtCreateDirectoryObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
 NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a)
 {
@@ -1807,6 +1925,103 @@ NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a)
 	}
 	kfree(buf);
 	return st;
+}
+
+NTSTATUS gb_ob_open_symlink_kernel(PHANDLE link_h, ACCESS_MASK access,
+				   POBJECT_ATTRIBUTES oa)
+{
+	const UNICODE_STRING *name;
+	ULONG attrs;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!link_h)
+		return STATUS_INVALID_PARAMETER;
+	*link_h = NULL;
+	if (!oa || !oa->ObjectName || oa->ObjectName->Length == 0)
+		return STATUS_OBJECT_NAME_INVALID;
+	name = oa->ObjectName;
+	attrs = oa->Attributes | GB_OBJ_KERNEL_HANDLE | GB_OBJ_OPENLINK;
+	if (oa->RootDirectory) {
+		PVOID root_obj = NULL;
+		WCHAR *rbuf = NULL, *full = NULL;
+		UNICODE_STRING root_us, full_us;
+		size_t rchars, nchars, total;
+		bool need_sep;
+
+		st = gb_ob_reference_by_handle(oa->RootDirectory, NULL, &root_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		rbuf = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+		if (!rbuf) {
+			gb_ob_dereference(root_obj);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memset(&root_us, 0, sizeof(root_us));
+		st = gb_ob_query_name(root_obj, &root_us, rbuf, GB_OB_MAX_NAME);
+		gb_ob_dereference(root_obj);
+		if (!NT_SUCCESS(st)) {
+			kfree(rbuf);
+			return st;
+		}
+		rchars = root_us.Length / sizeof(WCHAR);
+		nchars = name->Length / sizeof(WCHAR);
+		need_sep = (rchars > 0 && rbuf[rchars - 1] != '\\' &&
+			    nchars > 0 && name->Buffer[0] != '\\');
+		total = rchars + (need_sep ? 1 : 0) + nchars;
+		full = kmalloc_array(total + 1, sizeof(WCHAR), GFP_KERNEL);
+		if (!full) {
+			kfree(rbuf);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memcpy(full, rbuf, rchars * sizeof(WCHAR));
+		if (need_sep)
+			full[rchars] = '\\';
+		memcpy(full + rchars + (need_sep ? 1 : 0), name->Buffer, nchars * sizeof(WCHAR));
+		full[total] = 0;
+		kfree(rbuf);
+		full_us.Length = (USHORT)(total * sizeof(WCHAR));
+		full_us.MaximumLength = (USHORT)((total + 1) * sizeof(WCHAR));
+		full_us.Buffer = full;
+		st = gb_ob_reference_by_name(&full_us, attrs, gb_ob_symlink_type, &obj);
+		kfree(full);
+	} else {
+		st = gb_ob_reference_by_name(name, attrs, gb_ob_symlink_type, &obj);
+	}
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(obj, access ? access : 0x000F0001U, attrs, link_h);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+NTSTATUS gb_ob_query_symlink_kernel(HANDLE link_h, PUNICODE_STRING target,
+				    PULONG ret_len)
+{
+	struct gb_ob_symlink *sl;
+	PVOID object = NULL;
+	ULONG needed;
+	NTSTATUS st;
+
+	if (!target)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_ob_reference_by_handle(link_h, gb_ob_symlink_type, &object, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	sl = object;
+	needed = sl->target.Length + sizeof(WCHAR);
+	if (ret_len)
+		*ret_len = needed;
+	if (!target->Buffer || target->MaximumLength < sl->target.Length) {
+		gb_ob_dereference(object);
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	memcpy(target->Buffer, sl->target.Buffer, sl->target.Length);
+	if (target->MaximumLength >= needed)
+		target->Buffer[sl->target.Length / sizeof(WCHAR)] = 0;
+	target->Length = sl->target.Length;
+	gb_ob_dereference(object);
+	return STATUS_SUCCESS;
 }
 
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a)

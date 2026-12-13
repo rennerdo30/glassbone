@@ -49,6 +49,8 @@ struct gb_ke_thread {
 };
 
 int  gb_ke_init(void);
+void gb_ke_begin_unload(void);
+bool gb_ke_is_unloading(void);
 void gb_ke_exit(void);
 int  gb_ke_obj_init(void);
 void gb_ke_obj_exit(void);
@@ -93,6 +95,8 @@ void gb_ke_initialize_timer(PKTIMER timer, u32 type);
 void gb_ke_signal_object(DISPATCHER_HEADER *object);
 /* Clears an object's signal state (a timer being set again). */
 void gb_ke_unsignal_object(DISPATCHER_HEADER *object);
+/* Atomically updates SignalState and satisfies waits if > 0 without IOCP recursion. */
+void gb_ke_update_signal_state(DISPATCHER_HEADER *object, LONG state);
 
 /* Whether an object is signaled for the calling thread (KeReadState*). */
 LONG gb_ke_read_state(DISPATCHER_HEADER *object);

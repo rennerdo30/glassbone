@@ -137,6 +137,7 @@ typedef union _LARGE_INTEGER {
 #define SynchronizationEvent            1
 #define MutantObject                    2
 #define ProcessObject                   3
+#define QueueObject                     4
 #define SemaphoreObject                 5
 #define ThreadObject                    6
 #define TimerNotificationObject         8
@@ -196,13 +197,40 @@ typedef union _LARGE_INTEGER {
 #define IRP_MJ_DEVICE_CONTROL           0x0E
 #define IRP_MJ_INTERNAL_DEVICE_CONTROL  0x0F
 #define IRP_MJ_CLEANUP                  0x12
+#define IRP_MJ_POWER                    0x16
+#define IRP_MJ_SYSTEM_CONTROL           0x17
 #define IRP_MJ_PNP                      0x1B
 #define IRP_MJ_MAXIMUM_FUNCTION         0x1B
+
+/* IRP_MJ_PNP minor function codes */
+#define IRP_MN_START_DEVICE                  0x00
+#define IRP_MN_QUERY_REMOVE_DEVICE           0x01
+#define IRP_MN_REMOVE_DEVICE                 0x02
+#define IRP_MN_STOP_DEVICE                   0x04
+#define IRP_MN_QUERY_DEVICE_RELATIONS        0x07
+#define IRP_MN_QUERY_INTERFACE               0x08
+#define IRP_MN_QUERY_CAPABILITIES            0x09
+#define IRP_MN_QUERY_RESOURCES               0x0A
+#define IRP_MN_QUERY_RESOURCE_REQUIREMENTS   0x0B
+#define IRP_MN_QUERY_DEVICE_TEXT             0x0C
+#define IRP_MN_FILTER_RESOURCE_REQUIREMENTS  0x0D
+#define IRP_MN_QUERY_ID                      0x13
+#define IRP_MN_QUERY_PNP_DEVICE_STATE        0x14
+#define IRP_MN_QUERY_BUS_INFORMATION         0x15
+#define IRP_MN_SURPRISE_REMOVAL              0x17
+
+/* IO_STACK_LOCATION Control flags */
+#define SL_PENDING_RETURNED                  0x01
+#define SL_INVOKE_ON_CANCEL                  0x20
+#define SL_INVOKE_ON_SUCCESS                 0x40
+#define SL_INVOKE_ON_ERROR                   0x80
 
 /* Device flags */
 #define DO_BUFFERED_IO                  0x00000004U
 #define DO_DIRECT_IO                    0x00000010U
 #define DO_DEVICE_INITIALIZING          0x00000080U
+#define DO_BUS_ENUMERATED_DEVICE        0x00001000U
+#define DO_POWER_PAGABLE                0x00002000U
 
 /* Pool flags (NT 10.0 ExAllocatePool2) */
 #define POOL_FLAG_NON_PAGED             0x0000000000000040ULL
@@ -333,6 +361,7 @@ typedef struct _IRP {
 		LIST_ENTRY         ListEntry;
 		PIO_STACK_LOCATION CurrentStackLocation;
 		PVOID              OriginalFileObject;
+		PVOID              _pad_tail;
 	} Tail;
 } IRP, *PIRP;
 
@@ -350,9 +379,29 @@ typedef NTSTATUS (NTAPI *PDRIVER_DISPATCH)(
 	PIRP Irp
 );
 
+typedef struct _DEVOBJ_EXTENSION {
+	int16_t  Type;
+	USHORT   Size;
+	uint32_t _pad0;
+	struct _DEVICE_OBJECT *DeviceObject;
+	ULONG    PowerFlags;
+	uint32_t _pad1;
+	PVOID    Dope;
+	ULONG    ExtensionFlags;
+	uint32_t _pad2;
+	PVOID    DeviceNode;
+	struct _DEVICE_OBJECT *AttachedTo;
+	LONG     StartIoCount;
+	LONG     StartIoKey;
+	ULONG    StartIoFlags;
+	uint32_t _pad3;
+	PVOID    Vpb;
+	uint8_t  _nt_tail[0xB0]; /* pad to 0x100 bytes for full Windows 11 DEVOBJ_EXTENSION */
+} DEVOBJ_EXTENSION, *PDEVOBJ_EXTENSION;
+
 /*
  * Clean-room x86_64 DEVICE_OBJECT matching standard NT 10.0 field layout
- * for WDM drivers accessing DriverObject, NextDevice, Flags, DeviceExtension.
+ * (including DeviceObjectExtension at +0x138).
  */
 typedef struct _DEVICE_OBJECT {
 	int16_t  Type;
@@ -370,6 +419,9 @@ typedef struct _DEVICE_OBJECT {
 	ULONG    DeviceType;
 	CCHAR    StackSize;
 	uint8_t  _pad[3];
+	uint8_t  _nt_reserved[0xE8];
+	PDEVOBJ_EXTENSION DeviceObjectExtension;
+	PVOID    Reserved;
 	/* Glassbone private tail (invisible to drivers) */
 	void    *gb_private;
 } DEVICE_OBJECT, *PDEVICE_OBJECT;
@@ -382,6 +434,22 @@ typedef struct _DEVICE_OBJECT {
  *   +0x58 DriverInit, +0x60 DriverStartIo, +0x68 DriverUnload,
  *   +0x70 MajorFunction[28]
  */
+typedef NTSTATUS (NTAPI *PDRIVER_ADD_DEVICE)(
+	struct _DRIVER_OBJECT *DriverObject,
+	PDEVICE_OBJECT PhysicalDeviceObject
+);
+
+typedef struct _DRIVER_EXTENSION {
+	struct _DRIVER_OBJECT *DriverObject;
+	PDRIVER_ADD_DEVICE     AddDevice;
+	ULONG                  Count;
+	uint32_t               _pad0;
+	UNICODE_STRING         ServiceKeyName;
+	PVOID                  ClientDriverExtension;
+	PVOID                  FsFilterCallbacks;
+	uint8_t                _nt_tail[0xC8]; /* pad to 0x100 bytes */
+} DRIVER_EXTENSION, *PDRIVER_EXTENSION;
+
 typedef struct _DRIVER_OBJECT {
 	int16_t          Type;
 	USHORT           Size;
@@ -393,7 +461,7 @@ typedef struct _DRIVER_OBJECT {
 	ULONG            DriverSize;
 	uint32_t         _pad2;
 	PVOID            DriverSection;
-	PVOID            DriverExtension;
+	PDRIVER_EXTENSION DriverExtension;
 	UNICODE_STRING   DriverName;
 	PUNICODE_STRING  HardwareDatabase;
 	PVOID            FastIoDispatch;
@@ -407,14 +475,19 @@ typedef struct _DRIVER_OBJECT {
 
 /* Sanity checks on critical x64 NT 10.0 ABI offsets */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(DRIVER_EXTENSION, AddDevice) == 0x08, "DRIVER_EXTENSION.AddDevice offset");
+_Static_assert(offsetof(DRIVER_EXTENSION, ServiceKeyName) == 0x18, "DRIVER_EXTENSION.ServiceKeyName offset");
 _Static_assert(offsetof(DRIVER_OBJECT, DeviceObject) == 0x08, "DRIVER_OBJECT.DeviceObject offset");
 _Static_assert(offsetof(DRIVER_OBJECT, DriverStart) == 0x18, "DRIVER_OBJECT.DriverStart offset");
+_Static_assert(offsetof(DRIVER_OBJECT, DriverExtension) == 0x30, "DRIVER_OBJECT.DriverExtension offset");
 _Static_assert(offsetof(DRIVER_OBJECT, DriverName) == 0x38, "DRIVER_OBJECT.DriverName offset");
 _Static_assert(offsetof(DRIVER_OBJECT, DriverUnload) == 0x68, "DRIVER_OBJECT.DriverUnload offset");
 _Static_assert(offsetof(DRIVER_OBJECT, MajorFunction) == 0x70, "DRIVER_OBJECT.MajorFunction offset");
 _Static_assert(offsetof(DEVICE_OBJECT, DriverObject) == 0x08, "DEVICE_OBJECT.DriverObject offset");
 _Static_assert(offsetof(DEVICE_OBJECT, Flags) == 0x30, "DEVICE_OBJECT.Flags offset");
 _Static_assert(offsetof(DEVICE_OBJECT, DeviceExtension) == 0x40, "DEVICE_OBJECT.DeviceExtension offset");
+_Static_assert(offsetof(DEVICE_OBJECT, DeviceObjectExtension) == 0x138, "DEVICE_OBJECT.DeviceObjectExtension offset");
+_Static_assert(offsetof(DEVOBJ_EXTENSION, AttachedTo) == 0x30, "DEVOBJ_EXTENSION.AttachedTo offset");
 _Static_assert(offsetof(IRP, AssociatedIrp) == 0x18, "IRP.AssociatedIrp offset");
 _Static_assert(offsetof(IRP, IoStatus) == 0x30, "IRP.IoStatus offset");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters) == 0x08, "IO_STACK_LOCATION.Parameters offset");
@@ -569,7 +642,7 @@ typedef void (NTAPI *PKDEFERRED_ROUTINE)(
 typedef struct _KDPC {
 	ULONG              TargetInfoAsUlong;
 	ULONG              _pad0;
-	LIST_ENTRY         DpcListEntry;
+	PVOID              DpcListEntry;      /* SINGLE_LIST_ENTRY (8 bytes on x64) */
 	ULONG_PTR          ProcessorHistory;
 	PKDEFERRED_ROUTINE DeferredRoutine;
 	PVOID              DeferredContext;
@@ -577,6 +650,7 @@ typedef struct _KDPC {
 	PVOID              SystemArgument2;
 	PVOID              DpcData;
 } KDPC;
+_Static_assert(sizeof(KDPC) == 0x40, "KDPC must match Windows x64 ABI (64 bytes)");
 
 typedef struct _KTIMER {
 	DISPATCHER_HEADER Header;

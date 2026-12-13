@@ -81,6 +81,9 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
 				   ACCESS_MASK *granted);
 NTSTATUS gb_ob_close_handle(HANDLE handle);
+bool     gb_ob_find_handle_for_object(PEPROCESS process, PVOID object, POBJECT_TYPE type,
+				      ULONG match_attrs, ACCESS_MASK match_access,
+				      PHANDLE out_handle);
 bool     gb_ob_is_kernel_handle(HANDLE handle);
 /* The object of the entries gbexec owns (objects it still implements, docs/KERNEL.md) */
 bool     gb_ob_is_gbexec_object(PVOID object);
@@ -100,6 +103,12 @@ int gb_ob_handle_ioctl(struct gb_handle_op *op);
 NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 				 POBJECT_TYPE type, PVOID *object);
 NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars);
+NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
+				       POBJECT_ATTRIBUTES oa);
+NTSTATUS gb_ob_open_symlink_kernel(PHANDLE link_h, ACCESS_MASK access,
+				   POBJECT_ATTRIBUTES oa);
+NTSTATUS gb_ob_query_symlink_kernel(HANDLE link_h, PUNICODE_STRING target,
+				    PULONG ret_len);
 
 /* User-mode create/open service helpers (for kernel object types) */
 NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,

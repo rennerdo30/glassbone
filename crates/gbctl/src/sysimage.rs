@@ -115,7 +115,23 @@ struct ImageDirs {
 impl ImageDirs {
     fn scan(system32: &Path) -> Result<Self, String> {
         let mut files = HashMap::new();
-        // drivers first, so a System32 file of the same name wins.
+        // Lowest priority: DriverStore\FileRepository\* (inbox WDDM drivers like BasicDisplay.sys, BasicRender.sys).
+        let repo = system32.join("DriverStore").join("FileRepository");
+        if let Ok(rd) = fs::read_dir(&repo) {
+            for pkg in rd.flatten() {
+                if let Ok(inner) = fs::read_dir(pkg.path()) {
+                    for ent in inner.flatten() {
+                        if let Some(name) = ent.file_name().to_str() {
+                            let low = name.to_ascii_lowercase();
+                            if low.ends_with(".sys") || low.ends_with(".dll") {
+                                files.entry(low).or_insert_with(|| ent.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // drivers next, then System32, so a System32 file of the same name wins.
         for dir in [system32.join("drivers"), system32.to_path_buf()] {
             let rd = fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
             for ent in rd.flatten() {
@@ -181,7 +197,12 @@ fn collect(
         }
         collect(&target, dirs, apisets, seen, out)?;
     }
-    out.order.push((key, raw));
+    let disk_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&key)
+        .to_string();
+    out.order.push((disk_name, raw));
     Ok(())
 }
 
@@ -227,9 +248,9 @@ pub fn cmd_load_system_image(system32: &str, image: &str, with: &[String]) -> Re
                 image_size: raw.len() as u32,
                 // The root is started; images loaded because they are imported get
                 // DllInitialize, as MmLoadSystemImage does; run-time loaded ones nothing.
-                flags: if *name == root {
+                flags: if name.eq_ignore_ascii_case(&root) {
                     GB_IMAGE_CALL_DRIVER_ENTRY
-                } else if runtime_loaded.contains(name) {
+                } else if runtime_loaded.contains(&name.to_ascii_lowercase()) {
                     0
                 } else {
                     GB_IMAGE_CALL_DLL_INITIALIZE

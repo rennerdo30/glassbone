@@ -125,9 +125,15 @@ static void NTAPI ps_PsSetProcessWindowStation(PEPROCESS process, PVOID window_s
 	WRITE_ONCE(F(process, L.eprocess_win32_window_station, PVOID), window_station);
 }
 
+static PVOID NTAPI ps_PsGetProcessDxgProcess(PEPROCESS process)
+{
+	return gb_ps_is_process(process) ? READ_ONCE(F(process, L.eprocess_dxg_process, PVOID)) : NULL;
+}
+
 static void NTAPI ps_PsSetProcessDxgProcess(PEPROCESS process, PVOID dxg_process)
 {
-	WRITE_ONCE(F(process, L.eprocess_dxg_process, PVOID), dxg_process);
+	if (gb_ps_is_process(process))
+		WRITE_ONCE(F(process, L.eprocess_dxg_process, PVOID), dxg_process);
 }
 
 /* ---- Process identity ---- */
@@ -389,6 +395,7 @@ static const struct nt_export_entry gb_ps_exports[] = {
 	{ "PsSetProcessWin32Process",           (void *)ps_PsSetProcessWin32Process },
 	{ "PsGetProcessWin32WindowStation",     (void *)ps_PsGetProcessWin32WindowStation },
 	{ "PsSetProcessWindowStation",          (void *)ps_PsSetProcessWindowStation },
+	{ "PsGetProcessDxgProcess",             (void *)ps_PsGetProcessDxgProcess },
 	{ "PsSetProcessDxgProcess",             (void *)ps_PsSetProcessDxgProcess },
 	{ "PsGetProcessSequenceNumber",         (void *)ps_PsGetProcessSequenceNumber },
 	{ "PsGetProcessStartKey",               (void *)ps_PsGetProcessStartKey },

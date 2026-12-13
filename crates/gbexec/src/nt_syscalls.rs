@@ -3195,15 +3195,21 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         return st_v;
     }
 
-    // Windows Named Pipe File System (NPFS) root open:
-    // \Device\NamedPipe\, \??\PIPE\, \DosDevices\pipe\, \Global??\pipe\, \\.\pipe\
+    // Windows Named Pipe File System (NPFS) root and directory open/create:
+    // \Device\NamedPipe\, \Device\NamedPipe\Sessions\...\AppContainerNamedObjects, etc.
     let lower_name = raw_name.to_ascii_lowercase();
     let trimmed_npfs = lower_name.trim_end_matches('\\');
+    let is_npfs_dir = (create_opts & 0x0000_0001) != 0
+        && (trimmed_npfs.starts_with("\\device\\namedpipe\\")
+            || trimmed_npfs.starts_with("\\??\\pipe\\")
+            || trimmed_npfs.starts_with("\\dosdevices\\pipe\\")
+            || trimmed_npfs.starts_with("\\global??\\pipe\\"));
     if trimmed_npfs == "\\device\\namedpipe"
         || trimmed_npfs == "\\??\\pipe"
         || trimmed_npfs == "\\dosdevices\\pipe"
         || trimmed_npfs == "\\global??\\pipe"
         || trimmed_npfs == "\\\\.\\pipe"
+        || is_npfs_dir
     {
         let h = alloc_handle(NtObject::NamedPipeRoot {
             dir_entries: Vec::new(),
@@ -7561,18 +7567,19 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
             STATUS_SUCCESS
         }
         24 => {
-            // ProcessSessionInformation (4 bytes: SessionId = 1, matching PEB->SessionId)
+            // ProcessSessionInformation (4 bytes, matching PEB->SessionId)
             if !ret_len.is_null() {
                 unsafe { *ret_len = 4 };
             }
             if out.is_null() || len < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4) };
+            let sid = crate::process_session_id();
+            unsafe { ptr::copy_nonoverlapping(sid.to_le_bytes().as_ptr(), out, 4) };
             STATUS_SUCCESS
         }
-        37 => {
-            // ProcessGroupInformation (class 0x25): array of USHORT processor group numbers ([0])
+        45 => {
+            // ProcessGroupInformation (class 0x2D): array of USHORT processor group numbers ([0])
             if !ret_len.is_null() {
                 unsafe { *ret_len = 2 };
             }
@@ -9104,19 +9111,22 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     if len < 16 + count * 24 {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let tebs = with_nt(|st| st.thread_tebs.clone());
-    if count < tebs.len() {
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
+    let mut tebs = with_nt(|st| st.thread_tebs.clone());
+    // Prefer the calling thread first so if a newly spawned worker thread has not yet
+    // bumped ntdll's LdrpActiveThreadCount, the caller and initialized threads still
+    // receive the new TLS vector/index within the caller's ThreadData[count] buffer.
+    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+    tebs.sort_by_key(|&(tid, _)| if tid == cur_tid { 0u8 } else { 1u8 });
+    let apply_n = count.min(tebs.len());
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-nt] ProcessTlsInformation(op={op}, count={count}, idx_or_prev={idx_or_prev}, live_threads={})",
+            "[gbexec-nt] ProcessTlsInformation(op={op}, count={count}, idx_or_prev={idx_or_prev}, live_threads={}, apply={apply_n})",
             tebs.len()
         );
     }
     let wow64 = crate::runtime::WOW64_MODE.load(Ordering::Relaxed) != 0;
-    for (i, &(tid, teb_addr)) in tebs.iter().enumerate() {
+    for (i, &(tid, teb_addr)) in tebs.iter().take(apply_n).enumerate() {
         let entry = unsafe { info.add(16 + i * 24) };
         let new_val = read_u64(entry, 0x08);
         let teb = teb_addr as *mut u8;
@@ -9188,7 +9198,7 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
         }
     }
     // Zero out any extra unused entries
-    for i in tebs.len()..count {
+    for i in apply_n..count {
         let entry = unsafe { info.add(16 + i * 24) };
         write_u32(entry, 0x00, 0);
         write_u64(entry, 0x08, 0);
@@ -14109,9 +14119,20 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        // Directory objects are name-only here (their contents live in the subsystems that
-        // own them), so creating one and opening one are the same operation.
         "NtOpenDirectoryObject" | "NtCreateDirectoryObject" | "NtCreateDirectoryObjectEx" => {
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                let st = crate::runtime::kernel_service_call(id, args);
+                if st >= 0 || name != "NtOpenDirectoryObject" {
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-ob] kernel {name}('{raw}') -> {st:#x}"
+                        );
+                    }
+                    return st;
+                }
+            }
             let out_h = args[0] as *mut u64;
             let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -14124,19 +14145,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtQueryDirectoryObject" => {
-            // (DirectoryHandle, Buffer, Length, ReturnSingleEntry, RestartScan, Context,
-            //  ReturnLength). gbexec's namespace keeps no enumerable objects in directories
-            // (no driver or file-system objects under \Driver and \FileSystem), so every
-            // directory lists empty.
             const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
-            let context = args[5] as *mut u32;
-            let ret_len = args[6] as *mut u32;
-            let Some(dir) = with_nt(|st| match st.handles.get(&args[0]) {
+            let legacy_dir = with_nt(|st| match st.handles.get(&args[0]) {
                 Some(NtObject::NamedDirectory(s)) => Some(s.clone()),
                 _ => None,
-            }) else {
+            });
+            if legacy_dir.is_none()
+                && let Some(id) = crate::runtime::kernel_service(name)
+            {
+                return crate::runtime::kernel_service_call(id, args);
+            }
+            let Some(dir) = legacy_dir else {
                 return STATUS_INVALID_HANDLE;
             };
+            let context = args[5] as *mut u32;
+            let ret_len = args[6] as *mut u32;
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -14153,7 +14176,27 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_NO_MORE_ENTRIES
         }
+        "NtCreateSymbolicLinkObject" => match crate::runtime::kernel_service(name) {
+            Some(id) => {
+                let st = crate::runtime::kernel_service_call(id, args);
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-ob] kernel NtCreateSymbolicLinkObject('{raw}') -> {st:#x}"
+                    );
+                }
+                st
+            }
+            None => STATUS_NOT_IMPLEMENTED,
+        },
         "NtOpenSymbolicLinkObject" => {
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                let st = crate::runtime::kernel_service_call(id, args);
+                if st >= 0 {
+                    return st;
+                }
+            }
             let out_h = args[0] as *mut u64;
             let (root_h, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
             let root_name = with_nt(|st| match st.handles.get(&root_h) {
@@ -14183,12 +14226,18 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtQuerySymbolicLinkObject" => {
             let h = args[0];
+            let legacy = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::SymLink(s)) => Some(s.clone()),
+                _ => None,
+            });
+            if legacy.is_none()
+                && let Some(id) = crate::runtime::kernel_service(name)
+            {
+                return crate::runtime::kernel_service_call(id, args);
+            }
             let out = args[1] as *mut UnicodeString;
             let ret_len = args[2] as *mut u32;
-            let link_name = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::SymLink(s)) => s.clone(),
-                _ => String::new(),
-            });
+            let link_name = legacy.unwrap_or_default();
             let Ok(target) = symlink_target(&link_name) else {
                 return STATUS_INVALID_HANDLE;
             };

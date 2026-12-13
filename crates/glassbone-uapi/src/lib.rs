@@ -222,6 +222,9 @@ pub const GLASSBONE_IOC_SERVICE_CALL: u64 = ioc(
     core::mem::size_of::<GbServiceCall>(),
 );
 
+pub const GB_W32_STATUS_DONE: u32 = 0;
+pub const GB_W32_STATUS_CALLBACK: u32 = 1;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct GbW32Syscall {
@@ -229,6 +232,27 @@ pub struct GbW32Syscall {
     pub nargs: u32,
     pub ret: u64,
     pub args: [u64; GB_SERVICE_MAX_ARGS],
+    pub cb_buf_ptr: u64,
+    pub cb_buf_cap: u32,
+    pub cb_state: u32,
+    pub cb_token: u64,
+    pub cb_api_num: u32,
+    pub cb_in_len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbW32CallbackReturn {
+    pub cb_token: u64,
+    pub out_buf_ptr: u64,
+    pub out_len: u32,
+    pub cb_status: i32,
+    pub cb_buf_ptr: u64,
+    pub cb_buf_cap: u32,
+    pub cb_state: u32,
+    pub ret: u64,
+    pub cb_api_num: u32,
+    pub cb_in_len: u32,
 }
 
 pub const GLASSBONE_IOC_W32_SYSCALL: u64 = ioc(
@@ -236,6 +260,13 @@ pub const GLASSBONE_IOC_W32_SYSCALL: u64 = ioc(
     b'G',
     12,
     core::mem::size_of::<GbW32Syscall>(),
+);
+
+pub const GLASSBONE_IOC_W32_CALLBACK_RETURN: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    13,
+    core::mem::size_of::<GbW32CallbackReturn>(),
 );
 
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
@@ -337,6 +368,11 @@ pub struct GbNtSyscall {
     pub nt_status: i32,
     pub args: [u64; 11],
 }
+
+pub const GB_PROC_FLAG_WOW64: u32 = 0x0000_0001;
+pub const GB_PROC_FLAG_HAS_SESSION: u32 = 0x0000_0002;
+pub const GB_PROC_SESSION_SHIFT: u32 = 16;
+pub const GB_PROC_SESSION_MASK: u32 = 0xFF;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -115,12 +115,17 @@ struct gb_nt_syscall {
  * PE image and PEB are mapped, enabling PsGetProcessPeb, ProcessImageFileName,
  * PsSetCreateProcessNotifyRoutineEx, and PsSetLoadImageNotifyRoutine.
  */
+#define GB_PROC_FLAG_WOW64       0x00000001U
+#define GB_PROC_FLAG_HAS_SESSION 0x00000002U
+#define GB_PROC_SESSION_SHIFT    16U
+#define GB_PROC_SESSION_MASK     0xFFU
+
 struct gb_register_process {
 	__u64 peb_addr;
 	__u64 wow64_peb_addr;
 	__u64 image_base;
 	__u32 image_size;
-	__u32 flags; /* bit 0 = is_wow64 */
+	__u32 flags; /* GB_PROC_FLAG_* + optional session_id in bits [23:16] */
 	char  image_path[GLASSBONE_MAX_WIN_PATH];
 	char  command_line[GLASSBONE_MAX_WIN_PATH];
 };
@@ -223,13 +228,38 @@ struct gb_service_call {
 /*
  * Win32k (W32pServiceTable, SSN 0x1000+) system call forwarded directly to
  * Microsoft's win32k.sys loaded in Ring-0. Unlike NT syscalls, W32 syscalls
- * may return full 64-bit handles/pointers/ULONG_PTR.
+ * may return full 64-bit handles/pointers/ULONG_PTR, and may suspend mid-call
+ * via KeUserModeCallback (cb_state == GB_W32_STATUS_CALLBACK) until userspace
+ * executes ntdll!KiUserCallbackDispatcher and completes NtCallbackReturn via
+ * GLASSBONE_IOC_W32_CALLBACK_RETURN.
  */
+#define GB_W32_STATUS_DONE     0U
+#define GB_W32_STATUS_CALLBACK 1U
+
 struct gb_w32_syscall {
 	__u32 ssn;                       /* in: 0x1000+ service number */
 	__u32 nargs;                     /* in: argument count in args[] (clamped to 17) */
-	__u64 ret;                       /* out: full 64-bit RAX return value */
+	__u64 ret;                       /* out: full 64-bit RAX return value (when DONE) */
 	__u64 args[GB_SERVICE_MAX_ARGS]; /* in: r10, rdx, r8, r9, stack[0..12] */
+	__u64 cb_buf_ptr;                /* in: user buffer for KeUserModeCallback input payload (0=disable) */
+	__u32 cb_buf_cap;                /* in: capacity of cb_buf_ptr in bytes */
+	__u32 cb_state;                  /* out: GB_W32_STATUS_DONE or GB_W32_STATUS_CALLBACK */
+	__u64 cb_token;                  /* out (CALLBACK): opaque token of suspended Ring-0 W32 frame */
+	__u32 cb_api_num;                /* out (CALLBACK): PEB->KernelCallbackTable index */
+	__u32 cb_in_len;                 /* out (CALLBACK): bytes written into cb_buf_ptr */
+};
+
+struct gb_w32_callback_return {
+	__u64 cb_token;                  /* in: token from previous CALLBACK */
+	__u64 out_buf_ptr;               /* in: user OutputBuffer passed to NtCallbackReturn */
+	__u32 out_len;                   /* in: OutputLength passed to NtCallbackReturn */
+	__s32 cb_status;                 /* in: NTSTATUS passed to NtCallbackReturn */
+	__u64 cb_buf_ptr;                /* in: user buffer for any subsequent callback */
+	__u32 cb_buf_cap;                /* in: capacity of cb_buf_ptr */
+	__u32 cb_state;                  /* out: GB_W32_STATUS_DONE or GB_W32_STATUS_CALLBACK */
+	__u64 ret;                       /* out (DONE): final 64-bit RAX of the W32 syscall */
+	__u32 cb_api_num;                /* out (CALLBACK): next KernelCallbackTable index */
+	__u32 cb_in_len;                 /* out (CALLBACK): bytes written into cb_buf_ptr */
 };
 
 /*
@@ -247,17 +277,18 @@ struct gb_boot {
 	__u32 records_imported;                      /* out: from import_journal */
 };
 
-#define GLASSBONE_IOC_LOAD_DRIVER      _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
-#define GLASSBONE_IOC_UNLOAD_DRIVER    _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
-#define GLASSBONE_IOC_LIST_DRIVERS     _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
-#define GLASSBONE_IOC_DEVICE_IOCTL     _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
-#define GLASSBONE_IOC_NT_SYSCALL       _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
-#define GLASSBONE_IOC_REGISTER_PROCESS _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
-#define GLASSBONE_IOC_LOAD_IMAGE_SET   _IOWR(GLASSBONE_IOC_MAGIC, 7, struct gb_load_image_set)
-#define GLASSBONE_IOC_HANDLE           _IOWR(GLASSBONE_IOC_MAGIC, 8, struct gb_handle_op)
-#define GLASSBONE_IOC_SERVICE_LOOKUP   _IOWR(GLASSBONE_IOC_MAGIC, 9, struct gb_service_lookup)
-#define GLASSBONE_IOC_SERVICE_CALL     _IOWR(GLASSBONE_IOC_MAGIC, 10, struct gb_service_call)
-#define GLASSBONE_IOC_BOOT             _IOWR(GLASSBONE_IOC_MAGIC, 11, struct gb_boot)
-#define GLASSBONE_IOC_W32_SYSCALL      _IOWR(GLASSBONE_IOC_MAGIC, 12, struct gb_w32_syscall)
+#define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
+#define GLASSBONE_IOC_UNLOAD_DRIVER       _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
+#define GLASSBONE_IOC_LIST_DRIVERS        _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
+#define GLASSBONE_IOC_DEVICE_IOCTL        _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
+#define GLASSBONE_IOC_NT_SYSCALL          _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
+#define GLASSBONE_IOC_REGISTER_PROCESS    _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
+#define GLASSBONE_IOC_LOAD_IMAGE_SET      _IOWR(GLASSBONE_IOC_MAGIC, 7, struct gb_load_image_set)
+#define GLASSBONE_IOC_HANDLE              _IOWR(GLASSBONE_IOC_MAGIC, 8, struct gb_handle_op)
+#define GLASSBONE_IOC_SERVICE_LOOKUP      _IOWR(GLASSBONE_IOC_MAGIC, 9, struct gb_service_lookup)
+#define GLASSBONE_IOC_SERVICE_CALL        _IOWR(GLASSBONE_IOC_MAGIC, 10, struct gb_service_call)
+#define GLASSBONE_IOC_BOOT                _IOWR(GLASSBONE_IOC_MAGIC, 11, struct gb_boot)
+#define GLASSBONE_IOC_W32_SYSCALL         _IOWR(GLASSBONE_IOC_MAGIC, 12, struct gb_w32_syscall)
+#define GLASSBONE_IOC_W32_CALLBACK_RETURN _IOWR(GLASSBONE_IOC_MAGIC, 13, struct gb_w32_callback_return)
 
 #endif /* _GLASSBONE_UAPI_H */

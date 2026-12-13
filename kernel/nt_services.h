@@ -163,6 +163,10 @@ NTSTATUS gb_svc_NtAlpcCancelMessage(const u64 *a);
 NTSTATUS gb_svc_NtAlpcOpenSenderProcess(const u64 *a);
 NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a);
 NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a);
+NTSTATUS gb_svc_NtConnectPort(const u64 *a);
+NTSTATUS gb_svc_NtSecureConnectPort(const u64 *a);
+NTSTATUS gb_svc_NtRequestWaitReplyPort(const u64 *a);
+NTSTATUS gb_svc_NtSetDefaultHardErrorPort(const u64 *a);
 
 /* Sections and mapped views (nt_section.c) */
 NTSTATUS gb_svc_NtCreateSection(const u64 *a);

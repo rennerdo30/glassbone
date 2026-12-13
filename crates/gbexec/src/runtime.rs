@@ -9,11 +9,12 @@ use glassbone_uapi::{
     GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_DUPLICATE,
     GB_HANDLE_OP_OPEN_PROCESS_TOKEN, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
     GB_HANDLE_OP_RESERVE_IN, GB_HANDLE_OP_SET_PROCESS_TOKEN, GB_SERVICE_MAX_ARGS,
-    GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL,
-    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_IOC_W32_SYSCALL,
-    GLASSBONE_MAX_WIN_PATH, GbBoot, GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup,
-    GbW32Syscall, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, nt_success,
+    GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE,
+    GLASSBONE_IOC_NT_SYSCALL, GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP,
+    GLASSBONE_IOC_W32_CALLBACK_RETURN, GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_WIN_PATH, GbBoot,
+    GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup, GbW32CallbackReturn, GbW32Syscall,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -481,10 +482,26 @@ pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
     }
 }
 
+/// Outcome of a Ring-0 Win32k (`0x1000+`) syscall or callback return.
+pub enum W32SyscallResult {
+    Done(u64),
+    Callback {
+        token: u64,
+        api_num: u32,
+        in_len: u32,
+    },
+}
+
 /// Forward a Win32k (`0x1000+`) syscall to Microsoft's `win32k.sys` loaded in `glassbone.ko`.
-/// Returns `Some(rax)` when `win32k.sys` is loaded and handled the call, or `None` when
-/// no W32 SSDT is registered (`-ENOSYS`) so the caller falls back to existing paths.
-pub fn invoke_kernel_w32_syscall(ssn: u32, args: [u64; GB_SERVICE_MAX_ARGS]) -> Option<u64> {
+/// When `cb_buf_ptr != 0`, `win32k` may suspend mid-call via `KeUserModeCallback` and return
+/// `W32SyscallResult::Callback` so `gbexec` runs `ntdll!KiUserCallbackDispatcher` on the
+/// caller's stack and resumes via `invoke_kernel_w32_callback_return`.
+pub fn invoke_kernel_w32_syscall(
+    ssn: u32,
+    args: [u64; GB_SERVICE_MAX_ARGS],
+    cb_buf_ptr: u64,
+    cb_buf_cap: u32,
+) -> Option<W32SyscallResult> {
     let fd = GB_FD.load(Ordering::Acquire);
     if fd < 0 {
         return None;
@@ -494,9 +511,66 @@ pub fn invoke_kernel_w32_syscall(ssn: u32, args: [u64; GB_SERVICE_MAX_ARGS]) -> 
         nargs: GB_SERVICE_MAX_ARGS as u32,
         ret: 0,
         args,
+        cb_buf_ptr,
+        cb_buf_cap,
+        cb_state: 0,
+        cb_token: 0,
+        cb_api_num: 0,
+        cb_in_len: 0,
     };
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_W32_SYSCALL, &mut req) };
-    if rc == 0 { Some(req.ret) } else { None }
+    if rc != 0 {
+        return None;
+    }
+    if req.cb_state == GB_W32_STATUS_CALLBACK {
+        Some(W32SyscallResult::Callback {
+            token: req.cb_token,
+            api_num: req.cb_api_num,
+            in_len: req.cb_in_len,
+        })
+    } else {
+        Some(W32SyscallResult::Done(req.ret))
+    }
+}
+
+/// Complete `ntdll!NtCallbackReturn` for a suspended Ring-0 `win32k` `KeUserModeCallback`.
+pub fn invoke_kernel_w32_callback_return(
+    cb_token: u64,
+    out_buf_ptr: u64,
+    out_len: u32,
+    cb_status: i32,
+    cb_buf_ptr: u64,
+    cb_buf_cap: u32,
+) -> Option<W32SyscallResult> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return None;
+    }
+    let mut req = GbW32CallbackReturn {
+        cb_token,
+        out_buf_ptr,
+        out_len,
+        cb_status,
+        cb_buf_ptr,
+        cb_buf_cap,
+        cb_state: 0,
+        ret: 0,
+        cb_api_num: 0,
+        cb_in_len: 0,
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_W32_CALLBACK_RETURN, &mut req) };
+    if rc != 0 {
+        return None;
+    }
+    if req.cb_state == GB_W32_STATUS_CALLBACK {
+        Some(W32SyscallResult::Callback {
+            token: cb_token,
+            api_num: req.cb_api_num,
+            in_len: req.cb_in_len,
+        })
+    } else {
+        Some(W32SyscallResult::Done(req.ret))
+    }
 }
 
 /* ---- The kernel's handle table (docs/KERNEL.md, K1) ---- */

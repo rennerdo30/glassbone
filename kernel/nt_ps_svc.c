@@ -53,6 +53,7 @@
 #define GB_PROC_INFO_DEBUG_OBJECT_HANDLE 30U
 #define GB_PROC_INFO_DEBUG_FLAGS         31U
 #define GB_PROC_INFO_COOKIE              36U
+#define GB_PROC_INFO_IMAGE_INFO          37U
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
 #define GB_PROC_INFO_PROTECTION          61U
 #define GB_PROC_INFO_SUBSYSTEM           64U
@@ -105,6 +106,28 @@ struct gb_kernel_user_times_u {
 	s64 exit_time;
 	s64 kernel_time;
 	s64 user_time;
+};
+
+/* Exact x64 Windows NT SECTION_IMAGE_INFORMATION (64 bytes = 0x40) */
+struct gb_section_image_info_u {
+	u64 transfer_address;
+	u32 zero_bits;
+	u32 _pad0;
+	u64 maximum_stack_size;
+	u64 committed_stack_size;
+	u32 subsystem_type;
+	u16 subsystem_minor_version;
+	u16 subsystem_major_version;
+	u16 major_os_version;
+	u16 minor_os_version;
+	u16 image_characteristics;
+	u16 dll_characteristics;
+	u16 machine;
+	u8 image_contains_code;
+	u8 image_flags;
+	u32 loader_flags;
+	u32 image_file_size;
+	u32 check_sum;
 };
 
 static u32 gb_ps_map_process_access(u32 desired)
@@ -452,6 +475,103 @@ out:
 	return st;
 }
 
+static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len, u64 ret_ptr)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	struct gb_section_image_info_u info;
+	struct task_struct *task = NULL;
+	u64 image_base;
+	u8 dos[0x40];
+	u8 nthdr[0x88];
+	u32 pe_off;
+	u16 magic;
+	int n;
+
+	BUILD_BUG_ON(sizeof(info) != 0x40);
+	memset(&info, 0, sizeof(info));
+
+	image_base = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_section_base_address));
+	task = gb_ps_get_task(proc);
+	if (!task)
+		return STATUS_PROCESS_IS_TERMINATING;
+
+	if (!image_base) {
+		u64 peb = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb));
+
+		if (peb) {
+			n = access_process_vm(task, (unsigned long)(peb + 0x10ULL),
+					      &image_base, sizeof(image_base), FOLL_FORCE);
+			if (n != (int)sizeof(image_base))
+				image_base = 0;
+		}
+	}
+
+	if (image_base) {
+		n = access_process_vm(task, (unsigned long)image_base, dos, sizeof(dos),
+				      FOLL_FORCE);
+		if (n == (int)sizeof(dos) && dos[0] == 'M' && dos[1] == 'Z') {
+			memcpy(&pe_off, dos + 0x3c, sizeof(pe_off));
+			if (pe_off >= 0x40U && pe_off <= 0x10000U) {
+				n = access_process_vm(task, (unsigned long)(image_base + pe_off),
+						      nthdr, sizeof(nthdr), FOLL_FORCE);
+				if (n >= 0x70 &&
+				    nthdr[0] == 'P' && nthdr[1] == 'E' &&
+				    nthdr[2] == 0 && nthdr[3] == 0) {
+					u32 entry_rva = 0;
+					u16 subsys = 0;
+
+					memcpy(&info.machine, nthdr + 0x04, 2);
+					memcpy(&info.image_characteristics, nthdr + 0x16, 2);
+					memcpy(&magic, nthdr + 0x18, 2);
+					memcpy(&entry_rva, nthdr + 0x18 + 0x10, 4);
+					if (entry_rva)
+						info.transfer_address = image_base + entry_rva;
+					memcpy(&info.major_os_version, nthdr + 0x18 + 0x28, 2);
+					memcpy(&info.minor_os_version, nthdr + 0x18 + 0x2a, 2);
+					memcpy(&info.subsystem_major_version, nthdr + 0x18 + 0x30, 2);
+					memcpy(&info.subsystem_minor_version, nthdr + 0x18 + 0x32, 2);
+					memcpy(&info.image_file_size, nthdr + 0x18 + 0x38, 4);
+					memcpy(&info.check_sum, nthdr + 0x18 + 0x40, 4);
+					memcpy(&subsys, nthdr + 0x18 + 0x44, 2);
+					info.subsystem_type = subsys;
+					memcpy(&info.dll_characteristics, nthdr + 0x18 + 0x46, 2);
+					info.image_contains_code = 1;
+					if (magic == 0x020bU && n >= 0x84) {
+						memcpy(&info.maximum_stack_size,
+						       nthdr + 0x18 + 0x48, 8);
+						memcpy(&info.committed_stack_size,
+						       nthdr + 0x18 + 0x50, 8);
+						memcpy(&info.loader_flags,
+						       nthdr + 0x18 + 0x68, 4);
+					} else if (magic == 0x010bU && n >= 0x74) {
+						u32 stk_res = 0, stk_com = 0;
+
+						memcpy(&stk_res, nthdr + 0x18 + 0x48, 4);
+						memcpy(&stk_com, nthdr + 0x18 + 0x4c, 4);
+						info.maximum_stack_size = stk_res;
+						info.committed_stack_size = stk_com;
+						memcpy(&info.loader_flags,
+						       nthdr + 0x18 + 0x58, 4);
+					}
+				}
+			}
+		}
+	}
+	put_task_struct(task);
+
+	if (info.machine == 0) {
+		info.machine = 0x8664U;
+		info.subsystem_type = 3U; /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
+		info.subsystem_major_version = 6U;
+		info.major_os_version = 6U;
+		info.image_contains_code = 1U;
+		info.maximum_stack_size = 0x100000ULL;
+		info.committed_stack_size = 0x1000ULL;
+	}
+
+	return gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &info, sizeof(info));
+}
+
 /* NtQueryInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 {
@@ -551,6 +671,9 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &cookie, sizeof(cookie));
 		break;
 	}
+	case GB_PROC_INFO_IMAGE_INFO:
+		st = gb_ps_query_image_info(proc, buf_ptr, buf_len, ret_ptr);
+		break;
 	case GB_PROC_INFO_PROTECTION: {
 		u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, l->eprocess_protection));
 

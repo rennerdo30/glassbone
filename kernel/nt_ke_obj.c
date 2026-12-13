@@ -226,6 +226,44 @@ int gb_ke_obj_init(void)
 	if (st)
 		return -ENOMEM;
 
+	static const struct {
+		const WCHAR *path;
+		bool signaled;
+	} boot_events[] = {
+		{ L"\\KernelObjects\\SystemErrorPortReady",   false },
+		{ L"\\KernelObjects\\LowMemoryCondition",     false },
+		{ L"\\KernelObjects\\HighMemoryCondition",    true  },
+		{ L"\\KernelObjects\\MaximumCommitCondition", false },
+		{ L"\\KernelObjects\\LowCommitCondition",     false },
+		{ L"\\KernelObjects\\HighCommitCondition",    true  },
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(boot_events); i++) {
+		UNICODE_STRING us;
+		PVOID ev = NULL;
+		HANDLE h = NULL;
+		size_t n = 0;
+
+		while (boot_events[i].path[n])
+			n++;
+		us.Length = (u16)(n * sizeof(WCHAR));
+		us.MaximumLength = (u16)((n + 1) * sizeof(WCHAR));
+		us.Buffer = (WCHAR *)boot_events[i].path;
+		st = gb_ob_create_object(gb_ke_event_type, &us,
+					 GB_OBJ_PERMANENT | GB_OBJ_CASE_INSENSITIVE |
+					 GB_OBJ_KERNEL_HANDLE,
+					 NULL, sizeof(KEVENT), &ev);
+		if (st)
+			return -ENOMEM;
+		gb_ke_initialize_event((PKEVENT)ev, 0 /* NotificationEvent */,
+				       boot_events[i].signaled);
+		st = gb_ob_insert(ev, GB_EVENT_ALL_ACCESS, 0, NULL, &h);
+		if (st)
+			return -ENOMEM;
+		gb_ob_close_handle(h);
+	}
+
 	return 0;
 }
 

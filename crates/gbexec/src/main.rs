@@ -133,6 +133,16 @@ const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
 const PR_SYS_DISPATCH_OFF: u64 = 0;
 const PR_SYS_DISPATCH_ON: u64 = 1;
 
+pub(crate) fn process_session_id() -> u32 {
+    static SID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SID.get_or_init(|| {
+        std::env::var("GLASSBONE_SESSION_ID")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(1)
+    })
+}
+
 static MAIN_TEB_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MAIN_PEB_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MAIN_LDR_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -146,6 +156,66 @@ static NTDLL32_RTL_USER_THREAD_START_ADDR: core::sync::atomic::AtomicU64 =
 static NTDLL32_KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static KI_USER_EXC_DISP_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static KI_USER_CALLBACK_DISP_ADDR: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+const W32_CB_BUF_CAP: usize = 64 * 1024;
+
+struct W32CallbackFrame {
+    token: u64,
+    raw_ssn: u32,
+    a0: u64,
+    a1: u64,
+    saved_gregs: [i64; 23],
+    saved_fpregs: Option<[u8; 512]>,
+}
+
+thread_local! {
+    static W32_CB_STACK: core::cell::RefCell<Vec<W32CallbackFrame>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+    static W32_CB_BUF: core::cell::RefCell<Vec<u8>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+fn w32_cb_buf_ptr_cap() -> (u64, u32) {
+    W32_CB_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < W32_CB_BUF_CAP {
+            buf.resize(W32_CB_BUF_CAP, 0);
+        }
+        (buf.as_mut_ptr() as u64, buf.len() as u32)
+    })
+}
+
+unsafe fn w32_enter_user_callback(
+    uc: &mut UContext,
+    base_rsp: u64,
+    ki_cb: u64,
+    api_num: u32,
+    in_len: u32,
+) {
+    let payload_space = ((in_len as u64) + 15) & !15;
+    let new_rsp = (base_rsp - 128 - payload_space - 0x40) & !0xFu64;
+    let payload_va = new_rsp + 0x40;
+    if in_len > 0 {
+        W32_CB_BUF.with(|cell| {
+            let buf = cell.borrow();
+            let n = (in_len as usize).min(buf.len());
+            unsafe {
+                ptr::copy_nonoverlapping(buf.as_ptr(), payload_va as *mut u8, n);
+            }
+        });
+    }
+    unsafe {
+        ptr::write_bytes(new_rsp as *mut u8, 0, 0x40);
+        *((new_rsp + 0x20) as *mut u64) = payload_va;
+        *((new_rsp + 0x28) as *mut u32) = in_len;
+        *((new_rsp + 0x2c) as *mut u32) = api_num;
+    }
+    uc.uc_mcontext.gregs[REG_RSP] = new_rsp as i64;
+    uc.uc_mcontext.gregs[REG_RIP] = ki_cb as i64;
+    uc.uc_mcontext.gregs[REG_EFL] &= !(1i64 << 10); // clear DF
+}
 static NTDLL_RTL_ALLOCATE_HEAP_ADDR: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static NTDLL32_RTL_ALLOCATE_HEAP_ADDR: core::sync::atomic::AtomicU32 =
@@ -1373,19 +1443,71 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 w32_args[4 + i] = unsafe { *(slot as *const u64) };
             }
         }
-        if let Some(w32_ret) = runtime::invoke_kernel_w32_syscall(raw_ssn, w32_args) {
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let nm = resolve_ssn_name(raw_ssn).unwrap_or("?");
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x}",
-                    w32_args[0],
-                    w32_args[1]
-                );
+        let ki_cb = KI_USER_CALLBACK_DISP_ADDR.load(Ordering::Acquire);
+        let has_kcb = ki_cb != 0
+            && teb > 0x10000
+            && unsafe {
+                let peb = *((teb + 0x60) as *const u64);
+                peb > 0x10000 && *((peb + 0x58) as *const u64) != 0
+            };
+        let (cb_ptr, cb_cap) = if has_kcb {
+            w32_cb_buf_ptr_cap()
+        } else {
+            (0, 0)
+        };
+        if let Some(res) = runtime::invoke_kernel_w32_syscall(raw_ssn, w32_args, cb_ptr, cb_cap) {
+            match res {
+                runtime::W32SyscallResult::Done(w32_ret) => {
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        let nm = resolve_ssn_name(raw_ssn).unwrap_or("?");
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x}",
+                            w32_args[0],
+                            w32_args[1]
+                        );
+                    }
+                    uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
+                    sud_set(SUD_BLOCK);
+                    return;
+                }
+                runtime::W32SyscallResult::Callback {
+                    token,
+                    api_num,
+                    in_len,
+                } => {
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        let nm = resolve_ssn_name(raw_ssn).unwrap_or("?");
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}) -> KeUserModeCallback(api={api_num}, in={in_len}, tok={token})"
+                        );
+                    }
+                    let saved_fpregs = if !uc.uc_mcontext.fpregs.is_null() {
+                        let mut fp = [0u8; 512];
+                        unsafe {
+                            ptr::copy_nonoverlapping(uc.uc_mcontext.fpregs, fp.as_mut_ptr(), 512)
+                        };
+                        Some(fp)
+                    } else {
+                        None
+                    };
+                    let base_rsp = uc.uc_mcontext.gregs[REG_RSP] as u64;
+                    W32_CB_STACK.with(|st| {
+                        st.borrow_mut().push(W32CallbackFrame {
+                            token,
+                            raw_ssn,
+                            a0: w32_args[0],
+                            a1: w32_args[1],
+                            saved_gregs: uc.uc_mcontext.gregs,
+                            saved_fpregs,
+                        });
+                    });
+                    unsafe { w32_enter_user_callback(uc, base_rsp, ki_cb, api_num, in_len) };
+                    sud_set(SUD_BLOCK);
+                    return;
+                }
             }
-            uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
-            sud_set(SUD_BLOCK);
-            return;
         }
     }
 
@@ -1406,6 +1528,71 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 args[0],
                 args[1]
             );
+        }
+        if nt_name == "NtCallbackReturn" {
+            let popped = W32_CB_STACK.with(|st| st.borrow_mut().pop());
+            if let Some(frame) = popped {
+                let ki_cb = KI_USER_CALLBACK_DISP_ADDR.load(Ordering::Acquire);
+                let (cb_ptr, cb_cap) = w32_cb_buf_ptr_cap();
+                if let Some(res) = runtime::invoke_kernel_w32_callback_return(
+                    frame.token,
+                    args[0],
+                    args[1] as u32,
+                    args[2] as i32,
+                    cb_ptr,
+                    cb_cap,
+                ) {
+                    match res {
+                        runtime::W32SyscallResult::Callback {
+                            api_num, in_len, ..
+                        } => {
+                            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                                let nm = resolve_ssn_name(frame.raw_ssn).unwrap_or("?");
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "[gbexec-w32] {nm} (ssn=0x{:04x}) -> next KeUserModeCallback(api={api_num}, in={in_len}, tok={})",
+                                    frame.raw_ssn,
+                                    frame.token
+                                );
+                            }
+                            let base_rsp = frame.saved_gregs[REG_RSP] as u64;
+                            W32_CB_STACK.with(|st| st.borrow_mut().push(frame));
+                            unsafe {
+                                w32_enter_user_callback(uc, base_rsp, ki_cb, api_num, in_len);
+                            }
+                            sud_set(SUD_BLOCK);
+                            return;
+                        }
+                        runtime::W32SyscallResult::Done(w32_ret) => {
+                            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                                let nm = resolve_ssn_name(frame.raw_ssn).unwrap_or("?");
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "[gbexec-w32] {nm} (ssn=0x{:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x} (post-cb)",
+                                    frame.raw_ssn,
+                                    frame.a0,
+                                    frame.a1
+                                );
+                            }
+                            uc.uc_mcontext.gregs = frame.saved_gregs;
+                            if let Some(fp) = frame.saved_fpregs
+                                && !uc.uc_mcontext.fpregs.is_null()
+                            {
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        fp.as_ptr(),
+                                        uc.uc_mcontext.fpregs,
+                                        512,
+                                    );
+                                }
+                            }
+                            uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
+                            sud_set(SUD_BLOCK);
+                            return;
+                        }
+                    }
+                }
+            }
         }
         if nt_name == "NtRaiseException" && args[0] != 0 && args[1] != 0 && (args[2] & 0xFF) != 0 {
             let er_src = args[0] as *const u8;
@@ -3319,7 +3506,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         write_u32(peb, 0x11C, 0);
         write_u16(peb, 0x120, 26300);
         write_u32(peb, 0x124, 2); // OSPlatformId = VER_PLATFORM_WIN32_NT
-        write_u32(peb, 0x2C0, 1); // SessionId
+        write_u32(peb, 0x2C0, process_session_id()); // SessionId
 
         let main_tid = syscall(SYS_GETTID) as u32;
         write_u64(teb, 0x08, stack_base);
@@ -4141,6 +4328,13 @@ fn main() -> ExitCode {
             ) {
                 KI_USER_EXC_DISP_ADDR.store(ki_exc, Ordering::Release);
             }
+            if let Some(ki_cb) = find_export_in_loaded(
+                "ntdll.dll",
+                ImportSymbol::Name("KiUserCallbackDispatcher"),
+                0,
+            ) {
+                KI_USER_CALLBACK_DISP_ADDR.store(ki_cb, Ordering::Release);
+            }
             if let Some(rtl_alloc) =
                 find_export_in_loaded("ntdll.dll", ImportSymbol::Name("RtlAllocateHeap"), 0)
             {
@@ -4370,7 +4564,7 @@ fn main() -> ExitCode {
                     w32(peb32, 0xA8, 0); // OSMinorVersion
                     w16(peb32, 0xAC, 26100); // OSBuildNumber
                     w32(peb32, 0xB0, 2); // OSPlatformId
-                    w32(peb32, 0x1D4, 1); // SessionId
+                    w32(peb32, 0x1D4, process_session_id()); // SessionId
                     // Initialize PEB32+0x254 circular LIST_ENTRY32 (used by ntdll32 threadpool workers)
                     let tp_head = (peb32 as u32).wrapping_add(0x254);
                     w32(peb32, 0x254, tp_head);
@@ -4526,12 +4720,16 @@ fn main() -> ExitCode {
                 );
             }
             {
+                let sid = process_session_id();
                 let mut reg = glassbone_uapi::GbRegisterProcess {
                     peb_addr: peb as u64,
                     wow64_peb_addr: nt_syscalls::get_peb32_address(),
                     image_base: exe_base as u64,
                     image_size: exe_meta.size_of_image,
-                    flags: u32::from(exe_meta.is_pe32),
+                    flags: u32::from(exe_meta.is_pe32)
+                        | glassbone_uapi::GB_PROC_FLAG_HAS_SESSION
+                        | (sid & glassbone_uapi::GB_PROC_SESSION_MASK)
+                            .wrapping_shl(glassbone_uapi::GB_PROC_SESSION_SHIFT),
                     image_path: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
                     command_line: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
                 };

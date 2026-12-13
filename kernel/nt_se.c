@@ -1184,18 +1184,25 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		memcpy(buf + 8, tok->primary_group.bytes, tok->primary_group.len);
 		*out_info = buf;
 		break;
-	case GB_TOKEN_INFO_INTEGRITY_LEVEL:
-		*out_info = NULL;
-		buf = alloc_zero(16 + tok->integrity.len);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
+	case GB_TOKEN_INFO_INTEGRITY_LEVEL: {
+		/*
+		 * SeQueryInformationToken(TokenIntegrityLevel) writes the 4-byte
+		 * integrity RID directly into *(PULONG)TokenInformation (callers
+		 * pass &ULONG on the stack, unlike NtQueryInformationToken which
+		 * fills a TOKEN_MANDATORY_LABEL buffer).
+		 */
+		u32 rid = 0x2000U; /* SECURITY_MANDATORY_MEDIUM_RID */
+
+		if (tok->integrity.len >= 12 && tok->integrity.bytes[1] >= 1) {
+			u8 cnt = tok->integrity.bytes[1];
+			size_t off = 8 + (size_t)(cnt - 1) * 4;
+
+			if (off + 4 <= tok->integrity.len)
+				memcpy(&rid, tok->integrity.bytes + off, sizeof(rid));
 		}
-		*(u64 *)buf = (u64)(uintptr_t)(buf + 16);
-		*(u32 *)(buf + 8) = GB_LABEL_ON;
-		memcpy(buf + 16, tok->integrity.bytes, tok->integrity.len);
-		*out_info = buf;
+		*(u32 *)out_info = rid;
 		break;
+	}
 	case GB_TOKEN_INFO_APP_CONTAINER_SID:
 		*out_info = NULL;
 		buf = alloc_zero(8); /* TOKEN_APPCONTAINER_INFORMATION { PSID = NULL } */

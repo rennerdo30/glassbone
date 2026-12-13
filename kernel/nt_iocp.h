@@ -20,6 +20,17 @@ void gb_iocp_exit(void);
 NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
 		      NTSTATUS status, u64 info);
 
+/* Kernel-mode entrypoints for Zw*IoCompletion / Zw*WaitCompletionPacket exports. */
+NTSTATUS gb_iocp_create_kernel(PHANDLE out_h, ACCESS_MASK desired,
+			       ULONG attrs, ULONG concurrency);
+NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
+				  PULONG removed_out, const s64 *timeout, bool alertable);
+NTSTATUS gb_wait_pkt_create_kernel(PHANDLE out_h, ACCESS_MASK desired, ULONG attrs);
+NTSTATUS gb_wait_pkt_associate_kernel(HANDLE pkt_h, HANDLE iocp_h, HANDLE target_h,
+				      u64 key_ctx, u64 apc_ctx, NTSTATUS io_st,
+				      u64 io_info, BOOLEAN *already_sig);
+NTSTATUS gb_wait_pkt_cancel_kernel(HANDLE pkt_h, bool remove_sig);
+
 /* Called by nt_ke.c (outside gb_ke_lock) whenever a dispatcher object signals. */
 void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr);
 

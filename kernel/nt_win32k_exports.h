@@ -35,9 +35,18 @@ struct gb_w32_service_table {
 extern struct gb_w32_service_table gb_w32_ssdt[4];
 
 struct gb_w32_syscall;
+struct gb_w32_callback_return;
 int  gb_w32_syscall_ioctl(struct gb_w32_syscall *req);
+int  gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req);
+bool gb_w32_current_frame_aborted(void);
 void gb_w32_teardown_current_process(void);
 void gb_w32_register_kernel_exports(void *set_fn);
+void gb_fast_res_release_for_task(struct task_struct *task);
+NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state,
+				     KPROCESSOR_MODE access_mode, ULONG attrs,
+				     PUNICODE_STRING complete_name,
+				     PUNICODE_STRING remaining_name,
+				     PVOID parse_ctx, PVOID security_qos, PVOID *out_obj);
 
 /* Runtime exports implemented in nt_win32k_rt.c */
 extern const struct gb_export_table gb_win32k_rt_export_table;

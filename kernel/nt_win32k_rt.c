@@ -26,6 +26,12 @@
 #include <linux/ctype.h>
 #include <linux/string.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/task.h>
+#include <linux/kthread.h>
+#include <linux/completion.h>
+#include <linux/pid.h>
+#include <linux/uaccess.h>
 #include <linux/preempt.h>
 #include <asm/msr.h>
 #include <asm/processor.h>
@@ -104,13 +110,50 @@ struct gb_w32_callout_params {
 };
 
 static DEFINE_MUTEX(gb_w32_gui_conv_lock);
+static DEFINE_SPINLOCK(gb_w32_thr_init_lock);
+static PETHREAD gb_w32_thr_in_init[64];
+
+static bool gb_w32_thr_init_enter(PETHREAD thr)
+{
+	unsigned long flags;
+	int i, empty = -1;
+
+	spin_lock_irqsave(&gb_w32_thr_init_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_thr_in_init); i++) {
+		if (gb_w32_thr_in_init[i] == thr) {
+			spin_unlock_irqrestore(&gb_w32_thr_init_lock, flags);
+			return false; /* already inside ThreadCallout(init) on this thread */
+		}
+		if (empty < 0 && !gb_w32_thr_in_init[i])
+			empty = i;
+	}
+	if (empty >= 0)
+		gb_w32_thr_in_init[empty] = thr;
+	spin_unlock_irqrestore(&gb_w32_thr_init_lock, flags);
+	return true;
+}
+
+static void gb_w32_thr_init_leave(PETHREAD thr)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_thr_init_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_thr_in_init); i++) {
+		if (gb_w32_thr_in_init[i] == thr) {
+			gb_w32_thr_in_init[i] = NULL;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_w32_thr_init_lock, flags);
+}
 
 static void gb_w32_sync_current_teb(PETHREAD thr)
 {
 	u32 lo = 0, hi = 0;
 	u64 gs;
 
-	if (!thr)
+	if (!thr || (current->flags & PF_KTHREAD))
 		return;
 	preempt_disable();
 	rdmsr(MSR_KERNEL_GS_BASE, lo, hi);
@@ -138,6 +181,68 @@ static NTSTATUS gb_w32_invoke_callout(u32 callout_id, PVOID object, u32 flags)
 	return (NTSTATUS)gb_win64_call_varargs_uac(callout_fn, cargs, 3);
 }
 
+/*
+ * Invokes win32kbase!W32CalloutDispatch callout 0x0F (ParseWindowStation) for
+ * ObOpenObjectByName paths rooted at a WindowStation object (e.g. CreateDesktopW
+ * opening "Default" under WinSta0).
+ */
+struct gb_w32_parse_params {
+	u64             state;
+	u64             _pad0;
+	PVOID           parse_object;    /* +0x10 */
+	PVOID           object_type;     /* +0x18 */
+	PVOID           access_state;    /* +0x20 */
+	u8              access_mode;     /* +0x28 */
+	u8              _pad1[3];
+	u32             attributes;      /* +0x2c */
+	PUNICODE_STRING complete_name;   /* +0x30 */
+	PUNICODE_STRING remaining_name;  /* +0x38 */
+	PVOID           context;         /* +0x40 */
+	PVOID           security_qos;    /* +0x48 */
+	PVOID          *object_out;      /* +0x50 */
+};
+
+NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state,
+				     KPROCESSOR_MODE access_mode, ULONG attrs,
+				     PUNICODE_STRING complete_name,
+				     PUNICODE_STRING remaining_name,
+				     PVOID parse_ctx, PVOID security_qos, PVOID *out_obj)
+{
+	PVOID callout_fn = gb_ps_get_win32_callouts();
+	struct gb_w32_parse_params params;
+	u8 dummy_as[256];
+	u64 cargs[3];
+	NTSTATUS st;
+
+	if (!out_obj)
+		return STATUS_INVALID_PARAMETER;
+	*out_obj = NULL;
+	if (!callout_fn)
+		return STATUS_NOT_SUPPORTED;
+	memset(&params, 0, sizeof(params));
+	memset(dummy_as, 0, sizeof(dummy_as));
+	params.state = 2;
+	params.parse_object = parse_obj;
+	params.object_type = obj_type;
+	params.access_state = access_state ? access_state : (PVOID)dummy_as;
+	params.access_mode = (u8)access_mode;
+	params.attributes = attrs;
+	params.complete_name = complete_name;
+	params.remaining_name = remaining_name;
+	params.context = parse_ctx;
+	params.security_qos = security_qos;
+	params.object_out = out_obj;
+	cargs[0] = 0;
+	cargs[1] = 0x0FU; /* W32CalloutDispatch: ParseWindowStation */
+	cargs[2] = (u64)(uintptr_t)&params;
+	st = (NTSTATUS)gb_win64_call_varargs_uac(callout_fn, cargs, 3);
+	gb_uac_restore_if_active();
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ParseWindowStation(winsta=%px type=%px) -> 0x%08x obj=%px\n",
+			parse_obj, obj_type, (u32)st, *out_obj);
+	return st;
+}
+
 static NTSTATUS gb_w32_ensure_gui_thread(void)
 {
 	PETHREAD thr = gb_ps_current_thread();
@@ -154,45 +259,345 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 	if (w32p && w32t)
 		return STATUS_SUCCESS;
 
-	mutex_lock(&gb_w32_gui_conv_lock);
-	/* Align interactive GUI processes onto the initialized win32k session (Session 0). */
-	if (gb_ps_process_session_id(proc) != GB_PS_SYSTEM_SESSION)
-		gb_ps_set_process_session_id(proc, GB_PS_SYSTEM_SESSION);
-
-	w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
 	if (!w32p) {
-		st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
-		if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
-			pr_info("glassbone: W32 ProcessCallout(create, pid=%d) -> 0x%08x (w32p=%px)\n",
-				current->tgid, (u32)st,
-				READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)));
-		if (!NT_SUCCESS(st)) {
-			/* Clear any transient pointers left behind if a bugcheck unwound mid-callout. */
-			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
-			WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
-			goto out;
+		mutex_lock(&gb_w32_gui_conv_lock);
+		/* Align interactive GUI processes onto the initialized win32k session (Session 0). */
+		if (gb_ps_process_session_id(proc) != GB_PS_SYSTEM_SESSION)
+			gb_ps_set_process_session_id(proc, GB_PS_SYSTEM_SESSION);
+
+		w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
+		if (!w32p) {
+			st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
+			if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
+				pr_info("glassbone: W32 ProcessCallout(create, pid=%u) -> 0x%08x (w32p=%px)\n",
+					(u32)(uintptr_t)gb_ps_process_id(proc), (u32)st,
+					READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)));
+			if (!NT_SUCCESS(st)) {
+				WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+				WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
+				mutex_unlock(&gb_w32_gui_conv_lock);
+				return st;
+			}
 		}
+		mutex_unlock(&gb_w32_gui_conv_lock);
 	}
 
 	w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
 	if (!w32t) {
+		/*
+		 * ThreadCallout(init) may invoke KeUserModeCallback(__ClientThreadSetup),
+		 * which in turn makes nested W32 syscalls on this same thread before
+		 * ThreadCallout returns. Never hold a global mutex across it and allow
+		 * nested W32 calls on the initializing thread to proceed directly.
+		 */
+		if (!gb_w32_thr_init_enter(thr))
+			return STATUS_SUCCESS;
 		st = gb_w32_invoke_callout(1, thr, 0); /* ThreadCallout Initialize */
+		gb_w32_thr_init_leave(thr);
 		if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
-			pr_info("glassbone: W32 ThreadCallout(init, tid=%d) -> 0x%08x (w32t=%px)\n",
-				current->pid, (u32)st,
+			pr_info("glassbone: W32 ThreadCallout(init, tid=%u) -> 0x%08x (w32t=%px)\n",
+				(u32)(uintptr_t)gb_ps_thread_id(thr), (u32)st,
 				READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)));
 		if (!NT_SUCCESS(st))
 			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
 	}
-out:
-	mutex_unlock(&gb_w32_gui_conv_lock);
 	return st;
+}
+
+/*
+ * Warm worker-kthread pool for W32 syscalls that may suspend mid-call via
+ * KeUserModeCallback -> ntdll!KiUserCallbackDispatcher -> NtCallbackReturn.
+ */
+struct gb_w32_frame {
+	struct list_head susp_node;
+	refcount_t refs;
+	u64 token;
+	pid_t caller_tgid;
+	struct task_struct *worker_task;
+	struct mm_struct *caller_mm;
+	PETHREAD caller_ethread;
+	void *fn;
+	u32 ssn;
+	u32 nargs;
+	u64 args[GB_SERVICE_MAX_ARGS];
+	u64 ret;
+	u64 cb_buf_ptr;
+	u32 cb_buf_cap;
+	u32 cb_state;
+	u32 cb_api_num;
+	u32 cb_in_len;
+	u64 cb_out_buf_ptr;
+	u32 cb_out_len;
+	NTSTATUS cb_status;
+	bool aborted;
+	struct completion caller_wait;
+	struct completion worker_resume;
+};
+
+struct gb_w32_worker {
+	struct list_head all_node;
+	struct list_head idle_node;
+	struct task_struct *task;
+	struct completion wake;
+	struct gb_w32_frame *active_frame;
+	struct gb_wfpu_thread wfpu;
+	bool stopping;
+};
+
+static DEFINE_MUTEX(gb_w32_pool_lock);
+static LIST_HEAD(gb_w32_all_workers);
+static LIST_HEAD(gb_w32_idle_workers);
+static LIST_HEAD(gb_w32_suspended_frames);
+static atomic64_t gb_w32_next_token = ATOMIC64_INIT(1);
+static atomic_t gb_w32_worker_seq = ATOMIC_INIT(0);
+
+static void gb_w32_frame_put(struct gb_w32_frame *frame)
+{
+	if (!frame || !refcount_dec_and_test(&frame->refs))
+		return;
+	if (frame->caller_mm)
+		mmput(frame->caller_mm);
+	if (frame->caller_ethread)
+		gb_ps_dereference(frame->caller_ethread);
+	kfree(frame);
+}
+
+static struct gb_w32_frame *gb_w32_current_worker_frame(void)
+{
+	struct gb_w32_worker *w;
+	struct gb_w32_frame *found = NULL;
+
+	if (!(current->flags & PF_KTHREAD))
+		return NULL;
+	mutex_lock(&gb_w32_pool_lock);
+	list_for_each_entry(w, &gb_w32_all_workers, all_node) {
+		if (w->task == current) {
+			found = READ_ONCE(w->active_frame);
+			break;
+		}
+	}
+	mutex_unlock(&gb_w32_pool_lock);
+	return found;
+}
+
+/* Lock-free check callable from gb_ke_wait (with gb_ke_lock held). */
+static struct gb_w32_frame *gb_w32_active_frames[64];
+static struct task_struct *gb_w32_active_tasks[64];
+static DEFINE_SPINLOCK(gb_w32_active_lock);
+
+static void gb_w32_register_active(struct task_struct *t, struct gb_w32_frame *f)
+{
+	unsigned long flags;
+	int i, empty = -1;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
+		if (gb_w32_active_tasks[i] == t) {
+			WRITE_ONCE(gb_w32_active_frames[i], f);
+			spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+			return;
+		}
+		if (empty < 0 && !gb_w32_active_tasks[i])
+			empty = i;
+	}
+	if (empty >= 0) {
+		WRITE_ONCE(gb_w32_active_frames[empty], f);
+		smp_wmb();
+		WRITE_ONCE(gb_w32_active_tasks[empty], t);
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+}
+
+static void gb_w32_unregister_active(struct task_struct *t)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
+		if (gb_w32_active_tasks[i] == t) {
+			WRITE_ONCE(gb_w32_active_tasks[i], NULL);
+			WRITE_ONCE(gb_w32_active_frames[i], NULL);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+}
+
+bool gb_w32_current_frame_aborted(void)
+{
+	int i;
+
+	if (likely(!(current->flags & PF_KTHREAD)))
+		return false;
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
+		if (READ_ONCE(gb_w32_active_tasks[i]) == current) {
+			struct gb_w32_frame *f;
+
+			smp_rmb();
+			f = READ_ONCE(gb_w32_active_frames[i]);
+			return f && READ_ONCE(f->aborted);
+		}
+	}
+	return false;
+}
+
+static int gb_w32_worker_fn(void *arg)
+{
+	struct gb_w32_worker *w = arg;
+
+	for (;;) {
+		struct gb_w32_frame *frame;
+		NTSTATUS st;
+		u64 ret;
+
+		if (wait_for_completion_interruptible(&w->wake) < 0) {
+			if (READ_ONCE(w->stopping) || kthread_should_stop())
+				break;
+			continue;
+		}
+		if (READ_ONCE(w->stopping) || kthread_should_stop())
+			break;
+
+		frame = READ_ONCE(w->active_frame);
+		if (!frame)
+			continue;
+
+		gb_w32_register_active(current, frame);
+		gb_ps_set_kthread_alias(current, frame->caller_ethread, &w->wfpu);
+		kthread_use_mm(frame->caller_mm);
+
+		st = gb_w32_ensure_gui_thread();
+		if (!NT_SUCCESS(st))
+			ret = (u64)(u32)st;
+		else
+			ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
+
+		kthread_unuse_mm(frame->caller_mm);
+		gb_ps_clear_kthread_alias(current);
+		gb_w32_unregister_active(current);
+
+		frame->ret = ret;
+		frame->cb_state = GB_W32_STATUS_DONE;
+
+		mutex_lock(&gb_w32_pool_lock);
+		WRITE_ONCE(w->active_frame, NULL);
+		reinit_completion(&w->wake);
+		if (!READ_ONCE(w->stopping))
+			list_add(&w->idle_node, &gb_w32_idle_workers);
+		mutex_unlock(&gb_w32_pool_lock);
+
+		complete(&frame->caller_wait);
+		gb_w32_frame_put(frame);
+	}
+	return 0;
+}
+
+static struct gb_w32_worker *gb_w32_worker_acquire(void)
+{
+	struct gb_w32_worker *w = NULL;
+	struct task_struct *t;
+	int id;
+
+	mutex_lock(&gb_w32_pool_lock);
+	if (!list_empty(&gb_w32_idle_workers)) {
+		w = list_first_entry(&gb_w32_idle_workers, struct gb_w32_worker, idle_node);
+		list_del_init(&w->idle_node);
+	}
+	mutex_unlock(&gb_w32_pool_lock);
+	if (w)
+		return w;
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return NULL;
+	INIT_LIST_HEAD(&w->all_node);
+	INIT_LIST_HEAD(&w->idle_node);
+	init_completion(&w->wake);
+	id = atomic_inc_return(&gb_w32_worker_seq);
+	t = kthread_create(gb_w32_worker_fn, w, "gb_w32/%d", id);
+	if (IS_ERR(t)) {
+		kfree(w);
+		return NULL;
+	}
+	get_task_struct(t);
+	w->task = t;
+	mutex_lock(&gb_w32_pool_lock);
+	list_add_tail(&w->all_node, &gb_w32_all_workers);
+	mutex_unlock(&gb_w32_pool_lock);
+	wake_up_process(t);
+	return w;
+}
+
+static void gb_w32_abort_frames_for_tgid(pid_t tgid, bool all)
+{
+	struct gb_w32_frame *f, *tmp;
+	LIST_HEAD(victims);
+
+	for (;;) {
+		mutex_lock(&gb_w32_pool_lock);
+		list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node) {
+			if (all || f->caller_tgid == tgid) {
+				list_move_tail(&f->susp_node, &victims);
+			}
+		}
+		mutex_unlock(&gb_w32_pool_lock);
+
+		if (list_empty(&victims))
+			break;
+
+		list_for_each_entry_safe(f, tmp, &victims, susp_node) {
+			list_del_init(&f->susp_node);
+			WRITE_ONCE(f->aborted, true);
+			f->cb_status = STATUS_PROCESS_IS_TERMINATING;
+			reinit_completion(&f->caller_wait);
+			complete(&f->worker_resume);
+			wait_for_completion(&f->caller_wait);
+			gb_w32_frame_put(f);
+		}
+	}
+}
+
+static void gb_w32_workers_shutdown(void)
+{
+	struct gb_w32_worker *w, *tmp;
+	LIST_HEAD(workers);
+
+	gb_w32_abort_frames_for_tgid(0, true);
+
+	mutex_lock(&gb_w32_pool_lock);
+	list_splice_init(&gb_w32_all_workers, &workers);
+	INIT_LIST_HEAD(&gb_w32_idle_workers);
+	list_for_each_entry(w, &workers, all_node) {
+		struct gb_w32_frame *af = READ_ONCE(w->active_frame);
+
+		WRITE_ONCE(w->stopping, true);
+		if (af) {
+			WRITE_ONCE(af->aborted, true);
+			complete(&af->worker_resume);
+		}
+		complete(&w->wake);
+		if (w->task)
+			wake_up_process(w->task);
+	}
+	mutex_unlock(&gb_w32_pool_lock);
+
+	list_for_each_entry_safe(w, tmp, &workers, all_node) {
+		list_del(&w->all_node);
+		if (w->task) {
+			kthread_stop(w->task);
+			put_task_struct(w->task);
+		}
+		kfree(w);
+	}
 }
 
 void gb_w32_teardown_current_process(void)
 {
 	PETHREAD thr;
 	PEPROCESS proc;
+
+	gb_w32_abort_frames_for_tgid(task_tgid_vnr(current), false);
 
 	if (!gb_w32_ssdt[1].registered || !gb_ps_get_win32_callouts())
 		return;
@@ -222,6 +627,11 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 	void *fn;
 	NTSTATUS st;
 
+	req->cb_state = GB_W32_STATUS_DONE;
+	req->cb_token = 0;
+	req->cb_api_num = 0;
+	req->cb_in_len = 0;
+
 	mutex_lock(&gb_w32rt_lock);
 	tbl = gb_w32_ssdt[1];
 	mutex_unlock(&gb_w32rt_lock);
@@ -239,12 +649,6 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		return 0;
 	}
 
-	st = gb_w32_ensure_gui_thread();
-	if (!NT_SUCCESS(st)) {
-		req->ret = (u64)(u32)st;
-		return 0;
-	}
-
 	rva = ((const u32 *)tbl.base)[idx];
 	fn = (u8 *)tbl.image_base + rva;
 	nargs = req->nargs;
@@ -256,10 +660,155 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 	if (nargs > GB_SERVICE_MAX_ARGS)
 		nargs = GB_SERVICE_MAX_ARGS;
 
-	req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
+	/*
+	 * When the caller provides a callback buffer (cb_buf_ptr != 0), run the
+	 * W32 syscall on a warm kthread worker carrying our mm and PETHREAD
+	 * identity so win32k can suspend mid-call on KeUserModeCallback and
+	 * resume on NtCallbackReturn (supporting arbitrary nested W32 calls).
+	 */
+	if (req->cb_buf_ptr && req->cb_buf_cap > 0 && current->mm) {
+		PETHREAD thr = gb_ps_current_thread();
+		struct gb_w32_worker *w;
+		struct gb_w32_frame *frame;
+
+		if (!thr) {
+			req->ret = (u64)(u32)STATUS_NO_MEMORY;
+			return 0;
+		}
+		gb_w32_sync_current_teb(thr);
+
+		frame = kzalloc(sizeof(*frame), GFP_KERNEL);
+		if (!frame)
+			return -ENOMEM;
+		w = gb_w32_worker_acquire();
+		if (!w) {
+			kfree(frame);
+			return -ENOMEM;
+		}
+
+		INIT_LIST_HEAD(&frame->susp_node);
+		refcount_set(&frame->refs, 2); /* caller + worker */
+		frame->token = (u64)atomic64_inc_return(&gb_w32_next_token);
+		frame->caller_tgid = task_tgid_vnr(current);
+		frame->worker_task = w->task;
+		mmget(current->mm);
+		frame->caller_mm = current->mm;
+		gb_ps_reference(thr);
+		frame->caller_ethread = thr;
+		frame->fn = fn;
+		frame->ssn = req->ssn;
+		frame->nargs = nargs;
+		memcpy(frame->args, req->args, sizeof(frame->args));
+		frame->cb_buf_ptr = req->cb_buf_ptr;
+		frame->cb_buf_cap = req->cb_buf_cap;
+		init_completion(&frame->caller_wait);
+		init_completion(&frame->worker_resume);
+
+		WRITE_ONCE(w->active_frame, frame);
+		complete(&w->wake);
+
+		if (wait_for_completion_interruptible(&frame->caller_wait) < 0) {
+			WRITE_ONCE(frame->aborted, true);
+			frame->cb_status = STATUS_PROCESS_IS_TERMINATING;
+			complete(&frame->worker_resume);
+			if (frame->worker_task)
+				wake_up_process(frame->worker_task);
+			wait_for_completion_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
+			gb_w32_frame_put(frame);
+			return -EINTR;
+		}
+
+		if (frame->cb_state == GB_W32_STATUS_CALLBACK) {
+			req->cb_state = GB_W32_STATUS_CALLBACK;
+			req->cb_token = frame->token;
+			req->cb_api_num = frame->cb_api_num;
+			req->cb_in_len = frame->cb_in_len;
+			mutex_lock(&gb_w32_pool_lock);
+			list_add_tail(&frame->susp_node, &gb_w32_suspended_frames);
+			mutex_unlock(&gb_w32_pool_lock);
+			return 0;
+		}
+
+		req->ret = frame->ret;
+		gb_w32_frame_put(frame);
+	} else {
+		st = gb_w32_ensure_gui_thread();
+		if (!NT_SUCCESS(st)) {
+			req->ret = (u64)(u32)st;
+			return 0;
+		}
+		req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
+	}
+
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[w32]: ssn=0x%04x fn=%px nargs=%u -> 0x%llx\n",
-			req->ssn, fn, nargs, (unsigned long long)req->ret);
+		pr_info("glassbone[w32]: ssn=0x%04x fn=%px nargs=%u a=(0x%llx,0x%llx,0x%llx,0x%llx) -> 0x%llx\n",
+			req->ssn, fn, nargs,
+			(unsigned long long)req->args[0],
+			(unsigned long long)req->args[1],
+			(unsigned long long)req->args[2],
+			(unsigned long long)req->args[3],
+			(unsigned long long)req->ret);
+	return 0;
+}
+
+int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
+{
+	struct gb_w32_frame *f, *frame = NULL;
+	pid_t tgid = task_tgid_vnr(current);
+
+	req->cb_state = GB_W32_STATUS_DONE;
+	req->ret = 0;
+	req->cb_api_num = 0;
+	req->cb_in_len = 0;
+
+	mutex_lock(&gb_w32_pool_lock);
+	list_for_each_entry(f, &gb_w32_suspended_frames, susp_node) {
+		if (f->caller_tgid == tgid &&
+		    (req->cb_token == 0 || f->token == req->cb_token)) {
+			list_del_init(&f->susp_node);
+			frame = f;
+			break;
+		}
+	}
+	mutex_unlock(&gb_w32_pool_lock);
+
+	if (!frame)
+		return -ENOENT;
+
+	frame->cb_out_buf_ptr = req->out_buf_ptr;
+	frame->cb_out_len = req->out_len;
+	frame->cb_status = req->cb_status;
+	if (req->cb_buf_ptr && req->cb_buf_cap > 0) {
+		frame->cb_buf_ptr = req->cb_buf_ptr;
+		frame->cb_buf_cap = req->cb_buf_cap;
+	}
+	frame->cb_state = GB_W32_STATUS_DONE;
+	reinit_completion(&frame->caller_wait);
+	complete(&frame->worker_resume);
+
+	if (wait_for_completion_interruptible(&frame->caller_wait) < 0) {
+		WRITE_ONCE(frame->aborted, true);
+		frame->cb_status = STATUS_PROCESS_IS_TERMINATING;
+		complete(&frame->worker_resume);
+		if (frame->worker_task)
+			wake_up_process(frame->worker_task);
+		wait_for_completion_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
+		gb_w32_frame_put(frame);
+		return -EINTR;
+	}
+
+	if (frame->cb_state == GB_W32_STATUS_CALLBACK) {
+		req->cb_state = GB_W32_STATUS_CALLBACK;
+		req->cb_api_num = frame->cb_api_num;
+		req->cb_in_len = frame->cb_in_len;
+		mutex_lock(&gb_w32_pool_lock);
+		list_add_tail(&frame->susp_node, &gb_w32_suspended_frames);
+		mutex_unlock(&gb_w32_pool_lock);
+		return 0;
+	}
+
+	req->ret = frame->ret;
+	gb_w32_frame_put(frame);
 	return 0;
 }
 
@@ -359,16 +908,56 @@ void gb_w32_register_kernel_exports(void *set_fn)
 static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG in_len,
 					    PVOID *out_buf, PULONG out_len)
 {
-	(void)in_buf;
-	(void)in_len;
+	struct gb_w32_frame *frame = gb_w32_current_worker_frame();
+	NTSTATUS st;
+
 	if (out_buf)
 		*out_buf = NULL;
 	if (out_len)
 		*out_len = 0;
+
+	if (!frame || !frame->cb_buf_ptr) {
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: KeUserModeCallback(api=%u) -> NOT_SUPPORTED\n",
+				api_num);
+		return STATUS_NOT_SUPPORTED;
+	}
+	if (READ_ONCE(frame->aborted))
+		return STATUS_PROCESS_IS_TERMINATING;
+	if (in_len > frame->cb_buf_cap)
+		return STATUS_BUFFER_OVERFLOW;
+	if (in_len > 0 && in_buf) {
+		if (copy_to_user((void __user *)(uintptr_t)frame->cb_buf_ptr, in_buf, in_len)) {
+			gb_uac_restore_if_active();
+			return STATUS_ACCESS_VIOLATION;
+		}
+	}
+
+	frame->cb_api_num = api_num;
+	frame->cb_in_len = in_len;
+	frame->cb_state = GB_W32_STATUS_CALLBACK;
+	reinit_completion(&frame->worker_resume);
+
+	/* Detach mm while suspended so the caller's mm isn't pinned across user execution. */
+	kthread_unuse_mm(frame->caller_mm);
+	complete(&frame->caller_wait);
+
+	wait_for_completion(&frame->worker_resume);
+	kthread_use_mm(frame->caller_mm);
+	gb_uac_restore_if_active();
+
+	if (READ_ONCE(frame->aborted))
+		return STATUS_PROCESS_IS_TERMINATING;
+	if (out_buf)
+		*out_buf = (PVOID)(uintptr_t)frame->cb_out_buf_ptr;
+	if (out_len)
+		*out_len = frame->cb_out_len;
+	st = frame->cb_status;
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: KeUserModeCallback(api=%u) -> NOT_SUPPORTED\n",
-			api_num);
-	return STATUS_NOT_SUPPORTED;
+		pr_info("glassbone[trace]: KeUserModeCallback(api=%u, in=%u) -> st=0x%08x out=%px(%u)\n",
+			api_num, in_len, (u32)st,
+			(void *)(uintptr_t)frame->cb_out_buf_ptr, frame->cb_out_len);
+	return st;
 }
 
 static BOOLEAN NTAPI rt_KeIsAttachedProcess(void)
@@ -486,8 +1075,22 @@ static void NTAPI rt_ExUnregisterExtension(PVOID ext)
 static void NTAPI rt_ExReleasePushLockEx(u64 *lock, ULONG flags)
 {
 	(void)flags;
-	if (lock)
-		WRITE_ONCE(*lock, 0);
+	if (!lock)
+		return;
+	for (;;) {
+		u64 cur = READ_ONCE(*lock);
+		u64 share = cur & ~0xFULL;
+		u64 next;
+
+		if (cur == 0ULL)
+			return;
+		if (share > 0x10ULL)
+			next = (cur - 0x10ULL) | 1ULL;
+		else
+			next = 0ULL;
+		if (__sync_bool_compare_and_swap(lock, cur, next))
+			return;
+	}
 }
 
 static BOOLEAN NTAPI rt_ExTryAcquirePushLockSharedEx(u64 *lock, ULONG flags)
@@ -495,10 +1098,21 @@ static BOOLEAN NTAPI rt_ExTryAcquirePushLockSharedEx(u64 *lock, ULONG flags)
 	(void)flags;
 	if (!lock)
 		return 0;
-	if (READ_ONCE(*lock) & 1ULL)
+	for (;;) {
+		u64 cur = READ_ONCE(*lock);
+
+		if (cur == 0ULL) {
+			if (__sync_bool_compare_and_swap(lock, 0ULL, 0x11ULL))
+				return 1;
+			continue;
+		}
+		if ((cur & ~0xFULL) != 0ULL) {
+			if (__sync_bool_compare_and_swap(lock, cur, (cur + 0x10ULL) | 1ULL))
+				return 1;
+			continue;
+		}
 		return 0;
-	WRITE_ONCE(*lock, (READ_ONCE(*lock) + 0x10ULL) | 1ULL);
-	return 1;
+	}
 }
 
 static BOOLEAN NTAPI rt_ExTryConvertPushLockSharedToExclusiveEx(u64 *lock, ULONG flags)
@@ -506,17 +1120,25 @@ static BOOLEAN NTAPI rt_ExTryConvertPushLockSharedToExclusiveEx(u64 *lock, ULONG
 	(void)flags;
 	if (!lock)
 		return 0;
-	WRITE_ONCE(*lock, 1ULL);
-	return 1;
+	return __sync_bool_compare_and_swap(lock, 0x11ULL, 1ULL) ? 1 : 0;
 }
 
 struct gb_fast_res_entry {
 	struct list_head node;
 	PVOID res;
 	struct rw_semaphore rw;
-	struct task_struct *excl_owner;
+	PVOID excl_owner;
+	struct task_struct *excl_task;
 	u32 excl_depth;
+	atomic_t shared_cnt;
 };
+
+static inline PVOID gb_fast_res_cur_owner(void)
+{
+	PETHREAD thr = gb_ps_current_thread();
+
+	return thr ? (PVOID)thr : (PVOID)current;
+}
 
 static LIST_HEAD(gb_fast_resources);
 static DEFINE_SPINLOCK(gb_fast_res_spin);
@@ -575,30 +1197,35 @@ static NTSTATUS NTAPI rt_ExDeleteFastResource(PVOID res)
 
 static void NTAPI rt_ExInitializeFastOwnerEntry(PVOID owner_entry)
 {
-	if (owner_entry)
-		memset(owner_entry, 0, 48);
+	if (owner_entry) {
+		memset(owner_entry, 0, 40);
+		*(PVOID *)((u8 *)owner_entry + 0x10) = gb_ps_current_thread();
+	}
 }
 
 static BOOLEAN NTAPI rt_ExAcquireFastResourceExclusive(PVOID res, PVOID owner_entry,
 						       BOOLEAN wait)
 {
 	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
+	PVOID me = gb_fast_res_cur_owner();
 
 	if (owner_entry)
-		*(u8 *)owner_entry = 1; /* exclusive flag */
+		*((u8 *)owner_entry + 0x20) = 1; /* exclusive flag */
 	if (!e)
 		return 1;
-	if (READ_ONCE(e->excl_owner) == current) {
+	if (READ_ONCE(e->excl_owner) == me) {
 		e->excl_depth++;
 		return 1;
 	}
 	if (wait) {
-		down_write(&e->rw);
+		if (down_write_killable(&e->rw))
+			return 0;
 	} else {
 		if (!down_write_trylock(&e->rw))
 			return 0;
 	}
-	WRITE_ONCE(e->excl_owner, current);
+	WRITE_ONCE(e->excl_owner, me);
+	WRITE_ONCE(e->excl_task, current);
 	e->excl_depth = 1;
 	return 1;
 }
@@ -607,42 +1234,72 @@ static BOOLEAN NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry
 						    BOOLEAN wait)
 {
 	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
+	PVOID me = gb_fast_res_cur_owner();
 
 	if (owner_entry)
-		*(u8 *)owner_entry = 0; /* shared flag */
+		*((u8 *)owner_entry + 0x20) = 0; /* shared flag */
 	if (!e)
 		return 1;
-	if (READ_ONCE(e->excl_owner) == current) {
+	if (READ_ONCE(e->excl_owner) == me) {
 		if (owner_entry)
-			*(u8 *)owner_entry = 1;
+			*((u8 *)owner_entry + 0x20) = 1;
 		e->excl_depth++;
 		return 1;
 	}
 	if (wait) {
-		down_read(&e->rw);
+		if (down_read_killable(&e->rw))
+			return 0;
+		atomic_inc(&e->shared_cnt);
 		return 1;
 	}
-	return down_read_trylock(&e->rw) ? 1 : 0;
+	if (!down_read_trylock(&e->rw))
+		return 0;
+	atomic_inc(&e->shared_cnt);
+	return 1;
 }
 
 static void NTAPI rt_ExReleaseFastResource(PVOID res, PVOID owner_entry)
 {
 	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
-	bool excl = owner_entry && (*(u8 *)owner_entry != 0);
+	PVOID me = gb_fast_res_cur_owner();
+	bool excl = owner_entry && (*((u8 *)owner_entry + 0x20) != 0);
 
 	if (!e)
 		return;
-	if (excl || READ_ONCE(e->excl_owner) == current) {
+	if (excl || READ_ONCE(e->excl_owner) == me) {
+		if (READ_ONCE(e->excl_owner) != me)
+			return;
 		if (e->excl_depth > 1) {
 			e->excl_depth--;
 			return;
 		}
 		e->excl_depth = 0;
 		WRITE_ONCE(e->excl_owner, NULL);
+		WRITE_ONCE(e->excl_task, NULL);
 		up_write(&e->rw);
 	} else {
-		up_read(&e->rw);
+		if (atomic_dec_if_positive(&e->shared_cnt) >= 0)
+			up_read(&e->rw);
 	}
+}
+
+void gb_fast_res_release_for_task(struct task_struct *task)
+{
+	struct gb_fast_res_entry *e;
+	unsigned long flags;
+
+	if (!task)
+		return;
+	spin_lock_irqsave(&gb_fast_res_spin, flags);
+	list_for_each_entry(e, &gb_fast_resources, node) {
+		if (READ_ONCE(e->excl_task) == task) {
+			e->excl_depth = 0;
+			WRITE_ONCE(e->excl_owner, NULL);
+			WRITE_ONCE(e->excl_task, NULL);
+			up_write(&e->rw);
+		}
+	}
+	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
 }
 
 static BOOLEAN NTAPI rt_ExIsFastResourceContended(PVOID res)
@@ -659,35 +1316,6 @@ static void NTAPI rt_ExEnterCriticalRegionAndAcquireFastMutexUnsafe(PVOID fm)
 static void NTAPI rt_ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(PVOID fm)
 {
 	(void)fm;
-}
-
-static PVOID NTAPI rt_ExEnterPriorityRegionAndAcquireResourceShared(PVOID res)
-{
-	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
-
-	if (e)
-		down_read(&e->rw);
-	return gb_ps_current_thread();
-}
-
-/* PAGED_LOOKASIDE_LIST x64: offset 0x20 = Size (ULONG), 0x30 = Allocate, 0x38 = Free */
-static PVOID NTAPI rt_ExAllocateFromPagedLookasideList(PVOID lookaside)
-{
-	u32 sz = 256;
-
-	if (lookaside) {
-		u32 ls = *(u32 *)((u8 *)lookaside + 0x20);
-
-		if (ls > 0 && ls <= (16U * 1024U * 1024U))
-			sz = ls;
-	}
-	return kzalloc(sz, GFP_KERNEL);
-}
-
-static void NTAPI rt_ExFreeToPagedLookasideList(PVOID lookaside, PVOID entry)
-{
-	(void)lookaside;
-	kfree(entry);
 }
 
 static DEFINE_SPINLOCK(gb_interlocked_list_spin);
@@ -1386,6 +2014,13 @@ static struct gb_kheap *gb_kheap_find_by_ptr_locked(PVOID ptr)
 	return NULL;
 }
 
+struct gb_kheap_fallback {
+	struct list_head node;
+	void *ptr;
+};
+
+static LIST_HEAD(gb_kheap_fallbacks);
+
 static void gb_kheap_free_meta(struct gb_kheap *h)
 {
 	struct gb_kheap_block *b, *tmp;
@@ -1505,12 +2140,28 @@ static PVOID NTAPI rt_RtlAllocateHeap(PVOID heap, ULONG flags, SIZE_T size)
 		return res;
 	}
 	mutex_unlock(&gb_kheap_list_lock);
-	return kvzalloc(size ? size : 16, GFP_KERNEL);
+	{
+		void *p = kvzalloc(size ? size : 16, GFP_KERNEL);
+		struct gb_kheap_fallback *fb;
+
+		if (!p)
+			return NULL;
+		fb = kmalloc(sizeof(*fb), GFP_KERNEL);
+		if (fb) {
+			fb->ptr = p;
+			mutex_lock(&gb_kheap_list_lock);
+			list_add_tail(&fb->node, &gb_kheap_fallbacks);
+			mutex_unlock(&gb_kheap_list_lock);
+		}
+		return p;
+	}
 }
 
 static BOOLEAN NTAPI rt_RtlFreeHeap(PVOID heap, ULONG flags, PVOID ptr)
 {
 	struct gb_kheap *h;
+	struct gb_kheap_fallback *fb, *fbtmp;
+	bool is_fallback = false;
 
 	(void)flags;
 	if (!ptr)
@@ -1555,8 +2206,17 @@ static BOOLEAN NTAPI rt_RtlFreeHeap(PVOID heap, ULONG flags, PVOID ptr)
 		mutex_unlock(&gb_kheap_list_lock);
 		return 1;
 	}
+	list_for_each_entry_safe(fb, fbtmp, &gb_kheap_fallbacks, node) {
+		if (fb->ptr == ptr) {
+			list_del(&fb->node);
+			kfree(fb);
+			is_fallback = true;
+			break;
+		}
+	}
 	mutex_unlock(&gb_kheap_list_lock);
-	kvfree(ptr);
+	if (is_fallback)
+		kvfree(ptr);
 	return 1;
 }
 
@@ -1907,7 +2567,8 @@ static NTSTATUS NTAPI rt_LdrResFindResourceDirectory(PVOID dll_handle, u64 type,
 
 /* ---- Module init / exit for real Win32k Object Manager types ---- */
 
-static int gb_create_w32_type(const WCHAR *name, POBJECT_TYPE *out)
+static int gb_create_w32_type_ex(const WCHAR *name, u32 gr, u32 gw, u32 ge, u32 ga,
+				 POBJECT_TYPE *out)
 {
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
@@ -1915,13 +2576,19 @@ static int gb_create_w32_type(const WCHAR *name, POBJECT_TYPE *out)
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
 	init.ObjectTypeFlags = GB_OBTYPE_MAINTAIN_HANDLES;
-	init.GenericMapping[0] = 0x00020001U;
-	init.GenericMapping[1] = 0x00020002U;
-	init.GenericMapping[2] = 0x00020004U;
-	init.GenericMapping[3] = 0x001F000FU;
-	init.ValidAccessMask = 0x001F000FU;
+	init.GenericMapping[0] = gr;
+	init.GenericMapping[1] = gw;
+	init.GenericMapping[2] = ge;
+	init.GenericMapping[3] = ga;
+	init.ValidAccessMask = ga;
 	st = gb_ob_create_type(name, &init, NULL, out);
 	return NT_SUCCESS(st) ? 0 : -ENOMEM;
+}
+
+static int gb_create_w32_type(const WCHAR *name, POBJECT_TYPE *out)
+{
+	return gb_create_w32_type_ex(name, 0x00020001U, 0x00020002U,
+				     0x00020004U, 0x001F000FU, out);
 }
 
 int gb_win32k_exports_init(void)
@@ -1937,8 +2604,10 @@ int gb_win32k_exports_init(void)
 	memset(gb_silo_slot_used, 0, sizeof(gb_silo_slot_used));
 	memset(gb_host_silo_slots, 0, sizeof(gb_host_silo_slots));
 
-	if (gb_create_w32_type(n_winsta, &gb_ex_window_station_type) ||
-	    gb_create_w32_type(n_desk, &gb_ex_desktop_type) ||
+	if (gb_create_w32_type_ex(n_winsta, 0x00020303U, 0x0002001CU, 0x00020060U, 0x000F037FU,
+				  &gb_ex_window_station_type) ||
+	    gb_create_w32_type_ex(n_desk, 0x00020041U, 0x000200BEU, 0x00020100U, 0x000F01FFU,
+				  &gb_ex_desktop_type) ||
 	    gb_create_w32_type(n_comp, &gb_ex_composition_type) ||
 	    gb_create_w32_type(n_core, &gb_ex_core_messaging_type) ||
 	    gb_create_w32_type(n_act, &gb_ex_activation_type) ||
@@ -1954,6 +2623,8 @@ void gb_win32k_exports_exit(void)
 	struct gb_fast_res_entry *fe, *fetmp;
 	unsigned long flags;
 	u32 i;
+
+	gb_w32_workers_shutdown();
 
 	mutex_lock(&gb_w32rt_lock);
 	list_for_each_entry_safe(eh, ehtmp, &gb_ext_hosts, node) {
@@ -1982,11 +2653,17 @@ void gb_win32k_exports_exit(void)
 
 	{
 		struct gb_kheap *kh, *khtmp;
+		struct gb_kheap_fallback *fb, *fbtmp;
 
 		mutex_lock(&gb_kheap_list_lock);
 		list_for_each_entry_safe(kh, khtmp, &gb_kheaps, node) {
 			list_del(&kh->node);
 			gb_kheap_free_meta(kh);
+		}
+		list_for_each_entry_safe(fb, fbtmp, &gb_kheap_fallbacks, node) {
+			list_del(&fb->node);
+			kvfree(fb->ptr);
+			kfree(fb);
 		}
 		mutex_unlock(&gb_kheap_list_lock);
 	}
@@ -2039,10 +2716,6 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	  (void *)rt_ExEnterCriticalRegionAndAcquireFastMutexUnsafe },
 	{ "ExReleaseFastMutexUnsafeAndLeaveCriticalRegion",
 	  (void *)rt_ExReleaseFastMutexUnsafeAndLeaveCriticalRegion },
-	{ "ExEnterPriorityRegionAndAcquireResourceShared",
-	  (void *)rt_ExEnterPriorityRegionAndAcquireResourceShared },
-	{ "ExAllocateFromPagedLookasideList",          (void *)rt_ExAllocateFromPagedLookasideList },
-	{ "ExFreeToPagedLookasideList",                (void *)rt_ExFreeToPagedLookasideList },
 	{ "ExInterlockedInsertHeadList",               (void *)rt_ExInterlockedInsertHeadList },
 	{ "ExInterlockedInsertTailList",               (void *)rt_ExInterlockedInsertTailList },
 	{ "ExInterlockedRemoveHeadList",               (void *)rt_ExInterlockedRemoveHeadList },

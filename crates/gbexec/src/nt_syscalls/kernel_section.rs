@@ -108,7 +108,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 // Pre-boot/WoW64 special sections handled in gbexec until real smss/csrss.
                 if root_lower.contains("knowndlls32")
                     || lower.starts_with("\\knowndlls32\\")
-                    || lower.contains("sharedsection")
                     || lower.contains("dbwin_buffer")
                 {
                     return None;

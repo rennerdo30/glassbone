@@ -23,6 +23,7 @@
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_exports.h"
+#include "driver_host.h"
 #include "../include/glassbone_uapi.h"
 
 #define GB_CM_MAX_PATH   512
@@ -667,6 +668,8 @@ static u32 gb_cm_value_data(const struct gb_cm_key *k, const struct gb_cm_value 
 		memcpy(dst, v->data, n);
 		return n;
 	}
+	if (!k->hive)
+		return 0;
 	return gb_hive_value_data(k->hive, &v->hv, dst, n);
 }
 
@@ -685,7 +688,8 @@ static bool gb_cm_find_value(const struct gb_cm_key *k, const WCHAR *name, size_
 	default:
 		break;
 	}
-	if (k->cell == GB_HCELL_NIL || !gb_hive_find_value(k->hive, k->cell, name, n, &hv))
+	if (!k->hive || k->cell == GB_HCELL_NIL ||
+	    !gb_hive_find_value(k->hive, k->cell, name, n, &hv))
 		return false;
 	gb_cm_value_from_hive(out, &hv);
 	return true;
@@ -700,7 +704,8 @@ static bool gb_cm_value_at(const struct gb_cm_key *k, u32 index, struct gb_cm_va
 
 	/* The overlay leaves the key's values alone: the hive's list is the answer, by index */
 	if (!gb_cmo_value_entries(k->path, k->chars)) {
-		if (k->cell == GB_HCELL_NIL || !gb_hive_value_at(k->hive, k->cell, index, &hv))
+		if (!k->hive || k->cell == GB_HCELL_NIL ||
+		    !gb_hive_value_at(k->hive, k->cell, index, &hv))
 			return false;
 		gb_cm_value_from_hive(out, &hv);
 		return true;
@@ -711,7 +716,7 @@ static bool gb_cm_value_at(const struct gb_cm_key *k, u32 index, struct gb_cm_va
 		gb_cm_value_from_overlay(out, &r);
 		return true;
 	}
-	if (k->cell == GB_HCELL_NIL)
+	if (!k->hive || k->cell == GB_HCELL_NIL)
 		return false;
 	for (i = 0; gb_hive_value_at(k->hive, k->cell, i, &hv); i++) {
 		gb_cm_value_from_hive(out, &hv);
@@ -776,7 +781,7 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		info.subkeys = gb_cm_subkey_count(k, &max_name);
 		info.max_name = max_name;
 	}
-	if (k->hive && (klass == GB_KEY_FULL || klass == GB_KEY_CACHED)) {
+	if (klass == GB_KEY_FULL || klass == GB_KEY_CACHED) {
 		v = kmalloc(sizeof(*v), GFP_KERNEL);
 		if (!v)
 			return STATUS_INSUFFICIENT_RESOURCES;
@@ -852,10 +857,18 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		break;
 	case GB_KEY_VIRTUALIZATION:
 	case GB_KEY_HANDLE_TAGS:
-	case GB_KEY_TRUST:
 	case GB_KEY_LAYER:
-		/* not virtualized, no handle tags, no trust or layer flags */
+		/* not virtualized, no handle tags, no layer flags */
 		hdr = size = sizeof(u32);
+		break;
+	case GB_KEY_TRUST:
+		/*
+		 * KEY_TRUST_INFORMATION: bit 0 (TrustedKey) is set for keys in
+		 * trusted system hives (HKLM\SYSTEM, SOFTWARE, SAM, SECURITY).
+		 * ntdll!RtlpVerifyKeyIsTrustable fails fast if TrustedKey == 0.
+		 */
+		hdr = size = sizeof(u32);
+		gb_put32(buf, cap, 0, 1);
 		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
@@ -949,6 +962,8 @@ static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
 		up_read(&gb_cm_lock);
 	kfree(cur);
 	gb_ob_dereference(obj);
+	if (write)
+		gb_uac_restore_if_active();
 	return st;
 }
 
@@ -1035,6 +1050,7 @@ NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG at
 		}
 	}
 	up_write(&gb_cm_lock);
+	gb_uac_restore_if_active();
 	st = gb_cm_service_status(st);
 	if (!st)
 		st = gb_cm_new_key_object(key, &obj);
@@ -1115,7 +1131,7 @@ static NTSTATUS gb_cm_do_query_value(struct gb_cm_key *k, void *p)
 
 	if (!v)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (!k->hive || !gb_cm_find_value(k, c->name, c->chars, v))
+	if (!gb_cm_find_value(k, c->name, c->chars, v))
 		st = STATUS_OBJECT_NAME_NOT_FOUND;
 	else
 		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
@@ -1140,7 +1156,7 @@ static NTSTATUS gb_cm_do_enumerate_value(struct gb_cm_key *k, void *p)
 
 	if (!v)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (!k->hive || !gb_cm_value_at(k, c->index, v))
+	if (!gb_cm_value_at(k, c->index, v))
 		st = STATUS_NO_MORE_ENTRIES;
 	else
 		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
@@ -1580,14 +1596,40 @@ static const struct gb_object_type_initializer gb_cm_key_type_init = {
 	.ValidAccessMask = 0x000F003FU,
 };
 
+static void gb_cm_seed_hardware_keys(void)
+{
+	static const WCHAR *const hw_keys[] = {
+		L"\\REGISTRY\\MACHINE\\HARDWARE",
+		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION",
+		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System",
+		L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP",
+		L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO",
+		L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP",
+	};
+	size_t i;
+
+	down_write(&gb_cm_lock);
+	for (i = 0; i < ARRAY_SIZE(hw_keys); i++) {
+		size_t n = gb_wlen(hw_keys[i]);
+
+		if (!gb_cmo_key_created(hw_keys[i], n))
+			(void)gb_cmo_create_key(hw_keys[i], n, NULL, 0, true);
+	}
+	up_write(&gb_cm_lock);
+}
+
 int gb_cm_init(void)
 {
 	struct gb_ob_native_procs none = { 0 };
+	int rc;
 
 	if (gb_cmo_init())
 		return -ENOMEM;
-	return gb_ob_create_type(L"Key", &gb_cm_key_type_init, &none, &gb_cm_key_type) ? -ENOMEM
-										      : 0;
+	rc = gb_ob_create_type(L"Key", &gb_cm_key_type_init, &none, &gb_cm_key_type) ? -ENOMEM
+										     : 0;
+	if (!rc)
+		gb_cm_seed_hardware_keys();
+	return rc;
 }
 
 void gb_cm_exit(void)

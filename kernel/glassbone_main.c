@@ -434,6 +434,21 @@ static long gb_ioctl_w32_syscall(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_w32_callback_return(unsigned long arg)
+{
+	struct gb_w32_callback_return req;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	rc = gb_w32_callback_return_ioctl(&req);
+	if (rc)
+		return rc;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -461,6 +476,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_boot(arg);
 	case GLASSBONE_IOC_W32_SYSCALL:
 		return gb_ioctl_w32_syscall(arg);
+	case GLASSBONE_IOC_W32_CALLBACK_RETURN:
+		return gb_ioctl_w32_callback_return(arg);
 	default:
 		return -ENOTTY;
 	}

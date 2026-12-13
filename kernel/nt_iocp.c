@@ -174,7 +174,7 @@ static void gb_wait_pkt_detach_refs(struct gb_wait_pkt_obj *wp)
 			wp->in_iocp_queue = false;
 			if (iocp->depth > 0)
 				iocp->depth--;
-			WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+			gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 		}
 		spin_unlock(&iocp->lock);
 	}
@@ -224,7 +224,7 @@ static void gb_iocp_enqueue_locked(struct gb_iocp_obj *iocp, struct gb_iocp_pack
 {
 	list_add_tail(&pkt->node, &iocp->packets);
 	iocp->depth++;
-	WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+	gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 	wake_up_interruptible(&iocp->wq);
 }
 
@@ -253,8 +253,8 @@ NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
 	gb_iocp_enqueue_locked(iocp, pkt);
 	spin_unlock_irqrestore(&iocp->lock, flags);
 
-	/* Also signal any thread waiting on the IoCompletion handle directly. */
-	gb_ke_signal_object(&iocp->header);
+	/* Notify any WaitCompletionPackets chained onto this IoCompletion object. */
+	gb_iocp_on_object_signaled(&iocp->header);
 	return STATUS_SUCCESS;
 }
 
@@ -282,7 +282,7 @@ static u32 gb_iocp_pop_batch(struct gb_iocp_obj *iocp, struct gb_iocp_entry_u *o
 			kfree(pkt);
 		n++;
 	}
-	WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+	gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 	spin_unlock_irqrestore(&iocp->lock, flags);
 	return n;
 }
@@ -375,6 +375,238 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 	}
 }
 
+NTSTATUS gb_iocp_create_kernel(PHANDLE out_h, ACCESS_MASK desired,
+			       ULONG attrs, ULONG concurrency)
+{
+	PVOID obj = NULL;
+	struct gb_iocp_obj *iocp;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_h)
+		return STATUS_INVALID_PARAMETER;
+	attrs &= (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE);
+	st = gb_ob_create_object(gb_io_completion_type, NULL, attrs, NULL,
+				 sizeof(*iocp), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	iocp = obj;
+	iocp->header.Type = QueueObject;
+	iocp->header.Size = sizeof(DISPATCHER_HEADER) / sizeof(u32);
+	iocp->header.SignalState = 0;
+	iocp->header.WaitListHead.Flink = &iocp->header.WaitListHead;
+	iocp->header.WaitListHead.Blink = &iocp->header.WaitListHead;
+	spin_lock_init(&iocp->lock);
+	init_waitqueue_head(&iocp->wq);
+	INIT_LIST_HEAD(&iocp->packets);
+	iocp->depth = 0;
+	iocp->max_concurrency = concurrency;
+
+	st = gb_ob_create_handle(obj, desired ? desired : GB_IOCP_ALL_ACCESS, attrs, &h);
+	gb_ob_dereference(obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	*out_h = h;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
+				  PULONG removed_out, const s64 *timeout, bool alertable)
+{
+	PVOID obj = NULL;
+	struct gb_iocp_obj *iocp;
+	struct gb_iocp_entry_u *entries = (struct gb_iocp_entry_u *)entries_out;
+	u32 n = 0;
+	NTSTATUS st;
+
+	if (count == 0 || !entries_out || !removed_out)
+		return STATUS_INVALID_PARAMETER;
+	if (count > 4096)
+		count = 4096;
+
+	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	iocp = obj;
+
+	for (;;) {
+		int rc;
+
+		n = gb_iocp_pop_batch(iocp, entries, count);
+		if (n > 0)
+			break;
+		rc = gb_iocp_wait_for_data(iocp, timeout);
+		if (rc == -ETIMEDOUT) {
+			gb_ob_dereference(obj);
+			*removed_out = 0;
+			return STATUS_TIMEOUT;
+		}
+		if (rc < 0) {
+			gb_ob_dereference(obj);
+			*removed_out = 0;
+			return alertable ? STATUS_USER_APC : GB_STATUS_KERNEL_APC;
+		}
+	}
+	gb_ob_dereference(obj);
+	*removed_out = n;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_wait_pkt_create_kernel(PHANDLE out_h, ACCESS_MASK desired, ULONG attrs)
+{
+	PVOID obj = NULL;
+	struct gb_wait_pkt_obj *wp;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_h)
+		return STATUS_INVALID_PARAMETER;
+	attrs &= (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE);
+	st = gb_ob_create_object(gb_wait_pkt_type, NULL, attrs, NULL, sizeof(*wp), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	wp = obj;
+	INIT_LIST_HEAD(&wp->global_node);
+	INIT_LIST_HEAD(&wp->inline_pkt.node);
+	wp->inline_pkt.is_inline = true;
+	wp->inline_pkt.owner_wait_pkt = wp;
+
+	st = gb_ob_create_handle(obj, desired ? desired : GB_WAIT_PKT_ALL_ACCESS, attrs, &h);
+	gb_ob_dereference(obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	*out_h = h;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_wait_pkt_associate_kernel(HANDLE pkt_h, HANDLE iocp_h, HANDLE target_h,
+				      u64 key_ctx, u64 apc_ctx, NTSTATUS io_st,
+				      u64 io_info, BOOLEAN *already_sig)
+{
+	PVOID wp_obj = NULL, iocp_obj = NULL, target_obj = NULL;
+	struct gb_wait_pkt_obj *wp;
+	struct gb_iocp_obj *iocp;
+	u8 sig = 0;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp_obj, NULL);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(wp_obj);
+		return st;
+	}
+	st = gb_ob_reference_by_handle(target_h, NULL, &target_obj, NULL);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(wp_obj);
+		return st;
+	}
+	if (!gb_iocp_is_waitable_target(target_obj)) {
+		gb_ob_dereference(target_obj);
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(wp_obj);
+		return STATUS_OBJECT_TYPE_MISMATCH;
+	}
+
+	wp = wp_obj;
+	iocp = iocp_obj;
+	gb_wait_pkt_detach_refs(wp);
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	wp->target_obj = target_obj;
+	wp->iocp_obj = iocp_obj;
+	wp->associated = true;
+	wp->inline_pkt.key_ctx = key_ctx;
+	wp->inline_pkt.apc_ctx = apc_ctx;
+	wp->inline_pkt.status = io_st;
+	wp->inline_pkt.info = io_info;
+	wp->inline_pkt.is_inline = true;
+	wp->inline_pkt.owner_wait_pkt = wp;
+
+	if (gb_ke_try_consume((DISPATCHER_HEADER *)target_obj)) {
+		sig = 1;
+		wp->armed = false;
+		spin_lock(&iocp->lock);
+		wp->in_iocp_queue = true;
+		gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
+		spin_unlock(&iocp->lock);
+	} else {
+		wp->armed = true;
+		list_add_tail(&wp->global_node, &gb_wait_pkts);
+	}
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+
+	gb_ob_dereference(wp_obj);
+	if (already_sig)
+		*already_sig = sig;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_wait_pkt_cancel_kernel(HANDLE pkt_h, bool remove_sig)
+{
+	PVOID wp_obj = NULL, old_target = NULL, old_iocp = NULL;
+	struct gb_wait_pkt_obj *wp;
+	unsigned long flags;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	wp = wp_obj;
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	if (!wp->associated) {
+		st = STATUS_CANCELLED;
+	} else if (wp->armed) {
+		list_del_init(&wp->global_node);
+		wp->armed = false;
+		wp->associated = false;
+		old_target = wp->target_obj;
+		old_iocp = wp->iocp_obj;
+		wp->target_obj = NULL;
+		wp->iocp_obj = NULL;
+		st = STATUS_SUCCESS;
+	} else if (remove_sig && wp->in_iocp_queue && wp->iocp_obj) {
+		struct gb_iocp_obj *iocp = wp->iocp_obj;
+
+		spin_lock(&iocp->lock);
+		if (wp->in_iocp_queue) {
+			list_del_init(&wp->inline_pkt.node);
+			wp->in_iocp_queue = false;
+			if (iocp->depth > 0)
+				iocp->depth--;
+			gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
+			st = STATUS_SUCCESS;
+		} else {
+			st = STATUS_PENDING;
+		}
+		spin_unlock(&iocp->lock);
+		wp->associated = false;
+		old_target = wp->target_obj;
+		old_iocp = wp->iocp_obj;
+		wp->target_obj = NULL;
+		wp->iocp_obj = NULL;
+	} else {
+		wp->associated = false;
+		old_target = wp->target_obj;
+		old_iocp = wp->iocp_obj;
+		wp->target_obj = NULL;
+		wp->iocp_obj = NULL;
+		st = STATUS_PENDING;
+	}
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+
+	if (old_target)
+		gb_ob_dereference(old_target);
+	if (old_iocp)
+		gb_ob_dereference(old_iocp);
+	gb_ob_dereference(wp_obj);
+	return st;
+}
+
 /* ---- IoCompletion System Services ---- */
 
 /* NtCreateIoCompletion(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG NumberOfConcurrentThreads) */
@@ -405,7 +637,7 @@ NTSTATUS gb_svc_NtCreateIoCompletion(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
-	iocp->header.Type = 4; /* QueueObject */
+	iocp->header.Type = QueueObject;
 	iocp->header.Size = sizeof(DISPATCHER_HEADER) / sizeof(u32);
 	iocp->header.SignalState = 0;
 	iocp->header.WaitListHead.Flink = &iocp->header.WaitListHead;
@@ -790,7 +1022,7 @@ NTSTATUS gb_svc_NtCancelWaitCompletionPacket(const u64 *a)
 			wp->in_iocp_queue = false;
 			if (iocp->depth > 0)
 				iocp->depth--;
-			WRITE_ONCE(iocp->header.SignalState, (LONG)iocp->depth);
+			gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 			st = STATUS_SUCCESS;
 		} else {
 			st = STATUS_PENDING;

@@ -226,6 +226,12 @@ SYM_FUNC_START(gb_win64_bugcheck_unwind_raw)
 SYM_FUNC_END(gb_win64_bugcheck_unwind_raw)
 STACK_FRAME_NON_STANDARD(gb_win64_bugcheck_unwind_raw)
 
+SYM_FUNC_START(gb_uac_rearm)
+	ASM_STAC
+	RET
+SYM_FUNC_END(gb_uac_rearm)
+STACK_FRAME_NON_STANDARD(gb_uac_rearm)
+
 /*
  * Win64 math exports (called from Windows PE64 drivers while FPU/SSE is active):
  *   double sqrt(double x)  : %xmm0 -> %xmm0
