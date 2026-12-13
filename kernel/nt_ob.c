@@ -172,6 +172,27 @@ static struct gb_ob_type_rec *gb_ob_rec(struct gb_ob_object *o)
 	return &gb_ob_types[o->header[GB_OB_HEADER_TYPE_INDEX]];
 }
 
+static bool gb_ob_is_ps(const void *obj)
+{
+	return gb_ps_is_process(obj) || gb_ps_is_thread(obj);
+}
+
+static struct gb_ob_type_rec *gb_ob_rec_any(const void *obj)
+{
+	if (gb_ps_is_process(obj))
+		return gb_ps_process_type ?
+			&gb_ob_types[*((u8 *)gb_ps_process_type + GB_OBT_INDEX)] : &gb_ob_types[0];
+	if (gb_ps_is_thread(obj))
+		return gb_ps_thread_type ?
+			&gb_ob_types[*((u8 *)gb_ps_thread_type + GB_OBT_INDEX)] : &gb_ob_types[0];
+	return gb_ob_rec(gb_ob_of(obj));
+}
+
+static atomic64_t *gb_ob_handles_any(void *obj)
+{
+	return (atomic64_t *)((u8 *)obj - GB_OB_HEADER_SIZE + GB_OB_HEADER_HANDLES);
+}
+
 static struct gb_object_type_initializer *gb_ob_init_of(struct gb_ob_type_rec *rec)
 {
 	return (struct gb_object_type_initializer *)((u8 *)rec->body + GB_OBT_TYPE_INFO);
@@ -228,6 +249,10 @@ bool gb_ob_is_object(const void *body)
 
 POBJECT_TYPE gb_ob_type_of(PVOID object)
 {
+	if (gb_ps_is_process(object))
+		return gb_ps_process_type;
+	if (gb_ps_is_thread(object))
+		return gb_ps_thread_type;
 	if (!gb_ob_is_object(object))
 		return NULL;
 	return gb_ob_rec(gb_ob_of(object))->body;
@@ -273,14 +298,19 @@ static void gb_ob_delete_work(struct work_struct *work)
 
 void gb_ob_reference(PVOID object)
 {
+	if (gb_ps_reference(object))
+		return;
 	atomic64_inc(gb_ob_pointers(gb_ob_of(object)));
 }
 
 /* Delete procedures may block: they run in a worker when the caller cannot sleep. */
 void gb_ob_dereference(PVOID object)
 {
-	struct gb_ob_object *o = gb_ob_of(object);
+	struct gb_ob_object *o;
 
+	if (gb_ps_dereference(object))
+		return;
+	o = gb_ob_of(object);
 	if (!atomic64_dec_and_test(gb_ob_pointers(o)))
 		return;
 	if (in_atomic() || irqs_disabled() || !gb_ob_wq) {
@@ -756,8 +786,7 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 {
 	bool kernel = attributes & GB_OBJ_KERNEL_HANDLE;
 	struct gb_ob_handle_table *t = gb_ob_current_table(kernel);
-	struct gb_ob_object *o = gb_ob_of(object);
-	struct gb_ob_type_rec *rec = gb_ob_rec(o);
+	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
 	PVOID open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
 	size_t index;
 	s64 handles;
@@ -767,7 +796,7 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	if (rec->body && gb_ob_init_of(rec)->GenericMapping[3])
 		access = gb_ob_map_generic(gb_ob_init_of(rec), access);
-	handles = atomic64_inc_return(gb_ob_handles(o));
+	handles = atomic64_inc_return(gb_ob_handles_any(object));
 	if (open) {
 		u64 granted = access;
 
@@ -776,14 +805,14 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 					      (u64)(uintptr_t)object, (u64)(uintptr_t)&granted,
 					      (u64)handles);
 		if (st < 0) {
-			atomic64_dec(gb_ob_handles(o));
+			atomic64_dec(gb_ob_handles_any(object));
 			return st;
 		}
 	}
 	gb_ob_reference(object);
 	st = gb_ob_table_add(t, object, access, attributes & GB_OBJ_INHERIT, &index);
 	if (st) {
-		atomic64_dec(gb_ob_handles(o));
+		atomic64_dec(gb_ob_handles_any(object));
 		gb_ob_dereference(object);
 		return st;
 	}
@@ -832,7 +861,7 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 	st = gb_ob_table_reference(gb_ob_table_for(handle), handle, &obj, granted);
 	if (st)
 		return st;
-	if (type && gb_ob_rec(gb_ob_of(obj))->body != type) {
+	if (type && gb_ob_rec_any(obj)->body != type) {
 		gb_ob_dereference(obj);
 		return STATUS_OBJECT_TYPE_MISMATCH;
 	}
@@ -843,10 +872,9 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 /* Runs the type's close procedure and drops the handle's reference. */
 static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
 {
-	struct gb_ob_object *o = gb_ob_of(object);
-	struct gb_ob_type_rec *rec = gb_ob_rec(o);
+	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
 	PVOID close = rec->body ? gb_ob_init_of(rec)->CloseProcedure : NULL;
-	s64 left = atomic64_dec_return(gb_ob_handles(o));
+	s64 left = atomic64_dec_return(gb_ob_handles_any(object));
 
 	if (rec->native.close_proc)
 		rec->native.close_proc(process, object, (ULONG)(left + 1));
@@ -854,8 +882,12 @@ static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
 		gb_win64_call4(close, (u64)(uintptr_t)process, (u64)(uintptr_t)object,
 			       (u64)(left + 1), 0);
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
-	if (!left && !(o->header[GB_OB_HEADER_FLAGS] & GB_OB_FLAG_PERMANENT))
-		gb_ob_unlink_name(o);
+	if (!left && !gb_ob_is_ps(object)) {
+		struct gb_ob_object *o = gb_ob_of(object);
+
+		if (!(o->header[GB_OB_HEADER_FLAGS] & GB_OB_FLAG_PERMANENT))
+			gb_ob_unlink_name(o);
+	}
 	gb_ob_dereference(object);
 }
 
@@ -877,7 +909,7 @@ static NTSTATUS gb_ob_table_close(struct gb_ob_handle_table *t, PEPROCESS proces
 	if (!obj)
 		return STATUS_INVALID_HANDLE;
 
-	rec = gb_ob_rec(gb_ob_of(obj));
+	rec = gb_ob_rec_any(obj);
 	okay = rec->body ? gb_ob_init_of(rec)->OkayToCloseProcedure : NULL;
 	if (okay &&
 	    !(u8)gb_win64_call4(okay, (u64)(uintptr_t)process,
@@ -1012,7 +1044,6 @@ static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 	struct gb_ob_handle_table *st_table, *t;
 	PEPROCESS source, target = NULL;
 	struct gb_ob_type_rec *rec;
-	struct gb_ob_object *o;
 	ACCESS_MASK granted;
 	PVOID object = NULL, open;
 	size_t index;
@@ -1056,14 +1087,13 @@ static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 		goto out;
 	}
 
-	o = gb_ob_of(object);
-	rec = gb_ob_rec(o);
+	rec = gb_ob_rec_any(object);
 	if (!(op->options & GB_DUPLICATE_SAME_ACCESS)) {
 		granted = op->access;
-		if (rec->body)
+		if (rec->body && gb_ob_init_of(rec)->GenericMapping[3])
 			granted = gb_ob_map_generic(gb_ob_init_of(rec), granted);
 	}
-	handles = atomic64_inc_return(gb_ob_handles(o));
+	handles = atomic64_inc_return(gb_ob_handles_any(object));
 	open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
 	if (open) {
 		u64 access = granted;
@@ -1074,14 +1104,14 @@ static NTSTATUS gb_ob_duplicate_kernel(struct gb_handle_op *op)
 					      (u64)(uintptr_t)object, (u64)(uintptr_t)&access,
 					      (u64)handles);
 		if (st < 0) {
-			atomic64_dec(gb_ob_handles(o));
+			atomic64_dec(gb_ob_handles_any(object));
 			goto out;
 		}
 	}
 	/* The source's reference moves into the new entry */
 	st = gb_ob_table_add(t, object, granted, op->attributes & GB_OBJ_INHERIT, &index);
 	if (st) {
-		atomic64_dec(gb_ob_handles(o));
+		atomic64_dec(gb_ob_handles_any(object));
 		goto out;
 	}
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
@@ -1273,11 +1303,33 @@ NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 }
 
 /* The full path of a named object, e.g. "\BaseNamedObjects\x". */
+u32 gb_ob_process_handle_count(PEPROCESS process)
+{
+	struct gb_ob_handle_table *t = gb_ps_process_handle_table(process, NULL);
+	unsigned long flags;
+	size_t i;
+	u32 n = 0;
+
+	if (!t)
+		return 0;
+	spin_lock_irqsave(&t->lock, flags);
+	for (i = 0; i < t->count; i++) {
+		if (t->entries[i].object)
+			n++;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return n;
+}
+
 NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars)
 {
-	struct gb_ob_object *o = gb_ob_of(object), *chain[GB_OB_MAX_REPARSE];
+	struct gb_ob_object *o, *chain[GB_OB_MAX_REPARSE];
 	size_t depth = 0, pos = 0, i, n;
 	unsigned long flags;
+
+	if (!gb_ob_is_object(object))
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	o = gb_ob_of(object);
 
 	spin_lock_irqsave(&gb_ob_lock, flags);
 	while (o && o->parent && depth < ARRAY_SIZE(chain)) {
@@ -1946,15 +1998,13 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 	u32 __user *uret = (u32 __user *)(uintptr_t)a[4];
 	ACCESS_MASK granted = 0;
 	PVOID object;
-	struct gb_ob_object *o;
 	struct gb_ob_type_rec *rec;
 	NTSTATUS st;
 
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], NULL, &object, &granted);
 	if (st)
 		return st;
-	o = gb_ob_of(object);
-	rec = gb_ob_rec(o);
+	rec = gb_ob_rec_any(object);
 
 	switch (info_class) {
 	case 0: { /* ObjectBasicInformation (PUBLIC_OBJECT_BASIC_INFORMATION, 0x38 bytes) */
@@ -1969,10 +2019,19 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 			st = STATUS_INFO_LENGTH_MISMATCH;
 			break;
 		}
-		buf[0] = o->attributes;
-		buf[1] = granted;
-		buf[2] = (u32)atomic64_read(gb_ob_handles(o));
-		buf[3] = (u32)atomic64_read(gb_ob_pointers(o));
+		if (gb_ob_is_ps(object)) {
+			buf[0] = 0;
+			buf[1] = granted;
+			buf[2] = (u32)atomic64_read(gb_ob_handles_any(object));
+			buf[3] = gb_ps_refcount(object);
+		} else {
+			struct gb_ob_object *o = gb_ob_of(object);
+
+			buf[0] = o->attributes;
+			buf[1] = granted;
+			buf[2] = (u32)atomic64_read(gb_ob_handles(o));
+			buf[3] = (u32)atomic64_read(gb_ob_pointers(o));
+		}
 		if (copy_to_user(ubuf, buf, need))
 			st = STATUS_ACCESS_VIOLATION;
 		break;

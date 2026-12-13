@@ -75,16 +75,12 @@ struct gb_object_type_stub {
 	char name[24];
 };
 
-static struct gb_object_type_stub gb_type_process_obj   = { 0x50524F43U, "Process" };
-static struct gb_object_type_stub gb_type_thread_obj    = { 0x54485244U, "Thread" };
 static struct gb_object_type_stub gb_type_file_obj      = { 0x46494C45U, "File" };
 static struct gb_object_type_stub gb_type_event_obj     = { 0x45564E54U, "Event" };
 static struct gb_object_type_stub gb_type_device_obj    = { 0x44455643U, "Device" };
 static struct gb_object_type_stub gb_type_driver_obj    = { 0x44525652U, "Driver" };
 static struct gb_object_type_stub gb_type_semaphore_obj = { 0x53454D41U, "Semaphore" };
 
-static POBJECT_TYPE gb_ps_process_type   = &gb_type_process_obj;
-static POBJECT_TYPE gb_ps_thread_type    = &gb_type_thread_obj;
 static POBJECT_TYPE gb_io_file_type      = &gb_type_file_obj;
 static POBJECT_TYPE gb_ex_event_type     = &gb_type_event_obj;
 static POBJECT_TYPE gb_io_device_type    = &gb_type_device_obj;
@@ -389,7 +385,9 @@ int gb_nt_register_process(const struct gb_register_process *req)
 	}
 	list_add_tail(&wp->list, &gb_win_procs);
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-	gb_ps_set_current_process_image(req->peb_addr, req->image_base, wp->image_basename);
+	gb_ps_set_current_process_image(req->peb_addr, req->wow64_peb_addr,
+					req->image_base, wp->image_basename,
+					req->image_path);
 
 	rcu_read_lock();
 	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
@@ -16095,8 +16093,16 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
+	rc = gb_ps_types_init();
+	if (rc) {
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
+		return rc;
+	}
 	rc = gb_ke_obj_init();
 	if (rc) {
+		gb_ps_types_exit();
 		gb_ps_exit();
 		gb_ob_exit();
 		gb_ke_exit();
@@ -16105,6 +16111,7 @@ int gb_nt_exports_init(void)
 	rc = gb_se_init();
 	if (rc) {
 		gb_ke_obj_exit();
+		gb_ps_types_exit();
 		gb_ps_exit();
 		gb_ob_exit();
 		gb_ke_exit();
@@ -16114,6 +16121,7 @@ int gb_nt_exports_init(void)
 	if (rc) {
 		gb_se_exit();
 		gb_ke_obj_exit();
+		gb_ps_types_exit();
 		gb_ps_exit();
 		gb_ob_exit();
 		gb_ke_exit();
@@ -16124,6 +16132,7 @@ int gb_nt_exports_init(void)
 		gb_cm_exit();
 		gb_se_exit();
 		gb_ke_obj_exit();
+		gb_ps_types_exit();
 		gb_ps_exit();
 		gb_ob_exit();
 		gb_ke_exit();
@@ -16136,6 +16145,7 @@ int gb_nt_exports_init(void)
 		gb_cm_exit();
 		gb_se_exit();
 		gb_ke_obj_exit();
+		gb_ps_types_exit();
 		gb_ps_exit();
 		gb_ob_exit();
 		gb_ke_exit();
@@ -16346,6 +16356,7 @@ void gb_nt_exports_exit(void)
 	gb_ke_obj_exit();
 	gb_ps_exit();
 	gb_se_exit();
+	gb_ps_types_exit();
 	gb_ob_exit();
 	gb_ke_exit();
 }

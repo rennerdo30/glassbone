@@ -28,6 +28,7 @@
 #include <linux/bitmap.h>
 #include <linux/workqueue.h>
 #include <linux/tracepoint.h>
+#include <linux/random.h>
 
 #include "nt_ps.h"
 #include "nt_ke.h"
@@ -106,10 +107,11 @@ const struct gb_ps_layout gb_ps_layout = {
 #define GB_APC_STATE_PROCESS    0x20
 
 /* KTHREAD.MiscFlags and ETHREAD.CrossThreadFlags bits */
-#define GB_KTHREAD_MISC_SYSTEM_THREAD  BIT(10)
-#define GB_KTHREAD_MISC_APC_QUEUEABLE  BIT(14)
-#define GB_ETHREAD_CROSS_TERMINATED    BIT(0)
-#define GB_ETHREAD_CROSS_INSERTED      BIT(1)
+#define GB_KTHREAD_MISC_SYSTEM_THREAD      BIT(10)
+#define GB_KTHREAD_MISC_APC_QUEUEABLE      BIT(14)
+#define GB_ETHREAD_CROSS_TERMINATED        BIT(0)
+#define GB_ETHREAD_CROSS_INSERTED          BIT(1)
+#define GB_ETHREAD_CROSS_IMPERSONATING     BIT(3)
 
 /* EPROCESS.Flags bits */
 #define GB_EPROCESS_FLAG_EXITING BIT(2)
@@ -143,6 +145,10 @@ struct gb_ps_object {
 	bool                 is_process;
 	bool                 pid_hashed;
 	u32                  session_id; /* processes */
+	u32                  cookie;     /* processes: ProcessCookie */
+	char                *image_path; /* processes: full NT image path */
+	WCHAR               *thread_name; /* threads: ThreadNameInformation */
+	u16                  thread_name_bytes;
 	PVOID                primary_token; /* processes: referenced Token object, or NULL */
 	PVOID                impersonation_token; /* threads: referenced Token object, or NULL */
 	u32                  impersonation_level; /* threads: SECURITY_IMPERSONATION_LEVEL */
@@ -165,6 +171,9 @@ static DEFINE_HASHTABLE(gb_ps_by_tgid, GB_PS_HASH_BITS);
 static struct gb_ps_object *gb_ps_system;
 static atomic_t gb_ps_created = ATOMIC_INIT(0);
 static atomic64_t gb_ps_sequence = ATOMIC64_INIT(0);
+
+POBJECT_TYPE gb_ps_process_type;
+POBJECT_TYPE gb_ps_thread_type;
 
 static gfp_t gb_ps_gfp(void)
 {
@@ -255,6 +264,8 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 	if (obj->impersonation_token)
 		gb_ob_dereference(obj->impersonation_token);
 	put_pid(obj->pid);
+	kfree(obj->image_path);
+	kfree(obj->thread_name);
 	kfree(obj->tls);
 	/* Process exit closed the handles (only module unload leaves entries) */
 	gb_ob_free_handle_table_memory(obj->handle_table);
@@ -289,7 +300,9 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 		return NULL;
 	refcount_set(&obj->refs, 1);
 	obj->is_process = process;
-	if (!process)
+	if (process)
+		obj->cookie = get_random_u32() | 1U;
+	else
 		gb_ke_thread_init(&obj->ke);
 	return obj;
 }
@@ -703,6 +716,19 @@ bool gb_ps_dereference(PVOID object)
 	return true;
 }
 
+u32 gb_ps_refcount(const void *object)
+{
+	struct gb_ps_object *obj;
+	u32 count = 0;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	if (obj)
+		count = refcount_read(&obj->refs);
+	rcu_read_unlock();
+	return count;
+}
+
 struct task_struct *gb_ps_get_task(PVOID object)
 {
 	struct gb_ps_object *obj;
@@ -799,23 +825,213 @@ void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status)
 	rcu_read_unlock();
 }
 
-void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_name)
+void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
+				     const char *image_name, const char *image_path)
 {
 	PEPROCESS process = gb_ps_current_process();
+	char *dup_path = NULL;
+	char *old_path = NULL;
+	unsigned long flags;
 
 	if (!process || process == gb_ps_system_process())
 		return;
 	*(u64 *)gb_ps_field(process, L.eprocess_peb) = peb;
+	if (wow64_peb)
+		*(u64 *)gb_ps_field(process, L.eprocess_wow64_process) = wow64_peb;
 	*(u64 *)gb_ps_field(process, L.eprocess_section_base_address) = image_base;
-	if (image_name && image_name[0]) {
-		struct gb_ps_object *proc;
+	if (image_path && image_path[0])
+		dup_path = kstrdup(image_path, GFP_KERNEL);
 
-		rcu_read_lock();
-		proc = gb_ps_from_body(process);
-		if (proc)
-			gb_ps_set_image_file_name(proc, image_name);
-		rcu_read_unlock();
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	{
+		struct gb_ps_object *proc = gb_ps_from_body(process);
+
+		if (proc) {
+			if (image_name && image_name[0])
+				gb_ps_set_image_file_name(proc, image_name);
+			if (dup_path) {
+				old_path = proc->image_path;
+				proc->image_path = dup_path;
+				dup_path = NULL;
+			}
+		}
 	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	kfree(dup_path);
+	kfree(old_path);
+}
+
+void gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status)
+{
+	if (!process)
+		return;
+	WRITE_ONCE(*(s32 *)gb_ps_field(process, L.eprocess_exit_status), status);
+}
+
+NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
+{
+	struct gb_ps_object *obj;
+	struct pid *pid = NULL;
+
+	if (!process || process == gb_ps_system_process())
+		return STATUS_ACCESS_DENIED;
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && obj->pid)
+		pid = get_pid(obj->pid);
+	rcu_read_unlock();
+	if (!pid)
+		return STATUS_INVALID_HANDLE;
+
+	WRITE_ONCE(*(s32 *)gb_ps_field(process, L.eprocess_exit_status), exit_status);
+	kill_pid(pid, SIGKILL, 1);
+	put_pid(pid);
+	return STATUS_SUCCESS;
+}
+
+u32 gb_ps_process_cookie(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+	u32 cookie = 1;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process)
+		cookie = obj->cookie;
+	rcu_read_unlock();
+	return cookie;
+}
+
+size_t gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	size_t n = 0;
+
+	if (!process || !buf || cap == 0)
+		return 0;
+	buf[0] = '\0';
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process) {
+		const char *src = obj->image_path ? obj->image_path :
+				  (const char *)gb_ps_at(obj, L.eprocess_image_file_name);
+
+		n = strscpy(buf, src, cap);
+		if ((ssize_t)n < 0)
+			n = cap - 1;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return n;
+}
+
+PEPROCESS gb_ps_next_process(PEPROCESS prev)
+{
+	struct gb_ps_object *obj, *best = NULL;
+	u64 prev_seq = 0, best_seq = U64_MAX;
+	unsigned long flags;
+	int bkt;
+
+	if (prev)
+		prev_seq = *(u64 *)gb_ps_field(prev, L.eprocess_sequence_number);
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	hash_for_each(gb_ps_by_tgid, bkt, obj, by_pid) {
+		u64 seq;
+
+		if (!READ_ONCE(obj->pid_hashed))
+			continue;
+		if (!pid_task(obj->pid, PIDTYPE_TGID))
+			continue;
+		seq = *(u64 *)gb_ps_at(obj, L.eprocess_sequence_number);
+		if (seq > prev_seq && seq < best_seq) {
+			best_seq = seq;
+			best = obj;
+		}
+	}
+	if (best && !refcount_inc_not_zero(&best->refs))
+		best = NULL;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return best ? (PEPROCESS)best->body : NULL;
+}
+
+PETHREAD gb_ps_next_thread(PEPROCESS process, PETHREAD prev)
+{
+	struct gb_ps_object *proc_obj, *thread, *found = NULL;
+	LIST_ENTRY *head, *cur;
+	bool seen_prev = (prev == NULL);
+	unsigned long flags;
+
+	if (!process)
+		return NULL;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	proc_obj = gb_ps_from_body(process);
+	if (proc_obj && proc_obj->is_process) {
+		head = gb_ps_at(proc_obj, L.eprocess_thread_list_head);
+		for (cur = head->Flink; cur != head; cur = cur->Flink) {
+			u8 *tbody = (u8 *)cur - L.ethread_thread_list_entry;
+
+			thread = container_of(tbody, struct gb_ps_object, body[0]);
+			if (!seen_prev) {
+				if ((PETHREAD)thread->body == prev)
+					seen_prev = true;
+				continue;
+			}
+			if (READ_ONCE(thread->pid_hashed) &&
+			    refcount_inc_not_zero(&thread->refs)) {
+				found = thread;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return found ? (PETHREAD)found->body : NULL;
+}
+
+NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes)
+{
+	WCHAR *copy = NULL, *old = NULL;
+	struct gb_ps_object *obj;
+	unsigned long flags;
+
+	if (!thread)
+		return STATUS_INVALID_HANDLE;
+	if (bytes > 0) {
+		copy = kmemdup(name, bytes, GFP_KERNEL);
+		if (!copy)
+			return STATUS_NO_MEMORY;
+	}
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process) {
+		old = obj->thread_name;
+		obj->thread_name = copy;
+		obj->thread_name_bytes = bytes;
+		copy = NULL;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	kfree(copy);
+	kfree(old);
+	return STATUS_SUCCESS;
+}
+
+u16 gb_ps_copy_thread_name(PETHREAD thread, WCHAR *buf, u16 cap_bytes)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	u16 bytes = 0;
+
+	if (!thread)
+		return 0;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process && obj->thread_name && obj->thread_name_bytes > 0) {
+		bytes = obj->thread_name_bytes;
+		if (buf && cap_bytes >= bytes)
+			memcpy(buf, obj->thread_name, bytes);
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return bytes;
 }
 
 /* Unhash one object whose task is gone; called with gb_ps_lock held. */
@@ -1048,11 +1264,15 @@ void gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_on
 			obj->imp_copy_on_open = copy_on_open != 0;
 			obj->imp_effective_only = effective_only != 0;
 			obj->impersonation_level = level;
+			*(u32 *)gb_ps_at(obj, L.ethread_cross_thread_flags) |=
+				GB_ETHREAD_CROSS_IMPERSONATING;
 		} else {
 			obj->impersonation_token = NULL;
 			obj->imp_copy_on_open = false;
 			obj->imp_effective_only = false;
 			obj->impersonation_level = 0;
+			*(u32 *)gb_ps_at(obj, L.ethread_cross_thread_flags) &=
+				~GB_ETHREAD_CROSS_IMPERSONATING;
 		}
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
@@ -1223,6 +1443,49 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 		victims = obj->reap_next;
 		gb_ps_put(obj);
 	}
+}
+
+int gb_ps_types_init(void)
+{
+	static const WCHAR proc_name[] = { 'P', 'r', 'o', 'c', 'e', 's', 's', 0 };
+	static const WCHAR thrd_name[] = { 'T', 'h', 'r', 'e', 'a', 'd', 0 };
+	struct gb_object_type_initializer init;
+	NTSTATUS st;
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020410U; /* STANDARD_RIGHTS_READ | VM_READ | QUERY_INFO */
+	init.GenericMapping[1] = 0x00020BEBU; /* STANDARD_RIGHTS_WRITE | CREATE/VM_WRITE/SET_INFO */
+	init.GenericMapping[2] = 0x00120000U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
+	init.GenericMapping[3] = 0x001FFFFFU; /* PROCESS_ALL_ACCESS */
+	init.ValidAccessMask = 0x001FFFFFU;
+	init.DefaultNonPagedPoolCharge = L.eprocess_size;
+	st = gb_ob_create_type(proc_name, &init, NULL, &gb_ps_process_type);
+	if (!NT_SUCCESS(st))
+		return -ENOMEM;
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020048U; /* STANDARD_RIGHTS_READ | GET_CONTEXT | QUERY_INFO */
+	init.GenericMapping[1] = 0x00020037U; /* STANDARD_RIGHTS_WRITE | TERMINATE/SUSPEND/SET */
+	init.GenericMapping[2] = 0x00120000U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
+	init.GenericMapping[3] = 0x001FFFFFU; /* THREAD_ALL_ACCESS */
+	init.ValidAccessMask = 0x001FFFFFU;
+	init.DefaultNonPagedPoolCharge = L.ethread_size;
+	st = gb_ob_create_type(thrd_name, &init, NULL, &gb_ps_thread_type);
+	if (!NT_SUCCESS(st)) {
+		gb_ps_process_type = NULL;
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+void gb_ps_types_exit(void)
+{
+	gb_ps_thread_type = NULL;
+	gb_ps_process_type = NULL;
 }
 
 int gb_ps_init(void)

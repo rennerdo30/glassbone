@@ -1343,7 +1343,8 @@ static NTSTATUS gb_se_write_handle_user(u64 out_ptr, HANDLE h)
 static NTSTATUS gb_se_open_proc_token_common(HANDLE proc_h, ACCESS_MASK access,
 					     ULONG handle_attrs, u64 out_ptr)
 {
-	PEPROCESS proc;
+	PEPROCESS proc = NULL;
+	PVOID proc_obj = NULL;
 	PVOID tok;
 	HANDLE h = NULL;
 	NTSTATUS st;
@@ -1354,10 +1355,15 @@ static NTSTATUS gb_se_open_proc_token_common(HANDLE proc_h, ACCESS_MASK access,
 		proc = gb_ps_current_process();
 		if (!proc)
 			return STATUS_INVALID_HANDLE;
-		tok = gb_se_reference_primary_token(proc);
 	} else {
-		return STATUS_INVALID_HANDLE;
+		st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &proc_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		proc = proc_obj;
 	}
+	tok = gb_se_reference_primary_token(proc);
+	if (proc_obj)
+		gb_ob_dereference(proc_obj);
 	if (!tok)
 		return STATUS_NO_MEMORY;
 
@@ -1387,7 +1393,8 @@ static NTSTATUS gb_se_open_thread_token_common(HANDLE thread_h, ACCESS_MASK acce
 					       BOOLEAN open_as_self, ULONG handle_attrs,
 					       u64 out_ptr)
 {
-	PETHREAD thread;
+	PETHREAD thread = NULL;
+	PVOID thread_obj = NULL;
 	PVOID tok;
 	u32 level = 0;
 	HANDLE h = NULL;
@@ -1401,10 +1408,15 @@ static NTSTATUS gb_se_open_thread_token_common(HANDLE thread_h, ACCESS_MASK acce
 		if (!thread)
 			return STATUS_INVALID_HANDLE;
 	} else {
-		return STATUS_INVALID_HANDLE;
+		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &thread_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		thread = thread_obj;
 	}
 
 	tok = gb_se_reference_impersonation_token(thread, NULL, NULL, &level);
+	if (thread_obj)
+		gb_ob_dereference(thread_obj);
 	if (!tok)
 		return STATUS_NO_TOKEN;
 	if (level == GB_SEC_ANONYMOUS) {
@@ -3089,32 +3101,21 @@ NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a)
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
-/* ---- Thread impersonation & Process primary token services ---- */
+/* ---- Thread impersonation & Process primary token helpers ---- */
 
-NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
+NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32 len)
 {
-	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
-	u32 info_class = (u32)a[1];
-	u64 info_ptr = a[2];
-	u32 len = (u32)a[3];
-	PETHREAD thread;
 	u64 tok_h_val = 0;
 	struct gb_se_token *tok = NULL;
 	NTSTATUS st;
 
-	if (info_class != GB_THREAD_IMPERSONATION_TOKEN)
-		return STATUS_NOT_IMPLEMENTED;
+	if (!thread)
+		return STATUS_INVALID_HANDLE;
 	if (!info_ptr || len != sizeof(HANDLE))
 		return STATUS_INFO_LENGTH_MISMATCH;
-	if (thread_h != GB_CURRENT_THREAD_HANDLE)
-		return STATUS_NOT_IMPLEMENTED;
 
 	if (copy_from_user(&tok_h_val, (const void __user *)(uintptr_t)info_ptr, sizeof(tok_h_val)))
 		return STATUS_ACCESS_VIOLATION;
-
-	thread = gb_ps_current_thread();
-	if (!thread)
-		return STATUS_INVALID_HANDLE;
 
 	if (tok_h_val == 0) {
 		gb_ps_set_impersonation_token(thread, NULL, 0, 0, 0);
@@ -3133,23 +3134,16 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
+NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len)
 {
-	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
-	u32 info_class = (u32)a[1];
-	u64 info_ptr = a[2];
-	u32 len = (u32)a[3];
 	u64 pat[2]; /* PROCESS_ACCESS_TOKEN { HANDLE Token; HANDLE Thread; } */
 	struct gb_se_token *tok = NULL;
-	PEPROCESS proc;
 	NTSTATUS st;
 
-	if (info_class != GB_PROCESS_ACCESS_TOKEN)
-		return STATUS_NOT_IMPLEMENTED;
+	if (!proc)
+		return STATUS_INVALID_HANDLE;
 	if (!info_ptr || len < sizeof(pat))
 		return STATUS_INFO_LENGTH_MISMATCH;
-	if (proc_h != GB_CURRENT_PROCESS_HANDLE)
-		return STATUS_NOT_IMPLEMENTED;
 
 	if (copy_from_user(pat, (const void __user *)(uintptr_t)info_ptr, sizeof(pat)))
 		return STATUS_ACCESS_VIOLATION;
@@ -3162,11 +3156,6 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		return STATUS_BAD_TOKEN_TYPE;
 	}
 
-	proc = gb_ps_current_process();
-	if (!proc) {
-		gb_ob_dereference(tok);
-		return STATUS_INVALID_HANDLE;
-	}
 	gb_ps_set_primary_token(proc, tok);
 	gb_ps_set_process_session_id(proc, READ_ONCE(tok->session_id));
 	gb_ob_dereference(tok);

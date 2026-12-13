@@ -1,3 +1,3 @@
 obj-m += glassbone.o
-glassbone-y := glassbone_main.o pe_loader.o nt_exports.o nt_ps.o nt_ps_exports.o nt_ob.o nt_ke.o nt_ke_obj.o nt_se.o nt_services.o cm_hive.o cm_overlay.o nt_cm.o nt_etw.o nt_license.o gs_fixup.o driver_host.o nt_syscall.o win_fpu.o win64_call.o
+glassbone-y := glassbone_main.o pe_loader.o nt_exports.o nt_ps.o nt_ps_exports.o nt_ps_svc.o nt_ob.o nt_ke.o nt_ke_obj.o nt_se.o nt_services.o cm_hive.o cm_overlay.o nt_cm.o nt_etw.o nt_license.o gs_fixup.o driver_host.o nt_syscall.o win_fpu.o win64_call.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter

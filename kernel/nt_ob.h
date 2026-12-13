@@ -89,6 +89,8 @@ bool     gb_ob_is_gbexec_object(PVOID object);
 void gb_ob_destroy_handle_table(PEPROCESS process, void *table);
 /* Frees a table's memory only (module unload, after all drivers are gone). */
 void gb_ob_free_handle_table_memory(void *table);
+/* Live count of open handles in `process`'s table. */
+u32  gb_ob_process_handle_count(PEPROCESS process);
 
 /* GLASSBONE_IOC_HANDLE; returns -errno for malformed requests */
 struct gb_handle_op;

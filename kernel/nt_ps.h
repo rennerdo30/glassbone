@@ -97,8 +97,14 @@ extern const struct gb_ps_layout gb_ps_layout;
 /* The Windows System process has process id 4 */
 #define GB_PS_SYSTEM_PROCESS_ID 4
 
+/* Real Object Manager types for EPROCESS and ETHREAD (K3). */
+extern POBJECT_TYPE gb_ps_process_type;
+extern POBJECT_TYPE gb_ps_thread_type;
+
 int  gb_ps_init(void);
 void gb_ps_exit(void);
+int  gb_ps_types_init(void);
+void gb_ps_types_exit(void);
 
 /* The calling task's objects, created on first use. NULL only when out of memory. */
 PETHREAD  gb_ps_current_thread(void);
@@ -122,6 +128,7 @@ bool gb_ps_is_process(const void *object);
 /* Reference counting; false when the object is not a thread or process object. */
 bool gb_ps_reference(PVOID object);
 bool gb_ps_dereference(PVOID object);
+u32  gb_ps_refcount(const void *object);
 
 /* The Linux task behind an object (the group leader for a process), referenced. */
 struct task_struct *gb_ps_get_task(PVOID object);
@@ -149,7 +156,20 @@ bool gb_ps_signaled(PVOID object);
 void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 
 /* Fills in the Windows identity of the calling process after gbexec registered it. */
-void gb_ps_set_current_process_image(u64 peb, u64 image_base, const char *image_name);
+void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
+				     const char *image_name, const char *image_path);
+
+/* Process metadata, termination, and enumeration (K3) */
+void      gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status);
+NTSTATUS  gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status);
+u32       gb_ps_process_cookie(PEPROCESS process);
+size_t    gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap);
+PEPROCESS gb_ps_next_process(PEPROCESS prev);
+PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
+
+/* Thread name storage (ThreadNameInformation = 38) */
+NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes);
+u16      gb_ps_copy_thread_name(PETHREAD thread, WCHAR *buf, u16 cap_bytes);
 
 /* The PWIN32_CALLOUTS_FPNS win32k registered with PsEstablishWin32Callouts, or NULL */
 PVOID gb_ps_get_win32_callouts(void);

@@ -83,8 +83,17 @@ static const struct gb_service gb_services[] = {
 	{ "NtAccessCheckByTypeAndAuditAlarm", gb_svc_NtAccessCheckByTypeAndAuditAlarm },
 	{ "NtPrivilegedServiceAuditAlarm", gb_svc_NtPrivilegedServiceAuditAlarm },
 	{ "NtQuerySecurityAttributesToken", gb_svc_NtQuerySecurityAttributesToken },
-	{ "NtSetInformationThread",     gb_svc_NtSetInformationThread },
+	{ "NtOpenProcess",              gb_svc_NtOpenProcess },
+	{ "NtOpenThread",               gb_svc_NtOpenThread },
+	{ "NtTerminateProcess",         gb_svc_NtTerminateProcess },
+	{ "NtQueryInformationProcess",  gb_svc_NtQueryInformationProcess },
 	{ "NtSetInformationProcess",    gb_svc_NtSetInformationProcess },
+	{ "NtQueryInformationThread",   gb_svc_NtQueryInformationThread },
+	{ "NtSetInformationThread",     gb_svc_NtSetInformationThread },
+	{ "NtGetNextProcess",           gb_svc_NtGetNextProcess },
+	{ "NtGetNextThread",            gb_svc_NtGetNextThread },
+	{ "NtReadVirtualMemory",        gb_svc_NtReadVirtualMemory },
+	{ "NtWriteVirtualMemory",       gb_svc_NtWriteVirtualMemory },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)

@@ -135,4 +135,8 @@ NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_
 				      HANDLE *out_handle);
 NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle);
 
+/* Thread impersonation / Process primary token setters (invoked by nt_ps_svc.c) */
+NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32 len);
+NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len);
+
 #endif /* _GLASSBONE_NT_SE_H */

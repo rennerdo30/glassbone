@@ -96,7 +96,18 @@ NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a);
 NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a);
 NTSTATUS gb_svc_NtPrivilegedServiceAuditAlarm(const u64 *a);
 NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a);
-NTSTATUS gb_svc_NtSetInformationThread(const u64 *a);
+
+/* Processes and threads (nt_ps_svc.c) */
+NTSTATUS gb_svc_NtOpenProcess(const u64 *a);
+NTSTATUS gb_svc_NtOpenThread(const u64 *a);
+NTSTATUS gb_svc_NtTerminateProcess(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationThread(const u64 *a);
+NTSTATUS gb_svc_NtGetNextProcess(const u64 *a);
+NTSTATUS gb_svc_NtGetNextThread(const u64 *a);
+NTSTATUS gb_svc_NtReadVirtualMemory(const u64 *a);
+NTSTATUS gb_svc_NtWriteVirtualMemory(const u64 *a);
 
 #endif /* _GLASSBONE_NT_SERVICES_H */

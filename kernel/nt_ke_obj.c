@@ -721,6 +721,8 @@ static NTSTATUS ke_ref_waitable(u64 handle_val, PVOID *out)
 		gb_ob_dereference(obj);
 		return STATUS_ACCESS_DENIED;
 	}
+	if (gb_ps_is_process(obj) || gb_ps_is_thread(obj))
+		(void)gb_ps_signaled(obj);
 	*out = obj;
 	return STATUS_SUCCESS;
 }

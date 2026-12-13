@@ -1,0 +1,1074 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * NT Process & Thread system services of the glassbone kernel
+ * (docs/KERNEL.md, stage K3).
+ *
+ * Implements NtOpenProcess, NtOpenThread, NtTerminateProcess,
+ * NtQueryInformationProcess, NtSetInformationProcess,
+ * NtQueryInformationThread, NtSetInformationThread,
+ * NtGetNextProcess, NtGetNextThread, NtReadVirtualMemory, and
+ * NtWriteVirtualMemory directly against kernel _EPROCESS / _ETHREAD objects
+ * registered as first-class Object Manager types.
+ */
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/mm.h>
+#include <linux/sched.h>
+#include <linux/sched/task.h>
+#include <linux/cpumask.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
+
+#include "nt_ps.h"
+#include "nt_ob.h"
+#include "nt_se.h"
+#include "nt_services.h"
+
+#define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)(~(u64)0))
+#define GB_CURRENT_THREAD_HANDLE  ((HANDLE)(uintptr_t)(~(u64)1))
+
+/* Process & thread access masks */
+#define GB_PROCESS_TERMINATE      0x00000001U
+#define GB_PROCESS_VM_READ        0x00000010U
+#define GB_PROCESS_VM_WRITE       0x00000020U
+#define GB_PROCESS_ALL_ACCESS     0x001FFFFFU
+#define GB_THREAD_ALL_ACCESS      0x001FFFFFU
+#define GB_MAXIMUM_ALLOWED        0x02000000U
+#define GB_GENERIC_READ           0x80000000U
+#define GB_GENERIC_WRITE          0x40000000U
+#define GB_GENERIC_EXECUTE        0x20000000U
+#define GB_GENERIC_ALL            0x10000000U
+
+#define GB_OBJ_INHERIT            0x00000002U
+
+/* ProcessInformationClass values */
+#define GB_PROC_INFO_BASIC               0U
+#define GB_PROC_INFO_TIMES               4U
+#define GB_PROC_INFO_DEBUG_PORT          7U
+#define GB_PROC_INFO_ACCESS_TOKEN        9U
+#define GB_PROC_INFO_HANDLE_COUNT        20U
+#define GB_PROC_INFO_SESSION             24U
+#define GB_PROC_INFO_WOW64               26U
+#define GB_PROC_INFO_IMAGE_FILE_NAME     27U
+#define GB_PROC_INFO_DEBUG_OBJECT_HANDLE 30U
+#define GB_PROC_INFO_DEBUG_FLAGS         31U
+#define GB_PROC_INFO_COOKIE              36U
+#define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
+#define GB_PROC_INFO_PROTECTION          61U
+#define GB_PROC_INFO_SUBSYSTEM           64U
+
+/* ThreadInformationClass values */
+#define GB_THRD_INFO_BASIC               0U
+#define GB_THRD_INFO_TIMES               1U
+#define GB_THRD_INFO_PRIORITY            2U
+#define GB_THRD_INFO_BASE_PRIORITY       3U
+#define GB_THRD_INFO_IMPERSONATION_TOKEN 5U
+#define GB_THRD_INFO_WIN32_START_ADDR    9U
+#define GB_THRD_INFO_IS_IO_PENDING       12U
+#define GB_THRD_INFO_IDEAL_PROCESSOR     13U
+#define GB_THRD_INFO_IS_TERMINATED       16U
+#define GB_THRD_INFO_HIDE_FROM_DEBUGGER  17U
+#define GB_THRD_INFO_NAME                38U
+
+#define GB_ETHREAD_CROSS_TERMINATED      BIT(0)
+#define GB_ETHREAD_CROSS_HIDE_FROM_DBG   BIT(2)
+
+#ifndef STATUS_PORT_NOT_SET
+#define STATUS_PORT_NOT_SET ((NTSTATUS)0xC0000353L)
+#endif
+
+/* Exact x64 NT query structs */
+struct gb_process_basic_info_u {
+	s32 exit_status;
+	u32 _pad0;
+	u64 peb_base_address;
+	u64 affinity_mask;
+	s32 base_priority;
+	u32 _pad1;
+	u64 unique_process_id;
+	u64 inherited_from_unique_process_id;
+};
+
+struct gb_thread_basic_info_u {
+	s32 exit_status;
+	u32 _pad0;
+	u64 teb_base_address;
+	u64 unique_process;
+	u64 unique_thread;
+	u64 affinity_mask;
+	s32 priority;
+	s32 base_priority;
+};
+
+struct gb_kernel_user_times_u {
+	s64 create_time;
+	s64 exit_time;
+	s64 kernel_time;
+	s64 user_time;
+};
+
+static u32 gb_ps_map_process_access(u32 desired)
+{
+	u32 m = desired;
+
+	if (m == 0 || (m & (GB_MAXIMUM_ALLOWED | GB_GENERIC_ALL)))
+		return GB_PROCESS_ALL_ACCESS;
+	if (m & GB_GENERIC_READ)
+		m = (m & ~GB_GENERIC_READ) | 0x00020410U;
+	if (m & GB_GENERIC_WRITE)
+		m = (m & ~GB_GENERIC_WRITE) | 0x00020BEBU;
+	if (m & GB_GENERIC_EXECUTE)
+		m = (m & ~GB_GENERIC_EXECUTE) | 0x00120000U;
+	return m & GB_PROCESS_ALL_ACCESS;
+}
+
+static u32 gb_ps_map_thread_access(u32 desired)
+{
+	u32 m = desired;
+
+	if (m == 0 || (m & (GB_MAXIMUM_ALLOWED | GB_GENERIC_ALL)))
+		return GB_THREAD_ALL_ACCESS;
+	if (m & GB_GENERIC_READ)
+		m = (m & ~GB_GENERIC_READ) | 0x00020048U;
+	if (m & GB_GENERIC_WRITE)
+		m = (m & ~GB_GENERIC_WRITE) | 0x00020037U;
+	if (m & GB_GENERIC_EXECUTE)
+		m = (m & ~GB_GENERIC_EXECUTE) | 0x00120000U;
+	return m & GB_THREAD_ALL_ACCESS;
+}
+
+static NTSTATUS gb_ps_write_handle_user(u64 out_ptr, HANDLE h)
+{
+	u64 v = (u64)(uintptr_t)h;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	return copy_to_user((void __user *)(uintptr_t)out_ptr, &v, sizeof(v)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_write_u32_user(u64 out_ptr, u32 v)
+{
+	if (!out_ptr)
+		return STATUS_SUCCESS;
+	return copy_to_user((void __user *)(uintptr_t)out_ptr, &v, sizeof(v)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_put_fixed_info(u64 buf_ptr, u32 buf_len, u64 ret_ptr,
+				     const void *data, u32 data_len)
+{
+	NTSTATUS st;
+
+	st = gb_ps_write_u32_user(ret_ptr, data_len);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (buf_len != data_len)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!buf_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	return copy_to_user((void __user *)(uintptr_t)buf_ptr, data, data_len) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_resolve_process_handle(HANDLE h, PEPROCESS *out_proc,
+					     ACCESS_MASK *out_access, bool *need_deref)
+{
+	PVOID obj = NULL;
+	ACCESS_MASK granted = GB_PROCESS_ALL_ACCESS;
+	NTSTATUS st;
+
+	*need_deref = false;
+	if (h == GB_CURRENT_PROCESS_HANDLE) {
+		*out_proc = gb_ps_current_process();
+		if (!*out_proc)
+			return STATUS_INVALID_HANDLE;
+		if (out_access)
+			*out_access = GB_PROCESS_ALL_ACCESS;
+		return STATUS_SUCCESS;
+	}
+	st = gb_ob_reference_by_handle(h, gb_ps_process_type, &obj, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	*out_proc = obj;
+	if (out_access)
+		*out_access = granted;
+	*need_deref = true;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread,
+					    ACCESS_MASK *out_access, bool *need_deref)
+{
+	PVOID obj = NULL;
+	ACCESS_MASK granted = GB_THREAD_ALL_ACCESS;
+	NTSTATUS st;
+
+	*need_deref = false;
+	if (h == GB_CURRENT_THREAD_HANDLE) {
+		*out_thread = gb_ps_current_thread();
+		if (!*out_thread)
+			return STATUS_INVALID_HANDLE;
+		if (out_access)
+			*out_access = GB_THREAD_ALL_ACCESS;
+		return STATUS_SUCCESS;
+	}
+	st = gb_ob_reference_by_handle(h, gb_ps_thread_type, &obj, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	*out_thread = obj;
+	if (out_access)
+		*out_access = granted;
+	*need_deref = true;
+	return STATUS_SUCCESS;
+}
+
+static u64 gb_ps_default_affinity(void)
+{
+	u64 mask = (u64)cpumask_bits(cpu_online_mask)[0];
+
+	return mask ? mask : 1ULL;
+}
+
+/* ---- NtOpenProcess / NtOpenThread ---- */
+
+/* NtOpenProcess(PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES OA, PCLIENT_ID ClientId) */
+NTSTATUS gb_svc_NtOpenProcess(const u64 *a)
+{
+	u64 out_ptr = a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	u64 cid_ptr = a[3];
+	ULONG handle_attrs = 0;
+	CLIENT_ID cid;
+	PEPROCESS proc = NULL;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+	if (!cid_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&cid, (const void __user *)(uintptr_t)cid_ptr, sizeof(cid)))
+		return STATUS_ACCESS_VIOLATION;
+
+	if (cid.UniqueProcess) {
+		proc = gb_ps_lookup_process(cid.UniqueProcess);
+	} else if (cid.UniqueThread) {
+		PETHREAD thrd = gb_ps_lookup_thread(cid.UniqueThread);
+
+		if (thrd) {
+			proc = gb_ps_thread_process(thrd);
+			if (proc && !gb_ps_reference(proc))
+				proc = NULL;
+			gb_ps_dereference(thrd);
+		}
+	}
+	if (!proc)
+		return STATUS_INVALID_CID;
+
+	st = gb_ob_create_handle(proc, gb_ps_map_process_access(desired), handle_attrs, &h);
+	gb_ps_dereference(proc);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_ps_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/* NtOpenThread(PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES OA, PCLIENT_ID ClientId) */
+NTSTATUS gb_svc_NtOpenThread(const u64 *a)
+{
+	u64 out_ptr = a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	u64 cid_ptr = a[3];
+	ULONG handle_attrs = 0;
+	CLIENT_ID cid;
+	PETHREAD thrd = NULL;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+	if (!cid_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&cid, (const void __user *)(uintptr_t)cid_ptr, sizeof(cid)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!cid.UniqueThread)
+		return STATUS_INVALID_CID;
+
+	thrd = gb_ps_lookup_thread(cid.UniqueThread);
+	if (!thrd)
+		return STATUS_INVALID_CID;
+	if (cid.UniqueProcess && gb_ps_thread_process_id(thrd) != cid.UniqueProcess) {
+		gb_ps_dereference(thrd);
+		return STATUS_INVALID_CID;
+	}
+
+	st = gb_ob_create_handle(thrd, gb_ps_map_thread_access(desired), handle_attrs, &h);
+	gb_ps_dereference(thrd);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_ps_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/* ---- NtTerminateProcess ---- */
+
+/* NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus) */
+NTSTATUS gb_svc_NtTerminateProcess(const u64 *a)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	NTSTATUS exit_status = (NTSTATUS)(u32)a[1];
+	PVOID obj = NULL;
+	ACCESS_MASK granted = 0;
+	NTSTATUS st;
+
+	if (!proc_h)
+		return STATUS_NOT_IMPLEMENTED;
+	if (proc_h == GB_CURRENT_PROCESS_HANDLE) {
+		gb_ps_set_process_exit_status(gb_ps_current_process(), exit_status);
+		return STATUS_NOT_IMPLEMENTED;
+	}
+
+	st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &obj, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(granted & GB_PROCESS_TERMINATE)) {
+		gb_ob_dereference(obj);
+		return STATUS_ACCESS_DENIED;
+	}
+
+	st = gb_ps_terminate_process(obj, exit_status);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/* ---- NtQueryInformationProcess / NtSetInformationProcess ---- */
+
+static NTSTATUS gb_ps_query_image_name(PEPROCESS proc, bool win32_fmt,
+				       u64 buf_ptr, u32 buf_len, u64 ret_ptr)
+{
+	static const char dev_prefix[] = "\\Device\\HarddiskVolume1\\";
+	char *raw, *formatted;
+	WCHAR *wbuf = NULL;
+	size_t raw_len, fmt_len, i;
+	u32 str_bytes, needed;
+	UNICODE_STRING us;
+	NTSTATUS st;
+
+	raw = kmalloc(1024, GFP_KERNEL);
+	formatted = kmalloc(1024, GFP_KERNEL);
+	if (!raw || !formatted) {
+		kfree(raw);
+		kfree(formatted);
+		return STATUS_NO_MEMORY;
+	}
+
+	raw_len = gb_ps_copy_process_image_path(proc, raw, 1024);
+	if (raw_len == 0) {
+		kfree(raw);
+		kfree(formatted);
+		return STATUS_NOT_IMPLEMENTED;
+	}
+
+	if (win32_fmt) {
+		if (!strncasecmp(raw, dev_prefix, sizeof(dev_prefix) - 1))
+			snprintf(formatted, 1024, "C:\\%s", raw + (sizeof(dev_prefix) - 1));
+		else
+			strscpy(formatted, raw, 1024);
+	} else {
+		if (raw_len >= 3 && ((raw[0] >= 'A' && raw[0] <= 'Z') ||
+				     (raw[0] >= 'a' && raw[0] <= 'z')) &&
+		    raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/'))
+			snprintf(formatted, 1024, "%s%s", dev_prefix, raw + 3);
+		else
+			strscpy(formatted, raw, 1024);
+	}
+	for (i = 0; formatted[i]; i++) {
+		if (formatted[i] == '/')
+			formatted[i] = '\\';
+	}
+	fmt_len = strlen(formatted);
+	str_bytes = (u32)(fmt_len * sizeof(WCHAR));
+	needed = (u32)(sizeof(UNICODE_STRING) + str_bytes + sizeof(WCHAR));
+
+	st = gb_ps_write_u32_user(ret_ptr, needed);
+	if (!NT_SUCCESS(st))
+		goto out;
+	if (buf_len < needed) {
+		st = STATUS_INFO_LENGTH_MISMATCH;
+		goto out;
+	}
+	if (!buf_ptr) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+
+	wbuf = kcalloc(fmt_len + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!wbuf) {
+		st = STATUS_NO_MEMORY;
+		goto out;
+	}
+	for (i = 0; i < fmt_len; i++)
+		wbuf[i] = (u8)formatted[i];
+	wbuf[fmt_len] = 0;
+
+	us.Length = (USHORT)str_bytes;
+	us.MaximumLength = (USHORT)(str_bytes + sizeof(WCHAR));
+	us.Buffer = (WCHAR *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING));
+
+	if (copy_to_user((void __user *)(uintptr_t)buf_ptr, &us, sizeof(us)) ||
+	    copy_to_user((void __user *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING)),
+			 wbuf, str_bytes + sizeof(WCHAR)))
+		st = STATUS_ACCESS_VIOLATION;
+	else
+		st = STATUS_SUCCESS;
+
+out:
+	kfree(wbuf);
+	kfree(raw);
+	kfree(formatted);
+	return st;
+}
+
+/* NtQueryInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	u64 ret_ptr = a[4];
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	PEPROCESS proc = NULL;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	st = gb_ps_resolve_process_handle(proc_h, &proc, NULL, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	switch (info_class) {
+	case GB_PROC_INFO_BASIC: {
+		struct gb_process_basic_info_u pbi;
+
+		(void)gb_ps_signaled(proc);
+		memset(&pbi, 0, sizeof(pbi));
+		pbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(proc, l->eprocess_exit_status));
+		pbi.peb_base_address = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb));
+		pbi.affinity_mask = gb_ps_default_affinity();
+		pbi.base_priority = (s32)(*(s8 *)gb_ps_field(proc, l->kprocess_base_priority));
+		pbi.unique_process_id =
+			READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_unique_process_id));
+		pbi.inherited_from_unique_process_id =
+			READ_ONCE(*(u64 *)gb_ps_field(proc,
+				  l->eprocess_inherited_from_unique_process_id));
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pbi, sizeof(pbi));
+		break;
+	}
+	case GB_PROC_INFO_TIMES: {
+		struct gb_kernel_user_times_u times;
+		struct task_struct *task;
+
+		(void)gb_ps_signaled(proc);
+		memset(&times, 0, sizeof(times));
+		times.create_time =
+			(s64)READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_create_time));
+		times.exit_time =
+			(s64)READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_exit_time));
+		task = gb_ps_get_task(proc);
+		if (task) {
+			times.user_time = (s64)(READ_ONCE(task->utime) / 100ULL);
+			times.kernel_time = (s64)(READ_ONCE(task->stime) / 100ULL);
+			put_task_struct(task);
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &times, sizeof(times));
+		break;
+	}
+	case GB_PROC_INFO_DEBUG_PORT: {
+		u64 port = 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &port, sizeof(port));
+		break;
+	}
+	case GB_PROC_INFO_HANDLE_COUNT: {
+		u32 count = gb_ob_process_handle_count(proc);
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &count, sizeof(count));
+		break;
+	}
+	case GB_PROC_INFO_SESSION: {
+		u32 sid = gb_ps_process_session_id(proc);
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &sid, sizeof(sid));
+		break;
+	}
+	case GB_PROC_INFO_WOW64: {
+		u64 wow64 = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_wow64_process));
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &wow64, sizeof(wow64));
+		break;
+	}
+	case GB_PROC_INFO_IMAGE_FILE_NAME:
+		st = gb_ps_query_image_name(proc, false, buf_ptr, buf_len, ret_ptr);
+		break;
+	case GB_PROC_INFO_IMAGE_FILE_NAME_W32:
+		st = gb_ps_query_image_name(proc, true, buf_ptr, buf_len, ret_ptr);
+		break;
+	case GB_PROC_INFO_DEBUG_OBJECT_HANDLE:
+		st = STATUS_PORT_NOT_SET;
+		break;
+	case GB_PROC_INFO_DEBUG_FLAGS: {
+		u32 flags = 1; /* PROCESS_DEBUG_INHERIT */
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &flags, sizeof(flags));
+		break;
+	}
+	case GB_PROC_INFO_COOKIE: {
+		u32 cookie = gb_ps_process_cookie(proc);
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &cookie, sizeof(cookie));
+		break;
+	}
+	case GB_PROC_INFO_PROTECTION: {
+		u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, l->eprocess_protection));
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &prot, sizeof(prot));
+		break;
+	}
+	case GB_PROC_INFO_SUBSYSTEM: {
+		u32 subsys = 1; /* SubsystemInformationTypeWin32 */
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &subsys, sizeof(subsys));
+		break;
+	}
+	default:
+		st = STATUS_NOT_IMPLEMENTED;
+		break;
+	}
+
+	if (need_deref)
+		gb_ob_dereference(proc);
+	return st;
+}
+
+/* NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG) */
+NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	PEPROCESS proc = NULL;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	if (info_class != GB_PROC_INFO_ACCESS_TOKEN)
+		return STATUS_NOT_IMPLEMENTED;
+
+	st = gb_ps_resolve_process_handle(proc_h, &proc, NULL, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_se_set_process_access_token(proc, a[2], (u32)a[3]);
+	if (need_deref)
+		gb_ob_dereference(proc);
+	return st;
+}
+
+/* ---- NtQueryInformationThread / NtSetInformationThread ---- */
+
+/* NtQueryInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
+{
+	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	u64 ret_ptr = a[4];
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	PETHREAD thread = NULL;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	st = gb_ps_resolve_thread_handle(thread_h, &thread, NULL, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	switch (info_class) {
+	case GB_THRD_INFO_BASIC: {
+		struct gb_thread_basic_info_u tbi;
+		const CLIENT_ID *cid = gb_ps_field(thread, l->ethread_cid);
+
+		(void)gb_ps_signaled(thread);
+		memset(&tbi, 0, sizeof(tbi));
+		tbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(thread, l->ethread_exit_status));
+		tbi.teb_base_address = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
+		tbi.unique_process = (u64)(uintptr_t)cid->UniqueProcess;
+		tbi.unique_thread = (u64)(uintptr_t)cid->UniqueThread;
+		tbi.affinity_mask = gb_ps_default_affinity();
+		tbi.priority = (s32)(*(s8 *)gb_ps_field(thread, l->kthread_priority));
+		tbi.base_priority = (s32)(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &tbi, sizeof(tbi));
+		break;
+	}
+	case GB_THRD_INFO_TIMES: {
+		struct gb_kernel_user_times_u times;
+		struct task_struct *task;
+
+		(void)gb_ps_signaled(thread);
+		memset(&times, 0, sizeof(times));
+		times.create_time =
+			(s64)READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
+		times.exit_time =
+			(s64)READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_exit_time));
+		task = gb_ps_get_task(thread);
+		if (task) {
+			times.user_time = (s64)(READ_ONCE(task->utime) / 100ULL);
+			times.kernel_time = (s64)(READ_ONCE(task->stime) / 100ULL);
+			put_task_struct(task);
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &times, sizeof(times));
+		break;
+	}
+	case GB_THRD_INFO_WIN32_START_ADDR: {
+		u64 addr = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_win32_start_address));
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &addr, sizeof(addr));
+		break;
+	}
+	case GB_THRD_INFO_IS_IO_PENDING: {
+		u32 pending = 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pending, sizeof(pending));
+		break;
+	}
+	case GB_THRD_INFO_IS_TERMINATED: {
+		u32 terminated;
+
+		(void)gb_ps_signaled(thread);
+		terminated = (READ_ONCE(*(u32 *)gb_ps_field(thread,
+			      l->ethread_cross_thread_flags)) & GB_ETHREAD_CROSS_TERMINATED) ? 1U : 0U;
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &terminated,
+					  sizeof(terminated));
+		break;
+	}
+	case GB_THRD_INFO_NAME: {
+		u16 name_bytes = gb_ps_copy_thread_name(thread, NULL, 0);
+		u32 needed = (u32)(sizeof(UNICODE_STRING) + name_bytes);
+		UNICODE_STRING us;
+		WCHAR *kbuf = NULL;
+
+		st = gb_ps_write_u32_user(ret_ptr, needed);
+		if (!NT_SUCCESS(st))
+			break;
+		if (buf_len < needed) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		if (!buf_ptr) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		memset(&us, 0, sizeof(us));
+		if (name_bytes > 0) {
+			kbuf = kmalloc(name_bytes, GFP_KERNEL);
+			if (!kbuf) {
+				st = STATUS_NO_MEMORY;
+				break;
+			}
+			gb_ps_copy_thread_name(thread, kbuf, name_bytes);
+			us.Length = name_bytes;
+			us.MaximumLength = name_bytes;
+			us.Buffer = (WCHAR *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING));
+		}
+		if (copy_to_user((void __user *)(uintptr_t)buf_ptr, &us, sizeof(us)) ||
+		    (kbuf && copy_to_user((void __user *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING)),
+					  kbuf, name_bytes)))
+			st = STATUS_ACCESS_VIOLATION;
+		else
+			st = STATUS_SUCCESS;
+		kfree(kbuf);
+		break;
+	}
+	default:
+		st = STATUS_NOT_IMPLEMENTED;
+		break;
+	}
+
+	if (need_deref)
+		gb_ob_dereference(thread);
+	return st;
+}
+
+/* NtSetInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG) */
+NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
+{
+	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 info_ptr = a[2];
+	u32 len = (u32)a[3];
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	PETHREAD thread = NULL;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	/* Fast-reject classes gbexec handles locally without resolving handles. */
+	switch (info_class) {
+	case GB_THRD_INFO_PRIORITY:
+	case GB_THRD_INFO_BASE_PRIORITY:
+	case GB_THRD_INFO_IMPERSONATION_TOKEN:
+	case GB_THRD_INFO_WIN32_START_ADDR:
+	case GB_THRD_INFO_IDEAL_PROCESSOR:
+	case GB_THRD_INFO_HIDE_FROM_DEBUGGER:
+	case GB_THRD_INFO_NAME:
+		break;
+	default:
+		return STATUS_NOT_IMPLEMENTED;
+	}
+
+	st = gb_ps_resolve_thread_handle(thread_h, &thread, NULL, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	switch (info_class) {
+	case GB_THRD_INFO_IMPERSONATION_TOKEN:
+		st = gb_se_set_thread_impersonation_token(thread, info_ptr, len);
+		break;
+	case GB_THRD_INFO_PRIORITY: {
+		s32 prio = 0;
+
+		if (!info_ptr || len != sizeof(prio)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&prio, (const void __user *)(uintptr_t)info_ptr, sizeof(prio))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (prio < 0)
+			prio = 0;
+		if (prio > 31)
+			prio = 31;
+		WRITE_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority), (s8)prio);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_THRD_INFO_BASE_PRIORITY: {
+		s32 delta = 0;
+
+		if (!info_ptr || len != sizeof(delta)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&delta, (const void __user *)(uintptr_t)info_ptr,
+				   sizeof(delta))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (delta < -15)
+			delta = -15;
+		if (delta > 15)
+			delta = 15;
+		WRITE_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority),
+			   (s8)clamp_t(s32, 8 + delta, 1, 31));
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_THRD_INFO_WIN32_START_ADDR: {
+		u64 addr = 0;
+
+		if (!info_ptr || len != sizeof(addr)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&addr, (const void __user *)(uintptr_t)info_ptr, sizeof(addr))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		WRITE_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_win32_start_address), addr);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_THRD_INFO_IDEAL_PROCESSOR:
+		if (!info_ptr || len != sizeof(u32))
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else
+			st = STATUS_SUCCESS;
+		break;
+	case GB_THRD_INFO_HIDE_FROM_DEBUGGER:
+		if (len != 0) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else {
+			u32 *cf = gb_ps_field(thread, l->ethread_cross_thread_flags);
+
+			WRITE_ONCE(*cf, READ_ONCE(*cf) | GB_ETHREAD_CROSS_HIDE_FROM_DBG);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	case GB_THRD_INFO_NAME: {
+		UNICODE_STRING us;
+		WCHAR *kbuf = NULL;
+
+		if (!info_ptr || len != sizeof(us)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&us, (const void __user *)(uintptr_t)info_ptr, sizeof(us))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if ((us.Length & 1) || us.Length > 4096) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		if (us.Length > 0) {
+			if (!us.Buffer) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+			kbuf = kmalloc(us.Length, GFP_KERNEL);
+			if (!kbuf) {
+				st = STATUS_NO_MEMORY;
+				break;
+			}
+			if (copy_from_user(kbuf, (const void __user *)us.Buffer, us.Length)) {
+				kfree(kbuf);
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+		}
+		st = gb_ps_set_thread_name(thread, kbuf, us.Length);
+		kfree(kbuf);
+		break;
+	}
+	default:
+		st = STATUS_NOT_IMPLEMENTED;
+		break;
+	}
+
+	if (need_deref)
+		gb_ob_dereference(thread);
+	return st;
+}
+
+/* ---- NtGetNextProcess / NtGetNextThread ---- */
+
+/* NtGetNextProcess(HANDLE ProcessHandle, ACCESS_MASK DesiredAccess, ULONG HandleAttrs, ULONG Flags, PHANDLE NewHandle) */
+NTSTATUS gb_svc_NtGetNextProcess(const u64 *a)
+{
+	HANDLE prev_h = (HANDLE)(uintptr_t)a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	ULONG handle_attrs = ((ULONG)a[2]) & GB_OBJ_INHERIT;
+	u64 out_ptr = a[4];
+	PVOID prev_obj = NULL;
+	PEPROCESS next;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (prev_h) {
+		st = gb_ob_reference_by_handle(prev_h, gb_ps_process_type, &prev_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+
+	next = gb_ps_next_process(prev_obj);
+	if (prev_obj)
+		gb_ob_dereference(prev_obj);
+	if (!next)
+		return STATUS_NO_MORE_ENTRIES;
+
+	st = gb_ob_create_handle(next, gb_ps_map_process_access(desired), handle_attrs, &h);
+	gb_ps_dereference(next);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_ps_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/* NtGetNextThread(HANDLE ProcessHandle, HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, ULONG HandleAttrs, ULONG Flags, PHANDLE NewHandle) */
+NTSTATUS gb_svc_NtGetNextThread(const u64 *a)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE prev_h = (HANDLE)(uintptr_t)a[1];
+	ACCESS_MASK desired = (ACCESS_MASK)a[2];
+	ULONG handle_attrs = ((ULONG)a[3]) & GB_OBJ_INHERIT;
+	u64 out_ptr = a[5];
+	PEPROCESS proc = NULL;
+	bool proc_deref = false;
+	PVOID prev_obj = NULL;
+	PETHREAD next;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ps_resolve_process_handle(proc_h, &proc, NULL, &proc_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	if (prev_h) {
+		st = gb_ob_reference_by_handle(prev_h, gb_ps_thread_type, &prev_obj, NULL);
+		if (!NT_SUCCESS(st)) {
+			if (proc_deref)
+				gb_ob_dereference(proc);
+			return st;
+		}
+	}
+
+	next = gb_ps_next_thread(proc, prev_obj);
+	if (prev_obj)
+		gb_ob_dereference(prev_obj);
+	if (proc_deref)
+		gb_ob_dereference(proc);
+	if (!next)
+		return STATUS_NO_MORE_ENTRIES;
+
+	st = gb_ob_create_handle(next, gb_ps_map_thread_access(desired), handle_attrs, &h);
+	gb_ps_dereference(next);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_ps_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
+/* ---- NtReadVirtualMemory / NtWriteVirtualMemory ---- */
+
+static NTSTATUS gb_ps_vm_rw(const u64 *a, bool write)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	unsigned long remote_addr = (unsigned long)a[1];
+	u64 local_ptr = a[2];
+	size_t count = (size_t)a[3];
+	u64 done_ptr = a[4];
+	PEPROCESS proc = NULL;
+	ACCESS_MASK granted = 0;
+	bool need_deref = false;
+	struct task_struct *task = NULL;
+	u8 *kbuf = NULL;
+	size_t done = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	st = gb_ps_resolve_process_handle(proc_h, &proc, &granted, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (need_deref && !(granted & (write ? GB_PROCESS_VM_WRITE : GB_PROCESS_VM_READ))) {
+		gb_ob_dereference(proc);
+		return STATUS_ACCESS_DENIED;
+	}
+
+	if (count == 0) {
+		if (need_deref)
+			gb_ob_dereference(proc);
+		if (done_ptr && copy_to_user((void __user *)(uintptr_t)done_ptr, &done, sizeof(done)))
+			return STATUS_ACCESS_VIOLATION;
+		return STATUS_SUCCESS;
+	}
+	if (!local_ptr) {
+		if (need_deref)
+			gb_ob_dereference(proc);
+		return STATUS_ACCESS_VIOLATION;
+	}
+
+	task = gb_ps_get_task(proc);
+	if (!task) {
+		if (need_deref)
+			gb_ob_dereference(proc);
+		return STATUS_PARTIAL_COPY;
+	}
+
+	kbuf = kmalloc(min_t(size_t, count, PAGE_SIZE), GFP_KERNEL);
+	if (!kbuf) {
+		put_task_struct(task);
+		if (need_deref)
+			gb_ob_dereference(proc);
+		return STATUS_NO_MEMORY;
+	}
+
+	while (done < count) {
+		size_t chunk = min_t(size_t, count - done, PAGE_SIZE);
+		int n;
+
+		if (write) {
+			if (copy_from_user(kbuf, (const void __user *)(uintptr_t)(local_ptr + done),
+					   chunk)) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+			n = access_process_vm(task, remote_addr + done, kbuf, (int)chunk,
+					      FOLL_FORCE | FOLL_WRITE);
+			if (n <= 0) {
+				st = STATUS_PARTIAL_COPY;
+				break;
+			}
+			done += (size_t)n;
+			if ((size_t)n < chunk) {
+				st = STATUS_PARTIAL_COPY;
+				break;
+			}
+		} else {
+			n = access_process_vm(task, remote_addr + done, kbuf, (int)chunk,
+					      FOLL_FORCE);
+			if (n <= 0) {
+				st = STATUS_PARTIAL_COPY;
+				break;
+			}
+			if (copy_to_user((void __user *)(uintptr_t)(local_ptr + done), kbuf,
+					 (size_t)n)) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+			done += (size_t)n;
+			if ((size_t)n < chunk) {
+				st = STATUS_PARTIAL_COPY;
+				break;
+			}
+		}
+	}
+
+	kfree(kbuf);
+	put_task_struct(task);
+	if (need_deref)
+		gb_ob_dereference(proc);
+
+	if (done_ptr && copy_to_user((void __user *)(uintptr_t)done_ptr, &done, sizeof(done)))
+		return STATUS_ACCESS_VIOLATION;
+	return st;
+}
+
+NTSTATUS gb_svc_NtReadVirtualMemory(const u64 *a)
+{
+	return gb_ps_vm_rw(a, false);
+}
+
+NTSTATUS gb_svc_NtWriteVirtualMemory(const u64 *a)
+{
+	return gb_ps_vm_rw(a, true);
+}
