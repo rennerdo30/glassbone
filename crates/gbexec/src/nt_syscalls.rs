@@ -38,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
 mod kernel_alpc;
+mod kernel_file;
 mod kernel_iocp;
 mod kernel_ps;
 mod kernel_registry;
@@ -5293,13 +5294,32 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
     let readonly = (prot & 0xFF) == 0x02;
     const SEC_IMAGE: u32 = 0x0100_0000;
 
-    if (alloc_attrs & SEC_IMAGE) != 0 && file_h >= NT_HANDLE_BASE {
-        let path_opt = with_nt(|st| match st.handles.get(&file_h) {
-            Some(NtObject::File { path, .. }) => Some(path.clone()),
-            _ => None,
-        });
-        if let Some(p) = path_opt
-            && let Ok(raw) = std::fs::read(&p)
+    if (alloc_attrs & SEC_IMAGE) != 0 && file_h != 0 {
+        let image_src = if kernel_sync::is_kernel_handle(file_h) {
+            kernel_file::read_entire_file_and_name(file_h).map(|(raw, win_path)| {
+                let disp = win_path.clone();
+                (raw, win_path, disp)
+            })
+        } else if file_h >= NT_HANDLE_BASE {
+            with_nt(|st| match st.handles.get(&file_h) {
+                Some(NtObject::File { path, .. }) => Some(path.clone()),
+                _ => None,
+            })
+            .and_then(|p| {
+                let raw = std::fs::read(&p).ok()?;
+                let win_path = format!(
+                    "\\Device\\HarddiskVolume1\\{}",
+                    p.to_string_lossy()
+                        .trim_start_matches('/')
+                        .replace('/', "\\")
+                );
+                let disp = p.display().to_string();
+                Some((raw, win_path, disp))
+            })
+        } else {
+            None
+        };
+        if let Some((raw, win_path, disp)) = image_src
             && let Ok(meta) = glassbone_pe::validate_any(&raw)
         {
             // Reject PE images containing kernel-encrypted Warbird DRM code sections (`?g_Encry`),
@@ -5321,16 +5341,10 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[gbexec-nt] NtCreateSection(SEC_IMAGE, '{}', size_of_image={:#x})",
-                    p.display(),
+                    disp,
                     meta.size_of_image
                 );
             }
-            let win_path = format!(
-                "\\Device\\HarddiskVolume1\\{}",
-                p.to_string_lossy()
-                    .trim_start_matches('/')
-                    .replace('/', "\\")
-            );
             let h = alloc_handle(NtObject::ImageSection {
                 raw,
                 meta,
@@ -10142,6 +10156,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         return st;
     }
     if let Some(st) = kernel_section::try_dispatch(name, args) {
+        return st;
+    }
+    if let Some(st) = kernel_file::try_dispatch(name, args) {
         return st;
     }
     match name {

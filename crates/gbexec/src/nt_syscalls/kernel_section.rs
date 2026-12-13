@@ -83,9 +83,11 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         "NtCreateSection" | "NtCreateSectionEx" => {
             let alloc_attrs = args[5] as u32;
             let file_h = args[6];
-            // PE image sections and legacy gbexec File-backed sections stay on gbexec
-            // until Stage K7b moves File objects into glassbone.ko.
-            if (alloc_attrs & SEC_IMAGE) != 0 || file_h != 0 {
+            // PE image sections stay on gbexec's PE loader; legacy gbexec File handles
+            // fall back while kernel File handles (K7b) and pagefile sections run in kernel.
+            if (alloc_attrs & SEC_IMAGE) != 0
+                || (file_h != 0 && !kernel_sync::is_kernel_handle(file_h))
+            {
                 return None;
             }
             let st = call_with_resolved_oa(name, args, 2)?;
@@ -174,6 +176,17 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 return Some(st);
             }
             None
+        }
+        "NtQueryVirtualMemory" => {
+            let class = args[2] as u32;
+            if class != 0 && class != 3 {
+                return None;
+            }
+            let st = call_kernel(name, args)?;
+            if st == STATUS_NOT_MAPPED_VIEW {
+                return None;
+            }
+            Some(st)
         }
         _ => None,
     }

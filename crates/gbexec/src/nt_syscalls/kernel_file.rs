@@ -1,0 +1,179 @@
+//! Kernel File objects and I/O system calls served by `glassbone.ko`
+//! (docs/KERNEL.md, stage K7b).
+//!
+//! Regular filesystem files and directories live as real `File` Object Manager
+//! objects (`IoFileObjectType`, `_FILE_OBJECT` layout at offset 0) in
+//! `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by Linux VFS `struct file *`.
+//! Virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`, `Null`, Ring-0 driver
+//! devices, Named Pipes) and synthetic in-memory DLLs continue to use their
+//! specialized handlers in `gbexec`.
+
+use super::{
+    IoStatusBlock, ObjectAttributes, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
+    find_glassbone_driver_device, kernel_sync, read_obj_attr_path,
+};
+use crate::runtime::{TRACE_SYSCALLS, kernel_service, kernel_service_call};
+use core::sync::atomic::Ordering;
+use std::io::Write;
+
+const FILE_STANDARD_INFORMATION: u32 = 5;
+const FILE_NAME_INFORMATION: u32 = 9;
+
+/// Whether the running kernel exposes the K7b File system services.
+pub fn is_available() -> bool {
+    kernel_service("NtCreateFile").is_some()
+}
+
+fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
+    let id = kernel_service(name)?;
+    Some(kernel_service_call(id, args))
+}
+
+/// Reads the full file contents and NT path from a kernel `File` handle using
+/// standard NT services (`NtQueryInformationFile` + `NtReadFile`), used by
+/// `NtCreateSection(SEC_IMAGE)` when loading DLL/EXE images in `gbexec`.
+pub fn read_entire_file_and_name(file_h: u64) -> Option<(Vec<u8>, String)> {
+    if !is_available() || !kernel_sync::is_kernel_handle(file_h) {
+        return None;
+    }
+
+    // 1. Query FileStandardInformation (24 bytes) for EndOfFile + Directory flag
+    let mut iosb = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let mut std_buf = [0u8; 24];
+    let mut qargs = [0u64; 11];
+    qargs[0] = file_h;
+    qargs[1] = (&mut iosb as *mut IoStatusBlock) as u64;
+    qargs[2] = std_buf.as_mut_ptr() as u64;
+    qargs[3] = std_buf.len() as u64;
+    qargs[4] = u64::from(FILE_STANDARD_INFORMATION);
+    if call_kernel("NtQueryInformationFile", &qargs)? != STATUS_SUCCESS {
+        return None;
+    }
+    let eof = i64::from_le_bytes(std_buf[8..16].try_into().ok()?);
+    let is_dir = std_buf[21] != 0;
+    if is_dir || eof <= 0 || eof > (128 * 1024 * 1024) {
+        return None;
+    }
+    let total = eof as usize;
+
+    // 2. Query FileNameInformation for canonical NT path
+    let mut name_buf = vec![0u8; 1024];
+    qargs[2] = name_buf.as_mut_ptr() as u64;
+    qargs[3] = name_buf.len() as u64;
+    qargs[4] = u64::from(FILE_NAME_INFORMATION);
+    let win_path = if call_kernel("NtQueryInformationFile", &qargs) == Some(STATUS_SUCCESS) {
+        let nbytes = u32::from_le_bytes(name_buf[0..4].try_into().unwrap_or([0; 4])) as usize;
+        let clamped = nbytes.min(name_buf.len().saturating_sub(4));
+        let u16s: Vec<u16> = name_buf[4..4 + clamped]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::new()
+    };
+
+    // 3. Read entire file starting at offset 0 in chunks (without disturbing small reads)
+    let mut raw = vec![0u8; total];
+    let mut pos = 0usize;
+    while pos < total {
+        let mut off = pos as i64;
+        let chunk = (total - pos).min(8 * 1024 * 1024);
+        let mut rargs = [0u64; 11];
+        rargs[0] = file_h;
+        rargs[4] = (&mut iosb as *mut IoStatusBlock) as u64;
+        rargs[5] = unsafe { raw.as_mut_ptr().add(pos) } as u64;
+        rargs[6] = chunk as u64;
+        rargs[7] = (&mut off as *mut i64) as u64;
+        let st = call_kernel("NtReadFile", &rargs)?;
+        if st != STATUS_SUCCESS || iosb.information == 0 {
+            break;
+        }
+        pos += iosb.information;
+    }
+    if pos < total {
+        raw.truncate(pos);
+    }
+    Some((raw, win_path))
+}
+
+fn should_skip_kernel_open(oa_ptr: u64) -> bool {
+    let oa = oa_ptr as *const ObjectAttributes;
+    if oa.is_null() {
+        return true;
+    }
+    let (root_h, raw_name) = read_obj_attr_path(oa);
+    // Relative opens against a legacy gbexec handle (pipes, ConDrv, etc.) stay on gbexec.
+    if root_h != 0 && !kernel_sync::is_kernel_handle(root_h) {
+        return true;
+    }
+    // Ring-0 driver devices registered via IoCreateDevice stay on the IRP driver-device path.
+    if !raw_name.is_empty() && find_glassbone_driver_device(&raw_name).is_some() {
+        return true;
+    }
+    false
+}
+
+/// Dispatches Stage K7b File system calls to `glassbone.ko`.
+pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
+    if !is_available() {
+        return None;
+    }
+    match name {
+        "NtCreateFile" | "NtOpenFile" => {
+            if should_skip_kernel_open(args[2]) {
+                return None;
+            }
+            let st = call_kernel(name, args)?;
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let (rh, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-file] kernel {name}(root={rh:#x} '{raw}') -> {:#x}",
+                    st as u32
+                );
+            }
+            if st == STATUS_NOT_IMPLEMENTED {
+                return None;
+            }
+            Some(st)
+        }
+        "NtQueryAttributesFile" | "NtQueryFullAttributesFile" | "NtDeleteFile" => {
+            if should_skip_kernel_open(args[0]) {
+                return None;
+            }
+            let st = call_kernel(name, args)?;
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let (rh, raw) = read_obj_attr_path(args[0] as *const ObjectAttributes);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-file] kernel {name}(root={rh:#x} '{raw}') -> {:#x}",
+                    st as u32
+                );
+            }
+            if st == STATUS_NOT_IMPLEMENTED {
+                return None;
+            }
+            Some(st)
+        }
+        "NtReadFile"
+        | "NtWriteFile"
+        | "NtQueryInformationFile"
+        | "NtSetInformationFile"
+        | "NtFlushBuffersFile"
+        | "NtFlushBuffersFileEx"
+        | "NtQueryDirectoryFile"
+        | "NtQueryDirectoryFileEx" => {
+            if !kernel_sync::is_kernel_handle(args[0]) {
+                return None;
+            }
+            call_kernel(name, args)
+        }
+        _ => None,
+    }
+}
