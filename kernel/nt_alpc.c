@@ -52,6 +52,7 @@ static inline struct file *gb_shmem_file_setup(const char *name, loff_t size)
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_iocp.h"
+#include "nt_section.h"
 #include "nt_services.h"
 
 /* ---- NT ALPC ABI constants (exact x64 Windows 11 26100 layouts) ---- */
@@ -2080,23 +2081,34 @@ NTSTATUS gb_svc_NtAlpcCreatePortSection(const u64 *a)
 
 	if (!out_h_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (nt_sec)
-		return STATUS_NOT_IMPLEMENTED;
-	if (size == 0)
-		return GB_STATUS_INVALID_VIEW_SIZE;
 
 	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port_obj, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
 	gb_ob_dereference(port_obj);
 
-	rounded = PAGE_ALIGN(size);
-	if (rounded == 0 || rounded > (256ULL * 1024ULL * 1024ULL))
-		return STATUS_NO_MEMORY;
+	if (nt_sec) {
+		u64 sec_sz = 0;
 
-	file = gb_shmem_file_setup("gb_alpc", rounded);
-	if (IS_ERR(file))
-		return STATUS_NO_MEMORY;
+		file = gb_section_ref_file(nt_sec, &sec_sz);
+		if (!file)
+			return STATUS_NOT_IMPLEMENTED;
+		rounded = (size == 0 || size > sec_sz) ? sec_sz : PAGE_ALIGN(size);
+		if (rounded == 0) {
+			fput(file);
+			return GB_STATUS_INVALID_VIEW_SIZE;
+		}
+	} else {
+		if (size == 0)
+			return GB_STATUS_INVALID_VIEW_SIZE;
+		rounded = PAGE_ALIGN(size);
+		if (rounded == 0 || rounded > (256ULL * 1024ULL * 1024ULL))
+			return STATUS_NO_MEMORY;
+
+		file = gb_shmem_file_setup("gb_alpc", rounded);
+		if (IS_ERR(file))
+			return STATUS_NO_MEMORY;
+	}
 
 	sec = kzalloc(sizeof(*sec), GFP_KERNEL);
 	if (!sec) {

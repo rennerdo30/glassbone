@@ -164,4 +164,16 @@ NTSTATUS gb_svc_NtAlpcOpenSenderProcess(const u64 *a);
 NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a);
 NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a);
 
+/* Sections and mapped views (nt_section.c) */
+NTSTATUS gb_svc_NtCreateSection(const u64 *a);
+NTSTATUS gb_svc_NtCreateSectionEx(const u64 *a);
+NTSTATUS gb_svc_NtOpenSection(const u64 *a);
+NTSTATUS gb_svc_NtMapViewOfSection(const u64 *a);
+NTSTATUS gb_svc_NtMapViewOfSectionEx(const u64 *a);
+NTSTATUS gb_svc_NtUnmapViewOfSection(const u64 *a);
+NTSTATUS gb_svc_NtUnmapViewOfSectionEx(const u64 *a);
+NTSTATUS gb_svc_NtQuerySection(const u64 *a);
+NTSTATUS gb_svc_NtExtendSection(const u64 *a);
+NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a);
+
 #endif /* _GLASSBONE_NT_SERVICES_H */

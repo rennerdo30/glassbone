@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Integration tests for Stage K7a kernel Section objects and mapped views.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../../include/glassbone_uapi.h"
+
+#define STATUS_SUCCESS                 0x00000000U
+#define STATUS_OBJECT_NAME_EXISTS      0x40000000U
+#define STATUS_NOT_MAPPED_VIEW         0xC0000019U
+#define STATUS_OBJECT_NAME_NOT_FOUND   0xC0000034U
+#define STATUS_OBJECT_NAME_COLLISION   0xC0000035U
+#define STATUS_NOT_SAME_DEVICE         0xC00000D4U
+
+#define PAGE_READONLY                  0x02U
+#define PAGE_READWRITE                 0x04U
+#define PAGE_WRITECOPY                 0x08U
+#define SEC_COMMIT                     0x08000000U
+#define SECTION_ALL_ACCESS             0x000F001FU
+#define OBJ_OPENIF                     0x00000080U
+#define MEM_PRESERVE_PLACEHOLDER       0x00000002U
+
+struct ustr {
+	uint16_t length;
+	uint16_t maximum_length;
+	uint32_t _pad;
+	const uint16_t *buffer;
+};
+
+struct obj_attr {
+	uint32_t length;
+	uint32_t _pad0;
+	uint64_t root_dir;
+	const struct ustr *object_name;
+	uint32_t attributes;
+	uint32_t _pad1;
+	uint64_t sd;
+	uint64_t qos;
+};
+
+struct sec_basic_info {
+	uint64_t base_address;
+	uint32_t alloc_attrs;
+	uint32_t _pad;
+	uint64_t max_size;
+};
+
+struct alpc_view_attr {
+	uint32_t flags;
+	uint32_t _pad;
+	uint64_t section_handle;
+	uint64_t view_base;
+	uint64_t view_size;
+};
+
+static int g_fd = -1;
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void check(int cond, const char *msg)
+{
+	if (cond) {
+		g_pass++;
+	} else {
+		g_fail++;
+		fprintf(stderr, "FAIL: %s\n", msg);
+	}
+}
+
+static int32_t svc_lookup(const char *name)
+{
+	struct gb_service_lookup req;
+
+	memset(&req, 0, sizeof(req));
+	strncpy(req.name, name, sizeof(req.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &req) < 0)
+		return -1;
+	return req.service;
+}
+
+static uint32_t svc_call(int32_t id, const uint64_t args[11])
+{
+	struct gb_service_call req;
+
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)id;
+	memcpy(req.args, args, 11 * sizeof(uint64_t));
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return 0xC0000001U;
+	return req.nt_status;
+}
+
+static uint32_t close_handle(uint64_t h)
+{
+	struct gb_handle_op op;
+
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_CLOSE;
+	op.handle = h;
+	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) < 0)
+		return 0xC0000001U;
+	return op.nt_status;
+}
+
+static void make_ustr(struct ustr *us, uint16_t *buf, const char *ascii)
+{
+	size_t i = 0;
+
+	while (ascii[i]) {
+		buf[i] = (uint16_t)(unsigned char)ascii[i];
+		i++;
+	}
+	buf[i] = 0;
+	us->length = (uint16_t)(i * 2);
+	us->maximum_length = (uint16_t)((i + 1) * 2);
+	us->_pad = 0;
+	us->buffer = buf;
+}
+
+int main(void)
+{
+	int32_t s_create, s_open, s_map, s_map_ex, s_unmap, s_unmap_ex;
+	int32_t s_query, s_extend, s_same, s_qobj;
+	int32_t s_alpc_create, s_alpc_psec, s_alpc_view, s_alpc_dview, s_alpc_dpsec;
+	uint64_t args[11];
+
+	g_fd = open("/dev/glassbone", O_RDWR);
+	if (g_fd < 0) {
+		perror("open /dev/glassbone");
+		return 1;
+	}
+
+	s_create = svc_lookup("NtCreateSection");
+	s_open = svc_lookup("NtOpenSection");
+	s_map = svc_lookup("NtMapViewOfSection");
+	s_map_ex = svc_lookup("NtMapViewOfSectionEx");
+	s_unmap = svc_lookup("NtUnmapViewOfSection");
+	s_unmap_ex = svc_lookup("NtUnmapViewOfSectionEx");
+	s_query = svc_lookup("NtQuerySection");
+	s_extend = svc_lookup("NtExtendSection");
+	s_same = svc_lookup("NtAreMappedFilesTheSame");
+	s_qobj = svc_lookup("NtQueryObject");
+	s_alpc_create = svc_lookup("NtAlpcCreatePort");
+	s_alpc_psec = svc_lookup("NtAlpcCreatePortSection");
+	s_alpc_view = svc_lookup("NtAlpcCreateSectionView");
+	s_alpc_dview = svc_lookup("NtAlpcDeleteSectionView");
+	s_alpc_dpsec = svc_lookup("NtAlpcDeletePortSection");
+
+	check(s_create >= 0 && s_open >= 0 && s_map >= 0 && s_map_ex >= 0 &&
+	      s_unmap >= 0 && s_unmap_ex >= 0 && s_query >= 0 && s_extend >= 0 &&
+	      s_same >= 0, "all section services registered");
+
+	/* 1. Anonymous pagefile section: create, 64KB-aligned map, query, shared views, COW, extend */
+	{
+		uint64_t h1 = 0, h2 = 0;
+		uint64_t sz = 4096;
+		uint64_t base1 = 0, vsz1 = 0, base2 = 0, vsz2 = 0, base3 = 0, vsz3 = 0;
+		uint64_t base_other = 0, vsz_other = 0;
+		struct sec_basic_info bi;
+		uint64_t ret_len = 0;
+		uint32_t st;
+
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h1;
+		args[1] = SECTION_ALL_ACCESS;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && h1 != 0, "NtCreateSection anon succeeds");
+
+		/* Query basic info */
+		memset(&bi, 0, sizeof(bi));
+		memset(args, 0, sizeof(args));
+		args[0] = h1;
+		args[1] = 0;
+		args[2] = (uintptr_t)&bi;
+		args[3] = sizeof(bi);
+		args[4] = (uintptr_t)&ret_len;
+		st = svc_call(s_query, args);
+		check(st == STATUS_SUCCESS && ret_len == sizeof(bi) &&
+		      bi.max_size == 4096 && bi.alloc_attrs == SEC_COMMIT,
+		      "NtQuerySection(Basic) reports size & attrs");
+
+		/* Query ObjectTypeInformation -> "Section" */
+		{
+			uint8_t tbuf[256];
+			uint32_t tr = 0;
+
+			memset(tbuf, 0, sizeof(tbuf));
+			memset(args, 0, sizeof(args));
+			args[0] = h1;
+			args[1] = 2; /* ObjectTypeInformation */
+			args[2] = (uintptr_t)tbuf;
+			args[3] = sizeof(tbuf);
+			args[4] = (uintptr_t)&tr;
+			st = svc_call(s_qobj, args);
+			check(st == STATUS_SUCCESS, "NtQueryObject(Type) on Section succeeds");
+		}
+
+		/* Map view 1 */
+		memset(args, 0, sizeof(args));
+		args[0] = h1;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base1;
+		args[6] = (uintptr_t)&vsz1;
+		args[9] = PAGE_READWRITE;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && base1 != 0 && (base1 & 0xFFFFULL) == 0 &&
+		      vsz1 == 4096, "NtMapViewOfSection returns 64KB-aligned view");
+
+		strcpy((char *)(uintptr_t)base1, "hello-k7a-section");
+
+		/* Map view 2 (shared) via NtMapViewOfSectionEx */
+		memset(args, 0, sizeof(args));
+		args[0] = h1;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base2;
+		args[4] = (uintptr_t)&vsz2;
+		args[6] = PAGE_READWRITE;
+		st = svc_call(s_map_ex, args);
+		check(st == STATUS_SUCCESS && base2 != 0 && base2 != base1,
+		      "NtMapViewOfSectionEx maps second shared view");
+		check(strcmp((const char *)(uintptr_t)base2, "hello-k7a-section") == 0,
+		      "second view sees writes from first view");
+
+		/* NtAreMappedFilesTheSame on same section views */
+		memset(args, 0, sizeof(args));
+		args[0] = base1 + 16;
+		args[1] = base2 + 32;
+		st = svc_call(s_same, args);
+		check(st == STATUS_SUCCESS, "NtAreMappedFilesTheSame matches same section");
+
+		/* Map view 3 with PAGE_WRITECOPY */
+		memset(args, 0, sizeof(args));
+		args[0] = h1;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base3;
+		args[6] = (uintptr_t)&vsz3;
+		args[9] = PAGE_WRITECOPY;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && base3 != 0, "PAGE_WRITECOPY view maps");
+		strcpy((char *)(uintptr_t)base3, "cow-only");
+		check(strcmp((const char *)(uintptr_t)base1, "hello-k7a-section") == 0,
+		      "PAGE_WRITECOPY isolates writes from shared view");
+
+		/* Different section -> NtAreMappedFilesTheSame returns NOT_SAME_DEVICE */
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h2;
+		args[1] = SECTION_ALL_ACCESS;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		svc_call(s_create, args);
+		memset(args, 0, sizeof(args));
+		args[0] = h2;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base_other;
+		args[6] = (uintptr_t)&vsz_other;
+		args[9] = PAGE_READWRITE;
+		svc_call(s_map, args);
+		memset(args, 0, sizeof(args));
+		args[0] = base1;
+		args[1] = base_other;
+		st = svc_call(s_same, args);
+		check(st == STATUS_NOT_SAME_DEVICE,
+		      "NtAreMappedFilesTheSame rejects different sections");
+
+		/* NtExtendSection: grow 4096 -> 16384 */
+		{
+			uint64_t new_sz = 16384;
+			uint64_t ext_base = 0, ext_vsz = 0;
+
+			memset(args, 0, sizeof(args));
+			args[0] = h1;
+			args[1] = (uintptr_t)&new_sz;
+			st = svc_call(s_extend, args);
+			check(st == STATUS_SUCCESS && new_sz == 16384,
+			      "NtExtendSection grows section to 16KB");
+
+			memset(args, 0, sizeof(args));
+			args[0] = h1;
+			args[1] = (uint64_t)-1;
+			args[2] = (uintptr_t)&ext_base;
+			args[6] = (uintptr_t)&ext_vsz;
+			args[9] = PAGE_READWRITE;
+			st = svc_call(s_map, args);
+			check(st == STATUS_SUCCESS && ext_vsz == 16384,
+			      "mapping extended section returns 16KB view");
+			((char *)(uintptr_t)ext_base)[16000] = 'Z';
+			check(((char *)(uintptr_t)ext_base)[16000] == 'Z',
+			      "extended page is writable");
+
+			memset(args, 0, sizeof(args));
+			args[0] = (uint64_t)-1;
+			args[1] = ext_base;
+			st = svc_call(s_unmap, args);
+			check(st == STATUS_SUCCESS, "NtUnmapViewOfSection unmaps extended view");
+		}
+
+		/* NtAlpcCreatePortSection over real kernel Section handle */
+		if (s_alpc_create >= 0 && s_alpc_psec >= 0) {
+			uint64_t ph = 0, psec = 0, actual = 0;
+			struct alpc_view_attr va;
+
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&ph;
+			st = svc_call(s_alpc_create, args);
+			check(st == STATUS_SUCCESS && ph != 0, "ALPC port for section test");
+
+			memset(args, 0, sizeof(args));
+			args[0] = ph;
+			args[2] = h1;
+			args[3] = 4096;
+			args[4] = (uintptr_t)&psec;
+			args[5] = (uintptr_t)&actual;
+			st = svc_call(s_alpc_psec, args);
+			check(st == STATUS_SUCCESS && psec != 0 && actual == 4096,
+			      "NtAlpcCreatePortSection accepts real kernel Section handle");
+
+			memset(&va, 0, sizeof(va));
+			va.section_handle = psec;
+			va.view_size = 4096;
+			memset(args, 0, sizeof(args));
+			args[0] = ph;
+			args[2] = (uintptr_t)&va;
+			st = svc_call(s_alpc_view, args);
+			check(st == STATUS_SUCCESS && va.view_base != 0 &&
+			      strcmp((const char *)(uintptr_t)va.view_base,
+				     "hello-k7a-section") == 0,
+			      "ALPC view over kernel Section shares backing pages");
+
+			memset(args, 0, sizeof(args));
+			args[0] = ph;
+			args[2] = va.view_base;
+			svc_call(s_alpc_dview, args);
+			memset(args, 0, sizeof(args));
+			args[0] = ph;
+			args[2] = psec;
+			svc_call(s_alpc_dpsec, args);
+			close_handle(ph);
+		}
+
+		/* Unmap with MEM_PRESERVE_PLACEHOLDER and re-map at fixed base */
+		{
+			uint64_t remap_base = base2, remap_sz = 4096;
+
+			memset(args, 0, sizeof(args));
+			args[0] = (uint64_t)-1;
+			args[1] = base2;
+			args[2] = MEM_PRESERVE_PLACEHOLDER;
+			st = svc_call(s_unmap_ex, args);
+			check(st == STATUS_SUCCESS,
+			      "NtUnmapViewOfSectionEx(MEM_PRESERVE_PLACEHOLDER) succeeds");
+
+			memset(args, 0, sizeof(args));
+			args[0] = h1;
+			args[1] = (uint64_t)-1;
+			args[2] = (uintptr_t)&remap_base;
+			args[6] = (uintptr_t)&remap_sz;
+			args[9] = PAGE_READONLY;
+			st = svc_call(s_map, args);
+			check(st == STATUS_SUCCESS && remap_base == base2 &&
+			      strcmp((const char *)(uintptr_t)remap_base,
+				     "hello-k7a-section") == 0,
+			      "fixed remap into preserved placeholder succeeds");
+
+			memset(args, 0, sizeof(args));
+			args[0] = (uint64_t)-1;
+			args[1] = remap_base;
+			svc_call(s_unmap, args);
+		}
+
+		/* Unmap remaining views + verify double-unmap returns STATUS_NOT_MAPPED_VIEW */
+		memset(args, 0, sizeof(args));
+		args[0] = (uint64_t)-1;
+		args[1] = base1 + 100; /* interior address */
+		st = svc_call(s_unmap, args);
+		check(st == STATUS_SUCCESS, "NtUnmapViewOfSection accepts interior address");
+		st = svc_call(s_unmap, args);
+		check(st == STATUS_NOT_MAPPED_VIEW, "double unmap returns STATUS_NOT_MAPPED_VIEW");
+
+		args[1] = base3;
+		svc_call(s_unmap, args);
+		args[1] = base_other;
+		svc_call(s_unmap, args);
+
+		close_handle(h1);
+		close_handle(h2);
+	}
+
+	/* 2. Named section: collision, OBJ_OPENIF, cross-process sharing, auto-unlink on last close */
+	{
+		char name_ascii[128];
+		uint16_t name_w[128];
+		struct ustr us;
+		struct obj_attr oa;
+		uint64_t h_srv = 0, h_dup = 0, sz = 8192;
+		uint64_t base = 0, vsz = 0;
+		uint32_t st;
+		pid_t pid;
+
+		snprintf(name_ascii, sizeof(name_ascii),
+			 "\\BaseNamedObjects\\gb_k7a_test_%d", (int)getpid());
+		make_ustr(&us, name_w, name_ascii);
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &us;
+
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_srv;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && h_srv != 0, "named NtCreateSection succeeds");
+
+		/* Without OBJ_OPENIF -> collision */
+		st = svc_call(s_create, args);
+		check(st == STATUS_OBJECT_NAME_COLLISION,
+		      "named NtCreateSection without OBJ_OPENIF collides");
+
+		/* With OBJ_OPENIF -> STATUS_OBJECT_NAME_EXISTS */
+		oa.attributes = OBJ_OPENIF;
+		args[0] = (uintptr_t)&h_dup;
+		st = svc_call(s_create, args);
+		check(st == STATUS_OBJECT_NAME_EXISTS && h_dup != 0,
+		      "named NtCreateSection with OBJ_OPENIF returns EXISTS");
+		close_handle(h_dup);
+
+		/* Map in parent and write pattern */
+		memset(args, 0, sizeof(args));
+		args[0] = h_srv;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base;
+		args[6] = (uintptr_t)&vsz;
+		args[9] = PAGE_READWRITE;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && vsz == 8192, "named section maps in parent");
+		strcpy((char *)(uintptr_t)base, "parent-payload");
+
+		/* Cross-process NtOpenSection + write back from child */
+		pid = fork();
+		if (pid == 0) {
+			uint64_t ch = 0, cbase = 0, cvsz = 0;
+			int ok = 0;
+
+			close(g_fd);
+			g_fd = open("/dev/glassbone", O_RDWR);
+			if (g_fd >= 0) {
+				memset(args, 0, sizeof(args));
+				args[0] = (uintptr_t)&ch;
+				args[1] = SECTION_ALL_ACCESS;
+				args[2] = (uintptr_t)&oa;
+				if (svc_call(s_open, args) == STATUS_SUCCESS && ch != 0) {
+					memset(args, 0, sizeof(args));
+					args[0] = ch;
+					args[1] = (uint64_t)-1;
+					args[2] = (uintptr_t)&cbase;
+					args[6] = (uintptr_t)&cvsz;
+					args[9] = PAGE_READWRITE;
+					if (svc_call(s_map, args) == STATUS_SUCCESS &&
+					    strcmp((const char *)(uintptr_t)cbase,
+						   "parent-payload") == 0) {
+						strcpy((char *)(uintptr_t)cbase, "child-reply");
+						ok = 1;
+					}
+					close_handle(ch);
+				}
+				close(g_fd);
+			}
+			_exit(ok ? 0 : 1);
+		}
+		{
+			int wstatus = 0;
+
+			waitpid(pid, &wstatus, 0);
+			check(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+			      "child NtOpenSection saw parent payload");
+			check(strcmp((const char *)(uintptr_t)base, "child-reply") == 0,
+			      "parent saw child write in shared kernel section");
+		}
+
+		memset(args, 0, sizeof(args));
+		args[0] = (uint64_t)-1;
+		args[1] = base;
+		svc_call(s_unmap, args);
+		close_handle(h_srv);
+
+		/* After last handle closes, NtOpenSection MUST return NOT_FOUND */
+		h_dup = 0;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_dup;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_open, args);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND,
+		      "named section auto-unlinks when last handle closes");
+	}
+
+	close(g_fd);
+	printf("section_services: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail == 0 ? 0 : 1;
+}

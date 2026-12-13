@@ -34,6 +34,7 @@
 #include "nt_ke.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
+#include "nt_section.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -1040,6 +1041,7 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	struct gb_ps_object *obj = container_of(work, struct gb_ps_object, teardown);
 
 	/* The table stays until the object is freed: other processes may still hold it */
+	gb_section_on_process_exit((u32)(uintptr_t)gb_ps_process_id((PEPROCESS)obj->body));
 	gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	gb_ps_put(obj);
 }

@@ -50,6 +50,7 @@
 #include "nt_wnf.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
+#include "nt_section.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_services.h"
@@ -11318,18 +11319,12 @@ static PVOID NTAPI nt_MmGetSystemRoutineAddressEx(PUNICODE_STRING mod_name,
 
 static NTSTATUS NTAPI nt_MmMapViewInSystemSpace(PVOID sec, PVOID *mapped_base, PSIZE_T view_sz)
 {
-	(void)sec;
-	if (mapped_base)
-		*mapped_base = NULL;
-	if (view_sz)
-		*view_sz = 0;
-	return STATUS_NOT_SUPPORTED;
+	return gb_section_map_system(sec, mapped_base, view_sz);
 }
 
 static NTSTATUS NTAPI nt_MmUnmapViewInSystemSpace(PVOID mapped_base)
 {
-	(void)mapped_base;
-	return STATUS_SUCCESS;
+	return gb_section_unmap_system(mapped_base);
 }
 
 static void NTAPI nt_MmLockPagableSectionByHandle(PVOID handle)
@@ -11969,11 +11964,7 @@ static u8 gb_ps_loaded_module_res[128];
 static LIST_ENTRY gb_ps_active_process_head = {
 	&gb_ps_active_process_head, &gb_ps_active_process_head
 };
-static ULONG gb_section_obj_type_val = 0x53454354U;
-static ULONG gb_lpc_obj_type_val     = 0x4C504350U;
 static ULONG gb_key_obj_type_val     = 0x4B455954U;
-static PVOID gb_mm_section_obj_type  = &gb_section_obj_type_val;
-static PVOID gb_lpc_port_obj_type    = &gb_lpc_obj_type_val;
 static PVOID gb_cm_key_obj_type      = &gb_key_obj_type_val;
 static BOOLEAN gb_kd_entered_debugger;
 static BOOLEAN gb_kd_pitch_debugger = 1;
@@ -12224,17 +12215,29 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 					 PLARGE_INTEGER max_sz, ULONG page_prot, ULONG alloc_attrs,
 					 HANDLE file_h, PVOID file_obj)
 {
+	struct file *filp = NULL;
+	NTSTATUS st;
+
 	(void)access;
 	(void)oa;
-	(void)max_sz;
-	(void)page_prot;
-	(void)alloc_attrs;
-	(void)file_h;
 	(void)file_obj;
 	if (!sec_obj)
 		return STATUS_INVALID_PARAMETER;
-	*sec_obj = gb_pool_alloc_common(64, 0x63536D4DU, true);
-	return *sec_obj ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+	if (file_h) {
+		struct gb_khandle_entry *fent;
+		unsigned long flags;
+
+		spin_lock_irqsave(&gb_khandle_lock, flags);
+		fent = gb_khandle_find_locked(file_h);
+		if (fent && fent->kind == GB_KHND_FILE && fent->filp)
+			filp = get_file(fent->filp);
+		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+	}
+	st = gb_section_create_kernel(sec_obj, max_sz ? (u64)max_sz->QuadPart : 0,
+				      page_prot, alloc_attrs, filp);
+	if (filp)
+		fput(filp);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_MmMapViewInSessionSpace(PVOID sec, PVOID *mapped_base, PSIZE_T view_sz)
@@ -15512,8 +15515,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsActiveProcessHead",                (void *)&gb_ps_active_process_head },
 	{ "MmGetPhysicalMemoryRangesEx",        (void *)nt_MmGetPhysicalMemoryRangesEx2 },
 	{ "KeInvalidateAllCaches",              (void *)nt_KeInvalidateAllCaches },
-	{ "MmSectionObjectType",                (void *)&gb_mm_section_obj_type },
-	{ "LpcPortObjectType",                  (void *)&gb_lpc_port_obj_type },
+	{ "MmSectionObjectType",                (void *)&gb_mm_section_object_type },
+	{ "LpcPortObjectType",                  (void *)&gb_alpc_port_type },
 	{ "SeTokenObjectType",                  (void *)&gb_se_token_type },
 	{ "CmKeyObjectType",                    (void *)&gb_cm_key_obj_type },
 	{ "SeCreateAccessState",                (void *)nt_SeCreateAccessState },
@@ -16141,8 +16144,21 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
+	rc = gb_section_init();
+	if (rc) {
+		gb_alpc_exit();
+		gb_iocp_exit();
+		gb_se_exit();
+		gb_ke_obj_exit();
+		gb_ps_types_exit();
+		gb_ps_exit();
+		gb_ob_exit();
+		gb_ke_exit();
+		return rc;
+	}
 	rc = gb_cm_init();
 	if (rc) {
+		gb_section_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16156,6 +16172,7 @@ int gb_nt_exports_init(void)
 	rc = gb_etw_init();
 	if (rc) {
 		gb_cm_exit();
+		gb_section_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16171,6 +16188,7 @@ int gb_nt_exports_init(void)
 	if (!gb_dpc_wq) {
 		gb_etw_exit();
 		gb_cm_exit();
+		gb_section_exit();
 		gb_alpc_exit();
 		gb_iocp_exit();
 		gb_se_exit();
@@ -16380,6 +16398,7 @@ void gb_nt_exports_exit(void)
 	}
 
 	gb_ps_initial_system_process = NULL;
+	gb_section_exit();
 	gb_alpc_exit();
 	gb_wnf_exit();
 	gb_etw_exit();

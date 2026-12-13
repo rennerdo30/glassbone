@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Kernel Section objects and mapped views (docs/KERNEL.md, stage K7a).
+ */
+#ifndef _GLASSBONE_NT_SECTION_H
+#define _GLASSBONE_NT_SECTION_H
+
+#include <linux/types.h>
+#include "nt_abi.h"
+
+struct file;
+
+extern POBJECT_TYPE gb_mm_section_object_type;
+
+int gb_section_init(void);
+void gb_section_exit(void);
+
+/* Drops view-tracking records belonging to an exiting process (tgid). */
+void gb_section_on_process_exit(u32 tgid);
+
+/* Returns a referenced backing struct file* and size for a kernel Section handle. */
+struct file *gb_section_ref_file(HANDLE sec_h, u64 *out_size);
+
+/* Ring-0 helpers for MmCreateSection / MmMapViewInSystemSpace / MmMapViewOfSection. */
+NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
+				  u32 alloc_attrs, struct file *backing_file);
+NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz);
+NTSTATUS gb_section_unmap_system(PVOID mapped_base);
+
+/* NT system services */
+NTSTATUS gb_svc_NtCreateSection(const u64 *a);
+NTSTATUS gb_svc_NtCreateSectionEx(const u64 *a);
+NTSTATUS gb_svc_NtOpenSection(const u64 *a);
+NTSTATUS gb_svc_NtMapViewOfSection(const u64 *a);
+NTSTATUS gb_svc_NtMapViewOfSectionEx(const u64 *a);
+NTSTATUS gb_svc_NtUnmapViewOfSection(const u64 *a);
+NTSTATUS gb_svc_NtUnmapViewOfSectionEx(const u64 *a);
+NTSTATUS gb_svc_NtQuerySection(const u64 *a);
+NTSTATUS gb_svc_NtExtendSection(const u64 *a);
+NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a);
+
+#endif /* _GLASSBONE_NT_SECTION_H */

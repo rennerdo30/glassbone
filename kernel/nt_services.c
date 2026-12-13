@@ -143,6 +143,16 @@ static const struct gb_service gb_services[] = {
 	{ "NtAlpcOpenSenderThread",     gb_svc_NtAlpcOpenSenderThread },
 	{ "NtAlpcImpersonateClientOfPort", gb_svc_NtAlpcImpersonateClientOfPort },
 	{ "NtAlpcImpersonateClientContainerOfPort", gb_svc_NtAlpcImpersonateClientOfPort },
+	{ "NtCreateSection",            gb_svc_NtCreateSection },
+	{ "NtCreateSectionEx",          gb_svc_NtCreateSectionEx },
+	{ "NtOpenSection",              gb_svc_NtOpenSection },
+	{ "NtMapViewOfSection",         gb_svc_NtMapViewOfSection },
+	{ "NtMapViewOfSectionEx",       gb_svc_NtMapViewOfSectionEx },
+	{ "NtUnmapViewOfSection",       gb_svc_NtUnmapViewOfSection },
+	{ "NtUnmapViewOfSectionEx",     gb_svc_NtUnmapViewOfSectionEx },
+	{ "NtQuerySection",             gb_svc_NtQuerySection },
+	{ "NtExtendSection",            gb_svc_NtExtendSection },
+	{ "NtAreMappedFilesTheSame",    gb_svc_NtAreMappedFilesTheSame },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)
