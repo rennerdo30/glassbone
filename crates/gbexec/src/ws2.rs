@@ -560,6 +560,18 @@ unsafe extern "win64" fn ws2_wsa_startup(version_requested: u16, wsa_data: *mut 
             *wsa_data.add(1) = ver[1];
             *wsa_data.add(2) = 2;
             *wsa_data.add(3) = 2;
+            // On _WIN64, WSADATA puts iMaxSockets (+0x04) and iMaxUdpDg (+0x06) before
+            // lpVendorInfo (+0x08), szDescription (+0x10), and szSystemStatus (+0x111).
+            // Windows ws2_32 fills these for Winsock 1.x callers (e.g. kerberos.dll checks
+            // iMaxSockets >= 1 after WSAStartup(0x0101)).
+            if (version_requested & 0xFF) < 2 {
+                core::ptr::write_unaligned(wsa_data.add(4) as *mut u16, 32767);
+                core::ptr::write_unaligned(wsa_data.add(6) as *mut u16, 65467);
+            }
+            let desc = b"WinSock 2.0";
+            core::ptr::copy_nonoverlapping(desc.as_ptr(), wsa_data.add(0x10), desc.len());
+            let stat = b"Running";
+            core::ptr::copy_nonoverlapping(stat.as_ptr(), wsa_data.add(0x111), stat.len());
         }
     }
     0
