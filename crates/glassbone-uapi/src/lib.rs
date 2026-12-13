@@ -134,6 +134,10 @@ pub const GB_HANDLE_OP_QUERY: u32 = 4;
 /// Duplicate a kernel object's handle of process `source_pid` into process `target_pid`
 /// (0: this process, for either); `kind` returns the kind of the source entry.
 pub const GB_HANDLE_OP_DUPLICATE: u32 = 5;
+/// Open the primary Token of process `source_pid` (0: this process) into the caller's table.
+pub const GB_HANDLE_OP_OPEN_PROCESS_TOKEN: u32 = 6;
+/// Set the primary Token of process `target_pid` (0: this process) from caller token `handle`.
+pub const GB_HANDLE_OP_SET_PROCESS_TOKEN: u32 = 7;
 /// GB_HANDLE_OP_DUPLICATE: close the source handle.
 pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 /// GB_HANDLE_OP_DUPLICATE: keep the source's granted access.

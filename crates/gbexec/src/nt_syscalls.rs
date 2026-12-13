@@ -38,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod alpc;
 mod kernel_registry;
+mod kernel_security;
 mod kernel_sync;
 mod token;
 
@@ -296,6 +297,8 @@ pub fn set_windows_root(root: PathBuf) {
     }
     // The kernel serves the machine keys when it booted on this installation (K5)
     kernel_registry::init(&root);
+    // Establish the process's kernel primary token when glassbone.ko provides K4
+    kernel_security::init();
     if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {
         *g = Some(root);
     }
@@ -9155,9 +9158,15 @@ fn write_user_sid(dst: *mut u8) -> usize {
     t.user.len()
 }
 
-/// The token behind a handle: a token object's own data, else (pseudo handles such as
-/// NtCurrentProcessToken) this process's token.
+/// The token behind a handle: a kernel Token object (K4), a legacy token object,
+/// else (pseudo handles such as NtCurrentProcessToken) this process's token.
 fn token_data_for_handle(h: u64) -> Arc<TokenData> {
+    if kernel_security::is_available()
+        && kernel_sync::is_kernel_handle(h)
+        && let Some(data) = kernel_security::read_token_data(h)
+    {
+        return Arc::new(data);
+    }
     ensure_remote_handle_imported(h);
     with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::Token { data, .. }) => Some(Arc::clone(data)),
@@ -9784,9 +9793,17 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     } else {
         cmd.env_remove("GLASSBONE_WIN_CMDLINE");
     }
-    // The child's primary token: the one passed in, else a copy of this process's.
-    let token = child_token.unwrap_or_else(process_token);
-    cmd.env("GLASSBONE_TOKEN_SPEC", token.to_spec());
+    // The child's primary token: when an explicit PS_ATTRIBUTE_TOKEN was passed,
+    // carry it in GLASSBONE_TOKEN_SPEC; otherwise glassbone.ko inherits the parent's
+    // kernel primary token directly (or gbexec carries process_token() without K4).
+    if let Some(token) = child_token {
+        cmd.env("GLASSBONE_TOKEN_SPEC", token.to_spec());
+    } else if kernel_security::is_available() {
+        cmd.env_remove("GLASSBONE_TOKEN_SPEC");
+        cmd.env_remove("GLASSBONE_TOKEN");
+    } else {
+        cmd.env("GLASSBONE_TOKEN_SPEC", process_token().to_spec());
+    }
     if let Some(ref raw_env) = win_env_bytes {
         let my_pid = unsafe { getpid() as u32 };
         let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -10043,6 +10060,9 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
 fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
     if let Some(st) = crate::d3dkmt::dispatch_nt_gdi_dddi(name, args) {
         return st;
+    }
+    if kernel_security::routes(name, args) {
+        return kernel_security::call(name, args);
     }
     match name {
         // ---- Virtual Memory ----

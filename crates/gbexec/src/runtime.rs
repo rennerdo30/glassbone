@@ -6,12 +6,13 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
     GB_DUPLICATE_CLOSE_SOURCE, GB_DUPLICATE_SAME_ACCESS, GB_HANDLE_KIND_KERNEL,
-    GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_DUPLICATE, GB_HANDLE_OP_QUERY,
-    GB_HANDLE_OP_RESERVE, GB_HANDLE_OP_RESERVE_IN, GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT,
-    GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL, GLASSBONE_IOC_SERVICE_CALL,
-    GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_MAX_WIN_PATH, GbBoot, GbHandleOp, GbNtSyscall,
-    GbServiceCall, GbServiceLookup, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
+    GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_DUPLICATE,
+    GB_HANDLE_OP_OPEN_PROCESS_TOKEN, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
+    GB_HANDLE_OP_RESERVE_IN, GB_HANDLE_OP_SET_PROCESS_TOKEN, GB_SERVICE_MAX_ARGS,
+    GB_SERVICE_NAME_MAX, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_NT_SYSCALL,
+    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_MAX_WIN_PATH, GbBoot,
+    GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -595,6 +596,50 @@ pub fn kernel_duplicate_handle(d: &KernelDuplicate) -> Option<Result<u64, i32>> 
     })
 }
 
+/// Opens the primary Token of process `pid` (0: this process) in the kernel's object manager.
+pub fn kernel_open_process_token(pid: u32, access: u32, inherit: bool) -> Result<u64, i32> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_OPEN_PROCESS_TOKEN,
+        source_pid: pid,
+        access,
+        attributes: if inherit { OBJ_INHERIT } else { 0 },
+        ..Default::default()
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
+    if rc != 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    if nt_success(op.nt_status) {
+        Ok(op.handle)
+    } else {
+        Err(op.nt_status)
+    }
+}
+
+/// Replaces the primary Token of process `pid` (0: this process) from a caller kernel Token handle.
+pub fn kernel_set_process_token(pid: u32, token_handle: u64) -> i32 {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_SET_PROCESS_TOKEN,
+        target_pid: pid,
+        handle: token_handle,
+        ..Default::default()
+    };
+    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
+    if rc != 0 {
+        STATUS_UNSUCCESSFUL
+    } else {
+        op.nt_status
+    }
+}
+
 /* ---- System services of the kernel (docs/KERNEL.md) ---- */
 
 static KERNEL_SERVICES: Mutex<Option<HashMap<String, Option<u32>>>> = Mutex::new(None);
@@ -624,20 +669,26 @@ pub fn kernel_service(name: &str) -> Option<u32> {
     id
 }
 
-/// Calls a system service of the kernel in this thread with the system call's arguments.
-pub fn kernel_service_call(id: u32, args: &[u64; 11]) -> i32 {
+/// Calls a system service of the kernel in this thread with up to 17 arguments.
+pub fn kernel_service_call_slice(id: u32, args: &[u64]) -> i32 {
     let fd = GB_FD.load(Ordering::Acquire);
     let mut req = GbServiceCall {
         service: id,
         ..Default::default()
     };
-    req.args[..args.len()].copy_from_slice(args);
+    let n = args.len().min(GB_SERVICE_MAX_ARGS);
+    req.args[..n].copy_from_slice(&args[..n]);
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &mut req) };
     if rc < 0 {
         STATUS_UNSUCCESSFUL
     } else {
         req.nt_status
     }
+}
+
+/// Calls a system service of the kernel in this thread with the system call's arguments.
+pub fn kernel_service_call(id: u32, args: &[u64; 11]) -> i32 {
+    kernel_service_call_slice(id, args)
 }
 
 /// The Linux path of the installation the kernel booted on, `None` when it did not boot.

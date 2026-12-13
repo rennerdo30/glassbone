@@ -70,7 +70,7 @@ for csrss. The stages without that dependency go first:
 
 1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
    namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
-2. K5 registry, K4 tokens, K2 waits and unnamed dispatcher objects.
+2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
 ### K5: the configuration manager
@@ -113,6 +113,36 @@ for csrss. The stages without that dependency go first:
   `STATUS_KERNEL_APC` while delivering pending user APCs. Named dispatcher objects under
   gbexec's temporary namespace follow when the namespace directories switch to the kernel.
   `lsass.exe`, `services.exe`, and the `svchost` groups run on it.
+
+### K4: security and tokens
+
+- `nt_se.c` registers the Object Manager `Token` type (`SeTokenObjectType`) with standard
+  `TOKEN_GENERIC_MAPPING` and full NT token state (user/owner/primary group/integrity SIDs,
+  group and privilege arrays, default DACL, logon session `AuthenticationId`, session id,
+  elevation/restriction flags, token source, and per-token `rw_semaphore` locking).
+- `nt_ps.c` stores each process's referenced primary token (inherited across child process
+  creation) and each thread's referenced impersonation token, level, and flags, releasing
+  references cleanly on exit and module unload.
+- Ring-0 `PsReferencePrimaryToken`, `PsDereferencePrimaryToken`, `PsReferenceImpersonationToken`,
+  `PsDereferenceImpersonationToken`, `PsRevertToSelf`, `PsRevertThreadToSelf`,
+  `SeCaptureSubjectContext[Ex]`, `SeReleaseSubjectContext`, `SeSinglePrivilegeCheck`,
+  `SePrivilegeCheck`, `SeQueryAuthenticationIdToken`, `SeQueryInformationToken`,
+  `SeTokenIsAdmin`, `SeTokenType`, and `SeAccessCheck` delegate directly to `nt_se.c`.
+- System services in `nt_se.c` implement `NtOpenProcessToken[Ex]`, `NtOpenThreadToken[Ex]`
+  (returning `STATUS_NO_TOKEN` when not impersonating), pseudo token handles (`-4`/`-5`/`-6`),
+  `NtCreateToken[Ex]`, `NtDuplicateToken`, `NtFilterToken`, `NtQueryInformationToken` (matching
+  Windows 11 26100 `_TOKEN_INFORMATION_CLASS`), `NtSetInformationToken`,
+  `NtAdjustPrivilegesToken`, `NtAdjustGroupsToken`, `NtPrivilegeCheck`, `NtCompareTokens`,
+  `NtAccessCheck`, `NtAccessCheckByType`, `NtAccessCheckAndAuditAlarm`,
+  `NtAccessCheckByTypeAndAuditAlarm` (real self-relative/absolute `SECURITY_DESCRIPTOR` and
+  ALLOW/DENY DACL evaluation with owner rights, `GENERIC_MAPPING`, and `MAXIMUM_ALLOWED`),
+  `NtPrivilegedServiceAuditAlarm`, `NtQuerySecurityAttributesToken`,
+  `NtSetInformationThread(ThreadImpersonationToken)`, and
+  `NtSetInformationProcess(ProcessAccessToken)`.
+- `gbexec` routes all token, impersonation, privilege, and access-check syscalls to
+  `glassbone.ko` (`nt_syscalls/kernel_security.rs`), including real client-token impersonation
+  in `NtAlpcImpersonateClientOfPort` and cross-process token open/set via `GB_HANDLE_OP_*`.
+  `lsass.exe`, `services.exe`, and the 7 running Windows 11 services run on kernel tokens.
 
 ### Event tracing
 
