@@ -43,7 +43,10 @@ const X65599: u32 = 65599;
 /// ACTIVATION_CONTEXT_SECTION_* ids.
 const SECTION_ASSEMBLY_INFORMATION: u32 = 1;
 const SECTION_DLL_REDIRECTION: u32 = 2;
+const SECTION_WINDOW_CLASS_REDIRECTION: u32 = 3;
 const SECTION_COMPATIBILITY_INFO: u32 = 11;
+/// ACTIVATION_CONTEXT_DATA_WINDOW_CLASS_REDIRECTION header size (24 bytes).
+const WINDOW_CLASS_REDIRECTION_LEN: u32 = 0x18;
 
 /// ACTIVATION_CONTEXT_DATA_ASSEMBLY_GLOBAL_INFORMATION
 const GLOBAL_INFO_LEN: usize = 0x38;
@@ -89,8 +92,12 @@ pub struct Manifest {
     pub identity: BTreeMap<String, String>,
     /// `<file name=...>` entries of the application's own assembly.
     pub files: Vec<String>,
+    /// `(dll_file_name, window_class_name)` pairs from `<file name=...><windowClass>...</windowClass></file>`.
+    pub window_classes: Vec<(String, String)>,
     /// assemblyIdentity of each `<dependentAssembly>` (name attribute).
     pub dependencies: Vec<String>,
+    /// Full assemblyIdentity attribute maps of each `<dependentAssembly>`.
+    pub dep_identities: Vec<BTreeMap<String, String>>,
     pub run_level: u32,
     pub ui_access: bool,
     /// `<supportedOS Id=...>` GUIDs in binary (little-endian GUID) form.
@@ -230,9 +237,19 @@ pub fn parse_manifest(raw: &[u8]) -> Option<Manifest> {
     let text = manifest_text(raw);
     let mut m = Manifest::default();
     let mut stack: Vec<String> = Vec::new();
+    let mut current_file: Option<String> = None;
     let mut seen_assembly = false;
     let mut rest = text.as_str();
     while let Some(lt) = rest.find('<') {
+        let between = &rest[..lt];
+        if stack.last().map(String::as_str) == Some("windowclass")
+            && let Some(ref cur_f) = current_file
+        {
+            let cls = decode_entities(between).trim().to_string();
+            if !cls.is_empty() {
+                m.window_classes.push((cur_f.clone(), cls));
+            }
+        }
         rest = &rest[lt..];
         if let Some(body) = rest.strip_prefix("<!--") {
             rest = body.find("-->").map(|e| &body[e + 3..]).unwrap_or("");
@@ -247,6 +264,9 @@ pub fn parse_manifest(raw: &[u8]) -> Option<Manifest> {
         rest = &rest[gt + 1..];
         if let Some(name) = tag.strip_prefix('/') {
             let ln = local_name(name.trim());
+            if ln == "file" {
+                current_file = None;
+            }
             if let Some(pos) = stack.iter().rposition(|s| *s == ln) {
                 stack.truncate(pos);
             }
@@ -267,12 +287,16 @@ pub fn parse_manifest(raw: &[u8]) -> Option<Manifest> {
                 if let Some(n) = attrs.get("name") {
                     m.dependencies.push(n.clone());
                 }
+                m.dep_identities.push(attrs);
             }
             "file" if parent == Some("assembly") => {
                 if let Some(n) = attrs.get("name")
                     && !n.is_empty()
                 {
                     m.files.push(n.clone());
+                    if !self_closing {
+                        current_file = Some(n.clone());
+                    }
                 }
             }
             "requestedexecutionlevel" => {
@@ -501,9 +525,206 @@ fn compatibility_section(m: &Manifest) -> Vec<u8> {
     s
 }
 
-/// Build the ACTIVATION_CONTEXT_DATA for an application manifest.
+/// Parse a dotted 4-part Windows assembly version `"6.0.26100.9278"` into a comparable tuple.
+fn parse_version_tuple(v: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut parts = v.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let a = parts.next()?;
+    let b = parts.next().unwrap_or(0);
+    let c = parts.next().unwrap_or(0);
+    let d = parts.next().unwrap_or(0);
+    Some((a, b, c, d))
+}
+
+struct ResolvedWinSxs {
+    /// `(dll_file_name, win32_dir_with_trailing_backslash)`
+    dlls: Vec<(String, String)>,
+    /// `(class_name, versioned_class_name, dll_file_name)`
+    window_classes: Vec<(String, String, String)>,
+    unresolved: Vec<String>,
+}
+
+/// Resolve `<dependentAssembly>` entries against a Windows `WinSxS` store (`<win_dir>/WinSxS`).
+fn resolve_winsxs_dependencies(
+    m: &Manifest,
+    win_dir: Option<&std::path::Path>,
+    is_pe32: bool,
+) -> ResolvedWinSxs {
+    let Some(wdir) = win_dir else {
+        return ResolvedWinSxs {
+            dlls: Vec::new(),
+            window_classes: Vec::new(),
+            unresolved: m.dependencies.clone(),
+        };
+    };
+    let sxs_dir = wdir.join("WinSxS");
+    let Ok(entries) = std::fs::read_dir(&sxs_dir) else {
+        return ResolvedWinSxs {
+            dlls: Vec::new(),
+            window_classes: Vec::new(),
+            unresolved: m.dependencies.clone(),
+        };
+    };
+    let mut dirs: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    dirs.sort();
+
+    let want_arch = if is_pe32 { "x86" } else { "amd64" };
+    let mut resolved_dlls: Vec<(String, String)> = Vec::new();
+    let mut resolved_classes: Vec<(String, String, String)> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+
+    for dep in &m.dep_identities {
+        let Some(name) = dep.get("name") else {
+            continue;
+        };
+        let lower_name = name.to_ascii_lowercase();
+        let req_arch = dep
+            .get("processorarchitecture")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "*".to_string());
+        let arch = if req_arch == "*" || req_arch.is_empty() {
+            want_arch
+        } else {
+            req_arch.as_str()
+        };
+        let req_pkt = dep
+            .get("publickeytoken")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let req_ver = dep.get("version").and_then(|v| parse_version_tuple(v));
+
+        // WinSxS directory naming: <arch>_<name>_<publicKeyToken>_<version>_<lang>_<hash>
+        type WinSxSCandidate = ((u32, u32, u32, u32), String, String);
+        let prefix = format!("{arch}_{lower_name}_");
+        let mut best: Option<WinSxSCandidate> = None;
+        for d in &dirs {
+            let dl = d.to_ascii_lowercase();
+            let Some(rest) = dl.strip_prefix(&prefix) else {
+                continue;
+            };
+            let mut segs = rest.split('_');
+            let Some(pkt) = segs.next() else { continue };
+            let Some(ver_str) = segs.next() else { continue };
+            if !req_pkt.is_empty() && pkt != req_pkt {
+                continue;
+            }
+            let Some(ver) = parse_version_tuple(ver_str) else {
+                continue;
+            };
+            if let Some(rv) = req_ver
+                && (ver.0 != rv.0 || ver.1 < rv.1)
+            {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(bv, _, _)| ver > *bv) {
+                best = Some((ver, ver_str.to_string(), d.clone()));
+            }
+        }
+
+        let Some((_, ver_str, dir_name)) = best else {
+            unresolved.push(name.clone());
+            continue;
+        };
+
+        let full_dir = sxs_dir.join(&dir_name);
+        let Ok(files) = std::fs::read_dir(&full_dir) else {
+            unresolved.push(name.clone());
+            continue;
+        };
+        let mut found_any = false;
+        let win_sxs_path = format!("C:\\Windows\\WinSxS\\{dir_name}\\");
+        let mut dll_names: Vec<String> = files
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".dll"))
+            .collect();
+        dll_names.sort();
+        for dll in dll_names {
+            resolved_dlls.push((dll, win_sxs_path.clone()));
+            found_any = true;
+        }
+        if !found_any {
+            unresolved.push(name.clone());
+            continue;
+        }
+
+        // Parse the WinSxS assembly's own manifest (if uncompressed XML) for <windowClass> redirections.
+        let mf_path = sxs_dir
+            .join("Manifests")
+            .join(format!("{dir_name}.manifest"));
+        if let Ok(mf_raw) = std::fs::read(&mf_path)
+            && let Some(dep_m) = parse_manifest(&mf_raw)
+        {
+            let asm_ver = dep_m.identity.get("version").cloned().unwrap_or(ver_str);
+            for (dll, cls) in dep_m.window_classes {
+                let versioned = format!("{asm_ver}!{cls}");
+                resolved_classes.push((cls, versioned, dll));
+            }
+        }
+    }
+    ResolvedWinSxs {
+        dlls: resolved_dlls,
+        window_classes: resolved_classes,
+        unresolved,
+    }
+}
+
+/// Build an ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION (section id 3) string section.
+/// Matches user32!ClassNameToVersion: `VersionSpecificClassNameOffset` is relative to the
+/// element struct (`0x18`), while `DllNameOffset` is relative to the section start (`user_data`).
+fn window_class_section(classes: &[(String, String, String)]) -> Vec<u8> {
+    let mut user_data = Vec::new();
+    let mut dll_offsets: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut elements: Vec<StringElement> = Vec::with_capacity(classes.len());
+
+    for (cls, versioned, dll) in classes {
+        if elements.iter().any(|e| e.key.eq_ignore_ascii_case(cls)) {
+            continue;
+        }
+        let dll_key = dll.to_ascii_lowercase();
+        let (dll_len, dll_off) = *dll_offsets.entry(dll_key).or_insert_with(|| {
+            align4(&mut user_data);
+            let off = (STRING_SECTION_HEADER_LEN + user_data.len()) as u32;
+            let u16_bytes = utf16(dll);
+            let len = u16_bytes.len() as u32;
+            user_data.extend_from_slice(&u16_bytes);
+            user_data.extend_from_slice(&[0, 0]);
+            align4(&mut user_data);
+            (len, off)
+        });
+        let ver_u16 = utf16(versioned);
+        let mut entry = vec![0u8; WINDOW_CLASS_REDIRECTION_LEN as usize];
+        put_u32(&mut entry, 0x00, WINDOW_CLASS_REDIRECTION_LEN);
+        put_u32(&mut entry, 0x04, 0);
+        put_u32(&mut entry, 0x08, ver_u16.len() as u32);
+        put_u32(&mut entry, 0x0C, WINDOW_CLASS_REDIRECTION_LEN);
+        put_u32(&mut entry, 0x10, dll_len);
+        put_u32(&mut entry, 0x14, dll_off);
+        entry.extend_from_slice(&ver_u16);
+        entry.extend_from_slice(&[0, 0]);
+        align4(&mut entry);
+        elements.push(StringElement {
+            key: cls.clone(),
+            data: entry,
+        });
+    }
+    string_section(&elements, &user_data)
+}
+
+/// Build the ACTIVATION_CONTEXT_DATA for an application manifest, optionally resolving
+/// `<dependentAssembly>` DLL redirections from `<win_dir>/WinSxS`.
 /// `app_dir` must end with a path separator; `manifest_path` is the image (or manifest file).
-pub fn build(m: &Manifest, app_dir: &str, manifest_path: &str) -> Vec<u8> {
+pub fn build_with_winsxs(
+    m: &Manifest,
+    app_dir: &str,
+    manifest_path: &str,
+    win_dir: Option<&std::path::Path>,
+    is_pe32: bool,
+) -> (Vec<u8>, usize, Vec<String>) {
     // Assembly information section: one element (empty key) for the root assembly.
     let global = global_information(app_dir);
     let probe = string_section(
@@ -531,20 +752,73 @@ pub fn build(m: &Manifest, app_dir: &str, manifest_path: &str) -> Vec<u8> {
         &global,
     );
 
+    let resolved = resolve_winsxs_dependencies(m, win_dir, is_pe32);
+    let sxs_count = resolved.dlls.len();
+    let sxs_dlls = resolved.dlls;
+    let mut all_classes: Vec<(String, String, String)> = Vec::new();
+    let root_ver = m
+        .identity
+        .get("version")
+        .cloned()
+        .unwrap_or_else(|| "1.0.0.0".to_string());
+    for (dll, cls) in &m.window_classes {
+        all_classes.push((cls.clone(), format!("{root_ver}!{cls}"), dll.clone()));
+    }
+    all_classes.extend(resolved.window_classes);
+    let unresolved = resolved.unresolved;
+
     let mut sections: Vec<(u32, Vec<u8>)> = vec![(SECTION_ASSEMBLY_INFORMATION, asm_section)];
-    if !m.files.is_empty() {
-        let mut redir = [0u8; DLL_REDIRECTION_LEN as usize];
-        redir[0..4].copy_from_slice(&DLL_REDIRECTION_LEN.to_le_bytes());
-        redir[4..8].copy_from_slice(&DLL_REDIRECTION_FLAG_OMITS_ASSEMBLY_ROOT.to_le_bytes());
-        let elements: Vec<StringElement> = m
-            .files
-            .iter()
-            .map(|f| StringElement {
+    if !m.files.is_empty() || !sxs_dlls.is_empty() {
+        let mut redir_user = Vec::new();
+        let mut elements: Vec<StringElement> = Vec::with_capacity(m.files.len() + sxs_dlls.len());
+
+        let mut priv_redir = [0u8; DLL_REDIRECTION_LEN as usize];
+        priv_redir[0..4].copy_from_slice(&DLL_REDIRECTION_LEN.to_le_bytes());
+        priv_redir[4..8].copy_from_slice(&DLL_REDIRECTION_FLAG_OMITS_ASSEMBLY_ROOT.to_le_bytes());
+        for f in &m.files {
+            elements.push(StringElement {
                 key: f.clone(),
-                data: redir.to_vec(),
-            })
-            .collect();
-        sections.push((SECTION_DLL_REDIRECTION, string_section(&elements, &[])));
+                data: priv_redir.to_vec(),
+            });
+        }
+
+        // For each WinSxS DLL, store PATH_SEGMENT + UTF-16LE directory string in the section's
+        // user_data (starting at STRING_SECTION_HEADER_LEN), so section-relative offsets are exact.
+        for (dll, dir) in &sxs_dlls {
+            if elements.iter().any(|e| e.key.eq_ignore_ascii_case(dll)) {
+                continue;
+            }
+            let dir_u16 = utf16(dir);
+            align4(&mut redir_user);
+            let seg_off = STRING_SECTION_HEADER_LEN + redir_user.len();
+            let str_off = seg_off + 8;
+            redir_user.extend_from_slice(&(dir_u16.len() as u32).to_le_bytes());
+            redir_user.extend_from_slice(&(str_off as u32).to_le_bytes());
+            redir_user.extend_from_slice(&dir_u16);
+            redir_user.extend_from_slice(&[0, 0]);
+            align4(&mut redir_user);
+
+            let mut sxs_redir = [0u8; DLL_REDIRECTION_LEN as usize];
+            put_u32(&mut sxs_redir, 0, DLL_REDIRECTION_LEN);
+            put_u32(&mut sxs_redir, 4, 0); // Flags = 0: explicit path segments + append DLL name
+            put_u32(&mut sxs_redir, 8, dir_u16.len() as u32);
+            put_u32(&mut sxs_redir, 12, 1); // PathSegmentCount = 1
+            put_u32(&mut sxs_redir, 16, seg_off as u32);
+            elements.push(StringElement {
+                key: dll.clone(),
+                data: sxs_redir.to_vec(),
+            });
+        }
+        sections.push((
+            SECTION_DLL_REDIRECTION,
+            string_section(&elements, &redir_user),
+        ));
+    }
+    if !all_classes.is_empty() {
+        sections.push((
+            SECTION_WINDOW_CLASS_REDIRECTION,
+            window_class_section(&all_classes),
+        ));
     }
     sections.push((SECTION_COMPATIBILITY_INFO, compatibility_section(m)));
 
@@ -597,7 +871,14 @@ pub fn build(m: &Manifest, app_dir: &str, manifest_path: &str) -> Vec<u8> {
         put_u32(&mut blob, t + 8, *len as u32);
         put_u32(&mut blob, t + 12, SECTION_FORMAT_STRING_TABLE);
     }
-    blob
+    (blob, sxs_count, unresolved)
+}
+
+/// Build the ACTIVATION_CONTEXT_DATA for an application manifest.
+/// `app_dir` must end with a path separator; `manifest_path` is the image (or manifest file).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build(m: &Manifest, app_dir: &str, manifest_path: &str) -> Vec<u8> {
+    build_with_winsxs(m, app_dir, manifest_path, None, false).0
 }
 
 /// Find a resource's bytes in a mapped image (RVA == offset). `name_id` None takes the first.
@@ -807,5 +1088,78 @@ mod tests {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(String::from_utf16_lossy(&dir), app_dir);
+    }
+
+    #[test]
+    fn built_context_resolves_winsxs_dll_and_window_class_redirection() {
+        let tmp = std::env::temp_dir().join(format!("gb_actctx_test_{}", std::process::id()));
+        let asm_dir =
+            "amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.26100.9278_none_test";
+        let sxs_asm = tmp.join("WinSxS").join(asm_dir);
+        let sxs_mf = tmp.join("WinSxS").join("Manifests");
+        std::fs::create_dir_all(&sxs_asm).unwrap();
+        std::fs::create_dir_all(&sxs_mf).unwrap();
+        std::fs::write(sxs_asm.join("comctl32.dll"), b"MZ").unwrap();
+        std::fs::write(
+            sxs_mf.join(format!("{asm_dir}.manifest")),
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Microsoft.Windows.Common-Controls" version="6.0.26100.9278" processorArchitecture="amd64" publicKeyToken="6595b64144ccf1df" type="win32"/>
+  <file name="comctl32.dll">
+    <windowClass>Edit</windowClass>
+    <windowClass>SysTreeView32</windowClass>
+  </file>
+</assembly>"#,
+        )
+        .unwrap();
+
+        let m = parse_manifest(SAMPLE.as_bytes()).unwrap();
+        let (blob, count, unresolved) = build_with_winsxs(
+            &m,
+            "C:\\Windows\\",
+            "C:\\Windows\\app.exe",
+            Some(&tmp),
+            false,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(count, 1);
+        assert!(unresolved.is_empty());
+
+        let (dll_redir, _) = lookup(&blob, SECTION_DLL_REDIRECTION, "COMCTL32.DLL").unwrap();
+        assert_eq!(u32_at(&dll_redir, 0), DLL_REDIRECTION_LEN);
+        assert_eq!(u32_at(&dll_redir, 4), 0);
+        assert_eq!(u32_at(&dll_redir, 12), 1);
+
+        let (cls_redir, _) = lookup(&blob, SECTION_WINDOW_CLASS_REDIRECTION, "edit").unwrap();
+        assert_eq!(u32_at(&cls_redir, 0), WINDOW_CLASS_REDIRECTION_LEN);
+        let ver_len = u32_at(&cls_redir, 8) as usize;
+        let ver_off = u32_at(&cls_redir, 12) as usize;
+        let ver_u16: Vec<u16> = cls_redir[ver_off..ver_off + ver_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&ver_u16), "6.0.26100.9278!Edit");
+
+        // Verify DllNameOffset is relative to the section start.
+        let toc_off = u32_at(&blob, 16) as usize;
+        let toc_count = u32_at(&blob, toc_off + 4) as usize;
+        let toc_list = u32_at(&blob, toc_off + 8) as usize;
+        let sec = (0..toc_count)
+            .map(|i| toc_list + i * TOC_ENTRY_LEN)
+            .find(|&e| u32_at(&blob, e) == SECTION_WINDOW_CLASS_REDIRECTION)
+            .map(|e| u32_at(&blob, e + 4) as usize)
+            .unwrap();
+        let dll_len = u32_at(&cls_redir, 16) as usize;
+        let dll_off = sec + u32_at(&cls_redir, 20) as usize;
+        let dll_u16: Vec<u16> = blob[dll_off..dll_off + dll_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&dll_u16), "comctl32.dll");
     }
 }

@@ -35,6 +35,13 @@ pub fn is_bridge_dll_name(lower_basename: &str) -> bool {
     if unbridged.iter().any(|n| n == lower_basename) {
         return false;
     }
+    if matches!(
+        lower_basename,
+        "user32.dll" | "gdi32.dll" | "gdi32full.dll" | "win32u.dll"
+    ) && crate::runtime::kernel_win32k_active()
+    {
+        return false;
+    }
     matches!(
         lower_basename,
         "user32.dll"

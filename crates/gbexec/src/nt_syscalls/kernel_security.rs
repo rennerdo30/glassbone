@@ -278,7 +278,8 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         | "NtPrivilegedServiceAuditAlarm"
         | "NtQuerySecurityAttributesToken"
         | "NtAlpcImpersonateClientOfPort"
-        | "NtAlpcImpersonateClientContainerOfPort" => true,
+        | "NtAlpcImpersonateClientContainerOfPort"
+        | "NtImpersonateThread" => true,
         "NtSetInformationThread" => (args[1] as u32) == THREAD_IMPERSONATION_TOKEN,
         "NtSetInformationProcess" => (args[1] as u32) == PROCESS_ACCESS_TOKEN,
         _ => false,
@@ -439,6 +440,19 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
                 };
                 return kernel_service_call(id, &adj);
             }
+        }
+        "NtImpersonateThread" => {
+            let mut adj = *args;
+            if adj[0] != CURRENT_THREAD && is_current_thread_handle(adj[0]) {
+                adj[0] = CURRENT_THREAD;
+            }
+            if adj[1] != CURRENT_THREAD && is_current_thread_handle(adj[1]) {
+                adj[1] = CURRENT_THREAD;
+            }
+            let Some(id) = kernel_service(name) else {
+                return STATUS_NOT_IMPLEMENTED;
+            };
+            return kernel_service_call(id, &adj);
         }
         "NtSetInformationProcess" => {
             if let Some(pid) = resolve_gbexec_process_pid(args[0]) {

@@ -230,6 +230,79 @@ SYM_FUNC_START(gb_uac_rearm)
 	ASM_STAC
 	RET
 SYM_FUNC_END(gb_uac_rearm)
+
+/*
+ * void gb_win64_call_finally_raw(void *fn, void *frame, u32 rearm_ac)
+ *   SysV in: %rdi = fn (Windows __finally funclet), %rsi = establisher frame, %edx = rearm_ac
+ *   Calls MS-ABI fn(BOOLEAN AbnormalTermination = 1, PVOID EstablisherFrame = frame).
+ */
+SYM_FUNC_START(gb_win64_call_finally_raw)
+	pushq	%rbp
+	movq	%rsp, %rbp
+	pushq	%rbx
+	movl	%edx, %ebx
+	andq	$-16, %rsp
+	subq	$32, %rsp		/* MS-ABI 32-byte home space */
+	movq	%rdi, %r11
+	movl	$1, %ecx		/* AbnormalTermination = TRUE */
+	movq	%rsi, %rdx		/* EstablisherFrame */
+	testl	%ebx, %ebx
+	jz	1f
+	ASM_STAC
+1:
+	CALL_NOSPEC r11
+	testl	%ebx, %ebx
+	jz	2f
+	ASM_CLAC
+2:
+	leaq	-8(%rbp), %rsp
+	popq	%rbx
+	popq	%rbp
+	RET
+SYM_FUNC_END(gb_win64_call_finally_raw)
+STACK_FRAME_NON_STANDARD(gb_win64_call_finally_raw)
+
+/*
+ * void NTAPI gb_win64_local_unwind_raw(PVOID target_frame, PVOID target_ip)
+ *   MS-ABI in: %rcx = target_frame, %rdx = target_ip, (%rsp) = caller return_ip
+ *   Runs exiting __finally handlers from the caller's .pdata C_SCOPE_TABLE, then
+ *   transfers control directly to target_ip with all MS-ABI callee-saved GPRs
+ *   and RFLAGS (including SMAP AC) preserved.
+ */
+SYM_FUNC_START(gb_win64_local_unwind_raw)
+	ENDBR
+	pushfq
+	ASM_CLAC
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%rsi
+	pushq	%rdi
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	pushq	%rdx			/* +0x00: target_ip; +0x48: rflags; +0x50: return_ip */
+	movq	%rcx, %rdi		/* SysV arg1: target_frame */
+	movq	0x00(%rsp), %rsi	/* SysV arg2: target_ip */
+	movq	0x50(%rsp), %rdx	/* SysV arg3: return_ip */
+	movq	0x48(%rsp), %rcx	/* SysV arg4: saved rflags */
+	subq	$8, %rsp		/* 16-byte stack alignment */
+	call	gb_local_unwind_run
+	addq	$8, %rsp
+	popq	%rax			/* target_ip */
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rdi
+	popq	%rsi
+	popq	%rbp
+	popq	%rbx
+	popfq				/* restores original RFLAGS (including SMAP AC) */
+	addq	$8, %rsp		/* pop caller's return_ip */
+	JMP_NOSPEC rax
+SYM_FUNC_END(gb_win64_local_unwind_raw)
+STACK_FRAME_NON_STANDARD(gb_win64_local_unwind_raw)
 STACK_FRAME_NON_STANDARD(gb_uac_rearm)
 
 /*

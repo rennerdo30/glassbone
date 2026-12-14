@@ -1460,12 +1460,41 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 runtime::W32SyscallResult::Done(w32_ret) => {
                     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                         let nm = resolve_ssn_name(raw_ssn).unwrap_or("?");
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x}",
-                            w32_args[0],
-                            w32_args[1]
-                        );
+                        if nm == "NtUserRegisterClassExWOW" && w32_ret == 0 {
+                            let read_ustr = |ptr: u64| -> String {
+                                if ptr < 0x10000 {
+                                    return format!("{ptr:#x}");
+                                }
+                                unsafe {
+                                    let len = *(ptr as *const u16) as usize / 2;
+                                    let buf = *((ptr + 8) as *const u64);
+                                    if buf < 0x10000 || len == 0 || len > 256 {
+                                        return format!("len={len},buf={buf:#x}");
+                                    }
+                                    let s = std::slice::from_raw_parts(buf as *const u16, len);
+                                    String::from_utf16_lossy(s)
+                                }
+                            };
+                            let gle = if teb > 0x10000 {
+                                unsafe { *((teb + 0x68) as *const u32) }
+                            } else {
+                                0
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, cls='{}', ver='{}', flags={:#x}, gle={gle}) -> 0x0",
+                                read_ustr(w32_args[1]),
+                                read_ustr(w32_args[2]),
+                                w32_args[5]
+                            );
+                        } else {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x}",
+                                w32_args[0],
+                                w32_args[1]
+                            );
+                        }
                     }
                     uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
                     sud_set(SUD_BLOCK);
@@ -2099,11 +2128,22 @@ fn install_process_activation_context(peb: *mut u8, base: *mut u8, meta: &PeMeta
         }
         return;
     };
-    let win_exe = format!("Z:{}", exe.replace('/', "\\"));
+    let win_exe = nt_syscalls::host_path_to_windows_dos(&exe);
     let Some(sep) = win_exe.rfind('\\') else {
         return;
     };
-    let blob = actctx::build(&manifest, &win_exe[..=sep], &win_exe);
+    let win_dir = LOADER.lock().ok().and_then(|s| {
+        s.sysroot
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+    });
+    let (blob, sxs_dlls, unresolved) = actctx::build_with_winsxs(
+        &manifest,
+        &win_exe[..=sep],
+        &win_exe,
+        win_dir.as_deref(),
+        meta.is_pe32,
+    );
     let mem = unsafe {
         mmap(
             ptr::null_mut(),
@@ -2130,11 +2170,12 @@ fn install_process_activation_context(peb: *mut u8, base: *mut u8, meta: &PeMeta
         || std::env::var_os("GLASSBONE_TRACE_ACTCTX").is_some()
     {
         eprintln!(
-            "[gbexec-actctx] process default context: {} bytes, {} private files, {} dependent assemblies not resolved ({:?})",
+            "[gbexec-actctx] process default context: {} bytes, {} private files, {} WinSxS DLLs resolved, {} dependent assemblies unresolved ({:?})",
             blob.len(),
             manifest.files.len(),
-            manifest.dependencies.len(),
-            manifest.dependencies
+            sxs_dlls,
+            unresolved.len(),
+            unresolved,
         );
     }
 }
@@ -2244,6 +2285,13 @@ fn resolve_apiset(dll: &str) -> Option<String> {
 }
 
 fn is_hardware_bridge_dll(lower: &str) -> bool {
+    if matches!(
+        lower,
+        "user32.dll" | "gdi32.dll" | "gdi32full.dll" | "msimg32.dll" | "win32u.dll"
+    ) && runtime::kernel_win32k_active()
+    {
+        return false;
+    }
     matches!(
         lower,
         "user32.dll"
@@ -3363,7 +3411,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         };
         let exe_win = MAIN_EXE_PATH
             .lock()
-            .map(|s| format!("Z:{}", s.replace('/', "\\")))
+            .map(|s| nt_syscalls::host_path_to_windows_dos(&s))
             .unwrap_or_else(|_| "Z:\\app.exe".into());
         let cmdline = if let Ok(raw_cmd) = env::var("GLASSBONE_WIN_CMDLINE")
             && !raw_cmd.is_empty()
@@ -3377,7 +3425,8 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
                         .enumerate()
                         .map(|(idx, a)| {
                             if idx == 0 && a.starts_with('/') {
-                                format!("\"Z:{}\"", a.replace('/', "\\"))
+                                let w = nt_syscalls::host_path_to_windows_dos(a);
+                                format!("\"{w}\"")
                             } else if a.contains(' ') && !a.contains('"') {
                                 format!("\"{a}\"")
                             } else {
@@ -3391,12 +3440,22 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         };
         let cwd_win = env::current_dir()
             .ok()
-            .and_then(|p| p.to_str().map(|s| format!("Z:{}\\", s.replace('/', "\\"))))
+            .and_then(|p| {
+                p.to_str().map(|s| {
+                    let mut w = nt_syscalls::host_path_to_windows_dos(s);
+                    if !w.ends_with('\\') {
+                        w.push('\\');
+                    }
+                    w
+                })
+            })
             .unwrap_or_else(|| "C:\\Windows\\System32\\".into());
         write_ustr(0x38, 0x1000, &cwd_win); // CurrentDirectory.DosPath
         write_ustr(0x50, 0x1400, "C:\\Windows\\System32;C:\\Windows"); // DllPath
         write_ustr(0x60, 0x1800, &exe_win); // ImagePathName
         write_ustr(0x70, 0x1C00, &cmdline); // CommandLine
+        write_u32(params, 0xA4, 1); // WindowFlags = STARTF_USESHOWWINDOW
+        write_u32(params, 0xA8, 1); // ShowWindowFlags = SW_SHOWNORMAL
         write_ustr(0xB0, 0xE000, &exe_win); // WindowTitle
         let desktop_info = env::var("GLASSBONE_WIN_DESKTOP")
             .ok()
@@ -4522,7 +4581,7 @@ fn main() -> ExitCode {
                     };
                     let exe_win32 = MAIN_EXE_PATH
                         .lock()
-                        .map(|s| format!("Z:{}", s.replace('/', "\\")))
+                        .map(|s| nt_syscalls::host_path_to_windows_dos(&s))
                         .unwrap_or_else(|_| "Z:\\app.exe".into());
                     let cmdline32 = PROCESS_ARGS
                         .lock()
@@ -4531,7 +4590,8 @@ fn main() -> ExitCode {
                                 .enumerate()
                                 .map(|(idx, a)| {
                                     if idx == 0 && a.starts_with('/') {
-                                        format!("\"Z:{}\"", a.replace('/', "\\"))
+                                        let w = nt_syscalls::host_path_to_windows_dos(a);
+                                        format!("\"{w}\"")
                                     } else if a.contains(' ') && !a.contains('"') {
                                         format!("\"{a}\"")
                                     } else {
@@ -4544,12 +4604,22 @@ fn main() -> ExitCode {
                         .unwrap_or_else(|_| exe_win32.clone());
                     let cwd_win32 = env::current_dir()
                         .ok()
-                        .and_then(|p| p.to_str().map(|s| format!("Z:{}\\", s.replace('/', "\\"))))
+                        .and_then(|p| {
+                            p.to_str().map(|s| {
+                                let mut w = nt_syscalls::host_path_to_windows_dos(s);
+                                if !w.ends_with('\\') {
+                                    w.push('\\');
+                                }
+                                w
+                            })
+                        })
                         .unwrap_or_else(|| "C:\\Windows\\SysWOW64\\".into());
                     write_ustr32(0x24, 0x1000, &cwd_win32); // CurrentDirectory.DosPath
                     write_ustr32(0x30, 0x1400, "C:\\Windows\\SysWOW64;C:\\Windows"); // DllPath
                     write_ustr32(0x38, 0x1800, &exe_win32); // ImagePathName
                     write_ustr32(0x40, 0x1C00, &cmdline32); // CommandLine
+                    w32(params32, 0x68, 1); // WindowFlags = STARTF_USESHOWWINDOW
+                    w32(params32, 0x6C, 1); // ShowWindowFlags = SW_SHOWNORMAL
                     write_ustr32(0x70, 0xE000, &exe_win32); // WindowTitle
                     let desktop_info32 = env::var("GLASSBONE_WIN_DESKTOP")
                         .ok()
@@ -4804,6 +4874,15 @@ fn main() -> ExitCode {
             }
             // Before any Windows code: other processes (LSA) may allocate memory here.
             remote_vm::init_own_arena(exe_meta.is_pe32);
+            if env::var("GLASSBONE_START_SUSPENDED").as_deref() == Ok("1") {
+                unsafe {
+                    runtime::syscall(
+                        62, /* SYS_kill */
+                        runtime::getpid() as i64,
+                        19, /* SIGSTOP */
+                    );
+                }
+            }
             eprintln!(
                 "[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk (ntdll=0x{:x}, exe=0x{:x}, entry=+0x{:x}, mode={})",
                 nt_base as u64,

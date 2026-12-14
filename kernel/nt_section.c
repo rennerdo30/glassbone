@@ -102,6 +102,7 @@ struct gb_sec_basic_info_u {
 struct gb_section {
 	struct list_head reg_node;
 	char name_key[256];
+	char file_nt_path[260];
 	bool registered;
 	struct file *file;
 	u64 max_size;
@@ -1153,6 +1154,16 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 			   (file_h ? GB_SEC_FILE : GB_SEC_COMMIT);
 	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 	sec->is_file_backed = (file_h != NULL);
+	if (file_h != NULL) {
+		PVOID fobj = NULL;
+
+		if (NT_SUCCESS(gb_ob_reference_by_handle(file_h, gb_io_file_object_type,
+							 &fobj, NULL))) {
+			gb_file_query_object_name(fobj, sec->file_nt_path,
+						  sizeof(sec->file_nt_path));
+			gb_ob_dereference(fobj);
+		}
+	}
 
 	if (has_name) {
 		PVOID existing = NULL;
@@ -1626,9 +1637,10 @@ NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a)
 /*
  * NtQueryVirtualMemory(HANDLE ProcessHandle, PVOID BaseAddress, ULONG Class,
  *                      PVOID Buffer, SIZE_T Length, PSIZE_T ReturnLength)
- * Serves MemoryBasicInformation (0) and MemoryRegionInformation (3) for views
- * mapped by glassbone.ko; returns STATUS_NOT_MAPPED_VIEW for all other regions
- * so gbexec handles private VM and SEC_IMAGE mappings.
+ * Serves MemoryBasicInformation (0), MemoryMappedFilenameInformation (2), and
+ * MemoryRegionInformation (3) for views mapped by glassbone.ko; returns
+ * STATUS_NOT_MAPPED_VIEW for all other regions so gbexec handles private VM
+ * and SEC_IMAGE mappings.
  */
 NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 {
@@ -1642,11 +1654,13 @@ NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 	struct gb_sec_view *v;
 	u64 v_base = 0, v_size = 0;
 	u32 v_prot = GB_PAGE_READWRITE;
+	char nt_path[260];
 	bool found = false;
 
+	nt_path[0] = '\0';
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (info_class != 0 && info_class != 3)
+	if (info_class != 0 && info_class != 2 && info_class != 3)
 		return GB_STATUS_NOT_MAPPED_VIEW;
 	if (!gb_sec_is_current_process_handle(proc_h))
 		return GB_STATUS_NOT_MAPPED_VIEW;
@@ -1657,6 +1671,8 @@ NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 			v_base = v->base;
 			v_size = v->size;
 			v_prot = v->win_prot;
+			if (v->sec && v->sec->file_nt_path[0])
+				strscpy(nt_path, v->sec->file_nt_path, sizeof(nt_path));
 			found = true;
 			break;
 		}
@@ -1665,6 +1681,42 @@ NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 
 	if (!found)
 		return GB_STATUS_NOT_MAPPED_VIEW;
+
+	if (info_class == 2) {
+		size_t chars, i;
+		u64 need;
+		u8 hdr[16];
+		u16 wbuf[260];
+		u16 blen, mlen;
+		u64 sptr;
+
+		if (!nt_path[0])
+			return STATUS_FILE_INVALID;
+		chars = strlen(nt_path);
+		if (chars >= ARRAY_SIZE(wbuf))
+			chars = ARRAY_SIZE(wbuf) - 1;
+		need = 16ULL + (u64)(chars + 1) * 2ULL;
+		if (ret_ptr &&
+		    copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
+			return STATUS_ACCESS_VIOLATION;
+		if (out_len < need)
+			return STATUS_BUFFER_OVERFLOW;
+
+		blen = (u16)(chars * 2);
+		mlen = (u16)((chars + 1) * 2);
+		sptr = out_ptr + 16ULL;
+		memset(hdr, 0, sizeof(hdr));
+		memcpy(hdr + 0, &blen, 2);
+		memcpy(hdr + 2, &mlen, 2);
+		memcpy(hdr + 8, &sptr, 8);
+		for (i = 0; i < chars; i++)
+			wbuf[i] = (u8)nt_path[i];
+		wbuf[chars] = 0;
+		if (copy_to_user((void __user *)(uintptr_t)out_ptr, hdr, sizeof(hdr)) ||
+		    copy_to_user((void __user *)(uintptr_t)sptr, wbuf, (chars + 1) * 2))
+			return STATUS_ACCESS_VIOLATION;
+		return STATUS_SUCCESS;
+	}
 
 	{
 		u64 need = 48;

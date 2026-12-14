@@ -845,21 +845,39 @@ static NTSTATUS NTAPI w32_ExUnsubscribeWnfStateChange(PVOID sub)
  * 5. Object Manager, Process & Security Exports (Ob*, Ps*, Se*)
  * ========================================================================= */
 
-static NTSTATUS NTAPI w32_ObWaitForMultipleObjects(ULONG count, PVOID *objects,
-						   ULONG wait_type, KPROCESSOR_MODE mode,
-						   BOOLEAN alertable, PLARGE_INTEGER timeout,
-						   PVOID wait_block_array)
+static NTSTATUS NTAPI w32_ObWaitForMultipleObjects(ULONG count, HANDLE *handles,
+						   KPROCESSOR_MODE handle_mode,
+						   ULONG wait_type,
+						   KPROCESSOR_MODE wait_mode,
+						   BOOLEAN alertable,
+						   PLARGE_INTEGER timeout)
 {
+	PVOID objs[GB_KE_MAXIMUM_WAIT_OBJECTS];
+	u32 refd = 0, i;
 	s64 t = 0;
 	const s64 *tp = NULL;
+	NTSTATUS st;
 
-	if (!objects || count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS)
+	(void)handle_mode;
+	if (!handles || count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS)
 		return STATUS_INVALID_PARAMETER;
+	for (i = 0; i < count; i++) {
+		st = gb_ob_reference_by_handle(handles[i], NULL, &objs[i], NULL);
+		if (!NT_SUCCESS(st)) {
+			while (refd > 0)
+				gb_ob_dereference(objs[--refd]);
+			return st;
+		}
+		refd++;
+	}
 	if (timeout) {
 		t = timeout->QuadPart;
 		tp = &t;
 	}
-	return gb_ke_wait(count, objects, wait_type, mode, alertable != 0, tp);
+	st = gb_ke_wait(count, objs, wait_type, wait_mode, alertable != 0, tp);
+	while (refd > 0)
+		gb_ob_dereference(objs[--refd]);
+	return st;
 }
 
 static NTSTATUS NTAPI w32_ObAssignSecurity(PVOID access_state, PVOID parent_sd, PVOID object,
@@ -2304,8 +2322,103 @@ static NTSTATUS NTAPI w32_RtlSetSystemGlobalData(ULONG id, PVOID buf, ULONG size
  * 9. CRT / Math / Unwind Exports (_local_unwind, rand, sqrt, sqrtf, vs*printf_s)
  * ========================================================================= */
 
-static void NTAPI w32__local_unwind(PVOID target_frame, PVOID target_ip)
+struct gb_runtime_func {
+	u32 begin_rva;
+	u32 end_rva;
+	u32 unwind_rva;
+};
+
+struct gb_c_scope_entry {
+	u32 begin_rva;
+	u32 end_rva;
+	u32 handler_rva;
+	u32 jump_target;
+};
+
+/*
+ * Real x64 SEH _local_unwind runtime: walks the caller's PE .pdata RUNTIME_FUNCTION
+ * and UNWIND_INFO C_SCOPE_TABLE and executes every __finally termination handler
+ * whose scope contains (return_ip - 1) and does not contain target_ip.
+ */
+void gb_local_unwind_run(PVOID target_frame, PVOID target_ip, PVOID return_ip, u64 saved_rflags)
 {
+	u8 *base;
+	u32 e_lfanew, opt_off, pdata_rva, pdata_size, count, i;
+	u32 call_rva, target_rva, unwind_rva;
+	const struct gb_runtime_func *rf, *found = NULL;
+	u32 rearm_ac = (saved_rflags & (1ULL << 18)) ? 1U : 0U; /* X86_EFLAGS_AC */
+	int chain_depth = 0;
+
+	if (!return_ip || !target_ip)
+		return;
+	base = gb_host_find_image_base_for_ptr(return_ip);
+	if (!base || (u8 *)return_ip <= base || (u8 *)target_ip < base)
+		return;
+	if (base[0] != 'M' || base[1] != 'Z')
+		return;
+	e_lfanew = *(const u32 *)(base + 0x3C);
+	if (e_lfanew < 0x40 || e_lfanew > 0x1000)
+		return;
+	if (*(const u32 *)(base + e_lfanew) != 0x00004550U) /* "PE\0\0" */
+		return;
+	opt_off = e_lfanew + 24U;
+	if (*(const u16 *)(base + opt_off) != 0x020BU) /* PE32+ */
+		return;
+	/* IMAGE_DIRECTORY_ENTRY_EXCEPTION (index 3) is at opt_off + 112 + 3*8 = opt_off + 136 */
+	pdata_rva = *(const u32 *)(base + opt_off + 136U);
+	pdata_size = *(const u32 *)(base + opt_off + 140U);
+	if (!pdata_rva || pdata_size < sizeof(*rf))
+		return;
+
+	call_rva = (u32)((uintptr_t)return_ip - (uintptr_t)base) - 1U;
+	target_rva = (u32)((uintptr_t)target_ip - (uintptr_t)base);
+	rf = (const struct gb_runtime_func *)(base + pdata_rva);
+	count = pdata_size / sizeof(*rf);
+	for (i = 0; i < count; i++) {
+		if (call_rva >= rf[i].begin_rva && call_rva < rf[i].end_rva) {
+			found = &rf[i];
+			break;
+		}
+	}
+	if (!found)
+		return;
+
+	unwind_rva = found->unwind_rva;
+	while (unwind_rva && chain_depth++ < 8) {
+		const u8 *ui = base + unwind_rva;
+		u8 flags = ui[0] >> 3;
+		u8 ncodes = ui[2];
+		u32 tail_off = 4U + (((u32)ncodes + 1U) & ~1U) * 2U;
+
+		if (flags & 0x02U) { /* UNW_FLAG_UHANDLER */
+			const u32 *scope_cnt_p = (const u32 *)(ui + tail_off + 4U);
+			u32 sc_count = *scope_cnt_p;
+			const struct gb_c_scope_entry *sc =
+				(const struct gb_c_scope_entry *)(scope_cnt_p + 1);
+			u32 k;
+
+			if (sc_count > 64U)
+				sc_count = 64U;
+			for (k = 0; k < sc_count; k++) {
+				if (sc[k].jump_target != 0 || sc[k].handler_rva == 0)
+					continue;
+				if (call_rva >= sc[k].begin_rva && call_rva < sc[k].end_rva &&
+				    !(target_rva >= sc[k].begin_rva &&
+				      target_rva < sc[k].end_rva)) {
+					gb_win64_call_finally_raw(base + sc[k].handler_rva,
+								  target_frame, rearm_ac);
+				}
+			}
+			return;
+		}
+		if (flags & 0x04U) { /* UNW_FLAG_CHAININFO */
+			const struct gb_runtime_func *chained =
+				(const struct gb_runtime_func *)(ui + tail_off);
+			unwind_rva = chained->unwind_rva;
+			continue;
+		}
+		break;
+	}
 }
 
 static atomic_t gb_rand_seed = ATOMIC_INIT(1);
@@ -2793,7 +2906,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlxAnsiStringToUnicodeSize",         (void *)w32_RtlxAnsiStringToUnicodeSize },
 
 	/* CRT / Math */
-	{ "_local_unwind",                       (void *)w32__local_unwind },
+	{ "_local_unwind",                       (void *)gb_win64_local_unwind_raw },
 	{ "rand",                                (void *)w32_rand },
 	{ "sqrt",                                (void *)gb_win_sqrt },
 	{ "sqrtf",                               (void *)gb_win_sqrtf },

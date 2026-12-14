@@ -3274,6 +3274,88 @@ NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level)
 	return STATUS_SUCCESS;
 }
 
+/*
+ * NtImpersonateThread(HANDLE ServerThreadHandle, HANDLE ClientThreadHandle,
+ *                     PSECURITY_QUALITY_OF_SERVICE SecurityQos)
+ */
+NTSTATUS gb_svc_NtImpersonateThread(const u64 *a)
+{
+	HANDLE server_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE client_h = (HANDLE)(uintptr_t)a[1];
+	u64 qos_ptr = a[2];
+	PETHREAD server = NULL, client = NULL;
+	PVOID server_obj = NULL, client_obj = NULL;
+	struct gb_sqos_u sqos;
+	u32 level = GB_SEC_IMPERSONATION;
+	BOOLEAN effective_only = 0;
+	PVOID src_tok = NULL;
+	struct gb_se_token *src, *imp = NULL;
+	u32 src_level = GB_SEC_DELEGATION;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!qos_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&sqos, (const void __user *)(uintptr_t)qos_ptr, sizeof(sqos)))
+		return STATUS_ACCESS_VIOLATION;
+	if (sqos.impersonation_level <= GB_SEC_DELEGATION)
+		level = sqos.impersonation_level;
+	effective_only = sqos.effective_only ? 1 : 0;
+
+	if (server_h == GB_CURRENT_THREAD_HANDLE) {
+		server = gb_ps_current_thread();
+		if (!server)
+			return STATUS_INVALID_HANDLE;
+	} else {
+		st = gb_ob_reference_by_handle(server_h, gb_ps_thread_type, &server_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		server = server_obj;
+	}
+
+	if (client_h == GB_CURRENT_THREAD_HANDLE) {
+		client = gb_ps_current_thread();
+		if (!client) {
+			st = STATUS_INVALID_HANDLE;
+			goto out_server;
+		}
+	} else {
+		st = gb_ob_reference_by_handle(client_h, gb_ps_thread_type, &client_obj, NULL);
+		if (!NT_SUCCESS(st))
+			goto out_server;
+		client = client_obj;
+	}
+
+	src_tok = gb_se_reference_impersonation_token(client, NULL, NULL, &src_level);
+	if (!src_tok) {
+		PEPROCESS cproc = gb_ps_thread_process(client);
+
+		if (cproc)
+			src_tok = gb_se_reference_primary_token(cproc);
+	}
+	if (!src_tok) {
+		st = STATUS_NO_TOKEN;
+		goto out_client;
+	}
+	src = src_tok;
+	if (src->token_type == GB_TOKEN_IMPERSONATION)
+		level = min_t(u32, level, src_level);
+	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level,
+				       effective_only != 0, &imp);
+	gb_ob_dereference(src_tok);
+	if (NT_SUCCESS(st)) {
+		gb_ps_set_impersonation_token(server, imp, 0, effective_only, level);
+		gb_ob_dereference(imp);
+	}
+
+out_client:
+	if (client_obj)
+		gb_ob_dereference(client_obj);
+out_server:
+	if (server_obj)
+		gb_ob_dereference(server_obj);
+	return st;
+}
+
 /* ---- Module init / exit ---- */
 
 int gb_se_init(void)

@@ -143,6 +143,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtAlpcOpenSenderThread",     gb_svc_NtAlpcOpenSenderThread },
 	{ "NtAlpcImpersonateClientOfPort", gb_svc_NtAlpcImpersonateClientOfPort },
 	{ "NtAlpcImpersonateClientContainerOfPort", gb_svc_NtAlpcImpersonateClientOfPort },
+	{ "NtImpersonateThread",        gb_svc_NtImpersonateThread },
 	{ "NtConnectPort",              gb_svc_NtConnectPort },
 	{ "NtSecureConnectPort",        gb_svc_NtSecureConnectPort },
 	{ "NtRequestWaitReplyPort",     gb_svc_NtRequestWaitReplyPort },

@@ -163,6 +163,7 @@ NTSTATUS gb_svc_NtAlpcCancelMessage(const u64 *a);
 NTSTATUS gb_svc_NtAlpcOpenSenderProcess(const u64 *a);
 NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a);
 NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a);
+NTSTATUS gb_svc_NtImpersonateThread(const u64 *a);
 NTSTATUS gb_svc_NtConnectPort(const u64 *a);
 NTSTATUS gb_svc_NtSecureConnectPort(const u64 *a);
 NTSTATUS gb_svc_NtRequestWaitReplyPort(const u64 *a);

@@ -178,7 +178,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         "NtQueryVirtualMemory" => {
             let class = args[2] as u32;
-            if class != 0 && class != 3 {
+            if class != 0 && class != 2 && class != 3 {
                 return None;
             }
             let st = call_kernel(name, args)?;

@@ -9,12 +9,13 @@ use glassbone_uapi::{
     GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_DUPLICATE,
     GB_HANDLE_OP_OPEN_PROCESS_TOKEN, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
     GB_HANDLE_OP_RESERVE_IN, GB_HANDLE_OP_SET_PROCESS_TOKEN, GB_SERVICE_MAX_ARGS,
-    GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE,
-    GLASSBONE_IOC_NT_SYSCALL, GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP,
-    GLASSBONE_IOC_W32_CALLBACK_RETURN, GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_WIN_PATH, GbBoot,
-    GbHandleOp, GbNtSyscall, GbServiceCall, GbServiceLookup, GbW32CallbackReturn, GbW32Syscall,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    nt_success,
+    GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK, GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT,
+    GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_NT_SYSCALL,
+    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_IOC_W32_CALLBACK_RETURN,
+    GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_WIN_PATH, GbBoot, GbDriverInfo,
+    GbHandleOp, GbListDrivers, GbNtSyscall, GbServiceCall, GbServiceLookup, GbW32CallbackReturn,
+    GbW32Syscall, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, fixed_bytes_to_str, nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -480,6 +481,65 @@ pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
     } else {
         req.nt_status
     }
+}
+
+/// Returns `true` when Microsoft's real Ring-0 `win32k.sys` is loaded in `glassbone.ko`
+/// (unless overridden via `GLASSBONE_LEGACY_GUI_BRIDGE=1`). When active, `gbexec` runs
+/// unmodified Windows `user32.dll`, `gdi32.dll`, `gdi32full.dll`, `msimg32.dll`, and
+/// `win32u.dll` directly against `glassbone.ko` instead of legacy userspace GUI bridges.
+pub fn kernel_win32k_active() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        if let Ok(v) = std::env::var("GLASSBONE_LEGACY_GUI_BRIDGE")
+            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        {
+            return false;
+        }
+        let mut owned_file = None;
+        let fd = {
+            let cur = GB_FD.load(Ordering::Acquire);
+            if cur >= 0 {
+                cur
+            } else {
+                use std::os::fd::AsRawFd;
+                let path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
+                let Ok(f) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                else {
+                    return false;
+                };
+                let raw = f.as_raw_fd();
+                owned_file = Some(f);
+                raw
+            }
+        };
+        let zero_drv = GbDriverInfo {
+            driver_id: 0,
+            image_size: 0,
+            image_base: 0,
+            entry_point: 0,
+            alloc_count: 0,
+            flags: 0,
+            name: [0; 128],
+            device_name: [0; 128],
+        };
+        let mut resp = GbListDrivers {
+            count: GLASSBONE_MAX_DRIVERS as u32,
+            reserved: 0,
+            drivers: [zero_drv; GLASSBONE_MAX_DRIVERS],
+        };
+        let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, &mut resp) };
+        drop(owned_file);
+        if rc < 0 {
+            return false;
+        }
+        let n = (resp.count as usize).min(GLASSBONE_MAX_DRIVERS);
+        resp.drivers[..n]
+            .iter()
+            .any(|d| fixed_bytes_to_str(&d.name).eq_ignore_ascii_case("win32k.sys"))
+    })
 }
 
 /// Outcome of a Ring-0 Win32k (`0x1000+`) syscall or callback return.

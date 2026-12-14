@@ -135,5 +135,32 @@ the real drivers of the set.
    `WM_MOUSEWHEEL`, and live Wayland `wl_seat` `WM_KEYDOWN`/`WM_CHAR` keystrokes, 0 kmod/objtool
    warnings, `cargo fmt`/`clippy`/`test` (93/93), all 13 `samples/*_services` suites, 2x live 7/7
    Windows 11 service chains, and clean `rmmod glassbone` (`TAINT=12288`, zero warnings/oopses).
-7. **Next** — Native `winlogon.exe` session host, retiring legacy `gbexec` user32/gdi32 bridges,
-   and multi-window / WDDM hardware swapchain integration.
+7. **Done** — Automatic Ring-0 `win32k` routing (retiring legacy `gbexec` `user32.dll`/`gdi32.dll`
+   bridges whenever `win32k.sys` is loaded in `glassbone.ko`), seamless rootless per-HWND Wayland
+   presentation (`crates/gbctl/src/seamless.rs`, `samples/seamless_host/seamless_host.c`,
+   `GB_WM_*` shared-memory protocol in `glassbone-uapi`) so hosted Windows applications render
+   directly on KDE Plasma Wayland as borderless `xdg_toplevel` surfaces and anchored `xdg_popup`
+   menus/tooltips while using only standard unmodified Win32 APIs and remaining unaware of Linux
+   presentation. Added real x64 SEH `_local_unwind` (`kernel/win64_call.S`,
+   `kernel/nt_win32k_exports.c`) walking PE `.pdata` `UNWIND_INFO`/`C_SCOPE_TABLE` `__finally`
+   handlers with SMAP preservation, exact 7-argument Windows 11 `ObWaitForMultipleObjects` ABI,
+   Ring-0 `NtImpersonateThread` (`kernel/nt_se.c`), Ring-0
+   `NtQueryVirtualMemory(MemoryMappedFilenameInformation = 2)` (`kernel/nt_section.c`),
+   `NtQueryInformationProcess(ProcessConsoleHostProcess = 49, ProcessSequenceNumber = 92)`
+   (`kernel/nt_ps_svc.c`), `w32_callout_done` tracking (`kernel/nt_ps.c`, `kernel/nt_win32k_rt.c`),
+   cross-process `CREATE_SUSPENDED`/`NtResumeThread`, WinSxS `<dependentAssembly>` +
+   `SECTION_WINDOW_CLASS_REDIRECTION` (`crates/gbexec/src/actctx.rs`), canonical `C:\Windows\...`
+   DOS process paths + `(st_dev, st_ino)` `NtAreMappedFilesTheSame`, and `ProcessTlsInformation`
+   preservation of unapplied entries. Verified live on Linux 7.3.8: 0 kmod/modpost/objtool
+   warnings, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo test --workspace` (94/94), 13/13 `samples/*_services` kernel suites, 2x live 7/7
+   Windows 11 service chains (`DcomLaunch`, `DeviceInstall`, `PlugPlay`, `Power`, `RpcEptMapper`,
+   `RpcSs`, `SystemEventsBroker`), unmodified `winlogon.exe` Session-1 bring-up through `csrss1`
+   + `NtGdiInit2` + `uxinit.dll` -> `\Sessions\1\Windows\ThemeSection`, 4 simultaneous unmodified
+   Windows 11 inbox GUI apps (`regedit.exe`, `notepad.exe`, `charmap.exe`, `winver.exe`) live
+   rootlessly on KDE Plasma Wayland with zero ghosting and clean `rmmod glassbone` (`RC=0`,
+   `TAINT=12288`, zero kernel warnings/oopses).
+8. **Next** — 4-byte-aligned `PspCidTable` PID/TID allocation (unblocking `basesrv.dll!BaseSrvCreateProcess`
+   ownership checks for all `CreateProcessW`/`services.exe`/`Themes` spawns under live `csrss`),
+   full `Themes` service (`\Sessions\1\Windows\ThemeSection` / `aero.msstyles`) + native
+   `winlogon.exe` session host, and real WDDM hardware D3D11 + `dwm.exe` swapchain integration.

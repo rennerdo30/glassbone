@@ -256,16 +256,15 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 
 	w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
 	w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
-	if (w32p && w32t)
+	if (w32p && w32t && gb_ps_process_w32_callout_done(proc))
 		return STATUS_SUCCESS;
 
-	if (!w32p) {
+	if (!gb_ps_process_w32_callout_done(proc)) {
 		st = gb_host_ensure_win32k_session(gb_ps_process_session_id(proc));
 		if (!NT_SUCCESS(st))
 			return st;
 		mutex_lock(&gb_w32_gui_conv_lock);
-		w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
-		if (!w32p) {
+		if (!gb_ps_process_w32_callout_done(proc)) {
 			st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
 			if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
 				pr_info("glassbone: W32 ProcessCallout(create, pid=%u) -> 0x%08x (w32p=%px)\n",
@@ -277,6 +276,7 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 				mutex_unlock(&gb_w32_gui_conv_lock);
 				return st;
 			}
+			gb_ps_process_set_w32_callout_done(proc, true);
 		}
 		mutex_unlock(&gb_w32_gui_conv_lock);
 	}

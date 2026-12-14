@@ -561,6 +561,75 @@ impl GbScmdRespHeader {
     }
 }
 
+pub const GLASSBONE_WM_SHM_PATH: &str = "/run/glassbone/wm_state.bin";
+pub const GB_WM_MAGIC: u32 = 0x4742_574D; // "GBWM"
+pub const GB_WM_VERSION: u32 = 1;
+pub const GB_WM_MAX_WINDOWS: usize = 64;
+pub const GB_WM_WINDOWS_OFFSET: usize = 256;
+pub const GB_WM_CAPTURE_OFFSET: usize = 65536;
+pub const GB_WM_CAPTURE_CAP: usize = 4 * 1024 * 1024;
+pub const GB_WM_SHM_SIZE: usize = GB_WM_CAPTURE_OFFSET + GB_WM_CAPTURE_CAP;
+
+pub const GB_WM_FLAG_POPUP: u32 = 1 << 0;
+pub const GB_WM_FLAG_ICONIC: u32 = 1 << 1;
+pub const GB_WM_FLAG_MAXIMIZED: u32 = 1 << 2;
+pub const GB_WM_FLAG_TOOL: u32 = 1 << 3;
+pub const GB_WM_FLAG_FOREGROUND: u32 = 1 << 4;
+pub const GB_WM_FLAG_RESIZABLE: u32 = 1 << 5;
+
+pub const GB_WM_CMD_NONE: u32 = 0;
+pub const GB_WM_CMD_ACTIVATE: u32 = 1;
+pub const GB_WM_CMD_RESIZE: u32 = 2;
+pub const GB_WM_CMD_CLOSE: u32 = 3;
+pub const GB_WM_CMD_RESTORE: u32 = 4;
+pub const GB_WM_CMD_NCHITTEST: u32 = 5;
+pub const GB_WM_CMD_CAPTURE: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbWmHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub state_seq: u32,
+    pub window_count: u32,
+    pub foreground_hwnd: u64,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub agent_pid: u32,
+    pub agent_tick_ms: u32,
+    pub cmd_seq: u32,
+    pub cmd_ack_seq: u32,
+    pub cmd_op: u32,
+    pub cmd_arg0: i32,
+    pub cmd_arg1: i32,
+    pub cmd_result: i32,
+    pub cmd_hwnd: u64,
+    pub cap_hwnd: u64,
+    pub cap_width: u32,
+    pub cap_height: u32,
+    pub cap_seq: u32,
+    pub cap_stride: u32,
+    pub reserved: [u8; 160],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbWmWindow {
+    pub hwnd: u64,
+    pub owner_hwnd: u64,
+    pub pid: u32,
+    pub flags: u32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub style: u32,
+    pub ex_style: u32,
+    pub title: [u8; 128],
+    pub class_name: [u8; 64],
+    pub reserved: [u8; 16],
+}
+
 /// Copy a UTF-8 string into a fixed NUL-terminated byte buffer.
 pub fn copy_str_to_fixed<const N: usize>(dst: &mut [u8; N], src: &str) {
     dst.fill(0);
@@ -594,6 +663,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);
         assert_eq!(core::mem::size_of::<GbFbInfo>(), 40);
+        assert_eq!(core::mem::size_of::<GbWmHeader>(), 256);
+        assert_eq!(core::mem::size_of::<GbWmWindow>(), 256);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

@@ -55,8 +55,10 @@
 #define GB_PROC_INFO_COOKIE              36U
 #define GB_PROC_INFO_IMAGE_INFO          37U
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
+#define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_PROTECTION          61U
 #define GB_PROC_INFO_SUBSYSTEM           64U
+#define GB_PROC_INFO_SEQUENCE_NUMBER     92U
 
 /* ThreadInformationClass values */
 #define GB_THRD_INFO_BASIC               0U
@@ -668,6 +670,13 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	case GB_PROC_INFO_IMAGE_FILE_NAME_W32:
 		st = gb_ps_query_image_name(proc, true, buf_ptr, buf_len, ret_ptr);
 		break;
+	case GB_PROC_INFO_CONSOLE_HOST_PROCESS: {
+		u64 owner = READ_ONCE(*(u64 *)gb_ps_field(proc,
+				l->eprocess_inherited_from_unique_process_id));
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &owner, sizeof(owner));
+		break;
+	}
 	case GB_PROC_INFO_DEBUG_OBJECT_HANDLE:
 		st = STATUS_PORT_NOT_SET;
 		break;
@@ -696,6 +705,12 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		u32 subsys = 1; /* SubsystemInformationTypeWin32 */
 
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &subsys, sizeof(subsys));
+		break;
+	}
+	case GB_PROC_INFO_SEQUENCE_NUMBER: {
+		u64 seq = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number));
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &seq, sizeof(seq));
 		break;
 	}
 	default:

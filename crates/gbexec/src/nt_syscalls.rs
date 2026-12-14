@@ -2919,6 +2919,14 @@ fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -
     format!("Z:{}", host.replace('/', "\\"))
 }
 
+/// Public wrapper translating a Linux host path to its canonical Win32 DOS path
+/// (`C:\Windows\...` for the Windows sysroot, `C:\...` for drive_c, `Z:\...` otherwise).
+pub fn host_path_to_windows_dos(host: &str) -> String {
+    let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
+    let dc = drive_c_dir();
+    host_path_to_win32(host, win_root.as_deref(), &dc)
+}
+
 /// `%SystemRoot%` subtrees Windows writes at run time. The sysroot is a read-only image,
 /// so these live under `drive_c\Windows` instead. `System32\Microsoft\Protect` holds the
 /// DPAPI master keys lsass creates for SYSTEM.
@@ -9144,9 +9152,9 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
                     write_u64(entry, 0x08, old_val);
                     write_u64(entry, 0x10, tid as u64);
                 } else {
+                    // Leave entry+0x08 (NewTlsData) intact so ntdll frees the unused block.
                     write_u32(entry, 0x00, 0);
-                    write_u64(entry, 0x08, 0);
-                    write_u64(entry, 0x10, tid as u64);
+                    write_u64(entry, 0x10, 0);
                 }
             } else if op == 1 {
                 if cur_vec != 0 && new_val != 0 && idx_or_prev > 0 {
@@ -9176,9 +9184,9 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
                 write_u64(entry, 0x08, old_val);
                 write_u64(entry, 0x10, tid as u64);
             } else {
+                // Leave entry+0x08 (NewTlsData) intact so ntdll frees the unused block.
                 write_u32(entry, 0x00, 0);
-                write_u64(entry, 0x08, 0);
-                write_u64(entry, 0x10, tid as u64);
+                write_u64(entry, 0x10, 0);
             }
         } else if op == 1 {
             // ProcessTlsReplaceVector
@@ -9197,11 +9205,11 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
             write_u64(entry, 0x10, tid as u64);
         }
     }
-    // Zero out any extra unused entries
+    // Mark extra unused entries as not applied while keeping entry+0x08 (NewTlsData)
+    // intact so ntdll can free its pre-allocated TLS blocks without a NULL dereference.
     for i in apply_n..count {
         let entry = unsafe { info.add(16 + i * 24) };
         write_u32(entry, 0x00, 0);
-        write_u64(entry, 0x08, 0);
         write_u64(entry, 0x10, 0);
     }
     STATUS_SUCCESS
@@ -9715,6 +9723,8 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     let out_proc = args[0] as *mut u64;
     let out_thread = args[1] as *mut u64;
     let proc_flags = args[6] as u32;
+    let thread_flags = args[7] as u32;
+    let start_suspended = (thread_flags & 1) != 0;
     let params = args[8] as *const u8;
     let create_info = args[9] as *mut u8;
     let attr_list = args[10] as *const u8;
@@ -9928,6 +9938,11 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         cmd.env_remove("GLASSBONE_INHERIT_HANDLES");
     }
 
+    if start_suspended {
+        cmd.env("GLASSBONE_START_SUSPENDED", "1");
+    } else {
+        cmd.env_remove("GLASSBONE_START_SUSPENDED");
+    }
     if !cur_dir.is_empty() {
         let ldir = nt_path_to_linux(0, &cur_dir);
         if ldir.is_dir() {
@@ -9944,6 +9959,18 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     };
     let pid = child.id();
     clear_process_exit_code(pid);
+    if start_suspended {
+        let stat_path = format!("/proc/{pid}/stat");
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&stat_path)
+                && let Some(rp) = s.rfind(')')
+                && s[rp + 1..].trim_start().starts_with('T')
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
         eprintln!(
             "[gbexec-proc] parent={} spawned child={} exe='{}' cmd='{}' proc_flags=0x{:x}",
@@ -10006,7 +10033,7 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         let tobj = NtObject::Thread {
             tid: pid,
             done: Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-            gate: Arc::new((Mutex::new(false), Condvar::new())),
+            gate: Arc::new((Mutex::new(start_suspended), Condvar::new())),
         };
         if opened {
             with_nt(|st| {
@@ -14609,11 +14636,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let h = args[0];
             let prev = args[1] as *mut u32;
             let gate_opt = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::Thread { gate, .. }) => Some(Arc::clone(gate)),
+                Some(NtObject::Thread { tid, gate, .. }) => Some((*tid, Arc::clone(gate))),
                 _ => None,
             });
             let mut was_susp = 0u32;
-            if let Some(gate) = gate_opt {
+            if let Some((tid, gate)) = gate_opt {
                 let (lock, cvar) = &*gate;
                 if let Ok(mut s) = lock.lock()
                     && *s
@@ -14621,6 +14648,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     was_susp = 1;
                     *s = false;
                     cvar.notify_all();
+                    let my_pid = unsafe { getpid() as u32 };
+                    if tid != 0 && tid != my_pid {
+                        unsafe {
+                            syscall(62 /* SYS_kill */, tid as i64, 18 /* SIGCONT */);
+                        }
+                    }
                 }
             }
             if !prev.is_null() {
@@ -15518,7 +15551,18 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         .map(|(_, _, p)| p.as_str())
                 };
                 if let (Some(p1), Some(p2)) = (find_img(addr1), find_img(addr2)) {
-                    return norm_mapped_path(p1) == norm_mapped_path(p2);
+                    if norm_mapped_path(p1) == norm_mapped_path(p2) {
+                        return true;
+                    }
+                    let l1 = nt_path_to_linux(0, p1);
+                    let l2 = nt_path_to_linux(0, p2);
+                    if l1 == l2 {
+                        return true;
+                    }
+                    if let (Ok(m1), Ok(m2)) = (std::fs::metadata(&l1), std::fs::metadata(&l2)) {
+                        return m1.dev() == m2.dev() && m1.ino() == m2.ino();
+                    }
+                    return false;
                 }
                 let find_view = |a: u64| -> Option<usize> {
                     let au = a as usize;

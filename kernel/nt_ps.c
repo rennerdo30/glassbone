@@ -146,6 +146,7 @@ struct gb_ps_object {
 	struct gb_ps_object *reap_next;
 	bool                 is_process;
 	bool                 pid_hashed;
+	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
 	u32                  session_id; /* processes */
 	u32                  cookie;     /* processes: ProcessCookie */
 	char                *image_path; /* processes: full NT image path */
@@ -1361,6 +1362,36 @@ void gb_ps_set_primary_token(PEPROCESS process, PVOID token)
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	if (old)
 		gb_ob_dereference(old);
+}
+
+bool gb_ps_process_w32_callout_done(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	bool done = false;
+
+	if (!process)
+		return false;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process)
+		done = obj->w32_callout_done;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return done;
+}
+
+void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+
+	if (!process)
+		return;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process)
+		obj->w32_callout_done = done;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
 }
 
 PVOID gb_ps_get_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,

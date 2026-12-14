@@ -80,15 +80,15 @@ fn map_failed() -> *mut c_void {
     usize::MAX as *mut c_void
 }
 
-struct MappedFb {
+pub(crate) struct MappedFb {
     file: File,
-    info: GbFbInfo,
+    pub(crate) info: GbFbInfo,
     ptr: *const u8,
     len: usize,
 }
 
 impl MappedFb {
-    fn open() -> Result<Self, String> {
+    pub(crate) fn open() -> Result<Self, String> {
         let path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
         let file = OpenOptions::new()
             .read(true)
@@ -134,11 +134,11 @@ impl MappedFb {
         })
     }
 
-    fn inject_input(&self, mut ev: GbInputEvent) {
+    pub(crate) fn inject_input(&self, mut ev: GbInputEvent) {
         let _ = unsafe { ioctl(self.file.as_raw_fd(), GLASSBONE_IOC_INJECT_INPUT, &mut ev) };
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -193,17 +193,17 @@ impl Drop for MappedFb {
     }
 }
 
-struct ShmSlot {
-    fd: c_int,
+pub(crate) struct ShmSlot {
+    pub(crate) fd: c_int,
     ptr: *mut u8,
-    len: usize,
-    pool_id: u32,
-    buffer_id: u32,
-    busy: bool,
+    pub(crate) len: usize,
+    pub(crate) pool_id: u32,
+    pub(crate) buffer_id: u32,
+    pub(crate) busy: bool,
 }
 
 impl ShmSlot {
-    fn new(len: usize) -> Result<Self, String> {
+    pub(crate) fn new(len: usize) -> Result<Self, String> {
         let name = c"glassbone-display";
         let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC) };
         if fd < 0 {
@@ -243,7 +243,7 @@ impl ShmSlot {
         })
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
@@ -891,7 +891,7 @@ impl WlClient {
     }
 }
 
-fn evdev_to_ps2_set1(code: u32) -> Option<(u16, bool)> {
+pub(crate) fn evdev_to_ps2_set1(code: u32) -> Option<(u16, bool)> {
     match code {
         1..=88 => Some((code as u16, false)),
         96 => Some((0x1C, true)),  // KPENTER
@@ -930,6 +930,7 @@ fn copy_bgrx_opaque(dst: &mut [u8], src: &[u8]) {
 pub fn cmd_display(args: &[String]) -> Result<(), String> {
     let mut info_only = false;
     let mut once = false;
+    let mut desktop_mode = false;
     let mut dump_ppm: Option<String> = None;
     let mut fps: u32 = 60;
     let mut title = "Glassbone Display".to_string();
@@ -939,6 +940,7 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--info" => info_only = true,
             "--once" => once = true,
+            "--desktop" => desktop_mode = true,
             "--dump-ppm" if i + 1 < args.len() => {
                 dump_ppm = Some(args[i + 1].clone());
                 i += 1;
@@ -983,6 +985,10 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
             fb.info.width, fb.info.height
         );
         return Ok(());
+    }
+
+    if !desktop_mode && let Some(wm) = crate::seamless::WmShm::try_open() {
+        return crate::seamless::run_seamless(&fb, wm, fps, once);
     }
 
     let mut wl = WlClient::connect()?;

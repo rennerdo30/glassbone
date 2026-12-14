@@ -184,6 +184,10 @@ void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void));
 u32  gb_ps_process_session_id(PEPROCESS process);
 void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id);
 
+/* Whether W32 ProcessCallout(create) has run for this process (independent of NtUserProcessConnect). */
+bool gb_ps_process_w32_callout_done(PEPROCESS process);
+void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done);
+
 /* Per-process primary token and per-thread impersonation token (referenced Token objects). */
 PVOID gb_ps_get_primary_token(PEPROCESS process);
 bool  gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token);
