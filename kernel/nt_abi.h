@@ -422,9 +422,9 @@ typedef struct _DEVICE_OBJECT {
 	uint8_t  _nt_reserved[0xE8];
 	PDEVOBJ_EXTENSION DeviceObjectExtension;
 	PVOID    Reserved;
-	/* Glassbone private tail (invisible to drivers) */
-	void    *gb_private;
+	PVOID    _nt_pad_148; /* Windows 11 x64 sizeof(DEVICE_OBJECT) == 0x150 */
 } DEVICE_OBJECT, *PDEVICE_OBJECT;
+_Static_assert(sizeof(DEVICE_OBJECT) == 0x150, "sizeof(DEVICE_OBJECT) == 0x150");
 
 /*
  * Clean-room x86_64 DRIVER_OBJECT matching standard NT 10.0 field offsets:

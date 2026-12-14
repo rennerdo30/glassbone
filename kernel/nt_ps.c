@@ -483,7 +483,8 @@ static void gb_ps_init_thread_body(struct gb_ps_object *thread, struct task_stru
 }
 
 /* The thread object of a task, created on first use; referenced. */
-static struct gb_ps_object *gb_ps_thread_get(struct task_struct *task)
+static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
+						     PEPROCESS owner_proc)
 {
 	struct pid *tid = task_pid(task);
 	struct gb_ps_object *thread, *proc, *existing;
@@ -493,7 +494,15 @@ static struct gb_ps_object *gb_ps_thread_get(struct task_struct *task)
 	if (thread)
 		return thread;
 
-	if (task->flags & PF_KTHREAD) {
+	if (owner_proc) {
+		rcu_read_lock();
+		proc = gb_ps_from_body(owner_proc);
+		if (proc && (!proc->is_process || !refcount_inc_not_zero(&proc->refs)))
+			proc = NULL;
+		rcu_read_unlock();
+		if (!proc)
+			return NULL;
+	} else if (task->flags & PF_KTHREAD) {
 		proc = gb_ps_system;
 		refcount_inc(&proc->refs);
 	} else {
@@ -535,9 +544,23 @@ static struct gb_ps_object *gb_ps_thread_get(struct task_struct *task)
 	return thread;
 }
 
+static struct gb_ps_object *gb_ps_thread_get(struct task_struct *task)
+{
+	return gb_ps_thread_get_in_proc(task, NULL);
+}
+
 PETHREAD gb_ps_reference_thread_of_task(struct task_struct *task)
 {
 	struct gb_ps_object *thread = task ? gb_ps_thread_get(task) : NULL;
+
+	return thread ? (PETHREAD)thread->body : NULL;
+}
+
+PETHREAD gb_ps_reference_thread_of_task_in_process(struct task_struct *task,
+						   PEPROCESS owner_proc)
+{
+	struct gb_ps_object *thread =
+		task ? gb_ps_thread_get_in_proc(task, owner_proc) : NULL;
 
 	return thread ? (PETHREAD)thread->body : NULL;
 }

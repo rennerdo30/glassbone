@@ -1728,19 +1728,24 @@ void gb_section_exit(void)
 {
 	struct gb_sec_view *v, *vtmp;
 	struct gb_sec_sys_view *sv, *svtmp;
+	LIST_HEAD(dead_views);
+	LIST_HEAD(dead_sys_views);
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry_safe(v, vtmp, &gb_sec_views, node) {
+	list_splice_init(&gb_sec_views, &dead_views);
+	list_splice_init(&gb_sec_sys_views, &dead_sys_views);
+	mutex_unlock(&gb_sec_lock);
+
+	list_for_each_entry_safe(v, vtmp, &dead_views, node) {
 		list_del(&v->node);
 		if (v->sec)
 			gb_ob_dereference(v->sec);
 		kfree(v);
 	}
-	list_for_each_entry_safe(sv, svtmp, &gb_sec_sys_views, node) {
+	list_for_each_entry_safe(sv, svtmp, &dead_sys_views, node) {
 		list_del(&sv->node);
 		gb_sec_sys_view_free(sv);
 	}
-	mutex_unlock(&gb_sec_lock);
 
 	gb_mm_section_object_type = NULL;
 }

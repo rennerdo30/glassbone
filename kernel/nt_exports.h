@@ -54,9 +54,13 @@ void *gb_resolve_nt_export(const char *module_name,
 /* The same lookup without logging; NULL when the emulated module lacks the symbol */
 void *gb_lookup_nt_export(const char *module_name, const char *symbol_name);
 
-/* Tracked pool helpers (called by driver_host during unload cleanup) */
-void gb_pool_free_all_for_driver(struct gb_loaded_driver *drv);
-u32  gb_pool_count_for_driver(struct gb_loaded_driver *drv);
+struct vm_area_struct;
+
+/* Tracked pool helpers (called by driver_host / win32k during alloc & unload cleanup) */
+void *gb_nt_pool_alloc(size_t size, u32 tag, bool zero);
+void  gb_nt_pool_free(void *ptr);
+void  gb_pool_free_all_for_driver(struct gb_loaded_driver *drv);
+u32   gb_pool_count_for_driver(struct gb_loaded_driver *drv);
 
 /* UTF-16LE <-> ASCII helpers for NT UNICODE_STRING */
 int gb_utf16_to_ascii(const UNICODE_STRING *ustr, char *dst, size_t dst_size);
@@ -67,5 +71,20 @@ PIRP     gb_nt_alloc_irp(CCHAR stack_size);
 void     gb_nt_free_irp(PIRP irp);
 NTSTATUS gb_nt_call_driver(PDEVICE_OBJECT dev_obj, PIRP irp);
 void     gb_nt_complete_request(PIRP irp, CCHAR priority_boost);
+
+/* PnP notification & property store helpers */
+NTSTATUS gb_pnp_unregister_notification(PVOID entry);
+NTSTATUS gb_pnp_get_dev_prop(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG size,
+			     PVOID data, PULONG req_sz, PULONG type);
+NTSTATUS gb_pnp_set_dev_prop(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG type,
+			     ULONG size, PVOID data);
+NTSTATUS gb_pnp_get_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG size,
+			       PVOID data, PULONG req_sz, PULONG type);
+NTSTATUS gb_pnp_set_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG type,
+			       ULONG size, PVOID data);
+
+/* Zero-copy kernel GOP boot framebuffer UAPI helpers */
+void gb_nt_boot_fb_info(struct gb_fb_info *out);
+int  gb_nt_boot_fb_mmap(struct vm_area_struct *vma);
 
 #endif /* _GLASSBONE_NT_EXPORTS_H */

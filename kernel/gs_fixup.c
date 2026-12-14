@@ -22,24 +22,28 @@
 #include "nt_ps.h"
 #include "pe_loader.h"
 
-/* The two reads that are bound */
+/* The three KPCR reads that are bound */
 #define GB_GS_KPCR_CURRENT_THREAD 0x188U /* KPCR.Prcb.CurrentThread */
 #define GB_GS_KPCR_USED_SELF      0x30U  /* KPCR.Used_Self: the user TEB */
+#define GB_GS_KPCR_CPU_NUMBER     0x1A4U /* KPCR.Prcb.Number (KeGetCurrentProcessorNumber) */
 
 enum gb_gs_kind {
 	GB_GS_KIND_THREAD,
 	GB_GS_KIND_TEB,
+	GB_GS_KIND_CPU,
 	GB_GS_KIND_COUNT,
 };
 
-/* Instruction encoding of `mov r64, gs:[disp32]` */
+/* Instruction encoding of `mov r64/r32, gs:[disp32]` */
 #define GB_GS_PREFIX          0x65
+#define GB_GS_REX_BASE        0x40
 #define GB_GS_REX_W           0x48
 #define GB_GS_REX_R           0x04
 #define GB_GS_OPCODE_MOV_LOAD 0x8B
 #define GB_GS_MODRM_SIB_MASK  0xC7 /* mod and rm bits */
 #define GB_GS_MODRM_SIB       0x04 /* mod 00, rm 100: a SIB byte follows */
 #define GB_GS_SIB_DISP32_ONLY 0x25 /* no index, no base: disp32 */
+#define GB_GS_MIN_INSN_LEN    8
 #define GB_GS_INSN_LEN        9
 #define GB_GS_REG_RSP         4
 
@@ -74,6 +78,11 @@ static u64 gb_gs_current_teb(void)
 	if (!thread)
 		return 0;
 	return *(u64 *)gb_ps_field(thread, gb_ps_layout.kthread_teb);
+}
+
+static u64 gb_gs_current_cpu(void)
+{
+	return (u64)raw_smp_processor_id();
 }
 
 static u8 *gb_gs_emit(u8 *p, const u8 *bytes, size_t n)
@@ -156,31 +165,67 @@ static u8 *gb_gs_stub(u8 *stubs, enum gb_gs_kind kind, u8 reg)
 	return stubs + ((size_t)kind * GB_GS_REGS + reg) * GB_GS_STUB_SIZE;
 }
 
-/* Decodes a GS read at p; returns its kind or GB_GS_KIND_COUNT. */
-static enum gb_gs_kind gb_gs_match(const u8 *p, u8 *reg)
+/* Decodes a GS read at p (remaining bytes = avail); returns its kind or GB_GS_KIND_COUNT. */
+static enum gb_gs_kind gb_gs_match(const u8 *p, u32 avail, u8 *reg, u32 *insn_len)
 {
 	u32 disp;
 
-	if (p[0] != GB_GS_PREFIX || (p[1] & ~GB_GS_REX_R) != GB_GS_REX_W ||
+	if (avail < GB_GS_MIN_INSN_LEN || p[0] != GB_GS_PREFIX)
+		return GB_GS_KIND_COUNT;
+
+	/* 8-byte 32-bit load: 65 8B /r 25 disp32 (regs 0..7) */
+	if (p[1] == GB_GS_OPCODE_MOV_LOAD &&
+	    (p[2] & GB_GS_MODRM_SIB_MASK) == GB_GS_MODRM_SIB &&
+	    p[3] == GB_GS_SIB_DISP32_ONLY) {
+		memcpy(&disp, p + 4, sizeof(disp));
+		if (disp == GB_GS_KPCR_CPU_NUMBER) {
+			*reg = (p[2] >> 3) & 7;
+			*insn_len = 8;
+			return GB_GS_KIND_CPU;
+		}
+		return GB_GS_KIND_COUNT;
+	}
+
+	/* 9-byte REX load: 65 REX 8B /r 25 disp32 */
+	if (avail < GB_GS_INSN_LEN)
+		return GB_GS_KIND_COUNT;
+	if ((p[1] & ~GB_GS_REX_R) == GB_GS_REX_BASE &&
+	    p[2] == GB_GS_OPCODE_MOV_LOAD &&
+	    (p[3] & GB_GS_MODRM_SIB_MASK) == GB_GS_MODRM_SIB &&
+	    p[4] == GB_GS_SIB_DISP32_ONLY) {
+		memcpy(&disp, p + 5, sizeof(disp));
+		if (disp == GB_GS_KPCR_CPU_NUMBER) {
+			*reg = ((p[3] >> 3) & 7) | ((p[1] & GB_GS_REX_R) ? 8 : 0);
+			*insn_len = 9;
+			return GB_GS_KIND_CPU;
+		}
+		return GB_GS_KIND_COUNT;
+	}
+	if ((p[1] & ~GB_GS_REX_R) != GB_GS_REX_W ||
 	    p[2] != GB_GS_OPCODE_MOV_LOAD || (p[3] & GB_GS_MODRM_SIB_MASK) != GB_GS_MODRM_SIB ||
 	    p[4] != GB_GS_SIB_DISP32_ONLY)
 		return GB_GS_KIND_COUNT;
 	memcpy(&disp, p + 5, sizeof(disp));
 	*reg = ((p[3] >> 3) & 7) | ((p[1] & GB_GS_REX_R) ? 8 : 0);
+	*insn_len = 9;
 	if (disp == GB_GS_KPCR_CURRENT_THREAD)
 		return GB_GS_KIND_THREAD;
 	if (disp == GB_GS_KPCR_USED_SELF)
 		return GB_GS_KIND_TEB;
+	if (disp == GB_GS_KPCR_CPU_NUMBER)
+		return GB_GS_KIND_CPU;
 	return GB_GS_KIND_COUNT;
 }
 
 int gb_gs_fixup_image(u8 *base, u32 image_size, u8 *stubs, const char *name)
 {
-	/* 4-byte NOP: nop dword [rax+0] */
+	/* 3-byte NOP: nop dword [rax]; 4-byte NOP: nop dword [rax+0] */
+	static const u8 nop3[] = { 0x0F, 0x1F, 0x00 };
 	static const u8 nop4[] = { 0x0F, 0x1F, 0x40, 0x00 };
 	static u64 (*const helpers[GB_GS_KIND_COUNT])(void) = {
 		[GB_GS_KIND_THREAD] = gb_gs_current_thread,
 		[GB_GS_KIND_TEB] = gb_gs_current_teb,
+		[GB_GS_KIND_CPU] = gb_gs_current_cpu,
 	};
 	const struct pe_dos_header *dos = (const struct pe_dos_header *)base;
 	const struct pe_file_header *fh =
@@ -207,14 +252,15 @@ int gb_gs_fixup_image(u8 *base, u32 image_size, u8 *stubs, const char *name)
 		if (!(secs[i].Characteristics & PE_SCN_MEM_EXECUTE) || start >= image_size)
 			continue;
 		size = min(size, image_size - start);
-		for (off = 0; off + GB_GS_INSN_LEN <= size; off++) {
+		for (off = 0; off + GB_GS_MIN_INSN_LEN <= size; off++) {
 			u8 *insn = base + start + off;
 			enum gb_gs_kind k;
 			u8 dst;
+			u32 ilen = 0;
 			s64 rel;
 			s32 rel32;
 
-			k = gb_gs_match(insn, &dst);
+			k = gb_gs_match(insn, size - off, &dst, &ilen);
 			if (k == GB_GS_KIND_COUNT)
 				continue;
 			if (dst == GB_GS_REG_RSP) {
@@ -228,13 +274,16 @@ int gb_gs_fixup_image(u8 *base, u32 image_size, u8 *stubs, const char *name)
 			rel32 = (s32)rel;
 			insn[0] = X86_CALL_REL32;
 			memcpy(insn + 1, &rel32, sizeof(rel32));
-			memcpy(insn + X86_CALL_LEN, nop4, sizeof(nop4));
+			if (ilen == 8)
+				memcpy(insn + X86_CALL_LEN, nop3, sizeof(nop3));
+			else
+				memcpy(insn + X86_CALL_LEN, nop4, sizeof(nop4));
 			counts[k]++;
-			off += GB_GS_INSN_LEN - 1;
+			off += ilen - 1;
 		}
 	}
-	if (counts[GB_GS_KIND_THREAD] || counts[GB_GS_KIND_TEB])
-		pr_info("glassbone: %s: bound %u KTHREAD and %u TEB reads\n", name,
-			counts[GB_GS_KIND_THREAD], counts[GB_GS_KIND_TEB]);
-	return (int)(counts[GB_GS_KIND_THREAD] + counts[GB_GS_KIND_TEB]);
+	if (counts[GB_GS_KIND_THREAD] || counts[GB_GS_KIND_TEB] || counts[GB_GS_KIND_CPU])
+		pr_info("glassbone: %s: bound %u KTHREAD, %u TEB, %u CPU reads\n", name,
+			counts[GB_GS_KIND_THREAD], counts[GB_GS_KIND_TEB], counts[GB_GS_KIND_CPU]);
+	return (int)(counts[GB_GS_KIND_THREAD] + counts[GB_GS_KIND_TEB] + counts[GB_GS_KIND_CPU]);
 }

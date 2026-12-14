@@ -37,11 +37,15 @@ struct gb_nt_symlink {
 	char                      dev_name[GLASSBONE_MAX_NAME];
 };
 
+struct page;
+
 struct gb_loaded_driver {
 	struct list_head   list;
 	u32                id;
 	char               name[GLASSBONE_MAX_NAME];
 	void              *image_base;
+	struct page      **image_pages;
+	size_t             image_nr_pages;
 	u32                image_size;
 	u32                entry_rva;
 	u32                exception_rva;
@@ -98,6 +102,8 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 
 /* A 32-bit field of KUSER_SHARED_DATA; 0 when the page does not exist */
 u32 gb_kuser_read_u32(u32 offset);
+void gb_kuser_set_active_console_id(u32 session_id);
+NTSTATUS gb_host_ensure_win32k_session(u32 session_id);
 
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
@@ -105,6 +111,8 @@ bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size,
 PVOID gb_host_find_image_base_for_ptr(PVOID ptr);
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);
 bool gb_host_pdo_service_name(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
+bool gb_host_child_pdo_hwids(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
+void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type);
 
 /* 16-byte stack-aligned Windows x64 (ms_abi) Ring-0 call trampolines (win64_call.S) */
 u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);

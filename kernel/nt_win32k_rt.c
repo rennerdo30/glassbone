@@ -172,7 +172,7 @@ static NTSTATUS gb_w32_invoke_callout(u32 callout_id, PVOID object, u32 flags)
 	if (!callout_fn)
 		return STATUS_NOT_SUPPORTED;
 	memset(&params, 0, sizeof(params));
-	params.state = 2; /* current session */
+	params.state = 0; /* current session (1=explicit session, 2=broadcast all sessions) */
 	params.object = object;
 	params.flags = flags;
 	cargs[0] = 0;
@@ -221,7 +221,7 @@ NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID acce
 		return STATUS_NOT_SUPPORTED;
 	memset(&params, 0, sizeof(params));
 	memset(dummy_as, 0, sizeof(dummy_as));
-	params.state = 2;
+	params.state = 0; /* current session */
 	params.parse_object = parse_obj;
 	params.object_type = obj_type;
 	params.access_state = access_state ? access_state : (PVOID)dummy_as;
@@ -260,11 +260,10 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 		return STATUS_SUCCESS;
 
 	if (!w32p) {
+		st = gb_host_ensure_win32k_session(gb_ps_process_session_id(proc));
+		if (!NT_SUCCESS(st))
+			return st;
 		mutex_lock(&gb_w32_gui_conv_lock);
-		/* Align interactive GUI processes onto the initialized win32k session (Session 0). */
-		if (gb_ps_process_session_id(proc) != GB_PS_SYSTEM_SESSION)
-			gb_ps_set_process_session_id(proc, GB_PS_SYSTEM_SESSION);
-
 		w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
 		if (!w32p) {
 			st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
@@ -442,6 +441,30 @@ bool gb_w32_current_frame_aborted(void)
 	return false;
 }
 
+static void gb_w32_maybe_flush_gdi_batch(void)
+{
+	PETHREAD thr = gb_ps_current_thread();
+	u64 teb;
+	u32 batch_cnt = 0;
+
+	if (!thr)
+		return;
+	if (!READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)))
+		return;
+	teb = READ_ONCE(*(u64 *)gb_ps_field(thr, gb_ps_layout.kthread_teb));
+	if (teb < 0x10000ULL || teb + 0x1744ULL >= TASK_SIZE_MAX)
+		return;
+	/*
+	 * Matches ntoskrnl!KiSystemCall64: on every Win32k syscall entry, if
+	 * TEB->GdiBatchCount (TEB+0x1740) is non-zero, flush the queued
+	 * user-mode GDI batch via W32CalloutDispatch(7) (GdiFlushUserBatch)
+	 * before dispatching the syscall itself.
+	 */
+	if (get_user(batch_cnt, (u32 __user *)(uintptr_t)(teb + 0x1740ULL)) == 0 &&
+	    batch_cnt != 0U)
+		(void)gb_w32_invoke_callout(7, NULL, 0);
+}
+
 static int gb_w32_worker_fn(void *arg)
 {
 	struct gb_w32_worker *w = arg;
@@ -468,10 +491,12 @@ static int gb_w32_worker_fn(void *arg)
 		kthread_use_mm(frame->caller_mm);
 
 		st = gb_w32_ensure_gui_thread();
-		if (!NT_SUCCESS(st))
+		if (!NT_SUCCESS(st)) {
 			ret = (u64)(u32)st;
-		else
+		} else {
+			gb_w32_maybe_flush_gdi_batch();
 			ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
+		}
 
 		kthread_unuse_mm(frame->caller_mm);
 		gb_ps_clear_kthread_alias(current);
@@ -558,7 +583,7 @@ static void gb_w32_abort_frames_for_tgid(pid_t tgid, bool all)
 	}
 }
 
-static void gb_w32_workers_shutdown(void)
+void gb_w32_workers_shutdown(void)
 {
 	struct gb_w32_worker *w, *tmp;
 	LIST_HEAD(workers);
@@ -737,6 +762,7 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 			req->ret = (u64)(u32)st;
 			return 0;
 		}
+		gb_w32_maybe_flush_gdi_batch();
 		req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
 	}
 

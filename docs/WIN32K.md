@@ -94,4 +94,27 @@ the real drivers of the set.
    `PostMessageW`/`GetMessageW`/`DispatchMessageW`/`PostQuitMessage`, `DestroyWindow`
    (`WM_DESTROY`), all 13 `samples/*_services` suites, 2x live 7/7 Windows 11 service chains,
    and clean `rmmod glassbone` with zero warnings or kernel oopses.
-5. **Next** — Display output: dxgkrnl + display driver, presented on Wayland.
+5. **Done** — Full 19-driver Win32k + WDDM display closure (`cng.sys`, `win32k.sys`,
+   `win32kbase.sys`, `win32kfull.sys`, `win32kbase_rs.sys`, `dxgkrnl.sys`, `dxgmms2.sys`,
+   `cdd.dll`, `WdfLdr.sys`, `Wdf01000.sys`, `CEA.sys`, `monitor.sys`, `BasicDisplay.sys`,
+   `BasicRender.sys`) with authentic PnP `IRP_MN_DEVICE_ENUMERATED` (`0x19`) child PDO
+   bring-up, `BasicDisplay.sys` + `monitor.sys` + `cdd.dll` attached to a `1280x720x32`
+   (`B8G8R8X8`) kernel framebuffer (`QueryDisplayConfig`: `paths=1 modes=2 flags=0x1`,
+   `1280x720@64Hz 32bpp`, `GetSystemMetrics` `1280x720`, `ScreenDC` `1280x720x32`),
+   `ZwManagePartition` class 0 real RAM backing, `PsCreateSystemThread` `ProcessHandle`
+   session targeting, `ObReferenceObjectByName` K2 object-manager lookup, authentic
+   `\Sessions\1\BaseNamedObjects` / `\Sessions\BNOLINKS` (`Global`/`Local`/`Session`)
+   kernel symlinks, `RTL_USER_PROCESS_PARAMETERS.DesktopInfo` (`WinSta0\Default`)
+   propagation in `gbexec` for multi-process Session 1 apps, and `GdiFlushUserBatch` (`W32CalloutDispatch` callout `7` when `TEB->GdiBatchCount` at
+   `TEB+0x1740` is non-zero, matching `ntoskrnl!KiSystemCall64`) so batched GDI drawing
+   flushes cleanly. Zero-copy framebuffer UAPI (`GLASSBONE_IOC_GET_FB_INFO` + `/dev/glassbone`
+   `.mmap`) and zero-dependency pure-Rust Wayland presenter (`gbctl display [--info | --dump-ppm | --once]`)
+   presenting live unmodified Windows 11 `WS_OVERLAPPEDWINDOW` + `WM_PAINT` output on KDE
+   Plasma Wayland with opaque `XRGB8888` conversion. Verified live on Linux 7.3.8: visual
+   KDE Plasma Wayland capture with pixel-exact multi-color `WM_PAINT` `FillRect` bars and
+   Windows window chrome, `cargo fmt`/`clippy`/`test`, all 13 `samples/*_services` suites,
+   Milestone 4 (`test_user32.exe`, `test_win32k_window.exe`) + Milestone 5 (`probe_disp.exe`,
+   `m5_demo3.exe`, `gbctl display --once`), 2x live 7/7 Windows 11 service chains, and clean
+   `rmmod glassbone` with zero warnings or kernel oopses.
+6. **Next** — Interactive Wayland keyboard/pointer input into `RawInputThread`, `winlogon.exe`
+   + UMFD `fontdrvhost.exe` text rasterization, and retiring legacy `gbexec` GUI bridges.

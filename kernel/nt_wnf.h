@@ -11,5 +11,7 @@
 
 int  gb_wnf_init(void);
 void gb_wnf_exit(void);
+NTSTATUS gb_wnf_query_kernel(const u64 *state_name, u64 explicit_scope,
+			     u32 *change_stamp, void *buf, u32 *buf_size);
 
 #endif /* _GLASSBONE_NT_WNF_H */

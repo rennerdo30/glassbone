@@ -13,6 +13,7 @@
 int  gb_win32k_exports_init(void);
 void gb_win32k_exports_exit(void);
 void gb_win32k_kwnf_exit(void);
+void gb_w32_workers_shutdown(void);
 
 /* Real Win32k Object Manager types */
 extern POBJECT_TYPE gb_ex_window_station_type;

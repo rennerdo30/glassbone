@@ -8,8 +8,8 @@
 
 #include <linux/types.h>
 
-/* Every image allocation carries one page of stubs behind SizeOfImage. */
-#define GB_GS_STUB_AREA_SIZE PAGE_SIZE
+/* Every image allocation carries two pages of stubs behind SizeOfImage. */
+#define GB_GS_STUB_AREA_SIZE (2 * PAGE_SIZE)
 
 /*
  * Rewrites the GS reads in the executable sections of a mapped, writable

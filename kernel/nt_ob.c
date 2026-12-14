@@ -298,7 +298,11 @@ static void gb_ob_delete_work(struct work_struct *work)
 
 void gb_ob_reference(PVOID object)
 {
+	if (!object)
+		return;
 	if (gb_ps_reference(object))
+		return;
+	if (!gb_ob_is_object(object))
 		return;
 	atomic64_inc(gb_ob_pointers(gb_ob_of(object)));
 }
@@ -308,7 +312,11 @@ void gb_ob_dereference(PVOID object)
 {
 	struct gb_ob_object *o;
 
+	if (!object)
+		return;
 	if (gb_ps_dereference(object))
+		return;
+	if (!gb_ob_is_object(object))
 		return;
 	o = gb_ob_of(object);
 	if (!atomic64_dec_and_test(gb_ob_pointers(o)))
@@ -1209,6 +1217,97 @@ out:
 	return st;
 }
 
+/* Kernel-mode ObDuplicateObject(SourceProcess, SourceHandle, TargetProcess, ...) */
+NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
+				PEPROCESS dst_proc, PHANDLE dst_h,
+				ACCESS_MASK access, ULONG attrs,
+				ULONG options, KPROCESSOR_MODE prev_mode)
+{
+	struct gb_ob_handle_table *st_table, *t = NULL;
+	struct gb_ob_type_rec *rec;
+	ACCESS_MASK granted = 0;
+	PVOID object = NULL, open;
+	size_t index;
+	s64 handles;
+	NTSTATUS st;
+
+	if (dst_h)
+		*dst_h = NULL;
+	if (!src_proc)
+		src_proc = gb_ps_current_process();
+	if (!src_proc)
+		return STATUS_INVALID_PARAMETER;
+
+	if (gb_ob_is_kernel_handle(src_h))
+		st_table = gb_ob_kernel_table;
+	else
+		st_table = gb_ob_process_table(src_proc);
+	if (!st_table)
+		return STATUS_INVALID_HANDLE;
+
+	st = gb_ob_table_reference(st_table, src_h, &object, &granted);
+	if (st)
+		return st;
+
+	if (!dst_proc) {
+		if (options & GB_DUPLICATE_CLOSE_SOURCE)
+			gb_ob_table_close(st_table, src_proc, src_h);
+		gb_ob_dereference(object);
+		return STATUS_SUCCESS;
+	}
+
+	if (!dst_h) {
+		gb_ob_dereference(object);
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	if (prev_mode == KernelMode && (attrs & GB_OBJ_KERNEL_HANDLE))
+		t = gb_ob_kernel_table;
+	else
+		t = gb_ob_process_table(dst_proc);
+	if (!t) {
+		gb_ob_dereference(object);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	rec = gb_ob_rec_any(object);
+	if (!(options & GB_DUPLICATE_SAME_ACCESS)) {
+		granted = access;
+		if (rec->body && gb_ob_init_of(rec)->GenericMapping[3])
+			granted = gb_ob_map_generic(gb_ob_init_of(rec), granted);
+	}
+	handles = atomic64_inc_return(gb_ob_handles_any(object));
+	open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
+	if (open) {
+		u64 acc = granted;
+
+		st = (NTSTATUS)gb_win64_call6(open, GB_OB_DUPLICATE_HANDLE,
+					      (u64)prev_mode,
+					      (u64)(uintptr_t)dst_proc,
+					      (u64)(uintptr_t)object,
+					      (u64)(uintptr_t)&acc,
+					      (u64)handles);
+		if (st < 0) {
+			atomic64_dec(gb_ob_handles_any(object));
+			gb_ob_dereference(object);
+			return st;
+		}
+	}
+
+	/* The reference from gb_ob_table_reference moves into the new table entry. */
+	st = gb_ob_table_add(t, object, granted, attrs & GB_OBJ_INHERIT, &index);
+	if (st) {
+		atomic64_dec(gb_ob_handles_any(object));
+		gb_ob_dereference(object);
+		return st;
+	}
+	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
+	*dst_h = gb_ob_handle_value(index, t == gb_ob_kernel_table);
+	if (options & GB_DUPLICATE_CLOSE_SOURCE)
+		gb_ob_table_close(st_table, src_proc, src_h);
+	return STATUS_SUCCESS;
+}
+
 /* GLASSBONE_IOC_HANDLE: gbexec's view of its process's handle table. */
 int gb_ob_handle_ioctl(struct gb_handle_op *op)
 {
@@ -1604,8 +1703,9 @@ int gb_ob_init(void)
 {
 	static const WCHAR *const dirs[] = {
 		L"\\Device", L"\\Driver", L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
-		L"\\Callback", L"\\Security", L"\\ArcName", L"\\Sessions", L"\\BaseNamedObjects",
-		L"\\UMDFCommunicationPorts",
+		L"\\Callback", L"\\Security", L"\\ArcName", L"\\Sessions", L"\\Sessions\\1",
+		L"\\Sessions\\1\\BaseNamedObjects", L"\\Sessions\\BNOLINKS",
+		L"\\BaseNamedObjects", L"\\UMDFCommunicationPorts",
 	};
 	struct gb_ob_native_procs dir_procs = { 0 };
 	struct gb_ob_object *root;
@@ -1650,7 +1750,15 @@ int gb_ob_init(void)
 	if (gb_ob_make_link(L"\\??", L"\\GLOBAL??") ||
 	    gb_ob_make_link(L"\\DosDevices", L"\\??") ||
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
-	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1"))
+	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\BaseNamedObjects\\Session", L"\\Sessions\\BNOLINKS") ||
+	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Local", L"\\Sessions\\1\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Session", L"\\Sessions\\BNOLINKS") ||
+	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\0", L"\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\1", L"\\Sessions\\1\\BaseNamedObjects"))
 		goto nomem;
 	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
 	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &dir_procs,

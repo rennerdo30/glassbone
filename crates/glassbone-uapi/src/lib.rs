@@ -255,6 +255,19 @@ pub struct GbW32CallbackReturn {
     pub cb_in_len: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbFbInfo {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub size: u64,
+    pub phys_addr: u64,
+    pub active: u32,
+    pub reserved: u32,
+}
+
 pub const GLASSBONE_IOC_W32_SYSCALL: u64 = ioc(
     IOC_READ | IOC_WRITE,
     b'G',
@@ -268,6 +281,9 @@ pub const GLASSBONE_IOC_W32_CALLBACK_RETURN: u64 = ioc(
     13,
     core::mem::size_of::<GbW32CallbackReturn>(),
 );
+
+pub const GLASSBONE_IOC_GET_FB_INFO: u64 =
+    ioc(IOC_READ, b'G', 14, core::mem::size_of::<GbFbInfo>());
 
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
@@ -532,6 +548,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
         assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);
+        assert_eq!(core::mem::size_of::<GbFbInfo>(), 40);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);
         assert_eq!(core::mem::size_of::<IoStatusBlock>(), 16);
         assert_eq!(core::mem::size_of::<ObjectAttributes>(), 48);

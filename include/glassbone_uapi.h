@@ -277,6 +277,21 @@ struct gb_boot {
 	__u32 records_imported;                      /* out: from import_journal */
 };
 
+/*
+ * Kernel GOP boot framebuffer geometry for zero-copy /dev/glassbone mmap
+ * display presentation (B8G8R8X8 / WL_SHM_FORMAT_XRGB8888).
+ */
+struct gb_fb_info {
+	__u32 width;       /* out: pixels wide (1280) */
+	__u32 height;      /* out: pixels high (720) */
+	__u32 stride;      /* out: bytes per scanline (width * 4) */
+	__u32 format;      /* out: NT SystemPixelFormat (4 = B8G8R8X8) */
+	__u64 size;        /* out: total mapped framebuffer bytes */
+	__u64 phys_addr;   /* out: virtual GOP physical address */
+	__u32 active;      /* out: 1 once backing framebuffer is allocated */
+	__u32 reserved;
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER       _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS        _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -290,5 +305,6 @@ struct gb_boot {
 #define GLASSBONE_IOC_BOOT                _IOWR(GLASSBONE_IOC_MAGIC, 11, struct gb_boot)
 #define GLASSBONE_IOC_W32_SYSCALL         _IOWR(GLASSBONE_IOC_MAGIC, 12, struct gb_w32_syscall)
 #define GLASSBONE_IOC_W32_CALLBACK_RETURN _IOWR(GLASSBONE_IOC_MAGIC, 13, struct gb_w32_callback_return)
+#define GLASSBONE_IOC_GET_FB_INFO         _IOR(GLASSBONE_IOC_MAGIC,  14, struct gb_fb_info)
 
 #endif /* _GLASSBONE_UAPI_H */

@@ -363,6 +363,40 @@ NTSTATUS gb_svc_NtQueryWnfStateData(const u64 *a)
 	return st;
 }
 
+/* Kernel-mode ZwQueryWnfStateData helper (kernel pointers, no copy_from/to_user) */
+NTSTATUS gb_wnf_query_kernel(const u64 *state_name, u64 explicit_scope,
+			     u32 *change_stamp, void *buf, u32 *buf_size)
+{
+	u64 name, scope_key;
+	u32 caller_cap = buf_size ? *buf_size : 0;
+	u32 out_stamp = 0, out_len = 0;
+	struct gb_wnf_entry *e;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!state_name)
+		return STATUS_INVALID_PARAMETER;
+	name = *state_name;
+	scope_key = gb_wnf_scope_key(name, explicit_scope);
+
+	mutex_lock(&gb_wnf_lock);
+	e = gb_wnf_find_locked(name, scope_key);
+	if (e && e->has_data) {
+		out_stamp = e->change_stamp;
+		out_len = e->data_len;
+		if (buf && caller_cap >= out_len && out_len > 0)
+			memcpy(buf, e->data, out_len);
+		else if (out_len > 0 && (!buf || caller_cap < out_len))
+			st = STATUS_BUFFER_TOO_SMALL;
+	}
+	mutex_unlock(&gb_wnf_lock);
+
+	if (change_stamp)
+		*change_stamp = out_stamp;
+	if (buf_size)
+		*buf_size = out_len;
+	return st;
+}
+
 /*
  * NtUpdateWnfStateData(PCWNF_STATE_NAME StateName, PVOID Buffer, ULONG Length,
  *                      PCWNF_TYPE_ID TypeId, PVOID ExplicitScope,

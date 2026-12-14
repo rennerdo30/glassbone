@@ -81,6 +81,10 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
 				   ACCESS_MASK *granted);
 NTSTATUS gb_ob_close_handle(HANDLE handle);
+NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
+				PEPROCESS dst_proc, PHANDLE dst_h,
+				ACCESS_MASK access, ULONG attrs,
+				ULONG options, KPROCESSOR_MODE prev_mode);
 bool     gb_ob_find_handle_for_object(PEPROCESS process, PVOID object, POBJECT_TYPE type,
 				      ULONG match_attrs, ACCESS_MASK match_access,
 				      PHANDLE out_handle);

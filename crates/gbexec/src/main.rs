@@ -3396,6 +3396,24 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         write_ustr(0x50, 0x1400, "C:\\Windows\\System32;C:\\Windows"); // DllPath
         write_ustr(0x60, 0x1800, &exe_win); // ImagePathName
         write_ustr(0x70, 0x1C00, &cmdline); // CommandLine
+        write_ustr(0xB0, 0xE000, &exe_win); // WindowTitle
+        let desktop_info = env::var("GLASSBONE_WIN_DESKTOP")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let is_session0 = env::var("GLASSBONE_SESSION_ID")
+                    .ok()
+                    .map(|s| s.trim() == "0")
+                    .unwrap_or(false);
+                if is_session0 {
+                    None
+                } else {
+                    Some("WinSta0\\Default".to_string())
+                }
+            });
+        if let Some(ref desk) = desktop_info {
+            write_ustr(0xC0, 0xF000, desk); // DesktopInfo
+        }
 
         // UTF-16LE environment block (inherit parent Windows environment when spawned via NtCreateUserProcess)
         let mut epos = 0usize;
@@ -3434,12 +3452,26 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
             let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Local/Temp"));
             let _ = std::fs::create_dir_all(format!("{prof_linux}/AppData/Roaming"));
             let prof_win = format!("Z:{}", prof_linux.replace('/', "\\"));
+            let win_username = env::var("USERNAME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let is_sys = env::var("GLASSBONE_TOKEN")
+                        .ok()
+                        .map(|s| s.eq_ignore_ascii_case("system"))
+                        .unwrap_or(false);
+                    if is_sys {
+                        "SYSTEM".to_string()
+                    } else {
+                        "glassbone".to_string()
+                    }
+                });
             let mut env_entries = vec![
                 String::from("SystemRoot=C:\\Windows"),
                 String::from("windir=C:\\Windows"),
                 String::from("SystemDrive=C:"),
                 String::from("COMPUTERNAME=GLASSBONE"),
-                String::from("USERNAME=glassbone"),
+                format!("USERNAME={win_username}"),
                 format!("USERPROFILE={prof_win}"),
                 format!("LOCALAPPDATA={prof_win}\\AppData\\Local"),
                 format!("APPDATA={prof_win}\\AppData\\Roaming"),
@@ -4517,6 +4549,24 @@ fn main() -> ExitCode {
                     write_ustr32(0x30, 0x1400, "C:\\Windows\\SysWOW64;C:\\Windows"); // DllPath
                     write_ustr32(0x38, 0x1800, &exe_win32); // ImagePathName
                     write_ustr32(0x40, 0x1C00, &cmdline32); // CommandLine
+                    write_ustr32(0x70, 0xE000, &exe_win32); // WindowTitle
+                    let desktop_info32 = env::var("GLASSBONE_WIN_DESKTOP")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let is_session0 = env::var("GLASSBONE_SESSION_ID")
+                                .ok()
+                                .map(|s| s.trim() == "0")
+                                .unwrap_or(false);
+                            if is_session0 {
+                                None
+                            } else {
+                                Some("WinSta0\\Default".to_string())
+                            }
+                        });
+                    if let Some(ref desk) = desktop_info32 {
+                        write_ustr32(0x78, 0xF000, desk); // DesktopInfo
+                    }
                     let env64_ptr = r64(r64(peb, 0x20) as *const u8, 0x80) as *const u8;
                     let env64_sz = (r64(r64(peb, 0x20) as *const u8, 0x3F0) as usize).min(0xFFFC);
                     if !env64_ptr.is_null() && env64_sz >= 4 {

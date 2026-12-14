@@ -1,5 +1,6 @@
 //! `gbctl`: Rust control CLI for Glassbone (`/dev/glassbone` + `binfmt_misc`).
 
+mod display;
 mod sysimage;
 
 use glassbone_uapi::{
@@ -30,6 +31,7 @@ fn usage(prog: &str) {
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
+         \x20 {prog} display [--info | --dump-ppm <file.ppm> | --once] [--fps N] [--title <str>]\n\
          \x20 {prog} register-binfmt <path-to-gbexec>\n\
          \x20 {prog} unregister-binfmt"
     );
@@ -416,6 +418,7 @@ fn main() -> ExitCode {
                 .collect();
             sysimage::cmd_load_system_image(&args[2], &args[3], &with)
         }
+        "display" => display::cmd_display(&args[2..]),
         "register-binfmt" if args.len() >= 3 => cmd_register_binfmt(&args[2]),
         "unregister-binfmt" => cmd_unregister_binfmt(),
         _ => {

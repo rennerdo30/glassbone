@@ -119,6 +119,8 @@ PEPROCESS gb_ps_process_of_task(struct task_struct *task);
 PETHREAD  gb_ps_lookup_thread(HANDLE thread_id);
 PEPROCESS gb_ps_lookup_process(HANDLE process_id);
 PETHREAD  gb_ps_reference_thread_of_task(struct task_struct *task);
+PETHREAD  gb_ps_reference_thread_of_task_in_process(struct task_struct *task,
+						    PEPROCESS owner_proc);
 PEPROCESS gb_ps_reference_process_of_task(struct task_struct *task);
 
 /* Classification of arbitrary pointers (only objects this module created). */
@@ -164,6 +166,7 @@ void      gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status);
 NTSTATUS  gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status);
 u32       gb_ps_process_cookie(PEPROCESS process);
 size_t    gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap);
+NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
 

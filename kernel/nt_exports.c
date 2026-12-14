@@ -106,6 +106,7 @@ static ULONG     gb_init_safe_boot_mode;
 /* ---------------- Global Subsystems & Tracking Registries ---------------- */
 
 static struct workqueue_struct *gb_dpc_wq;
+static struct workqueue_struct *gb_work_wq;
 
 /* Per-CPU logical IRQL state (kept non-atomic-safe for sleeping helpers) */
 static DEFINE_PER_CPU(KIRQL, gb_cpu_irql);
@@ -121,6 +122,7 @@ enum gb_khandle_kind {
 	GB_KHND_REGKEY,
 	GB_KHND_EVENT,
 	GB_KHND_SECTION,
+	GB_KHND_DEVFILE,
 };
 
 /* Bookkeeping of a PsCreateSystemThread thread; drivers see its ETHREAD. */
@@ -183,8 +185,14 @@ struct gb_mdl_ext {
 	bool             vmapped;
 };
 
+struct gb_alloc_mdl {
+	struct list_head list;
+	PMDL             mdl;
+};
+
 static DEFINE_SPINLOCK(gb_mdl_lock);
 static LIST_HEAD(gb_mdl_exts);
+static LIST_HEAD(gb_alloc_mdls);
 
 /* Tracked ERESOURCE locks with NT-authentic owner, recursive, and cross-thread release semantics */
 #define GB_ERES_MAX_SHARED 32
@@ -1221,6 +1229,16 @@ static void NTAPI nt_ExFreeToNPagedLookasideList(PNPAGED_LOOKASIDE_LIST lookasid
 	nt_ExFreePool(entry);
 }
 
+void *gb_nt_pool_alloc(size_t size, u32 tag, bool zero)
+{
+	return gb_pool_alloc_common(size, tag, zero);
+}
+
+void gb_nt_pool_free(void *ptr)
+{
+	nt_ExFreePool(ptr);
+}
+
 void gb_pool_free_all_for_driver(struct gb_loaded_driver *drv)
 {
 	LIST_HEAD(to_free);
@@ -1697,6 +1715,19 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 			return STATUS_SUCCESS;
 		}
 		break;
+	case GB_KHND_DEVFILE:
+		if (ent->object) {
+			PVOID fo = ent->object;
+
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+			*out_object = fo;
+			if (hi) {
+				hi->HandleAttributes = 0;
+				hi->GrantedAccess = 0x001F01FFU;
+			}
+			return STATUS_SUCCESS;
+		}
+		break;
 	case GB_KHND_EVENT:
 		if (ent->kevent) {
 			PVOID ev = (PVOID)ent->kevent;
@@ -1921,13 +1952,62 @@ static PHYSICAL_ADDRESS NTAPI nt_MmGetPhysicalAddress(PVOID base_addr)
 #define GB_BOOT_FB_WIDTH  1280U
 #define GB_BOOT_FB_HEIGHT 720U
 #define GB_BOOT_FB_SIZE   ((size_t)GB_BOOT_FB_WIDTH * GB_BOOT_FB_HEIGHT * 4U)
+static DEFINE_MUTEX(gb_boot_fb_lock);
 static void *gb_boot_fb;
 
 static void *gb_boot_fb_ensure(void)
 {
-	if (!gb_boot_fb)
-		gb_boot_fb = vzalloc(GB_BOOT_FB_SIZE);
-	return gb_boot_fb;
+	void *fb = READ_ONCE(gb_boot_fb);
+
+	if (likely(fb))
+		return fb;
+	mutex_lock(&gb_boot_fb_lock);
+	fb = gb_boot_fb;
+	if (!fb) {
+		fb = vmalloc_user(PAGE_ALIGN(GB_BOOT_FB_SIZE));
+		WRITE_ONCE(gb_boot_fb, fb);
+	}
+	mutex_unlock(&gb_boot_fb_lock);
+	return fb;
+}
+
+void gb_nt_boot_fb_info(struct gb_fb_info *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->width = GB_BOOT_FB_WIDTH;
+	out->height = GB_BOOT_FB_HEIGHT;
+	out->stride = GB_BOOT_FB_WIDTH * 4U;
+	out->format = 4U; /* SystemPixelFormatB8G8R8X8 == WL_SHM_FORMAT_XRGB8888 */
+	out->size = GB_BOOT_FB_SIZE;
+	out->phys_addr = GB_BOOT_FB_PHYS;
+	out->active = READ_ONCE(gb_boot_fb) ? 1U : 0U;
+}
+
+int gb_nt_boot_fb_mmap(struct vm_area_struct *vma)
+{
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long max_pages = PAGE_ALIGN(GB_BOOT_FB_SIZE) >> PAGE_SHIFT;
+	unsigned long req_pages;
+	void *fb;
+	int rc;
+
+	if (size == 0 || (size & ~PAGE_MASK))
+		return -EINVAL;
+	req_pages = size >> PAGE_SHIFT;
+	if (vma->vm_pgoff > max_pages || req_pages > max_pages - vma->vm_pgoff)
+		return -EINVAL;
+	fb = gb_boot_fb_ensure();
+	if (!fb)
+		return -ENOMEM;
+	rc = remap_vmalloc_range(vma, fb, vma->vm_pgoff);
+	if (rc)
+		return rc;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+#else
+	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+#endif
+	return 0;
 }
 
 static PVOID NTAPI nt_MmMapIoSpace(PHYSICAL_ADDRESS phys_addr,
@@ -1945,6 +2025,9 @@ static PVOID NTAPI nt_MmMapIoSpace(PHYSICAL_ADDRESS phys_addr,
 
 		if (!fb || off + num_bytes > GB_BOOT_FB_SIZE)
 			return NULL;
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: MmMapIoSpace(pa=0x%llx, sz=0x%zx) -> %px\n",
+				(unsigned long long)pa, (size_t)num_bytes, (u8 *)fb + off);
 		return (u8 *)fb + off;
 	}
 	return (PVOID)ioremap((resource_size_t)phys_addr.QuadPart, num_bytes);
@@ -2006,6 +2089,17 @@ static PMDL NTAPI nt_IoAllocateMdl(PVOID va,
 	}
 	if (irp && !secondary_buf)
 		irp->MdlAddress = mdl;
+	{
+		struct gb_alloc_mdl *am = kzalloc(sizeof(*am), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+		unsigned long flags;
+
+		if (am) {
+			am->mdl = mdl;
+			spin_lock_irqsave(&gb_mdl_lock, flags);
+			list_add_tail(&am->list, &gb_alloc_mdls);
+			spin_unlock_irqrestore(&gb_mdl_lock, flags);
+		}
+	}
 	return mdl;
 }
 
@@ -2079,6 +2173,8 @@ static void NTAPI nt_MmUnlockPages(PMDL mdl)
 static void NTAPI nt_IoFreeMdl(PMDL mdl)
 {
 	struct gb_mdl_ext *ext, *tmp;
+	struct gb_alloc_mdl *am, *am_tmp;
+	bool owned = false;
 	unsigned long flags;
 
 	if (!mdl)
@@ -2094,8 +2190,17 @@ static void NTAPI nt_IoFreeMdl(PMDL mdl)
 			break;
 		}
 	}
+	list_for_each_entry_safe(am, am_tmp, &gb_alloc_mdls, list) {
+		if (am->mdl == mdl) {
+			list_del(&am->list);
+			kfree(am);
+			owned = true;
+			break;
+		}
+	}
 	spin_unlock_irqrestore(&gb_mdl_lock, flags);
-	kvfree(mdl);
+	if (owned)
+		kvfree(mdl);
 }
 
 static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
@@ -2273,18 +2378,56 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 {
 	struct gb_sys_thread *st;
 	struct task_struct *kt;
+	PEPROCESS owner_proc = NULL;
 	unsigned long flags;
 
 	(void)desired_access;
 	(void)obj_attr;
-	(void)proc_handle;
 
 	if (!start_routine)
 		return STATUS_INVALID_PARAMETER;
 
+	/*
+	 * When ProcessHandle is non-NULL (e.g. NtCurrentProcess() from a
+	 * session driver such as cdd.dll creating its present worker in
+	 * Session 1's csrss.exe), the new system thread belongs to that
+	 * process and inherits its session context.
+	 */
+	if (proc_handle) {
+		u64 hv = (u64)(uintptr_t)proc_handle;
+
+		if (hv == ~0ULL) {
+			owner_proc = gb_ps_current_process();
+			if (owner_proc && !gb_ps_reference(owner_proc))
+				owner_proc = NULL;
+		} else {
+			struct gb_khandle_entry *ent;
+
+			spin_lock_irqsave(&gb_khandle_lock, flags);
+			ent = gb_khandle_find_locked(proc_handle);
+			if (ent && ent->kind == GB_KHND_PROCESS && ent->object &&
+			    gb_ps_reference(ent->object))
+				owner_proc = ent->object;
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+			if (!owner_proc) {
+				PVOID obj = NULL;
+
+				if (NT_SUCCESS(gb_ob_reference_by_handle(
+						proc_handle, gb_ps_process_type,
+						&obj, NULL)))
+					owner_proc = (PEPROCESS)obj;
+			}
+		}
+		if (!owner_proc)
+			return STATUS_INVALID_HANDLE;
+	}
+
 	st = kzalloc(sizeof(*st), GFP_KERNEL);
-	if (!st)
+	if (!st) {
+		if (owner_proc)
+			gb_ps_dereference(owner_proc);
 		return STATUS_INSUFFICIENT_RESOURCES;
+	}
 
 	refcount_set(&st->refcnt, 1); /* the kthread trampoline's */
 	INIT_LIST_HEAD(&st->list);
@@ -2295,13 +2438,17 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 
 	kt = kthread_create(gb_sys_thread_trampoline, st, "gb_nt_sys");
 	if (IS_ERR(kt)) {
+		if (owner_proc)
+			gb_ps_dereference(owner_proc);
 		kfree(st);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 
 	get_task_struct(kt);
 	st->kthread = kt;
-	st->ethread = gb_ps_reference_thread_of_task(kt);
+	st->ethread = gb_ps_reference_thread_of_task_in_process(kt, owner_proc);
+	if (owner_proc)
+		gb_ps_dereference(owner_proc);
 	if (!st->ethread) {
 		/* Never woken: the trampoline does not run */
 		kthread_stop(kt);
@@ -2316,8 +2463,9 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	spin_unlock_irqrestore(&gb_sthread_lock, flags);
 
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: PsCreateSystemThread routine=%px ctx=%px tid=%d\n",
-			start_routine, start_context, task_pid_vnr(kt));
+		pr_info("glassbone[trace]: PsCreateSystemThread routine=%px ctx=%px tid=%d proc_h=%px sess=%u\n",
+			start_routine, start_context, task_pid_vnr(kt), proc_handle,
+			gb_ps_process_session_id(gb_ps_thread_process(st->ethread)));
 
 	if (client_id) {
 		client_id->UniqueProcess = gb_ps_thread_process_id(st->ethread);
@@ -3323,16 +3471,17 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 		return STATUS_INVALID_PARAMETER;
 	gb_maybe_terminate_stopping_kthread(STATUS_SUCCESS);
 
-	if (unlikely(gb_trace_nt)) {
+	if (unlikely(gb_trace_nt) &&
+	    READ_ONCE(((DISPATCHER_HEADER *)object)->SignalState) <= 0) {
 		DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)object;
 		void *ra = __builtin_return_address(0);
 		PVOID img = gb_host_find_image_base_for_ptr(ra);
 
-		pr_info_ratelimited("glassbone[trace]: KeWaitForSingleObject tid=%d obj=%px type=%u state=%d timeout=%lld caller=%px(img=%px+0x%lx)\n",
-				    task_pid_vnr(current), object, hdr->Type,
-				    READ_ONCE(hdr->SignalState),
-				    timeout ? timeout->QuadPart : 0LL,
-				    ra, img, img ? (unsigned long)((u8 *)ra - (u8 *)img) : 0UL);
+		pr_info("glassbone[trace]: KeWaitForSingleObject tid=%d obj=%px type=%u state=%d timeout=%lld caller=%px(img=%px+0x%lx)\n",
+			task_pid_vnr(current), object, hdr->Type,
+			READ_ONCE(hdr->SignalState),
+			timeout ? timeout->QuadPart : 0LL,
+			ra, img, img ? (unsigned long)((u8 *)ra - (u8 *)img) : 0UL);
 	}
 
 	st = gb_ke_wait(1, &object, WaitAny, wait_mode, alertable != 0,
@@ -4669,6 +4818,8 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 	case 11: /* SystemModuleInformation */
 		return gb_host_query_modules((PRTL_PROCESS_MODULES)sys_info,
 					     sys_info_len, ret_len);
+	case 76: /* SystemFirmwareTableInformation (e.g. ACPI BGRT query) */
+		return STATUS_NOT_FOUND;
 	case 90: { /* SystemBootEnvironmentInformation (32 bytes) */
 		u8 be[32];
 
@@ -4739,6 +4890,9 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		bg.Flags = 0;
 		bg.Format = 4; /* SystemPixelFormatB8G8R8X8 -> D3DDDIFMT_X8R8G8B8 (32-bpp) */
 		memcpy(sys_info, &bg, sizeof(bg));
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: SystemBootGraphicsInformation -> %ux%u phys=0x%llx\n",
+				bg.Width, bg.Height, (unsigned long long)GB_BOOT_FB_PHYS);
 		return STATUS_SUCCESS;
 	}
 	case 184: { /* SystemPhysicalMemoryInformation (0xB8, 24 bytes) */
@@ -4808,6 +4962,7 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 	switch (info_class) {
 	case 0: { /* ProcessBasicInformation */
 		PROCESS_BASIC_INFORMATION pbi;
+		PEPROCESS eproc;
 
 		if (ret_len)
 			*ret_len = sizeof(pbi);
@@ -4817,7 +4972,10 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		}
 		memset(&pbi, 0, sizeof(pbi));
 		pbi.ExitStatus = STATUS_PENDING;
-		pbi.PebBaseAddress = nt_PsGetProcessPeb((PEPROCESS)task);
+		eproc = gb_ps_reference_process_of_task(task);
+		pbi.PebBaseAddress = eproc ? nt_PsGetProcessPeb(eproc) : NULL;
+		if (eproc)
+			gb_ps_dereference(eproc);
 		pbi.AffinityMask = ~0ULL;
 		pbi.BasePriority = 8;
 		pbi.UniqueProcessId = (ULONG_PTR)task_tgid_vnr(task);
@@ -4842,9 +5000,28 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		st = STATUS_SUCCESS;
 		break;
 	}
-	case 26: { /* ProcessWow64Information */
-		ULONG_PTR wow64 = (ULONG_PTR)nt_PsGetProcessWow64Process((PEPROCESS)task);
+	case 24: { /* ProcessSessionInformation */
+		PEPROCESS eproc = gb_ps_reference_process_of_task(task);
+		ULONG sid = eproc ? gb_ps_process_session_id(eproc) : GB_PS_INTERACTIVE_SESSION;
 
+		if (eproc)
+			gb_ps_dereference(eproc);
+		if (ret_len)
+			*ret_len = sizeof(sid);
+		if (!proc_info || proc_info_len < sizeof(sid)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memcpy(proc_info, &sid, sizeof(sid));
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 26: { /* ProcessWow64Information */
+		PEPROCESS eproc = gb_ps_reference_process_of_task(task);
+		ULONG_PTR wow64 = eproc ? (ULONG_PTR)nt_PsGetProcessWow64Process(eproc) : 0;
+
+		if (eproc)
+			gb_ps_dereference(eproc);
 		if (ret_len)
 			*ret_len = sizeof(wow64);
 		if (!proc_info || proc_info_len < sizeof(wow64)) {
@@ -4853,6 +5030,24 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		}
 		memcpy(proc_info, &wow64, sizeof(wow64));
 		st = STATUS_SUCCESS;
+		break;
+	}
+	case 37: { /* ProcessImageInformation (SECTION_IMAGE_INFORMATION, 64 bytes) */
+		PEPROCESS eproc;
+
+		if (ret_len)
+			*ret_len = 0x40U;
+		if (!proc_info || proc_info_len < 0x40U) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		eproc = gb_ps_reference_process_of_task(task);
+		if (!eproc) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			break;
+		}
+		st = gb_ps_fill_image_info(eproc, proc_info);
+		gb_ps_dereference(eproc);
 		break;
 	}
 	case 27: /* ProcessImageFileName */
@@ -5049,6 +5244,8 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 	return STATUS_SUCCESS;
 }
 
+static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name);
+
 static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 				      ACCESS_MASK desired_access,
 				      POBJECT_ATTRIBUTES obj_attr,
@@ -5085,6 +5282,80 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 
 	if (gb_utf16_to_ascii(obj_attr->ObjectName, nt_path, sizeof(nt_path)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	/* Open registered device interfaces (\??\...) and NT device objects (\Device\...) */
+	{
+		PDEVICE_OBJECT dobj = gb_dev_iface_lookup_device(nt_path);
+
+		if (!dobj && strncasecmp(nt_path, "\\Device\\", 8) == 0)
+			dobj = gb_host_find_device_object(nt_path);
+		if (dobj) {
+			PDEVICE_OBJECT top = dobj;
+			u8 *fo;
+
+			while (top->AttachedDevice)
+				top = top->AttachedDevice;
+			fo = gb_pool_alloc_common(0xD8, 0x656C6946U /* 'File' */, true);
+			if (!fo)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			*(s16 *)(fo + 0x00) = 5;    /* IO_TYPE_FILE */
+			*(s16 *)(fo + 0x02) = 0xD8; /* sizeof(FILE_OBJECT) */
+			*(PDEVICE_OBJECT *)(fo + 0x08) = dobj;
+			nt_KeInitializeEvent((PKEVENT)(fo + 0x80), SynchronizationEvent, 1); /* Lock */
+			nt_KeInitializeEvent((PKEVENT)(fo + 0x98), NotificationEvent, 0);    /* Event */
+			((PLIST_ENTRY)(fo + 0xC0))->Flink = (PLIST_ENTRY)(fo + 0xC0);        /* IrpList */
+			((PLIST_ENTRY)(fo + 0xC0))->Blink = (PLIST_ENTRY)(fo + 0xC0);
+
+			/* Dispatch IRP_MJ_CREATE (0) down the device stack if supported */
+			if (top->DriverObject && top->DriverObject->MajorFunction[0]) {
+				struct {
+					KEVENT          ev;
+					IO_STATUS_BLOCK ciosb;
+				} *cctx = kzalloc(sizeof(*cctx), GFP_KERNEL);
+				PIRP irp = cctx ? gb_nt_alloc_irp((CCHAR)(top->StackSize + 1)) : NULL;
+
+				if (irp && cctx) {
+					PIO_STACK_LOCATION next_sl;
+					NTSTATUS cst, wst = STATUS_SUCCESS;
+
+					nt_KeInitializeEvent(&cctx->ev, NotificationEvent, 0);
+					irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+					irp->UserEvent = &cctx->ev;
+					irp->UserIosb = &cctx->ciosb;
+					irp->RequestorMode = KernelMode;
+					next_sl = irp->Tail.CurrentStackLocation - 1;
+					next_sl->MajorFunction = 0; /* IRP_MJ_CREATE */
+					next_sl->FileObject = fo;
+					cst = gb_nt_call_driver(top, irp);
+					if (cst == STATUS_PENDING) {
+						PVOID wo = &cctx->ev;
+						s64 to = -50000000LL;
+
+						wst = gb_ke_wait(1, &wo, WaitAny, KernelMode, false, &to);
+					}
+					if (wst != STATUS_TIMEOUT) {
+						gb_nt_free_irp(irp);
+						kfree(cctx);
+					}
+				} else {
+					kfree(cctx);
+				}
+			}
+
+			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL);
+			if (!h)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			*file_handle = h;
+			if (iosb) {
+				iosb->Status = STATUS_SUCCESS;
+				iosb->Information = 1; /* FILE_OPENED */
+			}
+			if (unlikely(gb_trace_nt))
+				pr_info("glassbone[trace]: ZwCreateFile(DEV '%s' -> dev=%px top=%px) -> OK h=%px fo=%px\n",
+					nt_path, dobj, top, h, fo);
+			return STATUS_SUCCESS;
+		}
+	}
 
 	gb_nt_path_to_linux(nt_path, linux_path, sizeof(linux_path));
 	if (create_disp == 0 || create_disp == 2 || create_disp == 3 || create_disp == 5)
@@ -5537,8 +5808,25 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 	    (irp->Flags & 0x00000040U /* IRP_INPUT_OPERATION */) &&
 	    irp->UserBuffer && irp->AssociatedIrp.SystemBuffer &&
 	    NT_SUCCESS(irp->IoStatus.Status) && irp->IoStatus.Information > 0) {
-		memcpy(irp->UserBuffer, irp->AssociatedIrp.SystemBuffer,
-		       (size_t)irp->IoStatus.Information);
+		size_t copy_len = (size_t)irp->IoStatus.Information;
+
+		if (irp->StackCount > 0) {
+			PIO_STACK_LOCATION top_sl =
+				(PIO_STACK_LOCATION)((u8 *)irp + sizeof(IRP)) +
+				(irp->StackCount - 1);
+			if (top_sl->MajorFunction == IRP_MJ_DEVICE_CONTROL ||
+			    top_sl->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL) {
+				size_t max_out = top_sl->Parameters.DeviceIoControl.OutputBufferLength;
+				if (copy_len > max_out)
+					copy_len = max_out;
+			} else if (top_sl->MajorFunction == IRP_MJ_READ) {
+				size_t max_out = top_sl->Parameters.ReadWrite.Length;
+				if (copy_len > max_out)
+					copy_len = max_out;
+			}
+		}
+		if (copy_len > 0)
+			memcpy(irp->UserBuffer, irp->AssociatedIrp.SystemBuffer, copy_len);
 	}
 	if ((irp->Flags & 0x00000020U /* IRP_DEALLOCATE_BUFFER */) &&
 	    irp->AssociatedIrp.SystemBuffer) {
@@ -5587,6 +5875,85 @@ struct gb_dev_iface_entry {
 static DEFINE_SPINLOCK(gb_dev_iface_lock);
 static LIST_HEAD(gb_dev_ifaces);
 static atomic_t gb_dev_iface_seq = ATOMIC_INIT(1);
+
+/* Real PnP Notification registry (IoRegisterPlugPlayNotification / IoUnregisterPlugPlayNotification) */
+#define GB_PNP_EVENT_CAT_HW_PROFILE    1U
+#define GB_PNP_EVENT_CAT_DEV_IFACE     2U
+#define GB_PNP_EVENT_CAT_TARGET_DEVICE 3U
+#define GB_PNPNOTIFY_INCLUDE_EXISTING  0x00000001U
+
+struct gb_dev_iface_change_notif {
+	USHORT          Version;
+	USHORT          Size;
+	GUID            Event;
+	GUID            InterfaceClassGuid;
+	u32             _pad;
+	PUNICODE_STRING SymbolicLinkName;
+};
+
+static const GUID gb_guid_dev_iface_arrival = {
+	0xcb3a4004U, 0x46f0U, 0x11d0U,
+	{ 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
+};
+
+static const GUID gb_guid_dev_iface_removal = {
+	0xcb3a4005U, 0x46f0U, 0x11d0U,
+	{ 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
+};
+
+struct gb_pnp_notif_entry {
+	struct list_head         list;
+	struct gb_loaded_driver *owner;
+	ULONG                    cat;
+	GUID                     guid;
+	PVOID                    target;
+	PVOID                    cb_fn;
+	PVOID                    ctx;
+};
+
+static DEFINE_SPINLOCK(gb_pnp_notif_lock);
+static LIST_HEAD(gb_pnp_notifs);
+
+static void gb_pnp_deliver_dev_iface_notif(PVOID cb_fn, PVOID ctx,
+					   const GUID *iface_guid,
+					   const char *link_a, bool arrival)
+{
+	struct gb_dev_iface_change_notif notif;
+	UNICODE_STRING link_us;
+	WCHAR *link_w;
+	int nchars;
+	NTSTATUS cst;
+
+	if (!cb_fn || !iface_guid || !link_a || !link_a[0])
+		return;
+	link_w = kmalloc(GLASSBONE_MAX_NAME * sizeof(WCHAR), GFP_KERNEL);
+	if (!link_w)
+		return;
+	nchars = gb_ascii_to_utf16(link_a, link_w, GLASSBONE_MAX_NAME);
+	if (nchars < 0)
+		nchars = 0;
+	link_us.Buffer = link_w;
+	link_us.Length = (USHORT)((size_t)nchars * sizeof(WCHAR));
+	link_us.MaximumLength = (USHORT)(((size_t)nchars + 1) * sizeof(WCHAR));
+
+	memset(&notif, 0, sizeof(notif));
+	notif.Version = 1;
+	notif.Size = sizeof(notif);
+	notif.Event = arrival ? gb_guid_dev_iface_arrival : gb_guid_dev_iface_removal;
+	notif.InterfaceClassGuid = *iface_guid;
+	notif.SymbolicLinkName = &link_us;
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PnP DevIface %s -> cb=%px guid=%08x-%04x-%04x link='%s'\n",
+			arrival ? "ARRIVAL" : "REMOVAL", cb_fn,
+			iface_guid->Data1, iface_guid->Data2, iface_guid->Data3, link_a);
+
+	cst = (NTSTATUS)gb_win64_call2(cb_fn, (u64)(uintptr_t)&notif, (u64)(uintptr_t)ctx);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: PnP DevIface cb=%px -> 0x%08x\n", cb_fn, (u32)cst);
+
+	kfree(link_w);
+}
 
 static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
 {
@@ -5645,6 +6012,10 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 		*(s16 *)(fo + 0x00) = 5;    /* IO_TYPE_FILE */
 		*(s16 *)(fo + 0x02) = 0xD8; /* sizeof(FILE_OBJECT) */
 		*(PDEVICE_OBJECT *)(fo + 0x08) = dobj;
+		nt_KeInitializeEvent((PKEVENT)(fo + 0x80), SynchronizationEvent, 1); /* Lock */
+		nt_KeInitializeEvent((PKEVENT)(fo + 0x98), NotificationEvent, 0);    /* Event */
+		((PLIST_ENTRY)(fo + 0xC0))->Flink = (PLIST_ENTRY)(fo + 0xC0);        /* IrpList */
+		((PLIST_ENTRY)(fo + 0xC0))->Blink = (PLIST_ENTRY)(fo + 0xC0);
 		*out_file_obj = fo;
 	}
 	*out_dev_obj = top;
@@ -7515,9 +7886,18 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 	else if (gb_ps_is_thread(object))
 		kind = GB_KHND_THREAD;
 	else if (gb_ob_is_object(object)) {
-		if (obj_type && gb_ob_type_of(object) != obj_type)
+		NTSTATUS st;
+		if (obj_type && gb_ob_type_of(object) != obj_type) {
+			if (unlikely(gb_trace_nt))
+				pr_info("glassbone[trace]: ObOpenObjectByPointer(obj=%px type=%px) -> TYPE_MISMATCH\n",
+					object, obj_type);
 			return STATUS_OBJECT_TYPE_MISMATCH;
-		return gb_ob_create_handle(object, desired_access, handle_attrs, out_handle);
+		}
+		st = gb_ob_create_handle(object, desired_access, handle_attrs, out_handle);
+		if (unlikely(gb_trace_nt))
+			pr_info("glassbone[trace]: ObOpenObjectByPointer(ob=%px) -> 0x%08x h=%px\n",
+				object, (u32)st, *out_handle);
+		return st;
 	} else
 		return STATUS_OBJECT_TYPE_MISMATCH;
 	if ((obj_type == gb_ps_process_type && kind != GB_KHND_PROCESS) ||
@@ -7531,6 +7911,9 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 		gb_ps_dereference(object);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: ObOpenObjectByPointer(obj=%px type=%px) -> 0x%08x\n",
+			object, obj_type, (u32)STATUS_SUCCESS);
 	*out_handle = h;
 	return STATUS_SUCCESS;
 }
@@ -8268,7 +8651,10 @@ static void NTAPI nt_ExNotifyCallback(PVOID cb_obj, PVOID arg1, PVOID arg2)
 
 	for (i = 0; i < n; i++) {
 		if (fns[i])
-			fns[i](ctxs[i], arg1, arg2);
+			gb_win64_call3(fns[i],
+				       (u64)(uintptr_t)ctxs[i],
+				       (u64)(uintptr_t)arg1,
+				       (u64)(uintptr_t)arg2);
 	}
 }
 
@@ -8295,26 +8681,47 @@ struct gb_ex_work_wrapper {
 static void gb_io_workitem_fn(struct work_struct *w)
 {
 	struct gb_io_workitem *wi = container_of(w, struct gb_io_workitem, work);
+	bool heap_alloc;
+	bool is_ex;
+	PVOID io_obj;
+	PVOID context;
+	PIO_WORKITEM_ROUTINE routine;
+	PIO_WORKITEM_ROUTINE_EX routine_ex;
 	bool free_after;
 
 	if (gb_ke_is_unloading())
 		return;
-	WRITE_ONCE(wi->running_task, current);
-	if (wi->is_ex) {
-		if (wi->routine_ex)
-			gb_win64_call3(wi->routine_ex,
-				       (u64)(uintptr_t)wi->io_obj,
-				       (u64)(uintptr_t)wi->context,
+	/*
+	 * Snapshot fields before invoking the Windows callback: embedded workitems
+	 * (!heap_alloc) may legally be uninitialized and freed inside the callback
+	 * itself, so we must never touch `wi` after the callback returns unless
+	 * `heap_alloc` is true (where IoFreeWorkItem defers kfree via running_task).
+	 */
+	heap_alloc = wi->heap_alloc;
+	is_ex = wi->is_ex;
+	io_obj = wi->io_obj;
+	context = wi->context;
+	routine = wi->routine;
+	routine_ex = wi->routine_ex;
+	if (heap_alloc)
+		WRITE_ONCE(wi->running_task, current);
+	if (is_ex) {
+		if (routine_ex)
+			gb_win64_call3(routine_ex,
+				       (u64)(uintptr_t)io_obj,
+				       (u64)(uintptr_t)context,
 				       (u64)(uintptr_t)wi);
 	} else {
-		if (wi->routine)
-			gb_win64_call2(wi->routine,
-				       (u64)(uintptr_t)wi->io_obj,
-				       (u64)(uintptr_t)wi->context);
+		if (routine)
+			gb_win64_call2(routine,
+				       (u64)(uintptr_t)io_obj,
+				       (u64)(uintptr_t)context);
 	}
+	if (!heap_alloc)
+		return;
 	WRITE_ONCE(wi->running_task, NULL);
 	free_after = READ_ONCE(wi->free_deferred);
-	if (free_after && wi->heap_alloc)
+	if (free_after)
 		kfree(wi);
 }
 
@@ -8389,13 +8796,13 @@ static void NTAPI nt_IoQueueWorkItem(PVOID wi_mem, PIO_WORKITEM_ROUTINE routine,
 	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
 
 	(void)queue_type;
-	if (!wi || !routine || !gb_dpc_wq)
+	if (!wi || !routine || !gb_work_wq)
 		return;
 	wi->routine = routine;
 	wi->routine_ex = NULL;
 	wi->context = context;
 	wi->is_ex = false;
-	queue_work(gb_dpc_wq, &wi->work);
+	queue_work(gb_work_wq, &wi->work);
 }
 
 static void NTAPI nt_IoQueueWorkItemEx(PVOID wi_mem, PIO_WORKITEM_ROUTINE_EX routine,
@@ -8404,13 +8811,13 @@ static void NTAPI nt_IoQueueWorkItemEx(PVOID wi_mem, PIO_WORKITEM_ROUTINE_EX rou
 	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
 
 	(void)queue_type;
-	if (!wi || !routine || !gb_dpc_wq)
+	if (!wi || !routine || !gb_work_wq)
 		return;
 	wi->routine = NULL;
 	wi->routine_ex = routine;
 	wi->context = context;
 	wi->is_ex = true;
-	queue_work(gb_dpc_wq, &wi->work);
+	queue_work(gb_work_wq, &wi->work);
 }
 
 static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
@@ -8418,7 +8825,7 @@ static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
 	struct gb_ex_work_wrapper *ww;
 
 	(void)queue_type;
-	if (!item || !item->WorkerRoutine || !gb_dpc_wq)
+	if (!item || !item->WorkerRoutine || !gb_work_wq)
 		return;
 	ww = kmalloc(sizeof(*ww), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!ww)
@@ -8426,7 +8833,7 @@ static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
 	INIT_WORK(&ww->work, gb_ex_work_fn);
 	ww->fn = item->WorkerRoutine;
 	ww->param = item->Parameter;
-	queue_work(gb_dpc_wq, &ww->work);
+	queue_work(gb_work_wq, &ww->work);
 }
 
 /* IRP Allocation, Reuse, Cancellation & Dispatch */
@@ -8952,6 +9359,12 @@ static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link
 {
 	char link_a[GLASSBONE_MAX_NAME];
 	struct gb_dev_iface_entry *ent;
+	struct gb_pnp_notif_entry *ne;
+	GUID iface_guid;
+	bool found = false, changed = false;
+	PVOID cbs[16];
+	PVOID ctxs[16];
+	size_t n_cbs = 0, i;
 	unsigned long flags;
 
 	if (!symbolic_link_name || !symbolic_link_name->Buffer)
@@ -8961,15 +9374,41 @@ static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry(ent, &gb_dev_ifaces, list) {
 		if (strcasecmp(ent->link, link_a) == 0) {
-			ent->enabled = (enable != 0);
+			bool new_en = (enable != 0);
+
+			found = true;
+			changed = (ent->enabled != new_en);
+			ent->enabled = new_en;
+			iface_guid = ent->guid;
+			strscpy(link_a, ent->link, sizeof(link_a));
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: IoSetDeviceInterfaceState('%s', enable=%u)\n",
-			link_a, (unsigned int)enable);
+		pr_info("glassbone[trace]: IoSetDeviceInterfaceState('%s', enable=%u found=%u changed=%u)\n",
+			link_a, (unsigned int)enable, found, changed);
+
+	if (found && changed) {
+		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
+		list_for_each_entry(ne, &gb_pnp_notifs, list) {
+			if (ne->cat == GB_PNP_EVENT_CAT_DEV_IFACE &&
+			    ne->cb_fn &&
+			    memcmp(&ne->guid, &iface_guid, sizeof(GUID)) == 0) {
+				if (n_cbs < ARRAY_SIZE(cbs)) {
+					cbs[n_cbs] = ne->cb_fn;
+					ctxs[n_cbs] = ne->ctx;
+					n_cbs++;
+				}
+			}
+		}
+		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
+
+		for (i = 0; i < n_cbs; i++)
+			gb_pnp_deliver_dev_iface_notif(cbs[i], ctxs[i],
+						       &iface_guid, link_a, enable != 0);
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -9752,7 +10191,7 @@ static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
 	ace->Header.AceFlags = 0;
 	ace->Header.AceSize = (USHORT)ace_size;
 	ace->Mask = access_mask;
-	memcpy(&ace->SidStart, sid, sid_len);
+	memcpy((u8 *)ace + offsetof(ACCESS_ALLOWED_ACE, SidStart), sid, sid_len);
 	acl->AceCount++;
 	return STATUS_SUCCESS;
 }
@@ -10147,13 +10586,29 @@ static void NTAPI nt_IoSetTopLevelIrp(PIRP irp)
 
 static PDEVICE_OBJECT NTAPI nt_IoGetDeviceAttachmentBaseRef(PDEVICE_OBJECT dev_obj)
 {
-	return dev_obj;
+	PDEVICE_OBJECT cur = dev_obj;
+	int depth = 0;
+
+	if (!cur)
+		return NULL;
+	while (cur->DeviceObjectExtension &&
+	       cur->DeviceObjectExtension->AttachedTo &&
+	       depth++ < 32)
+		cur = cur->DeviceObjectExtension->AttachedTo;
+	cur->ReferenceCount++;
+	return cur;
 }
 
 static PDEVICE_OBJECT NTAPI nt_IoGetLowerDeviceObject(PDEVICE_OBJECT dev_obj)
 {
-	(void)dev_obj;
-	return NULL;
+	PDEVICE_OBJECT lower;
+
+	if (!dev_obj || !dev_obj->DeviceObjectExtension)
+		return NULL;
+	lower = dev_obj->DeviceObjectExtension->AttachedTo;
+	if (lower)
+		lower->ReferenceCount++;
+	return lower;
 }
 
 static NTSTATUS NTAPI nt_IoGetDiskDeviceObject(PDEVICE_OBJECT fs_dev, PDEVICE_OBJECT *disk_dev)
@@ -10237,22 +10692,18 @@ static PIRP NTAPI nt_IoBuildAsynchronousFsdRequest(ULONG major_fn,
 						   PLARGE_INTEGER start_off,
 						   PIO_STATUS_BLOCK iosb)
 {
+	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
 	PIRP irp;
 	PIO_STACK_LOCATION sl;
 
 	(void)start_off;
-	irp = gb_pool_alloc_common(sizeof(IRP) + sizeof(IO_STACK_LOCATION), 0x70724947U, true);
+	irp = nt_IoAllocateIrp(stack_sz, 0);
 	if (!irp)
 		return NULL;
-	sl = (PIO_STACK_LOCATION)(irp + 1);
-	irp->Type = 6;
-	irp->Size = sizeof(IRP);
+	sl = irp->Tail.CurrentStackLocation - 1;
 	irp->AssociatedIrp.SystemBuffer = buffer;
 	irp->UserBuffer = buffer;
 	irp->UserIosb = iosb;
-	irp->StackCount = 1;
-	irp->CurrentLocation = 2;
-	irp->Tail.CurrentStackLocation = sl + 1;
 	sl->MajorFunction = (uint8_t)major_fn;
 	sl->DeviceObject = dev_obj;
 	sl->Parameters.DeviceIoControl.OutputBufferLength = length;
@@ -10500,16 +10951,20 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByName(PUNICODE_STRING obj_name,
 {
 	char name_a[GLASSBONE_MAX_NAME];
 	PDEVICE_OBJECT dev;
+	NTSTATUS st;
 
-	(void)attrs;
 	(void)access_state;
 	(void)desired_access;
-	(void)obj_type;
 	(void)access_mode;
 	(void)parse_ctx;
 	if (!obj_name || !out_obj)
 		return STATUS_INVALID_PARAMETER;
 	*out_obj = NULL;
+
+	st = gb_ob_reference_by_name(obj_name, attrs, (POBJECT_TYPE)obj_type, out_obj);
+	if (NT_SUCCESS(st) || st == STATUS_OBJECT_TYPE_MISMATCH)
+		return st;
+
 	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	dev = gb_host_find_device_object(name_a);
@@ -10617,8 +11072,11 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 					access_mode, parse_ctx, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
-	return nt_ObOpenObjectByPointer(obj, obj_attr->Attributes, access_state, desired_access,
-					obj_type, access_mode, out_handle);
+	st = nt_ObOpenObjectByPointer(obj, obj_attr->Attributes, access_state, desired_access,
+				      obj_type, access_mode, out_handle);
+	if (gb_ob_is_object(obj))
+		gb_ob_dereference(obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
@@ -10845,9 +11303,64 @@ static NTSTATUS NTAPI nt_ZwManagePartition(HANDLE target, HANDLE src, ULONG info
 {
 	(void)target;
 	(void)src;
-	(void)info_class;
-	if (info && len > 0)
-		memset(info, 0, len);
+
+	if (!info || len == 0)
+		return STATUS_INVALID_PARAMETER;
+
+	if (info_class == 0) {
+		/*
+		 * SystemMemoryPartitionInformation:
+		 * MEMORY_PARTITION_CONFIGURATION_INFORMATION (0xF0 bytes on x64).
+		 * dxgmms2.sys reads TotalNumberOfPages at +0x30 (shifted << 12) to
+		 * size VIDMM_PARTITION->TotalPhysicalMemory and shared-RAM budgets,
+		 * and PartitionId at +0xE8.
+		 */
+		struct sysinfo si;
+		u64 total_pages, avail_pages, committed_pages, zero_pages, free_pages;
+		u32 in_flags = 0, in_numa = 0, in_channel = 0;
+		u8 *out = (u8 *)info;
+
+		if (len < 0x50U)
+			return STATUS_INFO_LENGTH_MISMATCH;
+
+		in_flags = *(u32 *)(out + 0x00);
+		in_numa = *(u32 *)(out + 0x04);
+		in_channel = *(u32 *)(out + 0x08);
+
+		si_meminfo(&si);
+		total_pages = (u64)si.totalram;
+		if (total_pages == 0)
+			total_pages = (u64)totalram_pages();
+		avail_pages = (u64)si_mem_available();
+		if (avail_pages == 0)
+			avail_pages = (u64)si.freeram;
+		if (avail_pages > total_pages)
+			avail_pages = total_pages;
+		committed_pages = total_pages - avail_pages;
+		zero_pages = avail_pages / 2ULL;
+		free_pages = avail_pages - zero_pages;
+
+		memset(out, 0, len);
+		*(u32 *)(out + 0x00) = in_flags;
+		*(u32 *)(out + 0x04) = in_numa;
+		*(u32 *)(out + 0x08) = in_channel;
+		*(u32 *)(out + 0x0C) = 1U;              /* NumberOfNumaNodes */
+		*(u64 *)(out + 0x10) = avail_pages;     /* ResidentAvailablePages */
+		*(u64 *)(out + 0x18) = committed_pages; /* CommittedPages */
+		*(u64 *)(out + 0x20) = total_pages;     /* CommitLimit */
+		*(u64 *)(out + 0x28) = committed_pages; /* PeakCommitment */
+		*(u64 *)(out + 0x30) = total_pages;     /* TotalNumberOfPages */
+		*(u64 *)(out + 0x38) = avail_pages;     /* AvailablePages */
+		*(u64 *)(out + 0x40) = zero_pages;      /* ZeroPages */
+		*(u64 *)(out + 0x48) = free_pages;      /* FreePages */
+		if (len >= 0xE0U)
+			*(u64 *)(out + 0xD8) = total_pages; /* MaximumCommitLimit */
+		if (len >= 0xECU)
+			*(u32 *)(out + 0xE8) = 0U;          /* PartitionId */
+		return STATUS_SUCCESS;
+	}
+
+	memset(info, 0, len);
 	return STATUS_SUCCESS;
 }
 
@@ -10897,7 +11410,7 @@ static void NTAPI nt_MmFreePagesFromMdl(PMDL mdl)
 	if (!mdl)
 		return;
 	if (mdl->StartVa) {
-		nt_ExFreePool(mdl->StartVa);
+		nt_ExFreePool((u8 *)mdl->StartVa + mdl->ByteOffset);
 		mdl->StartVa = NULL;
 		mdl->MappedSystemVa = NULL;
 	}
@@ -11435,20 +11948,34 @@ static NTSTATUS NTAPI nt_ZwResumeProcess(HANDLE proc_h)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_ZwDuplicateObject(HANDLE src_proc, HANDLE src_h,
-					   HANDLE dst_proc, PHANDLE dst_h,
+static NTSTATUS NTAPI nt_ZwDuplicateObject(HANDLE src_proc_h, HANDLE src_h,
+					   HANDLE dst_proc_h, PHANDLE dst_h,
 					   ACCESS_MASK access, ULONG handle_attrs,
 					   ULONG options)
 {
-	(void)src_proc;
-	(void)dst_proc;
-	(void)access;
-	(void)handle_attrs;
-	(void)options;
-	if (!dst_h)
-		return STATUS_INVALID_PARAMETER;
-	*dst_h = src_h;
-	return STATUS_SUCCESS;
+	PVOID src_obj = NULL, dst_obj = NULL;
+	NTSTATUS st;
+
+	if (dst_h)
+		*dst_h = NULL;
+	st = nt_ObReferenceObjectByHandle(src_proc_h, 0, gb_ps_process_type,
+					  KernelMode, &src_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (dst_proc_h) {
+		st = nt_ObReferenceObjectByHandle(dst_proc_h, 0, gb_ps_process_type,
+						  KernelMode, &dst_obj, NULL);
+		if (!NT_SUCCESS(st)) {
+			nt_ObfDereferenceObject(src_obj);
+			return st;
+		}
+	}
+	st = gb_ob_duplicate_object((PEPROCESS)src_obj, src_h, (PEPROCESS)dst_obj, dst_h,
+				    access, handle_attrs, options, KernelMode);
+	if (dst_obj)
+		nt_ObfDereferenceObject(dst_obj);
+	nt_ObfDereferenceObject(src_obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwQueryObject(HANDLE handle, ULONG info_class,
@@ -11513,15 +12040,64 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 					       ULONG ioctl_code, PVOID in_buf, ULONG in_len,
 					       PVOID out_buf, ULONG out_len)
 {
-	(void)file_h;
+	struct gb_khandle_entry *ent;
+	PVOID fo = NULL;
+	unsigned long flags;
+
 	(void)ev;
 	(void)apc;
 	(void)apc_ctx;
-	(void)ioctl_code;
-	(void)in_buf;
-	(void)in_len;
-	(void)out_buf;
-	(void)out_len;
+
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	ent = gb_khandle_find_locked(file_h);
+	if (ent && ent->kind == GB_KHND_DEVFILE)
+		fo = ent->object;
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+	if (fo) {
+		PDEVICE_OBJECT top = nt_IoGetRelatedDeviceObject(fo);
+
+		if (top) {
+			struct {
+				KEVENT          kev;
+				IO_STATUS_BLOCK local_iosb;
+			} *dctx = kzalloc(sizeof(*dctx), GFP_KERNEL);
+			PIRP irp;
+			NTSTATUS st, wst = STATUS_SUCCESS;
+
+			if (!dctx)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			nt_KeInitializeEvent(&dctx->kev, NotificationEvent, 0);
+			irp = nt_IoBuildDeviceIoControlRequest(ioctl_code, top, in_buf, in_len,
+							       out_buf, out_len, 0, &dctx->kev,
+							       &dctx->local_iosb);
+			if (!irp) {
+				kfree(dctx);
+				return STATUS_INSUFFICIENT_RESOURCES;
+			}
+			if (irp->Tail.CurrentStackLocation)
+				(irp->Tail.CurrentStackLocation - 1)->FileObject = fo;
+			st = nt_IofCallDriver(top, irp);
+			if (st == STATUS_PENDING) {
+				PVOID wo = &dctx->kev;
+				s64 to = -50000000LL;
+
+				wst = gb_ke_wait(1, &wo, WaitAny, KernelMode, false, &to);
+				st = (wst == STATUS_TIMEOUT) ? STATUS_TIMEOUT : dctx->local_iosb.Status;
+			}
+			if (wst != STATUS_TIMEOUT) {
+				if (iosb)
+					*iosb = dctx->local_iosb;
+				nt_IoFreeIrp(irp);
+				kfree(dctx);
+			} else if (iosb) {
+				iosb->Status = STATUS_TIMEOUT;
+				iosb->Information = 0;
+			}
+			return st;
+		}
+	}
+
 	if (iosb) {
 		iosb->Status = STATUS_NOT_SUPPORTED;
 		iosb->Information = 0;
@@ -11691,6 +12267,9 @@ static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *
 				st = gb_section_map_system(sec_obj, base_addr, view_sz);
 			}
 			gb_ob_dereference(sec_obj);
+			if (unlikely(gb_trace_nt))
+				pr_info("glassbone[trace]: ZwMapViewOfSection(h=%px proc=%px) -> 0x%08x base=%px\n",
+					sec_h, proc_h, (u32)st, *base_addr);
 			gb_uac_restore_if_active();
 			return st;
 		}
@@ -12100,7 +12679,11 @@ static NTSTATUS NTAPI nt_SeQueryAuthenticationIdToken(PVOID token, PLUID auth_id
 
 static NTSTATUS NTAPI nt_SeQueryInformationToken(PVOID token, ULONG info_class, PVOID *out_info)
 {
-	return gb_se_query_information_kernel(token, info_class, gb_se_pool_alloc_zero, out_info);
+	NTSTATUS st = gb_se_query_information_kernel(token, info_class, gb_se_pool_alloc_zero, out_info);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: SeQueryInformationToken(class=%u) -> 0x%08x\n",
+			info_class, (u32)st);
+	return st;
 }
 
 static void NTAPI nt_SeCaptureSubjectContext(PVOID ctx)
@@ -13309,7 +13892,10 @@ static void NTAPI nt_ObReleaseObjectSecurity(PVOID sd, BOOLEAN mem_alloc)
 
 static BOOLEAN NTAPI nt_ObReferenceObjectSafe(PVOID obj)
 {
-	return obj ? 1 : 0;
+	if (!obj)
+		return 0;
+	nt_ObfReferenceObject(obj);
+	return 1;
 }
 
 static PVOID NTAPI nt_PsGetCurrentThreadStackLimit(void)
@@ -13489,29 +14075,41 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 
 	switch (prop) {
 	case 0: /* DevicePropertyDeviceDescription */
-		str = "Glassbone Root Device";
+		if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)))
+			str = "Generic PnP Monitor";
+		else
+			str = "Glassbone Root Device";
 		break;
 	case 1: /* DevicePropertyHardwareID */
 	case 2: /* DevicePropertyCompatibleIDs */
 	{
 		char svc[64];
 
-		if (gb_host_pdo_service_name(dev, svc, sizeof(svc)))
+		if (gb_host_pdo_service_name(dev, svc, sizeof(svc))) {
 			snprintf(ascii, sizeof(ascii), "ROOT\\%s", svc);
-		else
+		} else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))) {
+			char *sp = strchr(ascii, ' ');
+			if (sp)
+				*sp = '\0';
+		} else {
 			strscpy(ascii, "ROOT\\UNKNOWN", sizeof(ascii));
+		}
 		str = ascii;
 		multi_sz = true;
 		break;
 	}
 	case 5: /* DevicePropertyClassName */
-		str = "Display";
+		str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)) ? "Monitor" : "Display";
 		break;
 	case 6: /* DevicePropertyClassGuid */
-		str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+		str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
+			? "{4d36e96e-e325-11ce-bfc1-08002be10318}"
+			: "{4d36e968-e325-11ce-bfc1-08002be10318}";
 		break;
 	case 7: /* DevicePropertyDriverKeyName */
-		str = "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+		str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
+			? "{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"
+			: "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
 		break;
 	case 8: /* DevicePropertyManufacturer */
 		str = "Microsoft";
@@ -13575,38 +14173,229 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-static NTSTATUS NTAPI nt_IoGetDevicePropertyData(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG lcid,
-						 ULONG flags, ULONG size, PVOID data,
-						 PULONG req_sz, PULONG type)
+/* Real PnP Device & Device-Interface Property Store (DEVPROPKEY = GUID + ULONG pid = 20B) */
+struct gb_pnp_prop_entry {
+	struct list_head list;
+	bool             is_iface;
+	PDEVICE_OBJECT   pdo;
+	char             sym_link[GLASSBONE_MAX_NAME];
+	u8               prop_key[20];
+	ULONG            prop_type;
+	ULONG            data_size;
+	void            *data;
+};
+static DEFINE_SPINLOCK(gb_pnp_prop_lock);
+static LIST_HEAD(gb_pnp_props);
+
+static NTSTATUS gb_pnp_prop_set_common(bool is_iface, PDEVICE_OBJECT pdo,
+				       const char *sym_link, const void *prop_key,
+				       ULONG prop_type, ULONG size, const void *data)
 {
-	(void)lcid;
-	(void)flags;
-	(void)size;
-	(void)data;
+	struct gb_pnp_prop_entry *e, *tmp;
+	void *copy = NULL;
+	unsigned long flags;
+
+	if (!prop_key || (is_iface && (!sym_link || !sym_link[0])) || (!is_iface && !pdo))
+		return STATUS_INVALID_PARAMETER;
+	if (size > (64U * 1024U))
+		return STATUS_INVALID_PARAMETER;
+
+	if (size > 0 && data) {
+		copy = kmemdup(data, size, GFP_KERNEL);
+		if (!copy)
+			return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry_safe(e, tmp, &gb_pnp_props, list) {
+		bool same = (e->is_iface == is_iface) &&
+			    (memcmp(e->prop_key, prop_key, 20) == 0) &&
+			    (is_iface ? (strcasecmp(e->sym_link, sym_link) == 0) : (e->pdo == pdo));
+		if (same) {
+			if (size == 0 || !data) {
+				list_del(&e->list);
+				spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+				kfree(e->data);
+				kfree(e);
+				kfree(copy);
+				return STATUS_SUCCESS;
+			}
+			kfree(e->data);
+			e->data = copy;
+			e->data_size = size;
+			e->prop_type = prop_type;
+			spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+			return STATUS_SUCCESS;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+
+	if (size == 0 || !data)
+		return STATUS_SUCCESS;
+
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e) {
+		kfree(copy);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	e->is_iface = is_iface;
+	e->pdo = pdo;
+	if (is_iface)
+		strscpy(e->sym_link, sym_link, sizeof(e->sym_link));
+	memcpy(e->prop_key, prop_key, 20);
+	e->prop_type = prop_type;
+	e->data_size = size;
+	e->data = copy;
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_add_tail(&e->list, &gb_pnp_props);
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_pnp_prop_get_common(bool is_iface, PDEVICE_OBJECT pdo,
+				       const char *sym_link, const void *prop_key,
+				       ULONG size, PVOID data, PULONG req_sz, PULONG type)
+{
+	struct gb_pnp_prop_entry *e;
+	unsigned long flags;
+	NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+
 	if (req_sz)
 		*req_sz = 0;
 	if (type)
 		*type = 0;
+	if (!prop_key || (is_iface && (!sym_link || !sym_link[0])) || (!is_iface && !pdo))
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		bool same = (e->is_iface == is_iface) &&
+			    (memcmp(e->prop_key, prop_key, 20) == 0) &&
+			    (is_iface ? (strcasecmp(e->sym_link, sym_link) == 0) : (e->pdo == pdo));
+		if (same) {
+			if (req_sz)
+				*req_sz = e->data_size;
+			if (type)
+				*type = e->prop_type;
+			if (!data || size < e->data_size) {
+				st = STATUS_BUFFER_TOO_SMALL;
+			} else {
+				if (e->data_size > 0 && e->data)
+					memcpy(data, e->data, e->data_size);
+				st = STATUS_SUCCESS;
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	return st;
+}
+
+NTSTATUS gb_pnp_set_dev_prop(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG type,
+			     ULONG size, PVOID data)
+{
+	return gb_pnp_prop_set_common(false, pdo, NULL, prop_key, type, size, data);
+}
+
+NTSTATUS gb_pnp_get_dev_prop(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG size,
+			     PVOID data, PULONG req_sz, PULONG type)
+{
+	return gb_pnp_prop_get_common(false, pdo, NULL, prop_key, size, data, req_sz, type);
+}
+
+NTSTATUS gb_pnp_set_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG type,
+			       ULONG size, PVOID data)
+{
+	char link_a[GLASSBONE_MAX_NAME];
+	NTSTATUS st;
+
+	if (!sym_link || !sym_link->Buffer)
+		return STATUS_INVALID_PARAMETER;
+	gb_utf16_to_ascii(sym_link, link_a, sizeof(link_a));
+	st = gb_pnp_prop_set_common(true, NULL, link_a, prop_key, type, size, data);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoSetDeviceInterfacePropertyData('%s', type=%u, sz=%u) -> 0x%08x\n",
+			link_a, type, size, (u32)st);
+	return st;
+}
+
+NTSTATUS gb_pnp_get_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG size,
+			       PVOID data, PULONG req_sz, PULONG type)
+{
+	char link_a[GLASSBONE_MAX_NAME];
+
+	if (!sym_link || !sym_link->Buffer)
+		return STATUS_INVALID_PARAMETER;
+	gb_utf16_to_ascii(sym_link, link_a, sizeof(link_a));
+	return gb_pnp_prop_get_common(true, NULL, link_a, prop_key, size, data, req_sz, type);
+}
+
+static NTSTATUS NTAPI nt_IoGetDevicePropertyData(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG lcid,
+						 ULONG flags, ULONG size, PVOID data,
+						 PULONG req_sz, PULONG type)
+{
+	NTSTATUS st;
+
+	(void)lcid;
+	(void)flags;
+	st = gb_pnp_get_dev_prop(pdo, prop_key, size, data, req_sz, type);
 	if (unlikely(gb_trace_nt)) {
 		const u32 *pk = (const u32 *)prop_key;
 
-		pr_info("glassbone[trace]: IoGetDevicePropertyData(pdo=%px key=%08x-%08x-%08x-%08x pid=%u)\n",
+		pr_info("glassbone[trace]: IoGetDevicePropertyData(pdo=%px key=%08x-%08x-%08x-%08x pid=%u) -> 0x%08x\n",
 			pdo, pk ? pk[0] : 0, pk ? pk[1] : 0, pk ? pk[2] : 0, pk ? pk[3] : 0,
-			pk ? pk[4] : 0);
+			pk ? pk[4] : 0, (u32)st);
 	}
-	return STATUS_OBJECT_NAME_NOT_FOUND;
+	return st;
+}
+
+static NTSTATUS gb_cm_open_or_create_path(const char *path, PHANDLE reg_h)
+{
+	WCHAR wide[192];
+	char prefix[192];
+	const char *p;
+	ULONG disp = 0;
+	NTSTATUS st;
+	int n;
+
+	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide) - 1);
+	if (n <= 0)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_cm_open_key(NULL, wide, (size_t)n, 0x00000240U, reg_h);
+	if (NT_SUCCESS(st))
+		return st;
+
+	/* Create missing intermediate components under \Registry\Machine\... */
+	for (p = path + 1; *p; p++) {
+		size_t plen;
+		HANDLE tmp = NULL;
+
+		if (*p != '\\')
+			continue;
+		plen = (size_t)(p - path);
+		if (plen >= sizeof(prefix) || plen <= 17)
+			continue;
+		memcpy(prefix, path, plen);
+		prefix[plen] = '\0';
+		n = gb_ascii_to_utf16(prefix, wide, ARRAY_SIZE(wide) - 1);
+		if (n > 0 && NT_SUCCESS(gb_cm_create_key(NULL, wide, (size_t)n, 0x00000240U,
+							 NULL, 0, 1, &tmp, &disp)))
+			gb_ob_close_handle(tmp);
+	}
+
+	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide) - 1);
+	return gb_cm_create_key(NULL, wide, (size_t)n, 0x00000240U,
+				NULL, 0, 1 /* REG_OPTION_VOLATILE */, reg_h, &disp);
 }
 
 static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_type,
 						 ACCESS_MASK access, PHANDLE reg_h)
 {
-	WCHAR wide[192];
+	char hwids[96];
 	const char *path;
-	ULONG disp = 0;
 	NTSTATUS st;
-	int n;
 
-	(void)dev;
 	(void)access;
 	if (!reg_h)
 		return STATUS_INVALID_PARAMETER;
@@ -13614,20 +14403,21 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 
 	/*
 	 * PLUGPLAY_REGKEY_DEVICE = 1, PLUGPLAY_REGKEY_DRIVER = 2.
-	 * Use the real CM registry so driver parameter queries & writes succeed.
+	 * Separate child-PDO (e.g. monitor) keys from display-adapter keys so
+	 * driver/device parameters never collide.
 	 */
-	if (key_type & 2)
+	if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
+		if (key_type & 2)
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
+		else
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\Default_Monitor\\0000\\Device Parameters";
+	} else if (key_type & 2) {
 		path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
-	else
+	} else {
 		path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\GraphicsDrivers";
+	}
 
-	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide) - 1);
-	if (n <= 0)
-		return STATUS_INVALID_PARAMETER;
-	st = gb_cm_open_key(NULL, wide, (size_t)n, 0x00000240U, reg_h);
-	if (!NT_SUCCESS(st))
-		st = gb_cm_create_key(NULL, wide, (size_t)n, 0x00000240U,
-				      NULL, 0, 1 /* REG_OPTION_VOLATILE */, reg_h, &disp);
+	st = gb_cm_open_or_create_path(path, reg_h);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: IoOpenDeviceRegistryKey(dev=%px type=%u '%s') -> 0x%08x h=%px\n",
 			dev, key_type, path, (u32)st, *reg_h);
@@ -13638,21 +14428,431 @@ static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_f
 							PVOID ev_data, PDRIVER_OBJECT drv,
 							PVOID cb_fn, PVOID ctx, PVOID *entry)
 {
-	(void)ev_cat;
-	(void)ev_flags;
-	(void)ev_data;
+	struct gb_pnp_notif_entry *ne;
+	unsigned long flags;
+
 	(void)drv;
-	(void)cb_fn;
-	(void)ctx;
-	if (entry)
-		*entry = (PVOID)(uintptr_t)0x504E5001ULL;
+	if (!cb_fn || !entry)
+		return STATUS_INVALID_PARAMETER;
+
+	ne = kzalloc(sizeof(*ne), GFP_KERNEL);
+	if (!ne)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	ne->owner = gb_current_driver();
+	ne->cat = ev_cat;
+	ne->cb_fn = cb_fn;
+	ne->ctx = ctx;
+	if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data) {
+		ne->guid = *(const GUID *)ev_data;
+	} else if (ev_cat == GB_PNP_EVENT_CAT_TARGET_DEVICE) {
+		ne->target = ev_data;
+	}
+
+	spin_lock_irqsave(&gb_pnp_notif_lock, flags);
+	list_add_tail(&ne->list, &gb_pnp_notifs);
+	spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
+
+	*entry = ne;
+
+	if (unlikely(gb_trace_nt)) {
+		if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data) {
+			const GUID *g = (const GUID *)ev_data;
+
+			pr_info("glassbone[trace]: IoRegisterPlugPlayNotification(cat=%u flags=0x%x guid=%08x-%04x-%04x cb=%px) -> %px\n",
+				ev_cat, ev_flags, g->Data1, g->Data2, g->Data3, cb_fn, ne);
+		} else {
+			pr_info("glassbone[trace]: IoRegisterPlugPlayNotification(cat=%u flags=0x%x data=%px cb=%px) -> %px\n",
+				ev_cat, ev_flags, ev_data, cb_fn, ne);
+		}
+	}
+
+	if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data &&
+	    (ev_flags & GB_PNPNOTIFY_INCLUDE_EXISTING)) {
+		struct gb_dev_iface_entry *di;
+		char (*links)[GLASSBONE_MAX_NAME];
+		size_t n_links = 0, i;
+		GUID want = *(const GUID *)ev_data;
+
+		links = kmalloc_array(16, GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (links) {
+			spin_lock_irqsave(&gb_dev_iface_lock, flags);
+			list_for_each_entry(di, &gb_dev_ifaces, list) {
+				if (di->enabled &&
+				    memcmp(&di->guid, &want, sizeof(GUID)) == 0 &&
+				    n_links < 16) {
+					strscpy(links[n_links], di->link, GLASSBONE_MAX_NAME);
+					n_links++;
+				}
+			}
+			spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+
+			for (i = 0; i < n_links; i++)
+				gb_pnp_deliver_dev_iface_notif(cb_fn, ctx, &want,
+							       links[i], true);
+			kfree(links);
+		}
+	}
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_pnp_unregister_notification(PVOID entry)
+{
+	struct gb_pnp_notif_entry *ne, *tmp;
+	struct gb_pnp_notif_entry *victim = NULL;
+	unsigned long flags;
+
+	if (!entry)
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_pnp_notif_lock, flags);
+	list_for_each_entry_safe(ne, tmp, &gb_pnp_notifs, list) {
+		if (ne == (struct gb_pnp_notif_entry *)entry) {
+			list_del(&ne->list);
+			victim = ne;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
+
+	kfree(victim);
 	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_IoUnregisterPlugPlayNotification(PVOID entry)
 {
-	(void)entry;
+	return gb_pnp_unregister_notification(entry);
+}
+
+/* ---------------- RTL Dynamic Hash Table (WDK ntddk.h x64 ABI) ---------------- */
+
+struct gb_rtl_hash_entry {
+	LIST_ENTRY Linkage;
+	ULONG_PTR  Signature;
+};
+
+struct gb_rtl_hash_ctx {
+	PLIST_ENTRY ChainHead;
+	PLIST_ENTRY PrevLinkage;
+	ULONG_PTR   Signature;
+};
+
+struct gb_rtl_hash_enum {
+	struct gb_rtl_hash_entry HashEntry;
+	PLIST_ENTRY              ChainHead;
+	ULONG                    BucketIndex;
+};
+
+struct gb_rtl_hash_table {
+	ULONG Flags;
+	ULONG Shift;
+	ULONG TableSize;
+	ULONG Pivot;
+	ULONG DivisorMask;
+	ULONG NumEntries;
+	ULONG NonEmptyBuckets;
+	ULONG NumEnumerators;
+	PVOID Directory;
+};
+
+#define GB_RTL_HT_ALLOC_HEADER 0x00000001U
+#define GB_RTL_HT_DEFAULT_SIZE 128U
+
+static inline ULONG gb_rtl_ht_bucket(const struct gb_rtl_hash_table *ht, ULONG_PTR sig)
+{
+	u64 h = (u64)sig * 0x9E3779B97F4A7C15ULL;
+
+	return (ULONG)((h >> 32) ^ h) & ht->DivisorMask;
+}
+
+static BOOLEAN NTAPI nt_RtlCreateHashTable(struct gb_rtl_hash_table **out_ht,
+					   ULONG shift, ULONG flags)
+{
+	struct gb_rtl_hash_table *ht;
+	LIST_ENTRY *buckets;
+	bool alloc_hdr = false;
+	ULONG i;
+
+	if (!out_ht)
+		return 0;
+	ht = *out_ht;
+	if (!ht) {
+		ht = gb_pool_alloc_common(sizeof(*ht), 0x74487452U, true);
+		if (!ht)
+			return 0;
+		alloc_hdr = true;
+	} else {
+		memset(ht, 0, sizeof(*ht));
+	}
+
+	buckets = gb_pool_alloc_common(GB_RTL_HT_DEFAULT_SIZE * sizeof(LIST_ENTRY),
+				       0x74487452U, true);
+	if (!buckets) {
+		if (alloc_hdr)
+			nt_ExFreePool(ht);
+		return 0;
+	}
+	for (i = 0; i < GB_RTL_HT_DEFAULT_SIZE; i++) {
+		buckets[i].Flink = &buckets[i];
+		buckets[i].Blink = &buckets[i];
+	}
+
+	ht->Flags = flags | (alloc_hdr ? GB_RTL_HT_ALLOC_HEADER : 0U);
+	ht->Shift = shift;
+	ht->TableSize = GB_RTL_HT_DEFAULT_SIZE;
+	ht->DivisorMask = GB_RTL_HT_DEFAULT_SIZE - 1U;
+	ht->Directory = buckets;
+	*out_ht = ht;
+	return 1;
+}
+
+static void NTAPI nt_RtlDeleteHashTable(struct gb_rtl_hash_table *ht)
+{
+	if (!ht)
+		return;
+	if (ht->Directory) {
+		nt_ExFreePool(ht->Directory);
+		ht->Directory = NULL;
+	}
+	if (ht->Flags & GB_RTL_HT_ALLOC_HEADER)
+		nt_ExFreePool(ht);
+}
+
+static BOOLEAN NTAPI nt_RtlInsertEntryHashTable(struct gb_rtl_hash_table *ht,
+						struct gb_rtl_hash_entry *entry,
+						ULONG_PTR sig,
+						struct gb_rtl_hash_ctx *ctx)
+{
+	LIST_ENTRY *buckets, *head, *next;
+	ULONG idx;
+
+	if (!ht || !ht->Directory || !entry)
+		return 0;
+	buckets = (LIST_ENTRY *)ht->Directory;
+	idx = gb_rtl_ht_bucket(ht, sig);
+	head = &buckets[idx];
+	if (head->Flink == head)
+		ht->NonEmptyBuckets++;
+
+	entry->Signature = sig;
+	next = head->Flink;
+	entry->Linkage.Flink = next;
+	entry->Linkage.Blink = head;
+	next->Blink = &entry->Linkage;
+	head->Flink = &entry->Linkage;
+	ht->NumEntries++;
+
+	if (ctx) {
+		ctx->ChainHead = head;
+		ctx->PrevLinkage = head;
+		ctx->Signature = sig;
+	}
+	return 1;
+}
+
+static BOOLEAN NTAPI nt_RtlRemoveEntryHashTable(struct gb_rtl_hash_table *ht,
+						struct gb_rtl_hash_entry *entry,
+						struct gb_rtl_hash_ctx *ctx)
+{
+	LIST_ENTRY *prev, *next;
+
+	(void)ctx;
+	if (!ht || !entry || !entry->Linkage.Flink || !entry->Linkage.Blink)
+		return 0;
+	prev = entry->Linkage.Blink;
+	next = entry->Linkage.Flink;
+	prev->Flink = next;
+	next->Blink = prev;
+	entry->Linkage.Flink = NULL;
+	entry->Linkage.Blink = NULL;
+	if (ht->NumEntries > 0)
+		ht->NumEntries--;
+	if (prev == next && ht->NonEmptyBuckets > 0)
+		ht->NonEmptyBuckets--;
+	return 1;
+}
+
+static struct gb_rtl_hash_entry *NTAPI
+nt_RtlLookupEntryHashTable(struct gb_rtl_hash_table *ht, ULONG_PTR sig,
+			   struct gb_rtl_hash_ctx *ctx)
+{
+	LIST_ENTRY *buckets, *head, *cur;
+	ULONG idx;
+
+	if (!ht || !ht->Directory)
+		return NULL;
+	buckets = (LIST_ENTRY *)ht->Directory;
+	idx = gb_rtl_ht_bucket(ht, sig);
+	head = &buckets[idx];
+	if (ctx) {
+		ctx->ChainHead = head;
+		ctx->PrevLinkage = head;
+		ctx->Signature = sig;
+	}
+	for (cur = head->Flink; cur && cur != head; cur = cur->Flink) {
+		struct gb_rtl_hash_entry *ent =
+			container_of(cur, struct gb_rtl_hash_entry, Linkage);
+		if (ent->Signature == sig) {
+			if (ctx)
+				ctx->PrevLinkage = cur->Blink;
+			return ent;
+		}
+	}
+	return NULL;
+}
+
+static struct gb_rtl_hash_entry *NTAPI
+nt_RtlGetNextEntryHashTable(struct gb_rtl_hash_table *ht,
+			    struct gb_rtl_hash_ctx *ctx)
+{
+	LIST_ENTRY *head, *cur;
+
+	(void)ht;
+	if (!ctx || !ctx->ChainHead || !ctx->PrevLinkage)
+		return NULL;
+	head = ctx->ChainHead;
+	cur = ctx->PrevLinkage->Flink;
+	if (cur && cur != head)
+		cur = cur->Flink;
+	for (; cur && cur != head; cur = cur->Flink) {
+		struct gb_rtl_hash_entry *ent =
+			container_of(cur, struct gb_rtl_hash_entry, Linkage);
+		if (ent->Signature == ctx->Signature) {
+			ctx->PrevLinkage = cur->Blink;
+			return ent;
+		}
+	}
+	return NULL;
+}
+
+static BOOLEAN NTAPI nt_RtlInitEnumerationHashTable(struct gb_rtl_hash_table *ht,
+						    struct gb_rtl_hash_enum *en)
+{
+	LIST_ENTRY *buckets;
+
+	if (!ht || !ht->Directory || !en)
+		return 0;
+	buckets = (LIST_ENTRY *)ht->Directory;
+	memset(en, 0, sizeof(*en));
+	en->BucketIndex = 0;
+	en->ChainHead = &buckets[0];
+	en->HashEntry.Linkage.Flink = buckets[0].Flink;
+	en->HashEntry.Linkage.Blink = &buckets[0];
+	ht->NumEnumerators++;
+	return 1;
+}
+
+static struct gb_rtl_hash_entry *NTAPI
+nt_RtlEnumerateEntryHashTable(struct gb_rtl_hash_table *ht,
+			      struct gb_rtl_hash_enum *en)
+{
+	LIST_ENTRY *buckets, *cur;
+
+	if (!ht || !ht->Directory || !en)
+		return NULL;
+	buckets = (LIST_ENTRY *)ht->Directory;
+	cur = en->HashEntry.Linkage.Flink;
+	while (en->BucketIndex < ht->TableSize) {
+		LIST_ENTRY *head = &buckets[en->BucketIndex];
+
+		if (cur && cur != head) {
+			en->HashEntry.Linkage.Flink = cur->Flink;
+			return container_of(cur, struct gb_rtl_hash_entry, Linkage);
+		}
+		en->BucketIndex++;
+		if (en->BucketIndex >= ht->TableSize)
+			break;
+		en->ChainHead = &buckets[en->BucketIndex];
+		cur = en->ChainHead->Flink;
+	}
+	en->HashEntry.Linkage.Flink = NULL;
+	return NULL;
+}
+
+static void NTAPI nt_RtlEndEnumerationHashTable(struct gb_rtl_hash_table *ht,
+						struct gb_rtl_hash_enum *en)
+{
+	if (ht && ht->NumEnumerators > 0)
+		ht->NumEnumerators--;
+	if (en)
+		memset(en, 0, sizeof(*en));
+}
+
+/* ---------------- WNF / KMDF / Power / Misc Generic Exports ---------------- */
+
+static NTSTATUS NTAPI nt_ZwQueryWnfStateData(const u64 *state_name, const void *type_id,
+					     const void *explicit_scope, u32 *change_stamp,
+					     void *buf, u32 *buf_size)
+{
+	(void)type_id;
+	return gb_wnf_query_kernel(state_name, (u64)(uintptr_t)explicit_scope,
+				   change_stamp, buf, buf_size);
+}
+
+static void NTAPI nt_PoSetSystemState(ULONG flags)
+{
+	(void)flags;
+}
+
+static BOOLEAN NTAPI nt_PoGetSystemWake(PIRP irp)
+{
+	(void)irp;
+	return 0;
+}
+
+static void NTAPI nt_PoSetSystemWake(PIRP irp)
+{
+	(void)irp;
+}
+
+static void NTAPI nt_DbgBreakPoint(void)
+{
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: DbgBreakPoint invoked (ignored)\n");
+}
+
+static NTSTATUS NTAPI nt_IoGetActivityIdIrp(PIRP irp, GUID *guid)
+{
+	(void)irp;
+	(void)guid;
+	return (NTSTATUS)0xC0000225L; /* STATUS_NOT_FOUND */
+}
+
+static NTSTATUS NTAPI nt_IoSetActivityIdIrp(PIRP irp, const GUID *guid)
+{
+	(void)irp;
+	(void)guid;
 	return STATUS_SUCCESS;
+}
+
+static PEPROCESS NTAPI nt_IoGetInitiatorProcess(PVOID file_obj)
+{
+	(void)file_obj;
+	return NULL;
+}
+
+static void NTAPI nt_IoRequestDeviceEject(PDEVICE_OBJECT pdo)
+{
+	(void)pdo;
+}
+
+static KIRQL NTAPI nt_KeAcquireInterruptSpinLock(PVOID interrupt)
+{
+	(void)interrupt;
+	return 0;
+}
+
+static void NTAPI nt_KeReleaseInterruptSpinLock(PVOID interrupt, KIRQL old_irql)
+{
+	(void)interrupt;
+	(void)old_irql;
+}
+
+static PVOID NTAPI nt_VfQueryDispatchTable(ULONG type)
+{
+	(void)type;
+	return NULL;
 }
 
 struct gb_drv_ext_entry {
@@ -14697,6 +15897,9 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 	(void)alloc_type;
 	st = gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
 				    sec_off, view_sz, prot);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: MmMapViewOfSection(sec=%px, pid=%u) -> 0x%08x\n",
+			sec_obj, proc ? (u32)(uintptr_t)gb_ps_process_id(proc) : 0, (u32)st);
 	gb_uac_restore_if_active();
 	return st;
 }
@@ -14733,6 +15936,10 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 	}
 	st = gb_section_create_kernel(sec_obj, max_sz ? (u64)max_sz->QuadPart : 0,
 				      page_prot, alloc_attrs, filp);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: MmCreateSection(sz=0x%llx) -> 0x%08x sec=%px\n",
+			max_sz ? (unsigned long long)max_sz->QuadPart : 0ULL, (u32)st,
+			sec_obj ? *sec_obj : NULL);
 	if (filp)
 		fput(filp);
 	return st;
@@ -14875,7 +16082,10 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByPointerWithTag(PVOID obj, ACCESS_MAS
 	(void)obj_type;
 	(void)mode;
 	(void)tag;
-	return obj ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+	if (!obj)
+		return STATUS_INVALID_PARAMETER;
+	nt_ObfReferenceObject(obj);
+	return STATUS_SUCCESS;
 }
 
 static void NTAPI nt_ObDereferenceObjectWithTag(PVOID obj, ULONG tag)
@@ -14894,9 +16104,8 @@ static NTSTATUS NTAPI nt_ObDuplicateObject(PEPROCESS src_proc, HANDLE src_h,
 					   ACCESS_MASK access, ULONG attrs,
 					   ULONG opts, KPROCESSOR_MODE prev_mode)
 {
-	(void)prev_mode;
-	return nt_ZwDuplicateObject((HANDLE)src_proc, src_h, (HANDLE)dst_proc, dst_h,
-				    access, attrs, opts);
+	return gb_ob_duplicate_object(src_proc, src_h, dst_proc, dst_h,
+				      access, attrs, opts, prev_mode);
 }
 
 static NTSTATUS NTAPI nt_IoQueryFullDriverPath(PDRIVER_OBJECT drv, PUNICODE_STRING full_path)
@@ -15013,7 +16222,11 @@ static void NTAPI nt_IoInitializeIrp(PIRP irp, USHORT pkt_sz, CCHAR stack_sz)
 	irp->Type = 6;
 	irp->Size = pkt_sz;
 	irp->StackCount = stack_sz;
-	irp->CurrentLocation = stack_sz + 1;
+	irp->CurrentLocation = (CCHAR)(stack_sz + 1);
+	if (stack_sz > 0 &&
+	    pkt_sz >= sizeof(IRP) + (size_t)stack_sz * sizeof(IO_STACK_LOCATION))
+		irp->Tail.CurrentStackLocation =
+			(PIO_STACK_LOCATION)((u8 *)irp + sizeof(IRP)) + stack_sz;
 }
 
 static USHORT NTAPI nt_IoSizeOfIrp(CCHAR stack_sz)
@@ -15023,26 +16236,29 @@ static USHORT NTAPI nt_IoSizeOfIrp(CCHAR stack_sz)
 
 static PIRP NTAPI nt_IoMakeAssociatedIrp(PIRP master, CCHAR stack_sz)
 {
-	USHORT sz = nt_IoSizeOfIrp(stack_sz);
-	PIRP irp = gb_pool_alloc_common(sz, 0x70724947U, true);
-
 	(void)master;
-	if (irp)
-		nt_IoInitializeIrp(irp, sz, stack_sz);
-	return irp;
+	return nt_IoAllocateIrp(stack_sz > 0 ? stack_sz : 1, 0);
 }
 
 static NTSTATUS NTAPI nt_IoSetCompletionRoutineEx(PDEVICE_OBJECT dev, PIRP irp, PVOID comp_fn,
 						  PVOID ctx, BOOLEAN on_ok, BOOLEAN on_err,
 						  BOOLEAN on_cancel)
 {
+	PIO_STACK_LOCATION next;
+
 	(void)dev;
-	(void)irp;
-	(void)comp_fn;
-	(void)ctx;
-	(void)on_ok;
-	(void)on_err;
-	(void)on_cancel;
+	if (!irp || !irp->Tail.CurrentStackLocation || irp->CurrentLocation <= 1)
+		return STATUS_INVALID_PARAMETER;
+	next = irp->Tail.CurrentStackLocation - 1;
+	next->CompletionRoutine = comp_fn;
+	next->Context = ctx;
+	next->Control = 0;
+	if (on_ok)
+		next->Control |= SL_INVOKE_ON_SUCCESS;
+	if (on_err)
+		next->Control |= SL_INVOKE_ON_ERROR;
+	if (on_cancel)
+		next->Control |= SL_INVOKE_ON_CANCEL;
 	return STATUS_SUCCESS;
 }
 
@@ -15244,8 +16460,9 @@ static BOOLEAN NTAPI nt_ExTryAcquireSpinLockExclusiveAtDpcLevel(PVOID lock)
 static void NTAPI nt_ExInitializeAutoExpandPushLock(PVOID lock, ULONG flags)
 {
 	(void)flags;
+	/* Windows x64 sizeof(EX_PUSH_LOCK_AUTO_EXPAND) == 0x10 (16 bytes) */
 	if (lock)
-		memset(lock, 0, 24);
+		memset(lock, 0, 16);
 }
 
 static void NTAPI nt_ExCleanupAutoExpandPushLock(PVOID lock)
@@ -16933,49 +18150,59 @@ static LONG NTAPI nt_RtlCompareUnicodeStrings(const WCHAR *s1, SIZE_T len1,
 	return (len1 < len2) ? -1 : 1;
 }
 
-/* Clean-room RTL_AVL_TABLE / RTL_GENERIC_TABLE backed by doubly-linked nodes */
+/* Clean-room RTL_AVL_TABLE (0x68B) & RTL_GENERIC_TABLE (0x48B) with exact WDK x64 ABI */
 struct gb_rtl_table_node {
 	struct list_head list;
 	ULONG            buf_size;
 	u8               data[];
 };
 
-struct gb_rtl_table_hdr {
-	struct list_head head;
-	void            *compare_fn;
-	void            *alloc_fn;
-	void            *free_fn;
-	PVOID            table_ctx;
-	ULONG            count;
-	struct gb_rtl_table_node *enum_cursor;
+struct gb_rtl_avl_table_hdr {
+	struct list_head          head;          /* +0x00 (BalancedRoot.Parent/LeftChild) */
+	PVOID                     _pad_10[2];    /* +0x10 (RightChild, Balance/Reserved) */
+	struct gb_rtl_table_node *enum_cursor;   /* +0x20 (OrderedPointer) */
+	ULONG                     which_ordered; /* +0x28 (WhichOrderedElement) */
+	ULONG                     count;         /* +0x2C (NumberGenericTableElements) */
+	ULONG                     depth;         /* +0x30 (DepthOfTree) */
+	ULONG                     _pad_34;       /* +0x34 */
+	PVOID                     restart_key;   /* +0x38 (RestartKey) */
+	ULONG                     delete_count;  /* +0x40 (DeleteCount) */
+	ULONG                     _pad_44;       /* +0x44 */
+	void                     *compare_fn;    /* +0x48 (CompareRoutine) */
+	void                     *alloc_fn;      /* +0x50 (AllocateRoutine) */
+	void                     *free_fn;       /* +0x58 (FreeRoutine) */
+	PVOID                     table_ctx;     /* +0x60 (TableContext) */
 };
+_Static_assert(offsetof(struct gb_rtl_avl_table_hdr, count) == 0x2C, "RTL_AVL_TABLE.NumberGenericTableElements");
+_Static_assert(offsetof(struct gb_rtl_avl_table_hdr, compare_fn) == 0x48, "RTL_AVL_TABLE.CompareRoutine");
+_Static_assert(offsetof(struct gb_rtl_avl_table_hdr, table_ctx) == 0x60, "RTL_AVL_TABLE.TableContext");
+_Static_assert(sizeof(struct gb_rtl_avl_table_hdr) == 0x68, "sizeof(RTL_AVL_TABLE)");
 
-static void NTAPI nt_RtlInitializeGenericTableAvl(PVOID table, void *compare_fn, void *alloc_fn,
-						  void *free_fn, PVOID ctx)
+struct gb_rtl_gen_table_hdr {
+	PVOID                     table_root;    /* +0x00 (TableRoot) */
+	struct list_head          head;          /* +0x08 (InsertOrderList) */
+	struct gb_rtl_table_node *enum_cursor;   /* +0x18 (OrderedPointer) */
+	ULONG                     which_ordered; /* +0x20 (WhichOrderedElement) */
+	ULONG                     count;         /* +0x24 (NumberGenericTableElements) */
+	void                     *compare_fn;    /* +0x28 (CompareRoutine) */
+	void                     *alloc_fn;      /* +0x30 (AllocateRoutine) */
+	void                     *free_fn;       /* +0x38 (FreeRoutine) */
+	PVOID                     table_ctx;     /* +0x40 (TableContext) */
+};
+_Static_assert(offsetof(struct gb_rtl_gen_table_hdr, count) == 0x24, "RTL_GENERIC_TABLE.NumberGenericTableElements");
+_Static_assert(offsetof(struct gb_rtl_gen_table_hdr, compare_fn) == 0x28, "RTL_GENERIC_TABLE.CompareRoutine");
+_Static_assert(offsetof(struct gb_rtl_gen_table_hdr, table_ctx) == 0x40, "RTL_GENERIC_TABLE.TableContext");
+_Static_assert(sizeof(struct gb_rtl_gen_table_hdr) == 0x48, "sizeof(RTL_GENERIC_TABLE)");
+
+static PVOID gb_rtl_table_lookup(PVOID table, struct list_head *head, void *compare_fn, PVOID buf)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
-
-	if (!t)
-		return;
-	INIT_LIST_HEAD(&t->head);
-	t->compare_fn = compare_fn;
-	t->alloc_fn = alloc_fn;
-	t->free_fn = free_fn;
-	t->table_ctx = ctx;
-	t->count = 0;
-	t->enum_cursor = NULL;
-}
-
-static PVOID NTAPI nt_RtlLookupElementGenericTableAvl(PVOID table, PVOID buf)
-{
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
 	struct gb_rtl_table_node *n;
 
-	if (!t || !buf || !t->compare_fn)
+	if (!table || !buf || !compare_fn)
 		return NULL;
-	list_for_each_entry(n, &t->head, list) {
-		ULONG cmp = (ULONG)gb_win64_call3(t->compare_fn,
-						  (u64)(uintptr_t)t,
+	list_for_each_entry(n, head, list) {
+		ULONG cmp = (ULONG)gb_win64_call3(compare_fn,
+						  (u64)(uintptr_t)table,
 						  (u64)(uintptr_t)buf,
 						  (u64)(uintptr_t)n->data);
 		if (cmp == 2) /* GenericEqual */
@@ -16984,27 +18211,27 @@ static PVOID NTAPI nt_RtlLookupElementGenericTableAvl(PVOID table, PVOID buf)
 	return NULL;
 }
 
-static PVOID NTAPI nt_RtlInsertElementGenericTableAvl(PVOID table, PVOID buf, ULONG buf_sz,
-						      PBOOLEAN new_elem)
+static PVOID gb_rtl_table_insert(PVOID table, struct list_head *head, ULONG *count,
+				 void *compare_fn, void *alloc_fn,
+				 PVOID buf, ULONG buf_sz, PBOOLEAN new_elem)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
 	struct gb_rtl_table_node *n;
 	PVOID existing;
 
-	if (!t || !buf) {
+	if (!table || !buf) {
 		if (new_elem)
 			*new_elem = 0;
 		return NULL;
 	}
-	existing = nt_RtlLookupElementGenericTableAvl(table, buf);
+	existing = gb_rtl_table_lookup(table, head, compare_fn, buf);
 	if (existing) {
 		if (new_elem)
 			*new_elem = 0;
 		return existing;
 	}
-	if (t->alloc_fn)
+	if (alloc_fn)
 		n = (struct gb_rtl_table_node *)(uintptr_t)gb_win64_call2(
-			t->alloc_fn, (u64)(uintptr_t)t,
+			alloc_fn, (u64)(uintptr_t)table,
 			(u64)(sizeof(*n) + buf_sz));
 	else
 		n = gb_pool_alloc_common(sizeof(*n) + buf_sz, 0x6C764152U, true);
@@ -17015,33 +18242,34 @@ static PVOID NTAPI nt_RtlInsertElementGenericTableAvl(PVOID table, PVOID buf, UL
 	}
 	n->buf_size = buf_sz;
 	memcpy(n->data, buf, buf_sz);
-	list_add_tail(&n->list, &t->head);
-	t->count++;
+	list_add_tail(&n->list, head);
+	(*count)++;
 	if (new_elem)
 		*new_elem = 1;
 	return n->data;
 }
 
-static BOOLEAN NTAPI nt_RtlDeleteElementGenericTableAvl(PVOID table, PVOID buf)
+static BOOLEAN gb_rtl_table_delete(PVOID table, struct list_head *head, ULONG *count,
+				   struct gb_rtl_table_node **cursor,
+				   void *compare_fn, void *free_fn, PVOID buf)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
 	struct gb_rtl_table_node *n, *tmp;
 
-	if (!t || !buf || !t->compare_fn)
+	if (!table || !buf || !compare_fn)
 		return 0;
-	list_for_each_entry_safe(n, tmp, &t->head, list) {
-		ULONG cmp = (ULONG)gb_win64_call3(t->compare_fn,
-						  (u64)(uintptr_t)t,
+	list_for_each_entry_safe(n, tmp, head, list) {
+		ULONG cmp = (ULONG)gb_win64_call3(compare_fn,
+						  (u64)(uintptr_t)table,
 						  (u64)(uintptr_t)buf,
 						  (u64)(uintptr_t)n->data);
 		if (cmp == 2) {
-			if (t->enum_cursor == n)
-				t->enum_cursor = NULL;
+			if (*cursor == n)
+				*cursor = NULL;
 			list_del(&n->list);
-			if (t->count > 0)
-				t->count--;
-			if (t->free_fn)
-				gb_win64_call2(t->free_fn, (u64)(uintptr_t)t, (u64)(uintptr_t)n);
+			if (*count > 0)
+				(*count)--;
+			if (free_fn)
+				gb_win64_call2(free_fn, (u64)(uintptr_t)table, (u64)(uintptr_t)n);
 			else
 				nt_ExFreePool(n);
 			return 1;
@@ -17050,38 +18278,36 @@ static BOOLEAN NTAPI nt_RtlDeleteElementGenericTableAvl(PVOID table, PVOID buf)
 	return 0;
 }
 
-static PVOID NTAPI nt_RtlEnumerateGenericTableAvl(PVOID table, BOOLEAN restart)
+static PVOID gb_rtl_table_enum(struct list_head *head, struct gb_rtl_table_node **cursor,
+			       BOOLEAN restart)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
-
-	if (!t || list_empty(&t->head))
+	if (list_empty(head))
 		return NULL;
-	if (restart || !t->enum_cursor) {
-		t->enum_cursor = list_first_entry(&t->head, struct gb_rtl_table_node, list);
-		return t->enum_cursor->data;
+	if (restart || !*cursor) {
+		*cursor = list_first_entry(head, struct gb_rtl_table_node, list);
+		return (*cursor)->data;
 	}
-	if (list_is_last(&t->enum_cursor->list, &t->head)) {
-		t->enum_cursor = NULL;
+	if (list_is_last(&(*cursor)->list, head)) {
+		*cursor = NULL;
 		return NULL;
 	}
-	t->enum_cursor = list_next_entry(t->enum_cursor, list);
-	return t->enum_cursor->data;
+	*cursor = list_next_entry(*cursor, list);
+	return (*cursor)->data;
 }
 
-static PVOID NTAPI nt_RtlEnumerateGenericTableWithoutSplayingAvl(PVOID table, PVOID *restart_key)
+static PVOID gb_rtl_table_enum_nosplay(struct list_head *head, PVOID *restart_key)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
 	struct gb_rtl_table_node *cur;
 
-	if (!t || !restart_key || list_empty(&t->head))
+	if (!restart_key || list_empty(head))
 		return NULL;
 	cur = (struct gb_rtl_table_node *)(*restart_key);
 	if (!cur) {
-		cur = list_first_entry(&t->head, struct gb_rtl_table_node, list);
+		cur = list_first_entry(head, struct gb_rtl_table_node, list);
 		*restart_key = cur;
 		return cur->data;
 	}
-	if (list_is_last(&cur->list, &t->head)) {
+	if (list_is_last(&cur->list, head)) {
 		*restart_key = NULL;
 		return NULL;
 	}
@@ -17090,34 +18316,175 @@ static PVOID NTAPI nt_RtlEnumerateGenericTableWithoutSplayingAvl(PVOID table, PV
 	return cur->data;
 }
 
+static PVOID gb_rtl_table_get_elem(struct list_head *head, ULONG idx)
+{
+	struct gb_rtl_table_node *n;
+	ULONG i = 0;
+
+	list_for_each_entry(n, head, list) {
+		if (i == idx)
+			return n->data;
+		i++;
+	}
+	return NULL;
+}
+
+static void NTAPI nt_RtlInitializeGenericTableAvl(PVOID table, void *compare_fn, void *alloc_fn,
+						  void *free_fn, PVOID ctx)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	if (!t)
+		return;
+	memset(t, 0, sizeof(*t));
+	INIT_LIST_HEAD(&t->head);
+	t->compare_fn = compare_fn;
+	t->alloc_fn = alloc_fn;
+	t->free_fn = free_fn;
+	t->table_ctx = ctx;
+}
+
+static PVOID NTAPI nt_RtlLookupElementGenericTableAvl(PVOID table, PVOID buf)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	return t ? gb_rtl_table_lookup(table, &t->head, t->compare_fn, buf) : NULL;
+}
+
+static PVOID NTAPI nt_RtlInsertElementGenericTableAvl(PVOID table, PVOID buf, ULONG buf_sz,
+						      PBOOLEAN new_elem)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	if (!t) {
+		if (new_elem)
+			*new_elem = 0;
+		return NULL;
+	}
+	return gb_rtl_table_insert(table, &t->head, &t->count, t->compare_fn, t->alloc_fn,
+				   buf, buf_sz, new_elem);
+}
+
+static BOOLEAN NTAPI nt_RtlDeleteElementGenericTableAvl(PVOID table, PVOID buf)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	return t ? gb_rtl_table_delete(table, &t->head, &t->count, &t->enum_cursor,
+				       t->compare_fn, t->free_fn, buf) : 0;
+}
+
+static PVOID NTAPI nt_RtlEnumerateGenericTableAvl(PVOID table, BOOLEAN restart)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	return t ? gb_rtl_table_enum(&t->head, &t->enum_cursor, restart) : NULL;
+}
+
+static PVOID NTAPI nt_RtlEnumerateGenericTableWithoutSplayingAvl(PVOID table, PVOID *restart_key)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	return t ? gb_rtl_table_enum_nosplay(&t->head, restart_key) : NULL;
+}
+
 static ULONG NTAPI nt_RtlNumberGenericTableElementsAvl(PVOID table)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
 
 	return t ? t->count : 0;
 }
 
 static BOOLEAN NTAPI nt_RtlIsGenericTableEmptyAvl(PVOID table)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
 
 	return (!t || t->count == 0) ? 1 : 0;
 }
 
 static PVOID NTAPI nt_RtlGetElementGenericTableAvl(PVOID table, ULONG idx)
 {
-	struct gb_rtl_table_hdr *t = (struct gb_rtl_table_hdr *)table;
-	struct gb_rtl_table_node *n;
-	ULONG i = 0;
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+
+	return t ? gb_rtl_table_get_elem(&t->head, idx) : NULL;
+}
+
+static void NTAPI nt_RtlInitializeGenericTable(PVOID table, void *compare_fn, void *alloc_fn,
+					       void *free_fn, PVOID ctx)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
 
 	if (!t)
+		return;
+	memset(t, 0, sizeof(*t));
+	INIT_LIST_HEAD(&t->head);
+	t->compare_fn = compare_fn;
+	t->alloc_fn = alloc_fn;
+	t->free_fn = free_fn;
+	t->table_ctx = ctx;
+}
+
+static PVOID NTAPI nt_RtlLookupElementGenericTable(PVOID table, PVOID buf)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return t ? gb_rtl_table_lookup(table, &t->head, t->compare_fn, buf) : NULL;
+}
+
+static PVOID NTAPI nt_RtlInsertElementGenericTable(PVOID table, PVOID buf, ULONG buf_sz,
+						   PBOOLEAN new_elem)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	if (!t) {
+		if (new_elem)
+			*new_elem = 0;
 		return NULL;
-	list_for_each_entry(n, &t->head, list) {
-		if (i == idx)
-			return n->data;
-		i++;
 	}
-	return NULL;
+	return gb_rtl_table_insert(table, &t->head, &t->count, t->compare_fn, t->alloc_fn,
+				   buf, buf_sz, new_elem);
+}
+
+static BOOLEAN NTAPI nt_RtlDeleteElementGenericTable(PVOID table, PVOID buf)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return t ? gb_rtl_table_delete(table, &t->head, &t->count, &t->enum_cursor,
+				       t->compare_fn, t->free_fn, buf) : 0;
+}
+
+static PVOID NTAPI nt_RtlEnumerateGenericTable(PVOID table, BOOLEAN restart)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return t ? gb_rtl_table_enum(&t->head, &t->enum_cursor, restart) : NULL;
+}
+
+static PVOID NTAPI nt_RtlEnumerateGenericTableWithoutSplaying(PVOID table, PVOID *restart_key)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return t ? gb_rtl_table_enum_nosplay(&t->head, restart_key) : NULL;
+}
+
+static ULONG NTAPI nt_RtlNumberGenericTableElements(PVOID table)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return t ? t->count : 0;
+}
+
+static BOOLEAN NTAPI nt_RtlIsGenericTableEmpty(PVOID table)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return (!t || t->count == 0) ? 1 : 0;
+}
+
+static PVOID NTAPI nt_RtlGetElementGenericTable(PVOID table, ULONG idx)
+{
+	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
+
+	return t ? gb_rtl_table_get_elem(&t->head, idx) : NULL;
 }
 
 /* ---------------- Extended fltmgr.sys & ndis.sys Shims ---------------- */
@@ -18042,6 +19409,28 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoOpenDeviceRegistryKey",            (void *)nt_IoOpenDeviceRegistryKey },
 	{ "IoRegisterPlugPlayNotification",     (void *)nt_IoRegisterPlugPlayNotification },
 	{ "IoUnregisterPlugPlayNotification",   (void *)nt_IoUnregisterPlugPlayNotification },
+	{ "RtlCreateHashTable",                 (void *)nt_RtlCreateHashTable },
+	{ "RtlDeleteHashTable",                 (void *)nt_RtlDeleteHashTable },
+	{ "RtlInsertEntryHashTable",            (void *)nt_RtlInsertEntryHashTable },
+	{ "RtlRemoveEntryHashTable",            (void *)nt_RtlRemoveEntryHashTable },
+	{ "RtlLookupEntryHashTable",            (void *)nt_RtlLookupEntryHashTable },
+	{ "RtlGetNextEntryHashTable",           (void *)nt_RtlGetNextEntryHashTable },
+	{ "RtlInitEnumerationHashTable",        (void *)nt_RtlInitEnumerationHashTable },
+	{ "RtlEnumerateEntryHashTable",         (void *)nt_RtlEnumerateEntryHashTable },
+	{ "RtlEndEnumerationHashTable",         (void *)nt_RtlEndEnumerationHashTable },
+	{ "ZwQueryWnfStateData",                (void *)nt_ZwQueryWnfStateData },
+	{ "NtQueryWnfStateData",                (void *)nt_ZwQueryWnfStateData },
+	{ "PoSetSystemState",                   (void *)nt_PoSetSystemState },
+	{ "PoGetSystemWake",                    (void *)nt_PoGetSystemWake },
+	{ "PoSetSystemWake",                    (void *)nt_PoSetSystemWake },
+	{ "DbgBreakPoint",                      (void *)nt_DbgBreakPoint },
+	{ "IoGetActivityIdIrp",                 (void *)nt_IoGetActivityIdIrp },
+	{ "IoSetActivityIdIrp",                 (void *)nt_IoSetActivityIdIrp },
+	{ "IoGetInitiatorProcess",              (void *)nt_IoGetInitiatorProcess },
+	{ "IoRequestDeviceEject",               (void *)nt_IoRequestDeviceEject },
+	{ "KeAcquireInterruptSpinLock",         (void *)nt_KeAcquireInterruptSpinLock },
+	{ "KeReleaseInterruptSpinLock",         (void *)nt_KeReleaseInterruptSpinLock },
+	{ "VfQueryDispatchTable",               (void *)nt_VfQueryDispatchTable },
 	{ "IoGetDriverObjectExtension",         (void *)nt_IoGetDriverObjectExtension },
 	{ "IoAllocateDriverObjectExtension",    (void *)nt_IoAllocateDriverObjectExtension },
 	{ "IoAttachDevice",                     (void *)nt_IoAttachDevice },
@@ -18464,15 +19853,15 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlNumberGenericTableElementsAvl",   (void *)nt_RtlNumberGenericTableElementsAvl },
 	{ "RtlIsGenericTableEmptyAvl",          (void *)nt_RtlIsGenericTableEmptyAvl },
 	{ "RtlGetElementGenericTableAvl",       (void *)nt_RtlGetElementGenericTableAvl },
-	{ "RtlInitializeGenericTable",          (void *)nt_RtlInitializeGenericTableAvl },
-	{ "RtlInsertElementGenericTable",       (void *)nt_RtlInsertElementGenericTableAvl },
-	{ "RtlLookupElementGenericTable",       (void *)nt_RtlLookupElementGenericTableAvl },
-	{ "RtlDeleteElementGenericTable",       (void *)nt_RtlDeleteElementGenericTableAvl },
-	{ "RtlEnumerateGenericTable",           (void *)nt_RtlEnumerateGenericTableAvl },
-	{ "RtlEnumerateGenericTableWithoutSplaying", (void *)nt_RtlEnumerateGenericTableWithoutSplayingAvl },
-	{ "RtlNumberGenericTableElements",      (void *)nt_RtlNumberGenericTableElementsAvl },
-	{ "RtlIsGenericTableEmpty",             (void *)nt_RtlIsGenericTableEmptyAvl },
-	{ "RtlGetElementGenericTable",          (void *)nt_RtlGetElementGenericTableAvl },
+	{ "RtlInitializeGenericTable",          (void *)nt_RtlInitializeGenericTable },
+	{ "RtlInsertElementGenericTable",       (void *)nt_RtlInsertElementGenericTable },
+	{ "RtlLookupElementGenericTable",       (void *)nt_RtlLookupElementGenericTable },
+	{ "RtlDeleteElementGenericTable",       (void *)nt_RtlDeleteElementGenericTable },
+	{ "RtlEnumerateGenericTable",           (void *)nt_RtlEnumerateGenericTable },
+	{ "RtlEnumerateGenericTableWithoutSplaying", (void *)nt_RtlEnumerateGenericTableWithoutSplaying },
+	{ "RtlNumberGenericTableElements",      (void *)nt_RtlNumberGenericTableElements },
+	{ "RtlIsGenericTableEmpty",             (void *)nt_RtlIsGenericTableEmpty },
+	{ "RtlGetElementGenericTable",          (void *)nt_RtlGetElementGenericTable },
 };
 
 static const struct nt_export_entry fltmgr_exports[] = {
@@ -18886,7 +20275,16 @@ int gb_nt_exports_init(void)
 	}
 	gb_ps_initial_system_process = gb_ps_system_process();
 	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	if (!gb_dpc_wq) {
+	gb_work_wq = alloc_workqueue("glassbone_work", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!gb_dpc_wq || !gb_work_wq) {
+		if (gb_work_wq) {
+			destroy_workqueue(gb_work_wq);
+			gb_work_wq = NULL;
+		}
+		if (gb_dpc_wq) {
+			destroy_workqueue(gb_dpc_wq);
+			gb_dpc_wq = NULL;
+		}
 		gb_win32k_exports_exit();
 		gb_etw_exit();
 		gb_cm_exit();
@@ -18945,6 +20343,8 @@ void gb_nt_exports_quiesce_all(void)
 	/* Flush all pending DPC / IO_WORKITEM / EX_WORK_ITEM callbacks */
 	if (gb_dpc_wq)
 		flush_workqueue(gb_dpc_wq);
+	if (gb_work_wq)
+		flush_workqueue(gb_work_wq);
 
 	/* Stop and join every driver system thread before any image is unmapped */
 	for (;;) {
@@ -19019,9 +20419,13 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		kfree(et);
 	}
 
-	/* Flush any pending DPC/WorkItem callbacks before driver code is freed */
-	if (gb_dpc_wq)
-		flush_workqueue(gb_dpc_wq);
+	/* Flush any pending DPC/WorkItem callbacks before initialized driver code is freed */
+	if (drv->initialized) {
+		if (gb_dpc_wq)
+			flush_workqueue(gb_dpc_wq);
+		if (gb_work_wq)
+			flush_workqueue(gb_work_wq);
+	}
 
 	/* 1b. Stop and join any system threads still running in this driver before freeing code */
 	for (;;) {
@@ -19078,6 +20482,16 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 
 	{
 		struct gb_dev_iface_entry *di, *di_tmp;
+		struct gb_pnp_notif_entry *ne, *ne_tmp;
+
+		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
+		list_for_each_entry_safe(ne, ne_tmp, &gb_pnp_notifs, list) {
+			if (ne->owner == drv) {
+				list_del(&ne->list);
+				kfree(ne);
+			}
+		}
+		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
 
 		spin_lock_irqsave(&gb_dev_iface_lock, flags);
 		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
@@ -19087,6 +20501,19 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 			}
 		}
 		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	}
+
+	if (drv->drv_obj) {
+		struct gb_drv_ext_entry *de, *de_tmp;
+
+		spin_lock_irqsave(&gb_drv_ext_lock, flags);
+		list_for_each_entry_safe(de, de_tmp, &gb_drv_exts, list) {
+			if (de->drv == drv->drv_obj) {
+				list_del(&de->list);
+				kfree(de);
+			}
+		}
+		spin_unlock_irqrestore(&gb_drv_ext_lock, flags);
 	}
 
 	/* 3. Reclaim any leaked ERESOURCE backing rw_semaphores */
@@ -19140,6 +20567,10 @@ void gb_nt_exports_exit(void)
 	LIST_HEAD(dead_handles);
 	unsigned long flags;
 
+	if (gb_work_wq) {
+		destroy_workqueue(gb_work_wq);
+		gb_work_wq = NULL;
+	}
 	if (gb_dpc_wq) {
 		destroy_workqueue(gb_dpc_wq);
 		gb_dpc_wq = NULL;
@@ -19178,6 +20609,14 @@ void gb_nt_exports_exit(void)
 
 	{
 		struct gb_dev_iface_entry *di, *di_tmp;
+		struct gb_pnp_notif_entry *ne, *ne_tmp;
+
+		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
+		list_for_each_entry_safe(ne, ne_tmp, &gb_pnp_notifs, list) {
+			list_del(&ne->list);
+			kfree(ne);
+		}
+		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
 
 		spin_lock_irqsave(&gb_dev_iface_lock, flags);
 		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
@@ -19201,6 +20640,51 @@ void gb_nt_exports_exit(void)
 			list_del(&rec->list);
 			kvfree(rec->ptr);
 			kfree(rec);
+		}
+	}
+
+	{
+		struct gb_drv_ext_entry *de, *de_tmp;
+		struct gb_pnp_prop_entry *pe, *pe_tmp;
+		struct gb_mdl_ext *me, *me_tmp;
+		struct gb_alloc_mdl *am, *am_tmp;
+		LIST_HEAD(dead_mdl_exts);
+		LIST_HEAD(dead_alloc_mdls);
+
+		spin_lock_irqsave(&gb_drv_ext_lock, flags);
+		list_for_each_entry_safe(de, de_tmp, &gb_drv_exts, list) {
+			list_del(&de->list);
+			kfree(de);
+		}
+		spin_unlock_irqrestore(&gb_drv_ext_lock, flags);
+
+		spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+		list_for_each_entry_safe(pe, pe_tmp, &gb_pnp_props, list) {
+			list_del(&pe->list);
+			kfree(pe->data);
+			kfree(pe);
+		}
+		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+
+		spin_lock_irqsave(&gb_mdl_lock, flags);
+		list_splice_init(&gb_mdl_exts, &dead_mdl_exts);
+		list_splice_init(&gb_alloc_mdls, &dead_alloc_mdls);
+		spin_unlock_irqrestore(&gb_mdl_lock, flags);
+
+		list_for_each_entry_safe(me, me_tmp, &dead_mdl_exts, list) {
+			list_del(&me->list);
+			if (me->vmapped && me->vmap_base)
+				vunmap(me->vmap_base);
+			if (me->user_pinned && me->pages) {
+				unpin_user_pages(me->pages, me->nr_pages);
+				kvfree(me->pages);
+			}
+			kfree(me);
+		}
+		list_for_each_entry_safe(am, am_tmp, &dead_alloc_mdls, list) {
+			list_del(&am->list);
+			kvfree(am->mdl);
+			kfree(am);
 		}
 	}
 

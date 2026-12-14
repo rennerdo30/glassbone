@@ -9768,16 +9768,19 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
 
     let mut cmdline = String::new();
     let mut cur_dir = String::new();
+    let mut desktop_info = String::new();
     let mut win_env_bytes: Option<Vec<u8>> = None;
     if !params.is_null() {
         let cur_us = unsafe { params.add(0x38) as *const UnicodeString };
         let img_us = unsafe { params.add(0x60) as *const UnicodeString };
         let cmd_us = unsafe { params.add(0x70) as *const UnicodeString };
+        let desk_us = unsafe { params.add(0xC0) as *const UnicodeString };
         cur_dir = read_unicode_string(cur_us).unwrap_or_default();
         if image_nt.is_empty() {
             image_nt = read_unicode_string(img_us).unwrap_or_default();
         }
         cmdline = read_unicode_string(cmd_us).unwrap_or_default();
+        desktop_info = read_unicode_string(desk_us).unwrap_or_default();
         let mut env_ptr_b = [0u8; 8];
         unsafe { ptr::copy_nonoverlapping(params.add(0x80), env_ptr_b.as_mut_ptr(), 8) };
         let env_ptr = u64::from_le_bytes(env_ptr_b) as *const u16;
@@ -9850,6 +9853,11 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         cmd.env("GLASSBONE_WIN_CMDLINE", &cmdline);
     } else {
         cmd.env_remove("GLASSBONE_WIN_CMDLINE");
+    }
+    if !desktop_info.is_empty() {
+        cmd.env("GLASSBONE_WIN_DESKTOP", &desktop_info);
+    } else {
+        cmd.env_remove("GLASSBONE_WIN_DESKTOP");
     }
     // The child's primary token: when an explicit PS_ATTRIBUTE_TOKEN was passed,
     // carry it in GLASSBONE_TOKEN_SPEC; otherwise glassbone.ko inherits the parent's

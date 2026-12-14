@@ -449,6 +449,22 @@ static long gb_ioctl_w32_callback_return(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_get_fb_info(unsigned long arg)
+{
+	struct gb_fb_info info;
+
+	gb_nt_boot_fb_info(&info);
+	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+static int gb_dev_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	(void)filp;
+	return gb_nt_boot_fb_mmap(vma);
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -478,6 +494,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_w32_syscall(arg);
 	case GLASSBONE_IOC_W32_CALLBACK_RETURN:
 		return gb_ioctl_w32_callback_return(arg);
+	case GLASSBONE_IOC_GET_FB_INFO:
+		return gb_ioctl_get_fb_info(arg);
 	default:
 		return -ENOTTY;
 	}
@@ -488,6 +506,7 @@ static const struct file_operations gb_fops = {
 	.open           = gb_dev_open,
 	.release        = gb_dev_release,
 	.unlocked_ioctl = gb_dev_ioctl,
+	.mmap           = gb_dev_mmap,
 };
 
 static struct miscdevice gb_misc_dev = {

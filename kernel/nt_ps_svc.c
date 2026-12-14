@@ -475,7 +475,7 @@ out:
 	return st;
 }
 
-static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len, u64 ret_ptr)
+NTSTATUS gb_ps_fill_image_info(PEPROCESS proc, void *out_64)
 {
 	const struct gb_ps_layout *l = &gb_ps_layout;
 	struct gb_section_image_info_u info;
@@ -561,7 +561,7 @@ static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len,
 
 	if (info.machine == 0) {
 		info.machine = 0x8664U;
-		info.subsystem_type = 3U; /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
+		info.subsystem_type = 1U; /* IMAGE_SUBSYSTEM_NATIVE (host OS process) */
 		info.subsystem_major_version = 6U;
 		info.major_os_version = 6U;
 		info.image_contains_code = 1U;
@@ -569,6 +569,18 @@ static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len,
 		info.committed_stack_size = 0x1000ULL;
 	}
 
+	memcpy(out_64, &info, sizeof(info));
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len, u64 ret_ptr)
+{
+	struct gb_section_image_info_u info;
+	NTSTATUS st;
+
+	st = gb_ps_fill_image_info(proc, &info);
+	if (!NT_SUCCESS(st))
+		return st;
 	return gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &info, sizeof(info));
 }
 

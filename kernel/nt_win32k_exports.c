@@ -262,7 +262,7 @@ static NTSTATUS NTAPI w32_ZwAllocateVirtualMemoryEx(HANDLE proc_h, PVOID *base_a
 		*region_size = sz;
 		return STATUS_SUCCESS;
 	}
-	p = vzalloc(sz);
+	p = gb_nt_pool_alloc(sz, 0x6D56775AU, true);
 	if (!p)
 		return STATUS_NO_MEMORY;
 	*base_addr = p;
@@ -1141,7 +1141,7 @@ static NTSTATUS NTAPI w32_SeConvertStringSecurityDescriptorToSecurityDescriptor(
 	if (!sd_out)
 		return STATUS_INVALID_PARAMETER;
 	/* Minimal valid self-relative SECURITY_DESCRIPTOR (20 bytes, rev=1, SE_SELF_RELATIVE) */
-	sd = kzalloc(20, GFP_KERNEL);
+	sd = gb_nt_pool_alloc(20, 0x64536553U, true);
 	if (!sd)
 		return STATUS_NO_MEMORY;
 	sd[0] = 1; /* Revision */
@@ -1308,9 +1308,9 @@ static NTSTATUS NTAPI w32_IoGetDeviceInterfacePropertyData(PUNICODE_STRING sym_l
 							   ULONG flags, ULONG size, PVOID data,
 							   PULONG req_size, PULONG type)
 {
-	if (req_size)
-		*req_size = 0;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
+	(void)lcid;
+	(void)flags;
+	return gb_pnp_get_iface_prop(sym_link, prop_key, size, data, req_size, type);
 }
 
 static NTSTATUS NTAPI w32_IoSetDeviceInterfacePropertyData(PUNICODE_STRING sym_link,
@@ -1318,14 +1318,18 @@ static NTSTATUS NTAPI w32_IoSetDeviceInterfacePropertyData(PUNICODE_STRING sym_l
 							   ULONG flags, ULONG type, ULONG size,
 							   PVOID data)
 {
-	return STATUS_SUCCESS;
+	(void)lcid;
+	(void)flags;
+	return gb_pnp_set_iface_prop(sym_link, prop_key, type, size, data);
 }
 
 static NTSTATUS NTAPI w32_IoSetDevicePropertyData(PVOID pdo, PVOID prop_key, ULONG lcid,
 						  ULONG flags, ULONG type, ULONG size,
 						  PVOID data)
 {
-	return STATUS_SUCCESS;
+	(void)lcid;
+	(void)flags;
+	return gb_pnp_set_dev_prop((PDEVICE_OBJECT)pdo, prop_key, type, size, data);
 }
 
 static NTSTATUS NTAPI w32_IoGetIommuInterfaceEx(ULONG version, ULONG64 flags, PVOID iface)
@@ -1335,6 +1339,7 @@ static NTSTATUS NTAPI w32_IoGetIommuInterfaceEx(ULONG version, ULONG64 flags, PV
 
 static void NTAPI w32_IoInvalidateDeviceRelations(PVOID pdo, ULONG type)
 {
+	gb_pnp_invalidate_device_relations((PDEVICE_OBJECT)pdo, type);
 }
 
 static void NTAPI w32_IoInvalidateDeviceState(PVOID pdo)
@@ -1375,7 +1380,7 @@ static NTSTATUS NTAPI w32_IoReportRootDevice(PVOID drv_obj)
 
 static NTSTATUS NTAPI w32_IoUnregisterPlugPlayNotificationEx(PVOID notif_entry)
 {
-	return STATUS_SUCCESS;
+	return gb_pnp_unregister_notification(notif_entry);
 }
 
 static NTSTATUS NTAPI w32_IoWMIHandleToInstanceName(PVOID data_block, HANDLE file_h,
@@ -1767,7 +1772,7 @@ static BOOLEAN NTAPI w32_RtlAreAnyAccessesGranted(ACCESS_MASK granted, ACCESS_MA
 static NTSTATUS NTAPI w32_RtlInitializeSidEx(PVOID sid, const u8 *id_auth, UCHAR sub_count, ...)
 {
 	u8 *s = sid;
-	va_list ap;
+	__builtin_ms_va_list ap;
 	UCHAR i;
 
 	if (!sid || !id_auth || sub_count > 15)
@@ -1775,12 +1780,12 @@ static NTSTATUS NTAPI w32_RtlInitializeSidEx(PVOID sid, const u8 *id_auth, UCHAR
 	s[0] = 1;
 	s[1] = sub_count;
 	memcpy(s + 2, id_auth, 6);
-	va_start(ap, sub_count);
+	__builtin_ms_va_start(ap, sub_count);
 	for (i = 0; i < sub_count; i++) {
 		u32 sub = va_arg(ap, u32);
 		memcpy(s + 8 + i * 4, &sub, 4);
 	}
-	va_end(ap);
+	__builtin_ms_va_end(ap);
 	return STATUS_SUCCESS;
 }
 
@@ -1808,7 +1813,7 @@ static NTSTATUS NTAPI w32_RtlConvertSidToUnicodeString(PUNICODE_STRING out, PVOI
 	}
 	bytes = (size_t)n * sizeof(WCHAR);
 	if (alloc_dest) {
-		WCHAR *buf = kzalloc(bytes + sizeof(WCHAR), GFP_KERNEL);
+		WCHAR *buf = gb_nt_pool_alloc(bytes + sizeof(WCHAR), 0x64695352U, true);
 		if (!buf)
 			return STATUS_NO_MEMORY;
 		for (i = 0; i < n; i++)
@@ -1920,7 +1925,7 @@ static NTSTATUS NTAPI w32_RtlFormatCurrentUserKeyPath(PUNICODE_STRING key_path)
 
 	if (!key_path)
 		return STATUS_INVALID_PARAMETER;
-	buf = kzalloc((n + 1) * sizeof(WCHAR), GFP_KERNEL);
+	buf = gb_nt_pool_alloc((n + 1) * sizeof(WCHAR), 0x704B7543U, true);
 	if (!buf)
 		return STATUS_NO_MEMORY;
 	for (i = 0; i < n; i++)
@@ -1978,6 +1983,7 @@ static ULONG NTAPI w32_RtlGetActiveConsoleId(void)
 static NTSTATUS NTAPI w32_RtlSetActiveConsoleId(ULONG session_id)
 {
 	gb_active_console_id = session_id;
+	gb_kuser_set_active_console_id(session_id);
 	return STATUS_SUCCESS;
 }
 
@@ -2309,15 +2315,125 @@ static int NTAPI w32_rand(void)
 	return (int)((s >> 16) & 0x7FFFU);
 }
 
-static int NTAPI w32_vsprintf_s(char *buf, SIZE_T size_in_bytes, const char *fmt, va_list ap)
+/* MS-ABI narrow vsprintf_s (never pass an MS-ABI va_list to Linux SysV vsnprintf!) */
+static int NTAPI w32_vsprintf_s(char *buf, SIZE_T size_in_bytes, const char *fmt,
+				__builtin_ms_va_list ap)
 {
+	size_t out = 0;
+	const char *p = fmt;
+
 	if (!buf || size_in_bytes == 0 || !fmt)
 		return -1;
-	return vsnprintf(buf, size_in_bytes, fmt, ap);
+	while (*p && out + 1 < size_in_bytes) {
+		char num_buf[64];
+		int nlen = 0, i;
+		bool is_ll = false;
+
+		if (*p != '%') {
+			buf[out++] = *p++;
+			continue;
+		}
+		p++;
+		if (*p == '%') {
+			buf[out++] = '%';
+			p++;
+			continue;
+		}
+		while (*p == '-' || *p == '+' || *p == ' ' || *p == '0' || *p == '#')
+			p++;
+		while (*p >= '0' && *p <= '9')
+			p++;
+		if (*p == '.') {
+			p++;
+			while (*p >= '0' && *p <= '9')
+				p++;
+		}
+		if (*p == 'l') {
+			p++;
+			if (*p == 'l') {
+				is_ll = true;
+				p++;
+			}
+		} else if (*p == 'I' && p[1] == '6' && p[2] == '4') {
+			is_ll = true;
+			p += 3;
+		} else if (*p == 'z') {
+			is_ll = true;
+			p++;
+		}
+		switch (*p) {
+		case 's': {
+			const char *cs = va_arg(ap, const char *);
+			if (!cs)
+				cs = "(null)";
+			while (*cs && out + 1 < size_in_bytes)
+				buf[out++] = *cs++;
+			p++;
+			continue;
+		}
+		case 'S': {
+			const WCHAR *ws = va_arg(ap, const WCHAR *);
+			if (!ws)
+				ws = (const WCHAR *)L"(null)";
+			while (*ws && out + 1 < size_in_bytes)
+				buf[out++] = (*ws < 128) ? (char)*ws : '?';
+			p++;
+			continue;
+		}
+		case 'c': {
+			int ch = va_arg(ap, int);
+			buf[out++] = (char)ch;
+			p++;
+			continue;
+		}
+		case 'd':
+		case 'i':
+			nlen = is_ll ? snprintf(num_buf, sizeof(num_buf), "%lld",
+						va_arg(ap, long long))
+				     : snprintf(num_buf, sizeof(num_buf), "%d",
+						va_arg(ap, int));
+			p++;
+			break;
+		case 'u':
+			nlen = is_ll ? snprintf(num_buf, sizeof(num_buf), "%llu",
+						va_arg(ap, unsigned long long))
+				     : snprintf(num_buf, sizeof(num_buf), "%u",
+						va_arg(ap, unsigned int));
+			p++;
+			break;
+		case 'x':
+			nlen = is_ll ? snprintf(num_buf, sizeof(num_buf), "%llx",
+						va_arg(ap, unsigned long long))
+				     : snprintf(num_buf, sizeof(num_buf), "%x",
+						va_arg(ap, unsigned int));
+			p++;
+			break;
+		case 'X':
+			nlen = is_ll ? snprintf(num_buf, sizeof(num_buf), "%llX",
+						va_arg(ap, unsigned long long))
+				     : snprintf(num_buf, sizeof(num_buf), "%X",
+						va_arg(ap, unsigned int));
+			p++;
+			break;
+		case 'p':
+			nlen = snprintf(num_buf, sizeof(num_buf), "%p", va_arg(ap, void *));
+			p++;
+			break;
+		default:
+			if (*p)
+				buf[out++] = *p++;
+			continue;
+		}
+		for (i = 0; i < nlen && out + 1 < size_in_bytes; i++)
+			buf[out++] = num_buf[i];
+	}
+	buf[out] = '\0';
+	return (int)out;
 }
 
 /* Minimal wide vsnprintf covering %s, %S, %d, %u, %x, %X, %p, %c, %ld/%lu/%lx/%lld/%llu/%llx */
-static int NTAPI w32_vswprintf_s(WCHAR *buf, SIZE_T count, const WCHAR *fmt, va_list ap)
+static int NTAPI w32_vswprintf_s(WCHAR *buf, SIZE_T count, const WCHAR *fmt,
+				 __builtin_ms_va_list ap)
 {
 	size_t out = 0;
 	const WCHAR *p = fmt;
