@@ -2108,6 +2108,16 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				return st;
 			}
 		} else {
+			/* A LPC_REPLY with no awaiting request is never a new outgoing request. */
+			if ((pm.type & GB_LPC_TYPE_MASK) == GB_LPC_REPLY) {
+				kfree(payload);
+				if (view_file)
+					fput(view_file);
+				if ((flags & 0x00010000U /* ALPC_MSGFLG_RELEASE_MESSAGE */) != 0)
+					goto after_send;
+				gb_ob_dereference(port_obj);
+				return GB_STATUS_REPLY_MESSAGE_MISMATCH;
+			}
 			/* New outgoing request/datagram on a communication port. */
 			struct gb_alpc_conn *conn = port->conn;
 			bool sync = (flags & GB_ALPC_MSGFLG_SYNC_REQUEST) != 0;
@@ -2118,6 +2128,33 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 			u32 new_id;
 
 			if (!conn) {
+				if (pm.message_id == 0 && !sync &&
+				    port->kind == GB_ALPC_CONNECTION && port->inbox) {
+					struct gb_alpc_msg *self_msg;
+
+					self_msg = kzalloc(sizeof(*self_msg), GFP_KERNEL);
+					if (!self_msg) {
+						kfree(payload);
+						if (view_file)
+							fput(view_file);
+						gb_ob_dereference(port_obj);
+						return STATUS_NO_MEMORY;
+					}
+					self_msg->msg_id = gb_alpc_alloc_msg_id();
+					self_msg->callback_id = pm.callback_id;
+					self_msg->msg_type = (pm.type & GB_LPC_TYPE_MASK) ?
+						(pm.type & GB_LPC_TYPE_MASK) : GB_LPC_DATAGRAM;
+					gb_alpc_capture_sender(self_msg);
+					self_msg->port_context = port->port_context;
+					self_msg->message_context = msg_ctx;
+					self_msg->view_file = view_file;
+					self_msg->view_offset = view_off;
+					self_msg->view_size = view_sz;
+					self_msg->data = payload;
+					self_msg->data_len = pm.data_length;
+					gb_alpc_inbox_push(port->inbox, self_msg);
+					goto after_send;
+				}
 				kfree(payload);
 				if (view_file)
 					fput(view_file);
@@ -2327,6 +2364,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 		}
 	}
 
+after_send:
 	if (!recv_msg_ptr) {
 		gb_ob_dereference(port_obj);
 		return STATUS_SUCCESS;

@@ -13324,9 +13324,23 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtUnloadKey"
         | "NtUnloadKey2"
         | "NtUnloadKeyEx"
+        | "NtCreateRegistryTransaction"
+        | "NtOpenRegistryTransaction"
+        | "NtCommitRegistryTransaction"
+        | "NtRollbackRegistryTransaction"
+        | "NtOpenKeyTransacted"
+        | "NtOpenKeyTransactedEx"
+        | "NtCreateKeyTransacted"
             if kernel_registry::routes(name, args) =>
         {
             kernel_registry::call(name, args)
+        }
+        "NtAllocateReserveObject" => {
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                crate::runtime::kernel_service_call(id, args)
+            } else {
+                STATUS_NOT_IMPLEMENTED
+            }
         }
         "NtOpenKey" | "NtOpenKeyEx" => nt_open_or_create_key(args, false),
         "NtCreateKey" => nt_open_or_create_key(args, true),

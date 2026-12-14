@@ -224,6 +224,44 @@ the real drivers of the set.
    (`nonzero_pixels=352000`), unmodified `dwm.exe` (`Window Manager\DWM-1`) passing `NtAccessCheck`,
    `NtUserRegisterSessionPort -> 1`, and `NtDCompositionCreateConnection -> 0x0`, and clean
    `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel warnings/oopses).
-10. **Next** — Hardware GPU WDDM miniport (`virtio-gpu` / Vulkan / Venus behind real `dxgkrnl.sys`
-    DDI), full `dwm.exe` + `dwmcore.dll` desktop composition & `StateRepository` AppX package
-    store, and seamless `winlogon.exe` -> `userinit.exe` / `explorer.exe` session lifecycle.
+10. **Done** — Clean-room Ring-0 WDDM 1.2 Hardware GPU Miniport (`\Driver\gbwddm`) behind real
+    `dxgkrnl.sys` + `dxgmms1.sys` + `cdd.dll` + `win32k.sys`, Ring-0 `NtAllocateReserveObject` &
+    Registry Transactions, ALPC connection-port self-posting & orphan-reply hardening, 8/8 live
+    Windows 11 services (`CoreMessagingRegistrar` `4  RUNNING`), and unmodified `dwm.exe`
+    (`Window Manager\DWM-1`) advancing through `CoreMessagingRegistrar` ALPC into `dwmcore.dll` /
+    `NtTokenManagerThread` / `NtKSTInitialize`. Added clean-room Ring-0 WDDM 1.2 miniport
+    (`kernel/nt_wddm.c`, `kernel/nt_wddm.h`, `GLASSBONE_IOC_REGISTER_WDDM_GPU`, `gbctl init-gpu`)
+    exposing PCI VirtIO 1.0 GPU (`1AF4:1050`) via `IOCTL_VIDEO_DDI_INITIALIZE`, `DxgkDdiAddDevice`,
+    `DxgkDdiStartDevice`, `DxgkDdiQueryAdapterInfo` (`DRIVERCAPS`, `QUERYSEGMENT3`),
+    `DxgkDdiGetStandardAllocationDriverData`, `DxgkDdiCreateAllocation` / `OpenAllocation` /
+    `DescribeAllocation`, `DxgkDdiPresent` (with `D3DDDI_PATCHLOCATIONLIST` Src/Dst references),
+    `DxgkDdiBuildPagingBuffer` (`MAP_APERTURE_SEGMENT` MDL KVA tracking via `gb_nt_mdl_map_kernel`),
+    and `DxgkDdiSubmitCommand` (executing Src->Dst surface blits before `DxgkCbNotifyInterrupt` +
+    `DxgkCbQueueDpc`). Wired `glassbone_umd64.dll` (`crates/gbexec/src/wddm_d3d11.rs`) to invoke
+    authentic WDDM UMD kernel thunks (`pfnCreateContextCb` / `pfnAllocateCb` / `pfnLockCb` /
+    `pfnUnlockCb` / `pDXGIBaseCallbacks->pfnPresentCb`) directly into Ring-0 `dxgkrnl.sys` when
+    `win32k.sys` is active. Added Ring-0 `NtAllocateReserveObject` (`UserApcReserve` /
+    `IoCompletionReserve` in `kernel/nt_ob.c`), Ring-0 `NtCreateRegistryTransaction` /
+    `NtOpenRegistryTransaction` / `NtCommitRegistryTransaction` / `NtRollbackRegistryTransaction` /
+    `NtOpenKeyTransacted*` / `NtCreateKeyTransacted` (`kernel/nt_cm.c`), and authentic ALPC
+    connection-port self-posting (`MessageId == 0`, non-sync) plus orphan `LPC_REPLY` rejection in
+    `kernel/nt_alpc.c`. Verified live on Linux 7.3.8: 0 kmod/modpost/objtool/BTF warnings,
+    `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+    `cargo test --workspace` (94/94), 13/13 `samples/*_services` kernel suites (including new
+    `NtAllocateReserveObject` checks in `ob_services`, registry transaction checks in `cm_services`,
+    and 26/26 `alpc_services` with connection-port self-post), 2x consecutive live 8/8 Windows 11
+    service chains (`DcomLaunch`, `PlugPlay`, `Power`, `RpcEptMapper`, `RpcSs`, `Themes`, `ProfSvc`,
+    `CoreMessagingRegistrar` — all `4  RUNNING`), unmodified `dxgi.dll` + `d3d11.dll` +
+    `D3DCompiler_47.dll` compiling SM 5.0 HLSL (`vs_5_0` + `ps_5_0`) and rendering on hardware GPU
+    `Glassbone VirtIO-GPU (1AF4:1050)` -> Mesa OpenGL 4.3 (`virgl (AMD Radeon RX 9070 XT)`) ->
+    `dxgkrnl.sys` -> `\Driver\gbwddm` -> `cdd.dll` -> `win32k.sys` with bit-exact
+    `ScreenDC(400,300) = RGB(127,64,64)` and full `640x480` framebuffer coverage
+    (`nonzero_pixels=307200`), unmodified `dwm.exe` (`Window Manager\DWM-1`) completing
+    `CoreMessagingRegistrar` ALPC (`4  RUNNING`), loading `dwmcore.dll` / `avrt.dll`, enumerating
+    `\Driver\gbwddm` (`NtGdiDdDDIEnumAdapters2 -> 0x0`), and reaching `NtTokenManagerThread` +
+    `NtKSTInitialize -> 0x0`, and clean `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel
+    warnings/oopses).
+11. **Next** — Full `dwm.exe` + `dwmcore.dll` + `uDWM.dll` live desktop composition
+    (`NtTokenManagerThread` + `DirectComposition` swapchain presentation), `StateRepository` AppX
+    package store & `LSM`, zero-copy DMA-BUF/VirtIO-GPU command submission in `\Driver\gbwddm`, and
+    seamless `winlogon.exe` -> `userinit.exe` / `explorer.exe` session lifecycle.

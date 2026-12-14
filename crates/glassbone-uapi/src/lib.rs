@@ -330,6 +330,8 @@ pub const GLASSBONE_IOC_INJECT_INPUT: u64 = ioc(
     core::mem::size_of::<GbInputEvent>(),
 );
 
+pub const GLASSBONE_IOC_REGISTER_WDDM_GPU: u64 = ioc(0, b'G', 16, 0);
+
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
 pub const GLASSBONE_MAX_IMAGE_ALIASES: usize = 512;

@@ -83,6 +83,7 @@ NTSTATUS gb_pnp_get_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG s
 			       PVOID data, PULONG req_sz, PULONG type);
 NTSTATUS gb_pnp_set_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG type,
 			       ULONG size, PVOID data);
+NTSTATUS gb_pnp_open_dev_reg_key(PDEVICE_OBJECT dev, ULONG key_type, PHANDLE reg_h);
 
 /* Zero-copy kernel GOP boot framebuffer UAPI helpers */
 void gb_nt_boot_fb_info(struct gb_fb_info *out);
@@ -95,5 +96,8 @@ struct file *gb_khandle_ref_file(HANDLE handle);
 NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h, PVOID *base_addr,
 					  ULONG_PTR zero_bits, PSIZE_T region_sz,
 					  ULONG alloc_type, ULONG protect);
+
+/* Map an NT MDL into kernel virtual address space (for clean-room Ring-0 drivers like gbwddm). */
+PVOID gb_nt_mdl_map_kernel(PMDL mdl);
 
 #endif /* _GLASSBONE_NT_EXPORTS_H */

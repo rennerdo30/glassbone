@@ -470,6 +470,45 @@ int main(void)
 	waitpid(cpid, &wst, 0);
 	CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "child ALPC client exited cleanly (0)");
 
+	/* Connection-port self-post (MessageId == 0, non-sync, e.g. CoreMessagingRegistrar) */
+	{
+		uint64_t self_h = 0;
+		uint64_t cpa[11] = {
+			(uint64_t)(uintptr_t)&self_h, 0, 0,
+		};
+		uint8_t sbuf[128];
+		uint8_t rbuf2[128];
+		struct port_msg *sm = (struct port_msg *)sbuf;
+		struct port_msg *rm2 = (struct port_msg *)rbuf2;
+		uint64_t rlen2 = sizeof(rbuf2);
+		int64_t to2 = -5000000LL; /* 500 ms */
+
+		CHECK(svc_call11(s_create, cpa) == STATUS_SUCCESS && self_h != 0,
+		      "NtAlpcCreatePort creates unnamed connection port for self-post");
+
+		memset(sbuf, 0, sizeof(sbuf));
+		sm->data_len = 8;
+		sm->total_len = sizeof(*sm) + 8;
+		memcpy(sbuf + sizeof(*sm), "SELFMSG", 8);
+		uint64_t sp_args[11] = {
+			self_h, 0x10000ULL /* ALPC_MSGFLG_RELEASE_MESSAGE */,
+			(uint64_t)(uintptr_t)sbuf, 0, 0, 0, 0, 0,
+		};
+		CHECK(svc_call11(s_swr, sp_args) == STATUS_SUCCESS,
+		      "connection-port self-post (MessageId=0) succeeds");
+
+		memset(rbuf2, 0, sizeof(rbuf2));
+		uint64_t rv_args[11] = {
+			self_h, 0, 0, 0, (uint64_t)(uintptr_t)rbuf2,
+			(uint64_t)(uintptr_t)&rlen2, 0, (uint64_t)(uintptr_t)&to2,
+		};
+		CHECK(svc_call11(s_swr, rv_args) == STATUS_SUCCESS &&
+		      rm2->data_len == 8 &&
+		      memcmp(rbuf2 + sizeof(*rm2), "SELFMSG", 8) == 0,
+		      "connection-port self-post received back on own inbox");
+		close_handle(self_h);
+	}
+
 	close_handle(srv_comm_h);
 	close_handle(listen_h);
 	close_handle(iocp_h);

@@ -6,10 +6,10 @@ mod sysimage;
 
 use glassbone_uapi::{
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_DEVICE_IOCTL,
-    GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER,
-    GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_IMAGE_SZ, GLASSBONE_MAX_WIN_PATH, GbBoot, GbDeviceIoctl,
-    GbDriverInfo, GbListDrivers, GbLoadDriver, GbUnloadDriver, copy_str_to_fixed,
-    fixed_bytes_to_str,
+    GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_REGISTER_WDDM_GPU,
+    GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_IMAGE_SZ,
+    GLASSBONE_MAX_WIN_PATH, GbBoot, GbDeviceIoctl, GbDriverInfo, GbListDrivers, GbLoadDriver,
+    GbUnloadDriver, copy_str_to_fixed, fixed_bytes_to_str,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -32,6 +32,7 @@ fn usage(prog: &str) {
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
+         \x20 {prog} init-gpu\n\
          \x20 {prog} display [--info | --dump-ppm <file.ppm> | --once | --desktop] [--fps N] [--title <str>]\n\
          \x20 {prog} register-binfmt <path-to-gbexec>\n\
          \x20 {prog} unregister-binfmt"
@@ -365,6 +366,19 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
     Ok(())
 }
 
+fn cmd_init_gpu() -> Result<(), String> {
+    let file = open_gb()?;
+    let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_REGISTER_WDDM_GPU, 0usize) };
+    if rc < 0 {
+        return Err(format!(
+            "init-gpu failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    println!("registered clean-room Ring-0 WDDM hardware GPU adapter (1AF4:1050) with dxgkrnl.sys");
+    Ok(())
+}
+
 fn cmd_register_binfmt(gbexec_path: &str) -> Result<(), String> {
     let abs =
         fs::canonicalize(gbexec_path).map_err(|e| format!("canonicalize {gbexec_path}: {e}"))?;
@@ -419,6 +433,7 @@ fn main() -> ExitCode {
                 .collect();
             sysimage::cmd_load_system_image(&args[2], &args[3], &with)
         }
+        "init-gpu" => cmd_init_gpu(),
         "display" => display::cmd_display(&args[2..]),
         "register-binfmt" if args.len() >= 3 => cmd_register_binfmt(&args[2]),
         "unregister-binfmt" => cmd_unregister_binfmt(),

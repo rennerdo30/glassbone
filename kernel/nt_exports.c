@@ -59,6 +59,7 @@
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_input.h"
+#include "nt_wddm.h"
 #include "nt_services.h"
 #include "nt_win32k_exports.h"
 #include "pe_loader.h"
@@ -2415,6 +2416,11 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 	mdl->MappedSystemVa = (u8 *)mapped + mdl->ByteOffset;
 	mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
 	return mdl->MappedSystemVa;
+}
+
+PVOID gb_nt_mdl_map_kernel(PMDL mdl)
+{
+	return nt_MmMapLockedPagesSpecifyCache(mdl, KernelMode, 1, NULL, 0, 16);
 }
 
 /* ---------------- System Threads (PsCreateSystemThread / PsTerminateSystemThread) ---------------- */
@@ -14571,7 +14577,9 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 
 	switch (prop) {
 	case 0: /* DevicePropertyDeviceDescription */
-		if (gb_input_device_kind(dev) == 1)
+		if (gb_wddm_is_gpu_pdo(dev))
+			str = "Glassbone VirtIO-GPU";
+		else if (gb_input_device_kind(dev) == 1)
 			str = "HID-compliant mouse";
 		else if (gb_input_device_kind(dev) == 2)
 			str = "Standard PS/2 Keyboard";
@@ -14585,7 +14593,10 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	{
 		char svc[64];
 
-		if (gb_input_device_kind(dev) == 1) {
+		if (gb_wddm_is_gpu_pdo(dev)) {
+			strscpy(ascii, "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01",
+				sizeof(ascii));
+		} else if (gb_input_device_kind(dev) == 1) {
 			strscpy(ascii, "ROOT\\GLASSBONE_MOU", sizeof(ascii));
 		} else if (gb_input_device_kind(dev) == 2) {
 			strscpy(ascii, "ROOT\\GLASSBONE_KBD", sizeof(ascii));
@@ -14635,10 +14646,12 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		}
 		break;
 	case 8: /* DevicePropertyManufacturer */
-		str = "Microsoft";
+		str = gb_wddm_is_gpu_pdo(dev) ? "Glassbone" : "Microsoft";
 		break;
 	case 11: /* DevicePropertyPhysicalDeviceObjectName */
-		if (gb_input_device_kind(dev) == 1) {
+		if (gb_wddm_is_gpu_pdo(dev)) {
+			str = "\\Device\\NTPNP_PCI0000";
+		} else if (gb_input_device_kind(dev) == 1) {
 			str = "\\Device\\PointerClass0";
 		} else if (gb_input_device_kind(dev) == 2) {
 			str = "\\Device\\KeyboardClass0";
@@ -14653,10 +14666,14 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			0xc8, 0xeb, 0xdf, 0xc8, 0x05, 0x62, 0xd0, 0x11,
 			0x9b, 0x05, 0x00, 0xa0, 0xc9, 0x11, 0xe8, 0xc3
 		};
+		static const u8 pci_bus_guid[16] = {
+			0xb0, 0xdf, 0xeb, 0xc8, 0x10, 0xb5, 0xd0, 0x11,
+			0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3
+		};
 		*res_len = 16;
 		if (!buf || buf_len < 16)
 			return STATUS_BUFFER_TOO_SMALL;
-		memcpy(buf, root_bus_guid, 16);
+		memcpy(buf, gb_wddm_is_gpu_pdo(dev) ? pci_bus_guid : root_bus_guid, 16);
 		return STATUS_SUCCESS;
 	}
 	case 13: /* DevicePropertyLegacyBusType */
@@ -14664,7 +14681,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	case 16: /* DevicePropertyAddress */
 	case 17: /* DevicePropertyUINumber */
 	{
-		u32 val = 0;
+		u32 val = (prop == 13 && gb_wddm_is_gpu_pdo(dev)) ? 5U /* PCIBus */ : 0U;
 		*res_len = sizeof(u32);
 		if (!buf || buf_len < sizeof(u32))
 			return STATUS_BUFFER_TOO_SMALL;
@@ -14672,7 +14689,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		return STATUS_SUCCESS;
 	}
 	case 15: /* DevicePropertyEnumeratorName */
-		str = "ROOT";
+		str = gb_wddm_is_gpu_pdo(dev) ? "PCI" : "ROOT";
 		break;
 	default:
 		*res_len = 0;
@@ -14921,7 +14938,7 @@ static NTSTATUS gb_cm_open_or_create_path(const char *path, PHANDLE reg_h)
 static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_type,
 						 ACCESS_MASK access, PHANDLE reg_h)
 {
-	char hwids[96];
+	char hwids[192];
 	const char *path;
 	NTSTATUS st;
 
@@ -14967,6 +14984,11 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 		pr_info("glassbone[trace]: IoOpenDeviceRegistryKey(dev=%px type=%u '%s') -> 0x%08x h=%px\n",
 			dev, key_type, path, (u32)st, *reg_h);
 	return st;
+}
+
+NTSTATUS gb_pnp_open_dev_reg_key(PDEVICE_OBJECT dev, ULONG key_type, PHANDLE reg_h)
+{
+	return nt_IoOpenDeviceRegistryKey(dev, key_type, 0x000F003FU, reg_h);
 }
 
 static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_flags,

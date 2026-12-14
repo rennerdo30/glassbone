@@ -154,6 +154,8 @@ static struct workqueue_struct *gb_ob_wq;
 POBJECT_TYPE gb_ob_type_type;
 POBJECT_TYPE gb_ob_directory_type;
 POBJECT_TYPE gb_ob_symlink_type;
+static POBJECT_TYPE gb_ob_user_apc_reserve_type;
+static POBJECT_TYPE gb_ob_io_comp_reserve_type;
 
 static struct gb_ob_object *gb_ob_of(const void *body)
 {
@@ -1855,6 +1857,10 @@ int gb_ob_init(void)
 	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
 	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &gbexec_procs,
 			      &gb_ob_gbexec_type) ||
+	    gb_ob_create_type(L"UserApcReserve", &gb_ob_kernel_type_init, NULL,
+			      &gb_ob_user_apc_reserve_type) ||
+	    gb_ob_create_type(L"IoCompletionReserve", &gb_ob_kernel_type_init, NULL,
+			      &gb_ob_io_comp_reserve_type) ||
 	    gb_ob_create_object(gb_ob_gbexec_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, 0,
 				&gb_ob_gbexec_object))
 		goto nomem;
@@ -1893,6 +1899,8 @@ void gb_ob_exit(void)
 	gb_ob_types_dir = NULL;
 	gb_ob_gbexec_type = NULL;
 	gb_ob_gbexec_object = NULL;
+	gb_ob_user_apc_reserve_type = NULL;
+	gb_ob_io_comp_reserve_type = NULL;
 	memset(gb_ob_types, 0, sizeof(gb_ob_types));
 	gb_ob_type_count = 0;
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
@@ -2575,4 +2583,47 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 
 	gb_ob_dereference(object);
 	return st;
+}
+
+/*
+ * NtAllocateReserveObject(PHANDLE MemoryReserveHandle,
+ *                         POBJECT_ATTRIBUTES ObjectAttributes,
+ *                         MEMORY_RESERVE_OBJECT_TYPE Type)
+ *   Type 0 = MemoryReserveObjectTypeUserApc (UserApcReserve)
+ *   Type 1 = MemoryReserveObjectTypeIoCompletion (IoCompletionReserve)
+ */
+NTSTATUS gb_svc_NtAllocateReserveObject(const u64 *a)
+{
+	HANDLE __user *uh = (HANDLE __user *)(uintptr_t)a[0];
+	u32 type = (u32)a[2];
+	POBJECT_TYPE otype;
+	PVOID obj = NULL;
+	HANDLE kh = NULL;
+	u64 out_h;
+	NTSTATUS st;
+
+	if (!uh)
+		return STATUS_ACCESS_VIOLATION;
+	if (type == 0)
+		otype = gb_ob_user_apc_reserve_type;
+	else if (type == 1)
+		otype = gb_ob_io_comp_reserve_type;
+	else
+		return STATUS_INVALID_PARAMETER;
+	if (!otype)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	st = gb_ob_create_object(otype, NULL, 0, NULL, sizeof(u32), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	*(u32 *)obj = type;
+	st = gb_ob_insert(obj, 0x001F0003U, 0, NULL, &kh);
+	if (!NT_SUCCESS(st))
+		return st;
+	out_h = (u64)(uintptr_t)kh;
+	if (copy_to_user(uh, &out_h, sizeof(out_h))) {
+		gb_ob_close_handle(kh);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	return STATUS_SUCCESS;
 }

@@ -231,6 +231,24 @@ int main(void)
 	st = create_dir("\\GbTestDir", 0, &dir);
 	check(st == STATUS_SUCCESS, "temporary names leave with their last handle");
 	close_handle(dir);
+
+	{
+		/* Milestone 10: NtAllocateReserveObject (UserApcReserve=0, IoCompletionReserve=1) */
+		uint64_t r_apc = 0, r_ioc = 0, r_bad = 0;
+
+		st = service("NtAllocateReserveObject", (uint64_t)(uintptr_t)&r_apc, 0, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && r_apc != 0 && handle_kind(r_apc) == GB_HANDLE_KIND_KERNEL,
+		      "NtAllocateReserveObject allocates UserApcReserve");
+		st = service("NtAllocateReserveObject", (uint64_t)(uintptr_t)&r_ioc, 0, 1, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && r_ioc != 0 && handle_kind(r_ioc) == GB_HANDLE_KIND_KERNEL,
+		      "NtAllocateReserveObject allocates IoCompletionReserve");
+		st = service("NtAllocateReserveObject", (uint64_t)(uintptr_t)&r_bad, 0, 2, 0, 0, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER, "NtAllocateReserveObject rejects invalid type");
+		if (r_apc)
+			check(close_handle(r_apc), "UserApcReserve handle closes");
+		if (r_ioc)
+			check(close_handle(r_ioc), "IoCompletionReserve handle closes");
+	}
 	printf("%d failures\n", g_failures);
 	return g_failures ? 1 : 0;
 }

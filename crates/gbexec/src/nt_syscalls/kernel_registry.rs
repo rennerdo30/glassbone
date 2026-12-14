@@ -76,9 +76,23 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         return false;
     }
     match name {
-        "NtLoadKey" | "NtLoadKey2" | "NtLoadKeyEx" | "NtLoadKey3" | "NtUnloadKey"
-        | "NtUnloadKey2" | "NtUnloadKeyEx" => true,
-        "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" => {
+        "NtLoadKey"
+        | "NtLoadKey2"
+        | "NtLoadKeyEx"
+        | "NtLoadKey3"
+        | "NtUnloadKey"
+        | "NtUnloadKey2"
+        | "NtUnloadKeyEx"
+        | "NtCreateRegistryTransaction"
+        | "NtOpenRegistryTransaction"
+        | "NtCommitRegistryTransaction"
+        | "NtRollbackRegistryTransaction" => true,
+        "NtOpenKey"
+        | "NtOpenKeyEx"
+        | "NtCreateKey"
+        | "NtOpenKeyTransacted"
+        | "NtOpenKeyTransactedEx"
+        | "NtCreateKeyTransacted" => {
             let oa = args[2] as *const ObjectAttributes;
             if oa.is_null() {
                 return false;

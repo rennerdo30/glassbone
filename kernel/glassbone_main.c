@@ -22,6 +22,7 @@
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_input.h"
+#include "nt_wddm.h"
 #include "nt_win32k_exports.h"
 
 bool gb_trace_nt;
@@ -514,6 +515,10 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_get_fb_info(arg);
 	case GLASSBONE_IOC_INJECT_INPUT:
 		return gb_ioctl_inject_input(arg);
+	case GLASSBONE_IOC_REGISTER_WDDM_GPU:
+		if (!capable(CAP_SYS_MODULE))
+			return -EPERM;
+		return gb_wddm_register_gpu();
 	default:
 		return -ENOTTY;
 	}
@@ -575,6 +580,7 @@ static void __exit glassbone_exit(void)
 	misc_deregister(&gb_misc_dev);
 	gb_input_exit();
 	gb_driver_host_exit();
+	gb_wddm_exit();
 	gb_wfpu_exit_module();
 	pr_info("glassbone: unloaded cleanly\n");
 }

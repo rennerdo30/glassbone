@@ -25,6 +25,7 @@ NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQueryObject(const u64 *a);
+NTSTATUS gb_svc_NtAllocateReserveObject(const u64 *a);
 
 /* Configuration manager (nt_cm.c) */
 NTSTATUS gb_svc_NtOpenKey(const u64 *a);
@@ -45,6 +46,13 @@ NTSTATUS gb_svc_NtLoadKey3(const u64 *a);
 NTSTATUS gb_svc_NtUnloadKey(const u64 *a);
 NTSTATUS gb_svc_NtUnloadKey2(const u64 *a);
 NTSTATUS gb_svc_NtUnloadKeyEx(const u64 *a);
+NTSTATUS gb_svc_NtCreateRegistryTransaction(const u64 *a);
+NTSTATUS gb_svc_NtOpenRegistryTransaction(const u64 *a);
+NTSTATUS gb_svc_NtCommitRegistryTransaction(const u64 *a);
+NTSTATUS gb_svc_NtRollbackRegistryTransaction(const u64 *a);
+NTSTATUS gb_svc_NtOpenKeyTransacted(const u64 *a);
+NTSTATUS gb_svc_NtOpenKeyTransactedEx(const u64 *a);
+NTSTATUS gb_svc_NtCreateKeyTransacted(const u64 *a);
 
 /* Dispatcher objects and waits (nt_ke_obj.c) */
 NTSTATUS gb_svc_NtCreateEvent(const u64 *a);

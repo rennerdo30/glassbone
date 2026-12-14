@@ -2189,6 +2189,18 @@ struct D3d11Device {
     draw_calls: u64,
     clear_calls: u64,
     present_frames: u64,
+
+    // Authentic WDDM kernel-mode thunk callbacks (used when Ring-0 win32k/dxgkrnl is active)
+    h_rt_dev: usize,
+    pfn_allocate_cb: usize,
+    pfn_deallocate_cb: usize,
+    pfn_lock_cb: usize,
+    pfn_unlock_cb: usize,
+    pfn_create_context_cb: usize,
+    pfn_dxgi_present_cb: usize,
+    km_ctx: usize,
+    km_present_alloc: u32,
+    km_present_size: (u32, u32),
 }
 
 impl Drop for D3d11Device {
@@ -2274,6 +2286,16 @@ impl D3d11Device {
             draw_calls: 0,
             clear_calls: 0,
             present_frames: 0,
+            h_rt_dev: 0,
+            pfn_allocate_cb: 0,
+            pfn_deallocate_cb: 0,
+            pfn_lock_cb: 0,
+            pfn_unlock_cb: 0,
+            pfn_create_context_cb: 0,
+            pfn_dxgi_present_cb: 0,
+            km_ctx: 0,
+            km_present_alloc: 0,
+            km_present_size: (0, 0),
         }
     }
 }
@@ -7003,8 +7025,108 @@ unsafe extern "win64" fn ddi_destroy_device(hdev: *mut c_void) {
 
 /* ---------------- DXGI DDI Base Functions ---------------- */
 
+#[repr(C)]
+struct D3dddiCbCreateContext {
+    node_ordinal: u32,
+    engine_affinity: u32,
+    flags: u32,
+    _pad0: u32,
+    p_private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+    client_hint: u32,
+    h_context: usize,
+    p_command_buffer: *mut c_void,
+    command_buffer_size: u32,
+    _pad1: u32,
+    p_allocation_list: *mut c_void,
+    allocation_list_size: u32,
+    _pad2: u32,
+    p_patch_location_list: *mut c_void,
+    patch_location_list_size: u32,
+    _pad3: u32,
+    command_buffer_va: u64,
+}
+
+#[repr(C)]
+struct D3dddiAllocationInfo {
+    h_allocation: u32,
+    _pad0: u32,
+    p_system_mem: *const c_void,
+    p_private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+    vid_pn_source_id: u32,
+    flags: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+struct D3dddiCbAllocate {
+    p_private_driver_data: *const c_void,
+    private_driver_data_size: u32,
+    _pad0: u32,
+    h_resource: usize,
+    h_km_resource: u32,
+    num_allocations: u32,
+    p_allocation_info: *mut D3dddiAllocationInfo,
+}
+
+#[repr(C)]
+struct D3dddiCbDeallocate {
+    h_resource: usize,
+    num_allocations: u32,
+    _pad0: u32,
+    handle_list: *const u32,
+}
+
+#[repr(C)]
+struct D3dddiCbLock {
+    h_allocation: u32,
+    private_driver_data: u32,
+    num_pages: u32,
+    _pad0: u32,
+    p_pages: *const u32,
+    p_data: *mut u8,
+    flags: u32,
+    _pad1: u32,
+    gpu_va: u64,
+}
+
+#[repr(C)]
+struct D3dddiCbUnlock {
+    num_allocations: u32,
+    _pad0: u32,
+    ph_allocations: *const u32,
+}
+
+#[repr(C)]
+struct DxgiDdiCbPresent {
+    h_src_allocation: u32,
+    h_dst_allocation: u32,
+    p_dxgi_context: usize,
+    h_context: usize,
+    broadcast_context_count: u32,
+    _pad0: u32,
+    broadcast_context: [usize; 64],
+}
+
+#[derive(Clone, Copy)]
+struct KmPresentPlan {
+    w: u32,
+    h: u32,
+    h_rt_dev: usize,
+    pfn_create_context_cb: usize,
+    pfn_allocate_cb: usize,
+    pfn_deallocate_cb: usize,
+    pfn_lock_cb: usize,
+    pfn_unlock_cb: usize,
+    pfn_dxgi_present_cb: usize,
+    km_ctx: usize,
+    km_alloc: u32,
+    km_size: (u32, u32),
+}
+
 unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
-    let _g = SudGuard::enter();
+    let sud_guard = SudGuard::enter();
     if p_present.is_null() {
         return E_INVALIDARG;
     }
@@ -7012,6 +7134,9 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
     let surf_id = unsafe { read_drv_id(*(p_present.add(8) as *const *const c_void)) };
     let src_subres = unsafe { *(p_present.add(16) as *const u32) };
     let dxgi_ctx = unsafe { *(p_present.add(40) as *const usize) };
+    let kernel_w32k = crate::runtime::kernel_win32k_active();
+    let mut km_plan: Option<(KmPresentPlan, Vec<u32>)> = None;
+
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
             return;
@@ -7038,6 +7163,66 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
             h = (res.height >> m).max(1);
         }
         if present_tex != 0 && w > 0 && h > 0 {
+            if kernel_w32k
+                && dxgi_ctx != 0
+                && dev.h_rt_dev != 0
+                && dev.pfn_allocate_cb != 0
+                && dev.pfn_lock_cb != 0
+                && dev.pfn_unlock_cb != 0
+                && dev.pfn_dxgi_present_cb != 0
+            {
+                let npix = (w as usize) * (h as usize);
+                dev.readback_buf.resize(npix, 0);
+                dev.flip_buf.resize(npix, 0);
+                unsafe {
+                    (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
+                    (gl_ref.fbo_tex_2d)(
+                        GL_READ_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D,
+                        present_tex,
+                        mip,
+                    );
+                    (gl_ref.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+                    (gl_ref.read_pixels)(
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        GL_BGRA,
+                        GL_UNSIGNED_BYTE,
+                        dev.readback_buf.as_mut_ptr() as *mut c_void,
+                    );
+                }
+                for (d, &s) in dev.flip_buf.iter_mut().zip(dev.readback_buf.iter()) {
+                    *d = s | 0xFF00_0000;
+                }
+                km_plan = Some((
+                    KmPresentPlan {
+                        w,
+                        h,
+                        h_rt_dev: dev.h_rt_dev,
+                        pfn_create_context_cb: dev.pfn_create_context_cb,
+                        pfn_allocate_cb: dev.pfn_allocate_cb,
+                        pfn_deallocate_cb: dev.pfn_deallocate_cb,
+                        pfn_lock_cb: dev.pfn_lock_cb,
+                        pfn_unlock_cb: dev.pfn_unlock_cb,
+                        pfn_dxgi_present_cb: dev.pfn_dxgi_present_cb,
+                        km_ctx: dev.km_ctx,
+                        km_alloc: dev.km_present_alloc,
+                        km_size: dev.km_present_size,
+                    },
+                    dev.flip_buf.clone(),
+                ));
+                dev.present_frames += 1;
+                if dev.present_frames <= 3 || dev.present_frames.is_multiple_of(120) {
+                    eprintln!(
+                        "[glassbone-d3d11] WDDM Present frame #{} ({}x{}, draws={}, clears={}, dxgkrnl=true)",
+                        dev.present_frames, w, h, dev.draw_calls, dev.clear_calls
+                    );
+                }
+                return;
+            }
             let tracked = get_tracked_present_hwnd();
             let hwnd = if tracked != 0 && get_hwnd_size(tracked).is_some() {
                 if dxgi_ctx != 0 {
@@ -7357,18 +7542,174 @@ unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
                     String::new()
                 };
                 eprintln!(
-                    "[glassbone-d3d11] Present frame #{} ({}x{}, draws={}, clears={}, hwnd=0x{:x}, dmabuf={}{pacing})",
+                    "[glassbone-d3d11] Present frame #{} ({}x{}, draws={}, clears={}, hwnd=0x{:x}, dmabuf={}, kw32={}, dxgi_ctx=0x{:x}, rt=0x{:x}, alloc=0x{:x}, pres=0x{:x}{pacing})",
                     dev.present_frames,
                     w,
                     h,
                     dev.draw_calls,
                     dev.clear_calls,
                     hwnd,
-                    dmabuf_presented
+                    dmabuf_presented,
+                    kernel_w32k,
+                    dxgi_ctx,
+                    dev.h_rt_dev,
+                    dev.pfn_allocate_cb,
+                    dev.pfn_dxgi_present_cb
                 );
             }
         }
     });
+
+    if let Some((mut plan, pixels)) = km_plan {
+        // Re-enable SUD so unmodified dxgi.dll / d3d11.dll -> win32u.dll!NtGdiDdDDI* traps cleanly
+        // into glassbone.ko (real Ring-0 dxgkrnl.sys -> gbwddm -> cdd.dll -> win32k.sys).
+        drop(sud_guard);
+        type PfnCreateCtx = unsafe extern "win64" fn(usize, *mut D3dddiCbCreateContext) -> i32;
+        type PfnAlloc = unsafe extern "win64" fn(usize, *mut D3dddiCbAllocate) -> i32;
+        type PfnDealloc = unsafe extern "win64" fn(usize, *const D3dddiCbDeallocate) -> i32;
+        type PfnLock = unsafe extern "win64" fn(usize, *mut D3dddiCbLock) -> i32;
+        type PfnUnlock = unsafe extern "win64" fn(usize, *const D3dddiCbUnlock) -> i32;
+        type PfnPresent = unsafe extern "win64" fn(usize, *mut DxgiDdiCbPresent) -> i32;
+
+        if plan.km_ctx == 0 && plan.pfn_create_context_cb != 0 {
+            let mut cc = D3dddiCbCreateContext {
+                node_ordinal: 0,
+                engine_affinity: 1,
+                flags: 0,
+                _pad0: 0,
+                p_private_driver_data: ptr::null_mut(),
+                private_driver_data_size: 0,
+                client_hint: 0,
+                h_context: 0,
+                p_command_buffer: ptr::null_mut(),
+                command_buffer_size: 0,
+                _pad1: 0,
+                p_allocation_list: ptr::null_mut(),
+                allocation_list_size: 0,
+                _pad2: 0,
+                p_patch_location_list: ptr::null_mut(),
+                patch_location_list_size: 0,
+                _pad3: 0,
+                command_buffer_va: 0,
+            };
+            let f: PfnCreateCtx = unsafe { core::mem::transmute(plan.pfn_create_context_cb) };
+            let hr = unsafe { f(plan.h_rt_dev, &mut cc) };
+            if hr == S_OK && cc.h_context != 0 {
+                plan.km_ctx = cc.h_context;
+            }
+        }
+
+        if (plan.km_alloc == 0 || plan.km_size != (plan.w, plan.h)) && plan.pfn_allocate_cb != 0 {
+            if plan.km_alloc != 0 && plan.pfn_deallocate_cb != 0 {
+                let old = plan.km_alloc;
+                let da = D3dddiCbDeallocate {
+                    h_resource: 0,
+                    num_allocations: 1,
+                    _pad0: 0,
+                    handle_list: &old,
+                };
+                let f: PfnDealloc = unsafe { core::mem::transmute(plan.pfn_deallocate_cb) };
+                let _ = unsafe { f(plan.h_rt_dev, &da) };
+                plan.km_alloc = 0;
+            }
+            let byte_sz = plan.w.saturating_mul(plan.h).saturating_mul(4);
+            let mut priv_data: [u32; 4] = [0x4742_414C, byte_sz, plan.w, plan.h];
+            let mut ai = D3dddiAllocationInfo {
+                h_allocation: 0,
+                _pad0: 0,
+                p_system_mem: ptr::null(),
+                p_private_driver_data: priv_data.as_mut_ptr() as *mut c_void,
+                private_driver_data_size: 16,
+                vid_pn_source_id: 0,
+                flags: 0,
+                _pad1: 0,
+            };
+            let mut alloc = D3dddiCbAllocate {
+                p_private_driver_data: ptr::null(),
+                private_driver_data_size: 0,
+                _pad0: 0,
+                h_resource: 0,
+                h_km_resource: 0,
+                num_allocations: 1,
+                p_allocation_info: &mut ai,
+            };
+            let f: PfnAlloc = unsafe { core::mem::transmute(plan.pfn_allocate_cb) };
+            let hr = unsafe { f(plan.h_rt_dev, &mut alloc) };
+            if hr == S_OK && ai.h_allocation != 0 {
+                plan.km_alloc = ai.h_allocation;
+                plan.km_size = (plan.w, plan.h);
+            } else {
+                eprintln!(
+                    "[glassbone-d3d11] WDDM pfnAllocateCb failed hr=0x{:08x} hAlloc=0x{:x}",
+                    hr as u32, ai.h_allocation
+                );
+            }
+        }
+
+        let mut present_hr = S_OK;
+        if plan.km_alloc != 0 {
+            let mut lk = D3dddiCbLock {
+                h_allocation: plan.km_alloc,
+                private_driver_data: 0,
+                num_pages: 0,
+                _pad0: 0,
+                p_pages: ptr::null(),
+                p_data: ptr::null_mut(),
+                flags: 0,
+                _pad1: 0,
+                gpu_va: 0,
+            };
+            let f_lock: PfnLock = unsafe { core::mem::transmute(plan.pfn_lock_cb) };
+            let hr_lock = unsafe { f_lock(plan.h_rt_dev, &mut lk) };
+            if hr_lock == S_OK && !lk.p_data.is_null() {
+                let nbytes = pixels.len() * 4;
+                unsafe {
+                    ptr::copy_nonoverlapping(pixels.as_ptr() as *const u8, lk.p_data, nbytes);
+                }
+                let h_arr = [plan.km_alloc];
+                let unlk = D3dddiCbUnlock {
+                    num_allocations: 1,
+                    _pad0: 0,
+                    ph_allocations: h_arr.as_ptr(),
+                };
+                let f_unlock: PfnUnlock = unsafe { core::mem::transmute(plan.pfn_unlock_cb) };
+                let _ = unsafe { f_unlock(plan.h_rt_dev, &unlk) };
+
+                let mut pcb = DxgiDdiCbPresent {
+                    h_src_allocation: plan.km_alloc,
+                    h_dst_allocation: 0,
+                    p_dxgi_context: dxgi_ctx,
+                    h_context: plan.km_ctx,
+                    broadcast_context_count: 0,
+                    _pad0: 0,
+                    broadcast_context: [0; 64],
+                };
+                let f_pres: PfnPresent = unsafe { core::mem::transmute(plan.pfn_dxgi_present_cb) };
+                present_hr = unsafe { f_pres(plan.h_rt_dev, &mut pcb) };
+                if present_hr != S_OK {
+                    eprintln!(
+                        "[glassbone-d3d11] WDDM pfnPresentCb -> hr=0x{:08x} (ctx=0x{:x}, alloc=0x{:x})",
+                        present_hr as u32, plan.km_ctx, plan.km_alloc
+                    );
+                }
+            } else {
+                eprintln!(
+                    "[glassbone-d3d11] WDDM pfnLockCb failed hr=0x{:08x} pData={:?}",
+                    hr_lock as u32, lk.p_data
+                );
+            }
+        }
+
+        let _g2 = SudGuard::enter();
+        with_umd11(|st| {
+            if let Some(dev) = st.devices.get_mut(&dev_id) {
+                dev.km_ctx = plan.km_ctx;
+                dev.km_present_alloc = plan.km_alloc;
+                dev.km_present_size = plan.km_size;
+            }
+        });
+        return present_hr;
+    }
     S_OK
 }
 
@@ -7656,10 +7997,13 @@ unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut 
     if p_create.is_null() {
         return E_INVALIDARG;
     }
+    let h_rt_dev = unsafe { *(p_create as *const usize) };
     let iface = unsafe { *(p_create.add(8) as *const u32) };
     let version = unsafe { *(p_create.add(12) as *const u32) };
+    let kt_cbs = unsafe { *(p_create.add(16) as *const *const usize) };
     let dev_funcs = unsafe { *(p_create.add(24) as *const *mut usize) };
     let h_drv_dev = unsafe { *(p_create.add(32) as *const *mut c_void) };
+    let dxgi_cbs = unsafe { *(p_create.add(40) as *const *const usize) };
     let dxgi_funcs = unsafe { *(p_create.add(48) as *const *mut usize) };
 
     let dev_id = alloc_id();
@@ -7669,12 +8013,29 @@ unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut 
 
     with_umd11(|st| {
         let _ = ensure_gl(st);
-        st.devices.insert(dev_id, D3d11Device::new());
+        let mut dev = D3d11Device::new();
+        dev.h_rt_dev = h_rt_dev;
+        if !kt_cbs.is_null() {
+            unsafe {
+                // Exact WDK x64 D3DDDI_DEVICECALLBACKS (d3dumddi.h) indices:
+                // [0]=Allocate, [1]=Deallocate, [7]=Lock, [8]=Unlock, [14]=CreateContext
+                dev.pfn_allocate_cb = *kt_cbs.add(0);
+                dev.pfn_deallocate_cb = *kt_cbs.add(1);
+                dev.pfn_lock_cb = *kt_cbs.add(7);
+                dev.pfn_unlock_cb = *kt_cbs.add(8);
+                dev.pfn_create_context_cb = *kt_cbs.add(14);
+            }
+        }
+        if !dxgi_cbs.is_null() {
+            unsafe {
+                dev.pfn_dxgi_present_cb = *dxgi_cbs;
+            }
+        }
+        eprintln!(
+            "[glassbone-d3d11] CreateDevice(iface=0x{iface:08x}, ver=0x{version:08x}) -> dev_id=0x{dev_id:x} (rt=0x{h_rt_dev:x}, kt={kt_cbs:?}, dxgi_cb={dxgi_cbs:?})"
+        );
+        st.devices.insert(dev_id, dev);
     });
-
-    eprintln!(
-        "[glassbone-d3d11] CreateDevice(iface=0x{iface:08x}, ver=0x{version:08x}) -> dev_id=0x{dev_id:x}"
-    );
     S_OK
 }
 

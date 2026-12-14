@@ -1824,6 +1824,93 @@ static void gb_cm_seed_hardware_keys(void)
 	up_write(&gb_cm_lock);
 }
 
+static POBJECT_TYPE gb_cm_tx_type;
+
+struct gb_cm_tx_obj {
+	u32 state; /* 0 = active, 1 = committed, 2 = rolled back */
+};
+
+NTSTATUS gb_svc_NtCreateRegistryTransaction(const u64 *a)
+{
+	HANDLE __user *uh = (HANDLE __user *)(uintptr_t)a[0];
+	ACCESS_MASK access = (ACCESS_MASK)a[1];
+	struct gb_cm_tx_obj *tx = NULL;
+	HANDLE kh = NULL;
+	u64 out_h;
+	NTSTATUS st;
+
+	if (!uh)
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_cm_tx_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_create_object(gb_cm_tx_type, NULL, 0, NULL, sizeof(*tx), (PVOID *)&tx);
+	if (!NT_SUCCESS(st))
+		return st;
+	tx->state = 0;
+	st = gb_ob_insert(tx, access ? access : 0x001F003FU, 0, NULL, &kh);
+	if (!NT_SUCCESS(st))
+		return st;
+	out_h = (u64)(uintptr_t)kh;
+	if (copy_to_user(uh, &out_h, sizeof(out_h))) {
+		gb_ob_close_handle(kh);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtOpenRegistryTransaction(const u64 *a)
+{
+	(void)a;
+	return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS gb_svc_NtCommitRegistryTransaction(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	struct gb_cm_tx_obj *tx = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(h, gb_cm_tx_type, (PVOID *)&tx, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (tx->state == 0)
+		tx->state = 1;
+	gb_ob_dereference(tx);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtRollbackRegistryTransaction(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	struct gb_cm_tx_obj *tx = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(h, gb_cm_tx_type, (PVOID *)&tx, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (tx->state == 0)
+		tx->state = 2;
+	gb_ob_dereference(tx);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtOpenKeyTransacted(const u64 *a)
+{
+	return gb_svc_NtOpenKey(a);
+}
+
+NTSTATUS gb_svc_NtOpenKeyTransactedEx(const u64 *a)
+{
+	return gb_svc_NtOpenKeyEx(a);
+}
+
+NTSTATUS gb_svc_NtCreateKeyTransacted(const u64 *a)
+{
+	u64 fwd[11] = { a[0], a[1], a[2], a[3], a[4], a[5], a[7], 0, 0, 0, 0 };
+
+	return gb_svc_NtCreateKey(fwd);
+}
+
 int gb_cm_init(void)
 {
 	struct gb_ob_native_procs none = { 0 };
@@ -1833,6 +1920,9 @@ int gb_cm_init(void)
 		return -ENOMEM;
 	rc = gb_ob_create_type(L"Key", &gb_cm_key_type_init, &none, &gb_cm_key_type) ? -ENOMEM
 										     : 0;
+	if (!rc)
+		rc = gb_ob_create_type(L"RegistryTransaction", &gb_cm_key_type_init, &none,
+				       &gb_cm_tx_type) ? -ENOMEM : 0;
 	if (!rc)
 		gb_cm_seed_hardware_keys();
 	return rc;
@@ -1847,6 +1937,7 @@ void gb_cm_exit(void)
 		gb_hive_free(gb_cm_mounts[i].hive);
 	gb_cm_mount_count = 0;
 	gb_cm_key_type = NULL;
+	gb_cm_tx_type = NULL;
 	gb_cmo_exit();
 	up_write(&gb_cm_lock);
 }

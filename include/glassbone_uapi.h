@@ -349,5 +349,6 @@ struct gb_input_event {
 #define GLASSBONE_IOC_W32_CALLBACK_RETURN _IOWR(GLASSBONE_IOC_MAGIC, 13, struct gb_w32_callback_return)
 #define GLASSBONE_IOC_GET_FB_INFO         _IOR(GLASSBONE_IOC_MAGIC,  14, struct gb_fb_info)
 #define GLASSBONE_IOC_INJECT_INPUT        _IOWR(GLASSBONE_IOC_MAGIC, 15, struct gb_input_event)
+#define GLASSBONE_IOC_REGISTER_WDDM_GPU   _IO(GLASSBONE_IOC_MAGIC,   16)
 
 #endif /* _GLASSBONE_UAPI_H */

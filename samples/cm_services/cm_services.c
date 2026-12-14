@@ -404,6 +404,38 @@ int main(int argc, char **argv)
 		}
 	}
 
+	{
+		/* Milestone 10: Registry Transactions (NtCreateRegistryTransaction / NtOpenKeyTransactedEx / Commit / Rollback) */
+		uint64_t tx1 = 0, tx2 = 0, txk = 0;
+		uint16_t kbuf[NAME_CHARS];
+		struct ustr ku;
+		struct oattr koa = { sizeof(koa), 0, 0, &ku, OBJ_CASE_INSENSITIVE, 0, NULL, NULL };
+
+		st = service("NtCreateRegistryTransaction", (uint64_t)(uintptr_t)&tx1,
+			     0x000F003FU, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && tx1 != 0, "NtCreateRegistryTransaction creates tx");
+		if (tx1) {
+			make_ustr(&ku, kbuf, "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion");
+			st = service("NtOpenKeyTransactedEx", (uint64_t)(uintptr_t)&txk,
+				     0x00020019U, (uint64_t)(uintptr_t)&koa, 0, tx1, 0);
+			check(st == STATUS_SUCCESS && txk != 0, "NtOpenKeyTransactedEx opens key in tx");
+			if (txk)
+				close_handle(txk);
+			st = service("NtCommitRegistryTransaction", tx1, 0, 0, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "NtCommitRegistryTransaction commits tx");
+			close_handle(tx1);
+		}
+		st = service("NtCreateRegistryTransaction", (uint64_t)(uintptr_t)&tx2,
+			     0x000F003FU, 0, 0, 0, 0);
+		if (st == STATUS_SUCCESS && tx2) {
+			st = service("NtRollbackRegistryTransaction", tx2, 0, 0, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "NtRollbackRegistryTransaction rolls back tx");
+			close_handle(tx2);
+		} else {
+			check(0, "NtCreateRegistryTransaction (rollback)");
+		}
+	}
+
 	close_handle(sub);
 	close_handle(lsa);
 	close_handle(cv);
