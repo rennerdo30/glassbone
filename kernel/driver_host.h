@@ -147,4 +147,7 @@ static inline u64 gb_win64_call3(void *fn, u64 a1, u64 a2, u64 a3)
 	return gb_win64_call4(fn, a1, a2, a3, 0);
 }
 
+/* Returns true when an API-set contract is backed by a loaded kernel driver. */
+bool gb_host_is_apiset_implemented(const char *contract);
+
 #endif /* _GLASSBONE_DRIVER_HOST_H */

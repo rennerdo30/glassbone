@@ -709,6 +709,135 @@ NTSTATUS gb_svc_NtCancelTimer(const u64 *a)
 	return ke_put_bool_opt(a[1], cur_state);
 }
 
+NTSTATUS gb_ke_timer_create_kernel(PHANDLE out_handle, ACCESS_MASK access,
+				   POBJECT_ATTRIBUTES oa, ULONG timer_type)
+{
+	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
+				     oa->ObjectName : NULL;
+	ULONG attrs = oa ? oa->Attributes : 0;
+	HANDLE root = oa ? oa->RootDirectory : NULL;
+	u32 ttype = timer_type;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!out_handle || (timer_type != 0 && timer_type != 1))
+		return STATUS_INVALID_PARAMETER;
+	*out_handle = NULL;
+	if (!gb_ke_timer_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_create_object(gb_ke_timer_type, name, attrs, root,
+				 sizeof(struct gb_ke_timer_obj), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	ke_init_timer_body(obj, &ttype);
+	return gb_ob_insert(obj, access ? access : GB_TIMER_ALL_ACCESS, 0, NULL, out_handle);
+}
+
+NTSTATUS gb_ke_timer_open_kernel(PHANDLE out_handle, ACCESS_MASK access,
+				 POBJECT_ATTRIBUTES oa)
+{
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!out_handle || !oa || !oa->ObjectName || oa->ObjectName->Length == 0)
+		return STATUS_INVALID_PARAMETER;
+	*out_handle = NULL;
+	st = gb_ob_reference_by_name(oa->ObjectName, oa->Attributes | GB_OBJ_CASE_INSENSITIVE,
+				     gb_ke_timer_type, &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(obj, access ? access : GB_TIMER_ALL_ACCESS,
+				 oa->Attributes & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE),
+				 out_handle);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+NTSTATUS gb_ke_timer_set_kernel(HANDLE handle, s64 due_nt, LONG period_ms,
+				BOOLEAN *prev_state)
+{
+	struct gb_ke_timer_obj *t;
+	ktime_t deadline = 0;
+	unsigned long flags;
+	bool was_signaled, future;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (period_ms < 0)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_ob_reference_by_handle(handle, gb_ke_timer_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	t = obj;
+
+	mutex_lock(&t->ctl_lock);
+	spin_lock_irqsave(&t->lock, flags);
+	t->active = false;
+	spin_unlock_irqrestore(&t->lock, flags);
+	hrtimer_cancel(&t->hrtimer);
+
+	future = gb_ke_compute_deadline(due_nt, &deadline);
+
+	spin_lock_irqsave(&t->lock, flags);
+	was_signaled = gb_ke_read_state(&t->ktimer.Header) != 0;
+	gb_ke_unsignal_object(&t->ktimer.Header);
+	t->ktimer.Period = (ULONG)period_ms;
+	t->period_ms = (u32)period_ms;
+
+	if (!future) {
+		gb_ke_signal_object(&t->ktimer.Header);
+		if (period_ms > 0) {
+			ktime_t next = ktime_add_ms(ktime_get(), (u32)period_ms);
+
+			t->due_mono = next;
+			t->active = true;
+			hrtimer_start(&t->hrtimer, next, HRTIMER_MODE_ABS);
+		} else {
+			t->due_mono = 0;
+			t->active = false;
+		}
+	} else {
+		t->due_mono = deadline;
+		t->active = true;
+		hrtimer_start(&t->hrtimer, deadline, HRTIMER_MODE_ABS);
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	mutex_unlock(&t->ctl_lock);
+
+	gb_ob_dereference(obj);
+	if (prev_state)
+		*prev_state = was_signaled ? 1 : 0;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ke_timer_cancel_kernel(HANDLE handle, BOOLEAN *cur_state)
+{
+	struct gb_ke_timer_obj *t;
+	unsigned long flags;
+	bool was_signaled;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle(handle, gb_ke_timer_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	t = obj;
+
+	mutex_lock(&t->ctl_lock);
+	spin_lock_irqsave(&t->lock, flags);
+	t->active = false;
+	t->due_mono = 0;
+	spin_unlock_irqrestore(&t->lock, flags);
+	hrtimer_cancel(&t->hrtimer);
+	was_signaled = gb_ke_read_state(&t->ktimer.Header) != 0;
+	mutex_unlock(&t->ctl_lock);
+
+	gb_ob_dereference(obj);
+	if (cur_state)
+		*cur_state = was_signaled ? 1 : 0;
+	return STATUS_SUCCESS;
+}
+
 /* NtQueryTimer(HANDLE, TIMER_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQueryTimer(const u64 *a)
 {

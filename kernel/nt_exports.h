@@ -87,4 +87,7 @@ NTSTATUS gb_pnp_set_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG t
 void gb_nt_boot_fb_info(struct gb_fb_info *out);
 int  gb_nt_boot_fb_mmap(struct vm_area_struct *vma);
 
+/* Reference the Linux struct file behind a kernel-mode GB_KHND_FILE handle. */
+struct file *gb_khandle_ref_file(HANDLE handle);
+
 #endif /* _GLASSBONE_NT_EXPORTS_H */

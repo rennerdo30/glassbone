@@ -9955,15 +9955,68 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         );
     }
     let shared_child = Arc::new(Mutex::new(Some(child)));
-    let proc_h = alloc_handle(NtObject::Process {
-        child: Arc::clone(&shared_child),
-        pid,
-    });
-    let thread_h = alloc_handle(NtObject::Thread {
-        tid: pid,
-        done: Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-        gate: Arc::new((Mutex::new(false), Condvar::new())),
-    });
+    let proc_h = {
+        let mut kh = 0u64;
+        let cid: [u64; 2] = [pid as u64, 0];
+        let opened = crate::runtime::kernel_service("NtOpenProcess").is_some_and(|svc| {
+            crate::runtime::kernel_service_call_slice(
+                svc,
+                &[
+                    &mut kh as *mut u64 as u64,
+                    0x001F_0FFF, // PROCESS_ALL_ACCESS
+                    0,
+                    cid.as_ptr() as u64,
+                ],
+            ) == STATUS_SUCCESS
+                && kh != 0
+        });
+        if opened {
+            with_nt(|st| {
+                st.handles.insert(
+                    kh,
+                    NtObject::Process {
+                        child: Arc::clone(&shared_child),
+                        pid,
+                    },
+                );
+            });
+            kh
+        } else {
+            alloc_handle(NtObject::Process {
+                child: Arc::clone(&shared_child),
+                pid,
+            })
+        }
+    };
+    let thread_h = {
+        let mut kh = 0u64;
+        let cid: [u64; 2] = [pid as u64, pid as u64];
+        let opened = crate::runtime::kernel_service("NtOpenThread").is_some_and(|svc| {
+            crate::runtime::kernel_service_call_slice(
+                svc,
+                &[
+                    &mut kh as *mut u64 as u64,
+                    0x001F_03FF, // THREAD_ALL_ACCESS
+                    0,
+                    cid.as_ptr() as u64,
+                ],
+            ) == STATUS_SUCCESS
+                && kh != 0
+        });
+        let tobj = NtObject::Thread {
+            tid: pid,
+            done: Arc::new((Mutex::new(None::<u32>), Condvar::new())),
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        if opened {
+            with_nt(|st| {
+                st.handles.insert(kh, tobj);
+            });
+            kh
+        } else {
+            alloc_handle(tobj)
+        }
+    };
     if !out_proc.is_null() {
         unsafe { *out_proc = proc_h };
     }

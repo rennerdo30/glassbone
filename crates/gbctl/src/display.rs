@@ -1,7 +1,15 @@
 //! Zero-dependency Wayland (`wl_shm` + `xdg_shell`) display presenter and
 //! framebuffer inspector for Glassbone's kernel GOP framebuffer (`/dev/glassbone`).
 
-use glassbone_uapi::{GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_GET_FB_INFO, GbFbInfo};
+use glassbone_uapi::{
+    GB_INPUT_KIND_KEYBOARD, GB_INPUT_KIND_MOUSE, GB_KEY_BREAK, GB_KEY_E0, GB_KEY_MAKE,
+    GB_MOUSE_BUTTON_4_DOWN, GB_MOUSE_BUTTON_4_UP, GB_MOUSE_BUTTON_5_DOWN, GB_MOUSE_BUTTON_5_UP,
+    GB_MOUSE_HWHEEL, GB_MOUSE_LEFT_BUTTON_DOWN, GB_MOUSE_LEFT_BUTTON_UP,
+    GB_MOUSE_MIDDLE_BUTTON_DOWN, GB_MOUSE_MIDDLE_BUTTON_UP, GB_MOUSE_MOVE_ABSOLUTE,
+    GB_MOUSE_RIGHT_BUTTON_DOWN, GB_MOUSE_RIGHT_BUTTON_UP, GB_MOUSE_VIRTUAL_DESKTOP, GB_MOUSE_WHEEL,
+    GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_GET_FB_INFO, GLASSBONE_IOC_INJECT_INPUT, GbFbInfo,
+    GbInputEvent,
+};
 use std::env;
 use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
@@ -73,7 +81,7 @@ fn map_failed() -> *mut c_void {
 }
 
 struct MappedFb {
-    _file: File,
+    file: File,
     info: GbFbInfo,
     ptr: *const u8,
     len: usize,
@@ -119,11 +127,15 @@ impl MappedFb {
         }
 
         Ok(Self {
-            _file: file,
+            file,
             info,
             ptr: ptr as *const u8,
             len,
         })
+    }
+
+    fn inject_input(&self, mut ev: GbInputEvent) {
+        let _ = unsafe { ioctl(self.file.as_raw_fd(), GLASSBONE_IOC_INJECT_INPUT, &mut ev) };
     }
 
     fn bytes(&self) -> &[u8] {
@@ -260,6 +272,10 @@ struct WlClient {
     shm_id: u32,
     xdg_wm_base_id: u32,
     deco_mgr_id: u32,
+    seat_id: u32,
+    seat_ver: u32,
+    pointer_id: u32,
+    keyboard_id: u32,
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
@@ -270,7 +286,14 @@ struct WlClient {
     frame_pending: bool,
     configured: bool,
     closed: bool,
+    fb_width: u32,
+    fb_height: u32,
+    pointer_x: i32,
+    pointer_y: i32,
+    pending_axis_y: i32,
+    pending_axis_x: i32,
     released_bufs: Vec<u32>,
+    input_events: Vec<GbInputEvent>,
 }
 
 impl WlClient {
@@ -294,6 +317,10 @@ impl WlClient {
             shm_id: 0,
             xdg_wm_base_id: 0,
             deco_mgr_id: 0,
+            seat_id: 0,
+            seat_ver: 0,
+            pointer_id: 0,
+            keyboard_id: 0,
             surface_id: 0,
             xdg_surface_id: 0,
             xdg_toplevel_id: 0,
@@ -304,7 +331,14 @@ impl WlClient {
             frame_pending: false,
             configured: false,
             closed: false,
+            fb_width: 1280,
+            fb_height: 720,
+            pointer_x: 0,
+            pointer_y: 0,
+            pending_axis_y: 0,
+            pending_axis_x: 0,
             released_bufs: Vec::new(),
+            input_events: Vec::new(),
         })
     }
 
@@ -416,6 +450,35 @@ impl WlClient {
             self.closed = true;
             return Ok(());
         }
+        // Close any SCM_RIGHTS fds (such as wl_keyboard::keymap) so we never leak descriptors.
+        if hdr.msg_controllen >= CMSG_HDR_LEN {
+            let mut coff = 0usize;
+            while coff + CMSG_HDR_LEN <= hdr.msg_controllen {
+                let cmsg_len =
+                    usize::from_ne_bytes(ctrl[coff..coff + 8].try_into().unwrap_or([0; 8]));
+                let level =
+                    c_int::from_ne_bytes(ctrl[coff + 8..coff + 12].try_into().unwrap_or([0; 4]));
+                let ty =
+                    c_int::from_ne_bytes(ctrl[coff + 12..coff + 16].try_into().unwrap_or([0; 4]));
+                if cmsg_len < CMSG_HDR_LEN || coff + cmsg_len > hdr.msg_controllen {
+                    break;
+                }
+                if level == SOL_SOCKET && ty == SCM_RIGHTS {
+                    let mut foff = coff + CMSG_HDR_LEN;
+                    while foff + 4 <= coff + cmsg_len {
+                        let fd =
+                            c_int::from_ne_bytes(ctrl[foff..foff + 4].try_into().unwrap_or([0; 4]));
+                        if fd >= 0 {
+                            unsafe {
+                                close(fd);
+                            }
+                        }
+                        foff += 4;
+                    }
+                }
+                coff += (cmsg_len + 7) & !7;
+            }
+        }
         self.rx_buf.extend_from_slice(&tmp[..n as usize]);
 
         let mut offset = 0usize;
@@ -498,6 +561,13 @@ impl WlClient {
                         self.bind_global(name, &iface, 1, id)?;
                         self.deco_mgr_id = id;
                     }
+                    "wl_seat" if self.seat_id == 0 => {
+                        let bind_ver = ver.min(7);
+                        let id = self.alloc_id();
+                        self.bind_global(name, &iface, bind_ver, id)?;
+                        self.seat_id = id;
+                        self.seat_ver = bind_ver;
+                    }
                     _ => {}
                 }
             }
@@ -537,6 +607,113 @@ impl WlClient {
             return Ok(());
         }
 
+        if sender == self.seat_id && self.seat_id != 0 && opcode == 0 {
+            // wl_seat::capabilities(caps)
+            if let Some(caps) = Self::read_u32(payload, 0) {
+                if (caps & 1) != 0 && self.pointer_id == 0 {
+                    let id = self.alloc_id();
+                    self.send_msg(self.seat_id, 0, &[id], None)?;
+                    self.pointer_id = id;
+                }
+                if (caps & 2) != 0 && self.keyboard_id == 0 {
+                    let id = self.alloc_id();
+                    self.send_msg(self.seat_id, 1, &[id], None)?;
+                    self.keyboard_id = id;
+                }
+            }
+            return Ok(());
+        }
+
+        if sender == self.pointer_id && self.pointer_id != 0 {
+            match opcode {
+                0 if payload.len() >= 16 => {
+                    // wl_pointer::enter(serial, surface, x_fixed, y_fixed)
+                    self.pointer_x = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
+                    self.pointer_y = Self::read_u32(payload, 12).unwrap_or(0) as i32 >> 8;
+                    self.push_mouse_move();
+                }
+                2 if payload.len() >= 12 => {
+                    // wl_pointer::motion(time, x_fixed, y_fixed)
+                    self.pointer_x = Self::read_u32(payload, 4).unwrap_or(0) as i32 >> 8;
+                    self.pointer_y = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
+                    self.push_mouse_move();
+                }
+                3 if payload.len() >= 16 => {
+                    // wl_pointer::button(serial, time, button, state)
+                    let btn = Self::read_u32(payload, 8).unwrap_or(0);
+                    let pressed = Self::read_u32(payload, 12).unwrap_or(0) == 1;
+                    let bf = match (btn, pressed) {
+                        (0x110, true) => GB_MOUSE_LEFT_BUTTON_DOWN,
+                        (0x110, false) => GB_MOUSE_LEFT_BUTTON_UP,
+                        (0x111, true) => GB_MOUSE_RIGHT_BUTTON_DOWN,
+                        (0x111, false) => GB_MOUSE_RIGHT_BUTTON_UP,
+                        (0x112, true) => GB_MOUSE_MIDDLE_BUTTON_DOWN,
+                        (0x112, false) => GB_MOUSE_MIDDLE_BUTTON_UP,
+                        (0x113, true) => GB_MOUSE_BUTTON_4_DOWN,
+                        (0x113, false) => GB_MOUSE_BUTTON_4_UP,
+                        (0x114, true) => GB_MOUSE_BUTTON_5_DOWN,
+                        (0x114, false) => GB_MOUSE_BUTTON_5_UP,
+                        _ => 0,
+                    };
+                    if bf != 0 {
+                        let (dx, dy) = self.pointer_abs();
+                        self.input_events.push(GbInputEvent {
+                            kind: GB_INPUT_KIND_MOUSE,
+                            flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                            button_flags: bf,
+                            dx,
+                            dy,
+                            ..Default::default()
+                        });
+                    }
+                }
+                4 if payload.len() >= 12 => {
+                    // wl_pointer::axis(time, axis, value_fixed)
+                    let axis = Self::read_u32(payload, 4).unwrap_or(0);
+                    let val = Self::read_u32(payload, 8).unwrap_or(0) as i32;
+                    if axis == 0 {
+                        self.pending_axis_y = self.pending_axis_y.saturating_add(val);
+                    } else if axis == 1 {
+                        self.pending_axis_x = self.pending_axis_x.saturating_add(val);
+                    }
+                    if self.seat_ver < 5 {
+                        self.flush_pointer_axis();
+                    }
+                }
+                5 => {
+                    // wl_pointer::frame
+                    self.flush_pointer_axis();
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        if sender == self.keyboard_id && self.keyboard_id != 0 {
+            if opcode == 3 && payload.len() >= 16 {
+                // wl_keyboard::key(serial, time, key_evdev, state)
+                let evdev = Self::read_u32(payload, 8).unwrap_or(0);
+                let state = Self::read_u32(payload, 12).unwrap_or(0);
+                if let Some((make_code, is_e0)) = evdev_to_ps2_set1(evdev) {
+                    let mut flags = if state == 0 {
+                        GB_KEY_BREAK
+                    } else {
+                        GB_KEY_MAKE
+                    };
+                    if is_e0 {
+                        flags |= GB_KEY_E0;
+                    }
+                    self.input_events.push(GbInputEvent {
+                        kind: GB_INPUT_KIND_KEYBOARD,
+                        flags,
+                        make_code,
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(());
+        }
+
         if opcode == 0 && payload.is_empty() {
             // wl_buffer::release
             self.released_bufs.push(sender);
@@ -565,6 +742,8 @@ impl WlClient {
     }
 
     fn init_window(&mut self, title: &str, w: u32, h: u32) -> Result<(), String> {
+        self.fb_width = w.max(1);
+        self.fb_height = h.max(1);
         self.registry_id = self.alloc_id();
         self.send_msg(WL_DISPLAY_ID, 1, &[self.registry_id], None)?;
         self.roundtrip()?;
@@ -654,6 +833,87 @@ impl WlClient {
         self.send_msg(self.surface_id, 6, &[], None)?;
         Ok(())
     }
+
+    fn pointer_abs(&self) -> (i32, i32) {
+        let max_x = (self.fb_width.saturating_sub(1)).max(1) as i64;
+        let max_y = (self.fb_height.saturating_sub(1)).max(1) as i64;
+        let x = (self.pointer_x.clamp(0, max_x as i32) as i64 * 65535 / max_x) as i32;
+        let y = (self.pointer_y.clamp(0, max_y as i32) as i64 * 65535 / max_y) as i32;
+        (x, y)
+    }
+
+    fn push_mouse_move(&mut self) {
+        let (dx, dy) = self.pointer_abs();
+        self.input_events.push(GbInputEvent {
+            kind: GB_INPUT_KIND_MOUSE,
+            flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+            dx,
+            dy,
+            ..Default::default()
+        });
+    }
+
+    fn flush_pointer_axis(&mut self) {
+        if self.pending_axis_y != 0 {
+            let delta = (-(self.pending_axis_y as i64) * 120 / (15 * 256))
+                .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+            self.pending_axis_y = 0;
+            if delta != 0 {
+                let (dx, dy) = self.pointer_abs();
+                self.input_events.push(GbInputEvent {
+                    kind: GB_INPUT_KIND_MOUSE,
+                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                    button_flags: GB_MOUSE_WHEEL,
+                    button_data: delta,
+                    dx,
+                    dy,
+                    ..Default::default()
+                });
+            }
+        }
+        if self.pending_axis_x != 0 {
+            let delta = ((self.pending_axis_x as i64) * 120 / (15 * 256))
+                .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+            self.pending_axis_x = 0;
+            if delta != 0 {
+                let (dx, dy) = self.pointer_abs();
+                self.input_events.push(GbInputEvent {
+                    kind: GB_INPUT_KIND_MOUSE,
+                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                    button_flags: GB_MOUSE_HWHEEL,
+                    button_data: delta,
+                    dx,
+                    dy,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
+fn evdev_to_ps2_set1(code: u32) -> Option<(u16, bool)> {
+    match code {
+        1..=88 => Some((code as u16, false)),
+        96 => Some((0x1C, true)),  // KPENTER
+        97 => Some((0x1D, true)),  // RIGHTCTRL
+        98 => Some((0x35, true)),  // KPSLASH
+        99 => Some((0x37, true)),  // SYSRQ / PRTSC
+        100 => Some((0x38, true)), // RIGHTALT
+        102 => Some((0x47, true)), // HOME
+        103 => Some((0x48, true)), // UP
+        104 => Some((0x49, true)), // PAGEUP
+        105 => Some((0x4B, true)), // LEFT
+        106 => Some((0x4D, true)), // RIGHT
+        107 => Some((0x4F, true)), // END
+        108 => Some((0x50, true)), // DOWN
+        109 => Some((0x51, true)), // PAGEDOWN
+        110 => Some((0x52, true)), // INSERT
+        111 => Some((0x53, true)), // DELETE
+        125 => Some((0x5B, true)), // LEFTMETA
+        126 => Some((0x5C, true)), // RIGHTMETA
+        127 => Some((0x5D, true)), // COMPOSE / APPS
+        _ => None,
+    }
 }
 
 fn copy_bgrx_opaque(dst: &mut [u8], src: &[u8]) {
@@ -736,6 +996,9 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     let frame_ms = (1000 / fps).max(1) as c_int;
     let mut presented = 0u64;
     while !wl.closed {
+        for ev in wl.input_events.drain(..) {
+            fb.inject_input(ev);
+        }
         for released in wl.released_bufs.drain(..) {
             for slot in &mut slots {
                 if slot.buffer_id == released {

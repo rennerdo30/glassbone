@@ -956,8 +956,6 @@ NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
 	drv = (struct gb_loaded_driver *)drv_obj->gb_private;
 	if (!drv)
 		drv = gb_current_driver();
-	if (!drv)
-		return STATUS_INVALID_PARAMETER;
 
 	ndev = kzalloc(sizeof(*ndev), GFP_KERNEL);
 	/*
@@ -982,7 +980,7 @@ NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
 		gb_utf16_to_ascii(dev_name, ndev->name, sizeof(ndev->name));
 	else
 		snprintf(ndev->name, sizeof(ndev->name), "\\Device\\Glassbone%u_%u",
-			 drv->id, (unsigned int)atomic_inc_return(&gb_anon_dev_seq));
+			 drv ? drv->id : 0U, (unsigned int)atomic_inc_return(&gb_anon_dev_seq));
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	{
@@ -1022,7 +1020,7 @@ NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
 	pr_info("glassbone: driver '%s' created NT device '%s' (ext=%u bytes)\n",
-		drv->name, ndev->name, dev_ext_size);
+		drv ? drv->name : "ntoskrnl", ndev->name, dev_ext_size);
 
 	*out_dev = dobj;
 	return STATUS_SUCCESS;
@@ -1217,6 +1215,9 @@ NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 	}
 
 	st = (NTSTATUS)gb_win64_call2(init_fn, (u64)(uintptr_t)drv_obj, 0);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone: IoCreateDriver(init=%px drv=%px owner='%s') -> 0x%08x\n",
+			init_fn, drv_obj, owner ? owner->name : "kernel", (u32)st);
 	if (!NT_SUCCESS(st)) {
 		while (drv_obj->DeviceObject)
 			gb_host_unregister_device(drv_obj->DeviceObject);
@@ -1764,6 +1765,79 @@ static NTSTATUS NTAPI gb_api_set_absent(void)
 }
 
 #define GB_MAX_FORWARD_DEPTH 4
+
+struct gb_apiset_rec {
+	struct list_head list;
+	char             from[GLASSBONE_MAX_NAME];
+	char             to[GLASSBONE_MAX_NAME];
+};
+static LIST_HEAD(gb_apiset_recs);
+
+static void gb_host_record_aliases(const struct gb_image_alias *aliases, u32 count)
+{
+	u32 i;
+	unsigned long flags;
+
+	for (i = 0; i < count; i++) {
+		struct gb_apiset_rec *rec, *it;
+		bool exists = false;
+
+		if (!aliases[i].from[0] || !aliases[i].to[0])
+			continue;
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		list_for_each_entry(it, &gb_apiset_recs, list) {
+			if (strcasecmp(it->from, aliases[i].from) == 0) {
+				strscpy(it->to, aliases[i].to, sizeof(it->to));
+				exists = true;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		if (exists)
+			continue;
+		rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+		if (!rec)
+			continue;
+		strscpy(rec->from, aliases[i].from, sizeof(rec->from));
+		strscpy(rec->to, aliases[i].to, sizeof(rec->to));
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		list_add_tail(&rec->list, &gb_apiset_recs);
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+	}
+}
+
+bool gb_host_is_apiset_implemented(const char *contract)
+{
+	struct gb_apiset_rec *rec;
+	struct gb_loaded_driver *drv;
+	char host[GLASSBONE_MAX_NAME] = "";
+	char with_dll[GLASSBONE_MAX_NAME];
+	unsigned long flags;
+	bool found = false;
+
+	if (!contract || !contract[0])
+		return false;
+	snprintf(with_dll, sizeof(with_dll), "%s.dll", contract);
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(rec, &gb_apiset_recs, list) {
+		if (strcasecmp(rec->from, contract) == 0 ||
+		    strcasecmp(rec->from, with_dll) == 0) {
+			strscpy(host, rec->to, sizeof(host));
+			break;
+		}
+	}
+	if (host[0]) {
+		list_for_each_entry(drv, &gb_drivers, list) {
+			if (strcasecmp(drv->name, host) == 0) {
+				found = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return found;
+}
 
 /* The image named host, from the set or the loaded drivers. */
 static struct gb_loaded_driver *gb_set_find_image(struct gb_set_ctx *sc, const char *host)
@@ -2565,6 +2639,8 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 		list_add_tail(&sc.drvs[i]->list, &gb_drivers);
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
 	}
+	if (aliases && req->alias_count)
+		gb_host_record_aliases(aliases, req->alias_count);
 	for (i = 0; i < req->entry_count; i++) {
 		struct gb_loaded_driver *drv = sc.drvs[i];
 		void *init = NULL;
@@ -3267,6 +3343,18 @@ void gb_driver_host_exit(void)
 	list_for_each_entry_safe_reverse(drv, tmp, &unloading, list) {
 		list_del(&drv->list);
 		free_driver_locked(drv);
+	}
+	{
+		struct gb_apiset_rec *ar, *atmp;
+		LIST_HEAD(free_as);
+
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		list_splice_init(&gb_apiset_recs, &free_as);
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		list_for_each_entry_safe(ar, atmp, &free_as, list) {
+			list_del(&ar->list);
+			kfree(ar);
+		}
 	}
 	mutex_unlock(&gb_host_lock);
 

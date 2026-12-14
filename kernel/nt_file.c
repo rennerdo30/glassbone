@@ -1131,6 +1131,13 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		*out_written = sizeof(ni);
 		return STATUS_SUCCESS;
 	}
+	case 51: { /* FileIsRemoteDeviceInformation (1B BOOLEAN) */
+		if (len < 1)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		buf[0] = 0; /* local filesystem */
+		*out_written = 1;
+		return STATUS_SUCCESS;
+	}
 	case 35: { /* FileAttributeTagInformation (8B) */
 		u32 tag[2] = { attrs, 0 };
 

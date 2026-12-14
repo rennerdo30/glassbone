@@ -282,8 +282,53 @@ pub const GLASSBONE_IOC_W32_CALLBACK_RETURN: u64 = ioc(
     core::mem::size_of::<GbW32CallbackReturn>(),
 );
 
+pub const GB_INPUT_KIND_MOUSE: u32 = 1;
+pub const GB_INPUT_KIND_KEYBOARD: u32 = 2;
+
+pub const GB_MOUSE_MOVE_RELATIVE: u16 = 0x0000;
+pub const GB_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+pub const GB_MOUSE_VIRTUAL_DESKTOP: u16 = 0x0002;
+
+pub const GB_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
+pub const GB_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
+pub const GB_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
+pub const GB_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+pub const GB_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
+pub const GB_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+pub const GB_MOUSE_BUTTON_4_DOWN: u16 = 0x0040;
+pub const GB_MOUSE_BUTTON_4_UP: u16 = 0x0080;
+pub const GB_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
+pub const GB_MOUSE_BUTTON_5_UP: u16 = 0x0200;
+pub const GB_MOUSE_WHEEL: u16 = 0x0400;
+pub const GB_MOUSE_HWHEEL: u16 = 0x0800;
+
+pub const GB_KEY_MAKE: u16 = 0x0000;
+pub const GB_KEY_BREAK: u16 = 0x0001;
+pub const GB_KEY_E0: u16 = 0x0002;
+pub const GB_KEY_E1: u16 = 0x0004;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GbInputEvent {
+    pub kind: u32,
+    pub flags: u16,
+    pub button_flags: u16,
+    pub button_data: i16,
+    pub make_code: u16,
+    pub dx: i32,
+    pub dy: i32,
+    pub delivered: u32,
+}
+
 pub const GLASSBONE_IOC_GET_FB_INFO: u64 =
     ioc(IOC_READ, b'G', 14, core::mem::size_of::<GbFbInfo>());
+
+pub const GLASSBONE_IOC_INJECT_INPUT: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    15,
+    core::mem::size_of::<GbInputEvent>(),
+);
 
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;

@@ -21,6 +21,7 @@
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_cm.h"
+#include "nt_input.h"
 #include "nt_win32k_exports.h"
 
 bool gb_trace_nt;
@@ -465,6 +466,21 @@ static int gb_dev_mmap(struct file *filp, struct vm_area_struct *vma)
 	return gb_nt_boot_fb_mmap(vma);
 }
 
+static long gb_ioctl_inject_input(unsigned long arg)
+{
+	struct gb_input_event ev;
+	int rc;
+
+	if (copy_from_user(&ev, (const void __user *)arg, sizeof(ev)))
+		return -EFAULT;
+	rc = gb_input_inject(&ev);
+	if (rc)
+		return rc;
+	if (copy_to_user((void __user *)arg, &ev, sizeof(ev)))
+		return -EFAULT;
+	return 0;
+}
+
 static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -496,6 +512,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_w32_callback_return(arg);
 	case GLASSBONE_IOC_GET_FB_INFO:
 		return gb_ioctl_get_fb_info(arg);
+	case GLASSBONE_IOC_INJECT_INPUT:
+		return gb_ioctl_inject_input(arg);
 	default:
 		return -ENOTTY;
 	}
@@ -531,9 +549,17 @@ static int __init glassbone_init(void)
 		return rc;
 	}
 
+	rc = gb_input_init();
+	if (rc) {
+		gb_driver_host_exit();
+		gb_wfpu_exit_module();
+		return rc;
+	}
+
 	rc = misc_register(&gb_misc_dev);
 	if (rc) {
 		pr_err("glassbone: misc_register failed (%d)\n", rc);
+		gb_input_exit();
 		gb_driver_host_exit();
 		gb_wfpu_exit_module();
 		return rc;
@@ -547,6 +573,7 @@ static int __init glassbone_init(void)
 static void __exit glassbone_exit(void)
 {
 	misc_deregister(&gb_misc_dev);
+	gb_input_exit();
 	gb_driver_host_exit();
 	gb_wfpu_exit_module();
 	pr_info("glassbone: unloaded cleanly\n");

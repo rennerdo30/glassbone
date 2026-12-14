@@ -3243,6 +3243,7 @@ fn setup_kuser_shared_data() -> Result<(), String> {
         }
         // CyclesPerYield (u16 at +0x02D6): ntdll!RtlBackoff divides by this on lock contention!
         ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), base.add(0x02D6), 2);
+        write_u32(0x02D8, 1); // ActiveConsoleId (matches kernel GB_PS_INTERACTIVE_SESSION)
         write_u32(0x02E8, runtime::host_total_pages()); // NumberOfPhysicalPages for GlobalMemoryStatusEx
         write_u64(0x0300, 10_000_000); // QpcFrequency = 10 MHz
         write_u32(0x0308, 0);

@@ -57,6 +57,7 @@
 #include "nt_section.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
+#include "nt_input.h"
 #include "nt_services.h"
 #include "nt_win32k_exports.h"
 #include "pe_loader.h"
@@ -155,6 +156,7 @@ struct gb_khandle_entry {
 	PKEVENT                  kevent;
 	ULONG                    sec_alloc_attrs;
 	u64                      sec_max_sz;
+	char                     nt_path[GLASSBONE_MAX_WIN_PATH];
 };
 
 struct gb_ksec_view {
@@ -4339,13 +4341,23 @@ static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 		p += 10;
 
 	if (strncasecmp(p, "\\SystemRoot\\", 12) == 0) {
+		const char *cm_root = gb_cm_get_system_root();
+
 		p += 12;
-		snprintf(out, out_sz, "%s/Windows/",
-			 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+		if (cm_root && cm_root[0])
+			snprintf(out, out_sz, "%s/", cm_root);
+		else
+			snprintf(out, out_sz, "%s/Windows/",
+				 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
 		i = strlen(out);
 	} else if (strncasecmp(p, "\\SystemRoot", 11) == 0 && p[11] == '\0') {
-		snprintf(out, out_sz, "%s/Windows",
-			 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+		const char *cm_root = gb_cm_get_system_root();
+
+		if (cm_root && cm_root[0])
+			snprintf(out, out_sz, "%s", cm_root);
+		else
+			snprintf(out, out_sz, "%s/Windows",
+				 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
 		return;
 	} else if (strncasecmp(p, "\\Device\\HarddiskVolume", 22) == 0) {
 		const char *slash = strchr(p + 22, '\\');
@@ -4353,8 +4365,17 @@ static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 		if (slash) {
 			p = slash + 1;
 			if (strncasecmp(p, "Windows\\", 8) == 0 || strcasecmp(p, "Windows") == 0) {
-				snprintf(out, out_sz, "%s/",
-					 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+				const char *cm_root = gb_cm_get_system_root();
+
+				if (cm_root && cm_root[0]) {
+					p += 7;
+					if (*p == '\\' || *p == '/')
+						p++;
+					snprintf(out, out_sz, "%s%s", cm_root, *p ? "/" : "");
+				} else {
+					snprintf(out, out_sz, "%s/",
+						 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+				}
 				i = strlen(out);
 			} else if (strncasecmp(p, "Program Files", 13) == 0 ||
 				   strncasecmp(p, "ProgramData", 11) == 0 ||
@@ -4371,8 +4392,17 @@ static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 		if (*p == '\\' || *p == '/')
 			p++;
 		if (strncasecmp(p, "Windows\\", 8) == 0 || strcasecmp(p, "Windows") == 0) {
-			snprintf(out, out_sz, "%s/",
-				 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+			const char *cm_root = gb_cm_get_system_root();
+
+			if (cm_root && cm_root[0]) {
+				p += 7;
+				if (*p == '\\' || *p == '/')
+					p++;
+				snprintf(out, out_sz, "%s%s", cm_root, *p ? "/" : "");
+			} else {
+				snprintf(out, out_sz, "%s/",
+					 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
+			}
 			i = strlen(out);
 		} else {
 			snprintf(out, out_sz, "%s/",
@@ -4622,6 +4652,9 @@ static NTSTATUS NTAPI nt_ZwClose(HANDLE handle)
 
 	if (!ent)
 		return STATUS_INVALID_HANDLE;
+
+	if (ent->kind == GB_KHND_DEVFILE && ent->object)
+		gb_input_cancel_file(ent->object);
 
 	gb_khandle_free_entry(ent);
 	return STATUS_SUCCESS;
@@ -5086,6 +5119,18 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		st = STATUS_SUCCESS;
 		break;
 	}
+	case 52: { /* ProcessMitigationPolicy */
+		/* Input/output buffer: { u32 Policy; union { u32 Flags; ... } } */
+		if (ret_len)
+			*ret_len = proc_info_len;
+		if (!proc_info || proc_info_len < 8U) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset((u8 *)proc_info + 4, 0, proc_info_len - 4);
+		st = STATUS_SUCCESS;
+		break;
+	}
 	default:
 		st = STATUS_INVALID_INFO_CLASS;
 		break;
@@ -5380,6 +5425,25 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		filp_close(filp, NULL);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
+	{
+		struct gb_khandle_entry *fent;
+		unsigned long fflags;
+		const char *np = nt_path;
+
+		spin_lock_irqsave(&gb_khandle_lock, fflags);
+		fent = gb_khandle_find_locked(h);
+		if (fent) {
+			if (strncasecmp(np, "\\??\\C:\\", 7) == 0)
+				snprintf(fent->nt_path, sizeof(fent->nt_path),
+					 "\\Device\\HarddiskVolume1\\%s", np + 7);
+			else if (strncasecmp(np, "\\SystemRoot\\", 12) == 0)
+				snprintf(fent->nt_path, sizeof(fent->nt_path),
+					 "\\Device\\HarddiskVolume1\\Windows\\%s", np + 12);
+			else
+				strscpy(fent->nt_path, np, sizeof(fent->nt_path));
+		}
+		spin_unlock_irqrestore(&gb_khandle_lock, fflags);
+	}
 
 	*file_handle = h;
 	if (iosb) {
@@ -5404,13 +5468,11 @@ static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
 {
 	struct gb_khandle_entry *ent;
 	struct file *filp = NULL;
+	PVOID dev_fo = NULL;
 	unsigned long flags;
 	loff_t pos;
 	ssize_t nread;
 
-	(void)event;
-	(void)apc_routine;
-	(void)apc_context;
 	(void)key;
 
 	if (!buffer && length > 0)
@@ -5426,7 +5488,18 @@ static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
 	ent = gb_khandle_find_locked(file_handle);
 	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
 		filp = get_file(ent->filp);
+	else if (ent && ent->kind == GB_KHND_DEVFILE && ent->object)
+		dev_fo = ent->object;
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+	if (dev_fo) {
+		PDEVICE_OBJECT dobj = *(PDEVICE_OBJECT *)((u8 *)dev_fo + 0x08);
+
+		if (dobj && gb_input_is_device(dobj))
+			return gb_input_read_file(dobj, dev_fo, event, apc_routine,
+						  apc_context, iosb, buffer, length);
+		return STATUS_NOT_SUPPORTED;
+	}
 
 	if (!filp)
 		return STATUS_INVALID_HANDLE;
@@ -5948,7 +6021,7 @@ static void gb_pnp_deliver_dev_iface_notif(PVOID cb_fn, PVOID ctx,
 			arrival ? "ARRIVAL" : "REMOVAL", cb_fn,
 			iface_guid->Data1, iface_guid->Data2, iface_guid->Data3, link_a);
 
-	cst = (NTSTATUS)gb_win64_call2(cb_fn, (u64)(uintptr_t)&notif, (u64)(uintptr_t)ctx);
+	cst = (NTSTATUS)gb_win64_call2_catch(cb_fn, (u64)(uintptr_t)&notif, (u64)(uintptr_t)ctx);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: PnP DevIface cb=%px -> 0x%08x\n", cb_fn, (u32)cst);
 
@@ -5976,6 +6049,46 @@ static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
 	while (pdo->AttachedDevice)
 		pdo = pdo->AttachedDevice;
 	return pdo;
+}
+
+NTSTATUS gb_dev_iface_register_builtin(PDEVICE_OBJECT pdo, const GUID *guid,
+				       const char *link_name)
+{
+	struct gb_dev_iface_entry *ent;
+	unsigned long flags;
+
+	if (!pdo || !guid || !link_name || !link_name[0])
+		return STATUS_INVALID_PARAMETER;
+	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
+	if (!ent)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	ent->owner = NULL;
+	ent->pdo = pdo;
+	ent->guid = *guid;
+	ent->enabled = true;
+	strscpy(ent->link, link_name, sizeof(ent->link));
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_add_tail(&ent->list, &gb_dev_ifaces);
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	return STATUS_SUCCESS;
+}
+
+void gb_dev_iface_unregister_pdo(PDEVICE_OBJECT pdo)
+{
+	struct gb_dev_iface_entry *ent, *tmp;
+	unsigned long flags;
+
+	if (!pdo)
+		return;
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry_safe(ent, tmp, &gb_dev_ifaces, list) {
+		if (ent->pdo == pdo) {
+			list_del(&ent->list);
+			kfree(ent);
+		}
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 }
 
 static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
@@ -10251,6 +10364,22 @@ static NTSTATUS NTAPI nt_ZwOpenFile(PHANDLE file_handle,
 			       open_opts, NULL, 0);
 }
 
+struct file *gb_khandle_ref_file(HANDLE handle)
+{
+	struct gb_khandle_entry *ent;
+	struct file *filp = NULL;
+	unsigned long flags;
+
+	if (!handle)
+		return NULL;
+	spin_lock_irqsave(&gb_khandle_lock, flags);
+	ent = gb_khandle_find_locked(handle);
+	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
+		filp = get_file(ent->filp);
+	spin_unlock_irqrestore(&gb_khandle_lock, flags);
+	return filp;
+}
+
 static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle,
 						PIO_STATUS_BLOCK iosb,
 						PVOID file_info,
@@ -10287,15 +10416,77 @@ static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle,
 	switch (info_class) {
 	case 4: { /* FileBasicInformation */
 		FILE_BASIC_INFORMATION bi;
+		struct timespec64 mt = inode_get_mtime(inode);
+		LONGLONG ft = ((LONGLONG)mt.tv_sec + 11644473600LL) * 10000000LL +
+			      (LONGLONG)(mt.tv_nsec / 100);
 
 		if (length < sizeof(bi)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
 			break;
 		}
 		memset(&bi, 0, sizeof(bi));
+		bi.CreationTime.QuadPart = ft;
+		bi.LastAccessTime.QuadPart = ft;
+		bi.LastWriteTime.QuadPart = ft;
+		bi.ChangeTime.QuadPart = ft;
 		bi.FileAttributes = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
 		memcpy(file_info, &bi, sizeof(bi));
 		written = sizeof(bi);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 6: { /* FileInternalInformation (8B) */
+		u64 ino = (u64)inode->i_ino;
+
+		if (length < sizeof(ino)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memcpy(file_info, &ino, sizeof(ino));
+		written = sizeof(ino);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 34: { /* FileNetworkOpenInformation (56B) */
+		struct {
+			LONGLONG creation_time;
+			LONGLONG last_access_time;
+			LONGLONG last_write_time;
+			LONGLONG change_time;
+			LONGLONG alloc_size;
+			LONGLONG end_of_file;
+			ULONG    attrs;
+			ULONG    pad;
+		} ni;
+		struct timespec64 mt = inode_get_mtime(inode);
+		LONGLONG ft = ((LONGLONG)mt.tv_sec + 11644473600LL) * 10000000LL +
+			      (LONGLONG)(mt.tv_nsec / 100);
+		loff_t sz = i_size_read(inode);
+
+		if (length < sizeof(ni)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&ni, 0, sizeof(ni));
+		ni.creation_time = ft;
+		ni.last_access_time = ft;
+		ni.last_write_time = ft;
+		ni.change_time = ft;
+		ni.alloc_size = (LONGLONG)ALIGN((u64)sz, 4096ULL);
+		ni.end_of_file = (LONGLONG)sz;
+		ni.attrs = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
+		memcpy(file_info, &ni, sizeof(ni));
+		written = sizeof(ni);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 51: { /* FileIsRemoteDeviceInformation (1B BOOLEAN) */
+		if (length < 1) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		*(u8 *)file_info = 0; /* local device */
+		written = 1;
 		st = STATUS_SUCCESS;
 		break;
 	}
@@ -11119,18 +11310,31 @@ static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
 			return STATUS_SUCCESS;
 		}
 	} else if (object && !gb_host_lookup_object_name(object, resolved, sizeof(resolved))) {
-		/* Safe pointer-equality check against registered Windows processes (never deref unknown obj) */
+		/* Safe pointer-equality check against registered Windows processes and open kernel files */
 		struct gb_win_proc *wp;
+		struct gb_khandle_entry *ke;
 		unsigned long flags;
 
-		spin_lock_irqsave(&gb_win_proc_lock, flags);
-		list_for_each_entry(wp, &gb_win_procs, list) {
-			if ((PVOID)wp->leader == object && wp->image_path[0]) {
-				strscpy(resolved, wp->image_path, sizeof(resolved));
+		spin_lock_irqsave(&gb_khandle_lock, flags);
+		list_for_each_entry(ke, &gb_khandles, list) {
+			if (ke->kind == GB_KHND_FILE && (PVOID)ke->filp == object &&
+			    ke->nt_path[0]) {
+				strscpy(resolved, ke->nt_path, sizeof(resolved));
 				break;
 			}
 		}
-		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+
+		if (!resolved[0]) {
+			spin_lock_irqsave(&gb_win_proc_lock, flags);
+			list_for_each_entry(wp, &gb_win_procs, list) {
+				if ((PVOID)wp->leader == object && wp->image_path[0]) {
+					strscpy(resolved, wp->image_path, sizeof(resolved));
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+		}
 	}
 	if (!resolved[0])
 		strscpy(resolved, "\\Device\\Glassbone", sizeof(resolved));
@@ -12062,16 +12266,22 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 				KEVENT          kev;
 				IO_STATUS_BLOCK local_iosb;
 			} *dctx = kzalloc(sizeof(*dctx), GFP_KERNEL);
+			PVOID user_ev = NULL;
 			PIRP irp;
 			NTSTATUS st, wst = STATUS_SUCCESS;
 
 			if (!dctx)
 				return STATUS_INSUFFICIENT_RESOURCES;
+			if (ev && NT_SUCCESS(gb_ob_reference_by_handle(ev, gb_ke_event_type,
+								       &user_ev, NULL)))
+				gb_ke_reset_event((PKEVENT)user_ev);
 			nt_KeInitializeEvent(&dctx->kev, NotificationEvent, 0);
 			irp = nt_IoBuildDeviceIoControlRequest(ioctl_code, top, in_buf, in_len,
 							       out_buf, out_len, 0, &dctx->kev,
 							       &dctx->local_iosb);
 			if (!irp) {
+				if (user_ev)
+					gb_ob_dereference(user_ev);
 				kfree(dctx);
 				return STATUS_INSUFFICIENT_RESOURCES;
 			}
@@ -12093,6 +12303,10 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 			} else if (iosb) {
 				iosb->Status = STATUS_TIMEOUT;
 				iosb->Information = 0;
+			}
+			if (user_ev) {
+				gb_ke_set_event((PKEVENT)user_ev);
+				gb_ob_dereference(user_ev);
 			}
 			return st;
 		}
@@ -14075,7 +14289,11 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 
 	switch (prop) {
 	case 0: /* DevicePropertyDeviceDescription */
-		if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)))
+		if (gb_input_device_kind(dev) == 1)
+			str = "HID-compliant mouse";
+		else if (gb_input_device_kind(dev) == 2)
+			str = "Standard PS/2 Keyboard";
+		else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)))
 			str = "Generic PnP Monitor";
 		else
 			str = "Glassbone Root Device";
@@ -14085,7 +14303,11 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	{
 		char svc[64];
 
-		if (gb_host_pdo_service_name(dev, svc, sizeof(svc))) {
+		if (gb_input_device_kind(dev) == 1) {
+			strscpy(ascii, "ROOT\\GLASSBONE_MOU", sizeof(ascii));
+		} else if (gb_input_device_kind(dev) == 2) {
+			strscpy(ascii, "ROOT\\GLASSBONE_KBD", sizeof(ascii));
+		} else if (gb_host_pdo_service_name(dev, svc, sizeof(svc))) {
 			snprintf(ascii, sizeof(ascii), "ROOT\\%s", svc);
 		} else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))) {
 			char *sp = strchr(ascii, ' ');
@@ -14099,24 +14321,45 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		break;
 	}
 	case 5: /* DevicePropertyClassName */
-		str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)) ? "Monitor" : "Display";
+		if (gb_input_device_kind(dev) == 1)
+			str = "Mouse";
+		else if (gb_input_device_kind(dev) == 2)
+			str = "Keyboard";
+		else
+			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)) ? "Monitor" : "Display";
 		break;
 	case 6: /* DevicePropertyClassGuid */
-		str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
-			? "{4d36e96e-e325-11ce-bfc1-08002be10318}"
-			: "{4d36e968-e325-11ce-bfc1-08002be10318}";
+		if (gb_input_device_kind(dev) == 1)
+			str = "{4d36e96f-e325-11ce-bfc1-08002be10318}";
+		else if (gb_input_device_kind(dev) == 2)
+			str = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
+		else
+			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
+				? "{4d36e96e-e325-11ce-bfc1-08002be10318}"
+				: "{4d36e968-e325-11ce-bfc1-08002be10318}";
 		break;
 	case 7: /* DevicePropertyDriverKeyName */
-		str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
-			? "{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"
-			: "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+		if (gb_input_device_kind(dev) == 1)
+			str = "{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000";
+		else if (gb_input_device_kind(dev) == 2)
+			str = "{4d36e96b-e325-11ce-bfc1-08002be10318}\\0000";
+		else
+			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
+				? "{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"
+				: "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
 		break;
 	case 8: /* DevicePropertyManufacturer */
 		str = "Microsoft";
 		break;
 	case 11: /* DevicePropertyPhysicalDeviceObjectName */
-		snprintf(ascii, sizeof(ascii), "\\Device\\NTPNP_ROOT_%p", dev);
-		str = ascii;
+		if (gb_input_device_kind(dev) == 1) {
+			str = "\\Device\\PointerClass0";
+		} else if (gb_input_device_kind(dev) == 2) {
+			str = "\\Device\\KeyboardClass0";
+		} else {
+			snprintf(ascii, sizeof(ascii), "\\Device\\NTPNP_ROOT_%p", dev);
+			str = ascii;
+		}
 		break;
 	case 12: /* DevicePropertyBusTypeGuid */
 	{
@@ -14406,7 +14649,17 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 	 * Separate child-PDO (e.g. monitor) keys from display-adapter keys so
 	 * driver/device parameters never collide.
 	 */
-	if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
+	if (gb_input_device_kind(dev) == 1) {
+		if (key_type & 2)
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000";
+		else
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_MOU\\0001\\Device Parameters";
+	} else if (gb_input_device_kind(dev) == 2) {
+		if (key_type & 2)
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96b-e325-11ce-bfc1-08002be10318}\\0000";
+		else
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_KBD\\0001\\Device Parameters";
+	} else if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
 		if (key_type & 2)
 			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
 		else
@@ -15254,15 +15507,52 @@ static NTSTATUS NTAPI nt_RtlIpv4StringToAddressW(const WCHAR *s, BOOLEAN strict,
 static NTSTATUS NTAPI nt_ZwQueryVolumeInformationFile(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 						      PVOID fs_info, ULONG len, ULONG info_class)
 {
+	ULONG written = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
 	(void)file_h;
-	(void)info_class;
-	if (fs_info && len > 0)
-		memset(fs_info, 0, len);
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = len;
+	if (!fs_info)
+		return STATUS_INVALID_PARAMETER;
+
+	memset(fs_info, 0, len);
+	switch (info_class) {
+	case 4: /* FileFsDeviceInformation */
+		if (len < 8) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		*(ULONG *)((u8 *)fs_info + 0) = 7U;    /* FILE_DEVICE_DISK */
+		*(ULONG *)((u8 *)fs_info + 4) = 0x20U; /* FILE_DEVICE_IS_MOUNTED */
+		written = 8;
+		break;
+	case 5: { /* FileFsAttributeInformation */
+		static const WCHAR ntfs_w[4] = { 'N', 'T', 'F', 'S' };
+
+		if (len < 12) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		*(ULONG *)((u8 *)fs_info + 0) = 0x0003000FU; /* CASE_PRESERVED | UNICODE | ACLS */
+		*(LONG *)((u8 *)fs_info + 4) = 255;
+		*(ULONG *)((u8 *)fs_info + 8) = sizeof(ntfs_w);
+		if (len >= 12 + sizeof(ntfs_w)) {
+			memcpy((u8 *)fs_info + 12, ntfs_w, sizeof(ntfs_w));
+			written = 12 + sizeof(ntfs_w);
+		} else {
+			written = 12;
+		}
+		break;
 	}
-	return STATUS_SUCCESS;
+	default:
+		written = len;
+		break;
+	}
+
+	if (iosb) {
+		iosb->Status = st;
+		iosb->Information = written;
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwSetSecurityObject(HANDLE handle, ULONG sec_info, PVOID sd)
@@ -17015,7 +17305,7 @@ static NTSTATUS NTAPI nt_ZwCreateSemaphore(PHANDLE h, ACCESS_MASK access, POBJEC
 {
 	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
 				     oa->ObjectName : NULL;
-	ULONG attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	ULONG attrs = oa ? oa->Attributes : 0;
 	HANDLE root = oa ? oa->RootDirectory : NULL;
 	PVOID obj = NULL;
 	NTSTATUS st;
@@ -17066,35 +17356,28 @@ static NTSTATUS NTAPI nt_ZwReleaseSemaphore(HANDLE h, LONG rel_cnt, PLONG prev_c
 static NTSTATUS NTAPI nt_ZwCreateTimer(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 				       ULONG timer_type)
 {
-	(void)timer_type;
-	return nt_ZwCreateEvent(h, access, oa, 0, 0);
+	return gb_ke_timer_create_kernel(h, access, oa, timer_type);
 }
 
 static NTSTATUS NTAPI nt_ZwOpenTimer(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
 {
-	return nt_ZwCreateEvent(h, access, oa, 0, 0);
+	return gb_ke_timer_open_kernel(h, access, oa);
 }
 
 static NTSTATUS NTAPI nt_ZwSetTimer(HANDLE h, PLARGE_INTEGER due, PVOID apc, PVOID ctx,
 				    BOOLEAN resume, LONG period, PBOOLEAN prev_state)
 {
-	(void)h;
-	(void)due;
 	(void)apc;
 	(void)ctx;
 	(void)resume;
-	(void)period;
-	if (prev_state)
-		*prev_state = 0;
-	return STATUS_SUCCESS;
+	if (!due)
+		return STATUS_INVALID_PARAMETER;
+	return gb_ke_timer_set_kernel(h, due->QuadPart, period, prev_state);
 }
 
 static NTSTATUS NTAPI nt_ZwCancelTimer(HANDLE h, PBOOLEAN cur_state)
 {
-	(void)h;
-	if (cur_state)
-		*cur_state = 0;
-	return STATUS_SUCCESS;
+	return gb_ke_timer_cancel_kernel(h, cur_state);
 }
 
 static atomic_t gb_luid_seq = ATOMIC_INIT(0x1000);

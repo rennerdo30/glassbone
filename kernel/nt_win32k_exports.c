@@ -2217,7 +2217,11 @@ static NTSTATUS NTAPI w32_RtlIntegerToUnicode(ULONG val, ULONG base, LONG out_le
 
 static NTSTATUS NTAPI w32_RtlIsApiSetImplemented(const char *contract)
 {
-	return STATUS_SUCCESS;
+	if (!contract || !contract[0])
+		return STATUS_INVALID_PARAMETER;
+	if (gb_host_is_apiset_implemented(contract))
+		return STATUS_SUCCESS;
+	return (NTSTATUS)0xC0000481L; /* STATUS_APISET_NOT_PRESENT */
 }
 
 static BOOLEAN NTAPI w32_RtlIsFunctionalityAvailable(ULONG feature_id) { return 1; }

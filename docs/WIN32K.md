@@ -116,5 +116,24 @@ the real drivers of the set.
    Milestone 4 (`test_user32.exe`, `test_win32k_window.exe`) + Milestone 5 (`probe_disp.exe`,
    `m5_demo3.exe`, `gbctl display --once`), 2x live 7/7 Windows 11 service chains, and clean
    `rmmod glassbone` with zero warnings or kernel oopses.
-6. **Next** — Interactive Wayland keyboard/pointer input into `RawInputThread`, `winlogon.exe`
-   + UMFD `fontdrvhost.exe` text rasterization, and retiring legacy `gbexec` GUI bridges.
+6. **Done** — Authentic Ring-0 input devices + unmodified Windows 11 `fontdrvhost.exe` (UMFD)
+   ClearType TrueType text rasterization + interactive Wayland `wl_seat` input. Added clean-room
+   Ring-0 `\Device\PointerClass0` (`GUID_DEVINTERFACE_MOUSE`) and `\Device\KeyboardClass0`
+   (`GUID_DEVINTERFACE_KEYBOARD`) class devices (`kernel/nt_input.c`, `kernel/nt_input.h`) with
+   `IRP_MJ_PNP` `TargetDeviceRelation`, WDK-exact `MOUSE_ATTRIBUTES` (12 B) / `KEYBOARD_ATTRIBUTES`
+   (28 B) / typematic / LED IOCTLs, `DEVPKEY_Device_*` PnP properties, async `ZwReadFile` I/O
+   completion APC delivery (`rimInputApc`) across both `KernelMode` and `UserMode` waits
+   (`kernel/nt_ke.c`, `kernel/nt_iocp.c`), real `hrtimer`-backed kernel `ZwCreateTimer` /
+   `ZwOpenTimer` / `ZwSetTimer` / `ZwCancelTimer` (`ExTimerObjectType`) so `CMouseSensor` and
+   `CKeyboardSensor` initialize cleanly inside `RawInputThread`, and `GLASSBONE_IOC_INJECT_INPUT`
+   wired to `gbctl display`'s zero-dependency Wayland `wl_seat` (`wl_pointer` + `wl_keyboard`
+   evdev-to-PS/2 Set-1 scancode translation). Enabled unmodified Windows 11 `fontdrvhost.exe`
+   (UMFD) session bring-up (`NtUserRegisterLogonProcess` + `NtGdiExtEscape(0x13)` + `AddFontResourceW`
+   for `segoeui.ttf`) with crisp ClearType Segoe UI text rendering. Verified live on Linux 7.3.8:
+   KDE Plasma Wayland desktop capture with unmodified Windows 11 `win32k` + `fontdrvhost.exe`
+   ClearType Segoe UI window receiving live `WM_MOUSEMOVE`, `WM_LBUTTONDOWN`/`WM_LBUTTONUP`,
+   `WM_MOUSEWHEEL`, and live Wayland `wl_seat` `WM_KEYDOWN`/`WM_CHAR` keystrokes, 0 kmod/objtool
+   warnings, `cargo fmt`/`clippy`/`test` (93/93), all 13 `samples/*_services` suites, 2x live 7/7
+   Windows 11 service chains, and clean `rmmod glassbone` (`TAINT=12288`, zero warnings/oopses).
+7. **Next** — Native `winlogon.exe` session host, retiring legacy `gbexec` user32/gdi32 bridges,
+   and multi-window / WDDM hardware swapchain integration.

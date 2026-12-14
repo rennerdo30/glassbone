@@ -348,25 +348,36 @@ static NTSTATUS gb_iocp_write_handle_user(u64 out_ptr, HANDLE h)
 
 static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout)
 {
+	PETHREAD cur = gb_ps_current_thread();
 	ktime_t deadline = 0;
+	int rc;
 
 	if (!nt_timeout) {
-		return wait_event_interruptible(iocp->wq, READ_ONCE(iocp->depth) > 0);
+		gb_ke_set_iocp_wait_task(cur, current);
+		rc = wait_event_interruptible(iocp->wq,
+					      READ_ONCE(iocp->depth) > 0 ||
+					      gb_ke_has_io_apcs(cur));
+		gb_ke_set_iocp_wait_task(cur, NULL);
+		return rc;
 	}
 	if (!gb_ke_compute_deadline(*nt_timeout, &deadline))
 		return -ETIMEDOUT;
 
 	for (;;) {
 		ktime_t now, rem;
-		int rc;
 
-		if (READ_ONCE(iocp->depth) > 0)
+		if (READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur))
 			return 0;
 		now = ktime_get();
 		if (ktime_compare(now, deadline) >= 0)
 			return -ETIMEDOUT;
 		rem = ktime_sub(deadline, now);
-		rc = wait_event_interruptible_hrtimeout(iocp->wq, READ_ONCE(iocp->depth) > 0, rem);
+		gb_ke_set_iocp_wait_task(cur, current);
+		rc = wait_event_interruptible_hrtimeout(
+			iocp->wq,
+			READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur),
+			rem);
+		gb_ke_set_iocp_wait_task(cur, NULL);
 		if (rc == 0)
 			return 0;
 		if (rc == -ETIME)
@@ -432,10 +443,17 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 	for (;;) {
 		int rc;
 
+		if (gb_ke_drain_io_apcs()) {
+			n = gb_iocp_pop_batch(iocp, entries, count);
+			if (n > 0)
+				break;
+		}
 		n = gb_iocp_pop_batch(iocp, entries, count);
 		if (n > 0)
 			break;
 		rc = gb_iocp_wait_for_data(iocp, timeout);
+		if (gb_ke_drain_io_apcs())
+			continue;
 		if (rc == -ETIMEDOUT) {
 			gb_ob_dereference(obj);
 			*removed_out = 0;
@@ -444,6 +462,8 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 		if (rc < 0) {
 			gb_ob_dereference(obj);
 			*removed_out = 0;
+			if (fatal_signal_pending(current))
+				return STATUS_THREAD_IS_TERMINATING;
 			return alertable ? STATUS_USER_APC : GB_STATUS_KERNEL_APC;
 		}
 	}
@@ -794,10 +814,17 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 	for (;;) {
 		int rc;
 
+		if (gb_ke_drain_io_apcs()) {
+			n = gb_iocp_pop_batch(iocp, entries, count);
+			if (n > 0)
+				break;
+		}
 		n = gb_iocp_pop_batch(iocp, entries, count);
 		if (n > 0)
 			break;
 		rc = gb_iocp_wait_for_data(iocp, timeout);
+		if (gb_ke_drain_io_apcs())
+			continue;
 		if (rc == -ETIMEDOUT) {
 			u32 zero = 0;
 

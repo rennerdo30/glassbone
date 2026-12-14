@@ -40,11 +40,14 @@
 #define GB_KE_MAXIMUM_WAIT_OBJECTS 64
 
 struct gb_ke_waiter;
+struct task_struct;
 
 /* Per-thread dispatcher state (part of the thread object, nt_ps.c) */
 struct gb_ke_thread {
 	LIST_ENTRY           mutants;          /* KTHREAD.MutantListHead: owned mutants */
 	struct gb_ke_waiter *waiter;           /* the wait in progress, NULL when none */
+	struct task_struct  *iocp_wait_task;   /* task blocked in ZwRemoveIoCompletionEx */
+	struct list_head     io_apcs;          /* pending kernel I/O completion APCs */
 	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
 };
 
@@ -90,6 +93,13 @@ void     gb_ke_query_mutant(PKMUTANT mutant, LONG *count, bool *owned_by_caller,
 
 /* Timers: KTIMER objects signal through gb_ke_signal_object when they expire. */
 void gb_ke_initialize_timer(PKTIMER timer, u32 type);
+NTSTATUS gb_ke_timer_create_kernel(PHANDLE out_handle, ACCESS_MASK access,
+				   POBJECT_ATTRIBUTES oa, ULONG timer_type);
+NTSTATUS gb_ke_timer_open_kernel(PHANDLE out_handle, ACCESS_MASK access,
+				 POBJECT_ATTRIBUTES oa);
+NTSTATUS gb_ke_timer_set_kernel(HANDLE handle, s64 due_nt, LONG period_ms,
+				BOOLEAN *prev_state);
+NTSTATUS gb_ke_timer_cancel_kernel(HANDLE handle, BOOLEAN *cur_state);
 
 /* Sets a non-event object (timer, process, thread) signaled and satisfies its waits. */
 void gb_ke_signal_object(DISPATCHER_HEADER *object);
@@ -118,6 +128,13 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval);
 
 /* A user APC was queued for `thread`: an alertable user-mode wait ends with STATUS_USER_APC. */
 void gb_ke_user_apc_queued(PETHREAD thread);
+
+/* Kernel-mode I/O completion APCs (ZwReadFile PIO_APC_ROUTINE delivery). */
+void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
+			PIO_STATUS_BLOCK iosb, NTSTATUS status, ULONG_PTR info);
+bool gb_ke_has_io_apcs(PETHREAD thread);
+bool gb_ke_drain_io_apcs(void);
+void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task);
 
 /* `thread` ended: the mutants it owns are abandoned (KiRundownThread). */
 void gb_ke_thread_exited(PETHREAD thread);

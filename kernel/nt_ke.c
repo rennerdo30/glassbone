@@ -27,6 +27,16 @@
 #include "nt_iocp.h"
 #include "nt_ps.h"
 #include "nt_win32k_exports.h"
+#include "driver_host.h"
+
+struct gb_ke_io_apc {
+	struct list_head node;
+	PVOID            routine;
+	PVOID            ctx;
+	PIO_STATUS_BLOCK iosb;
+	NTSTATUS         status;
+	ULONG_PTR        info;
+};
 
 /* 100 ns intervals between 1601-01-01 (NT epoch) and 1970-01-01 (Unix epoch) */
 #define GB_KE_NT_EPOCH_BIAS_100NS 116444736000000000ULL
@@ -307,6 +317,8 @@ void gb_ke_thread_init(struct gb_ke_thread *kt)
 		return;
 	ke_list_init(&kt->mutants);
 	kt->waiter = NULL;
+	kt->iocp_wait_task = NULL;
+	INIT_LIST_HEAD(&kt->io_apcs);
 	kt->user_apc_pending = false;
 }
 
@@ -637,6 +649,9 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 	cur_thread = gb_ps_current_thread();
 	kt = cur_thread ? gb_ps_thread_ke(cur_thread) : NULL;
 
+	if (kt && gb_ke_has_io_apcs(cur_thread))
+		gb_ke_drain_io_apcs();
+
 	if (count > GB_KE_INLINE_BLOCKS) {
 		blocks = kmalloc_array(count, sizeof(*blocks), GFP_KERNEL);
 		if (!blocks)
@@ -750,17 +765,31 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			break;
 		}
 		if (mode == UserMode &&
-		    (signal_pending(current) || gb_w32_current_frame_aborted())) {
+		    (fatal_signal_pending(current) || gb_w32_current_frame_aborted())) {
+			status = STATUS_USER_APC;
+			break;
+		}
+		if (fatal_signal_pending(current)) {
+			status = STATUS_THREAD_IS_TERMINATING;
+			break;
+		}
+		if (mode == UserMode && signal_pending(current)) {
 			status = STATUS_KERNEL_APC;
 			break;
 		}
-		if (mode == KernelMode &&
+		if ((mode == KernelMode || (current->flags & PF_KTHREAD)) &&
 		    (atomic_read(&gb_ke_unloading) ||
 		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
-		     gb_w32_current_frame_aborted() ||
-		     fatal_signal_pending(current))) {
+		     gb_w32_current_frame_aborted())) {
 			status = STATUS_ALERTED;
 			break;
+		}
+		if (kt && !list_empty(&kt->io_apcs)) {
+			__set_current_state(TASK_RUNNING);
+			spin_unlock_irqrestore(&gb_ke_lock, flags);
+			gb_ke_drain_io_apcs();
+			spin_lock_irqsave(&gb_ke_lock, flags);
+			continue;
 		}
 		if (has_timeout && ktime_compare(ktime_get(), deadline) >= 0) {
 			status = STATUS_TIMEOUT;
@@ -835,17 +864,31 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 			break;
 		}
 		if (mode == UserMode &&
-		    (signal_pending(current) || gb_w32_current_frame_aborted())) {
+		    (fatal_signal_pending(current) || gb_w32_current_frame_aborted())) {
+			status = STATUS_USER_APC;
+			break;
+		}
+		if (fatal_signal_pending(current)) {
+			status = STATUS_THREAD_IS_TERMINATING;
+			break;
+		}
+		if (mode == UserMode && signal_pending(current)) {
 			status = STATUS_KERNEL_APC;
 			break;
 		}
-		if (mode == KernelMode &&
+		if ((mode == KernelMode || (current->flags & PF_KTHREAD)) &&
 		    (atomic_read(&gb_ke_unloading) ||
 		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
-		     gb_w32_current_frame_aborted() ||
-		     fatal_signal_pending(current))) {
+		     gb_w32_current_frame_aborted())) {
 			status = STATUS_ALERTED;
 			break;
+		}
+		if (kt && !list_empty(&kt->io_apcs)) {
+			__set_current_state(TASK_RUNNING);
+			spin_unlock_irqrestore(&gb_ke_lock, flags);
+			gb_ke_drain_io_apcs();
+			spin_lock_irqsave(&gb_ke_lock, flags);
+			continue;
 		}
 		if (ktime_compare(ktime_get(), deadline) >= 0) {
 			status = STATUS_SUCCESS;
@@ -890,9 +933,104 @@ void gb_ke_user_apc_queued(PETHREAD thread)
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
 }
 
+void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
+			PIO_STATUS_BLOCK iosb, NTSTATUS status, ULONG_PTR info)
+{
+	struct gb_ke_thread *kt;
+	struct gb_ke_io_apc *apc;
+	unsigned long flags;
+
+	if (!thread || !routine)
+		return;
+	kt = gb_ps_thread_ke(thread);
+	if (!kt)
+		return;
+	apc = kmalloc(sizeof(*apc), GFP_ATOMIC);
+	if (!apc)
+		return;
+	apc->routine = routine;
+	apc->ctx = ctx;
+	apc->iosb = iosb;
+	apc->status = status;
+	apc->info = info;
+
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	if (!kt->io_apcs.next)
+		INIT_LIST_HEAD(&kt->io_apcs);
+	list_add_tail(&apc->node, &kt->io_apcs);
+	if (kt->waiter && kt->waiter->task)
+		wake_up_process(kt->waiter->task);
+	if (kt->iocp_wait_task)
+		wake_up_process(kt->iocp_wait_task);
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+}
+
+bool gb_ke_has_io_apcs(PETHREAD thread)
+{
+	struct gb_ke_thread *kt = thread ? gb_ps_thread_ke(thread) : NULL;
+	unsigned long flags;
+	bool has = false;
+
+	if (!kt)
+		return false;
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	if (kt->io_apcs.next)
+		has = !list_empty(&kt->io_apcs);
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+	return has;
+}
+
+bool gb_ke_drain_io_apcs(void)
+{
+	PETHREAD cur = gb_ps_current_thread();
+	struct gb_ke_thread *kt = cur ? gb_ps_thread_ke(cur) : NULL;
+	LIST_HEAD(local);
+	struct gb_ke_io_apc *apc, *tmp;
+	unsigned long flags;
+	bool ran = false;
+
+	if (!kt)
+		return false;
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	if (kt->io_apcs.next && !list_empty(&kt->io_apcs))
+		list_splice_tail_init(&kt->io_apcs, &local);
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+
+	list_for_each_entry_safe(apc, tmp, &local, node) {
+		list_del(&apc->node);
+		if (apc->iosb) {
+			apc->iosb->Status = apc->status;
+			apc->iosb->Information = apc->info;
+		}
+		if (apc->routine) {
+			gb_win64_call4(apc->routine,
+				       (u64)(uintptr_t)apc->ctx,
+				       (u64)(uintptr_t)apc->iosb,
+				       0ULL, 0ULL);
+			ran = true;
+		}
+		kfree(apc);
+	}
+	return ran;
+}
+
+void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task)
+{
+	struct gb_ke_thread *kt = thread ? gb_ps_thread_ke(thread) : NULL;
+	unsigned long flags;
+
+	if (!kt)
+		return;
+	spin_lock_irqsave(&gb_ke_lock, flags);
+	kt->iocp_wait_task = task;
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+}
+
 void gb_ke_thread_exited(PETHREAD thread)
 {
 	struct gb_ke_thread *kt;
+	LIST_HEAD(drop_apcs);
+	struct gb_ke_io_apc *apc, *tmp;
 	unsigned long flags;
 
 	if (!thread)
@@ -902,6 +1040,9 @@ void gb_ke_thread_exited(PETHREAD thread)
 		return;
 
 	spin_lock_irqsave(&gb_ke_lock, flags);
+	kt->iocp_wait_task = NULL;
+	if (kt->io_apcs.next && !list_empty(&kt->io_apcs))
+		list_splice_tail_init(&kt->io_apcs, &drop_apcs);
 	while (!ke_list_empty(&kt->mutants)) {
 		LIST_ENTRY *e = kt->mutants.Flink;
 		PKMUTANT m = container_of(e, KMUTANT, MutantListEntry);
@@ -913,4 +1054,9 @@ void gb_ke_thread_exited(PETHREAD thread)
 		ke_satisfy_waiters_locked(&m->Header);
 	}
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
+
+	list_for_each_entry_safe(apc, tmp, &drop_apcs, node) {
+		list_del(&apc->node);
+		kfree(apc);
+	}
 }

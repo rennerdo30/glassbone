@@ -292,6 +292,48 @@ struct gb_fb_info {
 	__u32 reserved;
 };
 
+/*
+ * Input event injected from a host presenter (e.g. Wayland wl_seat in
+ * `gbctl display`) into glassbone.ko's Ring-0 PointerClass0 / KeyboardClass0
+ * NT devices, which deliver authentic MOUSE_INPUT_DATA / KEYBOARD_INPUT_DATA
+ * packets to win32kbase.sys's RawInputThread (RIM) via async ZwReadFile APCs.
+ */
+#define GB_INPUT_KIND_MOUSE    1U
+#define GB_INPUT_KIND_KEYBOARD 2U
+
+#define GB_MOUSE_MOVE_RELATIVE      0x0000U
+#define GB_MOUSE_MOVE_ABSOLUTE      0x0001U
+#define GB_MOUSE_VIRTUAL_DESKTOP    0x0002U
+
+#define GB_MOUSE_LEFT_BUTTON_DOWN   0x0001U
+#define GB_MOUSE_LEFT_BUTTON_UP     0x0002U
+#define GB_MOUSE_RIGHT_BUTTON_DOWN  0x0004U
+#define GB_MOUSE_RIGHT_BUTTON_UP    0x0008U
+#define GB_MOUSE_MIDDLE_BUTTON_DOWN 0x0010U
+#define GB_MOUSE_MIDDLE_BUTTON_UP   0x0020U
+#define GB_MOUSE_BUTTON_4_DOWN      0x0040U
+#define GB_MOUSE_BUTTON_4_UP        0x0080U
+#define GB_MOUSE_BUTTON_5_DOWN      0x0100U
+#define GB_MOUSE_BUTTON_5_UP        0x0200U
+#define GB_MOUSE_WHEEL              0x0400U
+#define GB_MOUSE_HWHEEL             0x0800U
+
+#define GB_KEY_MAKE                 0x0000U
+#define GB_KEY_BREAK                0x0001U
+#define GB_KEY_E0                   0x0002U
+#define GB_KEY_E1                   0x0004U
+
+struct gb_input_event {
+	__u32 kind;         /* GB_INPUT_KIND_MOUSE or GB_INPUT_KIND_KEYBOARD */
+	__u16 flags;        /* MOUSE_INPUT_DATA.Flags or KEYBOARD_INPUT_DATA.Flags */
+	__u16 button_flags; /* MOUSE_INPUT_DATA.ButtonFlags */
+	__s16 button_data;  /* mouse wheel delta (multiples of 120) */
+	__u16 make_code;    /* PS/2 Set-1 scancode (keyboard) */
+	__s32 dx;           /* mouse LastX (0..65535 if ABSOLUTE, delta if RELATIVE) */
+	__s32 dy;           /* mouse LastY (0..65535 if ABSOLUTE, delta if RELATIVE) */
+	__u32 delivered;    /* out: 1 if completed a pending RIM read immediately */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER       _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS        _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -306,5 +348,6 @@ struct gb_fb_info {
 #define GLASSBONE_IOC_W32_SYSCALL         _IOWR(GLASSBONE_IOC_MAGIC, 12, struct gb_w32_syscall)
 #define GLASSBONE_IOC_W32_CALLBACK_RETURN _IOWR(GLASSBONE_IOC_MAGIC, 13, struct gb_w32_callback_return)
 #define GLASSBONE_IOC_GET_FB_INFO         _IOR(GLASSBONE_IOC_MAGIC,  14, struct gb_fb_info)
+#define GLASSBONE_IOC_INJECT_INPUT        _IOWR(GLASSBONE_IOC_MAGIC, 15, struct gb_input_event)
 
 #endif /* _GLASSBONE_UAPI_H */

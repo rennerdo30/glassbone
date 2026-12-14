@@ -1390,7 +1390,11 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 			st = STATUS_INSUFFICIENT_RESOURCES;
 			goto fail;
 		}
-		lookup = gb_ob_lookup(full, chars, o->attributes, &existing, &dir, leaf,
+		ULONG lookup_attrs = o->attributes;
+
+		if (gb_ob_rec(o)->body == gb_ob_symlink_type)
+			lookup_attrs |= GB_OBJ_OPENLINK;
+		lookup = gb_ob_lookup(full, chars, lookup_attrs, &existing, &dir, leaf,
 				      &leaf_chars);
 		o->name_buf = NULL;
 		o->name_info.Name.Buffer = NULL;
@@ -1703,8 +1707,8 @@ int gb_ob_init(void)
 {
 	static const WCHAR *const dirs[] = {
 		L"\\Device", L"\\Driver", L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
-		L"\\Callback", L"\\Security", L"\\ArcName", L"\\Sessions", L"\\Sessions\\1",
-		L"\\Sessions\\1\\BaseNamedObjects", L"\\Sessions\\BNOLINKS",
+		L"\\Callback", L"\\Security", L"\\ArcName", L"\\Sessions", L"\\Sessions\\0",
+		L"\\Sessions\\1", L"\\Sessions\\1\\BaseNamedObjects",
 		L"\\BaseNamedObjects", L"\\UMDFCommunicationPorts",
 	};
 	struct gb_ob_native_procs dir_procs = { 0 };
@@ -1753,12 +1757,8 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\BaseNamedObjects\\Session", L"\\Sessions\\BNOLINKS") ||
 	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Local", L"\\Sessions\\1\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Session", L"\\Sessions\\BNOLINKS") ||
-	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\0", L"\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\1", L"\\Sessions\\1\\BaseNamedObjects"))
+	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Local", L"\\Sessions\\1\\BaseNamedObjects"))
 		goto nomem;
 	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
 	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &dir_procs,
