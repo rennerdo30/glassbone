@@ -264,6 +264,7 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         | "NtDuplicateToken"
         | "NtCreateToken"
         | "NtCreateTokenEx"
+        | "NtCreateLowBoxToken"
         | "NtFilterToken"
         | "NtQueryInformationToken"
         | "NtSetInformationToken"
@@ -275,11 +276,19 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         | "NtAccessCheckByType"
         | "NtAccessCheckAndAuditAlarm"
         | "NtAccessCheckByTypeAndAuditAlarm"
+        | "NtAccessCheckByTypeResultList"
+        | "NtAccessCheckByTypeResultListAndAuditAlarm"
+        | "NtAccessCheckByTypeResultListAndAuditAlarmByHandle"
         | "NtPrivilegedServiceAuditAlarm"
         | "NtQuerySecurityAttributesToken"
         | "NtAlpcImpersonateClientOfPort"
         | "NtAlpcImpersonateClientContainerOfPort"
-        | "NtImpersonateThread" => true,
+        | "NtImpersonateThread"
+        | "NtImpersonateAnonymousToken"
+        | "NtSetUuidSeed" => true,
+        "NtQuerySecurityObject" | "NtSetSecurityObject" => {
+            super::kernel_sync::is_kernel_handle(args[0]) || args[0] >= (u64::MAX - 5)
+        }
         "NtSetInformationThread" => (args[1] as u32) == THREAD_IMPERSONATION_TOKEN,
         "NtSetInformationProcess" => (args[1] as u32) == PROCESS_ACCESS_TOKEN,
         _ => false,
@@ -454,6 +463,16 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
             };
             return kernel_service_call(id, &adj);
         }
+        "NtImpersonateAnonymousToken" => {
+            let mut adj = *args;
+            if adj[0] != CURRENT_THREAD && is_current_thread_handle(adj[0]) {
+                adj[0] = CURRENT_THREAD;
+            }
+            let Some(id) = kernel_service(name) else {
+                return STATUS_NOT_IMPLEMENTED;
+            };
+            return kernel_service_call(id, &adj);
+        }
         "NtSetInformationProcess" => {
             if let Some(pid) = resolve_gbexec_process_pid(args[0]) {
                 let info = args[2] as *const u64;
@@ -467,7 +486,12 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
         }
         "NtCreateToken" => return call_with_stack_args(name, args, 13),
         "NtCreateTokenEx" => return call_with_stack_args(name, args, 17),
-        "NtAccessCheckByTypeAndAuditAlarm" => return call_with_stack_args(name, args, 16),
+        "NtAccessCheckByTypeAndAuditAlarm" | "NtAccessCheckByTypeResultListAndAuditAlarm" => {
+            return call_with_stack_args(name, args, 16);
+        }
+        "NtAccessCheckByTypeResultListAndAuditAlarmByHandle" => {
+            return call_with_stack_args(name, args, 17);
+        }
         "NtAlpcImpersonateClientOfPort" | "NtAlpcImpersonateClientContainerOfPort" => {
             if super::kernel_alpc::is_available() && super::kernel_sync::is_kernel_handle(args[0]) {
                 let Some(id) = kernel_service(name) else {

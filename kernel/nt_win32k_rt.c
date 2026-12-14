@@ -2488,77 +2488,130 @@ struct gb_res_data_entry {
 	u32 reserved;
 };
 
-static const u8 *gb_pe_rsrc_base(PVOID img_base, u32 *out_rsrc_sz)
+static int gb_rsrc_safe_read(const void *src, void *dst, size_t n)
 {
-	const u8 *b = img_base;
-	u32 lfanew, rsrc_rva, rsrc_sz;
-	u16 magic;
+	unsigned long addr = (unsigned long)src;
 
-	if (!b || b[0] != 'M' || b[1] != 'Z')
+	if (!src || !n || addr + n < addr)
+		return -EFAULT;
+	if (addr < TASK_SIZE) {
+		int rc;
+
+		if (!current->mm)
+			return -EFAULT;
+		rc = copy_from_user(dst, (const void __user *)src, n) ? -EFAULT : 0;
+		gb_uac_restore_if_active();
+		return rc;
+	}
+	return copy_from_kernel_nofault(dst, src, n);
+}
+
+static const u8 *gb_pe_rsrc_base(PVOID img_base, u32 *out_rsrc_sz, u32 *out_img_sz)
+{
+	const u8 *b = (const u8 *)((unsigned long)img_base & ~3UL);
+	u8 mz[2];
+	u32 lfanew = 0, rsrc_rva = 0, rsrc_sz = 0, img_sz = 0;
+	u16 magic = 0;
+
+	if (!b)
 		return NULL;
-	memcpy(&lfanew, b + 0x3C, 4);
+	if (gb_rsrc_safe_read(b, mz, 2) != 0 || mz[0] != 'M' || mz[1] != 'Z')
+		return NULL;
+	if (gb_rsrc_safe_read(b + 0x3C, &lfanew, 4) != 0)
+		return NULL;
 	if (lfanew < 0x40 || lfanew > 0x1000)
 		return NULL;
-	memcpy(&magic, b + lfanew + 24, 2);
-	if (magic != 0x20B)
+	if (gb_rsrc_safe_read(b + lfanew + 24, &magic, 2) != 0 || magic != 0x20B)
+		return NULL;
+	if (gb_rsrc_safe_read(b + lfanew + 24 + 56, &img_sz, 4) != 0 || img_sz < 0x1000)
 		return NULL;
 	/* DataDirectory[2] = Resource table: opt_hdr + 112 + 2*8 = +128 */
-	memcpy(&rsrc_rva, b + lfanew + 24 + 128, 4);
-	memcpy(&rsrc_sz, b + lfanew + 24 + 132, 4);
-	if (!rsrc_rva || !rsrc_sz)
+	if (gb_rsrc_safe_read(b + lfanew + 24 + 128, &rsrc_rva, 4) != 0 ||
+	    gb_rsrc_safe_read(b + lfanew + 24 + 132, &rsrc_sz, 4) != 0)
 		return NULL;
+	if (!rsrc_rva || !rsrc_sz || rsrc_rva >= img_sz)
+		return NULL;
+	if (rsrc_sz > img_sz - rsrc_rva)
+		rsrc_sz = img_sz - rsrc_rva;
 	*out_rsrc_sz = rsrc_sz;
+	if (out_img_sz)
+		*out_img_sz = img_sz;
 	return b + rsrc_rva;
 }
 
-static const struct gb_res_entry *gb_rsrc_find_entry(const u8 *rsrc, u32 dir_off, u64 id_or_name)
+static bool gb_rsrc_find_entry(const u8 *rsrc, u32 rsrc_sz, u32 dir_off, u64 id_or_name,
+			       struct gb_res_entry *out_ent)
 {
-	const struct gb_res_dir *dir = (const struct gb_res_dir *)(rsrc + dir_off);
-	const struct gb_res_entry *ents = (const struct gb_res_entry *)(dir + 1);
-	u32 i;
+	struct gb_res_dir dir;
+	struct gb_res_entry ent;
+	u32 total, i;
+	u64 ent_off;
 
+	if (dir_off > rsrc_sz || rsrc_sz - dir_off < sizeof(dir))
+		return false;
+	if (gb_rsrc_safe_read(rsrc + dir_off, &dir, sizeof(dir)) != 0)
+		return false;
+	total = (u32)dir.num_named + (u32)dir.num_id;
 	if ((id_or_name >> 16) == 0) {
-		for (i = dir->num_named; i < (u32)dir->num_named + dir->num_id; i++) {
-			if (ents[i].name_or_id == (u32)id_or_name)
-				return &ents[i];
+		for (i = dir.num_named; i < total; i++) {
+			ent_off = (u64)dir_off + sizeof(dir) + (u64)i * sizeof(ent);
+			if (ent_off + sizeof(ent) > rsrc_sz)
+				break;
+			if (gb_rsrc_safe_read(rsrc + ent_off, &ent, sizeof(ent)) != 0)
+				return false;
+			if (ent.name_or_id == (u32)id_or_name) {
+				*out_ent = ent;
+				return true;
+			}
 		}
 		/* Wildcard language id == 0 matches first entry */
-		if (id_or_name == 0 && dir->num_id > 0)
-			return &ents[dir->num_named];
+		if (id_or_name == 0 && dir.num_id > 0) {
+			ent_off = (u64)dir_off + sizeof(dir) + (u64)dir.num_named * sizeof(ent);
+			if (ent_off + sizeof(ent) <= rsrc_sz &&
+			    gb_rsrc_safe_read(rsrc + ent_off, &ent, sizeof(ent)) == 0) {
+				*out_ent = ent;
+				return true;
+			}
+		}
 	}
-	return NULL;
+	return false;
 }
 
 static NTSTATUS NTAPI rt_LdrResFindResource(PVOID dll_handle, u64 type, u64 name, u64 lang,
 					    PVOID *out_addr, PSIZE_T out_sz, PVOID msg_buf,
 					    PSIZE_T msg_len, ULONG flags)
 {
-	u32 rsrc_sz = 0;
-	const u8 *rsrc = gb_pe_rsrc_base(dll_handle, &rsrc_sz);
-	const struct gb_res_entry *e1, *e2, *e3;
-	const struct gb_res_data_entry *de;
+	u32 rsrc_sz = 0, img_sz = 0;
+	const u8 *base = (const u8 *)((unsigned long)dll_handle & ~3UL);
+	const u8 *rsrc = gb_pe_rsrc_base(dll_handle, &rsrc_sz, &img_sz);
+	struct gb_res_entry e1, e2, e3;
+	struct gb_res_data_entry de;
 
 	(void)msg_buf;
 	(void)msg_len;
 	(void)flags;
 	if (!rsrc)
 		return STATUS_RESOURCE_DATA_NOT_FOUND;
-	e1 = gb_rsrc_find_entry(rsrc, 0, type);
-	if (!e1 || !(e1->offset_to_data & 0x80000000U))
+	if (!gb_rsrc_find_entry(rsrc, rsrc_sz, 0, type, &e1) ||
+	    !(e1.offset_to_data & 0x80000000U))
 		return STATUS_RESOURCE_TYPE_NOT_FOUND;
-	e2 = gb_rsrc_find_entry(rsrc, e1->offset_to_data & 0x7FFFFFFFU, name);
-	if (!e2 || !(e2->offset_to_data & 0x80000000U))
+	if (!gb_rsrc_find_entry(rsrc, rsrc_sz, e1.offset_to_data & 0x7FFFFFFFU, name, &e2) ||
+	    !(e2.offset_to_data & 0x80000000U))
 		return STATUS_RESOURCE_NAME_NOT_FOUND;
-	e3 = gb_rsrc_find_entry(rsrc, e2->offset_to_data & 0x7FFFFFFFU, lang);
-	if (!e3)
-		e3 = gb_rsrc_find_entry(rsrc, e2->offset_to_data & 0x7FFFFFFFU, 0);
-	if (!e3 || (e3->offset_to_data & 0x80000000U))
+	if (!gb_rsrc_find_entry(rsrc, rsrc_sz, e2.offset_to_data & 0x7FFFFFFFU, lang, &e3) &&
+	    !gb_rsrc_find_entry(rsrc, rsrc_sz, e2.offset_to_data & 0x7FFFFFFFU, 0, &e3))
 		return STATUS_RESOURCE_DATA_NOT_FOUND;
-	de = (const struct gb_res_data_entry *)(rsrc + e3->offset_to_data);
+	if ((e3.offset_to_data & 0x80000000U) ||
+	    e3.offset_to_data > rsrc_sz || rsrc_sz - e3.offset_to_data < sizeof(de))
+		return STATUS_RESOURCE_DATA_NOT_FOUND;
+	if (gb_rsrc_safe_read(rsrc + e3.offset_to_data, &de, sizeof(de)) != 0)
+		return STATUS_RESOURCE_DATA_NOT_FOUND;
+	if (de.data_rva >= img_sz || de.size > img_sz - de.data_rva)
+		return STATUS_RESOURCE_DATA_NOT_FOUND;
 	if (out_addr)
-		*out_addr = (u8 *)dll_handle + de->data_rva;
+		*out_addr = (PVOID)(base + de.data_rva);
 	if (out_sz)
-		*out_sz = de->size;
+		*out_sz = de.size;
 	return STATUS_SUCCESS;
 }
 
@@ -2566,28 +2619,36 @@ static NTSTATUS NTAPI rt_LdrResFindResourceDirectory(PVOID dll_handle, u64 type,
 						     PVOID *out_dir, PVOID msg_buf,
 						     PSIZE_T msg_len, ULONG flags)
 {
-	u32 rsrc_sz = 0;
-	const u8 *rsrc = gb_pe_rsrc_base(dll_handle, &rsrc_sz);
-	const struct gb_res_entry *e1, *e2;
+	u32 rsrc_sz = 0, img_sz = 0;
+	const u8 *rsrc = gb_pe_rsrc_base(dll_handle, &rsrc_sz, &img_sz);
+	struct gb_res_entry e1, e2;
 
 	(void)msg_buf;
 	(void)msg_len;
 	(void)flags;
 	if (!rsrc)
 		return STATUS_RESOURCE_DATA_NOT_FOUND;
-	e1 = gb_rsrc_find_entry(rsrc, 0, type);
-	if (!e1 || !(e1->offset_to_data & 0x80000000U))
+	if (!gb_rsrc_find_entry(rsrc, rsrc_sz, 0, type, &e1) ||
+	    !(e1.offset_to_data & 0x80000000U))
 		return STATUS_RESOURCE_TYPE_NOT_FOUND;
 	if (name == 0) {
+		u32 off = e1.offset_to_data & 0x7FFFFFFFU;
+		if (off >= rsrc_sz)
+			return STATUS_RESOURCE_DATA_NOT_FOUND;
 		if (out_dir)
-			*out_dir = (PVOID)(rsrc + (e1->offset_to_data & 0x7FFFFFFFU));
+			*out_dir = (PVOID)(rsrc + off);
 		return STATUS_SUCCESS;
 	}
-	e2 = gb_rsrc_find_entry(rsrc, e1->offset_to_data & 0x7FFFFFFFU, name);
-	if (!e2 || !(e2->offset_to_data & 0x80000000U))
+	if (!gb_rsrc_find_entry(rsrc, rsrc_sz, e1.offset_to_data & 0x7FFFFFFFU, name, &e2) ||
+	    !(e2.offset_to_data & 0x80000000U))
 		return STATUS_RESOURCE_NAME_NOT_FOUND;
-	if (out_dir)
-		*out_dir = (PVOID)(rsrc + (e2->offset_to_data & 0x7FFFFFFFU));
+	{
+		u32 off = e2.offset_to_data & 0x7FFFFFFFU;
+		if (off >= rsrc_sz)
+			return STATUS_RESOURCE_DATA_NOT_FOUND;
+		if (out_dir)
+			*out_dir = (PVOID)(rsrc + off);
+	}
 	return STATUS_SUCCESS;
 }
 

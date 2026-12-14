@@ -252,24 +252,10 @@ static NTSTATUS NTAPI w32_ZwAllocateVirtualMemoryEx(HANDLE proc_h, PVOID *base_a
 						    ULONG protect, PVOID ext_params,
 						    ULONG ext_count)
 {
-	SIZE_T sz;
-	void *p;
-
-	if (!base_addr || !region_size || *region_size == 0)
-		return STATUS_INVALID_PARAMETER;
-	sz = PAGE_ALIGN(*region_size);
-	if (sz == 0 || sz > (256ULL << 20))
-		return STATUS_NO_MEMORY;
-	if (*base_addr) {
-		*region_size = sz;
-		return STATUS_SUCCESS;
-	}
-	p = gb_nt_pool_alloc(sz, 0x6D56775AU, true);
-	if (!p)
-		return STATUS_NO_MEMORY;
-	*base_addr = p;
-	*region_size = sz;
-	return STATUS_SUCCESS;
+	(void)ext_params;
+	(void)ext_count;
+	return gb_nt_zw_allocate_virtual_memory(proc_h, base_addr, 0,
+						region_size, alloc_type, protect);
 }
 
 static NTSTATUS NTAPI w32_ZwSetInformationVirtualMemory(HANDLE proc_h, ULONG info_class,

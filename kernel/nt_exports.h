@@ -91,4 +91,9 @@ int  gb_nt_boot_fb_mmap(struct vm_area_struct *vma);
 /* Reference the Linux struct file behind a kernel-mode GB_KHND_FILE handle. */
 struct file *gb_khandle_ref_file(HANDLE handle);
 
+/* Shared ZwAllocateVirtualMemory implementation (user VMA when proc_h == -1 && current->mm). */
+NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h, PVOID *base_addr,
+					  ULONG_PTR zero_bits, PSIZE_T region_sz,
+					  ULONG alloc_type, ULONG protect);
+
 #endif /* _GLASSBONE_NT_EXPORTS_H */

@@ -157,6 +157,27 @@ static const u8 gb_sid_label_system[12] = {
 static const u8 gb_sid_label_high[12] = {
 	1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0
 };
+static const u8 gb_sid_label_medium[12] = {
+	1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0
+};
+static const u8 gb_sid_label_low[12] = {
+	1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0
+};
+static const u8 gb_sid_label_untrusted[12] = {
+	1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x00, 0, 0
+};
+static const u8 gb_sid_anonymous[12] = {
+	1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0
+};
+static const u8 gb_sid_all_app_packages[16] = {
+	1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0
+};
+static const u8 gb_sid_all_restr_app_packages[16] = {
+	1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0
+};
+
+#define GB_ANONYMOUS_LOGON_LUID 0x3E6ULL
+#define GB_SE_MAX_LOWBOX_HANDLES 64U
 
 #define GB_GROUP_ON (GB_SE_GROUP_MANDATORY | GB_SE_GROUP_ENABLED_BY_DEFAULT | GB_SE_GROUP_ENABLED)
 #define GB_LABEL_ON (GB_SE_GROUP_INTEGRITY | GB_SE_GROUP_INTEGRITY_ENABLED)
@@ -246,6 +267,7 @@ struct gb_se_token {
 	u64 token_id;
 	u64 auth_id;
 	u64 modified_id;
+	u64 origin_luid;
 	s64 expiration_time;
 	u32 token_type;
 	u32 impersonation_level;
@@ -255,14 +277,34 @@ struct gb_se_token {
 	u32 mandatory_policy;
 	u32 is_restricted;
 	u32 sandbox_inert;
+	u32 is_app_container;
+	u32 is_less_privileged_ac;
+	u32 app_container_number;
+	u32 ui_access;
+	u32 virtualization_allowed;
+	u32 virtualization_enabled;
+	u32 private_namespace;
+	u32 child_process_flags;
+	u32 bno_isolation_enabled;
 	struct gb_se_sid user;
 	struct gb_se_sid owner;
 	struct gb_se_sid primary_group;
 	struct gb_se_sid integrity;
+	struct gb_se_sid app_container_sid;
+	struct gb_se_sid trust_level_sid;
 	struct gb_se_group *groups;
 	u32 group_count;
+	struct gb_se_group *capabilities;
+	u32 capability_count;
+	struct gb_se_group *restricted_sids;
+	u32 restricted_sid_count;
 	struct gb_se_priv *privileges;
 	u32 privilege_count;
+	PVOID *lowbox_objects;
+	u32 lowbox_object_count;
+	PVOID linked_token;
+	WCHAR *bno_isolation_prefix;
+	u16 bno_isolation_prefix_bytes;
 	u8 *default_dacl;
 	u32 default_dacl_len;
 	u8 source_name[8];
@@ -301,6 +343,8 @@ struct gb_sd_relative_u {
 
 POBJECT_TYPE gb_se_token_type;
 static atomic64_t gb_se_luid_seq = ATOMIC64_INIT(0x00010000);
+static atomic_t gb_se_ac_num_seq = ATOMIC_INIT(0);
+static u8 gb_uuid_seed[6];
 
 static u64 gb_se_alloc_luid(void)
 {
@@ -443,8 +487,18 @@ static NTSTATUS gb_se_build_default_dacl(const struct gb_se_sid *user, u8 **out_
 static void gb_se_token_delete(PVOID object)
 {
 	struct gb_se_token *tok = object;
+	u32 i;
 
+	for (i = 0; i < tok->lowbox_object_count; i++)
+		if (tok->lowbox_objects && tok->lowbox_objects[i])
+			gb_ob_dereference(tok->lowbox_objects[i]);
+	kfree(tok->lowbox_objects);
+	if (tok->linked_token)
+		gb_ob_dereference(tok->linked_token);
+	kfree(tok->bno_isolation_prefix);
 	kfree(tok->groups);
+	kfree(tok->capabilities);
+	kfree(tok->restricted_sids);
 	kfree(tok->privileges);
 	kfree(tok->default_dacl);
 }
@@ -577,6 +631,7 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 
 	down_read(&src->lock);
 	dst->auth_id = src->auth_id;
+	dst->origin_luid = src->origin_luid;
 	dst->expiration_time = src->expiration_time;
 	dst->token_type = new_type;
 	dst->impersonation_level = (new_type == GB_TOKEN_IMPERSONATION) ? new_level : 0;
@@ -586,12 +641,38 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	dst->mandatory_policy = src->mandatory_policy;
 	dst->is_restricted = src->is_restricted;
 	dst->sandbox_inert = src->sandbox_inert;
+	dst->is_app_container = src->is_app_container;
+	dst->is_less_privileged_ac = src->is_less_privileged_ac;
+	dst->app_container_number = src->app_container_number;
+	dst->ui_access = src->ui_access;
+	dst->virtualization_allowed = src->virtualization_allowed;
+	dst->virtualization_enabled = src->virtualization_enabled;
+	dst->private_namespace = src->private_namespace;
+	dst->child_process_flags = src->child_process_flags;
+	dst->bno_isolation_enabled = src->bno_isolation_enabled;
 	dst->user = src->user;
 	dst->owner = src->owner;
 	dst->primary_group = src->primary_group;
 	dst->integrity = src->integrity;
+	dst->app_container_sid = src->app_container_sid;
+	dst->trust_level_sid = src->trust_level_sid;
 	memcpy(dst->source_name, src->source_name, sizeof(dst->source_name));
 	dst->source_id = src->source_id;
+	if (src->linked_token) {
+		gb_ob_reference(src->linked_token);
+		dst->linked_token = src->linked_token;
+	}
+	if (src->bno_isolation_prefix && src->bno_isolation_prefix_bytes > 0) {
+		dst->bno_isolation_prefix = kmemdup(src->bno_isolation_prefix,
+						    src->bno_isolation_prefix_bytes + sizeof(WCHAR),
+						    GFP_KERNEL);
+		if (!dst->bno_isolation_prefix) {
+			up_read(&src->lock);
+			gb_ob_dereference(dst);
+			return STATUS_NO_MEMORY;
+		}
+		dst->bno_isolation_prefix_bytes = src->bno_isolation_prefix_bytes;
+	}
 
 	if (src->group_count > 0) {
 		dst->groups = kcalloc(src->group_count, sizeof(*dst->groups), GFP_KERNEL);
@@ -626,6 +707,48 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 			dst->privileges[pcount++] = src->privileges[i];
 		}
 		dst->privilege_count = pcount;
+	}
+
+	if (src->capability_count > 0 && src->capabilities) {
+		dst->capabilities = kmemdup(src->capabilities,
+					    src->capability_count * sizeof(*dst->capabilities),
+					    GFP_KERNEL);
+		if (!dst->capabilities) {
+			up_read(&src->lock);
+			gb_ob_dereference(dst);
+			return STATUS_NO_MEMORY;
+		}
+		dst->capability_count = src->capability_count;
+	}
+
+	if (src->restricted_sid_count > 0 && src->restricted_sids) {
+		dst->restricted_sids = kmemdup(src->restricted_sids,
+					       src->restricted_sid_count *
+					       sizeof(*dst->restricted_sids),
+					       GFP_KERNEL);
+		if (!dst->restricted_sids) {
+			up_read(&src->lock);
+			gb_ob_dereference(dst);
+			return STATUS_NO_MEMORY;
+		}
+		dst->restricted_sid_count = src->restricted_sid_count;
+	}
+
+	if (src->lowbox_object_count > 0 && src->lowbox_objects) {
+		dst->lowbox_objects = kcalloc(src->lowbox_object_count,
+					      sizeof(*dst->lowbox_objects), GFP_KERNEL);
+		if (!dst->lowbox_objects) {
+			up_read(&src->lock);
+			gb_ob_dereference(dst);
+			return STATUS_NO_MEMORY;
+		}
+		for (i = 0; i < src->lowbox_object_count; i++) {
+			if (src->lowbox_objects[i]) {
+				gb_ob_reference(src->lowbox_objects[i]);
+				dst->lowbox_objects[i] = src->lowbox_objects[i];
+			}
+		}
+		dst->lowbox_object_count = src->lowbox_object_count;
 	}
 
 	if (src->default_dacl && src->default_dacl_len > 0) {
@@ -768,6 +891,23 @@ static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
 		}
 		if (gb_se_sid_equal(&tok->groups[i].sid, sid))
 			return true;
+	}
+	if (tok->is_app_container) {
+		if (tok->app_container_sid.len >= 8 &&
+		    gb_se_sid_equal(&tok->app_container_sid, sid))
+			return true;
+		if (!tok->is_less_privileged_ac &&
+		    gb_se_sid_equal_raw(sid, gb_sid_all_app_packages,
+					sizeof(gb_sid_all_app_packages)))
+			return true;
+		if (gb_se_sid_equal_raw(sid, gb_sid_all_restr_app_packages,
+					sizeof(gb_sid_all_restr_app_packages)))
+			return true;
+		for (i = 0; i < tok->capability_count; i++) {
+			if ((tok->capabilities[i].attributes & GB_SE_GROUP_ENABLED) &&
+			    gb_se_sid_equal(&tok->capabilities[i].sid, sid))
+				return true;
+		}
 	}
 	return false;
 }
@@ -1205,13 +1345,50 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 	}
 	case GB_TOKEN_INFO_APP_CONTAINER_SID:
 		*out_info = NULL;
-		buf = alloc_zero(8); /* TOKEN_APPCONTAINER_INFORMATION { PSID = NULL } */
+		if (tok->is_app_container && tok->app_container_sid.len >= 8) {
+			buf = alloc_zero(8 + tok->app_container_sid.len);
+			if (!buf) {
+				up_read(&tok->lock);
+				return STATUS_NO_MEMORY;
+			}
+			*(u64 *)buf = (u64)(uintptr_t)(buf + 8);
+			memcpy(buf + 8, tok->app_container_sid.bytes, tok->app_container_sid.len);
+		} else {
+			buf = alloc_zero(8); /* TOKEN_APPCONTAINER_INFORMATION { PSID = NULL } */
+			if (!buf) {
+				up_read(&tok->lock);
+				return STATUS_NO_MEMORY;
+			}
+		}
+		*out_info = buf;
+		break;
+	case GB_TOKEN_INFO_CAPABILITIES: {
+		size_t hdr_sz = 8 + (size_t)tok->capability_count * 16;
+		size_t sids_sz = 0, off;
+		u32 i;
+
+		*out_info = NULL;
+		for (i = 0; i < tok->capability_count; i++)
+			sids_sz += ALIGN((size_t)tok->capabilities[i].sid.len, 4);
+		buf = alloc_zero(hdr_sz + sids_sz);
 		if (!buf) {
 			up_read(&tok->lock);
 			return STATUS_NO_MEMORY;
 		}
+		*(u32 *)buf = tok->capability_count;
+		off = hdr_sz;
+		for (i = 0; i < tok->capability_count; i++) {
+			struct gb_sid_and_attrs_u *sa =
+				(struct gb_sid_and_attrs_u *)(buf + 8 + (size_t)i * 16);
+			memcpy(buf + off, tok->capabilities[i].sid.bytes,
+			       tok->capabilities[i].sid.len);
+			sa->sid = (u64)(uintptr_t)(buf + off);
+			sa->attributes = tok->capabilities[i].attributes;
+			off += ALIGN((size_t)tok->capabilities[i].sid.len, 4);
+		}
 		*out_info = buf;
 		break;
+	}
 	/*
 	 * Scalar ULONG classes in SeQueryInformationToken: Windows writes a 4-byte
 	 * ULONG directly into *TokenInformation (not a pool allocation and not an
@@ -1237,12 +1414,26 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		*(u32 *)out_info = tok->mandatory_policy;
 		break;
 	case GB_TOKEN_INFO_VIRTUALIZATION_ALLOWED:
+		*(u32 *)out_info = tok->virtualization_allowed;
+		break;
 	case GB_TOKEN_INFO_VIRTUALIZATION_ENABLED:
+		*(u32 *)out_info = tok->virtualization_enabled;
+		break;
 	case GB_TOKEN_INFO_UI_ACCESS:
+		*(u32 *)out_info = tok->ui_access;
+		break;
 	case GB_TOKEN_INFO_IS_APP_CONTAINER:
+		*(u32 *)out_info = tok->is_app_container;
+		break;
 	case GB_TOKEN_INFO_APP_CONTAINER_NUMBER:
+		*(u32 *)out_info = tok->app_container_number;
+		break;
 	case GB_TOKEN_INFO_IS_LESS_PRIV_AC:
+		*(u32 *)out_info = tok->is_less_privileged_ac;
+		break;
 	case GB_TOKEN_INFO_IS_SANDBOXED:
+		*(u32 *)out_info = (tok->is_app_container || tok->is_restricted) ? 1U : 0U;
+		break;
 	case GB_TOKEN_INFO_IS_APP_SILO:
 	case GB_TOKEN_INFO_LEARNING_MODE:
 		*(u32 *)out_info = 0;
@@ -1905,6 +2096,12 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 	}
 	if (restr_cnt > 0 || disable_cnt > 0 || (flags & GB_FILTER_WRITE_RESTRICTED))
 		dst->is_restricted = 1;
+	if (restr_cnt > 0 && restr_sids) {
+		kfree(dst->restricted_sids);
+		dst->restricted_sids = restr_sids;
+		dst->restricted_sid_count = restr_cnt;
+		restr_sids = NULL;
+	}
 
 	/* Disable specified SIDs (mark USE_FOR_DENY_ONLY) */
 	for (i = 0; i < dst->group_count; i++) {
@@ -1956,6 +2153,197 @@ out_free:
 	kfree(disable_sids);
 	kfree(del_privs);
 	kfree(restr_sids);
+out_src:
+	gb_ob_dereference(src);
+	return st;
+}
+
+/*
+ * NtCreateLowBoxToken(PHANDLE TokenHandle, HANDLE ExistingTokenHandle,
+ *                     ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
+ *                     PSID PackageSid, ULONG CapabilityCount, PSID_AND_ATTRIBUTES Capabilities,
+ *                     ULONG HandleCount, HANDLE *Handles)
+ */
+NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
+{
+	u64 out_ptr = a[0];
+	HANDLE existing_h = (HANDLE)(uintptr_t)a[1];
+	ACCESS_MASK desired = (ACCESS_MASK)a[2];
+	u64 oa_ptr = a[3];
+	u64 pkg_sid_ptr = a[4];
+	u32 cap_cnt = (u32)a[5];
+	u64 caps_ptr = a[6];
+	u32 handle_cnt = (u32)a[7];
+	u64 handles_ptr = a[8];
+	struct gb_se_token *src = NULL, *dst = NULL;
+	struct gb_se_sid pkg_sid;
+	struct gb_se_group *caps = NULL;
+	PVOID *pinned = NULL;
+	u32 pinned_cnt = 0;
+	ULONG handle_attrs = 0;
+	HANDLE h = NULL;
+	u32 i, keep;
+	NTSTATUS st;
+
+	if (!out_ptr || !pkg_sid_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (cap_cnt > GB_SE_MAX_GROUPS || handle_cnt > GB_SE_MAX_LOWBOX_HANDLES)
+		return STATUS_INVALID_PARAMETER;
+	if (cap_cnt > 0 && !caps_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (handle_cnt > 0 && !handles_ptr)
+		return STATUS_INVALID_PARAMETER;
+
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+
+	st = gb_se_copy_sid_from_user(pkg_sid_ptr, &pkg_sid);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	st = gb_se_ref_token_handle(existing_h, &src, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	if (cap_cnt > 0) {
+		caps = kcalloc(cap_cnt, sizeof(*caps), GFP_KERNEL);
+		if (!caps) {
+			st = STATUS_NO_MEMORY;
+			goto out_src;
+		}
+		for (i = 0; i < cap_cnt; i++) {
+			struct gb_sid_and_attrs_u sa;
+
+			if (copy_from_user(&sa,
+					   (const void __user *)(uintptr_t)(caps_ptr +
+									    (u64)i * sizeof(sa)),
+					   sizeof(sa))) {
+				st = STATUS_ACCESS_VIOLATION;
+				goto out_free;
+			}
+			st = gb_se_copy_sid_from_user(sa.sid, &caps[i].sid);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			caps[i].attributes = sa.attributes ? sa.attributes :
+				(GB_SE_GROUP_ENABLED | GB_SE_GROUP_ENABLED_BY_DEFAULT);
+		}
+	}
+
+	if (handle_cnt > 0) {
+		pinned = kcalloc(handle_cnt, sizeof(*pinned), GFP_KERNEL);
+		if (!pinned) {
+			st = STATUS_NO_MEMORY;
+			goto out_free;
+		}
+		for (i = 0; i < handle_cnt; i++) {
+			u64 raw_h = 0;
+			PVOID obj = NULL;
+
+			if (copy_from_user(&raw_h,
+					   (const void __user *)(uintptr_t)(handles_ptr +
+									    (u64)i * sizeof(raw_h)),
+					   sizeof(raw_h))) {
+				st = STATUS_ACCESS_VIOLATION;
+				goto out_free;
+			}
+			if (!raw_h)
+				continue;
+			st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)raw_h, NULL, &obj, NULL);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			pinned[pinned_cnt++] = obj;
+		}
+	}
+
+	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level, false, &dst);
+	if (!NT_SUCCESS(st))
+		goto out_free;
+
+	dst->is_app_container = 1;
+	dst->app_container_sid = pkg_sid;
+	dst->app_container_number = (u32)atomic_inc_return(&gb_se_ac_num_seq);
+	dst->elevated = 0;
+	dst->elevation_type = 3; /* TokenElevationTypeLimited */
+
+	/* Drop integrity level to Low (S-1-16-4096) */
+	gb_se_sid_set(&dst->integrity, gb_sid_label_low, sizeof(gb_sid_label_low));
+	for (i = 0; i < dst->group_count; i++) {
+		if (dst->groups[i].attributes & GB_SE_GROUP_INTEGRITY) {
+			dst->groups[i].sid = dst->integrity;
+			break;
+		}
+	}
+
+	/* Ensure ALL APPLICATION PACKAGES (S-1-15-2-1) is in groups */
+	{
+		bool has_aap = false;
+
+		for (i = 0; i < dst->group_count; i++) {
+			if (gb_se_sid_equal_raw(&dst->groups[i].sid, gb_sid_all_app_packages,
+						sizeof(gb_sid_all_app_packages))) {
+				has_aap = true;
+				break;
+			}
+		}
+		if (!has_aap) {
+			struct gb_se_group *ng = kcalloc(dst->group_count + 1, sizeof(*ng),
+							 GFP_KERNEL);
+			if (ng) {
+				if (dst->groups && dst->group_count)
+					memcpy(ng, dst->groups, dst->group_count * sizeof(*ng));
+				gb_se_sid_set(&ng[dst->group_count].sid, gb_sid_all_app_packages,
+					      sizeof(gb_sid_all_app_packages));
+				ng[dst->group_count].attributes = GB_GROUP_ON;
+				kfree(dst->groups);
+				dst->groups = ng;
+				dst->group_count++;
+			}
+		}
+	}
+
+	/* Keep only AppContainer-safe privileges (SeChangeNotifyPrivilege) */
+	keep = 0;
+	for (i = 0; i < dst->privilege_count; i++) {
+		if (dst->privileges[i].luid == GB_SE_CHANGE_NOTIFY_PRIVILEGE)
+			dst->privileges[keep++] = dst->privileges[i];
+	}
+	dst->privilege_count = keep;
+
+	/* Attach capabilities and pinned LowBox handles */
+	kfree(dst->capabilities);
+	dst->capabilities = caps;
+	dst->capability_count = cap_cnt;
+	caps = NULL;
+
+	if (pinned_cnt > 0) {
+		for (i = 0; i < dst->lowbox_object_count; i++)
+			if (dst->lowbox_objects && dst->lowbox_objects[i])
+				gb_ob_dereference(dst->lowbox_objects[i]);
+		kfree(dst->lowbox_objects);
+		dst->lowbox_objects = pinned;
+		dst->lowbox_object_count = pinned_cnt;
+		pinned = NULL;
+		pinned_cnt = 0;
+	}
+
+	st = gb_ob_create_handle(dst, desired ? desired : GB_TOKEN_ALL_ACCESS, handle_attrs, &h);
+	gb_ob_dereference(dst);
+	if (NT_SUCCESS(st)) {
+		st = gb_se_write_handle_user(out_ptr, h);
+		if (!NT_SUCCESS(st))
+			gb_ob_close_handle(h);
+	}
+
+out_free:
+	for (i = 0; i < pinned_cnt; i++)
+		gb_ob_dereference(pinned[i]);
+	kfree(pinned);
+	kfree(caps);
 out_src:
 	gb_ob_dereference(src);
 	return st;
@@ -2290,7 +2678,13 @@ NTSTATUS gb_svc_NtQueryInformationToken(const u64 *a)
 		break;
 	}
 	case GB_TOKEN_INFO_RESTRICTED_SIDS:
+		st = gb_se_out_groups(out_ptr, len, ret_ptr, tok->restricted_sids,
+				      tok->restricted_sid_count, false);
+		break;
 	case GB_TOKEN_INFO_CAPABILITIES:
+		st = gb_se_out_groups(out_ptr, len, ret_ptr, tok->capabilities,
+				      tok->capability_count, false);
+		break;
 	case GB_TOKEN_INFO_DEVICE_GROUPS:
 	case GB_TOKEN_INFO_RESTRICTED_DEVICE_GROUPS:
 		st = gb_se_out_groups(out_ptr, len, ret_ptr, NULL, 0, false);
@@ -2305,13 +2699,36 @@ NTSTATUS gb_svc_NtQueryInformationToken(const u64 *a)
 		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->sandbox_inert);
 		break;
 	case GB_TOKEN_INFO_ORIGIN:
-		st = gb_se_out_u64(out_ptr, len, ret_ptr, tok->auth_id);
+		st = gb_se_out_u64(out_ptr, len, ret_ptr,
+				   tok->origin_luid ? tok->origin_luid : tok->auth_id);
 		break;
 	case GB_TOKEN_INFO_ELEVATION_TYPE:
 		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->elevation_type);
 		break;
 	case GB_TOKEN_INFO_LINKED_TOKEN:
-		st = STATUS_NO_SUCH_LOGON_SESSION;
+		if (!tok->linked_token) {
+			st = STATUS_NO_SUCH_LOGON_SESSION;
+		} else {
+			HANDLE lh = NULL;
+
+			st = gb_se_write_ret_len(ret_ptr, sizeof(u64));
+			if (!NT_SUCCESS(st))
+				break;
+			if (!out_ptr || len < sizeof(u64)) {
+				st = STATUS_BUFFER_TOO_SMALL;
+				break;
+			}
+			st = gb_ob_create_handle(tok->linked_token, GB_TOKEN_ALL_ACCESS, 0, &lh);
+			if (NT_SUCCESS(st)) {
+				u64 hv = (u64)(uintptr_t)lh;
+
+				if (copy_to_user((void __user *)(uintptr_t)out_ptr, &hv,
+						 sizeof(hv))) {
+					gb_ob_close_handle(lh);
+					st = STATUS_ACCESS_VIOLATION;
+				}
+			}
+		}
 		break;
 	case GB_TOKEN_INFO_ELEVATION:
 		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->elevated);
@@ -2320,15 +2737,170 @@ NTSTATUS gb_svc_NtQueryInformationToken(const u64 *a)
 	case GB_TOKEN_INFO_IS_RESTRICTED:
 		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->is_restricted);
 		break;
+	case GB_TOKEN_INFO_ACCESS_INFORMATION: {
+		/*
+		 * TOKEN_ACCESS_INFORMATION (x64, 0x58 bytes header) followed by
+		 * SID_AND_ATTRIBUTES_HASH blocks (272 bytes each) + arrays + SIDs + privileges.
+		 */
+		u32 sid_cnt = 1U + tok->group_count;
+		u32 r_cnt = tok->restricted_sid_count;
+		u32 c_cnt = tok->capability_count;
+		u32 hash_sz = 272U; /* u32 SidCount, u32 pad, u64 SidAttr, u64 Hash[32] */
+		u32 off = 0x58U;
+		u32 sid_hash_off = off;
+		u32 restr_hash_off, cap_hash_off, privs_off;
+		u32 sid_arr_off, restr_arr_off, cap_arr_off;
+		u32 pkg_off = 0, trust_off = 0, data_off, req, i;
+		u8 *buf;
+
+		off += hash_sz;
+		restr_hash_off = off;
+		off += hash_sz;
+		cap_hash_off = off;
+		off += hash_sz;
+		privs_off = off;
+		off += ALIGN(4U + tok->privilege_count * 12U, 8U);
+		sid_arr_off = off;
+		off += sid_cnt * 16U;
+		restr_arr_off = off;
+		off += r_cnt * 16U;
+		cap_arr_off = off;
+		off += c_cnt * 16U;
+		data_off = off;
+		off += ALIGN(tok->user.len, 4U);
+		for (i = 0; i < tok->group_count; i++)
+			off += ALIGN(tok->groups[i].sid.len, 4U);
+		for (i = 0; i < r_cnt; i++)
+			off += ALIGN(tok->restricted_sids[i].sid.len, 4U);
+		for (i = 0; i < c_cnt; i++)
+			off += ALIGN(tok->capabilities[i].sid.len, 4U);
+		if (tok->is_app_container && tok->app_container_sid.len >= 8) {
+			pkg_off = off;
+			off += ALIGN(tok->app_container_sid.len, 4U);
+		}
+		if (tok->trust_level_sid.len >= 8) {
+			trust_off = off;
+			off += ALIGN(tok->trust_level_sid.len, 4U);
+		}
+		req = off;
+		st = gb_se_write_ret_len(ret_ptr, req);
+		if (!NT_SUCCESS(st))
+			break;
+		if (!out_ptr || len < req) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		buf = kzalloc(req, GFP_KERNEL);
+		if (!buf) {
+			st = STATUS_NO_MEMORY;
+			break;
+		}
+		*(u64 *)(buf + 0x00) = out_ptr + sid_hash_off;
+		*(u64 *)(buf + 0x08) = out_ptr + restr_hash_off;
+		*(u64 *)(buf + 0x10) = out_ptr + privs_off;
+		*(u64 *)(buf + 0x18) = tok->auth_id;
+		*(u32 *)(buf + 0x20) = tok->token_type;
+		*(u32 *)(buf + 0x24) = tok->impersonation_level;
+		*(u32 *)(buf + 0x28) = tok->mandatory_policy;
+		*(u32 *)(buf + 0x2C) = tok->is_app_container ? 0x4000U : 0U;
+		*(u32 *)(buf + 0x30) = tok->app_container_number;
+		*(u64 *)(buf + 0x38) = pkg_off ? (out_ptr + pkg_off) : 0;
+		*(u64 *)(buf + 0x40) = out_ptr + cap_hash_off;
+		*(u64 *)(buf + 0x48) = trust_off ? (out_ptr + trust_off) : 0;
+
+		/* Populate SidHash / RestrictedSidHash / CapabilitiesHash */
+		*(u32 *)(buf + sid_hash_off) = sid_cnt;
+		*(u64 *)(buf + sid_hash_off + 8) = out_ptr + sid_arr_off;
+		*(u32 *)(buf + restr_hash_off) = r_cnt;
+		*(u64 *)(buf + restr_hash_off + 8) = r_cnt ? (out_ptr + restr_arr_off) : 0;
+		*(u32 *)(buf + cap_hash_off) = c_cnt;
+		*(u64 *)(buf + cap_hash_off + 8) = c_cnt ? (out_ptr + cap_arr_off) : 0;
+
+		/* Privileges */
+		*(u32 *)(buf + privs_off) = tok->privilege_count;
+		for (i = 0; i < tok->privilege_count; i++) {
+			struct gb_luid_and_attrs_u *la =
+				(struct gb_luid_and_attrs_u *)(buf + privs_off + 4U + i * 12U);
+			la->luid = tok->privileges[i].luid;
+			la->attributes = tok->privileges[i].attributes;
+		}
+
+		/* SID arrays & bodies */
+		off = data_off;
+		{
+			struct gb_sid_and_attrs_u *sa =
+				(struct gb_sid_and_attrs_u *)(buf + sid_arr_off);
+
+			sa[0].sid = out_ptr + off;
+			sa[0].attributes = 0;
+			memcpy(buf + off, tok->user.bytes, tok->user.len);
+			off += ALIGN(tok->user.len, 4U);
+			for (i = 0; i < tok->group_count; i++) {
+				sa[i + 1].sid = out_ptr + off;
+				sa[i + 1].attributes = tok->groups[i].attributes;
+				memcpy(buf + off, tok->groups[i].sid.bytes,
+				       tok->groups[i].sid.len);
+				off += ALIGN(tok->groups[i].sid.len, 4U);
+			}
+		}
+		for (i = 0; i < r_cnt; i++) {
+			struct gb_sid_and_attrs_u *sa =
+				(struct gb_sid_and_attrs_u *)(buf + restr_arr_off + i * 16U);
+			sa->sid = out_ptr + off;
+			sa->attributes = tok->restricted_sids[i].attributes;
+			memcpy(buf + off, tok->restricted_sids[i].sid.bytes,
+			       tok->restricted_sids[i].sid.len);
+			off += ALIGN(tok->restricted_sids[i].sid.len, 4U);
+		}
+		for (i = 0; i < c_cnt; i++) {
+			struct gb_sid_and_attrs_u *sa =
+				(struct gb_sid_and_attrs_u *)(buf + cap_arr_off + i * 16U);
+			sa->sid = out_ptr + off;
+			sa->attributes = tok->capabilities[i].attributes;
+			memcpy(buf + off, tok->capabilities[i].sid.bytes,
+			       tok->capabilities[i].sid.len);
+			off += ALIGN(tok->capabilities[i].sid.len, 4U);
+		}
+		if (pkg_off)
+			memcpy(buf + pkg_off, tok->app_container_sid.bytes,
+			       tok->app_container_sid.len);
+		if (trust_off)
+			memcpy(buf + trust_off, tok->trust_level_sid.bytes,
+			       tok->trust_level_sid.len);
+
+		st = copy_to_user((void __user *)(uintptr_t)out_ptr, buf, req) ?
+			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		kfree(buf);
+		break;
+	}
 	case GB_TOKEN_INFO_VIRTUALIZATION_ALLOWED:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->virtualization_allowed);
+		break;
 	case GB_TOKEN_INFO_VIRTUALIZATION_ENABLED:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->virtualization_enabled);
+		break;
 	case GB_TOKEN_INFO_UI_ACCESS:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->ui_access);
+		break;
 	case GB_TOKEN_INFO_IS_APP_CONTAINER:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->is_app_container);
+		break;
 	case GB_TOKEN_INFO_APP_CONTAINER_NUMBER:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->app_container_number);
+		break;
 	case GB_TOKEN_INFO_PRIVATE_NAMESPACE:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->private_namespace);
+		break;
 	case GB_TOKEN_INFO_CHILD_PROCESS_FLAGS:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->child_process_flags);
+		break;
 	case GB_TOKEN_INFO_IS_LESS_PRIV_AC:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr, tok->is_less_privileged_ac);
+		break;
 	case GB_TOKEN_INFO_IS_SANDBOXED:
+		st = gb_se_out_u32(out_ptr, len, ret_ptr,
+				   (tok->is_app_container || tok->is_restricted) ? 1U : 0U);
+		break;
 	case GB_TOKEN_INFO_IS_APP_SILO:
 	case GB_TOKEN_INFO_LEARNING_MODE:
 		st = gb_se_out_u32(out_ptr, len, ret_ptr, 0);
@@ -2343,22 +2915,83 @@ NTSTATUS gb_svc_NtQueryInformationToken(const u64 *a)
 		st = gb_se_out_groups(out_ptr, len, ret_ptr, tok->groups, tok->group_count, true);
 		break;
 	case GB_TOKEN_INFO_APP_CONTAINER_SID:
+		if (tok->is_app_container && tok->app_container_sid.len >= 8)
+			st = gb_se_out_sid_struct(out_ptr, len, ret_ptr, 8, 0,
+						  &tok->app_container_sid);
+		else
+			st = gb_se_out_u64(out_ptr, len, ret_ptr, 0);
+		break;
 	case GB_TOKEN_INFO_PROCESS_TRUST_LEVEL:
-		st = gb_se_out_u64(out_ptr, len, ret_ptr, 0);
+		if (tok->trust_level_sid.len >= 8)
+			st = gb_se_out_sid_struct(out_ptr, len, ret_ptr, 8, 0,
+						  &tok->trust_level_sid);
+		else
+			st = gb_se_out_u64(out_ptr, len, ret_ptr, 0);
 		break;
 	case GB_TOKEN_INFO_BNO_ISOLATION: {
-		u8 bno[16];
+		u32 pfx_bytes = (tok->bno_isolation_prefix && tok->bno_isolation_prefix_bytes) ?
+				(u32)tok->bno_isolation_prefix_bytes + sizeof(WCHAR) : 0;
+		u32 req = 16U + pfx_bytes;
+		u8 *buf;
 
-		st = gb_se_write_ret_len(ret_ptr, sizeof(bno));
+		st = gb_se_write_ret_len(ret_ptr, req);
 		if (!NT_SUCCESS(st))
 			break;
-		if (!out_ptr || len < sizeof(bno)) {
+		if (!out_ptr || len < req) {
 			st = STATUS_BUFFER_TOO_SMALL;
 			break;
 		}
-		memset(bno, 0, sizeof(bno));
-		st = copy_to_user((void __user *)(uintptr_t)out_ptr, bno, sizeof(bno)) ?
+		buf = kzalloc(req, GFP_KERNEL);
+		if (!buf) {
+			st = STATUS_NO_MEMORY;
+			break;
+		}
+		if (pfx_bytes > 0) {
+			*(u64 *)(buf + 0) = out_ptr + 16U;
+			memcpy(buf + 16U, tok->bno_isolation_prefix, pfx_bytes);
+		}
+		buf[8] = tok->bno_isolation_enabled ? 1 : 0;
+		st = copy_to_user((void __user *)(uintptr_t)out_ptr, buf, req) ?
 			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		kfree(buf);
+		break;
+	}
+	case GB_TOKEN_INFO_LOGGING_INFORMATION: {
+		/* Minimal TOKEN_LOGGING_INFORMATION (x64, 0x38 bytes) + user/pkg SIDs */
+		u32 user_off = 0x38U;
+		u32 pkg_off = user_off + ALIGN(tok->user.len, 4U);
+		u32 req = pkg_off + (tok->is_app_container ? ALIGN(tok->app_container_sid.len, 4U) : 0);
+		u8 *buf;
+
+		st = gb_se_write_ret_len(ret_ptr, req);
+		if (!NT_SUCCESS(st))
+			break;
+		if (!out_ptr || len < req) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		buf = kzalloc(req, GFP_KERNEL);
+		if (!buf) {
+			st = STATUS_NO_MEMORY;
+			break;
+		}
+		*(u32 *)(buf + 0x00) = tok->token_type;
+		*(u32 *)(buf + 0x04) = tok->impersonation_level;
+		*(u64 *)(buf + 0x08) = out_ptr + user_off;
+		memcpy(buf + user_off, tok->user.bytes, tok->user.len);
+		if (tok->is_app_container && tok->app_container_sid.len >= 8) {
+			*(u64 *)(buf + 0x10) = out_ptr + pkg_off;
+			memcpy(buf + pkg_off, tok->app_container_sid.bytes,
+			       tok->app_container_sid.len);
+		}
+		*(u32 *)(buf + 0x18) = tok->session_id;
+		*(u32 *)(buf + 0x1C) = tok->app_container_number;
+		*(u32 *)(buf + 0x20) = tok->is_app_container;
+		*(u32 *)(buf + 0x24) = tok->is_restricted;
+		*(u64 *)(buf + 0x28) = tok->auth_id;
+		st = copy_to_user((void __user *)(uintptr_t)out_ptr, buf, req) ?
+			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		kfree(buf);
 		break;
 	}
 	case GB_TOKEN_INFO_USER_CLAIM_ATTRS:
@@ -2528,14 +3161,175 @@ NTSTATUS gb_svc_NtSetInformationToken(const u64 *a)
 		st = STATUS_SUCCESS;
 		break;
 	}
-	case GB_TOKEN_INFO_SESSION_REFERENCE:
-	case GB_TOKEN_INFO_AUDIT_POLICY:
-	case GB_TOKEN_INFO_ORIGIN:
+	case GB_TOKEN_INFO_SANDBOX_INERT:
 	case GB_TOKEN_INFO_VIRTUALIZATION_ALLOWED:
 	case GB_TOKEN_INFO_VIRTUALIZATION_ENABLED:
 	case GB_TOKEN_INFO_UI_ACCESS:
 	case GB_TOKEN_INFO_PRIVATE_NAMESPACE:
 	case GB_TOKEN_INFO_CHILD_PROCESS_FLAGS:
+	case GB_TOKEN_INFO_IS_LESS_PRIV_AC: {
+		u32 val = 0;
+
+		if (!info_ptr || len < sizeof(val)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&val, (const void __user *)(uintptr_t)info_ptr, sizeof(val))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		down_write(&tok->lock);
+		switch (info_class) {
+		case GB_TOKEN_INFO_SANDBOX_INERT:
+			tok->sandbox_inert = val ? 1U : 0U;
+			break;
+		case GB_TOKEN_INFO_VIRTUALIZATION_ALLOWED:
+			tok->virtualization_allowed = val ? 1U : 0U;
+			break;
+		case GB_TOKEN_INFO_VIRTUALIZATION_ENABLED:
+			tok->virtualization_enabled = val ? 1U : 0U;
+			break;
+		case GB_TOKEN_INFO_UI_ACCESS:
+			tok->ui_access = val ? 1U : 0U;
+			break;
+		case GB_TOKEN_INFO_PRIVATE_NAMESPACE:
+			tok->private_namespace = val ? 1U : 0U;
+			break;
+		case GB_TOKEN_INFO_CHILD_PROCESS_FLAGS:
+			tok->child_process_flags = val;
+			break;
+		case GB_TOKEN_INFO_IS_LESS_PRIV_AC:
+			tok->is_less_privileged_ac = val ? 1U : 0U;
+			break;
+		}
+		tok->modified_id = gb_se_alloc_luid();
+		up_write(&tok->lock);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_TOKEN_INFO_ORIGIN: {
+		u64 luid = 0;
+
+		if (!info_ptr || len < sizeof(luid)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&luid, (const void __user *)(uintptr_t)info_ptr, sizeof(luid))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		down_write(&tok->lock);
+		tok->origin_luid = luid;
+		tok->modified_id = gb_se_alloc_luid();
+		up_write(&tok->lock);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_TOKEN_INFO_LINKED_TOKEN: {
+		u64 lh_val = 0;
+		struct gb_se_token *lt = NULL;
+
+		if (!info_ptr || len < sizeof(lh_val)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&lh_val, (const void __user *)(uintptr_t)info_ptr,
+				   sizeof(lh_val))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (lh_val) {
+			st = gb_se_ref_token_handle((HANDLE)(uintptr_t)lh_val, &lt, NULL);
+			if (!NT_SUCCESS(st))
+				break;
+		}
+		down_write(&tok->lock);
+		if (tok->linked_token)
+			gb_ob_dereference(tok->linked_token);
+		tok->linked_token = lt;
+		tok->modified_id = gb_se_alloc_luid();
+		up_write(&tok->lock);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_TOKEN_INFO_PROCESS_TRUST_LEVEL: {
+		u64 sid_ptr = 0;
+		struct gb_se_sid sid;
+
+		if (!info_ptr || len < sizeof(sid_ptr)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(&sid_ptr, (const void __user *)(uintptr_t)info_ptr,
+				   sizeof(sid_ptr))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		memset(&sid, 0, sizeof(sid));
+		if (sid_ptr) {
+			st = gb_se_copy_sid_from_user(sid_ptr, &sid);
+			if (!NT_SUCCESS(st))
+				break;
+		}
+		down_write(&tok->lock);
+		tok->trust_level_sid = sid;
+		tok->modified_id = gb_se_alloc_luid();
+		up_write(&tok->lock);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_TOKEN_INFO_BNO_ISOLATION: {
+		u8 bno[16];
+		u64 pfx_ptr;
+		WCHAR *new_pfx = NULL;
+		u16 new_bytes = 0;
+
+		if (!info_ptr || len < sizeof(bno)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (copy_from_user(bno, (const void __user *)(uintptr_t)info_ptr, sizeof(bno))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		pfx_ptr = *(u64 *)bno;
+		if (pfx_ptr) {
+			WCHAR tmp[128];
+			u32 n = 0;
+
+			while (n < 127) {
+				if (copy_from_user(&tmp[n],
+						   (const void __user *)(uintptr_t)(pfx_ptr +
+										    n * 2),
+						   2)) {
+					st = STATUS_ACCESS_VIOLATION;
+					goto bno_done;
+				}
+				if (tmp[n] == 0)
+					break;
+				n++;
+			}
+			tmp[n] = 0;
+			new_bytes = (u16)(n * sizeof(WCHAR));
+			new_pfx = kmemdup(tmp, new_bytes + sizeof(WCHAR), GFP_KERNEL);
+			if (!new_pfx) {
+				st = STATUS_NO_MEMORY;
+				goto bno_done;
+			}
+		}
+		down_write(&tok->lock);
+		kfree(tok->bno_isolation_prefix);
+		tok->bno_isolation_prefix = new_pfx;
+		tok->bno_isolation_prefix_bytes = new_bytes;
+		tok->bno_isolation_enabled = bno[8] ? 1U : 0U;
+		tok->modified_id = gb_se_alloc_luid();
+		up_write(&tok->lock);
+		st = STATUS_SUCCESS;
+bno_done:
+		break;
+	}
+	case GB_TOKEN_INFO_SESSION_REFERENCE:
+	case GB_TOKEN_INFO_AUDIT_POLICY:
 		st = STATUS_SUCCESS;
 		break;
 	default:
@@ -2932,6 +3726,10 @@ NTSTATUS gb_svc_NtCompareTokens(const u64 *a)
 		down_read(&second->lock);
 		eq = gb_se_sid_equal(&t1->user, &t2->user) &&
 		     t1->is_restricted == t2->is_restricted &&
+		     t1->is_app_container == t2->is_app_container &&
+		     t1->is_less_privileged_ac == t2->is_less_privileged_ac &&
+		     (!t1->is_app_container ||
+		      gb_se_sid_equal(&t1->app_container_sid, &t2->app_container_sid)) &&
 		     gb_se_sid_equal(&t1->integrity, &t2->integrity);
 		/* Compare enabled groups both directions */
 		for (i = 0; eq && i < t1->group_count; i++) {
@@ -3131,6 +3929,149 @@ NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a)
 	if (!tok)
 		return STATUS_NO_TOKEN;
 	st = gb_se_access_check_user(a[4], a[5], tok, (u32)a[6], a[11], 0, 0, a[13], a[14], a[15]);
+	gb_ob_dereference(tok);
+	return st;
+}
+
+static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_sid_ptr,
+						    struct gb_se_token *tok, u32 desired_access,
+						    u32 obj_type_cnt, u64 mapping_ptr,
+						    u64 privset_ptr, u64 privset_len_ptr,
+						    u64 granted_list_ptr, u64 status_list_ptr,
+						    u64 gen_on_close_ptr)
+{
+	u32 cnt = obj_type_cnt ? min_t(u32, obj_type_cnt, 256U) : 1U;
+	u32 granted = 0;
+	NTSTATUS access_st = STATUS_SUCCESS;
+	u32 *glist;
+	NTSTATUS *slist;
+	u32 i;
+	NTSTATUS st;
+
+	if (!granted_list_ptr || !status_list_ptr)
+		return STATUS_INVALID_PARAMETER;
+
+	/* Evaluate once using our single-result helper into stack locals via kernel path */
+	{
+		struct gb_generic_mapping map;
+		bool has_map = false, dacl_present = false, has_owner = false, has_pself = false;
+		u8 *dacl = NULL;
+		u32 dacl_len = 0;
+		struct gb_se_sid owner_sid, pself_sid;
+
+		if (mapping_ptr) {
+			if (copy_from_user(&map, (const void __user *)(uintptr_t)mapping_ptr,
+					   sizeof(map)))
+				return STATUS_ACCESS_VIOLATION;
+			has_map = true;
+		}
+		if (principal_sid_ptr) {
+			st = gb_se_copy_sid_from_user(principal_sid_ptr, &pself_sid);
+			if (!NT_SUCCESS(st))
+				return st;
+			has_pself = true;
+		}
+		if (sd_ptr) {
+			st = gb_se_copy_sd_from_user(sd_ptr, &dacl_present, &dacl, &dacl_len,
+						     &owner_sid, &has_owner);
+			if (!NT_SUCCESS(st))
+				return st;
+		}
+		if (privset_len_ptr) {
+			u32 pset_len = 0, min_len = 20U;
+			u8 zero_pset[20];
+
+			if (copy_from_user(&pset_len,
+					   (const void __user *)(uintptr_t)privset_len_ptr,
+					   sizeof(pset_len)) ||
+			    copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
+					 sizeof(min_len))) {
+				kfree(dacl);
+				return STATUS_ACCESS_VIOLATION;
+			}
+			if (pset_len < min_len || !privset_ptr) {
+				kfree(dacl);
+				return STATUS_BUFFER_TOO_SMALL;
+			}
+			memset(zero_pset, 0, sizeof(zero_pset));
+			if (copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_pset,
+					 sizeof(zero_pset))) {
+				kfree(dacl);
+				return STATUS_ACCESS_VIOLATION;
+			}
+		}
+		gb_se_eval_access(tok, sd_ptr != 0, dacl_present, dacl, dacl_len,
+				  has_owner ? &owner_sid : NULL,
+				  has_pself ? &pself_sid : NULL,
+				  desired_access, has_map ? &map : NULL,
+				  &granted, &access_st);
+		kfree(dacl);
+	}
+
+	glist = kcalloc(cnt, sizeof(*glist), GFP_KERNEL);
+	slist = kcalloc(cnt, sizeof(*slist), GFP_KERNEL);
+	if (!glist || !slist) {
+		kfree(glist);
+		kfree(slist);
+		return STATUS_NO_MEMORY;
+	}
+	for (i = 0; i < cnt; i++) {
+		glist[i] = granted;
+		slist[i] = access_st;
+	}
+	st = (copy_to_user((void __user *)(uintptr_t)granted_list_ptr, glist,
+			   cnt * sizeof(*glist)) ||
+	      copy_to_user((void __user *)(uintptr_t)status_list_ptr, slist,
+			   cnt * sizeof(*slist))) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	kfree(glist);
+	kfree(slist);
+	if (NT_SUCCESS(st) && gen_on_close_ptr) {
+		u8 zero = 0;
+
+		if (copy_to_user((void __user *)(uintptr_t)gen_on_close_ptr, &zero, sizeof(zero)))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	return st;
+}
+
+NTSTATUS gb_svc_NtAccessCheckByTypeResultList(const u64 *a)
+{
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st;
+
+	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_access_check_result_list_user(a[0], a[1], tok, (u32)a[3], (u32)a[5],
+						 a[6], a[7], a[8], a[9], a[10], 0);
+	gb_ob_dereference(tok);
+	return st;
+}
+
+NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarm(const u64 *a)
+{
+	struct gb_se_token *tok = gb_se_ref_effective_token();
+	NTSTATUS st;
+
+	if (!tok)
+		return STATUS_NO_TOKEN;
+	st = gb_se_access_check_result_list_user(a[4], a[5], tok, (u32)a[6], (u32)a[10],
+						 a[11], 0, 0, a[13], a[14], a[15]);
+	gb_ob_dereference(tok);
+	return st;
+}
+
+NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(const u64 *a)
+{
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st;
+
+	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_access_check_result_list_user(a[5], a[6], tok, (u32)a[7], (u32)a[11],
+						 a[12], 0, 0, a[14], a[15], a[16]);
 	gb_ob_dereference(tok);
 	return st;
 }
@@ -3354,6 +4295,277 @@ out_server:
 	if (server_obj)
 		gb_ob_dereference(server_obj);
 	return st;
+}
+
+/* NtImpersonateAnonymousToken(HANDLE ThreadHandle) */
+NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a)
+{
+	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
+	PETHREAD thread = NULL;
+	PVOID thread_obj = NULL;
+	struct gb_se_token *tok = NULL;
+	struct gb_se_token *cur_prim;
+	NTSTATUS st;
+
+	if (thread_h == GB_CURRENT_THREAD_HANDLE) {
+		thread = gb_ps_current_thread();
+		if (!thread)
+			return STATUS_INVALID_HANDLE;
+	} else {
+		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &thread_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		thread = thread_obj;
+	}
+
+	st = gb_se_alloc_token(&tok);
+	if (!NT_SUCCESS(st))
+		goto out_thread;
+
+	tok->token_type = GB_TOKEN_IMPERSONATION;
+	tok->impersonation_level = GB_SEC_IMPERSONATION;
+	tok->auth_id = GB_ANONYMOUS_LOGON_LUID;
+	tok->elevation_type = 1; /* TokenElevationTypeDefault */
+	tok->elevated = 0;
+	cur_prim = gb_se_reference_primary_token(gb_ps_current_process());
+	if (cur_prim) {
+		tok->session_id = READ_ONCE(cur_prim->session_id);
+		gb_ob_dereference(cur_prim);
+	}
+	gb_se_sid_set(&tok->user, gb_sid_anonymous, sizeof(gb_sid_anonymous));
+	gb_se_sid_set(&tok->owner, gb_sid_anonymous, sizeof(gb_sid_anonymous));
+	gb_se_sid_set(&tok->primary_group, gb_sid_anonymous, sizeof(gb_sid_anonymous));
+	gb_se_sid_set(&tok->integrity, gb_sid_label_untrusted, sizeof(gb_sid_label_untrusted));
+
+	tok->groups = kcalloc(2, sizeof(*tok->groups), GFP_KERNEL);
+	if (!tok->groups) {
+		gb_ob_dereference(tok);
+		st = STATUS_NO_MEMORY;
+		goto out_thread;
+	}
+	tok->group_count = 2;
+	gb_se_sid_set(&tok->groups[0].sid, gb_sid_everyone, sizeof(gb_sid_everyone));
+	tok->groups[0].attributes = GB_GROUP_ON;
+	gb_se_sid_set(&tok->groups[1].sid, gb_sid_label_untrusted, sizeof(gb_sid_label_untrusted));
+	tok->groups[1].attributes = GB_LABEL_ON;
+
+	gb_ps_set_impersonation_token(thread, tok, 0, 0, GB_SEC_IMPERSONATION);
+	gb_ob_dereference(tok);
+	st = STATUS_SUCCESS;
+
+out_thread:
+	if (thread_obj)
+		gb_ob_dereference(thread_obj);
+	return st;
+}
+
+/* Builds a self-relative default SD (Owner=SYSTEM, Group=SYSTEM, permissive DACL). */
+static u8 *gb_se_build_default_object_sd(u32 *out_len)
+{
+	u32 owner_off = 20U;
+	u32 group_off = owner_off + sizeof(gb_sid_local_system);
+	u32 dacl_off = group_off + sizeof(gb_sid_local_system);
+	u16 ace1 = 8 + sizeof(gb_sid_local_system);
+	u16 ace2 = 8 + sizeof(gb_sid_administrators);
+	u16 ace3 = 8 + sizeof(gb_sid_everyone);
+	u16 ace4 = 8 + sizeof(gb_sid_all_app_packages);
+	u16 acl_sz = sizeof(ACL) + ace1 + ace2 + ace3 + ace4;
+	u32 total = dacl_off + acl_sz;
+	u8 *buf, *p;
+	struct gb_sd_relative_u *hdr;
+	ACL *acl;
+
+	buf = kzalloc(total, GFP_KERNEL);
+	if (!buf)
+		return NULL;
+	hdr = (struct gb_sd_relative_u *)buf;
+	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
+	hdr->control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+	hdr->owner = owner_off;
+	hdr->group = group_off;
+	hdr->dacl = dacl_off;
+	memcpy(buf + owner_off, gb_sid_local_system, sizeof(gb_sid_local_system));
+	memcpy(buf + group_off, gb_sid_local_system, sizeof(gb_sid_local_system));
+
+	acl = (ACL *)(buf + dacl_off);
+	acl->AclRevision = ACL_REVISION;
+	acl->AclSize = acl_sz;
+	acl->AceCount = 4;
+
+	p = buf + dacl_off + sizeof(ACL);
+	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
+	*(u16 *)(p + 2) = ace1;
+	*(u32 *)(p + 4) = GB_GENERIC_ALL;
+	memcpy(p + 8, gb_sid_local_system, sizeof(gb_sid_local_system));
+	p += ace1;
+
+	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
+	*(u16 *)(p + 2) = ace2;
+	*(u32 *)(p + 4) = GB_GENERIC_ALL;
+	memcpy(p + 8, gb_sid_administrators, sizeof(gb_sid_administrators));
+	p += ace2;
+
+	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
+	*(u16 *)(p + 2) = ace3;
+	*(u32 *)(p + 4) = GB_GENERIC_ALL;
+	memcpy(p + 8, gb_sid_everyone, sizeof(gb_sid_everyone));
+	p += ace3;
+
+	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
+	*(u16 *)(p + 2) = ace4;
+	*(u32 *)(p + 4) = GB_GENERIC_ALL;
+	memcpy(p + 8, gb_sid_all_app_packages, sizeof(gb_sid_all_app_packages));
+
+	*out_len = total;
+	return buf;
+}
+
+/* NtQuerySecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, PULONG) */
+NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u64 out_ptr = a[2];
+	u32 out_len = (u32)a[3];
+	u64 needed_ptr = a[4];
+	PVOID obj = NULL;
+	bool deref = false;
+	u8 *sd = NULL;
+	u32 sd_len = 0;
+	NTSTATUS st;
+
+	if (!needed_ptr)
+		return STATUS_ACCESS_VIOLATION;
+
+	if (h == GB_CURRENT_PROCESS_HANDLE) {
+		obj = gb_ps_current_process();
+	} else if (h == GB_CURRENT_THREAD_HANDLE) {
+		obj = gb_ps_current_thread();
+	} else if (h == GB_CURRENT_PROCESS_TOKEN_HANDLE ||
+		   h == GB_CURRENT_THREAD_TOKEN_HANDLE ||
+		   h == GB_CURRENT_EFFECTIVE_TOKEN_HANDLE) {
+		struct gb_se_token *tok = NULL;
+
+		st = gb_se_ref_token_handle(h, &tok, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		obj = tok;
+		deref = true;
+	} else {
+		st = gb_ob_reference_by_handle(h, NULL, &obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		deref = true;
+	}
+
+	st = gb_ob_get_security_desc(obj, &sd, &sd_len);
+	if (deref)
+		gb_ob_dereference(obj);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	if (!sd || sd_len == 0) {
+		sd = gb_se_build_default_object_sd(&sd_len);
+		if (!sd)
+			return STATUS_NO_MEMORY;
+	}
+
+	st = gb_se_write_ret_len(needed_ptr, sd_len);
+	if (NT_SUCCESS(st)) {
+		if (!out_ptr || out_len < sd_len)
+			st = STATUS_BUFFER_TOO_SMALL;
+		else if (copy_to_user((void __user *)(uintptr_t)out_ptr, sd, sd_len))
+			st = STATUS_ACCESS_VIOLATION;
+	}
+	kfree(sd);
+	return st;
+}
+
+/* NtSetSecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) */
+NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u64 sd_ptr = a[2];
+	PVOID obj = NULL;
+	bool deref = false;
+	bool dacl_present = false, has_owner = false;
+	u8 *dacl = NULL, *packed = NULL;
+	u32 dacl_len = 0, total, owner_off = 0, group_off = 0, dacl_off = 0;
+	struct gb_se_sid owner_sid;
+	struct gb_sd_relative_u *hdr;
+	NTSTATUS st;
+
+	if (!sd_ptr)
+		return STATUS_INVALID_PARAMETER;
+
+	if (h == GB_CURRENT_PROCESS_HANDLE) {
+		obj = gb_ps_current_process();
+	} else if (h == GB_CURRENT_THREAD_HANDLE) {
+		obj = gb_ps_current_thread();
+	} else {
+		st = gb_ob_reference_by_handle(h, NULL, &obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		deref = true;
+	}
+
+	st = gb_se_copy_sd_from_user(sd_ptr, &dacl_present, &dacl, &dacl_len,
+				     &owner_sid, &has_owner);
+	if (!NT_SUCCESS(st))
+		goto out_deref;
+
+	total = 20U;
+	if (has_owner && owner_sid.len >= 8) {
+		owner_off = total;
+		total += owner_sid.len;
+		group_off = owner_off;
+	} else {
+		owner_off = total;
+		total += sizeof(gb_sid_local_system);
+		group_off = owner_off;
+	}
+	if (dacl_present && dacl && dacl_len > 0) {
+		dacl_off = total;
+		total += dacl_len;
+	}
+	packed = kzalloc(total, GFP_KERNEL);
+	if (!packed) {
+		st = STATUS_NO_MEMORY;
+		goto out_free;
+	}
+	hdr = (struct gb_sd_relative_u *)packed;
+	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
+	hdr->control = SE_SELF_RELATIVE | (dacl_present ? SE_DACL_PRESENT : 0);
+	hdr->owner = owner_off;
+	hdr->group = group_off;
+	hdr->dacl = dacl_off;
+	if (has_owner && owner_sid.len >= 8)
+		memcpy(packed + owner_off, owner_sid.bytes, owner_sid.len);
+	else
+		memcpy(packed + owner_off, gb_sid_local_system, sizeof(gb_sid_local_system));
+	if (dacl_off && dacl)
+		memcpy(packed + dacl_off, dacl, dacl_len);
+
+	st = gb_ob_set_security_desc(obj, packed, total);
+	kfree(packed);
+out_free:
+	kfree(dacl);
+out_deref:
+	if (deref)
+		gb_ob_dereference(obj);
+	return st;
+}
+
+/* NtSetUuidSeed(PUCHAR Seed) */
+NTSTATUS gb_svc_NtSetUuidSeed(const u64 *a)
+{
+	u64 seed_ptr = a[0];
+
+	if (!seed_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(gb_uuid_seed, (const void __user *)(uintptr_t)seed_ptr,
+			   sizeof(gb_uuid_seed)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
 }
 
 /* ---- Module init / exit ---- */

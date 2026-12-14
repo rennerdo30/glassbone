@@ -369,6 +369,41 @@ int main(int argc, char **argv)
 		close_handle(opts);
 	}
 
+	{
+		/* Milestone 9: HKU\S-1-5-18 aliases HKU\.DEFAULT */
+		uint64_t s18 = 0;
+
+		st = open_key("\\Registry\\User\\S-1-5-18\\Software", 0, &s18);
+		check(st == STATUS_SUCCESS && s18 != 0,
+		      "\\Registry\\User\\S-1-5-18 aliases \\Registry\\User\\.DEFAULT");
+		if (s18)
+			close_handle(s18);
+	}
+
+	{
+		/* Milestone 9: NtLoadKey / NtUnloadKey dynamic hive lifecycle */
+		uint16_t tgt_buf[NAME_CHARS], file_buf[NAME_CHARS];
+		struct ustr tgt_u, file_u;
+		struct oattr tgt_oa = { sizeof(tgt_oa), 0, 0, &tgt_u, OBJ_CASE_INSENSITIVE, 0, NULL, NULL };
+		struct oattr file_oa = { sizeof(file_oa), 0, 0, &file_u, OBJ_CASE_INSENSITIVE, 0, NULL, NULL };
+		uint64_t loaded_sw = 0;
+
+		make_ustr(&tgt_u, tgt_buf, "\\Registry\\User\\GB_TEST_M9_HIVE");
+		make_ustr(&file_u, file_buf, "\\??\\C:\\Windows\\System32\\config\\DEFAULT");
+		st = service("NtLoadKey", (uint64_t)(uintptr_t)&tgt_oa,
+			     (uint64_t)(uintptr_t)&file_oa, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtLoadKey mounts dynamic hive");
+		if (st == STATUS_SUCCESS) {
+			st = open_key("\\Registry\\User\\GB_TEST_M9_HIVE\\Software", 0, &loaded_sw);
+			check(st == STATUS_SUCCESS && loaded_sw != 0,
+			      "key inside NtLoadKey hive opens");
+			if (loaded_sw)
+				close_handle(loaded_sw);
+			st = service("NtUnloadKey", (uint64_t)(uintptr_t)&tgt_oa, 0, 0, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "NtUnloadKey unmounts dynamic hive");
+		}
+	}
+
 	close_handle(sub);
 	close_handle(lsa);
 	close_handle(cv);

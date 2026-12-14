@@ -231,6 +231,11 @@ SYM_FUNC_START(gb_uac_rearm)
 	RET
 SYM_FUNC_END(gb_uac_rearm)
 
+SYM_FUNC_START(gb_uac_clear)
+	ASM_CLAC
+	RET
+SYM_FUNC_END(gb_uac_clear)
+
 /*
  * void gb_win64_call_finally_raw(void *fn, void *frame, u32 rearm_ac)
  *   SysV in: %rdi = fn (Windows __finally funclet), %rsi = establisher frame, %edx = rearm_ac
@@ -304,6 +309,7 @@ SYM_FUNC_START(gb_win64_local_unwind_raw)
 SYM_FUNC_END(gb_win64_local_unwind_raw)
 STACK_FRAME_NON_STANDARD(gb_win64_local_unwind_raw)
 STACK_FRAME_NON_STANDARD(gb_uac_rearm)
+STACK_FRAME_NON_STANDARD(gb_uac_clear)
 
 /*
  * Win64 math exports (called from Windows PE64 drivers while FPU/SSE is active):

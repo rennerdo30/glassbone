@@ -9752,7 +9752,10 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     let mut image_info_out: (*mut u8, usize) = (ptr::null_mut(), 0);
     let mut explicit_inherit: Vec<u64> = Vec::new();
     const PS_ATTRIBUTE_TOKEN_NUMBER: u64 = 0x0002;
+    const PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER: u64 = 0x0009;
     let mut child_token: Option<Arc<TokenData>> = None;
+    let mut child_token_handle: Option<u64> = None;
+    let mut sec_caps: Option<(u64, u64, u32)> = None; // (AppContainerSid, Capabilities, CapabilityCount)
 
     if !attr_list.is_null() {
         let mut total_b = [0u8; 8];
@@ -9783,7 +9786,21 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
                 image_info_out = (val_ptr as *mut u8, sz);
             } else if (attr_id & 0xFFFF) == PS_ATTRIBUTE_TOKEN_NUMBER && val_ptr != 0 {
                 // PS_ATTRIBUTE_TOKEN (CreateProcessAsUser): the child's primary token.
+                child_token_handle = Some(val_ptr);
                 child_token = Some(token_data_for_handle(val_ptr));
+            } else if (attr_id & 0xFFFF) == PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER
+                && val_ptr != 0
+                && sz >= 24
+            {
+                // PS_ATTRIBUTE_SECURITY_CAPABILITIES: SECURITY_CAPABILITIES { AppContainerSid, Capabilities, CapabilityCount, Reserved }
+                let mut sc_b = [0u8; 24];
+                unsafe { ptr::copy_nonoverlapping(val_ptr as *const u8, sc_b.as_mut_ptr(), 24) };
+                let ac_sid = u64::from_le_bytes(sc_b[0..8].try_into().unwrap());
+                let caps_ptr = u64::from_le_bytes(sc_b[8..16].try_into().unwrap());
+                let cap_cnt = u32::from_le_bytes(sc_b[16..20].try_into().unwrap());
+                if ac_sid != 0 {
+                    sec_caps = Some((ac_sid, caps_ptr, cap_cnt));
+                }
             } else if (attr_id & 0xFFFF) == 0x000B && val_ptr != 0 && sz >= 8 {
                 // PS_ATTRIBUTE_HANDLE_LIST (PsAttributeHandleList = 11): array of HANDLE values to inherit
                 let count = (sz / 8).min(64);
@@ -9887,10 +9904,57 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     } else {
         cmd.env_remove("GLASSBONE_WIN_DESKTOP");
     }
-    // The child's primary token: when an explicit PS_ATTRIBUTE_TOKEN was passed,
-    // carry it in GLASSBONE_TOKEN_SPEC; otherwise glassbone.ko inherits the parent's
-    // kernel primary token directly (or gbexec carries process_token() without K4).
-    if let Some(token) = child_token {
+    // If PS_ATTRIBUTE_SECURITY_CAPABILITIES requested an AppContainer child,
+    // derive a real Ring-0 LowBox token via NtCreateLowBoxToken.
+    let mut owned_lowbox_tok: Option<u64> = None;
+    let mut direct_kernel_tok: Option<u64> = child_token_handle
+        .filter(|&h| kernel_security::is_available() && kernel_sync::is_kernel_handle(h));
+    if let Some((ac_sid, caps_ptr, cap_cnt)) = sec_caps
+        && let Some(lb_svc) = crate::runtime::kernel_service("NtCreateLowBoxToken")
+    {
+        let base_tok = direct_kernel_tok.unwrap_or(u64::MAX - 3); // CurrentProcessToken (-4)
+        let mut lb_h: u64 = 0;
+        let lb_args: [u64; 11] = [
+            &mut lb_h as *mut u64 as u64,
+            base_tok,
+            0x000F_01FF, // TOKEN_ALL_ACCESS
+            0,
+            ac_sid,
+            u64::from(cap_cnt),
+            caps_ptr,
+            0,
+            0,
+            0,
+            0,
+        ];
+        if crate::runtime::kernel_service_call(lb_svc, &lb_args) == STATUS_SUCCESS && lb_h != 0 {
+            owned_lowbox_tok = Some(lb_h);
+            direct_kernel_tok = Some(lb_h);
+        }
+    }
+
+    // The child's primary token: when we have a real Ring-0 kernel token handle
+    // (explicit PS_ATTRIBUTE_TOKEN or derived LowBox token), attach it directly to
+    // the child's EPROCESS via kernel_set_process_token before LdrInitializeThunk so
+    // AppContainer/LowBox metadata and capabilities are preserved losslessly.
+    let attach_tok_via_stop = direct_kernel_tok.is_some();
+    if let Some(tok_h) = direct_kernel_tok {
+        cmd.env_remove("GLASSBONE_TOKEN_SPEC");
+        cmd.env_remove("GLASSBONE_TOKEN");
+        if let Some(q_id) = crate::runtime::kernel_service("NtQueryInformationToken") {
+            let mut sid_val: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let mut qargs = [0u64; 11];
+            qargs[0] = tok_h;
+            qargs[1] = 12; // TokenSessionId
+            qargs[2] = &mut sid_val as *mut u32 as u64;
+            qargs[3] = 4;
+            qargs[4] = &mut ret_len as *mut u32 as u64;
+            if crate::runtime::kernel_service_call(q_id, &qargs) == STATUS_SUCCESS {
+                cmd.env("GLASSBONE_SESSION_ID", sid_val.to_string());
+            }
+        }
+    } else if let Some(token) = child_token {
         cmd.env("GLASSBONE_TOKEN_SPEC", token.to_spec());
     } else if kernel_security::is_available() {
         cmd.env_remove("GLASSBONE_TOKEN_SPEC");
@@ -9956,7 +10020,7 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         cmd.env_remove("GLASSBONE_INHERIT_HANDLES");
     }
 
-    if start_suspended {
+    if start_suspended || attach_tok_via_stop {
         cmd.env("GLASSBONE_START_SUSPENDED", "1");
     } else {
         cmd.env_remove("GLASSBONE_START_SUSPENDED");
@@ -9973,11 +10037,14 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         unsafe { syscall(SYS_CLOSE, fd) };
     }
     let Ok(child) = spawn_res else {
+        if let Some(lb_h) = owned_lowbox_tok {
+            let _ = crate::runtime::kernel_close_handle(lb_h);
+        }
         return STATUS_UNSUCCESSFUL;
     };
     let pid = child.id();
     clear_process_exit_code(pid);
-    if start_suspended {
+    if start_suspended || attach_tok_via_stop {
         let stat_path = format!("/proc/{pid}/stat");
         for _ in 0..600 {
             if let Ok(s) = std::fs::read_to_string(&stat_path)
@@ -9989,6 +10056,18 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let win_pid_for_tok = crate::runtime::win_cid_from_linux(pid);
+    if let Some(tok_h) = direct_kernel_tok {
+        let _ = crate::runtime::kernel_set_process_token(win_pid_for_tok, tok_h);
+    }
+    if let Some(lb_h) = owned_lowbox_tok {
+        let _ = crate::runtime::kernel_close_handle(lb_h);
+    }
+    if attach_tok_via_stop && !start_suspended {
+        unsafe {
+            crate::runtime::syscall(62 /* SYS_kill */, pid as i64, 18 /* SIGCONT */);
         }
     }
     if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
@@ -10420,7 +10499,9 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
 }
 
 fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
-    if let Some(st) = crate::d3dkmt::dispatch_nt_gdi_dddi(name, args) {
+    if !crate::runtime::kernel_win32k_active()
+        && let Some(st) = crate::d3dkmt::dispatch_nt_gdi_dddi(name, args)
+    {
         return st;
     }
     if kernel_security::routes(name, args) {
@@ -13236,6 +13317,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtEnumerateValueKey"
         | "NtQueryKey"
         | "NtFlushKey"
+        | "NtLoadKey"
+        | "NtLoadKey2"
+        | "NtLoadKeyEx"
+        | "NtLoadKey3"
+        | "NtUnloadKey"
+        | "NtUnloadKey2"
+        | "NtUnloadKeyEx"
             if kernel_registry::routes(name, args) =>
         {
             kernel_registry::call(name, args)
@@ -14455,9 +14543,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtOpenDirectoryObject" | "NtCreateDirectoryObject" | "NtCreateDirectoryObjectEx" => {
             if let Some(id) = crate::runtime::kernel_service(name) {
                 let st = crate::runtime::kernel_service_call(id, args);
-                if st >= 0 || name != "NtOpenDirectoryObject" {
+                let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+                let low = raw.to_ascii_lowercase();
+                // KnownDlls / KnownDlls32 remain virtual in gbexec; all real kernel
+                // namespaces (\Sessions, \BaseNamedObjects, \Device, etc.) must return
+                // the real kernel status (e.g. OBJECT_NAME_NOT_FOUND so AppContainer
+                // directory creation proceeds with NtCreateDirectoryObjectEx).
+                let allow_legacy =
+                    name == "NtOpenDirectoryObject" && low.starts_with("\\knowndlls");
+                if st >= 0 || !allow_legacy {
                     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                        let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
                         let _ = writeln!(
                             std::io::stderr(),
                             "[gbexec-ob] kernel {name}('{raw}') -> {st:#x}"
@@ -14928,9 +15023,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let out = args[2] as *mut u8;
             let len = (args[3] as u32) as usize;
             let needed = args[4] as *mut u32;
-            // Valid 56-byte self-relative SECURITY_DESCRIPTOR:
-            // +0x00 header (20B), +0x14 Owner/Group SID (28B), +0x30 empty valid DACL (8B)
-            const SD_LEN: usize = 56;
+            // Valid 48-byte self-relative SECURITY_DESCRIPTOR with NULL DACL (allow all, not empty deny-all):
+            // +0x00 header (20B), +0x14 Owner/Group SID (28B), Dacl offset = 0 (NULL DACL).
+            const SD_LEN: usize = 48;
             if !needed.is_null() {
                 unsafe { *needed = SD_LEN as u32 };
             }
@@ -14940,14 +15035,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             unsafe {
                 ptr::write_bytes(out, 0, SD_LEN);
                 *out = 1; // Revision = SECURITY_DESCRIPTOR_REVISION
-                ptr::copy_nonoverlapping(0x8004u16.to_le_bytes().as_ptr(), out.add(2), 2); // SE_SELF_RELATIVE | SE_DACL_PRESENT
+                ptr::copy_nonoverlapping(0x8004u16.to_le_bytes().as_ptr(), out.add(2), 2); // SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL)
                 ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), out.add(4), 4); // Owner offset
                 ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), out.add(8), 4); // Group offset
-                ptr::copy_nonoverlapping(48u32.to_le_bytes().as_ptr(), out.add(16), 4); // Dacl offset
                 write_user_sid(out.add(20));
-                // Valid 8-byte empty ACL at +48: Revision=2, AclSize=8, AceCount=0
-                *out.add(48) = 2;
-                ptr::copy_nonoverlapping(8u16.to_le_bytes().as_ptr(), out.add(50), 2);
             }
             STATUS_SUCCESS
         }
@@ -15085,8 +15176,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     );
                 }
                 STATUS_SUCCESS
-            } else if name.contains("coremessaging") {
-                STATUS_ACCESS_DENIED
             } else if let Some(st) = alpc::connect_port(args) {
                 st
             } else {
@@ -15129,8 +15218,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     );
                 }
                 STATUS_SUCCESS
-            } else if name.contains("coremessaging") {
-                STATUS_ACCESS_DENIED
             } else if let Some(st) = alpc::connect_port_ex(args) {
                 st
             } else {

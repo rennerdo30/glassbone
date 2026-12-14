@@ -20,6 +20,7 @@
 #include "nt_cm.h"
 #include "cm_hive.h"
 #include "cm_overlay.h"
+#include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_exports.h"
@@ -28,7 +29,7 @@
 
 #define GB_CM_MAX_PATH   512
 #define GB_CM_MAX_NAME   256
-#define GB_CM_MAX_MOUNTS 16
+#define GB_CM_MAX_MOUNTS 64
 #define GB_CM_LINUX_PATH 640
 #define GB_CM_CCS_MAX    999
 
@@ -76,6 +77,7 @@ struct gb_cm_mount {
 	u32             control_set;        /* SYSTEM: cell CurrentControlSet links to */
 	WCHAR           ccs_name[16];       /* e.g. ControlSet001 */
 	size_t          ccs_chars;
+	bool            dynamic;
 };
 
 /* Body of a Key object */
@@ -155,6 +157,8 @@ static bool gb_cm_is_virtual(const WCHAR *p, size_t n)
 static NTSTATUS gb_cm_resolve_locked(const WCHAR *in, size_t chars, struct gb_cm_key *key)
 {
 	static const WCHAR ccs[] = L"CurrentControlSet";
+	static const WCHAR s1518[] = L"\\REGISTRY\\USER\\S-1-5-18";
+	static const WCHAR def_u[] = L"\\REGISTRY\\USER\\.DEFAULT";
 	struct gb_cm_mount *m = NULL;
 	size_t i, pos, best = 0, out;
 	WCHAR *src;
@@ -164,6 +168,13 @@ static NTSTATUS gb_cm_resolve_locked(const WCHAR *in, size_t chars, struct gb_cm
 		chars--;
 	if (chars >= GB_CM_MAX_PATH)
 		return STATUS_OBJECT_NAME_INVALID;
+	/* On Windows, HKU\S-1-5-18 (LocalSystem) is an alias for HKU\.DEFAULT (both 23 WCHARs). */
+	if (gb_prefix_ci(in, chars, s1518, ARRAY_SIZE(s1518) - 1)) {
+		if (in != key->path)
+			memcpy(key->path, in, chars * sizeof(WCHAR));
+		memcpy(key->path, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
+		in = key->path;
+	}
 	key->hive = NULL;
 	key->cell = GB_HCELL_NIL;
 	key->is_volatile = false;
@@ -1472,6 +1483,201 @@ NTSTATUS gb_svc_NtDeleteKey(const u64 *a)
 NTSTATUS gb_svc_NtFlushKey(const u64 *a)
 {
 	return gb_cm_flush_key((HANDLE)(uintptr_t)a[0]);
+}
+
+/*
+ * Dynamic hive loading: NtLoadKey / NtLoadKey2 / NtLoadKeyEx / NtLoadKey3
+ * and NtUnloadKey / NtUnloadKey2 / NtUnloadKeyEx.
+ */
+static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u64 out_root_ptr)
+{
+	WCHAR *target_raw = NULL, *target_full = NULL, *file_raw = NULL;
+	char *nt_file_utf8 = NULL, *linux_path = NULL;
+	OBJECT_ATTRIBUTES target_oa, file_oa;
+	size_t t_chars = 0, full_chars = 0, f_chars = 0, i;
+	struct gb_hive *h = NULL;
+	NTSTATUS st;
+	int rc;
+
+	if (!target_oa_ptr || !file_oa_ptr)
+		return STATUS_INVALID_PARAMETER;
+
+	target_raw = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	target_full = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	file_raw = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	nt_file_utf8 = kmalloc(GB_CM_LINUX_PATH, GFP_KERNEL);
+	linux_path = kmalloc(GB_CM_LINUX_PATH, GFP_KERNEL);
+	if (!target_raw || !target_full || !file_raw || !nt_file_utf8 || !linux_path) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+
+	st = gb_cm_user_oa(target_oa_ptr, &target_oa, target_raw, &t_chars);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = gb_cm_compose(target_oa.RootDirectory, target_raw, t_chars, target_full, &full_chars);
+	if (!NT_SUCCESS(st))
+		goto out;
+	while (full_chars > 1 && target_full[full_chars - 1] == '\\')
+		full_chars--;
+	target_full[full_chars] = 0;
+
+	st = gb_cm_user_oa(file_oa_ptr, &file_oa, file_raw, &f_chars);
+	if (!NT_SUCCESS(st))
+		goto out;
+	if (f_chars >= GB_CM_LINUX_PATH) {
+		st = STATUS_OBJECT_NAME_INVALID;
+		goto out;
+	}
+	for (i = 0; i < f_chars; i++)
+		nt_file_utf8[i] = (file_raw[i] < 0x80) ? (char)file_raw[i] : '_';
+	nt_file_utf8[f_chars] = '\0';
+
+	if (!gb_file_resolve_nt_path(file_oa.RootDirectory, nt_file_utf8,
+				     linux_path, GB_CM_LINUX_PATH)) {
+		st = STATUS_OBJECT_NAME_INVALID;
+		goto out;
+	}
+
+	down_write(&gb_cm_lock);
+	for (i = 0; i < gb_cm_mount_count; i++) {
+		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars,
+			     target_full, full_chars)) {
+			up_write(&gb_cm_lock);
+			st = STATUS_SUCCESS;
+			goto open_root;
+		}
+	}
+	if (gb_cm_mount_count >= GB_CM_MAX_MOUNTS) {
+		up_write(&gb_cm_lock);
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	rc = gb_hive_load(linux_path, &h);
+	if (rc) {
+		up_write(&gb_cm_lock);
+		if (rc == -ENOENT || rc == -ENOTDIR)
+			st = STATUS_OBJECT_NAME_NOT_FOUND;
+		else if (rc == -ENOMEM)
+			st = STATUS_INSUFFICIENT_RESOURCES;
+		else
+			st = STATUS_UNSUCCESSFUL;
+		goto out;
+	}
+	{
+		struct gb_cm_mount *m = &gb_cm_mounts[gb_cm_mount_count++];
+
+		memset(m, 0, sizeof(*m));
+		m->chars = full_chars;
+		memcpy(m->path, target_full, (full_chars + 1) * sizeof(WCHAR));
+		m->hive = h;
+		m->control_set = GB_HCELL_NIL;
+		m->dynamic = true;
+	}
+	up_write(&gb_cm_lock);
+	st = STATUS_SUCCESS;
+
+open_root:
+	if (NT_SUCCESS(st) && out_root_ptr) {
+		HANDLE root_h = NULL;
+
+		st = gb_cm_open_key(NULL, target_full, full_chars, 0, &root_h);
+		if (NT_SUCCESS(st))
+			st = gb_cm_put_handle(out_root_ptr, root_h);
+	}
+out:
+	kfree(linux_path);
+	kfree(nt_file_utf8);
+	kfree(file_raw);
+	kfree(target_full);
+	kfree(target_raw);
+	return st;
+}
+
+NTSTATUS gb_svc_NtLoadKey(const u64 *a)
+{
+	return gb_cm_load_key_common(a[0], a[1], 0);
+}
+
+NTSTATUS gb_svc_NtLoadKey2(const u64 *a)
+{
+	return gb_cm_load_key_common(a[0], a[1], 0);
+}
+
+NTSTATUS gb_svc_NtLoadKeyEx(const u64 *a)
+{
+	return gb_cm_load_key_common(a[0], a[1], a[6]);
+}
+
+NTSTATUS gb_svc_NtLoadKey3(const u64 *a)
+{
+	return gb_cm_load_key_common(a[0], a[1], a[6]);
+}
+
+static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr)
+{
+	WCHAR *target_raw, *target_full;
+	OBJECT_ATTRIBUTES target_oa;
+	size_t t_chars = 0, full_chars = 0, i;
+	NTSTATUS st;
+
+	if (!target_oa_ptr)
+		return STATUS_INVALID_PARAMETER;
+	target_raw = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	target_full = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	if (!target_raw || !target_full) {
+		kfree(target_raw);
+		kfree(target_full);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	st = gb_cm_user_oa(target_oa_ptr, &target_oa, target_raw, &t_chars);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = gb_cm_compose(target_oa.RootDirectory, target_raw, t_chars, target_full, &full_chars);
+	if (!NT_SUCCESS(st))
+		goto out;
+	while (full_chars > 1 && target_full[full_chars - 1] == '\\')
+		full_chars--;
+
+	down_write(&gb_cm_lock);
+	st = STATUS_OBJECT_NAME_NOT_FOUND;
+	for (i = 0; i < gb_cm_mount_count; i++) {
+		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars,
+			     target_full, full_chars)) {
+			if (!gb_cm_mounts[i].dynamic) {
+				st = STATUS_ACCESS_DENIED;
+				break;
+			}
+			gb_hive_free(gb_cm_mounts[i].hive);
+			if (i + 1 < gb_cm_mount_count)
+				memmove(&gb_cm_mounts[i], &gb_cm_mounts[i + 1],
+					(gb_cm_mount_count - i - 1) * sizeof(gb_cm_mounts[0]));
+			gb_cm_mount_count--;
+			st = STATUS_SUCCESS;
+			break;
+		}
+	}
+	up_write(&gb_cm_lock);
+out:
+	kfree(target_full);
+	kfree(target_raw);
+	return st;
+}
+
+NTSTATUS gb_svc_NtUnloadKey(const u64 *a)
+{
+	return gb_cm_unload_key_common(a[0]);
+}
+
+NTSTATUS gb_svc_NtUnloadKey2(const u64 *a)
+{
+	return gb_cm_unload_key_common(a[0]);
+}
+
+NTSTATUS gb_svc_NtUnloadKeyEx(const u64 *a)
+{
+	return gb_cm_unload_key_common(a[0]);
 }
 
 /* ---- Zw* exports for drivers (kernel pointers) ---- */

@@ -629,6 +629,11 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, char *out, s
 	return out[0] == '/';
 }
 
+bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz)
+{
+	return gb_file_nt_to_linux(root_h, nt_path, out, out_sz, NULL, 0);
+}
+
 /* ---- Object Manager Close / Delete ---- */
 
 static void gb_file_free_dir_cache(struct gb_file *f)

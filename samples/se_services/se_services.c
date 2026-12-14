@@ -697,6 +697,162 @@ static void test_process_token_replace_and_handle_ioctl(void)
 	close_handle(custom);
 }
 
+static void test_lowbox_anonymous_and_security_object(void)
+{
+	/* AppContainer SID S-1-15-2-10-20-30-40-50-60-70 */
+	static const uint8_t SID_AC[40] = {
+		1, 8, 0,0,0,0,0,15,
+		2,0,0,0, 10,0,0,0, 20,0,0,0, 30,0,0,0,
+		40,0,0,0, 50,0,0,0, 60,0,0,0, 70,0,0,0
+	};
+	/* Capability SID S-1-15-3-1 */
+	static const uint8_t SID_CAP[16] = {
+		1, 2, 0,0,0,0,0,15, 3,0,0,0, 1,0,0,0
+	};
+	/* Anonymous Logon SID S-1-5-7 */
+	static const uint8_t SID_ANON[12] = {
+		1, 1, 0,0,0,0,0,5, 7,0,0,0
+	};
+	uint64_t a[9];
+	int32_t st;
+	uint64_t th_tok = 0, base_tok = 0, lb_tok = 0, null_tok = 0;
+	uint8_t buf[256];
+	uint32_t ret = 0, val = 0;
+
+	/* 1. NtImpersonateAnonymousToken -> thread token has S-1-5-7 */
+	a[0] = CURRENT_THREAD;
+	st = svc_call("NtImpersonateAnonymousToken", a, 1);
+	CHECK(st == STATUS_SUCCESS, "NtImpersonateAnonymousToken: 0x%x", st);
+
+	a[0] = CURRENT_THREAD;
+	a[1] = 0x0008; /* TOKEN_QUERY */
+	a[2] = 1;      /* OpenAsSelf */
+	a[3] = (uint64_t)(uintptr_t)&th_tok;
+	st = svc_call("NtOpenThreadToken", a, 4);
+	CHECK(st == STATUS_SUCCESS && th_tok != 0, "OpenThreadToken(anon): 0x%x", st);
+
+	memset(buf, 0, sizeof(buf));
+	a[0] = th_tok;
+	a[1] = 1; /* TokenUser */
+	a[2] = (uint64_t)(uintptr_t)buf;
+	a[3] = sizeof(buf);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	uint64_t sid_ptr = *(uint64_t *)buf;
+	CHECK(st == STATUS_SUCCESS && sid_ptr != 0 &&
+	      memcmp((const void *)(uintptr_t)sid_ptr, SID_ANON, sizeof(SID_ANON)) == 0,
+	      "Anonymous token user SID is S-1-5-7: st=0x%x", st);
+	close_handle(th_tok);
+
+	/* Revert impersonation */
+	a[0] = CURRENT_THREAD;
+	a[1] = 5; /* ThreadImpersonationToken */
+	a[2] = (uint64_t)(uintptr_t)&null_tok;
+	a[3] = sizeof(null_tok);
+	st = svc_call("NtSetInformationThread", a, 4);
+	CHECK(st == STATUS_SUCCESS, "Revert anonymous impersonation: 0x%x", st);
+
+	/* 2. NtCreateLowBoxToken + AppContainer metadata queries */
+	a[0] = CURRENT_PROCESS;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&base_tok;
+	st = svc_call("NtOpenProcessToken", a, 3);
+	CHECK(st == STATUS_SUCCESS && base_tok != 0, "OpenProcessToken for LowBox: 0x%x", st);
+
+	struct { uint64_t sid; uint32_t attrs; uint32_t pad; } cap = {
+		(uint64_t)(uintptr_t)SID_CAP, 0x00000004, 0
+	};
+	a[0] = (uint64_t)(uintptr_t)&lb_tok;
+	a[1] = base_tok;
+	a[2] = 0x000F01FF;
+	a[3] = 0; /* OA */
+	a[4] = (uint64_t)(uintptr_t)SID_AC;
+	a[5] = 1; /* CapabilityCount */
+	a[6] = (uint64_t)(uintptr_t)&cap;
+	a[7] = 0; /* HandleCount */
+	a[8] = 0; /* Handles */
+	st = svc_call("NtCreateLowBoxToken", a, 9);
+	CHECK(st == STATUS_SUCCESS && lb_tok != 0, "NtCreateLowBoxToken: 0x%x h=0x%llx",
+	      st, (unsigned long long)lb_tok);
+
+	val = 0;
+	a[0] = lb_tok; a[1] = 29; /* TokenIsAppContainer */
+	a[2] = (uint64_t)(uintptr_t)&val; a[3] = sizeof(val); a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && val == 1, "TokenIsAppContainer == 1: st=0x%x val=%u", st, val);
+
+	memset(buf, 0, sizeof(buf));
+	a[1] = 31; /* TokenAppContainerSid */
+	a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+	st = svc_call("NtQueryInformationToken", a, 5);
+	sid_ptr = *(uint64_t *)buf;
+	CHECK(st == STATUS_SUCCESS && sid_ptr != 0 &&
+	      memcmp((const void *)(uintptr_t)sid_ptr, SID_AC, sizeof(SID_AC)) == 0,
+	      "TokenAppContainerSid matches: st=0x%x", st);
+
+	memset(buf, 0, sizeof(buf));
+	a[1] = 30; /* TokenCapabilities */
+	a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && *(uint32_t *)buf == 1,
+	      "TokenCapabilities count == 1: st=0x%x cnt=%u", st, *(uint32_t *)buf);
+
+	val = 0;
+	a[1] = 32; /* TokenAppContainerNumber */
+	a[2] = (uint64_t)(uintptr_t)&val; a[3] = sizeof(val);
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_SUCCESS && val > 0, "TokenAppContainerNumber > 0: st=0x%x val=%u", st, val);
+
+	close_handle(lb_tok);
+	close_handle(base_tok);
+
+	/* 3. NtQuerySecurityObject + NtSetSecurityObject round-trip on an Event */
+	uint64_t ev = 0;
+	a[0] = (uint64_t)(uintptr_t)&ev; a[1] = 0x001F0003; a[2] = 0; a[3] = 1; a[4] = 0;
+	st = svc_call("NtCreateEvent", a, 5);
+	CHECK(st == STATUS_SUCCESS && ev != 0, "NtCreateEvent for SD test: 0x%x", st);
+
+	ret = 0;
+	a[0] = ev; a[1] = 0x7; a[2] = 0; a[3] = 0; a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQuerySecurityObject", a, 5);
+	CHECK(st == STATUS_BUFFER_TOO_SMALL && ret >= 20,
+	      "NtQuerySecurityObject size probe: st=0x%x ret=%u", st, ret);
+
+	memset(buf, 0, sizeof(buf));
+	a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+	st = svc_call("NtQuerySecurityObject", a, 5);
+	CHECK(st == STATUS_SUCCESS && buf[0] == 1 && (*(uint16_t *)(buf + 2) & 0x8000) != 0,
+	      "NtQuerySecurityObject default SD valid: st=0x%x rev=%u ctrl=0x%x",
+	      st, buf[0], *(uint16_t *)(buf + 2));
+
+	/* Set a custom self-relative SD with owner SID_EVERYONE */
+	uint8_t custom_sd[64];
+	memset(custom_sd, 0, sizeof(custom_sd));
+	custom_sd[0] = 1;
+	*(uint16_t *)(custom_sd + 2) = 0x8000; /* SE_SELF_RELATIVE */
+	*(uint32_t *)(custom_sd + 4) = 20;     /* Owner offset */
+	memcpy(custom_sd + 20, SID_EVERYONE, sizeof(SID_EVERYONE));
+	a[0] = ev; a[1] = 0x1; a[2] = (uint64_t)(uintptr_t)custom_sd;
+	st = svc_call("NtSetSecurityObject", a, 3);
+	CHECK(st == STATUS_SUCCESS, "NtSetSecurityObject: 0x%x", st);
+
+	memset(buf, 0, sizeof(buf));
+	a[0] = ev; a[1] = 0x1; a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQuerySecurityObject", a, 5);
+	uint32_t own_off = *(uint32_t *)(buf + 4);
+	CHECK(st == STATUS_SUCCESS && own_off >= 20 && own_off + sizeof(SID_EVERYONE) <= ret &&
+	      memcmp(buf + own_off, SID_EVERYONE, sizeof(SID_EVERYONE)) == 0,
+	      "NtQuerySecurityObject reads back set owner SID: st=0x%x off=%u", st, own_off);
+	close_handle(ev);
+
+	/* 4. NtSetUuidSeed */
+	uint8_t seed[6] = { 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC };
+	a[0] = (uint64_t)(uintptr_t)seed;
+	st = svc_call("NtSetUuidSeed", a, 1);
+	CHECK(st == STATUS_SUCCESS, "NtSetUuidSeed: 0x%x", st);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -710,6 +866,7 @@ int main(void)
 	test_privileges_groups_filter_compare();
 	test_access_check();
 	test_process_token_replace_and_handle_ioctl();
+	test_lowbox_anonymous_and_security_object();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);

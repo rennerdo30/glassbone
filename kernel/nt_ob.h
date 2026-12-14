@@ -121,6 +121,10 @@ NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 			POBJECT_TYPE type, ULONG extra_attributes);
 
+/* Per-object self-relative security descriptor storage */
+NTSTATUS gb_ob_set_security_desc(PVOID object, const u8 *sd, u32 len);
+NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len);
+
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;
 extern POBJECT_TYPE gb_ob_symlink_type;

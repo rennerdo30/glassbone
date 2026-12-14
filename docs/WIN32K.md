@@ -188,6 +188,42 @@ the real drivers of the set.
    `NtUserLoadUserApiHook -> uxtheme.dll -> 1` + `\Sessions\1\Windows\ThemeSection`, live rootless
    KDE Plasma Wayland capture of modern Windows 11 visual styles in unmodified `winver.exe` and
    `charmap.exe`, and clean `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel warnings/oopses).
-9. **Next** — `StateRepository` / `AppContainer` profile storage + `NtImpersonateAnonymousToken` so
-   unmodified `winlogon.exe` completes native `fontdrvhost.exe` + `UXInit.dll` spawn end-to-end,
-   and real WDDM hardware D3D11 + `dwm.exe` swapchain integration.
+9. **Done** — Ring-0 AppContainer/LowBox security & dynamic profile hives + native Ring-0 WDDM
+   D3D11 rendering, swapchain presentation, and `dwm.exe` compositor bring-up with zero user-mode
+   graphics bridges. Implemented Ring-0 `NtCreateLowBoxToken`, `NtImpersonateAnonymousToken`,
+   `NtAccessCheckByTypeResultList*`, `NtQuerySecurityObject`/`NtSetSecurityObject` (per-object
+   self-relative SDs in `kernel/nt_ob.c`), `NtSetUuidSeed`, shadow directory lookup in
+   `NtCreateDirectoryObjectEx`, `NtFilterToken` restricted-SID retention, complete
+   `NtQueryInformationToken`/`SeQueryInformationToken`/`NtSetInformationToken` AppContainer &
+   LowBox classes (`kernel/nt_se.c`), `PS_ATTRIBUTE_SECURITY_CAPABILITIES` kernel-token attachment
+   (`crates/gbexec/src/nt_syscalls.rs`), dynamic `NtLoadKey*`/`NtUnloadKey*` hive mount/unmount
+   with `HKU\S-1-5-18 -> .DEFAULT` aliasing (`kernel/nt_cm.c`), and kernel namespace directories
+   (`\RPC Control`, `\DriverStore\Nodes`, `\Sessions\{0,1}\AppContainerNamedObjects`,
+   `\Sessions\BNOLINKS`). For Ring-0 WDDM D3D11 & `dwm.exe`: backed `MmAllocatePagesForMdlEx`
+   with `shmem_file_setup` + `vmap` + exact PFN arrays and implemented `UserMode`
+   `MmMapLockedPagesSpecifyCache`/`MmUnmapLockedPages` (`vm_mmap`/`vm_munmap`), wired
+   `ZwAllocateVirtualMemoryEx` to user VMAs, isolated per-adapter display registry keys
+   (`\0000`/`\0001`), backed `KeQueryPriorityThread`/`KeSetPriorityThread`/`KeSetBasePriorityThread`
+   by real `KTHREAD.Priority`/`BasePriority` (unblocking `dxgmms2.sys` `VidSchWorkerThread`),
+   tracked active DPC context for `KeIsExecutingDpc`, enabled SMAP `STAC`/`CLAC` across
+   `KeStackAttachProcess`/`KeUnstackDetachProcess` and `ProbeForRead`/`ProbeForWrite`/wait exports
+   (`kernel/win64_call.S`, `kernel/nt_exports.c`, `kernel/win_fpu.c`), added bounds-checked
+   `copy_from_kernel_nofault` PE `.rsrc` parsing (`kernel/nt_win32k_rt.c`), and gated legacy
+   `gbexec` `d3dkmt` off whenever kernel `win32k.sys` is active. Verified live on Linux 7.3.8:
+   0 kmod/modpost/objtool/BTF warnings, `cargo fmt --all -- --check`,
+   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (94/94),
+   13/13 `samples/*_services` kernel suites (62/62 `se_services`, `NtLoadKey`/`NtUnloadKey` +
+   `S-1-5-18` in `cm_services`), 2x consecutive live 7/7 Windows 11 service chains (`DcomLaunch`,
+   `PlugPlay`, `Power`, `RpcEptMapper`, `RpcSs`, `Themes`, `ProfSvc` — all `4  RUNNING`),
+   unmodified `winlogon.exe` natively spawning `fontdrvhost.exe` (UMFD) with a Ring-0 LowBox token,
+   unmodified `dxgi.dll` + `d3d11.dll` + `d3d10warp.dll` over real Ring-0 `dxgkrnl.sys` +
+   `dxgmms2.sys` + `BasicRender.sys` + `BasicDisplay.sys` + `cdd.dll` enumerating `\\.\DISPLAY1`
+   (`1280x720`), passing both `WARP` and `HARDWARE` D3D11 11.0 offscreen render + staging readback
+   (`RGBA=(64,128,192,255)`), active-desktop `IDXGISwapChain::Present(0, 0) -> S_OK` with exact
+   `ScreenDC` pixel verification (`RGB(31,140,230)`) and live KDE Plasma Wayland presentation
+   (`nonzero_pixels=352000`), unmodified `dwm.exe` (`Window Manager\DWM-1`) passing `NtAccessCheck`,
+   `NtUserRegisterSessionPort -> 1`, and `NtDCompositionCreateConnection -> 0x0`, and clean
+   `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel warnings/oopses).
+10. **Next** — Hardware GPU WDDM miniport (`virtio-gpu` / Vulkan / Venus behind real `dxgkrnl.sys`
+    DDI), full `dwm.exe` + `dwmcore.dll` desktop composition & `StateRepository` AppX package
+    store, and seamless `winlogon.exe` -> `userinit.exe` / `explorer.exe` session lifecycle.

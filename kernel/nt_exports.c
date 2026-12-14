@@ -13,6 +13,7 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/pagemap.h>
+#include <linux/shmem_fs.h>
 #include <linux/highmem.h>
 #include <linux/string.h>
 #include <linux/spinlock.h>
@@ -183,7 +184,10 @@ struct gb_mdl_ext {
 	struct page    **pages;
 	unsigned long    nr_pages;
 	void            *vmap_base;
+	struct file     *shmem_file;
+	size_t           shmem_size;
 	bool             user_pinned;
+	bool             shmem_backed;
 	bool             vmapped;
 };
 
@@ -2125,13 +2129,23 @@ static void NTAPI nt_MmUnmapLockedPages(PVOID base_addr, PMDL mdl)
 	void *vmap_base = NULL;
 	unsigned long flags;
 
-	(void)base_addr;
 	if (!mdl)
 		return;
 
+	/* User-mode MDL unmap (from MmMapLockedPagesSpecifyCache(UserMode)) */
+	if (base_addr && !gb_is_kernel_va((unsigned long)base_addr) && current->mm) {
+		size_t map_len = PAGE_ALIGN((size_t)mdl->ByteOffset + (size_t)mdl->ByteCount);
+
+		if (map_len > 0) {
+			vm_munmap((unsigned long)base_addr & PAGE_MASK, map_len);
+			gb_uac_restore_if_active();
+		}
+		return;
+	}
+
 	spin_lock_irqsave(&gb_mdl_lock, flags);
 	ext = gb_mdl_ext_find_locked(mdl);
-	if (ext && ext->vmapped) {
+	if (ext && ext->vmapped && !ext->shmem_backed) {
 		vmap_base = ext->vmap_base;
 		ext->vmap_base = NULL;
 		ext->vmapped = false;
@@ -2175,9 +2189,34 @@ static void NTAPI nt_MmUnlockPages(PMDL mdl)
 	mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
 }
 
+static void gb_mdl_release_shmem(struct gb_mdl_ext *ext)
+{
+	unsigned long i;
+
+	if (ext->vmapped && ext->vmap_base) {
+		vunmap(ext->vmap_base);
+		ext->vmap_base = NULL;
+		ext->vmapped = false;
+	}
+	if (ext->shmem_backed && ext->pages) {
+		for (i = 0; i < ext->nr_pages; i++)
+			if (ext->pages[i])
+				put_page(ext->pages[i]);
+		kvfree(ext->pages);
+		ext->pages = NULL;
+		ext->nr_pages = 0;
+		ext->shmem_backed = false;
+	}
+	if (ext->shmem_file) {
+		fput(ext->shmem_file);
+		ext->shmem_file = NULL;
+		ext->shmem_size = 0;
+	}
+}
+
 static void NTAPI nt_IoFreeMdl(PMDL mdl)
 {
-	struct gb_mdl_ext *ext, *tmp;
+	struct gb_mdl_ext *ext, *tmp, *found_ext = NULL;
 	struct gb_alloc_mdl *am, *am_tmp;
 	bool owned = false;
 	unsigned long flags;
@@ -2191,7 +2230,7 @@ static void NTAPI nt_IoFreeMdl(PMDL mdl)
 	list_for_each_entry_safe(ext, tmp, &gb_mdl_exts, list) {
 		if (ext->mdl == mdl) {
 			list_del(&ext->list);
-			kfree(ext);
+			found_ext = ext;
 			break;
 		}
 	}
@@ -2204,6 +2243,10 @@ static void NTAPI nt_IoFreeMdl(PMDL mdl)
 		}
 	}
 	spin_unlock_irqrestore(&gb_mdl_lock, flags);
+	if (found_ext) {
+		gb_mdl_release_shmem(found_ext);
+		kfree(found_ext);
+	}
 	if (owned)
 		kvfree(mdl);
 }
@@ -2297,17 +2340,46 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 	struct gb_mdl_ext *ext;
 	struct page **pages = NULL;
 	unsigned long nr_pages = 0;
+	struct file *shmem_f = NULL;
+	size_t shmem_sz = 0;
 	void *mapped;
 	unsigned long flags;
 
-	(void)access_mode;
 	(void)cache_type;
-	(void)requested_addr;
 	(void)bugcheck_on_fail;
 	(void)priority;
 
 	if (!mdl)
 		return NULL;
+
+	/* UserMode mapping (e.g. dxgmms2 Lock2 / WARP CPU-visible allocations) */
+	if (access_mode == UserMode && current->mm) {
+		unsigned long hint = (unsigned long)requested_addr & PAGE_MASK;
+		unsigned long uva;
+
+		spin_lock_irqsave(&gb_mdl_lock, flags);
+		ext = gb_mdl_ext_find_locked(mdl);
+		if (ext && ext->shmem_file && ext->shmem_size > 0) {
+			shmem_f = get_file(ext->shmem_file);
+			shmem_sz = ext->shmem_size;
+		}
+		spin_unlock_irqrestore(&gb_mdl_lock, flags);
+
+		if (shmem_f) {
+			uva = vm_mmap(shmem_f, hint, shmem_sz,
+				      PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+			fput(shmem_f);
+			gb_uac_restore_if_active();
+			if (IS_ERR_VALUE(uva))
+				return NULL;
+			return (PVOID)(uva + mdl->ByteOffset);
+		}
+		/* Already a user VA belonging to the calling process */
+		if (mdl->StartVa && !gb_is_kernel_va((unsigned long)mdl->StartVa))
+			return (u8 *)mdl->StartVa + mdl->ByteOffset;
+		return NULL;
+	}
+
 	if (mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA)
 		return mdl->MappedSystemVa;
 
@@ -3237,16 +3309,21 @@ static NTSTATUS NTAPI nt_ExDeleteResourceLite(PERESOURCE res)
 }
 
 /* DPCs and Timers */
+static struct task_struct *gb_dpc_active_task;
+
 static void gb_dpc_work_fn(struct work_struct *w)
 {
 	struct gb_dpc_work_item *item = container_of(w, struct gb_dpc_work_item, work);
 
-	if (item->routine && !gb_ke_is_unloading())
+	if (item->routine && !gb_ke_is_unloading()) {
+		WRITE_ONCE(gb_dpc_active_task, current);
 		gb_win64_call4(item->routine,
 			       (u64)(uintptr_t)item->dpc,
 			       (u64)(uintptr_t)item->ctx,
 			       (u64)(uintptr_t)item->arg1,
 			       (u64)(uintptr_t)item->arg2);
+		WRITE_ONCE(gb_dpc_active_task, NULL);
+	}
 	kfree(item);
 }
 
@@ -3290,12 +3367,15 @@ static void gb_timer_dpc_work_fn(struct work_struct *w)
 	struct gb_timer_entry *te = container_of(w, struct gb_timer_entry, dpc_work);
 	PKDPC dpc = te->dpc;
 
-	if (dpc && dpc->DeferredRoutine && !gb_ke_is_unloading())
+	if (dpc && dpc->DeferredRoutine && !gb_ke_is_unloading()) {
+		WRITE_ONCE(gb_dpc_active_task, current);
 		gb_win64_call4(dpc->DeferredRoutine,
 			       (u64)(uintptr_t)dpc,
 			       (u64)(uintptr_t)dpc->DeferredContext,
 			       (u64)(uintptr_t)dpc->SystemArgument1,
 			       (u64)(uintptr_t)dpc->SystemArgument2);
+		WRITE_ONCE(gb_dpc_active_task, NULL);
+	}
 }
 
 static void gb_linux_timer_cb(struct timer_list *t)
@@ -3492,6 +3572,7 @@ static NTSTATUS NTAPI nt_KeWaitForSingleObject(PVOID object,
 	st = gb_ke_wait(1, &object, WaitAny, wait_mode, alertable != 0,
 			timeout ? &timeout->QuadPart : NULL);
 	gb_maybe_terminate_stopping_kthread(st);
+	gb_uac_restore_if_active();
 	return st;
 }
 
@@ -3531,6 +3612,7 @@ static NTSTATUS NTAPI nt_KeWaitForMultipleObjects(ULONG count,
 	st = gb_ke_wait(count, objects, wait_type, wait_mode, alertable != 0,
 			timeout ? &timeout->QuadPart : NULL);
 	gb_maybe_terminate_stopping_kthread(st);
+	gb_uac_restore_if_active();
 	return st;
 }
 
@@ -7709,7 +7791,8 @@ static void NTAPI nt_KeStallExecutionProcessor(ULONG microsecs)
 
 static BOOLEAN NTAPI nt_KeIsExecutingDpc(void)
 {
-	return (in_softirq() || in_interrupt()) ? 1 : 0;
+	return (READ_ONCE(gb_dpc_active_task) == current ||
+		in_softirq() || in_interrupt()) ? 1 : 0;
 }
 
 static void NTAPI nt_KeFlushQueuedDpcs(void)
@@ -7749,9 +7832,19 @@ static void NTAPI nt_KeBugCheck(ULONG code)
 
 static KPRIORITY NTAPI nt_KeSetPriorityThread(PETHREAD thread, KPRIORITY priority)
 {
-	(void)thread;
-	(void)priority;
-	return 8;
+	s8 *prio_p;
+	KPRIORITY old;
+
+	if (!thread)
+		return 8;
+	prio_p = (s8 *)gb_ps_field(thread, gb_ps_layout.kthread_priority);
+	old = (KPRIORITY)READ_ONCE(*prio_p);
+	if (priority < 0)
+		priority = 0;
+	else if (priority > 31)
+		priority = 31;
+	WRITE_ONCE(*prio_p, (s8)priority);
+	return old;
 }
 
 static KPROCESSOR_MODE NTAPI nt_ExGetPreviousMode(void)
@@ -7802,6 +7895,23 @@ static BOOLEAN NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_t
  * reports) and, for kernel threads, the Linux address space. The caller's
  * KAPC_STATE keeps the previous process, as Windows saves the old state there.
  */
+bool gb_ke_attach_uac_active(void)
+{
+	struct gb_attach_frame *af;
+	unsigned long flags;
+	bool active = false;
+
+	spin_lock_irqsave(&gb_attach_lock, flags);
+	list_for_each_entry(af, &gb_attach_frames, list) {
+		if (af->caller == current && af->target_mm) {
+			active = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_attach_lock, flags);
+	return active;
+}
+
 static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 {
 	PETHREAD thread = gb_ps_current_thread();
@@ -7863,6 +7973,9 @@ static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 	spin_lock_irqsave(&gb_attach_lock, flags);
 	list_add(&af->list, &gb_attach_frames);
 	spin_unlock_irqrestore(&gb_attach_lock, flags);
+
+	if (af->target_mm)
+		gb_uac_rearm();
 }
 
 static void gb_ke_detach_common(PKAPC_STATE apc_state)
@@ -7898,6 +8011,8 @@ static void gb_ke_detach_common(PKAPC_STATE apc_state)
 	gb_ps_set_thread_apc_process(gb_ps_current_thread(), restore_proc);
 	if (apc_state)
 		apc_state->Process = NULL;
+	gb_uac_clear();
+	gb_uac_restore_if_active();
 }
 
 static void NTAPI nt_KeStackAttachProcess(PEPROCESS process, PKAPC_STATE apc_state)
@@ -7918,14 +8033,17 @@ static void NTAPI nt_ProbeForRead(const void *addr, SIZE_T len, ULONG alignment)
 {
 	unsigned long start = (unsigned long)addr;
 
-	if (len == 0)
+	if (len == 0) {
+		gb_uac_restore_if_active();
 		return;
+	}
 	if (alignment > 1 && (start & (alignment - 1)))
 		pr_warn_ratelimited("glassbone: ProbeForRead misaligned %p (align=%u)\n",
 				    addr, alignment);
 	if (start + len < start || start + len > gb_mm_user_probe_address)
 		pr_warn_ratelimited("glassbone: ProbeForRead out-of-range %p+%zu\n",
 				    addr, (size_t)len);
+	gb_uac_restore_if_active();
 }
 
 static void NTAPI nt_ProbeForWrite(PVOID addr, SIZE_T len, ULONG alignment)
@@ -11495,6 +11613,20 @@ static BOOLEAN NTAPI nt_MmIsIoSpaceActive(PHYSICAL_ADDRESS start, SIZE_T num_byt
 	return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+static inline struct file *gb_exp_shmem_setup(const char *name, loff_t size)
+{
+	vma_flags_t flags = { };
+
+	return shmem_file_setup(name, size, flags);
+}
+#else
+static inline struct file *gb_exp_shmem_setup(const char *name, loff_t size)
+{
+	return shmem_file_setup(name, size, 0);
+}
+#endif
+
 static PMDL NTAPI nt_MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS low,
 					     PHYSICAL_ADDRESS high,
 					     PHYSICAL_ADDRESS skip,
@@ -11605,33 +11737,124 @@ static PMDL NTAPI nt_MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS low,
 					     ULONG cache_type,
 					     ULONG flags)
 {
-	void *buf;
+	size_t aligned_sz;
+	unsigned long nr_pages, i;
+	struct file *shmem_f;
+	struct page **pages;
+	void *vmap_va;
 	PMDL mdl;
+	struct gb_mdl_ext *ext;
+	unsigned long irqf;
 
 	(void)low;
 	(void)high;
 	(void)skip;
 	(void)cache_type;
 	(void)flags;
-	if (total_bytes == 0 || total_bytes > (64UL * 1024UL * 1024UL))
+	if (total_bytes == 0 || total_bytes > (256UL * 1024UL * 1024UL))
 		return NULL;
-	buf = gb_pool_alloc_common(total_bytes, 0x67506D4DU, true);
-	if (!buf)
+
+	aligned_sz = PAGE_ALIGN(total_bytes);
+	nr_pages = aligned_sz >> PAGE_SHIFT;
+	shmem_f = gb_exp_shmem_setup("gb_mdl_pages", aligned_sz);
+	if (IS_ERR(shmem_f))
 		return NULL;
-	mdl = nt_IoAllocateMdl(buf, (ULONG)total_bytes, 0, 0, NULL);
-	if (!mdl) {
-		nt_ExFreePool(buf);
+
+	pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		fput(shmem_f);
 		return NULL;
 	}
-	mdl->MappedSystemVa = buf;
-	mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+	for (i = 0; i < nr_pages; i++) {
+		struct page *pg = shmem_read_mapping_page(file_inode(shmem_f)->i_mapping, i);
+
+		if (IS_ERR(pg)) {
+			while (i-- > 0)
+				put_page(pages[i]);
+			kvfree(pages);
+			fput(shmem_f);
+			return NULL;
+		}
+		pages[i] = pg;
+	}
+
+	vmap_va = vmap(pages, (unsigned int)nr_pages, VM_MAP, PAGE_KERNEL);
+	if (!vmap_va) {
+		for (i = 0; i < nr_pages; i++)
+			put_page(pages[i]);
+		kvfree(pages);
+		fput(shmem_f);
+		return NULL;
+	}
+
+	mdl = nt_IoAllocateMdl(vmap_va, (ULONG)aligned_sz, 0, 0, NULL);
+	if (!mdl) {
+		vunmap(vmap_va);
+		for (i = 0; i < nr_pages; i++)
+			put_page(pages[i]);
+		kvfree(pages);
+		fput(shmem_f);
+		return NULL;
+	}
+	/* Populate exact PFN array after MDL header */
+	{
+		ULONG_PTR *pfns = (ULONG_PTR *)(mdl + 1);
+
+		for (i = 0; i < nr_pages; i++)
+			pfns[i] = page_to_pfn(pages[i]);
+	}
+	mdl->MappedSystemVa = vmap_va;
+	mdl->MdlFlags = MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+
+	ext = kzalloc(sizeof(*ext), GFP_KERNEL);
+	if (!ext) {
+		nt_IoFreeMdl(mdl);
+		vunmap(vmap_va);
+		for (i = 0; i < nr_pages; i++)
+			put_page(pages[i]);
+		kvfree(pages);
+		fput(shmem_f);
+		return NULL;
+	}
+	ext->mdl = mdl;
+	ext->pages = pages;
+	ext->nr_pages = nr_pages;
+	ext->vmap_base = vmap_va;
+	ext->shmem_file = shmem_f;
+	ext->shmem_size = aligned_sz;
+	ext->shmem_backed = true;
+	ext->vmapped = true;
+
+	spin_lock_irqsave(&gb_mdl_lock, irqf);
+	list_add(&ext->list, &gb_mdl_exts);
+	spin_unlock_irqrestore(&gb_mdl_lock, irqf);
 	return mdl;
 }
 
 static void NTAPI nt_MmFreePagesFromMdl(PMDL mdl)
 {
+	struct gb_mdl_ext *ext, *tmp, *found = NULL;
+	unsigned long flags;
+
 	if (!mdl)
 		return;
+	spin_lock_irqsave(&gb_mdl_lock, flags);
+	list_for_each_entry_safe(ext, tmp, &gb_mdl_exts, list) {
+		if (ext->mdl == mdl && ext->shmem_backed) {
+			list_del(&ext->list);
+			found = ext;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_mdl_lock, flags);
+	if (found) {
+		gb_mdl_release_shmem(found);
+		kfree(found);
+		mdl->StartVa = NULL;
+		mdl->MappedSystemVa = NULL;
+		mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED);
+		return;
+	}
 	if (mdl->StartVa) {
 		nt_ExFreePool((u8 *)mdl->StartVa + mdl->ByteOffset);
 		mdl->StartVa = NULL;
@@ -12113,6 +12336,17 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 	return STATUS_SUCCESS;
 }
 
+NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h,
+					  PVOID *base_addr,
+					  ULONG_PTR zero_bits,
+					  PSIZE_T region_sz,
+					  ULONG alloc_type,
+					  ULONG protect)
+{
+	return nt_ZwAllocateVirtualMemory(proc_h, base_addr, zero_bits,
+					   region_sz, alloc_type, protect);
+}
+
 static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 					     PVOID *base_addr,
 					     PSIZE_T region_sz,
@@ -12126,6 +12360,7 @@ static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 		} else if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm &&
 			   (free_type & 0x8000U) && region_sz && *region_sz) {
 			vm_munmap(addr & PAGE_MASK, PAGE_ALIGN(*region_sz));
+			gb_uac_restore_if_active();
 		}
 		*base_addr = NULL;
 	}
@@ -14291,6 +14526,34 @@ static NTSTATUS NTAPI nt_IoGetDeviceInterfaces(PVOID iface_guid, PDEVICE_OBJECT 
 	return STATUS_SUCCESS;
 }
 
+static DEFINE_SPINLOCK(gb_display_pdo_lock);
+static PDEVICE_OBJECT gb_display_pdos[16];
+static u32 gb_display_pdo_count;
+
+static u32 gb_display_pdo_index(PDEVICE_OBJECT dev)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (!dev)
+		return 0;
+	spin_lock_irqsave(&gb_display_pdo_lock, flags);
+	for (i = 0; i < gb_display_pdo_count; i++) {
+		if (gb_display_pdos[i] == dev) {
+			spin_unlock_irqrestore(&gb_display_pdo_lock, flags);
+			return i;
+		}
+	}
+	if (gb_display_pdo_count < ARRAY_SIZE(gb_display_pdos)) {
+		i = gb_display_pdo_count++;
+		gb_display_pdos[i] = dev;
+	} else {
+		i = 0;
+	}
+	spin_unlock_irqrestore(&gb_display_pdo_lock, flags);
+	return i;
+}
+
 static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULONG buf_len,
 					     PVOID buf, PULONG res_len)
 {
@@ -14358,14 +14621,18 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 				: "{4d36e968-e325-11ce-bfc1-08002be10318}";
 		break;
 	case 7: /* DevicePropertyDriverKeyName */
-		if (gb_input_device_kind(dev) == 1)
+		if (gb_input_device_kind(dev) == 1) {
 			str = "{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000";
-		else if (gb_input_device_kind(dev) == 2)
+		} else if (gb_input_device_kind(dev) == 2) {
 			str = "{4d36e96b-e325-11ce-bfc1-08002be10318}\\0000";
-		else
-			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
-				? "{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"
-				: "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+		} else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))) {
+			str = "{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
+		} else {
+			snprintf(ascii, sizeof(ascii),
+				 "{4d36e968-e325-11ce-bfc1-08002be10318}\\%04u",
+				 gb_display_pdo_index(dev));
+			str = ascii;
+		}
 		break;
 	case 8: /* DevicePropertyManufacturer */
 		str = "Microsoft";
@@ -14684,9 +14951,15 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 		else
 			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\Default_Monitor\\0000\\Device Parameters";
 	} else if (key_type & 2) {
-		path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+		snprintf(hwids, sizeof(hwids),
+			 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\%04u",
+			 gb_display_pdo_index(dev));
+		path = hwids;
 	} else {
-		path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\GraphicsDrivers";
+		snprintf(hwids, sizeof(hwids),
+			 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_DISP\\%04u\\Device Parameters",
+			 gb_display_pdo_index(dev));
+		path = hwids;
 	}
 
 	st = gb_cm_open_or_create_path(path, reg_h);
@@ -15806,15 +16079,30 @@ static LONG NTAPI nt_KeReadStateSemaphore(PVOID sem)
 
 static LONG NTAPI nt_KeQueryPriorityThread(PETHREAD thread)
 {
-	(void)thread;
-	return 8; /* Normal priority */
+	if (!thread)
+		return 8;
+	return (LONG)READ_ONCE(*(s8 *)gb_ps_field(thread, gb_ps_layout.kthread_priority));
 }
 
 static LONG NTAPI nt_KeSetBasePriorityThread(PETHREAD thread, LONG inc)
 {
-	(void)thread;
-	(void)inc;
-	return 0;
+	s8 *base_p;
+	s8 *prio_p;
+	LONG old_base, new_base;
+
+	if (!thread)
+		return 0;
+	base_p = (s8 *)gb_ps_field(thread, gb_ps_layout.kthread_base_priority);
+	prio_p = (s8 *)gb_ps_field(thread, gb_ps_layout.kthread_priority);
+	old_base = (LONG)READ_ONCE(*base_p);
+	new_base = 8 + inc;
+	if (new_base < 1)
+		new_base = 1;
+	else if (new_base > 31)
+		new_base = 31;
+	WRITE_ONCE(*base_p, (s8)new_base);
+	WRITE_ONCE(*prio_p, (s8)new_base);
+	return old_base - 8;
 }
 
 static USHORT NTAPI nt_KeGetCurrentNodeNumber(void)
@@ -20979,13 +21267,25 @@ void gb_nt_exports_exit(void)
 
 		list_for_each_entry_safe(me, me_tmp, &dead_mdl_exts, list) {
 			list_del(&me->list);
-			if (me->vmapped && me->vmap_base)
-				vunmap(me->vmap_base);
-			if (me->user_pinned && me->pages) {
-				unpin_user_pages(me->pages, me->nr_pages);
-				kvfree(me->pages);
+			if (me->shmem_backed) {
+				gb_mdl_release_shmem(me);
+			} else {
+				if (me->vmapped && me->vmap_base)
+					vunmap(me->vmap_base);
+				if (me->user_pinned && me->pages) {
+					unpin_user_pages(me->pages, me->nr_pages);
+					kvfree(me->pages);
+				}
 			}
 			kfree(me);
+		}
+		{
+			unsigned long dflags;
+
+			spin_lock_irqsave(&gb_display_pdo_lock, dflags);
+			gb_display_pdo_count = 0;
+			memset(gb_display_pdos, 0, sizeof(gb_display_pdos));
+			spin_unlock_irqrestore(&gb_display_pdo_lock, dflags);
 		}
 		list_for_each_entry_safe(am, am_tmp, &dead_alloc_mdls, list) {
 			list_del(&am->list);

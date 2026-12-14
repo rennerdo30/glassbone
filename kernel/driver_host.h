@@ -125,6 +125,8 @@ void gb_local_unwind_run(PVOID target_frame, PVOID target_ip, PVOID return_ip, u
 u64 gb_win64_call2_catch_raw(void *fn, u64 a1, u64 a2, u64 save[8]);
 void __noreturn gb_win64_bugcheck_unwind_raw(const u64 save[8], u64 retval);
 void gb_uac_rearm(void);
+void gb_uac_clear(void);
+bool gb_ke_attach_uac_active(void);
 
 /* Calls into Windows code with its FPU context set up (win_fpu.c) */
 u64 gb_win64_call4(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);

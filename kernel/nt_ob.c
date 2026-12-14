@@ -105,6 +105,8 @@ struct gb_ob_object {
 	struct gb_ob_object   *parent;        /* directory holding the name */
 	struct gb_ob_name_info name_info;
 	WCHAR                 *name_buf;
+	u8                    *sd_buf;
+	u32                    sd_len;
 	ULONG                  attributes;
 	bool                   inserted;
 	u8                     header[GB_OB_HEADER_SIZE] __aligned(16);
@@ -112,7 +114,8 @@ struct gb_ob_object {
 };
 
 struct gb_ob_dir {                /* body of a Directory */
-	struct list_head entries;
+	struct list_head     entries;
+	struct gb_ob_object *shadow;
 };
 
 struct gb_ob_symlink {            /* body of a SymbolicLink */
@@ -269,8 +272,57 @@ static void gb_ob_free_rcu(struct rcu_head *head)
 {
 	struct gb_ob_object *o = container_of(head, struct gb_ob_object, rcu);
 
+	kfree(o->sd_buf);
 	kfree(o->name_buf);
 	kfree(o);
+}
+
+NTSTATUS gb_ob_set_security_desc(PVOID object, const u8 *sd, u32 len)
+{
+	struct gb_ob_object *o;
+	u8 *copy = NULL, *old;
+	unsigned long flags;
+
+	if (!object || !gb_ob_is_object(object) || gb_ob_is_ps(object))
+		return STATUS_SUCCESS;
+	if (sd && len > 0) {
+		copy = kmemdup(sd, len, GFP_KERNEL);
+		if (!copy)
+			return STATUS_NO_MEMORY;
+	}
+	o = gb_ob_of(object);
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	old = o->sd_buf;
+	o->sd_buf = copy;
+	o->sd_len = copy ? len : 0;
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	kfree(old);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len)
+{
+	struct gb_ob_object *o;
+	u8 *copy = NULL;
+	u32 len = 0;
+	unsigned long flags;
+
+	*out_sd = NULL;
+	*out_len = 0;
+	if (!object || !gb_ob_is_object(object) || gb_ob_is_ps(object))
+		return STATUS_SUCCESS;
+	o = gb_ob_of(object);
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	if (o->sd_buf && o->sd_len > 0) {
+		len = o->sd_len;
+		copy = kmemdup(o->sd_buf, len, GFP_ATOMIC);
+	}
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	if (len > 0 && !copy)
+		return STATUS_NO_MEMORY;
+	*out_sd = copy;
+	*out_len = len;
+	return STATUS_SUCCESS;
 }
 
 static void gb_ob_delete_now(struct gb_ob_object *o)
@@ -352,9 +404,9 @@ static bool gb_ob_name_eq(const UNICODE_STRING *a, const WCHAR *b, size_t b_char
 	return true;
 }
 
-/* Directory entry by name; gb_ob_lock held. */
-static struct gb_ob_object *gb_ob_dir_find_locked(struct gb_ob_object *dir, const WCHAR *name,
-						  size_t chars, bool ci)
+/* Directory entry by name (local directory only); gb_ob_lock held. */
+static struct gb_ob_object *gb_ob_dir_find_local_locked(struct gb_ob_object *dir, const WCHAR *name,
+							size_t chars, bool ci)
 {
 	struct gb_ob_dir *d = (struct gb_ob_dir *)dir->body;
 	struct gb_ob_object *o;
@@ -362,6 +414,23 @@ static struct gb_ob_object *gb_ob_dir_find_locked(struct gb_ob_object *dir, cons
 	list_for_each_entry(o, &d->entries, dir_link) {
 		if (gb_ob_name_eq(&o->name_info.Name, name, chars, ci))
 			return o;
+	}
+	return NULL;
+}
+
+/* Directory entry by name (with shadow directory fallback); gb_ob_lock held. */
+static struct gb_ob_object *gb_ob_dir_find_locked(struct gb_ob_object *dir, const WCHAR *name,
+						  size_t chars, bool ci)
+{
+	struct gb_ob_object *cur = dir;
+	int depth = 0;
+
+	while (cur && depth++ < 4) {
+		struct gb_ob_object *o = gb_ob_dir_find_local_locked(cur, name, chars, ci);
+
+		if (o)
+			return o;
+		cur = ((struct gb_ob_dir *)cur->body)->shadow;
 	}
 	return NULL;
 }
@@ -484,7 +553,7 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 	o->name_info.Name.MaximumLength = (USHORT)((chars + 1) * sizeof(WCHAR));
 
 	spin_lock_irqsave(&gb_ob_lock, flags);
-	if (gb_ob_dir_find_locked(dir, leaf, chars, gb_ob_type_case_insensitive(o))) {
+	if (gb_ob_dir_find_local_locked(dir, leaf, chars, gb_ob_type_case_insensitive(o))) {
 		spin_unlock_irqrestore(&gb_ob_lock, flags);
 		return STATUS_OBJECT_NAME_COLLISION;
 	}
@@ -1703,15 +1772,32 @@ static const struct gb_object_type_initializer gb_ob_kernel_type_init = {
 	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
 };
 
+static void gb_ob_dir_delete(PVOID object)
+{
+	struct gb_ob_dir *d = (struct gb_ob_dir *)object;
+	struct gb_ob_object *shadow = d->shadow;
+
+	d->shadow = NULL;
+	if (shadow)
+		gb_ob_dereference(shadow->body);
+}
+
 int gb_ob_init(void)
 {
 	static const WCHAR *const dirs[] = {
-		L"\\Device", L"\\Driver", L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
-		L"\\Callback", L"\\Security", L"\\ArcName", L"\\Sessions", L"\\Sessions\\0",
+		L"\\Device", L"\\Driver", L"\\DriverStore", L"\\DriverStore\\Nodes",
+		L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
+		L"\\Callback", L"\\Security", L"\\ArcName", L"\\RPC Control",
+		L"\\Sessions", L"\\Sessions\\0",
+		L"\\Sessions\\0\\BaseNamedObjects", L"\\Sessions\\0\\AppContainerNamedObjects",
 		L"\\Sessions\\1", L"\\Sessions\\1\\BaseNamedObjects",
+		L"\\Sessions\\1\\AppContainerNamedObjects", L"\\Sessions\\BNOLINKS",
 		L"\\BaseNamedObjects", L"\\UMDFCommunicationPorts",
 	};
-	struct gb_ob_native_procs dir_procs = { 0 };
+	struct gb_ob_native_procs dir_procs = {
+		.delete_proc = gb_ob_dir_delete,
+	};
+	struct gb_ob_native_procs gbexec_procs = { 0 };
 	struct gb_ob_object *root;
 	size_t i;
 
@@ -1757,11 +1843,17 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\0\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\0\\BaseNamedObjects\\Local",
+			    L"\\Sessions\\0\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Local", L"\\Sessions\\1\\BaseNamedObjects"))
+	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Local",
+			    L"\\Sessions\\1\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\0", L"\\Sessions\\0\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\1", L"\\Sessions\\1\\BaseNamedObjects"))
 		goto nomem;
 	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
-	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &dir_procs,
+	if (gb_ob_create_type(L"GlassboneUserObject", &gb_ob_kernel_type_init, &gbexec_procs,
 			      &gb_ob_gbexec_type) ||
 	    gb_ob_create_object(gb_ob_gbexec_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, 0,
 				&gb_ob_gbexec_object))
@@ -1960,8 +2052,14 @@ out:
 
 static void gb_ob_init_dir_body(PVOID body, const void *ctx)
 {
-	(void)ctx;
+	struct gb_ob_dir *d = body;
+	struct gb_ob_object *shadow = (struct gb_ob_object *)ctx;
+
 	gb_ob_dir_init(body);
+	if (shadow) {
+		gb_ob_reference(shadow->body);
+		d->shadow = shadow;
+	}
 }
 
 NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
@@ -1992,10 +2090,24 @@ NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a)
 				sizeof(struct gb_ob_dir), gb_ob_init_dir_body, NULL);
 }
 
-/* NtCreateDirectoryObjectEx(..., HANDLE ShadowDirectory, ULONG Flags): no shadow directories */
+/* NtCreateDirectoryObjectEx(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, HANDLE ShadowDirectory, ULONG Flags) */
 NTSTATUS gb_svc_NtCreateDirectoryObjectEx(const u64 *a)
 {
-	return gb_svc_NtCreateDirectoryObject(a);
+	HANDLE shadow_h = (HANDLE)(uintptr_t)a[3];
+	PVOID shadow_body = NULL;
+	NTSTATUS st;
+
+	if (shadow_h) {
+		st = gb_ob_reference_by_handle(shadow_h, gb_ob_directory_type, &shadow_body, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+	st = gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ob_directory_type,
+			      sizeof(struct gb_ob_dir), gb_ob_init_dir_body,
+			      shadow_body ? gb_ob_of(shadow_body) : NULL);
+	if (shadow_body)
+		gb_ob_dereference(shadow_body);
+	return st;
 }
 
 NTSTATUS gb_svc_NtOpenDirectoryObject(const u64 *a)

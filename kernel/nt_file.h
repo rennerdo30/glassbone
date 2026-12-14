@@ -21,6 +21,9 @@ struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir);
 /* Copies a File object's NT path into `out`; returns false if not a File object or unnamed. */
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap);
 
+/* Resolves an NT path (with optional root handle) to a Linux filesystem path. */
+bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz);
+
 /* Kernel-pointer helpers for Ring-0 Zw*File exports in nt_exports.c. */
 NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 			       POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,

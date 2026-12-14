@@ -38,6 +38,13 @@ NTSTATUS gb_svc_NtSetValueKey(const u64 *a);
 NTSTATUS gb_svc_NtDeleteValueKey(const u64 *a);
 NTSTATUS gb_svc_NtDeleteKey(const u64 *a);
 NTSTATUS gb_svc_NtFlushKey(const u64 *a);
+NTSTATUS gb_svc_NtLoadKey(const u64 *a);
+NTSTATUS gb_svc_NtLoadKey2(const u64 *a);
+NTSTATUS gb_svc_NtLoadKeyEx(const u64 *a);
+NTSTATUS gb_svc_NtLoadKey3(const u64 *a);
+NTSTATUS gb_svc_NtUnloadKey(const u64 *a);
+NTSTATUS gb_svc_NtUnloadKey2(const u64 *a);
+NTSTATUS gb_svc_NtUnloadKeyEx(const u64 *a);
 
 /* Dispatcher objects and waits (nt_ke_obj.c) */
 NTSTATUS gb_svc_NtCreateEvent(const u64 *a);
@@ -83,6 +90,7 @@ NTSTATUS gb_svc_NtOpenThreadTokenEx(const u64 *a);
 NTSTATUS gb_svc_NtDuplicateToken(const u64 *a);
 NTSTATUS gb_svc_NtCreateToken(const u64 *a);
 NTSTATUS gb_svc_NtCreateTokenEx(const u64 *a);
+NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a);
 NTSTATUS gb_svc_NtFilterToken(const u64 *a);
 NTSTATUS gb_svc_NtQueryInformationToken(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationToken(const u64 *a);
@@ -94,8 +102,15 @@ NTSTATUS gb_svc_NtAccessCheck(const u64 *a);
 NTSTATUS gb_svc_NtAccessCheckByType(const u64 *a);
 NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a);
 NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheckByTypeResultList(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarm(const u64 *a);
+NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(const u64 *a);
 NTSTATUS gb_svc_NtPrivilegedServiceAuditAlarm(const u64 *a);
 NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a);
+NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a);
+NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a);
+NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a);
+NTSTATUS gb_svc_NtSetUuidSeed(const u64 *a);
 
 /* Processes and threads (nt_ps_svc.c) */
 NTSTATUS gb_svc_NtOpenProcess(const u64 *a);

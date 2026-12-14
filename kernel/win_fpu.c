@@ -363,7 +363,7 @@ void gb_uac_restore_if_active(void)
 		}
 	}
 	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-	if (active)
+	if (active || gb_ke_attach_uac_active())
 		gb_uac_rearm();
 }
 
