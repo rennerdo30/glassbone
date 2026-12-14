@@ -353,7 +353,7 @@ pub fn unregister_thread_teb(tid: u32) {
 /// Resolve a thread handle (`-2` / `NtCurrentThread`, or `NtObject::Thread`) into
 /// `(tid, is_current_thread)`.
 pub fn resolve_thread_handle_tid(h: u64) -> Option<(u32, bool)> {
-    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let cur_tid = crate::runtime::current_win_tid();
     if h == u64::MAX - 1 || h == 0xFFFF_FFFE {
         return Some((cur_tid, true));
     }
@@ -3810,7 +3810,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
             {
                 post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
             } else if apc_routine != 0 {
-                let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let cur_tid = crate::runtime::current_win_tid();
                 queue_user_apc(
                     cur_tid,
                     UserApc {
@@ -3858,7 +3858,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
         reset_file_object_event(h);
     }
     let caller_tid = if apc_routine != 0 {
-        unsafe { syscall(SYS_GETTID) as u32 }
+        crate::runtime::current_win_tid()
     } else {
         0
     };
@@ -4101,7 +4101,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     write_iosb(iosb, st_v, n);
     signal_nt_event_handle(ev_h);
     if (st_v >= 0 || st_v == STATUS_BUFFER_OVERFLOW) && apc_routine != 0 {
-        let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+        let cur_tid = crate::runtime::current_win_tid();
         queue_user_apc(
             cur_tid,
             UserApc {
@@ -4177,7 +4177,7 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
             {
                 post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
             } else if apc_routine != 0 {
-                let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let cur_tid = crate::runtime::current_win_tid();
                 queue_user_apc(
                     cur_tid,
                     UserApc {
@@ -4287,7 +4287,7 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
     {
         post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
     } else if st_v >= 0 && apc_routine != 0 {
-        let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+        let cur_tid = crate::runtime::current_win_tid();
         queue_user_apc(
             cur_tid,
             UserApc {
@@ -7238,8 +7238,16 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
                     ptr::copy_nonoverlapping(max_bytes.to_le_bytes().as_ptr(), p.add(0x3A), 2);
                     ptr::copy_nonoverlapping(str_ptr.to_le_bytes().as_ptr(), p.add(0x40), 8);
                     ptr::copy_nonoverlapping(8i32.to_le_bytes().as_ptr(), p.add(0x48), 4); // BasePriority
-                    ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), p.add(0x50), 8); // UniqueProcessId
-                    ptr::copy_nonoverlapping(ppid.to_le_bytes().as_ptr(), p.add(0x58), 8); // InheritedFromUniqueProcessId
+                    let win_pid = if *pid == 1 { 4u64 } else { *pid << 2 };
+                    let win_ppid = if *ppid == 0 {
+                        0u64
+                    } else if *ppid == 1 {
+                        4u64
+                    } else {
+                        *ppid << 2
+                    };
+                    ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), p.add(0x50), 8); // UniqueProcessId
+                    ptr::copy_nonoverlapping(win_ppid.to_le_bytes().as_ptr(), p.add(0x58), 8); // InheritedFromUniqueProcessId
                     ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(0x60), 4); // HandleCount
                     ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(0x64), 4); // SessionId
                     for (i, &u) in u16s.iter().enumerate() {
@@ -7491,13 +7499,21 @@ fn nt_query_information_process(args: &[u64; 11]) -> i32 {
                     .unwrap_or(0);
                 (259u32, my_pid, pp)
             };
+            let win_pid = if pid == 1 { 4u64 } else { pid << 2 };
+            let win_ppid = if ppid == 0 {
+                0u64
+            } else if ppid == 1 {
+                4u64
+            } else {
+                ppid << 2
+            };
             unsafe {
                 ptr::write_bytes(out, 0, 48);
                 ptr::copy_nonoverlapping(exit_st.to_le_bytes().as_ptr(), out, 4);
                 ptr::copy_nonoverlapping(peb.to_le_bytes().as_ptr(), out.add(8), 8);
                 ptr::copy_nonoverlapping(0xFu64.to_le_bytes().as_ptr(), out.add(16), 8);
-                ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), out.add(32), 8);
-                ptr::copy_nonoverlapping(ppid.to_le_bytes().as_ptr(), out.add(40), 8);
+                ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), out.add(32), 8);
+                ptr::copy_nonoverlapping(win_ppid.to_le_bytes().as_ptr(), out.add(40), 8);
             }
             STATUS_SUCCESS
         }
@@ -7833,10 +7849,12 @@ pub(crate) fn process_handle_pid(h: u64) -> Option<i32> {
         return Some(unsafe { getpid() });
     }
     if h < NT_HANDLE_BASE {
-        return kernel_ps::kernel_process_pid(h).map(|p| p as i32);
+        return kernel_ps::kernel_process_pid(h)
+            .and_then(crate::runtime::linux_pid_from_win)
+            .map(|p| p as i32);
     }
-    if let Some(pid) = kernel_ps::kernel_process_pid(h) {
-        return Some(pid as i32);
+    if let Some(win_pid) = kernel_ps::kernel_process_pid(h) {
+        return crate::runtime::linux_pid_from_win(win_pid).map(|p| p as i32);
     }
     with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::Process { pid, .. }) => Some(*pid as i32),
@@ -8335,12 +8353,12 @@ fn queue_user_apc(tid: u32, apc: UserApc) {
 }
 
 fn has_pending_user_apcs() -> bool {
-    let tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let tid = crate::runtime::current_win_tid();
     with_nt(|st| st.thread_apcs.get(&tid).is_some_and(|q| !q.is_empty()))
 }
 
 fn deliver_pending_user_apcs() -> bool {
-    let tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let tid = crate::runtime::current_win_tid();
     let batch: Vec<UserApc> = with_nt(|st| {
         st.thread_apcs
             .get_mut(&tid)
@@ -8820,7 +8838,7 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
 
 fn nt_wait_alert_by_tid(args: &[u64; 11]) -> i32 {
     const STATUS_ALERTED: i32 = 0x0000_0101;
-    let tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let tid = crate::runtime::current_win_tid();
     let timeout = read_timeout_ms(args[1]);
     let entry = with_nt(|st| {
         st.thread_alerts
@@ -9123,7 +9141,7 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     // Prefer the calling thread first so if a newly spawned worker thread has not yet
     // bumped ntdll's LdrpActiveThreadCount, the caller and initialized threads still
     // receive the new TLS vector/index within the caller's ThreadData[count] buffer.
-    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let cur_tid = crate::runtime::current_win_tid();
     tebs.sort_by_key(|&(tid, _)| if tid == cur_tid { 0u8 } else { 1u8 });
     let apply_n = count.min(tebs.len());
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -9961,12 +9979,14 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     clear_process_exit_code(pid);
     if start_suspended {
         let stat_path = format!("/proc/{pid}/stat");
-        for _ in 0..100 {
+        for _ in 0..600 {
             if let Ok(s) = std::fs::read_to_string(&stat_path)
                 && let Some(rp) = s.rfind(')')
-                && s[rp + 1..].trim_start().starts_with('T')
             {
-                break;
+                let st_ch = s[rp + 1..].trim_start();
+                if st_ch.starts_with('T') || st_ch.starts_with('Z') || st_ch.starts_with('X') {
+                    break;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -9982,9 +10002,10 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         );
     }
     let shared_child = Arc::new(Mutex::new(Some(child)));
+    let win_pid = crate::runtime::win_cid_from_linux(pid);
     let proc_h = {
         let mut kh = 0u64;
-        let cid: [u64; 2] = [pid as u64, 0];
+        let cid: [u64; 2] = [win_pid as u64, 0];
         let opened = crate::runtime::kernel_service("NtOpenProcess").is_some_and(|svc| {
             crate::runtime::kernel_service_call_slice(
                 svc,
@@ -10017,7 +10038,7 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     };
     let thread_h = {
         let mut kh = 0u64;
-        let cid: [u64; 2] = [pid as u64, pid as u64];
+        let cid: [u64; 2] = [win_pid as u64, win_pid as u64];
         let opened = crate::runtime::kernel_service("NtOpenThread").is_some_and(|svc| {
             crate::runtime::kernel_service_call_slice(
                 svc,
@@ -10031,7 +10052,7 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
                 && kh != 0
         });
         let tobj = NtObject::Thread {
-            tid: pid,
+            tid: win_pid,
             done: Arc::new((Mutex::new(None::<u32>), Condvar::new())),
             gate: Arc::new((Mutex::new(start_suspended), Condvar::new())),
         };
@@ -10052,8 +10073,12 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     }
     if !client_id_out.is_null() {
         unsafe {
-            ptr::copy_nonoverlapping((pid as u64).to_le_bytes().as_ptr(), client_id_out, 8);
-            ptr::copy_nonoverlapping((pid as u64).to_le_bytes().as_ptr(), client_id_out.add(8), 8);
+            ptr::copy_nonoverlapping((win_pid as u64).to_le_bytes().as_ptr(), client_id_out, 8);
+            ptr::copy_nonoverlapping(
+                (win_pid as u64).to_le_bytes().as_ptr(),
+                client_id_out.add(8),
+                8,
+            );
         }
     }
     if !image_info_out.0.is_null() && image_info_out.1 >= 64 {
@@ -10082,9 +10107,169 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         }
     }
     if !create_info.is_null() {
-        // PS_CREATE_INFO.State = PsCreateSuccess (6) at +0x08
+        // Query the child's live PEB and RTL_USER_PROCESS_PARAMETERS addresses from
+        // glassbone.ko so CreateProcessInternalW / basesrv.dll / sxssrv.dll receive
+        // authentic SuccessState.PebAddressNative (+0x38) and UserProcessParametersNative (+0x28).
+        let mut child_peb = 0u64;
+        let mut child_upp = 0u64;
+        if let Some(q_svc) = crate::runtime::kernel_service("NtQueryInformationProcess") {
+            let mut pbi = [0u64; 6];
+            for attempt in 0..40 {
+                let mut ret_len = 0u32;
+                let st = crate::runtime::kernel_service_call_slice(
+                    q_svc,
+                    &[
+                        proc_h,
+                        0, // ProcessBasicInformation
+                        pbi.as_mut_ptr() as u64,
+                        48,
+                        &mut ret_len as *mut u32 as u64,
+                    ],
+                );
+                if st == STATUS_SUCCESS && pbi[1] != 0 {
+                    child_peb = pbi[1];
+                    break;
+                }
+                if start_suspended && attempt >= 4 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if child_peb != 0
+            && let Some(r_svc) = crate::runtime::kernel_service("NtReadVirtualMemory")
+        {
+            let mut xfer = 0u64;
+            let _ = crate::runtime::kernel_service_call_slice(
+                r_svc,
+                &[
+                    proc_h,
+                    child_peb + 0x20, // PEB.ProcessParameters
+                    &mut child_upp as *mut u64 as u64,
+                    8,
+                    &mut xfer as *mut u64 as u64,
+                ],
+            );
+        }
+        // Open real kernel FileHandle (+0x18) and SectionHandle (+0x20) for the child
+        // image in the caller's handle table so CreateProcessInternalW / basesrv.dll /
+        // sxssrv.dll can duplicate and inspect the image's embedded WinSxS manifest.
+        let mut child_file_h = 0u64;
+        let mut child_sec_h = 0u64;
+        if !image_nt.is_empty()
+            && let Some(open_svc) = crate::runtime::kernel_service("NtOpenFile")
+        {
+            let mut utf16: Vec<u16> = image_nt.encode_utf16().collect();
+            utf16.push(0);
+            let byte_len = ((utf16.len() - 1) * 2) as u16;
+            let max_len = (utf16.len() * 2) as u16;
+            #[repr(C)]
+            struct Ustr {
+                len: u16,
+                max: u16,
+                pad: u32,
+                buf: u64,
+            }
+            #[repr(C)]
+            struct ObjAttr {
+                len: u32,
+                pad0: u32,
+                root: u64,
+                name: u64,
+                attrs: u32,
+                pad1: u32,
+                sd: u64,
+                qos: u64,
+            }
+            let us = Ustr {
+                len: byte_len,
+                max: max_len,
+                pad: 0,
+                buf: utf16.as_ptr() as u64,
+            };
+            let oa = ObjAttr {
+                len: 48,
+                pad0: 0,
+                root: 0,
+                name: &us as *const Ustr as u64,
+                attrs: 0x40, // OBJ_CASE_INSENSITIVE
+                pad1: 0,
+                sd: 0,
+                qos: 0,
+            };
+            let mut iosb = [0u64; 2];
+            let st = crate::runtime::kernel_service_call_slice(
+                open_svc,
+                &[
+                    &mut child_file_h as *mut u64 as u64,
+                    0x0012_0089, // SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_DATA
+                    &oa as *const ObjAttr as u64,
+                    iosb.as_mut_ptr() as u64,
+                    0x7,  // FILE_SHARE_READ | WRITE | DELETE
+                    0x60, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                ],
+            );
+            if st != STATUS_SUCCESS {
+                child_file_h = 0;
+            }
+        }
+        if child_file_h != 0
+            && let Some(sec_svc) = crate::runtime::kernel_service("NtCreateSection")
+        {
+            let st = crate::runtime::kernel_service_call_slice(
+                sec_svc,
+                &[
+                    &mut child_sec_h as *mut u64 as u64,
+                    0x000F_001F, // SECTION_ALL_ACCESS
+                    0,
+                    0,
+                    0x02,        // PAGE_READONLY
+                    0x0800_0000, // SEC_COMMIT
+                    child_file_h,
+                ],
+            );
+            if st != STATUS_SUCCESS {
+                child_sec_h = 0;
+            }
+        }
+        // Zero the PS_CREATE_INFO union (+0x08..Size) so InitState.InitFlags does
+        // not bleed into SuccessState.OutputFlags (e.g. ProtectedProcess bit 0),
+        // then populate State = PsCreateSuccess (6), FileHandle, SectionHandle,
+        // UserProcessParametersNative, and PebAddressNative.
         unsafe {
+            let mut sz_b = [0u8; 8];
+            ptr::copy_nonoverlapping(create_info, sz_b.as_mut_ptr(), 8);
+            let ci_sz = (u64::from_le_bytes(sz_b) as usize).clamp(16, 0x58);
+            ptr::write_bytes(create_info.add(0x08), 0, ci_sz - 0x08);
             ptr::copy_nonoverlapping(6u32.to_le_bytes().as_ptr(), create_info.add(0x08), 4);
+            if ci_sz >= 0x20 {
+                ptr::copy_nonoverlapping(
+                    child_file_h.to_le_bytes().as_ptr(),
+                    create_info.add(0x18),
+                    8,
+                );
+            }
+            if ci_sz >= 0x28 {
+                ptr::copy_nonoverlapping(
+                    child_sec_h.to_le_bytes().as_ptr(),
+                    create_info.add(0x20),
+                    8,
+                );
+            }
+            if ci_sz >= 0x30 {
+                ptr::copy_nonoverlapping(
+                    child_upp.to_le_bytes().as_ptr(),
+                    create_info.add(0x28),
+                    8,
+                );
+            }
+            if ci_sz >= 0x40 {
+                ptr::copy_nonoverlapping(
+                    child_peb.to_le_bytes().as_ptr(),
+                    create_info.add(0x38),
+                    8,
+                );
+            }
         }
     }
     STATUS_SUCCESS
@@ -11286,7 +11471,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                                     None => (None, 0),
                                 };
                                 let caller_tid = if apc_routine != 0 {
-                                    unsafe { syscall(SYS_GETTID) as u32 }
+                                    crate::runtime::current_win_tid()
                                 } else {
                                     0
                                 };
@@ -11977,8 +12162,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let resolve_proc_pid = |ph: u64| -> Option<u32> {
                 if ph == u64::MAX || ph == 0 {
                     Some(my_pid)
-                } else if let Some(pid) = kernel_ps::kernel_process_pid(ph) {
-                    Some(pid)
+                } else if let Some(win_pid) = kernel_ps::kernel_process_pid(ph) {
+                    crate::runtime::linux_pid_from_win(win_pid)
                 } else {
                     with_nt(|st| match st.handles.get(&ph) {
                         Some(NtObject::Process { pid, .. }) => Some(*pid),
@@ -11995,14 +12180,18 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             if src != u64::MAX && src != u64::MAX - 1 {
                 const OBJ_INHERIT: u64 = 0x2;
                 let request = crate::runtime::KernelDuplicate {
-                    source_pid: if src_pid == my_pid { 0 } else { src_pid },
+                    source_pid: if src_pid == my_pid {
+                        0
+                    } else {
+                        crate::runtime::win_cid_from_linux(src_pid)
+                    },
                     handle: src,
                     // No target process (only DUPLICATE_CLOSE_SOURCE has an effect): the
                     // duplicate lands here and is closed again below
                     target_pid: if dst_pid == my_pid || dst_proc == 0 {
                         0
                     } else {
-                        dst_pid
+                        crate::runtime::win_cid_from_linux(dst_pid)
                     },
                     access: desired_access,
                     inherit: (args[5] & OBJ_INHERIT) != 0,
@@ -12218,8 +12407,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     Some("DENY") => return STATUS_ACCESS_DENIED,
                     Some(spec) => {
                         // The kernel picks the value in the target's handle table
-                        let Some(remote_h) = crate::runtime::kernel_reserve_handle_in(dst_pid)
-                        else {
+                        let Some(remote_h) = crate::runtime::kernel_reserve_handle_in(
+                            crate::runtime::win_cid_from_linux(dst_pid),
+                        ) else {
                             return STATUS_INSUFFICIENT_RESOURCES;
                         };
                         let dup_path = format!("/dev/shm/gb_dup_{dst_pid}_{remote_h:x}");
@@ -12253,7 +12443,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let sec_path_copy = with_nt(|st| st.section_paths.get(&src).cloned());
             let new_h = if src == u64::MAX - 1 {
                 // NtCurrentThread (-2) -> allocate a real waitable Thread handle
-                let tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let tid = crate::runtime::current_win_tid();
                 let (done, gate) = with_nt(|st| {
                     st.thread_sync
                         .entry(tid)
@@ -13343,6 +13533,61 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     ptr::copy_nonoverlapping(blob.as_ptr(), out, needed);
                 }
                 STATUS_SUCCESS
+            } else if class == 0xB5 || class == 0xE6 {
+                // SystemSupportedProcessorArchitectures (181) /
+                // SystemSupportedProcessorArchitectures2 (230):
+                // InputBuffer (8 bytes for 0xE6) holds HANDLE ProcessHandle.
+                // Output is an array of u32 SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION
+                // entries terminated by 0:
+                //   bits  0..15: IMAGE_FILE_MACHINE_* (0x8664 = AMD64, 0x014C = I386)
+                //   bit  16 (0x010000): KernelMode
+                //   bit  17 (0x020000): UserMode
+                //   bit  18 (0x040000): Native
+                //   bit  19 (0x080000): Process
+                //   bit  20 (0x100000): WoW64Container
+                let mut is_wow64 = false;
+                if !in_buf.is_null() && in_len >= 8 {
+                    let mut hb = [0u8; 8];
+                    unsafe { ptr::copy_nonoverlapping(in_buf, hb.as_mut_ptr(), 8) };
+                    let h = u64::from_le_bytes(hb);
+                    if h == 0 || h == u64::MAX {
+                        is_wow64 = crate::WOW64_MODE.load(Ordering::Acquire) != 0;
+                    } else if let Some(q_svc) =
+                        crate::runtime::kernel_service("NtQueryInformationProcess")
+                    {
+                        let mut wow64_peb = 0u64;
+                        let mut rlen = 0u32;
+                        let st = crate::runtime::kernel_service_call_slice(
+                            q_svc,
+                            &[
+                                h,
+                                26, // ProcessWow64Information
+                                &mut wow64_peb as *mut u64 as u64,
+                                8,
+                                &mut rlen as *mut u32 as u64,
+                            ],
+                        );
+                        if st == STATUS_SUCCESS && wow64_peb != 0 {
+                            is_wow64 = true;
+                        }
+                    }
+                }
+                let entries: [u32; 3] = if is_wow64 {
+                    [0x0007_8664, 0x001A_014C, 0]
+                } else {
+                    [0x000F_8664, 0x0002_014C, 0]
+                };
+                let needed = entries.len() * 4;
+                if !ret_len.is_null() {
+                    unsafe { *ret_len = needed as u32 };
+                }
+                if out.is_null() || len < needed {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(entries.as_ptr() as *const u8, out, needed);
+                }
+                STATUS_SUCCESS
             } else {
                 let mut sub = [0u64; 11];
                 sub[0] = args[0];
@@ -13365,7 +13610,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 // so wow64cpu!BTCpuSimulate immediately resumes at the new 32-bit Eip/Esp (NtContinue!).
                 let target_tid = with_nt(|st| match st.handles.get(&h) {
                     Some(NtObject::Thread { tid, .. }) => *tid,
-                    _ => unsafe { syscall(SYS_GETTID) as u32 },
+                    _ => crate::runtime::current_win_tid(),
                 });
                 let data = unsafe { core::slice::from_raw_parts(info, len) }.to_vec();
                 let teb_opt = with_nt(|st| {
@@ -13409,7 +13654,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 _ => (args[3], args[4], args[5], args[6]),
             };
             let target_tid = if h == u64::MAX - 1 || h == 0 {
-                unsafe { syscall(SYS_GETTID) as u32 }
+                crate::runtime::current_win_tid()
             } else {
                 with_nt(|st| match st.handles.get(&h) {
                     Some(NtObject::Thread { tid, .. }) => *tid,
@@ -13470,7 +13715,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     let st_code = done.0.lock().ok().and_then(|g| *g).unwrap_or(0x0000_0103); // STATUS_PENDING (STILL_ACTIVE = 259)
                     (*tid, st_code)
                 }
-                _ => (unsafe { syscall(SYS_GETTID) as u32 }, 0x0000_0103),
+                _ => (crate::runtime::current_win_tid(), 0x0000_0103),
             });
             if class == 0x1D && !out.is_null() && len > 0 {
                 // ThreadWow64Context (29 / 0x1D): return stored WOW64_CONTEXT (or live cpu_area + 4)
@@ -13519,7 +13764,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 unsafe { ptr::write_bytes(out, 0, len) };
                 if class == 0 && len >= 48 {
                     // THREAD_BASIC_INFORMATION: ExitStatus(+0), TebBase(+8), UniqueProcess(+16), UniqueThread(+24)
-                    let pid = unsafe { getpid() } as u64;
+                    let pid = crate::runtime::current_win_pid() as u64;
                     let teb64 = with_nt(|st| {
                         st.thread_tebs
                             .iter()
@@ -13653,7 +13898,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtTerminateThread" => {
             let h = args[0];
             let exit_code = args[1] as u32;
-            let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+            let cur_tid = crate::runtime::current_win_tid();
             if h == 0 || h == u64::MAX - 1 {
                 // Windows ends the process with its last thread only; the main thread may
                 // exit early (lsass does after init). Linux keeps the process alive while
@@ -14356,7 +14601,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let out_h = args[0] as *mut u64;
             let cid = args[3] as *const u64;
             let pid = if !cid.is_null() {
-                unsafe { *cid as u32 }
+                let raw_cid = unsafe { *cid as u32 };
+                let Some(linux_pid) = crate::runtime::linux_pid_from_win(raw_cid) else {
+                    return STATUS_INVALID_PARAMETER;
+                };
+                linux_pid
             } else {
                 unsafe { getpid() as u32 }
             };
@@ -14530,7 +14779,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                             unsafe { ptr::write_unaligned(val_ptr as *mut u64, teb) };
                         }
                         if attr_id == 0x10003 && !val_ptr.is_null() && sz >= 16 {
-                            let pid = unsafe { getpid() } as u64;
+                            let pid = crate::runtime::current_win_pid() as u64;
                             unsafe {
                                 ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), val_ptr, 8);
                                 ptr::copy_nonoverlapping(
@@ -14558,7 +14807,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let tid = if !cid.is_null() {
                 unsafe { *cid.add(1) as u32 }
             } else {
-                unsafe { syscall(SYS_GETTID) as u32 }
+                crate::runtime::current_win_tid()
             };
             let (done, gate) = with_nt(|st| {
                 st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
@@ -14607,6 +14856,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 .ok()
                 .map(|rd| {
                     rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                        .map(crate::runtime::win_cid_from_linux)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -14649,9 +14899,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     *s = false;
                     cvar.notify_all();
                     let my_pid = unsafe { getpid() as u32 };
-                    if tid != 0 && tid != my_pid {
+                    if let Some(linux_tid) = crate::runtime::linux_pid_from_win(tid)
+                        && linux_tid != my_pid
+                    {
                         unsafe {
-                            syscall(62 /* SYS_kill */, tid as i64, 18 /* SIGCONT */);
+                            syscall(
+                                62, /* SYS_kill */
+                                linux_tid as i64,
+                                18, /* SIGCONT */
+                            );
                         }
                     }
                 }
@@ -17117,7 +17373,10 @@ fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
                     entry.service_type,
                     entry.current_state,
                 ));
-                let pid = entry.pid.unwrap_or(0);
+                let pid = entry
+                    .pid
+                    .map(crate::runtime::win_cid_from_linux)
+                    .unwrap_or(0);
                 ssp[28..32].copy_from_slice(&pid.to_le_bytes());
                 reply.extend_from_slice(&36u32.to_le_bytes()); // conformant array size
                 reply.extend_from_slice(&ssp);

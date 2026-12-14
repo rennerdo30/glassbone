@@ -17,6 +17,7 @@
 #include <linux/spinlock.h>
 #include <linux/list.h>
 #include <linux/wait.h>
+#include <linux/kthread.h>
 #include <linux/refcount.h>
 #include <linux/atomic.h>
 #include <linux/ctype.h>
@@ -26,11 +27,39 @@
 #include <linux/pid.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
+#include <linux/vmalloc.h>
 #include <linux/file.h>
 #include <linux/shmem_fs.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include <linux/uaccess.h>
+
+static inline bool gb_alpc_is_kptr(u64 ptr)
+{
+	return ptr >= (u64)TASK_SIZE_MAX;
+}
+
+static inline unsigned long gb_alpc_copy_in(void *dst, u64 ptr, size_t n)
+{
+	if (!ptr)
+		return n;
+	if (gb_alpc_is_kptr(ptr)) {
+		memcpy(dst, (const void *)(uintptr_t)ptr, n);
+		return 0;
+	}
+	return copy_from_user(dst, (const void __user *)(uintptr_t)ptr, n);
+}
+
+static inline unsigned long gb_alpc_copy_out(u64 ptr, const void *src, size_t n)
+{
+	if (!ptr)
+		return n;
+	if (gb_alpc_is_kptr(ptr)) {
+		memcpy((void *)(uintptr_t)ptr, src, n);
+		return 0;
+	}
+	return copy_to_user((void __user *)(uintptr_t)ptr, src, n);
+}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
 static inline struct file *gb_shmem_file_setup(const char *name, loff_t size)
@@ -48,6 +77,14 @@ static inline struct file *gb_shmem_file_setup(const char *name, loff_t size)
 
 #include "nt_alpc.h"
 #include "nt_ke.h"
+
+static bool gb_alpc_exiting;
+
+static inline bool gb_alpc_kthread_stopping(void)
+{
+	return (current->flags & PF_KTHREAD) &&
+	       (kthread_should_stop() || gb_ke_is_unloading() || READ_ONCE(gb_alpc_exiting));
+}
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_se.h"
@@ -269,13 +306,73 @@ struct gb_alpc_section {
 struct gb_alpc_view {
 	struct list_head node;
 	u32 tgid;
+	bool is_kernel;
 	u64 base;
 	u64 size;
 	u64 map_base;
 	u64 map_len;
 	u64 offset;
 	struct file *file;
+	struct page **pages;
+	unsigned int npages;
 };
+
+static void *gb_alpc_map_kernel_view(struct file *file, u64 page_off, u64 map_len,
+				     struct page ***out_pages, unsigned int *out_npages)
+{
+	unsigned int npages = (unsigned int)(PAGE_ALIGN(map_len) >> PAGE_SHIFT);
+	pgoff_t start_pg = (pgoff_t)(page_off >> PAGE_SHIFT);
+	struct page **pages;
+	unsigned int i;
+	void *va;
+
+	if (!file || npages == 0 || npages > (64U * 1024U))
+		return NULL;
+	pages = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return NULL;
+	for (i = 0; i < npages; i++) {
+		struct page *pg = shmem_read_mapping_page(file->f_mapping, start_pg + (pgoff_t)i);
+
+		if (IS_ERR(pg)) {
+			while (i--)
+				put_page(pages[i]);
+			kvfree(pages);
+			return NULL;
+		}
+		pages[i] = pg;
+	}
+	va = vmap(pages, npages, VM_MAP, PAGE_KERNEL);
+	if (!va) {
+		for (i = 0; i < npages; i++)
+			put_page(pages[i]);
+		kvfree(pages);
+		return NULL;
+	}
+	*out_pages = pages;
+	*out_npages = npages;
+	return va;
+}
+
+static void gb_alpc_unmap_view_free(struct gb_alpc_view *v, bool unmap_user)
+{
+	unsigned int i;
+
+	if (v->is_kernel) {
+		if (v->map_base)
+			vunmap((void *)(uintptr_t)v->map_base);
+		if (v->pages) {
+			for (i = 0; i < v->npages; i++)
+				put_page(v->pages[i]);
+			kvfree(v->pages);
+		}
+	} else if (unmap_user && v->map_base) {
+		vm_munmap(v->map_base, v->map_len);
+	}
+	if (v->file)
+		fput(v->file);
+	kfree(v);
+}
 
 static DEFINE_MUTEX(gb_alpc_lock);
 static LIST_HEAD(gb_alpc_ports);
@@ -295,7 +392,6 @@ static atomic64_t gb_alpc_next_res_id = ATOMIC64_INIT(0x70000);
 static struct delayed_work gb_alpc_srm_work;
 static struct gb_alpc_conn *gb_alpc_srm_lsa_conn;
 static int gb_alpc_srm_retries;
-static bool gb_alpc_exiting;
 
 /* ---- Refcounted helper constructors / destructors ---- */
 
@@ -404,9 +500,9 @@ static void gb_alpc_capture_sender(struct gb_alpc_msg *m)
 	PETHREAD thrd = gb_ps_current_thread();
 
 	m->sender_pid = proc ? (u32)(uintptr_t)gb_ps_process_id(proc) :
-			       (u32)task_tgid_vnr(current);
+			       (u32)(uintptr_t)gb_ps_encode_cid(task_tgid_vnr(current));
 	m->sender_tid = thrd ? (u32)(uintptr_t)gb_ps_thread_id(thrd) :
-			       (u32)task_pid_vnr(current);
+			       (u32)(uintptr_t)gb_ps_encode_cid(task_pid_vnr(current));
 	if (proc && gb_ps_reference(proc))
 		m->sender_proc = proc;
 	if (thrd && gb_ps_reference(thrd))
@@ -460,7 +556,7 @@ static bool gb_alpc_read_ustr_key(u64 ustr_ptr, char *out_key, size_t cap)
 	out_key[0] = '\0';
 	if (!ustr_ptr)
 		return false;
-	if (copy_from_user(&us, (const void __user *)(uintptr_t)ustr_ptr, sizeof(us)))
+	if (gb_alpc_copy_in(&us, ustr_ptr, sizeof(us)))
 		return false;
 	if (us.Length == 0 || !us.Buffer)
 		return false;
@@ -470,7 +566,7 @@ static bool gb_alpc_read_ustr_key(u64 ustr_ptr, char *out_key, size_t cap)
 	wbuf = kmalloc_array(nchars, sizeof(WCHAR), GFP_KERNEL);
 	if (!wbuf)
 		return false;
-	if (copy_from_user(wbuf, (const void __user *)us.Buffer, nchars * sizeof(WCHAR))) {
+	if (gb_alpc_copy_in(wbuf, (u64)(uintptr_t)us.Buffer, nchars * sizeof(WCHAR))) {
 		kfree(wbuf);
 		return false;
 	}
@@ -526,13 +622,15 @@ static bool gb_alpc_read_oa_key(u64 oa_ptr, char *out_key, size_t cap, ULONG *ou
 		*out_attrs = 0;
 	if (!oa_ptr || cap < 2)
 		return false;
-	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+	if (gb_alpc_copy_in(&oa, oa_ptr, sizeof(oa)))
 		return false;
 	if (out_attrs)
-		*out_attrs = oa.Attributes & GB_OBJ_INHERIT;
+		*out_attrs = oa.Attributes &
+			     (gb_alpc_is_kptr(oa_ptr) ?
+			      (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE) : GB_OBJ_INHERIT);
 	if (!oa.ObjectName)
 		return false;
-	if (copy_from_user(&us, (const void __user *)oa.ObjectName, sizeof(us)))
+	if (gb_alpc_copy_in(&us, (u64)(uintptr_t)oa.ObjectName, sizeof(us)))
 		return false;
 	if (!us.Buffer || us.Length < 2)
 		return false;
@@ -542,7 +640,7 @@ static bool gb_alpc_read_oa_key(u64 oa_ptr, char *out_key, size_t cap, ULONG *ou
 	wbuf = kmalloc_array(nchars, sizeof(WCHAR), GFP_KERNEL);
 	if (!wbuf)
 		return false;
-	if (copy_from_user(wbuf, (const void __user *)us.Buffer, nchars * sizeof(WCHAR))) {
+	if (gb_alpc_copy_in(wbuf, (u64)(uintptr_t)us.Buffer, nchars * sizeof(WCHAR))) {
 		kfree(wbuf);
 		return false;
 	}
@@ -822,7 +920,7 @@ static NTSTATUS gb_alpc_deliver_msg(struct gb_alpc_port *port, struct gb_alpc_ms
 
 	if (total > max_total) {
 		if (buf_len_ptr &&
-		    copy_to_user((void __user *)(uintptr_t)buf_len_ptr, &total, sizeof(total)))
+		    gb_alpc_copy_out(buf_len_ptr, &total, sizeof(total)))
 			return STATUS_ACCESS_VIOLATION;
 		return STATUS_BUFFER_TOO_SMALL;
 	}
@@ -836,23 +934,21 @@ static NTSTATUS gb_alpc_deliver_msg(struct gb_alpc_port *port, struct gb_alpc_ms
 	pm.message_id = m->msg_id;
 	pm.callback_id = m->callback_id;
 
-	if (copy_to_user((void __user *)(uintptr_t)recv_msg_ptr, &pm, sizeof(pm)))
+	if (gb_alpc_copy_out(recv_msg_ptr, &pm, sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 	if (m->data_len > 0 && m->data) {
-		if (copy_to_user((void __user *)(uintptr_t)(recv_msg_ptr + GB_PORT_MESSAGE_LEN),
-				 m->data, m->data_len))
+		if (gb_alpc_copy_out((recv_msg_ptr + GB_PORT_MESSAGE_LEN), m->data, m->data_len))
 			return STATUS_ACCESS_VIOLATION;
 	}
 	if (buf_len_ptr &&
-	    copy_to_user((void __user *)(uintptr_t)buf_len_ptr, &total, sizeof(total)))
+	    gb_alpc_copy_out(buf_len_ptr, &total, sizeof(total)))
 		return STATUS_ACCESS_VIOLATION;
 
 	if (recv_attr_ptr) {
 		struct gb_alpc_attr_hdr_u hdr;
 		u32 valid = 0, off = 0;
 
-		if (copy_from_user(&hdr, (const void __user *)(uintptr_t)recv_attr_ptr,
-				   sizeof(hdr)))
+		if (gb_alpc_copy_in(&hdr, recv_attr_ptr, sizeof(hdr)))
 			return STATUS_ACCESS_VIOLATION;
 
 		if (gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
@@ -864,8 +960,7 @@ static NTSTATUS gb_alpc_deliver_msg(struct gb_alpc_port *port, struct gb_alpc_ms
 			ctx.sequence = (u32)atomic_inc_return(&port->sequence);
 			ctx.message_id = m->msg_id;
 			ctx.callback_id = m->callback_id;
-			if (copy_to_user((void __user *)(uintptr_t)(recv_attr_ptr + off),
-					 &ctx, sizeof(ctx)))
+			if (gb_alpc_copy_out((recv_attr_ptr + off), &ctx, sizeof(ctx)))
 				return STATUS_ACCESS_VIOLATION;
 			valid |= GB_ALPC_ATTR_CONTEXT;
 		}
@@ -875,23 +970,45 @@ static NTSTATUS gb_alpc_deliver_msg(struct gb_alpc_port *port, struct gb_alpc_ms
 			u64 page_off = m->view_offset & PAGE_MASK;
 			u64 delta = m->view_offset - page_off;
 			u64 map_len = PAGE_ALIGN(delta + m->view_size);
-			unsigned long mapped = vm_mmap(m->view_file, 0, map_len,
-						       PROT_READ | PROT_WRITE, MAP_SHARED,
-						       page_off);
+			bool is_kern = gb_alpc_is_kptr(recv_attr_ptr);
+			struct page **pages = NULL;
+			unsigned int npages = 0;
+			u64 mapped = 0;
+			bool ok = false;
 
-			if (!IS_ERR_VALUE(mapped)) {
+			if (is_kern) {
+				void *kva = gb_alpc_map_kernel_view(m->view_file, page_off,
+								    map_len, &pages, &npages);
+				if (kva) {
+					mapped = (u64)(uintptr_t)kva;
+					ok = true;
+				}
+			} else {
+				unsigned long uva = vm_mmap(m->view_file, 0, map_len,
+							    PROT_READ | PROT_WRITE, MAP_SHARED,
+							    page_off);
+				if (!IS_ERR_VALUE(uva)) {
+					mapped = (u64)uva;
+					ok = true;
+				}
+			}
+
+			if (ok) {
 				u64 user_base = mapped + delta;
 				struct gb_alpc_view *v = kzalloc(sizeof(*v), GFP_KERNEL);
 				struct gb_alpc_view_attr_u va;
 
 				if (v) {
-					v->tgid = (u32)task_tgid_vnr(current);
+					v->tgid = is_kern ? 0 : (u32)task_tgid_vnr(current);
+					v->is_kernel = is_kern;
 					v->base = user_base;
 					v->size = m->view_size;
 					v->map_base = mapped;
 					v->map_len = map_len;
 					v->offset = m->view_offset;
 					v->file = get_file(m->view_file);
+					v->pages = pages;
+					v->npages = npages;
 					mutex_lock(&gb_alpc_lock);
 					list_add_tail(&v->node, &gb_alpc_views);
 					mutex_unlock(&gb_alpc_lock);
@@ -902,16 +1019,14 @@ static NTSTATUS gb_alpc_deliver_msg(struct gb_alpc_port *port, struct gb_alpc_ms
 				memset(&va, 0, sizeof(va));
 				va.view_base = user_base;
 				va.view_size = m->view_size;
-				if (copy_to_user((void __user *)(uintptr_t)(recv_attr_ptr + off),
-						 &va, sizeof(va)))
+				if (gb_alpc_copy_out(recv_attr_ptr + off, &va, sizeof(va)))
 					return STATUS_ACCESS_VIOLATION;
 				valid |= GB_ALPC_ATTR_VIEW;
 			}
 		}
 
 		hdr.valid = valid;
-		if (copy_to_user((void __user *)(uintptr_t)(recv_attr_ptr + 4),
-				 &hdr.valid, sizeof(hdr.valid)))
+		if (gb_alpc_copy_out((recv_attr_ptr + 4), &hdr.valid, sizeof(hdr.valid)))
 			return STATUS_ACCESS_VIOLATION;
 	}
 	return STATUS_SUCCESS;
@@ -923,7 +1038,7 @@ static NTSTATUS gb_alpc_write_handle_user(u64 out_ptr, HANDLE h)
 
 	if (!out_ptr)
 		return STATUS_ACCESS_VIOLATION;
-	return copy_to_user((void __user *)(uintptr_t)out_ptr, &v, sizeof(v)) ?
+	return gb_alpc_copy_out(out_ptr, &v, sizeof(v)) ?
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
@@ -961,7 +1076,7 @@ NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 	if (pa_ptr) {
 		struct gb_alpc_port_attrs_u pa;
 
-		if (!copy_from_user(&pa, (const void __user *)(uintptr_t)pa_ptr, sizeof(pa)) &&
+		if (!gb_alpc_copy_in(&pa, pa_ptr, sizeof(pa)) &&
 		    pa.max_msg_len >= GB_PORT_MESSAGE_LEN &&
 		    pa.max_msg_len <= GB_MAX_PORT_MESSAGE_TOTAL)
 			max_msg_len = (u32)pa.max_msg_len;
@@ -997,6 +1112,8 @@ NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 		mutex_unlock(&gb_alpc_lock);
 	}
 
+	if (gb_alpc_is_kptr(out_ptr))
+		handle_attrs |= GB_OBJ_KERNEL_HANDLE;
 	st = gb_ob_create_handle(obj, GB_ALPC_PORT_ALL_ACCESS, handle_attrs, &h);
 	gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
@@ -1029,14 +1146,14 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
 	if (to_ptr) {
-		if (copy_from_user(&to_val, (const void __user *)(uintptr_t)to_ptr, sizeof(to_val)))
+		if (gb_alpc_copy_in(&to_val, to_ptr, sizeof(to_val)))
 			return STATUS_ACCESS_VIOLATION;
 		timeout = &to_val;
 	}
 	if (conn_msg_ptr) {
 		struct gb_port_message_u pm;
 
-		if (copy_from_user(&pm, (const void __user *)(uintptr_t)conn_msg_ptr, sizeof(pm)))
+		if (gb_alpc_copy_in(&pm, conn_msg_ptr, sizeof(pm)))
 			return STATUS_ACCESS_VIOLATION;
 		req_len = pm.data_length;
 		if (req_len > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN)
@@ -1045,10 +1162,8 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 			req_data = kmalloc(req_len, GFP_KERNEL);
 			if (!req_data)
 				return STATUS_NO_MEMORY;
-			if (copy_from_user(req_data,
-					   (const void __user *)(uintptr_t)(conn_msg_ptr +
-									    GB_PORT_MESSAGE_LEN),
-					   req_len)) {
+			if (gb_alpc_copy_in(req_data, (conn_msg_ptr +
+									    GB_PORT_MESSAGE_LEN), req_len)) {
 				kfree(req_data);
 				return STATUS_ACCESS_VIOLATION;
 			}
@@ -1143,7 +1258,10 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 
 		if (!timeout) {
 			wait_rc = wait_event_interruptible(conn->connect_wq,
-							   READ_ONCE(conn->connect_state) != 0);
+							   READ_ONCE(conn->connect_state) != 0 ||
+							   gb_alpc_kthread_stopping());
+			if (gb_alpc_kthread_stopping())
+				wait_rc = -EINTR;
 		} else {
 			ktime_t deadline = 0;
 
@@ -1153,6 +1271,10 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 				for (;;) {
 					ktime_t now, rem;
 
+					if (gb_alpc_kthread_stopping()) {
+						wait_rc = -EINTR;
+						break;
+					}
 					if (READ_ONCE(conn->connect_state) != 0) {
 						wait_rc = 0;
 						break;
@@ -1165,7 +1287,12 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 					rem = ktime_sub(deadline, now);
 					wait_rc = wait_event_interruptible_hrtimeout(
 						conn->connect_wq,
-						READ_ONCE(conn->connect_state) != 0, rem);
+						READ_ONCE(conn->connect_state) != 0 ||
+						gb_alpc_kthread_stopping(), rem);
+					if (gb_alpc_kthread_stopping()) {
+						wait_rc = -EINTR;
+						break;
+					}
 					if (wait_rc == 0 || wait_rc == -ETIME || wait_rc < 0)
 						break;
 				}
@@ -1201,7 +1328,7 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 		size_t copy_n;
 
 		if (buf_len_ptr &&
-		    copy_from_user(&cap, (const void __user *)(uintptr_t)buf_len_ptr, sizeof(cap))) {
+		    gb_alpc_copy_in(&cap, buf_len_ptr, sizeof(cap))) {
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1214,10 +1341,9 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 		pm.type = GB_LPC_REPLY;
 		pm.unique_process = conn->server_pid;
 		pm.unique_thread = conn->server_tid;
-		if (copy_to_user((void __user *)(uintptr_t)conn_msg_ptr, &pm, sizeof(pm)) ||
+		if (gb_alpc_copy_out(conn_msg_ptr, &pm, sizeof(pm)) ||
 		    (copy_n > 0 && conn->connect_reply &&
-		     copy_to_user((void __user *)(uintptr_t)(conn_msg_ptr + GB_PORT_MESSAGE_LEN),
-				  conn->connect_reply, copy_n))) {
+		     gb_alpc_copy_out((conn_msg_ptr + GB_PORT_MESSAGE_LEN), conn->connect_reply, copy_n))) {
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1225,7 +1351,7 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 		if (buf_len_ptr) {
 			size_t total = GB_PORT_MESSAGE_LEN + copy_n;
 
-			if (copy_to_user((void __user *)(uintptr_t)buf_len_ptr, &total,
+			if (gb_alpc_copy_out(buf_len_ptr, &total,
 					 sizeof(total))) {
 				gb_alpc_conn_put(conn);
 				gb_alpc_inbox_put(cli_inbox);
@@ -1251,7 +1377,8 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 	cli_port->conn = conn;       /* ref transferred */
 	cli_port->max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
 
-	st = gb_ob_create_handle(port_obj, GB_ALPC_PORT_ALL_ACCESS, 0, &h);
+	st = gb_ob_create_handle(port_obj, GB_ALPC_PORT_ALL_ACCESS,
+				 gb_alpc_is_kptr(out_ptr) ? GB_OBJ_KERNEL_HANDLE : 0, &h);
 	gb_ob_dereference(port_obj);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1346,8 +1473,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 
 	if (conn_info_ptr && conn_len_ptr) {
-		if (copy_from_user(&req_len, (const void __user *)(uintptr_t)conn_len_ptr,
-				   sizeof(req_len))) {
+		if (gb_alpc_copy_in(&req_len, conn_len_ptr, sizeof(req_len))) {
 			gb_alpc_inbox_put(srv_inbox);
 			return STATUS_ACCESS_VIOLATION;
 		}
@@ -1361,8 +1487,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 				gb_alpc_inbox_put(srv_inbox);
 				return STATUS_NO_MEMORY;
 			}
-			if (copy_from_user(req_data, (const void __user *)(uintptr_t)conn_info_ptr,
-					   req_len)) {
+			if (gb_alpc_copy_in(req_data, conn_info_ptr, req_len)) {
 				kfree(req_data);
 				gb_alpc_inbox_put(srv_inbox);
 				return STATUS_ACCESS_VIOLATION;
@@ -1372,7 +1497,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 
 	memset(&cv, 0, sizeof(cv));
 	if (cli_view_ptr) {
-		if (copy_from_user(&cv, (const void __user *)(uintptr_t)cli_view_ptr, sizeof(cv))) {
+		if (gb_alpc_copy_in(&cv, cli_view_ptr, sizeof(cv))) {
 			kfree(req_data);
 			gb_alpc_inbox_put(srv_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1481,7 +1606,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 		cv.view_size = cli_view_size;
 		cv.view_base = cli_view_base;
 		cv.view_remote_base = READ_ONCE(conn->client_view_remote_base);
-		if (copy_to_user((void __user *)(uintptr_t)cli_view_ptr, &cv, sizeof(cv))) {
+		if (gb_alpc_copy_out(cli_view_ptr, &cv, sizeof(cv))) {
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1501,7 +1626,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 			rv.length = sizeof(rv);
 			rv.view_size = conn->server_view_size;
 			rv.view_base = mapped + delta;
-			if (copy_to_user((void __user *)(uintptr_t)srv_view_ptr, &rv, sizeof(rv))) {
+			if (gb_alpc_copy_out(srv_view_ptr, &rv, sizeof(rv))) {
 				gb_alpc_conn_put(conn);
 				gb_alpc_inbox_put(cli_inbox);
 				return STATUS_ACCESS_VIOLATION;
@@ -1509,7 +1634,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 		}
 	}
 	if (max_msg_ptr &&
-	    copy_to_user((void __user *)(uintptr_t)max_msg_ptr, &max_msg, sizeof(max_msg))) {
+	    gb_alpc_copy_out(max_msg_ptr, &max_msg, sizeof(max_msg))) {
 		gb_alpc_conn_put(conn);
 		gb_alpc_inbox_put(cli_inbox);
 		return STATUS_ACCESS_VIOLATION;
@@ -1518,13 +1643,12 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 		u32 copy_n = min_t(u32, req_len, conn->connect_reply_len);
 
 		if (copy_n > 0 && conn->connect_reply &&
-		    copy_to_user((void __user *)(uintptr_t)conn_info_ptr,
-				 conn->connect_reply, copy_n)) {
+		    gb_alpc_copy_out(conn_info_ptr, conn->connect_reply, copy_n)) {
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
 		}
-		if (copy_to_user((void __user *)(uintptr_t)conn_len_ptr, &copy_n, sizeof(copy_n))) {
+		if (gb_alpc_copy_out(conn_len_ptr, &copy_n, sizeof(copy_n))) {
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1548,7 +1672,8 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 	cli_port->conn = conn;       /* ref transferred */
 	cli_port->max_msg_len = max_msg;
 
-	st = gb_ob_create_handle(port_obj, GB_ALPC_PORT_ALL_ACCESS, 0, &h);
+	st = gb_ob_create_handle(port_obj, GB_ALPC_PORT_ALL_ACCESS,
+				 gb_alpc_is_kptr(out_ptr) ? GB_OBJ_KERNEL_HANDLE : 0, &h);
 	gb_ob_dereference(port_obj);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1613,7 +1738,7 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 
 	if (!req_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&pm, (const void __user *)(uintptr_t)req_ptr, sizeof(pm)))
+	if (gb_alpc_copy_in(&pm, req_ptr, sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 	reply_len = pm.data_length;
 	if (reply_len > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN)
@@ -1622,9 +1747,7 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 		reply_data = kmalloc(reply_len, GFP_KERNEL);
 		if (!reply_data)
 			return STATUS_NO_MEMORY;
-		if (copy_from_user(reply_data,
-				   (const void __user *)(uintptr_t)(req_ptr + GB_PORT_MESSAGE_LEN),
-				   reply_len)) {
+		if (gb_alpc_copy_in(reply_data, (req_ptr + GB_PORT_MESSAGE_LEN), reply_len)) {
 			kfree(reply_data);
 			return STATUS_ACCESS_VIOLATION;
 		}
@@ -1694,7 +1817,8 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 	srv_port->port_context = port_context;
 	srv_port->max_msg_len = listen_port->max_msg_len;
 
-	st = gb_ob_create_handle(srv_obj, GB_ALPC_PORT_ALL_ACCESS, 0, &h);
+	st = gb_ob_create_handle(srv_obj, GB_ALPC_PORT_ALL_ACCESS,
+				 gb_alpc_is_kptr(out_ptr) ? GB_OBJ_KERNEL_HANDLE : 0, &h);
 	gb_ob_dereference(srv_obj);
 	gb_ob_dereference(listen_obj);
 	if (!NT_SUCCESS(st)) {
@@ -1710,8 +1834,8 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 	spin_lock_irqsave(&conn->lock, flags);
 	conn->port_context = port_context;
 	conn->established = true;
-	conn->server_pid = (u32)task_tgid_vnr(current);
-	conn->server_tid = (u32)task_pid_vnr(current);
+	conn->server_pid = (u32)(uintptr_t)gb_ps_encode_cid(task_tgid_vnr(current));
+	conn->server_tid = (u32)(uintptr_t)gb_ps_encode_cid(task_pid_vnr(current));
 	conn->connect_reply = reply_data;
 	conn->connect_reply_len = reply_len;
 	conn->server_view_file = srv_view_file;
@@ -1744,29 +1868,28 @@ static void gb_alpc_read_send_attrs(u64 send_attr_ptr, u64 *out_msg_ctx,
 	*out_view_sz = 0;
 	if (!send_attr_ptr)
 		return;
-	if (copy_from_user(&hdr, (const void __user *)(uintptr_t)send_attr_ptr, sizeof(hdr)))
+	if (gb_alpc_copy_in(&hdr, send_attr_ptr, sizeof(hdr)))
 		return;
 
 	if ((hdr.valid & GB_ALPC_ATTR_CONTEXT) &&
 	    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
 		struct gb_alpc_ctx_attr_u ctx;
 
-		if (!copy_from_user(&ctx, (const void __user *)(uintptr_t)(send_attr_ptr + off),
-				    sizeof(ctx)))
+		if (!gb_alpc_copy_in(&ctx, (send_attr_ptr + off), sizeof(ctx)))
 			*out_msg_ctx = ctx.message_context;
 	}
 	if ((hdr.valid & GB_ALPC_ATTR_VIEW) &&
 	    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
 		struct gb_alpc_view_attr_u va;
 
-		if (!copy_from_user(&va, (const void __user *)(uintptr_t)(send_attr_ptr + off),
-				    sizeof(va)) && va.view_base) {
+		if (!gb_alpc_copy_in(&va, (send_attr_ptr + off), sizeof(va)) && va.view_base) {
 			struct gb_alpc_view *v;
 			u32 tgid = (u32)task_tgid_vnr(current);
 
 			mutex_lock(&gb_alpc_lock);
 			list_for_each_entry(v, &gb_alpc_views, node) {
-				if (v->tgid == tgid && va.view_base >= v->base &&
+				if ((v->tgid == tgid || (v->is_kernel && gb_alpc_is_kptr(send_attr_ptr))) &&
+				    va.view_base >= v->base &&
 				    va.view_base < v->base + v->size) {
 					u64 rel = va.view_base - v->base;
 
@@ -1852,13 +1975,12 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 	NTSTATUS st = STATUS_SUCCESS;
 
 	if (to_ptr) {
-		if (copy_from_user(&to_val, (const void __user *)(uintptr_t)to_ptr, sizeof(to_val)))
+		if (gb_alpc_copy_in(&to_val, to_ptr, sizeof(to_val)))
 			return STATUS_ACCESS_VIOLATION;
 		timeout = &to_val;
 	}
 	if (buf_len_ptr) {
-		if (copy_from_user(&max_total, (const void __user *)(uintptr_t)buf_len_ptr,
-				   sizeof(max_total)))
+		if (gb_alpc_copy_in(&max_total, buf_len_ptr, sizeof(max_total)))
 			return STATUS_ACCESS_VIOLATION;
 	}
 
@@ -1874,7 +1996,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 		struct file *view_file = NULL;
 		struct gb_alpc_awaiting *aw = NULL, *iter;
 
-		if (copy_from_user(&pm, (const void __user *)(uintptr_t)send_msg_ptr, sizeof(pm))) {
+		if (gb_alpc_copy_in(&pm, send_msg_ptr, sizeof(pm))) {
 			gb_ob_dereference(port_obj);
 			return STATUS_ACCESS_VIOLATION;
 		}
@@ -1888,10 +2010,8 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				gb_ob_dereference(port_obj);
 				return STATUS_NO_MEMORY;
 			}
-			if (copy_from_user(payload,
-					   (const void __user *)(uintptr_t)(send_msg_ptr +
-									    GB_PORT_MESSAGE_LEN),
-					   pm.data_length)) {
+			if (gb_alpc_copy_in(payload, (send_msg_ptr +
+									    GB_PORT_MESSAGE_LEN), pm.data_length)) {
 				kfree(payload);
 				gb_ob_dereference(port_obj);
 				return STATUS_ACCESS_VIOLATION;
@@ -2135,7 +2255,10 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 
 					if (!timeout) {
 						wait_rc = wait_event_interruptible(
-							sw.wq, READ_ONCE(sw.done));
+							sw.wq, READ_ONCE(sw.done) ||
+							gb_alpc_kthread_stopping());
+						if (gb_alpc_kthread_stopping())
+							wait_rc = -EINTR;
 					} else {
 						ktime_t deadline = 0;
 
@@ -2145,6 +2268,10 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 							for (;;) {
 								ktime_t now, rem;
 
+								if (gb_alpc_kthread_stopping()) {
+									wait_rc = -EINTR;
+									break;
+								}
 								if (READ_ONCE(sw.done)) {
 									wait_rc = 0;
 									break;
@@ -2156,7 +2283,12 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 								}
 								rem = ktime_sub(deadline, now);
 								wait_rc = wait_event_interruptible_hrtimeout(
-									sw.wq, READ_ONCE(sw.done), rem);
+									sw.wq, READ_ONCE(sw.done) ||
+									gb_alpc_kthread_stopping(), rem);
+								if (gb_alpc_kthread_stopping()) {
+									wait_rc = -EINTR;
+									break;
+								}
 								if (wait_rc == 0 ||
 								    wait_rc == -ETIME ||
 								    wait_rc < 0)
@@ -2221,8 +2353,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 					gb_alpc_msg_free(m);
 				} else if (need) {
 					if (buf_len_ptr &&
-					    copy_to_user((void __user *)(uintptr_t)buf_len_ptr,
-							 &need, sizeof(need)))
+					    gb_alpc_copy_out(buf_len_ptr, &need, sizeof(need)))
 						st = STATUS_ACCESS_VIOLATION;
 					else
 						st = STATUS_BUFFER_TOO_SMALL;
@@ -2249,7 +2380,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 			}
 			if (need) {
 				if (buf_len_ptr &&
-				    copy_to_user((void __user *)(uintptr_t)buf_len_ptr, &need,
+				    gb_alpc_copy_out(buf_len_ptr, &need,
 						 sizeof(need)))
 					st = STATUS_ACCESS_VIOLATION;
 				else
@@ -2261,10 +2392,15 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				break;
 			}
 
+			if (gb_alpc_kthread_stopping()) {
+				st = STATUS_ALERTED;
+				break;
+			}
 			if (!has_deadline) {
 				rc = wait_event_interruptible(
 					port->inbox->wq,
-					gb_alpc_inbox_has_matching(port->inbox, only_conn));
+					gb_alpc_inbox_has_matching(port->inbox, only_conn) ||
+					gb_alpc_kthread_stopping());
 			} else {
 				ktime_t now = ktime_get();
 
@@ -2274,12 +2410,17 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				}
 				rc = wait_event_interruptible_hrtimeout(
 					port->inbox->wq,
-					gb_alpc_inbox_has_matching(port->inbox, only_conn),
+					gb_alpc_inbox_has_matching(port->inbox, only_conn) ||
+					gb_alpc_kthread_stopping(),
 					ktime_sub(deadline, now));
 				if (rc == -ETIME) {
 					st = STATUS_TIMEOUT;
 					break;
 				}
+			}
+			if (gb_alpc_kthread_stopping()) {
+				st = STATUS_ALERTED;
+				break;
 			}
 			if (rc < 0) {
 				st = GB_STATUS_KERNEL_APC;
@@ -2321,7 +2462,7 @@ NTSTATUS gb_svc_NtAlpcSetInformation(const u64 *a)
 		gb_ob_dereference(port_obj);
 		return STATUS_INVALID_PARAMETER;
 	}
-	if (copy_from_user(&assoc, (const void __user *)(uintptr_t)buf_ptr, sizeof(assoc))) {
+	if (gb_alpc_copy_in(&assoc, buf_ptr, sizeof(assoc))) {
 		gb_ob_dereference(port_obj);
 		return STATUS_ACCESS_VIOLATION;
 	}
@@ -2388,11 +2529,11 @@ NTSTATUS gb_svc_NtAlpcQueryInformation(const u64 *a)
 	basic.port_context = READ_ONCE(port->port_context);
 	gb_ob_dereference(port_obj);
 
-	if (ret_ptr && copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
+	if (ret_ptr && gb_alpc_copy_out(ret_ptr, &need, sizeof(need)))
 		return STATUS_ACCESS_VIOLATION;
 	if (!buf_ptr || buf_len < sizeof(basic))
 		return STATUS_BUFFER_TOO_SMALL;
-	return copy_to_user((void __user *)(uintptr_t)buf_ptr, &basic, sizeof(basic)) ?
+	return gb_alpc_copy_out(buf_ptr, &basic, sizeof(basic)) ?
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
@@ -2436,7 +2577,7 @@ NTSTATUS gb_svc_NtAlpcQueryInformationMessage(const u64 *a)
 	struct gb_port_message_u pm;
 
 	memset(&pm, 0, sizeof(pm));
-	if (msg_ptr && copy_from_user(&pm, (const void __user *)(uintptr_t)msg_ptr, sizeof(pm)))
+	if (msg_ptr && gb_alpc_copy_in(&pm, msg_ptr, sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 
 	if (info_class == GB_ALPC_MSG_INFO_SID) {
@@ -2449,22 +2590,22 @@ NTSTATUS gb_svc_NtAlpcQueryInformationMessage(const u64 *a)
 		sid_len = (u32)gb_se_copy_token_user_sid(tok, sid, sizeof(sid));
 		gb_ob_dereference(tok);
 		if (ret_ptr &&
-		    copy_to_user((void __user *)(uintptr_t)ret_ptr, &sid_len, sizeof(sid_len)))
+		    gb_alpc_copy_out(ret_ptr, &sid_len, sizeof(sid_len)))
 			return STATUS_ACCESS_VIOLATION;
 		if (!buf_ptr || buf_len < sid_len)
 			return STATUS_BUFFER_TOO_SMALL;
-		return copy_to_user((void __user *)(uintptr_t)buf_ptr, sid, sid_len) ?
+		return gb_alpc_copy_out(buf_ptr, sid, sid_len) ?
 			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 	}
 	if (info_class == GB_ALPC_MSG_INFO_MODIFIED_ID) {
 		u64 luid = 0;
 		u32 need = sizeof(luid);
 
-		if (ret_ptr && copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
+		if (ret_ptr && gb_alpc_copy_out(ret_ptr, &need, sizeof(need)))
 			return STATUS_ACCESS_VIOLATION;
 		if (!buf_ptr || buf_len < sizeof(luid))
 			return STATUS_BUFFER_TOO_SMALL;
-		return copy_to_user((void __user *)(uintptr_t)buf_ptr, &luid, sizeof(luid)) ?
+		return gb_alpc_copy_out(buf_ptr, &luid, sizeof(luid)) ?
 			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 	}
 	return STATUS_NOT_SUPPORTED;
@@ -2537,7 +2678,7 @@ NTSTATUS gb_svc_NtAlpcCreatePortSection(const u64 *a)
 	}
 	sec_id = (u64)atomic64_inc_return(&gb_alpc_next_sec_id);
 	sec->id = sec_id;
-	sec->tgid = (u32)task_tgid_vnr(current);
+	sec->tgid = gb_alpc_is_kptr(out_h_ptr) ? 0 : (u32)task_tgid_vnr(current);
 	sec->file = file;
 	sec->size = rounded;
 
@@ -2545,8 +2686,8 @@ NTSTATUS gb_svc_NtAlpcCreatePortSection(const u64 *a)
 	list_add_tail(&sec->node, &gb_alpc_sections);
 	mutex_unlock(&gb_alpc_lock);
 
-	if (copy_to_user((void __user *)(uintptr_t)out_h_ptr, &sec_id, sizeof(sec_id)) ||
-	    (out_sz_ptr && copy_to_user((void __user *)(uintptr_t)out_sz_ptr, &rounded,
+	if (gb_alpc_copy_out(out_h_ptr, &sec_id, sizeof(sec_id)) ||
+	    (out_sz_ptr && gb_alpc_copy_out(out_sz_ptr, &rounded,
 					sizeof(rounded))))
 		return STATUS_ACCESS_VIOLATION;
 	return STATUS_SUCCESS;
@@ -2561,7 +2702,7 @@ NTSTATUS gb_svc_NtAlpcDeletePortSection(const u64 *a)
 
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry(sec, &gb_alpc_sections, node) {
-		if (sec->id == sec_id && sec->tgid == tgid) {
+		if (sec->id == sec_id && (sec->tgid == tgid || sec->tgid == 0)) {
 			list_del(&sec->node);
 			found = sec;
 			break;
@@ -2587,14 +2728,19 @@ NTSTATUS gb_svc_NtAlpcCreateSectionView(const u64 *a)
 	unsigned long mapped;
 	struct gb_alpc_view *v;
 
+	bool is_kern = gb_alpc_is_kptr(view_ptr);
+	struct page **pages = NULL;
+	unsigned int npages = 0;
+
 	if (!view_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&va, (const void __user *)(uintptr_t)view_ptr, sizeof(va)))
+	if (gb_alpc_copy_in(&va, view_ptr, sizeof(va)))
 		return STATUS_ACCESS_VIOLATION;
 
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry(sec, &gb_alpc_sections, node) {
-		if (sec->id == va.section_handle && sec->tgid == tgid) {
+		if (sec->id == va.section_handle &&
+		    (is_kern ? sec->tgid == 0 : sec->tgid == tgid)) {
 			file = get_file(sec->file);
 			sec_size = sec->size;
 			break;
@@ -2605,25 +2751,47 @@ NTSTATUS gb_svc_NtAlpcCreateSectionView(const u64 *a)
 		return STATUS_INVALID_HANDLE;
 
 	map_size = (va.view_size == 0 || va.view_size > sec_size) ? sec_size : va.view_size;
-	mapped = vm_mmap(file, 0, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
-	if (IS_ERR_VALUE(mapped)) {
-		fput(file);
-		return STATUS_NO_MEMORY;
+	if (is_kern) {
+		void *kva = gb_alpc_map_kernel_view(file, 0, map_size, &pages, &npages);
+
+		if (!kva) {
+			fput(file);
+			return STATUS_NO_MEMORY;
+		}
+		mapped = (unsigned long)(uintptr_t)kva;
+	} else {
+		mapped = vm_mmap(file, 0, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+		if (IS_ERR_VALUE(mapped)) {
+			fput(file);
+			return STATUS_NO_MEMORY;
+		}
 	}
 
 	v = kzalloc(sizeof(*v), GFP_KERNEL);
 	if (!v) {
-		vm_munmap(mapped, map_size);
+		if (is_kern) {
+			unsigned int i;
+
+			vunmap((void *)(uintptr_t)mapped);
+			for (i = 0; i < npages; i++)
+				put_page(pages[i]);
+			kvfree(pages);
+		} else {
+			vm_munmap(mapped, map_size);
+		}
 		fput(file);
 		return STATUS_NO_MEMORY;
 	}
-	v->tgid = tgid;
+	v->tgid = is_kern ? 0 : tgid;
+	v->is_kernel = is_kern;
 	v->base = mapped;
 	v->size = map_size;
 	v->map_base = mapped;
 	v->map_len = map_size;
 	v->offset = 0;
 	v->file = file; /* ref transferred */
+	v->pages = pages;
+	v->npages = npages;
 
 	mutex_lock(&gb_alpc_lock);
 	list_add_tail(&v->node, &gb_alpc_views);
@@ -2631,7 +2799,7 @@ NTSTATUS gb_svc_NtAlpcCreateSectionView(const u64 *a)
 
 	va.view_base = mapped;
 	va.view_size = map_size;
-	return copy_to_user((void __user *)(uintptr_t)view_ptr, &va, sizeof(va)) ?
+	return gb_alpc_copy_out(view_ptr, &va, sizeof(va)) ?
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
@@ -2640,22 +2808,21 @@ NTSTATUS gb_svc_NtAlpcDeleteSectionView(const u64 *a)
 {
 	u64 base = a[2];
 	u32 tgid = (u32)task_tgid_vnr(current);
+	bool is_kern = gb_alpc_is_kptr(base);
 	struct gb_alpc_view *v, *found = NULL;
 
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry(v, &gb_alpc_views, node) {
-		if (v->tgid == tgid && v->base == base) {
+		if ((is_kern ? v->is_kernel : (!v->is_kernel && v->tgid == tgid)) &&
+		    v->base == base) {
 			list_del(&v->node);
 			found = v;
 			break;
 		}
 	}
 	mutex_unlock(&gb_alpc_lock);
-	if (found) {
-		vm_munmap(found->map_base, found->map_len);
-		fput(found->file);
-		kfree(found);
-	}
+	if (found)
+		gb_alpc_unmap_view_free(found, true);
 	return STATUS_SUCCESS;
 }
 
@@ -2667,10 +2834,10 @@ NTSTATUS gb_svc_NtAlpcCreateSecurityContext(const u64 *a)
 
 	if (!attr_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&sa, (const void __user *)(uintptr_t)attr_ptr, sizeof(sa)))
+	if (gb_alpc_copy_in(&sa, attr_ptr, sizeof(sa)))
 		return STATUS_ACCESS_VIOLATION;
 	sa.context_handle = (u64)atomic64_inc_return(&gb_alpc_next_ctx_id);
-	return copy_to_user((void __user *)(uintptr_t)attr_ptr, &sa, sizeof(sa)) ?
+	return gb_alpc_copy_out(attr_ptr, &sa, sizeof(sa)) ?
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
@@ -2692,7 +2859,7 @@ NTSTATUS gb_svc_NtAlpcCreateResourceReserve(const u64 *a)
 	u64 out_ptr = a[3];
 	u64 res_id = (u64)atomic64_inc_return(&gb_alpc_next_res_id);
 
-	if (out_ptr && copy_to_user((void __user *)(uintptr_t)out_ptr, &res_id, sizeof(res_id)))
+	if (out_ptr && gb_alpc_copy_out(out_ptr, &res_id, sizeof(res_id)))
 		return STATUS_ACCESS_VIOLATION;
 	return STATUS_SUCCESS;
 }
@@ -2725,12 +2892,12 @@ NTSTATUS gb_svc_NtAlpcOpenSenderProcess(const u64 *a)
 
 	if (!out_ptr || !msg_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&pm, (const void __user *)(uintptr_t)msg_ptr, sizeof(pm)))
+	if (gb_alpc_copy_in(&pm, msg_ptr, sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 	if (oa_ptr) {
 		OBJECT_ATTRIBUTES oa;
 
-		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+		if (gb_alpc_copy_in(&oa, oa_ptr, sizeof(oa)))
 			return STATUS_ACCESS_VIOLATION;
 		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
 	}
@@ -2777,12 +2944,12 @@ NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a)
 
 	if (!out_ptr || !msg_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&pm, (const void __user *)(uintptr_t)msg_ptr, sizeof(pm)))
+	if (gb_alpc_copy_in(&pm, msg_ptr, sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 	if (oa_ptr) {
 		OBJECT_ATTRIBUTES oa;
 
-		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+		if (gb_alpc_copy_in(&oa, oa_ptr, sizeof(oa)))
 			return STATUS_ACCESS_VIOLATION;
 		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
 	}
@@ -2822,7 +2989,7 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 	NTSTATUS st;
 
 	memset(&pm, 0, sizeof(pm));
-	if (msg_ptr && copy_from_user(&pm, (const void __user *)(uintptr_t)msg_ptr, sizeof(pm)))
+	if (msg_ptr && gb_alpc_copy_in(&pm, msg_ptr, sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 	tok = gb_alpc_ref_sender_token(&pm);
 	if (!tok)
@@ -2881,6 +3048,30 @@ int gb_alpc_init(void)
 	return NT_SUCCESS(st) ? 0 : -ENOMEM;
 }
 
+void gb_alpc_quiesce(void)
+{
+	struct gb_alpc_port *p;
+	struct gb_alpc_sync_waiter *sw;
+	struct gb_alpc_pending_conn *pc;
+
+	WRITE_ONCE(gb_alpc_exiting, true);
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry(p, &gb_alpc_ports, reg_node) {
+		if (p->inbox)
+			wake_up_all(&p->inbox->wq);
+	}
+	list_for_each_entry(sw, &gb_alpc_sync_waiters, node) {
+		sw->err = STATUS_ALERTED;
+		WRITE_ONCE(sw->done, true);
+		wake_up_all(&sw->wq);
+	}
+	list_for_each_entry(pc, &gb_alpc_pending_conns, node) {
+		if (pc->conn)
+			wake_up_all(&pc->conn->connect_wq);
+	}
+	mutex_unlock(&gb_alpc_lock);
+}
+
 void gb_alpc_exit(void)
 {
 	struct gb_alpc_pending_conn *pc, *pctmp;
@@ -2923,8 +3114,7 @@ void gb_alpc_exit(void)
 	}
 	list_for_each_entry_safe(v, vtmp, &gb_alpc_views, node) {
 		list_del(&v->node);
-		fput(v->file);
-		kfree(v);
+		gb_alpc_unmap_view_free(v, false);
 	}
 	mutex_unlock(&gb_alpc_lock);
 	if (he_port)

@@ -20,13 +20,10 @@
 use super::{
     IocpQueue, NtObject, ObjectAttributes, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
-    STATUS_TIMEOUT, SYS_GETTID, UnicodeString, alloc_handle, dispatch_nt_syscall,
-    lookup_iocp_handle, post_iocp_and_wake, read_obj_attr_path, read_timeout_ms,
-    read_unicode_string, with_nt,
+    STATUS_TIMEOUT, UnicodeString, alloc_handle, dispatch_nt_syscall, lookup_iocp_handle,
+    post_iocp_and_wake, read_obj_attr_path, read_timeout_ms, read_unicode_string, with_nt,
 };
-use crate::runtime::{
-    MAP_FAILED, PROT_READ, PROT_WRITE, TRACE_SYSCALLS, getpid, mmap, munmap, syscall,
-};
+use crate::runtime::{MAP_FAILED, PROT_READ, PROT_WRITE, TRACE_SYSCALLS, mmap, munmap, syscall};
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -175,9 +172,10 @@ fn trace_data(msg_id: u32, data: &[u8]) {
 }
 
 fn current_ids() -> (u32, u32) {
-    let pid = unsafe { getpid() } as u32;
-    let tid = unsafe { syscall(SYS_GETTID) } as u32;
-    (pid, tid)
+    (
+        crate::runtime::current_win_pid(),
+        crate::runtime::current_win_tid(),
+    )
 }
 
 // ---- message attributes ----
@@ -2295,7 +2293,7 @@ mod tests {
     fn view_survives_its_section_name_between_frames() {
         // The sender deletes its section (the file name) right after sending, as rpcrt4
         // does for large replies; the receiver maps the view through the passed descriptor.
-        let path = std::env::temp_dir().join(format!("gb_alpc_fdtest_{}", unsafe { getpid() }));
+        let path = std::env::temp_dir().join(format!("gb_alpc_fdtest_{}", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

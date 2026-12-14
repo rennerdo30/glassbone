@@ -44,20 +44,36 @@
 /* ProcessInformationClass values */
 #define GB_PROC_INFO_BASIC               0U
 #define GB_PROC_INFO_TIMES               4U
+#define GB_PROC_INFO_BASE_PRIORITY       5U
 #define GB_PROC_INFO_DEBUG_PORT          7U
 #define GB_PROC_INFO_ACCESS_TOKEN        9U
+#define GB_PROC_INFO_DEFAULT_HARD_ERROR  12U
+#define GB_PROC_INFO_PRIORITY_CLASS      18U
+#define GB_PROC_INFO_WX86                19U
 #define GB_PROC_INFO_HANDLE_COUNT        20U
+#define GB_PROC_INFO_AFFINITY_MASK       21U
+#define GB_PROC_INFO_PRIORITY_BOOST      22U
 #define GB_PROC_INFO_SESSION             24U
+#define GB_PROC_INFO_FOREGROUND          25U
 #define GB_PROC_INFO_WOW64               26U
 #define GB_PROC_INFO_IMAGE_FILE_NAME     27U
+#define GB_PROC_INFO_BREAK_ON_TERM       29U
 #define GB_PROC_INFO_DEBUG_OBJECT_HANDLE 30U
 #define GB_PROC_INFO_DEBUG_FLAGS         31U
+#define GB_PROC_INFO_HANDLE_TRACING      32U
+#define GB_PROC_INFO_IO_PRIORITY         33U
+#define GB_PROC_INFO_EXECUTE_FLAGS       34U
 #define GB_PROC_INFO_COOKIE              36U
 #define GB_PROC_INFO_IMAGE_INFO          37U
+#define GB_PROC_INFO_PAGE_PRIORITY       39U
+#define GB_PROC_INFO_INSTRUMENTATION_CB  40U
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_PROTECTION          61U
+#define GB_PROC_INFO_DYNAMIC_FUNC_TABLE  62U
 #define GB_PROC_INFO_SUBSYSTEM           64U
+#define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
+#define GB_PROC_INFO_MITIGATION_POLICY   73U
 #define GB_PROC_INFO_SEQUENCE_NUMBER     92U
 
 /* ThreadInformationClass values */
@@ -90,6 +106,14 @@ struct gb_process_basic_info_u {
 	u32 _pad1;
 	u64 unique_process_id;
 	u64 inherited_from_unique_process_id;
+};
+
+/* Exact x64 NT PROCESS_EXTENDED_BASIC_INFORMATION (64 bytes = 0x40) */
+struct gb_process_extended_basic_info_u {
+	u64 size;
+	struct gb_process_basic_info_u basic_info;
+	u32 flags;
+	u32 _pad;
 };
 
 struct gb_thread_basic_info_u {
@@ -606,8 +630,8 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	switch (info_class) {
 	case GB_PROC_INFO_BASIC: {
 		struct gb_process_basic_info_u pbi;
+		bool exited = gb_ps_signaled(proc);
 
-		(void)gb_ps_signaled(proc);
 		memset(&pbi, 0, sizeof(pbi));
 		pbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(proc, l->eprocess_exit_status));
 		pbi.peb_base_address = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb));
@@ -618,7 +642,24 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		pbi.inherited_from_unique_process_id =
 			READ_ONCE(*(u64 *)gb_ps_field(proc,
 				  l->eprocess_inherited_from_unique_process_id));
-		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pbi, sizeof(pbi));
+		if (buf_len == sizeof(struct gb_process_extended_basic_info_u)) {
+			struct gb_process_extended_basic_info_u pebi;
+			u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, l->eprocess_protection));
+			u64 wow64 = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_wow64_process));
+
+			memset(&pebi, 0, sizeof(pebi));
+			pebi.size = sizeof(pebi);
+			pebi.basic_info = pbi;
+			if ((prot & 0x07U) != 0)
+				pebi.flags |= BIT(0); /* IsProtectedProcess */
+			if (wow64 != 0)
+				pebi.flags |= BIT(1); /* IsWow64Process */
+			if (exited)
+				pebi.flags |= BIT(2); /* IsProcessDeleting */
+			st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pebi, sizeof(pebi));
+		} else {
+			st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pbi, sizeof(pbi));
+		}
 		break;
 	}
 	case GB_PROC_INFO_TIMES: {
@@ -671,10 +712,72 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		st = gb_ps_query_image_name(proc, true, buf_ptr, buf_len, ret_ptr);
 		break;
 	case GB_PROC_INFO_CONSOLE_HOST_PROCESS: {
-		u64 owner = READ_ONCE(*(u64 *)gb_ps_field(proc,
-				l->eprocess_inherited_from_unique_process_id));
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u64 owner = (attrs && READ_ONCE(attrs->console_host_set)) ?
+			READ_ONCE(attrs->console_host_process) :
+			READ_ONCE(*(u64 *)gb_ps_field(proc,
+				  l->eprocess_inherited_from_unique_process_id));
 
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &owner, sizeof(owner));
+		break;
+	}
+	case GB_PROC_INFO_DEFAULT_HARD_ERROR: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 mode = attrs ? READ_ONCE(attrs->default_hard_error_mode) : 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &mode, sizeof(mode));
+		break;
+	}
+	case GB_PROC_INFO_PRIORITY_CLASS: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u8 pc[2] = {
+			attrs ? READ_ONCE(attrs->foreground) : 0,
+			attrs ? READ_ONCE(attrs->priority_class) : 2,
+		};
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, pc, sizeof(pc));
+		break;
+	}
+	case GB_PROC_INFO_WX86: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 wx = attrs ? READ_ONCE(attrs->wx86_flags) : 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &wx, sizeof(wx));
+		break;
+	}
+	case GB_PROC_INFO_PRIORITY_BOOST: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 boost = attrs ? READ_ONCE(attrs->priority_boost_disabled) : 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &boost, sizeof(boost));
+		break;
+	}
+	case GB_PROC_INFO_BREAK_ON_TERM: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 brk = attrs ? READ_ONCE(attrs->break_on_termination) : 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &brk, sizeof(brk));
+		break;
+	}
+	case GB_PROC_INFO_IO_PRIORITY: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 iop = attrs ? READ_ONCE(attrs->io_priority) : 2;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &iop, sizeof(iop));
+		break;
+	}
+	case GB_PROC_INFO_EXECUTE_FLAGS: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 ex = attrs ? READ_ONCE(attrs->execute_flags) : 0x32;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &ex, sizeof(ex));
+		break;
+	}
+	case GB_PROC_INFO_PAGE_PRIORITY: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 pp = attrs ? READ_ONCE(attrs->page_priority) : 5;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pp, sizeof(pp));
 		break;
 	}
 	case GB_PROC_INFO_DEBUG_OBJECT_HANDLE:
@@ -728,18 +831,211 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 {
 	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
 	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	const struct gb_ps_layout *l = &gb_ps_layout;
 	PEPROCESS proc = NULL;
+	struct gb_ps_proc_attrs *attrs;
 	bool need_deref = false;
 	NTSTATUS st;
-
-	if (info_class != GB_PROC_INFO_ACCESS_TOKEN)
-		return STATUS_NOT_IMPLEMENTED;
 
 	st = gb_ps_resolve_process_handle(proc_h, &proc, NULL, &need_deref);
 	if (!NT_SUCCESS(st))
 		return st;
 
-	st = gb_se_set_process_access_token(proc, a[2], (u32)a[3]);
+	attrs = gb_ps_process_attrs(proc);
+	switch (info_class) {
+	case GB_PROC_INFO_ACCESS_TOKEN:
+		st = gb_se_set_process_access_token(proc, buf_ptr, buf_len);
+		break;
+	case GB_PROC_INFO_BASE_PRIORITY: {
+		s32 prio = 0;
+
+		if (buf_len != sizeof(prio)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&prio, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(prio))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (prio < -15)
+				prio = -15;
+			if (prio > 15)
+				prio = 15;
+			WRITE_ONCE(*(s8 *)gb_ps_field(proc, l->kprocess_base_priority), (s8)prio);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_DEFAULT_HARD_ERROR: {
+		u32 mode = 0;
+
+		if (buf_len != sizeof(mode)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&mode, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(mode))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->default_hard_error_mode, mode);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_PRIORITY_CLASS: {
+		u8 pc[2];
+
+		if (buf_len != sizeof(pc)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(pc, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(pc))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs) {
+				WRITE_ONCE(attrs->foreground, pc[0]);
+				WRITE_ONCE(attrs->priority_class, pc[1]);
+			}
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_WX86: {
+		u32 wx = 0;
+
+		if (buf_len != sizeof(wx)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&wx, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(wx))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->wx86_flags, wx);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_PRIORITY_BOOST: {
+		u32 boost = 0;
+
+		if (buf_len != sizeof(boost)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&boost, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(boost))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->priority_boost_disabled, boost ? 1U : 0U);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_BREAK_ON_TERM: {
+		u32 brk = 0;
+
+		if (buf_len != sizeof(brk)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&brk, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(brk))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->break_on_termination, brk ? 1U : 0U);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_IO_PRIORITY: {
+		u32 iop = 0;
+
+		if (buf_len != sizeof(iop)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&iop, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(iop))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->io_priority, iop);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_EXECUTE_FLAGS: {
+		u32 ex = 0;
+
+		if (buf_len != sizeof(ex)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&ex, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(ex))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->execute_flags, ex);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_PAGE_PRIORITY: {
+		u32 pp = 0;
+
+		if (buf_len != sizeof(pp)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&pp, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(pp))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs)
+				WRITE_ONCE(attrs->page_priority, pp);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_CONSOLE_HOST_PROCESS: {
+		u64 host = 0;
+
+		if (buf_len != sizeof(host)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&host, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(host))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			if (attrs) {
+				WRITE_ONCE(attrs->console_host_process, host);
+				WRITE_ONCE(attrs->console_host_set, true);
+			}
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_AFFINITY_MASK:
+		st = (buf_len == sizeof(u64)) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	case GB_PROC_INFO_FOREGROUND:
+		st = (buf_len == sizeof(u8)) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	case GB_PROC_INFO_DEBUG_FLAGS:
+	case GB_PROC_INFO_RAISE_UM_EXCEPTION:
+		st = (buf_len == sizeof(u32)) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	case GB_PROC_INFO_HANDLE_TRACING:
+	case GB_PROC_INFO_INSTRUMENTATION_CB:
+	case GB_PROC_INFO_DYNAMIC_FUNC_TABLE:
+	case GB_PROC_INFO_MITIGATION_POLICY:
+		st = STATUS_SUCCESS;
+		break;
+	default:
+		st = STATUS_NOT_IMPLEMENTED;
+		break;
+	}
+
 	if (need_deref)
 		gb_ob_dereference(proc);
 	return st;

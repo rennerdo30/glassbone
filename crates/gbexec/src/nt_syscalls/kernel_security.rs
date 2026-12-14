@@ -4,7 +4,7 @@
 use super::token::TokenData;
 use super::{
     NtObject, ObjectAttributes, STATUS_INFO_LENGTH_MISMATCH, STATUS_NOT_IMPLEMENTED,
-    STATUS_SUCCESS, SYS_GETTID, syscall, with_nt,
+    STATUS_SUCCESS, with_nt,
 };
 use crate::runtime::{
     kernel_close_handle, kernel_open_process_token, kernel_service, kernel_service_call,
@@ -291,7 +291,7 @@ fn resolve_gbexec_process_pid(proc_h: u64) -> Option<u32> {
         return None;
     }
     with_nt(|st| match st.handles.get(&proc_h) {
-        Some(NtObject::Process { pid, .. }) => Some(*pid),
+        Some(NtObject::Process { pid, .. }) => Some(crate::runtime::win_cid_from_linux(*pid)),
         _ => None,
     })
 }
@@ -300,7 +300,7 @@ fn is_current_thread_handle(thread_h: u64) -> bool {
     if thread_h == CURRENT_THREAD {
         return true;
     }
-    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
+    let cur_tid = crate::runtime::current_win_tid();
     with_nt(|st| match st.handles.get(&thread_h) {
         Some(NtObject::Thread { tid, .. }) => *tid == cur_tid,
         _ => false,

@@ -3593,7 +3593,14 @@ unsafe extern "win64" fn iphlp_get_extended_tcp_table(
             core::ptr::copy_nonoverlapping(rip.to_le_bytes().as_ptr(), p.add(12), 4);
             core::ptr::copy_nonoverlapping(rp.to_le_bytes().as_ptr(), p.add(16), 4);
             if row_sz >= 24 {
-                core::ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), p.add(20), 4);
+                let win_pid = if pid == 0 {
+                    0
+                } else if pid == 1 {
+                    4
+                } else {
+                    crate::runtime::win_cid_from_linux(pid)
+                };
+                core::ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), p.add(20), 4);
             }
         }
         *size_ptr = need;

@@ -29,6 +29,8 @@ NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 					 ULONG page_prot, ULONG alloc_attrs, HANDLE file_h);
 NTSTATUS gb_section_open_handle_kernel(PHANDLE out_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa);
 NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz);
+NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz,
+				  PLARGE_INTEGER section_off);
 NTSTATUS gb_section_unmap_system(PVOID mapped_base);
 NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 				ULONG_PTR zero_bits, PLARGE_INTEGER sec_off,

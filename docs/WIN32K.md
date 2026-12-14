@@ -160,7 +160,34 @@ the real drivers of the set.
    Windows 11 inbox GUI apps (`regedit.exe`, `notepad.exe`, `charmap.exe`, `winver.exe`) live
    rootlessly on KDE Plasma Wayland with zero ghosting and clean `rmmod glassbone` (`RC=0`,
    `TAINT=12288`, zero kernel warnings/oopses).
-8. **Next** — 4-byte-aligned `PspCidTable` PID/TID allocation (unblocking `basesrv.dll!BaseSrvCreateProcess`
-   ownership checks for all `CreateProcessW`/`services.exe`/`Themes` spawns under live `csrss`),
-   full `Themes` service (`\Sessions\1\Windows\ThemeSection` / `aero.msstyles`) + native
-   `winlogon.exe` session host, and real WDDM hardware D3D11 + `dwm.exe` swapchain integration.
+8. **Done** — Authentic 4-byte-aligned `PspCidTable` PID/TID allocation (`win_cid = linux_pid << 2`,
+   System = `4`), full `basesrv.dll!BaseSrvCreateProcess` + `csrsrv.dll!CsrCreateProcess` +
+   `sxssrv.dll` child-process creation under live `csrss0` + `csrss1`, live unmodified Windows 11
+   `Themes` service (`themeservice.dll`, `4  RUNNING`) + `UXInit.dll` + `uxtheme.dll` +
+   `Aero.msstyles` modern visual styles rendered rootlessly on KDE Plasma Wayland, and native
+   Ring-0 kernel ALPC (`msrpc.sys`) + Session-1 `winlogon.exe` bring-up. Added 64-byte
+   `PROCESS_EXTENDED_BASIC_INFORMATION` and full Ring-0 `NtSetInformationProcess` /
+   `NtQueryInformationProcess` attribute classes (`kernel/nt_ps.h`, `kernel/nt_ps.c`,
+   `kernel/nt_ps_svc.c`), cross-process `NtMapViewOfSection*` / `NtUnmapViewOfSection*` /
+   `NtQueryVirtualMemory` (`kernel/nt_section.c`), `PS_CREATE_INFO` `SuccessState` population
+   and `NtQuerySystemInformationEx(0xB5/0xE6)` (`crates/gbexec/src/nt_syscalls.rs`),
+   `MmMapViewInSessionSpaceEx` / `MmMapViewInSystemSpaceEx` 64 KiB section-offset support
+   (`kernel/nt_section.c`, `kernel/nt_win32k_rt.c`), full dual-mode (user + kernel `vmap`) Ring-0
+   `ZwAlpc*` bridge (`kernel/nt_alpc.c`, `kernel/nt_win32k_exports.c`) with clean `gb_alpc_quiesce`
+   + `gb_iocp_quiesce` kthread teardown (`kernel/nt_iocp.c`, `kernel/nt_exports.c`), canonical
+   `\Device\HarddiskVolume1\...` `ObQueryNameString` file-object path reporting (`kernel/nt_file.c`),
+   and `--enable-themes` (`UXInit.dll`) in `samples/seamless_host/seamless_host.c`. Verified live
+   on Linux 7.3.8: 0 kmod/modpost/objtool/BTF warnings, `cargo fmt --all -- --check`,
+   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (94/94),
+   13/13 `samples/*_services` kernel suites (including live `w32_services`, 60/60 `ps_services`,
+   36/36 `section_services`), 2x consecutive live 7/7 Windows 11 service chains, unmodified
+   Windows 11 `winlogon.exe` passing `NtUserRegisterLogonProcess -> 1` (over real Ring-0
+   `msrpc.sys` ALPC) + `NtUserCreateWindowStation("WinSta0")` + `NtUserCreateDesktopEx("Winlogon", "Default")`
+   + `NtUserSwitchDesktop -> 1`, unmodified Windows 11 `Themes` (`4  RUNNING`) + `UXInit.dll`
+   creating 1,296 `Aero.msstyles` session-mapped DIB sections + `NtUserRegisterUserApiHook -> 1` +
+   `NtUserLoadUserApiHook -> uxtheme.dll -> 1` + `\Sessions\1\Windows\ThemeSection`, live rootless
+   KDE Plasma Wayland capture of modern Windows 11 visual styles in unmodified `winver.exe` and
+   `charmap.exe`, and clean `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel warnings/oopses).
+9. **Next** — `StateRepository` / `AppContainer` profile storage + `NtImpersonateAnonymousToken` so
+   unmodified `winlogon.exe` completes native `fontdrvhost.exe` + `UXInit.dll` spawn end-to-end,
+   and real WDDM hardware D3D11 + `dwm.exe` swapchain integration.

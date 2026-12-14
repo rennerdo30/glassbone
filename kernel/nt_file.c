@@ -2182,6 +2182,36 @@ bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
 		snprintf(out, cap, "\\Device\\HarddiskVolume1%s", p + 14);
 	} else if (strncasecmp(p, "\\SystemRoot", 11) == 0) {
 		snprintf(out, cap, "\\Device\\HarddiskVolume1\\Windows%s", p + 11);
+	} else if (f->linux_path && f->linux_path[0]) {
+		char win_root_buf[GLASSBONE_MAX_WIN_PATH];
+		const char *win_root = gb_file_windows_root(win_root_buf, sizeof(win_root_buf));
+		const char *drive_c = gb_drive_c_dir ? gb_drive_c_dir :
+				      "/home/tom/.local/state/glassbone/drive_c";
+		size_t wr_len = win_root ? strlen(win_root) : 0;
+		size_t dc_len = strlen(drive_c);
+		bool matched = false;
+
+		if (wr_len > 0 && strncasecmp(f->linux_path, win_root, wr_len) == 0 &&
+		    (f->linux_path[wr_len] == '/' || f->linux_path[wr_len] == '\0')) {
+			snprintf(out, cap, "\\Device\\HarddiskVolume1\\Windows%s",
+				 f->linux_path + wr_len);
+			matched = true;
+		} else if (dc_len > 0 && strncasecmp(f->linux_path, drive_c, dc_len) == 0 &&
+			   (f->linux_path[dc_len] == '/' || f->linux_path[dc_len] == '\0')) {
+			snprintf(out, cap, "\\Device\\HarddiskVolume1%s",
+				 f->linux_path + dc_len);
+			matched = true;
+		}
+		if (matched) {
+			size_t i;
+
+			for (i = 0; out[i]; i++) {
+				if (out[i] == '/')
+					out[i] = '\\';
+			}
+		} else {
+			strscpy(out, p, cap);
+		}
 	} else {
 		strscpy(out, p, cap);
 	}

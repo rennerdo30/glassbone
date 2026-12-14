@@ -332,12 +332,22 @@ static void handle_command(GbWmHeader *hdr, uint8_t *cap_buf) {
     hdr->cmd_ack_seq = seq;
 }
 
-/* Optional Session-1 bootstrap (WinSta0\Default + fontdrvhost UMFD + Segoe UI). */
+/* Optional Session-1 bootstrap (WinSta0\Default + fontdrvhost UMFD + Segoe UI + optional UXInit Aero themes). */
 static void bootstrap_session_if_requested(int argc, char **argv) {
     if (argc < 2) return;
-    int spawn_umfd = (strcmp(argv[1], "--spawn-umfd") == 0);
-    DWORD umfd_pid = spawn_umfd ? 0 : (DWORD)strtoul(argv[1], NULL, 10);
-    if (!spawn_umfd && umfd_pid == 0) return;
+    int spawn_umfd = 0;
+    int enable_themes = 0;
+    DWORD umfd_pid = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--spawn-umfd") == 0) {
+            spawn_umfd = 1;
+        } else if (strcmp(argv[i], "--enable-themes") == 0) {
+            enable_themes = 1;
+        } else if (umfd_pid == 0) {
+            umfd_pid = (DWORD)strtoul(argv[i], NULL, 10);
+        }
+    }
+    if (!spawn_umfd && umfd_pid == 0 && !enable_themes) return;
 
     HWINSTA ws = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED);
     if (!ws) ws = CreateWindowStationW(L"WinSta0", 0, MAXIMUM_ALLOWED, NULL);
@@ -402,6 +412,32 @@ static void bootstrap_session_if_requested(int argc, char **argv) {
     printf("[seamless-host] fonts loaded: segoeui=%d consola=%d tahoma=%d micross=%d\n",
            af1, af2, af3, af4);
     fflush(stdout);
+
+    if (enable_themes) {
+        HMODULE hUx = LoadLibraryW(L"UXInit.dll");
+        if (hUx) {
+            typedef HRESULT (WINAPI *FnVoid)(void);
+            typedef BOOL    (WINAPI *FnWatch)(void);
+            typedef HRESULT (WINAPI *FnTok)(HANDLE);
+            FnVoid  pEarly     = (FnVoid)(void *)GetProcAddress(hUx, "ThemesOnEarlyCreateSession");
+            FnWatch pWatch     = (FnWatch)(void *)GetProcAddress(hUx, "ThemeWatchForStart");
+            FnVoid  pCreate    = (FnVoid)(void *)GetProcAddress(hUx, "ThemesOnCreateSession");
+            FnTok   pUserLogon = (FnTok)(void *)GetProcAddress(hUx, "ThemeUserLogon");
+            FnTok   pOnLogon   = (FnTok)(void *)GetProcAddress(hUx, "ThemesOnLogon");
+            HRESULT hr_early = pEarly ? pEarly() : E_NOTIMPL;
+            BOOL    ok_watch = pWatch ? pWatch() : FALSE;
+            HRESULT hr_create = pCreate ? pCreate() : E_NOTIMPL;
+            HANDLE hTok = NULL;
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &hTok);
+            HRESULT hr_ulog = (pUserLogon && hTok) ? pUserLogon(hTok) : E_NOTIMPL;
+            HRESULT hr_olog = (pOnLogon && hTok) ? pOnLogon(hTok) : E_NOTIMPL;
+            if (hTok) CloseHandle(hTok);
+            printf("[seamless-host] UXInit themes: early=0x%lx watch=%d create=0x%lx ulog=0x%lx olog=0x%lx\n",
+                   (unsigned long)hr_early, ok_watch, (unsigned long)hr_create,
+                   (unsigned long)hr_ulog, (unsigned long)hr_olog);
+            fflush(stdout);
+        }
+    }
 }
 
 int main(int argc, char **argv) {

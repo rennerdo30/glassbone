@@ -126,9 +126,13 @@ static u64 gb_wnf_scope_key(u64 state_name, u64 explicit_scope)
 	u32 scope = gb_wnf_decode_scope(state_name);
 
 	if (scope == GB_WNF_SCOPE_PROCESS) {
+		PEPROCESS proc;
+
 		if (explicit_scope)
 			return explicit_scope;
-		return (u64)(u32)task_tgid_vnr(current);
+		proc = gb_ps_current_process();
+		return (u64)(uintptr_t)(proc ? gb_ps_process_id(proc) :
+					       gb_ps_encode_cid(task_tgid_vnr(current)));
 	}
 	if (scope == GB_WNF_SCOPE_SESSION) {
 		PEPROCESS proc = gb_ps_current_process();

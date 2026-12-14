@@ -100,7 +100,8 @@ static uint32_t handle_kind(uint64_t h)
 static uint64_t duplicate_from(pid_t source_pid, uint64_t h, uint32_t options, int32_t *status)
 {
 	struct gb_handle_op op = { .op = GB_HANDLE_OP_DUPLICATE, .handle = h,
-				   .source_pid = (uint32_t)source_pid, .options = options };
+				   .source_pid = source_pid ? ((uint32_t)source_pid << 2) : 0U,
+				   .options = options };
 
 	*status = ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) ? -1 : op.nt_status;
 	return *status ? 0 : op.handle;

@@ -97,6 +97,29 @@ extern const struct gb_ps_layout gb_ps_layout;
 /* The Windows System process has process id 4 */
 #define GB_PS_SYSTEM_PROCESS_ID 4
 
+/*
+ * Authentic Windows PspCidTable IDs are 4-byte aligned (4, 8, 12, ...); user
+ * and kernel components (notably basesrv.dll!BaseSrvCreateProcess) pack flag
+ * bits into the low two bits and mask `id & ~3`. Map every Linux pid_t >= 2
+ * bijectively to `(u64)(u32)pid << 2` (8, 12, 16, ...) while System keeps 4.
+ */
+static inline HANDLE gb_ps_encode_cid(pid_t nr)
+{
+	if (nr <= 0)
+		return NULL;
+	return (HANDLE)(uintptr_t)((u64)(u32)nr << 2);
+}
+
+static inline bool gb_ps_decode_cid(HANDLE id, pid_t *out_nr)
+{
+	uintptr_t raw = (uintptr_t)id;
+
+	if (raw < 8 || (raw & 3) != 0 || (raw >> 2) > (uintptr_t)INT_MAX)
+		return false;
+	*out_nr = (pid_t)(raw >> 2);
+	return true;
+}
+
 /* Real Object Manager types for EPROCESS and ETHREAD (K3). */
 extern POBJECT_TYPE gb_ps_process_type;
 extern POBJECT_TYPE gb_ps_thread_type;
@@ -143,6 +166,7 @@ void      gb_ps_set_thread_apc_process(PETHREAD thread, PEPROCESS process);
 HANDLE    gb_ps_thread_process_id(PETHREAD thread);
 HANDLE    gb_ps_thread_id(PETHREAD thread);
 HANDLE    gb_ps_process_id(PEPROCESS process);
+pid_t     gb_ps_process_linux_tgid(PEPROCESS process);
 bool      gb_ps_is_system_thread(PETHREAD thread);
 
 /* Field access by layout offset */
@@ -223,6 +247,23 @@ void gb_ps_clear_kthread_alias(struct task_struct *kthread);
 /* The thread's dispatcher state (nt_ke.c). */
 struct gb_ke_thread;
 struct gb_ke_thread *gb_ps_thread_ke(PETHREAD thread);
+
+/* Per-process NT attributes queried/set via Nt{Query,Set}InformationProcess. */
+struct gb_ps_proc_attrs {
+	u32 default_hard_error_mode;
+	u8  priority_class;
+	u8  foreground;
+	u16 _pad0;
+	u32 wx86_flags;
+	u32 priority_boost_disabled;
+	u32 break_on_termination;
+	u32 io_priority;
+	u32 execute_flags;
+	u32 page_priority;
+	u64 console_host_process;
+	bool console_host_set;
+};
+struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);

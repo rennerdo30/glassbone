@@ -2424,19 +2424,19 @@ static NTSTATUS NTAPI rt_MmUnloadSystemImage(PVOID sec)
 }
 
 static NTSTATUS NTAPI rt_MmMapViewInSessionSpaceEx(PVOID sec, PVOID *base, PSIZE_T sz,
-						   PLARGE_INTEGER off, u64 *flags)
+						   PLARGE_INTEGER off, ULONG_PTR flags)
 {
-	(void)off;
-	(void)flags;
-	return gb_section_map_system(sec, base, sz);
+	if (flags & ~1ULL)
+		return STATUS_INVALID_PARAMETER_5;
+	return gb_section_map_system_ex(sec, base, sz, off);
 }
 
 static NTSTATUS NTAPI rt_MmMapViewInSystemSpaceEx(PVOID sec, PVOID *base, PSIZE_T sz,
-						  PLARGE_INTEGER off, u64 *flags)
+						  PLARGE_INTEGER off, ULONG_PTR flags)
 {
-	(void)off;
-	(void)flags;
-	return gb_section_map_system(sec, base, sz);
+	if (flags & ~1ULL)
+		return STATUS_INVALID_PARAMETER_5;
+	return gb_section_map_system_ex(sec, base, sz, off);
 }
 
 static NTSTATUS NTAPI rt_MmCommitSessionMappedView(PVOID base, SIZE_T sz)

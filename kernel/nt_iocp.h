@@ -14,6 +14,7 @@ extern POBJECT_TYPE gb_wait_pkt_type;
 extern POBJECT_TYPE gb_wf_type;
 
 int  gb_iocp_init(void);
+void gb_iocp_quiesce(void);
 void gb_iocp_exit(void);
 
 /* Post a completion packet directly into a referenced kernel IoCompletion object. */

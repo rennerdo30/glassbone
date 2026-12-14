@@ -31,6 +31,37 @@ pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 pub const SYS_MODIFY_LDT: i64 = 154;
 
+/// Encode a Linux `pid_t` (`>= 1`) into an authentic 4-byte-aligned Windows `PspCidTable`
+/// process/thread ID (`linux_pid << 2`: System = 4, user processes/threads = 8, 12, 16, ...).
+#[inline]
+pub fn win_cid_from_linux(pid: u32) -> u32 {
+    pid.wrapping_shl(2)
+}
+
+/// Decode a 4-byte-aligned Windows user process/thread ID back into its Linux `pid_t`.
+/// Rejects System (4), Idle (0), and any unaligned ID.
+#[inline]
+pub fn linux_pid_from_win(cid: u32) -> Option<u32> {
+    if cid >= 8 && (cid & 3) == 0 {
+        Some(cid >> 2)
+    } else {
+        None
+    }
+}
+
+/// Calling process's 4-byte-aligned Windows `UniqueProcessId`.
+#[inline]
+pub fn current_win_pid() -> u32 {
+    win_cid_from_linux(unsafe { getpid() as u32 })
+}
+
+/// Calling thread's 4-byte-aligned Windows `UniqueThread`.
+#[inline]
+pub fn current_win_tid() -> u32 {
+    const SYS_GETTID_NR: i64 = 186;
+    win_cid_from_linux(unsafe { syscall(SYS_GETTID_NR) as u32 })
+}
+
 /// Private slots inside our 8KB TEB64 region (well past sizeof(TEB64) = 0x1838)
 /// used in WoW64 mode to switch between Linux glibc TLS (`FS_BASE`), 32-bit `TEB32`
 /// (`FS` LDT selector), and re-entrant 32<->64 Heaven's Gate bridge/callback stacks.

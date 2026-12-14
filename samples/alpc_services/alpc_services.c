@@ -369,7 +369,7 @@ int main(void)
 				     (uint64_t)(uintptr_t)&rlen, 0, (uint64_t)(uintptr_t)&to_3s };
 		struct port_msg *rm = (struct port_msg *)rbuf;
 		CHECK(svc_call11(s_swr, swa) == STATUS_SUCCESS && (rm->type & 0xFF) == 10 &&
-		      rm->pid == (uint64_t)cpid && strcmp((char *)(rbuf + sizeof(*rm)), "HELLO") == 0,
+		      rm->pid == ((uint64_t)cpid << 2) && strcmp((char *)(rbuf + sizeof(*rm)), "HELLO") == 0,
 		      "server received LPC_CONNECTION_REQUEST with child PID and HELLO");
 	}
 

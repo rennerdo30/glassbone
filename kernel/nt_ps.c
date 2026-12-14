@@ -163,6 +163,7 @@ struct gb_ps_object {
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	struct gb_ke_thread  ke;       /* threads: dispatcher state (mutants, active wait, APC) */
+	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
 };
@@ -303,10 +304,15 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 		return NULL;
 	refcount_set(&obj->refs, 1);
 	obj->is_process = process;
-	if (process)
+	if (process) {
 		obj->cookie = get_random_u32() | 1U;
-	else
+		obj->attrs.priority_class = 2; /* PROCESS_PRIORITY_CLASS_NORMAL */
+		obj->attrs.io_priority = 2;    /* IoPriorityNormal */
+		obj->attrs.execute_flags = 0x32;
+		obj->attrs.page_priority = 5;
+	} else {
 		gb_ke_thread_init(&obj->ke);
+	}
 	return obj;
 }
 
@@ -407,12 +413,14 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	{
 		struct task_struct *parent = rcu_dereference(task->real_parent);
 
-		parent_id = (u64)task_tgid_vnr(parent);
+		parent_id = (parent && (parent->flags & PF_KTHREAD)) ?
+			    GB_PS_SYSTEM_PROCESS_ID :
+			    (u64)(uintptr_t)gb_ps_encode_cid(task_tgid_vnr(parent));
 		if (parent)
 			parent_tgid = get_pid(task_tgid(parent));
 	}
 	rcu_read_unlock();
-	gb_ps_init_process_body(proc, (u64)pid_vnr(tgid), parent_id,
+	gb_ps_init_process_body(proc, (u64)(uintptr_t)gb_ps_encode_cid(pid_vnr(tgid)), parent_id,
 				gb_ps_task_start_time(task->group_leader), task->group_leader->comm);
 	proc->session_id = GB_PS_INTERACTIVE_SESSION;
 
@@ -477,7 +485,7 @@ static void gb_ps_init_thread_body(struct gb_ps_object *thread, struct task_stru
 	*(u64 *)gb_ps_at(thread, L.ethread_create_time) = gb_ps_task_start_time(task);
 	cid->UniqueProcess = (HANDLE)(uintptr_t)
 		*(u64 *)gb_ps_at(proc, L.eprocess_unique_process_id);
-	cid->UniqueThread = (HANDLE)(uintptr_t)pid_vnr(thread->pid);
+	cid->UniqueThread = gb_ps_encode_cid(pid_vnr(thread->pid));
 	gb_ps_init_list(thread, L.ethread_thread_list_entry);
 	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) = GB_ETHREAD_CROSS_INSERTED;
 	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = STATUS_PENDING;
@@ -739,12 +747,12 @@ PEPROCESS gb_ps_system_process(void)
 
 PETHREAD gb_ps_lookup_thread(HANDLE thread_id)
 {
-	pid_t nr = (pid_t)(uintptr_t)thread_id;
+	pid_t nr;
 	struct task_struct *task;
 	struct gb_ps_object *thread;
 	struct pid *pid;
 
-	if (nr <= 0)
+	if (!gb_ps_decode_cid(thread_id, &nr))
 		return NULL;
 	pid = find_get_pid(nr);
 	if (!pid)
@@ -760,16 +768,16 @@ PETHREAD gb_ps_lookup_thread(HANDLE thread_id)
 
 PEPROCESS gb_ps_lookup_process(HANDLE process_id)
 {
-	pid_t nr = (pid_t)(uintptr_t)process_id;
+	pid_t nr;
 	struct task_struct *task;
 	struct gb_ps_object *proc = NULL;
 	struct pid *pid;
 
-	if (nr == GB_PS_SYSTEM_PROCESS_ID) {
+	if ((uintptr_t)process_id == GB_PS_SYSTEM_PROCESS_ID) {
 		refcount_inc(&gb_ps_system->refs);
 		return (PEPROCESS)gb_ps_system->body;
 	}
-	if (nr <= 0)
+	if (!gb_ps_decode_cid(process_id, &nr))
 		return NULL;
 	pid = find_get_pid(nr);
 	if (!pid)
@@ -923,6 +931,15 @@ HANDLE gb_ps_process_id(PEPROCESS process)
 	return (HANDLE)(uintptr_t)*(u64 *)gb_ps_field(process, L.eprocess_unique_process_id);
 }
 
+pid_t gb_ps_process_linux_tgid(PEPROCESS process)
+{
+	pid_t nr;
+
+	if (!process)
+		return 0;
+	return gb_ps_decode_cid(gb_ps_process_id(process), &nr) ? nr : 0;
+}
+
 bool gb_ps_is_system_thread(PETHREAD thread)
 {
 	return thread &&
@@ -1039,6 +1056,18 @@ u32 gb_ps_process_cookie(PEPROCESS process)
 		cookie = obj->cookie;
 	rcu_read_unlock();
 	return cookie;
+}
+
+struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+
+	if (!process)
+		return NULL;
+	obj = gb_ps_from_body(process);
+	if (!obj || !obj->is_process)
+		return NULL;
+	return &obj->attrs;
 }
 
 size_t gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap)
@@ -1179,7 +1208,12 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	struct gb_ps_object *obj = container_of(work, struct gb_ps_object, teardown);
 
 	/* The table stays until the object is freed: other processes may still hold it */
-	gb_section_on_process_exit((u32)(uintptr_t)gb_ps_process_id((PEPROCESS)obj->body));
+	{
+		pid_t linux_tgid = gb_ps_process_linux_tgid((PEPROCESS)obj->body);
+
+		if (linux_tgid > 0)
+			gb_section_on_process_exit((u32)linux_tgid);
+	}
 	gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	gb_ps_put(obj);
 }

@@ -15,6 +15,7 @@
 #include <linux/spinlock.h>
 #include <linux/list.h>
 #include <linux/wait.h>
+#include <linux/kthread.h>
 #include <linux/sched/signal.h>
 #include <linux/ktime.h>
 #include <linux/uaccess.h>
@@ -95,6 +96,7 @@ struct gb_iocp_packet {
 
 struct gb_iocp_obj {
 	DISPATCHER_HEADER header; /* offset 0: Type=QueueObject(4), SignalState=depth */
+	struct list_head all_node;
 	spinlock_t lock;
 	wait_queue_head_t wq;
 	struct list_head packets;
@@ -134,6 +136,14 @@ struct gb_wf_obj {
 /* Global list of armed WaitCompletionPackets (IRQ-safe spinlock, never held across sleep). */
 static DEFINE_SPINLOCK(gb_wait_pkt_lock);
 static LIST_HEAD(gb_wait_pkts);
+static DEFINE_SPINLOCK(gb_iocp_all_lock);
+static LIST_HEAD(gb_iocp_all_list);
+
+static inline bool gb_iocp_kthread_stopping(void)
+{
+	return (current->flags & PF_KTHREAD) &&
+	       (kthread_should_stop() || gb_ke_is_unloading());
+}
 
 /* ---- Object Manager Delete Procedures ---- */
 
@@ -142,6 +152,10 @@ static void gb_iocp_delete(PVOID obj)
 	struct gb_iocp_obj *iocp = obj;
 	struct gb_iocp_packet *pkt, *tmp;
 	unsigned long flags;
+
+	spin_lock_irqsave(&gb_iocp_all_lock, flags);
+	list_del_init(&iocp->all_node);
+	spin_unlock_irqrestore(&gb_iocp_all_lock, flags);
 
 	spin_lock_irqsave(&iocp->lock, flags);
 	list_for_each_entry_safe(pkt, tmp, &iocp->packets, node) {
@@ -352,13 +366,16 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 	ktime_t deadline = 0;
 	int rc;
 
+	if (gb_iocp_kthread_stopping())
+		return -EINTR;
 	if (!nt_timeout) {
 		gb_ke_set_iocp_wait_task(cur, current);
 		rc = wait_event_interruptible(iocp->wq,
 					      READ_ONCE(iocp->depth) > 0 ||
-					      gb_ke_has_io_apcs(cur));
+					      gb_ke_has_io_apcs(cur) ||
+					      gb_iocp_kthread_stopping());
 		gb_ke_set_iocp_wait_task(cur, NULL);
-		return rc;
+		return gb_iocp_kthread_stopping() ? -EINTR : rc;
 	}
 	if (!gb_ke_compute_deadline(*nt_timeout, &deadline))
 		return -ETIMEDOUT;
@@ -366,6 +383,8 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 	for (;;) {
 		ktime_t now, rem;
 
+		if (gb_iocp_kthread_stopping())
+			return -EINTR;
 		if (READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur))
 			return 0;
 		now = ktime_get();
@@ -375,9 +394,12 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 		gb_ke_set_iocp_wait_task(cur, current);
 		rc = wait_event_interruptible_hrtimeout(
 			iocp->wq,
-			READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur),
+			READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur) ||
+			gb_iocp_kthread_stopping(),
 			rem);
 		gb_ke_set_iocp_wait_task(cur, NULL);
+		if (gb_iocp_kthread_stopping())
+			return -EINTR;
 		if (rc == 0)
 			return 0;
 		if (rc == -ETIME)
@@ -412,6 +434,13 @@ NTSTATUS gb_iocp_create_kernel(PHANDLE out_h, ACCESS_MASK desired,
 	INIT_LIST_HEAD(&iocp->packets);
 	iocp->depth = 0;
 	iocp->max_concurrency = concurrency;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&gb_iocp_all_lock, flags);
+		list_add_tail(&iocp->all_node, &gb_iocp_all_list);
+		spin_unlock_irqrestore(&gb_iocp_all_lock, flags);
+	}
 
 	st = gb_ob_create_handle(obj, desired ? desired : GB_IOCP_ALL_ACCESS, attrs, &h);
 	gb_ob_dereference(obj);
@@ -462,6 +491,8 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 		if (rc < 0) {
 			gb_ob_dereference(obj);
 			*removed_out = 0;
+			if (gb_iocp_kthread_stopping())
+				return STATUS_ALERTED;
 			if (fatal_signal_pending(current))
 				return STATUS_THREAD_IS_TERMINATING;
 			return alertable ? STATUS_USER_APC : GB_STATUS_KERNEL_APC;
@@ -667,6 +698,13 @@ NTSTATUS gb_svc_NtCreateIoCompletion(const u64 *a)
 	INIT_LIST_HEAD(&iocp->packets);
 	iocp->depth = 0;
 	iocp->max_concurrency = max_conc;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&gb_iocp_all_lock, flags);
+		list_add_tail(&iocp->all_node, &gb_iocp_all_list);
+		spin_unlock_irqrestore(&gb_iocp_all_lock, flags);
+	}
 
 	st = gb_ob_create_handle(obj, desired ? desired : GB_IOCP_ALL_ACCESS, handle_attrs, &h);
 	gb_ob_dereference(obj);
@@ -1503,6 +1541,17 @@ int gb_iocp_init(void)
 		return -ENOMEM;
 	}
 	return 0;
+}
+
+void gb_iocp_quiesce(void)
+{
+	struct gb_iocp_obj *iocp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_iocp_all_lock, flags);
+	list_for_each_entry(iocp, &gb_iocp_all_list, all_node)
+		wake_up_all(&iocp->wq);
+	spin_unlock_irqrestore(&gb_iocp_all_lock, flags);
 }
 
 void gb_iocp_exit(void)

@@ -425,7 +425,12 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 		s->num_buffers = s->min_buffers;
 		s->free_buffers = s->min_buffers;
 		s->provider_id = *(const u32 *)(tmp->hdr + GB_ETW_WLI_PROVIDER_ID);
-		s->owner_pid = (u64)task_tgid_vnr(current);
+		{
+			PEPROCESS proc = gb_ps_current_process();
+
+			s->owner_pid = (u64)(uintptr_t)(proc ? gb_ps_process_id(proc) :
+							       gb_ps_encode_cid(task_tgid_vnr(current)));
+		}
 		memcpy(s->name, tmp->name, (name_chars + 1) * sizeof(WCHAR));
 		s->name_chars = name_chars;
 		memcpy(s->log_file, tmp->log_file, (file_chars + 1) * sizeof(WCHAR));

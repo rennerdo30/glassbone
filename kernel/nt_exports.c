@@ -459,27 +459,30 @@ int gb_nt_register_process(const struct gb_register_process *req)
 			memset(&info, 0, sizeof(info));
 			info.Size = sizeof(info);
 			info.Flags = 1; /* FileOpenNameAvailable */
-			info.ParentProcessId = (HANDLE)(uintptr_t)ppid;
-			info.CreatingThreadId.UniqueProcess = (HANDLE)(uintptr_t)ppid;
-			info.CreatingThreadId.UniqueThread = (HANDLE)(uintptr_t)ppid;
+			info.ParentProcessId = gb_ps_encode_cid(ppid);
+			info.CreatingThreadId.UniqueProcess = gb_ps_encode_cid(ppid);
+			info.CreatingThreadId.UniqueThread = gb_ps_encode_cid(ppid);
 			info.ImageFileName = &img_u;
 			info.CommandLine = &cmd_u;
 			info.CreationStatus = STATUS_SUCCESS;
 
 			for (i = 0; i < n_proc; i++) {
+				HANDLE win_pid = gb_ps_encode_cid(tgid);
+				HANDLE win_ppid = gb_ps_encode_cid(ppid);
+
 				if (unlikely(gb_trace_nt))
 					pr_info("glassbone[trace]: PsNotify CREATE pid=%d ppid=%d kind=%d fn=%px img='%s'\n",
 						tgid, ppid, (int)snaps[i].kind,
 						snaps[i].routine, req->image_path);
 				if (snaps[i].kind == GB_NOTIFY_PROC) {
 					gb_win64_call3(snaps[i].routine,
-						       (u64)(uintptr_t)ppid,
-						       (u64)(uintptr_t)tgid,
+						       (u64)(uintptr_t)win_ppid,
+						       (u64)(uintptr_t)win_pid,
 						       1ULL);
 				} else {
 					gb_win64_call3(snaps[i].routine,
 						       (u64)(uintptr_t)gb_ps_current_process(),
-						       (u64)(uintptr_t)tgid,
+						       (u64)(uintptr_t)win_pid,
 						       (u64)(uintptr_t)&info);
 				}
 			}
@@ -514,7 +517,7 @@ int gb_nt_register_process(const struct gb_register_process *req)
 						req->image_path);
 				gb_win64_call3(snaps[i].routine,
 					       (u64)(uintptr_t)&img_u,
-					       (u64)(uintptr_t)tgid,
+					       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 					       (u64)(uintptr_t)&iinfo);
 			}
 		}
@@ -560,13 +563,13 @@ void gb_nt_unregister_current_process(void)
 				tgid, (int)snaps[i].kind, snaps[i].routine);
 		if (snaps[i].kind == GB_NOTIFY_PROC) {
 			gb_win64_call3(snaps[i].routine,
-				       (u64)(uintptr_t)ppid,
-				       (u64)(uintptr_t)tgid,
+				       (u64)(uintptr_t)gb_ps_encode_cid(ppid),
+				       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 				       0ULL);
 		} else {
 			gb_win64_call3(snaps[i].routine,
 				       (u64)(uintptr_t)gb_ps_current_process(),
-				       (u64)(uintptr_t)tgid,
+				       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 				       0ULL);
 		}
 	}
@@ -1503,7 +1506,7 @@ static const char *NTAPI nt_PsGetProcessImageFileName(PEPROCESS process)
 /* The Linux thread group id of a process object, for the gbexec registry */
 static pid_t gb_process_tgid(PEPROCESS process)
 {
-	return (pid_t)(uintptr_t)gb_ps_process_id(process);
+	return gb_ps_process_linux_tgid(process);
 }
 
 /*
@@ -2512,7 +2515,7 @@ static NTSTATUS NTAPI nt_PsTerminateSystemThread(NTSTATUS exit_status)
 	kthread_complete_and_exit(NULL, (long)exit_status);
 }
 
-static void gb_maybe_terminate_stopping_kthread(NTSTATUS status)
+void gb_maybe_terminate_stopping_kthread(NTSTATUS status)
 {
 	if (status != STATUS_ALERTED && !gb_ke_is_unloading() &&
 	    !gb_w32_current_frame_aborted())
@@ -4773,16 +4776,23 @@ static NTSTATUS gb_query_system_processes(PVOID buf, ULONG buf_len, PULONG ret_l
 		spi->ImageName.MaximumLength = (USHORT)((namelen + 1) * sizeof(WCHAR));
 		spi->ImageName.Buffer = name_buf;
 		spi->BasePriority = 8;
-		spi->UniqueProcessId = (HANDLE)(uintptr_t)pid;
-		spi->InheritedFromUniqueProcessId =
-			(HANDLE)(uintptr_t)task_tgid_vnr(rcu_dereference(p->real_parent));
+		spi->UniqueProcessId = (p->flags & PF_KTHREAD) ?
+			(HANDLE)(uintptr_t)GB_PS_SYSTEM_PROCESS_ID : gb_ps_encode_cid(pid);
+		{
+			struct task_struct *pp = rcu_dereference(p->real_parent);
+
+			spi->InheritedFromUniqueProcessId =
+				(pp && (pp->flags & PF_KTHREAD)) ?
+				(HANDLE)(uintptr_t)GB_PS_SYSTEM_PROCESS_ID :
+				gb_ps_encode_cid(task_tgid_vnr(pp));
+		}
 		spi->SessionId = 1;
 
 		for_each_thread(p, t) {
 			if (tidx >= nthreads)
 				break;
-			threads[tidx].ClientId.UniqueProcess = (HANDLE)(uintptr_t)pid;
-			threads[tidx].ClientId.UniqueThread = (HANDLE)(uintptr_t)task_pid_vnr(t);
+			threads[tidx].ClientId.UniqueProcess = spi->UniqueProcessId;
+			threads[tidx].ClientId.UniqueThread = gb_ps_encode_cid(task_pid_vnr(t));
 			threads[tidx].Priority = 8;
 			threads[tidx].BasePriority = 8;
 			threads[tidx].ThreadState = task_is_running(t) ? 2U : 5U;
@@ -5011,10 +5021,16 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 			gb_ps_dereference(eproc);
 		pbi.AffinityMask = ~0ULL;
 		pbi.BasePriority = 8;
-		pbi.UniqueProcessId = (ULONG_PTR)task_tgid_vnr(task);
+		pbi.UniqueProcessId = (ULONG_PTR)gb_ps_encode_cid(task_tgid_vnr(task));
 		rcu_read_lock();
-		pbi.InheritedFromUniqueProcessId =
-			(ULONG_PTR)task_tgid_vnr(rcu_dereference(task->real_parent));
+		{
+			struct task_struct *pp = rcu_dereference(task->real_parent);
+
+			pbi.InheritedFromUniqueProcessId =
+				(pp && (pp->flags & PF_KTHREAD)) ?
+				(ULONG_PTR)GB_PS_SYSTEM_PROCESS_ID :
+				(ULONG_PTR)gb_ps_encode_cid(task_tgid_vnr(pp));
+		}
 		rcu_read_unlock();
 		memcpy(proc_info, &pbi, sizeof(pbi));
 		st = STATUS_SUCCESS;
@@ -8080,8 +8096,11 @@ static PEPROCESS NTAPI nt_IoGetRequestorProcess(PIRP irp)
 
 static ULONG NTAPI nt_IoGetRequestorProcessId(PIRP irp)
 {
+	PEPROCESS proc = gb_ps_current_process();
+
 	(void)irp;
-	return (ULONG)task_tgid_vnr(current);
+	return (ULONG)(uintptr_t)(proc ? gb_ps_process_id(proc) :
+					 gb_ps_encode_cid(task_tgid_vnr(current)));
 }
 
 /* ---------------- PushLocks, Rundown, RW Spinlocks, Guarded Mutex, SList, LookasideEx ---------------- */
@@ -20628,6 +20647,10 @@ void gb_nt_exports_quiesce_all(void)
 		flush_workqueue(gb_dpc_wq);
 	if (gb_work_wq)
 		flush_workqueue(gb_work_wq);
+
+	/* Wake any sleeping ALPC / IOCP driver kthreads before joining them */
+	gb_alpc_quiesce();
+	gb_iocp_quiesce();
 
 	/* Stop and join every driver system thread before any image is unmapped */
 	for (;;) {

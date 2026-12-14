@@ -118,8 +118,8 @@ int main(void)
 		*(uint64_t *)(peb + 0x20) = (uint64_t)(uintptr_t)pp;
 
 		*(uint64_t *)(teb + 0x30) = (uint64_t)(uintptr_t)teb;
-		*(uint64_t *)(teb + 0x40) = (uint64_t)getpid();
-		*(uint64_t *)(teb + 0x48) = (uint64_t)gettid();
+		*(uint64_t *)(teb + 0x40) = (uint64_t)getpid() << 2;
+		*(uint64_t *)(teb + 0x48) = (uint64_t)gettid() << 2;
 		*(uint64_t *)(teb + 0x60) = (uint64_t)(uintptr_t)peb;
 		(void)syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)teb);
 	}

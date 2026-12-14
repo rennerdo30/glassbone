@@ -575,17 +575,20 @@ NTSTATUS gb_section_open_handle_kernel(PHANDLE out_h, ACCESS_MASK access, POBJEC
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz)
+NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz,
+				  PLARGE_INTEGER section_off)
 {
 	struct gb_section *sec;
 	struct gb_sec_sys_view *sv;
 	struct file *f = NULL;
 	bool is_file_backed = false;
-	size_t sz;
+	u64 max_size, aligned_off = 0, avail;
+	size_t req_sz, sz;
 	void *va = NULL;
 	struct page **pages = NULL;
 	unsigned int npages = 0, i;
-	loff_t pos = 0;
+	pgoff_t start_pg;
+	loff_t pos;
 
 	if (!sec_obj || !mapped_base || !view_sz)
 		return STATUS_INVALID_PARAMETER;
@@ -594,17 +597,56 @@ NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_s
 
 	sec = sec_obj;
 	mutex_lock(&gb_sec_lock);
-	sz = (*view_sz && *view_sz < sec->max_size) ? PAGE_ALIGN(*view_sz) : (size_t)sec->max_size;
+	max_size = sec->max_size;
 	is_file_backed = sec->is_file_backed;
 	if (sec->file)
 		f = get_file(sec->file);
 	mutex_unlock(&gb_sec_lock);
+
+	req_sz = *view_sz;
+	if (section_off) {
+		u64 raw_off = (u64)section_off->QuadPart;
+		u64 rem = raw_off & 0xFFFFULL;
+
+		aligned_off = raw_off & ~0xFFFFULL;
+		if (aligned_off >= max_size) {
+			if (f)
+				fput(f);
+			return STATUS_INVALID_VIEW_SIZE;
+		}
+		if (req_sz) {
+			if (req_sz + rem < req_sz) {
+				if (f)
+					fput(f);
+				return STATUS_INVALID_VIEW_SIZE;
+			}
+			req_sz += (size_t)rem;
+		}
+		section_off->QuadPart = (LONGLONG)aligned_off;
+	}
+
+	avail = max_size - aligned_off;
+	if (req_sz) {
+		if (req_sz > avail) {
+			if (f)
+				fput(f);
+			return STATUS_INVALID_VIEW_SIZE;
+		}
+		sz = PAGE_ALIGN(req_sz);
+		if (sz > avail)
+			sz = (size_t)PAGE_ALIGN(avail);
+	} else {
+		sz = (size_t)avail;
+	}
 
 	if (sz == 0 || sz > (128U << 20)) {
 		if (f)
 			fput(f);
 		return STATUS_INVALID_PARAMETER;
 	}
+
+	start_pg = (pgoff_t)(aligned_off >> PAGE_SHIFT);
+	pos = (loff_t)aligned_off;
 
 	/*
 	 * For pagefile/shmem sections, map the exact backing shmem pages with
@@ -619,7 +661,7 @@ NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_s
 			return STATUS_NO_MEMORY;
 		}
 		for (i = 0; i < npages; i++) {
-			struct page *pg = shmem_read_mapping_page(f->f_mapping, (pgoff_t)i);
+			struct page *pg = shmem_read_mapping_page(f->f_mapping, start_pg + (pgoff_t)i);
 
 			if (IS_ERR(pg)) {
 				while (i--)
@@ -685,6 +727,11 @@ NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_s
 	*mapped_base = va;
 	*view_sz = sz;
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz)
+{
+	return gb_section_map_system_ex(sec_obj, mapped_base, view_sz, NULL);
 }
 
 NTSTATUS gb_section_unmap_system(PVOID mapped_base)
@@ -1254,19 +1301,52 @@ NTSTATUS gb_svc_NtOpenSection(const u64 *a)
 	return st;
 }
 
-static bool gb_sec_is_current_process_handle(HANDLE proc_h)
+static NTSTATUS gb_sec_resolve_process_target(HANDLE proc_h, struct mm_struct **out_mm,
+					      struct task_struct **out_task, u32 *out_tgid)
 {
 	PVOID proc_obj = NULL;
-	bool same;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	NTSTATUS st;
+
+	*out_mm = NULL;
+	*out_task = NULL;
+	*out_tgid = 0;
 
 	if (proc_h == (HANDLE)(uintptr_t)~0ULL || proc_h == (HANDLE)(uintptr_t)0xFFFFFFFFULL ||
-	    proc_h == NULL)
-		return true;
-	if (!NT_SUCCESS(gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &proc_obj, NULL)))
-		return false;
-	same = (proc_obj == (PVOID)gb_ps_current_process());
+	    proc_h == NULL) {
+		if (!current->mm)
+			return STATUS_INVALID_HANDLE;
+		mmget(current->mm);
+		*out_mm = current->mm;
+		*out_tgid = (u32)task_tgid_vnr(current);
+		return STATUS_SUCCESS;
+	}
+
+	st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &proc_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	task = gb_ps_get_task((PEPROCESS)proc_obj);
 	gb_ps_dereference(proc_obj);
-	return same;
+	if (!task)
+		return (NTSTATUS)0xC000010AL; /* STATUS_PROCESS_IS_TERMINATING */
+	mm = get_task_mm(task);
+	if (!mm) {
+		put_task_struct(task);
+		return (NTSTATUS)0xC000010AL; /* STATUS_PROCESS_IS_TERMINATING */
+	}
+	*out_mm = mm;
+	*out_task = task;
+	*out_tgid = (u32)task_tgid_vnr(task);
+	return STATUS_SUCCESS;
+}
+
+static void gb_sec_release_process_target(struct mm_struct *mm, struct task_struct *task)
+{
+	if (mm)
+		mmput(mm);
+	if (task)
+		put_task_struct(task);
 }
 
 static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr,
@@ -1276,6 +1356,9 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 	PVOID sec_obj = NULL;
 	struct gb_section *sec;
 	struct file *f = NULL;
+	struct mm_struct *target_mm = NULL;
+	struct task_struct *target_task = NULL;
+	u32 target_tgid = 0;
 	u64 sec_size = 0;
 	bool readonly = false;
 	u64 req_base = 0, req_off = 0, req_len = 0;
@@ -1289,8 +1372,6 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		return STATUS_INVALID_PARAMETER;
 	if (!gb_sec_prot_valid(win_prot))
 		return GB_STATUS_INVALID_PAGE_PROT;
-	if (!gb_sec_is_current_process_handle(proc_h))
-		return STATUS_NOT_SUPPORTED;
 
 	if (copy_from_user(&req_base, (const void __user *)(uintptr_t)base_ptr, sizeof(req_base)) ||
 	    copy_from_user(&req_len, (const void __user *)(uintptr_t)view_sz_ptr, sizeof(req_len)))
@@ -1306,9 +1387,15 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		req_off = (u64)raw_off;
 	}
 
-	st = gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type, &sec_obj, NULL);
+	st = gb_sec_resolve_process_target(proc_h, &target_mm, &target_task, &target_tgid);
 	if (!NT_SUCCESS(st))
 		return st;
+
+	st = gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type, &sec_obj, NULL);
+	if (!NT_SUCCESS(st)) {
+		gb_sec_release_process_target(target_mm, target_task);
+		return st;
+	}
 	sec = sec_obj;
 
 	mutex_lock(&gb_sec_lock);
@@ -1320,6 +1407,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	if (!f) {
 		gb_ob_dereference(sec_obj);
+		gb_sec_release_process_target(target_mm, target_task);
 		return STATUS_INVALID_HANDLE;
 	}
 
@@ -1327,6 +1415,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 	if (aligned_off >= sec_size && sec_size > 0) {
 		fput(f);
 		gb_ob_dereference(sec_obj);
+		gb_sec_release_process_target(target_mm, target_task);
 		return GB_STATUS_INVALID_VIEW_SIZE;
 	}
 	if (req_len == 0)
@@ -1354,53 +1443,24 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	gb_sec_prot_to_linux(win_prot, readonly, &prot, &map_flags);
 
-	if (req_base != 0) {
-		unsigned long fixed_addr = (unsigned long)(req_base & PAGE_MASK);
-
-		mapped = vm_mmap(f, fixed_addr, (unsigned long)aligned_len,
-				 prot, map_flags | MAP_FIXED, (unsigned long)aligned_off);
-	} else if (zero_bits != 0) {
-		mapped = vm_mmap(f, 0, (unsigned long)aligned_len,
-				 prot, map_flags | MAP_32BIT, (unsigned long)aligned_off);
-	} else {
-		/* Guarantee 64KB Windows allocation granularity (dwAllocationGranularity). */
-		unsigned long rsv = vm_mmap(NULL, 0,
-					    (unsigned long)(aligned_len + GB_SEC_ALLOC_GRANULARITY),
-					    PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
-
-		if (IS_ERR_VALUE(rsv)) {
-			mapped = rsv;
-		} else {
-			unsigned long aligned_addr = ALIGN(rsv, (unsigned long)GB_SEC_ALLOC_GRANULARITY);
-			unsigned long tail_start = aligned_addr + (unsigned long)aligned_len;
-			unsigned long tail_end = rsv + (unsigned long)(aligned_len +
-								       GB_SEC_ALLOC_GRANULARITY);
-
-			if (aligned_addr > rsv)
-				vm_munmap(rsv, aligned_addr - rsv);
-			if (tail_end > tail_start)
-				vm_munmap(tail_start, tail_end - tail_start);
-
-			mapped = vm_mmap(f, aligned_addr, (unsigned long)aligned_len,
-					 prot, map_flags | MAP_FIXED, (unsigned long)aligned_off);
-			if (IS_ERR_VALUE(mapped))
-				vm_munmap(aligned_addr, (unsigned long)aligned_len);
-		}
-	}
+	mapped = gb_sec_vm_mmap_for(target_mm, f, req_base, zero_bits, aligned_off,
+				    aligned_len, prot, map_flags);
 	fput(f);
 
 	if (IS_ERR_VALUE(mapped)) {
 		gb_ob_dereference(sec_obj);
+		gb_sec_release_process_target(target_mm, target_task);
 		return STATUS_NO_MEMORY;
 	}
 
 	v = kzalloc(sizeof(*v), GFP_KERNEL);
 	if (!v) {
-		vm_munmap(mapped, (unsigned long)aligned_len);
+		gb_sec_vm_munmap_for(target_mm, mapped, (unsigned long)aligned_len);
 		gb_ob_dereference(sec_obj);
+		gb_sec_release_process_target(target_mm, target_task);
 		return STATUS_NO_MEMORY;
 	}
-	v->tgid = (u32)task_tgid_vnr(current);
+	v->tgid = target_tgid;
 	v->win_prot = win_prot ? win_prot : GB_PAGE_READWRITE;
 	v->base = (u64)mapped;
 	v->size = aligned_len;
@@ -1421,12 +1481,14 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 			mutex_lock(&gb_sec_lock);
 			list_del(&v->node);
 			mutex_unlock(&gb_sec_lock);
-			vm_munmap(mapped, (unsigned long)aligned_len);
+			gb_sec_vm_munmap_for(target_mm, mapped, (unsigned long)aligned_len);
 			gb_ob_dereference(sec_obj);
 			kfree(v);
+			gb_sec_release_process_target(target_mm, target_task);
 			return STATUS_ACCESS_VIOLATION;
 		}
 	}
+	gb_sec_release_process_target(target_mm, target_task);
 	return STATUS_SUCCESS;
 }
 
@@ -1455,17 +1517,22 @@ NTSTATUS gb_svc_NtMapViewOfSectionEx(const u64 *a)
 
 static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)
 {
-	u32 tgid = (u32)task_tgid_vnr(current);
+	struct mm_struct *target_mm = NULL;
+	struct task_struct *target_task = NULL;
+	u32 target_tgid = 0;
 	struct gb_sec_view *v, *found = NULL;
+	NTSTATUS st;
 
-	if (!gb_sec_is_current_process_handle(proc_h))
-		return STATUS_NOT_SUPPORTED;
 	if (!base)
 		return GB_STATUS_NOT_MAPPED_VIEW;
 
+	st = gb_sec_resolve_process_target(proc_h, &target_mm, &target_task, &target_tgid);
+	if (!NT_SUCCESS(st))
+		return st;
+
 	mutex_lock(&gb_sec_lock);
 	list_for_each_entry(v, &gb_sec_views, node) {
-		if (v->tgid == tgid && base >= v->base && base < v->base + v->size) {
+		if (v->tgid == target_tgid && base >= v->base && base < v->base + v->size) {
 			list_del(&v->node);
 			found = v;
 			break;
@@ -1473,19 +1540,24 @@ static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)
 	}
 	mutex_unlock(&gb_sec_lock);
 
-	if (!found)
+	if (!found) {
+		gb_sec_release_process_target(target_mm, target_task);
 		return GB_STATUS_NOT_MAPPED_VIEW;
+	}
 
 	if (flags & GB_MEM_PRESERVE_PLACEHOLDER) {
-		unsigned long rsv = vm_mmap(NULL, (unsigned long)found->base,
-					    (unsigned long)found->size, PROT_NONE,
-					    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+		unsigned long rsv = gb_sec_vm_mmap_for(target_mm, NULL, found->base, 0, 0,
+						       found->size, PROT_NONE,
+						       MAP_PRIVATE | MAP_ANONYMOUS);
 
 		if (IS_ERR_VALUE(rsv))
-			vm_munmap((unsigned long)found->base, (unsigned long)found->size);
+			gb_sec_vm_munmap_for(target_mm, (unsigned long)found->base,
+					     (unsigned long)found->size);
 	} else {
-		vm_munmap((unsigned long)found->base, (unsigned long)found->size);
+		gb_sec_vm_munmap_for(target_mm, (unsigned long)found->base,
+				     (unsigned long)found->size);
 	}
+	gb_sec_release_process_target(target_mm, target_task);
 	if (found->sec)
 		gb_ob_dereference(found->sec);
 	kfree(found);
@@ -1650,7 +1722,9 @@ NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 	u64 out_ptr = a[3];
 	u64 out_len = a[4];
 	u64 ret_ptr = a[5];
-	u32 tgid = (u32)task_tgid_vnr(current);
+	struct mm_struct *target_mm = NULL;
+	struct task_struct *target_task = NULL;
+	u32 tgid = 0;
 	struct gb_sec_view *v;
 	u64 v_base = 0, v_size = 0;
 	u32 v_prot = GB_PAGE_READWRITE;
@@ -1662,8 +1736,9 @@ NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 		return STATUS_INVALID_PARAMETER;
 	if (info_class != 0 && info_class != 2 && info_class != 3)
 		return GB_STATUS_NOT_MAPPED_VIEW;
-	if (!gb_sec_is_current_process_handle(proc_h))
+	if (!NT_SUCCESS(gb_sec_resolve_process_target(proc_h, &target_mm, &target_task, &tgid)))
 		return GB_STATUS_NOT_MAPPED_VIEW;
+	gb_sec_release_process_target(target_mm, target_task);
 
 	mutex_lock(&gb_sec_lock);
 	list_for_each_entry(v, &gb_sec_views, node) {

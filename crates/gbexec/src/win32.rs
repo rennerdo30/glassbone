@@ -3,7 +3,7 @@
 
 use crate::runtime::{
     _exit, MAIN_EXE_PATH, MAIN_IMAGE_BASE, PROCESS_ARGS, SUD_ALLOW, SUD_SELECTOR, SudGuard,
-    dyn_find_loaded_module, dyn_get_proc_address, dyn_load_library, get_last_error, getpid,
+    dyn_find_loaded_module, dyn_get_proc_address, dyn_load_library, get_last_error,
     handle_nt_alloc_vm, handle_nt_free_vm, handle_nt_protect_vm, heap_alloc, heap_free,
     heap_realloc, heap_size, invoke_kernel_nt_syscall, read_ansi_cstr, read_wide_cstr,
     set_last_error, syscall, tls_alloc, tls_free, tls_get, tls_set, write_ansi_cstr,
@@ -23,7 +23,6 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SYS_GETTID: i64 = 186;
 const FILE_TYPE_PIPE: u32 = 3;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -655,12 +654,12 @@ extern "win64" fn w32_get_current_process() -> *mut c_void {
 
 extern "win64" fn w32_get_current_process_id() -> u32 {
     let _g = SudGuard::enter();
-    unsafe { getpid() as u32 }
+    crate::runtime::current_win_pid()
 }
 
 extern "win64" fn w32_get_current_thread_id() -> u32 {
     let _g = SudGuard::enter();
-    unsafe { syscall(SYS_GETTID) as u32 }
+    crate::runtime::current_win_tid()
 }
 
 extern "win64" fn w32_terminate_process(_h_proc: *mut c_void, code: u32) -> i32 {
@@ -3888,10 +3887,11 @@ fn spawn_child_win_process(app: &str, cmdline: &str, pi_out: *mut u8) -> i32 {
             if !pi_out.is_null() {
                 unsafe {
                     // PROCESS_INFORMATION (24 bytes): hProcess(8), hThread(8), dwProcessId(4), dwThreadId(4)
+                    let win_pid = crate::runtime::win_cid_from_linux(pid);
                     ptr::copy_nonoverlapping(h_proc.to_le_bytes().as_ptr(), pi_out, 8);
                     ptr::copy_nonoverlapping(h_thr.to_le_bytes().as_ptr(), pi_out.add(8), 8);
-                    ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), pi_out.add(16), 4);
-                    ptr::copy_nonoverlapping(pid.to_le_bytes().as_ptr(), pi_out.add(20), 4);
+                    ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), pi_out.add(16), 4);
+                    ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), pi_out.add(20), 4);
                 }
             }
             1

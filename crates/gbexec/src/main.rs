@@ -781,7 +781,7 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             if sp32 > 0x1_0000 {
                 let er32_va = sp32 + 8;
                 let ctx32_va = sp32 + 8 + 80;
-                let tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let tid = runtime::current_win_tid();
                 let drs = nt_syscalls::get_thread_dr(tid);
                 let wow_fs_sel: u64;
                 unsafe {
@@ -1098,7 +1098,7 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 // in TrapFrame->EFlags before building CONTEXT for KiUserExceptionDispatcher.
                 let ctx_efl = if sig == 5 { efl & !0x100 } else { efl };
                 w32(ctx, 0x44, ctx_efl as u32);
-                let tid = syscall(SYS_GETTID) as u32;
+                let tid = runtime::current_win_tid();
                 let drs = nt_syscalls::get_thread_dr(tid);
                 w64(ctx, 0x48, drs[0]);
                 w64(ctx, 0x50, drs[1]);
@@ -3600,11 +3600,12 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         write_u32(peb, 0x124, 2); // OSPlatformId = VER_PLATFORM_WIN32_NT
         write_u32(peb, 0x2C0, process_session_id()); // SessionId
 
-        let main_tid = syscall(SYS_GETTID) as u32;
+        let main_pid = runtime::current_win_pid();
+        let main_tid = runtime::current_win_tid();
         write_u64(teb, 0x08, stack_base);
         write_u64(teb, 0x10, stack_limit);
         write_u64(teb, 0x30, teb as u64);
-        write_u64(teb, 0x40, getpid() as u64);
+        write_u64(teb, 0x40, main_pid as u64);
         write_u64(teb, 0x48, main_tid as u64);
         write_u64(teb, 0x58, tls_array as u64);
         write_u64(teb, 0x60, peb as u64);
@@ -3739,7 +3740,7 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                 let cur_sp = (&sp_probe as *const u64) as u64;
                 let stack_base = (cur_sp + 0x1_0000) & !0xFFF;
                 let stack_limit = cur_sp.saturating_sub(0x18_0000) & !0xFFF;
-                let tid = unsafe { syscall(SYS_GETTID) as u32 };
+                let tid = runtime::current_win_tid();
                 win32::register_thread_tid(tid, Arc::clone(&done_c));
                 nt_syscalls::register_thread_teb(tid, teb as u64);
                 nt_syscalls::register_thread_done(tid, Arc::clone(&done_c), Arc::clone(&gate_c));
@@ -3750,7 +3751,7 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                     wu64(0x08, stack_base);
                     wu64(0x10, stack_limit);
                     wu64(0x30, teb as u64);
-                    wu64(0x40, getpid() as u64);
+                    wu64(0x40, runtime::current_win_pid() as u64);
                     wu64(0x48, tid as u64);
                     wu64(0x58, tls_arr as u64);
                     wu64(0x60, peb_addr);
@@ -3852,7 +3853,7 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                             if wow64 {
                                 let teb32 = unsafe { teb.add(0x2000) };
                                 let peb32 = nt_syscalls::get_peb32_address() as u32;
-                                let pid = unsafe { getpid() as u32 };
+                                let pid = runtime::current_win_pid();
                                 if let (Some(stk32_mem), Some(cpu_area)) = (
                                     alloc_low32_pages(0x10_0000, 0, PROT_READ | PROT_WRITE),
                                     alloc_low32_pages(0x1000, 0, PROT_READ | PROT_WRITE),
@@ -4135,7 +4136,7 @@ fn main() -> ExitCode {
     register_thread_spawner(spawn_win32_thread_cb);
     {
         use std::sync::{Arc, Condvar};
-        let main_tid = unsafe { syscall(SYS_GETTID) as u32 };
+        let main_tid = runtime::current_win_tid();
         let main_done = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
         let main_gate = Arc::new((Mutex::new(false), Condvar::new()));
         let _main_h = win32::register_thread_waiter(Arc::clone(&main_done), main_gate);
@@ -4544,8 +4545,8 @@ fn main() -> ExitCode {
                     ptr::copy_nonoverlapping(0x014Cu16.to_le_bytes().as_ptr(), cpu_area.add(2), 2);
                 }
                 let teb32 = unsafe { teb_ptr.add(0x2000) };
-                let main_tid = unsafe { syscall(SYS_GETTID) as u32 };
-                let main_pid = unsafe { getpid() as u32 };
+                let main_tid = runtime::current_win_tid();
+                let main_pid = runtime::current_win_pid();
                 unsafe {
                     let r64 = |p: *const u8, off: usize| -> u64 {
                         let mut b = [0u8; 8];

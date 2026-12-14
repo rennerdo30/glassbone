@@ -27,6 +27,7 @@ void gb_nt_unregister_current_process(void);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);
+void gb_maybe_terminate_stopping_kthread(NTSTATUS status);
 
 /* One exported symbol of an emulated module */
 struct nt_export_entry {

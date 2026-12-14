@@ -509,6 +509,96 @@ int main(void)
 		      "named section auto-unlinks when last handle closes");
 	}
 
+	/* 3. Cross-process NtMapViewOfSection / NtUnmapViewOfSection (used by csrss/sxssrv) */
+	{
+		int p2c[2], c2p[2];
+		pid_t cpid;
+		uint64_t h_sec = 0, sz = 4096, lbase = 0, lvsz = 0;
+		uint32_t s_open_proc = svc_lookup("NtOpenProcess");
+		uint32_t st;
+
+		check(pipe(p2c) == 0 && pipe(c2p) == 0, "pipes for cross-process map test");
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_sec;
+		args[1] = SECTION_ALL_ACCESS;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && h_sec != 0, "create section for remote map");
+
+		memset(args, 0, sizeof(args));
+		args[0] = h_sec;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&lbase;
+		args[6] = (uintptr_t)&lvsz;
+		args[9] = PAGE_READWRITE;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && lbase != 0, "map section locally");
+		strcpy((char *)(uintptr_t)lbase, "cross-proc-sxs");
+
+		cpid = fork();
+		if (cpid == 0) {
+			uint64_t rbase = 0;
+			int ok = 0;
+
+			close(p2c[1]);
+			close(c2p[0]);
+			if (read(p2c[0], &rbase, sizeof(rbase)) == sizeof(rbase) && rbase != 0) {
+				if (strcmp((const char *)(uintptr_t)rbase, "cross-proc-sxs") == 0)
+					ok = 1;
+			}
+			(void)write(c2p[1], &ok, sizeof(ok));
+			/* Wait for parent to unmap before exit */
+			(void)read(p2c[0], &ok, sizeof(ok));
+			_exit(0);
+		}
+		close(p2c[0]);
+		close(c2p[1]);
+
+		struct { uint64_t pid; uint64_t tid; } cid = { (uint64_t)cpid << 2, 0 };
+		uint64_t h_proc = 0, rbase = 0, rvsz = 0;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_proc;
+		args[1] = 0x001FFFFFU;
+		args[3] = (uintptr_t)&cid;
+		st = svc_call(s_open_proc, args);
+		check(st == STATUS_SUCCESS && h_proc != 0, "NtOpenProcess(child) for remote map");
+
+		memset(args, 0, sizeof(args));
+		args[0] = h_sec;
+		args[1] = h_proc;
+		args[2] = (uintptr_t)&rbase;
+		args[6] = (uintptr_t)&rvsz;
+		args[9] = PAGE_READONLY;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && rbase != 0 && rvsz == 4096,
+		      "NtMapViewOfSection maps section into remote process");
+
+		int child_ok = 0;
+		(void)write(p2c[1], &rbase, sizeof(rbase));
+		(void)read(c2p[0], &child_ok, sizeof(child_ok));
+		check(child_ok == 1, "remote process read exact payload from mapped view");
+
+		memset(args, 0, sizeof(args));
+		args[0] = h_proc;
+		args[1] = rbase;
+		st = svc_call(s_unmap, args);
+		check(st == STATUS_SUCCESS, "NtUnmapViewOfSection unmaps remote process view");
+
+		(void)write(p2c[1], &child_ok, sizeof(child_ok));
+		close(p2c[1]);
+		close(c2p[0]);
+		waitpid(cpid, NULL, 0);
+		close_handle(h_proc);
+
+		memset(args, 0, sizeof(args));
+		args[0] = (uint64_t)-1;
+		args[1] = lbase;
+		svc_call(s_unmap, args);
+		close_handle(h_sec);
+	}
+
 	close(g_fd);
 	printf("section_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;

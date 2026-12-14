@@ -674,7 +674,7 @@ static void test_process_token_replace_and_handle_ioctl(void)
 	/* Open via GB_HANDLE_OP_OPEN_PROCESS_TOKEN (self pid) and verify auth_id == 0xCAFEBABE */
 	memset(&op, 0, sizeof(op));
 	op.op = GB_HANDLE_OP_OPEN_PROCESS_TOKEN;
-	op.source_pid = (uint32_t)getpid();
+	op.source_pid = (uint32_t)getpid() << 2;
 	op.access = 0x000F01FF;
 	CHECK(ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 &&
 	      op.nt_status == STATUS_SUCCESS && op.handle != 0 &&

@@ -350,7 +350,7 @@ impl Drop for ShmFb {
 }
 
 fn publish_hwnd_meta(id: usize, root_id: usize, ox: i32, oy: i32, w: u32, h: u32) {
-    let pid = unsafe { getpid() as u32 };
+    let pid = crate::runtime::current_win_pid();
     let path = format!("/dev/shm/gb_hwnd_{id:x}");
     let _ = std::fs::write(&path, format!("{pid} {root_id:x} {ox} {oy} {w} {h}"));
 }
@@ -371,8 +371,7 @@ fn read_remote_hwnd_meta(id: usize) -> Option<(u32, usize, i32, i32, u32, u32)> 
 }
 
 fn current_tid() -> u32 {
-    const SYS_GETTID: i64 = 186;
-    unsafe { syscall(SYS_GETTID) as u32 }
+    crate::runtime::current_win_tid()
 }
 
 struct WindowEntry {
@@ -4919,11 +4918,11 @@ extern "win64" fn u32_get_window_thread_pid(hwnd: *mut c_void, out_pid: *mut u32
         })
     });
     let (pid, tid) = if let Some(t) = local_tid {
-        (unsafe { crate::runtime::getpid() as u32 }, t)
+        (crate::runtime::current_win_pid(), t)
     } else if let Some((rp, _, _, _, _, _)) = read_remote_hwnd_meta(id) {
         (rp, rp)
     } else {
-        let p = unsafe { crate::runtime::getpid() as u32 };
+        let p = crate::runtime::current_win_pid();
         (p, p)
     };
     if !out_pid.is_null() {

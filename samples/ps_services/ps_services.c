@@ -207,6 +207,8 @@ int main(void)
 	int32_t s_open_ptok, s_open_ttok, s_dup_tok;
 	uint32_t my_pid = (uint32_t)getpid();
 	uint32_t my_tid = get_linux_tid();
+	uint64_t win_pid = (uint64_t)my_pid << 2;
+	uint64_t win_tid = (uint64_t)my_tid << 2;
 
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
@@ -238,8 +240,9 @@ int main(void)
 	/* 1. NtOpenProcess (self + invalid CID) + NtQueryObject("Process") */
 	{
 		uint64_t h = 0;
-		struct client_id cid = { my_pid, 0 };
-		struct client_id bad = { 99999999ULL, 0 };
+		struct client_id cid = { win_pid, 0 };
+		struct client_id bad = { 99999999ULL << 2, 0 };
+		struct client_id unaligned = { win_pid | 1ULL, 0 };
 		uint8_t tbuf[256];
 		uint32_t ret_len = 0;
 		int32_t st;
@@ -265,9 +268,9 @@ int main(void)
 		memset(&pbi, 0, sizeof(pbi));
 		st = svc_call(s_q_proc, h, 0, (uint64_t)(uintptr_t)&pbi, sizeof(pbi),
 			      (uint64_t)(uintptr_t)&ret_len, 0);
-		CHECK(st == STATUS_SUCCESS && pbi.unique_pid == my_pid &&
-		      pbi.exit_status == STATUS_PENDING,
-		      "NtQueryInformationProcess(Basic) matches self PID and STATUS_PENDING");
+		CHECK(st == STATUS_SUCCESS && pbi.unique_pid == win_pid &&
+		      (pbi.unique_pid & 3ULL) == 0 && pbi.exit_status == STATUS_PENDING,
+		      "NtQueryInformationProcess(Basic) matches 4-aligned self PID and STATUS_PENDING");
 
 		uint32_t hcount = 0, cookie1 = 0, cookie2 = 0, dflags = 0, subsys = 0;
 		uint64_t dport = 0xdeadbeef;
@@ -303,13 +306,18 @@ int main(void)
 		st = svc_call(s_open_proc, (uint64_t)(uintptr_t)&h, PROCESS_ALL_ACCESS, 0,
 			      (uint64_t)(uintptr_t)&bad, 0, 0);
 		CHECK(st == STATUS_INVALID_CID, "NtOpenProcess(bad PID) -> STATUS_INVALID_CID");
+
+		h = 0;
+		st = svc_call(s_open_proc, (uint64_t)(uintptr_t)&h, PROCESS_ALL_ACCESS, 0,
+			      (uint64_t)(uintptr_t)&unaligned, 0, 0);
+		CHECK(st == STATUS_INVALID_CID, "NtOpenProcess(unaligned PID) -> STATUS_INVALID_CID");
 	}
 
 	/* 2. NtOpenThread (self) + NtQueryObject("Thread") + Impersonation + ThreadName */
 	{
 		uint64_t th = 0, ptok = 0, itok = 0, ttok = 0;
-		struct client_id cid = { my_pid, my_tid };
-		struct client_id mismatch = { my_pid + 1, my_tid };
+		struct client_id cid = { win_pid, win_tid };
+		struct client_id mismatch = { (uint64_t)(my_pid + 1) << 2, win_tid };
 		uint8_t tbuf[256];
 		uint32_t ret_len = 0;
 		int32_t st;
@@ -356,9 +364,9 @@ int main(void)
 		struct thread_basic_info tbi;
 		memset(&tbi, 0, sizeof(tbi));
 		st = svc_call(s_q_thrd, th, 0, (uint64_t)(uintptr_t)&tbi, sizeof(tbi), 0, 0);
-		CHECK(st == STATUS_SUCCESS && tbi.unique_pid == my_pid &&
-		      tbi.unique_tid == my_tid && tbi.exit_status == STATUS_PENDING,
-		      "NtQueryInformationThread(Basic) matches self CID");
+		CHECK(st == STATUS_SUCCESS && tbi.unique_pid == win_pid &&
+		      tbi.unique_tid == win_tid && tbi.exit_status == STATUS_PENDING,
+		      "NtQueryInformationThread(Basic) matches 4-aligned self CID");
 
 		uint64_t start_in = 0x00007FF712340000ULL, start_out = 0;
 		st = svc_call(s_set_thrd, th, 9, (uint64_t)(uintptr_t)&start_in, sizeof(start_in), 0, 0);
@@ -405,7 +413,7 @@ int main(void)
 		CHECK(read(wa.pipe_ready[0], &wtid, sizeof(wtid)) == sizeof(wtid) && wtid != 0,
 		      "received worker Linux TID");
 
-		struct client_id cid = { my_pid, wtid };
+		struct client_id cid = { win_pid, (uint64_t)wtid << 2 };
 		st = svc_call(s_open_thrd, (uint64_t)(uintptr_t)&th, THREAD_ALL_ACCESS, 0,
 			      (uint64_t)(uintptr_t)&cid, 0, 0);
 		CHECK(st == STATUS_SUCCESS && th != 0, "NtOpenThread(worker) succeeds");
@@ -456,7 +464,7 @@ int main(void)
 		CHECK(read(c2p[0], &remote_addr, sizeof(remote_addr)) == sizeof(remote_addr),
 		      "child sent buffer address");
 
-		struct client_id cid = { (uint64_t)cpid, 0 };
+		struct client_id cid = { (uint64_t)cpid << 2, 0 };
 		uint64_t ro_h = 0, rw_h = 0;
 		int32_t st;
 
@@ -495,6 +503,55 @@ int main(void)
 		CHECK(read(c2p[0], &child_saw, sizeof(child_saw)) == sizeof(child_saw) &&
 		      child_saw == write_val,
 		      "child observed exact value written by NtWriteVirtualMemory");
+
+		/* Verify basesrv.dll!BaseSrvCreateProcess ownership & sequence checks */
+		uint64_t child_owner = 0, parent_seq = 0, child_seq = 0;
+		st = svc_call(s_q_proc, rw_h, 49, (uint64_t)(uintptr_t)&child_owner,
+			      sizeof(child_owner), 0, 0);
+		CHECK(st == STATUS_SUCCESS && (child_owner & 1ULL) == 0 &&
+		      (child_owner & ~3ULL) == win_pid,
+		      "ProcessConsoleHostProcess(49) matches 4-aligned parent PID");
+		st = svc_call(s_q_proc, CURRENT_PROCESS, 92, (uint64_t)(uintptr_t)&parent_seq,
+			      sizeof(parent_seq), 0, 0);
+		CHECK(st == STATUS_SUCCESS && parent_seq > 0,
+		      "ProcessSequenceNumber(92) on parent > 0");
+		st = svc_call(s_q_proc, rw_h, 92, (uint64_t)(uintptr_t)&child_seq,
+			      sizeof(child_seq), 0, 0);
+		CHECK(st == STATUS_SUCCESS && parent_seq < child_seq,
+		      "ProcessSequenceNumber(92): parent_seq < child_seq");
+
+		/* Verify PROCESS_EXTENDED_BASIC_INFORMATION (64 bytes) on class 0 */
+		struct {
+			uint64_t size;
+			int32_t exit_status;
+			uint32_t pad0;
+			uint64_t peb_base;
+			uint64_t affinity;
+			int32_t base_prio;
+			uint32_t pad1;
+			uint64_t unique_pid;
+			uint64_t inherited_pid;
+			uint32_t flags;
+			uint32_t pad2;
+		} pebi;
+		uint32_t pebi_ret = 0;
+		memset(&pebi, 0, sizeof(pebi));
+		pebi.size = sizeof(pebi);
+		st = svc_call(s_q_proc, rw_h, 0, (uint64_t)(uintptr_t)&pebi, sizeof(pebi),
+			      (uint64_t)(uintptr_t)&pebi_ret, 0);
+		CHECK(st == STATUS_SUCCESS && pebi_ret == sizeof(pebi) &&
+		      pebi.size == sizeof(pebi) && pebi.unique_pid == ((uint64_t)cpid << 2) &&
+		      pebi.inherited_pid == win_pid && (pebi.flags & 1U) == 0,
+		      "NtQueryInformationProcess(ProcessBasicInformation, 64B) fills extended info");
+
+		/* Verify NtSetInformationProcess + NtQueryInformationProcess round-trip (Wx86/HardError/BreakOnTerm) */
+		uint32_t s_set_proc = svc_lookup("NtSetInformationProcess");
+		uint32_t wx_set = 1, wx_got = 0;
+		st = svc_call(s_set_proc, rw_h, 19, (uint64_t)(uintptr_t)&wx_set, sizeof(wx_set), 0, 0);
+		CHECK(st == STATUS_SUCCESS, "NtSetInformationProcess(ProcessWx86Information=19) succeeds");
+		st = svc_call(s_q_proc, rw_h, 19, (uint64_t)(uintptr_t)&wx_got, sizeof(wx_got), 0, 0);
+		CHECK(st == STATUS_SUCCESS && wx_got == 1,
+		      "NtQueryInformationProcess(ProcessWx86Information=19) returns stored value");
 
 		int64_t zero_timeout = 0;
 		st = svc_call(s_wait1, rw_h, 0, (uint64_t)(uintptr_t)&zero_timeout, 0, 0, 0);
@@ -541,7 +598,7 @@ int main(void)
 			memset(&pbi, 0, sizeof(pbi));
 			if (svc_call(s_q_proc, nxt, 0, (uint64_t)(uintptr_t)&pbi,
 				     sizeof(pbi), 0, 0) == STATUS_SUCCESS &&
-			    pbi.unique_pid == my_pid)
+			    pbi.unique_pid == win_pid)
 				found_self_proc = 1;
 			cur = nxt;
 			if (procs > 4096) {
@@ -567,7 +624,7 @@ int main(void)
 			memset(&tbi, 0, sizeof(tbi));
 			if (svc_call(s_q_thrd, nxt, 0, (uint64_t)(uintptr_t)&tbi,
 				     sizeof(tbi), 0, 0) == STATUS_SUCCESS &&
-			    tbi.unique_tid == my_tid)
+			    tbi.unique_tid == win_tid)
 				found_self_thrd = 1;
 			cur = nxt;
 			if (thrds > 1024) {
