@@ -28,6 +28,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
+#include <linux/sched/signal.h>
 #include <linux/kthread.h>
 #include <linux/completion.h>
 #include <linux/pid.h>
@@ -465,6 +466,9 @@ static void gb_w32_maybe_flush_gdi_batch(void)
 		(void)gb_w32_invoke_callout(7, NULL, 0);
 }
 
+static void gb_fast_res_release_current(void);
+static void gb_fast_res_wake_all(void);
+
 static int gb_w32_worker_fn(void *arg)
 {
 	struct gb_w32_worker *w = arg;
@@ -497,6 +501,7 @@ static int gb_w32_worker_fn(void *arg)
 			gb_w32_maybe_flush_gdi_batch();
 			ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
 		}
+		gb_fast_res_release_current();
 
 		kthread_unuse_mm(frame->caller_mm);
 		gb_ps_clear_kthread_alias(current);
@@ -606,6 +611,7 @@ void gb_w32_workers_shutdown(void)
 			wake_up_process(w->task);
 	}
 	mutex_unlock(&gb_w32_pool_lock);
+	gb_fast_res_wake_all();
 
 	list_for_each_entry_safe(w, tmp, &workers, all_node) {
 		list_del(&w->all_node);
@@ -1168,6 +1174,47 @@ static inline PVOID gb_fast_res_cur_owner(void)
 
 static LIST_HEAD(gb_fast_resources);
 static DEFINE_SPINLOCK(gb_fast_res_spin);
+static DECLARE_WAIT_QUEUE_HEAD(gb_fast_res_wq);
+
+static void gb_fast_res_wake_all(void)
+{
+	wake_up_all(&gb_fast_res_wq);
+}
+
+static void gb_fast_res_release_current(void)
+{
+	for (;;) {
+		struct gb_fast_res_entry *e, *hit = NULL;
+		unsigned long flags;
+
+		spin_lock_irqsave(&gb_fast_res_spin, flags);
+		list_for_each_entry(e, &gb_fast_resources, node) {
+			if (READ_ONCE(e->excl_task) == current) {
+				e->excl_depth = 0;
+				WRITE_ONCE(e->excl_owner, NULL);
+				WRITE_ONCE(e->excl_task, NULL);
+				hit = e;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+		if (!hit)
+			break;
+		up_write(&hit->rw);
+		wake_up_all(&gb_fast_res_wq);
+	}
+}
+
+static bool gb_fast_res_should_abort(void)
+{
+	if (gb_ke_is_unloading() || gb_w32_current_frame_aborted())
+		return true;
+	if ((current->flags & PF_KTHREAD) && kthread_should_stop())
+		return true;
+	if (!(current->flags & PF_KTHREAD) && fatal_signal_pending(current))
+		return true;
+	return false;
+}
 
 static struct gb_fast_res_entry *gb_fast_res_find_or_add(PVOID res)
 {
@@ -1244,8 +1291,18 @@ static BOOLEAN NTAPI rt_ExAcquireFastResourceExclusive(PVOID res, PVOID owner_en
 		return 1;
 	}
 	if (wait) {
-		if (down_write_killable(&e->rw))
-			return 0;
+		while (!down_write_trylock(&e->rw)) {
+			if (gb_fast_res_should_abort()) {
+				gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+				return 0;
+			}
+			wait_event_interruptible_timeout(
+				gb_fast_res_wq,
+				gb_fast_res_should_abort() ||
+				(!READ_ONCE(e->excl_owner) &&
+				 atomic_read(&e->shared_cnt) == 0),
+				msecs_to_jiffies(20));
+		}
 	} else {
 		if (!down_write_trylock(&e->rw))
 			return 0;
@@ -1273,8 +1330,17 @@ static BOOLEAN NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry
 		return 1;
 	}
 	if (wait) {
-		if (down_read_killable(&e->rw))
-			return 0;
+		while (!down_read_trylock(&e->rw)) {
+			if (gb_fast_res_should_abort()) {
+				gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+				return 0;
+			}
+			wait_event_interruptible_timeout(
+				gb_fast_res_wq,
+				gb_fast_res_should_abort() ||
+				!READ_ONCE(e->excl_owner),
+				msecs_to_jiffies(20));
+		}
 		atomic_inc(&e->shared_cnt);
 		return 1;
 	}
@@ -1303,9 +1369,12 @@ static void NTAPI rt_ExReleaseFastResource(PVOID res, PVOID owner_entry)
 		WRITE_ONCE(e->excl_owner, NULL);
 		WRITE_ONCE(e->excl_task, NULL);
 		up_write(&e->rw);
+		wake_up_all(&gb_fast_res_wq);
 	} else {
-		if (atomic_dec_if_positive(&e->shared_cnt) >= 0)
+		if (atomic_dec_if_positive(&e->shared_cnt) >= 0) {
 			up_read(&e->rw);
+			wake_up_all(&gb_fast_res_wq);
+		}
 	}
 }
 

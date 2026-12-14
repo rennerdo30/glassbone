@@ -14,11 +14,14 @@
 #include <linux/mutex.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/build_bug.h>
 
 #include "nt_ke.h"
+#include "nt_iocp.h"
+#include "nt_alpc.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
@@ -285,6 +288,8 @@ static bool ke_obj_is_waitable(PVOID object)
 	       t == gb_ke_mutant_type ||
 	       t == gb_ke_semaphore_type ||
 	       t == gb_ke_timer_type ||
+	       t == gb_io_completion_type ||
+	       t == gb_alpc_port_type ||
 	       gb_ps_is_process(object) ||
 	       gb_ps_is_thread(object);
 }
@@ -611,33 +616,51 @@ NTSTATUS gb_svc_NtCreateTimer(const u64 *a)
 				sizeof(struct gb_ke_timer_obj), ke_init_timer_body, &type);
 }
 
+/*
+ * NtCreateTimer2(PHANDLE TimerHandle, PVOID Reserved1, POBJECT_ATTRIBUTES ObjectAttributes,
+ *                ULONG Attributes, ACCESS_MASK DesiredAccess)
+ * Bit 31 (0x80000000) selects SynchronizationTimer; otherwise NotificationTimer.
+ */
+NTSTATUS gb_svc_NtCreateTimer2(const u64 *a)
+{
+	u32 attrs = (u32)a[3];
+	ACCESS_MASK access = (ACCESS_MASK)a[4];
+	u32 type = (attrs & 0x80000000U) ? 1U : 0U;
+
+	return gb_ob_svc_create(a[0], access ? access : GB_TIMER_ALL_ACCESS, a[2],
+				gb_ke_timer_type, sizeof(struct gb_ke_timer_obj),
+				ke_init_timer_body, &type);
+}
+
+/* NtCreateIRTimer(PHANDLE TimerHandle, PVOID Reserved, ACCESS_MASK DesiredAccess) */
+NTSTATUS gb_svc_NtCreateIRTimer(const u64 *a)
+{
+	ACCESS_MASK access = (ACCESS_MASK)a[2];
+	u32 type = 0U; /* NotificationTimer */
+
+	return gb_ob_svc_create(a[0], access ? access : GB_TIMER_ALL_ACCESS, 0,
+				gb_ke_timer_type, sizeof(struct gb_ke_timer_obj),
+				ke_init_timer_body, &type);
+}
+
 /* NtOpenTimer(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
 NTSTATUS gb_svc_NtOpenTimer(const u64 *a)
 {
 	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_timer_type, 0);
 }
 
-/*
- * NtSetTimer(HANDLE TimerHandle, PLARGE_INTEGER DueTime, PTIMER_APC_ROUTINE TimerApcRoutine,
- *            PVOID TimerContext, BOOLEAN ResumeTimer, LONG Period, PBOOLEAN PreviousState)
- */
-NTSTATUS gb_svc_NtSetTimer(const u64 *a)
+static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, bool *out_prev)
 {
 	struct gb_ke_timer_obj *t;
-	s64 due_nt = 0;
-	LONG period = (LONG)(u32)a[5];
 	ktime_t deadline = 0;
 	unsigned long flags;
 	bool prev_state, future;
 	PVOID obj;
 	NTSTATUS st;
 
-	if (period < 0)
+	if (period_ms < 0)
 		return STATUS_INVALID_PARAMETER;
-	if (!a[1] || copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
-		return STATUS_ACCESS_VIOLATION;
-
-	st = ke_ref_typed(a[0], gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
+	st = ke_ref_typed(handle_val, gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
 	if (st)
 		return st;
 	t = obj;
@@ -654,14 +677,14 @@ NTSTATUS gb_svc_NtSetTimer(const u64 *a)
 	spin_lock_irqsave(&t->lock, flags);
 	prev_state = gb_ke_read_state(&t->ktimer.Header) != 0;
 	gb_ke_unsignal_object(&t->ktimer.Header);
-	t->ktimer.Period = (ULONG)period;
-	t->period_ms = (u32)period;
+	t->ktimer.Period = (ULONG)period_ms;
+	t->period_ms = (u32)period_ms;
 
 	if (!future) {
 		/* Already due: signal immediately and arm periodic tick if requested */
 		gb_ke_signal_object(&t->ktimer.Header);
-		if (period > 0) {
-			ktime_t next = ktime_add_ms(ktime_get(), (u32)period);
+		if (period_ms > 0) {
+			ktime_t next = ktime_add_ms(ktime_get(), (u32)period_ms);
 
 			t->due_mono = next;
 			t->active = true;
@@ -679,7 +702,74 @@ NTSTATUS gb_svc_NtSetTimer(const u64 *a)
 	mutex_unlock(&t->ctl_lock);
 
 	gb_ob_dereference(obj);
+	if (out_prev)
+		*out_prev = prev_state;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * NtSetTimer(HANDLE TimerHandle, PLARGE_INTEGER DueTime, PTIMER_APC_ROUTINE TimerApcRoutine,
+ *            PVOID TimerContext, BOOLEAN ResumeTimer, LONG Period, PBOOLEAN PreviousState)
+ */
+NTSTATUS gb_svc_NtSetTimer(const u64 *a)
+{
+	s64 due_nt = 0;
+	LONG period = (LONG)(u32)a[5];
+	bool prev_state = false;
+	NTSTATUS st;
+
+	if (!a[1] || copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
+		return STATUS_ACCESS_VIOLATION;
+	st = ke_timer_set_impl(a[0], due_nt, period, &prev_state);
+	if (st)
+		return st;
 	return ke_put_bool_opt(a[6], prev_state);
+}
+
+/*
+ * Timer2 / IRTimer positive DueTime is absolute InterruptTime (100ns since boot,
+ * matching KUSER_SHARED_DATA.InterruptTime) unless it is a 1601 FILETIME.
+ */
+static s64 ke_timer2_normalize_due(s64 due_nt)
+{
+	if (due_nt > 0 && (u64)due_nt < 116444736000000000ULL) {
+		u64 now_intr = div_u64(ktime_get_boottime_ns(), 100ULL);
+		u64 delta;
+
+		if ((u64)due_nt <= now_intr)
+			return 0;
+		delta = (u64)due_nt - now_intr;
+		return (delta > (u64)S64_MAX) ? S64_MIN : -(s64)delta;
+	}
+	return due_nt;
+}
+
+/*
+ * NtSetTimer2(HANDLE TimerHandle, PLARGE_INTEGER DueTime, PLARGE_INTEGER Period,
+ *             PT2_SET_PARAMETERS Parameters)
+ * DueTime and Period are in 100ns NT ticks (negative DueTime = relative).
+ */
+NTSTATUS gb_svc_NtSetTimer2(const u64 *a)
+{
+	s64 due_nt = 0;
+	s64 period_100ns = 0;
+	LONG period_ms = 0;
+
+	if (!a[1] || copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
+		return STATUS_ACCESS_VIOLATION;
+	if (a[2]) {
+		if (copy_from_user(&period_100ns, (const void __user *)(uintptr_t)a[2],
+				   sizeof(period_100ns)))
+			return STATUS_ACCESS_VIOLATION;
+		if (period_100ns < 0)
+			return STATUS_INVALID_PARAMETER;
+		if (period_100ns > 0) {
+			u64 ms = div_u64((u64)period_100ns + 9999ULL, 10000ULL);
+
+			period_ms = (ms > (u64)S32_MAX) ? S32_MAX : (LONG)ms;
+		}
+	}
+	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), period_ms, NULL);
 }
 
 /* NtCancelTimer(HANDLE TimerHandle, PBOOLEAN CurrentState) */
@@ -707,6 +797,29 @@ NTSTATUS gb_svc_NtCancelTimer(const u64 *a)
 
 	gb_ob_dereference(obj);
 	return ke_put_bool_opt(a[1], cur_state);
+}
+
+/* NtCancelTimer2(HANDLE TimerHandle, PT2_CANCEL_PARAMETERS Parameters) */
+NTSTATUS gb_svc_NtCancelTimer2(const u64 *a)
+{
+	u64 cancel_args[2] = { a[0], 0 };
+
+	return gb_svc_NtCancelTimer(cancel_args);
+}
+
+/* NtSetIRTimer(HANDLE TimerHandle, PLARGE_INTEGER DueTime) */
+NTSTATUS gb_svc_NtSetIRTimer(const u64 *a)
+{
+	s64 due_nt = 0;
+
+	if (!a[1]) {
+		u64 cancel_args[2] = { a[0], 0 };
+
+		return gb_svc_NtCancelTimer(cancel_args);
+	}
+	if (copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
+		return STATUS_ACCESS_VIOLATION;
+	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), 0, NULL);
 }
 
 NTSTATUS gb_ke_timer_create_kernel(PHANDLE out_handle, ACCESS_MASK access,

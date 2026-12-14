@@ -21,6 +21,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_iocp.h"
+#include "nt_alpc.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -347,7 +348,7 @@ static bool gb_iocp_is_waitable_target(PVOID obj)
 	return t == gb_ke_event_type || t == gb_ke_mutant_type ||
 	       t == gb_ke_semaphore_type || t == gb_ke_timer_type ||
 	       t == gb_ps_process_type || t == gb_ps_thread_type ||
-	       t == gb_io_completion_type;
+	       t == gb_io_completion_type || t == gb_alpc_port_type;
 }
 
 static NTSTATUS gb_iocp_write_handle_user(u64 out_ptr, HANDLE h)

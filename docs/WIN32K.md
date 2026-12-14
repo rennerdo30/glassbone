@@ -261,7 +261,45 @@ the real drivers of the set.
     `\Driver\gbwddm` (`NtGdiDdDDIEnumAdapters2 -> 0x0`), and reaching `NtTokenManagerThread` +
     `NtKSTInitialize -> 0x0`, and clean `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel
     warnings/oopses).
-11. **Next** — Full `dwm.exe` + `dwmcore.dll` + `uDWM.dll` live desktop composition
-    (`NtTokenManagerThread` + `DirectComposition` swapchain presentation), `StateRepository` AppX
-    package store & `LSM`, zero-copy DMA-BUF/VirtIO-GPU command submission in `\Driver\gbwddm`, and
-    seamless `winlogon.exe` -> `userinit.exe` / `explorer.exe` session lifecycle.
+11. **Done** — Live unmodified `dwm.exe` (`dwmcore.dll` + `uDWM.dll` + `dwmghost.dll` + `ism.dll` +
+    `CoreUIComponents.dll`) DirectComposition frame cycle on `\Driver\gbwddm` + `win32k.sys`, 10/10
+    live Windows 11 services (`StateRepository` & `EventLog` `4  RUNNING`), Ring-0 `apisetschema.dll`
+    v6 loader, ETW AutoLogger boot init, waitable `IoCompletion` & `ALPC Port` dispatcher objects,
+    `LPC_KERNELMODE_MESSAGE` (`0x8000`) & exact x64 ALPC message attribute sizing, Ring-0
+    `NtCreateTimer2` / `NtSetTimer2` / `NtCancelTimer2` / `NtCreateIRTimer` / `NtSetIRTimer` with
+    synchronized `KUSER_SHARED_DATA` clocks (`InterruptTimeBias = 0`), Ring-0 Object Manager drive
+    symlink & `<image_root>`/`drive_c` VFS overlay (`\GLOBAL??\X:` -> `\Device\HarddiskVolume1`),
+    and deadlock-free `ExAcquireFastResource*` teardown (`gb_fast_res_release_current` +
+    `gb_fast_res_wq`). Added Ring-0 `apisetschema.dll` v6 parsing during `gb_cm_boot`
+    (`kernel/driver_host.c`, `kernel/nt_win32k_exports.c`) enabling `RtlIsApiSetImplemented` and
+    `PsQueryCurrentApiSetSchema` (`NtKSTInitialize -> 0x1`); added `gb_etw_boot` (`kernel/nt_etw.c`)
+    starting all `Start=1` AutoLogger sessions from `HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger`
+    (unblocking `EventLog`); added `\GLOBAL??\<L>:` drive-symlink lookup and image-root VFS
+    read-fallback/CoW in `kernel/nt_ob.c` & `kernel/nt_file.c` (unblocking `StateRepository`); made
+    `IoCompletion` and `ALPC Port` waitable dispatcher objects in `kernel/nt_ke_obj.c`,
+    `kernel/nt_iocp.c`, and `kernel/nt_alpc.c` (plus Session-0 `\BaseNamedObjects\` alias lookup,
+    `GB_LPC_KERNELMODE_MESSAGE`, and exact x64 `AlpcGetHeaderSize` attribute sizes so
+    `win32kbase.sys` passes `AlpcInitializeMessageAttribute` and `CoreMessagingRegistrar` accepts
+    the kernel MIT ALPC connection); implemented Ring-0 `NtCreateTimer2` / `NtSetTimer2` /
+    `NtCancelTimer2` / `NtCreateIRTimer` / `NtSetIRTimer` (`kernel/nt_ke_obj.c`,
+    `kernel/nt_services.c`, `crates/gbexec/src/nt_syscalls/kernel_sync.rs`) and fixed
+    `KUSER_SHARED_DATA+0x03B0` (`InterruptTimeBias = 0`) in `crates/gbexec/src/main.rs`; and made
+    `rt_ExAcquireFastResourceExclusive` / `Shared` unwind- and unload-safe in `kernel/nt_win32k_rt.c`.
+    Verified live on Linux 7.3.8: 0 kmod/modpost/objtool/BTF warnings, `cargo fmt --all -- --check`,
+    `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`,
+    `cargo build --release --workspace`, 13/13 `samples/*_services` kernel suites (including new
+    `NtCreateTimer2`/`NtSetTimer2`/`NtCancelTimer2`/`NtCreateIRTimer`/`NtSetIRTimer` checks in
+    `ke_services` and waitable `IoCompletion` + `ALPC Port` + `WaitCompletionPacket(ALPC Port)`
+    checks in `iocp_services`, 45/45), 2x consecutive live 10/10 Windows 11 service chains
+    (`DcomLaunch`, `PlugPlay`, `Power`, `RpcEptMapper`, `RpcSs`, `Themes`, `ProfSvc`,
+    `CoreMessagingRegistrar`, `StateRepository`, `EventLog` — all `4  RUNNING`, `WIN32_EXIT_CODE=0`),
+    unmodified `dwm.exe` (`Window Manager\DWM-1`) passing `NtKSTInitialize -> 0x1`,
+    `NtMITSetInputCallbacks`, and `NtTokenManagerThread -> 0x0`, completing a full live
+    DirectComposition frame cycle (`NtDCompositionBeginFrame` -> `NtDCompositionGetConnectionBatch` ->
+    `NtDCompositionGetFrameLegacyTokens` -> `NtDCompositionGetFrameSurfaceUpdates` ->
+    `NtDCompositionConfirmFrame -> 0x0`) and staying alive (`DWM_ALIVE=YES`), and 2x consecutive
+    clean `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel warnings/oopses).
+12. **Next** — Unblock `NtMITSetInputCallbacks` `UserCrit` release during `CoreMessaging` MIT
+    channel handshake so `dwm.exe` composites live Session-1 `winlogon.exe` / `userinit.exe` /
+    `explorer.exe` / Win32 GUI windows simultaneously, unblock `LSM` & `UserManager` (`12/12`
+    services), and implement zero-copy DMA-BUF/VirtIO-GPU command submission in `\Driver\gbwddm`.

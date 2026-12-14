@@ -387,14 +387,15 @@ struct gb_alpc_msg_attr {
 
 static size_t w32_alpc_attr_size(ULONG bit)
 {
+	/* Exact Windows x64 ntoskrnl!AlpcGetHeaderSize attribute sizes */
 	switch (bit) {
-	case 0x80000000U: return 32; /* ALPC_MESSAGE_SECURITY_ATTRIBUTE */
-	case 0x40000000U: return 32; /* ALPC_MESSAGE_VIEW_ATTRIBUTE */
-	case 0x20000000U: return 32; /* ALPC_MESSAGE_CONTEXT_ATTRIBUTE */
-	case 0x10000000U: return 24; /* ALPC_MESSAGE_HANDLE_ATTRIBUTE */
-	case 0x08000000U: return 16; /* ALPC_MESSAGE_TOKEN_ATTRIBUTE */
-	case 0x04000000U: return 16; /* ALPC_MESSAGE_DIRECT_ATTRIBUTE */
-	case 0x02000000U: return 16; /* ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE */
+	case 0x80000000U: return 0x18; /* ALPC_MESSAGE_SECURITY_ATTRIBUTE */
+	case 0x40000000U: return 0x20; /* ALPC_MESSAGE_VIEW_ATTRIBUTE */
+	case 0x20000000U: return 0x20; /* ALPC_MESSAGE_CONTEXT_ATTRIBUTE */
+	case 0x10000000U: return 0x18; /* ALPC_MESSAGE_HANDLE_ATTRIBUTE */
+	case 0x08000000U: return 0x18; /* ALPC_MESSAGE_TOKEN_ATTRIBUTE */
+	case 0x04000000U: return 0x08; /* ALPC_MESSAGE_DIRECT_ATTRIBUTE */
+	case 0x02000000U: return 0x08; /* ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE */
 	default:          return 0;
 	}
 }
@@ -1061,8 +1062,12 @@ out_fput:
 
 static PVOID NTAPI w32_PsQueryCurrentApiSetSchema(void)
 {
-	void *p = READ_ONCE(gb_apiset_schema_buf);
+	const void *shared = gb_host_get_apiset_schema();
+	void *p;
 
+	if (likely(shared))
+		return (PVOID)shared;
+	p = READ_ONCE(gb_apiset_schema_buf);
 	if (likely(p))
 		return p;
 	mutex_lock(&gb_apiset_lock);

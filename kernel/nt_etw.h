@@ -10,6 +10,7 @@
 #include "nt_abi.h"
 
 int  gb_etw_init(void);
+void gb_etw_boot(void);
 void gb_etw_exit(void);
 
 #endif /* _GLASSBONE_NT_ETW_H */

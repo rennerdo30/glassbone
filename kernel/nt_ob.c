@@ -1843,6 +1843,7 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\DosDevices", L"\\??") ||
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\X:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\Sessions\\0\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||

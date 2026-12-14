@@ -21,6 +21,7 @@
 #include <linux/ktime.h>
 
 #include "nt_etw.h"
+#include "nt_cm.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -721,6 +722,228 @@ static const struct gb_object_type_initializer gb_etw_registration_init = {
 			    GB_ETW_GENERIC_ALL },
 	.ValidAccessMask = GB_ETW_GENERIC_ALL,
 };
+
+static int gb_etw_hex_val(WCHAR c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return 10 + (c - 'a');
+	if (c >= 'A' && c <= 'F')
+		return 10 + (c - 'A');
+	return -1;
+}
+
+static bool gb_etw_parse_guid_w(const WCHAR *w, u32 chars, u8 out[GB_ETW_GUID_SIZE])
+{
+	static const u8 order[16] = {
+		3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15
+	};
+	u8 raw[16];
+	u32 i, n = 0;
+
+	for (i = 0; i < chars && n < 32; i++) {
+		int v = gb_etw_hex_val(w[i]);
+
+		if (v < 0)
+			continue;
+		if ((n & 1U) == 0)
+			raw[n / 2] = (u8)(v * 16);
+		else
+			raw[n / 2] |= (u8)v;
+		n++;
+	}
+	if (n != 32)
+		return false;
+	for (i = 0; i < 16; i++)
+		out[i] = raw[order[i]];
+	return true;
+}
+
+static bool gb_etw_reg_read_u32(HANDLE key, const WCHAR *val_name, u32 *out_val)
+{
+	u8 buf[32];
+	u32 needed = 0;
+	size_t nchars = 0;
+	NTSTATUS st;
+
+	while (val_name[nchars])
+		nchars++;
+	/* KeyValuePartialInformation (2): TitleIndex(0), Type(4), DataLength(8), Data(12) */
+	st = gb_cm_query_value(key, val_name, nchars, 2, buf, sizeof(buf), &needed);
+	if (!NT_SUCCESS(st) || needed < 16)
+		return false;
+	if (*(u32 *)(buf + 4) != 4 || *(u32 *)(buf + 8) < 4)
+		return false;
+	*out_val = *(u32 *)(buf + 12);
+	return true;
+}
+
+static bool gb_etw_reg_read_wstr(HANDLE key, const WCHAR *val_name, WCHAR *out_w,
+				 u16 cap_chars, u16 *out_chars)
+{
+	u8 *buf;
+	u32 needed = 0, type, dlen;
+	size_t nchars = 0;
+	u16 chars;
+	NTSTATUS st;
+
+	*out_chars = 0;
+	out_w[0] = 0;
+	while (val_name[nchars])
+		nchars++;
+	buf = kmalloc(600, GFP_KERNEL);
+	if (!buf)
+		return false;
+	st = gb_cm_query_value(key, val_name, nchars, 2, buf, 600, &needed);
+	if (!NT_SUCCESS(st) || needed < 12) {
+		kfree(buf);
+		return false;
+	}
+	type = *(u32 *)(buf + 4);
+	dlen = *(u32 *)(buf + 8);
+	if ((type != 1 && type != 2) || dlen < 2 || 12 + dlen > 600) {
+		kfree(buf);
+		return false;
+	}
+	chars = (u16)(dlen / sizeof(WCHAR));
+	if (chars > cap_chars)
+		chars = cap_chars;
+	memcpy(out_w, buf + 12, chars * sizeof(WCHAR));
+	kfree(buf);
+	while (chars > 0 && out_w[chars - 1] == 0)
+		chars--;
+	out_w[chars] = 0;
+	*out_chars = chars;
+	return chars > 0;
+}
+
+/*
+ * Start all AutoLogger ETW sessions configured with Start=1 under
+ * HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger (ntoskrnl!EtwpInitializeAutoLoggers).
+ */
+void gb_etw_boot(void)
+{
+	static const WCHAR auto_path[] =
+		L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\WMI\\Autologger";
+	HANDLE root = NULL;
+	u8 *enum_buf;
+	u32 idx, started = 0;
+	size_t root_chars = 0;
+
+	if (!gb_etw_sessions)
+		return;
+	while (auto_path[root_chars])
+		root_chars++;
+	{
+		NTSTATUS ost = gb_cm_open_key(NULL, auto_path, root_chars,
+					      GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE,
+					      &root);
+		if (!NT_SUCCESS(ost))
+			return;
+	}
+
+	enum_buf = kmalloc(600, GFP_KERNEL);
+	if (!enum_buf) {
+		gb_ob_close_handle(root);
+		return;
+	}
+
+	mutex_lock(&gb_etw_sessions_lock);
+	memset(gb_etw_sessions, 0, GB_ETW_MAX_SESSIONS * sizeof(*gb_etw_sessions));
+	mutex_unlock(&gb_etw_sessions_lock);
+
+	for (idx = 0; ; idx++) {
+		u32 needed = 0, name_len, start_val = 0, val = 0;
+		u16 name_chars, wchars = 0;
+		WCHAR name_w[GB_ETW_MAX_NAME_CHARS + 1];
+		WCHAR tmp_w[GB_ETW_MAX_NAME_CHARS + 1];
+		HANDLE sub = NULL;
+		u8 guid[GB_ETW_GUID_SIZE];
+		bool have_guid = false;
+		u32 i, free_id = 0;
+		NTSTATUS st;
+
+		/* KeyBasicInformation (0): LastWriteTime(0), TitleIndex(8), NameLength(12), Name(16) */
+		st = gb_cm_enumerate_key(root, idx, 0, enum_buf, 600, &needed);
+		if (!NT_SUCCESS(st))
+			break;
+		if (needed < 16)
+			continue;
+		name_len = *(u32 *)(enum_buf + 12);
+		if (name_len < 2 || 16 + name_len > 600)
+			continue;
+		name_chars = (u16)min_t(u32, name_len / sizeof(WCHAR), GB_ETW_MAX_NAME_CHARS);
+		memcpy(name_w, enum_buf + 16, name_chars * sizeof(WCHAR));
+		name_w[name_chars] = 0;
+
+		if (!NT_SUCCESS(gb_cm_open_key(root, name_w, name_chars,
+					       GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE,
+					       &sub)))
+			continue;
+		if (!gb_etw_reg_read_u32(sub, L"Start", &start_val) || start_val == 0) {
+			gb_ob_close_handle(sub);
+			continue;
+		}
+
+		memset(guid, 0, sizeof(guid));
+		if (gb_etw_reg_read_wstr(sub, L"Guid", tmp_w, GB_ETW_MAX_NAME_CHARS, &wchars))
+			have_guid = gb_etw_parse_guid_w(tmp_w, wchars, guid);
+
+		mutex_lock(&gb_etw_sessions_lock);
+		if (gb_etw_sessions && !gb_etw_find_session_locked(0, name_w, name_chars, NULL)) {
+			for (i = 1; i < GB_ETW_MAX_SESSIONS; i++) {
+				if (!gb_etw_sessions[i].active) {
+					free_id = i;
+					break;
+				}
+			}
+			if (free_id) {
+				struct gb_etw_session *s = &gb_etw_sessions[free_id];
+
+				memset(s, 0, sizeof(*s));
+				s->active = true;
+				s->logger_id = (u16)free_id;
+				s->handle = (u64)free_id;
+				if (have_guid)
+					memcpy(s->guid, guid, GB_ETW_GUID_SIZE);
+				else
+					get_random_bytes(s->guid, GB_ETW_GUID_SIZE);
+				s->client_context = gb_etw_reg_read_u32(sub, L"ClockType", &val) &&
+						    val >= 1 && val <= 3 ? val : 1;
+				s->buffer_size_kb = gb_etw_reg_read_u32(sub, L"BufferSize", &val) &&
+						    val > 0 ? val : 64;
+				s->min_buffers = gb_etw_reg_read_u32(sub, L"MinimumBuffers", &val) &&
+						 val > 0 ? val : 2;
+				s->max_buffers = gb_etw_reg_read_u32(sub, L"MaximumBuffers", &val) &&
+						 val >= s->min_buffers ? val : s->min_buffers + 2;
+				if (gb_etw_reg_read_u32(sub, L"LogFileMode", &val))
+					s->log_file_mode = val;
+				if (gb_etw_reg_read_u32(sub, L"FlushTimer", &val))
+					s->flush_timer = val;
+				if (gb_etw_reg_read_u32(sub, L"MaxFileSize", &val))
+					s->max_file_size = val;
+				s->num_buffers = s->min_buffers;
+				s->free_buffers = s->min_buffers;
+				s->owner_pid = GB_PS_SYSTEM_PROCESS_ID;
+				memcpy(s->name, name_w, (name_chars + 1) * sizeof(WCHAR));
+				s->name_chars = name_chars;
+				if (gb_etw_reg_read_wstr(sub, L"FileName", tmp_w,
+							 GB_ETW_MAX_NAME_CHARS, &wchars)) {
+					memcpy(s->log_file, tmp_w, (wchars + 1) * sizeof(WCHAR));
+					s->log_file_chars = wchars;
+				}
+				started++;
+			}
+		}
+		mutex_unlock(&gb_etw_sessions_lock);
+		gb_ob_close_handle(sub);
+	}
+
+	kfree(enum_buf);
+	gb_ob_close_handle(root);
+	pr_info("glassbone: ETW AutoLoggers started (%u sessions)\n", started);
+}
 
 int gb_etw_init(void)
 {

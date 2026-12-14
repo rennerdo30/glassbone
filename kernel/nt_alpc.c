@@ -107,6 +107,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_CONNECTION_REQUEST    10U
 #define GB_LPC_TYPE_MASK             0x00FFU
 #define GB_LPC_CONTINUATION_REQUIRED 0x2000U
+#define GB_LPC_KERNELMODE_MESSAGE    0x8000U
 
 #define GB_ALPC_MSGFLG_SYNC_REQUEST  0x00020000U
 
@@ -205,6 +206,7 @@ struct gb_alpc_inbox {
 	spinlock_t lock;
 	wait_queue_head_t wq;
 	struct list_head msgs;
+	struct list_head ports; /* gb_alpc_port.inbox_node attached to this inbox */
 	PVOID iocp_obj; /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
 	bool closed;
@@ -259,6 +261,7 @@ struct gb_alpc_port {
 	enum gb_alpc_port_kind kind;
 	char name_key[256];
 	struct list_head reg_node;
+	struct list_head inbox_node;
 	bool registered;
 	struct gb_alpc_inbox *inbox;
 	struct gb_alpc_conn *conn;
@@ -405,7 +408,20 @@ static struct gb_alpc_inbox *gb_alpc_inbox_alloc(void)
 	spin_lock_init(&in->lock);
 	init_waitqueue_head(&in->wq);
 	INIT_LIST_HEAD(&in->msgs);
+	INIT_LIST_HEAD(&in->ports);
 	return in;
+}
+
+static void gb_alpc_inbox_sync_ports_locked(struct gb_alpc_inbox *in)
+{
+	bool sig = in->closed || !list_empty(&in->msgs);
+	struct gb_alpc_port *p;
+
+	list_for_each_entry(p, &in->ports, inbox_node) {
+		gb_ke_update_signal_state(&p->header, sig ? 1 : 0);
+		if (sig)
+			gb_iocp_on_object_signaled(&p->header);
+	}
 }
 
 static void gb_alpc_inbox_get(struct gb_alpc_inbox *in)
@@ -429,6 +445,39 @@ static void gb_alpc_inbox_put(struct gb_alpc_inbox *in)
 	if (in->iocp_obj)
 		gb_ob_dereference(in->iocp_obj);
 	kfree(in);
+}
+
+static void gb_alpc_port_attach_inbox(struct gb_alpc_port *port, struct gb_alpc_inbox *in,
+				      bool take_ref)
+{
+	unsigned long flags;
+	bool sig;
+
+	INIT_LIST_HEAD(&port->inbox_node);
+	if (!in)
+		return;
+	if (take_ref)
+		gb_alpc_inbox_get(in);
+	port->inbox = in;
+	spin_lock_irqsave(&in->lock, flags);
+	list_add_tail(&port->inbox_node, &in->ports);
+	sig = in->closed || !list_empty(&in->msgs);
+	gb_ke_update_signal_state(&port->header, sig ? 1 : 0);
+	spin_unlock_irqrestore(&in->lock, flags);
+}
+
+static void gb_alpc_port_detach_inbox(struct gb_alpc_port *port)
+{
+	struct gb_alpc_inbox *in = port->inbox;
+	unsigned long flags;
+
+	if (!in)
+		return;
+	spin_lock_irqsave(&in->lock, flags);
+	list_del_init(&port->inbox_node);
+	spin_unlock_irqrestore(&in->lock, flags);
+	port->inbox = NULL;
+	gb_alpc_inbox_put(in);
 }
 
 static struct gb_alpc_conn *gb_alpc_conn_alloc(struct gb_alpc_inbox *srv,
@@ -531,6 +580,7 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 		return;
 	}
 	list_add_tail(&m->node, &in->msgs);
+	gb_alpc_inbox_sync_ports_locked(in);
 	if (in->iocp_obj) {
 		iocp_ref = in->iocp_obj;
 		gb_ob_reference(iocp_ref);
@@ -681,10 +731,25 @@ static bool gb_alpc_read_oa_key(u64 oa_ptr, char *out_key, size_t cap, ULONG *ou
 static struct gb_alpc_port *gb_alpc_find_port_locked(const char *key)
 {
 	struct gb_alpc_port *p;
+	char alt[256];
+	const char *alt_key = NULL;
 
 	list_for_each_entry(p, &gb_alpc_ports, reg_node) {
 		if (!strcmp(p->name_key, key))
 			return p;
+	}
+	/* Session 0 \Sessions\0\BaseNamedObjects aliases \BaseNamedObjects */
+	if (!strncmp(key, "basenamedobjects\\", 17)) {
+		snprintf(alt, sizeof(alt), "sessions\\0\\%s", key);
+		alt_key = alt;
+	} else if (!strncmp(key, "sessions\\0\\basenamedobjects\\", 28)) {
+		alt_key = key + 11;
+	}
+	if (alt_key) {
+		list_for_each_entry(p, &gb_alpc_ports, reg_node) {
+			if (!strcmp(p->name_key, alt_key))
+				return p;
+		}
 	}
 	return NULL;
 }
@@ -775,6 +840,7 @@ static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port)
 
 			spin_lock_irqsave(&port->inbox->lock, flags);
 			port->inbox->closed = true;
+			gb_alpc_inbox_sync_ports_locked(port->inbox);
 			wake_up_interruptible_all(&port->inbox->wq);
 			spin_unlock_irqrestore(&port->inbox->lock, flags);
 		}
@@ -829,8 +895,7 @@ static void gb_alpc_port_delete(PVOID obj)
 	gb_alpc_disconnect_port_obj(port);
 	gb_alpc_conn_put(port->conn);
 	port->conn = NULL;
-	gb_alpc_inbox_put(port->inbox);
-	port->inbox = NULL;
+	gb_alpc_port_detach_inbox(port);
 }
 
 static const struct gb_ob_native_procs gb_alpc_port_procs = {
@@ -893,7 +958,8 @@ static void gb_alpc_srm_connect_fn(struct work_struct *work)
 	req->conn = conn;
 	gb_alpc_conn_get(conn);
 	req->msg_id = msg_id;
-	req->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED;
+	req->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED |
+			GB_LPC_KERNELMODE_MESSAGE;
 	req->sender_pid = GB_PS_SYSTEM_PROCESS_ID;
 	req->sender_tid = GB_PS_SYSTEM_PROCESS_ID;
 
@@ -1093,10 +1159,14 @@ NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 	port->kind = GB_ALPC_CONNECTION;
 	INIT_LIST_HEAD(&port->reg_node);
 	port->max_msg_len = max_msg_len;
-	port->inbox = gb_alpc_inbox_alloc();
-	if (!port->inbox) {
-		gb_ob_dereference(obj);
-		return STATUS_NO_MEMORY;
+	{
+		struct gb_alpc_inbox *in = gb_alpc_inbox_alloc();
+
+		if (!in) {
+			gb_ob_dereference(obj);
+			return STATUS_NO_MEMORY;
+		}
+		gb_alpc_port_attach_inbox(port, in, false); /* ref transferred */
 	}
 
 	if (has_name) {
@@ -1240,7 +1310,8 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 		msg->conn = conn;
 		gb_alpc_conn_get(conn);
 		msg->msg_id = msg_id;
-		msg->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED;
+		msg->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED |
+				(gb_alpc_is_kptr(out_ptr) ? GB_LPC_KERNELMODE_MESSAGE : 0U);
 		gb_alpc_capture_sender(msg);
 		msg->data = req_data;
 		msg->data_len = req_len;
@@ -1373,7 +1444,7 @@ static NTSTATUS gb_alpc_connect_common(const char *key, const u64 *a)
 	cli_port->header.WaitListHead.Blink = &cli_port->header.WaitListHead;
 	cli_port->kind = GB_ALPC_CLIENT_COMM;
 	INIT_LIST_HEAD(&cli_port->reg_node);
-	cli_port->inbox = cli_inbox; /* ref transferred */
+	gb_alpc_port_attach_inbox(cli_port, cli_inbox, false); /* ref transferred */
 	cli_port->conn = conn;       /* ref transferred */
 	cli_port->max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
 
@@ -1566,7 +1637,8 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 	msg->conn = conn;
 	gb_alpc_conn_get(conn);
 	msg->msg_id = msg_id;
-	msg->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED;
+	msg->msg_type = GB_LPC_CONNECTION_REQUEST | GB_LPC_CONTINUATION_REQUIRED |
+			(gb_alpc_is_kptr(out_ptr) ? GB_LPC_KERNELMODE_MESSAGE : 0U);
 	gb_alpc_capture_sender(msg);
 	msg->data = req_data;
 	msg->data_len = req_len;
@@ -1668,7 +1740,7 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 	cli_port->header.WaitListHead.Blink = &cli_port->header.WaitListHead;
 	cli_port->kind = GB_ALPC_CLIENT_COMM;
 	INIT_LIST_HEAD(&cli_port->reg_node);
-	cli_port->inbox = cli_inbox; /* ref transferred */
+	gb_alpc_port_attach_inbox(cli_port, cli_inbox, false); /* ref transferred */
 	cli_port->conn = conn;       /* ref transferred */
 	cli_port->max_msg_len = max_msg;
 
@@ -1810,8 +1882,7 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 	srv_port->header.WaitListHead.Blink = &srv_port->header.WaitListHead;
 	srv_port->kind = GB_ALPC_SERVER_COMM;
 	INIT_LIST_HEAD(&srv_port->reg_node);
-	srv_port->inbox = listen_port->inbox;
-	gb_alpc_inbox_get(srv_port->inbox);
+	gb_alpc_port_attach_inbox(srv_port, listen_port->inbox, true);
 	srv_port->conn = conn;
 	gb_alpc_conn_get(conn);
 	srv_port->port_context = port_context;
@@ -1923,6 +1994,7 @@ static struct gb_alpc_msg *gb_alpc_pop_matching(struct gb_alpc_inbox *in, u64 on
 			return NULL;
 		}
 		list_del(&m->node);
+		gb_alpc_inbox_sync_ports_locked(in);
 		spin_unlock_irqrestore(&in->lock, flags);
 		return m;
 	}
@@ -2057,7 +2129,8 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 			gb_alpc_conn_get(aw->conn);
 			rep->msg_id = aw->msg_id;
 			rep->callback_id = pm.callback_id;
-			rep->msg_type = GB_LPC_REPLY;
+			rep->msg_type = GB_LPC_REPLY |
+					(gb_alpc_is_kptr(send_msg_ptr) ? GB_LPC_KERNELMODE_MESSAGE : 0U);
 			gb_alpc_capture_sender(rep);
 			rep->message_context = aw->message_context;
 			rep->view_file = view_file;
@@ -2142,8 +2215,9 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 					}
 					self_msg->msg_id = gb_alpc_alloc_msg_id();
 					self_msg->callback_id = pm.callback_id;
-					self_msg->msg_type = (pm.type & GB_LPC_TYPE_MASK) ?
-						(pm.type & GB_LPC_TYPE_MASK) : GB_LPC_DATAGRAM;
+					self_msg->msg_type = ((pm.type & GB_LPC_TYPE_MASK) ?
+						(pm.type & GB_LPC_TYPE_MASK) : GB_LPC_DATAGRAM) |
+						(gb_alpc_is_kptr(send_msg_ptr) ? GB_LPC_KERNELMODE_MESSAGE : 0U);
 					gb_alpc_capture_sender(self_msg);
 					self_msg->port_context = port->port_context;
 					self_msg->message_context = msg_ctx;
@@ -2224,6 +2298,8 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 					(pm.type & GB_LPC_TYPE_MASK) : GB_LPC_REQUEST;
 			if (needs_reply)
 				msg->msg_type |= GB_LPC_CONTINUATION_REQUIRED;
+			if (gb_alpc_is_kptr(send_msg_ptr))
+				msg->msg_type |= GB_LPC_KERNELMODE_MESSAGE;
 			gb_alpc_capture_sender(msg);
 			msg->port_context = (port->kind == GB_ALPC_CLIENT_COMM) ?
 					    READ_ONCE(conn->port_context) : 0;

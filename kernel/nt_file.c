@@ -493,7 +493,143 @@ static void gb_file_ensure_overlay_dir(const char *drive_c, const char *sub)
 	kfree(ov_dir);
 }
 
-static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, char *out, size_t out_sz,
+static bool gb_file_drive_is_hd1(char letter)
+{
+	WCHAR link_w[16] = {
+		'\\', 'G', 'L', 'O', 'B', 'A', 'L', '?', '?', '\\',
+		(WCHAR)toupper((unsigned char)letter), ':', 0
+	};
+	UNICODE_STRING link_us;
+	OBJECT_ATTRIBUTES oa;
+	HANDLE lh = NULL;
+	WCHAR target_w[64];
+	UNICODE_STRING target_us;
+	char target_a[64];
+	size_t i, n;
+	NTSTATUS st;
+
+	if (letter == 'C' || letter == 'c')
+		return true;
+	link_us.Buffer = link_w;
+	link_us.Length = 12 * sizeof(WCHAR);
+	link_us.MaximumLength = sizeof(link_w);
+	memset(&oa, 0, sizeof(oa));
+	oa.Length = sizeof(oa);
+	oa.ObjectName = &link_us;
+	oa.Attributes = GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE;
+	st = gb_ob_open_symlink_kernel(&lh, 0x00000001U, &oa);
+	if (!NT_SUCCESS(st))
+		return false;
+	target_us.Buffer = target_w;
+	target_us.Length = 0;
+	target_us.MaximumLength = sizeof(target_w);
+	st = gb_ob_query_symlink_kernel(lh, &target_us, NULL);
+	gb_ob_close_handle(lh);
+	if (!NT_SUCCESS(st))
+		return false;
+	n = min_t(size_t, target_us.Length / sizeof(WCHAR), sizeof(target_a) - 1);
+	for (i = 0; i < n; i++)
+		target_a[i] = (target_w[i] < 128) ? (char)target_w[i] : '?';
+	target_a[n] = '\0';
+	return strncasecmp(target_a, "\\Device\\HarddiskVolume", 22) == 0;
+}
+
+static void gb_file_map_volume1(const char *win_root, const char *drive_c,
+				const char *rest, bool may_create,
+				char *out, size_t out_sz)
+{
+	while (*rest == '\\' || *rest == '/')
+		rest++;
+	if (!strncasecmp(rest, "Windows", 7) &&
+	    (rest[7] == '\0' || rest[7] == '\\' || rest[7] == '/')) {
+		const char *sub = rest + 7;
+
+		while (*sub == '\\' || *sub == '/')
+			sub++;
+		if (*sub && gb_file_is_writable_win_subpath(sub)) {
+			gb_file_ensure_overlay_dir(drive_c, sub);
+			snprintf(out, out_sz, "%s/Windows/%s", drive_c, sub);
+		} else if (*sub) {
+			snprintf(out, out_sz, "%s/%s", win_root, sub);
+		} else {
+			strscpy(out, win_root, out_sz);
+		}
+		return;
+	}
+	if (!*rest) {
+		strscpy(out, drive_c, out_sz);
+		return;
+	}
+
+	snprintf(out, out_sz, "%s/%s", drive_c, rest);
+	{
+		size_t wlen = strlen(win_root);
+		char *img_root, *cand, *probe;
+		size_t i;
+
+		if (wlen <= 8 || strcasecmp(win_root + wlen - 8, "/Windows") != 0)
+			return;
+		img_root = kmalloc(PATH_MAX, GFP_KERNEL);
+		cand = kmalloc(PATH_MAX, GFP_KERNEL);
+		probe = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (!img_root || !cand || !probe) {
+			kfree(img_root);
+			kfree(cand);
+			kfree(probe);
+			return;
+		}
+		memcpy(img_root, win_root, wlen - 8);
+		img_root[wlen - 8] = '\0';
+
+		strscpy(cand, out, PATH_MAX);
+		for (i = 0; cand[i]; i++) {
+			if (cand[i] == '\\')
+				cand[i] = '/';
+		}
+		if (!gb_file_resolve_ci(cand, probe, PATH_MAX, false)) {
+			snprintf(cand, PATH_MAX, "%s/%s", img_root, rest);
+			for (i = 0; cand[i]; i++) {
+				if (cand[i] == '\\')
+					cand[i] = '/';
+			}
+			if (!may_create && gb_file_resolve_ci(cand, probe, PATH_MAX, false)) {
+				strscpy(out, probe, out_sz);
+			} else if (may_create) {
+				char *slash = strrchr(cand, '/');
+
+				if (slash && slash > cand) {
+					*slash = '\0';
+					if (gb_file_resolve_ci(cand, probe, PATH_MAX, false)) {
+						char *dc_parent = kmalloc(PATH_MAX, GFP_KERNEL);
+
+						if (dc_parent) {
+							char *ds;
+
+							snprintf(dc_parent, PATH_MAX, "%s/%s",
+								 drive_c, rest);
+							for (i = 0; dc_parent[i]; i++) {
+								if (dc_parent[i] == '\\')
+									dc_parent[i] = '/';
+							}
+							ds = strrchr(dc_parent, '/');
+							if (ds && ds > dc_parent) {
+								*ds = '\0';
+								(void)gb_vfs_mkdir_p(dc_parent);
+							}
+							kfree(dc_parent);
+						}
+					}
+				}
+			}
+		}
+		kfree(img_root);
+		kfree(cand);
+		kfree(probe);
+	}
+}
+
+static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, bool may_create,
+				char *out, size_t out_sz,
 				char *out_nt_full, size_t out_nt_sz)
 {
 	const char *p = nt_path ? nt_path : "";
@@ -567,53 +703,15 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, char *out, s
 		const char *slash = strchr(p + 22, '\\');
 		const char *rest = slash ? slash + 1 : "";
 
-		if (!strncasecmp(rest, "Windows", 7) &&
-		    (rest[7] == '\0' || rest[7] == '\\' || rest[7] == '/')) {
-			const char *sub = rest + 7;
-
-			while (*sub == '\\' || *sub == '/')
-				sub++;
-			if (*sub && gb_file_is_writable_win_subpath(sub)) {
-				gb_file_ensure_overlay_dir(drive_c, sub);
-				snprintf(out, out_sz, "%s/Windows/%s", drive_c, sub);
-			} else if (*sub) {
-				snprintf(out, out_sz, "%s/%s", win_root, sub);
-			} else {
-				strscpy(out, win_root, out_sz);
-			}
-		} else {
-			snprintf(out, out_sz, "%s/%s", drive_c, rest);
-		}
-	} else if ((p[0] == 'C' || p[0] == 'c') && p[1] == ':') {
-		const char *rest = p + 2;
-
-		while (*rest == '\\' || *rest == '/')
-			rest++;
-		if (!strncasecmp(rest, "Windows", 7) &&
-		    (rest[7] == '\0' || rest[7] == '\\' || rest[7] == '/')) {
-			const char *sub = rest + 7;
-
-			while (*sub == '\\' || *sub == '/')
-				sub++;
-			if (*sub && gb_file_is_writable_win_subpath(sub)) {
-				gb_file_ensure_overlay_dir(drive_c, sub);
-				snprintf(out, out_sz, "%s/Windows/%s", drive_c, sub);
-			} else if (*sub) {
-				snprintf(out, out_sz, "%s/%s", win_root, sub);
-			} else {
-				strscpy(out, win_root, out_sz);
-			}
-		} else if (*rest) {
-			snprintf(out, out_sz, "%s/%s", drive_c, rest);
-		} else {
-			strscpy(out, drive_c, out_sz);
-		}
+		gb_file_map_volume1(win_root, drive_c, rest, may_create, out, out_sz);
 	} else if ((p[0] == 'Z' || p[0] == 'z') && p[1] == ':') {
 		const char *rest = p + 2;
 
 		while (*rest == '\\' || *rest == '/')
 			rest++;
 		snprintf(out, out_sz, "/%s", rest);
+	} else if (isalpha((unsigned char)p[0]) && p[1] == ':' && gb_file_drive_is_hd1(p[0])) {
+		gb_file_map_volume1(win_root, drive_c, p + 2, may_create, out, out_sz);
 	} else {
 		return false;
 	}
@@ -631,7 +729,7 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, char *out, s
 
 bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz)
 {
-	return gb_file_nt_to_linux(root_h, nt_path, out, out_sz, NULL, 0);
+	return gb_file_nt_to_linux(root_h, nt_path, false, out, out_sz, NULL, 0);
 }
 
 /* ---- Object Manager Close / Delete ---- */
@@ -786,7 +884,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		return STATUS_NO_MEMORY;
 	}
 
-	if (!gb_file_nt_to_linux(root_h, nt_raw, raw_linux, PATH_MAX,
+	if (!gb_file_nt_to_linux(root_h, nt_raw, may_create, raw_linux, PATH_MAX,
 				 nt_full, GLASSBONE_MAX_WIN_PATH)) {
 		st = STATUS_NOT_IMPLEMENTED;
 		goto out_free;
@@ -2077,7 +2175,7 @@ static NTSTATUS gb_file_stat_oa(u64 oa_ptr, bool full, u64 out_ptr)
 		kfree(resolved);
 		return STATUS_NO_MEMORY;
 	}
-	if (!gb_file_nt_to_linux(root_h, nt_name, raw_linux, PATH_MAX, NULL, 0)) {
+	if (!gb_file_nt_to_linux(root_h, nt_name, false, raw_linux, PATH_MAX, NULL, 0)) {
 		st = STATUS_NOT_IMPLEMENTED;
 		goto out_free;
 	}
@@ -2152,7 +2250,7 @@ NTSTATUS gb_svc_NtDeleteFile(const u64 *a)
 		kfree(resolved);
 		return STATUS_NO_MEMORY;
 	}
-	if (!gb_file_nt_to_linux(root_h, nt_name, raw_linux, PATH_MAX, NULL, 0)) {
+	if (!gb_file_nt_to_linux(root_h, nt_name, false, raw_linux, PATH_MAX, NULL, 0)) {
 		st = STATUS_NOT_IMPLEMENTED;
 		goto out_free;
 	}

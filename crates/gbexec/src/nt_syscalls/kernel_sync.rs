@@ -68,17 +68,16 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         return false;
     }
     match name {
-        "NtCreateEvent" | "NtCreateMutant" | "NtCreateSemaphore" | "NtCreateTimer" => {
-            is_kernel_create_target(args[2])
-        }
+        "NtCreateEvent" | "NtCreateMutant" | "NtCreateSemaphore" | "NtCreateTimer"
+        | "NtCreateTimer2" => is_kernel_create_target(args[2]),
+        "NtCreateIRTimer" => true,
         "NtOpenEvent" | "NtOpenMutant" | "NtOpenSemaphore" | "NtOpenTimer" => {
             is_kernel_open_target(args[2])
         }
         "NtSetEvent" | "NtResetEvent" | "NtClearEvent" | "NtPulseEvent" | "NtQueryEvent"
         | "NtReleaseMutant" | "NtQueryMutant" | "NtReleaseSemaphore" | "NtQuerySemaphore"
-        | "NtSetTimer" | "NtSetTimerEx" | "NtCancelTimer" | "NtCancelTimer2" | "NtQueryTimer" => {
-            is_kernel_handle(args[0])
-        }
+        | "NtSetTimer" | "NtSetTimerEx" | "NtSetTimer2" | "NtSetIRTimer" | "NtCancelTimer"
+        | "NtCancelTimer2" | "NtQueryTimer" => is_kernel_handle(args[0]),
         "NtSignalAndWaitForSingleObject" => is_kernel_handle(args[0]) && is_kernel_handle(args[1]),
         "NtQueryObject" => {
             let class = args[1] as u32;
@@ -247,7 +246,6 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
     match name {
         "NtDelayExecution" => delay_execution(args),
         "NtSignalAndWaitForSingleObject" => signal_and_wait(args),
-        "NtCancelTimer2" => call_raw("NtCancelTimer", args),
         "NtSetTimerEx" => {
             let info_class = args[1] as u32;
             let info_ptr = args[2] as *const u8;

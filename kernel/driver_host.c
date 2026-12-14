@@ -19,6 +19,8 @@
 #include <linux/smp.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/fs.h>
+#include <linux/ctype.h>
 #include <asm/set_memory.h>
 #include <asm/pgtable.h>
 #include <asm/tlbflush.h>
@@ -1772,6 +1774,236 @@ struct gb_apiset_rec {
 	char             to[GLASSBONE_MAX_NAME];
 };
 static LIST_HEAD(gb_apiset_recs);
+static u8 *gb_apiset_schema;
+static u32 gb_apiset_schema_len;
+
+static u32 gb_apiset_u32(const u8 *buf, u32 len, u32 off)
+{
+	__le32 v;
+
+	if (off > len || len - off < sizeof(v))
+		return 0;
+	memcpy(&v, buf + off, sizeof(v));
+	return le32_to_cpu(v);
+}
+
+static u16 gb_apiset_u16(const u8 *buf, u32 len, u32 off)
+{
+	__le16 v;
+
+	if (off > len || len - off < sizeof(v))
+		return 0;
+	memcpy(&v, buf + off, sizeof(v));
+	return le16_to_cpu(v);
+}
+
+/*
+ * Parse the Windows installation's System32/apisetschema.dll (.apiset v6 section)
+ * so RtlIsApiSetImplemented answers authentically for both kernel-mode and
+ * user-mode API-set contracts (e.g. ext-ms-win-composition-init-l1-1-0 -> dwminit.dll).
+ */
+int gb_host_load_apiset_schema(const char *system_root)
+{
+	static const char *const rels[] = {
+		"System32/apisetschema.dll",
+		"system32/apisetschema.dll",
+	};
+	char *path;
+	struct file *filp = NULL;
+	loff_t fsz, pos = 0;
+	u8 *raw = NULL, *sec_copy = NULL, *old_buf = NULL;
+	const struct pe_dos_header *dos;
+	const struct pe_file_header *fh;
+	const struct pe_section_header *sh;
+	u32 lfanew, nsec, opt_sz, sec_off, i, copy_len = 0, raw_off = 0, ver = 0, cnt = 0;
+	unsigned long flags;
+	ssize_t nread;
+
+	if (!system_root || !system_root[0])
+		return -EINVAL;
+	path = kmalloc(640, GFP_KERNEL);
+	if (!path)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(rels); i++) {
+		snprintf(path, 640, "%s/%s", system_root, rels[i]);
+		filp = filp_open(path, O_RDONLY, 0);
+		if (!IS_ERR(filp))
+			break;
+		filp = NULL;
+	}
+	kfree(path);
+	if (!filp)
+		return -ENOENT;
+
+	fsz = i_size_read(file_inode(filp));
+	if (fsz < sizeof(*dos) || fsz > 4 * 1024 * 1024) {
+		filp_close(filp, NULL);
+		return -EINVAL;
+	}
+	raw = vmalloc((size_t)fsz);
+	if (!raw) {
+		filp_close(filp, NULL);
+		return -ENOMEM;
+	}
+	nread = kernel_read(filp, raw, (size_t)fsz, &pos);
+	filp_close(filp, NULL);
+	if (nread != (ssize_t)fsz) {
+		vfree(raw);
+		return -EIO;
+	}
+
+	dos = (const struct pe_dos_header *)raw;
+	if (dos->e_magic != PE_DOS_SIGNATURE) {
+		vfree(raw);
+		return -EINVAL;
+	}
+	lfanew = dos->e_lfanew;
+	if (lfanew > (u32)fsz || (u32)fsz - lfanew < 4 + sizeof(*fh)) {
+		vfree(raw);
+		return -EINVAL;
+	}
+	if (gb_apiset_u32(raw, (u32)fsz, lfanew) != PE_NT_SIGNATURE) {
+		vfree(raw);
+		return -EINVAL;
+	}
+	fh = (const struct pe_file_header *)(raw + lfanew + 4);
+	nsec = fh->NumberOfSections;
+	opt_sz = fh->SizeOfOptionalHeader;
+	sec_off = lfanew + 4 + sizeof(*fh) + opt_sz;
+	if (nsec > 96 || sec_off > (u32)fsz || ((u32)fsz - sec_off) / sizeof(*sh) < nsec) {
+		vfree(raw);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < nsec; i++) {
+		sh = (const struct pe_section_header *)(raw + sec_off + i * sizeof(*sh));
+		if (memcmp(sh->Name, ".apiset", 7) == 0 && (sh->Name[7] == '\0')) {
+			raw_off = sh->PointerToRawData;
+			copy_len = sh->SizeOfRawData;
+			if (sh->VirtualSize && sh->VirtualSize < copy_len)
+				copy_len = sh->VirtualSize;
+			break;
+		}
+	}
+	if (!copy_len || copy_len < 28 || raw_off > (u32)fsz || (u32)fsz - raw_off < copy_len) {
+		vfree(raw);
+		return -ENOENT;
+	}
+
+	ver = gb_apiset_u32(raw + raw_off, copy_len, 0);
+	cnt = gb_apiset_u32(raw + raw_off, copy_len, 12);
+	if (ver != 6) {
+		vfree(raw);
+		return -EPROTONOSUPPORT;
+	}
+
+	sec_copy = kvzalloc(copy_len, GFP_KERNEL);
+	if (!sec_copy) {
+		vfree(raw);
+		return -ENOMEM;
+	}
+	memcpy(sec_copy, raw + raw_off, copy_len);
+	vfree(raw);
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	old_buf = gb_apiset_schema;
+	gb_apiset_schema = sec_copy;
+	gb_apiset_schema_len = copy_len;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	kvfree(old_buf);
+
+	pr_info("glassbone: loaded apisetschema.dll v%u (%u entries, %u bytes)\n",
+		ver, cnt, copy_len);
+	return 0;
+}
+
+const void *gb_host_get_apiset_schema(void)
+{
+	return READ_ONCE(gb_apiset_schema);
+}
+
+static bool gb_apiset_schema_lookup_locked(const char *contract, bool *matched_out)
+{
+	const u8 *sec = gb_apiset_schema;
+	u32 slen = gb_apiset_schema_len;
+	u32 count, entry_off, i;
+	size_t clen, hlen;
+
+	*matched_out = false;
+	if (!sec || slen < 28)
+		return false;
+
+	clen = strlen(contract);
+	if (clen >= 4 && strncasecmp(contract + clen - 4, ".dll", 4) == 0)
+		clen -= 4;
+	/* ApiSet v6 hashes up to the last hyphen (excluding the minor revision). */
+	hlen = clen;
+	for (i = (u32)clen; i > 0; i--) {
+		if (contract[i - 1] == '-') {
+			hlen = i - 1;
+			break;
+		}
+	}
+	if (hlen == 0)
+		return false;
+
+	count = gb_apiset_u32(sec, slen, 12);
+	entry_off = gb_apiset_u32(sec, slen, 16);
+	for (i = 0; i < count; i++) {
+		u32 e = entry_off + i * 24;
+		u32 name_off, name_len, hashed_len, val_off, val_cnt;
+		u32 elen, k;
+		bool eq = true;
+
+		if (e > slen || slen - e < 24)
+			break;
+		name_off = gb_apiset_u32(sec, slen, e + 4);
+		name_len = gb_apiset_u32(sec, slen, e + 8);
+		hashed_len = gb_apiset_u32(sec, slen, e + 12);
+		val_off = gb_apiset_u32(sec, slen, e + 16);
+		val_cnt = gb_apiset_u32(sec, slen, e + 20);
+		if (hashed_len > name_len)
+			hashed_len = name_len;
+		elen = hashed_len / 2;
+		if (elen != hlen || name_off > slen || slen - name_off < hashed_len)
+			continue;
+		for (k = 0; k < elen; k++) {
+			u16 ch = gb_apiset_u16(sec, slen, name_off + k * 2);
+
+			if (ch >= 128 || tolower((unsigned char)ch) !=
+					 tolower((unsigned char)contract[k])) {
+				eq = false;
+				break;
+			}
+		}
+		if (!eq)
+			continue;
+
+		*matched_out = true;
+		if (val_cnt == 0)
+			return false;
+		{
+			u32 chosen = val_off, j, host_len;
+
+			for (j = 0; j < val_cnt; j++) {
+				u32 v = val_off + j * 20;
+
+				if (v > slen || slen - v < 20)
+					break;
+				if (gb_apiset_u32(sec, slen, v + 8) == 0) {
+					chosen = v;
+					break;
+				}
+			}
+			if (chosen > slen || slen - chosen < 20)
+				return false;
+			host_len = gb_apiset_u32(sec, slen, chosen + 16);
+			return host_len > 0;
+		}
+	}
+	return false;
+}
 
 static void gb_host_record_aliases(const struct gb_image_alias *aliases, u32 count)
 {
@@ -1813,13 +2045,18 @@ bool gb_host_is_apiset_implemented(const char *contract)
 	char host[GLASSBONE_MAX_NAME] = "";
 	char with_dll[GLASSBONE_MAX_NAME];
 	unsigned long flags;
-	bool found = false;
+	bool found = false, schema_matched = false;
 
 	if (!contract || !contract[0])
 		return false;
 	snprintf(with_dll, sizeof(with_dll), "%s.dll", contract);
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
+	found = gb_apiset_schema_lookup_locked(contract, &schema_matched);
+	if (schema_matched) {
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		return found;
+	}
 	list_for_each_entry(rec, &gb_apiset_recs, list) {
 		if (strcasecmp(rec->from, contract) == 0 ||
 		    strcasecmp(rec->from, with_dll) == 0) {
@@ -3346,11 +3583,16 @@ void gb_driver_host_exit(void)
 	}
 	{
 		struct gb_apiset_rec *ar, *atmp;
+		u8 *schema_free;
 		LIST_HEAD(free_as);
 
 		spin_lock_irqsave(&gb_registry_lock, flags);
 		list_splice_init(&gb_apiset_recs, &free_as);
+		schema_free = gb_apiset_schema;
+		gb_apiset_schema = NULL;
+		gb_apiset_schema_len = 0;
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		kvfree(schema_free);
 		list_for_each_entry_safe(ar, atmp, &free_as, list) {
 			list_del(&ar->list);
 			kfree(ar);

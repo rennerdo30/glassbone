@@ -192,6 +192,7 @@ int main(void)
 	int32_t s_wp_create, s_wp_assoc, s_wp_cancel;
 	int32_t s_wf_create, s_wf_rel, s_wf_wait, s_wf_shut, s_wf_q, s_wf_set;
 	int32_t s_ev_create, s_ev_set, s_tmr_create, s_tmr_set, s_q_obj;
+	int32_t s_wait_one, s_alpc_create, s_alpc_swr;
 
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
@@ -218,6 +219,9 @@ int main(void)
 	s_tmr_create  = svc_lookup("NtCreateTimer");
 	s_tmr_set     = svc_lookup("NtSetTimer");
 	s_q_obj       = svc_lookup("NtQueryObject");
+	s_wait_one    = svc_lookup("NtWaitForSingleObject");
+	s_alpc_create = svc_lookup("NtAlpcCreatePort");
+	s_alpc_swr    = svc_lookup("NtAlpcSendWaitReceivePort");
 
 	CHECK(s_iocp_create >= 0 && s_iocp_set >= 0 && s_iocp_rm >= 0 && s_iocp_rm_ex >= 0,
 	      "lookup IoCompletion services");
@@ -375,6 +379,60 @@ int main(void)
 	CHECK(wctx.final_st == STATUS_TIMEOUT, "worker exited with STATUS_TIMEOUT on shutdown");
 
 	close_handle(wf_h);
+
+	/* 4. Waitable IoCompletion & Waitable ALPC Port + WaitCompletionPacket(ALPC Port) */
+	{
+		uint64_t alpc_h = 0, wp2_h = 0;
+		uint8_t alpc_msg[0x28 + 8];
+		uint8_t already2 = 99;
+
+		/* IoCompletion dispatcher header: unsignaled when empty, signaled when queued */
+		st = svc_call(s_wait_one, iocp_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_TIMEOUT, "empty IoCompletion is unsignaled for NtWaitForSingleObject");
+		st = svc_call(s_iocp_set, iocp_h, 0xCAFE1234ULL, 0, 0, 7, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS, "queue packet into IoCompletion for wait check");
+		st = svc_call(s_wait_one, iocp_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS, "non-empty IoCompletion wakes NtWaitForSingleObject");
+		st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
+			      (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS && k == 0xCAFE1234ULL, "drain packet from IoCompletion");
+		st = svc_call(s_wait_one, iocp_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_TIMEOUT, "drained IoCompletion returns to unsignaled");
+
+		/* Waitable ALPC Port + WaitCompletionPacket association (CoreMessagingRegistrar pattern) */
+		st = svc_call(s_alpc_create, (uint64_t)(uintptr_t)&alpc_h, 0, 0, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS && alpc_h != 0, "NtAlpcCreatePort for waitability check");
+		st = svc_call(s_wait_one, alpc_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_TIMEOUT, "empty ALPC Port is unsignaled");
+
+		st = svc_call(s_wp_create, (uint64_t)(uintptr_t)&wp2_h, 0x001F0003U, 0, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS && wp2_h != 0, "NtCreateWaitCompletionPacket for ALPC");
+		st = svc_call(s_wp_assoc, wp2_h, iocp_h, alpc_h, 0xA1BC, 0x55AA, 0, 9,
+			      (uint64_t)(uintptr_t)&already2);
+		CHECK(st == STATUS_SUCCESS && already2 == 0,
+		      "NtAssociateWaitCompletionPacket accepts ALPC Port target");
+
+		/* Self-post a datagram to the connection port -> signals port and fires IOCP */
+		memset(alpc_msg, 0, sizeof(alpc_msg));
+		*(uint16_t *)(alpc_msg + 0) = 8;
+		*(uint16_t *)(alpc_msg + 2) = sizeof(alpc_msg);
+		*(uint16_t *)(alpc_msg + 4) = 3; /* LPC_DATAGRAM */
+		st = svc_call(s_alpc_swr, alpc_h, 0, (uint64_t)(uintptr_t)alpc_msg, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS, "self-post datagram to ALPC Port");
+
+		st = svc_call(s_wait_one, alpc_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS, "ALPC Port signaled after inbox push");
+
+		k = a = 0;
+		st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
+			      (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&short_to, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS && k == 0xA1BC && a == 0x55AA && io.info == 9,
+		      "WaitCompletionPacket delivered packet on ALPC Port signal");
+
+		close_handle(wp2_h);
+		close_handle(alpc_h);
+	}
+
 	close_handle(iocp_h);
 	close(g_fd);
 	printf("iocp_services: %d passed, %d failed\n", g_pass, g_fail);

@@ -152,7 +152,13 @@ static inline u64 gb_win64_call3(void *fn, u64 a1, u64 a2, u64 a3)
 	return gb_win64_call4(fn, a1, a2, a3, 0);
 }
 
-/* Returns true when an API-set contract is backed by a loaded kernel driver. */
+/* Load the Windows installation's System32/apisetschema.dll (.apiset v6) into Ring 0. */
+int gb_host_load_apiset_schema(const char *system_root);
+
+/* Returns the loaded .apiset v6 section buffer, or NULL if not yet loaded. */
+const void *gb_host_get_apiset_schema(void);
+
+/* Returns true when an API-set contract resolves to a host in apisetschema.dll or loaded drivers. */
 bool gb_host_is_apiset_implemented(const char *contract);
 
 #endif /* _GLASSBONE_DRIVER_HOST_H */

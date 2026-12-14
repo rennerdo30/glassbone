@@ -563,6 +563,42 @@ int main(void)
 		close_handle(ev);
 	}
 
+	/* 9. NtCreateTimer2 / NtSetTimer2 / NtCancelTimer2 & NtCreateIRTimer / NtSetIRTimer */
+	{
+		uint64_t t2 = 0, ir = 0;
+		int64_t due_30ms = -300000LL;
+		int64_t due_10s = -100000000LL;
+		int64_t wait_1s = -10000000LL;
+		struct {
+			uint32_t cancel_ctx;
+			uint32_t _pad;
+		} cancel_out;
+
+		st = svc("NtCreateTimer2", (uint64_t)(uintptr_t)&t2, 0, 0, 0, 0x001F0003U, 0, 0);
+		check(st == STATUS_SUCCESS && t2 != 0, "NtCreateTimer2 succeeds");
+		st = svc("NtSetTimer2", t2, (uint64_t)(uintptr_t)&due_30ms, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtSetTimer2 arms 30ms relative timer");
+		st = svc("NtWaitForSingleObject", t2, 0, (uint64_t)(uintptr_t)&wait_1s, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "NtWaitForSingleObject wakes on NtSetTimer2 expiry");
+
+		st = svc("NtSetTimer2", t2, (uint64_t)(uintptr_t)&due_10s, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtSetTimer2 re-arms 10s timer");
+		memset(&cancel_out, 0, sizeof(cancel_out));
+		st = svc("NtCancelTimer2", t2, (uint64_t)(uintptr_t)&cancel_out, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtCancelTimer2 cancels pending timer");
+		st = svc("NtWaitForSingleObject", t2, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_TIMEOUT, "cancelled Timer2 is not signaled");
+		close_handle(t2);
+
+		st = svc("NtCreateIRTimer", (uint64_t)(uintptr_t)&ir, 0x001F0003U, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && ir != 0, "NtCreateIRTimer succeeds");
+		st = svc("NtSetIRTimer", ir, (uint64_t)(uintptr_t)&due_30ms, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "NtSetIRTimer arms 30ms timer");
+		st = svc("NtWaitForSingleObject", ir, 0, (uint64_t)(uintptr_t)&wait_1s, 0, 0, 0, 0);
+		check(st == STATUS_WAIT_0, "NtWaitForSingleObject wakes on NtSetIRTimer expiry");
+		close_handle(ir);
+	}
+
 	printf("%d failures\n", g_failures);
 	return g_failures ? 1 : 0;
 }

@@ -95,7 +95,39 @@ const SYS_ARCH_PRCTL: i64 = 158;
 const SYS_GETTID: i64 = 186;
 const SYS_CLOCK_GETTIME: i64 = 228;
 const CLOCK_MONOTONIC: i64 = 1;
+const CLOCK_BOOTTIME: i64 = 7;
 const ARCH_SET_GS: u64 = 0x1001;
+
+#[inline]
+unsafe fn boottime_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_CLOCK_GETTIME,
+            CLOCK_BOOTTIME as usize,
+            (&mut ts as *mut Timespec) as usize,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        unsafe { monotonic_ns_signal_safe() }
+    }
+}
 
 /// Async-signal-safe monotonic nanosecond timestamp for exception-loop detection.
 #[inline]
@@ -3297,38 +3329,45 @@ fn setup_kuser_shared_data() -> Result<(), String> {
         write_u32(0x0308, 0);
         write_u32(0x03C0, runtime::host_cpu_count()); // ActiveProcessorCount
     }
-    // Keep KUSER_SHARED_DATA clocks ticking live (just like the NT kernel timer interrupt)
-    // so GetTickCount64 / GetSystemTimeAsFileTime / QueryUnbiasedInterruptTime advance cleanly.
+    // Keep KUSER_SHARED_DATA clocks synchronized with the kernel's CLOCK_BOOTTIME
+    // (driver_host.c:gb_kuser_update_times) so InterruptTime / TickCount / NtSetTimer2
+    // agree across user space and glassbone.ko.
+    let sync_kuser_times = || {
+        let base = KUSER_SHARED_DATA_ADDR as *const u8;
+        let write_ksystem_time = |off: usize, val: u64| unsafe {
+            let lo = &*(base.add(off) as *const AtomicU32);
+            let hi1 = &*(base.add(off + 4) as *const AtomicU32);
+            let hi2 = &*(base.add(off + 8) as *const AtomicU32);
+            let hi = (val / 0x1_0000_0000u64) as u32;
+            hi2.store(hi, Ordering::Release);
+            lo.store(val as u32, Ordering::Release);
+            hi1.store(hi, Ordering::Release);
+        };
+        let boot_ns = unsafe { boottime_ns() };
+        let ticks_100ns = boot_ns / 100;
+        let boot_ms = boot_ns / 1_000_000;
+        let now_ft = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
+            .unwrap_or(133_800_000_000_000_000);
+        write_ksystem_time(0x0008, ticks_100ns); // InterruptTime
+        write_ksystem_time(0x0014, now_ft); // SystemTime
+        write_ksystem_time(0x0320, boot_ms); // TickCount (1.0 ms/tick)
+        unsafe {
+            (*(base as *const AtomicU32)).store(boot_ms as u32, Ordering::Release);
+            // KUSER_SHARED_DATA+0x03B0 is InterruptTimeBias (subtracted by
+            // RtlQueryUnbiasedInterruptTime = InterruptTime - InterruptTimeBias).
+            // Must remain 0 so UnbiasedInterruptTime advances with InterruptTime.
+            (*(base.add(0x03B0) as *const core::sync::atomic::AtomicU64))
+                .store(0, Ordering::Release);
+        }
+    };
+    sync_kuser_times();
     let _ = std::thread::Builder::new()
         .name("gb-kuser-clock".into())
-        .spawn(|| {
-            let t0 = std::time::Instant::now();
-            let base = KUSER_SHARED_DATA_ADDR as *const u8;
-            let write_ksystem_time = |off: usize, val: u64| unsafe {
-                let lo = &*(base.add(off) as *const AtomicU32);
-                let hi1 = &*(base.add(off + 4) as *const AtomicU32);
-                let hi2 = &*(base.add(off + 8) as *const AtomicU32);
-                let hi = (val >> 32) as u32;
-                hi2.store(hi, Ordering::Release);
-                lo.store(val as u32, Ordering::Release);
-                hi1.store(hi, Ordering::Release);
-            };
+        .spawn(move || {
             loop {
-                let elapsed = t0.elapsed();
-                let ticks_100ns = (elapsed.as_nanos() / 100) as u64 + 10_000_000;
-                let elapsed_ms = elapsed.as_millis() as u64 + 1000;
-                let now_ft = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
-                    .unwrap_or(133_800_000_000_000_000);
-                write_ksystem_time(0x0008, ticks_100ns); // InterruptTime
-                write_ksystem_time(0x0014, now_ft); // SystemTime
-                write_ksystem_time(0x0320, elapsed_ms); // TickCount (1.0 ms/tick)
-                unsafe {
-                    (*(base as *const AtomicU32)).store(elapsed_ms as u32, Ordering::Release);
-                    (*(base.add(0x03B0) as *const core::sync::atomic::AtomicU64))
-                        .store(ticks_100ns, Ordering::Release);
-                }
+                sync_kuser_times();
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
