@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -71,6 +72,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result["services"]["RpcSs"], "host_argument_observed")
         self.assertEqual(result["services"]["LSM"], "unknown")
         self.assertEqual(len(result["services"]), 16)
+        self.assertNotIn("endpoints", result)
         self.assertNotIn("running", json.dumps(result).lower())
 
     def test_retired_session_manager_needs_a_witnessed_parent_edge(self):
@@ -182,7 +184,7 @@ class SessionTests(unittest.TestCase):
 
         def lost(*args):
             with path.open("ab") as stream:
-                stream.write(b"[gbexec-nt] NtTerminateProcess (ssn=0x2c, a0=0x0, a1=0x400)\n")
+                stream.write(b"[gbexec-nt] NtTerminateProcess(pid=14, h=0x120, code=0x00000400 (1024))\n")
             return [114], [], []
 
         with patch.object(check, "inspect", side_effect=lambda pid, *a: tree()[pid]), \
@@ -215,7 +217,7 @@ class SessionTests(unittest.TestCase):
             for pid in (12, 18):
                 del live[pid]
                 with logs[pid].open("ab") as stream:
-                    stream.write(b"[gbexec-nt] NtTerminateProcess (ssn=0x2c, a0=0x0, a1=0x0)\n")
+                    stream.write(f"[gbexec-nt] NtTerminateProcess(pid={pid}, h=0x0, code=0x00000000 (0))\n".encode())
             for pid in (13, 14, 19, 21):
                 live[pid] = live[pid]._replace(parent=1)
             for pid in live.keys() - {11}:
@@ -264,9 +266,28 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(trace.nt_exit)
         self.assertEqual(trace.diagnostic()["last_nt_status"], "0xc0000022")
         trace.observe(b"[gbexec-nt] NtTerminateProcess (ssn=0x002c, a0=0x0, a1=0xffffffffc000021a)", None)
+        trace.observe(b"[gbexec-nt] NtTerminateProcess (ssn=0x002c, a0=0xffffffffffffffff, a1=0x0)", None)
+        self.assertIsNone(trace.nt_exit)
+        trace.observe(b"[gbexec-nt] NtTerminateProcess(pid=14, h=0x120, code=0xc000021a (3221226010))", None)
         self.assertEqual(trace.diagnostic()["nt_exit"], "0xc000021a")
         with self.assertRaisesRegex(check.Failure, "wrong exit trace"):
             trace.observe(b"[gbexec-nt] NtTerminateProcess(pid=99, h=0x0, code=0x00000400 (1024))", None)
+        with self.assertRaisesRegex(check.Failure, "conflicting NT exit"):
+            trace.observe(b"[gbexec-nt] NtTerminateProcess(pid=14, h=0x0, code=0x00000400 (1024))", None)
+        with self.assertRaisesRegex(check.Failure, "inconsistent NT exit"):
+            trace.observe(b"[gbexec-nt] NtTerminateProcess(pid=14, h=0x0, code=0x00000400 (0))", None)
+
+    def test_rundown_dispatch_and_incomplete_exit_lines_do_not_end_a_live_process(self):
+        self.start(tree())
+        trace = self.traces[15]
+        trace.observe(b"[gbexec-nt] NtTerminateProcess (ssn=0x002c, a0=0x0, a1=0x103)", None)
+        trace.observe(b"[gbexec-nt] NtTerminateProcess(pid=15, h=0x0, code=0x00000103 (259", None)
+        self.session.check_exits()
+        self.assertIsNone(trace.nt_exit)
+        self.assertIn(15, self.session.active(0))
+        trace.observe(b"[gbexec-nt] NtTerminateProcess(pid=15, h=0x14, code=0x00000103 (259))", None)
+        with self.assertRaisesRegex(check.Failure, "services.exe PID 15.*0x00000103"):
+            self.session.check_exits()
 
     def test_unverified_exits_are_diagnostic_and_keep_full_32bit_code(self):
         path = self.folder / "44-winlogon.exe.log"
@@ -424,18 +445,38 @@ class SessionTests(unittest.TestCase):
         launcher = Mock(pid=101)
         launcher.wait.return_value = 0
         result = {}
+        order = []
         with patch.object(check, "check_kernel") as kernel, \
                 patch.object(check.os, "open", return_value=44), patch.object(check.os, "lseek"), \
                 patch.object(check.os, "O_NONBLOCK", 0, create=True), patch.object(check.os, "close") as close, \
                 patch.object(check.subprocess, "Popen", return_value=launcher), patch.object(check, "monitor"), \
                 patch.object(self.session, "scan") as scan, \
                 patch.object(check.signal, "pidfd_send_signal", create=True) as stop:
+            scan.side_effect = lambda *a, **kw: order.append("tail")
+            kernel.side_effect = lambda fd: order.append("kernel")
             check.run(self.args, self.session, result)
             stop.assert_called_once_with(77, signal.SIGTERM)
             self.assertCountEqual([entry.args[0] for entry in close.call_args_list], [44, 77, 78, 79])
             scan.assert_called_once_with(self.args, final=True)
             kernel.assert_called_once_with(44)
+            self.assertEqual(order, ["tail", "kernel"])
             self.assertEqual(result, {"launcher_pid": 101, "launcher_exit": 0})
+
+    def test_kernel_fault_during_teardown_survives_earlier_boot_failure(self):
+        self.session.pidfd = 77
+        self.session.pins = {11: 77}
+        launcher = Mock(pid=101)
+        launcher.wait.return_value = 0
+        with patch.object(check, "check_kernel", side_effect=check.Failure("driver failure")), \
+                patch.object(check.os, "open", return_value=44), patch.object(check.os, "lseek"), \
+                patch.object(check.os, "O_NONBLOCK", 0, create=True), patch.object(check.os, "close"), \
+                patch.object(check.subprocess, "Popen", return_value=launcher), \
+                patch.object(check, "monitor", side_effect=check.Failure("tree incomplete")), \
+                patch.object(check.signal, "pidfd_send_signal", create=True) as stop, \
+                self.assertRaisesRegex(check.Failure, "driver failure"):
+            check.run(self.args, self.session, {})
+        stop.assert_called_once_with(77, signal.SIGTERM)
+        launcher.kill.assert_not_called()
 
     def test_early_exit_racing_teardown_cannot_pass(self):
         self.session.pidfd = 77
@@ -448,6 +489,22 @@ class SessionTests(unittest.TestCase):
                 patch.object(check.signal, "pidfd_send_signal", side_effect=ProcessLookupError, create=True):
             with self.assertRaisesRegex(check.Failure, "exited before teardown"):
                 check.run(self.args, self.session, {})
+
+    def test_denied_pidfd_signal_cannot_skip_reaping_the_launcher(self):
+        self.session.pidfd = 77
+        self.session.pins = {11: 77, 13: 78}
+        launcher = Mock(pid=101)
+        with patch.object(check, "check_kernel") as kernel, \
+                patch.object(check.os, "open", return_value=44), patch.object(check.os, "lseek"), \
+                patch.object(check.os, "O_NONBLOCK", 0, create=True), patch.object(check.os, "close") as close, \
+                patch.object(check.subprocess, "Popen", return_value=launcher), patch.object(check, "monitor"), \
+                patch.object(check.signal, "pidfd_send_signal", side_effect=PermissionError, create=True), \
+                self.assertRaises(PermissionError):
+            check.run(self.args, self.session, {})
+        launcher.wait.assert_called_once()
+        self.assertGreater(launcher.wait.call_args.kwargs["timeout"], 0)
+        self.assertCountEqual([call.args[0] for call in close.call_args_list], [44, 77, 78])
+        kernel.assert_called_once_with(44)
 
     def test_argv_and_installation_must_match_trace_and_cgroup(self):
         proc = self.folder / "17"
@@ -479,6 +536,208 @@ class SessionTests(unittest.TestCase):
         (proc / "cgroup").write_text("0::/system.slice/foreign.service\n")
         with self.assertRaisesRegex(check.Failure, "outside"):
             inspect(self.args.sysroot, image)
+
+
+class EndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.args = argparse.Namespace(gbexec=Path("gbexec"), sysroot=Path("System32"), timeout=20,
+                                       scm_probe=None, endpoint_samples=Path("endpoint samples"),
+                                       keep_traces=True, trace_parent=Path("private"))
+        self.session = check.Session(Path("session"), "test.service")
+        self.session.root, self.session.traces = 11, traces()
+        self.session.record(tree())
+        self.session.pins = {pid: 100 + pid for pid in tree()}
+        self.session.pidfd = self.session.pins[11]
+        self.session.ready(check.time.monotonic() - 1)
+        self.launcher = Mock(pid=80)
+        self.launcher.poll.return_value = None
+
+    def test_only_a_live_pinned_pair_from_the_same_boot_can_start_probes(self):
+        with patch.object(check.select, "select", return_value=([], [], [])) as poll:
+            self.assertEqual(self.session.client_servers(), (13, 19))
+            for pid in (11, 13, 19):
+                pin = self.session.pins.pop(pid)
+                self.assertIsNone(self.session.client_servers())
+                self.session.pins[pid] = pin
+                process = self.session.live.pop(pid)
+                self.assertIsNone(self.session.client_servers())
+                self.session.live[pid] = process
+            for pid in (11, 12, 13, 18, 19):
+                trace = self.session.traces[pid]
+                trace.executing = False
+                self.assertIsNone(self.session.client_servers())
+                trace.executing = True
+            self.session.live[19] = tree()[19]._replace(parent=12)
+            self.assertIsNone(self.session.client_servers())
+            self.session.live[19] = tree()[19]
+            self.session.live.pop(18)  # Authenticated temporary SMSS may have retired.
+            self.assertEqual(self.session.client_servers(), (13, 19))
+            poll.return_value = ([119], [], [])
+            self.assertIsNone(self.session.client_servers())
+
+    def observe(self, run, scan=None, scm=None):
+        def poll(readable, _write, _except, timeout):
+            if timeout:
+                check.time.sleep(0.002)
+            return [], [], []
+
+        with patch.object(check, "endpoint_runner", return_value=run), \
+                patch.object(check, "check_kernel"), \
+                patch.object(check, "query_scm", scm or Mock(return_value=True)), \
+                patch.object(self.session, "scan", side_effect=scan), \
+                patch.object(check.select, "select", side_effect=poll):
+            check.monitor(self.args, self.session, self.launcher, 42, check.time.monotonic() + 5)
+
+    def test_both_probes_use_the_same_installation_but_separate_ownership(self):
+        calls = {}
+        paired = threading.Barrier(2, timeout=2)
+
+        def run(options, kind, result):
+            calls[kind] = options
+            paired.wait()
+            result.update(passed=True, launcher_pid=301 if kind == "audio" else 302, unit="unit-" + kind)
+
+        self.observe(run)
+        endpoints = self.session.report()["endpoints"]
+        self.assertTrue(endpoints["passed"])
+        self.assertEqual(endpoints["csrss_pids"], [13, 19])
+        self.assertEqual(set(calls), {"audio", "network"})
+        for kind, options in calls.items():
+            self.assertEqual(options.samples, self.args.endpoint_samples)
+            self.assertEqual(options.gbexec, self.args.gbexec)
+            self.assertEqual(options.sysroot, self.args.sysroot)
+            self.assertEqual(options.trace_parent, self.args.trace_parent)
+            self.assertTrue(options.keep_traces)
+            self.assertIn(options.timeout, range(1, 6))
+            self.assertEqual(endpoints[kind]["unit"], "unit-" + kind)
+        self.assertEqual(self.session.report()["probe_pids"], [])
+        self.launcher.kill.assert_not_called()
+
+    def test_adjacent_verifier_rejects_missing_samples_before_launch(self):
+        run = check.endpoint_runner()
+        with tempfile.TemporaryDirectory() as directory, patch.object(check.subprocess, "Popen") as start:
+            self.args.samples = Path(directory)
+            for kind, image in (("network", "winsock_echo.exe"), ("audio", "wasapi_render.exe")):
+                with self.assertRaisesRegex(ValueError, image):
+                    run(self.args, kind, {})
+        start.assert_not_called()
+
+    def test_cli_rejects_incomplete_probe_directory_before_starting_smss(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(check, "run") as boot:
+            root = Path(directory)
+            for name in ("gbexec", "smss.exe", "winsock_echo.exe"):
+                (root / name).touch()
+            argv = [str(SCRIPT), "--gbexec", str(root / "gbexec"), "--sysroot", str(root),
+                    "--trace-parent", str(root), "--endpoint-samples", str(root)]
+            with patch.object(check.sys, "argv", argv), patch.object(check.sys, "stderr"), \
+                    self.assertRaises(SystemExit) as err:
+                check.main()
+            self.assertEqual(err.exception.code, 2)
+            boot.assert_not_called()
+            (root / "wasapi_render.exe").touch()
+            boot.side_effect = check.Failure("stop after argument validation")
+            with patch.object(check.sys, "argv", argv), patch("builtins.print"):
+                self.assertEqual(check.main(), 1)
+            self.assertEqual(boot.call_args.args[0].endpoint_samples, root.resolve())
+
+    def test_failed_audio_cannot_pass_with_a_live_boot_tree_or_scm(self):
+        self.args.scm_probe = Path("scm_status.exe")
+        scm = Mock(return_value=True)
+
+        def run(options, kind, result):
+            if kind == "audio":
+                raise check.subprocess.TimeoutExpired("private launch args", options.timeout)
+            result.update(passed=True, echo_verified=True)
+
+        with self.assertRaisesRegex(check.Failure, "endpoint"):
+            self.observe(run, scm=scm)
+        self.assertTrue(scm.called)
+        endpoints = self.session.report()["endpoints"]
+        self.assertFalse(endpoints["passed"])
+        self.assertTrue(endpoints["network"]["echo_verified"])
+        self.assertFalse(endpoints["audio"]["passed"])
+        self.assertNotIn("private", json.dumps(endpoints))
+
+    def test_evidence_survives_later_boot_failure_before_scm_ready(self):
+        self.session.live.pop(15)
+        release = threading.Event()
+
+        def run(options, kind, result):
+            self.assertTrue(release.wait(2))
+            result.update(passed=kind == "network", pid=302 if kind == "network" else 303)
+
+        def scan(args):
+            if getattr(self.session, "endpoints", {}).get("csrss_pids"):
+                release.set()
+                raise check.Failure("services.exe exited")
+
+        with self.assertRaisesRegex(check.Failure, "services.exe exited"):
+            self.observe(run, scan=scan)
+        endpoints = self.session.report()["endpoints"]
+        self.assertTrue(endpoints["network"]["passed"])
+        self.assertEqual(endpoints["audio"]["pid"], 303)
+        self.assertFalse(endpoints["passed"])
+        self.assertEqual(self.session.report()["services"]["RpcSs"], "unknown")
+
+    def test_missing_session_prevents_launch(self):
+        self.session.live.pop(19)
+        self.launcher.poll.side_effect = [None, 1]
+        run = Mock()
+        with self.assertRaisesRegex(check.Failure, "unit exited"):
+            self.observe(run)
+        run.assert_not_called()
+        self.assertFalse(self.session.report()["endpoints"]["passed"])
+
+    def test_recheck_scm_after_pending_probes_and_never_relaunch_them(self):
+        self.args.scm_probe = Path("scm_status.exe")
+        release = threading.Event()
+        launched = []
+
+        def run(options, kind, result):
+            launched.append(kind)
+            result.update(passed=release.wait(2))
+
+        def query(*args):
+            if release.is_set():
+                raise check.Failure("changed service host")
+            release.set()
+            return True
+
+        with self.assertRaisesRegex(check.Failure, "changed service host"):
+            self.observe(run, scm=query)
+        self.assertCountEqual(launched, ["network", "audio"])
+        self.assertTrue(self.session.report()["endpoints"]["passed"])
+
+    def test_a_new_csrss_cannot_inherit_an_earlier_probe(self):
+        self.session.live.pop(15)
+        run = Mock()
+
+        def scan(args):
+            if self.session.endpoints["csrss_pids"]:
+                self.session.live.pop(19)
+                replacement = tree()[19]._replace(pid=25)
+                self.session.live[25] = self.session.seen[25] = replacement
+                self.session.traces[25] = traces()[19]
+                self.session.pins[25] = 125
+
+        with self.assertRaisesRegex(check.Failure, "CSRSS identity"):
+            self.observe(run, scan=scan)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(self.session.report()["endpoints"]["csrss_pids"], [13, 19])
+
+    def test_lost_csrss_pin_during_last_scm_query_cannot_pass(self):
+        self.args.scm_probe = Path("scm_status.exe")
+
+        def run(options, kind, result):
+            result.update(passed=True)
+
+        def query(*args):
+            if self.session.endpoints["passed"]:
+                self.session.pins.pop(19)
+            return True
+
+        with self.assertRaisesRegex(check.Failure, "CSRSS|boot tree"):
+            self.observe(run, scm=query)
 
 
 class WorkerTests(unittest.TestCase):

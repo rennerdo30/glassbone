@@ -6,15 +6,20 @@ A passing result requires a live session 0 tree (CSRSS, Wininit, Services,
 LSASS) and session 1 pair (CSRSS, Winlogon) executing NT calls together.
 With --scm-probe, all 16 services must also report running
 through Windows SCM, with live service hosts verified in the same boot tree.
+With --endpoint-samples, require the independent Winsock echo and WASAPI render
+buffer probes as well. These start once both verified CSRSS processes are live.
 Run inside a disposable Linux guest with systemd, cgroup v2 and /dev/kmsg access.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import shutil
 import signal
@@ -39,7 +44,8 @@ PROC = Path("/proc")
 BOOT = b"[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk"
 REGISTER = re.compile(rb"\[gbexec-proc\] registering session=([0-9]{1,10}) suspended=(true|false)")
 SPAWN = re.compile(rb"\[gbexec-proc\] parent=([0-9]+) spawned child=([0-9]+) exe='(.+)' proc_flags=0x[0-9a-f]+")
-EXIT = re.compile(rb"\[gbexec-nt\] NtTerminateProcess\(pid=(\d+), h=(0x[\da-f]+), code=(0x[\da-f]+) ")
+EXIT = re.compile(rb"\[gbexec-nt\] NtTerminateProcess\(pid=(\d{1,10}), h=0x[\da-f]{1,16}, "
+                  rb"code=(0x[\da-f]{8}) \((\d{1,10})\)\)")
 DISPATCH = re.compile(rb"\[gbexec-nt\] (Nt\w+) \(ssn=0x[\da-f]+, a0=(0x[\da-f]+), a1=(0x[\da-f]+)\)")
 NT_STATUS = re.compile(rb"\[gbexec-nt\] ssn=0x[\da-f]+ -> status=(0x[\da-f]+)")
 HARD_ERROR = re.compile(rb"\[gbexec-nt\] NtRaiseHardError\s*\((?:status=|[^)]*?a0=)(0x[\da-fA-F]+)")
@@ -130,20 +136,15 @@ class Trace:
                     child = int(match[2])
                     require(child not in self.spawns, "reused child PID")
                     self.spawns[child] = image.name.lower()
-        elif b"NtTerminateProcess" in line:
-            # Only the current process has terminated here. A request against
-            # a remote handle, or a thread exiting, does not end this process.
-            if match := EXIT.match(line):
-                require(int(match[1]) == int(self.path.name.partition("-")[0]), "wrong exit trace")
-                handle, code = match[2], match[3]
-            elif dispatch and dispatch[1] == b"NtTerminateProcess":
-                handle, code = dispatch[2], dispatch[3]
-            else:
-                return
-            if int(handle, 16) in (0, 0xffffffffffffffff):
-                status = int(code, 16) & 0xffffffff
-                require(self.nt_exit in (None, status), "conflicting NT exit status")
-                self.nt_exit = status
+        elif match := EXIT.fullmatch(line):
+            # gbexec emits this only on a kernel EXIT_GROUP disposition,
+            # including for a real self handle. A dispatched call can fail,
+            # target another process or merely start peer rundown.
+            require(int(match[1]) == int(self.path.name.partition("-")[0]), "wrong exit trace")
+            status = int(match[2], 16)
+            require(status == int(match[3]), "inconsistent NT exit status")
+            require(self.nt_exit in (None, status), "conflicting NT exit status")
+            self.nt_exit = status
         elif match := NT_STATUS.fullmatch(line):
             self.last_status = int(match[1], 16) & 0xffffffff
 
@@ -285,6 +286,7 @@ class Session:
         self.stable = None
         self.attempts = []
         self.scm = None
+        self.endpoints = None
 
     def scan(self, args, final=False):
         if self.root is None and (self.folder / "root.pid").exists():
@@ -414,13 +416,31 @@ class Session:
         return {pid: p for pid, p in self.live.items() if self.traces[pid].confirmed(sid, pid != self.root)
                 and self.traces[pid].nt_exit is None}
 
+    def managers(self, sid):
+        return (p.pid for p in self.seen.values() if p.parent == self.root and p.image == "smss.exe"
+                and self.traces[p.pid].confirmed(sid, True))
+
+    def client_servers(self):
+        """Require one pinned CSRSS per session, each from this SMSS's own branch."""
+        if self.pidfd is None or self.pins.get(self.root) != self.pidfd or self.root not in self.active(0):
+            return None
+        clients = []
+        for sid in (0, 1):
+            owners = set(self.managers(sid))
+            matches = [p.pid for p in self.active(sid).values() if p.image == "csrss.exe" and p.parent in owners]
+            if len(matches) != 1 or matches[0] not in self.pins:
+                return None
+            clients.append(matches[0])
+        if select.select([self.pidfd, *(self.pins[p] for p in clients)], [], [], 0)[0]:
+            return None
+        return tuple(clients)
+
     def ready(self, now):
         def pairs(sid, active, image):
-            for p in self.seen.values():
-                if p.parent == self.root and p.image == "smss.exe" and self.traces[p.pid].confirmed(sid, True):
-                    children = {c.image: c.pid for c in active.values() if c.parent == p.pid}
-                    if image in children and "csrss.exe" in children:
-                        yield children[image], children["csrss.exe"]
+            for manager in self.managers(sid):
+                children = {c.image: c.pid for c in active.values() if c.parent == manager}
+                if image in children and "csrss.exe" in children:
+                    yield children[image], children["csrss.exe"]
 
         system = self.active(0)
         interactive = next(pairs(1, self.active(1), "winlogon.exe"), None)
@@ -455,7 +475,8 @@ class Session:
             services = self.scm["states"] if self.scm else dict.fromkeys(SERVICES, "unknown")
         return dict(root_pid=self.root, processes=processes, unverified_traces=unverified,
                     services=services, trace_count=len(self.traces), probe_pids=self.attempts,
-                    scm={k: v for k, v in self.scm.items() if k != "states"} if self.scm else None)
+                    scm={k: v for k, v in self.scm.items() if k != "states"} if self.scm else None,
+                    **({"endpoints": self.endpoints} if self.endpoints is not None else {}))
 
 
 def decode_scm(data, pid, before, after, manager):
@@ -565,69 +586,155 @@ def command(args, session):
             str(args.sysroot), "--trace", str(args.sysroot / "smss.exe")]
 
 
+def endpoint_runner():
+    # Reuse the standalone verifier, including real-loader checks, loopback
+    # challenge, private trace directories and isolated transient units.
+    path = Path(__file__).resolve().with_name("check-native-endpoints.py")
+    return runpy.run_path(str(path))["run"]
+
+
+def run_endpoint(run, options, kind, result):
+    try:
+        run(options, kind, result)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        result.update(passed=False, reason=type(exc).__name__)
+
+
+class EndpointChecks:
+    def __init__(self, session):
+        self.pool = self.servers = None
+        self.jobs = []
+        session.endpoints = self.report = dict(passed=False, csrss_pids=[],
+                                               network=dict(passed=False), audio=dict(passed=False))
+
+    def observe(self, args, session, deadline):
+        servers = session.client_servers()
+        if self.servers is not None:
+            require(servers == self.servers, "CSRSS identity changed during endpoint verification")
+            return
+        timeout = min(15, int(deadline - time.monotonic()))
+        if servers is None or timeout < 1:
+            return
+        self.servers = servers
+        self.report.update(csrss_pids=list(servers), timeout=timeout)
+        options = argparse.Namespace(gbexec=args.gbexec, sysroot=args.sysroot, timeout=timeout,
+                                     samples=args.endpoint_samples, trace_parent=args.trace_parent,
+                                     keep_traces=args.keep_traces)
+        run = endpoint_runner()
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        for kind in ("network", "audio"):
+            self.jobs.append(self.pool.submit(run_endpoint, run, options, kind, self.report[kind]))
+
+    def collected(self):
+        if len(self.jobs) != 2 or any(not job.done() for job in self.jobs):
+            return False
+        for job in self.jobs:
+            job.result()
+        self.report["passed"] = all(self.report[k]["passed"] for k in ("network", "audio"))
+        return True
+
+    def finish(self):
+        if self.pool is not None:
+            # Let the two bounded runners reap their exact launcher children
+            # and finish collecting evidence even after the boot tree fails.
+            self.pool.shutdown(wait=True)
+            self.collected()
+
+
 def monitor(args, session, launcher, kmsg, deadline):
+    probes = EndpointChecks(session) if getattr(args, "endpoint_samples", None) else None
+    try:
+        monitor_tree(args, session, launcher, kmsg, deadline, probes)
+    finally:
+        if probes:
+            probes.finish()
+
+
+def monitor_tree(args, session, launcher, kmsg, deadline, probes):
     next_probe = 0
+    waiting_for_probes = False
     while time.monotonic() < deadline:
         session.scan(args)
         check_kernel(kmsg)
         if launcher.poll() is not None:
             session.scan(args, final=True)
             raise Failure("session unit exited before the boot tree stabilized")
+        if probes:
+            probes.observe(args, session, deadline)
         now = time.monotonic()
-        if now < deadline and session.ready(now) and now >= next_probe:
+        completed = not probes or probes.collected()
+        if (now < deadline and session.ready(now) and now >= next_probe
+                and (completed or not waiting_for_probes)):
             if not args.scm_probe or query_scm(args, session, launcher, kmsg, deadline):
-                return
-            # SCM can be up before the last auto-start service. Keep observing
-            # the same boot between samples and never combine separate replies.
-            now = time.monotonic()
-            delay = min(2 ** (len(session.attempts) - 1), (deadline - now) / 2)
-            require(len(session.attempts) < 7 and delay > 0.5, "SCM verification incomplete")
-            next_probe = now + delay
+                if completed:
+                    if probes:
+                        # A client can exit during the final SCM round trip.
+                        # Recheck the actual process pins before accepting it.
+                        require(probes.servers == session.client_servers(),
+                                "CSRSS identity lost during endpoint verification")
+                        require(probes.report["passed"], "native endpoint verification failed")
+                    return
+                # Do not repeatedly poll a healthy SCM while the clients run.
+                # Obtain one fresh service snapshot once both have finished.
+                waiting_for_probes = True
+            else:
+                # SCM can be up before the last auto-start service. Keep observing
+                # the same boot between samples and never combine separate replies.
+                now = time.monotonic()
+                delay = min(2 ** (len(session.attempts) - 1), (deadline - now) / 2)
+                require(len(session.attempts) < 7 and delay > 0.5, "SCM verification incomplete")
+                next_probe = now + delay
         select.select([kmsg], [], [], 0.025)
     # Preserve failures written during the last poll, without allowing a late pass.
     session.scan(args)
     check_kernel(kmsg)
+    if waiting_for_probes and probes and not probes.collected():
+        raise Failure("native endpoint verification incomplete at deadline")
     raise Failure("SCM verification incomplete" if session.attempts else "native boot tree incomplete at deadline")
 
 
-def run(args, session, result):
-    kmsg = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+def settle_launcher(launcher, deadline, result):
     try:
+        result["launcher_exit"] = launcher.wait(timeout=max(5, deadline - time.monotonic() + 6))
+    except subprocess.TimeoutExpired:
+        launcher.kill()
+        launcher.wait(timeout=2)
+        raise Failure("transient unit failed to settle")
+
+
+def run(args, session, result):
+    with ExitStack() as cleanup:
+        kmsg = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+        cleanup.callback(os.close, kmsg)
         os.lseek(kmsg, 0, os.SEEK_END)
         deadline = time.monotonic() + args.timeout
         launcher = subprocess.Popen(command(args, session), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result["launcher_pid"] = launcher.pid
+        # Drain last, including faults during endpoint collection and
+        # teardown when a critical process has already failed.
+        cleanup.callback(check_kernel, kmsg)
         stopped = False
         try:
             monitor(args, session, launcher, kmsg, deadline)
         finally:
             # Terminate only this verified root. Its private unit owns the task
             # group and has its own deadline even if the observer itself dies.
-            if session.pidfd is not None:
-                try:
+            for fd in set(session.pins.values()) | {session.pidfd}:
+                if fd is not None:
+                    cleanup.callback(os.close, fd)
+            try:
+                if session.pidfd is not None:
                     signal.pidfd_send_signal(session.pidfd, signal.SIGTERM)
                     stopped = True
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(session.pidfd)
-            try:
-                result["launcher_exit"] = launcher.wait(timeout=max(5, deadline - time.monotonic() + 6))
-            except subprocess.TimeoutExpired:
-                launcher.kill()
-                launcher.wait(timeout=2)
-                raise Failure("transient unit failed to settle")
+            except ProcessLookupError:
+                pass
+            finally:
+                settle_launcher(launcher, deadline, result)
         session.scan(args, final=True)
-        check_kernel(kmsg)
         require(stopped, "session manager exited before teardown")
         require(result["launcher_exit"] in (0, -signal.SIGTERM, 128 + signal.SIGTERM),
                 "unexpected exit during session teardown")
-    finally:
-        for pid, fd in session.pins.items():
-            if pid != session.root:
-                os.close(fd)
-        os.close(kmsg)
 
 
 def main():
@@ -638,6 +745,8 @@ def main():
     parser.add_argument("--trace-parent", type=Path)
     parser.add_argument("--scm-probe", type=Path, metavar="SCM_STATUS.EXE",
                         help="require all 16 running services using the read-only samples/scm_status PE")
+    parser.add_argument("--endpoint-samples", type=Path, metavar="DIR",
+                        help="require both compiled native_endpoints probes, up to 15s each in parallel")
     parser.add_argument("--keep-traces", action="store_true", help="retain private diagnostics in the guest")
     args = parser.parse_args()
     if not 2 <= args.timeout <= 90:
@@ -649,6 +758,10 @@ def main():
         args.scm_probe = args.scm_probe.resolve()
         if not args.scm_probe.is_file() or args.scm_probe.name.lower() in IMAGES:
             parser.error("supply a distinct compiled SCM status probe")
+    if args.endpoint_samples:
+        args.endpoint_samples = args.endpoint_samples.resolve()
+        if not all((args.endpoint_samples / name).is_file() for name in ("winsock_echo.exe", "wasapi_render.exe")):
+            parser.error("supply a directory with both compiled native_endpoints probes")
     folder = Path(tempfile.mkdtemp(prefix="gb-session-", dir=args.trace_parent)).resolve()
     session = Session(folder, f"gb-session-{uuid.uuid4().hex}.service")
     result = {"status": "failed", "unit": session.unit}
