@@ -29,6 +29,12 @@
 
 #define STATUS_SUCCESS              0
 #define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
+#define STATUS_PORT_DISCONNECTED    ((int32_t)0xC0000037)
+#define STATUS_REPLY_MISMATCH       ((int32_t)0xC000021F)
+#define STATUS_NO_TOKEN             ((int32_t)0xC000007C)
+#define STATUS_BAD_IMPERSONATION_LEVEL ((int32_t)0xc00000a5)
+#define STATUS_TIMEOUT              ((int32_t)0x00000102)
+#define PTR(p) ((uint64_t)(uintptr_t)(p))
 
 #define ALPC_MSGFLG_SYNC_REQUEST    0x00020000U
 #define ALPC_ATTR_VIEW              0x40000000U
@@ -178,6 +184,67 @@ static void close_handle(uint64_t h)
 	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
 }
 
+static void check_sender(uint64_t port, const struct port_msg *m)
+{
+	uint64_t handle = 0, info[6] = { 0 };
+	uint64_t open_args[11] = { PTR(&handle), port, PTR(m), 0, 0x0400 };
+	uint64_t query[11] = { 0, 0, PTR(info), sizeof(info) };
+	uint64_t token = 0, stats[7] = { 0 }, modified = 0;
+	uint32_t length = 0;
+
+	CHECK(svc_call11(svc_lookup("NtAlpcOpenSenderProcess"), open_args) == 0 && handle,
+	      "open received sender process");
+	query[0] = handle;
+	CHECK(svc_call11(svc_lookup("NtQueryInformationProcess"), query) == 0 && info[4] == m->pid,
+	      "process handle identifies the actual sender");
+	uint64_t tok_args[11] = { handle, 8, PTR(&token) };
+	uint64_t mod_args[11] = { port, PTR(m), 1, PTR(&modified), sizeof(modified), PTR(&length) };
+	CHECK(svc_call11(svc_lookup("NtOpenProcessToken"), tok_args) == 0 && token,
+	      "open the non-impersonating test sender's primary token");
+	uint64_t stats_args[11] = { token, 10, PTR(stats), sizeof(stats), PTR(&length) };
+	CHECK(svc_call11(svc_lookup("NtQueryInformationToken"), stats_args) == 0 &&
+	      length == sizeof(stats) && stats[6], "query sender token modification ID");
+	CHECK(svc_call11(svc_lookup("NtAlpcQueryInformationMessage"), mod_args) == 0 &&
+	      length == sizeof(modified) && modified == stats[6],
+	      "message token modification ID matches the captured sender");
+	close_handle(token);
+	close_handle(handle);
+	handle = 0;
+	open_args[4] = 0x40;
+	CHECK(svc_call11(svc_lookup("NtAlpcOpenSenderThread"), open_args) == 0 && handle,
+	      "open received sender thread");
+	query[0] = handle;
+	CHECK(svc_call11(svc_lookup("NtQueryInformationThread"), query) == 0 &&
+	      info[2] == m->pid && info[3] == m->tid, "thread handle identifies the actual sender");
+	close_handle(handle);
+}
+
+static void reject_sender(uint64_t port, const struct port_msg *m)
+{
+	uint64_t untouched = 0xfefefefe, thread_token = 0;
+	uint8_t sid[68] = { 0 };
+	uint32_t len = 0;
+	uint64_t open_args[11] = { PTR(&untouched), port, PTR(m), 0, 0x0400 };
+	uint64_t imp[11] = { port, PTR(m), 0 };
+	uint64_t query[11] = { port, PTR(m), 0, PTR(sid), sizeof(sid), PTR(&len) };
+	uint64_t tok[11] = { (uint64_t)-2, 8, 1, PTR(&thread_token) };
+
+	CHECK(svc_call11(svc_lookup("NtAlpcOpenSenderProcess"), open_args) < 0 &&
+	      untouched == 0xfefefefe, "unmatched header cannot select a process");
+	open_args[4] = 0x40;
+	CHECK(svc_call11(svc_lookup("NtAlpcOpenSenderThread"), open_args) < 0 &&
+	      untouched == 0xfefefefe, "unmatched header cannot select a thread");
+	CHECK(svc_call11(svc_lookup("NtAlpcQueryInformationMessage"), query) < 0 && !len,
+	      "unmatched header cannot query a SID");
+	query[2] = 1;
+	CHECK(svc_call11(svc_lookup("NtAlpcQueryInformationMessage"), query) < 0 && !len,
+	      "unmatched header cannot query a token modification ID");
+	CHECK(svc_call11(svc_lookup("NtAlpcImpersonateClientOfPort"), imp) < 0,
+	      "unmatched header cannot impersonate a sender");
+	CHECK(svc_call11(svc_lookup("NtOpenThreadToken"), tok) == STATUS_NO_TOKEN && !thread_token,
+	      "a failed impersonation leaves the caller unchanged");
+}
+
 static void make_ustr(struct ustr *u, uint16_t *wbuf, const char *s)
 {
 	size_t n = strlen(s), i;
@@ -212,6 +279,7 @@ int main(void)
 	int32_t s_open_proc, s_imp, s_q_obj, s_iocp_create, s_iocp_rm;
 	int32_t s_open_ttok, s_set_thrd;
 
+	alarm(15);
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
 		perror("open /dev/glassbone");
@@ -289,11 +357,16 @@ int main(void)
 	oa.length = sizeof(oa);
 	oa.name = (uint64_t)(uintptr_t)&u_name;
 
-	uint64_t listen_h = 0, iocp_h = 0;
+	uint64_t listen_h = 0, iocp_h = 0, unrelated = 0;
 	{
 		uint64_t a[11] = { (uint64_t)(uintptr_t)&listen_h, (uint64_t)(uintptr_t)&oa, 0 };
 		CHECK(svc_call11(s_create, a) == STATUS_SUCCESS && listen_h != 0,
 		      "NtAlpcCreatePort");
+		uint64_t other[11] = { PTR(&unrelated) };
+		CHECK(svc_call11(s_create, other) == STATUS_SUCCESS && unrelated,
+		      "create unrelated inbox");
+		struct port_msg none = { .pid = (uint64_t)getpid() << 2, .tid = (uint64_t)getpid() << 2 };
+		reject_sender(listen_h, &none);
 
 		uint8_t tbuf[256];
 		memset(tbuf, 0, sizeof(tbuf));
@@ -314,6 +387,7 @@ int main(void)
 
 	pid_t cpid = fork();
 	if (cpid == 0) {
+		alarm(12);
 		int cfd = open("/dev/glassbone", O_RDWR);
 		if (cfd < 0)
 			_exit(10);
@@ -327,8 +401,10 @@ int main(void)
 		cm->data_len = 6;
 		cm->total_len = sizeof(*cm) + 6;
 		uint64_t clen = sizeof(cmsg);
+		struct { uint32_t flags, length, level, padding; uint64_t max_length; }
+			attrs = { 0, 12, 2, 0, 0 };
 		uint64_t ca[11] = { (uint64_t)(uintptr_t)&ch, (uint64_t)(uintptr_t)&u_name,
-				    0, 0, 0, 0, (uint64_t)(uintptr_t)cmsg,
+				    0, PTR(&attrs), 0, 0, (uint64_t)(uintptr_t)cmsg,
 				    (uint64_t)(uintptr_t)&clen, 0, 0, 0 };
 		if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !ch)
 			_exit(11);
@@ -411,6 +487,14 @@ int main(void)
 		CHECK(svc_call11(s_swr, swa) == STATUS_SUCCESS && (rm->type & 0xFF) == 10 &&
 		      rm->pid == ((uint64_t)cpid << 2) && strcmp((char *)(rbuf + sizeof(*rm)), "HELLO") == 0,
 		      "server received LPC_CONNECTION_REQUEST with child PID and HELLO");
+		check_sender(listen_h, rm);
+		reject_sender(unrelated, rm);
+		struct port_msg changed = *rm;
+		changed.pid = (uint64_t)getpid() << 2;
+		reject_sender(listen_h, &changed);
+		uint64_t bad_accept[11] = { 0, unrelated, 0, 0, 0, 0, PTR(rm), 0, 0 };
+		CHECK(svc_call11(s_accept, bad_accept) == STATUS_REPLY_MISMATCH,
+		      "an unrelated listener cannot consume a pending connection");
 	}
 
 	/* Accept connection with PortContext = 0x12345678 and reply "WELCOME" */
@@ -424,6 +508,7 @@ int main(void)
 				    0x12345678ULL, (uint64_t)(uintptr_t)rbuf, 0, 1 };
 		CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && srv_comm_h != 0,
 		      "NtAlpcAcceptConnectPort");
+		reject_sender(listen_h, rm);
 
 		uint8_t qinfo[16];
 		memset(qinfo, 0, sizeof(qinfo));
@@ -459,6 +544,17 @@ int main(void)
 		CHECK(svc_call11(s_swr, swa) == STATUS_SUCCESS &&
 		      strcmp((char *)(rbuf + sizeof(*rm)), "PING") == 0,
 		      "server received PING request");
+		check_sender(srv_comm_h, rm);
+		reject_sender(unrelated, rm);
+		struct port_msg changed = *rm;
+		changed.tid = (uint64_t)getpid() << 2;
+		reject_sender(listen_h, &changed);
+		changed = *rm;
+		changed.cb_id ^= 1;
+		reject_sender(listen_h, &changed);
+		changed = *rm;
+		changed.msg_id = 0;
+		reject_sender(listen_h, &changed);
 		CHECK((rh->valid & ALPC_ATTR_CONTEXT) && rc->port_ctx == 0x12345678ULL,
 		      "received ALPC_CONTEXT_ATTR carries PortContext");
 		CHECK((rh->valid & ALPC_ATTR_VIEW) && rv->view_base != 0 &&
@@ -481,7 +577,10 @@ int main(void)
 		CHECK(svc_call11(s_q_msg, qma) == STATUS_SUCCESS && sid_len >= 12 && sid[0] == 1,
 		      "NtAlpcQueryInformationMessage(SID) returns real sender SID");
 
-		uint64_t impa[11] = { listen_h, (uint64_t)(uintptr_t)rbuf, 0 };
+		uint64_t impa[11] = { listen_h, (uint64_t)(uintptr_t)rbuf, 4 };
+		CHECK(svc_call11(s_imp, impa) == STATUS_BAD_IMPERSONATION_LEVEL,
+		      "identification request cannot turn into full impersonation");
+		impa[2] = 0;
 		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
 		      "NtAlpcImpersonateClientOfPort impersonates sender token");
 		uint64_t ttok = 0;
@@ -503,12 +602,21 @@ int main(void)
 		rm->data_len = 8;
 		rm->total_len = sizeof(*rm) + 8;
 		uint64_t repa[11] = { listen_h, 0, (uint64_t)(uintptr_t)rbuf, 0, 0, 0, 0, 0 };
+		uint64_t bad_reply[11] = { unrelated, 0, PTR(rm) };
+		CHECK(svc_call11(s_swr, bad_reply) == STATUS_REPLY_MISMATCH,
+		      "wrong inbox cannot take the pending reply");
 		CHECK(svc_call11(s_swr, repa) == STATUS_SUCCESS, "server replies PONG-OK");
+		reject_sender(listen_h, rm);
 	}
 
 	int wst = 0;
 	waitpid(cpid, &wst, 0);
 	CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "child ALPC client exited cleanly (0)");
+	{
+		uint64_t imp[11] = { srv_comm_h, PTR(rbuf) };
+		CHECK(svc_call11(s_imp, imp) == STATUS_PORT_DISCONNECTED,
+		      "closed peer returns STATUS_PORT_DISCONNECTED");
+	}
 
 	/* Connection-port self-post (MessageId == 0, non-sync, e.g. CoreMessagingRegistrar) */
 	{
@@ -546,6 +654,17 @@ int main(void)
 		      rm2->data_len == 8 &&
 		      memcmp(rbuf2 + sizeof(*rm2), "SELFMSG", 8) == 0,
 		      "connection-port self-post received back on own inbox");
+		{
+			int64_t poll = 0;
+			uint64_t send[11] = { self_h, ALPC_MSGFLG_SYNC_REQUEST, PTR(sbuf), 0,
+					      PTR(rbuf2), PTR(&rlen2), 0, PTR(&poll) };
+			uint64_t receive[11] = { self_h, 0, 0, 0, PTR(rbuf2), PTR(&rlen2), 0, PTR(&poll) };
+
+			rlen2 = sizeof(rbuf2);
+			CHECK(svc_call11(s_swr, send) == STATUS_TIMEOUT, "unanswered self request times out");
+			CHECK(svc_call11(s_swr, receive) == STATUS_TIMEOUT,
+			      "timeout removes an undelivered request");
+		}
 
 		/* Milestone 12: Connection-port ALPC_MSGFLG_SYNC_REQUEST round-trip (dwm.exe) */
 		{
@@ -583,6 +702,7 @@ int main(void)
 	}
 
 	close_handle(srv_comm_h);
+	close_handle(unrelated);
 	close_handle(listen_h);
 	close_handle(iocp_h);
 	close(g_fd);
