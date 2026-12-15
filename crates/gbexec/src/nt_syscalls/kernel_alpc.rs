@@ -9,14 +9,11 @@
 //! impersonation / sender process & thread open / SID queries.
 
 use super::{
-    STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, deliver_pending_user_apcs,
-    kernel_iocp, kernel_sync,
+    STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, deliver_pending_user_apcs, kernel_sync,
 };
 use crate::runtime::{kernel_service, kernel_service_call};
-use std::ptr;
 
 const STATUS_KERNEL_APC: i32 = 0x0000_0100;
-const ALPC_ASSOCIATE_COMPLETION_PORT_INFO: u32 = 2;
 
 /// Whether the running kernel exposes the K6c ALPC system services.
 pub fn is_available() -> bool {
@@ -84,25 +81,8 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             }
             Some(send_wait_receive(args))
         }
-        "NtAlpcSetInformation" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return Some(STATUS_INVALID_HANDLE);
-            }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS
-                && (args[1] as u32) == ALPC_ASSOCIATE_COMPLETION_PORT_INFO
-                && args[2] != 0
-                && (args[3] as u32) >= 16
-            {
-                let iocp_h =
-                    unsafe { ptr::read_unaligned((args[2] as *const u8).add(8) as *const u64) };
-                if iocp_h != 0 {
-                    kernel_iocp::maybe_spawn_for_iocp(iocp_h);
-                }
-            }
-            Some(st)
-        }
-        "NtAlpcQueryInformation"
+        "NtAlpcSetInformation"
+        | "NtAlpcQueryInformation"
         | "NtAlpcQueryInformationMessage"
         | "NtAlpcDisconnectPort"
         | "NtAlpcDeletePortSection"
