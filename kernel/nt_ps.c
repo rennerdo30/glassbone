@@ -964,8 +964,18 @@ struct task_struct *gb_ps_get_task(PVOID object)
 	rcu_read_lock();
 	obj = gb_ps_from_body(object);
 	if (obj && obj->pid) {
-		task = get_pid_task(obj->pid, obj->is_process ? PIDTYPE_TGID : PIDTYPE_PID);
-		if (task && obj->is_process && !READ_ONCE(task->mm)) {
+		/* Prefer the caller's live mm over a dying sibling for local
+		 * process operations. Never substitute a task for a thread handle. */
+		if (obj->is_process && task_tgid(current) == obj->pid &&
+		    READ_ONCE(current->self_exec_id) == obj->exec_id && current->mm &&
+		    !(current->flags & PF_EXITING)) {
+			task = current;
+			get_task_struct(task);
+		} else {
+			task = get_pid_task(obj->pid, obj->is_process ? PIDTYPE_TGID : PIDTYPE_PID);
+		}
+		if (task && obj->is_process &&
+		    (!READ_ONCE(task->mm) || (READ_ONCE(task->flags) & PF_EXITING))) {
 			/*
 			 * Multi-threaded Windows processes such as csrss.exe terminate
 			 * their initial thread while worker threads stay alive; Linux
@@ -975,8 +985,8 @@ struct task_struct *gb_ps_get_task(PVOID object)
 			struct task_struct *t;
 
 			for_each_thread(task, t) {
-				if (READ_ONCE(t->mm) &&
-				    !(READ_ONCE(t->flags) & PF_EXITING) &&
+				if (task_tgid(t) == obj->pid && READ_ONCE(t->self_exec_id) == obj->exec_id &&
+				    READ_ONCE(t->mm) && !(READ_ONCE(t->flags) & PF_EXITING) &&
 				    refcount_inc_not_zero(&t->usage)) {
 					put_task_struct(task);
 					task = t;

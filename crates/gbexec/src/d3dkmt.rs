@@ -767,7 +767,7 @@ impl DriverImage {
 
     fn path(&self) -> Option<PathBuf> {
         let fd = self.file.get()?.as_ref()?.as_raw_fd();
-        Some(PathBuf::from(format!("/proc/self/fd/{fd}")))
+        Some(PathBuf::from(format!("/proc/thread-self/fd/{fd}")))
     }
 }
 
@@ -778,7 +778,7 @@ pub fn driver_path(leaf: &str) -> Option<PathBuf> {
     Some(
         driver
             .path()
-            .unwrap_or_else(|| PathBuf::from("/proc/self/fd/-1")),
+            .unwrap_or_else(|| PathBuf::from("/proc/thread-self/fd/-1")),
     )
 }
 

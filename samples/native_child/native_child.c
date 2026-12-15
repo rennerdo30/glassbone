@@ -112,7 +112,82 @@ static uint32_t identity(struct peb *peb)
 	return session;
 }
 
-#if defined(IMAGE_VM)
+#if defined(LEADER_EXIT)
+/* The initial thread is allowed to leave before another thread loads a DLL.
+ * Wait on an actual thread handle, keep the same process identity, then issue
+ * both a bad output probe and a normal SEC_IMAGE request from the worker. */
+struct oa { uint32_t len, pad; handle root; struct string *name; uint32_t flags, pad2; void *sd, *qos; };
+struct tbi { uint64_t status, teb; struct client_id id; uint64_t mask, priority; };
+IMPORT status NtCreateThreadEx(handle *, uint32_t, void *, handle, status (*)(void *), void *,
+			       uint32_t, uint64_t, uint64_t, uint64_t, void *);
+IMPORT status NtOpenThread(handle *, uint32_t, struct oa *, struct client_id *);
+IMPORT status NtQueryInformationThread(handle, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT status NtTerminateThread(handle, status);
+IMPORT status NtDelayExecution(uint8_t, const int64_t *);
+IMPORT status NtOpenFile(handle *, uint32_t, struct oa *, void *, uint32_t, uint32_t);
+IMPORT status NtCreateSection(handle *, uint32_t, void *, void *, uint32_t, uint32_t, handle);
+IMPORT status NtMapViewOfSection(handle, handle, void **, uint64_t, uint64_t, void *, uint64_t *,
+				  uint32_t, uint32_t, uint32_t);
+IMPORT status NtUnmapViewOfSection(handle, void *);
+IMPORT status NtQueryVirtualMemory(handle, void *, uint32_t, void *, uint64_t, uint64_t *);
+IMPORT void RtlInitUnicodeString(struct string *, const wchar_t *);
+
+static handle leader;
+static struct client_id initial;
+
+static status after_exit(void *ctx)
+{
+	static const char pass[] = "native_rundown PASS leader exited, live thread mapped and released SEC_IMAGE\n";
+	const int64_t limit = -50000000, settle = -500000;
+	struct string path;
+	struct oa object = { .len = sizeof(object), .name = &path, .flags = 0x40 };
+	struct tbi current;
+	uint64_t io[2], bytes = 0, mbi[6], used = 0;
+	handle file = 0, section = 0;
+	void *base = NULL;
+	status mapped;
+
+	OK(NtWaitForSingleObject(leader, 0, &limit));
+	OK(NtDelayExecution(0, &settle));
+	OK(NtClose(leader));
+	OK(NtQueryInformationThread(SELF - 1, 0, &current, sizeof(current), NULL));
+	CHECK(current.id.process == initial.process && current.id.thread != initial.thread);
+	CHECK(identity(ctx) != UINT32_MAX);
+	RtlInitUnicodeString(&path, L"\\??\\C:\\Windows\\System32\\sxs.dll");
+	OK(NtOpenFile(&file, 0x100021, &object, io, 5, 0x60));
+	OK(NtCreateSection(&section, 0xd, NULL, NULL, 0x10, 0x1000000, file));
+	OK(NtClose(file));
+	EXPECT(NtMapViewOfSection(section, SELF, (void **)(uintptr_t)1, 0, 0, NULL, &bytes,
+				  1, 0, 0x20), 0xc0000005);
+	CHECK(!bytes);
+	mapped = NtMapViewOfSection(section, SELF, &base, 0, 0, NULL, &bytes, 1, 0, 0x20);
+	if (mapped && mapped != 0x40000003)
+		fail(__LINE__, mapped);
+	CHECK(base && !((uintptr_t)base & 0xffff) && bytes);
+	OK(NtClose(section));
+	OK(NtQueryVirtualMemory(SELF, base, 0, mbi, sizeof(mbi), &used));
+	CHECK(used == sizeof(mbi) && mbi[1] == (uintptr_t)base && (uint32_t)mbi[5] == 0x1000000);
+	OK(NtUnmapViewOfSection(SELF, base));
+	report(pass, sizeof(pass) - 1);
+	finish(0);
+}
+
+void NtProcessStartup(struct peb *peb)
+{
+	struct oa empty = { .len = sizeof(empty) };
+	struct tbi thread;
+	handle worker = 0;
+
+	identity(peb);
+	OK(NtQueryInformationThread(SELF - 1, 0, &thread, sizeof(thread), NULL));
+	initial = thread.id;
+	OK(NtOpenThread(&leader, 0x100040, &empty, &initial));
+	OK(NtCreateThreadEx(&worker, 0x1fffff, NULL, SELF, after_exit, peb, 0, 0, 0, 0, NULL));
+	OK(NtClose(worker));
+	fail(__LINE__, NtTerminateThread(SELF - 1, 0));
+}
+
+#elif defined(IMAGE_VM)
 IMPORT status NtCreateFile(handle *, uint32_t, void *, void *, void *, uint32_t, uint32_t,
 			   uint32_t, uint32_t, void *, uint32_t);
 IMPORT status NtDeviceIoControlFile(handle, handle, void *, void *, void *, uint32_t,

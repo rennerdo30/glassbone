@@ -164,7 +164,7 @@ pub(crate) fn init_inherited_handles() -> Result<(), i32> {
         let obj = match (*kind, tail) {
             ("file", []) => {
                 let file = unsafe { File::from_raw_fd(fd) };
-                let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                let path = std::fs::read_link(format!("/proc/thread-self/fd/{fd}"))
                     .map_err(|_| STATUS_INVALID_HANDLE)?;
                 let is_dir = file.metadata().map_err(|_| STATUS_INVALID_HANDLE)?.is_dir();
                 NtObject::File {
@@ -345,7 +345,10 @@ fn transfer(address: u64, local: u64, len: usize, write: bool) -> Result<(), i32
             } else {
                 SYS_PROCESS_VM_READV
             },
-            getpid(),
+            // process_vm_* resolves the exact Linux task. The thread group
+            // leader can already be a zombie with no mm while this thread
+            // is servicing an NT call. Keep the caller's actual identity.
+            crate::runtime::linux_tid(),
             &private,
             1usize,
             &caller,

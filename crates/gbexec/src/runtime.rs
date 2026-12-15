@@ -58,11 +58,17 @@ pub fn current_win_pid() -> u32 {
     win_cid_from_linux(unsafe { getpid() as u32 })
 }
 
+/// Linux task that owns this call's mm, including after the leader has exited.
+#[inline]
+pub(crate) fn linux_tid() -> i32 {
+    const SYS_GETTID_NR: i64 = 186;
+    unsafe { syscall(SYS_GETTID_NR) as i32 }
+}
+
 /// Calling thread's 4-byte-aligned Windows `UniqueThread`.
 #[inline]
 pub fn current_win_tid() -> u32 {
-    const SYS_GETTID_NR: i64 = 186;
-    win_cid_from_linux(unsafe { syscall(SYS_GETTID_NR) as u32 })
+    win_cid_from_linux(linux_tid() as u32)
 }
 
 /// Private slots inside our 8KB TEB64 region (well past sizeof(TEB64) = 0x1838)
@@ -910,7 +916,7 @@ fn update_private(op: u32, base: usize, len: usize, protect: u32) -> i32 {
 }
 
 /// Find and reserve an aligned free region `[cand, cand + len)` strictly inside `[lo, hi]`
-/// by scanning `/proc/self/maps` gaps and mapping with `MAP_FIXED_NOREPLACE`.
+/// by scanning `/proc/thread-self/maps` gaps and mapping with `MAP_FIXED_NOREPLACE`.
 pub fn alloc_vm_in_range(
     lo: usize,
     hi: usize,
@@ -927,7 +933,7 @@ pub fn alloc_vm_in_range(
     if min_addr >= max_addr || len > max_addr - min_addr {
         return None;
     }
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let maps = std::fs::read_to_string("/proc/thread-self/maps").ok()?;
     let mut cursor = (min_addr.saturating_add(align - 1)) & !(align - 1);
     for line in maps.lines() {
         let Some(range) = line.split_whitespace().next() else {
@@ -1461,7 +1467,7 @@ pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
 }
 
 pub(crate) fn query_linux_page_win_prot(addr: usize) -> u32 {
-    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+    if let Ok(maps) = std::fs::read_to_string("/proc/thread-self/maps") {
         for line in maps.lines() {
             let mut parts = line.split_whitespace();
             let Some(range) = parts.next() else {

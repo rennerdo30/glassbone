@@ -26,3 +26,11 @@ EXPORTS
     NtQueryVirtualMemory
     NtReadVirtualMemory
     NtResumeThread
+    NtCreateThreadEx
+    NtOpenThread
+    NtTerminateThread
+    NtDelayExecution
+    NtOpenFile
+    NtCreateSection
+    NtMapViewOfSection
+    NtUnmapViewOfSection
