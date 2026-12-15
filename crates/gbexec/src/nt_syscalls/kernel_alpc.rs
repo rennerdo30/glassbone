@@ -9,8 +9,8 @@
 //! impersonation / sender process & thread open / SID queries.
 
 use super::{
-    STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
-    deliver_pending_user_apcs, kernel_iocp, kernel_sync,
+    STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, deliver_pending_user_apcs,
+    kernel_iocp, kernel_sync,
 };
 use crate::runtime::{kernel_service, kernel_service_call};
 use std::ptr;
@@ -56,18 +56,12 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                     let _ = deliver_pending_user_apcs();
                     continue;
                 }
-                // If no real server registered this port in glassbone.ko, fall back to
-                // gbexec so standalone processes without lsass/services/csrss can still use
-                // built-in fallback stubs when applicable.
-                if st == STATUS_OBJECT_NAME_NOT_FOUND {
-                    return None;
-                }
                 return Some(st);
             }
         }
         "NtRequestWaitReplyPort" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             loop {
                 let st = call_kernel(name, args)?;
@@ -80,19 +74,19 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         "NtAlpcAcceptConnectPort" => {
             if !kernel_sync::is_kernel_handle(args[1]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             call_kernel(name, args)
         }
         "NtAlpcSendWaitReceivePort" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             Some(send_wait_receive(args))
         }
         "NtAlpcSetInformation" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             let st = call_kernel(name, args)?;
             if st == STATUS_SUCCESS
@@ -123,29 +117,25 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         | "NtAlpcImpersonateClientOfPort"
         | "NtAlpcImpersonateClientContainerOfPort" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             call_kernel(name, args)
         }
         "NtAlpcCreatePortSection" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_NOT_IMPLEMENTED {
-                return None;
-            }
-            Some(st)
+            call_kernel(name, args)
         }
         "NtAlpcOpenSenderProcess" | "NtAlpcOpenSenderThread" => {
             if !kernel_sync::is_kernel_handle(args[1]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             call_kernel(name, args)
         }
         "NtSetDefaultHardErrorPort" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+                return Some(STATUS_INVALID_HANDLE);
             }
             call_kernel(name, args)
         }

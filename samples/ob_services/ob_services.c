@@ -162,10 +162,16 @@ int main(void)
 	check(st == STATUS_SUCCESS && dir >= 0x20000, "NtCreateDirectoryObject gives a process handle");
 	st = create_dir("\\gbtestdir", 0, &dup);
 	check(st == STATUS_OBJECT_NAME_COLLISION, "names are case-insensitive and unique");
-	st = create_dir("Child", dir, &sub);
+	check(handle_kind(dir | 1) == GB_HANDLE_KIND_KERNEL &&
+		  handle_kind(dir | 2) == GB_HANDLE_KIND_KERNEL &&
+		  handle_kind(dir | 3) == GB_HANDLE_KIND_KERNEL,
+		  "the object manager ignores both handle tag bits");
+	check(handle_kind((uint64_t)-1) == GB_HANDLE_KIND_NONE &&
+		  handle_kind((uint64_t)-2) == GB_HANDLE_KIND_NONE, "pseudo handles are not table entries");
+	st = create_dir("Child", dir | 1, &sub);
 	check(st == STATUS_SUCCESS, "a name relative to a directory handle");
 
-	copy = duplicate(dir, GB_DUPLICATE_SAME_ACCESS, &st);
+	copy = duplicate(dir | 2, GB_DUPLICATE_SAME_ACCESS, &st);
 	check(st == STATUS_SUCCESS && copy >= 0x20000 && copy != dir &&
 	      handle_kind(copy) == GB_HANDLE_KIND_KERNEL, "a kernel handle duplicates");
 	moved = duplicate(copy, GB_DUPLICATE_SAME_ACCESS | GB_DUPLICATE_CLOSE_SOURCE, &st);
@@ -227,7 +233,7 @@ int main(void)
 	check(close_handle(sub) && close_handle(dir), "directory handles close");
 	st = create_dir("\\GbTestDir", 0, &dup);
 	check(st == STATUS_OBJECT_NAME_COLLISION, "a duplicated handle keeps the name");
-	check(close_handle(moved), "the duplicate closes");
+	check(close_handle(moved | 3), "the tagged duplicate closes");
 	st = create_dir("\\GbTestDir", 0, &dir);
 	check(st == STATUS_SUCCESS, "temporary names leave with their last handle");
 	close_handle(dir);

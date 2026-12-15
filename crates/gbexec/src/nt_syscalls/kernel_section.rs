@@ -5,7 +5,7 @@
 //! Manager objects in `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by
 //! kernel shmem (`shmem_file_setup`) with zero `/dev/shm/gb_ntsec_*` files and
 //! automatic unlink when the last handle closes. `SEC_IMAGE` PE image mapping
-//! and temporary pre-csrss/WoW64 sections (`KnownDlls32`, `SharedSection`)
+//! and temporary WoW64 sections (`KnownDlls32`)
 //! continue to fall back to `gbexec` until real `smss`/`csrss` boot.
 
 use super::{
@@ -83,6 +83,12 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         "NtCreateSection" | "NtCreateSectionEx" => {
             let alloc_attrs = args[5] as u32;
             let file_h = args[6];
+            if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                eprintln!(
+                    "[gbexec-sec] {name} protection={:#x} attributes={alloc_attrs:#x} file={file_h:#x}",
+                    args[4]
+                );
+            }
             // PE image sections stay on gbexec's PE loader; legacy gbexec File handles
             // fall back while kernel File handles (K7b) and pagefile sections run in kernel.
             if (alloc_attrs & SEC_IMAGE) != 0

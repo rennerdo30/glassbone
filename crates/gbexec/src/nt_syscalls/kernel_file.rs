@@ -5,7 +5,7 @@
 //! objects (`IoFileObjectType`, `_FILE_OBJECT` layout at offset 0) in
 //! `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by Linux VFS `struct file *`.
 //! Virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`, `Null`, Ring-0 driver
-//! devices, Named Pipes) and synthetic in-memory DLLs continue to use their
+//! devices, Named Pipes) and the two Glassbone WDDM drivers use their
 //! specialized handlers in `gbexec`.
 
 use super::{
@@ -32,9 +32,9 @@ fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
 /// Reads the full file contents and NT path from a kernel `File` handle using
 /// standard NT services (`NtQueryInformationFile` + `NtReadFile`), used by
 /// `NtCreateSection(SEC_IMAGE)` when loading DLL/EXE images in `gbexec`.
-pub fn read_entire_file_and_name(file_h: u64) -> Option<(Vec<u8>, String)> {
+pub fn read_entire_file_and_name(file_h: u64) -> Result<(Vec<u8>, String), i32> {
     if !is_available() || !kernel_sync::is_kernel_handle(file_h) {
-        return None;
+        return Err(super::STATUS_INVALID_HANDLE);
     }
 
     // 1. Query FileStandardInformation (24 bytes) for EndOfFile + Directory flag
@@ -49,14 +49,20 @@ pub fn read_entire_file_and_name(file_h: u64) -> Option<(Vec<u8>, String)> {
     qargs[2] = std_buf.as_mut_ptr() as u64;
     qargs[3] = std_buf.len() as u64;
     qargs[4] = u64::from(FILE_STANDARD_INFORMATION);
-    if call_kernel("NtQueryInformationFile", &qargs)? != STATUS_SUCCESS {
-        return None;
+    let status = call_kernel("NtQueryInformationFile", &qargs).ok_or(STATUS_NOT_IMPLEMENTED)?;
+    if status != STATUS_SUCCESS {
+        return Err(status);
     }
-    let eof = i64::from_le_bytes(std_buf[8..16].try_into().ok()?);
-    let is_dir = std_buf[21] != 0;
-    if is_dir || eof <= 0 || eof > (128 * 1024 * 1024) {
-        return None;
-    }
+    let eof = i64::from_le_bytes(std_buf[8..16].try_into().unwrap());
+    if std_buf[21] != 0 {
+        return Err(0xc000_0020_u32 as i32);
+    } // STATUS_INVALID_FILE_FOR_SECTION
+    if eof <= 0 {
+        return Err(0xc000_011e_u32 as i32);
+    } // STATUS_MAPPED_FILE_SIZE_ZERO
+    if eof > 512 * 1024 * 1024 {
+        return Err(0xc000_0040_u32 as i32);
+    } // STATUS_SECTION_TOO_BIG
     let total = eof as usize;
 
     // 2. Query FileNameInformation for canonical NT path
@@ -90,16 +96,16 @@ pub fn read_entire_file_and_name(file_h: u64) -> Option<(Vec<u8>, String)> {
         rargs[5] = unsafe { raw.as_mut_ptr().add(pos) } as u64;
         rargs[6] = chunk as u64;
         rargs[7] = (&mut off as *mut i64) as u64;
-        let st = call_kernel("NtReadFile", &rargs)?;
-        if st != STATUS_SUCCESS || iosb.information == 0 {
-            break;
+        let st = call_kernel("NtReadFile", &rargs).ok_or(STATUS_NOT_IMPLEMENTED)?;
+        if st != STATUS_SUCCESS {
+            return Err(st);
+        }
+        if iosb.information == 0 || iosb.information > chunk {
+            return Err(super::STATUS_END_OF_FILE);
         }
         pos += iosb.information;
     }
-    if pos < total {
-        raw.truncate(pos);
-    }
-    Some((raw, win_path))
+    Ok((raw, win_path))
 }
 
 fn should_skip_kernel_open(oa_ptr: u64) -> bool {

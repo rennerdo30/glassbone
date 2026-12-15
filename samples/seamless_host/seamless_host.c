@@ -4,11 +4,10 @@
  * Uses only standard Windows 11 user32/gdi32/kernel32 APIs inside Session 1
  * (WinSta0\Default) so hosted Windows applications remain completely unaware
  * of Linux/Wayland presentation:
- *   1. Optionally brings up WinSta0\Default + fontdrvhost.exe (UMFD) + Segoe UI.
- *   2. Publishes visible top-level HWNDs (in Z-order) to /run/glassbone/wm_state.bin
+ *   1. Publishes visible top-level HWNDs (in Z-order) to /run/glassbone/wm_state.bin
  *      so `gbctl display` renders each Win32 window as a native borderless Wayland
  *      window (and popups/menus as anchored xdg_popups).
- *   3. Executes focus, resize, close, restore, WM_NCHITTEST, and occluded-window
+ *   2. Executes focus, resize, close, restore, WM_NCHITTEST, and occluded-window
  *      PrintWindow capture commands posted by `gbctl display`.
  */
 #define UNICODE
@@ -332,122 +331,19 @@ static void handle_command(GbWmHeader *hdr, uint8_t *cap_buf) {
     hdr->cmd_ack_seq = seq;
 }
 
-/* Optional Session-1 bootstrap (WinSta0\Default + fontdrvhost UMFD + Segoe UI + optional UXInit Aero themes). */
-static void bootstrap_session_if_requested(int argc, char **argv) {
-    if (argc < 2) return;
-    int spawn_umfd = 0;
-    int enable_themes = 0;
-    DWORD umfd_pid = 0;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--spawn-umfd") == 0) {
-            spawn_umfd = 1;
-        } else if (strcmp(argv[i], "--enable-themes") == 0) {
-            enable_themes = 1;
-        } else if (umfd_pid == 0) {
-            umfd_pid = (DWORD)strtoul(argv[i], NULL, 10);
-        }
-    }
-    if (!spawn_umfd && umfd_pid == 0 && !enable_themes) return;
-
+int main(void) {
+    /* Observe only an existing interactive session. The Windows session and
+     * logon processes own station creation, fonts and theme initialization. */
     HWINSTA ws = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED);
-    if (!ws) ws = CreateWindowStationW(L"WinSta0", 0, MAXIMUM_ALLOWED, NULL);
-    if (ws) SetProcessWindowStation(ws);
-
+    if (!ws || !SetProcessWindowStation(ws)) {
+        fprintf(stderr, "[seamless-host] no interactive window station (%lu)\n", GetLastError());
+        return 1;
+    }
     HDESK dk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
-    if (!dk) dk = CreateDesktopW(L"Default", NULL, NULL, 0, MAXIMUM_ALLOWED, NULL);
-    if (dk) {
-        SwitchDesktop(dk);
-        SetThreadDesktop(dk);
+    if (!dk || !SetThreadDesktop(dk)) {
+        fprintf(stderr, "[seamless-host] no default desktop (%lu)\n", GetLastError());
+        return 1;
     }
-
-    HMODULE hWin32u = LoadLibraryW(L"win32u.dll");
-    if (hWin32u) {
-        typedef BOOL (WINAPI *RegLogonFn)(DWORD, LUID *);
-        typedef int  (WINAPI *ExtEscFn)(HDC, PWCHAR, int, int, int, PVOID, int, PVOID);
-        RegLogonFn reg_logon = (RegLogonFn)(void *)GetProcAddress(hWin32u, "NtUserRegisterLogonProcess");
-        ExtEscFn ext_esc = (ExtEscFn)(void *)GetProcAddress(hWin32u, "NtGdiExtEscape");
-        LUID luid = { 0x3e7, 0 };
-        if (reg_logon) reg_logon(GetCurrentProcessId(), &luid);
-
-        HANDLE hFdh = NULL;
-        HANDLE hFdhThread = NULL;
-        if (spawn_umfd) {
-            STARTUPINFOW si;
-            PROCESS_INFORMATION pi;
-            memset(&si, 0, sizeof(si));
-            memset(&pi, 0, sizeof(pi));
-            si.cb = sizeof(si);
-            si.lpDesktop = L"WinSta0\\Default";
-            wchar_t cmd[] = L"C:\\Windows\\System32\\fontdrvhost.exe";
-            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
-                hFdh = pi.hProcess;
-                hFdhThread = pi.hThread;
-                umfd_pid = pi.dwProcessId;
-            } else {
-                fprintf(stderr, "[seamless-host] CreateProcessW(fontdrvhost) failed gle=%lu\n", GetLastError());
-            }
-        } else {
-            hFdh = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, umfd_pid);
-        }
-
-        if (hFdh && ext_esc) {
-            struct { uint32_t op; uint32_t pad; uint64_t hproc; } in_buf = {
-                0, 0, (uint64_t)(uintptr_t)hFdh
-            };
-            int er = ext_esc(NULL, NULL, 0, 0x13, sizeof(in_buf), &in_buf, 0, NULL);
-            if (hFdhThread) {
-                ResumeThread(hFdhThread);
-                CloseHandle(hFdhThread);
-            }
-            printf("[seamless-host] bootstrapped WinSta0\\Default ws=%p dk=%p umfd_pid=%lu er=%d\n",
-                   ws, dk, umfd_pid, er);
-            fflush(stdout);
-            Sleep(1200);
-        }
-    }
-    int af1 = AddFontResourceW(L"C:\\Windows\\Fonts\\segoeui.ttf");
-    int af2 = AddFontResourceW(L"C:\\Windows\\Fonts\\consola.ttf");
-    int af3 = AddFontResourceW(L"C:\\Windows\\Fonts\\tahoma.ttf");
-    int af4 = AddFontResourceW(L"C:\\Windows\\Fonts\\micross.ttf");
-    printf("[seamless-host] fonts loaded: segoeui=%d consola=%d tahoma=%d micross=%d\n",
-           af1, af2, af3, af4);
-    fflush(stdout);
-
-    if (enable_themes) {
-        HMODULE hUx = LoadLibraryW(L"UXInit.dll");
-        if (hUx) {
-            typedef HRESULT (WINAPI *FnVoid)(void);
-            typedef BOOL    (WINAPI *FnWatch)(void);
-            typedef HRESULT (WINAPI *FnTok)(HANDLE);
-            FnVoid  pEarly     = (FnVoid)(void *)GetProcAddress(hUx, "ThemesOnEarlyCreateSession");
-            FnWatch pWatch     = (FnWatch)(void *)GetProcAddress(hUx, "ThemeWatchForStart");
-            FnVoid  pCreate    = (FnVoid)(void *)GetProcAddress(hUx, "ThemesOnCreateSession");
-            FnTok   pUserLogon = (FnTok)(void *)GetProcAddress(hUx, "ThemeUserLogon");
-            FnTok   pOnLogon   = (FnTok)(void *)GetProcAddress(hUx, "ThemesOnLogon");
-            HRESULT hr_early = pEarly ? pEarly() : E_NOTIMPL;
-            BOOL    ok_watch = pWatch ? pWatch() : FALSE;
-            HRESULT hr_create = pCreate ? pCreate() : E_NOTIMPL;
-            HANDLE hTok = NULL;
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &hTok);
-            HRESULT hr_ulog = (pUserLogon && hTok) ? pUserLogon(hTok) : E_NOTIMPL;
-            HRESULT hr_olog = (pOnLogon && hTok) ? pOnLogon(hTok) : E_NOTIMPL;
-            if (hTok) CloseHandle(hTok);
-            printf("[seamless-host] UXInit themes: early=0x%lx watch=%d create=0x%lx ulog=0x%lx olog=0x%lx\n",
-                   (unsigned long)hr_early, ok_watch, (unsigned long)hr_create,
-                   (unsigned long)hr_ulog, (unsigned long)hr_olog);
-            fflush(stdout);
-        }
-    }
-}
-
-int main(int argc, char **argv) {
-    bootstrap_session_if_requested(argc, argv);
-
-    /* Ensure WinSta0\Default is attached even when launched standalone. */
-    HWINSTA ws = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED);
-    if (ws) SetProcessWindowStation(ws);
-    HDESK dk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
-    if (dk) SetThreadDesktop(dk);
 
     CreateDirectoryW(L"Z:\\run\\glassbone", NULL);
     HANDLE hFile = CreateFileW(

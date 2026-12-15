@@ -81,6 +81,8 @@ From a clone, run `./install.sh [options]` instead; it builds that checkout.
 ## Quick start
 
 ```sh
+# With a full installation, mount the matching registry before starting applications
+sudo gbctl boot /usr/local/share/glassbone/sysroot/Windows
 # Run Windows programs straight from the shell (binfmt_misc) or explicitly
 ./hello.exe
 gbexec --sysroot /usr/local/share/glassbone/sysroot/Windows/System32 app.exe
@@ -146,7 +148,10 @@ $ ./samples/hello_app/hello_nt.exe
      Linux kernel: MM, VFS, threads, DRM, USB/HID — Wayland, Mesa/Vulkan, PipeWire
 ```
 
-The rule that keeps Glassbone honest: **Windows user mode stays unmodified.** Glassbone implements the boundary *underneath* the real DLLs: NT syscalls, `win32u`/`D3DKMT` kernel calls, and clean-room user-mode display drivers backed by Linux Wayland, DRM, Mesa and Vulkan. It never swaps in third-party replacement DLLs. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Applications, Windows DLLs and system processes come from the Windows installation.**
+Glassbone implements kernel services and drivers. The loader still contains some NT
+object and syscall implementations that must move to the module. See the
+[native execution rules and remaining work](docs/NATIVE.md).
 
 ## Status
 
@@ -154,15 +159,15 @@ The rule that keeps Glassbone honest: **Windows user mode stays unmodified.** Gl
 | --- | --- |
 | Ring-0 PE64 `.sys` loader: relocations, imports, `ms_abi`, W^X, pool tracking, WDM IRP `CREATE`/`CLOSE`/`READ`/`WRITE`/`DEVICE_CONTROL` | ✅ working |
 | User-mode PE64 runner (`gbexec`): `binfmt_misc`, TEB/PEB, real `ntdll.dll` with syscall stubs scanned at load time, API Sets, SEH/VEH, APCs | ✅ working |
-| Unmodified Windows 11 console tools (for example `hostname.exe`) | ✅ working |
-| Win32 GUI: `USER32`/`GDI32` → Wayland (`xdg_toplevel`, popups, decorations, input, cursors), dialogs, multi-process HWND compositing | ✅ working |
-| 32-bit programs via hardware WoW64 | ✅ working |
-| Graphics: WDDM `D3DKMT` kernel ABI, Direct3D 9 / 11 user-mode drivers (DXBC → GLSL), OpenGL 4.3 via Mesa EGL, Vulkan swapchain, zero-copy GBM DMA-BUF presentation | 🧪 in progress |
-| Networking (Winsock, IPHLPAPI), Schannel TLS, WASAPI audio on PipeWire, DPAPI, persistent registry | 🧪 in progress |
-| Service Control Manager: `gbscmd` loads drivers on behalf of Windows installers | 🧪 in progress |
+| Imported applications | Require an actual Windows installation and the necessary system processes. A missing endpoint is an error. |
+| Desktop | Windows session startup, DWM composition and interactive input remain under test. |
+| WoW64 | The loader maps the original Windows components. End-to-end 32-bit startup remains unverified. |
+| Graphics | Glassbone WDDM drivers target the Windows runtime. D3D11 uses runtime callbacks. D3D9 presentation is incomplete. |
+| Networking, TLS, audio, credentials | Require the original Windows libraries, services and corresponding drivers. Previous substitute-based tests do not establish compatibility. |
+| Service Control Manager | The Windows SCM is services.exe. The Linux helper gbscmd handles privileged driver operations. |
 | USB/HID IRP and URB bridge to Linux `usbcore`/`hid` for Windows-only peripherals | 🗺️ next |
 
-Complex real-world applications and games are under active bring-up; expect missing APIs.
+Application and game compatibility is experimental.
 
 ## Building from source
 
@@ -174,7 +179,7 @@ make module tools sample        # glassbone.ko, Rust tools, sample .exe/.sys
 cargo test --workspace          # host unit tests
 sudo insmod kernel/glassbone.ko
 sudo ./target/release/gbctl register-binfmt "$PWD/target/release/gbexec"
-./samples/hello_app/hello_win32.exe
+./samples/hello_app/hello_nt.exe
 ```
 
 Or install your working copy with `./install.sh`. The Rust workspace has **zero crates.io dependencies** and builds offline.
@@ -188,7 +193,7 @@ Or install your working copy with `./install.sh`. The Rust workspace has **zero 
 | [`include/`](include) | Shared C UAPI header for the `/dev/glassbone` ioctls |
 | [`crates/glassbone-uapi`](crates/glassbone-uapi) | `#![no_std]` Rust UAPI structs, ioctl codes and NT 10.0 syscall numbers |
 | [`crates/glassbone-pe`](crates/glassbone-pe) | `#![no_std]` PE32/PE32+ loader: sections, relocations, imports, exports |
-| [`crates/gbexec`](crates/gbexec) | User-mode runtime: PE runner, NT syscall bridge, Win32/Wayland, D3D/GL/Vulkan, audio, networking |
+| [`crates/gbexec`](crates/gbexec) | PE loader, syscall dispatch and Glassbone WDDM drivers |
 | [`crates/gbctl`](crates/gbctl) | CLI: load/unload/list drivers, send ioctls, import Windows ISOs, manage `binfmt_misc` |
 | [`crates/gbscmd`](crates/gbscmd) | Privileged Service Control Manager daemon that loads Ring-0 drivers for Windows programs |
 | [`crates/gbgui`](crates/gbgui) | Glassbone Control Center, the native Wayland desktop UI |

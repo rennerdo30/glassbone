@@ -1,26 +1,13 @@
-//! Clean-room Windows WDDM kernel (`D3DKMT*` / `dxgkrnl`) and User-Mode Display Driver
-//! (`glassbone_umd32.dll` / `glassbone_umd64.dll`) bridge for Glassbone.
-//!
-//! Instead of replacing Microsoft's `d3d9.dll` / `d3d11.dll` / `dxgi.dll`, Glassbone keeps
-//! real unmodified Windows ISO DirectX runtimes intact and implements the authentic WDDM
-//! kernel (`gdi32!D3DKMT*`) and WDDM UMD (`OpenAdapter` -> `GetCaps` / `CreateDevice` /
-//! `CloseAdapter`) boundary underneath them, backed by Linux Mesa/Vulkan and Wayland.
-
-use crate::runtime::{PROT_READ, PROT_WRITE, SudGuard, alloc_low32_pages};
-use core::ffi::c_void;
+//! Glassbone user-mode display drivers. Windows handles D3DKMT through win32k.
 use core::ptr;
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::{Mutex, atomic::Ordering};
 
-const STATUS_SUCCESS: u32 = 0;
-const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
-const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 const E_NOTIMPL: u32 = 0x8000_4001;
 
-const ADAPTER_HANDLE: u32 = 0x4000_0001;
-const ADAPTER_LUID_LO: u32 = 0x0001_0001;
-const ADAPTER_LUID_HI: u32 = 0;
 const UMD_ADAPTER_HANDLE: u32 = 0x4100_0001;
 
 /// Supported D3D9 pixel formats reported by `GetCaps(D3DDDICAPS_GETFORMATDATA)`.
@@ -76,32 +63,15 @@ const D3D9_FORMAT_OPS: &[(u32, u32)] = &[
 ];
 
 struct WddmState {
-    devices: HashMap<u32, u32>,
     umd_get_caps_va: u32,
     umd_create_device_va: u32,
     umd_close_adapter_va: u32,
 }
 
 static WDDM_STATE: Mutex<Option<WddmState>> = Mutex::new(None);
-static NEXT_WDDM_HANDLE: AtomicU32 = AtomicU32::new(0x4200_0001);
-static LAST_PRESENT_HWND: AtomicUsize = AtomicUsize::new(0);
-
-/// Return the most recently observed valid target `HWND` from `D3DKMTPresent` /
-/// `D3DKMTCheckOcclusion` so multi-window DXGI swapchains present to their owning window.
-pub fn get_tracked_present_hwnd() -> usize {
-    LAST_PRESENT_HWND.load(Ordering::Relaxed)
-}
-
-fn record_present_hwnd(hwnd: usize) {
-    if hwnd != 0 && crate::user32::get_hwnd_size(hwnd).is_some() {
-        LAST_PRESENT_HWND.store(hwnd, Ordering::Relaxed);
-    }
-}
-
 fn with_wddm<R>(f: impl FnOnce(&mut WddmState) -> R) -> R {
     let mut g = WDDM_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.get_or_insert_with(|| WddmState {
-        devices: HashMap::new(),
         umd_get_caps_va: 0,
         umd_create_device_va: 0,
         umd_close_adapter_va: 0,
@@ -109,28 +79,6 @@ fn with_wddm<R>(f: impl FnOnce(&mut WddmState) -> R) -> R {
     f(st)
 }
 
-fn alloc_wddm_handle() -> u32 {
-    NEXT_WDDM_HANDLE.fetch_add(1, Ordering::Relaxed)
-}
-
-fn write_utf16_fixed(dst: *mut u16, cap: usize, s: &str) {
-    if dst.is_null() || cap == 0 {
-        return;
-    }
-    unsafe {
-        ptr::write_bytes(dst, 0, cap);
-        for (i, ch) in s.encode_utf16().take(cap - 1).enumerate() {
-            *dst.add(i) = ch;
-        }
-    }
-}
-
-/* ---------------- Synthetic Clean-Room PE32 / PE64 UMD Image ---------------- */
-
-/// Build a minimal, valid clean-room Windows PE32 DLL (`glassbone_umd32.dll`) exporting
-/// `OpenAdapter`, `OpenAdapter10`, `OpenAdapter10_2`, and `OpenAdapter12`.
-/// When `ntdll32!LdrLoadDll` maps this virtual image, `bridge_pe.rs` patches its exports
-/// directly into Glassbone's pure-Rust WDDM UMD handlers.
 fn build_vs_version_info() -> Vec<u8> {
     fn push_u16(b: &mut Vec<u8>, v: u16) {
         b.extend_from_slice(&v.to_le_bytes());
@@ -363,7 +311,7 @@ pub fn build_glassbone_umd_pe32() -> Vec<u8> {
 
 /// Build a minimal, valid clean-room Windows PE32+ (AMD64) DLL (`glassbone_umd64.dll`)
 /// exporting `OpenAdapter`, `OpenAdapter10`, `OpenAdapter10_2`, and `OpenAdapter12`.
-/// When `ntdll!LdrLoadDll` maps this virtual image, `bridge_pe.rs` patches its exports
+/// When the process maps this generated image, the driver binds its DDI exports
 /// directly into Glassbone's pure-Rust WDDM D3D11 UMD (`wddm_d3d11.rs`).
 pub fn build_glassbone_umd_pe64() -> Vec<u8> {
     let mut img = vec![0u8; 0xC00];
@@ -448,7 +396,7 @@ pub fn build_glassbone_umd_pe64() -> Vec<u8> {
     w32(&mut img, sec2 + 20, 0x800);
     w32(&mut img, sec2 + 36, 0x4000_0040);
 
-    // .text @ file 0x400 (RVA 0x1000): 4 stubs returning E_NOTIMPL before bridge_pe patches them
+    // The process-local DDI bindings are installed only after verifying this exact template.
     for k in 0..4usize {
         let p = 0x400 + k * 0x20;
         img[p] = 0xB8;
@@ -509,597 +457,6 @@ pub fn build_glassbone_umd_pe64() -> Vec<u8> {
     img[r + 0x60..end].copy_from_slice(&vs_blob[..end - (r + 0x60)]);
     img
 }
-
-/* ---------------- D3DKMT Kernel ABI (32-bit WoW64 & 64-bit Win64) ---------------- */
-
-fn fill_display_mode(dst: *mut u8, w: u32, h: u32, fmt: u32) {
-    // sizeof(D3DKMT_DISPLAYMODE) = 44 bytes (0x2c) on Win7+/Win11 WDDM
-    unsafe {
-        ptr::write_bytes(dst, 0, 44);
-        ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), dst, 4);
-        ptr::copy_nonoverlapping(h.to_le_bytes().as_ptr(), dst.add(4), 4);
-        ptr::copy_nonoverlapping(fmt.to_le_bytes().as_ptr(), dst.add(8), 4);
-        ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), dst.add(12), 4); // IntegerRefreshRate
-        ptr::copy_nonoverlapping(60u32.to_le_bytes().as_ptr(), dst.add(16), 4); // Numerator
-        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), dst.add(20), 4); // Denominator
-        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), dst.add(24), 4); // PROGRESSIVE
-        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), dst.add(28), 4); // IDENTITY
-    }
-}
-
-fn handle_query_adapter_info(qtype: u32, priv_ptr: *mut u8, priv_sz: u32, is_wow64: bool) -> u32 {
-    if priv_ptr.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let sz = priv_sz as usize;
-    let w32 = |off: usize, v: u32| {
-        if off + 4 <= sz {
-            unsafe { ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), priv_ptr.add(off), 4) };
-        }
-    };
-    let w64 = |off: usize, v: u64| {
-        if off + 8 <= sz {
-            unsafe { ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), priv_ptr.add(off), 8) };
-        }
-    };
-    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        eprintln!("[glassbone-wddm] QueryAdapterInfo(type={qtype}, sz={sz})");
-    }
-    match qtype {
-        // KMTQAITYPE_UMDRIVERPRIVATE
-        0 => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_UMDRIVERNAME (D3DKMT_UMDFILENAMEINFO: Version(4) + UmdFileName[260] UTF-16)
-        1 => {
-            let umd_ver = if sz >= 4 {
-                unsafe { *(priv_ptr as *const u32) }
-            } else {
-                0
-            };
-            // Decline D3D12 (Version == 4) so Win11 d3d11.dll uses native D3D11 UMD (`OpenAdapter10_2`)
-            if !is_wow64 && umd_ver == 4 {
-                return STATUS_NOT_SUPPORTED;
-            }
-            let path = if is_wow64 {
-                "C:\\Windows\\SysWOW64\\glassbone_umd32.dll"
-            } else {
-                "C:\\Windows\\System32\\glassbone_umd64.dll"
-            };
-            if sz >= 8 {
-                let cap = ((sz - 4) / 2).min(260);
-                write_utf16_fixed(unsafe { priv_ptr.add(4) as *mut u16 }, cap, path);
-            }
-            eprintln!(
-                "[glassbone-wddm] D3DKMTQueryAdapterInfo(UMDRIVERNAME, ver={umd_ver}) -> {path}"
-            );
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_GETSEGMENTSIZE
-        3 => {
-            let gpu = crate::runtime::host_gpu_info();
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w64(0, gpu.vram_bytes); // DedicatedVideoMemorySize
-            w64(8, 0);
-            w64(16, gpu.shared_bytes); // SharedSystemMemorySize
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_ADAPTERGUID
-        4 => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w32(0, 0x474C_4153); // "GLAS"
-            w32(4, 0x424F_4E45); // "BONE"
-            w32(8, 0x5744_444D); // "WDDM"
-            w32(12, 0x0000_0001);
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_FLIPQUEUEINFO
-        5 => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w32(0, 3);
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_ADAPTERADDRESS
-        6 => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w32(0, 0);
-            w32(4, 2);
-            w32(8, 0);
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_ADAPTERREGISTRYINFO (4 x [u16; 260] = 2080 bytes)
-        8 => {
-            let gpu = crate::runtime::host_gpu_info();
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            if sz >= 520 {
-                write_utf16_fixed(priv_ptr as *mut u16, 260, &gpu.description);
-            }
-            if sz >= 1040 {
-                write_utf16_fixed(unsafe { priv_ptr.add(520) as *mut u16 }, 260, "Glassbone");
-            }
-            if sz >= 1560 {
-                write_utf16_fixed(
-                    unsafe { priv_ptr.add(1040) as *mut u16 },
-                    260,
-                    "Internal DAC(400MHz)",
-                );
-            }
-            if sz >= 2080 {
-                write_utf16_fixed(
-                    unsafe { priv_ptr.add(1560) as *mut u16 },
-                    260,
-                    &gpu.chip_type,
-                );
-            }
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_CURRENTDISPLAYMODE (VidPnSourceId(4) + D3DKMT_DISPLAYMODE(44))
-        9 => {
-            if sz >= 48 {
-                let (w, h) = crate::runtime::host_display_size();
-                fill_display_mode(unsafe { priv_ptr.add(4) }, w, h, 22);
-            }
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_DRIVERVERSION (13)
-        13 => {
-            w32(0, if is_wow64 { 1100 } else { 2000 }); // WDDM 1.1 (32-bit D3D9) / WDDM 2.0 (64-bit D3D11)
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_ADAPTERTYPE (15) & KMTQAITYPE_ADAPTERTYPE_RENDER (56)
-        15 | 56 => {
-            w32(0, 0x3); // RenderSupported | DisplaySupported
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_UMD_DRIVER_VERSION (18) / legacy alias (24)
-        18 | 24 => {
-            w64(0, 0x001E_0000_0001_0000);
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_PHYSICALADAPTERCOUNT (30, D3DKMT_PHYSICAL_ADAPTER_COUNT = 4 bytes)
-        30 => {
-            w32(0, 1); // 1 physical adapter
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS (31, D3DKMT_QUERY_DEVICE_IDS = 28 bytes)
-        31 => {
-            let gpu = crate::runtime::host_gpu_info();
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w32(0, 0); // PhysicalAdapterIndex
-            w32(4, gpu.vendor_id);
-            w32(8, gpu.device_id);
-            w32(12, gpu.subsys_vendor_id);
-            w32(16, gpu.subsys_device_id);
-            w32(20, gpu.revision_id);
-            w32(24, 1); // BusType = PCI
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_QUERYREGISTRY (48, D3DDDI_QUERYREGISTRY_INFO >= 552 bytes)
-        48 => {
-            if sz >= 544 {
-                let qreg_type = unsafe { *(priv_ptr as *const u32) };
-                let vname_ptr = unsafe { priv_ptr.add(8) as *const u16 };
-                let mut vname = String::new();
-                for i in 0..260usize {
-                    let ch = unsafe { *vname_ptr.add(i) };
-                    if ch == 0 {
-                        break;
-                    }
-                    if let Some(c) = char::from_u32(ch as u32) {
-                        vname.push(c);
-                    }
-                }
-                if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                    eprintln!(
-                        "[glassbone-wddm] QueryRegistry(qtype={qreg_type}, name='{vname}', sz={sz})"
-                    );
-                }
-                // D3DDDI_QUERYREGISTRY_STATUS_FAIL = 2 for unmapped keys so callers use defaults
-                w32(536, 0); // OutputValueSize
-                w32(540, 2); // Status = D3DDDI_QUERYREGISTRY_STATUS_FAIL
-            }
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID (60, WCHAR[40] = 80 bytes)
-        60 => {
-            write_utf16_fixed(
-                priv_ptr as *mut u16,
-                (sz / 2).min(40),
-                "{474C4153-424F-4E45-5744-444D00000001}",
-            );
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_ADAPTERPERFDATA (61, 56 bytes)
-        61 => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w64(8, 2_500_000_000); // MemoryFrequency
-            w64(16, 2_500_000_000); // MaxMemoryFrequency
-            w64(24, 2_500_000_000); // MaxMemoryFrequencyOC
-            w64(32, 256_000_000_000); // MemoryBandwidth
-            w64(40, 32_000_000_000); // PCIEBandwidth
-            w32(48, 1200); // FanRPM
-            w32(52, 450); // Power (0.1W)
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_ADAPTERPERFDATACAPS (62, 64 bytes)
-        62 => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            w64(8, 256_000_000_000); // MaxMemoryBandwidth
-            w64(16, 32_000_000_000); // MaxPCIEBandwidth
-            w32(24, 3000); // MaxFanRPM
-            w32(28, 950); // TemperatureMax (0.1C)
-            w32(32, 850); // TemperatureWarning (0.1C)
-            STATUS_SUCCESS
-        }
-        // KMTQAITYPE_DRIVER_DESCRIPTION (65/66/67, WCHAR[4096] = 8192 bytes)
-        65..=67 => {
-            let gpu = crate::runtime::host_gpu_info();
-            write_utf16_fixed(priv_ptr as *mut u16, (sz / 2).min(4096), &gpu.description);
-            STATUS_SUCCESS
-        }
-        // Other capability queries (WDDM 1.2/1.3/2.x caps, directflip, MPO, etc.): zeroed success
-        _ => {
-            unsafe { ptr::write_bytes(priv_ptr, 0, sz) };
-            STATUS_SUCCESS
-        }
-    }
-}
-
-/// Dispatch any 32-bit WoW64 `gdi32!D3DKMT*` call.
-pub unsafe fn dispatch_d3dkmt_32(name: &str, args: *const u32) -> u64 {
-    let p = unsafe { *args as usize } as *mut u8;
-    let trace = crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0;
-    let st = match name {
-        "D3DKMTOpenAdapterFromHdc" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(4), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(16), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTOpenAdapterFromDeviceName" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(4), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(12), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTOpenAdapterFromGdiDisplayName" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(64), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(68), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(72), 4);
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(76), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTOpenAdapterFromLuid" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(8), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTEnumAdapters" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p, 4);
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(4), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(16), 4); // NumOfSources
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(20), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTEnumAdapters2" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let cap = unsafe { *(p as *const u32) };
-                let arr_va = unsafe { *(p.add(4) as *const u32) };
-                unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p, 4) };
-                if arr_va != 0 && cap >= 1 {
-                    let dst = arr_va as *mut u8;
-                    unsafe {
-                        ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), dst, 4);
-                        ptr::copy_nonoverlapping(
-                            ADAPTER_LUID_LO.to_le_bytes().as_ptr(),
-                            dst.add(4),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(
-                            ADAPTER_LUID_HI.to_le_bytes().as_ptr(),
-                            dst.add(8),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), dst.add(12), 4);
-                        ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), dst.add(16), 4);
-                    }
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTQueryAdapterInfo" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let qtype = unsafe { *(p.add(4) as *const u32) };
-                let priv_va = unsafe { *(p.add(8) as *const u32) };
-                let priv_sz = unsafe { *(p.add(12) as *const u32) };
-                handle_query_adapter_info(qtype, priv_va as *mut u8, priv_sz, true)
-            }
-        }
-        "D3DKMTGetDisplayModeList" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let list_va = unsafe { *(p.add(8) as *const u32) };
-                let cap = unsafe { *(p.add(12) as *const u32) } as usize;
-                let modes = crate::runtime::host_display_modes();
-                let total = modes.len(); // X8R8G8B8 (22) non-alpha display modes
-                if list_va == 0 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            (total as u32).to_le_bytes().as_ptr(),
-                            p.add(12),
-                            4,
-                        )
-                    };
-                } else {
-                    let dst = list_va as *mut u8;
-                    let mut idx = 0usize;
-                    for &(w, h) in modes {
-                        if idx >= cap {
-                            break;
-                        }
-                        fill_display_mode(unsafe { dst.add(idx * 44) }, w, h, 22);
-                        idx += 1;
-                    }
-                    unsafe {
-                        ptr::copy_nonoverlapping((idx as u32).to_le_bytes().as_ptr(), p.add(12), 4)
-                    };
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTGetMultisampleMethodList" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let list_va = unsafe { *(p.add(20) as *const u32) };
-                let cap = unsafe { *(p.add(24) as *const u32) };
-                unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(24), 4) };
-                if list_va != 0 && cap >= 1 {
-                    let dst = list_va as *mut u32;
-                    unsafe {
-                        *dst = 1; // NumSamples = 1
-                        *dst.add(1) = 1; // NumQualityLevels = 1
-                    }
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTCreateDevice" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let hdev = alloc_wddm_handle();
-                let hadapter = unsafe { *(p as *const u32) };
-                with_wddm(|st| {
-                    st.devices.insert(hdev, hadapter);
-                });
-                let cmd_buf = alloc_low32_pages(65536, 0, PROT_READ | PROT_WRITE)
-                    .map(|ptr| ptr as u32)
-                    .unwrap_or(0);
-                let alloc_list = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
-                    .map(|ptr| ptr as u32)
-                    .unwrap_or(0);
-                let patch_list = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
-                    .map(|ptr| ptr as u32)
-                    .unwrap_or(0);
-                unsafe {
-                    ptr::copy_nonoverlapping(hdev.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(cmd_buf.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), p.add(16), 4);
-                    ptr::copy_nonoverlapping(alloc_list.to_le_bytes().as_ptr(), p.add(20), 4);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(24), 4);
-                    ptr::copy_nonoverlapping(patch_list.to_le_bytes().as_ptr(), p.add(28), 4);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(32), 4);
-                }
-                if trace {
-                    eprintln!(
-                        "[glassbone-wddm] D3DKMTCreateDevice(adapter=0x{hadapter:x}) -> hDev=0x{hdev:x}"
-                    );
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTCreateContext" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                // D3DKMT_CREATECONTEXT (32-bit x86):
-                // +0  hDevice (u32)
-                // +4  NodeOrdinal (u32)
-                // +8  EngineAffinity (u32)
-                // +12 Flags (u32)
-                // +16 pPrivateDriverData (u32)
-                // +20 PrivateDriverDataSize (u32)
-                // +24 ClientHint (u32)
-                // +28 hContext (u32 OUT)
-                // +32 pCommandBuffer (u32 OUT)
-                // +36 CommandBufferSize (u32 OUT)
-                // +40 pAllocationList (u32 OUT)
-                // +44 AllocationListSize (u32 OUT)
-                // +48 pPatchLocationList (u32 OUT)
-                // +52 PatchLocationListSize (u32 OUT)
-                let hctx = alloc_wddm_handle();
-                let cmd_buf = alloc_low32_pages(65536, 0, PROT_READ | PROT_WRITE)
-                    .map(|ptr| ptr as u32)
-                    .unwrap_or(0);
-                let alloc_list = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
-                    .map(|ptr| ptr as u32)
-                    .unwrap_or(0);
-                let patch_list = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
-                    .map(|ptr| ptr as u32)
-                    .unwrap_or(0);
-                unsafe {
-                    ptr::copy_nonoverlapping(hctx.to_le_bytes().as_ptr(), p.add(28), 4);
-                    ptr::copy_nonoverlapping(cmd_buf.to_le_bytes().as_ptr(), p.add(32), 4);
-                    ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), p.add(36), 4);
-                    ptr::copy_nonoverlapping(alloc_list.to_le_bytes().as_ptr(), p.add(40), 4);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(44), 4);
-                    ptr::copy_nonoverlapping(patch_list.to_le_bytes().as_ptr(), p.add(48), 4);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(52), 4);
-                }
-                if trace {
-                    eprintln!("[glassbone-wddm] D3DKMTCreateContext -> hCtx=0x{hctx:x}");
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTCreateSynchronizationObject" | "D3DKMTCreateSynchronizationObject2" => {
-            if !p.is_null() {
-                let hsync = alloc_wddm_handle();
-                // hSyncObject is near the end; write at standard offset +52 (v1) or +84 (v2)
-                let off = if name.ends_with('2') { 84 } else { 52 };
-                unsafe {
-                    ptr::copy_nonoverlapping(hsync.to_le_bytes().as_ptr(), p.add(off), 4);
-                }
-                if trace {
-                    eprintln!("[glassbone-wddm] {name} -> hSync=0x{hsync:x}");
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCreateAllocation" | "D3DKMTCreateAllocation2" => {
-            if !p.is_null() {
-                let hres = alloc_wddm_handle();
-                unsafe {
-                    // +4 hResource (OUT)
-                    ptr::copy_nonoverlapping(hres.to_le_bytes().as_ptr(), p.add(4), 4);
-                    // +24 NumAllocations, +28 pAllocationInfo (each 32 bytes, +24 = hAllocation)
-                    let num_alloc = *(p.add(24) as *const u32) as usize;
-                    let info_va = *(p.add(28) as *const u32) as usize;
-                    if info_va != 0 {
-                        let stride = if name.ends_with('2') { 48 } else { 32 };
-                        for i in 0..num_alloc.min(64) {
-                            let halloc = alloc_wddm_handle();
-                            ptr::copy_nonoverlapping(
-                                halloc.to_le_bytes().as_ptr(),
-                                (info_va + i * stride + 24) as *mut u8,
-                                4,
-                            );
-                        }
-                    }
-                }
-                if trace {
-                    eprintln!("[glassbone-wddm] {name} -> hRes=0x{hres:x}");
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTWaitForVerticalBlankEvent" => {
-            let hwnd = get_tracked_present_hwnd();
-            if !crate::user32::wait_hwnd_vblank(hwnd) {
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCloseAdapter"
-        | "D3DKMTDestroyDevice"
-        | "D3DKMTDestroyContext"
-        | "D3DKMTDestroyAllocation"
-        | "D3DKMTDestroyAllocation2"
-        | "D3DKMTDestroySynchronizationObject"
-        | "D3DKMTCheckOcclusion"
-        | "D3DKMTCheckMonitorPowerState"
-        | "D3DKMTSetDisplayMode"
-        | "D3DKMTSetGammaRamp"
-        | "D3DKMTSetQueuedLimit"
-        | "D3DKMTSetContextSchedulingPriority"
-        | "D3DKMTGetContextSchedulingPriority"
-        | "D3DKMTGetDeviceState"
-        | "D3DKMTGetScanLine"
-        | "D3DKMTQueryStatistics"
-        | "D3DKMTQueryAllocationResidency"
-        | "D3DKMTUnlock"
-        | "D3DKMTUnlock2"
-        | "D3DKMTRender"
-        | "D3DKMTPresent"
-        | "D3DKMTMakeResident"
-        | "D3DKMTEvict"
-        | "D3DKMTCheckExclusiveOwnership"
-        | "D3DKMTReleaseProcessVidPnSourceOwners"
-        | "D3DKMTSetVidPnSourceOwner1"
-        | "D3DKMTQueryVidPnExclusiveOwnership"
-        | "D3DKMTSignalSynchronizationObject"
-        | "D3DKMTSignalSynchronizationObject2"
-        | "D3DKMTWaitForSynchronizationObject"
-        | "D3DKMTWaitForSynchronizationObject2"
-        | "D3DKMTWaitForSynchronizationObjectFromCpu"
-        | "D3DKMTSignalSynchronizationObjectFromCpu"
-        | "D3DKMTSharedPrimaryLockNotification"
-        | "D3DKMTSharedPrimaryUnLockNotification"
-        | "D3DKMTGetSharedPrimaryHandle"
-        | "D3DKMTInvalidateCache"
-        | "D3DKMTEscape"
-        | "D3DKMTSetAllocationPriority"
-        | "D3DKMTSetDisplayPrivateDriverFormat"
-        | "D3DKMTGetProperties"
-        | "D3DKMTSetProperties"
-        | "D3DKMTRegisterTrimNotification"
-        | "D3DKMTUnregisterTrimNotification"
-        | "D3DKMTConfigureSharedResource"
-        | "D3DKMTOfferAllocations"
-        | "D3DKMTReclaimAllocations"
-        | "D3DKMTReclaimAllocations2"
-        | "D3DKMTUpdateAllocationProperty" => STATUS_SUCCESS,
-        "D3DKMTCreateOverlay"
-        | "D3DKMTFlipOverlay"
-        | "D3DKMTUpdateOverlay"
-        | "D3DKMTDestroyOverlay"
-        | "D3DKMTGetOverlayState" => STATUS_NOT_SUPPORTED,
-        _ => {
-            if trace {
-                eprintln!(
-                    "[glassbone-wddm] unhandled {name}(0x{:x}) -> STATUS_SUCCESS",
-                    p as usize
-                );
-            }
-            STATUS_SUCCESS
-        }
-    };
-    if trace {
-        eprintln!("[glassbone-wddm] {name}(0x{:x}) -> 0x{st:08x}", p as usize);
-    }
-    st as u64
-}
-
-/* ---------------- Glassbone Clean-Room WDDM UMD (D3D9 DDI) ---------------- */
 
 fn fill_d3dcaps9(out: *mut u8, sz: usize) {
     if out.is_null() || sz < 304 {
@@ -1363,451 +720,125 @@ pub unsafe fn umd_adapter_cb_32(
     }
 }
 
-/* ---------------- 64-bit Win64 `gdi32!D3DKMT*` & `NtGdiDdDDI*` Kernel ABI ---------------- */
-
-fn dispatch_d3dkmt_64(name: &str, p: *mut u8) -> u32 {
-    let trace = crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0;
-    let st = match name {
-        "D3DKMTOpenAdapterFromHdc" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(16), 4);
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(20), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTOpenAdapterFromDeviceName" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(16), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTOpenAdapterFromGdiDisplayName" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(64), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(68), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(72), 4);
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(76), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTOpenAdapterFromLuid" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(8), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTEnumAdapters" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                unsafe {
-                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p, 4);
-                    ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), p.add(4), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_LO.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(ADAPTER_LUID_HI.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(16), 4);
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(20), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTEnumAdapters2" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let cap = unsafe { *(p as *const u32) };
-                let arr_ptr = unsafe { *(p.add(8) as *const *mut u8) };
-                unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p, 4) };
-                if !arr_ptr.is_null() && cap >= 1 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), arr_ptr, 4);
-                        ptr::copy_nonoverlapping(
-                            ADAPTER_LUID_LO.to_le_bytes().as_ptr(),
-                            arr_ptr.add(4),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(
-                            ADAPTER_LUID_HI.to_le_bytes().as_ptr(),
-                            arr_ptr.add(8),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), arr_ptr.add(12), 4);
-                        ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), arr_ptr.add(16), 4);
-                    }
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTEnumAdapters3" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let cap = unsafe { *(p.add(8) as *const u32) };
-                let arr_ptr = unsafe { *(p.add(16) as *const *mut u8) };
-                unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(8), 4) };
-                if !arr_ptr.is_null() && cap >= 1 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(ADAPTER_HANDLE.to_le_bytes().as_ptr(), arr_ptr, 4);
-                        ptr::copy_nonoverlapping(
-                            ADAPTER_LUID_LO.to_le_bytes().as_ptr(),
-                            arr_ptr.add(4),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(
-                            ADAPTER_LUID_HI.to_le_bytes().as_ptr(),
-                            arr_ptr.add(8),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), arr_ptr.add(12), 4);
-                        ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), arr_ptr.add(16), 4);
-                    }
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTQueryAdapterInfo" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let qtype = unsafe { *(p.add(4) as *const u32) };
-                let priv_ptr = unsafe { *(p.add(8) as *const *mut u8) };
-                let priv_sz = unsafe { *(p.add(16) as *const u32) };
-                handle_query_adapter_info(qtype, priv_ptr, priv_sz, false)
-            }
-        }
-        "D3DKMTGetDisplayModeList" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let list_ptr = unsafe { *(p.add(8) as *const *mut u8) };
-                let cap = unsafe { *(p.add(16) as *const u32) } as usize;
-                let modes = crate::runtime::host_display_modes();
-                let total = modes.len();
-                if list_ptr.is_null() {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            (total as u32).to_le_bytes().as_ptr(),
-                            p.add(16),
-                            4,
-                        )
-                    };
-                } else {
-                    let mut idx = 0usize;
-                    for &(w, h) in modes {
-                        if idx >= cap {
-                            break;
-                        }
-                        fill_display_mode(unsafe { list_ptr.add(idx * 44) }, w, h, 22);
-                        idx += 1;
-                    }
-                    unsafe {
-                        ptr::copy_nonoverlapping((idx as u32).to_le_bytes().as_ptr(), p.add(16), 4)
-                    };
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTGetMultisampleMethodList" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let list_ptr = unsafe { *(p.add(24) as *const *mut u32) };
-                let cap = unsafe { *(p.add(32) as *const u32) };
-                unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(32), 4) };
-                if !list_ptr.is_null() && cap >= 1 {
-                    unsafe {
-                        *list_ptr = 1;
-                        *list_ptr.add(1) = 1;
-                    }
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTCreateDevice" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let hdev = alloc_wddm_handle();
-                let hadapter = unsafe { *(p as *const u32) };
-                with_wddm(|st| {
-                    st.devices.insert(hdev, hadapter);
-                });
-                let cmd_buf = crate::runtime::heap_alloc(65536, true) as u64;
-                let alloc_list = crate::runtime::heap_alloc(4096, true) as u64;
-                let patch_list = crate::runtime::heap_alloc(4096, true) as u64;
-                unsafe {
-                    ptr::copy_nonoverlapping(hdev.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(cmd_buf.to_le_bytes().as_ptr(), p.add(16), 8);
-                    ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), p.add(24), 4);
-                    ptr::copy_nonoverlapping(alloc_list.to_le_bytes().as_ptr(), p.add(32), 8);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(40), 4);
-                    ptr::copy_nonoverlapping(patch_list.to_le_bytes().as_ptr(), p.add(48), 8);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(56), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTCreateContext" => {
-            if p.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                let hctx = alloc_wddm_handle();
-                let cmd_buf = crate::runtime::heap_alloc(65536, true) as u64;
-                let alloc_list = crate::runtime::heap_alloc(4096, true) as u64;
-                let patch_list = crate::runtime::heap_alloc(4096, true) as u64;
-                unsafe {
-                    ptr::copy_nonoverlapping(hctx.to_le_bytes().as_ptr(), p.add(32), 4);
-                    ptr::copy_nonoverlapping(cmd_buf.to_le_bytes().as_ptr(), p.add(40), 8);
-                    ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), p.add(48), 4);
-                    ptr::copy_nonoverlapping(alloc_list.to_le_bytes().as_ptr(), p.add(56), 8);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(64), 4);
-                    ptr::copy_nonoverlapping(patch_list.to_le_bytes().as_ptr(), p.add(72), 8);
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(80), 4);
-                }
-                STATUS_SUCCESS
-            }
-        }
-        "D3DKMTCreateContextVirtual" => {
-            if !p.is_null() {
-                let hctx = alloc_wddm_handle();
-                unsafe { ptr::copy_nonoverlapping(hctx.to_le_bytes().as_ptr(), p.add(32), 4) };
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCreatePagingQueue" => {
-            if !p.is_null() {
-                let hpq = alloc_wddm_handle();
-                let hsync = alloc_wddm_handle();
-                let fence_va = crate::runtime::heap_alloc(64, true) as u64;
-                unsafe {
-                    ptr::copy_nonoverlapping(hpq.to_le_bytes().as_ptr(), p.add(8), 4);
-                    ptr::copy_nonoverlapping(hsync.to_le_bytes().as_ptr(), p.add(12), 4);
-                    ptr::copy_nonoverlapping(fence_va.to_le_bytes().as_ptr(), p.add(16), 8);
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCreateSynchronizationObject" | "D3DKMTCreateSynchronizationObject2" => {
-            if !p.is_null() {
-                let hsync = alloc_wddm_handle();
-                let off = if name.ends_with('2') { 88 } else { 48 };
-                unsafe { ptr::copy_nonoverlapping(hsync.to_le_bytes().as_ptr(), p.add(off), 4) };
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCreateAllocation" | "D3DKMTCreateAllocation2" => {
-            if !p.is_null() {
-                let hres = alloc_wddm_handle();
-                unsafe {
-                    ptr::copy_nonoverlapping(hres.to_le_bytes().as_ptr(), p.add(4), 4);
-                    let num_alloc = *(p.add(44) as *const u32) as usize;
-                    let info_ptr = *(p.add(48) as *const *mut u8);
-                    if !info_ptr.is_null() {
-                        let stride = if name.ends_with('2') { 96 } else { 40 };
-                        for i in 0..num_alloc.min(64) {
-                            let halloc = alloc_wddm_handle();
-                            ptr::copy_nonoverlapping(
-                                halloc.to_le_bytes().as_ptr(),
-                                info_ptr.add(i * stride),
-                                4,
-                            );
-                        }
-                    }
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTQueryVideoMemoryInfo" => {
-            if !p.is_null() {
-                unsafe {
-                    let budget = 4u64 * 1024 * 1024 * 1024;
-                    ptr::copy_nonoverlapping(budget.to_le_bytes().as_ptr(), p.add(24), 8);
-                    ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), p.add(32), 8);
-                    ptr::copy_nonoverlapping(budget.to_le_bytes().as_ptr(), p.add(40), 8);
-                    ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), p.add(48), 8);
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTIsFeatureEnabled" => {
-            if !p.is_null() {
-                unsafe { ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(8), 4) };
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTPresent" => {
-            if !p.is_null() {
-                // D3DKMT_PRESENT (x64): +0 hContext/hDevice (4), +4 pad (4), +8 hWindow (8)
-                let hwnd = unsafe { *(p.add(8) as *const usize) };
-                record_present_hwnd(hwnd);
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCheckOcclusion" => {
-            if !p.is_null() {
-                // D3DKMT_CHECKOCCLUSION: +0 hWindow (8)
-                let hwnd = unsafe { *(p as *const usize) };
-                record_present_hwnd(hwnd);
-            }
-            STATUS_SUCCESS
-        }
-        "D3DKMTCreateOverlay"
-        | "D3DKMTFlipOverlay"
-        | "D3DKMTUpdateOverlay"
-        | "D3DKMTDestroyOverlay"
-        | "D3DKMTGetOverlayState" => STATUS_NOT_SUPPORTED,
-        _ => STATUS_SUCCESS,
-    };
-    if trace {
-        eprintln!(
-            "[glassbone-wddm64] {name}(0x{:x}) -> 0x{st:08x}",
-            p as usize
-        );
-    }
-    st
+// Hold sealed PE files for the lifetime of this loader. The kernel File
+// implementation delegates these two driver names to the PE loader.
+struct DriverImage {
+    name: &'static str,
+    build: fn() -> Vec<u8>,
+    file: OnceLock<Option<File>>,
 }
 
-/// Dispatch `win32u.dll` WDDM kernel syscalls (`NtGdiDdDDI*`, `NtDxgk*`, and
-/// `Nt*CompositionSurface*`) into Glassbone's 64-bit WDDM kernel ABI.
-#[allow(dead_code)]
-pub fn dispatch_nt_gdi_dddi(name: &str, args: &[u64; 11]) -> Option<i32> {
-    if let Some(suffix) = name.strip_prefix("NtGdiDdDDI") {
-        let kmt_name = format!("D3DKMT{suffix}");
-        return Some(dispatch_d3dkmt_64(&kmt_name, args[0] as *mut u8) as i32);
-    }
-    if let Some(suffix) = name.strip_prefix("NtDxgk") {
-        let kmt_name = format!("D3DKMT{suffix}");
-        return Some(dispatch_d3dkmt_64(&kmt_name, args[0] as *mut u8) as i32);
-    }
-    if name.starts_with("Nt") && name.contains("CompositionSurface") {
-        return Some(STATUS_SUCCESS as i32);
-    }
-    None
-}
+static DRIVER_IMAGES: [DriverImage; 2] = [
+    DriverImage {
+        name: "glassbone_umd32.dll",
+        build: build_glassbone_umd_pe32,
+        file: OnceLock::new(),
+    },
+    DriverImage {
+        name: "glassbone_umd64.dll",
+        build: build_glassbone_umd_pe64,
+        file: OnceLock::new(),
+    },
+];
 
-macro_rules! win64_d3dkmt_fn {
-    ($fn_name:ident, $kmt:expr) => {
-        unsafe extern "win64" fn $fn_name(p: *mut c_void) -> u32 {
-            let _g = SudGuard::enter();
-            dispatch_d3dkmt_64($kmt, p as *mut u8)
+impl DriverImage {
+    fn create(&self) -> Option<File> {
+        use std::io::Write;
+        unsafe extern "C" {
+            fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         }
-    };
-}
-
-win64_d3dkmt_fn!(win64_d3dkmt_open_hdc, "D3DKMTOpenAdapterFromHdc");
-win64_d3dkmt_fn!(win64_d3dkmt_open_devname, "D3DKMTOpenAdapterFromDeviceName");
-win64_d3dkmt_fn!(win64_d3dkmt_open_gdi, "D3DKMTOpenAdapterFromGdiDisplayName");
-win64_d3dkmt_fn!(win64_d3dkmt_open_luid, "D3DKMTOpenAdapterFromLuid");
-win64_d3dkmt_fn!(win64_d3dkmt_enum, "D3DKMTEnumAdapters");
-win64_d3dkmt_fn!(win64_d3dkmt_enum2, "D3DKMTEnumAdapters2");
-win64_d3dkmt_fn!(win64_d3dkmt_enum3, "D3DKMTEnumAdapters3");
-win64_d3dkmt_fn!(win64_d3dkmt_query_info, "D3DKMTQueryAdapterInfo");
-win64_d3dkmt_fn!(win64_d3dkmt_display_modes, "D3DKMTGetDisplayModeList");
-win64_d3dkmt_fn!(win64_d3dkmt_msaa_modes, "D3DKMTGetMultisampleMethodList");
-win64_d3dkmt_fn!(win64_d3dkmt_create_dev, "D3DKMTCreateDevice");
-win64_d3dkmt_fn!(win64_d3dkmt_create_ctx, "D3DKMTCreateContext");
-win64_d3dkmt_fn!(win64_d3dkmt_create_ctx_virt, "D3DKMTCreateContextVirtual");
-win64_d3dkmt_fn!(win64_d3dkmt_create_pq, "D3DKMTCreatePagingQueue");
-win64_d3dkmt_fn!(
-    win64_d3dkmt_create_sync,
-    "D3DKMTCreateSynchronizationObject"
-);
-win64_d3dkmt_fn!(
-    win64_d3dkmt_create_sync2,
-    "D3DKMTCreateSynchronizationObject2"
-);
-win64_d3dkmt_fn!(win64_d3dkmt_create_alloc, "D3DKMTCreateAllocation");
-win64_d3dkmt_fn!(win64_d3dkmt_create_alloc2, "D3DKMTCreateAllocation2");
-win64_d3dkmt_fn!(win64_d3dkmt_query_vmem, "D3DKMTQueryVideoMemoryInfo");
-win64_d3dkmt_fn!(win64_d3dkmt_is_feature_enabled, "D3DKMTIsFeatureEnabled");
-win64_d3dkmt_fn!(win64_d3dkmt_present, "D3DKMTPresent");
-win64_d3dkmt_fn!(win64_d3dkmt_check_occlusion, "D3DKMTCheckOcclusion");
-
-unsafe extern "win64" fn win64_d3dkmt_ok(_p: *mut c_void) -> u32 {
-    let _g = SudGuard::enter();
-    STATUS_SUCCESS
-}
-
-unsafe extern "win64" fn win64_d3dkmt_not_supported(_p: *mut c_void) -> u32 {
-    let _g = SudGuard::enter();
-    STATUS_NOT_SUPPORTED
-}
-
-unsafe extern "win64" fn win64_umd_notimpl(_p: *mut c_void) -> i32 {
-    let _g = SudGuard::enter();
-    E_NOTIMPL as i32
-}
-
-/// Resolve 64-bit `gdi32!D3DKMT*` and `glassbone_umd64.dll` exports for `bridge_pe.rs`.
-pub fn resolve_d3dkmt_shim(dll: &str, sym: &str) -> Option<u64> {
-    if dll.eq_ignore_ascii_case("glassbone_umd64.dll") {
-        let addr = match sym {
-            "OpenAdapter10_2" => crate::wddm_d3d11::umd_open_adapter_10_2 as *const () as usize,
-            "OpenAdapter10" => crate::wddm_d3d11::umd_open_adapter_10 as *const () as usize,
-            "OpenAdapter" | "OpenAdapter12" => win64_umd_notimpl as *const () as usize,
-            _ => return None,
-        };
-        return Some(addr as u64);
+        const MFD_CLOEXEC: u32 = 1;
+        const MFD_ALLOW_SEALING: u32 = 2;
+        const F_ADD_SEALS: i32 = 1033;
+        const SEAL_WRITE_GROW_SHRINK_AND_SEAL: i32 = 0x0f;
+        let fd =
+            unsafe { memfd_create(c"glassbone-umd".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+        if fd < 0 {
+            return None;
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&(self.build)()).ok()?;
+        if unsafe { fcntl(fd, F_ADD_SEALS, SEAL_WRITE_GROW_SHRINK_AND_SEAL) } != 0 {
+            return None;
+        }
+        Some(file)
     }
-    if !dll.eq_ignore_ascii_case("gdi32.dll") || !sym.starts_with("D3DKMT") {
-        return None;
+
+    fn path(&self) -> Option<PathBuf> {
+        let fd = self.file.get()?.as_ref()?.as_raw_fd();
+        Some(PathBuf::from(format!("/proc/self/fd/{fd}")))
     }
-    let addr = match sym {
-        "D3DKMTOpenAdapterFromHdc" => win64_d3dkmt_open_hdc as *const () as usize,
-        "D3DKMTOpenAdapterFromDeviceName" => win64_d3dkmt_open_devname as *const () as usize,
-        "D3DKMTOpenAdapterFromGdiDisplayName" => win64_d3dkmt_open_gdi as *const () as usize,
-        "D3DKMTOpenAdapterFromLuid" => win64_d3dkmt_open_luid as *const () as usize,
-        "D3DKMTEnumAdapters" => win64_d3dkmt_enum as *const () as usize,
-        "D3DKMTEnumAdapters2" => win64_d3dkmt_enum2 as *const () as usize,
-        "D3DKMTEnumAdapters3" => win64_d3dkmt_enum3 as *const () as usize,
-        "D3DKMTQueryAdapterInfo" => win64_d3dkmt_query_info as *const () as usize,
-        "D3DKMTGetDisplayModeList" => win64_d3dkmt_display_modes as *const () as usize,
-        "D3DKMTGetMultisampleMethodList" => win64_d3dkmt_msaa_modes as *const () as usize,
-        "D3DKMTCreateDevice" => win64_d3dkmt_create_dev as *const () as usize,
-        "D3DKMTCreateContext" => win64_d3dkmt_create_ctx as *const () as usize,
-        "D3DKMTCreateContextVirtual" => win64_d3dkmt_create_ctx_virt as *const () as usize,
-        "D3DKMTCreatePagingQueue" => win64_d3dkmt_create_pq as *const () as usize,
-        "D3DKMTCreateSynchronizationObject" => win64_d3dkmt_create_sync as *const () as usize,
-        "D3DKMTCreateSynchronizationObject2" => win64_d3dkmt_create_sync2 as *const () as usize,
-        "D3DKMTCreateAllocation" => win64_d3dkmt_create_alloc as *const () as usize,
-        "D3DKMTCreateAllocation2" => win64_d3dkmt_create_alloc2 as *const () as usize,
-        "D3DKMTQueryVideoMemoryInfo" => win64_d3dkmt_query_vmem as *const () as usize,
-        "D3DKMTIsFeatureEnabled" => win64_d3dkmt_is_feature_enabled as *const () as usize,
-        "D3DKMTPresent" => win64_d3dkmt_present as *const () as usize,
-        "D3DKMTCheckOcclusion" => win64_d3dkmt_check_occlusion as *const () as usize,
-        "D3DKMTCreateOverlay"
-        | "D3DKMTFlipOverlay"
-        | "D3DKMTUpdateOverlay"
-        | "D3DKMTDestroyOverlay"
-        | "D3DKMTGetOverlayState" => win64_d3dkmt_not_supported as *const () as usize,
-        _ => win64_d3dkmt_ok as *const () as usize,
-    };
-    Some(addr as u64)
+}
+
+pub fn driver_path(leaf: &str) -> Option<PathBuf> {
+    let driver = DRIVER_IMAGES.iter().find(|d| d.name == leaf)?;
+    driver.file.get_or_init(|| driver.create());
+    // A failed creation must not resolve a filesystem image under this name.
+    Some(
+        driver
+            .path()
+            .unwrap_or_else(|| PathBuf::from("/proc/self/fd/-1")),
+    )
+}
+
+pub fn driver_name(path: &Path) -> Option<&'static str> {
+    DRIVER_IMAGES
+        .iter()
+        .find(|d| d.path().as_deref() == Some(path))
+        .map(|d| d.name)
+}
+
+/// Only our reproducible WDDM templates may bind host entry points. Never
+/// interpret a third-party image's export names as a request for callbacks.
+pub fn bind_generated_driver(name: &str, raw: &[u8], mapped: &mut [u8]) -> Result<(), i32> {
+    const INVALID_IMAGE: i32 = 0xc000007b_u32 as i32;
+    match name {
+        "glassbone_umd64.dll" if raw == build_glassbone_umd_pe64() => {
+            let entries = [
+                crate::wddm_d3d11::umd_open_adapter_10 as *const () as usize,
+                crate::wddm_d3d11::umd_open_adapter_10_2 as *const () as usize,
+            ];
+            let slots = mapped.get_mut(0x1020..0x1060).ok_or(INVALID_IMAGE)?;
+            for (slot, entry) in slots.as_chunks_mut::<32>().0.iter_mut().zip(entries) {
+                slot[..2].copy_from_slice(&[0x48, 0xb8]);
+                slot[2..10].copy_from_slice(&entry.to_le_bytes());
+                slot[10..12].copy_from_slice(&[0xff, 0xe0]);
+            }
+        }
+        "glassbone_umd32.dll" if raw == build_glassbone_umd_pe32() => {
+            let slot = mapped.get_mut(0x1000..0x1010).ok_or(INVALID_IMAGE)?;
+            crate::wow64_bridge::bind_adapter(slot).ok_or(INVALID_IMAGE)?;
+        }
+        "glassbone_umd32.dll" | "glassbone_umd64.dll" => return Err(INVALID_IMAGE),
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_driver_files_are_sealed_and_process_local() {
+        use std::io::Write;
+        for image in &DRIVER_IMAGES {
+            let path = driver_path(image.name).unwrap();
+            assert_eq!(driver_name(&path), Some(image.name));
+            assert_eq!(std::fs::read(&path).unwrap(), (image.build)());
+            assert!(
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(b"x"))
+                    .is_err()
+            );
+            assert_eq!(driver_path(image.name).unwrap(), path);
+        }
+        assert!(driver_path("my_glassbone_umd64.dll").is_none());
+        assert!(driver_path("mmdevapi.dll").is_none());
+    }
 
     #[test]
     fn builds_valid_pe64_umd_with_open_adapter_exports() {
@@ -1826,7 +857,18 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(resolve_d3dkmt_shim("glassbone_umd64.dll", "OpenAdapter10_2").is_some());
-        assert!(resolve_d3dkmt_shim("gdi32.dll", "D3DKMTQueryAdapterInfo").is_some());
+        let original = mapped.clone();
+        bind_generated_driver("gdi32.dll", &pe, &mut mapped).unwrap();
+        assert_eq!(mapped, original);
+        let mut other = pe.clone();
+        other[0x400] ^= 1;
+        assert!(bind_generated_driver("glassbone_umd64.dll", &other, &mut mapped).is_err());
+        assert!(bind_generated_driver("glassbone_umd32.dll", &pe, &mut mapped).is_err());
+        assert!(bind_generated_driver("glassbone_umd64.dll", &pe, &mut [0; 32]).is_err());
+        assert_eq!(mapped, original);
+        bind_generated_driver("glassbone_umd64.dll", &pe, &mut mapped).unwrap();
+        assert_ne!(mapped[0x1020..0x1060], original[0x1020..0x1060]);
+        assert_eq!(mapped[..0x1020], original[..0x1020]);
+        assert_eq!(mapped[0x1060..], original[0x1060..]);
     }
 }

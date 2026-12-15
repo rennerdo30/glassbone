@@ -11,6 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Reject Windows user-mode replacements
+        run: |
+          python3 -m venv --without-pip "$RUNNER_TEMP/boundary"
+          "$RUNNER_TEMP/boundary/bin/python" tests/test_native_boundary.py
+
       - name: Install toolchain and kernel headers
         run: |
           sudo apt-get update

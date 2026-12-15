@@ -64,13 +64,13 @@ pub const NONE: &str = "none";
 pub const DLL_COUNT: &str = "{} DLLs";
 
 pub const CARD_GPU: &str = "Graphics & display";
-pub const CARD_GPU_SUB: &str = "Wayland, GPU, Mesa and the gbexec D3DKMT bridge";
+pub const CARD_GPU_SUB: &str = "Wayland, GPU, Mesa and Windows graphics drivers";
 pub const KV_SESSION: &str = "Session";
 pub const KV_GPU: &str = "GPU";
 pub const KV_RENDER: &str = "Render node";
 pub const KV_MESA: &str = "OpenGL / EGL";
 pub const KV_VULKAN: &str = "Vulkan";
-pub const KV_WDDM: &str = "WDDM bridge";
+pub const KV_WDDM: &str = "WDDM loader";
 pub const WDDM_READY: &str = "gbexec bridge → Wayland/GL/Vulkan";
 pub const WDDM_MISSING: &str = "gbexec not found";
 pub const NOT_FOUND: &str = "not found";
@@ -90,7 +90,7 @@ pub const ACT_LOGS: &str = "Open live logs";
 pub const WORKING: &str = "Working…";
 
 pub const CARD_RUN: &str = "Run a Windows program";
-pub const CARD_RUN_SUB: &str = "Any PE32/PE32+ .exe; 32-bit programs run through the WoW64 bridge";
+pub const CARD_RUN_SUB: &str = "PE32 and PE32+ programs require matching Windows components";
 pub const FIELD_EXE: &str = "Path to a Windows .exe";
 pub const FIELD_ARGS: &str = "Arguments (optional)";
 pub const BROWSE: &str = "Browse";

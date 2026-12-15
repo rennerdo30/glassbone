@@ -768,13 +768,16 @@ static HANDLE gb_ob_handle_value(size_t index, bool kernel)
 
 static long gb_ob_handle_index(HANDLE handle)
 {
-	u64 raw = (u64)(uintptr_t)handle;
+	/* The low two bits are caller-owned tags. Keep pseudo-handle and
+	 * kernel/user classification on the original value.
+	 */
+	u64 raw = (u64)(uintptr_t)handle & ~3ULL;
 	u64 v = raw & ~(GB_OB_KERNEL_HANDLE_EXT | GB_OB_KERNEL_HANDLE_BIT);
 
 	if (gb_ob_is_kernel_handle(handle))
-		return (v && !(v % GB_OB_HANDLE_STEP)) ? (long)(v / GB_OB_HANDLE_STEP) - 1 : -1;
+		return v ? (long)(v / GB_OB_HANDLE_STEP) - 1 : -1;
 	/* Process handles stay below 2^31 */
-	if (raw >> 31 || raw < GB_OB_USER_HANDLE_BASE || raw % GB_OB_HANDLE_STEP)
+	if (raw >> 31 || raw < GB_OB_USER_HANDLE_BASE)
 		return -1;
 	return (long)((raw - GB_OB_USER_HANDLE_BASE) / GB_OB_HANDLE_STEP);
 }
@@ -1157,7 +1160,7 @@ static NTSTATUS gb_ob_reserve_gbexec(struct gb_ob_handle_table *t, u64 *handle, 
 
 	if (*handle) {
 		at = gb_ob_handle_index((HANDLE)(uintptr_t)*handle);
-		if (at < 0 || gb_ob_is_kernel_handle((HANDLE)(uintptr_t)*handle))
+		if (at < 0 || (*handle & 3ULL) || gb_ob_is_kernel_handle((HANDLE)(uintptr_t)*handle))
 			return STATUS_INVALID_PARAMETER;
 	}
 	gb_ob_reference(gb_ob_gbexec_object);

@@ -544,6 +544,7 @@ static int __init glassbone_init(void)
 	int rc;
 
 	/* Before any Windows code runs */
+	gb_nt_init_boot_environment();
 	rc = gb_wfpu_init();
 	if (rc)
 		return rc;

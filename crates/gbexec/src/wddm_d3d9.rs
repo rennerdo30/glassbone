@@ -3,11 +3,10 @@
 //! Invoked directly by unmodified Microsoft Windows 11 `SysWOW64\d3d9.dll` through
 //! `CreateDevice` -> `D3DDDI_DEVICEFUNCS`. Compiles D3D9 SM 1.x/2.0/3.0 bytecode to
 //! GLSL 330 via `d3d9_shader` and executes hardware rendering on Linux Mesa EGL/OpenGL 4.3,
-//! presenting directly onto Glassbone's native Wayland `HWND`.
+//! using the WDDM device interface.
 
 use crate::d3d9_shader::{CompiledShader, compile_d3d9_shader};
 use crate::runtime::{PROT_READ, PROT_WRITE, alloc_low32_pages};
-use crate::user32::{get_primary_hwnd, present_hwnd_pixels};
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use std::collections::HashMap;
@@ -190,8 +189,6 @@ type FnGlClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
 type FnGlClearDepth = unsafe extern "C" fn(f64);
 type FnGlClearStencil = unsafe extern "C" fn(i32);
 type FnGlClear = unsafe extern "C" fn(u32);
-type FnGlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
-type FnGlFlush = unsafe extern "C" fn();
 type FnGlPixelStorei = unsafe extern "C" fn(u32, i32);
 type FnGlGenTextures = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteTextures = unsafe extern "C" fn(i32, *const u32);
@@ -266,8 +263,6 @@ struct GlBackend {
     clear_depth: FnGlClearDepth,
     clear_stencil: FnGlClearStencil,
     clear: FnGlClear,
-    read_pixels: FnGlReadPixels,
-    flush: FnGlFlush,
     pixel_store_i: FnGlPixelStorei,
     gen_textures: FnGlGenTextures,
     delete_textures: FnGlDeleteTextures,
@@ -447,8 +442,6 @@ impl GlBackend {
                 clear_depth: core::mem::transmute(gl_sym("glClearDepth")),
                 clear_stencil: core::mem::transmute(gl_sym("glClearStencil")),
                 clear: core::mem::transmute(gl_sym("glClear")),
-                read_pixels: core::mem::transmute(gl_sym("glReadPixels")),
-                flush: core::mem::transmute(gl_sym("glFlush")),
                 pixel_store_i: core::mem::transmute(gl_sym("glPixelStorei")),
                 gen_textures: core::mem::transmute(gl_sym("glGenTextures")),
                 delete_textures: core::mem::transmute(gl_sym("glDeleteTextures")),
@@ -718,9 +711,6 @@ struct D3dDevice {
     pshaders: HashMap<u32, CompiledShader>,
     programs: HashMap<(u32, u32), Option<LinkedProgram>>,
     queries: HashMap<u32, u32>,
-    readback_buf: Vec<u32>,
-    flip_buf: Vec<u32>,
-    present_frames: u64,
     draw_calls: u64,
     clear_calls: u64,
     shader_err_count: u32,
@@ -765,9 +755,6 @@ impl D3dDevice {
             pshaders: HashMap::new(),
             programs: HashMap::new(),
             queries: HashMap::new(),
-            readback_buf: Vec::new(),
-            flip_buf: Vec::new(),
-            present_frames: 0,
             draw_calls: 0,
             clear_calls: 0,
             shader_err_count: 0,
@@ -2299,85 +2286,9 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                 }
                 S_OK
             }
-            // 40: Present
-            40 => {
-                let p = a1 as *const u32;
-                let h_src = if p.is_null() { 0 } else { unsafe { *p } };
-                if ensure_gl(st).is_some()
-                    && let (Some(gl), Some(dev)) = (st.gl.as_mut(), st.devices.get_mut(&hdev))
-                {
-                    gl.ensure_current();
-                    dev.present_frames += 1;
-                    let src_h = if dev.resources.contains_key(&h_src) {
-                        h_src
-                    } else {
-                        dev.rt_handles[0]
-                    };
-                    let (w, h, tex) = if let Some(res) = dev.resources.get_mut(&src_h) {
-                        if res.gl_tex == 0 {
-                            sync_gl_texture(gl, res);
-                        }
-                        let (rw, rh) = res
-                            .subs
-                            .first()
-                            .map_or((1024, 768), |s| (s.width.max(1), s.height.max(1)));
-                        (rw, rh, res.gl_tex)
-                    } else {
-                        (1024, 768, 0)
-                    };
-                    if tex != 0 {
-                        let npx = (w as usize) * (h as usize);
-                        if dev.readback_buf.len() < npx {
-                            dev.readback_buf.resize(npx, 0);
-                            dev.flip_buf.resize(npx, 0);
-                        }
-                        unsafe {
-                            (gl.bind_fbo)(GL_FRAMEBUFFER, gl.read_fbo);
-                            (gl.fbo_tex_2d)(
-                                GL_FRAMEBUFFER,
-                                GL_COLOR_ATTACHMENT0,
-                                GL_TEXTURE_2D,
-                                tex,
-                                0,
-                            );
-                            (gl.flush)();
-                            (gl.read_pixels)(
-                                0,
-                                0,
-                                w as i32,
-                                h as i32,
-                                GL_BGRA,
-                                GL_UNSIGNED_BYTE,
-                                dev.readback_buf.as_mut_ptr() as *mut c_void,
-                            );
-                        }
-                        let mut nonblack = 0usize;
-                        for (dst, &src) in dev.flip_buf[..npx]
-                            .iter_mut()
-                            .zip(dev.readback_buf[..npx].iter())
-                        {
-                            let px = src | 0xFF00_0000;
-                            if (px & 0x00FF_FFFF) != 0 {
-                                nonblack += 1;
-                            }
-                            *dst = px;
-                        }
-                        let hwnd = get_primary_hwnd();
-                        if hwnd != 0 {
-                            present_hwnd_pixels(hwnd, w, h, &dev.flip_buf[..npx]);
-                        }
-                        if dev.present_frames <= 5 || dev.present_frames.is_multiple_of(60) {
-                            eprintln!(
-                                "[glassbone-d3d9] Present frame #{} ({w}x{h}, nonblack={nonblack}, draws={}, progs={}) -> HWND=0x{hwnd:x}",
-                                dev.present_frames,
-                                dev.draw_calls,
-                                dev.programs.len()
-                            );
-                        }
-                    }
-                }
-                S_OK
-            }
+            // Present requires a real D3D9 runtime callback and kernel allocation.
+            // Returning success here would count a draw that never reached a display.
+            40 => 0x8000_4001,
             // 42: CreateVertexShaderFunc
             42 => {
                 let p = a1 as *mut u32;

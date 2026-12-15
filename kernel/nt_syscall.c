@@ -17,6 +17,8 @@
 #include <linux/cpumask.h>
 #include <linux/string.h>
 #include <linux/bits.h>
+#include <linux/efi.h>
+#include <linux/uuid.h>
 
 #include "nt_abi.h"
 #include "nt_syscall.h"
@@ -486,40 +488,89 @@ static NTSTATUS sys_nt_close(struct gb_nt_process *proc, const u64 *a)
 	return STATUS_SUCCESS;
 }
 
+struct gb_boot_environment gb_boot_env __ro_after_init;
+
+void gb_nt_init_boot_environment(void)
+{
+	generate_random_guid(gb_boot_env.boot_id);
+	gb_boot_env.firmware = efi_enabled(EFI_BOOT) ? 2 : 1;
+}
+
+/* Shared by the native loader and direct system calls. Never report data
+ * for a class that the kernel does not implement. */
 static NTSTATUS sys_nt_query_system_info(const u64 *a)
 {
-	u32 info_class = (u32)a[0];
-	u64 buf_ptr = a[1];
-	u32 buf_len = (u32)a[2];
-	u64 ret_len_ptr = a[3];
+	u32 info_class = (u32)a[0], len = (u32)a[2], need;
+	void __user *out = (void __user *)(uintptr_t)a[1];
+	u32 __user *ret = (u32 __user *)(uintptr_t)a[3];
+	struct nt_system_basic_info info = { 0 };
+	unsigned int ncpus = min_t(unsigned int, num_online_cpus(), 64);
+	u64 numa[3] = { 0 }; /* HighestNodeNumber and padding, group 0 mask or bytes, group and padding */
+	const u32 write_policy[2] = { 0, 0 };
+	const u64 manufacturing[3] = { 0 }; /* options 0 and an empty UNICODE_STRING */
+	const u8 debugger[2] = { 0, 1 };
+	const u32 integrity[2] = { 8, 0 }; /* NT code integrity is not enforced. */
+	const void *data;
 
-	if (info_class == 0) { /* SystemBasicInformation */
-		struct nt_system_basic_info info;
-		u32 need = sizeof(info);
-		unsigned int ncpus = num_online_cpus();
-
-		if (ret_len_ptr &&
-		    copy_to_user((void __user *)(uintptr_t)ret_len_ptr, &need, sizeof(need)))
-			return STATUS_INVALID_PARAMETER;
-		if (buf_len < need)
-			return STATUS_BUFFER_TOO_SMALL;
-
-		memset(&info, 0, sizeof(info));
+	switch (info_class) {
+	case 0: /* SystemBasicInformation */
+	case 0x3e: /* SystemEmulationBasicInformation */
 		info.TimerResolution = 156250;
 		info.PageSize = PAGE_SIZE;
-		info.NumberOfPhysicalPages = (ULONG)totalram_pages();
+		info.NumberOfPhysicalPages = min_t(unsigned long, totalram_pages(), U32_MAX);
+		info.LowestPhysicalPageNumber = 1;
+		info.HighestPhysicalPageNumber = info.NumberOfPhysicalPages;
 		info.AllocationGranularity = 65536;
 		info.MinimumUserModeAddress = 0x10000ULL;
 		info.MaximumUserModeAddress = 0x00007FFFFFFEFFFFULL;
 		info.NumberOfProcessors = (CCHAR)ncpus;
-		info.ActiveProcessorsAffinityMask = (ncpus >= 64) ? ~0ULL : (BIT_ULL(ncpus) - 1ULL);
-
-		if (copy_to_user((void __user *)(uintptr_t)buf_ptr, &info, sizeof(info)))
-			return STATUS_INVALID_PARAMETER;
-		return STATUS_SUCCESS;
+		info.ActiveProcessorsAffinityMask = (ncpus == 64) ? ~0ULL : BIT_ULL(ncpus) - 1;
+		data = &info;
+		need = sizeof(info);
+		break;
+	case 0x23: /* SystemKernelDebuggerInformation */
+		data = debugger;
+		need = sizeof(debugger);
+		break;
+	case 0x37: /* SystemNumaProcessorMap */
+	case 0x3c: /* SystemNumaAvailableMemory */
+		/* The executive exposes one processor group in a single NUMA node.
+		 * A caller may request just the highest node number (four bytes).
+		 */
+		data = numa;
+		need = sizeof(u32);
+		if (info_class == 0x37 && len >= sizeof(numa)) {
+			numa[1] = ncpus == 64 ? ~0ULL : BIT_ULL(ncpus) - 1;
+			need = sizeof(numa);
+		} else if (info_class == 0x3c && len >= 2 * sizeof(u64)) {
+			numa[1] = (u64)si_mem_available() << PAGE_SHIFT;
+			need = 2 * sizeof(u64);
+		}
+		break;
+	case 0x5a: /* SystemBootEnvironmentInformation */
+		data = &gb_boot_env;
+		need = sizeof(gb_boot_env);
+		break;
+	case 0x9d: /* SystemManufacturingInformation: no factory profile */
+		data = manufacturing;
+		need = sizeof(manufacturing);
+		break;
+	case 0xc3: /* SystemWriteConstraintInformation: no write filter */
+		data = write_policy;
+		need = sizeof(write_policy);
+		break;
+	case 0x67: /* SystemCodeIntegrityInformation */
+		data = integrity;
+		need = sizeof(integrity);
+		break;
+	default:
+		return STATUS_INVALID_INFO_CLASS;
 	}
-
-	return STATUS_INVALID_INFO_CLASS;
+	if (ret && put_user(need, ret))
+		return STATUS_ACCESS_VIOLATION;
+	if (len < need)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	return copy_to_user(out, data, need) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
 static NTSTATUS sys_nt_query_perf_counter(const u64 *a)

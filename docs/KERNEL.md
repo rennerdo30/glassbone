@@ -1,5 +1,8 @@
 # One NT kernel: glassbone.ko
 
+> See [Native Windows execution](NATIVE.md) for the current boundary and acceptance
+> criteria. Earlier milestones describe their original test configurations.
+
 Owner decision (2026-12-12): all NT kernel state lives in `glassbone.ko`. Until now the
 kernel was split in two. `gbexec` emulated the executive per process in user space (handle
 table, events, tokens, registry, ALPC, WNF, I/O completion, sections, processes), sharing

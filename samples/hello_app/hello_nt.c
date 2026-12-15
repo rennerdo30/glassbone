@@ -164,6 +164,29 @@ uint32_t mainCRTStartup(void)
 	print_str(" phys_pages="); print_u64(sbi.NumberOfPhysicalPages);
 	print_str("\n");
 
+	{
+		uint64_t numa[3] = { 0 };
+		uint64_t boot[4] = { 0 }, again[4] = { 0 };
+		uint64_t profile[3] = { 0 };
+		if (st || ret_len != sizeof(sbi) || !sbi.NumberOfProcessors ||
+			NtQuerySystemInformation(0x37, numa, 3, &ret_len) != STATUS_INFO_LENGTH_MISMATCH ||
+			ret_len != 4 || NtQuerySystemInformation(0x37, numa, 4, &ret_len) ||
+			ret_len != 4 || NtQuerySystemInformation(0x37, numa, sizeof(numa), &ret_len) ||
+			ret_len != sizeof(numa) || numa[1] != sbi.ActiveProcessorsAffinityMask ||
+			NtQuerySystemInformation(0x3c, numa, sizeof(numa), &ret_len) || ret_len != 16 ||
+			NtQuerySystemInformation(0x5a, boot, sizeof(boot), &ret_len) || ret_len != sizeof(boot) ||
+			NtQuerySystemInformation(0x5a, again, sizeof(again), NULL) ||
+			!(boot[0] | boot[1]) || boot[0] != again[0] || boot[1] != again[1] ||
+			NtQuerySystemInformation(0x9d, NULL, 0, &ret_len) != STATUS_INFO_LENGTH_MISMATCH ||
+			ret_len != sizeof(profile) || NtQuerySystemInformation(0x9d, profile, ret_len, NULL) ||
+			NtQuerySystemInformation(0xffffffffU, numa, sizeof(numa), NULL) != STATUS_INVALID_INFO_CLASS) {
+			print_str("  FAIL: system information contract\n");
+			NtTerminateProcess((HANDLE)-1, 1);
+			return 1;
+		}
+		print_str("  PASS: system information sizes, topology, boot identity, unknown class\n");
+	}
+
 	st = NtQueryPerformanceCounter(&qpc, &qpf);
 	print_str("  NtQueryPerformanceCounter -> ticks="); print_u64((uint64_t)qpc);
 	print_str(" freq="); print_u64((uint64_t)qpf); print_str(" Hz\n");

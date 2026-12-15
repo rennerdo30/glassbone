@@ -36,7 +36,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod alpc;
 mod kernel_alpc;
 mod kernel_file;
 mod kernel_iocp;
@@ -551,89 +550,6 @@ pub fn find_image_for_addr(addr: u64) -> Option<(String, u64, u64)> {
         if addr >= *start && addr < *start + *sz {
             let short = path.rsplit('\\').next().unwrap_or(path).to_string();
             return Some((short, *start, *sz));
-        }
-    }
-    None
-}
-
-/// Look up an exported function address from an already-mapped Windows PE image
-/// (e.g. `crypt32.dll` -> `CertCreateCertificateContext`), matching the requested bitness.
-pub fn find_loaded_image_export(
-    dll_basename_lower: &str,
-    sym: &str,
-    want_pe32: bool,
-) -> Option<usize> {
-    let candidates: Vec<(u64, u64)> = {
-        let g = NT_STATE.lock().ok()?;
-        let st = g.as_ref()?;
-        st.image_ranges
-            .iter()
-            .filter(|(_, _, path)| {
-                path.rsplit(['\\', '/'])
-                    .next()
-                    .is_some_and(|b| b.eq_ignore_ascii_case(dll_basename_lower))
-            })
-            .map(|(start, sz, _)| (*start, *sz))
-            .collect()
-    };
-    let expected_magic: u16 = if want_pe32 { 0x010B } else { 0x020B };
-    for (base_u64, size_u64) in candidates {
-        let base = base_u64 as usize;
-        let size = size_u64 as usize;
-        if base == 0 || size < 0x100 {
-            continue;
-        }
-        let img = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
-        if img.get(0..2) != Some(b"MZ") {
-            continue;
-        }
-        let e_lfanew = u32::from_le_bytes(img.get(0x3C..0x40)?.try_into().ok()?) as usize;
-        if img.get(e_lfanew..e_lfanew + 4) != Some(b"PE\0\0") {
-            continue;
-        }
-        let opt_off = e_lfanew + 24;
-        let magic = u16::from_le_bytes(img.get(opt_off..opt_off + 2)?.try_into().ok()?);
-        if magic != expected_magic {
-            continue;
-        }
-        let dd_off = if want_pe32 {
-            opt_off + 96
-        } else {
-            opt_off + 112
-        };
-        let exp_rva = u32::from_le_bytes(img.get(dd_off..dd_off + 4)?.try_into().ok()?) as usize;
-        let exp_sz = u32::from_le_bytes(img.get(dd_off + 4..dd_off + 8)?.try_into().ok()?) as usize;
-        if exp_rva == 0 || exp_rva + 40 > size {
-            continue;
-        }
-        let num_names =
-            u32::from_le_bytes(img.get(exp_rva + 24..exp_rva + 28)?.try_into().ok()?) as usize;
-        let funcs_rva =
-            u32::from_le_bytes(img.get(exp_rva + 28..exp_rva + 32)?.try_into().ok()?) as usize;
-        let names_rva =
-            u32::from_le_bytes(img.get(exp_rva + 32..exp_rva + 36)?.try_into().ok()?) as usize;
-        let ords_rva =
-            u32::from_le_bytes(img.get(exp_rva + 36..exp_rva + 40)?.try_into().ok()?) as usize;
-        let sym_bytes = sym.as_bytes();
-        for i in 0..num_names {
-            let nrva_off = names_rva.checked_add(i * 4)?;
-            let nrva =
-                u32::from_le_bytes(img.get(nrva_off..nrva_off + 4)?.try_into().ok()?) as usize;
-            let tail = img.get(nrva..)?;
-            let max = tail.len().min(256);
-            let nul = tail[..max].iter().position(|&c| c == 0)?;
-            if &tail[..nul] == sym_bytes {
-                let ord_off = ords_rva.checked_add(i * 2)?;
-                let ord_idx =
-                    u16::from_le_bytes(img.get(ord_off..ord_off + 2)?.try_into().ok()?) as usize;
-                let fn_off = funcs_rva.checked_add(ord_idx * 4)?;
-                let fn_rva =
-                    u32::from_le_bytes(img.get(fn_off..fn_off + 4)?.try_into().ok()?) as usize;
-                if fn_rva == 0 || (fn_rva >= exp_rva && fn_rva < exp_rva + exp_sz) {
-                    return None;
-                }
-                return Some(base + fn_rva);
-            }
         }
     }
     None
@@ -1848,13 +1764,6 @@ enum NtObject {
         file_id: Arc<u32>,
         overlapped: bool,
     },
-    ScmAlpcPort {
-        iocp: Arc<Mutex<Option<(IocpQueue, u64)>>>,
-        pending_replies: AlpcPendingReplies,
-        start_sent: Arc<std::sync::atomic::AtomicBool>,
-    },
-    /// Cross-process ALPC port (connection, server or client communication port).
-    AlpcPort(Arc<alpc::AlpcPort>),
     NamedPipeRoot {
         dir_entries: Vec<String>,
         dir_cursor: usize,
@@ -1903,7 +1812,6 @@ impl NtObject {
             Self::IoCompletion { .. } => "IoCompletion",
             Self::WorkerFactory { .. } => "TpWorkerFactory",
             Self::WaitCompletionPacket { .. } => "WaitCompletionPacket",
-            Self::ScmAlpcPort { .. } | Self::AlpcPort(_) => "ALPC Port",
             Self::Process { .. } => "Process",
             Self::Thread { .. } => "Thread",
             Self::DebugObject { .. } => "DebugObject",
@@ -2006,16 +1914,6 @@ impl NtObject {
                 file_id: Arc::clone(file_id),
                 overlapped: *overlapped,
             },
-            Self::ScmAlpcPort {
-                iocp,
-                pending_replies,
-                start_sent,
-            } => Self::ScmAlpcPort {
-                iocp: Arc::clone(iocp),
-                pending_replies: Arc::clone(pending_replies),
-                start_sent: Arc::clone(start_sent),
-            },
-            Self::AlpcPort(p) => Self::AlpcPort(Arc::clone(p)),
             Self::NamedPipeRoot {
                 dir_entries,
                 dir_cursor,
@@ -2055,29 +1953,12 @@ type ThreadSyncPair = (
     Arc<(Mutex<bool>, Condvar)>,
 );
 
-#[derive(Clone)]
-struct ScmServiceEntry {
-    name: String,
-    display_name: String,
-    image_path: String,
-    service_type: u32,
-    start_type: u32,
-    current_state: u32, // 1=STOPPED, 4=RUNNING
-    pid: Option<u32>,
-}
-
 #[derive(Clone, Copy)]
 struct UserApc {
     routine: u64,
     arg1: u64,
     arg2: u64,
     arg3: u64,
-}
-
-#[derive(Clone)]
-enum ScmHandleKind {
-    Manager,
-    Service(String), // lowercase service name
 }
 
 #[inline]
@@ -2126,8 +2007,6 @@ struct NtState {
     named_sections: HashMap<String, u64>,
     mapped_views: HashMap<usize, usize>,
     image_ranges: Vec<(u64, u64, String)>,
-    csr_shared_base: u64,
-    csr_static_data_arr: u64,
     dbwin_buf: u64,
     dbwin_data_ready_h: u64,
     hive_software: Option<crate::regf::RegfHive>,
@@ -2160,11 +2039,6 @@ struct NtState {
     evpool_base: usize,
     remote_evpools: HashMap<u32, usize>,
     exported_fds: Vec<i32>,
-    scm_services: HashMap<String, ScmServiceEntry>,
-    scm_handles: HashMap<u32, ScmHandleKind>,
-    scm_next_id: u32,
-    scm_alpc_bindings: HashMap<u32, [u8; 16]>,
-    scm_alpc_next_ctx: u32,
     thread_exec_state: HashMap<u32, u32>,
     pipe_listeners: HashMap<PathBuf, std::sync::Weak<UnixPipeListener>>,
     pipe_modes: HashMap<u64, (u32, u32)>,
@@ -2230,29 +2104,6 @@ impl NtState {
         let crypto = "\\registry\\machine\\software\\microsoft\\cryptography";
         put_sz(&mut reg_values, crypto, "MachineGuid", &machine_guid);
 
-        // Register Glassbone's Linux-backed Network List Manager (netprofm OS service)
-        // provider for CLSID_NetworkListManager so unmodified combase.dll activates
-        // INetworkListManager backed by real Linux /proc/net/route + getifaddrs state.
-        let nlm_inproc = "\\registry\\machine\\software\\classes\\clsid\\{dcb00c01-570f-4a9b-8d69-199fdba5723b}\\inprocserver32";
-        put_sz(
-            &mut reg_values,
-            nlm_inproc,
-            "",
-            "C:\\Windows\\System32\\glassbone_nlm64.dll",
-        );
-        put_sz(&mut reg_values, nlm_inproc, "ThreadingModel", "Both");
-
-        // Register Glassbone's PipeWire/PulseAudio-backed Core Audio / WASAPI provider
-        // for CLSID_MMDeviceEnumerator so unmodified combase.dll activates IMMDeviceEnumerator.
-        let audio_inproc = "\\registry\\machine\\software\\classes\\clsid\\{bcde0395-e52f-467c-8e3d-c4579291692e}\\inprocserver32";
-        put_sz(
-            &mut reg_values,
-            audio_inproc,
-            "",
-            "C:\\Windows\\System32\\glassbone_audio64.dll",
-        );
-        put_sz(&mut reg_values, audio_inproc, "ThreadingModel", "Both");
-
         let profile_linux = user_reg_path()
             .parent()
             .map(|p| p.join("profile"))
@@ -2312,8 +2163,6 @@ impl NtState {
             named_sections: HashMap::new(),
             mapped_views: HashMap::new(),
             image_ranges: Vec::new(),
-            csr_shared_base: 0,
-            csr_static_data_arr: 0,
             dbwin_buf: 0,
             dbwin_data_ready_h: 0,
             hive_software: None,
@@ -2345,11 +2194,6 @@ impl NtState {
             evpool_base: 0,
             remote_evpools: HashMap::new(),
             exported_fds: Vec::new(),
-            scm_services: HashMap::new(),
-            scm_handles: HashMap::new(),
-            scm_next_id: 1,
-            scm_alpc_bindings: HashMap::new(),
-            scm_alpc_next_ctx: 0,
             thread_exec_state: HashMap::new(),
             pipe_listeners: HashMap::new(),
             pipe_modes: HashMap::new(),
@@ -2954,33 +2798,9 @@ fn resolve_windows_subpath(win_root: &Path, sub: &str) -> PathBuf {
 
 pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
     let raw_lc = raw.to_ascii_lowercase();
-    if raw_lc.ends_with("glassbone_umd32.dll") {
-        let p = PathBuf::from("/tmp/glassbone_umd32.dll");
-        if !p.exists() {
-            let _ = std::fs::write(&p, crate::d3dkmt::build_glassbone_umd_pe32());
-        }
-        return p;
-    }
-    if raw_lc.ends_with("glassbone_umd64.dll") {
-        let p = PathBuf::from("/tmp/glassbone_umd64.dll");
-        if !p.exists() {
-            let _ = std::fs::write(&p, crate::d3dkmt::build_glassbone_umd_pe64());
-        }
-        return p;
-    }
-    if raw_lc.ends_with("glassbone_nlm64.dll") {
-        let p = PathBuf::from("/tmp/glassbone_nlm64.dll");
-        if !p.exists() {
-            let _ = std::fs::write(&p, crate::ws2::build_glassbone_nlm_pe64());
-        }
-        return p;
-    }
-    if raw_lc.ends_with("glassbone_audio64.dll") {
-        let p = PathBuf::from("/tmp/glassbone_audio64.dll");
-        if !p.exists() {
-            let _ = std::fs::write(&p, crate::wasapi::build_glassbone_audio_pe64());
-        }
-        return p;
+    let leaf = raw_lc.rsplit(['/', '\\']).next().unwrap_or_default();
+    if let Some(path) = crate::d3dkmt::driver_path(leaf) {
+        return path;
     }
 
     if root_handle >= NT_HANDLE_BASE {
@@ -3340,26 +3160,6 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
                     }
                 });
             }
-            if !out_handle.is_null() {
-                unsafe { *out_handle = h };
-            }
-            write_iosb(iosb, STATUS_SUCCESS, 1);
-            return STATUS_SUCCESS;
-        }
-        // Built-in SCM control pipe (\??\pipe\ntsvcs or \??\pipe\net\NtControlPipe<N>)
-        // used by real Windows 11 sechost.dll!StartServiceCtrlDispatcherW.
-        let low_pipe = raw_name.to_ascii_lowercase();
-        if (low_pipe.ends_with("\\ntsvcs") || low_pipe.contains("ntcontrolpipe"))
-            && let Some(f) = open_builtin_scm_control_pipe(&raw_name)
-        {
-            let h = alloc_handle(NtObject::File {
-                file: Some(f),
-                path: sock_path,
-                is_dir: false,
-                dir_entries: Vec::new(),
-                dir_cursor: 0,
-                dir_scanned: false,
-            });
             if !out_handle.is_null() {
                 unsafe { *out_handle = h };
             }
@@ -5310,10 +5110,10 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
 
     if (alloc_attrs & SEC_IMAGE) != 0 && file_h != 0 {
         let image_src = if kernel_sync::is_kernel_handle(file_h) {
-            kernel_file::read_entire_file_and_name(file_h).map(|(raw, win_path)| {
-                let disp = win_path.clone();
-                (raw, win_path, disp)
-            })
+            match kernel_file::read_entire_file_and_name(file_h) {
+                Ok((raw, win_path)) => Some((raw, win_path.clone(), win_path)),
+                Err(status) => return status,
+            }
         } else if file_h >= NT_HANDLE_BASE {
             with_nt(|st| match st.handles.get(&file_h) {
                 Some(NtObject::File { path, .. }) => Some(path.clone()),
@@ -5321,6 +5121,10 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             })
             .and_then(|p| {
                 let raw = std::fs::read(&p).ok()?;
+                if let Some(name) = crate::d3dkmt::driver_name(&p) {
+                    let path = format!(r"\SystemRoot\System32\{name}");
+                    return Some((raw, path.clone(), path));
+                }
                 let win_path = format!(
                     "\\Device\\HarddiskVolume1\\{}",
                     p.to_string_lossy()
@@ -5333,9 +5137,10 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
         } else {
             None
         };
-        if let Some((raw, win_path, disp)) = image_src
-            && let Ok(meta) = glassbone_pe::validate_any(&raw)
-        {
+        if let Some((raw, win_path, disp)) = image_src {
+            let Ok(meta) = glassbone_pe::validate_any(&raw) else {
+                return 0xc000_007b_u32 as i32; // STATUS_INVALID_IMAGE_FORMAT
+            };
             // Reject PE images containing kernel-encrypted Warbird DRM code sections (`?g_Encry`),
             // which require proprietary ntoskrnl/clipsp kernel decryption (`NtQuerySystemInformation(0xB9)`).
             let mut has_warbird = false;
@@ -5369,7 +5174,7 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             }
             return STATUS_SUCCESS;
         }
-        return STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_HANDLE;
     }
 
     const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0000;
@@ -5540,43 +5345,14 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             unsafe { munmap(mapped, aligned) };
             return STATUS_INVALID_PARAMETER;
         }
-        if crate::bridge_pe::is_bridge_dll_name(&lower_base)
-            && crate::bridge_pe::patch_mapped_bridge_pe(&base_name, img, &meta)
-        {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-bridge] bridged real Windows '{}' ({}) -> Linux Wayland/GL/Vulkan/POSIX at 0x{:x}",
-                base_name,
-                if meta.is_pe32 { "PE32/WoW64" } else { "PE32+" },
-                mapped as u64
-            );
-        } else if !meta.is_pe32 && lower_base == "win32u.dll" {
+        // No Windows DLL gets rewritten. Only the two display drivers that this
+        // loader generates carry process-local entry points for the WDDM callbacks.
+        if let Err(status) = crate::d3dkmt::bind_generated_driver(&lower_base, &raw, img) {
+            unsafe { munmap(mapped, aligned) };
+            return status;
+        }
+        if !meta.is_pe32 && lower_base == "win32u.dll" {
             crate::scan_syscall_stubs("win32u.dll", img, &meta);
-        } else if !meta.is_pe32 && lower_base == "wow64cpu.dll" {
-            let n = crate::bridge_pe::patch_wow64cpu_linux_segments(img);
-            // Wire wow64cpu.dll's 32->64 Heaven's Gate stub (`push 0x33; push eax; call +0; ...`)
-            // into 32-bit SysWOW64\ntdll.dll!Wow64Transition.
-            let bop_pat: [u8; 8] = [0x6A, 0x33, 0x50, 0xE8, 0x00, 0x00, 0x00, 0x00];
-            let mut bop_va = 0u32;
-            for i in 0..img.len().saturating_sub(bop_pat.len()) {
-                if img[i..i + bop_pat.len()] == bop_pat {
-                    bop_va = (mapped as usize + i) as u32;
-                    break;
-                }
-            }
-            let trans_va = crate::runtime::NTDLL32_WOW64_TRANSITION_VA.load(Ordering::Acquire);
-            if bop_va != 0 && trans_va != 0 {
-                let pg = (trans_va as usize) & !4095;
-                unsafe {
-                    crate::runtime::mprotect(pg as *mut c_void, 4096, PROT_READ | PROT_WRITE);
-                    ptr::copy_nonoverlapping(bop_va.to_le_bytes().as_ptr(), trans_va as *mut u8, 4);
-                }
-            }
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-wow64] adapted wow64cpu.dll for Linux GDT/LDT ({n} seg patches, Wow64Transition=0x{bop_va:x}) @ 0x{:x}",
-                mapped as u64
-            );
         }
         // Apply per-section W^X protections (ntdll LdrpRelocateImage calls NtProtectVirtualMemory if needed)
         let num_pages = aligned / 4096;
@@ -7048,66 +6824,6 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
     let len = args[2] as usize;
     let ret_len = args[3] as *mut u32;
     match class {
-        0 | 0x3E => {
-            // SYSTEM_BASIC_INFORMATION / SystemEmulationBasicInformation (64 bytes on x64)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 64 };
-            }
-            if out.is_null() || len < 64 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe {
-                ptr::write_bytes(out, 0, 64);
-                ptr::copy_nonoverlapping(156_250u32.to_le_bytes().as_ptr(), out.add(0x04), 4); // TimerResolution
-                ptr::copy_nonoverlapping(4096u32.to_le_bytes().as_ptr(), out.add(0x08), 4); // PageSize
-                let phys_pages = crate::runtime::host_total_pages();
-                let ncpu = crate::runtime::host_cpu_count();
-                let mask = crate::runtime::host_cpu_affinity_mask();
-                ptr::copy_nonoverlapping(phys_pages.to_le_bytes().as_ptr(), out.add(0x0C), 4); // NumberOfPhysicalPages
-                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(0x10), 4); // LowestPhysicalPageNumber
-                ptr::copy_nonoverlapping(phys_pages.to_le_bytes().as_ptr(), out.add(0x14), 4); // HighestPhysicalPageNumber
-                ptr::copy_nonoverlapping(65536u32.to_le_bytes().as_ptr(), out.add(0x18), 4); // AllocationGranularity
-                ptr::copy_nonoverlapping(0x10000u64.to_le_bytes().as_ptr(), out.add(0x20), 8); // MinimumUserModeAddress
-                ptr::copy_nonoverlapping(
-                    0x7FFF_FFFE_FFFFu64.to_le_bytes().as_ptr(),
-                    out.add(0x28),
-                    8,
-                ); // MaximumUserModeAddress
-                ptr::copy_nonoverlapping(mask.to_le_bytes().as_ptr(), out.add(0x30), 8); // ActiveProcessorsAffinityMask
-                *out.add(0x38) = ncpu as u8; // NumberOfProcessors
-            }
-            STATUS_SUCCESS
-        }
-        0x23 => {
-            // SystemKernelDebuggerInformation (2 bytes):
-            // byte 0 = KernelDebuggerEnabled (0), byte 1 = KernelDebuggerNotPresent (1)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 2 };
-            }
-            if out.is_null() || len < 2 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe {
-                *out = 0;
-                *out.add(1) = 1;
-            }
-            STATUS_SUCCESS
-        }
-        0x67 => {
-            // SystemCodeIntegrityInformation (8 bytes):
-            // +0x00 Length = 8, +0x04 CodeIntegrityOptions = CODEINTEGRITY_OPTION_ENABLED (0x01)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 8 };
-            }
-            if out.is_null() || len < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(8u32.to_le_bytes().as_ptr(), out, 4);
-                ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out.add(4), 4);
-            }
-            STATUS_SUCCESS
-        }
         1 => {
             // SystemProcessorInformation (12 bytes)
             if !ret_len.is_null() {
@@ -7366,16 +7082,9 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        0xB9 => STATUS_INVALID_INFO_CLASS, // SystemWarbird encrypted code-block decrypt (unsupported)
-        _ => {
-            if !out.is_null() && len > 0 {
-                unsafe { ptr::write_bytes(out, 0, len.min(64)) };
-            }
-            if !ret_len.is_null() {
-                unsafe { *ret_len = len.min(64) as u32 };
-            }
-            STATUS_SUCCESS
-        }
+        // Basic, emulation, debugger and code-integrity information are shared
+        // with raw callers. Unknown classes must not look like zeroed successes.
+        _ => invoke_kernel_nt_syscall(glassbone_uapi::NT_SSN_QUERY_SYSTEM_INFORMATION, *args),
     }
 }
 
@@ -8888,168 +8597,6 @@ fn nt_alert_by_tid(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
-fn ensure_csr_shared_section() -> (u64, u64) {
-    with_nt(|st| {
-        if st.csr_shared_base != 0 {
-            return (st.csr_shared_base, st.csr_static_data_arr);
-        }
-        let mem = crate::runtime::alloc_low32_pages(64 * 1024, 0, PROT_READ | PROT_WRITE)
-            .map(|p| p as *mut c_void)
-            .unwrap_or(MAP_FAILED);
-        if mem == MAP_FAILED {
-            return (0, 0);
-        }
-        let base = mem as *mut u8;
-        // Layout inside 64KB CSR shared section:
-        // +0x0000: PVOID ReadOnlyStaticServerData[8] (index 1 = BASE_STATIC_SERVER_DATA)
-        // +0x0100: BASE_STATIC_SERVER_DATA
-        // +0x1000..: UTF-16LE strings
-        let arr_ptr = base as u64;
-        let bssd = unsafe { base.add(0x100) };
-        unsafe {
-            let wu64 = |p: *mut u8, off: usize, v: u64| {
-                ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 8);
-            };
-            let wu16 = |p: *mut u8, off: usize, v: u16| {
-                ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 2);
-            };
-            wu64(base, 0x08, bssd as u64); // ReadOnlyStaticServerData[1] = BASE_STATIC_SERVER_DATA
-
-            let write_us = |dst_off: usize, str_off: usize, txt: &str| {
-                let units: Vec<u16> = txt.encode_utf16().chain(core::iter::once(0)).collect();
-                let sbuf = base.add(str_off) as *mut u16;
-                for (i, &u) in units.iter().enumerate() {
-                    *sbuf.add(i) = u;
-                }
-                wu16(bssd, dst_off, ((units.len() - 1) * 2) as u16);
-                wu16(bssd, dst_off + 2, (units.len() * 2) as u16);
-                wu64(bssd, dst_off + 8, sbuf as u64);
-            };
-            write_us(0x00, 0x1000, "C:\\Windows"); // WindowsDirectory
-            write_us(0x10, 0x1200, "C:\\Windows\\System32"); // WindowsSystemDirectory
-            write_us(0x20, 0x1400, "\\Sessions\\1\\BaseNamedObjects"); // NamedObjectDirectory
-            write_us(0x30, 0x1600, "C:\\Windows\\SysWOW64"); // WindowsSys32x86Directory
-            // BSSD+0x170: kernel32!BaseDllInitialize relocates this pointer (via +0x9e8) into a
-            // global read during CreateProcess/CheckElevationEnabled; point it to a valid zeroed
-            // block inside the CSR shared section so 32-bit/64-bit kernel32 never dereferences NULL.
-            wu64(bssd, 0x170, (base as u64) + 0x1800);
-            // Windows 11 KernelBase relocates BSSD UNICODE_STRING buffers by
-            // (bssd - bssd[0x9e8] - PEB[0x380] + PEB[0x88]), so store bssd at +0x9e8 -> delta == 0!
-            wu64(bssd, 0x9E8, bssd as u64);
-            // Also populate 32-bit ReadOnlyStaticServerData32[8] at base + 0x2000 for WoW64 PEB32
-            let arr32 = base.add(0x2000);
-            ptr::copy_nonoverlapping((bssd as u32).to_le_bytes().as_ptr(), arr32.add(4), 4);
-        }
-        // Also populate PEB->ReadOnlySharedMemoryBase (+0x88), ReadOnlyStaticServerData (+0x98),
-        // and CsrServerReadOnlySharedMemoryBase (+0x380)
-        let peb = PEB_ADDRESS.load(Ordering::Acquire) as *mut u8;
-        if !peb.is_null() {
-            unsafe {
-                ptr::copy_nonoverlapping(arr_ptr.to_le_bytes().as_ptr(), peb.add(0x88), 8);
-                ptr::copy_nonoverlapping(arr_ptr.to_le_bytes().as_ptr(), peb.add(0x98), 8);
-                ptr::copy_nonoverlapping(arr_ptr.to_le_bytes().as_ptr(), peb.add(0x380), 8);
-            }
-        }
-        let peb32 = PEB32_ADDRESS.load(Ordering::Acquire) as *mut u8;
-        if !peb32.is_null() {
-            let arr32_u32 = (arr_ptr + 0x2000) as u32;
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    (arr_ptr as u32).to_le_bytes().as_ptr(),
-                    peb32.add(0x4C),
-                    4,
-                );
-                ptr::copy_nonoverlapping(arr32_u32.to_le_bytes().as_ptr(), peb32.add(0x54), 4);
-                // Note: PEB32+0x250..0x25C is TppWorkerListLock/TppWorkerListHead — do NOT overwrite it!
-                ptr::copy_nonoverlapping(
-                    (arr_ptr as u32).to_le_bytes().as_ptr(),
-                    peb32.add(0x260),
-                    4,
-                );
-            }
-        }
-        st.csr_shared_base = arr_ptr;
-        st.csr_static_data_arr = arr_ptr;
-        (arr_ptr, arr_ptr)
-    })
-}
-
-fn nt_connect_port(args: &[u64; 11], secure: bool) -> i32 {
-    let out_port = args[0] as *mut u64;
-    let client_view = args[3] as *mut u8;
-    let server_view = (if secure { args[5] } else { args[4] }) as *mut u8;
-    let max_msg_len = (if secure { args[6] } else { args[5] }) as *mut u32;
-    let conn_info = (if secure { args[7] } else { args[6] }) as *mut u8;
-
-    let (csr_base, csr_static) = ensure_csr_shared_section();
-
-    // Map the client's PORT_VIEW buffer so CsrCaptureMessageBuffer works cleanly
-    if !client_view.is_null() {
-        let mut sz_b = [0u8; 8];
-        unsafe { ptr::copy_nonoverlapping(client_view.add(0x18), sz_b.as_mut_ptr(), 8) };
-        let view_sz = (u64::from_le_bytes(sz_b) as usize).clamp(4096, 1024 * 1024);
-        let mapped = crate::runtime::alloc_low32_pages(view_sz, 0, PROT_READ | PROT_WRITE)
-            .map(|p| p as *mut c_void)
-            .unwrap_or(MAP_FAILED);
-        if mapped != MAP_FAILED {
-            let addr = mapped as u64;
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    (view_sz as u64).to_le_bytes().as_ptr(),
-                    client_view.add(0x18),
-                    8,
-                );
-                ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), client_view.add(0x20), 8);
-                ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), client_view.add(0x28), 8);
-            }
-        }
-    }
-    if !server_view.is_null() {
-        unsafe {
-            ptr::copy_nonoverlapping(
-                (64u64 * 1024).to_le_bytes().as_ptr(),
-                server_view.add(0x08),
-                8,
-            );
-            ptr::copy_nonoverlapping(csr_base.to_le_bytes().as_ptr(), server_view.add(0x10), 8);
-        }
-    }
-    if !max_msg_len.is_null() {
-        unsafe { *max_msg_len = 0x200 };
-    }
-    if !conn_info.is_null() && csr_base != 0 {
-        // CSR_API_CONNECTINFO (Windows 11 x64):
-        // +0x00: SharedSectionBase, +0x08: SharedStaticServerData, +0x10: SharedSectionHeap
-        unsafe {
-            ptr::copy_nonoverlapping(csr_base.to_le_bytes().as_ptr(), conn_info, 8);
-            ptr::copy_nonoverlapping(csr_static.to_le_bytes().as_ptr(), conn_info.add(0x08), 8);
-            ptr::copy_nonoverlapping(csr_base.to_le_bytes().as_ptr(), conn_info.add(0x10), 8);
-            ptr::copy_nonoverlapping(csr_base.to_le_bytes().as_ptr(), conn_info.add(0x18), 8);
-        }
-    }
-    let port_h = alloc_handle(NtObject::Directory);
-    if !out_port.is_null() {
-        unsafe { *out_port = port_h };
-    }
-    STATUS_SUCCESS
-}
-
-fn nt_request_wait_reply_port(args: &[u64; 11]) -> i32 {
-    let req = args[1] as *const u8;
-    let rep = args[2] as *mut u8;
-    if !req.is_null() && !rep.is_null() && req != rep {
-        // Copy 40-byte PORT_MESSAGE header + zero ReturnValue at +0x38
-        unsafe {
-            ptr::copy_nonoverlapping(req, rep, 40);
-            ptr::write_bytes(rep.add(40), 0, 32);
-        }
-    } else if !rep.is_null() {
-        // In-place CSR_API_MSG: clear ReturnValue at +0x38 (x64 PORT_MESSAGE is 0x28 + ApiNumber/etc)
-        unsafe { ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), rep.add(0x38), 4) };
-    }
-    STATUS_SUCCESS
-}
-
 fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     let class = args[1] as u32;
     let info = args[2] as *mut u8;
@@ -9554,126 +9101,6 @@ fn parse_windows_cmdline(cmdline: &str) -> Vec<String> {
     args
 }
 
-pub fn map_section_for_dib(sec_h: u64, offset: usize, bytes: usize) -> Option<*mut c_void> {
-    if sec_h == 0 || bytes == 0 {
-        return None;
-    }
-    ensure_remote_handle_imported(sec_h);
-    let info = with_nt(|st| match st.handles.get(&sec_h) {
-        Some(NtObject::Section {
-            fd: Some(fd),
-            size,
-            readonly,
-            ..
-        }) => Some((*fd, *size, *readonly)),
-        _ => None,
-    })?;
-    let (fd, sec_sz, readonly) = info;
-    let map_len = ((bytes.max(4096)) + 4095) & !4095;
-    if !readonly && offset.saturating_add(map_len) > sec_sz {
-        let _ = unsafe { syscall(SYS_FTRUNCATE, fd, offset.saturating_add(map_len)) };
-    }
-    let page_off = offset & !4095;
-    let delta = offset - page_off;
-    let prot = if readonly {
-        PROT_READ
-    } else {
-        PROT_READ | PROT_WRITE
-    };
-    let mapped = unsafe {
-        mmap(
-            ptr::null_mut(),
-            map_len + delta,
-            prot,
-            MAP_SHARED,
-            fd,
-            page_off as i64,
-        )
-    };
-    if mapped == MAP_FAILED {
-        None
-    } else {
-        Some(unsafe { (mapped as *mut u8).add(delta) as *mut c_void })
-    }
-}
-
-pub fn poll_nt_handles_ready(handles: &[u64]) -> Option<usize> {
-    let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
-    for (idx, &h) in handles.iter().enumerate() {
-        if kernel_sync::is_kernel_handle(h) {
-            if kernel_sync::try_wait_single(h) {
-                return Some(idx);
-            }
-            continue;
-        }
-        ensure_remote_handle_imported(h);
-        let ready = with_nt(|st| match st.handles.get(&h) {
-            Some(NtObject::Event {
-                state,
-                manual_reset,
-                shm_ptr,
-            }) => {
-                if *shm_ptr != 0 {
-                    shm_event_try_consume(*shm_ptr, *manual_reset)
-                } else if let Ok(mut g) = state.0.lock() {
-                    if *g {
-                        if !*manual_reset {
-                            *g = false;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-            Some(NtObject::Mutant { state, shm_ptr }) => {
-                if *shm_ptr != 0 {
-                    shm_mutant_try_acquire(*shm_ptr, cur_tid, true)
-                } else if let Ok(mut g) = state.0.lock() {
-                    if g.1 == 0 || g.0 == cur_tid {
-                        g.0 = cur_tid;
-                        g.1 += 1;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-            Some(NtObject::Semaphore { state }) => {
-                if let Ok(mut g) = state.0.lock() {
-                    if g.0 > 0 {
-                        g.0 -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-            Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
-            Some(NtObject::Process { child, pid }) => {
-                if let Ok(mut g) = child.lock()
-                    && let Some(c) = g.as_mut()
-                {
-                    matches!(c.try_wait(), Ok(Some(_)))
-                } else {
-                    !pid_is_alive_non_zombie(*pid)
-                }
-            }
-            _ => false,
-        });
-        if ready {
-            return Some(idx);
-        }
-    }
-    None
-}
-
 pub fn init_inherited_handles() {
     let Ok(spec) = std::env::var("GLASSBONE_INHERIT_HANDLES") else {
         return;
@@ -9856,11 +9283,6 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     }
 
     let linux_exe = nt_path_to_linux(0, &image_nt);
-    let lower_exe = linux_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
@@ -9872,9 +9294,6 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         );
     }
 
-    if lower_exe == "werfault.exe" || lower_exe == "werfaultsecure.exe" {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    }
     if !linux_exe.is_file() {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
@@ -10385,8 +9804,6 @@ fn run_worker_factory_deferred_work(deferred: u64) {
     a[2] = msg;
     let st = if kernel_alpc::is_available() && kernel_sync::is_kernel_handle(port) {
         kernel_alpc::send_wait_receive(&a)
-    } else if alpc::is_port(port) {
-        alpc::send_wait_receive(&a)
     } else {
         return;
     };
@@ -10499,11 +9916,6 @@ pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
 }
 
 fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
-    if !crate::runtime::kernel_win32k_active()
-        && let Some(st) = crate::d3dkmt::dispatch_nt_gdi_dddi(name, args)
-    {
-        return st;
-    }
     if kernel_security::routes(name, args) {
         return kernel_security::call(name, args);
     }
@@ -10709,22 +10121,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     }
                     return STATUS_SUCCESS;
                 }
-            }
-            if lower.contains("sharedsection") {
-                let (csr_base, _) = ensure_csr_shared_section();
-                let h = alloc_handle(NtObject::Section {
-                    fd: None,
-                    size: 64 * 1024,
-                    readonly: false,
-                    fixed_base: csr_base,
-                });
-                with_nt(|st| {
-                    st.named_sections.insert(lower, h);
-                });
-                if !out_h.is_null() {
-                    unsafe { *out_h = h };
-                }
-                return STATUS_SUCCESS;
             }
             // Cross-process named sections backed by /dev/shm/gb_ntsec_*
             let mut shm = String::from("/dev/shm/gb_ntsec_");
@@ -11128,7 +10524,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let h = args[0];
             let out_iosb = args[1] as *mut IoStatusBlock;
             IocpAsyncReactor::global().cancel_handle(h, None, true);
-            crate::ws2::cancel_socket_io(h as i32, None);
             write_iosb(out_iosb, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
@@ -11141,7 +10536,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             };
             let out_iosb = args[2] as *mut IoStatusBlock;
             IocpAsyncReactor::global().cancel_handle(h, target_iosb, true);
-            crate::ws2::cancel_socket_io(h as i32, target_iosb);
             write_iosb(out_iosb, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
@@ -14780,7 +14174,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
             set_remote_thread_ctx64(tid, src, req_flags)
         }
-        "NtSetSystemInformation" | "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
+        "NtSetSystemInformation" => crate::runtime::kernel_service(name)
+            .map_or(STATUS_INVALID_INFO_CLASS, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            }),
+        "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
         "NtQuerySecurityPolicy" => {
             if diag_net_on() || TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let pol = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
@@ -14847,8 +14245,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let flags = args[6] as u32;
             let attr_list = args[10] as *const u8;
             let suspended = (flags & 1) != 0;
-            if let Some((_w32_h, tid)) = crate::runtime::spawn_win32_thread(start, param, suspended)
-            {
+            if let Some(tid) = crate::runtime::spawn_win32_thread(start, param, suspended) {
                 let (done, gate) = with_nt(|st| {
                     st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
                         (
@@ -15086,9 +14483,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             Some(id) => crate::runtime::kernel_service_call(id, args),
             None => STATUS_NOT_IMPLEMENTED,
         },
-        "NtConnectPort" => nt_connect_port(args, false),
-        "NtSecureConnectPort" => nt_connect_port(args, true),
-        "NtRequestWaitReplyPort" => nt_request_wait_reply_port(args),
+        // Unhandled port calls may never manufacture a client, server, or reply.
+        "NtConnectPort" | "NtSecureConnectPort" | "NtRequestWaitReplyPort" => {
+            STATUS_NOT_IMPLEMENTED
+        }
+        n if n.starts_with("NtAlpc") => STATUS_NOT_IMPLEMENTED,
         "NtInitializeNlsFiles" => {
             let out_base = args[0] as *mut u64;
             let out_lcid = args[1] as *mut u32;
@@ -15161,222 +14560,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtUnloadDriver" => {
             let svc_path = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
             unload_driver_by_service_path(&svc_path)
-        }
-        "NtAlpcConnectPort" => {
-            let out_port = args[0] as *mut u64;
-            let name = read_unicode_string(args[1] as *const UnicodeString)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if name.contains("apiport") || name.contains("sbapiport") {
-                let h = alloc_handle(NtObject::Directory);
-                if !out_port.is_null() {
-                    unsafe { *out_port = h };
-                }
-                STATUS_SUCCESS
-            } else if name.contains("ntsvcs") {
-                // A real services.exe owns \RPC Control\ntsvcs when it runs; the built-in
-                // SCM (debt) only stands in when there is none.
-                if let Some(st) = alpc::connect_port(args) {
-                    return st;
-                }
-                let h = alloc_handle(NtObject::ScmAlpcPort {
-                    iocp: Arc::new(Mutex::new(None)),
-                    pending_replies: Arc::new(Mutex::new(VecDeque::new())),
-                    start_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                });
-                if !out_port.is_null() {
-                    unsafe { *out_port = h };
-                }
-                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-scm] NtAlpcConnectPort('{name}') -> handle={h:#x}"
-                    );
-                }
-                STATUS_SUCCESS
-            } else if let Some(st) = alpc::connect_port(args) {
-                st
-            } else {
-                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-alpc] NtAlpcConnectPort('{name}') -> NOT_FOUND"
-                    );
-                }
-                STATUS_OBJECT_NAME_NOT_FOUND
-            }
-        }
-        "NtAlpcConnectPortEx" => {
-            let out_port = args[0] as *mut u64;
-            let (_, raw) = read_obj_attr_path(args[1] as *const ObjectAttributes);
-            let name = raw.to_ascii_lowercase();
-            if name.contains("apiport") || name.contains("sbapiport") {
-                let h = alloc_handle(NtObject::Directory);
-                if !out_port.is_null() {
-                    unsafe { *out_port = h };
-                }
-                STATUS_SUCCESS
-            } else if name.contains("ntsvcs") {
-                // Real services.exe first; the built-in SCM (debt) only without one.
-                if let Some(st) = alpc::connect_port_ex(args) {
-                    return st;
-                }
-                let h = alloc_handle(NtObject::ScmAlpcPort {
-                    iocp: Arc::new(Mutex::new(None)),
-                    pending_replies: Arc::new(Mutex::new(VecDeque::new())),
-                    start_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                });
-                if !out_port.is_null() {
-                    unsafe { *out_port = h };
-                }
-                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-scm] NtAlpcConnectPortEx('{name}') -> handle={h:#x}"
-                    );
-                }
-                STATUS_SUCCESS
-            } else if let Some(st) = alpc::connect_port_ex(args) {
-                st
-            } else {
-                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-alpc] NtAlpcConnectPortEx('{name}') -> NOT_FOUND"
-                    );
-                }
-                STATUS_OBJECT_NAME_NOT_FOUND
-            }
-        }
-        "NtAlpcCreatePort" => alpc::create_port(args),
-        "NtAlpcAcceptConnectPort" => alpc::accept_connect_port(args),
-        "NtAlpcCreatePortSection" => alpc::create_port_section(args),
-        "NtAlpcCreateSectionView" => alpc::create_section_view(args),
-        "NtAlpcCreateSecurityContext" => alpc::create_security_context(args),
-        "NtAlpcOpenSenderProcess" => alpc::open_sender_process(args),
-        "NtAlpcOpenSenderThread" => alpc::open_sender_thread(args),
-        "NtAlpcQueryInformationMessage" => alpc::query_information_message(args),
-        "NtAlpcDeleteSecurityContext"
-        | "NtAlpcRevokeSecurityContext"
-        | "NtAlpcImpersonateClientOfPort"
-        | "NtAlpcImpersonateClientContainerOfPort"
-        | "NtAlpcCancelMessage" => STATUS_SUCCESS,
-        "NtAlpcCreateResourceReserve" => {
-            // NtAlpcCreateResourceReserve(PortHandle, Flags, MessageSize, ResourceId)
-            static NEXT_ALPC_RES: AtomicU64 = AtomicU64::new(0x100);
-            let out_id = args[3] as *mut u64;
-            if !out_id.is_null() {
-                let id = NEXT_ALPC_RES.fetch_add(1, Ordering::Relaxed);
-                unsafe { *out_id = id };
-            }
-            STATUS_SUCCESS
-        }
-        "NtAlpcDeleteResourceReserve" => STATUS_SUCCESS,
-        "NtAlpcSetInformation" => {
-            // NtAlpcSetInformation(PortHandle, PortInformationClass, PortInformation, Length)
-            let port_h = args[0];
-            let info_class = args[1] as u32;
-            let info_buf = args[2] as *const u8;
-            let info_len = (args[3] as u32) as usize;
-            if alpc::is_port(port_h) {
-                return alpc::set_information(args);
-            }
-            if info_class == 2 && !info_buf.is_null() && info_len >= 16 {
-                // ALPC_PORT_ASSOCIATE_COMPLETION_PORT:
-                //   +0x00 PVOID CompletionKey; +0x08 HANDLE CompletionPort;
-                let comp_key = unsafe { ptr::read_unaligned(info_buf as *const u64) };
-                let comp_port = unsafe { ptr::read_unaligned(info_buf.add(8) as *const u64) };
-                let iocp_q = lookup_iocp_handle(comp_port);
-                let alpc_slot = with_nt(|st| match st.handles.get(&port_h) {
-                    Some(NtObject::ScmAlpcPort { iocp, .. }) => Some(Arc::clone(iocp)),
-                    _ => None,
-                });
-                let pair = (iocp_q, alpc_slot);
-                if let (Some(q), Some(slot)) = pair
-                    && let Ok(mut g) = slot.lock()
-                {
-                    *g = Some((q, comp_key));
-                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[gbexec-scm] NtAlpcSetInformation(AssociateCompletionPort port={port_h:#x}, iocp={comp_port:#x}, key={comp_key:#x})"
-                        );
-                    }
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "NtAlpcQueryInformation" => alpc::query_information(args),
-        "NtAlpcDisconnectPort" => alpc::disconnect_port(args),
-        "NtAlpcDeleteSectionView" => alpc::delete_section_view(args),
-        "NtAlpcDeletePortSection" => alpc::delete_port_section(args),
-        "NtAlpcSendWaitReceivePort" => {
-            let port_h = args[0];
-            if alpc::is_port(port_h) {
-                return alpc::send_wait_receive(args);
-            }
-            let send_msg = args[2] as *const u8;
-            let send_attr = args[3] as *const u8;
-            let recv_msg = args[4] as *mut u8;
-            let buf_len_ptr = args[5] as *mut usize;
-            let recv_attr = args[6] as *mut u8;
-            let scm_port = with_nt(|st| match st.handles.get(&port_h) {
-                Some(NtObject::ScmAlpcPort {
-                    iocp,
-                    pending_replies,
-                    start_sent,
-                }) => Some((
-                    Arc::clone(iocp),
-                    Arc::clone(pending_replies),
-                    Arc::clone(start_sent),
-                )),
-                _ => None,
-            });
-            if let Some((iocp_slot, pending_replies, start_sent)) = scm_port {
-                return handle_scm_alpc_message(
-                    send_msg,
-                    send_attr,
-                    recv_msg,
-                    buf_len_ptr,
-                    recv_attr,
-                    &iocp_slot,
-                    &pending_replies,
-                    &start_sent,
-                );
-            }
-            if !recv_msg.is_null() {
-                if !send_msg.is_null() && send_msg != recv_msg {
-                    unsafe {
-                        ptr::copy_nonoverlapping(send_msg, recv_msg, 40);
-                        ptr::write_bytes(recv_msg.add(40), 0, 32);
-                    }
-                } else {
-                    let api_num = unsafe { *(recv_msg.add(0x30) as *const u32) };
-                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[gbexec-nt] NtAlpcSendWaitReceivePort CSR api_num=0x{api_num:08x}"
-                        );
-                    }
-                    // BaseSrvSxsCreateActivationContext (server 1, api 0x10..0x20):
-                    // Returning STATUS_SUCCESS with an empty ActivationContextData pointer makes
-                    // ntdll!RtlCreateActivationContext abort LoadLibrary (e.g. libpyrowave-shared-1.dll).
-                    // Returning STATUS_SXS_SECTION_NOT_FOUND lets LdrpLoadDll continue cleanly.
-                    let ret_st: u32 = if api_num == 0x0001_001e {
-                        0xC000_0089 // STATUS_RESOURCE_DATA_NOT_FOUND
-                    } else {
-                        0
-                    };
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            ret_st.to_le_bytes().as_ptr(),
-                            recv_msg.add(0x34),
-                            4,
-                        )
-                    };
-                }
-            }
-            STATUS_SUCCESS
         }
         "NtCreateWaitCompletionPacket" => {
             let out_h = args[0] as *mut u64;
@@ -15960,14 +15143,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
     }
 }
 
-pub fn create_manual_event() -> u64 {
-    alloc_handle(NtObject::Event {
-        state: Arc::new((Mutex::new(false), Condvar::new())),
-        manual_reset: true,
-        shm_ptr: 0,
-    })
-}
-
 pub fn set_event(h: u64) -> bool {
     if h == 0 {
         return false;
@@ -16025,66 +15200,6 @@ pub fn reset_event(h: u64) -> bool {
     })
 }
 
-pub fn close_event(h: u64) -> bool {
-    if h == 0 {
-        return false;
-    }
-    with_nt(|st| {
-        st.event_wait_packets.remove(&h);
-        st.handles.remove(&h).is_some()
-    })
-}
-
-pub fn wait_multiple_events(handles: &[u64], wait_all: bool, timeout_ms: u32) -> u32 {
-    if handles.is_empty() {
-        return 0xFFFF_FFFF;
-    }
-    let mut rel_100ns: i64 = -(timeout_ms as i64) * 10_000;
-    let timeout_ptr = if timeout_ms == u32::MAX {
-        0u64
-    } else {
-        (&mut rel_100ns as *mut i64) as u64
-    };
-    let args = [
-        handles.len() as u64,
-        handles.as_ptr() as u64,
-        u64::from(!wait_all), // WaitType: 0 = WaitAll, 1 = WaitAny
-        0,                    // Alertable
-        timeout_ptr,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    let st = nt_wait_for_multiple_objects(&args);
-    if st == STATUS_TIMEOUT {
-        0x0000_0102 // WAIT_TIMEOUT
-    } else if st >= 0 {
-        st as u32
-    } else {
-        0xFFFF_FFFF // WAIT_FAILED
-    }
-}
-
-pub fn post_socket_iocp(sock: u64, ovl_ptr: u64, status: i32, bytes: usize, sync_success: bool) {
-    if ovl_ptr == 0 {
-        return;
-    }
-    let info = with_nt(|st| {
-        let iocp = st.file_iocps.get(&sock).cloned()?;
-        let modes = st.file_iocp_modes.get(&sock).copied().unwrap_or(0);
-        Some((iocp, modes))
-    });
-    if let Some(((q, key), modes)) = info {
-        if sync_success && (modes & 1) != 0 {
-            return; // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
-        }
-        post_iocp_and_wake(&q, (key, ovl_ptr, status, bytes));
-    }
-}
-
 /* ---------------- Kernel Driver Bridge (NtLoadDriver / /dev/glassbone) ---------------- */
 
 fn decode_utf16le_bytes(data: &[u8]) -> String {
@@ -16097,14 +15212,6 @@ fn decode_utf16le_bytes(data: &[u8]) -> String {
         units.push(u);
     }
     String::from_utf16_lossy(&units)
-}
-
-fn encode_utf16le_nul(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity((s.len() + 1) * 2);
-    for u in s.encode_utf16().chain(core::iter::once(0u16)) {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    out
 }
 
 fn normalize_service_reg_key(raw_path: &str) -> (String, String) {
@@ -16171,15 +15278,6 @@ fn default_locale_id(user: bool) -> u32 {
     };
     raw.and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
         .unwrap_or(u32::from(FALLBACK_LANGID))
-}
-
-fn read_reg_dword(key_lower: &str, val_lower: &str) -> Option<u32> {
-    let (_, data) = read_reg_value_raw(key_lower, val_lower)?;
-    if data.len() >= 4 {
-        Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-    } else {
-        None
-    }
 }
 
 fn expand_driver_image_path(image_path: &str, svc_name: &str) -> PathBuf {
@@ -16310,13 +15408,6 @@ fn load_driver_by_service_path(service_reg_path: &str) -> i32 {
         return STATUS_INVALID_PARAMETER;
     }
     let image_path = read_reg_string(&key_lower, "imagepath")
-        .or_else(|| {
-            with_nt(|st| {
-                st.scm_services
-                    .get(&svc_name.to_ascii_lowercase())
-                    .map(|e| e.image_path.clone())
-            })
-        })
         .unwrap_or_else(|| format!("\\SystemRoot\\System32\\drivers\\{svc_name}.sys"));
     let linux_path = expand_driver_image_path(&image_path, &svc_name);
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -16612,58 +15703,6 @@ fn invoke_glassbone_driver_irp(
     (st, 0)
 }
 
-/* ---------------- Clean-Room Windows SCM ALPC Boundary (\RPC Control\ntsvcs) ---------------- */
-
-fn persist_scm_service_to_registry(entry: &ScmServiceEntry) {
-    let key = format!(
-        "\\registry\\machine\\system\\currentcontrolset\\services\\{}",
-        entry.name.to_ascii_lowercase()
-    );
-    let parent = "\\registry\\machine\\system\\currentcontrolset\\services".to_string();
-    let img_bytes = encode_utf16le_nul(&entry.image_path);
-    let disp_bytes = encode_utf16le_nul(&entry.display_name);
-    with_nt(|st| {
-        sync_persisted_user_reg(st);
-        let subs = st.reg_subkeys.entry(parent).or_default();
-        if !subs.iter().any(|s| s.eq_ignore_ascii_case(&entry.name)) {
-            subs.push(entry.name.clone());
-        }
-        let pairs: [(&str, u32, Vec<u8>); 4] = [
-            ("imagepath", 2, img_bytes),
-            ("displayname", 1, disp_bytes),
-            ("type", 4, entry.service_type.to_le_bytes().to_vec()),
-            ("start", 4, entry.start_type.to_le_bytes().to_vec()),
-        ];
-        for (vname, vty, vdata) in pairs {
-            persist_reg_set(st, &key, vname, vty, &vdata);
-            st.reg_values
-                .insert((key.clone(), vname.to_string()), (vty, vdata));
-        }
-    });
-}
-
-fn scm_service_state_path(svc_name: &str) -> PathBuf {
-    let clean: String = svc_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    PathBuf::from(format!("/tmp/gb_scm_svc_{clean}.state"))
-}
-
-fn write_scm_service_state(svc_name: &str, pid: u32, state: u32) {
-    let _ = std::fs::write(scm_service_state_path(svc_name), format!("{pid} {state}\n"));
-}
-
-fn clear_scm_service_state(svc_name: &str) {
-    let _ = std::fs::remove_file(scm_service_state_path(svc_name));
-}
-
 fn pid_is_alive_non_zombie(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -16678,1230 +15717,9 @@ fn pid_is_alive_non_zombie(pid: u32) -> bool {
     !matches!(state_ch, None | Some('Z' | 'X' | 'x'))
 }
 
-fn is_glassbone_driver_loaded(svc_name: &str) -> bool {
-    let fd = GB_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return false;
-    }
-    let empty_info = GbDriverInfo {
-        driver_id: 0,
-        image_size: 0,
-        image_base: 0,
-        entry_point: 0,
-        alloc_count: 0,
-        flags: 0,
-        name: [0u8; GLASSBONE_MAX_NAME],
-        device_name: [0u8; GLASSBONE_MAX_NAME],
-    };
-    let mut list = GbListDrivers {
-        count: glassbone_uapi::GLASSBONE_MAX_DRIVERS as u32,
-        reserved: 0,
-        drivers: [empty_info; glassbone_uapi::GLASSBONE_MAX_DRIVERS],
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, &mut list) };
-    if rc != 0 {
-        return false;
-    }
-    let n = (list.count as usize).min(glassbone_uapi::GLASSBONE_MAX_DRIVERS);
-    for drv in &list.drivers[..n] {
-        let name = fixed_bytes_to_str(&drv.name);
-        if name.eq_ignore_ascii_case(svc_name) {
-            return true;
-        }
-    }
-    false
-}
-
-fn refresh_live_scm_service_state(entry: &mut ScmServiceEntry) {
-    if (entry.service_type & 0x03) != 0 {
-        if is_glassbone_driver_loaded(&entry.name) {
-            entry.current_state = 4; // SERVICE_RUNNING
-        } else {
-            entry.current_state = 1; // SERVICE_STOPPED
-        }
-        return;
-    }
-    let path = scm_service_state_path(&entry.name);
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let mut parts = text.split_whitespace();
-        if let (Some(pid_s), Some(st_s)) = (parts.next(), parts.next())
-            && let (Ok(pid), Ok(state)) = (pid_s.parse::<u32>(), st_s.parse::<u32>())
-        {
-            if pid_is_alive_non_zombie(pid) {
-                entry.pid = Some(pid);
-                entry.current_state = state;
-                return;
-            }
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-    if let Some(pid) = entry.pid
-        && !pid_is_alive_non_zombie(pid)
-    {
-        entry.pid = None;
-        entry.current_state = 1;
-    }
-}
-
-fn lookup_or_load_scm_service(svc_name: &str) -> Option<ScmServiceEntry> {
-    let lower = svc_name.to_ascii_lowercase();
-    if let Some(mut existing) = with_nt(|st| st.scm_services.get(&lower).cloned()) {
-        refresh_live_scm_service_state(&mut existing);
-        with_nt(|st| {
-            st.scm_services.insert(lower, existing.clone());
-        });
-        return Some(existing);
-    }
-    let key = format!("\\registry\\machine\\system\\currentcontrolset\\services\\{lower}");
-    let image_path = read_reg_string(&key, "imagepath")?;
-    let display_name = read_reg_string(&key, "displayname").unwrap_or_else(|| svc_name.to_string());
-    let service_type = read_reg_dword(&key, "type").unwrap_or(0x10);
-    let start_type = read_reg_dword(&key, "start").unwrap_or(3);
-    let mut entry = ScmServiceEntry {
-        name: svc_name.to_string(),
-        display_name,
-        image_path,
-        service_type,
-        start_type,
-        current_state: 1, // SERVICE_STOPPED
-        pid: None,
-    };
-    refresh_live_scm_service_state(&mut entry);
-    with_nt(|st| {
-        st.scm_services.insert(lower, entry.clone());
-    });
-    Some(entry)
-}
-
-fn alloc_scm_ctx_handle(kind: ScmHandleKind) -> [u8; 20] {
-    let id = with_nt(|st| {
-        let id = st.scm_next_id.max(1);
-        st.scm_next_id = id.wrapping_add(1).max(1);
-        st.scm_handles.insert(id, kind);
-        id
-    });
-    let mut h = [0u8; 20];
-    // Context handle UUID: deterministic non-zero tag + 4-byte handle ID
-    h[4..8].copy_from_slice(&id.to_le_bytes());
-    h[8..12].copy_from_slice(&0x5343_4D31u32.to_le_bytes()); // "SCM1"
-    h[12..16].copy_from_slice(&0x4742_4E54u32.to_le_bytes()); // "GBNT"
-    h
-}
-
-fn parse_scm_ctx_handle(bytes: &[u8]) -> Option<u32> {
-    if bytes.len() < 20 {
-        return None;
-    }
-    let id = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if id == 0 { None } else { Some(id) }
-}
-
-fn ndr_read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
-    *off = (*off + 3) & !3;
-    if *off + 4 > buf.len() {
-        return None;
-    }
-    let v = u32::from_le_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]);
-    *off += 4;
-    Some(v)
-}
-
-fn ndr_read_conformant_wstr(buf: &[u8], off: &mut usize) -> Option<String> {
-    let _max_cnt = ndr_read_u32(buf, off)?;
-    let _offset = ndr_read_u32(buf, off)?;
-    let actual_cnt = ndr_read_u32(buf, off)? as usize;
-    let byte_len = actual_cnt.checked_mul(2)?;
-    if *off + byte_len > buf.len() {
-        return None;
-    }
-    let s = decode_utf16le_bytes(&buf[*off..*off + byte_len]);
-    *off += byte_len;
-    *off = (*off + 3) & !3;
-    Some(s)
-}
-
-fn ndr_read_unique_wstr(buf: &[u8], off: &mut usize) -> Option<Option<String>> {
-    let referent = ndr_read_u32(buf, off)?;
-    if referent == 0 {
-        return Some(None);
-    }
-    Some(Some(ndr_read_conformant_wstr(buf, off)?))
-}
-
-fn ndr_read_conformant_astr(buf: &[u8], off: &mut usize) -> Option<String> {
-    let _max_cnt = ndr_read_u32(buf, off)?;
-    let _offset = ndr_read_u32(buf, off)?;
-    let actual_cnt = ndr_read_u32(buf, off)? as usize;
-    if *off + actual_cnt > buf.len() {
-        return None;
-    }
-    let raw = &buf[*off..*off + actual_cnt];
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let s = String::from_utf8_lossy(&raw[..end]).into_owned();
-    *off += actual_cnt;
-    *off = (*off + 3) & !3;
-    Some(s)
-}
-
-fn ndr_read_unique_astr(buf: &[u8], off: &mut usize) -> Option<Option<String>> {
-    let referent = ndr_read_u32(buf, off)?;
-    if referent == 0 {
-        return Some(None);
-    }
-    Some(Some(ndr_read_conformant_astr(buf, off)?))
-}
-
-fn ndr_skip_unique_bytes(buf: &[u8], off: &mut usize) -> Option<()> {
-    let referent = ndr_read_u32(buf, off)?;
-    if referent == 0 {
-        return Some(());
-    }
-    let max_cnt = ndr_read_u32(buf, off)? as usize;
-    if *off + max_cnt > buf.len() {
-        return None;
-    }
-    *off += max_cnt;
-    *off = (*off + 3) & !3;
-    Some(())
-}
-
-fn ndr_write_conformant_wstr(out: &mut Vec<u8>, s: &str) {
-    while (out.len() & 3) != 0 {
-        out.push(0);
-    }
-    let units: Vec<u16> = s.encode_utf16().chain(core::iter::once(0)).collect();
-    let cnt = units.len() as u32;
-    out.extend_from_slice(&cnt.to_le_bytes()); // MaxCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // Offset
-    out.extend_from_slice(&cnt.to_le_bytes()); // ActualCount
-    for u in units {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    while (out.len() & 3) != 0 {
-        out.push(0);
-    }
-}
-
-fn open_builtin_scm_control_pipe(pipe_name: &str) -> Option<File> {
-    let (client, mut server) = UnixStream::pair().ok()?;
-    let svc_name = std::env::var("GLASSBONE_SCM_SERVICE_NAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            MAIN_EXE_PATH
-                .lock()
-                .ok()
-                .and_then(|p| {
-                    Path::new(p.as_str())
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| "Service".to_string())
-        });
-    let pipe_owned = pipe_name.to_string();
-    let trace = TRACE_SYSCALLS.load(Ordering::Relaxed) != 0;
-    if trace {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-scm] opened built-in SCM control pipe '{pipe_owned}' for service '{svc_name}'"
-        );
-    }
-    let _ = std::thread::Builder::new()
-        .name("gb-scm-ctrl-pipe".into())
-        .spawn(move || {
-            // Wait for initial handshake bytes (PID DWORD from sechost.dll!ScConnectControlPipe),
-            // then send a SERVICE_CONTROL_START_OWN packet containing the service name.
-            let _ = server.set_read_timeout(Some(Duration::from_millis(250)));
-            let mut hs = [0u8; 64];
-            if let Ok(n) = server.read(&mut hs)
-                && n > 0
-                && trace
-            {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-scm] ctrl-pipe '{pipe_owned}' rx {n}B: {:02x?}",
-                    &hs[..n.min(16)]
-                );
-            }
-            // Build Windows CTRL_MSG_HEADER + UTF-16LE service name for SERVICE_CONTROL_START_OWN
-            let name_u16: Vec<u16> = svc_name.encode_utf16().chain(core::iter::once(0)).collect();
-            let name_bytes = name_u16.len() * 2;
-            let hdr_len = 0x20usize;
-            let total_len = (hdr_len + name_bytes + 3) & !3;
-            let mut pkt = vec![0u8; total_len];
-            pkt[0x00..0x04].copy_from_slice(&(total_len as u32).to_le_bytes()); // Count
-            pkt[0x04..0x08].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // OpCode = START_OWN
-            pkt[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes()); // NumCmdArgs
-            pkt[0x0C..0x10].copy_from_slice(&(hdr_len as u32).to_le_bytes()); // ServiceNameOffset
-            pkt[0x10..0x14].copy_from_slice(&(hdr_len as u32).to_le_bytes()); // ArgvOffset
-            pkt[0x18..0x20].copy_from_slice(&0x0000_0001u64.to_le_bytes()); // hServiceStatus
-            for (i, u) in name_u16.iter().enumerate() {
-                pkt[hdr_len + i * 2..hdr_len + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
-            }
-            let _ = server.write_all(&pkt);
-            let _ = server.flush();
-            // Keep server end open so StartServiceCtrlDispatcherW stays connected until process exit
-            let _ = server.set_read_timeout(None);
-            let mut sink = [0u8; 256];
-            while let Ok(n) = server.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-                if trace {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-scm] ctrl-pipe '{pipe_owned}' reply {n}B: {:02x?}",
-                        &sink[..n.min(16)]
-                    );
-                }
-            }
-        });
-    Some(unsafe { File::from_raw_fd(client.into_raw_fd()) })
-}
-
-fn spawn_scm_user_service(entry: &ScmServiceEntry, extra_args: &[String]) -> Result<u32, u32> {
-    let parsed = parse_windows_cmdline(&entry.image_path);
-    let Some(exe_win) = parsed.first() else {
-        return Err(2); // ERROR_FILE_NOT_FOUND
-    };
-    let linux_exe = nt_path_to_linux(0, exe_win);
-    if !linux_exe.is_file() {
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-scm] RStartService('{}'): binary '{}' -> '{}' not found",
-                entry.name,
-                exe_win,
-                linux_exe.display()
-            );
-        }
-        return Err(2); // ERROR_FILE_NOT_FOUND
-    }
-    let mut cmd = std::process::Command::new("/proc/self/exe");
-    if let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) {
-        cmd.arg("--sysroot").arg(wr.join("System32"));
-    }
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        cmd.arg("--trace");
-    }
-    cmd.arg(&linux_exe);
-    for a in parsed.iter().skip(1) {
-        cmd.arg(a);
-    }
-    for a in extra_args {
-        cmd.arg(a);
-    }
-    cmd.env("GLASSBONE_SCM_SERVICE_NAME", &entry.name);
-    cmd.env("GLASSBONE_SERVICE_NAME", &entry.name);
-    if !entry.image_path.is_empty() {
-        let mut full_cmd = entry.image_path.clone();
-        for a in extra_args {
-            full_cmd.push(' ');
-            if a.contains(' ') && !a.contains('"') {
-                full_cmd.push('"');
-                full_cmd.push_str(a);
-                full_cmd.push('"');
-            } else {
-                full_cmd.push_str(a);
-            }
-        }
-        cmd.env("GLASSBONE_WIN_CMDLINE", full_cmd);
-    }
-    match cmd.spawn() {
-        Ok(child) => {
-            let pid = child.id();
-            clear_process_exit_code(pid);
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-scm] spawned user-mode service '{}' ('{}') pid={pid}",
-                    entry.name,
-                    linux_exe.display()
-                );
-            }
-            Ok(pid)
-        }
-        Err(_) => Err(31), // ERROR_GEN_FAILURE
-    }
-}
-
-fn ntstatus_to_win32_scm(st: i32) -> u32 {
-    if st >= 0 {
-        return 0; // ERROR_SUCCESS
-    }
-    match st as u32 {
-        0xC000_0034 | 0xC000_000F => 2, // ERROR_FILE_NOT_FOUND
-        0xC000_003A => 3,               // ERROR_PATH_NOT_FOUND
-        0xC000_0022 | 0xC000_0061 => 5, // ERROR_ACCESS_DENIED
-        0xC000_000D => 87,              // ERROR_INVALID_PARAMETER
-        0xC000_010E => 1056,            // ERROR_SERVICE_ALREADY_RUNNING
-        0xC000_007B => 193,             // ERROR_BAD_EXE_FORMAT
-        _ => 31,                        // ERROR_GEN_FAILURE
-    }
-}
-
-fn build_service_status_bytes(svc_type: u32, state: u32) -> [u8; 28] {
-    let mut out = [0u8; 28];
-    out[0..4].copy_from_slice(&svc_type.to_le_bytes()); // dwServiceType
-    out[4..8].copy_from_slice(&state.to_le_bytes()); // dwCurrentState
-    out[8..12].copy_from_slice(&1u32.to_le_bytes()); // dwControlsAccepted (SERVICE_ACCEPT_STOP)
-    out
-}
-
-fn dispatch_scmr_opnum(opnum: u32, stub: &[u8]) -> Vec<u8> {
-    let mut reply = Vec::new();
-    match opnum {
-        0 => {
-            // RCloseServiceHandle([in, out] LPSC_RPC_HANDLE hSCObject) -> DWORD
-            if let Some(id) = parse_scm_ctx_handle(stub) {
-                with_nt(|st| {
-                    st.scm_handles.remove(&id);
-                });
-            }
-            reply.extend_from_slice(&[0u8; 20]); // NULL out handle
-            reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
-        }
-        7 => {
-            // RSetServiceStatus(hServiceStatus[20], lpServiceStatus[28]) -> DWORD
-            let mut off = 20usize;
-            let _svc_type = ndr_read_u32(stub, &mut off).unwrap_or(0);
-            let new_state = ndr_read_u32(stub, &mut off).unwrap_or(4);
-            if let Some(id) = parse_scm_ctx_handle(stub) {
-                let svc_name_opt = with_nt(|st| {
-                    if let Some(ScmHandleKind::Service(name)) = st.scm_handles.get(&id).cloned() {
-                        if let Some(e) = st.scm_services.get_mut(&name) {
-                            e.current_state = new_state;
-                        }
-                        Some(name)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(name) = svc_name_opt {
-                    if new_state == 1 {
-                        clear_scm_service_state(&name);
-                    } else {
-                        write_scm_service_state(&name, unsafe { getpid() as u32 }, new_state);
-                    }
-                }
-            }
-            reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
-        }
-        11 => {
-            // RChangeServiceConfigW(hService[20], dwServiceType, dwStartType, dwErrorControl,
-            //   lpBinaryPathName(unique wstr), lpLoadOrderGroup(unique wstr), lpdwTagId(unique u32),
-            //   lpDependencies(unique bytes), dwDependSize, lpServiceStartName(unique wstr),
-            //   lpPassword(unique bytes), dwPwSize, lpDisplayName(unique wstr))
-            // -> [out] lpdwTagId(unique u32), DWORD
-            let svc_key = parse_scm_ctx_handle(stub).and_then(|id| {
-                with_nt(|st| match st.scm_handles.get(&id) {
-                    Some(ScmHandleKind::Service(name)) => Some(name.clone()),
-                    _ => None,
-                })
-            });
-            let mut off = 20usize;
-            let new_type = ndr_read_u32(stub, &mut off).unwrap_or(u32::MAX);
-            let new_start = ndr_read_u32(stub, &mut off).unwrap_or(u32::MAX);
-            let _new_err = ndr_read_u32(stub, &mut off).unwrap_or(u32::MAX);
-            let new_bin = ndr_read_unique_wstr(stub, &mut off).flatten();
-            let _load_grp = ndr_read_unique_wstr(stub, &mut off);
-            if let Some(tag_ref) = ndr_read_u32(stub, &mut off)
-                && tag_ref != 0
-            {
-                let _ = ndr_read_u32(stub, &mut off);
-            }
-            let _ = ndr_skip_unique_bytes(stub, &mut off);
-            let _dep_sz = ndr_read_u32(stub, &mut off);
-            let _start_name = ndr_read_unique_wstr(stub, &mut off);
-            let _ = ndr_skip_unique_bytes(stub, &mut off);
-            let _pw_sz = ndr_read_u32(stub, &mut off);
-            let new_disp = ndr_read_unique_wstr(stub, &mut off).flatten();
-
-            if let Some(key) = svc_key {
-                let updated = with_nt(|st| {
-                    if let Some(e) = st.scm_services.get_mut(&key) {
-                        if new_type != u32::MAX {
-                            e.service_type = new_type;
-                        }
-                        if new_start != u32::MAX {
-                            e.start_type = new_start;
-                        }
-                        if let Some(bp) = new_bin {
-                            e.image_path = bp;
-                        }
-                        if let Some(dn) = new_disp {
-                            e.display_name = dn;
-                        }
-                        Some(e.clone())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(entry) = updated {
-                    persist_scm_service_to_registry(&entry);
-                    reply.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId = NULL
-                    reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
-                } else {
-                    reply.extend_from_slice(&0u32.to_le_bytes());
-                    reply.extend_from_slice(&1060u32.to_le_bytes()); // ERROR_SERVICE_DOES_NOT_EXIST
-                }
-            } else {
-                reply.extend_from_slice(&0u32.to_le_bytes());
-                reply.extend_from_slice(&6u32.to_le_bytes()); // ERROR_INVALID_HANDLE
-            }
-        }
-        15 | 27 | 64 => {
-            // ROpenSCManagerW (15) / ROpenSCManagerA (27) / ROpenSCManager2 (64)
-            // -> [out] SC_RPC_HANDLE (20B) + DWORD (0)
-            let h = alloc_scm_ctx_handle(ScmHandleKind::Manager);
-            reply.extend_from_slice(&h);
-            reply.extend_from_slice(&0u32.to_le_bytes());
-        }
-        54 => {
-            // ScmOpenServiceForStatus: (hSCManager[20], lpServiceName, flags)
-            // -> [out] SC_RPC_HANDLE (20B) + DWORD (0)
-            let mut off = 20usize;
-            let name =
-                ndr_read_conformant_wstr(stub, &mut off).unwrap_or_else(|| "service".to_string());
-            let h = alloc_scm_ctx_handle(ScmHandleKind::Service(name.to_ascii_lowercase()));
-            reply.extend_from_slice(&h);
-            reply.extend_from_slice(&0u32.to_le_bytes());
-        }
-        16 | 28 | 65 => {
-            // ROpenServiceW (16) / ROpenServiceA (28) / ROpenService2 (65)
-            // (hSCManager[20], lpServiceName(conformant wstr/astr), dwDesiredAccess)
-            let mut off = 20usize;
-            let name = if opnum == 28 {
-                ndr_read_conformant_astr(stub, &mut off).unwrap_or_default()
-            } else {
-                ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default()
-            };
-            if lookup_or_load_scm_service(&name).is_some() {
-                let h = alloc_scm_ctx_handle(ScmHandleKind::Service(name.to_ascii_lowercase()));
-                reply.extend_from_slice(&h);
-                reply.extend_from_slice(&0u32.to_le_bytes());
-            } else {
-                reply.extend_from_slice(&[0u8; 20]);
-                reply.extend_from_slice(&1060u32.to_le_bytes()); // ERROR_SERVICE_DOES_NOT_EXIST
-            }
-        }
-        17 => {
-            // RQueryServiceConfigW(hService[20], cbBufSize)
-            // -> [out] QUERY_SERVICE_CONFIGW (NDR struct), pcbBytesNeeded(u32), DWORD
-            let mut off = 20usize;
-            let cb_buf = ndr_read_u32(stub, &mut off).unwrap_or(0) as usize;
-            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
-                with_nt(|st| match st.scm_handles.get(&id) {
-                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
-                    _ => None,
-                })
-            });
-            if let Some(entry) = svc_opt {
-                let start_acct = "LocalSystem";
-                let str_bytes = (entry.image_path.encode_utf16().count() + 1) * 2
-                    + (start_acct.encode_utf16().count() + 1) * 2
-                    + (entry.display_name.encode_utf16().count() + 1) * 2;
-                // sizeof(QUERY_SERVICE_CONFIGW) on x64 is 64 bytes
-                let bytes_needed = 64 + str_bytes;
-                if cb_buf < bytes_needed {
-                    // Empty NDR QUERY_SERVICE_CONFIGW (36B of zeros) + pcbBytesNeeded + ERROR_INSUFFICIENT_BUFFER (122)
-                    reply.extend_from_slice(&[0u8; 36]);
-                    reply.extend_from_slice(&(bytes_needed as u32).to_le_bytes());
-                    reply.extend_from_slice(&122u32.to_le_bytes());
-                } else {
-                    reply.extend_from_slice(&entry.service_type.to_le_bytes()); // dwServiceType
-                    reply.extend_from_slice(&entry.start_type.to_le_bytes()); // dwStartType
-                    reply.extend_from_slice(&1u32.to_le_bytes()); // dwErrorControl = SERVICE_ERROR_NORMAL
-                    reply.extend_from_slice(&0x0002_0000u32.to_le_bytes()); // lpBinaryPathName ptr
-                    reply.extend_from_slice(&0u32.to_le_bytes()); // lpLoadOrderGroup = NULL
-                    reply.extend_from_slice(&0u32.to_le_bytes()); // dwTagId = 0
-                    reply.extend_from_slice(&0u32.to_le_bytes()); // lpDependencies = NULL
-                    reply.extend_from_slice(&0x0002_0004u32.to_le_bytes()); // lpServiceStartName ptr
-                    reply.extend_from_slice(&0x0002_0008u32.to_le_bytes()); // lpDisplayName ptr
-                    ndr_write_conformant_wstr(&mut reply, &entry.image_path);
-                    ndr_write_conformant_wstr(&mut reply, start_acct);
-                    ndr_write_conformant_wstr(&mut reply, &entry.display_name);
-                    reply.extend_from_slice(&(bytes_needed as u32).to_le_bytes()); // pcbBytesNeeded
-                    reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
-                }
-            } else {
-                reply.extend_from_slice(&[0u8; 36]);
-                reply.extend_from_slice(&0u32.to_le_bytes());
-                reply.extend_from_slice(&6u32.to_le_bytes()); // ERROR_INVALID_HANDLE
-            }
-        }
-        12 | 24 | 60 => {
-            // RCreateServiceW (12) / RCreateServiceA (24) / RCreateWowService (60):
-            //   hSCManager[20], lpServiceName(wstr/astr), lpDisplayName(unique wstr/astr),
-            //   dwDesiredAccess(u32), dwServiceType(u32), dwStartType(u32), dwErrorControl(u32),
-            //   lpBinaryPathName(wstr/astr), ...
-            let is_ansi = opnum == 24;
-            let mut off = 20usize;
-            let svc_name = if is_ansi {
-                ndr_read_conformant_astr(stub, &mut off).unwrap_or_default()
-            } else {
-                ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default()
-            };
-            let disp_name = if is_ansi {
-                ndr_read_unique_astr(stub, &mut off)
-                    .flatten()
-                    .unwrap_or_else(|| svc_name.clone())
-            } else {
-                ndr_read_unique_wstr(stub, &mut off)
-                    .flatten()
-                    .unwrap_or_else(|| svc_name.clone())
-            };
-            let _desired = ndr_read_u32(stub, &mut off).unwrap_or(0);
-            let svc_type = ndr_read_u32(stub, &mut off).unwrap_or(0x10);
-            let start_type = ndr_read_u32(stub, &mut off).unwrap_or(3);
-            let _err_ctrl = ndr_read_u32(stub, &mut off).unwrap_or(1);
-            let bin_path = if is_ansi {
-                ndr_read_conformant_astr(stub, &mut off).unwrap_or_default()
-            } else {
-                ndr_read_conformant_wstr(stub, &mut off).unwrap_or_default()
-            };
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-scm] CreateService(opnum={opnum}, name='{svc_name}', disp='{disp_name}', type=0x{svc_type:x}, start={start_type}, bin='{bin_path}')"
-                );
-            }
-            if svc_name.is_empty() {
-                reply.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId (unique ptr = NULL)
-                reply.extend_from_slice(&[0u8; 20]);
-                reply.extend_from_slice(&87u32.to_le_bytes()); // ERROR_INVALID_PARAMETER
-            } else {
-                let entry = ScmServiceEntry {
-                    name: svc_name.clone(),
-                    display_name: disp_name,
-                    image_path: bin_path,
-                    service_type: svc_type,
-                    start_type,
-                    current_state: 1, // SERVICE_STOPPED
-                    pid: None,
-                };
-                persist_scm_service_to_registry(&entry);
-                let lower = svc_name.to_ascii_lowercase();
-                with_nt(|st| {
-                    st.scm_services.insert(lower.clone(), entry);
-                });
-                let h = alloc_scm_ctx_handle(ScmHandleKind::Service(lower));
-                reply.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId = NULL
-                reply.extend_from_slice(&h);
-                reply.extend_from_slice(&0u32.to_le_bytes());
-            }
-        }
-        19 | 31 => {
-            // RStartServiceW (19) / RStartServiceA (31): hService[20], argc, argv
-            let is_ansi = opnum == 31;
-            let mut off = 20usize;
-            let argc = ndr_read_u32(stub, &mut off).unwrap_or(0).min(32) as usize;
-            let mut extra_args = Vec::new();
-            if argc > 0
-                && let Some(arr_ref) = ndr_read_u32(stub, &mut off)
-                && arr_ref != 0
-                && let Some(max_cnt) = ndr_read_u32(stub, &mut off)
-            {
-                let cnt = (max_cnt as usize).min(argc);
-                let mut refs = Vec::with_capacity(cnt);
-                for _ in 0..cnt {
-                    refs.push(ndr_read_u32(stub, &mut off).unwrap_or(0));
-                }
-                for r in refs {
-                    if r != 0 {
-                        let arg_opt = if is_ansi {
-                            ndr_read_conformant_astr(stub, &mut off)
-                        } else {
-                            ndr_read_conformant_wstr(stub, &mut off)
-                        };
-                        if let Some(a) = arg_opt {
-                            extra_args.push(a);
-                        }
-                    }
-                }
-            }
-            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
-                with_nt(|st| match st.scm_handles.get(&id) {
-                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
-                    _ => None,
-                })
-            });
-            let win_err = if let Some(mut entry) = svc_opt {
-                refresh_live_scm_service_state(&mut entry);
-                if (entry.service_type & 0x03) != 0 {
-                    // SERVICE_KERNEL_DRIVER (1) or SERVICE_FILE_SYSTEM_DRIVER (2) -> real NtLoadDriver!
-                    let nt_st = load_driver_by_service_path(&entry.name);
-                    let err = ntstatus_to_win32_scm(nt_st);
-                    if err == 0 || err == 1056 {
-                        with_nt(|st| {
-                            if let Some(e) =
-                                st.scm_services.get_mut(&entry.name.to_ascii_lowercase())
-                            {
-                                e.current_state = 4; // SERVICE_RUNNING
-                            }
-                        });
-                    }
-                    err
-                } else if entry.current_state == 4 && entry.pid.is_some_and(pid_is_alive_non_zombie)
-                {
-                    1056 // ERROR_SERVICE_ALREADY_RUNNING
-                } else if !entry.image_path.is_empty() {
-                    // SERVICE_WIN32_OWN_PROCESS (0x10) / SHARE_PROCESS (0x20): spawn via /proc/self/exe
-                    match spawn_scm_user_service(&entry, &extra_args) {
-                        Ok(pid) => {
-                            write_scm_service_state(&entry.name, pid, 4);
-                            with_nt(|st| {
-                                if let Some(e) =
-                                    st.scm_services.get_mut(&entry.name.to_ascii_lowercase())
-                                {
-                                    e.current_state = 4; // SERVICE_RUNNING
-                                    e.pid = Some(pid);
-                                }
-                            });
-                            0
-                        }
-                        Err(err) => err,
-                    }
-                } else {
-                    with_nt(|st| {
-                        if let Some(e) = st.scm_services.get_mut(&entry.name.to_ascii_lowercase()) {
-                            e.current_state = 4; // SERVICE_RUNNING
-                        }
-                    });
-                    0
-                }
-            } else {
-                6 // ERROR_INVALID_HANDLE
-            };
-            reply.extend_from_slice(&win_err.to_le_bytes());
-        }
-        1 => {
-            // RControlService(hService[20], dwControl) -> [out] SERVICE_STATUS[28] + DWORD
-            let mut off = 20usize;
-            let ctrl = ndr_read_u32(stub, &mut off).unwrap_or(0);
-            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
-                with_nt(|st| match st.scm_handles.get(&id) {
-                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
-                    _ => None,
-                })
-            });
-            if let Some(mut entry) = svc_opt {
-                if ctrl == 1 {
-                    // SERVICE_CONTROL_STOP
-                    if (entry.service_type & 0x03) != 0 {
-                        let _ = unload_driver_by_service_path(&entry.name);
-                    } else {
-                        clear_scm_service_state(&entry.name);
-                    }
-                    entry.current_state = 1; // SERVICE_STOPPED
-                    with_nt(|st| {
-                        if let Some(e) = st.scm_services.get_mut(&entry.name.to_ascii_lowercase()) {
-                            e.current_state = 1;
-                            e.pid = None;
-                        }
-                    });
-                }
-                reply.extend_from_slice(&build_service_status_bytes(
-                    entry.service_type,
-                    entry.current_state,
-                ));
-                reply.extend_from_slice(&0u32.to_le_bytes());
-            } else {
-                reply.extend_from_slice(&[0u8; 28]);
-                reply.extend_from_slice(&6u32.to_le_bytes());
-            }
-        }
-        2 => {
-            // RDeleteService(hService[20]) -> DWORD
-            if let Some(id) = parse_scm_ctx_handle(stub) {
-                with_nt(|st| {
-                    if let Some(ScmHandleKind::Service(name)) = st.scm_handles.get(&id).cloned() {
-                        st.scm_services.remove(&name);
-                    }
-                });
-                reply.extend_from_slice(&0u32.to_le_bytes());
-            } else {
-                reply.extend_from_slice(&6u32.to_le_bytes());
-            }
-        }
-        6 => {
-            // RQueryServiceStatus(hService[20]) -> [out] SERVICE_STATUS[28] + DWORD
-            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
-                with_nt(|st| match st.scm_handles.get(&id) {
-                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
-                    _ => None,
-                })
-            });
-            if let Some(mut entry) = svc_opt {
-                refresh_live_scm_service_state(&mut entry);
-                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                    eprintln!(
-                        "[gbexec-scm] QueryServiceStatus('{}', pid={}) -> state={} svc_pid={:?}",
-                        entry.name,
-                        std::process::id(),
-                        entry.current_state,
-                        entry.pid
-                    );
-                }
-                reply.extend_from_slice(&build_service_status_bytes(
-                    entry.service_type,
-                    entry.current_state,
-                ));
-                reply.extend_from_slice(&0u32.to_le_bytes());
-            } else {
-                reply.extend_from_slice(&[0u8; 28]);
-                reply.extend_from_slice(&6u32.to_le_bytes());
-            }
-        }
-        40 => {
-            // RQueryServiceStatusEx(hService[20], InfoLevel, cbBufSize) -> conformant byte[36], pcbBytesNeeded, DWORD
-            let svc_opt = parse_scm_ctx_handle(stub).and_then(|id| {
-                with_nt(|st| match st.scm_handles.get(&id) {
-                    Some(ScmHandleKind::Service(name)) => st.scm_services.get(name).cloned(),
-                    _ => None,
-                })
-            });
-            if let Some(mut entry) = svc_opt {
-                refresh_live_scm_service_state(&mut entry);
-                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                    eprintln!(
-                        "[gbexec-scm] QueryServiceStatusEx('{}', pid={}) -> state={} svc_pid={:?}",
-                        entry.name,
-                        std::process::id(),
-                        entry.current_state,
-                        entry.pid
-                    );
-                }
-                let mut ssp = [0u8; 36];
-                ssp[..28].copy_from_slice(&build_service_status_bytes(
-                    entry.service_type,
-                    entry.current_state,
-                ));
-                let pid = entry
-                    .pid
-                    .map(crate::runtime::win_cid_from_linux)
-                    .unwrap_or(0);
-                ssp[28..32].copy_from_slice(&pid.to_le_bytes());
-                reply.extend_from_slice(&36u32.to_le_bytes()); // conformant array size
-                reply.extend_from_slice(&ssp);
-                reply.extend_from_slice(&36u32.to_le_bytes()); // pcbBytesNeeded
-                reply.extend_from_slice(&0u32.to_le_bytes()); // ERROR_SUCCESS
-            } else {
-                reply.extend_from_slice(&0u32.to_le_bytes());
-                reply.extend_from_slice(&0u32.to_le_bytes());
-                reply.extend_from_slice(&6u32.to_le_bytes());
-            }
-        }
-        _ => {
-            reply.extend_from_slice(&120u32.to_le_bytes()); // ERROR_CALL_NOT_IMPLEMENTED
-        }
-    }
-    reply
-}
-
 fn diag_net_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_WS2").is_some())
-}
-
-fn build_scm_start_control_ndr() -> Vec<u8> {
-    // sechost.dll a2c45f7c-7d32-46ad-96f5-adafb486be74 opnum=1 (ScmReadControlMessage):
-    //   [out] LPWSTR *ServiceName (FC_UP -> FC_C_WSTRING)
-    //   [out] CONTROL_MESSAGE (48B struct, align 8):
-    //     +0x00 ControlCode = 0x51 (SERVICE_CONTROL_START_OWN)
-    //     +0x04 pad(4)
-    //     +0x08 ServiceStatusHandle (u64) = 1
-    //     +0x10..+0x20 4x u32 = 0
-    //     +0x20 UnionDiscriminator (u32) = 0 -> arm 0 (FC_UP NULL = 0u32)
-    //   [out, ret] DWORD = 0 (ERROR_SUCCESS)
-    let svc_name = std::env::var("GLASSBONE_SERVICE_NAME").unwrap_or_else(|_| {
-        std::env::args()
-            .next_back()
-            .and_then(|p| {
-                std::path::Path::new(&p)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Service".to_string())
-    });
-    let mut wchars: Vec<u16> = svc_name.encode_utf16().collect();
-    wchars.push(0);
-    let count = wchars.len() as u32;
-
-    let mut out = Vec::with_capacity(128);
-    // Param 2: unique pointer referent ID + conformant wide string
-    out.extend_from_slice(&0x0002_0000u32.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes()); // MaxCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // Offset
-    out.extend_from_slice(&count.to_le_bytes()); // ActualCount
-    for ch in &wchars {
-        out.extend_from_slice(&ch.to_le_bytes());
-    }
-    while !out.len().is_multiple_of(8) {
-        out.push(0);
-    }
-    // Param 3: CONTROL_MESSAGE (align 8)
-    out.extend_from_slice(&0x51u32.to_le_bytes()); // +0x00 ControlCode = SERVICE_CONTROL_START_OWN
-    out.extend_from_slice(&0u32.to_le_bytes()); // +0x04 pad for u64
-    out.extend_from_slice(&1u64.to_le_bytes()); // +0x08 ServiceStatusHandle
-    out.extend_from_slice(&0u32.to_le_bytes()); // +0x10
-    out.extend_from_slice(&0u32.to_le_bytes()); // +0x14
-    out.extend_from_slice(&0u32.to_le_bytes()); // +0x18
-    out.extend_from_slice(&0u32.to_le_bytes()); // +0x1C
-    out.extend_from_slice(&0u32.to_le_bytes()); // +0x20 switch_is field (0)
-    out.extend_from_slice(&0u32.to_le_bytes()); // union switch_is on wire (0)
-    out.extend_from_slice(&0u32.to_le_bytes()); // arm 0: FC_UP = NULL
-    // Return DWORD = ERROR_SUCCESS (0)
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out
-}
-
-#[inline]
-fn alpc_context_attr_offset(alloc_attrs: u32) -> usize {
-    // ALPC_CONTEXT_ATTR (PortContext +0x00, MessageContext +0x08); callers check the bit.
-    const ALPC_MESSAGE_CONTEXT_ATTRIBUTE: u32 = 0x2000_0000;
-    const ALPC_ATTR_HEADER_LEN: usize = 8;
-    alpc::attr_offset(alloc_attrs, ALPC_MESSAGE_CONTEXT_ATTRIBUTE).unwrap_or(ALPC_ATTR_HEADER_LEN)
-}
-
-type AlpcPendingReplies = Arc<Mutex<VecDeque<(Vec<u8>, u64)>>>;
-
-#[allow(clippy::too_many_arguments)]
-fn handle_scm_alpc_message(
-    send_msg: *const u8,
-    send_attr: *const u8,
-    recv_msg: *mut u8,
-    buf_len_ptr: *mut usize,
-    recv_attr: *mut u8,
-    iocp_slot: &Arc<Mutex<Option<(IocpQueue, u64)>>>,
-    pending_replies: &AlpcPendingReplies,
-    start_sent: &Arc<std::sync::atomic::AtomicBool>,
-) -> i32 {
-    // Async receive path (called by rpcrt4 threadpool worker after IOCP completion)
-    if send_msg.is_null() {
-        if recv_msg.is_null() {
-            return STATUS_SUCCESS;
-        }
-        let max_recv = if !buf_len_ptr.is_null() {
-            unsafe { *buf_len_ptr }
-        } else {
-            4096
-        };
-        let msg_opt = pending_replies.lock().ok().and_then(|mut q| q.pop_front());
-        let Some((msg, msg_ctx)) = msg_opt else {
-            return 0x0000_0103; // STATUS_PENDING
-        };
-        let copy_n = msg.len().min(max_recv);
-        unsafe {
-            ptr::copy_nonoverlapping(msg.as_ptr(), recv_msg, copy_n);
-        }
-        if !buf_len_ptr.is_null() {
-            unsafe { *buf_len_ptr = copy_n };
-        }
-        if !recv_attr.is_null() {
-            let alloc_attrs = unsafe { ptr::read_unaligned(recv_attr as *const u32) };
-            if (alloc_attrs & 0x2000_0000) != 0 {
-                let ctx_off = alpc_context_attr_offset(alloc_attrs);
-                unsafe {
-                    let valid = ptr::read_unaligned(recv_attr.add(4) as *const u32);
-                    ptr::write_unaligned(recv_attr.add(4) as *mut u32, valid | 0x2000_0000);
-                    ptr::write_bytes(recv_attr.add(ctx_off), 0, 0x20);
-                    ptr::write_unaligned(recv_attr.add(ctx_off + 8) as *mut u64, msg_ctx);
-                }
-            }
-        }
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-scm] ALPC async recv delivered {copy_n} bytes (msg_ctx={msg_ctx:#x})"
-            );
-        }
-        return STATUS_SUCCESS;
-    }
-
-    let send_msg_ctx = if !send_attr.is_null() {
-        let alloc_attrs = unsafe { ptr::read_unaligned(send_attr as *const u32) };
-        let valid_attrs = unsafe { ptr::read_unaligned(send_attr.add(4) as *const u32) };
-        if (valid_attrs & 0x2000_0000) != 0 {
-            let ctx_off = alpc_context_attr_offset(alloc_attrs);
-            unsafe { ptr::read_unaligned(send_attr.add(ctx_off + 8) as *const u64) }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let send_data_len = unsafe { ptr::read_unaligned(send_msg as *const u16) } as usize;
-    let send_total_len = unsafe { ptr::read_unaligned(send_msg.add(2) as *const u16) } as usize;
-    let max_recv = if !recv_msg.is_null() && !buf_len_ptr.is_null() {
-        unsafe { *buf_len_ptr }
-    } else {
-        4096
-    };
-    let payload_len = send_data_len
-        .min(send_total_len.saturating_sub(40))
-        .min(4096);
-    let payload = unsafe { core::slice::from_raw_parts(send_msg.add(40), payload_len) };
-    let msg_type = if payload.len() >= 8 {
-        u64::from_le_bytes([
-            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-            payload[7],
-        ])
-    } else {
-        u64::MAX
-    };
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-scm] ALPC msg_type={msg_type} data_len={send_data_len} total_len={send_total_len} async={}",
-            recv_msg.is_null()
-        );
-    }
-
-    // Build 40-byte PORT_MESSAGE reply header + body
-    let mut header = [0u8; 40];
-    unsafe {
-        ptr::copy_nonoverlapping(send_msg, header.as_mut_ptr(), 40);
-    }
-    header[4..6].copy_from_slice(&2u16.to_le_bytes()); // LPC_REPLY
-
-    let mut reply_body: Option<Vec<u8>> = None;
-    match msg_type {
-        1 => {
-            // Windows 10/11 ALPC LRPC_BIND_MESSAGE (lmtBind = 1, 72-byte body):
-            let mut iface_uuid = [0u8; 16];
-            if payload.len() >= 0x1C {
-                iface_uuid.copy_from_slice(&payload[0x0C..0x1C]);
-            }
-            let ctx_id = with_nt(|st| {
-                let id = st.scm_alpc_next_ctx;
-                st.scm_alpc_next_ctx = id.saturating_add(1);
-                st.scm_alpc_bindings.insert(id, iface_uuid);
-                id
-            });
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let d1 = u32::from_le_bytes([
-                    iface_uuid[0],
-                    iface_uuid[1],
-                    iface_uuid[2],
-                    iface_uuid[3],
-                ]);
-                let d2 = u16::from_le_bytes([iface_uuid[4], iface_uuid[5]]);
-                let d3 = u16::from_le_bytes([iface_uuid[6], iface_uuid[7]]);
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-scm] ALPC lmtBind ctx_id={ctx_id} uuid={d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                    iface_uuid[8],
-                    iface_uuid[9],
-                    iface_uuid[10],
-                    iface_uuid[11],
-                    iface_uuid[12],
-                    iface_uuid[13],
-                    iface_uuid[14],
-                    iface_uuid[15],
-                );
-                let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
-                let _ = writeln!(std::io::stderr(), "[gbexec-scm] ALPC lmtBind payload={hex}");
-            }
-            let ack_len = payload_len.max(72).min(max_recv.saturating_sub(40));
-            let mut body = vec![0u8; ack_len];
-            let copy_n = payload_len.min(ack_len);
-            body[..copy_n].copy_from_slice(&payload[..copy_n]);
-            body[0..8].copy_from_slice(&1u64.to_le_bytes()); // lmtBind / BindAck
-            if ack_len >= 12 {
-                body[8..12].copy_from_slice(&0u32.to_le_bytes()); // BindStatus = RPC_S_OK
-            }
-            if ack_len >= 0x40 {
-                body[0x3C..0x40].copy_from_slice(&ctx_id.to_le_bytes()); // ContextId
-            }
-            // +0x20: transfer syntaxes offered (bit 0 = NDR20, bit 1 = NDR64). These stubs are
-            // NDR20, so accept only that one when the client offers several.
-            const BIND_SYNTAX_MASK_OFF: usize = 0x20;
-            const SYNTAX_NDR20: u32 = 0x1;
-            if ack_len >= BIND_SYNTAX_MASK_OFF + 4 {
-                let offered = u32::from_le_bytes(
-                    body[BIND_SYNTAX_MASK_OFF..BIND_SYNTAX_MASK_OFF + 4]
-                        .try_into()
-                        .expect("4 bytes"),
-                );
-                if offered & SYNTAX_NDR20 != 0 {
-                    body[BIND_SYNTAX_MASK_OFF..BIND_SYNTAX_MASK_OFF + 4]
-                        .copy_from_slice(&SYNTAX_NDR20.to_le_bytes());
-                }
-            }
-            reply_body = Some(body);
-        }
-        0 => {
-            // Windows 10/11 ALPC LRPC_REQUEST_MESSAGE (lmtRequest = 0):
-            let flags = if payload.len() >= 12 {
-                u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]])
-            } else {
-                0
-            };
-            let call_id = if payload.len() >= 16 {
-                u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]])
-            } else {
-                0
-            };
-            let binding_id = if payload.len() >= 20 {
-                u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]])
-            } else {
-                1
-            };
-            let proc_num = if payload.len() >= 24 {
-                u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]])
-            } else {
-                0
-            };
-            // Windows 10/11 LRPC_REQUEST_MESSAGE header is 64 bytes (0x40) after PORT_MESSAGE
-            // (for both 32-bit WoW64 and 64-bit rpcrt4.dll).
-            let stub_off = if payload.len() >= 64 {
-                64usize
-            } else if (flags & 1) != 0 {
-                40usize
-            } else {
-                24usize
-            };
-            let stub = if stub_off < payload.len() {
-                &payload[stub_off..]
-            } else {
-                &[]
-            };
-            const SCMR_UUID: [u8; 16] = [
-                0x81, 0xbb, 0x7a, 0x36, 0x44, 0x98, 0xf1, 0x35, 0xad, 0x32, 0x98, 0xf0, 0x38, 0x00,
-                0x10, 0x03,
-            ];
-            // sechost.dll Service Control Dispatcher interface: a2c45f7c-7d32-46ad-96f5-adafb486be74
-            const SCM_CTRL_UUID: [u8; 16] = [
-                0x7c, 0x5f, 0xc4, 0xa2, 0x32, 0x7d, 0xad, 0x46, 0x96, 0xf5, 0xad, 0xaf, 0xb4, 0x86,
-                0xbe, 0x74,
-            ];
-            let bound_uuid = with_nt(|st| {
-                st.scm_alpc_bindings
-                    .get(&binding_id)
-                    .copied()
-                    .unwrap_or(SCMR_UUID)
-            });
-            let is_scmr = bound_uuid == SCMR_UUID || bound_uuid == [0u8; 16];
-            let is_scm_ctrl = bound_uuid == SCM_CTRL_UUID;
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                if is_scmr {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-scm] MS-SCMR opnum={proc_num} bind={binding_id} call_id={call_id} stub_len={}",
-                        stub.len()
-                    );
-                } else {
-                    let hex_preview: String = stub
-                        .iter()
-                        .take(64)
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-scm] AUX-RPC opnum={proc_num} bind={binding_id} call_id={call_id} stub_len={} hex=[{hex_preview}]",
-                        stub.len()
-                    );
-                }
-            }
-            let ndr_opt: Option<Vec<u8>> = if is_scmr {
-                Some(dispatch_scmr_opnum(proc_num, stub))
-            } else if is_scm_ctrl {
-                match proc_num {
-                    0 => {
-                        // ScmRegisterServiceCtrlDispatcher: [out] 20B CONTEXT_HANDLE + DWORD status=0
-                        let mut out = Vec::with_capacity(24);
-                        out.extend_from_slice(&0u32.to_le_bytes());
-                        out.extend_from_slice(&0x5343_4d01u32.to_le_bytes());
-                        out.extend_from_slice(&[
-                            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                        ]);
-                        out.extend_from_slice(&0u32.to_le_bytes());
-                        Some(out)
-                    }
-                    1 => {
-                        // ScmReadControlMessage: deliver SERVICE_CONTROL_START_OWN once, then stay pending
-                        if !start_sent.swap(true, Ordering::AcqRel) {
-                            Some(build_scm_start_control_ndr())
-                        } else {
-                            None
-                        }
-                    }
-                    2 => {
-                        // ScmCloseServiceCtrlDispatcher: [in,out] 20B zeroed CONTEXT_HANDLE + DWORD status=0
-                        let mut out = vec![0u8; 24];
-                        out[20..24].copy_from_slice(&0u32.to_le_bytes());
-                        Some(out)
-                    }
-                    _ => Some(0u32.to_le_bytes().to_vec()),
-                }
-            } else {
-                Some(0u32.to_le_bytes().to_vec())
-            };
-            if let Some(ndr_reply) = ndr_opt {
-                let resp_data_len = (24 + ndr_reply.len()).min(max_recv.saturating_sub(40));
-                let mut body = vec![0u8; resp_data_len];
-                body[0..8].copy_from_slice(&3u64.to_le_bytes()); // lmtResponse
-                body[8..12].copy_from_slice(&0u32.to_le_bytes()); // Flags
-                body[12..16].copy_from_slice(&call_id.to_le_bytes()); // CallId
-                let copy_n = ndr_reply.len().min(resp_data_len.saturating_sub(24));
-                if copy_n > 0 {
-                    body[24..24 + copy_n].copy_from_slice(&ndr_reply[..copy_n]);
-                }
-                reply_body = Some(body);
-            }
-        }
-        _ => {
-            let fault_len = 16usize.min(max_recv.saturating_sub(40));
-            let mut body = vec![0u8; fault_len];
-            body[0..8].copy_from_slice(&2u64.to_le_bytes()); // lmtFault
-            if fault_len >= 12 {
-                body[8..12].copy_from_slice(&1726u32.to_le_bytes()); // RPC_S_CALL_FAILED
-            }
-            reply_body = Some(body);
-        }
-    }
-
-    let Some(body) = reply_body else {
-        // Pending async call (e.g., 2nd ScmReadControlMessage waiting for stop/shutdown)
-        return STATUS_SUCCESS;
-    };
-    let data_len = body.len();
-    let total_len = 40 + data_len;
-    header[0..2].copy_from_slice(&(data_len as u16).to_le_bytes());
-    header[2..4].copy_from_slice(&(total_len as u16).to_le_bytes());
-
-    if recv_msg.is_null() {
-        // Async send: queue full PORT_MESSAGE reply and notify associated IOCP
-        let mut full = Vec::with_capacity(total_len);
-        full.extend_from_slice(&header);
-        full.extend_from_slice(&body);
-        if let Ok(mut q) = pending_replies.lock() {
-            q.push_back((full, send_msg_ctx));
-        }
-        if let Ok(g) = iocp_slot.lock()
-            && let Some((ref iocp_q, comp_key)) = *g
-        {
-            post_iocp_and_wake(iocp_q, (comp_key, 0, STATUS_SUCCESS, total_len));
-        }
-        return STATUS_SUCCESS;
-    }
-
-    let copy_body = data_len.min(max_recv.saturating_sub(40));
-    unsafe {
-        ptr::copy_nonoverlapping(header.as_ptr(), recv_msg, 40);
-        if copy_body > 0 {
-            ptr::copy_nonoverlapping(body.as_ptr(), recv_msg.add(40), copy_body);
-        }
-    }
-    if !buf_len_ptr.is_null() {
-        unsafe { *buf_len_ptr = 40 + copy_body };
-    }
-    STATUS_SUCCESS
 }
 
 /// Parse the optional UTF-16LE `pszFunction` offset from a KsecDD `IOCTL_KSEC_CNG_DISPATCH`
@@ -17994,103 +15812,19 @@ mod nt_core_tests {
     }
 
     #[test]
-    fn scmr_create_ansi_change_and_query_config_roundtrip() {
-        fn push_astr(buf: &mut Vec<u8>, s: &str) {
-            while (buf.len() & 3) != 0 {
-                buf.push(0);
-            }
-            let cnt = (s.len() + 1) as u32;
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(s.as_bytes());
-            buf.push(0);
-            while (buf.len() & 3) != 0 {
-                buf.push(0);
-            }
+    fn windows_service_and_audio_images_use_the_regular_image_path() {
+        for file in [
+            "ws2_32.dll",
+            "sspicli.dll",
+            "mmdevapi.dll",
+            "netprofm.dll",
+            "services.exe",
+        ] {
+            let path = nt_path_to_linux(0, &format!(r"\SystemRoot\System32\{file}"));
+            assert_eq!(path.file_name().and_then(|s| s.to_str()), Some(file));
+            assert!(crate::d3dkmt::driver_name(&path).is_none());
+            assert!(path.parent().is_some_and(|p| p.ends_with("System32")));
         }
-
-        // OpenSCManagerW -> manager handle
-        let mgr_reply = dispatch_scmr_opnum(15, &[]);
-        assert_eq!(u32::from_le_bytes(mgr_reply[20..24].try_into().unwrap()), 0);
-        let mgr_h = &mgr_reply[0..20];
-
-        // RCreateServiceA (opnum=24)
-        let mut stub = Vec::new();
-        stub.extend_from_slice(mgr_h);
-        push_astr(&mut stub, "GbUnitSvc");
-        stub.extend_from_slice(&0x0002_0000u32.to_le_bytes()); // disp referent
-        push_astr(&mut stub, "Glassbone Unit Svc");
-        stub.extend_from_slice(&0xF01FFu32.to_le_bytes()); // desired access
-        stub.extend_from_slice(&0x10u32.to_le_bytes()); // SERVICE_WIN32_OWN_PROCESS
-        stub.extend_from_slice(&3u32.to_le_bytes()); // SERVICE_DEMAND_START
-        stub.extend_from_slice(&1u32.to_le_bytes()); // SERVICE_ERROR_NORMAL
-        push_astr(&mut stub, "Z:\\tmp\\gb_unit_svc.exe");
-        let create_reply = dispatch_scmr_opnum(24, &stub);
-        assert_eq!(
-            u32::from_le_bytes(create_reply[24..28].try_into().unwrap()),
-            0
-        );
-        let svc_h = &create_reply[4..24];
-
-        // ROpenServiceA (opnum=28)
-        let mut open_stub = Vec::new();
-        open_stub.extend_from_slice(mgr_h);
-        push_astr(&mut open_stub, "GbUnitSvc");
-        open_stub.extend_from_slice(&0xF01FFu32.to_le_bytes());
-        let open_reply = dispatch_scmr_opnum(28, &open_stub);
-        assert_eq!(
-            u32::from_le_bytes(open_reply[20..24].try_into().unwrap()),
-            0
-        );
-
-        // RChangeServiceConfigW (opnum=11): update binary path and start type
-        let mut chg_stub = Vec::new();
-        chg_stub.extend_from_slice(svc_h);
-        chg_stub.extend_from_slice(&u32::MAX.to_le_bytes()); // service_type = NO_CHANGE
-        chg_stub.extend_from_slice(&2u32.to_le_bytes()); // start_type = AUTO_START
-        chg_stub.extend_from_slice(&u32::MAX.to_le_bytes()); // error_control = NO_CHANGE
-        chg_stub.extend_from_slice(&0x0002_0000u32.to_le_bytes()); // lpBinaryPathName ptr
-        ndr_write_conformant_wstr(&mut chg_stub, "Z:\\tmp\\gb_unit_svc_v2.exe");
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // lpLoadOrderGroup = NULL
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // lpdwTagId = NULL
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // lpDependencies = NULL
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // dwDependSize = 0
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // lpServiceStartName = NULL
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // lpPassword = NULL
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // dwPwSize = 0
-        chg_stub.extend_from_slice(&0u32.to_le_bytes()); // lpDisplayName = NULL
-        let chg_reply = dispatch_scmr_opnum(11, &chg_stub);
-        assert_eq!(u32::from_le_bytes(chg_reply[4..8].try_into().unwrap()), 0);
-
-        // RQueryServiceConfigW (opnum=17) with small buffer -> ERROR_INSUFFICIENT_BUFFER (122)
-        let mut q_small = Vec::new();
-        q_small.extend_from_slice(svc_h);
-        q_small.extend_from_slice(&32u32.to_le_bytes());
-        let q_small_reply = dispatch_scmr_opnum(17, &q_small);
-        let needed = u32::from_le_bytes(q_small_reply[36..40].try_into().unwrap());
-        let err_small = u32::from_le_bytes(q_small_reply[40..44].try_into().unwrap());
-        assert_eq!(err_small, 122);
-        assert!(needed > 64);
-
-        // RQueryServiceConfigW (opnum=17) with sufficient buffer -> ERROR_SUCCESS (0)
-        let mut q_ok = Vec::new();
-        q_ok.extend_from_slice(svc_h);
-        q_ok.extend_from_slice(&needed.to_le_bytes());
-        let q_ok_reply = dispatch_scmr_opnum(17, &q_ok);
-        let n = q_ok_reply.len();
-        assert_eq!(
-            u32::from_le_bytes(q_ok_reply[n - 4..n].try_into().unwrap()),
-            0
-        );
-        assert_eq!(
-            u32::from_le_bytes(q_ok_reply[0..4].try_into().unwrap()),
-            0x10
-        );
-        assert_eq!(u32::from_le_bytes(q_ok_reply[4..8].try_into().unwrap()), 2);
-        let mut off = 36usize;
-        let got_path = ndr_read_conformant_wstr(&q_ok_reply, &mut off).unwrap();
-        assert_eq!(got_path, "Z:\\tmp\\gb_unit_svc_v2.exe");
     }
 
     #[test]
@@ -18838,28 +16572,26 @@ mod nt_core_tests {
     }
 
     #[test]
-    fn scm_live_service_state_syncs_across_processes() {
-        let svc = format!("gb_test_svc_{}", std::process::id());
-        let my_pid = std::process::id();
-        write_scm_service_state(&svc, my_pid, 4);
-        let mut entry = ScmServiceEntry {
-            name: svc.clone(),
-            display_name: svc.clone(),
-            image_path: "C:\\Windows\\System32\\svchost.exe".into(),
-            service_type: 0x10,
-            start_type: 3,
-            current_state: 1,
-            pid: None,
-        };
-        refresh_live_scm_service_state(&mut entry);
-        assert_eq!(entry.current_state, 4);
-        assert_eq!(entry.pid, Some(my_pid));
-
-        clear_scm_service_state(&svc);
-        entry.pid = Some(999_999_999);
-        refresh_live_scm_service_state(&mut entry);
-        assert_eq!(entry.current_state, 1);
-        assert_eq!(entry.pid, None);
+    fn missing_servers_never_get_local_replies() {
+        // No module is installed on the host running these tests.
+        if kernel_alpc::is_available() {
+            return;
+        }
+        let args = [0u64; 11];
+        for name in [
+            "NtConnectPort",
+            "NtSecureConnectPort",
+            "NtRequestWaitReplyPort",
+            "NtAlpcConnectPort",
+            "NtAlpcConnectPortEx",
+            "NtAlpcSendWaitReceivePort",
+        ] {
+            assert_eq!(
+                dispatch_nt_syscall(name, 0, &args),
+                STATUS_NOT_IMPLEMENTED,
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,16 @@
 
 struct gb_nt_process;
 
+struct gb_boot_environment {
+	u8 boot_id[16];
+	u32 firmware;
+	u32 reserved;
+	u64 flags;
+};
+
+extern struct gb_boot_environment gb_boot_env;
+void gb_nt_init_boot_environment(void);
+
 struct gb_nt_process *gb_nt_process_create(void);
 void gb_nt_process_destroy(struct gb_nt_process *proc);
 

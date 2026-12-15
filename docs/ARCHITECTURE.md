@@ -1,5 +1,8 @@
 # Glassbone Architecture
 
+> See [Native Windows execution](NATIVE.md) for the current boundary and acceptance
+> criteria. Earlier milestones describe their original test configurations.
+
 Glassbone is a clean-room, zero-virtualization NT 10.0/11 compatibility layer implemented as a loadable x86_64 Linux kernel module (`glassbone.ko`). It has **two co-equal pillars**:
 
 1. **Native Windows `.exe` Execution (Zero-VM, Zero-Wine):** Run real x86_64 Windows PE64 executables directly as Linux processes against an in-kernel NT 10.0 executive, using user-supplied Windows ISO `System32` DLLs (`ntdll.dll`, `kernelbase.dll`, `kernel32.dll`, etc.).

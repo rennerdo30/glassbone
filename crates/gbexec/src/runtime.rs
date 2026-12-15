@@ -1,7 +1,7 @@
 //! Shared runtime primitives for `gbexec`: SUD selector guard, `/dev/glassbone`
 //! NT 10.0 syscall bridge, virtual memory handlers, process heap, and UTF-16 helpers.
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
@@ -76,15 +76,12 @@ pub static GB_FD: AtomicI32 = AtomicI32::new(-1);
 pub static SUD_SELECTOR: AtomicU8 = AtomicU8::new(SUD_ALLOW);
 pub static TRACE_SYSCALLS: AtomicU8 = AtomicU8::new(0);
 pub static MAIN_IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
-pub static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 pub static WOW64_MODE: AtomicU8 = AtomicU8::new(0);
-pub static NTDLL32_WOW64_TRANSITION_VA: AtomicU64 = AtomicU64::new(0);
 static NEXT_LDT_ENTRY: AtomicU32 = AtomicU32::new(1);
 static LOW32_CURSOR: AtomicU64 = AtomicU64::new(0x1800_0000);
 
 pub static PROCESS_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
-pub static ALLOW_STUBS: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone)]
 pub struct VmReservation {
@@ -93,10 +90,8 @@ pub struct VmReservation {
     pub committed: Vec<(usize, usize)>,
 }
 
-static HEAP_ALLOCS: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
 static VM_RESERVATIONS: Mutex<Option<HashMap<usize, VmReservation>>> = Mutex::new(None);
 static GUARD_PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-static TLS_SLOTS: Mutex<Option<Vec<bool>>> = Mutex::new(None);
 
 pub fn is_guard_page(page: usize) -> bool {
     let pg = page & !4095;
@@ -194,21 +189,13 @@ pub fn try_handle_guard_page_fault(cr2: u64, is_compat32: bool) -> bool {
     true
 }
 
-type DynLoadFn = fn(&str) -> Option<u64>;
-type DynFindFn = fn(&str) -> Option<u64>;
-type DynProcFn = fn(u64, &str) -> Option<u64>;
-type ThreadSpawnFn = fn(u64, u64, bool) -> Option<(u64, u32)>;
+type ThreadSpawnFn = fn(u64, u64, bool) -> Option<u32>;
 
-static DYN_LOAD_FN: Mutex<Option<DynLoadFn>> = Mutex::new(None);
-static DYN_FIND_FN: Mutex<Option<DynFindFn>> = Mutex::new(None);
-static DYN_PROC_FN: Mutex<Option<DynProcFn>> = Mutex::new(None);
 static THREAD_SPAWN_FN: Mutex<Option<ThreadSpawnFn>> = Mutex::new(None);
 
 thread_local! {
     static SUD_ACTIVE_ON_THREAD: Cell<bool> = const { Cell::new(false) };
     static THREAD_SUD_PTR: Cell<*const AtomicU8> = const { Cell::new(core::ptr::null()) };
-    static TLS_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
-    static THREAD_TLS_VALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn mark_sud_active_on_current_thread(active: bool) {
@@ -239,42 +226,15 @@ pub fn sud_swap(val: u8) -> u8 {
     }
 }
 
-pub fn register_dyn_loader(load_fn: DynLoadFn, find_fn: DynFindFn, proc_fn: DynProcFn) {
-    if let Ok(mut g) = DYN_LOAD_FN.lock() {
-        *g = Some(load_fn);
-    }
-    if let Ok(mut g) = DYN_FIND_FN.lock() {
-        *g = Some(find_fn);
-    }
-    if let Ok(mut g) = DYN_PROC_FN.lock() {
-        *g = Some(proc_fn);
-    }
-}
-
-pub fn dyn_find_loaded_module(name: &str) -> Option<u64> {
-    let f = (*DYN_FIND_FN.lock().ok()?)?;
-    f(name)
-}
-
 pub fn register_thread_spawner(spawn_fn: ThreadSpawnFn) {
     if let Ok(mut g) = THREAD_SPAWN_FN.lock() {
         *g = Some(spawn_fn);
     }
 }
 
-pub fn spawn_win32_thread(start_addr: u64, param: u64, suspended: bool) -> Option<(u64, u32)> {
+pub fn spawn_win32_thread(start_addr: u64, param: u64, suspended: bool) -> Option<u32> {
     let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
     f(start_addr, param, suspended)
-}
-
-pub fn dyn_load_library(name: &str) -> Option<u64> {
-    let f = (*DYN_LOAD_FN.lock().ok()?)?;
-    f(name)
-}
-
-pub fn dyn_get_proc_address(hmod: u64, name: &str) -> Option<u64> {
-    let f = (*DYN_PROC_FN.lock().ok()?)?;
-    f(hmod, name)
 }
 
 unsafe extern "C" {
@@ -292,7 +252,6 @@ unsafe extern "C" {
     pub fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     pub fn syscall(num: i64, ...) -> i64;
     pub fn getpid() -> i32;
-    pub fn gethostname(name: *mut u8, len: usize) -> i32;
     pub fn _exit(status: i32) -> !;
 }
 
@@ -487,15 +446,6 @@ impl Drop for SudGuard {
     }
 }
 
-pub fn set_last_error(code: u32) {
-    TLS_LAST_ERROR.with(|c| c.set(code));
-    LAST_ERROR.store(code, Ordering::Relaxed);
-}
-
-pub fn get_last_error() -> u32 {
-    TLS_LAST_ERROR.with(|c| c.get())
-}
-
 pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
     let fd = GB_FD.load(Ordering::Relaxed);
     if fd < 0 {
@@ -514,18 +464,10 @@ pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
     }
 }
 
-/// Returns `true` when Microsoft's real Ring-0 `win32k.sys` is loaded in `glassbone.ko`
-/// (unless overridden via `GLASSBONE_LEGACY_GUI_BRIDGE=1`). When active, `gbexec` runs
-/// unmodified Windows `user32.dll`, `gdi32.dll`, `gdi32full.dll`, `msimg32.dll`, and
-/// `win32u.dll` directly against `glassbone.ko` instead of legacy userspace GUI bridges.
+/// Active only after win32k registered its kernel dispatch table.
 pub fn kernel_win32k_active() -> bool {
     static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ACTIVE.get_or_init(|| {
-        if let Ok(v) = std::env::var("GLASSBONE_LEGACY_GUI_BRIDGE")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-        {
-            return false;
-        }
         let mut owned_file = None;
         let fd = {
             let cur = GB_FD.load(Ordering::Acquire);
@@ -1718,119 +1660,9 @@ fn query_linux_page_win_prot(addr: usize) -> u32 {
     0x04
 }
 
-pub fn heap_alloc(size: usize, zero: bool) -> *mut c_void {
-    let alloc_len = size.max(1);
-    let mut buf = vec![0u8; alloc_len];
-    if !zero {
-        // Vec is already zeroed cleanly; keeping deterministic zeroing avoids UB.
-    }
-    let ptr = buf.as_mut_ptr() as usize;
-    if let Ok(mut guard) = HEAP_ALLOCS.lock() {
-        guard.get_or_insert_with(HashMap::new).insert(ptr, buf);
-        ptr as *mut c_void
-    } else {
-        core::ptr::null_mut()
-    }
-}
-
-pub fn heap_free(ptr: *mut c_void) -> bool {
-    if ptr.is_null() {
-        return true;
-    }
-    if let Ok(mut guard) = HEAP_ALLOCS.lock()
-        && let Some(map) = guard.as_mut()
-    {
-        return map.remove(&(ptr as usize)).is_some();
-    }
-    false
-}
-
-pub fn heap_realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
-    if ptr.is_null() {
-        return heap_alloc(new_size, true);
-    }
-    let alloc_len = new_size.max(1);
-    if let Ok(mut guard) = HEAP_ALLOCS.lock()
-        && let Some(map) = guard.as_mut()
-        && let Some(old) = map.remove(&(ptr as usize))
-    {
-        let mut next = vec![0u8; alloc_len];
-        let copy_n = old.len().min(alloc_len);
-        next[..copy_n].copy_from_slice(&old[..copy_n]);
-        let new_ptr = next.as_mut_ptr() as usize;
-        map.insert(new_ptr, next);
-        return new_ptr as *mut c_void;
-    }
-    heap_alloc(alloc_len, true)
-}
-
-pub fn heap_size(ptr: *mut c_void) -> usize {
-    if ptr.is_null() {
-        return 0;
-    }
-    if let Ok(guard) = HEAP_ALLOCS.lock()
-        && let Some(map) = guard.as_ref()
-        && let Some(buf) = map.get(&(ptr as usize))
-    {
-        return buf.len();
-    }
-    0
-}
-
-pub fn tls_alloc() -> u32 {
-    if let Ok(mut guard) = TLS_SLOTS.lock() {
-        let slots = guard.get_or_insert_with(Vec::new);
-        for (i, used) in slots.iter_mut().enumerate() {
-            if !*used {
-                *used = true;
-                THREAD_TLS_VALS.with(|v| {
-                    let mut b = v.borrow_mut();
-                    if i < b.len() {
-                        b[i] = 0;
-                    }
-                });
-                return i as u32;
-            }
-        }
-        if slots.len() < 1088 {
-            let idx = slots.len() as u32;
-            slots.push(true);
-            return idx;
-        }
-    }
-    u32::MAX
-}
-
-pub fn tls_get(idx: u32) -> u64 {
-    let i = idx as usize;
-    THREAD_TLS_VALS.with(|v| v.borrow().get(i).copied().unwrap_or(0))
-}
-
-pub fn tls_set(idx: u32, val: u64) -> bool {
-    let i = idx as usize;
-    if i >= 1088 {
-        return false;
-    }
-    THREAD_TLS_VALS.with(|v| {
-        let mut b = v.borrow_mut();
-        if b.len() <= i {
-            b.resize(i + 1, 0);
-        }
-        b[i] = val;
-    });
-    true
-}
-
-pub fn tls_free(idx: u32) -> bool {
-    let i = idx as usize;
-    if let Ok(mut guard) = TLS_SLOTS.lock()
-        && let Some(slots) = guard.as_mut()
-        && let Some(used) = slots.get_mut(i)
-    {
-        *used = false;
-        return true;
-    }
-    false
+/// Process-lifetime storage for the initial PEB and loader parameters.
+pub fn alloc_bootstrap_bytes(size: usize) -> *mut u8 {
+    Box::leak(vec![0u8; size.max(1)].into_boxed_slice()).as_mut_ptr()
 }
 
 pub unsafe fn read_ansi_cstr(ptr: *const u8, max_bytes: usize) -> String {
@@ -1843,73 +1675,6 @@ pub unsafe fn read_ansi_cstr(ptr: *const u8, max_bytes: usize) -> String {
     }
     let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
     String::from_utf8_lossy(slice).into_owned()
-}
-
-pub unsafe fn write_ansi_cstr(dst: *mut u8, cap: usize, s: &str) -> usize {
-    if dst.is_null() || cap == 0 {
-        return 0;
-    }
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(cap - 1);
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
-        *dst.add(n) = 0;
-    }
-    n
-}
-
-pub unsafe fn read_wide_cstr(ptr: *const u16, max_chars: usize) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    while len < max_chars && unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-    String::from_utf16_lossy(slice)
-}
-
-pub unsafe fn write_wide_cstr(dst: *mut u16, cap: usize, s: &str) -> usize {
-    if dst.is_null() || cap == 0 {
-        return 0;
-    }
-    let mut n = 0usize;
-    for unit in s.encode_utf16() {
-        if n + 1 >= cap {
-            break;
-        }
-        unsafe { *dst.add(n) = unit };
-        n += 1;
-    }
-    unsafe { *dst.add(n) = 0 };
-    n
-}
-
-/* ---------------- Generic Linux Host Hardware Probing ---------------- */
-
-#[derive(Debug, Clone)]
-pub struct HostGpuInfo {
-    pub vendor_id: u32,
-    pub device_id: u32,
-    pub subsys_vendor_id: u32,
-    pub subsys_device_id: u32,
-    pub revision_id: u32,
-    pub vram_bytes: u64,
-    pub shared_bytes: u64,
-    pub description: String,
-    pub chip_type: String,
-    pub pnp_device_path: String,
-}
-
-fn parse_sysfs_hex(path: &std::path::Path) -> Option<u32> {
-    let s = std::fs::read_to_string(path).ok()?;
-    let trimmed = s.trim();
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    u32::from_str_radix(hex, 16).ok()
 }
 
 pub fn host_cpu_count() -> u32 {
@@ -2008,169 +1773,6 @@ pub fn host_total_ram_bytes() -> u64 {
 
 pub fn host_total_pages() -> u32 {
     (host_total_ram_bytes() / 4096).min(u32::MAX as u64) as u32
-}
-
-pub fn host_display_modes() -> &'static [(u32, u32)] {
-    static MODES: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
-    MODES.get_or_init(|| {
-        let mut out: Vec<(u32, u32)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            let mut connectors: Vec<std::path::PathBuf> =
-                entries.flatten().map(|e| e.path()).collect();
-            connectors.sort();
-            for p in connectors {
-                let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
-                if status.trim() != "connected" {
-                    continue;
-                }
-                if let Ok(modes) = std::fs::read_to_string(p.join("modes")) {
-                    for line in modes.lines() {
-                        if let Some((ws, hs)) = line.trim().split_once('x')
-                            && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
-                            && w >= 640
-                            && h >= 480
-                            && !out.contains(&(w, h))
-                        {
-                            out.push((w, h));
-                        }
-                    }
-                    if !out.is_empty() {
-                        break;
-                    }
-                }
-            }
-        }
-        if out.is_empty() {
-            out.extend_from_slice(&[
-                (1920, 1080),
-                (1600, 900),
-                (1280, 720),
-                (1024, 768),
-                (800, 600),
-            ]);
-        }
-        out
-    })
-}
-
-pub fn host_display_size() -> (u32, u32) {
-    host_display_modes()[0]
-}
-
-static GPU_RENDERER_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn set_host_gpu_renderer(renderer: &str) {
-    let clean = renderer.trim();
-    if clean.is_empty() {
-        return;
-    }
-    if let Ok(mut g) = GPU_RENDERER_OVERRIDE.lock() {
-        *g = Some(clean.to_string());
-    }
-}
-
-pub fn host_gpu_info() -> HostGpuInfo {
-    static BASE: std::sync::OnceLock<HostGpuInfo> = std::sync::OnceLock::new();
-    let mut info = BASE
-        .get_or_init(|| {
-            let mut vendor_id = 0x1AF4u32;
-            let mut device_id = 0x1050u32;
-            let mut subsys_vendor_id = 0u32;
-            let mut subsys_device_id = 0u32;
-            let mut revision_id = 0u32;
-            let mut driver_name = String::new();
-            let mut vram_bytes = 0u64;
-
-            if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-                let mut cards: Vec<std::path::PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|s| s.starts_with("card") && !s.contains('-'))
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                cards.sort();
-                for card in cards {
-                    let dev = card.join("device");
-                    let Some(vid) = parse_sysfs_hex(&dev.join("vendor")) else {
-                        continue;
-                    };
-                    let Some(did) = parse_sysfs_hex(&dev.join("device")) else {
-                        continue;
-                    };
-                    vendor_id = vid;
-                    device_id = did;
-                    subsys_vendor_id =
-                        parse_sysfs_hex(&dev.join("subsystem_vendor")).unwrap_or(vid);
-                    subsys_device_id =
-                        parse_sysfs_hex(&dev.join("subsystem_device")).unwrap_or(did);
-                    revision_id = parse_sysfs_hex(&dev.join("revision")).unwrap_or(0);
-                    if let Ok(s) = std::fs::read_to_string(dev.join("mem_info_vram_total"))
-                        && let Ok(v) = s.trim().parse::<u64>()
-                        && v > 0
-                    {
-                        vram_bytes = v;
-                    }
-                    if let Ok(uev) = std::fs::read_to_string(dev.join("uevent")) {
-                        for line in uev.lines() {
-                            if let Some(d) = line.strip_prefix("DRIVER=") {
-                                driver_name = d.trim().to_string();
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-
-            let total_ram = host_total_ram_bytes();
-            let shared_bytes = (total_ram / 2).max(1024 * 1024 * 1024);
-            if vram_bytes == 0 {
-                // Virtual/UMA adapters without dedicated VRAM sysfs node share host RAM budget.
-                vram_bytes = (total_ram / 4).clamp(1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
-            }
-            let vendor_label = match vendor_id {
-                0x1002 => "AMD",
-                0x10DE => "NVIDIA",
-                0x8086 => "Intel",
-                0x1AF4 => "VirtIO",
-                _ => "Linux DRM",
-            };
-            let chip_type = if driver_name.is_empty() {
-                format!("{vendor_label} GPU ({vendor_id:04X}:{device_id:04X})")
-            } else {
-                format!("{vendor_label} {driver_name} ({vendor_id:04X}:{device_id:04X})")
-            };
-            let description = format!("{chip_type} (Glassbone WDDM)");
-            let subsys_combined =
-                (subsys_device_id & 0xFFFF).wrapping_shl(16) | (subsys_vendor_id & 0xFFFF);
-            let pnp_device_path = format!(
-                "\\\\?\\PCI#VEN_{vendor_id:04X}&DEV_{device_id:04X}&SUBSYS_{subsys_combined:08X}&REV_{revision_id:02X}#3&00000000&0&00#{{1ca05180-a699-450a-9a0c-de4fbe3ddd89}}"
-            );
-            HostGpuInfo {
-                vendor_id,
-                device_id,
-                subsys_vendor_id,
-                subsys_device_id,
-                revision_id,
-                vram_bytes,
-                shared_bytes,
-                description,
-                chip_type,
-                pnp_device_path,
-            }
-        })
-        .clone();
-
-    if let Ok(g) = GPU_RENDERER_OVERRIDE.lock()
-        && let Some(ref r) = *g
-    {
-        info.chip_type = r.clone();
-        info.description = format!("{r} (Glassbone WDDM)");
-    }
-    info
 }
 
 #[cfg(test)]

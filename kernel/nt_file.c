@@ -469,10 +469,14 @@ static bool gb_file_is_virtual_device_path(const char *nt_path)
 	if (!strncasecmp(p, "\\??\\PIPE", 8) || !strncasecmp(p, "\\DosDevices\\pipe", 16) ||
 	    !strncasecmp(p, "\\Global??\\pipe", 14) || !strncasecmp(p, "\\\\.\\pipe", 8))
 		return true;
-	/* Synthetic gbexec DLLs generated on demand */
-	if (strstr(p, "glassbone_umd") || strstr(p, "glassbone_nlm") ||
-	    strstr(p, "glassbone_audio"))
-		return true;
+	/* Only Glassbone's own generated display drivers use the loader path. */
+	{
+		const char *leaf = strrchr(p, '\\');
+		leaf = leaf ? leaf + 1 : p;
+		if (!strcasecmp(leaf, "glassbone_umd32.dll") ||
+		    !strcasecmp(leaf, "glassbone_umd64.dll"))
+			return true;
+	}
 	/* Non-drive \??\<DeviceName> (e.g. \??\BEDaisy, \??\Root#...) */
 	if (!strncasecmp(p, "\\??\\", 4)) {
 		const char *rest = p + 4;

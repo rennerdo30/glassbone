@@ -1,5 +1,8 @@
 # Windowing and graphics: the real win32k in glassbone.ko
 
+> See [Native Windows execution](NATIVE.md) for the current boundary and acceptance
+> criteria. Earlier milestones describe their original test configurations.
+
 Owner decision (2026-12-11): GUI programs run on Microsoft's real kernel-mode window
 manager and graphics drivers. Glassbone emulates only the NT kernel underneath them.
 The user32/gdi32 bridges in gbexec are debt and are retired as this lands.

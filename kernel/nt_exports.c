@@ -47,6 +47,7 @@
 #include <linux/refcount.h>
 
 #include "nt_abi.h"
+#include "nt_syscall.h"
 #include "nt_exports.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
@@ -5141,24 +5142,18 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 					     sys_info_len, ret_len);
 	case 76: /* SystemFirmwareTableInformation (e.g. ACPI BGRT query) */
 		return STATUS_NOT_FOUND;
-	case 90: { /* SystemBootEnvironmentInformation (32 bytes) */
-		u8 be[32];
-
+	case 90: /* SystemBootEnvironmentInformation */
 		if (ret_len)
-			*ret_len = sizeof(be);
-		if (!sys_info || sys_info_len < sizeof(be))
+			*ret_len = sizeof(gb_boot_env);
+		if (!sys_info || sys_info_len < sizeof(gb_boot_env))
 			return STATUS_INFO_LENGTH_MISMATCH;
-		memset(be, 0, sizeof(be));
-		be[0] = 0x47; be[1] = 0x42; /* synthetic boot GUID */
-		*(u32 *)(be + 16) = 2U;     /* FirmwareTypeUefi */
-		memcpy(sys_info, be, sizeof(be));
+		memcpy(sys_info, &gb_boot_env, sizeof(gb_boot_env));
 		return STATUS_SUCCESS;
-	}
 	case 103: { /* SystemCodeIntegrityInformation */
 		struct {
 			ULONG Length;
 			ULONG CodeIntegrityOptions;
-		} ci = { 8, 0x00000001U }; /* CODEINTEGRITY_OPTION_ENABLED */
+		} ci = { 8, 0 }; /* NT code integrity is not enforced. */
 
 		if (ret_len)
 			*ret_len = sizeof(ci);

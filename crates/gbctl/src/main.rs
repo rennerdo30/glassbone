@@ -103,6 +103,11 @@ fn cmd_boot(windows_dir: &str, import_journal: Option<&str>) -> Result<(), Strin
         records_replayed: 0,
         records_imported: 0,
     };
+    if windows_dir.is_empty() || windows_dir.len() >= req.system_root.len() {
+        return Err(
+            "boot requires a non-empty Windows directory within the kernel path limit".into(),
+        );
+    }
     copy_str_to_fixed(&mut req.system_root, windows_dir);
     if let Some(j) = import_journal {
         copy_str_to_fixed(&mut req.import_journal, j);
@@ -111,6 +116,21 @@ fn cmd_boot(windows_dir: &str, import_journal: Option<&str>) -> Result<(), Strin
     let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_BOOT, &mut req) };
     if rc < 0 {
         return Err(format!("boot failed: {}", std::io::Error::last_os_error()));
+    }
+    let active = fixed_bytes_to_str(&req.system_root);
+    let same = matches!(
+        (Path::new(windows_dir).canonicalize(), Path::new(active).canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    );
+    // The kernel reports an existing installation with STATUS_OBJECT_NAME_COLLISION.
+    if !matches!(req.nt_status as u32, 0 | 0xc0000035) || !same || req.hives_loaded == 0 {
+        return Err(format!(
+            "boot of {windows_dir} failed (NTSTATUS=0x{:08x}, {} hives, active path '{active}')",
+            req.nt_status as u32, req.hives_loaded
+        ));
+    }
+    if req.nt_status != 0 && import_journal.is_some() {
+        return Err("installation already booted, journal was not imported".into());
     }
     println!(
         "booted on {windows_dir}: {} registry hives, {} journal records, {} imported \
