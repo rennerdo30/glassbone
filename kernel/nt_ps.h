@@ -193,7 +193,15 @@ void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base, u32
 				     const char *image_name, const char *image_path);
 
 /* Process metadata, termination, and enumeration (K3) */
-void      gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status);
+enum gb_ps_exit_request {
+	GB_PS_EXIT_PROCESS_IMPLICIT,
+	GB_PS_EXIT_PROCESS,
+	GB_PS_EXIT_THREAD_IMPLICIT,
+	GB_PS_EXIT_THREAD,
+};
+NTSTATUS  gb_ps_register_user_thread(u64 teb);
+NTSTATUS  gb_ps_wait_for_rundown(void);
+NTSTATUS  gb_ps_terminate_self(enum gb_ps_exit_request request, NTSTATUS *status, u32 *action);
 NTSTATUS  gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status);
 
 /* The caller keeps its process handle reference until the target is put.

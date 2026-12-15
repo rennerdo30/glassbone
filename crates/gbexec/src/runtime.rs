@@ -719,6 +719,12 @@ pub fn kernel_service(name: &str) -> Option<u32> {
 
 /// Calls a system service of the kernel in this thread with up to 17 arguments.
 pub fn kernel_service_call_slice(id: u32, args: &[u64]) -> i32 {
+    kernel_service_reply(id, args).nt_status
+}
+
+/// Only consume reply arguments after an exact success. In particular the
+/// termination disposition is kernel output and never comes from the caller.
+pub fn kernel_service_reply(id: u32, args: &[u64]) -> GbServiceCall {
     let fd = GB_FD.load(Ordering::Acquire);
     let mut req = GbServiceCall {
         service: id,
@@ -727,11 +733,35 @@ pub fn kernel_service_call_slice(id: u32, args: &[u64]) -> i32 {
     let n = args.len().min(GB_SERVICE_MAX_ARGS);
     req.args[..n].copy_from_slice(&args[..n]);
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &mut req) };
-    if rc < 0 {
-        STATUS_UNSUCCESSFUL
-    } else {
-        req.nt_status
+    if rc != 0 {
+        req.nt_status = STATUS_UNSUCCESSFUL;
     }
+    req
+}
+
+fn thread_operation(kind: u32, teb: u64) -> i32 {
+    let mut op = GbHandleOp {
+        op: kind,
+        handle: teb,
+        nt_status: STATUS_UNSUCCESSFUL,
+        ..Default::default()
+    };
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 || unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) } != 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    op.nt_status
+}
+
+pub fn kernel_register_thread(teb: u64) -> Result<(), i32> {
+    match thread_operation(glassbone_uapi::GB_HANDLE_OP_REGISTER_THREAD, teb) {
+        0 => Ok(()),
+        status => Err(status),
+    }
+}
+
+pub fn kernel_wait_rundown() -> i32 {
+    thread_operation(glassbone_uapi::GB_HANDLE_OP_WAIT_RUNDOWN, 0)
 }
 
 /// Calls a system service of the kernel in this thread with the system call's arguments.

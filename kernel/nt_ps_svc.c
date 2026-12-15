@@ -3,7 +3,7 @@
  * NT Process & Thread system services of the glassbone kernel
  * (docs/KERNEL.md, stage K3).
  *
- * Implements NtOpenProcess, NtOpenThread, NtTerminateProcess,
+ * Implements NtOpenProcess, NtOpenThread, NtTerminateProcess, NtTerminateThread,
  * NtQueryInformationProcess, NtSetInformationProcess,
  * NtQueryInformationThread, NtSetInformationThread,
  * NtGetNextProcess, NtGetNextThread, NtReadVirtualMemory, and
@@ -45,6 +45,7 @@
 #define GB_PROCESS_VM_WRITE       0x00000020U
 #define GB_PROCESS_ALL_ACCESS     0x001FFFFFU
 #define GB_THREAD_ALL_ACCESS      0x001FFFFFU
+#define GB_THREAD_TERMINATE       0x00000001U
 #define GB_THREAD_SUSPEND_RESUME  0x00000002U
 #define GB_THREAD_QUERY_INFO      0x00000040U
 #define GB_THREAD_SET_LIMITED     0x00000400U
@@ -677,36 +678,70 @@ NTSTATUS gb_svc_NtOpenThread(const u64 *a)
 	return st;
 }
 
-/* ---- NtTerminateProcess ---- */
+/* ---- NtTerminateProcess / NtTerminateThread ---- */
+
+static NTSTATUS gb_ps_self_exit(u64 *a, enum gb_ps_exit_request request)
+{
+	NTSTATUS status = (NTSTATUS)(u32)a[1], st;
+	u32 action = GB_TERMINATE_RETURN;
+
+	st = gb_ps_terminate_self(request, &status, &action);
+	if (NT_SUCCESS(st)) {
+		a[GB_TERMINATE_ACTION_INDEX] = action;
+		a[GB_TERMINATE_STATUS_INDEX] = (u32)status;
+	}
+	return st;
+}
 
 /* NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus) */
-NTSTATUS gb_svc_NtTerminateProcess(const u64 *a)
+NTSTATUS gb_svc_NtTerminateProcess(u64 *a)
 {
 	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
-	NTSTATUS exit_status = (NTSTATUS)(u32)a[1];
-	PVOID obj = NULL;
-	ACCESS_MASK granted = 0;
+	PEPROCESS proc;
+	ACCESS_MASK granted;
+	bool deref;
 	NTSTATUS st;
 
 	if (!proc_h)
-		return STATUS_NOT_IMPLEMENTED;
-	if (proc_h == GB_CURRENT_PROCESS_HANDLE) {
-		gb_ps_set_process_exit_status(gb_ps_current_process(), exit_status);
-		return STATUS_NOT_IMPLEMENTED;
-	}
+		return gb_ps_self_exit(a, GB_PS_EXIT_PROCESS_IMPLICIT);
+	if (proc_h == GB_CURRENT_PROCESS_HANDLE)
+		return gb_ps_self_exit(a, GB_PS_EXIT_PROCESS);
 
-	if (gb_ob_is_kernel_handle(proc_h))
-		return STATUS_INVALID_HANDLE;
-	st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &obj, &granted);
+	st = gb_ps_resolve_process_handle(proc_h, &proc, &granted, &deref);
 	if (!NT_SUCCESS(st))
 		return st;
-	if (!(granted & GB_PROCESS_TERMINATE)) {
-		gb_ob_dereference(obj);
-		return STATUS_ACCESS_DENIED;
-	}
+	if (!(granted & GB_PROCESS_TERMINATE))
+		st = STATUS_ACCESS_DENIED;
+	else if (proc == gb_ps_thread_process(gb_ps_current_thread()))
+		st = gb_ps_self_exit(a, GB_PS_EXIT_PROCESS);
+	else
+		st = gb_ps_terminate_process(proc, (NTSTATUS)(u32)a[1]);
+	if (deref)
+		gb_ps_dereference(proc);
+	return st;
+}
 
-	st = gb_ps_terminate_process(obj, exit_status);
-	gb_ob_dereference(obj);
+NTSTATUS gb_svc_NtTerminateThread(u64 *a)
+{
+	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
+	PETHREAD thread;
+	ACCESS_MASK granted;
+	bool deref;
+	NTSTATUS st;
+
+	if (!thread_h)
+		return gb_ps_self_exit(a, GB_PS_EXIT_THREAD_IMPLICIT);
+	st = gb_ps_resolve_thread_handle(thread_h, &thread, &granted, &deref);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(granted & GB_THREAD_TERMINATE))
+		st = STATUS_ACCESS_DENIED;
+	else if (thread == gb_ps_current_thread())
+		st = gb_ps_self_exit(a, GB_PS_EXIT_THREAD);
+	else
+		st = gb_ps_signaled(thread) ? STATUS_THREAD_IS_TERMINATING : STATUS_NOT_SUPPORTED;
+	if (deref)
+		gb_ps_dereference(thread);
 	return st;
 }
 

@@ -149,6 +149,19 @@ pub const GB_HANDLE_OP_ADOPT_CHILD: u32 = 10;
 pub const GB_HANDLE_OP_SYSTEM_PROCESS: u32 = 11;
 /// Prepare a child and snapshot inherited handles in the creator.
 pub const GB_HANDLE_OP_PREPARE_INHERIT: u32 = 12;
+/// Register this thread's TEB before entering Windows code.
+pub const GB_HANDLE_OP_REGISTER_THREAD: u32 = 13;
+/// Wait for the first NULL NtTerminateProcess request to drain peer threads.
+pub const GB_HANDLE_OP_WAIT_RUNDOWN: u32 = 14;
+
+/// Only termination calls return a disposition and the full NT exit status.
+pub const GB_TERMINATE_ACTION_INDEX: usize = 2;
+pub const GB_TERMINATE_STATUS_INDEX: usize = 3;
+pub const GB_TERMINATE_RETURN: u64 = 0;
+pub const GB_TERMINATE_EXIT_THREAD: u64 = 1;
+pub const GB_TERMINATE_EXIT_GROUP: u64 = 2;
+pub const GB_TERMINATE_DRAIN_PEERS: u64 = 3;
+pub const GB_TERMINATE_SIGNAL: i32 = 37;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

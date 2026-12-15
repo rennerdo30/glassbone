@@ -4,15 +4,16 @@
 //! `NtOpenProcess`, `NtOpenThread`, `NtGetNextProcess`, and `NtGetNextThread`
 //! return real kernel `Process` / `Thread` handles (`GB_HANDLE_KIND_KERNEL`)
 //! backed by `_EPROCESS` / `_ETHREAD` in the kernel's Object Manager.
-//! `NtReadVirtualMemory`, `NtWriteVirtualMemory`, `NtTerminateProcess`,
-//! `NtQueryInformationProcess`, `NtQueryInformationThread`, and
-//! `NtSetInformationThread` forward directly to `glassbone.ko` for pseudo
-//! handles (`-1`/`-2`) and real kernel handles, falling back to `gbexec` only
-//! for legacy `NtCreateUserProcess` / `NtCreateThreadEx` handles or unported
-//! information classes (`STATUS_NOT_IMPLEMENTED`).
+//! Process status, address space access and lifetime decisions all belong to
+//! these objects, including after a child has exited. Only the calling task
+//! can perform the final host thread or group exit requested by the kernel.
 
-use super::{PEB_ADDRESS, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, kernel_sync, with_nt};
-use crate::runtime::{kernel_service, kernel_service_call};
+use super::{STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, kernel_sync, with_nt};
+use crate::runtime::{self, kernel_service, kernel_service_call};
+use glassbone_uapi::{
+    GB_TERMINATE_ACTION_INDEX, GB_TERMINATE_DRAIN_PEERS, GB_TERMINATE_EXIT_GROUP,
+    GB_TERMINATE_EXIT_THREAD, GB_TERMINATE_RETURN, GB_TERMINATE_STATUS_INDEX,
+};
 use std::ptr;
 use std::sync::atomic::Ordering;
 
@@ -20,11 +21,6 @@ const CURRENT_PROCESS: u64 = u64::MAX;
 const CURRENT_PROCESS_32: u64 = 0xFFFF_FFFF;
 const CURRENT_THREAD: u64 = u64::MAX - 1;
 const CURRENT_THREAD_32: u64 = 0xFFFF_FFFE;
-
-/// Whether the running kernel exposes the K3 process/thread system services.
-pub fn is_available() -> bool {
-    kernel_service("NtOpenProcess").is_some()
-}
 
 fn is_current_process(h: u64) -> bool {
     h == CURRENT_PROCESS || h == CURRENT_PROCESS_32
@@ -83,83 +79,115 @@ pub fn kernel_thread_tid(h: u64) -> Option<u32> {
     None
 }
 
-/// Dispatches Stage K3 Process & Thread system calls to `glassbone.ko`.
-/// Returns `None` to fall back to `gbexec` for legacy handles or unported
-/// information classes.
-pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
-    if !is_available() {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum Disposition {
+    Return,
+    Thread(u32),
+    Group(u32),
+    Rundown(u32),
+}
+
+fn disposition(status: i32, action: u64, code: u64) -> Result<Disposition, i32> {
+    if status != STATUS_SUCCESS {
+        return Err(status);
     }
-    match name {
-        "NtOpenProcess" | "NtOpenThread" | "NtGetNextProcess" => call_kernel(name, args),
-        "NtGetNextThread" => {
-            let proc_ok = is_current_process(args[0]) || kernel_sync::is_kernel_handle(args[0]);
-            let prev_ok = args[1] == 0 || kernel_sync::is_kernel_handle(args[1]);
-            if !proc_ok || !prev_ok {
-                return None;
+    let code = u32::try_from(code).map_err(|_| STATUS_UNSUCCESSFUL)?;
+    match action {
+        GB_TERMINATE_RETURN => Ok(Disposition::Return),
+        GB_TERMINATE_EXIT_THREAD => Ok(Disposition::Thread(code)),
+        GB_TERMINATE_EXIT_GROUP => Ok(Disposition::Group(code)),
+        GB_TERMINATE_DRAIN_PEERS => Ok(Disposition::Rundown(code)),
+        _ => Err(STATUS_UNSUCCESSFUL),
+    }
+}
+
+fn finish_thread(code: u32) -> ! {
+    let tid = runtime::current_win_tid();
+    let done = with_nt(|st| {
+        st.thread_sync
+            .get(&tid)
+            .map(|(d, _)| std::sync::Arc::clone(d))
+    });
+    if let Some(done) = done
+        && let Ok(mut status) = done.0.lock()
+    {
+        *status = Some(code);
+        done.1.notify_all();
+    }
+    super::unregister_thread_teb(tid);
+    unsafe {
+        runtime::prctl(59, 0, 0, 0, 0);
+        runtime::syscall(60, code as i64); // SYS_exit leaves peers running
+    }
+    std::process::abort()
+}
+
+fn terminate(name: &str, handle: u64, code: u32) -> i32 {
+    let Some(id) = kernel_service(name) else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    let mut request = [handle, u64::from(code)];
+    // A NULL process call initiates user-mode rundown. A second call is needed
+    // here only if a peer could not exit before the kernel's bounded wait.
+    for attempt in 0..2 {
+        let reply = runtime::kernel_service_reply(id, &request);
+        match disposition(
+            reply.nt_status,
+            reply.args[GB_TERMINATE_ACTION_INDEX],
+            reply.args[GB_TERMINATE_STATUS_INDEX],
+        ) {
+            Err(status) => return status,
+            Ok(Disposition::Return) => return STATUS_SUCCESS,
+            Ok(Disposition::Group(status)) => {
+                if super::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    eprintln!(
+                        "[gbexec-nt] NtTerminateProcess(pid={}, h={handle:#x}, code=0x{status:08x} ({status}))",
+                        std::process::id()
+                    );
+                }
+                unsafe { runtime::_exit(status as i32) }
             }
-            let mut adj = *args;
-            if is_current_process(adj[0]) {
-                adj[0] = CURRENT_PROCESS;
-            }
-            call_kernel(name, &adj)
-        }
-        "NtTerminateProcess" => {
-            if is_current_process(args[0]) {
-                // Record the 32-bit NT exit status in kernel _EPROCESS, then let
-                // gbexec perform its normal exit sequence.
-                let mut adj = *args;
-                adj[0] = CURRENT_PROCESS;
-                let _ = call_kernel(name, &adj);
-                return None;
-            }
-            if kernel_sync::is_kernel_handle(args[0]) {
-                return call_kernel(name, args);
-            }
-            None
-        }
-        "NtReadVirtualMemory" | "NtWriteVirtualMemory" => {
-            if is_current_process(args[0]) {
-                let mut adj = *args;
-                adj[0] = CURRENT_PROCESS;
-                return call_kernel(name, &adj);
-            }
-            if kernel_sync::is_kernel_handle(args[0]) {
-                return call_kernel(name, args);
-            }
-            None
-        }
-        "NtQueryInformationProcess" => {
-            let is_self = is_current_process(args[0]);
-            if !is_self && !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            let mut adj = *args;
-            if is_self {
-                adj[0] = CURRENT_PROCESS;
-            }
-            let st = call_kernel(name, &adj)?;
-            if st == STATUS_NOT_IMPLEMENTED {
-                return None;
-            }
-            // If ProcessBasicInformation on self ran before GB_REGISTER_PROCESS,
-            // make sure PebBaseAddress is still populated from PEB_ADDRESS.
-            if st == STATUS_SUCCESS && is_self && (args[1] as u32) == 0 && (args[3] as u32) == 48 {
-                let out = args[2] as *mut u8;
-                if !out.is_null() {
-                    let cur_peb = unsafe { ptr::read_unaligned(out.add(8) as *const u64) };
-                    if cur_peb == 0 {
-                        let peb = PEB_ADDRESS.load(Ordering::Acquire);
-                        if peb != 0 {
-                            unsafe {
-                                ptr::copy_nonoverlapping(peb.to_le_bytes().as_ptr(), out.add(8), 8);
-                            }
-                        }
-                    }
+            Ok(Disposition::Thread(status)) => finish_thread(status),
+            Ok(Disposition::Rundown(status))
+                if attempt == 0 && name == "NtTerminateProcess" && handle == 0 =>
+            {
+                match runtime::kernel_wait_rundown() {
+                    STATUS_SUCCESS => return STATUS_SUCCESS,
+                    0x102 => request[1] = u64::from(status),
+                    error => return error,
                 }
             }
-            Some(st)
+            _ => return STATUS_UNSUCCESSFUL,
         }
+    }
+    STATUS_UNSUCCESSFUL
+}
+
+/// No PID-based fallback. Missing services and invalid handles fail at the NT boundary.
+pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
+    match name {
+        "NtTerminateProcess" | "NtTerminateThread" => {
+            let handle = match name {
+                "NtTerminateProcess" if is_current_process(args[0]) => CURRENT_PROCESS,
+                "NtTerminateThread" if is_current_thread(args[0]) => CURRENT_THREAD,
+                _ => args[0],
+            };
+            Some(terminate(name, handle, args[1] as u32))
+        }
+        "NtOpenProcess" | "NtGetNextProcess" => {
+            Some(call_kernel(name, args).unwrap_or(STATUS_NOT_IMPLEMENTED))
+        }
+        "NtGetNextThread"
+        | "NtReadVirtualMemory"
+        | "NtWriteVirtualMemory"
+        | "NtQueryInformationProcess" => {
+            let mut adj = *args;
+            if is_current_process(args[0]) {
+                adj[0] = CURRENT_PROCESS;
+            }
+            Some(call_kernel(name, &adj).unwrap_or(STATUS_NOT_IMPLEMENTED))
+        }
+        "NtOpenThread" => call_kernel(name, args),
         "NtQueryInformationThread" => {
             let is_self = is_current_thread(args[0]);
             if !is_self && !kernel_sync::is_kernel_handle(args[0]) {
@@ -225,5 +253,39 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             Some(st)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn termination_preserves_all_nt_status_bits() {
+        for code in [0, 0x103, 0x1234_565a, 0xc000_0005, u32::MAX] {
+            assert_eq!(
+                disposition(0, GB_TERMINATE_EXIT_GROUP, u64::from(code)),
+                Ok(Disposition::Group(code))
+            );
+            assert_eq!(
+                disposition(0, GB_TERMINATE_EXIT_THREAD, u64::from(code)),
+                Ok(Disposition::Thread(code))
+            );
+            assert_eq!(
+                disposition(0, GB_TERMINATE_DRAIN_PEERS, u64::from(code)),
+                Ok(Disposition::Rundown(code))
+            );
+        }
+    }
+
+    #[test]
+    fn termination_never_uses_a_failed_or_unknown_disposition() {
+        assert_eq!(disposition(-1, GB_TERMINATE_EXIT_GROUP, 5), Err(-1));
+        assert_eq!(
+            disposition(0, GB_TERMINATE_RETURN, 0),
+            Ok(Disposition::Return)
+        );
+        assert!(disposition(0, u64::MAX, 5).is_err());
+        assert!(disposition(0, GB_TERMINATE_EXIT_GROUP, 1 << 32).is_err());
     }
 }

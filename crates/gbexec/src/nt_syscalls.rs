@@ -6,10 +6,10 @@
 //! dispatcher works across Windows builds without hardcoded syscall numbers.
 
 use crate::runtime::{
-    _exit, GB_FD, MAIN_EXE_PATH, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE,
-    TRACE_SYSCALLS, WOW64_MODE, getpid, handle_nt_alloc_vm, handle_nt_alloc_vm_ex,
-    handle_nt_free_vm, handle_nt_protect_vm, invoke_kernel_nt_syscall, ioctl, is_guard_page,
-    lookup_vm_reservation, mmap, munmap, syscall,
+    GB_FD, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, TRACE_SYSCALLS,
+    WOW64_MODE, getpid, handle_nt_alloc_vm, handle_nt_alloc_vm_ex, handle_nt_free_vm,
+    handle_nt_protect_vm, invoke_kernel_nt_syscall, ioctl, is_guard_page, lookup_vm_reservation,
+    mmap, munmap, syscall,
 };
 use core::ffi::c_void;
 use core::ptr;
@@ -31,7 +31,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -97,7 +96,6 @@ fn matches_std_handle(h: u64, std_h: u64) -> bool {
 const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 const NT_HANDLE_BASE: u64 = 0x0002_0000;
 const SYS_GETTID: i64 = 186;
-const SYS_EXIT: i64 = 60;
 const SYS_DUP: i64 = 32;
 const SYS_FTRUNCATE: i64 = 77;
 const SYS_CLOSE: i64 = 3;
@@ -1805,10 +1803,6 @@ enum NtObject {
         path: PathBuf,
         overlapped: bool,
     },
-    Process {
-        child: Arc<Mutex<Option<std::process::Child>>>,
-        pid: u32,
-    },
     Thread {
         tid: u32,
         done: Arc<(Mutex<Option<u32>>, Condvar)>,
@@ -1840,7 +1834,6 @@ impl NtObject {
             Self::IoCompletion { .. } => "IoCompletion",
             Self::WorkerFactory { .. } => "TpWorkerFactory",
             Self::WaitCompletionPacket { .. } => "WaitCompletionPacket",
-            Self::Process { .. } => "Process",
             Self::Thread { .. } => "Thread",
             Self::DebugObject { .. } => "DebugObject",
         }
@@ -1959,10 +1952,6 @@ impl NtObject {
                 stream: Arc::clone(stream),
                 path: path.clone(),
                 overlapped: *overlapped,
-            },
-            Self::Process { child, pid } => Self::Process {
-                child: Arc::clone(child),
-                pid: *pid,
             },
             Self::Thread { tid, done, gate } => Self::Thread {
                 tid: *tid,
@@ -2450,16 +2439,6 @@ fn import_handle_from_spec(spec: &str) -> Option<(NtObject, Option<String>)> {
                 NtObject::Mutant {
                     state: Arc::new((Mutex::new((0, 0)), Condvar::new())),
                     shm_ptr: mem as usize,
-                },
-                None,
-            ))
-        }
-        "proc" if parts.len() >= 2 => {
-            let pid: u32 = parts[1].parse().ok()?;
-            Some((
-                NtObject::Process {
-                    child: Arc::new(Mutex::new(None)),
-                    pid,
                 },
                 None,
             ))
@@ -6988,319 +6967,6 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
     }
 }
 
-pub fn record_process_exit_code(pid: u32, code: u32) {
-    if pid == 0 {
-        return;
-    }
-    let path = format!("/dev/shm/gb_exit_{pid}");
-    let _ = std::fs::write(&path, code.to_le_bytes());
-}
-
-fn read_process_exit_code(pid: u32) -> Option<u32> {
-    if pid == 0 {
-        return None;
-    }
-    let path = format!("/dev/shm/gb_exit_{pid}");
-    let bytes = std::fs::read(&path).ok()?;
-    if bytes.len() >= 4 {
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    } else {
-        None
-    }
-}
-
-fn clear_process_exit_code(pid: u32) {
-    if pid != 0 {
-        let _ = std::fs::remove_file(format!("/dev/shm/gb_exit_{pid}"));
-    }
-}
-
-fn nt_query_information_process(args: &[u64; 11]) -> i32 {
-    let proc_h = args[0];
-    ensure_remote_handle_imported(proc_h);
-    let class = args[1] as u32;
-    let out = args[2] as *mut u8;
-    let len = args[3] as usize;
-    let ret_len = args[4] as *mut u32;
-    // Authentic NT ProbeForWrite validation on user-mode output pointers:
-    // invalid/unmapped non-null pointers (e.g., ret_len = 0x1) return STATUS_ACCESS_VIOLATION
-    // before modifying *out.
-    const MM_USER_PROBE_MIN: usize = 0x1_0000;
-    const MM_USER_PROBE_MAX: usize = 0x0000_7FFF_FFFF_0000;
-    if !ret_len.is_null() {
-        let addr = ret_len as usize;
-        if !(MM_USER_PROBE_MIN..MM_USER_PROBE_MAX).contains(&addr) {
-            return 0xC000_0005u32 as i32; // STATUS_ACCESS_VIOLATION
-        }
-    }
-    if !out.is_null() {
-        let addr = out as usize;
-        if !(MM_USER_PROBE_MIN..MM_USER_PROBE_MAX).contains(&addr) {
-            return 0xC000_0005u32 as i32; // STATUS_ACCESS_VIOLATION
-        }
-    } else if len > 0 {
-        return 0xC000_0005u32 as i32; // STATUS_ACCESS_VIOLATION
-    }
-    match class {
-        0 => {
-            // ProcessBasicInformation (48 bytes)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 48 };
-            }
-            if out.is_null() || len < 48 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let peb = PEB_ADDRESS.load(Ordering::Acquire);
-            let child_info = with_nt(|st| match st.handles.get(&proc_h) {
-                Some(NtObject::Process { child, pid }) => Some((Arc::clone(child), *pid)),
-                _ => None,
-            });
-            let (exit_st, pid, ppid) = if let Some((ch, pid)) = child_info {
-                let st = if let Ok(mut g) = ch.lock()
-                    && let Some(c) = g.as_mut()
-                {
-                    match c.try_wait() {
-                        Ok(Some(es)) => {
-                            if let Some(full_code) = read_process_exit_code(pid) {
-                                full_code
-                            } else if let Some(code) = es.code() {
-                                code as u32
-                            } else {
-                                match es.signal() {
-                                    Some(11 | 7) => 0xC000_0005u32, // STATUS_ACCESS_VIOLATION
-                                    Some(4) => 0xC000_001Du32,      // STATUS_ILLEGAL_INSTRUCTION
-                                    Some(6) => 0xC000_0409u32,      // STATUS_STACK_BUFFER_OVERRUN
-                                    _ => 0xC000_0001u32,            // STATUS_UNSUCCESSFUL
-                                }
-                            }
-                        }
-                        _ => 259u32, // STILL_ACTIVE
-                    }
-                } else if pid_is_alive_non_zombie(pid) {
-                    259u32 // STILL_ACTIVE
-                } else {
-                    read_process_exit_code(pid).unwrap_or(0)
-                };
-                let pp = std::fs::read_to_string(format!("/proc/{pid}/status"))
-                    .ok()
-                    .and_then(|s| {
-                        s.lines().find_map(|l| {
-                            l.strip_prefix("PPid:")
-                                .and_then(|v| v.trim().parse::<u64>().ok())
-                        })
-                    })
-                    .unwrap_or(0);
-                (st, pid as u64, pp)
-            } else {
-                let my_pid = unsafe { getpid() } as u64;
-                let pp = std::fs::read_to_string("/proc/self/status")
-                    .ok()
-                    .and_then(|s| {
-                        s.lines().find_map(|l| {
-                            l.strip_prefix("PPid:")
-                                .and_then(|v| v.trim().parse::<u64>().ok())
-                        })
-                    })
-                    .unwrap_or(0);
-                (259u32, my_pid, pp)
-            };
-            let win_pid = if pid == 1 { 4u64 } else { pid << 2 };
-            let win_ppid = if ppid == 0 {
-                0u64
-            } else if ppid == 1 {
-                4u64
-            } else {
-                ppid << 2
-            };
-            unsafe {
-                ptr::write_bytes(out, 0, 48);
-                ptr::copy_nonoverlapping(exit_st.to_le_bytes().as_ptr(), out, 4);
-                ptr::copy_nonoverlapping(peb.to_le_bytes().as_ptr(), out.add(8), 8);
-                ptr::copy_nonoverlapping(0xFu64.to_le_bytes().as_ptr(), out.add(16), 8);
-                ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), out.add(32), 8);
-                ptr::copy_nonoverlapping(win_ppid.to_le_bytes().as_ptr(), out.add(40), 8);
-            }
-            STATUS_SUCCESS
-        }
-        7 => {
-            // ProcessDebugPort (8 bytes = 0: no kernel debugger attached)
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let init_val = if !out.is_null() && len >= 8 {
-                    unsafe { ptr::read_unaligned(out as *const u64) }
-                } else {
-                    0
-                };
-                eprintln!(
-                    "[gbexec-nt] ProcessDebugPort(h=0x{proc_h:x}, out=0x{:x}, len={len}, ret_len=0x{:x}, init=0x{init_val:x}) -> 0",
-                    out as usize, ret_len as usize
-                );
-            }
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 8 };
-            }
-            if out.is_null() || len < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe { ptr::write_bytes(out, 0, 8) };
-            STATUS_SUCCESS
-        }
-        30 => {
-            // ProcessDebugObjectHandle (0x1E): authentic Windows 10/11 ntoskrnl requires
-            // len == sizeof(HANDLE) (8), zeroes *ProcessInformation, then writes
-            // *ReturnLength = sizeof(HANDLE) (8) AFTER *ProcessInformation (even when
-            // out == ret_len!), and returns STATUS_PORT_NOT_SET (0xC0000353).
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let init_val = if !out.is_null() && len >= 8 {
-                    unsafe { ptr::read_unaligned(out as *const u64) }
-                } else {
-                    0
-                };
-                eprintln!(
-                    "[gbexec-nt] ProcessDebugObjectHandle(h=0x{proc_h:x}, out=0x{:x}, len={len}, ret_len=0x{:x}, init=0x{init_val:x}) -> STATUS_PORT_NOT_SET",
-                    out as usize, ret_len as usize
-                );
-            }
-            if out.is_null() || len != 8 {
-                if !ret_len.is_null() {
-                    unsafe { *ret_len = 8 };
-                }
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe { ptr::write_bytes(out, 0, 8) };
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 8 };
-            }
-            0xC000_0353u32 as i32 // STATUS_PORT_NOT_SET
-        }
-        31 => {
-            // ProcessDebugFlags (0x1F): 4 bytes; bit 0 (NoDebugInherit = 1) means NOT being debugged.
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 4 };
-            }
-            if out.is_null() || len < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe { ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), out, 4) };
-            STATUS_SUCCESS
-        }
-        26 => {
-            // ProcessWow64Information (8 bytes = PEB32 address for WoW64 processes, 0 for native 64-bit)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 8 };
-            }
-            if out.is_null() || len < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let peb32 = PEB32_ADDRESS.load(Ordering::Acquire);
-            unsafe { ptr::copy_nonoverlapping(peb32.to_le_bytes().as_ptr(), out, 8) };
-            STATUS_SUCCESS
-        }
-        24 => {
-            // ProcessSessionInformation (4 bytes, matching PEB->SessionId)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 4 };
-            }
-            if out.is_null() || len < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let sid = crate::process_session_id();
-            unsafe { ptr::copy_nonoverlapping(sid.to_le_bytes().as_ptr(), out, 4) };
-            STATUS_SUCCESS
-        }
-        45 => {
-            // ProcessGroupInformation (class 0x2D): array of USHORT processor group numbers ([0])
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 2 };
-            }
-            if out.is_null() || len < 2 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe { ptr::copy_nonoverlapping(0u16.to_le_bytes().as_ptr(), out, 2) };
-            STATUS_SUCCESS
-        }
-        36 => {
-            // ProcessCookie (4 bytes)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 4 };
-            }
-            if out.is_null() || len < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe { ptr::copy_nonoverlapping(0x5A3C_9E17u32.to_le_bytes().as_ptr(), out, 4) };
-            STATUS_SUCCESS
-        }
-        27 | 43 => {
-            // ProcessImageFileName / ProcessImageFileNameWin32 (UNICODE_STRING + buffer)
-            let target_pid = if proc_h == u64::MAX || proc_h == 0 {
-                None
-            } else {
-                with_nt(|st| match st.handles.get(&proc_h) {
-                    Some(NtObject::Process { pid, .. }) => Some(*pid),
-                    _ => None,
-                })
-            };
-            let linux_exe = if let Some(pid) = target_pid {
-                std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .ok()
-                    .and_then(|bytes| {
-                        bytes.split(|&b| b == 0).find_map(|arg| {
-                            let s = core::str::from_utf8(arg).ok()?;
-                            let low = s.to_ascii_lowercase();
-                            if low.ends_with(".exe") {
-                                Some(s.to_string())
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .unwrap_or_else(|| "/app.exe".into())
-            } else {
-                MAIN_EXE_PATH
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_else(|_| "/app.exe".into())
-            };
-            let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
-            let win32 = host_path_to_win32(&linux_exe, win_root.as_deref(), &drive_c_dir());
-            let p = if class == 27 {
-                // The NT name: both drives live on the one volume device.
-                format!("{VOLUME_DEVICE}{}", &win32[2..])
-            } else {
-                win32
-            };
-            let units: Vec<u16> = p.encode_utf16().chain(core::iter::once(0)).collect();
-            let need = 16 + units.len() * 2;
-            if !ret_len.is_null() {
-                unsafe { *ret_len = need as u32 };
-            }
-            if out.is_null() || len < need {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let str_bytes = ((units.len() - 1) * 2) as u16;
-            let max_bytes = (units.len() * 2) as u16;
-            unsafe {
-                let buf_ptr = out.add(16) as u64;
-                ptr::copy_nonoverlapping(str_bytes.to_le_bytes().as_ptr(), out, 2);
-                ptr::copy_nonoverlapping(max_bytes.to_le_bytes().as_ptr(), out.add(2), 2);
-                ptr::copy_nonoverlapping(buf_ptr.to_le_bytes().as_ptr(), out.add(8), 8);
-                for (i, &u) in units.iter().enumerate() {
-                    ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), out.add(16 + i * 2), 2);
-                }
-            }
-            STATUS_SUCCESS
-        }
-        _ => {
-            if !out.is_null() && len > 0 {
-                unsafe { ptr::write_bytes(out, 0, len) };
-            }
-            if !ret_len.is_null() {
-                unsafe { *ret_len = len as u32 };
-            }
-            STATUS_SUCCESS
-        }
-    }
-}
-
 /// Notification events the NT kernel creates during boot, with their initial state.
 /// (`\SECURITY` events come from security initialization; the memory-condition events from
 /// the memory manager, which reports ample free memory.)
@@ -7445,67 +7111,9 @@ pub fn nt_image_path_for_host(host: &str) -> String {
     }
 }
 
-/// The Linux pid a process handle names: the pseudo handle (and the legacy 0) is this
-/// process, a Process object its target.
-pub(crate) fn process_handle_pid(h: u64) -> Option<i32> {
-    const CURRENT_PROCESS: u64 = u64::MAX;
-    const CURRENT_PROCESS_32: u64 = 0xFFFF_FFFF;
-    if h == 0 || h == CURRENT_PROCESS || h == CURRENT_PROCESS_32 {
-        return Some(unsafe { getpid() });
-    }
-    if h < NT_HANDLE_BASE {
-        return kernel_ps::kernel_process_pid(h)
-            .and_then(crate::runtime::linux_pid_from_win)
-            .map(|p| p as i32);
-    }
-    if let Some(win_pid) = kernel_ps::kernel_process_pid(h) {
-        return crate::runtime::linux_pid_from_win(win_pid).map(|p| p as i32);
-    }
-    with_nt(|st| match st.handles.get(&h) {
-        Some(NtObject::Process { pid, .. }) => Some(*pid as i32),
-        _ => None,
-    })
-}
-
-/// Whether `h` names this process (the pseudo handle or an opened handle to itself).
+/// The kernel validates the handle and returns the original process CID.
 pub(crate) fn process_handle_is_current(h: u64) -> bool {
-    process_handle_pid(h) == Some(unsafe { getpid() })
-}
-
-/// Copy `len` bytes from this process's `src` to `dst` in process `pid`.
-fn write_process_memory(pid: i32, dst: *mut u8, src: *const u8, len: usize) -> i32 {
-    const SYS_PROCESS_VM_WRITEV: i64 = 311;
-    const STATUS_PARTIAL_COPY: i32 = 0x8000_000Du32 as i32;
-    #[repr(C)]
-    struct Iovec {
-        base: *const u8,
-        len: usize,
-    }
-    if len == 0 {
-        return STATUS_SUCCESS;
-    }
-    if pid == unsafe { getpid() } {
-        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
-        return STATUS_SUCCESS;
-    }
-    let local = Iovec { base: src, len };
-    let remote = Iovec { base: dst, len };
-    let n = unsafe {
-        syscall(
-            SYS_PROCESS_VM_WRITEV,
-            i64::from(pid),
-            &local as *const Iovec as i64,
-            1i64,
-            &remote as *const Iovec as i64,
-            1i64,
-            0i64,
-        )
-    };
-    if n == len as i64 {
-        STATUS_SUCCESS
-    } else {
-        STATUS_PARTIAL_COPY
-    }
+    kernel_ps::kernel_process_pid(h) == Some(crate::runtime::current_win_pid())
 }
 
 /// OBJECT_TYPE_INFORMATION (0x68 bytes) followed by the type name it points to. Callers ask
@@ -7900,31 +7508,6 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
     let timeout = read_timeout_ms(args[2]);
     let deadline = timeout.map(|d| Instant::now() + d);
 
-    let proc_child = with_nt(|st| match st.handles.get(&h) {
-        Some(NtObject::Process { child, pid }) => Some((Arc::clone(child), *pid)),
-        _ => None,
-    });
-    if let Some((ch, pid)) = proc_child {
-        loop {
-            let done = if let Ok(mut g) = ch.lock()
-                && let Some(c) = g.as_mut()
-            {
-                matches!(c.try_wait(), Ok(Some(_)))
-            } else {
-                !pid_is_alive_non_zombie(pid)
-            };
-            if done {
-                return STATUS_WAIT_0;
-            }
-            if let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                return STATUS_TIMEOUT;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     let timer_obj = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::Timer {
             state,
@@ -8230,15 +7813,6 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
                         }
                     }
                     Some(NtObject::Thread { done, .. }) => done.0.lock().is_ok_and(|g| g.is_some()),
-                    Some(NtObject::Process { child, pid }) => {
-                        if let Ok(mut g) = child.lock()
-                            && let Some(c) = g.as_mut()
-                        {
-                            matches!(c.try_wait(), Ok(Some(_)))
-                        } else {
-                            !pid_is_alive_non_zombie(*pid)
-                        }
-                    }
                     Some(
                         NtObject::File { .. }
                         | NtObject::NamedPipeServer { .. }
@@ -9002,6 +8576,7 @@ fn post_iocp_and_wake(iocp: &IocpQueue, pkt: (u64, u64, i32, usize)) {
 
 /// Dispatch any trapped Windows NT `syscall` by its dynamically scanned `ntdll.dll` export name.
 pub fn dispatch_nt_syscall(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 {
+    creation::reap_children();
     let st = dispatch_nt_syscall_inner(name, raw_ssn, args);
     if trace_errors_enabled() && st < 0 {
         let u = st as u32;
@@ -10510,10 +10085,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 } else if let Some(win_pid) = kernel_ps::kernel_process_pid(ph) {
                     crate::runtime::linux_pid_from_win(win_pid)
                 } else {
-                    with_nt(|st| match st.handles.get(&ph) {
-                        Some(NtObject::Process { pid, .. }) => Some(*pid),
-                        _ => None,
-                    })
+                    None
                 }
             };
             // The object manager pins and authorizes both process handles.
@@ -10566,14 +10138,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     .or_else(|| std::fs::read_to_string(&my_dup_p).ok());
                 let imported_pair = if let Some(spec) = spec_opt {
                     import_handle_from_spec(&spec)
-                } else if src == u64::MAX {
-                    Some((
-                        NtObject::Process {
-                            child: Arc::new(Mutex::new(None)),
-                            pid: src_pid,
-                        },
-                        None,
-                    ))
                 } else if src >= NT_HANDLE_BASE {
                     let idx = ((src - NT_HANDLE_BASE) / 4) as usize;
                     if idx < EVPOOL_SLOTS {
@@ -10729,7 +10293,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     Some(NtObject::Mutant { .. }) => {
                         st.mutant_paths.get(&src).map(|mp| format!("mtx_path {mp}"))
                     }
-                    Some(NtObject::Process { pid, .. }) => Some(format!("proc {pid}")),
                     Some(NtObject::Token {
                         impersonation,
                         data,
@@ -11960,7 +11523,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 nt_query_system_information(&sub)
             }
         }
-        "NtQueryInformationProcess" => nt_query_information_process(args),
         "NtSetInformationProcess" => nt_set_information_process(args),
         "NtSetInformationThread" => {
             let h = args[0];
@@ -12225,71 +11787,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     st
                 }
             }
-        }
-        "NtTerminateProcess" => {
-            const SYS_KILL: i64 = 62;
-            let code = args[1] as u32;
-            if args[0] == 0 || args[0] == u64::MAX {
-                let my_pid = unsafe { getpid() as u32 };
-                record_process_exit_code(my_pid, code);
-                if code != 0 && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-nt] NtTerminateProcess(pid={my_pid}, h={:#x}, code=0x{code:08x} ({code}))",
-                        args[0]
-                    );
-                }
-                unsafe { _exit(args[1] as i32) };
-            }
-            ensure_remote_handle_imported(args[0]);
-            let proc_opt = with_nt(|st| match st.handles.get(&args[0]) {
-                Some(NtObject::Process { child, pid }) => Some((Arc::clone(child), *pid)),
-                _ => None,
-            });
-            if let Some((ch, pid)) = proc_opt {
-                record_process_exit_code(pid, code);
-                let mut killed = false;
-                if let Ok(mut g) = ch.lock()
-                    && let Some(c) = g.as_mut()
-                {
-                    let _ = c.kill();
-                    killed = true;
-                }
-                if !killed && pid != 0 {
-                    unsafe { syscall(SYS_KILL, pid as i64, 9i64) };
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "NtTerminateThread" => {
-            let h = args[0];
-            let exit_code = args[1] as u32;
-            let cur_tid = crate::runtime::current_win_tid();
-            if h == 0 || h == u64::MAX - 1 {
-                // Windows ends the process with its last thread only; the main thread may
-                // exit early (lsass does after init). Linux keeps the process alive while
-                // any thread runs, so the main thread can leave with SYS_exit too.
-                let others_alive = with_nt(|st| st.thread_tebs.iter().any(|(t, _)| *t != cur_tid));
-                if !others_alive {
-                    record_process_exit_code(unsafe { getpid() as u32 }, exit_code);
-                    unsafe { _exit(exit_code as i32) };
-                }
-                let done_opt =
-                    with_nt(|st| st.thread_sync.get(&cur_tid).map(|(d, _)| Arc::clone(d)));
-                if let Some(done) = done_opt {
-                    let (lock, cvar) = &*done;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = Some(exit_code);
-                        cvar.notify_all();
-                    }
-                }
-                unregister_thread_teb(cur_tid);
-                unsafe {
-                    crate::runtime::prctl(59, 0, 0, 0, 0);
-                    syscall(SYS_EXIT, 0i64);
-                }
-            }
-            STATUS_SUCCESS
         }
         // Another process's token is not known here; its handle reports this process's.
         // Threads do not track impersonation yet: a thread token is the process token.
@@ -12679,75 +12176,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtFindAtom" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtDeleteAtom" => STATUS_SUCCESS,
-        "NtReadVirtualMemory" => {
-            const SYS_PROCESS_VM_READV: i64 = 310;
-            #[repr(C)]
-            struct Iovec {
-                base: *mut c_void,
-                len: usize,
-            }
-            let proc_h = args[0];
-            let base = args[1] as *mut c_void;
-            let buf = args[2] as *mut c_void;
-            let len = (args[3] as u32) as usize;
-            let ret = args[4] as *mut usize;
-            let target_pid = if proc_h == 0 || proc_h == u64::MAX {
-                Some(unsafe { getpid() })
-            } else {
-                with_nt(|st| match st.handles.get(&proc_h) {
-                    Some(NtObject::Process { pid, .. }) => Some(*pid as i32),
-                    _ => None,
-                })
-            };
-            if let Some(pid) = target_pid
-                && !base.is_null()
-                && !buf.is_null()
-            {
-                let local = Iovec { base: buf, len };
-                let remote = Iovec { base, len };
-                let n = unsafe {
-                    syscall(
-                        SYS_PROCESS_VM_READV,
-                        pid as i64,
-                        &local as *const Iovec as i64,
-                        1i64,
-                        &remote as *const Iovec as i64,
-                        1i64,
-                        0i64,
-                    )
-                };
-                if n >= 0 {
-                    if !ret.is_null() {
-                        unsafe { *ret = n as usize };
-                    }
-                    STATUS_SUCCESS
-                } else {
-                    if !ret.is_null() {
-                        unsafe { *ret = 0 };
-                    }
-                    0x8000_000Du32 as i32 // STATUS_PARTIAL_COPY
-                }
-            } else {
-                STATUS_ACCESS_DENIED
-            }
-        }
-        "NtWriteVirtualMemory" => {
-            let base = args[1] as *mut u8;
-            let buf = args[2] as *const u8;
-            let len = (args[3] as u32) as usize;
-            let ret = args[4] as *mut usize;
-            let Some(pid) = process_handle_pid(args[0]) else {
-                return STATUS_ACCESS_DENIED;
-            };
-            if base.is_null() || buf.is_null() {
-                return STATUS_ACCESS_DENIED;
-            }
-            let st = write_process_memory(pid, base, buf, len);
-            if !ret.is_null() {
-                unsafe { *ret = if st == STATUS_SUCCESS { len } else { 0 } };
-            }
-            st
-        }
         "NtPowerInformation" => {
             let level = args[0] as u32;
             let out = args[3] as *mut u8;
@@ -12963,42 +12391,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtCreateUserProcess" => creation::nt_create_user_process(args),
-        "NtOpenProcess" => {
-            let out_h = args[0] as *mut u64;
-            let cid = args[3] as *const u64;
-            let pid = if !cid.is_null() {
-                let raw_cid = unsafe { *cid as u32 };
-                let Some(linux_pid) = crate::runtime::linux_pid_from_win(raw_cid) else {
-                    return STATUS_INVALID_PARAMETER;
-                };
-                linux_pid
-            } else {
-                unsafe { getpid() as u32 }
-            };
-            if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
-                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                    eprintln!(
-                        "[gbexec-proc] pid={} NtOpenProcess(target={pid}) -> INVALID_PARAMETER",
-                        std::process::id()
-                    );
-                }
-                return STATUS_INVALID_PARAMETER;
-            }
-            let h = alloc_handle(NtObject::Process {
-                child: Arc::new(Mutex::new(None)),
-                pid,
-            });
-            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                eprintln!(
-                    "[gbexec-proc] pid={} NtOpenProcess(target={pid}) -> h={h:#x}",
-                    std::process::id()
-                );
-            }
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
         "NtQueryInformationJobObject" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtCreateJobObject" => {
             let out_h = args[0] as *mut u64;
@@ -13166,63 +12558,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
-            STATUS_SUCCESS
-        }
-        "NtGetNextThread" => {
-            let proc_h = args[0];
-            let prev_thread_h = args[1];
-            let out_h = args[5] as *mut u64;
-            if out_h.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let target_pid = if proc_h == 0 || proc_h == u64::MAX {
-                unsafe { getpid() as u32 }
-            } else {
-                let Some(p) = with_nt(|st| match st.handles.get(&proc_h) {
-                    Some(NtObject::Process { pid, .. }) => Some(*pid),
-                    _ => None,
-                }) else {
-                    return STATUS_INVALID_HANDLE;
-                };
-                p
-            };
-            let prev_tid = if prev_thread_h == 0 {
-                None
-            } else {
-                match with_nt(|st| match st.handles.get(&prev_thread_h) {
-                    Some(NtObject::Thread { tid, .. }) => Some(*tid),
-                    _ => None,
-                }) {
-                    Some(t) => Some(t),
-                    None => return STATUS_INVALID_HANDLE,
-                }
-            };
-            let mut tids: Vec<u32> = std::fs::read_dir(format!("/proc/{target_pid}/task"))
-                .ok()
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-                        .map(crate::runtime::win_cid_from_linux)
-                        .collect()
-                })
-                .unwrap_or_default();
-            tids.sort_unstable();
-            let next_tid = match prev_tid {
-                None => tids.first().copied(),
-                Some(pt) => tids.into_iter().find(|&t| t > pt),
-            };
-            let Some(tid) = next_tid else {
-                return STATUS_NO_MORE_ENTRIES;
-            };
-            let (done, gate) = with_nt(|st| {
-                st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
-                    (
-                        Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-                        Arc::new((Mutex::new(false), Condvar::new())),
-                    )
-                })
-            });
-            let h = alloc_handle(NtObject::Thread { tid, done, gate });
-            unsafe { *out_h = h };
             STATUS_SUCCESS
         }
         // Returns TRUE when DbgPrintEx output for (ComponentId, Level) is enabled.
@@ -14504,20 +13839,6 @@ fn invoke_glassbone_driver_irp(
     (st, 0)
 }
 
-fn pid_is_alive_non_zombie(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some(rparen) = stat.rfind(')') else {
-        return false;
-    };
-    let state_ch = stat[rparen + 1..].trim_start().chars().next();
-    !matches!(state_ch, None | Some('Z' | 'X' | 'x'))
-}
-
 fn diag_net_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_WS2").is_some())
@@ -14561,24 +13882,7 @@ mod nt_core_tests {
     }
 
     #[test]
-    fn process_debug_object_handle_matches_ntoskrnl_semantics() {
-        // Case 1: out == ret_len -> zeros 8 bytes then writes *ret_len = 8, returns STATUS_PORT_NOT_SET
-        let mut shared: u64 = 0xDEAD_BEEF_1234_5678;
-        let ptr_u64 = (&mut shared as *mut u64) as u64;
-        let args = [u64::MAX, 0x1E, ptr_u64, 8, ptr_u64, 0, 0, 0, 0, 0, 0];
-        let st = nt_query_information_process(&args);
-        assert_eq!(st as u32, 0xC000_0353);
-        assert_eq!(shared, 8);
-
-        // Case 2: invalid unmapped ret_len = 0x1 -> STATUS_ACCESS_VIOLATION without modifying *out
-        let mut out_val: u64 = 0x99C4_3D6C_9E69;
-        let out_ptr = (&mut out_val as *mut u64) as u64;
-        let args2 = [u64::MAX, 0x1E, out_ptr, 8, 1, 0, 0, 0, 0, 0, 0];
-        let st2 = nt_query_information_process(&args2);
-        assert_eq!(st2 as u32, 0xC000_0005);
-        assert_eq!(out_val, 0x99C4_3D6C_9E69);
-
-        // Case 3: NtClose on an unknown handle (0xdeadc0de) returns STATUS_INVALID_HANDLE
+    fn unknown_close_handle_is_rejected() {
         let close_args = [0xDEAD_C0DE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(
             dispatch_nt_syscall("NtClose", 0x0F, &close_args),
@@ -15346,18 +14650,7 @@ mod nt_core_tests {
     }
 
     #[test]
-    fn process_exit_code_preserves_full_32bit_dword() {
-        let fake_pid = 0x7FFF_0000u32 | (std::process::id() & 0xFFFF);
-        clear_process_exit_code(fake_pid);
-        assert_eq!(read_process_exit_code(fake_pid), None);
-
-        // Full 32-bit Windows exit codes (e.g. child PID 5700 = 0x1644, which Linux _exit truncates to 68).
-        record_process_exit_code(fake_pid, 5700);
-        assert_eq!(read_process_exit_code(fake_pid), Some(5700));
-
-        record_process_exit_code(fake_pid, 0xC000_0005);
-        assert_eq!(read_process_exit_code(fake_pid), Some(0xC000_0005));
-
-        clear_process_exit_code(fake_pid);
+    fn process_objects_cannot_be_imported_from_a_pid() {
+        assert!(import_handle_from_spec("proc 42").is_none());
     }
 }

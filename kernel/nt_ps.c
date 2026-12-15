@@ -154,6 +154,7 @@ const struct gb_ps_layout gb_ps_layout = {
 
 enum gb_ps_termination {
 	GB_PS_RUNNING,
+	GB_PS_USER_RUNDOWN,
 	GB_PS_SENDING_TERMINATION,
 	GB_PS_TERMINATION_ACCEPTED,
 };
@@ -169,12 +170,22 @@ struct gb_ps_object {
 	bool                 is_process;
 	bool                 pid_hashed;
 	enum gb_ps_termination termination;
+	struct gb_ps_object *exit_next; /* held peers or exits deferred during signal submission */
+	struct mm_struct    *user_mm; /* identity only, valid with the same group and exec_id */
+	u32                  registered_threads; /* Windows tasks, until actual exit */
+	bool                 user_thread;
+	bool                 rundown_owner;
+	bool                 thread_exit_pending;
+	NTSTATUS             thread_exit_status;
 	u64                  exec_id; /* process image generation at Ps creation */
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
 	s8                   priority_delta; /* threads: requested offset before class clamping */
 	u32                  session_id; /* processes */
 	struct gb_child_session *child_session;
-	wait_queue_head_t    start_wait; /* threads */
+	union {
+		wait_queue_head_t start_wait;    /* threads */
+		wait_queue_head_t rundown_wait;  /* processes */
+	};
 	atomic_t             start_count;
 	u32                  cookie;     /* processes: ProcessCookie */
 	u8                   image_info[64]; /* SECTION_IMAGE_INFORMATION at registration */
@@ -341,6 +352,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 	refcount_set(&obj->refs, 1);
 	obj->is_process = process;
 	if (process) {
+		init_waitqueue_head(&obj->rundown_wait);
 		obj->cookie = get_random_u32() | 1U;
 		obj->attrs.debug_flags = 1;
 		obj->attrs.priority_class = 2; /* PROCESS_PRIORITY_CLASS_NORMAL */
@@ -390,7 +402,7 @@ static void gb_ps_publish_process_exit_locked(struct gb_ps_object *proc)
 	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)proc->body;
 	s32 *status = gb_ps_at(proc, L.eprocess_exit_status);
 
-	if (proc->termination != GB_PS_TERMINATION_ACCEPTED && READ_ONCE(*status) == STATUS_PENDING)
+	if (proc->termination == GB_PS_RUNNING && READ_ONCE(*status) == STATUS_PENDING)
 		WRITE_ONCE(*status, STATUS_SUCCESS);
 	gb_ke_signal_object(hdr);
 }
@@ -1233,11 +1245,207 @@ NTSTATUS gb_ps_fill_image_info(PEPROCESS process, void *out_64)
 	return st;
 }
 
-void gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status)
+/* Windows threads explicitly join before entering ntdll. A Ps lookup can
+ * also create an ETHREAD for a Linux helper, which must never count towards
+ * last-thread exit or receive a rundown notification.
+ */
+static struct gb_ps_object *gb_ps_user_caller_locked(void)
 {
-	if (!process)
-		return;
-	WRITE_ONCE(*(s32 *)gb_ps_field(process, L.eprocess_exit_status), status);
+	struct gb_ps_object *thread = gb_ps_find_pid(false, task_pid(current));
+	struct gb_ps_object *proc;
+
+	if (!thread || !current->mm || (current->flags & (PF_EXITING | PF_KTHREAD)))
+		return NULL;
+	proc = thread->process;
+	if (!proc || !proc->pid_hashed || proc->pid != task_tgid(current) ||
+	    proc->exec_id != READ_ONCE(current->self_exec_id) ||
+	    (proc->user_mm && proc->user_mm != current->mm))
+		return NULL;
+	return thread;
+}
+
+NTSTATUS gb_ps_register_user_thread(u64 teb)
+{
+	struct gb_ps_object *thread, *proc;
+	unsigned long flags;
+	NTSTATUS st = STATUS_SUCCESS;
+	u8 probe;
+
+	if (!teb || copy_from_user(&probe, (void __user *)(uintptr_t)teb, sizeof(probe)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_ps_current_thread())
+		return STATUS_INSUFFICIENT_RESOURCES;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	thread = gb_ps_user_caller_locked();
+	if (!thread) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	proc = thread->process;
+	if (proc->termination != GB_PS_RUNNING)
+		st = STATUS_PROCESS_IS_TERMINATING;
+	else if (thread->thread_exit_pending)
+		st = STATUS_THREAD_IS_TERMINATING;
+	else if (thread->user_thread) {
+		if (READ_ONCE(*(u64 *)gb_ps_at(thread, L.kthread_teb)) != teb)
+			st = STATUS_INVALID_PARAMETER;
+	} else {
+		proc->user_mm = current->mm;
+		thread->user_thread = true;
+		WRITE_ONCE(*(u64 *)gb_ps_at(thread, L.kthread_teb), teb);
+		WRITE_ONCE(proc->registered_threads, proc->registered_threads + 1);
+	}
+out:
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
+}
+
+/* Caller holds gb_ps_lock. When taking a snapshot for rundown the gate
+ * is closed under this same lock. No allocation or signal delivery here.
+ */
+static bool gb_ps_other_users_locked(struct gb_ps_object *caller,
+				     struct gb_ps_object **peers)
+{
+	LIST_ENTRY *head = gb_ps_at(caller->process, L.eprocess_thread_list_head);
+	LIST_ENTRY *entry;
+
+	for (entry = head->Flink; entry != head; entry = entry->Flink) {
+		u8 *body = (u8 *)entry - L.ethread_thread_list_entry;
+		struct gb_ps_object *t = container_of(body, struct gb_ps_object, body[0]);
+
+		if (t == caller || !t->user_thread || t->thread_exit_pending)
+			continue;
+		if (!peers)
+			return true;
+		refcount_inc(&t->refs);
+		t->exit_next = *peers;
+		*peers = t;
+	}
+	return peers && *peers;
+}
+
+/* Only a registered caller can reach this path, with its image generation
+ * pinned by exec_update_lock. Revalidate each pinned peer's task identity
+ * outside gb_ps_lock. A missing task has already completed its exit.
+ */
+static void gb_ps_notify_rundown(struct gb_ps_object *peers)
+{
+	while (peers) {
+		struct gb_ps_object *t = peers;
+		struct task_struct *task = get_pid_task(t->pid, PIDTYPE_PID);
+
+		peers = t->exit_next;
+		t->exit_next = NULL;
+		if (task) {
+			if (task != current && same_thread_group(task, current) &&
+			    task_pid(task) == t->pid && task_tgid(task) == t->process->pid &&
+			    READ_ONCE(task->self_exec_id) == t->process->exec_id &&
+			    READ_ONCE(task->mm) == current->mm &&
+			    !(READ_ONCE(task->flags) & (PF_KTHREAD | PF_EXITING)))
+				send_sig(GB_TERMINATE_SIGNAL, task, 1);
+			put_task_struct(task);
+		}
+		gb_ps_put(t);
+	}
+}
+
+NTSTATUS gb_ps_wait_for_rundown(void)
+{
+	struct gb_ps_object *thread, *proc;
+	unsigned long flags;
+	long rc;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	thread = gb_ps_user_caller_locked();
+	if (!thread || !thread->rundown_owner ||
+	    thread->process->termination != GB_PS_USER_RUNDOWN) {
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		return STATUS_ACCESS_DENIED;
+	}
+	proc = thread->process;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	/* The current ETHREAD pins its process. Wait without any Ps or exec
+	 * locks, and never report completion merely because signals were sent.
+	 */
+	rc = wait_event_killable_timeout(proc->rundown_wait,
+					 READ_ONCE(proc->registered_threads) <= 1, HZ);
+	if (rc < 0)
+		return STATUS_UNSUCCESSFUL;
+	if (!rc)
+		gb_ps_reap();
+	return READ_ONCE(proc->registered_threads) <= 1 ? STATUS_SUCCESS : STATUS_TIMEOUT;
+}
+
+#define GB_STATUS_CANT_TERMINATE_SELF ((NTSTATUS)0xc00000dbU)
+
+NTSTATUS gb_ps_terminate_self(enum gb_ps_exit_request request, NTSTATUS *status, u32 *action)
+{
+	struct gb_ps_object *thread, *proc, *peers = NULL;
+	unsigned long flags;
+	NTSTATUS st = STATUS_SUCCESS;
+	s32 *process_status;
+
+	if (!current->mm || (current->flags & PF_KTHREAD))
+		return STATUS_ACCESS_DENIED;
+	if (down_read_killable(&current->signal->exec_update_lock))
+		return STATUS_UNSUCCESSFUL;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	thread = gb_ps_user_caller_locked();
+	if (!thread || !thread->user_thread) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	proc = thread->process;
+	process_status = gb_ps_at(proc, L.eprocess_exit_status);
+	if (thread->thread_exit_pending) {
+		st = STATUS_THREAD_IS_TERMINATING;
+		goto out;
+	}
+	if (proc->termination != GB_PS_RUNNING &&
+	    !(proc->termination == GB_PS_USER_RUNDOWN && thread->rundown_owner)) {
+		st = STATUS_PROCESS_IS_TERMINATING;
+		goto out;
+	}
+	if (request == GB_PS_EXIT_THREAD || request == GB_PS_EXIT_THREAD_IMPLICIT) {
+		/* Excluding already committed threads also serializes two
+		 * simultaneous last-thread exit requests.
+		 */
+		if (proc->termination == GB_PS_RUNNING && gb_ps_other_users_locked(thread, NULL)) {
+			thread->thread_exit_status = *status;
+			thread->thread_exit_pending = true;
+			*action = GB_TERMINATE_EXIT_THREAD;
+			goto out;
+		}
+		if (request == GB_PS_EXIT_THREAD_IMPLICIT) {
+			st = GB_STATUS_CANT_TERMINATE_SELF;
+			goto out;
+		}
+	}
+
+	/* The first accepted request owns the full NTSTATUS, including 0x103.
+	 * Only the initial NULL process call returns for user DLL shutdown.
+	 * The dispatcher object stays unsignaled until actual group exit.
+	 */
+	if (proc->termination == GB_PS_USER_RUNDOWN) {
+		*status = READ_ONCE(*process_status);
+	} else {
+		WRITE_ONCE(*process_status, *status);
+		if (request == GB_PS_EXIT_PROCESS_IMPLICIT) {
+			WRITE_ONCE(proc->termination, GB_PS_USER_RUNDOWN);
+			thread->rundown_owner = true;
+			gb_ps_other_users_locked(thread, &peers);
+			*action = GB_TERMINATE_DRAIN_PEERS;
+			goto out;
+		}
+	}
+	WRITE_ONCE(proc->termination, GB_PS_TERMINATION_ACCEPTED);
+	*action = GB_TERMINATE_EXIT_GROUP;
+out:
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	gb_ps_notify_rundown(peers);
+	up_read(&current->signal->exec_update_lock);
+	return st;
 }
 
 /* Ps lookups can materialize Linux tasks for enumeration. A handle to one
@@ -1348,7 +1556,7 @@ int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
 NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 {
 	struct gb_ps_vm_target target;
-	struct gb_ps_object *obj;
+	struct gb_ps_object *obj, *deferred, *t;
 	unsigned long flags;
 	NTSTATUS st;
 	int rc;
@@ -1379,9 +1587,21 @@ NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 		WRITE_ONCE(*(s32 *)gb_ps_at(obj, L.eprocess_exit_status), exit_status);
 		WRITE_ONCE(obj->termination, GB_PS_TERMINATION_ACCEPTED);
 	}
+	/* An exit probe may have run while Linux was accepting the request.
+	 * Complete those thread exits before publishing the process result.
+	 */
+	deferred = obj->exit_next;
+	obj->exit_next = NULL;
+	for (t = deferred; t; t = t->exit_next)
+		gb_ps_mark_thread_exited(t, rc ? STATUS_SUCCESS : exit_status);
 	if (!obj->pid_hashed)
 		gb_ps_publish_process_exit_locked(obj);
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	while (deferred) {
+		t = deferred;
+		deferred = t->exit_next;
+		gb_ps_put(t);
+	}
 out:
 	up_read(&target.task->signal->exec_update_lock);
 	gb_ps_put_vm_target(&target);
@@ -1786,6 +2006,36 @@ void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void))
 	return installed ? fresh : table;
 }
 
+static void gb_ps_finish_thread_locked(struct gb_ps_object *thread)
+{
+	struct gb_ps_object *proc = thread->process;
+
+	/* STATUS_PENDING is also a legal final status. The explicit completed
+	 * flag protects kernel threads that have already signaled themselves.
+	 */
+	if (!(*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) &
+	      GB_ETHREAD_CROSS_TERMINATED)) {
+		if (thread->thread_exit_pending) {
+			gb_ps_mark_thread_exited(thread, thread->thread_exit_status);
+		} else if (proc->termination == GB_PS_SENDING_TERMINATION) {
+			refcount_inc(&thread->refs);
+			thread->exit_next = proc->exit_next;
+			proc->exit_next = thread;
+		} else if (proc->termination == GB_PS_TERMINATION_ACCEPTED ||
+			   proc->termination == GB_PS_USER_RUNDOWN) {
+			gb_ps_mark_thread_exited(thread,
+				READ_ONCE(*(s32 *)gb_ps_at(proc, L.eprocess_exit_status)));
+		} else {
+			gb_ps_mark_thread_exited(thread, STATUS_SUCCESS);
+		}
+	}
+	if (thread->user_thread) {
+		WRITE_ONCE(proc->registered_threads, proc->registered_threads - 1);
+		if (proc->termination == GB_PS_USER_RUNDOWN && proc->registered_threads <= 1)
+			wake_up_all(&proc->rundown_wait);
+	}
+}
+
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
 {
 	WRITE_ONCE(obj->pid_hashed, false);
@@ -1803,8 +2053,7 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 #endif
 		}
 	} else {
-		if (*(s32 *)gb_ps_at(obj, L.ethread_exit_status) == STATUS_PENDING)
-			gb_ps_mark_thread_exited(obj, STATUS_SUCCESS);
+		gb_ps_finish_thread_locked(obj);
 		gb_ps_list_remove(gb_ps_at(obj, L.ethread_thread_list_entry));
 		(*(u32 *)gb_ps_at(obj->process, L.eprocess_active_threads))--;
 	}

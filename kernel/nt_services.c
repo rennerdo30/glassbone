@@ -14,6 +14,7 @@
 struct gb_service {
 	const char *name;
 	NTSTATUS  (*fn)(const u64 *args);
+	NTSTATUS  (*terminate)(u64 *args);
 };
 
 static const struct gb_service gb_services[] = {
@@ -115,7 +116,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtSetUuidSeed",              gb_svc_NtSetUuidSeed },
 	{ "NtOpenProcess",              gb_svc_NtOpenProcess },
 	{ "NtOpenThread",               gb_svc_NtOpenThread },
-	{ "NtTerminateProcess",         gb_svc_NtTerminateProcess },
+	{ "NtTerminateProcess",         .terminate = gb_svc_NtTerminateProcess },
 	{ "NtQueryInformationProcess",  gb_svc_NtQueryInformationProcess },
 	{ "NtSetInformationProcess",    gb_svc_NtSetInformationProcess },
 	{ "NtQueryInformationThread",   gb_svc_NtQueryInformationThread },
@@ -213,6 +214,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtAllocateVirtualMemory",     gb_svc_NtAllocateVirtualMemory },
 	{ "NtFreeVirtualMemory",         gb_svc_NtFreeVirtualMemory },
 	{ "NtAllocateLocallyUniqueId",   gb_svc_NtAllocateLocallyUniqueId },
+	{ "NtTerminateThread",           .terminate = gb_svc_NtTerminateThread },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)
@@ -232,8 +234,17 @@ int gb_service_lookup_ioctl(struct gb_service_lookup *req)
 
 int gb_service_call_ioctl(struct gb_service_call *req)
 {
+	const struct gb_service *svc;
+
 	if (req->service >= ARRAY_SIZE(gb_services))
 		return -EINVAL;
-	req->nt_status = gb_services[req->service].fn(req->args);
+	svc = &gb_services[req->service];
+	if (svc->terminate) {
+		req->args[GB_TERMINATE_ACTION_INDEX] = GB_TERMINATE_RETURN;
+		req->args[GB_TERMINATE_STATUS_INDEX] = 0;
+		req->nt_status = svc->terminate(req->args);
+	} else {
+		req->nt_status = svc->fn(req->args);
+	}
 	return 0;
 }

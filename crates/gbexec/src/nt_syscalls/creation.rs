@@ -509,6 +509,44 @@ impl Drop for PendingHandle {
     }
 }
 
+// Only process creation owns Linux wait rights. Windows handle lifetime,
+// waits and the full NT status are independent of reaping the host child.
+// Keep unpublished children private to PendingChild until publication.
+static PUBLISHED: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+static CHILD_CHANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn child_changed() {
+    CHILD_CHANGE.store(true, Ordering::Release);
+}
+
+fn track_child(child: Child) {
+    PUBLISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(child);
+    // SIGCHLD can precede publication.
+    child_changed();
+}
+
+pub(super) fn reap_children() {
+    if !CHILD_CHANGE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(mut children) = PUBLISHED.try_lock() else {
+        child_changed();
+        return;
+    };
+    children.retain_mut(|child| match child.try_wait() {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(e) if e.raw_os_error() == Some(10) => false, // ECHILD
+        Err(_) => {
+            child_changed();
+            true
+        }
+    });
+}
+
 struct PendingChild(Option<Child>);
 
 impl Drop for PendingChild {
@@ -686,7 +724,6 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     drop(cmd);
     let pid = child.id();
     let mut pending = PendingChild(Some(child));
-    clear_process_exit_code(pid);
     let id = crate::runtime::win_cid_from_linux(pid) as u64;
     let cid = [id, id];
     let cid_ptr = cid.as_ptr() as u64;
@@ -757,13 +794,11 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         file.publish();
         section.publish();
     }
-    let ph = proc_out.publish();
+    proc_out.publish();
     thread_out.publish();
-    let owner = Arc::new(Mutex::new(pending.0.take()));
-    with_nt(|st| {
-        st.handles
-            .insert(ph, NtObject::Process { child: owner, pid });
-    });
+    if let Some(child) = pending.0.take() {
+        track_child(child);
+    }
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
             "[gbexec-proc] parent={} spawned child={} exe='{}' proc_flags=0x{:x}",

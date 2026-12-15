@@ -40,7 +40,7 @@ use runtime::{
     _exit, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED,
     MAP_PRIVATE, PROCESS_ARGS, PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK,
     SUD_SELECTOR, TEB64_BRIDGE_RSP_OFF, TEB64_LINUX_FS_OFF, TEB64_WOW32_FS_SEL_OFF, TRACE_SYSCALLS,
-    WOW64_MODE, alloc_low32_pages, alloc_teb32_ldt, getpid, handle_nt_alloc_vm, handle_nt_free_vm,
+    WOW64_MODE, alloc_low32_pages, alloc_teb32_ldt, handle_nt_alloc_vm, handle_nt_free_vm,
     handle_nt_protect_vm, invoke_kernel_nt_syscall, mark_sud_active_on_current_thread, mmap,
     mprotect, prctl, rdfsbase_raw, register_thread_spawner, set_thread_sud_ptr, sud_set, sud_swap,
     syscall, write_fs_sel,
@@ -377,12 +377,61 @@ global_asm!(
     "  syscall",
     "  nop",
     "  nop",
+    // Only the kernel can originate positive SI_KERNEL. No Rust code, TLS
+    // or locks can be used here: a peer can be running x86 Windows code.
+    // Keep SYS_exit in the same always-allowed range as rt_sigreturn.
+    ".globl gb_rundown_entry",
+    "gb_rundown_entry:",
+    "  cmp dword ptr [rsi + 8], 128",
+    "  jne 2f",
+    "  xor edi, edi",
+    "  mov eax, 60",
+    "  syscall",
+    "  ud2",
+    "2: ret",
     "gb_sigreturn_restorer_end:",
 );
 
 unsafe extern "C" {
     fn gb_sigreturn_restorer();
     fn gb_sigreturn_restorer_end();
+    fn gb_rundown_entry(sig: i32, info: *mut c_void, uctx: *mut c_void);
+}
+
+const RUNDOWN_MASK: u64 = 1 << (glassbone_uapi::GB_TERMINATE_SIGNAL - 1);
+
+unsafe extern "C" fn child_exit_notice(_: i32, _: *mut c_void, _: *mut c_void) {
+    nt_syscalls::creation::child_changed();
+}
+
+fn install_lifetime_signals() -> std::io::Result<()> {
+    let rundown = KernelSigAction {
+        handler: gb_rundown_entry,
+        flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
+        restorer: gb_sigreturn_restorer,
+        mask: !0,
+    };
+    let child = KernelSigAction {
+        handler: child_exit_notice,
+        flags: SA_SIGINFO | SA_RESTORER | SA_RESTART | 1, // SA_NOCLDSTOP
+        restorer: gb_sigreturn_restorer,
+        mask: RUNDOWN_MASK,
+    };
+    for (sig, action) in [(glassbone_uapi::GB_TERMINATE_SIGNAL, rundown), (17, child)] {
+        if unsafe {
+            syscall(
+                SYS_RT_SIGACTION,
+                sig,
+                &action as *const KernelSigAction,
+                0usize,
+                8usize,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 static SSN_MAP: [AtomicU32; SSN_TABLE_SIZE] =
@@ -1858,8 +1907,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     } else {
         match ssn {
             NT_SSN_TERMINATE_PROCESS => {
-                nt_syscalls::record_process_exit_code(unsafe { getpid() as u32 }, args[1] as u32);
-                unsafe { _exit(args[1] as i32) }
+                nt_syscalls::dispatch_nt_syscall("NtTerminateProcess", raw_ssn, &args)
             }
             NT_SSN_ALLOCATE_VIRTUAL_MEMORY => unsafe { handle_nt_alloc_vm(&args) },
             NT_SSN_FREE_VIRTUAL_MEMORY => unsafe { handle_nt_free_vm(&args) },
@@ -2703,6 +2751,8 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
             ));
         }
     }
+    runtime::kernel_register_thread(teb as u64)
+        .map_err(|st| format!("main thread registration failed ({st:#x})"))?;
     Ok((peb, launch, supplied))
 }
 
@@ -2711,8 +2761,8 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
     if start_addr == 0 {
         return None;
     }
-    let tid_ready = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
-    let tid_ready_c = Arc::clone(&tid_ready);
+    // A setup error or a closed kernel admission gate drops the sender.
+    let (tid_ready, tid_receiver) = std::sync::mpsc::sync_channel(1);
     let done = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
     let done_c = Arc::clone(&done);
     let gate = Arc::new((Mutex::new(suspended), Condvar::new()));
@@ -2821,8 +2871,6 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                 let stack_base = (cur_sp + 0x1_0000) & !0xFFF;
                 let stack_limit = cur_sp.saturating_sub(0x18_0000) & !0xFFF;
                 let tid = runtime::current_win_tid();
-                nt_syscalls::register_thread_teb(tid, teb as u64);
-                nt_syscalls::register_thread_done(tid, Arc::clone(&done_c), Arc::clone(&gate_c));
                 unsafe {
                     let wu64 = |off: usize, v: u64| {
                         ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), teb.add(off), 8);
@@ -2834,15 +2882,20 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                     wu64(0x48, tid as u64);
                     wu64(0x58, tls_arr as u64);
                     wu64(0x60, peb_addr);
-                    syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as u64);
-                }
-                {
-                    let (lock, cvar) = &*tid_ready_c;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = Some(tid);
-                        cvar.notify_all();
+                    if syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as u64) != 0 {
+                        return;
                     }
                 }
+                if runtime::kernel_register_thread(teb as u64).is_err() {
+                    return;
+                }
+                nt_syscalls::register_thread_teb(tid, teb as u64);
+                nt_syscalls::register_thread_done(tid, Arc::clone(&done_c), Arc::clone(&gate_c));
+                if tid_ready.send(tid).is_err() {
+                    nt_syscalls::unregister_thread_teb(tid);
+                    return;
+                }
+                drop(tid_ready);
                 {
                     let (lock, cvar) = &*gate_c;
                     if let Ok(mut s) = lock.lock() {
@@ -3053,6 +3106,10 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                     set_thread_sud_ptr(ptr::null());
                     mark_sud_active_on_current_thread(false);
                 }
+                let mut args = [0; 11];
+                args[0] = u64::MAX - 1;
+                args[1] = u64::from(exit_code);
+                let _ = nt_syscalls::dispatch_nt_syscall("NtTerminateThread", 0, &args);
                 nt_syscalls::unregister_thread_teb(tid);
                 let (lock, cvar) = &*done_c;
                 if let Ok(mut g) = lock.lock() {
@@ -3063,12 +3120,7 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
         })
         .ok()?;
 
-    let (lock, cvar) = &*tid_ready;
-    let mut g = lock.lock().ok()?;
-    while g.is_none() {
-        g = cvar.wait(g).ok()?;
-    }
-    *g
+    tid_receiver.recv().ok()
 }
 
 fn main() -> ExitCode {
@@ -3263,11 +3315,15 @@ fn main() -> ExitCode {
     // static DLL dependencies (`tier0_s64.dll`, `vstdlib_s64.dll`, `libcef.dll`)
     // have live `%gs`, PE TLS slots, and crash diagnostics during DllMain.
     install_thread_altstack();
+    if let Err(e) = install_lifetime_signals() {
+        eprintln!("gbexec: cannot install process lifetime handlers ({e})");
+        return ExitCode::FAILURE;
+    }
     let crash_sa = KernelSigAction {
         handler: gb_crash_entry,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
         restorer: gb_sigreturn_restorer,
-        mask: 0,
+        mask: RUNDOWN_MASK,
     };
     for sig in [SIGSEGV, SIGILL, SIGBUS, SIGFPE, 5] {
         unsafe {
@@ -3284,13 +3340,13 @@ fn main() -> ExitCode {
         handler: gb_sigusr1_handler,
         flags: SA_SIGINFO | SA_RESTORER | SA_RESTART,
         restorer: gb_sigreturn_restorer,
-        mask: 0,
+        mask: RUNDOWN_MASK,
     };
     let usr2_sa = KernelSigAction {
         handler: gb_sigusr2_handler,
         flags: SA_SIGINFO | SA_RESTORER | SA_RESTART,
         restorer: gb_sigreturn_restorer,
-        mask: 0,
+        mask: RUNDOWN_MASK,
     };
     unsafe {
         syscall(
@@ -3344,7 +3400,7 @@ fn main() -> ExitCode {
         handler: gb_sigsys_entry,
         flags: SA_SIGINFO | SA_RESTORER | SA_NODEFER,
         restorer: gb_sigreturn_restorer,
-        mask: 0,
+        mask: RUNDOWN_MASK,
     };
     if unsafe {
         syscall(
@@ -3966,5 +4022,11 @@ fn main() -> ExitCode {
     SUD_SELECTOR.store(SUD_ALLOW, Ordering::Release);
     mark_sud_active_on_current_thread(false);
 
-    ExitCode::from((code & 0xFF) as u8)
+    let mut args = [0; 11];
+    args[0] = u64::MAX;
+    args[1] = u64::from(code);
+    let st =
+        nt_syscalls::dispatch_nt_syscall("NtTerminateProcess", NT_SSN_TERMINATE_PROCESS, &args);
+    eprintln!("gbexec: entry point returned and kernel termination failed ({st:#x})");
+    ExitCode::FAILURE
 }

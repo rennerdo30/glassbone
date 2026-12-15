@@ -208,6 +208,13 @@ struct gb_load_image_set {
  * the same single-use descriptor as PREPARE_CHILD.
  */
 #define GB_HANDLE_OP_PREPARE_INHERIT 12
+/* The calling Windows thread registers its own TEB in handle before entry.
+ * Install the process-wide handler for GB_TERMINATE_SIGNAL first. No PID is
+ * accepted. WAIT_RUNDOWN is only for the owner of a DRAIN_PEERS response.
+ * It waits up to one second for actual peer exits (STATUS_TIMEOUT otherwise).
+ */
+#define GB_HANDLE_OP_REGISTER_THREAD 13
+#define GB_HANDLE_OP_WAIT_RUNDOWN 14
 struct gb_child_inheritance {
 	__u64 token;
 	__u64 handles;
@@ -243,6 +250,19 @@ struct gb_handle_op {
  */
 #define GB_SERVICE_NAME_MAX 64
 #define GB_SERVICE_MAX_ARGS 17
+
+/* NtTerminateProcess and NtTerminateThread have two input arguments.
+ * Only these services return a host action and effective 32-bit exit code
+ * in the following slots. Consume them only after successful completion.
+ * DRAIN_PEERS returns to the NT caller after the host waits for rundown.
+ */
+#define GB_TERMINATE_ACTION_INDEX 2
+#define GB_TERMINATE_STATUS_INDEX 3
+#define GB_TERMINATE_RETURN       0
+#define GB_TERMINATE_EXIT_THREAD  1
+#define GB_TERMINATE_EXIT_GROUP   2
+#define GB_TERMINATE_DRAIN_PEERS  3
+#define GB_TERMINATE_SIGNAL       37 /* Linux x86-64 RT signal, SI_KERNEL */
 
 struct gb_service_lookup {
 	char  name[GB_SERVICE_NAME_MAX];

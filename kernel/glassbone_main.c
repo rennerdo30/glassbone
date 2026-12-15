@@ -432,6 +432,16 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 			return 0;
 		}
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_REGISTER_THREAD ||
+		   op.op == GB_HANDLE_OP_WAIT_RUNDOWN) {
+		if (op.source_pid || op.target_pid || op.options || op.attributes ||
+		    op.access || (op.op == GB_HANDLE_OP_WAIT_RUNDOWN && op.handle))
+			op.nt_status = STATUS_INVALID_PARAMETER;
+		else if (op.op == GB_HANDLE_OP_REGISTER_THREAD)
+			op.nt_status = gb_ps_register_user_thread(op.handle);
+		else
+			op.nt_status = gb_ps_wait_for_rundown();
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_SYSTEM_PROCESS) {
 		op.nt_status = op.options > 1 ? STATUS_INVALID_PARAMETER :
 			gb_se_bootstrap_system_process(op.kind, op.options != 0);
