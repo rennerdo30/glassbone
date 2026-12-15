@@ -18,6 +18,22 @@
 
 struct gb_loaded_driver;
 struct gb_nt_process;
+struct gb_driver_activity;
+
+/* One stack frame per synchronous transition into a driver. An explicit
+ * NULL owner masks the outer driver while built-in code runs.
+ */
+struct gb_driver_scope {
+	struct hlist_node link;
+	struct task_struct *task;
+	struct gb_loaded_driver *owner;
+	struct gb_driver_activity *activity;
+	PDEVICE_OBJECT device;
+	struct hlist_node dispatch;
+	unsigned int level;
+	bool boot;
+	bool dpc;
+};
 
 struct gb_nt_device {
 	struct list_head          list;
@@ -75,6 +91,7 @@ struct gb_loaded_driver {
 	bool               from_image_set;
 	bool               unloading;
 	u32                active_device_io; /* host lock, including driver callbacks */
+	atomic_t           active_callbacks; /* running deferred calls, including APCs */
 	struct hlist_head  device_requests; /* registry lock, until final IRP release */
 	struct gb_entropy_timing timing;
 	DRIVER_OBJECT     *drv_obj;
@@ -149,6 +166,21 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id);
 
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
+struct gb_driver_scope *gb_driver_scope_mark(void);
+void gb_driver_scope_unwind(struct gb_driver_scope *mark);
+void gb_driver_scope_leave(struct gb_driver_scope *scope);
+PDRIVER_DISPATCH gb_driver_dispatch_enter(struct gb_driver_scope *scope,
+					  PDEVICE_OBJECT device, u8 major);
+bool gb_driver_callback_enter(struct gb_driver_scope *scope, PVOID routine);
+bool gb_driver_owner_enter(struct gb_driver_scope *scope, struct gb_loaded_driver *owner);
+/* Queue-time image holds. Enter consumes the activity on both success
+ * and failure. A successful enter must be paired with scope_leave.
+ */
+struct gb_driver_activity *gb_driver_activity_get(PVOID source, PVOID routine);
+void gb_driver_activity_reference(struct gb_driver_activity *activity);
+void gb_driver_activity_put(struct gb_driver_activity *activity);
+bool gb_driver_activity_enter(struct gb_driver_scope *scope,
+			      struct gb_driver_activity *activity);
 bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry);
 PVOID gb_host_find_image_base_for_ptr(PVOID ptr);
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);

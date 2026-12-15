@@ -26,6 +26,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_file.h"
+#include "driver_host.h"
 #include "nt_afd.h"
 #include "nt_cmnotify.h"
 #include "nt_cm.h"
@@ -142,6 +143,11 @@ struct gb_dir_ent {
 struct gb_file {
 	struct gb_nt_file_object fo;      /* MUST be at offset 0 for Ring-0 drivers */
 	PDEVICE_OBJECT held_device;       /* independent of the driver-visible FILE_OBJECT */
+	struct hlist_node driver_pin;     /* spans CREATE, all File references and final CLOSE */
+	IO_SECURITY_CONTEXT device_security;
+	ULONG create_options;
+	USHORT create_attributes, create_share;
+	atomic_t cleanup_started;
 	bool driver_opened;
 	struct mutex io_lock;
 	struct file *filp;
@@ -793,8 +799,10 @@ static void gb_file_delete(PVOID obj)
 {
 	struct gb_file *f = obj;
 
-	if (f->held_device)
+	if (f->held_device) {
 		gb_ob_dereference(f->held_device);
+		gb_host_release_request(&f->driver_pin);
+	}
 	gb_file_free_dir_cache(f);
 	gb_afd_free(f->afd);
 	gb_cmnotify_free(f->cmnotify);
@@ -811,6 +819,30 @@ static void gb_file_delete(PVOID obj)
 	kfree(f->nt_name_w);
 }
 
+void gb_file_prepare_create(PVOID file, PIO_STACK_LOCATION stack)
+{
+	struct gb_file *f = file;
+
+	stack->Parameters.Create.SecurityContext = &f->device_security;
+	stack->Parameters.Create.Options = f->create_options;
+	stack->Parameters.Create.FileAttributes = f->create_attributes;
+	stack->Parameters.Create.ShareAccess = f->create_share;
+}
+
+bool gb_file_begin_cleanup(PVOID file)
+{
+	struct gb_file *f = file;
+
+	return f->driver_opened && !atomic_xchg(&f->cleanup_started, 1);
+}
+
+bool gb_file_cleanup_started(PVOID file)
+{
+	struct gb_file *f = file;
+
+	return atomic_read(&f->cleanup_started) != 0;
+}
+
 void gb_file_device_opened(PVOID file)
 {
 	((struct gb_file *)file)->driver_opened = true;
@@ -825,7 +857,7 @@ PDEVICE_OBJECT gb_file_open_device(PVOID file)
 }
 
 NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK access,
-			    ULONG share, ULONG options, PVOID *out)
+			    ULONG share, ULONG options, ULONG disposition, ULONG attrs, PVOID *out)
 {
 	struct gb_file *f;
 	PVOID obj;
@@ -847,10 +879,20 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK
 	}
 	gb_ob_reference(device);
 	f->held_device = device;
+	if (!gb_host_claim_request(device, &f->driver_pin)) {
+		gb_ob_dereference(obj);
+		return STATUS_NO_SUCH_DEVICE;
+	}
+	gb_ob_on_last_release(obj, gb_nt_last_device_file_reference);
 	f->fo.device_object = device;
 	f->fo.type = 5;
 	f->fo.size = sizeof(f->fo);
 	f->granted_access = gb_ob_map_object_access(obj, access);
+	f->device_security.DesiredAccess = f->granted_access;
+	f->device_security.FullCreateOptions = options;
+	f->create_options = (disposition << 24) | (options & 0xffffffU);
+	f->create_attributes = (USHORT)attrs;
+	f->create_share = (USHORT)share;
 	f->fo.read_access = !!(f->granted_access & (1U | 0x20U));
 	f->fo.write_access = !!(f->granted_access & (2U | 4U));
 	f->fo.delete_access = !!(f->granted_access & 0x10000U);

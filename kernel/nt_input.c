@@ -12,6 +12,7 @@
 
 #include "nt_input.h"
 #include "nt_exports.h"
+#include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -102,8 +103,9 @@ struct gb_nt_kbd_indicators {
 
 struct gb_input_pending_read {
 	struct list_head node;
+	struct gb_driver_activity *activity;
 	PETHREAD         thread;      /* referenced */
-	PVOID            file_obj;
+	PVOID            file_obj;    /* referenced through completion */
 	PVOID            event_obj;   /* referenced KEVENT or NULL */
 	PVOID            apc_routine;
 	PVOID            apc_context;
@@ -136,7 +138,7 @@ static bool gb_input_ready;
 
 static struct gb_input_channel *gb_input_ch_for_dev(PDEVICE_OBJECT dev)
 {
-	if (!gb_input_ready || !dev)
+	if (!READ_ONCE(gb_input_ready) || !dev)
 		return NULL;
 	if (dev == gb_mouse_ch.dev_obj)
 		return &gb_mouse_ch;
@@ -344,54 +346,59 @@ complete:
 	return st;
 }
 
+static void gb_input_release_read(struct gb_input_pending_read *pr)
+{
+	if (pr->event_obj)
+		gb_ob_dereference(pr->event_obj);
+	if (pr->thread)
+		gb_ps_dereference(pr->thread);
+	gb_ob_dereference(pr->file_obj);
+	kfree(pr);
+}
+
 static void gb_input_complete_read(struct gb_input_pending_read *pr,
-				   NTSTATUS st, ULONG_PTR info)
+				   NTSTATUS st, ULONG_PTR info, struct gb_driver_scope *scope)
 {
 	if (pr->iosb) {
 		pr->iosb->Status = st;
 		pr->iosb->Information = info;
 	}
-	if (pr->event_obj) {
+	if (pr->event_obj)
 		gb_ke_set_event((PKEVENT)pr->event_obj);
-		gb_ob_dereference(pr->event_obj);
-		pr->event_obj = NULL;
-	}
-	if (pr->apc_routine && pr->thread) {
+	if (pr->apc_routine && pr->thread)
 		gb_ke_queue_io_apc(pr->thread, pr->apc_routine, pr->apc_context,
-				   pr->iosb, st, info);
-	}
-	if (pr->thread) {
-		gb_ps_dereference(pr->thread);
-		pr->thread = NULL;
-	}
-	kfree(pr);
+				   pr->iosb, pr->activity);
+	gb_driver_scope_leave(scope);
+	gb_input_release_read(pr);
 }
 
 NTSTATUS gb_input_read_file(PDEVICE_OBJECT dev, PVOID file_obj,
 			    HANDLE event_h, PVOID apc_routine, PVOID apc_context,
-			    PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length)
+			    PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PVOID source)
 {
 	struct gb_input_channel *ch = gb_input_ch_for_dev(dev);
 	const size_t pkt_sz = (ch && ch->is_mouse) ?
 		sizeof(struct gb_nt_mouse_input_data) :
 		sizeof(struct gb_nt_kbd_input_data);
 	struct gb_input_pending_read *pr;
+	struct gb_driver_activity *activity;
 	PVOID event_obj = NULL;
 	PETHREAD cur;
 	unsigned long flags;
 	size_t copied = 0;
 
-	if (!ch)
+	if (!ch || !file_obj || gb_file_open_device(file_obj) != dev)
 		return STATUS_INVALID_HANDLE;
 	if (!buffer || length < pkt_sz)
 		return STATUS_BUFFER_TOO_SMALL;
+	activity = gb_driver_activity_get(source, apc_routine);
+	if (!activity)
+		return STATUS_INSUFFICIENT_RESOURCES;
 
 	if (event_h) {
 		if (!NT_SUCCESS(gb_ob_reference_by_handle(event_h, gb_ke_event_type,
 							  &event_obj, NULL)))
 			event_obj = NULL;
-		else
-			gb_ke_reset_event((PKEVENT)event_obj);
 	}
 
 	cur = gb_ps_current_thread();
@@ -402,6 +409,17 @@ NTSTATUS gb_input_read_file(PDEVICE_OBJECT dev, PVOID file_obj,
 			ch->count);
 
 	spin_lock_irqsave(&ch->lock, flags);
+	/* The handle owner marks cleanup before it takes this same lock to
+	 * detach reads. Either cancellation finds us or we reject the read
+	 * before touching the channel, event, or caller's output buffer.
+	 */
+	if (!READ_ONCE(gb_input_ready) || gb_file_cleanup_started(file_obj)) {
+		spin_unlock_irqrestore(&ch->lock, flags);
+		gb_driver_activity_put(activity);
+		if (event_obj)
+			gb_ob_dereference(event_obj);
+		return STATUS_INVALID_HANDLE;
+	}
 	if (ch->count > 0) {
 		u32 max_pkts = length / (u32)pkt_sz;
 		u32 n = min(ch->count, max_pkts);
@@ -419,6 +437,8 @@ NTSTATUS gb_input_read_file(PDEVICE_OBJECT dev, PVOID file_obj,
 		copied = (size_t)n * pkt_sz;
 		spin_unlock_irqrestore(&ch->lock, flags);
 
+		if (event_obj)
+			gb_ke_reset_event((PKEVENT)event_obj);
 		if (iosb) {
 			iosb->Status = STATUS_SUCCESS;
 			iosb->Information = copied;
@@ -429,19 +449,25 @@ NTSTATUS gb_input_read_file(PDEVICE_OBJECT dev, PVOID file_obj,
 		}
 		if (apc_routine && cur)
 			gb_ke_queue_io_apc(cur, apc_routine, apc_context,
-					   iosb, STATUS_SUCCESS, copied);
+					   iosb, activity);
+		gb_driver_activity_put(activity);
 		return STATUS_PENDING;
 	}
 
 	pr = kzalloc(sizeof(*pr), GFP_ATOMIC);
 	if (!pr) {
 		spin_unlock_irqrestore(&ch->lock, flags);
+		gb_driver_activity_put(activity);
 		if (event_obj)
 			gb_ob_dereference(event_obj);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	if (cur && gb_ps_reference(cur))
 		pr->thread = cur;
+	if (event_obj)
+		gb_ke_reset_event((PKEVENT)event_obj);
+	gb_ob_reference(file_obj);
+	pr->activity = activity;
 	pr->file_obj = file_obj;
 	pr->event_obj = event_obj;
 	pr->apc_routine = apc_routine;
@@ -468,14 +494,19 @@ static void gb_input_cancel_ch(struct gb_input_channel *ch, PVOID file_obj)
 	spin_unlock_irqrestore(&ch->lock, flags);
 
 	list_for_each_entry_safe(pr, tmp, &cancel_list, node) {
+		struct gb_driver_scope scope;
+
 		list_del(&pr->node);
-		gb_input_complete_read(pr, STATUS_CANCELLED, 0);
+		if (gb_driver_activity_enter(&scope, pr->activity))
+			gb_input_complete_read(pr, STATUS_CANCELLED, 0, &scope);
+		else
+			gb_input_release_read(pr);
 	}
 }
 
 void gb_input_cancel_file(PVOID file_obj)
 {
-	if (!gb_input_ready || !file_obj)
+	if (!READ_ONCE(gb_input_ready) || !file_obj)
 		return;
 	gb_input_cancel_ch(&gb_mouse_ch, file_obj);
 	gb_input_cancel_ch(&gb_kbd_ch, file_obj);
@@ -485,13 +516,14 @@ int gb_input_inject(struct gb_input_event *ev)
 {
 	struct gb_input_channel *ch;
 	struct gb_input_pending_read *pr = NULL;
+	struct gb_driver_scope scope;
 	struct gb_nt_mouse_input_data mpkt;
 	struct gb_nt_kbd_input_data kpkt;
 	const void *pkt;
 	size_t pkt_sz;
 	unsigned long flags;
 
-	if (!gb_input_ready || !ev)
+	if (!READ_ONCE(gb_input_ready) || !ev)
 		return -ENODEV;
 
 	if (ev->kind == GB_INPUT_KIND_MOUSE) {
@@ -519,10 +551,24 @@ int gb_input_inject(struct gb_input_event *ev)
 
 	ev->delivered = 0;
 
+retry:
 	spin_lock_irqsave(&ch->lock, flags);
+	if (!READ_ONCE(gb_input_ready)) {
+		spin_unlock_irqrestore(&ch->lock, flags);
+		return -ENODEV;
+	}
 	if (!list_empty(&ch->pending_reads)) {
 		pr = list_first_entry(&ch->pending_reads, struct gb_input_pending_read, node);
 		list_del(&pr->node);
+		/* A failed initialization can retire an image despite pending
+		 * reads. Never touch that image's buffer, IOSB or APC routine.
+		 */
+		if (!gb_driver_activity_enter(&scope, pr->activity)) {
+			spin_unlock_irqrestore(&ch->lock, flags);
+			gb_input_release_read(pr);
+			pr = NULL;
+			goto retry;
+		}
 		memcpy(pr->buffer, pkt, pkt_sz);
 		ev->delivered = 1;
 	} else {
@@ -541,7 +587,7 @@ int gb_input_inject(struct gb_input_event *ev)
 	spin_unlock_irqrestore(&ch->lock, flags);
 
 	if (pr)
-		gb_input_complete_read(pr, STATUS_SUCCESS, pkt_sz);
+		gb_input_complete_read(pr, STATUS_SUCCESS, pkt_sz, &scope);
 	return 0;
 }
 
@@ -704,7 +750,7 @@ int gb_input_init(void)
 	if (rc)
 		goto err_mouse;
 
-	gb_input_ready = true;
+	WRITE_ONCE(gb_input_ready, true);
 	pr_info("glassbone: Ring-0 input devices ready (\\Device\\PointerClass0, \\Device\\KeyboardClass0)\n");
 	return 0;
 
@@ -720,9 +766,9 @@ err_drv:
 
 void gb_input_exit(void)
 {
-	if (!gb_input_ready)
+	if (!READ_ONCE(gb_input_ready))
 		return;
-	gb_input_ready = false;
+	WRITE_ONCE(gb_input_ready, false);
 
 	gb_input_cancel_ch(&gb_mouse_ch, NULL);
 	gb_input_cancel_ch(&gb_kbd_ch, NULL);

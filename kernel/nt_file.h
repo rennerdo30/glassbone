@@ -13,9 +13,13 @@ struct file;
 extern POBJECT_TYPE gb_io_file_object_type;
 /* Internal driver file. The returned Ob reference pins the selected device. */
 NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK access,
-			    ULONG share, ULONG options, PVOID *out);
+			    ULONG share, ULONG options, ULONG disposition, ULONG attrs, PVOID *out);
+void gb_file_prepare_create(PVOID file, PIO_STACK_LOCATION stack);
 void gb_file_device_opened(PVOID file);
 PDEVICE_OBJECT gb_file_open_device(PVOID file);
+bool gb_file_begin_cleanup(PVOID file);
+bool gb_file_cleanup_started(PVOID file);
+void gb_nt_last_device_file_reference(PVOID file);
 
 int gb_file_init(void);
 void gb_file_exit(void);

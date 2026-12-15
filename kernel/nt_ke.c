@@ -34,8 +34,7 @@ struct gb_ke_io_apc {
 	PVOID            routine;
 	PVOID            ctx;
 	PIO_STATUS_BLOCK iosb;
-	NTSTATUS         status;
-	ULONG_PTR        info;
+	struct gb_driver_activity *activity;
 };
 
 /* 100 ns intervals between 1601-01-01 (NT epoch) and 1970-01-01 (Unix epoch) */
@@ -319,6 +318,7 @@ void gb_ke_thread_init(struct gb_ke_thread *kt)
 	kt->waiter = NULL;
 	kt->iocp_wait_task = NULL;
 	INIT_LIST_HEAD(&kt->io_apcs);
+	kt->io_apcs_closed = false;
 	kt->user_apc_pending = false;
 }
 
@@ -934,7 +934,7 @@ void gb_ke_user_apc_queued(PETHREAD thread)
 }
 
 void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
-			PIO_STATUS_BLOCK iosb, NTSTATUS status, ULONG_PTR info)
+			PIO_STATUS_BLOCK iosb, struct gb_driver_activity *activity)
 {
 	struct gb_ke_thread *kt;
 	struct gb_ke_io_apc *apc;
@@ -951,10 +951,15 @@ void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
 	apc->routine = routine;
 	apc->ctx = ctx;
 	apc->iosb = iosb;
-	apc->status = status;
-	apc->info = info;
+	apc->activity = activity;
 
 	spin_lock_irqsave(&gb_ke_lock, flags);
+	if (kt->io_apcs_closed) {
+		spin_unlock_irqrestore(&gb_ke_lock, flags);
+		kfree(apc);
+		return;
+	}
+	gb_driver_activity_reference(activity);
 	if (!kt->io_apcs.next)
 		INIT_LIST_HEAD(&kt->io_apcs);
 	list_add_tail(&apc->node, &kt->io_apcs);
@@ -984,33 +989,48 @@ bool gb_ke_drain_io_apcs(void)
 {
 	PETHREAD cur = gb_ps_current_thread();
 	struct gb_ke_thread *kt = cur ? gb_ps_thread_ke(cur) : NULL;
-	LIST_HEAD(local);
-	struct gb_ke_io_apc *apc, *tmp;
+	struct gb_ke_io_apc *apc;
 	unsigned long flags;
+	unsigned int remaining = 0;
 	bool ran = false;
 
 	if (!kt)
 		return false;
 	spin_lock_irqsave(&gb_ke_lock, flags);
-	if (kt->io_apcs.next && !list_empty(&kt->io_apcs))
-		list_splice_tail_init(&kt->io_apcs, &local);
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
+	/* Never move a batch of pinned callbacks onto an unwindable stack.
+	 * Retain the original batch limit so recursive submissions cannot
+	 * keep a wait in this loop forever.
+	 */
+	if (kt->io_apcs.next)
+		list_for_each_entry(apc, &kt->io_apcs, node)
+			remaining++;
+	while (remaining && !list_empty(&kt->io_apcs)) {
+		struct gb_driver_scope scope;
+		PVOID routine, ctx;
+		PIO_STATUS_BLOCK iosb;
+		bool entered;
 
-	list_for_each_entry_safe(apc, tmp, &local, node) {
+		remaining--;
+		apc = list_first_entry(&kt->io_apcs, struct gb_ke_io_apc, node);
 		list_del(&apc->node);
-		if (apc->iosb) {
-			apc->iosb->Status = apc->status;
-			apc->iosb->Information = apc->info;
-		}
-		if (apc->routine) {
-			gb_win64_call4(apc->routine,
-				       (u64)(uintptr_t)apc->ctx,
-				       (u64)(uintptr_t)apc->iosb,
-				       0ULL, 0ULL);
+		spin_unlock_irqrestore(&gb_ke_lock, flags);
+
+		/* Completion already published the IOSB before signalling. The
+		 * callback owns the image hold until return or guarded unwind.
+		 */
+		routine = apc->routine;
+		ctx = apc->ctx;
+		iosb = apc->iosb;
+		entered = gb_driver_activity_enter(&scope, apc->activity);
+		kfree(apc);
+		if (entered) {
+			gb_win64_call4(routine, (u64)(uintptr_t)ctx, (u64)(uintptr_t)iosb, 0, 0);
+			gb_driver_scope_leave(&scope);
 			ran = true;
 		}
-		kfree(apc);
+		spin_lock_irqsave(&gb_ke_lock, flags);
 	}
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
 	return ran;
 }
 
@@ -1041,6 +1061,7 @@ void gb_ke_thread_exited(PETHREAD thread)
 
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	kt->iocp_wait_task = NULL;
+	kt->io_apcs_closed = true;
 	if (kt->io_apcs.next && !list_empty(&kt->io_apcs))
 		list_splice_tail_init(&kt->io_apcs, &drop_apcs);
 	while (!ke_list_empty(&kt->mutants)) {
@@ -1057,6 +1078,7 @@ void gb_ke_thread_exited(PETHREAD thread)
 
 	list_for_each_entry_safe(apc, tmp, &drop_apcs, node) {
 		list_del(&apc->node);
+		gb_driver_activity_put(apc->activity);
 		kfree(apc);
 	}
 }

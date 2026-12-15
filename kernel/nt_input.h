@@ -26,7 +26,7 @@ int  gb_input_device_kind(PDEVICE_OBJECT dev);
 /* Async ZwReadFile handler for \Device\PointerClass0 and \Device\KeyboardClass0. */
 NTSTATUS gb_input_read_file(PDEVICE_OBJECT dev, PVOID file_obj,
 			    HANDLE event_h, PVOID apc_routine, PVOID apc_context,
-			    PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length);
+			    PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PVOID source);
 
 /* Cancel any pending async reads owned by `file_obj` (called on ZwClose). */
 void gb_input_cancel_file(PVOID file_obj);

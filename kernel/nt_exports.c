@@ -238,6 +238,7 @@ static LIST_HEAD(gb_timers);
 /* Deferred DPC work item for KeInsertQueueDpc */
 struct gb_dpc_work_item {
 	struct work_struct work;
+	struct gb_driver_activity *activity;
 	PKDPC              dpc;
 	PKDEFERRED_ROUTINE routine;
 	PVOID              ctx;
@@ -733,8 +734,13 @@ static NTSTATUS gb_khandle_free_entry(struct gb_khandle_entry *ent)
 	switch (ent->kind) {
 	case GB_KHND_DEVFILE:
 		if (ent->object) {
-			gb_input_cancel_file(ent->object);
-			st = gb_zw_file_end(ent->object, IRP_MJ_CLEANUP);
+			/* Retire before draining. A pending read owns a File reference,
+			 * so cancellation must follow the handle, never final release.
+			 */
+			if (gb_file_begin_cleanup(ent->object)) {
+				gb_input_cancel_file(ent->object);
+				st = gb_zw_file_end(ent->object, IRP_MJ_CLEANUP);
+			}
 			gb_ob_dereference(ent->object);
 		}
 		break;
@@ -3587,20 +3593,22 @@ static NTSTATUS NTAPI nt_ExDeleteResourceLite(PERESOURCE res)
 }
 
 /* DPCs and Timers */
-static struct task_struct *gb_dpc_active_task;
 
 static void gb_dpc_work_fn(struct work_struct *w)
 {
 	struct gb_dpc_work_item *item = container_of(w, struct gb_dpc_work_item, work);
+	struct gb_driver_scope scope;
 
-	if (item->routine && !gb_ke_is_unloading()) {
-		WRITE_ONCE(gb_dpc_active_task, current);
+	if (gb_ke_is_unloading())
+		gb_driver_activity_put(item->activity);
+	else if (gb_driver_activity_enter(&scope, item->activity)) {
+		scope.dpc = true;
 		gb_win64_call4(item->routine,
 			       (u64)(uintptr_t)item->dpc,
 			       (u64)(uintptr_t)item->ctx,
 			       (u64)(uintptr_t)item->arg1,
 			       (u64)(uintptr_t)item->arg2);
-		WRITE_ONCE(gb_dpc_active_task, NULL);
+		gb_driver_scope_leave(&scope);
 	}
 	kfree(item);
 }
@@ -3636,7 +3644,12 @@ static BOOLEAN NTAPI nt_KeInsertQueueDpc(PKDPC dpc, PVOID sys_arg1, PVOID sys_ar
 	dpc->SystemArgument1 = sys_arg1;
 	dpc->SystemArgument2 = sys_arg2;
 
-	queue_work(gb_dpc_wq, &item->work);
+	item->activity = gb_driver_activity_get(__builtin_return_address(0), item->routine);
+	if (!item->activity || !queue_work(gb_dpc_wq, &item->work)) {
+		gb_driver_activity_put(item->activity);
+		kfree(item);
+		return 0;
+	}
 	return 1;
 }
 
@@ -3644,15 +3657,18 @@ static void gb_timer_dpc_work_fn(struct work_struct *w)
 {
 	struct gb_timer_entry *te = container_of(w, struct gb_timer_entry, dpc_work);
 	PKDPC dpc = te->dpc;
+	struct gb_driver_scope scope;
 
-	if (dpc && dpc->DeferredRoutine && !gb_ke_is_unloading()) {
-		WRITE_ONCE(gb_dpc_active_task, current);
+	if (dpc && dpc->DeferredRoutine && !gb_ke_is_unloading() &&
+	    (te->owner ? gb_driver_owner_enter(&scope, te->owner) :
+			 gb_driver_callback_enter(&scope, dpc->DeferredRoutine))) {
+		scope.dpc = true;
 		gb_win64_call4(dpc->DeferredRoutine,
 			       (u64)(uintptr_t)dpc,
 			       (u64)(uintptr_t)dpc->DeferredContext,
 			       (u64)(uintptr_t)dpc->SystemArgument1,
 			       (u64)(uintptr_t)dpc->SystemArgument2);
-		WRITE_ONCE(gb_dpc_active_task, NULL);
+		gb_driver_scope_leave(&scope);
 	}
 }
 
@@ -6222,7 +6238,8 @@ static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name);
  * valid without holding the registry lock across any driver call.
  */
 static NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
-				    ULONG options, PVOID *file, PDEVICE_OBJECT *device)
+				    ULONG options, ULONG disposition, ULONG attrs,
+				    PVOID *file, PDEVICE_OBJECT *device)
 {
 	PDEVICE_OBJECT top = gb_dev_iface_lookup_device(name);
 	NTSTATUS st;
@@ -6239,7 +6256,7 @@ static NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG 
 		if (!top)
 			return STATUS_NO_SUCH_DEVICE;
 	}
-	st = gb_file_new_device(top, name, access, share, options, file);
+	st = gb_file_new_device(top, name, access, share, options, disposition, attrs, file);
 	if (NT_SUCCESS(st))
 		*device = top;
 	gb_ob_dereference(top);
@@ -6380,7 +6397,8 @@ static void gb_zw_io_release(struct gb_driver_request *request)
 
 	if (request->abandoned_create) {
 		gb_file_device_opened(io->file);
-		gb_zw_file_end(io->file, IRP_MJ_CLEANUP);
+		if (gb_file_begin_cleanup(io->file))
+			gb_zw_file_end(io->file, IRP_MJ_CLEANUP);
 	}
 	if (io->mdl)
 		nt_IoFreeMdl(io->mdl);
@@ -6431,6 +6449,8 @@ static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STAT
 	sl = irp->Tail.CurrentStackLocation - 1;
 	sl->MajorFunction = major;
 	sl->FileObject = file;
+	if (major == IRP_MJ_CREATE)
+		gb_file_prepare_create(file, sl);
 	if (major == IRP_MJ_DEVICE_CONTROL) {
 		/* Use request-owned memory, independent of the dispatching driver's
 		 * pool. Only the waiting caller may copy a successful result back.
@@ -6504,10 +6524,33 @@ static NTSTATUS gb_zw_file_end(PVOID file, u8 major)
 	return st;
 }
 
-static void gb_zw_last_file_reference(PVOID file)
+void gb_nt_last_device_file_reference(PVOID file)
 {
-	if (gb_file_open_device(file))
-		gb_zw_file_end(file, IRP_MJ_CLOSE);
+	if (!gb_file_open_device(file))
+		return;
+	/* A pointer-only open has no handle to retire. Re-arm the final
+	 * reference before CLEANUP so a pending cleanup delays CLOSE too.
+	 */
+	if (gb_file_begin_cleanup(file)) {
+		gb_ob_on_last_release(file, gb_nt_last_device_file_reference);
+		gb_zw_file_end(file, IRP_MJ_CLEANUP);
+		return;
+	}
+	gb_zw_file_end(file, IRP_MJ_CLOSE);
+}
+
+/* Consume the private File on failure. Publish it only after the driver's
+ * actual CREATE accepts the open, for both handle and pointer callers.
+ */
+static NTSTATUS gb_create_driver_file(PDEVICE_OBJECT top, PVOID file, PIO_STATUS_BLOCK iosb)
+{
+	NTSTATUS st = gb_zw_driver_request(top, file, iosb, IRP_MJ_CREATE, 0, NULL, 0, NULL, 0);
+
+	if (NT_SUCCESS(st))
+		gb_file_device_opened(file);
+	else
+		gb_ob_dereference(file);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
@@ -6529,7 +6572,6 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 	int open_flags = O_RDWR;
 
 	(void)alloc_size;
-	(void)file_attr;
 	(void)ea_buf;
 	(void)ea_len;
 
@@ -6549,24 +6591,20 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		PDEVICE_OBJECT top;
 		PVOID fo;
 		NTSTATUS open = gb_open_driver_file(nt_path, desired_access, share_access,
-						   create_opts, &fo, &top);
+						   create_opts, create_disp, file_attr, &fo, &top);
 
 		if (open != STATUS_OBJECT_NAME_NOT_FOUND && !NT_SUCCESS(open))
 			return open;
 		if (NT_SUCCESS(open)) {
-			NTSTATUS st;
+			NTSTATUS st = gb_create_driver_file(top, fo, iosb);
 
-			gb_ob_on_last_release(fo, gb_zw_last_file_reference);
-			st = gb_zw_driver_request(top, fo, iosb, IRP_MJ_CREATE, 0, NULL, 0, NULL, 0);
-			if (!NT_SUCCESS(st)) {
-				gb_ob_dereference(fo);
+			if (!NT_SUCCESS(st))
 				return st;
-			}
-			gb_file_device_opened(fo);
 			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL,
 					     gb_ob_map_object_access(fo, desired_access));
 			if (!h) {
-				gb_zw_file_end(fo, IRP_MJ_CLEANUP);
+				if (gb_file_begin_cleanup(fo))
+					gb_zw_file_end(fo, IRP_MJ_CLEANUP);
 				gb_ob_dereference(fo);
 				if (iosb) {
 					iosb->Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -6679,7 +6717,8 @@ static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
 
 		if (dobj && gb_input_is_device(dobj))
 			st = gb_input_read_file(dobj, dev_fo, event, apc_routine,
-						apc_context, iosb, buffer, length);
+						apc_context, iosb, buffer, length,
+						__builtin_return_address(0));
 		gb_ob_dereference(dev_fo);
 		return st;
 	}
@@ -7047,11 +7086,17 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 			else if (irp->Cancel && (ctrl & SL_INVOKE_ON_CANCEL))
 				call = true;
 			if (call) {
-				NTSTATUS cst = (NTSTATUS)gb_win64_call3(
+				struct gb_driver_scope scope;
+				NTSTATUS cst;
+
+				if (!gb_driver_callback_enter(&scope, cb))
+					continue;
+				cst = (NTSTATUS)gb_win64_call3(
 					cb,
 					(u64)(uintptr_t)dev,
 					(u64)(uintptr_t)irp,
 					(u64)(uintptr_t)ctx);
+				gb_driver_scope_leave(&scope);
 				if (cst == (NTSTATUS)0xC0000016L)
 					return;
 			}
@@ -7286,13 +7331,25 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 						  PDEVICE_OBJECT *out_dev_obj)
 {
 	char name_a[GLASSBONE_MAX_NAME];
+	PDEVICE_OBJECT top;
+	PVOID file;
+	NTSTATUS st;
+
 	if (!obj_name || !out_dev_obj || !out_file_obj)
 		return STATUS_INVALID_PARAMETER;
 	*out_file_obj = NULL;
 	*out_dev_obj = NULL;
 	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_open_driver_file(name_a, desired_access, 3, 0, out_file_obj, out_dev_obj);
+	st = gb_open_driver_file(name_a, desired_access, 3, 0, 1, 0, &file, &top);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_create_driver_file(top, file, NULL);
+	if (NT_SUCCESS(st)) {
+		*out_file_obj = file;
+		*out_dev_obj = top;
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_IoValidateDeviceIoControlAccess(PIRP irp, ULONG required_access)
@@ -8763,8 +8820,9 @@ static void NTAPI nt_KeStallExecutionProcessor(ULONG microsecs)
 
 static BOOLEAN NTAPI nt_KeIsExecutingDpc(void)
 {
-	return (READ_ONCE(gb_dpc_active_task) == current ||
-		in_softirq() || in_interrupt()) ? 1 : 0;
+	struct gb_driver_scope *scope = gb_driver_scope_mark();
+
+	return ((scope && scope->dpc) || in_softirq() || in_interrupt()) ? 1 : 0;
 }
 
 static void NTAPI nt_KeFlushQueuedDpcs(void)
@@ -9655,11 +9713,16 @@ static LIST_HEAD(gb_extimers);
 static void gb_extimer_work_fn(struct work_struct *w)
 {
 	struct gb_extimer_entry *et = container_of(w, struct gb_extimer_entry, work);
+	struct gb_driver_scope scope;
 
-	if (et->callback && !gb_ke_is_unloading())
+	if (et->callback && !gb_ke_is_unloading() &&
+	    (et->owner ? gb_driver_owner_enter(&scope, et->owner) :
+			 gb_driver_callback_enter(&scope, et->callback))) {
 		gb_win64_call2(et->callback,
 			       (u64)(uintptr_t)et,
 			       (u64)(uintptr_t)et->context);
+		gb_driver_scope_leave(&scope);
+	}
 }
 
 static void gb_extimer_cb(struct timer_list *t)
@@ -9932,6 +9995,7 @@ void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2)
 
 struct gb_io_workitem {
 	struct work_struct      work;
+	struct gb_driver_activity *activity;
 	PVOID                   io_obj;
 	PIO_WORKITEM_ROUTINE    routine;
 	PIO_WORKITEM_ROUTINE_EX routine_ex;
@@ -9944,13 +10008,19 @@ struct gb_io_workitem {
 
 struct gb_ex_work_wrapper {
 	struct work_struct     work;
+	struct gb_driver_activity *activity;
 	PWORKER_THREAD_ROUTINE fn;
 	PVOID                  param;
 };
 
+static DEFINE_SPINLOCK(gb_io_work_lock);
+
 static void gb_io_workitem_fn(struct work_struct *w)
 {
 	struct gb_io_workitem *wi = container_of(w, struct gb_io_workitem, work);
+	struct gb_driver_activity *activity;
+	struct gb_driver_scope scope;
+	unsigned long flags;
 	bool heap_alloc;
 	bool is_ex;
 	PVOID io_obj;
@@ -9959,14 +10029,15 @@ static void gb_io_workitem_fn(struct work_struct *w)
 	PIO_WORKITEM_ROUTINE_EX routine_ex;
 	bool free_after;
 
-	if (gb_ke_is_unloading())
-		return;
 	/*
 	 * Snapshot fields before invoking the Windows callback: embedded workitems
 	 * (!heap_alloc) may legally be uninitialized and freed inside the callback
 	 * itself, so we must never touch `wi` after the callback returns unless
 	 * `heap_alloc` is true (where IoFreeWorkItem defers kfree via running_task).
 	 */
+	spin_lock_irqsave(&gb_io_work_lock, flags);
+	activity = wi->activity;
+	wi->activity = NULL;
 	heap_alloc = wi->heap_alloc;
 	is_ex = wi->is_ex;
 	io_obj = wi->io_obj;
@@ -9975,6 +10046,13 @@ static void gb_io_workitem_fn(struct work_struct *w)
 	routine_ex = wi->routine_ex;
 	if (heap_alloc)
 		WRITE_ONCE(wi->running_task, current);
+	spin_unlock_irqrestore(&gb_io_work_lock, flags);
+	if (gb_ke_is_unloading()) {
+		gb_driver_activity_put(activity);
+		goto done;
+	}
+	if (!gb_driver_activity_enter(&scope, activity))
+		goto done;
 	if (is_ex) {
 		if (routine_ex)
 			gb_win64_call3(routine_ex,
@@ -9987,10 +10065,14 @@ static void gb_io_workitem_fn(struct work_struct *w)
 				       (u64)(uintptr_t)io_obj,
 				       (u64)(uintptr_t)context);
 	}
+	gb_driver_scope_leave(&scope);
+done:
 	if (!heap_alloc)
 		return;
+	spin_lock_irqsave(&gb_io_work_lock, flags);
 	WRITE_ONCE(wi->running_task, NULL);
-	free_after = READ_ONCE(wi->free_deferred);
+	free_after = READ_ONCE(wi->free_deferred) && !wi->activity;
+	spin_unlock_irqrestore(&gb_io_work_lock, flags);
 	if (free_after)
 		kfree(wi);
 }
@@ -9998,9 +10080,14 @@ static void gb_io_workitem_fn(struct work_struct *w)
 static void gb_ex_work_fn(struct work_struct *w)
 {
 	struct gb_ex_work_wrapper *ww = container_of(w, struct gb_ex_work_wrapper, work);
+	struct gb_driver_scope scope;
 
-	if (ww->fn && !gb_ke_is_unloading())
+	if (gb_ke_is_unloading())
+		gb_driver_activity_put(ww->activity);
+	else if (gb_driver_activity_enter(&scope, ww->activity)) {
 		gb_win64_call1(ww->fn, (u64)(uintptr_t)ww->param);
+		gb_driver_scope_leave(&scope);
+	}
 	kfree(ww);
 }
 
@@ -10060,34 +10147,49 @@ static void NTAPI nt_IoFreeWorkItem(PVOID wi_mem)
 		kfree(wi);
 }
 
+static void gb_queue_io_work(struct gb_io_workitem *wi, PVOID source,
+			     PIO_WORKITEM_ROUTINE routine, PIO_WORKITEM_ROUTINE_EX routine_ex,
+			     PVOID context)
+{
+	struct gb_driver_activity *activity;
+	unsigned long flags;
+
+	if (!wi || (!routine && !routine_ex) || !gb_work_wq)
+		return;
+	activity = gb_driver_activity_get(source, routine ? (PVOID)routine : (PVOID)routine_ex);
+	if (!activity)
+		return;
+	/* Only a worker that has taken its snapshot can be requeued. Do not
+	 * overwrite the owner or context of a still-pending invocation.
+	 */
+	spin_lock_irqsave(&gb_io_work_lock, flags);
+	if (!wi->activity && !wi->free_deferred) {
+		wi->routine = routine;
+		wi->routine_ex = routine_ex;
+		wi->context = context;
+		wi->is_ex = routine_ex != NULL;
+		wi->activity = activity;
+		if (queue_work(gb_work_wq, &wi->work))
+			activity = NULL;
+		else
+			wi->activity = NULL;
+	}
+	spin_unlock_irqrestore(&gb_io_work_lock, flags);
+	gb_driver_activity_put(activity);
+}
+
 static void NTAPI nt_IoQueueWorkItem(PVOID wi_mem, PIO_WORKITEM_ROUTINE routine,
 				     ULONG queue_type, PVOID context)
 {
-	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
-
 	(void)queue_type;
-	if (!wi || !routine || !gb_work_wq)
-		return;
-	wi->routine = routine;
-	wi->routine_ex = NULL;
-	wi->context = context;
-	wi->is_ex = false;
-	queue_work(gb_work_wq, &wi->work);
+	gb_queue_io_work(wi_mem, __builtin_return_address(0), routine, NULL, context);
 }
 
 static void NTAPI nt_IoQueueWorkItemEx(PVOID wi_mem, PIO_WORKITEM_ROUTINE_EX routine,
 				       ULONG queue_type, PVOID context)
 {
-	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
-
 	(void)queue_type;
-	if (!wi || !routine || !gb_work_wq)
-		return;
-	wi->routine = NULL;
-	wi->routine_ex = routine;
-	wi->context = context;
-	wi->is_ex = true;
-	queue_work(gb_work_wq, &wi->work);
+	gb_queue_io_work(wi_mem, __builtin_return_address(0), NULL, routine, context);
 }
 
 static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
@@ -10103,7 +10205,11 @@ static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
 	INIT_WORK(&ww->work, gb_ex_work_fn);
 	ww->fn = item->WorkerRoutine;
 	ww->param = item->Parameter;
-	queue_work(gb_work_wq, &ww->work);
+	ww->activity = gb_driver_activity_get(__builtin_return_address(0), ww->fn);
+	if (!ww->activity || !queue_work(gb_work_wq, &ww->work)) {
+		gb_driver_activity_put(ww->activity);
+		kfree(ww);
+	}
 }
 
 /* IRP Allocation, Reuse, Cancellation & Dispatch */
@@ -10185,8 +10291,8 @@ static BOOLEAN NTAPI nt_IoCancelIrp(PIRP irp)
 static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION sl;
-	PDRIVER_OBJECT driver;
-	PDRIVER_DISPATCH fn = NULL;
+	struct gb_driver_scope scope;
+	PDRIVER_DISPATCH fn;
 
 	if (!dev_obj || !irp)
 		return STATUS_INVALID_PARAMETER;
@@ -10201,10 +10307,7 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 	sl = irp->Tail.CurrentStackLocation;
 	sl->DeviceObject = dev_obj;
 
-	driver = READ_ONCE(dev_obj->DriverObject);
-	if (driver && sl->MajorFunction <= IRP_MJ_MAXIMUM_FUNCTION)
-		fn = driver->MajorFunction[sl->MajorFunction];
-
+	fn = gb_driver_dispatch_enter(&scope, dev_obj, sl->MajorFunction);
 	if (fn) {
 		u8 major = sl->MajorFunction;
 		u32 ioctl_c = (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL)
@@ -10212,6 +10315,7 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 		NTSTATUS st = (NTSTATUS)gb_win64_call2(fn,
 						       (u64)(uintptr_t)dev_obj,
 						       (u64)(uintptr_t)irp);
+		gb_driver_scope_leave(&scope);
 		if (unlikely(gb_trace_nt) &&
 		    (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL))
 			pr_info("glassbone[trace]: IofCallDriver(major=0x%x ioctl=0x%08x dev=%px) -> 0x%08x\n",

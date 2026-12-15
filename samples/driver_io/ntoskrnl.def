@@ -1,9 +1,16 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     DbgPrint
+    ExAllocatePool2
+    ExFreePool
+    ExQueueWorkItem
+    IoAllocateWorkItem
+    IoFreeWorkItem
+    IoQueueWorkItem
     IoCompleteRequest
     IoCreateDevice
     IoDeleteDevice
+    IoGetDeviceObjectPointer
     IoFileObjectType DATA
     IoDeviceObjectType DATA
     KeInitializeEvent
@@ -17,6 +24,9 @@ EXPORTS
     RtlInitUnicodeString
     RtlCopyMemory
     ZwCreateFile
+    ZwCreateEvent
+    ZwReadFile
+    ZwWaitForSingleObject
     ZwDeviceIoControlFile
     ZwClose
     memset

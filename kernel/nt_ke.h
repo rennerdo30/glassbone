@@ -41,6 +41,7 @@
 
 struct gb_ke_waiter;
 struct task_struct;
+struct gb_driver_activity;
 
 /* Per-thread dispatcher state (part of the thread object, nt_ps.c) */
 struct gb_ke_thread {
@@ -48,6 +49,7 @@ struct gb_ke_thread {
 	struct gb_ke_waiter *waiter;           /* the wait in progress, NULL when none */
 	struct task_struct  *iocp_wait_task;   /* task blocked in ZwRemoveIoCompletionEx */
 	struct list_head     io_apcs;          /* pending kernel I/O completion APCs */
+	bool                 io_apcs_closed;
 	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
 };
 
@@ -131,7 +133,7 @@ void gb_ke_user_apc_queued(PETHREAD thread);
 
 /* Kernel-mode I/O completion APCs (ZwReadFile PIO_APC_ROUTINE delivery). */
 void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
-			PIO_STATUS_BLOCK iosb, NTSTATUS status, ULONG_PTR info);
+			PIO_STATUS_BLOCK iosb, struct gb_driver_activity *activity);
 bool gb_ke_has_io_apcs(PETHREAD thread);
 bool gb_ke_drain_io_apcs(void);
 void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task);

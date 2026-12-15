@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Explicitly loaded test driver. Only the seven outer controls can be invoked
- * from the host. Nested requests run on a private, independently opened file.
+ * Explicitly loaded test driver. Only the outer controls can be invoked from
+ * the host. Nested requests run on a private, independently opened file.
  * The slow control holds one real IRP across the owner's bounded Zw wait, then
  * completes it on this same thread after ZwClose. Two separate host controls
  * hold and release a host IRP across its own timeout. No workers are started.
@@ -12,11 +12,15 @@
 
 #define IMPORT __declspec(dllimport)
 IMPORT ULONG NTAPI DbgPrint(const char *, ...);
+IMPORT PVOID NTAPI ExAllocatePool2(POOL_FLAGS, SIZE_T, ULONG);
+IMPORT void NTAPI ExFreePool(PVOID);
 IMPORT void NTAPI RtlInitUnicodeString(PUNICODE_STRING, const WCHAR *);
 IMPORT void NTAPI RtlCopyMemory(PVOID, const void *, SIZE_T);
 IMPORT NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT, ULONG, PUNICODE_STRING, ULONG,
 				     ULONG, BOOLEAN, PDEVICE_OBJECT *);
 IMPORT void NTAPI IoDeleteDevice(PDEVICE_OBJECT);
+IMPORT NTSTATUS NTAPI IoGetDeviceObjectPointer(PUNICODE_STRING, ACCESS_MASK,
+					      PVOID *, PDEVICE_OBJECT *);
 IMPORT void NTAPI IoCompleteRequest(PIRP, CCHAR);
 IMPORT POBJECT_TYPE IoFileObjectType;
 IMPORT POBJECT_TYPE IoDeviceObjectType;
@@ -31,6 +35,10 @@ IMPORT LONG_PTR NTAPI ObfReferenceObject(PVOID);
 IMPORT LONG_PTR NTAPI ObfDereferenceObject(PVOID);
 IMPORT NTSTATUS NTAPI ZwCreateFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
 				   PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+IMPORT NTSTATUS NTAPI ZwCreateEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG, BOOLEAN);
+IMPORT NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE, BOOLEAN, PLARGE_INTEGER);
+IMPORT NTSTATUS NTAPI ZwReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
+				 PVOID, ULONG, PLARGE_INTEGER, PULONG);
 IMPORT NTSTATUS NTAPI ZwDeviceIoControlFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 					    ULONG, PVOID, ULONG, PVOID, ULONG);
 IMPORT NTSTATUS NTAPI ZwClose(HANDLE);
@@ -46,6 +54,16 @@ IMPORT NTSTATUS NTAPI ZwClose(HANDLE);
 #define RUN_LATE_OPEN   0x00222020U
 #define HOLD_FILE       0x00222024U
 #define RELEASE_FILE    0x00222028U
+#define RUN_POINTER     0x0022202cU
+#define OPEN_IDLE       0x00222030U
+#define PEND_CLOSE      0x00222034U
+#define RELEASE_CLOSE   0x00222038U
+#define HOLD_CLEANUP    0x0022203cU
+#define RUN_INPUT       0x00222040U
+#define RUN_OWNER       0x00222044U
+#define HOLD_INPUT      0x0022204cU
+#define CANCEL_INPUT    0x00222050U
+#define DRAIN_INPUT     0x00222054U
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xc00000b5L)
 #define INPUT           0x92b67201U
 #define OUTPUT          0x687ab036U
@@ -58,8 +76,23 @@ static int running;
 static PVOID armed_file;
 static PIRP held;
 static PIRP held_host;
+static PVOID after_nested;
+static HANDLE input_handle;
+static IO_STATUS_BLOCK input_status;
+static ULONG input_storage[6];
+static KEVENT input_done;
+static ULONG input_callbacks;
+static int input_started;
 static PIRP held_file;
+static PIRP held_cleanup;
+static int pend_cleanup;
 static PVOID held_object;
+static ULONG file_cleanups;
+static ULONG file_closes;
+static HANDLE idle_handle;
+static PVOID idle_file;
+static PIRP held_close;
+static ULONG idle_cleanups, idle_closes;
 static uint64_t file_cookie;
 static int file_busy;
 static ULONG close_order;
@@ -81,11 +114,46 @@ static NTSTATUS NTAPI file_dispatch(PDEVICE_OBJECT device, PIRP irp)
 
 	if (!sl || sl->DeviceObject != device || !sl->FileObject)
 		return finish(irp, STATUS_INVALID_PARAMETER, 0);
+	if (sl->FileObject == __atomic_load_n(&held_object, __ATOMIC_ACQUIRE)) {
+		if (sl->MajorFunction == IRP_MJ_CLEANUP) {
+			__atomic_add_fetch(&file_cleanups, 1, __ATOMIC_RELAXED);
+			if (__atomic_exchange_n(&file_busy, 1, __ATOMIC_ACQUIRE))
+				return finish(irp, STATUS_ACCESS_DENIED, 0);
+			if (pend_cleanup && !held_cleanup &&
+			    sl->FileObject == __atomic_load_n(&held_object, __ATOMIC_ACQUIRE)) {
+				held_cleanup = irp;
+				sl->Control |= SL_PENDING_RETURNED;
+				__atomic_store_n(&file_busy, 0, __ATOMIC_RELEASE);
+				return STATUS_PENDING;
+			}
+			__atomic_store_n(&file_busy, 0, __ATOMIC_RELEASE);
+		}
+		if (sl->MajorFunction == IRP_MJ_CLOSE)
+			__atomic_add_fetch(&file_closes, 1, __ATOMIC_RELAXED);
+	}
+	if (sl->FileObject == __atomic_load_n(&idle_file, __ATOMIC_ACQUIRE)) {
+		if (sl->MajorFunction == IRP_MJ_CLEANUP)
+			__atomic_add_fetch(&idle_cleanups, 1, __ATOMIC_RELAXED);
+		if (sl->MajorFunction == IRP_MJ_CLOSE) {
+			if (__atomic_add_fetch(&idle_closes, 1, __ATOMIC_RELAXED) != 1)
+				return finish(irp, STATUS_UNSUCCESSFUL, 0);
+			sl->Control |= SL_PENDING_RETURNED;
+			__atomic_store_n(&held_close, irp, __ATOMIC_RELEASE);
+			return STATUS_PENDING;
+		}
+	}
 	if (sl->MajorFunction == IRP_MJ_CREATE && device == denied_dev)
 		return finish(irp, STATUS_ACCESS_DENIED, 0);
 	if (sl->MajorFunction == IRP_MJ_CREATE && irp->RequestorMode == KernelMode) {
 		PETHREAD owner = __atomic_load_n(&opening_thread, __ATOMIC_ACQUIRE);
+		PIO_SECURITY_CONTEXT security = sl->Parameters.Create.SecurityContext;
 
+		if (security && (security->DesiredAccess == 1 || security->DesiredAccess == 2) &&
+		    (sl->Parameters.Create.ShareAccess != 3 ||
+		     sl->Parameters.Create.Options != 0x01000000U || security->FullCreateOptions))
+			return finish(irp, STATUS_INVALID_PARAMETER, 0);
+		if (security && security->DesiredAccess == 2)
+			return finish(irp, STATUS_ACCESS_DENIED, 0); /* write-only */
 		if (owner && owner == PsGetCurrentThread()) {
 			held_open = irp;
 			sl->Control |= SL_PENDING_RETURNED;
@@ -162,6 +230,234 @@ static NTSTATUS open_test(const WCHAR *path, PHANDLE handle, PIO_STATUS_BLOCK io
 }
 
 #define CHECK(expr) do { if (!(expr)) { failed = __LINE__; goto cleanup; } } while (0)
+
+static NTSTATUS run_pointer(void)
+{
+	UNICODE_STRING path;
+	PDEVICE_OBJECT device = NULL;
+	PVOID file = NULL;
+	NTSTATUS st;
+	int failed = 0;
+
+	RtlInitUnicodeString(&path, deny_name);
+	st = IoGetDeviceObjectPointer(&path, 1, &file, &device);
+	CHECK(st == STATUS_ACCESS_DENIED && !file && !device);
+	RtlInitUnicodeString(&path, name);
+	st = IoGetDeviceObjectPointer(&path, 2, &file, &device);
+	CHECK(st == STATUS_ACCESS_DENIED && !file && !device);
+	st = IoGetDeviceObjectPointer(&path, 1, &file, &device);
+	CHECK(st == STATUS_SUCCESS && file && device == main_dev);
+	CHECK(ObGetObjectType(file) == IoFileObjectType &&
+	      ObGetObjectType(device) == IoDeviceObjectType);
+	close_order = 0;
+	__atomic_store_n(&armed_file, file, __ATOMIC_RELEASE);
+	ObfReferenceObject(file);
+	ObfDereferenceObject(file);
+	CHECK(!close_order);
+cleanup:
+	if (file)
+		ObfDereferenceObject(file);
+	__atomic_store_n(&armed_file, NULL, __ATOMIC_RELEASE);
+	if (!failed && close_order != 2)
+		failed = __LINE__;
+	if (!failed)
+		return STATUS_SUCCESS;
+	DbgPrint("driver_io pointer failed at line %u, status 0x%x\n", (ULONG)failed, (ULONG)st);
+	return STATUS_UNSUCCESSFUL;
+}
+
+/* Explicit unload must be busy both between OPEN_IDLE and PEND_CLOSE and
+ * between PEND_CLOSE and RELEASE_CLOSE. The idle handle owns the File until
+ * ZwClose. After that, only the pending CLOSE owns it.
+ */
+static NTSTATUS idle_control(ULONG code)
+{
+	IO_STATUS_BLOCK iosb = { 0 };
+	PIRP pending;
+	PVOID file = NULL;
+	NTSTATUS st;
+
+	if (code == OPEN_IDLE) {
+		if (idle_handle || __atomic_load_n(&idle_file, __ATOMIC_ACQUIRE))
+			return STATUS_ACCESS_DENIED;
+		st = open_test(name, &idle_handle, &iosb);
+		if (!NT_SUCCESS(st))
+			return st;
+		st = ObReferenceObjectByHandle(idle_handle, 1, IoFileObjectType, KernelMode,
+					       &file, NULL);
+		if (!NT_SUCCESS(st) || !file) {
+			ZwClose(idle_handle);
+			idle_handle = NULL;
+			return STATUS_UNSUCCESSFUL;
+		}
+		__atomic_store_n(&idle_cleanups, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&idle_closes, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&idle_file, file, __ATOMIC_RELEASE);
+		ObfDereferenceObject(file);
+		return STATUS_SUCCESS;
+	}
+	if (code == PEND_CLOSE) {
+		if (!idle_handle)
+			return STATUS_INVALID_HANDLE;
+		st = ZwClose(idle_handle);
+		idle_handle = NULL;
+		return st == STATUS_SUCCESS && __atomic_load_n(&held_close, __ATOMIC_ACQUIRE) &&
+		       __atomic_load_n(&idle_cleanups, __ATOMIC_RELAXED) == 1 &&
+		       __atomic_load_n(&idle_closes, __ATOMIC_RELAXED) == 1
+		       ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+	}
+	if (idle_handle) {
+		/* Abort a partial run without creating another pending request. */
+		__atomic_store_n(&idle_file, NULL, __ATOMIC_RELEASE);
+		ZwClose(idle_handle);
+		idle_handle = NULL;
+		return STATUS_CANCELLED;
+	}
+	pending = __atomic_exchange_n(&held_close, NULL, __ATOMIC_ACQ_REL);
+	file = __atomic_load_n(&idle_file, __ATOMIC_ACQUIRE);
+	if (!pending || !file)
+		return STATUS_INVALID_HANDLE;
+	st = pending->Tail.OriginalFileObject == file && ObGetObjectType(file) == IoFileObjectType
+	     ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+	finish(pending, st, 0);
+	__atomic_store_n(&idle_file, NULL, __ATOMIC_RELEASE);
+	return st;
+}
+
+/* Opt-in on an isolated guest with an empty input queue. Never inspect or
+ * return input data. The first File has an extra reference across ZwClose,
+ * the second only the handle and pending read. Both must cancel on close.
+ */
+static NTSTATUS run_input_cancel(void)
+{
+	static ULONG buffers[2][6];
+	static IO_STATUS_BLOCK reads[2];
+	UNICODE_STRING path;
+	OBJECT_ATTRIBUTES oa = { .Length = sizeof(oa), .ObjectName = &path, .Attributes = 0x240 };
+	OBJECT_ATTRIBUTES event_oa = { .Length = sizeof(event_oa), .Attributes = 0x200 };
+	IO_STATUS_BLOCK iosb = { 0 };
+	LARGE_INTEGER poll = { .QuadPart = 0 };
+	HANDLE handles[2] = { NULL, NULL }, events[2] = { NULL, NULL };
+	PVOID reference = NULL;
+	NTSTATUS st = STATUS_UNSUCCESSFUL;
+	int failed = 0;
+
+	RtlInitUnicodeString(&path, L"\\Device\\PointerClass0");
+	for (unsigned i = 0; i < 2; ++i) {
+		st = ZwCreateFile(&handles[i], 1, &oa, &iosb, NULL, 0, 3, 1, 0, NULL, 0);
+		CHECK(st == STATUS_SUCCESS && handles[i]);
+		st = ZwCreateEvent(&events[i], 0x00100002, &event_oa, NotificationEvent, 1);
+		CHECK(st == STATUS_SUCCESS && events[i]);
+		reads[i].Status = STATUS_PENDING;
+		reads[i].Information = GUARD;
+		st = ZwReadFile(handles[i], events[i], NULL, NULL, &reads[i],
+				buffers[i], sizeof(buffers[i]), NULL, NULL);
+		CHECK(st == STATUS_PENDING && reads[i].Status == STATUS_PENDING);
+		CHECK(ZwWaitForSingleObject(events[i], 0, &poll) == STATUS_TIMEOUT);
+	}
+	st = ObReferenceObjectByHandle(handles[0], 1, IoFileObjectType, KernelMode, &reference, NULL);
+	CHECK(st == STATUS_SUCCESS && reference);
+	for (unsigned i = 0; i < 2; ++i) {
+		st = ZwClose(handles[i]);
+		handles[i] = NULL;
+		CHECK(st == STATUS_SUCCESS);
+		CHECK(ZwWaitForSingleObject(events[i], 0, &poll) == STATUS_SUCCESS);
+		CHECK(reads[i].Status == STATUS_CANCELLED && !reads[i].Information);
+		if (!i) {
+			CHECK(reads[1].Status == STATUS_PENDING);
+			CHECK(ZwWaitForSingleObject(events[1], 0, &poll) == STATUS_TIMEOUT);
+		}
+	}
+cleanup:
+	for (unsigned i = 0; i < 2; ++i) {
+		if (handles[i])
+			ZwClose(handles[i]);
+		if (events[i] && ZwClose(events[i]) != STATUS_SUCCESS && !failed)
+			failed = __LINE__;
+	}
+	if (reference)
+		ObfDereferenceObject(reference);
+	if (!failed)
+		return STATUS_SUCCESS;
+	DbgPrint("driver_io input cancellation failed at line %u, status 0x%x\n",
+		 (ULONG)failed, (ULONG)st);
+	return STATUS_UNSUCCESSFUL;
+}
+
+/* Allocation after the nested call belongs to the caller again. */
+static NTSTATUS run_owner(void)
+{
+	IO_STATUS_BLOCK iosb = { 0 };
+	HANDLE peer = NULL;
+	NTSTATUS st;
+
+	if (after_nested)
+		return STATUS_ACCESS_DENIED;
+	st = open_test(L"\\Device\\GlassboneOwnerPeer", &peer, &iosb);
+	if (st != STATUS_SUCCESS || !peer)
+		return STATUS_UNSUCCESSFUL;
+	st = ZwDeviceIoControlFile(peer, NULL, NULL, NULL, &iosb, RUN_OWNER, NULL, 0, NULL, 0);
+	if (ZwClose(peer) != STATUS_SUCCESS || st != STATUS_SUCCESS ||
+	    iosb.Status != st || iosb.Information)
+		return STATUS_UNSUCCESSFUL;
+	after_nested = ExAllocatePool2(0x40, 32, 0x314f4147);
+	return after_nested ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static void NTAPI input_callback(PVOID context, PIO_STATUS_BLOCK status, ULONG reserved)
+{
+	if (context == &input_done && !reserved && status == &input_status &&
+	    status->Status == STATUS_CANCELLED && !status->Information)
+		__atomic_add_fetch(&input_callbacks, 1, __ATOMIC_RELAXED);
+	else
+		__atomic_store_n(&input_callbacks, 99, __ATOMIC_RELAXED);
+	KeSetEvent(&input_done, 0, 0);
+}
+
+/* The host invokes all three controls on one Linux task in an empty guest.
+ * Only completion status and order are inspected, never packet contents.
+ */
+static NTSTATUS input_lifetime(ULONG code)
+{
+	UNICODE_STRING path;
+	OBJECT_ATTRIBUTES oa = { .Length = sizeof(oa), .ObjectName = &path, .Attributes = 0x240 };
+	IO_STATUS_BLOCK iosb = { 0 };
+	LARGE_INTEGER poll = { .QuadPart = 0 };
+	NTSTATUS st;
+
+	if (code == HOLD_INPUT) {
+		if (input_started)
+			return STATUS_ACCESS_DENIED;
+		input_started = 1;
+		KeInitializeEvent(&input_done, NotificationEvent, 0);
+		RtlInitUnicodeString(&path, L"\\Device\\PointerClass0");
+		st = ZwCreateFile(&input_handle, 1, &oa, &iosb, NULL, 0, 3, 1, 0, NULL, 0);
+		if (st != STATUS_SUCCESS || !input_handle)
+			return STATUS_UNSUCCESSFUL;
+		input_status.Status = STATUS_PENDING;
+		st = ZwReadFile(input_handle, NULL, input_callback, &input_done, &input_status,
+				input_storage, sizeof(input_storage), NULL, NULL);
+		if (st == STATUS_PENDING && input_status.Status == STATUS_PENDING)
+			return STATUS_SUCCESS;
+		ZwClose(input_handle);
+		input_handle = NULL;
+		return STATUS_UNSUCCESSFUL;
+	}
+	if (code == CANCEL_INPUT) {
+		if (!input_handle)
+			return STATUS_INVALID_HANDLE;
+		st = ZwClose(input_handle);
+		input_handle = NULL;
+		return st == STATUS_SUCCESS && input_status.Status == STATUS_CANCELLED &&
+		       !input_status.Information && !__atomic_load_n(&input_callbacks, __ATOMIC_RELAXED)
+		       ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+	}
+	if (!input_started || input_handle)
+		return STATUS_INVALID_HANDLE;
+	st = KeWaitForSingleObject(&input_done, 0, KernelMode, 0, &poll);
+	return st == STATUS_SUCCESS && __atomic_load_n(&input_callbacks, __ATOMIC_RELAXED) == 1
+	       ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
 
 static NTSTATUS run_test(int late)
 {
@@ -327,8 +623,9 @@ static NTSTATUS file_control(PIRP irp, PIO_STACK_LOCATION sl, ULONG code)
 	static const char pass[] = "PASS file IO";
 	ULONG length = sl->Parameters.DeviceIoControl.InputBufferLength;
 	uint64_t cookie;
-	PIRP pending;
+	PIRP pending, cleanup;
 	PVOID file;
+	ULONG cleanups, expected;
 	PIO_STACK_LOCATION saved;
 	NTSTATUS st;
 
@@ -338,14 +635,17 @@ static NTSTATUS file_control(PIRP irp, PIO_STACK_LOCATION sl, ULONG code)
 	RtlCopyMemory(&cookie, irp->AssociatedIrp.SystemBuffer, sizeof(cookie));
 	if (!cookie || __atomic_exchange_n(&file_busy, 1, __ATOMIC_ACQUIRE))
 		return finish(irp, STATUS_ACCESS_DENIED, 0);
-	if (code == HOLD_FILE && !held_file) {
+	if ((code == HOLD_FILE || code == HOLD_CLEANUP) && !held_file) {
 		if (ObGetObjectType(sl->FileObject) != IoFileObjectType ||
 		    ObGetObjectType(sl->DeviceObject) != IoDeviceObjectType) {
 			__atomic_store_n(&file_busy, 0, __ATOMIC_RELEASE);
 			return finish(irp, STATUS_OBJECT_TYPE_MISMATCH, 0);
 		}
 		ObfReferenceObject(sl->FileObject);
-		held_object = sl->FileObject;
+		pend_cleanup = code == HOLD_CLEANUP;
+		__atomic_store_n(&file_cleanups, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&file_closes, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&held_object, sl->FileObject, __ATOMIC_RELEASE);
 		sl->Control |= SL_PENDING_RETURNED;
 		held_file = irp;
 		file_cookie = cookie;
@@ -357,25 +657,43 @@ static NTSTATUS file_control(PIRP irp, PIO_STACK_LOCATION sl, ULONG code)
 		return finish(irp, STATUS_ACCESS_DENIED, 0);
 	}
 	pending = held_file;
-	file = held_object;
+	cleanup = held_cleanup;
+	expected = pend_cleanup ? HOLD_CLEANUP : HOLD_FILE;
+	held_cleanup = NULL;
+	pend_cleanup = 0;
+	file = __atomic_load_n(&held_object, __ATOMIC_ACQUIRE);
+	cleanups = __atomic_load_n(&file_cleanups, __ATOMIC_RELAXED);
 	held_file = NULL;
-	held_object = NULL;
 	file_cookie = 0;
-	__atomic_store_n(&file_busy, 0, __ATOMIC_RELEASE);
 	saved = gb_io_get_current_irp_stack_location(pending);
-	st = saved && saved->DeviceObject == main_dev && saved->FileObject == file &&
+	st = cleanups == 1 && !__atomic_load_n(&file_closes, __ATOMIC_RELAXED) &&
+	     saved && saved->DeviceObject == main_dev && saved->FileObject == file &&
 	     saved->FileObject == pending->Tail.OriginalFileObject &&
-	     saved->Parameters.DeviceIoControl.IoControlCode == HOLD_FILE &&
+	     saved->Parameters.DeviceIoControl.IoControlCode == expected &&
+	     (!!cleanup == (expected == HOLD_CLEANUP)) &&
 	     pending->AssociatedIrp.SystemBuffer &&
 	     *(uint64_t *)pending->AssociatedIrp.SystemBuffer == cookie
 	     ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 	if (NT_SUCCESS(st))
 		RtlCopyMemory(pending->AssociatedIrp.SystemBuffer, pass, sizeof(pass));
 	finish(pending, st, NT_SUCCESS(st) ? sizeof(pass) : 0);
-	/* The independent reference is now the only owner of the closed File. */
+	/* In the delayed CLEANUP case it must outlive the independent reference. */
 	if (ObGetObjectType(file) != IoFileObjectType)
 		st = STATUS_OBJECT_TYPE_MISMATCH;
+	if (__atomic_load_n(&file_closes, __ATOMIC_RELAXED))
+		st = STATUS_UNSUCCESSFUL;
 	ObfDereferenceObject(file);
+	if (cleanup) {
+		if (__atomic_load_n(&file_closes, __ATOMIC_RELAXED) ||
+		    cleanup->Tail.OriginalFileObject != file)
+			st = STATUS_UNSUCCESSFUL;
+		finish(cleanup, STATUS_SUCCESS, 0);
+	}
+	if (__atomic_load_n(&file_closes, __ATOMIC_RELAXED) != 1 ||
+	    __atomic_load_n(&file_cleanups, __ATOMIC_RELAXED) != 1)
+		st = STATUS_UNSUCCESSFUL;
+	__atomic_store_n(&held_object, NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&file_busy, 0, __ATOMIC_RELEASE);
 	if (!NT_SUCCESS(st))
 		return finish(irp, st, 0);
 	RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, pass, sizeof(pass));
@@ -396,22 +714,78 @@ static NTSTATUS NTAPI control_dispatch(PDEVICE_OBJECT device, PIRP irp)
 		return nested_control(irp, sl, code);
 	if (code == HOLD_HOST || code == RELEASE_HOST)
 		return host_control(irp, sl, code);
-	if (code == HOLD_FILE || code == RELEASE_FILE)
+	if (code == HOLD_FILE || code == HOLD_CLEANUP || code == RELEASE_FILE)
 		return file_control(irp, sl, code);
-	if ((code != RUN_IO && code != RUN_LATE && code != RUN_LATE_OPEN) ||
-	    sl->Parameters.DeviceIoControl.InputBufferLength)
+	if (sl->Parameters.DeviceIoControl.InputBufferLength)
 		return finish(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-	message = code == RUN_IO ? "PASS driver IO" : "PASS late IO";
-	bytes = code == RUN_IO ? sizeof("PASS driver IO") : sizeof("PASS late IO");
-	if (code == RUN_LATE_OPEN) {
+	switch (code) {
+	case RUN_IO:
+		message = "PASS driver IO";
+		bytes = sizeof("PASS driver IO");
+		break;
+	case RUN_LATE:
+		message = "PASS late IO";
+		bytes = sizeof("PASS late IO");
+		break;
+	case RUN_LATE_OPEN:
 		message = "PASS late open";
 		bytes = sizeof("PASS late open");
+		break;
+	case RUN_POINTER:
+		message = "PASS pointer";
+		bytes = sizeof("PASS pointer");
+		break;
+	case OPEN_IDLE:
+		message = "PASS idle";
+		bytes = sizeof("PASS idle");
+		break;
+	case PEND_CLOSE:
+		message = "PASS pending close";
+		bytes = sizeof("PASS pending close");
+		break;
+	case RELEASE_CLOSE:
+		message = "PASS closed";
+		bytes = sizeof("PASS closed");
+		break;
+	case RUN_INPUT:
+		message = "PASS input cancel";
+		bytes = sizeof("PASS input cancel");
+		break;
+	case RUN_OWNER:
+		message = "PASS nested";
+		bytes = sizeof("PASS nested");
+		break;
+	case HOLD_INPUT:
+		message = "PASS read queued";
+		bytes = sizeof("PASS read queued");
+		break;
+	case CANCEL_INPUT:
+		message = "PASS APC queued";
+		bytes = sizeof("PASS APC queued");
+		break;
+	case DRAIN_INPUT:
+		message = "PASS APC";
+		bytes = sizeof("PASS APC");
+		break;
+	default:
+		return finish(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 	}
 	if (!irp->AssociatedIrp.SystemBuffer || sl->Parameters.DeviceIoControl.OutputBufferLength < bytes)
 		return finish(irp, STATUS_BUFFER_TOO_SMALL, 0);
 	if (__atomic_exchange_n(&running, 1, __ATOMIC_ACQUIRE))
 		return finish(irp, STATUS_ACCESS_DENIED, 0);
-	st = code == RUN_LATE_OPEN ? run_late_open() : run_test(code == RUN_LATE);
+	if (code == RUN_POINTER)
+		st = run_pointer();
+	else if (code == RUN_INPUT)
+		st = run_input_cancel();
+	else if (code == RUN_OWNER)
+		st = run_owner();
+	else if (code == HOLD_INPUT || code == CANCEL_INPUT || code == DRAIN_INPUT)
+		st = input_lifetime(code);
+	else if (code == OPEN_IDLE || code == PEND_CLOSE || code == RELEASE_CLOSE)
+		st = idle_control(code);
+	else
+		st = code == RUN_LATE_OPEN ? run_late_open() : run_test(code == RUN_LATE);
 	__atomic_store_n(&running, 0, __ATOMIC_RELEASE);
 	if (!NT_SUCCESS(st))
 		return finish(irp, st, 0);
@@ -424,14 +798,30 @@ static void NTAPI unload(PDRIVER_OBJECT driver)
 	PIRP pending = __atomic_exchange_n(&held_host, NULL, __ATOMIC_ACQ_REL);
 
 	(void)driver;
+	if (input_handle)
+		ZwClose(input_handle);
+	if (after_nested)
+		ExFreePool(after_nested);
+	if (pending)
+		finish(pending, STATUS_CANCELLED, 0);
+	__atomic_store_n(&idle_file, NULL, __ATOMIC_RELEASE);
+	if (idle_handle) {
+		ZwClose(idle_handle);
+		idle_handle = NULL;
+	}
+	pending = __atomic_exchange_n(&held_close, NULL, __ATOMIC_ACQ_REL);
 	if (pending)
 		finish(pending, STATUS_CANCELLED, 0);
 	if (held_file) {
 		pending = held_file;
 		held_file = NULL;
 		finish(pending, STATUS_CANCELLED, 0);
-		ObfDereferenceObject(held_object);
-		held_object = NULL;
+		if (held_cleanup) {
+			pending = held_cleanup;
+			held_cleanup = NULL;
+			finish(pending, STATUS_CANCELLED, 0);
+		}
+		ObfDereferenceObject(__atomic_exchange_n(&held_object, NULL, __ATOMIC_ACQ_REL));
 	}
 	if (denied_dev)
 		IoDeleteDevice(denied_dev);

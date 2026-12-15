@@ -286,6 +286,14 @@ typedef struct _KEVENT {
 	DISPATCHER_HEADER Header;
 } KEVENT, *PKEVENT;
 
+/* Driver-visible access and options for a CREATE request. */
+typedef struct _IO_SECURITY_CONTEXT {
+	PVOID       SecurityQos;
+	PVOID       AccessState;
+	ACCESS_MASK DesiredAccess;
+	ULONG       FullCreateOptions;
+} IO_SECURITY_CONTEXT, *PIO_SECURITY_CONTEXT;
+
 /*
  * Clean-room x86_64 IO_STACK_LOCATION (72 bytes on x64 NT 10.0).
  * Parameters.DeviceIoControl matches standard x64 offsets.
@@ -297,6 +305,15 @@ typedef struct _IO_STACK_LOCATION {
 	uint8_t  Control;
 	uint32_t _pad0;
 	union {
+		struct {
+			PIO_SECURITY_CONTEXT SecurityContext;
+			ULONG  Options;
+			ULONG  _pad_options;
+			USHORT FileAttributes;
+			USHORT ShareAccess;
+			ULONG  _pad_share;
+			ULONG  EaLength;
+		} Create;
 		struct {
 			ULONG  OutputBufferLength;
 			ULONG  _pad_out;
@@ -494,6 +511,10 @@ _Static_assert(offsetof(DEVOBJ_EXTENSION, AttachedTo) == 0x30, "DEVOBJ_EXTENSION
 _Static_assert(offsetof(IRP, AssociatedIrp) == 0x18, "IRP.AssociatedIrp offset");
 _Static_assert(offsetof(IRP, IoStatus) == 0x30, "IRP.IoStatus offset");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters) == 0x08, "IO_STACK_LOCATION.Parameters offset");
+_Static_assert(sizeof(IO_SECURITY_CONTEXT) == 0x18, "IO_SECURITY_CONTEXT size");
+_Static_assert(offsetof(IO_SECURITY_CONTEXT, DesiredAccess) == 0x10, "DesiredAccess offset");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Create.FileAttributes) == 0x18, "CREATE attributes");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Create.EaLength) == 0x20, "CREATE EA length");
 _Static_assert(offsetof(IO_STACK_LOCATION, DeviceObject) == 0x28, "IO_STACK_LOCATION.DeviceObject offset");
 #endif
 
