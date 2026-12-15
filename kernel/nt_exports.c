@@ -152,6 +152,7 @@ struct gb_reg_key {
 
 struct gb_khandle_entry {
 	struct list_head         list;
+	struct work_struct       release_work;
 	u64                      handle;
 	enum gb_khandle_kind     kind;
 	struct gb_loaded_driver *owner;
@@ -717,14 +718,19 @@ static struct gb_khandle_entry *gb_khandle_find_locked(HANDLE handle)
 	return NULL;
 }
 
-static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
+static NTSTATUS gb_zw_file_end(PVOID file, u8 major);
+
+static NTSTATUS gb_khandle_free_entry(struct gb_khandle_entry *ent)
 {
+	NTSTATUS st = STATUS_SUCCESS;
+
 	if (!ent)
-		return;
+		return STATUS_INVALID_HANDLE;
 	switch (ent->kind) {
 	case GB_KHND_DEVFILE:
 		if (ent->object) {
 			gb_input_cancel_file(ent->object);
+			st = gb_zw_file_end(ent->object, IRP_MJ_CLEANUP);
 			gb_ob_dereference(ent->object);
 		}
 		break;
@@ -747,6 +753,12 @@ static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
 		break;
 	}
 	kfree(ent);
+	return st;
+}
+
+static void gb_khandle_release_work(struct work_struct *work)
+{
+	gb_khandle_free_entry(container_of(work, struct gb_khandle_entry, release_work));
 }
 
 struct gb_loaded_driver *gb_nt_thread_driver(void)
@@ -1747,17 +1759,23 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 	case GB_KHND_DEVFILE:
 		if (ent->object) {
 			PVOID fo = ent->object;
+			ACCESS_MASK granted = ent->granted;
 
 			if (obj_type && obj_type != gb_io_file_object_type) {
 				spin_unlock_irqrestore(&gb_khandle_lock, flags);
 				return STATUS_OBJECT_TYPE_MISMATCH;
+			}
+			if (access_mode != KernelMode &&
+			    (gb_ob_map_object_access(fo, desired_access) & ~granted)) {
+				spin_unlock_irqrestore(&gb_khandle_lock, flags);
+				return STATUS_ACCESS_DENIED;
 			}
 			gb_ob_reference(fo);
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 			*out_object = fo;
 			if (hi) {
 				hi->HandleAttributes = 0;
-				hi->GrantedAccess = 0x001F01FFU;
+				hi->GrantedAccess = granted;
 			}
 			return STATUS_SUCCESS;
 		}
@@ -4963,8 +4981,7 @@ static NTSTATUS NTAPI nt_ZwClose(HANDLE handle)
 		return STATUS_INVALID_HANDLE;
 
 
-	gb_khandle_free_entry(ent);
-	return STATUS_SUCCESS;
+	return gb_khandle_free_entry(ent);
 }
 
 static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
@@ -6018,7 +6035,8 @@ static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name);
 /* The caller owns the returned File reference. Its device pointer remains
  * valid without holding the registry lock across any driver call.
  */
-static NTSTATUS gb_open_driver_file(const char *name, PVOID *file, PDEVICE_OBJECT *device)
+static NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
+				    ULONG options, PVOID *file, PDEVICE_OBJECT *device)
 {
 	PDEVICE_OBJECT top = gb_dev_iface_lookup_device(name);
 	NTSTATUS st;
@@ -6035,22 +6053,134 @@ static NTSTATUS gb_open_driver_file(const char *name, PVOID *file, PDEVICE_OBJEC
 		if (!top)
 			return STATUS_NO_SUCH_DEVICE;
 	}
-	st = gb_file_new_device(top, name, file);
+	st = gb_file_new_device(top, name, access, share, options, file);
 	if (NT_SUCCESS(st))
 		*device = top;
 	gb_ob_dereference(top);
 	return st;
 }
 
-/* Only synchronous Zw requests own these IRPs. An expired wait drops the
- * caller's reference, never the driver's. A late completion has no pointers
- * to the original caller's buffers, status block or stack event.
+/* An expired wait drops the caller's reference, never the driver's. A late
+ * completion has no pointers to the caller's buffers, status block or stack.
  */
+static DEFINE_SPINLOCK(gb_request_lock);
+static LIST_HEAD(gb_pending_requests);
+
+static void gb_request_release_work(struct work_struct *work)
+{
+	struct gb_driver_request *request = container_of(work, struct gb_driver_request,
+							 release_work);
+	request->release(request);
+}
+
+void gb_driver_request_put(struct gb_driver_request *request)
+{
+	if (!refcount_dec_and_test(&request->refs))
+		return;
+	if (request->abandoned_create) {
+		NTSTATUS st = request->abandoned_create->IoStatus.Status;
+
+		/* A successful late CREATE has no published handle. Run the
+		 * matching cleanup at passive level, outside the completion
+		 * callback and any host locks, while the driver is still pinned.
+		 */
+		if (NT_SUCCESS(st) && st != STATUS_PENDING && st != STATUS_TIMEOUT && gb_work_wq) {
+			INIT_WORK(&request->release_work, gb_request_release_work);
+			queue_work(gb_work_wq, &request->release_work);
+			return;
+		}
+		request->abandoned_create = NULL;
+	}
+	request->release(request);
+}
+
+/* A driver may complete inline before returning STATUS_PENDING. A synchronous
+ * rejection without IoCompleteRequest must release the very same reference.
+ */
+static void gb_request_finish(struct gb_driver_request *request)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&gb_request_lock, flags);
+	pending = !list_empty(&request->pending);
+	if (pending)
+		list_del_init(&request->pending);
+	spin_unlock_irqrestore(&gb_request_lock, flags);
+	if (pending) {
+		complete(&request->done);
+		gb_driver_request_put(request);
+	}
+}
+
+static NTSTATUS NTAPI gb_request_complete(PDEVICE_OBJECT device, PIRP irp, PVOID ctx)
+{
+	(void)device;
+	(void)irp;
+	gb_request_finish(ctx);
+	return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJECT device,
+				PIRP irp, bool *host_completed)
+{
+	PIO_STACK_LOCATION sl = irp->Tail.CurrentStackLocation - 1;
+	bool create = sl->MajorFunction == IRP_MJ_CREATE;
+	unsigned long flags;
+	NTSTATUS st;
+	long waited;
+
+	init_completion(&request->done);
+	irp->IoStatus.Status = STATUS_PENDING;
+	sl->CompletionRoutine = (PVOID)gb_request_complete;
+	sl->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+	sl->Context = request;
+	refcount_inc(&request->refs);
+	spin_lock_irqsave(&gb_request_lock, flags);
+	list_add_tail(&request->pending, &gb_pending_requests);
+	spin_unlock_irqrestore(&gb_request_lock, flags);
+	st = gb_nt_call_driver(device, irp);
+	if (st != STATUS_PENDING)
+		gb_request_finish(request);
+	if (host_completed) {
+		waited = wait_for_completion_interruptible_timeout(&request->done,
+								 msecs_to_jiffies(15000));
+		*host_completed = waited > 0;
+	} else {
+		waited = wait_for_completion_timeout(&request->done, msecs_to_jiffies(5000));
+	}
+	if (waited <= 0 && create)
+		request->abandoned_create = irp;
+	if (waited < 0)
+		return STATUS_CANCELLED;
+	if (!waited)
+		return (NTSTATUS)0xc00000b5L; /* STATUS_IO_TIMEOUT */
+	if (NT_SUCCESS(st) && irp->IoStatus.Status != STATUS_PENDING)
+		st = irp->IoStatus.Status;
+	if (st == STATUS_TIMEOUT)
+		return (NTSTATUS)0xc00000b5L;
+	return st == STATUS_PENDING ? STATUS_INVALID_DEVICE_REQUEST : st;
+}
+
+/* All driver workers and images are gone at final module teardown. */
+static void gb_driver_requests_drain(void)
+{
+	struct gb_driver_request *request, *tmp;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&gb_request_lock, flags);
+	list_splice_init(&gb_pending_requests, &dead);
+	spin_unlock_irqrestore(&gb_request_lock, flags);
+	list_for_each_entry_safe(request, tmp, &dead, pending) {
+		list_del_init(&request->pending);
+		request->abandoned_create = NULL;
+		gb_driver_request_put(request);
+	}
+}
+
 struct gb_zw_device_io {
-	struct hlist_node owner;
-	struct list_head pending;
-	refcount_t refs;
-	struct completion done;
+	struct gb_driver_request request;
 	PVOID file;
 	PDEVICE_OBJECT device;
 	PIRP irp;
@@ -6058,14 +6188,14 @@ struct gb_zw_device_io {
 	void *input, *output;
 };
 
-static DEFINE_SPINLOCK(gb_zw_io_lock);
-static LIST_HEAD(gb_zw_pending);
-
-static void gb_zw_io_put(struct gb_zw_device_io *io)
+static void gb_zw_io_release(struct gb_driver_request *request)
 {
-	if (!refcount_dec_and_test(&io->refs))
-		return;
-	gb_host_release_request(&io->owner);
+	struct gb_zw_device_io *io = container_of(request, struct gb_zw_device_io, request);
+
+	if (request->abandoned_create) {
+		gb_file_device_opened(io->file);
+		gb_zw_file_end(io->file, IRP_MJ_CLEANUP);
+	}
 	if (io->mdl)
 		nt_IoFreeMdl(io->mdl);
 	kvfree(io->input);
@@ -6073,50 +6203,8 @@ static void gb_zw_io_put(struct gb_zw_device_io *io)
 	gb_nt_free_irp(io->irp);
 	gb_ob_dereference(io->file);
 	gb_ob_dereference(io->device);
+	gb_host_release_request(&request->owner);
 	kfree(io);
-}
-
-/* A driver may complete inline before returning STATUS_PENDING. A synchronous
- * rejection without IoCompleteRequest must release the very same reference.
- */
-static void gb_zw_io_finish(struct gb_zw_device_io *io)
-{
-	unsigned long flags;
-	bool pending;
-
-	spin_lock_irqsave(&gb_zw_io_lock, flags);
-	pending = !list_empty(&io->pending);
-	if (pending)
-		list_del_init(&io->pending);
-	spin_unlock_irqrestore(&gb_zw_io_lock, flags);
-	if (pending) {
-		complete(&io->done);
-		gb_zw_io_put(io);
-	}
-}
-
-static NTSTATUS NTAPI gb_zw_device_complete(PDEVICE_OBJECT device, PIRP irp, PVOID ctx)
-{
-	(void)device;
-	(void)irp;
-	gb_zw_io_finish(ctx);
-	return STATUS_MORE_PROCESSING_REQUIRED;
-}
-
-/* All driver workers and images are gone at final module teardown. */
-static void gb_zw_io_drain(void)
-{
-	struct gb_zw_device_io *io, *tmp;
-	unsigned long flags;
-	LIST_HEAD(dead);
-
-	spin_lock_irqsave(&gb_zw_io_lock, flags);
-	list_splice_init(&gb_zw_pending, &dead);
-	spin_unlock_irqrestore(&gb_zw_io_lock, flags);
-	list_for_each_entry_safe(io, tmp, &dead, pending) {
-		list_del_init(&io->pending);
-		gb_zw_io_put(io);
-	}
 }
 
 static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK iosb,
@@ -6126,7 +6214,6 @@ static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STAT
 	struct gb_zw_device_io *io;
 	PIO_STACK_LOCATION sl;
 	PIRP irp;
-	unsigned long flags;
 	ULONG method = code & 3;
 	size_t size = method ? in_len : max(in_len, out_len);
 	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
@@ -6140,13 +6227,13 @@ static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STAT
 	io = kzalloc(sizeof(*io), GFP_KERNEL);
 	if (!io)
 		goto result;
-	refcount_set(&io->refs, 1);
-	init_completion(&io->done);
+	refcount_set(&io->request.refs, 1);
+	io->request.release = gb_zw_io_release;
 	gb_ob_reference(file);
 	gb_ob_reference(device);
 	io->file = file;
 	io->device = device;
-	if (!gb_host_claim_request(device, &io->owner)) {
+	if (!gb_host_claim_request(device, &io->request.owner)) {
 		st = STATUS_NO_SUCH_DEVICE;
 		goto release;
 	}
@@ -6155,13 +6242,9 @@ static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STAT
 		goto release;
 	irp->RequestorMode = KernelMode;
 	irp->Tail.OriginalFileObject = file;
-	irp->IoStatus.Status = STATUS_PENDING;
 	sl = irp->Tail.CurrentStackLocation - 1;
 	sl->MajorFunction = major;
 	sl->FileObject = file;
-	sl->CompletionRoutine = (PVOID)gb_zw_device_complete;
-	sl->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-	sl->Context = io;
 	if (major == IRP_MJ_DEVICE_CONTROL) {
 		/* Use request-owned memory, independent of the dispatching driver's
 		 * pool. Only the waiting caller may copy a successful result back.
@@ -6198,23 +6281,7 @@ static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STAT
 			}
 		}
 	}
-	refcount_inc(&io->refs);
-	spin_lock_irqsave(&gb_zw_io_lock, flags);
-	list_add_tail(&io->pending, &gb_zw_pending);
-	spin_unlock_irqrestore(&gb_zw_io_lock, flags);
-	st = gb_nt_call_driver(device, irp);
-	if (st != STATUS_PENDING)
-		gb_zw_io_finish(io);
-	if (!wait_for_completion_timeout(&io->done, msecs_to_jiffies(5000))) {
-		st = (NTSTATUS)0xc00000b5L; /* STATUS_IO_TIMEOUT is a failure */
-		goto release;
-	}
-	if (NT_SUCCESS(st) && irp->IoStatus.Status != STATUS_PENDING)
-		st = irp->IoStatus.Status;
-	if (st == STATUS_TIMEOUT)
-		st = (NTSTATUS)0xc00000b5L; /* STATUS_IO_TIMEOUT */
-	if (st == STATUS_PENDING)
-		st = STATUS_INVALID_DEVICE_REQUEST;
+	st = gb_driver_request_wait(&io->request, device, irp, NULL);
 	if (NT_SUCCESS(st)) {
 		bytes = irp->IoStatus.Information;
 		if (major == IRP_MJ_DEVICE_CONTROL && method != 1 && bytes) {
@@ -6224,13 +6291,37 @@ static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STAT
 		}
 	}
 release:
-	gb_zw_io_put(io);
+	gb_driver_request_put(&io->request);
 result:
 	if (iosb) {
 		iosb->Status = st;
 		iosb->Information = bytes;
 	}
 	return st;
+}
+
+/* CLEANUP follows removal of the sole kernel handle. CLOSE waits for every
+ * outstanding File reference, including any late IRP, to be released.
+ */
+static NTSTATUS gb_zw_file_end(PVOID file, u8 major)
+{
+	PDEVICE_OBJECT device = gb_file_open_device(file);
+	PDEVICE_OBJECT top = device ? gb_host_reference_stack(device, false) : NULL;
+	NTSTATUS st = STATUS_NO_SUCH_DEVICE;
+
+	if (top) {
+		st = gb_zw_driver_request(top, file, NULL, major, 0, NULL, 0, NULL, 0);
+		gb_ob_dereference(top);
+	}
+	if (!NT_SUCCESS(st) && unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: driver file major=0x%x status=0x%08x\n", major, (u32)st);
+	return st;
+}
+
+static void gb_zw_last_file_reference(PVOID file)
+{
+	if (gb_file_open_device(file))
+		gb_zw_file_end(file, IRP_MJ_CLOSE);
 }
 
 static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
@@ -6251,11 +6342,8 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 	HANDLE h;
 	int open_flags = O_RDWR;
 
-	(void)desired_access;
 	(void)alloc_size;
 	(void)file_attr;
-	(void)share_access;
-	(void)create_opts;
 	(void)ea_buf;
 	(void)ea_len;
 
@@ -6274,20 +6362,25 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 	{
 		PDEVICE_OBJECT top;
 		PVOID fo;
-		NTSTATUS open = gb_open_driver_file(nt_path, &fo, &top);
+		NTSTATUS open = gb_open_driver_file(nt_path, desired_access, share_access,
+						   create_opts, &fo, &top);
 
 		if (open != STATUS_OBJECT_NAME_NOT_FOUND && !NT_SUCCESS(open))
 			return open;
 		if (NT_SUCCESS(open)) {
-			NTSTATUS st = gb_zw_driver_request(top, fo, iosb, IRP_MJ_CREATE,
-							   0, NULL, 0, NULL, 0);
+			NTSTATUS st;
 
+			gb_ob_on_last_release(fo, gb_zw_last_file_reference);
+			st = gb_zw_driver_request(top, fo, iosb, IRP_MJ_CREATE, 0, NULL, 0, NULL, 0);
 			if (!NT_SUCCESS(st)) {
 				gb_ob_dereference(fo);
 				return st;
 			}
-			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL, desired_access);
+			gb_file_device_opened(fo);
+			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL,
+					     gb_ob_map_object_access(fo, desired_access));
 			if (!h) {
+				gb_zw_file_end(fo, IRP_MJ_CLEANUP);
 				gb_ob_dereference(fo);
 				if (iosb) {
 					iosb->Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -6395,7 +6488,7 @@ static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
 
 	if (dev_fo) {
-		PDEVICE_OBJECT dobj = *(PDEVICE_OBJECT *)((u8 *)dev_fo + 0x08);
+		PDEVICE_OBJECT dobj = gb_file_open_device(dev_fo);
 		NTSTATUS st = STATUS_NOT_SUPPORTED;
 
 		if (dobj && gb_input_is_device(dobj))
@@ -7007,14 +7100,13 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 						  PDEVICE_OBJECT *out_dev_obj)
 {
 	char name_a[GLASSBONE_MAX_NAME];
-	(void)desired_access;
 	if (!obj_name || !out_dev_obj || !out_file_obj)
 		return STATUS_INVALID_PARAMETER;
 	*out_file_obj = NULL;
 	*out_dev_obj = NULL;
 	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_open_driver_file(name_a, out_file_obj, out_dev_obj);
+	return gb_open_driver_file(name_a, desired_access, 3, 0, out_file_obj, out_dev_obj);
 }
 
 static NTSTATUS NTAPI nt_IoValidateDeviceIoControlAccess(PIRP irp, ULONG required_access)
@@ -13199,7 +13291,7 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
 
 	if (fo) {
-		PDEVICE_OBJECT top = gb_host_reference_stack(*(PDEVICE_OBJECT *)((u8 *)fo + 8), false);
+		PDEVICE_OBJECT top = gb_host_reference_stack(gb_file_open_device(fo), false);
 
 		if (top) {
 			PVOID user_ev = NULL;
@@ -21665,7 +21757,15 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 
 	list_for_each_entry_safe(kh, kh_tmp, &dead_handles, list) {
 		list_del(&kh->list);
-		gb_khandle_free_entry(kh);
+		/* Driver cleanup runs under gb_host_lock. Never call back into a
+		 * target driver under that lock. This queue drains on shutdown.
+		 */
+		if (kh->kind == GB_KHND_DEVFILE && gb_work_wq) {
+			INIT_WORK(&kh->release_work, gb_khandle_release_work);
+			queue_work(gb_work_wq, &kh->release_work);
+		} else {
+			gb_khandle_free_entry(kh);
+		}
 	}
 
 }
@@ -21686,7 +21786,7 @@ void gb_nt_exports_exit(void)
 		destroy_workqueue(gb_dpc_wq);
 		gb_dpc_wq = NULL;
 	}
-	gb_zw_io_drain();
+	gb_driver_requests_drain();
 
 	spin_lock_irqsave(&gb_excb_lock, flags);
 	list_for_each_entry_safe(cbo, cbo_tmp, &gb_excb_objs, list) {

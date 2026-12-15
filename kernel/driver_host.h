@@ -5,15 +5,19 @@
 #ifndef _GLASSBONE_DRIVER_HOST_H
 #define _GLASSBONE_DRIVER_HOST_H
 
+#include <linux/completion.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "../include/glassbone_uapi.h"
 #include "nt_abi.h"
 
 struct gb_loaded_driver;
+struct gb_nt_process;
 
 struct gb_nt_device {
 	struct list_head          list;
@@ -71,7 +75,7 @@ struct gb_loaded_driver {
 	bool               from_image_set;
 	bool               unloading;
 	u32                active_device_io; /* host lock, including driver callbacks */
-	struct hlist_head  zw_requests; /* registry lock, until final IRP release */
+	struct hlist_head  device_requests; /* registry lock, until final IRP release */
 	struct gb_entropy_timing timing;
 	DRIVER_OBJECT     *drv_obj;
 	DEVICE_OBJECT     *pnp_pdo;
@@ -93,8 +97,9 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 			   char *report);
 int gb_host_unload_driver(const char *name);
 int gb_host_list_drivers(struct gb_list_drivers *out);
-int gb_host_device_ioctl(struct gb_device_ioctl *req,
+int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf);
+void gb_host_release_files(struct gb_nt_process *opener);
 bool gb_host_device_exists(const char *name);
 
 /* Hooks called by nt_exports.c (Io* / ZwQuerySystemInformation) */
@@ -114,6 +119,20 @@ PDEVICE_OBJECT gb_host_reference_device(const char *name);
 PDEVICE_OBJECT gb_host_reference_stack(PDEVICE_OBJECT device, bool base);
 bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request);
 void gb_host_release_request(struct hlist_node *request);
+/* A caller and the I/O completion routine each own a reference. The release
+ * method disposes the request-specific payload and its device/file pins. */
+struct gb_driver_request {
+	struct hlist_node owner;
+	struct list_head pending;
+	refcount_t refs;
+	struct completion done;
+	struct work_struct release_work;
+	PIRP abandoned_create;
+	void (*release)(struct gb_driver_request *);
+};
+void gb_driver_request_put(struct gb_driver_request *request);
+NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJECT device,
+				PIRP irp, bool *host_completed);
 bool gb_host_lookup_object_name(PVOID object, char *out, size_t out_sz);
 NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 			       PDRIVER_INITIALIZE init_fn);

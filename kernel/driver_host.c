@@ -32,6 +32,7 @@
 #include "gs_fixup.h"
 #include "pe_loader.h"
 #include "nt_exports.h"
+#include "nt_file.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
 #include "nt_input.h"
@@ -51,10 +52,13 @@ struct gb_shutdown_entry {
 struct gb_nt_file_object {
 	struct list_head          list;
 	refcount_t                refs; /* file table and callers with an in-flight IRP */
+	struct gb_nt_process     *opener; /* exact /dev/glassbone open, only while listed */
+	struct hlist_node         release_pin;
 	struct gb_loaded_driver  *owner;
 	struct gb_nt_device      *ndev;
 	u32                       file_id;
-	u8                        fo[216] __aligned(8);
+	bool                      opened;
+	PVOID                     fo; /* referenced File body, owns its device */
 };
 
 static DEFINE_MUTEX(gb_host_lock);
@@ -1268,7 +1272,8 @@ PDEVICE_OBJECT gb_host_reference_device(const char *name)
 /* An explicit unload must not race a driver-facing Zw dispatch or a pending
  * completion. Built-in devices have no dynamically loaded owner to pin.
  */
-bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request)
+static bool gb_claim_request(PDEVICE_OBJECT device, struct hlist_node *request,
+			     struct gb_loaded_driver *closing)
 {
 	struct gb_nt_device *dev;
 	unsigned long flags;
@@ -1276,11 +1281,16 @@ bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request)
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	dev = gb_find_nt_device_locked(device);
-	live = dev && (!dev->owner || !dev->owner->unloading);
+	live = dev && (!dev->owner || !dev->owner->unloading || dev->owner == closing);
 	if (live && dev->owner)
-		hlist_add_head(request, &dev->owner->zw_requests);
+		hlist_add_head(request, &dev->owner->device_requests);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return live;
+}
+
+bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request)
+{
+	return gb_claim_request(device, request, NULL);
 }
 
 void gb_host_release_request(struct hlist_node *request)
@@ -1565,7 +1575,7 @@ static struct gb_loaded_driver *find_driver_locked(const char *name)
 static void gb_file_obj_put(struct gb_nt_file_object *file)
 {
 	if (file && refcount_dec_and_test(&file->refs)) {
-		gb_ob_dereference(file->ndev->dev_obj);
+		gb_ob_dereference(file->fo);
 		kfree(file);
 	}
 }
@@ -1579,13 +1589,16 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 	unsigned long flags;
 
 	/* Tear down timers, callbacks, threads, ERESOURCEs before freeing image */
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	drv->unloading = true;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	gb_nt_exports_cleanup_driver(drv);
 
 	/* Clean up any symlinks, shutdown entries, or open FILE_OBJECTs owned by this driver */
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	/* Rollback and final module teardown bypass the explicit unload gate. */
-	while (!hlist_empty(&drv->zw_requests))
-		hlist_del_init(drv->zw_requests.first);
+	while (!hlist_empty(&drv->device_requests))
+		hlist_del_init(drv->device_requests.first);
 	list_for_each_entry_safe(sym, sym_tmp, &gb_symlinks, list) {
 		if (sym->owner == drv) {
 			list_del(&sym->list);
@@ -3194,16 +3207,17 @@ static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
 				       PDEVICE_OBJECT dev_obj,
 				       u8 major_fn,
 				       u32 ioctl_code,
-				       void *sys_buf,
+				       void **storage,
 				       u32 in_len,
 				       u32 out_len,
-				       void *file_obj,
-				       ULONG_PTR *out_info);
+				       struct gb_nt_file_object *file,
+				       ULONG_PTR *out_info, bool host_locked);
 
 int gb_host_unload_driver(const char *name)
 {
 	struct gb_loaded_driver *drv;
 	struct gb_nt_file_object *fobj;
+	NTSTATUS failure = STATUS_SUCCESS;
 	unsigned long flags;
 
 	mutex_lock(&gb_host_lock);
@@ -3214,7 +3228,7 @@ int gb_host_unload_driver(const char *name)
 	}
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	if (drv->unloading || drv->init_running || drv->active_device_io ||
-	    !hlist_empty(&drv->zw_requests)) {
+	    !hlist_empty(&drv->device_requests)) {
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
 		mutex_unlock(&gb_host_lock);
 		return -EBUSY;
@@ -3229,7 +3243,6 @@ int gb_host_unload_driver(const char *name)
 	 */
 	for (;;) {
 		struct gb_nt_device *ndev = NULL;
-		void *fo_ptr = NULL;
 
 		spin_lock_irqsave(&gb_registry_lock, flags);
 		fobj = NULL;
@@ -3237,11 +3250,10 @@ int gb_host_unload_driver(const char *name)
 			if (fobj->owner == drv) {
 				list_del(&fobj->list);
 				ndev = fobj->ndev;
-				fo_ptr = fobj->fo;
 				break;
 			}
 		}
-		if (!fo_ptr)
+		if (!ndev)
 			fobj = NULL;
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
 
@@ -3249,16 +3261,40 @@ int gb_host_unload_driver(const char *name)
 			break;
 
 		if (ndev && READ_ONCE(ndev->dev_obj->DriverObject) && drv->drv_obj) {
-			if (drv->drv_obj->MajorFunction[IRP_MJ_CLEANUP])
-				gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLEANUP,
-						       0, NULL, 0, 0, fo_ptr, NULL);
-			if (drv->drv_obj->MajorFunction[IRP_MJ_CLOSE])
-				gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLOSE,
-						       0, NULL, 0, 0, fo_ptr, NULL);
+			NTSTATUS st;
+
+			if (drv->drv_obj->MajorFunction[IRP_MJ_CLEANUP]) {
+				st = gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLEANUP,
+							    0, NULL, 0, 0, fobj, NULL, true);
+				if (!NT_SUCCESS(st) && NT_SUCCESS(failure))
+					failure = st;
+			}
+			if (drv->drv_obj->MajorFunction[IRP_MJ_CLOSE]) {
+				st = gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLOSE,
+							    0, NULL, 0, 0, fobj, NULL, true);
+				if (!NT_SUCCESS(st) && NT_SUCCESS(failure))
+					failure = st;
+			}
 		}
 		gb_file_obj_put(fobj);
 	}
 
+	/* Teardown requests can pend too. A later unload can finish safely
+	 * after the driver completes them.
+	 */
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	if (!hlist_empty(&drv->device_requests) || !NT_SUCCESS(failure)) {
+		int rc = hlist_empty(&drv->device_requests) ? -EIO : -EBUSY;
+
+		drv->unloading = false;
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		mutex_unlock(&gb_host_lock);
+		if (!NT_SUCCESS(failure))
+			pr_warn_ratelimited("glassbone: unload file teardown failed status=0x%08x\n",
+					    (u32)failure);
+		return rc;
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	if (drv->drv_obj && drv->drv_obj->DriverUnload) {
 		PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
 
@@ -3316,9 +3352,10 @@ int gb_host_list_drivers(struct gb_list_drivers *out)
 	return 0;
 }
 
-static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev)
+static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev,
+						    struct gb_nt_process *opener)
 {
-	struct gb_nt_file_object *fobj;
+	struct gb_nt_file_object *fobj, *iter;
 	unsigned long flags;
 	u32 id;
 
@@ -3328,45 +3365,45 @@ static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev)
 
 	fobj->owner = ndev->owner;
 	fobj->ndev = ndev;
-	refcount_set(&fobj->refs, 2);
-	gb_ob_reference(ndev->dev_obj);
-	/* Standard x64 NT FILE_OBJECT header fields (offsets verified against WDK x64) */
-	*(s16 *)(fobj->fo + 0x00) = 5;    /* IO_TYPE_FILE */
-	*(s16 *)(fobj->fo + 0x02) = 216;  /* sizeof(FILE_OBJECT) */
-	*(PDEVICE_OBJECT *)(fobj->fo + 0x08) = ndev->dev_obj;
-	fobj->fo[0x4A] = 1;               /* ReadAccess */
-	fobj->fo[0x4B] = 1;               /* WriteAccess */
-	fobj->fo[0x4D] = 1;               /* SharedRead */
-	fobj->fo[0x4E] = 1;               /* SharedWrite */
-	*(u32 *)(fobj->fo + 0x50) = 0x02; /* FO_SYNCHRONOUS_IO */
-	/* Initialize Lock (+0x80), Event (+0x98), and IrpList (+0xC0) */
-	*(u8 *)(fobj->fo + 0x80) = SynchronizationEvent;
-	*(u8 *)(fobj->fo + 0x82) = sizeof(KEVENT) / sizeof(u32);
-	*(s32 *)(fobj->fo + 0x84) = 1;
-	*(void **)(fobj->fo + 0x88) = fobj->fo + 0x88;
-	*(void **)(fobj->fo + 0x90) = fobj->fo + 0x88;
-	*(u8 *)(fobj->fo + 0x98) = NotificationEvent;
-	*(u8 *)(fobj->fo + 0x9A) = sizeof(KEVENT) / sizeof(u32);
-	*(s32 *)(fobj->fo + 0x9C) = 1;
-	*(void **)(fobj->fo + 0xA0) = fobj->fo + 0xA0;
-	*(void **)(fobj->fo + 0xA8) = fobj->fo + 0xA0;
-	*(void **)(fobj->fo + 0xC0) = fobj->fo + 0xC0;
-	*(void **)(fobj->fo + 0xC8) = fobj->fo + 0xC0;
+	refcount_set(&fobj->refs, 1);
+	/* The host UAPI opens synchronous, shared read/write files. Use the same
+	 * File object and reference rules as driver-originated opens.
+	 */
+	if (!NT_SUCCESS(gb_file_new_device(ndev->dev_obj, ndev->name, 0x100003,
+					   3, 0x20, &fobj->fo))) {
+		kfree(fobj);
+		return NULL;
+	}
 
+	if (!opener)
+		return fobj;
+	/* Reserve the ID before dispatch without exposing a partially opened
+	 * file. At wraparound never alias an outstanding reservation or handle.
+	 */
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	id = gb_next_file_id++;
 	if (id == 0 || id > 0x00FFFFFFU) {
 		gb_next_file_id = 2;
 		id = 1;
 	}
+	list_for_each_entry(iter, &gb_file_objs, list) {
+		if (iter->file_id == id) {
+			spin_unlock_irqrestore(&gb_registry_lock, flags);
+			gb_file_obj_put(fobj);
+			return NULL;
+		}
+	}
+	refcount_inc(&fobj->refs); /* table */
+	fobj->opener = opener;
 	fobj->file_id = id;
 	list_add_tail(&fobj->list, &gb_file_objs);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return fobj;
 }
 
-static struct gb_nt_file_object *gb_find_file_obj(struct gb_nt_device *ndev, u32 file_id,
-						  bool remove)
+static struct gb_nt_file_object *gb_find_file_obj(struct gb_nt_process *opener,
+						  struct gb_nt_device *ndev,
+						  u32 file_id, bool remove)
 {
 	struct gb_nt_file_object *fobj, *res = NULL;
 	unsigned long flags;
@@ -3376,11 +3413,14 @@ static struct gb_nt_file_object *gb_find_file_obj(struct gb_nt_device *ndev, u32
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	list_for_each_entry(fobj, &gb_file_objs, list) {
-		if (fobj->file_id == file_id && fobj->ndev == ndev) {
-			if (remove)
+		if (fobj->opened && fobj->opener == opener &&
+		    fobj->file_id == file_id && fobj->ndev == ndev) {
+			if (remove) {
 				list_del_init(&fobj->list); /* transfer the table reference */
-			else
+				fobj->opener = NULL;
+			} else {
 				refcount_inc(&fobj->refs);
+			}
 			res = fobj;
 			break;
 		}
@@ -3389,87 +3429,107 @@ static struct gb_nt_file_object *gb_find_file_obj(struct gb_nt_device *ndev, u32
 	return res;
 }
 
-static void gb_unlink_file_obj(struct gb_nt_file_object *fobj)
+static NTSTATUS gb_finish_file_create(struct gb_nt_file_object *fobj, NTSTATUS st)
 {
 	unsigned long flags;
-	bool linked;
 
-	if (!fobj)
-		return;
 	spin_lock_irqsave(&gb_registry_lock, flags);
-	linked = !list_empty(&fobj->list);
-	if (linked)
+	if (NT_SUCCESS(st) &&
+	    gb_find_nt_device_locked(fobj->ndev->dev_obj) != fobj->ndev)
+		st = STATUS_NO_SUCH_DEVICE;
+	if (NT_SUCCESS(st))
+		fobj->opened = true;
+	else {
+		fobj->opener = NULL;
 		list_del_init(&fobj->list);
+	}
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
-	if (linked)
+	if (!NT_SUCCESS(st))
 		gb_file_obj_put(fobj);
+	return st;
+}
+
+struct gb_host_io {
+	struct gb_driver_request request;
+	struct gb_nt_file_object *file;
+	PIRP irp;
+	MDL mdl;
+	u64 create_sec_ctx[4];
+	void *deferred_buffer;
+};
+
+static void gb_host_io_release(struct gb_driver_request *request)
+{
+	struct gb_host_io *io = container_of(request, struct gb_host_io, request);
+
+	if (request->abandoned_create) {
+		struct gb_nt_file_object *file = io->file;
+		PDEVICE_OBJECT device = file->ndev->dev_obj;
+		NTSTATUS cleanup, close;
+
+		cleanup = gb_dispatch_single_irp(file->owner, device, IRP_MJ_CLEANUP,
+						 0, NULL, 0, 0, file, NULL, false);
+		close = gb_dispatch_single_irp(file->owner, device, IRP_MJ_CLOSE,
+					       0, NULL, 0, 0, file, NULL, false);
+		if (!NT_SUCCESS(cleanup) || !NT_SUCCESS(close))
+			pr_warn_ratelimited("glassbone: late CREATE cleanup=0x%08x close=0x%08x\n",
+					    (u32)cleanup, (u32)close);
+	}
+	kfree(io->deferred_buffer);
+	gb_nt_free_irp(io->irp);
+	gb_file_obj_put(io->file);
+	gb_host_release_request(&request->owner);
+	kfree(io);
 }
 
 static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
 				       PDEVICE_OBJECT dev_obj,
 				       u8 major_fn,
 				       u32 ioctl_code,
-				       void *sys_buf,
+				       void **storage,
 				       u32 in_len,
 				       u32 out_len,
-				       void *file_obj,
-				       ULONG_PTR *out_info)
+				       struct gb_nt_file_object *file,
+				       ULONG_PTR *out_info, bool host_locked)
 {
-	PDRIVER_DISPATCH dispatch;
-	IRP *irp;
-	IO_STACK_LOCATION *stack;
-	KEVENT *done_ev;
-	MDL *mdl = NULL;
-	u64 create_sec_ctx[4] = { 0 };
+	struct gb_host_io *io;
+	PIO_STACK_LOCATION stack;
+	PIRP irp;
+	void *sys_buf = storage ? *storage : NULL;
+	bool closing = major_fn == IRP_MJ_CLEANUP || major_fn == IRP_MJ_CLOSE;
+	bool completed;
 	NTSTATUS st;
-	bool need_mdl = false;
 
-	if (!drv || !drv->drv_obj || !dev_obj || major_fn > IRP_MJ_MAXIMUM_FUNCTION)
+	if (out_info)
+		*out_info = 0;
+	if (!drv || !dev_obj || !file || major_fn > IRP_MJ_MAXIMUM_FUNCTION)
 		return STATUS_INVALID_DEVICE_REQUEST;
-
-	dispatch = drv->drv_obj->MajorFunction[major_fn];
-	if (!dispatch) {
-		if (major_fn == IRP_MJ_CREATE ||
-		    major_fn == IRP_MJ_CLOSE ||
-		    major_fn == IRP_MJ_CLEANUP) {
-			if (out_info)
-				*out_info = 0;
-			return STATUS_SUCCESS;
-		}
-		return STATUS_NOT_IMPLEMENTED;
+	io = kzalloc(sizeof(*io), GFP_KERNEL);
+	if (!io)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	refcount_set(&io->request.refs, 1);
+	io->request.release = gb_host_io_release;
+	refcount_inc(&file->refs);
+	io->file = file;
+	if (!gb_claim_request(dev_obj, &io->request.owner, closing && host_locked ? drv : NULL)) {
+		st = STATUS_NO_SUCH_DEVICE;
+		goto release;
 	}
-
-	{
-		CCHAR stack_sz = (dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
-
-		irp = gb_nt_alloc_irp(stack_sz);
-		done_ev = kzalloc(sizeof(*done_ev), GFP_KERNEL);
-		if (!irp || !done_ev) {
-			gb_nt_free_irp(irp);
-			kfree(done_ev);
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
-		irp->CurrentLocation--;
-		irp->Tail.CurrentStackLocation--;
-		stack = irp->Tail.CurrentStackLocation;
+	if (!drv->drv_obj || !drv->drv_obj->MajorFunction[major_fn]) {
+		st = STATUS_NOT_IMPLEMENTED;
+		goto release;
 	}
-
-	if (sys_buf) {
-		if ((major_fn == IRP_MJ_READ || major_fn == IRP_MJ_WRITE) &&
-		    (dev_obj->Flags & DO_DIRECT_IO)) {
-			need_mdl = true;
-		} else if (major_fn == IRP_MJ_DEVICE_CONTROL &&
-			   ((ioctl_code & 3U) == 1U || (ioctl_code & 3U) == 2U)) {
-			need_mdl = true;
-		}
+	irp = io->irp = gb_nt_alloc_irp(dev_obj->StackSize);
+	if (!irp) {
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto release;
 	}
-	if (need_mdl) {
-		mdl = kzalloc(sizeof(*mdl), GFP_KERNEL);
-		if (!mdl) {
-			gb_nt_free_irp(irp);
-			kfree(done_ev);
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
+	if (sys_buf && (((major_fn == IRP_MJ_READ || major_fn == IRP_MJ_WRITE) &&
+			 (dev_obj->Flags & DO_DIRECT_IO)) ||
+			(major_fn == IRP_MJ_DEVICE_CONTROL &&
+			 ((ioctl_code & 3U) == 1U || (ioctl_code & 3U) == 2U)))) {
+		MDL *mdl = &io->mdl;
+
 		mdl->Size = sizeof(*mdl);
 		mdl->MdlFlags = MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED |
 				MDL_SOURCE_IS_NONPAGED_POOL;
@@ -3477,88 +3537,107 @@ static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
 		mdl->StartVa = (PVOID)((uintptr_t)sys_buf & PAGE_MASK);
 		mdl->ByteOffset = (ULONG)((uintptr_t)sys_buf & ~PAGE_MASK);
 		mdl->ByteCount = (major_fn == IRP_MJ_WRITE) ? in_len : out_len;
+		irp->MdlAddress = mdl;
 	}
-
-	done_ev->Header.Type = NotificationEvent;
-	done_ev->Header.Size = sizeof(KEVENT) / sizeof(ULONG);
-	done_ev->Header.SignalState = 0;
-	done_ev->Header.WaitListHead.Flink = &done_ev->Header.WaitListHead;
-	done_ev->Header.WaitListHead.Blink = &done_ev->Header.WaitListHead;
-
+	stack = irp->Tail.CurrentStackLocation - 1;
 	stack->MajorFunction = major_fn;
-	stack->DeviceObject = dev_obj;
-	stack->FileObject = file_obj;
-
+	stack->FileObject = file->fo;
 	if (major_fn == IRP_MJ_DEVICE_CONTROL) {
 		stack->Parameters.DeviceIoControl.IoControlCode = ioctl_code;
 		stack->Parameters.DeviceIoControl.InputBufferLength = in_len;
 		stack->Parameters.DeviceIoControl.OutputBufferLength = out_len;
 		stack->Parameters.DeviceIoControl.Type3InputBuffer = sys_buf;
-	} else if (major_fn == IRP_MJ_READ) {
-		stack->Parameters.ReadWrite.Length = out_len;
-		stack->Parameters.ReadWrite.Key = 0;
-		stack->Parameters.ReadWrite.ByteOffset = 0;
-	} else if (major_fn == IRP_MJ_WRITE) {
-		stack->Parameters.ReadWrite.Length = in_len;
-		stack->Parameters.ReadWrite.Key = 0;
-		stack->Parameters.ReadWrite.ByteOffset = 0;
+	} else if (major_fn == IRP_MJ_READ || major_fn == IRP_MJ_WRITE) {
+		stack->Parameters.ReadWrite.Length = major_fn == IRP_MJ_READ ? out_len : in_len;
 	} else if (major_fn == IRP_MJ_CREATE) {
-		stack->Parameters.Others.Arg1 = create_sec_ctx;
+		stack->Parameters.Others.Arg1 = io->create_sec_ctx;
 	}
-
-	irp->MdlAddress = mdl;
 	irp->AssociatedIrp.SystemBuffer = sys_buf;
 	irp->UserBuffer = sys_buf;
-	irp->UserEvent = done_ev;
 	irp->RequestorMode = UserMode;
-	irp->Tail.OriginalFileObject = file_obj;
-	irp->IoStatus.Status = STATUS_NOT_IMPLEMENTED;
-	irp->IoStatus.Information = 0;
+	irp->Tail.OriginalFileObject = file->fo;
 
-	gb_active_drv = drv;
-	mutex_unlock(&gb_host_lock);
+	if (host_locked) {
+		gb_active_drv = drv;
+		mutex_unlock(&gb_host_lock);
+	}
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: IRP ENTER tid=%d mj=0x%02x code=0x%x in=%u out=%u\n",
 			task_pid_vnr(current), major_fn, ioctl_code, in_len, out_len);
-	st = (NTSTATUS)gb_win64_call2(dispatch,
-				      (u64)(uintptr_t)dev_obj,
-				      (u64)(uintptr_t)irp);
-	if (st == STATUS_PENDING) {
-		unsigned long deadline = jiffies + msecs_to_jiffies(15000);
-
-		while (READ_ONCE(done_ev->Header.SignalState) == 0) {
-			if (signal_pending(current) || time_after(jiffies, deadline))
-				break;
-			msleep_interruptible(1);
-		}
-		if (READ_ONCE(done_ev->Header.SignalState) != 0)
-			st = irp->IoStatus.Status;
-		else
-			st = STATUS_TIMEOUT;
+	st = gb_driver_request_wait(&io->request, dev_obj, irp, &completed);
+	if (host_locked) {
+		mutex_lock(&gb_host_lock);
+		gb_active_drv = NULL;
 	}
-	mutex_lock(&gb_host_lock);
-	gb_active_drv = NULL;
 
-	if (out_info)
-		*out_info = irp->IoStatus.Information;
-
-	/* Only free IRP structures if the driver is no longer holding a pending IRP */
-	if (st != STATUS_TIMEOUT) {
-		kfree(mdl);
-		kfree(done_ev);
-		gb_nt_free_irp(irp);
+	if (completed) {
+		if (out_info)
+			*out_info = irp->IoStatus.Information;
+	} else if (storage) {
+		/* Transfer ownership before dropping the caller's reference. A
+		 * completion racing this handoff cannot free the buffer early.
+		 */
+		io->deferred_buffer = *storage;
+		*storage = NULL;
 	}
+release:
+	gb_driver_request_put(&io->request);
 	return st;
 }
 
-int gb_host_device_ioctl(struct gb_device_ioctl *req,
+/* dup and fork share the same open file description. Only its final release
+ * retires the remaining file IDs. Detach under the registry lock, then call
+ * drivers outside both host locks while pinning each live image.
+ */
+void gb_host_release_files(struct gb_nt_process *opener)
+{
+	struct gb_nt_file_object *file, *tmp;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	if (!opener)
+		return;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry_safe(file, tmp, &gb_file_objs, list) {
+		if (file->opener != opener)
+			continue;
+		file->opener = NULL;
+		if (file->owner->unloading)
+			continue; /* Already being drained by this driver's unload. */
+		list_move_tail(&file->list, &dead);
+		if (file->opened && gb_find_nt_device_locked(file->ndev->dev_obj) == file->ndev)
+			hlist_add_head(&file->release_pin, &file->owner->device_requests);
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+
+	list_for_each_entry_safe(file, tmp, &dead, list) {
+		list_del_init(&file->list);
+		if (!hlist_unhashed(&file->release_pin)) {
+			struct gb_loaded_driver *drv = file->owner;
+			PDEVICE_OBJECT device = file->ndev->dev_obj;
+			NTSTATUS cleanup = STATUS_SUCCESS, close = STATUS_SUCCESS;
+
+			if (drv->drv_obj->MajorFunction[IRP_MJ_CLEANUP])
+				cleanup = gb_dispatch_single_irp(drv, device, IRP_MJ_CLEANUP,
+							        0, NULL, 0, 0, file, NULL, false);
+			if (drv->drv_obj->MajorFunction[IRP_MJ_CLOSE])
+				close = gb_dispatch_single_irp(drv, device, IRP_MJ_CLOSE,
+							      0, NULL, 0, 0, file, NULL, false);
+			if (!NT_SUCCESS(cleanup) || !NT_SUCCESS(close))
+				pr_warn_ratelimited("glassbone: opener teardown cleanup=0x%08x close=0x%08x\n",
+						    (u32)cleanup, (u32)close);
+			gb_host_release_request(&file->release_pin);
+		}
+		gb_file_obj_put(file);
+	}
+}
+
+int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf)
 {
 	struct gb_nt_device *ndev;
 	struct gb_loaded_driver *drv;
 	struct gb_nt_file_object *fobj = NULL;
-	u8 fallback_fo[216] = { 0 };
-	void *fo_ptr;
 	void *sys_buf = NULL;
 	size_t sys_len = 0;
 	u32 irp_op = req->reserved & GB_IRP_OP_MASK;
@@ -3569,6 +3648,8 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	unsigned long flags;
 	NTSTATUS st;
 
+	if (!opener)
+		return -EINVAL;
 	switch (irp_op) {
 	case GB_IRP_OP_IOCTL:
 		major_fn = IRP_MJ_DEVICE_CONTROL;
@@ -3605,26 +3686,18 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	gb_ob_reference(ndev->dev_obj);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
-	if (irp_op == GB_IRP_OP_CREATE) {
-		fobj = gb_alloc_file_obj(ndev);
+	if (irp_op == GB_IRP_OP_CREATE || !file_id) {
+		fobj = gb_alloc_file_obj(ndev, irp_op == GB_IRP_OP_CREATE ? opener : NULL);
 		if (!fobj) {
 			rc = -ENOMEM;
 			goto release;
 		}
-		fo_ptr = fobj->fo;
 	} else {
-		fobj = gb_find_file_obj(ndev, file_id, irp_op == GB_IRP_OP_CLOSE);
-		if (fobj) {
-			fo_ptr = fobj->fo;
-		} else if (file_id) {
+		fobj = gb_find_file_obj(opener, ndev, file_id, irp_op == GB_IRP_OP_CLOSE);
+		if (!fobj) {
 			req->nt_status = STATUS_INVALID_HANDLE;
 			req->bytes_returned = 0;
 			goto release;
-		} else {
-			*(s16 *)(fallback_fo + 0x00) = 5;
-			*(s16 *)(fallback_fo + 0x02) = 216;
-			*(PDEVICE_OBJECT *)(fallback_fo + 0x08) = ndev->dev_obj;
-			fo_ptr = fallback_fo;
 		}
 	}
 
@@ -3642,20 +3715,23 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 	}
 
 	if (irp_op == GB_IRP_OP_CLOSE) {
+		NTSTATUS cleanup = STATUS_SUCCESS;
+
 		/* Standard NT teardown order: IRP_MJ_CLEANUP followed by IRP_MJ_CLOSE */
 		if (drv->drv_obj->MajorFunction[IRP_MJ_CLEANUP])
-			gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLEANUP,
-					       0, NULL, 0, 0, fo_ptr, NULL);
+			cleanup = gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLEANUP,
+						        0, NULL, 0, 0, fobj, NULL, true);
 		st = gb_dispatch_single_irp(drv, ndev->dev_obj, IRP_MJ_CLOSE,
-					    0, NULL, 0, 0, fo_ptr, &info);
+					    0, NULL, 0, 0, fobj, &info, true);
+		if (!NT_SUCCESS(cleanup) && NT_SUCCESS(st))
+			st = cleanup;
 	} else {
 		st = gb_dispatch_single_irp(drv, ndev->dev_obj, major_fn,
-					    req->ioctl_code, sys_buf,
+					    req->ioctl_code, &sys_buf,
 					    req->in_len, req->out_len,
-					    fo_ptr, &info);
-		if (irp_op == GB_IRP_OP_CREATE && !NT_SUCCESS(st)) {
-			gb_unlink_file_obj(fobj);
-		}
+					    fobj, &info, true);
+		if (irp_op == GB_IRP_OP_CREATE)
+			st = gb_finish_file_create(fobj, st);
 	}
 
 	if (gb_trace_nt) {
@@ -3681,8 +3757,7 @@ int gb_host_device_ioctl(struct gb_device_ioctl *req,
 			memcpy(out_buf, sys_buf, req->bytes_returned);
 	}
 
-	if (st != STATUS_TIMEOUT)
-		kfree(sys_buf);
+	kfree(sys_buf);
 release:
 	gb_file_obj_put(fobj);
 	gb_ob_dereference(ndev->dev_obj);
@@ -3869,6 +3944,11 @@ void gb_driver_host_exit(void)
 	gb_nt_exports_quiesce_all();
 	mutex_lock(&gb_host_lock);
 
+	/* No deferred handle cleanup may enter an image after its unload returned. */
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(drv, &unloading, list)
+		drv->unloading = true;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	/* Phase 2: unmap and free all driver images once every unload has returned. */
 	list_for_each_entry_safe_reverse(drv, tmp, &unloading, list) {
 		list_del(&drv->list);

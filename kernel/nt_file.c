@@ -142,6 +142,7 @@ struct gb_dir_ent {
 struct gb_file {
 	struct gb_nt_file_object fo;      /* MUST be at offset 0 for Ring-0 drivers */
 	PDEVICE_OBJECT held_device;       /* independent of the driver-visible FILE_OBJECT */
+	bool driver_opened;
 	struct mutex io_lock;
 	struct file *filp;
 	char *linux_path;
@@ -810,7 +811,21 @@ static void gb_file_delete(PVOID obj)
 	kfree(f->nt_name_w);
 }
 
-NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, PVOID *out)
+void gb_file_device_opened(PVOID file)
+{
+	((struct gb_file *)file)->driver_opened = true;
+}
+
+/* Borrowed while the caller holds a File reference. */
+PDEVICE_OBJECT gb_file_open_device(PVOID file)
+{
+	struct gb_file *f = file;
+
+	return f->driver_opened ? f->held_device : NULL;
+}
+
+NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK access,
+			    ULONG share, ULONG options, PVOID *out)
 {
 	struct gb_file *f;
 	PVOID obj;
@@ -835,10 +850,19 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, PVOID *out)
 	f->fo.device_object = device;
 	f->fo.type = 5;
 	f->fo.size = sizeof(f->fo);
+	f->granted_access = gb_ob_map_object_access(obj, access);
+	f->fo.read_access = !!(f->granted_access & (1U | 0x20U));
+	f->fo.write_access = !!(f->granted_access & (2U | 4U));
+	f->fo.delete_access = !!(f->granted_access & 0x10000U);
+	f->fo.shared_read = !!(share & 1U);
+	f->fo.shared_write = !!(share & 2U);
+	f->fo.shared_delete = !!(share & 4U);
+	f->sync_io = !!(options & (GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT));
+	f->fo.flags = f->sync_io ? 2U : 0; /* FO_SYNCHRONOUS_IO */
 	f->fo.irp_list.Flink = &f->fo.irp_list;
 	f->fo.irp_list.Blink = &f->fo.irp_list;
 	gb_ke_initialize_event(&f->fo.lock, SynchronizationEvent, true);
-	gb_ke_initialize_event(&f->fo.event, NotificationEvent, false);
+	gb_ke_initialize_event(&f->fo.event, NotificationEvent, f->sync_io);
 	return gb_ob_insert(obj, 0, 0, out, NULL);
 }
 

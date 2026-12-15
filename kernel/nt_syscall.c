@@ -92,6 +92,7 @@ void gb_nt_process_destroy(struct gb_nt_process *proc)
 
 	if (!proc)
 		return;
+	gb_host_release_files(proc);
 	mutex_lock(&proc->lock);
 	for (i = 0; i < GB_MAX_HANDLES; i++) {
 		if (proc->handles[i].kind == GB_HND_FILE && proc->handles[i].filp)
@@ -474,7 +475,7 @@ static NTSTATUS sys_nt_device_ioctl(struct gb_nt_process *proc, const u64 *a)
 		}
 	}
 
-	rc = gb_host_device_ioctl(&dreq, in_buf, out_buf);
+	rc = gb_host_device_ioctl(proc, &dreq, in_buf, out_buf);
 	if (rc == 0 && out_buf && dreq.bytes_returned > 0) {
 		if (dreq.bytes_returned > dreq.out_len)
 			dreq.bytes_returned = dreq.out_len;

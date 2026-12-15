@@ -211,7 +211,7 @@ static long gb_ioctl_list(unsigned long arg)
 	return rc;
 }
 
-static long gb_ioctl_device(unsigned long arg)
+static long gb_ioctl_device(struct file *filp, unsigned long arg)
 {
 	struct gb_device_ioctl req;
 	void *in_buf = NULL;
@@ -254,7 +254,7 @@ static long gb_ioctl_device(unsigned long arg)
 		}
 	}
 
-	rc = gb_host_device_ioctl(&req, in_buf, out_buf);
+	rc = gb_host_device_ioctl(filp->private_data, &req, in_buf, out_buf);
 	if (!rc && out_buf && req.bytes_returned > 0) {
 		if (req.bytes_returned > req.out_len)
 			req.bytes_returned = req.out_len;
@@ -585,7 +585,7 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case GLASSBONE_IOC_LIST_DRIVERS:
 		return gb_ioctl_list(arg);
 	case GLASSBONE_IOC_DEVICE_IOCTL:
-		return gb_ioctl_device(arg);
+		return gb_ioctl_device(filp, arg);
 	case GLASSBONE_IOC_NT_SYSCALL:
 		return gb_ioctl_nt_syscall(filp, arg);
 	case GLASSBONE_IOC_REGISTER_PROCESS:

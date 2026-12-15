@@ -6,7 +6,13 @@ EXPORTS
     IoDeleteDevice
     IoFileObjectType DATA
     IoDeviceObjectType DATA
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    PsGetCurrentThread
     ObReferenceObjectByHandle
+    ObGetObjectType
+    ObfReferenceObject
     ObfDereferenceObject
     RtlInitUnicodeString
     RtlCopyMemory
