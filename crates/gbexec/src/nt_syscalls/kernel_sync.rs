@@ -68,9 +68,10 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         return false;
     }
     match name {
-        "NtCreateEvent" | "NtCreateMutant" | "NtCreateSemaphore" | "NtCreateTimer"
-        | "NtCreateTimer2" => is_kernel_create_target(args[2]),
-        "NtCreateIRTimer" => true,
+        "NtCreateEvent" | "NtCreateMutant" | "NtCreateSemaphore" | "NtCreateTimer" => {
+            is_kernel_create_target(args[2])
+        }
+        "NtCreateTimer2" | "NtCreateIRTimer" => true,
         "NtOpenEvent" | "NtOpenMutant" | "NtOpenSemaphore" | "NtOpenTimer" => {
             is_kernel_open_target(args[2])
         }

@@ -65,6 +65,12 @@ static inline void gb_hrtimer_setup(struct hrtimer *t,
 #ifndef STATUS_INVALID_PARAMETER_1
 #define STATUS_INVALID_PARAMETER_1  ((NTSTATUS)0xC00000EF)
 #endif
+#ifndef STATUS_INVALID_PARAMETER_2
+#define STATUS_INVALID_PARAMETER_2  ((NTSTATUS)0xC00000F0)
+#endif
+#ifndef STATUS_INVALID_PARAMETER_4
+#define STATUS_INVALID_PARAMETER_4  ((NTSTATUS)0xC00000F2)
+#endif
 #ifndef STATUS_INVALID_PARAMETER_3
 #define STATUS_INVALID_PARAMETER_3  ((NTSTATUS)0xC00000F1)
 #endif
@@ -616,31 +622,51 @@ NTSTATUS gb_svc_NtCreateTimer(const u64 *a)
 				sizeof(struct gb_ke_timer_obj), ke_init_timer_body, &type);
 }
 
-/*
- * NtCreateTimer2(PHANDLE TimerHandle, PVOID Reserved1, POBJECT_ATTRIBUTES ObjectAttributes,
- *                ULONG Attributes, ACCESS_MASK DesiredAccess)
- * Bit 31 (0x80000000) selects SynchronizationTimer; otherwise NotificationTimer.
+/* Unlike the legacy TIMER_TYPE enum, Timer2 defaults to a synchronization
+ * timer. An IOCP waiter must consume the signal before it can re-associate.
+ * Notification timers intentionally stay signaled until set again.
  */
+#define GB_TIMER2_PROVIDER       0x00000002U
+#define GB_TIMER2_NOTIFICATION   0x80000000U
+
 NTSTATUS gb_svc_NtCreateTimer2(const u64 *a)
 {
-	u32 attrs = (u32)a[3];
-	ACCESS_MASK access = (ACCESS_MASK)a[4];
-	u32 type = (attrs & 0x80000000U) ? 1U : 0U;
+	u32 attrs = (u32)a[3], id;
+	u32 type = (attrs & GB_TIMER2_NOTIFICATION) ? 0U : 1U;
 
-	return gb_ob_svc_create(a[0], access ? access : GB_TIMER_ALL_ACCESS, a[2],
-				gb_ke_timer_type, sizeof(struct gb_ke_timer_obj),
-				ke_init_timer_body, &type);
+	if (a[2])
+		return STATUS_INVALID_PARAMETER_3;
+	switch (attrs & ~GB_TIMER2_NOTIFICATION) {
+	case 0:
+	case 4:
+	case 8:
+	case 12:
+		if (a[1])
+			return STATUS_INVALID_PARAMETER_2;
+		break;
+	case GB_TIMER2_PROVIDER:
+	case GB_TIMER2_PROVIDER | 4:
+		if (!a[1])
+			return STATUS_INVALID_PARAMETER;
+		if (get_user(id, (const u32 __user *)(uintptr_t)a[1]))
+			return STATUS_ACCESS_VIOLATION;
+		if (!(u16)id || (u16)id > 19)
+			return STATUS_INVALID_PARAMETER;
+		/* No IR provider grants have been registered. An ordinary
+		 * dispatcher timer cannot stand in for a provider timer. */
+		return STATUS_ACCESS_DENIED;
+	default:
+		return STATUS_INVALID_PARAMETER_4;
+	}
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[4], 0, gb_ke_timer_type,
+				sizeof(struct gb_ke_timer_obj), ke_init_timer_body, &type);
 }
 
-/* NtCreateIRTimer(PHANDLE TimerHandle, PVOID Reserved, ACCESS_MASK DesiredAccess) */
 NTSTATUS gb_svc_NtCreateIRTimer(const u64 *a)
 {
-	ACCESS_MASK access = (ACCESS_MASK)a[2];
-	u32 type = 0U; /* NotificationTimer */
+	u64 create[] = { a[0], a[1], 0, GB_TIMER2_PROVIDER, a[2] };
 
-	return gb_ob_svc_create(a[0], access ? access : GB_TIMER_ALL_ACCESS, 0,
-				gb_ke_timer_type, sizeof(struct gb_ke_timer_obj),
-				ke_init_timer_body, &type);
+	return gb_svc_NtCreateTimer2(create);
 }
 
 /* NtOpenTimer(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
@@ -649,21 +675,11 @@ NTSTATUS gb_svc_NtOpenTimer(const u64 *a)
 	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_timer_type, 0);
 }
 
-static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, bool *out_prev)
+static bool ke_arm_timer(struct gb_ke_timer_obj *t, s64 due_nt, u32 period_ms)
 {
-	struct gb_ke_timer_obj *t;
 	ktime_t deadline = 0;
 	unsigned long flags;
 	bool prev_state, future;
-	PVOID obj;
-	NTSTATUS st;
-
-	if (period_ms < 0)
-		return STATUS_INVALID_PARAMETER;
-	st = ke_ref_typed(handle_val, gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
-	if (st)
-		return st;
-	t = obj;
 
 	mutex_lock(&t->ctl_lock);
 	/* Disarm any prior hrtimer before re-configuring */
@@ -701,6 +717,21 @@ static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, bo
 	spin_unlock_irqrestore(&t->lock, flags);
 	mutex_unlock(&t->ctl_lock);
 
+	return prev_state;
+}
+
+static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, bool *out_prev)
+{
+	PVOID obj;
+	NTSTATUS st;
+	bool prev_state;
+
+	if (period_ms < 0)
+		return STATUS_INVALID_PARAMETER;
+	st = ke_ref_typed(handle_val, gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
+	if (st)
+		return st;
+	prev_state = ke_arm_timer(obj, due_nt, period_ms);
 	gb_ob_dereference(obj);
 	if (out_prev)
 		*out_prev = prev_state;
@@ -754,20 +785,31 @@ NTSTATUS gb_svc_NtSetTimer2(const u64 *a)
 	s64 due_nt = 0;
 	s64 period_100ns = 0;
 	LONG period_ms = 0;
+	struct {
+		u32 version, reserved;
+		s64 no_wake_tolerance;
+	} params;
 
-	if (!a[1] || copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
+	if (!a[1])
+		return STATUS_INVALID_PARAMETER_2;
+	if (copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
 		return STATUS_ACCESS_VIOLATION;
 	if (a[2]) {
+		u64 ticks;
+
 		if (copy_from_user(&period_100ns, (const void __user *)(uintptr_t)a[2],
 				   sizeof(period_100ns)))
 			return STATUS_ACCESS_VIOLATION;
-		if (period_100ns < 0)
-			return STATUS_INVALID_PARAMETER;
-		if (period_100ns > 0) {
-			u64 ms = div_u64((u64)period_100ns + 9999ULL, 10000ULL);
-
-			period_ms = (ms > (u64)S32_MAX) ? S32_MAX : (LONG)ms;
-		}
+		/* Both signs specify an interval. Unsigned negation handles
+		 * the most negative LARGE_INTEGER without signed overflow. */
+		ticks = period_100ns < 0 ? 0ULL - (u64)period_100ns : (u64)period_100ns;
+		period_ms = min_t(u64, div_u64(ticks + 9999ULL, 10000ULL), S32_MAX);
+	}
+	if (a[3]) {
+		if (copy_from_user(&params, (const void __user *)(uintptr_t)a[3], sizeof(params)))
+			return STATUS_ACCESS_VIOLATION;
+		if (params.version || params.no_wake_tolerance < -1)
+			return STATUS_INVALID_PARAMETER_3;
 	}
 	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), period_ms, NULL);
 }
@@ -869,10 +911,7 @@ NTSTATUS gb_ke_timer_open_kernel(PHANDLE out_handle, ACCESS_MASK access,
 NTSTATUS gb_ke_timer_set_kernel(HANDLE handle, s64 due_nt, LONG period_ms,
 				BOOLEAN *prev_state)
 {
-	struct gb_ke_timer_obj *t;
-	ktime_t deadline = 0;
-	unsigned long flags;
-	bool was_signaled, future;
+	bool was_signaled;
 	PVOID obj = NULL;
 	NTSTATUS st;
 
@@ -881,42 +920,7 @@ NTSTATUS gb_ke_timer_set_kernel(HANDLE handle, s64 due_nt, LONG period_ms,
 	st = gb_ob_reference_by_handle(handle, gb_ke_timer_type, &obj, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	t = obj;
-
-	mutex_lock(&t->ctl_lock);
-	spin_lock_irqsave(&t->lock, flags);
-	t->active = false;
-	spin_unlock_irqrestore(&t->lock, flags);
-	hrtimer_cancel(&t->hrtimer);
-
-	future = gb_ke_compute_deadline(due_nt, &deadline);
-
-	spin_lock_irqsave(&t->lock, flags);
-	was_signaled = gb_ke_read_state(&t->ktimer.Header) != 0;
-	gb_ke_unsignal_object(&t->ktimer.Header);
-	t->ktimer.Period = (ULONG)period_ms;
-	t->period_ms = (u32)period_ms;
-
-	if (!future) {
-		gb_ke_signal_object(&t->ktimer.Header);
-		if (period_ms > 0) {
-			ktime_t next = ktime_add_ms(ktime_get(), (u32)period_ms);
-
-			t->due_mono = next;
-			t->active = true;
-			hrtimer_start(&t->hrtimer, next, HRTIMER_MODE_ABS);
-		} else {
-			t->due_mono = 0;
-			t->active = false;
-		}
-	} else {
-		t->due_mono = deadline;
-		t->active = true;
-		hrtimer_start(&t->hrtimer, deadline, HRTIMER_MODE_ABS);
-	}
-	spin_unlock_irqrestore(&t->lock, flags);
-	mutex_unlock(&t->ctl_lock);
-
+	was_signaled = ke_arm_timer(obj, due_nt, period_ms);
 	gb_ob_dereference(obj);
 	if (prev_state)
 		*prev_state = was_signaled ? 1 : 0;

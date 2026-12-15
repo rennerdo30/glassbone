@@ -566,6 +566,7 @@ int main(void)
 	/* 9. NtCreateTimer2 / NtSetTimer2 / NtCancelTimer2 & NtCreateIRTimer / NtSetIRTimer */
 	{
 		uint64_t t2 = 0, ir = 0;
+		uint32_t timer_id = 0;
 		int64_t due_30ms = -300000LL;
 		int64_t due_10s = -100000000LL;
 		int64_t wait_1s = -10000000LL;
@@ -580,6 +581,32 @@ int main(void)
 		check(st == STATUS_SUCCESS, "NtSetTimer2 arms 30ms relative timer");
 		st = svc("NtWaitForSingleObject", t2, 0, (uint64_t)(uintptr_t)&wait_1s, 0, 0, 0, 0);
 		check(st == STATUS_WAIT_0, "NtWaitForSingleObject wakes on NtSetTimer2 expiry");
+		st = svc("NtWaitForSingleObject", t2, 0, (uintptr_t)&zero_to, 0, 0, 0, 0);
+		check(st == STATUS_TIMEOUT, "default Timer2 expiration is consumed exactly once");
+
+		struct { uint32_t version, reserved; int64_t tolerance; } params = { 1, 0, 0 };
+		st = svc("NtSetTimer2", t2, 0, 0, 0, 0, 0, 0);
+		check(st == (int32_t)0xc00000f0, "missing Timer2 due time is parameter 2");
+		st = svc("NtSetTimer2", t2, (uintptr_t)&due_10s, 0, (uintptr_t)&params, 0, 0, 0);
+		check(st == (int32_t)0xc00000f1, "invalid Timer2 parameter version");
+		params.version = 0;
+		params.tolerance = -2;
+		st = svc("NtSetTimer2", t2, (uintptr_t)&due_10s, 0, (uintptr_t)&params, 0, 0, 0);
+		check(st == (int32_t)0xc00000f1, "invalid Timer2 wake tolerance");
+		params.tolerance = -1;
+		for (int64_t period = -200000; period <= 200000; period += 400000) {
+			st = svc("NtSetTimer2", t2, (uintptr_t)&due_30ms, (uintptr_t)&period,
+				 (uintptr_t)&params, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "both signs of periodic Timer2 intervals are valid");
+			if (!st) {
+				for (int i = 0; i < 2; i++) {
+					st = svc("NtWaitForSingleObject", t2, 0, (uintptr_t)&wait_1s, 0, 0, 0, 0);
+					check(st == STATUS_WAIT_0, "periodic Timer2 delivers each tick");
+				}
+				st = svc("NtCancelTimer2", t2, 0, 0, 0, 0, 0, 0);
+				check(st == STATUS_SUCCESS, "periodic Timer2 cancelled");
+			}
+		}
 
 		st = svc("NtSetTimer2", t2, (uint64_t)(uintptr_t)&due_10s, 0, 0, 0, 0, 0);
 		check(st == STATUS_SUCCESS, "NtSetTimer2 re-arms 10s timer");
@@ -590,13 +617,44 @@ int main(void)
 		check(st == STATUS_TIMEOUT, "cancelled Timer2 is not signaled");
 		close_handle(t2);
 
-		st = svc("NtCreateIRTimer", (uint64_t)(uintptr_t)&ir, 0x001F0003U, 0, 0, 0, 0, 0);
-		check(st == STATUS_SUCCESS && ir != 0, "NtCreateIRTimer succeeds");
-		st = svc("NtSetIRTimer", ir, (uint64_t)(uintptr_t)&due_30ms, 0, 0, 0, 0, 0);
-		check(st == STATUS_SUCCESS, "NtSetIRTimer arms 30ms timer");
-		st = svc("NtWaitForSingleObject", ir, 0, (uint64_t)(uintptr_t)&wait_1s, 0, 0, 0, 0);
-		check(st == STATUS_WAIT_0, "NtWaitForSingleObject wakes on NtSetIRTimer expiry");
-		close_handle(ir);
+		const uint32_t modes[] = { 0, 4, 8, 12, 0x80000000, 0x80000004, 0x80000008, 0x8000000c };
+		for (unsigned int i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+			t2 = 0;
+			st = svc("NtCreateTimer2", (uintptr_t)&t2, 0, 0, modes[i], 0x100002, 0, 0);
+			check(!st && t2, "valid Timer2 mode and minimal rights");
+			if (st || !t2)
+				continue;
+			st = svc("NtSetTimer2", t2, (uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+			check(!st, "immediately due Timer2");
+			st = svc("NtWaitForSingleObject", t2, 0, (uintptr_t)&wait_1s, 0, 0, 0, 0);
+			check(st == STATUS_WAIT_0, "first Timer2 wait succeeds");
+			st = svc("NtWaitForSingleObject", t2, 0, (uintptr_t)&zero_to, 0, 0, 0, 0);
+			check(st == (modes[i] >> 31 ? STATUS_WAIT_0 : STATUS_TIMEOUT),
+			      "only notification Timer2 stays signaled");
+			close_handle(t2);
+		}
+		const uint32_t bad[] = { 1, 3, 10, 14, 16, 0x80000001 };
+		for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			t2 = 0;
+			st = svc("NtCreateTimer2", (uintptr_t)&t2, 0, 0, bad[i], 0x1f0003, 0, 0);
+			check(st == (int32_t)0xc00000f2 && !t2, "invalid Timer2 attributes leave handle untouched");
+			if (!st) close_handle(t2);
+		}
+		t2 = 0;
+		st = svc("NtCreateTimer2", (uintptr_t)&t2, (uintptr_t)&timer_id, 0, 0, 0x1f0003, 0, 0);
+		check(st == (int32_t)0xc00000f0 && !t2, "ordinary timer rejects a provider ID");
+		if (!st) close_handle(t2);
+		t2 = 0;
+		st = svc("NtCreateTimer2", (uintptr_t)&t2, 0, (uintptr_t)&params, 0, 0x1f0003, 0, 0);
+		check(st == (int32_t)0xc00000f1 && !t2, "Timer2 rejects reserved attributes");
+		if (!st) close_handle(t2);
+		st = svc("NtCreateIRTimer", (uintptr_t)&ir, 0, 0x1f0003, 0, 0, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER && !ir, "IR timer requires a provider ID");
+		if (!st) close_handle(ir);
+		ir = 0;
+		st = svc("NtCreateIRTimer", (uintptr_t)&ir, (uintptr_t)&timer_id, 0x1f0003, 0, 0, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER && !ir, "IR timer rejects ID zero");
+		if (!st) close_handle(ir);
 	}
 
 	printf("%d failures\n", g_failures);

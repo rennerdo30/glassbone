@@ -350,6 +350,27 @@ int main(void)
 	CHECK(st == STATUS_SUCCESS && depth == 0, "queue depth back to 0 after cancel-remove");
 
 	close_handle(tmr_h);
+
+	/* An ntdll worker immediately associates the same wait packet again.
+	 * No new work should appear until the timer is actually set again.
+	 */
+	int32_t create2 = svc_lookup("NtCreateTimer2"), set2 = svc_lookup("NtSetTimer2");
+	tmr_h = 0;
+	st = svc_call(create2, (uintptr_t)&tmr_h, 0, 0, 0, 0x100002, 0, 0, 0);
+	CHECK(!st && tmr_h, "create synchronization Timer2 for completion delivery");
+	for (unsigned int i = 0; i < 2; ++i) {
+		already_sig = 99;
+		st = svc_call(s_wp_assoc, wp_h, iocp_h, tmr_h, 0x7000 + i, 0x9999, 0, 77, (uintptr_t)&already_sig);
+		CHECK(!st && !already_sig, "Timer2 packet waits for a distinct expiration");
+		st = svc_call(s_iocp_q, iocp_h, 0, (uintptr_t)&depth, sizeof(depth), 0, 0, 0, 0);
+		CHECK(!st && !depth, "no Timer2 packet replay on immediate reassociation");
+		st = svc_call(set2, tmr_h, (uintptr_t)&due_40ms, 0, 0, 0, 0, 0, 0);
+		CHECK(!st, "start Timer2 after packet association");
+		st = svc_call(s_iocp_rm, iocp_h, (uintptr_t)&k, (uintptr_t)&a,
+			      (uintptr_t)&io, (uintptr_t)&wait_1s, 0, 0, 0);
+		CHECK(!st && k == 0x7000 + i && a == 0x9999 && io.info == 77, "one callback per Timer2 arming");
+	}
+	close_handle(tmr_h);
 	close_handle(ev_h);
 	close_handle(wp_h);
 
