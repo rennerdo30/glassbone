@@ -195,9 +195,8 @@ static LIST_HEAD(gb_mdl_exts);
 static LIST_HEAD(gb_alloc_mdls);
 
 /* Tracked ERESOURCE locks with NT-authentic owner, recursive, and cross-thread release semantics */
-#define GB_ERES_MAX_SHARED 32
-
 struct gb_eres_shared_slot {
+	struct list_head node;
 	u64 owner;
 	u32 count;
 };
@@ -214,7 +213,8 @@ struct gb_eresource_entry {
 	u32                        total_shared;
 	u32                        waiters_excl;
 	u32                        waiters_shared;
-	struct gb_eres_shared_slot shared[GB_ERES_MAX_SHARED];
+	struct list_head           shared;
+	struct gb_eres_shared_slot first_reader;
 };
 
 static DEFINE_SPINLOCK(gb_eres_lock);
@@ -3124,6 +3124,7 @@ static struct gb_eresource_entry *gb_eres_get_or_init(PERESOURCE res)
 	ent->res = res;
 	spin_lock_init(&ent->lock);
 	init_waitqueue_head(&ent->wq);
+	INIT_LIST_HEAD(&ent->shared);
 
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	{
@@ -3143,35 +3144,64 @@ static struct gb_eresource_entry *gb_eres_get_or_init(PERESOURCE res)
 static struct gb_eres_shared_slot *gb_eres_find_shared_locked(struct gb_eresource_entry *ent,
 							      u64 owner)
 {
-	int i;
+	struct gb_eres_shared_slot *slot;
 
-	for (i = 0; i < GB_ERES_MAX_SHARED; i++) {
-		if (ent->shared[i].count > 0 && ent->shared[i].owner == owner)
-			return &ent->shared[i];
-	}
+	list_for_each_entry(slot, &ent->shared, node)
+		if (slot->owner == owner)
+			return slot;
 	return NULL;
 }
 
 static bool gb_eres_add_shared_locked(struct gb_eresource_entry *ent, u64 owner, u32 delta)
 {
-	int i;
 	struct gb_eres_shared_slot *slot = gb_eres_find_shared_locked(ent, owner);
 
-	if (slot) {
-		slot->count += delta;
-		ent->total_shared += delta;
-		return true;
+	if (!slot) {
+		slot = !ent->first_reader.count ? &ent->first_reader :
+			kzalloc(sizeof(*slot), GFP_ATOMIC);
+		if (!slot)
+			return false;
+		slot->owner = owner;
+		list_add(&slot->node, &ent->shared);
 	}
-	for (i = 0; i < GB_ERES_MAX_SHARED; i++) {
-		if (ent->shared[i].count == 0) {
-			ent->shared[i].owner = owner;
-			ent->shared[i].count = delta;
-			ent->total_shared += delta;
-			return true;
-		}
-	}
+	slot->count += delta;
 	ent->total_shared += delta;
-	return false;
+	return true;
+}
+
+static void gb_eres_drop_reader(struct gb_eresource_entry *ent,
+			       struct gb_eres_shared_slot *slot)
+{
+	list_del(&slot->node);
+	ent->total_shared -= slot->count;
+	slot->count = 0;
+	if (slot != &ent->first_reader)
+		kfree(slot);
+}
+
+static void gb_eres_clear_readers(struct gb_eresource_entry *ent)
+{
+	struct gb_eres_shared_slot *slot, *tmp;
+
+	list_for_each_entry_safe(slot, tmp, &ent->shared, node)
+		gb_eres_drop_reader(ent, slot);
+}
+
+static bool gb_eres_abort_wait(void)
+{
+	return (current->flags & PF_KTHREAD) &&
+	       (gb_w32_current_frame_aborted() || kthread_should_stop() || gb_ke_is_unloading());
+}
+
+void gb_eres_wake_waiters(void)
+{
+	struct gb_eresource_entry *ent;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_eres_lock, flags);
+	list_for_each_entry(ent, &gb_eresources, list)
+		wake_up_all(&ent->wq);
+	spin_unlock_irqrestore(&gb_eres_lock, flags);
 }
 
 static bool gb_eres_can_excl(struct gb_eresource_entry *ent)
@@ -3219,8 +3249,7 @@ static NTSTATUS NTAPI nt_ExReinitializeResourceLite(PERESOURCE res)
 	ent->excl_owner = 0;
 	ent->excl_task = NULL;
 	ent->excl_depth = 0;
-	ent->total_shared = 0;
-	memset(ent->shared, 0, sizeof(ent->shared));
+	gb_eres_clear_readers(ent);
 	spin_unlock_irqrestore(&ent->lock, flags);
 	wake_up_all(&ent->wq);
 	return STATUS_SUCCESS;
@@ -3256,14 +3285,20 @@ static BOOLEAN NTAPI nt_ExAcquireResourceExclusiveLite(PERESOURCE res, BOOLEAN w
 		ent->waiters_excl++;
 		spin_unlock_irqrestore(&ent->lock, flags);
 
-		rc = wait_event_killable_timeout(ent->wq, gb_eres_can_excl(ent),
+		rc = wait_event_killable_timeout(ent->wq,
+						 gb_eres_abort_wait() || gb_eres_can_excl(ent),
 						 msecs_to_jiffies(5000));
 
 		spin_lock_irqsave(&ent->lock, flags);
 		if (ent->waiters_excl > 0)
 			ent->waiters_excl--;
-		if (rc == -ERESTARTSYS) {
+		if (rc < 0 || gb_eres_abort_wait()) {
+			bool wake = !ent->waiters_excl && ent->waiters_shared;
+
 			spin_unlock_irqrestore(&ent->lock, flags);
+			if (wake)
+				wake_up_all(&ent->wq);
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 			return 0;
 		}
 		if (rc == 0 && (ent->excl_depth > 0 || ent->total_shared > 0)) {
@@ -3322,14 +3357,16 @@ static BOOLEAN gb_eres_acquire_shared(PERESOURCE res, BOOLEAN wait, bool wait_fo
 		spin_unlock_irqrestore(&ent->lock, flags);
 
 		rc = wait_event_killable_timeout(ent->wq,
+						 gb_eres_abort_wait() ||
 						 gb_eres_can_shared(ent, wait_for_excl),
 						 msecs_to_jiffies(5000));
 
 		spin_lock_irqsave(&ent->lock, flags);
 		if (ent->waiters_shared > 0)
 			ent->waiters_shared--;
-		if (rc == -ERESTARTSYS) {
+		if (rc < 0 || gb_eres_abort_wait()) {
 			spin_unlock_irqrestore(&ent->lock, flags);
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 			return 0;
 		}
 		if (rc == 0 && ent->excl_depth > 0) {
@@ -3340,7 +3377,10 @@ static BOOLEAN gb_eres_acquire_shared(PERESOURCE res, BOOLEAN wait, bool wait_fo
 				ent->excl_depth);
 		}
 	}
-	gb_eres_add_shared_locked(ent, me, 1);
+	if (!gb_eres_add_shared_locked(ent, me, 1)) {
+		spin_unlock_irqrestore(&ent->lock, flags);
+		return 0;
+	}
 	res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
 	spin_unlock_irqrestore(&ent->lock, flags);
 	return 1;
@@ -3385,26 +3425,14 @@ static void NTAPI nt_ExReleaseResourceForThreadLite(PERESOURCE res, ULONG_PTR th
 			wake = true;
 		}
 	} else if ((slot = gb_eres_find_shared_locked(ent, owner)) != NULL) {
-		slot->count--;
-		if (slot->count == 0)
-			slot->owner = 0;
-		if (ent->total_shared > 0)
+		if (slot->count == 1)
+			gb_eres_drop_reader(ent, slot);
+		else {
+			slot->count--;
 			ent->total_shared--;
-		if (ent->total_shared == 0)
-			wake = true;
-	} else if (ent->total_shared > 0) {
-		/* Overflow shared slot (more than GB_ERES_MAX_SHARED readers) */
-		ent->total_shared--;
-		if (ent->total_shared == 0)
-			wake = true;
-	} else if (thread_id != 0 && ent->excl_depth > 0) {
-		/* Owner pointer mismatch on cross-thread release */
-		ent->excl_depth--;
-		if (ent->excl_depth == 0) {
-			ent->excl_owner = 0;
-			ent->excl_task = NULL;
-			wake = true;
 		}
+		if (ent->total_shared == 0)
+			wake = true;
 	} else {
 		pr_debug("glassbone: ERESOURCE %p release while unlocked (owner=%#llx pid=%d)\n",
 			 res, owner, current->pid);
@@ -3441,8 +3469,17 @@ static void NTAPI nt_ExSetResourceOwnerPointerEx(PERESOURCE res, PVOID owner_ptr
 	spin_lock_irqsave(&ent->lock, flags);
 	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
 		ent->excl_owner = dst;
+		ent->excl_task = NULL;
 	} else if ((slot = gb_eres_find_shared_locked(ent, me)) != NULL) {
-		slot->owner = dst;
+		struct gb_eres_shared_slot *other = gb_eres_find_shared_locked(ent, dst);
+
+		if (other && other != slot) {
+			other->count += slot->count;
+			slot->count = 0;
+			gb_eres_drop_reader(ent, slot);
+		} else {
+			slot->owner = dst;
+		}
 	}
 	spin_unlock_irqrestore(&ent->lock, flags);
 }
@@ -3495,7 +3532,7 @@ static void gb_eres_release_for_task(struct task_struct *task)
 	me = gb_eres_current_owner();
 	spin_lock_irqsave(&gb_eres_lock, flags);
 	list_for_each_entry(ent, &gb_eresources, list) {
-		bool wake = false;
+		bool changed = false;
 
 		spin_lock_irqsave(&ent->lock, eflags);
 		if (ent->excl_depth > 0 &&
@@ -3503,26 +3540,20 @@ static void gb_eres_release_for_task(struct task_struct *task)
 			ent->excl_depth = 0;
 			ent->excl_owner = 0;
 			ent->excl_task = NULL;
-			wake = true;
+			changed = true;
 		}
 		{
 			struct gb_eres_shared_slot *slot = gb_eres_find_shared_locked(ent, me);
 
 			if (slot) {
-				if (ent->total_shared >= slot->count)
-					ent->total_shared -= slot->count;
-				else
-					ent->total_shared = 0;
-				slot->count = 0;
-				slot->owner = 0;
-				if (ent->total_shared == 0)
-					wake = true;
+				gb_eres_drop_reader(ent, slot);
+				changed = true;
 			}
 		}
-		if (ent->res)
+		if (changed && ent->res)
 			ent->res->ActiveCount = (SHORT)(ent->excl_depth + ent->total_shared);
 		spin_unlock_irqrestore(&ent->lock, eflags);
-		if (wake)
+		if (changed)
 			wake_up_all(&ent->wq);
 	}
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
@@ -3546,6 +3577,7 @@ static NTSTATUS NTAPI nt_ExDeleteResourceLite(PERESOURCE res)
 		if (ent->res == res) {
 			list_del(&ent->list);
 			spin_unlock_irqrestore(&gb_eres_lock, flags);
+			gb_eres_clear_readers(ent);
 			kfree(ent);
 			return STATUS_SUCCESS;
 		}
@@ -14971,10 +15003,14 @@ static void NTAPI nt_ExConvertExclusiveToSharedLite(PVOID res)
 	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
 		u32 depth = ent->excl_depth;
 
+		/* Conversion from exclusive always has the inline slot available. */
+		if (WARN_ON_ONCE(!gb_eres_add_shared_locked(ent, me, depth))) {
+			spin_unlock_irqrestore(&ent->lock, flags);
+			return;
+		}
 		ent->excl_depth = 0;
 		ent->excl_owner = 0;
 		ent->excl_task = NULL;
-		gb_eres_add_shared_locked(ent, me, depth);
 		((PERESOURCE)res)->ActiveCount = (SHORT)ent->total_shared;
 		wake = true;
 	}
@@ -21896,6 +21932,7 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	list_for_each_entry_safe(er, er_tmp, &gb_eresources, list) {
 		if (er->owner == drv) {
 			list_del(&er->list);
+			gb_eres_clear_readers(er);
 			kfree(er);
 		}
 	}
