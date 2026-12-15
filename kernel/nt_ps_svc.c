@@ -24,6 +24,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_scheduler.h"
 #include "nt_ob.h"
 #include "nt_section.h"
 #include "nt_alpc.h"
@@ -41,6 +42,7 @@
 #define GB_PROCESS_QUERY_LIMITED   0x00001000U
 #define GB_PROCESS_SET_LIMITED     0x00002000U
 #define GB_SE_INCREASE_BASE_PRIORITY 14U
+#define GB_SE_DEBUG_PRIVILEGE     20U
 #define GB_PROCESS_VM_OPERATION   0x00000008U
 #define GB_PROCESS_VM_READ        0x00000010U
 #define GB_PROCESS_VM_WRITE       0x00000020U
@@ -48,6 +50,7 @@
 #define GB_THREAD_ALL_ACCESS      0x001FFFFFU
 #define GB_THREAD_TERMINATE       0x00000001U
 #define GB_THREAD_SUSPEND_RESUME  0x00000002U
+#define GB_THREAD_SET_INFO        0x00000020U
 #define GB_THREAD_QUERY_INFO      0x00000040U
 #define GB_THREAD_SET_LIMITED     0x00000400U
 #define GB_THREAD_QUERY_LIMITED   0x00000800U
@@ -97,7 +100,23 @@
 #define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
 #define GB_PROC_INFO_SUBSYSTEM           75U
 #define GB_PROC_INFO_SEQUENCE_NUMBER     92U
-#define GB_PROC_INFO_PRIORITY_CLASS_EX   108U
+#define GB_PROC_INFO_PRIORITY_CLASS_EX       108U
+#define GB_PROC_INFO_MEMBERSHIP              109U
+#define GB_PROC_INFO_EFFECTIVE_IO_PRIORITY   110U
+#define GB_PROC_INFO_EFFECTIVE_PAGE_PRIORITY 111U
+#define GB_PROC_INFO_SCHEDULER_SHARED_DATA   112U
+
+/* Verified IO_PRIORITY_HINT and MEMORY_PRIORITY_* bounds. */
+#define GB_IO_PRIORITY_NORMAL                2U
+#define GB_IO_PRIORITY_HIGH                  3U
+#define GB_MEMORY_PRIORITY_VERY_LOW          1U
+#define GB_MEMORY_PRIORITY_NORMAL            5U
+
+/* ProcessExecuteFlags (MEM_EXECUTE_OPTION_*) bitmask. */
+#define GB_MEM_EXECUTE_OPTION_DISABLE        0x01U
+#define GB_MEM_EXECUTE_OPTION_ENABLE         0x02U
+#define GB_MEM_EXECUTE_OPTION_PERMANENT      0x08U
+#define GB_MEM_EXECUTE_OPTION_VALID_MASK     0x7FU
 
 struct gb_process_priority_ex_u {
 	u16 valid;
@@ -120,6 +139,7 @@ static_assert(sizeof(struct gb_process_priority_ex_u) == 4);
 #define GB_THRD_INFO_HIDE_FROM_DEBUGGER  17U
 #define GB_THRD_INFO_SUSPEND_COUNT       35U
 #define GB_THRD_INFO_NAME                38U
+#define GB_THRD_INFO_SCHEDULER_SLOT      57U
 
 #define GB_ETHREAD_CROSS_TERMINATED      BIT(0)
 #define GB_ETHREAD_CROSS_HIDE_FROM_DBG   BIT(2)
@@ -1009,9 +1029,25 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	case GB_PROC_INFO_HANDLE_COUNT: {
-		u32 count = gb_ob_process_handle_count(proc);
+		u32 count;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		count = gb_ob_process_handle_count(proc);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &count, sizeof(count));
+		break;
+	}
+	case GB_PROC_INFO_AFFINITY_MASK: {
+		u64 mask;
+
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		mask = gb_ps_default_affinity();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &mask, sizeof(mask));
 		break;
 	}
 	case GB_PROC_INFO_SESSION: {
@@ -1034,18 +1070,28 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	case GB_PROC_INFO_CONSOLE_HOST_PROCESS: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u64 owner = (attrs && READ_ONCE(attrs->console_host_set)) ?
+		u64 owner;
+
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		owner = (attrs && READ_ONCE(attrs->console_host_set)) ?
 			READ_ONCE(attrs->console_host_process) :
 			READ_ONCE(*(u64 *)gb_ps_field(proc,
 				  l->eprocess_inherited_from_unique_process_id));
-
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &owner, sizeof(owner));
 		break;
 	}
 	case GB_PROC_INFO_DEFAULT_HARD_ERROR: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 mode = attrs ? READ_ONCE(attrs->default_hard_error_mode) : 0;
+		u32 mode;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		mode = attrs ? READ_ONCE(attrs->default_hard_error_mode) : 0;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &mode, sizeof(mode));
 		break;
 	}
@@ -1062,47 +1108,91 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	case GB_PROC_INFO_PRIORITY_CLASS_EX: /* Set only. */
+	case GB_PROC_INFO_SCHEDULER_SHARED_DATA: /* Set only (Win11 24H2). */
 		st = STATUS_INVALID_INFO_CLASS;
 		break;
+	case GB_PROC_INFO_MEMBERSHIP: {
+		u32 server_silo_id = 0;
+
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr,
+					  &server_silo_id, sizeof(server_silo_id));
+		break;
+	}
 	case GB_PROC_INFO_WX86: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 wx = attrs ? READ_ONCE(attrs->wx86_flags) : 0;
+		u32 wx;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		wx = attrs ? READ_ONCE(attrs->wx86_flags) : 0;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &wx, sizeof(wx));
 		break;
 	}
 	case GB_PROC_INFO_PRIORITY_BOOST: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 boost = attrs ? READ_ONCE(attrs->priority_boost_disabled) : 0;
+		u32 boost;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		boost = attrs ? READ_ONCE(attrs->priority_boost_disabled) : 0;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &boost, sizeof(boost));
 		break;
 	}
 	case GB_PROC_INFO_BREAK_ON_TERM: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 brk = attrs ? READ_ONCE(attrs->break_on_termination) : 0;
+		u32 brk;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		brk = attrs ? READ_ONCE(attrs->break_on_termination) : 0;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &brk, sizeof(brk));
 		break;
 	}
-	case GB_PROC_INFO_IO_PRIORITY: {
+	case GB_PROC_INFO_IO_PRIORITY:
+	case GB_PROC_INFO_EFFECTIVE_IO_PRIORITY: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 iop = attrs ? READ_ONCE(attrs->io_priority) : 2;
+		u32 iop;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		iop = attrs ? READ_ONCE(attrs->io_priority) : GB_IO_PRIORITY_NORMAL;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &iop, sizeof(iop));
 		break;
 	}
 	case GB_PROC_INFO_EXECUTE_FLAGS: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 ex = attrs ? READ_ONCE(attrs->execute_flags) : 0x32;
+		u32 ex;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		ex = attrs ? READ_ONCE(attrs->execute_flags) : 0x32;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &ex, sizeof(ex));
 		break;
 	}
-	case GB_PROC_INFO_PAGE_PRIORITY: {
+	case GB_PROC_INFO_PAGE_PRIORITY:
+	case GB_PROC_INFO_EFFECTIVE_PAGE_PRIORITY: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
-		u32 pp = attrs ? READ_ONCE(attrs->page_priority) : 5;
+		u32 pp;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		pp = attrs ? READ_ONCE(attrs->page_priority) : GB_MEMORY_PRIORITY_NORMAL;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pp, sizeof(pp));
 		break;
 	}
@@ -1113,8 +1203,14 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	case GB_PROC_INFO_RAISE_UM_EXCEPTION:
 	case GB_PROC_INFO_DEBUG_FLAGS: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 required = info_class == GB_PROC_INFO_DEBUG_FLAGS ?
+			GB_PROCESS_QUERY : GB_PROCESS_QUERY_LIMITED;
 		u32 flags;
 
+		if (!(granted & required)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
 		if (!attrs) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 			break;
@@ -1139,20 +1235,34 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			gb_ps_query_image_info(proc, buf_ptr, buf_len, ret_ptr) : STATUS_ACCESS_DENIED;
 		break;
 	case GB_PROC_INFO_PROTECTION: {
-		u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, l->eprocess_protection));
+		u8 prot;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		prot = READ_ONCE(*(u8 *)gb_ps_field(proc, l->eprocess_protection));
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &prot, sizeof(prot));
 		break;
 	}
 	case GB_PROC_INFO_SUBSYSTEM: {
 		u32 subsys = 1; /* SubsystemInformationTypeWin32 */
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &subsys, sizeof(subsys));
 		break;
 	}
 	case GB_PROC_INFO_SEQUENCE_NUMBER: {
-		u64 seq = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number));
+		u64 seq;
 
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		seq = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number));
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &seq, sizeof(seq));
 		break;
 	}
@@ -1618,6 +1728,75 @@ out:
 	return st;
 }
 
+static NTSTATUS gb_ps_set_io_priority(PEPROCESS proc, struct gb_ps_proc_attrs *attrs,
+				      ACCESS_MASK granted, u64 buf_ptr, u32 buf_len)
+{
+	u32 iop = 0;
+
+	if (buf_len != sizeof(iop))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!(granted & GB_PROCESS_SET_INFORMATION))
+		return STATUS_ACCESS_DENIED;
+	if (!buf_ptr || copy_from_user(&iop, (const void __user *)(uintptr_t)buf_ptr, sizeof(iop)))
+		return STATUS_ACCESS_VIOLATION;
+	if (iop > GB_IO_PRIORITY_HIGH)
+		return STATUS_INVALID_PARAMETER;
+	if (iop == GB_IO_PRIORITY_HIGH &&
+	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode))
+		return STATUS_PRIVILEGE_NOT_HELD;
+	if (!attrs || gb_ps_signaled(proc))
+		return STATUS_PROCESS_IS_TERMINATING;
+	WRITE_ONCE(attrs->io_priority, iop);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_set_page_priority(PEPROCESS proc, struct gb_ps_proc_attrs *attrs,
+					ACCESS_MASK granted, u64 buf_ptr, u32 buf_len)
+{
+	u32 pp = 0;
+
+	if (buf_len != sizeof(pp))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!(granted & GB_PROCESS_SET_INFORMATION))
+		return STATUS_ACCESS_DENIED;
+	if (!buf_ptr || copy_from_user(&pp, (const void __user *)(uintptr_t)buf_ptr, sizeof(pp)))
+		return STATUS_ACCESS_VIOLATION;
+	if (pp < GB_MEMORY_PRIORITY_VERY_LOW || pp > GB_MEMORY_PRIORITY_NORMAL)
+		return STATUS_INVALID_PARAMETER;
+	if (!attrs || gb_ps_signaled(proc))
+		return STATUS_PROCESS_IS_TERMINATING;
+	WRITE_ONCE(attrs->page_priority, pp);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_set_execute_flags(PEPROCESS proc, struct gb_ps_proc_attrs *attrs,
+					ACCESS_MASK granted, u64 buf_ptr, u32 buf_len)
+{
+	u32 ex = 0;
+
+	if (buf_len != sizeof(ex))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!(granted & GB_PROCESS_SET_INFORMATION) ||
+	    proc != gb_ps_thread_process(gb_ps_current_thread()))
+		return STATUS_ACCESS_DENIED;
+	if (!buf_ptr || copy_from_user(&ex, (const void __user *)(uintptr_t)buf_ptr, sizeof(ex)))
+		return STATUS_ACCESS_VIOLATION;
+	if ((ex & ~GB_MEM_EXECUTE_OPTION_VALID_MASK) ||
+	    ((ex & (GB_MEM_EXECUTE_OPTION_DISABLE | GB_MEM_EXECUTE_OPTION_ENABLE)) ==
+	     (GB_MEM_EXECUTE_OPTION_DISABLE | GB_MEM_EXECUTE_OPTION_ENABLE)))
+		return STATUS_INVALID_PARAMETER;
+	if (!attrs || gb_ps_signaled(proc))
+		return STATUS_PROCESS_IS_TERMINATING;
+	for (;;) {
+		u32 cur = READ_ONCE(attrs->execute_flags);
+
+		if (cur & GB_MEM_EXECUTE_OPTION_PERMANENT)
+			return STATUS_ACCESS_DENIED;
+		if (cmpxchg(&attrs->execute_flags, cur, ex) == cur)
+			return STATUS_SUCCESS;
+	}
+}
+
 /* NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG) */
 NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 {
@@ -1700,13 +1879,16 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 
 		if (buf_len != sizeof(mode)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
 		} else if (!buf_ptr ||
 			   copy_from_user(&mode, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(mode))) {
 			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->default_hard_error_mode, mode);
+			WRITE_ONCE(attrs->default_hard_error_mode, mode);
 			st = STATUS_SUCCESS;
 		}
 		break;
@@ -1721,13 +1903,16 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 
 		if (buf_len != sizeof(wx)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
 		} else if (!buf_ptr ||
 			   copy_from_user(&wx, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(wx))) {
 			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->wx86_flags, wx);
+			WRITE_ONCE(attrs->wx86_flags, wx);
 			st = STATUS_SUCCESS;
 		}
 		break;
@@ -1737,13 +1922,16 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 
 		if (buf_len != sizeof(boost)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
 		} else if (!buf_ptr ||
 			   copy_from_user(&boost, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(boost))) {
 			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->priority_boost_disabled, boost ? 1U : 0U);
+			WRITE_ONCE(attrs->priority_boost_disabled, boost ? 1U : 0U);
 			st = STATUS_SUCCESS;
 		}
 		break;
@@ -1753,79 +1941,47 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 
 		if (buf_len != sizeof(brk)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
+		} else if (!gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, UserMode)) {
+			st = STATUS_PRIVILEGE_NOT_HELD;
 		} else if (!buf_ptr ||
 			   copy_from_user(&brk, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(brk))) {
 			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->break_on_termination, brk ? 1U : 0U);
+			WRITE_ONCE(attrs->break_on_termination, brk ? 1U : 0U);
 			st = STATUS_SUCCESS;
 		}
 		break;
 	}
-	case GB_PROC_INFO_IO_PRIORITY: {
-		u32 iop = 0;
-
-		if (buf_len != sizeof(iop)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-		} else if (!buf_ptr ||
-			   copy_from_user(&iop, (const void __user *)(uintptr_t)buf_ptr,
-					  sizeof(iop))) {
-			st = STATUS_ACCESS_VIOLATION;
-		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->io_priority, iop);
-			st = STATUS_SUCCESS;
-		}
+	case GB_PROC_INFO_IO_PRIORITY:
+		st = gb_ps_set_io_priority(proc, attrs, granted, buf_ptr, buf_len);
 		break;
-	}
-	case GB_PROC_INFO_EXECUTE_FLAGS: {
-		u32 ex = 0;
-
-		if (buf_len != sizeof(ex)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-		} else if (!buf_ptr ||
-			   copy_from_user(&ex, (const void __user *)(uintptr_t)buf_ptr,
-					  sizeof(ex))) {
-			st = STATUS_ACCESS_VIOLATION;
-		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->execute_flags, ex);
-			st = STATUS_SUCCESS;
-		}
+	case GB_PROC_INFO_EXECUTE_FLAGS:
+		st = gb_ps_set_execute_flags(proc, attrs, granted, buf_ptr, buf_len);
 		break;
-	}
-	case GB_PROC_INFO_PAGE_PRIORITY: {
-		u32 pp = 0;
-
-		if (buf_len != sizeof(pp)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-		} else if (!buf_ptr ||
-			   copy_from_user(&pp, (const void __user *)(uintptr_t)buf_ptr,
-					  sizeof(pp))) {
-			st = STATUS_ACCESS_VIOLATION;
-		} else {
-			if (attrs)
-				WRITE_ONCE(attrs->page_priority, pp);
-			st = STATUS_SUCCESS;
-		}
+	case GB_PROC_INFO_PAGE_PRIORITY:
+		st = gb_ps_set_page_priority(proc, attrs, granted, buf_ptr, buf_len);
 		break;
-	}
 	case GB_PROC_INFO_CONSOLE_HOST_PROCESS: {
 		u64 host = 0;
 
 		if (buf_len != sizeof(host)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
 		} else if (!buf_ptr ||
 			   copy_from_user(&host, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(host))) {
 			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
-			if (attrs) {
-				WRITE_ONCE(attrs->console_host_process, host);
-				WRITE_ONCE(attrs->console_host_set, true);
-			}
+			WRITE_ONCE(attrs->console_host_process, host);
+			WRITE_ONCE(attrs->console_host_set, true);
 			st = STATUS_SUCCESS;
 		}
 		break;
@@ -1839,11 +1995,15 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_INFO_LENGTH_MISMATCH;
 			break;
 		}
-		if (get_user(value, (u32 __user *)(uintptr_t)buf_ptr)) {
+		if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (!buf_ptr || get_user(value, (u32 __user *)(uintptr_t)buf_ptr)) {
 			st = STATUS_ACCESS_VIOLATION;
 			break;
 		}
-		if (!attrs) {
+		if (!attrs || gb_ps_signaled(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 			break;
 		}
@@ -1860,6 +2020,22 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		st = STATUS_SUCCESS;
 		break;
 	}
+	case GB_PROC_INFO_MEMBERSHIP:
+	case GB_PROC_INFO_EFFECTIVE_IO_PRIORITY:
+	case GB_PROC_INFO_EFFECTIVE_PAGE_PRIORITY:
+		/* Query only. */
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	case GB_PROC_INFO_SCHEDULER_SHARED_DATA:
+		if (buf_len != sizeof(HANDLE))
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (!(granted & GB_PROCESS_SET_INFORMATION))
+			st = STATUS_ACCESS_DENIED;
+		else if (!attrs || gb_ps_signaled(proc))
+			st = STATUS_PROCESS_IS_TERMINATING;
+		else
+			st = gb_scheduler_create(proc, buf_ptr);
+		break;
 	default:
 		st = STATUS_NOT_IMPLEMENTED;
 		break;
@@ -1926,6 +2102,15 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		return st;
 
 	switch (info_class) {
+	case GB_THRD_INFO_SCHEDULER_SLOT: {
+		u64 address = 0;
+
+		st = granted & GB_THREAD_QUERY_INFO ?
+			gb_scheduler_query(thread, &address) : STATUS_ACCESS_DENIED;
+		if (NT_SUCCESS(st))
+			st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &address, sizeof(address));
+		break;
+	}
 	case GB_THRD_INFO_SUSPEND_COUNT: {
 		u32 count;
 
@@ -2065,6 +2250,7 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 	case GB_THRD_INFO_IDEAL_PROCESSOR:
 	case GB_THRD_INFO_HIDE_FROM_DEBUGGER:
 	case GB_THRD_INFO_NAME:
+	case GB_THRD_INFO_SCHEDULER_SLOT:
 		break;
 	default:
 		return STATUS_NOT_IMPLEMENTED;
@@ -2075,6 +2261,10 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 		return st;
 
 	switch (info_class) {
+	case GB_THRD_INFO_SCHEDULER_SLOT:
+		st = granted & GB_THREAD_SET_INFO ?
+			gb_scheduler_set(thread, info_ptr, len) : STATUS_ACCESS_DENIED;
+		break;
 	case GB_THRD_INFO_IMPERSONATION_TOKEN:
 		st = gb_se_set_thread_impersonation_token(thread, info_ptr, len);
 		break;

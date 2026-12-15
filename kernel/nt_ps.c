@@ -39,6 +39,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_scheduler.h"
 #include "nt_child.h"
 #include "nt_ke.h"
 #include "win_fpu.h"
@@ -2199,6 +2200,7 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 #endif
 		}
 	} else {
+		gb_scheduler_thread_exit((PETHREAD)obj->body);
 		gb_ps_finish_thread_locked(obj);
 		gb_ps_list_remove(gb_ps_at(obj, L.ethread_thread_list_entry));
 		(*(u32 *)gb_ps_at(obj->process, L.eprocess_active_threads))--;
@@ -2748,11 +2750,17 @@ int gb_ps_types_init(void)
 		gb_ps_process_type = NULL;
 		return -ENOMEM;
 	}
+	if (gb_scheduler_init()) {
+		gb_ps_thread_type = NULL;
+		gb_ps_process_type = NULL;
+		return -ENOMEM;
+	}
 	return 0;
 }
 
 void gb_ps_types_exit(void)
 {
+	gb_scheduler_exit();
 	gb_ps_thread_type = NULL;
 	gb_ps_process_type = NULL;
 }

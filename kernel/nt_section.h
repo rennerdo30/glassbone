@@ -14,6 +14,7 @@ struct task_struct;
 
 extern POBJECT_TYPE gb_mm_section_object_type;
 
+struct file *gb_sec_shmem_setup(const char *name, loff_t size);
 int gb_section_init(void);
 void gb_section_exit(void);
 

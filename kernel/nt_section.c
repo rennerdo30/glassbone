@@ -45,21 +45,22 @@
 #include <asm/unaligned.h>
 #endif
 
+#include "nt_section.h"
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-static inline struct file *gb_sec_shmem_setup(const char *name, loff_t size)
+struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 {
 	vma_flags_t flags = { };
 
 	return shmem_file_setup(name, size, flags);
 }
 #else
-static inline struct file *gb_sec_shmem_setup(const char *name, loff_t size)
+struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 {
 	return shmem_file_setup(name, size, 0);
 }
 #endif
 
-#include "nt_section.h"
 #include "nt_exports.h"
 #include "nt_file.h"
 #include "nt_ob.h"
