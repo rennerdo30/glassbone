@@ -217,6 +217,8 @@ void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done);
 
 /* Per-process primary token and per-thread impersonation token (referenced Token objects). */
 PVOID gb_ps_get_primary_token(PEPROCESS process);
+NTSTATUS gb_ps_assign_exception_port(PEPROCESS process, PVOID port, u32 state_flags);
+PVOID gb_ps_reference_exception_port(PEPROCESS process, u32 *state_flags);
 bool  gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token);
 void  gb_ps_set_primary_token(PEPROCESS process, PVOID token);
 PVOID gb_ps_get_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
@@ -265,6 +267,10 @@ struct gb_ps_proc_attrs {
 	u32 page_priority;
 	u64 console_host_process;
 	bool console_host_set;
+	bool subsystem_process;
+	u32 debug_flags;
+	u32 handle_checking;
+	u32 raise_um_exception;
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 

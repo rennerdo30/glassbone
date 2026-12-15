@@ -34,6 +34,7 @@
 #include "nt_services.h"
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_section.h"
 #include "nt_exports.h"
 #include "driver_host.h"
 
@@ -119,6 +120,8 @@ struct gb_ob_object {
 struct gb_ob_dir {                /* body of a Directory */
 	struct list_head     entries;
 	struct gb_ob_object *shadow;
+	u32 session_id;         /* U32_MAX until associated by the session owner */
+	bool session_bound;    /* ObjectSessionObjectInformation is one-shot */
 };
 
 struct gb_ob_symlink {            /* body of a SymbolicLink */
@@ -547,6 +550,19 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 				const WCHAR *leaf, size_t chars)
 {
 	unsigned long flags;
+	bool restrict_session = false;
+	u32 session = U32_MAX;
+
+	/* Creating a section or symbolic link in a different session's namespace
+	 * needs SeCreateGlobalPrivilege. Opening an existing name does not.
+	 * Resolve the token before entering the namespace spinlock.
+	 */
+	if (!(o->attributes & GB_OBJ_KERNEL_HANDLE) &&
+		(gb_ob_rec(o)->body == gb_mm_section_object_type ||
+		 gb_ob_rec(o)->body == gb_ob_symlink_type)) {
+		session = gb_ps_process_session_id(gb_ps_current_process());
+		restrict_session = session && !gb_se_single_privilege_check(30, UserMode);
+	}
 
 	o->name_buf = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
 	if (!o->name_buf)
@@ -561,6 +577,21 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 	if (gb_ob_dir_find_local_locked(dir, leaf, chars, gb_ob_type_case_insensitive(o))) {
 		spin_unlock_irqrestore(&gb_ob_lock, flags);
 		return STATUS_OBJECT_NAME_COLLISION;
+	}
+	if (restrict_session) {
+		struct gb_ob_object *ancestor;
+
+		for (ancestor = dir; ancestor; ancestor = ancestor->parent) {
+			struct gb_ob_dir *d = (struct gb_ob_dir *)ancestor->body;
+
+			if (d->session_id == U32_MAX)
+				continue;
+			if (d->session_id != session) {
+				spin_unlock_irqrestore(&gb_ob_lock, flags);
+				return STATUS_PRIVILEGE_NOT_HELD;
+			}
+			break;
+		}
 	}
 	o->name_info.Directory = dir->body;
 	o->parent = dir;
@@ -1770,7 +1801,10 @@ NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, si
 
 static void gb_ob_dir_init(PVOID body)
 {
-	INIT_LIST_HEAD(&((struct gb_ob_dir *)body)->entries);
+	struct gb_ob_dir *dir = body;
+
+	INIT_LIST_HEAD(&dir->entries);
+	dir->session_id = U32_MAX;
 }
 
 /* Creates a permanent kernel directory, e.g. "\Device". */
@@ -2628,9 +2662,50 @@ static NTSTATUS gb_ob_handle_flags(const u64 *a, bool set)
 	return st;
 }
 
+/* Directory association is keyed by the caller's kernel session. No
+ * user-supplied pointer or numeric session identifier is accepted.
+ */
+static NTSTATUS gb_ob_set_directory_session(HANDLE handle, bool bind)
+{
+	struct gb_ob_dir *dir;
+	unsigned long flags;
+	PVOID body;
+	NTSTATUS st;
+	u32 session;
+
+	if (gb_ob_is_kernel_handle(handle))
+		return STATUS_INVALID_HANDLE;
+	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+		return STATUS_PRIVILEGE_NOT_HELD;
+	st = gb_ob_reference_by_handle(handle, gb_ob_directory_type, &body, NULL);
+	if (st)
+		return st;
+	session = gb_ps_process_session_id(gb_ps_current_process());
+	dir = body;
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	if (session == U32_MAX || (bind && dir->session_id != U32_MAX) ||
+		(dir->session_bound && dir->session_id != session)) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		dir->session_id = session;
+		dir->session_bound |= bind;
+	}
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	gb_ob_dereference(body);
+	return st;
+}
+
 NTSTATUS gb_svc_NtSetInformationObject(const u64 *a)
 {
-	return gb_ob_handle_flags(a, true);
+	switch ((u32)a[1]) {
+	case 5: /* ObjectSessionInformation */
+	case 6: /* ObjectSessionObjectInformation */
+		if ((u32)a[3] != 0)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		return gb_ob_set_directory_session((HANDLE)(uintptr_t)a[0], (u32)a[1] == 6);
+	default:
+		return gb_ob_handle_flags(a, true);
+	}
 }
 
 /*

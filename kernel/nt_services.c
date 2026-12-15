@@ -206,6 +206,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtSetInformationObject",      gb_svc_NtSetInformationObject },
 	{ "NtInitializeRegistry",        gb_svc_NtInitializeRegistry },
 	{ "NtSetSystemInformation",      gb_svc_NtSetSystemInformation },
+	{ "NtRaiseHardError",            gb_svc_NtRaiseHardError },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)

@@ -290,8 +290,23 @@ int main(void)
 		st = svc_call(s_q_proc, h, 36, (uint64_t)(uintptr_t)&cookie1, sizeof(cookie1), 0, 0);
 		st = svc_call(s_q_proc, h, 36, (uint64_t)(uintptr_t)&cookie2, sizeof(cookie2), 0, 0);
 		CHECK(st == STATUS_SUCCESS && cookie1 != 0 && cookie1 == cookie2, "ProcessCookie stable");
-		st = svc_call(s_q_proc, h, 64, (uint64_t)(uintptr_t)&subsys, sizeof(subsys), 0, 0);
+		st = svc_call(s_q_proc, h, 75, (uint64_t)(uintptr_t)&subsys, sizeof(subsys), 0, 0);
 		CHECK(st == STATUS_SUCCESS && subsys == 1, "ProcessSubsystemInformation == 1");
+		uint32_t set_info = svc_lookup("NtSetInformationProcess");
+		uint32_t enable = 1, prior = 0, invalid = 2;
+		uint64_t port = 0;
+		st = svc_call(set_info, h, 8, (uintptr_t)&port, sizeof(port), 0, 0);
+		CHECK(st == (int32_t)0xC0000061, "ProcessExceptionPort requires SeTcbPrivilege");
+		st = svc_call(set_info, h, 68, 0, 0, 0, 0);
+		CHECK(st == (int32_t)0xC0000061, "ProcessSubsystemProcess requires SeTcbPrivilege");
+		st = svc_call(set_info, h, 54, (uintptr_t)&enable, sizeof(enable), 0, 0);
+		CHECK(st == STATUS_SUCCESS, "ProcessHandleCheckingMode set");
+		st = svc_call(set_info, h, 54, (uintptr_t)&invalid, sizeof(invalid), 0, 0);
+		CHECK(st == (int32_t)0xC000000D, "invalid checking mode rejected");
+		st = svc_call(s_q_proc, h, 54, (uintptr_t)&prior, sizeof(prior), 0, 0);
+		CHECK(st == STATUS_SUCCESS && prior == enable, "checking mode survives rejected update");
+		st = svc_call(set_info, h, 73, (uintptr_t)&enable, sizeof(enable), 0, 0);
+		CHECK(st < 0, "no unsupported process settings silently accepted");
 
 		uint8_t imgbuf[512];
 		memset(imgbuf, 0, sizeof(imgbuf));

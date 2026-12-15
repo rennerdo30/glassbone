@@ -229,6 +229,12 @@ int main(void)
 	}
 	st = create_dir("\\GbTestDir", 0, &dir);
 	check(st == STATUS_SUCCESS && dir >= 0x20000, "NtCreateDirectoryObject gives a process handle");
+	check(service("NtSetInformationObject", dir, 5, 0, 0, 0, 0, 0) == (int32_t)0xC0000061 &&
+		  service("NtSetInformationObject", dir, 6, 0, 0, 0, 0, 0) == (int32_t)0xC0000061,
+		  "directory session binding checks the NT token privilege");
+	check(service("NtSetInformationObject", dir, 5, 1, 4, 0, 0, 0) == (int32_t)0xC0000004 &&
+		  service("NtQueryObject", dir, 5, 0, 0, 0, 0, 0) == (int32_t)0xC0000003,
+		  "directory session binding takes no caller-selected ID and is set-only");
 	st = create_dir("\\gbtestdir", 0, &dup);
 	check(st == STATUS_OBJECT_NAME_COLLISION, "names are case-insensitive and unique");
 	check(handle_kind(dir | 1) == GB_HANDLE_KIND_KERNEL &&

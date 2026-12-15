@@ -24,6 +24,7 @@
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
 #include "nt_ob.h"
+#include "nt_alpc.h"
 #include "nt_se.h"
 #include "nt_services.h"
 
@@ -49,6 +50,7 @@
 #define GB_PROC_INFO_TIMES               4U
 #define GB_PROC_INFO_BASE_PRIORITY       5U
 #define GB_PROC_INFO_DEBUG_PORT          7U
+#define GB_PROC_INFO_EXCEPTION_PORT      8U
 #define GB_PROC_INFO_ACCESS_TOKEN        9U
 #define GB_PROC_INFO_DEFAULT_HARD_ERROR  12U
 #define GB_PROC_INFO_PRIORITY_CLASS      18U
@@ -73,10 +75,10 @@
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_PROTECTION          61U
-#define GB_PROC_INFO_DYNAMIC_FUNC_TABLE  62U
-#define GB_PROC_INFO_SUBSYSTEM           64U
+#define GB_PROC_INFO_HANDLE_CHECKING     54U
+#define GB_PROC_INFO_SUBSYSTEM_PROCESS   68U
 #define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
-#define GB_PROC_INFO_MITIGATION_POLICY   73U
+#define GB_PROC_INFO_SUBSYSTEM           75U
 #define GB_PROC_INFO_SEQUENCE_NUMBER     92U
 
 /* ThreadInformationClass values */
@@ -1048,9 +1050,22 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	case GB_PROC_INFO_DEBUG_OBJECT_HANDLE:
 		st = STATUS_PORT_NOT_SET;
 		break;
+	case GB_PROC_INFO_HANDLE_CHECKING:
+	case GB_PROC_INFO_RAISE_UM_EXCEPTION:
 	case GB_PROC_INFO_DEBUG_FLAGS: {
-		u32 flags = 1; /* PROCESS_DEBUG_INHERIT */
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 flags;
 
+		if (!attrs) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			break;
+		}
+		if (info_class == GB_PROC_INFO_DEBUG_FLAGS)
+			flags = READ_ONCE(attrs->debug_flags);
+		else if (info_class == GB_PROC_INFO_HANDLE_CHECKING)
+			flags = READ_ONCE(attrs->handle_checking);
+		else
+			flags = READ_ONCE(attrs->raise_um_exception);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &flags, sizeof(flags));
 		break;
 	}
@@ -1091,6 +1106,38 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	return st;
 }
 
+/* Both the original single HANDLE and PROCESS_EXCEPTION_PORT are in use. */
+static NTSTATUS gb_ps_set_exception_port(PEPROCESS proc, ACCESS_MASK granted,
+										 u64 address, u32 length)
+{
+	struct {
+		u64 port;
+		u32 flags;
+		u32 pad;
+	} req = { 0 };
+	HANDLE h;
+	PVOID port;
+	NTSTATUS st;
+
+	if (length != sizeof(req.port) && length != sizeof(req))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!(granted & 0x200U)) /* PROCESS_SET_INFORMATION */
+		return STATUS_ACCESS_DENIED;
+	if (!gb_se_single_privilege_check(7, UserMode))
+		return STATUS_PRIVILEGE_NOT_HELD;
+	if (copy_from_user(&req, (const void __user *)(uintptr_t)address, length))
+		return STATUS_ACCESS_VIOLATION;
+	h = (HANDLE)(uintptr_t)req.port;
+	if (!h || gb_ob_is_kernel_handle(h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(h, gb_alpc_port_type, &port, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ps_assign_exception_port(proc, port, req.flags);
+	gb_ob_dereference(port);
+	return st;
+}
+
 /* NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG) */
 NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 {
@@ -1101,15 +1148,33 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 	const struct gb_ps_layout *l = &gb_ps_layout;
 	PEPROCESS proc = NULL;
 	struct gb_ps_proc_attrs *attrs;
+	ACCESS_MASK granted = 0;
 	bool need_deref = false;
 	NTSTATUS st;
 
-	st = gb_ps_resolve_process_handle(proc_h, &proc, NULL, &need_deref);
+	st = gb_ps_resolve_process_handle(proc_h, &proc, &granted, &need_deref);
 	if (!NT_SUCCESS(st))
 		return st;
 
 	attrs = gb_ps_process_attrs(proc);
 	switch (info_class) {
+	case GB_PROC_INFO_EXCEPTION_PORT:
+		st = gb_ps_set_exception_port(proc, granted, buf_ptr, buf_len);
+		break;
+	case GB_PROC_INFO_SUBSYSTEM_PROCESS:
+		if (buf_len)
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (!(granted & 0x200U))
+			st = STATUS_ACCESS_DENIED;
+		else if (!gb_se_single_privilege_check(7, UserMode))
+			st = STATUS_PRIVILEGE_NOT_HELD;
+		else if (!attrs)
+			st = STATUS_PROCESS_IS_TERMINATING;
+		else {
+			WRITE_ONCE(attrs->subsystem_process, true);
+			st = STATUS_SUCCESS;
+		}
+		break;
 	case GB_PROC_INFO_ACCESS_TOKEN:
 		st = gb_se_set_process_access_token(proc, buf_ptr, buf_len);
 		break;
@@ -1280,22 +1345,51 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		}
 		break;
 	}
-	case GB_PROC_INFO_AFFINITY_MASK:
-		st = (buf_len == sizeof(u64)) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+	case GB_PROC_INFO_FOREGROUND: {
+		u8 foreground;
+
+		if (buf_len != sizeof(foreground))
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (get_user(foreground, (u8 __user *)(uintptr_t)buf_ptr))
+			st = STATUS_ACCESS_VIOLATION;
+		else if (!attrs)
+			st = STATUS_PROCESS_IS_TERMINATING;
+		else {
+			WRITE_ONCE(attrs->foreground, !!foreground);
+			st = STATUS_SUCCESS;
+		}
 		break;
-	case GB_PROC_INFO_FOREGROUND:
-		st = (buf_len == sizeof(u8)) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
-		break;
+	}
 	case GB_PROC_INFO_DEBUG_FLAGS:
-	case GB_PROC_INFO_RAISE_UM_EXCEPTION:
-		st = (buf_len == sizeof(u32)) ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
-		break;
-	case GB_PROC_INFO_HANDLE_TRACING:
-	case GB_PROC_INFO_INSTRUMENTATION_CB:
-	case GB_PROC_INFO_DYNAMIC_FUNC_TABLE:
-	case GB_PROC_INFO_MITIGATION_POLICY:
+	case GB_PROC_INFO_HANDLE_CHECKING:
+	case GB_PROC_INFO_RAISE_UM_EXCEPTION: {
+		u32 value;
+
+		if (buf_len != sizeof(value)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (get_user(value, (u32 __user *)(uintptr_t)buf_ptr)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (!attrs) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			break;
+		}
+		if (value > 1 && info_class != GB_PROC_INFO_RAISE_UM_EXCEPTION) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		if (info_class == GB_PROC_INFO_DEBUG_FLAGS)
+			WRITE_ONCE(attrs->debug_flags, value);
+		else if (info_class == GB_PROC_INFO_HANDLE_CHECKING)
+			WRITE_ONCE(attrs->handle_checking, value);
+		else if (value <= 1)
+			WRITE_ONCE(attrs->raise_um_exception, value);
 		st = STATUS_SUCCESS;
 		break;
+	}
 	default:
 		st = STATUS_NOT_IMPLEMENTED;
 		break;

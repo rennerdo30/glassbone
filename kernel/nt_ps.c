@@ -163,6 +163,8 @@ struct gb_ps_object {
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	struct gb_ke_thread  ke;       /* threads: dispatcher state (mutants, active wait, APC) */
+	PVOID                exception_port;
+	u32                  exception_port_flags;
 	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
@@ -263,6 +265,8 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 {
 	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
 
+	if (obj->exception_port)
+		gb_ob_dereference(obj->exception_port);
 	if (obj->primary_token)
 		gb_ob_dereference(obj->primary_token);
 	if (obj->impersonation_token)
@@ -306,6 +310,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 	obj->is_process = process;
 	if (process) {
 		obj->cookie = get_random_u32() | 1U;
+		obj->attrs.debug_flags = 1;
 		obj->attrs.priority_class = 2; /* PROCESS_PRIORITY_CLASS_NORMAL */
 		obj->attrs.io_priority = 2;    /* IoPriorityNormal */
 		obj->attrs.execute_flags = 0x32;
@@ -1214,7 +1219,22 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 		if (linux_tgid > 0)
 			gb_section_on_process_exit((u32)linux_tgid);
 	}
-	gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
+	/* A process handle may outlive the process. Detach the port at
+	 * teardown, not at the last close of that process handle.
+	 */
+	{
+		unsigned long flags;
+		PVOID port;
+
+		spin_lock_irqsave(&gb_ps_lock, flags);
+		port = obj->exception_port;
+		obj->exception_port = NULL;
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		if (port)
+			gb_ob_dereference(port);
+	}
+	if (READ_ONCE(obj->handle_table))
+		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	gb_ps_put(obj);
 }
 
@@ -1256,7 +1276,7 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 	hash_del_rcu(&obj->by_pid);
 	if (obj->is_process) {
 		gb_ps_mark_process_exited(obj);
-		if (READ_ONCE(obj->handle_table)) {
+		if (READ_ONCE(obj->handle_table) || obj->exception_port) {
 			/* Closing handles runs type procedures: in a worker, holding the object */
 			refcount_inc(&obj->refs);
 			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
@@ -1338,6 +1358,51 @@ void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id)
 	if (obj && obj->is_process)
 		WRITE_ONCE(obj->session_id, session_id);
 	rcu_read_unlock();
+}
+
+/* Ports are immutable after assignment, independent of the caller's handle. */
+NTSTATUS gb_ps_assign_exception_port(PEPROCESS process, PVOID port, u32 state_flags)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	NTSTATUS st = STATUS_PROCESS_IS_TERMINATING;
+
+	if (!port || (state_flags & ~7U))
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && obj->pid_hashed) {
+		if (obj->exception_port)
+			st = (NTSTATUS)0xC0000048U; /* STATUS_PORT_ALREADY_SET */
+		else {
+			gb_ob_reference(port);
+			obj->exception_port = port;
+			obj->exception_port_flags = state_flags;
+			st = STATUS_SUCCESS;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
+}
+
+PVOID gb_ps_reference_exception_port(PEPROCESS process, u32 *state_flags)
+{
+	struct gb_ps_object *obj;
+	PVOID port = NULL;
+	unsigned long flags;
+
+	if (state_flags)
+		*state_flags = 0;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && obj->pid_hashed && obj->exception_port) {
+		port = obj->exception_port;
+		gb_ob_reference(port);
+		if (state_flags)
+			*state_flags = obj->exception_port_flags;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return port;
 }
 
 PVOID gb_ps_get_primary_token(PEPROCESS process)

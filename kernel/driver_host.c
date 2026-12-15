@@ -3539,7 +3539,9 @@ NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a)
 	/* No path from an NT user process to arbitrary host module loading.
 	 * Only the privileged host can supply and start the image set.
 	 */
-	return gb_w32_table_ready() ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+	if (!gb_w32_table_ready())
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	return gb_host_ensure_win32k_session(gb_ps_process_session_id(gb_ps_current_process()));
 }
 
 int gb_driver_host_init(void)

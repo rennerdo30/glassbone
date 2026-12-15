@@ -13866,51 +13866,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             0xC000_0225u32 as i32 // STATUS_NOT_FOUND (no WDAC/AppLocker security policy configured)
         }
         "NtRaiseHardError" => {
-            let err_status = args[0] as u32;
-            let nparams = (args[1] as u32).min(8) as usize;
-            let pmask = args[2] as u32;
-            let params = args[3] as *const u64;
-            let mut msg = format!(
-                "[gbexec-nt] NtRaiseHardError(status={err_status:#x}, nparams={nparams}, mask={pmask:#x}"
-            );
-            if !params.is_null() {
-                for i in 0..nparams {
-                    let pv = unsafe { *params.add(i) };
-                    if (pmask & (1u32.wrapping_shl(i as u32))) != 0 && pv > 0x10000 {
-                        let s = read_unicode_string(pv as *const UnicodeString).unwrap_or_default();
-                        msg.push_str(&format!(", p[{i}]='{s}'"));
-                    } else {
-                        msg.push_str(&format!(", p[{i}]={pv:#x}"));
-                    }
-                }
-            }
-            msg.push(')');
-            let _ = writeln!(std::io::stderr(), "{msg}");
-            if crate::runtime::WOW64_MODE.load(Ordering::Relaxed) != 0 {
-                let cpu_area: u64;
-                unsafe {
-                    core::arch::asm!("mov {}, gs:[0x1488]", out(reg) cpu_area, options(nostack, readonly));
-                }
-                if cpu_area > 0x10000 {
-                    let esp32 = unsafe { *((cpu_area as usize + 4 + 0xC4) as *const u32) };
-                    let eip32 = unsafe { *((cpu_area as usize + 4 + 0xB8) as *const u32) };
-                    let mut stk = format!(
-                        "[gbexec-nt] wow64 HardError eip=0x{eip32:x} esp=0x{esp32:x} stk=["
-                    );
-                    if esp32 > 0x10000 {
-                        for k in 0..16usize {
-                            let v = unsafe { *((esp32 as usize + k * 4) as *const u32) };
-                            if k > 0 {
-                                stk.push(',');
-                            }
-                            stk.push_str(&format!("0x{v:x}"));
-                        }
-                    }
-                    stk.push(']');
-                    let _ = writeln!(std::io::stderr(), "{stk}");
-                }
-            }
-            STATUS_SUCCESS
+            // Never decode caller pointers into the host log. The kernel
+            // validates the request and transmits it to the registered port.
+            let _ = writeln!(std::io::stderr(),
+                "[gbexec-nt] NtRaiseHardError(status={:#010x})", args[0] as u32);
+            crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            })
         }
         "NtCreateThreadEx" => {
             let out_h = args[0] as *mut u64;

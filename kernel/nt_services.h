@@ -25,6 +25,7 @@ NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQueryObject(const u64 *a);
+NTSTATUS gb_svc_NtRaiseHardError(const u64 *a);
 NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a);
 NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationObject(const u64 *a);

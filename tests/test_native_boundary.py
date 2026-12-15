@@ -74,6 +74,10 @@ class Architecture(unittest.TestCase):
         nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
         alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
         self.assertTrue("kernel_alpc::try_dispatch" in nt)
+        hard_error = nt.split('"NtRaiseHardError" => {', 1)[1].split('"NtCreateThreadEx" =>', 1)[0]
+        self.assertIn("kernel_service_call", hard_error)
+        self.assertNotIn("STATUS_SUCCESS", hard_error)
+        self.assertNotIn("read_unicode_string", hard_error)
         self.assertFalse("STATUS_OBJECT_NAME_NOT_FOUND" in alpc, "Propagate missing ALPC endpoints")
         self.assertNotRegex(nt, r'"Nt(?:Secure)?ConnectPort"\s*=>\s*nt_')
         loader = (EXEC / "main.rs").read_text(encoding="utf-8")
