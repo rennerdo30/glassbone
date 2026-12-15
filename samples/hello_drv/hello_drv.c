@@ -10,6 +10,7 @@
  *   - IoCreateDevice / IoDeleteDevice / IoCompleteRequest
  *   - Opt-in, caller-only private memory checks via the driver's Zw imports
  *   - Opt-in System process mappings of a driver-owned pagefile section
+ *   - Opt-in checks of the registered caller's image through driver queries
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -40,6 +41,8 @@ DECLSPEC_IMPORT NTSTATUS NTAPI ZwAllocateVirtualMemory(HANDLE process, PVOID *ba
 	ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwQueryVirtualMemory(HANDLE process, PVOID base,
 	ULONG info_class, PVOID info, SIZE_T size, PSIZE_T returned);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwQueryInformationProcess(HANDLE process, ULONG info_class,
+	PVOID info, ULONG size, PULONG returned);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwWriteVirtualMemory(HANDLE process, PVOID base,
 	PVOID buffer, SIZE_T size, PSIZE_T written);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwReadVirtualMemory(HANDLE process, PVOID base,
@@ -49,6 +52,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI ZwFreeVirtualMemory(HANDLE process, PVOID *base,
 DECLSPEC_IMPORT PEPROCESS PsInitialSystemProcess;
 DECLSPEC_IMPORT POBJECT_TYPE PsProcessType;
 DECLSPEC_IMPORT PEPROCESS NTAPI PsGetCurrentProcess(void);
+DECLSPEC_IMPORT PVOID NTAPI PsGetProcessSectionBaseAddress(PEPROCESS process);
 DECLSPEC_IMPORT NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes,
 	PVOID access_state, ACCESS_MASK access, POBJECT_TYPE type, KPROCESSOR_MODE mode,
 	PHANDLE out_handle);
@@ -70,6 +74,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewInSystemSpace(PVOID base);
 #define IOCTL_GLASSBONE_STATS   0x00222004U
 #define IOCTL_GLASSBONE_VM_SELFTEST 0x00222008U
 #define IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST 0x0022200CU
+#define IOCTL_GLASSBONE_IMAGE_VM_SELFTEST 0x00222010U
 #define MEM_RELEASE             0x00008000U
 #define SEC_RESERVE             0x04000000U
 #define SECTION_MAP_WRITE       0x0002U
@@ -374,6 +379,159 @@ cleanup:
 	return st;
 }
 
+/* Verify the same birth identity through an APC pseudo handle and an opened
+ * object. System has no Linux user task and must still answer class 0.
+ */
+static NTSTATUS hello_process_identity(PEPROCESS proc)
+{
+	struct {
+		uint64_t size;
+		PROCESS_BASIC_INFORMATION basic;
+		ULONG flags, padding;
+	} ext = { 0 };
+	PROCESS_BASIC_INFORMATION self = { 0 }, system = { 0 };
+	HANDLE pseudo = (HANDLE)(LONG_PTR)-1;
+	HANDLE opened = NULL, initial = NULL, operation = NULL;
+	ULONG bytes = 0;
+	const char *stage = "process type";
+	NTSTATUS st = STATUS_INVALID_PARAMETER;
+
+	if (!proc || !PsProcessType || !PsInitialSystemProcess || proc == PsInitialSystemProcess)
+		goto fail;
+	stage = "short basic";
+	st = ZwQueryInformationProcess(pseudo, 0, &self, sizeof(self) - 1, &bytes);
+	if (st != STATUS_INFO_LENGTH_MISMATCH || bytes != sizeof(self))
+		goto fail;
+	stage = "current basic";
+	st = ZwQueryInformationProcess(pseudo, 0, &self, sizeof(self), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(self) || self.ExitStatus != STATUS_PENDING ||
+	    self.UniqueProcessId <= 4 || (self.UniqueProcessId & 3) ||
+	    self.UniqueProcessId == self.InheritedFromUniqueProcessId ||
+	    (self.InheritedFromUniqueProcessId & 3) || !self.PebBaseAddress || !self.AffinityMask)
+		goto fail;
+	stage = "open current";
+	st = ObOpenObjectByPointer(proc, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_INFORMATION,
+				   PsProcessType, KernelMode, &opened);
+	if (!NT_SUCCESS(st) || !opened)
+		goto fail;
+	stage = "opened extended basic";
+	ext.size = sizeof(ext);
+	st = ZwQueryInformationProcess(opened, 0, &ext, sizeof(ext), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(ext) || ext.size != sizeof(ext) ||
+	    ext.basic.UniqueProcessId != self.UniqueProcessId ||
+	    ext.basic.InheritedFromUniqueProcessId != self.InheritedFromUniqueProcessId ||
+	    ext.basic.PebBaseAddress != self.PebBaseAddress ||
+	    ext.basic.ExitStatus != self.ExitStatus || (ext.flags & 4))
+		goto fail;
+	stage = "open System for query";
+	st = ObOpenObjectByPointer(PsInitialSystemProcess, OBJ_KERNEL_HANDLE, NULL,
+				   PROCESS_QUERY_INFORMATION, PsProcessType, KernelMode, &initial);
+	if (!NT_SUCCESS(st) || !initial)
+		goto fail;
+	stage = "System basic";
+	st = ZwQueryInformationProcess(initial, 0, &system, sizeof(system), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(system) || system.UniqueProcessId != 4 ||
+	    system.InheritedFromUniqueProcessId || system.PebBaseAddress ||
+	    system.ExitStatus != STATUS_PENDING)
+		goto fail;
+	stage = "open current without query rights";
+	st = ObOpenObjectByPointer(proc, OBJ_KERNEL_HANDLE, NULL, PROCESS_VM_OPERATION,
+				   PsProcessType, KernelMode, &operation);
+	if (!NT_SUCCESS(st) || !operation)
+		goto fail;
+	stage = "query rights";
+	st = ZwQueryInformationProcess(operation, 0, &self, sizeof(self), &bytes);
+	if (st != STATUS_ACCESS_DENIED)
+		goto fail;
+	st = STATUS_SUCCESS;
+	goto out;
+fail:
+	DbgPrint("hello_drv.sys: process identity failed at %s (status=0x%x)\n", stage, (ULONG)st);
+	st = STATUS_UNSUCCESSFUL;
+out:
+	if (operation && !NT_SUCCESS(ZwClose(operation)))
+		st = STATUS_UNSUCCESSFUL;
+	if (initial && !NT_SUCCESS(ZwClose(initial)))
+		st = STATUS_UNSUCCESSFUL;
+	if (opened && !NT_SUCCESS(ZwClose(opened)))
+		st = STATUS_UNSUCCESSFUL;
+	return st;
+}
+
+/* Ask the driver imports about their own caller. No addresses from an IOCTL
+ * and no direct access to the caller's memory, including its PE headers.
+ */
+static NTSTATUS hello_image_vm_selftest(void)
+{
+	HANDLE self = (HANDLE)(LONG_PTR)-1;
+	PEPROCESS proc = PsGetCurrentProcess();
+	uintptr_t base = proc ? (uintptr_t)PsGetProcessSectionBaseAddress(proc) : 0;
+	struct {
+		PVOID base;
+		SIZE_T size;
+		ULONG flags, padding;
+	} image = { 0 };
+	struct {
+		UNICODE_STRING name;
+		WCHAR text[512];
+	} path = { 0 };
+	MEMORY_BASIC_INFORMATION mbi = { 0 };
+	uint64_t section[8] = { 0 };
+	uintptr_t entry, page, end;
+	SIZE_T bytes = 0, required = 0;
+	ULONG returned = 0;
+	const char *stage = "identity";
+	NTSTATUS st = STATUS_INVALID_PARAMETER;
+
+	if (base < 0x10000 || (base & 4095) || base >= (1ULL << 47))
+		goto fail;
+	st = hello_process_identity(proc);
+	if (!NT_SUCCESS(st))
+		return st;
+	stage = "short image";
+	st = ZwQueryVirtualMemory(self, (PVOID)base, 6, &image, sizeof(image) - 1, &bytes);
+	if (st != STATUS_INFO_LENGTH_MISMATCH || bytes != sizeof(image))
+		goto fail;
+	stage = "image";
+	st = ZwQueryVirtualMemory(self, (PVOID)base, 6, &image, sizeof(image), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(image) || (uintptr_t)image.base != base ||
+	    image.size < 4096 || image.size > (1ULL << 47) - base || (image.size & 4095))
+		goto fail;
+	end = base + image.size;
+	stage = "entry";
+	st = ZwQueryInformationProcess(self, 37, section, sizeof(section), &returned);
+	entry = section[0];
+	if (!NT_SUCCESS(st) || returned != sizeof(section) || entry < base || entry >= end)
+		goto fail;
+	page = entry & ~(uintptr_t)4095;
+	stage = "entry mapping";
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 0, &mbi, sizeof(mbi), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(mbi) || (uintptr_t)mbi.BaseAddress != page ||
+	    (uintptr_t)mbi.AllocationBase != base || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE ||
+	    !mbi.RegionSize || mbi.RegionSize > end - page)
+		goto fail;
+	stage = "short filename";
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 2, &path, sizeof(path.name), &required);
+	if (st != STATUS_BUFFER_OVERFLOW || required <= sizeof(path.name) + 2 || required > sizeof(path))
+		goto fail;
+	stage = "filename";
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 2, &path, required, &bytes);
+	if (!NT_SUCCESS(st) || bytes != required || path.name.Buffer != path.text ||
+	    !path.name.Length || (path.name.Length & 1) ||
+	    path.name.MaximumLength != path.name.Length + sizeof(WCHAR) ||
+	    bytes != sizeof(path.name) + path.name.MaximumLength ||
+	    path.text[0] != '\\' || path.text[path.name.Length / sizeof(WCHAR)] != 0)
+		goto fail;
+	stage = "outside image";
+	st = ZwQueryVirtualMemory(self, (PVOID)end, 6, &image, sizeof(image), &bytes);
+	if (st != STATUS_INVALID_PARAMETER)
+		goto fail;
+	return STATUS_SUCCESS;
+fail:
+	DbgPrint("hello_drv.sys: image VM check failed at %s (status=0x%x)\n", stage, (ULONG)st);
+	return STATUS_UNSUCCESSFUL;
+}
+
 static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
@@ -385,18 +543,23 @@ static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 	KIRQL irql;
 	uint64_t seq;
 
-	if (code == IOCTL_GLASSBONE_VM_SELFTEST || code == IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST) {
+	if (code == IOCTL_GLASSBONE_VM_SELFTEST || code == IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST ||
+	    code == IOCTL_GLASSBONE_IMAGE_VM_SELFTEST) {
 		static const char private_pass[] = "PASS private VM";
 		static const char system_pass[] = "PASS System VM";
+		static const char image_pass[] = "PASS image VM";
 		int is_system = code == IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST;
-		const char *pass = is_system ? system_pass : private_pass;
-		size_t bytes = is_system ? sizeof(system_pass) : sizeof(private_pass);
+		int is_image = code == IOCTL_GLASSBONE_IMAGE_VM_SELFTEST;
+		const char *pass = is_image ? image_pass : is_system ? system_pass : private_pass;
+		size_t bytes = is_image ? sizeof(image_pass) : is_system ? sizeof(system_pass) : sizeof(private_pass);
 		NTSTATUS st;
 
 		if (in_len)
 			st = STATUS_INVALID_PARAMETER;
 		else if (!sys_buf || out_len < bytes)
 			st = STATUS_BUFFER_TOO_SMALL;
+		else if (is_image)
+			st = hello_image_vm_selftest();
 		else
 			st = is_system ? hello_system_vm_selftest() : hello_vm_selftest();
 		if (NT_SUCCESS(st))

@@ -4,6 +4,8 @@ EXPORTS
     NtQueryInformationToken
     NtOpenProcessToken
     NtWriteFile
+    NtCreateFile
+    NtDeviceIoControlFile
     NtTerminateProcess
     NtWaitForSingleObject
     NtClose

@@ -32,7 +32,7 @@ static uint64_t cid(pid_t pid)
 	return (uint64_t)pid << 2;
 }
 
-static void service(const char *name, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+static int32_t call_status(const char *name, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
 	struct gb_service_lookup lk = { 0 };
 	struct gb_service_call req = { .args = {a, b, c, d} };
@@ -40,7 +40,13 @@ static void service(const char *name, uint64_t a, uint64_t b, uint64_t c, uint64
 	snprintf(lk.name, sizeof(lk.name), "%s", name);
 	CHECK(ioctl(fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) == 0 && lk.service >= 0);
 	req.service = (uint32_t)lk.service;
-	CHECK(ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &req) == 0 && req.nt_status == 0);
+	CHECK(ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &req) == 0);
+	return req.nt_status;
+}
+
+static void service(const char *name, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+	CHECK(call_status(name, a, b, c, d) == 0);
 }
 
 static uint64_t identify_thread(void)
@@ -210,7 +216,25 @@ int main(void)
 	pthread_barrier_wait(&gate);
 	CHECK(pthread_join(thread, NULL) == 0);
 	pthread_barrier_destroy(&gate);
+	close_op.handle = handle;
+	CHECK(ioctl(fd, GLASSBONE_IOC_HANDLE, &close_op) == 0 && close_op.nt_status == 0);
+	id[0] = cid(child);
+	service("NtOpenProcess", (uintptr_t)&handle, 0x1000, 0, (uintptr_t)id);
 	CHECK(write(release[1], "x", 1) == 1);
+	{
+		siginfo_t info = { 0 };
+		uint64_t stale = 0, basic[6] = { 0 };
+		uint64_t thread_id[2] = { 0, cid(child) };
+
+		CHECK(waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0 && info.si_pid == child);
+		CHECK(call_status("NtOpenProcess", (uintptr_t)&stale, 0x1000, 0,
+				  (uintptr_t)id) == (int32_t)0xc000000b && !stale);
+		CHECK(call_status("NtOpenThread", (uintptr_t)&stale, 0x800, 0,
+				  (uintptr_t)thread_id) == (int32_t)0xc000000b && !stale);
+		service("NtQueryInformationProcess", handle, 0, (uintptr_t)basic, sizeof(basic));
+		CHECK(basic[4] == cid(child) && basic[5] == cid(getpid()));
+		puts("PASS stale CIDs cannot recreate zombie objects, original handle keeps birth identity");
+	}
 	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 	close_op.handle = handle;
 	CHECK(ioctl(fd, GLASSBONE_IOC_HANDLE, &close_op) == 0 && close_op.nt_status == 0);

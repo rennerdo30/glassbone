@@ -3,6 +3,7 @@
  * Two native-subsystem PE64s. Run native_parent.exe using its absolute
  * guest path, with native_child.exe next to it, under the Windows loader.
  * Only the parent imports NtCreateUserProcess. No CRT or Win32 subsystem.
+ * The standalone native_image.exe probe expects the sample hello driver.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -111,7 +112,39 @@ static uint32_t identity(struct peb *peb)
 	return session;
 }
 
-#ifndef PARENT
+#if defined(IMAGE_VM)
+IMPORT status NtCreateFile(handle *, uint32_t, void *, void *, void *, uint32_t, uint32_t,
+			   uint32_t, uint32_t, void *, uint32_t);
+IMPORT status NtDeviceIoControlFile(handle, handle, void *, void *, void *, uint32_t,
+				    const void *, uint32_t, void *, uint32_t);
+
+void NtProcessStartup(struct peb *peb)
+{
+	static wchar_t path[] = L"\\Device\\GlassboneHello";
+	static const char expected[] = "PASS image VM";
+	static const char ok[] = "native_image PASS driver image queries\n";
+	struct string name = { sizeof(path) - 2, sizeof(path), path };
+	uint64_t oa[6] = { sizeof(oa), 0, (uintptr_t)&name };
+	uint64_t iosb[2] = { UINT64_MAX, UINT64_MAX };
+	char result[sizeof(expected)] = { 0 };
+	handle driver = 0;
+
+	identity(peb);
+	OK(NtCreateFile(&driver, 0xc0000000, oa, iosb, NULL, 0, 0, 1, 0, NULL, 0));
+	CHECK(driver && driver != SELF);
+	EXPECT(NtDeviceIoControlFile(driver, 0, NULL, NULL, iosb, 0x00222010,
+				     NULL, 0, result, sizeof(result) - 1), 0xc0000023);
+	OK(NtDeviceIoControlFile(driver, 0, NULL, NULL, iosb, 0x00222010,
+				 NULL, 0, result, sizeof(result)));
+	CHECK((status)iosb[0] == 0 && iosb[1] == sizeof(result));
+	for (unsigned i = 0; i < sizeof(result); i++)
+		CHECK(result[i] == expected[i]);
+	OK(NtClose(driver));
+	report(ok, sizeof(ok) - 1);
+	finish(0);
+}
+
+#elif !defined(PARENT)
 IMPORT status NtQueryEvent(handle, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT status NtQueryObject(handle, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT status NtSetEvent(handle, int32_t *);
@@ -349,6 +382,15 @@ void NtProcessStartup(struct peb *peb)
 	OK(NtWaitForSingleObject(process, 0, &finish_wait));
 	OK(NtQueryInformationProcess(process, 0, &child, sizeof(child), NULL));
 	EXPECT(child.exit_status, CHILD_EXIT);
+	{
+		struct image_info after = { 0 };
+		uint32_t returned = 0;
+
+		OK(NtQueryInformationProcess(process, 37, &after, sizeof(after), &returned));
+		CHECK(returned == sizeof(after));
+		for (unsigned i = 0; i < sizeof(after); i++)
+			CHECK(((unsigned char *)&after)[i] == ((unsigned char *)&image)[i]);
+	}
 	OK(NtWaitForSingleObject(event, 0, &poll));
 	OK(NtClose(event));
 	OK(NtClose(thread));

@@ -177,6 +177,8 @@ struct gb_ps_object {
 	wait_queue_head_t    start_wait; /* threads */
 	atomic_t             start_count;
 	u32                  cookie;     /* processes: ProcessCookie */
+	u8                   image_info[64]; /* SECTION_IMAGE_INFORMATION at registration */
+	bool                 image_info_valid;
 	char                *image_path; /* processes: full NT image path */
 	WCHAR               *thread_name; /* threads: ThreadNameInformation */
 	u16                  thread_name_bytes;
@@ -447,6 +449,12 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	unsigned long flags;
 	u64 parent_id;
 
+	/* The thread-group leader can be a zombie while CSRSS workers are live.
+	 * Only the last task's exit ends the process. A zombie still waiting for
+	 * its Linux parent must never acquire a new, empty EPROCESS by PID.
+	 */
+	if (!tgid || !task->signal || !atomic_read(&task->signal->live))
+		return NULL;
 	proc = gb_ps_find_pid_get(true, tgid);
 	if (proc)
 		return proc;
@@ -465,7 +473,7 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 
 		parent_id = (parent && (parent->flags & PF_KTHREAD)) ?
 			    GB_PS_SYSTEM_PROCESS_ID :
-			    (u64)(uintptr_t)gb_ps_encode_cid(task_tgid_vnr(parent));
+			    (parent ? (u64)(uintptr_t)gb_ps_encode_cid(task_tgid_vnr(parent)) : 0);
 		if (parent)
 			parent_tgid = get_pid(task_tgid(parent));
 	}
@@ -476,6 +484,13 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	existing = gb_ps_find_pid(true, tgid);
+	if (!atomic_read(&task->signal->live)) {
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		put_pid(parent_tgid);
+		put_pid(proc->pid);
+		kfree(proc);
+		return NULL;
+	}
 	if (existing) {
 		/* Hashed under the lock, so the table still holds its reference */
 		refcount_inc(&existing->refs);
@@ -487,6 +502,11 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	}
 	if (parent_tgid) {
 		parent_obj = gb_ps_find_pid(true, parent_tgid);
+		/* A Unix launcher is not an NT parent. In particular, PID 1
+		 * must not become the reserved System CID just by shifting.
+		 */
+		if (!parent_obj && parent_id != GB_PS_SYSTEM_PROCESS_ID)
+			*(u64 *)gb_ps_at(proc, L.eprocess_inherited_from_unique_process_id) = 0;
 		if (parent_obj && parent_obj->primary_token) {
 			inherited_tok = parent_obj->primary_token;
 			gb_ob_reference(inherited_tok);
@@ -547,6 +567,8 @@ static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
 	struct gb_ps_object *thread, *proc, *existing;
 	unsigned long flags;
 
+	if (!tid || (READ_ONCE(task->flags) & PF_EXITING))
+		return NULL;
 	thread = gb_ps_find_pid_get(false, tid);
 	if (thread)
 		return thread;
@@ -579,8 +601,9 @@ static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
 
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	existing = gb_ps_find_pid(false, tid);
-	if (existing) {
-		refcount_inc(&existing->refs);
+	if (existing || (READ_ONCE(task->flags) & PF_EXITING)) {
+		if (existing)
+			refcount_inc(&existing->refs);
 		spin_unlock_irqrestore(&gb_ps_lock, flags);
 		put_pid(thread->pid);
 		kfree(thread);
@@ -675,7 +698,7 @@ struct gb_ps_kthread_alias {
 static struct gb_ps_kthread_alias gb_ps_kthread_aliases[GB_PS_MAX_KTHREAD_ALIASES];
 static DEFINE_SPINLOCK(gb_ps_alias_lock);
 
-void gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
+bool gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
 			     struct gb_wfpu_thread *wfpu)
 {
 	unsigned long flags;
@@ -687,7 +710,7 @@ void gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
 			WRITE_ONCE(gb_ps_kthread_aliases[i].target, target);
 			WRITE_ONCE(gb_ps_kthread_aliases[i].wfpu, wfpu);
 			spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
-			return;
+			return true;
 		}
 		if (empty < 0 && !gb_ps_kthread_aliases[i].kthread)
 			empty = i;
@@ -699,6 +722,7 @@ void gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
 		WRITE_ONCE(gb_ps_kthread_aliases[empty].kthread, kthread);
 	}
 	spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
+	return empty >= 0;
 }
 
 void gb_ps_clear_kthread_alias(struct task_struct *kthread)
@@ -879,7 +903,7 @@ bool gb_ps_reference(PVOID object)
 	rcu_read_lock();
 	obj = gb_ps_from_body(object);
 	if (obj && !refcount_inc_not_zero(&obj->refs))
-		WARN_ONCE(1, "glassbone: reference to a freed NT object %px\n", object);
+		obj = NULL;
 	rcu_read_unlock();
 	return obj != NULL;
 }
@@ -1142,16 +1166,19 @@ NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *p
 	return STATUS_SUCCESS;
 }
 
-void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
+void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base, u32 image_size,
 				     const char *image_name, const char *image_path)
 {
 	PEPROCESS process = gb_ps_current_process();
 	char *dup_path = NULL;
 	char *old_path = NULL;
 	unsigned long flags;
+	u8 info[64];
+	bool valid;
 
 	if (!process || process == gb_ps_system_process())
 		return;
+	valid = gb_ps_capture_image_info(image_base, image_size, info);
 	*(u64 *)gb_ps_field(process, L.eprocess_peb) = peb;
 	if (wow64_peb)
 		*(u64 *)gb_ps_field(process, L.eprocess_wow64_process) = wow64_peb;
@@ -1164,6 +1191,9 @@ void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
 		struct gb_ps_object *proc = gb_ps_from_body(process);
 
 		if (proc) {
+			proc->image_info_valid = valid;
+			if (valid)
+				memcpy(proc->image_info, info, sizeof(info));
 			if (image_name && image_name[0])
 				gb_ps_set_image_file_name(proc, image_name);
 			if (dup_path) {
@@ -1176,6 +1206,31 @@ void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	kfree(dup_path);
 	kfree(old_path);
+}
+
+/* Class 37 belongs to the process object. A retained handle remains
+ * queryable after address-space teardown and never rereads another task.
+ */
+NTSTATUS gb_ps_fill_image_info(PEPROCESS process, void *out_64)
+{
+	struct gb_ps_object *proc;
+	unsigned long flags;
+	NTSTATUS st = STATUS_INVALID_HANDLE;
+
+	if (!process || !out_64)
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	proc = gb_ps_from_body(process);
+	if (proc && proc->is_process) {
+		if (proc->image_info_valid) {
+			memcpy(out_64, proc->image_info, sizeof(proc->image_info));
+			st = STATUS_SUCCESS;
+		} else {
+			st = (NTSTATUS)0xc000007bU; /* STATUS_INVALID_IMAGE_FORMAT */
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
 }
 
 void gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status)
@@ -1498,6 +1553,42 @@ struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
 	if (!obj || !obj->is_process)
 		return NULL;
 	return &obj->attrs;
+}
+
+/* The Windows clients that load legacy extensions read the process policy
+ * with ProcessMitigationPolicy. Both Nt and driver Zw queries must see the
+ * same value. The flag can only transition to the more restrictive state.
+ */
+#define GB_EXTENSION_POINT_DISABLE_POLICY 6U
+
+NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags)
+{
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+
+	if (!attrs || !flags)
+		return STATUS_INVALID_PARAMETER;
+	if (policy != GB_EXTENSION_POINT_DISABLE_POLICY)
+		return STATUS_NOT_SUPPORTED;
+	*flags = READ_ONCE(attrs->extension_points_disabled);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags)
+{
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+
+	if (!attrs || process != gb_ps_thread_process(gb_ps_current_thread()) ||
+	    process == gb_ps_system_process())
+		return STATUS_ACCESS_DENIED;
+	if (policy != GB_EXTENSION_POINT_DISABLE_POLICY)
+		return STATUS_NOT_SUPPORTED;
+	if (flags & ~1U)
+		return STATUS_INVALID_PARAMETER;
+	if (flags)
+		WRITE_ONCE(attrs->extension_points_disabled, 1);
+	else if (READ_ONCE(attrs->extension_points_disabled))
+		return STATUS_ACCESS_DENIED;
+	return STATUS_SUCCESS;
 }
 
 size_t gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap)
@@ -2200,14 +2291,9 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 
 	(void)data;
 
-	rcu_read_lock();
-	thread = gb_ps_find_pid(false, tid);
-	if (group_dead)
-		proc = gb_ps_find_pid(true, tgid);
-	rcu_read_unlock();
-	if (!thread && !proc)
-		return;
-
+	/* Serialize with the last liveness check before first publication.
+	 * A lockless negative lookup could miss an in-flight insertion.
+	 */
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	thread = gb_ps_find_pid(false, tid);
 	if (thread)

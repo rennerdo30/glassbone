@@ -27,6 +27,7 @@
 #include <linux/string.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/mm.h>
 #include <linux/sched/task.h>
 #include <linux/sched/signal.h>
 #include <linux/kthread.h>
@@ -265,21 +266,46 @@ NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID acce
 	return st;
 }
 
-static NTSTATUS gb_w32_ensure_gui_thread(void)
+/*
+ * The first GUI conversion writes through the Windows thread and process
+ * environment blocks directly. A child launch can have just made these
+ * mappings copy-on-write. Resolve the write faults before entering the
+ * driver and hold the pages across conversion, including nested callbacks.
+ * FOLL_WRITE respects read-only mappings. No byte is cleared to probe it.
+ */
+struct gb_w32_environment {
+	struct page *pages[3];
+	unsigned int count;
+};
+
+static NTSTATUS gb_w32_pin_environment(PETHREAD thr, PEPROCESS proc,
+					   struct gb_w32_environment *env)
 {
-	PETHREAD thr = gb_ps_current_thread();
-	PEPROCESS proc = gb_ps_current_process();
+	unsigned long teb = READ_ONCE(*(unsigned long *)gb_ps_field(thr, gb_ps_layout.kthread_teb));
+	unsigned long peb = READ_ONCE(*(unsigned long *)gb_ps_field(proc, gb_ps_layout.eprocess_peb));
+	int n;
+
+	if (!current->mm || proc != gb_ps_thread_process(thr) ||
+		!PAGE_ALIGNED(teb) || !PAGE_ALIGNED(peb) || teb < 0x10000 || peb < 0x10000 ||
+		!access_ok((void __user *)teb, 2 * PAGE_SIZE) ||
+		!access_ok((void __user *)peb, PAGE_SIZE))
+		return STATUS_ACCESS_VIOLATION;
+	n = pin_user_pages_fast(teb, 2, FOLL_WRITE, env->pages);
+	if (n > 0)
+		env->count = n;
+	if (n != 2)
+		return STATUS_ACCESS_VIOLATION;
+	n = pin_user_pages_fast(peb, 1, FOLL_WRITE, env->pages + 2);
+	if (n != 1)
+		return STATUS_ACCESS_VIOLATION;
+	env->count++;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
+{
 	NTSTATUS st = STATUS_SUCCESS;
 	PVOID w32p, w32t;
-
-	if (!thr || !proc)
-		return STATUS_NO_MEMORY;
-	gb_w32_sync_current_teb(thr);
-
-	w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
-	w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
-	if (w32p && w32t && gb_ps_process_w32_callout_done(proc))
-		return STATUS_SUCCESS;
 
 	if (!gb_ps_process_w32_callout_done(proc)) {
 		st = gb_host_ensure_win32k_session(gb_ps_process_session_id(proc));
@@ -327,6 +353,33 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 		if (!NT_SUCCESS(st))
 			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
 	}
+	return st;
+}
+
+static NTSTATUS gb_w32_ensure_gui_thread(void)
+{
+	struct gb_w32_environment env = {};
+	PETHREAD thr = gb_ps_current_thread();
+	PEPROCESS proc = gb_ps_current_process();
+	NTSTATUS st;
+
+	if (!thr || !proc)
+		return STATUS_NO_MEMORY;
+	gb_w32_sync_current_teb(thr);
+	if (READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)) &&
+		READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)) &&
+		gb_ps_process_w32_callout_done(proc))
+		return STATUS_SUCCESS;
+
+	st = gb_w32_pin_environment(thr, proc, &env);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: GUI conversion pid=%u tid=%u pages=%u st=%08x\n",
+					(u32)(uintptr_t)gb_ps_process_id(proc),
+					(u32)(uintptr_t)gb_ps_thread_id(thr), env.count, (u32)st);
+	if (NT_SUCCESS(st))
+		st = gb_w32_convert_thread(thr, proc);
+	if (env.count)
+		unpin_user_pages_dirty_lock(env.pages, env.count, env.count == 3);
 	return st;
 }
 
@@ -411,7 +464,7 @@ static struct gb_w32_frame *gb_w32_active_frames[64];
 static struct task_struct *gb_w32_active_tasks[64];
 static DEFINE_SPINLOCK(gb_w32_active_lock);
 
-static void gb_w32_register_active(struct task_struct *t, struct gb_w32_frame *f)
+static bool gb_w32_register_active(struct task_struct *t, struct gb_w32_frame *f)
 {
 	unsigned long flags;
 	int i, empty = -1;
@@ -421,7 +474,7 @@ static void gb_w32_register_active(struct task_struct *t, struct gb_w32_frame *f
 		if (gb_w32_active_tasks[i] == t) {
 			WRITE_ONCE(gb_w32_active_frames[i], f);
 			spin_unlock_irqrestore(&gb_w32_active_lock, flags);
-			return;
+			return true;
 		}
 		if (empty < 0 && !gb_w32_active_tasks[i])
 			empty = i;
@@ -432,6 +485,7 @@ static void gb_w32_register_active(struct task_struct *t, struct gb_w32_frame *f
 		WRITE_ONCE(gb_w32_active_tasks[empty], t);
 	}
 	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	return empty >= 0;
 }
 
 static void gb_w32_unregister_active(struct task_struct *t)
@@ -516,8 +570,11 @@ static int gb_w32_worker_fn(void *arg)
 		if (!frame)
 			continue;
 
-		gb_w32_register_active(current, frame);
-		gb_ps_set_kthread_alias(current, frame->caller_ethread, &w->wfpu);
+		ret = (u64)(u32)STATUS_INSUFFICIENT_RESOURCES;
+		if (!gb_w32_register_active(current, frame))
+			goto done;
+		if (!gb_ps_set_kthread_alias(current, frame->caller_ethread, &w->wfpu))
+			goto unregister;
 		kthread_use_mm(frame->caller_mm);
 
 		st = gb_w32_ensure_gui_thread();
@@ -531,8 +588,9 @@ static int gb_w32_worker_fn(void *arg)
 
 		kthread_unuse_mm(frame->caller_mm);
 		gb_ps_clear_kthread_alias(current);
+unregister:
 		gb_w32_unregister_active(current);
-
+done:
 		frame->ret = ret;
 		frame->cb_state = GB_W32_STATUS_DONE;
 
@@ -747,8 +805,14 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		frame = kzalloc(sizeof(*frame), GFP_KERNEL);
 		if (!frame)
 			return -ENOMEM;
+		if (!gb_ps_reference(thr)) {
+			kfree(frame);
+			req->ret = (u64)(u32)STATUS_PROCESS_IS_TERMINATING;
+			return 0;
+		}
 		w = gb_w32_worker_acquire();
 		if (!w) {
+			gb_ps_dereference(thr);
 			kfree(frame);
 			return -ENOMEM;
 		}
@@ -760,7 +824,6 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		frame->worker_task = w->task;
 		mmget(current->mm);
 		frame->caller_mm = current->mm;
-		gb_ps_reference(thr);
 		frame->caller_ethread = thr;
 		frame->fn = fn;
 		frame->ssn = req->ssn;
@@ -822,7 +885,7 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 {
 	struct gb_w32_frame *f, *frame = NULL;
-	pid_t tgid = task_tgid_vnr(current);
+	PETHREAD caller = gb_ps_current_thread();
 
 	req->cb_state = GB_W32_STATUS_DONE;
 	req->ret = 0;
@@ -830,9 +893,11 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 	req->cb_in_len = 0;
 
 	mutex_lock(&gb_w32_pool_lock);
-	list_for_each_entry(f, &gb_w32_suspended_frames, susp_node) {
-		if (f->caller_tgid == tgid &&
-		    (req->cb_token == 0 || f->token == req->cb_token)) {
+	/* Callback returns unwind this thread's innermost frame only. */
+	list_for_each_entry_reverse(f, &gb_w32_suspended_frames, susp_node) {
+		if (f->caller_ethread == caller && f->caller_mm == current->mm) {
+			if (req->cb_token && f->token != req->cb_token)
+				break;
 			list_del_init(&f->susp_node);
 			frame = f;
 			break;
@@ -992,6 +1057,10 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 	}
 	if (READ_ONCE(frame->aborted))
 		return STATUS_PROCESS_IS_TERMINATING;
+	/* Never copy callback data into a driver-attached foreign address space. */
+	if (current->mm != frame->caller_mm ||
+		gb_ps_current_process() != gb_ps_thread_process(frame->caller_ethread))
+		return STATUS_ACCESS_DENIED;
 	if (in_len > frame->cb_buf_cap)
 		return STATUS_BUFFER_OVERFLOW;
 	if (in_len > 0 && in_buf) {
@@ -1006,7 +1075,7 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 	frame->cb_state = GB_W32_STATUS_CALLBACK;
 	reinit_completion(&frame->worker_resume);
 
-	/* Detach mm while suspended so the caller's mm isn't pinned across user execution. */
+	/* Stop borrowing the address space while the caller runs. */
 	kthread_unuse_mm(frame->caller_mm);
 	complete(&frame->caller_wait);
 

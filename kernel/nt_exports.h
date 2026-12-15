@@ -9,6 +9,8 @@
 #include "nt_abi.h"
 
 struct gb_loaded_driver;
+struct task_struct;
+struct mm_struct;
 
 /* Opt-in Ring-0 NT call tracing (/sys/module/glassbone/parameters/trace_nt) */
 extern bool gb_trace_nt;
@@ -25,6 +27,17 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv);
 /* Per-process Windows metadata & PsSetCreateProcessNotifyRoutine dispatch */
 int  gb_nt_register_process(const struct gb_register_process *req);
 void gb_nt_unregister_current_process(void);
+
+/* Main executable only. Caller holds task and mm references, no mmap lock.
+ * A false result leaves out untouched and grants no image classification.
+ */
+struct gb_registered_image_info {
+	u64 base, size;
+	char path[GLASSBONE_MAX_WIN_PATH];
+	MEMORY_BASIC_INFORMATION basic;
+};
+bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
+				  unsigned long addr, struct gb_registered_image_info *out);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);

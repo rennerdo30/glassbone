@@ -106,7 +106,7 @@ extern const struct gb_ps_layout gb_ps_layout;
  */
 static inline HANDLE gb_ps_encode_cid(pid_t nr)
 {
-	if (nr <= 0)
+	if (nr < 2)
 		return NULL;
 	return (HANDLE)(uintptr_t)((u64)(u32)nr << 2);
 }
@@ -189,7 +189,7 @@ NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out);
 NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *previous);
 
 /* Fills in the Windows identity of the calling process after gbexec registered it. */
-void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
+void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base, u32 image_size,
 				     const char *image_name, const char *image_path);
 
 /* Process metadata, termination, and enumeration (K3) */
@@ -210,6 +210,7 @@ int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
 void gb_ps_put_vm_target(struct gb_ps_vm_target *target);
 u32       gb_ps_process_cookie(PEPROCESS process);
 size_t    gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap);
+bool      gb_ps_capture_image_info(u64 image_base, u32 image_size, void *out_64);
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
@@ -269,7 +270,7 @@ struct gb_wfpu_thread *gb_ps_current_wfpu(void);
  * win32k with the caller's PETHREAD/PEPROCESS identity while retaining its own
  * per-kthread FPU preempt-notifier context.
  */
-void gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
+bool gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
 			     struct gb_wfpu_thread *wfpu);
 void gb_ps_clear_kthread_alias(struct task_struct *kthread);
 
@@ -294,9 +295,12 @@ struct gb_ps_proc_attrs {
 	bool subsystem_process;
 	u32 debug_flags;
 	u32 handle_checking;
+	u32 extension_points_disabled;
 	u32 raise_um_exception;
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
+NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);
+NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags);
 
 /* NT priorities belong to the process and thread objects. The class and
  * foreground fields can be updated independently by ProcessPriorityClassEx.

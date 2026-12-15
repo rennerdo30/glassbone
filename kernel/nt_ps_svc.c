@@ -28,6 +28,7 @@
 #include "nt_alpc.h"
 #include "nt_se.h"
 #include "nt_services.h"
+#include "nt_exports.h"
 
 #define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)(~(u64)0))
 #define GB_CURRENT_THREAD_HANDLE  ((HANDLE)(uintptr_t)(~(u64)1))
@@ -35,6 +36,7 @@
 /* Process & thread access masks */
 #define GB_PROCESS_TERMINATE      0x00000001U
 #define GB_PROCESS_SET_INFORMATION 0x00000200U
+#define GB_PROCESS_QUERY           0x00000400U
 #define GB_PROCESS_QUERY_LIMITED   0x00001000U
 #define GB_PROCESS_SET_LIMITED     0x00002000U
 #define GB_SE_INCREASE_BASE_PRIORITY 14U
@@ -86,6 +88,7 @@
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_PROTECTION          61U
+#define GB_PROC_INFO_MITIGATION_POLICY   52U
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
 #define GB_PROC_INFO_SUBSYSTEM_PROCESS   68U
 #define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
@@ -795,95 +798,72 @@ out:
 	return st;
 }
 
-NTSTATUS gb_ps_fill_image_info(PEPROCESS proc, void *out_64)
+/* Read once in the registering image's own mm. Use checked user copies
+ * and the supplied mapping extent, never a remote PEB or a forced read.
+ * Synthetic test registrations without PE data still have a process, but
+ * do not acquire image metadata.
+ */
+bool gb_ps_capture_image_info(u64 image_base, u32 image_size, void *out_64)
 {
-	const struct gb_ps_layout *l = &gb_ps_layout;
-	struct gb_section_image_info_u info;
-	struct task_struct *task = NULL;
-	u64 image_base;
-	u8 dos[0x40];
-	u8 nthdr[0x88];
-	u32 pe_off;
-	u16 magic = 0;
-	int n;
+	struct gb_section_image_info_u info = { };
+	u8 dos[0x40], nthdr[0x88];
+	u32 pe_off, entry_rva;
+	u16 magic, subsys, optional;
 
 	BUILD_BUG_ON(sizeof(info) != 0x40);
-	memset(&info, 0, sizeof(info));
+	if (!image_base || image_base >= TASK_SIZE_MAX || image_size > TASK_SIZE_MAX - image_base ||
+	    image_size < sizeof(dos) + sizeof(nthdr) ||
+	    copy_from_user(dos, (const void __user *)(uintptr_t)image_base, sizeof(dos)) ||
+	    dos[0] != 'M' || dos[1] != 'Z')
+		return false;
+	memcpy(&pe_off, dos + 0x3c, sizeof(pe_off));
+	if (pe_off < sizeof(dos) || pe_off > image_size - sizeof(nthdr) ||
+	    copy_from_user(nthdr, (const void __user *)(uintptr_t)(image_base + pe_off), sizeof(nthdr)) ||
+	    memcmp(nthdr, "PE\0\0", 4))
+		return false;
+	memcpy(&optional, nthdr + 0x14, sizeof(optional));
+	if (optional < sizeof(nthdr) - 0x18 || optional > image_size - pe_off - 0x18)
+		return false;
+	memcpy(&info.machine, nthdr + 0x04, 2);
+	memcpy(&info.image_characteristics, nthdr + 0x16, 2);
+	memcpy(&magic, nthdr + 0x18, 2);
+	memcpy(&entry_rva, nthdr + 0x18 + 0x10, 4);
+	if (entry_rva >= image_size)
+		return false;
+	if (entry_rva)
+		info.transfer_address = image_base + entry_rva;
+	memcpy(&info.major_os_version, nthdr + 0x18 + 0x28, 2);
+	memcpy(&info.minor_os_version, nthdr + 0x18 + 0x2a, 2);
+	memcpy(&info.subsystem_major_version, nthdr + 0x18 + 0x30, 2);
+	memcpy(&info.subsystem_minor_version, nthdr + 0x18 + 0x32, 2);
+	memcpy(&info.image_file_size, nthdr + 0x18 + 0x38, 4);
+	memcpy(&info.check_sum, nthdr + 0x18 + 0x40, 4);
+	memcpy(&subsys, nthdr + 0x18 + 0x44, 2);
+	info.subsystem_type = subsys;
+	memcpy(&info.dll_characteristics, nthdr + 0x18 + 0x46, 2);
+	info.image_contains_code = !!memchr_inv(nthdr + 0x1c, 0, 4);
+	if (magic == 0x020bU) {
+		memcpy(&info.maximum_stack_size,
+		       nthdr + 0x18 + 0x48, 8);
+		memcpy(&info.committed_stack_size,
+		       nthdr + 0x18 + 0x50, 8);
+		memcpy(&info.loader_flags,
+		       nthdr + 0x18 + 0x68, 4);
+	} else if (magic == 0x010bU) {
+		u32 stk_res = 0, stk_com = 0;
 
-	image_base = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_section_base_address));
-	task = gb_ps_get_task(proc);
-	if (!task)
-		return STATUS_PROCESS_IS_TERMINATING;
-
-	if (!image_base) {
-		u64 peb = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb));
-
-		if (peb) {
-			n = access_process_vm(task, (unsigned long)(peb + 0x10ULL),
-					      &image_base, sizeof(image_base), FOLL_FORCE);
-			if (n != (int)sizeof(image_base))
-				image_base = 0;
-		}
+		memcpy(&stk_res, nthdr + 0x18 + 0x48, 4);
+		memcpy(&stk_com, nthdr + 0x18 + 0x4c, 4);
+		info.maximum_stack_size = stk_res;
+		info.committed_stack_size = stk_com;
+		memcpy(&info.loader_flags,
+		       nthdr + 0x18 + 0x58, 4);
 	}
-
-	if (image_base) {
-		n = access_process_vm(task, (unsigned long)image_base, dos, sizeof(dos),
-				      FOLL_FORCE);
-		if (n == (int)sizeof(dos) && dos[0] == 'M' && dos[1] == 'Z') {
-			memcpy(&pe_off, dos + 0x3c, sizeof(pe_off));
-			if (pe_off >= 0x40U && pe_off <= 0x10000U) {
-				n = access_process_vm(task, (unsigned long)(image_base + pe_off),
-						      nthdr, sizeof(nthdr), FOLL_FORCE);
-				if (n == sizeof(nthdr) &&
-				    nthdr[0] == 'P' && nthdr[1] == 'E' &&
-				    nthdr[2] == 0 && nthdr[3] == 0) {
-					u32 entry_rva = 0;
-					u16 subsys = 0;
-
-					memcpy(&info.machine, nthdr + 0x04, 2);
-					memcpy(&info.image_characteristics, nthdr + 0x16, 2);
-					memcpy(&magic, nthdr + 0x18, 2);
-					memcpy(&entry_rva, nthdr + 0x18 + 0x10, 4);
-					if (entry_rva)
-						info.transfer_address = image_base + entry_rva;
-					memcpy(&info.major_os_version, nthdr + 0x18 + 0x28, 2);
-					memcpy(&info.minor_os_version, nthdr + 0x18 + 0x2a, 2);
-					memcpy(&info.subsystem_major_version, nthdr + 0x18 + 0x30, 2);
-					memcpy(&info.subsystem_minor_version, nthdr + 0x18 + 0x32, 2);
-					memcpy(&info.image_file_size, nthdr + 0x18 + 0x38, 4);
-					memcpy(&info.check_sum, nthdr + 0x18 + 0x40, 4);
-					memcpy(&subsys, nthdr + 0x18 + 0x44, 2);
-					info.subsystem_type = subsys;
-					memcpy(&info.dll_characteristics, nthdr + 0x18 + 0x46, 2);
-					info.image_contains_code = !!memchr_inv(nthdr + 0x1c, 0, 4);
-					if (magic == 0x020bU && n >= 0x84) {
-						memcpy(&info.maximum_stack_size,
-						       nthdr + 0x18 + 0x48, 8);
-						memcpy(&info.committed_stack_size,
-						       nthdr + 0x18 + 0x50, 8);
-						memcpy(&info.loader_flags,
-						       nthdr + 0x18 + 0x68, 4);
-					} else if (magic == 0x010bU && n >= 0x74) {
-						u32 stk_res = 0, stk_com = 0;
-
-						memcpy(&stk_res, nthdr + 0x18 + 0x48, 4);
-						memcpy(&stk_com, nthdr + 0x18 + 0x4c, 4);
-						info.maximum_stack_size = stk_res;
-						info.committed_stack_size = stk_com;
-						memcpy(&info.loader_flags,
-						       nthdr + 0x18 + 0x58, 4);
-					}
-				}
-			}
-		}
-	}
-	put_task_struct(task);
-
-	if (!info.machine || (magic != 0x020b && magic != 0x010b))
-		return (NTSTATUS)0xc000007bU; /* STATUS_INVALID_IMAGE_FORMAT */
-
+	if (!info.machine || (magic != 0x020b && magic != 0x010b) ||
+	    !info.image_file_size || info.image_file_size > image_size)
+		return false;
 	memcpy(out_64, &info, sizeof(info));
-	return STATUS_SUCCESS;
+	return true;
 }
 
 static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len, u64 ret_ptr)
@@ -916,6 +896,22 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		return st;
 
 	switch (info_class) {
+	case GB_PROC_INFO_MITIGATION_POLICY: {
+		u32 data[2];
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED)))
+			st = STATUS_ACCESS_DENIED;
+		else if (buf_len != sizeof(data))
+			st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, data, sizeof(data));
+		else if (get_user(data[0], (u32 __user *)(uintptr_t)buf_ptr))
+			st = STATUS_ACCESS_VIOLATION;
+		else {
+			st = gb_ps_query_mitigation(proc, data[0], &data[1]);
+			if (NT_SUCCESS(st))
+				st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, data, sizeof(data));
+		}
+		break;
+	}
 	case GB_PROC_INFO_BASIC: {
 		struct gb_process_basic_info_u pbi;
 		bool exited = gb_ps_signaled(proc);
@@ -1102,7 +1098,8 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	case GB_PROC_INFO_IMAGE_INFO:
-		st = gb_ps_query_image_info(proc, buf_ptr, buf_len, ret_ptr);
+		st = granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED) ?
+			gb_ps_query_image_info(proc, buf_ptr, buf_len, ret_ptr) : STATUS_ACCESS_DENIED;
 		break;
 	case GB_PROC_INFO_PROTECTION: {
 		u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, l->eprocess_protection));
@@ -1231,6 +1228,23 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 
 	attrs = gb_ps_process_attrs(proc);
 	switch (info_class) {
+	case GB_PROC_INFO_MITIGATION_POLICY: {
+		u32 policy[2];
+
+		if (buf_len != sizeof(policy))
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (!(granted & GB_PROCESS_SET_INFORMATION))
+			st = STATUS_ACCESS_DENIED;
+		else if (copy_from_user(policy, (void __user *)(uintptr_t)buf_ptr, sizeof(policy)))
+			st = STATUS_ACCESS_VIOLATION;
+		else {
+			st = gb_ps_set_mitigation(proc, policy[0], policy[1]);
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[session]: process policy pid=%d policy=%u flags=%x st=%08x\n",
+						    task_tgid_vnr(current), policy[0], policy[1], (u32)st);
+		}
+		break;
+	}
 	case GB_PROC_INFO_EXCEPTION_PORT:
 		st = gb_ps_set_exception_port(proc, granted, buf_ptr, buf_len);
 		break;

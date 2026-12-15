@@ -237,6 +237,32 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 	      "priority set handle");
 	CHECK(svc_call(open_proc, (uintptr_t)&limited, PROCESS_SET_LIMITED, 0, (uintptr_t)cid, 0, 0) == 0,
 	      "limited foreground handle");
+	{
+		uint32_t data[2] = { 6, 0xaa55 }, len = 0;
+
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, (uintptr_t)&len, 0) == 0 &&
+		      len == 8 && data[0] == 6 && data[1] == 0, "extension point policy starts clear");
+		CHECK(svc_call(query, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED &&
+		      svc_call(set, read, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "process policy requires corresponding rights");
+		data[1] = 2;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_INVALID_PARAMETER,
+		      "extension point policy rejects reserved bits");
+		data[1] = 1;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 4, 0, 0) == (int32_t)0xc0000004 &&
+		      svc_call(set, write, 52, 0, 8, 0, 0) == (int32_t)0xc0000005,
+		      "invalid policy buffers fail before update");
+		CHECK(svc_call(set, CURRENT_PROCESS, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "disable legacy extension points");
+		data[1] = 0;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED &&
+		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 &&
+		      data[1] == 1, "policy is sticky across handles");
+		data[0] = UINT32_MAX;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) < 0 &&
+		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) < 0,
+		      "unsupported policies never report success");
+	}
 	CHECK(priority_matches(query, read, 0, 2), "default priority class is normal");
 	CHECK(svc_call(query, write, 18, (uintptr_t)normal, 2, 0, 0) == STATUS_ACCESS_DENIED,
 	      "priority class query requires query access");
