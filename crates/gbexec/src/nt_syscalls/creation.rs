@@ -1,0 +1,772 @@
+//! Host side of NtCreateUserProcess. The kernel owns the primary token,
+//! session and initial suspension. No Windows code may run until the child
+//! has registered its image and the parent has collected the startup data.
+use super::*;
+use glassbone_uapi::{
+    GB_HANDLE_OP_ADOPT_CHILD, GB_HANDLE_OP_INHERIT, GB_HANDLE_OP_PREPARE_CHILD,
+    GLASSBONE_IOC_HANDLE, GbHandleOp,
+};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+unsafe extern "C" {
+    fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+const F_SETFD: i32 = 2;
+const F_DUPFD_CLOEXEC: i32 = 1030;
+const F_ADD_SEALS: i32 = 1033;
+const F_GET_SEALS: i32 = 1034;
+const ALL_SEALS: i32 = 15; // WRITE | GROW | SHRINK | SEAL
+const ENV_LIMIT: usize = 65532;
+const INVALID_IMAGE: i32 = 0xc000_007bu32 as i32;
+const ACCESS_VIOLATION: i32 = 0xc000_0005u32 as i32;
+const IO_TIMEOUT: i32 = 0xc000_00b5u32 as i32;
+
+pub(super) fn handle_op(op: &mut GbHandleOp) -> Result<(), i32> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 || unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, op as *mut _) } != 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    if op.nt_status < 0 {
+        return Err(op.nt_status);
+    }
+    Ok(())
+}
+
+fn duplicate(fd: i32) -> Result<File, i32> {
+    let copy = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3i32) };
+    if copy < 0 {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    Ok(unsafe { File::from_raw_fd(copy) })
+}
+
+fn owned_file(fd: i32) -> Result<File, i32> {
+    if fd < 0 {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if fd < 3 { duplicate(fd) } else { Ok(file) }
+}
+
+fn environment_file(data: &[u8]) -> Result<File, i32> {
+    if !valid_environment(data) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    // MFD_CLOEXEC | MFD_ALLOW_SEALING. Keep private environment data out
+    // of the filesystem and the launcher command line.
+    let mut file = owned_file(unsafe { memfd_create(c"gb-environment".as_ptr(), 3) })?;
+    file.write_all(data)
+        .and_then(|_| file.rewind())
+        .map_err(|_| STATUS_UNSUCCESSFUL)?;
+    if unsafe { fcntl(file.as_raw_fd(), F_ADD_SEALS, ALL_SEALS) } != 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    Ok(file)
+}
+
+fn valid_environment(data: &[u8]) -> bool {
+    data.len() <= ENV_LIMIT && data.len().is_multiple_of(2) && data.ends_with(&[0; 4])
+}
+
+fn inherited_fd(value: &str) -> Result<i32, i32> {
+    let fd = value.parse::<i32>().map_err(|_| STATUS_INVALID_HANDLE)?;
+    if fd < 3 || fd == GB_FD.load(Ordering::Acquire) || unsafe { fcntl(fd, F_SETFD, 1i32) } != 0 {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    Ok(fd)
+}
+
+pub(crate) fn adopt() -> Result<Option<u32>, i32> {
+    let Some(value) = std::env::var_os("GLASSBONE_CHILD_FD") else {
+        return Ok(None);
+    };
+    let fd = inherited_fd(value.to_str().ok_or(STATUS_INVALID_HANDLE)?)?;
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_ADOPT_CHILD,
+        handle: fd as u64,
+        ..Default::default()
+    };
+    handle_op(&mut op)?;
+    // On success the kernel has authenticated the descriptor and parent.
+    drop(unsafe { File::from_raw_fd(fd) });
+    Ok(Some(op.kind))
+}
+
+pub(crate) fn environment() -> Result<Option<Vec<u8>>, String> {
+    let Some(value) = std::env::var_os("GLASSBONE_WIN_ENV_FD") else {
+        return Ok(None);
+    };
+    let fd = inherited_fd(value.to_str().unwrap_or_default())
+        .map_err(|_| "invalid inherited environment descriptor")?;
+    if !crate::is_created_child() || unsafe { fcntl(fd, F_GET_SEALS) } != ALL_SEALS {
+        return Err("unsealed inherited environment".into());
+    }
+    let mut data = Vec::new();
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.take((ENV_LIMIT + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| "cannot read inherited environment")?;
+    if !valid_environment(&data) {
+        return Err("invalid inherited environment".into());
+    }
+    Ok(Some(data))
+}
+
+pub(crate) fn init_inherited_handles() -> Result<(), i32> {
+    let Some(spec) = std::env::var_os("GLASSBONE_INHERIT_HANDLES") else {
+        return Ok(());
+    };
+    if !crate::is_created_child() {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    let mut fds = HashSet::new();
+    for entry in spec.to_str().ok_or(STATUS_INVALID_PARAMETER)?.split(',') {
+        let parts: Vec<_> = entry.split(':').collect();
+        let [handle, kind, raw, tail @ ..] = parts.as_slice() else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let h = u64::from_str_radix(handle, 16).map_err(|_| STATUS_INVALID_HANDLE)?;
+        let fd = inherited_fd(raw)?;
+        if h & 3 != 0
+            || h > u32::MAX as u64
+            || !fds.insert(fd)
+            || crate::runtime::kernel_reserve_handle(h, true) != Some(h)
+        {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let obj = match (*kind, tail) {
+            ("file", []) => {
+                let file = unsafe { File::from_raw_fd(fd) };
+                let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                    .map_err(|_| STATUS_INVALID_HANDLE)?;
+                let is_dir = file.metadata().map_err(|_| STATUS_INVALID_HANDLE)?.is_dir();
+                NtObject::File {
+                    file: Some(file),
+                    path,
+                    is_dir,
+                    dir_entries: Vec::new(),
+                    dir_cursor: 0,
+                    dir_scanned: false,
+                }
+            }
+            ("sec", [size, ro @ ("0" | "1")]) => NtObject::Section {
+                fd: Some(fd),
+                size: usize::from_str_radix(size, 16).map_err(|_| STATUS_INVALID_PARAMETER)?,
+                readonly: *ro == "1",
+                fixed_base: 0,
+            },
+            _ => return Err(STATUS_INVALID_PARAMETER),
+        };
+        with_nt(|st| {
+            st.handles.insert(h, obj);
+            st.handle_flags.insert(h, HANDLE_FLAG_INHERIT);
+        });
+        NEXT_NT_HANDLE.fetch_max(h + 4, Ordering::AcqRel);
+    }
+    Ok(())
+}
+
+fn spawn(
+    cmd: &mut Command,
+    token: u64,
+    flags: u32,
+    selected: Vec<u64>,
+    env: Option<&[u8]>,
+) -> Result<Child, i32> {
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_PREPARE_CHILD,
+        handle: token,
+        options: flags,
+        ..Default::default()
+    };
+    handle_op(&mut op)?;
+    let ticket = owned_file(i32::try_from(op.handle).map_err(|_| STATUS_INVALID_HANDLE)?)?;
+    cmd.env("GLASSBONE_CHILD_FD", ticket.as_raw_fd().to_string());
+    cmd.env_remove("GLASSBONE_TOKEN_SPEC")
+        .env_remove("GLASSBONE_TOKEN")
+        .env_remove("GLASSBONE_BOOT_PROCESS")
+        .env_remove("GLASSBONE_SESSION_ID")
+        .env_remove("GLASSBONE_INHERIT_HANDLES")
+        .env_remove("GLASSBONE_WIN_ENV_FD");
+    let mut transfer = vec![ticket];
+    if let Some(raw) = env {
+        let file = environment_file(raw)?;
+        cmd.env("GLASSBONE_WIN_ENV_FD", file.as_raw_fd().to_string());
+        transfer.push(file);
+    }
+    let inherit = flags & 4 != 0 || !selected.is_empty();
+    if inherit {
+        let mut entries = Vec::new();
+        let allowed: HashSet<_> = selected.iter().map(|v| v & !3).collect();
+        with_nt(|st| -> Result<(), i32> {
+            for &h in st.handles.keys() {
+                let obj = st.handles.get(&h).ok_or(STATUS_INVALID_HANDLE)?;
+                if !allowed.is_empty() && !allowed.contains(&h) {
+                    continue;
+                }
+                if st.handle_flags.get(&h).copied().unwrap_or(0) & HANDLE_FLAG_INHERIT == 0 {
+                    if !allowed.is_empty() && !kernel_sync::is_kernel_handle(h) {
+                        return Err(STATUS_INVALID_HANDLE);
+                    }
+                    continue;
+                }
+                // Duplicate while the source still belongs to this slot.
+                let f = match obj {
+                    NtObject::File {
+                        file: Some(file), ..
+                    } => {
+                        let f = duplicate(file.as_raw_fd())?;
+                        entries.push(format!("{h:x}:file:{}", f.as_raw_fd()));
+                        f
+                    }
+                    NtObject::Section {
+                        fd: Some(fd),
+                        size,
+                        readonly,
+                        ..
+                    } => {
+                        let f = duplicate(*fd)?;
+                        entries.push(format!(
+                            "{h:x}:sec:{}:{size:x}:{}",
+                            f.as_raw_fd(),
+                            u8::from(*readonly)
+                        ));
+                        f
+                    }
+                    _ if kernel_sync::is_kernel_handle(h) => continue,
+                    _ => return Err(STATUS_NOT_IMPLEMENTED),
+                };
+                transfer.push(f);
+            }
+            Ok(())
+        })?;
+        if !entries.is_empty() {
+            cmd.env("GLASSBONE_INHERIT_HANDLES", entries.join(","));
+        }
+    }
+    let fd = GB_FD.load(Ordering::Acquire);
+    // No allocation or locks after fork. Only this child may inherit our
+    // copies. A concurrently launching child sees every copy as CLOEXEC.
+    unsafe {
+        cmd.pre_exec(move || {
+            if inherit {
+                let mut op = GbHandleOp {
+                    op: GB_HANDLE_OP_INHERIT,
+                    handle: if selected.is_empty() {
+                        0
+                    } else {
+                        selected.as_ptr() as u64
+                    },
+                    options: selected.len() as u32,
+                    ..Default::default()
+                };
+                if ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op as *mut _) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if op.nt_status < 0 {
+                    return Err(std::io::Error::from_raw_os_error(9));
+                }
+            }
+            for file in &transfer {
+                if fcntl(file.as_raw_fd(), F_SETFD, 0i32) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().map_err(|e| match e.raw_os_error() {
+        Some(9) => STATUS_INVALID_HANDLE,
+        _ => STATUS_UNSUCCESSFUL,
+    })
+}
+
+// Use the kernel's fault-checked access to the caller's buffer. A malformed
+// NT pointer must not unwind a live creation or terminate the calling thread.
+#[repr(C)]
+struct IoVec {
+    base: u64,
+    len: usize,
+}
+
+fn transfer(address: u64, local: u64, len: usize, write: bool) -> Result<(), i32> {
+    if len == 0 {
+        return Ok(());
+    }
+    const SYS_PROCESS_VM_READV: i64 = 310;
+    const SYS_PROCESS_VM_WRITEV: i64 = 311;
+    let caller = IoVec { base: address, len };
+    let private = IoVec { base: local, len };
+    let n = unsafe {
+        syscall(
+            if write {
+                SYS_PROCESS_VM_WRITEV
+            } else {
+                SYS_PROCESS_VM_READV
+            },
+            getpid(),
+            &private,
+            1usize,
+            &caller,
+            1usize,
+            0usize,
+        )
+    };
+    if n == len as i64 {
+        Ok(())
+    } else {
+        Err(ACCESS_VIOLATION)
+    }
+}
+
+fn read<const N: usize>(address: u64) -> Result<[u8; N], i32> {
+    let mut value = [0u8; N];
+    transfer(address, value.as_mut_ptr() as u64, N, false)?;
+    Ok(value)
+}
+
+pub(super) fn write(address: u64, bytes: &[u8]) -> Result<(), i32> {
+    transfer(address, bytes.as_ptr() as u64, bytes.len(), true)
+}
+
+fn word(b: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
+}
+
+fn string(address: u64, bytes: usize) -> Result<String, i32> {
+    if bytes > u16::MAX as usize || !bytes.is_multiple_of(2) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut units = vec![0u16; bytes / 2];
+    transfer(address, units.as_mut_ptr() as u64, bytes, false)?;
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.contains(&0) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(String::from_utf16_lossy(&units))
+}
+
+fn parameters_string(bytes: &[u8], offset: usize) -> Result<String, i32> {
+    let len = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+    string(word(bytes, offset + 8), len as usize)
+}
+
+fn read_environment(address: u64) -> Result<Option<Vec<u8>>, i32> {
+    if address == 0 {
+        return Ok(None);
+    }
+    if address & 1 != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut data = Vec::new();
+    while data.len() < ENV_LIMIT {
+        let start = data.len();
+        let ptr = address.checked_add(start as u64).ok_or(ACCESS_VIOLATION)?;
+        let len = (4096 - (ptr as usize & 4095)).min(ENV_LIMIT - start);
+        data.resize(start + len, 0);
+        transfer(ptr, data[start..].as_mut_ptr() as u64, len, false)?;
+        for i in (start.saturating_sub(2)..data.len() - 2).step_by(2) {
+            if data[i..i + 4] == [0; 4] {
+                data.truncate(i + 4);
+                return Ok(Some(data));
+            }
+        }
+    }
+    Err(STATUS_INVALID_PARAMETER)
+}
+
+#[derive(Default)]
+struct Attributes {
+    image: String,
+    token: u64,
+    error_mode: Option<u32>,
+    handles: Vec<u64>,
+    client: (u64, u64),
+    image_info: (u64, u64),
+}
+
+impl Attributes {
+    fn capture(list: u64) -> Result<Self, i32> {
+        let mut result = Self::default();
+        if list == 0 {
+            return Ok(result);
+        }
+        let size = u64::from_le_bytes(read(list)?);
+        if !(8..=4096).contains(&size) || !(size - 8).is_multiple_of(32) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut seen = HashSet::new();
+        for offset in (8..size).step_by(32) {
+            let slot = read::<32>(list.checked_add(offset).ok_or(ACCESS_VIOLATION)?)?;
+            let id = word(&slot, 0) & 0xffff;
+            let n = word(&slot, 8) as usize;
+            let value = word(&slot, 16);
+            let used = word(&slot, 24);
+            if matches!(id, 2 | 3 | 5 | 6 | 9 | 11) && !seen.insert(id) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            match id {
+                2 if n == 8 && value != 0 => result.token = value,
+                3 if n >= 16 && value != 0 => result.client = (value, used),
+                5 if n >= 2 && value != 0 => result.image = string(value, n)?,
+                6 if n >= 64 && value != 0 => result.image_info = (value, used),
+                // PsAttributeErrorMode is a scalar. AppContainer membership
+                // comes from the validated primary token, never this value.
+                9 if n == 4 => result.error_mode = Some(value as u32),
+                11 if (8..=8 * 1024 * 1024).contains(&n) && n.is_multiple_of(8) => {
+                    result.handles.resize(n / 8, 0);
+                    transfer(value, result.handles.as_mut_ptr() as u64, n, false)?;
+                }
+                2 | 3 | 5 | 6 | 9 | 11 => return Err(STATUS_INVALID_PARAMETER),
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn call(name: &'static str, args: &[u64]) -> Result<(), i32> {
+    let id = crate::runtime::kernel_service(name).ok_or(STATUS_NOT_IMPLEMENTED)?;
+    let status = crate::runtime::kernel_service_call_slice(id, args);
+    if status == STATUS_SUCCESS {
+        return Ok(());
+    }
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!("[gbexec-proc] {name} failed during creation ({status:#x})");
+    }
+    Err(if status < 0 {
+        status
+    } else {
+        STATUS_UNSUCCESSFUL
+    })
+}
+
+struct PendingHandle(u64);
+
+impl PendingHandle {
+    fn open(name: &'static str, args: &mut [u64]) -> Result<Self, i32> {
+        let mut h = Self(0);
+        args[0] = &mut h.0 as *mut u64 as u64;
+        call(name, args)?;
+        if h.0 == 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        Ok(h)
+    }
+    fn publish(mut self) -> u64 {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PendingHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            crate::runtime::kernel_close_handle(self.0);
+        }
+    }
+}
+
+struct PendingChild(Option<Child>);
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0
+            && matches!(child.try_wait(), Ok(None))
+        {
+            // This is the unreaped Child returned by our own spawn. The
+            // kernel wait is killable even if no one else has its handle.
+            let _ = child.kill();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+fn await_registration(child: &mut Child, thread: u64) -> Result<(), i32> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return Err(INVALID_IMAGE);
+        }
+        let mut count = 0u32;
+        call(
+            "NtQueryInformationThread",
+            &[thread, 35, &mut count as *mut u32 as u64, 4, 0],
+        )?;
+        if count != 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(IO_TIMEOUT);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn image_handles(image: &str) -> Result<(PendingHandle, PendingHandle), i32> {
+    let units: Vec<u16> = image.encode_utf16().collect();
+    let n = u16::try_from(units.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let name = glassbone_uapi::UnicodeString {
+        length: n,
+        maximum_length: n,
+        buffer: units.as_ptr() as u64,
+        ..Default::default()
+    };
+    let oa = glassbone_uapi::ObjectAttributes {
+        length: 48,
+        object_name: &name as *const _ as u64,
+        attributes: 0x40,
+        ..Default::default()
+    };
+    let mut iosb = [0u64; 2];
+    let file = PendingHandle::open(
+        "NtOpenFile",
+        &mut [
+            0,
+            0x0012_0089,
+            &oa as *const _ as u64,
+            iosb.as_mut_ptr() as u64,
+            7,
+            0x60,
+        ],
+    )?;
+    let section = PendingHandle::open(
+        "NtCreateSection",
+        &mut [0, 0x000f_001f, 0, 0, 2, 0x0100_0000, file.0],
+    )?;
+    Ok((file, section))
+}
+
+fn output(attr: (u64, u64), data: &[u8]) -> Result<(), i32> {
+    if attr.0 != 0 {
+        write(attr.0, data)?;
+        if attr.1 != 0 {
+            write(attr.1, &(data.len() as u64).to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn create(a: &[u64; 11]) -> Result<(), i32> {
+    if a[0] == 0 || a[1] == 0 {
+        return Err(ACCESS_VIOLATION);
+    }
+    let flags = a[6] as u32;
+    let mut attr = Attributes::capture(a[10])?;
+    let mut cmdline = String::new();
+    let mut cwd = String::new();
+    let mut desktop = String::new();
+    let mut env = None;
+    if a[8] != 0 {
+        let params = read::<0xd0>(a[8])?;
+        if attr.image.is_empty() {
+            attr.image = parameters_string(&params, 0x60)?;
+        }
+        cwd = parameters_string(&params, 0x38)?;
+        cmdline = parameters_string(&params, 0x70)?;
+        desktop = parameters_string(&params, 0xc0)?;
+        env = read_environment(word(&params, 0x80))?;
+    }
+    if attr.image.is_empty() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let exe = nt_path_to_linux(0, &attr.image);
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={flags:#x}, selected={})",
+            attr.image,
+            exe.display(),
+            attr.handles.len()
+        );
+    }
+    if !exe.is_file() {
+        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+    let handles = if a[9] != 0 {
+        let input = read::<16>(a[9])?;
+        if word(&input, 0) != 0x58 || word(&input, 8) as u32 != 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        Some(image_handles(&attr.image)?)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new("/proc/self/exe");
+    let root = WINDOWS_ROOT_DIR
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    cmd.arg("--sysroot").arg(root.join("System32"));
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        cmd.arg("--trace");
+    }
+    cmd.arg(&exe)
+        .args(parse_windows_cmdline(&cmdline).into_iter().skip(1));
+    for (name, value) in [
+        ("GLASSBONE_WIN_CMDLINE", cmdline),
+        ("GLASSBONE_WIN_DESKTOP", desktop),
+    ] {
+        if value.is_empty() {
+            cmd.env_remove(name);
+        } else {
+            cmd.env(name, value);
+        }
+    }
+    if !cwd.is_empty() {
+        let path = nt_path_to_linux(0, &cwd);
+        if path.is_dir() {
+            cmd.current_dir(path);
+        }
+    }
+    let child = spawn(&mut cmd, attr.token, flags, attr.handles, env.as_deref())?;
+    drop(cmd);
+    let pid = child.id();
+    let mut pending = PendingChild(Some(child));
+    clear_process_exit_code(pid);
+    let id = crate::runtime::win_cid_from_linux(pid) as u64;
+    let cid = [id, id];
+    let cid_ptr = cid.as_ptr() as u64;
+
+    // Hold private, minimal grants while the child is unpublished. Return
+    // separate handles with exactly the rights and attributes NT requested.
+    let thread = PendingHandle::open("NtOpenThread", &mut [0, 0x42, 0, cid_ptr])?;
+    await_registration(pending.0.as_mut().unwrap(), thread.0)?;
+    let process = PendingHandle::open("NtOpenProcess", &mut [0, 0x610, 0, cid_ptr])?;
+    let mut basic = [0u64; 6];
+    call(
+        "NtQueryInformationProcess",
+        &[process.0, 0, basic.as_mut_ptr() as u64, 48, 0],
+    )?;
+    let peb = basic[1];
+    if peb == 0 || basic[4] != id {
+        return Err(INVALID_IMAGE);
+    }
+    if let Some(mode) = attr.error_mode {
+        call(
+            "NtSetInformationProcess",
+            &[process.0, 12, &mode as *const u32 as u64, 4],
+        )?;
+    }
+    let proc_out = PendingHandle::open("NtOpenProcess", &mut [0, a[2], a[4], cid_ptr])?;
+    let thread_out = PendingHandle::open("NtOpenThread", &mut [0, a[3], a[5], cid_ptr])?;
+    if attr.image_info.0 != 0 {
+        let mut info = [0u8; 64];
+        call(
+            "NtQueryInformationProcess",
+            &[process.0, 37, info.as_mut_ptr() as u64, 64, 0],
+        )?;
+        output(attr.image_info, &info)?;
+    }
+    if let Some((file, section)) = &handles {
+        let mut upp = 0u64;
+        let mut bytes = 0u64;
+        call(
+            "NtReadVirtualMemory",
+            &[
+                process.0,
+                peb.checked_add(0x20).ok_or(INVALID_IMAGE)?,
+                &mut upp as *mut u64 as u64,
+                8,
+                &mut bytes as *mut u64 as u64,
+            ],
+        )?;
+        if bytes != 8 || upp == 0 {
+            return Err(INVALID_IMAGE);
+        }
+        let mut success = [0u8; 0x50];
+        success[..4].copy_from_slice(&6u32.to_le_bytes()); // PsCreateSuccess
+        for (offset, value) in [(0x18, file.0), (0x20, section.0), (0x28, upp), (0x38, peb)] {
+            success[offset - 8..offset].copy_from_slice(&value.to_le_bytes());
+        }
+        write(a[9] + 8, &success)?;
+    }
+    let mut client = [0u8; 16];
+    client[..8].copy_from_slice(&id.to_le_bytes());
+    client[8..].copy_from_slice(&id.to_le_bytes());
+    output(attr.client, &client)?;
+    write(a[0], &proc_out.0.to_le_bytes())?;
+    write(a[1], &thread_out.0.to_le_bytes())?;
+    if a[7] & 1 == 0 {
+        call("NtResumeThread", &[thread.0, 0])?;
+    }
+    if let Some((file, section)) = handles {
+        file.publish();
+        section.publish();
+    }
+    let ph = proc_out.publish();
+    thread_out.publish();
+    let owner = Arc::new(Mutex::new(pending.0.take()));
+    with_nt(|st| {
+        st.handles
+            .insert(ph, NtObject::Process { child: owner, pid });
+    });
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[gbexec-proc] parent={} spawned child={} exe='{}' proc_flags=0x{:x}",
+            std::process::id(),
+            pid,
+            exe.display(),
+            flags
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn nt_create_user_process(args: &[u64; 11]) -> i32 {
+    match create(args) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(status) => status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_is_private_sealed_and_double_terminated() {
+        let valid = [97, 0, 61, 0, 98, 0, 0, 0, 0, 0];
+        let mut f = environment_file(&valid).unwrap();
+        assert!(f.write_all(b"x").is_err());
+        assert_eq!(unsafe { fcntl(f.as_raw_fd(), 1) } & 1, 1);
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        assert_eq!(data, valid);
+        assert!(environment_file(&valid[..8]).is_err());
+        assert!(environment_file(&[0; ENV_LIMIT + 2]).is_err());
+        assert_eq!(
+            read_environment(valid.as_ptr() as u64).unwrap().unwrap(),
+            valid
+        );
+    }
+
+    #[test]
+    fn invalid_pointers_and_duplicate_tokens_do_not_launch_children() {
+        assert_eq!(read::<8>(1), Err(ACCESS_VIOLATION));
+        assert_eq!(write(1, &[0; 8]), Err(ACCESS_VIOLATION));
+        let attrs = [72u64, 0x60002, 8, 12, 0, 0x60002, 8, 16, 0];
+        assert!(matches!(
+            Attributes::capture(attrs.as_ptr() as u64),
+            Err(STATUS_INVALID_PARAMETER)
+        ));
+        assert!(matches!(Attributes::capture(1), Err(ACCESS_VIOLATION)));
+    }
+
+    #[test]
+    fn error_mode_is_a_scalar_not_a_pointer() {
+        let attrs = [40u64, 0x20009, 4, 3, 0];
+        let parsed = Attributes::capture(attrs.as_ptr() as u64).unwrap();
+        assert_eq!(parsed.error_mode, Some(3));
+        assert_eq!(parsed.token, 0);
+    }
+}

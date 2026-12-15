@@ -13,7 +13,6 @@ mod d3dkmt;
 mod dxbc;
 mod nt_syscalls;
 mod regf;
-mod remote_vm;
 mod runtime;
 mod wddm_d3d11;
 mod wddm_d3d9;
@@ -145,7 +144,16 @@ const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
 const PR_SYS_DISPATCH_OFF: u64 = 0;
 const PR_SYS_DISPATCH_ON: u64 = 1;
 
+static CHILD_SESSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+pub(crate) fn is_created_child() -> bool {
+    CHILD_SESSION.get().is_some()
+}
+
 pub(crate) fn process_session_id() -> u32 {
+    if let Some(sid) = CHILD_SESSION.get() {
+        return *sid;
+    }
     static SID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SID.get_or_init(|| {
         std::env::var("GLASSBONE_SESSION_ID")
@@ -2770,10 +2778,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                let is_session0 = env::var("GLASSBONE_SESSION_ID")
-                    .ok()
-                    .map(|s| s.trim() == "0")
-                    .unwrap_or(false);
+                let is_session0 = process_session_id() == 0;
                 if is_session0 {
                     None
                 } else {
@@ -2787,14 +2792,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         // UTF-16LE environment block (inherit parent Windows environment when spawned via NtCreateUserProcess)
         let mut epos = 0usize;
         let eptr = env_blk as *mut u16;
-        let inherited_env = env::var("GLASSBONE_WIN_ENV_FILE")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .and_then(|p| {
-                let data = std::fs::read(&p).ok();
-                let _ = std::fs::remove_file(&p);
-                data
-            });
+        let inherited_env = nt_syscalls::creation::environment()?;
         if let Some(raw_env) = inherited_env
             && raw_env.len() >= 4
         {
@@ -3460,12 +3458,25 @@ fn main() -> ExitCode {
         }
     };
     GB_FD.store(file.into_raw_fd(), Ordering::Release);
+    match nt_syscalls::creation::adopt() {
+        Ok(Some(sid)) => {
+            let _ = CHILD_SESSION.set(sid);
+        }
+        Ok(None) => {}
+        Err(st) => {
+            eprintln!("gbexec: child identity rejected ({st:#x})");
+            return ExitCode::FAILURE;
+        }
+    }
 
     if let Err(e) = setup_kuser_shared_data() {
         eprintln!("gbexec: {e}");
         return ExitCode::FAILURE;
     }
-    nt_syscalls::init_inherited_handles();
+    if let Err(st) = nt_syscalls::creation::init_inherited_handles() {
+        eprintln!("gbexec: handle inheritance failed ({st:#x})");
+        return ExitCode::FAILURE;
+    }
 
     // Install crash handler and TEB/PEB/TLS BEFORE loading PE modules so
     // static DLL dependencies (`tier0_s64.dll`, `vstdlib_s64.dll`, `libcef.dll`)
@@ -3930,10 +3941,7 @@ fn main() -> ExitCode {
                         .ok()
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            let is_session0 = env::var("GLASSBONE_SESSION_ID")
-                                .ok()
-                                .map(|s| s.trim() == "0")
-                                .unwrap_or(false);
+                            let is_session0 = process_session_id() == 0;
                             if is_session0 {
                                 None
                             } else {
@@ -4145,6 +4153,10 @@ fn main() -> ExitCode {
             }
             {
                 let sid = process_session_id();
+                if sid > glassbone_uapi::GB_PROC_SESSION_MASK {
+                    eprintln!("gbexec: session id out of range");
+                    return ExitCode::FAILURE;
+                }
                 let mut reg = glassbone_uapi::GbRegisterProcess {
                     peb_addr: peb as u64,
                     wow64_peb_addr: nt_syscalls::get_peb32_address(),
@@ -4152,6 +4164,11 @@ fn main() -> ExitCode {
                     image_size: exe_meta.size_of_image,
                     flags: u32::from(exe_meta.is_pe32)
                         | glassbone_uapi::GB_PROC_FLAG_HAS_SESSION
+                        | if is_created_child() {
+                            glassbone_uapi::GB_PROC_FLAG_START_SUSPENDED
+                        } else {
+                            0
+                        }
                         | (sid & glassbone_uapi::GB_PROC_SESSION_MASK)
                             .wrapping_shl(glassbone_uapi::GB_PROC_SESSION_SHIFT),
                     image_path: [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
@@ -4164,6 +4181,12 @@ fn main() -> ExitCode {
                     .map(|g| g.join(" "))
                     .unwrap_or_else(|_| exe.clone());
                 glassbone_uapi::copy_str_to_fixed(&mut reg.command_line, &cmdline_str);
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    eprintln!(
+                        "[gbexec-proc] registering session={sid} suspended={}",
+                        is_created_child()
+                    );
+                }
                 let gb_fd = GB_FD.load(Ordering::Acquire);
                 if gb_fd < 0
                     || unsafe {
@@ -4172,17 +4195,6 @@ fn main() -> ExitCode {
                 {
                     eprintln!("gbexec: kernel process registration failed");
                     return ExitCode::FAILURE;
-                }
-            }
-            // Before any Windows code: other processes (LSA) may allocate memory here.
-            remote_vm::init_own_arena(exe_meta.is_pe32);
-            if env::var("GLASSBONE_START_SUSPENDED").as_deref() == Ok("1") {
-                unsafe {
-                    runtime::syscall(
-                        62, /* SYS_kill */
-                        runtime::getpid() as i64,
-                        19, /* SIGSTOP */
-                    );
                 }
             }
             eprintln!(

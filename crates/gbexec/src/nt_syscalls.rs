@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod creation;
 mod kernel_alpc;
 mod kernel_file;
 mod kernel_iocp;
@@ -7033,10 +7034,6 @@ pub fn record_process_exit_code(pid: u32, code: u32) {
     }
     let path = format!("/dev/shm/gb_exit_{pid}");
     let _ = std::fs::write(&path, code.to_le_bytes());
-    if pid == std::process::id() {
-        // This process is exiting: nobody may allocate in it any more.
-        crate::remote_vm::remove_own_arena();
-    }
 }
 
 fn read_process_exit_code(pid: u32) -> Option<u32> {
@@ -8626,14 +8623,6 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
 use token::{TokenData, process_token};
 
 /// This process's user SID (TokenUser), for the places that report "who is calling".
-fn write_user_sid(dst: *mut u8) -> usize {
-    let t = process_token();
-    unsafe { ptr::copy_nonoverlapping(t.user.as_ptr(), dst, t.user.len()) };
-    t.user.len()
-}
-
-/// The token behind a handle: a kernel Token object (K4), a legacy token object,
-/// else (pseudo handles such as NtCurrentProcessToken) this process's token.
 fn token_data_for_handle(h: u64) -> Arc<TokenData> {
     if kernel_security::is_available()
         && kernel_sync::is_kernel_handle(h)
@@ -8942,714 +8931,6 @@ fn parse_windows_cmdline(cmdline: &str) -> Vec<String> {
         args.push(cur);
     }
     args
-}
-
-pub fn init_inherited_handles() {
-    let Ok(spec) = std::env::var("GLASSBONE_INHERIT_HANDLES") else {
-        return;
-    };
-    if spec.is_empty() {
-        return;
-    }
-    let mut max_h = NT_HANDLE_BASE;
-    for entry in spec.split(',') {
-        let parts: Vec<&str> = entry.split(':').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let Ok(h) = u64::from_str_radix(parts[0], 16) else {
-            continue;
-        };
-        let Ok(fd) = parts[2].parse::<i32>() else {
-            continue;
-        };
-        if fd < 0 {
-            continue;
-        }
-        let obj = match parts[1] {
-            "file" => NtObject::File {
-                file: Some(unsafe { File::from_raw_fd(fd) }),
-                path: PathBuf::from("/tmp/gb_inherited_fd"),
-                is_dir: false,
-                dir_entries: Vec::new(),
-                dir_cursor: 0,
-                dir_scanned: false,
-            },
-            "sec" => {
-                let size = parts
-                    .get(3)
-                    .and_then(|s| usize::from_str_radix(s, 16).ok())
-                    .unwrap_or(4096);
-                let readonly = parts.get(4).is_some_and(|s| *s == "1");
-                NtObject::Section {
-                    fd: Some(fd),
-                    size,
-                    readonly,
-                    fixed_base: 0,
-                }
-            }
-            _ => continue,
-        };
-        // Inherited handles keep their values, in the kernel's table too
-        if crate::runtime::kernel_reserve_handle(h, true).is_none()
-            && GB_FD.load(Ordering::Acquire) >= 0
-        {
-            eprintln!("gbexec: inherited handle {h:#x} is taken in the kernel table");
-            continue;
-        }
-        with_nt(|st| {
-            st.handles.insert(h, obj);
-        });
-        if h >= max_h {
-            max_h = h + 4;
-        }
-    }
-    NEXT_NT_HANDLE.fetch_max(max_h, Ordering::AcqRel);
-}
-
-fn nt_create_user_process(args: &[u64; 11]) -> i32 {
-    let out_proc = args[0] as *mut u64;
-    let out_thread = args[1] as *mut u64;
-    let proc_flags = args[6] as u32;
-    let thread_flags = args[7] as u32;
-    let start_suspended = (thread_flags & 1) != 0;
-    let params = args[8] as *const u8;
-    let create_info = args[9] as *mut u8;
-    let attr_list = args[10] as *const u8;
-
-    let mut image_nt = String::new();
-    let mut client_id_out: *mut u8 = ptr::null_mut();
-    let mut image_info_out: (*mut u8, usize) = (ptr::null_mut(), 0);
-    let mut explicit_inherit: Vec<u64> = Vec::new();
-    const PS_ATTRIBUTE_TOKEN_NUMBER: u64 = 0x0002;
-    const PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER: u64 = 0x0009;
-    let mut child_token: Option<Arc<TokenData>> = None;
-    let mut child_token_handle: Option<u64> = None;
-    let mut sec_caps: Option<(u64, u64, u32)> = None; // (AppContainerSid, Capabilities, CapabilityCount)
-
-    if !attr_list.is_null() {
-        let mut total_b = [0u8; 8];
-        unsafe { ptr::copy_nonoverlapping(attr_list, total_b.as_mut_ptr(), 8) };
-        let total_len = usize::from_le_bytes(total_b);
-        let mut off = 8usize;
-        while off + 32 <= total_len && off < 4096 {
-            let mut attr_b = [0u8; 8];
-            let mut sz_b = [0u8; 8];
-            let mut val_b = [0u8; 8];
-            unsafe {
-                ptr::copy_nonoverlapping(attr_list.add(off), attr_b.as_mut_ptr(), 8);
-                ptr::copy_nonoverlapping(attr_list.add(off + 8), sz_b.as_mut_ptr(), 8);
-                ptr::copy_nonoverlapping(attr_list.add(off + 16), val_b.as_mut_ptr(), 8);
-            }
-            let attr_id = u64::from_le_bytes(attr_b);
-            let sz = usize::from_le_bytes(sz_b);
-            let val_ptr = u64::from_le_bytes(val_b);
-            if attr_id == 0x20005 && val_ptr != 0 && sz >= 2 {
-                // PS_ATTRIBUTE_IMAGE_NAME: UTF-16LE buffer
-                let units = unsafe { core::slice::from_raw_parts(val_ptr as *const u16, sz / 2) };
-                let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-                image_nt = String::from_utf16_lossy(&units[..end]);
-            } else if attr_id == 0x10003 && val_ptr != 0 && sz >= 16 {
-                client_id_out = val_ptr as *mut u8;
-            } else if (attr_id & 0xFFFF) == 0x0006 && val_ptr != 0 && sz >= 64 {
-                // PS_ATTRIBUTE_IMAGE_INFO (SECTION_IMAGE_INFORMATION)
-                image_info_out = (val_ptr as *mut u8, sz);
-            } else if (attr_id & 0xFFFF) == PS_ATTRIBUTE_TOKEN_NUMBER && val_ptr != 0 {
-                // PS_ATTRIBUTE_TOKEN (CreateProcessAsUser): the child's primary token.
-                child_token_handle = Some(val_ptr);
-                child_token = Some(token_data_for_handle(val_ptr));
-            } else if (attr_id & 0xFFFF) == PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER
-                && val_ptr != 0
-                && sz >= 24
-            {
-                // PS_ATTRIBUTE_SECURITY_CAPABILITIES: SECURITY_CAPABILITIES { AppContainerSid, Capabilities, CapabilityCount, Reserved }
-                let mut sc_b = [0u8; 24];
-                unsafe { ptr::copy_nonoverlapping(val_ptr as *const u8, sc_b.as_mut_ptr(), 24) };
-                let ac_sid = u64::from_le_bytes(sc_b[0..8].try_into().unwrap());
-                let caps_ptr = u64::from_le_bytes(sc_b[8..16].try_into().unwrap());
-                let cap_cnt = u32::from_le_bytes(sc_b[16..20].try_into().unwrap());
-                if ac_sid != 0 {
-                    sec_caps = Some((ac_sid, caps_ptr, cap_cnt));
-                }
-            } else if (attr_id & 0xFFFF) == 0x000B && val_ptr != 0 && sz >= 8 {
-                // PS_ATTRIBUTE_HANDLE_LIST (PsAttributeHandleList = 11): array of HANDLE values to inherit
-                if !sz.is_multiple_of(8) || sz / 8 > (1 << 20) || !explicit_inherit.is_empty() {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                let count = sz / 8;
-                let slice = unsafe { core::slice::from_raw_parts(val_ptr as *const u64, count) };
-                explicit_inherit.extend_from_slice(slice);
-            }
-            off += 32;
-        }
-    }
-
-    let mut cmdline = String::new();
-    let mut cur_dir = String::new();
-    let mut desktop_info = String::new();
-    let mut win_env_bytes: Option<Vec<u8>> = None;
-    if !params.is_null() {
-        let cur_us = unsafe { params.add(0x38) as *const UnicodeString };
-        let img_us = unsafe { params.add(0x60) as *const UnicodeString };
-        let cmd_us = unsafe { params.add(0x70) as *const UnicodeString };
-        let desk_us = unsafe { params.add(0xC0) as *const UnicodeString };
-        cur_dir = read_unicode_string(cur_us).unwrap_or_default();
-        if image_nt.is_empty() {
-            image_nt = read_unicode_string(img_us).unwrap_or_default();
-        }
-        cmdline = read_unicode_string(cmd_us).unwrap_or_default();
-        desktop_info = read_unicode_string(desk_us).unwrap_or_default();
-        let mut env_ptr_b = [0u8; 8];
-        unsafe { ptr::copy_nonoverlapping(params.add(0x80), env_ptr_b.as_mut_ptr(), 8) };
-        let env_ptr = u64::from_le_bytes(env_ptr_b) as *const u16;
-        if !env_ptr.is_null() {
-            // Scan UTF-16LE double-NUL-terminated environment block (capped at 32766 u16s = ~64 KiB).
-            let mut units: Vec<u16> = Vec::new();
-            let mut i = 0usize;
-            while i < 32766 {
-                let c = unsafe { *env_ptr.add(i) };
-                units.push(c);
-                i += 1;
-                if c == 0 {
-                    let next = unsafe { *env_ptr.add(i) };
-                    if next == 0 {
-                        units.push(0);
-                        break;
-                    }
-                }
-            }
-            if units.len() >= 2 {
-                let mut raw = Vec::with_capacity(units.len() * 2);
-                for u in units {
-                    raw.extend_from_slice(&u.to_le_bytes());
-                }
-                win_env_bytes = Some(raw);
-            }
-        }
-    }
-
-    let linux_exe = nt_path_to_linux(0, &image_nt);
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={proc_flags:#x}, selected={})",
-            image_nt,
-            linux_exe.display(),
-            explicit_inherit.len()
-        );
-    }
-
-    if !linux_exe.is_file() {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    }
-
-    let mut cmd = std::process::Command::new("/proc/self/exe");
-    if let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) {
-        cmd.arg("--sysroot").arg(wr.join("System32"));
-    }
-    // A traced process's children are traced from their first system call
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        cmd.arg("--trace");
-    }
-    cmd.arg(&linux_exe);
-    let parsed = parse_windows_cmdline(&cmdline);
-    if parsed.len() > 1 {
-        for arg in &parsed[1..] {
-            cmd.arg(arg);
-        }
-    }
-    if !cmdline.is_empty() {
-        cmd.env("GLASSBONE_WIN_CMDLINE", &cmdline);
-    } else {
-        cmd.env_remove("GLASSBONE_WIN_CMDLINE");
-    }
-    if !desktop_info.is_empty() {
-        cmd.env("GLASSBONE_WIN_DESKTOP", &desktop_info);
-    } else {
-        cmd.env_remove("GLASSBONE_WIN_DESKTOP");
-    }
-    // If PS_ATTRIBUTE_SECURITY_CAPABILITIES requested an AppContainer child,
-    // derive a real Ring-0 LowBox token via NtCreateLowBoxToken.
-    let mut owned_lowbox_tok: Option<u64> = None;
-    let mut direct_kernel_tok: Option<u64> = child_token_handle
-        .filter(|&h| kernel_security::is_available() && kernel_sync::is_kernel_handle(h));
-    if let Some((ac_sid, caps_ptr, cap_cnt)) = sec_caps
-        && let Some(lb_svc) = crate::runtime::kernel_service("NtCreateLowBoxToken")
-    {
-        let base_tok = direct_kernel_tok.unwrap_or(u64::MAX - 3); // CurrentProcessToken (-4)
-        let mut lb_h: u64 = 0;
-        let lb_args: [u64; 11] = [
-            &mut lb_h as *mut u64 as u64,
-            base_tok,
-            0x000F_01FF, // TOKEN_ALL_ACCESS
-            0,
-            ac_sid,
-            u64::from(cap_cnt),
-            caps_ptr,
-            0,
-            0,
-            0,
-            0,
-        ];
-        if crate::runtime::kernel_service_call(lb_svc, &lb_args) == STATUS_SUCCESS && lb_h != 0 {
-            owned_lowbox_tok = Some(lb_h);
-            direct_kernel_tok = Some(lb_h);
-        }
-    }
-
-    // The child's primary token: when we have a real Ring-0 kernel token handle
-    // (explicit PS_ATTRIBUTE_TOKEN or derived LowBox token), attach it directly to
-    // the child's EPROCESS via kernel_set_process_token before LdrInitializeThunk so
-    // AppContainer/LowBox metadata and capabilities are preserved losslessly.
-    let attach_tok_via_stop = direct_kernel_tok.is_some();
-    if let Some(tok_h) = direct_kernel_tok {
-        cmd.env_remove("GLASSBONE_TOKEN_SPEC");
-        cmd.env_remove("GLASSBONE_TOKEN");
-        if let Some(q_id) = crate::runtime::kernel_service("NtQueryInformationToken") {
-            let mut sid_val: u32 = 0;
-            let mut ret_len: u32 = 0;
-            let mut qargs = [0u64; 11];
-            qargs[0] = tok_h;
-            qargs[1] = 12; // TokenSessionId
-            qargs[2] = &mut sid_val as *mut u32 as u64;
-            qargs[3] = 4;
-            qargs[4] = &mut ret_len as *mut u32 as u64;
-            if crate::runtime::kernel_service_call(q_id, &qargs) == STATUS_SUCCESS {
-                cmd.env("GLASSBONE_SESSION_ID", sid_val.to_string());
-            }
-        }
-    } else if let Some(token) = child_token {
-        cmd.env("GLASSBONE_TOKEN_SPEC", token.to_spec());
-    } else if kernel_security::is_available() {
-        cmd.env_remove("GLASSBONE_TOKEN_SPEC");
-        cmd.env_remove("GLASSBONE_TOKEN");
-    } else {
-        cmd.env("GLASSBONE_TOKEN_SPEC", process_token().to_spec());
-    }
-    if let Some(ref raw_env) = win_env_bytes {
-        let my_pid = unsafe { getpid() as u32 };
-        let seq = NEXT_REMOTE_HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let env_file = format!("/dev/shm/gb_wenv_{my_pid}_{seq}");
-        if std::fs::write(&env_file, raw_env).is_ok() {
-            cmd.env("GLASSBONE_WIN_ENV_FILE", &env_file);
-        } else {
-            cmd.env_remove("GLASSBONE_WIN_ENV_FILE");
-        }
-    } else {
-        cmd.env_remove("GLASSBONE_WIN_ENV_FILE");
-    }
-
-    // Inherit requested Windows handles across execve via dup() (which clears FD_CLOEXEC)
-    let mut dup_fds: Vec<i32> = Vec::new();
-    let mut inherit_specs: Vec<String> = Vec::new();
-    let want_inherit = !explicit_inherit.is_empty() || (proc_flags & 0x04) != 0;
-    if want_inherit {
-        use std::os::unix::process::CommandExt;
-        let fd = GB_FD.load(Ordering::Acquire);
-        if fd < 0 {
-            return STATUS_INVALID_HANDLE;
-        }
-        let cand_handles: Vec<u64> = with_nt(|st| {
-            st.handles
-                .keys()
-                .copied()
-                .filter(|h| st.handle_flags.get(h).copied().unwrap_or(0) & HANDLE_FLAG_INHERIT != 0)
-                .filter(|h| explicit_inherit.is_empty() || explicit_inherit.contains(h))
-                .collect()
-        });
-        // vfork is unsuitable here. Command::pre_exec runs after fork, while
-        // the descriptor is still shared and before any child Windows code.
-        // Use only async-signal-safe, allocation-free operations in the child.
-        unsafe {
-            cmd.pre_exec(move || {
-                let mut op = glassbone_uapi::GbHandleOp {
-                    op: glassbone_uapi::GB_HANDLE_OP_INHERIT,
-                    handle: if explicit_inherit.is_empty() {
-                        0
-                    } else {
-                        explicit_inherit.as_ptr() as u64
-                    },
-                    options: explicit_inherit.len() as u32,
-                    ..Default::default()
-                };
-                if ioctl(fd, glassbone_uapi::GLASSBONE_IOC_HANDLE, &mut op as *mut _) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if op.nt_status < 0 {
-                    return Err(std::io::Error::from_raw_os_error(9));
-                }
-                Ok(())
-            });
-        }
-        for h in cand_handles {
-            let entry = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::File { file: Some(f), .. }) => {
-                    Some((0u8, f.as_raw_fd(), 0usize, false))
-                }
-                Some(NtObject::Section {
-                    fd: Some(fd),
-                    size,
-                    readonly,
-                    ..
-                }) => Some((1u8, *fd, *size, *readonly)),
-                _ => None,
-            });
-            if let Some((kind, raw_fd, size, ro)) = entry {
-                let nfd = unsafe { syscall(SYS_DUP, raw_fd) as i32 };
-                if nfd >= 0 {
-                    dup_fds.push(nfd);
-                    if kind == 0 {
-                        inherit_specs.push(format!("{h:x}:file:{nfd}"));
-                    } else {
-                        inherit_specs.push(format!(
-                            "{h:x}:sec:{nfd}:{size:x}:{}",
-                            if ro { 1 } else { 0 }
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if !inherit_specs.is_empty() {
-        cmd.env("GLASSBONE_INHERIT_HANDLES", inherit_specs.join(","));
-    } else {
-        cmd.env_remove("GLASSBONE_INHERIT_HANDLES");
-    }
-
-    if start_suspended || attach_tok_via_stop {
-        cmd.env("GLASSBONE_START_SUSPENDED", "1");
-    } else {
-        cmd.env_remove("GLASSBONE_START_SUSPENDED");
-    }
-    if !cur_dir.is_empty() {
-        let ldir = nt_path_to_linux(0, &cur_dir);
-        if ldir.is_dir() {
-            cmd.current_dir(ldir);
-        }
-    }
-
-    let spawn_res = cmd.spawn();
-    for fd in dup_fds {
-        unsafe { syscall(SYS_CLOSE, fd) };
-    }
-    let Ok(child) = spawn_res else {
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            eprintln!("[gbexec-nt] process creation failed: {:?}", spawn_res.err());
-        }
-        if let Some(lb_h) = owned_lowbox_tok {
-            let _ = crate::runtime::kernel_close_handle(lb_h);
-        }
-        return STATUS_UNSUCCESSFUL;
-    };
-    let pid = child.id();
-    clear_process_exit_code(pid);
-    if start_suspended || attach_tok_via_stop {
-        let stat_path = format!("/proc/{pid}/stat");
-        for _ in 0..600 {
-            if let Ok(s) = std::fs::read_to_string(&stat_path)
-                && let Some(rp) = s.rfind(')')
-            {
-                let st_ch = s[rp + 1..].trim_start();
-                if st_ch.starts_with('T') || st_ch.starts_with('Z') || st_ch.starts_with('X') {
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-    let win_pid_for_tok = crate::runtime::win_cid_from_linux(pid);
-    if let Some(tok_h) = direct_kernel_tok {
-        let _ = crate::runtime::kernel_set_process_token(win_pid_for_tok, tok_h);
-    }
-    if let Some(lb_h) = owned_lowbox_tok {
-        let _ = crate::runtime::kernel_close_handle(lb_h);
-    }
-    if attach_tok_via_stop && !start_suspended {
-        unsafe {
-            crate::runtime::syscall(62 /* SYS_kill */, pid as i64, 18 /* SIGCONT */);
-        }
-    }
-    if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-        eprintln!(
-            "[gbexec-proc] parent={} spawned child={} exe='{}' proc_flags=0x{:x}",
-            std::process::id(),
-            pid,
-            linux_exe.display(),
-            proc_flags
-        );
-    }
-    let shared_child = Arc::new(Mutex::new(Some(child)));
-    let win_pid = crate::runtime::win_cid_from_linux(pid);
-    let proc_h = {
-        let mut kh = 0u64;
-        let cid: [u64; 2] = [win_pid as u64, 0];
-        let opened = crate::runtime::kernel_service("NtOpenProcess").is_some_and(|svc| {
-            crate::runtime::kernel_service_call_slice(
-                svc,
-                &[
-                    &mut kh as *mut u64 as u64,
-                    0x001F_0FFF, // PROCESS_ALL_ACCESS
-                    0,
-                    cid.as_ptr() as u64,
-                ],
-            ) == STATUS_SUCCESS
-                && kh != 0
-        });
-        if opened {
-            with_nt(|st| {
-                st.handles.insert(
-                    kh,
-                    NtObject::Process {
-                        child: Arc::clone(&shared_child),
-                        pid,
-                    },
-                );
-            });
-            kh
-        } else {
-            alloc_handle(NtObject::Process {
-                child: Arc::clone(&shared_child),
-                pid,
-            })
-        }
-    };
-    let thread_h = {
-        let mut kh = 0u64;
-        let cid: [u64; 2] = [win_pid as u64, win_pid as u64];
-        let opened = crate::runtime::kernel_service("NtOpenThread").is_some_and(|svc| {
-            crate::runtime::kernel_service_call_slice(
-                svc,
-                &[
-                    &mut kh as *mut u64 as u64,
-                    0x001F_03FF, // THREAD_ALL_ACCESS
-                    0,
-                    cid.as_ptr() as u64,
-                ],
-            ) == STATUS_SUCCESS
-                && kh != 0
-        });
-        let tobj = NtObject::Thread {
-            tid: win_pid,
-            done: Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-            gate: Arc::new((Mutex::new(start_suspended), Condvar::new())),
-        };
-        if opened {
-            with_nt(|st| {
-                st.handles.insert(kh, tobj);
-            });
-            kh
-        } else {
-            alloc_handle(tobj)
-        }
-    };
-    if !out_proc.is_null() {
-        unsafe { *out_proc = proc_h };
-    }
-    if !out_thread.is_null() {
-        unsafe { *out_thread = thread_h };
-    }
-    if !client_id_out.is_null() {
-        unsafe {
-            ptr::copy_nonoverlapping((win_pid as u64).to_le_bytes().as_ptr(), client_id_out, 8);
-            ptr::copy_nonoverlapping(
-                (win_pid as u64).to_le_bytes().as_ptr(),
-                client_id_out.add(8),
-                8,
-            );
-        }
-    }
-    if !image_info_out.0.is_null() && image_info_out.1 >= 64 {
-        // Populate SECTION_IMAGE_INFORMATION (SubSystemType=GUI(2), Machine=AMD64(0x8664))
-        let dst = image_info_out.0;
-        let subsys: u32 = std::fs::read(&linux_exe)
-            .ok()
-            .and_then(|b| {
-                let pe = u32::from_le_bytes(b.get(0x3C..0x40)?.try_into().ok()?) as usize;
-                let ss = u16::from_le_bytes(b.get(pe + 24 + 68..pe + 24 + 70)?.try_into().ok()?);
-                Some(ss as u32)
-            })
-            .unwrap_or(2);
-        unsafe {
-            ptr::write_bytes(dst, 0, image_info_out.1);
-            ptr::copy_nonoverlapping(0x0001_4000_1000_u64.to_le_bytes().as_ptr(), dst, 8); // TransferAddress
-            ptr::copy_nonoverlapping(0x0010_0000u64.to_le_bytes().as_ptr(), dst.add(0x10), 8); // MaxStack
-            ptr::copy_nonoverlapping(0x0001_0000u64.to_le_bytes().as_ptr(), dst.add(0x18), 8); // CommitStack
-            ptr::copy_nonoverlapping(subsys.to_le_bytes().as_ptr(), dst.add(0x20), 4); // SubSystemType
-            ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), dst.add(0x26), 2); // SubSystemMajor
-            ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), dst.add(0x28), 2); // OsMajor
-            ptr::copy_nonoverlapping(0x0022u16.to_le_bytes().as_ptr(), dst.add(0x2C), 2); // ImageCharacteristics
-            ptr::copy_nonoverlapping(0x8160u16.to_le_bytes().as_ptr(), dst.add(0x2E), 2); // DllCharacteristics
-            ptr::copy_nonoverlapping(0x8664u16.to_le_bytes().as_ptr(), dst.add(0x30), 2); // Machine = AMD64
-            *dst.add(0x32) = 1; // ImageContainsCode
-        }
-    }
-    if !create_info.is_null() {
-        // Query the child's live PEB and RTL_USER_PROCESS_PARAMETERS addresses from
-        // glassbone.ko so CreateProcessInternalW / basesrv.dll / sxssrv.dll receive
-        // authentic SuccessState.PebAddressNative (+0x38) and UserProcessParametersNative (+0x28).
-        let mut child_peb = 0u64;
-        let mut child_upp = 0u64;
-        if let Some(q_svc) = crate::runtime::kernel_service("NtQueryInformationProcess") {
-            let mut pbi = [0u64; 6];
-            for attempt in 0..40 {
-                let mut ret_len = 0u32;
-                let st = crate::runtime::kernel_service_call_slice(
-                    q_svc,
-                    &[
-                        proc_h,
-                        0, // ProcessBasicInformation
-                        pbi.as_mut_ptr() as u64,
-                        48,
-                        &mut ret_len as *mut u32 as u64,
-                    ],
-                );
-                if st == STATUS_SUCCESS && pbi[1] != 0 {
-                    child_peb = pbi[1];
-                    break;
-                }
-                if start_suspended && attempt >= 4 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        if child_peb != 0
-            && let Some(r_svc) = crate::runtime::kernel_service("NtReadVirtualMemory")
-        {
-            let mut xfer = 0u64;
-            let _ = crate::runtime::kernel_service_call_slice(
-                r_svc,
-                &[
-                    proc_h,
-                    child_peb + 0x20, // PEB.ProcessParameters
-                    &mut child_upp as *mut u64 as u64,
-                    8,
-                    &mut xfer as *mut u64 as u64,
-                ],
-            );
-        }
-        // Open real kernel FileHandle (+0x18) and SectionHandle (+0x20) for the child
-        // image in the caller's handle table so CreateProcessInternalW / basesrv.dll /
-        // sxssrv.dll can duplicate and inspect the image's embedded WinSxS manifest.
-        let mut child_file_h = 0u64;
-        let mut child_sec_h = 0u64;
-        if !image_nt.is_empty()
-            && let Some(open_svc) = crate::runtime::kernel_service("NtOpenFile")
-        {
-            let mut utf16: Vec<u16> = image_nt.encode_utf16().collect();
-            utf16.push(0);
-            let byte_len = ((utf16.len() - 1) * 2) as u16;
-            let max_len = (utf16.len() * 2) as u16;
-            #[repr(C)]
-            struct Ustr {
-                len: u16,
-                max: u16,
-                pad: u32,
-                buf: u64,
-            }
-            #[repr(C)]
-            struct ObjAttr {
-                len: u32,
-                pad0: u32,
-                root: u64,
-                name: u64,
-                attrs: u32,
-                pad1: u32,
-                sd: u64,
-                qos: u64,
-            }
-            let us = Ustr {
-                len: byte_len,
-                max: max_len,
-                pad: 0,
-                buf: utf16.as_ptr() as u64,
-            };
-            let oa = ObjAttr {
-                len: 48,
-                pad0: 0,
-                root: 0,
-                name: &us as *const Ustr as u64,
-                attrs: 0x40, // OBJ_CASE_INSENSITIVE
-                pad1: 0,
-                sd: 0,
-                qos: 0,
-            };
-            let mut iosb = [0u64; 2];
-            let st = crate::runtime::kernel_service_call_slice(
-                open_svc,
-                &[
-                    &mut child_file_h as *mut u64 as u64,
-                    0x0012_0089, // SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_DATA
-                    &oa as *const ObjAttr as u64,
-                    iosb.as_mut_ptr() as u64,
-                    0x7,  // FILE_SHARE_READ | WRITE | DELETE
-                    0x60, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-                ],
-            );
-            if st != STATUS_SUCCESS {
-                child_file_h = 0;
-            }
-        }
-        if child_file_h != 0
-            && let Some(sec_svc) = crate::runtime::kernel_service("NtCreateSection")
-        {
-            let st = crate::runtime::kernel_service_call_slice(
-                sec_svc,
-                &[
-                    &mut child_sec_h as *mut u64 as u64,
-                    0x000F_001F, // SECTION_ALL_ACCESS
-                    0,
-                    0,
-                    0x02,        // PAGE_READONLY
-                    0x0800_0000, // SEC_COMMIT
-                    child_file_h,
-                ],
-            );
-            if st != STATUS_SUCCESS {
-                child_sec_h = 0;
-            }
-        }
-        // Zero the PS_CREATE_INFO union (+0x08..Size) so InitState.InitFlags does
-        // not bleed into SuccessState.OutputFlags (e.g. ProtectedProcess bit 0),
-        // then populate State = PsCreateSuccess (6), FileHandle, SectionHandle,
-        // UserProcessParametersNative, and PebAddressNative.
-        unsafe {
-            let mut sz_b = [0u8; 8];
-            ptr::copy_nonoverlapping(create_info, sz_b.as_mut_ptr(), 8);
-            let ci_sz = (u64::from_le_bytes(sz_b) as usize).clamp(16, 0x58);
-            ptr::write_bytes(create_info.add(0x08), 0, ci_sz - 0x08);
-            ptr::copy_nonoverlapping(6u32.to_le_bytes().as_ptr(), create_info.add(0x08), 4);
-            if ci_sz >= 0x20 {
-                ptr::copy_nonoverlapping(
-                    child_file_h.to_le_bytes().as_ptr(),
-                    create_info.add(0x18),
-                    8,
-                );
-            }
-            if ci_sz >= 0x28 {
-                ptr::copy_nonoverlapping(
-                    child_sec_h.to_le_bytes().as_ptr(),
-                    create_info.add(0x20),
-                    8,
-                );
-            }
-            if ci_sz >= 0x30 {
-                ptr::copy_nonoverlapping(
-                    child_upp.to_le_bytes().as_ptr(),
-                    create_info.add(0x28),
-                    8,
-                );
-            }
-            if ci_sz >= 0x40 {
-                ptr::copy_nonoverlapping(
-                    child_peb.to_le_bytes().as_ptr(),
-                    create_info.add(0x38),
-                    8,
-                );
-            }
-        }
-    }
-    STATUS_SUCCESS
 }
 
 /// `NtWaitForWorkViaWorkerFactory`'s fifth argument, WORKER_FACTORY_DEFERRED_WORK: work the
@@ -11306,48 +10587,41 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     })
                 }
             };
-            let src_pid = resolve_proc_pid(src_proc).unwrap_or(my_pid);
-            let dst_pid = resolve_proc_pid(dst_proc).unwrap_or(my_pid);
-
-            // Kernel objects are duplicated by the kernel's object manager, out of this
-            // process or another one; it declines handles of objects gbexec implements.
-            // (Pseudo handles of the current process and thread stay with gbexec.)
-            if src != u64::MAX && src != u64::MAX - 1 {
-                const OBJ_INHERIT: u64 = 0x2;
-                let request = crate::runtime::KernelDuplicate {
-                    source_pid: if src_pid == my_pid {
-                        0
-                    } else {
-                        crate::runtime::win_cid_from_linux(src_pid)
-                    },
-                    handle: src,
-                    // No target process (only DUPLICATE_CLOSE_SOURCE has an effect): the
-                    // duplicate lands here and is closed again below
-                    target_pid: if dst_pid == my_pid || dst_proc == 0 {
-                        0
-                    } else {
-                        crate::runtime::win_cid_from_linux(dst_pid)
-                    },
-                    access: desired_access,
-                    inherit: (args[5] & OBJ_INHERIT) != 0,
-                    options,
+            // The object manager pins and authorizes both process handles.
+            // Only a verified loader reservation can require descriptor transfer.
+            if GB_FD.load(Ordering::Acquire) >= 0 {
+                let Some(id) = crate::runtime::kernel_service(name) else {
+                    return STATUS_NOT_IMPLEMENTED;
                 };
-                match crate::runtime::kernel_duplicate_handle(&request) {
-                    Some(Ok(h)) if dst_proc == 0 => {
-                        crate::runtime::kernel_close_handle(h);
-                        return STATUS_SUCCESS;
+                let st = crate::runtime::kernel_service_call(id, args);
+                if st != 0xc000_00bbu32 as i32 {
+                    if st < 0 && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        eprintln!(
+                            "[gbexec-dup] source={src_proc:#x} handle={src:#x} target={dst_proc:#x} access={desired_access:#x} attrs={:#x} options={options:#x} status={st:#x}",
+                            args[5] as u32
+                        );
                     }
-                    Some(Ok(h)) => {
-                        if !dst.is_null() {
-                            unsafe { *dst = h };
-                        }
-                        return STATUS_SUCCESS;
-                    }
-                    Some(Err(status)) => return status,
-                    None => {}
+                    return st;
                 }
             }
+            let (Some(src_pid), Some(dst_pid)) =
+                (resolve_proc_pid(src_proc), resolve_proc_pid(dst_proc))
+            else {
+                return STATUS_INVALID_HANDLE;
+            };
 
+            let src = norm_nt_handle(src);
+            if dst_proc == 0 {
+                if options & 1 == 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if src_pid != my_pid {
+                    return STATUS_NOT_IMPLEMENTED;
+                }
+                let mut close = [0u64; 11];
+                close[0] = src;
+                return dispatch_nt_syscall_inner("NtClose", 0, &close);
+            }
             if src_pid == my_pid {
                 ensure_remote_handle_imported(src);
             }
@@ -13766,7 +13040,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtCreateUserProcess" => nt_create_user_process(args),
+        "NtCreateUserProcess" => creation::nt_create_user_process(args),
         "NtOpenProcess" => {
             let out_h = args[0] as *mut u64;
             let cid = args[3] as *const u64;
@@ -13868,8 +13142,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtRaiseHardError" => {
             // Never decode caller pointers into the host log. The kernel
             // validates the request and transmits it to the registered port.
-            let _ = writeln!(std::io::stderr(),
-                "[gbexec-nt] NtRaiseHardError(status={:#010x})", args[0] as u32);
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec-nt] NtRaiseHardError(status={:#010x})",
+                args[0] as u32
+            );
             crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
                 crate::runtime::kernel_service_call(id, args)
             })
@@ -14028,74 +13305,40 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         // Returns TRUE when DbgPrintEx output for (ComponentId, Level) is enabled.
         "NtQueryDebugFilterState" => i32::from(dbgprint_enabled()),
-        "NtResumeThread" => {
-            let h = args[0];
-            let prev = args[1] as *mut u32;
-            let gate_opt = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::Thread { tid, gate, .. }) => Some((*tid, Arc::clone(gate))),
+        "NtResumeThread" | "NtSuspendThread" => {
+            let h = norm_nt_handle(args[0]);
+            if kernel_sync::is_kernel_handle(h) || h == u64::MAX - 1 {
+                return crate::runtime::kernel_service(name)
+                    .map(|id| crate::runtime::kernel_service_call(id, args))
+                    .unwrap_or(STATUS_NOT_IMPLEMENTED);
+            }
+            // Only same-process gbexec worker threads have a local start gate.
+            let Some(gate) = with_nt(|st| match st.handles.get(&h) {
+                Some(NtObject::Thread { gate, .. }) => Some(Arc::clone(gate)),
                 _ => None,
-            });
-            let mut was_susp = 0u32;
-            if let Some((tid, gate)) = gate_opt {
-                let (lock, cvar) = &*gate;
-                if let Ok(mut s) = lock.lock()
-                    && *s
-                {
-                    was_susp = 1;
-                    *s = false;
-                    cvar.notify_all();
-                    let my_pid = unsafe { getpid() as u32 };
-                    if let Some(linux_tid) = crate::runtime::linux_pid_from_win(tid)
-                        && linux_tid != my_pid
-                    {
-                        unsafe {
-                            syscall(
-                                62, /* SYS_kill */
-                                linux_tid as i64,
-                                18, /* SIGCONT */
-                            );
-                        }
-                    }
-                }
+            }) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            if name == "NtSuspendThread" {
+                return 0xc000_00bbu32 as i32; // STATUS_NOT_SUPPORTED
             }
-            if !prev.is_null() {
-                unsafe { *prev = was_susp };
+            let (lock, cvar) = &*gate;
+            let Ok(mut suspended) = lock.lock() else {
+                return STATUS_UNSUCCESSFUL;
+            };
+            if args[1] != 0
+                && let Err(st) = creation::write(args[1], &u32::from(*suspended).to_le_bytes())
+            {
+                return st;
+            }
+            if *suspended {
+                *suspended = false;
+                cvar.notify_all();
             }
             STATUS_SUCCESS
         }
-        "NtSuspendThread" => {
-            let prev = args[1] as *mut u32;
-            if !prev.is_null() {
-                unsafe { *prev = 0 };
-            }
-            STATUS_SUCCESS
-        }
-        "NtQuerySecurityObject" => {
-            let out = args[2] as *mut u8;
-            let len = (args[3] as u32) as usize;
-            let needed = args[4] as *mut u32;
-            // Valid 48-byte self-relative SECURITY_DESCRIPTOR with NULL DACL (allow all, not empty deny-all):
-            // +0x00 header (20B), +0x14 Owner/Group SID (28B), Dacl offset = 0 (NULL DACL).
-            const SD_LEN: usize = 48;
-            if !needed.is_null() {
-                unsafe { *needed = SD_LEN as u32 };
-            }
-            if out.is_null() || len < SD_LEN {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            unsafe {
-                ptr::write_bytes(out, 0, SD_LEN);
-                *out = 1; // Revision = SECURITY_DESCRIPTOR_REVISION
-                ptr::copy_nonoverlapping(0x8004u16.to_le_bytes().as_ptr(), out.add(2), 2); // SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL)
-                ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), out.add(4), 4); // Owner offset
-                ptr::copy_nonoverlapping(20u32.to_le_bytes().as_ptr(), out.add(8), 4); // Group offset
-                write_user_sid(out.add(20));
-            }
-            STATUS_SUCCESS
-        }
-        "NtSetSecurityObject" | "NtTraceEvent" | "NtSetWnfProcessNotificationEvent" => {
-            STATUS_SUCCESS
-        }
+        "NtQuerySecurityObject" | "NtSetSecurityObject" => STATUS_NOT_IMPLEMENTED,
+        "NtTraceEvent" | "NtSetWnfProcessNotificationEvent" => STATUS_SUCCESS,
         "NtTraceControl" => {
             // Event tracing is the kernel's (glassbone.ko, nt_etw.c): provider registration,
             // notification events, activity ids.

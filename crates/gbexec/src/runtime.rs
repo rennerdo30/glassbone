@@ -5,17 +5,15 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_DUPLICATE_CLOSE_SOURCE, GB_DUPLICATE_SAME_ACCESS, GB_HANDLE_KIND_KERNEL,
-    GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_DUPLICATE,
-    GB_HANDLE_OP_OPEN_PROCESS_TOKEN, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
-    GB_HANDLE_OP_RESERVE_IN, GB_HANDLE_OP_SET_PROCESS_TOKEN, GB_SERVICE_MAX_ARGS,
-    GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK, GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT,
-    GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_NT_SYSCALL,
-    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_IOC_W32_CALLBACK_RETURN,
-    GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_WIN_PATH, GbBoot, GbDriverInfo,
-    GbHandleOp, GbListDrivers, GbNtSyscall, GbServiceCall, GbServiceLookup, GbW32CallbackReturn,
-    GbW32Syscall, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, fixed_bytes_to_str, nt_success,
+    GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
+    GB_HANDLE_OP_RESERVE_IN, GB_SERVICE_MAX_ARGS, GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK,
+    GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_LIST_DRIVERS,
+    GLASSBONE_IOC_NT_SYSCALL, GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP,
+    GLASSBONE_IOC_W32_CALLBACK_RETURN, GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_DRIVERS,
+    GLASSBONE_MAX_WIN_PATH, GbBoot, GbDriverInfo, GbHandleOp, GbListDrivers, GbNtSyscall,
+    GbServiceCall, GbServiceLookup, GbW32CallbackReturn, GbW32Syscall,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    fixed_bytes_to_str, nt_success,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -690,92 +688,6 @@ pub fn kernel_handle_kind(h: u64) -> u32 {
     }
 }
 
-/// What NtDuplicateObject duplicates and where to.
-pub struct KernelDuplicate {
-    /// Process of `handle` (0: this process).
-    pub source_pid: u32,
-    pub handle: u64,
-    /// Process that receives the new handle (0: this process).
-    pub target_pid: u32,
-    pub access: u32,
-    pub inherit: bool,
-    /// NtDuplicateObject's options (DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS).
-    pub options: u32,
-}
-
-/// NtDuplicateObject of a kernel object through the kernel's object manager. `None` when
-/// the source handle is not a kernel object's (an object gbexec implements, or no entry),
-/// otherwise the new handle or the NTSTATUS.
-pub fn kernel_duplicate_handle(d: &KernelDuplicate) -> Option<Result<u64, i32>> {
-    let fd = GB_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return None;
-    }
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_DUPLICATE,
-        handle: d.handle,
-        source_pid: d.source_pid,
-        target_pid: d.target_pid,
-        access: d.access,
-        attributes: if d.inherit { OBJ_INHERIT } else { 0 },
-        options: d.options & (GB_DUPLICATE_CLOSE_SOURCE | GB_DUPLICATE_SAME_ACCESS),
-        ..Default::default()
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
-    if rc != 0 || op.kind != GB_HANDLE_KIND_KERNEL {
-        return None;
-    }
-    Some(if nt_success(op.nt_status) {
-        Ok(op.handle)
-    } else {
-        Err(op.nt_status)
-    })
-}
-
-/// Opens the primary Token of process `pid` (0: this process) in the kernel's object manager.
-pub fn kernel_open_process_token(pid: u32, access: u32, inherit: bool) -> Result<u64, i32> {
-    let fd = GB_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return Err(STATUS_UNSUCCESSFUL);
-    }
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_OPEN_PROCESS_TOKEN,
-        source_pid: pid,
-        access,
-        attributes: if inherit { OBJ_INHERIT } else { 0 },
-        ..Default::default()
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
-    if rc != 0 {
-        return Err(STATUS_UNSUCCESSFUL);
-    }
-    if nt_success(op.nt_status) {
-        Ok(op.handle)
-    } else {
-        Err(op.nt_status)
-    }
-}
-
-/// Replaces the primary Token of process `pid` (0: this process) from a caller kernel Token handle.
-pub fn kernel_set_process_token(pid: u32, token_handle: u64) -> i32 {
-    let fd = GB_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return STATUS_UNSUCCESSFUL;
-    }
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_SET_PROCESS_TOKEN,
-        target_pid: pid,
-        handle: token_handle,
-        ..Default::default()
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
-    if rc != 0 {
-        STATUS_UNSUCCESSFUL
-    } else {
-        op.nt_status
-    }
-}
-
 /* ---- System services of the kernel (docs/KERNEL.md) ---- */
 
 static KERNEL_SERVICES: Mutex<Option<HashMap<String, Option<u32>>>> = Mutex::new(None);
@@ -1138,32 +1050,16 @@ fn is_current_process_handle(h: u64) -> bool {
     h == u64::MAX || h == 0xFFFF_FFFF || h == 0 || crate::nt_syscalls::process_handle_is_current(h)
 }
 
-/// NtAllocateVirtualMemory in another process: pages from its remote-VM arena, at an
-/// address the kernel picks (a requested base cannot be honored across processes).
-unsafe fn remote_alloc_vm(args: &[u64; 11]) -> i32 {
-    const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
-    const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
-    let base_ptr = args[1] as *mut u64;
-    let size_ptr = args[3] as *mut u64;
-    if base_ptr.is_null() || size_ptr.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(pid) = crate::nt_syscalls::process_handle_pid(args[0]) else {
-        return STATUS_INVALID_HANDLE;
-    };
-    if unsafe { *base_ptr } != 0 {
-        return STATUS_CONFLICTING_ADDRESSES;
-    }
-    match crate::remote_vm::alloc(pid, unsafe { *size_ptr } as usize) {
-        Ok((addr, size)) => {
-            unsafe {
-                *base_ptr = addr;
-                *size_ptr = size as u64;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => st,
-    }
+// The kernel resolves a real process handle, verifies its grant and maps
+// the target mm. A PID from a basic-info query cannot replace the handle.
+fn private_vm(name: &str, args: &[u64; 11]) -> i32 {
+    kernel_service(name).map_or(crate::nt_syscalls::STATUS_NOT_IMPLEMENTED, |id| {
+        kernel_service_call(id, args)
+    })
+}
+
+fn current_pseudo_handle(h: u64) -> bool {
+    h == u64::MAX || h == 0xFFFF_FFFF
 }
 
 pub unsafe fn handle_nt_alloc_vm_aligned(args: &[u64; 11], req_align: usize) -> i32 {
@@ -1176,8 +1072,11 @@ pub unsafe fn handle_nt_alloc_vm_ex(
     range_lo: usize,
     range_hi: usize,
 ) -> i32 {
-    if !is_current_process_handle(args[0]) {
-        return unsafe { remote_alloc_vm(args) };
+    if !current_pseudo_handle(args[0]) {
+        if req_align > 0x10000 || range_lo != 0 || range_hi != 0 {
+            return crate::nt_syscalls::STATUS_NOT_IMPLEMENTED;
+        }
+        return private_vm("NtAllocateVirtualMemory", args);
     }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[3] as *mut u64;
@@ -1463,18 +1362,9 @@ pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
 }
 
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
-    const MEM_RELEASE_TYPE: u32 = 0x8000;
     let base_ptr = args[1] as *mut u64;
-    if !is_current_process_handle(args[0]) {
-        // Another process's memory: only arena runs another process gave it can be
-        // released from here.
-        let Some(pid) = crate::nt_syscalls::process_handle_pid(args[0]) else {
-            return STATUS_SUCCESS;
-        };
-        if base_ptr.is_null() || args[3] as u32 & MEM_RELEASE_TYPE == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        return crate::remote_vm::free(pid, unsafe { *base_ptr });
+    if !current_pseudo_handle(args[0]) {
+        return private_vm("NtFreeVirtualMemory", args);
     }
     let size_ptr = args[2] as *mut u64;
     let free_type = args[3] as u32;
@@ -1485,14 +1375,10 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     if base == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    if crate::remote_vm::in_own_arena(base) {
-        // A buffer another process (LSA) allocated here: back to the arena.
-        // Decommitting keeps the run (its pages stay mapped and zero-cost until touched).
-        return if free_type & MEM_RELEASE_TYPE == 0 || crate::remote_vm::free_own(base) {
-            STATUS_SUCCESS
-        } else {
-            crate::remote_vm::STATUS_MEMORY_NOT_ALLOCATED
-        };
+    // A client can free a buffer that another NT process placed here. It
+    // belongs to the kernel's private view table, not the local reservations.
+    if free_type == 0x8000 && lookup_vm_reservation(base as usize).is_none() {
+        return private_vm("NtFreeVirtualMemory", args);
     }
     let req_sz = if !size_ptr.is_null() {
         (unsafe { *size_ptr }) as usize
@@ -1584,7 +1470,7 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
 
 pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
     if !is_current_process_handle(args[0]) {
-        return STATUS_SUCCESS;
+        return crate::nt_syscalls::STATUS_NOT_IMPLEMENTED;
     }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[2] as *mut u64;

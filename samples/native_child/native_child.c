@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Two native-subsystem PE64s. Run native_parent.exe using its absolute
+ * guest path, with native_child.exe next to it, under the Windows loader.
+ * Only the parent imports NtCreateUserProcess. No CRT or Win32 subsystem.
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint64_t handle;
+typedef uint32_t status;
+struct string { uint16_t length, capacity; wchar_t *text; };
+struct params {
+	uint8_t prefix[0x28];
+	handle out;
+	uint8_t reserved[0x30];
+	struct string image, command;
+};
+struct peb {
+	uint8_t prefix[0x10];
+	uint64_t base, loader;
+	struct params *params;
+};
+struct client_id { uint64_t process, thread; };
+struct basic {
+	status exit_status;
+	uint32_t pad;
+	uint64_t peb, affinity, priority, pid, parent;
+};
+_Static_assert(offsetof(struct params, image) == 0x60 && sizeof(wchar_t) == 2, "PE64");
+
+#define IMPORT __declspec(dllimport)
+#define SELF UINT64_MAX
+#define COUNT(a) (sizeof(a) / sizeof(*(a)))
+#define CHILD_NAME L"native_child.exe"
+#define PREFIX CHILD_NAME L" "
+#define CHILD_EXIT 0x1234565aU /* must survive the host's eight-bit exit status */
+#define EXPECT(expr, expected) do { \
+	status actual_ = (expr); if (actual_ != (status)(expected)) fail(__LINE__, actual_); \
+} while (0)
+#define OK(expr) EXPECT(expr, 0)
+#define CHECK(test) do { if (!(test)) fail(__LINE__, 0); } while (0)
+
+IMPORT status NtQueryInformationProcess(handle, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT status NtQueryInformationToken(handle, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT status NtOpenProcessToken(handle, uint32_t, handle *);
+IMPORT status NtWriteFile(handle, handle, void *, void *, void *, const void *, uint32_t,
+			  void *, void *);
+IMPORT status NtTerminateProcess(handle, status);
+IMPORT status NtWaitForSingleObject(handle, uint8_t, const int64_t *);
+IMPORT status NtClose(handle);
+
+static handle output;
+#ifdef PARENT
+static handle process;
+#endif
+
+static void report(const char *message, uint32_t size)
+{
+	uint64_t iosb[2];
+	NtWriteFile(output, 0, NULL, NULL, iosb, message, size, NULL, NULL);
+}
+
+__attribute__((noreturn)) static void finish(status code)
+{
+	NtTerminateProcess(SELF, code);
+	__builtin_trap();
+}
+
+__attribute__((noreturn)) static void fail(unsigned line, status actual)
+{
+	char message[] = "native_child FAIL line=0000 status=0x00000000\n";
+	unsigned i;
+
+	for (i = 0; i < 4; i++, line /= 10)
+		message[sizeof("native_child FAIL line=") - 1 + 3 - i] = '0' + line % 10;
+	for (i = 0; i < 8; i++, actual >>= 4)
+		message[sizeof(message) - 3 - i] = "0123456789abcdef"[actual & 15];
+	report(message, sizeof(message) - 1);
+#ifdef PARENT
+	if (process && process != SELF) {
+		int64_t limit = -20000000;
+		NtTerminateProcess(process, 1);
+		NtWaitForSingleObject(process, 0, &limit);
+	}
+#endif
+	finish(1);
+}
+
+/* Compare the actual PEB passed to the native entry point with the
+ * executive's address, and the process session with the primary token. */
+static uint32_t identity(struct peb *peb)
+{
+	struct basic self;
+	uint32_t session = UINT32_MAX, token_session = UINT32_MAX, used = 0;
+	handle token = 0;
+
+	output = peb->params->out;
+	OK(NtQueryInformationProcess(SELF, 0, &self, sizeof(self), NULL));
+	CHECK(self.pid && self.peb == (uintptr_t)peb && peb->base);
+	OK(NtQueryInformationProcess(SELF, 24, &session, sizeof(session), NULL));
+	OK(NtOpenProcessToken(SELF, 8, &token)); /* TOKEN_QUERY */
+	OK(NtQueryInformationToken(token, 12, &token_session, sizeof(token_session), &used));
+	CHECK(used == sizeof(token_session));
+	OK(NtClose(token));
+	CHECK(session != UINT32_MAX && session == token_session);
+	return session;
+}
+
+#ifndef PARENT
+IMPORT status NtQueryEvent(handle, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT status NtQueryObject(handle, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT status NtSetEvent(handle, int32_t *);
+
+static uint64_t parse_hex(const wchar_t *p, unsigned n)
+{
+	uint64_t value = 0;
+	for (unsigned i = 0; i < n; i++) {
+		wchar_t c = p[i];
+		CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+		value = value * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
+	}
+	return value;
+}
+
+void NtProcessStartup(struct peb *peb)
+{
+	uint32_t session = identity(peb);
+	struct string cmd = peb->params->command;
+	const unsigned start = COUNT(PREFIX) - 1;
+	uint8_t flags[2] = { 0, 0 };
+	int32_t state[2] = { -1, -1 }, previous = -1;
+	handle event;
+
+	CHECK(cmd.length == (start + 16 + 1 + 8) * 2 && cmd.text);
+	for (unsigned i = 0; i < start; i++)
+		CHECK(cmd.text[i] == PREFIX[i]);
+	event = parse_hex(cmd.text + start, 16);
+	CHECK(event && cmd.text[start + 16] == ' ');
+	CHECK(parse_hex(cmd.text + start + 17, 8) == session);
+	OK(NtQueryObject(event, 4, flags, sizeof(flags), NULL)); /* ObjectHandleFlagInformation */
+	CHECK(flags[0] && !flags[1]);
+	OK(NtQueryEvent(event, 0, state, sizeof(state), NULL));
+	CHECK(!state[0] && !state[1]); /* unsignaled notification event */
+	OK(NtSetEvent(event, &previous));
+	CHECK(previous == 0);
+	OK(NtClose(event));
+	finish(CHILD_EXIT);
+}
+#else
+struct attributes { uint32_t size, pad; handle root; void *name; uint32_t flags, pad2; void *sd, *sqos; };
+struct attribute { uint64_t id, size, value, *written; };
+struct list { uint64_t size; struct attribute attr[5]; };
+struct creation {
+	uint64_t size;
+	uint32_t state, pad;
+	uint64_t flags;
+	handle file, section;
+	uint64_t params, wow_flags, peb, reserved[3];
+};
+struct image_info {
+	uint64_t entry, zero_bits, stack_reserve, stack_commit;
+	uint32_t subsystem, subsystem_version, os_version;
+	uint16_t characteristics, dll_characteristics, machine;
+	uint8_t code, flags;
+	uint32_t loader_flags, image_size, checksum;
+};
+struct thread_info {
+	uint64_t exit_status, teb;
+	struct client_id cid;
+	uint64_t affinity, priorities;
+};
+_Static_assert(sizeof(struct creation) == 0x58 && sizeof(struct image_info) == 64, "native ABI");
+
+IMPORT void RtlInitUnicodeString(struct string *, const wchar_t *);
+IMPORT status RtlCreateProcessParametersEx(struct params **, const struct string *,
+	const struct string *, const struct string *, const struct string *, void *,
+	const struct string *, const struct string *, const struct string *, const struct string *,
+	uint32_t);
+IMPORT status RtlDestroyProcessParameters(struct params *);
+IMPORT status NtCreateEvent(handle *, uint32_t, const struct attributes *, uint32_t, uint8_t);
+IMPORT status NtCreateUserProcess(handle *, handle *, uint32_t, uint32_t,
+	const struct attributes *, const struct attributes *, uint32_t, uint32_t,
+	struct params *, struct creation *, const struct list *);
+IMPORT status NtQueryInformationThread(handle, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT status NtQuerySection(handle, uint32_t, void *, uint64_t, uint64_t *);
+IMPORT status NtReadVirtualMemory(handle, uint64_t, void *, uint64_t, uint64_t *);
+IMPORT status NtResumeThread(handle, uint32_t *);
+IMPORT status NtDuplicateObject(handle, handle, handle, handle *, uint32_t, uint32_t, uint32_t);
+IMPORT status NtAllocateVirtualMemory(handle, uint64_t *, uint64_t, uint64_t *, uint32_t, uint32_t);
+IMPORT status NtFreeVirtualMemory(handle, uint64_t *, uint64_t *, uint32_t);
+IMPORT status NtWriteVirtualMemory(handle, uint64_t, const void *, uint64_t, uint64_t *);
+
+static void check_remote_vm(handle target)
+{
+	uint64_t base = 0, size = 4097, bytes = 0, observed = 1, address;
+	const uint64_t marker = 0xe32a1b2391ff117dULL;
+	handle query = 0;
+
+	OK(NtDuplicateObject(SELF, target, SELF, &query, 0x400, 0, 0));
+	EXPECT(NtAllocateVirtualMemory(query, &base, 0, &size, 0x3000, 4), 0xc0000022U);
+	CHECK(!base && size == 4097);
+	EXPECT(NtAllocateVirtualMemory(target, &base, 0, &size, 0x3000, 0x40), 0xc0000045U);
+	CHECK(!base && size == 4097);
+	OK(NtAllocateVirtualMemory(target, &base, 0, &size, 0x3000, 4));
+	CHECK(base && !(base & 65535) && size == 8192);
+	OK(NtReadVirtualMemory(target, base + 4093, &observed, sizeof(observed), &bytes));
+	CHECK(bytes == sizeof(observed) && !observed);
+	OK(NtWriteVirtualMemory(target, base + 4093, &marker, sizeof(marker), &bytes));
+	CHECK(bytes == sizeof(marker));
+	address = base + 4093;
+	size = sizeof(marker);
+	OK(NtAllocateVirtualMemory(target, &address, 0, &size, 0x1000, 4));
+	CHECK(address == base && size == 8192);
+	size = 0;
+	EXPECT(NtFreeVirtualMemory(query, &address, &size, 0x8000), 0xc0000022U);
+	CHECK(address == base);
+	address += 4096;
+	EXPECT(NtFreeVirtualMemory(target, &address, &size, 0x8000), 0xc00000a0U);
+	OK(NtReadVirtualMemory(target, base + 4093, &observed, sizeof(observed), &bytes));
+	CHECK(bytes == sizeof(observed) && observed == marker);
+	address = base;
+	OK(NtFreeVirtualMemory(target, &address, &size, 0x8000));
+	EXPECT(NtFreeVirtualMemory(target, &base, &size, 0x8000), 0xc00000a0U);
+	OK(NtClose(query));
+}
+
+static void hex(wchar_t *p, unsigned n, uint64_t value)
+{
+	while (n) {
+		p[--n] = L"0123456789abcdef"[value & 15];
+		value >>= 4;
+	}
+}
+
+static handle thread;
+static struct creation info;
+static struct list attrs;
+static struct params *params;
+
+static status launch(void)
+{
+	info.size = sizeof(info);
+	info.state = 0;
+	info.flags = 0;
+	/* Query, VM operations, synchronize, terminate on failure. Thread query + resume. */
+	return NtCreateUserProcess(&process, &thread, 0x100439, 0x42, NULL, NULL,
+				   4 /* inherit handles */, 1 /* start suspended */,
+				   params, &info, &attrs);
+}
+
+void NtProcessStartup(struct peb *peb)
+{
+	static wchar_t path[512] = L"\\??\\";
+	static wchar_t cmd[] = PREFIX L"0000000000000000 00000000";
+	static const char pass[] = "native_child PASS suspended PEB IDs session image event exit=0x1234565a remote-vm\n";
+	uint32_t session = identity(peb), remote_session = UINT32_MAX, previous = 0;
+	struct string parent = peb->params->image, nt, dos, command;
+	struct attributes oa = { .size = sizeof(oa), .flags = 2 }; /* OBJ_INHERIT */
+	struct client_id cid = { 0 };
+	struct basic self, child;
+	struct thread_info t;
+	struct image_info image = { 0 };
+	struct { uint64_t base; uint32_t attrs, pad; uint64_t size; } section;
+	struct peb remote;
+	uint64_t cid_size = 0, image_size = 0, bytes = 0;
+	handle event = 0;
+	int64_t short_wait = -250000, finish_wait = -50000000, poll = 0;
+	size_t n = parent.length / 2;
+
+	CHECK(parent.text && n >= 3 && parent.text[1] == ':' && parent.text[2] == '\\');
+	while (n && parent.text[n - 1] != '\\')
+		n--;
+	CHECK(n && 4 + n + COUNT(CHILD_NAME) <= COUNT(path));
+	for (size_t i = 0; i < n; i++)
+		path[4 + i] = parent.text[i];
+	for (size_t i = 0; i < COUNT(CHILD_NAME); i++)
+		path[4 + n + i] = CHILD_NAME[i];
+	RtlInitUnicodeString(&nt, path);
+	RtlInitUnicodeString(&dos, path + 4);
+	OK(NtCreateEvent(&event, 0x100003, &oa, 0, 0));
+	hex(cmd + COUNT(PREFIX) - 1, 16, event);
+	hex(cmd + COUNT(PREFIX) - 1 + 17, 8, session);
+	RtlInitUnicodeString(&command, cmd);
+	OK(RtlCreateProcessParametersEx(&params, &dos, NULL, NULL, &command,
+					NULL, NULL, NULL, NULL, NULL, 1));
+
+	attrs.size = sizeof(attrs);
+	attrs.attr[0] = (struct attribute){ 0x20005, nt.length, (uintptr_t)nt.text, NULL };
+	attrs.attr[1] = (struct attribute){ 0x10003, sizeof(cid), (uintptr_t)&cid, &cid_size };
+	attrs.attr[2] = (struct attribute){ 6, sizeof(image), (uintptr_t)&image, &image_size };
+	attrs.attr[3] = (struct attribute){ 0x2000b, sizeof(event), (uintptr_t)&event, NULL };
+	attrs.attr[4] = (struct attribute){ 0x60002, sizeof(handle), (handle)-4, NULL };
+	EXPECT(launch(), 0xc0000008U); /* query-only pseudo token cannot be assigned */
+	CHECK(!process && !thread && !cid.process);
+	attrs.size -= sizeof(struct attribute);
+	attrs.attr[3].size = 1;
+	EXPECT(launch(), 0xc000000dU); /* truncated handle list */
+	CHECK(!process && !thread && !cid.process);
+	attrs.attr[3].size = sizeof(event);
+	OK(launch());
+	CHECK(process && thread && cid.process && cid.thread && cid_size == sizeof(cid));
+	CHECK(info.state == 6 && info.file && info.section && info.params && info.peb);
+	OK(RtlDestroyProcessParameters(params));
+	OK(NtQueryInformationProcess(SELF, 0, &self, sizeof(self), NULL));
+	OK(NtQueryInformationProcess(process, 0, &child, sizeof(child), NULL));
+	CHECK(child.exit_status == 0x103 && child.pid == cid.process && child.parent == self.pid);
+	CHECK(child.pid != self.pid && child.peb == info.peb);
+	OK(NtQueryInformationProcess(process, 24, &remote_session, sizeof(remote_session), NULL));
+	CHECK(remote_session == session);
+	OK(NtQueryInformationThread(thread, 0, &t, sizeof(t), NULL));
+	CHECK(t.cid.process == cid.process && t.cid.thread == cid.thread);
+	OK(NtQueryInformationThread(thread, 35, &previous, sizeof(previous), NULL));
+	CHECK(previous == 1);
+	OK(NtReadVirtualMemory(process, child.peb, &remote, sizeof(remote), &bytes));
+	CHECK(bytes == sizeof(remote) && remote.base && (uintptr_t)remote.params == info.params);
+	check_remote_vm(process);
+	OK(NtQuerySection(info.section, 0, &section, sizeof(section), NULL));
+	CHECK((section.attrs & 0x1000000) && section.size);
+	CHECK(image_size == sizeof(image) && image.machine == 0x8664 && image.subsystem == 1);
+	CHECK(image.code && image.entry >= remote.base && image.entry - remote.base < section.size);
+	OK(NtClose(info.file));
+	OK(NtClose(info.section));
+	EXPECT(NtWaitForSingleObject(event, 0, &short_wait), 0x102);
+	EXPECT(NtWaitForSingleObject(process, 0, &poll), 0x102);
+	previous = 0;
+	OK(NtResumeThread(thread, &previous));
+	CHECK(previous == 1);
+	OK(NtWaitForSingleObject(process, 0, &finish_wait));
+	OK(NtQueryInformationProcess(process, 0, &child, sizeof(child), NULL));
+	EXPECT(child.exit_status, CHILD_EXIT);
+	OK(NtWaitForSingleObject(event, 0, &poll));
+	OK(NtClose(event));
+	OK(NtClose(thread));
+	OK(NtClose(process));
+	process = 0;
+	report(pass, sizeof(pass) - 1);
+	finish(0);
+}
+#endif

@@ -16,6 +16,7 @@ RULES = {
     "service substitution": r"open_builtin_scm|scm_alpc|scmalpcport|dispatch_scmr|spawn_scm_user|build_scm_start|ensure_csr_shared|install_process_activation_context",
     "app-level COM provider": r"glassbone_(?:nlm|audio)\w*|build_glassbone_(?:nlm|audio)",
     "graphics bypass": r"dispatch_nt_gdi_dddi|present_hwnd_(?:pixels|dmabuf)|dispatch_d3dkmt",
+    "insecure child startup": r'GLASSBONE_WIN_ENV_FILE|GLASSBONE_START_SUSPENDED|PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER|impersonate_alpc_client|/dev/shm/gb_wenv_',
     "session impersonation": r'--spawn-umfd|--enable-themes|bootstrap_session_if_requested|sb_create_session|s0_winsta\.exe',
     "shared driver files": r'["\x27]/(?:var/)?tmp/glassbone_umd(?:32|64)\.dll',
     "process-specific shortcuts": r'(?:==|!=|eq_ignore_ascii_case\s*\()\s*"(?:werfault(?:secure)?|smss|csrss|lsass|services|svchost|dwm|winlogon|wininit)\.exe"',
@@ -38,6 +39,8 @@ class Architecture(unittest.TestCase):
         for sample in (
             'let x = "--allow-stubs";', 'env::var("GLASSBONE_LEGACY_GUI_BRIDGE")',
             "alloc_handle(NtObject::KsecDD);", "Self::CngDevice",
+            'cmd.env("GLASSBONE_START_SUSPENDED", "1")', 'impersonate_alpc_client(args);',
+            'let id = PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER;', 'env::var("GLASSBONE_WIN_ENV_FILE")',
             "diag_break::arm(module);", 'var("GLASSBONE_BREAK")',
             "patch_mapped_bridge_pe(name, image, meta);", "resolve_new_api_shim()",
             "return ensure_csr_shared_section();", 'activate("glassbone_audio64.dll");',
@@ -69,6 +72,18 @@ class Architecture(unittest.TestCase):
         for forbidden in ("CreateWindowStation", "CreateDesktop", "RegisterLogonProcess",
                           "CreateProcess", "ThemeUserLogon", "NtGdiExtEscape"):
             self.assertTrue(forbidden not in code, forbidden)
+
+    def test_process_start_requires_a_kernel_identity_and_image(self):
+        code = (EXEC / "nt_syscalls/creation.rs").read_text(encoding="utf-8")
+        for route in ("GB_HANDLE_OP_PREPARE_CHILD", "GB_HANDLE_OP_ADOPT_CHILD",
+                      "await_registration(", '"NtQueryInformationThread"', '"NtQueryInformationProcess"',
+                      '"NtResumeThread"', '"NtCreateSection"'):
+            self.assertIn(route, code)
+        for shortcut in ("alloc_handle(", "0x0001_4000_1000", "SIGCONT", "SIGSTOP", "token.to_spec("):
+            self.assertNotIn(shortcut, code)
+        self.assertNotRegex(code, r'\.env\(\s*"GLASSBONE_TOKEN(?:_SPEC)?"')
+        exports = (ROOT / "kernel/nt_exports.c").read_text(encoding="utf-8")
+        self.assertNotIn("gb_map_pe_image_from_file", exports)
 
     def test_kernel_routes_are_required(self):
         nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")

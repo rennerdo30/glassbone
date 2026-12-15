@@ -1,11 +1,7 @@
 //! Access tokens: who a process or thread acts as.
 //!
-//! A process gets its primary token from its creator (Windows: inherited, or the token
-//! passed to NtCreateUserProcess). gbexec carries it to the child process in
-//! `GLASSBONE_TOKEN_SPEC`; `GLASSBONE_TOKEN=system` starts a process as LocalSystem the
-//! way Windows starts its system processes; otherwise a process runs as the interactive
-//! user. LSA creates further tokens with NtCreateToken[Ex] (service and user logons) and
-//! duplicates them into its callers; they travel between processes as a `tok` handle spec.
+//! Kernel tokens are authoritative for native calls. This representation
+//! is used for queries and process-local bookkeeping in the loader.
 
 use core::ptr;
 use std::sync::{Arc, OnceLock};
@@ -280,17 +276,12 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 pub(super) fn process_token() -> Arc<TokenData> {
     static TOKEN: OnceLock<Arc<TokenData>> = OnceLock::new();
     Arc::clone(TOKEN.get_or_init(|| {
-        let data = std::env::var("GLASSBONE_TOKEN_SPEC")
-            .ok()
-            .and_then(|s| TokenData::from_spec(&s))
-            .unwrap_or_else(|| {
-                if std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system"))
-                {
-                    TokenData::local_system()
-                } else {
-                    TokenData::interactive_user()
-                }
-            });
+        let data =
+            if std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system")) {
+                TokenData::local_system()
+            } else {
+                TokenData::interactive_user()
+            };
         Arc::new(data)
     }))
 }

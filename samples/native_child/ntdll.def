@@ -1,0 +1,25 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtQueryInformationProcess
+    NtQueryInformationToken
+    NtOpenProcessToken
+    NtWriteFile
+    NtTerminateProcess
+    NtWaitForSingleObject
+    NtClose
+    NtQueryEvent
+    NtQueryObject
+    NtSetEvent
+    RtlInitUnicodeString
+    RtlCreateProcessParametersEx
+    RtlDestroyProcessParameters
+    NtCreateEvent
+    NtCreateUserProcess
+    NtQueryInformationThread
+    NtQuerySection
+    NtDuplicateObject
+    NtAllocateVirtualMemory
+    NtFreeVirtualMemory
+    NtWriteVirtualMemory
+    NtReadVirtualMemory
+    NtResumeThread
