@@ -24,6 +24,24 @@
 #define CM_GET          0x00470804U
 #define CM_UNREGISTER   0x0047080cU
 #define CM_MAX_WATCHES  256U
+#define CM_SLOTS        16U
+
+/* Carry the public callback arguments together. The WNF descriptor supplies
+ * the byte count. Only the actual terminated symbolic link is serialized.
+ * https://learn.microsoft.com/windows/win32/api/cfgmgr32/nc-cfgmgr32-pcm_notify_callback
+ * https://learn.microsoft.com/windows/win32/api/cfgmgr32/ns-cfgmgr32-cm_notify_event_data
+ */
+struct cm_change {
+	u32 action, type, reserved;
+	GUID class_id;
+	WCHAR link[GLASSBONE_MAX_NAME];
+};
+static_assert(offsetof(struct cm_change, link) == 28);
+
+struct cm_record {
+	u32 stamp, bytes;
+	struct cm_change body;
+};
 
 struct cm_selector {
 	GUID class_id;
@@ -34,10 +52,10 @@ struct gb_cmnotify {
 	struct list_head node;
 	struct mutex operations;
 	struct gb_wnf_source source;
-	u32 queued;
+	u32 head, queued, sequence;
 	struct cm_selector selector;
-	bool closed;
-	bool pending;
+	bool closed, kick, overflow;
+	struct cm_record records[CM_SLOTS];
 };
 
 static DEFINE_SPINLOCK(cm_lock);
@@ -54,26 +72,81 @@ static void cm_publish(struct work_struct *work)
 	unsigned long flags;
 
 	for (;;) {
-		u32 changes = 0;
+		bool found = false;
 
 		spin_lock_irqsave(&cm_lock, flags);
 		list_for_each_entry(watch, &cm_watches, node) {
-			if (!watch->queued)
+			if (!watch->kick)
 				continue;
-			changes = watch->queued;
-			watch->queued = 0;
+			watch->kick = false;
+			found = true;
 			source = watch->source;
 			list_move_tail(&watch->node, &cm_watches);
 			break;
 		}
 		spin_unlock_irqrestore(&cm_lock, flags);
-		if (!changes)
+		if (!found)
 			return;
-		gb_wnf_source_publish(&source, changes);
+		gb_wnf_source_publish(&source);
 		cond_resched();
 	}
 }
 static DECLARE_WORK(cm_work, cm_publish);
+
+/* WNF holds its mutex when accessing this queue. No producer, detach or
+ * worker path enters WNF with cm_lock held. Lookup uses a fresh name on
+ * every registration, including re-registration of an existing File. */
+static u32 cm_source_peek(u64 name, void *out, u32 capacity, u32 *stamp)
+{
+	struct gb_cmnotify *watch;
+	unsigned long flags;
+	u32 bytes = 0;
+
+	spin_lock_irqsave(&cm_lock, flags);
+	list_for_each_entry(watch, &cm_watches, node) {
+		const struct cm_record *record;
+
+		if (watch->source.name != name || !watch->queued)
+			continue;
+		record = &watch->records[watch->head];
+		if (record->bytes <= capacity) {
+			bytes = record->bytes;
+			*stamp = record->stamp;
+			memcpy(out, &record->body, bytes);
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&cm_lock, flags);
+	return bytes;
+}
+
+static bool cm_source_consume(u64 name, u32 stamp)
+{
+	struct gb_cmnotify *watch;
+	unsigned long flags;
+	bool taken = false;
+
+	spin_lock_irqsave(&cm_lock, flags);
+	list_for_each_entry(watch, &cm_watches, node) {
+		if (watch->source.name != name || !watch->queued ||
+		    watch->records[watch->head].stamp != stamp)
+			continue;
+		watch->head = (watch->head + 1) % CM_SLOTS;
+		if (--watch->queued) {
+			watch->kick = true;
+			schedule_work(&cm_work);
+		}
+		taken = true;
+		break;
+	}
+	spin_unlock_irqrestore(&cm_lock, flags);
+	return taken;
+}
+
+static const struct gb_wnf_source_ops cm_source_ops = {
+	.peek = cm_source_peek,
+	.consume = cm_source_consume,
+};
 
 size_t gb_cmnotify_size(void)
 {
@@ -95,13 +168,13 @@ static void cm_detach_locked(struct gb_cmnotify *watch)
 {
 	if (!list_empty(&watch->node)) {
 		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[cmnotify]: detach all=%d pending=%d\n",
-					    watch->selector.all_classes, watch->pending);
+			pr_info_ratelimited("glassbone[cmnotify]: detach all=%d queued=%u overflow=%d\n",
+					    watch->selector.all_classes, watch->queued, watch->overflow);
 		list_del_init(&watch->node);
 		cm_count--;
 	}
-	watch->queued = 0;
-	watch->pending = false;
+	watch->head = watch->queued = watch->sequence = 0;
+	watch->kick = watch->overflow = false;
 }
 
 void gb_cmnotify_close(struct gb_cmnotify *watch)
@@ -149,27 +222,96 @@ void gb_cmnotify_free(struct gb_cmnotify *watch)
 void gb_cmnotify_interface(const GUID *guid, const char *link, bool arrival)
 {
 	struct gb_cmnotify *watch;
+	struct cm_change change = { .action = arrival ? 0 : 1 };
 	unsigned long flags;
-	unsigned int matched = 0;
+	unsigned int matched = 0, dropped = 0;
+	u32 chars, i, bytes;
 
 	if (!guid || !link || !*link)
 		return;
+	chars = strnlen(link, ARRAY_SIZE(change.link));
+	if (chars >= ARRAY_SIZE(change.link))
+		return;
+	change.class_id = *guid;
+	for (i = 0; i < chars; ++i)
+		change.link[i] = (u8)link[i];
+	bytes = offsetof(struct cm_change, link) + (chars + 1) * sizeof(WCHAR);
 	spin_lock_irqsave(&cm_lock, flags);
 	list_for_each_entry(watch, &cm_watches, node) {
+		struct cm_record *record;
+
 		if (!watch->selector.all_classes &&
 		    memcmp(&watch->selector.class_id, guid, sizeof(*guid)))
 			continue;
-		watch->pending = true;
-		if (watch->queued != U32_MAX)
-			watch->queued++;
+		if (!++watch->sequence)
+			++watch->sequence;
+		if (watch->queued == CM_SLOTS) {
+			/* Preserve the in-flight head. Signal the gap on direct
+			 * reads and through the stamp on the next publication. */
+			watch->overflow = true;
+			dropped++;
+			continue;
+		}
+		record = &watch->records[(watch->head + watch->queued) % CM_SLOTS];
+		record->stamp = watch->sequence;
+		record->bytes = bytes;
+		memcpy(&record->body, &change, bytes);
+		if (!watch->queued++)
+			watch->kick = true;
 		matched++;
 	}
 	if (matched)
 		schedule_work(&cm_work);
 	spin_unlock_irqrestore(&cm_lock, flags);
-	if (unlikely(gb_trace_session) && matched)
-		pr_info_ratelimited("glassbone[cmnotify]: interface arrival=%d watchers=%u\n",
-				    arrival, matched);
+	if (unlikely(gb_trace_session) && (matched || dropped))
+		pr_info_ratelimited("glassbone[cmnotify]: interface arrival=%d watchers=%u dropped=%u\n",
+				    arrival, matched, dropped);
+}
+
+/* GET is a competing reader of the same queue. Reserve both outputs
+ * before committing a stamp, including a split-page IO_STATUS_BLOCK. */
+static NTSTATUS cm_get(struct gb_cmnotify *watch, const u64 *a, u64 *info, bool *published)
+{
+	struct gb_wnf_output output = {}, status = {};
+	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+	struct cm_change change;
+	unsigned long flags;
+	u32 bytes, stamp;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if ((u32)a[7])
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&cm_lock, flags);
+	if (watch->closed || list_empty(&watch->node))
+		st = STATUS_INVALID_HANDLE;
+	else if (watch->overflow) {
+		watch->overflow = false;
+		st = STATUS_BUFFER_OVERFLOW;
+	}
+	spin_unlock_irqrestore(&cm_lock, flags);
+	if (!NT_SUCCESS(st))
+		return st;
+	bytes = cm_source_peek(watch->source.name, &change, sizeof(change), &stamp);
+	if (!bytes)
+		return STATUS_NO_MORE_ENTRIES;
+	if ((u32)a[9] < bytes)
+		return STATUS_BUFFER_TOO_SMALL;
+	if (!gb_wnf_pin_output(&output, a[8], bytes))
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_wnf_pin_output(&status, a[4], sizeof(iosb)))
+		st = STATUS_ACCESS_VIOLATION;
+	else if (a[8] < a[4] + sizeof(iosb) && a[4] < a[8] + bytes)
+		st = STATUS_INVALID_PARAMETER;
+	else if (!gb_wnf_source_take(&watch->source, stamp, &change, bytes))
+		st = STATUS_NO_MORE_ENTRIES;
+	else {
+		*info = bytes;
+		iosb.Information = bytes;
+		*published = true;
+	}
+	gb_wnf_release_output(&output, *published ? &change : NULL);
+	gb_wnf_release_output(&status, *published ? &iosb : NULL);
+	return st;
 }
 
 static NTSTATUS cm_register(struct gb_cmnotify *watch, const struct cm_selector *selector,
@@ -193,7 +335,7 @@ static NTSTATUS cm_register(struct gb_cmnotify *watch, const struct cm_selector 
 		st = STATUS_INVALID_PARAMETER;
 		goto unpin;
 	}
-	st = gb_wnf_source_create(&source);
+	st = gb_wnf_source_create(&source, sizeof(struct cm_change), &cm_source_ops);
 	if (!NT_SUCCESS(st))
 		goto unpin;
 
@@ -319,17 +461,7 @@ NTSTATUS gb_cmnotify_ioctl(struct gb_cmnotify *watch, ACCESS_MASK grant, const u
 			cm_release_source(watch);
 		break;
 	case CM_GET:
-		spin_lock_irqsave(&cm_lock, flags);
-		if (watch->closed || list_empty(&watch->node))
-			st = STATUS_INVALID_HANDLE;
-		else if (!watch->pending)
-			st = STATUS_NO_MORE_ENTRIES;
-		else {
-			/* The public CM_NOTIFY_EVENT_DATA is a callback argument.
-			 * Do not invent a private wire record. */
-			st = STATUS_NOT_SUPPORTED;
-		}
-		spin_unlock_irqrestore(&cm_lock, flags);
+		st = cm_get(watch, a, info, published);
 		break;
 	default:
 		st = STATUS_INVALID_DEVICE_REQUEST;

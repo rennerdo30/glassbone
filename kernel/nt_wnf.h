@@ -23,10 +23,17 @@ struct gb_wnf_source {
 	u64 name, scope;
 };
 
-NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source);
-void gb_wnf_source_publish(const struct gb_wnf_source *source, u32 changes);
+/* Called under the WNF mutex, with no user addresses or File pointers. */
+struct gb_wnf_source_ops {
+	u32 (*peek)(u64 name, void *out, u32 capacity, u32 *stamp);
+	bool (*consume)(u64 name, u32 stamp);
+};
+NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source, u32 capacity,
+			      const struct gb_wnf_source_ops *ops);
+void gb_wnf_source_publish(const struct gb_wnf_source *source);
+bool gb_wnf_source_take(const struct gb_wnf_source *source, u32 stamp, const void *data, u32 len);
 void gb_wnf_source_delete(struct gb_wnf_source *source);
-void gb_wnf_process_exit(struct pid *owner);
+void gb_wnf_process_exit(struct pid *owner, u64 exec_id);
 
 int  gb_wnf_init(void);
 void gb_wnf_exit(void);

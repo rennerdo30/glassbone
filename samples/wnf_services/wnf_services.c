@@ -3,7 +3,7 @@
  * Exercises the Stage K6a WNF subsystem of glassbone.ko:
  *   - NtCreateWnfStateName / NtDeleteWnfStateName
  *   - NtUpdateWnfStateData / NtQueryWnfStateData (with ChangeStamp & CAS check)
- *   - Cross-process WNF visibility (forked child publishes, parent queries)
+ *   - Cross-process access checks, immutable descriptors and creator exit
  *   - NtDeleteWnfStateData (clears payload & stamp without notifying)
  *   - NtQueryWnfStateNameInformation (Exist, SubscribersPresent, Quiescent)
  *   - NtSetWnfProcessNotificationEvent + NtSubscribeWnfStateChange +
@@ -28,6 +28,30 @@
 #define STATUS_NO_MORE_ENTRIES  ((int32_t)0x8000001A)
 #define STATUS_UNSUCCESSFUL     ((int32_t)0xC0000001)
 #define STATUS_BUFFER_TOO_SMALL ((int32_t)0xC0000023)
+#define INVALID_PARAMETER       ((int32_t)0xc000000d)
+#define ACCESS_DENIED           ((int32_t)0xc0000022)
+#define NAME_NOT_FOUND          ((int32_t)0xc0000034)
+#define PTR(x)                  ((uint64_t)(uintptr_t)(x))
+
+/* A self-relative descriptor for this disposable, public test payload.
+ * The only ACE grants Everyone query, update and DELETE on this state. */
+struct test_sd {
+	uint8_t revision, pad;
+	uint16_t flags;
+	uint32_t owner, group, sacl, dacl;
+	uint8_t acl_revision, acl_pad;
+	uint16_t acl_size, count, acl_pad2;
+	uint8_t kind, ace_flags;
+	uint16_t ace_size;
+	uint32_t rights;
+	uint8_t sid[12];
+};
+_Static_assert(sizeof(struct test_sd) == 48, "self-relative descriptor with one ACE");
+static const struct test_sd test_access = {
+	.revision = 1, .flags = 0x8004, .dacl = 20,
+	.acl_revision = 2, .acl_size = 28, .count = 1, .ace_size = 20,
+	.rights = 0x10003, .sid = { 1, 1, 0, 0, 0, 0, 0, 1 }
+};
 
 struct wnf_delivery_desc {
 	uint64_t subscription_id;
@@ -92,12 +116,237 @@ static void close_handle(uint64_t h)
 	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
 }
 
+static void check_security(int32_t create, int32_t query, int32_t update, int32_t clear,
+			   int32_t remove, int32_t sub)
+{
+	struct test_sd sd = test_access;
+	uint64_t name = 0, id = 0;
+	uint32_t value = 0x54534554, stamp = 99, cap = 4;
+	uint8_t type[16] = { 1 }, wrong[16] = { 2 };
+	uint64_t missing = 0x41c64e6da3bc0074ULL ^ 0xfffffffffffff801ULL;
+
+	CHECK(svc_call7(query, PTR(&missing), PTR(type), 0, PTR(&stamp), 0, PTR(&cap), 0)
+	      == NAME_NOT_FOUND, "Missing well-known backing is distinct from a type mismatch");
+	CHECK(svc_call7(update, PTR(&missing), PTR(&value), 4, 0, 0, 0, 0) == NAME_NOT_FOUND,
+	      "An arbitrary caller cannot provision a well-known name by publishing");
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, 0) == INVALID_PARAMETER && !name,
+	      "Creation requires a descriptor");
+	CHECK(svc_call7(create, PTR(&name), 3, 3, 0, 0, 4, PTR(&sd)) == INVALID_PARAMETER,
+	      "Temporary process-scoped user creation is invalid");
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4097, PTR(&sd)) == INVALID_PARAMETER,
+	      "State capacity is capped at 4096");
+	CHECK(svc_call7(create, PTR(&name), 2, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc0000061,
+	      "Default caller lacks SeCreatePermanentPrivilege");
+	sd.ace_size = 24;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc0000077,
+	      "ACE extending past the captured ACL is invalid");
+	sd = test_access;
+	sd.kind = 9;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc00000bb,
+	      "Conditional access is never treated as an unconditional grant");
+	sd = test_access;
+	sd.sid[1] = 15;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc0000077,
+	      "An ACE cannot contain a truncated SID");
+	{
+		struct {
+			struct test_sd first;
+			uint8_t second[20];
+		} both = { .first = test_access };
+		struct {
+			uint8_t revision, pad;
+			uint16_t flags;
+			uint32_t align;
+			uint64_t owner, group, sacl, dacl;
+		} absolute = { .revision = 1, .flags = 4, .dacl = PTR(&both.first.acl_revision) };
+
+		memcpy(both.second, (const uint8_t *)&test_access + 28, sizeof(both.second));
+		both.first.acl_size += sizeof(both.second);
+		both.first.count = 2;
+		both.first.kind = 1;
+		both.first.rights = 2;
+		CHECK(!svc_call7(create, PTR(&name), 3, 1, 0, 0, 4, PTR(&absolute)),
+		      "An absolute descriptor can specify a deny ACE before an allow ACE");
+		CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) == ACCESS_DENIED,
+		      "A later allow does not override the explicit deny");
+		CHECK(!svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), 0, PTR(&cap), 0) &&
+		      !stamp && !cap, "Other explicit rights remain usable");
+		CHECK(svc_call7(query, PTR(&name), 0, 1, PTR(&stamp), 0, PTR(&cap), 0)
+		      == (int32_t)0xc0000005, "Explicit session selector is a pointer");
+		CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "Release session name");
+	}
+	sd = test_access;
+	sd.rights = 0x10001;
+	CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)), "Create read-only name");
+	sd.rights = 0x10003;
+	CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) == ACCESS_DENIED,
+	      "Mutating the user's ACL does not alter the captured grant");
+	CHECK(svc_call7(clear, PTR(&name), 0, 0, 0, 0, 0, 0) == ACCESS_DENIED,
+	      "Read access cannot delete state data");
+	CHECK(!svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), 0, PTR(&cap), 0) && !stamp && !cap,
+	      "Read-only name still has no state");
+	CHECK(!svc_call7(query, PTR(&name), PTR(type), 0, PTR(&stamp), 0, PTR(&cap), 0) &&
+	      !stamp && !cap, "An optional query TypeId cannot conflict with an untyped name");
+	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "DELETE is separate from update");
+	CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) == NAME_NOT_FOUND,
+	      "A deleted name cannot be recreated by update");
+	sd.rights = 0x10002;
+	CHECK(!svc_call7(create, PTR(&name), 3, 2, 0, PTR(type), 4, PTR(&sd)),
+	      "Create typed user-scoped write-only name");
+	CHECK(svc_call7(update, PTR(&name), PTR(type), 5, PTR(type), 0, 0, 0) == (int32_t)0x80000005,
+	      "A publisher cannot exceed the per-name maximum");
+	CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, PTR(wrong), 0, 0, 0) == (int32_t)0xc0000024,
+	      "A mismatched type is rejected");
+	CHECK(!svc_call7(update, PTR(&name), PTR(&value), 4, PTR(type), 0, 0, 0),
+	      "The matching type accepts an exact-fit update");
+	stamp = 0xabcdef;
+	cap = 4;
+	CHECK(svc_call7(query, PTR(&name), PTR(type), 0, PTR(&stamp), PTR(&value), PTR(&cap), 0)
+	      == ACCESS_DENIED && stamp == 0xabcdef && cap == 4, "No data or metadata on denied query");
+	CHECK(svc_call7(sub, PTR(&name), 0, 1, PTR(&id), 0, 0, 0) == ACCESS_DENIED && !id,
+	      "Write-only access cannot subscribe to the payload");
+	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "Delete typed name");
+}
+
+static void check_labels(int32_t create, int32_t query, int32_t update, int32_t remove, int32_t sub)
+{
+	struct {
+		struct test_sd sd;
+		struct {
+			uint8_t revision, pad;
+			uint16_t bytes, count, pad2;
+			uint8_t kind, flags;
+			uint16_t ace_size;
+			uint32_t mask;
+			uint8_t sid[8];
+			uint32_t level;
+		} label;
+	} obj = { .sd = test_access, .label = {
+		.revision = 2, .bytes = 28, .count = 1, .kind = 0x11, .ace_size = 20, .mask = 3,
+		.sid = { 1, 1, 0, 0, 0, 0, 0, 16 }, .level = 0x2000 } };
+	uint64_t name = 0, other = 0, id = 0, primary = 0, token = 0, none = 0;
+	uint32_t qos[3] = { sizeof(qos), 2 }, stamp = 99, size = 4, value = 7;
+	uint64_t oa[6] = { sizeof(oa), 0, 0, 0, 0, PTR(qos) };
+	uint8_t low[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10 };
+	uint64_t label[2] = { PTR(low), 0x60 };
+	int32_t set_thread = svc_lookup("NtSetInformationThread");
+
+	_Static_assert(sizeof(obj) == 76, "SD with one DACL ACE and one mandatory label");
+	obj.sd.flags |= 0x10;
+	obj.sd.sacl = sizeof(obj.sd);
+	obj.label.kind = 2;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc00000bb && !name,
+	      "An audit ACE cannot stand in for a mandatory label");
+	obj.label.kind = 0x11;
+	obj.label.ace_size = 16;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc0000077 && !name,
+	      "A truncated label ACE is invalid");
+	obj.label.ace_size = 20;
+	obj.label.mask = 8;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc0000077 && !name,
+	      "Unknown mandatory policy bits are rejected");
+	obj.label.mask = 3;
+	obj.label.sid[7] = 5;
+	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc0000078 && !name,
+	      "Mandatory labels require the integrity authority");
+	obj.label.sid[7] = 16;
+	CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) && name,
+	      "Capture a medium integrity label alongside an Everyone DACL");
+	CHECK(!svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0),
+	      "Initial publication at sufficient integrity");
+	/* Lower only a disposable duplicate, leaving the process token intact. */
+	CHECK(!svc_call7(svc_lookup("NtOpenProcessToken"), UINT64_MAX, 0x8e, PTR(&primary), 0, 0, 0, 0) &&
+	      primary, "Open a token for the restricted caller");
+	CHECK(!svc_call7(svc_lookup("NtDuplicateToken"), primary, 0x8c, PTR(oa), 0, 2, PTR(&token), 0) &&
+	      token, "Duplicate as an impersonation token");
+	CHECK(!svc_call7(svc_lookup("NtSetInformationToken"), token, 25, PTR(label), sizeof(label), 0, 0, 0),
+	      "Lower integrity on the disposable duplicate");
+	CHECK(!svc_call7(set_thread, UINT64_MAX - 1, 5, PTR(&token), sizeof(token), 0, 0, 0),
+	      "Use the low-integrity caller");
+	CHECK(svc_call7(create, PTR(&other), 3, 0, 0, 0, 4, PTR(&obj)) == ACCESS_DENIED && !other,
+	      "A low-integrity caller cannot assign a higher label");
+	obj.label.mask = 0;
+	value = 9;
+	CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) == ACCESS_DENIED,
+	      "Captured no-write-up survives changes to the source descriptor");
+	CHECK(svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), PTR(&value), PTR(&size), 0) == ACCESS_DENIED &&
+	      stamp == 99 && value == 9, "No-read-up denies the payload and its metadata");
+	CHECK(svc_call7(sub, PTR(&name), 0, 1, PTR(&id), 0, 0, 0) == ACCESS_DENIED && !id,
+	      "No-read-up also denies a subscription");
+	CHECK(svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0) == ACCESS_DENIED,
+	      "No-write-up protects deletion even by the creating process");
+	CHECK(!svc_call7(set_thread, UINT64_MAX - 1, 5, PTR(&none), sizeof(none), 0, 0, 0),
+	      "Restore the original subject");
+	close_handle(token);
+	close_handle(primary);
+	CHECK(!svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), PTR(&value), PTR(&size), 0) &&
+	      stamp == 1 && size == 4 && value == 7, "Denied update preserved the original data");
+	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "Remove labeled state");
+}
+
+static void check_creator_exit(int32_t create, int32_t info, int32_t remove, int32_t sub, int32_t wait1)
+{
+	int ready[2], finish[2], status;
+	uint64_t state = 0, id = 0, process = 0;
+	uint32_t exists = 1;
+	int64_t immediate = 0;
+	pid_t pid;
+
+	if (pipe(ready) || pipe(finish) || (pid = fork()) < 0) {
+		CHECK(0, "Create WNF-only child");
+		return;
+	}
+	if (!pid) {
+		char byte;
+
+		alarm(3);
+		close(ready[0]);
+		close(finish[1]);
+		/* No NT event, process handle or file handle belongs to the creator. */
+		if (svc_call7(create, PTR(&state), 3, 0, 0, 0, 0, PTR(&test_access)) ||
+		    write(ready[1], &state, sizeof(state)) != (ssize_t)sizeof(state) ||
+		    read(finish[0], &byte, 1) != 1)
+			_exit(1);
+		_exit(0);
+	}
+	close(ready[1]);
+	close(finish[0]);
+	if (read(ready[0], &state, sizeof(state)) == (ssize_t)sizeof(state) && state) {
+		uint64_t cid[2] = { (uint64_t)pid << 2, 0 };
+
+		CHECK(!svc_call7(svc_lookup("NtOpenProcess"), PTR(&process), 0x100000, 0,
+				 PTR(cid), 0, 0, 0), "Observe the live creator from a peer");
+		CHECK(!svc_call7(sub, PTR(&state), 0, 1, PTR(&id), 0, 0, 0) && id,
+		      "Peer can subscribe under an explicit grant");
+		CHECK(svc_call7(remove, PTR(&state), 0, 0, 0, 0, 0, 0) == ACCESS_DENIED,
+		      "A peer cannot delete the creator's temporary name");
+		CHECK(write(finish[1], "x", 1) == 1, "Release WNF-only child");
+	}
+	close(ready[0]);
+	close(finish[1]);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status) && state,
+	      "WNF-only creator exited");
+	if (process) {
+		CHECK(!svc_call7(wait1, process, 0, PTR(&immediate), 0, 0, 0, 0), "Creator exited in NT");
+		close_handle(process);
+	}
+	for (int i = 0; i < 500 && exists; i++) {
+		if (svc_call7(info, PTR(&state), 0, 0, PTR(&exists), 4, 0, 0))
+			break;
+		if (exists)
+			usleep(1000);
+	}
+	CHECK(!exists && svc_call7(sub, PTR(&state), 0, 1, PTR(&id), 0, 0, 0) == NAME_NOT_FOUND,
+	      "Process rundown retires outstanding names and foreign subscriptions");
+}
+
 int main(void)
 {
 	int32_t s_create, s_del_name, s_query, s_update, s_del_data, s_info;
 	int32_t s_sub, s_unsub, s_set_ev, s_get_sub;
 	int32_t s_ev_create, s_wait1, s_ev_reset;
 
+	alarm(10);
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
 		perror("open /dev/glassbone");
@@ -123,12 +372,16 @@ int main(void)
 	CHECK(s_sub >= 0 && s_unsub >= 0 && s_set_ev >= 0 && s_get_sub >= 0 && s_info >= 0,
 	      "lookup WNF subscription/info services");
 
-	/* 1. Create system-scoped volatile state name + update/query/CAS/delete */
+	check_security(s_create, s_query, s_update, s_del_data, s_del_name, s_sub);
+	check_labels(s_create, s_query, s_update, s_del_name, s_sub);
+	check_creator_exit(s_create, s_info, s_del_name, s_sub, s_wait1);
+
+	/* 1. Create system-scoped temporary state name + update/query/CAS/delete */
 	uint64_t wnf_name = 0;
 	int32_t st;
 
-	st = svc_call7(s_create, (uint64_t)(uintptr_t)&wnf_name, 2 /* Volatile */,
-		       0 /* System */, 0, 0, 4096, 0);
+	st = svc_call7(s_create, (uint64_t)(uintptr_t)&wnf_name, 3 /* Temporary */,
+		       0 /* System */, 0, 0, 4096, PTR(&test_access));
 	CHECK(st == STATUS_SUCCESS && wnf_name != 0, "NtCreateWnfStateName");
 
 	uint32_t exists = 0, has_subs = 99;
@@ -249,6 +502,21 @@ int main(void)
 		       (uint64_t)(uintptr_t)&sz, 0);
 	CHECK(st == STATUS_SUCCESS && stamp == 3 && strcmp((char *)buf, "from-child-proc") == 0,
 	      "parent reads child-published WNF data");
+
+	/* Keep one delivery in flight while the kernel publishes another. */
+	CHECK(!svc_call7(s_update, PTR(&wnf_name), 0, 0, 0, 0, 0, 0) &&
+	      !svc_call7(s_get_sub, 0, 0, 0, 0, PTR(desc_buf), sizeof(desc_buf), 0) &&
+	      desc->change_stamp == 4 && !desc->state_data_size, "Receive a zero-length update");
+	CHECK(!svc_call7(s_update, PTR(&wnf_name), PTR(msg2), sizeof(msg2), 0, 0, 0, 0) &&
+	      svc_call7(s_get_sub, 0, 0, 0, 0, PTR(desc_buf), sizeof(desc_buf), 0)
+	      == STATUS_NO_MORE_ENTRIES, "A second delivery waits for acknowledgement");
+	CHECK(!svc_call7(s_get_sub, PTR(&wnf_name), PTR(&sub_id), 1, 0, PTR(desc_buf), sizeof(desc_buf), 0)
+	      && desc->change_stamp == 5 && desc->state_data_size == sizeof(msg2) &&
+	      desc->state_data_offset == sizeof(*desc) &&
+	      !memcmp(desc_buf + sizeof(*desc), msg2, sizeof(msg2)),
+	      "Combined acknowledgement delivers the pending update exactly once");
+	CHECK(!svc_call7(s_get_sub, PTR(&wnf_name), PTR(&sub_id), 1, 0, 0, 0, 0),
+	      "Release the second descriptor");
 
 	/* Delete data resets stamp=0 without signaling event */
 	svc_call7(s_ev_reset, ev_h, 0, 0, 0, 0, 0, 0);

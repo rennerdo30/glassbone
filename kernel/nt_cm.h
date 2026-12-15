@@ -16,6 +16,8 @@ void gb_cm_exit(void);
 /* GLASSBONE_IOC_BOOT: loads the machine hives of the installation */
 int  gb_cm_boot(struct gb_boot *req);
 const char *gb_cm_get_system_root(void);
+struct gb_se_captured_sd;
+NTSTATUS gb_cm_notification_sd(u64 name, struct gb_se_captured_sd **out);
 
 /* Kernel-pointer operations, shared by the Zw* exports and the system services */
 NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,

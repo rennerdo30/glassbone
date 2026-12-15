@@ -203,6 +203,7 @@ struct gb_ps_object {
 	bool                 imp_effective_only; /* threads */
 	PVOID               *tls;      /* threads: PsTls values, GB_PS_TLS_SLOTS entries */
 	void                *handle_table; /* processes: the object manager's table */
+	bool                 wnf_active; /* WNF names/subscriptions are not handles */
 	u64                  etw_notification; /* processes: ETW notification event handle */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
@@ -2089,8 +2090,30 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	}
 	if (READ_ONCE(obj->handle_table))
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
-	gb_wnf_process_exit(obj->pid);
+	if (READ_ONCE(obj->wnf_active))
+		gb_wnf_process_exit(obj->pid, obj->exec_id);
 	gb_ps_put(obj);
+}
+
+/* Caller holds the WNF mutex through publication. Serialize this mark with
+ * unhash so either the name is rejected or process teardown will drain it. */
+bool gb_ps_mark_wnf_active(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	bool live;
+
+	rcu_read_lock();
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	live = obj && obj->is_process && obj->pid_hashed && obj->pid == task_tgid(current) &&
+	       obj->exec_id == READ_ONCE(current->self_exec_id) &&
+	       obj->termination == GB_PS_RUNNING && !(current->flags & PF_EXITING);
+	if (live)
+		obj->wnf_active = true;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	rcu_read_unlock();
+	return live;
 }
 
 void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void))
@@ -2161,7 +2184,7 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 	hash_del_rcu(&obj->by_pid);
 	if (obj->is_process) {
 		gb_ps_mark_process_exited(obj);
-		if (READ_ONCE(obj->handle_table) || obj->exception_port) {
+		if (READ_ONCE(obj->handle_table) || obj->exception_port || obj->wnf_active) {
 			/* Closing handles runs type procedures: in a worker, holding the object */
 			refcount_inc(&obj->refs);
 			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);

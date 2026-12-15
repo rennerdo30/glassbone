@@ -1138,13 +1138,15 @@ static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
 }
 
 /* Copies owner SID and DACL bytes out of a user-mode SECURITY_DESCRIPTOR (self-relative or abs). */
-static NTSTATUS gb_se_copy_sd_from_user(u64 sd_ptr, bool *dacl_present_out,
+static NTSTATUS gb_se_capture_sd_fields(u64 sd_ptr, bool *dacl_present_out,
 					u8 **dacl_out, u32 *dacl_len_out,
-					struct gb_se_sid *owner_out, bool *has_owner_out)
+					struct gb_se_sid *owner_out, bool *has_owner_out,
+					u64 *state_sacl)
 {
 	struct gb_sd_relative_u rel;
 	SECURITY_DESCRIPTOR abs_sd;
-	u64 owner_ptr = 0, dacl_ptr = 0;
+	u64 owner_ptr = 0, group_ptr = 0, dacl_ptr = 0;
+	bool state_sd = state_sacl != NULL;
 	NTSTATUS st;
 
 	*dacl_present_out = false;
@@ -1158,20 +1160,44 @@ static NTSTATUS gb_se_copy_sd_from_user(u64 sd_ptr, bool *dacl_present_out,
 		return STATUS_ACCESS_VIOLATION;
 	if (rel.revision != SECURITY_DESCRIPTOR_REVISION)
 		return STATUS_REVISION_MISMATCH;
-
 	if (rel.control & SE_SELF_RELATIVE) {
+		if (state_sd && ((rel.owner && rel.owner < sizeof(rel)) ||
+				 (rel.group && rel.group < sizeof(rel)) ||
+				 (rel.sacl && rel.sacl < sizeof(rel)) ||
+				 (rel.dacl && rel.dacl < sizeof(rel))))
+			return STATUS_INVALID_PARAMETER;
+		if (state_sd && rel.sacl)
+			*state_sacl = sd_ptr + rel.sacl;
 		if (rel.owner)
 			owner_ptr = sd_ptr + rel.owner;
+		if (rel.group)
+			group_ptr = sd_ptr + rel.group;
 		if ((rel.control & SE_DACL_PRESENT) && rel.dacl)
 			dacl_ptr = sd_ptr + rel.dacl;
 	} else {
 		if (copy_from_user(&abs_sd, (const void __user *)(uintptr_t)sd_ptr, sizeof(abs_sd)))
 			return STATUS_ACCESS_VIOLATION;
+		if (state_sd && (abs_sd.Revision != rel.revision || abs_sd.Control != rel.control))
+			return STATUS_INVALID_PARAMETER;
 		owner_ptr = (u64)(uintptr_t)abs_sd.Owner;
+		group_ptr = (u64)(uintptr_t)abs_sd.Group;
+		if (state_sd)
+			*state_sacl = (u64)(uintptr_t)abs_sd.Sacl;
 		if (rel.control & SE_DACL_PRESENT)
 			dacl_ptr = (u64)(uintptr_t)abs_sd.Dacl;
 	}
 
+	if (state_sd && !!(rel.control & 0x10) != !!*state_sacl) /* SE_SACL_PRESENT */
+		return STATUS_NOT_SUPPORTED;
+	if (state_sd && ((owner_ptr | group_ptr | dacl_ptr | *state_sacl) & 3))
+		return STATUS_DATATYPE_MISALIGNMENT;
+	if (state_sd && group_ptr) {
+		struct gb_se_sid group;
+
+		st = gb_se_copy_sid_from_user(group_ptr, &group);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
 	*dacl_present_out = (rel.control & SE_DACL_PRESENT) != 0;
 	if (owner_ptr) {
 		st = gb_se_copy_sid_from_user(owner_ptr, owner_out);
@@ -1185,6 +1211,279 @@ static NTSTATUS gb_se_copy_sd_from_user(u64 sd_ptr, bool *dacl_present_out,
 			return st;
 	}
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_se_copy_sd_from_user(u64 sd_ptr, bool *present, u8 **dacl, u32 *len,
+					struct gb_se_sid *owner, bool *has_owner)
+{
+	return gb_se_capture_sd_fields(sd_ptr, present, dacl, len, owner, has_owner, NULL);
+}
+
+struct gb_se_captured_sd {
+	struct gb_se_sid owner;
+	bool has_owner, present;
+	u8 *dacl;
+	u32 len;
+	u32 integrity, policy;
+};
+
+void gb_se_release_state_sd(struct gb_se_captured_sd *sd)
+{
+	if (sd) {
+		kfree_sensitive(sd->dacl);
+		kfree_sensitive(sd);
+	}
+}
+
+/* Reject unsupported ACE forms instead of silently ignoring conditions or
+ * treating a malformed ACL as absent. Evaluate only the captured copy. */
+static NTSTATUS gb_se_validate_state_acl(const struct gb_se_captured_sd *sd)
+{
+	const ACL *acl = (const ACL *)sd->dacl;
+	u32 off = sizeof(*acl), i;
+
+	if (!acl)
+		return STATUS_SUCCESS; /* An explicit NULL or absent DACL grants access. */
+	if (acl->AclSize != sd->len || (sd->len & 3) ||
+	    (acl->AclRevision != ACL_REVISION && acl->AclRevision != 4))
+		return STATUS_INVALID_ACL;
+	for (i = 0; i < acl->AceCount; i++) {
+		const ACE_HEADER *ah = (const ACE_HEADER *)(sd->dacl + off);
+		struct gb_se_sid sid;
+
+		if (sd->len - off < sizeof(*ah) || ah->AceSize < 16 || (ah->AceSize & 3) ||
+		    ah->AceSize > sd->len - off)
+			return STATUS_INVALID_ACL;
+		if (ah->AceType != GB_ACCESS_ALLOWED_ACE_TYPE && ah->AceType != GB_ACCESS_DENIED_ACE_TYPE)
+			return STATUS_NOT_SUPPORTED;
+		if (!gb_se_sid_from_buf(sd->dacl + off + 8, ah->AceSize - 8, &sid) ||
+		    ah->AceSize != 8 + sid.len)
+			return STATUS_INVALID_ACL;
+		off += ah->AceSize;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* Only one direct SYSTEM_MANDATORY_LABEL_ACE is understood here. Additional
+ * audit, policy and conditional entries require their own implementation.
+ * https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-system_mandatory_label_ace
+ * https://learn.microsoft.com/windows/win32/secauthz/mandatory-integrity-control */
+static NTSTATUS gb_se_state_label(struct gb_se_captured_sd *sd, const u8 *data, size_t size)
+{
+	const ACL *acl = (const ACL *)data;
+	const ACCESS_ALLOWED_ACE *ace;
+	const u8 *sid;
+
+	if (size < sizeof(*acl) || acl->AclSize > size || acl->AclSize < sizeof(*acl) ||
+	    (acl->AclRevision != ACL_REVISION && acl->AclRevision != 4))
+		return STATUS_INVALID_ACL;
+	if (acl->AceCount != 1)
+		return STATUS_NOT_SUPPORTED;
+	if (acl->AclSize != sizeof(*acl) + 20)
+		return STATUS_INVALID_ACL;
+	ace = (const ACCESS_ALLOWED_ACE *)(data + sizeof(*acl));
+	if (ace->Header.AceType != 0x11 || ace->Header.AceFlags)
+		return STATUS_NOT_SUPPORTED;
+	if (ace->Header.AceSize != 20 || (ace->Mask & ~7U))
+		return STATUS_INVALID_ACL;
+	sid = data + sizeof(*acl) + 8;
+	if (memcmp(sid, gb_sid_label_medium, 8))
+		return STATUS_INVALID_SID;
+	memcpy(&sd->integrity, sid + 8, sizeof(sd->integrity));
+	if (sd->integrity > 0x4000 || (sd->integrity & 0xfff))
+		return STATUS_NOT_SUPPORTED;
+	sd->policy = ace->Mask;
+	return STATUS_SUCCESS;
+}
+
+static bool gb_se_state_integrity(const struct gb_se_token *tok, u32 *level)
+{
+	if (tok->integrity.len != 12 || memcmp(tok->integrity.bytes, gb_sid_label_medium, 8))
+		return false;
+	memcpy(level, tok->integrity.bytes + 8, sizeof(*level));
+	return *level <= 0x4000;
+}
+
+NTSTATUS gb_se_capture_state_sd(u64 address, struct gb_se_captured_sd **out)
+{
+	struct gb_se_captured_sd *sd;
+	u64 sacl = 0;
+	NTSTATUS st;
+
+	*out = NULL;
+	if (!address)
+		return STATUS_INVALID_PARAMETER;
+	sd = kzalloc(sizeof(*sd), GFP_KERNEL_ACCOUNT);
+	if (!sd)
+		return STATUS_NO_MEMORY;
+	st = gb_se_capture_sd_fields(address, &sd->present, &sd->dacl, &sd->len,
+				     &sd->owner, &sd->has_owner, &sacl);
+	if (NT_SUCCESS(st))
+		st = gb_se_validate_state_acl(sd);
+	if (NT_SUCCESS(st) && sacl) {
+		u8 *acl;
+		u32 len;
+
+		st = gb_se_copy_acl_from_user(sacl, &acl, &len);
+		if (NT_SUCCESS(st) && ((ACL *)acl)->AclSize != len)
+			st = STATUS_INVALID_ACL;
+		if (NT_SUCCESS(st))
+			st = gb_se_state_label(sd, acl, len);
+		kfree_sensitive(acl);
+	}
+	if (NT_SUCCESS(st)) {
+		struct gb_se_subject_context ctx;
+		struct gb_se_token *tok;
+		u32 level;
+
+		gb_se_capture_subject_context(&ctx);
+		tok = ctx.client_token ? ctx.client_token : ctx.primary_token;
+		st = STATUS_ACCESS_DENIED;
+		if (tok && (!ctx.client_token || ctx.impersonation_level >= GB_SEC_IMPERSONATION)) {
+			down_read(&tok->lock);
+			if (gb_se_state_integrity(tok, &level) && sd->integrity <= level) {
+				if (!sacl) {
+					sd->integrity = level;
+					sd->policy = 1; /* NO_WRITE_UP */
+				}
+				st = STATUS_SUCCESS;
+			}
+			up_read(&tok->lock);
+		}
+		gb_se_release_subject_context(&ctx);
+	}
+	if (NT_SUCCESS(st))
+		*out = sd;
+	else
+		gb_se_release_state_sd(sd);
+	return st;
+}
+
+/* Accept a complete standard self-relative descriptor at offset zero only.
+ * https://learn.microsoft.com/openspecs/windows_protocols/ms-dtyp/7d4dac05-9cef-4563-a058-f108abecce1d */
+NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_captured_sd **out)
+{
+	const struct gb_sd_relative_u *rel = (const struct gb_sd_relative_u *)data;
+	struct gb_se_captured_sd *sd;
+	struct gb_se_sid group;
+	const ACL *acl;
+	NTSTATUS st;
+
+	*out = NULL;
+	if (unlikely(gb_trace_session) && size >= sizeof(*rel))
+		pr_info_ratelimited("glassbone[wnf]: policy relative_v1=%d dacl=%d sacl=%d\n",
+				    rel->revision == SECURITY_DESCRIPTOR_REVISION && !!(rel->control & SE_SELF_RELATIVE),
+				    !!(rel->control & SE_DACL_PRESENT), !!(rel->control & 0x10));
+	if (size < sizeof(*rel) || rel->revision != SECURITY_DESCRIPTOR_REVISION ||
+	    !(rel->control & SE_SELF_RELATIVE) || !(rel->control & SE_DACL_PRESENT) ||
+	    !!(rel->control & 0x10) != !!rel->sacl)
+		return STATUS_NOT_SUPPORTED;
+	if ((rel->dacl | rel->owner | rel->group | rel->sacl) & 3 ||
+	    (rel->sacl && (rel->sacl < sizeof(*rel) || rel->sacl > size - sizeof(ACL))) ||
+	    rel->dacl < sizeof(*rel) ||
+	    rel->dacl > size - sizeof(ACL))
+		return STATUS_INVALID_ACL;
+	acl = (const ACL *)(data + rel->dacl);
+	if (acl->AclSize < sizeof(ACL) || acl->AclSize > size - rel->dacl)
+		return STATUS_INVALID_ACL;
+	if (rel->group && (rel->group < sizeof(*rel) || rel->group >= size ||
+	    !gb_se_sid_from_buf(data + rel->group, size - rel->group, &group)))
+		return STATUS_INVALID_SID;
+	sd = kzalloc(sizeof(*sd), GFP_KERNEL_ACCOUNT);
+	if (!sd)
+		return STATUS_NO_MEMORY;
+	if (rel->owner) {
+		if (rel->owner < sizeof(*rel) || rel->owner >= size ||
+		    !gb_se_sid_from_buf(data + rel->owner, size - rel->owner, &sd->owner)) {
+			gb_se_release_state_sd(sd);
+			return STATUS_INVALID_SID;
+		}
+		sd->has_owner = true;
+	}
+	sd->present = true;
+	sd->len = acl->AclSize;
+	sd->dacl = kmemdup(acl, sd->len, GFP_KERNEL_ACCOUNT);
+	st = sd->dacl ? gb_se_validate_state_acl(sd) : STATUS_NO_MEMORY;
+	sd->integrity = 0x2000; /* Unlabeled, provisioned objects are medium. */
+	sd->policy = 1;
+	if (NT_SUCCESS(st) && rel->sacl) {
+		if (rel->sacl < rel->dacl + sd->len && rel->dacl < rel->sacl + sizeof(ACL) + 20)
+			st = STATUS_INVALID_ACL;
+		else
+			st = gb_se_state_label(sd, data + rel->sacl, size - rel->sacl);
+		if (unlikely(gb_trace_session) && !NT_SUCCESS(st))
+			pr_info_ratelimited("glassbone[wnf]: policy unsupported SACL status=%08x\n", (u32)st);
+	}
+	if (NT_SUCCESS(st))
+		*out = sd;
+	else
+		gb_se_release_state_sd(sd);
+	return st;
+}
+
+/* Restricting SIDs must independently grant access. The regular evaluator
+ * already handles the account and enabled or deny-only group memberships.
+ * https://learn.microsoft.com/windows/win32/secauthz/restricted-tokens */
+static bool gb_se_state_restricted_access(const struct gb_se_captured_sd *sd,
+					 struct gb_se_token *tok, u32 need,
+					 const struct gb_generic_mapping *map)
+{
+	const ACL *acl = (const ACL *)sd->dacl;
+	u32 i, j, off = sizeof(*acl);
+
+	if (!acl || !tok->restricted_sid_count)
+		return true;
+	for (i = 0; i < acl->AceCount && need; i++) {
+		const ACCESS_ALLOWED_ACE *ace = (const ACCESS_ALLOWED_ACE *)(sd->dacl + off);
+		const u8 *sid = sd->dacl + off + 8;
+
+		off += ace->Header.AceSize;
+		if (ace->Header.AceFlags & GB_INHERIT_ONLY_ACE)
+			continue;
+		for (j = 0; j < tok->restricted_sid_count; j++) {
+			u32 mask;
+
+			if (!gb_se_sid_equal_raw(&tok->restricted_sids[j].sid, sid, ace->Header.AceSize - 8))
+				continue;
+			mask = gb_se_map_generic(ace->Mask, map);
+			if (ace->Header.AceType == GB_ACCESS_DENIED_ACE_TYPE && (mask & need))
+				return false;
+			need &= ~mask;
+			break;
+		}
+	}
+	return !need;
+}
+
+NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
+			      const struct gb_generic_mapping *map)
+{
+	struct gb_se_subject_context ctx;
+	struct gb_se_token *tok;
+	NTSTATUS st = STATUS_ACCESS_DENIED;
+	u32 granted;
+
+	gb_se_capture_subject_context(&ctx);
+	tok = ctx.client_token ? ctx.client_token : ctx.primary_token;
+	if (tok && (!ctx.client_token || ctx.impersonation_level >= GB_SEC_IMPERSONATION)) {
+		gb_se_eval_access(tok, true, sd->present, sd->dacl, sd->len,
+				  sd->has_owner ? &sd->owner : NULL, NULL, access, map, &granted, &st);
+		if (NT_SUCCESS(st)) {
+			u32 level;
+
+			down_read(&tok->lock);
+			if (!gb_se_state_integrity(tok, &level) ||
+			    (level < sd->integrity &&
+			     (((sd->policy & 1) && (access & (map->generic_write | GB_DELETE))) ||
+			      ((sd->policy & 2) && (access & map->generic_read)) ||
+			      ((sd->policy & 4) && (access & map->generic_execute)))) ||
+			    !gb_se_state_restricted_access(sd, tok, access, map))
+				st = STATUS_ACCESS_DENIED;
+			up_read(&tok->lock);
+		}
+	}
+	gb_se_release_subject_context(&ctx);
+	return st;
 }
 
 /* ---- Ring-0 Se* / Ps*Token backing implementations ---- */

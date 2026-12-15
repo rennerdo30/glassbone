@@ -115,6 +115,14 @@ void     gb_se_capture_subject_context_ex(PETHREAD thread, PEPROCESS process,
 					  struct gb_se_subject_context *ctx);
 void     gb_se_release_subject_context(struct gb_se_subject_context *ctx);
 
+/* A validated, immutable snapshot for named state with a user-mode DACL. */
+struct gb_se_captured_sd;
+NTSTATUS gb_se_capture_state_sd(u64 address, struct gb_se_captured_sd **out);
+NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_captured_sd **out);
+void gb_se_release_state_sd(struct gb_se_captured_sd *sd);
+NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
+			      const struct gb_generic_mapping *map);
+
 u32      gb_se_token_type_of(PVOID token);
 BOOLEAN  gb_se_token_is_admin(PVOID token);
 NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);

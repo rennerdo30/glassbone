@@ -418,6 +418,55 @@ int gb_cm_boot(struct gb_boot *req)
 	return 0;
 }
 
+/* Provisioned WNF policy comes from the immutable SYSTEM hive. A dynamic
+ * mount, overlay update or journal record must never confer publication
+ * rights. https://docs.rs/wnf/latest/wnf/enum.StateLifetime.html */
+NTSTATUS gb_cm_notification_sd(u64 name, struct gb_se_captured_sd **out)
+{
+	static const WCHAR path[] = L"\\REGISTRY\\MACHINE\\SYSTEM";
+	static const WCHAR control[] = L"Control", notifications[] = L"Notifications";
+	struct gb_hive_value v = {};
+	WCHAR hex[16];
+	NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+	unsigned int i;
+
+	*out = NULL;
+	for (i = 0; i < ARRAY_SIZE(hex); i++)
+		hex[15 - i] = "0123456789ABCDEF"[(name >> (4 * i)) & 15];
+	down_read(&gb_cm_lock);
+	for (i = 0; i < gb_cm_mount_count; i++) {
+		const struct gb_cm_mount *m = &gb_cm_mounts[i];
+		u32 cell;
+		u8 *data;
+
+		if (m->dynamic || !m->hive || m->control_set == GB_HCELL_NIL ||
+		    !gb_eq_ci(m->path, m->chars, path, ARRAY_SIZE(path) - 1))
+			continue;
+		cell = gb_hive_find_subkey(m->hive, m->control_set, control, ARRAY_SIZE(control) - 1);
+		if (cell != GB_HCELL_NIL)
+			cell = gb_hive_find_subkey(m->hive, cell, notifications, ARRAY_SIZE(notifications) - 1);
+		if (cell == GB_HCELL_NIL || !gb_hive_find_value(m->hive, cell, hex, ARRAY_SIZE(hex), &v))
+			break;
+		st = STATUS_NOT_SUPPORTED;
+		if (v.type != 3 /* REG_BINARY */ || v.data_len < 20 || v.data_len > 65536)
+			break;
+		data = kmalloc(v.data_len, GFP_KERNEL_ACCOUNT);
+		if (!data) {
+			st = STATUS_NO_MEMORY;
+			break;
+		}
+		if (gb_hive_value_data(m->hive, &v, data, v.data_len) == v.data_len)
+			st = gb_se_capture_state_sd_blob(data, v.data_len, out);
+		kfree_sensitive(data);
+		break;
+	}
+	up_read(&gb_cm_lock);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[wnf]: policy type=%u bytes=%u status=%08x\n",
+				    v.type, v.data_len, (u32)st);
+	return st;
+}
+
 /* ---- Key objects ---- */
 
 static NTSTATUS gb_cm_new_key_object(const struct gb_cm_key *key, PVOID *out)

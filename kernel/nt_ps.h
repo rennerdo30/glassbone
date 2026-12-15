@@ -247,6 +247,7 @@ PVOID gb_ps_get_win32_callouts(void);
 
 /* The object manager's handle table of a process, created with `create` on first use */
 void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void));
+bool gb_ps_mark_wnf_active(PEPROCESS process);
 
 /* The Windows session a process belongs to */
 u32  gb_ps_process_session_id(PEPROCESS process);
