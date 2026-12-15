@@ -2936,8 +2936,10 @@ NTSTATUS gb_svc_NtAlpcSetInformation(const u64 *a)
 	}
 
 	if (assoc.completion_port) {
-		st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)assoc.completion_port,
-					       gb_io_completion_type, &iocp_obj, NULL);
+		st = gb_ob_reference_granted((HANDLE)(uintptr_t)assoc.completion_port,
+						 gb_io_completion_type,
+						 gb_alpc_is_kptr(buf_ptr) ? 0 : GB_IOCP_MODIFY_STATE,
+						 &iocp_obj);
 		if (!NT_SUCCESS(st)) {
 			gb_ob_dereference(port_obj);
 			return st;

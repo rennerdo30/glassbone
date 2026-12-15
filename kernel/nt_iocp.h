@@ -9,6 +9,9 @@
 #include <linux/types.h>
 #include "nt_abi.h"
 
+#define GB_IOCP_QUERY_STATE  0x0001U
+#define GB_IOCP_MODIFY_STATE 0x0002U
+
 extern POBJECT_TYPE gb_io_completion_type;
 extern POBJECT_TYPE gb_wait_pkt_type;
 extern POBJECT_TYPE gb_wf_type;

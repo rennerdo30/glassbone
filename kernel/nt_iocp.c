@@ -28,7 +28,14 @@
 #include "nt_services.h"
 
 #define GB_IOCP_ALL_ACCESS        0x001F0003U
-#define GB_WAIT_PKT_ALL_ACCESS    0x001F0001U
+#define GB_WAIT_PKT_SET_STATE     0x0001U
+#define GB_WAIT_PKT_ALL_ACCESS    0x000F0001U
+#define GB_WF_RELEASE_WORKER      0x0001U
+#define GB_WF_WAIT                0x0002U
+#define GB_WF_SET_INFORMATION     0x0004U
+#define GB_WF_QUERY_INFORMATION   0x0008U
+#define GB_WF_READY_WORKER        0x0010U
+#define GB_WF_SHUTDOWN            0x0020U
 #define GB_WF_ALL_ACCESS          0x001F00FFU
 #define GB_OBJ_INHERIT            0x00000002U
 
@@ -707,7 +714,7 @@ NTSTATUS gb_svc_NtCreateIoCompletion(const u64 *a)
 		spin_unlock_irqrestore(&gb_iocp_all_lock, flags);
 	}
 
-	st = gb_ob_create_handle(obj, desired ? desired : GB_IOCP_ALL_ACCESS, handle_attrs, &h);
+	st = gb_ob_create_handle(obj, desired, handle_attrs, &h);
 	gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -725,7 +732,7 @@ NTSTATUS gb_svc_NtSetIoCompletion(const u64 *a)
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_iocp_post(obj, a[1], a[2], (NTSTATUS)(u32)a[3], a[4]);
@@ -740,7 +747,7 @@ NTSTATUS gb_svc_NtSetIoCompletionEx(const u64 *a)
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_iocp_post(obj, a[2], a[3], (NTSTATUS)(u32)a[4], a[5]);
@@ -769,7 +776,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a)
 		timeout = &to_val;
 	}
 
-	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
@@ -837,7 +844,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 		timeout = &to_val;
 	}
 
-	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
@@ -910,7 +917,7 @@ NTSTATUS gb_svc_NtQueryIoCompletion(const u64 *a)
 
 	if (info_class != 0)
 		return STATUS_INVALID_INFO_CLASS;
-	st = gb_ob_reference_by_handle(h, gb_io_completion_type, &obj, NULL);
+	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_QUERY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
@@ -960,7 +967,7 @@ NTSTATUS gb_svc_NtCreateWaitCompletionPacket(const u64 *a)
 	wp->inline_pkt.is_inline = true;
 	wp->inline_pkt.owner_wait_pkt = wp;
 
-	st = gb_ob_create_handle(obj, desired ? desired : GB_WAIT_PKT_ALL_ACCESS, handle_attrs, &h);
+	st = gb_ob_create_handle(obj, desired, handle_attrs, &h);
 	gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -994,15 +1001,15 @@ NTSTATUS gb_svc_NtAssociateWaitCompletionPacket(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	st = gb_ob_reference_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp_obj, NULL);
+	st = gb_ob_reference_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(wp_obj);
 		return st;
 	}
-	st = gb_ob_reference_by_handle(target_h, NULL, &target_obj, NULL);
+	st = gb_ob_reference_granted(target_h, NULL, 0x00100000U /* SYNCHRONIZE */, &target_obj);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(iocp_obj);
 		gb_ob_dereference(wp_obj);
@@ -1062,7 +1069,7 @@ NTSTATUS gb_svc_NtCancelWaitCompletionPacket(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	st = gb_ob_reference_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wp = wp_obj;
@@ -1152,7 +1159,7 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
 	}
 
-	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp_obj, NULL);
+	st = gb_ob_reference_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
 	if (!NT_SUCCESS(st))
 		return st;
 
@@ -1171,7 +1178,7 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 	wf->process_id = (u64)(uintptr_t)gb_ps_process_id(gb_ps_current_process());
 	wf->max_threads = max_threads ? max_threads : 4U;
 
-	st = gb_ob_create_handle(wf_obj, desired ? desired : GB_WF_ALL_ACCESS, handle_attrs, &h);
+	st = gb_ob_create_handle(wf_obj, desired, handle_attrs, &h);
 	gb_ob_dereference(wf_obj);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1192,7 +1199,7 @@ NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_RELEASE_WORKER, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1220,7 +1227,7 @@ NTSTATUS gb_svc_NtShutdownWorkerFactory(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_SHUTDOWN, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1255,7 +1262,7 @@ NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_QUERY_INFORMATION, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1308,7 +1315,7 @@ NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_SET_INFORMATION, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1368,7 +1375,7 @@ NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a)
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_READY_WORKER, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	gb_ob_dereference(obj);
@@ -1405,7 +1412,7 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 	if (count > 256)
 		count = 256;
 
-	st = gb_ob_reference_by_handle(wf_h, gb_wf_type, &obj, NULL);
+	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_WAIT, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1530,8 +1537,8 @@ int gb_iocp_init(void)
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
 	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
-	init.GenericMapping[0] = 0x00020080U;
-	init.GenericMapping[1] = 0x0002007FU;
+	init.GenericMapping[0] = 0x00020000U | GB_WF_QUERY_INFORMATION;
+	init.GenericMapping[1] = 0x00020000U | GB_WF_SET_INFORMATION;
 	init.GenericMapping[2] = 0x00120000U;
 	init.GenericMapping[3] = GB_WF_ALL_ACCESS;
 	init.ValidAccessMask = GB_WF_ALL_ACCESS;

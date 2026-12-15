@@ -63,6 +63,7 @@ NTSTATUS gb_ob_create_type(const WCHAR *name, const struct gb_object_type_initia
 			   const struct gb_ob_native_procs *native, POBJECT_TYPE *out);
 POBJECT_TYPE gb_ob_type_of(PVOID object);
 const UNICODE_STRING *gb_ob_type_name(POBJECT_TYPE type);
+ACCESS_MASK gb_ob_map_object_access(PVOID object, ACCESS_MASK access);
 
 /* Objects: the body pointer is the object. */
 bool     gb_ob_is_object(const void *object);
@@ -70,6 +71,8 @@ NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULON
 			     HANDLE root, ULONG body_size, PVOID *out);
 void     gb_ob_reference(PVOID object);
 void     gb_ob_dereference(PVOID object);
+/* Arm once on a private, unshared object. The callback still owns a live reference. */
+void     gb_ob_on_last_release(PVOID object, void (*last_release)(PVOID));
 
 /* Insert a created object into the namespace (when named) and a handle table. */
 NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
@@ -80,6 +83,8 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 			     PHANDLE handle);
 NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
 				   ACCESS_MASK *granted);
+NTSTATUS gb_ob_reference_granted(HANDLE handle, POBJECT_TYPE type, ACCESS_MASK required,
+				 PVOID *object);
 NTSTATUS gb_ob_close_handle(HANDLE handle);
 NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 				PEPROCESS dst_proc, PHANDLE dst_h,

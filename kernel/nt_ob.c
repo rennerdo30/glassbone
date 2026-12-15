@@ -116,6 +116,7 @@ struct gb_ob_object {
 	u32                    sd_len;
 	ULONG                  attributes;
 	bool                   inserted;
+	void                 (*last_release)(PVOID);
 	u8                     header[GB_OB_HEADER_SIZE] __aligned(16);
 	u8                     body[] __aligned(16);
 };
@@ -266,11 +267,10 @@ static NTSTATUS gb_ob_duplicate_grant(struct gb_ob_type_rec *rec, KPROCESSOR_MOD
 
 	if (options & GB_DUPLICATE_SAME_ACCESS)
 		return STATUS_SUCCESS;
-	if (mode != KernelMode && rec->body &&
-	    (rec->body == gb_ps_thread_type || rec->body == gb_ps_process_type ||
-	     rec->body == gb_se_token_type)) {
-		/* No new access check against a DACL is performed here. Limit the
-		 * user-mode request to rights already authorized by the source.
+	if (mode != KernelMode) {
+		/* Duplicate never performs a new object access check here. Map
+		 * generic rights before comparing, and resolve MAXIMUM_ALLOWED
+		 * against the authorized source, including for files and ports.
 		 */
 		requested = gb_ob_map_grant(rec, desired & ~GB_MAXIMUM_ALLOWED);
 		if (requested & ~*granted)
@@ -329,6 +329,12 @@ POBJECT_TYPE gb_ob_type_of(PVOID object)
 const UNICODE_STRING *gb_ob_type_name(POBJECT_TYPE type)
 {
 	return (const UNICODE_STRING *)((u8 *)type + GB_OBT_NAME);
+}
+
+/* For a referenced Ob object whose handle is held by a kernel subsystem. */
+ACCESS_MASK gb_ob_map_object_access(PVOID object, ACCESS_MASK access)
+{
+	return gb_ob_map_grant(gb_ob_rec_any(object), access);
 }
 
 /* ---- Deletion ---- */
@@ -396,6 +402,14 @@ static void gb_ob_delete_now(struct gb_ob_object *o)
 	PVOID proc = rec->body ? gb_ob_init_of(rec)->DeleteProcedure : NULL;
 	unsigned long flags;
 
+	if (unlikely(o->last_release)) {
+		void (*last)(PVOID) = o->last_release;
+
+		o->last_release = NULL;
+		last(o->body);
+		gb_ob_dereference(o->body);
+		return;
+	}
 	if (rec->native.delete_proc)
 		rec->native.delete_proc(o->body);
 	else if (proc)
@@ -424,6 +438,11 @@ void gb_ob_reference(PVOID object)
 	atomic64_inc(gb_ob_pointers(gb_ob_of(object)));
 }
 
+void gb_ob_on_last_release(PVOID object, void (*last_release)(PVOID))
+{
+	gb_ob_of(object)->last_release = last_release;
+}
+
 /* Delete procedures may block: they run in a worker when the caller cannot sleep. */
 void gb_ob_dereference(PVOID object)
 {
@@ -436,8 +455,16 @@ void gb_ob_dereference(PVOID object)
 	if (!gb_ob_is_object(object))
 		return;
 	o = gb_ob_of(object);
-	if (!atomic64_dec_and_test(gb_ob_pointers(o)))
+	/* Preserve the last live reference for a one-shot close procedure. A
+	 * pending CLOSE can then take its own reference without reviving a
+	 * deleted object. Reuse the regular passive-level deletion worker.
+	 */
+	if (unlikely(o->last_release)) {
+		if (atomic64_add_unless(gb_ob_pointers(o), -1, 1))
+			return;
+	} else if (!atomic64_dec_and_test(gb_ob_pointers(o))) {
 		return;
+	}
 	if (in_atomic() || irqs_disabled() || !gb_ob_wq) {
 		INIT_WORK(&o->delete_work, gb_ob_delete_work);
 		queue_work(gb_ob_wq ? gb_ob_wq : system_wq, &o->delete_work);
@@ -1095,6 +1122,26 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 		return STATUS_OBJECT_TYPE_MISMATCH;
 	}
 	*object = obj;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_reference_granted(HANDLE handle, POBJECT_TYPE type, ACCESS_MASK required,
+				 PVOID *object)
+{
+	ACCESS_MASK granted = 0;
+	NTSTATUS st;
+
+	/* Check the grant captured with this reference. Looking the handle up
+	 * again would race a concurrent close and slot reuse.
+	 */
+	st = gb_ob_reference_by_handle(handle, type, object, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (required & ~granted) {
+		gb_ob_dereference(*object);
+		*object = NULL;
+		return STATUS_ACCESS_DENIED;
+	}
 	return STATUS_SUCCESS;
 }
 

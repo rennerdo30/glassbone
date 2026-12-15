@@ -290,6 +290,40 @@ static int duplicate_grant(uint64_t source, uint32_t access, uint32_t options,
 	       basic[1] == expected_access && close_handle(op.handle);
 }
 
+static void test_dispatcher_grants(void)
+{
+	const uint64_t current = CURRENT_PROCESS;
+	uint64_t event = 0, port = 0, clone = 0;
+	uint32_t info[14] = { 0 };
+
+	check(!service("NtCreateEvent", (uintptr_t)&event, 0x20001, 0, 0, 0, 0, 0) &&
+		  !service("NtCreateIoCompletion", (uintptr_t)&port, 0x20001, 0, 1, 0, 0, 0),
+		  "create query-only event and completion handles");
+	check(duplicate_grant(event, 0x80000000, 0, STATUS_SUCCESS, 0x20001) &&
+		  duplicate_grant(event, 2, 0, STATUS_ACCESS_DENIED, 0) &&
+		  duplicate_grant(event, 0x40000000, 0, STATUS_ACCESS_DENIED, 0) &&
+		  duplicate_grant(event, 0x02000000, 0, STATUS_SUCCESS, 0x20001),
+		  "event duplicates preserve generic read but cannot add modify via explicit or generic rights");
+	check(duplicate_grant(port, 1, 0, STATUS_SUCCESS, 1) &&
+		  duplicate_grant(port, 0x100000, 0, STATUS_ACCESS_DENIED, 0) &&
+		  duplicate_grant(port, 0x02000002, 0, STATUS_ACCESS_DENIED, 0),
+		  "query-only completion duplicates cannot add synchronize or request modify with MAXIMUM_ALLOWED");
+	check(nt_duplicate(current, port, current, &clone, 2, 0, 0) == STATUS_ACCESS_DENIED &&
+		  !clone && !nt_duplicate(current, port, current, &clone, 0x02000000, 0, 0) &&
+		  !basic_info(clone, info) && info[1] == 0x20001 &&
+		  service("NtSetIoCompletion", clone, 1, 2, 0, 0, 0, 0) == STATUS_ACCESS_DENIED,
+		  "native completion duplicate is bound by its source rights and cannot post");
+	if (clone)
+		check(close_handle(clone), "close native completion duplicate");
+	clone = 0;
+	check(nt_duplicate(current, event, current, &clone, 2, 0, GB_DUPLICATE_CLOSE_SOURCE) ==
+			  STATUS_ACCESS_DENIED && !clone && handle_kind(event) == GB_HANDLE_KIND_NONE,
+		  "denied event modification still honors CLOSE_SOURCE");
+	if (clone)
+		close_handle(clone);
+	check(close_handle(port), "original completion handle survived rejected duplication");
+}
+
 static void test_duplicate_grants(void)
 {
 	uint64_t pid = (uint64_t)getpid() << 2;
@@ -499,6 +533,7 @@ int main(void)
 	check(st == STATUS_SUCCESS, "a name relative to a directory handle");
 
 	test_duplicate_grants();
+	test_dispatcher_grants();
 	test_native_duplicate(dir);
 	test_inheritance(dir, sub);
 	copy = duplicate(dir | 2, GB_DUPLICATE_SAME_ACCESS, &st);
