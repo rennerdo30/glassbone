@@ -204,6 +204,18 @@ NTSTATUS  gb_ps_wait_for_rundown(void);
 NTSTATUS  gb_ps_terminate_self(enum gb_ps_exit_request request, NTSTATUS *status, u32 *action);
 NTSTATUS  gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status);
 
+/* ProcessTlsInformation snapshots registered Windows threads in the caller's
+ * address space. A successful begin must be paired with end on every path.
+ */
+struct gb_ps_tls_thread {
+	PETHREAD thread;
+	u64 teb;
+	u64 tid;
+};
+NTSTATUS gb_ps_begin_tls_update(PEPROCESS process, struct gb_ps_tls_thread **threads, u32 *count);
+bool gb_ps_tls_thread_live(const struct gb_ps_tls_thread *entry);
+void gb_ps_end_tls_update(PEPROCESS process, struct gb_ps_tls_thread *threads, u32 count);
+
 /* The caller keeps its process handle reference until the target is put.
  * Only the task and MM pins are retained across user buffer accesses.
  */

@@ -7973,23 +7973,10 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     let class = args[1] as u32;
     let info = args[2] as *mut u8;
     let len = args[3] as usize;
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 && class == 0x28 {
-        let mut preview = [0u64; 2];
-        if !info.is_null() {
-            if len >= 8 {
-                preview[0] = unsafe { ptr::read_unaligned(info as *const u64) };
-            }
-            if len >= 16 {
-                preview[1] = unsafe { ptr::read_unaligned(info.add(8) as *const u64) };
-            }
-        }
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 && matches!(class, 0x28 | 0x70) {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-nt] ProcessInstrumentationCallback(h=0x{:x}, info=0x{:x}, len={len}, q0=0x{:x}, q1=0x{:x})",
-            args[0],
-            info as usize,
-            preview[0],
-            preview[1]
+            "[gbexec-nt] process information class={class} len={len}"
         );
     }
     if class == 0x29 {
@@ -8018,140 +8005,9 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
         }
         return STATUS_SUCCESS;
     }
-    if class != 0x23 {
-        return crate::runtime::kernel_service("NtSetInformationProcess")
-            .map_or(STATUS_NOT_IMPLEMENTED, |id| {
-                crate::runtime::kernel_service_call(id, args)
-            });
-    }
-    // ProcessTlsInformation (35 / 0x23):
-    // struct PROCESS_TLS_INFORMATION {
-    //   ULONG Reserved;       // +0x00
-    //   ULONG OperationType;  // +0x04 (0 = ReplaceIndex, 1 = ReplaceVector)
-    //   ULONG ThreadDataCount;// +0x08
-    //   ULONG TlsIndex_or_PrevCount; // +0x0C
-    //   THREAD_TLS_INFORMATION ThreadData[ThreadDataCount]; // +0x10 (24 bytes each: Flags@0, NewTlsData@8, ThreadId@16)
-    // }
-    if info.is_null() || len < 16 {
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
-    let read_u32 = |p: *const u8, off: usize| -> u32 {
-        let mut b = [0u8; 4];
-        unsafe { ptr::copy_nonoverlapping(p.add(off), b.as_mut_ptr(), 4) };
-        u32::from_le_bytes(b)
-    };
-    let read_u64 = |p: *const u8, off: usize| -> u64 {
-        let mut b = [0u8; 8];
-        unsafe { ptr::copy_nonoverlapping(p.add(off), b.as_mut_ptr(), 8) };
-        u64::from_le_bytes(b)
-    };
-    let write_u32 = |p: *mut u8, off: usize, v: u32| {
-        unsafe { ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 4) };
-    };
-    let write_u64 = |p: *mut u8, off: usize, v: u64| {
-        unsafe { ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 8) };
-    };
-
-    let op = read_u32(info, 0x04);
-    let count = read_u32(info, 0x08) as usize;
-    let idx_or_prev = read_u32(info, 0x0C) as usize;
-    if len < 16 + count * 24 {
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
-    let mut tebs = with_nt(|st| st.thread_tebs.clone());
-    // Prefer the calling thread first so if a newly spawned worker thread has not yet
-    // bumped ntdll's LdrpActiveThreadCount, the caller and initialized threads still
-    // receive the new TLS vector/index within the caller's ThreadData[count] buffer.
-    let cur_tid = crate::runtime::current_win_tid();
-    tebs.sort_by_key(|&(tid, _)| if tid == cur_tid { 0u8 } else { 1u8 });
-    let apply_n = count.min(tebs.len());
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-nt] ProcessTlsInformation(op={op}, count={count}, idx_or_prev={idx_or_prev}, live_threads={}, apply={apply_n})",
-            tebs.len()
-        );
-    }
-    let wow64 = crate::runtime::WOW64_MODE.load(Ordering::Relaxed) != 0;
-    for (i, &(tid, teb_addr)) in tebs.iter().take(apply_n).enumerate() {
-        let entry = unsafe { info.add(16 + i * 24) };
-        let new_val = read_u64(entry, 0x08);
-        let teb = teb_addr as *mut u8;
-        let teb32_addr = if wow64 { read_u64(teb, 0x00) } else { 0 };
-        let is_wow32 = wow64 && teb32_addr != 0 && new_val < 0x1_0000_0000;
-        if is_wow32 {
-            let teb32 = teb32_addr as *mut u8;
-            let cur_vec = read_u32(teb32, 0x2C) as u64;
-            if op == 0 {
-                if cur_vec != 0 {
-                    let slot_ptr = (cur_vec as *mut u32).wrapping_add(idx_or_prev);
-                    let old_val = unsafe { *slot_ptr } as u64;
-                    unsafe { *slot_ptr = new_val as u32 };
-                    write_u32(entry, 0x00, 1);
-                    write_u64(entry, 0x08, old_val);
-                    write_u64(entry, 0x10, tid as u64);
-                } else {
-                    // Leave entry+0x08 (NewTlsData) intact so ntdll frees the unused block.
-                    write_u32(entry, 0x00, 0);
-                    write_u64(entry, 0x10, 0);
-                }
-            } else if op == 1 {
-                if cur_vec != 0 && new_val != 0 && idx_or_prev > 0 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            cur_vec as *const u8,
-                            new_val as *mut u8,
-                            idx_or_prev * 4,
-                        );
-                    }
-                }
-                write_u32(teb32, 0x2C, new_val as u32);
-                write_u32(entry, 0x00, 1);
-                write_u64(entry, 0x08, cur_vec);
-                write_u64(entry, 0x10, tid as u64);
-            }
-            continue;
-        }
-        let cur_vec = read_u64(teb, 0x58);
-        if op == 0 {
-            // ProcessTlsReplaceIndex
-            if cur_vec != 0 {
-                let slot_ptr = (cur_vec as *mut u64).wrapping_add(idx_or_prev);
-                let old_val = unsafe { *slot_ptr };
-                unsafe { *slot_ptr = new_val };
-                write_u32(entry, 0x00, 1);
-                write_u64(entry, 0x08, old_val);
-                write_u64(entry, 0x10, tid as u64);
-            } else {
-                // Leave entry+0x08 (NewTlsData) intact so ntdll frees the unused block.
-                write_u32(entry, 0x00, 0);
-                write_u64(entry, 0x10, 0);
-            }
-        } else if op == 1 {
-            // ProcessTlsReplaceVector
-            if cur_vec != 0 && new_val != 0 && idx_or_prev > 0 {
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        cur_vec as *const u8,
-                        new_val as *mut u8,
-                        idx_or_prev * 8,
-                    );
-                }
-            }
-            write_u64(teb, 0x58, new_val);
-            write_u32(entry, 0x00, 1);
-            write_u64(entry, 0x08, cur_vec);
-            write_u64(entry, 0x10, tid as u64);
-        }
-    }
-    // Mark extra unused entries as not applied while keeping entry+0x08 (NewTlsData)
-    // intact so ntdll can free its pre-allocated TLS blocks without a NULL dereference.
-    for i in apply_n..count {
-        let entry = unsafe { info.add(16 + i * 24) };
-        write_u32(entry, 0x00, 0);
-        write_u64(entry, 0x10, 0);
-    }
-    STATUS_SUCCESS
+    crate::runtime::kernel_service("NtSetInformationProcess").map_or(STATUS_NOT_IMPLEMENTED, |id| {
+        crate::runtime::kernel_service_call(id, args)
+    })
 }
 
 use token::{TokenData, process_token};

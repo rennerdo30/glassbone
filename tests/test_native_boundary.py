@@ -92,6 +92,27 @@ class Architecture(unittest.TestCase):
         exports = (ROOT / "kernel/nt_exports.c").read_text(encoding="utf-8")
         self.assertNotIn("gb_map_pe_image_from_file", exports)
 
+    def test_process_lifetime_and_tls_are_kernel_owned(self):
+        sources = {p.name: p.read_text(encoding="utf-8") for p in (
+            EXEC / "nt_syscalls.rs", EXEC / "runtime.rs", EXEC / "main.rs",
+            EXEC / "nt_syscalls/kernel_ps.rs", EXEC / "nt_syscalls/creation.rs")}
+        for name, code in sources.items():
+            for shortcut in ("gb_exit_", "NtObject::Process", "pid_is_alive_non_zombie",
+                             "record_process_exit_code", "ProcessTlsReplaceVector", "SYS_KILL"):
+                with self.subTest(source=name, shortcut=shortcut):
+                    self.assertFalse(shortcut in code, f"Retired process path in {name}")
+        ps = sources["kernel_ps.rs"]
+        for operation in ("NtOpenProcess", "NtQueryInformationProcess", "NtGetNextThread",
+                          "NtTerminateProcess", "NtTerminateThread", "NtReadVirtualMemory",
+                          "NtWriteVirtualMemory"):
+            self.assertIn(f'"{operation}"', ps)
+        self.assertIn("kernel_service_reply", ps)
+        self.assertIn("kernel_wait_rundown", ps)
+        self.assertGreaterEqual(sources["main.rs"].count("kernel_register_thread("), 2)
+        executive = (ROOT / "kernel/nt_ps_svc.c").read_text(encoding="utf-8")
+        self.assertIn("case GB_PROC_INFO_TLS:", executive)
+        self.assertIn("gb_ps_terminate_self(", executive)
+
     def test_kernel_routes_are_required(self):
         nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
         alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")

@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/hashtable.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/pid.h>
@@ -173,6 +174,7 @@ struct gb_ps_object {
 	struct gb_ps_object *exit_next; /* held peers or exits deferred during signal submission */
 	struct mm_struct    *user_mm; /* identity only, valid with the same group and exec_id */
 	u32                  registered_threads; /* Windows tasks, until actual exit */
+	struct mutex         user_tls_lock; /* processes: serialize loader TLS exchanges */
 	bool                 user_thread;
 	bool                 rundown_owner;
 	bool                 thread_exit_pending;
@@ -353,6 +355,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 	obj->is_process = process;
 	if (process) {
 		init_waitqueue_head(&obj->rundown_wait);
+		mutex_init(&obj->user_tls_lock);
 		obj->cookie = get_random_u32() | 1U;
 		obj->attrs.debug_flags = 1;
 		obj->attrs.priority_class = 2; /* PROCESS_PRIORITY_CLASS_NORMAL */
@@ -1298,6 +1301,120 @@ NTSTATUS gb_ps_register_user_thread(u64 teb)
 out:
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return st;
+}
+
+/* No task number is resolved from the caller's ThreadData array. The held
+ * ETHREAD owns the pid object and its process. A newly reused TID or an
+ * exec cannot rebind an entry to a different task or address space.
+ */
+static bool gb_ps_tls_live_locked(struct gb_ps_object *t)
+{
+	struct gb_ps_object *proc = t->process;
+	struct task_struct *task;
+
+	if (!t->user_thread || !t->pid_hashed || t->thread_exit_pending ||
+	    proc->termination != GB_PS_RUNNING || !proc->pid_hashed ||
+	    proc->user_mm != current->mm || proc->pid != task_tgid(current) ||
+	    (*(u32 *)gb_ps_at(t, L.ethread_cross_thread_flags) & GB_ETHREAD_CROSS_TERMINATED))
+		return false;
+	task = pid_task(t->pid, PIDTYPE_PID);
+	return task && same_thread_group(task, current) &&
+		!(READ_ONCE(task->flags) & (PF_KTHREAD | PF_EXITING)) &&
+		READ_ONCE(task->mm) == current->mm && READ_ONCE(task->self_exec_id) == proc->exec_id;
+}
+
+static void gb_ps_tls_capture_locked(struct gb_ps_tls_thread *entry, struct gb_ps_object *t)
+{
+	refcount_inc(&t->refs);
+	entry->thread = (PETHREAD)t->body;
+	entry->tid = (uintptr_t)gb_ps_thread_id(entry->thread);
+	entry->teb = READ_ONCE(*(u64 *)gb_ps_at(t, L.kthread_teb));
+}
+
+NTSTATUS gb_ps_begin_tls_update(PEPROCESS process, struct gb_ps_tls_thread **threads, u32 *count)
+{
+	struct gb_ps_object *proc, *caller;
+	struct gb_ps_tls_thread *entries;
+	unsigned long flags;
+	LIST_ENTRY *head, *link;
+	u32 cap, used = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!process || process != gb_ps_thread_process(gb_ps_current_thread()) ||
+	    process == gb_ps_system_process())
+		return STATUS_ACCESS_DENIED;
+	proc = container_of((u8 *)process, struct gb_ps_object, body[0]);
+	if (mutex_lock_killable(&proc->user_tls_lock))
+		return STATUS_UNSUCCESSFUL;
+	cap = READ_ONCE(proc->registered_threads);
+	if (!cap || cap > 65536) {
+		st = !cap ? STATUS_ACCESS_DENIED : STATUS_INSUFFICIENT_RESOURCES;
+		goto unlock;
+	}
+	entries = kvmalloc_array(cap, sizeof(*entries), GFP_KERNEL_ACCOUNT);
+	if (!entries) {
+		st = STATUS_NO_MEMORY;
+		goto unlock;
+	}
+	rcu_read_lock();
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	caller = gb_ps_user_caller_locked();
+	if (!caller || !caller->user_thread || caller->process != proc)
+		st = STATUS_ACCESS_DENIED;
+	else if (!gb_ps_tls_live_locked(caller))
+		st = proc->termination == GB_PS_RUNNING ?
+			STATUS_THREAD_IS_TERMINATING : STATUS_PROCESS_IS_TERMINATING;
+	else {
+		/* The calling loader is already initialized. Newly registered
+		 * workers may still be waiting to run their TLS initialization.
+		 */
+		gb_ps_tls_capture_locked(&entries[used++], caller);
+		head = gb_ps_at(proc, L.eprocess_thread_list_head);
+		for (link = head->Flink; link != head && used < cap; link = link->Flink) {
+			u8 *body = (u8 *)link - L.ethread_thread_list_entry;
+			struct gb_ps_object *t = container_of(body, struct gb_ps_object, body[0]);
+
+			if (t != caller && gb_ps_tls_live_locked(t))
+				gb_ps_tls_capture_locked(&entries[used++], t);
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	rcu_read_unlock();
+	if (!NT_SUCCESS(st)) {
+		kvfree(entries);
+		goto unlock;
+	}
+	*threads = entries;
+	*count = used;
+	return STATUS_SUCCESS;
+unlock:
+	mutex_unlock(&proc->user_tls_lock);
+	return st;
+}
+
+bool gb_ps_tls_thread_live(const struct gb_ps_tls_thread *entry)
+{
+	struct gb_ps_object *t = container_of((u8 *)entry->thread, struct gb_ps_object, body[0]);
+	unsigned long flags;
+	bool live;
+
+	rcu_read_lock();
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	live = gb_ps_tls_live_locked(t) &&
+		READ_ONCE(*(u64 *)gb_ps_at(t, L.kthread_teb)) == entry->teb;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	rcu_read_unlock();
+	return live;
+}
+
+void gb_ps_end_tls_update(PEPROCESS process, struct gb_ps_tls_thread *threads, u32 count)
+{
+	struct gb_ps_object *proc = container_of((u8 *)process, struct gb_ps_object, body[0]);
+
+	mutex_unlock(&proc->user_tls_lock);
+	while (count)
+		gb_ps_dereference(threads[--count].thread);
+	kvfree(threads);
 }
 
 /* Caller holds gb_ps_lock. When taking a snapshot for rundown the gate

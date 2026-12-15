@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/highmem.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
 #include <linux/cpumask.h>
@@ -82,6 +83,7 @@
 #define GB_PROC_INFO_HANDLE_TRACING      32U
 #define GB_PROC_INFO_IO_PRIORITY         33U
 #define GB_PROC_INFO_EXECUTE_FLAGS       34U
+#define GB_PROC_INFO_TLS                 35U
 #define GB_PROC_INFO_COOKIE              36U
 #define GB_PROC_INFO_IMAGE_INFO          37U
 #define GB_PROC_INFO_PAGE_PRIORITY       39U
@@ -1244,6 +1246,378 @@ static NTSTATUS gb_ps_set_priority_user(PEPROCESS proc, ACCESS_MASK granted,
 	return gb_ps_set_priority_info(proc, change.valid, change.priority_class, change.foreground);
 }
 
+/* ProcessTlsInformation updates the loader's static TLS vector. This is
+ * independent of the dynamic TlsSlots and the kernel PsTls* APIs.
+ */
+#define GB_TLS_REPLACE_INDEX  0U
+#define GB_TLS_REPLACE_VECTOR 1U
+#define GB_TLS_WOW64          1U
+#define GB_TLS_MAX_COUNT      65536U
+#define GB_TLS_PREFIX_BUDGET  (16U * 1024 * 1024)
+
+struct gb_tls_header {
+	u32 flags, op, count, index;
+};
+
+struct gb_tls_request {
+	struct gb_tls_header *data;
+	u64 address;
+	u32 size, header, stride, word, width, index;
+	bool separate_old;
+};
+
+struct gb_tls_pages {
+	struct page **pages;
+	u32 offset, count;
+	bool dirty;
+};
+
+struct gb_tls_change {
+	const struct gb_ps_tls_thread *thread;
+	u64 field, vector, replacement;
+	struct page *page;
+	u32 offset;
+	bool applied;
+	struct gb_tls_pages destination;
+	u8 *prefix;
+};
+
+static u64 gb_tls_read(const u8 *p, u32 bytes)
+{
+	u64 value = 0;
+
+	memcpy(&value, p, bytes);
+	return value;
+}
+
+static void gb_tls_write(u8 *p, u32 bytes, u64 value)
+{
+	memcpy(p, &value, bytes);
+}
+
+static u8 *gb_tls_entry(struct gb_tls_request *r, u32 i)
+{
+	return (u8 *)r->data + r->header + i * r->stride;
+}
+
+/* The compact loader request exchanges the data pointer in place. The
+ * separate-field form has both PreviousCount and OldTlsData. Determine
+ * record width by exact size, never by the value of a pointer.
+ */
+static NTSTATUS gb_tls_decode(struct gb_tls_request *r, bool wow64)
+{
+	struct gb_tls_header *h = r->data;
+	u32 count = h->count;
+
+	if (!count || count > GB_TLS_MAX_COUNT || h->op > GB_TLS_REPLACE_VECTOR ||
+	    (h->flags & ~GB_TLS_WOW64) || (h->flags && !wow64))
+		return STATUS_INVALID_PARAMETER;
+	if (r->size == 16 + count * 24) {
+		r->header = 16;
+		r->word = 8;
+	} else if (r->size == 24 + count * 32) {
+		r->header = 24;
+		r->word = 8;
+		r->separate_old = true;
+	} else if (wow64 && r->size == 16 + count * 12) {
+		r->header = 16;
+		r->word = 4;
+	} else if (wow64 && r->size == 20 + count * 16) {
+		r->header = 20;
+		r->word = 4;
+		r->separate_old = true;
+	} else {
+		return STATUS_INFO_LENGTH_MISMATCH;
+	}
+	r->stride = (r->size - r->header) / count;
+	r->width = h->flags & GB_TLS_WOW64 ? 4 : r->word;
+	r->index = h->index;
+	if (r->separate_old && h->op == GB_TLS_REPLACE_VECTOR)
+		r->index = gb_tls_read((u8 *)h + 16, 4);
+	if (r->index >= GB_TLS_MAX_COUNT)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_SUCCESS;
+}
+
+static bool gb_tls_range(u64 addr, u32 bytes, u32 width)
+{
+	u64 last;
+
+	return addr && bytes && !check_add_overflow(addr, (u64)bytes - 1, &last) &&
+		(width == 8 || last <= U32_MAX) && access_ok(u64_to_user_ptr(addr), bytes);
+}
+
+static bool gb_tls_aliases_request(const struct gb_tls_request *r, u64 addr, u32 bytes)
+{
+	return addr < r->address + r->size && r->address < addr + bytes;
+}
+
+/* Preflight and retain every writable page before the first exchange.
+ * A read-only result buffer must never leave ntdll owning the wrong vector.
+ */
+static NTSTATUS gb_tls_pin(struct gb_tls_pages *dst, u64 addr, u32 bytes)
+{
+	u32 nr;
+	long n;
+
+	dst->offset = offset_in_page(addr);
+	nr = DIV_ROUND_UP(dst->offset + bytes, PAGE_SIZE);
+	dst->pages = kvmalloc_array(nr, sizeof(*dst->pages), GFP_KERNEL_ACCOUNT);
+	if (!dst->pages)
+		return STATUS_NO_MEMORY;
+	n = pin_user_pages_fast(addr & PAGE_MASK, nr, FOLL_WRITE, dst->pages);
+	if (n > 0)
+		dst->count = n;
+	return n == nr ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+}
+
+static void gb_tls_unpin(struct gb_tls_pages *dst)
+{
+	if (dst->count)
+		unpin_user_pages_dirty_lock(dst->pages, dst->count, dst->dirty);
+	kvfree(dst->pages);
+}
+
+static void gb_tls_drop_change(struct gb_tls_change *c)
+{
+	if (c->page)
+		unpin_user_pages_dirty_lock(&c->page, 1, c->applied);
+	gb_tls_unpin(&c->destination);
+	kvfree(c->prefix);
+	memset(c, 0, sizeof(*c));
+}
+
+static void gb_tls_copy(struct gb_tls_pages *dst, const u8 *src, u32 bytes)
+{
+	u32 offset = dst->offset, i = 0;
+
+	while (bytes) {
+		u32 n = min_t(u32, bytes, PAGE_SIZE - offset);
+
+		memcpy_to_page(dst->pages[i++], offset, src, n);
+		src += n;
+		bytes -= n;
+		offset = 0;
+	}
+	dst->dirty = true;
+}
+
+static bool gb_tls_get_pointer(u64 addr, u32 width, u64 *value)
+{
+	*value = 0;
+	return gb_tls_range(addr, width, width) &&
+		!copy_from_user(value, u64_to_user_ptr(addr), width);
+}
+
+/* Use only the registered TEB64 and its paired WoW64 TEB. A worker may
+ * still be between registration and installation of the 32-bit TEB.
+ */
+static NTSTATUS gb_tls_field(const struct gb_ps_tls_thread *t, u32 width, u64 *field)
+{
+	u64 base = t->teb;
+
+	*field = 0;
+	if (width == 4) {
+		u32 delta, self;
+
+		if (!gb_tls_range(base, 0x201c, 4) ||
+		    get_user(delta, (u32 __user *)(uintptr_t)(base + 0x180c)))
+			return STATUS_ACCESS_VIOLATION;
+		if (!delta && t->thread != gb_ps_current_thread())
+			return STATUS_SUCCESS;
+		if (delta != 0x2000 ||
+		    get_user(self, (u32 __user *)(uintptr_t)(base + delta + 0x18)) ||
+		    self != base + delta)
+			return STATUS_ACCESS_VIOLATION;
+		base += delta;
+	}
+	if (check_add_overflow(base, width == 4 ? 0x2cULL : 0x58ULL, field) ||
+	    !IS_ALIGNED(*field, width))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_tls_prepare(struct gb_tls_request *r, const struct gb_ps_tls_thread *t,
+			       struct gb_tls_change *c, u32 i, size_t *budget)
+{
+	bool vector = r->data->op == GB_TLS_REPLACE_VECTOR;
+	u32 width = r->width, bytes = r->index * width;
+	struct page *page;
+	u64 slot, old, value;
+	NTSTATUS st;
+
+	st = gb_tls_field(t, width, &c->field);
+	if (!NT_SUCCESS(st) || !c->field)
+		return st;
+	if (!gb_tls_get_pointer(c->field, width, &old))
+		return STATUS_ACCESS_VIOLATION;
+	if (!old && (!vector || (bytes && t->thread != gb_ps_current_thread())))
+		return STATUS_SUCCESS;
+	if (old && (!IS_ALIGNED(old, width) || !gb_tls_range(old, width, width)))
+		return STATUS_ACCESS_VIOLATION;
+	value = gb_tls_read(gb_tls_entry(r, i) + r->word, r->word);
+	if (value && !gb_tls_range(value, 1, width))
+		return STATUS_ACCESS_VIOLATION;
+	if (vector) {
+		u32 span = max(bytes, width);
+
+		slot = c->field;
+		if (!IS_ALIGNED(value, width) || !gb_tls_range(value, span, width))
+			return STATUS_ACCESS_VIOLATION;
+		if (gb_tls_aliases_request(r, value, span) ||
+		    (value < slot + width && slot < value + span) ||
+		    (old && value < old + span && old < value + span))
+			return STATUS_INVALID_PARAMETER;
+		if (*budget < span)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		*budget -= span;
+		st = gb_tls_pin(&c->destination, value, span);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (old && bytes) {
+			if (!gb_tls_range(old, bytes, width))
+				return STATUS_ACCESS_VIOLATION;
+			c->prefix = kvmalloc(bytes, GFP_KERNEL_ACCOUNT);
+			if (!c->prefix)
+				return STATUS_NO_MEMORY;
+			if (copy_from_user(c->prefix, u64_to_user_ptr(old), bytes))
+				return STATUS_ACCESS_VIOLATION;
+		}
+	} else if (check_add_overflow(old, (u64)bytes, &slot)) {
+		return STATUS_ACCESS_VIOLATION;
+	}
+	if (!gb_tls_range(slot, width, width) || gb_tls_aliases_request(r, slot, width))
+		return STATUS_ACCESS_VIOLATION;
+	if (pin_user_pages_fast(slot & PAGE_MASK, 1, FOLL_WRITE, &page) != 1)
+		return STATUS_ACCESS_VIOLATION;
+	c->page = page;
+	c->offset = offset_in_page(slot);
+	c->thread = t;
+	c->vector = old;
+	c->replacement = value;
+	return STATUS_SUCCESS;
+}
+
+/* A compare/exchange protects a vector pointer changed concurrently by a
+ * thread. For an index, atomically return the actual previous slot value.
+ * No user pointer is touched while the Ps spinlock is held.
+ */
+static bool gb_tls_apply(struct gb_tls_request *r, struct gb_tls_change *c, u64 *old)
+{
+	bool vector = r->data->op == GB_TLS_REPLACE_VECTOR;
+	u64 observed;
+	void *map;
+
+	if (!gb_tls_get_pointer(c->field, r->width, &observed) || observed != c->vector ||
+	    !gb_ps_tls_thread_live(c->thread))
+		return false;
+	if (c->prefix) {
+		gb_tls_copy(&c->destination, c->prefix, r->index * r->width);
+		if (!gb_ps_tls_thread_live(c->thread))
+			return false;
+	}
+	map = kmap_local_page(c->page);
+	if (r->width == 4) {
+		u32 *p = map + c->offset;
+
+		*old = vector ? cmpxchg(p, (u32)c->vector, (u32)c->replacement) :
+				xchg(p, (u32)c->replacement);
+	} else {
+		u64 *p = map + c->offset;
+
+		*old = vector ? cmpxchg(p, c->vector, c->replacement) : xchg(p, c->replacement);
+	}
+	kunmap_local(map);
+	c->applied = !vector || *old == c->vector;
+	return c->applied;
+}
+
+static NTSTATUS gb_ps_set_tls(PEPROCESS process, ACCESS_MASK granted, u64 addr, u32 size)
+{
+	struct gb_tls_request r = { .address = addr, .size = size };
+	struct gb_tls_pages output = { };
+	struct gb_ps_tls_thread *threads = NULL;
+	struct gb_tls_change *changes = NULL;
+	size_t budget = GB_TLS_PREFIX_BUDGET;
+	u32 nr = 0, cap = 0, used = 0, i;
+	NTSTATUS st;
+	bool wow64;
+
+	if (!(granted & GB_PROCESS_SET_INFORMATION) ||
+	    process != gb_ps_thread_process(gb_ps_current_thread()))
+		return STATUS_ACCESS_DENIED;
+	if (size < sizeof(*r.data) || size > 24 + 32 * GB_TLS_MAX_COUNT)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!gb_tls_range(addr, size, 8))
+		return STATUS_ACCESS_VIOLATION;
+	r.data = kvmalloc(size, GFP_KERNEL_ACCOUNT);
+	if (!r.data)
+		return STATUS_NO_MEMORY;
+	if (copy_from_user(r.data, u64_to_user_ptr(addr), size)) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+	wow64 = !!READ_ONCE(*(u64 *)gb_ps_field(process, gb_ps_layout.eprocess_wow64_process));
+	st = gb_tls_decode(&r, wow64);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = gb_tls_pin(&output, addr, size);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = gb_ps_begin_tls_update(process, &threads, &nr);
+	if (!NT_SUCCESS(st))
+		goto out;
+	cap = min(nr, r.data->count);
+	changes = kvcalloc(cap, sizeof(*changes), GFP_KERNEL_ACCOUNT);
+	if (!changes) {
+		st = STATUS_NO_MEMORY;
+		goto out;
+	}
+	for (i = 0; i < nr && used < cap; i++) {
+		size_t before = budget;
+
+		if (!gb_ps_tls_thread_live(&threads[i]))
+			continue;
+		st = gb_tls_prepare(&r, &threads[i], &changes[used], used, &budget);
+		if (!NT_SUCCESS(st)) {
+			/* The worker can leave while the caller faults in its TEB.
+			 * Skip a vanished thread without consuming a loader entry.
+			 */
+			if (gb_ps_tls_thread_live(&threads[i]))
+				goto out;
+			gb_tls_drop_change(&changes[used]);
+			budget = before;
+			continue;
+		}
+		if (changes[used].thread)
+			used++;
+	}
+	for (i = 0; i < r.data->count; i++) {
+		u8 *ent = gb_tls_entry(&r, i);
+		u8 *previous = ent + (r.separate_old ? 2 : 1) * r.word;
+		u64 old = 0;
+		bool applied = i < used && gb_tls_apply(&r, &changes[i], &old);
+
+		gb_tls_write(ent, 4, applied);
+		if (applied || r.separate_old)
+			gb_tls_write(previous, r.word, applied ? old : 0);
+		gb_tls_write(previous + r.word, r.word, applied ? changes[i].thread->tid : 0);
+	}
+	gb_tls_copy(&output, (const u8 *)r.data, size);
+	st = STATUS_SUCCESS;
+out:
+	if (changes) {
+		for (i = 0; i < cap; i++)
+			gb_tls_drop_change(&changes[i]);
+		kvfree(changes);
+	}
+	if (threads)
+		gb_ps_end_tls_update(process, threads, nr);
+	gb_tls_unpin(&output);
+	kvfree(r.data);
+	return st;
+}
+
 /* NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG) */
 NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 {
@@ -1263,6 +1637,9 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 
 	attrs = gb_ps_process_attrs(proc);
 	switch (info_class) {
+	case GB_PROC_INFO_TLS:
+		st = gb_ps_set_tls(proc, granted, buf_ptr, buf_len);
+		break;
 	case GB_PROC_INFO_MITIGATION_POLICY: {
 		u32 policy[2];
 
