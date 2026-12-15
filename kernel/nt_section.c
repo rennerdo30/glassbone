@@ -447,8 +447,30 @@ static u64 gb_sec_data_hint(void)
 	return BIT_ULL(45) | (get_random_u64() & GENMASK_ULL(43, 16));
 }
 
+/* Nt application calls must supply an allocation-aligned offset. A
+ * driver can ask for a subrange. Mm returns the containing view and its
+ * adjusted offset, so the requester can apply the displacement exactly
+ * once. A zero length always covers the rest of the section. */
+static NTSTATUS gb_sec_view_range(u64 size, u64 offset, u64 length, bool driver,
+				  u64 *view_offset, u64 *view_length)
+{
+	u64 prefix = offset & (GB_SEC_ALLOC_GRANULARITY - 1);
+
+	if (!driver && prefix)
+		return GB_STATUS_MAPPED_ALIGNMENT;
+	if (offset >= size || length > size - offset)
+		return GB_STATUS_INVALID_VIEW_SIZE;
+	length = length ?: size - offset;
+	/* length + prefix <= size - (offset - prefix) by the bounds above. */
+	if (length + prefix >= GB_VM_USER_END)
+		return GB_STATUS_INVALID_VIEW_SIZE;
+	*view_offset = offset - prefix;
+	*view_length = PAGE_ALIGN(length + prefix);
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS gb_sec_data_range(const struct gb_section *sec, u64 size, u64 offset,
-				   u64 length, u32 protect, ACCESS_MASK granted, u64 alignment,
+				   u64 length, u32 protect, ACCESS_MASK granted, bool driver,
 				   u64 *view_offset, u64 *view_length)
 {
 	u32 prot = protect & 0xff, original = sec->page_prot & 0xff;
@@ -466,18 +488,7 @@ static NTSTATUS gb_sec_data_range(const struct gb_section *sec, u64 size, u64 of
 	    (write && (sec->readonly ||
 		       (original != GB_PAGE_READWRITE && original != GB_PAGE_EXECUTE_READWRITE))))
 		return GB_STATUS_SECTION_PROTECTION;
-	if (!IS_ALIGNED(offset, alignment))
-		return GB_STATUS_MAPPED_ALIGNMENT;
-	/* Only NtExtendSection may grow the backing. Check by subtraction
-	 * before rounding a caller-controlled length or computing its end. */
-	if (offset >= size || length > size - offset)
-		return GB_STATUS_INVALID_VIEW_SIZE;
-	length = length ?: size - offset;
-	if (length >= GB_VM_USER_END)
-		return GB_STATUS_INVALID_VIEW_SIZE;
-	*view_offset = offset;
-	*view_length = PAGE_ALIGN(length);
-	return STATUS_SUCCESS;
+	return gb_sec_view_range(size, offset, length, driver, view_offset, view_length);
 }
 
 /* ---- Cross-subsystem helpers ---- */
@@ -1056,8 +1067,8 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 	struct gb_sec_sys_view *sv;
 	struct file *f = NULL;
 	bool is_file_backed = false;
-	u64 max_size, aligned_off = 0, avail;
-	size_t req_sz, sz;
+	u64 max_size, aligned_off, sz;
+	NTSTATUS st;
 	void *va = NULL;
 	struct page **pages = NULL;
 	unsigned int npages = 0, i;
@@ -1085,42 +1096,13 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 			fput(f);
 		return GB_STATUS_SECTION_PROTECTION;
 	}
-	req_sz = *view_sz;
-	if (section_off) {
-		u64 raw_off = (u64)section_off->QuadPart;
-		u64 rem = raw_off & 0xFFFFULL;
-
-		aligned_off = raw_off & ~0xFFFFULL;
-		if (aligned_off >= max_size) {
-			if (f)
-				fput(f);
-			return STATUS_INVALID_VIEW_SIZE;
-		}
-		if (req_sz) {
-			if (req_sz + rem < req_sz) {
-				if (f)
-					fput(f);
-				return STATUS_INVALID_VIEW_SIZE;
-			}
-			req_sz += (size_t)rem;
-		}
-		section_off->QuadPart = (LONGLONG)aligned_off;
+	st = gb_sec_view_range(max_size, section_off ? (u64)section_off->QuadPart : 0,
+			       *view_sz, true, &aligned_off, &sz);
+	if (!NT_SUCCESS(st)) {
+		if (f)
+			fput(f);
+		return st;
 	}
-
-	avail = max_size - aligned_off;
-	if (req_sz) {
-		if (req_sz > avail) {
-			if (f)
-				fput(f);
-			return STATUS_INVALID_VIEW_SIZE;
-		}
-		sz = PAGE_ALIGN(req_sz);
-		if (sz > avail)
-			sz = (size_t)PAGE_ALIGN(avail);
-	} else {
-		sz = (size_t)avail;
-	}
-
 	if (sz == 0 || sz > (128U << 20)) {
 		if (f)
 			fput(f);
@@ -1172,8 +1154,10 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 		if (f) {
 			size_t done = 0;
 
-			while (done < sz) {
-				ssize_t nr = kernel_read(f, (u8 *)va + done, sz - done, &pos);
+			size_t file_bytes = min_t(u64, sz, max_size - aligned_off);
+
+			while (done < file_bytes) {
+				ssize_t nr = kernel_read(f, (u8 *)va + done, file_bytes - done, &pos);
 
 				if (nr <= 0)
 					break;
@@ -1210,6 +1194,8 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 
 	*mapped_base = va;
 	*view_sz = sz;
+	if (section_off)
+		section_off->QuadPart = (LONGLONG)aligned_off;
 	return STATUS_SUCCESS;
 }
 
@@ -1820,10 +1806,8 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 	}
 
 	win_prot = win_prot ?: GB_PAGE_READWRITE;
-	/* Kernel object mappings can select a page slice of a section. The
-	 * Nt application interface has the stricter allocation granularity. */
 	st = gb_sec_data_range(sec, sec_size, req_off, req_len, win_prot, ~(ACCESS_MASK)0,
-			       PAGE_SIZE, &aligned_off, &aligned_len);
+			       true, &aligned_off, &aligned_len);
 	if (!NT_SUCCESS(st)) {
 		fput(f);
 		gb_sec_release_process_target(target_mm, target_task);
@@ -2745,7 +2729,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	win_prot = win_prot ?: GB_PAGE_READWRITE;
 	st = gb_sec_data_range(sec, sec_size, req_off, req_len, win_prot, granted,
-			       GB_SEC_ALLOC_GRANULARITY, &aligned_off, &aligned_len);
+			       false, &aligned_off, &aligned_len);
 	if (NT_SUCCESS(st) && !IS_ALIGNED(req_base, GB_SEC_ALLOC_GRANULARITY))
 		st = GB_STATUS_MAPPED_ALIGNMENT;
 	if (!NT_SUCCESS(st)) {

@@ -439,30 +439,38 @@ static NTSTATUS hello_system_vm_selftest(void)
 	    alias[4095] != 0x5a || alias[4096] != 0xa5)
 		goto failed;
 
-	/* Mm maps internal page slices of a section into a user process.
-	 * Nt callers separately have to use the allocation granularity. */
-	stage = "map second page into calling process";
-	size = 4096;
-	limit.QuadPart = 4096;
-	st = MmMapViewOfSection(section, caller, &page, 0, 0, &limit, &size,
-				VIEW_UNMAP, 0, NT_PAGE_READONLY);
-	if (!NT_SUCCESS(st) || !page || ((uintptr_t)page >> 63) ||
-	    ((uintptr_t)page & 4095) || size != 4096 || limit.QuadPart != 4096)
-		goto failed;
-	{
+	/* Kernel and session mappings must agree about the allocation base.
+	 * Check both a nonempty slice and an implicit tail. In both cases
+	 * the caller adds the displacement to the containing view once. */
+	for (ULONG i = 0; i < 2; ++i) {
 		UCHAR value = 0;
 		SIZE_T copied = 0;
 
+		stage = "map second page into calling process";
+		size = i ? 0 : 4096;
+		limit.QuadPart = 4096;
+		st = MmMapViewOfSection(section, caller, &page, 0, 0, &limit, &size,
+					VIEW_UNMAP, 0, NT_PAGE_READONLY);
+		if (!NT_SUCCESS(st) || !page || ((uintptr_t)page >> 63) ||
+		    ((uintptr_t)page & 65535) || size != 8192 || limit.QuadPart)
+			goto failed;
 		stage = "confirm second-page identity";
-		st = ZwReadVirtualMemory((HANDLE)(LONG_PTR)-1, page, &value, 1, &copied);
+		st = ZwReadVirtualMemory((HANDLE)(LONG_PTR)-1, (UCHAR *)page + 4096, &value, 1, &copied);
 		if (!NT_SUCCESS(st) || copied != 1 || value != 0xa5)
 			goto failed;
+		stage = "unmap second page";
+		st = MmUnmapViewOfSection(caller, page);
+		if (!NT_SUCCESS(st))
+			goto failed;
+		page = NULL;
 	}
-	stage = "unmap second page";
-	st = MmUnmapViewOfSection(caller, page);
-	if (!NT_SUCCESS(st))
+	stage = "reject overflowing offset without changing outputs";
+	size = (SIZE_T)-1;
+	limit.QuadPart = 4096;
+	st = MmMapViewOfSection(section, caller, &page, 0, 0, &limit, &size,
+				VIEW_UNMAP, 0, NT_PAGE_READONLY);
+	if (st != STATUS_INVALID_VIEW_SIZE || page || limit.QuadPart != 4096 || size != (SIZE_T)-1)
 		goto failed;
-	page = NULL;
 
 	/* No more loads or stores after any unmap, even on unexpected success. */
 	stage = "unmap in caller";
