@@ -77,6 +77,8 @@
 #define GB_FILE_DEV_CMAPI             1U
 #define GB_FILE_DEV_CMNOTIFY          2U
 #define GB_FILE_DEV_AFD               3U
+#define GB_AFD_ENDPOINT "\\Device\\Afd\\Endpoint"
+#define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 
 #define GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION 0x00470800U
 #define GB_IOCTL_DEVAPI_GET_NOTIFICATION      0x00470804U
@@ -922,7 +924,8 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			dk = GB_FILE_DEV_CMAPI;
 		else if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMNotify") == 0)
 			dk = GB_FILE_DEV_CMNOTIFY;
-		else if (strcasecmp(nt_raw, "\\Device\\Afd\\Endpoint") == 0)
+		else if (!strcasecmp(nt_raw, GB_AFD_ENDPOINT) ||
+			 !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER))
 			dk = GB_FILE_DEV_AFD;
 		if (dk != GB_FILE_DEV_NONE) {
 			st = gb_ob_create_object(gb_io_file_object_type, NULL,
@@ -989,7 +992,8 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 					f->granted_access |= 0x120116U;
 				f->fo.read_access = !!(f->granted_access & 1U);
 				f->fo.write_access = !!(f->granted_access & 2U);
-				st = gb_afd_open(&f->afd, ea, ea_len);
+				st = gb_afd_open(&f->afd, !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER),
+						 ea, ea_len);
 				if (!NT_SUCCESS(st))
 					goto afd_fail;
 			}
@@ -1469,17 +1473,26 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 	case 30: { /* FileCompletionInformation */
 		u64 iocp_h, key;
 		PVOID iocp_obj = NULL, old;
+		ACCESS_MASK grant;
 		NTSTATUS st;
 
 		if (len < 16)
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memcpy(&iocp_h, buf, 8);
 		memcpy(&key, buf + 8, 8);
+		if (f->afd && (f->sync_io || f->iocp_obj || !iocp_h))
+			return STATUS_INVALID_PARAMETER;
 		if (iocp_h) {
+			if (f->afd && gb_ob_is_kernel_handle((HANDLE)(uintptr_t)iocp_h))
+				return STATUS_INVALID_HANDLE;
 			st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)iocp_h,
-						       gb_io_completion_type, &iocp_obj, NULL);
+						       gb_io_completion_type, &iocp_obj, &grant);
 			if (!NT_SUCCESS(st))
 				return st;
+			if (f->afd && !(grant & 2U)) { /* IO_COMPLETION_MODIFY_STATE */
+				gb_ob_dereference(iocp_obj);
+				return STATUS_ACCESS_DENIED;
+			}
 		}
 		old = f->iocp_obj;
 		f->iocp_obj = iocp_obj;
@@ -1885,7 +1898,8 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		return st;
 	}
 	hval = (u64)(uintptr_t)h;
-	afd = !root_h && !strcasecmp(nt_name, "\\Device\\Afd\\Endpoint");
+	afd = !root_h && (!strcasecmp(nt_name, GB_AFD_ENDPOINT) ||
+			  !strcasecmp(nt_name, GB_AFD_CONNECT_HELPER));
 	if (afd && !gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info)) {
 		gb_ob_close_handle(h);
 		return STATUS_ACCESS_VIOLATION;
@@ -2468,15 +2482,51 @@ NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep, ACCESS_MASK *
 	return STATUS_SUCCESS;
 }
 
+static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u64 iosb = a[extended ? 2 : 1];
+	struct gb_file *f;
+	PVOID obj;
+	NTSTATUS st;
+
+	if (gb_ob_is_kernel_handle(h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	if (!gb_file_write_iosb_user(iosb, STATUS_PENDING, 0)) {
+		gb_ob_dereference(obj);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	/* Ordinary files currently complete in the issuing call. */
+	st = f->afd ? gb_afd_cancel(f->afd, extended ? a[1] : 0, extended) :
+		(extended ? STATUS_NOT_FOUND : STATUS_SUCCESS);
+	gb_ob_dereference(obj);
+	return gb_file_write_iosb_user(iosb, st, 0) ? st : STATUS_ACCESS_VIOLATION;
+}
+
+NTSTATUS gb_svc_NtCancelIoFile(const u64 *a)
+{
+	return gb_cancel_file_io(a, false);
+}
+
+NTSTATUS gb_svc_NtCancelIoFileEx(const u64 *a)
+{
+	return gb_cancel_file_io(a, true);
+}
+
 /* Pin the event before starting socket I/O. Re-resolving the same numeric
  * handle after a wait could signal another object. Bit 0 on the event
  * suppresses completion port delivery for this request.
  */
 static NTSTATUS gb_file_afd_ioctl(struct gb_file *f, ACCESS_MASK grant, const u64 *a)
 {
+	struct gb_afd_completion completion = { .file = f, .context = a[3] };
 	PVOID event = NULL, port = NULL;
 	ACCESS_MASK event_grant;
-	HANDLE ev_h = (HANDLE)(uintptr_t)a[1];
+	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
 	u64 info = 0, key = 0;
 	NTSTATUS st;
 
@@ -2505,7 +2555,13 @@ static NTSTATUS gb_file_afd_ioctl(struct gb_file *f, ACCESS_MASK grant, const u6
 		gb_ob_reference(port);
 	}
 	mutex_unlock(&f->io_lock);
-	st = gb_afd_ioctl(f->afd, grant, a, &info);
+	completion.event = event;
+	completion.port = port;
+	completion.key = key;
+	st = gb_afd_ioctl(f->afd, grant, a, &info,
+			  !f->sync_io && (event || port) ? &completion : NULL);
+	if (st == STATUS_PENDING)
+		return st; /* The request took ownership of both completion references. */
 	if (!gb_file_write_iosb_user(a[4], st, info))
 		st = STATUS_ACCESS_VIOLATION;
 	if (event) {
@@ -2513,7 +2569,8 @@ static NTSTATUS gb_file_afd_ioctl(struct gb_file *f, ACCESS_MASK grant, const u6
 		gb_ob_dereference(event);
 	}
 	if (port) {
-		gb_iocp_post(port, key, a[3], st, info);
+		if (NT_SUCCESS(st))
+			gb_iocp_post(port, key, a[3], st, info);
 		gb_ob_dereference(port);
 	}
 	return st;
@@ -2756,10 +2813,11 @@ int gb_file_init(void)
 	init.DefaultNonPagedPoolCharge = sizeof(struct gb_nt_file_object);
 
 	st = gb_ob_create_type(file_name, &init, &gb_file_procs, &gb_io_file_object_type);
-	return NT_SUCCESS(st) ? 0 : -ENOMEM;
+	return NT_SUCCESS(st) ? gb_afd_init() : -ENOMEM;
 }
 
 void gb_file_exit(void)
 {
+	gb_afd_exit();
 	gb_io_file_object_type = NULL;
 }

@@ -204,6 +204,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtQueryFullAttributesFile",  gb_svc_NtQueryFullAttributesFile },
 	{ "NtDeleteFile",               gb_svc_NtDeleteFile },
 	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile },
+	{ "NtCancelIoFile",             gb_svc_NtCancelIoFile },
+	{ "NtCancelIoFileEx",           gb_svc_NtCancelIoFileEx },
 	{ "NtSetInformationObject",      gb_svc_NtSetInformationObject },
 	{ "NtInitializeRegistry",        gb_svc_NtInitializeRegistry },
 	{ "NtSetSystemInformation",      gb_svc_NtSetSystemInformation },

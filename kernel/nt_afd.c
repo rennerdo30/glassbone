@@ -12,19 +12,26 @@
  */
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/highmem.h>
 #include <linux/in.h>
+#include <linux/mm.h>
 #include <linux/net.h>
 #include <linux/nsproxy.h>
+#include <linux/pid.h>
 #include <linux/poll.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
+#include <linux/workqueue.h>
 #include <net/ip.h>
+#include <net/net_namespace.h>
 #include <net/sock.h>
 #include <net/tcp_states.h>
 
 #include "nt_afd.h"
 #include "nt_exports.h"
+#include "nt_iocp.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 
@@ -59,6 +66,12 @@
 struct gb_afd {
 	struct file *file;
 	struct socket *sock;
+	/* A connect control file has no transport. It dispatches to a separately
+	 * granted ConnectEndpoint in the opening process and net namespace. */
+	struct pid *owner;
+	struct net *net;
+	spinlock_t pending_lock;
+	struct list_head pending;
 	struct mutex lock;
 	void *context;
 	u32 context_len;
@@ -66,9 +79,20 @@ struct gb_afd {
 	bool nonblocking;
 	bool reuse_unicast;
 	bool bound;
+	bool connecting;
 	bool connected;
 	u64 connected_at;
 	NTSTATUS connect_error;
+	int pending_error;
+};
+
+struct afd_request {
+	struct list_head entry;
+	struct task_struct *task;
+	struct pid *process, *thread;
+	const struct gb_afd_completion *completion;
+	u64 iosb;
+	bool cancelled;
 };
 
 static NTSTATUS afd_error(int err)
@@ -96,8 +120,11 @@ static NTSTATUS afd_error(int err)
 
 static bool afd_current_ns(struct gb_afd *ep)
 {
-	return current->nsproxy && current->mm && ep->sock &&
-	       sock_net(ep->sock->sk) == current->nsproxy->net_ns;
+	if (!current->nsproxy || !current->mm)
+		return false;
+	if (ep->owner)
+		return ep->owner == task_tgid(current) && ep->net == current->nsproxy->net_ns;
+	return ep->sock && sock_net(ep->sock->sk) == current->nsproxy->net_ns;
 }
 
 /* FILE_FULL_EA_INFORMATION followed by AfdOpenPacketXX and
@@ -132,7 +159,7 @@ static NTSTATUS afd_parse_ea(u64 ea, u32 len)
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_afd_open(struct gb_afd **out, u64 ea, u32 len)
+NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 {
 	struct gb_afd *ep;
 	NTSTATUS st;
@@ -141,13 +168,28 @@ NTSTATUS gb_afd_open(struct gb_afd **out, u64 ea, u32 len)
 	*out = NULL;
 	if (!current->mm || !current->nsproxy || (current->flags & PF_KTHREAD))
 		return STATUS_ACCESS_DENIED;
-	st = afd_parse_ea(ea, len);
-	if (!NT_SUCCESS(st))
-		return st;
+	if (helper) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[afd]: connect helper ea=%u\n", len);
+		if (len)
+			return STATUS_NOT_SUPPORTED;
+	} else {
+		st = afd_parse_ea(ea, len);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
 	ep = kzalloc(sizeof(*ep), GFP_KERNEL_ACCOUNT);
 	if (!ep)
 		return STATUS_NO_MEMORY;
 	mutex_init(&ep->lock);
+	spin_lock_init(&ep->pending_lock);
+	INIT_LIST_HEAD(&ep->pending);
+	if (helper) {
+		ep->owner = get_pid(task_tgid(current));
+		ep->net = get_net(current->nsproxy->net_ns);
+		*out = ep;
+		return STATUS_SUCCESS;
+	}
 	/* sock_create uses the invoking task's credentials and net namespace. */
 	err = sock_create(AF_INET, SOCK_STREAM, IPPROTO_TCP, &ep->sock);
 	if (err)
@@ -164,18 +206,58 @@ fail:
 	return afd_error(err);
 }
 
+/* An IRP stays linked under pending_lock until the wait has finished or
+ * a worker takes ownership. A close cancels all issuers, NtCancelIoFile
+ * selects the calling thread and Ex can select its process's specific IOSB.
+ */
+static bool afd_cancel(struct gb_afd *ep, u64 iosb, bool extended, bool closing)
+{
+	struct afd_request *r;
+	bool found = false;
+
+	spin_lock(&ep->pending_lock);
+	if (closing)
+		WRITE_ONCE(ep->closed, true);
+	list_for_each_entry(r, &ep->pending, entry) {
+		if (!closing && ((!extended && r->thread != task_pid(current)) ||
+		    (extended && r->process != task_tgid(current)) ||
+		    (iosb && r->iosb != iosb)))
+			continue;
+		WRITE_ONCE(r->cancelled, true);
+		if (r->task)
+			wake_up_process(r->task);
+		found = true;
+	}
+	spin_unlock(&ep->pending_lock);
+	return found;
+}
+
+NTSTATUS gb_afd_cancel(struct gb_afd *ep, u64 iosb, bool extended)
+{
+	if (!afd_current_ns(ep))
+		return STATUS_ACCESS_DENIED;
+	return afd_cancel(ep, iosb, extended, false) || !extended ?
+		STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
 void gb_afd_close(struct gb_afd *ep)
 {
-	if (ep) {
-		WRITE_ONCE(ep->closed, true);
+	if (!ep)
+		return;
+	afd_cancel(ep, 0, false, true);
+	if (ep->sock)
 		wake_up_interruptible_all(&ep->sock->wq.wait);
-	}
 }
 
 void gb_afd_free(struct gb_afd *ep)
 {
 	if (ep) {
-		fput(ep->file);
+		if (ep->file)
+			fput(ep->file);
+		if (ep->owner) {
+			put_pid(ep->owner);
+			put_net(ep->net);
+		}
 		kvfree(ep->context);
 		kfree(ep);
 	}
@@ -222,8 +304,8 @@ static NTSTATUS afd_bind(struct gb_afd *ep, const void __user *in, u32 len,
 	/* A wildcard ephemeral bind is confined to the transport's loopback scope. */
 	request.local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	mutex_lock(&ep->lock);
-	err = ep->bound ? -EINVAL : kernel_bind(ep->sock, (void *)&request.local,
-						sizeof(request.local));
+	err = ep->bound || ep->connecting ? -EINVAL :
+		kernel_bind(ep->sock, (void *)&request.local, sizeof(request.local));
 	if (!err)
 		ep->bound = true;
 	mutex_unlock(&ep->lock);
@@ -232,51 +314,274 @@ static NTSTATUS afd_bind(struct gb_afd *ep, const void __user *in, u32 len,
 	return afd_address(ep, false, out, size, info);
 }
 
-static NTSTATUS afd_connect(struct gb_afd *ep, u64 handle, const void __user *in, u32 len)
-{
-	struct { u8 san; u64 root, leaf; struct sockaddr_in remote; } request;
-	const struct sock *sk = ep->sock->sk;
-	long left;
-	int err;
+/* Connect on an overlapped control file can outlive the issuing syscall.
+ * Capture only two bounded IO_STATUS_BLOCK destinations (not a borrowed mm)
+ * and complete to those same pages even if the process changes its mappings.
+ */
+struct afd_iosb {
+	struct page *pages[2];
+	unsigned int count, offset;
+};
 
-	if (len < sizeof(request))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&request, in, sizeof(request)))
-		return STATUS_ACCESS_VIOLATION;
-	if (request.san || (request.root && request.root != U64_MAX) ||
-	    (request.leaf && request.leaf != U64_MAX && request.leaf != handle) ||
-	    request.remote.sin_family != AF_INET || !request.remote.sin_port ||
-	    request.remote.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
-		return STATUS_NOT_SUPPORTED;
-	if (mutex_lock_interruptible(&ep->lock))
-		return STATUS_CANCELLED;
-	if (ep->connected) {
-		mutex_unlock(&ep->lock);
-		return (NTSTATUS)0xc000023b; /* CONNECTION_ACTIVE */
+struct afd_async_connect {
+	struct work_struct work;
+	struct afd_request request;
+	struct gb_afd_completion completion;
+	struct afd_iosb iosb, result;
+	struct gb_afd *helper, *ep;
+	PVOID target;
+	struct sockaddr_in remote;
+};
+
+static struct workqueue_struct *afd_workers;
+static atomic_t afd_outstanding = ATOMIC_INIT(0);
+
+int gb_afd_init(void)
+{
+	afd_workers = alloc_workqueue("glassbone_afd", WQ_UNBOUND, 0);
+	return afd_workers ? 0 : -ENOMEM;
+}
+
+void gb_afd_exit(void)
+{
+	destroy_workqueue(afd_workers);
+	afd_workers = NULL;
+}
+
+static bool afd_pin_iosb(struct afd_iosb *slot, u64 addr)
+{
+	unsigned int count;
+	long n;
+
+	if (!addr || !access_ok(u64_to_user_ptr(addr), sizeof(IO_STATUS_BLOCK)))
+		return false;
+	slot->offset = offset_in_page(addr);
+	count = DIV_ROUND_UP(slot->offset + sizeof(IO_STATUS_BLOCK), PAGE_SIZE);
+	n = pin_user_pages_fast(addr & PAGE_MASK, count, FOLL_WRITE, slot->pages);
+	if (n != count) {
+		if (n > 0)
+			unpin_user_pages(slot->pages, n);
+		return false;
 	}
-	err = kernel_connect(ep->sock, (void *)&request.remote, sizeof(request.remote), O_NONBLOCK);
-	if (err == -EINPROGRESS) {
-		/* Finish this request in the issuing thread. No user pointer
-		 * or stack-based completion record survives the syscall.
-		 */
-		left = wait_event_interruptible_timeout(ep->sock->wq.wait,
-			READ_ONCE(ep->closed) || READ_ONCE(sk->sk_state) != TCP_SYN_SENT,
-			5 * HZ);
-		if (left <= 0 || READ_ONCE(ep->closed))
-			err = !left ? -ETIMEDOUT : -EINTR;
-		else
-			err = kernel_connect(ep->sock, (void *)&request.remote,
-					     sizeof(request.remote), O_NONBLOCK);
+	slot->count = count;
+	return true;
+}
+
+static void afd_release_iosb(struct afd_iosb *slot, bool complete, NTSTATUS st)
+{
+	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+	size_t first;
+
+	if (!slot->count)
+		return;
+	if (complete) {
+		iosb.Status = st;
+		first = min_t(size_t, PAGE_SIZE - slot->offset, sizeof(iosb));
+		memcpy_to_page(slot->pages[0], slot->offset, (const char *)&iosb, first);
+		if (slot->count > 1)
+			memcpy_to_page(slot->pages[1], 0, (const char *)&iosb + first,
+				       sizeof(iosb) - first);
 	}
+	unpin_user_pages_dirty_lock(slot->pages, slot->count, complete);
+}
+
+static void afd_free_job(struct afd_async_connect *job)
+{
+	kfree(job);
+	atomic_dec(&afd_outstanding);
+}
+
+static NTSTATUS afd_connect_result(struct gb_afd *ep, int err)
+{
 	if (!err) {
 		ep->bound = true;
 		ep->connected_at = ktime_get_boottime_seconds();
 		WRITE_ONCE(ep->connected, true);
 	}
+	xchg(&ep->pending_error, -err);
 	WRITE_ONCE(ep->connect_error, afd_error(err));
+	WRITE_ONCE(ep->connecting, false);
 	mutex_unlock(&ep->lock);
 	wake_up_interruptible_all(&ep->sock->wq.wait);
 	return afd_error(err);
+}
+
+/* Only the issuer can start a connect. While connecting is set, a second
+ * request cannot replace the peer. Finalize the existing Linux handshake
+ * or disconnect it on timeout, explicit cancellation, or last close.
+ */
+static NTSTATUS afd_finish_connect(struct gb_afd *ep, struct sockaddr_in *remote,
+				   struct afd_request *r)
+{
+	const struct sock *sk = ep->sock->sk;
+	long left;
+	int err;
+
+	left = wait_event_interruptible_timeout(ep->sock->wq.wait,
+		READ_ONCE(ep->closed) || READ_ONCE(r->cancelled) ||
+		READ_ONCE(sk->sk_state) != TCP_SYN_SENT, 5 * HZ);
+	mutex_lock(&ep->lock);
+	if (left <= 0 || READ_ONCE(ep->closed) || READ_ONCE(r->cancelled)) {
+		struct sockaddr unspec = { .sa_family = AF_UNSPEC };
+
+		kernel_connect(ep->sock, (void *)&unspec, sizeof(unspec), O_NONBLOCK);
+		err = !left ? -ETIMEDOUT : -EINTR;
+	} else if (ep->sock->state == SS_CONNECTING) {
+		err = kernel_connect(ep->sock, (void *)remote, sizeof(*remote), O_NONBLOCK);
+	} else {
+		err = -ENOTCONN;
+	}
+	return afd_connect_result(ep, err);
+}
+
+static void afd_complete_connect(struct work_struct *work)
+{
+	struct afd_async_connect *job = container_of(work, struct afd_async_connect, work);
+	struct gb_afd_completion *c = &job->completion;
+	struct gb_afd *helper = job->helper;
+	NTSTATUS st;
+
+	spin_lock(&helper->pending_lock);
+	job->request.task = current;
+	spin_unlock(&helper->pending_lock);
+	st = afd_finish_connect(job->ep, &job->remote, &job->request);
+	spin_lock(&helper->pending_lock);
+	list_del(&job->request.entry);
+	spin_unlock(&helper->pending_lock);
+	afd_release_iosb(&job->result, true, st);
+	afd_release_iosb(&job->iosb, true, st);
+	if (c->event) {
+		gb_ke_set_event(c->event);
+		gb_ob_dereference(c->event);
+	}
+	if (c->port) {
+		gb_iocp_post(c->port, c->key, c->context, st, 0);
+		gb_ob_dereference(c->port);
+	}
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[afd]: connect complete -> %08x\n", (u32)st);
+	put_pid(job->request.thread);
+	put_pid(job->request.process);
+	gb_ob_dereference(job->target);
+	gb_ob_dereference(c->file);
+	afd_free_job(job);
+}
+
+static NTSTATUS afd_connect_socket(struct gb_afd *ep, struct sockaddr_in *remote,
+				   struct afd_request *r, struct afd_async_connect *job)
+{
+	struct gb_afd *helper;
+	int err;
+
+	if (mutex_lock_interruptible(&ep->lock))
+		return STATUS_CANCELLED;
+	if (READ_ONCE(ep->closed) || READ_ONCE(r->cancelled)) {
+		mutex_unlock(&ep->lock);
+		return STATUS_CANCELLED;
+	}
+	if (ep->connected || ep->connecting) {
+		mutex_unlock(&ep->lock);
+		return (NTSTATUS)0xc000023b; /* CONNECTION_ACTIVE */
+	}
+	WRITE_ONCE(ep->connecting, true);
+	WRITE_ONCE(ep->connect_error, STATUS_SUCCESS);
+	xchg(&ep->pending_error, 0);
+	err = kernel_connect(ep->sock, (void *)remote, sizeof(*remote), O_NONBLOCK);
+	if (err != -EINPROGRESS)
+		return afd_connect_result(ep, err);
+	mutex_unlock(&ep->lock);
+	if (!job || READ_ONCE(ep->sock->sk->sk_state) != TCP_SYN_SENT)
+		return afd_finish_connect(ep, remote, r);
+	helper = job->helper;
+	INIT_WORK(&job->work, afd_complete_connect);
+	job->completion = *r->completion;
+	gb_ob_reference(job->completion.file);
+	job->ep = ep;
+	job->remote = *remote;
+	job->request.thread = get_pid(r->thread);
+	job->request.process = get_pid(r->process);
+	job->request.iosb = r->iosb;
+	spin_lock(&helper->pending_lock);
+	job->request.cancelled = r->cancelled;
+	list_replace(&r->entry, &job->request.entry);
+	spin_unlock(&helper->pending_lock);
+	queue_work(afd_workers, &job->work);
+	return STATUS_PENDING;
+}
+
+static NTSTATUS afd_connect(struct gb_afd *file, u64 handle, const void __user *in,
+			    u32 len, void __user *out, u32 size, struct afd_request *r)
+{
+	struct { u8 san; u64 root, leaf; struct sockaddr_in remote; } req;
+	struct afd_async_connect *job = NULL;
+	struct gb_afd *ep = file;
+	PVOID ref = NULL;
+	NTSTATUS st;
+
+	if (len < sizeof(req))
+		return STATUS_INVALID_PARAMETER;
+	if (size && size < sizeof(IO_STATUS_BLOCK))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (copy_from_user(&req, in, sizeof(req)))
+		return STATUS_ACCESS_VIOLATION;
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[afd]: connect helper=%d san=%d root=%d leaf=%d self=%d af=%u\n",
+			!!file->owner, !!req.san, req.root && req.root != U64_MAX,
+			req.leaf && req.leaf != U64_MAX, req.leaf == handle, req.remote.sin_family);
+	if (req.san || (req.root && req.root != U64_MAX) ||
+	    req.remote.sin_family != AF_INET || !req.remote.sin_port ||
+	    req.remote.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+		return STATUS_NOT_SUPPORTED;
+	if (file->owner) {
+		ACCESS_MASK grant;
+
+		st = gb_file_afd_get((HANDLE)(uintptr_t)req.leaf, &ref, &ep, &grant);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!ep->sock || !afd_current_ns(ep) || !(grant & AFD_WRITE)) {
+			gb_ob_dereference(ref);
+			return STATUS_ACCESS_DENIED;
+		}
+	} else if (req.leaf && req.leaf != U64_MAX && req.leaf != handle) {
+		return STATUS_NOT_SUPPORTED;
+	}
+	if (file->owner && r->completion) {
+		/* Bound both worker occupancy and transient pinned memory across
+		 * all processes, including callers opening multiple control files. */
+		if (atomic_inc_return(&afd_outstanding) <= 64)
+			job = kzalloc(sizeof(*job), GFP_KERNEL_ACCOUNT);
+		if (!job) {
+			atomic_dec(&afd_outstanding);
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			goto release;
+		}
+		job->helper = file;
+		job->target = ref;
+		if (!afd_pin_iosb(&job->iosb, r->iosb) ||
+		    (size && !afd_pin_iosb(&job->result, (u64)(uintptr_t)out))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto release;
+		}
+	}
+	st = afd_connect_socket(ep, &req.remote, r, job);
+	if (st == STATUS_PENDING)
+		return st;
+release:
+	if (job) {
+		afd_release_iosb(&job->result, false, st);
+		afd_release_iosb(&job->iosb, false, st);
+		afd_free_job(job);
+	}
+	if (ref)
+		gb_ob_dereference(ref);
+	if (size && st != STATUS_ACCESS_VIOLATION && st != STATUS_INSUFFICIENT_RESOURCES) {
+		IO_STATUS_BLOCK result = { .Pointer = NULL };
+
+		result.Status = st;
+		if (copy_to_user(out, &result, sizeof(result)))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	return st;
 }
 
 struct afd_watch {
@@ -331,7 +636,8 @@ static u32 afd_ready(struct gb_afd *ep, NTSTATUS *status)
 /* Relative or absolute NT time in units of 100 ns. Threads wait on the
  * real socket queues, with interrupt and last-handle close cancellation.
  */
-static NTSTATUS afd_poll(const void __user *in, u32 len, void __user *out, u32 size, u64 *info)
+static NTSTATUS afd_poll(const void __user *in, u32 len, void __user *out, u32 size, u64 *info,
+			 struct afd_request *r)
 {
 	struct afd_poll_data *data;
 	struct afd_watch *watch = NULL;
@@ -365,7 +671,7 @@ static NTSTATUS afd_poll(const void __user *in, u32 len, void __user *out, u32 s
 		st = gb_file_afd_get((HANDLE)(uintptr_t)e->handle, &watch[i].ref, &ep, &grant);
 		if (!NT_SUCCESS(st))
 			goto done;
-		if (!afd_current_ns(ep) || !(grant & (AFD_READ | AFD_WRITE)) ||
+		if (!ep->sock || !afd_current_ns(ep) || !(grant & (AFD_READ | AFD_WRITE)) ||
 		    ((e->mask & (AFD_READABLE | AFD_URGENT)) && !(grant & AFD_READ)) ||
 		    ((e->mask & AFD_WRITABLE) && !(grant & AFD_WRITE))) {
 			gb_ob_dereference(watch[i].ref);
@@ -380,6 +686,10 @@ static NTSTATUS afd_poll(const void __user *in, u32 len, void __user *out, u32 s
 	wait = gb_ke_compute_deadline(data->timeout, &deadline);
 	for (;;) {
 		set_current_state(TASK_INTERRUPTIBLE);
+		if (READ_ONCE(r->cancelled)) {
+			cancelled = true;
+			break;
+		}
 		for (i = 0; i < n; i++) {
 			struct afd_poll_item e = data->items[i];
 			u32 triggered = afd_ready(watch[i].ep, &e.status);
@@ -416,7 +726,7 @@ done:
 }
 
 static NTSTATUS afd_transfer(struct gb_afd *ep, bool send, const void __user *in,
-			     u32 len, u64 *info)
+			     u32 len, u64 *info, struct afd_request *r)
 {
 	struct { u64 array; u32 count, flags, tdi; } request = {};
 	struct afd_buf { u32 len, pad; u64 address; } *bufs;
@@ -473,8 +783,8 @@ static NTSTATUS afd_transfer(struct gb_afd *ep, bool send, const void __user *in
 		if (n != -EAGAIN || READ_ONCE(ep->nonblocking))
 			break;
 		left = wait_event_interruptible_timeout(ep->sock->wq.wait,
-			READ_ONCE(ep->closed) || (vfs_poll(ep->file, NULL) & mask), left);
-		if (left <= 0 || READ_ONCE(ep->closed)) {
+			READ_ONCE(r->cancelled) || (vfs_poll(ep->file, NULL) & mask), left);
+		if (left <= 0 || READ_ONCE(r->cancelled)) {
 			n = !left ? -ETIMEDOUT : -EINTR;
 			break;
 		}
@@ -605,7 +915,10 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 		case 0x1001: value = READ_ONCE(sk->sk_sndbuf); break;
 		case 0x1002: value = READ_ONCE(sk->sk_rcvbuf); break;
 		case 0x1007: /* SO_ERROR */
-			switch (-sock_error(sk)) {
+			value = xchg(&ep->pending_error, 0);
+			if (!value && !READ_ONCE(ep->connecting))
+				value = -sock_error(sk);
+			switch (value) {
 			case 0: value = 0; break;
 			case ECONNREFUSED: value = 10061; break;
 			case ECONNRESET: value = 10054; break;
@@ -645,7 +958,8 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 	return STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a, u64 *info)
+static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a, u64 *info,
+			     struct afd_request *r)
 {
 	const void __user *in = u64_to_user_ptr(a[6]);
 	void __user *out = u64_to_user_ptr(a[8]);
@@ -656,6 +970,8 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 		return STATUS_INVALID_HANDLE;
 	if (!afd_current_ns(ep))
 		return STATUS_ACCESS_DENIED;
+	if (ep->owner && code != AFD_CONNECT && code != AFD_POLL)
+		return STATUS_INVALID_DEVICE_REQUEST;
 	if (a[2])
 		return STATUS_NOT_SUPPORTED; /* No deferred user APC delivery. */
 	if (code == AFD_SEND || code == AFD_SET_INFO || code == AFD_SET_CONTEXT ||
@@ -671,13 +987,13 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 	case AFD_TRANSPORT:
 		return afd_transport(ep, grant, in, len, out, size, info);
 	case AFD_BIND: return afd_bind(ep, in, len, out, size, info);
-	case AFD_CONNECT: return afd_connect(ep, a[0], in, len);
+	case AFD_CONNECT: return afd_connect(ep, a[0], in, len, out, size, r);
 	case AFD_ADDRESS: case AFD_PEER:
 		return afd_address(ep, code == AFD_PEER, out, size, info);
 	case AFD_POLL:
-		return afd_poll(in, len, out, size, info);
+		return afd_poll(in, len, out, size, info, r);
 	case AFD_SEND: case AFD_RECEIVE:
-		return afd_transfer(ep, code == AFD_SEND, in, len, info);
+		return afd_transfer(ep, code == AFD_SEND, in, len, info, r);
 	case AFD_SET_CONTEXT: case AFD_GET_CONTEXT:
 		return afd_context(ep, code == AFD_SET_CONTEXT, in, len, out, size, info);
 	case AFD_SET_INFO: case AFD_GET_INFO:
@@ -689,6 +1005,8 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 			return STATUS_ACCESS_VIOLATION;
 		if (!mode || mode > 3)
 			return STATUS_NOT_SUPPORTED;
+		if (!READ_ONCE(ep->connected))
+			return afd_error(-ENOTCONN);
 		return afd_error(kernel_sock_shutdown(ep->sock, mode == 1 ? SHUT_WR :
 						mode == 2 ? SHUT_RD : SHUT_RDWR));
 	default:
@@ -696,13 +1014,33 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 	}
 }
 
-NTSTATUS gb_afd_ioctl(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a, u64 *info)
+NTSTATUS gb_afd_ioctl(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a, u64 *info,
+		      const struct gb_afd_completion *completion)
 {
-	NTSTATUS st = afd_dispatch(ep, grant, a, info);
+	struct afd_request r = {
+		.task = current, .process = task_tgid(current), .thread = task_pid(current),
+		.iosb = a[4], .completion = completion,
+	};
+	u32 code = a[5];
+	bool can_wait = code == AFD_CONNECT || code == AFD_POLL ||
+			code == AFD_SEND || code == AFD_RECEIVE;
+	NTSTATUS st;
+
+	if (can_wait) {
+		spin_lock(&ep->pending_lock);
+		list_add_tail(&r.entry, &ep->pending);
+		spin_unlock(&ep->pending_lock);
+	}
+	st = afd_dispatch(ep, grant, a, info, &r);
+	if (can_wait && st != STATUS_PENDING) {
+		spin_lock(&ep->pending_lock);
+		list_del(&r.entry);
+		spin_unlock(&ep->pending_lock);
+	}
 
 	if (unlikely(gb_trace_session))
-		pr_info_ratelimited("glassbone[afd]: ioctl=%x grant=%x in=%u out=%u apc=%u event=%u -> %08x bytes=%llu\n",
-				    (u32)a[5], grant, (u32)a[7], (u32)a[9], !!a[2], !!a[1],
+		pr_info_ratelimited("glassbone[afd]: ioctl=%x grant=%x in=%u out=%u apc=%u event=%u helper=%d ctx=%d -> %08x bytes=%llu\n",
+				    code, grant, (u32)a[7], (u32)a[9], !!a[2], !!a[1], !!ep->owner, !!a[3],
 				    (u32)st, *info);
 	return st;
 }

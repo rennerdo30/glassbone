@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * cc -O2 -Wall -Wextra -Werror -Iinclude samples/afd_services/afd_services.c -o afd_services
+ * cc -O2 -pthread -Wall -Wextra -Werror -Iinclude samples/afd_services/afd_services.c -o afd_services
  * Run under timeout 15 in a guest with glassbone.ko. Only this program's
  * loopback server and kernel AFD client exchange data. No external hosts.
  */
@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,9 @@
 #define INVALID_REQUEST ((int32_t)0xc0000010)
 #define TYPE_MISMATCH ((int32_t)0xc0000024)
 #define WAIT_TIMEOUT 0x102
+#define PENDING 0x103
+#define NOT_FOUND ((int32_t)0xc0000225)
+#define CANCELLED ((int32_t)0xc0000120)
 
 static int fd;
 struct iosb { int32_t status; uint32_t reserved; uint64_t count; };
@@ -71,23 +75,31 @@ static void release(uint64_t h)
 	CHECK(ioctl(fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0);
 }
 
-static uint64_t create(struct ea ea, uint32_t grant, uint32_t n, int32_t expected)
+static uint64_t create_file(int helper, const struct ea *ea, uint32_t grant, uint32_t n,
+			    int32_t expected)
 {
 	static const uint16_t device[] = u"\\Device\\Afd\\Endpoint";
+	static const uint16_t control_device[] = u"\\Device\\Afd\\AsyncConnectHlp";
+	uint16_t bytes = helper ? sizeof(control_device) : sizeof(device);
 	struct { uint16_t len, max; uint32_t pad; uint64_t data; } name = {
-		sizeof(device) - 2, sizeof(device), 0, PTR(device)
+		bytes - 2, bytes, 0, PTR(helper ? control_device : device)
 	};
 	uint64_t oa[6] = { sizeof(oa), 0, PTR(&name), 0x40 };
 	uint64_t h = 0;
 	struct iosb io = { .status = -1 };
 	int32_t st = CALL("NtCreateFile", PTR(&h), grant, PTR(oa), PTR(&io), 0, 0, 3, 3,
-			 0, PTR(&ea), n);
+			 0, PTR(ea), n);
 
 	if (st != expected)
 		fprintf(stderr, "NtCreateFile got %08x expected %08x\n", (unsigned)st, (unsigned)expected);
 	CHECK(st == expected && st == io.status && !io.reserved);
 	CHECK(expected ? !h : h && io.count == 1);
 	return h;
+}
+
+static uint64_t create(struct ea ea, uint32_t grant, uint32_t n, int32_t expected)
+{
+	return create_file(0, &ea, grant, n, expected);
 }
 
 static uint64_t control(uint64_t h, uint64_t ev, uint32_t code,
@@ -124,6 +136,189 @@ static void poll_one(uint64_t h, uint64_t second, uint32_t mask, int32_t expecte
 		CHECK(control(h, 0, 0x12024, &p, n, &p, n, expected) == 32 && p.count == 1);
 		CHECK(p.item[0].handle == h && p.item[0].mask == mask && !p.item[0].status);
 	}
+}
+
+struct poll_job {
+	uint64_t h;
+	struct iosb io;
+	int32_t st;
+};
+
+static void *poll_thread(void *arg)
+{
+	struct poll_job *job = arg;
+	struct poll_data p = { .timeout = -20000000, .count = 1 };
+
+	p.item[0].handle = job->h;
+	p.item[0].mask = 1;
+	job->st = CALL("NtDeviceIoControlFile", job->h, 0, 0, 0, PTR(&job->io),
+		       0x12024, PTR(&p), 32, PTR(&p), 32);
+	return NULL;
+}
+
+static void cancel_poll(uint64_t h)
+{
+	pthread_t worker;
+	struct poll_job job = { .h = h };
+	struct iosb result = {};
+	int32_t st = NOT_FOUND;
+
+	CHECK(!pthread_create(&worker, NULL, poll_thread, &job));
+	CHECK(CALL("NtCancelIoFile", h, PTR(&result)) == 0);
+	CHECK(CALL("NtCancelIoFileEx", h, PTR(&result), PTR(&result)) == NOT_FOUND);
+	/* Synchronize on the specific outstanding IOSB, independent of scheduling. */
+	for (int i = 0; i < 250 && st == NOT_FOUND; i++) {
+		st = CALL("NtCancelIoFileEx", h, PTR(&job.io), PTR(&result));
+		if (st == NOT_FOUND)
+			usleep(1000);
+	}
+	CHECK(!pthread_join(worker, NULL) && !st && !result.status);
+	CHECK(job.st == CANCELLED && job.io.status == CANCELLED && !job.io.count);
+	CHECK(CALL("NtCancelIoFileEx", h, PTR(&job.io), PTR(&result)) == NOT_FOUND);
+}
+
+static void helper_connect(struct ea ea, uint64_t ev, uint64_t readonly, struct sockaddr_in loop)
+{
+	uint64_t helper, h, port = 0, key = 0, context = 0;
+	struct { uint64_t port, key; } binding = { .key = 0x3210 };
+	struct iosb io = {}, inner = {}, completion = {};
+	struct address request = {};
+	struct sockaddr_in addr = {};
+	socklen_t size = sizeof(addr);
+	int64_t timeout = -20000000;
+	int32_t st;
+	int server, peer;
+
+	server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	CHECK(server >= 0 && !bind(server, (void *)&loop, sizeof(loop)));
+	CHECK(!getsockname(server, (void *)&loop, &size) && loop.sin_port && !listen(server, 1));
+	create_file(1, &ea, 3, sizeof(ea), UNSUPPORTED);
+	helper = create_file(1, NULL, 0xc0100000U, 0, 0);
+	h = create(ea, 3, sizeof(ea), 0);
+	request.remote = loop;
+	request.leaf = readonly;
+	control(helper, 0, 0x12007, &request, sizeof(request), NULL, 0, ACCESS_DENIED);
+	request.leaf = helper;
+	control(helper, 0, 0x12007, &request, sizeof(request), NULL, 0, ACCESS_DENIED);
+	request.leaf = ev;
+	control(helper, 0, 0x12007, &request, sizeof(request), NULL, 0, TYPE_MISMATCH);
+	request.leaf = h;
+	control(helper, 0, 0x12007, &request, sizeof(request), &inner, 1, BUFFER_TOO_SMALL);
+	control(helper, 0, 0x1202f, NULL, 0, &addr, sizeof(addr), INVALID_REQUEST);
+	CHECK(!CALL("NtCreateIoCompletion", PTR(&port), 1, 0, 1));
+	binding.port = port;
+	CHECK(CALL("NtSetInformationFile", helper, PTR(&io), PTR(&binding), sizeof(binding), 30)
+	      == ACCESS_DENIED);
+	release(port);
+	CHECK(!CALL("NtCreateIoCompletion", PTR(&port), 0x1f0003, 0, 1));
+	binding.port = port;
+	CHECK(!CALL("NtSetInformationFile", helper, PTR(&io), PTR(&binding), sizeof(binding), 30));
+	CHECK(CALL("NtSetInformationFile", helper, PTR(&io), PTR(&binding), sizeof(binding), 30)
+	      == INVALID_PARAMETER);
+	io.status = inner.status = -1;
+	st = CALL("NtDeviceIoControlFile", helper, 0, 0, 0x1234, PTR(&io), 0x12007,
+		  PTR(&request), sizeof(request), PTR(&inner), sizeof(inner));
+	CHECK(st == 0 || st == PENDING);
+	CHECK(!CALL("NtRemoveIoCompletion", port, PTR(&key), PTR(&context), PTR(&completion), PTR(&timeout)));
+	CHECK(key == binding.key && context == 0x1234 && !completion.status && !completion.count);
+	CHECK(!io.status && !io.count && !inner.status);
+	/* The low event bit suppresses an otherwise eligible completion. */
+	{
+		struct poll_data p = { .count = 1 };
+
+		p.item[0].handle = h;
+		p.item[0].mask = 4;
+		CHECK(control(helper, ev | 1, 0x12024, &p, 32, &p, 32, 0) == 32);
+	}
+	release(helper);
+	peer = accept4(server, (void *)&addr, &size, SOCK_CLOEXEC);
+	CHECK(peer >= 0 && addr.sin_port && addr.sin_addr.s_addr == loop.sin_addr.s_addr);
+	CHECK(control(h, 0, 0x1203f, NULL, 0, &addr, sizeof(addr), 0) == sizeof(addr));
+	CHECK(addr.sin_port == loop.sin_port && addr.sin_addr.s_addr == loop.sin_addr.s_addr);
+	poll_one(h, 0, 4, 0);
+	cancel_poll(h);
+	timeout = 0;
+	CHECK(CALL("NtRemoveIoCompletion", port, PTR(&key), PTR(&context), PTR(&completion),
+		   PTR(&timeout)) == WAIT_TIMEOUT);
+	close(peer);
+	close(server);
+	release(h);
+	release(port);
+}
+
+/* Linux accepts the first connection to a zero-backlog listener, then
+ * holds back further SYNs until it is drained. No network policy changes
+ * or other processes are involved. Exercise genuinely pending operations.
+ */
+static void pending_connect(struct ea ea, uint64_t event, struct sockaddr_in loop)
+{
+	uint64_t port = 0;
+	int server, filler;
+	socklen_t len = sizeof(loop);
+	struct timeval cap = { .tv_sec = 1 };
+
+	server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	filler = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	CHECK(server >= 0 && filler >= 0 && !bind(server, (void *)&loop, len));
+	CHECK(!getsockname(server, (void *)&loop, &len) && loop.sin_port && !listen(server, 0));
+	CHECK(!setsockopt(filler, SOL_SOCKET, SO_SNDTIMEO, &cap, sizeof(cap)));
+	CHECK(!connect(filler, (void *)&loop, len));
+	CHECK(!CALL("NtCreateIoCompletion", PTR(&port), 0x1f0003, 0, 1));
+	for (unsigned i = 0; i < 5; i++) {
+		uint64_t helper = create_file(1, NULL, 0xc0100000U, 0, 0);
+		uint64_t h = create(ea, 3, sizeof(ea), 0);
+		struct address req = { .leaf = h, .remote = loop };
+		uint64_t binding[2] = { port, 0x900 + i }, key = 0, context = 0;
+		struct iosb io = {}, result = {}, packet = {}, cancel = {};
+		int32_t st, expected = i == 4 ? 0 : CANCELLED;
+		int64_t timeout = -30000000;
+		int32_t state[2] = {};
+
+		CHECK(!CALL("NtSetInformationFile", helper, PTR(&io), PTR(binding), sizeof(binding), 30));
+		st = CALL("NtDeviceIoControlFile", helper, event, 0, 17 + i, PTR(&io), 0x12007,
+			  PTR(&req), sizeof(req), PTR(&result), sizeof(result));
+		CHECK(st == PENDING && io.status == PENDING);
+		CHECK(!CALL("NtQueryEvent", event, 0, PTR(state), sizeof(state), 0) && !state[1]);
+		switch (i) {
+		case 0:
+			CHECK(CALL("NtCancelIoFileEx", helper, PTR(&packet), PTR(&cancel)) == NOT_FOUND);
+			CHECK(!CALL("NtCancelIoFileEx", helper, PTR(&io), PTR(&cancel)));
+			break;
+		case 1:
+			CHECK(!CALL("NtCancelIoFile", helper, PTR(&cancel)));
+			break;
+		case 2:
+			release(h);
+			h = 0;
+			break;
+		case 3:
+			release(helper);
+			helper = 0;
+			break;
+		default: {
+			int first = accept4(server, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+
+			CHECK(first >= 0);
+			close(first);
+			break;
+		}
+		}
+		CHECK(!CALL("NtRemoveIoCompletion", port, PTR(&key), PTR(&context), PTR(&packet),
+			    PTR(&timeout)));
+		CHECK(key == binding[1] && context == 17 + i && packet.status == expected);
+		CHECK(io.status == expected && result.status == expected && !io.count && !packet.count);
+		CHECK(!CALL("NtQueryEvent", event, 0, PTR(state), sizeof(state), 0) && state[1] == 1);
+		timeout = 0;
+		CHECK(CALL("NtRemoveIoCompletion", port, PTR(&key), PTR(&context), PTR(&packet),
+			   PTR(&timeout)) == WAIT_TIMEOUT);
+		if (h)
+			release(h);
+		if (helper)
+			release(helper);
+	}
+	release(port);
+	close(filler);
+	close(server);
 }
 
 int main(void)
@@ -170,6 +365,8 @@ int main(void)
 	readonly = create(ea, 1, sizeof(ea), 0);
 	CHECK(CALL("NtCreateEvent", PTR(&ev), 0x100003, 0, 0, 0) == 0);
 	CHECK(CALL("NtCreateEvent", PTR(&weak_ev), 1, 0, 0, 0) == 0);
+	helper_connect(ea, ev, readonly, loop);
+	pending_connect(ea, ev, loop);
 	control(h, weak_ev, 0x1203b, &option, sizeof(option), NULL, 0, ACCESS_DENIED);
 	control(readonly, 0, 0x1203b, &option, sizeof(option), NULL, 0, ACCESS_DENIED);
 	control(h, 0, 0x12004, NULL, 0, NULL, 0, INVALID_REQUEST);
@@ -292,6 +489,6 @@ int main(void)
 	release(ev);
 	release(weak_ev);
 	close(fd);
-	puts("PASS afd_services: immediate and deferred bind, context, grants, duplicate, event, poll, loopback echo, EOF");
+	puts("PASS afd_services: inline/pending connect, IOCP, cancellation/close, bind, context, grants, event, poll, loopback echo, EOF");
 	return 0;
 }
