@@ -9,6 +9,7 @@
  *   - ExAllocatePool2 / ExFreePoolWithTag + KSPIN_LOCK
  *   - IoCreateDevice / IoDeleteDevice / IoCompleteRequest
  *   - Opt-in, caller-only private memory checks via the driver's Zw imports
+ *   - Opt-in System process mappings of a driver-owned pagefile section
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -45,12 +46,40 @@ DECLSPEC_IMPORT NTSTATUS NTAPI ZwReadVirtualMemory(HANDLE process, PVOID base,
 	PVOID buffer, SIZE_T size, PSIZE_T read);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwFreeVirtualMemory(HANDLE process, PVOID *base,
 	PSIZE_T size, ULONG type);
+DECLSPEC_IMPORT PEPROCESS PsInitialSystemProcess;
+DECLSPEC_IMPORT POBJECT_TYPE PsProcessType;
+DECLSPEC_IMPORT PEPROCESS NTAPI PsGetCurrentProcess(void);
+DECLSPEC_IMPORT NTSTATUS NTAPI ObOpenObjectByPointer(PVOID object, ULONG attributes,
+	PVOID access_state, ACCESS_MASK access, POBJECT_TYPE type, KPROCESSOR_MODE mode,
+	PHANDLE out_handle);
+DECLSPEC_IMPORT LONG_PTR NTAPI ObfDereferenceObject(PVOID object);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwClose(HANDLE handle);
+DECLSPEC_IMPORT NTSTATUS NTAPI MmCreateSection(PVOID *section, ACCESS_MASK access,
+	POBJECT_ATTRIBUTES attributes, PLARGE_INTEGER max_size, ULONG protect,
+	ULONG allocation, HANDLE file_handle, PVOID file_object);
+DECLSPEC_IMPORT NTSTATUS NTAPI MmMapViewOfSection(PVOID section, PEPROCESS process,
+	PVOID *base, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset,
+	PSIZE_T size, ULONG inherit, ULONG allocation, ULONG protect);
+DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewOfSection(PEPROCESS process, PVOID base);
+DECLSPEC_IMPORT NTSTATUS NTAPI MmMapViewInSystemSpace(PVOID section, PVOID *base,
+	PSIZE_T size);
+DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewInSystemSpace(PVOID base);
 
 #define FILE_DEVICE_UNKNOWN     0x00000022U
 #define IOCTL_GLASSBONE_ECHO    0x00222000U
 #define IOCTL_GLASSBONE_STATS   0x00222004U
 #define IOCTL_GLASSBONE_VM_SELFTEST 0x00222008U
+#define IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST 0x0022200CU
 #define MEM_RELEASE             0x00008000U
+#define SEC_RESERVE             0x04000000U
+#define SECTION_MAP_WRITE       0x0002U
+#define SECTION_MAP_READ        0x0004U
+#define VIEW_UNMAP              2U
+#define OBJ_KERNEL_HANDLE       0x0200U
+#define PROCESS_VM_OPERATION    0x0008U
+#define PROCESS_QUERY_INFORMATION 0x0400U
+#define STATUS_NOT_MAPPED_VIEW  ((NTSTATUS)0xC0000019L)
+#define STATUS_SECTION_PROTECTION ((NTSTATUS)0xC000004EL)
 #define STATUS_MEMORY_NOT_ALLOCATED ((NTSTATUS)0xC00000A0L)
 #define HELLO_POOL_TAG          0x4F4C4C48U /* 'HLLO' */
 
@@ -166,6 +195,185 @@ failed:
 	return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
 }
 
+/* Each successful request straddles the boundary of the two owned pages.
+ * An overrun starts inside the last page and is never dereferenced.
+ */
+static NTSTATUS hello_system_commit(HANDLE process, PVOID view, SIZE_T offset,
+				    ULONG protect, NTSTATUS expected)
+{
+	PVOID address = (UCHAR *)view + offset;
+	SIZE_T size = 2;
+	NTSTATUS st = ZwAllocateVirtualMemory(process, &address, 0, &size,
+					      MEM_COMMIT, protect);
+
+	if (st != expected) {
+		DbgPrint("hello_drv.sys: System commit expected=0x%x actual=0x%x\n",
+			 (ULONG)expected, (ULONG)st);
+		return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
+	}
+	if (st == STATUS_SUCCESS && (address != view || size != 8192))
+		return STATUS_UNSUCCESSFUL;
+	return STATUS_SUCCESS;
+}
+
+static int hello_two_kernel_pages(PVOID base, SIZE_T size)
+{
+	return ((uintptr_t)base >> 63) && !((uintptr_t)base & 4095) && size == 8192;
+}
+
+static void hello_check_release(NTSTATUS *result, const char *what, NTSTATUS st)
+{
+	if (!NT_SUCCESS(st)) {
+		DbgPrint("hello_drv.sys: System VM cleanup %s failed 0x%x\n", what, (ULONG)st);
+		if (NT_SUCCESS(*result))
+			*result = st;
+	}
+}
+
+static NTSTATUS hello_system_vm_selftest(void)
+{
+	PEPROCESS system = PsInitialSystemProcess, caller = PsGetCurrentProcess();
+	HANDLE operation = NULL, query = NULL;
+	PVOID section = NULL, rw = NULL, ro = NULL, space = NULL, stale;
+	volatile UCHAR *writer;
+	const volatile UCHAR *reader, *alias;
+	LARGE_INTEGER limit;
+	SIZE_T size;
+	const char *stage = "process identity";
+	NTSTATUS st = STATUS_UNSUCCESSFUL;
+
+	if (!system || !PsProcessType || !caller || caller == system)
+		goto failed;
+	stage = "open System";
+	st = ObOpenObjectByPointer(system, OBJ_KERNEL_HANDLE, NULL, PROCESS_VM_OPERATION,
+				   PsProcessType, KernelMode, &operation);
+	if (!NT_SUCCESS(st) || !operation)
+		goto failed;
+	stage = "open query only";
+	st = ObOpenObjectByPointer(system, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_INFORMATION,
+				   PsProcessType, KernelMode, &query);
+	if (!NT_SUCCESS(st) || !query)
+		goto failed;
+	stage = "create pagefile section";
+	limit.QuadPart = 8192;
+	st = MmCreateSection(&section, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, &limit,
+			     NT_PAGE_READWRITE, SEC_RESERVE, NULL, NULL);
+	if (!NT_SUCCESS(st) || !section)
+		goto failed;
+
+	stage = "map beyond section";
+	size = 8193;
+	st = MmMapViewOfSection(section, system, &rw, 0, 0, NULL, &size,
+				VIEW_UNMAP, 0, NT_PAGE_READWRITE);
+	if (st != STATUS_INVALID_VIEW_SIZE || rw)
+		goto failed;
+	stage = "map writable";
+	size = 8192;
+	st = MmMapViewOfSection(section, system, &rw, 0, 0, NULL, &size,
+				VIEW_UNMAP, 0, NT_PAGE_READWRITE);
+	if (!NT_SUCCESS(st) || !hello_two_kernel_pages(rw, size))
+		goto failed;
+	stage = "map read only";
+	size = 8192;
+	st = MmMapViewOfSection(section, system, &ro, 0, 0, NULL, &size,
+				VIEW_UNMAP, 0, NT_PAGE_READONLY);
+	if (!NT_SUCCESS(st) || !hello_two_kernel_pages(ro, size) || ro == rw)
+		goto failed;
+	stage = "map system space";
+	size = 8192;
+	st = MmMapViewInSystemSpace(section, &space, &size);
+	if (!NT_SUCCESS(st) || !hello_two_kernel_pages(space, size) || space == rw || space == ro)
+		goto failed;
+
+	stage = "query only commit";
+	st = hello_system_commit(query, rw, 4095, NT_PAGE_READWRITE, STATUS_ACCESS_DENIED);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	stage = "commit beyond view";
+	st = hello_system_commit(operation, rw, 8191, NT_PAGE_READWRITE, STATUS_MEMORY_NOT_ALLOCATED);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	stage = "commit system space as process";
+	st = hello_system_commit(operation, space, 4095, NT_PAGE_READWRITE, STATUS_MEMORY_NOT_ALLOCATED);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	stage = "upgrade read only";
+	st = hello_system_commit(operation, ro, 4095, NT_PAGE_READWRITE, STATUS_SECTION_PROTECTION);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	stage = "commit writable";
+	st = hello_system_commit(operation, rw, 4095, NT_PAGE_READWRITE, STATUS_SUCCESS);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	stage = "commit read only";
+	st = hello_system_commit(operation, ro, 4095, NT_PAGE_READONLY, STATUS_SUCCESS);
+	if (!NT_SUCCESS(st))
+		goto failed;
+
+	/* Only access successfully mapped and committed driver-owned pages. */
+	writer = rw;
+	reader = ro;
+	alias = space;
+	writer[4095] = 0x5a;
+	writer[4096] = 0xa5;
+	stage = "recommit preserves shared bytes";
+	st = hello_system_commit(operation, rw, 4095, NT_PAGE_READWRITE, STATUS_SUCCESS);
+	if (!NT_SUCCESS(st) || reader[4095] != 0x5a || reader[4096] != 0xa5 ||
+	    alias[4095] != 0x5a || alias[4096] != 0xa5)
+		goto failed;
+
+	/* No more loads or stores after any unmap, even on unexpected success. */
+	stage = "unmap in caller";
+	st = MmUnmapViewOfSection(caller, rw);
+	if (NT_SUCCESS(st))
+		rw = NULL;
+	if (st != STATUS_NOT_MAPPED_VIEW)
+		goto failed;
+	stage = "unmap process view as system space";
+	st = MmUnmapViewInSystemSpace(rw);
+	if (NT_SUCCESS(st))
+		rw = NULL;
+	if (st != STATUS_NOT_MAPPED_VIEW)
+		goto failed;
+	stage = "unmap system space as process view";
+	st = MmUnmapViewOfSection(system, space);
+	if (NT_SUCCESS(st))
+		space = NULL;
+	if (st != STATUS_NOT_MAPPED_VIEW)
+		goto failed;
+	stage = "unmap interior";
+	stale = ro;
+	st = MmUnmapViewOfSection(system, (UCHAR *)ro + 1);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	ro = NULL;
+	stage = "stale unmap";
+	st = MmUnmapViewOfSection(system, stale);
+	if (st != STATUS_NOT_MAPPED_VIEW)
+		goto failed;
+	st = STATUS_SUCCESS;
+	goto cleanup;
+
+failed:
+	DbgPrint("hello_drv.sys: System VM check failed at %s (status=0x%x)\n", stage, (ULONG)st);
+	if (NT_SUCCESS(st))
+		st = STATUS_UNSUCCESSFUL;
+cleanup:
+	if (space)
+		hello_check_release(&st, "system space", MmUnmapViewInSystemSpace(space));
+	if (ro)
+		hello_check_release(&st, "read only", MmUnmapViewOfSection(system, ro));
+	if (rw)
+		hello_check_release(&st, "writable", MmUnmapViewOfSection(system, rw));
+	if (section)
+		ObfDereferenceObject(section);
+	if (query)
+		hello_check_release(&st, "query handle", ZwClose(query));
+	if (operation)
+		hello_check_release(&st, "operation handle", ZwClose(operation));
+	return st;
+}
+
 static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
@@ -177,20 +385,24 @@ static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 	KIRQL irql;
 	uint64_t seq;
 
-	if (code == IOCTL_GLASSBONE_VM_SELFTEST) {
-		static const char pass[] = "PASS private VM";
+	if (code == IOCTL_GLASSBONE_VM_SELFTEST || code == IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST) {
+		static const char private_pass[] = "PASS private VM";
+		static const char system_pass[] = "PASS System VM";
+		int is_system = code == IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST;
+		const char *pass = is_system ? system_pass : private_pass;
+		size_t bytes = is_system ? sizeof(system_pass) : sizeof(private_pass);
 		NTSTATUS st;
 
 		if (in_len)
 			st = STATUS_INVALID_PARAMETER;
-		else if (!sys_buf || out_len < sizeof(pass))
+		else if (!sys_buf || out_len < bytes)
 			st = STATUS_BUFFER_TOO_SMALL;
 		else
-			st = hello_vm_selftest();
+			st = is_system ? hello_system_vm_selftest() : hello_vm_selftest();
 		if (NT_SUCCESS(st))
-			RtlCopyMemory(sys_buf, pass, sizeof(pass));
+			RtlCopyMemory(sys_buf, pass, bytes);
 		irp->IoStatus.Status = st;
-		irp->IoStatus.Information = NT_SUCCESS(st) ? sizeof(pass) : 0;
+		irp->IoStatus.Information = NT_SUCCESS(st) ? bytes : 0;
 		IoCompleteRequest(irp, IO_NO_INCREMENT);
 		return st;
 	}

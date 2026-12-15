@@ -34,6 +34,7 @@ NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_s
 NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz,
 				  PLARGE_INTEGER section_off);
 NTSTATUS gb_section_unmap_system(PVOID mapped_base);
+NTSTATUS gb_section_commit_system(PVOID *base_addr, PSIZE_T region_sz, ULONG protect);
 NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 				ULONG_PTR zero_bits, PLARGE_INTEGER sec_off,
 				PSIZE_T view_sz, ULONG win_prot);

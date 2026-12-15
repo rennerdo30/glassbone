@@ -174,6 +174,8 @@ struct gb_sec_view {
 };
 
 struct gb_sec_sys_view {
+	bool system_process;
+	bool writable;
 	struct list_head node;
 	void *va;
 	size_t size;
@@ -931,8 +933,8 @@ NTSTATUS gb_section_open_handle_kernel(PHANDLE out_h, ACCESS_MASK access, POBJEC
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz,
-				  PLARGE_INTEGER section_off)
+static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz,
+				 PLARGE_INTEGER section_off, bool system_process, bool writable)
 {
 	struct gb_section *sec;
 	struct gb_sec_sys_view *sv;
@@ -962,6 +964,11 @@ NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 		f = get_file(sec->file);
 	mutex_unlock(&gb_sec_lock);
 
+	if (system_process && (!f || is_file_backed || sec->image_source || (writable && sec->readonly))) {
+		if (f)
+			fput(f);
+		return GB_STATUS_SECTION_PROTECTION;
+	}
 	req_sz = *view_sz;
 	if (section_off) {
 		u64 raw_off = (u64)section_off->QuadPart;
@@ -1031,7 +1038,7 @@ NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 			}
 			pages[i] = pg;
 		}
-		va = vmap(pages, npages, VM_MAP, sec->image_source ? PAGE_KERNEL_RO : PAGE_KERNEL);
+		va = vmap(pages, npages, VM_MAP, sec->image_source || !writable ? PAGE_KERNEL_RO : PAGE_KERNEL);
 		fput(f);
 		if (!va) {
 			for (i = 0; i < npages; i++)
@@ -1075,6 +1082,8 @@ NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 	gb_ob_reference(sec_obj);
 	sv->va = va;
 	sv->size = sz;
+	sv->system_process = system_process;
+	sv->writable = writable && !sec->image_source;
 	sv->pages = pages;
 	sv->npages = npages;
 	sv->sec = sec;
@@ -1088,28 +1097,83 @@ NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 	return STATUS_SUCCESS;
 }
 
+NTSTATUS gb_section_map_system_ex(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz,
+				  PLARGE_INTEGER section_off)
+{
+	return gb_sec_map_kernel(sec_obj, mapped_base, view_sz, section_off, false, true);
+}
+
 NTSTATUS gb_section_map_system(PVOID sec_obj, PVOID *mapped_base, SIZE_T *view_sz)
 {
 	return gb_section_map_system_ex(sec_obj, mapped_base, view_sz, NULL);
 }
 
-NTSTATUS gb_section_unmap_system(PVOID mapped_base)
+static NTSTATUS gb_sec_unmap_kernel(PVOID mapped_base, bool system_process)
 {
 	struct gb_sec_sys_view *sv, *found = NULL;
 
 	if (!mapped_base)
-		return STATUS_SUCCESS;
+		return GB_STATUS_NOT_MAPPED_VIEW;
 	mutex_lock(&gb_sec_lock);
 	list_for_each_entry(sv, &gb_sec_sys_views, node) {
-		if (sv->va == mapped_base) {
+		unsigned long delta = (unsigned long)mapped_base - (unsigned long)sv->va;
+
+		if (sv->system_process == system_process &&
+		    (system_process ? delta < sv->size : !delta)) {
 			list_del(&sv->node);
 			found = sv;
 			break;
 		}
 	}
 	mutex_unlock(&gb_sec_lock);
+	if (!found)
+		return GB_STATUS_NOT_MAPPED_VIEW;
 	gb_sec_sys_view_free(found);
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_section_unmap_system(PVOID mapped_base)
+{
+	return gb_sec_unmap_kernel(mapped_base, false);
+}
+
+/* Driver-only commitment. The shmem pages in a System process view are
+ * already resident and held until unmap. Resolve the entire page-rounded
+ * request under the view lock, including its protection. Never interpret a
+ * user allocation or a pool address as one of these views.
+ */
+NTSTATUS gb_section_commit_system(PVOID *base_addr, PSIZE_T region_sz, ULONG protect)
+{
+	struct gb_sec_sys_view *sv;
+	unsigned long addr, start, len;
+	NTSTATUS st = GB_SEC_MEMORY_NOT_ALLOCATED;
+
+	if (!base_addr || !region_sz || !*region_sz ||
+	    (protect != GB_PAGE_READWRITE && protect != GB_PAGE_READONLY))
+		return STATUS_INVALID_PARAMETER;
+	addr = (unsigned long)*base_addr;
+	if (addr < TASK_SIZE_MAX || addr > ULONG_MAX - (PAGE_SIZE - 1) ||
+	    *region_sz > ULONG_MAX - (PAGE_SIZE - 1) - addr)
+		return STATUS_INVALID_PARAMETER;
+	start = addr & PAGE_MASK;
+	len = PAGE_ALIGN(addr + *region_sz) - start;
+	mutex_lock(&gb_sec_lock);
+	list_for_each_entry(sv, &gb_sec_sys_views, node) {
+		unsigned long delta = start - (unsigned long)sv->va;
+
+		if (!sv->system_process || !sv->pages || len > sv->size || delta > sv->size - len)
+			continue;
+		if (!sv->writable && protect == GB_PAGE_READWRITE) {
+			st = GB_STATUS_SECTION_PROTECTION;
+			break;
+		}
+		*base_addr = (PVOID)start;
+		*region_sz = len;
+		st = STATUS_SUCCESS;
+		break;
+	}
+	mutex_unlock(&gb_sec_lock);
+	return st;
 }
 
 struct gb_sec_mm_work {
@@ -1532,6 +1596,16 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 	if (!gb_sec_prot_valid(win_prot))
 		return GB_STATUS_INVALID_PAGE_PROT;
 
+	/* Only the kernel's System object has a valid process context with
+	 * no user mm. A stale task must never select this path.
+	 */
+	if (proc && proc == gb_ps_system_process()) {
+		if (*base_addr || zero_bits ||
+		    (win_prot != GB_PAGE_READWRITE && win_prot != GB_PAGE_READONLY))
+			return STATUS_NOT_SUPPORTED;
+		return gb_sec_map_kernel(sec_obj, base_addr, view_sz, sec_off, true,
+					 win_prot == GB_PAGE_READWRITE);
+	}
 	st = gb_sec_process_target(proc, false, &target_mm, &target_task, &target_tgid);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1652,6 +1726,8 @@ NTSTATUS gb_section_unmap_process(PEPROCESS proc, PVOID base_addr)
 	struct gb_sec_view *v, *found = NULL;
 	NTSTATUS st;
 
+	if (proc && proc == gb_ps_system_process())
+		return gb_sec_unmap_kernel(base_addr, true);
 	if (!base_addr || addr >= TASK_SIZE_MAX)
 		return GB_STATUS_NOT_MAPPED_VIEW;
 	st = gb_sec_process_target(proc, false, &target_mm, &target_task, &tgid);

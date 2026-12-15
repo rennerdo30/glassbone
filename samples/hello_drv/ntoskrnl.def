@@ -26,3 +26,14 @@ EXPORTS
     ZwWriteVirtualMemory
     ZwReadVirtualMemory
     ZwFreeVirtualMemory
+    PsInitialSystemProcess DATA
+    PsProcessType DATA
+    PsGetCurrentProcess
+    ObOpenObjectByPointer
+    ObfDereferenceObject
+    ZwClose
+    MmCreateSection
+    MmMapViewOfSection
+    MmUnmapViewOfSection
+    MmMapViewInSystemSpace
+    MmUnmapViewInSystemSpace

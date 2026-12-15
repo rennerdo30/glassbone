@@ -12346,10 +12346,18 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 	NTSTATUS st = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
 
 	if (NT_SUCCESS(st)) {
-		st = gb_section_private_vm(target, base_addr, zero_bits, region_sz,
-					   alloc_type, protect, false);
+		if (target == gb_ps_system_process() && alloc_type == MEM_COMMIT && !zero_bits)
+			st = gb_section_commit_system(base_addr, region_sz, protect);
+		else
+			st = gb_section_private_vm(target, base_addr, zero_bits, region_sz,
+						   alloc_type, protect, false);
 		gb_ps_dereference(target);
 	}
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[session]: ZwAllocateVirtualMemory(system=%u fixed=%u kernel=%u size=%zu flags=%x prot=%x) -> %08x\n",
+				    target && target == gb_ps_system_process(),
+				    base_addr && *base_addr, base_addr && (unsigned long)*base_addr >= TASK_SIZE_MAX,
+				    region_sz ? (size_t)*region_sz : 0, alloc_type, protect, (u32)st);
 	gb_uac_restore_if_active();
 	return st;
 }
@@ -12650,6 +12658,9 @@ static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *
 	}
 	gb_ob_dereference(obj);
 done:
+	if (unlikely(gb_trace_session && !NT_SUCCESS(status)))
+		pr_info_ratelimited("glassbone[session]: ZwMapViewOfSection(fixed=%u size=%zu prot=%x) -> %08x\n",
+				    !!*base_addr, (size_t)*view_sz, prot, (u32)status);
 	gb_uac_restore_if_active();
 	return status;
 }
@@ -15417,7 +15428,12 @@ static PVOID NTAPI nt_MmGetSystemRoutineAddressEx(PUNICODE_STRING mod_name,
 
 static NTSTATUS NTAPI nt_MmMapViewInSystemSpace(PVOID sec, PVOID *mapped_base, PSIZE_T view_sz)
 {
-	return gb_section_map_system(sec, mapped_base, view_sz);
+	NTSTATUS st = gb_section_map_system(sec, mapped_base, view_sz);
+
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[session]: MmMapViewInSystemSpace(size=%zu) -> %08x\n",
+				    view_sz ? (size_t)*view_sz : 0, (u32)st);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_MmUnmapViewInSystemSpace(PVOID mapped_base)
@@ -16378,7 +16394,7 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 	(void)alloc_type;
 	st = gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
 				    sec_off, view_sz, prot);
-	if (unlikely(gb_trace_nt))
+	if (unlikely(gb_trace_nt || (gb_trace_session && !NT_SUCCESS(st))))
 		pr_info("glassbone[trace]: MmMapViewOfSection(target=%u session=%u size=%zu) -> 0x%08x\n",
 			proc ? (u32)(uintptr_t)gb_ps_process_id(proc) : 0,
 			proc ? gb_ps_process_session_id(proc) : 0,
