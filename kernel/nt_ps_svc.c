@@ -93,9 +93,10 @@
 #define GB_PROC_INFO_INSTRUMENTATION_CB  40U
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
-#define GB_PROC_INFO_PROTECTION          61U
 #define GB_PROC_INFO_MITIGATION_POLICY   52U
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
+#define GB_PROC_INFO_COMMAND_LINE        60U
+#define GB_PROC_INFO_PROTECTION          61U
 #define GB_PROC_INFO_SUBSYSTEM_PROCESS   68U
 #define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
 #define GB_PROC_INFO_SUBSYSTEM           75U
@@ -934,6 +935,194 @@ static NTSTATUS gb_ps_query_image_info(PEPROCESS proc, u64 buf_ptr, u32 buf_len,
 	return gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &info, sizeof(info));
 }
 
+/* x64 PEB -> RTL_USER_PROCESS_PARAMETERS -> CommandLine ABI offsets. */
+#define GB_PEB_PROCESS_PARAMETERS_OFF      0x20U
+#define GB_PROC_PARAMS_FLAGS_OFF           0x08U
+#define GB_PROC_PARAMS_COMMAND_LINE_OFF    0x70U
+#define GB_PROC_PARAMS_HDR_SIZE            0x80U
+#define GB_RTL_USER_PROC_PARAMS_NORMALIZED 0x00000001U
+
+struct gb_unicode_string64_u {
+	u16 length;
+	u16 maximum_length;
+	u32 _pad;
+	u64 buffer;
+};
+
+static_assert(sizeof(struct gb_unicode_string64_u) == 16);
+static_assert(sizeof(UNICODE_STRING) == 16);
+static_assert(offsetof(UNICODE_STRING, Buffer) == 8);
+
+/* Keep the 512-byte scratch name off the caller's stack frame. */
+static noinline bool gb_ps_is_registered_target(struct task_struct *task)
+{
+	char image[GLASSBONE_MAX_WIN_PATH];
+
+	return gb_nt_registered_image(task, image, sizeof(image));
+}
+
+/* Bounded chunked read from a pinned target process address space. */
+static NTSTATUS gb_ps_read_remote_exact(struct gb_ps_vm_target *target,
+					u64 remote_addr, void *dst, size_t len)
+{
+	size_t done = 0;
+
+	if (!len)
+		return STATUS_SUCCESS;
+	if (!remote_addr || remote_addr >= TASK_SIZE_MAX || len > TASK_SIZE_MAX - remote_addr)
+		return STATUS_PARTIAL_COPY;
+	while (done < len) {
+		size_t chunk = min_t(size_t, len - done, PAGE_SIZE);
+		int n = gb_ps_access_vm_target(target, (unsigned long)(remote_addr + done),
+					       (u8 *)dst + done, (int)chunk, false);
+
+		if (n <= 0)
+			return STATUS_PARTIAL_COPY;
+		done += (size_t)n;
+		if ((size_t)n < chunk)
+			return STATUS_PARTIAL_COPY;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* ProcessCommandLineInformation (class 60): read the live UTF-16LE counted
+ * CommandLine from the registered NT target's PEB->ProcessParameters, never
+ * from Linux /proc, host argv, or registration strings.
+ */
+static NTSTATUS gb_ps_query_command_line(PEPROCESS proc, ACCESS_MASK granted, bool need_deref,
+					 u64 buf_ptr, u32 buf_len, u64 ret_ptr)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	struct gb_ps_vm_target target;
+	struct gb_unicode_string64_u cmd;
+	UNICODE_STRING us;
+	u8 hdr[GB_PROC_PARAMS_HDR_SIZE];
+	u8 *out = NULL;
+	u64 peb, params_ptr_addr, params_addr = 0, cmd_addr = 0, user_end = 0;
+	u32 params_flags, needed = 0;
+	u16 out_max = 0;
+	NTSTATUS st;
+
+	if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED)) ||
+	    (!need_deref && proc != gb_ps_thread_process(gb_ps_current_thread())))
+		return STATUS_ACCESS_DENIED;
+	if (gb_ps_signaled(proc))
+		return STATUS_PROCESS_IS_TERMINATING;
+
+	st = gb_ps_get_vm_target(proc, &target);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	if (!gb_ps_is_registered_target(target.task)) {
+		st = STATUS_ACCESS_DENIED;
+		goto put_target;
+	}
+	peb = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb));
+	if (!peb) {
+		st = STATUS_ACCESS_DENIED;
+		goto put_target;
+	}
+	if (check_add_overflow(peb, (u64)GB_PEB_PROCESS_PARAMETERS_OFF, &params_ptr_addr)) {
+		st = STATUS_PARTIAL_COPY;
+		goto put_target;
+	}
+	st = gb_ps_read_remote_exact(&target, params_ptr_addr,
+				     &params_addr, sizeof(params_addr));
+	if (!NT_SUCCESS(st)) {
+		if (gb_ps_signaled(proc))
+			st = STATUS_PROCESS_IS_TERMINATING;
+		goto put_target;
+	}
+	if (!params_addr) {
+		st = STATUS_UNSUCCESSFUL;
+		goto put_target;
+	}
+	st = gb_ps_read_remote_exact(&target, params_addr, hdr, sizeof(hdr));
+	if (!NT_SUCCESS(st)) {
+		if (gb_ps_signaled(proc))
+			st = STATUS_PROCESS_IS_TERMINATING;
+		goto put_target;
+	}
+
+	memcpy(&params_flags, hdr + GB_PROC_PARAMS_FLAGS_OFF, sizeof(params_flags));
+	memcpy(&cmd, hdr + GB_PROC_PARAMS_COMMAND_LINE_OFF, sizeof(cmd));
+	if ((cmd.length & 1U) || cmd.length > cmd.maximum_length) {
+		st = STATUS_UNSUCCESSFUL;
+		goto put_target;
+	}
+	if (check_add_overflow(cmd.length, (u16)sizeof(WCHAR), &out_max) ||
+	    check_add_overflow((u32)sizeof(UNICODE_STRING), (u32)out_max, &needed)) {
+		st = STATUS_INTEGER_OVERFLOW;
+		goto put_target;
+	}
+	if (cmd.length > 0) {
+		if (!cmd.buffer) {
+			st = STATUS_UNSUCCESSFUL;
+			goto put_target;
+		}
+		if (params_flags & GB_RTL_USER_PROC_PARAMS_NORMALIZED) {
+			cmd_addr = cmd.buffer;
+		} else if (check_add_overflow(params_addr, cmd.buffer, &cmd_addr)) {
+			st = STATUS_PARTIAL_COPY;
+			goto put_target;
+		}
+	}
+
+	out = kvmalloc(needed, GFP_KERNEL_ACCOUNT);
+	if (!out) {
+		st = STATUS_NO_MEMORY;
+		goto put_target;
+	}
+	memset(out, 0, sizeof(UNICODE_STRING));
+	if (cmd.length > 0) {
+		st = gb_ps_read_remote_exact(&target, cmd_addr,
+					     out + sizeof(UNICODE_STRING), cmd.length);
+		if (!NT_SUCCESS(st)) {
+			if (gb_ps_signaled(proc))
+				st = STATUS_PROCESS_IS_TERMINATING;
+			goto put_target;
+		}
+	}
+	memset(out + sizeof(UNICODE_STRING) + cmd.length, 0, sizeof(WCHAR));
+	if (!gb_ps_is_registered_target(target.task)) {
+		st = gb_ps_signaled(proc) ? STATUS_PROCESS_IS_TERMINATING : STATUS_ACCESS_DENIED;
+		goto put_target;
+	}
+
+	/* Drop target task/mm pins before touching caller output memory. */
+	gb_ps_put_vm_target(&target);
+
+	if (buf_len >= needed &&
+	    (!buf_ptr || check_add_overflow(buf_ptr, (u64)buf_len - 1, &user_end) ||
+	     !access_ok((void __user *)(uintptr_t)buf_ptr, buf_len))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto free_out;
+	}
+	st = gb_ps_write_u32_user(ret_ptr, needed);
+	if (!NT_SUCCESS(st))
+		goto free_out;
+	if (buf_len < needed) {
+		st = STATUS_INFO_LENGTH_MISMATCH;
+		goto free_out;
+	}
+
+	memset(&us, 0, sizeof(us));
+	us.Length = cmd.length;
+	us.MaximumLength = out_max;
+	us.Buffer = (WCHAR *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING));
+	memcpy(out, &us, sizeof(us));
+
+	st = copy_to_user((void __user *)(uintptr_t)buf_ptr, out, needed) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	goto free_out;
+
+put_target:
+	gb_ps_put_vm_target(&target);
+free_out:
+	kvfree(out);
+	return st;
+}
+
 /* NtQueryInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 {
@@ -1233,6 +1422,10 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	case GB_PROC_INFO_IMAGE_INFO:
 		st = granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED) ?
 			gb_ps_query_image_info(proc, buf_ptr, buf_len, ret_ptr) : STATUS_ACCESS_DENIED;
+		break;
+	case GB_PROC_INFO_COMMAND_LINE:
+		st = gb_ps_query_command_line(proc, granted, need_deref,
+					      buf_ptr, buf_len, ret_ptr);
 		break;
 	case GB_PROC_INFO_PROTECTION: {
 		u8 prot;
@@ -2020,6 +2213,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		st = STATUS_SUCCESS;
 		break;
 	}
+	case GB_PROC_INFO_COMMAND_LINE:
 	case GB_PROC_INFO_MEMBERSHIP:
 	case GB_PROC_INFO_EFFECTIVE_IO_PRIORITY:
 	case GB_PROC_INFO_EFFECTIVE_PAGE_PRIORITY:

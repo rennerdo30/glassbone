@@ -1,0 +1,14 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtQueryInformationProcess
+    NtSetInformationProcess
+    NtOpenProcess
+    NtOpenThread
+    NtCreateThreadEx
+    NtQueryInformationThread
+    NtTerminateThread
+    NtDelayExecution
+    NtWaitForSingleObject
+    NtWriteFile
+    NtTerminateProcess
+    NtClose
