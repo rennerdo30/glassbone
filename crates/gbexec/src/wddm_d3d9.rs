@@ -6,7 +6,7 @@
 //! using the WDDM device interface.
 
 use crate::d3d9_shader::{CompiledShader, compile_d3d9_shader};
-use crate::runtime::{PROT_READ, PROT_WRITE, alloc_low32_pages};
+use crate::runtime::{PROT_READ, PROT_WRITE, alloc_low32_pages, munmap};
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use std::collections::HashMap;
@@ -15,8 +15,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const S_OK: u32 = 0;
+const E_NOTIMPL: u32 = 0x8000_4001;
+const E_FAIL: u32 = 0x8000_4005;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const E_OUTOFMEMORY: u32 = 0x8007_000E;
+const S_FALSE: u32 = 1;
+const GL_SAMPLES_PASSED: u32 = 0x8914;
+const GL_TIMESTAMP: u32 = 0x8E28;
+const GL_QUERY_RESULT: u32 = 0x8866;
+const GL_QUERY_RESULT_AVAILABLE: u32 = 0x8867;
 
 const RTLD_LAZY: c_int = 1;
 const RTLD_GLOBAL: c_int = 0x100;
@@ -90,7 +97,9 @@ const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
 
-const GL_BYTE: u32 = 0x1400;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+const GL_PACK_ROW_LENGTH: u32 = 0x0D02;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_SHORT: u32 = 0x1402;
 const GL_UNSIGNED_SHORT: u32 = 0x1403;
@@ -190,6 +199,10 @@ type FnGlClearDepth = unsafe extern "C" fn(f64);
 type FnGlClearStencil = unsafe extern "C" fn(i32);
 type FnGlClear = unsafe extern "C" fn(u32);
 type FnGlPixelStorei = unsafe extern "C" fn(u32, i32);
+type FnGlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+type FnGlCheckFramebufferStatus = unsafe extern "C" fn(u32) -> u32;
+type FnGlGetError = unsafe extern "C" fn() -> u32;
+type FnGlFlush = unsafe extern "C" fn();
 type FnGlGenTextures = unsafe extern "C" fn(i32, *mut u32);
 type FnGlDeleteTextures = unsafe extern "C" fn(i32, *const u32);
 type FnGlActiveTexture = unsafe extern "C" fn(u32);
@@ -264,6 +277,17 @@ struct GlBackend {
     clear_stencil: FnGlClearStencil,
     clear: FnGlClear,
     pixel_store_i: FnGlPixelStorei,
+    read_pixels: FnGlReadPixels,
+    check_fbo: FnGlCheckFramebufferStatus,
+    get_error: FnGlGetError,
+    flush: FnGlFlush,
+    gen_queries: unsafe extern "C" fn(i32, *mut u32),
+    delete_queries: unsafe extern "C" fn(i32, *const u32),
+    query_counter: unsafe extern "C" fn(u32, u32),
+    begin_query: unsafe extern "C" fn(u32, u32),
+    end_query: unsafe extern "C" fn(u32),
+    get_query: unsafe extern "C" fn(u32, u32, *mut u64),
+    occlusion_owner: Option<u32>,
     gen_textures: FnGlGenTextures,
     delete_textures: FnGlDeleteTextures,
     active_texture: FnGlActiveTexture,
@@ -333,6 +357,16 @@ struct GlBackend {
     fallback_ds_h: u32,
 }
 unsafe impl Send for GlBackend {}
+
+// The backend is shared, but EGL binds a context to one thread at a time.
+// Release it before giving up the state mutex or re-entering the runtime.
+struct CurrentGl(FnEglMakeCurrent, *mut c_void);
+
+impl Drop for CurrentGl {
+    fn drop(&mut self) {
+        unsafe { (self.0)(self.1, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) };
+    }
+}
 
 impl GlBackend {
     #[allow(clippy::missing_transmute_annotations)]
@@ -429,6 +463,33 @@ impl GlBackend {
             };
             eprintln!("[glassbone-d3d9] Mesa EGL/GL backend active: {rstr} / {vstr}");
 
+            let read_pixels = gl_sym("glReadPixels");
+            let check_fbo = gl_sym("glCheckFramebufferStatus");
+            let get_error = gl_sym("glGetError");
+            let flush = gl_sym("glFlush");
+            let gen_queries = gl_sym("glGenQueries");
+            let delete_queries = gl_sym("glDeleteQueries");
+            let query_counter = gl_sym("glQueryCounter");
+            let begin_query = gl_sym("glBeginQuery");
+            let end_query = gl_sym("glEndQuery");
+            let get_query = gl_sym("glGetQueryObjectui64v");
+            if [
+                read_pixels,
+                check_fbo,
+                get_error,
+                flush,
+                gen_queries,
+                delete_queries,
+                query_counter,
+                begin_query,
+                end_query,
+                get_query,
+            ]
+            .iter()
+            .any(|p| p.is_null())
+            {
+                return None;
+            }
             let mut be = Self {
                 dpy,
                 ctx,
@@ -443,6 +504,17 @@ impl GlBackend {
                 clear_stencil: core::mem::transmute(gl_sym("glClearStencil")),
                 clear: core::mem::transmute(gl_sym("glClear")),
                 pixel_store_i: core::mem::transmute(gl_sym("glPixelStorei")),
+                read_pixels: core::mem::transmute(read_pixels),
+                check_fbo: core::mem::transmute(check_fbo),
+                get_error: core::mem::transmute(get_error),
+                flush: core::mem::transmute(flush),
+                gen_queries: core::mem::transmute(gen_queries),
+                delete_queries: core::mem::transmute(delete_queries),
+                query_counter: core::mem::transmute(query_counter),
+                begin_query: core::mem::transmute(begin_query),
+                end_query: core::mem::transmute(end_query),
+                get_query: core::mem::transmute(get_query),
+                occlusion_owner: None,
                 gen_textures: core::mem::transmute(gl_sym("glGenTextures")),
                 delete_textures: core::mem::transmute(gl_sym("glDeleteTextures")),
                 active_texture: core::mem::transmute(gl_sym("glActiveTexture")),
@@ -559,9 +631,79 @@ impl GlBackend {
         }
     }
 
-    fn ensure_current(&self) {
+    fn acquire(&self) -> Result<CurrentGl, u32> {
+        if unsafe { (self.make_current)(self.dpy, self.surf, self.surf, self.ctx) } == 0 {
+            return Err(E_FAIL);
+        }
+        Ok(CurrentGl(self.make_current, self.dpy))
+    }
+
+    fn read_back(
+        &self,
+        texture: u32,
+        layout: BlitLayout,
+        pixels: &mut Vec<u32>,
+    ) -> Result<(), u32> {
+        let _current = self.acquire()?;
+        let len = (layout.bytes / 4) as usize;
+        pixels
+            .try_reserve(len.saturating_sub(pixels.len()))
+            .map_err(|_| E_OUTOFMEMORY)?;
+        pixels.resize(len, 0);
         unsafe {
-            (self.make_current)(self.dpy, self.surf, self.surf, self.ctx);
+            (self.bind_fbo)(GL_READ_FRAMEBUFFER, self.read_fbo);
+            (self.fbo_tex_2d)(
+                GL_READ_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                texture,
+                0,
+            );
+            let complete = (self.check_fbo)(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if complete {
+                // The D3D9 vertex shader already inverts Y. Row zero in GL
+                // storage is the top of the D3D render target.
+                (self.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+                (self.pixel_store_i)(GL_PACK_ROW_LENGTH, 0);
+                (self.read_pixels)(
+                    0,
+                    0,
+                    layout.width as i32,
+                    layout.height as i32,
+                    GL_BGRA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr().cast(),
+                );
+            }
+            (self.fbo_tex_2d)(
+                GL_READ_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                0,
+                0,
+            );
+            (self.bind_fbo)(GL_READ_FRAMEBUFFER, self.work_fbo);
+            if (self.get_error)() != 0 || !complete {
+                return Err(E_FAIL);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_objects(&self, res: &mut D3dResource) {
+        unsafe {
+            if res.gl_tex != 0 {
+                (self.delete_textures)(1, &res.gl_tex);
+                res.gl_tex = 0;
+            }
+            if res.gl_buf != 0 {
+                (self.delete_buffers)(1, &res.gl_buf);
+                res.gl_buf = 0;
+            }
+            if res.gl_rbo != 0 {
+                (self.delete_rbos)(1, &res.gl_rbo);
+                res.gl_rbo = 0;
+            }
         }
     }
 
@@ -627,10 +769,277 @@ impl GlBackend {
     }
 }
 
+/* ---------------- x86 Direct3D runtime callbacks ---------------- */
+
+// All nested pointers in a WoW64 DDI packet must be real 32-bit addresses.
+// Keep ownership separate from D3D-supplied system memory, which is borrowed.
+struct Low32 {
+    va: u32,
+    bytes: usize,
+}
+
+impl Low32 {
+    fn new(len: usize) -> Result<Self, u32> {
+        if !(1..=0x7e00_0000).contains(&len) {
+            return Err(E_OUTOFMEMORY);
+        }
+        let bytes = len.next_multiple_of(0x10000);
+        let p = alloc_low32_pages(bytes, 0, PROT_READ | PROT_WRITE).ok_or(E_OUTOFMEMORY)?;
+        Ok(Self {
+            va: p as u32,
+            bytes,
+        })
+    }
+}
+
+impl Drop for Low32 {
+    fn drop(&mut self) {
+        unsafe { munmap(self.va as *mut c_void, self.bytes) };
+    }
+}
+
+// Public D3DDDI_DEVICECALLBACKS indices. The runtime owns these addresses and
+// the incoming hDevice. Never use our outgoing driver handle for a callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cb {
+    Allocate = 0,
+    Deallocate = 1,
+    Present = 5,
+    Lock = 7,
+    Unlock = 8,
+    CreateContext = 14,
+    DestroyContext = 15,
+}
+
+trait Runtime32 {
+    fn invoke(&mut self, cb: Cb, packet: u32) -> u32;
+}
+
+struct D3d9Runtime {
+    device: u32,
+    table: [u32; 16],
+}
+
+impl D3d9Runtime {
+    fn new(device: u32, table: [u32; 16]) -> Result<Self, u32> {
+        let required = [
+            Cb::Allocate,
+            Cb::Deallocate,
+            Cb::Present,
+            Cb::Lock,
+            Cb::Unlock,
+            Cb::CreateContext,
+            Cb::DestroyContext,
+        ];
+        if device == 0
+            || !required
+                .iter()
+                .all(|cb| crate::nt_syscalls::is_wow64_d3d9_runtime_code(table[*cb as usize]))
+        {
+            return Err(E_INVALIDARG);
+        }
+        Ok(Self { device, table })
+    }
+}
+
+impl Runtime32 for D3d9Runtime {
+    fn invoke(&mut self, cb: Cb, packet: u32) -> u32 {
+        let target = self.table[cb as usize];
+        if !crate::nt_syscalls::is_wow64_d3d9_runtime_code(target) {
+            return E_FAIL;
+        }
+        // The mode switch restores the saved host RSP, so stdcall can pop
+        // exactly its two arguments. The two unused stack slots stay zero.
+        crate::wow64_bridge::call_win32_stdcall4(target, self.device, packet, 0, 0) as u32
+    }
+}
+
+#[derive(Default)]
+struct FrameAllocation {
+    handle: u32,
+    layout: Option<BlitLayout>,
+    locked: bool,
+}
+
+struct Presenter<R> {
+    runtime: R,
+    packet: Low32,
+    context: u32,
+    accepted: u64,
+}
+
+impl<R: Runtime32> Presenter<R> {
+    // D3DDDIARG_CREATEDEVICE requires a context before publishing hDevice.
+    fn open(runtime: R) -> Result<Self, u32> {
+        let mut this = Self {
+            runtime,
+            packet: Low32::new(4096)?,
+            context: 0,
+            accepted: 0,
+        };
+        let mut cc = [0; 14]; // D3DDDICB_CREATECONTEXT, including CommandBuffer VA
+        cc[1] = 1; // first engine of node 0
+        this.call(Cb::CreateContext, &mut cc)?;
+        if cc[5] == 0 {
+            return Err(E_FAIL);
+        }
+        this.context = cc[5];
+        Ok(this)
+    }
+
+    // DDI structures here consist of x86 DWORDs, including pointers. A single
+    // low allocation holds each packet along with its nested arrays. No Rust
+    // reference into the packet survives the call back into Windows.
+    fn call<const N: usize>(&mut self, cb: Cb, data: &mut [u32; N]) -> Result<(), u32> {
+        const {
+            assert!(N <= 1024);
+        }
+        let p = self.packet.va as *mut u32;
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p, N) };
+        let hr = self.runtime.invoke(cb, self.packet.va);
+        if hr != S_OK {
+            return Err(hr);
+        }
+        unsafe { ptr::copy_nonoverlapping(p, data.as_mut_ptr(), N) };
+        Ok(())
+    }
+
+    fn allocate(&mut self, layout: BlitLayout) -> Result<u32, u32> {
+        // D3DDDICB_ALLOCATE + D3DDDI_ALLOCATIONINFO + Glassbone KMD data.
+        // This is a private, unshared staging allocation tied to the device.
+        let mut alloc = [0; 17];
+        alloc[4] = 1;
+        alloc[5] = self.packet.va + 6 * 4;
+        alloc[8] = self.packet.va + 12 * 4;
+        alloc[9] = 20;
+        alloc[12..].copy_from_slice(&[
+            0x4742_414c,
+            layout.bytes,
+            layout.width,
+            layout.height,
+            layout.pitch,
+        ]);
+        self.call(Cb::Allocate, &mut alloc)?;
+        if alloc[6] == 0 {
+            return Err(E_FAIL);
+        }
+        Ok(alloc[6])
+    }
+
+    fn unlock(&mut self, alloc: &mut FrameAllocation) -> Result<(), u32> {
+        if alloc.locked {
+            let mut unlock = [1, self.packet.va + 8, alloc.handle];
+            self.call(Cb::Unlock, &mut unlock)?;
+            alloc.locked = false;
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        alloc: &mut FrameAllocation,
+        layout: BlitLayout,
+        pixels: &[u32],
+    ) -> Result<(), u32> {
+        if self.context == 0 || core::mem::size_of_val(pixels) != layout.bytes as usize {
+            return Err(E_INVALIDARG);
+        }
+        // An allocation belongs to one immutable subresource. Even equal
+        // byte counts can have different pitches and dimensions.
+        if alloc.handle != 0 && alloc.layout != Some(layout) {
+            return Err(E_INVALIDARG);
+        }
+        // Retain ownership across failed callbacks. A failed unlock must
+        // complete before another lock or deallocation can be issued.
+        self.unlock(alloc)?;
+        if alloc.handle == 0 {
+            alloc.handle = self.allocate(layout)?;
+            alloc.layout = Some(layout);
+        }
+        let mut lock = [0; 8]; // D3DDDICB_LOCK
+        lock[0] = alloc.handle;
+        lock[5] = 0x12; // WriteOnly | LockEntire, synchronized, no discard
+        self.call(Cb::Lock, &mut lock)?;
+        alloc.locked = true;
+        if lock[0] != 0 {
+            alloc.handle = lock[0];
+        }
+        let dst = lock[4];
+        let valid = lock[0] != 0 && dst >= 0x10000 && dst.checked_add(layout.bytes).is_some();
+        if valid {
+            // The validated runtime owns the mapping for this allocation
+            // between a successful LockCb and its matching UnlockCb.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    pixels.as_ptr().cast::<u8>(),
+                    dst as *mut u8,
+                    layout.bytes as usize,
+                )
+            };
+        }
+        self.unlock(alloc)?;
+        if !valid {
+            return Err(E_FAIL);
+        }
+
+        // D3DDDICB_PRESENT: no explicit destination for a windowed blit,
+        // no additional broadcast contexts, no interval override.
+        let mut present = [0; 75];
+        present[0] = alloc.handle;
+        present[2] = self.context;
+        self.call(Cb::Present, &mut present)?;
+        self.accepted += 1;
+        Ok(())
+    }
+
+    fn free(&mut self, alloc: &mut FrameAllocation) -> Result<(), u32> {
+        self.unlock(alloc)?;
+        if alloc.handle != 0 {
+            let mut free = [0, 1, self.packet.va + 12, alloc.handle];
+            self.call(Cb::Deallocate, &mut free)?;
+            alloc.handle = 0;
+            alloc.layout = None;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), u32> {
+        if self.context != 0 {
+            self.call(Cb::DestroyContext, &mut [self.context])?;
+            self.context = 0;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlitLayout {
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bytes: u32,
+}
+
+impl BlitLayout {
+    fn new(width: u32, height: u32) -> Result<Self, u32> {
+        if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+            return Err(E_INVALIDARG);
+        }
+        let pitch = width * 4;
+        Ok(Self {
+            width,
+            height,
+            pitch,
+            bytes: pitch * height,
+        })
+    }
+}
+
 /* ---------------- D3D9 Resource / Pipeline State Structures ---------------- */
 
-#[derive(Clone)]
 struct SubResource {
+    owned: Option<Low32>,
+    frame: FrameAllocation,
     width: u32,
     height: u32,
     pitch: u32,
@@ -639,8 +1048,8 @@ struct SubResource {
     cpu_va: u32,
 }
 
-#[derive(Clone)]
 struct D3dResource {
+    can_present: bool,
     format: u32,
     subs: Vec<SubResource>,
     gl_tex: u32,
@@ -684,7 +1093,115 @@ struct LinkedProgram {
     samplers: Vec<(u32, u8, i32)>,
 }
 
+// D3DDDIQUERYTYPE_EVENT through TIMESTAMPFREQ, advertised by the adapter.
+// All results are asynchronous. A timestamp marker also acts as an event
+// fence because GL records it only after earlier commands have completed.
+struct GpuQuery {
+    kind: u32,
+    ids: [u32; 2],
+    active: bool,
+    issued: bool,
+}
+
+impl GpuQuery {
+    fn create(gl: &GlBackend, kind: u32) -> Result<Self, u32> {
+        if !(8..=12).contains(&kind) {
+            return Err(E_NOTIMPL);
+        }
+        let mut ids = [0; 2];
+        unsafe { (gl.gen_queries)(2, ids.as_mut_ptr()) };
+        if ids.contains(&0) || unsafe { (gl.get_error)() } != 0 {
+            unsafe { (gl.delete_queries)(2, ids.as_ptr()) };
+            return Err(E_FAIL);
+        }
+        Ok(Self {
+            kind,
+            ids,
+            active: false,
+            issued: false,
+        })
+    }
+
+    fn issue(&mut self, gl: &mut GlBackend, device: u32, flags: u32) -> u32 {
+        if flags == 0 {
+            return S_OK;
+        }
+        if unsafe { (gl.get_error)() } != 0 {
+            return E_FAIL;
+        }
+        unsafe {
+            match (self.kind, flags, self.active) {
+                (9, 1, false) => {
+                    if gl.occlusion_owner.is_some() {
+                        return E_NOTIMPL;
+                    }
+                    (gl.begin_query)(GL_SAMPLES_PASSED, self.ids[0]);
+                }
+                (9, 2, true) => (gl.end_query)(GL_SAMPLES_PASSED),
+                (11, 1, false) => (gl.query_counter)(self.ids[1], GL_TIMESTAMP),
+                (11, 2, true) | (8 | 10 | 12, 2, false) => {
+                    (gl.query_counter)(self.ids[0], GL_TIMESTAMP)
+                }
+                _ => return E_INVALIDARG,
+            }
+            if (gl.get_error)() != 0 {
+                return E_FAIL;
+            }
+        }
+        self.active = flags == 1;
+        self.issued = flags == 2;
+        if self.kind == 9 {
+            gl.occlusion_owner = self.active.then_some(device);
+        }
+        S_OK
+    }
+
+    fn data(&self, gl: &GlBackend) -> Result<u64, u32> {
+        if !self.issued {
+            return Err(S_FALSE);
+        }
+        let read = |id| -> Result<u64, u32> {
+            let mut value = 0;
+            unsafe {
+                (gl.get_query)(id, GL_QUERY_RESULT_AVAILABLE, &mut value);
+                if (gl.get_error)() != 0 {
+                    return Err(E_FAIL);
+                }
+                if value == 0 {
+                    return Err(S_FALSE);
+                }
+                (gl.get_query)(id, GL_QUERY_RESULT, &mut value);
+                if (gl.get_error)() != 0 {
+                    return Err(E_FAIL);
+                }
+            }
+            Ok(value)
+        };
+        let result = read(self.ids[0])?;
+        Ok(match self.kind {
+            8 => 1, // event fence is signaled
+            9 => result.min(u32::MAX.into()),
+            10 => result,
+            11 => u64::from(result < read(self.ids[1])?),
+            12 => 1_000_000_000, // GL_TIMESTAMP is measured in nanoseconds
+            _ => return Err(E_NOTIMPL),
+        })
+    }
+
+    fn destroy(self, gl: &mut GlBackend) {
+        unsafe {
+            if self.kind == 9 && self.active {
+                (gl.end_query)(GL_SAMPLES_PASSED);
+                gl.occlusion_owner = None;
+            }
+            (gl.delete_queries)(2, self.ids.as_ptr());
+        }
+    }
+}
+
 struct D3dDevice {
+    presenter: Presenter<D3d9Runtime>,
+    readback: Vec<u32>,
     rt_handles: [u32; 4],
     ds_handle: u32,
     vp: (u32, u32, u32, u32),
@@ -710,14 +1227,14 @@ struct D3dDevice {
     vshaders: HashMap<u32, CompiledShader>,
     pshaders: HashMap<u32, CompiledShader>,
     programs: HashMap<(u32, u32), Option<LinkedProgram>>,
-    queries: HashMap<u32, u32>,
+    queries: HashMap<u32, GpuQuery>,
     draw_calls: u64,
     clear_calls: u64,
     shader_err_count: u32,
 }
 
 impl D3dDevice {
-    fn new() -> Self {
+    fn new(presenter: Presenter<D3d9Runtime>) -> Self {
         let mut rs = HashMap::new();
         rs.insert(7, 1); // ZENABLE = TRUE
         rs.insert(14, 1); // ZWRITEENABLE = TRUE
@@ -729,6 +1246,8 @@ impl D3dDevice {
         rs.insert(168, 0xF); // COLORWRITEENABLE = RGBA
         rs.insert(8, 3); // FILLMODE = SOLID
         Self {
+            presenter,
+            readback: Vec::new(),
             rt_handles: [0; 4],
             ds_handle: 0,
             vp: (0, 0, 1024, 768),
@@ -759,6 +1278,117 @@ impl D3dDevice {
             clear_calls: 0,
             shader_err_count: 0,
         }
+    }
+
+    fn present(&mut self, args: [u32; 6]) -> Result<(), u32> {
+        let [
+            source,
+            index,
+            destination,
+            destination_index,
+            flags,
+            _interval,
+        ] = args;
+        // Windowed, non-broadcast Blt only. ColorFill and Flip have different
+        // allocation semantics. A specified destination requires its own
+        // kernel allocation and cannot be treated as the desktop.
+        if flags != 1 || destination != 0 || source == 0 {
+            return Err(E_NOTIMPL);
+        }
+        if destination_index != 0 {
+            return Err(E_INVALIDARG);
+        }
+        let res = self.resources.get_mut(&source).ok_or(E_INVALIDARG)?;
+        let sub = res.subs.get_mut(index as usize).ok_or(E_INVALIDARG)?;
+        if !res.can_present || index != 0 {
+            return Err(E_NOTIMPL);
+        }
+        if res.gl_tex == 0 || res.dirty {
+            return Err(E_FAIL);
+        }
+        let layout = BlitLayout::new(sub.width, sub.height)?;
+        with_d3d9(|st| {
+            st.gl
+                .as_ref()
+                .ok_or(E_FAIL)?
+                .read_back(res.gl_tex, layout, &mut self.readback)
+        })?;
+        if res.format == 22 {
+            // X8R8G8B8 has no alpha channel.
+            for pixel in &mut self.readback {
+                *pixel |= 0xff00_0000;
+            }
+        }
+        self.presenter
+            .submit(&mut sub.frame, layout, &self.readback)?;
+        if self.presenter.accepted <= 3 || self.presenter.accepted.is_multiple_of(120) {
+            eprintln!(
+                "[glassbone-d3d9] WDDM Present accepted #{} ({}x{}, draws={}, clears={})",
+                self.presenter.accepted,
+                layout.width,
+                layout.height,
+                self.draw_calls,
+                self.clear_calls
+            );
+        }
+        Ok(())
+    }
+
+    fn destroy_resource(&mut self, handle: u32) -> Result<(), u32> {
+        let res = self.resources.get_mut(&handle).ok_or(E_INVALIDARG)?;
+        for sub in &mut res.subs {
+            self.presenter.free(&mut sub.frame)?;
+        }
+        with_d3d9(|st| {
+            let gl = st.gl.as_ref().ok_or(E_FAIL)?;
+            let _current = gl.acquire()?;
+            gl.delete_objects(res);
+            Ok::<_, u32>(())
+        })?;
+        self.resources.remove(&handle);
+        for rt in &mut self.rt_handles {
+            if *rt == handle {
+                *rt = 0;
+            }
+        }
+        if self.ds_handle == handle {
+            self.ds_handle = 0;
+        }
+        self.textures.retain(|_, res| *res != handle);
+        for stream in &mut self.streams {
+            if stream.h_vb == handle {
+                *stream = StreamBinding::default();
+            }
+        }
+        if self.ib_handle == handle {
+            self.ib_handle = 0;
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self) -> Result<(), u32> {
+        for res in self.resources.values_mut() {
+            for sub in &mut res.subs {
+                self.presenter.free(&mut sub.frame)?;
+            }
+        }
+        with_d3d9(|st| {
+            let gl = st.gl.as_mut().ok_or(E_FAIL)?;
+            let _current = gl.acquire()?;
+            for (_, query) in self.queries.drain() {
+                query.destroy(gl);
+            }
+            for res in self.resources.values_mut() {
+                gl.delete_objects(res);
+            }
+            for (_, lp) in self.programs.drain() {
+                if let Some(lp) = lp {
+                    unsafe { (gl.delete_program)(lp.prog) };
+                }
+            }
+            Ok::<_, u32>(())
+        })?;
+        self.presenter.close()
     }
 
     fn rs(&self, id: u32, default: u32) -> u32 {
@@ -1082,7 +1712,6 @@ fn sync_gl_buffer(gl: &GlBackend, res: &mut D3dResource, target: u32) {
 }
 
 fn bind_active_fbo(gl: &mut GlBackend, dev: &mut D3dDevice) -> (u32, u32) {
-    gl.ensure_current();
     let rt0 = dev.rt_handles[0];
     let ds = dev.ds_handle;
 
@@ -1125,15 +1754,13 @@ fn bind_active_fbo(gl: &mut GlBackend, dev: &mut D3dDevice) -> (u32, u32) {
 
     unsafe {
         (gl.bind_fbo)(GL_FRAMEBUFFER, gl.work_fbo);
-        if color_tex != 0 {
-            (gl.fbo_tex_2d)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                color_tex,
-                0,
-            );
-        }
+        (gl.fbo_tex_2d)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            color_tex,
+            0,
+        );
         (gl.fbo_rbo)(
             GL_FRAMEBUFFER,
             GL_DEPTH_STENCIL_ATTACHMENT,
@@ -1683,49 +2310,125 @@ pub unsafe fn umd_create_device_32(
     args: *const u32,
     alloc_dev_cb: impl Fn(&str, u8, u16) -> u32,
 ) -> u64 {
-    let p = unsafe { *args.add(1) as usize } as *mut u8;
+    if args.is_null() {
+        return E_INVALIDARG as u64;
+    }
+    let p = unsafe { *args.add(1) } as *mut u32;
     if p.is_null() {
         return E_INVALIDARG as u64;
     }
-    let funcs_va = unsafe { *(p.add(40) as *const u32) };
-    let hdev = alloc_handle();
-    with_d3d9(|st| {
+    let device = unsafe { *p };
+    let callbacks = unsafe { *p.add(3) };
+    let funcs_va = unsafe { *p.add(10) };
+    if callbacks < 0x10000
+        || callbacks.checked_add(64).is_none()
+        || funcs_va < 0x10000
+        || funcs_va
+            .checked_add((DEVICE_SLOTS.len() * 4) as u32)
+            .is_none()
+    {
+        return E_INVALIDARG as u64;
+    }
+    let table = unsafe { ptr::read_unaligned(callbacks as *const [u32; 16]) };
+    let runtime = match D3d9Runtime::new(device, table) {
+        Ok(runtime) => runtime,
+        Err(hr) => return hr as u64,
+    };
+    let setup = with_d3d9(|st| {
+        let _current = ensure_gl(st).ok_or(E_FAIL)?.acquire()?;
         if !st.stubs_ready {
             for (slot, &(name, ab)) in DEVICE_SLOTS.iter().enumerate() {
-                if ab > 0 {
+                if ab > 0 && st.dev_stubs[slot] == 0 {
                     let full = format!("glassbone_umd32!{name}");
                     st.dev_stubs[slot] = alloc_dev_cb(&full, slot as u8, ab);
+                    if st.dev_stubs[slot] == 0 {
+                        return Err(E_OUTOFMEMORY);
+                    }
                 }
             }
             st.stubs_ready = true;
         }
-        if funcs_va != 0 {
-            let dst = funcs_va as *mut u32;
-            for (slot, &stub_va) in st.dev_stubs.iter().enumerate() {
-                if stub_va != 0 {
-                    unsafe { *dst.add(slot) = stub_va };
-                }
+        Ok(())
+    });
+    if let Err(hr) = setup {
+        return hr as u64;
+    }
+    // Never hold UMD_D3D9 while entering the Windows runtime.
+    let presenter = match Presenter::open(runtime) {
+        Ok(presenter) => presenter,
+        Err(hr) => return hr as u64,
+    };
+    let hdev = alloc_handle();
+    with_d3d9(|st| {
+        let dst = funcs_va as *mut u32;
+        for (slot, &stub_va) in st.dev_stubs.iter().enumerate() {
+            if stub_va != 0 {
+                unsafe { ptr::write_unaligned(dst.add(slot), stub_va) };
             }
         }
-        st.devices.insert(hdev, D3dDevice::new());
-        let _ = ensure_gl(st);
+        st.devices.insert(hdev, D3dDevice::new(presenter));
     });
-
-    unsafe {
-        ptr::copy_nonoverlapping(hdev.to_le_bytes().as_ptr(), p, 4);
-    }
+    unsafe { *p = hdev };
     eprintln!("[glassbone-d3d9] CreateDevice -> hDevice=0x{hdev:x}");
     S_OK as u64
 }
 
 /// Dispatch a 32-bit `D3DDDI_DEVICEFUNCS` callback (`slot` = 0..98).
 pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
-    let hdev = unsafe { *args };
-    let a1 = unsafe { *args.add(1) };
-    let a2 = unsafe { *args.add(2) };
-    let a3 = unsafe { *args.add(3) };
+    let Some(&(_, bytes)) = DEVICE_SLOTS.get(slot as usize) else {
+        return E_INVALIDARG as u64;
+    };
+    if args.is_null() || bytes < 4 {
+        return E_INVALIDARG as u64;
+    }
+    let params = unsafe { core::slice::from_raw_parts(args, usize::from(bytes / 4)) };
+    let hdev = params[0];
+    let a1 = params.get(1).copied().unwrap_or(0);
+    let a2 = params.get(2).copied().unwrap_or(0);
+    let a3 = params.get(3).copied().unwrap_or(0);
+
+    if matches!(slot, 38 | 40 | 91) {
+        // Temporarily detach this device. Reentrant DDIs cannot mutate or
+        // destroy its resources while a callback is running, and other
+        // devices can continue using the backend.
+        let Some(mut dev) = with_d3d9(|st| st.devices.remove(&hdev)) else {
+            return E_INVALIDARG as u64;
+        };
+        let result = match slot {
+            38 => dev.destroy_resource(a1),
+            40 if a1 < 0x10000 || a1.checked_add(24).is_none() => Err(E_INVALIDARG),
+            40 => dev.present(unsafe { ptr::read_unaligned(a1 as *const [u32; 6]) }),
+            _ => dev.destroy(),
+        };
+        if slot != 91 || result.is_err() {
+            with_d3d9(|st| st.devices.insert(hdev, dev));
+        }
+        return result.err().unwrap_or(S_OK) as u64;
+    }
 
     with_d3d9(|st| {
+        if !st.devices.contains_key(&hdev) {
+            return E_INVALIDARG as u64;
+        }
+        // GL_SAMPLES_PASSED is scoped to the shared GL context. Never count
+        // another device's draws toward this device's occlusion result.
+        if matches!(slot, 10 | 11 | 14 | 15)
+            && st
+                .gl
+                .as_ref()
+                .and_then(|gl| gl.occlusion_owner)
+                .is_some_and(|owner| owner != hdev)
+        {
+            return E_NOTIMPL as u64;
+        }
+        let _current = if matches!(slot, 10 | 11 | 14 | 15 | 21 | 41 | 55 | 58..=61 | 64) {
+            match st.gl.as_ref().ok_or(E_FAIL).and_then(GlBackend::acquire) {
+                Ok(current) => Some(current),
+                Err(hr) => return hr as u64,
+            }
+        } else {
+            None
+        };
         let hr: u32 = match slot {
             // 0: SetRenderState
             0 => {
@@ -1964,8 +2667,11 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                     let src_t = unsafe { *p.add(6) } as i32;
                     let src_r = unsafe { *p.add(7) } as i32;
                     let src_b = unsafe { *p.add(8) } as i32;
-                    let src_copy = dev.resources.get(&h_src).cloned();
-                    if let (Some(src), Some(dst)) = (src_copy, dev.resources.get_mut(&h_dst)) {
+                    if h_src == h_dst {
+                        return E_INVALIDARG as u64;
+                    }
+                    if let [Some(src), Some(dst)] = dev.resources.get_disjoint_mut([&h_src, &h_dst])
+                    {
                         let full = (dst_x == 0 && dst_y == 0 && src_l == 0 && src_t == 0)
                             && ((src_r == 0 && src_b == 0)
                                 || src.subs.first().is_some_and(|s| {
@@ -2145,12 +2851,9 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                         .and_then(|r| r.subs.get_mut(sub_idx))
                         .and_then(|s| {
                             if s.cpu_va == 0 {
-                                let ptr = alloc_low32_pages(
-                                    s.byte_size.max(64),
-                                    0,
-                                    PROT_READ | PROT_WRITE,
-                                )?;
-                                s.cpu_va = ptr as u32;
+                                let mem = Low32::new(s.byte_size).ok()?;
+                                s.cpu_va = mem.va;
+                                s.owned = Some(mem);
                             }
                             Some((s.cpu_va, s.pitch, s.slice_pitch))
                         })
@@ -2184,30 +2887,41 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                     return E_INVALIDARG as u64;
                 }
                 let fmt = unsafe { *(p as *const u32) };
+                let multisample = unsafe { *(p.add(8) as *const u32) };
                 let surf_list_va = unsafe { *(p.add(16) as *const u32) };
                 let surf_count = unsafe { *(p.add(20) as *const u32) } as usize;
                 let flags = unsafe { *(p.add(48) as *const u32) };
+                if surf_count == 0
+                    || surf_count > 4096
+                    || surf_list_va < 0x10000
+                    || surf_list_va.checked_add((surf_count * 24) as u32).is_none()
+                {
+                    return E_INVALIDARG as u64;
+                }
+                if flags & (0x800 | 0xc000_0000) != 0 {
+                    // Shared or protected resources require a runtime resource
+                    // handle and cannot use a private device allocation.
+                    return E_NOTIMPL as u64;
+                }
                 let is_rt = (flags & 0x0000_8001) != 0; // RenderTarget | Primary
                 let is_ds = (flags & 0x0000_0002) != 0; // ZBuffer
                 let is_cube = (flags & 0x0002_0000) != 0; // CubeMap
 
-                let mut subs = Vec::with_capacity(surf_count.max(1));
+                let is_buffer = flags & 0x0018_0000 != 0 || matches!(fmt, 100..=102);
+                let mut subs = Vec::with_capacity(surf_count);
                 for i in 0..surf_count {
                     let sp = (surf_list_va as usize + i * 24) as *const u32;
-                    let (w, h, d, sys_ptr, sys_pitch, sys_slice) = if surf_list_va != 0 {
-                        unsafe {
-                            (
-                                *sp,
-                                *sp.add(1),
-                                *sp.add(2),
-                                *sp.add(3),
-                                *sp.add(4),
-                                *sp.add(5),
-                            )
-                        }
-                    } else {
-                        (1, 1, 1, 0, 0, 0)
-                    };
+                    let [w, h, d, sys_ptr, sys_pitch, sys_slice] =
+                        unsafe { ptr::read_unaligned(sp.cast::<[u32; 6]>()) };
+                    if w == 0
+                        || (!is_buffer
+                            && (!(1..=16384).contains(&h)
+                                || w > 16384
+                                || d > 2048
+                                || (w as u64) * (h as u64) * 16 > u32::MAX as u64))
+                    {
+                        return E_INVALIDARG as u64;
+                    }
                     let (calc_pitch, calc_slice, byte_size) =
                         calc_surface_layout(fmt, w, h, d, flags);
                     let pitch = if sys_pitch != 0 {
@@ -2220,26 +2934,29 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                     } else {
                         calc_slice
                     };
-                    let alloc_bytes = byte_size
-                        .max((slice as usize) * (d.max(1) as usize))
-                        .max(64);
-                    let cpu_va = if sys_ptr != 0 {
-                        sys_ptr
-                    } else if is_rt || is_ds {
-                        0 // GPU-backed FBO/RBO (allocate CPU shadow lazily only if locked)
-                    } else {
-                        match alloc_low32_pages(alloc_bytes, 0, PROT_READ | PROT_WRITE) {
-                            Some(ptr) => ptr as u32,
-                            None => return E_OUTOFMEMORY as u64,
+                    let alloc_bytes = byte_size.max((slice as usize) * (d.max(1) as usize));
+                    if alloc_bytes > 0x7e00_0000
+                        || (sys_ptr != 0 && sys_ptr.checked_add(alloc_bytes as u32).is_none())
+                    {
+                        return E_INVALIDARG as u64;
+                    }
+                    let owned = if sys_ptr == 0 && !is_rt && !is_ds {
+                        match Low32::new(alloc_bytes) {
+                            Ok(mem) => Some(mem),
+                            Err(hr) => return hr as u64,
                         }
+                    } else {
+                        None
                     };
                     subs.push(SubResource {
+                        cpu_va: owned.as_ref().map_or(sys_ptr, |mem| mem.va),
+                        owned,
+                        frame: FrameAllocation::default(),
                         width: w,
                         height: h,
                         pitch,
                         slice_pitch: slice,
                         byte_size: alloc_bytes,
-                        cpu_va,
                     });
                 }
 
@@ -2248,6 +2965,15 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                     dev.resources.insert(
                         hres,
                         D3dResource {
+                            can_present: is_rt
+                                && !is_ds
+                                && !is_cube
+                                && !is_buffer
+                                && flags & (0x8000 | 0x40000) == 0
+                                && matches!(fmt, 21 | 22)
+                                && multisample == 0
+                                && subs.len() == 1
+                                && subs[0].cpu_va == 0,
                             format: fmt,
                             subs,
                             gl_tex: 0,
@@ -2264,31 +2990,17 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                 }
                 S_OK
             }
-            // 38: DestroyResource
-            38 => {
-                let removed = st
-                    .devices
-                    .get_mut(&hdev)
-                    .and_then(|dev| dev.resources.remove(&a1));
-                if let (Some(res), Some(gl)) = (removed, st.gl.as_ref()) {
-                    gl.ensure_current();
-                    unsafe {
-                        if res.gl_tex != 0 {
-                            (gl.delete_textures)(1, &res.gl_tex);
-                        }
-                        if res.gl_buf != 0 {
-                            (gl.delete_buffers)(1, &res.gl_buf);
-                        }
-                        if res.gl_rbo != 0 {
-                            (gl.delete_rbos)(1, &res.gl_rbo);
-                        }
-                    }
+            // 41: Flush. Rendering is immediate in Mesa. No WDDM command
+            // buffers are queued by this driver.
+            41 => {
+                let Some(gl) = st.gl.as_ref() else {
+                    return E_FAIL as u64;
+                };
+                unsafe {
+                    (gl.flush)();
+                    if (gl.get_error)() == 0 { S_OK } else { E_FAIL }
                 }
-                S_OK
             }
-            // Present requires a real D3D9 runtime callback and kernel allocation.
-            // Returning success here would count a draw that never reached a display.
-            40 => 0x8000_4001,
             // 42: CreateVertexShaderFunc
             42 => {
                 let p = a1 as *mut u32;
@@ -2507,46 +3219,53 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                 }
                 S_OK
             }
-            // 58: CreateQuery
-            58 => {
+            // CreateQuery / DestroyQuery / IssueQuery / GetQueryData.
+            58..=61 => {
+                let (Some(gl), Some(dev)) = (st.gl.as_mut(), st.devices.get_mut(&hdev)) else {
+                    return E_FAIL as u64;
+                };
+                if slot == 59 {
+                    let Some(query) = dev.queries.remove(&a1) else {
+                        return E_INVALIDARG as u64;
+                    };
+                    query.destroy(gl);
+                    return S_OK as u64;
+                }
+                if a1 < 0x10000 || a1.checked_add(8).is_none() {
+                    return E_INVALIDARG as u64;
+                }
                 let p = a1 as *mut u32;
-                if !p.is_null() {
-                    let qtype = unsafe { *p };
-                    let hq = alloc_handle();
-                    if let Some(dev) = st.devices.get_mut(&hdev) {
-                        dev.queries.insert(hq, qtype);
+                let key = unsafe { ptr::read_unaligned(p) };
+                if slot == 58 {
+                    let query = match GpuQuery::create(gl, key) {
+                        Ok(query) => query,
+                        Err(hr) => return hr as u64,
+                    };
+                    let handle = alloc_handle();
+                    dev.queries.insert(handle, query);
+                    unsafe { ptr::write_unaligned(p.add(1), handle) };
+                    return S_OK as u64;
+                }
+                let Some(query) = dev.queries.get_mut(&key) else {
+                    return E_INVALIDARG as u64;
+                };
+                let arg = unsafe { ptr::read_unaligned(p.add(1)) };
+                if slot == 60 {
+                    return query.issue(gl, hdev, arg) as u64;
+                }
+                let value = match query.data(gl) {
+                    Ok(value) => value,
+                    Err(hr) => return hr as u64,
+                };
+                if arg != 0 {
+                    if arg < 0x10000 || arg.checked_add(8).is_none() {
+                        return E_INVALIDARG as u64;
                     }
-                    unsafe { *p.add(1) = hq };
-                }
-                S_OK
-            }
-            // 59: DestroyQuery
-            59 => {
-                if let Some(dev) = st.devices.get_mut(&hdev) {
-                    dev.queries.remove(&a1);
-                }
-                S_OK
-            }
-            // 61: GetQueryData
-            61 => {
-                let p = a1 as *const u32;
-                if !p.is_null() {
-                    let hq = unsafe { *p };
-                    let out = unsafe { *p.add(1) } as *mut u8;
-                    let qtype = st
-                        .devices
-                        .get(&hdev)
-                        .and_then(|d| d.queries.get(&hq).copied())
-                        .unwrap_or(8);
-                    if !out.is_null() {
-                        unsafe {
-                            match qtype {
-                                8 | 9 => *(out as *mut u32) = 1,
-                                10 => *(out as *mut u64) = 1_000_000,
-                                11 => *(out as *mut u32) = 0,
-                                12 => *(out as *mut u64) = 1_000_000_000,
-                                _ => *(out as *mut u32) = 0,
-                            }
+                    unsafe {
+                        if matches!(query.kind, 10 | 12) {
+                            ptr::write_unaligned(arg as *mut u64, value);
+                        } else {
+                            ptr::write_unaligned(arg as *mut u32, value as u32);
                         }
                     }
                 }
@@ -2668,26 +3387,305 @@ pub unsafe fn umd_device_cb_32(slot: u8, args: *const u32) -> u64 {
                 }
                 S_OK
             }
-            // 91: DestroyDevice
-            91 => {
-                if let Some(dev) = st.devices.remove(&hdev)
-                    && let Some(gl) = st.gl.as_ref()
-                {
-                    gl.ensure_current();
-                    unsafe {
-                        for lp in dev.programs.into_values().flatten() {
-                            (gl.delete_program)(lp.prog);
-                        }
-                    }
-                }
-                eprintln!("[glassbone-d3d9] DestroyDevice(0x{hdev:x})");
-                S_OK
-            }
-            _ => {
-                let _ = (a3, GL_BYTE);
-                S_OK
-            }
+            _ => E_NOTIMPL,
         };
         hr as u64
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Cb::*;
+
+    const DEVICE_LOST: u32 = 0x8876_0868;
+    const FRAME: [u32; 4] = [0xffbb_1122, 0xbb00_1122, 0x0102_0304, 0xff77_8899];
+
+    // Inspect x86 packets directly so a mistaken native pointer width or
+    // nested array offset cannot pass by round-tripping through the encoder.
+    struct Trace {
+        calls: Vec<Cb>,
+        fail: Option<Cb>,
+        zero: Option<Cb>,
+        mapped: Low32,
+    }
+
+    impl Trace {
+        fn new() -> Self {
+            Self {
+                calls: vec![],
+                fail: None,
+                zero: None,
+                mapped: Low32::new(16).unwrap(),
+            }
+        }
+    }
+
+    impl Runtime32 for Trace {
+        fn invoke(&mut self, cb: Cb, packet: u32) -> u32 {
+            self.calls.push(cb);
+            if self.fail == Some(cb) {
+                return DEVICE_LOST;
+            }
+            let words = unsafe { core::slice::from_raw_parts_mut(packet as *mut u32, 75) };
+            match cb {
+                CreateContext => {
+                    assert_eq!(&words[..6], &[0, 1, 0, 0, 0, 0]);
+                    if self.zero != Some(cb) {
+                        words[5] = 33;
+                    }
+                }
+                Allocate => {
+                    assert_eq!(&words[..6], &[0, 0, 0, 0, 1, packet + 24]);
+                    assert_eq!(&words[6..12], &[0, 0, packet + 48, 20, 0, 0]);
+                    assert_eq!(&words[12..17], &[0x4742_414c, 16, 2, 2, 8]);
+                    if self.zero != Some(cb) {
+                        words[6] = 44;
+                    }
+                }
+                Lock => {
+                    assert_eq!(&words[..8], &[44, 0, 0, 0, 0, 0x12, 0, 0]);
+                    if self.zero != Some(cb) {
+                        words[4] = self.mapped.va;
+                    }
+                }
+                Unlock => assert_eq!(&words[..3], &[1, packet + 8, 44]),
+                Present => {
+                    assert_eq!(&words[..3], &[44, 0, 33]);
+                    assert!(words[3..].iter().all(|&v| v == 0));
+                    assert_eq!(unsafe { *(self.mapped.va as *const [u32; 4]) }, FRAME);
+                }
+                Deallocate => assert_eq!(&words[..4], &[0, 1, packet + 12, 44]),
+                DestroyContext => assert_eq!(words[0], 33),
+            }
+            S_OK
+        }
+    }
+
+    #[test]
+    fn invalid_device_and_missing_argument_packets_do_not_dispatch() {
+        let one_word = [0x77];
+        let missing = [0x77, 0];
+        unsafe {
+            assert_eq!(umd_device_cb_32(91, one_word.as_ptr()), E_INVALIDARG as u64);
+            assert_eq!(umd_device_cb_32(40, missing.as_ptr()), E_INVALIDARG as u64);
+            assert_eq!(umd_device_cb_32(58, missing.as_ptr()), E_INVALIDARG as u64);
+            assert_eq!(
+                umd_create_device_32(missing.as_ptr(), |_, _, _| unreachable!()),
+                E_INVALIDARG as u64
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Linux Mesa with surfaceless EGL"]
+    fn mesa_readback_and_queries() {
+        let mut gl = GlBackend::init().expect("Mesa GL context");
+        let mut texture = 0;
+        unsafe {
+            let _current = gl.acquire().unwrap();
+            (gl.gen_textures)(1, &mut texture);
+            (gl.bind_texture)(GL_TEXTURE_2D, texture);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8 as i32,
+                2,
+                2,
+                0,
+                GL_BGRA,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
+            (gl.bind_fbo)(GL_FRAMEBUFFER, gl.work_fbo);
+            (gl.fbo_tex_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                texture,
+                0,
+            );
+            assert_eq!((gl.check_fbo)(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+            (gl.enable)(GL_SCISSOR_TEST);
+            for (index, value) in FRAME.into_iter().enumerate() {
+                let channel = |shift: u32| ((value >> shift) & 0xff) as f32 / 255.0;
+                (gl.scissor)(index as i32 % 2, index as i32 / 2, 1, 1);
+                (gl.clear_color)(channel(16), channel(8), channel(0), channel(24));
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+            }
+            (gl.disable)(GL_SCISSOR_TEST);
+        }
+        let layout = BlitLayout::new(2, 2).unwrap();
+        let mut pixels = vec![];
+        gl.read_back(texture, layout, &mut pixels).unwrap();
+        assert_eq!(pixels, FRAME);
+        let mut presenter = Presenter::open(Trace::new()).unwrap();
+        let mut staging = FrameAllocation::default();
+        presenter.submit(&mut staging, layout, &pixels).unwrap();
+        presenter.free(&mut staging).unwrap();
+        presenter.close().unwrap();
+
+        let _current = gl.acquire().unwrap();
+        assert!(matches!(GpuQuery::create(&gl, 7), Err(E_NOTIMPL)));
+        for kind in 8..=12 {
+            let mut query = GpuQuery::create(&gl, kind).unwrap();
+            assert_eq!(query.data(&gl), Err(S_FALSE));
+            if matches!(kind, 9 | 11) {
+                assert_eq!(query.issue(&mut gl, 1, 2), E_INVALIDARG);
+                assert_eq!(query.issue(&mut gl, 1, 1), S_OK);
+                assert_eq!(query.data(&gl), Err(S_FALSE));
+            } else {
+                assert_eq!(query.issue(&mut gl, 1, 1), E_INVALIDARG);
+            }
+            assert_eq!(query.issue(&mut gl, 1, 2), S_OK);
+            unsafe { (gl.flush)() };
+            let mut result = query.data(&gl);
+            for _ in 0..100 {
+                if result != Err(S_FALSE) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                result = query.data(&gl);
+            }
+            match kind {
+                8 => assert_eq!(result, Ok(1)),
+                9 | 11 => assert_eq!(result, Ok(0)),
+                10 => assert!(result.unwrap() > 0),
+                12 => assert_eq!(result, Ok(1_000_000_000)),
+                _ => unreachable!(),
+            }
+            query.destroy(&mut gl);
+        }
+        assert!(gl.occlusion_owner.is_none());
+        unsafe {
+            (gl.delete_textures)(1, &texture);
+            assert_eq!((gl.get_error)(), 0);
+        }
+    }
+
+    #[test]
+    fn blit_reuses_allocation_and_releases_in_order() {
+        let mut presenter = Presenter::open(Trace::new()).unwrap();
+        let mut frame = FrameAllocation::default();
+        let layout = BlitLayout::new(2, 2).unwrap();
+        presenter.submit(&mut frame, layout, &FRAME).unwrap();
+        assert_eq!(
+            presenter.submit(&mut frame, BlitLayout::new(4, 1).unwrap(), &FRAME),
+            Err(E_INVALIDARG)
+        );
+        presenter.submit(&mut frame, layout, &FRAME).unwrap();
+        assert_eq!(presenter.accepted, 2);
+        presenter.free(&mut frame).unwrap();
+        presenter.free(&mut frame).unwrap();
+        presenter.close().unwrap();
+        presenter.close().unwrap();
+        assert_eq!(
+            presenter.runtime.calls,
+            [
+                CreateContext,
+                Allocate,
+                Lock,
+                Unlock,
+                Present,
+                Lock,
+                Unlock,
+                Present,
+                Deallocate,
+                DestroyContext
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_callbacks_never_advance_the_frame_count() {
+        for fail in [CreateContext, Allocate, Lock, Unlock, Present] {
+            let mut trace = Trace::new();
+            trace.fail = Some(fail);
+            let open = Presenter::open(trace);
+            if fail == CreateContext {
+                assert!(matches!(open, Err(DEVICE_LOST)));
+                continue;
+            }
+            let mut presenter = open.unwrap();
+            let mut frame = FrameAllocation::default();
+            let layout = BlitLayout::new(2, 2).unwrap();
+            assert_eq!(
+                presenter.submit(&mut frame, layout, &FRAME),
+                Err(DEVICE_LOST)
+            );
+            assert_eq!(presenter.accepted, 0);
+            assert_eq!(presenter.runtime.calls.last(), Some(&fail));
+            assert_eq!(frame.locked, fail == Unlock);
+            if fail == Unlock {
+                assert_eq!(presenter.free(&mut frame), Err(DEVICE_LOST));
+                assert!(!presenter.runtime.calls.contains(&Deallocate));
+            }
+            presenter.runtime.fail = None;
+            presenter.free(&mut frame).unwrap();
+            presenter.close().unwrap();
+            assert_eq!(frame.handle, 0);
+            assert!(!frame.locked);
+        }
+    }
+
+    #[test]
+    fn successful_callbacks_still_require_handles_and_a_mapping() {
+        for zero in [CreateContext, Allocate, Lock] {
+            let mut trace = Trace::new();
+            trace.zero = Some(zero);
+            let open = Presenter::open(trace);
+            if zero == CreateContext {
+                assert!(matches!(open, Err(E_FAIL)));
+                continue;
+            }
+            let mut presenter = open.unwrap();
+            let mut frame = FrameAllocation::default();
+            assert_eq!(
+                presenter.submit(&mut frame, BlitLayout::new(2, 2).unwrap(), &FRAME),
+                Err(E_FAIL)
+            );
+            assert_eq!(presenter.runtime.calls.contains(&Unlock), zero == Lock);
+            assert!(!presenter.runtime.calls.contains(&Present));
+            assert_eq!(presenter.accepted, 0);
+            presenter.free(&mut frame).unwrap();
+            presenter.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_releases_remain_owned_and_retryable() {
+        let mut presenter = Presenter::open(Trace::new()).unwrap();
+        let mut frame = FrameAllocation::default();
+        presenter
+            .submit(&mut frame, BlitLayout::new(2, 2).unwrap(), &FRAME)
+            .unwrap();
+        presenter.runtime.fail = Some(Deallocate);
+        assert_eq!(presenter.free(&mut frame), Err(DEVICE_LOST));
+        assert_eq!(frame.handle, 44);
+        presenter.runtime.fail = Some(DestroyContext);
+        presenter.free(&mut frame).unwrap();
+        assert_eq!(presenter.close(), Err(DEVICE_LOST));
+        assert_eq!(presenter.context, 33);
+        presenter.runtime.fail = None;
+        presenter.close().unwrap();
+        assert_eq!(presenter.context, 0);
+    }
+
+    #[test]
+    fn invalid_frames_and_callback_targets_fail_before_submission() {
+        assert!(D3d9Runtime::new(0, [0; 16]).is_err());
+        assert!(D3d9Runtime::new(1, [1; 16]).is_err());
+        assert_eq!(BlitLayout::new(0, 1), Err(E_INVALIDARG));
+        assert_eq!(BlitLayout::new(1, u32::MAX), Err(E_INVALIDARG));
+        assert_eq!(BlitLayout::new(16384, 16384).unwrap().bytes, 1 << 30);
+        let mut presenter = Presenter::open(Trace::new()).unwrap();
+        let mut frame = FrameAllocation::default();
+        let layout = BlitLayout::new(2, 2).unwrap();
+        assert_eq!(
+            presenter.submit(&mut frame, layout, &FRAME[..3]),
+            Err(E_INVALIDARG)
+        );
+        assert_eq!(presenter.runtime.calls, [CreateContext]);
+        presenter.close().unwrap();
+    }
 }
