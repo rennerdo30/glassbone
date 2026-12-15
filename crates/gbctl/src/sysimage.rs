@@ -3,16 +3,17 @@
 //! This is the boot loader's half of `MmLoadSystemImage`: find the image and, recursively,
 //! every image it imports in the Windows installation's System32 (or System32\drivers),
 //! map API-set names to their host module with the installation's `apisetschema.dll`, and
-//! hand the set to glassbone.ko, which binds all imports and initializes the images.
+//! hand the set to glassbone.ko for binding and the requested entry points.
 //! Only the NT kernel and HAL are not loaded from disk: glassbone.ko emulates them.
 
 use glassbone_pe::{
     ImportSymbol, find_section_by_name, for_each_apiset_v6, map_sections, resolve_imports, validate,
 };
 use glassbone_uapi::{
+    GB_DRIVER_DLL_INITIALIZED, GB_DRIVER_ENTRY_SUCCEEDED, GB_DRIVER_INIT_FAILED,
     GB_IMAGE_CALL_DLL_INITIALIZE, GB_IMAGE_CALL_DRIVER_ENTRY, GLASSBONE_IOC_LOAD_IMAGE_SET,
-    GLASSBONE_MAX_IMAGE_ALIASES, GLASSBONE_MAX_IMAGE_REPORT, GLASSBONE_MAX_IMAGE_SET, GbImageAlias,
-    GbImageSetEntry, GbLoadImageSet, copy_str_to_fixed,
+    GLASSBONE_MAX_IMAGE_ALIASES, GLASSBONE_MAX_IMAGE_REPORT, GLASSBONE_MAX_IMAGE_SET, GbDriverInfo,
+    GbImageAlias, GbImageSetEntry, GbLoadImageSet, copy_str_to_fixed, fixed_bytes_to_str,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -206,26 +207,179 @@ fn collect(
     Ok(())
 }
 
-/// `image` is started (DriverEntry). `with` names images its driver loads itself at run
-/// time (win32k.sys loads win32kbase.sys and win32kfull.sys through
-/// SystemLoadGdiDriverInformation and runs their entry points): they join the set, mapped
-/// and bound but not initialized, so that request finds them loaded.
-pub fn cmd_load_system_image(system32: &str, image: &str, with: &[String]) -> Result<(), String> {
-    let system32 = Path::new(system32);
+// Each group has one DriverEntry. The extra images are mapped for the
+// driver to load at run time. A mapping is never proof of initialization.
+const BOOT_DRIVERS: &[(&str, &[&str])] = &[
+    ("cng.sys", &[]),
+    ("ksecdd.sys", &[]),
+    (
+        "win32k.sys",
+        &[
+            "win32kfull.sys",
+            "win32kbase_rs.sys",
+            "dxgmms2.sys",
+            "dxgmms1.sys",
+            "cdd.dll",
+        ],
+    ),
+    ("WdfLdr.sys", &["Wdf01000.sys"]),
+    ("CEA.sys", &[]),
+    ("monitor.sys", &[]),
+    ("BasicDisplay.sys", &[]),
+    ("BasicRender.sys", &[]),
+];
+
+pub fn driver_state(d: &GbDriverInfo) -> &'static str {
+    if d.flags & GB_DRIVER_INIT_FAILED != 0 {
+        "initialization failed"
+    } else if d.flags & GB_DRIVER_ENTRY_SUCCEEDED != 0 {
+        "DriverEntry succeeded"
+    } else if d.flags & GB_DRIVER_DLL_INITIALIZED != 0 {
+        "DllInitialize succeeded"
+    } else {
+        "mapped"
+    }
+}
+
+fn listed<'a>(live: &'a [GbDriverInfo], name: &str) -> Result<Option<&'a GbDriverInfo>, String> {
+    let mut rows = live
+        .iter()
+        .filter(|d| fixed_bytes_to_str(&d.name).eq_ignore_ascii_case(name));
+    let row = rows.next();
+    if rows.next().is_some() {
+        return Err(format!("{name} has conflicting live driver records"));
+    }
+    if row.is_some_and(|d| d.flags & GB_DRIVER_INIT_FAILED != 0) {
+        return Err(format!(
+            "{name} is still mapped after a failed initialization"
+        ));
+    }
+    Ok(row)
+}
+
+fn started(live: &[GbDriverInfo], image: &str, with: &[&str]) -> Result<bool, String> {
+    let Some(root) = listed(live, image)? else {
+        return Ok(false);
+    };
+    if root.flags & GB_DRIVER_ENTRY_SUCCEEDED == 0 {
+        return Ok(false);
+    }
+    for extra in with {
+        if listed(live, extra)?.is_none() {
+            return Err(format!(
+                "{image} has already started without {extra} mapped"
+            ));
+        }
+    }
+    let actual = fixed_bytes_to_str(&root.device_name);
+    for (driver, expected) in [
+        ("cng.sys", r"\Device\CNG"),
+        ("ksecdd.sys", r"\Device\KsecDD"),
+    ] {
+        if image.eq_ignore_ascii_case(driver) && !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "{image} did not expose {expected} (reported '{actual}')"
+            ));
+        }
+    }
+    Ok(true)
+}
+
+pub fn boot_drivers(system32: &Path) -> Result<(), String> {
+    load_groups(system32, BOOT_DRIVERS)
+}
+
+pub fn cmd_load_system_image(system32: &str, image: &str, args: &[String]) -> Result<(), String> {
+    let mut with = Vec::new();
+    for pair in args.chunks(2) {
+        if pair.len() != 2 || pair[0] != "--with" || pair[1].is_empty() || pair[1].starts_with("--")
+        {
+            return Err("expected --with <runtime image>".into());
+        }
+        with.push(pair[1].as_str());
+    }
+    load_groups(Path::new(system32), &[(image, &with)])
+}
+
+fn load_groups(system32: &Path, groups: &[(&str, &[&str])]) -> Result<(), String> {
+    let mut live = crate::list_drivers()?;
+    let mut pending = Vec::new();
+    for &(image, with) in groups {
+        if started(&live, image, with)? {
+            println!("{image}: reusing successful DriverEntry");
+        } else {
+            pending.push((image, with));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
     let apisets = ApiSets::load(system32)?;
     let dirs = ImageDirs::scan(system32)?;
+    // Detect a partial installation before making any additional images resident.
+    for &(image, with) in &pending {
+        for name in std::iter::once(image).chain(with.iter().copied()) {
+            if listed(&live, name)?.is_none() && dirs.find(name).is_none() {
+                return Err(format!(
+                    "{image} requires {name}, missing from {}",
+                    system32.display()
+                ));
+            }
+        }
+    }
+    for (image, with) in pending {
+        if started(&live, image, with)? {
+            println!("{image}: reusing successful DriverEntry");
+            continue;
+        }
+        live =
+            load_group(&dirs, &apisets, image, with, &live).map_err(|e| format!("{image}: {e}"))?;
+        if !started(&live, image, with)? {
+            return Err(format!(
+                "{image}: no successful DriverEntry in the live driver list"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_group(
+    dirs: &ImageDirs,
+    apisets: &ApiSets,
+    image: &str,
+    with: &[&str],
+    live: &[GbDriverInfo],
+) -> Result<Vec<GbDriverInfo>, String> {
     let mut closure = Closure {
         order: Vec::new(),
         aliases: Vec::new(),
         not_found: Vec::new(),
     };
-    let mut seen = HashSet::new();
+    // Resolve resident imports in the kernel. Submit a mapped-only root again
+    // so the kernel can call its DriverEntry without mapping a second copy.
+    let mut seen: HashSet<String> = live
+        .iter()
+        .filter(|d| d.flags & GB_DRIVER_INIT_FAILED == 0)
+        .map(|d| fixed_bytes_to_str(&d.name).to_ascii_lowercase())
+        .collect();
+    seen.remove(&image.to_ascii_lowercase());
     for extra in with {
-        collect(extra, &dirs, &apisets, &mut seen, &mut closure)?;
+        collect(extra, dirs, apisets, &mut seen, &mut closure)?;
     }
-    collect(image, &dirs, &apisets, &mut seen, &mut closure)?;
+    collect(image, dirs, apisets, &mut seen, &mut closure)?;
+    if !closure
+        .order
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(image))
+    {
+        return Err("cannot find the root driver to start".into());
+    }
+    for (name, _) in &closure.order {
+        listed(live, name)?;
+    }
     let runtime_loaded: HashSet<String> = with.iter().map(|w| w.to_ascii_lowercase()).collect();
     for m in &closure.not_found {
+        listed(live, m)?;
         eprintln!("not found in the installation: {m}");
     }
     if closure.order.len() > GLASSBONE_MAX_IMAGE_SET
@@ -281,6 +435,7 @@ pub fn cmd_load_system_image(system32: &str, image: &str, with: &[String]) -> Re
         aliases_ptr: aliases.as_ptr() as u64,
         report_ptr: report.as_mut_ptr() as u64,
         entry_count: entries.len() as u32,
+        failed_index: -1,
         alias_count: aliases.len() as u32,
         report_len: report.len() as u32,
         ..GbLoadImageSet::default()
@@ -306,35 +461,103 @@ pub fn cmd_load_system_image(system32: &str, image: &str, with: &[String]) -> Re
     };
     if rc != 0 {
         return Err(format!(
-            "GLASSBONE_IOC_LOAD_IMAGE_SET failed: {} (failed image index {})",
+            "GLASSBONE_IOC_LOAD_IMAGE_SET failed: {} (image index {})",
             std::io::Error::last_os_error(),
             req.failed_index
         ));
     }
     if req.missing_count > 0 {
-        let text = String::from_utf8_lossy(&report[..req.report_used as usize]);
+        let text = String::from_utf8_lossy(
+            report
+                .get(..req.report_used as usize)
+                .ok_or("invalid kernel report length")?,
+        );
         print!("{text}");
         return Err(format!(
             "{} imports cannot be bound yet; nothing was loaded",
             req.missing_count
         ));
     }
+    for (index, e) in entries.iter().enumerate() {
+        if req.failed_index == index as i32 || e.nt_status < 0 {
+            return Err(format!(
+                "{} initialization failed (NTSTATUS 0x{:08x}). Published images may remain mapped",
+                fixed_bytes_to_str(&e.name),
+                e.nt_status as u32
+            ));
+        }
+    }
+    if req.failed_index != -1 {
+        return Err(format!("invalid failed image index {}", req.failed_index));
+    }
+    let live = crate::list_drivers()?;
     for e in &entries {
-        let name = glassbone_uapi::fixed_bytes_to_str(&e.name);
-        println!("{name}: initialization status 0x{:08x}", e.nt_status as u32);
+        let name = fixed_bytes_to_str(&e.name);
+        let d =
+            listed(&live, name)?.ok_or_else(|| format!("{name} missing from live driver list"))?;
+        println!("{name}: {}", driver_state(d));
     }
-    if req.failed_index >= 0 {
-        return Err(format!(
-            "initialization of image {} failed",
-            req.failed_index
-        ));
-    }
-    Ok(())
+    Ok(live)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(image: &str, device: &str, flags: u32) -> GbDriverInfo {
+        let mut d = GbDriverInfo {
+            flags,
+            ..crate::EMPTY_DRIVER
+        };
+        copy_str_to_fixed(&mut d.name, image);
+        copy_str_to_fixed(&mut d.device_name, device);
+        d
+    }
+
+    #[test]
+    fn boot_reuse_requires_successful_driver_entry() {
+        let image = "monitor.sys";
+        assert_eq!(started(&[], image, &[]), Ok(false));
+        for flags in [0, GB_DRIVER_DLL_INITIALIZED] {
+            let d = row(image, "", flags);
+            assert_eq!(started(&[d], image, &[]), Ok(false));
+            assert_ne!(driver_state(&d), "DriverEntry succeeded");
+        }
+        let d = row(image, "", GB_DRIVER_ENTRY_SUCCEEDED);
+        assert_eq!(started(&[d], image, &[]), Ok(true));
+        assert!(started(&[d, d], image, &[]).is_err());
+        let failed = row(image, "", GB_DRIVER_INIT_FAILED | GB_DRIVER_ENTRY_SUCCEEDED);
+        assert!(started(&[failed], image, &[]).is_err());
+        assert_eq!(driver_state(&failed), "initialization failed");
+    }
+
+    #[test]
+    fn boot_checks_the_device_on_its_own_driver() {
+        let cng = row("CNG.SYS", r"\Device\CNG", GB_DRIVER_ENTRY_SUCCEEDED);
+        let ksec = row("ksecdd.sys", r"\DEVICE\ksecDD", GB_DRIVER_ENTRY_SUCCEEDED);
+        for image in ["cng.sys", "KsecDD.sys"] {
+            assert_eq!(started(&[cng, ksec], image, &[]), Ok(true));
+        }
+        for bad in ["", r"\\Device\\CNG", r"\Device\CNG2", r"\Device\KsecDD"] {
+            let wrong = row("cng.sys", bad, GB_DRIVER_ENTRY_SUCCEEDED);
+            assert!(started(&[wrong, ksec], "cng.sys", &[]).is_err());
+        }
+        let wrong = row("ksecdd.sys", r"\Device\CNG", GB_DRIVER_ENTRY_SUCCEEDED);
+        assert!(started(&[wrong, cng], "ksecdd.sys", &[]).is_err());
+    }
+
+    #[test]
+    fn boot_requires_runtime_images_without_claiming_they_started() {
+        let root = row("WdfLdr.sys", "", GB_DRIVER_ENTRY_SUCCEEDED);
+        let extra = row("Wdf01000.sys", "", 0);
+        let with = &["Wdf01000.sys"];
+        assert!(started(&[root], "WdfLdr.sys", with).is_err());
+        assert_eq!(started(&[root, extra], "WdfLdr.sys", with), Ok(true));
+        assert_eq!(started(&[root, extra], "Wdf01000.sys", &[]), Ok(false));
+        assert_eq!(driver_state(&extra), "mapped");
+        let failed = row("Wdf01000.sys", "", GB_DRIVER_INIT_FAILED);
+        assert!(started(&[root, failed], "WdfLdr.sys", with).is_err());
+    }
 
     #[test]
     fn api_set_names_match_on_the_hashed_prefix() {

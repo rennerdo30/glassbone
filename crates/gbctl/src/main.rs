@@ -28,7 +28,7 @@ fn usage(prog: &str) {
          \x20 {prog} load <driver.sys> [name]\n\
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
-         \x20 {prog} boot <Windows-dir> [--import-journal <user_reg.bin>]\n\
+         \x20 {prog} boot <Windows-dir> [--import-journal <user_reg.bin>] [--drivers]\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
@@ -95,8 +95,31 @@ fn cmd_load(path: &str, custom_name: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Boots the kernel on an installation: its configuration manager loads the machine hives.
-fn cmd_boot(windows_dir: &str, import_journal: Option<&str>) -> Result<(), String> {
+fn boot_options(args: &[String]) -> Result<(Option<&str>, bool), String> {
+    let mut journal = None;
+    let mut drivers = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--drivers" if !drivers => drivers = true,
+            "--import-journal" if journal.is_none() => {
+                let path = args
+                    .next()
+                    .filter(|p| {
+                        !p.is_empty() && !p.starts_with("--") && p.len() < GLASSBONE_MAX_WIN_PATH
+                    })
+                    .ok_or("--import-journal needs a path within the kernel path limit")?;
+                journal = Some(path);
+            }
+            _ => return Err(format!("unknown or duplicate boot option '{arg}'")),
+        }
+    }
+    Ok((journal, drivers))
+}
+
+/// Load the installation's machine hives, then optionally start its native drivers.
+fn cmd_boot(windows_dir: &str, options: &[String]) -> Result<(), String> {
+    let (import_journal, drivers) = boot_options(options)?;
     let mut req = GbBoot {
         system_root: [0; GLASSBONE_MAX_WIN_PATH],
         import_journal: [0; GLASSBONE_MAX_WIN_PATH],
@@ -105,7 +128,10 @@ fn cmd_boot(windows_dir: &str, import_journal: Option<&str>) -> Result<(), Strin
         records_replayed: 0,
         records_imported: 0,
     };
-    if windows_dir.is_empty() || windows_dir.len() >= req.system_root.len() {
+    if windows_dir.is_empty()
+        || windows_dir.starts_with("--")
+        || windows_dir.len() >= req.system_root.len()
+    {
         return Err(
             "boot requires a non-empty Windows directory within the kernel path limit".into(),
         );
@@ -134,11 +160,23 @@ fn cmd_boot(windows_dir: &str, import_journal: Option<&str>) -> Result<(), Strin
     if req.nt_status != 0 && import_journal.is_some() {
         return Err("installation already booted, journal was not imported".into());
     }
+    if drivers && req.hives_loaded != 5 {
+        return Err(format!(
+            "boot --drivers requires all five system hives, found {} on {active}",
+            req.hives_loaded
+        ));
+    }
     println!(
         "booted on {windows_dir}: {} registry hives, {} journal records, {} imported \
          (NTSTATUS=0x{:08x})",
         req.hives_loaded, req.records_replayed, req.records_imported, req.nt_status as u32
     );
+    if drivers {
+        let system32 = Path::new(active).join("System32");
+        sysimage::boot_drivers(&system32)
+            .and_then(|()| cmd_init_gpu())
+            .map_err(|e| format!("driver startup incomplete on {active}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -158,21 +196,22 @@ fn cmd_unload(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_list() -> Result<(), String> {
-    let zero_drv = GbDriverInfo {
-        driver_id: 0,
-        image_size: 0,
-        image_base: 0,
-        entry_point: 0,
-        alloc_count: 0,
-        flags: 0,
-        name: [0; 128],
-        device_name: [0; 128],
-    };
+const EMPTY_DRIVER: GbDriverInfo = GbDriverInfo {
+    driver_id: 0,
+    image_size: 0,
+    image_base: 0,
+    entry_point: 0,
+    alloc_count: 0,
+    flags: 0,
+    name: [0; 128],
+    device_name: [0; 128],
+};
+
+fn list_drivers() -> Result<Vec<GbDriverInfo>, String> {
     let mut resp = GbListDrivers {
         count: GLASSBONE_MAX_DRIVERS as u32,
         reserved: 0,
-        drivers: [zero_drv; GLASSBONE_MAX_DRIVERS],
+        drivers: [EMPTY_DRIVER; GLASSBONE_MAX_DRIVERS],
     };
 
     let file = open_gb()?;
@@ -181,16 +220,27 @@ fn cmd_list() -> Result<(), String> {
         return Err(format!("list failed: {}", std::io::Error::last_os_error()));
     }
 
-    if resp.count == 0 {
+    let Some(drivers) = resp.drivers.get(..resp.count as usize) else {
+        return Err(format!(
+            "list returned an invalid driver count ({})",
+            resp.count
+        ));
+    };
+    Ok(drivers.to_vec())
+}
+
+fn cmd_list() -> Result<(), String> {
+    let drivers = list_drivers()?;
+    if drivers.is_empty() {
         println!("no Windows drivers loaded");
         return Ok(());
     }
 
     println!(
-        "{:<4} {:<20} {:<26} {:<18} {:<8} ALLOCS",
+        "{:<4} {:<20} {:<26} {:<18} {:<8} ALLOCS INIT",
         "ID", "DRIVER", "NT DEVICE", "IMAGE BASE", "SIZE"
     );
-    for d in &resp.drivers[..resp.count as usize] {
+    for d in &drivers {
         let dev = fixed_bytes_to_str(&d.device_name);
         let base = if d.image_base == 0 {
             "(restricted)".to_string()
@@ -198,13 +248,14 @@ fn cmd_list() -> Result<(), String> {
             format!("0x{:016x}", d.image_base)
         };
         println!(
-            "{:<4} {:<20} {:<26} {:<18} {:<8} {}",
+            "{:<4} {:<20} {:<26} {:<18} {:<8} {:<6} {}",
             d.driver_id,
             fixed_bytes_to_str(&d.name),
             if dev.is_empty() { "-" } else { dev },
             base,
             d.image_size,
-            d.alloc_count
+            d.alloc_count,
+            sysimage::driver_state(d)
         );
     }
     Ok(())
@@ -397,7 +448,7 @@ fn cmd_init_gpu() -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    println!("registered clean-room Ring-0 WDDM hardware GPU adapter (1AF4:1050) with dxgkrnl.sys");
+    println!("WDDM GPU adapter (1AF4:1050) is registered with dxgkrnl.sys");
     Ok(())
 }
 
@@ -436,24 +487,13 @@ fn main() -> ExitCode {
         "load" if args.len() >= 3 => cmd_load(&args[2], args.get(3).map(String::as_str)),
         "unload" if args.len() >= 3 => cmd_unload(&args[2]),
         "list" => cmd_list(),
-        "boot" if args.len() >= 3 => cmd_boot(
-            &args[2],
-            args.iter()
-                .position(|a| a == "--import-journal")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str),
-        ),
+        "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]),
         "ioctl" if args.len() >= 4 => {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }
         "import-iso" if args.len() >= 4 => cmd_import_iso(&args[2], &args[3], &args[4..]),
         "load-system-image" if args.len() >= 4 => {
-            let with: Vec<String> = args[4..]
-                .chunks(2)
-                .filter(|p| p.len() == 2 && p[0] == "--with")
-                .map(|p| p[1].clone())
-                .collect();
-            sysimage::cmd_load_system_image(&args[2], &args[3], &with)
+            sysimage::cmd_load_system_image(&args[2], &args[3], &args[4..])
         }
         "init-gpu" => cmd_init_gpu(),
         "display" => display::cmd_display(&args[2..]),
@@ -470,6 +510,42 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("gbctl: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_drivers_is_opt_in_and_composes_with_journal_import() {
+        assert_eq!(boot_options(&[]), Ok((None, false)));
+        assert_eq!(boot_options(&["--drivers".into()]), Ok((None, true)));
+        let old = ["--import-journal", "user_reg.bin"].map(str::to_owned);
+        assert_eq!(boot_options(&old), Ok((Some("user_reg.bin"), false)));
+        for args in [
+            ["--drivers", "--import-journal", "user_reg.bin"],
+            ["--import-journal", "user_reg.bin", "--drivers"],
+        ] {
+            assert_eq!(
+                boot_options(&args.map(str::to_owned)),
+                Ok((Some("user_reg.bin"), true))
+            );
+        }
+    }
+
+    #[test]
+    fn boot_rejects_ambiguous_options_before_mutating_state() {
+        for args in [
+            &["--drive"][..],
+            &["--drivers", "--drivers"],
+            &["--import-journal"],
+            &["--import-journal", "--drivers"],
+            &["--import-journal", "a", "--import-journal", "b"],
+        ] {
+            let values = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert!(boot_options(&values).is_err());
         }
     }
 }

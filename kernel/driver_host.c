@@ -692,6 +692,35 @@ PVOID gb_host_find_image_base_for_ptr(PVOID ptr)
 	return base;
 }
 
+/* Serialize entry with unload and other callers, including reentrant ZwLoadDriver.
+ * An import may have been mapped or have run DllInitialize before DriverEntry.
+ * Preserve any failure so a retry cannot silently reuse a half-initialized image. */
+static NTSTATUS gb_begin_entry_locked(struct gb_loaded_driver *drv, bool driver_entry)
+{
+	if (drv->unloading || drv->init_running)
+		return (NTSTATUS)0xc0000184L; /* STATUS_INVALID_DEVICE_STATE */
+	if (drv->init_flags & GB_DRIVER_INIT_FAILED)
+		return drv->init_status;
+	if ((drv->init_flags & GB_DRIVER_ENTRY_SUCCEEDED) ||
+		(!driver_entry && (drv->init_flags & GB_DRIVER_DLL_INITIALIZED)))
+		return (NTSTATUS)0xc000010eL; /* STATUS_IMAGE_ALREADY_LOADED */
+	drv->init_running = true;
+	drv->initialized = true;
+	return STATUS_SUCCESS;
+}
+
+static void gb_finish_entry(struct gb_loaded_driver *drv, bool driver_entry, NTSTATUS st)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	drv->init_status = st;
+	drv->init_flags |= !NT_SUCCESS(st) ? GB_DRIVER_INIT_FAILED :
+		(driver_entry ? GB_DRIVER_ENTRY_SUCCEEDED : GB_DRIVER_DLL_INITIALIZED);
+	drv->init_running = false;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+}
+
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path)
 {
 	struct gb_loaded_driver *drv = NULL, *iter;
@@ -720,15 +749,15 @@ NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_p
 		pr_info("glassbone: ZwLoadDriver('%s'): not loaded\n", svc_name);
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
-	if (drv->initialized) {
-		spin_unlock_irqrestore(&gb_registry_lock, flags);
-		return (NTSTATUS)0xC000010EL; /* STATUS_IMAGE_ALREADY_LOADED */
-	}
-	drv->initialized = true;
+	st = gb_begin_entry_locked(drv, true);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
-
-	if (!drv->drv_obj || !drv->drv_obj->DriverInit)
-		return STATUS_SUCCESS;
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!drv->drv_obj || !drv->drv_obj->DriverInit || !drv->entry_rva) {
+		st = (NTSTATUS)0xc000007bL; /* STATUS_INVALID_IMAGE_FORMAT */
+		gb_finish_entry(drv, true, st);
+		return st;
+	}
 
 	pr_info("glassbone: ZwLoadDriver initializing '%s' (DriverEntry)\n", drv->name);
 	prev_active = gb_active_drv;
@@ -748,6 +777,7 @@ NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_p
 	}
 	gb_active_drv = prev_active;
 	pr_info("glassbone: ZwLoadDriver '%s' returned 0x%08x\n", drv->name, (u32)st);
+	gb_finish_entry(drv, true, st);
 	return st;
 }
 
@@ -1654,6 +1684,8 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 		return -EIO;
 	}
 	drv->initialized = true;
+	drv->init_flags = GB_DRIVER_ENTRY_SUCCEEDED;
+	drv->init_status = st;
 
 	/* Clear DO_DEVICE_INITIALIZING as NT I/O manager does after DriverEntry */
 	if (drv_obj->DeviceObject) {
@@ -2871,6 +2903,22 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 	for (i = 0; i < req->entry_count; i++) {
 		const u8 *raw = (const u8 *)(uintptr_t)entries[i].image_ptr;
 
+		u32 j;
+
+		entries[i].nt_status = 0;
+		if (entries[i].flags && entries[i].flags != GB_IMAGE_CALL_DRIVER_ENTRY &&
+			entries[i].flags != GB_IMAGE_CALL_DLL_INITIALIZE) {
+			req->failed_index = (s32)i;
+			rc = -EINVAL;
+			goto discard;
+		}
+		for (j = 0; j < i; j++) {
+			if (!strcasecmp(entries[j].name, entries[i].name)) {
+				req->failed_index = (s32)i;
+				rc = -EINVAL;
+				goto discard;
+			}
+		}
 		if (find_driver_locked(entries[i].name))
 			continue;
 		sc.drvs[i] = gb_map_set_image(&entries[i], raw);
@@ -2922,21 +2970,44 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 	if (aliases && req->alias_count)
 		gb_host_record_aliases(aliases, req->alias_count);
 	for (i = 0; i < req->entry_count; i++) {
-		struct gb_loaded_driver *drv = sc.drvs[i];
+		struct gb_loaded_driver *drv = find_driver_locked(entries[i].name);
+		bool driver_entry = entries[i].flags == GB_IMAGE_CALL_DRIVER_ENTRY;
 		void *init = NULL;
-		NTSTATUS st = 0;
+		NTSTATUS st = STATUS_SUCCESS;
+		bool claimed = false;
 
-		if (!drv)
-			continue;
-		if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
+		/* Re-resolve after each unlocked call. Reuse only the same image name,
+		 * never an alias that happened to match a device name. */
+		if (!drv || strcasecmp(drv->name, entries[i].name)) {
+			entries[i].nt_status = STATUS_OBJECT_NAME_NOT_FOUND;
+			req->failed_index = (s32)i;
+			break;
+		}
+		if (driver_entry && drv->drv_obj && drv->entry_rva)
 			init = drv->drv_obj->DriverInit;
-		else if (entries[i].flags & GB_IMAGE_CALL_DLL_INITIALIZE)
+		else if (entries[i].flags == GB_IMAGE_CALL_DLL_INITIALIZE && sc.drvs[i])
 			init = gb_pe_find_export(drv->image_base, drv->image_size, "DllInitialize");
-		if (!init)
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		if (drv->init_flags & GB_DRIVER_INIT_FAILED)
+			st = drv->init_status;
+		else if (drv->unloading || drv->init_running)
+			st = (NTSTATUS)0xc0000184L;
+		else if (driver_entry && !init)
+			st = (NTSTATUS)0xc000007bL;
+		else if (init && !(drv->init_flags & GB_DRIVER_ENTRY_SUCCEEDED)) {
+			st = gb_begin_entry_locked(drv, driver_entry);
+			claimed = NT_SUCCESS(st);
+		}
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		if (!NT_SUCCESS(st)) {
+			entries[i].nt_status = st;
+			req->failed_index = (s32)i;
+			break;
+		}
+		if (!claimed)
 			continue;
 		pr_info("glassbone: initializing '%s' (%s)\n", drv->name,
-			entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY ? "DriverEntry" : "DllInitialize");
-		drv->initialized = true;
+			driver_entry ? "DriverEntry" : "DllInitialize");
 		gb_active_drv = drv;
 		mutex_unlock(&gb_host_lock);
 		{
@@ -2984,6 +3055,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 		}
 		mutex_lock(&gb_host_lock);
 		gb_active_drv = NULL;
+		gb_finish_entry(drv, driver_entry, st);
 		entries[i].nt_status = st;
 		pr_info("glassbone: '%s' initialization returned 0x%08x\n", drv->name, (u32)st);
 		if (!NT_SUCCESS(st)) {
@@ -3028,11 +3100,14 @@ int gb_host_unload_driver(const char *name)
 		mutex_unlock(&gb_host_lock);
 		return -ENOENT;
 	}
-	if (drv->unloading) {
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	if (drv->unloading || drv->init_running) {
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
 		mutex_unlock(&gb_host_lock);
 		return -EBUSY;
 	}
 	drv->unloading = true;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
 	/*
 	 * Standard NT I/O Manager teardown order: close any still-open FILE_OBJECTs
@@ -3106,6 +3181,7 @@ int gb_host_list_drivers(struct gb_list_drivers *out)
 		info = &out->drivers[n++];
 		memset(info, 0, sizeof(*info));
 		info->driver_id = drv->id;
+		info->flags = READ_ONCE(drv->init_flags);
 		info->image_size = drv->image_size;
 		info->image_base = (u64)(uintptr_t)drv->image_base;
 		info->entry_point = (u64)(uintptr_t)((u8 *)drv->image_base + drv->entry_rva);

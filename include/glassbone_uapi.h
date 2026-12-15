@@ -55,6 +55,11 @@ struct gb_unload_driver {
 	char name[GLASSBONE_MAX_NAME]; /* driver name or NT device name */
 };
 
+/* gb_driver_info.flags records completed entry points. A mapped image can have none. */
+#define GB_DRIVER_ENTRY_SUCCEEDED 0x1U
+#define GB_DRIVER_INIT_FAILED     0x2U
+#define GB_DRIVER_DLL_INITIALIZED 0x4U
+
 struct gb_driver_info {
 	__u32 driver_id;
 	__u32 image_size;

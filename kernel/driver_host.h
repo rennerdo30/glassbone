@@ -62,7 +62,10 @@ struct gb_loaded_driver {
 	u32                exception_rva;
 	u32                exception_size;
 	bool               has_rwx_sections;
-	bool               initialized;
+	bool               initialized; /* cleanup required even after a failed entry */
+	bool               init_running;
+	u32                init_flags; /* completed entry points, under gb_registry_lock */
+	NTSTATUS           init_status;
 	bool               from_image_set;
 	bool               unloading;
 	struct gb_entropy_timing timing;
