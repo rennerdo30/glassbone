@@ -23,6 +23,7 @@ DECLSPEC_IMPORT ULONG NTAPI DbgPrint(const char *fmt, ...);
 DECLSPEC_IMPORT PVOID NTAPI ExAllocatePool2(POOL_FLAGS flags, SIZE_T num_bytes, ULONG tag);
 DECLSPEC_IMPORT void  NTAPI ExFreePoolWithTag(PVOID ptr, ULONG tag);
 DECLSPEC_IMPORT void  NTAPI RtlInitUnicodeString(PUNICODE_STRING dst, const WCHAR *src);
+DECLSPEC_IMPORT void  NTAPI RtlFreeUnicodeString(PUNICODE_STRING str);
 DECLSPEC_IMPORT void  NTAPI RtlCopyMemory(PVOID dst, const void *src, SIZE_T len);
 DECLSPEC_IMPORT void  NTAPI RtlZeroMemory(PVOID dst, SIZE_T len);
 DECLSPEC_IMPORT void  NTAPI KeInitializeSpinLock(KSPIN_LOCK *lock);
@@ -36,6 +37,9 @@ DECLSPEC_IMPORT NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT drv_obj,
 					      BOOLEAN exclusive,
 					      PDEVICE_OBJECT *out_dev);
 DECLSPEC_IMPORT void  NTAPI IoDeleteDevice(PDEVICE_OBJECT dev_obj);
+DECLSPEC_IMPORT NTSTATUS NTAPI IoRegisterDeviceInterface(PDEVICE_OBJECT device,
+	const GUID *class_guid, PUNICODE_STRING reference, PUNICODE_STRING link);
+DECLSPEC_IMPORT NTSTATUS NTAPI IoSetDeviceInterfaceState(PUNICODE_STRING link, BOOLEAN enable);
 DECLSPEC_IMPORT void  NTAPI IoCompleteRequest(PIRP irp, CCHAR priority_boost);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwAllocateVirtualMemory(HANDLE process, PVOID *base,
 	ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
@@ -75,6 +79,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewInSystemSpace(PVOID base);
 #define IOCTL_GLASSBONE_VM_SELFTEST 0x00222008U
 #define IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST 0x0022200CU
 #define IOCTL_GLASSBONE_IMAGE_VM_SELFTEST 0x00222010U
+#define IOCTL_GLASSBONE_INTERFACE_STATE 0x00222014U
 #define MEM_RELEASE             0x00008000U
 #define SEC_RESERVE             0x04000000U
 #define SECTION_MAP_WRITE       0x0002U
@@ -93,6 +98,8 @@ struct hello_dev_ext {
 	uint64_t   ioctl_count;
 	char      *scratch_buf;
 	size_t     scratch_size;
+	UNICODE_STRING test_interface;
+	BOOLEAN changing_interface;
 };
 
 static const WCHAR g_device_name[] = L"\\Device\\GlassboneHello";
@@ -532,6 +539,62 @@ fail:
 	return STATUS_UNSUCCESSFUL;
 }
 
+/* Opt-in test interface. Only this device and fixed class are selectable. */
+static NTSTATUS hello_interface_state(PDEVICE_OBJECT device, ULONG enable)
+{
+	static const GUID test_class = {
+		0x21d74987, 0x2d16, 0x49bb, {0x94, 0xec, 0x62, 0xe5, 0x03, 0x9c, 0x5b, 0x47}
+	};
+	struct hello_dev_ext *ext = device->DeviceExtension;
+	KIRQL irql;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (enable > 1)
+		return STATUS_INVALID_PARAMETER;
+	irql = KeAcquireSpinLockRaiseToDpc(&ext->lock);
+	if (ext->changing_interface) {
+		KeReleaseSpinLock(&ext->lock, irql);
+		return (NTSTATUS)0x80000011; /* STATUS_DEVICE_BUSY */
+	}
+	ext->changing_interface = 1;
+	KeReleaseSpinLock(&ext->lock, irql);
+	if (!ext->test_interface.Buffer)
+		st = IoRegisterDeviceInterface(device, &test_class, NULL, &ext->test_interface);
+	if (NT_SUCCESS(st))
+		st = IoSetDeviceInterfaceState(&ext->test_interface, (BOOLEAN)enable);
+	irql = KeAcquireSpinLockRaiseToDpc(&ext->lock);
+	ext->changing_interface = 0;
+	KeReleaseSpinLock(&ext->lock, irql);
+	return st;
+}
+
+/* The sample keeps no per-open resources. Check that the host delivered
+ * the current stack location for this device and a consistent file object.
+ */
+static NTSTATUS NTAPI HelloFile(PDEVICE_OBJECT dev_obj, PIRP irp)
+{
+	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
+	NTSTATUS st = STATUS_INVALID_PARAMETER;
+
+	irp->IoStatus.Information = 0;
+	if (dev_obj && stack && stack->DeviceObject == dev_obj && stack->FileObject &&
+	    (!irp->Tail.OriginalFileObject || irp->Tail.OriginalFileObject == stack->FileObject)) {
+		switch (stack->MajorFunction) {
+		case IRP_MJ_CREATE:
+			irp->IoStatus.Information = 1; /* FILE_OPENED */
+			st = STATUS_SUCCESS;
+			break;
+		case IRP_MJ_CLEANUP:
+		case IRP_MJ_CLOSE:
+			st = STATUS_SUCCESS;
+			break;
+		}
+	}
+	irp->IoStatus.Status = st;
+	IoCompleteRequest(irp, IO_NO_INCREMENT);
+	return st;
+}
+
 static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
@@ -543,6 +606,19 @@ static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 	KIRQL irql;
 	uint64_t seq;
 
+	if (code == IOCTL_GLASSBONE_INTERFACE_STATE) {
+		NTSTATUS st = STATUS_INVALID_PARAMETER;
+		ULONG enable;
+
+		if (sys_buf && in_len == sizeof(enable) && !out_len) {
+			RtlCopyMemory(&enable, sys_buf, sizeof(enable));
+			st = hello_interface_state(dev_obj, enable);
+		}
+		irp->IoStatus.Status = st;
+		irp->IoStatus.Information = 0;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return st;
+	}
 	if (code == IOCTL_GLASSBONE_VM_SELFTEST || code == IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST ||
 	    code == IOCTL_GLASSBONE_IMAGE_VM_SELFTEST) {
 		static const char private_pass[] = "PASS private VM";
@@ -642,6 +718,10 @@ static void NTAPI HelloUnload(PDRIVER_OBJECT drv_obj)
 	if (dev_obj) {
 		struct hello_dev_ext *ext = (struct hello_dev_ext *)dev_obj->DeviceExtension;
 
+		if (ext && ext->test_interface.Buffer) {
+			IoSetDeviceInterfaceState(&ext->test_interface, 0);
+			RtlFreeUnicodeString(&ext->test_interface);
+		}
 		if (ext && ext->scratch_buf) {
 			DbgPrint("hello_drv.sys: freeing scratch pool (handled %llu ioctls)\n",
 				 ext->ioctl_count);
@@ -682,6 +762,9 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv_obj, PUNICODE_STRING reg_path)
 	}
 
 	dev_obj->Flags |= DO_BUFFERED_IO;
+	drv_obj->MajorFunction[IRP_MJ_CREATE] = HelloFile;
+	drv_obj->MajorFunction[IRP_MJ_CLEANUP] = HelloFile;
+	drv_obj->MajorFunction[IRP_MJ_CLOSE] = HelloFile;
 	drv_obj->MajorFunction[IRP_MJ_DEVICE_CONTROL] = HelloDeviceControl;
 	drv_obj->DriverUnload = HelloUnload;
 

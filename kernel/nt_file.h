@@ -11,6 +11,8 @@
 struct file;
 
 extern POBJECT_TYPE gb_io_file_object_type;
+/* Internal driver file. The returned Ob reference pins the selected device. */
+NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, PVOID *out);
 
 int gb_file_init(void);
 void gb_file_exit(void);

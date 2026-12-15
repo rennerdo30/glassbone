@@ -165,6 +165,7 @@ static struct workqueue_struct *gb_ob_wq;
 
 POBJECT_TYPE gb_ob_type_type;
 POBJECT_TYPE gb_ob_directory_type;
+POBJECT_TYPE gb_ob_device_type;
 POBJECT_TYPE gb_ob_symlink_type;
 static POBJECT_TYPE gb_ob_user_apc_reserve_type;
 static POBJECT_TYPE gb_ob_io_comp_reserve_type;
@@ -651,6 +652,8 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 	}
 	o->name_info.Directory = dir->body;
 	o->parent = dir;
+	if (o->attributes & GB_OBJ_PERMANENT)
+		o->header[GB_OB_HEADER_FLAGS] |= GB_OB_FLAG_PERMANENT;
 	gb_ob_reference(dir->body);
 	list_add_tail(&o->dir_link, &((struct gb_ob_dir *)dir->body)->entries);
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
@@ -658,7 +661,7 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 }
 
 /* Temporary objects leave the namespace when their last handle closes. */
-static void gb_ob_unlink_name(struct gb_ob_object *o)
+static bool gb_ob_unlink_name(struct gb_ob_object *o)
 {
 	struct gb_ob_object *dir;
 	unsigned long flags;
@@ -673,6 +676,18 @@ static void gb_ob_unlink_name(struct gb_ob_object *o)
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
 	if (dir)
 		gb_ob_dereference(dir->body);
+	return dir != NULL;
+}
+
+void gb_ob_unpublish_device(PDEVICE_OBJECT device)
+{
+	struct gb_ob_object *o = gb_ob_of(device);
+
+	/* Only the host owner removes this name. ObInsertObject takes one
+	 * permanent reference for a named object in addition to the owner's.
+	 */
+	if (gb_ob_unlink_name(o))
+		gb_ob_dereference(device);
 }
 
 /* ---- Types and objects ---- */
@@ -2009,10 +2024,8 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 				st = ls;
 				goto fail;
 			}
-			if (o->attributes & GB_OBJ_PERMANENT) {
-				o->header[GB_OB_HEADER_FLAGS] |= GB_OB_FLAG_PERMANENT;
+			if (o->attributes & GB_OBJ_PERMANENT)
 				gb_ob_reference(object);
-			}
 		} else {
 			st = lookup ? lookup : STATUS_OBJECT_PATH_NOT_FOUND;
 			goto fail;
@@ -2293,6 +2306,14 @@ static const struct gb_object_type_initializer gb_ob_kernel_type_init = {
 	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
 };
 
+static const struct gb_object_type_initializer gb_ob_directory_init = {
+	.Length = sizeof(struct gb_object_type_initializer),
+	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
+	/* READ_CONTROL plus query, create object/subdirectory, or traverse. */
+	.GenericMapping = { 0x20001, 0x2000c, 0x20002, 0xf000f },
+	.ValidAccessMask = 0xf000f,
+};
+
 static void gb_ob_dir_delete(PVOID object)
 {
 	struct gb_ob_dir *d = (struct gb_ob_dir *)object;
@@ -2327,10 +2348,11 @@ int gb_ob_init(void)
 	if (!gb_ob_wq || !gb_ob_kernel_table)
 		goto nomem;
 	if (gb_ob_create_type(L"Type", &gb_ob_kernel_type_init, NULL, &gb_ob_type_type) ||
-	    gb_ob_create_type(L"Directory", &gb_ob_kernel_type_init, &dir_procs,
+	    gb_ob_create_type(L"Directory", &gb_ob_directory_init, &dir_procs,
 			      &gb_ob_directory_type) ||
 	    gb_ob_create_type(L"SymbolicLink", &gb_ob_kernel_type_init, NULL,
-			      &gb_ob_symlink_type))
+			      &gb_ob_symlink_type) ||
+	    gb_ob_create_type(L"Device", &gb_ob_kernel_type_init, NULL, &gb_ob_device_type))
 		goto nomem;
 
 	/* The root directory has no name and no parent */
@@ -2417,6 +2439,7 @@ void gb_ob_exit(void)
 	}
 	gb_ob_root = NULL;
 	gb_ob_types_dir = NULL;
+	gb_ob_device_type = NULL;
 	gb_ob_gbexec_type = NULL;
 	gb_ob_gbexec_object = NULL;
 	gb_ob_user_apc_reserve_type = NULL;
@@ -2831,117 +2854,128 @@ out:
  */
 NTSTATUS gb_svc_NtQueryDirectoryObject(const u64 *a)
 {
-	struct gb_ob_entry_snap {
-		WCHAR  name[GB_OB_MAX_NAME];
-		size_t name_chars;
-		const UNICODE_STRING *type;
+	struct directory_entry {
+		UNICODE_STRING name, type;
 	};
+	struct directory_entry terminator = { };
+	const ULONG record = sizeof(terminator);
 	u8 __user *ubuf = (u8 __user *)(uintptr_t)a[1];
-	ULONG length = (ULONG)a[2], context = 0, index, taken = 0, used;
-	bool single = (u8)a[3], restart = (u8)a[4];
-	struct gb_ob_entry_snap *snap = NULL;
-	struct gb_ob_object *dir, *o;
-	size_t count = 0, i, strings;
+	ULONG __user *cursor = (ULONG __user *)(uintptr_t)a[5];
+	ULONG __user *returned = (ULONG __user *)(uintptr_t)a[6];
+	ULONG length = (ULONG)a[2], context = 0, used = record;
+	bool single = (u8)a[3], restart = (u8)a[4], more = false;
+	struct gb_ob_object *o, **snap = NULL;
+	struct gb_ob_dir *dir;
 	unsigned long flags;
-	u8 *kbuf = NULL;
+	size_t i, count = 0, capacity, taken = 0;
+	u8 *buf = NULL;
 	PVOID object;
+	ACCESS_MASK grant;
 	NTSTATUS st;
 
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_ob_directory_type, &object,
-				       NULL);
+				       &grant);
 	if (st)
 		return st;
-	dir = gb_ob_of(object);
-	if (!restart && a[5] &&
-	    copy_from_user(&context, (const void __user *)(uintptr_t)a[5], sizeof(context))) {
+	if (!(grant & 1U)) { /* DIRECTORY_QUERY */
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	if (!cursor || (!restart && get_user(context, cursor))) {
 		st = STATUS_ACCESS_VIOLATION;
 		goto out;
 	}
-
-	/* Snapshot the entries from the context on */
-	spin_lock_irqsave(&gb_ob_lock, flags);
-	list_for_each_entry(o, &((struct gb_ob_dir *)dir->body)->entries, dir_link)
-		count++;
-	spin_unlock_irqrestore(&gb_ob_lock, flags);
-	snap = kvcalloc(count ? count : 1, sizeof(*snap), GFP_KERNEL);
+	dir = object;
+	/* Bound storage by live objects and the number of records that could
+	 * fit, even if the caller supplies ULONG_MAX as the buffer size.
+	 */
+	if (!single) {
+		spin_lock_irqsave(&gb_ob_lock, flags);
+		list_for_each_entry(o, &dir->entries, dir_link)
+			count++;
+		spin_unlock_irqrestore(&gb_ob_lock, flags);
+	}
+	capacity = single ? 1 : max_t(size_t, 1, min_t(size_t, count, length / record));
+	snap = kvmalloc_array(capacity, sizeof(*snap), GFP_KERNEL);
 	if (!snap) {
 		st = STATUS_INSUFFICIENT_RESOURCES;
 		goto out;
 	}
+	/* Names and type strings are immutable while referenced. Keep the
+	 * actual objects alive across unlink, but never copy to user under lock.
+	 */
 	i = 0;
 	spin_lock_irqsave(&gb_ob_lock, flags);
-	list_for_each_entry(o, &((struct gb_ob_dir *)dir->body)->entries, dir_link) {
-		if (i >= count)
-			break;
-		snap[i].name_chars = min_t(size_t, o->name_info.Name.Length / sizeof(WCHAR),
-					   GB_OB_MAX_NAME - 1);
-		memcpy(snap[i].name, o->name_info.Name.Buffer, snap[i].name_chars * sizeof(WCHAR));
-		snap[i].type = gb_ob_type_name(gb_ob_rec(o)->body);
-		i++;
-	}
-	count = i;
-	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	list_for_each_entry(o, &dir->entries, dir_link) {
+		const UNICODE_STRING *type;
+		ULONG bytes;
 
-	if (context >= count) {
-		st = STATUS_NO_MORE_ENTRIES;
-		goto out;
-	}
-	kbuf = kvzalloc(length ? length : 1, GFP_KERNEL);
-	if (!kbuf) {
-		st = STATUS_INSUFFICIENT_RESOURCES;
-		goto out;
-	}
-	/* Entries first, strings from the end of the entry array on */
-	for (index = context; index < count; index++) {
-		ULONG n = index - context + 1;
-		ULONG head = (n + 1) * (ULONG)(2 * sizeof(UNICODE_STRING));
-
-		strings = 0;
-		for (i = context; i <= index; i++)
-			strings += (snap[i].name_chars + 1) * sizeof(WCHAR) +
-				   snap[i].type->Length + sizeof(WCHAR);
-		if (head + strings > length)
+		if (i++ < context)
+			continue;
+		type = gb_ob_type_name(gb_ob_rec(o)->body);
+		bytes = record + o->name_info.Name.Length + type->Length + 2 * sizeof(WCHAR);
+		if (taken == capacity || used > length || bytes > length - used) {
+			if (!taken)
+				used += bytes; /* entry, terminator and two NUL-terminated strings */
+			more = true;
 			break;
-		taken = n;
+		}
+		atomic64_inc(gb_ob_pointers(o));
+		snap[taken++] = o;
+		used += bytes;
 		if (single)
 			break;
 	}
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+
 	if (!taken) {
-		ULONG need = 3 * (ULONG)(2 * sizeof(UNICODE_STRING)) +
-			     (ULONG)((snap[context].name_chars + 1) * sizeof(WCHAR)) +
-			     snap[context].type->Length + sizeof(WCHAR);
+		if (more) {
+			st = STATUS_BUFFER_TOO_SMALL;
+		} else {
+			st = STATUS_NO_MORE_ENTRIES;
+			used = ubuf && length >= record ? record : 0;
+			if (used && copy_to_user(ubuf, &terminator, record)) {
+				st = STATUS_ACCESS_VIOLATION;
+				goto out;
+			}
+		}
+	} else {
+		ULONG off = (taken + 1) * record;
 
-		st = STATUS_BUFFER_TOO_SMALL;
-		if (a[6] && copy_to_user((void __user *)(uintptr_t)a[6], &need, sizeof(need)))
+		buf = kvzalloc(used, GFP_KERNEL);
+		if (!buf) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			goto out;
+		}
+		for (i = 0; i < taken; i++) {
+			struct directory_entry *entry = ((struct directory_entry *)buf) + i;
+			const UNICODE_STRING *name = &snap[i]->name_info.Name;
+			const UNICODE_STRING *type = gb_ob_type_name(gb_ob_rec(snap[i])->body);
+
+			entry->name.Length = name->Length;
+			entry->name.MaximumLength = name->Length + sizeof(WCHAR);
+			entry->name.Buffer = (WCHAR *)(ubuf + off);
+			memcpy(buf + off, name->Buffer, name->Length);
+			off += entry->name.MaximumLength;
+			entry->type.Length = type->Length;
+			entry->type.MaximumLength = type->Length + sizeof(WCHAR);
+			entry->type.Buffer = (WCHAR *)(ubuf + off);
+			memcpy(buf + off, type->Buffer, type->Length);
+			off += entry->type.MaximumLength;
+		}
+		if (copy_to_user(ubuf, buf, used)) {
 			st = STATUS_ACCESS_VIOLATION;
-		goto out;
+			goto out;
+		}
+		context += taken;
+		st = more ? STATUS_MORE_ENTRIES : STATUS_SUCCESS;
 	}
-	used = (taken + 1) * (ULONG)(2 * sizeof(UNICODE_STRING));
-	for (i = 0; i < taken; i++) {
-		UNICODE_STRING *e = (UNICODE_STRING *)(kbuf + i * 2 * sizeof(UNICODE_STRING));
-		struct gb_ob_entry_snap *s = &snap[context + i];
-		ULONG nb = (ULONG)(s->name_chars * sizeof(WCHAR));
-
-		memcpy(kbuf + used, s->name, nb);
-		e[0].Buffer = (WCHAR *)(ubuf + used);
-		e[0].Length = (USHORT)nb;
-		e[0].MaximumLength = (USHORT)(nb + sizeof(WCHAR));
-		used += nb + sizeof(WCHAR);
-		memcpy(kbuf + used, s->type->Buffer, s->type->Length);
-		e[1].Buffer = (WCHAR *)(ubuf + used);
-		e[1].Length = s->type->Length;
-		e[1].MaximumLength = (USHORT)(s->type->Length + sizeof(WCHAR));
-		used += s->type->Length + sizeof(WCHAR);
-	}
-	context += taken;
-	if (copy_to_user(ubuf, kbuf, used) ||
-	    (a[5] && copy_to_user((void __user *)(uintptr_t)a[5], &context, sizeof(context))) ||
-	    (a[6] && copy_to_user((void __user *)(uintptr_t)a[6], &used, sizeof(used))))
+	if ((returned && put_user(used, returned)) || put_user(context, cursor))
 		st = STATUS_ACCESS_VIOLATION;
-	else
-		st = (context < count && !single) ? STATUS_MORE_ENTRIES : STATUS_SUCCESS;
 out:
-	kvfree(kbuf);
+	for (i = 0; i < taken; ++i)
+		gb_ob_dereference(snap[i]->body);
+	kvfree(buf);
 	kvfree(snap);
 	gb_ob_dereference(object);
 	return st;

@@ -52,6 +52,7 @@
 #include "nt_abi.h"
 #include "nt_syscall.h"
 #include "nt_exports.h"
+#include "nt_cmnotify.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_ob.h"
@@ -95,11 +96,9 @@ struct gb_object_type_stub {
 };
 
 static struct gb_object_type_stub gb_type_file_obj      = { 0x46494C45U, "File" };
-static struct gb_object_type_stub gb_type_device_obj    = { 0x44455643U, "Device" };
 static struct gb_object_type_stub gb_type_driver_obj    = { 0x44525652U, "Driver" };
 static u32 gb_opaque_handle_sentinel                    = 0x47425354U;
 
-static POBJECT_TYPE gb_io_device_type    = &gb_type_device_obj;
 static POBJECT_TYPE gb_io_driver_type    = &gb_type_driver_obj;
 
 /* NT kernel global data exports */
@@ -723,6 +722,12 @@ static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
 	if (!ent)
 		return;
 	switch (ent->kind) {
+	case GB_KHND_DEVFILE:
+		if (ent->object) {
+			gb_input_cancel_file(ent->object);
+			gb_ob_dereference(ent->object);
+		}
+		break;
 	case GB_KHND_PROCESS:
 	case GB_KHND_THREAD:
 		if (ent->object)
@@ -1743,6 +1748,11 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 		if (ent->object) {
 			PVOID fo = ent->object;
 
+			if (obj_type && obj_type != gb_io_file_object_type) {
+				spin_unlock_irqrestore(&gb_khandle_lock, flags);
+				return STATUS_OBJECT_TYPE_MISMATCH;
+			}
+			gb_ob_reference(fo);
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 			*out_object = fo;
 			if (hi) {
@@ -4947,8 +4957,6 @@ static NTSTATUS NTAPI nt_ZwClose(HANDLE handle)
 	if (!ent)
 		return STATUS_INVALID_HANDLE;
 
-	if (ent->kind == GB_KHND_DEVFILE && ent->object)
-		gb_input_cancel_file(ent->object);
 
 	gb_khandle_free_entry(ent);
 	return STATUS_SUCCESS;
@@ -6002,6 +6010,224 @@ out:
 
 static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name);
 
+/* The caller owns the returned File reference. Its device pointer remains
+ * valid without holding the registry lock across any driver call.
+ */
+static NTSTATUS gb_open_driver_file(const char *name, PVOID *file, PDEVICE_OBJECT *device)
+{
+	PDEVICE_OBJECT top = gb_dev_iface_lookup_device(name);
+	NTSTATUS st;
+
+	*file = NULL;
+	*device = NULL;
+	if (!top) {
+		PDEVICE_OBJECT base = gb_host_reference_device(name);
+
+		if (!base)
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+		top = gb_host_reference_stack(base, false);
+		gb_ob_dereference(base);
+		if (!top)
+			return STATUS_NO_SUCH_DEVICE;
+	}
+	st = gb_file_new_device(top, name, file);
+	if (NT_SUCCESS(st))
+		*device = top;
+	gb_ob_dereference(top);
+	return st;
+}
+
+/* Only synchronous Zw requests own these IRPs. An expired wait drops the
+ * caller's reference, never the driver's. A late completion has no pointers
+ * to the original caller's buffers, status block or stack event.
+ */
+struct gb_zw_device_io {
+	struct hlist_node owner;
+	struct list_head pending;
+	refcount_t refs;
+	struct completion done;
+	PVOID file;
+	PDEVICE_OBJECT device;
+	PIRP irp;
+	PMDL mdl;
+	void *input, *output;
+};
+
+static DEFINE_SPINLOCK(gb_zw_io_lock);
+static LIST_HEAD(gb_zw_pending);
+
+static void gb_zw_io_put(struct gb_zw_device_io *io)
+{
+	if (!refcount_dec_and_test(&io->refs))
+		return;
+	gb_host_release_request(&io->owner);
+	if (io->mdl)
+		nt_IoFreeMdl(io->mdl);
+	kvfree(io->input);
+	kvfree(io->output);
+	gb_nt_free_irp(io->irp);
+	gb_ob_dereference(io->file);
+	gb_ob_dereference(io->device);
+	kfree(io);
+}
+
+/* A driver may complete inline before returning STATUS_PENDING. A synchronous
+ * rejection without IoCompleteRequest must release the very same reference.
+ */
+static void gb_zw_io_finish(struct gb_zw_device_io *io)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&gb_zw_io_lock, flags);
+	pending = !list_empty(&io->pending);
+	if (pending)
+		list_del_init(&io->pending);
+	spin_unlock_irqrestore(&gb_zw_io_lock, flags);
+	if (pending) {
+		complete(&io->done);
+		gb_zw_io_put(io);
+	}
+}
+
+static NTSTATUS NTAPI gb_zw_device_complete(PDEVICE_OBJECT device, PIRP irp, PVOID ctx)
+{
+	(void)device;
+	(void)irp;
+	gb_zw_io_finish(ctx);
+	return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* All driver workers and images are gone at final module teardown. */
+static void gb_zw_io_drain(void)
+{
+	struct gb_zw_device_io *io, *tmp;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&gb_zw_io_lock, flags);
+	list_splice_init(&gb_zw_pending, &dead);
+	spin_unlock_irqrestore(&gb_zw_io_lock, flags);
+	list_for_each_entry_safe(io, tmp, &dead, pending) {
+		list_del_init(&io->pending);
+		gb_zw_io_put(io);
+	}
+}
+
+static NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK iosb,
+				     u8 major, ULONG code, PVOID in, ULONG in_len,
+				     PVOID out, ULONG out_len)
+{
+	struct gb_zw_device_io *io;
+	PIO_STACK_LOCATION sl;
+	PIRP irp;
+	unsigned long flags;
+	ULONG method = code & 3;
+	size_t size = method ? in_len : max(in_len, out_len);
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	ULONG_PTR bytes = 0;
+
+	if ((in_len && !in) || (out_len && !out) ||
+	    in_len > SZ_32M || out_len > SZ_32M) {
+		st = STATUS_INVALID_PARAMETER;
+		goto result;
+	}
+	io = kzalloc(sizeof(*io), GFP_KERNEL);
+	if (!io)
+		goto result;
+	refcount_set(&io->refs, 1);
+	init_completion(&io->done);
+	gb_ob_reference(file);
+	gb_ob_reference(device);
+	io->file = file;
+	io->device = device;
+	if (!gb_host_claim_request(device, &io->owner)) {
+		st = STATUS_NO_SUCH_DEVICE;
+		goto release;
+	}
+	irp = io->irp = gb_nt_alloc_irp(device->StackSize);
+	if (!irp)
+		goto release;
+	irp->RequestorMode = KernelMode;
+	irp->Tail.OriginalFileObject = file;
+	irp->IoStatus.Status = STATUS_PENDING;
+	sl = irp->Tail.CurrentStackLocation - 1;
+	sl->MajorFunction = major;
+	sl->FileObject = file;
+	sl->CompletionRoutine = (PVOID)gb_zw_device_complete;
+	sl->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+	sl->Context = io;
+	if (major == IRP_MJ_DEVICE_CONTROL) {
+		/* Use request-owned memory, independent of the dispatching driver's
+		 * pool. Only the waiting caller may copy a successful result back.
+		 */
+		if (size) {
+			io->input = kvzalloc(size, GFP_KERNEL);
+			if (!io->input)
+				goto release;
+			if (in_len)
+				memcpy(io->input, in, in_len);
+		}
+		if (method && out_len) {
+			io->output = kvzalloc(out_len, GFP_KERNEL);
+			if (!io->output)
+				goto release;
+			if (method == 1) /* METHOD_IN_DIRECT */
+				memcpy(io->output, out, out_len);
+		}
+		sl->Parameters.DeviceIoControl.IoControlCode = code;
+		sl->Parameters.DeviceIoControl.InputBufferLength = in_len;
+		sl->Parameters.DeviceIoControl.OutputBufferLength = out_len;
+		irp->UserBuffer = method ? io->output : io->input;
+		if (method == 3) {
+			sl->Parameters.DeviceIoControl.Type3InputBuffer = io->input;
+		} else {
+			irp->AssociatedIrp.SystemBuffer = io->input;
+			if (!method)
+				irp->Flags |= 0x10U | (out_len ? 0x40U : 0);
+			else if (out_len) {
+				io->mdl = nt_IoAllocateMdl(io->output, out_len, 0, 0, irp);
+				if (!io->mdl)
+					goto release;
+				io->mdl->MdlFlags |= MDL_PAGES_LOCKED;
+			}
+		}
+	}
+	refcount_inc(&io->refs);
+	spin_lock_irqsave(&gb_zw_io_lock, flags);
+	list_add_tail(&io->pending, &gb_zw_pending);
+	spin_unlock_irqrestore(&gb_zw_io_lock, flags);
+	st = gb_nt_call_driver(device, irp);
+	if (st != STATUS_PENDING)
+		gb_zw_io_finish(io);
+	if (!wait_for_completion_timeout(&io->done, msecs_to_jiffies(5000))) {
+		st = (NTSTATUS)0xc00000b5L; /* STATUS_IO_TIMEOUT is a failure */
+		goto release;
+	}
+	if (NT_SUCCESS(st) && irp->IoStatus.Status != STATUS_PENDING)
+		st = irp->IoStatus.Status;
+	if (st == STATUS_TIMEOUT)
+		st = (NTSTATUS)0xc00000b5L; /* STATUS_IO_TIMEOUT */
+	if (st == STATUS_PENDING)
+		st = STATUS_INVALID_DEVICE_REQUEST;
+	if (NT_SUCCESS(st)) {
+		bytes = irp->IoStatus.Information;
+		if (major == IRP_MJ_DEVICE_CONTROL && method != 1 && bytes) {
+			bytes = min_t(ULONG_PTR, bytes, out_len);
+			if (bytes)
+				memcpy(out, method ? io->output : io->input, bytes);
+		}
+	}
+release:
+	gb_zw_io_put(io);
+result:
+	if (iosb) {
+		iosb->Status = st;
+		iosb->Information = bytes;
+	}
+	return st;
+}
+
 static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 				      ACCESS_MASK desired_access,
 				      POBJECT_ATTRIBUTES obj_attr,
@@ -6041,75 +6267,33 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 
 	/* Open registered device interfaces (\??\...) and NT device objects (\Device\...) */
 	{
-		PDEVICE_OBJECT dobj = gb_dev_iface_lookup_device(nt_path);
+		PDEVICE_OBJECT top;
+		PVOID fo;
+		NTSTATUS open = gb_open_driver_file(nt_path, &fo, &top);
 
-		if (!dobj && strncasecmp(nt_path, "\\Device\\", 8) == 0)
-			dobj = gb_host_find_device_object(nt_path);
-		if (dobj) {
-			PDEVICE_OBJECT top = dobj;
-			u8 *fo;
+		if (open != STATUS_OBJECT_NAME_NOT_FOUND && !NT_SUCCESS(open))
+			return open;
+		if (NT_SUCCESS(open)) {
+			NTSTATUS st = gb_zw_driver_request(top, fo, iosb, IRP_MJ_CREATE,
+							   0, NULL, 0, NULL, 0);
 
-			while (top->AttachedDevice)
-				top = top->AttachedDevice;
-			fo = gb_pool_alloc_common(0xD8, 0x656C6946U /* 'File' */, true);
-			if (!fo)
-				return STATUS_INSUFFICIENT_RESOURCES;
-			*(s16 *)(fo + 0x00) = 5;    /* IO_TYPE_FILE */
-			*(s16 *)(fo + 0x02) = 0xD8; /* sizeof(FILE_OBJECT) */
-			*(PDEVICE_OBJECT *)(fo + 0x08) = dobj;
-			nt_KeInitializeEvent((PKEVENT)(fo + 0x80), SynchronizationEvent, 1); /* Lock */
-			nt_KeInitializeEvent((PKEVENT)(fo + 0x98), NotificationEvent, 0);    /* Event */
-			((PLIST_ENTRY)(fo + 0xC0))->Flink = (PLIST_ENTRY)(fo + 0xC0);        /* IrpList */
-			((PLIST_ENTRY)(fo + 0xC0))->Blink = (PLIST_ENTRY)(fo + 0xC0);
-
-			/* Dispatch IRP_MJ_CREATE (0) down the device stack if supported */
-			if (top->DriverObject && top->DriverObject->MajorFunction[0]) {
-				struct {
-					KEVENT          ev;
-					IO_STATUS_BLOCK ciosb;
-				} *cctx = kzalloc(sizeof(*cctx), GFP_KERNEL);
-				PIRP irp = cctx ? gb_nt_alloc_irp((CCHAR)(top->StackSize + 1)) : NULL;
-
-				if (irp && cctx) {
-					PIO_STACK_LOCATION next_sl;
-					NTSTATUS cst, wst = STATUS_SUCCESS;
-
-					nt_KeInitializeEvent(&cctx->ev, NotificationEvent, 0);
-					irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-					irp->UserEvent = &cctx->ev;
-					irp->UserIosb = &cctx->ciosb;
-					irp->RequestorMode = KernelMode;
-					next_sl = irp->Tail.CurrentStackLocation - 1;
-					next_sl->MajorFunction = 0; /* IRP_MJ_CREATE */
-					next_sl->FileObject = fo;
-					cst = gb_nt_call_driver(top, irp);
-					if (cst == STATUS_PENDING) {
-						PVOID wo = &cctx->ev;
-						s64 to = -50000000LL;
-
-						wst = gb_ke_wait(1, &wo, WaitAny, KernelMode, false, &to);
-					}
-					if (wst != STATUS_TIMEOUT) {
-						gb_nt_free_irp(irp);
-						kfree(cctx);
-					}
-				} else {
-					kfree(cctx);
+			if (!NT_SUCCESS(st)) {
+				gb_ob_dereference(fo);
+				return st;
+			}
+			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL, desired_access);
+			if (!h) {
+				gb_ob_dereference(fo);
+				if (iosb) {
+					iosb->Status = STATUS_INSUFFICIENT_RESOURCES;
+					iosb->Information = 0;
 				}
-			}
-
-			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL, 0);
-			if (!h)
 				return STATUS_INSUFFICIENT_RESOURCES;
-			*file_handle = h;
-			if (iosb) {
-				iosb->Status = STATUS_SUCCESS;
-				iosb->Information = 1; /* FILE_OPENED */
 			}
+			*file_handle = h;
 			if (unlikely(gb_trace_nt))
-				pr_info("glassbone[trace]: ZwCreateFile(DEV '%s' -> dev=%px top=%px) -> OK h=%px fo=%px\n",
-					nt_path, dobj, top, h, fo);
-			return STATUS_SUCCESS;
+				pr_info("glassbone[trace]: ZwCreateFile opened driver device\n");
+			return st;
 		}
 	}
 
@@ -6199,17 +6383,21 @@ static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
 	ent = gb_khandle_find_locked(file_handle);
 	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
 		filp = get_file(ent->filp);
-	else if (ent && ent->kind == GB_KHND_DEVFILE && ent->object)
+	else if (ent && ent->kind == GB_KHND_DEVFILE && ent->object) {
 		dev_fo = ent->object;
+		gb_ob_reference(dev_fo);
+	}
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
 
 	if (dev_fo) {
 		PDEVICE_OBJECT dobj = *(PDEVICE_OBJECT *)((u8 *)dev_fo + 0x08);
+		NTSTATUS st = STATUS_NOT_SUPPORTED;
 
 		if (dobj && gb_input_is_device(dobj))
-			return gb_input_read_file(dobj, dev_fo, event, apc_routine,
-						  apc_context, iosb, buffer, length);
-		return STATUS_NOT_SUPPORTED;
+			st = gb_input_read_file(dobj, dev_fo, event, apc_routine,
+						apc_context, iosb, buffer, length);
+		gb_ob_dereference(dev_fo);
+		return st;
 	}
 
 	if (!filp)
@@ -6749,16 +6937,12 @@ static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
 		return NULL;
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry(ent, &gb_dev_ifaces, list) {
-		if (strcasecmp(ent->link, link_name) == 0) {
-			pdo = ent->pdo;
+		if (ent->enabled && strcasecmp(ent->link, link_name) == 0) {
+			pdo = gb_host_reference_stack(ent->pdo, false);
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
-	if (!pdo)
-		return NULL;
-	while (pdo->AttachedDevice)
-		pdo = pdo->AttachedDevice;
 	return pdo;
 }
 
@@ -6781,8 +6965,20 @@ NTSTATUS gb_dev_iface_register_builtin(PDEVICE_OBJECT pdo, const GUID *guid,
 
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_add_tail(&ent->list, &gb_dev_ifaces);
+	gb_cmnotify_interface(&ent->guid, ent->link, true);
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 	return STATUS_SUCCESS;
+}
+
+/* Called once per removed entry with gb_dev_iface_lock held. An explicit
+ * disable already emitted the removal, so teardown must not send it again.
+ */
+static void gb_dev_iface_remove_locked(struct gb_dev_iface_entry *ent)
+{
+	list_del(&ent->list);
+	if (ent->enabled)
+		gb_cmnotify_interface(&ent->guid, ent->link, false);
+	kfree(ent);
 }
 
 void gb_dev_iface_unregister_pdo(PDEVICE_OBJECT pdo)
@@ -6794,10 +6990,8 @@ void gb_dev_iface_unregister_pdo(PDEVICE_OBJECT pdo)
 		return;
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry_safe(ent, tmp, &gb_dev_ifaces, list) {
-		if (ent->pdo == pdo) {
-			list_del(&ent->list);
-			kfree(ent);
-		}
+		if (ent->pdo == pdo)
+			gb_dev_iface_remove_locked(ent);
 	}
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 }
@@ -6808,42 +7002,14 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 						  PDEVICE_OBJECT *out_dev_obj)
 {
 	char name_a[GLASSBONE_MAX_NAME];
-	PDEVICE_OBJECT dobj, top;
-	u8 *fo = NULL;
-
 	(void)desired_access;
-	if (!obj_name || !out_dev_obj)
+	if (!obj_name || !out_dev_obj || !out_file_obj)
 		return STATUS_INVALID_PARAMETER;
-
-	gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a));
-	dobj = gb_dev_iface_lookup_device(name_a);
-	if (!dobj)
-		dobj = gb_host_find_device_object(name_a);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: IoGetDeviceObjectPointer('%s') -> dev=%px\n",
-			name_a, dobj);
-	if (!dobj)
+	*out_file_obj = NULL;
+	*out_dev_obj = NULL;
+	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-
-	top = dobj;
-	while (top->AttachedDevice)
-		top = top->AttachedDevice;
-
-	if (out_file_obj) {
-		fo = gb_pool_alloc_common(0xD8, 0x656C6946U /* 'File' */, true);
-		if (!fo)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		*(s16 *)(fo + 0x00) = 5;    /* IO_TYPE_FILE */
-		*(s16 *)(fo + 0x02) = 0xD8; /* sizeof(FILE_OBJECT) */
-		*(PDEVICE_OBJECT *)(fo + 0x08) = dobj;
-		nt_KeInitializeEvent((PKEVENT)(fo + 0x80), SynchronizationEvent, 1); /* Lock */
-		nt_KeInitializeEvent((PKEVENT)(fo + 0x98), NotificationEvent, 0);    /* Event */
-		((PLIST_ENTRY)(fo + 0xC0))->Flink = (PLIST_ENTRY)(fo + 0xC0);        /* IrpList */
-		((PLIST_ENTRY)(fo + 0xC0))->Blink = (PLIST_ENTRY)(fo + 0xC0);
-		*out_file_obj = fo;
-	}
-	*out_dev_obj = top;
-	return STATUS_SUCCESS;
+	return gb_open_driver_file(name_a, out_file_obj, out_dev_obj);
 }
 
 static NTSTATUS NTAPI nt_IoValidateDeviceIoControlAccess(PIRP irp, ULONG required_access)
@@ -9735,6 +9901,7 @@ static BOOLEAN NTAPI nt_IoCancelIrp(PIRP irp)
 static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION sl;
+	PDRIVER_OBJECT driver;
 	PDRIVER_DISPATCH fn = NULL;
 
 	if (!dev_obj || !irp)
@@ -9750,8 +9917,9 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 	sl = irp->Tail.CurrentStackLocation;
 	sl->DeviceObject = dev_obj;
 
-	if (dev_obj->DriverObject && sl->MajorFunction <= IRP_MJ_MAXIMUM_FUNCTION)
-		fn = dev_obj->DriverObject->MajorFunction[sl->MajorFunction];
+	driver = READ_ONCE(dev_obj->DriverObject);
+	if (driver && sl->MajorFunction <= IRP_MJ_MAXIMUM_FUNCTION)
+		fn = driver->MajorFunction[sl->MajorFunction];
 
 	if (fn) {
 		u8 major = sl->MajorFunction;
@@ -9944,14 +10112,7 @@ static void NTAPI nt_IoDetachDevice(PDEVICE_OBJECT target_dev)
 
 static PDEVICE_OBJECT NTAPI nt_IoGetAttachedDeviceReference(PDEVICE_OBJECT dev_obj)
 {
-	PDEVICE_OBJECT top = dev_obj;
-
-	if (!top)
-		return NULL;
-	while (top->AttachedDevice)
-		top = top->AttachedDevice;
-	top->ReferenceCount++;
-	return top;
+	return gb_host_reference_stack(dev_obj, false);
 }
 
 static PDEVICE_OBJECT NTAPI nt_IoGetRelatedDeviceObject(PVOID file_obj)
@@ -10169,8 +10330,7 @@ static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: IoRegisterDeviceInterface(pdo=%px) -> '%s'\n",
-			pdo, ent->link);
+		pr_info("glassbone[trace]: IoRegisterDeviceInterface link_chars=%zu\n", nchars);
 	return STATUS_SUCCESS;
 }
 
@@ -10187,7 +10347,9 @@ static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link
 	size_t n_cbs = 0, i;
 	unsigned long flags;
 
-	if (!symbolic_link_name || !symbolic_link_name->Buffer)
+	if (!symbolic_link_name || !symbolic_link_name->Buffer || !symbolic_link_name->Length ||
+	    (symbolic_link_name->Length & 1) || symbolic_link_name->Length > symbolic_link_name->MaximumLength ||
+	    symbolic_link_name->Length / sizeof(WCHAR) >= sizeof(link_a))
 		return STATUS_INVALID_PARAMETER;
 	gb_utf16_to_ascii(symbolic_link_name, link_a, sizeof(link_a));
 
@@ -10201,14 +10363,16 @@ static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link
 			ent->enabled = new_en;
 			iface_guid = ent->guid;
 			strscpy(link_a, ent->link, sizeof(link_a));
+			if (changed)
+				gb_cmnotify_interface(&ent->guid, ent->link, new_en);
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: IoSetDeviceInterfaceState('%s', enable=%u found=%u changed=%u)\n",
-			link_a, (unsigned int)enable, found, changed);
+		pr_info("glassbone[trace]: IoSetDeviceInterfaceState enable=%u found=%u changed=%u\n",
+			(unsigned int)enable, found, changed);
 
 	if (found && changed) {
 		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
@@ -10228,8 +10392,9 @@ static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link
 		for (i = 0; i < n_cbs; i++)
 			gb_pnp_deliver_dev_iface_notif(cbs[i], ctxs[i],
 						       &iface_guid, link_a, enable != 0);
+		return STATUS_SUCCESS;
 	}
-	return STATUS_SUCCESS;
+	return found && enable ? STATUS_OBJECT_NAME_EXISTS : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 /* ---------------- ETW & Windows 10/11 Feature Configuration ---------------- */
@@ -11484,17 +11649,7 @@ static void NTAPI nt_IoSetTopLevelIrp(PIRP irp)
 
 static PDEVICE_OBJECT NTAPI nt_IoGetDeviceAttachmentBaseRef(PDEVICE_OBJECT dev_obj)
 {
-	PDEVICE_OBJECT cur = dev_obj;
-	int depth = 0;
-
-	if (!cur)
-		return NULL;
-	while (cur->DeviceObjectExtension &&
-	       cur->DeviceObjectExtension->AttachedTo &&
-	       depth++ < 32)
-		cur = cur->DeviceObjectExtension->AttachedTo;
-	cur->ReferenceCount++;
-	return cur;
+	return gb_host_reference_stack(dev_obj, true);
 }
 
 static PDEVICE_OBJECT NTAPI nt_IoGetLowerDeviceObject(PDEVICE_OBJECT dev_obj)
@@ -11865,8 +12020,12 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByName(PUNICODE_STRING obj_name,
 
 	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	dev = gb_host_find_device_object(name_a);
+	dev = gb_host_reference_device(name_a);
 	if (dev) {
+		if (obj_type && obj_type != gb_ob_device_type) {
+			gb_ob_dereference(dev);
+			return STATUS_OBJECT_TYPE_MISMATCH;
+		}
 		*out_obj = dev;
 		return STATUS_SUCCESS;
 	}
@@ -13027,62 +13186,33 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 
 	spin_lock_irqsave(&gb_khandle_lock, flags);
 	ent = gb_khandle_find_locked(file_h);
-	if (ent && ent->kind == GB_KHND_DEVFILE)
+	if (ent && ent->kind == GB_KHND_DEVFILE) {
 		fo = ent->object;
+		gb_ob_reference(fo);
+	}
 	spin_unlock_irqrestore(&gb_khandle_lock, flags);
 
 	if (fo) {
-		PDEVICE_OBJECT top = nt_IoGetRelatedDeviceObject(fo);
+		PDEVICE_OBJECT top = gb_host_reference_stack(*(PDEVICE_OBJECT *)((u8 *)fo + 8), false);
 
 		if (top) {
-			struct {
-				KEVENT          kev;
-				IO_STATUS_BLOCK local_iosb;
-			} *dctx = kzalloc(sizeof(*dctx), GFP_KERNEL);
 			PVOID user_ev = NULL;
-			PIRP irp;
-			NTSTATUS st, wst = STATUS_SUCCESS;
+			NTSTATUS st;
 
-			if (!dctx)
-				return STATUS_INSUFFICIENT_RESOURCES;
 			if (ev && NT_SUCCESS(gb_ob_reference_by_handle(ev, gb_ke_event_type,
 								       &user_ev, NULL)))
 				gb_ke_reset_event((PKEVENT)user_ev);
-			nt_KeInitializeEvent(&dctx->kev, NotificationEvent, 0);
-			irp = nt_IoBuildDeviceIoControlRequest(ioctl_code, top, in_buf, in_len,
-							       out_buf, out_len, 0, &dctx->kev,
-							       &dctx->local_iosb);
-			if (!irp) {
-				if (user_ev)
-					gb_ob_dereference(user_ev);
-				kfree(dctx);
-				return STATUS_INSUFFICIENT_RESOURCES;
-			}
-			if (irp->Tail.CurrentStackLocation)
-				(irp->Tail.CurrentStackLocation - 1)->FileObject = fo;
-			st = nt_IofCallDriver(top, irp);
-			if (st == STATUS_PENDING) {
-				PVOID wo = &dctx->kev;
-				s64 to = -50000000LL;
-
-				wst = gb_ke_wait(1, &wo, WaitAny, KernelMode, false, &to);
-				st = (wst == STATUS_TIMEOUT) ? STATUS_TIMEOUT : dctx->local_iosb.Status;
-			}
-			if (wst != STATUS_TIMEOUT) {
-				if (iosb)
-					*iosb = dctx->local_iosb;
-				nt_IoFreeIrp(irp);
-				kfree(dctx);
-			} else if (iosb) {
-				iosb->Status = STATUS_TIMEOUT;
-				iosb->Information = 0;
-			}
+			st = gb_zw_driver_request(top, fo, iosb, IRP_MJ_DEVICE_CONTROL,
+						  ioctl_code, in_buf, in_len, out_buf, out_len);
+			gb_ob_dereference(top);
+			gb_ob_dereference(fo);
 			if (user_ev) {
 				gb_ke_set_event((PKEVENT)user_ev);
 				gb_ob_dereference(user_ev);
 			}
 			return st;
 		}
+		gb_ob_dereference(fo);
 	}
 
 	if (iosb) {
@@ -15876,10 +16006,11 @@ static NTSTATUS NTAPI nt_IoAttachDevice(PDEVICE_OBJECT src, PUNICODE_STRING targ
 	*attached = NULL;
 	if (gb_utf16_to_ascii(target_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	target = gb_host_find_device_object(name_a);
+	target = gb_host_reference_device(name_a);
 	if (!target)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	*attached = nt_IoAttachDeviceToDeviceStack(src, target);
+	gb_ob_dereference(target);
 	return *attached ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
 }
 
@@ -19859,7 +19990,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KdDebuggerNotPresent",               (void *)&gb_kd_debugger_not_present },
 	{ "KeNumberProcessors",                 (void *)&gb_ke_number_processors },
 	{ "MmUserProbeAddress",                 (void *)&gb_mm_user_probe_address },
-	{ "IoDeviceObjectType",                 (void *)&gb_io_device_type },
+	{ "IoDeviceObjectType",                 (void *)&gb_ob_device_type },
 	{ "IoDriverObjectType",                 (void *)&gb_io_driver_type },
 	{ "ExSemaphoreObjectType",              (void *)&gb_ke_semaphore_type },
 	{ "PsInitialSystemProcess",             (void *)&gb_ps_initial_system_process },
@@ -21489,10 +21620,8 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 
 		spin_lock_irqsave(&gb_dev_iface_lock, flags);
 		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
-			if (di->owner == drv) {
-				list_del(&di->list);
-				kfree(di);
-			}
+			if (di->owner == drv)
+				gb_dev_iface_remove_locked(di);
 		}
 		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 	}
@@ -21551,6 +21680,7 @@ void gb_nt_exports_exit(void)
 		destroy_workqueue(gb_dpc_wq);
 		gb_dpc_wq = NULL;
 	}
+	gb_zw_io_drain();
 
 	spin_lock_irqsave(&gb_excb_lock, flags);
 	list_for_each_entry_safe(cbo, cbo_tmp, &gb_excb_objs, list) {
@@ -21597,10 +21727,8 @@ void gb_nt_exports_exit(void)
 		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
 
 		spin_lock_irqsave(&gb_dev_iface_lock, flags);
-		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
-			list_del(&di->list);
-			kfree(di);
-		}
+		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list)
+			gb_dev_iface_remove_locked(di);
 		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 	}
 

@@ -1,0 +1,16 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrint
+    IoCompleteRequest
+    IoCreateDevice
+    IoDeleteDevice
+    IoFileObjectType DATA
+    IoDeviceObjectType DATA
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    RtlInitUnicodeString
+    RtlCopyMemory
+    ZwCreateFile
+    ZwDeviceIoControlFile
+    ZwClose
+    memset

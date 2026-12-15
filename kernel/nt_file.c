@@ -27,6 +27,7 @@
 
 #include "nt_file.h"
 #include "nt_afd.h"
+#include "nt_cmnotify.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
 #include "nt_ke.h"
@@ -80,8 +81,7 @@
 #define GB_AFD_ENDPOINT "\\Device\\Afd\\Endpoint"
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 
-#define GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION 0x00470800U
-#define GB_IOCTL_DEVAPI_GET_NOTIFICATION      0x00470804U
+#define GB_CMNOTIFY_PATH "\\Device\\DeviceApi\\CMNotify"
 #define GB_IOCTL_DEVAPI_GET_IFACE_LIST        0x00470807U
 #define GB_IOCTL_DEVAPI_ENUM_CLASSES          0x0047080BU
 
@@ -141,6 +141,7 @@ struct gb_dir_ent {
 
 struct gb_file {
 	struct gb_nt_file_object fo;      /* MUST be at offset 0 for Ring-0 drivers */
+	PDEVICE_OBJECT held_device;       /* independent of the driver-visible FILE_OBJECT */
 	struct mutex io_lock;
 	struct file *filp;
 	char *linux_path;
@@ -153,6 +154,7 @@ struct gb_file {
 	bool sync_io;
 	u8 dev_kind;                      /* GB_FILE_DEV_* for kernel-builtin devices */
 	struct gb_afd *afd;
+	struct gb_cmnotify *cmnotify;
 	PVOID iocp_obj;                   /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
 	struct gb_dir_ent *dir_entries;
@@ -778,8 +780,10 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	struct gb_file *f = obj;
 
 	(void)proc;
-	if (handle_count <= 1)
+	if (handle_count <= 1) {
 		gb_afd_close(f->afd);
+		gb_cmnotify_close(f->cmnotify);
+	}
 	if (handle_count <= 1 && f->delete_on_close && f->linux_path)
 		(void)gb_vfs_unlink_or_rmdir(f->linux_path);
 }
@@ -788,8 +792,11 @@ static void gb_file_delete(PVOID obj)
 {
 	struct gb_file *f = obj;
 
+	if (f->held_device)
+		gb_ob_dereference(f->held_device);
 	gb_file_free_dir_cache(f);
 	gb_afd_free(f->afd);
+	gb_cmnotify_free(f->cmnotify);
 	if (f->iocp_obj) {
 		gb_ob_dereference(f->iocp_obj);
 		f->iocp_obj = NULL;
@@ -801,6 +808,38 @@ static void gb_file_delete(PVOID obj)
 	kfree(f->linux_path);
 	kfree(f->nt_name);
 	kfree(f->nt_name_w);
+}
+
+NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, PVOID *out)
+{
+	struct gb_file *f;
+	PVOID obj;
+	NTSTATUS st;
+
+	if (!out || !device || gb_ob_type_of(device) != gb_ob_device_type)
+		return STATUS_INVALID_PARAMETER;
+	*out = NULL;
+	st = gb_ob_create_object(gb_io_file_object_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL,
+				 sizeof(*f), &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	mutex_init(&f->io_lock);
+	f->nt_name = kstrdup(name, GFP_KERNEL);
+	if (!f->nt_name) {
+		gb_ob_dereference(obj);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	gb_ob_reference(device);
+	f->held_device = device;
+	f->fo.device_object = device;
+	f->fo.type = 5;
+	f->fo.size = sizeof(f->fo);
+	f->fo.irp_list.Flink = &f->fo.irp_list;
+	f->fo.irp_list.Blink = &f->fo.irp_list;
+	gb_ke_initialize_event(&f->fo.lock, SynchronizationEvent, true);
+	gb_ke_initialize_event(&f->fo.event, NotificationEvent, false);
+	return gb_ob_insert(obj, 0, 0, out, NULL);
 }
 
 static const struct gb_ob_native_procs gb_file_procs = {
@@ -922,7 +961,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
 		    strcasecmp(nt_raw, "\\Device\\DeviceApi") == 0)
 			dk = GB_FILE_DEV_CMAPI;
-		else if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMNotify") == 0)
+		else if (!strcasecmp(nt_raw, GB_CMNOTIFY_PATH))
 			dk = GB_FILE_DEV_CMNOTIFY;
 		else if (!strcasecmp(nt_raw, GB_AFD_ENDPOINT) ||
 			 !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER))
@@ -969,19 +1008,19 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				}
 			}
 			f->granted_access = desired_access ? desired_access : GB_FILE_ALL_ACCESS;
-			if (dk == GB_FILE_DEV_AFD) {
+			if (dk == GB_FILE_DEV_AFD || dk == GB_FILE_DEV_CMNOTIFY) {
 				if (!f->nt_name_w) {
 					st = STATUS_NO_MEMORY;
-					goto afd_fail;
+					goto device_fail;
 				}
 				if (oa_attrs & GB_OBJ_KERNEL_HANDLE) {
 					st = STATUS_ACCESS_DENIED;
-					goto afd_fail;
+					goto device_fail;
 				}
 				if (want_dir || (create_disp != GB_FILE_OPEN &&
 				    create_disp != GB_FILE_OPEN_IF && create_disp != GB_FILE_CREATE)) {
 					st = STATUS_INVALID_PARAMETER;
-					goto afd_fail;
+					goto device_fail;
 				}
 				f->granted_access = desired_access & 0x0fffffff;
 				if (desired_access & 0x10000000U)
@@ -992,10 +1031,15 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 					f->granted_access |= 0x120116U;
 				f->fo.read_access = !!(f->granted_access & 1U);
 				f->fo.write_access = !!(f->granted_access & 2U);
-				st = gb_afd_open(&f->afd, !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER),
-						 ea, ea_len);
+				if (dk == GB_FILE_DEV_CMNOTIFY) {
+					f->cmnotify = gb_cmnotify_create();
+					st = f->cmnotify ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+				} else {
+					st = gb_afd_open(&f->afd, !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER),
+							 ea, ea_len);
+				}
 				if (!NT_SUCCESS(st))
-					goto afd_fail;
+					goto device_fail;
 			}
 			f->mode = create_opts & 0x30U;
 			f->sync_io = (create_opts & (GB_FILE_SYNCHRONOUS_IO_ALERT |
@@ -1003,7 +1047,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			st = gb_ob_create_handle(obj, f->granted_access,
 						 oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE),
 						 &h);
-afd_fail:
+device_fail:
 			gb_ob_dereference(obj);
 			if (!NT_SUCCESS(st))
 				goto out_free;
@@ -1882,7 +1926,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	u64 info = 0;
 	u64 hval;
 	NTSTATUS st;
-	bool afd;
+	bool device;
 
 	if (!out_h_ptr)
 		return STATUS_INVALID_PARAMETER;
@@ -1898,9 +1942,10 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		return st;
 	}
 	hval = (u64)(uintptr_t)h;
-	afd = !root_h && (!strcasecmp(nt_name, GB_AFD_ENDPOINT) ||
-			  !strcasecmp(nt_name, GB_AFD_CONNECT_HELPER));
-	if (afd && !gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info)) {
+	device = !root_h && (!strcasecmp(nt_name, GB_AFD_ENDPOINT) ||
+			     !strcasecmp(nt_name, GB_AFD_CONNECT_HELPER) ||
+			     !strcasecmp(nt_name, GB_CMNOTIFY_PATH));
+	if (device && !gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info)) {
 		gb_ob_close_handle(h);
 		return STATUS_ACCESS_VIOLATION;
 	}
@@ -1908,7 +1953,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		gb_ob_close_handle(h);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	if (!afd)
+	if (!device)
 		gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info);
 	return STATUS_SUCCESS;
 }
@@ -2521,7 +2566,7 @@ NTSTATUS gb_svc_NtCancelIoFileEx(const u64 *a)
  * handle after a wait could signal another object. Bit 0 on the event
  * suppresses completion port delivery for this request.
  */
-static NTSTATUS gb_file_afd_ioctl(struct gb_file *f, ACCESS_MASK grant, const u64 *a)
+static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const u64 *a)
 {
 	struct gb_afd_completion completion = { .file = f, .context = a[3] };
 	PVOID event = NULL, port = NULL;
@@ -2558,8 +2603,11 @@ static NTSTATUS gb_file_afd_ioctl(struct gb_file *f, ACCESS_MASK grant, const u6
 	completion.event = event;
 	completion.port = port;
 	completion.key = key;
-	st = gb_afd_ioctl(f->afd, grant, a, &info,
-			  !f->sync_io && (event || port) ? &completion : NULL);
+	if (f->cmnotify)
+		st = gb_cmnotify_ioctl(f->cmnotify, grant, a, &info);
+	else
+		st = gb_afd_ioctl(f->afd, grant, a, &info,
+				  !f->sync_io && (event || port) ? &completion : NULL);
 	if (st == STATUS_PENDING)
 		return st; /* The request took ownership of both completion references. */
 	if (!gb_file_write_iosb_user(a[4], st, info))
@@ -2607,49 +2655,12 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		return st;
 	f = obj;
 
-	if (f->afd) {
-		st = gb_file_afd_ioctl(f, grant, a);
+	if (f->afd || f->cmnotify) {
+		st = gb_file_device_ioctl(f, grant, a);
 		gb_ob_dereference(obj);
 		return st;
 	}
-	if (f->dev_kind == GB_FILE_DEV_CMNOTIFY) {
-		switch (ioctl_code) {
-		case GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION: {
-			PVOID ev_obj = NULL;
-			HANDLE notify_h = NULL;
-			u64 hval;
-
-			if (!out_ptr || out_len < sizeof(u64)) {
-				st = STATUS_BUFFER_TOO_SMALL;
-				break;
-			}
-			st = gb_ob_create_object(gb_ke_event_type, NULL, 0, NULL,
-						 sizeof(KEVENT), &ev_obj);
-			if (!NT_SUCCESS(st))
-				break;
-			gb_ke_initialize_event((PKEVENT)ev_obj, NotificationEvent, false);
-			st = gb_ob_create_handle(ev_obj, 0x001F0003U, 0, &notify_h);
-			gb_ob_dereference(ev_obj);
-			if (!NT_SUCCESS(st))
-				break;
-			hval = (u64)(uintptr_t)notify_h;
-			if (copy_to_user((void __user *)(uintptr_t)out_ptr, &hval, sizeof(hval))) {
-				gb_ob_close_handle(notify_h);
-				st = STATUS_ACCESS_VIOLATION;
-				break;
-			}
-			info = sizeof(hval);
-			st = STATUS_SUCCESS;
-			break;
-		}
-		case GB_IOCTL_DEVAPI_GET_NOTIFICATION:
-			st = GB_STATUS_NO_MORE_ENTRIES;
-			break;
-		default:
-			st = STATUS_SUCCESS;
-			break;
-		}
-	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
+	if (f->dev_kind == GB_FILE_DEV_CMAPI) {
 		if (ioctl_code == GB_IOCTL_DEVAPI_GET_IFACE_LIST &&
 		    in_ptr && in_len >= 0x28U && out_ptr && out_len >= 0x14U) {
 			u8 req[0x28];
@@ -2668,7 +2679,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 					&guid, (req_flags & 0x10000U) != 0,
 					&list_w, &list_bytes);
 				if (NT_SUCCESS(st)) {
-					u32 avail = out_len - 0x14U;
+					u8 __user *dest = u64_to_user_ptr(out_ptr);
+					u32 avail = out_len - 0x10U;
 					u32 hdr[5];
 
 					memset(hdr, 0, sizeof(hdr));
@@ -2684,23 +2696,14 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 							st = STATUS_SUCCESS;
 						}
 					} else {
-						u8 *kout = kzalloc(out_len, GFP_KERNEL);
-
-						if (!kout) {
-							st = STATUS_INSUFFICIENT_RESOURCES;
-						} else {
-							hdr[1] = (u32)STATUS_SUCCESS;
-							memcpy(kout, hdr, 0x10U);
-							memcpy(kout + 0x10U, list_w, list_bytes);
-							if (copy_to_user((void __user *)(uintptr_t)out_ptr,
-									 kout, out_len)) {
-								st = STATUS_ACCESS_VIOLATION;
-							} else {
-								info = 0x10U + list_bytes;
-								st = STATUS_SUCCESS;
-							}
-							kfree(kout);
-						}
+						/* Only write the actual header and MULTI_SZ. The
+						 * caller's spare capacity is not part of this reply. */
+						if (!access_ok(dest, 0x10U + list_bytes) ||
+						    copy_to_user(dest, hdr, 0x10U) ||
+						    copy_to_user(dest + 0x10U, list_w, list_bytes))
+							st = STATUS_ACCESS_VIOLATION;
+						else
+							info = 0x10U + list_bytes;
 					}
 					kfree(list_w);
 				}

@@ -19,7 +19,9 @@ struct gb_nt_device {
 	struct list_head          list;
 	struct gb_loaded_driver  *owner;
 	DEVICE_OBJECT            *dev_obj;
-	char                      name[GLASSBONE_MAX_NAME];
+	/* NT name converted to UTF-8 for host lookups. Never truncate a key. */
+	char                      name[3 * GLASSBONE_MAX_WIN_PATH];
+	bool                      named;
 };
 
 struct gb_pool_alloc {
@@ -68,6 +70,8 @@ struct gb_loaded_driver {
 	NTSTATUS           init_status;
 	bool               from_image_set;
 	bool               unloading;
+	u32                active_device_io; /* host lock, including driver callbacks */
+	struct hlist_head  zw_requests; /* registry lock, until final IRP release */
 	struct gb_entropy_timing timing;
 	DRIVER_OBJECT     *drv_obj;
 	DEVICE_OBJECT     *pnp_pdo;
@@ -106,6 +110,10 @@ void gb_host_unregister_device(PDEVICE_OBJECT dev_obj);
 NTSTATUS gb_host_register_symlink(const char *sym_name, const char *dev_name);
 NTSTATUS gb_host_unregister_symlink(const char *sym_name);
 PDEVICE_OBJECT gb_host_find_device_object(const char *name);
+PDEVICE_OBJECT gb_host_reference_device(const char *name);
+PDEVICE_OBJECT gb_host_reference_stack(PDEVICE_OBJECT device, bool base);
+bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request);
+void gb_host_release_request(struct hlist_node *request);
 bool gb_host_lookup_object_name(PVOID object, char *out, size_t out_sz);
 NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 			       PDRIVER_INITIALIZE init_fn);

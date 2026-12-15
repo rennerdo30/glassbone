@@ -138,6 +138,9 @@ NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len);
 
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;
+extern POBJECT_TYPE gb_ob_device_type;
+/* Remove the permanent device name. Existing Ob references remain valid. */
+void gb_ob_unpublish_device(PDEVICE_OBJECT device);
 extern POBJECT_TYPE gb_ob_symlink_type;
 extern POBJECT_TYPE gb_ob_type_type;
 
