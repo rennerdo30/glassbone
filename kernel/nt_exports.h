@@ -9,6 +9,7 @@
 #include "nt_abi.h"
 
 struct gb_loaded_driver;
+struct file;
 struct task_struct;
 struct mm_struct;
 
@@ -25,12 +26,15 @@ void gb_nt_exports_exit(void);
 void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv);
 
 /* Per-process Windows metadata & PsSetCreateProcessNotifyRoutine dispatch */
-int  gb_nt_register_process(const struct gb_register_process *req);
-int  gb_nt_register_image(const struct gb_register_image *req);
-void gb_nt_unregister_current_process(void);
+int  gb_nt_register_process(struct file *owner, const struct gb_register_process *req, u64 *cookie);
+void gb_nt_unregister_process(struct file *owner, u64 cookie);
+int  gb_nt_register_image(struct file *owner, const struct gb_register_image *req,
+			  __u64 __user *cookie);
+int  gb_nt_release_image(struct file *owner, const struct gb_release_image *req);
 
 /* Watched PE mappings. Caller holds task and mm references, no mmap lock.
- * A false result leaves out untouched and grants no image classification.
+ * The optional commit count belongs to the same snapshot as the image.
+ * A false result leaves the outputs untouched and grants no image classification.
  */
 struct gb_registered_image_info {
 	u64 base, size;
@@ -38,7 +42,7 @@ struct gb_registered_image_info {
 	MEMORY_BASIC_INFORMATION basic;
 };
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
-				  unsigned long addr, struct gb_registered_image_info *out);
+				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);

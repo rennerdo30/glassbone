@@ -7,8 +7,10 @@
 
 #include <linux/types.h>
 #include "nt_abi.h"
+#include "../include/glassbone_uapi.h"
 
 struct file;
+struct task_struct;
 
 extern POBJECT_TYPE gb_mm_section_object_type;
 
@@ -47,6 +49,39 @@ NTSTATUS gb_section_unmap_process(PEPROCESS proc, PVOID base_addr);
 /* Driver-side private allocations are scoped to the selected user mm. */
 NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_bits,
 				PSIZE_T region_sz, ULONG type, ULONG protect, bool release);
+long gb_section_private_update(unsigned long arg);
+
+/* A complete x64 query reply, staged in kernel memory. Each entry point
+ * publishes it using the caller's buffer rules, after releasing the mm.
+ */
+struct gb_section_vm_reply {
+	u64 bytes;
+	union {
+		MEMORY_BASIC_INFORMATION basic;
+		struct {
+			u64 base;
+			u32 protect, type;
+			u64 size, commit, partition, node;
+		} region;
+		struct {
+			u64 base, size;
+			u32 flags, pad;
+		} image;
+		struct {
+			u32 type, flags;
+			u64 relative_base, size;
+		} extension;
+		struct {
+			UNICODE_STRING name;
+			WCHAR chars[GLASSBONE_MAX_WIN_PATH];
+		} filename;
+	} data;
+};
+
+/* Only Zw supplies a referenced driver task. Nt resolves its own handle. */
+NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
+			     struct gb_section_vm_reply *reply);
+
 /* NT system services */
 NTSTATUS gb_svc_NtCreateSection(const u64 *a);
 NTSTATUS gb_svc_NtCreateSectionEx(const u64 *a);

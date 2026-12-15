@@ -279,6 +279,14 @@ static DECLARE_RWSEM(gb_notify_exec_rwsem);
 struct gb_win_proc {
 	struct list_head    list;
 	refcount_t          refs; /* registry, registration and outstanding image queries */
+	struct file        *owner; /* identity only, removed before final file release */
+	u64                 cookie;
+	PEPROCESS           process; /* referenced for the exact exit notification */
+	pid_t               ppid;
+	struct work_struct  exit_work;
+#ifdef CONFIG_MMU_NOTIFIER
+	struct mmu_notifier mm_exit;
+#endif
 	struct gb_image_watch *image;
 	struct rw_semaphore image_lock; /* protects loader_images and watch lifetimes */
 	struct list_head    loader_images;
@@ -299,6 +307,17 @@ struct gb_win_proc {
 
 static DEFINE_SPINLOCK(gb_win_proc_lock);
 static LIST_HEAD(gb_win_procs);
+static atomic64_t gb_registration_seq = ATOMIC64_INIT(0);
+
+static u64 gb_registration_cookie(void)
+{
+	u64 cookie;
+
+	do {
+		cookie = atomic64_inc_return(&gb_registration_seq);
+	} while (!cookie);
+	return cookie;
+}
 
 /* Per-task KeStackAttachProcess stack (supports nested attach & kthread_use_mm) */
 struct gb_attach_frame {
@@ -362,9 +381,45 @@ static void gb_win_proc_put(struct gb_win_proc *wp)
 {
 	if (wp && refcount_dec_and_test(&wp->refs)) {
 		gb_unwatch_images(wp);
+#ifdef CONFIG_MMU_NOTIFIER
+		mmu_notifier_unregister(&wp->mm_exit, wp->registered_mm);
+#endif
+		gb_ps_dereference(wp->process);
 		kfree(wp);
 	}
 }
+
+static void gb_win_proc_exit(struct gb_win_proc *wp);
+
+static void gb_win_proc_exit_work(struct work_struct *work)
+{
+	struct gb_win_proc *wp = container_of(work, struct gb_win_proc, exit_work);
+
+	gb_win_proc_exit(wp);
+}
+
+#ifdef CONFIG_MMU_NOTIFIER
+/* An inherited descriptor may keep the file live long after the original
+ * address space exits. Transfer only this registration's registry reference.
+ * Explicit unregister also invokes ->release, after the entry was detached.
+ */
+static void gb_win_proc_mm_exit(struct mmu_notifier *mn, struct mm_struct *mm)
+{
+	struct gb_win_proc *wp = container_of(mn, struct gb_win_proc, mm_exit);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	if (wp->registered_mm == mm && gb_win_proc_find_locked(wp->tgid) == wp) {
+		list_del_init(&wp->list);
+		queue_work(gb_work_wq, &wp->exit_work);
+	}
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+}
+
+static const struct mmu_notifier_ops gb_win_proc_mm_ops = {
+	.release = gb_win_proc_mm_exit,
+};
+#endif
 
 struct gb_notify_snap {
 	enum gb_notify_kind kind;
@@ -400,7 +455,7 @@ static size_t gb_snapshot_notifies(struct gb_notify_snap *out, size_t max_n,
 	return n;
 }
 
-int gb_nt_register_process(const struct gb_register_process *req)
+int gb_nt_register_process(struct file *owner, const struct gb_register_process *req, u64 *cookie)
 {
 	struct gb_win_proc *wp, *old;
 	struct gb_notify_snap snaps[32];
@@ -412,16 +467,41 @@ int gb_nt_register_process(const struct gb_register_process *req)
 	WCHAR *img_w = NULL;
 	WCHAR *cmd_w = NULL;
 
-	if (!req)
+	if (!owner || !req || !cookie || !current->mm)
 		return -EINVAL;
 
 	wp = kzalloc(sizeof(*wp), GFP_KERNEL);
 	if (!wp)
 		return -ENOMEM;
 
+	wp->owner = owner;
+	wp->cookie = gb_registration_cookie();
+	wp->process = gb_ps_current_process();
+	if (!wp->process || wp->process != gb_ps_thread_process(gb_ps_current_thread()) ||
+	    !gb_ps_reference(wp->process)) {
+		kfree(wp);
+		return -EPERM;
+	}
 	wp->tgid = tgid;
 	wp->leader = current->group_leader;
 	wp->registered_mm = current->mm;
+	INIT_WORK(&wp->exit_work, gb_win_proc_exit_work);
+	rcu_read_lock();
+	wp->ppid = ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
+	rcu_read_unlock();
+#ifdef CONFIG_MMU_NOTIFIER
+	{
+		int err;
+
+		wp->mm_exit.ops = &gb_win_proc_mm_ops;
+		err = mmu_notifier_register(&wp->mm_exit, wp->registered_mm);
+		if (err) {
+			gb_ps_dereference(wp->process);
+			kfree(wp);
+			return err;
+		}
+	}
+#endif
 	wp->exec_id = READ_ONCE(current->self_exec_id);
 	wp->leader_start = current->group_leader->start_time;
 	wp->peb_addr = req->peb_addr;
@@ -442,14 +522,21 @@ int gb_nt_register_process(const struct gb_register_process *req)
 	init_rwsem(&wp->image_lock);
 	INIT_LIST_HEAD(&wp->loader_images);
 	wp->image = gb_watch_main_image(wp);
-	refcount_set(&wp->refs, 2);
+	refcount_set(&wp->refs, 1);
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	old = gb_win_proc_find_locked(tgid);
+	if (gb_win_proc_matches(old, current, current->mm) && old->owner != owner) {
+		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+		gb_win_proc_put(wp);
+		return -EALREADY;
+	}
 	if (old)
 		list_del(&old->list);
+	refcount_inc(&wp->refs);
 	list_add_tail(&wp->list, &gb_win_procs);
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	gb_win_proc_put(old);
+	*cookie = wp->cookie;
 	gb_ps_set_current_process_image(req->peb_addr, req->wow64_peb_addr,
 					req->image_base, req->image_size, wp->image_basename,
 					req->image_path);
@@ -461,10 +548,6 @@ int gb_nt_register_process(const struct gb_register_process *req)
 				cur_p,
 				(req->flags >> GB_PROC_SESSION_SHIFT) & GB_PROC_SESSION_MASK);
 	}
-
-	rcu_read_lock();
-	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
-	rcu_read_unlock();
 
 	down_read(&gb_notify_exec_rwsem);
 	n_proc = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), true, false);
@@ -562,28 +645,11 @@ int gb_nt_register_process(const struct gb_register_process *req)
 	return 0;
 }
 
-void gb_nt_unregister_current_process(void)
+static void gb_win_proc_exit(struct gb_win_proc *wp)
 {
-	struct gb_win_proc *wp;
 	struct gb_notify_snap snaps[32];
-	pid_t tgid = task_tgid_vnr(current);
-	pid_t ppid;
-	unsigned long flags;
+	pid_t tgid = wp->tgid, ppid = wp->ppid;
 	size_t n_proc, i;
-
-	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	wp = gb_win_proc_find_locked(tgid);
-	if (wp)
-		list_del(&wp->list);
-	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-
-	if (!wp)
-		return;
-	gb_win_proc_put(wp);
-
-	rcu_read_lock();
-	ppid = task_tgid_vnr(rcu_dereference(current->real_parent));
-	rcu_read_unlock();
 
 	down_read(&gb_notify_exec_rwsem);
 	n_proc = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), true, false);
@@ -598,12 +664,46 @@ void gb_nt_unregister_current_process(void)
 				       0ULL);
 		} else {
 			gb_win64_call3(snaps[i].routine,
-				       (u64)(uintptr_t)gb_ps_current_process(),
+				       (u64)(uintptr_t)wp->process,
 				       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 				       0ULL);
 		}
 	}
 	up_read(&gb_notify_exec_rwsem);
+	gb_win_proc_put(wp);
+}
+
+/* A rollback names a single attempt. Final file release retires only this
+ * file description's registrations, even in another process or a worker.
+ */
+void gb_nt_unregister_process(struct file *owner, u64 cookie)
+{
+	struct gb_win_proc *wp, *tmp;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	list_for_each_entry_safe(wp, tmp, &gb_win_procs, list) {
+		if (wp->owner == owner && (!cookie || wp->cookie == cookie))
+			list_move_tail(&wp->list, &dead);
+	}
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	list_for_each_entry_safe(wp, tmp, &dead, list) {
+		list_del_init(&wp->list);
+		/* An exiting task can reach final fput after its NT thread has
+		 * already been retired. Driver callbacks require a current thread.
+		 * Run these on a live system worker, using the saved process and
+		 * CID, just like mm teardown through an inherited descriptor.
+		 */
+		if ((current->flags & PF_EXITING) || !current->mm ||
+		    !gb_win_proc_matches(wp, current, current->mm)) {
+			queue_work(gb_work_wq, &wp->exit_work);
+			continue;
+		}
+		if (!cookie)
+			gb_w32_teardown_current_process();
+		gb_win_proc_exit(wp);
+	}
 }
 
 /* Forward declaration for MmGetSystemRoutineAddress */
@@ -5295,18 +5395,6 @@ static NTSTATUS gb_vm_reference_process(HANDLE h, ACCESS_MASK access, PEPROCESS 
 	return gb_vm_resolve_process(h, access, out, NULL);
 }
 
-static NTSTATUS gb_vm_query_task(HANDLE h, ACCESS_MASK access, struct task_struct **task)
-{
-	PEPROCESS process;
-	NTSTATUS st = gb_vm_reference_process(h, access, &process);
-
-	if (!NT_SUCCESS(st))
-		return st;
-	*task = gb_ps_get_task(process);
-	gb_ps_dereference(process);
-	return *task ? STATUS_SUCCESS : STATUS_PROCESS_IS_TERMINATING;
-}
-
 static void gb_trace_image_failure(const char *api, ULONG info_class, struct task_struct *task,
 				   NTSTATUS status, const char *reason)
 {
@@ -5591,25 +5679,16 @@ struct gb_image_span {
 struct gb_image_watch {
 	struct list_head node;
 	unsigned long base;
+	u64 cookie; /* nonzero only for guarded loader registrations */
 	u32 size;
 	char path[GLASSBONE_MAX_WIN_PATH];
 	struct mmu_interval_notifier interval;
-	struct work_struct release;
-	spinlock_t release_lock;
-	bool stopping, queued;
 	bool retired;
 	u32 header_len;
 	u8 *header;
 	unsigned int count;
 	struct gb_image_span spans[97]; /* headers plus at most 96 sections */
 };
-
-static void gb_image_release_mm(struct work_struct *work)
-{
-	struct gb_image_watch *image = container_of(work, struct gb_image_watch, release);
-
-	mmu_interval_notifier_remove(&image->interval);
-}
 
 static bool gb_image_invalidate(struct mmu_interval_notifier *interval,
 				const struct mmu_notifier_range *range, unsigned long seq)
@@ -5621,19 +5700,9 @@ static bool gb_image_invalidate(struct mmu_interval_notifier *interval,
 	 */
 	if (range->event == MMU_NOTIFY_UNMAP || range->event == MMU_NOTIFY_RELEASE)
 		WRITE_ONCE(image->retired, true);
-	/* A shared device FD can outlive this mm. Release the notifier's mmgrab
-	 * independently of .release, never inside its own invalidate callback.
+	/* The per-mm registration owns the whole list. Its release work
+	 * unregisters every interval after this invalidation finishes.
 	 */
-	if (range->event == MMU_NOTIFY_RELEASE) {
-		unsigned long flags;
-
-		spin_lock_irqsave(&image->release_lock, flags);
-		if (!image->stopping && !image->queued) {
-			image->queued = true;
-			schedule_work(&image->release);
-		}
-		spin_unlock_irqrestore(&image->release_lock, flags);
-	}
 	return true;
 }
 
@@ -5644,18 +5713,7 @@ static const struct mmu_interval_notifier_ops gb_image_watch_ops = {
 static void gb_unwatch_image(struct gb_image_watch *image)
 {
 	if (image) {
-		unsigned long flags;
-		bool queued;
-
-		spin_lock_irqsave(&image->release_lock, flags);
-		image->stopping = true;
-		queued = image->queued;
-		spin_unlock_irqrestore(&image->release_lock, flags);
-		/* Exactly one remover. Wait only outside notifier and registry locks. */
-		if (queued)
-			flush_work(&image->release);
-		else
-			mmu_interval_notifier_remove(&image->interval);
+		mmu_interval_notifier_remove(&image->interval);
 		kvfree(image->header);
 		kfree(image);
 	}
@@ -5678,6 +5736,30 @@ static bool gb_image_vma(const struct vm_area_struct *vma, unsigned long addr)
 	return vma && vma->vm_start <= addr && addr < vma->vm_end &&
 	       vma_is_anonymous(vma) && !vma->vm_file &&
 	       !(vma->vm_flags & (VM_SHARED | VM_IO | VM_PFNMAP | VM_MIXEDMAP));
+}
+
+/* The caller holds mmap_read_lock for this entire snapshot, through the
+ * final retirement check. An unmap must never splice two allocations.
+ */
+static bool gb_image_extent(struct mm_struct *mm, const struct gb_image_watch *image, u64 *commit)
+{
+	unsigned long pos = image->base, end = pos + image->size;
+	u64 charge = 0;
+
+	while (pos < end) {
+		struct vm_area_struct *vma = find_vma(mm, pos);
+		unsigned long next;
+
+		if (!gb_image_vma(vma, pos))
+			return false;
+		next = min(vma->vm_end, end);
+		if (vma->vm_flags & (VM_WRITE | VM_ACCOUNT))
+			charge += next - pos;
+		pos = next;
+	}
+	if (commit)
+		*commit = charge;
+	return true;
 }
 
 /* Read only the selected mm's resident, readable anonymous header pages.
@@ -5803,7 +5885,6 @@ static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned lo
 					    u32 size, const char *path, bool primary)
 {
 	struct mm_struct *mm = wp->registered_mm;
-	unsigned long end, pos;
 	struct gb_image_watch *image;
 	struct pe_dos_header dos;
 	struct gb_image_prefix prefix;
@@ -5815,15 +5896,12 @@ static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned lo
 	    base < SZ_64K || base >= TASK_SIZE_MAX || size < PAGE_SIZE ||
 	    size > SZ_1G || size > TASK_SIZE_MAX - base)
 		return ERR_PTR(-EINVAL);
-	end = base + size;
 	image = kzalloc(sizeof(*image), GFP_KERNEL_ACCOUNT);
 	if (!image)
 		return ERR_PTR(-ENOMEM);
 	image->base = base;
 	image->size = size;
 	strscpy(image->path, path, sizeof(image->path));
-	spin_lock_init(&image->release_lock);
-	INIT_WORK(&image->release, gb_image_release_mm);
 	err = mmu_interval_notifier_insert(&image->interval, mm, base, size, &gb_image_watch_ops);
 	if (err) {
 		kfree(image);
@@ -5831,14 +5909,8 @@ static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned lo
 	}
 	err = -ENOEXEC;
 	mmap_read_lock(mm);
-	for (pos = base; pos < end;) {
-		struct vm_area_struct *vma = find_vma(mm, pos);
-
-		if (!gb_image_vma(vma, pos))
-			goto unlock;
-		pos = vma->vm_end;
-	}
-	if (!gb_image_header_bytes(mm, base, &dos, sizeof(dos), false) ||
+	if (!gb_image_extent(mm, image, NULL) ||
+	    !gb_image_header_bytes(mm, base, &dos, sizeof(dos), false) ||
 	    dos.e_magic != PE_DOS_SIGNATURE)
 		goto unlock;
 	nt = dos.e_lfanew;
@@ -5906,11 +5978,13 @@ static bool gb_image_overlaps(const struct gb_register_image *req, u64 base, u32
 		base - req->image_base < req->image_size;
 }
 
-int gb_nt_register_image(const struct gb_register_image *req)
+int gb_nt_register_image(struct file *owner, const struct gb_register_image *req,
+			 __u64 __user *cookie_out)
 {
 	struct gb_image_watch *image, *tmp;
 	struct gb_win_proc *wp;
 	unsigned long flags;
+	u64 cookie = 0;
 	u32 count = 0, headers = 0;
 	int err = -EEXIST;
 
@@ -5920,6 +5994,21 @@ int gb_nt_register_image(const struct gb_register_image *req)
 	wp = gb_get_image_process(current, current->mm);
 	if (!wp)
 		return -EPERM;
+	if (wp->owner != owner) {
+		gb_win_proc_put(wp);
+		return -EPERM;
+	}
+	/* Publish no watch until the caller can receive its cookie. A failed
+	 * ioctl never activates this value, even if the output was writable.
+	 * Faulting user copies cannot run under the loader or mmap locks.
+	 */
+	if (cookie_out) {
+		cookie = gb_registration_cookie();
+		if (put_user(cookie, cookie_out)) {
+			gb_win_proc_put(wp);
+			return -EFAULT;
+		}
+	}
 
 	/* One installation at a time bounds even outstanding allocations.
 	 * No registry spinlock across header capture or notifier removal.
@@ -5951,6 +6040,7 @@ int gb_nt_register_image(const struct gb_register_image *req)
 		err = -ENOSPC;
 		goto drop;
 	}
+	image->cookie = cookie;
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	if (gb_win_proc_find_locked(wp->tgid) != wp ||
 	    !gb_win_proc_matches(wp, current, current->mm) || READ_ONCE(image->retired))
@@ -5981,14 +6071,66 @@ static struct gb_image_watch *gb_find_image(struct gb_win_proc *wp, unsigned lon
 	return NULL;
 }
 
+/* Consume only the matching loader registration. No vm_munmap here: it
+ * takes a new mmap write lock and could remove a later occupant. The loader
+ * serializes the validation and the exact-length unmap with its VM changes.
+ */
+int gb_nt_release_image(struct file *owner, const struct gb_release_image *req)
+{
+	struct mm_struct *mm = current->mm;
+	struct gb_win_proc *wp;
+	struct gb_image_watch *image;
+	unsigned long flags;
+	int err = -ESTALE;
+
+	if (!req || req->flags || !req->cookie || !req->image_size ||
+	    req->address < req->image_base || req->address - req->image_base >= req->image_size)
+		return -EINVAL;
+	wp = gb_get_image_process(current, mm);
+	if (!wp)
+		return -EPERM;
+	down_write(&wp->image_lock);
+	if (wp->owner != owner || wp->image_base == req->image_base) {
+		err = -EPERM;
+		goto out;
+	}
+	image = gb_find_image(wp, req->address);
+	if (!image) {
+		err = -ENOENT;
+		goto out;
+	}
+	if (image == wp->image || image->base != req->image_base || image->size != req->image_size ||
+	    image->cookie != req->cookie || READ_ONCE(image->retired))
+		goto out;
+	mmap_read_lock(mm);
+	if (gb_image_extent(mm, image, NULL) &&
+	    gb_image_header_bytes(mm, image->base, image->header, image->header_len, true)) {
+		spin_lock_irqsave(&gb_win_proc_lock, flags);
+		if (gb_win_proc_find_locked(wp->tgid) == wp && gb_win_proc_matches(wp, current, mm) &&
+		    !READ_ONCE(image->retired)) {
+			list_del(&image->node);
+			err = 0;
+		}
+		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	}
+	mmap_read_unlock(mm);
+	if (!err)
+		gb_unwatch_image(image);
+out:
+	up_write(&wp->image_lock);
+	gb_win_proc_put(wp);
+	return err;
+}
+
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
-				  unsigned long addr, struct gb_registered_image_info *out)
+				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit)
 {
 	struct gb_image_watch *image;
 	struct gb_win_proc *wp;
 	struct vm_area_struct *vma;
 	unsigned long flags, page = addr & PAGE_MASK;
 	u32 i, rva, end = 0;
+	u64 charge = 0;
 	bool valid = false;
 
 	if (!task || !mm || !out || addr >= TASK_SIZE_MAX)
@@ -6012,7 +6154,7 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 		goto out;
 	mmap_read_lock(mm);
 	vma = find_vma(mm, addr);
-	if (!gb_image_vma(vma, addr) ||
+	if (!gb_image_vma(vma, addr) || (commit && !gb_image_extent(mm, image, &charge)) ||
 	    !gb_image_header_bytes(mm, image->base, image->header, image->header_len, true))
 		goto unlock;
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
@@ -6020,6 +6162,8 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 		!READ_ONCE(image->retired);
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	if (valid) {
+		if (commit)
+			*commit = charge;
 		memset(out, 0, sizeof(*out));
 		out->base = image->base;
 		out->size = image->size;
@@ -6052,104 +6196,23 @@ static void gb_unwatch_images(struct gb_win_proc *wp)
 {
 }
 
-int gb_nt_register_image(const struct gb_register_image *req)
+int gb_nt_register_image(struct file *owner, const struct gb_register_image *req,
+			 __u64 __user *cookie_out)
+{
+	return -EOPNOTSUPP;
+}
+
+int gb_nt_release_image(struct file *owner, const struct gb_release_image *req)
 {
 	return -EOPNOTSUPP;
 }
 
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
-				  unsigned long addr, struct gb_registered_image_info *out)
+				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit)
 {
 	return false;
 }
 #endif
-
-struct gb_vm_image_information {
-	PVOID base;
-	SIZE_T size;
-	ULONG flags;
-	ULONG padding;
-};
-
-static NTSTATUS gb_vm_query_output(PVOID dst, SIZE_T capacity, PSIZE_T ret_len,
-				    const void *src, SIZE_T bytes, NTSTATUS short_status)
-{
-	if (ret_len && !NT_SUCCESS(gb_vm_store(ret_len, &bytes, sizeof(bytes))))
-		return STATUS_ACCESS_VIOLATION;
-	if (!dst || capacity < bytes)
-		return short_status;
-	return gb_vm_store(dst, src, bytes);
-}
-
-static NTSTATUS gb_vm_query_filename(const char *path, PVOID dst, SIZE_T capacity, PSIZE_T ret_len)
-{
-	struct {
-		UNICODE_STRING name;
-		WCHAR chars[GLASSBONE_MAX_WIN_PATH];
-	} result = { };
-	int chars;
-
-	chars = utf8s_to_utf16s(path, strlen(path), UTF16_LITTLE_ENDIAN,
-				(wchar_t *)result.chars, ARRAY_SIZE(result.chars) - 1);
-	if (chars <= 0)
-		return STATUS_FILE_INVALID;
-	result.name.Length = chars * sizeof(WCHAR);
-	result.name.MaximumLength = result.name.Length + sizeof(WCHAR);
-	result.name.Buffer = (WCHAR *)((uintptr_t)dst + sizeof(result.name));
-	return gb_vm_query_output(dst, capacity, ret_len, &result,
-				  sizeof(result.name) + result.name.MaximumLength,
-				  STATUS_BUFFER_OVERFLOW);
-}
-
-static NTSTATUS gb_vm_file_path(struct mm_struct *mm, unsigned long addr, char *path, size_t cap)
-{
-	struct vm_area_struct *vma;
-	char *buf = kmalloc(PATH_MAX, GFP_KERNEL);
-	NTSTATUS st = STATUS_FILE_INVALID;
-
-	if (!buf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	mmap_read_lock(mm);
-	vma = find_vma(mm, addr);
-	if (vma && vma->vm_start <= addr && vma->vm_file) {
-		char *dp = d_path(&vma->vm_file->f_path, buf, PATH_MAX);
-
-		if (!IS_ERR(dp)) {
-			strreplace(dp, '/', '\\');
-			if (snprintf(path, cap, "\\Device\\HarddiskVolume1%s", dp) < cap)
-				st = STATUS_SUCCESS;
-		}
-	}
-	mmap_read_unlock(mm);
-	kfree(buf);
-	return st;
-}
-
-static void gb_vm_basic_info(struct mm_struct *mm, unsigned long addr, MEMORY_BASIC_INFORMATION *mbi)
-{
-	struct vm_area_struct *vma;
-
-	memset(mbi, 0, sizeof(*mbi));
-	mbi->BaseAddress = (PVOID)addr;
-	mmap_read_lock(mm);
-	vma = find_vma(mm, addr);
-	if (!vma || vma->vm_start > addr) {
-		unsigned long next = vma ? vma->vm_start : (unsigned long)TASK_SIZE_MAX;
-
-		mbi->RegionSize = next - addr;
-		mbi->State = MEM_FREE;
-		mbi->Protect = NT_PAGE_NOACCESS;
-	} else {
-		mbi->AllocationBase = (PVOID)vma->vm_start;
-		mbi->AllocationProtect = gb_vm_flags_to_nt_protect(vma->vm_flags);
-		mbi->RegionSize = vma->vm_end - addr;
-		mbi->State = MEM_COMMIT;
-		mbi->Protect = mbi->AllocationProtect;
-		/* VM_EXEC is a permission, not evidence of an NT image section. */
-		mbi->Type = vma->vm_file ? MEM_MAPPED : MEM_PRIVATE;
-	}
-	mmap_read_unlock(mm);
-}
 
 static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 					      PVOID base_addr,
@@ -6158,80 +6221,46 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 					      SIZE_T mem_info_len,
 					      PSIZE_T ret_len)
 {
-	struct gb_registered_image_info image;
+	struct gb_section_vm_reply reply;
 	struct task_struct *task = NULL;
-	struct mm_struct *mm = NULL;
-	unsigned long addr = (unsigned long)base_addr & PAGE_MASK;
+	PEPROCESS proc = NULL;
 	const char *reason = "target";
-	bool verified;
+	const u64 args[] = {
+		(uintptr_t)proc_handle, (uintptr_t)base_addr, info_class,
+		(uintptr_t)mem_info, mem_info_len,
+	};
 	NTSTATUS st;
 
-	if (info_class != 0 && info_class != 2 && info_class != 6) {
-		st = STATUS_INVALID_INFO_CLASS;
-		reason = "unsupported";
-		goto out;
-	}
-	st = gb_vm_query_task(proc_handle, GB_VM_QUERY, &task);
+	/* Resolve kernel and driver handles here, including the APC process
+	 * of an attached worker. Nt's handle path remains user-only.
+	 */
+	st = gb_vm_reference_process(proc_handle, GB_VM_QUERY, &proc);
 	if (!NT_SUCCESS(st))
 		goto out;
-	mm = get_task_mm(task);
-	if (!mm) {
+	task = gb_ps_get_task(proc);
+	if (!task) {
 		st = STATUS_PROCESS_IS_TERMINATING;
 		goto out;
 	}
-	if (addr >= TASK_SIZE_MAX) {
-		st = STATUS_INVALID_PARAMETER;
-		reason = "range";
-		goto out;
-	}
-	verified = gb_nt_query_registered_image(task, mm, addr, &image);
-	reason = "output";
-	if (!verified && READ_ONCE(task->mm) != mm) {
-		st = STATUS_PROCESS_IS_TERMINATING;
-		reason = "changed-mm";
-		goto out;
-	}
-	switch (info_class) {
-	case 0: /* MemoryBasicInformation */
-		if (!verified)
-			gb_vm_basic_info(mm, addr, &image.basic);
-		st = gb_vm_query_output(mem_info, mem_info_len, ret_len, &image.basic,
-					sizeof(image.basic), STATUS_INFO_LENGTH_MISMATCH);
-		break;
-	case 2: /* MemoryMappedFilenameInformation */
-		if (!verified) {
-			st = gb_vm_file_path(mm, addr, image.path, sizeof(image.path));
-			if (!NT_SUCCESS(st)) {
-				reason = "no-file";
-				break;
-			}
-		}
-		st = gb_vm_query_filename(image.path, mem_info, mem_info_len, ret_len);
-		break;
-	case 6: { /* MemoryImageInformation */
-		struct gb_vm_image_information result = { };
-
-		if (!verified) {
-			reason = "unverified-image";
-			st = STATUS_INVALID_PARAMETER;
-			break;
-		}
-		result.base = (PVOID)image.base;
-		result.size = image.size;
-		st = gb_vm_query_output(mem_info, mem_info_len, ret_len, &result,
-					sizeof(result), STATUS_INFO_LENGTH_MISMATCH);
-		break;
-	}
+	reason = "query";
+	st = gb_section_query_vm(task, args, &reply);
+	gb_uac_restore_if_active();
+	if (reply.bytes && ret_len && !NT_SUCCESS(gb_vm_store(ret_len, &reply.bytes, sizeof(reply.bytes)))) {
+		reason = "length";
+		st = STATUS_ACCESS_VIOLATION;
+	} else if (NT_SUCCESS(st)) {
+		reason = "output";
+		st = gb_vm_store(mem_info, &reply.data, reply.bytes);
 	}
 out:
 	if (unlikely(gb_trace_nt) && info_class)
 		pr_info("glassbone[trace]: ZwQueryVirtualMemory(class=%u) -> st=0x%08x\n",
 			info_class, (u32)st);
 	gb_trace_image_failure("ZwQueryVirtualMemory", info_class, task, st, reason);
-	if (mm)
-		mmput(mm);
 	if (task)
 		put_task_struct(task);
+	if (proc)
+		gb_ps_dereference(proc);
 	return st;
 }
 
@@ -22082,8 +22111,19 @@ void gb_nt_exports_exit(void)
 	struct gb_khandle_entry *kh, *kh_tmp;
 	struct gb_ex_callback_obj *cbo, *cbo_tmp;
 	struct gb_ex_callback_reg *cbr, *cbr_tmp;
+	struct gb_win_proc *wp, *wp_tmp;
+	LIST_HEAD(dead_procs);
 	LIST_HEAD(dead_handles);
 	unsigned long flags;
+
+	/* Prevent new mm exit work before draining its queue. */
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	list_splice_init(&gb_win_procs, &dead_procs);
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	list_for_each_entry_safe(wp, wp_tmp, &dead_procs, list) {
+		list_del(&wp->list);
+		gb_win_proc_put(wp);
+	}
 
 	if (gb_work_wq) {
 		destroy_workqueue(gb_work_wq);
@@ -22113,19 +22153,6 @@ void gb_nt_exports_exit(void)
 	list_for_each_entry_safe(kh, kh_tmp, &dead_handles, list) {
 		list_del(&kh->list);
 		gb_khandle_free_entry(kh);
-	}
-
-	{
-		struct gb_win_proc *wp, *wp_tmp;
-		LIST_HEAD(dead_procs);
-
-		spin_lock_irqsave(&gb_win_proc_lock, flags);
-		list_splice_init(&gb_win_procs, &dead_procs);
-		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-		list_for_each_entry_safe(wp, wp_tmp, &dead_procs, list) {
-			list_del(&wp->list);
-			gb_win_proc_put(wp);
-		}
 	}
 
 	{

@@ -23,10 +23,11 @@
 #include "nt_child.h"
 #include "nt_se.h"
 #include "nt_ps.h"
-#include "nt_iocp.h"
 #include "nt_services.h"
+#include "nt_section.h"
 #include "nt_cm.h"
 #include "nt_input.h"
+#include "nt_iocp.h"
 #include "nt_wddm.h"
 #include "nt_win32k_exports.h"
 
@@ -322,34 +323,67 @@ static int gb_dev_open(struct inode *inode, struct file *filp)
 static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
-	gb_w32_teardown_current_process();
-	gb_nt_unregister_current_process();
+	gb_nt_unregister_process(filp, 0);
 	gb_nt_process_destroy(filp->private_data);
 	filp->private_data = NULL;
 	return 0;
 }
 
-static long gb_ioctl_register_image(unsigned long arg)
+static long gb_ioctl_register_image(struct file *filp, unsigned long arg, bool guarded)
 {
-	struct gb_register_image req;
+	struct gb_register_image_guarded __user *user = (void __user *)arg;
+	struct gb_register_image_guarded req = { };
+
+	if (copy_from_user(&req, user, guarded ? sizeof(req) : sizeof(req.image)))
+		return -EFAULT;
+	if (req.cookie)
+		return -EINVAL;
+	return gb_nt_register_image(filp, &req.image, guarded ? &user->cookie : NULL);
+}
+
+static long gb_ioctl_release_image(struct file *filp, unsigned long arg)
+{
+	struct gb_release_image req;
 
 	if (copy_from_user(&req, (const void __user *)arg, sizeof(req)))
 		return -EFAULT;
-	return gb_nt_register_image(&req);
+	return gb_nt_release_image(filp, &req);
 }
 
-static long gb_ioctl_register_process(unsigned long arg)
+static long gb_ioctl_register_process(struct file *filp, unsigned long arg, bool initial)
 {
+	struct gb_register_start *start;
 	struct gb_register_process *req;
+	struct gb_register_image *images = NULL;
+	u64 cookie = 0;
+	u32 i;
 	int rc;
 
-	req = kzalloc(sizeof(*req), GFP_KERNEL);
-	if (!req)
+	start = kzalloc(sizeof(*start), GFP_KERNEL);
+	if (!start)
 		return -ENOMEM;
-
-	if (copy_from_user(req, (void __user *)arg, sizeof(*req))) {
-		kfree(req);
-		return -EFAULT;
+	req = &start->process;
+	if (copy_from_user(start, (void __user *)arg, initial ? sizeof(*start) : sizeof(*req))) {
+		rc = -EFAULT;
+		goto out;
+	}
+	if (start->flags || start->image_count > 1024 ||
+	    (!!start->images != !!start->image_count)) {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (start->image_count) {
+		if (!IS_ENABLED(CONFIG_MMU_NOTIFIER)) {
+			rc = -EOPNOTSUPP;
+			goto out;
+		}
+		images = vmemdup_user(u64_to_user_ptr(start->images),
+				      array_size(start->image_count, sizeof(*images)));
+		if (IS_ERR(images)) {
+			rc = PTR_ERR(images);
+			images = NULL;
+			goto out;
+		}
 	}
 	req->image_path[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
 	req->command_line[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
@@ -359,16 +393,25 @@ static long gb_ioctl_register_process(unsigned long arg)
 		char image[GLASSBONE_MAX_WIN_PATH];
 
 		if (gb_nt_registered_image(current, image, sizeof(image))) {
-			kfree(req);
-			return -EALREADY;
+			rc = -EALREADY;
+			goto out;
 		}
 		if (sid != gb_ps_process_session_id(gb_ps_current_process())) {
-			kfree(req);
-			return -EPERM;
+			rc = -EPERM;
+			goto out;
 		}
 	}
-	rc = gb_nt_register_process(req);
-	if (!rc && (req->flags & GB_PROC_FLAG_START_SUSPENDED)) {
+	rc = gb_nt_register_process(filp, req, &cookie);
+	if (rc)
+		goto out;
+	for (i = 0; i < start->image_count; ++i) {
+		rc = gb_nt_register_image(filp, &images[i], NULL);
+		if (rc) {
+			gb_nt_unregister_process(filp, cookie);
+			goto out;
+		}
+	}
+	if (req->flags & GB_PROC_FLAG_START_SUSPENDED) {
 		PETHREAD t = gb_ps_reference_thread_of_task(current);
 		NTSTATUS status = t ? gb_ps_arm_start_suspended(t) : STATUS_INSUFFICIENT_RESOURCES;
 
@@ -389,11 +432,13 @@ static long gb_ioctl_register_process(unsigned long arg)
 		if (t)
 			gb_ps_dereference(t);
 		if (!NT_SUCCESS(status)) {
-			gb_nt_unregister_current_process();
+			gb_nt_unregister_process(filp, cookie);
 			rc = -EINTR;
 		}
 	}
-	kfree(req);
+out:
+	kvfree(images);
+	kfree(start);
 	return rc;
 }
 
@@ -605,13 +650,21 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case GLASSBONE_IOC_NT_SYSCALL:
 		return gb_ioctl_nt_syscall(filp, arg);
 	case GLASSBONE_IOC_REGISTER_PROCESS:
-		return gb_ioctl_register_process(arg);
-	case GLASSBONE_IOC_WORKER_START:
-		return gb_iocp_worker_start(arg);
+		return gb_ioctl_register_process(filp, arg, false);
+	case GLASSBONE_IOC_REGISTER_START:
+		return gb_ioctl_register_process(filp, arg, true);
 	case GLASSBONE_IOC_REGISTER_IMAGE:
-		return gb_ioctl_register_image(arg);
+		return gb_ioctl_register_image(filp, arg, false);
+	case GLASSBONE_IOC_REGISTER_IMAGE_GUARDED:
+		return gb_ioctl_register_image(filp, arg, true);
+	case GLASSBONE_IOC_RELEASE_IMAGE:
+		return gb_ioctl_release_image(filp, arg);
 	case GLASSBONE_IOC_LOAD_IMAGE_SET:
 		return gb_ioctl_load_image_set(arg);
+	case GLASSBONE_IOC_WORKER_START:
+		return gb_iocp_worker_start(arg);
+	case GLASSBONE_IOC_PRIVATE_VM:
+		return gb_section_private_update(arg);
 	case GLASSBONE_IOC_HANDLE:
 		return gb_ioctl_handle(filp, arg);
 	case GLASSBONE_IOC_SERVICE_LOOKUP:

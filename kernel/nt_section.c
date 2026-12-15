@@ -26,6 +26,7 @@
 #include <linux/completion.h>
 #include <linux/pid.h>
 #include <linux/mm.h>
+#include <linux/mmu_notifier.h>
 #include <linux/mman.h>
 #include <linux/personality.h>
 #include <linux/fs.h>
@@ -95,6 +96,8 @@ static inline struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_PAGE_EXECUTE_READ         0x20U
 #define GB_PAGE_EXECUTE_READWRITE    0x40U
 #define GB_PAGE_EXECUTE_WRITECOPY    0x80U
+#define GB_PRIVATE_GUARD             0x100U
+#define GB_VM_USER_END               0x00007fffffff0000ULL
 
 #define GB_MEM_PRESERVE_PLACEHOLDER  0x00000002U
 
@@ -161,6 +164,25 @@ struct gb_section {
 	bool is_file_backed;
 };
 
+/* Windows reserve/commit and guard state need not coincide with VMA
+ * boundaries. A run ends at an exclusive virtual address. Zero denotes
+ * reserved, one ordinary committed memory, and GUARD retains the rights
+ * to restore on first access. Ordinary protections always come from Linux.
+ */
+struct gb_private_run {
+	u64 end;
+	u32 state;
+};
+
+struct gb_private_state {
+#ifdef CONFIG_MMU_NOTIFIER
+	struct mmu_interval_notifier interval;
+#endif
+	struct gb_private_run *runs;
+	u32 count;
+	bool reported, placeholder, retired;
+};
+
 struct gb_sec_view {
 	struct list_head node;
 	u32 tgid;
@@ -171,6 +193,7 @@ struct gb_sec_view {
 	u64 offset;
 	struct gb_section *sec; /* private allocations and placeholders have no section */
 	struct file *placeholder; /* unique backing retained while reserved */
+	struct gb_private_state *priv;
 };
 
 struct gb_sec_sys_view {
@@ -427,6 +450,13 @@ static void gb_sec_publish_view(struct gb_sec_view *v, struct mm_struct *mm)
 
 static void gb_sec_drop_view(struct gb_sec_view *v)
 {
+	if (v->priv) {
+#ifdef CONFIG_MMU_NOTIFIER
+		mmu_interval_notifier_remove(&v->priv->interval);
+#endif
+		kvfree(v->priv->runs);
+		kfree(v->priv);
+	}
 	if (v->sec)
 		gb_ob_dereference(v->sec);
 	if (v->placeholder)
@@ -1859,6 +1889,310 @@ static NTSTATUS gb_sec_fault_view(struct mm_struct *mm, unsigned long addr,
 	return STATUS_SUCCESS;
 }
 
+#define GB_PRIVATE_MAX_VIEWS 16384U
+#define GB_PRIVATE_MAX_RUNS 65536U
+
+#ifdef CONFIG_MMU_NOTIFIER
+static bool gb_private_invalidated(struct mmu_interval_notifier *interval,
+				   const struct mmu_notifier_range *range, unsigned long seq)
+{
+	struct gb_private_state *p = container_of(interval, struct gb_private_state, interval);
+
+	/* A replacement must never inherit the old allocation's identity, even
+	 * if it has the same permissions. No translations are cached here.
+	 */
+	if (range->event == MMU_NOTIFY_UNMAP || range->event == MMU_NOTIFY_RELEASE)
+		WRITE_ONCE(p->retired, true);
+	return true;
+}
+
+static const struct mmu_interval_notifier_ops gb_private_ops = {
+	.invalidate = gb_private_invalidated,
+};
+#endif
+
+static void gb_private_append(struct gb_private_run *runs, u32 *count, u64 end, u32 state)
+{
+	if (*count && runs[*count - 1].state == state)
+		runs[*count - 1].end = end;
+	else
+		runs[(*count)++] = (struct gb_private_run){ .end = end, .state = state };
+}
+
+/* A partial release retains independent watchers on the surviving ranges.
+ * Clip runs to [lo,hi), keeping their absolute addresses and original rights.
+ */
+static void gb_private_copy(struct gb_private_run *runs, u32 *count,
+			    const struct gb_private_state *p, u64 lo, u64 hi)
+{
+	u32 i;
+
+	for (i = 0; i < p->count && lo < hi; i++) {
+		const struct gb_private_run *r = &p->runs[i];
+
+		if (r->end <= lo)
+			continue;
+		lo = min(hi, r->end);
+		gb_private_append(runs, count, lo, r->state);
+	}
+}
+
+static int gb_private_watch(struct gb_sec_view *v, struct mm_struct *mm, bool reported,
+			    u32 state, const struct gb_private_state *source)
+{
+	struct gb_private_state *p;
+	int err = -EOPNOTSUPP;
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL_ACCOUNT);
+	if (!p)
+		return -ENOMEM;
+	p->reported = reported;
+	p->runs = kvmalloc_array(source ? source->count : 1, sizeof(*p->runs), GFP_KERNEL_ACCOUNT);
+	if (!p->runs) {
+		kfree(p);
+		return -ENOMEM;
+	}
+	if (source) {
+		p->placeholder = source->placeholder;
+		gb_private_copy(p->runs, &p->count, source, v->base, v->base + v->size);
+	} else {
+		gb_private_append(p->runs, &p->count, v->base + v->size, state);
+	}
+#ifdef CONFIG_MMU_NOTIFIER
+	err = mmu_interval_notifier_insert(&p->interval, mm, v->base, v->size, &gb_private_ops);
+#endif
+	if (err) {
+		kvfree(p->runs);
+		kfree(p);
+		return err;
+	}
+	v->priv = p;
+	return 0;
+}
+
+static struct gb_sec_view *gb_private_fragment(struct mm_struct *mm, u32 tgid,
+					       u64 base, u64 end, u32 protect, u32 state,
+					       const struct gb_private_state *source)
+{
+	struct gb_sec_view *v;
+	int err;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL_ACCOUNT);
+	if (!v)
+		return ERR_PTR(-ENOMEM);
+	v->base = base;
+	v->size = end - base;
+	v->win_prot = protect;
+	v->tgid = tgid;
+	v->mm = mm;
+	err = gb_private_watch(v, mm, true, state, source);
+	if (err) {
+		kfree(v);
+		return ERR_PTR(err);
+	}
+	mmgrab(mm);
+	return v;
+}
+
+static bool gb_private_vma(const struct vm_area_struct *vma, u64 addr)
+{
+	return vma && vma->vm_start <= addr && addr < vma->vm_end &&
+		!vma->vm_file && vma_is_anonymous(vma) &&
+		!(vma->vm_flags & (VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_SHARED));
+}
+
+/* Only the calling mm is eligible. A PROT_NONE VMA is required for
+ * decommitted pages and for a one-shot guard, even when adjacent ordinary
+ * PAGE_NOACCESS pages share that same Linux VMA.
+ */
+static bool gb_private_matches(struct mm_struct *mm, u64 pos, u64 end, u32 state, u32 protect)
+{
+	vm_flags_t want = 0;
+
+	if (state == 1) {
+		if (protect & (GB_PAGE_READONLY | GB_PAGE_READWRITE | GB_PAGE_WRITECOPY |
+			       GB_PAGE_EXECUTE_READ | GB_PAGE_EXECUTE_READWRITE | GB_PAGE_EXECUTE_WRITECOPY))
+			want |= VM_READ;
+		if (protect & (GB_PAGE_READWRITE | GB_PAGE_WRITECOPY |
+			       GB_PAGE_EXECUTE_READWRITE | GB_PAGE_EXECUTE_WRITECOPY))
+			want |= VM_WRITE;
+		if (protect & 0xf0)
+			want |= VM_EXEC;
+	}
+	while (pos < end) {
+		struct vm_area_struct *vma = find_vma(mm, pos);
+
+		if (!gb_private_vma(vma, pos) ||
+		    (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) != want)
+			return false;
+		pos = vma->vm_end;
+	}
+	return true;
+}
+
+static int gb_private_change(struct gb_sec_view *v, const struct gb_private_vm *req, u32 state,
+			     u32 total)
+{
+	struct gb_private_state *p = v->priv;
+	struct gb_private_run *next;
+	u64 end = req->base + req->size;
+	u32 count = 0;
+	int err = 0;
+
+	/* Replacing an interval introduces at most two new boundaries. */
+	next = kvmalloc_array(p->count + 2, sizeof(*next), GFP_KERNEL_ACCOUNT);
+	if (!next)
+		return -ENOMEM;
+	gb_private_copy(next, &count, p, v->base, req->base);
+	gb_private_append(next, &count, end, state);
+	gb_private_copy(next, &count, p, end, v->base + v->size);
+	mmap_read_lock(v->mm);
+	if (total - p->count + count > GB_PRIVATE_MAX_RUNS)
+		err = -ENOSPC;
+	else if (READ_ONCE(p->retired) ||
+		 !gb_private_matches(v->mm, req->base, end, state, req->protect))
+		err = -ESTALE;
+	else {
+		swap(p->runs, next);
+		p->count = count;
+	}
+	mmap_read_unlock(v->mm);
+	kvfree(next);
+	return err;
+}
+
+static int gb_private_forget(struct gb_sec_view *v, u64 base, u64 end, struct list_head *dead)
+{
+	struct gb_sec_view *part, *tmp;
+	u64 lo[] = { v->base, end }, hi[] = { base, v->base + v->size };
+	LIST_HEAD(parts);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(lo); i++) {
+		if (lo[i] == hi[i])
+			continue;
+		part = gb_private_fragment(v->mm, v->tgid, lo[i], hi[i], v->win_prot, 0, v->priv);
+		if (IS_ERR(part)) {
+			list_splice_tail(&parts, dead);
+			return PTR_ERR(part);
+		}
+		list_add_tail(&part->node, &parts);
+	}
+	/* If the original interval was replaced during installation, none
+	 * of the new watches can certify continuity of the old allocation.
+	 */
+	mmap_read_lock(v->mm);
+	if (READ_ONCE(v->priv->retired)) {
+		list_splice_tail(&parts, dead);
+		mmap_read_unlock(v->mm);
+		return -ESTALE;
+	}
+	list_for_each_entry_safe(part, tmp, &parts, node)
+		list_move_tail(&part->node, &gb_sec_views);
+	list_move(&v->node, dead);
+	mmap_read_unlock(v->mm);
+	return 0;
+}
+
+long gb_section_private_update(unsigned long arg)
+{
+	struct gb_private_vm req;
+	struct gb_sec_view *v, *tmp, *found = NULL;
+	struct mm_struct *mm = current->mm;
+	u32 tgid = task_tgid_vnr(current), state, views = 0, total = 0;
+	u64 end;
+	LIST_HEAD(dead);
+	bool create;
+	int err = 0;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (!mm || !gb_ps_current_process())
+		return -ESRCH;
+	if (!req.size || !IS_ALIGNED(req.base | req.size, PAGE_SIZE) ||
+	    req.base < SZ_64K || req.base >= GB_VM_USER_END || req.size > GB_VM_USER_END - req.base ||
+	    req.op < GB_PRIVATE_RESERVE || req.op > GB_PRIVATE_PLACEHOLDER)
+		return -EINVAL;
+	if (req.op == GB_PRIVATE_DECOMMIT || req.op == GB_PRIVATE_RELEASE) {
+		if (req.protect)
+			return -EINVAL;
+	} else if (req.protect & ~0x1ffU || !is_power_of_2(req.protect & 0xffU) ||
+		   req.protect == (GB_PAGE_NOACCESS | GB_PRIVATE_GUARD)) {
+		return -EINVAL;
+	}
+
+	end = req.base + req.size;
+	create = req.op == GB_PRIVATE_ALLOCATE || req.op == GB_PRIVATE_RESERVE ||
+		 req.op == GB_PRIVATE_PLACEHOLDER;
+	state = req.protect & GB_PRIVATE_GUARD ? req.protect : 1;
+	if (req.op == GB_PRIVATE_RESERVE || req.op == GB_PRIVATE_PLACEHOLDER ||
+	    req.op == GB_PRIVATE_DECOMMIT)
+		state = 0;
+
+	mutex_lock(&gb_sec_lock);
+	list_for_each_entry_safe(v, tmp, &gb_sec_views, node) {
+		if (v->mm != mm || v->tgid != tgid || !v->priv)
+			continue;
+		if (READ_ONCE(v->priv->retired)) {
+			list_move(&v->node, &dead);
+			continue;
+		}
+		views++;
+		total += v->priv->count;
+		if (req.base >= v->base + v->size || end <= v->base)
+			continue;
+		/* The target may protect an allocation placed by a driver. Its
+		 * owner and release path must remain kernel controlled.
+		 */
+		if ((!v->priv->reported && req.op != GB_PRIVATE_PROTECT) ||
+		    create || req.base < v->base || end > v->base + v->size) {
+			err = -EEXIST;
+			goto out;
+		}
+		found = v;
+	}
+	if (create) {
+		if (views >= GB_PRIVATE_MAX_VIEWS || total >= GB_PRIVATE_MAX_RUNS) {
+			err = -ENOSPC;
+			goto out;
+		}
+		v = gb_private_fragment(mm, tgid, req.base, end, req.protect, state, NULL);
+		if (IS_ERR(v)) {
+			err = PTR_ERR(v);
+			goto out;
+		}
+		v->priv->placeholder = req.op == GB_PRIVATE_PLACEHOLDER;
+		mmap_read_lock(mm);
+		if (READ_ONCE(v->priv->retired) ||
+		    !gb_private_matches(mm, req.base, end, state, req.protect)) {
+			list_add(&v->node, &dead);
+			err = -ESTALE;
+		} else {
+			list_add_tail(&v->node, &gb_sec_views);
+		}
+		mmap_read_unlock(mm);
+	} else if (!found) {
+		err = -ENOENT;
+	} else if (req.op == GB_PRIVATE_RELEASE) {
+		if (req.base != found->base && end != found->base + found->size &&
+		    (views >= GB_PRIVATE_MAX_VIEWS || total >= GB_PRIVATE_MAX_RUNS))
+			err = -ENOSPC;
+		else
+			err = gb_private_forget(found, req.base, end, &dead);
+	} else if (found->priv->placeholder) {
+		err = -EINVAL;
+	} else {
+		err = gb_private_change(found, &req, state, total);
+	}
+out:
+	mutex_unlock(&gb_sec_lock);
+	list_for_each_entry_safe(v, tmp, &dead, node) {
+		list_del(&v->node);
+		gb_sec_drop_view(v);
+	}
+	return err;
+}
+
 /* Only touch known data views in this exact address space. Private
  * allocations are not sections and cannot be released by unmapping an
  * unrelated view at the same numeric address in another process.
@@ -1872,7 +2206,8 @@ static NTSTATUS gb_sec_existing_vm(struct mm_struct *mm, u32 tgid,
 
 	mutex_lock(&gb_sec_lock);
 	list_for_each_entry(v, &gb_sec_views, node) {
-		if (v->placeholder || v->mm != mm || v->tgid != tgid || addr < v->base ||
+		if (v->placeholder || (v->priv && (v->priv->reported || READ_ONCE(v->priv->retired))) ||
+		    v->mm != mm || v->tgid != tgid || addr < v->base ||
 		    len > v->size || addr - v->base > v->size - len)
 			continue;
 		if (release) {
@@ -1983,6 +2318,12 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 	view->base = mapped;
 	view->size = len;
 	view->win_prot = protect;
+	if (IS_ENABLED(CONFIG_MMU_NOTIFIER) && gb_private_watch(view, mm, false, 1, NULL)) {
+		gb_sec_vm_munmap_for(mm, mapped, len);
+		kfree(view);
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
 	gb_sec_publish_view(view, mm);
 	*base_addr = (PVOID)mapped;
 	*region_sz = len;
@@ -2703,7 +3044,6 @@ NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a)
  * Capture only kernel-owned metadata while locked, then publish to the caller
  * after dropping all VM, object and process references.
  */
-#define GB_VM_USER_END       0x00007fffffff0000ULL /* SystemBasicInformation + 1 */
 #define GB_VM_INVALID_ADDRESS ((NTSTATUS)0xc0000141L)
 #define GB_REGION_PRIVATE    0x001U
 #define GB_REGION_FILE       0x002U
@@ -2718,13 +3058,12 @@ struct gb_sec_vm_query {
 	u32 image_flags;
 };
 
-struct gb_sec_vm_region {
-	u64 base;
-	u32 protect, type;
-	u64 size, commit, partition, node;
-};
-
-static_assert(sizeof(struct gb_sec_vm_region) == 48);
+static_assert(sizeof_field(struct gb_section_vm_reply, data.basic) == 48);
+static_assert(sizeof_field(struct gb_section_vm_reply, data.region) == 48);
+static_assert(sizeof_field(struct gb_section_vm_reply, data.image) == 24);
+static_assert(sizeof_field(struct gb_section_vm_reply, data.extension) == 24);
+static_assert(offsetof(struct gb_section_vm_reply, data.filename.chars) ==
+	      offsetof(struct gb_section_vm_reply, data.filename.name) + sizeof(UNICODE_STRING));
 
 static u32 gb_sec_current_protect(const struct vm_area_struct *vma)
 {
@@ -2739,6 +3078,86 @@ static u32 gb_sec_current_protect(const struct vm_area_struct *vma)
 	if (flags & VM_READ)
 		return exec ? GB_PAGE_EXECUTE_READ : GB_PAGE_READONLY;
 	return exec ? GB_PAGE_EXECUTE : GB_PAGE_NOACCESS;
+}
+
+/* Intersect the original allocation, NT state runs and the current VMA
+ * permissions in a single snapshot. Report a contiguous run from page for
+ * class 0 and the entire allocation plus exact commit charge for 3/7.
+ */
+static bool gb_private_snapshot(struct gb_sec_view *v, u64 page, struct gb_sec_vm_query *q)
+{
+	struct gb_private_state *p = v->priv;
+	MEMORY_BASIC_INFORMATION *basic = &q->info.basic;
+	u64 pos = v->base, commit = 0, limit = page;
+	u32 i, protect = 0;
+
+	if (READ_ONCE(p->retired))
+		return false;
+	for (i = 0; i < p->count; i++) {
+		struct gb_private_run *r = &p->runs[i];
+
+		while (pos < r->end) {
+			struct vm_area_struct *vma = find_vma(v->mm, pos);
+			u64 next;
+			u32 rights;
+
+			if (!gb_private_vma(vma, pos))
+				return false;
+			next = min_t(u64, r->end, vma->vm_end);
+			rights = gb_sec_current_protect(vma);
+			if (rights == GB_PAGE_NOACCESS)
+				rights = r->state;
+			if (rights)
+				commit += next - pos;
+			if (pos <= page && page < next)
+				protect = rights;
+			if (pos <= limit && limit < next && rights == protect)
+				limit = next;
+			pos = next;
+		}
+	}
+	if (limit <= page || READ_ONCE(p->retired))
+		return false;
+	q->info.base = v->base;
+	q->info.size = v->size;
+	q->commit = commit;
+	q->region_type = GB_REGION_PRIVATE | (p->placeholder ? GB_REGION_PLACEHOLDER : 0);
+	basic->BaseAddress = (PVOID)page;
+	basic->AllocationBase = (PVOID)v->base;
+	basic->AllocationProtect = v->win_prot;
+	basic->RegionSize = limit - page;
+	basic->State = protect ? MEM_COMMIT : MEM_RESERVE;
+	basic->Protect = protect;
+	basic->Type = MEM_PRIVATE;
+	return true;
+}
+
+static bool gb_private_query(struct mm_struct *mm, u32 tgid, u64 page, struct gb_sec_vm_query *q,
+			     u64 *lower, u64 *upper)
+{
+	struct gb_sec_view *v;
+	bool found = false;
+
+	mutex_lock(&gb_sec_lock);
+	list_for_each_entry_reverse(v, &gb_sec_views, node) {
+		if (!v->priv || v->mm != mm || v->tgid != tgid || READ_ONCE(v->priv->retired))
+			continue;
+		/* A raw Linux neighbour can be merged into the same VMA. Its
+		 * extent must stop at the Windows allocation boundary too.
+		 */
+		if (page < v->base)
+			*upper = min(*upper, v->base);
+		else if (page >= v->base + v->size)
+			*lower = max(*lower, v->base + v->size);
+		else {
+			mmap_read_lock(mm);
+			found = gb_private_snapshot(v, page, q);
+			mmap_read_unlock(mm);
+			break;
+		}
+	}
+	mutex_unlock(&gb_sec_lock);
+	return found;
 }
 
 /* Save the backing file, not a pointer to a view that unmap can free.
@@ -2825,25 +3244,20 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 	MEMORY_BASIC_INFORMATION *basic = &info->basic;
 	struct mm_struct *mm = target->mm;
 	u64 page = addr & PAGE_MASK, offset = 0;
+	u64 lower = 0, upper = GB_VM_USER_END;
 	struct vm_area_struct *vma;
 	struct file *file;
 	bool saved;
 
-	/* The main PE has a separately validated registration with an unmap
-	 * notifier. VM_EXEC by itself never grants image identity.
-	 */
-	if (gb_nt_query_registered_image(target->task, mm, addr, info)) {
+	/* The image watcher validates and counts under one mmap read lock. */
+	if (gb_nt_query_registered_image(target->task, mm, addr, info,
+					 cls == 3 || cls == 7 ? &q->commit : NULL)) {
 		q->region_type = GB_REGION_IMAGE;
-		if (cls == 3 || cls == 7) {
-			mmap_read_lock(mm);
-			saved = gb_sec_query_span(mm, q, NULL, 0);
-			mmap_read_unlock(mm);
-			if (!saved)
-				return STATUS_INVALID_PARAMETER;
-		}
 		return STATUS_SUCCESS;
 	}
 
+	if (gb_private_query(mm, task_tgid_vnr(target->task), page, q, &lower, &upper))
+		return STATUS_SUCCESS;
 	file = gb_sec_query_view(mm, task_tgid_vnr(target->task), page, q, &offset);
 	mmap_read_lock(mm);
 	vma = find_vma(mm, page);
@@ -2863,8 +3277,8 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 			 * current VMA is the only verified extent and protection.
 			 * Never turn a host pathname into an NT mapped filename.
 			 */
-			info->base = vma->vm_start;
-			info->size = min_t(u64, vma->vm_end, GB_VM_USER_END) - info->base;
+			info->base = max_t(u64, vma->vm_start, lower);
+			info->size = min_t(u64, vma->vm_end, upper) - info->base;
 			basic->AllocationProtect = gb_sec_current_protect(vma);
 			if (vma->vm_file) {
 				basic->Type = MEM_MAPPED;
@@ -2893,171 +3307,192 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_sec_query_process(HANDLE handle, u64 addr, u32 cls, struct gb_sec_vm_query *q)
+/* The current-process pseudo handle names an attached APC process in
+ * driver context. Its caller has already checked the process handle and
+ * holds both the process and task references. Nt has its own user handle
+ * checks, including its prohibition on kernel handles and attached tasks.
+ */
+static NTSTATUS gb_sec_query_process(struct task_struct *driver_task, HANDLE handle, u64 addr,
+				     u32 cls, struct gb_sec_vm_query *q)
 {
-	struct gb_ps_vm_target target;
+	struct gb_ps_vm_target target = { };
 	ACCESS_MASK grant = 0;
-	PVOID proc;
+	PVOID proc = NULL;
 	NTSTATUS st;
 
-	if (handle == (HANDLE)(LONG_PTR)-1 || handle == (HANDLE)(uintptr_t)0xffffffffULL) {
-		proc = gb_ps_current_process();
-		if (!proc || proc != gb_ps_thread_process(gb_ps_current_thread()) ||
-		    !gb_ps_reference(proc))
-			return STATUS_ACCESS_DENIED;
+	if (driver_task) {
+		target.task = driver_task;
+		target.mm = get_task_mm(driver_task);
+		if (!target.mm)
+			return STATUS_PROCESS_IS_TERMINATING;
 	} else {
-		if (!handle || gb_ob_is_kernel_handle(handle))
-			return STATUS_INVALID_HANDLE;
-		st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &proc, &grant);
-		if (!NT_SUCCESS(st))
+		if (handle == (HANDLE)(LONG_PTR)-1 || handle == (HANDLE)(uintptr_t)0xffffffffULL) {
+			proc = gb_ps_current_process();
+			if (!proc || proc != gb_ps_thread_process(gb_ps_current_thread()) ||
+			    !gb_ps_reference(proc))
+				return STATUS_ACCESS_DENIED;
+		} else {
+			if (!handle || gb_ob_is_kernel_handle(handle))
+				return STATUS_INVALID_HANDLE;
+			st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &proc, &grant);
+			if (!NT_SUCCESS(st))
+				return st;
+			if (!(grant & GB_SEC_PROCESS_QUERY)) {
+				gb_ps_dereference(proc);
+				return STATUS_ACCESS_DENIED;
+			}
+		}
+		st = gb_ps_get_vm_target(proc, &target);
+		if (!NT_SUCCESS(st)) {
+			gb_ps_dereference(proc);
 			return st;
-		if (!(grant & GB_SEC_PROCESS_QUERY)) {
-			st = STATUS_ACCESS_DENIED;
-			goto out;
 		}
 	}
-	st = gb_ps_get_vm_target(proc, &target);
-	if (NT_SUCCESS(st)) {
-		st = gb_sec_query_mm(&target, addr, cls, q);
-		if (READ_ONCE(target.task->mm) != target.mm || (READ_ONCE(target.task->flags) & PF_EXITING))
-			st = STATUS_PROCESS_IS_TERMINATING;
+	st = gb_sec_query_mm(&target, addr, cls, q);
+	if (READ_ONCE(target.task->mm) != target.mm || (READ_ONCE(target.task->flags) & PF_EXITING))
+		st = STATUS_PROCESS_IS_TERMINATING;
+	if (driver_task) {
+		mmput(target.mm);
+	} else {
 		gb_ps_put_vm_target(&target);
+		gb_ps_dereference(proc);
 	}
-out:
-	gb_ps_dereference(proc);
 	return st;
 }
 
-static NTSTATUS gb_sec_query_return(const u64 *a, const void *data, u64 bytes, NTSTATUS short_st)
+static NTSTATUS gb_sec_query_name(const u64 *a, const char *path, struct gb_section_vm_reply *reply)
 {
-	if (a[5] && copy_to_user((void __user *)(uintptr_t)a[5], &bytes, sizeof(bytes)))
-		return STATUS_ACCESS_VIOLATION;
-	if (a[4] < bytes)
-		return short_st;
-	return copy_to_user((void __user *)(uintptr_t)a[3], data, bytes) ?
-		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
-}
-
-static noinline NTSTATUS gb_sec_query_name(const u64 *a, const char *path)
-{
-	struct {
-		UNICODE_STRING name;
-		WCHAR chars[GLASSBONE_MAX_WIN_PATH];
-	} result = { };
+	UNICODE_STRING *name = &reply->data.filename.name;
+	WCHAR *chars = reply->data.filename.chars;
 	int n;
 
 	if (!path[0])
 		return STATUS_FILE_INVALID;
-	n = utf8s_to_utf16s(path, strlen(path), UTF16_LITTLE_ENDIAN,
-			    (wchar_t *)result.chars, ARRAY_SIZE(result.chars) - 1);
+	memset(&reply->data.filename, 0, sizeof(reply->data.filename));
+	n = utf8s_to_utf16s(path, strlen(path), UTF16_LITTLE_ENDIAN, (wchar_t *)chars,
+			    ARRAY_SIZE(reply->data.filename.chars) - 1);
 	if (n <= 0)
 		return STATUS_FILE_INVALID;
-	result.name.Length = n * sizeof(WCHAR);
-	result.name.MaximumLength = result.name.Length + sizeof(WCHAR);
-	result.name.Buffer = (WCHAR *)(uintptr_t)(a[3] + sizeof(result.name));
-	return gb_sec_query_return(a, &result, sizeof(result.name) + result.name.MaximumLength,
-					   a[4] < sizeof(result.name) ? STATUS_INFO_LENGTH_MISMATCH :
-					   STATUS_BUFFER_OVERFLOW);
+	name->Length = n * sizeof(WCHAR);
+	name->MaximumLength = name->Length + sizeof(WCHAR);
+	/* This is a pointer in the final caller buffer, never into the staging area. */
+	name->Buffer = (WCHAR *)(uintptr_t)(a[3] + sizeof(*name));
+	reply->bytes = sizeof(*name) + name->MaximumLength;
+	if (a[4] < sizeof(*name))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	return a[4] < reply->bytes ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
+/* Class 14 has an eight-byte input prefix. Nt may never select kernel
+ * access by supplying a high pointer. Neither path reads the target mm.
+ */
+static bool gb_sec_extension_input(bool driver, u64 address, void *prefix)
+{
+	if (!address || address > ULONG_MAX - 8)
+		return false;
+	if (driver && (long)address < 0)
+		return !copy_from_kernel_nofault(prefix, (const void *)(uintptr_t)address, 8);
+	return current->mm && !copy_from_user(prefix, u64_to_user_ptr(address), 8);
+}
+
+NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
+			     struct gb_section_vm_reply *reply)
 {
 	struct gb_sec_vm_query q = { };
 	u32 cls = (u32)a[2];
 	NTSTATUS st;
+	u64 minimum;
 
-	/* Fixed-size information classes reject short requests without
-	 * publishing ReturnLength. The filename class reports its requirement.
+	/* Fixed-size short requests leave both the result and ReturnLength
+	 * untouched. Only a short filename query publishes the required size.
 	 */
+	reply->bytes = 0;
 	switch (cls) {
 	case 0:
-		if (a[4] < sizeof(q.info.basic))
-			return STATUS_INFO_LENGTH_MISMATCH;
+		minimum = sizeof(reply->data.basic);
 		break;
 	case 2:
+		minimum = 0;
 		break;
 	case 3:
 	case 6:
 	case 14:
-		if (a[4] < 24)
-			return STATUS_INFO_LENGTH_MISMATCH;
+		minimum = 24;
 		break;
 	case 7:
-		if (a[4] < 32)
-			return STATUS_INFO_LENGTH_MISMATCH;
+		minimum = 32;
 		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
 	}
+	if (a[4] < minimum)
+		return STATUS_INFO_LENGTH_MISMATCH;
 	if (a[1] >= min_t(u64, TASK_SIZE_MAX, GB_VM_USER_END))
 		return STATUS_INVALID_PARAMETER;
-	st = gb_sec_query_process((HANDLE)(uintptr_t)a[0], a[1], cls, &q);
+	st = gb_sec_query_process(driver_task, (HANDLE)(uintptr_t)a[0], a[1], cls, &q);
 	if (!NT_SUCCESS(st))
 		return st;
 	switch (cls) {
 	case 0: /* MemoryBasicInformation */
-		return gb_sec_query_return(a, &q.info.basic, sizeof(q.info.basic),
-					   STATUS_INFO_LENGTH_MISMATCH);
+		reply->data.basic = q.info.basic;
+		break;
 	case 2: /* MemoryMappedFilenameInformation */
 		if (q.info.basic.State == MEM_FREE || q.info.basic.Type == MEM_PRIVATE)
 			return GB_VM_INVALID_ADDRESS;
-		return gb_sec_query_name(a, q.info.path);
+		return gb_sec_query_name(a, q.info.path, reply);
 	case 3: /* MemoryRegionInformation */
-	case 7: { /* MemoryRegionInformationEx */
-		struct gb_sec_vm_region region = {
+	case 7: /* MemoryRegionInformationEx */
+		if (q.info.basic.State == MEM_FREE)
+			return GB_VM_INVALID_ADDRESS;
+		reply->data.region = (typeof(reply->data.region)){
 			.base = q.info.base, .protect = q.info.basic.AllocationProtect,
 			.type = cls == 3 ? q.info.basic.Type : q.region_type,
 			.size = q.info.size, .commit = q.commit,
 		};
-		u64 bytes = min_t(u64, sizeof(region), a[4] & ~7ULL);
-
-		if (q.info.basic.State == MEM_FREE)
-			return GB_VM_INVALID_ADDRESS;
 		if (cls == 3 && q.region_type == GB_REGION_PAGEFILE)
-			region.type = 0x08000000U; /* Legacy mapped pagefile */
-		/* Class 3 accepts the prefix through RegionSize. Both classes
-		 * append whole fields as space permits, up through NodePreference.
-		 */
-		bytes = max_t(u64, bytes, cls == 3 ? 24 : 32);
-		return gb_sec_query_return(a, &region, bytes, STATUS_INFO_LENGTH_MISMATCH);
-	}
-	case 6: { /* MemoryImageInformation */
-		struct {
-			u64 base, size;
-			u32 flags, pad;
-		} image = { q.info.base, q.info.size, q.image_flags, 0 };
-
+			reply->data.region.type = 0x08000000U;
+		/* Both classes append only whole fields through NodePreference. */
+		reply->bytes = min_t(u64, sizeof(reply->data.region), a[4] & ~7ULL);
+		return STATUS_SUCCESS;
+	case 6: /* MemoryImageInformation */
 		if (q.info.basic.State == MEM_FREE)
 			return GB_VM_INVALID_ADDRESS;
-		if (q.info.basic.Type != MEM_IMAGE)
-			memset(&image, 0, sizeof(image));
-		return gb_sec_query_return(a, &image, sizeof(image), STATUS_INFO_LENGTH_MISMATCH);
-	}
-	case 14: { /* MemoryImageExtensionInformation, x64 since 24H2 */
-		struct {
-			u32 type, flags;
-			u64 relative_base, size;
-		} extension = { };
-
-		/* https://ntdoc.m417z.com/memory_image_extension_information
-		 * Query the extension installed with the mapping. Glassbone does
-		 * not currently append a CFG/SCP extension, so a validated image
-		 * reports an empty relative extent, consistent with class 6.
+		memset(&reply->data.image, 0, sizeof(reply->data.image));
+		if (q.info.basic.Type == MEM_IMAGE) {
+			reply->data.image.base = q.info.base;
+			reply->data.image.size = q.info.size;
+			reply->data.image.flags = q.image_flags;
+		}
+		break;
+	case 14: /* MemoryImageExtensionInformation, x64 since 24H2 */
+		/* No CFG/SCP extension is installed. A validated image with
+		 * type zero therefore reports an empty relative extent.
 		 */
-		if (copy_from_user(&extension, u64_to_user_ptr(a[3]), 8))
+		memset(&reply->data.extension, 0, sizeof(reply->data.extension));
+		if (!gb_sec_extension_input(!!driver_task, a[3], &reply->data.extension))
 			return STATUS_ACCESS_VIOLATION;
-		if (!a[1] || extension.flags)
+		if (!a[1] || reply->data.extension.flags)
 			return STATUS_INVALID_PARAMETER;
 		if (q.info.basic.Type != MEM_IMAGE)
 			return GB_VM_INVALID_ADDRESS;
-		if (extension.type)
-			return extension.type == 1 ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
-		return gb_sec_query_return(a, &extension, sizeof(extension),
-					   STATUS_INFO_LENGTH_MISMATCH);
+		if (reply->data.extension.type)
+			return reply->data.extension.type == 1 ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+		break;
 	}
-	default:
-		return STATUS_INVALID_INFO_CLASS;
-	}
+	reply->bytes = minimum;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
+{
+	struct gb_section_vm_reply reply;
+	NTSTATUS st = gb_section_query_vm(NULL, a, &reply);
+
+	if (reply.bytes && a[5] && copy_to_user(u64_to_user_ptr(a[5]), &reply.bytes, sizeof(reply.bytes)))
+		return STATUS_ACCESS_VIOLATION;
+	if (NT_SUCCESS(st) && copy_to_user(u64_to_user_ptr(a[3]), &reply.data, reply.bytes))
+		return STATUS_ACCESS_VIOLATION;
+	return st;
 }
 
 /* ---- Module init / exit ---- */
