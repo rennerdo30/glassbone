@@ -26,6 +26,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_file.h"
+#include "nt_afd.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
 #include "nt_ke.h"
@@ -75,6 +76,7 @@
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
 #define GB_FILE_DEV_CMNOTIFY          2U
+#define GB_FILE_DEV_AFD               3U
 
 #define GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION 0x00470800U
 #define GB_IOCTL_DEVAPI_GET_NOTIFICATION      0x00470804U
@@ -148,6 +150,7 @@ struct gb_file {
 	bool delete_on_close;
 	bool sync_io;
 	u8 dev_kind;                      /* GB_FILE_DEV_* for kernel-builtin devices */
+	struct gb_afd *afd;
 	PVOID iocp_obj;                   /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
 	struct gb_dir_ent *dir_entries;
@@ -773,6 +776,8 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	struct gb_file *f = obj;
 
 	(void)proc;
+	if (handle_count <= 1)
+		gb_afd_close(f->afd);
 	if (handle_count <= 1 && f->delete_on_close && f->linux_path)
 		(void)gb_vfs_unlink_or_rmdir(f->linux_path);
 }
@@ -782,6 +787,7 @@ static void gb_file_delete(PVOID obj)
 	struct gb_file *f = obj;
 
 	gb_file_free_dir_cache(f);
+	gb_afd_free(f->afd);
 	if (f->iocp_obj) {
 		gb_ob_dereference(f->iocp_obj);
 		f->iocp_obj = NULL;
@@ -825,16 +831,15 @@ struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir)
 	return f->filp ? get_file(f->filp) : NULL;
 }
 
-static void gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)
+static bool gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)
 {
-	IO_STATUS_BLOCK iosb;
+	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
 
 	if (!iosb_ptr)
-		return;
+		return false;
 	iosb.Status = status;
 	iosb.Information = (ULONG_PTR)info;
-	if (copy_to_user((void __user *)(uintptr_t)iosb_ptr, &iosb, sizeof(iosb)))
-		return;
+	return !copy_to_user((void __user *)(uintptr_t)iosb_ptr, &iosb, sizeof(iosb));
 }
 
 static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, size_t cap,
@@ -881,7 +886,8 @@ static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, s
 
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG create_disp,
-				    ULONG create_opts, HANDLE *out_handle, u64 *out_info)
+				    ULONG create_opts, u64 ea, u32 ea_len,
+				    HANDLE *out_handle, u64 *out_info)
 {
 	char *raw_linux = NULL, *resolved = NULL, *nt_full = NULL;
 	bool want_dir = (create_opts & GB_FILE_DIRECTORY_FILE) != 0;
@@ -907,7 +913,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		return STATUS_NO_MEMORY;
 	}
 
-	/* Ring-0 NT Configuration Manager device (\Device\DeviceApi\{CMApi,CMNotify}) */
+	/* Built-in devices with real File handles. */
 	if (!root_h && nt_raw) {
 		u8 dk = GB_FILE_DEV_NONE;
 
@@ -916,6 +922,8 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			dk = GB_FILE_DEV_CMAPI;
 		else if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMNotify") == 0)
 			dk = GB_FILE_DEV_CMNOTIFY;
+		else if (strcasecmp(nt_raw, "\\Device\\Afd\\Endpoint") == 0)
+			dk = GB_FILE_DEV_AFD;
 		if (dk != GB_FILE_DEV_NONE) {
 			st = gb_ob_create_object(gb_io_file_object_type, NULL,
 						 oa_attrs & GB_OBJ_INHERIT, NULL,
@@ -958,12 +966,40 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				}
 			}
 			f->granted_access = desired_access ? desired_access : GB_FILE_ALL_ACCESS;
+			if (dk == GB_FILE_DEV_AFD) {
+				if (!f->nt_name_w) {
+					st = STATUS_NO_MEMORY;
+					goto afd_fail;
+				}
+				if (oa_attrs & GB_OBJ_KERNEL_HANDLE) {
+					st = STATUS_ACCESS_DENIED;
+					goto afd_fail;
+				}
+				if (want_dir || (create_disp != GB_FILE_OPEN &&
+				    create_disp != GB_FILE_OPEN_IF && create_disp != GB_FILE_CREATE)) {
+					st = STATUS_INVALID_PARAMETER;
+					goto afd_fail;
+				}
+				f->granted_access = desired_access & 0x0fffffff;
+				if (desired_access & 0x10000000U)
+					f->granted_access |= GB_FILE_ALL_ACCESS;
+				if (desired_access & 0x80000000U)
+					f->granted_access |= 0x120089U;
+				if (desired_access & 0x40000000U)
+					f->granted_access |= 0x120116U;
+				f->fo.read_access = !!(f->granted_access & 1U);
+				f->fo.write_access = !!(f->granted_access & 2U);
+				st = gb_afd_open(&f->afd, ea, ea_len);
+				if (!NT_SUCCESS(st))
+					goto afd_fail;
+			}
 			f->mode = create_opts & 0x30U;
 			f->sync_io = (create_opts & (GB_FILE_SYNCHRONOUS_IO_ALERT |
 						     GB_FILE_SYNCHRONOUS_IO_NONALT)) != 0;
 			st = gb_ob_create_handle(obj, f->granted_access,
 						 oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE),
 						 &h);
+afd_fail:
 			gb_ob_dereference(obj);
 			if (!NT_SUCCESS(st))
 				goto out_free;
@@ -1653,7 +1689,7 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 
 	st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
 				 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
-				 desired_access, create_disp, create_opts, &h, &info);
+				 desired_access, create_disp, create_opts, 0, 0, &h, &info);
 	if (iosb) {
 		iosb->Status = st;
 		iosb->Information = NT_SUCCESS(st) ? (ULONG_PTR)info : 0;
@@ -1833,6 +1869,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	u64 info = 0;
 	u64 hval;
 	NTSTATUS st;
+	bool afd;
 
 	if (!out_h_ptr)
 		return STATUS_INVALID_PARAMETER;
@@ -1840,18 +1877,25 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		return STATUS_ACCESS_VIOLATION;
 
 	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired,
-				 create_disp, create_opts, &h, &info);
+				 create_disp, create_opts, is_create ? a[9] : 0,
+				 is_create ? (u32)a[10] : 0, &h, &info);
 	if (!NT_SUCCESS(st)) {
 		if (st != STATUS_NOT_IMPLEMENTED)
 			gb_file_write_iosb_user(iosb_ptr, st, 0);
 		return st;
 	}
 	hval = (u64)(uintptr_t)h;
+	afd = !root_h && !strcasecmp(nt_name, "\\Device\\Afd\\Endpoint");
+	if (afd && !gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info)) {
+		gb_ob_close_handle(h);
+		return STATUS_ACCESS_VIOLATION;
+	}
 	if (copy_to_user((void __user *)(uintptr_t)out_h_ptr, &hval, sizeof(hval))) {
 		gb_ob_close_handle(h);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info);
+	if (!afd)
+		gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info);
 	return STATUS_SUCCESS;
 }
 
@@ -2406,14 +2450,81 @@ out_free:
 	return st;
 }
 
+NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep, ACCESS_MASK *grant)
+{
+	NTSTATUS st;
+
+	if (gb_ob_is_kernel_handle(h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, ref, grant);
+	if (!NT_SUCCESS(st))
+		return st;
+	*ep = ((struct gb_file *)*ref)->afd;
+	if (!*ep) {
+		gb_ob_dereference(*ref);
+		*ref = NULL;
+		return STATUS_OBJECT_TYPE_MISMATCH;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* Pin the event before starting socket I/O. Re-resolving the same numeric
+ * handle after a wait could signal another object. Bit 0 on the event
+ * suppresses completion port delivery for this request.
+ */
+static NTSTATUS gb_file_afd_ioctl(struct gb_file *f, ACCESS_MASK grant, const u64 *a)
+{
+	PVOID event = NULL, port = NULL;
+	ACCESS_MASK event_grant;
+	HANDLE ev_h = (HANDLE)(uintptr_t)a[1];
+	u64 info = 0, key = 0;
+	NTSTATUS st;
+
+	if (ev_h) {
+		if (gb_ob_is_kernel_handle(ev_h))
+			return STATUS_INVALID_HANDLE;
+		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &event, &event_grant);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!(event_grant & 2U)) { /* EVENT_MODIFY_STATE */
+			gb_ob_dereference(event);
+			return STATUS_ACCESS_DENIED;
+		}
+	}
+	if (!gb_file_write_iosb_user(a[4], STATUS_PENDING, 0)) {
+		if (event)
+			gb_ob_dereference(event);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	if (event)
+		gb_ke_reset_event(event);
+	mutex_lock(&f->io_lock);
+	if (f->iocp_obj && !f->sync_io && !(a[1] & 1)) {
+		port = f->iocp_obj;
+		key = f->iocp_key;
+		gb_ob_reference(port);
+	}
+	mutex_unlock(&f->io_lock);
+	st = gb_afd_ioctl(f->afd, grant, a, &info);
+	if (!gb_file_write_iosb_user(a[4], st, info))
+		st = STATUS_ACCESS_VIOLATION;
+	if (event) {
+		gb_ke_set_event(event);
+		gb_ob_dereference(event);
+	}
+	if (port) {
+		gb_iocp_post(port, key, a[3], st, info);
+		gb_ob_dereference(port);
+	}
+	return st;
+}
+
 /*
  * NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
  *                       IoControlCode, InputBuffer, InputBufferLength,
  *                       OutputBuffer, OutputBufferLength)
  *
- * Serves Ring-0 built-in kernel devices opened via NtCreateFile (currently
- * \Device\DeviceApi\CMApi and \Device\DeviceApi\CMNotify backed by the real
- * Ring-0 PnP device-interface registry and KEVENT notification handles).
+ * Serve the kernel AFD transport and Ring-0 PnP device-interface registry.
  */
 NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 {
@@ -2430,12 +2541,20 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	struct gb_file *f;
 	NTSTATUS st = GB_STATUS_INVALID_DEV_REQ;
 	u64 info = 0;
+	ACCESS_MASK grant;
 
-	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL);
+	if (gb_ob_is_kernel_handle(file_h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &grant);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
 
+	if (f->afd) {
+		st = gb_file_afd_ioctl(f, grant, a);
+		gb_ob_dereference(obj);
+		return st;
+	}
 	if (f->dev_kind == GB_FILE_DEV_CMNOTIFY) {
 		switch (ioctl_code) {
 		case GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION: {
