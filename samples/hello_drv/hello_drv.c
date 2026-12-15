@@ -767,20 +767,27 @@ static NTSTATUS hello_system_information(void)
 		length = 0;
 		if (cls != 3 && cls != 2) {
 			st = ZwQuerySystemInformation(cls, &data, len - 1, &length);
-			if (st != STATUS_INFO_LENGTH_MISMATCH || length < len)
+			if (st != STATUS_INFO_LENGTH_MISMATCH || length < len) {
+				DbgPrint("hello_drv.sys: short system query class=%u status=%x length=%u\n", cls, st, length);
 				return STATUS_UNSUCCESSFUL;
+			}
 		}
 		st = ZwQuerySystemInformation(cls, &data, len, &length);
-		if (!NT_SUCCESS(st) || length != len || data.bytes[len] != 0x5a)
+		if (!NT_SUCCESS(st) || length != len || data.bytes[len] != 0x5a) {
+			DbgPrint("hello_drv.sys: system query class=%u status=%x length=%u intact=%u\n",
+					 cls, st, length, data.bytes[len] == 0x5a);
 			return STATUS_UNSUCCESSFUL;
+		}
 		if ((cls == 0 && (data.word[2] != 4096 || !data.word[3] || !data.bytes[56])) ||
 			(cls == 1 && data.bytes[0] != 9) ||
-			(cls == 2 && data.word[14] < data.word[13]) ||
+			(cls == 2 && (data.word[13] < data.word[12] || data.word[14] < data.word[12])) ||
 			(cls == 3 && (!data.quad[0] || data.quad[0] > data.quad[1])) ||
 			(cls == 8 && data.quad[1] < data.quad[0]) ||
 			(cls == 0xb6 && (!data.quad[0] || data.quad[0] < data.quad[1] ||
-							 data.quad[3] > data.quad[5])))
+							 data.quad[3] > data.quad[5]))) {
+			DbgPrint("hello_drv.sys: incoherent system query class=%u\n", cls);
 			return STATUS_UNSUCCESSFUL;
+		}
 	}
 	return STATUS_SUCCESS;
 }

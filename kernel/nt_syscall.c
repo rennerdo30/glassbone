@@ -24,6 +24,7 @@
 #include "nt_abi.h"
 #include "nt_ps.h"
 #include "nt_system_info.h"
+#include "nt_topology.h"
 #include "nt_syscall.h"
 #include "driver_host.h"
 
@@ -520,6 +521,9 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 	const u32 integrity[2] = { 8, 0 }; /* NT code integrity is not enforced. */
 	const void *data;
 
+	if (info_class == GB_SYSINFO_LOGICAL_PROCESSOR_INFO)
+		return gb_topology_query(false, false, NULL, 0, (void *)(uintptr_t)a[1],
+					 len, (u32 *)(uintptr_t)a[3]);
 	if (gb_sysinfo_handles_class(info_class))
 		return gb_sysinfo_query_user(a);
 	switch (info_class) {
@@ -572,6 +576,17 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 	if (len < need)
 		return STATUS_INFO_LENGTH_MISMATCH;
 	return copy_to_user(out, data, need) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a)
+{
+	const u64 basic[] = { a[0], a[3], a[4], a[5] };
+
+	if (gb_topology_class_ex((u32)a[0]))
+		return gb_topology_query_ex((u32)a[0], false, (const void *)(uintptr_t)a[1],
+					    (u32)a[2], (void *)(uintptr_t)a[3], (u32)a[4],
+					    (u32 *)(uintptr_t)a[5]);
+	return gb_svc_NtQuerySystemInformation(basic);
 }
 
 static NTSTATUS sys_nt_query_perf_counter(const u64 *a)

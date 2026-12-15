@@ -68,6 +68,7 @@
 #include "nt_wddm.h"
 #include "nt_services.h"
 #include "nt_system_info.h"
+#include "nt_topology.h"
 #include "nt_win32k_exports.h"
 #include "pe_loader.h"
 #include "win_fpu.h"
@@ -2990,13 +2991,13 @@ static ULONG NTAPI nt_KeQueryTimeIncrement(void)
 
 static ULONG NTAPI nt_KeQueryActiveProcessorCountEx(USHORT group_num)
 {
-	(void)group_num;
-	return (ULONG)num_online_cpus();
+	return group_num == 0 || group_num == 0xffff ?
+		min_t(ULONG, num_online_cpus(), GB_SYSINFO_MAX_GROUP_CPUS) : 0;
 }
 
 static ULONG NTAPI nt_KeQueryActiveProcessorCount(PKAFFINITY active_procs)
 {
-	unsigned int ncpus = num_online_cpus();
+	unsigned int ncpus = min_t(u32, num_online_cpus(), GB_SYSINFO_MAX_GROUP_CPUS);
 
 	if (active_procs)
 		*active_procs = (ncpus >= 64) ? ~0ULL : (BIT_ULL(ncpus) - 1ULL);
@@ -3005,7 +3006,7 @@ static ULONG NTAPI nt_KeQueryActiveProcessorCount(PKAFFINITY active_procs)
 
 static ULONG NTAPI nt_KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER proc_num)
 {
-	unsigned int cpu = raw_smp_processor_id();
+	unsigned int cpu = gb_nt_current_processor();
 
 	if (proc_num) {
 		proc_num->Group = 0;
@@ -3017,7 +3018,7 @@ static ULONG NTAPI nt_KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER proc_num)
 
 static ULONG NTAPI nt_KeGetCurrentProcessorNumber(void)
 {
-	return (ULONG)raw_smp_processor_id();
+	return gb_nt_current_processor();
 }
 
 static KIRQL NTAPI nt_KeGetCurrentIrql(void)
@@ -5199,6 +5200,8 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		pr_info("glassbone[trace]: ZwQuerySystemInformation(class=%u, len=%u)\n",
 			info_class, sys_info_len);
 
+	if (info_class == GB_SYSINFO_LOGICAL_PROCESSOR_INFO)
+		return gb_topology_query(false, true, NULL, 0, sys_info, sys_info_len, ret_len);
 	if (gb_sysinfo_handles_class(info_class))
 		return gb_sysinfo_query_kernel(info_class, sys_info, sys_info_len, ret_len);
 	switch (info_class) {
@@ -18825,8 +18828,9 @@ static NTSTATUS NTAPI nt_MmQueryWorkingSetInformation(PSIZE_T peak_ws, PSIZE_T c
 static NTSTATUS NTAPI nt_ZwQuerySystemInformationEx(ULONG info_class, PVOID in_buf, ULONG in_len,
 						    PVOID sys_info, ULONG sys_len, PULONG ret_len)
 {
-	(void)in_buf;
-	(void)in_len;
+	if (gb_topology_class_ex(info_class))
+		return gb_topology_query_ex(info_class, true, in_buf, in_len,
+					    sys_info, sys_len, ret_len);
 	return nt_ZwQuerySystemInformation(info_class, sys_info, sys_len, ret_len);
 }
 

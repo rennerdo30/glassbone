@@ -636,3 +636,42 @@ NTSTATUS gb_sysinfo_query_kernel(ULONG info_class, PVOID buf, ULONG len,
 
 	return gb_sysinfo_query_common(info_class, &dst, len);
 }
+
+/* Return the NT group-local number in the same dense order as class 8.
+ * Driver calls can originate at DISPATCH_LEVEL, so do not take a
+ * sleepable hotplug lock. A concurrent migration can change the answer
+ * immediately after the snapshot, as for KeGetCurrentProcessorNumber. */
+u32 gb_nt_current_processor(void)
+{
+	unsigned int here = raw_smp_processor_id(), cpu;
+	u32 index = 0;
+
+	for_each_online_cpu(cpu) {
+		if (cpu >= here)
+			break;
+		index++;
+	}
+	return index % GB_SYSINFO_MAX_GROUP_CPUS;
+}
+
+NTSTATUS gb_svc_NtGetCurrentProcessorNumber(const u64 *a)
+{
+	return gb_nt_current_processor();
+}
+
+NTSTATUS gb_svc_NtGetCurrentProcessorNumberEx(const u64 *a)
+{
+	u32 cpu = gb_nt_current_processor();
+	PROCESSOR_NUMBER number = { .Group = 0, .Number = cpu, .Reserved = 0 };
+
+	if (a[0] && copy_to_user((void __user *)(uintptr_t)a[0], &number, sizeof(number)))
+		return STATUS_ACCESS_VIOLATION;
+	return cpu;
+}
+
+NTSTATUS gb_svc_NtQuerySystemTime(const u64 *a)
+{
+	u64 now = 116444736000000000ULL + div_u64(ktime_get_real_ns(), 100U);
+
+	return put_user(now, (u64 __user *)(uintptr_t)a[0]) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}

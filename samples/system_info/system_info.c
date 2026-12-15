@@ -189,7 +189,7 @@ static int read_proc_cpuinfo_id(int *family, int *model, int *stepping)
 
 static void test_unimplemented_classes(void)
 {
-	static const uint32_t bad_classes[] = { 4U, 0x49U, 0x7FFFU, 0xFFFFFFFFU };
+	static const uint32_t bad_classes[] = { 4U, 0x4aU, 0x7FFFU, 0xFFFFFFFFU };
 	uint8_t buf[128];
 
 	for (size_t i = 0; i < sizeof(bad_classes) / sizeof(bad_classes[0]); i++) {

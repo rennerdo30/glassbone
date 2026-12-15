@@ -6715,93 +6715,6 @@ fn nt_delete_value_key(args: &[u64; 11]) -> i32 {
     })
 }
 
-fn nt_query_system_information(args: &[u64; 11]) -> i32 {
-    let class = args[0] as u32;
-    let out = args[1] as *mut u8;
-    let len = args[2] as usize;
-    let ret_len = args[3] as *mut u32;
-    match class {
-        0x49 => {
-            // SystemLogicalProcessorInformation (class 73): feeds KernelBase!GetLogicalProcessorInformation.
-            // Each SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry is 32 bytes on x64:
-            //   +0x00 ProcessorMask (u64), +0x08 Relationship (u32), +0x10 union (16 bytes)
-            let ncpu = crate::runtime::host_cpu_count() as usize;
-            let all_mask: u64 = crate::runtime::host_cpu_affinity_mask();
-            // Emit: ncpu cores + ncpu L1I + ncpu L1D + ncpu L2 + 1 L3 + 1 NumaNode + 1 Package
-            let mut recs: Vec<[u8; 32]> = Vec::with_capacity(ncpu * 4 + 3);
-            for i in 0..ncpu {
-                let mask = 1u64.wrapping_shl(i as u32);
-                // RelationProcessorCore (0)
-                let mut core_r = [0u8; 32];
-                core_r[0..8].copy_from_slice(&mask.to_le_bytes());
-                core_r[8..12].copy_from_slice(&0u32.to_le_bytes());
-                recs.push(core_r);
-                // L1 Instruction cache (RelationCache = 2, Level=1, Assoc=8, Line=64, Size=32KB, Type=1)
-                let mut l1i = [0u8; 32];
-                l1i[0..8].copy_from_slice(&mask.to_le_bytes());
-                l1i[8..12].copy_from_slice(&2u32.to_le_bytes());
-                l1i[16] = 1;
-                l1i[17] = 8;
-                l1i[18..20].copy_from_slice(&64u16.to_le_bytes());
-                l1i[20..24].copy_from_slice(&(32 * 1024u32).to_le_bytes());
-                l1i[24..28].copy_from_slice(&1u32.to_le_bytes());
-                recs.push(l1i);
-                // L1 Data cache (Level=1, Assoc=8, Line=64, Size=32KB, Type=2)
-                let mut l1d = l1i;
-                l1d[24..28].copy_from_slice(&2u32.to_le_bytes());
-                recs.push(l1d);
-                // L2 Unified cache (Level=2, Assoc=8, Line=64, Size=256KB, Type=0)
-                let mut l2 = [0u8; 32];
-                l2[0..8].copy_from_slice(&mask.to_le_bytes());
-                l2[8..12].copy_from_slice(&2u32.to_le_bytes());
-                l2[16] = 2;
-                l2[17] = 8;
-                l2[18..20].copy_from_slice(&64u16.to_le_bytes());
-                l2[20..24].copy_from_slice(&(256 * 1024u32).to_le_bytes());
-                l2[24..28].copy_from_slice(&0u32.to_le_bytes());
-                recs.push(l2);
-            }
-            // Shared L3 Unified cache (Level=3, Assoc=16, Line=64, Size=8MB, Type=0)
-            let mut l3 = [0u8; 32];
-            l3[0..8].copy_from_slice(&all_mask.to_le_bytes());
-            l3[8..12].copy_from_slice(&2u32.to_le_bytes());
-            l3[16] = 3;
-            l3[17] = 16;
-            l3[18..20].copy_from_slice(&64u16.to_le_bytes());
-            l3[20..24].copy_from_slice(&(8 * 1024 * 1024u32).to_le_bytes());
-            l3[24..28].copy_from_slice(&0u32.to_le_bytes());
-            recs.push(l3);
-            // RelationNumaNode (1)
-            let mut numa = [0u8; 32];
-            numa[0..8].copy_from_slice(&all_mask.to_le_bytes());
-            numa[8..12].copy_from_slice(&1u32.to_le_bytes());
-            recs.push(numa);
-            // RelationProcessorPackage (3)
-            let mut pkg = [0u8; 32];
-            pkg[0..8].copy_from_slice(&all_mask.to_le_bytes());
-            pkg[8..12].copy_from_slice(&3u32.to_le_bytes());
-            recs.push(pkg);
-
-            let needed = recs.len() * 32;
-            if !ret_len.is_null() {
-                unsafe { *ret_len = needed as u32 };
-            }
-            if out.is_null() || len < needed {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            for (idx, rec) in recs.iter().enumerate() {
-                unsafe {
-                    ptr::copy_nonoverlapping(rec.as_ptr(), out.add(idx * 32), 32);
-                }
-            }
-            STATUS_SUCCESS
-        }
-        // Basic, emulation, debugger and code-integrity information are shared
-        // with raw callers. Unknown classes must not look like zeroed successes.
-        _ => invoke_kernel_nt_syscall(glassbone_uapi::NT_SSN_QUERY_SYSTEM_INFORMATION, *args),
-    }
-}
-
 /// Notification events the NT kernel creates during boot, with their initial state.
 /// (`\SECURITY` events come from security initialization; the memory-condition events from
 /// the memory manager, which reports ample free memory.)
@@ -11035,184 +10948,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
 
         // ---- System / Process / Thread / Time / Security ----
-        "NtQuerySystemInformation" => nt_query_system_information(args),
-        "NtQuerySystemInformationEx" => {
-            let class = args[0] as u32;
-            let in_buf = args[1] as *const u8;
-            let in_len = (args[2] as u32) as usize;
-            let out = args[3] as *mut u8;
-            let len = (args[4] as u32) as usize;
-            let ret_len = args[5] as *mut u32;
-            if class == 0x6B {
-                // SystemLogicalProcessorInformationEx:
-                // InputBuffer contains LOGICAL_PROCESSOR_RELATIONSHIP (u32):
-                //   0=Core, 1=NumaNode, 2=Cache, 3=Package, 4=Group, 0xFFFF=RelationAll.
-                let rel = if !in_buf.is_null() && in_len >= 4 {
-                    let mut b = [0u8; 4];
-                    unsafe { ptr::copy_nonoverlapping(in_buf, b.as_mut_ptr(), 4) };
-                    u32::from_le_bytes(b)
-                } else {
-                    4
-                };
-                let ncpu = crate::runtime::host_cpu_count() as usize;
-                let all_mask: u64 = crate::runtime::host_cpu_affinity_mask();
-                let mut blob: Vec<u8> = Vec::new();
-                let push_core = |buf: &mut Vec<u8>| {
-                    for i in 0..ncpu {
-                        let mut rec = [0u8; 48];
-                        rec[0..4].copy_from_slice(&0u32.to_le_bytes()); // RelationProcessorCore
-                        rec[4..8].copy_from_slice(&48u32.to_le_bytes());
-                        rec[30..32].copy_from_slice(&1u16.to_le_bytes()); // GroupCount = 1
-                        rec[32..40].copy_from_slice(&1u64.wrapping_shl(i as u32).to_le_bytes());
-                        buf.extend_from_slice(&rec);
-                    }
-                };
-                let push_numa = |buf: &mut Vec<u8>| {
-                    let mut rec = [0u8; 48];
-                    rec[0..4].copy_from_slice(&1u32.to_le_bytes()); // RelationNumaNode
-                    rec[4..8].copy_from_slice(&48u32.to_le_bytes());
-                    rec[32..40].copy_from_slice(&all_mask.to_le_bytes());
-                    buf.extend_from_slice(&rec);
-                };
-                let push_cache = |buf: &mut Vec<u8>| {
-                    // CACHE_RELATIONSHIP: 48 bytes (+0 rel=2, +4 sz=48, +8 level, +9 assoc, +10 line, +12 cacheSize, +16 type, +32 GroupMask)
-                    for i in 0..ncpu {
-                        let mask = 1u64.wrapping_shl(i as u32);
-                        for (lvl, assoc, csz, cty) in [
-                            (1u8, 8u8, 32 * 1024u32, 1u32),
-                            (1u8, 8u8, 32 * 1024u32, 2u32),
-                            (2u8, 8u8, 256 * 1024u32, 0u32),
-                        ] {
-                            let mut rec = [0u8; 48];
-                            rec[0..4].copy_from_slice(&2u32.to_le_bytes());
-                            rec[4..8].copy_from_slice(&48u32.to_le_bytes());
-                            rec[8] = lvl;
-                            rec[9] = assoc;
-                            rec[10..12].copy_from_slice(&64u16.to_le_bytes());
-                            rec[12..16].copy_from_slice(&csz.to_le_bytes());
-                            rec[16..20].copy_from_slice(&cty.to_le_bytes());
-                            rec[32..40].copy_from_slice(&mask.to_le_bytes());
-                            buf.extend_from_slice(&rec);
-                        }
-                    }
-                    let mut l3 = [0u8; 48];
-                    l3[0..4].copy_from_slice(&2u32.to_le_bytes());
-                    l3[4..8].copy_from_slice(&48u32.to_le_bytes());
-                    l3[8] = 3;
-                    l3[9] = 16;
-                    l3[10..12].copy_from_slice(&64u16.to_le_bytes());
-                    l3[12..16].copy_from_slice(&(8 * 1024 * 1024u32).to_le_bytes());
-                    l3[32..40].copy_from_slice(&all_mask.to_le_bytes());
-                    buf.extend_from_slice(&l3);
-                };
-                let push_pkg = |buf: &mut Vec<u8>| {
-                    let mut rec = [0u8; 48];
-                    rec[0..4].copy_from_slice(&3u32.to_le_bytes()); // RelationProcessorPackage
-                    rec[4..8].copy_from_slice(&48u32.to_le_bytes());
-                    rec[30..32].copy_from_slice(&1u16.to_le_bytes());
-                    rec[32..40].copy_from_slice(&all_mask.to_le_bytes());
-                    buf.extend_from_slice(&rec);
-                };
-                let push_group = |buf: &mut Vec<u8>| {
-                    let mut rec = [0u8; 80];
-                    rec[0..4].copy_from_slice(&4u32.to_le_bytes()); // RelationGroup
-                    rec[4..8].copy_from_slice(&80u32.to_le_bytes());
-                    rec[8..10].copy_from_slice(&1u16.to_le_bytes());
-                    rec[10..12].copy_from_slice(&1u16.to_le_bytes());
-                    rec[32] = ncpu as u8;
-                    rec[33] = ncpu as u8;
-                    rec[72..80].copy_from_slice(&all_mask.to_le_bytes());
-                    buf.extend_from_slice(&rec);
-                };
-                match rel {
-                    0 => push_core(&mut blob),
-                    1 => push_numa(&mut blob),
-                    2 => push_cache(&mut blob),
-                    3 => push_pkg(&mut blob),
-                    0xFFFF => {
-                        push_core(&mut blob);
-                        push_cache(&mut blob);
-                        push_numa(&mut blob);
-                        push_pkg(&mut blob);
-                        push_group(&mut blob);
-                    }
-                    _ => push_group(&mut blob),
-                }
-                let needed = blob.len();
-                if !ret_len.is_null() {
-                    unsafe { *ret_len = needed as u32 };
-                }
-                if out.is_null() || len < needed {
-                    return STATUS_INFO_LENGTH_MISMATCH;
-                }
-                unsafe {
-                    ptr::copy_nonoverlapping(blob.as_ptr(), out, needed);
-                }
-                STATUS_SUCCESS
-            } else if class == 0xB5 || class == 0xE6 {
-                // SystemSupportedProcessorArchitectures (181) /
-                // SystemSupportedProcessorArchitectures2 (230):
-                // InputBuffer (8 bytes for 0xE6) holds HANDLE ProcessHandle.
-                // Output is an array of u32 SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION
-                // entries terminated by 0:
-                //   bits  0..15: IMAGE_FILE_MACHINE_* (0x8664 = AMD64, 0x014C = I386)
-                //   bit  16 (0x010000): KernelMode
-                //   bit  17 (0x020000): UserMode
-                //   bit  18 (0x040000): Native
-                //   bit  19 (0x080000): Process
-                //   bit  20 (0x100000): WoW64Container
-                let mut is_wow64 = false;
-                if !in_buf.is_null() && in_len >= 8 {
-                    let mut hb = [0u8; 8];
-                    unsafe { ptr::copy_nonoverlapping(in_buf, hb.as_mut_ptr(), 8) };
-                    let h = u64::from_le_bytes(hb);
-                    if h == 0 || h == u64::MAX {
-                        is_wow64 = crate::WOW64_MODE.load(Ordering::Acquire) != 0;
-                    } else if let Some(q_svc) =
-                        crate::runtime::kernel_service("NtQueryInformationProcess")
-                    {
-                        let mut wow64_peb = 0u64;
-                        let mut rlen = 0u32;
-                        let st = crate::runtime::kernel_service_call_slice(
-                            q_svc,
-                            &[
-                                h,
-                                26, // ProcessWow64Information
-                                &mut wow64_peb as *mut u64 as u64,
-                                8,
-                                &mut rlen as *mut u32 as u64,
-                            ],
-                        );
-                        if st == STATUS_SUCCESS && wow64_peb != 0 {
-                            is_wow64 = true;
-                        }
-                    }
-                }
-                let entries: [u32; 3] = if is_wow64 {
-                    [0x0007_8664, 0x001A_014C, 0]
-                } else {
-                    [0x000F_8664, 0x0002_014C, 0]
-                };
-                let needed = entries.len() * 4;
-                if !ret_len.is_null() {
-                    unsafe { *ret_len = needed as u32 };
-                }
-                if out.is_null() || len < needed {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-                unsafe {
-                    ptr::copy_nonoverlapping(entries.as_ptr() as *const u8, out, needed);
-                }
-                STATUS_SUCCESS
-            } else {
-                let mut sub = [0u64; 11];
-                sub[0] = args[0];
-                sub[1] = args[3];
-                sub[2] = (args[4] as u32) as u64;
-                sub[3] = args[5];
-                nt_query_system_information(&sub)
-            }
+        "NtQuerySystemInformation" => {
+            invoke_kernel_nt_syscall(glassbone_uapi::NT_SSN_QUERY_SYSTEM_INFORMATION, *args)
         }
+        "NtQuerySystemInformationEx" => crate::runtime::kernel_service(name)
+            .map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            }),
         "NtSetInformationProcess" => nt_set_information_process(args),
         "NtSetInformationThread" => {
             let h = args[0];
@@ -11321,7 +11063,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             });
             STATUS_SUCCESS
         }
-        "NtYieldExecution" | "NtGetCurrentProcessorNumber" => STATUS_SUCCESS,
+        "NtYieldExecution" => STATUS_SUCCESS,
         "NtQueryInformationThread" => {
             let h = args[0];
             let class = args[1] as u32;
@@ -11428,12 +11170,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtQueryPerformanceCounter" => {
             invoke_kernel_nt_syscall(NT_SSN_QUERY_PERFORMANCE_COUNTER, *args)
         }
-        "NtQuerySystemTime" => {
-            let out = args[0] as *mut u64;
-            if !out.is_null() {
-                unsafe { *out = current_filetime() };
-            }
-            STATUS_SUCCESS
+        "NtQuerySystemTime" | "NtGetCurrentProcessorNumber" | "NtGetCurrentProcessorNumberEx" => {
+            crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            })
         }
         "NtQueryTimerResolution" => {
             let max_r = args[0] as *mut u32;
@@ -11455,13 +11195,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let cur_r = args[2] as *mut u32;
             if !cur_r.is_null() {
                 unsafe { *cur_r = desired.clamp(5_000, 156_250) };
-            }
-            STATUS_SUCCESS
-        }
-        "NtGetCurrentProcessorNumberEx" => {
-            let out = args[0] as *mut u32;
-            if !out.is_null() {
-                unsafe { *out = 0 };
             }
             STATUS_SUCCESS
         }

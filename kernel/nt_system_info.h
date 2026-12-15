@@ -188,7 +188,12 @@ u32  gb_sysinfo_snapshot_processor_performance(
  *   a[3] = ReturnLength (ULONG __user *, optional)
  */
 NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a);
+NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a);
 NTSTATUS gb_sysinfo_query_user(const u64 *a);
+u32 gb_nt_current_processor(void);
+NTSTATUS gb_svc_NtGetCurrentProcessorNumber(const u64 *a);
+NTSTATUS gb_svc_NtGetCurrentProcessorNumberEx(const u64 *a);
+NTSTATUS gb_svc_NtQuerySystemTime(const u64 *a);
 
 /*
  * Sibling kernel/driver copyout API for ZwQuerySystemInformation.
