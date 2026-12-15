@@ -4017,17 +4017,39 @@ fn main() -> ExitCode {
                         is_created_child()
                     );
                 }
+                let Ok(images) = nt_syscalls::initial_dlls(exe_base as u64) else {
+                    eprintln!("gbexec: invalid initial loader image description");
+                    return ExitCode::FAILURE;
+                };
+                let start = glassbone_uapi::GbRegisterStart {
+                    process: reg,
+                    images: if images.is_empty() {
+                        0
+                    } else {
+                        images.as_ptr() as u64
+                    },
+                    image_count: images.len() as u32,
+                    flags: 0,
+                };
                 let gb_fd = GB_FD.load(Ordering::Acquire);
-                if gb_fd < 0
-                    || unsafe {
-                        runtime::ioctl(gb_fd, glassbone_uapi::GLASSBONE_IOC_REGISTER_PROCESS, &reg)
-                    } != 0
-                {
-                    eprintln!("gbexec: kernel process registration failed");
+                if gb_fd < 0 {
+                    eprintln!("gbexec: missing kernel device for process registration");
                     return ExitCode::FAILURE;
                 }
-                if let Err(st) = nt_syscalls::publish_initial_dlls(exe_base as u64) {
-                    eprintln!("gbexec: native loader mapping registration failed ({st:#x})");
+                if unsafe {
+                    runtime::ioctl(gb_fd, glassbone_uapi::GLASSBONE_IOC_REGISTER_START, &start)
+                } != 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(95) => eprintln!(
+                            "gbexec: native loader registration requires CONFIG_MMU_NOTIFIER"
+                        ),
+                        Some(25) => eprintln!(
+                            "gbexec: update glassbone.ko for initial loader image registration"
+                        ),
+                        _ => eprintln!("gbexec: kernel process registration failed ({err})"),
+                    }
                     return ExitCode::FAILURE;
                 }
             }

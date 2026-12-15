@@ -23,5 +23,6 @@ EXPORTS
     NtAllocateVirtualMemory
     NtFreeVirtualMemory
     NtWriteVirtualMemory
+    NtQueryVirtualMemory
     NtReadVirtualMemory
     NtResumeThread

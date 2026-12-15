@@ -179,6 +179,167 @@ static uint32_t close_handle(uint64_t h)
 	return op.nt_status;
 }
 
+_Static_assert(sizeof(struct gb_private_vm) == 24, "private VM request layout");
+
+static int private_update(uint64_t base, uint64_t len, uint32_t op, uint32_t protect)
+{
+	struct gb_private_vm req = { base, len, op, protect };
+
+	return ioctl(g_fd, GLASSBONE_IOC_PRIVATE_VM, &req) ? errno : 0;
+}
+
+static int private_run(uint64_t handle, uint64_t base, uint64_t off, uint64_t len,
+		       uint32_t protect)
+{
+	struct vm_basic basic;
+
+	return !query_vm(handle, base + off + 19, 0, &basic, sizeof(basic), NULL) &&
+		basic.allocation == base && basic.base == base + off && basic.size == len &&
+		basic.type == MEM_PRIVATE && basic.initial == PAGE_READWRITE &&
+		basic.state == (protect ? MEM_COMMIT : MEM_RESERVE) && basic.protect == protect;
+}
+
+static int private_region(uint64_t handle, uint64_t base, uint64_t len, uint64_t committed)
+{
+	struct vm_region info;
+
+	for (unsigned int cls = 3; cls <= 7; cls += 4) {
+		if (query_vm(handle, base + len - 1, cls, &info, 32, NULL) ||
+		    info.type != (cls == 3 ? MEM_PRIVATE : 1) || info.initial != PAGE_READWRITE ||
+		    info.allocation != base || info.size != len || info.commit != committed)
+			return 0;
+	}
+	return 1;
+}
+
+static int private_layout(uint64_t h, uint64_t base)
+{
+	return private_run(h, base, 0, 4096, 0) &&
+		private_run(h, base, 4096, 8192, PAGE_READWRITE) &&
+		private_run(h, base, 12288, 4096, 0x102) &&
+		private_run(h, base, 16384, 4096, 1) &&
+		private_run(h, base, 20480, 8192, 0) &&
+		private_region(h, base, 28672, 16384);
+}
+
+static uint64_t open_query_process(pid_t pid)
+{
+	uint64_t cid[2] = { (uint64_t)pid << 2, 0 }, handle = 0;
+	uint64_t args[11] = { (uintptr_t)&handle, 0x408, 0, (uintptr_t)cid };
+
+	return svc_call(svc_lookup("NtOpenProcess"), args) ? 0 : handle;
+}
+
+static void private_accounting(void)
+{
+	const unsigned int len = 7 * 4096;
+	uint8_t *p = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint64_t b = (uintptr_t)p, self = open_query_process(getpid());
+	uint64_t bytes = 0, addr = b, release[11] = { self, (uintptr_t)&addr, (uintptr_t)&bytes, 0x8000 };
+	struct vm_basic basic;
+	int ready[2], done[2], status = 0;
+	char ok = 0;
+	pid_t pid;
+
+	if (!self || p == MAP_FAILED) {
+		check(0, "prepare real self handle and anonymous reservation");
+		return;
+	}
+	check(private_update(b + 1, len, GB_PRIVATE_RESERVE, PAGE_READWRITE) == EINVAL &&
+	      private_update(UINT64_MAX - 4095, 4096, GB_PRIVATE_RESERVE, PAGE_READWRITE) == EINVAL &&
+	      private_update(b, len, GB_PRIVATE_ALLOCATE, PAGE_READWRITE) == ESTALE,
+	      "reject unaligned, overflowing and mismatched private claims");
+	check(!private_update(b, len, GB_PRIVATE_RESERVE, PAGE_READWRITE) &&
+	      private_update(b, len, GB_PRIVATE_RESERVE, PAGE_READWRITE) == EEXIST &&
+	      private_update(b, 4096, GB_PRIVATE_COMMIT, PAGE_READONLY) == ESTALE &&
+	      private_region(self, b, len, 0), "a rejected commit preserves the reservation");
+	check(svc_call(svc_lookup("NtFreeVirtualMemory"), release) == 0xc00000a0U &&
+	      private_run(self, b, 0, len, 0), "a query record grants no kernel release rights");
+	check(!mprotect(p + 4096, 8192, PROT_READ | PROT_WRITE) &&
+	      !private_update(b + 4096, 8192, GB_PRIVATE_COMMIT, PAGE_READWRITE) &&
+	      !private_update(b + 12288, 8192, GB_PRIVATE_COMMIT, 1) &&
+	      !private_update(b + 12288, 4096, GB_PRIVATE_PROTECT, 0x102),
+	      "commit and protect disjoint runs in one anonymous reservation");
+	check(private_layout(UINT64_MAX, b) && private_layout(UINT32_MAX, b) &&
+	      private_layout(self, b), "pseudo and real self handles agree on allocation, charge and guard");
+	if (pipe(ready) || pipe(done) || (pid = fork()) < 0) {
+		check(0, "create private query peer");
+		goto out;
+	}
+	if (!pid) {
+		close(ready[0]);
+		close(done[1]);
+		close(g_fd);
+		g_fd = open("/dev/glassbone", O_RDWR);
+		ok = g_fd >= 0 && !mprotect(p, len, PROT_NONE) &&
+		     !private_update(b, len, GB_PRIVATE_RESERVE, PAGE_READWRITE) &&
+		     !mprotect(p + 4096, 8192, PROT_READ | PROT_WRITE) &&
+		     !private_update(b + 4096, 8192, GB_PRIVATE_COMMIT, PAGE_READWRITE) &&
+		     !private_update(b + 12288, 4096, GB_PRIVATE_COMMIT, 0x102) &&
+		     !private_update(b + 16384, 4096, GB_PRIVATE_COMMIT, 1) &&
+		     private_layout(UINT64_MAX, b);
+		if (write(ready[1], &ok, 1) != 1 || read(done[0], &ok, 1) != 1)
+			_exit(1);
+		_exit(0);
+	}
+	close(ready[1]);
+	close(done[0]);
+	check(read(ready[0], &ok, 1) == 1 && ok, "peer owns an independently registered layout");
+	check(!mprotect(p + 4096, 8192, PROT_NONE) &&
+	      !private_update(b + 4096, 8192, GB_PRIVATE_DECOMMIT, 0) &&
+	      private_run(self, b, 0, 12288, 0) && private_region(self, b, len, 8192),
+	      "decommit merges adjacent reserve runs without consuming a guard");
+	{
+		uint64_t child = open_query_process(pid);
+
+		check(child && private_layout(child, b), "peer query reads the target's commit and guard runs");
+		if (child)
+			close_handle(child);
+	}
+	close(ready[0]);
+	(void)write(done[1], &ok, 1);
+	close(done[1]);
+	check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+	      "private query peer exited");
+	check(!private_update(b + 8192, 4096, GB_PRIVATE_RELEASE, 0) && !munmap(p + 8192, 4096) &&
+	      private_region(self, b, 8192, 0) && private_region(self, b + 12288, 16384, 8192) &&
+	      private_run(self, b + 12288, 0, 4096, 0x102),
+	      "middle release preserves both clipped allocations");
+	check(!munmap(p + 12288, 16384) &&
+	      mmap(p + 12288, 16384, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+		   -1, 0) == p + 12288 &&
+	      !query_vm(self, b + 12288, 0, &basic, sizeof(basic), NULL) &&
+	      basic.state == MEM_COMMIT && basic.protect == 1,
+	      "independent same-address PROT_NONE replacement does not inherit a guard");
+out:
+	munmap(p, len);
+	close_handle(self);
+}
+
+static void kernel_private_accounting(void)
+{
+	uint64_t base = 0, size = 3 * 4096;
+	uint64_t alloc[11] = { UINT64_MAX, (uintptr_t)&base, 0, (uintptr_t)&size,
+			       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE };
+	uint64_t release[11] = { UINT64_MAX, (uintptr_t)&base, (uintptr_t)&size, 0x8000 };
+
+	if (svc_call(svc_lookup("NtAllocateVirtualMemory"), alloc) || !base) {
+		check(0, "allocate kernel-owned private region");
+		return;
+	}
+	check(!mprotect((void *)(uintptr_t)(base + 4096), 4096, PROT_READ) &&
+	      private_run(UINT64_MAX, base, 4096, 4096, PAGE_READONLY) &&
+	      private_region(UINT64_MAX, base, size, size),
+	      "kernel-created private allocations keep identity across VMA splits");
+	check(!mprotect((void *)(uintptr_t)(base + 4096), 4096, PROT_NONE) &&
+	      !private_update(base + 4096, 4096, GB_PRIVATE_PROTECT, 0x102) &&
+	      private_run(UINT64_MAX, base, 4096, 4096, 0x102) &&
+	      private_update(base, size, GB_PRIVATE_RELEASE, 0) == EEXIST,
+	      "target can guard a kernel allocation without taking over release rights");
+	size = 0;
+	check(!svc_call(svc_lookup("NtFreeVirtualMemory"), release), "release kernel private region");
+}
+
 static void make_ustr(struct ustr *us, uint16_t *buf, const char *ascii)
 {
 	size_t i = 0;
@@ -283,6 +444,9 @@ int main(void)
 	check(s_create >= 0 && s_open >= 0 && s_map >= 0 && s_map_ex >= 0 &&
 	      s_unmap >= 0 && s_unmap_ex >= 0 && s_query >= 0 && s_extend >= 0 &&
 	      s_same >= 0 && g_query_vm >= 0, "all section services registered");
+
+	private_accounting();
+	kernel_private_accounting();
 
 	/* 1. Anonymous pagefile section: create, 64KB-aligned map, query, shared views, COW, extend */
 	{

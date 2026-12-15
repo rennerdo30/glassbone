@@ -75,7 +75,7 @@ fn call_with_resolved_oa(name: &str, args: &[u64; 11], oa_idx: usize) -> Option<
 /// Dispatches Stage K7a Section system calls to `glassbone.ko`.
 pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
     if name == "NtQueryVirtualMemory" {
-        return Some(query_memory(args));
+        return Some(call_kernel(name, args).unwrap_or(STATUS_NOT_IMPLEMENTED));
     }
     if !is_available() {
         return None;
@@ -130,23 +130,25 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
             }
-            let base_ptr = args[2] as *const u64;
-            let req_base = if !base_ptr.is_null() {
-                unsafe { *base_ptr }
-            } else {
-                0
+            if !self_handle(args[1]) || args[2] == 0 {
+                return call_kernel(name, args);
+            }
+            let capture = |ptr| super::creation::read::<8>(ptr).map(usize::from_le_bytes);
+            let requested = match capture(args[2]) {
+                Ok(base) => base,
+                Err(st) => return Some(st),
             };
             let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS && req_base != 0 && self_handle(args[1]) {
-                let vsz_ptr = if name == "NtMapViewOfSectionEx" {
-                    args[4] as *const usize
-                } else {
-                    args[6] as *const usize
-                };
-                if !base_ptr.is_null() && !vsz_ptr.is_null() {
-                    let mapped = unsafe { *base_ptr } as usize;
-                    let sz = unsafe { *vsz_ptr };
-                    crate::runtime::untrack_vm_range(mapped, sz);
+            if st == STATUS_SUCCESS && requested != 0 {
+                let size = args[if name == "NtMapViewOfSectionEx" { 4 } else { 6 }];
+                match (capture(args[2]), capture(size)) {
+                    (Ok(mapped), Ok(len))
+                        if mapped == requested && mapped.checked_add(len).is_some() =>
+                    {
+                        crate::runtime::untrack_vm_range(mapped, len);
+                    }
+                    (Err(status), _) | (_, Err(status)) => return Some(status),
+                    _ => {}
                 }
             }
             Some(st)
@@ -186,83 +188,4 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
 
 fn self_handle(handle: u64) -> bool {
     matches!(handle, u64::MAX | 0xffff_ffff)
-}
-
-/// The kernel resolves the target, VMA, object grants, image identity and
-/// protection. Only a self reservation allocated by this launcher needs
-/// its original reserve/commit boundaries, which a host VMA does not carry.
-fn query_memory(args: &[u64; 11]) -> i32 {
-    let Some(id) = kernel_service("NtQueryVirtualMemory") else {
-        return STATUS_NOT_IMPLEMENTED;
-    };
-    let class = args[2] as u32;
-    if !self_handle(args[0]) || !matches!(class, 0 | 3 | 7) {
-        return kernel_service_call(id, args);
-    }
-    let page = (args[1] as usize) & !0xfff;
-    let Some(reservation) = crate::runtime::reservation_info(page) else {
-        return kernel_service_call(id, args);
-    };
-    let mut buffer = [0u8; 48];
-    let mut count = 0usize;
-    let mut call = *args;
-    call[3] = buffer.as_mut_ptr() as u64;
-    call[4] = args[4].min(buffer.len() as u64);
-    call[5] = &mut count as *mut usize as u64;
-    let status = kernel_service_call(id, &call);
-    if count != 0
-        && args[5] != 0
-        && let Err(st) = super::creation::write(args[5], &count.to_le_bytes())
-    {
-        return st;
-    }
-    if status != STATUS_SUCCESS {
-        return status;
-    }
-    if count > buffer.len() || count as u64 > args[4] {
-        return super::STATUS_INFO_LENGTH_MISMATCH;
-    }
-    reconcile_private(&mut buffer, class, page, &reservation);
-    super::creation::write(args[3], &buffer[..count]).map_or_else(|st| st, |_| STATUS_SUCCESS)
-}
-
-fn reconcile_private(
-    info: &mut [u8; 48],
-    class: u32,
-    page: usize,
-    r: &crate::runtime::ReservationInfo,
-) {
-    const MEM_PRIVATE: u32 = 0x20000;
-    const MEM_COMMIT: u32 = 0x1000;
-    const MEM_RESERVE: u32 = 0x2000;
-    if class == 0 {
-        if info[40..44] != MEM_PRIVATE.to_le_bytes() || info[32..36] != MEM_COMMIT.to_le_bytes() {
-            return;
-        }
-        let mut length = usize::from_le_bytes(info[24..32].try_into().unwrap())
-            .min(r.run_end.saturating_sub(page));
-        info[8..16].copy_from_slice(&r.base.to_le_bytes());
-        info[16..20].copy_from_slice(&r.allocation_protect.to_le_bytes());
-        if !r.committed {
-            info[32..36].copy_from_slice(&MEM_RESERVE.to_le_bytes());
-            info[36..40].fill(0);
-        } else if crate::runtime::is_guard_page(page) {
-            let mut guards = 4096;
-            while guards < length && crate::runtime::is_guard_page(page + guards) {
-                guards += 4096;
-            }
-            length = length.min(guards);
-            info[36..40].copy_from_slice(&(r.allocation_protect | 0x100).to_le_bytes());
-        }
-        info[24..32].copy_from_slice(&length.to_le_bytes());
-    } else {
-        let private = if class == 3 { MEM_PRIVATE } else { 1 };
-        if info[12..16] != private.to_le_bytes() {
-            return;
-        }
-        info[..8].copy_from_slice(&r.base.to_le_bytes());
-        info[8..12].copy_from_slice(&r.allocation_protect.to_le_bytes());
-        info[16..24].copy_from_slice(&r.len.to_le_bytes());
-        info[24..32].copy_from_slice(&r.commit_charge.to_le_bytes());
-    }
 }

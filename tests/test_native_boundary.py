@@ -118,13 +118,34 @@ class Architecture(unittest.TestCase):
         section = (EXEC / "nt_syscalls/kernel_section.rs").read_text(encoding="utf-8")
         self.assertFalse("fn nt_query_virtual_memory(" in nt)
         self.assertFalse('"NtQueryVirtualMemory" =>' in nt)
-        self.assertIn('kernel_service("NtQueryVirtualMemory")', section)
+        self.assertRegex(section, r'if name == "NtQueryVirtualMemory" \{\s*'
+                                  r'return Some\(call_kernel\(name, args\)\.unwrap_or\(STATUS_NOT_IMPLEMENTED\)\);')
+        self.assertIn("kernel_service_call(id, args)", section)
+        self.assertNotIn("reconcile_private", section)
         self.assertFalse("/proc/self/maps" in section)
         self.assertIn("GLASSBONE_IOC_REGISTER_IMAGE", nt)
-        self.assertIn("publish_initial_dlls", (EXEC / "main.rs").read_text(encoding="utf-8"))
+        main = (EXEC / "main.rs").read_text(encoding="utf-8")
+        self.assertIn("GLASSBONE_IOC_REGISTER_START", main)
+        self.assertLess(main.index("nt_syscalls::initial_dlls("), main.index("GLASSBONE_IOC_REGISTER_START"))
+        self.assertIn("GLASSBONE_IOC_REGISTER_IMAGE_GUARDED", nt)
+        self.assertIn("GLASSBONE_IOC_RELEASE_IMAGE", nt)
+        entry = (ROOT / "kernel/glassbone_main.c").read_text(encoding="utf-8")
+        self.assertLess(entry.index("gb_nt_register_image(filp, &images[i]"), entry.index("gb_ps_arm_start_suspended("))
         core = (ROOT / "kernel/nt_section.c").read_text(encoding="utf-8")
         self.assertIn("gb_ps_get_vm_target(proc, &target)", core)
-        self.assertIn("gb_nt_query_registered_image(target->task, mm, addr, info)", core)
+        self.assertIn("gb_nt_query_registered_image(target->task, mm, addr, info,", core)
+        self.assertIn("gb_private_query(mm, task_tgid_vnr(target->task)", core)
+
+    def test_kernel_queues_are_the_only_source_of_native_worker_starts(self):
+        iocp = (EXEC / "nt_syscalls/kernel_iocp.rs").read_text(encoding="utf-8")
+        alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
+        for old in ("WfSpawnRegistry", "maybe_spawn_for_iocp", "maybe_spawn_for_wf"):
+            self.assertNotIn(old, iocp + alpc)
+        self.assertIn("worker_start(GB_WORKER_WAIT, 0)", iocp)
+        self.assertIn("worker_start(GB_WORKER_JOIN, ticket)", iocp)
+        self.assertIn("worker_start(GB_WORKER_DROP, req.ticket)", iocp)
+        main = (EXEC / "main.rs").read_text(encoding="utf-8")
+        self.assertLess(main.index("nt_syscalls::attach_worker(ticket)"), main.index("tid_ready.send(tid)"))
 
     def test_windows_notifications_have_no_local_shadow(self):
         nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")

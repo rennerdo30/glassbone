@@ -324,7 +324,11 @@ pub fn get_peb32_address() -> u64 {
 
 /// The loader supplies what it mapped. The kernel validates the live PE,
 /// tracks unmaps and decides whether a query may report MEM_IMAGE.
-fn publish_image(base: u64, size: u32, name: &str) -> Result<(), i32> {
+fn image_descriptor(
+    base: u64,
+    size: u32,
+    name: &str,
+) -> Result<glassbone_uapi::GbRegisterImage, i32> {
     let mut desc = glassbone_uapi::GbRegisterImage {
         image_base: base,
         image_size: size,
@@ -335,11 +339,26 @@ fn publish_image(base: u64, size: u32, name: &str) -> Result<(), i32> {
         return Err(STATUS_INVALID_PARAMETER);
     }
     copy_str_to_fixed(&mut desc.image_path, name);
+    Ok(desc)
+}
+
+fn publish_image(base: u64, size: u32, name: &str) -> Result<u64, i32> {
+    let mut desc = glassbone_uapi::GbRegisterImageGuarded {
+        image: image_descriptor(base, size, name)?,
+        cookie: 0,
+    };
     let fd = GB_FD.load(Ordering::Acquire);
     if fd < 0 {
         return Err(STATUS_INVALID_HANDLE);
     }
-    if unsafe { ioctl(fd, glassbone_uapi::GLASSBONE_IOC_REGISTER_IMAGE, &desc) } != 0 {
+    if unsafe {
+        ioctl(
+            fd,
+            glassbone_uapi::GLASSBONE_IOC_REGISTER_IMAGE_GUARDED,
+            &mut desc,
+        )
+    } != 0
+    {
         let err = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or_default();
@@ -358,23 +377,28 @@ fn publish_image(base: u64, size: u32, name: &str) -> Result<(), i32> {
             _ => STATUS_UNSUCCESSFUL,
         });
     }
-    Ok(())
+    if desc.cookie == 0 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    Ok(desc.cookie)
 }
 
-/// Executable and native loader are mapped before the process registration.
-/// The process ioctl covers the executable, so register only the other images.
-pub fn publish_initial_dlls(executable: u64) -> Result<(), i32> {
-    let mapped = with_nt(|st| st.image_ranges.clone());
-    for (base, size, path) in mapped {
-        if base != executable {
-            publish_image(
-                base,
-                u32::try_from(size).map_err(|_| STATUS_INVALID_PARAMETER)?,
-                &path,
-            )?;
-        }
-    }
-    Ok(())
+/// The launch barrier belongs to the kernel. Supply the DLL descriptors in
+/// the same ioctl as the main image so a suspended child is inspectable.
+pub fn initial_dlls(executable: u64) -> Result<Vec<glassbone_uapi::GbRegisterImage>, i32> {
+    with_nt(|st| {
+        st.image_ranges
+            .iter()
+            .filter(|(base, _, _)| *base != executable)
+            .map(|(base, size, path)| {
+                image_descriptor(
+                    *base,
+                    u32::try_from(*size).map_err(|_| STATUS_INVALID_PARAMETER)?,
+                    path,
+                )
+            })
+            .collect()
+    })
 }
 
 pub fn register_image_range(base: u64, size: u64, win_path: String) {
@@ -2076,6 +2100,7 @@ struct NtState {
     named_semaphores: HashMap<String, u64>,
     named_sections: HashMap<String, u64>,
     mapped_views: HashMap<usize, usize>,
+    image_cookies: HashMap<usize, u64>,
     image_ranges: Vec<(u64, u64, String)>,
     // Only SEC_IMAGE mappings of this installation's PE32 runtime can
     // supply WDDM callbacks. Keep exact executable section bounds.
@@ -2234,6 +2259,7 @@ impl NtState {
             named_semaphores: HashMap::new(),
             named_sections: HashMap::new(),
             mapped_views: HashMap::new(),
+            image_cookies: HashMap::new(),
             image_ranges: Vec::new(),
             wow64_d3d9_code: Vec::new(),
             dbwin_buf: 0,
@@ -5281,6 +5307,43 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
     }
 }
 
+fn release_image(address: usize, base: usize, size: usize, cookie: u64) -> bool {
+    let Ok(image_size) = u32::try_from(size) else {
+        return false;
+    };
+    let req = glassbone_uapi::GbReleaseImage {
+        address: address as u64,
+        image_base: base as u64,
+        cookie,
+        image_size,
+        flags: 0,
+    };
+    let fd = GB_FD.load(Ordering::Acquire);
+    fd >= 0 && unsafe { ioctl(fd, glassbone_uapi::GLASSBONE_IOC_RELEASE_IMAGE, &req) } == 0
+}
+
+fn forget_view(st: &mut NtState, base: usize) {
+    st.image_cookies.remove(&base);
+    st.mapped_views.remove(&base);
+    st.wow64_d3d9_code.retain(|(start, _)| *start != base);
+    st.image_ranges
+        .retain(|(start, _, _)| *start != base as u64);
+}
+
+fn record_view(st: &mut NtState, base: usize, size: usize) {
+    let overlaps: Vec<_> = st
+        .mapped_views
+        .iter()
+        .filter_map(|(&start, &len)| {
+            (start < base.saturating_add(size) && base < start.saturating_add(len)).then_some(start)
+        })
+        .collect();
+    for old in overlaps {
+        forget_view(st, old);
+    }
+    st.mapped_views.insert(base, size);
+}
+
 fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     // Only the loader's own address space can accept an in-process PE view.
     if !matches!(args[1], u64::MAX | 0xffff_ffff) {
@@ -5292,9 +5355,19 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     }
     let sec_h = args[0];
     ensure_remote_handle_imported(sec_h);
-    let base_ptr = args[2] as *mut u64;
-    let off_ptr = args[5] as *const u64;
-    let view_sz_ptr = args[6] as *mut usize;
+    let _mapping = crate::runtime::mapping_guard();
+    let capture = |p| creation::read::<8>(p).map(usize::from_le_bytes);
+    let (Ok(req_base), Ok(req_len)) = (capture(args[2]), capture(args[6])) else {
+        return 0xc0000005u32 as i32;
+    };
+    let publish = |base: usize, len: usize| -> Result<(), i32> {
+        creation::write(args[6], &len.to_le_bytes())?;
+        if let Err(st) = creation::write(args[2], &base.to_le_bytes()) {
+            let _ = creation::write(args[6], &req_len.to_le_bytes());
+            return Err(st);
+        }
+        Ok(())
+    };
     let prot_win = args[9] as u32;
 
     let img_opt = with_nt(|st| {
@@ -5310,7 +5383,13 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         }
     });
     if let Some((raw, meta, win_path)) = img_opt {
-        let aligned = ((meta.size_of_image as usize) + 0xFFFF) & !0xFFFF;
+        // The base has 64 KiB granularity. Only the image's pages belong
+        // to this view, so aligning the reservation cannot enlarge the view.
+        let size = meta.size_of_image as usize;
+        let aligned = size.next_multiple_of(4096);
+        if size == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
         let base_name = win_path.rsplit('\\').next().unwrap_or("").to_string();
         let lower_base = base_name.to_ascii_lowercase();
         // Windows MmMapViewOfSection always maps SEC_IMAGE on a 64KB boundary.
@@ -5325,6 +5404,10 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             ) else {
                 return STATUS_ACCESS_DENIED;
             };
+            let reserved = aligned.next_multiple_of(0x10000);
+            if reserved > aligned {
+                unsafe { munmap(p.add(aligned).cast(), reserved - aligned) };
+            }
             p as *mut c_void
         } else {
             let raw_map = unsafe {
@@ -5420,13 +5503,22 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
                 return STATUS_ACCESS_DENIED;
             }
         }
-        if let Err(status) = publish_image(mapped as u64, meta.size_of_image, &win_path) {
-            unsafe { munmap(mapped, aligned) };
-            crate::runtime::untrack_vm_range(mapped as usize, aligned);
+        let cookie = match publish_image(mapped as u64, meta.size_of_image, &win_path) {
+            Ok(cookie) => cookie,
+            Err(status) => {
+                unsafe { munmap(mapped, aligned) };
+                return status;
+            }
+        };
+        if let Err(status) = publish(mapped as usize, aligned) {
+            if release_image(mapped as usize, mapped as usize, size, cookie) {
+                unsafe { munmap(mapped, aligned) };
+            }
             return status;
         }
         with_nt(|st| {
-            st.mapped_views.insert(mapped as usize, aligned);
+            record_view(st, mapped as usize, size);
+            st.image_cookies.insert(mapped as usize, cookie);
             st.wow64_d3d9_code.extend(code);
             st.image_ranges
                 .push((mapped as u64, meta.size_of_image as u64, win_path.clone()));
@@ -5438,12 +5530,6 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
                 mapped as u64,
                 aligned
             );
-        }
-        if !base_ptr.is_null() {
-            unsafe { *base_ptr = mapped as u64 };
-        }
-        if !view_sz_ptr.is_null() {
-            unsafe { *view_sz_ptr = aligned };
         }
         const STATUS_IMAGE_MACHINE_TYPE_MISMATCH: i32 = 0x4000_000E;
         if meta.is_pe32 && crate::runtime::WOW64_MODE.load(Ordering::Relaxed) == 0 {
@@ -5472,44 +5558,41 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         return STATUS_INVALID_HANDLE;
     };
     if fixed_base != 0 {
-        if !base_ptr.is_null() {
-            unsafe { *base_ptr = fixed_base };
-        }
-        if !view_sz_ptr.is_null() {
-            unsafe { *view_sz_ptr = sec_sz };
-        }
-        return STATUS_SUCCESS;
+        return publish(fixed_base as usize, sec_sz).map_or_else(|st| st, |_| STATUS_SUCCESS);
     }
-    let off = if off_ptr.is_null() {
-        0usize
-    } else {
-        (unsafe { *off_ptr }) as usize
-    };
-    let req_len = if view_sz_ptr.is_null() {
+    let off = if args[5] == 0 {
         0
     } else {
-        unsafe { *view_sz_ptr }
+        match capture(args[5]) {
+            Ok(off) => off,
+            Err(st) => return st,
+        }
     };
-    let len = if req_len == 0 {
-        sec_sz.saturating_sub(off).max(4096)
-    } else {
-        req_len
+    if !off.is_multiple_of(4096) || off >= sec_sz || req_len > sec_sz - off {
+        return 0xc000001fu32 as i32; // STATUS_INVALID_VIEW_SIZE
+    }
+    let len = if req_len == 0 { sec_sz - off } else { req_len };
+    let Some(aligned) = len
+        .checked_next_multiple_of(4096)
+        .filter(|n| *n <= isize::MAX as usize - 0x10000)
+    else {
+        return STATUS_INVALID_PARAMETER;
     };
-    let aligned = (len + 4095) & !4095;
     let want_w = !readonly && matches!(prot_win & 0xFF, 0x04 | 0x08 | 0x40 | 0x80);
     let prot = if want_w {
         PROT_READ | PROT_WRITE
     } else {
         PROT_READ
     };
-    let req_base = if !base_ptr.is_null() {
-        (unsafe { *base_ptr }) as usize
-    } else {
-        0
-    };
     let zero_bits = args[3];
-    let fixed_flag = if req_base != 0 {
+    let replace = args[8] & 0x4000 != 0; // MEM_REPLACE_PLACEHOLDER
+    let fixed_flag = if replace {
+        if !crate::runtime::exact_placeholder(req_base, aligned) {
+            return 0xc0000018u32 as i32;
+        }
         crate::runtime::MAP_FIXED
+    } else if req_base != 0 {
+        crate::runtime::MAP_FIXED_NOREPLACE
     } else if zero_bits != 0 {
         crate::runtime::MAP_32BIT
     } else {
@@ -5601,20 +5684,38 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         }
     };
     if mapped == MAP_FAILED {
-        return STATUS_ACCESS_DENIED;
+        return if std::io::Error::last_os_error().raw_os_error() == Some(17) {
+            0xc0000018u32 as i32
+        } else {
+            STATUS_ACCESS_DENIED
+        };
     }
-    if req_base != 0 {
+    if req_base != 0 && mapped as usize != req_base {
+        unsafe { munmap(mapped, aligned) };
+        return 0xc0000018u32 as i32;
+    }
+    if let Err(st) = publish(mapped as usize, aligned) {
+        if replace {
+            unsafe {
+                mmap(
+                    mapped,
+                    aligned,
+                    0,
+                    MAP_PRIVATE | MAP_ANONYMOUS | crate::runtime::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            crate::runtime::track_vm_reservation(mapped as usize, aligned);
+        } else {
+            unsafe { munmap(mapped, aligned) };
+        }
+        return st;
+    }
+    if replace {
         crate::runtime::untrack_vm_range(mapped as usize, aligned);
     }
-    with_nt(|st| {
-        st.mapped_views.insert(mapped as usize, aligned);
-    });
-    if !base_ptr.is_null() {
-        unsafe { *base_ptr = mapped as u64 };
-    }
-    if !view_sz_ptr.is_null() {
-        unsafe { *view_sz_ptr = aligned };
-    }
+    with_nt(|st| record_view(st, mapped as usize, aligned));
     STATUS_SUCCESS
 }
 
@@ -5622,6 +5723,7 @@ fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
     if !matches!(args[0], u64::MAX | 0xffff_ffff) {
         return STATUS_INVALID_HANDLE;
     }
+    let _mapping = crate::runtime::mapping_guard();
     let address = args[1] as usize;
     let flags = if is_ex { args[2] as u32 } else { 0 };
     const PRESERVE_PLACEHOLDER: u32 = 2;
@@ -5637,6 +5739,17 @@ fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
         else {
             return NOT_MAPPED_VIEW;
         };
+        if let Some(&cookie) = st.image_cookies.get(&base) {
+            if flags & PRESERVE_PLACEHOLDER != 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if !release_image(address, base, len, cookie) {
+                // An independent replacement has retired this identity.
+                // Never unmap a newer allocation using stale loader metadata.
+                forget_view(st, base);
+                return NOT_MAPPED_VIEW;
+            }
+        }
         if flags & PRESERVE_PLACEHOLDER != 0 {
             let ptr = unsafe {
                 mmap(
@@ -5658,18 +5771,7 @@ fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
             }
             crate::runtime::untrack_vm_range(base, len);
         }
-        if let Some(pos) = st
-            .image_ranges
-            .iter()
-            .position(|(start, _, _)| *start == base as u64)
-        {
-            let (_, _, name) = st.image_ranges.remove(pos);
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let _ = writeln!(std::io::stderr(), "[gbexec-nt] UnmapImage('{name}')");
-            }
-        }
-        st.wow64_d3d9_code.retain(|(start, _)| *start != base);
-        st.mapped_views.remove(&base);
+        forget_view(st, base);
         STATUS_SUCCESS
     })
 }

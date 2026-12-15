@@ -221,12 +221,64 @@ IMPORT status NtCreateUserProcess(handle *, handle *, uint32_t, uint32_t,
 	struct params *, struct creation *, const struct list *);
 IMPORT status NtQueryInformationThread(handle, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT status NtQuerySection(handle, uint32_t, void *, uint64_t, uint64_t *);
+IMPORT status NtQueryVirtualMemory(handle, uint64_t, uint32_t, void *, uint64_t, uint64_t *);
 IMPORT status NtReadVirtualMemory(handle, uint64_t, void *, uint64_t, uint64_t *);
 IMPORT status NtResumeThread(handle, uint32_t *);
 IMPORT status NtDuplicateObject(handle, handle, handle, handle *, uint32_t, uint32_t, uint32_t);
 IMPORT status NtAllocateVirtualMemory(handle, uint64_t *, uint64_t, uint64_t *, uint32_t, uint32_t);
 IMPORT status NtFreeVirtualMemory(handle, uint64_t *, uint64_t *, uint32_t);
 IMPORT status NtWriteVirtualMemory(handle, uint64_t, const void *, uint64_t, uint64_t *);
+
+/* Search the child's allocations through an actual process handle while
+ * the initial thread is still suspended. Its loader lists may be empty.
+ * ASLR means no local address can be assumed to identify its ntdll.
+ */
+static void check_suspended_images(handle target, uint64_t executable)
+{
+	struct region {
+		uint64_t base, allocation;
+		uint32_t initial, partition;
+		uint64_t size;
+		uint32_t state, protect, type, pad;
+	} r;
+	struct {
+		struct string path;
+		wchar_t chars[600];
+	} name;
+	struct { uint64_t base, size; uint32_t flags, pad; } image;
+	static const wchar_t suffix[] = L"\\ntdll.dll";
+	uint64_t addr = 0x10000, bytes;
+
+	OK(NtQueryVirtualMemory(target, executable, 6, &image, sizeof(image), &bytes));
+	CHECK(bytes == sizeof(image) && image.base == executable && image.size);
+	for (unsigned int i = 0; i < 4096 && addr < 0x7fffffff0000ULL; ++i) {
+		OK(NtQueryVirtualMemory(target, addr, 0, &r, sizeof(r), &bytes));
+		CHECK(bytes == sizeof(r) && r.size && r.base + r.size > addr);
+		addr = r.base + r.size;
+		if (r.type != 0x1000000 || r.base != r.allocation || r.allocation == executable)
+			continue;
+		OK(NtQueryVirtualMemory(target, r.base, 2, &name, sizeof(name), &bytes));
+		size_t n = name.path.length / sizeof(wchar_t);
+		CHECK(name.path.text == name.chars && n < COUNT(name.chars));
+		if (n < COUNT(suffix) - 1)
+			continue;
+		size_t j;
+		for (j = 0; j < COUNT(suffix) - 1; ++j) {
+			wchar_t c = name.chars[n - (COUNT(suffix) - 1) + j];
+
+			if (c >= L'A' && c <= L'Z')
+				c += L'a' - L'A';
+			if (c != suffix[j])
+				break;
+		}
+		if (j == COUNT(suffix) - 1) {
+			OK(NtQueryVirtualMemory(target, r.base, 6, &image, sizeof(image), &bytes));
+			CHECK(bytes == sizeof(image) && image.base == r.allocation && image.size >= r.size);
+			return;
+		}
+	}
+	fail(__LINE__, 0);
+}
 
 static void check_remote_vm(handle target)
 {
@@ -290,7 +342,7 @@ void NtProcessStartup(struct peb *peb)
 {
 	static wchar_t path[512] = L"\\??\\";
 	static wchar_t cmd[] = PREFIX L"0000000000000000 00000000";
-	static const char pass[] = "native_child PASS suspended PEB IDs session image event exit=0x1234565a remote-vm startup\n";
+	static const char pass[] = "native_child PASS suspended PEB IDs session image event exit=0x1234565a remote-vm startup suspended-ntdll\n";
 	uint32_t session = identity(peb), remote_session = UINT32_MAX, previous = 0;
 	struct string parent = peb->params->image, nt, dos, command;
 	struct attributes oa = { .size = sizeof(oa), .flags = 2 }; /* OBJ_INHERIT */
@@ -372,6 +424,7 @@ void NtProcessStartup(struct peb *peb)
 	CHECK((section.attrs & 0x1000000) && section.size);
 	CHECK(image_size == sizeof(image) && image.machine == 0x8664 && image.subsystem == 1);
 	CHECK(image.code && image.entry >= remote.base && image.entry - remote.base < section.size);
+	check_suspended_images(process, remote.base);
 	OK(NtClose(info.file));
 	OK(NtClose(info.section));
 	EXPECT(NtWaitForSingleObject(event, 0, &short_wait), 0x102);
