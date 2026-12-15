@@ -444,9 +444,9 @@ static PVOID NTAPI w32_AlpcGetMessageAttribute(struct gb_alpc_msg_attr *buf, ULO
 	return NULL;
 }
 
-static NTSTATUS w32_alpc_call(NTSTATUS (*fn)(const u64 *), const u64 *args)
+static NTSTATUS w32_alpc_call(NTSTATUS (*fn)(bool, const u64 *), const u64 *args)
 {
-	NTSTATUS st = fn(args);
+	NTSTATUS st = fn(true, args);
 
 	gb_uac_restore_if_active();
 	gb_maybe_terminate_stopping_kthread(st);
@@ -459,7 +459,7 @@ static NTSTATUS NTAPI w32_ZwAlpcCreatePort(PHANDLE port_h, POBJECT_ATTRIBUTES oa
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)(uintptr_t)oa,
 		      (u64)(uintptr_t)port_attrs };
 
-	return w32_alpc_call(gb_svc_NtAlpcCreatePort, a);
+	return w32_alpc_call(gb_alpc_NtAlpcCreatePort, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcAcceptConnectPort(PHANDLE port_h, HANDLE conn_port,
@@ -473,7 +473,7 @@ static NTSTATUS NTAPI w32_ZwAlpcAcceptConnectPort(PHANDLE port_h, HANDLE conn_po
 		      (u64)(uintptr_t)port_ctx, (u64)(uintptr_t)conn_req,
 		      (u64)(uintptr_t)conn_attr, (u64)accept };
 
-	return w32_alpc_call(gb_svc_NtAlpcAcceptConnectPort, a);
+	return w32_alpc_call(gb_alpc_NtAlpcAcceptConnectPort, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcConnectPort(PHANDLE port_h, PUNICODE_STRING port_name,
@@ -490,7 +490,7 @@ static NTSTATUS NTAPI w32_ZwAlpcConnectPort(PHANDLE port_h, PUNICODE_STRING port
 		      (u64)(uintptr_t)out_attr, (u64)(uintptr_t)in_attr,
 		      (u64)(uintptr_t)timeout };
 
-	return w32_alpc_call(gb_svc_NtAlpcConnectPort, a);
+	return w32_alpc_call(gb_alpc_NtAlpcConnectPort, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcConnectPortEx(PHANDLE port_h, POBJECT_ATTRIBUTES conn_oa,
@@ -506,7 +506,7 @@ static NTSTATUS NTAPI w32_ZwAlpcConnectPortEx(PHANDLE port_h, POBJECT_ATTRIBUTES
 		      (u64)(uintptr_t)out_attr, (u64)(uintptr_t)in_attr,
 		      (u64)(uintptr_t)timeout };
 
-	return w32_alpc_call(gb_svc_NtAlpcConnectPortEx, a);
+	return w32_alpc_call(gb_alpc_NtAlpcConnectPortEx, a);
 }
 
 static NTSTATUS NTAPI w32_ZwSecureConnectPort(PHANDLE port_h, PUNICODE_STRING port_name,
@@ -520,14 +520,14 @@ static NTSTATUS NTAPI w32_ZwSecureConnectPort(PHANDLE port_h, PUNICODE_STRING po
 		      (u64)(uintptr_t)max_msg_len, (u64)(uintptr_t)conn_info,
 		      (u64)(uintptr_t)conn_info_len };
 
-	return w32_alpc_call(gb_svc_NtSecureConnectPort, a);
+	return w32_alpc_call(gb_alpc_NtSecureConnectPort, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcDisconnectPort(HANDLE port_h, ULONG flags)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags };
 
-	return w32_alpc_call(gb_svc_NtAlpcDisconnectPort, a);
+	return w32_alpc_call(gb_alpc_NtAlpcDisconnectPort, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcSendWaitReceivePort(HANDLE port_h, ULONG flags,
@@ -540,14 +540,14 @@ static NTSTATUS NTAPI w32_ZwAlpcSendWaitReceivePort(HANDLE port_h, ULONG flags,
 		      (u64)(uintptr_t)recv_msg, (u64)(uintptr_t)buf_len,
 		      (u64)(uintptr_t)recv_attr, (u64)(uintptr_t)timeout };
 
-	return w32_alpc_call(gb_svc_NtAlpcSendWaitReceivePort, a);
+	return w32_alpc_call(gb_alpc_NtAlpcSendWaitReceivePort, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcCancelMessage(HANDLE port_h, ULONG flags, PVOID msg_ctx)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)msg_ctx };
 
-	return w32_alpc_call(gb_svc_NtAlpcCancelMessage, a);
+	return w32_alpc_call(gb_alpc_NtAlpcCancelMessage, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcCreatePortSection(HANDLE port_h, ULONG flags, HANDLE sec_h,
@@ -557,42 +557,42 @@ static NTSTATUS NTAPI w32_ZwAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)sec_h,
 		      (u64)sec_sz, (u64)(uintptr_t)alpc_sec_h, (u64)(uintptr_t)actual_sz };
 
-	return w32_alpc_call(gb_svc_NtAlpcCreatePortSection, a);
+	return w32_alpc_call(gb_alpc_NtAlpcCreatePortSection, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcDeletePortSection(HANDLE port_h, ULONG flags, HANDLE sec_h)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)sec_h };
 
-	return w32_alpc_call(gb_svc_NtAlpcDeletePortSection, a);
+	return w32_alpc_call(gb_alpc_NtAlpcDeletePortSection, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcCreateSectionView(HANDLE port_h, ULONG flags, PVOID view_attr)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)view_attr };
 
-	return w32_alpc_call(gb_svc_NtAlpcCreateSectionView, a);
+	return w32_alpc_call(gb_alpc_NtAlpcCreateSectionView, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcDeleteSectionView(HANDLE port_h, ULONG flags, PVOID view_base)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)view_base };
 
-	return w32_alpc_call(gb_svc_NtAlpcDeleteSectionView, a);
+	return w32_alpc_call(gb_alpc_NtAlpcDeleteSectionView, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcCreateSecurityContext(HANDLE port_h, ULONG flags, PVOID sec_attr)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)sec_attr };
 
-	return w32_alpc_call(gb_svc_NtAlpcCreateSecurityContext, a);
+	return w32_alpc_call(gb_alpc_NtAlpcCreateSecurityContext, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcDeleteSecurityContext(HANDLE port_h, ULONG flags, HANDLE ctx_h)
 {
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)(uintptr_t)ctx_h };
 
-	return w32_alpc_call(gb_svc_NtAlpcDeleteSecurityContext, a);
+	return w32_alpc_call(gb_alpc_NtAlpcDeleteSecurityContext, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcCreateResourceReserve(HANDLE port_h, ULONG flags,
@@ -601,7 +601,7 @@ static NTSTATUS NTAPI w32_ZwAlpcCreateResourceReserve(HANDLE port_h, ULONG flags
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)flags, (u64)msg_sz,
 		      (u64)(uintptr_t)res_id };
 
-	return w32_alpc_call(gb_svc_NtAlpcCreateResourceReserve, a);
+	return w32_alpc_call(gb_alpc_NtAlpcCreateResourceReserve, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcQueryInformation(HANDLE port_h, ULONG info_class,
@@ -610,7 +610,7 @@ static NTSTATUS NTAPI w32_ZwAlpcQueryInformation(HANDLE port_h, ULONG info_class
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)info_class, (u64)(uintptr_t)info,
 		      (u64)info_len, (u64)(uintptr_t)ret_len };
 
-	return w32_alpc_call(gb_svc_NtAlpcQueryInformation, a);
+	return w32_alpc_call(gb_alpc_NtAlpcQueryInformation, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcSetInformation(HANDLE port_h, ULONG info_class,
@@ -619,7 +619,7 @@ static NTSTATUS NTAPI w32_ZwAlpcSetInformation(HANDLE port_h, ULONG info_class,
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)info_class, (u64)(uintptr_t)info,
 		      (u64)info_len };
 
-	return w32_alpc_call(gb_svc_NtAlpcSetInformation, a);
+	return w32_alpc_call(gb_alpc_NtAlpcSetInformation, a);
 }
 
 static NTSTATUS NTAPI w32_ZwAlpcQueryInformationMessage(HANDLE port_h, PVOID port_msg,
@@ -629,7 +629,7 @@ static NTSTATUS NTAPI w32_ZwAlpcQueryInformationMessage(HANDLE port_h, PVOID por
 	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)(uintptr_t)port_msg, (u64)info_class,
 		      (u64)(uintptr_t)info, (u64)info_len, (u64)(uintptr_t)ret_len };
 
-	return w32_alpc_call(gb_svc_NtAlpcQueryInformationMessage, a);
+	return w32_alpc_call(gb_alpc_NtAlpcQueryInformationMessage, a);
 }
 
 static NTSTATUS NTAPI w32_LpcRequestPort(PVOID port_obj, PVOID msg)

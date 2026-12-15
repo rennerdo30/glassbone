@@ -46,6 +46,7 @@
 #include "nt_se.h"
 #include "nt_section.h"
 #include "nt_wnf.h"
+#include "nt_alpc.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -2090,6 +2091,7 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	}
 	if (READ_ONCE(obj->handle_table))
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
+	gb_alpc_process_exit(obj->pid, obj->exec_id);
 	if (READ_ONCE(obj->wnf_active))
 		gb_wnf_process_exit(obj->pid, obj->exec_id);
 	gb_ps_put(obj);

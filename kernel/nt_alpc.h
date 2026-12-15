@@ -14,6 +14,28 @@ extern POBJECT_TYPE gb_alpc_port_type;
 int  gb_alpc_init(void);
 void gb_alpc_quiesce(void);
 void gb_alpc_exit(void);
+struct pid;
+void gb_alpc_process_exit(struct pid *owner, u64 exec_id);
+
+/* Explicit previous mode. Only kernel Zw entry points pass true. */
+NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcConnectPort(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcConnectPortEx(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtSecureConnectPort(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcDisconnectPort(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcSendWaitReceivePort(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcCancelMessage(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcCreatePortSection(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcDeletePortSection(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcCreateSectionView(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcDeleteSectionView(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcCreateSecurityContext(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcDeleteSecurityContext(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcCreateResourceReserve(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcQueryInformation(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcQueryInformationMessage(bool from_kernel, const u64 *a);
 
 NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *msg);
 NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,

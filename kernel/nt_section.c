@@ -473,6 +473,40 @@ struct file *gb_section_ref_file(HANDLE sec_h, u64 *out_size)
 	return f;
 }
 
+/* A port grants writable access to both endpoints. Reference exactly the
+ * handle whose grant we check. Copy-on-write and image sections cannot
+ * supply that contract. Kernel views additionally require shmem pages.
+ */
+NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 *size)
+{
+	struct gb_section *sec;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	*out = NULL;
+	*size = 0;
+	if (!h || (!kernel && gb_ob_is_kernel_handle(h)))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_granted(h, gb_mm_section_object_type,
+					 kernel ? 0 : GB_SECTION_MAP_READ | GB_SECTION_MAP_WRITE, &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	sec = obj;
+	mutex_lock(&gb_sec_lock);
+	if (!sec->file || sec->image_source || sec->readonly ||
+		((sec->page_prot & 0xff) != GB_PAGE_READWRITE &&
+		 (sec->page_prot & 0xff) != GB_PAGE_EXECUTE_READWRITE) ||
+		!(sec->file->f_mode & FMODE_WRITE) || (kernel && sec->is_file_backed)) {
+		st = GB_STATUS_SECTION_PROTECTION;
+	} else {
+		*out = get_file(sec->file);
+		*size = sec->max_size;
+	}
+	mutex_unlock(&gb_sec_lock);
+	gb_ob_dereference(obj);
+	return st;
+}
+
 /* User images need a different mapping policy from driver loading. Reuse the
  * clean-room COFF fields, but accept PE32 and PE32+, and do not resolve
  * imports, modify relocations, or give the snapshot executable pages.
@@ -1420,6 +1454,34 @@ static int gb_sec_vm_munmap_for(struct mm_struct *target_mm, unsigned long addr,
 	req.unmap_len = len;
 	gb_sec_run_mm_work(&req);
 	return (int)req.mapped;
+}
+
+/* A connection can close from a different process, or while its owner
+ * is exiting. The record holds mm_count, never an mm_users reference.
+ * Leave a range alone when it was displaced, split around a hole or reused.
+ */
+void gb_section_unmap_shared_file(struct mm_struct *mm, struct file *file, u64 offset,
+								  unsigned long base, unsigned long length)
+{
+	unsigned long pos = base, end = base + length;
+
+	if (!mm || end <= base || !mmget_not_zero(mm))
+		return;
+	mmap_read_lock(mm);
+	while (pos < end) {
+		struct vm_area_struct *vma = find_vma(mm, pos);
+
+		if (!vma || pos < vma->vm_start || vma->vm_file != file ||
+			!(vma->vm_flags & VM_SHARED) ||
+			vma->vm_pgoff + ((pos - vma->vm_start) >> PAGE_SHIFT) !=
+			((offset + pos - base) >> PAGE_SHIFT))
+			break;
+		pos = min(end, vma->vm_end);
+	}
+	mmap_read_unlock(mm);
+	if (pos == end)
+		gb_sec_vm_munmap_for(mm, base, length);
+	mmput(mm);
 }
 
 /* Inspection only. An image is an immutable RVA snapshot, never an executable

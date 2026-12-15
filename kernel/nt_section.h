@@ -22,6 +22,10 @@ void gb_section_on_process_exit(u32 tgid);
  * as writable data and therefore return NULL.
  */
 struct file *gb_section_ref_file(HANDLE sec_h, u64 *out_size);
+NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 *size);
+struct mm_struct;
+void gb_section_unmap_shared_file(struct mm_struct *mm, struct file *file, u64 offset,
+				  unsigned long base, unsigned long length);
 
 /* Ring-0 helpers for MmCreateSection / MmMapViewInSystemSpace / Zw*Section. */
 NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
