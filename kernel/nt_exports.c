@@ -104,7 +104,6 @@ static u32 gb_opaque_handle_sentinel                    = 0x47425354U;
 static POBJECT_TYPE gb_io_driver_type    = &gb_type_driver_obj;
 
 /* NT kernel global data exports */
-static ULONG     gb_nt_build_number         = 0xF0004A65U; /* Retail NT 10.0.19045 */
 static BOOLEAN   gb_kd_debugger_enabled     = 0;
 static BOOLEAN   gb_kd_debugger_not_present = 1;
 static CCHAR     gb_ke_number_processors    = 1;
@@ -4028,7 +4027,7 @@ static NTSTATUS NTAPI nt_RtlGetVersion(PRTL_OSVERSIONINFOW info)
 
 	info->dwMajorVersion = 10;
 	info->dwMinorVersion = 0;
-	info->dwBuildNumber = 19045; /* Windows 10 22H2 */
+	info->dwBuildNumber = READ_ONCE(gb_nt_build_number) & 0xffff;
 	info->dwPlatformId = 2;      /* VER_PLATFORM_WIN32_NT */
 	info->szCSDVersion[0] = 0;
 
@@ -4037,7 +4036,7 @@ static NTSTATUS NTAPI nt_RtlGetVersion(PRTL_OSVERSIONINFOW info)
 
 		ex->wServicePackMajor = 0;
 		ex->wServicePackMinor = 0;
-		ex->wSuiteMask = 0x0100; /* VER_SUITE_SINGLEUSERTS */
+		ex->wSuiteMask = (USHORT)gb_kuser_read_u32(0x2d0);
 		ex->wProductType = 1;    /* VER_NT_WORKSTATION */
 		ex->wReserved = 0;
 	}
@@ -6957,7 +6956,10 @@ static NTSTATUS NTAPI nt_ZwQueryValueKey(HANDLE key_handle,
 
 	if (strcasecmp(vname, "CurrentBuild") == 0 ||
 	    strcasecmp(vname, "CurrentBuildNumber") == 0) {
-		n = gb_ascii_to_utf16("19045", wval, ARRAY_SIZE(wval));
+		char build[8];
+
+		scnprintf(build, sizeof(build), "%u", READ_ONCE(gb_nt_build_number) & 0xffff);
+		n = gb_ascii_to_utf16(build, wval, ARRAY_SIZE(wval));
 		return gb_fill_reg_value(info_class, vname, 1 /* REG_SZ */, wval,
 					 (ULONG)((n + 1) * sizeof(WCHAR)),
 					 key_val_info, length, result_len);
@@ -8750,7 +8752,7 @@ static BOOLEAN NTAPI nt_PsGetVersion(PULONG major, PULONG minor,
 	if (minor)
 		*minor = 0;
 	if (build)
-		*build = 19045;
+		*build = READ_ONCE(gb_nt_build_number) & 0xffff;
 	if (csd)
 		csd->Length = 0;
 	return 0; /* FALSE = free/retail build */
@@ -17959,19 +17961,12 @@ static void NTAPI nt_ExQueryTimerResolution(PULONG max_t, PULONG min_t_out, PULO
 
 static BOOLEAN NTAPI nt_ExIsProcessorFeaturePresent(ULONG feat)
 {
-	switch (feat) {
-	case 3:  /* PF_COMPARE_EXCHANGE_DOUBLE */
-	case 6:  /* PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE) */
-	case 10: /* PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2) */
-	case 12: /* PF_NX_ENABLED */
-	case 13: /* PF_SSE3_INSTRUCTIONS_AVAILABLE */
-	case 14: /* PF_COMPARE_EXCHANGE128 */
-	case 17: /* PF_XSAVE_ENABLED */
-	case 23: /* PF_FASTFAIL_AVAILABLE */
-		return 1;
-	default:
+	u32 word;
+
+	if (feat >= 64)
 		return 0;
-	}
+	word = gb_kuser_read_u32(0x274 + (feat & ~3U));
+	return (word >> (8 * (feat & 3))) & 0xff;
 }
 
 static NTSTATUS NTAPI nt_ExGetFirmwareEnvironmentVariable(PUNICODE_STRING name, GUID *guid,

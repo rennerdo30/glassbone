@@ -27,6 +27,7 @@
 #include <linux/hashtable.h>
 #include <linux/hardirq.h>
 #include <asm/set_memory.h>
+#include <asm/cpufeature.h>
 #include <asm/pgtable.h>
 #include <asm/tlbflush.h>
 
@@ -83,6 +84,42 @@ static void *gb_synth_hal;
 /* ---------------- Ring-0 KUSER_SHARED_DATA (0xFFFFF78000000000) ---------------- */
 
 static u8 *gb_kuser_data_page;
+/* Bootstrap ABI before the installation hives have been mounted. */
+ULONG gb_nt_build_number = 0xf0000000U | 26300U;
+
+void gb_kuser_set_build(u32 build)
+{
+	if (!build || build > U16_MAX)
+		return;
+	WRITE_ONCE(gb_nt_build_number, 0xf0000000U | build);
+	if (gb_kuser_data_page)
+		WRITE_ONCE(*(u32 *)(gb_kuser_data_page + 0x260), build);
+}
+
+/* Retaining vm_file pins this module (and hence the page) beyond close.
+ * Never expose the high driver alias, any page tables, or writable COW
+ * data. Clearing the maximum permissions covers later mprotect calls. */
+int gb_kuser_mmap(struct vm_area_struct *vma)
+{
+	if (!gb_kuser_data_page)
+		return -ENODEV;
+	if (vma->vm_start != GB_MMAP_KUSER_SHARED_DATA ||
+		vma->vm_end - vma->vm_start != PAGE_SIZE ||
+		/* Linux clears VM_SHARED for read-only file descriptions.
+	     * VM_MAYSHARE still distinguishes them from MAP_PRIVATE. */
+	    !(vma->vm_flags & VM_MAYSHARE))
+		return -EINVAL;
+	if (!(vma->vm_flags & VM_READ) || (vma->vm_flags & (VM_WRITE | VM_EXEC)))
+		return -EACCES;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+#else
+	vma->vm_flags &= ~(VM_MAYWRITE | VM_MAYEXEC);
+	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+#endif
+	return vm_insert_page(vma, vma->vm_start, virt_to_page(gb_kuser_data_page));
+}
 
 u32 gb_kuser_read_u32(u32 offset)
 {
@@ -156,7 +193,8 @@ static void gb_kuser_update_times(void)
 	u64 real_ns;
 	u64 intr_100ns;
 	u64 sys_100ns;
-	u64 ticks_ms;
+	u64 ticks_ms, qpc, seq;
+	u32 active;
 
 	if (!gb_kuser_data_page)
 		return;
@@ -166,18 +204,29 @@ static void gb_kuser_update_times(void)
 	intr_100ns = boot_ns / 100ULL;
 	sys_100ns = (real_ns / 100ULL) + GB_NT_EPOCH_100NS;
 	ticks_ms = boot_ns / 1000000ULL;
+	qpc = ktime_get_ns() / 100ULL;
+	active = min_t(u32, num_online_cpus(), 64);
+	seq = READ_ONCE(*(u64 *)(gb_kuser_data_page + 0x340));
+	WRITE_ONCE(*(u64 *)(gb_kuser_data_page + 0x340), seq + 1);
+	smp_wmb();
 
 	WRITE_ONCE(*(u32 *)(gb_kuser_data_page + 0x000), (u32)ticks_ms);
 	gb_kuser_write_ksystem_time(gb_kuser_data_page, 0x008, intr_100ns);
 	gb_kuser_write_ksystem_time(gb_kuser_data_page, 0x014, sys_100ns);
 	gb_kuser_write_ksystem_time(gb_kuser_data_page, 0x320, ticks_ms);
+	WRITE_ONCE(*(u64 *)(gb_kuser_data_page + 0x348), qpc);
+	WRITE_ONCE(*(u64 *)(gb_kuser_data_page + 0x350), qpc);
+	WRITE_ONCE(*(u16 *)(gb_kuser_data_page + 0x36a), (u16)active);
+	WRITE_ONCE(*(u32 *)(gb_kuser_data_page + 0x3c0), active);
+	smp_wmb();
+	WRITE_ONCE(*(u64 *)(gb_kuser_data_page + 0x340), seq + 2);
 }
 
 static void gb_kuser_timer_cb(struct timer_list *t)
 {
 	gb_kuser_update_times();
 	if (READ_ONCE(gb_kuser_mapped))
-		mod_timer(t, jiffies + msecs_to_jiffies(10));
+		mod_timer(t, jiffies + msecs_to_jiffies(1));
 }
 
 static void gb_kuser_flush_tlb_ipi(void *info)
@@ -190,48 +239,64 @@ static void gb_kuser_flush_tlb_ipi(void *info)
 static void gb_kuser_populate_static(u8 *page)
 {
 	static const char sysroot[] = "C:\\Windows";
-	static const u8 features[] = {
-		2,  /* PF_COMPARE_EXCHANGE_DOUBLE */
-		3,  /* PF_MMX_INSTRUCTIONS_AVAILABLE */
-		6,  /* PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE) */
-		8,  /* PF_RDTSC_INSTRUCTION_AVAILABLE */
-		9,  /* PF_PAE_ENABLED */
-		10, /* PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2) */
-		12, /* PF_NX_ENABLED */
-		13, /* PF_SSE3_INSTRUCTIONS_AVAILABLE */
-		14, /* PF_COMPARE_EXCHANGE128 */
-		17, /* PF_XSAVE_ENABLED */
-		20, /* PF_SECOND_LEVEL_ADDRESS_TRANSLATION */
-		23, /* PF_FASTFAIL_AVAILABLE */
-		32, /* PF_RDTSCP_INSTRUCTION_AVAILABLE */
-		33, /* PF_RDPID_INSTRUCTION_AVAILABLE */
-	};
+	u8 *pf = page + 0x274;
 	size_t i;
 
-	*(u32 *)(page + 0x004) = 0x0FA00000U; /* TickCountMultiplier (15.625 ms 24.8 fixed) */
+	/* TickCount is already in milliseconds, so multiply by 1 in 8.24. */
+	*(u32 *)(page + 0x004) = 1U << 24;
 	*(u16 *)(page + 0x02C) = 0x8664U;     /* ImageNumberLow = AMD64 */
 	*(u16 *)(page + 0x02E) = 0x8664U;     /* ImageNumberHigh = AMD64 */
 	for (i = 0; i < sizeof(sysroot); i++)
 		*(u16 *)(page + 0x030 + (i * 2)) = (u16)(u8)sysroot[i];
 
 	*(u32 *)(page + 0x244) = 0x00200000U; /* LargePageMinimum = 2 MB */
-	*(u32 *)(page + 0x260) = 26100U;      /* NtBuildNumber (Windows 11 24H2) */
+	*(u32 *)(page + 0x260) = READ_ONCE(gb_nt_build_number) & 0xffff;
 	*(u32 *)(page + 0x264) = 1U;          /* NtProductType = NtProductWinNt */
 	*(u8  *)(page + 0x268) = 1U;          /* ProductTypeIsValid */
+	*(u16 *)(page + 0x26a) = 9;          /* PROCESSOR_ARCHITECTURE_AMD64 */
 	*(u32 *)(page + 0x26C) = 10U;         /* NtMajorVersion */
 	*(u32 *)(page + 0x270) = 0U;          /* NtMinorVersion */
-	for (i = 0; i < ARRAY_SIZE(features); i++)
-		page[0x274 + features[i]] = 1U;
+	/* PF_* are capability bits, not an instruction-set wish list. */
+	pf[2] = boot_cpu_has(X86_FEATURE_CX8);
+	pf[3] = boot_cpu_has(X86_FEATURE_MMX);
+	pf[6] = boot_cpu_has(X86_FEATURE_XMM);
+	pf[8] = boot_cpu_has(X86_FEATURE_TSC);
+	pf[9] = boot_cpu_has(X86_FEATURE_PAE);
+	pf[10] = boot_cpu_has(X86_FEATURE_XMM2);
+	pf[12] = boot_cpu_has(X86_FEATURE_NX);
+	pf[13] = boot_cpu_has(X86_FEATURE_XMM3);
+	pf[14] = boot_cpu_has(X86_FEATURE_CX16);
+	pf[17] = cpu_feature_enabled(X86_FEATURE_XSAVE);
+	pf[22] = cpu_feature_enabled(X86_FEATURE_FSGSBASE);
+	pf[23] = 1; /* fast-fail exceptions */
+	pf[32] = boot_cpu_has(X86_FEATURE_RDTSCP);
+	pf[33] = boot_cpu_has(X86_FEATURE_RDPID);
+	pf[36] = boot_cpu_has(X86_FEATURE_SSSE3);
+	pf[37] = boot_cpu_has(X86_FEATURE_XMM4_1);
+	pf[38] = boot_cpu_has(X86_FEATURE_XMM4_2);
+	pf[39] = pf[17] && cpu_feature_enabled(X86_FEATURE_AVX);
+	pf[40] = pf[39] && cpu_feature_enabled(X86_FEATURE_AVX2);
+	pf[41] = pf[39] && cpu_feature_enabled(X86_FEATURE_AVX512F);
+	pf[42] = boot_cpu_has(X86_FEATURE_ERMS);
 
 	*(u32 *)(page + 0x2C0) = 0U;          /* AlternativeArchitecture = StandardDesign */
-	*(u32 *)(page + 0x2D0) = 0x00000110U; /* SuiteMask */
+	*(u32 *)(page + 0x2C4) = get_random_u32() | 1U; /* BootId */
+	*(u32 *)(page + 0x2D0) = 0x00000100U; /* VER_SUITE_SINGLEUSERTS */
 	*(u8  *)(page + 0x2D4) = 0U;          /* KdDebuggerEnabled = 0 */
+	*(u16 *)(page + 0x2D6) = 10;          /* CyclesPerYield */
 	*(u32 *)(page + 0x2D8) = GB_PS_INTERACTIVE_SESSION; /* ActiveConsoleId */
 	*(u32 *)(page + 0x2E8) = (u32)min_t(unsigned long, totalram_pages(), U32_MAX);
-	*(u32 *)(page + 0x2F0) = 0x00000100U; /* SharedDataFlags: bit 8 = DbgMultiSessionSku */
-	*(u64 *)(page + 0x308) = 10000000ULL; /* QpcFrequency = 10 MHz */
+	*(u32 *)(page + 0x2F0) = 0; /* No multi-session SKU or debugger flags. */
+	*(u64 *)(page + 0x300) = 10000000ULL; /* QpcFrequency, in 100 ns units */
+	*(u64 *)(page + 0x310) = totalram_pages(); /* FullNumberOfPhysicalPages */
 	*(u32 *)(page + 0x330) = get_random_u32() | 1U; /* Cookie */
-	*(u32 *)(page + 0x3C0) = num_online_cpus(); /* ActiveProcessorCount */
+	/* One QPC unit equals one 100 ns unit. Windows interpolates the
+	 * baselines with a high multiply followed by the indicated shift. */
+	*(u64 *)(page + 0x358) = BIT_ULL(63);
+	*(u64 *)(page + 0x360) = BIT_ULL(63);
+	page[0x368] = 1;
+	page[0x369] = 1;
+	page[0x3c4] = 1; /* ActiveGroupCount */
 	*(u8  *)(page + 0x3C6) = 0U;          /* QpcBypassEnabled = 0 */
 }
 
@@ -390,7 +455,7 @@ static const char *gb_kuser_mode_name(enum gb_kuser_map_mode mode)
 	}
 }
 
-static int gb_kuser_shared_init(void)
+static int gb_kuser_install_driver_alias(void)
 {
 	gb_kallsyms_lookup_fn lookup_sym;
 	u64 *init_pgd;
@@ -485,11 +550,6 @@ static int gb_kuser_shared_init(void)
 	}
 
 	on_each_cpu(gb_kuser_flush_tlb_ipi, NULL, 1);
-	WRITE_ONCE(gb_kuser_mapped, true);
-
-	timer_setup(&gb_kuser_timer, gb_kuser_timer_cb, 0);
-	mod_timer(&gb_kuser_timer, jiffies + msecs_to_jiffies(10));
-
 	if (copy_from_kernel_nofault(&verify_major,
 				     (const void *)(uintptr_t)(GB_KUSER_SHARED_VA + 0x26C),
 				     sizeof(verify_major)) == 0 &&
@@ -508,6 +568,27 @@ static int gb_kuser_shared_init(void)
 	return 0;
 }
 
+static int gb_kuser_shared_init(void)
+{
+	int rc = gb_kuser_install_driver_alias();
+
+	if (rc)
+		return rc;
+	/* Some hosts cannot reserve the fixed high driver address. User-mode
+	 * startup still has a kernel clock backed by its own zeroed page. */
+	if (!gb_kuser_data_page) {
+		gb_kuser_data_page = (u8 *)get_zeroed_page(GFP_KERNEL);
+		if (!gb_kuser_data_page)
+			return -ENOMEM;
+		gb_kuser_populate_static(gb_kuser_data_page);
+		gb_kuser_update_times();
+	}
+	WRITE_ONCE(gb_kuser_mapped, true);
+	timer_setup(&gb_kuser_timer, gb_kuser_timer_cb, 0);
+	mod_timer(&gb_kuser_timer, jiffies + msecs_to_jiffies(1));
+	return 0;
+}
+
 static void gb_kuser_shared_exit(void)
 {
 	if (!gb_kuser_mapped)
@@ -515,6 +596,10 @@ static void gb_kuser_shared_exit(void)
 
 	WRITE_ONCE(gb_kuser_mapped, false);
 	timer_delete_sync(&gb_kuser_timer);
+	if (gb_kuser_mode == GB_KUSER_MAP_NONE) {
+		gb_kuser_free_pages();
+		return;
+	}
 
 	if (gb_kuser_mode == GB_KUSER_MAP_VMALLOC) {
 		/* remove_vm_area() unmaps the page and flushes the range */

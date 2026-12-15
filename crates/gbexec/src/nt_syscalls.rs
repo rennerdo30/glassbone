@@ -2165,15 +2165,6 @@ impl NtState {
                     (4, d.to_le_bytes().to_vec()),
                 );
             };
-        let cv = "\\registry\\machine\\software\\microsoft\\windows nt\\currentversion";
-        put_sz(&mut reg_values, cv, "CurrentVersion", "6.3");
-        put_sz(&mut reg_values, cv, "CurrentBuild", "26300");
-        put_sz(&mut reg_values, cv, "CurrentBuildNumber", "26300");
-        put_sz(&mut reg_values, cv, "ProductName", "Windows 11 Pro");
-        put_sz(&mut reg_values, cv, "SystemRoot", "C:\\Windows");
-        put_dw(&mut reg_values, cv, "CurrentMajorVersionNumber", 10);
-        put_dw(&mut reg_values, cv, "CurrentMinorVersionNumber", 0);
-
         let cp = "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\codepage";
         put_sz(&mut reg_values, cp, "ACP", "1252");
         put_sz(&mut reg_values, cp, "OEMCP", "437");

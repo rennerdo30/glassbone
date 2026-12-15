@@ -37,7 +37,7 @@ use glassbone_uapi::{
     NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE,
 };
 use runtime::{
-    _exit, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED,
+    _exit, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE,
     MAP_PRIVATE, PROCESS_ARGS, PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK,
     SUD_SELECTOR, TEB64_BRIDGE_RSP_OFF, TEB64_LINUX_FS_OFF, TEB64_WOW32_FS_SEL_OFF, TRACE_SYSCALLS,
     WOW64_MODE, alloc_low32_pages, alloc_teb32_ldt, handle_nt_alloc_vm, handle_nt_free_vm,
@@ -75,39 +75,7 @@ const SYS_ARCH_PRCTL: i64 = 158;
 const SYS_GETTID: i64 = 186;
 const SYS_CLOCK_GETTIME: i64 = 228;
 const CLOCK_MONOTONIC: i64 = 1;
-const CLOCK_BOOTTIME: i64 = 7;
 const ARCH_SET_GS: u64 = 0x1001;
-
-#[inline]
-unsafe fn boottime_ns() -> u64 {
-    #[repr(C)]
-    struct Timespec {
-        tv_sec: i64,
-        tv_nsec: i64,
-    }
-    let mut ts = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let rc = unsafe {
-        syscall(
-            SYS_CLOCK_GETTIME,
-            CLOCK_BOOTTIME as usize,
-            (&mut ts as *mut Timespec) as usize,
-            0,
-            0,
-            0,
-            0,
-        )
-    };
-    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
-    } else {
-        unsafe { monotonic_ns_signal_safe() }
-    }
-}
 
 /// Async-signal-safe monotonic nanosecond timestamp for exception-loop detection.
 #[inline]
@@ -2436,108 +2404,36 @@ fn init_module_tls(image_base: *mut u8, meta: &PeMeta) -> Vec<u64> {
 }
 
 fn setup_kuser_shared_data() -> Result<(), String> {
+    // The executive owns both the clock and the hardware/installation data.
+    // The device requires one shared, read-only page at the NT address.
+    const MAP_SHARED: i32 = 1;
     let p = unsafe {
         mmap(
             KUSER_SHARED_DATA_ADDR as *mut c_void,
             4096,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-            -1,
-            0,
+            PROT_READ,
+            MAP_SHARED | MAP_FIXED_NOREPLACE,
+            GB_FD.load(Ordering::Acquire),
+            glassbone_uapi::GB_MMAP_KUSER_SHARED_DATA as i64,
         )
     };
-    if p == MAP_FAILED || (p as usize) != KUSER_SHARED_DATA_ADDR {
+    if p == MAP_FAILED {
         return Err(format!(
-            "mmap KUSER_SHARED_DATA at 0x{KUSER_SHARED_DATA_ADDR:x} failed: {}",
+            "map executive shared data at 0x{KUSER_SHARED_DATA_ADDR:x}: {}",
             std::io::Error::last_os_error()
         ));
     }
-
-    let base = p as *mut u8;
-    unsafe {
-        let write_u32 = |off: usize, v: u32| {
-            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 4);
-        };
-        let write_u64 = |off: usize, v: u64| {
-            ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(off), 8);
-        };
-        write_u32(0x0004, 0x0100_0000); // TickCountMultiplier (1.0 ms per tick)
-        // SystemTime (KSYSTEM_TIME at +0x0014: LowPart, High1Time, High2Time)
-        let now_ft = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
-            .unwrap_or(133_800_000_000_000_000);
-        write_u32(0x0014, now_ft as u32);
-        write_u32(0x0018, (now_ft >> 32) as u32);
-        write_u32(0x001C, (now_ft >> 32) as u32);
-        // NtSystemRoot (UTF-16LE at +0x0030): "C:\Windows"
-        let root_u16: Vec<u16> = "C:\\Windows\0".encode_utf16().collect();
-        for (i, &u) in root_u16.iter().enumerate() {
-            ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), base.add(0x0030 + i * 2), 2);
-        }
-        write_u32(0x0260, 26300); // NtBuildNumber
-        write_u32(0x0264, 1); // NtProductType = NtProductWinNt
-        *base.add(0x0268) = 1; // ProductTypeIsValid = TRUE
-        write_u32(0x026C, 10); // NtMajorVersion
-        write_u32(0x0270, 0); // NtMinorVersion
-        // ProcessorFeatures[64] at +0x0274 (SSE, SSE2, SSE3, CompareExchange128, XSAVE, AVX)
-        for idx in [6usize, 10, 13, 14, 17, 23] {
-            *base.add(0x0274 + idx) = 1;
-        }
-        write_u32(0x02D0, 0x0000_0110); // SuiteMask = VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL
-        // CyclesPerYield (u16 at +0x02D6): ntdll!RtlBackoff divides by this on lock contention!
-        ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), base.add(0x02D6), 2);
-        write_u32(0x02D8, 1); // ActiveConsoleId (matches kernel GB_PS_INTERACTIVE_SESSION)
-        write_u32(0x02E8, runtime::host_total_pages()); // NumberOfPhysicalPages for GlobalMemoryStatusEx
-        // SharedDataFlags at +0x02F0: bit 8 = DbgMultiSessionSku (read by ntdll!RtlIsMultiSessionSku)
-        write_u32(0x02F0, 0x0000_0100);
-        write_u64(0x0300, 10_000_000); // QpcFrequency = 10 MHz
-        write_u32(0x0308, 0);
-        write_u32(0x03C0, runtime::host_cpu_count()); // ActiveProcessorCount
+    if p as usize != KUSER_SHARED_DATA_ADDR {
+        unsafe { runtime::munmap(p, 4096) };
+        return Err("kernel did not map shared data at its NT address".into());
     }
-    // Keep KUSER_SHARED_DATA clocks synchronized with the kernel's CLOCK_BOOTTIME
-    // (driver_host.c:gb_kuser_update_times) so InterruptTime / TickCount / NtSetTimer2
-    // agree across user space and glassbone.ko.
-    let sync_kuser_times = || {
-        let base = KUSER_SHARED_DATA_ADDR as *const u8;
-        let write_ksystem_time = |off: usize, val: u64| unsafe {
-            let lo = &*(base.add(off) as *const AtomicU32);
-            let hi1 = &*(base.add(off + 4) as *const AtomicU32);
-            let hi2 = &*(base.add(off + 8) as *const AtomicU32);
-            let hi = (val / 0x1_0000_0000u64) as u32;
-            hi2.store(hi, Ordering::Release);
-            lo.store(val as u32, Ordering::Release);
-            hi1.store(hi, Ordering::Release);
-        };
-        let boot_ns = unsafe { boottime_ns() };
-        let ticks_100ns = boot_ns / 100;
-        let boot_ms = boot_ns / 1_000_000;
-        let now_ft = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
-            .unwrap_or(133_800_000_000_000_000);
-        write_ksystem_time(0x0008, ticks_100ns); // InterruptTime
-        write_ksystem_time(0x0014, now_ft); // SystemTime
-        write_ksystem_time(0x0320, boot_ms); // TickCount (1.0 ms/tick)
-        unsafe {
-            (*(base as *const AtomicU32)).store(boot_ms as u32, Ordering::Release);
-            // KUSER_SHARED_DATA+0x03B0 is InterruptTimeBias (subtracted by
-            // RtlQueryUnbiasedInterruptTime = InterruptTime - InterruptTimeBias).
-            // Must remain 0 so UnbiasedInterruptTime advances with InterruptTime.
-            (*(base.add(0x03B0) as *const core::sync::atomic::AtomicU64))
-                .store(0, Ordering::Release);
-        }
-    };
-    sync_kuser_times();
-    let _ = std::thread::Builder::new()
-        .name("gb-kuser-clock".into())
-        .spawn(move || {
-            loop {
-                sync_kuser_times();
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
     Ok(())
+}
+
+/// The mapping is established before either PEB is initialized.
+fn shared_u32(offset: usize) -> u32 {
+    assert!(offset <= 4092 && offset.is_multiple_of(4));
+    unsafe { ptr::read_volatile((KUSER_SHARED_DATA_ADDR + offset) as *const u32) }
 }
 
 fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, bool), String> {
@@ -2775,9 +2671,7 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
         write_u64(peb, 0x18, ldr as u64);
         write_u64(peb, 0x20, params as u64);
         write_u64(peb, 0x30, 0); // ProcessHeap (populated by RtlCreateHeap in full mode)
-        let ncpu = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(4);
+        let ncpu = shared_u32(0x3c0);
         write_u32(peb, 0xB8, ncpu); // NumberOfProcessors
         write_u64(peb, 0xC0, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout (-30d in 100ns)
         write_u32(peb, 0xE8, 0); // NumberOfHeaps
@@ -2785,7 +2679,7 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
         write_u64(peb, 0xF0, heaps_arr as u64); // ProcessHeaps
         write_u32(peb, 0x118, 10);
         write_u32(peb, 0x11C, 0);
-        write_u16(peb, 0x120, 26300);
+        write_u16(peb, 0x120, shared_u32(0x260) as u16);
         write_u32(peb, 0x124, 2); // OSPlatformId = VER_PLATFORM_WIN32_NT
         write_u32(peb, 0x2C0, process_session_id()); // SessionId
 
@@ -3816,14 +3710,14 @@ fn main() -> ExitCode {
                     w32(peb32, 0x58, r64(peb, 0xA0) as u32); // AnsiCodePageData
                     w32(peb32, 0x5C, r64(peb, 0xA8) as u32); // OemCodePageData
                     w32(peb32, 0x60, r64(peb, 0xB0) as u32); // UnicodeCaseTableData
-                    w32(peb32, 0x64, runtime::host_cpu_count()); // NumberOfProcessors
+                    w32(peb32, 0x64, shared_u32(0x3c0)); // NumberOfProcessors
                     w64(peb32, 0x70, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout
                     w32(peb32, 0x88, 0); // NumberOfHeaps
                     w32(peb32, 0x8C, 16); // MaximumNumberOfHeaps
                     w32(peb32, 0x90, heaps32 as u32); // ProcessHeaps
                     w32(peb32, 0xA4, 10); // OSMajorVersion
                     w32(peb32, 0xA8, 0); // OSMinorVersion
-                    w16(peb32, 0xAC, 26100); // OSBuildNumber
+                    w16(peb32, 0xAC, shared_u32(0x260) as u16); // OSBuildNumber
                     w32(peb32, 0xB0, 2); // OSPlatformId
                     w32(peb32, 0xB4, u32::from(exe_meta.subsystem));
                     w32(peb32, 0xB8, u32::from(exe_meta.subsystem_major_version));

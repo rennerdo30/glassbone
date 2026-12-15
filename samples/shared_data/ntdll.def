@@ -1,0 +1,11 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtQueryInformationProcess
+    NtQuerySystemInformation
+    NtQuerySystemTime
+    NtQueryPerformanceCounter
+    NtDelayExecution
+    NtProtectVirtualMemory
+    RtlGetVersion
+    NtWriteFile
+    NtTerminateProcess

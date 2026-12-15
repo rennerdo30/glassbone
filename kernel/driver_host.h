@@ -160,6 +160,10 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 			       PULONG ret_len);
 
 /* A 32-bit field of KUSER_SHARED_DATA; 0 when the page does not exist */
+struct vm_area_struct;
+int gb_kuser_mmap(struct vm_area_struct *vma);
+extern ULONG gb_nt_build_number;
+void gb_kuser_set_build(u32 build);
 u32 gb_kuser_read_u32(u32 offset);
 void gb_kuser_set_active_console_id(u32 session_id);
 NTSTATUS gb_host_ensure_win32k_session(u32 session_id);

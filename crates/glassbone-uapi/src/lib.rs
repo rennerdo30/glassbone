@@ -51,6 +51,9 @@ pub const NT_SSN_PROTECT_VIRTUAL_MEMORY: u32 = 0x0050;
 pub const NT_SSN_CREATE_FILE: u32 = 0x0055;
 
 /* Standard Win32 / NT console pseudo-handles */
+/// Byte offset and guest address of the executive's read-only shared data.
+pub const GB_MMAP_KUSER_SHARED_DATA: u64 = 0x7FFE_0000;
+
 pub const GB_STD_INPUT_HANDLE: u64 = 0xFFFF_FFF6;
 pub const GB_STD_OUTPUT_HANDLE: u64 = 0xFFFF_FFF5;
 pub const GB_STD_ERROR_HANDLE: u64 = 0xFFFF_FFF4;

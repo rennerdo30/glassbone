@@ -37,6 +37,10 @@
 #define NT_SSN_CREATE_FILE               0x0055U
 
 /* Standard Win32 / NT console pseudo-handles */
+/* mmap offset in bytes. The executive shares this one read-only page with
+ * every native process at the x64 NT address. Offset zero remains the GOP. */
+#define GB_MMAP_KUSER_SHARED_DATA        0x7FFE0000ULL
+
 #define GB_STD_INPUT_HANDLE              0xFFFFFFF6ULL
 #define GB_STD_OUTPUT_HANDLE             0xFFFFFFF5ULL
 #define GB_STD_ERROR_HANDLE              0xFFFFFFF4ULL

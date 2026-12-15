@@ -1512,48 +1512,6 @@ pub unsafe fn read_ansi_cstr(ptr: *const u8, max_bytes: usize) -> String {
     String::from_utf8_lossy(slice).into_owned()
 }
 
-pub fn host_cpu_count() -> u32 {
-    static NCPU: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *NCPU.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(|n| (n.get() as u32).clamp(1, 64))
-            .unwrap_or(4)
-    })
-}
-
-pub fn host_cpu_affinity_mask() -> u64 {
-    let n = host_cpu_count();
-    if n >= 64 {
-        u64::MAX
-    } else {
-        1u64.wrapping_shl(n) - 1
-    }
-}
-
-pub fn host_total_pages() -> u32 {
-    // Mirror the kernel's SystemBasicInformation in KUSER_SHARED_DATA.
-    static RAM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *RAM.get_or_init(|| {
-        let mut info = [0u32; 16];
-        if let Some(id) = kernel_service("NtQuerySystemInformation")
-            && kernel_service_call_slice(id, &[0, info.as_mut_ptr() as u64, 64, 0]) == 0
-        {
-            return info[3];
-        }
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|data| {
-                data.lines()
-                    .find_map(|line| line.strip_prefix("MemTotal:"))?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map_or(0, |kb| (kb / 4).min(u32::MAX as u64) as u32)
-    })
-}
-
 #[cfg(test)]
 mod vm_tests {
     use super::*;

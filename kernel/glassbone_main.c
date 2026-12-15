@@ -618,6 +618,8 @@ static long gb_ioctl_get_fb_info(unsigned long arg)
 static int gb_dev_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	(void)filp;
+	if (vma->vm_pgoff == GB_MMAP_KUSER_SHARED_DATA >> PAGE_SHIFT)
+		return gb_kuser_mmap(vma);
 	return gb_nt_boot_fb_mmap(vma);
 }
 

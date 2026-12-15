@@ -356,6 +356,49 @@ NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a)
 	return st;
 }
 
+/* Read the installation's own build before publishing the mount. Do not
+ * accept overlay keys, a later user edit, or truncated/unterminated text.
+ * gb_cm_lock is held for writing throughout initial boot.
+ */
+static void gb_cm_installation_build(void)
+{
+	static const WCHAR root[] = L"\\REGISTRY\\MACHINE\\SOFTWARE";
+	static const WCHAR * const parts[] = { L"Microsoft", L"Windows NT", L"CurrentVersion" };
+	static const WCHAR key[] = L"CurrentBuildNumber";
+	unsigned int i, j;
+
+	for (i = 0; i < gb_cm_mount_count; i++) {
+		struct gb_cm_mount *m = &gb_cm_mounts[i];
+		struct gb_hive_value v;
+		WCHAR text[6];
+		u32 cell, build = 0, n;
+
+		if (m->dynamic || !m->hive ||
+			!gb_eq_ci(m->path, m->chars, root, ARRAY_SIZE(root) - 1))
+			continue;
+		cell = m->hive->root;
+		for (j = 0; j < ARRAY_SIZE(parts); j++) {
+			cell = gb_hive_find_subkey(m->hive, cell, parts[j], gb_wlen(parts[j]));
+			if (cell == GB_HCELL_NIL)
+				return;
+		}
+		if (!gb_hive_find_value(m->hive, cell, key, ARRAY_SIZE(key) - 1, &v) ||
+			v.type != 1 || v.data_len < 4 || v.data_len > sizeof(text) || (v.data_len & 1) ||
+			gb_hive_value_data(m->hive, &v, (u8 *)text, v.data_len) != v.data_len)
+			return;
+		n = v.data_len / sizeof(WCHAR);
+		if (text[n - 1])
+			return;
+		for (j = 0; j < n - 1; j++) {
+			if (text[j] < '0' || text[j] > '9')
+				return;
+			build = build * 10 + text[j] - '0';
+		}
+		gb_kuser_set_build(build);
+		return;
+	}
+}
+
 int gb_cm_boot(struct gb_boot *req)
 {
 	char *journal;
@@ -393,6 +436,7 @@ int gb_cm_boot(struct gb_boot *req)
 				    req->system_root);
 		return 0;
 	}
+	gb_cm_installation_build();
 	strscpy(gb_cm_system_root, req->system_root, sizeof(gb_cm_system_root));
 	/* The kernel's own journal lives next to the hives */
 	snprintf(journal, GB_CM_LINUX_PATH, "%s/System32/config/GLASSBONE.journal",
