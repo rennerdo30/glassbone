@@ -16,13 +16,16 @@ jobs:
           python3 -m venv --without-pip "$RUNNER_TEMP/boundary"
           "$RUNNER_TEMP/boundary/bin/python" -B tests/test_native_boundary.py
           "$RUNNER_TEMP/boundary/bin/python" -B tests/test_native_desktop.py
+          "$RUNNER_TEMP/boundary/bin/python" -B tests/test_native_session.py
+          "$RUNNER_TEMP/boundary/bin/python" -B tests/test_native_endpoints.py
 
       - name: Exercise display DMA and compile kernel service checks
         run: |
           cc -O1 -Wall -Wextra -Werror tests/test_wddm_dma.c -o "$RUNNER_TEMP/test_wddm_dma"
           "$RUNNER_TEMP/test_wddm_dma"
-          cc -O2 -Wall -Wextra -Werror -pthread -Iinclude samples/ps_query/ps_query.c -o "$RUNNER_TEMP/ps_query"
-          cc -O2 -Wall -Wextra -Werror -Iinclude samples/ob_services/ob_services.c -o "$RUNNER_TEMP/ob_services"
+          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image section_services alpc_services; do
+            cc -O2 -Wall -Wextra -Werror -pthread -Iinclude "samples/$name/$name.c" -o "$RUNNER_TEMP/$name"
+          done
 
       - name: Install toolchain and kernel headers
         run: |
@@ -51,6 +54,11 @@ jobs:
       - name: Build sample Windows PE64 .sys driver and .exe apps
         run: |
           make sample
+          make -C samples/native_child
+          make -C samples/native_endpoints
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+            -fno-stack-protector -nostdlib -Wl,--entry,mainCRTStartup -Wl,--subsystem,console \
+            samples/scm_status/scm_status.c -o "$RUNNER_TEMP/scm_status.exe" -ladvapi32 -lkernel32
           x86_64-w64-mingw32-objdump -p samples/hello_drv/hello_drv.sys | head -n 40
           x86_64-w64-mingw32-objdump -p samples/hello_app/hello_nt.exe | head -n 35
           x86_64-w64-mingw32-objdump -p samples/hello_app/hello_win32.exe | head -n 40
