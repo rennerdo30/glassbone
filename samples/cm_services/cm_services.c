@@ -436,6 +436,45 @@ int main(int argc, char **argv)
 		}
 	}
 
+	{
+		/* Milestone 12: Authentic Ring-0 HARDWARE\DESCRIPTION\System\CentralProcessor\0 */
+		uint64_t cpu0 = 0;
+		char pname[128];
+		char vendor[64];
+		uint16_t mhz_w[NAME_CHARS];
+		uint8_t rec[128];
+		struct ustr mhz_u;
+		uint32_t ret = 0, vtype = 0, vlen = 0, mhz = 0;
+
+		st = open_key("\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+			      0, &cpu0);
+		check(st == STATUS_SUCCESS && cpu0 != 0,
+		      "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0 seeded at boot");
+		if (cpu0) {
+			st = query_sz(cpu0, "ProcessorNameString", pname, sizeof(pname));
+			check(st == STATUS_SUCCESS && pname[0] != '\0',
+			      "CentralProcessor\\0 ProcessorNameString non-empty");
+			st = query_sz(cpu0, "VendorIdentifier", vendor, sizeof(vendor));
+			check(st == STATUS_SUCCESS && vendor[0] != '\0',
+			      "CentralProcessor\\0 VendorIdentifier non-empty");
+
+			make_ustr(&mhz_u, mhz_w, "~MHz");
+			memset(rec, 0, sizeof(rec));
+			st = service("NtQueryValueKey", cpu0, (uint64_t)(uintptr_t)&mhz_u,
+				     KV_PARTIAL, (uint64_t)(uintptr_t)rec, sizeof(rec),
+				     (uint64_t)(uintptr_t)&ret);
+			if (st == STATUS_SUCCESS) {
+				memcpy(&vtype, rec + 4, 4);
+				memcpy(&vlen, rec + 8, 4);
+				if (vlen >= 4)
+					memcpy(&mhz, rec + 12, 4);
+			}
+			check(st == STATUS_SUCCESS && vtype == 4 && vlen == 4 && mhz > 0,
+			      "CentralProcessor\\0 ~MHz REG_DWORD > 0");
+			close_handle(cpu0);
+		}
+	}
+
 	close_handle(sub);
 	close_handle(lsa);
 	close_handle(cv);

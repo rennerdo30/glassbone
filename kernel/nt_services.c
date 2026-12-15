@@ -202,6 +202,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtQueryAttributesFile",      gb_svc_NtQueryAttributesFile },
 	{ "NtQueryFullAttributesFile",  gb_svc_NtQueryFullAttributesFile },
 	{ "NtDeleteFile",               gb_svc_NtDeleteFile },
+	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)

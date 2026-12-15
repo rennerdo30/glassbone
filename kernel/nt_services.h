@@ -224,5 +224,6 @@ NTSTATUS gb_svc_NtQueryDirectoryFileEx(const u64 *a);
 NTSTATUS gb_svc_NtQueryAttributesFile(const u64 *a);
 NTSTATUS gb_svc_NtQueryFullAttributesFile(const u64 *a);
 NTSTATUS gb_svc_NtDeleteFile(const u64 *a);
+NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a);
 
 #endif /* _GLASSBONE_NT_SERVICES_H */

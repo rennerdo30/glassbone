@@ -650,6 +650,57 @@ static void test_access_check(void)
 	st = svc_call("NtQuerySecurityAttributesToken", qa, 6);
 	CHECK(st == STATUS_NOT_FOUND, "QuerySecurityAttributesToken(1) expected NOT_FOUND got 0x%x", st);
 
+	/* Milestone 12: ACCESS_ALLOWED/DENIED_CALLBACK_OBJECT_ACE_TYPE (11 / 12) */
+	{
+		uint8_t cb_sd[192];
+		uint8_t *cb_acl = cb_sd + 20;
+		/* Object ACE with Flags=1 (ObjectType GUID present = +16 bytes) -> header(12)+guid(16)+SID */
+		uint16_t cb_deny_sz = 12 + 16 + sizeof(SID_CUSTOM_B);
+		uint16_t cb_allow_sz = 12 + sizeof(SID_EVERYONE); /* Flags=0 */
+		uint16_t cb_acl_sz = 8 + cb_deny_sz + cb_allow_sz;
+		uint8_t *q;
+
+		memset(cb_sd, 0, sizeof(cb_sd));
+		cb_sd[0] = 1;
+		*(uint16_t *)(cb_sd + 2) = 0x8004; /* SE_SELF_RELATIVE | SE_DACL_PRESENT */
+		*(uint32_t *)(cb_sd + 16) = 20;
+
+		cb_acl[0] = 4; /* ACL_REVISION_DS */
+		*(uint16_t *)(cb_acl + 2) = cb_acl_sz;
+		*(uint16_t *)(cb_acl + 4) = 2;
+
+		q = cb_acl + 8;
+		q[0] = 12; /* ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE */
+		*(uint16_t *)(q + 2) = cb_deny_sz;
+		*(uint32_t *)(q + 4) = 0x0002;
+		*(uint32_t *)(q + 8) = 1; /* ACE_OBJECT_TYPE_PRESENT */
+		memset(q + 12, 0x5A, 16); /* dummy ObjectType GUID */
+		memcpy(q + 28, SID_CUSTOM_B, sizeof(SID_CUSTOM_B));
+		q += cb_deny_sz;
+
+		q[0] = 11; /* ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE */
+		*(uint16_t *)(q + 2) = cb_allow_sz;
+		*(uint32_t *)(q + 4) = 0x0007;
+		*(uint32_t *)(q + 8) = 0; /* no GUIDs */
+		memcpy(q + 12, SID_EVERYONE, sizeof(SID_EVERYONE));
+
+		pset_len = sizeof(pset);
+		a[0] = (uint64_t)(uintptr_t)cb_sd;
+		a[1] = tok;
+		a[2] = 0x80000000U; /* GENERIC_READ -> 0x0001 ALLOWED by type-11 ACE */
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0001,
+		      "CallbackObject ACE(11) GENERIC_READ: st=0x%x acc=0x%x granted=0x%x",
+		      st, acc_st, granted);
+
+		pset_len = sizeof(pset);
+		a[2] = 0x40000000U; /* GENERIC_WRITE -> 0x0002 DENIED by type-12 ACE */
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+		      "CallbackObject ACE(12) GENERIC_WRITE expected DENIED: acc=0x%x granted=0x%x",
+		      acc_st, granted);
+	}
+
 	close_handle(tok);
 }
 

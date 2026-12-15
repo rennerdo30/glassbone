@@ -2278,7 +2278,8 @@ static NTSTATUS NTAPI w32_RtlIsApiSetImplemented(const char *contract)
 }
 
 static BOOLEAN NTAPI w32_RtlIsFunctionalityAvailable(ULONG feature_id) { return 1; }
-static BOOLEAN NTAPI w32_RtlIsMultiSessionSku(void) { return 0; }
+/* Matches real ntoskrnl!RtlIsMultiSessionSku reading KUSER_SHARED_DATA+0x2F0 bit 8 (DbgMultiSessionSku). */
+static BOOLEAN NTAPI w32_RtlIsMultiSessionSku(void) { return 1; }
 static BOOLEAN NTAPI w32_RtlIsStateSeparationEnabled(void) { return 0; }
 
 static BOOLEAN NTAPI w32_RtlIsZeroMemory(const void *buf, SIZE_T len)

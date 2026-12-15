@@ -57,8 +57,10 @@
 #define GB_ACCESS_DENIED_ACE_TYPE           1U
 #define GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE   5U
 #define GB_ACCESS_DENIED_OBJECT_ACE_TYPE    6U
-#define GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE 9U
-#define GB_ACCESS_DENIED_CALLBACK_ACE_TYPE  10U
+#define GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE        9U
+#define GB_ACCESS_DENIED_CALLBACK_ACE_TYPE         10U
+#define GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE 11U
+#define GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE  12U
 #define GB_INHERIT_ONLY_ACE                 0x08U
 
 /* Token information classes (exact Windows 11 26100 _TOKEN_INFORMATION_CLASS) */
@@ -995,10 +997,12 @@ static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
 
 			is_allow = (ah->AceType == GB_ACCESS_ALLOWED_ACE_TYPE ||
 				    ah->AceType == GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
+				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE);
 			is_deny = (ah->AceType == GB_ACCESS_DENIED_ACE_TYPE ||
 				   ah->AceType == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
-				   ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
+				   ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+				   ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE);
 			if (!is_allow && !is_deny) {
 				off += ace_sz;
 				continue;
@@ -1007,7 +1011,9 @@ static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
 			ace_mask = *(const u32 *)(dacl + off + 4);
 			sid_off = 8;
 			if (ah->AceType == GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
-			    ah->AceType == GB_ACCESS_DENIED_OBJECT_ACE_TYPE) {
+			    ah->AceType == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
+			    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
+			    ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
 				u32 obj_flags;
 
 				if (ace_sz < 12) {

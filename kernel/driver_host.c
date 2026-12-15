@@ -211,6 +211,7 @@ static void gb_kuser_populate_static(u8 *page)
 	*(u8  *)(page + 0x2D4) = 0U;          /* KdDebuggerEnabled = 0 */
 	*(u32 *)(page + 0x2D8) = GB_PS_INTERACTIVE_SESSION; /* ActiveConsoleId */
 	*(u32 *)(page + 0x2E8) = (u32)min_t(unsigned long, totalram_pages(), U32_MAX);
+	*(u32 *)(page + 0x2F0) = 0x00000100U; /* SharedDataFlags: bit 8 = DbgMultiSessionSku */
 	*(u64 *)(page + 0x308) = 10000000ULL; /* QpcFrequency = 10 MHz */
 	*(u32 *)(page + 0x330) = get_random_u32() | 1U; /* Cookie */
 	*(u32 *)(page + 0x3C0) = num_online_cpus(); /* ActiveProcessorCount */

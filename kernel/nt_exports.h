@@ -28,6 +28,7 @@ void gb_nt_unregister_current_process(void);
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);
 void gb_maybe_terminate_stopping_kthread(NTSTATUS status);
+void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2);
 
 /* One exported symbol of an emulated module */
 struct nt_export_entry {
@@ -84,6 +85,8 @@ NTSTATUS gb_pnp_get_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG s
 NTSTATUS gb_pnp_set_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG type,
 			       ULONG size, PVOID data);
 NTSTATUS gb_pnp_open_dev_reg_key(PDEVICE_OBJECT dev, ULONG key_type, PHANDLE reg_h);
+NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool present_only,
+					      WCHAR **out_buf, size_t *out_bytes);
 
 /* Zero-copy kernel GOP boot framebuffer UAPI helpers */
 void gb_nt_boot_fb_info(struct gb_fb_info *out);

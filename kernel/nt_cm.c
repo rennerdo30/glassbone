@@ -16,6 +16,9 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/rwsem.h>
+#include <linux/cpumask.h>
+#include <asm/processor.h>
+#include <asm/tsc.h>
 
 #include "nt_cm.h"
 #include "nt_etw.h"
@@ -1805,17 +1808,61 @@ static const struct gb_object_type_initializer gb_cm_key_type_init = {
 	.ValidAccessMask = 0x000F003FU,
 };
 
+static size_t gb_cm_ascii_to_utf16z(const char *src, WCHAR *dst, size_t cap)
+{
+	size_t i = 0;
+
+	if (!cap)
+		return 0;
+	while (src && src[i] && i + 1 < cap) {
+		dst[i] = (WCHAR)(unsigned char)src[i];
+		i++;
+	}
+	dst[i] = 0;
+	return i + 1;
+}
+
 static void gb_cm_seed_hardware_keys(void)
 {
 	static const WCHAR *const hw_keys[] = {
 		L"\\REGISTRY\\MACHINE\\HARDWARE",
 		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION",
 		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System",
+		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor",
 		L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP",
 		L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO",
 		L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP",
 	};
+	static const WCHAR val_mhz[] = L"~MHz";
+	static const WCHAR val_name[] = L"ProcessorNameString";
+	static const WCHAR val_vendor[] = L"VendorIdentifier";
+	static const WCHAR val_ident[] = L"Identifier";
+	static const WCHAR val_feat[] = L"FeatureSet";
+	static const WCHAR val_comp[] = L"Component Information";
+	static const u8 comp_info[16] = { 0 };
+	char cpu_path_a[128];
+	char ident_a[96];
+	WCHAR cpu_path[128];
+	WCHAR wstr[128];
+	const char *model_str;
+	const char *vendor_str;
+	u32 mhz, feat = 0x201B3FFFU;
+	unsigned int cpu, ncpus;
 	size_t i;
+
+	mhz = (tsc_khz >= 1000U) ? (tsc_khz / 1000U) : 2400U;
+	model_str = boot_cpu_data.x86_model_id[0] ? boot_cpu_data.x86_model_id : "x86-64 Processor";
+	vendor_str = boot_cpu_data.x86_vendor_id[0] ? boot_cpu_data.x86_vendor_id : "GenuineIntel";
+	snprintf(ident_a, sizeof(ident_a), "AMD64 Family %u Model %u Stepping %u",
+		 (unsigned int)boot_cpu_data.x86,
+		 (unsigned int)boot_cpu_data.x86_model,
+		 (unsigned int)boot_cpu_data.x86_stepping);
+
+	ncpus = num_online_cpus();
+	if (ncpus == 0)
+		ncpus = 1;
+	if (ncpus > 64)
+		ncpus = 64;
 
 	down_write(&gb_cm_lock);
 	for (i = 0; i < ARRAY_SIZE(hw_keys); i++) {
@@ -1823,6 +1870,38 @@ static void gb_cm_seed_hardware_keys(void)
 
 		if (!gb_cmo_key_created(hw_keys[i], n))
 			(void)gb_cmo_create_key(hw_keys[i], n, NULL, 0, true);
+	}
+	for (cpu = 0; cpu < ncpus; cpu++) {
+		size_t plen, wlen;
+
+		snprintf(cpu_path_a, sizeof(cpu_path_a),
+			 "\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%u",
+			 cpu);
+		plen = gb_cm_ascii_to_utf16z(cpu_path_a, cpu_path, ARRAY_SIZE(cpu_path)) - 1;
+		if (!gb_cmo_key_created(cpu_path, plen))
+			(void)gb_cmo_create_key(cpu_path, plen, NULL, 0, true);
+
+		(void)gb_cmo_set_value(cpu_path, plen, val_mhz, gb_wlen(val_mhz),
+				       GB_REG_DWORD, (const u8 *)&mhz, sizeof(mhz), true);
+		(void)gb_cmo_set_value(cpu_path, plen, val_feat, gb_wlen(val_feat),
+				       GB_REG_DWORD, (const u8 *)&feat, sizeof(feat), true);
+		(void)gb_cmo_set_value(cpu_path, plen, val_comp, gb_wlen(val_comp),
+				       3 /* REG_BINARY */, comp_info, sizeof(comp_info), true);
+
+		wlen = gb_cm_ascii_to_utf16z(model_str, wstr, ARRAY_SIZE(wstr));
+		(void)gb_cmo_set_value(cpu_path, plen, val_name, gb_wlen(val_name),
+				       1 /* REG_SZ */, (const u8 *)wstr,
+				       (u32)(wlen * sizeof(WCHAR)), true);
+
+		wlen = gb_cm_ascii_to_utf16z(vendor_str, wstr, ARRAY_SIZE(wstr));
+		(void)gb_cmo_set_value(cpu_path, plen, val_vendor, gb_wlen(val_vendor),
+				       1 /* REG_SZ */, (const u8 *)wstr,
+				       (u32)(wlen * sizeof(WCHAR)), true);
+
+		wlen = gb_cm_ascii_to_utf16z(ident_a, wstr, ARRAY_SIZE(wstr));
+		(void)gb_cmo_set_value(cpu_path, plen, val_ident, gb_wlen(val_ident),
+				       1 /* REG_SZ */, (const u8 *)wstr,
+				       (u32)(wlen * sizeof(WCHAR)), true);
 	}
 	up_write(&gb_cm_lock);
 }

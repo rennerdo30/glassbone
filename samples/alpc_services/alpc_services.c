@@ -15,6 +15,7 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +96,45 @@ struct iosb {
 static int g_fd = -1;
 static int g_pass = 0;
 static int g_fail = 0;
+
+struct conn_sync_ctx {
+	int32_t s_swr;
+	uint64_t port_h;
+	int ok;
+};
+
+static void *conn_sync_responder(void *arg)
+{
+	struct conn_sync_ctx *c = (struct conn_sync_ctx *)arg;
+	uint8_t rbuf[128];
+	struct port_msg *rm = (struct port_msg *)rbuf;
+	uint64_t rlen = sizeof(rbuf);
+	int64_t to = -20000000LL; /* 2 s */
+	struct gb_service_call sc;
+
+	memset(rbuf, 0, sizeof(rbuf));
+	memset(&sc, 0, sizeof(sc));
+	sc.service = (uint32_t)c->s_swr;
+	sc.args[0] = c->port_h;
+	sc.args[4] = (uint64_t)(uintptr_t)rbuf;
+	sc.args[5] = (uint64_t)(uintptr_t)&rlen;
+	sc.args[7] = (uint64_t)(uintptr_t)&to;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &sc) != 0 || sc.nt_status != STATUS_SUCCESS)
+		return NULL;
+	if (rm->data_len != 8 || memcmp(rbuf + sizeof(*rm), "DWMSYNC", 8) != 0)
+		return NULL;
+
+	memcpy(rbuf + sizeof(*rm), "DWMACK!", 8);
+	rm->data_len = 8;
+	rm->total_len = sizeof(*rm) + 8;
+	memset(&sc, 0, sizeof(sc));
+	sc.service = (uint32_t)c->s_swr;
+	sc.args[0] = c->port_h;
+	sc.args[2] = (uint64_t)(uintptr_t)rbuf;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &sc) == 0 && sc.nt_status == STATUS_SUCCESS)
+		c->ok = 1;
+	return NULL;
+}
 
 #define CHECK(cond, msg) do { \
 	if (cond) { \
@@ -506,6 +546,39 @@ int main(void)
 		      rm2->data_len == 8 &&
 		      memcmp(rbuf2 + sizeof(*rm2), "SELFMSG", 8) == 0,
 		      "connection-port self-post received back on own inbox");
+
+		/* Milestone 12: Connection-port ALPC_MSGFLG_SYNC_REQUEST round-trip (dwm.exe) */
+		{
+			struct conn_sync_ctx sctx = { s_swr, self_h, 0 };
+			pthread_t thr;
+			uint8_t req_buf[128], rep_buf[128];
+			struct port_msg *qm = (struct port_msg *)req_buf;
+			struct port_msg *pm = (struct port_msg *)rep_buf;
+			uint64_t rep_len = sizeof(rep_buf);
+			int64_t sto = -20000000LL; /* 2 s */
+
+			CHECK(pthread_create(&thr, NULL, conn_sync_responder, &sctx) == 0,
+			      "spawn responder thread for connection-port sync request");
+			usleep(20000);
+			memset(req_buf, 0, sizeof(req_buf));
+			memset(rep_buf, 0, sizeof(rep_buf));
+			qm->data_len = 8;
+			qm->total_len = sizeof(*qm) + 8;
+			memcpy(req_buf + sizeof(*qm), "DWMSYNC", 8);
+			uint64_t sq_args[11] = {
+				self_h, ALPC_MSGFLG_SYNC_REQUEST,
+				(uint64_t)(uintptr_t)req_buf, 0,
+				(uint64_t)(uintptr_t)rep_buf, (uint64_t)(uintptr_t)&rep_len,
+				0, (uint64_t)(uintptr_t)&sto,
+			};
+			CHECK(svc_call11(s_swr, sq_args) == STATUS_SUCCESS &&
+			      pm->data_len == 8 &&
+			      memcmp(rep_buf + sizeof(*pm), "DWMACK!", 8) == 0,
+			      "connection-port ALPC_MSGFLG_SYNC_REQUEST receives reply");
+			pthread_join(thr, NULL);
+			CHECK(sctx.ok == 1,
+			      "connection-port sync responder received DWMSYNC and replied");
+		}
 		close_handle(self_h);
 	}
 

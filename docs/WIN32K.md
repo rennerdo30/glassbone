@@ -299,7 +299,44 @@ the real drivers of the set.
     `NtDCompositionGetFrameLegacyTokens` -> `NtDCompositionGetFrameSurfaceUpdates` ->
     `NtDCompositionConfirmFrame -> 0x0`) and staying alive (`DWM_ALIVE=YES`), and 2x consecutive
     clean `rmmod glassbone` (`RC=0`, `TAINT=12288`, 0 kernel warnings/oopses).
-12. **Next** — Unblock `NtMITSetInputCallbacks` `UserCrit` release during `CoreMessaging` MIT
-    channel handshake so `dwm.exe` composites live Session-1 `winlogon.exe` / `userinit.exe` /
-    `explorer.exe` / Win32 GUI windows simultaneously, unblock `LSM` & `UserManager` (`12/12`
-    services), and implement zero-copy DMA-BUF/VirtIO-GPU command submission in `\Driver\gbwddm`.
+12. **Done** — 13/13 live Windows 11 services (`DispBrokerDesktopSvc`, `DeviceInstall`,
+    `SystemEventsBroker`, `PlugPlay`, `Power`, `DcomLaunch`, `RpcEptMapper`, `RpcSs`, `ProfSvc`,
+    `CoreMessagingRegistrar`, `Themes`, `EventLog`, `StateRepository` — all `4  RUNNING`),
+    unmodified `dwm.exe` (`Window Manager\DWM-1`) completing `NtMITSetInputCallbacks -> 0x1`,
+    `NtUserDwmKernelStartup -> 0x1`, `NtDxgkDispMgrOperation -> 0x0`, and full DirectComposition
+    surface/lock cycles (`NtCreateCompositionSurfaceHandle`, `NtBindCompositionSurface`,
+    `NtGdiDdDDIConfigureSharedResource`, `NtGdiDdDDIShareObjects`, `NtGdiDdDDILock -> 0x0`), and
+    complete Ring-0 MDL PFN + zero-copy cross-process `MmMapLockedPagesSpecifyCache(UserMode)`.
+    Implemented Ring-0 `AlpcPortCallbackInformation` (class `9`) with async `ExNotifyCallback`
+    and non-blocking callback-port receives (`kernel/nt_alpc.c`, `kernel/nt_exports.c`,
+    `kernel/nt_exports.h`) eliminating the `UserCrit` deadlock during `NtMITSetInputCallbacks`;
+    enabled `ALPC_MSGFLG_SYNC_REQUEST` on connection ports (`kernel/nt_alpc.c`) so `dwm.exe`
+    passes `NtUserDwmKernelStartup`; implemented Ring-0 `\Device\DeviceApi\{CMApi,CMNotify}` +
+    `gb_svc_NtDeviceIoControlFile` (`kernel/nt_file.c`, `kernel/nt_services.c`,
+    `crates/gbexec/src/nt_syscalls/kernel_file.rs`) backed by Ring-0 `gb_dev_ifaces`
+    (`gb_pnp_query_device_interfaces_utf16`) and waitable `KEVENT` notification handles; set
+    authentic `KUSER_SHARED_DATA` `SharedDataFlags` (`DbgMultiSessionSku` bit 8 at `+0x2F0 = 0x100`)
+    and Windows 11 version/product fields (`kernel/driver_host.c`, `kernel/nt_win32k_exports.c`,
+    `crates/gbexec/src/main.rs`) aligning `DispBroker.dll` and `dxgkrnl.sys` on
+    `\Sessions\1\Windows\DispBrokerPort` (unblocking `DispBrokerDesktopSvc` and
+    `NtDxgkDispMgrOperation`); added `ACCESS_ALLOWED/DENIED_CALLBACK_OBJECT_ACE_TYPE` (`11`/`12`)
+    evaluation in `gb_se_eval_access` (`kernel/nt_se.c`); seeded authentic
+    `\REGISTRY\MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0..N-1` boot keys (`~MHz`,
+    `ProcessorNameString`, `VendorIdentifier`, `Identifier`, `FeatureSet`) from live CPU metadata
+    in `gb_cm_seed_hardware_keys` (`kernel/nt_cm.c`); and upgraded Ring-0 MDL PFN tracking
+    (`MmProbeAndLockPages`, `MmProbeAndLockProcessPages`, `MmBuildMdlForNonPagedPool`,
+    `IoBuildPartialMdl`) plus `remap_pfn_range`-backed `anon_inode` zero-copy cross-process
+    `MmMapLockedPagesSpecifyCache(UserMode)` (`kernel/nt_exports.c`). Verified live on Linux 7.3.8:
+    0 kmod/modpost/objtool/BTF warnings, `cargo fmt --all -- --check`,
+    `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (94/94),
+    `cargo build --release --workspace`, 13/13 `samples/*_services` kernel suites (including new
+    Milestone 12 tests: `alpc_services` 29/29, `file_services` 39/39, `se_services` 64/64,
+    `cm_services` 0 failures), 2x consecutive live 13/13 Windows 11 service chains (`4  RUNNING`,
+    `WIN32_EXIT_CODE=0`), 2x consecutive live unmodified `dwm.exe` (`DWM_ALIVE=YES`,
+    `NtUserDwmKernelStartup -> 0x1`, `NtDxgkDispMgrOperation -> 0x0`, 225–705 DirectComposition
+    commits and 7–8 confirmed frames per run), and 2x consecutive clean `rmmod glassbone` (`RC=0`,
+    `TAINT=12288`, 0 kernel warnings/oopses).
+13. **Next** — Unblock live active-app composition inside `dwm.exe` (fix `dwmcore`/`uDWM`
+    `0xc00001ad` on active window creation and `NtGdiDdDDISetVidPnSourceOwner` `0xc0000022`),
+    unblock remaining core services (`BrokerInfrastructure`, `UserManager`, `LSM`), and implement
+    zero-copy DMA-BUF/VirtIO-GPU command submission in `\Driver\gbwddm`.

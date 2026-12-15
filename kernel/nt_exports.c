@@ -39,6 +39,7 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/file.h>
+#include <linux/anon_inodes.h>
 #include <linux/io.h>
 #include <linux/random.h>
 #include <linux/version.h>
@@ -2252,12 +2253,13 @@ static void NTAPI nt_IoFreeMdl(PMDL mdl)
 		kvfree(mdl);
 }
 
-static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
-					 KPROCESSOR_MODE access_mode,
-					 ULONG operation)
+static void gb_mdl_probe_and_lock_for_process(PMDL mdl,
+					      PEPROCESS target_proc,
+					      KPROCESSOR_MODE access_mode,
+					      ULONG operation)
 {
 	unsigned long start_va;
-	unsigned long nr_pages;
+	unsigned long nr_pages, i;
 	struct page **pages;
 	struct gb_mdl_ext *ext;
 	unsigned int gup_flags;
@@ -2270,12 +2272,25 @@ static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
 
 	start_va = (unsigned long)mdl->StartVa;
 	if (gb_is_kernel_va(start_va)) {
+		nr_pages = (mdl->ByteOffset + mdl->ByteCount + PAGE_SIZE - 1) / PAGE_SIZE;
+		if (mdl->Size >= (int16_t)(sizeof(MDL) + nr_pages * sizeof(ULONG_PTR))) {
+			ULONG_PTR *pfns = (ULONG_PTR *)(mdl + 1);
+
+			for (i = 0; i < nr_pages; i++) {
+				void *pg_va = (void *)(start_va + i * PAGE_SIZE);
+
+				if (is_vmalloc_addr(pg_va))
+					pfns[i] = vmalloc_to_pfn(pg_va);
+				else if (virt_addr_valid(pg_va))
+					pfns[i] = page_to_pfn(virt_to_page(pg_va));
+			}
+		}
 		mdl->MdlFlags |= MDL_PAGES_LOCKED;
 		return;
 	}
 
 	nr_pages = (mdl->ByteOffset + mdl->ByteCount + PAGE_SIZE - 1) / PAGE_SIZE;
-	if (nr_pages == 0 || nr_pages > 16384)
+	if (nr_pages == 0 || nr_pages > 65536)
 		return;
 
 	pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
@@ -2284,12 +2299,16 @@ static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
 
 	gup_flags = (operation == 0) ? 0 : FOLL_WRITE;
 	{
-		struct task_struct *attached = gb_get_attached_task();
+		struct task_struct *remote = NULL;
 		struct mm_struct *target_mm = NULL;
 
-		if (attached) {
-			target_mm = get_task_mm(attached);
-			put_task_struct(attached);
+		if (target_proc && target_proc != gb_ps_current_process())
+			remote = gb_ps_get_task(target_proc);
+		if (!remote)
+			remote = gb_get_attached_task();
+		if (remote) {
+			target_mm = get_task_mm(remote);
+			put_task_struct(remote);
 		}
 		if (target_mm && target_mm != current->mm) {
 			mmap_read_lock(target_mm);
@@ -2324,11 +2343,122 @@ static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
 	ext->nr_pages = nr_pages;
 	ext->user_pinned = true;
 
+	/* Populate PFN array after MDL header so drivers & partial MDLs see real PFNs */
+	if (mdl->Size >= (int16_t)(sizeof(MDL) + nr_pages * sizeof(ULONG_PTR))) {
+		ULONG_PTR *pfns = (ULONG_PTR *)(mdl + 1);
+
+		for (i = 0; i < nr_pages; i++)
+			pfns[i] = page_to_pfn(pages[i]);
+	}
+	if (target_proc)
+		mdl->Process = target_proc;
+
 	spin_lock_irqsave(&gb_mdl_lock, flags);
 	list_add(&ext->list, &gb_mdl_exts);
 	spin_unlock_irqrestore(&gb_mdl_lock, flags);
 
 	mdl->MdlFlags |= MDL_PAGES_LOCKED;
+}
+
+static void NTAPI nt_MmProbeAndLockPages(PMDL mdl,
+					 KPROCESSOR_MODE access_mode,
+					 ULONG operation)
+{
+	gb_mdl_probe_and_lock_for_process(mdl, NULL, access_mode, operation);
+}
+
+struct gb_mdl_umap_ctx {
+	struct page **pages;
+	unsigned long nr_pages;
+};
+
+static int gb_mdl_umap_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct gb_mdl_umap_ctx *ctx = filp->private_data;
+	unsigned long npages, i;
+	unsigned long addr;
+
+	if (!ctx || !ctx->pages || !ctx->nr_pages)
+		return -EINVAL;
+	npages = vma_pages(vma);
+	if (vma->vm_pgoff + npages > ctx->nr_pages)
+		return -EINVAL;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	addr = vma->vm_start;
+	for (i = 0; i < npages; i++) {
+		int rc = remap_pfn_range(vma, addr, page_to_pfn(ctx->pages[vma->vm_pgoff + i]),
+					 PAGE_SIZE, vma->vm_page_prot);
+
+		if (rc)
+			return rc;
+		addr += PAGE_SIZE;
+	}
+	return 0;
+}
+
+static int gb_mdl_umap_release(struct inode *inode, struct file *filp)
+{
+	struct gb_mdl_umap_ctx *ctx = filp->private_data;
+	unsigned long i;
+
+	(void)inode;
+	if (ctx) {
+		if (ctx->pages) {
+			for (i = 0; i < ctx->nr_pages; i++)
+				if (ctx->pages[i])
+					put_page(ctx->pages[i]);
+			kvfree(ctx->pages);
+		}
+		kfree(ctx);
+	}
+	return 0;
+}
+
+static const struct file_operations gb_mdl_umap_fops = {
+	.mmap    = gb_mdl_umap_mmap,
+	.release = gb_mdl_umap_release,
+};
+
+/* Maps an arbitrary array of physical pages zero-copy into current->mm. */
+static PVOID gb_mdl_map_pages_to_user(struct page *const *src_pages,
+				      unsigned long nr_pages,
+				      unsigned long byte_offset,
+				      unsigned long hint)
+{
+	struct gb_mdl_umap_ctx *ctx;
+	struct file *filp;
+	unsigned long i, uva;
+
+	if (!src_pages || nr_pages == 0 || !current->mm)
+		return NULL;
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return NULL;
+	ctx->pages = kvcalloc(nr_pages, sizeof(*ctx->pages), GFP_KERNEL);
+	if (!ctx->pages) {
+		kfree(ctx);
+		return NULL;
+	}
+	ctx->nr_pages = nr_pages;
+	for (i = 0; i < nr_pages; i++) {
+		get_page(src_pages[i]);
+		ctx->pages[i] = src_pages[i];
+	}
+	filp = anon_inode_getfile("gb_mdl_map", &gb_mdl_umap_fops, ctx, O_RDWR);
+	if (IS_ERR(filp)) {
+		for (i = 0; i < nr_pages; i++)
+			put_page(ctx->pages[i]);
+		kvfree(ctx->pages);
+		kfree(ctx);
+		return NULL;
+	}
+	uva = vm_mmap(filp, hint, nr_pages * PAGE_SIZE,
+		      PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+	fput(filp);
+	gb_uac_restore_if_active();
+	if (IS_ERR_VALUE(uva))
+		return NULL;
+	return (PVOID)(uva + byte_offset);
 }
 
 static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
@@ -2353,16 +2483,20 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 	if (!mdl)
 		return NULL;
 
-	/* UserMode mapping (e.g. dxgmms2 Lock2 / WARP CPU-visible allocations) */
+	/* UserMode mapping (e.g. dxgmms2 Lock / WARP / cross-process shared surfaces) */
 	if (access_mode == UserMode && current->mm) {
 		unsigned long hint = (unsigned long)requested_addr & PAGE_MASK;
 		unsigned long uva;
+		unsigned long mdl_nr = (mdl->ByteOffset + mdl->ByteCount + PAGE_SIZE - 1) / PAGE_SIZE;
 
 		spin_lock_irqsave(&gb_mdl_lock, flags);
 		ext = gb_mdl_ext_find_locked(mdl);
 		if (ext && ext->shmem_file && ext->shmem_size > 0) {
 			shmem_f = get_file(ext->shmem_file);
 			shmem_sz = ext->shmem_size;
+		} else if (ext && ext->pages && ext->nr_pages > 0) {
+			pages = ext->pages;
+			nr_pages = ext->nr_pages;
 		}
 		spin_unlock_irqrestore(&gb_mdl_lock, flags);
 
@@ -2371,13 +2505,69 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 				      PROT_READ | PROT_WRITE, MAP_SHARED, 0);
 			fput(shmem_f);
 			gb_uac_restore_if_active();
-			if (IS_ERR_VALUE(uva))
-				return NULL;
-			return (PVOID)(uva + mdl->ByteOffset);
+			if (!IS_ERR_VALUE(uva))
+				return (PVOID)(uva + mdl->ByteOffset);
+			pr_warn_ratelimited("glassbone: MmMapLockedPagesSpecifyCache(UserMode) shmem vm_mmap failed rc=%ld sz=%zu\n",
+					    (long)uva, shmem_sz);
+			return NULL;
 		}
-		/* Already a user VA belonging to the calling process */
-		if (mdl->StartVa && !gb_is_kernel_va((unsigned long)mdl->StartVa))
+
+		/* Cross-process or same-process user-pinned MDL: zero-copy physical page remap */
+		if (pages && nr_pages > 0) {
+			PVOID ret = gb_mdl_map_pages_to_user(pages, nr_pages, mdl->ByteOffset, hint);
+
+			if (ret)
+				return ret;
+		}
+
+		/* Recover physical pages from MDL PFN array (partial MDLs, sub-MDLs, nonpaged pool) */
+		if (mdl_nr > 0 && mdl_nr <= 65536) {
+			struct page **pfn_pages = kvcalloc(mdl_nr, sizeof(*pfn_pages), GFP_KERNEL);
+
+			if (pfn_pages) {
+				bool ok = true;
+				unsigned long i;
+				ULONG_PTR *pfns = (ULONG_PTR *)(mdl + 1);
+				bool has_pfn_slots = (mdl->Size >= (int16_t)(sizeof(MDL) + mdl_nr * sizeof(ULONG_PTR)));
+
+				for (i = 0; i < mdl_nr; i++) {
+					struct page *pg = NULL;
+
+					if (has_pfn_slots && pfns[i] && pfn_valid(pfns[i])) {
+						pg = pfn_to_page(pfns[i]);
+					} else if (mdl->StartVa && gb_is_kernel_va((unsigned long)mdl->StartVa)) {
+						void *kva = (u8 *)mdl->StartVa + i * PAGE_SIZE;
+
+						if (is_vmalloc_addr(kva))
+							pg = vmalloc_to_page(kva);
+						else if (virt_addr_valid(kva))
+							pg = virt_to_page(kva);
+					}
+					if (!pg) {
+						ok = false;
+						break;
+					}
+					pfn_pages[i] = pg;
+				}
+				if (ok) {
+					PVOID ret = gb_mdl_map_pages_to_user(pfn_pages, mdl_nr,
+									     mdl->ByteOffset, hint);
+					kvfree(pfn_pages);
+					if (ret)
+						return ret;
+				} else {
+					kvfree(pfn_pages);
+				}
+			}
+		}
+
+		/* Same-process user VA fallback */
+		if (mdl->StartVa && !gb_is_kernel_va((unsigned long)mdl->StartVa) &&
+		    (!mdl->Process || mdl->Process == gb_ps_current_process()))
 			return (u8 *)mdl->StartVa + mdl->ByteOffset;
+
+		pr_warn_ratelimited("glassbone: MmMapLockedPagesSpecifyCache(UserMode) -> NULL mdl=%px va=%px len=%u flags=0x%x size=%d\n",
+				    mdl, mdl->StartVa, mdl->ByteCount, mdl->MdlFlags, (int)mdl->Size);
 		return NULL;
 	}
 
@@ -8059,10 +8249,27 @@ static void NTAPI nt_ProbeForWrite(PVOID addr, SIZE_T len, ULONG alignment)
 
 static void NTAPI nt_MmBuildMdlForNonPagedPool(PMDL mdl)
 {
+	unsigned long nr_pages, i;
+
 	if (!mdl)
 		return;
 	mdl->MappedSystemVa = (u8 *)mdl->StartVa + mdl->ByteOffset;
 	mdl->MdlFlags |= MDL_SOURCE_IS_NONPAGED_POOL | MDL_MAPPED_TO_SYSTEM_VA;
+	if (mdl->StartVa && gb_is_kernel_va((unsigned long)mdl->StartVa) && mdl->ByteCount > 0) {
+		nr_pages = (mdl->ByteOffset + mdl->ByteCount + PAGE_SIZE - 1) / PAGE_SIZE;
+		if (mdl->Size >= (int16_t)(sizeof(MDL) + nr_pages * sizeof(ULONG_PTR))) {
+			ULONG_PTR *pfns = (ULONG_PTR *)(mdl + 1);
+
+			for (i = 0; i < nr_pages; i++) {
+				void *kva = (u8 *)mdl->StartVa + i * PAGE_SIZE;
+
+				if (is_vmalloc_addr(kva))
+					pfns[i] = vmalloc_to_pfn(kva);
+				else if (virt_addr_valid(kva))
+					pfns[i] = page_to_pfn(virt_to_page(kva));
+			}
+		}
+	}
 }
 
 static PVOID NTAPI nt_MmMapIoSpaceEx(PHYSICAL_ADDRESS phys_addr,
@@ -8096,14 +8303,22 @@ static void NTAPI nt_MmResetDriverPaging(PVOID addr_within_section)
 static void NTAPI nt_IoBuildPartialMdl(PMDL src_mdl, PMDL dst_mdl,
 				       PVOID va, ULONG length)
 {
+	int16_t orig_size;
+	unsigned long dst_len, dst_pages, src_pages, page_delta;
+
 	if (!src_mdl || !dst_mdl)
 		return;
+	orig_size = dst_mdl->Size;
 	memset(dst_mdl, 0, sizeof(*dst_mdl));
-	dst_mdl->Size = sizeof(*dst_mdl);
+	dst_len = length ? length : src_mdl->ByteCount;
 	dst_mdl->Process = src_mdl->Process;
 	dst_mdl->StartVa = (PVOID)((unsigned long)va & PAGE_MASK);
 	dst_mdl->ByteOffset = (ULONG)offset_in_page(va);
-	dst_mdl->ByteCount = length ? length : src_mdl->ByteCount;
+	dst_mdl->ByteCount = (ULONG)dst_len;
+	dst_pages = (dst_mdl->ByteOffset + dst_mdl->ByteCount + PAGE_SIZE - 1) / PAGE_SIZE;
+	src_pages = (src_mdl->ByteOffset + src_mdl->ByteCount + PAGE_SIZE - 1) / PAGE_SIZE;
+	dst_mdl->Size = (orig_size >= (int16_t)(sizeof(*dst_mdl) + dst_pages * sizeof(ULONG_PTR)))
+			? orig_size : (int16_t)sizeof(*dst_mdl);
 	dst_mdl->MdlFlags = MDL_PARTIAL | (src_mdl->MdlFlags & MDL_PAGES_LOCKED);
 	if (src_mdl->MappedSystemVa) {
 		unsigned long src_base = (unsigned long)src_mdl->StartVa + src_mdl->ByteOffset;
@@ -8111,6 +8326,21 @@ static void NTAPI nt_IoBuildPartialMdl(PMDL src_mdl, PMDL dst_mdl,
 
 		dst_mdl->MappedSystemVa = (u8 *)src_mdl->MappedSystemVa + delta;
 		dst_mdl->MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED | MDL_MAPPED_TO_SYSTEM_VA;
+	}
+	/* Slice source PFN array into destination MDL when both have PFN slots */
+	if (dst_pages > 0 &&
+	    dst_mdl->Size >= (int16_t)(sizeof(MDL) + dst_pages * sizeof(ULONG_PTR)) &&
+	    src_mdl->Size >= (int16_t)(sizeof(MDL) + src_pages * sizeof(ULONG_PTR))) {
+		unsigned long src_va_pg = (unsigned long)src_mdl->StartVa & PAGE_MASK;
+		unsigned long dst_va_pg = (unsigned long)va & PAGE_MASK;
+
+		page_delta = (dst_va_pg >= src_va_pg) ? ((dst_va_pg - src_va_pg) / PAGE_SIZE) : 0;
+		if (page_delta + dst_pages <= src_pages) {
+			const ULONG_PTR *src_pfns = (const ULONG_PTR *)(src_mdl + 1);
+			ULONG_PTR *dst_pfns = (ULONG_PTR *)(dst_mdl + 1);
+
+			memcpy(dst_pfns, src_pfns + page_delta, dst_pages * sizeof(ULONG_PTR));
+		}
 	}
 }
 
@@ -8912,6 +9142,13 @@ static void NTAPI nt_ExNotifyCallback(PVOID cb_obj, PVOID arg1, PVOID arg2)
 				       (u64)(uintptr_t)arg1,
 				       (u64)(uintptr_t)arg2);
 	}
+}
+
+void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2)
+{
+	if (!cb_obj || gb_ke_is_unloading())
+		return;
+	nt_ExNotifyCallback(cb_obj, arg1, arg2);
 }
 
 /* ---------------- I/O Work Items, IRPs, Device Stack, RemoveLock, ErrorLog, Power, WMI ---------------- */
@@ -11757,8 +11994,11 @@ static PMDL NTAPI nt_MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS low,
 	(void)skip;
 	(void)cache_type;
 	(void)flags;
-	if (total_bytes == 0 || total_bytes > (256UL * 1024UL * 1024UL))
+	if (total_bytes == 0 || total_bytes > (1024UL * 1024UL * 1024UL)) {
+		pr_warn_ratelimited("glassbone: MmAllocatePagesForMdlEx rejected total_bytes=%zu\n",
+				    (size_t)total_bytes);
 		return NULL;
+	}
 
 	aligned_sz = PAGE_ALIGN(total_bytes);
 	nr_pages = aligned_sz >> PAGE_SHIFT;
@@ -14532,6 +14772,59 @@ static NTSTATUS NTAPI nt_IoGetDeviceInterfaces(PVOID iface_guid, PDEVICE_OBJECT 
 	return STATUS_SUCCESS;
 }
 
+/*
+ * Query registered Ring-0 PnP device interfaces matching `iface_guid` as a
+ * kmalloc-allocated UTF-16LE MULTI_SZ buffer (at least 2 bytes for an empty
+ * double-NUL list) for Ring-0 \Device\DeviceApi\CMApi (IOCTL 0x00470807).
+ */
+NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool present_only,
+					      WCHAR **out_buf, size_t *out_bytes)
+{
+	struct gb_dev_iface_entry *ent;
+	unsigned long flags;
+	size_t total_chars = 1; /* trailing NUL */
+	WCHAR *buf, *dst;
+
+	if (!iface_guid || !out_buf || !out_bytes)
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (memcmp(&ent->guid, iface_guid, sizeof(GUID)) != 0)
+			continue;
+		if (present_only && !ent->enabled)
+			continue;
+		total_chars += strlen(ent->link) + 1;
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+
+	buf = kcalloc(total_chars + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	dst = buf;
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		size_t n;
+
+		if (memcmp(&ent->guid, iface_guid, sizeof(GUID)) != 0)
+			continue;
+		if (present_only && !ent->enabled)
+			continue;
+		n = strlen(ent->link);
+		if ((size_t)(dst - buf) + n + 2 > total_chars + 1)
+			break;
+		gb_ascii_to_utf16(ent->link, dst, n + 1);
+		dst += n + 1;
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	*dst = 0;
+
+	*out_buf = buf;
+	*out_bytes = ((size_t)(dst - buf) + 1) * sizeof(WCHAR);
+	return STATUS_SUCCESS;
+}
+
 static DEFINE_SPINLOCK(gb_display_pdo_lock);
 static PDEVICE_OBJECT gb_display_pdos[16];
 static u32 gb_display_pdo_count;
@@ -15592,8 +15885,7 @@ static PVOID NTAPI nt_MmMapLockedPages(PMDL mdl, KPROCESSOR_MODE mode)
 static void NTAPI nt_MmProbeAndLockProcessPages(PMDL mdl, PEPROCESS proc,
 						KPROCESSOR_MODE mode, ULONG op)
 {
-	(void)proc;
-	nt_MmProbeAndLockPages(mdl, mode, op);
+	gb_mdl_probe_and_lock_for_process(mdl, proc, mode, op);
 }
 
 static BOOLEAN NTAPI nt_MmFlushImageSection(PVOID sec_ptrs, ULONG flush_type)

@@ -588,6 +588,132 @@ int main(void)
 		      "case-insensitive NtQueryAttributesFile finds KERNEL32.DLL in large System32 dir");
 	}
 
+	/* 9. Milestone 12: Ring-0 \Device\DeviceApi\{CMNotify,CMApi} + NtDeviceIoControlFile */
+	{
+		int32_t s_ioctl = svc_lookup("NtDeviceIoControlFile");
+		int32_t s_wait = svc_lookup("NtWaitForSingleObject");
+		uint16_t dev_w[128];
+		struct ustr dev_us;
+		uint64_t cmn_h = 0, cma_h = 0, notify_ev = 0;
+		int64_t zero_to = 0;
+
+		check(s_ioctl >= 0 && s_wait >= 0,
+		      "NtDeviceIoControlFile and NtWaitForSingleObject are registered");
+
+		/* \Device\DeviceApi\CMNotify */
+		make_ustr(&dev_us, dev_w, "\\Device\\DeviceApi\\CMNotify");
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &dev_us;
+		oa.attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&cmn_h;
+		args[1] = 0x00100003U; /* FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE */
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3; /* FILE_SHARE_READ | FILE_SHARE_WRITE */
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && cmn_h != 0,
+		      "NtCreateFile opens Ring-0 \\Device\\DeviceApi\\CMNotify");
+
+		if (cmn_h) {
+			/* 0x470800 REGISTER_NOTIFICATION -> waitable KEVENT handle */
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = cmn_h;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x00470800U;
+			args[8] = (uintptr_t)&notify_ev;
+			args[9] = sizeof(notify_ev);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && notify_ev != 0 && io.info == sizeof(notify_ev),
+			      "CMNotify 0x470800 returns a Ring-0 KEVENT notification handle");
+
+			if (notify_ev) {
+				memset(args, 0, sizeof(args));
+				args[0] = notify_ev;
+				args[1] = 0;
+				args[2] = (uintptr_t)&zero_to;
+				st = svc_call(s_wait, args);
+				check(st == 0x00000102U /* STATUS_TIMEOUT */,
+				      "CMNotify notification handle is a waitable unsignaled KEVENT");
+				close_handle(notify_ev);
+			}
+
+			/* 0x470804 GET_NOTIFICATION -> STATUS_NO_MORE_ENTRIES */
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = cmn_h;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x00470804U;
+			st = svc_call(s_ioctl, args);
+			check(st == 0x8000001AU /* STATUS_NO_MORE_ENTRIES */,
+			      "CMNotify 0x470804 returns STATUS_NO_MORE_ENTRIES when idle");
+			close_handle(cmn_h);
+		}
+
+		/* \Device\DeviceApi\CMApi */
+		make_ustr(&dev_us, dev_w, "\\Device\\DeviceApi\\CMApi");
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &dev_us;
+		oa.attributes = 0x40;
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&cma_h;
+		args[1] = 0x00100003U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && cma_h != 0,
+		      "NtCreateFile opens Ring-0 \\Device\\DeviceApi\\CMApi");
+
+		if (cma_h) {
+			uint8_t req_in[0x28];
+			uint8_t out_buf[512];
+			uint32_t *hdr = (uint32_t *)out_buf;
+
+			/* 0x470807 GET_IFACE_LIST -> STATUS_SUCCESS with header + double-NUL list */
+			memset(req_in, 0, sizeof(req_in));
+			memset(out_buf, 0xAA, sizeof(out_buf));
+			*(uint32_t *)(req_in + 0) = sizeof(req_in);
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = cma_h;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x00470807U;
+			args[6] = (uintptr_t)req_in;
+			args[7] = sizeof(req_in);
+			args[8] = (uintptr_t)out_buf;
+			args[9] = sizeof(out_buf);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && hdr[0] == sizeof(out_buf) &&
+			      hdr[1] == STATUS_SUCCESS && hdr[2] >= 2 && io.info >= 0x12U,
+			      "CMApi 0x470807 queries Ring-0 PnP device interfaces");
+
+			/* 0x47080B ENUM_CLASSES -> header[1] == STATUS_NO_MORE_ENTRIES */
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = cma_h;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x0047080BU;
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 64;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && hdr[0] == 64 && hdr[1] == 0x8000001AU,
+			      "CMApi 0x47080B reports STATUS_NO_MORE_ENTRIES in response header");
+
+			close_handle(cma_h);
+		}
+	}
+
 	close(g_fd);
 	printf("file_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;

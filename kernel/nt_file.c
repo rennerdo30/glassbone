@@ -68,6 +68,18 @@
 #define GB_STATUS_FILE_IS_A_DIRECTORY ((NTSTATUS)0xC00000BAL)
 #define GB_STATUS_NOT_A_DIRECTORY     ((NTSTATUS)0xC0000103L)
 #define GB_STATUS_BUFFER_OVERFLOW     ((NTSTATUS)0x80000005L)
+#define GB_STATUS_NO_MORE_ENTRIES     ((NTSTATUS)0x8000001AL)
+#define GB_STATUS_NOT_FOUND           ((NTSTATUS)0xC0000225L)
+#define GB_STATUS_INVALID_DEV_REQ     ((NTSTATUS)0xC0000010L)
+
+#define GB_FILE_DEV_NONE              0U
+#define GB_FILE_DEV_CMAPI             1U
+#define GB_FILE_DEV_CMNOTIFY          2U
+
+#define GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION 0x00470800U
+#define GB_IOCTL_DEVAPI_GET_NOTIFICATION      0x00470804U
+#define GB_IOCTL_DEVAPI_GET_IFACE_LIST        0x00470807U
+#define GB_IOCTL_DEVAPI_ENUM_CLASSES          0x0047080BU
 
 /* 100ns ticks between 1601-01-01 and 1970-01-01 */
 #define GB_EPOCH_DIFF_100NS           116444736000000000ULL
@@ -135,6 +147,7 @@ struct gb_file {
 	bool is_dir;
 	bool delete_on_close;
 	bool sync_io;
+	u8 dev_kind;                      /* GB_FILE_DEV_* for kernel-builtin devices */
 	PVOID iocp_obj;                   /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
 	struct gb_dir_ent *dir_entries;
@@ -884,6 +897,74 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		return STATUS_NO_MEMORY;
 	}
 
+	/* Ring-0 NT Configuration Manager device (\Device\DeviceApi\{CMApi,CMNotify}) */
+	if (!root_h && nt_raw) {
+		u8 dk = GB_FILE_DEV_NONE;
+
+		if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
+		    strcasecmp(nt_raw, "\\Device\\DeviceApi") == 0)
+			dk = GB_FILE_DEV_CMAPI;
+		else if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMNotify") == 0)
+			dk = GB_FILE_DEV_CMNOTIFY;
+		if (dk != GB_FILE_DEV_NONE) {
+			st = gb_ob_create_object(gb_io_file_object_type, NULL,
+						 oa_attrs & GB_OBJ_INHERIT, NULL,
+						 sizeof(*f), &obj);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			f = obj;
+			mutex_init(&f->io_lock);
+			f->fo.type = 5;
+			f->fo.size = (s16)sizeof(f->fo);
+			f->fo.read_access = 1;
+			f->fo.write_access = 1;
+			f->fo.shared_read = 1;
+			f->fo.shared_write = 1;
+			f->fo.irp_list.Flink = &f->fo.irp_list;
+			f->fo.irp_list.Blink = &f->fo.irp_list;
+			f->fo.lock.Header.Type = SynchronizationEvent;
+			f->fo.lock.Header.Size = sizeof(KEVENT) / sizeof(u32);
+			f->fo.lock.Header.SignalState = 1;
+			f->fo.lock.Header.WaitListHead.Flink = &f->fo.lock.Header.WaitListHead;
+			f->fo.lock.Header.WaitListHead.Blink = &f->fo.lock.Header.WaitListHead;
+			f->fo.event.Header.Type = NotificationEvent;
+			f->fo.event.Header.Size = sizeof(KEVENT) / sizeof(u32);
+			f->fo.event.Header.SignalState = 1;
+			f->fo.event.Header.WaitListHead.Flink = &f->fo.event.Header.WaitListHead;
+			f->fo.event.Header.WaitListHead.Blink = &f->fo.event.Header.WaitListHead;
+			f->dev_kind = dk;
+			f->nt_name = kstrdup(nt_raw, GFP_KERNEL);
+			if (f->nt_name) {
+				size_t n = strlen(f->nt_name), j;
+
+				f->nt_name_w = kmalloc_array(n + 1, sizeof(WCHAR), GFP_KERNEL);
+				if (f->nt_name_w) {
+					for (j = 0; j < n; j++)
+						f->nt_name_w[j] = (WCHAR)(unsigned char)f->nt_name[j];
+					f->nt_name_w[n] = 0;
+					f->fo.file_name.Length = (u16)(n * 2);
+					f->fo.file_name.MaximumLength = (u16)((n + 1) * 2);
+					f->fo.file_name.Buffer = f->nt_name_w;
+				}
+			}
+			f->granted_access = desired_access ? desired_access : GB_FILE_ALL_ACCESS;
+			f->mode = create_opts & 0x30U;
+			f->sync_io = (create_opts & (GB_FILE_SYNCHRONOUS_IO_ALERT |
+						     GB_FILE_SYNCHRONOUS_IO_NONALT)) != 0;
+			st = gb_ob_create_handle(obj, f->granted_access,
+						 oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE),
+						 &h);
+			gb_ob_dereference(obj);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			*out_handle = h;
+			if (out_info)
+				*out_info = GB_FILE_OPENED;
+			st = STATUS_SUCCESS;
+			goto out_free;
+		}
+	}
+
 	if (!gb_file_nt_to_linux(root_h, nt_raw, may_create, raw_linux, PATH_MAX,
 				 nt_full, GLASSBONE_MAX_WIN_PATH)) {
 		st = STATUS_NOT_IMPLEMENTED;
@@ -1056,9 +1137,35 @@ out_free:
 static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *buf, u32 len,
 				       u32 *out_written)
 {
-	struct inode *inode = file_inode(f->filp);
+	struct inode *inode;
 	u64 ct, at, mt, fsz, alloc_sz;
 	u32 attrs;
+
+	if (!f->filp) {
+		*out_written = 0;
+		if (info_class == 9 || info_class == 48) {
+			u32 name_bytes = f->fo.file_name.Length;
+			u32 need = 4 + name_bytes;
+
+			if (len < 4)
+				return STATUS_INFO_LENGTH_MISMATCH;
+			memcpy(buf, &name_bytes, 4);
+			if (len < need) {
+				u32 avail = len - 4;
+
+				if (avail && f->nt_name_w)
+					memcpy(buf + 4, f->nt_name_w, avail);
+				*out_written = len;
+				return GB_STATUS_BUFFER_OVERFLOW;
+			}
+			if (name_bytes && f->nt_name_w)
+				memcpy(buf + 4, f->nt_name_w, name_bytes);
+			*out_written = need;
+			return STATUS_SUCCESS;
+		}
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
+	inode = file_inode(f->filp);
 
 	gb_inode_times(inode, &ct, &at, &mt);
 	fsz = f->is_dir ? 0 : (u64)i_size_read(inode);
@@ -1286,6 +1393,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 		memcpy(&pos, buf, 8);
 		if (pos < 0)
 			return STATUS_INVALID_PARAMETER;
+		if (!f->filp)
+			return GB_STATUS_INVALID_DEV_REQ;
 		f->filp->f_pos = (loff_t)pos;
 		f->fo.current_byte_offset = pos;
 		return STATUS_SUCCESS;
@@ -1306,6 +1415,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 		memcpy(&eof, buf, 8);
 		if (eof < 0)
 			return STATUS_INVALID_PARAMETER;
+		if (!f->filp)
+			return GB_STATUS_INVALID_DEV_REQ;
 		rc = vfs_truncate(&f->filp->f_path, (loff_t)eof);
 		return rc == 0 ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 	}
@@ -1557,6 +1668,10 @@ NTSTATUS gb_file_read_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, PVOID buf,
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (!f->filp) {
+		gb_ob_dereference(obj);
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
 	mutex_lock(&f->io_lock);
 	pos = (byte_off && byte_off->QuadPart >= 0) ? (loff_t)byte_off->QuadPart : f->filp->f_pos;
 	nr = kernel_read(f->filp, buf, len, &pos);
@@ -1595,6 +1710,10 @@ NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (!f->filp) {
+		gb_ob_dereference(obj);
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
 	mutex_lock(&f->io_lock);
 	if (byte_off && byte_off->QuadPart == -1LL)
 		pos = i_size_read(file_inode(f->filp));
@@ -1678,7 +1797,7 @@ NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
-	rc = vfs_fsync(f->filp, 0);
+	rc = f->filp ? vfs_fsync(f->filp, 0) : 0;
 	gb_ob_dereference(obj);
 	st = (rc == 0 || rc == -EINVAL || rc == -EROFS) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 	if (iosb) {
@@ -1782,6 +1901,11 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (!f->filp) {
+		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_DEV_REQ, 0);
+		gb_ob_dereference(obj);
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
 
 	if (len > 0) {
 		size_t chunk = min_t(size_t, len, 16U * 1024U * 1024U);
@@ -1855,6 +1979,11 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (!f->filp) {
+		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_DEV_REQ, 0);
+		gb_ob_dereference(obj);
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
 
 	if (len > 0) {
 		size_t chunk = min_t(size_t, len, 16U * 1024U * 1024U);
@@ -2264,6 +2393,164 @@ NTSTATUS gb_svc_NtDeleteFile(const u64 *a)
 out_free:
 	kfree(raw_linux);
 	kfree(resolved);
+	return st;
+}
+
+/*
+ * NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+ *                       IoControlCode, InputBuffer, InputBufferLength,
+ *                       OutputBuffer, OutputBufferLength)
+ *
+ * Serves Ring-0 built-in kernel devices opened via NtCreateFile (currently
+ * \Device\DeviceApi\CMApi and \Device\DeviceApi\CMNotify backed by the real
+ * Ring-0 PnP device-interface registry and KEVENT notification handles).
+ */
+NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
+{
+	HANDLE file_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE ev_h = (HANDLE)(uintptr_t)a[1];
+	u64 apc_ctx = a[3];
+	u64 iosb_ptr = a[4];
+	u32 ioctl_code = (u32)a[5];
+	u64 in_ptr = a[6];
+	u32 in_len = (u32)a[7];
+	u64 out_ptr = a[8];
+	u32 out_len = (u32)a[9];
+	PVOID obj = NULL;
+	struct gb_file *f;
+	NTSTATUS st = GB_STATUS_INVALID_DEV_REQ;
+	u64 info = 0;
+
+	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+
+	if (f->dev_kind == GB_FILE_DEV_CMNOTIFY) {
+		switch (ioctl_code) {
+		case GB_IOCTL_DEVAPI_REGISTER_NOTIFICATION: {
+			PVOID ev_obj = NULL;
+			HANDLE notify_h = NULL;
+			u64 hval;
+
+			if (!out_ptr || out_len < sizeof(u64)) {
+				st = STATUS_BUFFER_TOO_SMALL;
+				break;
+			}
+			st = gb_ob_create_object(gb_ke_event_type, NULL, 0, NULL,
+						 sizeof(KEVENT), &ev_obj);
+			if (!NT_SUCCESS(st))
+				break;
+			gb_ke_initialize_event((PKEVENT)ev_obj, NotificationEvent, false);
+			st = gb_ob_create_handle(ev_obj, 0x001F0003U, 0, &notify_h);
+			gb_ob_dereference(ev_obj);
+			if (!NT_SUCCESS(st))
+				break;
+			hval = (u64)(uintptr_t)notify_h;
+			if (copy_to_user((void __user *)(uintptr_t)out_ptr, &hval, sizeof(hval))) {
+				gb_ob_close_handle(notify_h);
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+			info = sizeof(hval);
+			st = STATUS_SUCCESS;
+			break;
+		}
+		case GB_IOCTL_DEVAPI_GET_NOTIFICATION:
+			st = GB_STATUS_NO_MORE_ENTRIES;
+			break;
+		default:
+			st = STATUS_SUCCESS;
+			break;
+		}
+	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
+		if (ioctl_code == GB_IOCTL_DEVAPI_GET_IFACE_LIST &&
+		    in_ptr && in_len >= 0x28U && out_ptr && out_len >= 0x14U) {
+			u8 req[0x28];
+			u32 req_flags;
+			GUID guid;
+			WCHAR *list_w = NULL;
+			size_t list_bytes = 0;
+
+			if (copy_from_user(req, (const void __user *)(uintptr_t)in_ptr,
+					   sizeof(req))) {
+				st = STATUS_ACCESS_VIOLATION;
+			} else {
+				req_flags = *(const u32 *)(req + 4);
+				memcpy(&guid, req + 8, sizeof(guid));
+				st = gb_pnp_query_device_interfaces_utf16(
+					&guid, (req_flags & 0x10000U) != 0,
+					&list_w, &list_bytes);
+				if (NT_SUCCESS(st)) {
+					u32 avail = out_len - 0x14U;
+					u32 hdr[5];
+
+					memset(hdr, 0, sizeof(hdr));
+					hdr[0] = out_len;
+					hdr[2] = (u32)list_bytes;
+					if (list_bytes > avail) {
+						hdr[1] = (u32)STATUS_BUFFER_TOO_SMALL;
+						if (copy_to_user((void __user *)(uintptr_t)out_ptr,
+								 hdr, sizeof(hdr))) {
+							st = STATUS_ACCESS_VIOLATION;
+						} else {
+							info = sizeof(hdr);
+							st = STATUS_SUCCESS;
+						}
+					} else {
+						u8 *kout = kzalloc(out_len, GFP_KERNEL);
+
+						if (!kout) {
+							st = STATUS_INSUFFICIENT_RESOURCES;
+						} else {
+							hdr[1] = (u32)STATUS_SUCCESS;
+							memcpy(kout, hdr, 0x10U);
+							memcpy(kout + 0x10U, list_w, list_bytes);
+							if (copy_to_user((void __user *)(uintptr_t)out_ptr,
+									 kout, out_len)) {
+								st = STATUS_ACCESS_VIOLATION;
+							} else {
+								info = 0x10U + list_bytes;
+								st = STATUS_SUCCESS;
+							}
+							kfree(kout);
+						}
+					}
+					kfree(list_w);
+				}
+			}
+		} else if (out_ptr && out_len >= 8U) {
+			u32 hdr[2];
+			u8 *kout = kzalloc(min_t(u32, out_len, 4096U), GFP_KERNEL);
+
+			hdr[0] = out_len;
+			hdr[1] = (ioctl_code == GB_IOCTL_DEVAPI_ENUM_CLASSES)
+				 ? (u32)GB_STATUS_NO_MORE_ENTRIES
+				 : (u32)GB_STATUS_NOT_FOUND;
+			if (kout) {
+				u32 zero_len = min_t(u32, out_len, 4096U);
+
+				memcpy(kout, hdr, sizeof(hdr));
+				if (copy_to_user((void __user *)(uintptr_t)out_ptr, kout, zero_len))
+					st = STATUS_ACCESS_VIOLATION;
+				else {
+					info = out_len;
+					st = STATUS_SUCCESS;
+				}
+				kfree(kout);
+			} else {
+				st = STATUS_INSUFFICIENT_RESOURCES;
+			}
+		} else {
+			st = GB_STATUS_NO_MORE_ENTRIES;
+		}
+	} else {
+		st = GB_STATUS_INVALID_DEV_REQ;
+	}
+
+	gb_file_write_iosb_user(iosb_ptr, st, info);
+	gb_file_complete_io(f, ev_h, apc_ctx, st, info);
+	gb_ob_dereference(obj);
 	return st;
 }
 

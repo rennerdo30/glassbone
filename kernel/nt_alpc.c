@@ -91,6 +91,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #include "nt_iocp.h"
 #include "nt_section.h"
 #include "nt_services.h"
+#include "nt_exports.h"
 #include "nt_win32k_exports.h"
 
 /* ---- NT ALPC ABI constants (exact x64 Windows 11 26100 layouts) ---- */
@@ -121,6 +122,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 
 #define GB_ALPC_INFO_BASIC           0U
 #define GB_ALPC_INFO_ASSOC_IOCP      2U
+#define GB_ALPC_INFO_CALLBACK        9U
 
 #define GB_ALPC_MSG_INFO_SID         0U
 #define GB_ALPC_MSG_INFO_MODIFIED_ID 1U
@@ -186,6 +188,12 @@ struct gb_alpc_assoc_iocp_u {
 	u64 completion_port;
 };
 
+/* ALPC_PORT_CALLBACK_INFORMATION (class 9, 16 bytes) */
+struct gb_alpc_cb_info_u {
+	u64 callback_object;
+	u64 callback_context;
+};
+
 /* ALPC_BASIC_INFORMATION (16 bytes) */
 struct gb_alpc_basic_info_u {
 	u32 flags;
@@ -209,6 +217,10 @@ struct gb_alpc_inbox {
 	struct list_head ports; /* gb_alpc_port.inbox_node attached to this inbox */
 	PVOID iocp_obj; /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
+	PVOID cb_obj;   /* PCALLBACK_OBJECT from AlpcPortCallbackInformation (class 9) */
+	PVOID cb_ctx;   /* CallbackContext passed as Argument1 to ExNotifyCallback */
+	PEPROCESS cb_proc; /* referenced EPROCESS for session context during callback */
+	struct work_struct cb_work;
 	bool closed;
 };
 
@@ -395,6 +407,57 @@ static atomic64_t gb_alpc_next_res_id = ATOMIC64_INIT(0x70000);
 static struct delayed_work gb_alpc_srm_work;
 static struct gb_alpc_conn *gb_alpc_srm_lsa_conn;
 static int gb_alpc_srm_retries;
+static struct workqueue_struct *gb_alpc_cb_wq;
+
+static void gb_alpc_inbox_get(struct gb_alpc_inbox *in);
+static void gb_alpc_inbox_put(struct gb_alpc_inbox *in);
+
+static void gb_alpc_inbox_cb_work_fn(struct work_struct *work)
+{
+	struct gb_alpc_inbox *in = container_of(work, struct gb_alpc_inbox, cb_work);
+	PVOID cb_obj = NULL, cb_ctx = NULL;
+	PEPROCESS cb_proc = NULL, prev_proc = NULL;
+	PETHREAD thr = NULL;
+	unsigned long flags;
+
+	if (READ_ONCE(gb_alpc_exiting) || gb_ke_is_unloading()) {
+		gb_alpc_inbox_put(in);
+		return;
+	}
+	spin_lock_irqsave(&in->lock, flags);
+	if (!in->closed && in->cb_obj) {
+		cb_obj = in->cb_obj;
+		cb_ctx = in->cb_ctx;
+		if (in->cb_proc && gb_ps_reference(in->cb_proc))
+			cb_proc = in->cb_proc;
+	}
+	spin_unlock_irqrestore(&in->lock, flags);
+
+	if (cb_obj && !READ_ONCE(gb_alpc_exiting) && !gb_ke_is_unloading()) {
+		if (cb_proc) {
+			thr = gb_ps_current_thread();
+			if (thr) {
+				prev_proc = gb_ps_thread_apc_process(thr);
+				gb_ps_set_thread_apc_process(thr, cb_proc);
+			}
+		}
+		gb_ex_notify_callback(cb_obj, cb_ctx, NULL);
+		if (thr && cb_proc)
+			gb_ps_set_thread_apc_process(thr, prev_proc);
+	}
+	if (cb_proc)
+		gb_ps_dereference(cb_proc);
+	gb_alpc_inbox_put(in);
+}
+
+static void gb_alpc_schedule_cb(struct gb_alpc_inbox *in)
+{
+	if (!in || !gb_alpc_cb_wq || READ_ONCE(gb_alpc_exiting) || gb_ke_is_unloading())
+		return;
+	gb_alpc_inbox_get(in);
+	if (!queue_work(gb_alpc_cb_wq, &in->cb_work))
+		gb_alpc_inbox_put(in);
+}
 
 /* ---- Refcounted helper constructors / destructors ---- */
 
@@ -409,6 +472,7 @@ static struct gb_alpc_inbox *gb_alpc_inbox_alloc(void)
 	init_waitqueue_head(&in->wq);
 	INIT_LIST_HEAD(&in->msgs);
 	INIT_LIST_HEAD(&in->ports);
+	INIT_WORK(&in->cb_work, gb_alpc_inbox_cb_work_fn);
 	return in;
 }
 
@@ -444,6 +508,8 @@ static void gb_alpc_inbox_put(struct gb_alpc_inbox *in)
 	}
 	if (in->iocp_obj)
 		gb_ob_dereference(in->iocp_obj);
+	if (in->cb_proc)
+		gb_ps_dereference(in->cb_proc);
 	kfree(in);
 }
 
@@ -567,6 +633,7 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 	PVOID iocp_ref = NULL;
 	u64 iocp_key = 0;
 	u32 total_len = GB_PORT_MESSAGE_LEN + m->data_len;
+	bool fire_cb = false;
 	unsigned long flags;
 
 	if (!in) {
@@ -586,6 +653,8 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 		gb_ob_reference(iocp_ref);
 		iocp_key = in->iocp_key;
 	}
+	if (in->cb_obj)
+		fire_cb = true;
 	wake_up_interruptible(&in->wq);
 	spin_unlock_irqrestore(&in->lock, flags);
 
@@ -593,6 +662,8 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 		gb_iocp_post(iocp_ref, iocp_key, 0, STATUS_SUCCESS, total_len);
 		gb_ob_dereference(iocp_ref);
 	}
+	if (fire_cb)
+		gb_alpc_schedule_cb(in);
 }
 
 /* ---- Port name normalization ---- */
@@ -2229,15 +2300,18 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 					gb_alpc_inbox_push(port->inbox, self_msg);
 					goto after_send;
 				}
-				kfree(payload);
-				if (view_file)
-					fput(view_file);
-				gb_ob_dereference(port_obj);
-				return GB_STATUS_REPLY_MESSAGE_MISMATCH;
+				if (!(pm.message_id == 0 && sync &&
+				      port->kind == GB_ALPC_CONNECTION && port->inbox)) {
+					kfree(payload);
+					if (view_file)
+						fput(view_file);
+					gb_ob_dereference(port_obj);
+					return GB_STATUS_REPLY_MESSAGE_MISMATCH;
+				}
 			}
 
 			/* Fast path for built-in kernel SRM / Power Manager ports */
-			if (conn->is_kernel_srm || conn->is_kernel_power) {
+			if (conn && (conn->is_kernel_srm || conn->is_kernel_power)) {
 				kfree(payload);
 				if (view_file)
 					fput(view_file);
@@ -2267,7 +2341,8 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				}
 			}
 
-			if (READ_ONCE(conn->disconnected)) {
+			if ((conn && READ_ONCE(conn->disconnected)) ||
+			    (!conn && READ_ONCE(port->inbox->closed))) {
 				kfree(payload);
 				if (view_file)
 					fput(view_file);
@@ -2275,10 +2350,15 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				return GB_STATUS_PORT_DISCONNECTED;
 			}
 
-			dst_inbox = (port->kind == GB_ALPC_CLIENT_COMM) ?
-				    conn->server_inbox : conn->client_inbox;
-			reply_inbox = (port->kind == GB_ALPC_CLIENT_COMM) ?
-				      conn->client_inbox : conn->server_inbox;
+			if (!conn) {
+				dst_inbox = port->inbox;
+				reply_inbox = port->inbox;
+			} else {
+				dst_inbox = (port->kind == GB_ALPC_CLIENT_COMM) ?
+					    conn->server_inbox : conn->client_inbox;
+				reply_inbox = (port->kind == GB_ALPC_CLIENT_COMM) ?
+					      conn->client_inbox : conn->server_inbox;
+			}
 
 			msg = kzalloc(sizeof(*msg), GFP_KERNEL);
 			if (!msg) {
@@ -2289,7 +2369,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 				return STATUS_NO_MEMORY;
 			}
 			new_id = gb_alpc_alloc_msg_id();
-			msg->conn_id = conn->id;
+			msg->conn_id = conn ? conn->id : 0;
 			msg->conn = conn;
 			gb_alpc_conn_get(conn);
 			msg->msg_id = new_id;
@@ -2301,8 +2381,9 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 			if (gb_alpc_is_kptr(send_msg_ptr))
 				msg->msg_type |= GB_LPC_KERNELMODE_MESSAGE;
 			gb_alpc_capture_sender(msg);
-			msg->port_context = (port->kind == GB_ALPC_CLIENT_COMM) ?
-					    READ_ONCE(conn->port_context) : 0;
+			msg->port_context = !conn ? port->port_context :
+					    ((port->kind == GB_ALPC_CLIENT_COMM) ?
+					     READ_ONCE(conn->port_context) : 0);
 			msg->message_context = 0;
 			msg->view_file = view_file;
 			msg->view_offset = view_off;
@@ -2320,7 +2401,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 					return STATUS_NO_MEMORY;
 				}
 				new_aw->msg_id = new_id;
-				new_aw->conn_id = conn->id;
+				new_aw->conn_id = conn ? conn->id : 0;
 				new_aw->conn = conn;
 				gb_alpc_conn_get(conn);
 				new_aw->reply_inbox = reply_inbox;
@@ -2356,7 +2437,7 @@ NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 					memset(&sw, 0, sizeof(sw));
 					INIT_LIST_HEAD(&sw.node);
 					sw.msg_id = new_id;
-					sw.conn_id = conn->id;
+					sw.conn_id = conn ? conn->id : 0;
 					init_waitqueue_head(&sw.wq);
 
 					mutex_lock(&gb_alpc_lock);
@@ -2505,6 +2586,15 @@ after_send:
 				st = GB_STATUS_PORT_DISCONNECTED;
 				break;
 			}
+			/*
+			 * Callback-driven kernel ALPC ports (AlpcPortCallbackInformation,
+			 * class 9) drain queued messages non-blockingly when called with
+			 * Timeout == NULL and expect STATUS_TIMEOUT when the inbox is empty.
+			 */
+			if (!has_deadline && READ_ONCE(port->inbox->cb_obj) != NULL) {
+				st = STATUS_TIMEOUT;
+				break;
+			}
 
 			if (gb_alpc_kthread_stopping()) {
 				st = STATUS_ALERTED;
@@ -2567,6 +2657,41 @@ NTSTATUS gb_svc_NtAlpcSetInformation(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	port = port_obj;
+
+	if (info_class == GB_ALPC_INFO_CALLBACK) {
+		struct gb_alpc_cb_info_u cb;
+		PEPROCESS new_proc = gb_ps_current_process();
+		PEPROCESS old_proc = NULL;
+		bool has_msgs = false;
+
+		if (!buf_ptr || buf_len < sizeof(cb)) {
+			gb_ob_dereference(port_obj);
+			return STATUS_INVALID_PARAMETER;
+		}
+		if (gb_alpc_copy_in(&cb, buf_ptr, sizeof(cb))) {
+			gb_ob_dereference(port_obj);
+			return STATUS_ACCESS_VIOLATION;
+		}
+		if (new_proc && !gb_ps_reference(new_proc))
+			new_proc = NULL;
+		spin_lock_irqsave(&port->inbox->lock, flags);
+		old_proc = port->inbox->cb_proc;
+		port->inbox->cb_obj = (PVOID)(uintptr_t)cb.callback_object;
+		port->inbox->cb_ctx = (PVOID)(uintptr_t)cb.callback_context;
+		port->inbox->cb_proc = cb.callback_object ? new_proc : NULL;
+		if (!cb.callback_object && new_proc) {
+			gb_ps_dereference(new_proc);
+			new_proc = NULL;
+		}
+		has_msgs = cb.callback_object && !list_empty(&port->inbox->msgs);
+		spin_unlock_irqrestore(&port->inbox->lock, flags);
+		if (old_proc)
+			gb_ps_dereference(old_proc);
+		if (has_msgs)
+			gb_alpc_schedule_cb(port->inbox);
+		gb_ob_dereference(port_obj);
+		return STATUS_SUCCESS;
+	}
 
 	if (info_class != GB_ALPC_INFO_ASSOC_IOCP) {
 		gb_ob_dereference(port_obj);
@@ -3148,6 +3273,9 @@ int gb_alpc_init(void)
 
 	gb_alpc_exiting = false;
 	INIT_DELAYED_WORK(&gb_alpc_srm_work, gb_alpc_srm_connect_fn);
+	gb_alpc_cb_wq = alloc_workqueue("gb_alpc_cb", WQ_UNBOUND, 4);
+	if (!gb_alpc_cb_wq)
+		return -ENOMEM;
 
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
@@ -3184,6 +3312,8 @@ void gb_alpc_quiesce(void)
 			wake_up_all(&pc->conn->connect_wq);
 	}
 	mutex_unlock(&gb_alpc_lock);
+	if (gb_alpc_cb_wq)
+		flush_workqueue(gb_alpc_cb_wq);
 }
 
 void gb_alpc_exit(void)
@@ -3196,6 +3326,10 @@ void gb_alpc_exit(void)
 
 	WRITE_ONCE(gb_alpc_exiting, true);
 	cancel_delayed_work_sync(&gb_alpc_srm_work);
+	if (gb_alpc_cb_wq) {
+		destroy_workqueue(gb_alpc_cb_wq);
+		gb_alpc_cb_wq = NULL;
+	}
 
 	mutex_lock(&gb_alpc_lock);
 	he_port = gb_alpc_hard_error_port;

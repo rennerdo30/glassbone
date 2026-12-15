@@ -3314,17 +3314,22 @@ fn setup_kuser_shared_data() -> Result<(), String> {
         for (i, &u) in root_u16.iter().enumerate() {
             ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), base.add(0x0030 + i * 2), 2);
         }
-        write_u32(0x0260, 10); // NtMajorVersion
-        write_u32(0x0264, 0); // NtMinorVersion
-        write_u32(0x026C, 26300); // NtBuildNumber
+        write_u32(0x0260, 26300); // NtBuildNumber
+        write_u32(0x0264, 1); // NtProductType = NtProductWinNt
+        *base.add(0x0268) = 1; // ProductTypeIsValid = TRUE
+        write_u32(0x026C, 10); // NtMajorVersion
+        write_u32(0x0270, 0); // NtMinorVersion
         // ProcessorFeatures[64] at +0x0274 (SSE, SSE2, SSE3, CompareExchange128, XSAVE, AVX)
         for idx in [6usize, 10, 13, 14, 17, 23] {
             *base.add(0x0274 + idx) = 1;
         }
+        write_u32(0x02D0, 0x0000_0110); // SuiteMask = VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL
         // CyclesPerYield (u16 at +0x02D6): ntdll!RtlBackoff divides by this on lock contention!
         ptr::copy_nonoverlapping(10u16.to_le_bytes().as_ptr(), base.add(0x02D6), 2);
         write_u32(0x02D8, 1); // ActiveConsoleId (matches kernel GB_PS_INTERACTIVE_SESSION)
         write_u32(0x02E8, runtime::host_total_pages()); // NumberOfPhysicalPages for GlobalMemoryStatusEx
+        // SharedDataFlags at +0x02F0: bit 8 = DbgMultiSessionSku (read by ntdll!RtlIsMultiSessionSku)
+        write_u32(0x02F0, 0x0000_0100);
         write_u64(0x0300, 10_000_000); // QpcFrequency = 10 MHz
         write_u32(0x0308, 0);
         write_u32(0x03C0, runtime::host_cpu_count()); // ActiveProcessorCount
