@@ -1155,7 +1155,6 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 w64(mf, 0x20, 0x002B);
             }
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                let g = &uc.uc_mcontext.gregs;
                 let mod_str = nt_syscalls::find_image_for_addr(exc_addr)
                     .map(|(n, b, _)| {
                         let short = n.rsplit(['/', '\\']).next().unwrap_or(&n);
@@ -1166,57 +1165,6 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                     std::io::stderr(),
                     "[gbexec-exc] dispatch sig={sig} code=0x{exc_code:08x} rip=0x{exc_addr:x} ({mod_str}) cr2=0x{cr2:x} err=0x{err:x} -> KiUserExceptionDispatcher"
                 );
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-exc]   RAX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x} RBX=0x{:016x}",
-                    g[REG_RAX] as u64,
-                    g[REG_RCX] as u64,
-                    g[REG_RDX] as u64,
-                    g[REG_RBX] as u64,
-                );
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-exc]   RSP=0x{:016x} RBP=0x{:016x} RSI=0x{:016x} RDI=0x{:016x}",
-                    rsp,
-                    g[REG_RBP] as u64,
-                    g[REG_RSI] as u64,
-                    g[REG_RDI] as u64,
-                );
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-exc]   R8 =0x{:016x} R9 =0x{:016x} R10=0x{:016x} R11=0x{:016x}",
-                    g[REG_R8] as u64,
-                    g[REG_R9] as u64,
-                    g[REG_R10] as u64,
-                    g[REG_R11] as u64,
-                );
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-exc]   R12=0x{:016x} R13=0x{:016x} R14=0x{:016x} R15=0x{:016x} EFL=0x{:x}",
-                    g[REG_R12] as u64,
-                    g[REG_R13] as u64,
-                    g[REG_R14] as u64,
-                    g[REG_R15] as u64,
-                    efl,
-                );
-                if let Some((_, start, sz)) = nt_syscalls::find_image_for_addr(exc_addr) {
-                    let pre = exc_addr.saturating_sub(start).min(16) as usize;
-                    let avail = (start + sz - exc_addr).min(32) as usize;
-                    let pre_bytes = unsafe {
-                        core::slice::from_raw_parts((exc_addr - pre as u64) as *const u8, pre)
-                    };
-                    let bytes =
-                        unsafe { core::slice::from_raw_parts(exc_addr as *const u8, avail) };
-                    let _ = write!(std::io::stderr(), "[gbexec-exc]   code [-{pre}..+0]:");
-                    for b in pre_bytes {
-                        let _ = write!(std::io::stderr(), " {b:02x}");
-                    }
-                    let _ = write!(std::io::stderr(), " | @RIP:");
-                    for b in bytes {
-                        let _ = write!(std::io::stderr(), " {b:02x}");
-                    }
-                    let _ = writeln!(std::io::stderr());
-                }
             }
             if bt_exception_code() == Some(exc_code) {
                 let at = nt_syscalls::find_image_for_addr(exc_addr)
@@ -1236,7 +1184,6 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
         }
     }
 
-    let r = &uc.uc_mcontext.gregs;
     let main_base = MAIN_IMAGE_BASE.load(Ordering::Relaxed);
     let rel = rip.wrapping_sub(main_base);
     let pid = unsafe { runtime::getpid() };
@@ -1244,175 +1191,8 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
         std::io::stderr(),
         "\n[gbexec] CRASH pid={pid} sig={sig} CS=0x{cs:x} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
     );
-    if sig == SIGSEGV
-        && cr2 >= 0x10000
-        && let Ok(maps) = std::fs::read_to_string("/proc/self/maps")
-    {
-        let mut prev: Option<&str> = None;
-        for line in maps.lines() {
-            if let Some(range) = line.split_whitespace().next()
-                && let Some((s_hex, e_hex)) = range.split_once('-')
-                && let (Ok(s), Ok(e)) = (
-                    u64::from_str_radix(s_hex, 16),
-                    u64::from_str_radix(e_hex, 16),
-                )
-            {
-                if cr2 >= s && cr2 < e {
-                    let _ = writeln!(std::io::stderr(), "  CR2-vma: {line}");
-                    break;
-                }
-                if s > cr2 {
-                    if let Some(p) = prev {
-                        let _ = writeln!(std::io::stderr(), "  CR2-unmapped prev: {p}");
-                    }
-                    let _ = writeln!(std::io::stderr(), "  CR2-unmapped next: {line}");
-                    break;
-                }
-                prev = Some(line);
-            }
-        }
-    }
-    let _ = writeln!(
-        std::io::stderr(),
-        "  RAX=0x{:016x} RCX=0x{:016x} RDX=0x{:016x} RBX=0x{:016x}",
-        r[REG_RAX] as u64,
-        r[REG_RCX] as u64,
-        r[REG_RDX] as u64,
-        r[REG_RBX] as u64
-    );
-    let _ = writeln!(
-        std::io::stderr(),
-        "  R8 =0x{:016x} R9 =0x{:016x} R10=0x{:016x} RSP=0x{:016x}",
-        r[REG_R8] as u64,
-        r[REG_R9] as u64,
-        r[REG_R10] as u64,
-        rsp
-    );
-    let _ = writeln!(
-        std::io::stderr(),
-        "  RBP=0x{:016x} RSI=0x{:016x} RDI=0x{:016x}",
-        r[REG_RBP] as u64,
-        r[REG_RSI] as u64,
-        r[REG_RDI] as u64
-    );
-    if let Some((mname, start, sz)) = nt_syscalls::find_image_for_addr(rip) {
-        let rva = rip - start;
-        let _ = writeln!(
-            std::io::stderr(),
-            "  nt-module: '{mname}' base=0x{start:x} RVA=0x{rva:x}"
-        );
-        let avail = (start + sz - rip).min(16) as usize;
-        let bytes = unsafe { core::slice::from_raw_parts(rip as *const u8, avail) };
-        let _ = write!(std::io::stderr(), "  code @RIP:");
-        for b in bytes {
-            let _ = write!(std::io::stderr(), " {b:02x}");
-        }
-        let _ = writeln!(std::io::stderr());
-    }
-    if let Ok(st) = LOADER.try_lock() {
-        for m in &st.modules {
-            let start = m.base as u64;
-            let end = start + m.meta.size_of_image as u64;
-            if rip >= start && rip < end {
-                let rva = rip - start;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "  module: '{}' base=0x{start:x} RVA=0x{rva:x}",
-                    m.name
-                );
-                let avail = (end - rip).min(16) as usize;
-                let bytes = unsafe { core::slice::from_raw_parts(rip as *const u8, avail) };
-                let _ = write!(std::io::stderr(), "  code @RIP:");
-                for b in bytes {
-                    let _ = write!(std::io::stderr(), " {b:02x}");
-                }
-                let _ = writeln!(std::io::stderr());
-            }
-        }
-        if cs == 0x23 {
-            let rdi = r[REG_RDI] as u64;
-            if rdi > 0x10000 && rdi < 0xF000_0000 {
-                let p = rdi as *const u32;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "  [RDI..+24]: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
-                    unsafe { *p },
-                    unsafe { *p.add(1) },
-                    unsafe { *p.add(2) },
-                    unsafe { *p.add(3) },
-                    unsafe { *p.add(4) },
-                    unsafe { *p.add(5) },
-                );
-            }
-            let _ = write!(std::io::stderr(), "  ebp-bt:");
-            let mut bp = r[REG_RBP] as u32;
-            for _ in 0..16 {
-                if bp < 0x10000 || (bp & 3) != 0 || bp > 0xF000_0000 {
-                    break;
-                }
-                let next_bp = unsafe { *(bp as usize as *const u32) };
-                let ret_ip = unsafe { *((bp as usize + 4) as *const u32) } as u64;
-                if let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(ret_ip) {
-                    let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
-                    let _ = write!(std::io::stderr(), " -> {}+0x{:x}", short, ret_ip - start);
-                } else {
-                    let _ = write!(std::io::stderr(), " -> 0x{ret_ip:x}");
-                }
-                if next_bp <= bp {
-                    break;
-                }
-                bp = next_bp;
-            }
-            let _ = writeln!(std::io::stderr());
-            let _ = write!(std::io::stderr(), "  stack:");
-            let sp32 = rsp as *const u32;
-            for i in 0..48usize {
-                let val = unsafe { *sp32.add(i) } as u64;
-                if let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(val) {
-                    let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
-                    let _ = write!(
-                        std::io::stderr(),
-                        " [+0x{:x}={} +0x{:x}]",
-                        i * 4,
-                        short,
-                        val - start
-                    );
-                }
-            }
-        } else {
-            let sp = rsp as *const u64;
-            for i in 0..32usize {
-                let val = unsafe { *sp.add(i) };
-                let mut matched = false;
-                for m in &st.modules {
-                    let start = m.base as u64;
-                    let end = start + m.meta.size_of_image as u64;
-                    if val >= start && val < end {
-                        let _ = write!(
-                            std::io::stderr(),
-                            " [+0x{:x}={} +0x{:x}]",
-                            i * 8,
-                            m.name,
-                            val - start
-                        );
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched && let Some((mname, start, _)) = nt_syscalls::find_image_for_addr(val) {
-                    let short = mname.rsplit(['/', '\\']).next().unwrap_or(&mname);
-                    let _ = write!(
-                        std::io::stderr(),
-                        " [+0x{:x}={} +0x{:x}]",
-                        i * 8,
-                        short,
-                        val - start
-                    );
-                }
-            }
-        }
-        let _ = writeln!(std::io::stderr());
-    }
+    // The fault may have been caused by an unmapped instruction, stack
+    // or data page. Never dereference those addresses for diagnostics.
     unsafe { _exit(128 + sig) };
 }
 
