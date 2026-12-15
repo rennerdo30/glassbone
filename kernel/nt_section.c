@@ -1682,6 +1682,11 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 
 	mapped = gb_sec_vm_mmap_for(target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
+	if (unlikely(gb_trace_session) && ((sec->alloc_attrs & 0x00200000U) ||
+					   (target_mm != current->mm && !sec->is_file_backed)))
+		pr_info_ratelimited("glassbone[session]: shared section pid=%d target=%u attrs=%x map=%u fixed=%u size=%llu offset=%llu prot=%x\n",
+				    task_tgid_vnr(current), target_tgid, sec->alloc_attrs,
+				    !IS_ERR_VALUE(mapped), !!req_base, (u64)aligned_len, (u64)aligned_off, win_prot);
 	fput(f);
 
 	if (IS_ERR_VALUE(mapped)) {
@@ -2343,6 +2348,11 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	mapped = gb_sec_vm_mmap_for(target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
+	if (unlikely(gb_trace_session) && ((sec->alloc_attrs & 0x00200000U) ||
+					   (target_mm != current->mm && !sec->is_file_backed)))
+		pr_info_ratelimited("glassbone[session]: shared section pid=%d target=%u attrs=%x map=%u fixed=%u size=%llu offset=%llu prot=%x\n",
+				    task_tgid_vnr(current), target_tgid, sec->alloc_attrs,
+				    !IS_ERR_VALUE(mapped), !!req_base, (u64)aligned_len, (u64)aligned_off, win_prot);
 	fput(f);
 
 	if (IS_ERR_VALUE(mapped)) {
@@ -2627,136 +2637,364 @@ NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a)
 	return (in1 && in1 == in2) ? STATUS_SUCCESS : GB_STATUS_NOT_SAME_DEVICE;
 }
 
-/*
- * NtQueryVirtualMemory(HANDLE ProcessHandle, PVOID BaseAddress, ULONG Class,
- *                      PVOID Buffer, SIZE_T Length, PSIZE_T ReturnLength)
- * Serves MemoryBasicInformation (0), MemoryMappedFilenameInformation (2), and
- * MemoryRegionInformation (3) for views mapped by glassbone.ko; returns
- * STATUS_NOT_MAPPED_VIEW for all other regions so gbexec handles private VM
- * and loader-managed executable mappings.
+/* NtQueryVirtualMemory. The handle selects one live, pinned address space.
+ * Capture only kernel-owned metadata while locked, then publish to the caller
+ * after dropping all VM, object and process references.
  */
-NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
-{
-	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
-	u64 query_addr = a[1];
-	u32 info_class = (u32)a[2];
-	u64 out_ptr = a[3];
-	u64 out_len = a[4];
-	u64 ret_ptr = a[5];
-	struct mm_struct *target_mm = NULL;
-	struct task_struct *target_task = NULL;
-	u32 tgid = 0;
-	struct gb_sec_view *v;
-	u64 v_base = 0, v_size = 0;
-	u32 v_prot = GB_PAGE_READWRITE;
-	char nt_path[GLASSBONE_MAX_WIN_PATH];
-	bool found = false, image = false;
-	bool private = false;
-	NTSTATUS st;
+#define GB_VM_USER_END       0x00007fffffff0000ULL /* SystemBasicInformation + 1 */
+#define GB_VM_INVALID_ADDRESS ((NTSTATUS)0xc0000141L)
+#define GB_REGION_PRIVATE    0x001U
+#define GB_REGION_FILE       0x002U
+#define GB_REGION_IMAGE      0x004U
+#define GB_REGION_PAGEFILE   0x008U
+#define GB_REGION_PLACEHOLDER 0x100U
 
-	nt_path[0] = '\0';
-	if (!out_ptr)
-		return STATUS_INVALID_PARAMETER;
-	if (info_class != 0 && info_class != 2 && info_class != 3)
-		return GB_STATUS_NOT_MAPPED_VIEW;
-	st = gb_sec_resolve_process_target(proc_h, GB_SEC_PROCESS_QUERY,
-					    &target_mm, &target_task, &tgid);
-	if (!NT_SUCCESS(st))
-		return st;
+struct gb_sec_vm_query {
+	struct gb_registered_image_info info;
+	u64 commit;
+	u32 region_type;
+	u32 image_flags;
+};
+
+struct gb_sec_vm_region {
+	u64 base;
+	u32 protect, type;
+	u64 size, commit, partition, node;
+};
+
+static_assert(sizeof(struct gb_sec_vm_region) == 48);
+
+static u32 gb_sec_current_protect(const struct vm_area_struct *vma)
+{
+	vm_flags_t flags = vma->vm_flags;
+	bool exec = flags & VM_EXEC;
+
+	if (flags & VM_WRITE) {
+		if (vma->vm_file && !(flags & VM_MAYSHARE))
+			return exec ? GB_PAGE_EXECUTE_WRITECOPY : GB_PAGE_WRITECOPY;
+		return exec ? GB_PAGE_EXECUTE_READWRITE : GB_PAGE_READWRITE;
+	}
+	if (flags & VM_READ)
+		return exec ? GB_PAGE_EXECUTE_READ : GB_PAGE_READONLY;
+	return exec ? GB_PAGE_EXECUTE : GB_PAGE_NOACCESS;
+}
+
+/* Save the backing file, not a pointer to a view that unmap can free.
+ * An anonymous VMA has no such identity. It must be queried live even
+ * if a driver allocation at the same address was recorded previously.
+ */
+static struct file *gb_sec_query_view(struct mm_struct *mm, u32 tgid, u64 page,
+				      struct gb_sec_vm_query *q, u64 *offset)
+{
+	struct gb_registered_image_info *info = &q->info;
+	struct gb_sec_view *v;
+	struct file *file = NULL;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry(v, &gb_sec_views, node) {
-		if (!v->placeholder && v->mm == target_mm && v->tgid == tgid &&
-		    query_addr >= v->base && query_addr - v->base < v->size) {
-			private = !v->sec;
-			v_base = v->base;
-			v_size = v->size;
-			v_prot = v->win_prot;
-			image = v->sec && v->sec->image_source;
-			if (v->sec && v->sec->file_nt_path[0])
-				strscpy(nt_path, v->sec->file_nt_path, sizeof(nt_path));
-			found = true;
+	list_for_each_entry_reverse(v, &gb_sec_views, node) {
+		if (v->mm != mm || v->tgid != tgid || page < v->base ||
+		    page - v->base >= v->size || (!v->sec && !v->placeholder))
+			continue;
+		file = v->placeholder ?: v->sec->file;
+		if (!file)
 			break;
+		get_file(file);
+		*offset = v->offset;
+		info->base = v->base;
+		info->size = v->size;
+		info->basic.AllocationProtect = v->win_prot;
+		if (v->placeholder) {
+			info->basic.Type = MEM_PRIVATE;
+			q->region_type = GB_REGION_PRIVATE | GB_REGION_PLACEHOLDER;
+		} else {
+			strscpy(info->path, v->sec->file_nt_path, sizeof(info->path));
+			if (v->sec->image_source) {
+				info->basic.Type = MEM_IMAGE;
+				q->region_type = GB_REGION_IMAGE;
+				q->image_flags = 2; /* ImageNotExecutable for read-only SEC_IMAGE */
+			} else {
+				info->basic.Type = MEM_MAPPED;
+				q->region_type = v->sec->is_file_backed ?
+					GB_REGION_FILE : GB_REGION_PAGEFILE;
+			}
 		}
+		break;
 	}
 	mutex_unlock(&gb_sec_lock);
-	gb_sec_release_process_target(target_mm, target_task);
+	return file;
+}
 
-	if (!found)
-		return GB_STATUS_NOT_MAPPED_VIEW;
+/* mmap_read_lock held. mprotect can split a live view. Check continuity,
+ * exact file and page offset across all pieces before using a saved name,
+ * type or allocation extent. Shared pages do not incur private commit.
+ */
+static bool gb_sec_query_span(struct mm_struct *mm, struct gb_sec_vm_query *q,
+			      struct file *file, u64 offset)
+{
+	u64 pos = q->info.base, end = pos + q->info.size;
+	bool placeholder = q->region_type & GB_REGION_PLACEHOLDER;
+	u64 commit = 0;
 
-	if (info_class == 2) {
-		int chars;
-		u64 need;
-		u8 hdr[16];
-		u16 wbuf[GLASSBONE_MAX_WIN_PATH];
-		u16 blen, mlen;
-		u64 sptr;
+	while (pos < end) {
+		struct vm_area_struct *vma = find_vma(mm, pos);
+		u64 next;
 
-		if (!nt_path[0])
-			return STATUS_FILE_INVALID;
-		chars = utf8s_to_utf16s(nt_path, strlen(nt_path), UTF16_LITTLE_ENDIAN,
-					(wchar_t *)wbuf, ARRAY_SIZE(wbuf) - 1);
-		if (chars < 0)
-			return STATUS_FILE_INVALID;
-		need = 16ULL + (u64)(chars + 1) * 2ULL;
-		if (ret_ptr &&
-		    copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
-			return STATUS_ACCESS_VIOLATION;
-		if (out_len < need)
-			return STATUS_BUFFER_OVERFLOW;
+		if (!vma || vma->vm_start > pos || vma->vm_file != file)
+			return false;
+		if (file && vma->vm_pgoff + ((pos - vma->vm_start) >> PAGE_SHIFT) !=
+		    ((offset + pos - q->info.base) >> PAGE_SHIFT))
+			return false;
+		if (placeholder && (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED)))
+			return false;
+		next = min_t(u64, end, vma->vm_end);
+		if (!placeholder && !(vma->vm_flags & VM_MAYSHARE) &&
+		    (vma->vm_flags & (VM_WRITE | VM_ACCOUNT)))
+			commit += next - pos;
+		pos = next;
+	}
+	q->commit = commit;
+	return true;
+}
 
-		blen = (u16)(chars * 2);
-		mlen = (u16)((chars + 1) * 2);
-		sptr = out_ptr + 16ULL;
-		memset(hdr, 0, sizeof(hdr));
-		memcpy(hdr + 0, &blen, 2);
-		memcpy(hdr + 2, &mlen, 2);
-		memcpy(hdr + 8, &sptr, 8);
-		wbuf[chars] = 0;
-		if (copy_to_user((void __user *)(uintptr_t)out_ptr, hdr, sizeof(hdr)) ||
-		    copy_to_user((void __user *)(uintptr_t)sptr, wbuf, (chars + 1) * 2))
-			return STATUS_ACCESS_VIOLATION;
+static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cls,
+				struct gb_sec_vm_query *q)
+{
+	struct gb_registered_image_info *info = &q->info;
+	MEMORY_BASIC_INFORMATION *basic = &info->basic;
+	struct mm_struct *mm = target->mm;
+	u64 page = addr & PAGE_MASK, offset = 0;
+	struct vm_area_struct *vma;
+	struct file *file;
+	bool saved;
+
+	/* The main PE has a separately validated registration with an unmap
+	 * notifier. VM_EXEC by itself never grants image identity.
+	 */
+	if (gb_nt_query_registered_image(target->task, mm, addr, info)) {
+		q->region_type = GB_REGION_IMAGE;
+		if (cls == 3 || cls == 7) {
+			mmap_read_lock(mm);
+			saved = gb_sec_query_span(mm, q, NULL, 0);
+			mmap_read_unlock(mm);
+			if (!saved)
+				return STATUS_INVALID_PARAMETER;
+		}
 		return STATUS_SUCCESS;
 	}
 
-	{
-		u64 need = 48;
-		u8 buf[48];
+	file = gb_sec_query_view(mm, task_tgid_vnr(target->task), page, q, &offset);
+	mmap_read_lock(mm);
+	vma = find_vma(mm, page);
+	saved = file && gb_sec_query_span(mm, q, file, offset);
+	if (!saved)
+		memset(q, 0, sizeof(*q));
+	basic->BaseAddress = (PVOID)page;
+	if (!vma || vma->vm_start > page) {
+		u64 next = vma ? min_t(u64, vma->vm_start, GB_VM_USER_END) : GB_VM_USER_END;
 
-		if (ret_ptr &&
-		    copy_to_user((void __user *)(uintptr_t)ret_ptr, &need, sizeof(need)))
-			return STATUS_ACCESS_VIOLATION;
-		if (out_len < sizeof(buf))
-			return STATUS_INFO_LENGTH_MISMATCH;
-
-		memset(buf, 0, sizeof(buf));
-		if (info_class == 0) {
-			/* MEMORY_BASIC_INFORMATION */
-			u64 page_base = query_addr & PAGE_MASK;
-			u64 rem = (v_base + v_size) - page_base;
-			u32 state = 0x1000U;   /* MEM_COMMIT */
-			u32 mtype = image ? MEM_IMAGE : (private ? MEM_PRIVATE : MEM_MAPPED);
-
-			memcpy(buf + 0, &page_base, 8);
-			memcpy(buf + 8, &v_base, 8);
-			memcpy(buf + 16, &v_prot, 4);
-			memcpy(buf + 24, &rem, 8);
-			memcpy(buf + 32, &state, 4);
-			memcpy(buf + 36, &v_prot, 4);
-			memcpy(buf + 40, &mtype, 4);
-		} else {
-			/* MEMORY_REGION_INFORMATION (class 3) */
-			u32 rtype = image ? 0x04U : (private ? 0x01U : 0x02U);
-
-			memcpy(buf + 0, &v_base, 8);
-			memcpy(buf + 8, &v_prot, 4);
-			memcpy(buf + 12, &rtype, 4);
-			memcpy(buf + 16, &v_size, 8);
-			memcpy(buf + 24, &v_size, 8);
+		basic->RegionSize = next - page;
+		basic->State = MEM_FREE;
+		basic->Protect = GB_PAGE_NOACCESS;
+	} else {
+		if (!saved) {
+			/* No NT allocation history is available for raw VMAs. The
+			 * current VMA is the only verified extent and protection.
+			 * Never turn a host pathname into an NT mapped filename.
+			 */
+			info->base = vma->vm_start;
+			info->size = min_t(u64, vma->vm_end, GB_VM_USER_END) - info->base;
+			basic->AllocationProtect = gb_sec_current_protect(vma);
+			if (vma->vm_file) {
+				basic->Type = MEM_MAPPED;
+				q->region_type = GB_REGION_FILE;
+				if (!(vma->vm_flags & VM_MAYSHARE) &&
+				    (vma->vm_flags & (VM_WRITE | VM_ACCOUNT)))
+					q->commit = info->size;
+			} else {
+				basic->Type = MEM_PRIVATE;
+				q->region_type = GB_REGION_PRIVATE;
+				q->commit = info->size;
+			}
 		}
-		return copy_to_user((void __user *)(uintptr_t)out_ptr, buf, sizeof(buf)) ?
-			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		basic->AllocationBase = (PVOID)info->base;
+		basic->RegionSize = min_t(u64, vma->vm_end, info->base + info->size) - page;
+		if (q->region_type & GB_REGION_PLACEHOLDER) {
+			basic->State = MEM_RESERVE;
+		} else {
+			basic->State = MEM_COMMIT;
+			basic->Protect = gb_sec_current_protect(vma);
+		}
+	}
+	mmap_read_unlock(mm);
+	if (file)
+		fput(file);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_sec_query_process(HANDLE handle, u64 addr, u32 cls, struct gb_sec_vm_query *q)
+{
+	struct gb_ps_vm_target target;
+	ACCESS_MASK grant = 0;
+	PVOID proc;
+	NTSTATUS st;
+
+	if (handle == (HANDLE)(LONG_PTR)-1 || handle == (HANDLE)(uintptr_t)0xffffffffULL) {
+		proc = gb_ps_current_process();
+		if (!proc || proc != gb_ps_thread_process(gb_ps_current_thread()) ||
+		    !gb_ps_reference(proc))
+			return STATUS_ACCESS_DENIED;
+	} else {
+		if (!handle || gb_ob_is_kernel_handle(handle))
+			return STATUS_INVALID_HANDLE;
+		st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &proc, &grant);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!(grant & GB_SEC_PROCESS_QUERY)) {
+			st = STATUS_ACCESS_DENIED;
+			goto out;
+		}
+	}
+	st = gb_ps_get_vm_target(proc, &target);
+	if (NT_SUCCESS(st)) {
+		st = gb_sec_query_mm(&target, addr, cls, q);
+		if (READ_ONCE(target.task->mm) != target.mm || (READ_ONCE(target.task->flags) & PF_EXITING))
+			st = STATUS_PROCESS_IS_TERMINATING;
+		gb_ps_put_vm_target(&target);
+	}
+out:
+	gb_ps_dereference(proc);
+	return st;
+}
+
+static NTSTATUS gb_sec_query_return(const u64 *a, const void *data, u64 bytes, NTSTATUS short_st)
+{
+	if (a[5] && copy_to_user((void __user *)(uintptr_t)a[5], &bytes, sizeof(bytes)))
+		return STATUS_ACCESS_VIOLATION;
+	if (a[4] < bytes)
+		return short_st;
+	return copy_to_user((void __user *)(uintptr_t)a[3], data, bytes) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static noinline NTSTATUS gb_sec_query_name(const u64 *a, const char *path)
+{
+	struct {
+		UNICODE_STRING name;
+		WCHAR chars[GLASSBONE_MAX_WIN_PATH];
+	} result = { };
+	int n;
+
+	if (!path[0])
+		return STATUS_FILE_INVALID;
+	n = utf8s_to_utf16s(path, strlen(path), UTF16_LITTLE_ENDIAN,
+			    (wchar_t *)result.chars, ARRAY_SIZE(result.chars) - 1);
+	if (n <= 0)
+		return STATUS_FILE_INVALID;
+	result.name.Length = n * sizeof(WCHAR);
+	result.name.MaximumLength = result.name.Length + sizeof(WCHAR);
+	result.name.Buffer = (WCHAR *)(uintptr_t)(a[3] + sizeof(result.name));
+	return gb_sec_query_return(a, &result, sizeof(result.name) + result.name.MaximumLength,
+					   a[4] < sizeof(result.name) ? STATUS_INFO_LENGTH_MISMATCH :
+					   STATUS_BUFFER_OVERFLOW);
+}
+
+NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
+{
+	struct gb_sec_vm_query q = { };
+	u32 cls = (u32)a[2];
+	NTSTATUS st;
+
+	/* Fixed-size information classes reject short requests without
+	 * publishing ReturnLength. The filename class reports its requirement.
+	 */
+	switch (cls) {
+	case 0:
+		if (a[4] < sizeof(q.info.basic))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	case 2:
+		break;
+	case 3:
+	case 6:
+	case 14:
+		if (a[4] < 24)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	case 7:
+		if (a[4] < 32)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	default:
+		return STATUS_INVALID_INFO_CLASS;
+	}
+	if (a[1] >= min_t(u64, TASK_SIZE_MAX, GB_VM_USER_END))
+		return STATUS_INVALID_PARAMETER;
+	st = gb_sec_query_process((HANDLE)(uintptr_t)a[0], a[1], cls, &q);
+	if (!NT_SUCCESS(st))
+		return st;
+	switch (cls) {
+	case 0: /* MemoryBasicInformation */
+		return gb_sec_query_return(a, &q.info.basic, sizeof(q.info.basic),
+					   STATUS_INFO_LENGTH_MISMATCH);
+	case 2: /* MemoryMappedFilenameInformation */
+		if (q.info.basic.State == MEM_FREE || q.info.basic.Type == MEM_PRIVATE)
+			return GB_VM_INVALID_ADDRESS;
+		return gb_sec_query_name(a, q.info.path);
+	case 3: /* MemoryRegionInformation */
+	case 7: { /* MemoryRegionInformationEx */
+		struct gb_sec_vm_region region = {
+			.base = q.info.base, .protect = q.info.basic.AllocationProtect,
+			.type = cls == 3 ? q.info.basic.Type : q.region_type,
+			.size = q.info.size, .commit = q.commit,
+		};
+		u64 bytes = min_t(u64, sizeof(region), a[4] & ~7ULL);
+
+		if (q.info.basic.State == MEM_FREE)
+			return GB_VM_INVALID_ADDRESS;
+		if (cls == 3 && q.region_type == GB_REGION_PAGEFILE)
+			region.type = 0x08000000U; /* Legacy mapped pagefile */
+		/* Class 3 accepts the prefix through RegionSize. Both classes
+		 * append whole fields as space permits, up through NodePreference.
+		 */
+		bytes = max_t(u64, bytes, cls == 3 ? 24 : 32);
+		return gb_sec_query_return(a, &region, bytes, STATUS_INFO_LENGTH_MISMATCH);
+	}
+	case 6: { /* MemoryImageInformation */
+		struct {
+			u64 base, size;
+			u32 flags, pad;
+		} image = { q.info.base, q.info.size, q.image_flags, 0 };
+
+		if (q.info.basic.State == MEM_FREE)
+			return GB_VM_INVALID_ADDRESS;
+		if (q.info.basic.Type != MEM_IMAGE)
+			memset(&image, 0, sizeof(image));
+		return gb_sec_query_return(a, &image, sizeof(image), STATUS_INFO_LENGTH_MISMATCH);
+	}
+	case 14: { /* MemoryImageExtensionInformation, x64 since 24H2 */
+		struct {
+			u32 type, flags;
+			u64 relative_base, size;
+		} extension = { };
+
+		/* https://ntdoc.m417z.com/memory_image_extension_information
+		 * Query the extension installed with the mapping. Glassbone does
+		 * not currently append a CFG/SCP extension, so a validated image
+		 * reports an empty relative extent, consistent with class 6.
+		 */
+		if (copy_from_user(&extension, u64_to_user_ptr(a[3]), 8))
+			return STATUS_ACCESS_VIOLATION;
+		if (!a[1] || extension.flags)
+			return STATUS_INVALID_PARAMETER;
+		if (q.info.basic.Type != MEM_IMAGE)
+			return GB_VM_INVALID_ADDRESS;
+		if (extension.type)
+			return extension.type == 1 ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+		return gb_sec_query_return(a, &extension, sizeof(extension),
+					   STATUS_INFO_LENGTH_MISMATCH);
+	}
+	default:
+		return STATUS_INVALID_INFO_CLASS;
 	}
 }
 

@@ -136,6 +136,16 @@ struct gb_register_process {
 	char  command_line[GLASSBONE_MAX_WIN_PATH];
 };
 
+/* A further loader-mapped PE in the registered caller's own address space.
+ * The kernel validates the mapped image. The name is display metadata only.
+ */
+struct gb_register_image {
+	__u64 image_base;
+	__u32 image_size;
+	__u32 flags; /* reserved, must be zero */
+	char  image_path[GLASSBONE_MAX_WIN_PATH];
+};
+
 /*
  * A set of real Windows kernel images loaded together, the way MmLoadSystemImage loads
  * an image and its import closure: all images are mapped first, then every import is
@@ -401,5 +411,6 @@ struct gb_input_event {
 #define GLASSBONE_IOC_GET_FB_INFO         _IOR(GLASSBONE_IOC_MAGIC,  14, struct gb_fb_info)
 #define GLASSBONE_IOC_INJECT_INPUT        _IOWR(GLASSBONE_IOC_MAGIC, 15, struct gb_input_event)
 #define GLASSBONE_IOC_REGISTER_WDDM_GPU   _IO(GLASSBONE_IOC_MAGIC,   16)
+#define GLASSBONE_IOC_REGISTER_IMAGE      _IOW(GLASSBONE_IOC_MAGIC,  17, struct gb_register_image)
 
 #endif /* _GLASSBONE_UAPI_H */

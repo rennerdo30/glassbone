@@ -966,24 +966,48 @@ fn mark_vm_decommitted(base: usize, len: usize) {
 
 /// Look up tracked Windows `NtAllocateVirtualMemory` reservation containing `addr`.
 /// Returns `(alloc_base, alloc_len, alloc_prot, is_committed_at_addr, state_run_end)`.
-pub fn lookup_vm_reservation(addr: usize) -> Option<(usize, usize, u32, bool, usize)> {
+#[derive(Clone, Copy, Debug)]
+pub struct ReservationInfo {
+    pub base: usize,
+    pub len: usize,
+    pub allocation_protect: u32,
+    pub committed: bool,
+    pub run_end: usize,
+    pub commit_charge: usize,
+}
+
+/// A reservation can span several host VMAs with different protections.
+/// The committed intervals are disjoint and clipped on split or release.
+pub fn reservation_info(addr: usize) -> Option<ReservationInfo> {
     let g = VM_RESERVATIONS.lock().ok()?;
-    let m = g.as_ref()?;
-    for (&s, r) in m.iter() {
-        let e = s.saturating_add(r.len);
-        if addr >= s && addr < e {
-            for &(cs, ce) in &r.committed {
-                if addr >= cs && addr < ce {
-                    return Some((s, r.len, r.alloc_prot, true, ce.min(e)));
-                }
-                if cs > addr {
-                    return Some((s, r.len, r.alloc_prot, false, cs.min(e)));
-                }
-            }
-            return Some((s, r.len, r.alloc_prot, false, e));
+    let map = g.as_ref()?;
+    let (&base, r) = map.iter().find(|&(&s, r)| addr >= s && addr - s < r.len)?;
+    let end = base.checked_add(r.len)?;
+    let mut info = ReservationInfo {
+        base,
+        len: r.len,
+        allocation_protect: r.alloc_prot,
+        committed: false,
+        run_end: end,
+        commit_charge: 0,
+    };
+    for &(lo, hi) in &r.committed {
+        let lo = lo.max(base);
+        let hi = hi.min(end);
+        info.commit_charge += hi.saturating_sub(lo);
+        if addr >= lo && addr < hi {
+            info.committed = true;
+            info.run_end = hi;
+        } else if addr < lo {
+            info.run_end = info.run_end.min(lo);
         }
     }
-    None
+    Some(info)
+}
+
+pub fn lookup_vm_reservation(addr: usize) -> Option<(usize, usize, u32, bool, usize)> {
+    let r = reservation_info(addr)?;
+    Some((r.base, r.len, r.allocation_protect, r.committed, r.run_end))
 }
 
 /// Find and reserve an aligned free region `[cand, cand + len)` strictly inside `[lo, hi]`
@@ -1713,7 +1737,9 @@ mod vm_tests {
             lookup_vm_reservation(base),
             Some((base, 0x4_0000, 0x04, false, base + 0x4_0000))
         );
+        assert_eq!(reservation_info(base).unwrap().commit_charge, 0);
         mark_vm_committed(base + 0x1_0000, 0x1_0000);
+        assert_eq!(reservation_info(base).unwrap().commit_charge, 0x1_0000);
         assert_eq!(
             lookup_vm_reservation(base),
             Some((base, 0x4_0000, 0x04, false, base + 0x1_0000))

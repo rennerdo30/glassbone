@@ -366,6 +366,12 @@ pub const GLASSBONE_IOC_INJECT_INPUT: u64 = ioc(
 );
 
 pub const GLASSBONE_IOC_REGISTER_WDDM_GPU: u64 = ioc(0, b'G', 16, 0);
+pub const GLASSBONE_IOC_REGISTER_IMAGE: u64 = ioc(
+    IOC_WRITE,
+    b'G',
+    17,
+    core::mem::size_of::<GbRegisterImage>(),
+);
 
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
@@ -476,6 +482,15 @@ pub const GB_PROC_FLAG_HAS_SESSION: u32 = 0x0000_0002;
 pub const GB_PROC_FLAG_START_SUSPENDED: u32 = 0x04;
 pub const GB_PROC_SESSION_SHIFT: u32 = 16;
 pub const GB_PROC_SESSION_MASK: u32 = 0xFF;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbRegisterImage {
+    pub image_base: u64,
+    pub image_size: u32,
+    pub flags: u32,
+    pub image_path: [u8; GLASSBONE_MAX_WIN_PATH],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -697,6 +712,9 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbDeviceIoctl>(), 168);
         assert_eq!(core::mem::size_of::<GbNtSyscall>(), 96);
         assert_eq!(core::mem::size_of::<GbRegisterProcess>(), 1056);
+        assert_eq!(core::mem::size_of::<GbRegisterImage>(), 528);
+        assert_eq!(core::mem::offset_of!(GbRegisterImage, image_path), 16);
+        assert_eq!(GLASSBONE_IOC_REGISTER_IMAGE, 0x42104711);
         assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);

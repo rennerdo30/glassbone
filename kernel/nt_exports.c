@@ -279,6 +279,8 @@ struct gb_win_proc {
 	struct list_head    list;
 	refcount_t          refs; /* registry, registration and outstanding image queries */
 	struct gb_image_watch *image;
+	struct rw_semaphore image_lock; /* protects loader_images and watch lifetimes */
+	struct list_head    loader_images;
 	pid_t               tgid;
 	struct task_struct *leader;
 	struct mm_struct   *registered_mm; /* identity only, paired with exec and leader lifetime */
@@ -350,12 +352,12 @@ static bool gb_win_proc_matches(const struct gb_win_proc *wp, struct task_struct
 }
 
 static struct gb_image_watch *gb_watch_main_image(struct gb_win_proc *wp);
-static void gb_unwatch_main_image(struct gb_image_watch *image);
+static void gb_unwatch_images(struct gb_win_proc *wp);
 
 static void gb_win_proc_put(struct gb_win_proc *wp)
 {
 	if (wp && refcount_dec_and_test(&wp->refs)) {
-		gb_unwatch_main_image(wp->image);
+		gb_unwatch_images(wp);
 		kfree(wp);
 	}
 }
@@ -433,6 +435,8 @@ int gb_nt_register_process(const struct gb_register_process *req)
 		sizeof(wp->image_basename));
 
 	/* Raw clients may legitimately register without an inspectable PE. */
+	init_rwsem(&wp->image_lock);
+	INIT_LIST_HEAD(&wp->loader_images);
 	wp->image = gb_watch_main_image(wp);
 	refcount_set(&wp->refs, 2);
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
@@ -5519,18 +5523,25 @@ static ULONG gb_vm_flags_to_nt_protect(vm_flags_t vm_flags)
 	return NT_PAGE_NOACCESS;
 }
 
-/* The loader's main image is private anonymous memory with separate Linux
+/* The loader's PE mappings are private anonymous memory with separate Linux
  * protections for each section. Neither a Linux executable VMA nor a
  * userspace registration alone establishes MEM_IMAGE. Remember only a
  * validated PE layout and retire it on any unmap, including MAP_FIXED and
  * mremap. A later mapping at the same address is a different allocation.
  */
 #ifdef CONFIG_MMU_NOTIFIER
+#define GB_MAX_LOADER_IMAGES 1024U
+#define GB_MAX_LOADER_HEADER_BYTES SZ_4M
+
 struct gb_image_span {
 	u32 start, end; /* page ranges relative to the image, end exclusive */
 };
 
 struct gb_image_watch {
+	struct list_head node;
+	unsigned long base;
+	u32 size;
+	char path[GLASSBONE_MAX_WIN_PATH];
 	struct mmu_interval_notifier interval;
 	struct work_struct release;
 	spinlock_t release_lock;
@@ -5579,7 +5590,7 @@ static const struct mmu_interval_notifier_ops gb_image_watch_ops = {
 	.invalidate = gb_image_invalidate,
 };
 
-static void gb_unwatch_main_image(struct gb_image_watch *image)
+static void gb_unwatch_image(struct gb_image_watch *image)
 {
 	if (image) {
 		unsigned long flags;
@@ -5596,6 +5607,18 @@ static void gb_unwatch_main_image(struct gb_image_watch *image)
 			mmu_interval_notifier_remove(&image->interval);
 		kvfree(image->header);
 		kfree(image);
+	}
+}
+
+static void gb_unwatch_images(struct gb_win_proc *wp)
+{
+	struct gb_image_watch *image, *tmp;
+
+	/* The last reference excludes all queries and registrations. */
+	gb_unwatch_image(wp->image);
+	list_for_each_entry_safe(image, tmp, &wp->loader_images, node) {
+		list_del(&image->node);
+		gb_unwatch_image(image);
 	}
 }
 
@@ -5651,7 +5674,7 @@ struct gb_image_prefix {
 	struct pe_file_header file;
 } __packed;
 
-static bool gb_image_layout(const struct gb_win_proc *wp, struct gb_image_watch *image,
+static bool gb_image_layout(struct mm_struct *mm, struct gb_image_watch *image,
 			    u32 nt, const struct gb_image_prefix *prefix)
 {
 	const struct pe_dos_header *dos = (const void *)image->header;
@@ -5659,7 +5682,7 @@ static bool gb_image_layout(const struct gb_win_proc *wp, struct gb_image_watch 
 	const u8 *optional = image->header + nt + sizeof(*prefix);
 	const struct pe_optional_header64 *opt = (const void *)optional;
 	const struct pe_section_header *rows = (const void *)(optional + file->SizeOfOptionalHeader);
-	bool pe32 = !!(wp->flags & GB_PROC_FLAG_WOW64);
+	bool pe32 = file->Machine == 0x14c;
 	u32 first_dir = pe32 ? 96 : 112, dirs, entry, i;
 	bool executable_entry = false;
 
@@ -5671,14 +5694,26 @@ static bool gb_image_layout(const struct gb_win_proc *wp, struct gb_image_watch 
 	    !(file->Characteristics & 2) || file->SizeOfOptionalHeader < first_dir ||
 	    file->Machine != (pe32 ? 0x14c : PE_MACHINE_AMD64) ||
 	    opt->Magic != (pe32 ? 0x10b : PE_OPT_MAGIC_PE32PLUS) ||
-	    opt->SizeOfImage != wp->image_size || opt->SizeOfHeaders < image->header_len ||
-	    opt->SizeOfHeaders > wp->image_size || !is_power_of_2(opt->SectionAlignment) ||
-	    opt->SectionAlignment < PAGE_SIZE || !IS_ALIGNED(wp->image_size, opt->SectionAlignment))
+	    (pe32 && image->base > (1ULL << 32) - image->size) ||
+	    opt->SizeOfImage != image->size || opt->SizeOfHeaders < image->header_len ||
+	    opt->SizeOfHeaders > image->size || !is_power_of_2(opt->SectionAlignment) ||
+	    opt->SectionAlignment < PAGE_SIZE || !IS_ALIGNED(image->size, opt->SectionAlignment) ||
+	    !is_power_of_2(opt->FileAlignment) || opt->FileAlignment < 512 ||
+	    opt->FileAlignment > SZ_64K || opt->FileAlignment > opt->SectionAlignment ||
+	    !IS_ALIGNED(opt->SizeOfHeaders, opt->FileAlignment))
 		return false;
 	memcpy(&dirs, optional + first_dir - 4, sizeof(dirs));
 	if (dirs > 16 || first_dir + dirs * sizeof(struct pe_data_directory) >
 	    file->SizeOfOptionalHeader)
 		return false;
+	for (i = 0; i < dirs; i++) {
+		const struct pe_data_directory *dir = (const void *)(optional + first_dir + i * 8);
+
+		/* The certificate table uses a file offset, not a mapped RVA. */
+		if (i != 4 && dir->Size && (dir->VirtualAddress >= image->size ||
+				      dir->Size > image->size - dir->VirtualAddress))
+			return false;
+	}
 	image->spans[0].end = PAGE_ALIGN(opt->SizeOfHeaders);
 	image->count = 1;
 	entry = opt->AddressOfEntryPoint;
@@ -5690,7 +5725,7 @@ static bool gb_image_layout(const struct gb_win_proc *wp, struct gb_image_watch 
 		if (!len)
 			continue;
 		if (!IS_ALIGNED(start, opt->SectionAlignment) || start < prev->end ||
-		    start >= wp->image_size || len > wp->image_size - start)
+		    start >= image->size || len > image->size - start)
 			return false;
 		if (start != prev->end) {
 			prev = &image->spans[image->count++];
@@ -5706,39 +5741,44 @@ static bool gb_image_layout(const struct gb_win_proc *wp, struct gb_image_watch 
 
 		if (!executable_entry)
 			return false;
-		vma = find_vma(wp->registered_mm, wp->image_base + entry);
-		if (!gb_image_vma(vma, wp->image_base + entry) || !(vma->vm_flags & VM_EXEC))
+		vma = find_vma(mm, image->base + entry);
+		if (!gb_image_vma(vma, image->base + entry) || !(vma->vm_flags & VM_EXEC))
 			return false;
 	}
 	return image->spans[image->count - 1].end > PAGE_ALIGN(opt->SizeOfHeaders);
 }
 
-static struct gb_image_watch *gb_watch_main_image(struct gb_win_proc *wp)
+static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned long base,
+					    u32 size, const char *path, bool primary)
 {
 	struct mm_struct *mm = wp->registered_mm;
-	unsigned long base = wp->image_base, end, pos;
+	unsigned long end, pos;
 	struct gb_image_watch *image;
 	struct pe_dos_header dos;
 	struct gb_image_prefix prefix;
+	int err;
 	u32 nt;
 	bool valid;
 
-	if (!mm || mm != current->mm || !wp->peb_addr || !wp->image_basename[0] ||
-	    !IS_ALIGNED(base, PAGE_SIZE) || base < SZ_64K || base >= TASK_SIZE_MAX ||
-	    wp->image_size < PAGE_SIZE || wp->image_size > SZ_1G ||
-	    wp->image_size > TASK_SIZE_MAX - base)
-		return NULL;
-	end = base + wp->image_size;
+	if (!mm || mm != current->mm || !IS_ALIGNED(base, PAGE_SIZE) ||
+	    base < SZ_64K || base >= TASK_SIZE_MAX || size < PAGE_SIZE ||
+	    size > SZ_1G || size > TASK_SIZE_MAX - base)
+		return ERR_PTR(-EINVAL);
+	end = base + size;
 	image = kzalloc(sizeof(*image), GFP_KERNEL_ACCOUNT);
 	if (!image)
-		return NULL;
+		return ERR_PTR(-ENOMEM);
+	image->base = base;
+	image->size = size;
+	strscpy(image->path, path, sizeof(image->path));
 	spin_lock_init(&image->release_lock);
 	INIT_WORK(&image->release, gb_image_release_mm);
-	if (mmu_interval_notifier_insert(&image->interval, mm, base, wp->image_size,
-					 &gb_image_watch_ops)) {
+	err = mmu_interval_notifier_insert(&image->interval, mm, base, size, &gb_image_watch_ops);
+	if (err) {
 		kfree(image);
-		return NULL;
+		return ERR_PTR(err);
 	}
+	err = -ENOEXEC;
 	mmap_read_lock(mm);
 	for (pos = base; pos < end;) {
 		struct vm_area_struct *vma = find_vma(mm, pos);
@@ -5751,23 +5791,26 @@ static struct gb_image_watch *gb_watch_main_image(struct gb_win_proc *wp)
 	    dos.e_magic != PE_DOS_SIGNATURE)
 		goto unlock;
 	nt = dos.e_lfanew;
-	if (nt < sizeof(dos) || nt > SZ_64K || nt > wp->image_size - sizeof(prefix) ||
+	if (nt < sizeof(dos) || nt > SZ_64K || nt > size - sizeof(prefix) ||
 	    !gb_image_header_bytes(mm, base + nt, &prefix, sizeof(prefix), false) ||
 	    prefix.signature != PE_NT_SIGNATURE || !prefix.file.NumberOfSections ||
+	    (primary && (prefix.file.Machine == 0x14c) != !!(wp->flags & GB_PROC_FLAG_WOW64)) ||
 	    prefix.file.NumberOfSections >= ARRAY_SIZE(image->spans))
 		goto unlock;
 	image->header_len = nt + sizeof(prefix) + prefix.file.SizeOfOptionalHeader +
 			    prefix.file.NumberOfSections * sizeof(struct pe_section_header);
-	if (image->header_len > wp->image_size || image->header_len > SZ_128K)
+	if (image->header_len > size || image->header_len > SZ_128K)
 		goto unlock;
 	mmap_read_unlock(mm);
 	image->header = kvmalloc(image->header_len, GFP_KERNEL_ACCOUNT);
-	if (!image->header)
+	if (!image->header) {
+		err = -ENOMEM;
 		goto fail;
+	}
 	mmap_read_lock(mm);
 	valid = !READ_ONCE(image->retired) &&
 		gb_image_header_bytes(mm, base, image->header, image->header_len, false) &&
-		gb_image_layout(wp, image, nt, &prefix);
+		gb_image_layout(mm, image, nt, &prefix);
 	mmap_read_unlock(mm);
 	if (valid)
 		return image;
@@ -5775,7 +5818,115 @@ static struct gb_image_watch *gb_watch_main_image(struct gb_win_proc *wp)
 unlock:
 	mmap_read_unlock(mm);
 fail:
-	gb_unwatch_main_image(image);
+	gb_unwatch_image(image);
+	return ERR_PTR(err);
+}
+
+static struct gb_image_watch *gb_watch_main_image(struct gb_win_proc *wp)
+{
+	struct gb_image_watch *image;
+
+	if (!wp->peb_addr || !wp->image_basename[0])
+		return NULL;
+	image = gb_watch_image(wp, wp->image_base, wp->image_size, wp->image_path, true);
+	return IS_ERR(image) ? NULL : image;
+}
+
+static struct gb_win_proc *gb_get_image_process(struct task_struct *task, struct mm_struct *mm)
+{
+	struct gb_win_proc *wp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+	if (gb_win_proc_matches(wp, task, mm))
+		refcount_inc(&wp->refs);
+	else
+		wp = NULL;
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	return wp;
+}
+
+static bool gb_image_overlaps(const struct gb_register_image *req, u64 base, u32 size)
+{
+	if (!size || !req->image_size)
+		return false;
+	return req->image_base >= base ? req->image_base - base < size :
+		base - req->image_base < req->image_size;
+}
+
+int gb_nt_register_image(const struct gb_register_image *req)
+{
+	struct gb_image_watch *image, *tmp;
+	struct gb_win_proc *wp;
+	unsigned long flags;
+	u32 count = 0, headers = 0;
+	int err = -EEXIST;
+
+	if (!req || req->flags || !req->image_path[0] ||
+	    !memchr(req->image_path, '\0', sizeof(req->image_path)))
+		return -EINVAL;
+	wp = gb_get_image_process(current, current->mm);
+	if (!wp)
+		return -EPERM;
+
+	/* One installation at a time bounds even outstanding allocations.
+	 * No registry spinlock across header capture or notifier removal.
+	 */
+	down_write(&wp->image_lock);
+	if (gb_image_overlaps(req, wp->image_base, wp->image_size))
+		goto out;
+	list_for_each_entry_safe(image, tmp, &wp->loader_images, node) {
+		if (READ_ONCE(image->retired)) {
+			list_del(&image->node);
+			gb_unwatch_image(image);
+			continue;
+		}
+		if (gb_image_overlaps(req, image->base, image->size))
+			goto out;
+		count++;
+		headers += image->header_len;
+	}
+	if (count >= GB_MAX_LOADER_IMAGES || headers >= GB_MAX_LOADER_HEADER_BYTES) {
+		err = -ENOSPC;
+		goto out;
+	}
+	image = gb_watch_image(wp, req->image_base, req->image_size, req->image_path, false);
+	if (IS_ERR(image)) {
+		err = PTR_ERR(image);
+		goto out;
+	}
+	if (image->header_len > GB_MAX_LOADER_HEADER_BYTES - headers) {
+		err = -ENOSPC;
+		goto drop;
+	}
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	if (gb_win_proc_find_locked(wp->tgid) != wp ||
+	    !gb_win_proc_matches(wp, current, current->mm) || READ_ONCE(image->retired))
+		err = -ESTALE;
+	else {
+		list_add_tail(&image->node, &wp->loader_images);
+		err = 0;
+	}
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+drop:
+	if (err)
+		gb_unwatch_image(image);
+out:
+	up_write(&wp->image_lock);
+	gb_win_proc_put(wp);
+	return err;
+}
+
+static struct gb_image_watch *gb_find_image(struct gb_win_proc *wp, unsigned long addr)
+{
+	struct gb_image_watch *image = wp->image;
+
+	if (image && addr >= image->base && addr - image->base < image->size)
+		return image;
+	list_for_each_entry(image, &wp->loader_images, node)
+		if (addr >= image->base && addr - image->base < image->size)
+			return image;
 	return NULL;
 }
 
@@ -5791,30 +5942,27 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 
 	if (!task || !mm || !out || addr >= TASK_SIZE_MAX)
 		return false;
-	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
-	if (!gb_win_proc_matches(wp, task, mm) || !wp->image ||
-	    addr < wp->image_base || addr - wp->image_base >= wp->image_size) {
-		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	wp = gb_get_image_process(task, mm);
+	if (!wp)
 		return false;
-	}
-	refcount_inc(&wp->refs);
-	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 
-	image = wp->image;
-	rva = addr - wp->image_base;
+	down_read(&wp->image_lock);
+	image = gb_find_image(wp, addr);
+	if (!image || READ_ONCE(image->retired))
+		goto out;
+	rva = addr - image->base;
 	for (i = 0; i < image->count; i++) {
 		if (rva >= image->spans[i].start && rva < image->spans[i].end) {
 			end = image->spans[i].end;
 			break;
 		}
 	}
-	if (!end || READ_ONCE(image->retired))
+	if (!end)
 		goto out;
 	mmap_read_lock(mm);
 	vma = find_vma(mm, addr);
 	if (!gb_image_vma(vma, addr) ||
-	    !gb_image_header_bytes(mm, wp->image_base, image->header, image->header_len, true))
+	    !gb_image_header_bytes(mm, image->base, image->header, image->header_len, true))
 		goto unlock;
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	valid = gb_win_proc_find_locked(wp->tgid) == wp && gb_win_proc_matches(wp, task, mm) &&
@@ -5822,13 +5970,13 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	if (valid) {
 		memset(out, 0, sizeof(*out));
-		out->base = wp->image_base;
-		out->size = wp->image_size;
-		strscpy(out->path, wp->image_path, sizeof(out->path));
+		out->base = image->base;
+		out->size = image->size;
+		strscpy(out->path, image->path, sizeof(out->path));
 		out->basic.BaseAddress = (PVOID)page;
-		out->basic.AllocationBase = (PVOID)wp->image_base;
+		out->basic.AllocationBase = (PVOID)image->base;
 		out->basic.AllocationProtect = 0x80; /* PAGE_EXECUTE_WRITECOPY */
-		out->basic.RegionSize = min_t(u64, vma->vm_end, wp->image_base + end) - page;
+		out->basic.RegionSize = min_t(u64, vma->vm_end, image->base + end) - page;
 		out->basic.State = MEM_COMMIT;
 		out->basic.Protect = gb_vm_flags_to_nt_protect(vma->vm_flags);
 		out->basic.Type = MEM_IMAGE;
@@ -5836,6 +5984,7 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 unlock:
 	mmap_read_unlock(mm);
 out:
+	up_read(&wp->image_lock);
 	gb_win_proc_put(wp);
 	return valid;
 }
@@ -5848,8 +5997,13 @@ static struct gb_image_watch *gb_watch_main_image(struct gb_win_proc *wp)
 	return NULL;
 }
 
-static void gb_unwatch_main_image(struct gb_image_watch *image)
+static void gb_unwatch_images(struct gb_win_proc *wp)
 {
+}
+
+int gb_nt_register_image(const struct gb_register_image *req)
+{
+	return -EOPNOTSUPP;
 }
 
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,

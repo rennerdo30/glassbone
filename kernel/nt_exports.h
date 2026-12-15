@@ -26,9 +26,10 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv);
 
 /* Per-process Windows metadata & PsSetCreateProcessNotifyRoutine dispatch */
 int  gb_nt_register_process(const struct gb_register_process *req);
+int  gb_nt_register_image(const struct gb_register_image *req);
 void gb_nt_unregister_current_process(void);
 
-/* Main executable only. Caller holds task and mm references, no mmap lock.
+/* Watched PE mappings. Caller holds task and mm references, no mmap lock.
  * A false result leaves out untouched and grants no image classification.
  */
 struct gb_registered_image_info {

@@ -328,6 +328,15 @@ static int gb_dev_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+static long gb_ioctl_register_image(unsigned long arg)
+{
+	struct gb_register_image req;
+
+	if (copy_from_user(&req, (const void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	return gb_nt_register_image(&req);
+}
+
 static long gb_ioctl_register_process(unsigned long arg)
 {
 	struct gb_register_process *req;
@@ -590,6 +599,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_nt_syscall(filp, arg);
 	case GLASSBONE_IOC_REGISTER_PROCESS:
 		return gb_ioctl_register_process(arg);
+	case GLASSBONE_IOC_REGISTER_IMAGE:
+		return gb_ioctl_register_image(arg);
 	case GLASSBONE_IOC_LOAD_IMAGE_SET:
 		return gb_ioctl_load_image_set(arg);
 	case GLASSBONE_IOC_HANDLE:

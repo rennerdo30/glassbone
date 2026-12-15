@@ -1970,6 +1970,12 @@ static NTSTATUS gb_alpc_legacy_connect(const u64 *a, bool secure)
 		return GB_STATUS_PORT_CONNECTION_REFUSED;
 	}
 
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: LPC connect pid=%d server=%u request=%u reply=%u view=%u/%u size=%llu remote=%u server_view=%u/%u\n",
+					task_tgid_vnr(current), conn->server_pid, req_len, conn->connect_reply_len,
+					!!cli_view_ptr, !!cli_view_base, cli_view_size,
+					!!READ_ONCE(conn->client_view_remote_base), !!srv_view_ptr,
+					!!conn->server_view_file);
 	if (cli_view_ptr && cli_view_base) {
 		cv.view_size = cli_view_size;
 		cv.view_base = cli_view_base;

@@ -3550,7 +3550,9 @@ fn main() -> ExitCode {
                     meta,
                 });
             }
-            let win_p = if name.eq_ignore_ascii_case("ntdll32.dll") {
+            let win_p = if p == exe {
+                nt_syscalls::nt_image_path_for_host(p)
+            } else if name.eq_ignore_ascii_case("ntdll32.dll") {
                 "\\Device\\HarddiskVolume1\\Windows\\SysWOW64\\ntdll.dll".to_string()
             } else {
                 format!(
@@ -3558,7 +3560,7 @@ fn main() -> ExitCode {
                     name.rsplit(['/', '\\']).next().unwrap_or(name)
                 )
             };
-            nt_syscalls::register_image_range(base as u64, aligned as u64, win_p);
+            nt_syscalls::register_image_range(base as u64, meta.size_of_image as u64, win_p);
             if name.eq_ignore_ascii_case("ntdll.dll") {
                 scan_ntdll_ssns(img, &meta);
             }
@@ -4012,6 +4014,10 @@ fn main() -> ExitCode {
                     } != 0
                 {
                     eprintln!("gbexec: kernel process registration failed");
+                    return ExitCode::FAILURE;
+                }
+                if let Err(st) = nt_syscalls::publish_initial_dlls(exe_base as u64) {
+                    eprintln!("gbexec: native loader mapping registration failed ({st:#x})");
                     return ExitCode::FAILURE;
                 }
             }

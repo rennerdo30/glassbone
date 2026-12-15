@@ -360,7 +360,7 @@ fn transfer(address: u64, local: u64, len: usize, write: bool) -> Result<(), i32
     }
 }
 
-fn read<const N: usize>(address: u64) -> Result<[u8; N], i32> {
+pub(crate) fn read<const N: usize>(address: u64) -> Result<[u8; N], i32> {
     let mut value = [0u8; N];
     transfer(address, value.as_mut_ptr() as u64, N, false)?;
     Ok(value)

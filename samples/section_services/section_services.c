@@ -16,7 +16,10 @@
 #include "../../include/glassbone_uapi.h"
 
 #define STATUS_SUCCESS                 0x00000000U
+#define STATUS_INFO_LENGTH_MISMATCH    0xC0000004U
 #define STATUS_ACCESS_VIOLATION        0xC0000005U
+#define STATUS_ACCESS_DENIED           0xC0000022U
+#define STATUS_FILE_INVALID            0xC0000098U
 #define STATUS_CONFLICTING_ADDRESSES   0xC0000018U
 #define STATUS_OBJECT_NAME_EXISTS      0x40000000U
 #define STATUS_NOT_MAPPED_VIEW         0xC0000019U
@@ -31,6 +34,11 @@
 #define SECTION_ALL_ACCESS             0x000F001FU
 #define OBJ_OPENIF                     0x00000080U
 #define MEM_PRESERVE_PLACEHOLDER       0x00000002U
+#define MEM_COMMIT                     0x1000U
+#define MEM_RESERVE                    0x2000U
+#define MEM_FREE                       0x10000U
+#define MEM_PRIVATE                    0x20000U
+#define MEM_MAPPED                     0x40000U
 
 struct ustr {
 	uint16_t length;
@@ -57,6 +65,19 @@ struct sec_basic_info {
 	uint64_t max_size;
 };
 
+struct vm_basic {
+	uint64_t base, allocation;
+	uint32_t initial, pad;
+	uint64_t size;
+	uint32_t state, protect, type, pad2;
+};
+
+struct vm_region {
+	uint64_t allocation;
+	uint32_t initial, type;
+	uint64_t size, commit, partition, node;
+};
+
 struct alpc_view_attr {
 	uint32_t flags;
 	uint32_t _pad;
@@ -66,6 +87,7 @@ struct alpc_view_attr {
 };
 
 static int g_fd = -1;
+static int32_t g_query_vm;
 static int g_pass = 0;
 static int g_fail = 0;
 
@@ -100,6 +122,49 @@ static uint32_t svc_call(int32_t id, const uint64_t args[11])
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
 		return 0xC0000001U;
 	return req.nt_status;
+}
+
+static uint32_t query_vm(uint64_t proc, uint64_t addr, uint32_t cls, void *out,
+			 uint64_t len, uint64_t *actual)
+{
+	uint64_t a[11] = { proc, addr, cls, (uintptr_t)out, len, (uintptr_t)actual };
+
+	return svc_call(g_query_vm, a);
+}
+
+static void query_section(uint64_t base, uint64_t size)
+{
+	struct vm_region region;
+	struct vm_basic basic;
+	uint64_t actual = 0;
+	uint32_t st;
+
+	st = query_vm(UINT64_MAX, base + 37, 0, &basic, sizeof(basic), &actual);
+	check(!st && actual == sizeof(basic) && basic.base == base &&
+	      basic.allocation == base && basic.size == size && basic.state == MEM_COMMIT &&
+	      basic.protect == PAGE_READWRITE && basic.type == MEM_MAPPED,
+	      "basic information rounds to page and reports the actual section");
+	for (unsigned int len = 24; len <= 48; len += 8) {
+		memset(&region, 0xa5, sizeof(region));
+		st = query_vm(UINT64_MAX, base, 3, &region, len, &actual);
+		check(!st && actual == len && region.allocation == base &&
+		      region.initial == PAGE_READWRITE && region.type == 0x08000000U &&
+		      region.size == size && (len == 48 || ((uint8_t *)&region)[len] == 0xa5),
+		      "legacy region information respects x64 prefix and mapped pagefile type");
+	}
+	st = query_vm(UINT64_MAX, base, 7, &region, 32, &actual);
+	check(!st && actual == 32 && region.type == 8 && region.size == size && !region.commit,
+	      "extended region information identifies a mapped pagefile");
+	memset(&region, 0xa5, sizeof(region));
+	actual = 0xaaaa;
+	check(query_vm(UINT64_MAX, base, 3, &region, 23, &actual) == STATUS_INFO_LENGTH_MISMATCH &&
+		  query_vm(UINT64_MAX, base, 7, &region, 31, &actual) == STATUS_INFO_LENGTH_MISMATCH &&
+		  actual == 0xaaaa &&
+	      ((uint8_t *)&region)[0] == 0xa5, "reject short region buffers before writing");
+	check(query_vm(UINT64_MAX, base, 2, &region, sizeof(region), NULL) == STATUS_FILE_INVALID,
+	      "pagefile section has no NT mapped filename");
+	check(query_vm(UINT64_MAX, base, 0, (void *)1, sizeof(basic), NULL) == STATUS_ACCESS_VIOLATION,
+	      "reject inaccessible basic output");
 }
 
 static uint32_t close_handle(uint64_t h)
@@ -166,6 +231,13 @@ static void stale_mapping(int32_t map, int32_t unmap_ex, uint64_t section,
 		return;
 	}
 	*occupant = 0x87654321ULL;
+	{
+		struct vm_basic basic;
+
+		st = query_vm(UINT64_MAX, base, 0, &basic, sizeof(basic), NULL);
+		check(!st && basic.type == MEM_PRIVATE && basic.protect == PAGE_READWRITE,
+		      "query ignores stale view metadata after independent replacement");
+	}
 	if (mprotect(occupant, size, PROT_NONE)) {
 		check(0, "protect the independent mapping");
 	} else {
@@ -198,6 +270,7 @@ int main(void)
 	s_unmap = svc_lookup("NtUnmapViewOfSection");
 	s_unmap_ex = svc_lookup("NtUnmapViewOfSectionEx");
 	s_query = svc_lookup("NtQuerySection");
+	g_query_vm = svc_lookup("NtQueryVirtualMemory");
 	s_extend = svc_lookup("NtExtendSection");
 	s_same = svc_lookup("NtAreMappedFilesTheSame");
 	s_qobj = svc_lookup("NtQueryObject");
@@ -209,7 +282,7 @@ int main(void)
 
 	check(s_create >= 0 && s_open >= 0 && s_map >= 0 && s_map_ex >= 0 &&
 	      s_unmap >= 0 && s_unmap_ex >= 0 && s_query >= 0 && s_extend >= 0 &&
-	      s_same >= 0, "all section services registered");
+	      s_same >= 0 && g_query_vm >= 0, "all section services registered");
 
 	/* 1. Anonymous pagefile section: create, 64KB-aligned map, query, shared views, COW, extend */
 	{
@@ -271,6 +344,7 @@ int main(void)
 		      vsz1 == 4096, "NtMapViewOfSection returns 64KB-aligned view");
 
 		strcpy((char *)(uintptr_t)base1, "hello-k7a-section");
+		query_section(base1, vsz1);
 
 		/* Map view 2 (shared) via NtMapViewOfSectionEx */
 		memset(args, 0, sizeof(args));
@@ -304,6 +378,16 @@ int main(void)
 		strcpy((char *)(uintptr_t)base3, "cow-only");
 		check(strcmp((const char *)(uintptr_t)base1, "hello-k7a-section") == 0,
 		      "PAGE_WRITECOPY isolates writes from shared view");
+		{
+			struct vm_region region;
+			struct vm_basic basic;
+
+			check(!query_vm(UINT64_MAX, base3, 0, &basic, sizeof(basic), NULL) &&
+			      basic.protect == PAGE_WRITECOPY && basic.type == MEM_MAPPED &&
+			      !query_vm(UINT64_MAX, base3, 7, &region, 32, NULL) &&
+			      region.commit == vsz3 && region.type == 8,
+			      "copy-on-write commit is charged without losing the mapped type");
+		}
 
 		/* Different section -> NtAreMappedFilesTheSame returns NOT_SAME_DEVICE */
 		memset(args, 0, sizeof(args));
@@ -351,6 +435,22 @@ int main(void)
 			((char *)(uintptr_t)ext_base)[16000] = 'Z';
 			check(((char *)(uintptr_t)ext_base)[16000] == 'Z',
 			      "extended page is writable");
+			{
+				struct vm_basic basic;
+				struct vm_region region;
+				uint64_t split = ext_base + 4096;
+
+				check(!mprotect((void *)(uintptr_t)split, 4096, PROT_READ) &&
+				      !query_vm(UINT64_MAX, split + 23, 0, &basic, sizeof(basic), NULL) &&
+				      basic.base == split && basic.allocation == ext_base &&
+				      basic.size == 4096 && basic.initial == PAGE_READWRITE &&
+				      basic.protect == PAGE_READONLY && basic.type == MEM_MAPPED,
+				      "protection split changes the basic run while preserving allocation");
+				check(!query_vm(UINT64_MAX, split, 7, &region, 32, NULL) &&
+				      region.allocation == ext_base && region.size == ext_vsz &&
+				      region.type == 8 && !region.commit,
+				      "region summary spans all parts of a split shared view");
+			}
 
 			memset(args, 0, sizeof(args));
 			args[0] = (uint64_t)-1;
@@ -606,6 +706,9 @@ int main(void)
 		int p2c[2], c2p[2];
 		pid_t cpid;
 		uint64_t h_sec = 0, sz = 4096, lbase = 0, lvsz = 0;
+		struct vm_basic basic;
+		struct vm_region region;
+		void *private_page;
 		uint32_t s_open_proc = svc_lookup("NtOpenProcess");
 		uint32_t st;
 
@@ -635,7 +738,13 @@ int main(void)
 		uint64_t local_preserve[11] = { (uint64_t)-1, lbase, MEM_PRESERVE_PLACEHOLDER };
 		check(svc_call(s_unmap_ex, local_preserve) == STATUS_SUCCESS,
 		      "preserve a local placeholder before fork");
+		private_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (private_page == MAP_FAILED)
+			return 1;
 		cpid = fork();
+		if (cpid < 0)
+			return 1;
 		if (cpid == 0) {
 			uint64_t rbase = 0;
 			int ok = 0;
@@ -662,6 +771,30 @@ int main(void)
 		args[3] = (uintptr_t)&cid;
 		st = svc_call(s_open_proc, args);
 		check(st == STATUS_SUCCESS && h_proc != 0, "NtOpenProcess(child) for remote map");
+		/* Same virtual address, different protection in the two mm's. */
+		check(!mprotect(private_page, 4096, PROT_READ) &&
+		      !query_vm(UINT64_MAX, (uintptr_t)private_page, 0, &basic, sizeof(basic), NULL) &&
+		      basic.protect == PAGE_READONLY && basic.type == MEM_PRIVATE,
+		      "self query sees the caller's changed mapping");
+		check(!query_vm(h_proc, (uintptr_t)private_page, 0, &basic, sizeof(basic), NULL) &&
+		      basic.protect == PAGE_READWRITE && basic.type == MEM_PRIVATE &&
+		      basic.state == MEM_COMMIT, "child query sees its own private protection");
+		check(!query_vm(h_proc, (uintptr_t)private_page, 3, &region, 32, NULL) &&
+		      region.type == MEM_PRIVATE && region.initial == PAGE_READWRITE &&
+		      region.size >= 4096, "child region query uses the target allocation");
+		{
+			uint64_t limited = 0;
+
+			args[0] = (uintptr_t)&limited;
+			args[1] = 0x0008; /* PROCESS_VM_OPERATION without PROCESS_QUERY_INFORMATION */
+			check(!svc_call(s_open_proc, args) && limited &&
+			      query_vm(limited, (uintptr_t)private_page, 0, &basic,
+				       sizeof(basic), NULL) == STATUS_ACCESS_DENIED,
+			      "VM operation alone does not authorize a query");
+			if (limited)
+				close_handle(limited);
+		}
+		munmap(private_page, 4096);
 
 		memset(args, 0, sizeof(args));
 		args[0] = h_sec;
@@ -689,6 +822,11 @@ int main(void)
 		uint64_t original = rbase;
 		st = svc_call(s_unmap_ex, preserve_args);
 		check(st == STATUS_SUCCESS, "preserve the remote view in its own address space");
+		check(!query_vm(h_proc, rbase, 0, &basic, sizeof(basic), NULL) &&
+		      basic.state == MEM_RESERVE && basic.allocation == rbase && !basic.protect,
+		      "remote placeholder reports reserved and inaccessible");
+		check(!query_vm(h_proc, rbase, 7, &region, sizeof(region), NULL) &&
+		      (region.type & 0x100) && !region.commit, "placeholder has no commit charge");
 		if (st == STATUS_SUCCESS)
 			st = svc_call(s_map, args);
 		check(st == STATUS_SUCCESS && rbase == original && rvsz == 4096,
@@ -704,6 +842,10 @@ int main(void)
 		args[1] = rbase;
 		st = svc_call(s_unmap, args);
 		check(st == STATUS_SUCCESS, "NtUnmapViewOfSection unmaps remote process view");
+		check(!query_vm(h_proc, rbase, 0, &basic, sizeof(basic), NULL) &&
+		      basic.state == MEM_FREE && !basic.allocation && !basic.type &&
+		      basic.base == rbase && basic.size >= 4096,
+		      "remote unmap exposes a real free range in the child");
 
 		(void)write(p2c[1], &child_ok, sizeof(child_ok));
 		close(p2c[1]);

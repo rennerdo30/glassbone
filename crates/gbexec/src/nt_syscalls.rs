@@ -8,8 +8,7 @@
 use crate::runtime::{
     GB_FD, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, TRACE_SYSCALLS,
     WOW64_MODE, getpid, handle_nt_alloc_vm, handle_nt_alloc_vm_ex, handle_nt_free_vm,
-    handle_nt_protect_vm, invoke_kernel_nt_syscall, ioctl, is_guard_page, lookup_vm_reservation,
-    mmap, munmap, syscall,
+    handle_nt_protect_vm, invoke_kernel_nt_syscall, ioctl, mmap, munmap, syscall,
 };
 use core::ffi::c_void;
 use core::ptr;
@@ -320,6 +319,61 @@ pub fn set_peb32_address(peb32: u64) {
 
 pub fn get_peb32_address() -> u64 {
     PEB32_ADDRESS.load(Ordering::Acquire)
+}
+
+/// The loader supplies what it mapped. The kernel validates the live PE,
+/// tracks unmaps and decides whether a query may report MEM_IMAGE.
+fn publish_image(base: u64, size: u32, name: &str) -> Result<(), i32> {
+    let mut desc = glassbone_uapi::GbRegisterImage {
+        image_base: base,
+        image_size: size,
+        flags: 0,
+        image_path: [0; glassbone_uapi::GLASSBONE_MAX_WIN_PATH],
+    };
+    if name.is_empty() || name.len() >= desc.image_path.len() || name.as_bytes().contains(&0) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    copy_str_to_fixed(&mut desc.image_path, name);
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0 {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    if unsafe { ioctl(fd, glassbone_uapi::GLASSBONE_IOC_REGISTER_IMAGE, &desc) } != 0 {
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or_default();
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec-vm] PE registration size={size} failed errno={err}"
+            );
+        }
+        return Err(match err {
+            1 | 13 => STATUS_ACCESS_DENIED,
+            8 => 0xc000007b_u32 as i32, // STATUS_INVALID_IMAGE_FORMAT
+            12 | 28 => STATUS_INSUFFICIENT_RESOURCES,
+            17 => 0xc0000018_u32 as i32, // STATUS_CONFLICTING_ADDRESSES
+            25 | 95 => STATUS_NOT_IMPLEMENTED,
+            _ => STATUS_UNSUCCESSFUL,
+        });
+    }
+    Ok(())
+}
+
+/// Executable and native loader are mapped before the process registration.
+/// The process ioctl covers the executable, so register only the other images.
+pub fn publish_initial_dlls(executable: u64) -> Result<(), i32> {
+    let mapped = with_nt(|st| st.image_ranges.clone());
+    for (base, size, path) in mapped {
+        if base != executable {
+            publish_image(
+                base,
+                u32::try_from(size).map_err(|_| STATUS_INVALID_PARAMETER)?,
+                &path,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn register_image_range(base: u64, size: u64, win_path: String) {
@@ -5227,6 +5281,14 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
 }
 
 fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
+    // Only the loader's own address space can accept an in-process PE view.
+    if !matches!(args[1], u64::MAX | 0xffff_ffff) {
+        return if args[1] == 0 {
+            STATUS_INVALID_HANDLE
+        } else {
+            STATUS_NOT_SUPPORTED
+        };
+    }
     let sec_h = args[0];
     ensure_remote_handle_imported(sec_h);
     let base_ptr = args[2] as *mut u64;
@@ -5357,11 +5419,16 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
                 return STATUS_ACCESS_DENIED;
             }
         }
+        if let Err(status) = publish_image(mapped as u64, meta.size_of_image, &win_path) {
+            unsafe { munmap(mapped, aligned) };
+            crate::runtime::untrack_vm_range(mapped as usize, aligned);
+            return status;
+        }
         with_nt(|st| {
             st.mapped_views.insert(mapped as usize, aligned);
             st.wow64_d3d9_code.extend(code);
             st.image_ranges
-                .push((mapped as u64, aligned as u64, win_path.clone()));
+                .push((mapped as u64, meta.size_of_image as u64, win_path.clone()));
         });
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
@@ -5551,304 +5618,59 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
 }
 
 fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
-    let proc_h = args[0];
-    if proc_h != u64::MAX && proc_h != 0xFFFF_FFFF && proc_h != 0 {
-        return STATUS_SUCCESS;
+    if !matches!(args[0], u64::MAX | 0xffff_ffff) {
+        return STATUS_INVALID_HANDLE;
     }
-    let base = args[1] as usize;
+    let address = args[1] as usize;
     let flags = if is_ex { args[2] as u32 } else { 0 };
-    let (sz_opt, img_name) = with_nt(|st| {
-        let mut name = None;
-        if let Some(pos) = st
-            .image_ranges
-            .iter()
-            .position(|(s, _, _)| *s == base as u64)
-        {
-            name = Some(st.image_ranges.remove(pos).2);
-        }
-        st.wow64_d3d9_code.retain(|(start, _)| *start != base);
-        (st.mapped_views.remove(&base), name)
-    });
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
-        && let Some(ref n) = img_name
-    {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-nt] UnmapImage('{n}' @ 0x{base:x})"
-        );
+    const PRESERVE_PLACEHOLDER: u32 = 2;
+    const NOT_MAPPED_VIEW: i32 = 0xc0000019u32 as i32;
+    if flags & !PRESERVE_PLACEHOLDER != 0 {
+        return STATUS_INVALID_PARAMETER;
     }
-    if let Some(sz) = sz_opt {
-        const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
-        if (flags & MEM_PRESERVE_PLACEHOLDER) != 0 {
-            let _ = unsafe {
+    with_nt(|st| {
+        let Some((&base, &len)) = st
+            .mapped_views
+            .iter()
+            .find(|&(&start, &size)| address >= start && address - start < size)
+        else {
+            return NOT_MAPPED_VIEW;
+        };
+        if flags & PRESERVE_PLACEHOLDER != 0 {
+            let ptr = unsafe {
                 mmap(
                     base as *mut c_void,
-                    sz,
+                    len,
                     0,
                     MAP_PRIVATE | MAP_ANONYMOUS | crate::runtime::MAP_FIXED,
                     -1,
                     0,
                 )
             };
-            crate::runtime::track_vm_reservation(base, sz);
+            if ptr == MAP_FAILED {
+                return STATUS_UNSUCCESSFUL;
+            }
+            crate::runtime::track_vm_reservation(base, len);
         } else {
-            unsafe { munmap(base as *mut c_void, sz) };
+            if unsafe { munmap(base as *mut c_void, len) } != 0 {
+                return STATUS_UNSUCCESSFUL;
+            }
+            crate::runtime::untrack_vm_range(base, len);
         }
-    }
-    STATUS_SUCCESS
-}
-
-fn nt_query_virtual_memory(args: &[u64; 11]) -> i32 {
-    let base = args[1] & !0xFFF;
-    let class = args[2] as u32;
-    let out = args[3] as *mut u8;
-    let len = args[4] as usize;
-    let ret_len = args[5] as *mut usize;
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-vm] QueryVM(base={:#x}, class={class}, len={len})",
-            args[1]
-        );
-    }
-    if out.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    let img_match = with_nt(|st| {
-        st.image_ranges
+        if let Some(pos) = st
+            .image_ranges
             .iter()
-            .find(|(s, sz, _)| args[1] >= *s && args[1] < *s + *sz)
-            .cloned()
-    });
-
-    if class == 6 || class == 14 {
-        // MemoryImageInformation (6) / MemoryImageExtensionInformation (14) (24 bytes)
-        if !ret_len.is_null() {
-            unsafe { *ret_len = 24 };
-        }
-        if len < 24 {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        let Some((ib, isz, _)) = img_match else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        unsafe {
-            ptr::write_bytes(out, 0, 24);
-            ptr::copy_nonoverlapping(ib.to_le_bytes().as_ptr(), out, 8);
-            ptr::copy_nonoverlapping(isz.to_le_bytes().as_ptr(), out.add(8), 8);
-        }
-        return STATUS_SUCCESS;
-    }
-    if class == 2 {
-        // MemoryMappedFilenameInformation (UNICODE_STRING + UTF-16LE buffer)
-        let Some((_, _, wpath)) = img_match else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        let units: Vec<u16> = wpath.encode_utf16().chain(core::iter::once(0)).collect();
-        let need = 16 + units.len() * 2;
-        if !ret_len.is_null() {
-            unsafe { *ret_len = need };
-        }
-        if len < need {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        let blen = ((units.len() - 1) * 2) as u16;
-        let mlen = (units.len() * 2) as u16;
-        unsafe {
-            let sptr = out.add(16) as u64;
-            ptr::copy_nonoverlapping(blen.to_le_bytes().as_ptr(), out, 2);
-            ptr::copy_nonoverlapping(mlen.to_le_bytes().as_ptr(), out.add(2), 2);
-            ptr::copy_nonoverlapping(sptr.to_le_bytes().as_ptr(), out.add(8), 8);
-            for (i, &u) in units.iter().enumerate() {
-                ptr::copy_nonoverlapping(u.to_le_bytes().as_ptr(), out.add(16 + i * 2), 2);
+            .position(|(start, _, _)| *start == base as u64)
+        {
+            let (_, _, name) = st.image_ranges.remove(pos);
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(std::io::stderr(), "[gbexec-nt] UnmapImage('{name}')");
             }
         }
-        return STATUS_SUCCESS;
-    }
-    if class == 3 {
-        // MemoryRegionInformation (48 bytes on x64):
-        // +0x00 AllocationBase, +0x08 AllocationProtect, +0x0C RegionType (bit0=Private, bit1=Mapped, bit2=Image),
-        // +0x10 RegionSize, +0x18 CommitSize
-        if !ret_len.is_null() {
-            unsafe { *ret_len = 48 };
-        }
-        if len < 48 {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        let (alloc_base, alloc_prot, region_type, region_size, commit_size) =
-            if let Some((ib, isz, _)) = img_match {
-                (ib, 0x80u32, 0x04u32, isz, isz)
-            } else if let Some((rb, rlen, rprot, _, _)) = lookup_vm_reservation(base as usize) {
-                (
-                    rb as u64,
-                    rprot.max(0x04),
-                    0x01u32,
-                    rlen as u64,
-                    rlen as u64,
-                )
-            } else {
-                let mv = with_nt(|st| {
-                    st.mapped_views
-                        .iter()
-                        .find(|&(&s, &sz)| {
-                            (base as usize) >= s && (base as usize) < s.saturating_add(sz)
-                        })
-                        .map(|(&s, &sz)| (s as u64, sz as u64))
-                });
-                if let Some((ms, msz)) = mv {
-                    (ms, 0x04u32, 0x02u32, msz, msz)
-                } else {
-                    return STATUS_INVALID_PARAMETER;
-                }
-            };
-        unsafe {
-            ptr::write_bytes(out, 0, 48);
-            ptr::copy_nonoverlapping(alloc_base.to_le_bytes().as_ptr(), out, 8);
-            ptr::copy_nonoverlapping(alloc_prot.to_le_bytes().as_ptr(), out.add(8), 4);
-            ptr::copy_nonoverlapping(region_type.to_le_bytes().as_ptr(), out.add(12), 4);
-            ptr::copy_nonoverlapping(region_size.to_le_bytes().as_ptr(), out.add(16), 8);
-            ptr::copy_nonoverlapping(commit_size.to_le_bytes().as_ptr(), out.add(24), 8);
-        }
-        return STATUS_SUCCESS;
-    }
-    if class != 0 {
-        return STATUS_INVALID_INFO_CLASS;
-    }
-    if len < 48 {
-        if !ret_len.is_null() {
-            unsafe { *ret_len = 48 };
-        }
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
-    const USER_MAX_ADDR: u64 = 0x7FFF_FFFE_0000;
-    if base >= USER_MAX_ADDR {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    let mapped_match = with_nt(|st| {
-        st.mapped_views
-            .iter()
-            .find(|&(&s, &sz)| (base as usize) >= s && (base as usize) < s.saturating_add(sz))
-            .map(|(&s, &sz)| (s as u64, sz as u64))
-    });
-    let res_match = lookup_vm_reservation(base as usize);
-
-    // Parse /proc/self/maps + VM_RESERVATIONS + IMAGE_RANGES + mapped_views for accurate
-    // Windows MEMORY_BASIC_INFORMATION (including exact MEM_FREE gap sizes).
-    let region_base = base;
-    let mut alloc_base = 0u64;
-    let mut alloc_protect = 0u32;
-    let mut region_size = USER_MAX_ADDR.saturating_sub(base).max(0x1000);
-    let mut state = 0x10000u32; // MEM_FREE
-    let mut protect = 0x01u32; // PAGE_NOACCESS
-    let mut mem_type = 0u32;
-
-    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
-        for line in maps.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(range) = parts.next() else {
-                continue;
-            };
-            let Some(perms) = parts.next() else {
-                continue;
-            };
-            let _off = parts.next();
-            let _dev = parts.next();
-            let _ino = parts.next();
-            let backing_path = parts.next().unwrap_or("");
-            let Some((s_hex, e_hex)) = range.split_once('-') else {
-                continue;
-            };
-            let Ok(start) = u64::from_str_radix(s_hex, 16) else {
-                continue;
-            };
-            let Ok(end) = u64::from_str_radix(e_hex, 16) else {
-                continue;
-            };
-            if start > base {
-                region_size = start.min(USER_MAX_ADDR).saturating_sub(base).max(0x1000);
-                alloc_base = 0;
-                alloc_protect = 0;
-                state = 0x10000; // MEM_FREE
-                protect = 0x01; // PAGE_NOACCESS
-                mem_type = 0;
-                break;
-            }
-            if base >= start && base < end {
-                let r = perms.contains('r');
-                let w = perms.contains('w');
-                let x = perms.contains('x');
-                let linux_prot = match (r, w, x) {
-                    (_, true, true) => 0x40,      // PAGE_EXECUTE_READWRITE
-                    (_, false, true) => 0x20,     // PAGE_EXECUTE_READ
-                    (_, true, false) => 0x04,     // PAGE_READWRITE
-                    (true, false, false) => 0x02, // PAGE_READONLY
-                    _ => 0x01,                    // PAGE_NOACCESS
-                };
-                let mut reg_end = end;
-                if let Some((img_s, img_sz, _)) = img_match {
-                    alloc_base = img_s;
-                    alloc_protect = 0x80; // PAGE_EXECUTE_WRITECOPY
-                    state = 0x1000; // MEM_COMMIT
-                    protect = linux_prot;
-                    mem_type = 0x100_0000; // MEM_IMAGE
-                    reg_end = reg_end.min(img_s.saturating_add(img_sz));
-                } else if let Some((rb, _rlen, rprot, is_committed, run_end)) = res_match {
-                    alloc_base = rb as u64;
-                    alloc_protect = if rprot != 0 { rprot } else { 0x04 };
-                    mem_type = 0x20000; // MEM_PRIVATE
-                    reg_end = reg_end.min(run_end as u64);
-                    if is_committed {
-                        state = 0x1000; // MEM_COMMIT
-                        protect = linux_prot;
-                    } else {
-                        state = 0x2000; // MEM_RESERVE
-                        protect = 0;
-                    }
-                } else if let Some((ms, msz)) = mapped_match {
-                    alloc_base = ms;
-                    alloc_protect = linux_prot;
-                    state = 0x1000; // MEM_COMMIT
-                    protect = linux_prot;
-                    mem_type = 0x40000; // MEM_MAPPED
-                    reg_end = reg_end.min(ms.saturating_add(msz));
-                } else {
-                    alloc_base = start;
-                    alloc_protect = linux_prot;
-                    state = 0x1000; // MEM_COMMIT
-                    protect = linux_prot;
-                    let is_mapped = perms.contains('s')
-                        || (!backing_path.is_empty() && !backing_path.starts_with('['));
-                    mem_type = if is_mapped { 0x40000 } else { 0x20000 };
-                }
-                if state == 0x1000 && is_guard_page(base as usize) {
-                    protect = 0x104; // PAGE_READWRITE | PAGE_GUARD
-                    let mut g_end = base.saturating_add(0x1000);
-                    while g_end < reg_end && is_guard_page(g_end as usize) {
-                        g_end = g_end.saturating_add(0x1000);
-                    }
-                    reg_end = g_end;
-                }
-                region_size = reg_end.saturating_sub(base).max(0x1000);
-                break;
-            }
-        }
-    }
-    unsafe {
-        ptr::write_bytes(out, 0, 48);
-        ptr::copy_nonoverlapping(region_base.to_le_bytes().as_ptr(), out, 8);
-        ptr::copy_nonoverlapping(alloc_base.to_le_bytes().as_ptr(), out.add(8), 8);
-        ptr::copy_nonoverlapping(alloc_protect.to_le_bytes().as_ptr(), out.add(16), 4);
-        ptr::copy_nonoverlapping(region_size.to_le_bytes().as_ptr(), out.add(24), 8);
-        ptr::copy_nonoverlapping(state.to_le_bytes().as_ptr(), out.add(32), 4);
-        ptr::copy_nonoverlapping(protect.to_le_bytes().as_ptr(), out.add(36), 4);
-        ptr::copy_nonoverlapping(mem_type.to_le_bytes().as_ptr(), out.add(40), 4);
-    }
-    if !ret_len.is_null() {
-        unsafe { *ret_len = 48 };
-    }
-    STATUS_SUCCESS
+        st.wow64_d3d9_code.retain(|(start, _)| *start != base);
+        st.mapped_views.remove(&base);
+        STATUS_SUCCESS
+    })
 }
 
 fn resolve_hive_key<'a>(
@@ -8548,7 +8370,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtFreeVirtualMemory" => unsafe { handle_nt_free_vm(args) },
         "NtProtectVirtualMemory" => unsafe { handle_nt_protect_vm(args) },
-        "NtQueryVirtualMemory" => nt_query_virtual_memory(args),
         "NtFlushInstructionCache"
         | "NtFlushVirtualMemory"
         | "NtLockVirtualMemory"

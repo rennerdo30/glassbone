@@ -113,6 +113,36 @@ class Architecture(unittest.TestCase):
         self.assertIn("case GB_PROC_INFO_TLS:", executive)
         self.assertIn("gb_ps_terminate_self(", executive)
 
+    def test_memory_queries_use_the_target_process(self):
+        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
+        section = (EXEC / "nt_syscalls/kernel_section.rs").read_text(encoding="utf-8")
+        self.assertFalse("fn nt_query_virtual_memory(" in nt)
+        self.assertFalse('"NtQueryVirtualMemory" =>' in nt)
+        self.assertIn('kernel_service("NtQueryVirtualMemory")', section)
+        self.assertFalse("/proc/self/maps" in section)
+        self.assertIn("GLASSBONE_IOC_REGISTER_IMAGE", nt)
+        self.assertIn("publish_initial_dlls", (EXEC / "main.rs").read_text(encoding="utf-8"))
+        core = (ROOT / "kernel/nt_section.c").read_text(encoding="utf-8")
+        self.assertIn("gb_ps_get_vm_target(proc, &target)", core)
+        self.assertIn("gb_nt_query_registered_image(target->task, mm, addr, info)", core)
+
+    def test_windows_notifications_have_no_local_shadow(self):
+        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
+        route = (EXEC / "nt_syscalls/kernel_wnf.rs").read_text(encoding="utf-8")
+        services = (ROOT / "kernel/nt_services.c").read_text(encoding="utf-8")
+        self.assertIn("kernel_wnf::try_dispatch(name, args)", nt)
+        self.assertFalse("wnf_states" in nt or "WNF_STATE_KEY" in nt)
+        self.assertFalse("STATUS_SUCCESS" in route)
+        self.assertIn("kernel_service_call", route)
+        for call in ("NtCreateWnfStateName", "NtQueryWnfStateData", "NtDeleteWnfStateName",
+                     "NtUpdateWnfStateData", "NtDeleteWnfStateData", "NtSetWnfProcessNotificationEvent",
+                     "NtSubscribeWnfStateChange", "NtUnsubscribeWnfStateChange",
+                     "NtQueryWnfStateNameInformation", "NtGetCompleteWnfStateSubscription"):
+            with self.subTest(call=call):
+                self.assertIn(f'"{call}"', services)
+                self.assertIn(f'"{call}"', route)
+                self.assertFalse(f'"{call}"' in nt, "unexpected user-mode notification handler")
+
     def test_kernel_routes_are_required(self):
         nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
         alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
