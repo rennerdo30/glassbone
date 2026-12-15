@@ -27,6 +27,7 @@
 
 #include "win_fpu.h"
 #include "driver_host.h"
+#include "nt_exports.h"
 #include "nt_ps.h"
 
 /* XSAVE components saved for Windows code: x87, SSE, AVX */
@@ -47,6 +48,21 @@ enum gb_wfpu_mode {
 struct gb_wfpu_irq_slots {
 	u8           area[GB_WFPU_IRQ_SLOTS][GB_WFPU_AREA_SIZE] __aligned(64);
 	unsigned int used;
+};
+
+/* The guard lives in the calling C frame, above the assembly return target.
+ * Each W32 worker has its own FPU context even when several workers borrow
+ * the same ETHREAD during nested user callbacks.
+ */
+struct gb_bc_trap {
+	struct gb_bc_trap *prev;
+	struct gb_wfpu_frame frame;
+	u64 save[8];
+	u64 attach_mark;
+	struct gb_driver_scope *driver_mark;
+	u8 *xstate;
+	bool triggered;
+	bool uac;
 };
 
 /* Dynamically allocated: too large for the module's static per-CPU reserve */
@@ -112,10 +128,13 @@ static void gb_wfpu_sched_out(struct preempt_notifier *pn, struct task_struct *n
 static void gb_wfpu_sched_in(struct preempt_notifier *pn, int cpu)
 {
 	struct gb_wfpu_thread *t = container_of(pn, struct gb_wfpu_thread, notifier);
+	struct gb_bc_trap *guard = READ_ONCE(t->guard);
 
 	gb_wfpu_set_cpu_busy(true);
 	gb_wfpu_restore(t->area);
-	gb_uac_restore_if_active();
+	/* No ETHREAD lookup or allocation from the scheduler. */
+	if ((guard && guard->uac) || gb_ke_attach_uac_active())
+		gb_uac_rearm();
 }
 
 static struct preempt_ops gb_wfpu_ops = {
@@ -147,6 +166,7 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 {
 	struct gb_wfpu_thread *t;
 
+	frame->thread = NULL;
 	frame->mode = GB_WFPU_NONE;
 	if (!gb_wfpu_ready)
 		return;
@@ -159,6 +179,8 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 		pr_warn_once("glassbone: no FPU context for Windows code in %s\n", current->comm);
 		return;
 	}
+	frame->thread = t;
+	frame->prior_depth = t->depth;
 	if (t->depth++) {
 		frame->mode = GB_WFPU_NESTED;
 		return;
@@ -178,21 +200,17 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 
 void gb_wfpu_leave(struct gb_wfpu_frame *frame)
 {
-	struct gb_wfpu_thread *t;
+	struct gb_wfpu_thread *t = frame->thread;
 
 	switch (frame->mode) {
 	case GB_WFPU_NESTED:
-		t = gb_ps_current_wfpu();
-		if (t)
-			t->depth--;
+		/* A nonlocal exit can also skip unguarded nested calls. */
+		t->depth = frame->prior_depth;
 		break;
 	case GB_WFPU_TASK:
-		t = gb_ps_current_wfpu();
 		preempt_disable();
-		if (t) {
-			preempt_notifier_unregister(&t->notifier);
-			t->depth = 0;
-		}
+		preempt_notifier_unregister(&t->notifier);
+		t->depth = 0;
 		gb_wfpu_set_cpu_busy(false);
 		preempt_enable();
 		break;
@@ -215,8 +233,18 @@ void gb_wfpu_unwind_current(void)
 	if (!gb_wfpu_ready || in_interrupt())
 		return;
 	t = gb_ps_current_wfpu();
+	/* PsTerminateSystemThread exits the entire stack without returning. */
+	gb_driver_scope_unwind(NULL);
+	gb_ke_unwind_attachments(0);
 	if (!t || !t->depth)
 		return;
+	while (t->guard) {
+		struct gb_bc_trap *guard = t->guard;
+
+		WRITE_ONCE(t->guard, guard->prev);
+		kfree(guard->xstate);
+	}
+	gb_uac_clear();
 	preempt_disable();
 	preempt_notifier_unregister(&t->notifier);
 	t->depth = 0;
@@ -257,137 +285,111 @@ u64 gb_win64_call_varargs(void *fn, const u64 *args, u32 nargs)
 	return ret;
 }
 
-struct gb_bc_trap {
-	struct task_struct *task;
-	u64 save[8];
-	bool active;
-	bool triggered;
-	bool uac;
-};
+static bool gb_guard_enter(struct gb_bc_trap *guard, bool uac)
+{
+	struct gb_wfpu_thread *t;
 
-static struct gb_bc_trap gb_bc_traps[64];
-static DEFINE_SPINLOCK(gb_bc_trap_lock);
+	/* Guarded entry points run in task context. An IRQ sharing current
+	 * must never jump into the interrupted task's saved stack.
+	 */
+	if (in_interrupt() || irqs_disabled())
+		return false;
+	gb_wfpu_enter(&guard->frame);
+	t = guard->frame.thread;
+	if (!t)
+		return false;
+	guard->prev = READ_ONCE(t->guard);
+	guard->uac = uac || (guard->prev && guard->prev->uac);
+	guard->triggered = false;
+	guard->attach_mark = gb_ke_attachment_mark();
+	guard->driver_mark = gb_driver_scope_mark();
+	guard->xstate = NULL;
+	if (guard->frame.prior_depth) {
+		/* A skipped Win64 epilogue cannot restore its caller's XMM6-15.
+		 * Keep the XSAVE image off the small kernel stack. A power-of-two
+		 * kmalloc provides the required 64-byte alignment.
+		 */
+		guard->xstate = kzalloc(GB_WFPU_AREA_SIZE, GFP_ATOMIC);
+		if (!guard->xstate) {
+			gb_wfpu_leave(&guard->frame);
+			return false;
+		}
+		gb_wfpu_save(guard->xstate);
+	}
+	WRITE_ONCE(t->guard, guard);
+	return true;
+}
+
+static void gb_guard_leave(struct gb_bc_trap *guard)
+{
+	struct gb_wfpu_thread *t = guard->frame.thread;
+
+	WRITE_ONCE(t->guard, guard->prev);
+	gb_uac_clear();
+	if (guard->triggered) {
+		gb_ke_unwind_attachments(guard->attach_mark);
+		if (guard->xstate)
+			gb_wfpu_restore(guard->xstate);
+	}
+	kfree(guard->xstate);
+	gb_wfpu_leave(&guard->frame);
+	if ((guard->prev && guard->prev->uac) || gb_ke_attach_uac_active())
+		gb_uac_rearm();
+}
 
 u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2)
 {
-	struct gb_wfpu_frame frame;
-	struct gb_bc_trap *slot = NULL;
-	unsigned long flags;
-	bool triggered = false;
+	struct gb_bc_trap guard;
 	u64 ret;
-	int i;
 
-	spin_lock_irqsave(&gb_bc_trap_lock, flags);
-	for (i = 0; i < (int)ARRAY_SIZE(gb_bc_traps); i++) {
-		if (!gb_bc_traps[i].active) {
-			slot = &gb_bc_traps[i];
-			slot->task = current;
-			slot->active = true;
-			slot->triggered = false;
-			slot->uac = false;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-
-	if (!slot)
-		return gb_win64_call4(fn, a1, a2, 0, 0);
-
-	gb_wfpu_enter(&frame);
-	ret = gb_win64_call2_catch_raw(fn, a1, a2, slot->save);
-
-	spin_lock_irqsave(&gb_bc_trap_lock, flags);
-	triggered = slot->triggered;
-	slot->active = false;
-	slot->task = NULL;
-	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-
-	if (!triggered)
-		gb_wfpu_leave(&frame);
+	if (!gb_guard_enter(&guard, false))
+		return (u32)STATUS_INSUFFICIENT_RESOURCES;
+	ret = gb_win64_call2_catch_raw(fn, a1, a2, guard.save);
+	gb_guard_leave(&guard);
 	return ret;
 }
 
 u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs)
 {
-	struct gb_wfpu_frame frame;
-	struct gb_bc_trap *slot = NULL;
-	unsigned long flags;
-	bool triggered = false;
+	struct gb_bc_trap guard;
 	u64 ret;
-	int i;
 
-	spin_lock_irqsave(&gb_bc_trap_lock, flags);
-	for (i = 0; i < (int)ARRAY_SIZE(gb_bc_traps); i++) {
-		if (!gb_bc_traps[i].active) {
-			slot = &gb_bc_traps[i];
-			slot->task = current;
-			slot->active = true;
-			slot->triggered = false;
-			slot->uac = true;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-
-	if (!slot)
-		return gb_win64_call_varargs(fn, args, nargs);
-
-	gb_wfpu_enter(&frame);
-	ret = gb_win64_call_varargs_uac_raw(fn, args, nargs, slot->save);
-
-	spin_lock_irqsave(&gb_bc_trap_lock, flags);
-	triggered = slot->triggered;
-	slot->active = false;
-	slot->uac = false;
-	slot->task = NULL;
-	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-
-	if (!triggered)
-		gb_wfpu_leave(&frame);
-	gb_uac_restore_if_active();
+	if (!gb_guard_enter(&guard, true))
+		return (u32)STATUS_INSUFFICIENT_RESOURCES;
+	ret = gb_win64_call_varargs_uac_raw(fn, args, nargs, guard.save);
+	gb_guard_leave(&guard);
 	return ret;
 }
 
 void gb_uac_restore_if_active(void)
 {
-	unsigned long flags;
-	bool active = false;
-	int i;
+	struct gb_wfpu_thread *t;
+	struct gb_bc_trap *guard;
 
-	spin_lock_irqsave(&gb_bc_trap_lock, flags);
-	for (i = 0; i < (int)ARRAY_SIZE(gb_bc_traps); i++) {
-		if (gb_bc_traps[i].active && gb_bc_traps[i].uac &&
-		    gb_bc_traps[i].task == current) {
-			active = true;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-	if (active || gb_ke_attach_uac_active())
+	if (!gb_wfpu_ready || in_interrupt())
+		return;
+	t = gb_ps_current_wfpu();
+	guard = t ? READ_ONCE(t->guard) : NULL;
+	if ((guard && guard->uac) || gb_ke_attach_uac_active())
 		gb_uac_rearm();
 }
 
 void gb_win64_try_bugcheck_unwind(u64 retval)
 {
-	u64 save[8];
-	unsigned long flags;
-	bool found = false;
-	int i;
+	struct gb_wfpu_thread *t;
+	struct gb_bc_trap *guard;
 
-	spin_lock_irqsave(&gb_bc_trap_lock, flags);
-	for (i = (int)ARRAY_SIZE(gb_bc_traps) - 1; i >= 0; i--) {
-		if (gb_bc_traps[i].active && gb_bc_traps[i].task == current) {
-			memcpy(save, gb_bc_traps[i].save, sizeof(save));
-			gb_bc_traps[i].triggered = true;
-			found = true;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_bc_trap_lock, flags);
-
-	if (found) {
-		gb_wfpu_unwind_current();
-		gb_win64_bugcheck_unwind_raw(save, retval);
+	if (!gb_wfpu_ready || in_interrupt() || irqs_disabled())
+		return;
+	t = gb_ps_current_wfpu();
+	guard = t ? READ_ONCE(t->guard) : NULL;
+	if (guard) {
+		guard->triggered = true;
+		/* Remove skipped stack-backed driver scopes before the raw
+		 * transfer invalidates their C frames. Preserve the outer owner.
+		 */
+		gb_driver_scope_unwind(guard->driver_mark);
+		gb_win64_bugcheck_unwind_raw(guard->save, retval);
 	}
 }
 

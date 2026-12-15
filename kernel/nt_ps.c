@@ -47,6 +47,7 @@
 #include "nt_section.h"
 #include "nt_wnf.h"
 #include "nt_alpc.h"
+#include "nt_win32k_exports.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -2698,6 +2699,11 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 
+	/* A suspended callback can outlive its task on a shared descriptor.
+	 * Its pinned ETHREAD is the identity, including across TID reuse.
+	 */
+	if (thread)
+		gb_w32_thread_exit((PETHREAD)thread->body);
 	while (victims) {
 		obj = victims;
 		victims = obj->reap_next;

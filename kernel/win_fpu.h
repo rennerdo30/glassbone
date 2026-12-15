@@ -21,14 +21,19 @@
 #define GB_WFPU_AREA_SIZE 1024
 
 /* Per-thread context, embedded in the thread object (nt_ps.c) */
+struct gb_bc_trap;
+
 struct gb_wfpu_thread {
 	struct preempt_notifier notifier;
+	struct gb_bc_trap       *guard;  /* innermost guarded call on this Linux task */
 	unsigned int            depth;   /* nesting of Windows calls in task context */
 	u8                      area[GB_WFPU_AREA_SIZE] __aligned(64);
 };
 
 /* What one entry did, so the matching exit can undo it */
 struct gb_wfpu_frame {
+	struct gb_wfpu_thread *thread;
+	unsigned int prior_depth;
 	u8 mode;
 	u8 irq_slot;
 };

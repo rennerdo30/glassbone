@@ -197,7 +197,11 @@ void gb_win64_call_finally_raw(void *fn, void *frame, u32 rearm_ac);
 void NTAPI gb_win64_local_unwind_raw(PVOID target_frame, PVOID target_ip);
 void gb_local_unwind_run(PVOID target_frame, PVOID target_ip, PVOID return_ip, u64 saved_rflags);
 u64 gb_win64_call2_catch_raw(void *fn, u64 a1, u64 a2, u64 save[8]);
-void __noreturn gb_win64_bugcheck_unwind_raw(const u64 save[8], u64 retval);
+/* The assembly thunk jumps into the saved guard. Keep the ordinary C call
+ * edge so objtool sees a tail jump or a return in its caller. External
+ * module symbols cannot be added to objtool's built-in noreturn list.
+ */
+void gb_win64_bugcheck_unwind_raw(const u64 save[8], u64 retval);
 void gb_uac_rearm(void);
 void gb_uac_clear(void);
 bool gb_ke_attach_uac_active(void);

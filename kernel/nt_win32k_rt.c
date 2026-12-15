@@ -19,7 +19,6 @@
 #include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
-#include <linux/rwsem.h>
 #include <linux/list.h>
 #include <linux/atomic.h>
 #include <linux/refcount.h>
@@ -429,7 +428,9 @@ struct gb_w32_worker {
 static DEFINE_MUTEX(gb_w32_pool_lock);
 static LIST_HEAD(gb_w32_all_workers);
 static LIST_HEAD(gb_w32_idle_workers);
+static DEFINE_SPINLOCK(gb_w32_suspended_lock);
 static LIST_HEAD(gb_w32_suspended_frames);
+static LIST_HEAD(gb_w32_exiting_frames);
 static atomic64_t gb_w32_next_token = ATOMIC64_INIT(1);
 static atomic_t gb_w32_worker_seq = ATOMIC_INIT(0);
 
@@ -546,7 +547,7 @@ static void gb_w32_maybe_flush_gdi_batch(void)
 		(void)gb_w32_invoke_callout(7, NULL, 0);
 }
 
-static void gb_fast_res_release_current(void);
+static void gb_fast_res_release_task(struct task_struct *task, bool cancelled);
 static void gb_fast_res_wake_all(void);
 
 static int gb_w32_worker_fn(void *arg)
@@ -589,9 +590,10 @@ static int gb_w32_worker_fn(void *arg)
 		/* Cancellation unwinds the driver stack without its normal release
 		 * path. Drop this NT owner's resources before clearing the alias.
 		 */
+		gb_ke_unwind_attachments(0);
 		if (READ_ONCE(frame->aborted))
 			gb_eres_abandon_current();
-		gb_fast_res_release_current();
+		gb_fast_res_release_task(current, READ_ONCE(frame->aborted));
 
 		kthread_unuse_mm(frame->caller_mm);
 		gb_ps_clear_kthread_alias(current);
@@ -651,34 +653,95 @@ static struct gb_w32_worker *gb_w32_worker_acquire(void)
 	return w;
 }
 
+/* The caller reference follows the frame from the suspended list to
+ * exactly one consumer. Detach the entire chain under the spinlock and
+ * unwind innermost first. Exiting tasks can arrive in atomic context.
+ */
+static void gb_w32_cancel_detached(struct list_head *frames)
+{
+	struct gb_w32_frame *f, *next;
+
+	list_for_each_entry_safe(f, next, frames, susp_node) {
+		list_del_init(&f->susp_node);
+		complete(&f->worker_resume);
+		wait_for_completion(&f->worker_done);
+		gb_w32_frame_put(f);
+	}
+}
+
+static void gb_w32_drain_exiting(struct work_struct *work)
+{
+	LIST_HEAD(frames);
+
+	spin_lock_irq(&gb_w32_suspended_lock);
+	list_splice_init(&gb_w32_exiting_frames, &frames);
+	spin_unlock_irq(&gb_w32_suspended_lock);
+	gb_w32_cancel_detached(&frames);
+}
+
+static DECLARE_WORK(gb_w32_exit_work, gb_w32_drain_exiting);
+
+void gb_w32_thread_exit(PETHREAD thread)
+{
+	struct gb_w32_frame *f, *tmp;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&gb_w32_suspended_lock, flags);
+	list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node) {
+		if (f->caller_ethread != thread)
+			continue;
+		WRITE_ONCE(f->aborted, true);
+		list_move(&f->susp_node, &gb_w32_exiting_frames);
+		found = true;
+	}
+	if (found)
+		schedule_work(&gb_w32_exit_work);
+	spin_unlock_irqrestore(&gb_w32_suspended_lock, flags);
+}
+
 static void gb_w32_abort_frames_for_tgid(pid_t tgid, bool all)
 {
 	struct gb_w32_frame *f, *tmp;
 	LIST_HEAD(victims);
 
-	for (;;) {
-		mutex_lock(&gb_w32_pool_lock);
-		list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node) {
-			if (all || f->caller_tgid == tgid) {
-				/* Like NtCallbackReturn, retire the innermost call first.
-				 * Mark the whole chain before resuming any one worker.
-				 */
-				WRITE_ONCE(f->aborted, true);
-				list_move(&f->susp_node, &victims);
-			}
-		}
-		mutex_unlock(&gb_w32_pool_lock);
-
-		if (list_empty(&victims))
-			break;
-
-		list_for_each_entry_safe(f, tmp, &victims, susp_node) {
-			list_del_init(&f->susp_node);
-			complete(&f->worker_resume);
-			wait_for_completion(&f->worker_done);
-			gb_w32_frame_put(f);
+	spin_lock_irq(&gb_w32_suspended_lock);
+	list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node) {
+		if (all || (f->caller_tgid == tgid && f->caller_mm == current->mm)) {
+			WRITE_ONCE(f->aborted, true);
+			list_move(&f->susp_node, &victims);
 		}
 	}
+	spin_unlock_irq(&gb_w32_suspended_lock);
+	gb_w32_cancel_detached(&victims);
+}
+
+void gb_w32_callback_undelivered(u64 token)
+{
+	PETHREAD caller = gb_ps_current_thread();
+	struct gb_w32_frame *f;
+	LIST_HEAD(victims);
+
+	if (!token || !caller)
+		return;
+	spin_lock_irq(&gb_w32_suspended_lock);
+	list_for_each_entry_reverse(f, &gb_w32_suspended_frames, susp_node) {
+		if (f->token == token && f->caller_ethread == caller &&
+		    f->caller_mm == current->mm) {
+			WRITE_ONCE(f->aborted, true);
+			list_move(&f->susp_node, &victims);
+			break;
+		}
+	}
+	spin_unlock_irq(&gb_w32_suspended_lock);
+	gb_w32_cancel_detached(&victims);
+}
+
+static void gb_w32_publish_frame(struct gb_w32_frame *frame)
+{
+	spin_lock_irq(&gb_w32_suspended_lock);
+	list_add_tail(&frame->susp_node, &gb_w32_suspended_frames);
+	spin_unlock_irq(&gb_w32_suspended_lock);
 }
 
 void gb_w32_workers_shutdown(void)
@@ -687,6 +750,7 @@ void gb_w32_workers_shutdown(void)
 	LIST_HEAD(workers);
 
 	gb_w32_abort_frames_for_tgid(0, true);
+	flush_work(&gb_w32_exit_work);
 
 	mutex_lock(&gb_w32_pool_lock);
 	list_splice_init(&gb_w32_all_workers, &workers);
@@ -705,6 +769,7 @@ void gb_w32_workers_shutdown(void)
 	}
 	mutex_unlock(&gb_w32_pool_lock);
 	gb_fast_res_wake_all();
+	gb_eres_wake_waiters();
 
 	list_for_each_entry_safe(w, tmp, &workers, all_node) {
 		list_del(&w->all_node);
@@ -768,6 +833,7 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 	complete(&frame->worker_resume);
 	wake_up_process(frame->worker_task);
 	gb_fast_res_wake_all();
+	gb_eres_wake_waiters();
 	if (!wait_for_completion_timeout(&frame->worker_done, msecs_to_jiffies(2000)))
 		pr_warn_ratelimited("glassbone: GUI worker still draining pid=%d ssn=%#x\n",
 					frame->caller_tgid, frame->ssn);
@@ -887,9 +953,7 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 			req->cb_token = frame->token;
 			req->cb_api_num = frame->cb_api_num;
 			req->cb_in_len = frame->cb_in_len;
-			mutex_lock(&gb_w32_pool_lock);
-			list_add_tail(&frame->susp_node, &gb_w32_suspended_frames);
-			mutex_unlock(&gb_w32_pool_lock);
+			gb_w32_publish_frame(frame);
 			return 0;
 		}
 
@@ -926,7 +990,7 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 	req->cb_api_num = 0;
 	req->cb_in_len = 0;
 
-	mutex_lock(&gb_w32_pool_lock);
+	spin_lock_irq(&gb_w32_suspended_lock);
 	/* Callback returns unwind this thread's innermost frame only. */
 	list_for_each_entry_reverse(f, &gb_w32_suspended_frames, susp_node) {
 		if (f->caller_ethread == caller && f->caller_mm == current->mm) {
@@ -937,7 +1001,7 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 			break;
 		}
 	}
-	mutex_unlock(&gb_w32_pool_lock);
+	spin_unlock_irq(&gb_w32_suspended_lock);
 
 	if (!frame)
 		return -ENOENT;
@@ -956,11 +1020,10 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 
 	if (frame->cb_state == GB_W32_STATUS_CALLBACK) {
 		req->cb_state = GB_W32_STATUS_CALLBACK;
+		req->cb_token = frame->token;
 		req->cb_api_num = frame->cb_api_num;
 		req->cb_in_len = frame->cb_in_len;
-		mutex_lock(&gb_w32_pool_lock);
-		list_add_tail(&frame->susp_node, &gb_w32_suspended_frames);
-		mutex_unlock(&gb_w32_pool_lock);
+		gb_w32_publish_frame(frame);
 		return 0;
 	}
 
@@ -1297,14 +1360,26 @@ static BOOLEAN NTAPI rt_ExTryConvertPushLockSharedToExclusiveEx(u64 *lock, ULONG
 	return __sync_bool_compare_and_swap(lock, 0x11ULL, 1ULL) ? 1 : 0;
 }
 
+/* A read lock belongs to an NT owner, but cancellation must be able to
+ * retire just the worker that acquired it. Owner entries are opaque identities
+ * here. The driver's stack may already have unwound when we drop a reader.
+ */
+struct gb_fast_reader {
+	struct list_head node;
+	struct task_struct *task;
+	PVOID owner;
+	PVOID entry;
+};
+
 struct gb_fast_res_entry {
 	struct list_head node;
 	PVOID res;
-	struct rw_semaphore rw;
 	PVOID excl_owner;
 	struct task_struct *excl_task;
 	u32 excl_depth;
-	atomic_t shared_cnt;
+	u32 waiters;
+	struct list_head readers;
+	struct gb_fast_reader first_reader;
 };
 
 static inline PVOID gb_fast_res_cur_owner(void)
@@ -1317,97 +1392,125 @@ static inline PVOID gb_fast_res_cur_owner(void)
 static LIST_HEAD(gb_fast_resources);
 static DEFINE_SPINLOCK(gb_fast_res_spin);
 static DECLARE_WAIT_QUEUE_HEAD(gb_fast_res_wq);
+static atomic64_t gb_fast_res_seq = ATOMIC64_INIT(0);
 
 static void gb_fast_res_wake_all(void)
 {
+	atomic64_inc(&gb_fast_res_seq);
 	wake_up_all(&gb_fast_res_wq);
-}
-
-static void gb_fast_res_release_current(void)
-{
-	for (;;) {
-		struct gb_fast_res_entry *e, *hit = NULL;
-		unsigned long flags;
-
-		spin_lock_irqsave(&gb_fast_res_spin, flags);
-		list_for_each_entry(e, &gb_fast_resources, node) {
-			if (READ_ONCE(e->excl_task) == current) {
-				e->excl_depth = 0;
-				WRITE_ONCE(e->excl_owner, NULL);
-				WRITE_ONCE(e->excl_task, NULL);
-				hit = e;
-				break;
-			}
-		}
-		spin_unlock_irqrestore(&gb_fast_res_spin, flags);
-		if (!hit)
-			break;
-		up_write(&hit->rw);
-		wake_up_all(&gb_fast_res_wq);
-	}
 }
 
 static bool gb_fast_res_should_abort(void)
 {
 	if (gb_ke_is_unloading() || gb_w32_current_frame_aborted())
 		return true;
-	if ((current->flags & PF_KTHREAD) && kthread_should_stop())
-		return true;
-	if (!(current->flags & PF_KTHREAD) && fatal_signal_pending(current))
-		return true;
-	return false;
+	return (current->flags & PF_KTHREAD) ? kthread_should_stop() :
+		fatal_signal_pending(current);
 }
 
-static struct gb_fast_res_entry *gb_fast_res_find_or_add(PVOID res)
+static struct gb_fast_res_entry *gb_fast_res_find_locked(PVOID res, bool create)
 {
 	struct gb_fast_res_entry *e;
+
+	list_for_each_entry(e, &gb_fast_resources, node)
+		if (e->res == res)
+			return e;
+	if (!create || !res)
+		return NULL;
+	e = kzalloc(sizeof(*e), GFP_ATOMIC);
+	if (e) {
+		e->res = res;
+		INIT_LIST_HEAD(&e->readers);
+		list_add_tail(&e->node, &gb_fast_resources);
+	}
+	return e;
+}
+
+static void gb_fast_res_drop_reader(struct gb_fast_res_entry *e, struct gb_fast_reader *r)
+{
+	list_del(&r->node);
+	if (r == &e->first_reader)
+		r->task = NULL;
+	else
+		kfree(r);
+}
+
+static void gb_fast_res_free_locked(struct gb_fast_res_entry *e)
+{
+	struct gb_fast_reader *r, *tmp;
+
+	list_for_each_entry_safe(r, tmp, &e->readers, node)
+		gb_fast_res_drop_reader(e, r);
+	list_del(&e->node);
+	kfree(e);
+}
+
+static void gb_fast_res_release_task(struct task_struct *task, bool cancelled)
+{
+	struct gb_fast_res_entry *e;
+	struct gb_fast_reader *r, *tmp;
+	PVOID owner = cancelled ? gb_fast_res_cur_owner() : NULL;
 	unsigned long flags;
+	bool changed = false;
 
 	spin_lock_irqsave(&gb_fast_res_spin, flags);
 	list_for_each_entry(e, &gb_fast_resources, node) {
-		if (e->res == res) {
-			spin_unlock_irqrestore(&gb_fast_res_spin, flags);
-			return e;
+		if (e->excl_task == task) {
+			e->excl_depth = 0;
+			e->excl_owner = NULL;
+			e->excl_task = NULL;
+			changed = true;
+		}
+		if (!cancelled)
+			continue;
+		list_for_each_entry_safe(r, tmp, &e->readers, node) {
+			if (r->task == task && r->owner == owner) {
+				gb_fast_res_drop_reader(e, r);
+				changed = true;
+			}
 		}
 	}
 	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+	if (changed)
+		gb_fast_res_wake_all();
+}
 
-	e = kzalloc(sizeof(*e), GFP_ATOMIC);
-	if (!e)
-		return NULL;
-	e->res = res;
-	init_rwsem(&e->rw);
-	spin_lock_irqsave(&gb_fast_res_spin, flags);
-	list_add_tail(&e->node, &gb_fast_resources);
-	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
-	return e;
+void gb_fast_res_release_for_task(struct task_struct *task)
+{
+	if (task)
+		gb_fast_res_release_task(task, true);
 }
 
 static NTSTATUS NTAPI rt_ExInitializeFastResource(PVOID res)
 {
+	unsigned long flags;
+	bool created;
+
 	if (!res)
 		return STATUS_INVALID_PARAMETER;
-	memset(res, 0, 104); /* sizeof(ERESOURCE) */
-	return gb_fast_res_find_or_add(res) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+	memset(res, 0, 104);
+	spin_lock_irqsave(&gb_fast_res_spin, flags);
+	created = gb_fast_res_find_locked(res, true) != NULL;
+	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+	return created ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
 static NTSTATUS NTAPI rt_ExDeleteFastResource(PVOID res)
 {
-	struct gb_fast_res_entry *e, *tmp;
+	struct gb_fast_res_entry *e;
 	unsigned long flags;
+	NTSTATUS st = STATUS_SUCCESS;
 
-	if (!res)
-		return STATUS_SUCCESS;
 	spin_lock_irqsave(&gb_fast_res_spin, flags);
-	list_for_each_entry_safe(e, tmp, &gb_fast_resources, node) {
-		if (e->res == res) {
-			list_del(&e->node);
-			kfree(e);
-			break;
-		}
+	e = gb_fast_res_find_locked(res, false);
+	if (e) {
+		if (e->waiters || e->excl_owner || !list_empty(&e->readers))
+			st = STATUS_UNSUCCESSFUL;
+		else
+			gb_fast_res_free_locked(e);
 	}
 	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
-	return STATUS_SUCCESS;
+	return st;
 }
 
 static void NTAPI rt_ExInitializeFastOwnerEntry(PVOID owner_entry)
@@ -1418,131 +1521,120 @@ static void NTAPI rt_ExInitializeFastOwnerEntry(PVOID owner_entry)
 	}
 }
 
+/* Serialize ownership and admission under one lock. Different Linux workers
+ * can recurse as the same NT thread, so a Linux task-owned writer lock cannot
+ * represent this directly. The sequence covers a release before queueing.
+ */
+static BOOLEAN gb_fast_res_acquire(PVOID res, PVOID entry, BOOLEAN wait, bool exclusive)
+{
+	PVOID me = gb_fast_res_cur_owner();
+	struct gb_fast_res_entry *e;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_fast_res_spin, flags);
+	e = gb_fast_res_find_locked(res, true);
+	if (!e)
+		goto failed;
+	while (e->excl_owner != me &&
+	       (e->excl_owner || (exclusive && !list_empty(&e->readers)))) {
+		s64 seq = atomic64_read(&gb_fast_res_seq);
+		int rc;
+
+		if (!wait)
+			goto failed;
+		e->waiters++;
+		spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+		rc = wait_event_killable(gb_fast_res_wq, gb_fast_res_should_abort() ||
+					 atomic64_read(&gb_fast_res_seq) != seq);
+		spin_lock_irqsave(&gb_fast_res_spin, flags);
+		e->waiters--;
+		if (rc || gb_fast_res_should_abort()) {
+			spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+			return 0;
+		}
+	}
+	if (e->excl_owner == me) {
+		e->excl_depth++;
+		exclusive = true;
+	} else if (exclusive) {
+		e->excl_owner = me;
+		e->excl_task = current;
+		e->excl_depth = 1;
+	} else {
+		struct gb_fast_reader *r = !e->first_reader.task ? &e->first_reader :
+			kmalloc(sizeof(*r), GFP_ATOMIC);
+
+		if (!r)
+			goto failed;
+		r->owner = me;
+		r->entry = entry;
+		r->task = current;
+		list_add(&r->node, &e->readers);
+	}
+	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+	if (entry)
+		*((u8 *)entry + 0x20) = exclusive;
+	return 1;
+failed:
+	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+	return 0;
+}
+
 static BOOLEAN NTAPI rt_ExAcquireFastResourceExclusive(PVOID res, PVOID owner_entry,
 						       BOOLEAN wait)
 {
-	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
-	PVOID me = gb_fast_res_cur_owner();
-
-	if (owner_entry)
-		*((u8 *)owner_entry + 0x20) = 1; /* exclusive flag */
-	if (!e)
-		return 1;
-	if (READ_ONCE(e->excl_owner) == me) {
-		e->excl_depth++;
-		return 1;
-	}
-	if (wait) {
-		while (!down_write_trylock(&e->rw)) {
-			if (gb_fast_res_should_abort()) {
-				gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
-				return 0;
-			}
-			wait_event_interruptible_timeout(
-				gb_fast_res_wq,
-				gb_fast_res_should_abort() ||
-				(!READ_ONCE(e->excl_owner) &&
-				 atomic_read(&e->shared_cnt) == 0),
-				msecs_to_jiffies(20));
-		}
-	} else {
-		if (!down_write_trylock(&e->rw))
-			return 0;
-	}
-	WRITE_ONCE(e->excl_owner, me);
-	WRITE_ONCE(e->excl_task, current);
-	e->excl_depth = 1;
-	return 1;
+	return gb_fast_res_acquire(res, owner_entry, wait, true);
 }
 
 static BOOLEAN NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry,
 						    BOOLEAN wait)
 {
-	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
-	PVOID me = gb_fast_res_cur_owner();
-
-	if (owner_entry)
-		*((u8 *)owner_entry + 0x20) = 0; /* shared flag */
-	if (!e)
-		return 1;
-	if (READ_ONCE(e->excl_owner) == me) {
-		if (owner_entry)
-			*((u8 *)owner_entry + 0x20) = 1;
-		e->excl_depth++;
-		return 1;
-	}
-	if (wait) {
-		while (!down_read_trylock(&e->rw)) {
-			if (gb_fast_res_should_abort()) {
-				gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
-				return 0;
-			}
-			wait_event_interruptible_timeout(
-				gb_fast_res_wq,
-				gb_fast_res_should_abort() ||
-				!READ_ONCE(e->excl_owner),
-				msecs_to_jiffies(20));
-		}
-		atomic_inc(&e->shared_cnt);
-		return 1;
-	}
-	if (!down_read_trylock(&e->rw))
-		return 0;
-	atomic_inc(&e->shared_cnt);
-	return 1;
+	return gb_fast_res_acquire(res, owner_entry, wait, false);
 }
 
 static void NTAPI rt_ExReleaseFastResource(PVOID res, PVOID owner_entry)
 {
-	struct gb_fast_res_entry *e = gb_fast_res_find_or_add(res);
 	PVOID me = gb_fast_res_cur_owner();
-	bool excl = owner_entry && (*((u8 *)owner_entry + 0x20) != 0);
-
-	if (!e)
-		return;
-	if (excl || READ_ONCE(e->excl_owner) == me) {
-		if (READ_ONCE(e->excl_owner) != me)
-			return;
-		if (e->excl_depth > 1) {
-			e->excl_depth--;
-			return;
-		}
-		e->excl_depth = 0;
-		WRITE_ONCE(e->excl_owner, NULL);
-		WRITE_ONCE(e->excl_task, NULL);
-		up_write(&e->rw);
-		wake_up_all(&gb_fast_res_wq);
-	} else {
-		if (atomic_dec_if_positive(&e->shared_cnt) >= 0) {
-			up_read(&e->rw);
-			wake_up_all(&gb_fast_res_wq);
-		}
-	}
-}
-
-void gb_fast_res_release_for_task(struct task_struct *task)
-{
 	struct gb_fast_res_entry *e;
 	unsigned long flags;
+	bool wake = false;
 
-	if (!task)
-		return;
 	spin_lock_irqsave(&gb_fast_res_spin, flags);
-	list_for_each_entry(e, &gb_fast_resources, node) {
-		if (READ_ONCE(e->excl_task) == task) {
-			e->excl_depth = 0;
-			WRITE_ONCE(e->excl_owner, NULL);
-			WRITE_ONCE(e->excl_task, NULL);
-			up_write(&e->rw);
+	e = gb_fast_res_find_locked(res, false);
+	if (e && e->excl_owner == me) {
+		if (!--e->excl_depth) {
+			e->excl_owner = NULL;
+			e->excl_task = NULL;
+			wake = true;
+		}
+	} else if (e) {
+		struct gb_fast_reader *r;
+
+		list_for_each_entry(r, &e->readers, node) {
+			if (owner_entry ? r->entry == owner_entry : r->owner == me) {
+				gb_fast_res_drop_reader(e, r);
+				wake = list_empty(&e->readers);
+				break;
+			}
 		}
 	}
 	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+	if (wake)
+		gb_fast_res_wake_all();
 }
 
 static BOOLEAN NTAPI rt_ExIsFastResourceContended(PVOID res)
 {
-	(void)res;
-	return 0;
+	struct gb_fast_res_entry *e;
+	unsigned long flags;
+	bool contended;
+
+	spin_lock_irqsave(&gb_fast_res_spin, flags);
+	e = gb_fast_res_find_locked(res, false);
+	contended = e && e->waiters;
+	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
+	return contended;
 }
 
 static void NTAPI rt_ExEnterCriticalRegionAndAcquireFastMutexUnsafe(PVOID fm)
@@ -2889,6 +2981,10 @@ static int gb_create_w32_type(const WCHAR *name, POBJECT_TYPE *out)
 				     0x00020004U, 0x001F000FU, out);
 }
 
+#ifdef GB_TEST_GUARD_UNWIND
+#include "guard_unwind_test.h"
+#endif
+
 int gb_win32k_exports_init(void)
 {
 	static const WCHAR n_winsta[] = { 'W','i','n','d','o','w','S','t','a','t','i','o','n',0 };
@@ -2911,7 +3007,11 @@ int gb_win32k_exports_init(void)
 	    gb_create_w32_type(n_act, &gb_ex_activation_type) ||
 	    gb_create_w32_type(n_raw, &gb_ex_raw_input_manager_type))
 		return -ENOMEM;
+#ifdef GB_TEST_GUARD_UNWIND
+	return gb_guard_unwind_test();
+#else
 	return 0;
+#endif
 }
 
 void gb_win32k_exports_exit(void)
@@ -2943,10 +3043,8 @@ void gb_win32k_exports_exit(void)
 	mutex_unlock(&gb_w32rt_lock);
 
 	spin_lock_irqsave(&gb_fast_res_spin, flags);
-	list_for_each_entry_safe(fe, fetmp, &gb_fast_resources, node) {
-		list_del(&fe->node);
-		kfree(fe);
-	}
+	list_for_each_entry_safe(fe, fetmp, &gb_fast_resources, node)
+		gb_fast_res_free_locked(fe);
 	spin_unlock_irqrestore(&gb_fast_res_spin, flags);
 
 	{

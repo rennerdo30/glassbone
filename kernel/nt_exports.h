@@ -45,6 +45,8 @@ struct gb_loaded_driver *gb_nt_thread_driver(void);
 void gb_maybe_terminate_stopping_kthread(NTSTATUS status);
 void gb_eres_abandon_current(void);
 void gb_eres_wake_waiters(void);
+u64 gb_ke_attachment_mark(void);
+void gb_ke_unwind_attachments(u64 mark);
 void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2);
 
 /* One exported symbol of an emulated module */

@@ -305,6 +305,8 @@ struct gb_attach_frame {
 	struct list_head    list;
 	struct task_struct *caller;
 	struct task_struct *target;
+	PEPROCESS           process;
+	u64                 sequence;
 	struct mm_struct   *target_mm;
 	struct mm_struct   *prev_mm;
 	PEPROCESS           prev_process;
@@ -314,6 +316,7 @@ struct gb_attach_frame {
 
 static DEFINE_SPINLOCK(gb_attach_lock);
 static LIST_HEAD(gb_attach_frames);
+static atomic64_t gb_attach_sequence = ATOMIC64_INIT(0);
 
 static struct task_struct *gb_get_attached_task(void)
 {
@@ -8950,16 +8953,19 @@ static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 	struct task_struct *target = NULL;
 	struct gb_attach_frame *af;
 	struct mm_struct *mm = NULL;
-	struct mm_struct *prev_mm = NULL;
-	bool used_kthread_mm = false;
 	unsigned long flags;
 
 	if (apc_state) {
 		memset(apc_state, 0, sizeof(*apc_state));
 		apc_state->Process = prev_proc;
 	}
-	if (!process)
+	if (!thread || !process || !gb_ps_reference(process))
 		return;
+	af = kzalloc(sizeof(*af), GFP_KERNEL);
+	if (!af) {
+		gb_ps_dereference(process);
+		return;
+	}
 	gb_ps_set_thread_apc_process(thread, process);
 
 	/* NULL for the System process: kernel memory only, nothing to switch */
@@ -8972,34 +8978,20 @@ static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 
 		mm = get_task_mm(target);
 		if ((current->flags & PF_KTHREAD) && mm && mm != current->mm) {
-			prev_mm = current->mm;
-			if (prev_mm)
-				kthread_unuse_mm(prev_mm);
+			af->prev_mm = current->mm;
+			if (af->prev_mm)
+				kthread_unuse_mm(af->prev_mm);
 			kthread_use_mm(mm);
-			used_kthread_mm = true;
+			af->used_kthread_mm = true;
 		}
 	}
 
-	af = kzalloc(sizeof(*af), GFP_KERNEL);
-	if (!af) {
-		if (used_kthread_mm) {
-			kthread_unuse_mm(mm);
-			if (prev_mm)
-				kthread_use_mm(prev_mm);
-		}
-		if (mm)
-			mmput(mm);
-		if (target)
-			put_task_struct(target);
-		gb_ps_set_thread_apc_process(thread, prev_proc);
-		return;
-	}
 	af->caller = current;
 	af->target = target;
+	af->process = process;
+	af->sequence = atomic64_inc_return(&gb_attach_sequence);
 	af->target_mm = mm;
-	af->prev_mm = prev_mm;
 	af->prev_process = prev_proc;
-	af->used_kthread_mm = used_kthread_mm;
 	af->apc_state = apc_state;
 
 	spin_lock_irqsave(&gb_attach_lock, flags);
@@ -9010,40 +9002,60 @@ static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 		gb_uac_rearm();
 }
 
-static void gb_ke_detach_common(PKAPC_STATE apc_state)
+u64 gb_ke_attachment_mark(void)
+{
+	return atomic64_read(&gb_attach_sequence);
+}
+
+/* The stack-supplied KAPC_STATE may have disappeared in an unwind. Everything
+ * needed to restore the previous attachment lives in the host record.
+ */
+static bool gb_ke_pop_attachment(PKAPC_STATE apc_state, bool unwind, u64 mark)
 {
 	struct gb_attach_frame *af, *found = NULL;
-	PEPROCESS restore_proc = apc_state ? apc_state->Process : NULL;
 	unsigned long flags;
 
 	spin_lock_irqsave(&gb_attach_lock, flags);
 	list_for_each_entry(af, &gb_attach_frames, list) {
-		if (af->caller == current && af->apc_state == apc_state) {
+		if (af->caller != current)
+			continue;
+		if (unwind ? af->sequence > mark : af->apc_state == apc_state) {
 			list_del(&af->list);
 			found = af;
-			break;
 		}
+		break; /* Never detach across another live attachment. */
 	}
 	spin_unlock_irqrestore(&gb_attach_lock, flags);
 
-	if (found) {
-		if (!apc_state)
-			restore_proc = found->prev_process;
-		if (found->used_kthread_mm && found->target_mm) {
-			kthread_unuse_mm(found->target_mm);
-			if (found->prev_mm)
-				kthread_use_mm(found->prev_mm);
-		}
-		if (found->target_mm)
-			mmput(found->target_mm);
-		if (found->target)
-			put_task_struct(found->target);
-		kfree(found);
-	}
-	gb_ps_set_thread_apc_process(gb_ps_current_thread(), restore_proc);
-	if (apc_state)
-		apc_state->Process = NULL;
+	if (!found)
+		return false;
 	gb_uac_clear();
+	if (found->used_kthread_mm) {
+		kthread_unuse_mm(found->target_mm);
+		if (found->prev_mm)
+			kthread_use_mm(found->prev_mm);
+	}
+	gb_ps_set_thread_apc_process(gb_ps_current_thread(), found->prev_process);
+	if (found->target_mm)
+		mmput(found->target_mm);
+	if (found->target)
+		put_task_struct(found->target);
+	gb_ps_dereference(found->process);
+	kfree(found);
+	return true;
+}
+
+void gb_ke_unwind_attachments(u64 mark)
+{
+	while (gb_ke_pop_attachment(NULL, true, mark))
+		;
+	gb_uac_clear();
+}
+
+static void gb_ke_detach_common(PKAPC_STATE apc_state)
+{
+	if (gb_ke_pop_attachment(apc_state, false, 0) && apc_state)
+		apc_state->Process = NULL;
 	gb_uac_restore_if_active();
 }
 
