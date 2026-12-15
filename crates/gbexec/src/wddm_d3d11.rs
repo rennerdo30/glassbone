@@ -569,6 +569,8 @@ struct Gl11Backend {
     enabled_attrib_mask: Cell<u32>,
     work_fbo: u32,
     read_fbo: u32,
+    // Keep display transfers independent of the draw pipeline's MRT/depth state.
+    present_fbos: [u32; 2],
     default_tex_2d: u32,
 }
 unsafe impl Send for Gl11Backend {}
@@ -598,141 +600,170 @@ impl Gl11Backend {
             let make_current: FnEglMakeCurrent = core::mem::transmute(egl_sym("eglMakeCurrent"));
             let get_proc: FnEglGetProcAddress = core::mem::transmute(egl_sym("eglGetProcAddress"));
 
-            // Prefer EGL_PLATFORM_GBM_MESA on /dev/dri/renderD128 so zero-copy GBM DMA-BUF
-            // presentation BOs can be allocated and shared directly with Wayland compositors
-            // (including virgl where glTexImage2D exports a 4KB guest stub BO).
-            let mut gbm_api: Option<GbmApi> = None;
-            let mut dpy = ptr::null_mut();
-            let lib_gbm = dlopen(c"libgbm.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
-            if !lib_gbm.is_null() {
-                let drm_fd = open(c"/dev/dri/renderD128".as_ptr(), 2 /* O_RDWR */);
-                if drm_fd >= 0 {
-                    let p_create = dlsym(lib_gbm, c"gbm_create_device".as_ptr());
-                    let p_destroy = dlsym(lib_gbm, c"gbm_device_destroy".as_ptr());
-                    if !p_create.is_null() && !p_destroy.is_null() {
-                        let destroy_device: FnGbmDestroyDevice = core::mem::transmute(p_destroy);
-                        let gbm_create: FnGbmCreateDevice = core::mem::transmute(p_create);
-                        let gdev = gbm_create(drm_fd);
-                        if !gdev.is_null() {
-                            let gdpy = get_plat_dpy(EGL_PLATFORM_GBM_MESA, gdev, ptr::null());
-                            if !gdpy.is_null() {
-                                let (mut gmaj, mut gmin) = (0i32, 0i32);
-                                if egl_init(gdpy, &mut gmaj, &mut gmin) != 0 {
-                                    dpy = gdpy;
-                                    gbm_api = Some(GbmApi {
-                                        drm_fd,
-                                        dev: gdev,
-                                        destroy_device,
-                                    });
-                                }
-                            }
-                            if gbm_api.is_none() {
-                                destroy_device(gdev);
+            let destroy_ctx: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
+                core::mem::transmute(egl_sym("eglDestroyContext"));
+            let destroy_surf: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
+                core::mem::transmute(egl_sym("eglDestroySurface"));
+            let terminate: unsafe extern "C" fn(*mut c_void) -> u32 =
+                core::mem::transmute(egl_sym("eglTerminate"));
+            let egl_error: unsafe extern "C" fn() -> u32 =
+                core::mem::transmute(egl_sym("eglGetError"));
+            if bind_api(EGL_OPENGL_API) == 0 {
+                eprintln!("[glassbone-d3d11] eglBindAPI failed ({:#x})", egl_error());
+                return None;
+            }
+            // GBM may still select a hardware driver when Mesa software rendering
+            // was explicitly requested. In that case go straight to surfaceless EGL.
+            let software = std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|s| {
+                matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            });
+            let mut gbm_api = None;
+            if !software {
+                let lib = dlopen(c"libgbm.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+                if !lib.is_null() {
+                    let create = dlsym(lib, c"gbm_create_device".as_ptr());
+                    let destroy = dlsym(lib, c"gbm_device_destroy".as_ptr());
+                    if !create.is_null() && !destroy.is_null() {
+                        let create: FnGbmCreateDevice = core::mem::transmute(create);
+                        let drm_fd = open(c"/dev/dri/renderD128".as_ptr(), 2 | 0x80000); // O_RDWR | O_CLOEXEC
+                        if drm_fd >= 0 {
+                            let dev = create(drm_fd);
+                            if dev.is_null() {
+                                close(drm_fd);
+                            } else {
+                                gbm_api = Some(GbmApi {
+                                    drm_fd,
+                                    dev,
+                                    destroy_device: core::mem::transmute(destroy),
+                                });
                             }
                         }
                     }
-                    if gbm_api.is_none() {
-                        close(drm_fd);
+                }
+            }
+            let try_context = |dpy: *mut c_void, gbm: bool| {
+                let cfg_attrs_gbm = [
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_BIT,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_NONE,
+                ];
+                let cfg_attrs_pbuf = [
+                    EGL_SURFACE_TYPE,
+                    EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_BIT,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_ALPHA_SIZE,
+                    8,
+                    EGL_DEPTH_SIZE,
+                    24,
+                    EGL_STENCIL_SIZE,
+                    8,
+                    EGL_NONE,
+                ];
+                let mut cfg: *mut c_void = ptr::null_mut();
+                let mut ncfg = 0i32;
+                let cfg_ptr = if gbm {
+                    cfg_attrs_gbm.as_ptr()
+                } else {
+                    cfg_attrs_pbuf.as_ptr()
+                };
+                if choose_cfg(dpy, cfg_ptr, &mut cfg, 1, &mut ncfg) == 0 || ncfg == 0 {
+                    return None;
+                }
+                let surf = if gbm {
+                    ptr::null_mut()
+                } else {
+                    let pbuf_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
+                    create_pbuf(dpy, cfg, pbuf_attrs.as_ptr())
+                };
+
+                // Request EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR when supported so releasing the
+                // context between DDI calls does not trigger an implicit glFlush() on every draw.
+                let ctx_attrs_43_no_flush = [
+                    EGL_CONTEXT_MAJOR_VERSION,
+                    4,
+                    EGL_CONTEXT_MINOR_VERSION,
+                    3,
+                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    EGL_CONTEXT_RELEASE_BEHAVIOR_KHR,
+                    EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR,
+                    EGL_NONE,
+                ];
+                let ctx_attrs_43 = [
+                    EGL_CONTEXT_MAJOR_VERSION,
+                    4,
+                    EGL_CONTEXT_MINOR_VERSION,
+                    3,
+                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    EGL_NONE,
+                ];
+                let mut no_flush = true;
+                let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43_no_flush.as_ptr());
+                if ctx.is_null() {
+                    no_flush = false;
+                    ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
+                }
+                if (!gbm && surf.is_null())
+                    || ctx.is_null()
+                    || make_current(dpy, surf, surf, ctx) == 0
+                {
+                    eprintln!(
+                        "[glassbone-d3d11] GL 4.3 context failed (gbm={gbm}, EGL={:#x})",
+                        egl_error()
+                    );
+                    if !ctx.is_null() {
+                        destroy_ctx(dpy, ctx);
+                    }
+                    if !surf.is_null() {
+                        destroy_surf(dpy, surf);
+                    }
+                    return None;
+                }
+                Some((ctx, surf, no_flush))
+            };
+
+            // The renderer uses core 4.3 features. An unconstrained context can
+            // silently be 2.1 and turn the first frame into GL_INVALID_ENUM.
+            let (dpy, ctx, surf, no_flush) = loop {
+                let dpy = match &gbm_api {
+                    Some(gbm) => get_plat_dpy(EGL_PLATFORM_GBM_MESA, gbm.dev, ptr::null()),
+                    None => {
+                        get_plat_dpy(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null())
+                    }
+                };
+                let (mut major, mut minor) = (0, 0);
+                if !dpy.is_null() && egl_init(dpy, &mut major, &mut minor) != 0 {
+                    if let Some((ctx, surf, no_flush)) = try_context(dpy, gbm_api.is_some()) {
+                        break (dpy, ctx, surf, no_flush);
+                    }
+                    // Only the display bound to our private GBM device belongs to us.
+                    if gbm_api.is_some() {
+                        terminate(dpy);
                     }
                 }
-            }
-            if dpy.is_null() {
-                dpy = get_plat_dpy(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null());
-                if dpy.is_null() {
+                if gbm_api.take().is_none() {
+                    eprintln!(
+                        "[glassbone-d3d11] no EGL OpenGL 4.3 backend available (EGL={:#x})",
+                        egl_error()
+                    );
                     return None;
                 }
-                let (mut maj, mut min) = (0i32, 0i32);
-                if egl_init(dpy, &mut maj, &mut min) == 0 {
-                    return None;
-                }
-            }
-            bind_api(EGL_OPENGL_API);
-
-            let cfg_attrs_gbm = [
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_NONE,
-            ];
-            let cfg_attrs_pbuf = [
-                EGL_SURFACE_TYPE,
-                EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_ALPHA_SIZE,
-                8,
-                EGL_DEPTH_SIZE,
-                24,
-                EGL_STENCIL_SIZE,
-                8,
-                EGL_NONE,
-            ];
-            let mut cfg: *mut c_void = ptr::null_mut();
-            let mut ncfg = 0i32;
-            let cfg_ptr = if gbm_api.is_some() {
-                cfg_attrs_gbm.as_ptr()
-            } else {
-                cfg_attrs_pbuf.as_ptr()
+                eprintln!("[glassbone-d3d11] retrying GL 4.3 on surfaceless EGL");
             };
-            if choose_cfg(dpy, cfg_ptr, &mut cfg, 1, &mut ncfg) == 0 || ncfg == 0 {
-                return None;
-            }
-            let surf = if gbm_api.is_some() {
-                ptr::null_mut()
-            } else {
-                let pbuf_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
-                create_pbuf(dpy, cfg, pbuf_attrs.as_ptr())
-            };
-
-            // Request EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR when supported so releasing the
-            // context between DDI calls does not trigger an implicit glFlush() on every draw.
-            let ctx_attrs_43_no_flush = [
-                EGL_CONTEXT_MAJOR_VERSION,
-                4,
-                EGL_CONTEXT_MINOR_VERSION,
-                3,
-                EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                EGL_CONTEXT_RELEASE_BEHAVIOR_KHR,
-                EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR,
-                EGL_NONE,
-            ];
-            let ctx_attrs_43 = [
-                EGL_CONTEXT_MAJOR_VERSION,
-                4,
-                EGL_CONTEXT_MINOR_VERSION,
-                3,
-                EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                EGL_NONE,
-            ];
-            let mut no_flush = true;
-            let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43_no_flush.as_ptr());
-            if ctx.is_null() {
-                no_flush = false;
-                ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
-            }
-            if ctx.is_null() {
-                let fallback = [EGL_NONE];
-                ctx = create_ctx(dpy, cfg, ptr::null_mut(), fallback.as_ptr());
-            }
-            if (gbm_api.is_none() && surf.is_null())
-                || ctx.is_null()
-                || make_current(dpy, surf, surf, ctx) == 0
-            {
-                return None;
-            }
 
             let gl_sym = |name: &str| -> *mut c_void {
                 let cs = CString::new(name).unwrap();
@@ -761,7 +792,7 @@ impl Gl11Backend {
                     .unwrap_or("?")
             };
             eprintln!(
-                "[glassbone-d3d11] Mesa EGL/GL 4.3 backend active: {rstr} / {vstr} (gbm={}, no_flush={no_flush})",
+                "[glassbone-d3d11] Mesa EGL renderer {rstr} / {vstr} (gbm={}, no_flush={no_flush})",
                 gbm_api.is_some()
             );
 
@@ -943,6 +974,7 @@ impl Gl11Backend {
                 enabled_attrib_mask: Cell::new(0),
                 work_fbo: 0,
                 read_fbo: 0,
+                present_fbos: [0; 2],
                 default_tex_2d: 0,
             };
 
@@ -951,6 +983,7 @@ impl Gl11Backend {
             (be.enable)(0x8D69); // GL_PRIMITIVE_RESTART_FIXED_INDEX (D3D11 strip-cut 0xFFFF / 0xFFFFFFFF)
             (be.gen_fbos)(1, &mut be.work_fbo);
             (be.gen_fbos)(1, &mut be.read_fbo);
+            (be.gen_fbos)(2, be.present_fbos.as_mut_ptr());
 
             let white: [u8; 4] = [255, 255, 255, 255];
             (be.gen_textures)(1, &mut be.default_tex_2d);
@@ -968,14 +1001,25 @@ impl Gl11Backend {
                 GL_UNSIGNED_BYTE,
                 white.as_ptr() as *const c_void,
             );
+            let err = (be.get_error)();
+            if err != 0 {
+                eprintln!("[glassbone-d3d11] GL setup failed (GL={err:#x})");
+                be.release_current();
+                destroy_ctx(dpy, ctx);
+                if !surf.is_null() {
+                    destroy_surf(dpy, surf);
+                }
+                if be._gbm.is_some() {
+                    terminate(dpy);
+                }
+                return None;
+            }
             Some(be)
         }
     }
 
-    fn ensure_current(&self) {
-        unsafe {
-            (self.make_current)(self.dpy, self.surf, self.surf, self.ctx);
-        }
+    fn ensure_current(&self) -> bool {
+        unsafe { (self.make_current)(self.dpy, self.surf, self.surf, self.ctx) != 0 }
     }
 
     fn release_current(&self) {
@@ -1522,6 +1566,8 @@ struct SubresourceData {
     data: Box<[u8]>,
     dirty_cpu: bool,
     gpu_written: bool,
+    // Owned by this backing store. Swapchain rotations move it with the pixels.
+    km_alloc: u32,
 }
 
 #[allow(dead_code)]
@@ -1788,18 +1834,8 @@ struct D3d11Device {
     clear_calls: u64,
     present_frames: u64,
 
-    // Authentic WDDM kernel-mode thunk callbacks (used when Ring-0 win32k/dxgkrnl is active)
-    h_rt_dev: usize,
-    pfn_allocate_cb: usize,
-    pfn_deallocate_cb: usize,
-    pfn_lock_cb: usize,
-    pfn_unlock_cb: usize,
-    pfn_create_context_cb: usize,
-    pfn_dxgi_present_cb: usize,
+    callbacks: KmCallbacks,
     km_ctx: usize,
-    km_present_alloc: u32,
-    km_present_size: (u32, u32),
-    pfn_destroy_context_cb: usize,
     presenting: bool,
 }
 
@@ -1856,17 +1892,8 @@ impl D3d11Device {
             draw_calls: 0,
             clear_calls: 0,
             present_frames: 0,
-            h_rt_dev: 0,
-            pfn_allocate_cb: 0,
-            pfn_deallocate_cb: 0,
-            pfn_lock_cb: 0,
-            pfn_unlock_cb: 0,
-            pfn_create_context_cb: 0,
-            pfn_dxgi_present_cb: 0,
+            callbacks: KmCallbacks::default(),
             km_ctx: 0,
-            km_present_alloc: 0,
-            km_present_size: (0, 0),
-            pfn_destroy_context_cb: 0,
             presenting: false,
         }
     }
@@ -1915,7 +1942,9 @@ fn ensure_gl(st: &mut UmdD3d11State) -> Option<&Gl11Backend> {
     }
     if let Some(gl) = st.gl.as_ref() {
         if !st.gl_bound_this_call {
-            gl.ensure_current();
+            if !gl.ensure_current() {
+                return None;
+            }
             st.gl_bound_this_call = true;
         }
         Some(gl)
@@ -3404,6 +3433,7 @@ unsafe extern "win64" fn ddi_create_resource(
                 data,
                 dirty_cpu: true,
                 gpu_written: false,
+                km_alloc: 0,
             });
         }
 
@@ -3436,28 +3466,47 @@ unsafe extern "win64" fn ddi_create_resource(
     }
 }
 
-unsafe extern "win64" fn ddi_destroy_resource(hdev: *mut c_void, hres: *mut c_void) {
-    let _g = SudGuard::enter();
-    let dev_id = unsafe { read_drv_id(hdev) };
-    let res_id = unsafe { read_drv_id(hres) };
-    with_umd11(|st| {
-        let removed = st
-            .devices
-            .get_mut(&dev_id)
-            .and_then(|d| d.resources.remove(&res_id));
-        if let Some(res) = removed
-            && let Some(gl) = ensure_gl(st)
-        {
-            unsafe {
-                if res.gl_buf != 0 {
-                    (gl.delete_buffers)(1, &res.gl_buf);
-                }
-                if res.gl_tex != 0 {
-                    (gl.delete_textures)(1, &res.gl_tex);
-                }
+impl D3d11Resource {
+    fn delete_gl(&self, gl: &Gl11Backend) {
+        unsafe {
+            if self.gl_buf != 0 {
+                (gl.delete_buffers)(1, &self.gl_buf);
+            }
+            if self.gl_tex != 0 {
+                (gl.delete_textures)(1, &self.gl_tex);
             }
         }
+    }
+
+    unsafe fn release_allocations(&self, callbacks: KmCallbacks) {
+        for sr in &self.subresources {
+            unsafe { callbacks.free(sr.km_alloc) };
+        }
+    }
+}
+
+unsafe extern "win64" fn ddi_destroy_resource(hdev: *mut c_void, hres: *mut c_void) {
+    let guard = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let res_id = unsafe { read_drv_id(hres) };
+    let removed = with_umd11(|st| {
+        let dev = st.devices.get_mut(&dev_id)?;
+        let res = dev.resources.remove(&res_id)?;
+        let callbacks = dev.callbacks;
+        if (res.gl_buf != 0 || res.gl_tex != 0)
+            && let Some(gl) = ensure_gl(st)
+        {
+            res.delete_gl(gl);
+        }
+        Some((res, callbacks))
     });
+    if let Some((res, callbacks)) = removed {
+        drop(guard);
+        unsafe { res.release_allocations(callbacks) };
+        // Rust storage must be freed with host syscalls enabled again.
+        let _guard = SudGuard::enter();
+        drop(res);
+    }
 }
 
 unsafe extern "win64" fn ddi_resource_map(
@@ -6542,20 +6591,30 @@ unsafe extern "win64" fn ddi_check_counter_info(_hdev: *mut c_void, p_info: *mut
 unsafe extern "win64" fn ddi_destroy_device(hdev: *mut c_void) {
     let guard = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
-    let Some(dev) = with_umd11(|st| st.devices.remove(&dev_id)) else {
+    let Some(dev) = with_umd11(|st| {
+        let dev = st.devices.remove(&dev_id)?;
+        if st.gl.is_some()
+            && let Some(gl) = ensure_gl(st)
+        {
+            for res in dev.resources.values() {
+                res.delete_gl(gl);
+            }
+        }
+        Some(dev)
+    }) else {
         return;
     };
-    let (rt, ctx, alloc, free, destroy) = (
-        dev.h_rt_dev,
-        dev.km_ctx,
-        dev.km_present_alloc,
-        dev.pfn_deallocate_cb,
-        dev.pfn_destroy_context_cb,
-    );
-    drop(dev);
     drop(guard);
-    // Calls back into the Windows runtime, outside the UMD mutex and SUD guard.
-    unsafe { release_present(rt, ctx, alloc, free, destroy) };
+    // Runtime callbacks can reenter the driver. Any in-flight Present owns
+    // its detached handles and will release them on return.
+    unsafe {
+        for res in dev.resources.values() {
+            res.release_allocations(dev.callbacks);
+        }
+        dev.callbacks.destroy(dev.km_ctx);
+    }
+    let _guard = SudGuard::enter();
+    drop(dev);
 }
 
 /* ---------------- DXGI DDI Base Functions ---------------- */
@@ -6654,447 +6713,721 @@ struct DxgiDdiCbPresent {
     interval: u32,
 }
 
-#[derive(Clone, Copy)]
-struct KmPresentPlan {
-    w: u32,
-    h: u32,
-    h_rt_dev: usize,
-    pfn_create_context_cb: usize,
-    pfn_allocate_cb: usize,
-    pfn_deallocate_cb: usize,
-    pfn_lock_cb: usize,
-    pfn_unlock_cb: usize,
-    pfn_dxgi_present_cb: usize,
-    km_ctx: usize,
-    km_alloc: u32,
-    km_size: (u32, u32),
-    pfn_destroy_context_cb: usize,
+// D3DDDI_DEVICECALLBACKS, through the context pair. Keep the callbacks typed:
+// a missing runtime entry must fail the operation before we detach its handles.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KmDeviceCallbacks {
+    allocate: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbAllocate) -> i32>,
+    deallocate: Option<unsafe extern "win64" fn(usize, *const D3dddiCbDeallocate) -> i32>,
+    set_priority: Option<unsafe extern "win64" fn(usize, *const KmAllocationList) -> i32>,
+    residency: Option<unsafe extern "win64" fn(usize, *const KmAllocationList) -> i32>,
+    _mode_present_render: [usize; 3],
+    lock: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbLock) -> i32>,
+    unlock: Option<unsafe extern "win64" fn(usize, *const D3dddiCbUnlock) -> i32>,
+    _escape_overlays: [usize; 5],
+    create: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbCreateContext) -> i32>,
+    destroy: Option<unsafe extern "win64" fn(usize, *const usize) -> i32>,
 }
 
-unsafe extern "win64" fn dxgi_ddi_present(p_present: *const u8) -> i32 {
-    let sud_guard = SudGuard::enter();
-    if p_present.is_null() {
-        return E_INVALIDARG;
+type PresentCb = unsafe extern "win64" fn(usize, *mut DxgiDdiCbPresent) -> i32;
+
+#[derive(Clone, Copy, Default)]
+struct KmCallbacks {
+    rt: usize,
+    kmt: KmDeviceCallbacks,
+    present: Option<PresentCb>,
+}
+
+impl KmCallbacks {
+    fn supports_present(self) -> bool {
+        self.rt != 0
+            && self.kmt.allocate.is_some()
+            && self.kmt.deallocate.is_some()
+            && self.kmt.lock.is_some()
+            && self.kmt.unlock.is_some()
+            && self.kmt.create.is_some()
+            && self.kmt.destroy.is_some()
+            && self.present.is_some()
     }
-    let dev_id = unsafe { read_drv_id(*(p_present as *const *const c_void)) };
-    let surf_id = unsafe { read_drv_id(*(p_present.add(8) as *const *const c_void)) };
-    let src_subres = unsafe { *(p_present.add(16) as *const u32) };
-    let dxgi_ctx = unsafe { *(p_present.add(40) as *const usize) };
-    if !crate::runtime::kernel_win32k_active() || dxgi_ctx == 0 {
-        return E_NOTIMPL;
-    }
-    let result = with_umd11(|st| {
-        ensure_gl(st).ok_or(E_FAIL)?;
-        let gl_ref = st.gl.as_ref().ok_or(E_FAIL)?;
-        let dev = st.devices.get_mut(&dev_id).ok_or(E_INVALIDARG)?;
-        if dev.presenting {
-            return Err(E_FAIL);
-        }
-        if [
-            dev.h_rt_dev,
-            dev.pfn_allocate_cb,
-            dev.pfn_deallocate_cb,
-            dev.pfn_lock_cb,
-            dev.pfn_unlock_cb,
-            dev.pfn_dxgi_present_cb,
-            dev.pfn_create_context_cb,
-            dev.pfn_destroy_context_cb,
-        ]
-        .contains(&0)
+
+    unsafe fn free(self, handle: u32) {
+        if handle != 0
+            && let Some(free) = self.kmt.deallocate
         {
+            let args = D3dddiCbDeallocate {
+                h_resource: 0,
+                num_allocations: 1,
+                _pad0: 0,
+                handle_list: &handle,
+            };
+            unsafe { free(self.rt, &args) };
+        }
+    }
+
+    unsafe fn destroy(self, ctx: usize) {
+        if ctx != 0
+            && let Some(destroy) = self.kmt.destroy
+        {
+            unsafe { destroy(self.rt, &ctx) };
+        }
+    }
+}
+
+#[repr(C)]
+struct DxgiPresentArgs {
+    device: *const c_void,
+    src: *const c_void,
+    src_index: u32,
+    dst: *const c_void,
+    dst_index: u32,
+    dxgi_context: usize,
+    flags: u32,
+    interval: u32,
+}
+
+fn frame_bytes(w: u32, h: u32) -> Option<u32> {
+    // Same 2D dimension limit as the miniport. Its page-rounded size is a u32.
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return None;
+    }
+    w.checked_mul(h)?.checked_mul(4)
+}
+
+struct DisplayAttachment<'a> {
+    gl: &'a Gl11Backend,
+    target: u32,
+}
+
+impl Drop for DisplayAttachment<'_> {
+    fn drop(&mut self) {
+        // Don't let an inactive framebuffer keep a destroyed swapchain image alive.
+        unsafe {
+            (self.gl.fbo_tex_2d)(self.target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            (self.gl.bind_fbo)(self.target, 0);
+        }
+    }
+}
+
+struct PresentSurface {
+    resource: u64,
+    index: u32,
+    width: u32,
+    height: u32,
+    handle: u32,
+}
+
+impl PresentSurface {
+    fn describe(dev: &D3d11Device, resource: u64, index: u32) -> Result<Self, i32> {
+        let res = dev.resources.get(&resource).ok_or(E_INVALIDARG)?;
+        let sr = res.subresources.get(index as usize).ok_or(E_INVALIDARG)?;
+        frame_bytes(sr.width, sr.height).ok_or(E_INVALIDARG)?;
+        let info = dxgi_format_to_gl(res.format, res.bind_flags);
+        if res.dim != 3 || info.is_depth || info.is_integer || info.is_compressed {
             return Err(E_NOTIMPL);
         }
-        let res = dev.resources.get_mut(&surf_id).ok_or(E_INVALIDARG)?;
-        if src_subres >= res.mip_levels.max(1) {
-            return Err(E_INVALIDARG);
+        Ok(Self {
+            resource,
+            index,
+            width: sr.width,
+            height: sr.height,
+            handle: 0,
+        })
+    }
+
+    fn swap_handle(&mut self, dev: &mut D3d11Device) {
+        // A nested DestroyResource leaves no slot. The plan retains ownership.
+        if let Some(sr) = dev
+            .resources
+            .get_mut(&self.resource)
+            .and_then(|res| res.subresources.get_mut(self.index as usize))
+        {
+            core::mem::swap(&mut self.handle, &mut sr.km_alloc);
         }
-        sync_resource_to_gl(gl_ref, res);
-        if res.gl_tex == 0 || res.gl_target != GL_TEXTURE_2D {
+    }
+
+    fn readback(
+        &self,
+        gl: &Gl11Backend,
+        res: &mut D3d11Resource,
+        pixels: &mut Vec<u32>,
+    ) -> Result<(), i32> {
+        if res.sample_count != 1 {
             return Err(E_NOTIMPL);
         }
-        let w = (res.width >> src_subres).max(1);
-        let h = (res.height >> src_subres).max(1);
-        let npix = frame_bytes(w, h).ok_or(E_INVALIDARG)? as usize / 4;
-        if npix > dev.readback_buf.len() {
-            dev.readback_buf
-                .try_reserve(npix - dev.readback_buf.len())
+        let npix = frame_bytes(self.width, self.height).ok_or(E_INVALIDARG)? as usize / 4;
+        if npix > pixels.len() {
+            pixels
+                .try_reserve(npix - pixels.len())
                 .map_err(|_| E_FAIL)?;
         }
-        dev.readback_buf.resize(npix, 0);
+        pixels.resize(npix, 0);
+        let _read = self.attach(gl, res, GL_READ_FRAMEBUFFER)?;
+        // Our vertex shaders invert Y, so row zero already represents the top.
         unsafe {
-            (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
-            (gl_ref.fbo_tex_2d)(
-                GL_READ_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                res.gl_tex,
-                src_subres as i32,
-            );
-            if (gl_ref.check_framebuffer)(GL_READ_FRAMEBUFFER) != 0x8cd5
-            /* GL_FRAMEBUFFER_COMPLETE */
-            {
-                return Err(E_FAIL);
-            }
-            (gl_ref.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
-            (gl_ref.read_pixels)(
+            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+            (gl.read_pixels)(
                 0,
                 0,
-                w as i32,
-                h as i32,
+                self.width as i32,
+                self.height as i32,
                 GL_BGRA,
                 GL_UNSIGNED_BYTE,
-                dev.readback_buf.as_mut_ptr() as *mut c_void,
+                pixels.as_mut_ptr().cast(),
             );
-            if (gl_ref.get_error)() != 0 {
+            let err = (gl.get_error)();
+            if err != 0 {
+                eprintln!("[glassbone-d3d11] pixel readback failed (GL={err:#x})");
                 return Err(E_FAIL);
             }
         }
-        dev.presenting = true;
-        Ok((
-            KmPresentPlan {
-                w,
-                h,
-                h_rt_dev: dev.h_rt_dev,
-                pfn_create_context_cb: dev.pfn_create_context_cb,
-                pfn_allocate_cb: dev.pfn_allocate_cb,
-                pfn_deallocate_cb: dev.pfn_deallocate_cb,
-                pfn_lock_cb: dev.pfn_lock_cb,
-                pfn_unlock_cb: dev.pfn_unlock_cb,
-                pfn_dxgi_present_cb: dev.pfn_dxgi_present_cb,
-                km_ctx: core::mem::take(&mut dev.km_ctx),
-                km_alloc: core::mem::take(&mut dev.km_present_alloc),
-                km_size: dev.km_present_size,
-                pfn_destroy_context_cb: dev.pfn_destroy_context_cb,
-            },
-            core::mem::take(&mut dev.readback_buf),
-        ))
-    });
-    let (mut plan, pixels) = match result {
-        Ok(p) => p,
-        Err(hr) => return hr,
-    };
-    drop(sud_guard);
-    let hr = unsafe { plan.submit(dxgi_ctx, &pixels) };
-    let guard = SudGuard::enter();
-    let orphan = with_umd11(|st| {
-        let Some(dev) = st.devices.get_mut(&dev_id) else {
-            return true;
+        if matches!(res.format, 88 | 92 | 93) {
+            // Texture swizzles do not apply to framebuffer reads of BGRX.
+            for pixel in pixels {
+                *pixel |= 0xff00_0000;
+            }
+        }
+        Ok(())
+    }
+
+    fn attach<'a>(
+        &self,
+        gl: &'a Gl11Backend,
+        res: &mut D3d11Resource,
+        target: u32,
+    ) -> Result<DisplayAttachment<'a>, i32> {
+        sync_resource_to_gl(gl, res);
+        if res.gl_tex == 0 {
+            return Err(E_FAIL);
+        }
+        let (mip, layer) = res.split_subresource(self.index);
+        let fbo = gl.present_fbos[usize::from(target == GL_DRAW_FRAMEBUFFER)];
+        if fbo == 0 {
+            return Err(E_FAIL);
+        }
+        unsafe { (gl.bind_fbo)(target, fbo) };
+        let attachment = DisplayAttachment { gl, target };
+        attach_fbo_view_slice(gl, target, GL_COLOR_ATTACHMENT0, res, mip, layer);
+        let status = unsafe { (gl.check_framebuffer)(target) };
+        if status != 0x8cd5 {
+            // GL_FRAMEBUFFER_COMPLETE
+            eprintln!(
+                "[glassbone-d3d11] incomplete display framebuffer (target={target:#x}, status={status:#x})"
+            );
+            return Err(E_FAIL);
+        }
+        Ok(attachment)
+    }
+
+    unsafe fn allocate(&mut self, cb: KmCallbacks) -> Result<(), i32> {
+        if self.handle != 0 {
+            return Ok(());
+        }
+        let alloc = cb.kmt.allocate.ok_or(E_NOTIMPL)?;
+        let bytes = frame_bytes(self.width, self.height).ok_or(E_INVALIDARG)?;
+        // Glassbone GBAL describes tightly packed BGRA8 rows to the miniport.
+        let mut layout = [0x4742_414c, bytes, self.width, self.height, self.width * 4];
+        let mut info = D3dddiAllocationInfo {
+            p_private_driver_data: layout.as_mut_ptr().cast(),
+            private_driver_data_size: core::mem::size_of_val(&layout) as u32,
+            // The remaining ABI fields are scalar flags, output handles and raw pointers.
+            ..unsafe { core::mem::zeroed() }
         };
+        let mut args = D3dddiCbAllocate {
+            num_allocations: 1,
+            p_allocation_info: &mut info,
+            ..unsafe { core::mem::zeroed() }
+        };
+        check_callback(unsafe { alloc(cb.rt, &mut args) })?;
+        if info.h_allocation == 0 {
+            return Err(E_FAIL);
+        }
+        self.handle = info.h_allocation;
+        Ok(())
+    }
+}
+
+fn check_callback(hr: i32) -> Result<(), i32> {
+    if hr == S_OK { Ok(()) } else { Err(hr) }
+}
+
+struct KmPresentPlan {
+    cb: KmCallbacks,
+    ctx: usize,
+    src: PresentSurface,
+    dst: Option<PresentSurface>,
+    unlock_failed: bool,
+}
+
+impl KmPresentPlan {
+    fn detach(
+        dev: &mut D3d11Device,
+        mut src: PresentSurface,
+        mut dst: Option<PresentSurface>,
+    ) -> Self {
+        src.swap_handle(dev);
+        if let Some(d) = dst.as_mut() {
+            d.swap_handle(dev);
+        }
+        dev.presenting = true;
+        Self {
+            cb: dev.callbacks,
+            ctx: core::mem::take(&mut dev.km_ctx),
+            src,
+            dst,
+            unlock_failed: false,
+        }
+    }
+
+    fn finish(&mut self, dev: &mut D3d11Device, hr: i32) {
         dev.presenting = false;
-        dev.km_ctx = plan.km_ctx;
-        dev.km_present_alloc = plan.km_alloc;
-        dev.km_present_size = plan.km_size;
-        dev.readback_buf = pixels;
+        dev.km_ctx = core::mem::take(&mut self.ctx);
+        if !self.unlock_failed {
+            self.src.swap_handle(dev);
+        }
+        if let Some(dst) = self.dst.as_mut() {
+            dst.swap_handle(dev);
+        }
         if hr == S_OK {
             dev.present_frames += 1;
             if dev.present_frames <= 3 || dev.present_frames.is_multiple_of(120) {
                 eprintln!(
                     "[glassbone-d3d11] WDDM Present accepted #{} ({}x{}, draws={}, clears={})",
-                    dev.present_frames, plan.w, plan.h, dev.draw_calls, dev.clear_calls
+                    dev.present_frames,
+                    self.src.width,
+                    self.src.height,
+                    dev.draw_calls,
+                    dev.clear_calls
                 );
             }
         }
-        false
-    });
-    drop(guard);
-    if orphan {
+    }
+
+    unsafe fn release(&mut self) {
         unsafe {
-            release_present(
-                plan.h_rt_dev,
-                plan.km_ctx,
-                plan.km_alloc,
-                plan.pfn_deallocate_cb,
-                plan.pfn_destroy_context_cb,
-            )
-        };
+            self.cb.free(core::mem::take(&mut self.src.handle));
+            if let Some(dst) = self.dst.as_mut() {
+                self.cb.free(core::mem::take(&mut dst.handle));
+            }
+            self.cb.destroy(core::mem::take(&mut self.ctx));
+        }
     }
-    hr
-}
 
-fn frame_bytes(w: u32, h: u32) -> Option<u32> {
-    let n = w.checked_mul(h)?.checked_mul(4)?;
-    (n != 0 && n <= u32::MAX - 4095).then_some(n)
-}
-
-unsafe fn free_frame(rt: usize, alloc: u32, free: usize) -> i32 {
-    type Free = unsafe extern "win64" fn(usize, *const D3dddiCbDeallocate) -> i32;
-    let da = D3dddiCbDeallocate {
-        h_resource: 0,
-        num_allocations: 1,
-        _pad0: 0,
-        handle_list: &alloc,
-    };
-    let f: Free = unsafe { core::mem::transmute(free) };
-    unsafe { f(rt, &da) }
-}
-
-unsafe fn release_present(rt: usize, ctx: usize, alloc: u32, free: usize, destroy: usize) {
-    if alloc != 0 && free != 0 {
-        unsafe { free_frame(rt, alloc, free) };
-    }
-    if ctx != 0 && destroy != 0 {
-        type Destroy = unsafe extern "win64" fn(usize, *const usize) -> i32;
-        let f: Destroy = unsafe { core::mem::transmute(destroy) };
-        unsafe { f(rt, &ctx) };
-    }
-}
-
-impl KmPresentPlan {
     // Never invoke Linux syscalls here. Windows callbacks run with syscall dispatch enabled.
-    unsafe fn submit(&mut self, dxgi_ctx: usize, pixels: &[u32]) -> i32 {
-        let plan = self;
-        let Some(byte_sz) = frame_bytes(plan.w, plan.h) else {
-            return E_INVALIDARG;
-        };
-        if core::mem::size_of_val(pixels) != byte_sz as usize {
-            return E_INVALIDARG;
+    unsafe fn submit(&mut self, dxgi_ctx: usize, pixels: &[u32]) -> Result<(), i32> {
+        let bytes = frame_bytes(self.src.width, self.src.height).ok_or(E_INVALIDARG)?;
+        if dxgi_ctx == 0 || core::mem::size_of_val(pixels) != bytes as usize {
+            return Err(E_INVALIDARG);
         }
-        type PfnCreateCtx = unsafe extern "win64" fn(usize, *mut D3dddiCbCreateContext) -> i32;
-        type PfnAlloc = unsafe extern "win64" fn(usize, *mut D3dddiCbAllocate) -> i32;
-        type PfnLock = unsafe extern "win64" fn(usize, *mut D3dddiCbLock) -> i32;
-        type PfnUnlock = unsafe extern "win64" fn(usize, *const D3dddiCbUnlock) -> i32;
-        type PfnPresent = unsafe extern "win64" fn(usize, *mut DxgiDdiCbPresent) -> i32;
-
-        if plan.km_ctx == 0 && plan.pfn_create_context_cb != 0 {
-            let mut cc = D3dddiCbCreateContext {
-                node_ordinal: 0,
+        let cb = self.cb;
+        if !cb.supports_present() {
+            return Err(E_NOTIMPL);
+        }
+        if self.ctx == 0 {
+            let create = cb.kmt.create.ok_or(E_NOTIMPL)?;
+            let mut args = D3dddiCbCreateContext {
                 engine_affinity: 1,
-                flags: 0,
-                _pad0: 0,
-                p_private_driver_data: ptr::null_mut(),
-                private_driver_data_size: 0,
-                _pad1a: 0,
-                h_context: 0,
-                p_command_buffer: ptr::null_mut(),
-                command_buffer_size: 0,
-                _pad1: 0,
-                p_allocation_list: ptr::null_mut(),
-                allocation_list_size: 0,
-                _pad2: 0,
-                p_patch_location_list: ptr::null_mut(),
-                patch_location_list_size: 0,
-                _pad3: 0,
-                command_buffer_va: 0,
+                ..unsafe { core::mem::zeroed() }
             };
-            let f: PfnCreateCtx = unsafe { core::mem::transmute(plan.pfn_create_context_cb) };
-            let hr = unsafe { f(plan.h_rt_dev, &mut cc) };
-            if hr != S_OK {
-                return hr;
+            check_callback(unsafe { create(cb.rt, &mut args) })?;
+            if args.h_context == 0 {
+                return Err(E_FAIL);
             }
-            if cc.h_context == 0 {
-                return E_FAIL;
-            }
-            plan.km_ctx = cc.h_context;
+            self.ctx = args.h_context;
         }
-        if plan.km_ctx == 0 {
-            return E_NOTIMPL;
-        }
-        if plan.km_alloc == 0 || plan.km_size != (plan.w, plan.h) {
-            if plan.km_alloc != 0 {
-                let hr =
-                    unsafe { free_frame(plan.h_rt_dev, plan.km_alloc, plan.pfn_deallocate_cb) };
-                if hr != S_OK {
-                    return hr;
-                }
-                plan.km_alloc = 0;
-                plan.km_size = (0, 0);
-            }
-            let mut priv_data: [u32; 4] = [0x4742_414C, byte_sz, plan.w, plan.h];
-            let mut ai = D3dddiAllocationInfo {
-                h_allocation: 0,
-                _pad0: 0,
-                p_system_mem: ptr::null(),
-                p_private_driver_data: priv_data.as_mut_ptr() as *mut c_void,
-                private_driver_data_size: 16,
-                vid_pn_source_id: 0,
-                flags: 0,
-                _pad1: 0,
-                gpu_va: 0,
-                reserved: [0; 6],
-            };
-            let mut alloc = D3dddiCbAllocate {
-                p_private_driver_data: ptr::null(),
-                private_driver_data_size: 0,
-                _pad0: 0,
-                h_resource: 0,
-                h_km_resource: 0,
-                num_allocations: 1,
-                p_allocation_info: &mut ai,
-            };
-            let f: PfnAlloc = unsafe { core::mem::transmute(plan.pfn_allocate_cb) };
-            let hr = unsafe { f(plan.h_rt_dev, &mut alloc) };
-            if hr != S_OK {
-                return hr;
-            }
-            if ai.h_allocation == 0 {
-                return E_FAIL;
-            }
-            plan.km_alloc = ai.h_allocation;
-            plan.km_size = (plan.w, plan.h);
+        unsafe { self.src.allocate(cb) }?;
+        if let Some(dst) = self.dst.as_mut() {
+            unsafe { dst.allocate(cb) }?;
         }
 
-        let mut lk = D3dddiCbLock {
-            h_allocation: plan.km_alloc,
-            private_driver_data: 0,
-            num_pages: 0,
-            _pad0: 0,
-            p_pages: ptr::null(),
-            p_data: ptr::null_mut(),
-            flags: 0,
-            _pad1: 0,
-            gpu_va: 0,
+        let lock = cb.kmt.lock.ok_or(E_NOTIMPL)?;
+        let unlock = cb.kmt.unlock.ok_or(E_NOTIMPL)?;
+        let mut mapping = D3dddiCbLock {
+            h_allocation: self.src.handle,
+            // D3DDDICB_LOCKFLAGS.WriteOnly | LockEntire. No page list and
+            // no IgnoreSync: the previous DMA may still be reading this slot.
+            flags: (1 << 1) | (1 << 4),
+            ..unsafe { core::mem::zeroed() }
         };
-        let f_lock: PfnLock = unsafe { core::mem::transmute(plan.pfn_lock_cb) };
-        let hr_lock = unsafe { f_lock(plan.h_rt_dev, &mut lk) };
-        if hr_lock != S_OK {
-            return hr_lock;
+        check_callback(unsafe { lock(cb.rt, &mut mapping) })?;
+        if mapping.h_allocation != 0 {
+            self.src.handle = mapping.h_allocation;
         }
-        if lk.h_allocation != 0 {
-            plan.km_alloc = lk.h_allocation;
-        }
-        if !lk.p_data.is_null() {
+        let valid = mapping.h_allocation != 0 && !mapping.p_data.is_null();
+        if valid {
             unsafe {
-                ptr::copy_nonoverlapping(pixels.as_ptr().cast::<u8>(), lk.p_data, byte_sz as usize)
-            };
+                ptr::copy_nonoverlapping(
+                    pixels.as_ptr().cast::<u8>(),
+                    mapping.p_data,
+                    bytes as usize,
+                );
+            }
         }
-        let h_arr = [plan.km_alloc];
-        let unlk = D3dddiCbUnlock {
+        let args = D3dddiCbUnlock {
             num_allocations: 1,
             _pad0: 0,
-            ph_allocations: h_arr.as_ptr(),
+            ph_allocations: &self.src.handle,
         };
-        let f_unlock: PfnUnlock = unsafe { core::mem::transmute(plan.pfn_unlock_cb) };
-        let hr = unsafe { f_unlock(plan.h_rt_dev, &unlk) };
+        let hr = unsafe { unlock(cb.rt, &args) };
         if hr != S_OK {
-            return hr;
+            // Never recycle an allocation whose mapping may still be active.
+            self.unlock_failed = true;
+            return Err(hr);
         }
-        if lk.p_data.is_null() {
-            return E_FAIL;
+        if !valid {
+            return Err(E_FAIL);
         }
-
-        let mut pcb = DxgiDdiCbPresent {
-            h_src_allocation: plan.km_alloc,
-            h_dst_allocation: 0,
+        let present = cb.present.ok_or(E_NOTIMPL)?;
+        let mut args = DxgiDdiCbPresent {
+            h_src_allocation: self.src.handle,
+            h_dst_allocation: self.dst.as_ref().map_or(0, |dst| dst.handle),
             p_dxgi_context: dxgi_ctx,
-            h_context: plan.km_ctx,
-            broadcast_context_count: 0,
-            _pad0: 0,
-            broadcast_context: [0; 64],
-            broadcast_src: ptr::null(),
-            broadcast_dst: ptr::null(),
-            private_size: 0,
-            private_data: ptr::null(),
-            optimize_composition: 0,
-            override_valid: 0,
-            interval: 0,
+            h_context: self.ctx,
+            ..unsafe { core::mem::zeroed() }
         };
-        let f_pres: PfnPresent = unsafe { core::mem::transmute(plan.pfn_dxgi_present_cb) };
-        unsafe { f_pres(plan.h_rt_dev, &mut pcb) }
+        check_callback(unsafe { present(cb.rt, &mut args) })
     }
+}
+
+unsafe extern "win64" fn dxgi_ddi_present(p_args: *const DxgiPresentArgs) -> i32 {
+    let guard = SudGuard::enter();
+    let Some(args) = (unsafe { p_args.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if args.dxgi_context == 0 {
+        return E_INVALIDARG;
+    }
+    if !crate::runtime::kernel_win32k_active() {
+        return E_NOTIMPL;
+    }
+    let dev_id = unsafe { read_drv_id(args.device) };
+    let src_id = unsafe { read_drv_id(args.src) };
+    let dst_id = unsafe { read_drv_id(args.dst) };
+    let result = with_umd11(|st| {
+        ensure_gl(st).ok_or(E_FAIL)?;
+        let gl = st.gl.as_ref().ok_or(E_FAIL)?;
+        let dev = st.devices.get_mut(&dev_id).ok_or(E_INVALIDARG)?;
+        if dev.presenting {
+            return Err(E_FAIL);
+        }
+        if !dev.callbacks.supports_present() {
+            return Err(E_NOTIMPL);
+        }
+        let src = PresentSurface::describe(dev, src_id, args.src_index)?;
+        let dst = if args.dst.is_null() {
+            // Unknown destinations must be resolved by the kernel.
+            None
+        } else {
+            if src_id == dst_id && args.src_index == args.dst_index {
+                return Err(E_INVALIDARG);
+            }
+            let dst = PresentSurface::describe(dev, dst_id, args.dst_index)?;
+            if dev.resources[&dst_id].sample_count != 1 {
+                return Err(E_NOTIMPL);
+            }
+            Some(dst)
+        };
+        let res = dev.resources.get_mut(&src_id).ok_or(E_INVALIDARG)?;
+        src.readback(gl, res, &mut dev.readback_buf)?;
+        Ok((
+            KmPresentPlan::detach(dev, src, dst),
+            core::mem::take(&mut dev.readback_buf),
+        ))
+    });
+    let (mut plan, pixels) = match result {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
+    drop(guard);
+    let hr = unsafe { plan.submit(args.dxgi_context, &pixels) }
+        .err()
+        .unwrap_or(S_OK);
+    let guard = SudGuard::enter();
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            plan.finish(dev, hr);
+            dev.readback_buf = pixels;
+        }
+    });
+    drop(guard);
+    unsafe { plan.release() };
+    hr
 }
 
 unsafe extern "win64" fn dxgi_ddi_get_gamma_caps(p_args: *mut u8) -> i32 {
     let _g = SudGuard::enter();
-    if !p_args.is_null() {
-        let p_caps = unsafe { *(p_args.add(8) as *const *mut u8) };
-        if !p_caps.is_null() {
-            unsafe { ptr::write_bytes(p_caps, 0, 1044) };
-        }
+    if p_args.is_null() {
+        return E_INVALIDARG;
     }
+    let caps = unsafe { *(p_args.add(8) as *const *mut u8) };
+    if caps.is_null() {
+        return E_INVALIDARG;
+    }
+    // No programmable ramp. Only the four fields before the point array are meaningful.
+    unsafe { ptr::write_bytes(caps, 0, 16) };
     S_OK
 }
 
 unsafe extern "win64" fn dxgi_ddi_set_display_mode(_p_args: *const u8) -> i32 {
-    let _g = SudGuard::enter();
-    S_OK
+    // Windowed presentation allocations cannot be scanned out as a primary.
+    E_NOTIMPL
 }
 
-unsafe extern "win64" fn dxgi_ddi_set_resource_priority(_p_args: *const u8) -> i32 {
-    let _g = SudGuard::enter();
-    S_OK
+// SETPRIORITY and QUERYRESIDENCY have the same x64 allocation-list layout.
+// Values point to input priorities or output residency values respectively.
+#[repr(C)]
+struct KmAllocationList {
+    resource: usize,
+    count: u32,
+    handles: *const u32,
+    values: *mut u32,
 }
 
-unsafe extern "win64" fn dxgi_ddi_query_resource_residency(p_args: *const u8) -> i32 {
-    let _g = SudGuard::enter();
-    if !p_args.is_null() {
+#[repr(C)]
+struct DxgiPriorityArgs {
+    device: *const c_void,
+    resource: *const c_void,
+    priority: u32,
+}
+
+#[repr(C)]
+struct DxgiResidencyArgs {
+    device: *const c_void,
+    resources: *const *const c_void,
+    status: *mut u32,
+    count: u32,
+}
+
+unsafe fn allocation_request(
+    device: *const c_void,
+    resource: *const c_void,
+    priority: Option<u32>,
+) -> Result<u32, i32> {
+    let guard = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(device) };
+    let res_id = unsafe { read_drv_id(resource) };
+    let (cb, handles) = with_umd11(|st| {
+        let dev = st.devices.get(&dev_id).ok_or(E_INVALIDARG)?;
+        let res = dev.resources.get(&res_id).ok_or(E_INVALIDARG)?;
+        let handles: Vec<u32> = res
+            .subresources
+            .iter()
+            .filter_map(|s| (s.km_alloc != 0).then_some(s.km_alloc))
+            .collect();
+        if handles.is_empty() || dev.callbacks.rt == 0 {
+            return Err(E_NOTIMPL);
+        }
+        Ok((dev.callbacks, handles))
+    })?;
+    let f = if priority.is_some() {
+        cb.kmt.set_priority
+    } else {
+        cb.kmt.residency
+    }
+    .ok_or(E_NOTIMPL)?;
+    let mut values = vec![priority.unwrap_or_default(); handles.len()];
+    let args = KmAllocationList {
+        resource: 0,
+        count: handles.len() as u32,
+        handles: handles.as_ptr(),
+        values: values.as_mut_ptr(),
+    };
+    drop(guard);
+    let hr = unsafe { f(cb.rt, &args) };
+    let _guard = SudGuard::enter();
+    let result = if hr != S_OK {
+        Err(hr)
+    } else if priority.is_some() {
+        Ok(0)
+    } else if values.iter().all(|s| (1..=3).contains(s)) {
+        values.iter().copied().max().ok_or(E_FAIL)
+    } else {
+        Err(E_FAIL)
+    };
+    drop((values, handles));
+    result
+}
+
+unsafe extern "win64" fn dxgi_ddi_set_resource_priority(p: *const DxgiPriorityArgs) -> i32 {
+    let Some(args) = (unsafe { p.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    match unsafe { allocation_request(args.device, args.resource, Some(args.priority)) } {
+        Ok(_) => S_OK,
+        Err(hr) => hr,
+    }
+}
+
+unsafe extern "win64" fn dxgi_ddi_query_resource_residency(p: *const DxgiResidencyArgs) -> i32 {
+    let Some(args) = (unsafe { p.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if args.count == 0 || args.resources.is_null() || args.status.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut worst = 1;
+    for i in 0..args.count as usize {
+        let status = match unsafe { allocation_request(args.device, *args.resources.add(i), None) }
+        {
+            Ok(s) => s,
+            Err(hr) => return hr,
+        };
         unsafe {
-            let p_status = *(p_args.add(16) as *const *mut u32);
-            let count = *(p_args.add(24) as *const usize);
-            if !p_status.is_null() {
-                for i in 0..count.min(256) {
-                    *p_status.add(i) = 1; // DXGI_DDI_RESIDENCY_FULLY_RESIDENT
-                }
-            }
+            *args.status.add(i) = status;
         }
+        worst = worst.max(status);
     }
-    S_OK
+    match worst {
+        3 => 0x0876_0875, // S_NOT_RESIDENT
+        2 => 0x0876_0876, // S_RESIDENT_IN_SHARED_MEMORY
+        _ => S_OK,
+    }
 }
 
-unsafe extern "win64" fn dxgi_ddi_rotate_resource_identities(p_args: *const u8) -> i32 {
+#[repr(C)]
+struct DxgiRotateArgs {
+    device: *const c_void,
+    resources: *const *const c_void,
+    count: u32,
+}
+
+unsafe extern "win64" fn dxgi_ddi_rotate_resource_identities(p: *const DxgiRotateArgs) -> i32 {
     let _g = SudGuard::enter();
-    if p_args.is_null() {
+    let Some(args) = (unsafe { p.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if args.resources.is_null() || args.count < 2 {
         return E_INVALIDARG;
     }
-    let dev_id = unsafe { read_drv_id(*(p_args as *const *const c_void)) };
-    let p_res = unsafe { *(p_args.add(8) as *const *const *mut c_void) };
-    let count = unsafe { *(p_args.add(16) as *const u32) as usize };
-    if p_res.is_null() || count < 2 {
-        return S_OK;
-    }
-    let mut ids = Vec::with_capacity(count);
-    for i in 0..count.min(16) {
-        ids.push(unsafe { read_drv_id(*p_res.add(i)) });
-    }
+    let dev_id = unsafe { read_drv_id(args.device) };
     with_umd11(|st| {
-        if let Some(dev) = st.devices.get_mut(&dev_id) {
-            let mut snapshots = Vec::with_capacity(ids.len());
-            for &id in &ids {
-                snapshots.push(dev.resources.get(&id).map(|r| {
-                    (
-                        r.gl_tex,
-                        r.gl_target,
-                        r.width,
-                        r.height,
-                        r.format,
-                        r.gpu_written,
-                    )
-                }));
+        let Some(dev) = st.devices.get_mut(&dev_id) else {
+            return E_INVALIDARG;
+        };
+        if dev.presenting {
+            return E_FAIL;
+        }
+        let count = args.count as usize;
+        if count > dev.resources.len() {
+            return E_INVALIDARG;
+        }
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let id = unsafe { read_drv_id(*args.resources.add(i)) };
+            if !dev.resources.contains_key(&id) || ids.contains(&id) {
+                return E_INVALIDARG;
             }
-            for (i, &id) in ids.iter().enumerate() {
-                if let Some(Some((tex, tgt, w, h, fmt, gw))) =
-                    snapshots.get((i + 1) % snapshots.len())
-                    && let Some(res) = dev.resources.get_mut(&id)
-                {
-                    res.gl_tex = *tex;
-                    res.gl_target = *tgt;
-                    res.width = *w;
-                    res.height = *h;
-                    res.format = *fmt;
-                    res.gpu_written = *gw;
-                }
+            ids.push(id);
+        }
+        // The handles and views stay keyed by runtime ID. Move the entire
+        // backing store left once, including dirty flags, CPU data and WDDM ownership.
+        for pair in ids.windows(2) {
+            if let [Some(a), Some(b)] = dev.resources.get_disjoint_mut([&pair[0], &pair[1]]) {
+                core::mem::swap(a, b);
             }
         }
-    });
-    S_OK
+        S_OK
+    })
 }
 
-unsafe extern "win64" fn dxgi_ddi_blt(p_args: *const u8) -> i32 {
+#[repr(C)]
+struct DxgiBltArgs {
+    device: *const c_void,
+    dst: *const c_void,
+    dst_index: u32,
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+    src: *const c_void,
+    src_index: u32,
+    flags: u32,
+    rotate: u32,
+}
+
+impl DxgiBltArgs {
+    fn filter(&self, src: &PresentSurface, dst: &PresentSurface, samples: u32) -> Result<u32, i32> {
+        if self.left >= self.right
+            || self.top >= self.bottom
+            || self.right > dst.width
+            || self.bottom > dst.height
+        {
+            return Err(E_INVALIDARG);
+        }
+        if self.rotate > 1 || self.flags & !0x0f != 0 {
+            return Err(E_NOTIMPL);
+        }
+        let stretch = (src.width, src.height) != (self.right - self.left, self.bottom - self.top);
+        // GL cannot resolve and stretch in one blit. Never silently copy a
+        // different rectangle or leave an intermediate image on the destination.
+        if samples > 1 && stretch {
+            return Err(E_NOTIMPL);
+        }
+        Ok(if stretch {
+            GL_LINEAR as u32
+        } else {
+            GL_NEAREST as u32
+        })
+    }
+}
+
+unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
     let _g = SudGuard::enter();
-    if p_args.is_null() {
+    let Some(args) = (unsafe { p.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let dev_id = unsafe { read_drv_id(args.device) };
+    let src_id = unsafe { read_drv_id(args.src) };
+    let dst_id = unsafe { read_drv_id(args.dst) };
+    if src_id == dst_id {
         return E_INVALIDARG;
     }
-    unsafe {
-        let hdev = *(p_args as *const *mut c_void);
-        let h_dst = *(p_args.add(8) as *const *mut c_void);
-        let h_src = *(p_args.add(32) as *const *mut c_void);
-        ddi_resource_copy(hdev, h_dst, h_src);
-    }
-    S_OK
+    let result = with_umd11(|st| {
+        ensure_gl(st).ok_or(E_FAIL)?;
+        let gl = st.gl.as_ref().ok_or(E_FAIL)?;
+        let dev = st.devices.get_mut(&dev_id).ok_or(E_INVALIDARG)?;
+        let src = PresentSurface::describe(dev, src_id, args.src_index)?;
+        let dst = PresentSurface::describe(dev, dst_id, args.dst_index)?;
+        let [Some(src_res), Some(dst_res)] = dev.resources.get_disjoint_mut([&src_id, &dst_id])
+        else {
+            return Err(E_INVALIDARG);
+        };
+        if dst_res.sample_count != 1 {
+            return Err(E_NOTIMPL);
+        }
+        let filter = args.filter(&src, &dst, src_res.sample_count)?;
+        let _read = src.attach(gl, src_res, GL_READ_FRAMEBUFFER)?;
+        let _draw = dst.attach(gl, dst_res, GL_DRAW_FRAMEBUFFER)?;
+        unsafe {
+            (gl.disable)(GL_SCISSOR_TEST);
+            (gl.disable)(GL_FRAMEBUFFER_SRGB);
+            (gl.blit_fbo)(
+                0,
+                0,
+                src.width as i32,
+                src.height as i32,
+                args.left as i32,
+                args.top as i32,
+                args.right as i32,
+                args.bottom as i32,
+                GL_COLOR_BUFFER_BIT,
+                filter,
+            );
+            let err = (gl.get_error)();
+            if err != 0 {
+                eprintln!("[glassbone-d3d11] DXGI blit failed (GL={err:#x})");
+                return Err(E_FAIL);
+            }
+        }
+        dst_res.mark_subresource_gpu_written(args.dst_index);
+        Ok(())
+    });
+    result.err().unwrap_or(S_OK)
 }
 
 unsafe extern "win64" fn dxgi_ddi_resolve_shared_resource(_p_args: *const u8) -> i32 {
-    let _g = SudGuard::enter();
-    S_OK
+    // No shared-surface ownership transfer until OpenResource can import it.
+    E_NOTIMPL
 }
 
 /* ---------------- Adapter Functions & OpenAdapter10_2 ---------------- */
@@ -7286,38 +7619,31 @@ unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut 
     let dxgi_cbs = unsafe { *(p_create.add(40) as *const *const usize) };
     let dxgi_funcs = unsafe { *(p_create.add(48) as *const *mut usize) };
 
-    let dev_id = alloc_id();
-    unsafe { write_drv_id(h_drv_dev, dev_id) };
-    fill_d3d11_device_funcs(dev_funcs, iface);
-    fill_dxgi_base_funcs(dxgi_funcs);
-
+    if h_drv_dev.is_null() || dev_funcs.is_null() {
+        return E_INVALIDARG;
+    }
     with_umd11(|st| {
-        let _ = ensure_gl(st);
+        if ensure_gl(st).is_none() {
+            return E_FAIL;
+        }
+        let dev_id = alloc_id();
+        unsafe { write_drv_id(h_drv_dev, dev_id) };
+        fill_d3d11_device_funcs(dev_funcs, iface);
+        fill_dxgi_base_funcs(dxgi_funcs);
         let mut dev = D3d11Device::new();
-        dev.h_rt_dev = h_rt_dev;
+        dev.callbacks.rt = h_rt_dev;
         if !kt_cbs.is_null() {
-            unsafe {
-                // Exact WDK x64 D3DDDI_DEVICECALLBACKS (d3dumddi.h) indices:
-                // [0]=Allocate, [1]=Deallocate, [7]=Lock, [8]=Unlock, [14]=CreateContext
-                dev.pfn_allocate_cb = *kt_cbs.add(0);
-                dev.pfn_deallocate_cb = *kt_cbs.add(1);
-                dev.pfn_lock_cb = *kt_cbs.add(7);
-                dev.pfn_unlock_cb = *kt_cbs.add(8);
-                dev.pfn_create_context_cb = *kt_cbs.add(14);
-                dev.pfn_destroy_context_cb = *kt_cbs.add(15);
-            }
+            dev.callbacks.kmt = unsafe { *kt_cbs.cast::<KmDeviceCallbacks>() };
         }
         if !dxgi_cbs.is_null() {
-            unsafe {
-                dev.pfn_dxgi_present_cb = *dxgi_cbs;
-            }
+            dev.callbacks.present = unsafe { *dxgi_cbs.cast::<Option<PresentCb>>() };
         }
         eprintln!(
             "[glassbone-d3d11] CreateDevice(iface=0x{iface:08x}, ver=0x{version:08x}) -> dev_id=0x{dev_id:x} (rt=0x{h_rt_dev:x}, kt={kt_cbs:?}, dxgi_cb={dxgi_cbs:?})"
         );
         st.devices.insert(dev_id, dev);
-    });
-    S_OK
+        S_OK
+    })
 }
 
 unsafe extern "win64" fn adapter_close_adapter(_hadapter: usize) -> i32 {
@@ -7425,4 +7751,551 @@ pub unsafe extern "win64" fn umd_open_adapter_10(p_open: *mut u8) -> i32 {
     }
     eprintln!("[glassbone-d3d11] glassbone_umd64!OpenAdapter10 -> S_OK");
     S_OK
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const ERROR: i32 = 0x887a_0005_u32 as i32;
+    const PIXELS: [u32; 6] = [0xff11_2233, 2, 3, 4, 5, 0xff44_5566];
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Create,
+        Alloc([u32; 5]),
+        Lock(u32, u32),
+        Unlock(u32),
+        Present(u32, u32, usize, usize),
+        Free(u32),
+        Destroy(usize),
+        Priority(u32, u32),
+        Residency(u32),
+    }
+
+    #[derive(Default)]
+    struct Trace {
+        events: Vec<Event>,
+        fail: &'static str,
+        next: u32,
+        rename: u32,
+        data: [u8; 32],
+    }
+
+    unsafe fn trace<'a>(rt: usize) -> std::cell::RefMut<'a, Trace> {
+        unsafe { &*(rt as *const RefCell<Trace>) }.borrow_mut()
+    }
+
+    unsafe extern "win64" fn create(rt: usize, args: *mut D3dddiCbCreateContext) -> i32 {
+        let mut t = unsafe { trace(rt) };
+        t.events.push(Event::Create);
+        if t.fail == "create" {
+            return ERROR;
+        }
+        if t.fail != "no-context" {
+            unsafe {
+                (*args).h_context = 77;
+            }
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn allocate(rt: usize, args: *mut D3dddiCbAllocate) -> i32 {
+        let mut t = unsafe { trace(rt) };
+        let info = unsafe { &mut *(*args).p_allocation_info };
+        if info.private_driver_data_size != 20 {
+            return E_INVALIDARG;
+        }
+        let layout = unsafe { *info.p_private_driver_data.cast::<[u32; 5]>() };
+        t.events.push(Event::Alloc(layout));
+        if t.fail == "allocate" || (t.fail == "destination" && t.next != 0) {
+            return ERROR;
+        }
+        if t.fail != "no-allocation" {
+            t.next += 1;
+            info.h_allocation = t.next;
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn lock(rt: usize, args: *mut D3dddiCbLock) -> i32 {
+        let mut t = unsafe { trace(rt) };
+        let args = unsafe { &mut *args };
+        t.events.push(Event::Lock(args.h_allocation, args.flags));
+        if t.fail == "lock" {
+            return ERROR;
+        }
+        if t.rename != 0 {
+            args.h_allocation = t.rename;
+        }
+        if t.fail == "no-handle" {
+            args.h_allocation = 0;
+        }
+        if t.fail != "no-data" {
+            args.p_data = unsafe { t.data.as_mut_ptr().add(1) };
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn unlock(rt: usize, args: *const D3dddiCbUnlock) -> i32 {
+        let mut t = unsafe { trace(rt) };
+        t.events
+            .push(Event::Unlock(unsafe { *(*args).ph_allocations }));
+        if t.fail == "unlock" { ERROR } else { S_OK }
+    }
+
+    unsafe extern "win64" fn present(rt: usize, args: *mut DxgiDdiCbPresent) -> i32 {
+        let mut t = unsafe { trace(rt) };
+        let args = unsafe { &*args };
+        t.events.push(Event::Present(
+            args.h_src_allocation,
+            args.h_dst_allocation,
+            args.h_context,
+            args.p_dxgi_context,
+        ));
+        if t.fail == "present" { ERROR } else { S_OK }
+    }
+
+    unsafe extern "win64" fn free(rt: usize, args: *const D3dddiCbDeallocate) -> i32 {
+        unsafe { trace(rt) }
+            .events
+            .push(Event::Free(unsafe { *(*args).handle_list }));
+        S_OK
+    }
+
+    unsafe extern "win64" fn destroy(rt: usize, ctx: *const usize) -> i32 {
+        unsafe { trace(rt) }
+            .events
+            .push(Event::Destroy(unsafe { *ctx }));
+        S_OK
+    }
+
+    unsafe extern "win64" fn priority(rt: usize, args: *const KmAllocationList) -> i32 {
+        let a = unsafe { &*args };
+        unsafe { trace(rt) }
+            .events
+            .push(Event::Priority(unsafe { *a.handles }, unsafe { *a.values }));
+        S_OK
+    }
+
+    unsafe extern "win64" fn residency(rt: usize, args: *const KmAllocationList) -> i32 {
+        let a = unsafe { &*args };
+        let mut t = unsafe { trace(rt) };
+        for i in 0..a.count as usize {
+            let handle = unsafe { *a.handles.add(i) };
+            t.events.push(Event::Residency(handle));
+            if t.fail == "residency" {
+                return ERROR;
+            }
+            unsafe {
+                *a.values.add(i) = handle;
+            }
+        }
+        S_OK
+    }
+
+    fn texture(id: u32) -> D3d11Resource {
+        D3d11Resource {
+            dim: 3,
+            format: 87,
+            width: 3,
+            height: 2,
+            depth: 1,
+            mip_levels: 1,
+            array_size: 1,
+            sample_count: 1,
+            usage: 0,
+            bind_flags: 0x20,
+            byte_stride: 0,
+            subresources: vec![SubresourceData {
+                width: 3,
+                height: 2,
+                depth: 1,
+                row_pitch: 12,
+                slice_pitch: 24,
+                data: vec![id as u8; 24].into_boxed_slice(),
+                dirty_cpu: true,
+                gpu_written: false,
+                km_alloc: 0,
+            }],
+            gl_buf: 0,
+            gl_tex: 0,
+            gl_target: GL_TEXTURE_2D,
+            gpu_written: false,
+            last_map_read_only: false,
+        }
+    }
+
+    fn device(t: &RefCell<Trace>) -> D3d11Device {
+        let mut dev = D3d11Device::new();
+        dev.callbacks = KmCallbacks {
+            rt: ptr::from_ref(t) as usize,
+            present: Some(present),
+            kmt: KmDeviceCallbacks {
+                create: Some(create),
+                destroy: Some(destroy),
+                allocate: Some(allocate),
+                deallocate: Some(free),
+                lock: Some(lock),
+                unlock: Some(unlock),
+                set_priority: Some(priority),
+                residency: Some(residency),
+                ..Default::default()
+            },
+        };
+        dev.resources.insert(1, texture(1));
+        dev.resources.insert(2, texture(2));
+        dev
+    }
+
+    fn detach(dev: &mut D3d11Device, destination: bool) -> KmPresentPlan {
+        let src = PresentSurface::describe(dev, 1, 0).unwrap();
+        let dst = destination.then(|| PresentSurface::describe(dev, 2, 0).unwrap());
+        KmPresentPlan::detach(dev, src, dst)
+    }
+
+    #[test]
+    fn x64_callback_and_dxgi_argument_layouts() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(offset_of!(DxgiBltArgs, src), 40);
+        assert_eq!(offset_of!(DxgiBltArgs, src_index), 48);
+        assert_eq!(offset_of!(DxgiPresentArgs, dst), 24);
+        assert_eq!(offset_of!(DxgiPresentArgs, dxgi_context), 40);
+        assert_eq!(offset_of!(DxgiDdiCbPresent, h_context), 16);
+        assert_eq!(offset_of!(D3dddiCbCreateContext, h_context), 32);
+        assert_eq!(offset_of!(D3dddiCbAllocate, p_allocation_info), 32);
+        assert_eq!(offset_of!(D3dddiCbLock, p_data), 24);
+        assert_eq!(offset_of!(KmDeviceCallbacks, lock), 7 * 8);
+        assert_eq!(offset_of!(KmDeviceCallbacks, create), 14 * 8);
+        assert_eq!(size_of::<KmDeviceCallbacks>(), 16 * 8);
+    }
+
+    #[test]
+    fn exact_bgra_rows_explicit_destination_and_renamed_handle_are_reused() {
+        use Event::*;
+        let t = RefCell::new(Trace {
+            data: [0xaa; 32],
+            rename: 9,
+            ..Default::default()
+        });
+        let mut dev = device(&t);
+        for frame in 1..=2 {
+            let mut plan = detach(&mut dev, true);
+            assert!(dev.presenting);
+            assert_eq!(unsafe { plan.submit(123, &PIXELS) }, Ok(()));
+            plan.finish(&mut dev, S_OK);
+            unsafe { plan.release() };
+            assert!(!dev.presenting);
+            assert_eq!(dev.present_frames, frame);
+            assert_eq!(dev.resources[&1].subresources[0].km_alloc, 9);
+            assert_eq!(dev.resources[&2].subresources[0].km_alloc, 2);
+        }
+        let layout = [0x4742_414c, 24, 3, 2, 12];
+        let t = t.borrow();
+        assert_eq!(t.data[0], 0xaa);
+        assert_eq!(
+            &t.data[1..25],
+            PIXELS
+                .iter()
+                .flat_map(|p| p.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(&t.data[25..], &[0xaa; 7]);
+        assert_eq!(
+            t.events,
+            [
+                Create,
+                Alloc(layout),
+                Alloc(layout),
+                Lock(1, 0x12),
+                Unlock(9),
+                Present(9, 2, 77, 123),
+                Lock(9, 0x12),
+                Unlock(9),
+                Present(9, 2, 77, 123),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_frames_and_missing_callbacks_do_not_enter_the_runtime() {
+        let t = RefCell::new(Trace::default());
+        let mut dev = device(&t);
+        assert_eq!(frame_bytes(0, 2), None);
+        assert_eq!(frame_bytes(3, 0), None);
+        assert_eq!(frame_bytes(16384, 16384), Some(1 << 30));
+        assert_eq!(frame_bytes(16385, 1), None);
+        assert_eq!(frame_bytes(u32::MAX, u32::MAX), None);
+        assert!(matches!(
+            PresentSurface::describe(&dev, 1, 1),
+            Err(E_INVALIDARG)
+        ));
+        let mut plan = detach(&mut dev, false);
+        assert_eq!(unsafe { plan.submit(0, &PIXELS) }, Err(E_INVALIDARG));
+        assert_eq!(unsafe { plan.submit(1, &PIXELS[..5]) }, Err(E_INVALIDARG));
+        plan.cb.kmt.destroy = None;
+        assert_eq!(unsafe { plan.submit(1, &PIXELS) }, Err(E_NOTIMPL));
+        assert!(t.borrow().events.is_empty());
+    }
+
+    #[test]
+    fn failures_keep_the_original_hresult_and_do_not_advance_the_frame_counter() {
+        use Event::*;
+        for (fail, expected, num_unlocks, num_presents) in [
+            ("create", ERROR, 0, 0),
+            ("no-context", E_FAIL, 0, 0),
+            ("allocate", ERROR, 0, 0),
+            ("no-allocation", E_FAIL, 0, 0),
+            ("destination", ERROR, 0, 0),
+            ("lock", ERROR, 0, 0),
+            ("no-data", E_FAIL, 1, 0),
+            ("no-handle", E_FAIL, 1, 0),
+            ("unlock", ERROR, 1, 0),
+            ("present", ERROR, 1, 1),
+        ] {
+            let t = RefCell::new(Trace {
+                fail,
+                ..Default::default()
+            });
+            let mut dev = device(&t);
+            let mut plan = detach(&mut dev, true);
+            let hr = unsafe { plan.submit(123, &PIXELS) }.unwrap_err();
+            assert_eq!(hr, expected, "{fail}");
+            plan.finish(&mut dev, hr);
+            unsafe { plan.release() };
+            assert_eq!(dev.present_frames, 0, "{fail}");
+            assert!(!dev.presenting);
+            let t = t.borrow();
+            assert_eq!(
+                t.events.iter().filter(|e| matches!(e, Unlock(_))).count(),
+                num_unlocks,
+                "{fail}"
+            );
+            assert_eq!(
+                t.events.iter().filter(|e| matches!(e, Present(..))).count(),
+                num_presents,
+                "{fail}"
+            );
+            if fail == "unlock" {
+                assert_eq!(dev.resources[&1].subresources[0].km_alloc, 0);
+                assert_eq!(t.events.last(), Some(&Free(1)));
+            }
+        }
+    }
+
+    #[test]
+    fn detached_handles_are_reclaimed_once_if_resource_or_device_disappears() {
+        use Event::*;
+        let t = RefCell::new(Trace::default());
+        let mut dev = device(&t);
+        let mut plan = detach(&mut dev, true);
+        unsafe {
+            plan.submit(101, &PIXELS).unwrap();
+        }
+        dev.resources.remove(&1);
+        plan.finish(&mut dev, S_OK);
+        unsafe {
+            plan.release();
+            plan.release();
+        }
+        assert_eq!(t.borrow().events.last(), Some(&Free(1)));
+        dev.resources.insert(1, texture(3));
+        let mut plan = detach(&mut dev, true);
+        unsafe {
+            plan.submit(102, &PIXELS).unwrap();
+        }
+        drop(dev);
+        unsafe {
+            plan.release();
+            plan.release();
+        }
+        let t = t.borrow();
+        assert!(
+            t.events
+                .ends_with(&[Present(3, 2, 77, 102), Free(3), Free(2), Destroy(77)])
+        );
+        assert_eq!(t.events.iter().filter(|e| matches!(e, Free(_))).count(), 3);
+    }
+
+    fn register(dev: D3d11Device) -> u64 {
+        let id = alloc_id();
+        with_umd11(|st| {
+            st.devices.insert(id, dev);
+        });
+        id
+    }
+
+    #[test]
+    fn rotation_moves_cpu_and_kernel_storage_together_and_bad_lists_are_atomic() {
+        let t = RefCell::new(Trace::default());
+        let mut dev = device(&t);
+        dev.resources.insert(3, texture(3));
+        for (id, res) in &mut dev.resources {
+            res.subresources[0].km_alloc = *id as u32;
+            res.subresources[0].dirty_cpu = *id != 2;
+        }
+        let mut id = register(dev);
+        let handles = [1_u64, 2, 3, 0];
+        let [a, b, c, invalid] = handles
+            .each_ref()
+            .map(|h| ptr::from_ref(h).cast::<c_void>());
+        let rotate = |list: &[*const c_void]| unsafe {
+            dxgi_ddi_rotate_resource_identities(&DxgiRotateArgs {
+                device: ptr::from_ref(&id).cast(),
+                resources: list.as_ptr(),
+                count: list.len() as u32,
+            })
+        };
+        assert_eq!(rotate(&[a, b, invalid]), E_INVALIDARG);
+        assert_eq!(rotate(&[a, b, a]), E_INVALIDARG);
+        assert_eq!(rotate(&[a, b, c]), S_OK);
+        with_umd11(|st| {
+            let dev = &st.devices[&id];
+            for (key, new_id) in [(1, 2), (2, 3), (3, 1)] {
+                let sr = &dev.resources[&key].subresources[0];
+                assert_eq!(sr.km_alloc, new_id);
+                assert_eq!(sr.data[0], new_id as u8);
+                assert_eq!(sr.dirty_cpu, new_id != 2);
+            }
+        });
+        unsafe { ddi_destroy_device(ptr::from_mut(&mut id).cast()) };
+        assert_eq!(
+            t.borrow()
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Free(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn residency_and_priority_use_the_allocations_and_propagate_failures() {
+        let t = RefCell::new(Trace::default());
+        let mut dev = device(&t);
+        dev.resources.get_mut(&1).unwrap().subresources[0].km_alloc = 2;
+        dev.resources.get_mut(&2).unwrap().subresources[0].km_alloc = 3;
+        let mut id = register(dev);
+        let handles = [1_u64, 2];
+        let resources = handles
+            .each_ref()
+            .map(|h| ptr::from_ref(h).cast::<c_void>());
+        let mut status = [0_u32; 2];
+        let mut query = DxgiResidencyArgs {
+            device: ptr::from_ref(&id).cast(),
+            resources: resources.as_ptr(),
+            status: status.as_mut_ptr(),
+            count: 1,
+        };
+        assert_eq!(
+            unsafe { dxgi_ddi_query_resource_residency(&query) },
+            0x0876_0876
+        );
+        query.count = 2;
+        assert_eq!(
+            unsafe { dxgi_ddi_query_resource_residency(&query) },
+            0x0876_0875
+        );
+        assert_eq!(status, [2, 3]);
+        t.borrow_mut().fail = "residency";
+        assert_eq!(unsafe { dxgi_ddi_query_resource_residency(&query) }, ERROR);
+        let priority = DxgiPriorityArgs {
+            device: query.device,
+            resource: resources[0],
+            priority: 0x7fff_ffff,
+        };
+        assert_eq!(unsafe { dxgi_ddi_set_resource_priority(&priority) }, S_OK);
+        assert_eq!(
+            t.borrow().events.last(),
+            Some(&Event::Priority(2, 0x7fff_ffff))
+        );
+        unsafe { ddi_destroy_device(ptr::from_mut(&mut id).cast()) };
+    }
+
+    #[test]
+    fn blit_selects_a_filter_and_rejects_invalid_or_unimplemented_transforms() {
+        let t = RefCell::new(Trace::default());
+        let dev = device(&t);
+        let src = PresentSurface::describe(&dev, 1, 0).unwrap();
+        let dst = PresentSurface::describe(&dev, 2, 0).unwrap();
+        let mut args = DxgiBltArgs {
+            device: ptr::null(),
+            src: ptr::null(),
+            dst: ptr::null(),
+            src_index: 0,
+            dst_index: 0,
+            left: 0,
+            top: 0,
+            right: 3,
+            bottom: 2,
+            flags: 8,
+            rotate: 1,
+        };
+        assert_eq!(args.filter(&src, &dst, 1), Ok(GL_NEAREST as u32));
+        args.left = 1;
+        assert_eq!(args.filter(&src, &dst, 1), Ok(GL_LINEAR as u32));
+        assert_eq!(args.filter(&src, &dst, 4), Err(E_NOTIMPL));
+        args.rotate = 2;
+        assert_eq!(args.filter(&src, &dst, 1), Err(E_NOTIMPL));
+        args.bottom = 3;
+        assert_eq!(args.filter(&src, &dst, 1), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    #[ignore = "requires a Mesa EGL OpenGL 4.3 context"]
+    fn mesa_dxgi_blt_and_readback_keep_bgra_rows_and_destination_bounds() {
+        let t = RefCell::new(Trace::default());
+        let mut dev = device(&t);
+        let src = dev.resources.get_mut(&1).unwrap();
+        for (bytes, pixel) in src.subresources[0]
+            .data
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(PIXELS)
+        {
+            bytes.copy_from_slice(&pixel.to_le_bytes());
+        }
+        let dst = dev.resources.get_mut(&2).unwrap();
+        dst.width = 5;
+        dst.height = 4;
+        let sr = &mut dst.subresources[0];
+        sr.width = 5;
+        sr.height = 4;
+        sr.row_pitch = 20;
+        sr.slice_pitch = 80;
+        sr.data = vec![0xad; 80].into_boxed_slice();
+        let mut id = register(dev);
+        let source = 1_u64;
+        let target = 2_u64;
+        let args = DxgiBltArgs {
+            device: ptr::from_ref(&id).cast(),
+            dst: ptr::from_ref(&target).cast(),
+            src: ptr::from_ref(&source).cast(),
+            src_index: 0,
+            dst_index: 0,
+            left: 1,
+            top: 1,
+            right: 4,
+            bottom: 3,
+            flags: 8,
+            rotate: 1,
+        };
+        assert_eq!(unsafe { dxgi_ddi_blt(&args) }, S_OK);
+        let mut pixels = Vec::new();
+        with_umd11(|st| {
+            ensure_gl(st).expect("Mesa EGL context");
+            let gl = st.gl.as_ref().unwrap();
+            let dev = st.devices.get_mut(&id).unwrap();
+            let dst = PresentSurface::describe(dev, target, 0).unwrap();
+            dst.readback(gl, dev.resources.get_mut(&target).unwrap(), &mut pixels)
+                .unwrap();
+        });
+        unsafe { ddi_destroy_device(ptr::from_mut(&mut id).cast()) };
+        let mut expected = [0xadad_adad; 20];
+        expected[6..9].copy_from_slice(&PIXELS[..3]);
+        expected[11..14].copy_from_slice(&PIXELS[3..]);
+        assert_eq!(pixels, expected);
+    }
 }
