@@ -13,6 +13,7 @@
 #include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/atomic.h>
+#include <linux/wait.h>
 
 #include "nt_wddm.h"
 #include "nt_exports.h"
@@ -20,6 +21,7 @@
 #include "nt_cm.h"
 #include "nt_ob.h"
 #include "driver_host.h"
+#include "nt_wddm_blit.h"
 
 /* Standard WDK IOCTL on \Device\DxgKrnl returning pfnDxgkInitialize */
 #define IOCTL_VIDEO_DDI_INITIALIZE          0x0023003FU
@@ -38,6 +40,8 @@
 
 /* DXGK_INTERRUPT_TYPE (d3dkmddi.h) */
 #define DXGK_INTERRUPT_DMA_COMPLETED        1U
+#define DXGK_INTERRUPT_DMA_PREEMPTED        2U
+#define DXGK_INTERRUPT_DMA_FAULTED          4U
 
 /* DXGK_STANDARD_ALLOCATION_TYPE (d3dkmddi.h) */
 #define D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE 1U
@@ -57,28 +61,32 @@ static const u8 gb_guid_bus_pci[16] = {
 	0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3
 };
 
-/* Exact WDK x64 DXGKRNL_INTERFACE offsets (verified vs BasicRender.sys):
- * +0x00 ULONG  Size
- * +0x04 ULONG  Version
- * +0x08 HANDLE DeviceHandle
- * +0x80 DXGKCB_NOTIFY_INTERRUPT DxgkCbNotifyInterrupt
- * +0x88 DXGKCB_QUEUE_DPC        DxgkCbQueueDpc
- */
+/* x64 DXGKRNL_INTERFACE, common fields through Windows 8. */
 #define DXGKRNL_IFACE_OFF_DEVICE_HANDLE    0x08U
+#define DXGKRNL_IFACE_OFF_QUEUE_DPC        0x30U
+#define DXGKRNL_IFACE_OFF_SYNCHRONIZE      0x48U
+#define DXGKRNL_IFACE_OFF_GET_HANDLE_DATA  0x68U
 #define DXGKRNL_IFACE_OFF_NOTIFY_INTERRUPT 0x80U
-#define DXGKRNL_IFACE_OFF_QUEUE_DPC        0x88U
+#define DXGKRNL_IFACE_OFF_NOTIFY_DPC       0x88U
 
-/* WDK x64 DXGKARGCB_NOTIFY_INTERRUPT_DATA (d3dkmddi.h) */
+/* Common prefix of the interrupt union, with zeroed space for later variants. */
 struct gb_dxgk_notify_interrupt {
-	ULONG InterruptType;
-	ULONG Pad;
-	struct {
-		ULONG SubmissionFenceId;
-		ULONG NodeOrdinal;
-		ULONG EngineOrdinal;
-		ULONG Pad2;
-	} DmaCompleted;
-	u64   Reserved[4];
+	u32 type;
+	u32 pad;
+	union {
+		struct {
+			u32 fence, node, engine;
+		} completed;
+		struct {
+			u32 fence, last, node, engine;
+		} preempted;
+		struct {
+			u32 fence;
+			NTSTATUS status;
+			u32 node, engine;
+		} faulted;
+		u64 reserved[16];
+	};
 };
 
 /* WDK x64 BUS_INTERFACE_STANDARD (wdm.h, 0x48 bytes) */
@@ -99,10 +107,16 @@ struct gb_wddm_adapter {
 	PVOID                   dxgk_device_handle;
 	PVOID                   pfn_notify_interrupt;
 	PVOID                   pfn_queue_dpc;
+	PVOID                   pfn_notify_dpc;
+	PVOID                   pfn_synchronize;
+	PVOID                   pfn_get_handle_data;
 	spinlock_t              lock;
+	struct mutex            paging;
+	wait_queue_head_t       idle;
 	struct list_head        allocs;
 	u32                     last_fence;
-	u32                     next_alloc_id;
+	u64                     next_alloc_id;
+	u64                     copies, faults;
 	bool                    started;
 };
 
@@ -110,6 +124,12 @@ struct gb_wddm_device {
 	struct gb_wddm_adapter *adapter;
 	PVOID                   h_dxgk_device;
 	u32                     id;
+	struct list_head        opens;
+};
+
+struct gb_wddm_open {
+	struct list_head link;
+	u64 allocation;
 };
 
 struct gb_wddm_context {
@@ -118,31 +138,13 @@ struct gb_wddm_context {
 	u32                     engine_affinity;
 };
 
-#define GB_WDDM_ALLOC_MAGIC       0x4742414CU /* "GBAL" */
-#define GB_WDDM_DMA_PRESENT_MAGIC 0x47425052U /* "GBPR" */
-
 struct gb_wddm_alloc {
-	struct list_head        link;
-	struct gb_wddm_adapter *adapter;
-	u32                     magic;
-	u32                     id;
-	u32                     kmt_handle;
-	u32                     size;
-	u32                     width;
-	u32                     height;
-	u32                     pitch;
-	u32                     format;
-	u8                     *kva;
-	size_t                  kva_len;
-};
-
-struct gb_wddm_dma_present {
-	u32                     magic;
-	u32                     flags;
-	struct gb_wddm_alloc   *src;
-	struct gb_wddm_alloc   *dst;
-	s32                     dst_l, dst_t, dst_r, dst_b;
-	s32                     src_l, src_t, src_r, src_b;
+	struct list_head link;
+	u64 id;
+	struct gb_wddm_surface surface;
+	u32 format;
+	u32 users;
+	size_t aperture_page;
 };
 
 static DEFINE_MUTEX(gb_wddm_mutex);
@@ -412,6 +414,8 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 
 	spin_lock_init(&adp->lock);
 	INIT_LIST_HEAD(&adp->allocs);
+	mutex_init(&adp->paging);
+	init_waitqueue_head(&adp->idle);
 	adp->pdo = pdo;
 	adp->next_alloc_id = 1;
 	*miniport_ctx = adp;
@@ -428,13 +432,19 @@ static NTSTATUS NTAPI gb_ddi_start_device(PVOID miniport_ctx, PVOID dxgk_start_i
 	const u8 *iface = dxgk_iface_ptr;
 
 	(void)dxgk_start_info;
-	if (!adp || !iface)
+	if (!adp || !iface || *(const u32 *)iface < DXGKRNL_IFACE_OFF_NOTIFY_DPC + sizeof(PVOID))
 		return STATUS_INVALID_PARAMETER;
 
 	adp->dxgk_device_handle = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_DEVICE_HANDLE);
 	adp->pfn_notify_interrupt = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_NOTIFY_INTERRUPT);
 	adp->pfn_queue_dpc = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_QUEUE_DPC);
-	adp->started = true;
+	adp->pfn_notify_dpc = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_NOTIFY_DPC);
+	adp->pfn_synchronize = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_SYNCHRONIZE);
+	adp->pfn_get_handle_data = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_GET_HANDLE_DATA);
+	if (!adp->dxgk_device_handle || !adp->pfn_notify_interrupt || !adp->pfn_queue_dpc ||
+	    !adp->pfn_notify_dpc || !adp->pfn_synchronize || !adp->pfn_get_handle_data)
+		return STATUS_INVALID_PARAMETER;
+	WRITE_ONCE(adp->started, true);
 
 	/* Render-only hardware GPU adapter (BasicDisplay.sys owns \\.\DISPLAY1) */
 	if (num_vidpn_sources)
@@ -454,8 +464,23 @@ static NTSTATUS NTAPI gb_ddi_stop_device(PVOID miniport_ctx)
 	pr_info("glassbone: gbwddm: DxgkDdiStopDevice(ctx=%px, caller=%px)\n",
 		adp, __builtin_return_address(0));
 	if (adp)
-		adp->started = false;
+		WRITE_ONCE(adp->started, false);
 	return STATUS_SUCCESS;
+}
+
+static void gb_wddm_free_adapter(struct gb_wddm_adapter *adp)
+{
+	struct gb_wddm_alloc *al, *next;
+
+	if (!adp)
+		return;
+	/* The PnP owner has quiesced the device before removal. */
+	list_for_each_entry_safe(al, next, &adp->allocs, link) {
+		list_del(&al->link);
+		wait_event(adp->idle, !READ_ONCE(al->users));
+		kfree(al);
+	}
+	kfree(adp);
 }
 
 static NTSTATUS NTAPI gb_ddi_remove_device(PVOID miniport_ctx)
@@ -465,7 +490,7 @@ static NTSTATUS NTAPI gb_ddi_remove_device(PVOID miniport_ctx)
 	if (adp) {
 		if (gb_wddm_cur_adapter == adp)
 			gb_wddm_cur_adapter = NULL;
-		kfree(adp);
+		gb_wddm_free_adapter(adp);
 	}
 	return STATUS_SUCCESS;
 }
@@ -491,7 +516,11 @@ static BOOLEAN NTAPI gb_ddi_interrupt_routine(PVOID miniport_ctx, ULONG msg_num)
 
 static void NTAPI gb_ddi_dpc_routine(PVOID miniport_ctx)
 {
-	(void)miniport_ctx;
+	struct gb_wddm_adapter *adp = miniport_ctx;
+
+	if (adp && adp->pfn_notify_dpc && adp->dxgk_device_handle)
+		gb_win64_call4_raw(adp->pfn_notify_dpc, (u64)(uintptr_t)adp->dxgk_device_handle,
+				   0, 0, 0);
 }
 
 static void NTAPI gb_ddi_unload(void)
@@ -558,7 +587,7 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		*(u32 *)(out + 0x18) = 64U;            /* MaxPointerWidth */
 		*(u32 *)(out + 0x1C) = 64U;            /* MaxPointerHeight */
 		*(u32 *)(out + 0x34) = 0x0000C003U;    /* PresentationCaps */
-		*(u32 *)(out + 0x3C) = 0x00000002U;    /* FlipCaps */
+		*(u32 *)(out + 0x3C) = 0;              /* Render-only, no MMIO flips */
 		*(u32 *)(out + 0x40) = 0x00000001U;    /* SchedulingCaps: MultiEngineAware */
 		*(u32 *)(out + 0x44) = 0x00000000U;    /* MemoryManagementCaps */
 		*(u32 *)(out + 0x4C) = 1U;             /* GpuEngineTopology.NbAsymetricProcessingNodes (+0x4C on Win11 x64!) */
@@ -653,6 +682,7 @@ static NTSTATUS NTAPI gb_ddi_create_device(PVOID miniport_ctx, PVOID p_create_pt
 	dev->adapter = adp;
 	dev->h_dxgk_device = *(PVOID *)(arg + 0x00);
 	dev->id = (u32)atomic_inc_return(&gb_wddm_next_dev);
+	INIT_LIST_HEAD(&dev->opens);
 
 	/* DXGKARG_CREATEDEVICE (x64, WDDM 1.1+ MultiEngineAware):
 	 * +0x00 HANDLE hDevice (in: dxgkrnl device handle, out: miniport device ptr)
@@ -665,7 +695,16 @@ static NTSTATUS NTAPI gb_ddi_create_device(PVOID miniport_ctx, PVOID p_create_pt
 
 static NTSTATUS NTAPI gb_ddi_destroy_device(PVOID h_device)
 {
-	kfree(h_device);
+	struct gb_wddm_device *dev = h_device;
+	struct gb_wddm_open *op, *next;
+
+	if (!dev)
+		return STATUS_INVALID_HANDLE;
+	list_for_each_entry_safe(op, next, &dev->opens, link) {
+		list_del(&op->link);
+		kfree(op);
+	}
+	kfree(dev);
 	return STATUS_SUCCESS;
 }
 
@@ -698,7 +737,7 @@ static NTSTATUS NTAPI gb_ddi_create_context(PVOID h_device, PVOID p_create_ptr)
 	info = arg + 0x24;
 	*(u32 *)(info + 0x00) = 0x10000U; /* DmaBufferSize */
 	*(u32 *)(info + 0x04) = 1U;       /* DmaBufferSegmentSet = seg 1 (bit 0) */
-	*(u32 *)(info + 0x08) = 0x100U;   /* DmaBufferPrivateDataSize */
+	*(u32 *)(info + 0x08) = sizeof(struct gb_wddm_dma_present);
 	*(u32 *)(info + 0x0C) = 64U;      /* AllocationListSize */
 	*(u32 *)(info + 0x10) = 64U;      /* PatchLocationListSize */
 	pr_info("glassbone: gbwddm: CreateContext(node=%u) -> ctx=%px\n", ctx->node_ordinal, ctx);
@@ -713,146 +752,136 @@ static NTSTATUS NTAPI gb_ddi_destroy_context(PVOID h_context)
 
 static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_ptr)
 {
-	u8 *arg = p_arg_ptr;
-	u32 type;
-	u32 *priv_sz, *res_sz;
-	u8 *pdata;
-	u32 *priv;
-	u32 width = 0, height = 0, pitch = 0, size = 4096U;
+	u8 *arg = p_arg_ptr, *data;
+	u32 type, *priv, width, height, pitch, format = 21U;
+	void *resource;
 
-	(void)miniport_ctx;
-	if (!arg)
+	if (!miniport_ctx || !arg)
 		return STATUS_INVALID_PARAMETER;
-	/* DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA (x64, verified vs BasicRender.sys):
-	 * +0x00 UINT  Type (1=SharedPrimary, 2=Shadow, 3=Staging, 4=Gdi)
-	 * +0x08 PVOID pCreate*Data
-	 * +0x10 PVOID pAllocationPrivateDriverData
-	 * +0x18 UINT  AllocationPrivateDriverDataSize
-	 * +0x20 PVOID pResourcePrivateDriverData
-	 * +0x28 UINT  ResourcePrivateDriverDataSize
-	 */
-	type = *(u32 *)(arg + 0x00);
-	pdata = *(u8 **)(arg + 0x08);
+	type = *(u32 *)arg;
+	data = *(u8 **)(arg + 0x08);
 	priv = *(u32 **)(arg + 0x10);
-	priv_sz = (u32 *)(arg + 0x18);
-	res_sz = (u32 *)(arg + 0x28);
-
+	resource = *(void **)(arg + 0x20);
+	if (type < D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE ||
+	    type > D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+		return STATUS_NOT_SUPPORTED;
 	if (!priv) {
-		*priv_sz = 32U;
-		*res_sz = 16U;
+		*(u32 *)(arg + 0x18) = 32U;
+		*(u32 *)(arg + 0x28) = 16U;
 		return STATUS_SUCCESS;
 	}
+	if (!data || *(u32 *)(arg + 0x18) < 32U ||
+	    (resource && *(u32 *)(arg + 0x28) < 16U))
+		return STATUS_INVALID_PARAMETER;
 
-	if (pdata) {
-		width = *(u32 *)(pdata + 0x00);
-		height = *(u32 *)(pdata + 0x04);
-		if (width > 0 && width <= 16384U && height > 0 && height <= 16384U) {
-			pitch = ALIGN(width * 4U, 4U);
-			size = pitch * height;
-			if (type == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
-				*(u32 *)(pdata + 0x08) = pitch;
-			else if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE)
-				*(u32 *)(pdata + 0x0C) = pitch;
-		}
-	}
+	width = *(u32 *)data;
+	height = *(u32 *)(data + 4);
+	if (!width || width > GB_WDDM_MAX_DIMENSION || !height || height > GB_WDDM_MAX_DIMENSION)
+		return STATUS_INVALID_PARAMETER;
+	if (type != D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
+		format = *(u32 *)(data + 8);
+	if (format != 21U && format != 22U) /* A8R8G8B8, X8R8G8B8 */
+		return STATUS_NOT_SUPPORTED;
+	pitch = width * 4U;
+	if (type == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
+		*(u32 *)(data + 0x08) = pitch;
+	else if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE)
+		*(u32 *)(data + 0x0c) = pitch;
+	else if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+		*(u32 *)(data + 0x14) = pitch;
 
-	if (*priv_sz >= 32U) {
-		memset(priv, 0, 32U);
-		if (width > 0 && height > 0) {
-			priv[0] = GB_WDDM_ALLOC_MAGIC;
-			priv[1] = size;
-			priv[2] = width;
-			priv[3] = height;
-			priv[4] = pitch;
-		}
-	}
-	if (*(PVOID *)(arg + 0x20) && *res_sz >= 16U)
-		memset(*(PVOID *)(arg + 0x20), 0, 16U);
+	memset(priv, 0, 32);
+	priv[0] = GB_WDDM_ALLOC_MAGIC;
+	priv[1] = pitch * height;
+	priv[2] = width;
+	priv[3] = height;
+	priv[4] = pitch;
+	priv[5] = format;
+	if (resource)
+		memset(resource, 0, 16);
 	return STATUS_SUCCESS;
+}
+
+/* Only look up handles in this adapter's live list. A queued packet carries
+ * the generation, so a later allocation at a recycled address cannot match it.
+ */
+static struct gb_wddm_alloc *gb_wddm_find_locked(struct gb_wddm_adapter *adp,
+						 PVOID handle, u64 id)
+{
+	struct gb_wddm_alloc *al;
+
+	list_for_each_entry(al, &adp->allocs, link)
+		if (id ? al->id == id : al == handle)
+			return al;
+	return NULL;
 }
 
 static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_create_ptr)
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
-	u8 *arg = p_create_ptr;
-	u32 num_allocs, i;
-	u8 *alloc_infos;
+	struct gb_wddm_alloc *pending[64];
+	u8 *arg = p_create_ptr, *infos;
+	u32 count, i;
+	unsigned long flags;
+	NTSTATUS status;
 
 	if (!adp || !arg)
 		return STATUS_INVALID_PARAMETER;
-	/* DXGKARG_CREATEALLOCATION (x64):
-	 * +0x00 const VOID *pPrivateDriverData
-	 * +0x08 UINT PrivateDriverDataSize
-	 * +0x0C UINT NumAllocations
-	 * +0x10 DXGK_ALLOCATIONINFO *pAllocationInfo
-	 * +0x18 HANDLE hResource
-	 * +0x20 DXGK_CREATEALLOCATIONFLAGS Flags
-	 */
-	num_allocs = *(u32 *)(arg + 0x0C);
-	alloc_infos = *(u8 **)(arg + 0x10);
-	if (!alloc_infos || num_allocs == 0 || num_allocs > 64)
+	count = *(u32 *)(arg + 0x0c);
+	infos = *(u8 **)(arg + 0x10);
+	if (!infos || !count || count > ARRAY_SIZE(pending))
 		return STATUS_INVALID_PARAMETER;
 
-	/* DXGK_ALLOCATIONINFO (WDDM 1.1/1.2 x64 = 0x58 bytes):
-	 * +0x00 PVOID pPrivateDriverData
-	 * +0x08 UINT  PrivateDriverDataSize
-	 * +0x0C UINT  Alignment
-	 * +0x10 SIZE_T Size
-	 * +0x18 SIZE_T PitchAlignedSize
-	 * +0x20 DXGK_SEGMENTBANKPREFERENCE HintedBank
-	 * +0x24 DXGK_SEGMENTPREFERENCE PreferredSegment
-	 * +0x28 UINT SupportedReadSegmentSet
-	 * +0x2C UINT SupportedWriteSegmentSet
-	 * +0x30 UINT EvictionSegmentSet
-	 * +0x34 UINT MaximumRenamingListLength
-	 * +0x38 HANDLE hAllocation (out)
-	 * +0x40 DXGK_ALLOCATIONINFOFLAGS Flags
-	 * +0x48 DXGK_ALLOCATIONUSAGEHINT *pAllocationUsageHint
-	 * +0x50 UINT AllocationPriority
-	 */
-	for (i = 0; i < num_allocs; i++) {
-		u8 *ai = alloc_infos + (size_t)i * 0x58;
-		struct gb_wddm_alloc *al;
-		u32 req_sz = 4096U;
-		const u32 *priv = *(const u32 **)(ai + 0x00);
-		u32 priv_sz = *(u32 *)(ai + 0x08);
+	/* Allocate the whole batch before publishing any handles or list entries. */
+	for (i = 0; i < count; i++) {
+		u8 *ai = infos + (size_t)i * 0x58;
+		const u32 *priv = *(const u32 **)ai;
+		u32 len = *(u32 *)(ai + 8);
+		struct gb_wddm_surface surface;
+		u32 format;
 
-		if (priv && priv_sz >= 16U && priv[0] == 0x4742414CU /* "GBAL" */ && priv[1] > 0)
-			req_sz = ALIGN(priv[1], 4096U);
-		al = kzalloc(sizeof(*al), GFP_KERNEL);
-		if (!al)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		al->adapter = adp;
-		al->magic = GB_WDDM_ALLOC_MAGIC;
-		al->id = ++adp->next_alloc_id;
-		al->size = req_sz;
-		if (priv && priv_sz >= 16U && priv[0] == GB_WDDM_ALLOC_MAGIC) {
-			al->width = priv[2];
-			al->height = priv[3];
-			al->pitch = (priv_sz >= 20U && priv[4] >= priv[2] * 4U)
-				    ? priv[4] : (priv[2] * 4U);
+		status = gb_wddm_surface_init(&surface, priv, len);
+		if (!NT_SUCCESS(status))
+			goto rollback;
+		format = len >= 24 && priv[5] ? priv[5] : 21U;
+		if (format != 21U && format != 22U) {
+			status = STATUS_NOT_SUPPORTED;
+			goto rollback;
 		}
-		{
-			unsigned long irqflags;
-
-			spin_lock_irqsave(&adp->lock, irqflags);
-			list_add_tail(&al->link, &adp->allocs);
-			spin_unlock_irqrestore(&adp->lock, irqflags);
+		pending[i] = kzalloc(sizeof(*pending[i]), GFP_KERNEL);
+		if (!pending[i]) {
+			status = STATUS_INSUFFICIENT_RESOURCES;
+			goto rollback;
 		}
-
-		*(u32 *)(ai + 0x0C) = 4096U;   /* Alignment */
-		*(u64 *)(ai + 0x10) = req_sz;  /* Size */
-		*(u64 *)(ai + 0x18) = req_sz;  /* PitchAlignedSize */
-		*(u32 *)(ai + 0x24) = 1U;      /* PreferredSegment = seg 1 */
-		*(u32 *)(ai + 0x28) = 1U;      /* SupportedReadSegmentSet: seg 1 */
-		*(u32 *)(ai + 0x2C) = 1U;      /* SupportedWriteSegmentSet: seg 1 */
-		*(u32 *)(ai + 0x30) = 1U;      /* EvictionSegmentSet: seg 1 */
-		*(PVOID *)(ai + 0x38) = al;    /* hAllocation */
-		*(u32 *)(ai + 0x40) = 0x00000005U; /* CpuVisible | Cached */
-		pr_info("glassbone: gbwddm: CreateAllocation(id=%u sz=%u %ux%u priv_sz=%u flags=0x%x)\n",
-			al->id, req_sz, al->width, al->height, priv_sz, *(u32 *)(arg + 0x20));
+		pending[i]->surface = surface;
+		pending[i]->format = format;
 	}
+
+	spin_lock_irqsave(&adp->lock, flags);
+	for (i = 0; i < count; i++) {
+		u8 *ai = infos + (size_t)i * 0x58;
+		struct gb_wddm_alloc *al = pending[i];
+		u32 bytes = ALIGN(al->surface.size, 4096U);
+
+		al->id = adp->next_alloc_id++;
+		list_add_tail(&al->link, &adp->allocs);
+		*(u32 *)(ai + 0x0c) = 4096U;
+		*(u64 *)(ai + 0x10) = bytes;
+		*(u64 *)(ai + 0x18) = bytes;
+		*(u32 *)(ai + 0x24) = 1U; /* Preferred, read, write, eviction segment */
+		*(u32 *)(ai + 0x28) = 1U;
+		*(u32 *)(ai + 0x2c) = 1U;
+		*(u32 *)(ai + 0x30) = 1U;
+		*(PVOID *)(ai + 0x38) = al;
+		*(u32 *)(ai + 0x40) = 5U; /* CpuVisible | Cached */
+	}
+	spin_unlock_irqrestore(&adp->lock, flags);
 	return STATUS_SUCCESS;
+
+rollback:
+	while (i)
+		kfree(pending[--i]);
+	return status;
 }
 
 static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_destroy_ptr)
@@ -860,320 +889,504 @@ static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_dest
 	struct gb_wddm_adapter *adp = miniport_ctx;
 	u8 *arg = p_destroy_ptr;
 	u32 num, i;
-	PVOID *list;
+	struct gb_wddm_alloc **list;
+	LIST_HEAD(retired);
+	struct gb_wddm_alloc *al, *next;
+	unsigned long flags;
+	NTSTATUS status = STATUS_SUCCESS;
 
-	if (!arg)
+	if (!adp || !arg)
 		return STATUS_INVALID_PARAMETER;
-	num = *(u32 *)(arg + 0x00);
-	list = *(PVOID **)(arg + 0x08);
-	if (list && num <= 64) {
-		for (i = 0; i < num; i++) {
-			struct gb_wddm_alloc *al = list[i];
+	num = *(u32 *)arg;
+	list = *(struct gb_wddm_alloc ***)(arg + 8);
+	if ((num && !list) || num > 64)
+		return STATUS_INVALID_PARAMETER;
 
-			if (al && adp) {
-				unsigned long irqflags;
-
-				spin_lock_irqsave(&adp->lock, irqflags);
-				list_del_init(&al->link);
-				spin_unlock_irqrestore(&adp->lock, irqflags);
-			}
-			kfree(al);
+	mutex_lock(&adp->paging);
+	spin_lock_irqsave(&adp->lock, flags);
+	for (i = 0; i < num; i++) {
+		al = gb_wddm_find_locked(adp, list[i], 0);
+		if (!al) {
+			list_splice_init(&retired, &adp->allocs);
+			status = STATUS_INVALID_HANDLE;
+			break;
 		}
+		list_move(&al->link, &retired);
 	}
-	return STATUS_SUCCESS;
+	spin_unlock_irqrestore(&adp->lock, flags);
+	list_for_each_entry_safe(al, next, &retired, link) {
+		list_del(&al->link);
+		wait_event(adp->idle, !READ_ONCE(al->users));
+		kfree(al);
+	}
+	mutex_unlock(&adp->paging);
+	return status;
 }
 
 static NTSTATUS NTAPI gb_ddi_describe_allocation(PVOID miniport_ctx, PVOID p_desc_ptr)
 {
+	struct gb_wddm_adapter *adp = miniport_ctx;
 	u8 *arg = p_desc_ptr;
 	struct gb_wddm_alloc *al;
+	unsigned long flags;
 
-	(void)miniport_ctx;
-	if (!arg)
+	if (!adp || !arg)
 		return STATUS_INVALID_PARAMETER;
-	al = *(struct gb_wddm_alloc **)(arg + 0x00);
-	*(u32 *)(arg + 0x08) = (al && al->width) ? al->width : 640U;
-	*(u32 *)(arg + 0x0C) = (al && al->height) ? al->height : 480U;
-	*(u32 *)(arg + 0x10) = 21U; /* D3DDDIFMT_A8R8G8B8 */
-	*(u32 *)(arg + 0x1C) = 60U; /* RefreshRate.Numerator */
-	*(u32 *)(arg + 0x20) = 1U;  /* RefreshRate.Denominator */
-	*(u32 *)(arg + 0x2C) = 1U;  /* D3DDDI_ROTATION_IDENTITY */
-	pr_info("glassbone: gbwddm: DescribeAllocation(al=%px -> %ux%u)\n",
-		al, *(u32 *)(arg + 0x08), *(u32 *)(arg + 0x0C));
-	return STATUS_SUCCESS;
+	spin_lock_irqsave(&adp->lock, flags);
+	al = gb_wddm_find_locked(adp, *(PVOID *)arg, 0);
+	if (al) {
+		*(u32 *)(arg + 0x08) = al->surface.width;
+		*(u32 *)(arg + 0x0c) = al->surface.height;
+		*(u32 *)(arg + 0x10) = al->format;
+		memset(arg + 0x14, 0, 0x18);
+		*(u32 *)(arg + 0x1c) = 60U;
+		*(u32 *)(arg + 0x20) = 1U;
+		*(u32 *)(arg + 0x2c) = 1U;
+	}
+	spin_unlock_irqrestore(&adp->lock, flags);
+	return al ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+static struct gb_wddm_open *gb_wddm_open_locked(struct gb_wddm_device *dev, PVOID handle)
+{
+	struct gb_wddm_open *op;
+
+	list_for_each_entry(op, &dev->opens, link)
+		if (op == handle)
+			return op;
+	return NULL;
 }
 
 static NTSTATUS NTAPI gb_ddi_open_allocation(PVOID h_device, PVOID p_open_ptr)
 {
 	struct gb_wddm_device *dev = h_device;
-	struct gb_wddm_adapter *adp = dev ? dev->adapter : gb_wddm_cur_adapter;
-	u8 *arg = p_open_ptr;
+	struct gb_wddm_adapter *adp;
+	struct gb_wddm_open *pending[64];
+	u8 *arg = p_open_ptr, *infos;
 	u32 num, i;
-	u8 *infos;
+	unsigned long flags;
+	NTSTATUS status = STATUS_INVALID_HANDLE;
 
-	if (!arg)
+	if (!dev || !arg)
 		return STATUS_INVALID_PARAMETER;
-	/* Exact WDK x64 DXGKARG_OPENALLOCATION:
-	 * +0x00 UINT NumAllocations
-	 * +0x08 DXGK_OPENALLOCATIONINFO *pOpenAllocation (0x20 bytes each):
-	 *   +0x00 D3DKMT_HANDLE hAllocation
-	 *   +0x08 const VOID *pPrivateDriverData
-	 *   +0x10 UINT PrivateDriverDataSize
-	 *   +0x18 HANDLE hDeviceSpecificAllocation (out)
-	 */
-	num = *(u32 *)(arg + 0x00);
-	infos = *(u8 **)(arg + 0x08);
-	if (infos && num <= 64 && adp) {
-		unsigned long irqflags;
+	adp = dev->adapter;
+	num = *(u32 *)arg;
+	infos = *(u8 **)(arg + 8);
+	if (!infos || !num || num > ARRAY_SIZE(pending))
+		return STATUS_INVALID_PARAMETER;
+	for (i = 0; i < num; i++) {
+		u8 *oi = infos + (size_t)i * 0x20;
+		/* DXGK_HANDLE_ALLOCATION, DeviceSpecific = 0 */
+		u32 query[3] = { *(u32 *)oi, 0, 0 };
+		struct gb_wddm_alloc *al;
+		PVOID handle;
+		u64 id;
 
-		spin_lock_irqsave(&adp->lock, irqflags);
-		for (i = 0; i < num; i++) {
-			u8 *oi = infos + (size_t)i * 0x20;
-			u32 h_kmt = *(u32 *)(oi + 0x00);
-			struct gb_wddm_alloc *found = NULL, *cur;
-
-			list_for_each_entry(cur, &adp->allocs, link) {
-				if (cur->kmt_handle == h_kmt) {
-					found = cur;
-					break;
-				}
-			}
-			if (!found) {
-				list_for_each_entry(cur, &adp->allocs, link) {
-					if (cur->kmt_handle == 0) {
-						cur->kmt_handle = h_kmt;
-						found = cur;
-						break;
-					}
-				}
-			}
-			*(PVOID *)(oi + 0x18) = found;
+		handle = (PVOID)(uintptr_t)gb_win64_call4_raw(adp->pfn_get_handle_data,
+							    (u64)(uintptr_t)query, 0, 0, 0);
+		spin_lock_irqsave(&adp->lock, flags);
+		al = gb_wddm_find_locked(adp, handle, 0);
+		id = al ? al->id : 0;
+		spin_unlock_irqrestore(&adp->lock, flags);
+		if (!id)
+			goto rollback;
+		pending[i] = kmalloc(sizeof(*pending[i]), GFP_KERNEL);
+		if (!pending[i]) {
+			status = STATUS_INSUFFICIENT_RESOURCES;
+			goto rollback;
 		}
-		spin_unlock_irqrestore(&adp->lock, irqflags);
+		pending[i]->allocation = id;
 	}
+	spin_lock_irqsave(&adp->lock, flags);
+	/* A group of handles is published together, even if another thread
+	 * retired the first allocation during a later callback.
+	 */
+	for (i = 0; i < num; i++) {
+		if (!gb_wddm_find_locked(adp, NULL, pending[i]->allocation)) {
+			spin_unlock_irqrestore(&adp->lock, flags);
+			i = num;
+			goto rollback;
+		}
+	}
+	for (i = 0; i < num; i++) {
+		list_add_tail(&pending[i]->link, &dev->opens);
+		*(PVOID *)(infos + (size_t)i * 0x20 + 0x18) = pending[i];
+	}
+	spin_unlock_irqrestore(&adp->lock, flags);
 	return STATUS_SUCCESS;
+
+rollback:
+	while (i)
+		kfree(pending[--i]);
+	return status;
 }
 
 static NTSTATUS NTAPI gb_ddi_close_allocation(PVOID h_device, PVOID p_close_ptr)
 {
-	(void)h_device;
-	(void)p_close_ptr;
-	return STATUS_SUCCESS;
+	struct gb_wddm_device *dev = h_device;
+	u8 *arg = p_close_ptr;
+	PVOID *list;
+	unsigned long flags;
+	u32 num, i;
+	LIST_HEAD(closed);
+	struct gb_wddm_open *op, *next;
+	NTSTATUS status = STATUS_SUCCESS;
+
+	if (!dev || !arg)
+		return STATUS_INVALID_PARAMETER;
+	num = *(u32 *)arg;
+	list = *(PVOID **)(arg + 8);
+	if ((num && !list) || num > 64)
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&dev->adapter->lock, flags);
+	for (i = 0; i < num; i++) {
+		op = gb_wddm_open_locked(dev, list[i]);
+		if (!op) {
+			list_splice_init(&closed, &dev->opens);
+			status = STATUS_INVALID_HANDLE;
+			break;
+		}
+		list_move(&op->link, &closed);
+	}
+	spin_unlock_irqrestore(&dev->adapter->lock, flags);
+	list_for_each_entry_safe(op, next, &closed, link) {
+		list_del(&op->link);
+		kfree(op);
+	}
+	return status;
 }
 
-static void gb_wddm_exec_present(const struct gb_wddm_dma_present *cmd)
+static struct gb_wddm_alloc *gb_wddm_resolve_locked(struct gb_wddm_device *dev, PVOID handle)
 {
-	struct gb_wddm_alloc *src = cmd->src;
-	struct gb_wddm_alloc *dst = cmd->dst;
-	s32 sx, sy, dx, dy, sw, sh, dw, dh;
-	u32 copy_w, copy_h, row, src_pitch, dst_pitch;
+	struct gb_wddm_open *op = gb_wddm_open_locked(dev, handle);
 
-	if (!src || !dst || !src->kva || !dst->kva)
-		return;
-	if (src->magic != GB_WDDM_ALLOC_MAGIC || dst->magic != GB_WDDM_ALLOC_MAGIC)
-		return;
-	if (src->width == 0 || src->height == 0 || dst->width == 0 || dst->height == 0)
-		return;
-
-	sx = max_t(s32, cmd->src_l, 0);
-	sy = max_t(s32, cmd->src_t, 0);
-	dx = max_t(s32, cmd->dst_l, 0);
-	dy = max_t(s32, cmd->dst_t, 0);
-	sw = (cmd->src_r > sx) ? (cmd->src_r - sx) : (s32)src->width;
-	sh = (cmd->src_b > sy) ? (cmd->src_b - sy) : (s32)src->height;
-	dw = (cmd->dst_r > dx) ? (cmd->dst_r - dx) : (s32)dst->width;
-	dh = (cmd->dst_b > dy) ? (cmd->dst_b - dy) : (s32)dst->height;
-
-	if ((u32)sx >= src->width || (u32)sy >= src->height ||
-	    (u32)dx >= dst->width || (u32)dy >= dst->height)
-		return;
-
-	copy_w = min_t(u32, (u32)min(sw, dw),
-		       min_t(u32, src->width - (u32)sx, dst->width - (u32)dx));
-	copy_h = min_t(u32, (u32)min(sh, dh),
-		       min_t(u32, src->height - (u32)sy, dst->height - (u32)dy));
-	src_pitch = src->pitch ? src->pitch : (src->width * 4U);
-	dst_pitch = dst->pitch ? dst->pitch : (dst->width * 4U);
-
-	for (row = 0; row < copy_h; row++) {
-		size_t soff = (size_t)((u32)sy + row) * src_pitch + (size_t)sx * 4U;
-		size_t doff = (size_t)((u32)dy + row) * dst_pitch + (size_t)dx * 4U;
-		size_t bytes = (size_t)copy_w * 4U;
-		size_t smax = min_t(size_t, src->size, src->kva_len);
-		size_t dmax = min_t(size_t, dst->size, dst->kva_len);
-
-		if (soff + bytes <= smax && doff + bytes <= dmax)
-			memcpy(dst->kva + doff, src->kva + soff, bytes);
-	}
+	return op ? gb_wddm_find_locked(dev->adapter, NULL, op->allocation) : NULL;
 }
 
 static NTSTATUS NTAPI gb_ddi_present(PVOID h_context, PVOID p_present_ptr)
 {
-	u8 *arg = p_present_ptr;
-	u8 *alloc_list;
-	size_t stride;
-	struct gb_wddm_alloc *src = NULL, *dst = NULL;
-	struct gb_wddm_dma_present *priv;
-	u32 priv_sz;
-	u8 *dma;
-	u32 dma_sz;
+	struct gb_wddm_context *ctx = h_context;
+	struct gb_wddm_device *dev;
+	struct gb_wddm_adapter *adp;
+	struct gb_wddm_dma_present cmd = { .magic = GB_WDDM_DMA_PRESENT_MAGIC };
+	const struct gb_wddm_rect *clips;
+	struct gb_wddm_alloc *src = NULL, *dst;
+	u8 *arg = p_present_ptr, *dma, *patch, *list, *priv;
+	u32 total, first, patch_count, i;
+	NTSTATUS status;
+	unsigned long flags;
 
-	(void)h_context;
-	if (!arg)
+	if (!ctx || !arg)
 		return STATUS_INVALID_PARAMETER;
+	dev = ctx->dev;
+	adp = dev->adapter;
+	cmd.flags = *(u32 *)(arg + 0x6c);
+	if (cmd.flags != GB_WDDM_BLT && cmd.flags != GB_WDDM_COLOR_FILL)
+		return STATUS_NOT_SUPPORTED;
+	patch_count = cmd.flags == GB_WDDM_BLT ? 2 : 1;
+	dma = *(u8 **)arg;
+	priv = *(u8 **)(arg + 0x10);
+	list = *(u8 **)(arg + 0x20);
+	patch = *(u8 **)(arg + 0x28);
+	if (!dma || !priv || !list || !patch)
+		return STATUS_INVALID_PARAMETER;
+	if (*(u32 *)(arg + 0x08) < GB_WDDM_DMA_SIZE || *(u32 *)(arg + 0x18) < sizeof(cmd) ||
+	    *(u32 *)(arg + 0x30) < patch_count)
+		return GB_STATUS_INSUFFICIENT_DMA_BUFFER;
 
-	/* Exact WDK x64 DXGKARG_PRESENT offsets (verified vs BasicRender.sys):
-	 * +0x00 PVOID pDmaBuffer (in/out), +0x08 UINT DmaSize
-	 * +0x10 PVOID pDmaBufferPrivateData, +0x18 UINT DmaBufferPrivateDataSize
-	 * +0x20 DXGK_ALLOCATIONLIST *pAllocationList
-	 * +0x28 D3DDDI_PATCHLOCATIONLIST *pPatchLocationListOut (non-NULL -> stride 0x18)
-	 * +0x3C RECT DstRect, +0x4C RECT SrcRect, +0x5C UINT SubRectCnt, +0x6C Flags
-	 * Index 1 = DXGK_PRESENT_SOURCE_INDEX, Index 2 = DXGK_PRESENT_DESTINATION_INDEX
+	first = *(u32 *)(arg + 0x34);
+	cmd.color = *(u32 *)(arg + 0x38);
+	memcpy(&cmd.to, arg + 0x3c, sizeof(cmd.to));
+	memcpy(&cmd.from, arg + 0x4c, sizeof(cmd.from));
+	total = *(u32 *)(arg + 0x5c);
+	clips = *(const struct gb_wddm_rect **)(arg + 0x60);
+	status = gb_wddm_collect_clips(&cmd, clips, first, total);
+	if (!NT_SUCCESS(status))
+		return status;
+
+	/* x64 DXGK_ALLOCATIONLIST entries are 24 bytes. The handle field
+	 * references an OpenAllocation result for this particular device.
 	 */
-	alloc_list = *(u8 **)(arg + 0x20);
-	stride = (*(PVOID *)(arg + 0x28)) ? 0x18U : 0x20U;
-	if (alloc_list) {
-		struct gb_wddm_alloc *a1 = *(struct gb_wddm_alloc **)(alloc_list + 1U * stride);
-		struct gb_wddm_alloc *a2 = *(struct gb_wddm_alloc **)(alloc_list + 2U * stride);
-
-		if (a1 && !IS_ERR(a1) && ((unsigned long)a1 >= PAGE_OFFSET) &&
-		    a1->magic == GB_WDDM_ALLOC_MAGIC)
-			src = a1;
-		if (a2 && !IS_ERR(a2) && ((unsigned long)a2 >= PAGE_OFFSET) &&
-		    a2->magic == GB_WDDM_ALLOC_MAGIC)
-			dst = a2;
+	spin_lock_irqsave(&adp->lock, flags);
+	if (cmd.flags == GB_WDDM_BLT)
+		src = gb_wddm_resolve_locked(dev, *(PVOID *)(list + 0x18));
+	dst = gb_wddm_resolve_locked(dev, *(PVOID *)(list + 0x30));
+	if (!dst || (!src && cmd.flags == GB_WDDM_BLT)) {
+		status = STATUS_INVALID_HANDLE;
+	} else {
+		cmd.src = src ? src->id : 0;
+		cmd.dst = dst->id;
+		status = gb_wddm_validate_copy(&cmd, src ? &src->surface : NULL, &dst->surface);
 	}
+	spin_unlock_irqrestore(&adp->lock, flags);
+	if (!NT_SUCCESS(status))
+		return status;
 
-	priv = *(struct gb_wddm_dma_present **)(arg + 0x10);
-	priv_sz = *(u32 *)(arg + 0x18);
-	if (priv && priv_sz >= sizeof(*priv) && src && dst) {
-		priv->magic = GB_WDDM_DMA_PRESENT_MAGIC;
-		priv->flags = *(u32 *)(arg + 0x6C);
-		priv->src = src;
-		priv->dst = dst;
-		priv->dst_l = *(s32 *)(arg + 0x3C);
-		priv->dst_t = *(s32 *)(arg + 0x40);
-		priv->dst_r = *(s32 *)(arg + 0x44);
-		priv->dst_b = *(s32 *)(arg + 0x48);
-		priv->src_l = *(s32 *)(arg + 0x4C);
-		priv->src_t = *(s32 *)(arg + 0x50);
-		priv->src_r = *(s32 *)(arg + 0x54);
-		priv->src_b = *(s32 *)(arg + 0x58);
-		dma = *(u8 **)(arg + 0x00);
-		dma_sz = *(u32 *)(arg + 0x08);
-		if (dma && dma_sz >= 16U) {
-			u8 *patch = *(u8 **)(arg + 0x28);
-			u32 patch_cnt = *(u32 *)(arg + 0x30);
+	/* Only publish the command once all inputs and output sizes are known.
+	 * Patch references make both surfaces resident before submission. The
+	 * software engine addresses them through the MDLs, not GPU addresses.
+	 */
+	memcpy(priv, &cmd, sizeof(cmd));
+	memset(dma, 0, GB_WDDM_DMA_SIZE);
+	*(u32 *)dma = cmd.magic;
+	for (i = 0; i < patch_count; i++) {
+		u32 slot = 3 - patch_count + i;
 
-			memset(dma, 0, 16U);
-			*(u32 *)dma = GB_WDDM_DMA_PRESENT_MAGIC;
-			*(u8 **)(arg + 0x00) = dma + 16U;
-			/* Emit D3DDDI_PATCHLOCATIONLIST entries for Src (index 1) and Dst (index 2)
-			 * so dxgmms1.sys pages/maps both allocations into aperture before SubmitCommand. */
-			if (patch && patch_cnt >= 2U) {
-				memset(patch, 0, 0x30U);
-				*(u32 *)(patch + 0x00) = 1U; /* AllocationIndex = 1 (SRC) */
-				*(u32 *)(patch + 0x04) = 1U; /* SlotId = 1 */
-				*(u32 *)(patch + 0x10) = 4U; /* PatchOffset = 4 */
-				*(u32 *)(patch + 0x18) = 2U; /* AllocationIndex = 2 (DST) */
-				*(u32 *)(patch + 0x1C) = 2U; /* SlotId = 2 */
-				*(u32 *)(patch + 0x28) = 8U; /* PatchOffset = 8 */
-				*(u8 **)(arg + 0x28) = patch + 0x30U;
-			}
-		}
+		memset(patch, 0, 0x18);
+		*(u32 *)patch = slot;
+		*(u32 *)(patch + 4) = slot;
+		*(u32 *)(patch + 0x10) = 4 * slot;
+		patch += 0x18;
+	}
+	*(u8 **)arg = dma + GB_WDDM_DMA_SIZE;
+	*(u8 **)(arg + 0x28) = patch;
+	if (first + cmd.count < total) {
+		*(u32 *)(arg + 0x34) = first + cmd.count;
+		return GB_STATUS_INSUFFICIENT_DMA_BUFFER;
 	}
 	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg)
 {
-	u8 *arg = p_arg;
-	u32 op;
+	struct gb_wddm_adapter *adp = miniport_ctx;
+	u8 *arg = p_arg, *kva = NULL;
 	struct gb_wddm_alloc *al;
+	size_t page, pages, len = 0;
+	u32 op;
+	PVOID handle;
+	unsigned long flags;
+	NTSTATUS status = STATUS_SUCCESS;
 
-	(void)miniport_ctx;
-	if (!arg)
+	if (!adp || !arg)
 		return STATUS_INVALID_PARAMETER;
-
-	/* Exact WDK x64 DXGKARG_BUILDPAGINGBUFFER (verified vs BasicRender.sys):
-	 * +0x1C UINT   Operation (5=MAP_APERTURE_SEGMENT, 6=UNMAP_APERTURE_SEGMENT)
-	 * +0x30 HANDLE hAllocation
-	 * +0x50 PMDL   pMdl
+	op = *(u32 *)(arg + 0x1c);
+	if (op == 2) /* DiscardContent: no preservation needed for unified memory. */
+		return STATUS_SUCCESS;
+	if (op != 5 && op != 6)
+		return STATUS_NOT_SUPPORTED;
+	handle = *(PVOID *)(arg + 0x30);
+	page = *(size_t *)(arg + 0x40);
+	pages = *(size_t *)(arg + 0x48);
+	if (*(u32 *)(arg + 0x38) != 1 || !pages ||
+	    (op == 5 && !*(PMDL *)(arg + 0x50)) ||
+	    pages > GB_WDDM_SEGMENT_BYTES / PAGE_SIZE ||
+	    page > GB_WDDM_SEGMENT_BYTES / PAGE_SIZE - pages)
+		return STATUS_INVALID_PARAMETER;
+	/* The OS uses a null allocation for its own DMA buffer. The CPU engine
+	 * already addresses those command buffers directly via the DDI.
 	 */
-	op = *(u32 *)(arg + 0x1C);
-	if (op == 5U /* MAP_APERTURE_SEGMENT */) {
+	if (!handle)
+		return STATUS_SUCCESS;
+
+	/* Paging and destruction run at PASSIVE_LEVEL. Serialize retirement,
+	 * but never hold a spinlock across a mapping, wait or frame copy.
+	 */
+	mutex_lock(&adp->paging);
+	spin_lock_irqsave(&adp->lock, flags);
+	al = gb_wddm_find_locked(adp, handle, 0);
+	spin_unlock_irqrestore(&adp->lock, flags);
+	if (!al) {
+		status = STATUS_INVALID_HANDLE;
+		goto done;
+	}
+	if (op == 5) {
 		PMDL mdl = *(PMDL *)(arg + 0x50);
+		size_t skip = (size_t)*(u32 *)(arg + 0x5c) << PAGE_SHIFT;
 
-		al = *(struct gb_wddm_alloc **)(arg + 0x30);
-		if (al && ((unsigned long)al >= PAGE_OFFSET) &&
-		    al->magic == GB_WDDM_ALLOC_MAGIC && mdl) {
-			u8 *kva = gb_nt_mdl_map_kernel(mdl);
+		if (mdl->ByteOffset != 0) {
+			status = STATUS_INVALID_PARAMETER;
+			goto done;
+		}
+		status = gb_wddm_map_span(al->surface.size, pages, skip, mdl->ByteCount, &len);
+		if (!NT_SUCCESS(status))
+			goto done;
+		kva = gb_nt_mdl_map_kernel(mdl);
+		if (!kva) {
+			status = STATUS_INSUFFICIENT_RESOURCES;
+			goto done;
+		}
+		kva += skip;
+	} else if (!al->surface.kva || al->aperture_page != page ||
+		   pages != DIV_ROUND_UP(al->surface.size, PAGE_SIZE)) {
+		status = STATUS_INVALID_PARAMETER;
+		goto done;
+	}
 
-			if (kva && mdl->ByteCount > 0) {
-				al->kva = kva;
-				al->kva_len = (size_t)mdl->ByteCount;
-			}
-		}
-	} else if (op == 6U /* UNMAP_APERTURE_SEGMENT */) {
-		al = *(struct gb_wddm_alloc **)(arg + 0x30);
-		if (al && ((unsigned long)al >= PAGE_OFFSET) &&
-		    al->magic == GB_WDDM_ALLOC_MAGIC) {
-			al->kva = NULL;
-			al->kva_len = 0;
-		}
+	spin_lock_irqsave(&adp->lock, flags);
+	al->surface.kva = NULL;
+	al->surface.kva_len = 0;
+	spin_unlock_irqrestore(&adp->lock, flags);
+	wait_event(adp->idle, !READ_ONCE(al->users));
+	if (kva) {
+		spin_lock_irqsave(&adp->lock, flags);
+		al->surface.kva = kva;
+		al->surface.kva_len = len;
+		al->aperture_page = page;
+		spin_unlock_irqrestore(&adp->lock, flags);
+	}
+
+done:
+	mutex_unlock(&adp->paging);
+	return status;
+}
+
+static NTSTATUS gb_wddm_exec_present(struct gb_wddm_adapter *adp,
+				     const struct gb_wddm_dma_present *cmd)
+{
+	struct gb_wddm_alloc *src = NULL, *dst;
+	struct gb_wddm_surface from = { 0 }, to;
+	unsigned long flags;
+	NTSTATUS status;
+
+	/* Pin the two mapped views together. A simultaneous unmap unpublishes
+	 * its view, then waits for these users before returning the MDL.
+	 */
+	spin_lock_irqsave(&adp->lock, flags);
+	if (cmd->src)
+		src = gb_wddm_find_locked(adp, NULL, cmd->src);
+	dst = gb_wddm_find_locked(adp, NULL, cmd->dst);
+	if (!dst || !dst->surface.kva ||
+	    (cmd->flags == GB_WDDM_BLT && (!src || !src->surface.kva))) {
+		spin_unlock_irqrestore(&adp->lock, flags);
+		return STATUS_INVALID_HANDLE;
+	}
+	if (src) {
+		from = src->surface;
+		src->users++;
+	}
+	to = dst->surface;
+	dst->users++;
+	spin_unlock_irqrestore(&adp->lock, flags);
+
+	status = gb_wddm_blit(cmd, &from, &to);
+
+	spin_lock_irqsave(&adp->lock, flags);
+	if (src)
+		src->users--;
+	dst->users--;
+	spin_unlock_irqrestore(&adp->lock, flags);
+	wake_up_all(&adp->idle);
+	return status;
+}
+
+struct gb_wddm_interrupt {
+	struct gb_wddm_adapter *adp;
+	struct gb_dxgk_notify_interrupt data;
+};
+
+static BOOLEAN NTAPI gb_wddm_signal_interrupt(PVOID context)
+{
+	struct gb_wddm_interrupt *irq = context;
+	struct gb_wddm_adapter *adp = irq->adp;
+	u64 device = (u64)(uintptr_t)adp->dxgk_device_handle;
+
+	if (irq->data.type == DXGK_INTERRUPT_DMA_COMPLETED)
+		WRITE_ONCE(adp->last_fence, irq->data.completed.fence);
+	gb_win64_call4_raw(adp->pfn_notify_interrupt, device, (u64)(uintptr_t)&irq->data, 0, 0);
+	/* A false return means there is already a DPC queued. */
+	gb_win64_call4_raw(adp->pfn_queue_dpc, device, 0, 0, 0);
+	return 1;
+}
+
+static NTSTATUS gb_wddm_notify(struct gb_wddm_interrupt *irq, u32 fence)
+{
+	struct gb_wddm_adapter *adp = irq->adp;
+	BOOLEAN signalled = 0;
+	NTSTATUS status;
+
+	status = (NTSTATUS)gb_win64_call6_raw(adp->pfn_synchronize,
+					     (u64)(uintptr_t)adp->dxgk_device_handle,
+					     (u64)(uintptr_t)gb_wddm_signal_interrupt,
+					     (u64)(uintptr_t)irq, 0,
+					     (u64)(uintptr_t)&signalled, 0);
+	if (!NT_SUCCESS(status) || !signalled) {
+		pr_err_ratelimited("glassbone: gbwddm: interrupt dispatch failed fence=%u status=0x%x\n",
+				   fence, status);
+		return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
 	}
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI gb_ddi_preempt_command(PVOID miniport_ctx, PVOID p_preempt_ptr)
+{
+	struct gb_wddm_adapter *adp = miniport_ctx;
+	struct gb_wddm_interrupt irq = { .adp = adp };
+	const u32 *arg = p_preempt_ptr;
+
+	if (!adp || !arg || !READ_ONCE(adp->started))
+		return STATUS_INVALID_PARAMETER;
+	/* WDDM serializes SubmitCommand and PreemptCommand. This engine
+	 * consumes its packets synchronously, so no earlier DMA is pending.
+	 */
+	irq.data.type = DXGK_INTERRUPT_DMA_PREEMPTED;
+	irq.data.preempted.fence = arg[0];
+	irq.data.preempted.last = READ_ONCE(adp->last_fence);
+	irq.data.preempted.node = arg[1];
+	irq.data.preempted.engine = arg[2];
+	return gb_wddm_notify(&irq, arg[0]);
 }
 
 static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_ptr)
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
+	struct gb_wddm_interrupt irq = { .adp = adp };
+	struct gb_wddm_submission sub;
+	const struct gb_wddm_dma_present *cmd;
 	u8 *arg = p_submit_ptr;
-	struct gb_wddm_dma_present *priv;
-	u32 fence_id, node_ord;
+	u32 fence, node, engine;
 	unsigned long flags;
+	NTSTATUS status;
+	u64 count;
 
-	if (!adp || !arg)
+	if (!adp || !arg || !READ_ONCE(adp->started))
 		return STATUS_INVALID_PARAMETER;
 
-	/* Exact WDK x64 DXGKARG_SUBMITCOMMAND:
-	 * +0x20 UINT  DmaBufferSubmissionEndOffset
-	 * +0x28 PVOID pDmaBufferPrivateData
-	 * +0x3C UINT  SubmissionFenceId
-	 * +0x58 UINT  NodeOrdinal
+	sub.dma_size = *(u32 *)(arg + 0x18);
+	sub.dma_start = *(u32 *)(arg + 0x1c);
+	sub.dma_end = *(u32 *)(arg + 0x20);
+	sub.data = *(const struct gb_wddm_dma_present **)(arg + 0x28);
+	sub.size = *(u32 *)(arg + 0x30);
+	sub.start = *(u32 *)(arg + 0x34);
+	sub.end = *(u32 *)(arg + 0x38);
+	fence = *(u32 *)(arg + 0x3c);
+	sub.flags = *(u32 *)(arg + 0x48);
+	engine = *(u32 *)(arg + 0x4c);
+	node = *(u32 *)(arg + 0x58);
+
+	status = gb_wddm_decode(&sub, &cmd);
+	if (NT_SUCCESS(status) && cmd)
+		status = gb_wddm_exec_present(adp, cmd);
+
+	/* DxgkDdiSubmitCommand errors trigger a scheduler bugcheck. A bad
+	 * packet or a retired view is a DMA fault, never a completed fence.
 	 */
-	priv = *(struct gb_wddm_dma_present **)(arg + 0x28);
-	if (priv && ((unsigned long)priv >= PAGE_OFFSET) &&
-	    priv->magic == GB_WDDM_DMA_PRESENT_MAGIC) {
-		gb_wddm_exec_present(priv);
-		priv->magic = 0;
+	if (!NT_SUCCESS(status)) {
+		irq.data.type = DXGK_INTERRUPT_DMA_FAULTED;
+		irq.data.faulted.fence = fence;
+		irq.data.faulted.status = status;
+		irq.data.faulted.node = node;
+		irq.data.faulted.engine = engine;
+		spin_lock_irqsave(&adp->lock, flags);
+		count = ++adp->faults;
+		spin_unlock_irqrestore(&adp->lock, flags);
+		pr_warn_ratelimited("glassbone: gbwddm: DMA fault fence=%u status=0x%x flags=0x%x faults=%llu\n",
+				    fence, status, sub.flags, count);
+	} else {
+		irq.data.type = DXGK_INTERRUPT_DMA_COMPLETED;
+		irq.data.completed.fence = fence;
+		irq.data.completed.node = node;
+		irq.data.completed.engine = engine;
+		if (cmd) {
+			spin_lock_irqsave(&adp->lock, flags);
+			count = ++adp->copies;
+			spin_unlock_irqrestore(&adp->lock, flags);
+			pr_info_ratelimited("glassbone: gbwddm: DMA copy fence=%u src=%llu dst=%llu clips=%u copies=%llu\n",
+					    fence, cmd->src, cmd->dst, cmd->count, count);
+		}
 	}
 
-	fence_id = *(u32 *)(arg + 0x3C);
-	node_ord = *(u32 *)(arg + 0x58);
-
-	spin_lock_irqsave(&adp->lock, flags);
-	adp->last_fence = fence_id;
-	spin_unlock_irqrestore(&adp->lock, flags);
-
-	/* Immediately signal DMA fence completion to dxgmms2.sys */
-	if (adp->pfn_notify_interrupt && adp->dxgk_device_handle) {
-		struct gb_dxgk_notify_interrupt notif;
-
-		memset(&notif, 0, sizeof(notif));
-		notif.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-		notif.DmaCompleted.SubmissionFenceId = fence_id;
-		notif.DmaCompleted.NodeOrdinal = node_ord;
-		notif.DmaCompleted.EngineOrdinal = 0;
-		gb_win64_call4_raw(adp->pfn_notify_interrupt,
-				   (u64)(uintptr_t)adp->dxgk_device_handle,
-				   (u64)(uintptr_t)&notif, 0, 0);
-	}
-	if (adp->pfn_queue_dpc && adp->dxgk_device_handle) {
-		gb_win64_call4_raw(adp->pfn_queue_dpc,
-				   (u64)(uintptr_t)adp->dxgk_device_handle, 0, 0, 0);
-	}
-	return STATUS_SUCCESS;
+	return gb_wddm_notify(&irq, fence);
 }
 
 static NTSTATUS NTAPI gb_ddi_query_current_fence(PVOID miniport_ctx, PVOID p_arg_ptr)
@@ -1183,7 +1396,7 @@ static NTSTATUS NTAPI gb_ddi_query_current_fence(PVOID miniport_ctx, PVOID p_arg
 
 	if (!adp || !arg)
 		return STATUS_INVALID_PARAMETER;
-	*(u32 *)(arg + 0x00) = adp->last_fence;
+	*(u32 *)(arg + 0x00) = READ_ONCE(adp->last_fence);
 	return STATUS_SUCCESS;
 }
 
@@ -1412,7 +1625,7 @@ int gb_wddm_register_gpu(void)
 	*(PVOID *)(init_data + 0xB0) = gb_ddi_get_std_alloc_data;
 	*(PVOID *)(init_data + 0xC8) = gb_ddi_return_success;       /* Patch */
 	*(PVOID *)(init_data + 0xD0) = gb_ddi_submit_command;
-	*(PVOID *)(init_data + 0xD8) = gb_ddi_return_success;       /* PreemptCommand */
+	*(PVOID *)(init_data + 0xD8) = gb_ddi_preempt_command;
 	*(PVOID *)(init_data + 0xE0) = gb_ddi_build_paging_buffer;  /* BuildPagingBuffer */
 	*(PVOID *)(init_data + 0x100) = gb_ddi_return_success;      /* ResetFromTimeout */
 	*(PVOID *)(init_data + 0x108) = gb_ddi_return_success;      /* RestartFromTimeout */
@@ -1423,7 +1636,7 @@ int gb_wddm_register_gpu(void)
 	*(PVOID *)(init_data + 0x190) = gb_ddi_destroy_device;
 	*(PVOID *)(init_data + 0x198) = gb_ddi_open_allocation;
 	*(PVOID *)(init_data + 0x1A0) = gb_ddi_close_allocation;
-	*(PVOID *)(init_data + 0x1A8) = gb_ddi_return_success;      /* Render */
+	*(PVOID *)(init_data + 0x1A8) = gb_ddi_return_not_supported; /* Render */
 	*(PVOID *)(init_data + 0x1B0) = gb_ddi_present;             /* Present */
 	*(PVOID *)(init_data + 0x1D0) = gb_ddi_create_context;
 	*(PVOID *)(init_data + 0x1D8) = gb_ddi_destroy_context;
@@ -1461,7 +1674,7 @@ int gb_wddm_register_gpu(void)
 	return 0;
 
 err_free:
-	kfree(gb_wddm_cur_adapter);
+	gb_wddm_free_adapter(gb_wddm_cur_adapter);
 	gb_wddm_cur_adapter = NULL;
 	kfree(gb_wddm_pdo_ext);
 	gb_wddm_pdo_ext = NULL;
@@ -1488,7 +1701,7 @@ void gb_wddm_exit(void)
 	if (gb_wddm_cur_adapter) {
 		gb_wddm_cur_adapter->started = false;
 		/* dxgkrnl teardown cleans up FDOs; free our structures cleanly after */
-		kfree(gb_wddm_cur_adapter);
+		gb_wddm_free_adapter(gb_wddm_cur_adapter);
 		gb_wddm_cur_adapter = NULL;
 	}
 	kfree(gb_wddm_pdo_ext);
