@@ -1,0 +1,87 @@
+"""Admission checks for Windows user mode. Run with a stock Python 3 interpreter."""
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+EXEC = ROOT / "crates/gbexec/src"
+
+# Reject known substitution mechanisms in production, including alternate loaders.
+# The checks are a regression net. Behavioral tests exercise the actual call sites.
+RULES = {
+    "selectable emulation": r"allow[_-]stubs|glassbone_(?:no_bridge|legacy_gui_bridge)",
+    "in-memory DLL rewrite": r"patch_(?:mapped|wow64|dll|pe_|imports|exports)|is_bridge_dll|resolve_bridge_target",
+    "synthetic imports": r"resolve_\w*shim|synthetic_(?:dll|hmodule)|alloc_stub\s*\(|bridge_default_ret",
+    "service substitution": r"open_builtin_scm|scm_alpc|scmalpcport|dispatch_scmr|spawn_scm_user|build_scm_start|ensure_csr_shared|install_process_activation_context",
+    "app-level COM provider": r"glassbone_(?:nlm|audio)\w*|build_glassbone_(?:nlm|audio)",
+    "graphics bypass": r"dispatch_nt_gdi_dddi|present_hwnd_(?:pixels|dmabuf)|dispatch_d3dkmt",
+    "session impersonation": r'--spawn-umfd|--enable-themes|bootstrap_session_if_requested|sb_create_session|s0_winsta\.exe',
+    "shared driver files": r'["\x27]/(?:var/)?tmp/glassbone_umd(?:32|64)\.dll',
+    "process-specific shortcuts": r'(?:==|!=|eq_ignore_ascii_case\s*\()\s*"(?:werfault(?:secure)?|smss|csrss|lsass|services|svchost|dwm|winlogon|wininit)\.exe"',
+    "third-party translation": r'["/\\](?:wine(?:server|64|boot)?|dxvk|vkd3d)(?:[\\/."_-]|\b)',
+}
+PATTERNS = [(key, re.compile(value, re.I)) for key, value in RULES.items()]
+
+
+def violations(source):
+    # Preserve line numbers across line breaks in calls. Do not skip lines
+    # starting with an asterisk, which can be a C or Rust pointer write.
+    code = re.sub(r"(?m)^[ \t]*(?://|# )[^\n]*", "", source)
+    for reason, pattern in PATTERNS:
+        for hit in pattern.finditer(code):
+            yield f"{1 + code.count(chr(10), 0, hit.start())} {reason}"
+
+
+class Architecture(unittest.TestCase):
+    def test_detector(self):
+        for sample in (
+            'let x = "--allow-stubs";', 'env::var("GLASSBONE_LEGACY_GUI_BRIDGE")',
+            "patch_mapped_bridge_pe(name, image, meta);", "resolve_new_api_shim()",
+            "return ensure_csr_shared_section();", 'activate("glassbone_audio64.dll");',
+            "present_hwnd_pixels(hwnd, ...);", 'spawn("wine64");',
+            "let a = alloc_stub\n  (ptr);", '* p = resolve_network_shim();',
+            'if name.eq_ignore_ascii_case(\n "smss.exe") {}',
+            'let driver = "/tmp/glassbone_umd32.dll";',
+        ):
+            with self.subTest(sample=sample):
+                self.assertTrue(list(violations(sample)))
+        self.assertEqual(list(violations('load("glassbone_umd64.dll");\nscan_syscall_stubs();')), [])
+
+    def test_no_user_mode_substitution(self):
+        problems = []
+        sources = [*sorted((ROOT / "crates").glob("*/src/**/*.rs")),
+                   *sorted((ROOT / "kernel").glob("**/*.[ch]")),
+                   *sorted((ROOT / "crates").glob("*/build.rs")),
+                   *sorted((ROOT / "samples").glob("**/*.[ch]")),
+                   *sorted(path for path in (ROOT / "scripts").rglob("*")
+                           if path.suffix in {".sh", ".ps1"})]
+        self.assertIn(EXEC / "main.rs", sources)
+        for path in sources:
+            for failure in violations(path.read_text(encoding="utf-8")):
+                problems.append(f"{path.relative_to(ROOT)}:{failure}")
+        self.assertFalse(bool(problems), f"{len(problems)} forbidden sites\n" + "\n".join(problems[:25]))
+
+    def test_presenter_only_observes_an_existing_session(self):
+        code = (ROOT / "samples/seamless_host/seamless_host.c").read_text(encoding="utf-8")
+        for forbidden in ("CreateWindowStation", "CreateDesktop", "RegisterLogonProcess",
+                          "CreateProcess", "ThemeUserLogon", "NtGdiExtEscape"):
+            self.assertTrue(forbidden not in code, forbidden)
+
+    def test_kernel_routes_are_required(self):
+        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
+        alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
+        self.assertTrue("kernel_alpc::try_dispatch" in nt)
+        self.assertFalse("STATUS_OBJECT_NAME_NOT_FOUND" in alpc, "Propagate missing ALPC endpoints")
+        self.assertNotRegex(nt, r'"Nt(?:Secure)?ConnectPort"\s*=>\s*nt_')
+        loader = (EXEC / "main.rs").read_text(encoding="utf-8")
+        self.assertTrue('ImportSymbol::Name("LdrInitializeThunk")' in loader)
+        self.assertTrue("bind_generated_driver(&lower_base, &raw, img)" in nt)
+        self.assertTrue("kernel_registry::init" in nt)
+        for name in ("actctx", "advapi32", "bridge_pe", "msvcrt", "sspicli", "win32",
+                     "dpapi", "gdi32", "user32", "stubs", "ws2", "wasapi", "opengl32", "dxgi"):
+            with self.subTest(name=name):
+                self.assertFalse((EXEC / f"{name}.rs").exists(), "Retired replacement module")
+
+
+if __name__ == "__main__":
+    unittest.main()
