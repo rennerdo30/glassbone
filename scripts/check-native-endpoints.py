@@ -39,7 +39,8 @@ def verdict(kind, status, output, trace, echoed):
     missing = sorted(PROBES[kind][1] - images)
     booted = bool(BOOT.search(trace))
     error = HARD_ERROR.search(trace)
-    fatal = bool(error) or b"[gbexec] CRASH" in trace
+    fatal = bool(error or b"[gbexec] CRASH" in trace or re.search(
+        rb"^(?:thread '[^\n]* panicked at |thread caused non-unwinding panic|fatal runtime error:)", trace, re.M))
     result = dict(exit=status, real_loader=booted, missing_images=missing, fatal=fatal)
     if error:
         result["hard_error"] = f"0x{int(error[1], 16) & 0xffffffff:08x}"

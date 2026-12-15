@@ -218,7 +218,10 @@ class DwmTrace:
         self.tail = lines.pop()
         require(len(self.tail) < 65536, "oversized DWM trace line")
         for line in lines:
-            require(not line.startswith((b"[gbexec] CRASH", b"[gbexec-nt] NtRaiseHardError(")),
+            require(not (line.startswith(b"thread '") and b" panicked at " in line)
+                    and not line.startswith((b"thread caused non-unwinding panic", b"fatal runtime error:")),
+                    "DWM loader runtime panic")
+            require(not line.startswith((b"[gbexec] CRASH", b"[gbexec-nt] NtRaiseHardError")),
                     "DWM reported a crash or NT hard error")
             if PRESENT.fullmatch(line):
                 self.count += 1

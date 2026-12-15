@@ -357,9 +357,24 @@ static atomic64_t gb_se_luid_seq = ATOMIC64_INIT(0x00010000);
 static atomic_t gb_se_ac_num_seq = ATOMIC_INIT(0);
 static u8 gb_uuid_seed[6];
 
-static u64 gb_se_alloc_luid(void)
+u64 gb_se_alloc_luid(void)
 {
 	return (u64)atomic64_inc_return(&gb_se_luid_seq);
+}
+
+NTSTATUS gb_svc_NtAllocateLocallyUniqueId(const u64 *a)
+{
+	void __user *out = (void __user *)(uintptr_t)a[0];
+	u64 id;
+
+	if (!out)
+		return STATUS_ACCESS_VIOLATION;
+	/* A LUID is two 32-bit words. The caller need only provide 4-byte
+	 * alignment. Never recycle a value after a partial copy.
+	 */
+	id = gb_se_alloc_luid();
+	return copy_to_user(out, &id, sizeof(id)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
 /* ---- SID helpers ---- */

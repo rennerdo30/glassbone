@@ -109,6 +109,9 @@ class Trace:
             match = HARD_ERROR.search(line)
             status = f" {int(match[1], 16) & 0xffffffff:#010x}" if match else ""
             raise Failure(f"NT hard error{status}")
+        if ((line.startswith(b"thread '") and b" panicked at " in line)
+                or line.startswith((b"thread caused non-unwinding panic", b"fatal runtime error:"))):
+            raise Failure("gbexec runtime panic")
         if b"[gbexec] CRASH" in line:
             raise Failure("Windows process crashed")
         dispatch = DISPATCH.fullmatch(line) if line.startswith(b"[gbexec-nt] Nt") else None

@@ -148,6 +148,18 @@ class DesktopEvidence(unittest.TestCase):
             with self.assertRaises(check.Failure):
                 check.loader_image(invalid)
 
+    def test_dwm_rejects_loader_aborts_and_dispatched_hard_errors(self):
+        for line in (b"thread 'main' (20) panicked at private.rs:42:",
+                     b"thread caused non-unwinding panic. aborting.",
+                     b"fatal runtime error: private",
+                     b"[gbexec-nt] NtRaiseHardError (ssn=0x1234, a0=0xc000021a)"):
+            with self.subTest(line=line), self.assertRaises(check.Failure):
+                stream = io.BytesIO()
+                reader = check.DwmTrace(stream)
+                stream.write(PRESENT + line + b"\n")
+                stream.seek(0)
+                reader.read()
+
     def test_dwm_trace_skips_history_and_counts_only_completed_successes(self):
         trace = io.BytesIO(PRESENT * 5)
         trace.seek(0, 2)

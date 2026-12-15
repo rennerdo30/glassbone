@@ -105,6 +105,7 @@ NTSTATUS gb_svc_NtQueryLicenseValue(const u64 *a);
 void gb_license_exit(void);
 
 /* Security and tokens (nt_se.c) */
+NTSTATUS gb_svc_NtAllocateLocallyUniqueId(const u64 *a);
 NTSTATUS gb_svc_NtOpenProcessToken(const u64 *a);
 NTSTATUS gb_svc_NtOpenProcessTokenEx(const u64 *a);
 NTSTATUS gb_svc_NtOpenThreadToken(const u64 *a);

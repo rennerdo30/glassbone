@@ -17589,14 +17589,15 @@ static NTSTATUS NTAPI nt_ZwCancelTimer(HANDLE h, PBOOLEAN cur_state)
 	return gb_ke_timer_cancel_kernel(h, cur_state);
 }
 
-static atomic_t gb_luid_seq = ATOMIC_INIT(0x1000);
-
 static NTSTATUS NTAPI nt_ZwAllocateLocallyUniqueId(PLUID luid)
 {
+	u64 id;
+
 	if (!luid)
-		return STATUS_INVALID_PARAMETER;
-	luid->LowPart = (ULONG)atomic_inc_return(&gb_luid_seq);
-	luid->HighPart = 0;
+		return STATUS_ACCESS_VIOLATION;
+	id = gb_se_alloc_luid();
+	luid->LowPart = (ULONG)id;
+	luid->HighPart = (LONG)(id >> 32);
 	return STATUS_SUCCESS;
 }
 

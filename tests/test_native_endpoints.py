@@ -35,6 +35,7 @@ class Endpoints(unittest.TestCase):
 
     def test_absent_real_loader_or_mapping_wrong_exit_and_hard_error(self):
         for trace in (BOOT, WS.replace(BOOT, b""), WS + b"[gbexec] CRASH\n",
+                      WS + b"thread 'main' (10) panicked at private.rs:32:1:\n",
                       WS + b"[gbexec-nt] NtRaiseHardError(status=0xc0000003)\n"):
             with self.subTest(trace=trace):
                 self.assertFalse(probe.verdict("network", 0, ECHO, trace, True)["passed"])

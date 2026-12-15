@@ -105,7 +105,6 @@ const MAP_SHARED: i32 = 0x01;
 
 static WINDOWS_ROOT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static NEXT_NT_HANDLE: AtomicU64 = AtomicU64::new(NT_HANDLE_BASE);
-static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1000);
 static PEB_ADDRESS: AtomicU64 = AtomicU64::new(0);
 static PEB32_ADDRESS: AtomicU64 = AtomicU64::new(0);
 
@@ -12809,13 +12808,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             if args[5] != 0 {
                 unsafe { *(args[5] as *mut u32) = EMPTY_TOKEN_GROUPS_LEN };
-            }
-            STATUS_SUCCESS
-        }
-        "NtAllocateLocallyUniqueId" => {
-            let out = args[0] as *mut u64;
-            if !out.is_null() {
-                unsafe { *out = NEXT_LUID.fetch_add(1, Ordering::Relaxed) };
             }
             STATUS_SUCCESS
         }

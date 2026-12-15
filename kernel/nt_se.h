@@ -101,6 +101,7 @@ extern POBJECT_TYPE gb_se_token_type;
 
 int  gb_se_init(void);
 void gb_se_exit(void);
+u64 gb_se_alloc_luid(void);
 
 /* Kernel-mode process/thread token management (Ring-0 Ps* / Se* backing) */
 PVOID gb_se_reference_primary_token(PEPROCESS process);

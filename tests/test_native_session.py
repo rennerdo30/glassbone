@@ -341,6 +341,9 @@ class SessionTests(unittest.TestCase):
             (b"[gbexec-nt] NtRaiseHardError(status=0xc000021a, p[0]='private')", "0xc000021a"),
             (b"[gbexec-nt] NtRaiseHardError (ssn=0x5, a0=0xffffffffd0000409)", "0xd0000409"),
             (b"[gbexec] CRASH pid=20 sig=11 private", "crashed"),
+            (b"thread 'main' (20) panicked at private.rs:34:18:", "runtime panic"),
+            (b"thread caused non-unwinding panic. aborting.", "runtime panic"),
+            (b"fatal runtime error: private", "runtime panic"),
         ):
             session = check.Session(self.folder, "test.service")
             (self.folder / "20-extra.exe.log").write_bytes(text + b"\n")

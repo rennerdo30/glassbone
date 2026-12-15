@@ -184,6 +184,7 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         | "NtAlpcImpersonateClientContainerOfPort"
         | "NtImpersonateThread"
         | "NtImpersonateAnonymousToken"
+        | "NtAllocateLocallyUniqueId"
         | "NtSetUuidSeed" => true,
         "NtQuerySecurityObject" | "NtSetSecurityObject" => true,
         "NtSetInformationThread" => (args[1] as u32) == THREAD_IMPERSONATION_TOKEN,

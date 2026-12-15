@@ -212,6 +212,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtDuplicateObject",           gb_svc_NtDuplicateObject },
 	{ "NtAllocateVirtualMemory",     gb_svc_NtAllocateVirtualMemory },
 	{ "NtFreeVirtualMemory",         gb_svc_NtFreeVirtualMemory },
+	{ "NtAllocateLocallyUniqueId",   gb_svc_NtAllocateLocallyUniqueId },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)
