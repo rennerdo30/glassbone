@@ -23,6 +23,7 @@
 #include "nt_child.h"
 #include "nt_se.h"
 #include "nt_ps.h"
+#include "nt_iocp.h"
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_input.h"
@@ -533,8 +534,11 @@ static long gb_ioctl_w32_syscall(unsigned long arg)
 	rc = gb_w32_syscall_ioctl(&req);
 	if (rc)
 		return rc;
-	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+		if (req.cb_state == GB_W32_STATUS_CALLBACK)
+			gb_w32_callback_undelivered(req.cb_token);
 		return -EFAULT;
+	}
 	return 0;
 }
 
@@ -548,8 +552,11 @@ static long gb_ioctl_w32_callback_return(unsigned long arg)
 	rc = gb_w32_callback_return_ioctl(&req);
 	if (rc)
 		return rc;
-	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+		if (req.cb_state == GB_W32_STATUS_CALLBACK)
+			gb_w32_callback_undelivered(req.cb_token);
 		return -EFAULT;
+	}
 	return 0;
 }
 
@@ -599,6 +606,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_nt_syscall(filp, arg);
 	case GLASSBONE_IOC_REGISTER_PROCESS:
 		return gb_ioctl_register_process(arg);
+	case GLASSBONE_IOC_WORKER_START:
+		return gb_iocp_worker_start(arg);
 	case GLASSBONE_IOC_REGISTER_IMAGE:
 		return gb_ioctl_register_image(arg);
 	case GLASSBONE_IOC_LOAD_IMAGE_SET:

@@ -187,7 +187,7 @@ pub fn try_handle_guard_page_fault(cr2: u64, is_compat32: bool) -> bool {
     true
 }
 
-type ThreadSpawnFn = fn(u64, u64, bool) -> Option<u32>;
+type ThreadSpawnFn = fn(u64, u64, bool, Option<u64>) -> Option<u32>;
 
 static THREAD_SPAWN_FN: Mutex<Option<ThreadSpawnFn>> = Mutex::new(None);
 
@@ -232,7 +232,12 @@ pub fn register_thread_spawner(spawn_fn: ThreadSpawnFn) {
 
 pub fn spawn_win32_thread(start_addr: u64, param: u64, suspended: bool) -> Option<u32> {
     let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
-    f(start_addr, param, suspended)
+    f(start_addr, param, suspended, None)
+}
+
+pub fn spawn_factory_thread(start_addr: u64, param: u64, ticket: u64) -> Option<u32> {
+    let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
+    f(start_addr, param, false, Some(ticket))
 }
 
 unsafe extern "C" {

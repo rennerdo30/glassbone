@@ -15,7 +15,9 @@
  *
  * Build: cc -O2 -Wall -Wextra -pthread -I../../include -o iocp_services iocp_services.c
  */
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -147,6 +149,20 @@ static int ustr_eq(const struct ustr *u, const char *s)
 			return 0;
 	}
 	return 1;
+}
+
+struct start_check {
+	struct gb_worker_start req;
+	int result, error;
+};
+
+static void *get_start(void *opaque)
+{
+	struct start_check *claim = opaque;
+
+	claim->result = ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &claim->req);
+	claim->error = errno;
+	return NULL;
 }
 
 struct wf_thread_ctx {
@@ -348,6 +364,66 @@ int main(void)
 	CHECK(st == STATUS_SUCCESS && ustr_eq((struct ustr *)tbuf, "TpWorkerFactory"),
 	      "NtQueryObject(Type) == TpWorkerFactory");
 
+	struct gb_worker_start trial = { .op = GB_WORKER_TRY };
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) == -1 && errno == EAGAIN,
+	      "idle factory does not manufacture work");
+	uint32_t wf_flags = 1;
+	st = svc_call(s_wf_set, wf_h, 13, (uintptr_t)&wf_flags, sizeof(wf_flags), 0, 0, 0, 0);
+	CHECK(!st, "capture worker factory startup flags");
+	st = svc_call(s_wf_set, wf_h, 9, (uintptr_t)&wf_flags, sizeof(wf_flags), 0, 0, 0, 0);
+	CHECK(st == (int32_t)0xc000000dU, "callback classification requires a worker");
+	uint32_t binding = 1;
+	st = svc_call(s_wf_set, wf_h, 3, (uintptr_t)&binding, sizeof(binding), 0, 0, 0, 0);
+	CHECK(!st, "attach a binding without lowering the factory maximum");
+	uint32_t max_t = 6;
+	st = svc_call(s_wf_set, wf_h, 5, (uintptr_t)&max_t, sizeof(max_t), 0, 0, 0, 0);
+	CHECK(!st, "set ThreadMaximum by its own class");
+	st = svc_call(s_wf_set, wf_h, 4, (uintptr_t)&max_t, 2, 0, 0, 0, 0);
+	CHECK(st == (int32_t)0xc0000004U, "reject truncated worker limit");
+
+	/* A real asynchronous producer fires a packet on the port after the
+	 * helper has entered the blocking wait. No launcher post is required.
+	 */
+	struct start_check claim = { .req.op = GB_WORKER_WAIT };
+	pthread_t waiter;
+	int spawned = pthread_create(&waiter, NULL, get_start, &claim);
+	CHECK(!spawned, "start the demand waiter");
+	usleep(15000);
+	st = svc_call(s_iocp_set, iocp_h, 0x1849, 0x22, 0, 0, 0, 0, 0);
+	CHECK(!st && !spawned && !pthread_join(waiter, NULL), "demand waiter wakes on queue insertion");
+	CHECK(!claim.result && claim.req.ticket && claim.req.flags == wf_flags && claim.req.start_routine == 0x140001000ULL &&
+	      claim.req.start_parameter == 0x200000ULL, "worker start comes from the live factory");
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) == -1 && errno == EAGAIN,
+	      "one packet has a single pending launch");
+	struct gb_worker_start drop = { .op = GB_WORKER_DROP, .ticket = claim.req.ticket };
+	pid_t foreign = fork();
+	if (!foreign)
+		_exit(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &drop) == -1 && errno == ENOENT ? 0 : 1);
+	int child_status = -1;
+	CHECK(foreign > 0 && waitpid(foreign, &child_status, 0) == foreign && child_status == 0,
+	      "fork with the same descriptor cannot consume the owner's launch");
+	CHECK(!ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &drop) &&
+	      ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &drop) == -1 && errno == ENOENT,
+	      "failed start can be returned exactly once");
+	CHECK(!ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) &&
+	      trial.ticket && trial.ticket != drop.ticket, "a returned ticket cannot alias its replacement");
+	struct start_check join = { .req = { .op = GB_WORKER_JOIN, .ticket = trial.ticket } };
+	spawned = pthread_create(&waiter, NULL, get_start, &join);
+	CHECK(!spawned && !pthread_join(waiter, NULL) && !join.result, "replacement worker admitted");
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &join.req) == -1 && errno == ENOENT,
+	      "worker entry cannot be replayed");
+	trial = (struct gb_worker_start){ .op = GB_WORKER_TRY };
+	for (unsigned int n = 0; n < 100; ++n) {
+		if (ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) == 0)
+			break;
+		usleep(1000);
+	}
+	CHECK(trial.ticket && trial.ticket != join.req.ticket, "worker exit restores launch capacity");
+	drop.ticket = trial.ticket;
+	CHECK(!ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &drop), "return replacement launch");
+	st = svc_call(s_iocp_rm, iocp_h, (uintptr_t)&k, (uintptr_t)&a, (uintptr_t)&io,
+		      (uintptr_t)&zero_to, 0, 0, 0);
+	CHECK(!st && k == 0x1849 && a == 0x22, "startup handoff never consumes the completion");
 	uint32_t min_t = 2;
 	st = svc_call(s_wf_set, wf_h, 4, (uint64_t)(uintptr_t)&min_t, sizeof(min_t), 0, 0, 0, 0);
 	CHECK(st == STATUS_SUCCESS, "NtSetInformationWorkerFactory(ThreadMinimum=2)");
@@ -355,10 +431,13 @@ int main(void)
 	struct wf_basic wfb;
 	memset(&wfb, 0, sizeof(wfb));
 	st = svc_call(s_wf_q, wf_h, 7, (uint64_t)(uintptr_t)&wfb, sizeof(wfb), 0, 0, 0, 0);
-	CHECK(st == STATUS_SUCCESS && wfb.thread_min == 2 && wfb.thread_max == 8 &&
+	CHECK(st == STATUS_SUCCESS && wfb.thread_min == 2 && wfb.thread_max == 6 && wfb.binding_count == 1 &&
 	      wfb.start_routine == 0x140001000ULL && wfb.start_param == 0x200000ULL,
 	      "NtQueryInformationWorkerFactory(Basic)");
 
+	trial = (struct gb_worker_start){ .op = GB_WORKER_TRY };
+	CHECK(!ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) && trial.ticket,
+	      "minimum requests a worker without an existing packet");
 	struct wf_thread_ctx wctx;
 	memset(&wctx, 0, sizeof(wctx));
 	wctx.s_wf_wait = s_wf_wait;
@@ -378,6 +457,12 @@ int main(void)
 	CHECK(wctx.got_zero_release == 1, "worker received zero mini-packet from ReleaseWorker");
 	CHECK(wctx.final_st == STATUS_TIMEOUT, "worker exited with STATUS_TIMEOUT on shutdown");
 
+	join.req.ticket = trial.ticket;
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &join.req) == -1 && errno == ENOENT,
+	      "shutdown revokes outstanding launch rights");
+	trial = (struct gb_worker_start){ .op = GB_WORKER_TRY };
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) == -1 && errno == EAGAIN,
+	      "shutdown cannot start another worker");
 	close_handle(wf_h);
 
 	/* 4. Waitable IoCompletion & Waitable ALPC Port + WaitCompletionPacket(ALPC Port) */

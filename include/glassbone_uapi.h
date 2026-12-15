@@ -146,6 +146,63 @@ struct gb_register_image {
 	char  image_path[GLASSBONE_MAX_WIN_PATH];
 };
 
+/* Capture the entire initial image set before exposing a suspended child. */
+struct gb_register_start {
+	struct gb_register_process process;
+	__u64 images; /* array of gb_register_image in the calling task */
+	__u32 image_count;
+	__u32 flags; /* reserved */
+};
+
+struct gb_register_image_guarded {
+	struct gb_register_image image;
+	__u64 cookie; /* zero on input, nonzero registration identity on success */
+};
+
+/* A launcher may only claim work for its own process and address space.
+ * WAIT reserves one startup. The new thread consumes it with JOIN before
+ * entering the loader. DROP returns an unconsumed reservation on failure.
+ */
+#define GB_WORKER_WAIT  1U
+#define GB_WORKER_JOIN  2U
+#define GB_WORKER_DROP  3U
+#define GB_WORKER_TRY   4U
+
+struct gb_worker_start {
+	__u32 op;
+	__u32 flags;
+	__u64 ticket;
+	__u64 start_routine;
+	__u64 start_parameter;
+};
+
+/* Private host mappings in the caller's own mm. These records describe
+ * reservation boundaries only and grant no mapping or release rights.
+ */
+#define GB_PRIVATE_RESERVE     1U
+#define GB_PRIVATE_ALLOCATE    2U
+#define GB_PRIVATE_COMMIT      3U
+#define GB_PRIVATE_DECOMMIT    4U
+#define GB_PRIVATE_PROTECT     5U
+#define GB_PRIVATE_RELEASE     6U /* discard metadata before munmap */
+#define GB_PRIVATE_PLACEHOLDER 7U
+struct gb_private_vm {
+	__u64 base, size;
+	__u32 op, protect;
+};
+
+/* Validate and consume this exact loader registration. The loader holds its
+ * mapping lock across this request and the subsequent unmap of image_size.
+ * This operation never changes a VMA or authorizes page-alignment padding.
+ */
+struct gb_release_image {
+	__u64 address; /* image base or an address inside SizeOfImage */
+	__u64 image_base;
+	__u64 cookie;
+	__u32 image_size;
+	__u32 flags; /* reserved, must be zero */
+};
+
 /*
  * A set of real Windows kernel images loaded together, the way MmLoadSystemImage loads
  * an image and its import closure: all images are mapped first, then every import is
@@ -412,5 +469,10 @@ struct gb_input_event {
 #define GLASSBONE_IOC_INJECT_INPUT        _IOWR(GLASSBONE_IOC_MAGIC, 15, struct gb_input_event)
 #define GLASSBONE_IOC_REGISTER_WDDM_GPU   _IO(GLASSBONE_IOC_MAGIC,   16)
 #define GLASSBONE_IOC_REGISTER_IMAGE      _IOW(GLASSBONE_IOC_MAGIC,  17, struct gb_register_image)
+#define GLASSBONE_IOC_REGISTER_IMAGE_GUARDED _IOWR(GLASSBONE_IOC_MAGIC, 17, struct gb_register_image_guarded)
+#define GLASSBONE_IOC_RELEASE_IMAGE       _IOW(GLASSBONE_IOC_MAGIC,  18, struct gb_release_image)
+#define GLASSBONE_IOC_PRIVATE_VM          _IOW(GLASSBONE_IOC_MAGIC,  19, struct gb_private_vm)
+#define GLASSBONE_IOC_REGISTER_START      _IOW(GLASSBONE_IOC_MAGIC,  21, struct gb_register_start)
+#define GLASSBONE_IOC_WORKER_START        _IOWR(GLASSBONE_IOC_MAGIC, 20, struct gb_worker_start)
 
 #endif /* _GLASSBONE_UAPI_H */

@@ -20,6 +20,9 @@
 #include <linux/ktime.h>
 #include <linux/uaccess.h>
 
+#include <linux/sched/mm.h>
+#include "../include/glassbone_uapi.h"
+#include "nt_exports.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
 #include "nt_ke.h"
@@ -44,10 +47,13 @@
 #define GB_WF_INFO_TIMEOUT        0U
 #define GB_WF_INFO_RETRY_TIMEOUT  1U
 #define GB_WF_INFO_IDLE_TIMEOUT   2U
-#define GB_WF_INFO_THREAD_MAX     3U
+#define GB_WF_INFO_BINDING_COUNT  3U
+#define GB_WF_INFO_THREAD_MAX     5U
 #define GB_WF_INFO_THREAD_MIN     4U
 #define GB_WF_INFO_BASIC          7U
-#define GB_WF_INFO_THREAD_SOFTMAX 11U
+#define GB_WF_INFO_CALLBACK_TYPE  9U
+#define GB_WF_INFO_FLAGS          13U
+#define GB_WF_INFO_THREAD_SOFTMAX 14U
 
 POBJECT_TYPE gb_io_completion_type;
 POBJECT_TYPE gb_wait_pkt_type;
@@ -124,6 +130,14 @@ struct gb_wait_pkt_obj {
 
 struct gb_wf_obj {
 	spinlock_t lock;
+	struct list_head node, workers;
+	struct pid *owner;
+	struct mm_struct *mm;
+	u64 ticket;
+	u32 starting;
+	u32 bindings;
+	u32 soft_max;
+	u32 creation_flags;
 	PVOID iocp_obj; /* referenced gb_iocp_obj */
 	u64 start_routine;
 	u64 start_param;
@@ -218,10 +232,220 @@ static void gb_wait_pkt_delete(PVOID obj)
 	gb_wait_pkt_detach_refs((struct gb_wait_pkt_obj *)obj);
 }
 
+/* No callback can run in the task which happened to queue the packet.
+ * The launcher blocks here and only creates the Linux thread. The factory
+ * chooses its entry point, accounts for starts and owns all dispatch policy.
+ * Factory list -> factory lock. No port lock or user access under either. */
+static DEFINE_SPINLOCK(gb_factory_lock);
+static LIST_HEAD(gb_factories);
+static DECLARE_WAIT_QUEUE_HEAD(gb_factory_wq);
+static atomic64_t gb_next_worker = ATOMIC64_INIT(0);
+static atomic_t gb_joined_workers = ATOMIC_INIT(0);
+
+struct gb_factory_worker {
+	struct list_head node;
+	struct pid *tid;
+	u32 callback_type;
+	bool starting;
+};
+
+static bool gb_wf_ours(const struct gb_wf_obj *wf)
+{
+	return wf->owner == task_tgid(current) && wf->mm == current->mm;
+}
+
+/* Hold at most one outstanding start per factory, even with multiple
+ * waiters. Never submit another start for data an idle thread can consume. */
+static bool gb_wf_take(struct gb_worker_start *req)
+{
+	struct gb_wf_obj *wf;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_factory_lock, flags);
+	list_for_each_entry(wf, &gb_factories, node) {
+		struct gb_iocp_obj *port = wf->iocp_obj;
+		u32 limit, demand;
+
+		if (!gb_wf_ours(wf))
+			continue;
+		spin_lock(&wf->lock);
+		limit = wf->max_threads;
+		if (wf->soft_max)
+			limit = min(limit, max(wf->soft_max, wf->min_threads));
+		demand = max(READ_ONCE(port->depth), wf->pending_releases);
+		if (!wf->shutdown && !wf->ticket && !wf->starting &&
+		    wf->total_workers < limit &&
+		    (wf->total_workers < wf->min_threads ||
+		     demand > wf->waiting_workers)) {
+			wf->ticket = atomic64_inc_return(&gb_next_worker);
+			req->ticket = wf->ticket;
+			req->flags = wf->creation_flags;
+			req->start_routine = wf->start_routine;
+			req->start_parameter = wf->start_param;
+			spin_unlock(&wf->lock);
+			break;
+		}
+		spin_unlock(&wf->lock);
+	}
+	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	return req->ticket != 0;
+}
+
+static int gb_wf_finish(u64 ticket, bool join)
+{
+	struct gb_factory_worker *worker = NULL;
+	struct gb_wf_obj *wf;
+	unsigned long flags;
+	int rc = -ENOENT;
+
+	if (join) {
+		worker = kzalloc(sizeof(*worker), GFP_KERNEL);
+		if (!worker)
+			return -ENOMEM;
+	}
+	spin_lock_irqsave(&gb_factory_lock, flags);
+	list_for_each_entry(wf, &gb_factories, node) {
+		if (!gb_wf_ours(wf))
+			continue;
+		spin_lock(&wf->lock);
+		if (wf->ticket != ticket) {
+			spin_unlock(&wf->lock);
+			continue;
+		}
+		wf->ticket = 0;
+		rc = 0;
+		if (join) {
+			struct gb_factory_worker *iter;
+
+			if (wf->shutdown || wf->total_workers >= wf->max_threads)
+				rc = -ECANCELED;
+			list_for_each_entry(iter, &wf->workers, node)
+				if (iter->tid == task_pid(current))
+					rc = -EALREADY;
+			if (!rc) {
+				worker->tid = get_pid(task_pid(current));
+				worker->starting = true;
+				list_add_tail(&worker->node, &wf->workers);
+				worker = NULL;
+				wf->starting++;
+				wf->total_workers++;
+				atomic_inc(&gb_joined_workers);
+			}
+		}
+		spin_unlock(&wf->lock);
+		break;
+	}
+	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	kfree(worker);
+	if (!join || rc)
+		wake_up_interruptible(&gb_factory_wq);
+	return rc;
+}
+
+int gb_iocp_worker_start(unsigned long arg)
+{
+	struct gb_worker_start req;
+	void __user *p = (void __user *)arg;
+	int rc;
+
+	if (copy_from_user(&req, p, sizeof(req)))
+		return -EFAULT;
+	if (req.flags || req.start_routine || req.start_parameter)
+		return -EINVAL;
+	switch (req.op) {
+	case GB_WORKER_WAIT:
+	case GB_WORKER_TRY:
+		if (req.ticket)
+			return -EINVAL;
+		if (req.op == GB_WORKER_TRY) {
+			if (!gb_wf_take(&req))
+				return -EAGAIN;
+		} else {
+			rc = wait_event_interruptible(gb_factory_wq, gb_wf_take(&req));
+			if (rc)
+				return rc;
+		}
+		if (copy_to_user(p, &req, sizeof(req))) {
+			gb_wf_finish(req.ticket, false);
+			return -EFAULT;
+		}
+		return 0;
+	case GB_WORKER_JOIN:
+	case GB_WORKER_DROP:
+		if (!req.ticket)
+			return -EINVAL;
+		return gb_wf_finish(req.ticket, req.op == GB_WORKER_JOIN);
+	default:
+		return -EINVAL;
+	}
+}
+
+static void gb_wf_forget(struct gb_wf_obj *wf, struct gb_factory_worker *worker)
+{
+	if (worker->starting)
+		wf->starting--;
+	wf->total_workers--;
+	atomic_dec(&gb_joined_workers);
+	list_del(&worker->node);
+	put_pid(worker->tid);
+	kfree(worker);
+}
+
+void gb_iocp_worker_exit(struct task_struct *task)
+{
+	struct gb_factory_worker *worker, *next;
+	struct gb_wf_obj *wf;
+	unsigned long flags;
+	bool changed = false;
+
+	if (!atomic_read(&gb_joined_workers))
+		return;
+	spin_lock_irqsave(&gb_factory_lock, flags);
+	list_for_each_entry(wf, &gb_factories, node) {
+		if (wf->owner != task_tgid(task))
+			continue;
+		spin_lock(&wf->lock);
+		list_for_each_entry_safe(worker, next, &wf->workers, node) {
+			if (worker->tid != task_pid(task))
+				continue;
+			gb_wf_forget(wf, worker);
+			changed = true;
+		}
+		spin_unlock(&wf->lock);
+	}
+	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	if (changed)
+		wake_up_interruptible(&gb_factory_wq);
+}
+
+static void gb_wf_close(PEPROCESS process, PVOID obj, ULONG count)
+{
+	struct gb_wf_obj *wf = obj;
+	struct gb_iocp_obj *port = wf->iocp_obj;
+	unsigned long flags;
+
+	if (count != 1)
+		return;
+	spin_lock_irqsave(&wf->lock, flags);
+	wf->shutdown = true;
+	wf->ticket = 0;
+	spin_unlock_irqrestore(&wf->lock, flags);
+	wake_up_interruptible_all(&port->wq);
+}
+
 static void gb_wf_delete(PVOID obj)
 {
 	struct gb_wf_obj *wf = obj;
+	struct gb_factory_worker *worker, *next;
+	unsigned long flags;
 
+	spin_lock_irqsave(&gb_factory_lock, flags);
+	list_del_init(&wf->node);
+	list_for_each_entry_safe(worker, next, &wf->workers, node)
+		gb_wf_forget(wf, worker);
+	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	put_pid(wf->owner);
+	mmdrop(wf->mm);
 	if (wf->iocp_obj) {
 		gb_ob_dereference(wf->iocp_obj);
 		wf->iocp_obj = NULL;
@@ -237,6 +461,7 @@ static const struct gb_ob_native_procs gb_wait_pkt_procs = {
 };
 
 static const struct gb_ob_native_procs gb_wf_procs = {
+	.close_proc = gb_wf_close,
 	.delete_proc = gb_wf_delete,
 };
 
@@ -248,6 +473,7 @@ static void gb_iocp_enqueue_locked(struct gb_iocp_obj *iocp, struct gb_iocp_pack
 	iocp->depth++;
 	gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 	wake_up_interruptible(&iocp->wq);
+	wake_up_interruptible(&gb_factory_wq);
 }
 
 NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
@@ -1151,6 +1377,21 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 
 	if (!out_ptr)
 		return STATUS_ACCESS_VIOLATION;
+	if (!start_routine || !current->mm)
+		return STATUS_INVALID_PARAMETER;
+	if (a[4] != U64_MAX && a[4] != U32_MAX) {
+		PVOID process = NULL;
+
+		st = gb_ob_reference_granted((HANDLE)(uintptr_t)a[4], gb_ps_process_type,
+					     2U /* PROCESS_CREATE_THREAD */, &process);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (process != gb_ps_current_process())
+			st = STATUS_NOT_SUPPORTED;
+		gb_ob_dereference(process);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
 	if (oa_ptr) {
 		OBJECT_ATTRIBUTES oa;
 
@@ -1170,6 +1411,11 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 	}
 	wf = wf_obj;
 	spin_lock_init(&wf->lock);
+	INIT_LIST_HEAD(&wf->node);
+	INIT_LIST_HEAD(&wf->workers);
+	wf->owner = get_pid(task_tgid(current));
+	wf->mm = current->mm;
+	mmgrab(wf->mm);
 	wf->iocp_obj = iocp_obj; /* ref transferred */
 	wf->start_routine = start_routine;
 	wf->start_param = start_param;
@@ -1179,13 +1425,20 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 	wf->max_threads = max_threads ? max_threads : 4U;
 
 	st = gb_ob_create_handle(wf_obj, desired, handle_attrs, &h);
-	gb_ob_dereference(wf_obj);
-	if (!NT_SUCCESS(st))
-		return st;
+	if (NT_SUCCESS(st)) {
+		st = gb_iocp_write_handle_user(out_ptr, h);
+		if (!NT_SUCCESS(st)) {
+			gb_ob_close_handle(h);
+		} else {
+			unsigned long flags;
 
-	st = gb_iocp_write_handle_user(out_ptr, h);
-	if (!NT_SUCCESS(st))
-		gb_ob_close_handle(h);
+			spin_lock_irqsave(&gb_factory_lock, flags);
+			list_add_tail(&wf->node, &gb_factories);
+			spin_unlock_irqrestore(&gb_factory_lock, flags);
+			wake_up_interruptible(&gb_factory_wq);
+		}
+	}
+	gb_ob_dereference(wf_obj);
 	return st;
 }
 
@@ -1211,6 +1464,7 @@ NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a)
 
 	if (iocp)
 		wake_up_interruptible(&iocp->wq);
+	wake_up_interruptible(&gb_factory_wq);
 	gb_ob_dereference(obj);
 	return STATUS_SUCCESS;
 }
@@ -1235,6 +1489,7 @@ NTSTATUS gb_svc_NtShutdownWorkerFactory(const u64 *a)
 
 	spin_lock_irqsave(&wf->lock, flags);
 	wf->shutdown = true;
+	wf->ticket = 0;
 	spin_unlock_irqrestore(&wf->lock, flags);
 
 	if (iocp)
@@ -1279,11 +1534,13 @@ NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a)
 	info.idle_timeout = wf->idle_timeout;
 	info.may_create = wf->shutdown ? 0 : 1;
 	info.shutdown = wf->shutdown ? 1 : 0;
-	info.binding_count = 1;
+	info.binding_count = wf->bindings;
+	info.create_in_progress = !!wf->ticket;
+	info.pending_worker_count = (wf->ticket ? 1U : 0U) + wf->starting;
 	info.thread_minimum = wf->min_threads;
 	info.thread_maximum = wf->max_threads;
 	info.waiting_worker_count = wf->waiting_workers;
-	info.total_worker_count = wf->total_workers;
+	info.total_worker_count = max(wf->total_workers, wf->waiting_workers);
 	info.release_count = wf->pending_releases;
 	info.start_routine = wf->start_routine;
 	info.start_parameter = wf->start_param;
@@ -1320,53 +1577,100 @@ NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a)
 		return st;
 	wf = obj;
 
-	switch (info_class) {
-	case GB_WF_INFO_TIMEOUT:
-	case GB_WF_INFO_RETRY_TIMEOUT:
-	case GB_WF_INFO_IDLE_TIMEOUT: {
-		s64 v = 0;
+	if (info_class <= GB_WF_INFO_IDLE_TIMEOUT) {
+		s64 value;
 
-		if (info_ptr && len >= sizeof(v)) {
-			if (copy_from_user(&v, (const void __user *)(uintptr_t)info_ptr, sizeof(v))) {
-				gb_ob_dereference(obj);
-				return STATUS_ACCESS_VIOLATION;
-			}
+		if (len != sizeof(value))
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (copy_from_user(&value, (const void __user *)(uintptr_t)info_ptr, sizeof(value)))
+			st = STATUS_ACCESS_VIOLATION;
+		else {
 			spin_lock_irqsave(&wf->lock, flags);
 			if (info_class == GB_WF_INFO_TIMEOUT)
-				wf->timeout = v;
+				wf->timeout = value;
 			else if (info_class == GB_WF_INFO_RETRY_TIMEOUT)
-				wf->retry_timeout = v;
+				wf->retry_timeout = value;
 			else
-				wf->idle_timeout = v;
+				wf->idle_timeout = value;
 			spin_unlock_irqrestore(&wf->lock, flags);
 		}
-		break;
-	}
-	case GB_WF_INFO_THREAD_MAX:
-	case GB_WF_INFO_THREAD_MIN:
-	case GB_WF_INFO_THREAD_SOFTMAX: {
-		u32 v = 0;
+	} else {
+		u32 v;
 
-		if (info_ptr && len >= sizeof(v)) {
-			if (copy_from_user(&v, (const void __user *)(uintptr_t)info_ptr, sizeof(v))) {
-				gb_ob_dereference(obj);
-				return STATUS_ACCESS_VIOLATION;
-			}
-			spin_lock_irqsave(&wf->lock, flags);
-			if (info_class == GB_WF_INFO_THREAD_MIN)
+		if (len != sizeof(v)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			goto out;
+		}
+		if (copy_from_user(&v, (const void __user *)(uintptr_t)info_ptr, sizeof(v))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out;
+		}
+		spin_lock_irqsave(&wf->lock, flags);
+		switch (info_class) {
+		case GB_WF_INFO_BINDING_COUNT: {
+			s64 sum = (s64)wf->bindings + (s32)v;
+
+			if (sum < 0 || sum > U32_MAX)
+				st = STATUS_INVALID_PARAMETER;
+			else
+				wf->bindings = sum;
+			break;
+		}
+		case GB_WF_INFO_THREAD_MIN:
+			if (v > wf->max_threads)
+				st = STATUS_INVALID_PARAMETER;
+			else
 				wf->min_threads = v;
-			else if (v > 0)
+			break;
+		case GB_WF_INFO_THREAD_MAX:
+			if (!v || v < wf->min_threads)
+				st = STATUS_INVALID_PARAMETER;
+			else
 				wf->max_threads = v;
-			spin_unlock_irqrestore(&wf->lock, flags);
-		}
-		break;
-	}
-	default:
-		break;
-	}
+			break;
+		case GB_WF_INFO_CALLBACK_TYPE: {
+			struct gb_factory_worker *worker;
 
+			/* Callback classification belongs to the executing worker,
+			 * not to the whole pool or another owner's thread.
+			 */
+			st = STATUS_INVALID_PARAMETER;
+			list_for_each_entry(worker, &wf->workers, node) {
+				if (worker->tid == task_pid(current)) {
+					worker->callback_type = v;
+					st = STATUS_SUCCESS;
+					break;
+				}
+			}
+			break;
+		}
+		case GB_WF_INFO_FLAGS:
+			/* The startup handoff carries the factory metadata. It
+			 * never changes the process token or handle access.
+			 */
+			if (wf->ticket || wf->total_workers)
+				st = STATUS_INVALID_PARAMETER;
+			else
+				wf->creation_flags = v;
+			break;
+		case GB_WF_INFO_THREAD_SOFTMAX:
+			wf->soft_max = v;
+			break;
+		default:
+			st = STATUS_INVALID_INFO_CLASS;
+			break;
+		}
+		spin_unlock_irqrestore(&wf->lock, flags);
+		if (unlikely(gb_trace_session) &&
+		    (info_class == GB_WF_INFO_FLAGS || info_class == GB_WF_INFO_CALLBACK_TYPE))
+			pr_info_ratelimited("glassbone[wf]: class=%u value=%u status=%08x\n",
+					    info_class, v, (u32)st);
+		if (NT_SUCCESS(st))
+			wake_up_interruptible(&gb_factory_wq);
+	}
+out:
 	gb_ob_dereference(obj);
-	return STATUS_SUCCESS;
+	return st;
 }
 
 NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a)
@@ -1432,9 +1736,19 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 
 	spin_lock_irqsave(&wf->lock, flags);
 	wf->waiting_workers++;
-	if (wf->waiting_workers > wf->total_workers)
-		wf->total_workers = wf->waiting_workers;
+	if (wf->starting) {
+		struct gb_factory_worker *worker;
+
+		list_for_each_entry(worker, &wf->workers, node) {
+			if (worker->starting && worker->tid == task_pid(current)) {
+				worker->starting = false;
+				wf->starting--;
+				break;
+			}
+		}
+	}
 	spin_unlock_irqrestore(&wf->lock, flags);
+	wake_up_interruptible(&gb_factory_wq);
 
 	for (;;) {
 		int rc;
@@ -1477,7 +1791,12 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 	if (wf->waiting_workers > 0)
 		wf->waiting_workers--;
 	spin_unlock_irqrestore(&wf->lock, flags);
+	wake_up_interruptible(&gb_factory_wq);
 
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[wf]: wait flags=%u count=%u got=%u key=%u apc=%u info=%u status=%08x\n",
+					READ_ONCE(wf->creation_flags), count, n, n && entries[0].key_context != 0,
+					n && entries[0].apc_context != 0, n && entries[0].io_info != 0, (u32)st);
 	if (st == STATUS_SUCCESS && n > 0) {
 		if ((out_ptr && copy_to_user((void __user *)(uintptr_t)out_ptr, entries,
 					     n * sizeof(*entries))) ||

@@ -47,6 +47,7 @@
 #include "nt_section.h"
 #include "nt_wnf.h"
 #include "nt_alpc.h"
+#include "nt_iocp.h"
 #include "nt_win32k_exports.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
@@ -2684,6 +2685,8 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	unsigned long flags;
 
 	(void)data;
+
+	gb_iocp_worker_exit(p);
 
 	/* Serialize with the last liveness check before first publication.
 	 * A lockless negative lookup could miss an in-flight insertion.

@@ -16,6 +16,9 @@ extern POBJECT_TYPE gb_io_completion_type;
 extern POBJECT_TYPE gb_wait_pkt_type;
 extern POBJECT_TYPE gb_wf_type;
 
+struct task_struct;
+int  gb_iocp_worker_start(unsigned long arg);
+void gb_iocp_worker_exit(struct task_struct *task);
 int  gb_iocp_init(void);
 void gb_iocp_quiesce(void);
 void gb_iocp_exit(void);

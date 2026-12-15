@@ -38,6 +38,7 @@ pub(crate) mod creation;
 mod kernel_alpc;
 mod kernel_file;
 mod kernel_iocp;
+pub(crate) use kernel_iocp::attach_worker;
 mod kernel_ps;
 mod kernel_registry;
 mod kernel_section;

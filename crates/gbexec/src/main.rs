@@ -2815,7 +2815,12 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
     Ok((peb, launch, supplied))
 }
 
-fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option<u32> {
+fn spawn_win32_thread_cb(
+    start_addr: u64,
+    param: u64,
+    suspended: bool,
+    worker_ticket: Option<u64>,
+) -> Option<u32> {
     use std::sync::{Arc, Condvar};
     if start_addr == 0 {
         return None;
@@ -2946,6 +2951,11 @@ fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option
                     }
                 }
                 if runtime::kernel_register_thread(teb as u64).is_err() {
+                    return;
+                }
+                if let Some(ticket) = worker_ticket
+                    && !nt_syscalls::attach_worker(ticket)
+                {
                     return;
                 }
                 nt_syscalls::register_thread_teb(tid, teb as u64);

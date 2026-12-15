@@ -366,12 +366,69 @@ pub const GLASSBONE_IOC_INJECT_INPUT: u64 = ioc(
 );
 
 pub const GLASSBONE_IOC_REGISTER_WDDM_GPU: u64 = ioc(0, b'G', 16, 0);
-pub const GLASSBONE_IOC_REGISTER_IMAGE: u64 = ioc(
-    IOC_WRITE,
+pub const GLASSBONE_IOC_REGISTER_IMAGE: u64 =
+    ioc(IOC_WRITE, b'G', 17, core::mem::size_of::<GbRegisterImage>());
+pub const GLASSBONE_IOC_REGISTER_IMAGE_GUARDED: u64 = ioc(
+    IOC_READ | IOC_WRITE,
     b'G',
     17,
-    core::mem::size_of::<GbRegisterImage>(),
+    core::mem::size_of::<GbRegisterImageGuarded>(),
 );
+pub const GLASSBONE_IOC_RELEASE_IMAGE: u64 =
+    ioc(IOC_WRITE, b'G', 18, core::mem::size_of::<GbReleaseImage>());
+pub const GLASSBONE_IOC_PRIVATE_VM: u64 =
+    ioc(IOC_WRITE, b'G', 19, core::mem::size_of::<GbPrivateVm>());
+
+pub const GLASSBONE_IOC_REGISTER_START: u64 =
+    ioc(IOC_WRITE, b'G', 21, core::mem::size_of::<GbRegisterStart>());
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbRegisterStart {
+    pub process: GbRegisterProcess,
+    pub images: u64,
+    pub image_count: u32,
+    pub flags: u32,
+}
+
+pub const GLASSBONE_IOC_WORKER_START: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    20,
+    core::mem::size_of::<GbWorkerStart>(),
+);
+
+pub const GB_WORKER_WAIT: u32 = 1;
+pub const GB_WORKER_JOIN: u32 = 2;
+pub const GB_WORKER_DROP: u32 = 3;
+pub const GB_WORKER_TRY: u32 = 4;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GbWorkerStart {
+    pub op: u32,
+    pub flags: u32,
+    pub ticket: u64,
+    pub start_routine: u64,
+    pub start_parameter: u64,
+}
+
+pub const GB_PRIVATE_RESERVE: u32 = 1;
+pub const GB_PRIVATE_ALLOCATE: u32 = 2;
+pub const GB_PRIVATE_COMMIT: u32 = 3;
+pub const GB_PRIVATE_DECOMMIT: u32 = 4;
+pub const GB_PRIVATE_PROTECT: u32 = 5;
+pub const GB_PRIVATE_RELEASE: u32 = 6;
+pub const GB_PRIVATE_PLACEHOLDER: u32 = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbPrivateVm {
+    pub base: u64,
+    pub size: u64,
+    pub op: u32,
+    pub protect: u32,
+}
 
 /* Image sets: a kernel image and its import closure, loaded like MmLoadSystemImage */
 pub const GLASSBONE_MAX_IMAGE_SET: usize = 64;
@@ -490,6 +547,25 @@ pub struct GbRegisterImage {
     pub image_size: u32,
     pub flags: u32,
     pub image_path: [u8; GLASSBONE_MAX_WIN_PATH],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbRegisterImageGuarded {
+    pub image: GbRegisterImage,
+    pub cookie: u64,
+}
+
+/// Consume a verified image registration under the loader mapping lock.
+/// The caller remains responsible for unmapping exactly the image extent.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbReleaseImage {
+    pub address: u64,
+    pub image_base: u64,
+    pub cookie: u64,
+    pub image_size: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -715,6 +791,20 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbRegisterImage>(), 528);
         assert_eq!(core::mem::offset_of!(GbRegisterImage, image_path), 16);
         assert_eq!(GLASSBONE_IOC_REGISTER_IMAGE, 0x42104711);
+        assert_eq!(core::mem::size_of::<GbRegisterImageGuarded>(), 536);
+        assert_eq!(core::mem::offset_of!(GbRegisterImageGuarded, cookie), 528);
+        assert_eq!(GLASSBONE_IOC_REGISTER_IMAGE_GUARDED, 0xc2184711);
+        assert_eq!(core::mem::size_of::<GbReleaseImage>(), 32);
+        assert_eq!(core::mem::offset_of!(GbReleaseImage, cookie), 16);
+        assert_eq!(core::mem::offset_of!(GbReleaseImage, image_size), 24);
+        assert_eq!(GLASSBONE_IOC_RELEASE_IMAGE, 0x40204712);
+        assert_eq!(core::mem::size_of::<GbPrivateVm>(), 24);
+        assert_eq!(core::mem::offset_of!(GbPrivateVm, op), 16);
+        assert_eq!(GLASSBONE_IOC_PRIVATE_VM, 0x40184713);
+        assert_eq!(core::mem::size_of::<GbWorkerStart>(), 32);
+        assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0204714);
+        assert_eq!(core::mem::size_of::<GbRegisterStart>(), 1072);
+        assert_eq!(GLASSBONE_IOC_REGISTER_START, 0x44304715);
         assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);

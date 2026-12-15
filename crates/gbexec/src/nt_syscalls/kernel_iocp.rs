@@ -1,42 +1,94 @@
-//! Kernel I/O Completion Ports, Wait Completion Packets, and Worker Factories
-//! served by `glassbone.ko` (docs/KERNEL.md, stage K6b).
-//!
-//! `IoCompletion`, `WaitCompletionPacket`, and `TpWorkerFactory` objects live
-//! as real Object Manager types in `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`).
-//! `gbexec` keeps only a tiny per-process spawn table for `TpWorkerFactory` so
-//! `TppWorkerThread` OS threads are spawned in user space when work arrives
-//! (until `NtCreateThreadEx` moves into the kernel).
+//! Native completion ports, wait packets and worker factories live in the
+//! Object Manager. The kernel sees every packet source, including deferred
+//! device completions. Its launch request is only a host-thread handoff.
+//! Windows itself supplies the thread entry point and processes the work.
 
 use super::{
-    STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, deliver_pending_user_apcs, kernel_sync,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_NOT_IMPLEMENTED, deliver_pending_user_apcs, kernel_sync,
     run_worker_factory_deferred_work,
 };
-use crate::runtime::{TRACE_SYSCALLS, kernel_service, kernel_service_call};
-use std::collections::HashMap;
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl, kernel_service, kernel_service_call};
+use glassbone_uapi::{
+    GB_WORKER_DROP, GB_WORKER_JOIN, GB_WORKER_WAIT, GLASSBONE_IOC_WORKER_START, GbWorkerStart,
+};
+use std::io::{Error, ErrorKind, Write};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 
 const STATUS_KERNEL_APC: i32 = 0x0000_0100;
 
-struct WfSpawnMeta {
-    start_routine: u64,
-    start_param: u64,
-    max_threads: u32,
-    spawned: AtomicU32,
-    shutdown: AtomicBool,
+static STARTER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn worker_start(op: u32, ticket: u64) -> std::io::Result<GbWorkerStart> {
+    loop {
+        let mut req = GbWorkerStart {
+            op,
+            ticket,
+            ..GbWorkerStart::default()
+        };
+        let fd = GB_FD.load(Ordering::Acquire);
+        if unsafe { ioctl(fd, GLASSBONE_IOC_WORKER_START, &mut req) } == 0 {
+            return Ok(req);
+        }
+        let e = Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
-#[derive(Default)]
-struct WfSpawnRegistry {
-    by_wf: HashMap<u64, Arc<WfSpawnMeta>>,
-    by_iocp: HashMap<u64, Arc<WfSpawnMeta>>,
+pub(crate) fn attach_worker(ticket: u64) -> bool {
+    worker_start(GB_WORKER_JOIN, ticket).is_ok()
 }
 
-static WF_SPAWN: OnceLock<Mutex<WfSpawnRegistry>> = OnceLock::new();
+fn serve_starts() {
+    loop {
+        let req = match worker_start(GB_WORKER_WAIT, 0) {
+            Ok(req) => req,
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-iocp] worker dispatch stopped ({e})"
+                );
+                break;
+            }
+        };
+        let tid = crate::runtime::spawn_factory_thread(
+            req.start_routine,
+            req.start_parameter,
+            req.ticket,
+        );
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec-iocp] factory start tid={tid:?} flags={}",
+                req.flags
+            );
+        }
+        if tid.is_none() {
+            // Return an unconsumed start, including a failed TEB allocation.
+            // A closed factory or a thread already admitted owns no ticket.
+            if worker_start(GB_WORKER_DROP, req.ticket).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
 
-fn spawn_registry() -> &'static Mutex<WfSpawnRegistry> {
-    WF_SPAWN.get_or_init(|| Mutex::new(WfSpawnRegistry::default()))
+fn ensure_starter() -> bool {
+    let Ok(mut guard) = STARTER.lock() else {
+        return false;
+    };
+    if guard.as_ref().is_some_and(|thread| !thread.is_finished()) {
+        return true;
+    }
+    *guard = std::thread::Builder::new()
+        .name("gb-wf-start".to_string())
+        .stack_size(256 * 1024)
+        .spawn(serve_starts)
+        .ok();
+    guard.is_some()
 }
 
 /// Whether the running kernel exposes the K6b IoCompletion & WorkerFactory services.
@@ -49,53 +101,6 @@ fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
     Some(kernel_service_call(id, args))
 }
 
-fn maybe_spawn_worker(meta: &Arc<WfSpawnMeta>) {
-    if meta.shutdown.load(Ordering::Acquire) || meta.start_routine == 0 {
-        return;
-    }
-    let cap = meta.max_threads.clamp(1, 4);
-    let cur = meta.spawned.load(Ordering::Acquire);
-    if cur < cap
-        && meta
-            .spawned
-            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-iocp] kernel WorkerFactory spawning TppWorkerThread #{}/{cap} (start={:#x}, param={:#x})",
-                cur + 1,
-                meta.start_routine,
-                meta.start_param
-            );
-        }
-        let _ = crate::runtime::spawn_win32_thread(meta.start_routine, meta.start_param, false);
-    }
-}
-
-pub fn maybe_spawn_for_iocp(iocp_h: u64) {
-    let meta = spawn_registry()
-        .lock()
-        .ok()
-        .and_then(|g| g.by_iocp.get(&iocp_h).cloned());
-    if let Some(m) = meta {
-        maybe_spawn_worker(&m);
-    }
-}
-
-fn maybe_spawn_for_wf(wf_h: u64) {
-    let meta = spawn_registry()
-        .lock()
-        .ok()
-        .and_then(|g| g.by_wf.get(&wf_h).cloned());
-    if let Some(m) = meta {
-        maybe_spawn_worker(&m);
-    }
-}
-
-/// Posts a completion packet to a real kernel `IoCompletion` handle and wakes/spawns
-/// any attached `TpWorkerFactory` thread.
 pub fn post_packet(iocp_h: u64, key_ctx: u64, apc_ctx: u64, status: i32, info: usize) -> i32 {
     let mut args = [0u64; 11];
     args[0] = iocp_h;
@@ -103,11 +108,7 @@ pub fn post_packet(iocp_h: u64, key_ctx: u64, apc_ctx: u64, status: i32, info: u
     args[2] = apc_ctx;
     args[3] = (status as u32) as u64;
     args[4] = info as u64;
-    let st = call_kernel("NtSetIoCompletion", &args).unwrap_or(STATUS_NOT_IMPLEMENTED);
-    if st == STATUS_SUCCESS {
-        maybe_spawn_for_iocp(iocp_h);
-    }
-    st
+    call_kernel("NtSetIoCompletion", &args).unwrap_or(STATUS_NOT_IMPLEMENTED)
 }
 
 /// Dispatches Stage K6b IoCompletion, WaitCompletionPacket, and WorkerFactory
@@ -122,11 +123,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
             }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS {
-                maybe_spawn_for_iocp(args[0]);
-            }
-            Some(st)
+            call_kernel(name, args)
         }
         "NtQueryIoCompletion" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
@@ -159,14 +156,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             {
                 return None;
             }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS && args[7] != 0 {
-                let already = unsafe { *(args[7] as *const u8) } != 0;
-                if already {
-                    maybe_spawn_for_iocp(args[1]);
-                }
-            }
-            Some(st)
+            call_kernel(name, args)
         }
         "NtCancelWaitCompletionPacket" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
@@ -184,60 +174,18 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             if !kernel_sync::is_kernel_handle(iocp_h) {
                 return None;
             }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS && args[0] != 0 {
-                let wf_h = unsafe { *(args[0] as *const u64) };
-                let meta = Arc::new(WfSpawnMeta {
-                    start_routine: args[5],
-                    start_param: args[6],
-                    max_threads: (args[7] as u32).max(4),
-                    spawned: AtomicU32::new(0),
-                    shutdown: AtomicBool::new(false),
-                });
-                if let Ok(mut reg) = spawn_registry().lock() {
-                    reg.by_wf.insert(wf_h, Arc::clone(&meta));
-                    reg.by_iocp.insert(iocp_h, meta);
-                }
-            }
-            Some(st)
-        }
-        "NtReleaseWorkerFactoryWorker" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS {
-                maybe_spawn_for_wf(args[0]);
-            }
-            Some(st)
-        }
-        "NtSetInformationWorkerFactory" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            let st = call_kernel(name, args)?;
-            if st == STATUS_SUCCESS && (args[1] as u32) == 4 && args[2] != 0 {
-                let min_t = unsafe { *(args[2] as *const u32) };
-                if min_t > 0 {
-                    maybe_spawn_for_wf(args[0]);
-                }
-            }
-            Some(st)
-        }
-        "NtQueryInformationWorkerFactory" | "NtWorkerFactoryWorkerReady" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
+            if !ensure_starter() {
+                return Some(STATUS_INSUFFICIENT_RESOURCES);
             }
             call_kernel(name, args)
         }
-        "NtShutdownWorkerFactory" => {
+        "NtReleaseWorkerFactoryWorker"
+        | "NtSetInformationWorkerFactory"
+        | "NtQueryInformationWorkerFactory"
+        | "NtWorkerFactoryWorkerReady"
+        | "NtShutdownWorkerFactory" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
-            }
-            if let Ok(reg) = spawn_registry().lock()
-                && let Some(meta) = reg.by_wf.get(&args[0])
-            {
-                meta.shutdown.store(true, Ordering::Release);
             }
             call_kernel(name, args)
         }
@@ -251,9 +199,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 if st == STATUS_KERNEL_APC {
                     let _ = deliver_pending_user_apcs();
                     continue;
-                }
-                if st == STATUS_SUCCESS {
-                    maybe_spawn_for_wf(args[0]);
                 }
                 return Some(st);
             }
