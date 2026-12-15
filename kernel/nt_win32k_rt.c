@@ -40,6 +40,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_win32k_exports.h"
+#include "nt_exports.h"
 #include "nt_ob.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
@@ -404,6 +405,7 @@ struct gb_w32_frame {
 	u32 cb_buf_cap;
 	u32 cb_state;
 	u32 cb_api_num;
+	u32 cb_count;
 	u32 cb_in_len;
 	u64 cb_out_buf_ptr;
 	u32 cb_out_len;
@@ -411,6 +413,7 @@ struct gb_w32_frame {
 	bool aborted;
 	struct completion caller_wait;
 	struct completion worker_resume;
+	struct completion worker_done;
 };
 
 struct gb_w32_worker {
@@ -441,24 +444,6 @@ static void gb_w32_frame_put(struct gb_w32_frame *frame)
 	kfree(frame);
 }
 
-static struct gb_w32_frame *gb_w32_current_worker_frame(void)
-{
-	struct gb_w32_worker *w;
-	struct gb_w32_frame *found = NULL;
-
-	if (!(current->flags & PF_KTHREAD))
-		return NULL;
-	mutex_lock(&gb_w32_pool_lock);
-	list_for_each_entry(w, &gb_w32_all_workers, all_node) {
-		if (w->task == current) {
-			found = READ_ONCE(w->active_frame);
-			break;
-		}
-	}
-	mutex_unlock(&gb_w32_pool_lock);
-	return found;
-}
-
 /* Lock-free check callable from gb_ke_wait (with gb_ke_lock held). */
 static struct gb_w32_frame *gb_w32_active_frames[64];
 static struct task_struct *gb_w32_active_tasks[64];
@@ -481,8 +466,7 @@ static bool gb_w32_register_active(struct task_struct *t, struct gb_w32_frame *f
 	}
 	if (empty >= 0) {
 		WRITE_ONCE(gb_w32_active_frames[empty], f);
-		smp_wmb();
-		WRITE_ONCE(gb_w32_active_tasks[empty], t);
+		smp_store_release(&gb_w32_active_tasks[empty], t);
 	}
 	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
 	return empty >= 0;
@@ -504,22 +488,38 @@ static void gb_w32_unregister_active(struct task_struct *t)
 	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
 }
 
-bool gb_w32_current_frame_aborted(void)
+static struct gb_w32_frame *gb_w32_active_current(void)
 {
 	int i;
 
 	if (likely(!(current->flags & PF_KTHREAD)))
-		return false;
+		return NULL;
 	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
-		if (READ_ONCE(gb_w32_active_tasks[i]) == current) {
-			struct gb_w32_frame *f;
-
-			smp_rmb();
-			f = READ_ONCE(gb_w32_active_frames[i]);
-			return f && READ_ONCE(f->aborted);
-		}
+		if (smp_load_acquire(&gb_w32_active_tasks[i]) == current)
+			return READ_ONCE(gb_w32_active_frames[i]);
 	}
-	return false;
+	return NULL;
+}
+
+bool gb_w32_current_frame_aborted(void)
+{
+	struct gb_w32_frame *f = gb_w32_active_current();
+
+	return f && READ_ONCE(f->aborted);
+}
+
+/* Called from a driver fault with arbitrary locks held. The current worker
+ * owns the frame and its ETHREAD. Do not walk userspace or take pool locks.
+ */
+void gb_w32_report_current_call(void)
+{
+	struct gb_w32_frame *f = gb_w32_active_current();
+
+	if (f)
+		pr_err("glassbone: GUI fault pid=%d tid=%u ssn=%#x callbacks=%u last_api=%u aborted=%u caller_mm=%u\n",
+			   f->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread),
+			   f->ssn, f->cb_count, f->cb_api_num, READ_ONCE(f->aborted),
+			   current->mm == f->caller_mm);
 }
 
 static void gb_w32_maybe_flush_gdi_batch(void)
@@ -577,13 +577,20 @@ static int gb_w32_worker_fn(void *arg)
 			goto unregister;
 		kthread_use_mm(frame->caller_mm);
 
-		st = gb_w32_ensure_gui_thread();
+		st = READ_ONCE(frame->aborted) ? STATUS_PROCESS_IS_TERMINATING :
+			gb_w32_ensure_gui_thread();
 		if (!NT_SUCCESS(st)) {
 			ret = (u64)(u32)st;
 		} else {
 			gb_w32_maybe_flush_gdi_batch();
-			ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
+			ret = READ_ONCE(frame->aborted) ? (u32)STATUS_PROCESS_IS_TERMINATING :
+				gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
 		}
+		/* Cancellation unwinds the driver stack without its normal release
+		 * path. Drop this NT owner's resources before clearing the alias.
+		 */
+		if (READ_ONCE(frame->aborted))
+			gb_eres_abandon_current();
 		gb_fast_res_release_current();
 
 		kthread_unuse_mm(frame->caller_mm);
@@ -601,6 +608,7 @@ done:
 			list_add(&w->idle_node, &gb_w32_idle_workers);
 		mutex_unlock(&gb_w32_pool_lock);
 
+		complete(&frame->worker_done);
 		complete(&frame->caller_wait);
 		gb_w32_frame_put(frame);
 	}
@@ -652,7 +660,11 @@ static void gb_w32_abort_frames_for_tgid(pid_t tgid, bool all)
 		mutex_lock(&gb_w32_pool_lock);
 		list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node) {
 			if (all || f->caller_tgid == tgid) {
-				list_move_tail(&f->susp_node, &victims);
+				/* Like NtCallbackReturn, retire the innermost call first.
+				 * Mark the whole chain before resuming any one worker.
+				 */
+				WRITE_ONCE(f->aborted, true);
+				list_move(&f->susp_node, &victims);
 			}
 		}
 		mutex_unlock(&gb_w32_pool_lock);
@@ -662,11 +674,8 @@ static void gb_w32_abort_frames_for_tgid(pid_t tgid, bool all)
 
 		list_for_each_entry_safe(f, tmp, &victims, susp_node) {
 			list_del_init(&f->susp_node);
-			WRITE_ONCE(f->aborted, true);
-			f->cb_status = STATUS_PROCESS_IS_TERMINATING;
-			reinit_completion(&f->caller_wait);
 			complete(&f->worker_resume);
-			wait_for_completion(&f->caller_wait);
+			wait_for_completion(&f->worker_done);
 			gb_w32_frame_put(f);
 		}
 	}
@@ -732,6 +741,38 @@ void gb_w32_teardown_current_process(void)
 		WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
 	}
 	mutex_unlock(&gb_w32_gui_conv_lock);
+}
+
+/* A child exit notification is not cancellation. Use a killable wait so a
+ * normal SIGCHLD cannot strand a live Windows syscall. Caller notifications
+ * count callbacks as well as final results, so only worker_done can prove
+ * that an interrupted worker has dropped the borrowed address space.
+ */
+static int gb_w32_await_request(struct gb_w32_frame *frame)
+{
+	long ready = wait_for_completion_killable_timeout(&frame->caller_wait,
+							  msecs_to_jiffies(2000));
+
+	if (!ready) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone: GUI waiting pid=%d tid=%u worker=%d ssn=%#x callbacks=%u last_api=%u\n",
+						frame->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(frame->caller_ethread),
+						task_pid_vnr(frame->worker_task), frame->ssn,
+						READ_ONCE(frame->cb_count), READ_ONCE(frame->cb_api_num));
+		ready = wait_for_completion_killable(&frame->caller_wait);
+	}
+	if (ready >= 0)
+		return 0;
+
+	WRITE_ONCE(frame->aborted, true);
+	complete(&frame->worker_resume);
+	wake_up_process(frame->worker_task);
+	gb_fast_res_wake_all();
+	if (!wait_for_completion_timeout(&frame->worker_done, msecs_to_jiffies(2000)))
+		pr_warn_ratelimited("glassbone: GUI worker still draining pid=%d ssn=%#x\n",
+					frame->caller_tgid, frame->ssn);
+	gb_w32_frame_put(frame);
+	return -EINTR;
 }
 
 int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
@@ -833,20 +874,13 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		frame->cb_buf_cap = req->cb_buf_cap;
 		init_completion(&frame->caller_wait);
 		init_completion(&frame->worker_resume);
+		init_completion(&frame->worker_done);
 
 		WRITE_ONCE(w->active_frame, frame);
 		complete(&w->wake);
 
-		if (wait_for_completion_interruptible(&frame->caller_wait) < 0) {
-			WRITE_ONCE(frame->aborted, true);
-			frame->cb_status = STATUS_PROCESS_IS_TERMINATING;
-			complete(&frame->worker_resume);
-			if (frame->worker_task)
-				wake_up_process(frame->worker_task);
-			wait_for_completion_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
-			gb_w32_frame_put(frame);
+		if (gb_w32_await_request(frame))
 			return -EINTR;
-		}
 
 		if (frame->cb_state == GB_W32_STATUS_CALLBACK) {
 			req->cb_state = GB_W32_STATUS_CALLBACK;
@@ -916,19 +950,9 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 		frame->cb_buf_cap = req->cb_buf_cap;
 	}
 	frame->cb_state = GB_W32_STATUS_DONE;
-	reinit_completion(&frame->caller_wait);
 	complete(&frame->worker_resume);
-
-	if (wait_for_completion_interruptible(&frame->caller_wait) < 0) {
-		WRITE_ONCE(frame->aborted, true);
-		frame->cb_status = STATUS_PROCESS_IS_TERMINATING;
-		complete(&frame->worker_resume);
-		if (frame->worker_task)
-			wake_up_process(frame->worker_task);
-		wait_for_completion_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
-		gb_w32_frame_put(frame);
+	if (gb_w32_await_request(frame))
 		return -EINTR;
-	}
 
 	if (frame->cb_state == GB_W32_STATUS_CALLBACK) {
 		req->cb_state = GB_W32_STATUS_CALLBACK;
@@ -1041,7 +1065,7 @@ void gb_w32_register_kernel_exports(void *set_fn)
 static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG in_len,
 					    PVOID *out_buf, PULONG out_len)
 {
-	struct gb_w32_frame *frame = gb_w32_current_worker_frame();
+	struct gb_w32_frame *frame = gb_w32_active_current();
 	NTSTATUS st;
 
 	if (out_buf)
@@ -1055,8 +1079,13 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 				api_num);
 		return STATUS_NOT_SUPPORTED;
 	}
-	if (READ_ONCE(frame->aborted))
+	if (READ_ONCE(frame->aborted)) {
+		/* A dead caller can never supply the output required by the driver.
+		 * Unwind to the same guarded dispatch boundary as a cancelled wait.
+		 */
+		gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 		return STATUS_PROCESS_IS_TERMINATING;
+	}
 	/* Never copy callback data into a driver-attached foreign address space. */
 	if (current->mm != frame->caller_mm ||
 		gb_ps_current_process() != gb_ps_thread_process(frame->caller_ethread))
@@ -1070,10 +1099,13 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 		}
 	}
 
-	frame->cb_api_num = api_num;
+	WRITE_ONCE(frame->cb_count, frame->cb_count + 1);
+	WRITE_ONCE(frame->cb_api_num, api_num);
 	frame->cb_in_len = in_len;
 	frame->cb_state = GB_W32_STATUS_CALLBACK;
-	reinit_completion(&frame->worker_resume);
+	/* Each resume consumes one completion. Resetting it here would lose a
+	 * concurrent cancellation between the initial check and publication.
+	 */
 
 	/* Stop borrowing the address space while the caller runs. */
 	kthread_unuse_mm(frame->caller_mm);
@@ -1083,8 +1115,13 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 	kthread_use_mm(frame->caller_mm);
 	gb_uac_restore_if_active();
 
-	if (READ_ONCE(frame->aborted))
+	if (READ_ONCE(frame->aborted)) {
+		/* A dead caller can never supply the output required by the driver.
+		 * Unwind to the same guarded dispatch boundary as a cancelled wait.
+		 */
+		gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 		return STATUS_PROCESS_IS_TERMINATING;
+	}
 	if (out_buf)
 		*out_buf = (PVOID)(uintptr_t)frame->cb_out_buf_ptr;
 	if (out_len)

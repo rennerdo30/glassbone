@@ -42,6 +42,7 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);
 void gb_maybe_terminate_stopping_kthread(NTSTATUS status);
+void gb_eres_abandon_current(void);
 void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2);
 
 /* One exported symbol of an emulated module */

@@ -192,6 +192,7 @@ struct W32CallbackFrame {
 }
 
 thread_local! {
+    static W32_ESCAPE_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     static W32_CB_STACK: core::cell::RefCell<Vec<W32CallbackFrame>> =
         const { core::cell::RefCell::new(Vec::new()) };
     static W32_CB_BUF: core::cell::RefCell<Vec<u8>> =
@@ -1203,6 +1204,47 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                 w64(mf, 0x18, rsp);
                 w64(mf, 0x20, 0x002B);
             }
+            if sig == SIGSEGV && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                // Show only which pieces of the NT environment have been
+                // installed. No stack, register or image bytes are recorded.
+                let mut gs = 0u64;
+                unsafe { syscall(SYS_ARCH_PRCTL, 0x1004i64, &mut gs as *mut u64) };
+                let slot = |p: u64, offset: u64| {
+                    p.checked_add(offset)
+                        .and_then(|v| nt_syscalls::creation::read::<8>(v).ok())
+                        .map(u64::from_le_bytes)
+                        .unwrap_or_default()
+                };
+                let peb = slot(gs, 0x60);
+                let params = slot(peb, 0x20);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-exc] environment teb={} peb={} tls={} ldr={} heap={} params={} env={} shared={} static_data={} static_vector={} static_slots={:?} callbacks={}",
+                    gs != 0 && slot(gs, 0x30) == gs,
+                    peb != 0 && peb == MAIN_PEB_ADDR.load(Ordering::Acquire),
+                    slot(gs, 0x58) != 0,
+                    slot(peb, 0x18) != 0,
+                    slot(peb, 0x30) != 0,
+                    params != 0,
+                    slot(params, 0x80) != 0,
+                    slot(peb, 0x88) != 0,
+                    slot(peb, 0x98) != 0,
+                    nt_syscalls::creation::read::<32>(slot(peb, 0x98)).is_ok(),
+                    [0, 8, 16, 24].map(|off| {
+                        let addr = slot(slot(peb, 0x98), off);
+                        if addr == 0 {
+                            "empty"
+                        } else if addr < 0x10000 {
+                            "small"
+                        } else if nt_syscalls::creation::read::<1>(addr).is_ok() {
+                            "readable"
+                        } else {
+                            "unmapped"
+                        }
+                    }),
+                    slot(peb, 0x58) != 0
+                );
+            }
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let mod_str = nt_syscalls::find_image_for_addr(exc_addr)
                     .map(|(n, b, _)| {
@@ -1304,7 +1346,24 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 runtime::W32SyscallResult::Done(w32_ret) => {
                     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                         let nm = resolve_ssn_name(raw_ssn).unwrap_or("?");
-                        if nm == "NtUserRegisterClassExWOW" && w32_ret == 0 {
+                        if nm == "NtGdiExtEscape" {
+                            // A driver retry must not fill the whole session trace.
+                            let count = W32_ESCAPE_COUNT.get().saturating_add(1);
+                            W32_ESCAPE_COUNT.set(count);
+                            if count <= 8 || count.is_power_of_two() {
+                                let small = |i: usize| u16::try_from(w32_args[i] as u32).ok();
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, call={count}, dc={}, driver={}, length={:?}, escape={:?}, in={:?}, out={:?}) -> {w32_ret:#x}",
+                                    w32_args[0] != 0,
+                                    w32_args[1] != 0,
+                                    small(2),
+                                    small(3),
+                                    small(4),
+                                    small(6)
+                                );
+                            }
+                        } else if nm == "NtUserRegisterClassExWOW" && w32_ret == 0 {
                             let read_ustr = |ptr: u64| -> String {
                                 if ptr < 0x10000 {
                                     return format!("{ptr:#x}");

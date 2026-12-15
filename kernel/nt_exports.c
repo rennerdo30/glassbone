@@ -3506,6 +3506,11 @@ static void gb_eres_release_for_task(struct task_struct *task)
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
 }
 
+void gb_eres_abandon_current(void)
+{
+	gb_eres_release_for_task(current);
+}
+
 static NTSTATUS NTAPI nt_ExDeleteResourceLite(PERESOURCE res)
 {
 	struct gb_eresource_entry *ent, *tmp;
@@ -8500,6 +8505,7 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 	       (unsigned long long)p3, (unsigned long long)p4,
 	       ret_addr, img_base,
 	       img_base ? (unsigned long)((u8 *)ret_addr - (u8 *)img_base) : 0UL);
+	gb_w32_report_current_call();
 	dump_stack();
 	gb_eres_release_for_task(current);
 	gb_fast_res_release_for_task(current);
