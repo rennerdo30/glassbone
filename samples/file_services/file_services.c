@@ -591,14 +591,15 @@ int main(void)
 	/* 9. Milestone 12: Ring-0 \Device\DeviceApi\{CMNotify,CMApi} + NtDeviceIoControlFile */
 	{
 		int32_t s_ioctl = svc_lookup("NtDeviceIoControlFile");
-		int32_t s_wait = svc_lookup("NtWaitForSingleObject");
+		int32_t s_sub = svc_lookup("NtSubscribeWnfStateChange");
+		int32_t s_unsub = svc_lookup("NtUnsubscribeWnfStateChange");
+		int32_t s_info = svc_lookup("NtQueryWnfStateNameInformation");
 		uint16_t dev_w[128];
 		struct ustr dev_us;
-		uint64_t cmn_h = 0, cma_h = 0, notify_ev = 0;
-		int64_t zero_to = 0;
+		uint64_t cmn_h = 0, cma_h = 0;
 
-		check(s_ioctl >= 0 && s_wait >= 0,
-		      "NtDeviceIoControlFile and NtWaitForSingleObject are registered");
+		check(s_ioctl >= 0 && s_sub >= 0 && s_unsub >= 0 && s_info >= 0,
+		      "NtDeviceIoControlFile and WNF subscription services are registered");
 
 		/* \Device\DeviceApi\CMNotify */
 		make_ustr(&dev_us, dev_w, "\\Device\\DeviceApi\\CMNotify");
@@ -620,27 +621,41 @@ int main(void)
 		      "NtCreateFile opens Ring-0 \\Device\\DeviceApi\\CMNotify");
 
 		if (cmn_h) {
-			/* 0x470800 REGISTER_NOTIFICATION -> waitable KEVENT handle */
+			/* x64 cfgmgr32 supplies a 416-byte CM_NOTIFY_FILTER at offset 520. */
+			uint32_t req[234] = { [130] = 416, [131] = 1 }; /* All interfaces */
+			uint64_t state = 0, subscription = 0;
+			uint32_t present = 0;
+
 			memset(&io, 0, sizeof(io));
 			memset(args, 0, sizeof(args));
 			args[0] = cmn_h;
 			args[4] = (uintptr_t)&io;
 			args[5] = 0x00470800U;
-			args[8] = (uintptr_t)&notify_ev;
-			args[9] = sizeof(notify_ev);
+			args[8] = (uintptr_t)&state;
+			args[9] = sizeof(state);
 			st = svc_call(s_ioctl, args);
-			check(st == STATUS_SUCCESS && notify_ev != 0 && io.info == sizeof(notify_ev),
-			      "CMNotify 0x470800 returns a Ring-0 KEVENT notification handle");
+			check(st == 0xc000000dU && !io.info && !state,
+			      "CMNotify rejects a missing registration filter");
+			args[6] = (uintptr_t)req;
+			args[7] = sizeof(req);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && state && io.info == sizeof(state),
+			      "CMNotify 0x470800 returns a WNF state name");
 
-			if (notify_ev) {
+			if (state) {
 				memset(args, 0, sizeof(args));
-				args[0] = notify_ev;
-				args[1] = 0;
-				args[2] = (uintptr_t)&zero_to;
-				st = svc_call(s_wait, args);
-				check(st == 0x00000102U /* STATUS_TIMEOUT */,
-				      "CMNotify notification handle is a waitable unsignaled KEVENT");
-				close_handle(notify_ev);
+				args[0] = (uintptr_t)&state;
+				args[2] = 1;
+				args[3] = (uintptr_t)&subscription;
+				check(!svc_call(s_sub, args) && subscription,
+				      "CMNotify accepts a WNF state change subscription");
+				args[1] = 1;
+				args[2] = 0;
+				args[3] = (uintptr_t)&present;
+				args[4] = sizeof(present);
+				check(!svc_call(s_info, args) && present == 1,
+				      "WNF confirms a subscriber on the registration");
+				check(!svc_call(s_unsub, args), "WNF unsubscribe succeeds");
 			}
 
 			/* 0x470804 GET_NOTIFICATION -> STATUS_NO_MORE_ENTRIES */
@@ -652,6 +667,15 @@ int main(void)
 			st = svc_call(s_ioctl, args);
 			check(st == 0x8000001AU /* STATUS_NO_MORE_ENTRIES */,
 			      "CMNotify 0x470804 returns STATUS_NO_MORE_ENTRIES when idle");
+			args[5] = 0x0047080cU;
+			check(!svc_call(s_ioctl, args) && !io.info,
+			      "CMNotify 0x47080c unregisters the filter");
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&state;
+			args[3] = (uintptr_t)&present;
+			args[4] = sizeof(present);
+			check(!svc_call(s_info, args) && !present,
+			      "The WNF state name disappears on unregister");
 			close_handle(cmn_h);
 		}
 

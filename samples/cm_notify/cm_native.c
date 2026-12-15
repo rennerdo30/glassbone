@@ -5,6 +5,8 @@
  *   -Wl,--dynamicbase -Wl,--nxcompat -o cm_native.exe samples/cm_notify/cm_native.c -lkernel32
  * Start with the sample interface disabled. After CM_READY, separately run
  * cm_notify on and cm_notify off. This application uses the real cfgmgr32.
+ * An optional "shape" argument registers and immediately unregisters three
+ * standard filter variants without waiting for hardware changes.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -89,6 +91,50 @@ invalid:
 	return ERROR_SUCCESS;
 }
 
+static int shape_argument(void)
+{
+	const WCHAR *p = GetCommandLineW(), *last = NULL;
+
+	for (; *p; p++)
+		if (*p == L' ')
+			last = p + 1;
+	return last && last[0] == L's' && last[1] == L'h' && last[2] == L'a' &&
+		last[3] == L'p' && last[4] == L'e' && !last[5];
+}
+
+static DWORD CALLBACK count_change(HANDLE h, void *ctx, DWORD action,
+				   struct interface_data *data, DWORD size)
+{
+	(void)h;
+	(void)action;
+	(void)data;
+	(void)size;
+	if (ctx == &observed)
+		InterlockedIncrement(&observed.count);
+	return ERROR_SUCCESS;
+}
+
+static void probe_filters(register_fn reg, unregister_fn unreg)
+{
+	static struct interface_filter classes = { .bytes = sizeof(classes), .flags = 1 };
+	static struct interface_filter instances = { .bytes = sizeof(instances), .flags = 2, .type = 2 };
+	struct interface_filter *variants[3] = { &filter, &classes, &instances };
+	const char *labels[3] = { "cm.shape.class", "cm.shape.interfaces", "cm.shape.instances" };
+	int failed = 0;
+
+	for (int i = 0; i < 3; i++) {
+		HANDLE notification = NULL;
+		DWORD st = reg(variants[i], &observed, count_change, &notification);
+
+		if (!st)
+			st = notification ? unreg(notification) : ERROR_INVALID_HANDLE;
+		report(labels[i], st, (DWORD)observed.count);
+		if (st)
+			failed = 1;
+	}
+	ExitProcess(failed);
+}
+
 void mainCRTStartup(void)
 {
 	HMODULE cm = LoadLibraryW(L"cfgmgr32.dll");
@@ -109,6 +155,8 @@ void mainCRTStartup(void)
 		result = ERROR_PROC_NOT_FOUND;
 		goto done;
 	}
+	if (shape_argument())
+		probe_filters(reg.call, unreg.call);
 	stage = "cm.event";
 	observed.done = CreateEventW(NULL, TRUE, FALSE, NULL);
 	if (!observed.done) {

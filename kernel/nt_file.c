@@ -991,9 +991,13 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			 !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER))
 			dk = GB_FILE_DEV_AFD;
 		if (dk != GB_FILE_DEV_NONE) {
+			size_t body_size = sizeof(*f);
+
+			if (dk == GB_FILE_DEV_CMNOTIFY)
+				body_size += gb_cmnotify_size();
 			st = gb_ob_create_object(gb_io_file_object_type, NULL,
 						 oa_attrs & GB_OBJ_INHERIT, NULL,
-						 sizeof(*f), &obj);
+						 body_size, &obj);
 			if (!NT_SUCCESS(st))
 				goto out_free;
 			f = obj;
@@ -1056,8 +1060,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				f->fo.read_access = !!(f->granted_access & 1U);
 				f->fo.write_access = !!(f->granted_access & 2U);
 				if (dk == GB_FILE_DEV_CMNOTIFY) {
-					f->cmnotify = gb_cmnotify_create();
-					st = f->cmnotify ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+					f->cmnotify = gb_cmnotify_create(f + 1);
 				} else {
 					st = gb_afd_open(&f->afd, !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER),
 							 ea, ea_len);
@@ -2594,6 +2597,7 @@ static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const
 {
 	struct gb_afd_completion completion = { .file = f, .context = a[3] };
 	PVOID event = NULL, port = NULL;
+	bool published = false;
 	ACCESS_MASK event_grant;
 	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
 	u64 info = 0, key = 0;
@@ -2628,13 +2632,13 @@ static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const
 	completion.port = port;
 	completion.key = key;
 	if (f->cmnotify)
-		st = gb_cmnotify_ioctl(f->cmnotify, grant, a, &info);
+		st = gb_cmnotify_ioctl(f->cmnotify, grant, a, &info, &published);
 	else
 		st = gb_afd_ioctl(f->afd, grant, a, &info,
 				  !f->sync_io && (event || port) ? &completion : NULL);
 	if (st == STATUS_PENDING)
 		return st; /* The request took ownership of both completion references. */
-	if (!gb_file_write_iosb_user(a[4], st, info))
+	if (!published && !gb_file_write_iosb_user(a[4], st, info))
 		st = STATUS_ACCESS_VIOLATION;
 	if (event) {
 		gb_ke_set_event(event);
@@ -2845,6 +2849,7 @@ int gb_file_init(void)
 
 void gb_file_exit(void)
 {
+	gb_cmnotify_exit();
 	gb_afd_exit();
 	gb_io_file_object_type = NULL;
 }

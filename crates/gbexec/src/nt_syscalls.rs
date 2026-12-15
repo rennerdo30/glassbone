@@ -2037,7 +2037,6 @@ struct NtState {
     /// Registry journal read position: (inode, bytes consumed, records consumed).
     persisted_reg_pos: Option<(u64, u64, usize)>,
     reg_subkeys: HashMap<String, Vec<String>>,
-    wnf_states: HashMap<u64, (u32, Vec<u8>)>,
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
     thread_apcs: HashMap<u32, VecDeque<UserApc>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
@@ -2193,7 +2192,6 @@ impl NtState {
             persisted_reg: RegOverlay::default(),
             persisted_reg_pos: None,
             reg_subkeys: HashMap::new(),
-            wnf_states: HashMap::new(),
             thread_alerts: HashMap::new(),
             thread_apcs: HashMap::new(),
             keyed_waiters: HashMap::new(),
@@ -11909,118 +11907,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtManageHotPatch" => STATUS_NOT_SUPPORTED,
-        "NtQueryWnfStateData" => {
-            // NtQueryWnfStateData(StateName, TypeId, ExplicitScope, ChangeStamp, Buffer, BufferSize)
-            let name_ptr = args[0] as *const u64;
-            let stamp_ptr = args[3] as *mut u32;
-            let buf_ptr = args[4] as *mut u8;
-            let sz_ptr = args[5] as *mut u32;
-            let state_name = if !name_ptr.is_null() {
-                unsafe { ptr::read_unaligned(name_ptr) }
-            } else {
-                0
-            };
-            let cap = if !sz_ptr.is_null() {
-                unsafe { *sz_ptr as usize }
-            } else {
-                0
-            };
-            let entry = with_nt(|st| st.wnf_states.get(&state_name).cloned());
-            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || diag_net_on() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[gbexec-wnf] NtQueryWnfStateData(name=0x{state_name:016x}, cap={cap}) -> found={}",
-                    entry.is_some()
-                );
-            }
-            if let Some((stamp, data)) = entry {
-                if !stamp_ptr.is_null() {
-                    unsafe { *stamp_ptr = stamp };
-                }
-                if !sz_ptr.is_null() {
-                    unsafe { *sz_ptr = data.len() as u32 };
-                }
-                if buf_ptr.is_null() || cap < data.len() {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-                if !data.is_empty() {
-                    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, data.len()) };
-                }
-            } else {
-                if !stamp_ptr.is_null() {
-                    unsafe { *stamp_ptr = 0 };
-                }
-                if !sz_ptr.is_null() {
-                    unsafe { *sz_ptr = 0 };
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "NtUpdateWnfStateData" => {
-            // NtUpdateWnfStateData(StateName, Buffer, Length, TypeId, ExplicitScope, MatchingChangeStamp, CheckStamp)
-            let name_ptr = args[0] as *const u64;
-            let buf_ptr = args[1] as *const u8;
-            let len = (args[2] as u32) as usize;
-            if !name_ptr.is_null() {
-                let state_name = unsafe { ptr::read_unaligned(name_ptr) };
-                let data = if !buf_ptr.is_null() && len > 0 {
-                    unsafe { core::slice::from_raw_parts(buf_ptr, len.min(65536)) }.to_vec()
-                } else {
-                    Vec::new()
-                };
-                with_nt(|st| {
-                    let e = st.wnf_states.entry(state_name).or_insert((0, Vec::new()));
-                    e.0 = e.0.wrapping_add(1).max(1);
-                    e.1 = data;
-                });
-            }
-            STATUS_SUCCESS
-        }
-        "NtCreateWnfStateName" => {
-            // (StateName*, NameLifetime, DataScope, PersistData, TypeId, MaximumStateSize,
-            //  SecurityDescriptor): a new name with Windows' layout (version 1, lifetime,
-            //  scope, unique sequence) and its XOR key; the sequence starts from the pid so
-            //  names from different processes never collide.
-            const WNF_STATE_KEY: u64 = 0x41C6_4E6D_A3BC_0074;
-            const WNF_VERSION: u64 = 1;
-            const LIFETIME_SHIFT: u32 = 4;
-            const SCOPE_SHIFT: u32 = 6;
-            const PERMANENT_SHIFT: u32 = 10;
-            const SEQUENCE_SHIFT: u32 = 11;
-            const LIFETIME_MASK: u64 = 0x3;
-            const SCOPE_MASK: u64 = 0xF;
-            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-            let out = args[0] as *mut u64;
-            if out.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let seq =
-                (u64::from(std::process::id()) << 20) | SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let name = WNF_VERSION
-                | ((args[1] & LIFETIME_MASK) << LIFETIME_SHIFT)
-                | ((args[2] & SCOPE_MASK) << SCOPE_SHIFT)
-                | (u64::from(args[3] & 0xFF != 0) << PERMANENT_SHIFT)
-                | (seq << SEQUENCE_SHIFT);
-            unsafe { ptr::write_unaligned(out, name ^ WNF_STATE_KEY) };
-            STATUS_SUCCESS
-        }
-        "NtDeleteWnfStateName" | "NtDeleteWnfStateData" => {
-            // NtDeleteWnfStateName(StateName*) / NtDeleteWnfStateData(StateName*,
-            // ExplicitScope): drop the name's data. ntoskrnl!ExpWnfDeleteStateData frees the
-            // data without touching the change stamp or notifying subscribers, so a later
-            // query sees no data and stamp 0, as for a name never written.
-            let name_ptr = args[0] as *const u64;
-            if name_ptr.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let state_name = unsafe { ptr::read_unaligned(name_ptr) };
-            with_nt(|st| st.wnf_states.remove(&state_name));
-            STATUS_SUCCESS
-        }
-        "NtSetInformationKey"
-        | "NtSubscribeWnfStateChange"
-        | "NtUnsubscribeWnfStateChange"
-        | "NtApphelpCacheControl" => STATUS_SUCCESS,
+        "NtSetInformationKey" | "NtApphelpCacheControl" => STATUS_SUCCESS,
         "NtAddAtom" | "NtAddAtomEx" => {
             let out_atom = args[2] as *mut u16;
             static NEXT_ATOM: AtomicU32 = AtomicU32::new(0xC001);
@@ -12296,7 +12183,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             status
         }
-        "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
         "NtQuerySecurityPolicy" => {
             if diag_net_on() || TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let pol = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
@@ -12451,7 +12337,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtQuerySecurityObject" | "NtSetSecurityObject" => STATUS_NOT_IMPLEMENTED,
-        "NtTraceEvent" | "NtSetWnfProcessNotificationEvent" => STATUS_SUCCESS,
+        "NtTraceEvent" => STATUS_SUCCESS,
         "NtTraceControl" => {
             // Event tracing is the kernel's (glassbone.ko, nt_etw.c): provider registration,
             // notification events, activity ids.

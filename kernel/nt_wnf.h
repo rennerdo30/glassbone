@@ -9,6 +9,25 @@
 #include <linux/types.h>
 #include "nt_abi.h"
 
+struct pid;
+struct page;
+struct gb_wnf_output {
+	struct page *pages[2];
+	unsigned int offset, count, size;
+};
+
+bool gb_wnf_pin_output(struct gb_wnf_output *out, u64 address, unsigned int size);
+void gb_wnf_release_output(struct gb_wnf_output *out, const void *data);
+
+struct gb_wnf_source {
+	u64 name, scope;
+};
+
+NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source);
+void gb_wnf_source_publish(const struct gb_wnf_source *source, u32 changes);
+void gb_wnf_source_delete(struct gb_wnf_source *source);
+void gb_wnf_process_exit(struct pid *owner);
+
 int  gb_wnf_init(void);
 void gb_wnf_exit(void);
 NTSTATUS gb_wnf_query_kernel(const u64 *state_name, u64 explicit_scope,

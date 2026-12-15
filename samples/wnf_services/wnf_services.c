@@ -220,18 +220,27 @@ int main(void)
 	st = svc_call7(s_wait1, ev_h, 0, (uint64_t)(uintptr_t)&wait_to, 0, 0, 0, 0);
 	CHECK(st == STATUS_WAIT_0, "cross-process WNF update signals subscriber event");
 
-	uint8_t desc_buf[sizeof(struct wnf_delivery_desc) + 64];
+	_Alignas(8) uint8_t desc_buf[0x1030];
 	struct wnf_delivery_desc *desc = (struct wnf_delivery_desc *)desc_buf;
 	memset(desc_buf, 0, sizeof(desc_buf));
+	st = svc_call7(s_get_sub, 0, 0, 0, 0, (uintptr_t)desc_buf, sizeof(desc_buf) - 1, 0);
+	CHECK(st == STATUS_BUFFER_TOO_SMALL, "WNF rejects a short descriptor without consuming it");
 	st = svc_call7(s_get_sub, 0, 0, 0, 0, (uint64_t)(uintptr_t)desc_buf, sizeof(desc_buf), 0);
 	CHECK(st == STATUS_SUCCESS && desc->subscription_id == sub_id &&
 	      desc->state_name == wnf_name && desc->change_stamp == 3 &&
 	      desc->state_data_offset == sizeof(*desc) &&
-	      strcmp((char *)(desc_buf + desc->state_data_offset), "from-child-proc") == 0,
+	      desc->state_data_size == sizeof("from-child-proc") &&
+	      !memcmp(desc_buf + desc->state_data_offset, "from-child-proc", sizeof("from-child-proc")),
 	      "NtGetCompleteWnfStateSubscription delivers stamp 3 + inline payload");
 
+	st = svc_call7(s_get_sub, (uintptr_t)&wnf_name, (uintptr_t)&sub_id, 1, 0xc000022dU,
+		       (uintptr_t)desc_buf, sizeof(desc_buf), 0);
+	CHECK(st == STATUS_SUCCESS && desc->subscription_id == sub_id && desc->change_stamp == 3,
+	      "STATUS_RETRY requeues the same subscription");
+	st = svc_call7(s_get_sub, (uintptr_t)&wnf_name, (uintptr_t)&sub_id, 1, 0, 0, 0, 0);
+	CHECK(st == STATUS_SUCCESS, "WNF acknowledges without retrieving another descriptor");
 	st = svc_call7(s_get_sub, 0, 0, 0, 0, (uint64_t)(uintptr_t)desc_buf, sizeof(desc_buf), 0);
-	CHECK(st == STATUS_NO_MORE_ENTRIES, "second GetComplete returns NO_MORE_ENTRIES");
+	CHECK(st == STATUS_NO_MORE_ENTRIES, "no further delivery after acknowledgement");
 
 	sz = sizeof(buf);
 	memset(buf, 0, sizeof(buf));
