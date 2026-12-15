@@ -8,6 +8,7 @@
  *   - DbgPrint with %wZ and integers
  *   - ExAllocatePool2 / ExFreePoolWithTag + KSPIN_LOCK
  *   - IoCreateDevice / IoDeleteDevice / IoCompleteRequest
+ *   - Opt-in, caller-only private memory checks via the driver's Zw imports
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -34,10 +35,23 @@ DECLSPEC_IMPORT NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT drv_obj,
 					      PDEVICE_OBJECT *out_dev);
 DECLSPEC_IMPORT void  NTAPI IoDeleteDevice(PDEVICE_OBJECT dev_obj);
 DECLSPEC_IMPORT void  NTAPI IoCompleteRequest(PIRP irp, CCHAR priority_boost);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwAllocateVirtualMemory(HANDLE process, PVOID *base,
+	ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwQueryVirtualMemory(HANDLE process, PVOID base,
+	ULONG info_class, PVOID info, SIZE_T size, PSIZE_T returned);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwWriteVirtualMemory(HANDLE process, PVOID base,
+	PVOID buffer, SIZE_T size, PSIZE_T written);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwReadVirtualMemory(HANDLE process, PVOID base,
+	PVOID buffer, SIZE_T size, PSIZE_T read);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwFreeVirtualMemory(HANDLE process, PVOID *base,
+	PSIZE_T size, ULONG type);
 
 #define FILE_DEVICE_UNKNOWN     0x00000022U
 #define IOCTL_GLASSBONE_ECHO    0x00222000U
 #define IOCTL_GLASSBONE_STATS   0x00222004U
+#define IOCTL_GLASSBONE_VM_SELFTEST 0x00222008U
+#define MEM_RELEASE             0x00008000U
+#define STATUS_MEMORY_NOT_ALLOCATED ((NTSTATUS)0xC00000A0L)
 #define HELLO_POOL_TAG          0x4F4C4C48U /* 'HLLO' */
 
 struct hello_dev_ext {
@@ -74,6 +88,84 @@ static size_t append_u64(char *dst, size_t cap, size_t pos, uint64_t v)
 	return pos;
 }
 
+/* No caller-supplied handles, sizes, addresses or data. Keep the original
+ * allocation for cleanup even when a later in/out argument is changed.
+ */
+static NTSTATUS hello_vm_selftest(void)
+{
+	HANDLE self = (HANDLE)(LONG_PTR)-1;
+	MEMORY_BASIC_INFORMATION info;
+	PVOID base = NULL, boundary, addr;
+	SIZE_T size = 4097, count = 0, zero = 0;
+	USHORT marker = 0xa55a, value = 0;
+	NTSTATUS st, cleanup;
+	const char *stage = "allocate";
+
+	st = ZwAllocateVirtualMemory(self, &base, 0, &size,
+				     MEM_RESERVE | MEM_COMMIT, NT_PAGE_READWRITE);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	if (!base || ((uintptr_t)base & 0xffff) ||
+	    (uintptr_t)base >= (1ULL << 47) || size != 8192)
+		goto release_failed;
+
+	stage = "query";
+	st = ZwQueryVirtualMemory(self, base, 0, &info, sizeof(info), &count);
+	if (!NT_SUCCESS(st) || count != sizeof(info) || info.BaseAddress != base ||
+	    info.RegionSize < size || info.Type != MEM_PRIVATE ||
+	    info.State != MEM_COMMIT || info.Protect != NT_PAGE_READWRITE)
+		goto release_failed;
+
+	/* Recommit across a page boundary. Neither byte may be zeroed by
+	 * faulting in the pages, including the first byte of the second page.
+	 */
+	boundary = (char *)base + 4095;
+	stage = "write";
+	count = 0;
+	st = ZwWriteVirtualMemory(self, boundary, &marker, sizeof(marker), &count);
+	if (!NT_SUCCESS(st) || count != sizeof(marker))
+		goto release_failed;
+	stage = "recommit";
+	addr = boundary;
+	size = sizeof(marker);
+	st = ZwAllocateVirtualMemory(self, &addr, 0, &size, MEM_COMMIT, NT_PAGE_READWRITE);
+	if (!NT_SUCCESS(st) || addr != base || size != 8192)
+		goto release_failed;
+	stage = "read";
+	count = 0;
+	st = ZwReadVirtualMemory(self, boundary, &value, sizeof(value), &count);
+	if (!NT_SUCCESS(st) || count != sizeof(value) || value != marker)
+		goto release_failed;
+
+	stage = "release";
+	addr = base;
+	st = ZwFreeVirtualMemory(self, &addr, &zero, MEM_RELEASE);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	stage = "query after release";
+	count = 0;
+	st = ZwQueryVirtualMemory(self, base, 0, &info, sizeof(info), &count);
+	if (!NT_SUCCESS(st) || count != sizeof(info) || info.State != MEM_FREE)
+		goto failed;
+	stage = "stale commit";
+	addr = base;
+	size = 1;
+	st = ZwAllocateVirtualMemory(self, &addr, 0, &size, MEM_COMMIT, NT_PAGE_READWRITE);
+	if (st == STATUS_MEMORY_NOT_ALLOCATED)
+		return STATUS_SUCCESS;
+	goto failed;
+
+release_failed:
+	if (base) {
+		cleanup = ZwFreeVirtualMemory(self, &base, &zero, MEM_RELEASE);
+		if (!NT_SUCCESS(cleanup))
+			DbgPrint("hello_drv.sys: VM cleanup failed 0x%x\n", (ULONG)cleanup);
+	}
+failed:
+	DbgPrint("hello_drv.sys: VM check failed at %s (status=0x%x)\n", stage, (ULONG)st);
+	return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
+}
+
 static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
@@ -84,6 +176,24 @@ static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 	char *sys_buf = (char *)irp->AssociatedIrp.SystemBuffer;
 	KIRQL irql;
 	uint64_t seq;
+
+	if (code == IOCTL_GLASSBONE_VM_SELFTEST) {
+		static const char pass[] = "PASS private VM";
+		NTSTATUS st;
+
+		if (in_len)
+			st = STATUS_INVALID_PARAMETER;
+		else if (!sys_buf || out_len < sizeof(pass))
+			st = STATUS_BUFFER_TOO_SMALL;
+		else
+			st = hello_vm_selftest();
+		if (NT_SUCCESS(st))
+			RtlCopyMemory(sys_buf, pass, sizeof(pass));
+		irp->IoStatus.Status = st;
+		irp->IoStatus.Information = NT_SUCCESS(st) ? sizeof(pass) : 0;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return st;
+	}
 
 	irql = KeAcquireSpinLockRaiseToDpc(&ext->lock);
 	ext->ioctl_count++;

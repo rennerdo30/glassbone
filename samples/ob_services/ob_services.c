@@ -23,6 +23,17 @@
 #define STATUS_OBJECT_NAME_COLLISION ((int32_t)0xC0000035)
 #define STATUS_NO_MORE_ENTRIES ((int32_t)0x8000001A)
 #define STATUS_INVALID_PARAMETER ((int32_t)0xC000000D)
+#define STATUS_INVALID_HANDLE ((int32_t)0xC0000008)
+#define STATUS_ACCESS_DENIED ((int32_t)0xC0000022)
+#define STATUS_ACCESS_VIOLATION ((int32_t)0xc0000005)
+#define STATUS_OBJECT_TYPE_MISMATCH ((int32_t)0xc0000024)
+#define STATUS_NOT_SUPPORTED ((int32_t)0xc00000bb)
+#define STATUS_HANDLE_NOT_CLOSABLE ((int32_t)0xc0000235)
+#define CURRENT_PROCESS UINT64_MAX
+#define CURRENT_THREAD (UINT64_MAX - 1)
+#define DUPLICATE_SAME_ATTRIBUTES 4U
+#define OBJ_PROTECT_CLOSE 1U
+#define OBJ_INHERIT 2U
 #define NAME_MAX_CHARS 128
 
 struct ustr {
@@ -112,22 +123,51 @@ static uint64_t duplicate(uint64_t h, uint32_t options, int32_t *status)
 	return duplicate_from(0, h, options, status);
 }
 
-/* A child process pulls the parent's handle `h`; true when it got a kernel handle. */
+static int32_t nt_duplicate(uint64_t source, uint64_t handle, uint64_t target,
+			    uint64_t *out, uint32_t desired, uint32_t attrs, uint32_t options)
+{
+	return service("NtDuplicateObject", source, handle, target, (uintptr_t)out,
+		       desired, attrs, options);
+}
+
+/* Pull from the parent, push the duplicate back, then close the remote copy. */
 static int child_pulls(uint64_t h, uint32_t options)
 {
 	pid_t parent = getpid(), child = fork();
 	int wstatus = 0;
 
 	if (child == 0) {
+		uint64_t cid[2] = { (uint64_t)parent << 2, 0 };
+		uint64_t process = 0, mine = 0, remote = 0;
+		struct gb_handle_op reserve = { .op = GB_HANDLE_OP_RESERVE_IN,
+						.target_pid = (uint32_t)cid[0] };
 		int32_t st;
-		uint64_t mine = duplicate_from(parent, h, options, &st);
-		int ok = st == STATUS_SUCCESS && handle_kind(mine) == GB_HANDLE_KIND_KERNEL;
 
-		/* closed here, not by the process teardown, so the name's lifetime stays exact */
-		_exit(ok && close_handle(mine) ? 0 : 1);
+		/* The numeric ABI cannot bypass the process-handle requirement. */
+		if (duplicate_from(parent, h, options, &st) || st != STATUS_ACCESS_DENIED ||
+		    ioctl(g_fd, GLASSBONE_IOC_HANDLE, &reserve) || reserve.nt_status != STATUS_ACCESS_DENIED)
+			_exit(1);
+		if (service("NtOpenProcess", (uintptr_t)&process, 0x40, 0, (uintptr_t)cid, 0, 0, 0))
+			_exit(2);
+		if (nt_duplicate(process, CURRENT_PROCESS, CURRENT_PROCESS, &mine, 0, 0,
+				 GB_DUPLICATE_SAME_ACCESS) != STATUS_INVALID_HANDLE)
+			_exit(3);
+		if (options & GB_DUPLICATE_CLOSE_SOURCE)
+			st = nt_duplicate(process, h, CURRENT_PROCESS, &mine, 0, 0, options);
+		else
+			mine = duplicate_from(parent, h, options, &st);
+		if (st || handle_kind(mine) != GB_HANDLE_KIND_KERNEL)
+			_exit(4);
+		if (nt_duplicate(CURRENT_PROCESS, mine, process, &remote, 0, 0,
+				 GB_DUPLICATE_SAME_ACCESS) || !remote ||
+		    nt_duplicate(process, remote, 0, NULL, 0, 0, GB_DUPLICATE_CLOSE_SOURCE))
+			_exit(5);
+		_exit(close_handle(mine) && close_handle(process) ? 0 : 6);
 	}
 	if (child < 0 || waitpid(child, &wstatus, 0) != child)
 		return 0;
+	if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus))
+		fprintf(stderr, "duplicate child %ld exit %#x\n", (long)child, wstatus);
 	return WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
 }
 
@@ -147,6 +187,143 @@ static int32_t flags_for(uint64_t h, int set, uint8_t *flags)
 {
 	return service(set ? "NtSetInformationObject" : "NtQueryObject",
 			   h, 4, (uintptr_t)flags, 2, 0, 0, 0);
+}
+
+static int32_t basic_info(uint64_t h, uint32_t *info)
+{
+	return service("NtQueryObject", h, 0, (uintptr_t)info, 14 * sizeof(*info), 0, 0, 0);
+}
+
+static void test_native_duplicate(uint64_t dir)
+{
+	struct gb_handle_op loader = { .op = GB_HANDLE_OP_RESERVE };
+	const uint32_t same = GB_DUPLICATE_SAME_ACCESS, move = same | GB_DUPLICATE_CLOSE_SOURCE;
+	const uint32_t both = OBJ_PROTECT_CLOSE | OBJ_INHERIT;
+	const uint64_t current = CURRENT_PROCESS;
+	uint64_t source = 0, target = 0, restricted = 0, first = 0, second = 0;
+	uint64_t thread = 0, output = 0;
+	uint32_t before[14], after[14];
+	uint8_t flags[2] = { 0 }, clear[2] = { 0 };
+
+	check(!nt_duplicate(current, CURRENT_PROCESS, current, &source, 0x40, 0, 0) &&
+	      !nt_duplicate(source, CURRENT_PROCESS, current, &target, 0x40, 0, 0) &&
+	      !nt_duplicate(current, CURRENT_PROCESS, current, &restricted, 0x1000, 0, 0) &&
+	      !basic_info(source, before) && before[1] == 0x40,
+	      "NtDuplicateObject converts the caller process pseudo handle into a real grant");
+	check(nt_duplicate(restricted, dir, current, &output, 0, 0, same) == STATUS_ACCESS_DENIED &&
+	      nt_duplicate(current, dir, restricted, &output, 0, 0, same) == STATUS_ACCESS_DENIED &&
+	      !output, "both process handles require PROCESS_DUP_HANDLE, even for the caller");
+	check(nt_duplicate(UINT64_C(0x300000), dir, current, &output, 0, 0, same) == STATUS_INVALID_HANDLE &&
+	      nt_duplicate(current, dir, UINT64_C(0x300000), &output, 0, 0, same) == STATUS_INVALID_HANDLE &&
+	      nt_duplicate(dir, dir, current, &output, 0, 0, same) == STATUS_OBJECT_TYPE_MISMATCH &&
+	      nt_duplicate(0, dir, current, &output, 0, 0, same) == STATUS_INVALID_HANDLE &&
+	      nt_duplicate(current, dir, 0, &output, 0, 0, same) == STATUS_INVALID_PARAMETER &&
+	      !output, "invalid and wrong-type process handles never resolve to self");
+	check(nt_duplicate(current, 0xffffffff80000004ULL, current, &output, 0, 0, same) ==
+		      STATUS_INVALID_HANDLE &&
+	      nt_duplicate(current, dir, current, &output, 0, 0x200, same) == STATUS_INVALID_PARAMETER &&
+	      nt_duplicate(current, dir, current, &output, 0, 0, 8) == STATUS_INVALID_PARAMETER &&
+	      !output, "reject kernel handles, kernel-only attributes and invalid options");
+	/* Current session startup moves a read/write handle to an inheritable
+	 * read-only one with Options=9. The extended form grants no extra rights.
+	 */
+	check(!nt_duplicate(current, dir, current, &first, 0, 0, same) &&
+		  !nt_duplicate(current, first, current, &second, 4, OBJ_INHERIT, 9) &&
+		  handle_kind(first) == GB_HANDLE_KIND_NONE && !basic_info(second, after) &&
+		  after[1] == 4 && !flags_for(second, 0, flags) && flags[0] && !flags[1] &&
+		  close_handle(second), "extended move closes its source and preserves the reduced grant");
+	check(!nt_duplicate(current, CURRENT_THREAD, current, &first, 0x40, 0, 0) &&
+		  nt_duplicate(current, first, current, &output, 2, OBJ_INHERIT, 9) == STATUS_ACCESS_DENIED &&
+		  !output && handle_kind(first) == GB_HANDLE_KIND_NONE,
+		  "extended move cannot add suspend rights");
+	check(!nt_duplicate(source, dir | 3, target, &first, 0, both, same) &&
+	      !flags_for(first, 0, flags) && flags[0] && flags[1] &&
+	      !nt_duplicate(source, first, target, &second, 0, 0, same | DUPLICATE_SAME_ATTRIBUTES) &&
+	      !flags_for(second, 0, flags) && flags[0] && flags[1],
+	      "tagged source, explicit attributes and SAME_ATTRIBUTES preserve both flags");
+	check(nt_duplicate(current, first, target, &output, 0, 0, move) == STATUS_HANDLE_NOT_CLOSABLE &&
+	      !output && !close_handle(first) && !close_handle(second) &&
+	      !flags_for(first, 1, clear) && !flags_for(second, 1, clear) &&
+	      !nt_duplicate(source, first, 0, NULL, 0, 0, GB_DUPLICATE_CLOSE_SOURCE) &&
+	      handle_kind(first) == GB_HANDLE_KIND_NONE && close_handle(second),
+	      "protected moves fail without publishing and close-only requests allocate nothing");
+	check(!basic_info(dir, before) &&
+	      nt_duplicate(current, dir, current, (uint64_t *)(uintptr_t)1, 0, both, same) ==
+		      STATUS_ACCESS_VIOLATION &&
+	      !basic_info(dir, after) && before[2] == after[2],
+	      "an invalid result pointer rolls back even a protected destination");
+	check(!nt_duplicate(current, dir, target, &first, 0, 0, same) &&
+	      nt_duplicate(current, first, target, (uint64_t *)(uintptr_t)1, 0, both, move) ==
+		      STATUS_ACCESS_VIOLATION &&
+	      handle_kind(first) == GB_HANDLE_KIND_NONE &&
+	      !basic_info(dir, after) && before[2] == after[2],
+	      "on output fault CLOSE_SOURCE still closes and no target handle leaks");
+	check(!nt_duplicate(current, CURRENT_THREAD, current, &thread, 2, 0, 0) &&
+	      !basic_info(thread, before) && before[1] == 0x1002 &&
+	      nt_duplicate(current, thread, target, &output, 0x10, 0, GB_DUPLICATE_CLOSE_SOURCE) ==
+		      STATUS_ACCESS_DENIED &&
+	      handle_kind(thread) == GB_HANDLE_KIND_NONE && !output,
+	      "native thread duplicates honor implied grants and close on a denied upgrade");
+	check(!ioctl(g_fd, GLASSBONE_IOC_HANDLE, &loader) && !loader.nt_status &&
+	      nt_duplicate(source, loader.handle, target, &output, 0, 0, same) == STATUS_NOT_SUPPORTED &&
+	      nt_duplicate(source, loader.handle, restricted, &output, 0, 0, same) == STATUS_ACCESS_DENIED &&
+	      !output && close_handle(loader.handle) &&
+	      nt_duplicate(source, loader.handle, target, &output, 0, 0, same) == STATUS_INVALID_HANDLE,
+	      "only an authorized live loader reservation requests descriptor transfer");
+	check(close_handle(restricted) && close_handle(source) && close_handle(target),
+	      "NtDuplicateObject endpoint grants remain independently closable");
+}
+
+static int duplicate_grant(uint64_t source, uint32_t access, uint32_t options,
+			   int32_t expected_status, uint32_t expected_access)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_DUPLICATE, .handle = source,
+				   .access = access, .options = options };
+	uint32_t basic[14] = { 0 };
+
+	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) ||
+	    op.kind != GB_HANDLE_KIND_KERNEL || op.nt_status != expected_status)
+		return 0;
+	if (op.nt_status)
+		return handle_kind(source) == GB_HANDLE_KIND_KERNEL;
+	return !service("NtQueryObject", op.handle, 0, (uintptr_t)basic, sizeof(basic), 0, 0, 0) &&
+	       basic[1] == expected_access && close_handle(op.handle);
+}
+
+static void test_duplicate_grants(void)
+{
+	uint64_t pid = (uint64_t)getpid() << 2;
+	uint64_t cid[2] = { pid, pid }; /* Single-threaded sample, PID == TID */
+	uint64_t thread = 0, process = 0, token = 0;
+
+	check(!service("NtOpenThread", (uintptr_t)&thread, 0x62, 0, (uintptr_t)cid, 0, 0, 0),
+	      "open a thread with only query, set and suspend/resume");
+	check(duplicate_grant(thread, 0x1c00, 0, STATUS_SUCCESS, 0x1c00),
+	      "thread duplication permits implied resume, query-limited and set-limited");
+	check(duplicate_grant(thread, 0x10, 0, STATUS_ACCESS_DENIED, 0) &&
+	      duplicate_grant(thread, 0x10000000, 0, STATUS_ACCESS_DENIED, 0),
+	      "thread duplication cannot add SET_CONTEXT or GENERIC_ALL");
+	check(duplicate_grant(thread, 0x10, GB_DUPLICATE_SAME_ACCESS, STATUS_SUCCESS, 0x1c62) &&
+	      duplicate_grant(thread, 0x02000000, 0, STATUS_SUCCESS, 0x1c62) &&
+	      duplicate_grant(thread, 0x02000010, 0, STATUS_ACCESS_DENIED, 0),
+	      "SAME_ACCESS ignores desired rights and MAXIMUM_ALLOWED stays within the grant");
+	check(duplicate_grant(thread, 0, 0, STATUS_SUCCESS, 0),
+	      "zero desired access stays empty");
+	cid[1] = 0;
+	check(!service("NtOpenProcess", (uintptr_t)&process, 0x600, 0, (uintptr_t)cid, 0, 0, 0),
+	      "open a process with query and set information");
+	check(duplicate_grant(process, 0x3000, 0, STATUS_SUCCESS, 0x3000) &&
+	      duplicate_grant(process, 0x20, 0, STATUS_ACCESS_DENIED, 0) &&
+	      duplicate_grant(process, 0x80000000, 0, STATUS_ACCESS_DENIED, 0),
+	      "process duplication includes limited rights and rejects VM_WRITE and excess generic read");
+	check(!service("NtOpenProcessToken", UINT64_MAX, 0x20008, (uintptr_t)&token, 0, 0, 0, 0),
+	      "open the current process token with TOKEN_READ");
+	check(duplicate_grant(token, 0x80000000, 0, STATUS_SUCCESS, 0x20008) &&
+	      duplicate_grant(token, 8, 0, STATUS_SUCCESS, 8) &&
+	      duplicate_grant(token, 0x20, 0, STATUS_ACCESS_DENIED, 0),
+	      "token duplication maps generic read and cannot add ADJUST_PRIVILEGES");
+	check(close_handle(token) && close_handle(process) && close_handle(thread),
+	      "denied duplicates leave the source handles usable");
 }
 
 static int inherit_child(uint64_t first, uint64_t second, uint64_t hidden, int explicit)
@@ -192,11 +369,75 @@ static int inherit_child(uint64_t first, uint64_t second, uint64_t hidden, int e
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static int inherit_validation(uint64_t first, uint64_t hidden, uint64_t reserve,
+			      uint64_t private_reserve, uint64_t closed)
+{
+	pid_t child = fork();
+	int status = 0;
+
+	if (child == 0) {
+		uint64_t bad[] = { hidden, private_reserve, closed, 0x300000, UINT64_MAX,
+				   0xffffffff80000004ULL };
+		uint64_t selection[] = { first | 2, reserve, 0 };
+		struct gb_handle_op op = {
+			.op = GB_HANDLE_OP_INHERIT, .handle = (uintptr_t)selection, .options = 3,
+		};
+		struct gb_handle_op claim = {
+			.op = GB_HANDLE_OP_RESERVE, .handle = reserve, .attributes = OBJ_INHERIT,
+		};
+		uint8_t clear[2] = { 0 };
+		unsigned int i;
+		int own = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
+
+		/* A fresh descriptor belongs to the child, not to its parent. */
+		selection[2] = first;
+		if (own < 0 || ioctl(own, GLASSBONE_IOC_HANDLE, &op) ||
+		    op.nt_status != STATUS_ACCESS_DENIED)
+			_exit(1);
+		close(own);
+		op.source_pid = (uint32_t)getppid() << 2;
+		if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status != STATUS_INVALID_PARAMETER)
+			_exit(2);
+		op.source_pid = 0;
+		for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			selection[2] = bad[i];
+			if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) ||
+			    op.nt_status != STATUS_INVALID_HANDLE || op.kind ||
+			    handle_kind(first) != GB_HANDLE_KIND_NONE ||
+			    handle_kind(reserve) != GB_HANDLE_KIND_NONE)
+				_exit(3 + (int)i);
+		}
+		/* Two aliases of one kernel slot select it once. The verified
+		 * reserve stays empty until the child restores its descriptor.
+		 */
+		selection[2] = first;
+		if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status || op.kind != 1 ||
+		    handle_kind(first) != GB_HANDLE_KIND_KERNEL ||
+		    handle_kind(reserve) != GB_HANDLE_KIND_NONE)
+			_exit(10);
+		if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &claim) || claim.nt_status ||
+		    claim.handle != reserve || handle_kind(reserve) != GB_HANDLE_KIND_GBEXEC)
+			_exit(11);
+		if (flags_for(first, 1, clear) || !close_handle(first) || !close_handle(reserve))
+			_exit(12);
+		_exit(0);
+	}
+	if (child < 0 || waitpid(child, &status, 0) != child)
+		return 0;
+	if (!WIFEXITED(status) || WEXITSTATUS(status))
+		fprintf(stderr, "inheritance validation child %ld exit %#x\n", (long)child, status);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static void test_inheritance(uint64_t first, uint64_t second)
 {
 	uint64_t hidden = 0;
 	uint8_t both[2] = { 1, 1 }, inherit[2] = { 1, 0 }, clear[2] = { 0 };
 	struct gb_handle_op self = { .op = GB_HANDLE_OP_INHERIT };
+	struct gb_handle_op marked = { .op = GB_HANDLE_OP_RESERVE, .attributes = OBJ_INHERIT };
+	struct gb_handle_op unmarked = { .op = GB_HANDLE_OP_RESERVE };
+	struct gb_handle_op stale = { .op = GB_HANDLE_OP_RESERVE, .attributes = OBJ_INHERIT };
+	uint32_t basic[14] = { 0 };
 
 	check(!create_dir("\\GbTestPrivate", 0, &hidden), "unmarked object for inheritance");
 	check(!ioctl(g_fd, GLASSBONE_IOC_HANDLE, &self) && self.nt_status < 0,
@@ -207,6 +448,17 @@ static void test_inheritance(uint64_t first, uint64_t second)
 		  "child keeps inheritable slots, rights and flags, excluding private handles");
 	check(inherit_child(first, second, hidden, 1),
 		  "explicit inheritance list narrows the set of handles");
+	check(!ioctl(g_fd, GLASSBONE_IOC_HANDLE, &marked) && !marked.nt_status &&
+	      !ioctl(g_fd, GLASSBONE_IOC_HANDLE, &unmarked) && !unmarked.nt_status &&
+	      !ioctl(g_fd, GLASSBONE_IOC_HANDLE, &stale) && !stale.nt_status &&
+	      close_handle(stale.handle), "reserve marked, private and closed loader slots");
+	check(inherit_validation(first, hidden, marked.handle, unmarked.handle, stale.handle),
+	      "invalid lists transfer nothing and a valid retry leaves the loader slot available");
+	check(!service("NtQueryObject", marked.handle, 0, (uintptr_t)basic, sizeof(basic), 0, 0, 0) &&
+	      basic[2] >= 2 && basic[2] < 0x80000000U,
+	      "reservation counts remain balanced across child restoration and close");
+	check(close_handle(marked.handle) && close_handle(unmarked.handle),
+	      "child claims leave the parent's reservations intact");
 	check(!close_handle(first) && !flags_for(first, 1, clear) &&
 		  !flags_for(second, 1, clear) && close_handle(hidden),
 		  "child changes leave the parent handle flags and lifetime intact");
@@ -246,6 +498,8 @@ int main(void)
 	st = create_dir("Child", dir | 1, &sub);
 	check(st == STATUS_SUCCESS, "a name relative to a directory handle");
 
+	test_duplicate_grants();
+	test_native_duplicate(dir);
 	test_inheritance(dir, sub);
 	copy = duplicate(dir | 2, GB_DUPLICATE_SAME_ACCESS, &st);
 	check(st == STATUS_SUCCESS && copy >= 0x20000 && copy != dir &&

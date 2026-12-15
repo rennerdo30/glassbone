@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Initial process identity travels across fork/exec in a single-use file.
+ * The creator resolves token handles and checks privileges in its own context.
+ * Only a direct child can consume the file, before its first image notification.
+ */
+#include <linux/anon_inodes.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/module.h>
+#include <linux/pid.h>
+#include <linux/refcount.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include "../include/glassbone_uapi.h"
+#include "nt_child.h"
+#include "nt_ps.h"
+#include "nt_se.h"
+
+#define GB_PROCESS_CREATE_SESSION 0x80U
+
+/* The win32k host supports one slot per bit of its session mask. A session
+ * outlives its creator while any process or unconsumed creation holds it.
+ * Host bootstrap processes have no slot until NT actually requests one.
+ */
+struct gb_child_session {
+	refcount_t refs;
+	u32 id;
+};
+static DEFINE_SPINLOCK(gb_session_lock);
+static struct gb_child_session *sessions[BITS_PER_LONG];
+
+void gb_child_session_get(struct gb_child_session *s)
+{
+	if (s)
+		refcount_inc(&s->refs);
+}
+
+void gb_child_session_put(struct gb_child_session *s)
+{
+	unsigned long flags;
+
+	if (!s || !refcount_dec_and_test(&s->refs))
+		return;
+	spin_lock_irqsave(&gb_session_lock, flags);
+	sessions[s->id] = NULL;
+	spin_unlock_irqrestore(&gb_session_lock, flags);
+	kfree(s);
+}
+
+static struct gb_child_session *gb_session_acquire(u32 id, bool create)
+{
+	struct gb_child_session *s;
+	unsigned long flags;
+
+	if (!create) {
+		spin_lock_irqsave(&gb_session_lock, flags);
+		s = id < ARRAY_SIZE(sessions) ? sessions[id] : NULL;
+		if (s && !refcount_inc_not_zero(&s->refs))
+			s = NULL;
+		spin_unlock_irqrestore(&gb_session_lock, flags);
+		return s;
+	}
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return NULL;
+	refcount_set(&s->refs, 1);
+	spin_lock_irqsave(&gb_session_lock, flags);
+	for (id = 0; id < ARRAY_SIZE(sessions); id++)
+		if (!sessions[id]) {
+			s->id = id;
+			sessions[id] = s;
+			break;
+		}
+	spin_unlock_irqrestore(&gb_session_lock, flags);
+	if (id == ARRAY_SIZE(sessions)) {
+		kfree(s);
+		return NULL;
+	}
+	return s;
+}
+
+struct gb_child_identity {
+	struct pid *parent;
+	struct gb_child_session *session;
+	PVOID token;
+	u32 sid;
+	atomic_t claimed;
+};
+
+static void gb_child_free(struct gb_child_identity *c)
+{
+	gb_child_session_put(c->session);
+	if (c->token)
+		gb_se_dereference_token(c->token);
+	put_pid(c->parent);
+	kfree(c);
+}
+
+static int gb_child_release(struct inode *inode, struct file *file)
+{
+	gb_child_free(file->private_data);
+	return 0;
+}
+
+static const struct file_operations gb_child_ops = {
+	.owner = THIS_MODULE,
+	.release = gb_child_release,
+};
+
+struct file *gb_child_prepare(struct gb_handle_op *op)
+{
+	struct gb_child_identity *c;
+	struct file *file;
+	PEPROCESS proc = gb_ps_current_process();
+	bool create = op->options & GB_PROCESS_CREATE_SESSION;
+	char name[GLASSBONE_MAX_WIN_PATH];
+
+	op->nt_status = STATUS_ACCESS_DENIED;
+	if (!proc || !gb_nt_registered_image(current, name, sizeof(name)))
+		return NULL;
+	if (create && !gb_se_single_privilege_check(10, UserMode)) {
+		op->nt_status = STATUS_PRIVILEGE_NOT_HELD;
+		return NULL;
+	}
+	op->nt_status = STATUS_INSUFFICIENT_RESOURCES;
+	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return NULL;
+	c->parent = get_pid(task_tgid(current));
+	if (create) {
+		c->session = gb_session_acquire(0, true);
+		if (!c->session)
+			goto fail;
+	}
+	c->sid = create ? c->session->id : U32_MAX;
+	op->nt_status = gb_se_prepare_child_token(proc, (HANDLE)(uintptr_t)op->handle,
+						   &c->sid, &c->token);
+	if (!NT_SUCCESS(op->nt_status))
+		goto fail;
+	if (c->sid > GB_PROC_SESSION_MASK) {
+		op->nt_status = STATUS_INVALID_PARAMETER;
+		goto fail;
+	}
+	if (!create) {
+		c->session = gb_ps_get_child_session(proc);
+		if (c->session && c->session->id != c->sid) {
+			gb_child_session_put(c->session);
+			c->session = NULL;
+		}
+		if (!c->session)
+			c->session = gb_session_acquire(c->sid, false);
+	}
+	file = anon_inode_getfile("[glassbone-child]", &gb_child_ops, c, O_RDONLY);
+	if (!IS_ERR(file))
+		return file;
+	op->nt_status = STATUS_INSUFFICIENT_RESOURCES;
+fail:
+	gb_child_free(c);
+	return NULL;
+}
+
+void gb_child_adopt(struct gb_handle_op *op)
+{
+	struct gb_child_identity *c;
+	struct file *file;
+	PEPROCESS proc;
+	bool direct;
+	char name[GLASSBONE_MAX_WIN_PATH];
+
+	op->nt_status = STATUS_INVALID_HANDLE;
+	if (op->handle > INT_MAX)
+		return;
+	file = fget((int)op->handle);
+	if (!file)
+		return;
+	if (file->f_op != &gb_child_ops)
+		goto done;
+	c = file->private_data;
+	rcu_read_lock();
+	direct = task_tgid(rcu_dereference(current->real_parent)) == c->parent;
+	rcu_read_unlock();
+	op->nt_status = STATUS_ACCESS_DENIED;
+	if (!direct || !thread_group_leader(current) ||
+		gb_nt_registered_image(current, name, sizeof(name)) ||
+		atomic_cmpxchg(&c->claimed, 0, 1))
+		goto done;
+	proc = gb_ps_current_process();
+	op->nt_status = proc ? gb_ps_set_primary_token_session(proc, c->token, c->sid)
+				 : STATUS_INSUFFICIENT_RESOURCES;
+	if (NT_SUCCESS(op->nt_status)) {
+		gb_ps_set_child_session(proc, c->session);
+		op->kind = c->sid;
+	}
+done:
+	fput(file);
+}

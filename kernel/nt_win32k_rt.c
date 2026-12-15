@@ -287,14 +287,19 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 			return st;
 		mutex_lock(&gb_w32_gui_conv_lock);
 		if (!gb_ps_process_w32_callout_done(proc)) {
+			w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
+			w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
 			st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
 			if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
 				pr_info("glassbone: W32 ProcessCallout(create, pid=%u) -> 0x%08x (w32p=%px)\n",
 					(u32)(uintptr_t)gb_ps_process_id(proc), (u32)st,
 					READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)));
 			if (!NT_SUCCESS(st)) {
-				WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
-				WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
+				/* CSRSS can have connected the client before its first syscall. */
+				if (!w32t)
+					WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+				if (!w32p)
+					WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
 				mutex_unlock(&gb_w32_gui_conv_lock);
 				return st;
 			}
@@ -718,6 +723,16 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 	 * identity so win32k can suspend mid-call on KeUserModeCallback and
 	 * resume on NtCallbackReturn (supporting arbitrary nested W32 calls).
 	 */
+	if (unlikely(gb_trace_session)) {
+		PEPROCESS proc = gb_ps_current_process();
+
+		if (proc && !gb_ps_process_w32_callout_done(proc))
+			pr_info_ratelimited("glassbone[session]: GUI entry pid=%d cid=%u sid=%u ssn=0x%x worker=%u w32p=%u\n",
+				task_tgid_vnr(current), (u32)(uintptr_t)gb_ps_process_id(proc),
+				gb_ps_process_session_id(proc), req->ssn,
+				!!(req->cb_buf_ptr && req->cb_buf_cap && current->mm),
+				!!READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)));
+	}
 	if (req->cb_buf_ptr && req->cb_buf_cap > 0 && current->mm) {
 		PETHREAD thr = gb_ps_current_thread();
 		struct gb_w32_worker *w;

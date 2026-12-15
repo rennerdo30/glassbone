@@ -9,6 +9,7 @@
 #include <linux/spinlock.h>
 #include <linux/atomic.h>
 #include <linux/sched.h>
+#include <linux/pid.h>
 
 #include "nt_abi.h"
 #include "nt_exports.h"
@@ -112,6 +113,10 @@ static NTSTATUS NTAPI ps_PsSetProcessWin32Process(PEPROCESS process, PVOID win32
 		st = STATUS_UNSUCCESSFUL;
 	}
 	spin_unlock_irqrestore(&gb_ps_win32_lock, flags);
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[session]: set W32PROCESS caller=%d cid=%u sid=%u present=%u status=0x%08x\n",
+			task_tgid_vnr(current), (u32)(uintptr_t)gb_ps_process_id(process),
+			gb_ps_process_session_id(process), !!win32_process, (u32)st);
 	return st;
 }
 

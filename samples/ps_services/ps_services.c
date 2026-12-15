@@ -5,6 +5,7 @@
  *   - NtOpenProcess / NtOpenThread (self, child process, worker thread, invalid CID)
  *   - NtOpenProcessToken / NtOpenThreadToken / NtSetInformationThread(Impersonation) via real handles
  *   - NtQueryInformationProcess (Basic, Times, HandleCount, Session, Cookie, Debug*, ImageFileName*)
+ *   - ProcessPriorityClassEx and legacy priority state, access masks and thread inheritance
  *   - NtQueryInformationThread / NtSetInformationThread (Basic, Times, StartAddr, IsTerminated, Name)
  *   - NtReadVirtualMemory / NtWriteVirtualMemory across processes + access checks
  *   - NtWaitForSingleObject on real kernel Thread & Process handles (woken on exit)
@@ -16,11 +17,13 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -34,6 +37,11 @@
 #define STATUS_PENDING          ((int32_t)0x00000103)
 #define STATUS_NO_MORE_ENTRIES  ((int32_t)0x8000001A)
 #define STATUS_INVALID_CID      ((int32_t)0xC000000B)
+#define STATUS_INVALID_CLASS    ((int32_t)0xC0000003)
+#define STATUS_LENGTH_MISMATCH  ((int32_t)0xC0000004)
+#define STATUS_ACCESS_VIOLATION ((int32_t)0xC0000005)
+#define STATUS_INVALID_PARAMETER ((int32_t)0xC000000D)
+#define STATUS_PRIVILEGE_NOT_HELD ((int32_t)0xC0000061)
 #define STATUS_ACCESS_DENIED    ((int32_t)0xC0000022)
 #define STATUS_NO_TOKEN         ((int32_t)0xC000007C)
 #define STATUS_PORT_NOT_SET     ((int32_t)0xC0000353)
@@ -45,6 +53,9 @@
 #define PROCESS_VM_READ         0x0010U
 #define PROCESS_VM_WRITE        0x0020U
 #define PROCESS_QUERY_INFO      0x0400U
+#define PROCESS_SET_INFO        0x0200U
+#define PROCESS_QUERY_LIMITED   0x1000U
+#define PROCESS_SET_LIMITED     0x2000U
 #define SYNCHRONIZE             0x00100000U
 #define PROCESS_ALL_ACCESS      0x001FFFFFU
 #define THREAD_ALL_ACCESS       0x001FFFFFU
@@ -162,6 +173,131 @@ static void close_handle(uint64_t h)
 	op.op = GB_HANDLE_OP_CLOSE;
 	op.handle = h;
 	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
+}
+
+struct priority_ex {
+	uint16_t valid;
+	uint8_t priority_class;
+	uint8_t foreground;
+};
+
+struct inherited_priority {
+	int32_t query, status;
+	struct thread_basic_info info;
+};
+
+static void *read_inherited_priority(void *arg)
+{
+	struct inherited_priority *p = arg;
+
+	p->status = svc_call(p->query, CURRENT_THREAD, 0, (uintptr_t)&p->info, sizeof(p->info), 0, 0);
+	return NULL;
+}
+
+static int priority_matches(int32_t query, uint64_t handle, uint8_t foreground, uint8_t priority_class)
+{
+	uint8_t pc[2] = { 0xff, 0xff };
+	uint32_t actual = 0;
+
+	return svc_call(query, handle, 18, (uintptr_t)pc, sizeof(pc), (uintptr_t)&actual, 0) == 0 &&
+	       actual == sizeof(pc) && pc[0] == foreground && pc[1] == priority_class;
+}
+
+static int base_matches(int32_t qp, int32_t qt, int32_t process_base, int32_t thread_base)
+{
+	struct process_basic_info process = { 0 };
+	struct thread_basic_info thread = { 0 };
+
+	return svc_call(qp, CURRENT_PROCESS, 0, (uintptr_t)&process, sizeof(process), 0, 0) == 0 &&
+	       svc_call(qt, CURRENT_THREAD, 0, (uintptr_t)&thread, sizeof(thread), 0, 0) == 0 &&
+	       process.base_priority == process_base && thread.base_priority == thread_base &&
+	       thread.priority == thread_base;
+}
+
+/* Ordinary user token with SeIncreaseBasePriorityPrivilege disabled. */
+static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32_t set_thread,
+			    int32_t query_thread, const struct client_id *cid)
+{
+	uint64_t read = 0, write = 0, limited = 0;
+	struct priority_ex ex = { 3, 5, 1 };
+	struct inherited_priority inherited = { .query = query_thread };
+	int nice_before = getpriority(PRIO_PROCESS, 0), policy = sched_getscheduler(0);
+	int32_t delta = 3, raw_base = 12;
+	uint8_t normal[] = { 0, 2 }, idle[] = { 1, 1 }, realtime[] = { 0, 4 }, foreground = 0;
+	pthread_t worker;
+	int created;
+
+	CHECK(svc_call(open_proc, (uintptr_t)&read, PROCESS_QUERY_LIMITED, 0, (uintptr_t)cid, 0, 0) == 0,
+	      "priority read handle");
+	CHECK(svc_call(open_proc, (uintptr_t)&write, PROCESS_SET_INFO, 0, (uintptr_t)cid, 0, 0) == 0,
+	      "priority set handle");
+	CHECK(svc_call(open_proc, (uintptr_t)&limited, PROCESS_SET_LIMITED, 0, (uintptr_t)cid, 0, 0) == 0,
+	      "limited foreground handle");
+	CHECK(priority_matches(query, read, 0, 2), "default priority class is normal");
+	CHECK(svc_call(query, write, 18, (uintptr_t)normal, 2, 0, 0) == STATUS_ACCESS_DENIED,
+	      "priority class query requires query access");
+	CHECK(svc_call(query, read, 108, (uintptr_t)&ex, sizeof(ex), 0, 0) == STATUS_INVALID_CLASS,
+	      "priority class Ex is set-only");
+	CHECK(svc_call(set, read, 108, (uintptr_t)&ex, sizeof(ex), 0, 0) == STATUS_ACCESS_DENIED &&
+	      svc_call(set, limited, 108, (uintptr_t)&ex, sizeof(ex), 0, 0) == STATUS_ACCESS_DENIED &&
+	      svc_call(set, read, 18, (uintptr_t)normal, 2, 0, 0) == STATUS_ACCESS_DENIED &&
+	      svc_call(set, read, 25, (uintptr_t)&foreground, 1, 0, 0) == STATUS_ACCESS_DENIED &&
+	      svc_call(set, read, 5, (uintptr_t)&raw_base, 4, 0, 0) == STATUS_ACCESS_DENIED,
+	      "priority set grants enforced through every process entry point");
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 3, 0, 0) == STATUS_LENGTH_MISMATCH &&
+	      svc_call(set, write, 108, (uintptr_t)&ex, 5, 0, 0) == STATUS_LENGTH_MISMATCH &&
+	      svc_call(set, write, 108, 0, 4, 0, 0) == STATUS_ACCESS_VIOLATION,
+	      "priority Ex requires a readable four-byte payload");
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
+	      priority_matches(query, read, 1, 5) && base_matches(query, query_thread, 6, 6),
+	      "priority Ex applies both fields and process and thread bases");
+	CHECK(svc_call(set_thread, CURRENT_THREAD, 3, (uintptr_t)&delta, 4, 0, 0) == 0 &&
+	      base_matches(query, query_thread, 6, 9), "thread increment uses the active process base");
+	ex = (struct priority_ex){ 2, 3, 0 };
+	CHECK(svc_call(set, CURRENT_PROCESS, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
+	      priority_matches(query, read, 1, 3) && base_matches(query, query_thread, 13, 15),
+	      "class-only update keeps foreground and clips a thread increment at 15");
+	ex = (struct priority_ex){ 2, 6, 0 };
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
+	      priority_matches(query, read, 1, 6) && base_matches(query, query_thread, 10, 13),
+	      "above-normal class restores the original thread increment");
+	created = pthread_create(&worker, NULL, read_inherited_priority, &inherited);
+	CHECK(created == 0 && pthread_join(worker, NULL) == 0 && inherited.status == 0 &&
+	      inherited.info.base_priority == 10 && inherited.info.priority == 10,
+	      "a fresh thread inherits the process base without another thread's increment");
+	CHECK(svc_call(set, limited, 25, (uintptr_t)&foreground, 1, 0, 0) == 0 &&
+	      priority_matches(query, read, 0, 6), "limited foreground update leaves class untouched");
+	ex = (struct priority_ex){ 1, 4, 1 };
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
+	      priority_matches(query, read, 1, 6), "foreground-only update ignores realtime class byte");
+	ex = (struct priority_ex){ 3, 4, 0 };
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == STATUS_PRIVILEGE_NOT_HELD &&
+	      svc_call(set, write, 18, (uintptr_t)realtime, 2, 0, 0) == STATUS_PRIVILEGE_NOT_HELD &&
+	      svc_call(set, write, 5, (uintptr_t)&raw_base, 4, 0, 0) == STATUS_PRIVILEGE_NOT_HELD,
+	      "realtime class and direct base raises check the effective NT privilege");
+	ex = (struct priority_ex){ 3, 7, 0 };
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == STATUS_INVALID_PARAMETER,
+	      "out-of-range priority class rejected");
+	ex = (struct priority_ex){ 5, 2, 0 };
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == STATUS_INVALID_PARAMETER,
+	      "reserved priority flags rejected");
+	ex.valid = 0;
+	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == STATUS_INVALID_PARAMETER &&
+	      priority_matches(query, read, 1, 6) && base_matches(query, query_thread, 10, 13),
+	      "failed priority requests leave all state untouched");
+	CHECK(svc_call(set, write, 18, (uintptr_t)idle, 2, 0, 0) == 0 &&
+	      priority_matches(query, read, 1, 1) && base_matches(query, query_thread, 4, 7),
+	      "legacy idle class preserves the thread increment");
+	delta = 0;
+	CHECK(svc_call(set_thread, CURRENT_THREAD, 3, (uintptr_t)&delta, 4, 0, 0) == 0 &&
+	      svc_call(set, write, 18, (uintptr_t)normal, 2, 0, 0) == 0 &&
+	      priority_matches(query, read, 0, 2) && base_matches(query, query_thread, 8, 8),
+	      "legacy setter and Ex state agree on restoration");
+	CHECK(getpriority(PRIO_PROCESS, 0) == nice_before && sched_getscheduler(0) == policy,
+	      "NT priority updates preserve Linux nice and scheduling policy");
+	close_handle(limited);
+	close_handle(write);
+	close_handle(read);
 }
 
 static uint32_t get_linux_tid(void)
@@ -295,6 +431,7 @@ int main(void)
 		uint32_t set_info = svc_lookup("NtSetInformationProcess");
 		uint32_t enable = 1, prior = 0, invalid = 2;
 		uint64_t port = 0;
+		priority_checks(s_open_proc, set_info, s_q_proc, s_set_thrd, s_q_thrd, &cid);
 		st = svc_call(set_info, h, 8, (uintptr_t)&port, sizeof(port), 0, 0);
 		CHECK(st == (int32_t)0xC0000061, "ProcessExceptionPort requires SeTcbPrivilege");
 		st = svc_call(set_info, h, 68, 0, 0, 0, 0);
@@ -367,6 +504,25 @@ int main(void)
 		CHECK(st == STATUS_SUCCESS && ttok != 0, "NtOpenThreadToken via real Thread handle");
 		close_handle(ttok);
 
+		/* Enable the priority privilege only on this disposable NT duplicate. */
+		{
+			uint32_t privilege[4] = { 1, 14, 0, 2 };
+			int32_t adjust = svc_lookup("NtAdjustPrivilegesToken");
+			int32_t set = svc_lookup("NtSetInformationProcess");
+			struct priority_ex ex = { 2, 4, 0 };
+			int nice_before = getpriority(PRIO_PROCESS, 0), policy = sched_getscheduler(0);
+
+			CHECK(adjust >= 0 && svc_call(adjust, itok, 0, (uintptr_t)privilege, 0, 0, 0) == 0,
+			      "enable priority privilege on the duplicate impersonation token");
+			CHECK(svc_call(set, CURRENT_PROCESS, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
+			      priority_matches(s_q_proc, CURRENT_PROCESS, 0, 4) &&
+			      base_matches(s_q_proc, s_q_thrd, 24, 24) &&
+			      getpriority(PRIO_PROCESS, 0) == nice_before && sched_getscheduler(0) == policy,
+			      "realtime NT class uses caller impersonation and preserves Linux scheduling");
+			ex.priority_class = 2;
+			CHECK(svc_call(set, CURRENT_PROCESS, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
+			      base_matches(s_q_proc, s_q_thrd, 8, 8), "restore normal class after impersonation");
+		}
 		uint64_t zero_tok = 0;
 		st = svc_call(s_set_thrd, th, 5, (uint64_t)(uintptr_t)&zero_tok, sizeof(zero_tok), 0, 0);
 		CHECK(st == STATUS_SUCCESS, "revert impersonation via real Thread handle");

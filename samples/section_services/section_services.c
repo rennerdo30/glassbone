@@ -9,12 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "../../include/glassbone_uapi.h"
 
 #define STATUS_SUCCESS                 0x00000000U
+#define STATUS_ACCESS_VIOLATION        0xC0000005U
+#define STATUS_CONFLICTING_ADDRESSES   0xC0000018U
 #define STATUS_OBJECT_NAME_EXISTS      0x40000000U
 #define STATUS_NOT_MAPPED_VIEW         0xC0000019U
 #define STATUS_OBJECT_NAME_NOT_FOUND   0xC0000034U
@@ -124,6 +127,55 @@ static void make_ustr(struct ustr *us, uint16_t *buf, const char *ascii)
 	us->maximum_length = (uint16_t)((i + 1) * 2);
 	us->_pad = 0;
 	us->buffer = buf;
+}
+
+/* Replace only a mapping this test allocated. An unrelated PROT_NONE
+ * mapping at exactly the old address must never be treated as ours.
+ */
+static void stale_mapping(int32_t map, int32_t unmap_ex, uint64_t section,
+			  int preserve_first)
+{
+	uint64_t base = 0, size = 4096;
+	uint64_t args[11] = { section, (uint64_t)-1, (uintptr_t)&base, 0, 0, 0,
+			      (uintptr_t)&size, 0, 0, PAGE_READONLY };
+	uint64_t unmap_args[11] = { (uint64_t)-1, 0, MEM_PRESERVE_PLACEHOLDER };
+	uint32_t st = svc_call(map, args);
+	uint64_t *occupant;
+	void *addr;
+
+	if (st != STATUS_SUCCESS || !base || size != 4096) {
+		check(0, "map owned view for stale identity test");
+		return;
+	}
+	unmap_args[1] = base;
+	if (preserve_first && svc_call(unmap_ex, unmap_args) != STATUS_SUCCESS) {
+		check(0, "preserve owned view for stale identity test");
+		return;
+	}
+	addr = (void *)(uintptr_t)base;
+	if (munmap(addr, size)) {
+		check(0, "remove owned test mapping");
+		return;
+	}
+	occupant = mmap(addr, size, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	if (occupant != addr) {
+		check(0, "install independent mapping at the old address");
+		if (occupant != MAP_FAILED)
+			munmap(occupant, size);
+		return;
+	}
+	*occupant = 0x87654321ULL;
+	if (mprotect(occupant, size, PROT_NONE)) {
+		check(0, "protect the independent mapping");
+	} else {
+		st = preserve_first ? svc_call(map, args) : svc_call(unmap_ex, unmap_args);
+		check(st == STATUS_CONFLICTING_ADDRESSES &&
+		      !mprotect(occupant, 4096, PROT_READ) && *occupant == 0x87654321ULL,
+		      preserve_first ? "remap cannot overwrite a stale placeholder's new occupant" :
+				       "preserve cannot overwrite a stale data view's new occupant");
+	}
+	munmap(occupant, 4096);
 }
 
 int main(void)
@@ -353,14 +405,21 @@ int main(void)
 		/* Unmap with MEM_PRESERVE_PLACEHOLDER and re-map at fixed base */
 		{
 			uint64_t remap_base = base2, remap_sz = 4096;
+			uint64_t *ro_size;
+			void *probe;
 
 			memset(args, 0, sizeof(args));
 			args[0] = (uint64_t)-1;
-			args[1] = base2;
+			args[1] = base2 + 1;
 			args[2] = MEM_PRESERVE_PLACEHOLDER;
+			check(svc_call(s_unmap_ex, args) == STATUS_CONFLICTING_ADDRESSES,
+			      "preserve requires the exact view base");
+			args[1] = base2;
 			st = svc_call(s_unmap_ex, args);
 			check(st == STATUS_SUCCESS,
 			      "NtUnmapViewOfSectionEx(MEM_PRESERVE_PLACEHOLDER) succeeds");
+			check(svc_call(s_unmap, args) == STATUS_NOT_MAPPED_VIEW,
+			      "a placeholder is not a mapped section");
 
 			memset(args, 0, sizeof(args));
 			args[0] = h1;
@@ -368,6 +427,36 @@ int main(void)
 			args[2] = (uintptr_t)&remap_base;
 			args[6] = (uintptr_t)&remap_sz;
 			args[9] = PAGE_READONLY;
+			remap_base = base2 + 1;
+			check(svc_call(s_map, args) == STATUS_CONFLICTING_ADDRESSES,
+			      "remap rejects a rounded-down address");
+			remap_base = base2;
+			remap_sz = 8192;
+			check(svc_call(s_map, args) == STATUS_CONFLICTING_ADDRESSES,
+			      "remap cannot extend beyond the reservation");
+			remap_sz = 1;
+			check(svc_call(s_map, args) == STATUS_CONFLICTING_ADDRESSES,
+			      "remap requires an exact reservation size");
+			remap_sz = 4096;
+			ro_size = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (ro_size != MAP_FAILED) {
+				*ro_size = remap_sz;
+				args[6] = (uintptr_t)ro_size;
+				check(!mprotect(ro_size, 4096, PROT_READ) &&
+				      svc_call(s_map, args) == STATUS_ACCESS_VIOLATION,
+				      "remap rejects a read-only size output");
+				args[6] = (uintptr_t)&remap_sz;
+				munmap(ro_size, 4096);
+			} else {
+				check(0, "allocate read-only output test page");
+			}
+			probe = mmap((void *)(uintptr_t)base2, 4096, PROT_NONE,
+				     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+			check(probe == MAP_FAILED && errno == EEXIST,
+			      "failed remap output leaves the address reserved");
+			if (probe != MAP_FAILED)
+				munmap(probe, 4096);
 			st = svc_call(s_map, args);
 			check(st == STATUS_SUCCESS && remap_base == base2 &&
 			      strcmp((const char *)(uintptr_t)remap_base,
@@ -377,8 +466,11 @@ int main(void)
 			memset(args, 0, sizeof(args));
 			args[0] = (uint64_t)-1;
 			args[1] = remap_base;
-			svc_call(s_unmap, args);
+			check(svc_call(s_unmap, args) == STATUS_SUCCESS,
+			      "unmap the replacement view");
 		}
+		stale_mapping(s_map, s_unmap_ex, h2, 0);
+		stale_mapping(s_map, s_unmap_ex, h2, 1);
 
 		/* Unmap remaining views + verify double-unmap returns STATUS_NOT_MAPPED_VIEW */
 		memset(args, 0, sizeof(args));
@@ -537,6 +629,12 @@ int main(void)
 		check(st == STATUS_SUCCESS && lbase != 0, "map section locally");
 		strcpy((char *)(uintptr_t)lbase, "cross-proc-sxs");
 
+		/* The child inherits the Linux VMA and its exact file identity,
+		 * but the parent's reservation belongs to a different mm.
+		 */
+		uint64_t local_preserve[11] = { (uint64_t)-1, lbase, MEM_PRESERVE_PLACEHOLDER };
+		check(svc_call(s_unmap_ex, local_preserve) == STATUS_SUCCESS,
+		      "preserve a local placeholder before fork");
 		cpid = fork();
 		if (cpid == 0) {
 			uint64_t rbase = 0;
@@ -571,12 +669,33 @@ int main(void)
 		args[2] = (uintptr_t)&rbase;
 		args[6] = (uintptr_t)&rvsz;
 		args[9] = PAGE_READONLY;
+		rbase = lbase;
+		rvsz = lvsz;
+		check(svc_call(s_map, args) == STATUS_CONFLICTING_ADDRESSES,
+		      "child cannot claim its parent's inherited placeholder");
+		args[1] = (uint64_t)-1;
+		rbase = lbase;
+		rvsz = lvsz;
+		check(svc_call(s_map, args) == STATUS_SUCCESS && rbase == lbase &&
+		      !strcmp((const char *)(uintptr_t)lbase, "cross-proc-sxs"),
+		      "parent can still replace its own placeholder after fork");
+		args[1] = h_proc;
+		rbase = rvsz = 0;
 		st = svc_call(s_map, args);
 		check(st == STATUS_SUCCESS && rbase != 0 && rvsz == 4096,
 		      "NtMapViewOfSection maps section into remote process");
 
+		uint64_t preserve_args[11] = { h_proc, rbase, MEM_PRESERVE_PLACEHOLDER };
+		uint64_t original = rbase;
+		st = svc_call(s_unmap_ex, preserve_args);
+		check(st == STATUS_SUCCESS, "preserve the remote view in its own address space");
+		if (st == STATUS_SUCCESS)
+			st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && rbase == original && rvsz == 4096,
+		      "replace the remote placeholder in its own address space");
 		int child_ok = 0;
-		(void)write(p2c[1], &rbase, sizeof(rbase));
+		uint64_t readable = st == STATUS_SUCCESS ? rbase : 0;
+		(void)write(p2c[1], &readable, sizeof(readable));
 		(void)read(c2p[0], &child_ok, sizeof(child_ok));
 		check(child_ok == 1, "remote process read exact payload from mapped view");
 

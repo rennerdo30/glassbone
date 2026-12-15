@@ -11,9 +11,11 @@
 #include <linux/kernel.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/capability.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
+#include "../include/glassbone_uapi.h"
 #include "nt_se.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -34,6 +36,8 @@
 #define GB_SE_MAX_ACL_SIZE       65536U
 
 /* Well-known privilege LUIDs */
+#define GB_SE_ASSIGN_PRIMARY_PRIVILEGE 3ULL
+#define GB_SE_TCB_PRIVILEGE            7ULL
 #define GB_SE_SECURITY_PRIVILEGE       8ULL
 #define GB_SE_TAKE_OWNERSHIP_PRIVILEGE 9ULL
 #define GB_SE_BACKUP_PRIVILEGE         17ULL
@@ -269,6 +273,11 @@ struct gb_se_token {
 	u64 token_id;
 	u64 auth_id;
 	u64 modified_id;
+	/* Kernel-issued modification IDs bind a restricted child to its source.
+	 * Neither a caller-supplied SID nor an authentication ID proves this.
+	 */
+	u64 restricted_parent_revision;
+	u64 restricted_revision;
 	u64 origin_luid;
 	s64 expiration_time;
 	u32 token_type;
@@ -619,8 +628,42 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 	return STATUS_SUCCESS;
 }
 
+/* The initial NT process is started by the host system administrator.
+ * Do not take SIDs, groups or a privilege bitmap from the launcher. Only
+ * boot needs SeLoadDriverPrivilege enabled before the first CREATE_SESSION.
+ */
+NTSTATUS gb_se_bootstrap_system_process(u32 session_id, bool initial)
+{
+	struct gb_se_token *tok;
+	PEPROCESS proc;
+	char image[GLASSBONE_MAX_WIN_PATH];
+	NTSTATUS st;
+	u32 i;
+
+	if (!capable(CAP_SYS_BOOT) || current != current->group_leader ||
+		gb_nt_registered_image(current, image, sizeof(image)))
+		return STATUS_ACCESS_DENIED;
+	if (session_id > GB_PROC_SESSION_MASK || (initial && session_id != GB_PS_SYSTEM_SESSION))
+		return STATUS_INVALID_PARAMETER;
+	proc = gb_ps_current_process();
+	if (!proc)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_se_create_builtin_token(true, &tok);
+	if (!NT_SUCCESS(st))
+		return st;
+	tok->session_id = session_id;
+	if (initial)
+		for (i = 0; i < tok->privilege_count; i++)
+			if (tok->privileges[i].luid == 10)
+				tok->privileges[i].attributes |= GB_SE_PRIV_ENABLED;
+	st = gb_ps_set_primary_token_session(proc, tok, session_id);
+	gb_se_dereference_token(tok);
+	return st;
+}
+
 static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 					  u32 new_level, bool effective_only,
+					  bool restricting,
 					  struct gb_se_token **out)
 {
 	struct gb_se_token *dst = NULL;
@@ -632,6 +675,13 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 		return st;
 
 	down_read(&src->lock);
+	if (restricting) {
+		dst->restricted_parent_revision = src->modified_id;
+		dst->restricted_revision = dst->modified_id;
+	} else if (src->restricted_revision == src->modified_id) {
+		dst->restricted_parent_revision = src->restricted_parent_revision;
+		dst->restricted_revision = dst->modified_id;
+	}
 	dst->auth_id = src->auth_id;
 	dst->origin_luid = src->origin_luid;
 	dst->expiration_time = src->expiration_time;
@@ -788,6 +838,7 @@ PVOID gb_se_reference_primary_token(PEPROCESS process)
 	is_sys = (process == gb_ps_system_process());
 	if (!NT_SUCCESS(gb_se_create_builtin_token(is_sys, &fresh)))
 		return NULL;
+	fresh->session_id = gb_ps_process_session_id(process);
 	if (!gb_ps_install_primary_token_if_null(process, fresh)) {
 		gb_ob_dereference(fresh);
 		return gb_ps_get_primary_token(process);
@@ -1187,20 +1238,28 @@ BOOLEAN gb_se_token_is_admin(PVOID token)
 	return match ? 1 : 0;
 }
 
-NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id)
+static NTSTATUS gb_se_query_token_luid(PVOID token, u64 *id, bool modified)
 {
 	struct gb_se_token *tok = token;
 
-	if (!auth_id)
+	if (!id)
 		return STATUS_INVALID_PARAMETER;
-	if (!tok || !gb_ob_is_object(tok)) {
-		*auth_id = 0x3E7ULL;
-		return STATUS_SUCCESS;
-	}
+	if (!tok || !gb_ob_is_object(tok) || gb_ob_type_of(tok) != gb_se_token_type)
+		return STATUS_OBJECT_TYPE_MISMATCH;
 	down_read(&tok->lock);
-	*auth_id = tok->auth_id;
+	*id = modified ? tok->modified_id : tok->auth_id;
 	up_read(&tok->lock);
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id)
+{
+	return gb_se_query_token_luid(token, auth_id, false);
+}
+
+NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id)
+{
+	return gb_se_query_token_luid(token, modified_id, true);
 }
 
 BOOLEAN gb_se_single_privilege_check(u64 luid, u8 previous_mode)
@@ -1535,6 +1594,143 @@ BOOLEAN gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 	return 0;
 }
 
+/* Assignment and duplication reject query-only token pseudo-handles. Resolve a
+ * real caller handle and its granted access in the same handle-table lookup.
+ */
+static NTSTATUS gb_se_reference_user_token(HANDLE h, ACCESS_MASK required,
+					   struct gb_se_token **out, ACCESS_MASK *rights)
+{
+	struct gb_se_token *tok;
+	ACCESS_MASK granted = 0;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	if (!h || gb_ob_is_kernel_handle(h) || h == GB_CURRENT_PROCESS_TOKEN_HANDLE ||
+	    h == GB_CURRENT_THREAD_TOKEN_HANDLE || h == GB_CURRENT_EFFECTIVE_TOKEN_HANDLE)
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(h, gb_se_token_type, &obj, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	tok = obj;
+	if ((required & GB_TOKEN_ASSIGN_PRIMARY) && tok->token_type != GB_TOKEN_PRIMARY)
+		st = STATUS_BAD_TOKEN_TYPE;
+	else if ((granted & required) != required)
+		st = STATUS_ACCESS_DENIED;
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(tok);
+		return st;
+	}
+	if (rights)
+		*rights = granted;
+	*out = tok;
+	return STATUS_SUCCESS;
+}
+
+static struct gb_se_token *gb_se_primary_snapshot(PEPROCESS proc, u32 *session)
+{
+	struct gb_se_token *tok;
+
+	if (!proc)
+		return NULL;
+	tok = gb_ps_get_primary_token_session(proc, session);
+	if (!tok) {
+		/* Ensure lazy initialization, then read the pair under one lock. */
+		tok = gb_se_reference_primary_token(proc);
+		if (!tok)
+			return NULL;
+		gb_ob_dereference(tok);
+		tok = gb_ps_get_primary_token_session(proc, session);
+	}
+	return tok;
+}
+
+/* A restricted version of the caller's own primary token is assignable
+ * without SeAssignPrimaryTokenPrivilege. A change to either token revokes
+ * that shortcut. Check the private snapshot, never a still-mutable handle.
+ */
+static bool gb_se_child_assignable(struct gb_se_token *src, struct gb_se_token *copy)
+{
+	struct gb_se_token *caller;
+	u32 session = U32_MAX;
+	bool allowed;
+
+	caller = gb_se_primary_snapshot(gb_ps_current_process(), &session);
+	if (!caller)
+		return false;
+	down_read(&caller->lock);
+	allowed = copy->session_id == session &&
+		  (src == caller || (copy->restricted_revision == copy->modified_id &&
+				     copy->restricted_parent_revision == caller->modified_id));
+	up_read(&caller->lock);
+	gb_ob_dereference(caller);
+	return allowed || gb_se_single_privilege_check(GB_SE_ASSIGN_PRIMARY_PRIVILEGE, UserMode);
+}
+
+NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
+				    u32 *session_id, PVOID *out_token)
+{
+	struct gb_se_token *src = NULL, *copy = NULL;
+	ACCESS_MASK granted = 0;
+	u32 session, inherited = U32_MAX;
+	NTSTATUS st;
+
+	if (!out_token)
+		return STATUS_INVALID_PARAMETER;
+	*out_token = NULL;
+	if (!session_id || !parent || !gb_ps_is_process(parent))
+		return STATUS_INVALID_PARAMETER;
+	session = *session_id;
+	if (token_handle) {
+		st = gb_se_reference_user_token(token_handle, GB_TOKEN_ASSIGN_PRIMARY |
+					      GB_TOKEN_DUPLICATE | GB_TOKEN_QUERY, &src, &granted);
+		if (!NT_SUCCESS(st))
+			return st;
+	} else {
+		src = gb_se_primary_snapshot(parent, &inherited);
+		if (!src)
+			return STATUS_NO_TOKEN;
+		if (src->token_type != GB_TOKEN_PRIMARY) {
+			gb_ob_dereference(src);
+			return STATUS_BAD_TOKEN_TYPE;
+		}
+	}
+	st = gb_se_duplicate_token_obj(src, GB_TOKEN_PRIMARY, 0, false, false, &copy);
+	if (!NT_SUCCESS(st))
+		goto out;
+	if (session == U32_MAX)
+		session = token_handle ? copy->session_id : inherited;
+	if (session == U32_MAX) {
+		st = STATUS_INVALID_PARAMETER;
+		goto out;
+	}
+	if (token_handle) {
+		if (!gb_se_child_assignable(src, copy)) {
+			st = STATUS_PRIVILEGE_NOT_HELD;
+			goto out;
+		}
+		if (session != copy->session_id) {
+			if (!(granted & GB_TOKEN_ADJUST_SESSIONID)) {
+				st = STATUS_ACCESS_DENIED;
+				goto out;
+			}
+			if (!gb_se_single_privilege_check(GB_SE_TCB_PRIVILEGE, UserMode)) {
+				st = STATUS_PRIVILEGE_NOT_HELD;
+				goto out;
+			}
+		}
+	}
+	/* The caller authorized session creation. Only the private copy moves. */
+	copy->session_id = session;
+	*session_id = session;
+	*out_token = copy;
+	copy = NULL;
+out:
+	gb_ob_dereference(src);
+	if (copy)
+		gb_ob_dereference(copy);
+	return st;
+}
+
 /* ---- Handle ioctl helpers ---- */
 
 NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,
@@ -1561,40 +1757,51 @@ NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_
 	if (!tok)
 		return STATUS_NO_MEMORY;
 
-	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
-				 handle_attrs & GB_OBJ_INHERIT, out_handle);
+	st = gb_ob_create_handle(tok, access, handle_attrs & GB_OBJ_INHERIT, out_handle);
 	gb_ob_dereference(tok);
+	return st;
+}
+
+/* ProcessAccessToken and the existing handle ioctl have the same token
+ * contract. The local loader installs its initial identity on itself. A
+ * remote replacement additionally requires SeAssignPrimaryTokenPrivilege.
+ */
+static NTSTATUS gb_se_assign_primary_handle(PEPROCESS proc, HANDLE h)
+{
+	struct gb_se_token *src = NULL, *copy = NULL;
+	NTSTATUS st;
+
+	if (!proc)
+		return STATUS_INVALID_CID;
+	if (proc == gb_ps_system_process())
+		return STATUS_ACCESS_DENIED;
+	st = gb_se_reference_user_token(h, GB_TOKEN_ASSIGN_PRIMARY, &src, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (proc != gb_ps_current_process() &&
+	    !gb_se_single_privilege_check(GB_SE_ASSIGN_PRIMARY_PRIVILEGE, UserMode)) {
+		gb_ob_dereference(src);
+		return STATUS_PRIVILEGE_NOT_HELD;
+	}
+	st = gb_se_duplicate_token_obj(src, GB_TOKEN_PRIMARY, 0, false, false, &copy);
+	gb_ob_dereference(src);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = copy->session_id == U32_MAX ? STATUS_INVALID_PARAMETER :
+		gb_ps_set_primary_token_session(proc, copy, copy->session_id);
+	gb_ob_dereference(copy);
 	return st;
 }
 
 NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle)
 {
-	struct gb_se_token *tok = NULL;
-	PEPROCESS proc = NULL;
-	bool deref_proc = false;
-	NTSTATUS st;
+	PEPROCESS proc = pid ? gb_ps_lookup_process((HANDLE)(uintptr_t)pid) :
+			       gb_ps_current_process();
+	NTSTATUS st = gb_se_assign_primary_handle(proc, token_handle);
 
-	st = gb_se_ref_token_handle(token_handle, &tok, NULL);
-	if (!NT_SUCCESS(st))
-		return st;
-
-	if (pid == 0) {
-		proc = gb_ps_current_process();
-	} else {
-		proc = gb_ps_lookup_process((HANDLE)(uintptr_t)pid);
-		deref_proc = true;
-	}
-	if (!proc) {
-		gb_ob_dereference(tok);
-		return STATUS_INVALID_CID;
-	}
-
-	gb_ps_set_primary_token(proc, tok);
-	gb_ps_set_process_session_id(proc, READ_ONCE(tok->session_id));
-	if (deref_proc)
+	if (pid && proc)
 		gb_ps_dereference(proc);
-	gb_ob_dereference(tok);
-	return STATUS_SUCCESS;
+	return st;
 }
 
 /* ---- NT system services ---- */
@@ -1637,8 +1844,7 @@ static NTSTATUS gb_se_open_proc_token_common(HANDLE proc_h, ACCESS_MASK access,
 	if (!tok)
 		return STATUS_NO_MEMORY;
 
-	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
-				 handle_attrs & GB_OBJ_INHERIT, &h);
+	st = gb_ob_create_handle(tok, access, handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(tok);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1743,6 +1949,7 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 {
 	HANDLE existing_h = (HANDLE)(uintptr_t)a[0];
 	ACCESS_MASK access = (ACCESS_MASK)a[1];
+	ACCESS_MASK granted = 0;
 	u64 oa_ptr = a[2];
 	bool effective_only = (a[3] & 0xFF) != 0;
 	u32 new_type = (u32)a[4];
@@ -1771,7 +1978,7 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 			effective_only = true;
 	}
 
-	st = gb_se_ref_token_handle(existing_h, &src, NULL);
+	st = gb_se_reference_user_token(existing_h, GB_TOKEN_DUPLICATE, &src, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 
@@ -1788,12 +1995,12 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 		return STATUS_BAD_IMPERSONATION_LEVEL;
 	}
 
-	st = gb_se_duplicate_token_obj(src, new_type, new_level, effective_only, &dst);
+	st = gb_se_duplicate_token_obj(src, new_type, new_level, effective_only, false, &dst);
 	gb_ob_dereference(src);
 	if (!NT_SUCCESS(st))
 		return st;
 
-	st = gb_ob_create_handle(dst, access ? access : GB_TOKEN_ALL_ACCESS,
+	st = gb_ob_create_handle(dst, access ? access : granted,
 				 handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(dst);
 	if (!NT_SUCCESS(st))
@@ -2090,7 +2297,10 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 	if (!NT_SUCCESS(st))
 		goto out_free;
 
-	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level, false, &dst);
+	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level, false,
+				       !(flags & GB_FILTER_SANDBOX_INERT) &&
+				       (disable_cnt || restr_cnt || del_cnt ||
+					(flags & GB_FILTER_DISABLE_MAX_PRIVILEGE)), &dst);
 	if (!NT_SUCCESS(st))
 		goto out_free;
 
@@ -2266,7 +2476,8 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 		}
 	}
 
-	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level, false, &dst);
+	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level,
+				       false, true, &dst);
 	if (!NT_SUCCESS(st))
 		goto out_free;
 
@@ -4157,8 +4368,6 @@ NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32
 NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len)
 {
 	u64 pat[2]; /* PROCESS_ACCESS_TOKEN { HANDLE Token; HANDLE Thread; } */
-	struct gb_se_token *tok = NULL;
-	NTSTATUS st;
 
 	if (!proc)
 		return STATUS_INVALID_HANDLE;
@@ -4168,18 +4377,7 @@ NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len)
 	if (copy_from_user(pat, (const void __user *)(uintptr_t)info_ptr, sizeof(pat)))
 		return STATUS_ACCESS_VIOLATION;
 
-	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)pat[0], &tok, NULL);
-	if (!NT_SUCCESS(st))
-		return st;
-	if (tok->token_type != GB_TOKEN_PRIMARY) {
-		gb_ob_dereference(tok);
-		return STATUS_BAD_TOKEN_TYPE;
-	}
-
-	gb_ps_set_primary_token(proc, tok);
-	gb_ps_set_process_session_id(proc, READ_ONCE(tok->session_id));
-	gb_ob_dereference(tok);
-	return STATUS_SUCCESS;
+	return gb_se_assign_primary_handle(proc, (HANDLE)(uintptr_t)pat[0]);
 }
 
 size_t gb_se_copy_token_user_sid(PVOID token, u8 *out, size_t cap)
@@ -4213,7 +4411,7 @@ NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level)
 					      min_t(u32, level, src->impersonation_level));
 		return STATUS_SUCCESS;
 	}
-	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level, false, &imp);
+	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level, false, false, &imp);
 	if (!NT_SUCCESS(st))
 		return st;
 	gb_ps_set_impersonation_token(cur, imp, 0, 0, level);
@@ -4287,7 +4485,7 @@ NTSTATUS gb_svc_NtImpersonateThread(const u64 *a)
 	if (src->token_type == GB_TOKEN_IMPERSONATION)
 		level = min_t(u32, level, src_level);
 	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level,
-				       effective_only != 0, &imp);
+				       effective_only != 0, false, &imp);
 	gb_ob_dereference(src_tok);
 	if (NT_SUCCESS(st)) {
 		gb_ps_set_impersonation_token(server, imp, 0, effective_only, level);

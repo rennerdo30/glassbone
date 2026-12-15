@@ -30,11 +30,16 @@
 #include <linux/version.h>
 #include <linux/tracepoint.h>
 #include <linux/random.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 
+#include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_child.h"
 #include "nt_ke.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
+#include "nt_se.h"
 #include "nt_section.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
@@ -136,6 +141,14 @@ const struct gb_ps_layout gb_ps_layout = {
 
 #define GB_PS_HASH_BITS 9
 
+/* One shot per ETHREAD. Positive counts hold the creation barrier.
+ * Zero is a completed start and cannot transition back to suspended.
+ */
+#define GB_START_UNARMED (-1)
+#define GB_START_TERMINATED (-2)
+#define GB_MAXIMUM_SUSPEND_COUNT 127
+#define GB_STATUS_SUSPEND_COUNT_EXCEEDED ((NTSTATUS)0xC000004AU)
+
 struct gb_ps_object {
 	struct hlist_node    by_body;  /* until the object is freed */
 	struct hlist_node    by_pid;   /* while its task exists */
@@ -147,7 +160,11 @@ struct gb_ps_object {
 	bool                 is_process;
 	bool                 pid_hashed;
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
+	s8                   priority_delta; /* threads: requested offset before class clamping */
 	u32                  session_id; /* processes */
+	struct gb_child_session *child_session;
+	wait_queue_head_t    start_wait; /* threads */
+	atomic_t             start_count;
 	u32                  cookie;     /* processes: ProcessCookie */
 	char                *image_path; /* processes: full NT image path */
 	WCHAR               *thread_name; /* threads: ThreadNameInformation */
@@ -265,6 +282,8 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 {
 	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
 
+	if (obj->child_session)
+		gb_child_session_put(obj->child_session);
 	if (obj->exception_port)
 		gb_ob_dereference(obj->exception_port);
 	if (obj->primary_token)
@@ -316,6 +335,8 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 		obj->attrs.execute_flags = 0x32;
 		obj->attrs.page_priority = 5;
 	} else {
+		init_waitqueue_head(&obj->start_wait);
+		atomic_set(&obj->start_count, GB_START_UNARMED);
 		gb_ke_thread_init(&obj->ke);
 	}
 	return obj;
@@ -366,6 +387,8 @@ static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS statu
 {
 	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)thread->body;
 
+	if (atomic_xchg(&thread->start_count, GB_START_TERMINATED) > 0)
+		wake_up_all(&thread->start_wait);
 	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = status;
 	*(u64 *)gb_ps_at(thread, L.ethread_exit_time) = gb_ps_nt_time_now();
 	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) |= GB_ETHREAD_CROSS_TERMINATED;
@@ -484,8 +507,6 @@ static void gb_ps_init_thread_body(struct gb_ps_object *thread, struct task_stru
 	*(u8 *)gb_ps_at(thread, L.kthread_state) = GB_KTHREAD_STATE_RUNNING;
 	*(void **)gb_ps_at(thread, L.kthread_process) = proc->body;
 	*(s8 *)gb_ps_at(thread, L.kthread_previous_mode) = system ? KernelMode : UserMode;
-	*(s8 *)gb_ps_at(thread, L.kthread_base_priority) = GB_PS_NORMAL_PRIORITY;
-	*(s8 *)gb_ps_at(thread, L.kthread_priority) = GB_PS_NORMAL_PRIORITY;
 
 	*(u64 *)gb_ps_at(thread, L.ethread_create_time) = gb_ps_task_start_time(task);
 	cid->UniqueProcess = (HANDLE)(uintptr_t)
@@ -546,6 +567,13 @@ static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
 	}
 	/* The thread keeps the caller's process reference */
 	thread->process = proc;
+	/* Inherit at insertion under gb_ps_lock so a simultaneous class change
+	 * either includes this thread or has already changed its default.
+	 */
+	*(s8 *)gb_ps_at(thread, L.kthread_base_priority) =
+		*(s8 *)gb_ps_at(proc, L.kprocess_base_priority);
+	*(s8 *)gb_ps_at(thread, L.kthread_priority) =
+		*(s8 *)gb_ps_at(proc, L.kprocess_base_priority);
 	gb_ps_list_insert_tail(gb_ps_at(proc, L.eprocess_thread_list_head),
 			       gb_ps_at(thread, L.ethread_thread_list_entry));
 	(*(u32 *)gb_ps_at(proc, L.eprocess_active_threads))++;
@@ -986,6 +1014,112 @@ void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status)
 	rcu_read_unlock();
 }
 
+/* A thread reference (or the current task) pins this object after RCU
+ * lookup. Never wait or touch a user's buffer inside the read section.
+ */
+static struct gb_ps_object *gb_ps_start_object(PETHREAD thread)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(thread);
+	if (obj && obj->is_process)
+		obj = NULL;
+	rcu_read_unlock();
+	return obj;
+}
+
+NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+	char image[GLASSBONE_MAX_WIN_PATH];
+	int old;
+
+	if (!obj || obj->pid != task_pid(current) || current != current->group_leader ||
+	    obj->process->pid != task_tgid(current) ||
+	    !gb_nt_registered_image(current, image, sizeof(image)))
+		return STATUS_INVALID_PARAMETER;
+	/* Publish the image, session and token before the creator can observe
+	 * a positive ThreadSuspendCount through an independently opened handle.
+	 */
+	old = atomic_cmpxchg(&obj->start_count, GB_START_UNARMED, 1);
+	if (old == GB_START_TERMINATED)
+		return STATUS_THREAD_IS_TERMINATING;
+	return old == GB_START_UNARMED ? STATUS_SUCCESS : STATUS_ALREADY_REGISTERED;
+}
+
+NTSTATUS gb_ps_wait_for_start(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+	int rc;
+
+	if (!obj || obj->pid != task_pid(current) ||
+	    atomic_read(&obj->start_count) == GB_START_UNARMED)
+		return STATUS_INVALID_PARAMETER;
+	/* A resume between arm and wait is durable. No signal is consumed by
+	 * the Windows thread and ordinary host signals cannot open the gate.
+	 */
+	rc = wait_event_killable(obj->start_wait, atomic_read_acquire(&obj->start_count) <= 0);
+	if (rc || fatal_signal_pending(current)) {
+		atomic_xchg(&obj->start_count, GB_START_TERMINATED);
+		return STATUS_THREAD_IS_TERMINATING;
+	}
+	return atomic_read_acquire(&obj->start_count) == 0 ?
+		STATUS_SUCCESS : STATUS_THREAD_IS_TERMINATING;
+}
+
+NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+	int count;
+
+	if (!obj)
+		return STATUS_INVALID_HANDLE;
+	if (gb_ps_signaled(thread))
+		return STATUS_THREAD_IS_TERMINATING;
+	count = atomic_read_acquire(&obj->start_count);
+	if (count == GB_START_TERMINATED)
+		return STATUS_THREAD_IS_TERMINATING;
+	*out = count == GB_START_UNARMED ? 0 : count;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *previous)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+	int old, next;
+
+	if (!obj)
+		return STATUS_INVALID_HANDLE;
+	if (gb_ps_signaled(thread))
+		return STATUS_THREAD_IS_TERMINATING;
+	for (;;) {
+		old = atomic_read_acquire(&obj->start_count);
+		if (old == GB_START_TERMINATED)
+			return STATUS_THREAD_IS_TERMINATING;
+		/* Only a thread still held in its creation wait can be suspended
+		 * here. Suspending running code requires a separate APC path.
+		 */
+		if (suspend && old <= 0)
+			return STATUS_NOT_SUPPORTED;
+		if (suspend && old == GB_MAXIMUM_SUSPEND_COUNT)
+			return GB_STATUS_SUSPEND_COUNT_EXCEEDED;
+		/* Write before committing: a bad output pointer must not start
+		 * the child. Retry with the winning count if another handle raced.
+		 */
+		if (previous && put_user((u32)max(old, 0), previous))
+			return STATUS_ACCESS_VIOLATION;
+		if (old <= 0)
+			return STATUS_SUCCESS;
+		next = suspend ? old + 1 : old - 1;
+		if (atomic_cmpxchg(&obj->start_count, old, next) == old)
+			break;
+	}
+	if (!next)
+		wake_up_all(&obj->start_wait);
+	return STATUS_SUCCESS;
+}
+
 void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
 				     const char *image_name, const char *image_path)
 {
@@ -1061,6 +1195,148 @@ u32 gb_ps_process_cookie(PEPROCESS process)
 		cookie = obj->cookie;
 	rcu_read_unlock();
 	return cookie;
+}
+
+/* Preserve relative thread priorities across class changes, including deltas
+ * clipped by the old class. Explicit current-priority overrides stay intact.
+ * This updates only NT dispatcher objects, never Linux scheduler policy.
+ */
+static void gb_ps_rebase_thread_locked(struct gb_ps_object *thread, int base, bool reset)
+{
+	s8 *old = gb_ps_at(thread, L.kthread_base_priority);
+	s8 *priority = gb_ps_at(thread, L.kthread_priority);
+	int next = base + thread->priority_delta;
+
+	next = base >= 16 ? clamp(next, 16, 31) : clamp(next, 1, 15);
+	if (reset || READ_ONCE(*priority) == READ_ONCE(*old))
+		WRITE_ONCE(*priority, (s8)next);
+	WRITE_ONCE(*old, (s8)next);
+}
+
+static void gb_ps_rebase_process_locked(struct gb_ps_object *proc, s8 base)
+{
+	LIST_ENTRY *head = gb_ps_at(proc, L.eprocess_thread_list_head);
+	LIST_ENTRY *entry;
+	s8 *old = gb_ps_at(proc, L.kprocess_base_priority);
+
+	if (*old == base)
+		return;
+	WRITE_ONCE(*old, base);
+	for (entry = head->Flink; entry != head; entry = entry->Flink) {
+		u8 *body = (u8 *)entry - L.ethread_thread_list_entry;
+		struct gb_ps_object *thread = container_of(body, struct gb_ps_object, body[0]);
+
+		gb_ps_rebase_thread_locked(thread, base, false);
+	}
+}
+
+NTSTATUS gb_ps_set_thread_priority_delta(PETHREAD thread, s32 delta, s32 *previous)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	NTSTATUS st = STATUS_THREAD_IS_TERMINATING;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process && obj->pid_hashed && obj->process) {
+		int base = *(s8 *)gb_ps_at(obj->process, L.kprocess_base_priority);
+
+		if (previous) {
+			int old = *(s8 *)gb_ps_at(obj, L.kthread_base_priority);
+
+			*previous = abs(obj->priority_delta) == 16 ? obj->priority_delta : old - base;
+		}
+		obj->priority_delta = clamp_t(s32, delta, -16, 16);
+		gb_ps_rebase_thread_locked(obj, base, true);
+		st = STATUS_SUCCESS;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
+}
+
+u8 gb_ps_get_priority_info(PEPROCESS process, u8 *foreground)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	u8 priority_class = 0;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process) {
+		priority_class = obj->attrs.priority_class;
+		if (foreground)
+			*foreground = obj->attrs.foreground;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return priority_class;
+}
+
+u8 gb_ps_get_priority_class(PEPROCESS process)
+{
+	return gb_ps_get_priority_info(process, NULL);
+}
+
+static bool gb_ps_priority_target_live(struct gb_ps_object *obj)
+{
+	return obj && obj->is_process && (obj->pid_hashed || obj == gb_ps_system) &&
+	       !READ_ONCE(((DISPATCHER_HEADER *)obj->body)->SignalState);
+}
+
+NTSTATUS gb_ps_set_priority_info(PEPROCESS process, u16 valid, u8 priority_class, u8 foreground)
+{
+	/* NT class indices: unknown, idle, normal, high, realtime, below/above normal. */
+	static const s8 bases[] = { 0, 4, 8, 13, 24, 6, 10 };
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	NTSTATUS st = STATUS_PROCESS_IS_TERMINATING;
+
+	if (!valid || (valid & ~(GB_PS_PRIORITY_CLASS_VALID | GB_PS_PRIORITY_FOREGROUND_VALID)))
+		return STATUS_INVALID_PARAMETER;
+	if ((valid & GB_PS_PRIORITY_CLASS_VALID) &&
+	    (!priority_class || priority_class >= ARRAY_SIZE(bases)))
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (gb_ps_priority_target_live(obj)) {
+		if (valid & GB_PS_PRIORITY_CLASS_VALID) {
+			obj->attrs.priority_class = priority_class;
+			gb_ps_rebase_process_locked(obj, bases[priority_class]);
+		}
+		if (valid & GB_PS_PRIORITY_FOREGROUND_VALID)
+			obj->attrs.foreground = !!foreground;
+		st = STATUS_SUCCESS;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
+}
+
+void gb_ps_set_priority_class(PEPROCESS process, u8 priority_class)
+{
+	gb_ps_set_priority_info(process, GB_PS_PRIORITY_CLASS_VALID, priority_class, 0);
+}
+
+NTSTATUS gb_ps_set_base_priority(PEPROCESS process, s32 base, bool may_raise)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	NTSTATUS st = STATUS_PROCESS_IS_TERMINATING;
+
+	if (base < 0) /* ProcessBasePriority also encodes a memory priority request. */
+		return STATUS_NOT_SUPPORTED;
+	if (base < 1 || base > 31)
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (gb_ps_priority_target_live(obj)) {
+		if (!may_raise && base > *(s8 *)gb_ps_at(obj, L.kprocess_base_priority)) {
+			st = STATUS_PRIVILEGE_NOT_HELD;
+		} else {
+			gb_ps_rebase_process_locked(obj, (s8)base);
+			st = STATUS_SUCCESS;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
 }
 
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
@@ -1352,12 +1628,48 @@ u32 gb_ps_process_session_id(PEPROCESS process)
 void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id)
 {
 	struct gb_ps_object *obj;
+	unsigned long flags;
 
-	rcu_read_lock();
+	spin_lock_irqsave(&gb_ps_lock, flags);
 	obj = gb_ps_from_body(process);
 	if (obj && obj->is_process)
 		WRITE_ONCE(obj->session_id, session_id);
-	rcu_read_unlock();
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+}
+
+struct gb_child_session *gb_ps_get_child_session(PEPROCESS process)
+{
+	struct gb_child_session *session = NULL;
+	struct gb_ps_object *obj;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && obj->child_session) {
+		session = obj->child_session;
+		gb_child_session_get(session);
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return session;
+}
+
+void gb_ps_set_child_session(PEPROCESS process, struct gb_child_session *session)
+{
+	struct gb_child_session *old = NULL;
+	struct gb_ps_object *obj;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process) {
+		if (session)
+			gb_child_session_get(session);
+		old = obj->child_session;
+		obj->child_session = session;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (old)
+		gb_child_session_put(old);
 }
 
 /* Ports are immutable after assignment, independent of the caller's handle. */
@@ -1407,20 +1719,67 @@ PVOID gb_ps_reference_exception_port(PEPROCESS process, u32 *state_flags)
 
 PVOID gb_ps_get_primary_token(PEPROCESS process)
 {
+	return gb_ps_get_primary_token_session(process, NULL);
+}
+
+PVOID gb_ps_get_primary_token_session(PEPROCESS process, u32 *session_id)
+{
 	struct gb_ps_object *obj;
 	PVOID tok = NULL;
 	unsigned long flags;
 
+	if (session_id)
+		*session_id = 0;
 	if (!process)
 		return NULL;
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	obj = gb_ps_from_body(process);
-	if (obj && obj->is_process && obj->primary_token) {
+	if (obj && obj->is_process) {
 		tok = obj->primary_token;
-		gb_ob_reference(tok);
+		if (tok)
+			gb_ob_reference(tok);
+		if (session_id)
+			*session_id = obj->session_id;
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return tok;
+}
+
+/* Publish the prepared primary token and its session in the same critical
+ * section used for inheritance. The caller retains its own token reference.
+ */
+NTSTATUS gb_ps_set_primary_token_session(PEPROCESS process, PVOID token, u32 session_id)
+{
+	struct gb_ps_object *obj;
+	struct task_struct *task;
+	PVOID old = NULL;
+	unsigned long flags;
+	NTSTATUS st = STATUS_PROCESS_IS_TERMINATING;
+
+	if (!process || !token)
+		return STATUS_INVALID_PARAMETER;
+	/* A process handle can survive exit, and its group leader can exit
+	 * before the last live worker. Pin an actual member of this process.
+	 */
+	task = gb_ps_get_task(process);
+	if (!task)
+		return STATUS_PROCESS_IS_TERMINATING;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(process);
+	if (obj && obj->is_process && obj->pid_hashed &&
+	    READ_ONCE(task->mm) && !(READ_ONCE(task->flags) & PF_EXITING) &&
+	    !(READ_ONCE(*(u32 *)gb_ps_at(obj, L.eprocess_flags)) & GB_EPROCESS_FLAG_EXITING)) {
+		gb_ob_reference(token);
+		old = obj->primary_token;
+		obj->primary_token = token;
+		WRITE_ONCE(obj->session_id, session_id);
+		st = STATUS_SUCCESS;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	put_task_struct(task);
+	if (old)
+		gb_ob_dereference(old);
+	return st;
 }
 
 bool gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token)

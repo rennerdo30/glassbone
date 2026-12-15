@@ -18,7 +18,9 @@ void gb_section_exit(void);
 /* Drops view-tracking records belonging to an exiting process (tgid). */
 void gb_section_on_process_exit(u32 tgid);
 
-/* Returns a referenced backing struct file* and size for a kernel Section handle. */
+/* Returns a referenced data backing for shared views. Images are never shareable
+ * as writable data and therefore return NULL.
+ */
 struct file *gb_section_ref_file(HANDLE sec_h, u64 *out_size);
 
 /* Ring-0 helpers for MmCreateSection / MmMapViewInSystemSpace / Zw*Section. */
@@ -37,6 +39,9 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 				PSIZE_T view_sz, ULONG win_prot);
 NTSTATUS gb_section_unmap_process(PEPROCESS proc, PVOID base_addr);
 
+/* Driver-side private allocations are scoped to the selected user mm. */
+NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_bits,
+				PSIZE_T region_sz, ULONG type, ULONG protect, bool release);
 /* NT system services */
 NTSTATUS gb_svc_NtCreateSection(const u64 *a);
 NTSTATUS gb_svc_NtCreateSectionEx(const u64 *a);

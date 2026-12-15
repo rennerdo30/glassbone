@@ -116,6 +116,7 @@ void     gb_se_release_subject_context(struct gb_se_subject_context *ctx);
 
 u32      gb_se_token_type_of(PVOID token);
 BOOLEAN  gb_se_token_is_admin(PVOID token);
+NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);
 BOOLEAN  gb_se_single_privilege_check(u64 luid, u8 previous_mode);
 BOOLEAN  gb_se_privilege_check_kernel(const void *required_privs,
@@ -129,6 +130,17 @@ BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				   const struct gb_generic_mapping *mapping,
 				   u8 access_mode, u32 *granted_access,
 				   NTSTATUS *access_status);
+
+/*
+ * Snapshot a primary token for a child before publishing its process identity.
+ * NULL inherits parent. U32_MAX keeps the parent's process session on
+ * inheritance, or the supplied token's session on explicit assignment.
+ * The caller authorizes creation in a new session and owns one reference
+ * on success. Drop it with gb_se_dereference_token after installation.
+ */
+NTSTATUS gb_se_bootstrap_system_process(u32 session_id, bool initial);
+NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
+				    u32 *session_id, PVOID *out_token);
 
 /* Handle ioctl helpers (for GB_HANDLE_OP_OPEN_PROCESS_TOKEN / SET_PROCESS_TOKEN) */
 NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,

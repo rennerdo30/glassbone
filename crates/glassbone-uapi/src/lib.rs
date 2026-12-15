@@ -140,6 +140,13 @@ pub const GB_HANDLE_OP_OPEN_PROCESS_TOKEN: u32 = 6;
 pub const GB_HANDLE_OP_SET_PROCESS_TOKEN: u32 = 7;
 /// Inherit from the descriptor opener into its child, before exec.
 pub const GB_HANDLE_OP_INHERIT: u32 = 8;
+/* Prepare returns a single-use descriptor for a direct child. 'handle' is
+ * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS.
+ * Adopt consumes the descriptor in 'handle', returning the session in 'kind'.
+ */
+pub const GB_HANDLE_OP_PREPARE_CHILD: u32 = 9;
+pub const GB_HANDLE_OP_ADOPT_CHILD: u32 = 10;
+pub const GB_HANDLE_OP_SYSTEM_PROCESS: u32 = 11;
 /// GB_HANDLE_OP_DUPLICATE: close the source handle.
 pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 /// GB_HANDLE_OP_DUPLICATE: keep the source's granted access.
@@ -440,6 +447,7 @@ pub struct GbNtSyscall {
 
 pub const GB_PROC_FLAG_WOW64: u32 = 0x0000_0001;
 pub const GB_PROC_FLAG_HAS_SESSION: u32 = 0x0000_0002;
+pub const GB_PROC_FLAG_START_SUSPENDED: u32 = 0x04;
 pub const GB_PROC_SESSION_SHIFT: u32 = 16;
 pub const GB_PROC_SESSION_MASK: u32 = 0xFF;
 

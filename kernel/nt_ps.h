@@ -14,6 +14,7 @@
 #include "nt_abi.h"
 
 struct task_struct;
+struct gb_child_session;
 
 /*
  * Field offsets of the structures. The defaults are those of ntkrnlmp.pdb for
@@ -181,6 +182,12 @@ bool gb_ps_signaled(PVOID object);
 /* Marks a thread as terminated: signals waiters and records the exit status. */
 void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 
+/* Callers hold a thread reference through arm/wait and all count operations. */
+NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread);
+NTSTATUS gb_ps_wait_for_start(PETHREAD thread);
+NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out);
+NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *previous);
+
 /* Fills in the Windows identity of the calling process after gbexec registered it. */
 void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
 				     const char *image_name, const char *image_path);
@@ -210,6 +217,8 @@ void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void));
 /* The Windows session a process belongs to */
 u32  gb_ps_process_session_id(PEPROCESS process);
 void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id);
+struct gb_child_session *gb_ps_get_child_session(PEPROCESS process);
+void gb_ps_set_child_session(PEPROCESS process, struct gb_child_session *session);
 
 /* Whether W32 ProcessCallout(create) has run for this process (independent of NtUserProcessConnect). */
 bool gb_ps_process_w32_callout_done(PEPROCESS process);
@@ -217,6 +226,8 @@ void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done);
 
 /* Per-process primary token and per-thread impersonation token (referenced Token objects). */
 PVOID gb_ps_get_primary_token(PEPROCESS process);
+PVOID gb_ps_get_primary_token_session(PEPROCESS process, u32 *session_id);
+NTSTATUS gb_ps_set_primary_token_session(PEPROCESS process, PVOID token, u32 session_id);
 NTSTATUS gb_ps_assign_exception_port(PEPROCESS process, PVOID port, u32 state_flags);
 PVOID gb_ps_reference_exception_port(PEPROCESS process, u32 *state_flags);
 bool  gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token);
@@ -273,6 +284,19 @@ struct gb_ps_proc_attrs {
 	u32 raise_um_exception;
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
+
+/* NT priorities belong to the process and thread objects. The class and
+ * foreground fields can be updated independently by ProcessPriorityClassEx.
+ */
+#define GB_PS_PRIORITY_FOREGROUND_VALID 0x1U
+#define GB_PS_PRIORITY_CLASS_VALID      0x2U
+#define GB_PS_PRIORITY_REALTIME         4U
+u8 gb_ps_get_priority_info(PEPROCESS process, u8 *foreground);
+NTSTATUS gb_ps_set_priority_info(PEPROCESS process, u16 valid, u8 priority_class, u8 foreground);
+u8 gb_ps_get_priority_class(PEPROCESS process);
+void gb_ps_set_priority_class(PEPROCESS process, u8 priority_class);
+NTSTATUS gb_ps_set_base_priority(PEPROCESS process, s32 base, bool may_raise);
+NTSTATUS gb_ps_set_thread_priority_delta(PETHREAD thread, s32 delta, s32 *previous);
 
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);

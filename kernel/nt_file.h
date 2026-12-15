@@ -17,6 +17,8 @@ void gb_file_exit(void);
 
 /* Returns a referenced Linux struct file* for a kernel File handle (for nt_section.c). */
 struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir);
+/* As above, using a File object whose reference the caller already holds. */
+struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir);
 
 /* Copies a File object's NT path into `out`; returns false if not a File object or unnamed. */
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap);

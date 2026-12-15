@@ -207,6 +207,11 @@ static const struct gb_service gb_services[] = {
 	{ "NtInitializeRegistry",        gb_svc_NtInitializeRegistry },
 	{ "NtSetSystemInformation",      gb_svc_NtSetSystemInformation },
 	{ "NtRaiseHardError",            gb_svc_NtRaiseHardError },
+	{ "NtResumeThread",              gb_svc_NtResumeThread },
+	{ "NtSuspendThread",             gb_svc_NtSuspendThread },
+	{ "NtDuplicateObject",           gb_svc_NtDuplicateObject },
+	{ "NtAllocateVirtualMemory",     gb_svc_NtAllocateVirtualMemory },
+	{ "NtFreeVirtualMemory",         gb_svc_NtFreeVirtualMemory },
 };
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req)

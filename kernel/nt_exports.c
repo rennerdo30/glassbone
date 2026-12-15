@@ -126,7 +126,6 @@ enum gb_khandle_kind {
 	GB_KHND_FILE,
 	GB_KHND_REGKEY,
 	GB_KHND_EVENT,
-	GB_KHND_SECTION,
 	GB_KHND_DEVFILE,
 };
 
@@ -155,23 +154,12 @@ struct gb_khandle_entry {
 	enum gb_khandle_kind     kind;
 	struct gb_loaded_driver *owner;
 	PVOID                    object; /* GB_KHND_PROCESS / _THREAD: referenced NT object */
+	ACCESS_MASK              granted; /* requested process access, including kernel-only handles */
 	struct file             *filp;
 	struct gb_reg_key       *regkey;
 	PKEVENT                  kevent;
-	ULONG                    sec_alloc_attrs;
-	u64                      sec_max_sz;
 	char                     nt_path[GLASSBONE_MAX_WIN_PATH];
 };
-
-struct gb_ksec_view {
-	struct list_head         list;
-	struct gb_loaded_driver *owner;
-	void                    *va;
-	size_t                   size;
-};
-
-static DEFINE_SPINLOCK(gb_ksec_view_lock);
-static LIST_HEAD(gb_ksec_views);
 
 static DEFINE_SPINLOCK(gb_khandle_lock);
 static LIST_HEAD(gb_khandles);
@@ -288,6 +276,9 @@ struct gb_win_proc {
 	struct list_head    list;
 	pid_t               tgid;
 	struct task_struct *leader;
+	struct mm_struct   *registered_mm; /* identity only, paired with exec and leader lifetime */
+	u64                 exec_id;
+	u64                 leader_start;
 	u64                 peb_addr;
 	u64              wow64_peb_addr;
 	u64              image_base;
@@ -400,6 +391,9 @@ int gb_nt_register_process(const struct gb_register_process *req)
 
 	wp->tgid = tgid;
 	wp->leader = current->group_leader;
+	wp->registered_mm = current->mm;
+	wp->exec_id = READ_ONCE(current->self_exec_id);
+	wp->leader_start = current->group_leader->start_time;
 	wp->peb_addr = req->peb_addr;
 	wp->wow64_peb_addr = req->wow64_peb_addr;
 	wp->image_base = req->image_base;
@@ -664,7 +658,7 @@ static void gb_sthread_put(struct gb_sys_thread *st)
 static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
 			       PVOID object,
 			       struct file *filp,
-			       struct gb_reg_key *regkey)
+			       struct gb_reg_key *regkey, ACCESS_MASK granted)
 {
 	struct gb_khandle_entry *ent;
 	unsigned long flags;
@@ -677,6 +671,7 @@ static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
 	ent->kind = kind;
 	ent->owner = gb_current_driver();
 	ent->object = object;
+	ent->granted = granted;
 	ent->filp = filp;
 	ent->regkey = regkey;
 
@@ -715,10 +710,6 @@ static void gb_khandle_free_entry(struct gb_khandle_entry *ent)
 	case GB_KHND_FILE:
 		if (ent->filp)
 			filp_close(ent->filp, NULL);
-		break;
-	case GB_KHND_SECTION:
-		if (ent->filp)
-			fput(ent->filp);
 		break;
 	case GB_KHND_REGKEY:
 		kfree(ent->regkey);
@@ -2750,7 +2741,7 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 		HANDLE h = NULL;
 
 		if (gb_ps_reference(st->ethread)) {
-			h = gb_khandle_alloc(GB_KHND_THREAD, st->ethread, NULL, NULL);
+			h = gb_khandle_alloc(GB_KHND_THREAD, st->ethread, NULL, NULL, 0);
 			if (!h)
 				gb_ps_dereference(st->ethread);
 		}
@@ -4950,7 +4941,6 @@ static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
 	PEPROCESS process;
 	HANDLE h;
 
-	(void)desired_access;
 	(void)obj_attr;
 
 	if (!proc_handle || !client_id)
@@ -4961,7 +4951,7 @@ static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
 	if (!process)
 		return STATUS_INVALID_CID;
 
-	h = gb_khandle_alloc(GB_KHND_PROCESS, process, NULL, NULL);
+	h = gb_khandle_alloc(GB_KHND_PROCESS, process, NULL, NULL, desired_access);
 	if (!h) {
 		gb_ps_dereference(process);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -4982,6 +4972,9 @@ bool gb_nt_registered_image(struct task_struct *task, char *dst, size_t cap)
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
 	if (wp && wp->leader == task->group_leader && wp->peb_addr &&
+	    wp->registered_mm == READ_ONCE(task->mm) &&
+	    wp->exec_id == READ_ONCE(task->self_exec_id) &&
+	    wp->leader_start == task->group_leader->start_time &&
 	    wp->image_base && wp->image_basename[0]) {
 		const char *name = strrchr(wp->image_path, '\\');
 
@@ -5137,32 +5130,64 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 	}
 }
 
-static struct task_struct *gb_resolve_proc_handle(HANDLE proc_handle, bool *need_put)
+#define GB_VM_OPERATION 0x0008U
+#define GB_VM_QUERY     0x0400U
+#define GB_VM_LIMITED   0x1000U
+
+/* A W32 worker aliases a real ETHREAD. Its Linux group leader is never the
+ * owner of the requested memory. The current-process pseudo handle uses the
+ * APC process (including a nested attach), independent of the worker task.
+ */
+static NTSTATUS gb_vm_reference_process(HANDLE h, ACCESS_MASK access, PEPROCESS *out)
 {
 	struct gb_khandle_entry *ent;
-	struct task_struct *task = NULL;
+	ACCESS_MASK granted = 0;
+	PVOID obj = NULL;
 	unsigned long flags;
-	u64 hv = (u64)(uintptr_t)proc_handle;
+	NTSTATUS st;
 
-	*need_put = false;
-	if (hv == ~0ULL) {
-		struct task_struct *attached = gb_get_attached_task();
-
-		if (attached) {
-			*need_put = true;
-			return attached;
+	*out = NULL;
+	if (h == (HANDLE)(LONG_PTR)-1) {
+		obj = gb_ps_current_process();
+		if (!obj || !gb_ps_reference(obj))
+			return STATUS_PROCESS_IS_TERMINATING;
+		*out = obj;
+		return STATUS_SUCCESS;
+	}
+	if (!h || h == (HANDLE)(LONG_PTR)-2)
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(h, gb_ps_process_type, &obj, &granted);
+	if (st == STATUS_INVALID_HANDLE) {
+		spin_lock_irqsave(&gb_khandle_lock, flags);
+		ent = gb_khandle_find_locked(h);
+		if (ent && ent->kind == GB_KHND_PROCESS && gb_ps_reference(ent->object)) {
+			obj = ent->object;
+			granted = ent->granted;
+			st = STATUS_SUCCESS;
 		}
-		return current->group_leader;
+		spin_unlock_irqrestore(&gb_khandle_lock, flags);
 	}
+	if (!NT_SUCCESS(st))
+		return st;
+	/* The two query masks are alternatives, never a substitute for VM_OPERATION. */
+	if (!(granted & access)) {
+		gb_ps_dereference(obj);
+		return STATUS_ACCESS_DENIED;
+	}
+	*out = obj;
+	return STATUS_SUCCESS;
+}
 
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(proc_handle);
-	if (ent && ent->kind == GB_KHND_PROCESS && ent->object) {
-		task = gb_ps_get_task(ent->object);
-		*need_put = task != NULL;
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-	return task;
+static NTSTATUS gb_vm_query_task(HANDLE h, ACCESS_MASK access, struct task_struct **task)
+{
+	PEPROCESS process;
+	NTSTATUS st = gb_vm_reference_process(h, access, &process);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	*task = gb_ps_get_task(process);
+	gb_ps_dereference(process);
+	return *task ? STATUS_SUCCESS : STATUS_PROCESS_IS_TERMINATING;
 }
 
 static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
@@ -5171,12 +5196,11 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 						   ULONG proc_info_len,
 						   PULONG ret_len)
 {
-	bool need_put = false;
-	struct task_struct *task = gb_resolve_proc_handle(proc_handle, &need_put);
-	NTSTATUS st = STATUS_INVALID_INFO_CLASS;
+	struct task_struct *task;
+	NTSTATUS st = gb_vm_query_task(proc_handle, GB_VM_QUERY | GB_VM_LIMITED, &task);
 
-	if (!task)
-		return STATUS_INVALID_HANDLE;
+	if (!NT_SUCCESS(st))
+		return st;
 
 	switch (info_class) {
 	case 0: { /* ProcessBasicInformation */
@@ -5331,8 +5355,7 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: ZwQueryInformationProcess(pid=%d, class=%u, len=%u) -> st=0x%08x\n",
 			task_tgid_vnr(task), info_class, proc_info_len, (u32)st);
-	if (need_put)
-		put_task_struct(task);
+	put_task_struct(task);
 	return st;
 }
 
@@ -5362,7 +5385,7 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 					      SIZE_T mem_info_len,
 					      PSIZE_T ret_len)
 {
-	bool need_put = false;
+	NTSTATUS st;
 	struct task_struct *task;
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
@@ -5376,20 +5399,19 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 		return STATUS_INVALID_INFO_CLASS;
 	}
 
-	task = gb_resolve_proc_handle(proc_handle, &need_put);
-	if (!task)
-		return STATUS_INVALID_HANDLE;
+	st = gb_vm_query_task(proc_handle, GB_VM_QUERY, &task);
+	if (!NT_SUCCESS(st))
+		return st;
 
 	mm = get_task_mm(task);
-	if (need_put)
-		put_task_struct(task);
+	put_task_struct(task);
 	if (!mm)
-		return STATUS_INVALID_PARAMETER;
+		return STATUS_PROCESS_IS_TERMINATING;
 
 	if (info_class == 2) { /* MemoryMappedFilenameInformation */
 		char *path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
 		char nt_buf[GLASSBONE_MAX_WIN_PATH];
-		NTSTATUS st = STATUS_FILE_INVALID;
+		st = STATUS_FILE_INVALID;
 
 		if (!path_buf) {
 			mmput(mm);
@@ -5579,7 +5601,7 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 				}
 			}
 
-			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL);
+			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL, 0);
 			if (!h)
 				return STATUS_INSUFFICIENT_RESOURCES;
 			*file_handle = h;
@@ -5612,7 +5634,7 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 
-	h = gb_khandle_alloc(GB_KHND_FILE, NULL, filp, NULL);
+	h = gb_khandle_alloc(GB_KHND_FILE, NULL, filp, NULL, 0);
 	if (!h) {
 		filp_close(filp, NULL);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -5803,7 +5825,7 @@ static NTSTATUS NTAPI nt_ZwOpenKey(PHANDLE key_handle,
 	rk->magic = GB_KOBJ_REGKEY_MAGIC;
 	gb_utf16_to_ascii(obj_attr->ObjectName, rk->path, sizeof(rk->path));
 
-	h = gb_khandle_alloc(GB_KHND_REGKEY, NULL, NULL, rk);
+	h = gb_khandle_alloc(GB_KHND_REGKEY, NULL, NULL, rk, 0);
 	if (!h) {
 		kfree(rk);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -7964,6 +7986,7 @@ static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state)
 			mmput(mm);
 		if (target)
 			put_task_struct(target);
+		gb_ps_set_thread_apc_process(thread, prev_proc);
 		return;
 	}
 	af->caller = current;
@@ -8165,7 +8188,6 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 
 	(void)handle_attrs;
 	(void)passed_access_state;
-	(void)desired_access;
 	(void)access_mode;
 
 	if (!object || !out_handle)
@@ -8197,7 +8219,7 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 
 	if (!gb_ps_reference(object))
 		return STATUS_INVALID_PARAMETER;
-	h = gb_khandle_alloc(kind, object, NULL, NULL);
+	h = gb_khandle_alloc(kind, object, NULL, NULL, desired_access);
 	if (!h) {
 		gb_ps_dereference(object);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -12320,74 +12342,16 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 						 ULONG alloc_type,
 						 ULONG protect)
 {
-	void *p;
+	PEPROCESS target;
+	NTSTATUS st = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
 
-	(void)proc_h;
-	(void)zero_bits;
-	(void)protect;
-	if (!base_addr || !region_sz || *region_sz == 0)
-		return STATUS_INVALID_PARAMETER;
-	/*
-	 * Committing pages inside an already-mapped user view (e.g. win32kbase
-	 * committing a SEC_RESERVE GDI shared handle table view after
-	 * MmMapViewOfSection): fault the PTEs in via Linux's exception table
-	 * before Ring-0 win32k writes directly to the user address.
-	 */
-	if (*base_addr && !(alloc_type & 0x2000U) && (alloc_type & 0x1000U)) {
-		unsigned long addr = (unsigned long)(uintptr_t)*base_addr;
-		unsigned long aligned = addr & PAGE_MASK;
-		SIZE_T end = PAGE_ALIGN((addr - aligned) + *region_sz);
-
-		if (current->mm && aligned < (unsigned long)TASK_SIZE_MAX &&
-		    end > 0 && end <= (64UL << 20)) {
-			if ((protect & 0xFFU) == 0x02U)
-				fault_in_readable((const char __user *)aligned, end);
-			else
-				fault_in_writeable((char __user *)aligned, end);
-			gb_uac_restore_if_active();
-		}
-		*base_addr = (PVOID)(uintptr_t)aligned;
-		*region_sz = end;
-		return STATUS_SUCCESS;
+	if (NT_SUCCESS(st)) {
+		st = gb_section_private_vm(target, base_addr, zero_bits, region_sz,
+					   alloc_type, protect, false);
+		gb_ps_dereference(target);
 	}
-	/*
-	 * User-mode allocation in the current process (e.g. win32kbase allocating
-	 * GDI RGNATTR / DCATTR client-side attribute blocks): back with a real
-	 * anonymous user VMA via vm_mmap with MAP_POPULATE so both present PTEs
-	 * and MmUserProbeAddress checks succeed for Ring-0 win32k and user mode.
-	 */
-	if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm) {
-		unsigned long len = PAGE_ALIGN(*region_sz);
-		unsigned long hint = (unsigned long)(uintptr_t)*base_addr & PAGE_MASK;
-		unsigned long prot = PROT_READ | PROT_WRITE;
-		unsigned long flags = MAP_PRIVATE | MAP_ANONYMOUS;
-		unsigned long addr;
-
-		if (len == 0)
-			len = PAGE_SIZE;
-		if ((protect & 0xFFU) == 0x02U) /* PAGE_READONLY */
-			prot = PROT_READ;
-		else if (protect & 0xF0U)
-			prot = PROT_READ | PROT_WRITE | PROT_EXEC;
-		if ((prot & PROT_READ) && len <= (64UL << 20))
-			flags |= MAP_POPULATE;
-		addr = vm_mmap(NULL, hint, len, prot, flags, 0);
-		if (IS_ERR_VALUE(addr)) {
-			gb_uac_restore_if_active();
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
-		if ((prot & PROT_WRITE) && len <= (64UL << 20))
-			fault_in_writeable((char __user *)addr, len);
-		gb_uac_restore_if_active();
-		*base_addr = (PVOID)(uintptr_t)addr;
-		*region_sz = len;
-		return STATUS_SUCCESS;
-	}
-	p = gb_pool_alloc_common(*region_sz, 0x4D56775AU, true);
-	if (!p)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	*base_addr = p;
-	return STATUS_SUCCESS;
+	gb_uac_restore_if_active();
+	return st;
 }
 
 NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h,
@@ -12406,19 +12370,15 @@ static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 					     PSIZE_T region_sz,
 					     ULONG free_type)
 {
-	if (base_addr && *base_addr) {
-		unsigned long addr = (unsigned long)(uintptr_t)*base_addr;
+	PEPROCESS target;
+	NTSTATUS st = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
 
-		if (addr >= (unsigned long)TASK_SIZE_MAX) {
-			nt_ExFreePool(*base_addr);
-		} else if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm &&
-			   (free_type & 0x8000U) && region_sz && *region_sz) {
-			vm_munmap(addr & PAGE_MASK, PAGE_ALIGN(*region_sz));
-			gb_uac_restore_if_active();
-		}
-		*base_addr = NULL;
+	if (NT_SUCCESS(st)) {
+		st = gb_section_private_vm(target, base_addr, 0, region_sz, free_type, 0, true);
+		gb_ps_dereference(target);
 	}
-	return STATUS_SUCCESS;
+	gb_uac_restore_if_active();
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwOpenThread(PHANDLE thread_h,
@@ -12662,247 +12622,52 @@ static NTSTATUS NTAPI nt_ZwOpenSection(PHANDLE sec_h, ACCESS_MASK access,
 	return gb_section_open_handle_kernel(sec_h, access, obj_attr);
 }
 
-static void *gb_map_pe_image_from_file(struct file *filp, size_t fsz, size_t *out_sz)
-{
-	u8 *raw;
-	u8 *img = NULL;
-	loff_t pos = 0;
-	ssize_t nread;
-	u32 e_lfanew;
-	u16 num_sec, opt_sz, opt_magic;
-	u32 sz_img, sz_hdrs;
-	u32 sec_off;
-	u16 i;
-
-	if (fsz < 0x100 || fsz > (64U << 20))
-		return NULL;
-	raw = vmalloc(fsz);
-	if (!raw)
-		return NULL;
-
-	while ((size_t)pos < fsz) {
-		nread = kernel_read(filp, raw + pos, fsz - (size_t)pos, &pos);
-		if (nread <= 0)
-			break;
-	}
-	if ((size_t)pos < 0x100 || raw[0] != 'M' || raw[1] != 'Z')
-		goto out_free;
-
-	memcpy(&e_lfanew, raw + 0x3C, sizeof(e_lfanew));
-	if (e_lfanew < 0x40 || (size_t)e_lfanew + 24 + 96 > (size_t)pos)
-		goto out_free;
-	if (memcmp(raw + e_lfanew, "PE\0\0", 4) != 0)
-		goto out_free;
-
-	memcpy(&num_sec, raw + e_lfanew + 6, sizeof(num_sec));
-	memcpy(&opt_sz, raw + e_lfanew + 20, sizeof(opt_sz));
-	memcpy(&opt_magic, raw + e_lfanew + 24, sizeof(opt_magic));
-	if (opt_magic != 0x20B && opt_magic != 0x10B)
-		goto out_free;
-
-	memcpy(&sz_img, raw + e_lfanew + 24 + 56, sizeof(sz_img));
-	memcpy(&sz_hdrs, raw + e_lfanew + 24 + 60, sizeof(sz_hdrs));
-	if (sz_img < PAGE_SIZE || sz_img > (128U << 20))
-		goto out_free;
-
-	img = vzalloc(ALIGN(sz_img, PAGE_SIZE));
-	if (!img)
-		goto out_free;
-
-	if (sz_hdrs > 0) {
-		size_t ch = min_t(size_t, sz_hdrs, min_t(size_t, (size_t)pos, sz_img));
-
-		memcpy(img, raw, ch);
-	}
-
-	sec_off = e_lfanew + 24 + opt_sz;
-	for (i = 0; i < num_sec; i++) {
-		size_t sh = (size_t)sec_off + (size_t)i * 40;
-		u32 va, raw_sz, raw_ptr;
-
-		if (sh + 40 > (size_t)pos)
-			break;
-		memcpy(&va, raw + sh + 12, sizeof(va));
-		memcpy(&raw_sz, raw + sh + 16, sizeof(raw_sz));
-		memcpy(&raw_ptr, raw + sh + 20, sizeof(raw_ptr));
-		if (raw_sz == 0 || (size_t)raw_ptr >= (size_t)pos || va >= sz_img)
-			continue;
-		{
-			size_t avail = min_t(size_t, raw_sz, (size_t)pos - raw_ptr);
-			size_t room = sz_img - va;
-			size_t copy = min_t(size_t, avail, room);
-
-			memcpy(img + va, raw + raw_ptr, copy);
-		}
-	}
-
-	*out_sz = ALIGN(sz_img, PAGE_SIZE);
-out_free:
-	vfree(raw);
-	return img;
-}
-
 static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *base_addr,
 					    ULONG_PTR zero_bits, SIZE_T commit_sz,
 					    PLARGE_INTEGER sec_off, PSIZE_T view_sz,
 					    ULONG inherit_disp, ULONG alloc_type, ULONG prot)
 {
-	struct gb_khandle_entry *ent;
-	struct file *filp = NULL;
-	ULONG alloc_attrs = 0;
-	unsigned long flags;
-	loff_t fsz;
-	void *va = NULL;
-	size_t mapped_sz = 0;
-	struct gb_ksec_view *sv;
+	PVOID obj = NULL;
+	PEPROCESS target;
+	NTSTATUS status;
 
-	(void)zero_bits;
 	(void)commit_sz;
 	(void)inherit_disp;
 	(void)alloc_type;
-	(void)prot;
-
 	if (!base_addr || !view_sz)
 		return STATUS_INVALID_PARAMETER;
-
-	/* Check real Stage K7a Object Manager Section handles first */
-	{
-		PVOID sec_obj = NULL;
-
-		if (NT_SUCCESS(gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type,
-							 &sec_obj, NULL))) {
-			NTSTATUS st;
-			PVOID target_proc = NULL;
-
-			if (proc_h == (HANDLE)(LONG_PTR)-1 && current->mm) {
-				st = gb_section_map_process(sec_obj, gb_ps_current_process(),
-							    base_addr, zero_bits, sec_off,
-							    view_sz, prot ? prot : NT_PAGE_READWRITE);
-			} else if (proc_h != (HANDLE)(LONG_PTR)-1 && proc_h != NULL &&
-				   NT_SUCCESS(gb_ob_reference_by_handle(proc_h, gb_ps_process_type,
-									&target_proc, NULL))) {
-				st = gb_section_map_process(sec_obj, target_proc,
-							    base_addr, zero_bits, sec_off,
-							    view_sz, prot ? prot : NT_PAGE_READWRITE);
-				gb_ob_dereference(target_proc);
-			} else {
-				st = gb_section_map_system(sec_obj, base_addr, view_sz);
-			}
-			gb_ob_dereference(sec_obj);
-			if (unlikely(gb_trace_nt))
-				pr_info("glassbone[trace]: ZwMapViewOfSection(h=%px proc=%px) -> 0x%08x base=%px\n",
-					sec_h, proc_h, (u32)st, *base_addr);
-			gb_uac_restore_if_active();
-			return st;
-		}
+	status = gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type, &obj, NULL);
+	if (!NT_SUCCESS(status))
+		goto done;
+	/* The section object owns the validated RVA layout for SEC_IMAGE.
+	 * Neither a malformed image nor a stale process handle is a data view.
+	 */
+	status = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
+	if (NT_SUCCESS(status)) {
+		status = gb_section_map_process(obj, target, base_addr, zero_bits,
+						 sec_off, view_sz, prot ? prot : NT_PAGE_READWRITE);
+		gb_ps_dereference(target);
 	}
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(sec_h);
-	if (ent && ent->kind == GB_KHND_SECTION && ent->filp) {
-		filp = get_file(ent->filp);
-		alloc_attrs = ent->sec_alloc_attrs;
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	if (!filp) {
-		if (unlikely(gb_trace_nt))
-			pr_info("glassbone[trace]: ZwMapViewOfSection(sec=%px proc=%px) -> NOT_SUPPORTED (no file)\n",
-				sec_h, proc_h);
-		return STATUS_NOT_SUPPORTED;
-	}
-
-	fsz = i_size_read(file_inode(filp));
-	if (fsz <= 0 || fsz > (64LL << 20)) {
-		fput(filp);
-		return STATUS_INVALID_PARAMETER;
-	}
-
-	if (alloc_attrs & 0x01000000U) { /* SEC_IMAGE */
-		va = gb_map_pe_image_from_file(filp, (size_t)fsz, &mapped_sz);
-	}
-	if (!va) {
-		loff_t pos = (sec_off && sec_off->QuadPart >= 0) ? (loff_t)sec_off->QuadPart : 0;
-		size_t want;
-
-		if (pos >= fsz) {
-			fput(filp);
-			return STATUS_INVALID_PARAMETER;
-		}
-		want = (size_t)(fsz - pos);
-		if (*view_sz > 0 && *view_sz < want)
-			want = *view_sz;
-		mapped_sz = ALIGN(want, PAGE_SIZE);
-		va = vzalloc(mapped_sz);
-		if (va) {
-			size_t done = 0;
-
-			while (done < want) {
-				ssize_t nr = kernel_read(filp, (u8 *)va + done, want - done, &pos);
-
-				if (nr <= 0)
-					break;
-				done += (size_t)nr;
-			}
-		}
-	}
-	fput(filp);
-
-	if (!va)
-		return STATUS_INSUFFICIENT_RESOURCES;
-
-	sv = kzalloc(sizeof(*sv), GFP_KERNEL);
-	if (!sv) {
-		vfree(va);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	sv->owner = gb_current_driver();
-	sv->va = va;
-	sv->size = mapped_sz;
-
-	spin_lock_irqsave(&gb_ksec_view_lock, flags);
-	list_add_tail(&sv->list, &gb_ksec_views);
-	spin_unlock_irqrestore(&gb_ksec_view_lock, flags);
-
-	*base_addr = va;
-	*view_sz = mapped_sz;
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: ZwMapViewOfSection(sec=%px attrs=0x%x) -> OK va=%px sz=%zu\n",
-			sec_h, alloc_attrs, va, mapped_sz);
-	return STATUS_SUCCESS;
+	gb_ob_dereference(obj);
+done:
+	gb_uac_restore_if_active();
+	return status;
 }
 
 static NTSTATUS NTAPI nt_ZwUnmapViewOfSection(HANDLE proc_h, PVOID base_addr)
 {
-	struct gb_ksec_view *sv, *found = NULL;
-	unsigned long flags;
+	PEPROCESS target;
+	NTSTATUS status;
 
-	(void)proc_h;
 	if (!base_addr)
-		return STATUS_SUCCESS;
-
-	if ((uintptr_t)base_addr < TASK_SIZE_MAX && current->mm) {
-		NTSTATUS st = gb_section_unmap_process(gb_ps_current_process(), base_addr);
-
-		if (NT_SUCCESS(st))
-			return st;
+		return STATUS_INVALID_PARAMETER;
+	status = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
+	if (NT_SUCCESS(status)) {
+		status = gb_section_unmap_process(target, base_addr);
+		gb_ps_dereference(target);
 	}
-
-	spin_lock_irqsave(&gb_ksec_view_lock, flags);
-	list_for_each_entry(sv, &gb_ksec_views, list) {
-		if (sv->va == base_addr) {
-			list_del(&sv->list);
-			found = sv;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_ksec_view_lock, flags);
-
-	if (found) {
-		vfree(found->va);
-		kfree(found);
-	}
-	return STATUS_SUCCESS;
+	gb_uac_restore_if_active();
+	return status;
 }
 
 static NTSTATUS NTAPI nt_ZwOpenDirectoryObject(PHANDLE dir_h, ACCESS_MASK access,
@@ -16218,23 +15983,10 @@ static LONG NTAPI nt_KeQueryPriorityThread(PETHREAD thread)
 
 static LONG NTAPI nt_KeSetBasePriorityThread(PETHREAD thread, LONG inc)
 {
-	s8 *base_p;
-	s8 *prio_p;
-	LONG old_base, new_base;
+	s32 old = 0;
 
-	if (!thread)
-		return 0;
-	base_p = (s8 *)gb_ps_field(thread, gb_ps_layout.kthread_base_priority);
-	prio_p = (s8 *)gb_ps_field(thread, gb_ps_layout.kthread_priority);
-	old_base = (LONG)READ_ONCE(*base_p);
-	new_base = 8 + inc;
-	if (new_base < 1)
-		new_base = 1;
-	else if (new_base > 31)
-		new_base = 31;
-	WRITE_ONCE(*base_p, (s8)new_base);
-	WRITE_ONCE(*prio_p, (s8)new_base);
-	return old_base - 8;
+	gb_ps_set_thread_priority_delta(thread, inc, &old);
+	return old;
 }
 
 static USHORT NTAPI nt_KeGetCurrentNodeNumber(void)
@@ -16627,8 +16379,10 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 	st = gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
 				    sec_off, view_sz, prot);
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: MmMapViewOfSection(sec=%px, pid=%u) -> 0x%08x\n",
-			sec_obj, proc ? (u32)(uintptr_t)gb_ps_process_id(proc) : 0, (u32)st);
+		pr_info("glassbone[trace]: MmMapViewOfSection(target=%u session=%u size=%zu) -> 0x%08x\n",
+			proc ? (u32)(uintptr_t)gb_ps_process_id(proc) : 0,
+			proc ? gb_ps_process_session_id(proc) : 0,
+			NT_SUCCESS(st) && view_sz ? (size_t)*view_sz : 0, (u32)st);
 	gb_uac_restore_if_active();
 	return st;
 }
@@ -17948,14 +17702,12 @@ static NTSTATUS NTAPI nt_PsReferenceProcessFilePointer(PEPROCESS proc, PVOID *ou
 
 static UCHAR NTAPI nt_PsGetProcessPriorityClass(PEPROCESS proc)
 {
-	(void)proc;
-	return 2; /* PROCESS_PRIORITY_CLASS_NORMAL */
+	return gb_ps_get_priority_class(proc);
 }
 
 static void NTAPI nt_PsSetProcessPriorityClass(PEPROCESS proc, UCHAR prio)
 {
-	(void)proc;
-	(void)prio;
+	gb_ps_set_priority_class(proc, prio);
 }
 
 static PVOID NTAPI nt_PsGetProcessSecurityPort(PEPROCESS proc)
@@ -21245,24 +20997,6 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		gb_khandle_free_entry(kh);
 	}
 
-	/* 5. Unmap any leaked kernel section views owned by this driver */
-	{
-		struct gb_ksec_view *sv, *sv_tmp;
-		LIST_HEAD(dead_views);
-
-		spin_lock_irqsave(&gb_ksec_view_lock, flags);
-		list_for_each_entry_safe(sv, sv_tmp, &gb_ksec_views, list) {
-			if (sv->owner == drv)
-				list_move(&sv->list, &dead_views);
-		}
-		spin_unlock_irqrestore(&gb_ksec_view_lock, flags);
-
-		list_for_each_entry_safe(sv, sv_tmp, &dead_views, list) {
-			list_del(&sv->list);
-			vfree(sv->va);
-			kfree(sv);
-		}
-	}
 }
 
 void gb_nt_exports_exit(void)

@@ -21,3 +21,8 @@ EXPORTS
     IoCreateSymbolicLink
     IoDeleteSymbolicLink
     IoCompleteRequest
+    ZwAllocateVirtualMemory
+    ZwQueryVirtualMemory
+    ZwWriteVirtualMemory
+    ZwReadVirtualMemory
+    ZwFreeVirtualMemory

@@ -6,6 +6,7 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
@@ -19,11 +20,18 @@
 #include "nt_syscall.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
+#include "nt_child.h"
+#include "nt_se.h"
+#include "nt_ps.h"
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_input.h"
 #include "nt_wddm.h"
 #include "nt_win32k_exports.h"
+
+bool gb_trace_session;
+module_param_named(trace_session, gb_trace_session, bool, 0600);
+MODULE_PARM_DESC(trace_session, "Trace NT process startup, GUI conversion and missing port names");
 
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
@@ -335,7 +343,46 @@ static long gb_ioctl_register_process(unsigned long arg)
 	}
 	req->image_path[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
 	req->command_line[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
+	if (req->flags & GB_PROC_FLAG_START_SUSPENDED) {
+		u32 sid = (req->flags >> GB_PROC_SESSION_SHIFT) & GB_PROC_SESSION_MASK;
+
+		char image[GLASSBONE_MAX_WIN_PATH];
+
+		if (gb_nt_registered_image(current, image, sizeof(image))) {
+			kfree(req);
+			return -EALREADY;
+		}
+		if (sid != gb_ps_process_session_id(gb_ps_current_process())) {
+			kfree(req);
+			return -EPERM;
+		}
+	}
 	rc = gb_nt_register_process(req);
+	if (!rc && (req->flags & GB_PROC_FLAG_START_SUSPENDED)) {
+		PETHREAD t = gb_ps_reference_thread_of_task(current);
+		NTSTATUS status = t ? gb_ps_arm_start_suspended(t) : STATUS_INSUFFICIENT_RESOURCES;
+
+		if (NT_SUCCESS(status))
+			status = gb_ps_wait_for_start(t);
+		if (unlikely(gb_trace_session) && NT_SUCCESS(status)) {
+			PEPROCESS proc = gb_ps_current_process();
+			u64 gdi = 0;
+			int view = !req->peb_addr || get_user(gdi,
+				(u64 __user *)(uintptr_t)(req->peb_addr + 0xf8)) ? -1 : !!gdi;
+
+			pr_info("glassbone[session]: resume pid=%d cid=%u sid=%u w32p=%u callout=%u gdi=%d\n",
+				task_tgid_vnr(current), (u32)(uintptr_t)gb_ps_process_id(proc),
+				gb_ps_process_session_id(proc),
+				!!READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)),
+				gb_ps_process_w32_callout_done(proc), view);
+		}
+		if (t)
+			gb_ps_dereference(t);
+		if (!NT_SUCCESS(status)) {
+			gb_nt_unregister_current_process();
+			rc = -EINTR;
+		}
+	}
 	kfree(req);
 	return rc;
 }
@@ -365,7 +412,34 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 
 	if (copy_from_user(&op, (void __user *)arg, sizeof(op)))
 		return -EFAULT;
-	if (op.op == GB_HANDLE_OP_INHERIT) {
+	if (op.op == GB_HANDLE_OP_PREPARE_CHILD) {
+		struct file *ticket = gb_child_prepare(&op);
+
+		if (ticket) {
+			int fd = get_unused_fd_flags(O_CLOEXEC);
+
+			if (fd < 0) {
+				fput(ticket);
+				return fd;
+			}
+			op.handle = fd;
+			if (copy_to_user((void __user *)arg, &op, sizeof(op))) {
+				put_unused_fd(fd);
+				fput(ticket);
+				return -EFAULT;
+			}
+			fd_install(fd, ticket);
+			return 0;
+		}
+		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_SYSTEM_PROCESS) {
+		op.nt_status = op.options > 1 ? STATUS_INVALID_PARAMETER :
+			gb_se_bootstrap_system_process(op.kind, op.options != 0);
+		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_ADOPT_CHILD) {
+		gb_child_adopt(&op);
+		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_INHERIT) {
 		struct task_struct *parent = gb_nt_inherit_parent(filp->private_data);
 
 		op.nt_status = parent ? gb_ob_inherit_handles(parent, &op) : STATUS_ACCESS_DENIED;

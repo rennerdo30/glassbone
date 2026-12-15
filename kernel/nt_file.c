@@ -805,18 +805,24 @@ static const struct gb_ob_native_procs gb_file_procs = {
 struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir)
 {
 	PVOID obj = NULL;
-	struct gb_file *f;
-	struct file *filp = NULL;
+	struct file *filp;
 
 	if (!NT_SUCCESS(gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL)))
 		return NULL;
-	f = obj;
-	if (out_is_dir)
-		*out_is_dir = f->is_dir;
-	if (f->filp)
-		filp = get_file(f->filp);
+	filp = gb_file_ref_object_filp(obj, out_is_dir);
 	gb_ob_dereference(obj);
 	return filp;
+}
+
+struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir)
+{
+	struct gb_file *f = object;
+
+	if (!object || gb_ob_type_of(object) != gb_io_file_object_type)
+		return NULL;
+	if (out_is_dir)
+		*out_is_dir = f->is_dir;
+	return f->filp ? get_file(f->filp) : NULL;
 }
 
 static void gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)

@@ -122,6 +122,7 @@ struct gb_nt_syscall {
  */
 #define GB_PROC_FLAG_WOW64       0x00000001U
 #define GB_PROC_FLAG_HAS_SESSION 0x00000002U
+#define GB_PROC_FLAG_START_SUSPENDED 0x04
 #define GB_PROC_SESSION_SHIFT    16U
 #define GB_PROC_SESSION_MASK     0xFFU
 
@@ -193,6 +194,14 @@ struct gb_load_image_set {
  * array of options handle values. An absent array selects all inheritable entries.
  */
 #define GB_HANDLE_OP_INHERIT 8
+/* Prepare returns a single-use descriptor for a direct child. 'handle' is
+ * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS.
+ * Adopt consumes the descriptor in 'handle', returning the session in 'kind'.
+ */
+#define GB_HANDLE_OP_PREPARE_CHILD 9
+#define GB_HANDLE_OP_ADOPT_CHILD 10
+/* Privileged launcher only. kind = requested session, options = initial process. */
+#define GB_HANDLE_OP_SYSTEM_PROCESS 11
 
 /* GB_HANDLE_OP_DUPLICATE options */
 #define GB_DUPLICATE_CLOSE_SOURCE 0x1
