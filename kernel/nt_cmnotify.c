@@ -53,8 +53,9 @@ struct gb_cmnotify {
 	struct mutex operations;
 	struct gb_wnf_source source;
 	u32 head, queued, sequence;
+	u32 wnf_seq, wnf_stamp;
 	struct cm_selector selector;
-	bool closed, kick, overflow;
+	bool closed, kick, overflow, notify_pending;
 	struct cm_record records[CM_SLOTS];
 };
 
@@ -95,7 +96,8 @@ static DECLARE_WORK(cm_work, cm_publish);
 
 /* WNF holds its mutex when accessing this queue. No producer, detach or
  * worker path enters WNF with cm_lock held. Lookup uses a fresh name on
- * every registration, including re-registration of an existing File. */
+ * every registration, including re-registration of an existing File.
+ * WNF is the change signal; CM_GET owns dequeuing from watch->records[]. */
 static u32 cm_source_peek(u64 name, void *out, u32 capacity, u32 *stamp)
 {
 	struct gb_cmnotify *watch;
@@ -106,12 +108,18 @@ static u32 cm_source_peek(u64 name, void *out, u32 capacity, u32 *stamp)
 	list_for_each_entry(watch, &cm_watches, node) {
 		const struct cm_record *record;
 
-		if (watch->source.name != name || !watch->queued)
+		if (watch->source.name != name)
 			continue;
+		if (!watch->notify_pending || !watch->queued || watch->wnf_stamp)
+			break;
 		record = &watch->records[watch->head];
 		if (record->bytes <= capacity) {
+			if (!++watch->wnf_seq)
+				++watch->wnf_seq;
+			watch->wnf_stamp = watch->wnf_seq;
+			watch->notify_pending = false;
 			bytes = record->bytes;
-			*stamp = record->stamp;
+			*stamp = watch->wnf_stamp;
 			memcpy(out, &record->body, bytes);
 		}
 		break;
@@ -120,6 +128,9 @@ static u32 cm_source_peek(u64 name, void *out, u32 capacity, u32 *stamp)
 	return bytes;
 }
 
+/* Acknowledging a WNF delivery clears only the in-flight WNF publication so
+ * subsequent changes can publish. Live queued records stay until CM_GET reads
+ * them or the registration detaches. */
 static bool cm_source_consume(u64 name, u32 stamp)
 {
 	struct gb_cmnotify *watch;
@@ -128,11 +139,12 @@ static bool cm_source_consume(u64 name, u32 stamp)
 
 	spin_lock_irqsave(&cm_lock, flags);
 	list_for_each_entry(watch, &cm_watches, node) {
-		if (watch->source.name != name || !watch->queued ||
-		    watch->records[watch->head].stamp != stamp)
+		if (watch->source.name != name)
 			continue;
-		watch->head = (watch->head + 1) % CM_SLOTS;
-		if (--watch->queued) {
+		if (!watch->wnf_stamp || watch->wnf_stamp != stamp)
+			break;
+		watch->wnf_stamp = 0;
+		if (watch->notify_pending && (watch->queued || watch->overflow)) {
 			watch->kick = true;
 			schedule_work(&cm_work);
 		}
@@ -174,7 +186,8 @@ static void cm_detach_locked(struct gb_cmnotify *watch)
 		cm_count--;
 	}
 	watch->head = watch->queued = watch->sequence = 0;
-	watch->kick = watch->overflow = false;
+	watch->wnf_seq = watch->wnf_stamp = 0;
+	watch->kick = watch->overflow = watch->notify_pending = false;
 }
 
 void gb_cmnotify_close(struct gb_cmnotify *watch)
@@ -225,6 +238,7 @@ void gb_cmnotify_interface(const GUID *guid, const char *link, bool arrival)
 	struct cm_change change = { .action = arrival ? 0 : 1 };
 	unsigned long flags;
 	unsigned int matched = 0, dropped = 0;
+	bool kick = false;
 	u32 chars, i, bytes;
 
 	if (!guid || !link || !*link)
@@ -246,9 +260,14 @@ void gb_cmnotify_interface(const GUID *guid, const char *link, bool arrival)
 		if (!++watch->sequence)
 			++watch->sequence;
 		if (watch->queued == CM_SLOTS) {
-			/* Preserve the in-flight head. Signal the gap on direct
-			 * reads and through the stamp on the next publication. */
+			/* Preserve the oldest queued records. Report the gap on
+			 * CM_GET and wake subscribers if no WNF signal is ready. */
 			watch->overflow = true;
+			watch->notify_pending = true;
+			if (!watch->wnf_stamp) {
+				watch->kick = true;
+				kick = true;
+			}
 			dropped++;
 			continue;
 		}
@@ -256,11 +275,15 @@ void gb_cmnotify_interface(const GUID *guid, const char *link, bool arrival)
 		record->stamp = watch->sequence;
 		record->bytes = bytes;
 		memcpy(&record->body, &change, bytes);
-		if (!watch->queued++)
+		watch->queued++;
+		watch->notify_pending = true;
+		if (!watch->wnf_stamp) {
 			watch->kick = true;
+			kick = true;
+		}
 		matched++;
 	}
-	if (matched)
+	if (kick)
 		schedule_work(&cm_work);
 	spin_unlock_irqrestore(&cm_lock, flags);
 	if (unlikely(gb_trace_session) && (matched || dropped))
@@ -268,49 +291,88 @@ void gb_cmnotify_interface(const GUID *guid, const char *link, bool arrival)
 				    arrival, matched, dropped);
 }
 
-/* GET is a competing reader of the same queue. Reserve both outputs
- * before committing a stamp, including a split-page IO_STATUS_BLOCK. */
+/* CM_GET owns dequeuing from watch->records[], including while a WNF delivery
+ * is in flight. Reserve both user outputs before committing the dequeue,
+ * including a split-page IO_STATUS_BLOCK. */
 static NTSTATUS cm_get(struct gb_cmnotify *watch, const u64 *a, u64 *info, bool *published)
 {
 	struct gb_wnf_output output = {}, status = {};
 	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
 	struct cm_change change;
 	unsigned long flags;
-	u32 bytes, stamp;
+	u32 bytes = 0, stamp = 0, clear_wnf_stamp = 0;
+	bool kick = false;
 	NTSTATUS st = STATUS_SUCCESS;
 
 	if ((u32)a[7])
 		return STATUS_INVALID_PARAMETER;
 	spin_lock_irqsave(&cm_lock, flags);
-	if (watch->closed || list_empty(&watch->node))
+	if (watch->closed || list_empty(&watch->node)) {
 		st = STATUS_INVALID_HANDLE;
-	else if (watch->overflow) {
+	} else if (watch->overflow) {
 		watch->overflow = false;
+		if (watch->queued) {
+			watch->notify_pending = true;
+			if (!watch->wnf_stamp) {
+				watch->kick = true;
+				kick = true;
+			}
+		}
 		st = STATUS_BUFFER_OVERFLOW;
+	} else if (!watch->queued) {
+		st = STATUS_NO_MORE_ENTRIES;
+	} else {
+		const struct cm_record *record = &watch->records[watch->head];
+
+		bytes = record->bytes;
+		stamp = record->stamp;
+		if ((u32)a[9] < bytes)
+			st = STATUS_BUFFER_TOO_SMALL;
+		else
+			memcpy(&change, &record->body, bytes);
 	}
 	spin_unlock_irqrestore(&cm_lock, flags);
+	if (kick)
+		schedule_work(&cm_work);
 	if (!NT_SUCCESS(st))
 		return st;
-	bytes = cm_source_peek(watch->source.name, &change, sizeof(change), &stamp);
-	if (!bytes)
-		return STATUS_NO_MORE_ENTRIES;
-	if ((u32)a[9] < bytes)
-		return STATUS_BUFFER_TOO_SMALL;
 	if (!gb_wnf_pin_output(&output, a[8], bytes))
 		return STATUS_ACCESS_VIOLATION;
-	if (!gb_wnf_pin_output(&status, a[4], sizeof(iosb)))
+	if (!gb_wnf_pin_output(&status, a[4], sizeof(iosb))) {
 		st = STATUS_ACCESS_VIOLATION;
-	else if (a[8] < a[4] + sizeof(iosb) && a[4] < a[8] + bytes)
+	} else if (a[8] < a[4] + sizeof(iosb) && a[4] < a[8] + bytes) {
 		st = STATUS_INVALID_PARAMETER;
-	else if (!gb_wnf_source_take(&watch->source, stamp, &change, bytes))
-		st = STATUS_NO_MORE_ENTRIES;
-	else {
-		*info = bytes;
-		iosb.Information = bytes;
-		*published = true;
+	} else {
+		spin_lock_irqsave(&cm_lock, flags);
+		if (watch->closed || list_empty(&watch->node)) {
+			st = STATUS_INVALID_HANDLE;
+		} else if (!watch->queued || watch->records[watch->head].stamp != stamp) {
+			st = STATUS_NO_MORE_ENTRIES;
+		} else {
+			watch->head = (watch->head + 1) % CM_SLOTS;
+			watch->queued--;
+			if (watch->queued || watch->overflow) {
+				watch->notify_pending = true;
+				if (!watch->wnf_stamp) {
+					watch->kick = true;
+					kick = true;
+				}
+			} else {
+				watch->notify_pending = false;
+				clear_wnf_stamp = watch->wnf_stamp;
+			}
+			*info = bytes;
+			iosb.Information = bytes;
+			*published = true;
+		}
+		spin_unlock_irqrestore(&cm_lock, flags);
 	}
 	gb_wnf_release_output(&output, *published ? &change : NULL);
 	gb_wnf_release_output(&status, *published ? &iosb : NULL);
+	if (clear_wnf_stamp)
+		gb_wnf_source_clear(&watch->source, clear_wnf_stamp);
+	if (kick)
+		schedule_work(&cm_work);
 	return st;
 }
 

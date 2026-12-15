@@ -31,7 +31,7 @@ struct gb_wnf_source_ops {
 NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source, u32 capacity,
 			      const struct gb_wnf_source_ops *ops);
 void gb_wnf_source_publish(const struct gb_wnf_source *source);
-bool gb_wnf_source_take(const struct gb_wnf_source *source, u32 stamp, const void *data, u32 len);
+void gb_wnf_source_clear(const struct gb_wnf_source *source, u32 stamp);
 void gb_wnf_source_delete(struct gb_wnf_source *source);
 void gb_wnf_process_exit(struct pid *owner, u64 exec_id);
 

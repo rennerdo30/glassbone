@@ -555,13 +555,13 @@ out:
 	mutex_unlock(&gb_wnf_lock);
 }
 
-/* Drivers retain queued data until a successful WNF acknowledgement or
- * a direct read. A failed copy or STATUS_RETRY keeps the same head. */
+/* An acknowledgement retires a publication, leaving any backing driver
+ * queue to the driver. A failed copy or STATUS_RETRY keeps the same stamp. */
 static bool gb_wnf_consume_locked(struct gb_wnf_entry *e, u32 stamp)
 {
 	struct gb_wnf_sub *sub;
 
-	if ((e->source_ready && stamp != e->change_stamp) ||
+	if (!e->source_ready || stamp != e->change_stamp ||
 	    !e->source_ops->consume(e->state_name, stamp))
 		return false;
 	e->source_ready = false;
@@ -570,33 +570,25 @@ static bool gb_wnf_consume_locked(struct gb_wnf_entry *e, u32 stamp)
 	return true;
 }
 
-/* The reader captured the head and pinned its outputs. A delivery already
- * handed to a subscriber has priority until it is acknowledged. */
-bool gb_wnf_source_take(const struct gb_wnf_source *source, u32 stamp, const void *data, u32 len)
+/* A direct reader drained the driver queue. Withdraw an undelivered
+ * notification only if the stamp still matches. A callback already in
+ * progress acknowledges its own delivery. Never replace data under an
+ * existing stamp with a later record from the queue. */
+void gb_wnf_source_clear(const struct gb_wnf_source *source, u32 stamp)
 {
 	struct gb_wnf_entry *e;
 	struct gb_wnf_sub *sub;
-	bool taken = false;
 
 	mutex_lock(&gb_wnf_lock);
 	e = gb_wnf_find_locked(source->name, source->scope);
-	if (!e || !e->source_ops || !data || !len || len > e->max_size)
+	if (!e || !e->source_ops)
 		goto out;
 	list_for_each_entry(sub, &e->subs, entry_node)
 		if (sub->pending_stamp)
 			goto out;
-	taken = gb_wnf_consume_locked(e, stamp);
-	if (taken) {
-		/* GET may win before the publisher. Preserve the same queryable
-		 * state without delivering an already consumed head a second time. */
-		memcpy(e->data, data, len);
-		e->data_len = len;
-		e->change_stamp = stamp;
-		e->has_data = true;
-	}
+	gb_wnf_consume_locked(e, stamp);
 out:
 	mutex_unlock(&gb_wnf_lock);
-	return taken;
 }
 
 void gb_wnf_source_delete(struct gb_wnf_source *source)
