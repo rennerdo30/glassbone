@@ -67,6 +67,7 @@
 #include "nt_input.h"
 #include "nt_wddm.h"
 #include "nt_services.h"
+#include "nt_system_info.h"
 #include "nt_win32k_exports.h"
 #include "pe_loader.h"
 #include "win_fpu.h"
@@ -5198,41 +5199,9 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		pr_info("glassbone[trace]: ZwQuerySystemInformation(class=%u, len=%u)\n",
 			info_class, sys_info_len);
 
+	if (gb_sysinfo_handles_class(info_class))
+		return gb_sysinfo_query_kernel(info_class, sys_info, sys_info_len, ret_len);
 	switch (info_class) {
-	case 0: { /* SystemBasicInformation */
-		struct {
-			ULONG     Reserved;
-			ULONG     TimerResolution;
-			ULONG     PageSize;
-			ULONG     NumberOfPhysicalPages;
-			ULONG     LowestPhysicalPageNumber;
-			ULONG     HighestPhysicalPageNumber;
-			ULONG     AllocationGranularity;
-			ULONG_PTR MinimumUserModeAddress;
-			ULONG_PTR MaximumUserModeAddress;
-			ULONG_PTR ActiveProcessorsAffinityMask;
-			CCHAR     NumberOfProcessors;
-			uint8_t   _pad[7];
-		} basic;
-		unsigned int ncpus = num_online_cpus();
-
-		if (ret_len)
-			*ret_len = sizeof(basic);
-		if (!sys_info || sys_info_len < sizeof(basic))
-			return STATUS_INFO_LENGTH_MISMATCH;
-		memset(&basic, 0, sizeof(basic));
-		basic.TimerResolution = 156250;
-		basic.PageSize = PAGE_SIZE;
-		basic.NumberOfPhysicalPages = (ULONG)totalram_pages();
-		basic.AllocationGranularity = 65536;
-		basic.MinimumUserModeAddress = 0x10000ULL;
-		basic.MaximumUserModeAddress = 0x00007FFFFFFEFFFFULL;
-		basic.NumberOfProcessors = (CCHAR)ncpus;
-		basic.ActiveProcessorsAffinityMask =
-			(ncpus >= 64) ? ~0ULL : (BIT_ULL(ncpus) - 1ULL);
-		memcpy(sys_info, &basic, sizeof(basic));
-		return STATUS_SUCCESS;
-	}
 	case 5: /* SystemProcessInformation */
 		return gb_ps_query_system_process_info_kernel(sys_info, sys_info_len, ret_len);
 	case 11: /* SystemModuleInformation */

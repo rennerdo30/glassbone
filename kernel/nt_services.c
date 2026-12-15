@@ -9,6 +9,7 @@
 #include <linux/string.h>
 
 #include "nt_services.h"
+#include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
 
 struct gb_service {
@@ -117,6 +118,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtOpenProcess",              gb_svc_NtOpenProcess },
 	{ "NtOpenThread",               gb_svc_NtOpenThread },
 	{ "NtTerminateProcess",         .terminate = gb_svc_NtTerminateProcess },
+	{ "NtQuerySystemInformation",   gb_svc_NtQuerySystemInformation },
 	{ "NtQueryInformationProcess",  gb_svc_NtQueryInformationProcess },
 	{ "NtSetInformationProcess",    gb_svc_NtSetInformationProcess },
 	{ "NtQueryInformationThread",   gb_svc_NtQueryInformationThread },

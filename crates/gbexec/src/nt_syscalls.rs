@@ -6721,65 +6721,6 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
     let len = args[2] as usize;
     let ret_len = args[3] as *mut u32;
     match class {
-        1 => {
-            // SystemProcessorInformation (12 bytes)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 12 };
-            }
-            if out.is_null() || len < 12 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe {
-                ptr::write_bytes(out, 0, 12);
-                ptr::copy_nonoverlapping(9u16.to_le_bytes().as_ptr(), out, 2); // PROCESSOR_ARCHITECTURE_AMD64
-                ptr::copy_nonoverlapping(6u16.to_le_bytes().as_ptr(), out.add(2), 2);
-            }
-            STATUS_SUCCESS
-        }
-        2 => {
-            // SystemPerformanceInformation (344 bytes on x64): feeds GlobalMemoryStatusEx
-            const SZ: usize = 344;
-            if !ret_len.is_null() {
-                unsafe { *ret_len = SZ as u32 };
-            }
-            if out.is_null() || len < 64 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let n = len.min(SZ);
-            let mem = crate::runtime::host_mem_info();
-            let avail_pages = (mem.available_bytes / 4096).min(u32::MAX as u64) as u32;
-            let commit_pages = (mem.committed_bytes / 4096).min(u32::MAX as u64) as u32;
-            let limit_pages = (mem.commit_limit_bytes / 4096).min(u32::MAX as u64) as u32;
-            unsafe {
-                ptr::write_bytes(out, 0, n);
-                // +0x30 AvailablePages, +0x34 CommittedPages, +0x38 CommitLimit, +0x3C PeakCommitment
-                ptr::copy_nonoverlapping(avail_pages.to_le_bytes().as_ptr(), out.add(0x30), 4);
-                ptr::copy_nonoverlapping(commit_pages.to_le_bytes().as_ptr(), out.add(0x34), 4);
-                ptr::copy_nonoverlapping(limit_pages.to_le_bytes().as_ptr(), out.add(0x38), 4);
-                ptr::copy_nonoverlapping(commit_pages.to_le_bytes().as_ptr(), out.add(0x3C), 4);
-            }
-            STATUS_SUCCESS
-        }
-        3 => {
-            // SystemTimeOfDayInformation (48 bytes)
-            if !ret_len.is_null() {
-                unsafe { *ret_len = 48 };
-            }
-            if out.is_null() || len < 48 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let now = current_filetime();
-            unsafe {
-                ptr::write_bytes(out, 0, 48);
-                ptr::copy_nonoverlapping(
-                    now.saturating_sub(600_000_000).to_le_bytes().as_ptr(),
-                    out,
-                    8,
-                );
-                ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), out.add(8), 8);
-            }
-            STATUS_SUCCESS
-        }
         0x49 => {
             // SystemLogicalProcessorInformation (class 73): feeds KernelBase!GetLogicalProcessorInformation.
             // Each SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry is 32 bytes on x64:
@@ -6852,35 +6793,6 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
                 unsafe {
                     ptr::copy_nonoverlapping(rec.as_ptr(), out.add(idx * 32), 32);
                 }
-            }
-            STATUS_SUCCESS
-        }
-        0xB6 => {
-            // SystemMemoryUsageInformation (56 bytes on Win11 x64): feeds KernelBase!GlobalMemoryStatusEx
-            // +0x00 TotalPhysicalBytes, +0x08 AvailableBytes, +0x10 ResidentAvailableBytes,
-            // +0x18 CommittedBytes, +0x20 SharedCommittedBytes, +0x28 CommitLimitBytes, +0x30 PeakCommitmentBytes
-            const SZ: usize = 56;
-            if !ret_len.is_null() {
-                unsafe { *ret_len = SZ as u32 };
-            }
-            if out.is_null() || len < SZ {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let mem = crate::runtime::host_mem_info();
-            let total_phys: u64 = mem.total_bytes;
-            let avail_phys: u64 = mem.available_bytes;
-            let committed: u64 = mem.committed_bytes;
-            let shared: u64 = mem.shared_bytes;
-            let commit_limit: u64 = mem.commit_limit_bytes;
-            unsafe {
-                ptr::write_bytes(out, 0, SZ);
-                ptr::copy_nonoverlapping(total_phys.to_le_bytes().as_ptr(), out, 8);
-                ptr::copy_nonoverlapping(avail_phys.to_le_bytes().as_ptr(), out.add(0x08), 8);
-                ptr::copy_nonoverlapping(avail_phys.to_le_bytes().as_ptr(), out.add(0x10), 8);
-                ptr::copy_nonoverlapping(committed.to_le_bytes().as_ptr(), out.add(0x18), 8);
-                ptr::copy_nonoverlapping(shared.to_le_bytes().as_ptr(), out.add(0x20), 8);
-                ptr::copy_nonoverlapping(commit_limit.to_le_bytes().as_ptr(), out.add(0x28), 8);
-                ptr::copy_nonoverlapping(committed.to_le_bytes().as_ptr(), out.add(0x30), 8);
             }
             STATUS_SUCCESS
         }

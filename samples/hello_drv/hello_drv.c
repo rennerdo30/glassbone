@@ -43,6 +43,8 @@ DECLSPEC_IMPORT NTSTATUS NTAPI IoSetDeviceInterfaceState(PUNICODE_STRING link, B
 DECLSPEC_IMPORT void  NTAPI IoCompleteRequest(PIRP irp, CCHAR priority_boost);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwAllocateVirtualMemory(HANDLE process, PVOID *base,
 	ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
+DECLSPEC_IMPORT NTSTATUS NTAPI ZwQuerySystemInformation(ULONG info_class, PVOID info,
+	ULONG size, PULONG returned);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwQueryVirtualMemory(HANDLE process, PVOID base,
 	ULONG info_class, PVOID info, SIZE_T size, PSIZE_T returned);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwQueryInformationProcess(HANDLE process, ULONG info_class,
@@ -80,6 +82,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewInSystemSpace(PVOID base);
 #define IOCTL_GLASSBONE_SYSTEM_VM_SELFTEST 0x0022200CU
 #define IOCTL_GLASSBONE_IMAGE_VM_SELFTEST 0x00222010U
 #define IOCTL_GLASSBONE_INTERFACE_STATE 0x00222014U
+#define IOCTL_GLASSBONE_SYSINFO 0x00222018U
 #define MEM_RELEASE             0x00008000U
 #define SEC_RESERVE             0x04000000U
 #define SECTION_MAP_WRITE       0x0002U
@@ -91,6 +94,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewInSystemSpace(PVOID base);
 #define STATUS_NOT_MAPPED_VIEW  ((NTSTATUS)0xC0000019L)
 #define STATUS_SECTION_PROTECTION ((NTSTATUS)0xC000004EL)
 #define STATUS_MEMORY_NOT_ALLOCATED ((NTSTATUS)0xC00000A0L)
+#define HELLO_INVALID_ADDRESS   ((NTSTATUS)0xC0000141L)
 #define HELLO_POOL_TAG          0x4F4C4C48U /* 'HLLO' */
 
 struct hello_dev_ext {
@@ -129,6 +133,79 @@ static size_t append_u64(char *dst, size_t cap, size_t pos, uint64_t v)
 	return pos;
 }
 
+struct hello_vm_region {
+	PVOID base;
+	ULONG protect, type;
+	SIZE_T size, commit, partition, node;
+};
+
+struct hello_vm_image {
+	PVOID base;
+	SIZE_T size;
+	ULONG flags, padding;
+};
+
+struct hello_vm_extension {
+	ULONG type, flags;
+	SIZE_T relative_base, size;
+};
+
+_Static_assert(sizeof(struct hello_vm_region) == 48, "x64 region");
+_Static_assert(sizeof(struct hello_vm_image) == 24, "x64 image");
+_Static_assert(sizeof(struct hello_vm_extension) == 24, "x64 extension");
+
+static int hello_vm_regions(HANDLE process, PVOID base, SIZE_T size, ULONG initial,
+			    ULONG legacy, ULONG extended)
+{
+	struct hello_vm_region r;
+	SIZE_T bytes, minimum, expected_charge = 0;
+	NTSTATUS st;
+	ULONG cls;
+
+	for (cls = 3; cls <= 7; cls += 4) {
+		minimum = cls == 3 ? 24 : 32;
+		bytes = 0xabcd;
+		r.base = NULL;
+		st = ZwQueryVirtualMemory(process, (char *)base + 17, cls, &r, minimum - 1, &bytes);
+		if (st != STATUS_INFO_LENGTH_MISMATCH || bytes != 0xabcd || r.base)
+			return 0;
+		r.commit = r.partition = r.node = ~(SIZE_T)0;
+		st = ZwQueryVirtualMemory(process, (char *)base + 17, cls, &r, minimum, &bytes);
+		if (!NT_SUCCESS(st) || bytes != minimum || r.base != base || r.size != size ||
+		    r.protect != initial || r.type != (cls == 3 ? legacy : extended) ||
+		    (cls == 3 && r.commit != ~(SIZE_T)0) || r.partition != ~(SIZE_T)0 ||
+		    r.node != ~(SIZE_T)0)
+			return 0;
+		st = ZwQueryVirtualMemory(process, base, cls, &r, sizeof(r), &bytes);
+		if (!NT_SUCCESS(st) || bytes != sizeof(r) || r.commit > size || (r.commit & 4095) ||
+		    r.partition || r.node || (legacy == MEM_PRIVATE && r.commit != size) ||
+		    (cls == 7 && r.commit != expected_charge))
+			return 0;
+		expected_charge = r.commit;
+	}
+	return 1;
+}
+
+/* The released address was allocated and freed by this request. An
+ * existing non-image produces an empty class 6 result. A free page has
+ * no allocation for any of the other information classes.
+ */
+static int hello_vm_free_queries(HANDLE self, PVOID base)
+{
+	static const ULONG classes[] = { 2, 3, 6, 7, 14 };
+	SIZE_T bytes = 0xabcd;
+	ULONG i;
+
+	for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+		uint64_t result[6] = { 0, 0, 0x1234 };
+		NTSTATUS st = ZwQueryVirtualMemory(self, base, classes[i], result, sizeof(result), &bytes);
+
+		if (st != HELLO_INVALID_ADDRESS || bytes != 0xabcd || result[2] != 0x1234)
+			return 0;
+	}
+	return 1;
+}
+
 /* No caller-supplied handles, sizes, addresses or data. Keep the original
  * allocation for cleanup even when a later in/out argument is changed.
  */
@@ -136,6 +213,8 @@ static NTSTATUS hello_vm_selftest(void)
 {
 	HANDLE self = (HANDLE)(LONG_PTR)-1;
 	MEMORY_BASIC_INFORMATION info;
+	struct hello_vm_image image = { NULL, 1, 2, 3 };
+	struct hello_vm_extension ext = { 0 };
 	PVOID base = NULL, boundary, addr;
 	SIZE_T size = 4097, count = 0, zero = 0;
 	USHORT marker = 0xa55a, value = 0;
@@ -153,8 +232,31 @@ static NTSTATUS hello_vm_selftest(void)
 	stage = "query";
 	st = ZwQueryVirtualMemory(self, base, 0, &info, sizeof(info), &count);
 	if (!NT_SUCCESS(st) || count != sizeof(info) || info.BaseAddress != base ||
-	    info.RegionSize < size || info.Type != MEM_PRIVATE ||
+	    info.RegionSize != size || info.AllocationBase != base || info.Type != MEM_PRIVATE ||
 	    info.State != MEM_COMMIT || info.Protect != NT_PAGE_READWRITE)
+		goto release_failed;
+	stage = "private regions";
+	if (!hello_vm_regions(self, base, size, NT_PAGE_READWRITE, MEM_PRIVATE, 1))
+		goto release_failed;
+	stage = "private image";
+	st = ZwQueryVirtualMemory(self, base, 6, &image, sizeof(image), &count);
+	if (!NT_SUCCESS(st) || count != sizeof(image) || image.base || image.size || image.flags || image.padding)
+		goto release_failed;
+	stage = "private extension";
+	st = ZwQueryVirtualMemory(self, base, 14, &ext, sizeof(ext), NULL);
+	if (st != HELLO_INVALID_ADDRESS)
+		goto release_failed;
+	stage = "private filename";
+	st = ZwQueryVirtualMemory(self, base, 2, &info, sizeof(info), NULL);
+	if (st != HELLO_INVALID_ADDRESS)
+		goto release_failed;
+	stage = "invalid output";
+	st = ZwQueryVirtualMemory(self, base, 0, (PVOID)(uintptr_t)1, sizeof(info), NULL);
+	if (st != STATUS_ACCESS_VIOLATION)
+		goto release_failed;
+	stage = "invalid extension input";
+	st = ZwQueryVirtualMemory(self, base, 14, (PVOID)(uintptr_t)1, sizeof(ext), NULL);
+	if (st != STATUS_ACCESS_VIOLATION)
 		goto release_failed;
 
 	/* Recommit across a page boundary. Neither byte may be zeroed by
@@ -187,6 +289,9 @@ static NTSTATUS hello_vm_selftest(void)
 	count = 0;
 	st = ZwQueryVirtualMemory(self, base, 0, &info, sizeof(info), &count);
 	if (!NT_SUCCESS(st) || count != sizeof(info) || info.State != MEM_FREE)
+		goto failed;
+	stage = "free region query";
+	if (!hello_vm_free_queries(self, base))
 		goto failed;
 	stage = "stale commit";
 	addr = base;
@@ -389,7 +494,7 @@ cleanup:
 /* Verify the same birth identity through an APC pseudo handle and an opened
  * object. System has no Linux user task and must still answer class 0.
  */
-static NTSTATUS hello_process_identity(PEPROCESS proc)
+static NTSTATUS hello_process_identity(PEPROCESS proc, PVOID image_base)
 {
 	struct {
 		uint64_t size;
@@ -397,6 +502,8 @@ static NTSTATUS hello_process_identity(PEPROCESS proc)
 		ULONG flags, padding;
 	} ext = { 0 };
 	PROCESS_BASIC_INFORMATION self = { 0 }, system = { 0 };
+	MEMORY_BASIC_INFORMATION mbi = { 0 };
+	SIZE_T vm_bytes = 0;
 	HANDLE pseudo = (HANDLE)(LONG_PTR)-1;
 	HANDLE opened = NULL, initial = NULL, operation = NULL;
 	ULONG bytes = 0;
@@ -420,6 +527,11 @@ static NTSTATUS hello_process_identity(PEPROCESS proc)
 	st = ObOpenObjectByPointer(proc, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_INFORMATION,
 				   PsProcessType, KernelMode, &opened);
 	if (!NT_SUCCESS(st) || !opened)
+		goto fail;
+	stage = "opened memory query";
+	st = ZwQueryVirtualMemory(opened, image_base, 0, &mbi, sizeof(mbi), &vm_bytes);
+	if (!NT_SUCCESS(st) || vm_bytes != sizeof(mbi) ||
+	    mbi.AllocationBase != image_base || mbi.Type != MEM_IMAGE)
 		goto fail;
 	stage = "opened extended basic";
 	ext.size = sizeof(ext);
@@ -450,6 +562,11 @@ static NTSTATUS hello_process_identity(PEPROCESS proc)
 	st = ZwQueryInformationProcess(operation, 0, &self, sizeof(self), &bytes);
 	if (st != STATUS_ACCESS_DENIED)
 		goto fail;
+	stage = "memory query rights";
+	vm_bytes = 0xabcd;
+	st = ZwQueryVirtualMemory(operation, image_base, 0, &mbi, sizeof(mbi), &vm_bytes);
+	if (st != STATUS_ACCESS_DENIED || vm_bytes != 0xabcd)
+		goto fail;
 	st = STATUS_SUCCESS;
 	goto out;
 fail:
@@ -473,11 +590,8 @@ static NTSTATUS hello_image_vm_selftest(void)
 	HANDLE self = (HANDLE)(LONG_PTR)-1;
 	PEPROCESS proc = PsGetCurrentProcess();
 	uintptr_t base = proc ? (uintptr_t)PsGetProcessSectionBaseAddress(proc) : 0;
-	struct {
-		PVOID base;
-		SIZE_T size;
-		ULONG flags, padding;
-	} image = { 0 };
+	struct hello_vm_image image = { 0 };
+	struct hello_vm_extension ext = { 0, 0, 1, 2 };
 	struct {
 		UNICODE_STRING name;
 		WCHAR text[512];
@@ -492,12 +606,13 @@ static NTSTATUS hello_image_vm_selftest(void)
 
 	if (base < 0x10000 || (base & 4095) || base >= (1ULL << 47))
 		goto fail;
-	st = hello_process_identity(proc);
+	st = hello_process_identity(proc, (PVOID)base);
 	if (!NT_SUCCESS(st))
 		return st;
 	stage = "short image";
+	bytes = 0xabcd;
 	st = ZwQueryVirtualMemory(self, (PVOID)base, 6, &image, sizeof(image) - 1, &bytes);
-	if (st != STATUS_INFO_LENGTH_MISMATCH || bytes != sizeof(image))
+	if (st != STATUS_INFO_LENGTH_MISMATCH || bytes != 0xabcd || image.base)
 		goto fail;
 	stage = "image";
 	st = ZwQueryVirtualMemory(self, (PVOID)base, 6, &image, sizeof(image), &bytes);
@@ -517,9 +632,36 @@ static NTSTATUS hello_image_vm_selftest(void)
 	    (uintptr_t)mbi.AllocationBase != base || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE ||
 	    !mbi.RegionSize || mbi.RegionSize > end - page)
 		goto fail;
+	stage = "image regions";
+	if (!hello_vm_regions(self, image.base, image.size, mbi.AllocationProtect, MEM_IMAGE, 4))
+		goto fail;
+	stage = "short extension";
+	bytes = 0xabcd;
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 14, &ext, sizeof(ext) - 1, &bytes);
+	if (st != STATUS_INFO_LENGTH_MISMATCH || bytes != 0xabcd || ext.relative_base != 1 || ext.size != 2)
+		goto fail;
+	stage = "empty image extension";
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 14, &ext, sizeof(ext), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(ext) || ext.type || ext.flags || ext.relative_base || ext.size)
+		goto fail;
+	stage = "unknown image extension";
+	ext.type = 1;
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 14, &ext, sizeof(ext), NULL);
+	if (st != STATUS_NOT_SUPPORTED)
+		goto fail;
+	ext.type = 0;
+	ext.flags = 1;
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 14, &ext, sizeof(ext), NULL);
+	if (st != STATUS_INVALID_PARAMETER)
+		goto fail;
+	stage = "short filename header";
+	st = ZwQueryVirtualMemory(self, (PVOID)entry, 2, &path, sizeof(path.name) - 1, &bytes);
+	if (st != STATUS_INFO_LENGTH_MISMATCH || bytes <= sizeof(path.name) || path.name.Buffer)
+		goto fail;
 	stage = "short filename";
 	st = ZwQueryVirtualMemory(self, (PVOID)entry, 2, &path, sizeof(path.name), &required);
-	if (st != STATUS_BUFFER_OVERFLOW || required <= sizeof(path.name) + 2 || required > sizeof(path))
+	if (st != STATUS_BUFFER_OVERFLOW || bytes != required || path.name.Buffer ||
+	    required <= sizeof(path.name) + 2 || required > sizeof(path))
 		goto fail;
 	stage = "filename";
 	st = ZwQueryVirtualMemory(self, (PVOID)entry, 2, &path, required, &bytes);
@@ -530,9 +672,19 @@ static NTSTATUS hello_image_vm_selftest(void)
 	    path.text[0] != '\\' || path.text[path.name.Length / sizeof(WCHAR)] != 0)
 		goto fail;
 	stage = "outside image";
-	st = ZwQueryVirtualMemory(self, (PVOID)end, 6, &image, sizeof(image), &bytes);
-	if (st != STATUS_INVALID_PARAMETER)
+	st = ZwQueryVirtualMemory(self, (PVOID)end, 0, &mbi, sizeof(mbi), &bytes);
+	if (!NT_SUCCESS(st) || bytes != sizeof(mbi))
 		goto fail;
+	bytes = 0xabcd;
+	st = ZwQueryVirtualMemory(self, (PVOID)end, 6, &image, sizeof(image), &bytes);
+	if (mbi.State == MEM_FREE) {
+		if (st != HELLO_INVALID_ADDRESS || bytes != 0xabcd)
+			goto fail;
+	} else if (!NT_SUCCESS(st) || bytes != sizeof(image) ||
+		   (mbi.Type == MEM_IMAGE ? image.base != mbi.AllocationBase || (uintptr_t)image.base == base :
+		    image.base || image.size || image.flags || image.padding)) {
+		goto fail;
+	}
 	return STATUS_SUCCESS;
 fail:
 	DbgPrint("hello_drv.sys: image VM check failed at %s (status=0x%x)\n", stage, (ULONG)st);
@@ -595,6 +747,44 @@ static NTSTATUS NTAPI HelloFile(PDEVICE_OBJECT dev_obj, PIRP irp)
 	return st;
 }
 
+static NTSTATUS hello_system_information(void)
+{
+	static const struct {
+		ULONG cls, length;
+	} cases[] = { {0, 64}, {1, 12}, {2, 344}, {3, 48}, {8, 48}, {0xb6, 56} };
+	union {
+		uint64_t quad[44];
+		uint32_t word[88];
+		uint8_t bytes[352];
+	} data;
+	ULONG i, length;
+	NTSTATUS st;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		ULONG cls = cases[i].cls, len = cases[i].length;
+
+		data.bytes[len] = 0x5a;
+		length = 0;
+		if (cls != 3 && cls != 2) {
+			st = ZwQuerySystemInformation(cls, &data, len - 1, &length);
+			if (st != STATUS_INFO_LENGTH_MISMATCH || length < len)
+				return STATUS_UNSUCCESSFUL;
+		}
+		st = ZwQuerySystemInformation(cls, &data, len, &length);
+		if (!NT_SUCCESS(st) || length != len || data.bytes[len] != 0x5a)
+			return STATUS_UNSUCCESSFUL;
+		if ((cls == 0 && (data.word[2] != 4096 || !data.word[3] || !data.bytes[56])) ||
+			(cls == 1 && data.bytes[0] != 9) ||
+			(cls == 2 && data.word[14] < data.word[13]) ||
+			(cls == 3 && (!data.quad[0] || data.quad[0] > data.quad[1])) ||
+			(cls == 8 && data.quad[1] < data.quad[0]) ||
+			(cls == 0xb6 && (!data.quad[0] || data.quad[0] < data.quad[1] ||
+							 data.quad[3] > data.quad[5])))
+			return STATUS_UNSUCCESSFUL;
+	}
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
@@ -616,6 +806,19 @@ static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 		}
 		irp->IoStatus.Status = st;
 		irp->IoStatus.Information = 0;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return st;
+	}
+	if (code == IOCTL_GLASSBONE_SYSINFO) {
+		static const char pass[] = "PASS system information";
+		NTSTATUS st = in_len ? STATUS_INVALID_PARAMETER :
+				  (!sys_buf || out_len < sizeof(pass)) ? STATUS_BUFFER_TOO_SMALL :
+				  hello_system_information();
+
+		if (NT_SUCCESS(st))
+			RtlCopyMemory(sys_buf, pass, sizeof(pass));
+		irp->IoStatus.Status = st;
+		irp->IoStatus.Information = NT_SUCCESS(st) ? sizeof(pass) : 0;
 		IoCompleteRequest(irp, IO_NO_INCREMENT);
 		return st;
 	}

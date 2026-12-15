@@ -23,6 +23,7 @@
 
 #include "nt_abi.h"
 #include "nt_ps.h"
+#include "nt_system_info.h"
 #include "nt_syscall.h"
 #include "driver_host.h"
 
@@ -56,22 +57,6 @@ struct nt_object_attributes {
 	ULONG           _pad1;
 	PVOID           SecurityDescriptor;
 	PVOID           SecurityQualityOfService;
-};
-
-/* Clean-room x64 NT 10.0 SYSTEM_BASIC_INFORMATION (64 bytes) */
-struct nt_system_basic_info {
-	ULONG     Reserved;
-	ULONG     TimerResolution;
-	ULONG     PageSize;
-	ULONG     NumberOfPhysicalPages;
-	ULONG     LowestPhysicalPageNumber;
-	ULONG     HighestPhysicalPageNumber;
-	ULONG     AllocationGranularity;
-	ULONG_PTR MinimumUserModeAddress;
-	ULONG_PTR MaximumUserModeAddress;
-	ULONG_PTR ActiveProcessorsAffinityMask;
-	CCHAR     NumberOfProcessors;
-	uint8_t   _pad[7];
 };
 
 struct gb_nt_process *gb_nt_process_create(void)
@@ -522,13 +507,11 @@ void gb_nt_init_boot_environment(void)
 
 /* Shared by the native loader and direct system calls. Never report data
  * for a class that the kernel does not implement. */
-static NTSTATUS sys_nt_query_system_info(const u64 *a)
+NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 {
 	u32 info_class = (u32)a[0], len = (u32)a[2], need;
 	void __user *out = (void __user *)(uintptr_t)a[1];
 	u32 __user *ret = (u32 __user *)(uintptr_t)a[3];
-	struct nt_system_basic_info info = { 0 };
-	unsigned int ncpus = min_t(unsigned int, num_online_cpus(), 64);
 	u64 numa[3] = { 0 }; /* HighestNodeNumber and padding, group 0 mask or bytes, group and padding */
 	const u32 global_flags = 0; /* Same as RtlGetNtGlobalFlags. */
 	const u32 write_policy[2] = { 0, 0 };
@@ -537,22 +520,9 @@ static NTSTATUS sys_nt_query_system_info(const u64 *a)
 	const u32 integrity[2] = { 8, 0 }; /* NT code integrity is not enforced. */
 	const void *data;
 
+	if (gb_sysinfo_handles_class(info_class))
+		return gb_sysinfo_query_user(a);
 	switch (info_class) {
-	case 0: /* SystemBasicInformation */
-	case 0x3e: /* SystemEmulationBasicInformation */
-		info.TimerResolution = 156250;
-		info.PageSize = PAGE_SIZE;
-		info.NumberOfPhysicalPages = min_t(unsigned long, totalram_pages(), U32_MAX);
-		info.LowestPhysicalPageNumber = 1;
-		info.HighestPhysicalPageNumber = info.NumberOfPhysicalPages;
-		info.AllocationGranularity = 65536;
-		info.MinimumUserModeAddress = 0x10000ULL;
-		info.MaximumUserModeAddress = 0x00007FFFFFFEFFFFULL;
-		info.NumberOfProcessors = (CCHAR)ncpus;
-		info.ActiveProcessorsAffinityMask = (ncpus == 64) ? ~0ULL : BIT_ULL(ncpus) - 1;
-		data = &info;
-		need = sizeof(info);
-		break;
 	case 5: /* SystemProcessInformation */
 		return gb_ps_query_system_process_info(a);
 	case 9: /* SystemFlagsInformation */
@@ -571,7 +541,7 @@ static NTSTATUS sys_nt_query_system_info(const u64 *a)
 		data = numa;
 		need = sizeof(u32);
 		if (info_class == 0x37 && len >= sizeof(numa)) {
-			numa[1] = ncpus == 64 ? ~0ULL : BIT_ULL(ncpus) - 1;
+			numa[1] = gb_sysinfo_online_cpu_mask(NULL);
 			need = sizeof(numa);
 		} else if (info_class == 0x3c && len >= 2 * sizeof(u64)) {
 			numa[1] = (u64)si_mem_available() << PAGE_SHIFT;
@@ -664,7 +634,7 @@ int gb_nt_dispatch_syscall(struct gb_nt_process *proc, struct gb_nt_syscall *req
 		req->nt_status = sys_nt_close(proc, req->args);
 		return 0;
 	case NT_SSN_QUERY_SYSTEM_INFORMATION:
-		req->nt_status = sys_nt_query_system_info(req->args);
+		req->nt_status = gb_svc_NtQuerySystemInformation(req->args);
 		return 0;
 	case NT_SSN_QUERY_PERFORMANCE_COUNTER:
 		req->nt_status = sys_nt_query_perf_counter(req->args);

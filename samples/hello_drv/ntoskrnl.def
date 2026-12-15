@@ -26,6 +26,7 @@ EXPORTS
     IoDeleteSymbolicLink
     IoCompleteRequest
     ZwAllocateVirtualMemory
+    ZwQuerySystemInformation
     ZwQueryVirtualMemory
     ZwQueryInformationProcess
     ZwWriteVirtualMemory

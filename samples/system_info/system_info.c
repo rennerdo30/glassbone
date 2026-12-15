@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Focused ABI, bounds, and counter-coherence tests for NtQuerySystemInformation
+ * classes 0 (SystemBasicInformation), 1 (SystemProcessorInformation),
+ * 2 (SystemPerformanceInformation), and 8 (SystemProcessorPerformanceInformation)
+ * via GLASSBONE_IOC_SERVICE_LOOKUP / GLASSBONE_IOC_SERVICE_CALL.
+ *
+ * Build: cc -O2 -Wall -Wextra -I../../include -o system_info system_info.c
+ */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <linux/types.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include "glassbone_uapi.h"
+
+#define STATUS_SUCCESS              ((int32_t)0x00000000)
+#define STATUS_INVALID_INFO_CLASS   ((int32_t)0xC0000003)
+#define STATUS_INFO_LENGTH_MISMATCH ((int32_t)0xC0000004)
+#define STATUS_ACCESS_VIOLATION     ((int32_t)0xC0000005)
+
+#define CLS_BASIC                   0U
+#define CLS_PROCESSOR               1U
+#define CLS_PERFORMANCE             2U
+#define CLS_PROCESSOR_PERFORMANCE   8U
+
+#define BASIC_SIZE                  0x40U
+#define PROC_SIZE                   0x0CU
+#define PERF_SIZE_V1                0x138U
+#define PERF_SIZE_V2                0x148U
+#define PERF_SIZE_V3                0x158U
+#define CPU_PERF_ENTRY_SIZE         0x30U
+#define MAX_GROUP_CPUS              64U
+
+#define PTR(x)                      ((uint64_t)(uintptr_t)(x))
+#define CANARY_BYTE                 0xA5U
+
+/* Independent ABI layout structs (verified against public NT 10.0/11 x64 ABI) */
+struct abi_basic {
+	uint32_t reserved;
+	uint32_t timer_resolution;
+	uint32_t page_size;
+	uint32_t phys_pages;
+	uint32_t lowest_pfn;
+	uint32_t highest_pfn;
+	uint32_t alloc_granularity;
+	uint32_t pad0;
+	uint64_t min_user_addr;
+	uint64_t max_user_addr;
+	uint64_t active_mask;
+	int8_t   num_processors;
+	uint8_t  pad1[7];
+};
+_Static_assert(sizeof(struct abi_basic) == BASIC_SIZE, "SYSTEM_BASIC_INFORMATION x64 size");
+
+struct abi_processor {
+	uint16_t arch;
+	uint16_t level;
+	uint16_t revision;
+	uint16_t max_processors;
+	uint32_t feature_bits;
+};
+_Static_assert(sizeof(struct abi_processor) == PROC_SIZE, "SYSTEM_PROCESSOR_INFORMATION x64 size");
+
+struct abi_cpu_perf {
+	int64_t  idle_time;
+	int64_t  kernel_time;
+	int64_t  user_time;
+	int64_t  dpc_time;
+	int64_t  interrupt_time;
+	uint32_t interrupt_count;
+	uint32_t pad0;
+};
+_Static_assert(sizeof(struct abi_cpu_perf) == CPU_PERF_ENTRY_SIZE,
+	       "SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION x64 size");
+
+static int g_fd = -1;
+static int32_t g_svc_qsi = -1;
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond, msg) do { \
+	if (cond) { \
+		g_pass++; \
+	} else { \
+		fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
+		g_fail++; \
+	} \
+} while (0)
+
+static int32_t svc_lookup(const char *name)
+{
+	struct gb_service_lookup req;
+
+	memset(&req, 0, sizeof(req));
+	snprintf(req.name, sizeof(req.name), "%s", name);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &req) < 0)
+		return -1;
+	return req.service;
+}
+
+static int32_t qsi_raw(uint32_t cls, uint64_t buf_ptr, uint32_t len, uint64_t ret_ptr)
+{
+	struct gb_service_call req;
+
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)g_svc_qsi;
+	req.args[0] = cls;
+	req.args[1] = buf_ptr;
+	req.args[2] = len;
+	req.args[3] = ret_ptr;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return (int32_t)0xC0000001;
+	return req.nt_status;
+}
+
+static int32_t qsi(uint32_t cls, void *buf, uint32_t len, uint32_t *ret_len)
+{
+	return qsi_raw(cls, PTR(buf), len, PTR(ret_len));
+}
+
+static int is_all_byte(const uint8_t *p, size_t n, uint8_t val)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (p[i] != val)
+			return 0;
+	}
+	return 1;
+}
+
+static uint32_t read_u32(const uint8_t *p, size_t off)
+{
+	uint32_t v;
+
+	memcpy(&v, p + off, sizeof(v));
+	return v;
+}
+
+static uint64_t read_u64(const uint8_t *p, size_t off)
+{
+	uint64_t v;
+
+	memcpy(&v, p + off, sizeof(v));
+	return v;
+}
+
+static int64_t read_i64(const uint8_t *p, size_t off)
+{
+	int64_t v;
+
+	memcpy(&v, p + off, sizeof(v));
+	return v;
+}
+
+#if defined(__x86_64__)
+static int read_proc_cpuinfo_id(int *family, int *model, int *stepping)
+{
+	FILE *f = fopen("/proc/cpuinfo", "r");
+	char line[256];
+	int got_f = 0, got_m = 0, got_s = 0;
+
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		int val = 0;
+
+		if (!got_f && sscanf(line, "cpu family : %d", &val) == 1) {
+			*family = val;
+			got_f = 1;
+		} else if (!got_m && sscanf(line, "model : %d", &val) == 1) {
+			*model = val;
+			got_m = 1;
+		} else if (!got_s && sscanf(line, "stepping : %d", &val) == 1) {
+			*stepping = val;
+			got_s = 1;
+		}
+		if (got_f && got_m && got_s)
+			break;
+	}
+	fclose(f);
+	return got_f && got_m && got_s;
+}
+#endif
+
+static void test_unimplemented_classes(void)
+{
+	static const uint32_t bad_classes[] = { 4U, 0x49U, 0x7FFFU, 0xFFFFFFFFU };
+	uint8_t buf[128];
+
+	for (size_t i = 0; i < sizeof(bad_classes) / sizeof(bad_classes[0]); i++) {
+		uint32_t ret_len = 0xDEADBEEFU;
+
+		memset(buf, CANARY_BYTE, sizeof(buf));
+		CHECK(qsi(bad_classes[i], buf, sizeof(buf), &ret_len) == STATUS_INVALID_INFO_CLASS,
+		      "Unimplemented class returns STATUS_INVALID_INFO_CLASS");
+		CHECK(ret_len == 0xDEADBEEFU,
+		      "Unimplemented class does not clobber ReturnLength");
+		CHECK(is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+		      "Unimplemented class does not modify output buffer");
+	}
+}
+
+static void test_basic_info(struct abi_basic *out_basic)
+{
+	uint8_t buf[128];
+	uint32_t ret_len = 0;
+	long host_page_sz = sysconf(_SC_PAGESIZE);
+	long host_ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+	long host_phys_pages = sysconf(_SC_PHYS_PAGES);
+	uint32_t expected_cpus;
+
+	/* Negative: size probe, undersize, oversize, faulting pointers */
+	CHECK(qsi(CLS_BASIC, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == BASIC_SIZE, "Basic: len=0 probe reports 0x40");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_BASIC, buf, BASIC_SIZE - 1, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == BASIC_SIZE && is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "Basic: len=0x3F fails without touching buffer");
+
+	ret_len = 0;
+	CHECK(qsi(CLS_BASIC, buf, BASIC_SIZE + 1, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == BASIC_SIZE && is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "Basic: len=0x41 fails (exact size enforced)");
+
+	ret_len = 0x12345678U;
+	CHECK(qsi(CLS_BASIC, NULL, BASIC_SIZE, &ret_len) == STATUS_ACCESS_VIOLATION &&
+	      ret_len == 0x12345678U, "Basic: NULL buffer with exact len faults cleanly");
+	CHECK(qsi_raw(CLS_BASIC, 1ULL, BASIC_SIZE, PTR(&ret_len)) == STATUS_ACCESS_VIOLATION,
+	      "Basic: bad user buffer pointer returns STATUS_ACCESS_VIOLATION");
+	CHECK(qsi_raw(CLS_BASIC, PTR(buf), BASIC_SIZE, 1ULL) == STATUS_ACCESS_VIOLATION,
+	      "Basic: bad ReturnLength pointer returns STATUS_ACCESS_VIOLATION");
+	CHECK(qsi_raw(CLS_BASIC, 0ULL, 0, 1ULL) == STATUS_ACCESS_VIOLATION,
+	      "Basic: bad ReturnLength on mismatch returns STATUS_ACCESS_VIOLATION");
+
+	/* Positive: exact size with and without ReturnLength */
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_BASIC, buf, BASIC_SIZE, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == BASIC_SIZE, "Basic: exact size succeeds");
+	CHECK(is_all_byte(buf + BASIC_SIZE, sizeof(buf) - BASIC_SIZE, CANARY_BYTE),
+	      "Basic: bytes past 0x40 remain untouched");
+	memcpy(out_basic, buf, sizeof(*out_basic));
+
+	CHECK(qsi(CLS_BASIC, buf, BASIC_SIZE, NULL) == STATUS_SUCCESS,
+	      "Basic: NULL ReturnLength succeeds");
+
+	/* Field and Linux host coherence */
+	CHECK(out_basic->reserved == 0, "Basic: Reserved is zero");
+	CHECK(out_basic->pad0 == 0 && is_all_byte(out_basic->pad1, sizeof(out_basic->pad1), 0),
+	      "Basic: reserved padding bytes are zeroed");
+	CHECK(out_basic->timer_resolution > 0, "Basic: TimerResolution > 0");
+	CHECK(host_page_sz > 0 && out_basic->page_size == (uint32_t)host_page_sz,
+	      "Basic: PageSize matches sysconf(_SC_PAGESIZE)");
+	CHECK(out_basic->phys_pages > 0, "Basic: NumberOfPhysicalPages > 0");
+	if (host_phys_pages > 0 && (uint64_t)host_phys_pages <= UINT32_MAX) {
+		CHECK(out_basic->phys_pages == (uint32_t)host_phys_pages,
+		      "Basic: NumberOfPhysicalPages matches sysconf(_SC_PHYS_PAGES)");
+	}
+	CHECK(out_basic->lowest_pfn == 1U &&
+	      out_basic->highest_pfn == out_basic->phys_pages,
+	      "Basic: PFN bounds coherent with physical pages");
+	CHECK(out_basic->alloc_granularity == 65536U, "Basic: AllocationGranularity == 64 KiB");
+	CHECK(out_basic->min_user_addr == 0x10000ULL &&
+	      out_basic->max_user_addr == 0x00007FFFFFFEFFFFULL,
+	      "Basic: NT x64 user VA bounds match ABI");
+
+	expected_cpus = (host_ncpus > 0) ?
+		(uint32_t)(host_ncpus > (long)MAX_GROUP_CPUS ? (long)MAX_GROUP_CPUS : host_ncpus) : 1U;
+	CHECK((uint32_t)(uint8_t)out_basic->num_processors == expected_cpus,
+	      "Basic: NumberOfProcessors matches online CPUs (capped to 64)");
+	CHECK(out_basic->active_mask != 0 &&
+	      (uint32_t)__builtin_popcountll(out_basic->active_mask) ==
+	      (uint32_t)(uint8_t)out_basic->num_processors,
+	      "Basic: ActiveProcessorsAffinityMask popcount equals NumberOfProcessors");
+}
+
+static void test_processor_info(const struct abi_basic *basic)
+{
+	uint8_t buf[64];
+	struct abi_processor proc;
+	uint32_t ret_len = 0;
+
+	/* Negative: size probe, undersize, faulting pointers */
+	CHECK(qsi(CLS_PROCESSOR, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == PROC_SIZE, "Processor: len=0 probe reports 0x0C");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR, buf, PROC_SIZE - 1, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == PROC_SIZE && is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "Processor: len=11 fails without touching buffer");
+
+	CHECK(qsi(CLS_PROCESSOR, NULL, PROC_SIZE, &ret_len) == STATUS_ACCESS_VIOLATION,
+	      "Processor: NULL buffer faults");
+	CHECK(qsi_raw(CLS_PROCESSOR, 1ULL, PROC_SIZE, PTR(&ret_len)) == STATUS_ACCESS_VIOLATION,
+	      "Processor: bad user buffer faults");
+	CHECK(qsi_raw(CLS_PROCESSOR, PTR(buf), PROC_SIZE, 1ULL) == STATUS_ACCESS_VIOLATION,
+	      "Processor: bad ReturnLength faults");
+
+	/* Positive: exact size, oversized buffer, NULL ReturnLength */
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR, buf, PROC_SIZE, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PROC_SIZE, "Processor: exact size succeeds");
+	CHECK(is_all_byte(buf + PROC_SIZE, sizeof(buf) - PROC_SIZE, CANARY_BYTE),
+	      "Processor: bytes past 0x0C untouched");
+	memcpy(&proc, buf, sizeof(proc));
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR, buf, 24, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PROC_SIZE &&
+	      is_all_byte(buf + PROC_SIZE, sizeof(buf) - PROC_SIZE, CANARY_BYTE),
+	      "Processor: larger buffer writes exactly 0x0C bytes");
+	CHECK(qsi(CLS_PROCESSOR, buf, PROC_SIZE, NULL) == STATUS_SUCCESS,
+	      "Processor: NULL ReturnLength succeeds");
+
+	/* Host CPU coherence */
+	CHECK(proc.max_processors >= (uint16_t)(uint8_t)basic->num_processors &&
+	      proc.max_processors <= MAX_GROUP_CPUS,
+	      "Processor: MaximumProcessors >= NumberOfProcessors and <= 64");
+
+#if defined(__x86_64__)
+	{
+		int fam = 0, mod = 0, step = 0;
+		/* Mandatory x86_64 KF bits: RDTSC(1), CMPXCHG8B(7), FXSR(11), SSE(13), SSE2(16) */
+		const uint32_t req_bits = (1U << 1) | (1U << 7) | (1U << 11) |
+					  (1U << 13) | (1U << 16);
+
+		CHECK(proc.arch == 9U, "Processor: x86_64 reports PROCESSOR_ARCHITECTURE_AMD64 (9)");
+		CHECK(proc.level > 0, "Processor: x86_64 ProcessorLevel (family) > 0");
+		CHECK((proc.feature_bits & req_bits) == req_bits,
+		      "Processor: mandatory x86_64 KeFeatureBits set");
+		if (read_proc_cpuinfo_id(&fam, &mod, &step)) {
+			uint16_t exp_rev = (uint16_t)(((mod & 0xFF) << 8) | (step & 0xFF));
+
+			CHECK(proc.level == (uint16_t)fam,
+			      "Processor: ProcessorLevel matches /proc/cpuinfo cpu family");
+			CHECK(proc.revision == exp_rev,
+			      "Processor: ProcessorRevision matches /proc/cpuinfo model/stepping");
+		}
+	}
+#endif
+}
+
+static void test_performance_info(const struct abi_basic *basic)
+{
+	uint8_t buf[0x180];
+	uint32_t ret_len = 0;
+	uint32_t avail1, commit1, limit1, peak1, faults1;
+	uint32_t avail2, commit2, limit2, peak2, faults2;
+	int64_t idle1, idle2, res_avail1;
+	uint64_t shared1;
+
+	/* Negative: probe, undersize (< 0x138), faulting pointers */
+	CHECK(qsi(CLS_PERFORMANCE, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == PERF_SIZE_V3, "Perf: len=0 probe reports 0x158");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V1 - 1, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == PERF_SIZE_V3 && is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "Perf: len=0x137 fails without touching buffer");
+
+	CHECK(qsi(CLS_PERFORMANCE, NULL, PERF_SIZE_V3, &ret_len) == STATUS_ACCESS_VIOLATION,
+	      "Perf: NULL buffer faults");
+	CHECK(qsi_raw(CLS_PERFORMANCE, 1ULL, PERF_SIZE_V3, PTR(&ret_len)) == STATUS_ACCESS_VIOLATION,
+	      "Perf: bad user buffer faults");
+	CHECK(qsi_raw(CLS_PERFORMANCE, PTR(buf), PERF_SIZE_V3, 1ULL) == STATUS_ACCESS_VIOLATION,
+	      "Perf: bad ReturnLength faults");
+
+	/* Positive: versioned sizes V1 (0x138), mid (0x140 -> 0x138), V2 (0x148), V3 (0x158), >V3 */
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V1, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V1 &&
+	      is_all_byte(buf + PERF_SIZE_V1, sizeof(buf) - PERF_SIZE_V1, CANARY_BYTE),
+	      "Perf: V1 (0x138) succeeds without overrunning");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V1 + 8, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V1 &&
+	      is_all_byte(buf + PERF_SIZE_V1, sizeof(buf) - PERF_SIZE_V1, CANARY_BYTE),
+	      "Perf: 0x140 snaps cleanly to V1 (0x138)");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V2, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V2 &&
+	      is_all_byte(buf + PERF_SIZE_V2, sizeof(buf) - PERF_SIZE_V2, CANARY_BYTE),
+	      "Perf: V2 (0x148) succeeds without overrunning");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PERFORMANCE, buf, sizeof(buf), &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V3 &&
+	      is_all_byte(buf + PERF_SIZE_V3, sizeof(buf) - PERF_SIZE_V3, CANARY_BYTE),
+	      "Perf: oversized buffer returns V3 (0x158) cleanly");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V3, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V3, "Perf: V3 (0x158) succeeds");
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V3, NULL) == STATUS_SUCCESS,
+	      "Perf: NULL ReturnLength succeeds");
+
+	/* Decode by exact ABI offsets (independent of kernel struct) */
+	idle1 = read_i64(buf, 0x000);
+	avail1 = read_u32(buf, 0x02C);
+	commit1 = read_u32(buf, 0x030);
+	limit1 = read_u32(buf, 0x034);
+	peak1 = read_u32(buf, 0x038);
+	faults1 = read_u32(buf, 0x03C);
+	res_avail1 = read_i64(buf, 0x148);
+	shared1 = read_u64(buf, 0x150);
+
+	CHECK(idle1 >= 0, "Perf: IdleProcessTime >= 0");
+	CHECK(avail1 > 0 && avail1 <= basic->phys_pages,
+	      "Perf: AvailablePages in (0, NumberOfPhysicalPages]");
+	CHECK(limit1 >= basic->phys_pages && limit1 >= commit1,
+	      "Perf: CommitLimit >= NumberOfPhysicalPages and >= CommittedPages");
+	CHECK(peak1 >= commit1, "Perf: PeakCommitment >= CommittedPages");
+	CHECK(res_avail1 == (int64_t)avail1 || (avail1 == UINT32_MAX && res_avail1 >= (int64_t)avail1),
+	      "Perf: ResidentAvailablePages coherent with AvailablePages");
+	CHECK(shared1 <= (uint64_t)basic->phys_pages || basic->phys_pages == UINT32_MAX,
+	      "Perf: SharedCommittedPages bounded by physical pages");
+
+	usleep(5000);
+
+	CHECK(qsi(CLS_PERFORMANCE, buf, PERF_SIZE_V3, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V3, "Perf: second sample succeeds");
+	idle2 = read_i64(buf, 0x000);
+	avail2 = read_u32(buf, 0x02C);
+	commit2 = read_u32(buf, 0x030);
+	limit2 = read_u32(buf, 0x034);
+	peak2 = read_u32(buf, 0x038);
+	faults2 = read_u32(buf, 0x03C);
+
+	CHECK(idle2 >= idle1, "Perf: IdleProcessTime monotonic across samples");
+	CHECK(peak2 >= peak1 && peak2 >= commit2,
+	      "Perf: PeakCommitment monotonic and >= CommittedPages");
+	CHECK(limit2 >= commit2 && avail2 <= basic->phys_pages,
+	      "Perf: second sample memory bounds coherent");
+	CHECK(faults2 >= faults1, "Perf: PageFaultCount non-decreasing");
+}
+
+static void test_processor_performance_info(const struct abi_basic *basic)
+{
+	uint32_t ncpus = (uint32_t)(uint8_t)basic->num_processors;
+	uint32_t full_sz = ncpus * CPU_PERF_ENTRY_SIZE;
+	uint8_t raw[MAX_GROUP_CPUS * CPU_PERF_ENTRY_SIZE + 64];
+	uint8_t perf_buf[PERF_SIZE_V3];
+	struct abi_cpu_perf s1[MAX_GROUP_CPUS], s2[MAX_GROUP_CPUS];
+	uint32_t ret_len = 0;
+	int64_t total_busy = 0, idle_before = 0, idle_after = 0, perf_idle = 0;
+
+	/* Negative: probe, undersize, non-multiple, faulting pointers */
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == full_sz, "CpuPerf: len=0 probe reports ncpus * 0x30");
+
+	memset(raw, CANARY_BYTE, sizeof(raw));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, raw, CPU_PERF_ENTRY_SIZE - 1, &ret_len) ==
+	      STATUS_INFO_LENGTH_MISMATCH && ret_len == full_sz &&
+	      is_all_byte(raw, sizeof(raw), CANARY_BYTE),
+	      "CpuPerf: len=47 fails without touching buffer");
+
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, raw, CPU_PERF_ENTRY_SIZE + 1, &ret_len) ==
+	      STATUS_INFO_LENGTH_MISMATCH && ret_len == full_sz &&
+	      is_all_byte(raw, sizeof(raw), CANARY_BYTE),
+	      "CpuPerf: non-multiple len=49 fails without touching buffer");
+
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, NULL, full_sz, &ret_len) == STATUS_ACCESS_VIOLATION,
+	      "CpuPerf: NULL buffer faults");
+	CHECK(qsi_raw(CLS_PROCESSOR_PERFORMANCE, 1ULL, full_sz, PTR(&ret_len)) ==
+	      STATUS_ACCESS_VIOLATION, "CpuPerf: bad user buffer faults");
+	CHECK(qsi_raw(CLS_PROCESSOR_PERFORMANCE, PTR(raw), full_sz, 1ULL) ==
+	      STATUS_ACCESS_VIOLATION, "CpuPerf: bad ReturnLength faults");
+
+	/* Positive: single-entry partial array, exact array, oversized 64-entry array */
+	memset(raw, CANARY_BYTE, sizeof(raw));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, raw, CPU_PERF_ENTRY_SIZE, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == CPU_PERF_ENTRY_SIZE &&
+	      is_all_byte(raw + CPU_PERF_ENTRY_SIZE, sizeof(raw) - CPU_PERF_ENTRY_SIZE, CANARY_BYTE),
+	      "CpuPerf: single-entry multiple succeeds without overrunning");
+
+	memset(raw, CANARY_BYTE, sizeof(raw));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, raw, MAX_GROUP_CPUS * CPU_PERF_ENTRY_SIZE, &ret_len) ==
+	      STATUS_SUCCESS && ret_len == full_sz &&
+	      is_all_byte(raw + full_sz, sizeof(raw) - full_sz, CANARY_BYTE),
+	      "CpuPerf: 64-entry GetSystemTimes-style buffer returns ncpus * 0x30");
+
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, raw, full_sz, NULL) == STATUS_SUCCESS,
+	      "CpuPerf: NULL ReturnLength succeeds");
+
+	/* Bracket SystemPerformanceInformation between two CpuPerf snapshots */
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, s1, full_sz, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == full_sz, "CpuPerf: first full snapshot succeeds");
+	CHECK(qsi(CLS_PERFORMANCE, perf_buf, sizeof(perf_buf), &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PERF_SIZE_V3, "CpuPerf: bracketed Perf snapshot succeeds");
+	usleep(5000);
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_PERFORMANCE, s2, full_sz, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == full_sz, "CpuPerf: second full snapshot succeeds");
+
+	for (uint32_t i = 0; i < ncpus; i++) {
+		int64_t active1 = s1[i].kernel_time - s1[i].idle_time;
+		int64_t active2 = s2[i].kernel_time - s2[i].idle_time;
+
+		CHECK(s1[i].idle_time >= 0 && s1[i].kernel_time >= 0 &&
+		      s1[i].user_time >= 0 && s1[i].dpc_time >= 0 &&
+		      s1[i].interrupt_time >= 0,
+		      "CpuPerf: sample 1 times are non-negative");
+		CHECK(s1[i].pad0 == 0 && s2[i].pad0 == 0,
+		      "CpuPerf: trailing padding zeroed");
+		CHECK(active1 >= 0 && active1 >= s1[i].dpc_time + s1[i].interrupt_time,
+		      "CpuPerf: sample 1 KernelTime >= IdleTime + DpcTime + InterruptTime");
+		CHECK(active2 >= 0 && active2 >= s2[i].dpc_time + s2[i].interrupt_time,
+		      "CpuPerf: sample 2 KernelTime >= IdleTime + DpcTime + InterruptTime");
+		CHECK(s2[i].idle_time >= s1[i].idle_time &&
+		      s2[i].kernel_time >= s1[i].kernel_time &&
+		      s2[i].user_time >= s1[i].user_time &&
+		      s2[i].dpc_time >= s1[i].dpc_time &&
+		      s2[i].interrupt_time >= s1[i].interrupt_time,
+		      "CpuPerf: per-CPU times are monotonically non-decreasing");
+
+		total_busy += s2[i].kernel_time + s2[i].user_time;
+		idle_before += s1[i].idle_time;
+		idle_after += s2[i].idle_time;
+	}
+
+	perf_idle = read_i64(perf_buf, 0x000);
+	CHECK(total_busy > 0, "CpuPerf: aggregate CPU time across system > 0");
+	CHECK(perf_idle >= idle_before && perf_idle <= idle_after,
+	      "CpuPerf: SystemPerformanceInformation.IdleProcessTime brackets sum(CpuPerf.IdleTime)");
+}
+
+int main(void)
+{
+	struct abi_basic basic;
+
+	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
+	if (g_fd < 0) {
+		perror("open " GLASSBONE_DEVICE_PATH);
+		return 1;
+	}
+
+	g_svc_qsi = svc_lookup("NtQuerySystemInformation");
+	CHECK(g_svc_qsi >= 0, "Lookup NtQuerySystemInformation service");
+	if (g_svc_qsi < 0) {
+		close(g_fd);
+		return 1;
+	}
+
+	memset(&basic, 0, sizeof(basic));
+	test_unimplemented_classes();
+	test_basic_info(&basic);
+	test_processor_info(&basic);
+	test_performance_info(&basic);
+	test_processor_performance_info(&basic);
+
+	close(g_fd);
+	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail ? 1 : 0;
+}

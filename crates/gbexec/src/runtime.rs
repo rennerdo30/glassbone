@@ -1530,84 +1530,28 @@ pub fn host_cpu_affinity_mask() -> u64 {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct HostMemInfo {
-    pub total_bytes: u64,
-    pub available_bytes: u64,
-    pub committed_bytes: u64,
-    pub shared_bytes: u64,
-    pub commit_limit_bytes: u64,
-}
-
-pub fn host_mem_info() -> HostMemInfo {
-    let mut total_kb = 0u64;
-    let mut avail_kb = 0u64;
-    let mut free_kb = 0u64;
-    let mut committed_kb = 0u64;
-    let mut commit_limit_kb = 0u64;
-    let mut shmem_kb = 0u64;
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            let parse_kb = |prefix: &str| -> Option<u64> {
-                line.strip_prefix(prefix)?
+pub fn host_total_pages() -> u32 {
+    // Mirror the kernel's SystemBasicInformation in KUSER_SHARED_DATA.
+    static RAM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        let mut info = [0u32; 16];
+        if let Some(id) = kernel_service("NtQuerySystemInformation")
+            && kernel_service_call_slice(id, &[0, info.as_mut_ptr() as u64, 64, 0]) == 0
+        {
+            return info[3];
+        }
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|data| {
+                data.lines()
+                    .find_map(|line| line.strip_prefix("MemTotal:"))?
                     .split_whitespace()
                     .next()?
                     .parse::<u64>()
                     .ok()
-            };
-            if let Some(v) = parse_kb("MemTotal:") {
-                total_kb = v;
-            } else if let Some(v) = parse_kb("MemAvailable:") {
-                avail_kb = v;
-            } else if let Some(v) = parse_kb("MemFree:") {
-                free_kb = v;
-            } else if let Some(v) = parse_kb("Committed_AS:") {
-                committed_kb = v;
-            } else if let Some(v) = parse_kb("CommitLimit:") {
-                commit_limit_kb = v;
-            } else if let Some(v) = parse_kb("Shmem:") {
-                shmem_kb = v;
-            }
-        }
-    }
-    let total_bytes = if total_kb > 0 {
-        total_kb.saturating_mul(1024)
-    } else {
-        4u64 * 1024 * 1024 * 1024
-    };
-    let available_bytes = if avail_kb > 0 {
-        avail_kb.saturating_mul(1024).min(total_bytes)
-    } else if free_kb > 0 {
-        free_kb.saturating_mul(1024).min(total_bytes)
-    } else {
-        total_bytes / 2
-    };
-    let committed_bytes = if committed_kb > 0 {
-        committed_kb.saturating_mul(1024)
-    } else {
-        total_bytes.saturating_sub(available_bytes)
-    };
-    let commit_limit_bytes = if commit_limit_kb > 0 {
-        commit_limit_kb.saturating_mul(1024).max(total_bytes)
-    } else {
-        total_bytes.saturating_add(total_bytes / 2)
-    };
-    HostMemInfo {
-        total_bytes,
-        available_bytes,
-        committed_bytes,
-        shared_bytes: shmem_kb.saturating_mul(1024),
-        commit_limit_bytes,
-    }
-}
-
-pub fn host_total_ram_bytes() -> u64 {
-    static RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *RAM.get_or_init(|| host_mem_info().total_bytes)
-}
-
-pub fn host_total_pages() -> u32 {
-    (host_total_ram_bytes() / 4096).min(u32::MAX as u64) as u32
+            })
+            .map_or(0, |kb| (kb / 4).min(u32::MAX as u64) as u32)
+    })
 }
 
 #[cfg(test)]
