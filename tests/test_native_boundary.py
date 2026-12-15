@@ -11,6 +11,7 @@ EXEC = ROOT / "crates/gbexec/src"
 RULES = {
     "fabricated device": r"(?:NtObject|Self)::(?:DeviceApi|ConDrv)|\\{1,2}device\\{1,2}condrv",
     "PID-based remote allocation": r"(?:crate::)?remote_vm::|/dev/shm/gb_(?:arena|rvm)_",
+    "per-process system identifier": r'\bNEXT_LUID\b|"NtAllocateLocallyUniqueId"\s*=>\s*\{',
     "local security driver": r"(?:NtObject|Self)::(?:KsecDD|CngDevice)|cng_BCrypt|cng_exports|parse_ksec_cng|IOCTL_KSEC_ENCRYPT_MEMORY",
     "selectable emulation": r"allow[_-]stubs|glassbone_(?:no_bridge|legacy_gui_bridge)",
     "in-memory DLL rewrite": r"diag_break|GLASSBONE_BREAK|patch_(?:mapped|wow64|dll|pe_|imports|exports)|is_bridge_dll|resolve_bridge_target",
@@ -79,7 +80,9 @@ class Architecture(unittest.TestCase):
 
     def test_process_start_requires_a_kernel_identity_and_image(self):
         code = (EXEC / "nt_syscalls/creation.rs").read_text(encoding="utf-8")
-        for route in ("GB_HANDLE_OP_PREPARE_CHILD", "GB_HANDLE_OP_ADOPT_CHILD",
+        self.assertNotIn("GB_HANDLE_OP_INHERIT", code)
+        self.assertNotIn("ioctl(", code.split("cmd.pre_exec(", 1)[1].split("cmd.spawn(", 1)[0])
+        for route in ("GB_HANDLE_OP_PREPARE_CHILD", "GB_HANDLE_OP_ADOPT_CHILD", "GB_HANDLE_OP_PREPARE_INHERIT",
                       "await_registration(", '"NtQueryInformationThread"', '"NtQueryInformationProcess"',
                       '"NtResumeThread"', '"NtCreateSection"'):
             self.assertIn(route, code)

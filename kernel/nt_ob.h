@@ -102,6 +102,12 @@ u32  gb_ob_process_handle_count(PEPROCESS process);
 /* GLASSBONE_IOC_HANDLE; returns -errno for malformed requests */
 struct gb_handle_op;
 struct task_struct;
+struct gb_ob_inheritance;
+NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
+				    struct gb_ob_inheritance **result);
+NTSTATUS gb_ob_apply_inheritance(PEPROCESS target, struct gb_ob_inheritance *table,
+				  u32 *copied);
+void gb_ob_cancel_inheritance(struct gb_ob_inheritance *table);
 /* Parent must be the descriptor opener pinned by gb_nt_inherit_parent().
  * Explicit lists are atomic. op->kind counts only kernel-owned entries.
  */

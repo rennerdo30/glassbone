@@ -13,6 +13,8 @@
 #include <linux/slab.h>
 #include "../include/glassbone_uapi.h"
 #include "nt_child.h"
+#include "nt_ob.h"
+#include <linux/uaccess.h>
 #include "nt_ps.h"
 #include "nt_se.h"
 
@@ -81,6 +83,7 @@ static struct gb_child_session *gb_session_acquire(u32 id, bool create)
 
 struct gb_child_identity {
 	struct pid *parent;
+	struct gb_ob_inheritance *inheritance;
 	struct gb_child_session *session;
 	PVOID token;
 	u32 sid;
@@ -89,6 +92,7 @@ struct gb_child_identity {
 
 static void gb_child_free(struct gb_child_identity *c)
 {
+	gb_ob_cancel_inheritance(c->inheritance);
 	gb_child_session_put(c->session);
 	if (c->token)
 		gb_se_dereference_token(c->token);
@@ -113,11 +117,23 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 	struct file *file;
 	PEPROCESS proc = gb_ps_current_process();
 	bool create = op->options & GB_PROCESS_CREATE_SESSION;
+	bool inherit = op->op == GB_HANDLE_OP_PREPARE_INHERIT;
+	struct gb_child_inheritance request = { .token = op->handle };
 	char name[GLASSBONE_MAX_WIN_PATH];
 
 	op->nt_status = STATUS_ACCESS_DENIED;
 	if (!proc || !gb_nt_registered_image(current, name, sizeof(name)))
 		return NULL;
+	if (proc != gb_ps_thread_process(gb_ps_current_thread()) || proc == gb_ps_system_process())
+		return NULL;
+	if (inherit) {
+		op->nt_status = STATUS_ACCESS_VIOLATION;
+		if (copy_from_user(&request, (void __user *)(uintptr_t)op->handle, sizeof(request)))
+			return NULL;
+		op->nt_status = STATUS_INVALID_PARAMETER;
+		if (request.reserved)
+			return NULL;
+	}
 	if (create && !gb_se_single_privilege_check(10, UserMode)) {
 		op->nt_status = STATUS_PRIVILEGE_NOT_HELD;
 		return NULL;
@@ -133,7 +149,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 			goto fail;
 	}
 	c->sid = create ? c->session->id : U32_MAX;
-	op->nt_status = gb_se_prepare_child_token(proc, (HANDLE)(uintptr_t)op->handle,
+	op->nt_status = gb_se_prepare_child_token(proc, (HANDLE)(uintptr_t)request.token,
 						   &c->sid, &c->token);
 	if (!NT_SUCCESS(op->nt_status))
 		goto fail;
@@ -150,6 +166,12 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 		if (!c->session)
 			c->session = gb_session_acquire(c->sid, false);
 	}
+	if (inherit) {
+		op->nt_status = gb_ob_capture_inheritance(proc, request.handles, request.count,
+							  &c->inheritance);
+		if (!NT_SUCCESS(op->nt_status))
+			goto fail;
+	}
 	file = anon_inode_getfile("[glassbone-child]", &gb_child_ops, c, O_RDONLY);
 	if (!IS_ERR(file))
 		return file;
@@ -164,6 +186,7 @@ void gb_child_adopt(struct gb_handle_op *op)
 	struct gb_child_identity *c;
 	struct file *file;
 	PEPROCESS proc;
+	struct gb_ps_vm_target target;
 	bool direct;
 	char name[GLASSBONE_MAX_WIN_PATH];
 
@@ -185,8 +208,15 @@ void gb_child_adopt(struct gb_handle_op *op)
 		atomic_cmpxchg(&c->claimed, 0, 1))
 		goto done;
 	proc = gb_ps_current_process();
-	op->nt_status = proc ? gb_ps_set_primary_token_session(proc, c->token, c->sid)
-				 : STATUS_INSUFFICIENT_RESOURCES;
+	op->nt_status = gb_ps_get_vm_target(proc, &target);
+	if (!NT_SUCCESS(op->nt_status))
+		goto done;
+	gb_ps_put_vm_target(&target);
+	op->nt_status = gb_ps_set_primary_token_session(proc, c->token, c->sid);
+	if (NT_SUCCESS(op->nt_status) && c->inheritance) {
+		op->nt_status = gb_ob_apply_inheritance(proc, c->inheritance, NULL);
+		c->inheritance = NULL;
+	}
 	if (NT_SUCCESS(op->nt_status)) {
 		gb_ps_set_child_session(proc, c->session);
 		op->kind = c->sid;

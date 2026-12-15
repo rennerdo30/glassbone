@@ -147,6 +147,19 @@ pub const GB_HANDLE_OP_INHERIT: u32 = 8;
 pub const GB_HANDLE_OP_PREPARE_CHILD: u32 = 9;
 pub const GB_HANDLE_OP_ADOPT_CHILD: u32 = 10;
 pub const GB_HANDLE_OP_SYSTEM_PROCESS: u32 = 11;
+/// Prepare a child and snapshot inherited handles in the creator.
+pub const GB_HANDLE_OP_PREPARE_INHERIT: u32 = 12;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GbChildInheritance {
+    pub token: u64,
+    /// Optional array of u64 handle values. Zero selects all inheritable entries.
+    pub handles: u64,
+    pub count: u32,
+    pub reserved: u32,
+}
+
 /// GB_HANDLE_OP_DUPLICATE: close the source handle.
 pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 /// GB_HANDLE_OP_DUPLICATE: keep the source's granted access.
@@ -675,6 +688,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);
         assert_eq!(core::mem::size_of::<GbHandleOp>(), 40);
+        assert_eq!(core::mem::size_of::<GbChildInheritance>(), 24);
         assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
         assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);

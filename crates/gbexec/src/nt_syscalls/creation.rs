@@ -3,8 +3,8 @@
 //! has registered its image and the parent has collected the startup data.
 use super::*;
 use glassbone_uapi::{
-    GB_HANDLE_OP_ADOPT_CHILD, GB_HANDLE_OP_INHERIT, GB_HANDLE_OP_PREPARE_CHILD,
-    GLASSBONE_IOC_HANDLE, GbHandleOp,
+    GB_HANDLE_OP_ADOPT_CHILD, GB_HANDLE_OP_PREPARE_CHILD, GB_HANDLE_OP_PREPARE_INHERIT,
+    GLASSBONE_IOC_HANDLE, GbChildInheritance, GbHandleOp,
 };
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
@@ -201,15 +201,35 @@ fn spawn(
     env: Option<&[u8]>,
     parameters: Option<&[u8]>,
 ) -> Result<Child, i32> {
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_PREPARE_CHILD,
-        handle: token,
-        options: flags,
-        ..Default::default()
+    let inherit = flags & 4 != 0 || !selected.is_empty();
+    let prepare = || -> Result<File, i32> {
+        let request = GbChildInheritance {
+            token,
+            handles: if selected.is_empty() {
+                0
+            } else {
+                selected.as_ptr() as u64
+            },
+            count: u32::try_from(selected.len()).map_err(|_| STATUS_INVALID_PARAMETER)?,
+            reserved: 0,
+        };
+        let mut op = GbHandleOp {
+            op: if inherit {
+                GB_HANDLE_OP_PREPARE_INHERIT
+            } else {
+                GB_HANDLE_OP_PREPARE_CHILD
+            },
+            handle: if inherit {
+                &request as *const _ as u64
+            } else {
+                token
+            },
+            options: flags,
+            ..Default::default()
+        };
+        handle_op(&mut op)?;
+        owned_file(i32::try_from(op.handle).map_err(|_| STATUS_INVALID_HANDLE)?)
     };
-    handle_op(&mut op)?;
-    let ticket = owned_file(i32::try_from(op.handle).map_err(|_| STATUS_INVALID_HANDLE)?)?;
-    cmd.env("GLASSBONE_CHILD_FD", ticket.as_raw_fd().to_string());
     cmd.env_remove("GLASSBONE_TOKEN_SPEC")
         .env_remove("GLASSBONE_TOKEN")
         .env_remove("GLASSBONE_BOOT_PROCESS")
@@ -217,7 +237,7 @@ fn spawn(
         .env_remove("GLASSBONE_INHERIT_HANDLES")
         .env_remove("GLASSBONE_PARAMETERS_FD")
         .env_remove("GLASSBONE_WIN_ENV_FD");
-    let mut transfer = vec![ticket];
+    let mut transfer = Vec::new();
     if let Some(raw) = parameters {
         let file = sealed_file(raw)?;
         cmd.env("GLASSBONE_PARAMETERS_FD", file.as_raw_fd().to_string());
@@ -228,11 +248,10 @@ fn spawn(
         cmd.env("GLASSBONE_WIN_ENV_FD", file.as_raw_fd().to_string());
         transfer.push(file);
     }
-    let inherit = flags & 4 != 0 || !selected.is_empty();
-    if inherit {
+    let ticket = if inherit {
         let mut entries = Vec::new();
         let allowed: HashSet<_> = selected.iter().map(|v| v & !3).collect();
-        with_nt(|st| -> Result<(), i32> {
+        let ticket = with_nt(|st| -> Result<File, i32> {
             for &h in st.handles.keys() {
                 let obj = st.handles.get(&h).ok_or(STATUS_INVALID_HANDLE)?;
                 if !allowed.is_empty() && !allowed.contains(&h) {
@@ -272,35 +291,23 @@ fn spawn(
                 };
                 transfer.push(f);
             }
-            Ok(())
+            // Snapshot the kernel objects while the local slots are locked.
+            // The child first acquires a process identity after exec.
+            prepare()
         })?;
         if !entries.is_empty() {
             cmd.env("GLASSBONE_INHERIT_HANDLES", entries.join(","));
         }
-    }
-    let fd = GB_FD.load(Ordering::Acquire);
+        ticket
+    } else {
+        prepare()?
+    };
+    cmd.env("GLASSBONE_CHILD_FD", ticket.as_raw_fd().to_string());
+    transfer.push(ticket);
     // No allocation or locks after fork. Only this child may inherit our
     // copies. A concurrently launching child sees every copy as CLOEXEC.
     unsafe {
         cmd.pre_exec(move || {
-            if inherit {
-                let mut op = GbHandleOp {
-                    op: GB_HANDLE_OP_INHERIT,
-                    handle: if selected.is_empty() {
-                        0
-                    } else {
-                        selected.as_ptr() as u64
-                    },
-                    options: selected.len() as u32,
-                    ..Default::default()
-                };
-                if ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op as *mut _) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if op.nt_status < 0 {
-                    return Err(std::io::Error::from_raw_os_error(9));
-                }
-            }
             for file in &transfer {
                 if fcntl(file.as_raw_fd(), F_SETFD, 0i32) != 0 {
                     return Err(std::io::Error::last_os_error());

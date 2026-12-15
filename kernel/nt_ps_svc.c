@@ -692,6 +692,8 @@ NTSTATUS gb_svc_NtTerminateProcess(const u64 *a)
 		return STATUS_NOT_IMPLEMENTED;
 	}
 
+	if (gb_ob_is_kernel_handle(proc_h))
+		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1935,7 +1937,7 @@ static NTSTATUS gb_ps_vm_rw(const u64 *a, bool write)
 	PEPROCESS proc = NULL;
 	ACCESS_MASK granted = 0;
 	bool need_deref = false;
-	struct task_struct *task = NULL;
+	struct gb_ps_vm_target target;
 	u8 *kbuf = NULL;
 	size_t done = 0;
 	NTSTATUS st = STATUS_SUCCESS;
@@ -1943,87 +1945,71 @@ static NTSTATUS gb_ps_vm_rw(const u64 *a, bool write)
 	st = gb_ps_resolve_process_handle(proc_h, &proc, &granted, &need_deref);
 	if (!NT_SUCCESS(st))
 		return st;
-	if (need_deref && !(granted & (write ? GB_PROCESS_VM_WRITE : GB_PROCESS_VM_READ))) {
-		gb_ob_dereference(proc);
-		return STATUS_ACCESS_DENIED;
+	if (!(granted & (write ? GB_PROCESS_VM_WRITE : GB_PROCESS_VM_READ)) ||
+	    (!need_deref && proc != gb_ps_thread_process(gb_ps_current_thread()))) {
+		st = STATUS_ACCESS_DENIED;
+		goto drop;
 	}
-
-	if (count == 0) {
-		if (need_deref)
-			gb_ob_dereference(proc);
-		if (done_ptr && copy_to_user((void __user *)(uintptr_t)done_ptr, &done, sizeof(done)))
-			return STATUS_ACCESS_VIOLATION;
-		return STATUS_SUCCESS;
+	st = gb_ps_get_vm_target(proc, &target);
+	if (!NT_SUCCESS(st)) {
+		if (st == STATUS_PROCESS_IS_TERMINATING) {
+			st = STATUS_PARTIAL_COPY;
+			goto report;
+		}
+		goto drop;
 	}
-	if (!local_ptr) {
-		if (need_deref)
-			gb_ob_dereference(proc);
-		return STATUS_ACCESS_VIOLATION;
+	if (!count)
+		goto release;
+	if (!local_ptr || !access_ok((void __user *)(uintptr_t)local_ptr, count)) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto release;
 	}
-
-	task = gb_ps_get_task(proc);
-	if (!task) {
-		if (need_deref)
-			gb_ob_dereference(proc);
-		return STATUS_PARTIAL_COPY;
+	if (remote_addr >= TASK_SIZE_MAX || count > TASK_SIZE_MAX - remote_addr) {
+		st = STATUS_PARTIAL_COPY;
+		goto release;
 	}
 
 	kbuf = kmalloc(min_t(size_t, count, PAGE_SIZE), GFP_KERNEL);
 	if (!kbuf) {
-		put_task_struct(task);
-		if (need_deref)
-			gb_ob_dereference(proc);
-		return STATUS_NO_MEMORY;
+		st = STATUS_NO_MEMORY;
+		goto release;
 	}
 
 	while (done < count) {
 		size_t chunk = min_t(size_t, count - done, PAGE_SIZE);
 		int n;
 
-		if (write) {
-			if (copy_from_user(kbuf, (const void __user *)(uintptr_t)(local_ptr + done),
-					   chunk)) {
-				st = STATUS_ACCESS_VIOLATION;
-				break;
-			}
-			n = access_process_vm(task, remote_addr + done, kbuf, (int)chunk,
-					      FOLL_FORCE | FOLL_WRITE);
-			if (n <= 0) {
-				st = STATUS_PARTIAL_COPY;
-				break;
-			}
-			done += (size_t)n;
-			if ((size_t)n < chunk) {
-				st = STATUS_PARTIAL_COPY;
-				break;
-			}
-		} else {
-			n = access_process_vm(task, remote_addr + done, kbuf, (int)chunk,
-					      FOLL_FORCE);
-			if (n <= 0) {
-				st = STATUS_PARTIAL_COPY;
-				break;
-			}
-			if (copy_to_user((void __user *)(uintptr_t)(local_ptr + done), kbuf,
-					 (size_t)n)) {
-				st = STATUS_ACCESS_VIOLATION;
-				break;
-			}
-			done += (size_t)n;
-			if ((size_t)n < chunk) {
-				st = STATUS_PARTIAL_COPY;
-				break;
-			}
+		if (write && copy_from_user(kbuf, (const void __user *)(uintptr_t)(local_ptr + done),
+					    chunk)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		n = gb_ps_access_vm_target(&target, remote_addr + done, kbuf, (int)chunk, write);
+		if (n <= 0) {
+			st = STATUS_PARTIAL_COPY;
+			break;
+		}
+		if (!write && copy_to_user((void __user *)(uintptr_t)(local_ptr + done), kbuf,
+					   (size_t)n)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		done += (size_t)n;
+		if ((size_t)n < chunk) {
+			st = STATUS_PARTIAL_COPY;
+			break;
 		}
 	}
 
+release:
 	kfree(kbuf);
-	put_task_struct(task);
+	gb_ps_put_vm_target(&target);
+report:
+	if (done_ptr && copy_to_user((void __user *)(uintptr_t)done_ptr, &done, sizeof(done)))
+		st = STATUS_ACCESS_VIOLATION;
+drop:
 	if (need_deref)
 		gb_ob_dereference(proc);
-
-	if (done_ptr && copy_to_user((void __user *)(uintptr_t)done_ptr, &done, sizeof(done)))
-		return STATUS_ACCESS_VIOLATION;
 	return st;
 }
 

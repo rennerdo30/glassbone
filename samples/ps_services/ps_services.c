@@ -18,12 +18,14 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,6 +45,8 @@
 #define STATUS_INVALID_PARAMETER ((int32_t)0xC000000D)
 #define STATUS_PRIVILEGE_NOT_HELD ((int32_t)0xC0000061)
 #define STATUS_ACCESS_DENIED    ((int32_t)0xC0000022)
+#define STATUS_PARTIAL_COPY     ((int32_t)0x8000000D)
+#define STATUS_PROCESS_IS_TERMINATING ((int32_t)0xC000010A)
 #define STATUS_NO_TOKEN         ((int32_t)0xC000007C)
 #define STATUS_PORT_NOT_SET     ((int32_t)0xC0000353)
 
@@ -336,7 +340,123 @@ static void *worker_thread_fn(void *arg)
 	return NULL;
 }
 
-int main(void)
+struct target_services {
+	int32_t open, read_vm, write_vm, terminate;
+};
+
+static uint64_t open_fixture(const struct target_services *s, pid_t child)
+{
+	struct client_id id = { (uint64_t)child << 2, 0 };
+	uint64_t h = 0;
+
+	return child > 0 && svc_call(s->open, (uintptr_t)&h, PROCESS_ALL_ACCESS, 0,
+				     (uintptr_t)&id, 0, 0) == 0 ? h : 0;
+}
+
+static int denied_target(const struct target_services *s, uint64_t h, uint64_t marker)
+{
+	uint64_t probe = 0xabcdef, count = 123;
+
+	return h && svc_call(s->read_vm, h, marker, (uintptr_t)&probe, sizeof(probe),
+			     (uintptr_t)&count, 0) == STATUS_ACCESS_DENIED &&
+	       probe == 0xabcdef && count == 123 &&
+	       svc_call(s->write_vm, h, marker, (uintptr_t)&probe, sizeof(probe),
+			(uintptr_t)&count, 0) == STATUS_ACCESS_DENIED &&
+	       count == 123 &&
+	       svc_call(s->terminate, h, 0x123, 0, 0, 0, 0) == STATUS_ACCESS_DENIED;
+}
+
+/* No PID is accepted on the command line. This mode only exchanges a
+ * marker and an acknowledgement on the socket inherited from our parent.
+ */
+static int exec_fixture(void)
+{
+	static volatile uint64_t value = 0x13579;
+	uint64_t addr = (uintptr_t)&value;
+	char command;
+
+	alarm(8);
+	return send(STDIN_FILENO, &addr, sizeof(addr), MSG_NOSIGNAL) == sizeof(addr) &&
+	       read(STDIN_FILENO, &command, 1) == 1 && command == 'q' &&
+	       value == 0x13579 ? 0 : 10;
+}
+
+static void target_lifetime_checks(const struct target_services *s)
+{
+	int pair[2], status;
+	pid_t child, sibling;
+	uint64_t addr = 0, h = 0;
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+		CHECK(0, "create fixture socket pair");
+		return;
+	}
+	child = fork();
+	if (!child) {
+		static volatile uint64_t value = 0x2468;
+		uint64_t self, local = 0, set = 0x3579;
+		char command;
+
+		alarm(12);
+		self = open_fixture(s, getpid());
+		close(pair[0]);
+		addr = (uintptr_t)&value;
+		if (!self || svc_call(s->read_vm, self, addr, (uintptr_t)&local, 8, 0, 0) ||
+		    local != value || svc_call(s->write_vm, self, addr, (uintptr_t)&set, 8, 0, 0) ||
+		    value != set || svc_call(s->terminate, self, 0x456, 0, 0, 0, 0) != STATUS_ACCESS_DENIED)
+			_exit(11);
+		close_handle(self);
+		if (send(pair[1], &addr, sizeof(addr), MSG_NOSIGNAL) != sizeof(addr) ||
+		    read(pair[1], &command, 1) != 1 || command != 'e' || value != set)
+			_exit(12);
+		close(g_fd);
+		if (dup2(pair[1], STDIN_FILENO) < 0)
+			_exit(13);
+		if (pair[1] != STDIN_FILENO)
+			close(pair[1]);
+		execl("/proc/self/exe", "ps_services", "--exec-fixture", (char *)NULL);
+		_exit(14);
+	}
+	close(pair[1]);
+	if (child < 0) {
+		CHECK(0, "fork lifetime fixture");
+		close(pair[0]);
+		return;
+	}
+	if (read(pair[0], &addr, sizeof(addr)) != sizeof(addr) || !addr) {
+		CHECK(0, "real self handles permit own memory access but reject self termination");
+		goto done;
+	}
+	h = open_fixture(s, child);
+	CHECK(h != 0, "open exact child before exec");
+	sibling = fork();
+	if (!sibling) {
+		uint64_t peer;
+
+		alarm(5);
+		close(pair[0]);
+		peer = open_fixture(s, child);
+		_exit(denied_target(s, peer, addr) ? 0 : 15);
+	}
+	CHECK(sibling > 0 && waitpid(sibling, &status, 0) == sibling &&
+	      WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "an unregistered Linux sibling stays inaccessible with a full process handle");
+	if (send(pair[0], "e", 1, MSG_NOSIGNAL) != 1 ||
+	    read(pair[0], &addr, sizeof(addr)) != sizeof(addr) || !addr) {
+		CHECK(0, "fixture replaced its address space");
+		goto done;
+	}
+	CHECK(denied_target(s, h, addr), "old process handle cannot follow a Linux exec");
+	CHECK(send(pair[0], "q", 1, MSG_NOSIGNAL) == 1, "release the re-executed fixture");
+done:
+	close(pair[0]);
+	if (h)
+		close_handle(h);
+	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "only the fixture exits, both pre- and post-exec markers remain intact");
+}
+
+int main(int argc, char **argv)
 {
 	int32_t s_open_proc, s_open_thrd, s_term_proc, s_q_proc, s_q_thrd, s_set_thrd;
 	int32_t s_next_proc, s_next_thrd, s_read_vm, s_write_vm, s_q_obj, s_wait1;
@@ -346,6 +466,9 @@ int main(void)
 	uint64_t win_pid = (uint64_t)my_pid << 2;
 	uint64_t win_tid = (uint64_t)my_tid << 2;
 
+	if (argc == 2 && !strcmp(argv[1], "--exec-fixture"))
+		return exec_fixture();
+	alarm(35);
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
 		perror("open /dev/glassbone");
@@ -602,18 +725,23 @@ int main(void)
 	}
 
 	/* 4. Cross-process NtReadVirtualMemory, NtWriteVirtualMemory, Wait, NtTerminateProcess */
+	target_lifetime_checks(&(struct target_services){ s_open_proc, s_read_vm, s_write_vm, s_term_proc });
 	{
 		static volatile uint64_t shared_sentinel = 0x1122334455667788ULL;
 		int p2c[2], c2p[2];
 		pid_t cpid;
 
-		CHECK(pipe(p2c) == 0 && pipe(c2p) == 0, "pipes for child process");
+		if (pipe(p2c) || pipe(c2p))
+			return 1;
 		cpid = fork();
+		if (cpid < 0)
+			return 1;
 		if (cpid == 0) {
 			uint64_t addr = (uint64_t)(uintptr_t)&shared_sentinel;
 			char go = 0;
 			uint64_t observed;
 
+			alarm(10);
 			close(p2c[1]);
 			close(c2p[0]);
 			if (write(c2p[1], &addr, sizeof(addr)) != sizeof(addr))
@@ -655,12 +783,16 @@ int main(void)
 		st = svc_call(s_write_vm, ro_h, remote_addr, (uint64_t)(uintptr_t)&write_val,
 			      sizeof(write_val), (uint64_t)(uintptr_t)&xfer, 0);
 		CHECK(st == STATUS_ACCESS_DENIED, "NtWriteVirtualMemory denied without VM_WRITE");
+		CHECK(svc_call(s_term_proc, ro_h, 0x456, 0, 0, 0, 0) == STATUS_ACCESS_DENIED,
+		      "NtTerminateProcess denied without PROCESS_TERMINATE");
 		close_handle(ro_h);
 
 		/* Full-access handle writes child memory, waits (timeout), terminates, waits (signaled) */
 		st = svc_call(s_open_proc, (uint64_t)(uintptr_t)&rw_h, PROCESS_ALL_ACCESS, 0,
 			      (uint64_t)(uintptr_t)&cid, 0, 0);
 		CHECK(st == STATUS_SUCCESS && rw_h != 0, "NtOpenProcess(child, ALL_ACCESS)");
+		CHECK(svc_call(s_term_proc, rw_h | 0xffffffff80000000ULL, 0x456, 0, 0, 0, 0) ==
+		      (int32_t)0xc0000008, "user termination rejects kernel handles");
 
 		xfer = 0;
 		st = svc_call(s_write_vm, rw_h, remote_addr, (uint64_t)(uintptr_t)&write_val,
@@ -742,7 +874,20 @@ int main(void)
 		      "ProcessBasicInformation.ExitStatus == 0x12345678 after NtTerminateProcess");
 
 		int wstatus = 0;
-		waitpid(cpid, &wstatus, 0);
+		CHECK(waitpid(cpid, &wstatus, 0) == cpid && WIFSIGNALED(wstatus) &&
+		      WTERMSIG(wstatus) == SIGKILL, "only the held child was terminated");
+		xfer = 66;
+		CHECK(svc_call(s_read_vm, rw_h, remote_addr, (uintptr_t)&read_val,
+			       sizeof(read_val), (uintptr_t)&xfer, 0) == STATUS_PARTIAL_COPY && !xfer,
+		      "read of exited process fails with zero bytes");
+		xfer = 66;
+		CHECK(svc_call(s_write_vm, rw_h, remote_addr, (uintptr_t)&write_val,
+			       sizeof(write_val), (uintptr_t)&xfer, 0) == STATUS_PARTIAL_COPY && !xfer,
+		      "write of exited process fails with zero bytes");
+		CHECK(svc_call(s_term_proc, rw_h, 0x654, 0, 0, 0, 0) == STATUS_PROCESS_IS_TERMINATING &&
+		      svc_call(s_q_proc, rw_h, 0, (uintptr_t)&cpbi, sizeof(cpbi), 0, 0) == 0 &&
+		      (uint32_t)cpbi.exit_status == 0x12345678U,
+		      "repeat termination cannot replace the original exit status");
 		close_handle(rw_h);
 		close(p2c[1]);
 		close(c2p[0]);

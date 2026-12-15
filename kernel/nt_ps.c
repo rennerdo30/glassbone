@@ -22,6 +22,9 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/sched/mm.h>
+#include <linux/mm.h>
+#include <linux/cred.h>
 #include <linux/ktime.h>
 #include <linux/string.h>
 #include <linux/atomic.h>
@@ -149,6 +152,12 @@ const struct gb_ps_layout gb_ps_layout = {
 #define GB_MAXIMUM_SUSPEND_COUNT 127
 #define GB_STATUS_SUSPEND_COUNT_EXCEEDED ((NTSTATUS)0xC000004AU)
 
+enum gb_ps_termination {
+	GB_PS_RUNNING,
+	GB_PS_SENDING_TERMINATION,
+	GB_PS_TERMINATION_ACCEPTED,
+};
+
 struct gb_ps_object {
 	struct hlist_node    by_body;  /* until the object is freed */
 	struct hlist_node    by_pid;   /* while its task exists */
@@ -159,6 +168,8 @@ struct gb_ps_object {
 	struct gb_ps_object *reap_next;
 	bool                 is_process;
 	bool                 pid_hashed;
+	enum gb_ps_termination termination;
+	u64                  exec_id; /* process image generation at Ps creation */
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
 	s8                   priority_delta; /* threads: requested offset before class clamping */
 	u32                  session_id; /* processes */
@@ -372,15 +383,25 @@ static void gb_ps_init_process_body(struct gb_ps_object *proc, u64 process_id,
 	*(u16 *)gb_ps_at(proc, L.eprocess_machine) = GB_PS_MACHINE_AMD64;
 }
 
-static void gb_ps_mark_process_exited(struct gb_ps_object *proc)
+static void gb_ps_publish_process_exit_locked(struct gb_ps_object *proc)
 {
 	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)proc->body;
+	s32 *status = gb_ps_at(proc, L.eprocess_exit_status);
 
+	if (proc->termination != GB_PS_TERMINATION_ACCEPTED && READ_ONCE(*status) == STATUS_PENDING)
+		WRITE_ONCE(*status, STATUS_SUCCESS);
+	gb_ke_signal_object(hdr);
+}
+
+static void gb_ps_mark_process_exited(struct gb_ps_object *proc)
+{
 	*(u32 *)gb_ps_at(proc, L.eprocess_flags) |= GB_EPROCESS_FLAG_EXITING;
 	*(u64 *)gb_ps_at(proc, L.eprocess_exit_time) = gb_ps_nt_time_now();
-	if (*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) == STATUS_PENDING)
-		*(s32 *)gb_ps_at(proc, L.eprocess_exit_status) = STATUS_SUCCESS;
-	gb_ke_signal_object(hdr);
+	/* A concurrent signal submission holds a process reference. Let it
+	 * publish the final result after Linux accepts or rejects the request.
+	 */
+	if (proc->termination != GB_PS_SENDING_TERMINATION)
+		gb_ps_publish_process_exit_locked(proc);
 }
 
 static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS status)
@@ -436,6 +457,7 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	/* One reference for the table, one for the caller */
 	refcount_set(&proc->refs, 2);
 	proc->pid = get_pid(tgid);
+	proc->exec_id = READ_ONCE(task->self_exec_id);
 
 	rcu_read_lock();
 	{
@@ -1163,25 +1185,152 @@ void gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status)
 	WRITE_ONCE(*(s32 *)gb_ps_field(process, L.eprocess_exit_status), status);
 }
 
-NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
+/* Ps lookups can materialize Linux tasks for enumeration. A handle to one
+ * of those objects alone cannot authorize access to the host process. Hold
+ * exec_update_lock while checking the image and while using the target.
+ */
+static NTSTATUS gb_ps_validate_user_target(struct gb_ps_vm_target *target, bool allow_self)
 {
-	struct gb_ps_object *obj;
-	struct pid *pid = NULL;
+	struct task_struct *task = target->task, *parent;
+	struct gb_ps_object *obj = target->owner;
+	char image[GLASSBONE_MAX_WIN_PATH];
+	const struct cred *cred;
+	bool compatible, direct;
 
-	if (!process || process == gb_ps_system_process())
+	if (!READ_ONCE(obj->pid_hashed) || READ_ONCE(obj->termination) != GB_PS_RUNNING ||
+	    (READ_ONCE(task->flags) & PF_EXITING) || READ_ONCE(task->mm) != target->mm ||
+	    task_tgid(task) != obj->pid)
+		return STATUS_PROCESS_IS_TERMINATING;
+	if (READ_ONCE(task->self_exec_id) != obj->exec_id)
+		return STATUS_ACCESS_DENIED;
+	if (same_thread_group(task, current) || target->mm == current->mm)
+		return allow_self && target->mm == current->mm && same_thread_group(task, current) &&
+		       (PEPROCESS)obj->body == gb_ps_thread_process(gb_ps_current_thread()) ?
+			STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+
+	rcu_read_lock();
+	cred = __task_cred(task);
+	compatible = cred->user_ns == current_user_ns() && uid_eq(cred->uid, current_uid()) &&
+		     uid_eq(cred->euid, current_euid()) && uid_eq(cred->suid, current_suid()) &&
+		     gid_eq(cred->gid, current_gid()) && gid_eq(cred->egid, current_egid()) &&
+		     gid_eq(cred->sgid, current_sgid());
+	parent = rcu_dereference(task->real_parent);
+	direct = parent && same_thread_group(parent, current) &&
+		 READ_ONCE(task->parent_exec_id) == READ_ONCE(current->self_exec_id) &&
+		 obj->exec_id == READ_ONCE(current->self_exec_id);
+	rcu_read_unlock();
+	return compatible && (direct || gb_nt_registered_image(task, image, sizeof(image))) ?
+		STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+void gb_ps_put_vm_target(struct gb_ps_vm_target *target)
+{
+	if (target->mm)
+		mmput(target->mm);
+	if (target->task)
+		put_task_struct(target->task);
+}
+
+static NTSTATUS gb_ps_lock_user_target(PEPROCESS process, struct gb_ps_vm_target *target,
+				      bool allow_self)
+{
+	struct task_struct *task;
+	NTSTATUS st;
+
+	if (!process || process == gb_ps_system_process() || !current->mm ||
+	    (current->flags & PF_KTHREAD))
 		return STATUS_ACCESS_DENIED;
 	rcu_read_lock();
-	obj = gb_ps_from_body(process);
-	if (obj && obj->is_process && obj->pid)
-		pid = get_pid(obj->pid);
+	target->owner = gb_ps_from_body(process);
 	rcu_read_unlock();
-	if (!pid)
+	if (!target->owner || !target->owner->is_process || !target->owner->pid)
 		return STATUS_INVALID_HANDLE;
+	task = gb_ps_get_task(process);
+	if (!task)
+		return STATUS_PROCESS_IS_TERMINATING;
+	if (down_read_killable(&task->signal->exec_update_lock)) {
+		put_task_struct(task);
+		return STATUS_UNSUCCESSFUL;
+	}
+	target->task = task;
+	target->mm = get_task_mm(task);
+	st = target->mm ? gb_ps_validate_user_target(target, allow_self) :
+		STATUS_PROCESS_IS_TERMINATING;
+	if (!NT_SUCCESS(st)) {
+		up_read(&task->signal->exec_update_lock);
+		gb_ps_put_vm_target(target);
+	}
+	return st;
+}
 
-	WRITE_ONCE(*(s32 *)gb_ps_field(process, L.eprocess_exit_status), exit_status);
-	kill_pid(pid, SIGKILL, 1);
-	put_pid(pid);
-	return STATUS_SUCCESS;
+NTSTATUS gb_ps_get_vm_target(PEPROCESS process, struct gb_ps_vm_target *target)
+{
+	NTSTATUS st = gb_ps_lock_user_target(process, target, true);
+
+	if (NT_SUCCESS(st))
+		up_read(&target->task->signal->exec_update_lock);
+	return st;
+}
+
+int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
+			   unsigned long addr, void *buf, int bytes, bool write)
+{
+	struct task_struct *task = target->task;
+	int copied = 0;
+
+	/* access_process_vm resolves task->mm internally. Prevent a concurrent
+	 * exec from switching it between the identity check and that lookup.
+	 * No locks span a caller-side copy or another iteration of the loop.
+	 */
+	if (down_read_killable(&task->signal->exec_update_lock))
+		return 0;
+	if (NT_SUCCESS(gb_ps_validate_user_target(target, true)))
+		copied = access_process_vm(task, addr, buf, bytes, write ? FOLL_WRITE : 0);
+	up_read(&task->signal->exec_update_lock);
+	return copied;
+}
+
+NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
+{
+	struct gb_ps_vm_target target;
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	NTSTATUS st;
+	int rc;
+
+	st = gb_ps_lock_user_target(process, &target, false);
+	if (!NT_SUCCESS(st))
+		return st;
+	obj = target.owner;
+	/* Exit notification can run before kill_pid returns. Reserve the
+	 * request without exposing an unaccepted exit status to queries.
+	 */
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	if (!obj->pid_hashed || obj->termination != GB_PS_RUNNING) {
+		spin_unlock_irqrestore(&gb_ps_lock, flags);
+		st = STATUS_PROCESS_IS_TERMINATING;
+		goto out;
+	}
+	WRITE_ONCE(obj->termination, GB_PS_SENDING_TERMINATION);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+
+	/* Retained struct pid, ordinary Linux signal permissions. */
+	rc = kill_pid(obj->pid, SIGKILL, 0);
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	if (rc) {
+		WRITE_ONCE(obj->termination, GB_PS_RUNNING);
+		st = rc == -ESRCH ? STATUS_PROCESS_IS_TERMINATING : STATUS_ACCESS_DENIED;
+	} else {
+		WRITE_ONCE(*(s32 *)gb_ps_at(obj, L.eprocess_exit_status), exit_status);
+		WRITE_ONCE(obj->termination, GB_PS_TERMINATION_ACCEPTED);
+	}
+	if (!obj->pid_hashed)
+		gb_ps_publish_process_exit_locked(obj);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+out:
+	up_read(&target.task->signal->exec_update_lock);
+	gb_ps_put_vm_target(&target);
+	return st;
 }
 
 u32 gb_ps_process_cookie(PEPROCESS process)

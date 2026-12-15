@@ -34,6 +34,10 @@
 #define AUTH_PARENT        0x1246U
 
 static int fd;
+static uint64_t snapshot_event, unselected_event;
+
+static void check_snapshot(void);
+
 
 static void register_image(void)
 {
@@ -205,6 +209,8 @@ static uint64_t launch(int ticket, uint32_t session, uint64_t auth,
 		struct gb_handle_op op = operation(GB_HANDLE_OP_ADOPT_CHILD, ticket, 0, 0);
 
 		CHECK(op.kind == session);
+		if (snapshot_event)
+			check_snapshot();
 		register_image();
 		id = check_identity(session, auth);
 	}
@@ -220,6 +226,59 @@ static uint64_t launch(int ticket, uint32_t session, uint64_t auth,
 	close(pair[1]);
 	close(fd);
 	_exit(0);
+}
+
+static void check_snapshot(void)
+{
+	int32_t info[2] = { 0 };
+
+	/* This is still the parent's signaled event and its query-only grant,
+	 * even though the creator has already reused the numeric slot.
+	 */
+	CHECK(CALL("NtQueryEvent", snapshot_event, 0, PTR(info), sizeof(info), 0) == 0);
+	CHECK(info[0] == 0 && info[1] == 1);
+	CHECK(CALL("NtResetEvent", snapshot_event, 0) == ACCESS_DENIED);
+	CHECK(CALL("NtQueryEvent", unselected_event, 0, PTR(info), sizeof(info), 0) == INVALID_HANDLE);
+	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, 0);
+}
+
+static void test_snapshot(uint64_t parent_id)
+{
+	/* NT x64 OBJECT_ATTRIBUTES with OBJ_INHERIT. */
+	uint64_t oa[6] = { sizeof(oa), 0, 0, 2, 0, 0 };
+	uint64_t private = 0, selection[2];
+	struct gb_child_inheritance request = { .handles = PTR(selection), .count = 2 };
+	struct gb_handle_op op;
+	int ticket;
+
+	CHECK(CALL("NtCreateEvent", PTR(&snapshot_event), 1, PTR(oa), 0, 1) == 0);
+	CHECK(CALL("NtCreateEvent", PTR(&unselected_event), 1, PTR(oa), 0, 0) == 0);
+	CHECK(CALL("NtCreateEvent", PTR(&private), 1, 0, 0, 0) == 0);
+	selection[0] = snapshot_event;
+	selection[1] = private;
+	operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), CREATE_SESSION, INVALID_HANDLE);
+	request.count = 1;
+	request.reserved = 1;
+	operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), 0, (int32_t)0xc000000d);
+	request.reserved = 0;
+
+	/* Closing an unused ticket must cancel all pending reservations. */
+	op = operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), CREATE_SESSION, 0);
+	CHECK(op.handle <= INT_MAX && close((int)op.handle) == 0);
+	op = operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), 0, 0);
+	CHECK(op.handle <= INT_MAX);
+	ticket = (int)op.handle;
+	CHECK((fcntl(ticket, F_GETFD) & FD_CLOEXEC) != 0);
+	selection[0] = unselected_event;
+	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, 0);
+	op = operation(GB_HANDLE_OP_RESERVE, snapshot_event, 0, 0);
+	CHECK(op.handle == snapshot_event);
+	launch(ticket, 0, AUTH_PARENT, parent_id, NULL, 0);
+	CHECK(reap_last());
+	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, 0);
+	operation(GB_HANDLE_OP_CLOSE, unselected_event, 0, 0);
+	operation(GB_HANDLE_OP_CLOSE, private, 0, 0);
+	snapshot_event = unselected_event = 0;
 }
 
 int main(void)
@@ -261,6 +320,8 @@ int main(void)
 	launch(ticket, 0, AUTH_FIRST, first_id, NULL, 0);
 	CHECK(reap_last());
 
+	test_snapshot(parent_id);
+
 	/* Failed preparations must release their reserved session. */
 	operation(GB_HANDLE_OP_PREPARE_CHILD, (uint64_t)-4, CREATE_SESSION, INVALID_HANDLE);
 	ticket = prepare(0, CREATE_SESSION);
@@ -281,6 +342,6 @@ int main(void)
 	CHECK(reap_last());
 	CHECK(reap_last());
 	close(fd);
-	puts("ps_child: PASS (token checks, single use, concurrent sessions 0/1, descendant)");
+	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant)");
 	return 0;
 }

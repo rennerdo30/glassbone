@@ -195,6 +195,19 @@ void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base,
 /* Process metadata, termination, and enumeration (K3) */
 void      gb_ps_set_process_exit_status(PEPROCESS process, NTSTATUS status);
 NTSTATUS  gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status);
+
+/* The caller keeps its process handle reference until the target is put.
+ * Only the task and MM pins are retained across user buffer accesses.
+ */
+struct gb_ps_vm_target {
+	struct gb_ps_object *owner; /* borrowed from the caller's reference */
+	struct task_struct *task;
+	struct mm_struct *mm;
+};
+NTSTATUS gb_ps_get_vm_target(PEPROCESS process, struct gb_ps_vm_target *target);
+int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
+			   unsigned long addr, void *buf, int bytes, bool write);
+void gb_ps_put_vm_target(struct gb_ps_vm_target *target);
 u32       gb_ps_process_cookie(PEPROCESS process);
 size_t    gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap);
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);

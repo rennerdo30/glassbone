@@ -1083,19 +1083,22 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 	return STATUS_SUCCESS;
 }
 
-/* Runs the type's close procedure and drops the handle's reference. */
-static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
+/* An abandoned snapshot has no matching driver OpenProcedure. If its
+ * reservation was the last handle, still finish native last-close work.
+ */
+static void gb_ob_drop_handle(PEPROCESS process, PVOID object, bool opened)
 {
 	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
 	PVOID close = rec->body ? gb_ob_init_of(rec)->CloseProcedure : NULL;
 	s64 left = atomic64_dec_return(gb_ob_handles_any(object));
 
-	if (rec->native.close_proc)
+	if (rec->native.close_proc && (opened || !left))
 		rec->native.close_proc(process, object, (ULONG)(left + 1));
-	else if (close)
+	else if (opened && close)
 		gb_win64_call4(close, (u64)(uintptr_t)process, (u64)(uintptr_t)object,
 			       (u64)(left + 1), 0);
-	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
+	if (opened)
+		gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
 	if (!left && !gb_ob_is_ps(object)) {
 		struct gb_ob_object *o = gb_ob_of(object);
 
@@ -1103,6 +1106,11 @@ static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
 			gb_ob_unlink_name(o);
 	}
 	gb_ob_dereference(object);
+}
+
+static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
+{
+	gb_ob_drop_handle(process, object, true);
 }
 
 /* Closes a handle of the table `t`, which belongs to `process`. */
@@ -1648,55 +1656,56 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	return STATUS_SUCCESS;
 }
 
-/*
- * Snapshot inheritable NT objects while fork still pins the parent. Publish the
- * complete table before the loader opens any handles in the child. Table values
- * and granted access stay unchanged. Userspace-owned descriptors are installed
- * separately in their original slots by the loader.
+/* Reserve entries in the creator before fork. The reservation pins the
+ * original object, grant and numeric slot even if the creator closes and
+ * reuses the handle before exec. Only adoption needs the target EPROCESS.
  */
-NTSTATUS gb_ob_inherit_handles(struct task_struct *parent, struct gb_handle_op *op)
-{
-	PEPROCESS source, target = gb_ps_current_process();
-	struct task_struct *real;
-	struct gb_ob_handle_table *src, *dst;
-	struct gb_ob_handle_entry *entries = NULL;
-	u64 __user *list = (u64 __user *)(uintptr_t)op->handle;
-	unsigned long *selected = NULL, flags;
-	size_t i, cap = 0, end = 0, next = 0, transferred = 0, prepared = 0;
-	NTSTATUS st = STATUS_SUCCESS;
-	bool valid;
+struct gb_ob_inheritance {
+	struct gb_ob_handle_entry *entries;
+	size_t cap, next, transferred;
+};
 
-	op->kind = 0;
-	if (!target || target == gb_ps_system_process() || op->source_pid || op->target_pid ||
-		(!!list != !!op->options) || op->options > GB_OB_TABLE_MAX)
+static void gb_ob_drop_inheritance(struct gb_ob_inheritance *table, PEPROCESS target,
+				   size_t prepared)
+{
+	size_t i;
+
+	if (!table)
+		return;
+	if (table->entries) {
+		for (i = 0; i < table->next; i++)
+			if (table->entries[i].object)
+				gb_ob_drop_handle(target, table->entries[i].object, i < prepared);
+		kfree(table->entries);
+	}
+	kfree(table);
+}
+
+void gb_ob_cancel_inheritance(struct gb_ob_inheritance *table)
+{
+	gb_ob_drop_inheritance(table, NULL, 0);
+}
+
+NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
+				    struct gb_ob_inheritance **result)
+{
+	struct gb_ob_handle_table *src;
+	struct gb_ob_inheritance *table;
+	struct gb_ob_handle_entry *entries = NULL;
+	u64 __user *list = (u64 __user *)(uintptr_t)handles;
+	unsigned long *selected = NULL, flags;
+	size_t i, cap = 0, end = 0, next = 0, transferred = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	*result = NULL;
+	if (!source || (!!list != !!count) || count > GB_OB_TABLE_MAX)
 		return STATUS_INVALID_PARAMETER;
-	/* gb_nt_inherit_parent pinned the descriptor opener. Recheck the
-	 * relationship by identity and never inject into an attached process.
-	 */
-	rcu_read_lock();
-	real = rcu_dereference(current->real_parent);
-	valid = parent && real && pid_alive(parent) && task_tgid(parent) == task_tgid(real) &&
-		task_tgid(parent) != task_tgid(current);
-	rcu_read_unlock();
-	if (!valid || target != gb_ps_process_of_task(current))
-		return STATUS_ACCESS_DENIED;
-	source = gb_ps_reference_process_of_task(parent);
-	if (!source)
-		return STATUS_INVALID_CID;
-	if (source == target || source == gb_ps_system_process()) {
-		st = STATUS_ACCESS_DENIED;
-		goto out;
-	}
+	table = kzalloc(sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return STATUS_INSUFFICIENT_RESOURCES;
 	src = gb_ps_process_handle_table(source, NULL);
-	dst = gb_ob_process_table(target);
-	if (!dst) {
-		st = STATUS_INSUFFICIENT_RESOURCES;
-		goto out;
-	}
-	if (!src && !list)
-		goto publish;
-	if (!src || src == dst) {
-		st = STATUS_INVALID_HANDLE;
+	if (!src) {
+		st = list ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
 		goto out;
 	}
 	if (list) {
@@ -1705,7 +1714,7 @@ NTSTATUS gb_ob_inherit_handles(struct task_struct *parent, struct gb_handle_op *
 			st = STATUS_INSUFFICIENT_RESOURCES;
 			goto out;
 		}
-		for (i = 0; i < op->options; i++) {
+		for (i = 0; i < count; i++) {
 			u64 h;
 			long at;
 
@@ -1776,6 +1785,35 @@ unlock:
 	if (st)
 		goto out;
 
+out:
+	bitmap_free(selected);
+	table->entries = entries;
+	table->next = next;
+	table->cap = cap;
+	table->transferred = transferred;
+	if (NT_SUCCESS(st))
+		*result = table;
+	else
+		gb_ob_cancel_inheritance(table);
+	return st;
+}
+
+/* Consume the whole snapshot, including on a failed callback or a process
+ * whose handle table is already in use. Never publish a partial table.
+ */
+NTSTATUS gb_ob_apply_inheritance(PEPROCESS target, struct gb_ob_inheritance *table,
+				  u32 *copied)
+{
+	struct gb_ob_handle_table *dst;
+	struct gb_ob_handle_entry *entries = table->entries;
+	size_t cap = table->cap, next = table->next, transferred = table->transferred;
+	size_t i, prepared = 0;
+	unsigned long flags;
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+
+	dst = gb_ob_process_table(target);
+	if (!dst)
+		goto out;
 	/* Driver callbacks can sleep. Neither handle-table lock may be held here. */
 	for (i = 0; i < next; i++) {
 		PVOID obj = entries[i].object;
@@ -1797,7 +1835,6 @@ unlock:
 		gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
 		prepared = i + 1;
 	}
-publish:
 	spin_lock_irqsave(&dst->lock, flags);
 	if (dst->dead || dst->inherited || dst->entries || dst->next) {
 		st = STATUS_INVALID_PARAMETER;
@@ -1807,28 +1844,51 @@ publish:
 		dst->entries = entries;
 		dst->count = cap;
 		dst->next = next;
-		op->kind = (u32)transferred;
-		entries = NULL;
+		if (copied)
+			*copied = (u32)transferred;
+		table->entries = NULL;
 		st = STATUS_SUCCESS;
 	}
 	spin_unlock_irqrestore(&dst->lock, flags);
 out:
-	if (entries) {
-		for (i = 0; i < next; i++) {
-			PVOID obj = entries[i].object;
+	gb_ob_drop_inheritance(table, target, prepared);
+	return st;
+}
 
-			if (!obj)
-				continue;
-			if (i < prepared)
-				gb_ob_handle_closed(target, obj);
-			else {
-				atomic64_dec(gb_ob_handles_any(obj));
-				gb_ob_dereference(obj);
-			}
-		}
-		kfree(entries);
+/* Direct fork callers can still request an immediate table copy. */
+NTSTATUS gb_ob_inherit_handles(struct task_struct *parent, struct gb_handle_op *op)
+{
+	PEPROCESS source, target = gb_ps_current_process();
+	struct task_struct *real;
+	struct gb_ob_inheritance *table;
+	NTSTATUS st;
+	bool valid;
+
+	op->kind = 0;
+	if (!target || target == gb_ps_system_process() || op->source_pid || op->target_pid ||
+		(!!op->handle != !!op->options) || op->options > GB_OB_TABLE_MAX)
+		return STATUS_INVALID_PARAMETER;
+	/* gb_nt_inherit_parent pinned the descriptor opener. Recheck the
+	 * relationship by identity and never inject into an attached process.
+	 */
+	rcu_read_lock();
+	real = rcu_dereference(current->real_parent);
+	valid = parent && real && pid_alive(parent) && task_tgid(parent) == task_tgid(real) &&
+		task_tgid(parent) != task_tgid(current);
+	rcu_read_unlock();
+	if (!valid || target != gb_ps_process_of_task(current))
+		return STATUS_ACCESS_DENIED;
+	source = gb_ps_reference_process_of_task(parent);
+	if (!source)
+		return STATUS_INVALID_CID;
+	if (source == target || source == gb_ps_system_process()) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
 	}
-	bitmap_free(selected);
+	st = gb_ob_capture_inheritance(source, op->handle, op->options, &table);
+	if (NT_SUCCESS(st))
+		st = gb_ob_apply_inheritance(target, table, &op->kind);
+out:
 	gb_ps_dereference(source);
 	return st;
 }

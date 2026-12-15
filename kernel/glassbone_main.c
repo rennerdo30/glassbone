@@ -412,7 +412,7 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 
 	if (copy_from_user(&op, (void __user *)arg, sizeof(op)))
 		return -EFAULT;
-	if (op.op == GB_HANDLE_OP_PREPARE_CHILD) {
+	if (op.op == GB_HANDLE_OP_PREPARE_CHILD || op.op == GB_HANDLE_OP_PREPARE_INHERIT) {
 		struct file *ticket = gb_child_prepare(&op);
 
 		if (ticket) {

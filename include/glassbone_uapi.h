@@ -202,6 +202,18 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_ADOPT_CHILD 10
 /* Privileged launcher only. kind = requested session, options = initial process. */
 #define GB_HANDLE_OP_SYSTEM_PROCESS 11
+/* PREPARE_CHILD with inheritance. On entry handle points to the request.
+ * The creator snapshots an optional list of u64 handle values, or all
+ * inheritable entries if both handles and count are zero. The result is
+ * the same single-use descriptor as PREPARE_CHILD.
+ */
+#define GB_HANDLE_OP_PREPARE_INHERIT 12
+struct gb_child_inheritance {
+	__u64 token;
+	__u64 handles;
+	__u32 count;
+	__u32 reserved;
+};
 
 /* GB_HANDLE_OP_DUPLICATE options */
 #define GB_DUPLICATE_CLOSE_SOURCE 0x1
