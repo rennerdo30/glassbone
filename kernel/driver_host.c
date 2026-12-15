@@ -34,6 +34,8 @@
 #include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_services.h"
+#include "nt_se.h"
+#include <linux/uaccess.h>
 #include "nt_win32k_exports.h"
 
 struct gb_shutdown_entry {
@@ -594,6 +596,46 @@ struct gb_loaded_driver *gb_current_driver(void)
 	if (drv)
 		return drv;
 	return gb_active_drv;
+}
+
+/* Only an image running in the NT driver host may register callback
+ * addresses, and both targets must belong to that image. The registration
+ * goes away with the image. Linux owns hardware interrupts and supplies
+ * boot entropy through get_random_bytes(). No raw IRQ samples are exported.
+ */
+NTSTATUS gb_host_register_entropy_timing(const struct gb_entropy_timing *timing)
+{
+	struct gb_loaded_driver *owner = gb_current_driver();
+	struct gb_loaded_driver *drv;
+	unsigned long flags;
+	NTSTATUS st = STATUS_ACCESS_DENIED;
+
+	if (!owner)
+		return st;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(drv, &gb_drivers, list) {
+		unsigned long base = (unsigned long)drv->image_base;
+
+		if (drv != owner)
+			continue;
+		if (!timing->routine && !timing->initialize && !timing->context) {
+			memset(&drv->timing, 0, sizeof(drv->timing));
+			st = STATUS_SUCCESS;
+		} else if (drv->unloading ||
+				   (unsigned long)timing->routine - base >= drv->image_size ||
+				   (timing->initialize &&
+					(unsigned long)timing->initialize - base >= drv->image_size)) {
+			st = STATUS_INVALID_PARAMETER;
+		} else if (drv->timing.routine && memcmp(&drv->timing, timing, sizeof(*timing))) {
+			st = STATUS_OBJECT_NAME_COLLISION;
+		} else {
+			drv->timing = *timing;
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return st;
 }
 
 bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry)
@@ -3446,18 +3488,58 @@ bool gb_host_device_exists(const char *name)
 	return gb_host_find_device_object(name) != NULL;
 }
 
-/*
- * NtSerializeBoot(): ntoskrnl checks SeTcbPrivilege for user-mode callers,
- * then PnpSerializeBoot waits for PnpSystemDeviceEnumerationComplete once the
- * boot drivers are initialized. Drivers here are loaded and started by the
- * host as a whole, so no device enumeration is in flight once user mode
- * runs and the wait is already satisfied. The privilege check joins the
- * kernel's tokens (K4).
+/* The driver host starts devices synchronously. Do not acknowledge boot
+ * while another thread is still running an entry point or AddDevice.
  */
 NTSTATUS gb_svc_NtSerializeBoot(const u64 *a)
 {
-	(void)a;
-	return STATUS_SUCCESS;
+	bool busy;
+
+	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+		return STATUS_PRIVILEGE_NOT_HELD;
+	mutex_lock(&gb_host_lock);
+	busy = gb_active_drv != NULL;
+	mutex_unlock(&gb_host_lock);
+	return busy ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a)
+{
+	static const WCHAR path[] = L"\\SystemRoot\\System32\\win32k.sys";
+	WCHAR name[ARRAY_SIZE(path) - 1];
+	struct {
+		u64 reserved;
+		UNICODE_STRING table;
+	} request = { 0 };
+	UNICODE_STRING arg;
+	u32 len = (u32)a[2];
+
+	if ((u32)a[0] == 0x83 || (u32)a[0] == 0x92)
+		return STATUS_ACCESS_DENIED;
+	if ((u32)a[0] != 0x26) /* SystemExtendServiceTableInformation */
+		return STATUS_INVALID_INFO_CLASS;
+	/* NT supports the original UNICODE_STRING. Current session startup
+	 * uses a 24-byte form with an additional leading word.
+	 */
+	if (len != sizeof(arg) && len != sizeof(request))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!gb_se_single_privilege_check(10, UserMode)) /* SeLoadDriverPrivilege */
+		return STATUS_PRIVILEGE_NOT_HELD;
+	if (copy_from_user((u8 *)&request + sizeof(request) - len,
+					   (const void __user *)(uintptr_t)a[1], len))
+		return STATUS_ACCESS_VIOLATION;
+	arg = request.table;
+	if (request.reserved || arg.Length != sizeof(name) || arg.MaximumLength < arg.Length)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(name, (const void __user *)arg.Buffer, sizeof(name)))
+		return STATUS_ACCESS_VIOLATION;
+	if (memcmp(name, path, sizeof(name)))
+		return STATUS_PRIVILEGE_NOT_HELD;
+
+	/* No path from an NT user process to arbitrary host module loading.
+	 * Only the privileged host can supply and start the image set.
+	 */
+	return gb_w32_table_ready() ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 int gb_driver_host_init(void)

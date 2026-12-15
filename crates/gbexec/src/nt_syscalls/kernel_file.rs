@@ -4,7 +4,7 @@
 //! Regular filesystem files and directories live as real `File` Object Manager
 //! objects (`IoFileObjectType`, `_FILE_OBJECT` layout at offset 0) in
 //! `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by Linux VFS `struct file *`.
-//! Virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`, `Null`, Ring-0 driver
+//! Virtual devices (`ConDrv`, `DeviceApi`, `Null`, Ring-0 driver
 //! devices, Named Pipes) and the two Glassbone WDDM drivers use their
 //! specialized handlers in `gbexec`.
 

@@ -33,23 +33,18 @@ pub fn is_available() -> bool {
 /// Initializes this process's real kernel primary token when launched with
 /// `GLASSBONE_TOKEN_SPEC` (from `NtCreateUserProcess` `PS_ATTRIBUTE_TOKEN`) or
 /// `GLASSBONE_TOKEN=system` (for top-level system services like `lsass.exe` / `services.exe`).
-pub fn init() {
+pub fn init() -> Result<(), i32> {
     if !is_available() {
-        return;
+        return Err(STATUS_NOT_IMPLEMENTED);
     }
-    let data = if let Ok(spec) = std::env::var("GLASSBONE_TOKEN_SPEC")
-        && let Some(parsed) = TokenData::from_spec(&spec)
-    {
-        Some(parsed)
-    } else if std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system")) {
-        Some(TokenData::local_system())
-    } else {
-        None
-    };
-
-    if let Some(tok_data) = data {
-        let _ = install_primary_token(&tok_data);
+    if let Ok(spec) = std::env::var("GLASSBONE_TOKEN_SPEC") {
+        let token = TokenData::from_spec(&spec).ok_or(super::STATUS_INVALID_PARAMETER)?;
+        return install_primary_token(&token);
     }
+    if std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system")) {
+        return install_primary_token(&TokenData::local_system());
+    }
+    Ok(())
 }
 
 /// Materializes `data` as a real kernel `Token` object and installs it as this

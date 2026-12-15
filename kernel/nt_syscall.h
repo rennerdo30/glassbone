@@ -9,6 +9,8 @@
 #include "../include/glassbone_uapi.h"
 
 struct gb_nt_process;
+struct task_struct;
+struct task_struct *gb_nt_inherit_parent(struct gb_nt_process *proc);
 
 struct gb_boot_environment {
 	u8 boot_id[16];

@@ -79,9 +79,10 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
         | "NtSetTimer" | "NtSetTimerEx" | "NtSetTimer2" | "NtSetIRTimer" | "NtCancelTimer"
         | "NtCancelTimer2" | "NtQueryTimer" => is_kernel_handle(args[0]),
         "NtSignalAndWaitForSingleObject" => is_kernel_handle(args[0]) && is_kernel_handle(args[1]),
+        "NtSetInformationObject" => is_kernel_handle(args[0]),
         "NtQueryObject" => {
             let class = args[1] as u32;
-            matches!(class, 0..=2) && is_kernel_handle(args[0])
+            matches!(class, 0..=2 | 4) && is_kernel_handle(args[0])
         }
         "NtDelayExecution" => true,
         _ => false,

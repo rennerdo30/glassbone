@@ -193,6 +193,9 @@ size_t    gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
+bool      gb_nt_registered_image(struct task_struct *task, char *dst, size_t cap);
+NTSTATUS  gb_ps_query_system_process_info(const u64 *a);
+NTSTATUS  gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len);
 
 /* Thread name storage (ThreadNameInformation = 38) */
 NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes);

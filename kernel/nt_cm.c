@@ -27,6 +27,7 @@
 #include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_services.h"
+#include "nt_se.h"
 #include "nt_exports.h"
 #include "driver_host.h"
 #include "../include/glassbone_uapi.h"
@@ -319,15 +320,44 @@ static int gb_cm_mount(const char *root, const char *file, const WCHAR *nt_path)
 	return 0;
 }
 
+static const struct { const char *file; const WCHAR *nt; } gb_boot_hives[] = {
+	{ "SYSTEM",   L"\\REGISTRY\\MACHINE\\SYSTEM" },
+	{ "SOFTWARE", L"\\REGISTRY\\MACHINE\\SOFTWARE" },
+	{ "SAM",      L"\\REGISTRY\\MACHINE\\SAM" },
+	{ "SECURITY", L"\\REGISTRY\\MACHINE\\SECURITY" },
+	{ "DEFAULT",  L"\\REGISTRY\\USER\\.DEFAULT" },
+};
+
+/* The privileged boot ioctl mounts these before the first NT process runs.
+ * A later user hive must never make a partial installation look complete.
+ */
+NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a)
+{
+	u16 condition = (u16)a[0];
+	size_t i;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+		return STATUS_PRIVILEGE_NOT_HELD;
+	if (condition != 0 && condition != 2)
+		return STATUS_NOT_IMPLEMENTED;
+	down_read(&gb_cm_lock);
+	for (i = 0; i < ARRAY_SIZE(gb_boot_hives); i++) {
+		const WCHAR *path = gb_boot_hives[i].nt;
+		struct gb_cm_mount *m = &gb_cm_mounts[i];
+
+		if (i >= gb_cm_mount_count || !m->hive || m->dynamic ||
+			!gb_eq_ci(m->path, m->chars, path, gb_wlen(path))) {
+			st = STATUS_OBJECT_NAME_NOT_FOUND;
+			break;
+		}
+	}
+	up_read(&gb_cm_lock);
+	return st;
+}
+
 int gb_cm_boot(struct gb_boot *req)
 {
-	static const struct { const char *file; const WCHAR *nt; } hives[] = {
-		{ "SYSTEM",   L"\\REGISTRY\\MACHINE\\SYSTEM" },
-		{ "SOFTWARE", L"\\REGISTRY\\MACHINE\\SOFTWARE" },
-		{ "SAM",      L"\\REGISTRY\\MACHINE\\SAM" },
-		{ "SECURITY", L"\\REGISTRY\\MACHINE\\SECURITY" },
-		{ "DEFAULT",  L"\\REGISTRY\\USER\\.DEFAULT" },
-	};
 	char *journal;
 	size_t i;
 	int rc;
@@ -342,15 +372,17 @@ int gb_cm_boot(struct gb_boot *req)
 	if (gb_cm_mount_count || !req->system_root[0]) {
 		/* Booted already, or a query: report the installation booted on */
 		strscpy(req->system_root, gb_cm_system_root, sizeof(req->system_root));
-		req->hives_loaded = gb_cm_mount_count;
+		for (i = 0; i < gb_cm_mount_count; i++)
+			if (!gb_cm_mounts[i].dynamic)
+				req->hives_loaded++;
 		up_write(&gb_cm_lock);
 		kfree(journal);
 		req->nt_status = gb_cm_mount_count ? STATUS_OBJECT_NAME_COLLISION :
 						     STATUS_OBJECT_NAME_NOT_FOUND;
 		return 0;
 	}
-	for (i = 0; i < ARRAY_SIZE(hives); i++)
-		if (!gb_cm_mount(req->system_root, hives[i].file, hives[i].nt))
+	for (i = 0; i < ARRAY_SIZE(gb_boot_hives); i++)
+		if (!gb_cm_mount(req->system_root, gb_boot_hives[i].file, gb_boot_hives[i].nt))
 			req->hives_loaded++;
 	if (!req->hives_loaded) {
 		/* Nothing booted: a later attempt (e.g. once the filesystem is there) starts over */

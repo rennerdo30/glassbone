@@ -256,7 +256,9 @@ fn load_linux_root_certs_into_registry(st: &mut NtState) -> usize {
 /// `\Registry\Machine` (HKLM) in handle-name form.
 const MACHINE_KEY: &str = "\\registry\\machine";
 
-pub fn set_windows_root(root: PathBuf) {
+pub fn set_windows_root(root: PathBuf) -> Result<(), String> {
+    kernel_registry::init(&root)?;
+    kernel_security::init().map_err(|status| format!("kernel token setup failed ({status:#x})"))?;
     let cfg = root.join("System32").join("config");
     let sw = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SOFTWARE"));
     let sys = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SYSTEM"));
@@ -300,13 +302,10 @@ pub fn set_windows_root(root: PathBuf) {
             "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT/SAM/SECURITY) + {ca_cnt} Linux Root CAs"
         );
     }
-    // The kernel serves the machine keys when it booted on this installation (K5)
-    kernel_registry::init(&root);
-    // Establish the process's kernel primary token when glassbone.ko provides K4
-    kernel_security::init();
     if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {
         *g = Some(root);
     }
+    Ok(())
 }
 
 pub fn set_peb_address(peb: u64) {
@@ -541,6 +540,39 @@ pub fn register_thread_done(
     with_nt(|st| {
         st.thread_sync.insert(tid, (done, gate));
     });
+}
+
+fn is_wow64_d3d9_image(win_path: &str, raw: &[u8]) -> bool {
+    if ![
+        r"\Device\HarddiskVolume1\Windows\SysWOW64\d3d9.dll",
+        r"\SystemRoot\SysWOW64\d3d9.dll",
+        r"\??\C:\Windows\SysWOW64\d3d9.dll",
+        r"C:\Windows\SysWOW64\d3d9.dll",
+    ]
+    .iter()
+    .any(|p| win_path.eq_ignore_ascii_case(p))
+    {
+        return false;
+    }
+    let Some(root) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) else {
+        return false;
+    };
+    // A path supplied by a process is not proof of file identity.
+    let runtime = resolve_ci_path(&root, r"SysWOW64\d3d9.dll");
+    std::fs::read(runtime).is_ok_and(|bytes| bytes == raw)
+}
+
+pub(crate) fn is_wow64_d3d9_runtime_code(addr: u32) -> bool {
+    let addr = addr as usize;
+    if addr == 0 || WOW64_MODE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mapped = with_nt(|st| {
+        st.wow64_d3d9_code
+            .iter()
+            .any(|(base, range)| range.contains(&addr) && st.mapped_views.contains_key(base))
+    });
+    mapped && crate::runtime::query_linux_page_win_prot(addr) == 0x20
 }
 
 pub fn find_image_for_addr(addr: u64) -> Option<(String, u64, u64)> {
@@ -1756,7 +1788,6 @@ enum NtObject {
         apc_ctx: u64,
         associated: bool,
     },
-    KsecDD,
     DeviceApi,
     NullDev,
     DriverDevice {
@@ -1794,7 +1825,6 @@ impl NtObject {
     fn type_name(&self) -> &'static str {
         match self {
             Self::File { .. }
-            | Self::KsecDD
             | Self::DeviceApi
             | Self::NullDev
             | Self::DriverDevice { .. }
@@ -1902,7 +1932,6 @@ impl NtObject {
                 apc_ctx: *apc_ctx,
                 associated: *associated,
             },
-            Self::KsecDD => Self::KsecDD,
             Self::DeviceApi => Self::DeviceApi,
             Self::NullDev => Self::NullDev,
             Self::DriverDevice {
@@ -2007,6 +2036,9 @@ struct NtState {
     named_sections: HashMap<String, u64>,
     mapped_views: HashMap<usize, usize>,
     image_ranges: Vec<(u64, u64, String)>,
+    // Only SEC_IMAGE mappings of this installation's PE32 runtime can
+    // supply WDDM callbacks. Keep exact executable section bounds.
+    wow64_d3d9_code: Vec<(usize, std::ops::Range<usize>)>,
     dbwin_buf: u64,
     dbwin_data_ready_h: u64,
     hive_software: Option<crate::regf::RegfHive>,
@@ -2163,6 +2195,7 @@ impl NtState {
             named_sections: HashMap::new(),
             mapped_views: HashMap::new(),
             image_ranges: Vec::new(),
+            wow64_d3d9_code: Vec::new(),
             dbwin_buf: 0,
             dbwin_data_ready_h: 0,
             hive_software: None,
@@ -2528,23 +2561,6 @@ fn trace_etw_logger_call(args: &[u64; 11], status: i32) {
         "[gbexec-nt] NtTraceControl(fn={function}, logger='{}', guid={guid}, mode={mode:#x}, len={in_len:#x}) -> {status:#x}",
         logger.unwrap_or_default()
     );
-}
-
-/// CNG interfaces under which the system configuration lists `function`
-/// (`Control\Cryptography\Configuration\Local\Default\<interface>\<function>`), as cng.sys
-/// resolves providers. Empty when the function is not configured or no hive is mounted.
-fn cng_function_interfaces(function: &str) -> Vec<u32> {
-    const CNG_DEFAULT_CONTEXT: &str = "\\registry\\machine\\system\\currentcontrolset\\control\\cryptography\\configuration\\local\\default";
-    const CNG_INTERFACES: std::ops::RangeInclusive<u32> = 1..=8;
-    let function = function.to_ascii_lowercase();
-    with_nt(|st| {
-        CNG_INTERFACES
-            .filter(|i| {
-                resolve_hive_key(st, &format!("{CNG_DEFAULT_CONTEXT}\\{i:08x}\\{function}"))
-                    .is_some()
-            })
-            .collect()
-    })
 }
 
 /// Access check with audit alarm, under gbexec's token model (as `NtAccessCheck`: the caller
@@ -2955,17 +2971,6 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         return STATUS_SUCCESS;
     }
 
-    if raw_name.eq_ignore_ascii_case("\\Device\\KsecDD")
-        || raw_name.eq_ignore_ascii_case("\\Device\\CNG")
-    {
-        let h = alloc_handle(NtObject::KsecDD);
-        if !out_handle.is_null() {
-            unsafe { *out_handle = h };
-        }
-        write_iosb(iosb, STATUS_SUCCESS, 1);
-        return STATUS_SUCCESS;
-    }
-
     if raw_name
         .to_ascii_lowercase()
         .starts_with("\\device\\deviceapi")
@@ -3021,6 +3026,14 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         }
         write_iosb(iosb, st_v, 1);
         return st_v;
+    }
+
+    // A missing security device must not fall through to a host file path.
+    if extract_nt_device_leaf(&raw_name)
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case("KsecDD") || leaf.eq_ignore_ascii_case("CNG"))
+    {
+        write_iosb(iosb, STATUS_OBJECT_NAME_NOT_FOUND, 0);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
     // Windows Named Pipe File System (NPFS) root and directory open/create:
@@ -5357,7 +5370,10 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         // Apply per-section W^X protections (ntdll LdrpRelocateImage calls NtProtectVirtualMemory if needed)
         let num_pages = aligned / 4096;
         let mut page_prot = vec![PROT_READ; num_pages];
-        let _ = glassbone_pe::for_each_section(img, &meta, |s| {
+        let runtime32 =
+            meta.is_pe32 && lower_base == "d3d9.dll" && is_wow64_d3d9_image(&win_path, &raw);
+        let mut code = Vec::new();
+        let sections = glassbone_pe::for_each_section(img, &meta, |s| {
             let vsize = if s.virtual_size != 0 {
                 s.virtual_size
             } else {
@@ -5377,21 +5393,38 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             if (s.characteristics & glassbone_pe::PE_SCN_MEM_WRITE) != 0 {
                 p |= PROT_WRITE;
             }
+            if runtime32 && p == PROT_READ | crate::runtime::PROT_EXEC {
+                let base = mapped as usize;
+                let start = base + s.virtual_address as usize;
+                let end = start
+                    + vsize
+                        .min(s.raw_size)
+                        .min(meta.size_of_image - s.virtual_address) as usize;
+                code.push((base, start..end));
+            }
             for slot in &mut page_prot[first_pg..last_pg] {
                 *slot |= p;
             }
         });
+        if sections.is_err() {
+            unsafe { munmap(mapped, aligned) };
+            return STATUS_INVALID_PARAMETER;
+        }
         for (pg, &p) in page_prot.iter().enumerate() {
-            unsafe {
+            if unsafe {
                 crate::runtime::mprotect((mapped as usize + pg * 4096) as *mut c_void, 4096, p)
-            };
+            } != 0
+            {
+                unsafe { munmap(mapped, aligned) };
+                return STATUS_ACCESS_DENIED;
+            }
         }
         with_nt(|st| {
             st.mapped_views.insert(mapped as usize, aligned);
+            st.wow64_d3d9_code.extend(code);
             st.image_ranges
                 .push((mapped as u64, aligned as u64, win_path.clone()));
         });
-        crate::diag_break::arm(&base_name, mapped as u64, aligned as u64);
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
                 std::io::stderr(),
@@ -5595,6 +5628,7 @@ fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
         {
             name = Some(st.image_ranges.remove(pos).2);
         }
+        st.wow64_d3d9_code.retain(|(start, _)| *start != base);
         (st.mapped_views.remove(&base), name)
     });
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
@@ -6883,101 +6917,6 @@ fn nt_query_system_information(args: &[u64; 11]) -> i32 {
             }
             STATUS_SUCCESS
         }
-        5 => {
-            // SystemProcessInformation: real running process tree from /proc
-            // Feeds real Windows 11 kernel32!CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS).
-            const STRUCT_SZ: usize = 256; // sizeof(SYSTEM_PROCESS_INFORMATION) on x64
-            let mut procs: Vec<(u64, u64, Vec<u16>)> = Vec::new();
-            if let Ok(rd) = std::fs::read_dir("/proc") {
-                for ent in rd.flatten() {
-                    let fname = ent.file_name();
-                    let Some(ps) = fname.to_str() else { continue };
-                    let Ok(pid) = ps.parse::<u64>() else { continue };
-                    let ppid = std::fs::read_to_string(ent.path().join("status"))
-                        .ok()
-                        .and_then(|s| {
-                            s.lines().find_map(|l| {
-                                l.strip_prefix("PPid:")
-                                    .and_then(|v| v.trim().parse::<u64>().ok())
-                            })
-                        })
-                        .unwrap_or(0);
-                    let img_name = std::fs::read(ent.path().join("cmdline"))
-                        .ok()
-                        .and_then(|bytes| {
-                            bytes.split(|&b| b == 0).find_map(|arg| {
-                                let s = core::str::from_utf8(arg).ok()?;
-                                if s.to_ascii_lowercase().ends_with(".exe") {
-                                    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
-                                    Some(base.to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .or_else(|| {
-                            std::fs::read_to_string(ent.path().join("comm"))
-                                .ok()
-                                .map(|s| s.trim().to_string())
-                        })
-                        .unwrap_or_else(|| "process".into());
-                    let u16s: Vec<u16> =
-                        img_name.encode_utf16().chain(core::iter::once(0)).collect();
-                    procs.push((pid, ppid, u16s));
-                }
-            }
-            let mut total = 0usize;
-            for (_, _, u16s) in &procs {
-                total += (STRUCT_SZ + u16s.len() * 2 + 7) & !7;
-            }
-            let total = total.max(STRUCT_SZ);
-            if !ret_len.is_null() {
-                unsafe { *ret_len = total as u32 };
-            }
-            if out.is_null() || len < total {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            unsafe { ptr::write_bytes(out, 0, total) };
-            let mut off = 0usize;
-            for (idx, (pid, ppid, u16s)) in procs.iter().enumerate() {
-                let entry_sz = (STRUCT_SZ + u16s.len() * 2 + 7) & !7;
-                let is_last = idx + 1 == procs.len();
-                let next_off = if is_last { 0u32 } else { entry_sz as u32 };
-                let str_bytes = ((u16s.len() - 1) * 2) as u16;
-                let max_bytes = (u16s.len() * 2) as u16;
-                unsafe {
-                    let p = out.add(off);
-                    let str_ptr = p.add(STRUCT_SZ) as u64;
-                    ptr::copy_nonoverlapping(next_off.to_le_bytes().as_ptr(), p, 4);
-                    ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(0x04), 4); // NumberOfThreads
-                    ptr::copy_nonoverlapping(str_bytes.to_le_bytes().as_ptr(), p.add(0x38), 2);
-                    ptr::copy_nonoverlapping(max_bytes.to_le_bytes().as_ptr(), p.add(0x3A), 2);
-                    ptr::copy_nonoverlapping(str_ptr.to_le_bytes().as_ptr(), p.add(0x40), 8);
-                    ptr::copy_nonoverlapping(8i32.to_le_bytes().as_ptr(), p.add(0x48), 4); // BasePriority
-                    let win_pid = if *pid == 1 { 4u64 } else { *pid << 2 };
-                    let win_ppid = if *ppid == 0 {
-                        0u64
-                    } else if *ppid == 1 {
-                        4u64
-                    } else {
-                        *ppid << 2
-                    };
-                    ptr::copy_nonoverlapping(win_pid.to_le_bytes().as_ptr(), p.add(0x50), 8); // UniqueProcessId
-                    ptr::copy_nonoverlapping(win_ppid.to_le_bytes().as_ptr(), p.add(0x58), 8); // InheritedFromUniqueProcessId
-                    ptr::copy_nonoverlapping(64u32.to_le_bytes().as_ptr(), p.add(0x60), 4); // HandleCount
-                    ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(0x64), 4); // SessionId
-                    for (i, &u) in u16s.iter().enumerate() {
-                        ptr::copy_nonoverlapping(
-                            u.to_le_bytes().as_ptr(),
-                            p.add(STRUCT_SZ + i * 2),
-                            2,
-                        );
-                    }
-                }
-                off += entry_sz;
-            }
-            STATUS_SUCCESS
-        }
         0x49 => {
             // SystemLogicalProcessorInformation (class 73): feeds KernelBase!GetLogicalProcessorInformation.
             // Each SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry is 32 bytes on x64:
@@ -7609,104 +7548,6 @@ fn write_process_memory(pid: i32, dst: *mut u8, src: *const u8, len: usize) -> i
         STATUS_SUCCESS
     } else {
         STATUS_PARTIAL_COPY
-    }
-}
-
-/// KsecDD's client-memory ioctls, which lsasrv uses to hand results to its callers:
-/// IOCTL_KSEC_ALLOC_VM { HANDLE Process; ULONG Size } -> PVOID,
-/// IOCTL_KSEC_FREE_VM { HANDLE Process; PVOID Address },
-/// IOCTL_KSEC_COPY_VM { HANDLE Process; PVOID Client; PVOID Local; ULONG Size; ULONG ToClient }.
-/// Another process's memory comes from its remote-VM arena (see `remote_vm`).
-fn ksec_client_vm_ioctl(code: u32, input: &[u8], out: *mut u8, out_len: usize) -> i32 {
-    const IOCTL_KSEC_ALLOC_VM: u32 = 0x0039_004C;
-    const IOCTL_KSEC_FREE_VM: u32 = 0x0039_0050;
-    const IOCTL_KSEC_COPY_VM: u32 = 0x0039_0054;
-    const MEM_COMMIT_RESERVE: u64 = 0x3000;
-    const MEM_RELEASE: u64 = 0x8000;
-    const PAGE_READWRITE: u64 = 0x04;
-    const CURRENT_PROCESS: u64 = u64::MAX;
-    let u64_at = |o: usize| {
-        input
-            .get(o..o + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-    };
-    let u32_at = |o: usize| {
-        input
-            .get(o..o + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let Some(proc_h) = u64_at(0) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(pid) = process_handle_pid(proc_h) else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let is_self = pid == unsafe { getpid() };
-    match code {
-        IOCTL_KSEC_ALLOC_VM => {
-            let (Some(size), true) = (u32_at(8), out_len >= 8 && !out.is_null()) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if !is_self {
-                return match crate::remote_vm::alloc(pid, size as usize) {
-                    Ok((addr, _)) => {
-                        unsafe { ptr::write_unaligned(out as *mut u64, addr) };
-                        STATUS_SUCCESS
-                    }
-                    Err(st) => st,
-                };
-            }
-            let mut base = 0u64;
-            let mut sz = u64::from(size);
-            let mut a = [0u64; 11];
-            a[0] = CURRENT_PROCESS;
-            a[1] = (&mut base as *mut u64) as u64;
-            a[3] = (&mut sz as *mut u64) as u64;
-            a[4] = MEM_COMMIT_RESERVE;
-            a[5] = PAGE_READWRITE;
-            let st = unsafe { crate::runtime::handle_nt_alloc_vm(&a) };
-            if st == STATUS_SUCCESS {
-                unsafe { ptr::write_unaligned(out as *mut u64, base) };
-            }
-            st
-        }
-        IOCTL_KSEC_FREE_VM => {
-            let Some(addr) = u64_at(8) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if !is_self {
-                return crate::remote_vm::free(pid, addr);
-            }
-            let mut base = addr;
-            let mut sz = 0u64;
-            let mut a = [0u64; 11];
-            a[0] = CURRENT_PROCESS;
-            a[1] = (&mut base as *mut u64) as u64;
-            a[2] = (&mut sz as *mut u64) as u64;
-            a[3] = MEM_RELEASE;
-            unsafe { crate::runtime::handle_nt_free_vm(&a) }
-        }
-        IOCTL_KSEC_COPY_VM => {
-            let (Some(client), Some(local), Some(size), Some(to_client)) =
-                (u64_at(8), u64_at(16), u32_at(24), u32_at(28))
-            else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if client == 0 || local == 0 {
-                return STATUS_INVALID_PARAMETER;
-            }
-            if to_client != 0 {
-                write_process_memory(pid, client as *mut u8, local as *const u8, size as usize)
-            } else if is_self {
-                unsafe {
-                    ptr::copy_nonoverlapping(client as *const u8, local as *mut u8, size as usize)
-                };
-                STATUS_SUCCESS
-            } else {
-                STATUS_NOT_SUPPORTED
-            }
-        }
-        _ => STATUS_NOT_SUPPORTED,
     }
 }
 
@@ -8647,8 +8488,10 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
         return STATUS_SUCCESS;
     }
     if class != 0x23 {
-        // Non-TLS process info classes (e.g., ProcessCookie, ProcessDynamicFunctionTable)
-        return STATUS_SUCCESS;
+        return crate::runtime::kernel_service("NtSetInformationProcess")
+            .map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            });
     }
     // ProcessTlsInformation (35 / 0x23):
     // struct PROCESS_TLS_INFORMATION {
@@ -9230,7 +9073,10 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
                 }
             } else if (attr_id & 0xFFFF) == 0x000B && val_ptr != 0 && sz >= 8 {
                 // PS_ATTRIBUTE_HANDLE_LIST (PsAttributeHandleList = 11): array of HANDLE values to inherit
-                let count = (sz / 8).min(64);
+                if !sz.is_multiple_of(8) || sz / 8 > (1 << 20) || !explicit_inherit.is_empty() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let count = sz / 8;
                 let slice = unsafe { core::slice::from_raw_parts(val_ptr as *const u64, count) };
                 explicit_inherit.extend_from_slice(slice);
             }
@@ -9286,10 +9132,9 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', cmd='{}', inherit={})",
+            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={proc_flags:#x}, selected={})",
             image_nt,
             linux_exe.display(),
-            cmdline,
             explicit_inherit.len()
         );
     }
@@ -9399,11 +9244,43 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     let mut inherit_specs: Vec<String> = Vec::new();
     let want_inherit = !explicit_inherit.is_empty() || (proc_flags & 0x04) != 0;
     if want_inherit {
-        let cand_handles: Vec<u64> = if !explicit_inherit.is_empty() {
-            explicit_inherit
-        } else {
-            with_nt(|st| st.handles.keys().copied().collect())
-        };
+        use std::os::unix::process::CommandExt;
+        let fd = GB_FD.load(Ordering::Acquire);
+        if fd < 0 {
+            return STATUS_INVALID_HANDLE;
+        }
+        let cand_handles: Vec<u64> = with_nt(|st| {
+            st.handles
+                .keys()
+                .copied()
+                .filter(|h| st.handle_flags.get(h).copied().unwrap_or(0) & HANDLE_FLAG_INHERIT != 0)
+                .filter(|h| explicit_inherit.is_empty() || explicit_inherit.contains(h))
+                .collect()
+        });
+        // vfork is unsuitable here. Command::pre_exec runs after fork, while
+        // the descriptor is still shared and before any child Windows code.
+        // Use only async-signal-safe, allocation-free operations in the child.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut op = glassbone_uapi::GbHandleOp {
+                    op: glassbone_uapi::GB_HANDLE_OP_INHERIT,
+                    handle: if explicit_inherit.is_empty() {
+                        0
+                    } else {
+                        explicit_inherit.as_ptr() as u64
+                    },
+                    options: explicit_inherit.len() as u32,
+                    ..Default::default()
+                };
+                if ioctl(fd, glassbone_uapi::GLASSBONE_IOC_HANDLE, &mut op as *mut _) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if op.nt_status < 0 {
+                    return Err(std::io::Error::from_raw_os_error(9));
+                }
+                Ok(())
+            });
+        }
         for h in cand_handles {
             let entry = with_nt(|st| match st.handles.get(&h) {
                 Some(NtObject::File { file: Some(f), .. }) => {
@@ -9456,6 +9333,9 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
         unsafe { syscall(SYS_CLOSE, fd) };
     }
     let Ok(child) = spawn_res else {
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            eprintln!("[gbexec-nt] process creation failed: {:?}", spawn_res.err());
+        }
         if let Some(lb_h) = owned_lowbox_tok {
             let _ = crate::runtime::kernel_close_handle(lb_h);
         }
@@ -9491,11 +9371,10 @@ fn nt_create_user_process(args: &[u64; 11]) -> i32 {
     }
     if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
         eprintln!(
-            "[gbexec-proc] parent={} spawned child={} exe='{}' cmd='{}' proc_flags=0x{:x}",
+            "[gbexec-proc] parent={} spawned child={} exe='{}' proc_flags=0x{:x}",
             std::process::id(),
             pid,
             linux_exe.display(),
-            cmdline,
             proc_flags
         );
     }
@@ -11137,230 +11016,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 write_iosb(iosb, STATUS_NO_MORE_ENTRIES, 0);
                 return STATUS_NO_MORE_ENTRIES;
             }
-            let is_ksec = with_nt(|st| matches!(st.handles.get(&h), Some(NtObject::KsecDD)));
-            if is_ksec {
-                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-                    let mut hdr = [0u32; 14];
-                    if !in_buf.is_null() {
-                        for (i, slot) in hdr.iter_mut().enumerate() {
-                            if (i + 1) * 4 <= in_len {
-                                let mut b = [0u8; 4];
-                                unsafe {
-                                    ptr::copy_nonoverlapping(in_buf.add(i * 4), b.as_mut_ptr(), 4);
-                                }
-                                *slot = u32::from_le_bytes(b);
-                            }
-                        }
-                    }
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[gbexec-nt] KsecDD ioctl={ioctl_code:#x} in={in_len} out={out_len} hdr={hdr:#x?}"
-                    );
-                }
-                match ioctl_code {
-                    // IOCTL_KSEC_RNG / IOCTL_KSEC_RNG_REKEY -> Linux /dev/urandom
-                    0x0039_0004 | 0x0039_0008 | 0x0039_000C | 0x0039_0010 => {
-                        if !out_buf.is_null() && out_len > 0 {
-                            let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, out_len) };
-                            if let Ok(mut f) = File::open("/dev/urandom") {
-                                let _ = f.read_exact(dst);
-                            } else {
-                                for (i, b) in dst.iter_mut().enumerate() {
-                                    *b = ((i.wrapping_mul(131) ^ 0xA5) & 0xFF) as u8;
-                                }
-                            }
-                        }
-                        write_iosb(iosb, STATUS_SUCCESS, out_len);
-                        return STATUS_SUCCESS;
-                    }
-                    // IOCTL_KSEC_CNG_DISPATCH (0x00390400): CNG configuration provider resolution
-                    0x0039_0400 => {
-                        let func_code = if !in_buf.is_null() && in_len >= 8 {
-                            let mut b = [0u8; 4];
-                            unsafe { ptr::copy_nonoverlapping(in_buf.add(4), b.as_mut_ptr(), 4) };
-                            u32::from_le_bytes(b)
-                        } else {
-                            0
-                        };
-                        if func_code == 0x0002_0000 {
-                            // BCryptResolveProviders: serialize CRYPT_PROVIDER_REFS -> bcryptprimitives.dll
-                            // Input layout (x64): +0x10 dwInterface, +0x18 pszFunction offset (u64),
-                            // +0x28 dwMode, +0x2C dwInterface (alt/enum).
-                            let mut func_name = String::from("RNG");
-                            if !in_buf.is_null() && in_len >= 48 {
-                                let raw_in = unsafe { core::slice::from_raw_parts(in_buf, in_len) };
-                                if let Some(s) = parse_ksec_cng_func_name(raw_in) {
-                                    func_name = s;
-                                }
-                            }
-                            let mut req_iface = 0u32;
-                            if !in_buf.is_null() && in_len >= 20 {
-                                let mut b = [0u8; 4];
-                                unsafe {
-                                    ptr::copy_nonoverlapping(in_buf.add(0x10), b.as_mut_ptr(), 4);
-                                }
-                                let v = u32::from_le_bytes(b);
-                                if (1..=8).contains(&v) {
-                                    req_iface = v;
-                                }
-                            }
-                            let configured = if req_iface == 0 {
-                                cng_function_interfaces(&func_name)
-                            } else {
-                                Vec::new()
-                            };
-                            let ifaces: &[u32] = if req_iface != 0 {
-                                match req_iface {
-                                    1 => &[1],
-                                    2 => &[2],
-                                    3 => &[3],
-                                    4 => &[4],
-                                    5 => &[5],
-                                    6 => &[6],
-                                    7 => &[7],
-                                    _ => &[6],
-                                }
-                            } else if !configured.is_empty() {
-                                &configured
-                            } else {
-                                let up = func_name.to_ascii_uppercase();
-                                if up.starts_with("SHA") || up.starts_with("MD") {
-                                    &[2] // BCRYPT_HASH_INTERFACE
-                                } else if up.starts_with("AES")
-                                    || up.starts_with("3DES")
-                                    || up.starts_with("DES")
-                                    || up.starts_with("RC4")
-                                    || up.contains("CHACHA")
-                                {
-                                    &[1] // BCRYPT_CIPHER_INTERFACE
-                                } else if up == "RSA" {
-                                    &[3] // BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE (used for RSA encrypt & verify)
-                                } else if up.starts_with("ECDH") || up == "DH" {
-                                    &[4] // BCRYPT_SECRET_AGREEMENT_INTERFACE
-                                } else if up.starts_with("ECDSA") || up == "DSA" {
-                                    &[5] // BCRYPT_SIGNATURE_INTERFACE
-                                } else if up.contains("KDF") || up.contains("SP800") {
-                                    &[7] // BCRYPT_KEY_DERIVATION_INTERFACE
-                                } else {
-                                    &[6] // BCRYPT_RNG_INTERFACE
-                                }
-                            };
-                            let fn_u16: Vec<u16> = func_name
-                                .encode_utf16()
-                                .chain(core::iter::once(0))
-                                .collect();
-                            let prov_u16: Vec<u16> = "Microsoft Primitive Provider"
-                                .encode_utf16()
-                                .chain(core::iter::once(0))
-                                .collect();
-                            let img_u16: Vec<u16> = "bcryptprimitives.dll"
-                                .encode_utf16()
-                                .chain(core::iter::once(0))
-                                .collect();
-                            let n_prov = ifaces.len();
-                            let off_arr: usize = 0x10;
-                            let off_prefs: usize = off_arr + n_prov * 8;
-                            let off_imgrefs: usize = off_prefs + n_prov * 0x38;
-                            let off_fn: usize = off_imgrefs + n_prov * 0x10;
-                            let off_prov: usize = off_fn + ((fn_u16.len() * 2 + 7) & !7);
-                            let off_img: usize = off_prov + ((prov_u16.len() * 2 + 7) & !7);
-                            let total_sz = off_img + img_u16.len() * 2;
-                            if out_buf.is_null() || out_len < total_sz {
-                                write_iosb(iosb, STATUS_BUFFER_TOO_SMALL, total_sz);
-                                return STATUS_BUFFER_TOO_SMALL;
-                            }
-                            unsafe {
-                                ptr::write_bytes(out_buf, 0, total_sz);
-                                let wu32 = |o: usize, v: u32| {
-                                    ptr::copy_nonoverlapping(
-                                        v.to_le_bytes().as_ptr(),
-                                        out_buf.add(o),
-                                        4,
-                                    );
-                                };
-                                let wu64 = |o: usize, v: u64| {
-                                    ptr::copy_nonoverlapping(
-                                        v.to_le_bytes().as_ptr(),
-                                        out_buf.add(o),
-                                        8,
-                                    );
-                                };
-                                let wstr = |o: usize, s: &[u16]| {
-                                    for (i, &ch) in s.iter().enumerate() {
-                                        ptr::copy_nonoverlapping(
-                                            ch.to_le_bytes().as_ptr(),
-                                            out_buf.add(o + i * 2),
-                                            2,
-                                        );
-                                    }
-                                };
-                                // CRYPT_PROVIDER_REFS @ 0x00
-                                wu32(0x00, n_prov as u32);
-                                wu64(0x08, off_arr as u64);
-                                for (idx, &iface) in ifaces.iter().enumerate() {
-                                    let p_off = off_prefs + idx * 0x38;
-                                    let img_off = off_imgrefs + idx * 0x10;
-                                    wu64(off_arr + idx * 8, p_off as u64);
-                                    wu32(p_off, iface); // dwInterface
-                                    wu64(p_off + 0x08, off_fn as u64); // pszFunction
-                                    wu64(p_off + 0x10, off_prov as u64); // pszProvider
-                                    wu32(p_off + 0x18, 0); // cProperties
-                                    wu64(p_off + 0x20, u64::MAX); // rgpProperties = NULL
-                                    wu64(p_off + 0x28, img_off as u64); // pUM (unique per entry!)
-                                    wu64(p_off + 0x30, u64::MAX); // pKM = NULL
-                                    // Dedicated CRYPT_IMAGE_REF per provider entry (bcrypt relocates in-place!)
-                                    wu64(img_off, off_img as u64);
-                                    wu32(img_off + 0x08, 0);
-                                }
-                                wstr(off_fn, &fn_u16);
-                                wstr(off_prov, &prov_u16);
-                                wstr(off_img, &img_u16);
-                            }
-                            write_iosb(iosb, STATUS_SUCCESS, total_sz);
-                            return STATUS_SUCCESS;
-                        }
-                        // Other CNG queries (e.g. FIPS mode / context property): return zeroed cleanly
-                        if !out_buf.is_null() && out_len > 0 {
-                            unsafe { ptr::write_bytes(out_buf, 0, out_len) };
-                        }
-                        write_iosb(iosb, STATUS_SUCCESS, out_len);
-                        return STATUS_SUCCESS;
-                    }
-                    // IOCTL_KSEC_ALLOC_VM / FREE_VM / COPY_VM
-                    0x0039_004C | 0x0039_0050 | 0x0039_0054 => {
-                        let input = if in_buf.is_null() {
-                            &[][..]
-                        } else {
-                            unsafe { core::slice::from_raw_parts(in_buf, in_len) }
-                        };
-                        let st = ksec_client_vm_ioctl(ioctl_code, input, out_buf, out_len);
-                        let written = if st == STATUS_SUCCESS && ioctl_code == 0x0039_004C {
-                            8
-                        } else {
-                            0
-                        };
-                        write_iosb(iosb, st, written);
-                        return st;
-                    }
-                    // IOCTL_KSEC_ENCRYPT_MEMORY* / DECRYPT_MEMORY*
-                    0x0039_0014 | 0x0039_0018 | 0x0039_001C | 0x0039_0020 | 0x0039_0024
-                    | 0x0039_0028 => {
-                        let n = in_len.min(out_len);
-                        if !in_buf.is_null() && !out_buf.is_null() && n > 0 && in_buf != out_buf {
-                            unsafe { ptr::copy_nonoverlapping(in_buf, out_buf, n) };
-                        }
-                        write_iosb(iosb, STATUS_SUCCESS, n);
-                        return STATUS_SUCCESS;
-                    }
-                    _ => {
-                        if !out_buf.is_null() && out_len > 0 {
-                            unsafe { ptr::write_bytes(out_buf, 0, out_len) };
-                        }
-                        write_iosb(iosb, STATUS_SUCCESS, out_len);
-                        return STATUS_SUCCESS;
-                    }
-                }
-            }
             if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 eprintln!(
                     "[gbexec-nt] NtDeviceIoControlFile UNHANDLED h=0x{h:x} ioctl=0x{:x} in={in_len} out={out_len} -> STATUS_NOT_SUPPORTED",
@@ -11492,7 +11147,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             std::process::exit(128)
         }
         "NtClose" => {
-            let h = args[0];
+            let h = norm_nt_handle(args[0]);
             // Authentic ObCloseHandle: a handle marked HANDLE_FLAG_PROTECT_FROM_CLOSE stays
             // open and the call fails; otherwise its flag entry dies with the handle.
             let protected = with_nt(|st| {
@@ -11509,6 +11164,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 return STATUS_HANDLE_NOT_CLOSABLE;
             }
             ensure_remote_handle_imported(h);
+            let closed_in_kernel = match crate::runtime::try_close_kernel_handle(h) {
+                Ok(_) => true,
+                Err(STATUS_INVALID_HANDLE) => false,
+                Err(st) => return st,
+            };
             let pid = unsafe { getpid() as u32 };
             let _ = std::fs::remove_file(format!("/dev/shm/gb_htab_{pid}_{h:x}"));
             // Cancel and close only our reactor's private dup_fd(s) for this handle
@@ -11595,7 +11255,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             });
             let (existed, closed_drv) = existed;
             // The handle's entry in the kernel's table goes with it
-            let existed = crate::runtime::kernel_close_handle(h).is_some() || existed;
+            let existed = closed_in_kernel || existed;
             if let Some((dev_name, file_id)) = closed_drv {
                 let _ = invoke_glassbone_driver_irp(
                     &dev_name,
@@ -13174,6 +12834,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
+        "NtSetInformationObject" if kernel_sync::routes(name, args) => {
+            kernel_sync::call(name, args)
+        }
         "NtSetInformationObject" => {
             let h = args[0];
             let class = args[1] as u32;
@@ -14174,10 +13837,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
             set_remote_thread_ctx64(tid, src, req_flags)
         }
-        "NtSetSystemInformation" => crate::runtime::kernel_service(name)
-            .map_or(STATUS_INVALID_INFO_CLASS, |id| {
-                crate::runtime::kernel_service_call(id, args)
-            }),
+        "NtSetSystemInformation" => {
+            let status = crate::runtime::kernel_service(name)
+                .map_or(STATUS_INVALID_INFO_CLASS, |id| {
+                    crate::runtime::kernel_service_call(id, args)
+                });
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[gbexec-nt] SetSystemInfo class={:#x} size={:#x} status={status:#x}",
+                    args[0],
+                    args[2]
+                );
+            }
+            status
+        }
         "NtQueryWnfStateNameInformation" => STATUS_SUCCESS,
         "NtQuerySecurityPolicy" => {
             if diag_net_on() || TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -14478,8 +14152,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 STATUS_NOT_SUPPORTED
             }
         }
-        // The Plug and Play manager is the kernel's (glassbone.ko, driver_host.c).
-        "NtSerializeBoot" => match crate::runtime::kernel_service(name) {
+        // The kernel owns the configuration and PnP managers.
+        "NtInitializeRegistry" | "NtSerializeBoot" => match crate::runtime::kernel_service(name) {
             Some(id) => crate::runtime::kernel_service_call(id, args),
             None => STATUS_NOT_IMPLEMENTED,
         },
@@ -15722,32 +15396,6 @@ fn diag_net_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_TRACE_WS2").is_some())
 }
 
-/// Parse the optional UTF-16LE `pszFunction` offset from a KsecDD `IOCTL_KSEC_CNG_DISPATCH`
-/// (`0x00390400`, func `0x00020000` / `BCryptResolveProviders`) request buffer.
-/// Windows encodes `NULL` string pointers as `u64::MAX` (`0xFFFF_FFFF_FFFF_FFFF`); checked
-/// arithmetic ensures `u64::MAX` never wraps past the bounds check.
-fn parse_ksec_cng_func_name(in_buf: &[u8]) -> Option<String> {
-    if in_buf.len() < 48 {
-        return None;
-    }
-    let fn_off_u64 = u64::from_le_bytes(in_buf[0x18..0x20].try_into().ok()?);
-    let fn_off = usize::try_from(fn_off_u64).ok()?;
-    if fn_off < 48 || fn_off.checked_add(2).is_none_or(|end| end > in_buf.len()) {
-        return None;
-    }
-    let tail = &in_buf[fn_off..];
-    let mut units = Vec::with_capacity(tail.len() / 2);
-    for &chunk in tail.as_chunks::<2>().0 {
-        let ch = u16::from_le_bytes(chunk);
-        if ch == 0 {
-            break;
-        }
-        units.push(ch);
-    }
-    let s = String::from_utf16_lossy(&units);
-    if s.is_empty() { None } else { Some(s) }
-}
-
 #[cfg(test)]
 mod nt_core_tests {
     use super::*;
@@ -15872,49 +15520,6 @@ mod nt_core_tests {
         let mut map = RegOverlay::default();
         assert_eq!(apply_reg_records(&buf, &mut map), (whole, 1));
         assert_eq!(map.get("k", "v"), Some(&(1, b"data".to_vec())));
-    }
-
-    #[test]
-    fn ksec_client_vm_ioctls_allocate_copy_and_free_in_this_process() {
-        const CURRENT_PROCESS: u64 = u64::MAX;
-        const ALLOC_VM: u32 = 0x0039_004C;
-        const FREE_VM: u32 = 0x0039_0050;
-        const COPY_VM: u32 = 0x0039_0054;
-        const SIZE: u32 = 64;
-        assert!(process_handle_is_current(CURRENT_PROCESS));
-
-        let mut alloc_in = Vec::new();
-        alloc_in.extend_from_slice(&CURRENT_PROCESS.to_le_bytes());
-        alloc_in.extend_from_slice(&SIZE.to_le_bytes());
-        alloc_in.extend_from_slice(&0u32.to_le_bytes());
-        let mut addr = 0u64;
-        assert_eq!(
-            ksec_client_vm_ioctl(ALLOC_VM, &alloc_in, (&mut addr as *mut u64).cast(), 8),
-            STATUS_SUCCESS
-        );
-        assert_ne!(addr, 0);
-
-        let local = *b"lsa hands this to its caller";
-        let mut copy_in = Vec::new();
-        copy_in.extend_from_slice(&CURRENT_PROCESS.to_le_bytes());
-        copy_in.extend_from_slice(&addr.to_le_bytes());
-        copy_in.extend_from_slice(&(local.as_ptr() as u64).to_le_bytes());
-        copy_in.extend_from_slice(&(local.len() as u32).to_le_bytes());
-        copy_in.extend_from_slice(&1u32.to_le_bytes());
-        assert_eq!(
-            ksec_client_vm_ioctl(COPY_VM, &copy_in, ptr::null_mut(), 0),
-            STATUS_SUCCESS
-        );
-        let copied = unsafe { std::slice::from_raw_parts(addr as *const u8, local.len()) };
-        assert_eq!(copied, &local);
-
-        let mut free_in = Vec::new();
-        free_in.extend_from_slice(&CURRENT_PROCESS.to_le_bytes());
-        free_in.extend_from_slice(&addr.to_le_bytes());
-        assert_eq!(
-            ksec_client_vm_ioctl(FREE_VM, &free_in, ptr::null_mut(), 0),
-            STATUS_SUCCESS
-        );
     }
 
     #[test]
@@ -16460,25 +16065,44 @@ mod nt_core_tests {
     }
 
     #[test]
-    fn ksec_cng_func_name_handles_null_sentinel_and_utf16_offset() {
-        // NULL pszFunction is encoded as u64::MAX (0xFFFF_FFFF_FFFF_FFFF) in KsecDD 0x390400.
-        let mut null_req = vec![0u8; 48];
-        null_req[0x00..0x04].copy_from_slice(&0x1a2b_3c4du32.to_le_bytes());
-        null_req[0x04..0x08].copy_from_slice(&0x0002_0000u32.to_le_bytes());
-        null_req[0x10..0x14].copy_from_slice(&6u32.to_le_bytes());
-        null_req[0x18..0x20].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(parse_ksec_cng_func_name(&null_req), None);
-
-        // Explicit UTF-16LE function name at offset 0x30.
-        let mut sha_req = vec![0u8; 48];
-        sha_req[0x18..0x20].copy_from_slice(&48u64.to_le_bytes());
-        for ch in "SHA256\0".encode_utf16() {
-            sha_req.extend_from_slice(&ch.to_le_bytes());
+    fn security_devices_require_a_registered_kernel_driver() {
+        // An unavailable security driver must never become a local handle.
+        for path in [r"\Device\KsecDD", r"\Device\CNG", r"\??\kSeCdD"] {
+            let name: Vec<u16> = path.encode_utf16().collect();
+            let len = (name.len() * 2) as u16;
+            let us = UnicodeString {
+                length: len,
+                maximum_length: len,
+                _pad: 0,
+                buffer: name.as_ptr(),
+            };
+            let attrs = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                _pad0: 0,
+                root_directory: 0,
+                object_name: &us,
+                attributes: 0,
+                _pad1: 0,
+                security_descriptor: ptr::null(),
+                security_qos: ptr::null(),
+            };
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: usize::MAX,
+            };
+            let mut handle = 0_u64;
+            let mut args = [0; 11];
+            args[0] = std::ptr::addr_of_mut!(handle) as u64;
+            args[2] = std::ptr::addr_of!(attrs) as u64;
+            args[3] = std::ptr::addr_of_mut!(iosb) as u64;
+            assert_eq!(
+                nt_create_or_open_file(&args, false),
+                STATUS_OBJECT_NAME_NOT_FOUND
+            );
+            assert_eq!(iosb.status as i32, STATUS_OBJECT_NAME_NOT_FOUND);
+            assert_eq!(iosb.information, 0);
+            assert_eq!(handle, 0);
         }
-        assert_eq!(
-            parse_ksec_cng_func_name(&sha_req).as_deref(),
-            Some("SHA256")
-        );
     }
 
     #[test]

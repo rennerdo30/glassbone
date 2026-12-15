@@ -9,8 +9,9 @@ EXEC = ROOT / "crates/gbexec/src"
 # Reject known substitution mechanisms in production, including alternate loaders.
 # The checks are a regression net. Behavioral tests exercise the actual call sites.
 RULES = {
+    "local security driver": r"(?:NtObject|Self)::(?:KsecDD|CngDevice)|cng_BCrypt|cng_exports|parse_ksec_cng|IOCTL_KSEC_ENCRYPT_MEMORY",
     "selectable emulation": r"allow[_-]stubs|glassbone_(?:no_bridge|legacy_gui_bridge)",
-    "in-memory DLL rewrite": r"patch_(?:mapped|wow64|dll|pe_|imports|exports)|is_bridge_dll|resolve_bridge_target",
+    "in-memory DLL rewrite": r"diag_break|GLASSBONE_BREAK|patch_(?:mapped|wow64|dll|pe_|imports|exports)|is_bridge_dll|resolve_bridge_target",
     "synthetic imports": r"resolve_\w*shim|synthetic_(?:dll|hmodule)|alloc_stub\s*\(|bridge_default_ret",
     "service substitution": r"open_builtin_scm|scm_alpc|scmalpcport|dispatch_scmr|spawn_scm_user|build_scm_start|ensure_csr_shared|install_process_activation_context",
     "app-level COM provider": r"glassbone_(?:nlm|audio)\w*|build_glassbone_(?:nlm|audio)",
@@ -36,6 +37,8 @@ class Architecture(unittest.TestCase):
     def test_detector(self):
         for sample in (
             'let x = "--allow-stubs";', 'env::var("GLASSBONE_LEGACY_GUI_BRIDGE")',
+            "alloc_handle(NtObject::KsecDD);", "Self::CngDevice",
+            "diag_break::arm(module);", 'var("GLASSBONE_BREAK")',
             "patch_mapped_bridge_pe(name, image, meta);", "resolve_new_api_shim()",
             "return ensure_csr_shared_section();", 'activate("glassbone_audio64.dll");',
             "present_hwnd_pixels(hwnd, ...);", 'spawn("wine64");',
@@ -76,8 +79,10 @@ class Architecture(unittest.TestCase):
         loader = (EXEC / "main.rs").read_text(encoding="utf-8")
         self.assertTrue('ImportSymbol::Name("LdrInitializeThunk")' in loader)
         self.assertTrue("bind_generated_driver(&lower_base, &raw, img)" in nt)
-        self.assertTrue("kernel_registry::init" in nt)
-        for name in ("actctx", "advapi32", "bridge_pe", "msvcrt", "sspicli", "win32",
+        self.assertTrue("kernel_registry::init(&root)?" in nt, "kernel_registry::init(&root)?")
+        self.assertTrue("load_apiset_and_nls(peb)" in loader, "load_apiset_and_nls(peb)")
+        self.assertTrue("req.hives_loaded != 5" in (EXEC / "runtime.rs").read_text(encoding="utf-8"), "req.hives_loaded != 5")
+        for name in ("diag_break", "actctx", "advapi32", "bridge_pe", "msvcrt", "sspicli", "win32",
                      "dpapi", "gdi32", "user32", "stubs", "ws2", "wasapi", "opengl32", "dxgi"):
             with self.subTest(name=name):
                 self.assertFalse((EXEC / f"{name}.rs").exists(), "Retired replacement module")

@@ -14,7 +14,15 @@ jobs:
       - name: Reject Windows user-mode replacements
         run: |
           python3 -m venv --without-pip "$RUNNER_TEMP/boundary"
-          "$RUNNER_TEMP/boundary/bin/python" tests/test_native_boundary.py
+          "$RUNNER_TEMP/boundary/bin/python" -B tests/test_native_boundary.py
+          "$RUNNER_TEMP/boundary/bin/python" -B tests/test_native_desktop.py
+
+      - name: Exercise display DMA and compile kernel service checks
+        run: |
+          cc -O1 -Wall -Wextra -Werror tests/test_wddm_dma.c -o "$RUNNER_TEMP/test_wddm_dma"
+          "$RUNNER_TEMP/test_wddm_dma"
+          cc -O2 -Wall -Wextra -Werror -pthread -Iinclude samples/ps_query/ps_query.c -o "$RUNNER_TEMP/ps_query"
+          cc -O2 -Wall -Wextra -Werror -Iinclude samples/ob_services/ob_services.c -o "$RUNNER_TEMP/ob_services"
 
       - name: Install toolchain and kernel headers
         run: |

@@ -652,12 +652,22 @@ pub fn kernel_reserve_handle_in(pid: u32) -> Option<u64> {
 /// Closes an entry of the kernel handle table; returns the entry's kind (`GB_HANDLE_KIND_*`),
 /// `None` when the kernel holds no such handle.
 pub fn kernel_close_handle(h: u64) -> Option<u32> {
+    try_close_kernel_handle(h).ok()
+}
+
+pub fn try_close_kernel_handle(h: u64) -> Result<u32, i32> {
     let mut op = GbHandleOp {
         op: GB_HANDLE_OP_CLOSE,
         handle: h,
         ..Default::default()
     };
-    kernel_handle_op(&mut op).map(|()| op.kind)
+    kernel_handle_op(&mut op).map(|()| op.kind).ok_or({
+        if op.nt_status == 0 {
+            crate::nt_syscalls::STATUS_INVALID_HANDLE
+        } else {
+            op.nt_status
+        }
+    })
 }
 
 /// The kind of an entry of this process's kernel handle table (`GB_HANDLE_KIND_*`);
@@ -833,7 +843,7 @@ pub fn kernel_boot_root() -> Option<String> {
         records_imported: 0,
     };
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_BOOT, &mut req) };
-    if rc != 0 || req.nt_status != STATUS_OBJECT_NAME_COLLISION {
+    if rc != 0 || req.nt_status != STATUS_OBJECT_NAME_COLLISION || req.hives_loaded != 5 {
         return None;
     }
     let end = req
@@ -1625,7 +1635,7 @@ pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
-fn query_linux_page_win_prot(addr: usize) -> u32 {
+pub(crate) fn query_linux_page_win_prot(addr: usize) -> u32 {
     if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
         for line in maps.lines() {
             let mut parts = line.split_whitespace();

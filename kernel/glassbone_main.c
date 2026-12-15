@@ -358,14 +358,23 @@ static long gb_ioctl_nt_syscall(struct file *filp, unsigned long arg)
 	return 0;
 }
 
-static long gb_ioctl_handle(unsigned long arg)
+static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 {
 	struct gb_handle_op op;
 	int rc;
 
 	if (copy_from_user(&op, (void __user *)arg, sizeof(op)))
 		return -EFAULT;
-	rc = gb_ob_handle_ioctl(&op);
+	if (op.op == GB_HANDLE_OP_INHERIT) {
+		struct task_struct *parent = gb_nt_inherit_parent(filp->private_data);
+
+		op.nt_status = parent ? gb_ob_inherit_handles(parent, &op) : STATUS_ACCESS_DENIED;
+		if (parent)
+			put_task_struct(parent);
+		rc = 0;
+	} else {
+		rc = gb_ob_handle_ioctl(&op);
+	}
 	if (rc)
 		return rc;
 	if (copy_to_user((void __user *)arg, &op, sizeof(op)))
@@ -500,7 +509,7 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case GLASSBONE_IOC_LOAD_IMAGE_SET:
 		return gb_ioctl_load_image_set(arg);
 	case GLASSBONE_IOC_HANDLE:
-		return gb_ioctl_handle(arg);
+		return gb_ioctl_handle(filp, arg);
 	case GLASSBONE_IOC_SERVICE_LOOKUP:
 		return gb_ioctl_service_lookup(arg);
 	case GLASSBONE_IOC_SERVICE_CALL:

@@ -18,7 +18,10 @@
 #include <linux/cpumask.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/nls.h>
+#include <linux/overflow.h>
 
+#include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
 #include "nt_ob.h"
 #include "nt_se.h"
@@ -202,6 +205,268 @@ static NTSTATUS gb_ps_write_u32_user(u64 out_ptr, u32 v)
 		return STATUS_SUCCESS;
 	return copy_to_user((void __user *)(uintptr_t)out_ptr, &v, sizeof(v)) ?
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+/* SystemProcessInformation uses a variable number of 0x50-byte thread
+ * records after each 0x100-byte process record on x64. Resolve the name
+ * pointer against the destination, never against the kernel staging area.
+ */
+static_assert(sizeof(SYSTEM_PROCESS_INFORMATION) == 0x100);
+static_assert(sizeof(SYSTEM_THREAD_INFORMATION) == 0x50);
+static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, ImageName) == 0x38);
+static_assert(offsetof(SYSTEM_THREAD_INFORMATION, ClientId) == 0x28);
+
+struct gb_ps_snapshot {
+	u8 *data;
+	u32 used, capacity, limit, last;
+	uintptr_t base;
+};
+
+struct gb_ps_image_name {
+	char utf8[GLASSBONE_MAX_WIN_PATH];
+	WCHAR utf16[GLASSBONE_MAX_WIN_PATH];
+};
+
+/* Grow only for records actually seen. Once the caller runs out of room,
+ * finish counting the same snapshot without allocating or writing more.
+ */
+static NTSTATUS gb_ps_append(struct gb_ps_snapshot *s, const void *data, u32 bytes)
+{
+	u32 end;
+
+	if (check_add_overflow(s->used, ALIGN(bytes, 8U), &end))
+		return STATUS_INTEGER_OVERFLOW;
+	if (end <= s->limit) {
+		if (end > s->capacity) {
+			u32 cap = min_t(u64, s->limit, max_t(u64, PAGE_SIZE, (u64)end * 2));
+			u8 *p = kvzalloc(cap, GFP_KERNEL_ACCOUNT);
+
+			if (!p)
+				return STATUS_NO_MEMORY;
+			if (s->used)
+				memcpy(p, s->data, s->used);
+			kvfree(s->data);
+			s->data = p;
+			s->capacity = cap;
+		}
+		if (data)
+			memcpy(s->data + s->used, data, bytes);
+	}
+	s->used = end;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INFORMATION *pi,
+				    PETHREAD thread)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	SYSTEM_THREAD_INFORMATION ti;
+	struct task_struct *t;
+
+	if (gb_ps_is_system_thread(thread) ||
+	    (READ_ONCE(*(u32 *)gb_ps_field(thread, l->ethread_cross_thread_flags)) &
+	     GB_ETHREAD_CROSS_TERMINATED))
+		return STATUS_SUCCESS;
+	t = gb_ps_get_task(thread);
+	if (!t)
+		return STATUS_SUCCESS;
+	if (!READ_ONCE(t->mm) || (READ_ONCE(t->flags) & PF_EXITING) ||
+	    gb_ps_encode_cid(task_tgid_vnr(t)) != pi->UniqueProcessId ||
+	    gb_ps_encode_cid(task_pid_vnr(t)) != gb_ps_thread_id(thread)) {
+		put_task_struct(t);
+		return STATUS_SUCCESS;
+	}
+	memset(&ti, 0, sizeof(ti));
+	ti.ClientId.UniqueProcess = pi->UniqueProcessId;
+	ti.ClientId.UniqueThread = gb_ps_thread_id(thread);
+	ti.CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
+	ti.Priority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority));
+	ti.BasePriority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
+	ti.UserTime.QuadPart = READ_ONCE(t->utime) / 100;
+	ti.KernelTime.QuadPart = READ_ONCE(t->stime) / 100;
+	ti.ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
+	ti.ThreadState = task_is_running(t) ? 2 : 5; /* Running / Waiting */
+	put_task_struct(t);
+	pi->NumberOfThreads++;
+	pi->UserTime.QuadPart += ti.UserTime.QuadPart;
+	pi->KernelTime.QuadPart += ti.KernelTime.QuadPart;
+	return gb_ps_append(s, &ti, sizeof(ti));
+}
+
+static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
+				     struct gb_ps_image_name *name)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	SYSTEM_PROCESS_INFORMATION pi;
+	bool system = proc == gb_ps_system_process();
+	u32 start = s->used;
+	PETHREAD thread;
+	NTSTATUS st;
+	int chars;
+
+	if (system) {
+		gb_ps_copy_process_image_path(proc, name->utf8, sizeof(name->utf8));
+	} else {
+		struct task_struct *t;
+		bool registered;
+
+		if (!READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb)) ||
+		    !READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_section_base_address)))
+			return STATUS_SUCCESS;
+		t = gb_ps_get_task(proc);
+		if (!t)
+			return STATUS_SUCCESS;
+		registered = READ_ONCE(t->mm) && !(READ_ONCE(t->flags) & PF_EXITING) &&
+			     gb_ps_encode_cid(task_tgid_vnr(t)) == gb_ps_process_id(proc) &&
+			     gb_nt_registered_image(t, name->utf8, sizeof(name->utf8));
+		put_task_struct(t);
+		if (!registered || gb_ps_signaled(proc))
+			return STATUS_SUCCESS;
+	}
+
+	chars = utf8s_to_utf16s(name->utf8, strlen(name->utf8), UTF16_LITTLE_ENDIAN,
+				(wchar_t *)name->utf16, ARRAY_SIZE(name->utf16) - 1);
+	/* Bad UTF-8 in one registration must not poison all other entries. */
+	if (chars <= 0)
+		chars = 0;
+	name->utf16[chars] = 0;
+	st = gb_ps_append(s, NULL, sizeof(pi));
+	if (!NT_SUCCESS(st))
+		return st;
+	memset(&pi, 0, sizeof(pi));
+	pi.UniqueProcessId = gb_ps_process_id(proc);
+	pi.InheritedFromUniqueProcessId = (HANDLE)(uintptr_t)
+		READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_inherited_from_unique_process_id));
+	pi.CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_create_time));
+	pi.BasePriority = READ_ONCE(*(s8 *)gb_ps_field(proc, l->kprocess_base_priority));
+	pi.SessionId = gb_ps_process_session_id(proc);
+	pi.HandleCount = gb_ob_process_handle_count(proc);
+
+	/* The NT System object exists, but Linux kernel workers are not Windows
+	 * user threads. A reference to the previous thread is held until next.
+	 */
+	thread = system ? NULL : gb_ps_next_thread(proc, NULL);
+	while (thread) {
+		PETHREAD next;
+
+		st = gb_ps_append_thread(s, &pi, thread);
+		next = NT_SUCCESS(st) ? gb_ps_next_thread(proc, thread) : NULL;
+		gb_ps_dereference(thread);
+		if (!NT_SUCCESS(st))
+			return st;
+		thread = next;
+	}
+	if (!system && !pi.NumberOfThreads) {
+		s->used = start;
+		return STATUS_SUCCESS;
+	}
+	if (chars) {
+		pi.ImageName.Length = chars * sizeof(WCHAR);
+		pi.ImageName.MaximumLength = pi.ImageName.Length + sizeof(WCHAR);
+		pi.ImageName.Buffer = (WCHAR *)(s->base + s->used);
+		st = gb_ps_append(s, name->utf16, pi.ImageName.MaximumLength);
+	}
+	if (NT_SUCCESS(st) && s->used <= s->limit) {
+		pi.NextEntryOffset = s->used - start;
+		memcpy(s->data + start, &pi, sizeof(pi));
+		s->last = start;
+	}
+	return st;
+}
+
+/* The initial Linux launcher may have no Windows identity. Only retain
+ * a parent if it is also an NT process and predates this child.
+ */
+static void gb_ps_filter_parents(struct gb_ps_snapshot *s)
+{
+	u32 i = 0;
+
+	while (i < s->used) {
+		SYSTEM_PROCESS_INFORMATION *pi = (void *)(s->data + i);
+		HANDLE parent = pi->InheritedFromUniqueProcessId;
+		u32 j = 0;
+
+		pi->InheritedFromUniqueProcessId = NULL;
+		while (parent && j < s->used) {
+			SYSTEM_PROCESS_INFORMATION *p = (void *)(s->data + j);
+
+			if (j != i && p->UniqueProcessId == parent &&
+			    p->CreateTime.QuadPart <= pi->CreateTime.QuadPart) {
+				pi->InheritedFromUniqueProcessId = parent;
+				break;
+			}
+			j += p->NextEntryOffset;
+		}
+		i += pi->NextEntryOffset;
+	}
+}
+
+static NTSTATUS gb_ps_collect_processes(struct gb_ps_snapshot *s)
+{
+	struct gb_ps_image_name *name;
+	PEPROCESS prev = NULL;
+	NTSTATUS st;
+
+	name = kmalloc(sizeof(*name), GFP_KERNEL);
+	if (!name)
+		return STATUS_NO_MEMORY;
+	st = gb_ps_append_process(s, gb_ps_system_process(), name);
+	while (NT_SUCCESS(st)) {
+		PEPROCESS proc;
+
+		rcu_read_lock();
+		proc = gb_ps_next_process(prev);
+		rcu_read_unlock();
+		if (prev)
+			gb_ps_dereference(prev);
+		if (!proc)
+			break;
+		st = gb_ps_append_process(s, proc, name);
+		if (!NT_SUCCESS(st)) {
+			gb_ps_dereference(proc);
+			break;
+		}
+		prev = proc;
+		cond_resched();
+	}
+	kfree(name);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (s->used > s->limit)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	gb_ps_filter_parents(s);
+	((SYSTEM_PROCESS_INFORMATION *)(s->data + s->last))->NextEntryOffset = 0;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_query_system_process_info(const u64 *a)
+{
+	struct gb_ps_snapshot s = { .base = a[1], .limit = (u32)a[2] };
+	NTSTATUS st = gb_ps_collect_processes(&s);
+
+	if (NT_SUCCESS(st) || st == STATUS_INFO_LENGTH_MISMATCH) {
+		NTSTATUS ret = gb_ps_write_u32_user(a[3], s.used);
+
+		if (!NT_SUCCESS(ret))
+			st = ret;
+	}
+	if (NT_SUCCESS(st) && copy_to_user((void __user *)s.base, s.data, s.used))
+		st = STATUS_ACCESS_VIOLATION;
+	kvfree(s.data);
+	return st;
+}
+
+NTSTATUS gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len)
+{
+	struct gb_ps_snapshot s = { .base = (uintptr_t)buf, .limit = buf ? len : 0 };
+	NTSTATUS st = gb_ps_collect_processes(&s);
+
+	if (ret_len && (NT_SUCCESS(st) || st == STATUS_INFO_LENGTH_MISMATCH))
+		*ret_len = s.used;
+	if (NT_SUCCESS(st))
+		memcpy(buf, s.data, s.used);
+	kvfree(s.data);
+	return st;
 }
 
 static NTSTATUS gb_ps_put_fixed_info(u64 buf_ptr, u32 buf_len, u64 ret_ptr,

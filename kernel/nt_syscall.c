@@ -19,8 +19,10 @@
 #include <linux/bits.h>
 #include <linux/efi.h>
 #include <linux/uuid.h>
+#include <linux/sched/signal.h>
 
 #include "nt_abi.h"
+#include "nt_ps.h"
 #include "nt_syscall.h"
 #include "driver_host.h"
 
@@ -39,6 +41,7 @@ struct gb_handle_slot {
 };
 
 struct gb_nt_process {
+	struct pid *opener;
 	struct mutex          lock;
 	struct gb_handle_slot handles[GB_MAX_HANDLES];
 };
@@ -78,6 +81,7 @@ struct gb_nt_process *gb_nt_process_create(void)
 	proc = kzalloc(sizeof(*proc), GFP_KERNEL);
 	if (!proc)
 		return NULL;
+	proc->opener = get_pid(task_tgid(current));
 	mutex_init(&proc->lock);
 	return proc;
 }
@@ -96,7 +100,26 @@ void gb_nt_process_destroy(struct gb_nt_process *proc)
 		proc->handles[i].filp = NULL;
 	}
 	mutex_unlock(&proc->lock);
+	put_pid(proc->opener);
 	kfree(proc);
+}
+
+/* The forked child holds the descriptor until exec. Never look up a
+ * numeric parent supplied by the caller, or accept an unrelated opener.
+ */
+struct task_struct *gb_nt_inherit_parent(struct gb_nt_process *proc)
+{
+	struct task_struct *parent;
+
+	rcu_read_lock();
+	parent = rcu_dereference(current->real_parent);
+	if (parent && proc->opener == task_tgid(parent) &&
+		proc->opener != task_tgid(current))
+		get_task_struct(parent);
+	else
+		parent = NULL;
+	rcu_read_unlock();
+	return parent;
 }
 
 /* NT handles are multiples of 4 starting at 0x100 so they never collide with std handles */
@@ -506,6 +529,7 @@ static NTSTATUS sys_nt_query_system_info(const u64 *a)
 	struct nt_system_basic_info info = { 0 };
 	unsigned int ncpus = min_t(unsigned int, num_online_cpus(), 64);
 	u64 numa[3] = { 0 }; /* HighestNodeNumber and padding, group 0 mask or bytes, group and padding */
+	const u32 global_flags = 0; /* Same as RtlGetNtGlobalFlags. */
 	const u32 write_policy[2] = { 0, 0 };
 	const u64 manufacturing[3] = { 0 }; /* options 0 and an empty UNICODE_STRING */
 	const u8 debugger[2] = { 0, 1 };
@@ -527,6 +551,12 @@ static NTSTATUS sys_nt_query_system_info(const u64 *a)
 		info.ActiveProcessorsAffinityMask = (ncpus == 64) ? ~0ULL : BIT_ULL(ncpus) - 1;
 		data = &info;
 		need = sizeof(info);
+		break;
+	case 5: /* SystemProcessInformation */
+		return gb_ps_query_system_process_info(a);
+	case 9: /* SystemFlagsInformation */
+		data = &global_flags;
+		need = sizeof(global_flags);
 		break;
 	case 0x23: /* SystemKernelDebuggerInformation */
 		data = debugger;

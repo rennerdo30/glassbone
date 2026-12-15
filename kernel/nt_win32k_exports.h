@@ -34,6 +34,7 @@ struct gb_w32_service_table {
 };
 
 extern struct gb_w32_service_table gb_w32_ssdt[4];
+bool gb_w32_table_ready(void);
 
 struct gb_w32_syscall;
 struct gb_w32_callback_return;

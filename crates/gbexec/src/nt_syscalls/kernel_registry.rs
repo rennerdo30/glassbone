@@ -25,32 +25,23 @@ const KERNEL_PREFIXES: [&str; 3] = [
 const GBEXEC_EXCEPTIONS: [&str; 1] =
     ["\\registry\\machine\\software\\microsoft\\systemcertificates\\root\\certificates"];
 
-/// Turns the kernel registry on when the kernel booted on `windows_root`.
-pub fn init(windows_root: &Path) {
+/// A process launched from a Windows installation needs that installation's
+/// mounted machine hives. Never substitute a second, process-local registry.
+pub fn init(windows_root: &Path) -> Result<(), String> {
+    ACTIVE.store(false, Ordering::Release);
     let Some(booted) = kernel_boot_root() else {
-        eprintln!(
-            "[gbexec-reg] glassbone.ko has not booted an installation (gbctl boot); \
-             using gbexec's registry"
-        );
-        return;
+        return Err("glassbone.ko needs all five boot hives (gbctl boot)".into());
     };
-    let same = match (
+    match (
         Path::new(&booted).canonicalize(),
         windows_root.canonicalize(),
     ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    if !same {
-        eprintln!(
-            "[gbexec-reg] glassbone.ko booted on {booted}, this process runs from {}; \
-             using gbexec's registry",
-            windows_root.display()
-        );
-        return;
+        (Ok(a), Ok(b)) if a == b => {}
+        _ => return Err("the Windows installation does not match the kernel boot root".into()),
     }
     ACTIVE.store(true, Ordering::Release);
     eprintln!("[gbexec-reg] machine keys served by glassbone.ko ({booted})");
+    Ok(())
 }
 
 fn under(path: &str, prefix: &str) -> bool {

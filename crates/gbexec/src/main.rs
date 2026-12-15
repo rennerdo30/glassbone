@@ -10,7 +10,6 @@
 
 mod d3d9_shader;
 mod d3dkmt;
-mod diag_break;
 mod dxbc;
 mod nt_syscalls;
 mod regf;
@@ -59,7 +58,6 @@ const SSN_TABLE_SIZE: usize = 8192;
 const SSN_UNMAPPED: u32 = u32::MAX;
 
 const SIGILL: i32 = 4;
-const SIGTRAP: i32 = 5;
 const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
 const SIGSEGV: i32 = 11;
@@ -957,10 +955,6 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
             }
             uc.uc_mcontext.gregs[REG_RIP] = (rip + DEBUG_SERVICE_LEN) as i64;
             uc.uc_mcontext.gregs[REG_RAX] = 0;
-            sud_set(prev_sud);
-            return;
-        }
-        if sig == SIGTRAP && diag_break::hit(rip.wrapping_sub(1), uc) {
             sud_set(prev_sud);
             return;
         }
@@ -2135,9 +2129,9 @@ fn decode_utf16le_lossy(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn load_apiset_and_nls(peb: *mut u8) {
+fn load_apiset_and_nls(peb: *mut u8) -> Result<(), String> {
     let Some(sysroot) = LOADER.lock().ok().and_then(|s| s.sysroot.clone()) else {
-        return;
+        return Ok(());
     };
     if let Some(parent) = sysroot.parent()
         && sysroot
@@ -2145,9 +2139,9 @@ fn load_apiset_and_nls(peb: *mut u8) {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("system32"))
     {
-        nt_syscalls::set_windows_root(parent.to_path_buf());
+        nt_syscalls::set_windows_root(parent.to_path_buf())?;
     } else {
-        nt_syscalls::set_windows_root(sysroot.clone());
+        nt_syscalls::set_windows_root(sysroot.clone())?;
     }
 
     let has_ntdll = find_in_dir_ci(&sysroot, "ntdll.dll").is_some();
@@ -2245,6 +2239,7 @@ fn load_apiset_and_nls(peb: *mut u8) {
             ptr::copy_nonoverlapping(intl.to_le_bytes().as_ptr(), peb.add(0xB0), 8);
         }
     }
+    Ok(())
 }
 
 fn link_module_into_peb_ldr(mod_name: &str, base: *mut u8, meta: &PeMeta) {
@@ -3529,7 +3524,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    load_apiset_and_nls(peb);
+    if let Err(e) = load_apiset_and_nls(peb) {
+        eprintln!("gbexec: {e}");
+        return ExitCode::FAILURE;
+    }
 
     // Unblock SIGSYS/crash signals in case this child process was spawned via
     // NtCreateUserProcess from inside a parent's gb_sigsys_handler (execve preserves
@@ -3697,7 +3695,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let (nt_base, nt_meta) = match map_raw_pe(ntdll_str, "ntdll.dll") {
+        let (nt_base, _) = match map_raw_pe(ntdll_str, "ntdll.dll") {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("gbexec: {e}");
@@ -3705,12 +3703,6 @@ fn main() -> ExitCode {
             }
         };
         MAIN_IMAGE_BASE.store(exe_base as u64, Ordering::Release);
-        diag_break::arm(&exe, exe_base as u64, u64::from(exe_meta.size_of_image));
-        diag_break::arm(
-            "ntdll.dll",
-            nt_base as u64,
-            u64::from(nt_meta.size_of_image),
-        );
         unsafe {
             ptr::copy_nonoverlapping((exe_base as u64).to_le_bytes().as_ptr(), peb.add(0x10), 8);
             // Leave PEB->Ldr NULL so real ntdll!LdrpInitializeProcess builds its own authentic Ldr!
@@ -4173,14 +4165,13 @@ fn main() -> ExitCode {
                     .unwrap_or_else(|_| exe.clone());
                 glassbone_uapi::copy_str_to_fixed(&mut reg.command_line, &cmdline_str);
                 let gb_fd = GB_FD.load(Ordering::Acquire);
-                if gb_fd >= 0 {
-                    unsafe {
-                        let _ = runtime::ioctl(
-                            gb_fd,
-                            glassbone_uapi::GLASSBONE_IOC_REGISTER_PROCESS,
-                            &reg,
-                        );
-                    }
+                if gb_fd < 0
+                    || unsafe {
+                        runtime::ioctl(gb_fd, glassbone_uapi::GLASSBONE_IOC_REGISTER_PROCESS, &reg)
+                    } != 0
+                {
+                    eprintln!("gbexec: kernel process registration failed");
+                    return ExitCode::FAILURE;
                 }
             }
             // Before any Windows code: other processes (LSA) may allocate memory here.

@@ -184,6 +184,11 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_OPEN_PROCESS_TOKEN 6 /* open source_pid's primary Token into caller */
 #define GB_HANDLE_OP_SET_PROCESS_TOKEN  7 /* set target_pid's primary Token from caller handle */
 
+/* Pre-exec child on the parent's descriptor. handle points at an optional
+ * array of options handle values. An absent array selects all inheritable entries.
+ */
+#define GB_HANDLE_OP_INHERIT 8
+
 /* GB_HANDLE_OP_DUPLICATE options */
 #define GB_DUPLICATE_CLOSE_SOURCE 0x1
 #define GB_DUPLICATE_SAME_ACCESS  0x2

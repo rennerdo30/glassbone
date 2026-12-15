@@ -143,6 +143,75 @@ static int32_t create_dir(const char *path, uint64_t root, uint64_t *h)
 		       (uint64_t)(uintptr_t)&oa, 0, 0, 0, 0);
 }
 
+static int32_t flags_for(uint64_t h, int set, uint8_t *flags)
+{
+	return service(set ? "NtSetInformationObject" : "NtQueryObject",
+			   h, 4, (uintptr_t)flags, 2, 0, 0, 0);
+}
+
+static int inherit_child(uint64_t first, uint64_t second, uint64_t hidden, int explicit)
+{
+	pid_t child = fork();
+	int status = 0;
+
+	if (child == 0) {
+		uint64_t selection[] = { first };
+		struct gb_handle_op op = {
+			.op = GB_HANDLE_OP_INHERIT,
+			.handle = explicit ? (uintptr_t)selection : 0,
+			.options = explicit ? 1 : 0,
+		};
+		uint8_t flags[2] = { 0 };
+		uint32_t basic[14] = { 0 };
+
+		if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status ||
+			op.kind != (explicit ? 1U : 2U))
+			_exit(1);
+		if (handle_kind(first) != GB_HANDLE_KIND_KERNEL ||
+			handle_kind(second) != (explicit ? GB_HANDLE_KIND_NONE : GB_HANDLE_KIND_KERNEL) ||
+			handle_kind(hidden) != GB_HANDLE_KIND_NONE)
+			_exit(2);
+		if (flags_for(first, 0, flags) || flags[0] != 1 || flags[1] != 1 ||
+			close_handle(first))
+			_exit(3);
+		if (service("NtQueryObject", first, 0, (uintptr_t)basic, sizeof(basic), 0, 0, 0) ||
+			basic[1] != 0xf000f || basic[2] < 2)
+			_exit(4);
+		if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status == STATUS_SUCCESS)
+			_exit(5);
+		flags[1] = 0;
+		if (flags_for(first, 1, flags) || !close_handle(first) ||
+			(!explicit && !close_handle(second)))
+			_exit(6);
+		_exit(0);
+	}
+	if (child < 0 || waitpid(child, &status, 0) != child)
+		return 0;
+	if (!WIFEXITED(status) || WEXITSTATUS(status))
+		fprintf(stderr, "inherit child %ld exit %#x\n", (long)child, status);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void test_inheritance(uint64_t first, uint64_t second)
+{
+	uint64_t hidden = 0;
+	uint8_t both[2] = { 1, 1 }, inherit[2] = { 1, 0 }, clear[2] = { 0 };
+	struct gb_handle_op self = { .op = GB_HANDLE_OP_INHERIT };
+
+	check(!create_dir("\\GbTestPrivate", 0, &hidden), "unmarked object for inheritance");
+	check(!ioctl(g_fd, GLASSBONE_IOC_HANDLE, &self) && self.nt_status < 0,
+		  "inheritance requires an actual child with the parent descriptor");
+	check(!flags_for(first, 1, both) && !flags_for(second, 1, inherit),
+		  "inheritance flags belong to kernel handles");
+	check(inherit_child(first, second, hidden, 0),
+		  "child keeps inheritable slots, rights and flags, excluding private handles");
+	check(inherit_child(first, second, hidden, 1),
+		  "explicit inheritance list narrows the set of handles");
+	check(!close_handle(first) && !flags_for(first, 1, clear) &&
+		  !flags_for(second, 1, clear) && close_handle(hidden),
+		  "child changes leave the parent handle flags and lifetime intact");
+}
+
 int main(void)
 {
 	uint16_t buf[NAME_MAX_CHARS], tbuf[NAME_MAX_CHARS], qbuf[NAME_MAX_CHARS];
@@ -171,6 +240,7 @@ int main(void)
 	st = create_dir("Child", dir | 1, &sub);
 	check(st == STATUS_SUCCESS, "a name relative to a directory handle");
 
+	test_inheritance(dir, sub);
 	copy = duplicate(dir | 2, GB_DUPLICATE_SAME_ACCESS, &st);
 	check(st == STATUS_SUCCESS && copy >= 0x20000 && copy != dir &&
 	      handle_kind(copy) == GB_HANDLE_KIND_KERNEL, "a kernel handle duplicates");

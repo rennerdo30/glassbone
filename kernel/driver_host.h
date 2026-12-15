@@ -39,6 +39,17 @@ struct gb_nt_symlink {
 
 struct page;
 
+/* SYSTEM_ENTROPY_TIMING_INFORMATION on x64, owned by the registering
+ * driver for the lifetime of its image. No user buffers or raw interrupts.
+ */
+struct gb_entropy_timing {
+	PVOID routine;
+	PVOID initialize;
+	PVOID context;
+};
+
+NTSTATUS gb_host_register_entropy_timing(const struct gb_entropy_timing *timing);
+
 struct gb_loaded_driver {
 	struct list_head   list;
 	u32                id;
@@ -54,6 +65,7 @@ struct gb_loaded_driver {
 	bool               initialized;
 	bool               from_image_set;
 	bool               unloading;
+	struct gb_entropy_timing timing;
 	DRIVER_OBJECT     *drv_obj;
 	DEVICE_OBJECT     *pnp_pdo;
 	/* \Registry\Machine\System\CurrentControlSet\Services\<name>, kept for the driver */

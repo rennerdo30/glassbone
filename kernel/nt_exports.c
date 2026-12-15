@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Clean-room x86_64 NT 10.0 ntoskrnl.exe / hal.dll / fltmgr.sys / ndis.sys /
- * cng.sys / wdmsec.sys export shims for Glassbone.
+ * wdmsec.sys exports for Glassbone.
  *
  * Every exported function uses NTAPI (__attribute__((ms_abi))) so PE64
  * drivers call directly into Linux Ring 0 without trampoline overhead.
@@ -4970,125 +4970,27 @@ static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
 	return STATUS_SUCCESS;
 }
 
-static size_t gb_proc_image_name(struct task_struct *p, char *dst, size_t dst_sz)
+/* A Ps lookup can create an EPROCESS for an arbitrary Linux task. Only
+ * publish an image from the registration of this exact thread group.
+ */
+bool gb_nt_registered_image(struct task_struct *task, char *dst, size_t cap)
 {
 	struct gb_win_proc *wp;
 	unsigned long flags;
+	bool found = false;
 
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	wp = gb_win_proc_find_locked(task_tgid_vnr(p));
-	if (wp && wp->image_basename[0]) {
-		strscpy(dst, wp->image_basename, dst_sz);
-		spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-		return strlen(dst);
+	wp = gb_win_proc_find_locked(task_tgid_vnr(task));
+	if (wp && wp->leader == task->group_leader && wp->peb_addr &&
+	    wp->image_base && wp->image_basename[0]) {
+		const char *name = strrchr(wp->image_path, '\\');
+
+		if (!name)
+			name = strrchr(wp->image_path, '/');
+		found = strscpy(dst, name ? name + 1 : wp->image_path, cap) > 0;
 	}
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-	strscpy(dst, p->comm, min_t(size_t, dst_sz, TASK_COMM_LEN));
-	return strlen(dst);
-}
-
-static NTSTATUS gb_query_system_processes(PVOID buf, ULONG buf_len, PULONG ret_len)
-{
-	struct task_struct *p, *t;
-	ULONG needed = 0;
-	ULONG offset = 0;
-	SYSTEM_PROCESS_INFORMATION *prev = NULL;
-	char name_a[GLASSBONE_MAX_NAME];
-
-	/* Pass 1: measure required buffer size under RCU */
-	rcu_read_lock();
-	for_each_process(p) {
-		size_t namelen = gb_proc_image_name(p, name_a, sizeof(name_a));
-		ULONG nthreads = 0;
-		ULONG entry_sz;
-
-		for_each_thread(p, t)
-			nthreads++;
-		entry_sz = ALIGN((ULONG)(sizeof(SYSTEM_PROCESS_INFORMATION) +
-					 (size_t)nthreads * sizeof(SYSTEM_THREAD_INFORMATION) +
-					 (namelen + 1) * sizeof(WCHAR)), 8);
-
-		needed += entry_sz;
-	}
-	rcu_read_unlock();
-
-	/* Add headroom so concurrent thread creation between Pass 1 & Pass 2 rarely retries */
-	if (ret_len)
-		*ret_len = needed + 4096;
-	if (!buf || buf_len < needed)
-		return STATUS_INFO_LENGTH_MISMATCH;
-
-	memset(buf, 0, min_t(ULONG, buf_len, needed + 4096));
-
-	/* Pass 2: fill entries with real SYSTEM_THREAD_INFORMATION arrays */
-	rcu_read_lock();
-	for_each_process(p) {
-		size_t namelen = gb_proc_image_name(p, name_a, sizeof(name_a));
-		ULONG nthreads = 0;
-		ULONG tidx = 0;
-		ULONG entry_sz;
-		SYSTEM_PROCESS_INFORMATION *spi;
-		SYSTEM_THREAD_INFORMATION *threads;
-		WCHAR *name_buf;
-		pid_t pid = task_tgid_vnr(p);
-
-		for_each_thread(p, t)
-			nthreads++;
-		entry_sz = ALIGN((ULONG)(sizeof(SYSTEM_PROCESS_INFORMATION) +
-					 (size_t)nthreads * sizeof(SYSTEM_THREAD_INFORMATION) +
-					 (namelen + 1) * sizeof(WCHAR)), 8);
-
-		if (offset + entry_sz > buf_len) {
-			rcu_read_unlock();
-			if (ret_len)
-				*ret_len = offset + entry_sz + 4096;
-			return STATUS_INFO_LENGTH_MISMATCH;
-		}
-
-		spi = (SYSTEM_PROCESS_INFORMATION *)((u8 *)buf + offset);
-		threads = (SYSTEM_THREAD_INFORMATION *)((u8 *)spi + sizeof(SYSTEM_PROCESS_INFORMATION));
-		name_buf = (WCHAR *)((u8 *)threads + (size_t)nthreads * sizeof(SYSTEM_THREAD_INFORMATION));
-		gb_ascii_to_utf16(name_a, name_buf, namelen + 1);
-
-		spi->NumberOfThreads = nthreads;
-		spi->ImageName.Length = (USHORT)(namelen * sizeof(WCHAR));
-		spi->ImageName.MaximumLength = (USHORT)((namelen + 1) * sizeof(WCHAR));
-		spi->ImageName.Buffer = name_buf;
-		spi->BasePriority = 8;
-		spi->UniqueProcessId = (p->flags & PF_KTHREAD) ?
-			(HANDLE)(uintptr_t)GB_PS_SYSTEM_PROCESS_ID : gb_ps_encode_cid(pid);
-		{
-			struct task_struct *pp = rcu_dereference(p->real_parent);
-
-			spi->InheritedFromUniqueProcessId =
-				(pp && (pp->flags & PF_KTHREAD)) ?
-				(HANDLE)(uintptr_t)GB_PS_SYSTEM_PROCESS_ID :
-				gb_ps_encode_cid(task_tgid_vnr(pp));
-		}
-		spi->SessionId = 1;
-
-		for_each_thread(p, t) {
-			if (tidx >= nthreads)
-				break;
-			threads[tidx].ClientId.UniqueProcess = spi->UniqueProcessId;
-			threads[tidx].ClientId.UniqueThread = gb_ps_encode_cid(task_pid_vnr(t));
-			threads[tidx].Priority = 8;
-			threads[tidx].BasePriority = 8;
-			threads[tidx].ThreadState = task_is_running(t) ? 2U : 5U;
-			tidx++;
-		}
-		spi->NumberOfThreads = tidx;
-
-		if (prev)
-			prev->NextEntryOffset = (ULONG)((u8 *)spi - (u8 *)prev);
-		prev = spi;
-		offset += entry_sz;
-	}
-	rcu_read_unlock();
-
-	if (ret_len)
-		*ret_len = offset;
-	return STATUS_SUCCESS;
+	return found;
 }
 
 static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
@@ -5136,7 +5038,7 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		return STATUS_SUCCESS;
 	}
 	case 5: /* SystemProcessInformation */
-		return gb_query_system_processes(sys_info, sys_info_len, ret_len);
+		return gb_ps_query_system_process_info_kernel(sys_info, sys_info_len, ret_len);
 	case 11: /* SystemModuleInformation */
 		return gb_host_query_modules((PRTL_PROCESS_MODULES)sys_info,
 					     sys_info_len, ret_len);
@@ -5230,6 +5132,7 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		return STATUS_SUCCESS;
 	}
 	default:
+		pr_info_ratelimited("glassbone: unimplemented ZwQuerySystemInformation class=%u len=%u\n", info_class, sys_info_len);
 		return STATUS_INVALID_INFO_CLASS;
 	}
 }
@@ -6618,96 +6521,6 @@ static void NTAPI ndis_NdisMSleep(ULONG usecs)
 static void NTAPI ndis_NdisGetCurrentSystemTime(PLARGE_INTEGER out_time)
 {
 	nt_KeQuerySystemTime(out_time);
-}
-
-/* ---------------- cng.sys / ksecdd.sys Shims ---------------- */
-
-static NTSTATUS NTAPI cng_BCryptGenRandom(PVOID alg, UCHAR *buf, ULONG len, ULONG flags)
-{
-	(void)alg;
-	(void)flags;
-	if (!buf && len > 0)
-		return STATUS_INVALID_PARAMETER;
-	if (len > 0)
-		get_random_bytes(buf, len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptOpenAlgorithmProvider(PVOID *out_alg,
-						      const WCHAR *alg_id,
-						      const WCHAR *impl,
-						      ULONG flags)
-{
-	(void)alg_id;
-	(void)impl;
-	(void)flags;
-	if (!out_alg)
-		return STATUS_INVALID_PARAMETER;
-	*out_alg = &gb_opaque_handle_sentinel;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptCloseAlgorithmProvider(PVOID alg, ULONG flags)
-{
-	(void)alg;
-	(void)flags;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptGetProperty(PVOID obj, const WCHAR *prop,
-					    UCHAR *out, ULONG out_len,
-					    PULONG result_len, ULONG flags)
-{
-	ULONG val = 32;
-
-	(void)obj;
-	(void)prop;
-	(void)flags;
-	if (result_len)
-		*result_len = sizeof(val);
-	if (out && out_len >= sizeof(val))
-		memcpy(out, &val, sizeof(val));
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptCreateHash(PVOID alg, PVOID *out_hash,
-					   UCHAR *hash_obj, ULONG hash_obj_len,
-					   UCHAR *secret, ULONG secret_len, ULONG flags)
-{
-	(void)alg;
-	(void)hash_obj;
-	(void)hash_obj_len;
-	(void)secret;
-	(void)secret_len;
-	(void)flags;
-	if (!out_hash)
-		return STATUS_INVALID_PARAMETER;
-	*out_hash = &gb_opaque_handle_sentinel;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptHashData(PVOID hash, UCHAR *in, ULONG in_len, ULONG flags)
-{
-	(void)hash;
-	(void)in;
-	(void)in_len;
-	(void)flags;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptFinishHash(PVOID hash, UCHAR *out, ULONG out_len, ULONG flags)
-{
-	(void)hash;
-	(void)flags;
-	if (out && out_len > 0)
-		memset(out, 0, out_len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI cng_BCryptDestroyHash(PVOID hash)
-{
-	(void)hash;
-	return STATUS_SUCCESS;
 }
 
 /* ---------------- Compiler / CRT Helpers ---------------- */
@@ -13281,6 +13094,15 @@ struct gb_sys_gdi_driver_info {
 
 static NTSTATUS NTAPI nt_ZwSetSystemInformation(ULONG info_class, PVOID info, ULONG len)
 {
+	if (info_class == 0x83) { /* SystemEntropyInterruptTimingInformation */
+		struct gb_entropy_timing timing;
+
+		if (len != sizeof(timing))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!info || copy_from_kernel_nofault(&timing, info, sizeof(timing)))
+			return STATUS_ACCESS_VIOLATION;
+		return gb_host_register_entropy_timing(&timing);
+	}
 	/* SystemLoadGdiDriverInformation (0x1A) / SystemLoadGdiDriverInSystemSpace (0x36) */
 	if (info_class == 0x1AU || info_class == 0x36U) {
 		struct gb_sys_gdi_driver_info *gdi = info;
@@ -13311,7 +13133,8 @@ static NTSTATUS NTAPI nt_ZwSetSystemInformation(ULONG info_class, PVOID info, UL
 			info_class, ascii, base, entry);
 		return STATUS_SUCCESS;
 	}
-	return STATUS_SUCCESS;
+	pr_info_ratelimited("glassbone: unimplemented ZwSetSystemInformation class=%u len=%u\n", info_class, len);
+	return STATUS_INVALID_INFO_CLASS;
 }
 
 static NTSTATUS NTAPI nt_ZwDelayExecution(BOOLEAN alertable, PLARGE_INTEGER interval)
@@ -20899,17 +20722,6 @@ static const struct nt_export_entry ndis_exports[] = {
 	{ "NdisReleaseRWLock",                  (void *)ndis_NdisReleaseRWLock },
 };
 
-static const struct nt_export_entry cng_exports[] = {
-	{ "BCryptGenRandom",                    (void *)cng_BCryptGenRandom },
-	{ "BCryptOpenAlgorithmProvider",        (void *)cng_BCryptOpenAlgorithmProvider },
-	{ "BCryptCloseAlgorithmProvider",       (void *)cng_BCryptCloseAlgorithmProvider },
-	{ "BCryptGetProperty",                  (void *)cng_BCryptGetProperty },
-	{ "BCryptCreateHash",                   (void *)cng_BCryptCreateHash },
-	{ "BCryptHashData",                     (void *)cng_BCryptHashData },
-	{ "BCryptFinishHash",                   (void *)cng_BCryptFinishHash },
-	{ "BCryptDestroyHash",                  (void *)cng_BCryptDestroyHash },
-};
-
 static const struct nt_export_entry wdmsec_exports[] = {
 	{ "IoCreateDeviceSecure",               (void *)nt_IoCreateDeviceSecure },
 };
@@ -20959,11 +20771,7 @@ static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name)
 	fn = lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
 	if (fn)
 		return fn;
-	fn = lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
-	if (fn)
-		return fn;
-	fn = lookup_in_table(cng_exports, ARRAY_SIZE(cng_exports), symbol_name);
-	return fn;
+	return lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
 }
 
 static bool mod_name_is_ntoskrnl(const char *mod)
@@ -20987,8 +20795,6 @@ void *gb_lookup_nt_export(const char *module_name, const char *symbol_name)
 		return lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
 	if (strcasecmp(module_name, "ndis.sys") == 0)
 		return lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
-	if (strcasecmp(module_name, "cng.sys") == 0 || strcasecmp(module_name, "ksecdd.sys") == 0)
-		return lookup_in_table(cng_exports, ARRAY_SIZE(cng_exports), symbol_name);
 	if (strcasecmp(module_name, "wdmsec.sys") == 0)
 		return lookup_in_table(wdmsec_exports, ARRAY_SIZE(wdmsec_exports), symbol_name);
 	return NULL;
@@ -21010,9 +20816,6 @@ void *gb_resolve_nt_export(const char *module_name,
 		fn = lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
 	} else if (strcasecmp(module_name, "ndis.sys") == 0) {
 		fn = lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
-	} else if (strcasecmp(module_name, "cng.sys") == 0 ||
-		   strcasecmp(module_name, "ksecdd.sys") == 0) {
-		fn = lookup_in_table(cng_exports, ARRAY_SIZE(cng_exports), symbol_name);
 	} else if (strcasecmp(module_name, "wdmsec.sys") == 0) {
 		fn = lookup_in_table(wdmsec_exports, ARRAY_SIZE(wdmsec_exports), symbol_name);
 	} else {

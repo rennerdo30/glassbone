@@ -72,6 +72,27 @@ static DEFINE_MUTEX(gb_w32rt_lock);
 
 /* ---- 1. W32 SSDT & User-Mode Callbacks ---- */
 
+/* A loaded PE alone is insufficient. DriverEntry must have installed both
+ * the shadow service descriptor and the process/thread callouts.
+ */
+bool gb_w32_table_ready(void)
+{
+	struct gb_w32_service_table table;
+	PVOID base;
+	u32 size;
+
+	if (!gb_host_find_loaded_image("win32k.sys", &base, &size, NULL) ||
+		!gb_ps_get_win32_callouts())
+		return false;
+	mutex_lock(&gb_w32rt_lock);
+	table = gb_w32_ssdt[1];
+	mutex_unlock(&gb_w32rt_lock);
+	return table.registered && table.image_base == base && table.limit &&
+		   (unsigned long)table.base >= (unsigned long)base &&
+		   (unsigned long)table.base - (unsigned long)base < size &&
+		   table.limit <= (size - ((unsigned long)table.base - (unsigned long)base)) / sizeof(u32);
+}
+
 static BOOLEAN NTAPI rt_KeAddSystemServiceTable(PVOID base, PVOID count, ULONG limit,
 						UCHAR *number, ULONG index)
 {

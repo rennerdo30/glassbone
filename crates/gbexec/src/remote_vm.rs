@@ -1,5 +1,5 @@
 //! Virtual memory one process allocates in another (NtAllocateVirtualMemory and
-//! NtFreeVirtualMemory with a foreign process handle; KsecDD's ALLOC_VM / FREE_VM).
+//! NtFreeVirtualMemory with a foreign process handle).
 //!
 //! Windows' memory manager can commit pages in any process. Linux processes cannot map
 //! memory into each other, so every gbexec process maps a shared arena at startup

@@ -27,6 +27,7 @@
 #include <linux/log2.h>
 #include <linux/uaccess.h>
 #include <linux/mm.h>
+#include <linux/bitmap.h>
 
 #include "nt_ob.h"
 #include "../include/glassbone_uapi.h"
@@ -68,6 +69,7 @@
  * still tells its handles from pseudo handles by it during the migration.
  */
 #define GB_OB_USER_HANDLE_BASE 0x20000ULL
+#define GB_OB_PROTECT_CLOSE 0x00000001U
 
 /* Kernel handles: bit 31 set and sign-extended, like Windows' KERNEL_HANDLE_MASK */
 #define GB_OB_KERNEL_HANDLE_BIT 0x80000000ULL
@@ -75,6 +77,7 @@
 
 /* OB_OPEN_REASON */
 #define GB_OB_CREATE_HANDLE    0
+#define GB_OB_INHERIT_HANDLE   1
 #define GB_OB_DUPLICATE_HANDLE 2
 
 /* ACCESS_MASK generic rights, mapped by the type's GenericMapping (Read, Write, Execute, All) */
@@ -1014,31 +1017,40 @@ static NTSTATUS gb_ob_table_close(struct gb_ob_handle_table *t, PEPROCESS proces
 	struct gb_ob_type_rec *rec;
 	unsigned long flags;
 	PVOID obj = NULL, okay;
+	NTSTATUS st = STATUS_INVALID_HANDLE;
 
 	if (!t || i < 0)
 		return STATUS_INVALID_HANDLE;
 	spin_lock_irqsave(&t->lock, flags);
-	if ((size_t)i < t->count)
+	if ((size_t)i < t->count && t->entries[i].object) {
 		obj = t->entries[i].object;
+		gb_ob_reference(obj);
+	}
 	spin_unlock_irqrestore(&t->lock, flags);
 	if (!obj)
 		return STATUS_INVALID_HANDLE;
 
 	rec = gb_ob_rec_any(obj);
 	okay = rec->body ? gb_ob_init_of(rec)->OkayToCloseProcedure : NULL;
-	if (okay &&
-	    !(u8)gb_win64_call4(okay, (u64)(uintptr_t)process,
-				(u64)(uintptr_t)obj, (u64)(uintptr_t)handle, KernelMode))
+	if (okay && !(u8)gb_win64_call4(okay, (u64)(uintptr_t)process,
+					  (u64)(uintptr_t)obj, (u64)(uintptr_t)handle, KernelMode)) {
+		gb_ob_dereference(obj);
 		return STATUS_HANDLE_NOT_CLOSABLE;
+	}
 
 	spin_lock_irqsave(&t->lock, flags);
-	if ((size_t)i < t->count && t->entries[i].object == obj)
-		t->entries[i].object = NULL;
-	else
-		obj = NULL;
+	if ((size_t)i < t->count && t->entries[i].object == obj) {
+		if (t->entries[i].attributes & GB_OB_PROTECT_CLOSE)
+			st = STATUS_HANDLE_NOT_CLOSABLE;
+		else {
+			t->entries[i].object = NULL;
+			st = STATUS_SUCCESS;
+		}
+	}
 	spin_unlock_irqrestore(&t->lock, flags);
-	if (!obj)
-		return STATUS_INVALID_HANDLE;
+	gb_ob_dereference(obj);
+	if (st)
+		return st;
 	gb_ob_handle_closed(process, obj);
 	return STATUS_SUCCESS;
 }
@@ -1380,6 +1392,146 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	if (options & GB_DUPLICATE_CLOSE_SOURCE)
 		gb_ob_table_close(st_table, src_proc, src_h);
 	return STATUS_SUCCESS;
+}
+
+/*
+ * Snapshot inheritable NT objects while fork still pins the parent. Publish the
+ * complete table before the loader opens any handles in the child. Table values
+ * and granted access stay unchanged. Userspace-owned descriptors are installed
+ * separately in their original slots by the loader.
+ */
+NTSTATUS gb_ob_inherit_handles(struct task_struct *parent, struct gb_handle_op *op)
+{
+	PEPROCESS source, target = gb_ps_current_process();
+	struct gb_ob_handle_table *src, *dst;
+	struct gb_ob_handle_entry *entries = NULL;
+	u64 __user *list = (u64 __user *)(uintptr_t)op->handle;
+	unsigned long *selected = NULL, flags;
+	size_t i, cap = 0, next = 0, transferred = 0, prepared = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!target || target == gb_ps_system_process() || op->source_pid || op->target_pid ||
+		(!!list != !!op->options) || op->options > GB_OB_TABLE_MAX)
+		return STATUS_INVALID_PARAMETER;
+	source = gb_ps_reference_process_of_task(parent);
+	if (!source)
+		return STATUS_INVALID_CID;
+	src = gb_ps_process_handle_table(source, NULL);
+	dst = gb_ob_process_table(target);
+	if (!src || !dst || src == dst) {
+		st = !src && !list ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+		goto out;
+	}
+	if (list) {
+		selected = bitmap_zalloc(GB_OB_TABLE_MAX, GFP_KERNEL);
+		if (!selected) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			goto out;
+		}
+		for (i = 0; i < op->options; i++) {
+			u64 h;
+			long at;
+
+			if (get_user(h, list + i)) {
+				st = STATUS_ACCESS_VIOLATION;
+				goto out;
+			}
+			at = gb_ob_handle_index((HANDLE)(uintptr_t)h);
+			if (h >> 31 || at < 0 || at >= GB_OB_TABLE_MAX) {
+				st = STATUS_INVALID_HANDLE;
+				goto out;
+			}
+			__set_bit(at, selected);
+		}
+	}
+	for (;;) {
+		spin_lock_irqsave(&src->lock, flags);
+		if (src->dead) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			goto unlock;
+		}
+		if (cap >= src->count)
+			break;
+		cap = src->count;
+		spin_unlock_irqrestore(&src->lock, flags);
+		kfree(entries);
+		entries = kcalloc(cap, sizeof(*entries), GFP_KERNEL);
+		if (!entries) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			goto out;
+		}
+	}
+	for (i = 0; i < src->count; i++) {
+		struct gb_ob_handle_entry *e = &src->entries[i];
+
+		if (selected && !test_bit(i, selected))
+			continue;
+		if (!e->object || e->object == gb_ob_gbexec_object ||
+			!(e->attributes & GB_OBJ_INHERIT))
+			continue;
+		entries[i] = *e;
+		gb_ob_reference(e->object);
+		atomic64_inc(gb_ob_handles_any(e->object));
+		next = i + 1;
+		transferred++;
+	}
+unlock:
+	spin_unlock_irqrestore(&src->lock, flags);
+	if (st)
+		goto out;
+
+	/* Driver callbacks can sleep. Neither handle-table lock may be held here. */
+	for (i = 0; i < next; i++) {
+		PVOID obj = entries[i].object;
+		struct gb_ob_type_rec *rec;
+		PVOID open;
+
+		if (!obj)
+			continue;
+		rec = gb_ob_rec_any(obj);
+		open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
+		if (open) {
+			u64 access = entries[i].access;
+			st = (NTSTATUS)gb_win64_call6(open, GB_OB_INHERIT_HANDLE, UserMode,
+						(u64)(uintptr_t)target, (u64)(uintptr_t)obj,
+						(u64)(uintptr_t)&access, atomic64_read(gb_ob_handles_any(obj)));
+			if (!NT_SUCCESS(st))
+				goto out;
+		}
+		gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
+		prepared = i + 1;
+	}
+	spin_lock_irqsave(&dst->lock, flags);
+	if (dst->dead || dst->entries || dst->next) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		dst->entries = entries;
+		dst->count = cap;
+		dst->next = next;
+		op->kind = (u32)transferred;
+		entries = NULL;
+		st = STATUS_SUCCESS;
+	}
+	spin_unlock_irqrestore(&dst->lock, flags);
+out:
+	if (entries) {
+		for (i = 0; i < next; i++) {
+			PVOID obj = entries[i].object;
+
+			if (!obj)
+				continue;
+			if (i < prepared)
+				gb_ob_handle_closed(target, obj);
+			else {
+				atomic64_dec(gb_ob_handles_any(obj));
+				gb_ob_dereference(obj);
+			}
+		}
+		kfree(entries);
+	}
+	bitmap_free(selected);
+	gb_ps_dereference(source);
+	return st;
 }
 
 /* GLASSBONE_IOC_HANDLE: gbexec's view of its process's handle table. */
@@ -2431,6 +2583,56 @@ out:
 	return st;
 }
 
+/* ObjectHandleFlagInformation belongs to the handle, not to its object. */
+static NTSTATUS gb_ob_handle_flags(const u64 *a, bool set)
+{
+	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	struct gb_ob_handle_table *table;
+	long i = gb_ob_handle_index(h);
+	u8 __user *buffer = (u8 __user *)(uintptr_t)a[2];
+	u32 __user *ret = (u32 __user *)(uintptr_t)a[4];
+	u8 bits[2] = { 0 };
+	unsigned long flags;
+	NTSTATUS st = STATUS_INVALID_HANDLE;
+
+	if ((u32)a[1] != 4)
+		return STATUS_INVALID_INFO_CLASS;
+	if (i < 0 || gb_ob_is_kernel_handle(h))
+		return STATUS_INVALID_HANDLE;
+	if (!set && ret && put_user((u32)sizeof(bits), ret))
+		return STATUS_ACCESS_VIOLATION;
+	if ((u32)a[3] < sizeof(bits))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (set && copy_from_user(bits, buffer, sizeof(bits)))
+		return STATUS_ACCESS_VIOLATION;
+	table = gb_ob_current_table(false);
+	if (!table)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	spin_lock_irqsave(&table->lock, flags);
+	if ((size_t)i < table->count && table->entries[i].object) {
+		struct gb_ob_handle_entry *entry = &table->entries[i];
+
+		if (set) {
+			entry->attributes &= ~(GB_OBJ_INHERIT | GB_OB_PROTECT_CLOSE);
+			entry->attributes |= (bits[0] ? GB_OBJ_INHERIT : 0) |
+						 (bits[1] ? GB_OB_PROTECT_CLOSE : 0);
+		} else {
+			bits[0] = !!(entry->attributes & GB_OBJ_INHERIT);
+			bits[1] = !!(entry->attributes & GB_OB_PROTECT_CLOSE);
+		}
+		st = STATUS_SUCCESS;
+	}
+	spin_unlock_irqrestore(&table->lock, flags);
+	if (!st && !set && copy_to_user(buffer, bits, sizeof(bits)))
+		return STATUS_ACCESS_VIOLATION;
+	return st;
+}
+
+NTSTATUS gb_svc_NtSetInformationObject(const u64 *a)
+{
+	return gb_ob_handle_flags(a, true);
+}
+
 /*
  * NtQueryObject(HANDLE Handle, OBJECT_INFORMATION_CLASS Class,
  *               PVOID ObjectInformation, ULONG Length, PULONG ReturnLength)
@@ -2448,6 +2650,8 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 	struct gb_ob_type_rec *rec;
 	NTSTATUS st;
 
+	if (info_class == 4)
+		return gb_ob_handle_flags(a, false);
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], NULL, &object, &granted);
 	if (st)
 		return st;

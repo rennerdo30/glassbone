@@ -138,6 +138,8 @@ pub const GB_HANDLE_OP_DUPLICATE: u32 = 5;
 pub const GB_HANDLE_OP_OPEN_PROCESS_TOKEN: u32 = 6;
 /// Set the primary Token of process `target_pid` (0: this process) from caller token `handle`.
 pub const GB_HANDLE_OP_SET_PROCESS_TOKEN: u32 = 7;
+/// Inherit from the descriptor opener into its child, before exec.
+pub const GB_HANDLE_OP_INHERIT: u32 = 8;
 /// GB_HANDLE_OP_DUPLICATE: close the source handle.
 pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 /// GB_HANDLE_OP_DUPLICATE: keep the source's granted access.
