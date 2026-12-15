@@ -1,6 +1,7 @@
 //! `gbctl`: Rust control CLI for Glassbone (`/dev/glassbone` + `binfmt_misc`).
 
 mod display;
+mod presenter;
 mod seamless;
 mod sysimage;
 
@@ -33,7 +34,8 @@ fn usage(prog: &str) {
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
          \x20 {prog} init-gpu\n\
-         \x20 {prog} display [--info | --dump-ppm <file.ppm> | --once | --desktop] [--fps N] [--title <str>]\n\
+         \x20 {prog} display [--info | --dump-ppm <file.ppm> | --desktop | --require-windows]\n\
+         \x20                [--once] [--events] [--stop-on-eof] [--fps N] [--title <str>]\n\
          \x20 {prog} register-binfmt <path-to-gbexec>\n\
          \x20 {prog} unregister-binfmt"
     );

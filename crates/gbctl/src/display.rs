@@ -1,6 +1,7 @@
 //! Zero-dependency Wayland (`wl_shm` + `xdg_shell`) display presenter and
 //! framebuffer inspector for Glassbone's kernel GOP framebuffer (`/dev/glassbone`).
 
+use crate::presenter::{Events, Frames, View};
 use glassbone_uapi::{
     GB_INPUT_KIND_KEYBOARD, GB_INPUT_KIND_MOUSE, GB_KEY_BREAK, GB_KEY_E0, GB_KEY_MAKE,
     GB_MOUSE_BUTTON_4_DOWN, GB_MOUSE_BUTTON_4_UP, GB_MOUSE_BUTTON_5_DOWN, GB_MOUSE_BUTTON_5_UP,
@@ -18,6 +19,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 const POLLIN: i16 = 0x0001;
 const PROT_READ: c_int = 1;
@@ -87,15 +89,22 @@ pub(crate) struct MappedFb {
     len: usize,
 }
 
-impl MappedFb {
-    pub(crate) fn open() -> Result<Self, String> {
-        let path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("open {path}: {e} (is glassbone.ko loaded?)"))?;
+fn framebuffer_len(info: &GbFbInfo) -> Result<usize, String> {
+    if info.width == 0
+        || info.height == 0
+        || info.format != 4
+        || !info.stride.is_multiple_of(4)
+        || u64::from(info.width) * 4 > u64::from(info.stride)
+        || u64::from(info.stride) * u64::from(info.height) > info.size
+        || info.size > i32::MAX as u64
+    {
+        return Err("invalid XRGB8888 framebuffer geometry or format".into());
+    }
+    Ok(info.size as usize)
+}
 
+impl MappedFb {
+    fn query(file: &File) -> Result<GbFbInfo, String> {
         let mut info = GbFbInfo::default();
         let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_GET_FB_INFO, &mut info) };
         if rc < 0 {
@@ -104,10 +113,34 @@ impl MappedFb {
                 io::Error::last_os_error()
             ));
         }
-        let len = usize::try_from(info.size).map_err(|_| "fb size overflow".to_string())?;
-        if len == 0 || info.width == 0 || info.height == 0 {
-            return Err("kernel returned empty framebuffer geometry".to_string());
+        Ok(info)
+    }
+
+    pub(crate) fn check_live(&self) -> Result<(), String> {
+        let info = Self::query(&self.file)?;
+        if info.active == 0
+            || info.width != self.info.width
+            || info.height != self.info.height
+            || info.format != self.info.format
+            || info.stride != self.info.stride
+            || info.size != self.info.size
+            || info.phys_addr != self.info.phys_addr
+        {
+            return Err("framebuffer disconnected or changed while presenting".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn open() -> Result<Self, String> {
+        let path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("open {path}: {e} (is glassbone.ko loaded?)"))?;
+
+        let info = Self::query(&file)?;
+        let len = framebuffer_len(&info)?;
 
         let ptr = unsafe {
             mmap(
@@ -134,8 +167,20 @@ impl MappedFb {
         })
     }
 
-    pub(crate) fn inject_input(&self, mut ev: GbInputEvent) {
-        let _ = unsafe { ioctl(self.file.as_raw_fd(), GLASSBONE_IOC_INJECT_INPUT, &mut ev) };
+    pub(crate) fn inject_input(
+        &self,
+        mut ev: GbInputEvent,
+        frames: &Frames,
+        events: &mut Events<'_>,
+    ) -> Result<(), String> {
+        let rc = unsafe { ioctl(self.file.as_raw_fd(), GLASSBONE_IOC_INJECT_INPUT, &mut ev) };
+        if rc < 0 {
+            return Err(format!(
+                "GLASSBONE_IOC_INJECT_INPUT failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        frames.input(events, ev)
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -143,14 +188,7 @@ impl MappedFb {
     }
 
     fn count_nonzero_pixels(&self) -> usize {
-        let data = self.bytes();
-        let mut count = 0usize;
-        for px in data.as_chunks::<4>().0 {
-            if (px[0] | px[1] | px[2]) != 0 {
-                count += 1;
-            }
-        }
-        count
+        count_nonzero(self.bytes(), &self.info)
     }
 
     fn dump_ppm(&self, path: &str) -> Result<usize, String> {
@@ -263,6 +301,166 @@ impl Drop for ShmSlot {
     }
 }
 
+pub(crate) fn send_wayland(
+    stream: &UnixStream,
+    words: &[u32],
+    fd: Option<c_int>,
+) -> Result<(), String> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(words.as_ptr() as *const u8, std::mem::size_of_val(words))
+    };
+    let mut iov = IoVec {
+        iov_base: bytes.as_ptr() as *mut c_void,
+        iov_len: bytes.len(),
+    };
+    let mut cmsg_buf = [0u8; 24];
+    let (ctrl_ptr, ctrl_len) = if let Some(pass_fd) = fd {
+        let cmsg_len: usize = CMSG_HDR_LEN + 4;
+        cmsg_buf[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
+        cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+        cmsg_buf[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
+        cmsg_buf[16..20].copy_from_slice(&pass_fd.to_ne_bytes());
+        (cmsg_buf.as_mut_ptr() as *mut c_void, cmsg_buf.len())
+    } else {
+        (ptr::null_mut(), 0)
+    };
+    let hdr = MsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: ctrl_ptr,
+        msg_controllen: ctrl_len,
+        msg_flags: 0,
+    };
+    let n = unsafe { sendmsg(stream.as_raw_fd(), &hdr, MSG_NOSIGNAL) };
+    if n < 0 {
+        return Err(format!("wayland sendmsg: {}", io::Error::last_os_error()));
+    }
+    if n as usize != bytes.len() {
+        return Err("short Wayland request".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn read_wayland(
+    stream: &UnixStream,
+    rx_buf: &mut Vec<u8>,
+    timeout_ms: c_int,
+) -> Result<(), String> {
+    let mut pfd = PollFd {
+        fd: stream.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    let r = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    if r < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(format!("wayland poll: {err}"));
+    }
+    if r == 0 {
+        return Ok(());
+    }
+    if (pfd.revents & POLLIN) == 0 {
+        return Err(format!(
+            "Wayland socket closed or failed (poll flags {:#x})",
+            pfd.revents
+        ));
+    }
+
+    let mut tmp = [0u8; 4096];
+    let mut iov = IoVec {
+        iov_base: tmp.as_mut_ptr() as *mut c_void,
+        iov_len: tmp.len(),
+    };
+    let mut ctrl = [0u8; 128];
+    let mut hdr = MsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: ctrl.as_mut_ptr() as *mut c_void,
+        msg_controllen: ctrl.len(),
+        msg_flags: 0,
+    };
+    let n = unsafe { recvmsg(stream.as_raw_fd(), &mut hdr, 0) };
+    if n < 0 {
+        return Err(format!("wayland recvmsg: {}", io::Error::last_os_error()));
+    }
+    if n == 0 {
+        return Err("Wayland compositor disconnected".into());
+    }
+    // Close any SCM_RIGHTS fds (such as wl_keyboard::keymap) so we never leak descriptors.
+    if hdr.msg_controllen >= CMSG_HDR_LEN {
+        let mut coff = 0usize;
+        while coff + CMSG_HDR_LEN <= hdr.msg_controllen {
+            let cmsg_len = usize::from_ne_bytes(ctrl[coff..coff + 8].try_into().unwrap_or([0; 8]));
+            let level =
+                c_int::from_ne_bytes(ctrl[coff + 8..coff + 12].try_into().unwrap_or([0; 4]));
+            let ty = c_int::from_ne_bytes(ctrl[coff + 12..coff + 16].try_into().unwrap_or([0; 4]));
+            if cmsg_len < CMSG_HDR_LEN || coff + cmsg_len > hdr.msg_controllen {
+                break;
+            }
+            if level == SOL_SOCKET && ty == SCM_RIGHTS {
+                let mut foff = coff + CMSG_HDR_LEN;
+                while foff + 4 <= coff + cmsg_len {
+                    let fd =
+                        c_int::from_ne_bytes(ctrl[foff..foff + 4].try_into().unwrap_or([0; 4]));
+                    if fd >= 0 {
+                        unsafe {
+                            close(fd);
+                        }
+                    }
+                    foff += 4;
+                }
+            }
+            coff += (cmsg_len + 7) & !7;
+        }
+    }
+    rx_buf.extend_from_slice(&tmp[..n as usize]);
+
+    Ok(())
+}
+
+pub(crate) fn stdin_closed() -> Result<bool, String> {
+    use std::io::Read;
+    let mut pfd = PollFd {
+        fd: 0,
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(format!("poll display control pipe: {err}"));
+    }
+    if rc == 0 {
+        return Ok(false);
+    }
+    if pfd.revents & (POLLIN | 0x10/* POLLHUP */) == 0 {
+        return Err("invalid display control pipe".into());
+    }
+    match io::stdin().read(&mut [0]) {
+        Ok(0) => Ok(true),
+        Ok(_) => Err("--stop-on-eof requires a dedicated empty stdin pipe".into()),
+        Err(e) => Err(format!("read display control pipe: {e}")),
+    }
+}
+
+pub(crate) fn remaining_ms(deadline: Instant) -> Result<c_int, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("timed out waiting for a Wayland response".into());
+    }
+    Ok(remaining.as_millis().max(1) as c_int)
+}
+
 struct WlClient {
     stream: UnixStream,
     next_id: u32,
@@ -308,6 +506,9 @@ impl WlClient {
         };
         let stream = UnixStream::connect(&sock_path)
             .map_err(|e| format!("connect Wayland socket {}: {e}", sock_path.display()))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .map_err(|e| format!("set Wayland socket timeout: {e}"))?;
         Ok(Self {
             stream,
             next_id: 2,
@@ -348,40 +549,6 @@ impl WlClient {
         id
     }
 
-    fn send_raw(&self, words: &[u32], fd: Option<c_int>) -> Result<(), String> {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
-        let mut iov = IoVec {
-            iov_base: bytes.as_ptr() as *mut c_void,
-            iov_len: bytes.len(),
-        };
-        let mut cmsg_buf = [0u8; 24];
-        let (ctrl_ptr, ctrl_len) = if let Some(pass_fd) = fd {
-            let cmsg_len: usize = CMSG_HDR_LEN + 4;
-            cmsg_buf[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
-            cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
-            cmsg_buf[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
-            cmsg_buf[16..20].copy_from_slice(&pass_fd.to_ne_bytes());
-            (cmsg_buf.as_mut_ptr() as *mut c_void, cmsg_buf.len())
-        } else {
-            (ptr::null_mut(), 0)
-        };
-        let hdr = MsgHdr {
-            msg_name: ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: ctrl_ptr,
-            msg_controllen: ctrl_len,
-            msg_flags: 0,
-        };
-        let n = unsafe { sendmsg(self.stream.as_raw_fd(), &hdr, MSG_NOSIGNAL) };
-        if n < 0 {
-            return Err(format!("wayland sendmsg: {}", io::Error::last_os_error()));
-        }
-        Ok(())
-    }
-
     fn send_msg(
         &self,
         obj: u32,
@@ -394,7 +561,7 @@ impl WlClient {
         words.push(obj);
         words.push(((byte_len as u32) << 16) | u32::from(opcode));
         words.extend_from_slice(payload);
-        self.send_raw(&words, fd)
+        send_wayland(&self.stream, &words, fd)
     }
 
     fn push_str(out: &mut Vec<u32>, s: &str) {
@@ -410,77 +577,7 @@ impl WlClient {
     }
 
     fn poll_and_dispatch(&mut self, timeout_ms: c_int) -> Result<(), String> {
-        let mut pfd = PollFd {
-            fd: self.stream.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        let r = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if r < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
-            }
-            return Err(format!("wayland poll: {err}"));
-        }
-        if r == 0 || (pfd.revents & POLLIN) == 0 {
-            return Ok(());
-        }
-
-        let mut tmp = [0u8; 4096];
-        let mut iov = IoVec {
-            iov_base: tmp.as_mut_ptr() as *mut c_void,
-            iov_len: tmp.len(),
-        };
-        let mut ctrl = [0u8; 128];
-        let mut hdr = MsgHdr {
-            msg_name: ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: ctrl.as_mut_ptr() as *mut c_void,
-            msg_controllen: ctrl.len(),
-            msg_flags: 0,
-        };
-        let n = unsafe { recvmsg(self.stream.as_raw_fd(), &mut hdr, 0) };
-        if n < 0 {
-            return Err(format!("wayland recvmsg: {}", io::Error::last_os_error()));
-        }
-        if n == 0 {
-            self.closed = true;
-            return Ok(());
-        }
-        // Close any SCM_RIGHTS fds (such as wl_keyboard::keymap) so we never leak descriptors.
-        if hdr.msg_controllen >= CMSG_HDR_LEN {
-            let mut coff = 0usize;
-            while coff + CMSG_HDR_LEN <= hdr.msg_controllen {
-                let cmsg_len =
-                    usize::from_ne_bytes(ctrl[coff..coff + 8].try_into().unwrap_or([0; 8]));
-                let level =
-                    c_int::from_ne_bytes(ctrl[coff + 8..coff + 12].try_into().unwrap_or([0; 4]));
-                let ty =
-                    c_int::from_ne_bytes(ctrl[coff + 12..coff + 16].try_into().unwrap_or([0; 4]));
-                if cmsg_len < CMSG_HDR_LEN || coff + cmsg_len > hdr.msg_controllen {
-                    break;
-                }
-                if level == SOL_SOCKET && ty == SCM_RIGHTS {
-                    let mut foff = coff + CMSG_HDR_LEN;
-                    while foff + 4 <= coff + cmsg_len {
-                        let fd =
-                            c_int::from_ne_bytes(ctrl[foff..foff + 4].try_into().unwrap_or([0; 4]));
-                        if fd >= 0 {
-                            unsafe {
-                                close(fd);
-                            }
-                        }
-                        foff += 4;
-                    }
-                }
-                coff += (cmsg_len + 7) & !7;
-            }
-        }
-        self.rx_buf.extend_from_slice(&tmp[..n as usize]);
-
+        read_wayland(&self.stream, &mut self.rx_buf, timeout_ms)?;
         let mut offset = 0usize;
         while self.rx_buf.len().saturating_sub(offset) >= 8 {
             let sender = u32::from_ne_bytes(self.rx_buf[offset..offset + 4].try_into().unwrap());
@@ -488,7 +585,10 @@ impl WlClient {
                 u32::from_ne_bytes(self.rx_buf[offset + 4..offset + 8].try_into().unwrap());
             let msg_size = (size_op >> 16) as usize;
             let opcode = (size_op & 0xffff) as u16;
-            if msg_size < 8 || offset + msg_size > self.rx_buf.len() {
+            if msg_size < 8 || !msg_size.is_multiple_of(4) {
+                return Err("invalid Wayland event length".into());
+            }
+            if offset + msg_size > self.rx_buf.len() {
                 break;
             }
             let payload = self.rx_buf[offset + 8..offset + msg_size].to_vec();
@@ -579,7 +679,7 @@ impl WlClient {
             return Ok(());
         }
 
-        if sender == self.frame_cb_id && opcode == 0 {
+        if sender == self.frame_cb_id && self.frame_pending && opcode == 0 && payload.len() == 4 {
             self.frame_pending = false;
             return Ok(());
         }
@@ -735,8 +835,9 @@ impl WlClient {
         self.sync_cb_id = cb;
         self.sync_done = false;
         self.send_msg(WL_DISPLAY_ID, 0, &[cb], None)?;
-        while !self.sync_done && !self.closed {
-            self.poll_and_dispatch(2000)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.sync_done {
+            self.poll_and_dispatch(remaining_ms(deadline)?)?;
         }
         Ok(())
     }
@@ -788,8 +889,12 @@ impl WlClient {
 
         // Initial empty commit to receive xdg_surface::configure
         self.send_msg(self.surface_id, 6, &[], None)?;
-        while !self.configured && !self.closed {
-            self.poll_and_dispatch(2000)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.configured {
+            if self.closed {
+                return Err("Wayland window closed during configuration".into());
+            }
+            self.poll_and_dispatch(remaining_ms(deadline)?)?;
         }
         Ok(())
     }
@@ -916,6 +1021,21 @@ pub(crate) fn evdev_to_ps2_set1(code: u32) -> Option<(u16, bool)> {
     }
 }
 
+fn count_nonzero(pixels: &[u8], info: &GbFbInfo) -> usize {
+    pixels
+        .chunks_exact(info.stride as usize)
+        .take(info.height as usize)
+        .map(|row| {
+            row[..info.width as usize * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] | px[1] | px[2] != 0)
+                .count()
+        })
+        .sum()
+}
+
 fn copy_bgrx_opaque(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst
         .as_chunks_mut::<4>()
@@ -931,6 +1051,9 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     let mut info_only = false;
     let mut once = false;
     let mut desktop_mode = false;
+    let mut require_windows = false;
+    let mut log_events = false;
+    let mut stop_on_eof = false;
     let mut dump_ppm: Option<String> = None;
     let mut fps: u32 = 60;
     let mut title = "Glassbone Display".to_string();
@@ -941,6 +1064,9 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
             "--info" => info_only = true,
             "--once" => once = true,
             "--desktop" => desktop_mode = true,
+            "--require-windows" => require_windows = true,
+            "--events" => log_events = true,
+            "--stop-on-eof" => stop_on_eof = true,
             "--dump-ppm" if i + 1 < args.len() => {
                 dump_ppm = Some(args[i + 1].clone());
                 i += 1;
@@ -961,7 +1087,30 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let fb = MappedFb::open()?;
+    if require_windows && desktop_mode {
+        return Err("--desktop conflicts with --require-windows".into());
+    }
+    if (info_only || dump_ppm.is_some()) && (log_events || require_windows || stop_on_eof) {
+        return Err("--events, --require-windows and --stop-on-eof require a live display".into());
+    }
+    if once && stop_on_eof {
+        return Err("--once conflicts with --stop-on-eof".into());
+    }
+    let mut out = io::stdout();
+    let mode = if require_windows {
+        "windows"
+    } else {
+        "desktop"
+    };
+    let mut events = Events::new(log_events.then_some(&mut out), mode);
+    events.stop_on_eof = stop_on_eof;
+    let fb = match MappedFb::open() {
+        Ok(fb) => fb,
+        Err(err) => {
+            events.record("disconnected", format_args!(r#""ok":false"#))?;
+            return Err(err);
+        }
+    };
     if info_only {
         let nonzero = fb.count_nonzero_pixels();
         println!(
@@ -987,12 +1136,28 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    if !desktop_mode && let Some(wm) = crate::seamless::WmShm::try_open() {
-        return crate::seamless::run_seamless(&fb, wm, fps, once);
-    }
+    let result =
+        if !desktop_mode && let Some(wm) = crate::seamless::WmShm::open_live(require_windows) {
+            events.mode = "windows";
+            crate::seamless::run_seamless(&fb, wm, fps, once, &mut events)
+        } else if require_windows {
+            Err("no live Glassbone window publisher (missing or stale window state)".into())
+        } else {
+            run_desktop(&fb, &title, fps, once, &mut events)
+        };
+    events.record("disconnected", format_args!(r#""ok":{}"#, result.is_ok()))?;
+    result
+}
 
+fn run_desktop(
+    fb: &MappedFb,
+    title: &str,
+    fps: u32,
+    once: bool,
+    events: &mut Events<'_>,
+) -> Result<(), String> {
     let mut wl = WlClient::connect()?;
-    wl.init_window(&title, fb.info.width, fb.info.height)?;
+    wl.init_window(title, fb.info.width, fb.info.height)?;
 
     let mut slots = [ShmSlot::new(fb.len)?, ShmSlot::new(fb.len)?];
     for slot in &mut slots {
@@ -1000,10 +1165,34 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     }
 
     let frame_ms = (1000 / fps).max(1) as c_int;
-    let mut presented = 0u64;
+    let mut frames = Frames::default();
+    let mut view = View {
+        width: fb.info.width,
+        height: fb.info.height,
+        visible_pixels: u64::from(fb.info.width) * u64::from(fb.info.height),
+        ..Default::default()
+    };
+    fb.check_live()?;
+    events.record("connected", format_args!(r#""publisher_pid":0"#))?;
+    if events.enabled() {
+        view.nonzero_pixels = fb.count_nonzero_pixels() as u64;
+    }
+    frames.observe(events, view)?;
     while !wl.closed {
+        if events.check(fb, 0, once)? {
+            break;
+        }
+        if !wl.frame_pending && frames.complete(events)? && once {
+            if !events.enabled() {
+                println!(
+                    "presented {}x{} XRGB8888 frame on Wayland (frames=1)",
+                    fb.info.width, fb.info.height
+                );
+            }
+            break;
+        }
         for ev in wl.input_events.drain(..) {
-            fb.inject_input(ev);
+            fb.inject_input(ev, &frames, events)?;
         }
         for released in wl.released_bufs.drain(..) {
             for slot in &mut slots {
@@ -1015,30 +1204,95 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
         if !wl.frame_pending
             && let Some(slot) = slots.iter_mut().find(|s| !s.busy)
         {
-            copy_bgrx_opaque(slot.as_mut_slice(), fb.bytes());
-            slot.busy = true;
             let buf_id = slot.buffer_id;
-            wl.present(buf_id, fb.info.width, fb.info.height)?;
-            presented += 1;
-            if once {
-                wl.roundtrip()?;
-                println!(
-                    "presented {}x{} XRGB8888 frame on Wayland (frames={presented})",
-                    fb.info.width, fb.info.height
-                );
-                break;
+            slot.busy = true;
+            let pixels = slot.as_mut_slice();
+            copy_bgrx_opaque(pixels, fb.bytes());
+            if events.enabled() {
+                view.nonzero_pixels = count_nonzero(pixels, &fb.info) as u64;
             }
+            frames.observe(events, view)?;
+            wl.present(buf_id, fb.info.width, fb.info.height)?;
+            frames.submit(events, pixels, fb.info.stride as usize);
         }
         wl.poll_and_dispatch(frame_ms)?;
     }
-
+    if once && wl.closed {
+        return Err("Wayland window closed before its first frame callback".into());
+    }
     for slot in &slots {
         if slot.buffer_id != 0 {
-            let _ = wl.send_msg(slot.buffer_id, 0, &[], None);
+            wl.send_msg(slot.buffer_id, 0, &[], None)?;
         }
         if slot.pool_id != 0 {
-            let _ = wl.send_msg(slot.pool_id, 1, &[], None);
+            wl.send_msg(slot.pool_id, 1, &[], None)?;
         }
     }
-    Ok(())
+    wl.roundtrip()
+}
+
+#[cfg(test)]
+mod presenter_tests {
+    use super::*;
+
+    #[test]
+    fn geometry_and_visible_pixel_count_account_for_pitch_and_format() {
+        let info = GbFbInfo {
+            width: 1,
+            height: 2,
+            format: 4,
+            stride: 8,
+            size: 16,
+            ..Default::default()
+        };
+        assert_eq!(framebuffer_len(&info), Ok(16));
+        for invalid in [
+            GbFbInfo { size: 15, ..info },
+            GbFbInfo { stride: 3, ..info },
+            GbFbInfo {
+                width: u32::MAX,
+                ..info
+            },
+            GbFbInfo { format: 1, ..info },
+            GbFbInfo {
+                size: u64::MAX,
+                ..info
+            },
+        ] {
+            assert!(framebuffer_len(&invalid).is_err());
+        }
+        let mut pixels = [0u8; 16];
+        pixels[3] = 255;
+        pixels[4] = 255;
+        pixels[14] = 255;
+        assert_eq!(count_nonzero(&pixels, &info), 0);
+        pixels[9] = 1;
+        assert_eq!(count_nonzero(&pixels, &info), 1);
+    }
+
+    #[test]
+    fn strict_modes_reject_conflicts_before_opening_devices() {
+        for pair in [
+            ["--desktop", "--require-windows"],
+            ["--info", "--events"],
+            ["--once", "--stop-on-eof"],
+        ] {
+            let msg = cmd_display(&pair.map(String::from)).unwrap_err();
+            assert!(msg.contains("conflicts") || msg.contains("require a live display"));
+        }
+    }
+
+    #[test]
+    fn wayland_disconnect_is_not_an_idle_poll_or_successful_frame() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let mut bytes = Vec::new();
+        read_wayland(&reader, &mut bytes, 0).unwrap();
+        assert!(bytes.is_empty());
+        send_wayland(&writer, &[19, 12 << 16, 42], None).unwrap();
+        read_wayland(&reader, &mut bytes, 100).unwrap();
+        assert_eq!(bytes.len(), 12);
+        drop(writer);
+        assert!(read_wayland(&reader, &mut bytes, 100).is_err());
+        assert!(remaining_ms(Instant::now() - Duration::from_secs(1)).is_err());
+    }
 }

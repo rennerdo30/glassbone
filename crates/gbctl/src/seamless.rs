@@ -11,7 +11,10 @@
 //! clean backing pixels (seeded via `PrintWindow` if born occluded) so overlapping
 //! Win32 windows never bleed into each other's Wayland surfaces.
 
-use crate::display::{MappedFb, ShmSlot, evdev_to_ps2_set1};
+use crate::display::{
+    MappedFb, ShmSlot, evdev_to_ps2_set1, read_wayland, remaining_ms, send_wayland,
+};
+use crate::presenter::{Events, Frames, View};
 use glassbone_uapi::{
     GB_INPUT_KIND_KEYBOARD, GB_INPUT_KIND_MOUSE, GB_KEY_BREAK, GB_KEY_E0, GB_KEY_MAKE,
     GB_MOUSE_BUTTON_4_DOWN, GB_MOUSE_BUTTON_4_UP, GB_MOUSE_BUTTON_5_DOWN, GB_MOUSE_BUTTON_5_UP,
@@ -28,7 +31,6 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{c_int, c_void};
 use std::fs::{File, OpenOptions};
-use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -37,15 +39,9 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const POLLIN: i16 = 0x0001;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 0x01;
-const SOL_SOCKET: c_int = 1;
-const SCM_RIGHTS: c_int = 1;
-const MSG_NOSIGNAL: c_int = 0x4000;
-const CMSG_HDR_LEN: usize = 16;
-
 const WL_DISPLAY_ID: u32 = 1;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
@@ -60,30 +56,6 @@ const HTBOTTOM: i32 = 15;
 const HTBOTTOMLEFT: i32 = 16;
 const HTBOTTOMRIGHT: i32 = 17;
 
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: i16,
-    revents: i16,
-}
-
-#[repr(C)]
-struct IoVec {
-    iov_base: *mut c_void,
-    iov_len: usize,
-}
-
-#[repr(C)]
-struct MsgHdr {
-    msg_name: *mut c_void,
-    msg_namelen: u32,
-    msg_iov: *mut IoVec,
-    msg_iovlen: usize,
-    msg_control: *mut c_void,
-    msg_controllen: usize,
-    msg_flags: c_int,
-}
-
 unsafe extern "C" {
     fn mmap(
         addr: *mut c_void,
@@ -94,14 +66,13 @@ unsafe extern "C" {
         off: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
-    fn close(fd: c_int) -> c_int;
-    fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
-    fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
-    fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int;
 }
 
 pub struct WmShm {
     _file: File,
+    publisher_pid: u32,
+    last_seq: u32,
+    last_publish: Instant,
     ptr: *mut u8,
     len: usize,
 }
@@ -121,17 +92,68 @@ struct WinInfo {
 }
 
 struct WmSnapshot {
+    publisher_pid: u32,
+    seq: u32,
     foreground_hwnd: u64,
     windows: Vec<WinInfo>,
 }
 
 impl WmShm {
-    pub fn try_open() -> Option<Self> {
+    // File presence and a plausible header are insufficient. A previous
+    // publisher may have died leaving a complete inventory on disk.
+    pub fn open_live(required: bool) -> Option<Self> {
+        let until = Instant::now() + Duration::from_millis(if required { 2000 } else { 300 });
+        let mut previous = None;
+        let mut wm = None;
+        while Instant::now() < until {
+            if wm.is_none() {
+                wm = Self::try_open();
+                if !required && wm.is_none() {
+                    return None;
+                }
+            }
+            if let Some(snap) = wm.as_ref().and_then(Self::read_snapshot) {
+                if previous.is_some_and(|(pid, seq)| snap.publisher_pid == pid && snap.seq != seq) {
+                    let mut live = wm?;
+                    live.publisher_pid = snap.publisher_pid;
+                    live.last_seq = snap.seq;
+                    live.last_publish = Instant::now();
+                    return Some(live);
+                }
+                previous = Some((snap.publisher_pid, snap.seq));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    fn next_snapshot(&mut self) -> Result<Option<WmSnapshot>, String> {
+        let snap = self.read_snapshot();
+        if let Some(s) = &snap {
+            if self.publisher_pid != s.publisher_pid {
+                return Err("window publisher changed".into());
+            }
+            if self.last_seq != s.seq {
+                self.last_seq = s.seq;
+                self.last_publish = Instant::now();
+            }
+        }
+        if self.last_publish.elapsed() >= Duration::from_secs(2) {
+            return Err("window publisher stopped updating".into());
+        }
+        Ok(snap)
+    }
+
+    fn try_open() -> Option<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(GLASSBONE_WM_SHM_PATH)
             .ok()?;
+        Self::map(file)
+    }
+
+    fn map(file: File) -> Option<Self> {
         let meta = file.metadata().ok()?;
         if (meta.len() as usize) < GB_WM_SHM_SIZE {
             return None;
@@ -158,6 +180,9 @@ impl WmShm {
         }
         Some(Self {
             _file: file,
+            publisher_pid: 0,
+            last_seq: 0,
+            last_publish: Instant::now(),
             ptr: ptr as *mut u8,
             len: GB_WM_SHM_SIZE,
         })
@@ -179,19 +204,24 @@ impl WmShm {
                 thread::yield_now();
                 continue;
             }
-            let hdr = self.hdr();
-            if hdr.magic != GB_WM_MAGIC {
+            let hdr = unsafe { ptr::read_volatile(self.ptr.cast::<GbWmHeader>()) };
+            if hdr.magic != GB_WM_MAGIC
+                || hdr.version != GB_WM_VERSION
+                || hdr.agent_pid == 0
+                || hdr.window_count as usize > GB_WM_MAX_WINDOWS
+            {
                 return None;
             }
-            let count = (hdr.window_count as usize).min(GB_WM_MAX_WINDOWS);
+            let count = hdr.window_count as usize;
             let fg = hdr.foreground_hwnd;
             let mut windows = Vec::with_capacity(count);
             for i in 0..count {
                 let w = unsafe {
-                    &*(self
-                        .ptr
-                        .add(GB_WM_WINDOWS_OFFSET + i * core::mem::size_of::<GbWmWindow>())
-                        as *const GbWmWindow)
+                    ptr::read_volatile(
+                        self.ptr
+                            .add(GB_WM_WINDOWS_OFFSET + i * core::mem::size_of::<GbWmWindow>())
+                            .cast::<GbWmWindow>(),
+                    )
                 };
                 windows.push(WinInfo {
                     hwnd: w.hwnd,
@@ -210,6 +240,8 @@ impl WmShm {
             let seq2 = seq_ptr.load(Ordering::Acquire);
             if seq1 == seq2 {
                 return Some(WmSnapshot {
+                    publisher_pid: hdr.agent_pid,
+                    seq: seq2,
                     foreground_hwnd: fg,
                     windows,
                 });
@@ -228,6 +260,9 @@ impl WmShm {
     ) -> Option<i32> {
         let next_seq = {
             let h = self.hdr_mut();
+            if h.cmd_seq != h.cmd_ack_seq {
+                return None;
+            }
             h.cmd_op = op;
             h.cmd_hwnd = hwnd;
             h.cmd_arg0 = arg0;
@@ -249,28 +284,13 @@ impl WmShm {
         None
     }
 
-    fn activate(&mut self, hwnd: u64) {
-        let _ = self.send_cmd(GB_WM_CMD_ACTIVATE, hwnd, 0, 0, 60);
-    }
-
-    fn resize(&mut self, hwnd: u64, w: i32, h: i32) {
-        let _ = self.send_cmd(GB_WM_CMD_RESIZE, hwnd, w, h, 60);
-    }
-
-    fn close(&mut self, hwnd: u64) {
-        let _ = self.send_cmd(GB_WM_CMD_CLOSE, hwnd, 0, 0, 60);
-    }
-
-    fn restore(&mut self, hwnd: u64) {
-        let _ = self.send_cmd(GB_WM_CMD_RESTORE, hwnd, 0, 0, 60);
-    }
-
-    fn nchittest(&mut self, hwnd: u64, x: i32, y: i32) -> i32 {
-        self.send_cmd(GB_WM_CMD_NCHITTEST, hwnd, x, y, 60)
-            .unwrap_or(0)
+    fn command(&mut self, op: u32, hwnd: u64, x: i32, y: i32) -> Result<i32, String> {
+        self.send_cmd(op, hwnd, x, y, 120)
+            .ok_or_else(|| format!("window publisher did not acknowledge command {op} for {hwnd}"))
     }
 
     fn capture_into(&mut self, hwnd: u64, dst: &mut [u8], expect_w: u32, expect_h: u32) -> bool {
+        let previous = self.hdr().cap_seq;
         let res = self
             .send_cmd(GB_WM_CMD_CAPTURE, hwnd, 0, 0, 120)
             .unwrap_or(0);
@@ -278,14 +298,18 @@ impl WmShm {
             return false;
         }
         let h = self.hdr();
-        if h.cap_hwnd != hwnd || h.cap_width == 0 || h.cap_height == 0 {
+        if h.cap_hwnd != hwnd
+            || h.cap_width != expect_w
+            || h.cap_height != expect_h
+            || h.cap_seq == previous
+        {
             return false;
         }
-        let cw = h.cap_width.min(expect_w) as usize;
-        let ch = h.cap_height.min(expect_h) as usize;
+        let cw = expect_w as usize;
+        let ch = expect_h as usize;
         let src_stride = h.cap_stride as usize;
         let dst_stride = expect_w as usize * 4;
-        if src_stride * ch > GB_WM_CAPTURE_CAP {
+        if src_stride < dst_stride || src_stride * ch > GB_WM_CAPTURE_CAP {
             return false;
         }
         let src = unsafe {
@@ -328,7 +352,8 @@ struct RootlessWin {
     configured: bool,
     frame_cb_id: u32,
     frame_pending: bool,
-    frame_sent_at: Instant,
+    frames: Frames,
+    last_capture: Option<Instant>,
     left: i32,
     top: i32,
     width: u32,
@@ -348,15 +373,17 @@ struct RootlessWin {
 }
 
 enum PendingAction {
-    Input(GbInputEvent),
+    Input(u32, GbInputEvent),
     PointerDown {
         surface_id: u32,
+        position: (i32, i32),
         serial: u32,
         time: u32,
         button: u32,
     },
     PointerUp {
         surface_id: u32,
+        position: (i32, i32),
         button: u32,
     },
     ActivateSurface(u32),
@@ -378,9 +405,9 @@ struct RootlessWl {
     registry_id: u32,
     sync_cb_id: u32,
     sync_done: bool,
-    closed: bool,
     fb_width: u32,
     fb_height: u32,
+    keyboard_surface: u32,
     pointer_surface: u32,
     pointer_x: i32,
     pointer_y: i32,
@@ -409,6 +436,9 @@ impl RootlessWl {
         };
         let stream = UnixStream::connect(&sock_path)
             .map_err(|e| format!("connect Wayland socket {}: {e}", sock_path.display()))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .map_err(|e| format!("set Wayland socket timeout: {e}"))?;
         let mut s = Self {
             stream,
             next_id: 2,
@@ -425,9 +455,9 @@ impl RootlessWl {
             registry_id: 0,
             sync_cb_id: 0,
             sync_done: false,
-            closed: false,
             fb_width: fb_w.max(1),
             fb_height: fb_h.max(1),
+            keyboard_surface: 0,
             pointer_surface: 0,
             pointer_x: 0,
             pointer_y: 0,
@@ -460,40 +490,6 @@ impl RootlessWl {
         id
     }
 
-    fn send_raw(&self, words: &[u32], fd: Option<c_int>) -> Result<(), String> {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
-        let mut iov = IoVec {
-            iov_base: bytes.as_ptr() as *mut c_void,
-            iov_len: bytes.len(),
-        };
-        let mut cmsg_buf = [0u8; 24];
-        let (ctrl_ptr, ctrl_len) = if let Some(pass_fd) = fd {
-            let cmsg_len: usize = CMSG_HDR_LEN + 4;
-            cmsg_buf[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
-            cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
-            cmsg_buf[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
-            cmsg_buf[16..20].copy_from_slice(&pass_fd.to_ne_bytes());
-            (cmsg_buf.as_mut_ptr() as *mut c_void, cmsg_buf.len())
-        } else {
-            (ptr::null_mut(), 0)
-        };
-        let hdr = MsgHdr {
-            msg_name: ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: ctrl_ptr,
-            msg_controllen: ctrl_len,
-            msg_flags: 0,
-        };
-        let n = unsafe { sendmsg(self.stream.as_raw_fd(), &hdr, MSG_NOSIGNAL) };
-        if n < 0 {
-            return Err(format!("wayland sendmsg: {}", io::Error::last_os_error()));
-        }
-        Ok(())
-    }
-
     fn send_msg(
         &self,
         obj: u32,
@@ -506,7 +502,7 @@ impl RootlessWl {
         words.push(obj);
         words.push(((byte_len as u32) << 16) | u32::from(opcode));
         words.extend_from_slice(payload);
-        self.send_raw(&words, fd)
+        send_wayland(&self.stream, &words, fd)
     }
 
     fn push_str(out: &mut Vec<u32>, s: &str) {
@@ -550,83 +546,15 @@ impl RootlessWl {
         self.sync_cb_id = cb;
         self.sync_done = false;
         self.send_msg(WL_DISPLAY_ID, 0, &[cb], None)?;
-        while !self.sync_done && !self.closed {
-            self.poll_and_dispatch(2000)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.sync_done {
+            self.poll_and_dispatch(remaining_ms(deadline)?)?;
         }
         Ok(())
     }
 
     fn poll_and_dispatch(&mut self, timeout_ms: c_int) -> Result<(), String> {
-        let mut pfd = PollFd {
-            fd: self.stream.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        let r = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if r < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
-            }
-            return Err(format!("wayland poll: {err}"));
-        }
-        if r == 0 || (pfd.revents & POLLIN) == 0 {
-            return Ok(());
-        }
-
-        let mut tmp = [0u8; 8192];
-        let mut iov = IoVec {
-            iov_base: tmp.as_mut_ptr() as *mut c_void,
-            iov_len: tmp.len(),
-        };
-        let mut ctrl = [0u8; 128];
-        let mut hdr = MsgHdr {
-            msg_name: ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: ctrl.as_mut_ptr() as *mut c_void,
-            msg_controllen: ctrl.len(),
-            msg_flags: 0,
-        };
-        let n = unsafe { recvmsg(self.stream.as_raw_fd(), &mut hdr, 0) };
-        if n < 0 {
-            return Err(format!("wayland recvmsg: {}", io::Error::last_os_error()));
-        }
-        if n == 0 {
-            self.closed = true;
-            return Ok(());
-        }
-        if hdr.msg_controllen >= CMSG_HDR_LEN {
-            let mut coff = 0usize;
-            while coff + CMSG_HDR_LEN <= hdr.msg_controllen {
-                let cmsg_len =
-                    usize::from_ne_bytes(ctrl[coff..coff + 8].try_into().unwrap_or([0; 8]));
-                let level =
-                    c_int::from_ne_bytes(ctrl[coff + 8..coff + 12].try_into().unwrap_or([0; 4]));
-                let ty =
-                    c_int::from_ne_bytes(ctrl[coff + 12..coff + 16].try_into().unwrap_or([0; 4]));
-                if cmsg_len < CMSG_HDR_LEN || coff + cmsg_len > hdr.msg_controllen {
-                    break;
-                }
-                if level == SOL_SOCKET && ty == SCM_RIGHTS {
-                    let mut foff = coff + CMSG_HDR_LEN;
-                    while foff + 4 <= coff + cmsg_len {
-                        let fd =
-                            c_int::from_ne_bytes(ctrl[foff..foff + 4].try_into().unwrap_or([0; 4]));
-                        if fd >= 0 {
-                            unsafe {
-                                close(fd);
-                            }
-                        }
-                        foff += 4;
-                    }
-                }
-                coff += (cmsg_len + 7) & !7;
-            }
-        }
-        self.rx_buf.extend_from_slice(&tmp[..n as usize]);
-
+        read_wayland(&self.stream, &mut self.rx_buf, timeout_ms)?;
         let mut offset = 0usize;
         while self.rx_buf.len().saturating_sub(offset) >= 8 {
             let sender = u32::from_ne_bytes(self.rx_buf[offset..offset + 4].try_into().unwrap());
@@ -634,7 +562,10 @@ impl RootlessWl {
                 u32::from_ne_bytes(self.rx_buf[offset + 4..offset + 8].try_into().unwrap());
             let msg_size = (size_op >> 16) as usize;
             let opcode = (size_op & 0xffff) as u16;
-            if msg_size < 8 || offset + msg_size > self.rx_buf.len() {
+            if msg_size < 8 || !msg_size.is_multiple_of(4) {
+                return Err("invalid Wayland event length".into());
+            }
+            if offset + msg_size > self.rx_buf.len() {
                 break;
             }
             let payload = self.rx_buf[offset + 8..offset + msg_size].to_vec();
@@ -647,6 +578,23 @@ impl RootlessWl {
         Ok(())
     }
 
+    fn inject(
+        &self,
+        fb: &MappedFb,
+        events: &mut Events<'_>,
+        surface: u32,
+        ev: GbInputEvent,
+    ) -> Result<(), String> {
+        if let Some(win) = self
+            .surface_to_hwnd
+            .get(&surface)
+            .and_then(|hwnd| self.windows.get(hwnd))
+        {
+            fb.inject_input(ev, &win.frames, events)?;
+        }
+        Ok(())
+    }
+
     fn pointer_to_win32_abs(
         &self,
         surface_id: u32,
@@ -655,8 +603,8 @@ impl RootlessWl {
     ) -> Option<(i32, i32, i32, i32)> {
         let hwnd = *self.surface_to_hwnd.get(&surface_id)?;
         let win = self.windows.get(&hwnd)?;
-        let wx = win.left + sx;
-        let wy = win.top + sy;
+        let wx = win.left.saturating_add(sx);
+        let wy = win.top.saturating_add(sy);
         let max_x = (self.fb_width.saturating_sub(1)).max(1) as i64;
         let max_y = (self.fb_height.saturating_sub(1)).max(1) as i64;
         let dx = (wx.clamp(0, max_x as i32) as i64 * 65535 / max_x) as i32;
@@ -668,13 +616,16 @@ impl RootlessWl {
         if let Some((_, _, dx, dy)) =
             self.pointer_to_win32_abs(self.pointer_surface, self.pointer_x, self.pointer_y)
         {
-            self.actions.push(PendingAction::Input(GbInputEvent {
-                kind: GB_INPUT_KIND_MOUSE,
-                flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                dx,
-                dy,
-                ..Default::default()
-            }));
+            self.actions.push(PendingAction::Input(
+                self.pointer_surface,
+                GbInputEvent {
+                    kind: GB_INPUT_KIND_MOUSE,
+                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                    dx,
+                    dy,
+                    ..Default::default()
+                },
+            ));
         }
     }
 
@@ -691,15 +642,18 @@ impl RootlessWl {
                 .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
             self.pending_axis_y = 0;
             if delta != 0 {
-                self.actions.push(PendingAction::Input(GbInputEvent {
-                    kind: GB_INPUT_KIND_MOUSE,
-                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                    button_flags: GB_MOUSE_WHEEL,
-                    button_data: delta,
-                    dx,
-                    dy,
-                    ..Default::default()
-                }));
+                self.actions.push(PendingAction::Input(
+                    self.pointer_surface,
+                    GbInputEvent {
+                        kind: GB_INPUT_KIND_MOUSE,
+                        flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                        button_flags: GB_MOUSE_WHEEL,
+                        button_data: delta,
+                        dx,
+                        dy,
+                        ..Default::default()
+                    },
+                ));
             }
         }
         if self.pending_axis_x != 0 {
@@ -707,15 +661,18 @@ impl RootlessWl {
                 .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
             self.pending_axis_x = 0;
             if delta != 0 {
-                self.actions.push(PendingAction::Input(GbInputEvent {
-                    kind: GB_INPUT_KIND_MOUSE,
-                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                    button_flags: GB_MOUSE_HWHEEL,
-                    button_data: delta,
-                    dx,
-                    dy,
-                    ..Default::default()
-                }));
+                self.actions.push(PendingAction::Input(
+                    self.pointer_surface,
+                    GbInputEvent {
+                        kind: GB_INPUT_KIND_MOUSE,
+                        flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                        button_flags: GB_MOUSE_HWHEEL,
+                        button_data: delta,
+                        dx,
+                        dy,
+                        ..Default::default()
+                    },
+                ));
             }
         }
     }
@@ -850,6 +807,7 @@ impl RootlessWl {
 
         if let Some(hwnd) = self.frame_cb_to_hwnd.remove(&sender) {
             if opcode == 0
+                && payload.len() == 4
                 && let Some(w) = self.windows.get_mut(&hwnd)
                 && w.frame_cb_id == sender
             {
@@ -919,6 +877,7 @@ impl RootlessWl {
                     if pressed {
                         self.actions.push(PendingAction::PointerDown {
                             surface_id: self.pointer_surface,
+                            position: (self.pointer_x, self.pointer_y),
                             serial,
                             time,
                             button: btn,
@@ -926,6 +885,7 @@ impl RootlessWl {
                     } else {
                         self.actions.push(PendingAction::PointerUp {
                             surface_id: self.pointer_surface,
+                            position: (self.pointer_x, self.pointer_y),
                             button: btn,
                         });
                     }
@@ -953,9 +913,13 @@ impl RootlessWl {
                 1 if payload.len() >= 8 => {
                     // wl_keyboard::enter(serial, surface, keys)
                     let surf = Self::read_u32(payload, 4).unwrap_or(0);
+                    self.keyboard_surface = surf;
                     if surf != 0 {
                         self.actions.push(PendingAction::ActivateSurface(surf));
                     }
+                }
+                2 if Self::read_u32(payload, 4) == Some(self.keyboard_surface) => {
+                    self.keyboard_surface = 0;
                 }
                 3 if payload.len() >= 16 => {
                     // wl_keyboard::key(serial, time, key_evdev, state)
@@ -970,12 +934,15 @@ impl RootlessWl {
                         if is_e0 {
                             flags |= GB_KEY_E0;
                         }
-                        self.actions.push(PendingAction::Input(GbInputEvent {
-                            kind: GB_INPUT_KIND_KEYBOARD,
-                            flags,
-                            make_code,
-                            ..Default::default()
-                        }));
+                        self.actions.push(PendingAction::Input(
+                            self.keyboard_surface,
+                            GbInputEvent {
+                                kind: GB_INPUT_KIND_KEYBOARD,
+                                flags,
+                                make_code,
+                                ..Default::default()
+                            },
+                        ));
                     }
                 }
                 _ => {}
@@ -1013,16 +980,17 @@ impl RootlessWl {
         Ok([s0, s1])
     }
 
-    fn destroy_slots(&mut self, slots: &[ShmSlot; 2]) {
+    fn destroy_slots(&mut self, slots: &[ShmSlot; 2]) -> Result<(), String> {
         for slot in slots {
             if slot.buffer_id != 0 {
                 self.buf_to_hwnd.remove(&slot.buffer_id);
-                let _ = self.send_msg(slot.buffer_id, 0, &[], None);
+                self.send_msg(slot.buffer_id, 0, &[], None)?;
             }
             if slot.pool_id != 0 {
-                let _ = self.send_msg(slot.pool_id, 1, &[], None);
+                self.send_msg(slot.pool_id, 1, &[], None)?;
             }
         }
+        Ok(())
     }
 
     fn create_window(&mut self, info: &WinInfo, w: u32, h: u32) -> Result<(), String> {
@@ -1136,7 +1104,8 @@ impl RootlessWl {
             configured: false,
             frame_cb_id: 0,
             frame_pending: false,
-            frame_sent_at: Instant::now(),
+            frames: Frames::default(),
+            last_capture: None,
             left: info.left,
             top: info.top,
             width: w,
@@ -1166,9 +1135,9 @@ impl RootlessWl {
         Ok(())
     }
 
-    fn destroy_window(&mut self, hwnd: u64) {
+    fn destroy_window(&mut self, hwnd: u64) -> Result<(), String> {
         let Some(win) = self.windows.remove(&hwnd) else {
-            return;
+            return Ok(());
         };
         self.surface_to_hwnd.remove(&win.surface_id);
         self.xdg_surf_to_hwnd.remove(&win.xdg_surface_id);
@@ -1181,36 +1150,36 @@ impl RootlessWl {
         if win.frame_cb_id != 0 {
             self.frame_cb_to_hwnd.remove(&win.frame_cb_id);
         }
+        if self.keyboard_surface == win.surface_id {
+            self.keyboard_surface = 0;
+        }
         if self.pointer_surface == win.surface_id {
             self.pointer_surface = 0;
         }
-        self.destroy_slots(&win.slots);
+        self.destroy_slots(&win.slots)?;
         if win.deco_id != 0 {
-            let _ = self.send_msg(win.deco_id, 0, &[], None);
+            self.send_msg(win.deco_id, 0, &[], None)?;
         }
         if win.xdg_popup_id != 0 {
-            let _ = self.send_msg(win.xdg_popup_id, 0, &[], None);
+            self.send_msg(win.xdg_popup_id, 0, &[], None)?;
         }
         if win.xdg_toplevel_id != 0 {
-            let _ = self.send_msg(win.xdg_toplevel_id, 0, &[], None);
+            self.send_msg(win.xdg_toplevel_id, 0, &[], None)?;
         }
-        let _ = self.send_msg(win.xdg_surface_id, 0, &[], None);
-        let _ = self.send_msg(win.surface_id, 0, &[], None);
+        self.send_msg(win.xdg_surface_id, 0, &[], None)?;
+        self.send_msg(win.surface_id, 0, &[], None)
     }
 
-    fn present_window(&mut self, hwnd: u64) -> Result<bool, String> {
+    fn present_window(&mut self, hwnd: u64, events: &Events<'_>) -> Result<(), String> {
         let (surf_id, xdg_surf_id, w, h, buf_id) = {
             let Some(win) = self.windows.get_mut(&hwnd) else {
-                return Ok(false);
+                return Ok(());
             };
-            if !win.configured || !win.dirty {
-                return Ok(false);
-            }
-            if win.frame_pending && win.frame_sent_at.elapsed() < Duration::from_millis(400) {
-                return Ok(false);
+            if !win.configured || !win.dirty || win.frame_pending || win.was_iconic {
+                return Ok(());
             }
             let Some(slot) = win.slots.iter_mut().find(|s| !s.busy) else {
-                return Ok(false);
+                return Ok(());
             };
             slot.as_mut_slice().copy_from_slice(&win.back_pixels);
             slot.busy = true;
@@ -1239,10 +1208,10 @@ impl RootlessWl {
         if let Some(win) = self.windows.get_mut(&hwnd) {
             win.frame_cb_id = cb;
             win.frame_pending = true;
-            win.frame_sent_at = Instant::now();
+            win.frames.submit(events, &win.back_pixels, w as usize * 4);
         }
         self.frame_cb_to_hwnd.insert(cb, hwnd);
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -1276,8 +1245,15 @@ fn hittest_to_xdg_resize_edge(ht: i32) -> Option<u32> {
     }
 }
 
-/// Blit unoccluded pixels of `rect` from the kernel `cdd.dll` framebuffer into `dst`.
-/// Returns `true` if any pixel changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Blit {
+    changed: bool,
+    visible_pixels: u64,
+    nonzero_pixels: u64,
+}
+
+/// Copy only exposed spans. Merge overlapping occluders per scanline so the
+/// evidence and the pixels handed to Wayland use exactly the same clipping.
 fn blit_unoccluded(
     dst: &mut [u8],
     fb_src: &[u8],
@@ -1286,92 +1262,136 @@ fn blit_unoccluded(
     fb_stride: usize,
     rect: (i32, i32, u32, u32),
     occluders: &[(i32, i32, i32, i32)],
-) -> bool {
-    let (wl, wt, ww, wh) = rect;
-    let dst_stride = (ww as usize) * 4;
-    let mut changed = false;
-
-    for row in 0..(wh as i32) {
-        let sy = wt + row;
-        if sy < 0 || sy >= fb_h {
-            continue;
+) -> Blit {
+    let (left, top, width, height) = rect;
+    let mut result = Blit::default();
+    let x0 = left.max(0);
+    let x1 = left.saturating_add_unsigned(width).min(fb_w);
+    if x1 <= x0 {
+        return result;
+    }
+    let mut blocked = Vec::with_capacity(occluders.len());
+    for y in top.max(0)..top.saturating_add_unsigned(height).min(fb_h) {
+        blocked.clear();
+        for &(l, t, r, b) in occluders {
+            if y >= t && y < b && r > x0 && l < x1 && r > l {
+                blocked.push((l.max(x0), r.min(x1)));
+            }
         }
-        let fb_row_off = (sy as usize) * fb_stride;
-        let dst_row_off = (row as usize) * dst_stride;
-
-        if occluders.is_empty() {
-            let x0 = (-wl).max(0);
-            let x1 = (ww as i32).min(fb_w - wl);
-            if x1 <= x0 {
-                continue;
-            }
-            for col in x0..x1 {
-                let s = fb_row_off + ((wl + col) as usize) * 4;
-                let d = dst_row_off + (col as usize) * 4;
-                let px = [fb_src[s], fb_src[s + 1], fb_src[s + 2], 0xff];
-                if dst[d..d + 4] != px {
-                    dst[d..d + 4].copy_from_slice(&px);
-                    changed = true;
+        blocked.sort_unstable();
+        let mut x = x0;
+        for (end, next) in blocked.iter().copied().chain([(x1, x1)]) {
+            if end > x {
+                let len = (end - x) as usize * 4;
+                let src = y as usize * fb_stride + x as usize * 4;
+                let out = ((y - top) as usize * width as usize + (x - left) as usize) * 4;
+                result.visible_pixels += (end - x) as u64;
+                for (d, s) in dst[out..out + len]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(fb_src[src..src + len].as_chunks::<4>().0)
+                {
+                    let px = [s[0], s[1], s[2], 0xff];
+                    result.nonzero_pixels += u64::from(px[0] | px[1] | px[2] != 0);
+                    if *d != px {
+                        *d = px;
+                        result.changed = true;
+                    }
                 }
             }
-        } else {
-            // Collect x-intervals covered by occluders on this scanline.
-            for col in 0..(ww as i32) {
-                let sx = wl + col;
-                if sx < 0 || sx >= fb_w {
-                    continue;
-                }
-                let occluded = occluders
-                    .iter()
-                    .any(|&(ol, ot, or, ob)| sx >= ol && sx < or && sy >= ot && sy < ob);
-                if occluded {
-                    continue;
-                }
-                let s = fb_row_off + (sx as usize) * 4;
-                let d = dst_row_off + (col as usize) * 4;
-                let px = [fb_src[s], fb_src[s + 1], fb_src[s + 2], 0xff];
-                if dst[d..d + 4] != px {
-                    dst[d..d + 4].copy_from_slice(&px);
-                    changed = true;
-                }
-            }
+            x = x.max(next);
         }
     }
-    changed
+    result
 }
 
-pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Result<(), String> {
+impl WinInfo {
+    fn valid(&self, fb_w: i32, fb_h: i32) -> bool {
+        self.hwnd != 0
+            && self.pid != 0
+            && (self.flags & GB_WM_FLAG_ICONIC != 0
+                || (self.right > self.left
+                    && self.bottom > self.top
+                    && self.right > 0
+                    && self.bottom > 0
+                    && self.left < fb_w
+                    && self.top < fb_h))
+    }
+}
+
+pub fn run_seamless(
+    fb: &MappedFb,
+    mut wm: WmShm,
+    fps: u32,
+    once: bool,
+    events: &mut Events<'_>,
+) -> Result<(), String> {
     let mut wl = RootlessWl::connect(fb.info.width, fb.info.height)?;
     let frame_ms = (1000 / fps).max(1) as c_int;
-    let mut presented_total = 0u64;
+    let fb_w = fb.info.width as i32;
+    let fb_h = fb.info.height as i32;
+    fb.check_live()?;
+    events.record(
+        "connected",
+        format_args!(r#""publisher_pid":{}"#, wm.publisher_pid),
+    )?;
 
-    while !wl.closed {
-        let Some(snap) = wm.read_snapshot() else {
+    loop {
+        let snap = wm.next_snapshot()?;
+        if events.check(fb, wm.publisher_pid, once)? {
+            break;
+        }
+        let Some(mut snap) = snap else {
             wl.poll_and_dispatch(frame_ms)?;
             continue;
         };
+        let mut seen = HashSet::new();
+        snap.windows
+            .retain(|info| info.valid(fb_w, fb_h) && seen.insert(info.hwnd));
+
+        // Retire stale surfaces before routing queued input. The next owner
+        // of a recycled HWND must never inherit another process's buffers.
+        let mut stale: Vec<_> = wl
+            .windows
+            .iter()
+            .filter_map(|(&hwnd, w)| {
+                (!snap
+                    .windows
+                    .iter()
+                    .any(|s| s.hwnd == hwnd && s.pid == w.pid))
+                .then_some((w.surface_id, hwnd, w.pid))
+            })
+            .collect();
+        stale.sort_unstable();
+        for (_, hwnd, pid) in stale.into_iter().rev() {
+            wl.destroy_window(hwnd)?;
+            events.record(
+                "window_removed",
+                format_args!(r#""pid":{pid},"hwnd":{hwnd}"#),
+            )?;
+        }
 
         // 1. Drain Wayland input & window-management actions.
         let actions = std::mem::take(&mut wl.actions);
         for act in actions {
             match act {
-                PendingAction::Input(ev) => fb.inject_input(ev),
+                PendingAction::Input(surface, ev) => wl.inject(fb, events, surface, ev)?,
                 PendingAction::ActivateSurface(surf) => {
                     if let Some(&hwnd) = wl.surface_to_hwnd.get(&surf)
                         && hwnd != snap.foreground_hwnd
                     {
-                        wm.activate(hwnd);
+                        wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0)?;
                     }
                 }
                 PendingAction::PointerDown {
                     surface_id,
+                    position: (x, y),
                     serial,
                     time,
                     button,
                 } => {
-                    if let Some((wx, wy, dx, dy)) =
-                        wl.pointer_to_win32_abs(surface_id, wl.pointer_x, wl.pointer_y)
-                    {
+                    if let Some((wx, wy, dx, dy)) = wl.pointer_to_win32_abs(surface_id, x, y) {
                         let mut handled_by_wm = false;
                         if button == 0x110
                             && let Some(&hwnd) = wl.surface_to_hwnd.get(&surface_id)
@@ -1380,23 +1400,22 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                             let tl_id = win.xdg_toplevel_id;
                             let is_popup = win.is_popup;
                             if hwnd != snap.foreground_hwnd && !is_popup {
-                                wm.activate(hwnd);
+                                wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0)?;
                             }
                             if !is_popup && tl_id != 0 && wl.seat_id != 0 {
-                                let ht = wm.nchittest(hwnd, wx, wy);
+                                let ht = wm.command(GB_WM_CMD_NCHITTEST, hwnd, wx, wy)?;
                                 if ht == HTCAPTION {
                                     let (last_h, last_t) = wl.last_caption_click;
                                     let is_dbl = last_h == hwnd && time.wrapping_sub(last_t) <= 400;
                                     wl.last_caption_click = (hwnd, time);
                                     if !is_dbl {
                                         // xdg_toplevel::move(seat, serial)
-                                        let _ = wl.send_msg(tl_id, 5, &[wl.seat_id, serial], None);
+                                        wl.send_msg(tl_id, 5, &[wl.seat_id, serial], None)?;
                                         handled_by_wm = true;
                                     }
                                 } else if let Some(edge) = hittest_to_xdg_resize_edge(ht) {
                                     // xdg_toplevel::resize(seat, serial, edges)
-                                    let _ =
-                                        wl.send_msg(tl_id, 6, &[wl.seat_id, serial, edge], None);
+                                    wl.send_msg(tl_id, 6, &[wl.seat_id, serial, edge], None)?;
                                     handled_by_wm = true;
                                 }
                             }
@@ -1404,32 +1423,44 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                         if !handled_by_wm {
                             let bf = button_to_flag(button, true);
                             if bf != 0 {
-                                fb.inject_input(GbInputEvent {
+                                wl.inject(
+                                    fb,
+                                    events,
+                                    surface_id,
+                                    GbInputEvent {
+                                        kind: GB_INPUT_KIND_MOUSE,
+                                        flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
+                                        button_flags: bf,
+                                        dx,
+                                        dy,
+                                        ..Default::default()
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                }
+                PendingAction::PointerUp {
+                    surface_id,
+                    position: (x, y),
+                    button,
+                } => {
+                    if let Some((_, _, dx, dy)) = wl.pointer_to_win32_abs(surface_id, x, y) {
+                        let bf = button_to_flag(button, false);
+                        if bf != 0 {
+                            wl.inject(
+                                fb,
+                                events,
+                                surface_id,
+                                GbInputEvent {
                                     kind: GB_INPUT_KIND_MOUSE,
                                     flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
                                     button_flags: bf,
                                     dx,
                                     dy,
                                     ..Default::default()
-                                });
-                            }
-                        }
-                    }
-                }
-                PendingAction::PointerUp { surface_id, button } => {
-                    if let Some((_, _, dx, dy)) =
-                        wl.pointer_to_win32_abs(surface_id, wl.pointer_x, wl.pointer_y)
-                    {
-                        let bf = button_to_flag(button, false);
-                        if bf != 0 {
-                            fb.inject_input(GbInputEvent {
-                                kind: GB_INPUT_KIND_MOUSE,
-                                flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                                button_flags: bf,
-                                dx,
-                                dy,
-                                ..Default::default()
-                            });
+                                },
+                            )?;
                         }
                     }
                 }
@@ -1449,39 +1480,22 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                 )
             };
             if let Some((rw, rh)) = resize {
-                wm.resize(hwnd, rw as i32, rh as i32);
+                wm.command(GB_WM_CMD_RESIZE, hwnd, rw as i32, rh as i32)?;
             }
             if do_close {
-                wm.close(hwnd);
+                wm.command(GB_WM_CMD_CLOSE, hwnd, 0, 0)?;
             }
             if do_restore {
-                wm.restore(hwnd);
+                wm.command(GB_WM_CMD_RESTORE, hwnd, 0, 0)?;
             } else if do_act && hwnd != snap.foreground_hwnd {
-                wm.activate(hwnd);
+                wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0)?;
             }
-        }
-
-        // 3. Reconcile Win32 window list -> Wayland surfaces.
-        let mut live_hwnds: HashSet<u64> = HashSet::new();
-        for info in &snap.windows {
-            live_hwnds.insert(info.hwnd);
-        }
-        let stale: Vec<u64> = wl
-            .windows
-            .keys()
-            .copied()
-            .filter(|h| !live_hwnds.contains(h))
-            .collect();
-        for h in stale {
-            wl.destroy_window(h);
         }
 
         // Create non-popups first so popups find their parent xdg_surface immediately.
         let mut order: Vec<usize> = (0..snap.windows.len()).collect();
         order.sort_by_key(|&idx| usize::from((snap.windows[idx].flags & GB_WM_FLAG_POPUP) != 0));
 
-        let fb_w = fb.info.width as i32;
-        let fb_h = fb.info.height as i32;
         let fb_stride = fb.info.stride as usize;
         let fb_bytes = fb.bytes();
 
@@ -1491,17 +1505,29 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
             if iconic {
                 if let Some(w) = wl.windows.get_mut(&info.hwnd)
                     && !w.was_iconic
-                    && w.xdg_toplevel_id != 0
                 {
                     let tl = w.xdg_toplevel_id;
                     w.was_iconic = true;
-                    let _ = wl.send_msg(tl, 12, &[], None);
+                    w.frames.observe(
+                        events,
+                        View {
+                            pid: info.pid,
+                            hwnd: info.hwnd,
+                            flags: info.flags,
+                            width: w.width,
+                            height: w.height,
+                            ..Default::default()
+                        },
+                    )?;
+                    if tl != 0 {
+                        wl.send_msg(tl, 12, &[], None)?;
+                    }
                 }
                 continue;
             }
 
-            let rw = (info.right - info.left).clamp(1, fb_w) as u32;
-            let rh = (info.bottom - info.top).clamp(1, fb_h) as u32;
+            let rw = info.right.saturating_sub(info.left).clamp(1, fb_w) as u32;
+            let rh = info.bottom.saturating_sub(info.top).clamp(1, fb_h) as u32;
 
             if !wl.windows.contains_key(&info.hwnd) {
                 wl.create_window(info, rw, rh)?;
@@ -1523,7 +1549,7 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                 if need_title {
                     let mut tp = Vec::new();
                     RootlessWl::push_str(&mut tp, &info.title);
-                    let _ = wl.send_msg(tl_id, 2, &tp, None);
+                    wl.send_msg(tl_id, 2, &tp, None)?;
                 }
                 if need_realloc {
                     let new_slots = wl.alloc_slots_for_window(info.hwnd, rw, rh)?;
@@ -1536,7 +1562,7 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                         w.dirty = true;
                         std::mem::replace(&mut w.slots, new_slots)
                     };
-                    wl.destroy_slots(&old_slots);
+                    wl.destroy_slots(&old_slots)?;
                 }
             }
 
@@ -1557,13 +1583,21 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                 let occluders_changed = w.last_occluders != occluders;
                 if !occluders.is_empty()
                     && (!w.has_clean_pixels || occluders_changed)
-                    && wm.capture_into(info.hwnd, &mut w.back_pixels, rw, rh)
+                    && w.last_capture
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
                 {
-                    w.has_clean_pixels = true;
-                    w.dirty = true;
+                    w.last_capture = Some(Instant::now());
+                    if wm.capture_into(info.hwnd, &mut w.back_pixels, rw, rh) {
+                        w.has_clean_pixels = true;
+                        w.dirty = true;
+                    } else {
+                        events.record(
+                            "capture_failed",
+                            format_args!(r#""pid":{},"hwnd":{}"#, info.pid, info.hwnd),
+                        )?;
+                    }
                 }
-                w.last_occluders = occluders.clone();
-                let changed = blit_unoccluded(
+                let blit = blit_unoccluded(
                     &mut w.back_pixels,
                     fb_bytes,
                     fb_w,
@@ -1572,38 +1606,137 @@ pub fn run_seamless(fb: &MappedFb, mut wm: WmShm, fps: u32, once: bool) -> Resul
                     (info.left, info.top, rw, rh),
                     &occluders,
                 );
-                if occluders.is_empty() {
+                if blit.visible_pixels == u64::from(rw) * u64::from(rh) {
                     w.has_clean_pixels = true;
                 }
-                if changed {
-                    w.dirty = true;
-                }
+                w.last_occluders = occluders;
+                w.dirty |= blit.changed;
+                w.dirty |= w.frames.observe(
+                    events,
+                    View {
+                        pid: info.pid,
+                        hwnd: info.hwnd,
+                        flags: info.flags,
+                        width: rw,
+                        height: rh,
+                        visible_pixels: blit.visible_pixels,
+                        nonzero_pixels: blit.nonzero_pixels,
+                    },
+                )?;
             }
         }
 
-        // 4. Present every configured dirty window surface.
-        let present_list: Vec<u64> = wl.windows.keys().copied().collect();
-        for hwnd in present_list {
-            if wl.present_window(hwnd)? {
-                presented_total += 1;
+        let mut visible = 0;
+        for w in wl.windows.values_mut() {
+            if !w.frame_pending && w.frames.complete(events)? {
+                visible += 1;
             }
         }
-
-        if once && presented_total > 0 {
-            wl.roundtrip()?;
-            println!(
-                "presented {} rootless Win32 window(s) on Wayland (frames={presented_total})",
-                wl.windows.len()
-            );
+        if once && visible > 0 {
+            if !events.enabled() {
+                println!("presented {visible} rootless Win32 window(s) on Wayland");
+            }
             break;
+        }
+
+        for info in &snap.windows {
+            wl.present_window(info.hwnd, events)?;
         }
 
         wl.poll_and_dispatch(frame_ms)?;
     }
 
-    let remaining: Vec<u64> = wl.windows.keys().copied().collect();
-    for hwnd in remaining {
-        wl.destroy_window(hwnd);
+    let mut remaining: Vec<_> = wl
+        .windows
+        .iter()
+        .map(|(&hwnd, w)| (w.surface_id, hwnd))
+        .collect();
+    remaining.sort_unstable();
+    for (_, hwnd) in remaining.into_iter().rev() {
+        wl.destroy_window(hwnd)?;
     }
-    Ok(())
+    wl.roundtrip()
+}
+
+#[cfg(test)]
+mod presenter_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_windows_keep_private_pixels_and_count_only_exposed_clipped_area() {
+        // A five-column window begins off-screen. Two overlapping blockers
+        // jointly cover the first three framebuffer columns of its top row.
+        let mut pixels = [0x55; 40];
+        let mut fb = [0x11; 40]; // width 4, one padding pixel per row
+        fb[20..24].fill(0); // a visible black pixel
+        let upper = [(1, 0, 3, 1), (-1, -1, 2, 1)];
+        let rect = (-1, 0, 5, 2);
+        let changed = blit_unoccluded(&mut pixels, &fb, 4, 2, 20, rect, &upper);
+        assert_eq!(
+            changed,
+            Blit {
+                changed: true,
+                visible_pixels: 5,
+                nonzero_pixels: 4
+            }
+        );
+        assert_eq!(&pixels[..16], &[0x55; 16]);
+        assert_eq!(&pixels[16..20], &[0x11, 0x11, 0x11, 0xff]);
+        assert_eq!(&pixels[20..24], &[0x55; 4]);
+        assert_eq!(&pixels[24..28], &[0, 0, 0, 0xff]);
+        fb[..12].fill(0x77);
+        let repeat = blit_unoccluded(&mut pixels, &fb, 4, 2, 20, rect, &upper);
+        assert!(!repeat.changed);
+        let covered = blit_unoccluded(&mut pixels, &fb, 4, 2, 20, rect, &[(0, 0, 4, 2)]);
+        assert_eq!(covered, Blit::default());
+        let revealed = blit_unoccluded(&mut pixels, &fb, 4, 2, 20, rect, &[]);
+        assert_eq!(
+            revealed,
+            Blit {
+                changed: true,
+                visible_pixels: 8,
+                nonzero_pixels: 7
+            }
+        );
+        assert_eq!(&pixels[4..8], &[0x77, 0x77, 0x77, 0xff]);
+    }
+
+    #[test]
+    fn offscreen_and_degenerate_rects_never_read_pixels() {
+        for rect in [(i32::MAX, 0, 8, 8), (0, i32::MIN, 8, 8), (0, 0, 0, 8)] {
+            assert_eq!(
+                blit_unoccluded(&mut [], &[], 4, 4, 16, rect, &[]),
+                Blit::default()
+            );
+        }
+    }
+
+    #[test]
+    fn window_state_rejects_torn_malformed_stalled_or_replaced_publishers() {
+        use std::os::fd::BorrowedFd;
+        let mut slot = ShmSlot::new(GB_WM_SHM_SIZE).unwrap();
+        // SAFETY: slot owns the memfd until the clone operation completes.
+        let fd = unsafe { BorrowedFd::borrow_raw(slot.fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        slot.as_mut_slice()[..4].copy_from_slice(&GB_WM_MAGIC.to_ne_bytes());
+        slot.as_mut_slice()[4..8].copy_from_slice(&GB_WM_VERSION.to_ne_bytes());
+        let mut wm = WmShm::map(File::from(fd)).unwrap();
+        wm.publisher_pid = 12;
+        wm.hdr_mut().agent_pid = 12;
+        wm.hdr_mut().state_seq = 1;
+        assert!(wm.read_snapshot().is_none());
+        wm.hdr_mut().state_seq = 2;
+        wm.hdr_mut().window_count = GB_WM_MAX_WINDOWS as u32 + 1;
+        assert!(wm.read_snapshot().is_none());
+        wm.hdr_mut().window_count = 0;
+        let snapshot = wm.next_snapshot().unwrap().unwrap();
+        assert_eq!((snapshot.publisher_pid, snapshot.seq), (12, 2));
+        wm.last_publish = Instant::now() - Duration::from_secs(3);
+        assert!(wm.next_snapshot().is_err());
+        wm.hdr_mut().state_seq = 4;
+        assert_eq!(wm.next_snapshot().unwrap().unwrap().seq, 4);
+        wm.hdr_mut().agent_pid = 16;
+        assert!(wm.next_snapshot().is_err());
+    }
 }
