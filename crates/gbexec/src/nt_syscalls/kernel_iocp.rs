@@ -4,8 +4,8 @@
 //! Windows itself supplies the thread entry point and processes the work.
 
 use super::{
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_NOT_IMPLEMENTED, deliver_pending_user_apcs, kernel_sync,
-    run_worker_factory_deferred_work,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED,
+    deliver_pending_user_apcs, kernel_sync,
 };
 use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl, kernel_service, kernel_service_call};
 use glassbone_uapi::{
@@ -91,11 +91,6 @@ fn ensure_starter() -> bool {
     guard.is_some()
 }
 
-/// Whether the running kernel exposes the K6b IoCompletion & WorkerFactory services.
-pub fn is_available() -> bool {
-    kernel_service("NtCreateIoCompletion").is_some()
-}
-
 fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
     let id = kernel_service(name)?;
     Some(kernel_service_call(id, args))
@@ -111,98 +106,44 @@ pub fn post_packet(iocp_h: u64, key_ctx: u64, apc_ctx: u64, status: i32, info: u
     call_kernel("NtSetIoCompletion", &args).unwrap_or(STATUS_NOT_IMPLEMENTED)
 }
 
-/// Dispatches Stage K6b IoCompletion, WaitCompletionPacket, and WorkerFactory
-/// system calls to `glassbone.ko`.
+/// Queue membership, grants and deferred sends belong to the kernel. A
+/// signal that interrupts a wait resumes the wait without replaying a send.
 pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
-    if !is_available() {
-        return None;
-    }
     match name {
-        "NtCreateIoCompletion" => call_kernel(name, args),
-        "NtSetIoCompletion" | "NtSetIoCompletionEx" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            call_kernel(name, args)
-        }
-        "NtQueryIoCompletion" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            call_kernel(name, args)
-        }
-        "NtRemoveIoCompletion" | "NtRemoveIoCompletionEx" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            loop {
-                let st = call_kernel(name, args)?;
-                if st == STATUS_KERNEL_APC {
-                    let _ = deliver_pending_user_apcs();
-                    continue;
-                }
-                return Some(st);
-            }
-        }
-        "NtCreateWaitCompletionPacket" => call_kernel(name, args),
-        "NtAssociateWaitCompletionPacket" => {
-            // Only route directly to glassbone.ko when the wait packet, IoCompletion,
-            // AND target object are all real kernel handles; mixed associations with
-            // legacy gbexec named events fall back to gbexec's event_wait_packets
-            // (which still post into the real kernel IoCompletion port via IocpQueue::Kernel).
-            if !kernel_sync::is_kernel_handle(args[0])
-                || !kernel_sync::is_kernel_handle(args[1])
-                || !kernel_sync::is_kernel_handle(args[2])
-            {
-                return None;
-            }
-            call_kernel(name, args)
-        }
-        "NtCancelWaitCompletionPacket" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            // If this kernel wait packet was associated with a legacy gbexec object,
-            // let gbexec's handler cancel it there; otherwise cancel in glassbone.ko.
-            if super::has_legacy_wait_packet_assoc(args[0]) {
-                return None;
-            }
-            call_kernel(name, args)
-        }
+        "NtCreateIoCompletion"
+        | "NtSetIoCompletion"
+        | "NtSetIoCompletionEx"
+        | "NtQueryIoCompletion"
+        | "NtCreateWaitCompletionPacket"
+        | "NtAssociateWaitCompletionPacket"
+        | "NtCancelWaitCompletionPacket"
+        | "NtReleaseWorkerFactoryWorker"
+        | "NtSetInformationWorkerFactory"
+        | "NtQueryInformationWorkerFactory"
+        | "NtWorkerFactoryWorkerReady"
+        | "NtShutdownWorkerFactory" => {}
         "NtCreateWorkerFactory" => {
-            let iocp_h = args[3];
-            if !kernel_sync::is_kernel_handle(iocp_h) {
-                return None;
+            if !kernel_sync::is_kernel_handle(args[3]) {
+                return Some(STATUS_INVALID_HANDLE);
             }
             if !ensure_starter() {
                 return Some(STATUS_INSUFFICIENT_RESOURCES);
             }
-            call_kernel(name, args)
         }
-        "NtReleaseWorkerFactoryWorker"
-        | "NtSetInformationWorkerFactory"
-        | "NtQueryInformationWorkerFactory"
-        | "NtWorkerFactoryWorkerReady"
-        | "NtShutdownWorkerFactory" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            call_kernel(name, args)
-        }
-        "NtWaitForWorkViaWorkerFactory" => {
-            if !kernel_sync::is_kernel_handle(args[0]) {
-                return None;
-            }
-            run_worker_factory_deferred_work(args[4]);
+        "NtRemoveIoCompletion" | "NtRemoveIoCompletionEx" | "NtWaitForWorkViaWorkerFactory" => {
+            let mut wait = *args;
             loop {
-                let st = call_kernel(name, args)?;
-                if st == STATUS_KERNEL_APC {
-                    let _ = deliver_pending_user_apcs();
-                    continue;
+                let status = call_kernel(name, &wait).unwrap_or(STATUS_NOT_IMPLEMENTED);
+                if status != STATUS_KERNEL_APC {
+                    return Some(status);
                 }
-                return Some(st);
+                if name == "NtWaitForWorkViaWorkerFactory" {
+                    wait[4] = 0;
+                }
+                let _ = deliver_pending_user_apcs();
             }
         }
-        _ => None,
+        _ => return None,
     }
+    Some(call_kernel(name, args).unwrap_or(STATUS_NOT_IMPLEMENTED))
 }

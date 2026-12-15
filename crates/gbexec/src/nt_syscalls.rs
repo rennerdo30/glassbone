@@ -12,7 +12,7 @@ use crate::runtime::{
 };
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
     GB_IRP_OP_CLOSE, GB_IRP_OP_CREATE, GB_IRP_OP_IOCTL, GB_IRP_OP_READ, GB_IRP_OP_WRITE,
     GB_SCMD_MAGIC, GB_SCMD_OP_DEVICE_IOCTL, GB_SCMD_OP_LOAD_DRIVER, GB_SCMD_OP_UNLOAD_DRIVER,
@@ -690,33 +690,8 @@ struct IoStatusBlock {
     information: usize,
 }
 
-type LocalIocpQueue = Arc<(Mutex<VecDeque<(u64, u64, i32, usize)>>, Condvar)>;
-
 #[derive(Clone)]
-pub(crate) enum IocpQueue {
-    Kernel(u64),
-    Local(LocalIocpQueue),
-}
-
-struct WorkerFactoryState {
-    iocp: LocalIocpQueue,
-    start_routine: u64,
-    start_param: u64,
-    max_threads: u32,
-    spawned_threads: AtomicU32,
-    pending_releases: AtomicU32,
-    shutdown: AtomicBool,
-}
-
-#[derive(Clone)]
-struct WaitAssoc {
-    pkt_h: u64,
-    iocp: IocpQueue,
-    key_ctx: u64,
-    apc_ctx: u64,
-    status: i32,
-    info: usize,
-}
+struct IocpQueue(u64);
 
 struct TimerState {
     signaled: bool,
@@ -1853,18 +1828,6 @@ enum NtObject {
     Directory,
     NamedDirectory(String),
     SymLink(String),
-    IoCompletion {
-        queue: LocalIocpQueue,
-    },
-    WorkerFactory {
-        wf: Arc<WorkerFactoryState>,
-    },
-    WaitCompletionPacket {
-        target_h: Option<u64>,
-        iocp: Option<IocpQueue>,
-        apc_ctx: u64,
-        associated: bool,
-    },
     NullDev,
     DriverDevice {
         device_name: String,
@@ -1910,9 +1873,6 @@ impl NtObject {
             Self::Token { .. } => "Token",
             Self::Directory | Self::NamedDirectory(_) => "Directory",
             Self::SymLink(_) => "SymbolicLink",
-            Self::IoCompletion { .. } => "IoCompletion",
-            Self::WorkerFactory { .. } => "TpWorkerFactory",
-            Self::WaitCompletionPacket { .. } => "WaitCompletionPacket",
             Self::Thread { .. } => "Thread",
             Self::DebugObject { .. } => "DebugObject",
         }
@@ -1987,21 +1947,6 @@ impl NtObject {
             Self::Directory => Self::Directory,
             Self::NamedDirectory(s) => Self::NamedDirectory(s.clone()),
             Self::SymLink(s) => Self::SymLink(s.clone()),
-            Self::IoCompletion { queue } => Self::IoCompletion {
-                queue: Arc::clone(queue),
-            },
-            Self::WorkerFactory { wf } => Self::WorkerFactory { wf: Arc::clone(wf) },
-            Self::WaitCompletionPacket {
-                target_h,
-                iocp,
-                apc_ctx,
-                associated,
-            } => Self::WaitCompletionPacket {
-                target_h: *target_h,
-                iocp: iocp.clone(),
-                apc_ctx: *apc_ctx,
-                associated: *associated,
-            },
             Self::NullDev => Self::NullDev,
             Self::DriverDevice {
                 device_name,
@@ -2125,8 +2070,6 @@ struct NtState {
     thread_ctx64: HashMap<u32, Vec<u8>>,
     thread_dr: HashMap<u32, [u64; 6]>,
     thread_sync: HashMap<u32, ThreadSyncPair>,
-    event_wait_packets: HashMap<u64, Vec<WaitAssoc>>,
-    iocp_factories: HashMap<usize, Arc<WorkerFactoryState>>,
     file_iocps: HashMap<u64, (IocpQueue, u64)>,
     file_iocp_modes: HashMap<u64, u8>,
     section_paths: HashMap<u64, String>,
@@ -2272,8 +2215,6 @@ impl NtState {
             thread_ctx64: HashMap::new(),
             thread_dr: HashMap::new(),
             thread_sync: HashMap::new(),
-            event_wait_packets: HashMap::new(),
-            iocp_factories: HashMap::new(),
             file_iocps: HashMap::new(),
             file_iocp_modes: HashMap::new(),
             section_paths: HashMap::new(),
@@ -3474,20 +3415,12 @@ fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
-fn fire_wait_packets(h: u64) {
-    let assocs = with_nt(|st| st.event_wait_packets.remove(&h).unwrap_or_default());
-    for a in assocs {
-        post_iocp_and_wake(&a.iocp, (a.key_ctx, a.apc_ctx, a.status, a.info));
-    }
-}
-
 fn signal_nt_event_handle(ev_h: u64) {
     if ev_h == 0 {
         return;
     }
     if kernel_sync::is_kernel_handle(ev_h) {
         kernel_sync::set_event(ev_h);
-        fire_wait_packets(ev_h);
         return;
     }
     let ev_opt = with_nt(|st| match st.handles.get(&ev_h) {
@@ -4465,7 +4398,11 @@ fn nt_set_information_file(args: &[u64; 11]) -> i32 {
         let iocp_q = if port_h == 0 {
             None
         } else {
-            lookup_iocp_handle(port_h)
+            if !kernel_sync::is_kernel_handle(port_h) {
+                write_iosb(iosb, STATUS_INVALID_HANDLE, 0);
+                return STATUS_INVALID_HANDLE;
+            }
+            Some(IocpQueue(port_h))
         };
         with_nt(|st| {
             if port_h == 0 {
@@ -8062,111 +7999,8 @@ fn parse_windows_cmdline(cmdline: &str) -> Vec<String> {
     args
 }
 
-/// `NtWaitForWorkViaWorkerFactory`'s fifth argument, WORKER_FACTORY_DEFERRED_WORK: work the
-/// kernel does for the worker before it waits. ntdll fills it from
-/// `TpCallbackSendAlpcMessageOnCompletion`; rpcrt4 sends its LRPC replies this way, so a
-/// dropped deferred send leaves the RPC client waiting forever.
-fn run_worker_factory_deferred_work(deferred: u64) {
-    const DW_ALPC_SEND_MESSAGE: usize = 0x00;
-    const DW_ALPC_SEND_MESSAGE_PORT: usize = 0x08;
-    const DW_ALPC_SEND_MESSAGE_FLAGS: usize = 0x10;
-    const DW_FLAGS: usize = 0x14;
-    const DW_FLAG_ALPC_SEND: u32 = 0x1;
-    if deferred == 0 {
-        return;
-    }
-    let p = deferred as *const u8;
-    let flags = unsafe { ptr::read_unaligned(p.add(DW_FLAGS) as *const u32) };
-    if flags & DW_FLAG_ALPC_SEND == 0 {
-        return;
-    }
-    let msg = unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE) as *const u64) };
-    let port = unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE_PORT) as *const u64) };
-    let send_flags =
-        unsafe { ptr::read_unaligned(p.add(DW_ALPC_SEND_MESSAGE_FLAGS) as *const u32) };
-    if msg == 0 {
-        return;
-    }
-    let mut a = [0u64; 11];
-    a[0] = port;
-    a[1] = u64::from(send_flags);
-    a[2] = msg;
-    let st = if kernel_alpc::is_available() && kernel_sync::is_kernel_handle(port) {
-        kernel_alpc::send_wait_receive(&a)
-    } else {
-        return;
-    };
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || st != STATUS_SUCCESS {
-        eprintln!(
-            "[gbexec-nt] worker factory deferred ALPC send (port={port:#x}, flags={send_flags:#x}) -> {st:#x}"
-        );
-    }
-}
-
-fn maybe_spawn_wf_worker(wf: &Arc<WorkerFactoryState>) {
-    if wf.shutdown.load(Ordering::Acquire) || wf.start_routine == 0 {
-        return;
-    }
-    let cap = wf.max_threads.clamp(1, 4);
-    let cur = wf.spawned_threads.load(Ordering::Acquire);
-    if cur < cap
-        && wf
-            .spawned_threads
-            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-nt] WorkerFactory spawning TppWorkerThread #{}/{} (start={:#x}, param={:#x})",
-                cur + 1,
-                cap,
-                wf.start_routine,
-                wf.start_param
-            );
-        }
-        let _ = crate::runtime::spawn_win32_thread(wf.start_routine, wf.start_param, false);
-    }
-}
-
-pub(crate) fn lookup_iocp_handle(h: u64) -> Option<IocpQueue> {
-    if kernel_sync::is_kernel_handle(h) {
-        return Some(IocpQueue::Kernel(h));
-    }
-    with_nt(|st| match st.handles.get(&h) {
-        Some(NtObject::IoCompletion { queue }) => Some(IocpQueue::Local(Arc::clone(queue))),
-        _ => None,
-    })
-}
-
-pub(crate) fn has_legacy_wait_packet_assoc(pkt_h: u64) -> bool {
-    with_nt(|st| {
-        st.event_wait_packets
-            .values()
-            .any(|v| v.iter().any(|a| a.pkt_h == pkt_h))
-    })
-}
-
 fn post_iocp_and_wake(iocp: &IocpQueue, pkt: (u64, u64, i32, usize)) {
-    match iocp {
-        IocpQueue::Kernel(h) => {
-            let _ = kernel_iocp::post_packet(*h, pkt.0, pkt.1, pkt.2, pkt.3);
-        }
-        IocpQueue::Local(q) => {
-            {
-                let (lock, cvar) = &**q;
-                if let Ok(mut guard) = lock.lock() {
-                    guard.push_back(pkt);
-                    cvar.notify_one();
-                }
-            }
-            let key = Arc::as_ptr(q) as usize;
-            let wf_opt = with_nt(|st| st.iocp_factories.get(&key).cloned());
-            if let Some(wf) = wf_opt {
-                maybe_spawn_wf_worker(&wf);
-            }
-        }
-    }
+    let _ = kernel_iocp::post_packet(iocp.0, pkt.0, pkt.1, pkt.2, pkt.3);
 }
 
 /// Dispatch any trapped Windows NT `syscall` by its dynamically scanned `ntdll.dll` export name.
@@ -9555,16 +9389,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             // without touching any unrelated FDs.
             IocpAsyncReactor::global().cancel_handle(h, None, false);
             let existed = with_nt(|st| {
-                if let Some(NtObject::WaitCompletionPacket {
-                    target_h: Some(th), ..
-                }) = st.handles.get(&h)
-                {
-                    let th = *th;
-                    if let Some(vec) = st.event_wait_packets.get_mut(&th) {
-                        vec.retain(|a| a.pkt_h != h);
-                    }
-                }
-                st.event_wait_packets.remove(&h);
                 st.file_iocps.remove(&h);
                 st.file_iocp_modes.remove(&h);
                 st.pipe_modes.remove(&h);
@@ -10152,20 +9976,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtDelayExecution"
             if kernel_sync::routes(name, args) =>
         {
-            let st = kernel_sync::call(name, args);
-            if st >= 0
-                && matches!(
-                    name,
-                    "NtSetEvent"
-                        | "NtPulseEvent"
-                        | "NtReleaseSemaphore"
-                        | "NtReleaseMutant"
-                        | "NtSignalAndWaitForSingleObject"
-                )
-            {
-                fire_wait_packets(args[0]);
-            }
-            st
+            kernel_sync::call(name, args)
         }
         "NtCreateEvent" => {
             let out_h = args[0] as *mut u64;
@@ -10317,7 +10128,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let h = args[0];
             ensure_remote_handle_imported(h);
             let prev = args[1] as *mut i32;
-            let (assocs, dbwin_ptr, shm_ptr) = with_nt(|st| {
+            let (dbwin_ptr, shm_ptr) = with_nt(|st| {
                 let dbp = if st.dbwin_data_ready_h != 0 && h == st.dbwin_data_ready_h {
                     st.dbwin_buf
                 } else {
@@ -10336,11 +10147,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         cvar.notify_all();
                     }
                 }
-                (
-                    st.event_wait_packets.remove(&h).unwrap_or_default(),
-                    dbp,
-                    sp,
-                )
+                (dbp, sp)
             });
             if shm_ptr != 0 {
                 shm_event_set(shm_ptr);
@@ -10349,9 +10156,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 let msg =
                     unsafe { crate::runtime::read_ansi_cstr((dbwin_ptr + 4) as *const u8, 4000) };
                 let _ = writeln!(std::io::stderr(), "[OutputDebugString] {}", msg.trim_end());
-            }
-            for a in assocs {
-                post_iocp_and_wake(&a.iocp, (a.key_ctx, a.apc_ctx, a.status, a.info));
             }
             STATUS_SUCCESS
         }
@@ -10603,126 +10407,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 nt_wait_for_multiple_objects(&fwd)
             }
         }
-        "NtCreateIoCompletion" => {
-            let out_h = args[0] as *mut u64;
-            let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
-            let h = alloc_handle(NtObject::IoCompletion { queue });
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
-        "NtSetIoCompletion" => {
-            let h = args[0];
-            let key_ctx = args[1];
-            let apc_ctx = args[2];
-            let st_val = args[3] as i32;
-            let info = args[4] as usize;
-            let q_opt = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
-                _ => None,
-            });
-            if let Some(q) = q_opt {
-                post_iocp_and_wake(&IocpQueue::Local(q), (key_ctx, apc_ctx, st_val, info));
-            }
-            STATUS_SUCCESS
-        }
-        "NtRemoveIoCompletion" => {
-            let h = args[0];
-            let out_key = args[1] as *mut u64;
-            let out_apc = args[2] as *mut u64;
-            let iosb = args[3] as *mut IoStatusBlock;
-            let timeout = read_timeout_ms(args[4]);
-            let q_opt = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
-                _ => None,
-            });
-            let Some(q) = q_opt else {
-                return STATUS_INVALID_HANDLE;
-            };
-            let (lock, cvar) = &*q;
-            let mut guard = lock.lock().unwrap();
-            let deadline = timeout.map(|d| Instant::now() + d);
-            while guard.is_empty() {
-                if let Some(dl) = deadline {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return STATUS_TIMEOUT;
-                    }
-                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
-                    guard = g;
-                } else {
-                    guard = cvar.wait(guard).unwrap();
-                }
-            }
-            if let Some((k, a, st_v, inf)) = guard.pop_front() {
-                if !out_key.is_null() {
-                    unsafe { *out_key = k };
-                }
-                if !out_apc.is_null() {
-                    unsafe { *out_apc = a };
-                }
-                write_iosb(iosb, st_v, inf);
-            }
-            STATUS_SUCCESS
-        }
-        "NtRemoveIoCompletionEx" => {
-            let h = args[0];
-            let out_arr = args[1] as *mut u8;
-            let count = (args[2] as u32).max(1) as usize;
-            let out_num = args[3] as *mut u32;
-            let timeout = read_timeout_ms(args[4]);
-            let q_opt = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::IoCompletion { queue }) => Some(Arc::clone(queue)),
-                _ => None,
-            });
-            let Some(q) = q_opt else {
-                return STATUS_INVALID_HANDLE;
-            };
-            let (lock, cvar) = &*q;
-            let mut guard = lock.lock().unwrap();
-            let deadline = timeout.map(|d| Instant::now() + d);
-            while guard.is_empty() {
-                if let Some(dl) = deadline {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        if !out_num.is_null() {
-                            unsafe { *out_num = 0 };
-                        }
-                        return STATUS_TIMEOUT;
-                    }
-                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
-                    guard = g;
-                } else {
-                    guard = cvar.wait(guard).unwrap();
-                }
-            }
-            let mut n = 0usize;
-            while n < count
-                && let Some((k, a, st_v, inf)) = guard.pop_front()
-            {
-                if !out_arr.is_null() {
-                    let entry = unsafe { out_arr.add(n * 32) };
-                    unsafe {
-                        ptr::write_bytes(entry, 0, 32);
-                        ptr::copy_nonoverlapping(k.to_le_bytes().as_ptr(), entry, 8);
-                        ptr::copy_nonoverlapping(a.to_le_bytes().as_ptr(), entry.add(8), 8);
-                        ptr::copy_nonoverlapping(st_v.to_le_bytes().as_ptr(), entry.add(16), 4);
-                        ptr::copy_nonoverlapping(
-                            (inf as u64).to_le_bytes().as_ptr(),
-                            entry.add(24),
-                            8,
-                        );
-                    }
-                }
-                n += 1;
-            }
-            if !out_num.is_null() {
-                unsafe { *out_num = n as u32 };
-            }
-            STATUS_SUCCESS
-        }
-
         // ---- Registry ----
         "NtOpenKey"
         | "NtOpenKeyEx"
@@ -11999,282 +11683,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let svc_path = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
             unload_driver_by_service_path(&svc_path)
         }
-        "NtCreateWaitCompletionPacket" => {
-            let out_h = args[0] as *mut u64;
-            let h = alloc_handle(NtObject::WaitCompletionPacket {
-                target_h: None,
-                iocp: None,
-                apc_ctx: 0,
-                associated: false,
-            });
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
-        "NtAssociateWaitCompletionPacket" => {
-            let pkt_h = args[0];
-            let iocp_h = args[1];
-            let target_h = args[2];
-            let key_ctx = args[3];
-            let apc_ctx = args[4];
-            let io_st = args[5] as i32;
-            let io_inf = args[6] as usize;
-            let out_sig = args[7] as *mut u8;
-            let kernel_sig =
-                kernel_sync::is_kernel_handle(target_h) && kernel_sync::try_wait_single(target_h);
-            let iocp_resolved = lookup_iocp_handle(iocp_h);
-            let (iocp_opt, already_sig) = with_nt(|st| {
-                let iocp = iocp_resolved.clone();
-                let signaled = kernel_sig
-                    || match st.handles.get(&target_h) {
-                        Some(NtObject::Event {
-                            state,
-                            manual_reset,
-                            shm_ptr,
-                        }) => {
-                            if *shm_ptr != 0 {
-                                if shm_event_is_set(*shm_ptr) {
-                                    if !*manual_reset {
-                                        shm_event_reset(*shm_ptr);
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else if let Ok(mut g) = state.0.lock() {
-                                if *g {
-                                    if !*manual_reset {
-                                        *g = false;
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    };
-                if let Some(NtObject::WaitCompletionPacket {
-                    target_h: t,
-                    iocp: pi,
-                    apc_ctx: pa,
-                    associated,
-                }) = st.handles.get_mut(&pkt_h)
-                {
-                    *t = Some(target_h);
-                    *pi = iocp.clone();
-                    *pa = apc_ctx;
-                    *associated = true;
-                }
-                if !signaled && let Some(ref q) = iocp {
-                    st.event_wait_packets
-                        .entry(target_h)
-                        .or_default()
-                        .push(WaitAssoc {
-                            pkt_h,
-                            iocp: q.clone(),
-                            key_ctx,
-                            apc_ctx,
-                            status: io_st,
-                            info: io_inf,
-                        });
-                }
-                (iocp, signaled)
-            });
-            if !out_sig.is_null() {
-                unsafe { *out_sig = u8::from(already_sig) };
-            }
-            if already_sig && let Some(q) = iocp_opt {
-                post_iocp_and_wake(&q, (key_ctx, apc_ctx, io_st, io_inf));
-            }
-            STATUS_SUCCESS
-        }
-        "NtCancelWaitCompletionPacket" => {
-            let pkt_h = args[0];
-            let remove_sig = (args[1] & 0xFF) != 0;
-            let (was_assoc, removed_pending_wait, iocp_opt, apc) = with_nt(|st| {
-                let (tgt, iocp, apc, was_assoc) = match st.handles.get_mut(&pkt_h) {
-                    Some(NtObject::WaitCompletionPacket {
-                        target_h,
-                        iocp,
-                        apc_ctx,
-                        associated,
-                    }) => {
-                        let wa = *associated;
-                        *associated = false;
-                        (target_h.take(), iocp.take(), *apc_ctx, wa)
-                    }
-                    _ => (None, None, 0, false),
-                };
-                let mut removed_wait = false;
-                if let Some(th) = tgt
-                    && let Some(vec) = st.event_wait_packets.get_mut(&th)
-                {
-                    let before = vec.len();
-                    vec.retain(|a| a.pkt_h != pkt_h);
-                    removed_wait = vec.len() < before;
-                } else {
-                    for vec in st.event_wait_packets.values_mut() {
-                        let before = vec.len();
-                        vec.retain(|a| a.pkt_h != pkt_h);
-                        if vec.len() < before {
-                            removed_wait = true;
-                        }
-                    }
-                }
-                (was_assoc || removed_wait, removed_wait, iocp, apc)
-            });
-            if !was_assoc {
-                return 0xC000_0120u32 as i32; // STATUS_CANCELLED (not associated)
-            }
-            if removed_pending_wait {
-                return STATUS_SUCCESS;
-            }
-            if remove_sig
-                && let Some(IocpQueue::Local(q)) = iocp_opt
-                && let Ok(mut guard) = q.0.lock()
-                && let Some(pos) = guard.iter().position(|(_, a, _, _)| *a == apc)
-            {
-                guard.remove(pos);
-                return STATUS_SUCCESS;
-            }
-            // Packet was already popped by a worker thread — tell ntdll!TppWait to wait
-            // before freeing the TP_WAIT object!
-            0x0000_0103 // STATUS_PENDING
-        }
-        "NtCreateWorkerFactory" => {
-            let out_h = args[0] as *mut u64;
-            let iocp_h = args[3];
-            let start_routine = args[5];
-            let start_param = args[6];
-            let max_threads = (args[7] as u32).max(4);
-            let iocp = with_nt(|st| match st.handles.get(&iocp_h) {
-                Some(NtObject::IoCompletion { queue }) => Arc::clone(queue),
-                _ => Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
-            });
-            let wf = Arc::new(WorkerFactoryState {
-                iocp: Arc::clone(&iocp),
-                start_routine,
-                start_param,
-                max_threads,
-                spawned_threads: AtomicU32::new(0),
-                pending_releases: AtomicU32::new(0),
-                shutdown: AtomicBool::new(false),
-            });
-            with_nt(|st| {
-                st.iocp_factories
-                    .insert(Arc::as_ptr(&iocp) as usize, Arc::clone(&wf));
-            });
-            let h = alloc_handle(NtObject::WorkerFactory { wf });
-            if !out_h.is_null() {
-                unsafe { *out_h = h };
-            }
-            STATUS_SUCCESS
-        }
-        "NtReleaseWorkerFactoryWorker" => {
-            let wf_h = args[0];
-            let wf_opt = with_nt(|st| match st.handles.get(&wf_h) {
-                Some(NtObject::WorkerFactory { wf }) => Some(Arc::clone(wf)),
-                _ => None,
-            });
-            if let Some(wf) = wf_opt {
-                wf.pending_releases.fetch_add(1, Ordering::AcqRel);
-                let (lock, cvar) = &*wf.iocp;
-                if let Ok(_g) = lock.lock() {
-                    cvar.notify_one();
-                }
-                maybe_spawn_wf_worker(&wf);
-            }
-            STATUS_SUCCESS
-        }
-        "NtWaitForWorkViaWorkerFactory" => {
-            let wf_h = args[0];
-            let out_pkts = args[1] as *mut u8;
-            let max_cnt = (args[2] as u32).max(1) as usize;
-            let out_ret = args[3] as *mut u32;
-            let wf_opt = with_nt(|st| match st.handles.get(&wf_h) {
-                Some(NtObject::WorkerFactory { wf }) => Some(Arc::clone(wf)),
-                _ => None,
-            });
-            let Some(wf) = wf_opt else {
-                return STATUS_INVALID_HANDLE;
-            };
-            run_worker_factory_deferred_work(args[4]);
-            let (lock, cvar) = &*wf.iocp;
-            let mut guard = lock.lock().unwrap();
-            loop {
-                if wf.shutdown.load(Ordering::Acquire) {
-                    if !out_ret.is_null() {
-                        unsafe { *out_ret = 0 };
-                    }
-                    return STATUS_TIMEOUT;
-                }
-                if !guard.is_empty() {
-                    let mut n = 0usize;
-                    while n < max_cnt
-                        && let Some((k, a, st_v, inf)) = guard.pop_front()
-                    {
-                        if !out_pkts.is_null() {
-                            let entry = unsafe { out_pkts.add(n * 32) };
-                            unsafe {
-                                ptr::write_bytes(entry, 0, 32);
-                                ptr::copy_nonoverlapping(k.to_le_bytes().as_ptr(), entry, 8);
-                                ptr::copy_nonoverlapping(a.to_le_bytes().as_ptr(), entry.add(8), 8);
-                                ptr::copy_nonoverlapping(
-                                    st_v.to_le_bytes().as_ptr(),
-                                    entry.add(16),
-                                    4,
-                                );
-                                ptr::copy_nonoverlapping(
-                                    (inf as u64).to_le_bytes().as_ptr(),
-                                    entry.add(24),
-                                    8,
-                                );
-                            }
-                        }
-                        n += 1;
-                    }
-                    if !out_ret.is_null() {
-                        unsafe { *out_ret = n as u32 };
-                    }
-                    return STATUS_SUCCESS;
-                }
-                if wf.pending_releases.load(Ordering::Acquire) > 0 {
-                    wf.pending_releases.fetch_sub(1, Ordering::AcqRel);
-                    // Return 1 zeroed mini-packet (KeyContext == 0) so TppWorkerThread
-                    // jumps to its user-mode TP_POOL task queue drain path.
-                    if !out_pkts.is_null() {
-                        unsafe { ptr::write_bytes(out_pkts, 0, 32) };
-                    }
-                    if !out_ret.is_null() {
-                        unsafe { *out_ret = 1 };
-                    }
-                    return STATUS_SUCCESS;
-                }
-                let (g, _) = cvar
-                    .wait_timeout(guard, Duration::from_millis(250))
-                    .unwrap();
-                guard = g;
-            }
-        }
-        "NtShutdownWorkerFactory" => {
-            let wf_h = args[0];
-            let wf_opt = with_nt(|st| match st.handles.get(&wf_h) {
-                Some(NtObject::WorkerFactory { wf }) => Some(Arc::clone(wf)),
-                _ => None,
-            });
-            if let Some(wf) = wf_opt {
-                wf.shutdown.store(true, Ordering::Release);
-                let (lock, cvar) = &*wf.iocp;
-                if let Ok(_g) = lock.lock() {
-                    cvar.notify_all();
-                }
-            }
-            STATUS_SUCCESS
-        }
         "NtCreateTimer" => {
             let out_h = args[0] as *mut u64;
             let timer_type = args[3] as u32; // 0 = NotificationTimer (manual), 1 = SynchronizationTimer (auto)
@@ -12477,22 +11885,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtSetInformationWorkerFactory" => {
-            let wf_h = args[0];
-            let class = args[1] as u32;
-            let info = args[2] as *const u32;
-            if class == 4 && !info.is_null() && unsafe { *info } > 0 {
-                let wf_opt = with_nt(|st| match st.handles.get(&wf_h) {
-                    Some(NtObject::WorkerFactory { wf }) => Some(Arc::clone(wf)),
-                    _ => None,
-                });
-                if let Some(wf) = wf_opt {
-                    maybe_spawn_wf_worker(&wf);
-                }
-            }
-            STATUS_SUCCESS
-        }
-        "NtWorkerFactoryWorkerReady" | "NtQueryInformationWorkerFactory" => STATUS_SUCCESS,
         "NtSetThreadExecutionState" => {
             let new_flags = args[0] as u32;
             let prev_ptr = args[1] as *mut u32;
@@ -12586,12 +11978,10 @@ pub fn set_event(h: u64) -> bool {
         return false;
     }
     if kernel_sync::is_kernel_handle(h) {
-        let ok = kernel_sync::set_event(h);
-        fire_wait_packets(h);
-        return ok;
+        return kernel_sync::set_event(h);
     }
     ensure_remote_handle_imported(h);
-    let (found, assocs, shm_ptr) = with_nt(|st| {
+    let (found, shm_ptr) = with_nt(|st| {
         let mut ok = false;
         let mut sp = 0usize;
         if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&h) {
@@ -12603,13 +11993,10 @@ pub fn set_event(h: u64) -> bool {
                 cvar.notify_all();
             }
         }
-        (ok, st.event_wait_packets.remove(&h).unwrap_or_default(), sp)
+        (ok, sp)
     });
     if shm_ptr != 0 {
         shm_event_set(shm_ptr);
-    }
-    for a in assocs {
-        post_iocp_and_wake(&a.iocp, (a.key_ctx, a.apc_ctx, a.status, a.info));
     }
     found
 }

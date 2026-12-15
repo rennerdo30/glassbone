@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <linux/types.h>
@@ -202,6 +203,105 @@ static void *wf_worker_fn(void *arg)
 	return NULL;
 }
 
+struct deferred_work {
+	uint64_t message, port;
+	uint32_t send_flags, flags;
+};
+
+struct deferred_message {
+	uint16_t data, total, type, offset;
+	uint64_t pid, tid;
+	uint32_t id, reserved;
+	uint64_t view, cookie;
+};
+
+_Static_assert(sizeof(struct deferred_work) == 24, "deferred work ABI");
+_Static_assert(sizeof(struct deferred_message) == 48, "datagram ABI");
+
+static void test_deferred(uint64_t iocp)
+{
+	const int32_t create = svc_lookup("NtCreateWorkerFactory");
+	const int32_t wait = svc_lookup("NtWaitForWorkViaWorkerFactory");
+	const int32_t post = svc_lookup("NtSetIoCompletion");
+	const int32_t swr = svc_lookup("NtAlpcSendWaitReceivePort");
+	const int32_t query = svc_lookup("NtQueryIoCompletion");
+	const int32_t poll = svc_lookup("NtWaitForSingleObject");
+	const int32_t denied = (int32_t)0xc0000022, access_fault = (int32_t)0xc0000005;
+	uint64_t wf = 0, limited = 0, port = 0, length;
+	struct deferred_message tx = { .data = 8, .total = sizeof(tx), .type = 3, .cookie = 0x73656e64 }, rx = {};
+	struct deferred_work work = { .message = (uintptr_t)&tx, .send_flags = 0x10000, .flags = 1 };
+	struct iocp_entry out = {};
+	uint32_t count = 0, depth = 0;
+	int64_t zero = 0;
+	int32_t st;
+	void *guard;
+
+	st = svc_call(svc_lookup("NtAlpcCreatePort"), (uintptr_t)&port, 0, 0, 0, 0, 0, 0, 0);
+	CHECK(!st && port, "create private port for worker deferred work");
+	work.port = port;
+	st = svc_call(create, (uintptr_t)&wf, 0x1f00ff, 0, iocp, UINT64_MAX, 0x140001000, 0, 1);
+	CHECK(!st && wf, "create granted factory for deferred work");
+	st = svc_call(create, (uintptr_t)&limited, 8, 0, iocp, UINT64_MAX, 0x140001000, 0, 1);
+	CHECK(!st && limited, "create query-only factory");
+	if (!port || !wf || !limited)
+		goto done;
+	st = svc_call(wait, limited, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)&work, 0, 0, 0);
+	CHECK(st == denied && !count, "no deferred work without WORKER_FACTORY_WAIT");
+	st = svc_call(wait, 0, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)&work, 0, 0, 0);
+	CHECK(st == (int32_t)0xc0000008 && !count, "invalid factory cannot post a message");
+	CHECK(svc_call(poll, port, 0, (uintptr_t)&zero, 0, 0, 0, 0, 0) == STATUS_TIMEOUT,
+	      "access failures do not reach the port");
+	guard = mmap(NULL, 4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	CHECK(guard != MAP_FAILED, "inaccessible work record");
+	if (guard == MAP_FAILED)
+		goto done;
+	CHECK(!svc_call(post, iocp, 0xd1, 0xd2, 0, 0xd3, 0, 0, 0), "prequeue first work item");
+	st = svc_call(wait, wf, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)guard, 0, 0, 0);
+	CHECK(st == access_fault && !count, "faulting deferred record does not take a queue item");
+	st = svc_call(query, iocp, 0, (uintptr_t)&depth, sizeof(depth), 0, 0, 0, 0);
+	CHECK(!st && depth == 1, "bad deferred work preserves queue depth");
+	if (!depth)
+		svc_call(post, iocp, 0xd1, 0xd2, 0, 0xd3, 0, 0, 0);
+	work.message = (uintptr_t)guard;
+	st = svc_call(wait, wf, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)&work, 0, 0, 0);
+	CHECK(st == access_fault && !count, "faulting nested send does not consume work");
+	work.message = (uintptr_t)&tx;
+	work.send_flags = 0x20000;
+	st = svc_call(wait, wf, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)&work, 0, 0, 0);
+	CHECK(st == (int32_t)0xc000000d && !count, "synchronous request is not a deferred send");
+	work.send_flags = 0x10000;
+	st = svc_call(query, iocp, 0, (uintptr_t)&depth, sizeof(depth), 0, 0, 0, 0);
+	CHECK(!st && depth == 1, "malformed sends preserve queue depth");
+	if (!depth)
+		svc_call(post, iocp, 0xd1, 0xd2, 0, 0xd3, 0, 0, 0);
+	work.flags = 0;
+	work.message = (uintptr_t)guard;
+	st = svc_call(wait, wf, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)&work, 0, 0, 0);
+	CHECK(!st && count == 1 && out.key == 0xd1 && out.info == 0xd3, "no send flag ignores stale message");
+	munmap(guard, 4096);
+	CHECK(svc_call(poll, port, 0, (uintptr_t)&zero, 0, 0, 0, 0, 0) == STATUS_TIMEOUT,
+	      "inactive send leaves the listener idle");
+	work.flags = 1;
+	work.message = (uintptr_t)&tx;
+	for (unsigned int i = 1; i <= 2; ++i) {
+		tx.cookie++;
+		count = 0;
+		CHECK(!svc_call(post, iocp, 0xd2 + i, 0xd4, 0, 1, 0, 0, 0), "prequeue distinct work");
+		st = svc_call(wait, wf, (uintptr_t)&out, 1, (uintptr_t)&count, (uintptr_t)&work, 0, 0, 0);
+		CHECK(!st && count == 1 && out.key == 0xd2 + i, "worker receives original completion");
+		length = sizeof(rx);
+		st = svc_call(swr, port, 0, 0, 0, (uintptr_t)&rx, (uintptr_t)&length, 0, (uintptr_t)&zero);
+		CHECK(!st && length == sizeof(rx) && rx.cookie == tx.cookie && rx.data == sizeof(tx.cookie),
+		      "successful wait sends the matching ALPC datagram");
+		CHECK(svc_call(poll, port, 0, (uintptr_t)&zero, 0, 0, 0, 0, 0) == STATUS_TIMEOUT,
+		      "deferred send enqueued only once");
+	}
+done:
+	if (limited) close_handle(limited);
+	if (wf) close_handle(wf);
+	if (port) close_handle(port);
+}
+
 int main(void)
 {
 	int32_t s_iocp_create, s_iocp_set, s_iocp_rm, s_iocp_rm_ex, s_iocp_q;
@@ -210,6 +310,7 @@ int main(void)
 	int32_t s_ev_create, s_ev_set, s_tmr_create, s_tmr_set, s_q_obj;
 	int32_t s_wait_one, s_alpc_create, s_alpc_swr;
 
+	alarm(16);
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
 		perror("open /dev/glassbone");
@@ -539,6 +640,7 @@ int main(void)
 		close_handle(alpc_h);
 	}
 
+	test_deferred(iocp_h);
 	close_handle(iocp_h);
 	close(g_fd);
 	printf("iocp_services: %d passed, %d failed\n", g_pass, g_fail);

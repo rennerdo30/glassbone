@@ -94,6 +94,18 @@ bool     gb_ob_find_handle_for_object(PEPROCESS process, PVOID object, POBJECT_T
 				      ULONG match_attrs, ACCESS_MASK match_access,
 				      PHANDLE out_handle);
 bool     gb_ob_is_kernel_handle(HANDLE handle);
+
+/* An Nt service must never select the system handle table for a caller. */
+static inline NTSTATUS gb_ob_reference_user_granted(HANDLE h, POBJECT_TYPE type,
+							ACCESS_MASK required, PVOID *object)
+{
+	if (gb_ob_is_kernel_handle(h)) {
+		*object = NULL;
+		return STATUS_INVALID_HANDLE;
+	}
+	return gb_ob_reference_granted(h, type, required, object);
+}
+
 /* The object of the entries gbexec owns (objects it still implements, docs/KERNEL.md) */
 bool     gb_ob_is_gbexec_object(PVOID object);
 

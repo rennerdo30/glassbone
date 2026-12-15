@@ -958,7 +958,7 @@ NTSTATUS gb_svc_NtSetIoCompletion(const u64 *a)
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
+	st = gb_ob_reference_user_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_iocp_post(obj, a[1], a[2], (NTSTATUS)(u32)a[3], a[4]);
@@ -973,7 +973,7 @@ NTSTATUS gb_svc_NtSetIoCompletionEx(const u64 *a)
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
+	st = gb_ob_reference_user_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_iocp_post(obj, a[2], a[3], (NTSTATUS)(u32)a[4], a[5]);
@@ -1002,7 +1002,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a)
 		timeout = &to_val;
 	}
 
-	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
+	st = gb_ob_reference_user_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
@@ -1070,7 +1070,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 		timeout = &to_val;
 	}
 
-	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
+	st = gb_ob_reference_user_granted(h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
@@ -1143,7 +1143,7 @@ NTSTATUS gb_svc_NtQueryIoCompletion(const u64 *a)
 
 	if (info_class != 0)
 		return STATUS_INVALID_INFO_CLASS;
-	st = gb_ob_reference_granted(h, gb_io_completion_type, GB_IOCP_QUERY_STATE, &obj);
+	st = gb_ob_reference_user_granted(h, gb_io_completion_type, GB_IOCP_QUERY_STATE, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	iocp = obj;
@@ -1227,15 +1227,15 @@ NTSTATUS gb_svc_NtAssociateWaitCompletionPacket(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
+	st = gb_ob_reference_user_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_ob_reference_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
+	st = gb_ob_reference_user_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(wp_obj);
 		return st;
 	}
-	st = gb_ob_reference_granted(target_h, NULL, 0x00100000U /* SYNCHRONIZE */, &target_obj);
+	st = gb_ob_reference_user_granted(target_h, NULL, 0x00100000U /* SYNCHRONIZE */, &target_obj);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(iocp_obj);
 		gb_ob_dereference(wp_obj);
@@ -1295,7 +1295,7 @@ NTSTATUS gb_svc_NtCancelWaitCompletionPacket(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
+	st = gb_ob_reference_user_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wp = wp_obj;
@@ -1382,7 +1382,7 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 	if (a[4] != U64_MAX && a[4] != U32_MAX) {
 		PVOID process = NULL;
 
-		st = gb_ob_reference_granted((HANDLE)(uintptr_t)a[4], gb_ps_process_type,
+		st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)a[4], gb_ps_process_type,
 					     2U /* PROCESS_CREATE_THREAD */, &process);
 		if (!NT_SUCCESS(st))
 			return st;
@@ -1400,7 +1400,7 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
 	}
 
-	st = gb_ob_reference_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
+	st = gb_ob_reference_user_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
 	if (!NT_SUCCESS(st))
 		return st;
 
@@ -1452,7 +1452,7 @@ NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_RELEASE_WORKER, &obj);
+	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_RELEASE_WORKER, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1481,7 +1481,7 @@ NTSTATUS gb_svc_NtShutdownWorkerFactory(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_SHUTDOWN, &obj);
+	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_SHUTDOWN, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1517,7 +1517,7 @@ NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_QUERY_INFORMATION, &obj);
+	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_QUERY_INFORMATION, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1572,7 +1572,7 @@ NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_SET_INFORMATION, &obj);
+	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_SET_INFORMATION, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1679,7 +1679,7 @@ NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a)
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_READY_WORKER, &obj);
+	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_READY_WORKER, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	gb_ob_dereference(obj);
@@ -1690,6 +1690,46 @@ static bool gb_wf_has_work(struct gb_wf_obj *wf, struct gb_iocp_obj *iocp)
 {
 	return READ_ONCE(wf->shutdown) || READ_ONCE(iocp->depth) > 0 ||
 	       READ_ONCE(wf->pending_releases) > 0;
+}
+
+/* x64 WORKER_FACTORY_DEFERRED_WORK. The caller still owns both the
+ * descriptor and the message. Capture with the same user-mode checks as
+ * NtAlpcSendWaitReceivePort, after acquiring the factory wait grant.
+ */
+struct gb_wf_deferred_work {
+	u64 message;
+	u64 port;
+	u32 send_flags;
+	u32 flags;
+};
+
+static_assert(sizeof(struct gb_wf_deferred_work) == 24);
+
+static NTSTATUS gb_wf_defer(u64 address)
+{
+	struct gb_wf_deferred_work work;
+	u64 send[11] = {};
+	NTSTATUS st;
+
+	if (!address)
+		return STATUS_SUCCESS;
+	if (copy_from_user(&work, (void __user *)(uintptr_t)address, sizeof(work)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!(work.flags & 1U))
+		return STATUS_SUCCESS;
+	/* A deferred send cannot start a synchronous request/reply wait. */
+	if (!work.message || (work.send_flags & 0x00020000U))
+		return STATUS_INVALID_PARAMETER;
+	send[0] = work.port;
+	send[1] = work.send_flags;
+	send[2] = work.message;
+	st = gb_svc_NtAlpcSendWaitReceivePort(send);
+	/* A departing client can disconnect or retract its request while
+	 * a callback runs. The worker can still service the next packet.
+	 */
+	if ((u32)st == 0xc0000037U || (u32)st == 0xc000021fU)
+		return STATUS_SUCCESS;
+	return st;
 }
 
 /*
@@ -1716,7 +1756,7 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 	if (count > 256)
 		count = 256;
 
-	st = gb_ob_reference_granted(wf_h, gb_wf_type, GB_WF_WAIT, &obj);
+	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_WAIT, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
@@ -1733,6 +1773,10 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 			return STATUS_NO_MEMORY;
 		}
 	}
+
+	st = gb_wf_defer(a[4]);
+	if (st != STATUS_SUCCESS)
+		goto out;
 
 	spin_lock_irqsave(&wf->lock, flags);
 	wf->waiting_workers++;
@@ -1804,6 +1848,7 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 	}
 
+out:
 	if (entries != stack_entries)
 		kfree(entries);
 	gb_ob_dereference(obj);

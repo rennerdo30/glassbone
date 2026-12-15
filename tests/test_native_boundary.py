@@ -139,8 +139,18 @@ class Architecture(unittest.TestCase):
     def test_kernel_queues_are_the_only_source_of_native_worker_starts(self):
         iocp = (EXEC / "nt_syscalls/kernel_iocp.rs").read_text(encoding="utf-8")
         alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
-        for old in ("WfSpawnRegistry", "maybe_spawn_for_iocp", "maybe_spawn_for_wf"):
-            self.assertNotIn(old, iocp + alpc)
+        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
+        for old in ("WfSpawnRegistry", "maybe_spawn_for_iocp", "maybe_spawn_for_wf",
+                    "LocalIocpQueue", "WorkerFactoryState", "maybe_spawn_wf_worker",
+                    "event_wait_packets", "run_worker_factory_deferred_work"):
+            self.assertNotIn(old, nt + iocp + alpc)
+        self.assertNotRegex(nt, r'"Nt\w*(?:IoCompletion|WaitCompletionPacket|WorkerFactory)\w*"\s*=>')
+        kernel = (ROOT / "kernel/nt_iocp.c").read_text(encoding="utf-8")
+        wait = kernel.split("NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(", 1)[1]
+        self.assertLess(wait.index("gb_ob_reference_user_granted("), wait.index("gb_wf_defer(a[4])"))
+        self.assertLess(wait.index("gb_wf_defer(a[4])"), wait.index("gb_iocp_pop_batch("))
+        self.assertIn("gb_svc_NtAlpcSendWaitReceivePort(send)", kernel)
+        self.assertIn("wait[4] = 0", iocp)
         self.assertIn("worker_start(GB_WORKER_WAIT, 0)", iocp)
         self.assertIn("worker_start(GB_WORKER_JOIN, ticket)", iocp)
         self.assertIn("worker_start(GB_WORKER_DROP, req.ticket)", iocp)
