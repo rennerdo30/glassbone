@@ -512,7 +512,7 @@ def query_scm(args, session, launcher, kmsg, deadline):
     group = session.stable[0]
     before = session.active(0)
     session.scm = None
-    command_line = [args.gbexec, "--sysroot", args.sysroot, "--trace", args.scm_probe]
+    command_line = [args.gbexec, "--sysroot", args.sysroot, "--trace", "--detached", args.scm_probe]
     child = subprocess.Popen(command_line, cwd=args.sysroot, env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     session.attempts.append(child.pid)

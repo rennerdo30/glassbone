@@ -1789,7 +1789,6 @@ enum NtObject {
         apc_ctx: u64,
         associated: bool,
     },
-    DeviceApi,
     NullDev,
     DriverDevice {
         device_name: String,
@@ -1826,7 +1825,6 @@ impl NtObject {
     fn type_name(&self) -> &'static str {
         match self {
             Self::File { .. }
-            | Self::DeviceApi
             | Self::NullDev
             | Self::DriverDevice { .. }
             | Self::NamedPipeRoot { .. }
@@ -1933,7 +1931,6 @@ impl NtObject {
                 apc_ctx: *apc_ctx,
                 associated: *associated,
             },
-            Self::DeviceApi => Self::DeviceApi,
             Self::NullDev => Self::NullDev,
             Self::DriverDevice {
                 device_name,
@@ -2948,42 +2945,6 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
     {
         let _ = writeln!(std::io::stderr(), "[gbexec-dev] open('{raw_name}')");
     }
-    if raw_name.eq_ignore_ascii_case("\\Device\\ConDrv")
-        || raw_name
-            .to_ascii_lowercase()
-            .starts_with("\\device\\condrv\\")
-        || raw_name.eq_ignore_ascii_case("CONOUT$")
-        || raw_name.eq_ignore_ascii_case("CONIN$")
-        || matches_std_handle(root_h, GB_STD_OUTPUT_HANDLE)
-        || matches_std_handle(root_h, GB_STD_INPUT_HANDLE)
-        || matches_std_handle(root_h, GB_STD_ERROR_HANDLE)
-    {
-        let con_h = if raw_name.to_ascii_lowercase().contains("input")
-            || raw_name.eq_ignore_ascii_case("CONIN$")
-        {
-            GB_STD_INPUT_HANDLE
-        } else {
-            GB_STD_OUTPUT_HANDLE
-        };
-        if !out_handle.is_null() {
-            unsafe { *out_handle = con_h };
-        }
-        write_iosb(iosb, STATUS_SUCCESS, 1);
-        return STATUS_SUCCESS;
-    }
-
-    if raw_name
-        .to_ascii_lowercase()
-        .starts_with("\\device\\deviceapi")
-    {
-        let h = alloc_handle(NtObject::DeviceApi);
-        if !out_handle.is_null() {
-            unsafe { *out_handle = h };
-        }
-        write_iosb(iosb, STATUS_SUCCESS, 1);
-        return STATUS_SUCCESS;
-    }
-
     if raw_name.eq_ignore_ascii_case("\\Device\\Null") || raw_name.eq_ignore_ascii_case("NUL") {
         let h = alloc_handle(NtObject::NullDev);
         if !out_handle.is_null() {
@@ -10265,37 +10226,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     signal_nt_event_handle(ev_h);
                 }
                 return st_v;
-            }
-            let is_devapi = with_nt(|st| matches!(st.handles.get(&h), Some(NtObject::DeviceApi)));
-            if is_devapi {
-                // \Device\DeviceApi\CMApi (cfgmgr32.dll / setupapi.dll):
-                // Reply buffer header: +0x00 cbSize (u32), +0x04 NTSTATUS.
-                // Returning STATUS_NO_MORE_ENTRIES / STATUS_NOT_FOUND cleanly ends
-                // CM_Enumerate_Classes instead of looping 2^32 times on ERROR_NOT_SUPPORTED.
-                if !out_buf.is_null() && out_len >= 8 {
-                    unsafe {
-                        ptr::write_bytes(out_buf, 0, out_len);
-                        ptr::copy_nonoverlapping(
-                            (out_len as u32).to_le_bytes().as_ptr(),
-                            out_buf,
-                            4,
-                        );
-                        let reply_status: u32 = if ioctl_code == 0x0047_080B {
-                            0x8000_001A // STATUS_NO_MORE_ENTRIES -> CR_NO_SUCH_VALUE
-                        } else {
-                            0xC000_0225 // STATUS_NOT_FOUND -> CR_NO_SUCH_VALUE
-                        };
-                        ptr::copy_nonoverlapping(
-                            reply_status.to_le_bytes().as_ptr(),
-                            out_buf.add(4),
-                            4,
-                        );
-                    }
-                    write_iosb(iosb, STATUS_SUCCESS, out_len);
-                    return STATUS_SUCCESS;
-                }
-                write_iosb(iosb, STATUS_NO_MORE_ENTRIES, 0);
-                return STATUS_NO_MORE_ENTRIES;
             }
             if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 eprintln!(

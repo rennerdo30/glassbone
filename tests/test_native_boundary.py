@@ -9,6 +9,8 @@ EXEC = ROOT / "crates/gbexec/src"
 # Reject known substitution mechanisms in production, including alternate loaders.
 # The checks are a regression net. Behavioral tests exercise the actual call sites.
 RULES = {
+    "fabricated device": r"(?:NtObject|Self)::(?:DeviceApi|ConDrv)|\\{1,2}device\\{1,2}condrv",
+    "PID-based remote allocation": r"(?:crate::)?remote_vm::|/dev/shm/gb_(?:arena|rvm)_",
     "local security driver": r"(?:NtObject|Self)::(?:KsecDD|CngDevice)|cng_BCrypt|cng_exports|parse_ksec_cng|IOCTL_KSEC_ENCRYPT_MEMORY",
     "selectable emulation": r"allow[_-]stubs|glassbone_(?:no_bridge|legacy_gui_bridge)",
     "in-memory DLL rewrite": r"diag_break|GLASSBONE_BREAK|patch_(?:mapped|wow64|dll|pe_|imports|exports)|is_bridge_dll|resolve_bridge_target",
@@ -38,6 +40,8 @@ class Architecture(unittest.TestCase):
     def test_detector(self):
         for sample in (
             'let x = "--allow-stubs";', 'env::var("GLASSBONE_LEGACY_GUI_BRIDGE")',
+            "alloc_handle(NtObject::DeviceApi)", r'open("\\Device\\ConDrv\\Server")',
+            "crate::remote_vm::alloc(pid, size)", 'file("/dev/shm/gb_arena_{pid}")',
             "alloc_handle(NtObject::KsecDD);", "Self::CngDevice",
             'cmd.env("GLASSBONE_START_SUSPENDED", "1")', 'impersonate_alpc_client(args);',
             'let id = PS_ATTRIBUTE_SECURITY_CAPABILITIES_NUMBER;', 'env::var("GLASSBONE_WIN_ENV_FILE")',

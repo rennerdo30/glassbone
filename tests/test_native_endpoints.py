@@ -60,7 +60,7 @@ class Endpoints(unittest.TestCase):
         for constraint in ("IPAddressDeny=any", "IPAddressAllow=localhost",
                            "RuntimeMaxSec=8", "TimeoutStopSec=2", "LimitCORE=0"):
             self.assertIn(constraint, argv)
-        self.assertEqual(argv[-5:], [str(args.gbexec), "--sysroot", str(args.sysroot), "--trace",
+        self.assertEqual(argv[-6:], [str(args.gbexec), "--sysroot", str(args.sysroot), "--trace", "--detached",
                                     str(directory / "winsock_echo.exe")])
 
     def test_private_trace_retention_is_opt_in(self):

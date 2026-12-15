@@ -11,10 +11,14 @@ typedef uint64_t handle;
 typedef uint32_t status;
 struct string { uint16_t length, capacity; wchar_t *text; };
 struct params {
-	uint8_t prefix[0x28];
-	handle out;
+	uint8_t prefix[0x10];
+	handle console;
+	uint8_t console_flags_and_padding[8];
+	handle input, out;
 	uint8_t reserved[0x30];
 	struct string image, command;
+	uint8_t window[0x24];
+	uint32_t window_flags, show;
 };
 struct peb {
 	uint8_t prefix[0x10];
@@ -253,7 +257,7 @@ void NtProcessStartup(struct peb *peb)
 {
 	static wchar_t path[512] = L"\\??\\";
 	static wchar_t cmd[] = PREFIX L"0000000000000000 00000000";
-	static const char pass[] = "native_child PASS suspended PEB IDs session image event exit=0x1234565a remote-vm\n";
+	static const char pass[] = "native_child PASS suspended PEB IDs session image event exit=0x1234565a remote-vm startup\n";
 	uint32_t session = identity(peb), remote_session = UINT32_MAX, previous = 0;
 	struct string parent = peb->params->image, nt, dos, command;
 	struct attributes oa = { .size = sizeof(oa), .flags = 2 }; /* OBJ_INHERIT */
@@ -285,6 +289,10 @@ void NtProcessStartup(struct peb *peb)
 	OK(RtlCreateProcessParametersEx(&params, &dos, NULL, NULL, &command,
 					NULL, NULL, NULL, NULL, NULL, 1));
 
+	params->console = UINT64_MAX; /* RTL_USER_PROC_DETACHED_PROCESS */
+	params->input = event; /* an explicitly inherited handle */
+	params->window_flags = 0x101;
+	params->show = 3;
 	attrs.size = sizeof(attrs);
 	attrs.attr[0] = (struct attribute){ 0x20005, nt.length, (uintptr_t)nt.text, NULL };
 	attrs.attr[1] = (struct attribute){ 0x10003, sizeof(cid), (uintptr_t)&cid, &cid_size };
@@ -314,6 +322,18 @@ void NtProcessStartup(struct peb *peb)
 	CHECK(previous == 1);
 	OK(NtReadVirtualMemory(process, child.peb, &remote, sizeof(remote), &bytes));
 	CHECK(bytes == sizeof(remote) && remote.base && (uintptr_t)remote.params == info.params);
+	{
+		uint32_t version[3];
+		struct params captured;
+
+		OK(NtReadVirtualMemory(process, info.peb + 0x128, version, sizeof(version), &bytes));
+		CHECK(bytes == sizeof(version) && version[0] == image.subsystem);
+		CHECK(version[1] == (image.subsystem_version >> 16));
+		CHECK(version[2] == (image.subsystem_version & 0xffff));
+		OK(NtReadVirtualMemory(process, info.params, &captured, sizeof(captured), &bytes));
+		CHECK(bytes == sizeof(captured) && captured.input == event);
+		CHECK(captured.console == UINT64_MAX && captured.window_flags == 0x101 && captured.show == 3);
+	}
 	check_remote_vm(process);
 	OK(NtQuerySection(info.section, 0, &section, sizeof(section), NULL));
 	CHECK((section.attrs & 0x1000000) && section.size);

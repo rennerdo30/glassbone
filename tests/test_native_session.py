@@ -756,7 +756,7 @@ class ScmTests(unittest.TestCase):
                 patch.object(check, "check_kernel"), patch.object(check.select, "select"):
             success = check.query_scm(self.args, self.session, launcher, 42, check.time.monotonic() + 3)
             self.assertEqual(popen.call_args.args[0], [self.args.gbexec, "--sysroot", self.args.sysroot,
-                                                      "--trace", self.args.scm_probe])
+                                                      "--trace", "--detached", self.args.scm_probe])
             self.assertEqual(popen.call_args.kwargs["env"]["GLASSBONE_SESSION_ID"], "0")
             return success
 

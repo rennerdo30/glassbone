@@ -4,7 +4,7 @@
 //! Regular filesystem files and directories live as real `File` Object Manager
 //! objects (`IoFileObjectType`, `_FILE_OBJECT` layout at offset 0) in
 //! `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by Linux VFS `struct file *`.
-//! Virtual devices (`ConDrv`, `DeviceApi`, `Null`, Ring-0 driver
+//! Virtual devices (`Null`, Ring-0 driver
 //! devices, Named Pipes) and the two Glassbone WDDM drivers use their
 //! specialized handlers in `gbexec`.
 
@@ -114,7 +114,7 @@ fn should_skip_kernel_open(oa_ptr: u64) -> bool {
         return true;
     }
     let (root_h, raw_name) = read_obj_attr_path(oa);
-    // Relative opens against a legacy gbexec handle (pipes, ConDrv, etc.) stay on gbexec.
+    // Relative opens against a legacy gbexec handle (pipes, etc.) stay on gbexec.
     if root_h != 0 && !kernel_sync::is_kernel_handle(root_h) {
         return true;
     }

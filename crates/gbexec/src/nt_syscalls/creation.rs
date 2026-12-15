@@ -56,9 +56,13 @@ fn environment_file(data: &[u8]) -> Result<File, i32> {
     if !valid_environment(data) {
         return Err(STATUS_INVALID_PARAMETER);
     }
+    sealed_file(data)
+}
+
+fn sealed_file(data: &[u8]) -> Result<File, i32> {
     // MFD_CLOEXEC | MFD_ALLOW_SEALING. Keep private environment data out
     // of the filesystem and the launcher command line.
-    let mut file = owned_file(unsafe { memfd_create(c"gb-environment".as_ptr(), 3) })?;
+    let mut file = owned_file(unsafe { memfd_create(c"gb-parameters".as_ptr(), 3) })?;
     file.write_all(data)
         .and_then(|_| file.rewind())
         .map_err(|_| STATUS_UNSUCCESSFUL)?;
@@ -96,20 +100,39 @@ pub(crate) fn adopt() -> Result<Option<u32>, i32> {
     Ok(Some(op.kind))
 }
 
-pub(crate) fn environment() -> Result<Option<Vec<u8>>, String> {
-    let Some(value) = std::env::var_os("GLASSBONE_WIN_ENV_FD") else {
+fn inherited_blob(key: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let Some(value) = std::env::var_os(key) else {
         return Ok(None);
     };
     let fd = inherited_fd(value.to_str().unwrap_or_default())
-        .map_err(|_| "invalid inherited environment descriptor")?;
+        .map_err(|_| "invalid inherited descriptor")?;
     if !crate::is_created_child() || unsafe { fcntl(fd, F_GET_SEALS) } != ALL_SEALS {
-        return Err("unsealed inherited environment".into());
+        return Err("unsealed inherited descriptor".into());
     }
     let mut data = Vec::new();
     let file = unsafe { File::from_raw_fd(fd) };
-    file.take((ENV_LIMIT + 1) as u64)
+    file.take((limit + 1) as u64)
         .read_to_end(&mut data)
-        .map_err(|_| "cannot read inherited environment")?;
+        .map_err(|_| "cannot read inherited descriptor")?;
+    if data.len() > limit {
+        return Err("oversized inherited descriptor".into());
+    }
+    Ok(Some(data))
+}
+
+pub(crate) fn parameters() -> Result<Option<crate::startup::Parameters>, String> {
+    inherited_blob("GLASSBONE_PARAMETERS_FD", crate::startup::CAPACITY)?
+        .map(|data| {
+            crate::startup::Parameters::decode(&data)
+                .ok_or_else(|| "invalid inherited process parameters".into())
+        })
+        .transpose()
+}
+
+pub(crate) fn environment() -> Result<Option<Vec<u8>>, String> {
+    let Some(data) = inherited_blob("GLASSBONE_WIN_ENV_FD", ENV_LIMIT)? else {
+        return Ok(None);
+    };
     if !valid_environment(&data) {
         return Err("invalid inherited environment".into());
     }
@@ -176,6 +199,7 @@ fn spawn(
     flags: u32,
     selected: Vec<u64>,
     env: Option<&[u8]>,
+    parameters: Option<&[u8]>,
 ) -> Result<Child, i32> {
     let mut op = GbHandleOp {
         op: GB_HANDLE_OP_PREPARE_CHILD,
@@ -191,8 +215,14 @@ fn spawn(
         .env_remove("GLASSBONE_BOOT_PROCESS")
         .env_remove("GLASSBONE_SESSION_ID")
         .env_remove("GLASSBONE_INHERIT_HANDLES")
+        .env_remove("GLASSBONE_PARAMETERS_FD")
         .env_remove("GLASSBONE_WIN_ENV_FD");
     let mut transfer = vec![ticket];
+    if let Some(raw) = parameters {
+        let file = sealed_file(raw)?;
+        cmd.env("GLASSBONE_PARAMETERS_FD", file.as_raw_fd().to_string());
+        transfer.push(file);
+    }
     if let Some(raw) = env {
         let file = environment_file(raw)?;
         cmd.env("GLASSBONE_WIN_ENV_FD", file.as_raw_fd().to_string());
@@ -563,7 +593,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let mut attr = Attributes::capture(a[10])?;
     let mut cmdline = String::new();
     let mut cwd = String::new();
-    let mut desktop = String::new();
+    let mut captured = None;
     let mut env = None;
     if a[8] != 0 {
         let params = read::<0xd0>(a[8])?;
@@ -572,7 +602,25 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         }
         cwd = parameters_string(&params, 0x38)?;
         cmdline = parameters_string(&params, 0x70)?;
-        desktop = parameters_string(&params, 0xc0)?;
+        // Rebase all strings in the child. Do not carry over any parent
+        // addresses, including CurrentDirectory.Handle and environment data.
+        let mut fields = std::array::from_fn(|_| Vec::new());
+        for (dest, off) in fields.iter_mut().zip([0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0]) {
+            let n = u16::from_le_bytes([params[off], params[off + 1]]) as usize;
+            let capacity = u16::from_le_bytes([params[off + 2], params[off + 3]]) as usize;
+            if n > capacity || !n.is_multiple_of(2) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            dest.resize(n / 2, 0u16);
+            if n != 0 {
+                transfer(word(&params, off + 8), dest.as_mut_ptr() as u64, n, false)?;
+            }
+        }
+        captured = Some(
+            crate::startup::Parameters::capture(&params, fields)
+                .encode()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?,
+        );
         env = read_environment(word(&params, 0x80))?;
     }
     if attr.image.is_empty() {
@@ -612,23 +660,22 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     }
     cmd.arg(&exe)
         .args(parse_windows_cmdline(&cmdline).into_iter().skip(1));
-    for (name, value) in [
-        ("GLASSBONE_WIN_CMDLINE", cmdline),
-        ("GLASSBONE_WIN_DESKTOP", desktop),
-    ] {
-        if value.is_empty() {
-            cmd.env_remove(name);
-        } else {
-            cmd.env(name, value);
-        }
-    }
+    cmd.env_remove("GLASSBONE_WIN_CMDLINE")
+        .env_remove("GLASSBONE_WIN_DESKTOP");
     if !cwd.is_empty() {
         let path = nt_path_to_linux(0, &cwd);
         if path.is_dir() {
             cmd.current_dir(path);
         }
     }
-    let child = spawn(&mut cmd, attr.token, flags, attr.handles, env.as_deref())?;
+    let child = spawn(
+        &mut cmd,
+        attr.token,
+        flags,
+        attr.handles,
+        env.as_deref(),
+        captured.as_deref(),
+    )?;
     drop(cmd);
     let pid = child.id();
     let mut pending = PendingChild(Some(child));

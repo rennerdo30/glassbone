@@ -14,6 +14,7 @@ mod dxbc;
 mod nt_syscalls;
 mod regf;
 mod runtime;
+mod startup;
 mod wddm_d3d11;
 mod wddm_d3d9;
 mod wow64_bridge;
@@ -2652,7 +2653,7 @@ fn setup_kuser_shared_data() -> Result<(), String> {
     Ok(())
 }
 
-fn setup_early_teb_peb() -> Result<*mut u8, String> {
+fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, bool), String> {
     let alloc_pages = |bytes: usize| -> Result<*mut u8, String> {
         let aligned = (bytes + 4095) & !4095;
         let p = unsafe {
@@ -2676,7 +2677,10 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
         .ok_or_else(|| "mmap low32 TEB64+TEB32 failed".to_string())?;
     let peb = alloc_pages(4096)?;
     let ldr = alloc_pages(4096)?;
-    let params = alloc_pages(65536)?;
+    let params = alloc_pages(startup::CAPACITY)?;
+    let inherited_params = nt_syscalls::creation::parameters()?;
+    let supplied = inherited_params.is_some();
+    let launch;
     let env_blk = alloc_pages(65536)?;
     let heaps_arr = alloc_pages(4096)?;
     let tls_array = alloc_pages(4096)?;
@@ -2708,24 +2712,6 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
             write_u64(ldr, head_off + 8, head);
         }
 
-        // Populate RTL_USER_PROCESS_PARAMETERS strings & environment
-        write_u32(params, 0x00, 65536); // MaximumLength
-        write_u32(params, 0x04, 65536); // Length
-        write_u32(params, 0x08, 1); // RTL_USER_PROC_PARAMS_NORMALIZED
-        write_u64(params, 0x20, GB_STD_INPUT_HANDLE);
-        write_u64(params, 0x28, GB_STD_OUTPUT_HANDLE);
-        write_u64(params, 0x30, GB_STD_ERROR_HANDLE);
-
-        let write_ustr = |dst_off: usize, str_off: usize, txt: &str| {
-            let units: Vec<u16> = txt.encode_utf16().chain(core::iter::once(0)).collect();
-            let sbuf = params.add(str_off) as *mut u16;
-            for (i, &u) in units.iter().enumerate() {
-                *sbuf.add(i) = u;
-            }
-            write_u16(params, dst_off, ((units.len() - 1) * 2) as u16);
-            write_u16(params, dst_off + 2, (units.len() * 2) as u16);
-            write_u64(params, dst_off + 8, sbuf as u64);
-        };
         let exe_win = MAIN_EXE_PATH
             .lock()
             .map(|s| nt_syscalls::host_path_to_windows_dos(&s))
@@ -2767,13 +2753,6 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
                 })
             })
             .unwrap_or_else(|| "C:\\Windows\\System32\\".into());
-        write_ustr(0x38, 0x1000, &cwd_win); // CurrentDirectory.DosPath
-        write_ustr(0x50, 0x1400, "C:\\Windows\\System32;C:\\Windows"); // DllPath
-        write_ustr(0x60, 0x1800, &exe_win); // ImagePathName
-        write_ustr(0x70, 0x1C00, &cmdline); // CommandLine
-        write_u32(params, 0xA4, 1); // WindowFlags = STARTF_USESHOWWINDOW
-        write_u32(params, 0xA8, 1); // ShowWindowFlags = SW_SHOWNORMAL
-        write_ustr(0xB0, 0xE000, &exe_win); // WindowTitle
         let desktop_info = env::var("GLASSBONE_WIN_DESKTOP")
             .ok()
             .filter(|s| !s.is_empty())
@@ -2785,9 +2764,25 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
                     Some("WinSta0\\Default".to_string())
                 }
             });
-        if let Some(ref desk) = desktop_info {
-            write_ustr(0xC0, 0xF000, desk); // DesktopInfo
-        }
+        launch = inherited_params.unwrap_or_else(|| {
+            let mut p = startup::Parameters::launcher(
+                &cwd_win,
+                &exe_win,
+                &cmdline,
+                desktop_info.as_deref().unwrap_or_default(),
+                detached,
+            );
+            p.set_stdio([
+                GB_STD_INPUT_HANDLE,
+                GB_STD_OUTPUT_HANDLE,
+                GB_STD_ERROR_HANDLE,
+            ]);
+            p
+        });
+        launch.populate(
+            std::slice::from_raw_parts_mut(params, startup::CAPACITY),
+            false,
+        )?;
 
         // UTF-16LE environment block (inherit parent Windows environment when spawned via NtCreateUserProcess)
         let mut epos = 0usize;
@@ -2928,7 +2923,7 @@ fn setup_early_teb_peb() -> Result<*mut u8, String> {
             ));
         }
     }
-    Ok(peb)
+    Ok((peb, launch, supplied))
 }
 
 fn spawn_win32_thread_cb(start_addr: u64, param: u64, suspended: bool) -> Option<u32> {
@@ -3339,6 +3334,7 @@ fn main() -> ExitCode {
     }
     let args: Vec<String> = env::args().collect();
     let mut exe_path: Option<String> = None;
+    let mut detached = false;
     let mut guest_args: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -3349,6 +3345,11 @@ fn main() -> ExitCode {
                         st.sysroot = Some(PathBuf::from(&args[i + 1]));
                     }
                     i += 2;
+                    continue;
+                }
+                "--detached" if !detached => {
+                    detached = true;
+                    i += 1;
                     continue;
                 }
                 "--trace" => {
@@ -3394,7 +3395,7 @@ fn main() -> ExitCode {
 
     let Some(exe) = exe_path else {
         eprintln!(
-            "usage: {} [--sysroot <Windows/System32>] [--trace] <app.exe> [args...]",
+            "usage: {} [--sysroot <Windows/System32>] [--trace] [--detached] <app.exe> [args...]",
             args.first().map(String::as_str).unwrap_or("gbexec")
         );
         return ExitCode::from(2);
@@ -3528,7 +3529,7 @@ fn main() -> ExitCode {
         );
     }
 
-    let peb = match setup_early_teb_peb() {
+    let (peb, mut launch, supplied) = match setup_early_teb_peb(detached) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("gbexec: {e}");
@@ -3716,6 +3717,13 @@ fn main() -> ExitCode {
         MAIN_IMAGE_BASE.store(exe_base as u64, Ordering::Release);
         unsafe {
             ptr::copy_nonoverlapping((exe_base as u64).to_le_bytes().as_ptr(), peb.add(0x10), 8);
+            for (off, field) in [
+                (0x128, exe_meta.subsystem),
+                (0x12c, exe_meta.subsystem_major_version),
+                (0x130, exe_meta.subsystem_minor_version),
+            ] {
+                ptr::write_unaligned(peb.add(off).cast::<u32>(), u32::from(field));
+            }
             // Leave PEB->Ldr NULL so real ntdll!LdrpInitializeProcess builds its own authentic Ldr!
             ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), peb.add(0x18), 8);
         }
@@ -3790,26 +3798,23 @@ fn main() -> ExitCode {
                     ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), teb_ptr.add(0x58), 8);
                 }
             }
-            unsafe {
-                let mut params_b = [0u8; 8];
-                ptr::copy_nonoverlapping(peb.add(0x20), params_b.as_mut_ptr(), 8);
-                let params_p = u64::from_le_bytes(params_b) as *mut u8;
-                if !params_p.is_null() {
-                    ptr::copy_nonoverlapping(
-                        nt_syscalls::NT_STDIN_HANDLE.to_le_bytes().as_ptr(),
-                        params_p.add(0x20),
-                        8,
-                    );
-                    ptr::copy_nonoverlapping(
-                        nt_syscalls::NT_STDOUT_HANDLE.to_le_bytes().as_ptr(),
-                        params_p.add(0x28),
-                        8,
-                    );
-                    ptr::copy_nonoverlapping(
-                        nt_syscalls::NT_STDERR_HANDLE.to_le_bytes().as_ptr(),
-                        params_p.add(0x30),
-                        8,
-                    );
+            // The bootstrap has raw NT handles. A direct full-mode launch
+            // supplies the loader's redirected streams. An NT child keeps the
+            // process parameters passed by its creator, including NULL handles.
+            if !supplied {
+                launch.redirected_stdio();
+                unsafe {
+                    let params = ptr::read_unaligned(peb.add(0x20).cast::<*mut u8>());
+                    for (i, value) in [
+                        nt_syscalls::NT_STDIN_HANDLE,
+                        nt_syscalls::NT_STDOUT_HANDLE,
+                        nt_syscalls::NT_STDERR_HANDLE,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        ptr::write_unaligned(params.add(0x20 + 8 * i).cast::<u64>(), value);
+                    }
                 }
             }
             let exe_entry = exe_base as u64 + exe_meta.entry_rva as u64;
@@ -3832,7 +3837,9 @@ fn main() -> ExitCode {
                     eprintln!("gbexec: failed to allocate low32 PEB32");
                     return ExitCode::FAILURE;
                 };
-                let Some(params32) = alloc_low32_pages(0x1_0000, 0, PROT_READ | PROT_WRITE) else {
+                let Some(params32) =
+                    alloc_low32_pages(startup::CAPACITY, 0, PROT_READ | PROT_WRITE)
+                else {
                     eprintln!("gbexec: failed to allocate low32 RTL_USER_PROCESS_PARAMETERS32");
                     return ExitCode::FAILURE;
                 };
@@ -3877,109 +3884,22 @@ fn main() -> ExitCode {
                     let w64 = |p: *mut u8, off: usize, v: u64| {
                         ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p.add(off), 8);
                     };
-                    // Populate RTL_USER_PROCESS_PARAMETERS32 (x86 layout)
-                    w32(params32, 0x00, 0x1_0000); // MaximumLength
-                    w32(params32, 0x04, 0x1_0000); // Length
-                    w32(params32, 0x08, 1); // RTL_USER_PROC_PARAMS_NORMALIZED
-                    w32(params32, 0x18, nt_syscalls::NT_STDIN_HANDLE as u32);
-                    w32(params32, 0x1C, nt_syscalls::NT_STDOUT_HANDLE as u32);
-                    w32(params32, 0x20, nt_syscalls::NT_STDERR_HANDLE as u32);
-                    let write_ustr32 = |dst_off: usize, str_off: usize, txt: &str| {
-                        let units: Vec<u16> =
-                            txt.encode_utf16().chain(core::iter::once(0)).collect();
-                        let sbuf = params32.add(str_off) as *mut u16;
-                        for (i, &u) in units.iter().enumerate() {
-                            *sbuf.add(i) = u;
-                        }
-                        w16(params32, dst_off, ((units.len() - 1) * 2) as u16);
-                        w16(params32, dst_off + 2, (units.len() * 2) as u16);
-                        w32(params32, dst_off + 4, sbuf as u32);
-                    };
-                    let exe_win32 = MAIN_EXE_PATH
-                        .lock()
-                        .map(|s| nt_syscalls::host_path_to_windows_dos(&s))
-                        .unwrap_or_else(|_| "Z:\\app.exe".into());
-                    let cmdline32 = PROCESS_ARGS
-                        .lock()
-                        .map(|v| {
-                            v.iter()
-                                .enumerate()
-                                .map(|(idx, a)| {
-                                    if idx == 0 && a.starts_with('/') {
-                                        let w = nt_syscalls::host_path_to_windows_dos(a);
-                                        format!("\"{w}\"")
-                                    } else if a.contains(' ') && !a.contains('"') {
-                                        format!("\"{a}\"")
-                                    } else {
-                                        a.clone()
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_else(|_| exe_win32.clone());
-                    let cwd_win32 = env::current_dir()
-                        .ok()
-                        .and_then(|p| {
-                            p.to_str().map(|s| {
-                                let mut w = nt_syscalls::host_path_to_windows_dos(s);
-                                if !w.ends_with('\\') {
-                                    w.push('\\');
-                                }
-                                w
-                            })
-                        })
-                        .unwrap_or_else(|| "C:\\Windows\\SysWOW64\\".into());
-                    write_ustr32(0x24, 0x1000, &cwd_win32); // CurrentDirectory.DosPath
-                    write_ustr32(0x30, 0x1400, "C:\\Windows\\SysWOW64;C:\\Windows"); // DllPath
-                    write_ustr32(0x38, 0x1800, &exe_win32); // ImagePathName
-                    write_ustr32(0x40, 0x1C00, &cmdline32); // CommandLine
-                    w32(params32, 0x68, 1); // WindowFlags = STARTF_USESHOWWINDOW
-                    w32(params32, 0x6C, 1); // ShowWindowFlags = SW_SHOWNORMAL
-                    write_ustr32(0x70, 0xE000, &exe_win32); // WindowTitle
-                    let desktop_info32 = env::var("GLASSBONE_WIN_DESKTOP")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            let is_session0 = process_session_id() == 0;
-                            if is_session0 {
-                                None
-                            } else {
-                                Some("WinSta0\\Default".to_string())
-                            }
-                        });
-                    if let Some(ref desk) = desktop_info32 {
-                        write_ustr32(0x78, 0xF000, desk); // DesktopInfo
+                    if let Err(e) = launch.populate(
+                        std::slice::from_raw_parts_mut(params32, startup::CAPACITY),
+                        true,
+                    ) {
+                        eprintln!("gbexec: {e}");
+                        return ExitCode::FAILURE;
                     }
                     let env64_ptr = r64(r64(peb, 0x20) as *const u8, 0x80) as *const u8;
                     let env64_sz = (r64(r64(peb, 0x20) as *const u8, 0x3F0) as usize).min(0xFFFC);
-                    if !env64_ptr.is_null() && env64_sz >= 4 {
-                        ptr::copy_nonoverlapping(env64_ptr, env32, env64_sz);
-                        w32(params32, 0x48, env32 as u32);
-                        w32(params32, 0x290, env64_sz as u32);
-                    } else {
-                        let env_entries32 = [
-                            "SystemRoot=C:\\Windows",
-                            "windir=C:\\Windows",
-                            "SystemDrive=C:",
-                            "COMPUTERNAME=GLASSBONE",
-                            "USERNAME=glassbone",
-                            "TEMP=Z:\\tmp",
-                            "TMP=Z:\\tmp",
-                            "PATH=C:\\Windows\\SysWOW64;C:\\Windows",
-                        ];
-                        let mut epos32 = 0usize;
-                        let eptr32 = env32 as *mut u16;
-                        for kv in env_entries32 {
-                            for u in kv.encode_utf16().chain(core::iter::once(0)) {
-                                *eptr32.add(epos32) = u;
-                                epos32 += 1;
-                            }
-                        }
-                        *eptr32.add(epos32) = 0;
-                        w32(params32, 0x48, env32 as u32);
-                        w32(params32, 0x290, ((epos32 + 1) * 2) as u32);
+                    if env64_ptr.is_null() || env64_sz < 4 {
+                        eprintln!("gbexec: invalid WoW64 environment");
+                        return ExitCode::FAILURE;
                     }
+                    ptr::copy_nonoverlapping(env64_ptr, env32, env64_sz);
+                    w32(params32, 0x48, env32 as u32);
+                    w32(params32, 0x290, env64_sz as u32);
 
                     // Populate PEB32 (Windows 11 x86 layout)
                     w32(peb32, 0x08, exe_base as u32); // ImageBaseAddress
@@ -3998,6 +3918,9 @@ fn main() -> ExitCode {
                     w32(peb32, 0xA8, 0); // OSMinorVersion
                     w16(peb32, 0xAC, 26100); // OSBuildNumber
                     w32(peb32, 0xB0, 2); // OSPlatformId
+                    w32(peb32, 0xB4, u32::from(exe_meta.subsystem));
+                    w32(peb32, 0xB8, u32::from(exe_meta.subsystem_major_version));
+                    w32(peb32, 0xBC, u32::from(exe_meta.subsystem_minor_version));
                     w32(peb32, 0x1D4, process_session_id()); // SessionId
                     // Initialize PEB32+0x254 circular LIST_ENTRY32 (used by ntdll32 threadpool workers)
                     let tp_head = (peb32 as u32).wrapping_add(0x254);

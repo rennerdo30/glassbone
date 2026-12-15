@@ -116,7 +116,7 @@ def command(args, image, folder, unit):
             "-p", "LimitCORE=0", "-p", "UMask=0077", "-p", f"LimitFSIZE={LIMIT}",
             "-p", f"RuntimeMaxSec={args.timeout}", "-E", f"GLASSBONE_TRACE_DIR={folder}",
             sys.executable, "-I", "-S", "-c", wrapper, str(folder / "pid"),
-            str(args.gbexec), "--sysroot", str(args.sysroot), "--trace", str(args.samples / image)]
+            str(args.gbexec), "--sysroot", str(args.sysroot), "--trace", "--detached", str(args.samples / image)]
 
 
 def capture(path, limit):
