@@ -351,7 +351,7 @@ static NTSTATUS hello_system_vm_selftest(void)
 {
 	PEPROCESS system = PsInitialSystemProcess, caller = PsGetCurrentProcess();
 	HANDLE operation = NULL, query = NULL;
-	PVOID section = NULL, rw = NULL, ro = NULL, space = NULL, stale;
+	PVOID section = NULL, rw = NULL, ro = NULL, space = NULL, stale, page = NULL;
 	volatile UCHAR *writer;
 	const volatile UCHAR *reader, *alias;
 	LARGE_INTEGER limit;
@@ -439,6 +439,31 @@ static NTSTATUS hello_system_vm_selftest(void)
 	    alias[4095] != 0x5a || alias[4096] != 0xa5)
 		goto failed;
 
+	/* Mm maps internal page slices of a section into a user process.
+	 * Nt callers separately have to use the allocation granularity. */
+	stage = "map second page into calling process";
+	size = 4096;
+	limit.QuadPart = 4096;
+	st = MmMapViewOfSection(section, caller, &page, 0, 0, &limit, &size,
+				VIEW_UNMAP, 0, NT_PAGE_READONLY);
+	if (!NT_SUCCESS(st) || !page || ((uintptr_t)page >> 63) ||
+	    ((uintptr_t)page & 4095) || size != 4096 || limit.QuadPart != 4096)
+		goto failed;
+	{
+		UCHAR value = 0;
+		SIZE_T copied = 0;
+
+		stage = "confirm second-page identity";
+		st = ZwReadVirtualMemory((HANDLE)(LONG_PTR)-1, page, &value, 1, &copied);
+		if (!NT_SUCCESS(st) || copied != 1 || value != 0xa5)
+			goto failed;
+	}
+	stage = "unmap second page";
+	st = MmUnmapViewOfSection(caller, page);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	page = NULL;
+
 	/* No more loads or stores after any unmap, even on unexpected success. */
 	stage = "unmap in caller";
 	st = MmUnmapViewOfSection(caller, rw);
@@ -476,6 +501,8 @@ failed:
 	if (NT_SUCCESS(st))
 		st = STATUS_UNSUCCESSFUL;
 cleanup:
+	if (page)
+		hello_check_release(&st, "second page", MmUnmapViewOfSection(caller, page));
 	if (space)
 		hello_check_release(&st, "system space", MmUnmapViewInSystemSpace(space));
 	if (ro)

@@ -20,6 +20,7 @@
 #define STATUS_ACCESS_VIOLATION        0xC0000005U
 #define STATUS_ACCESS_DENIED           0xC0000022U
 #define STATUS_FILE_INVALID            0xC0000098U
+#define STATUS_MAPPED_ALIGNMENT          0xC0000220U
 #define STATUS_CONFLICTING_ADDRESSES   0xC0000018U
 #define STATUS_OBJECT_NAME_EXISTS      0x40000000U
 #define STATUS_NOT_MAPPED_VIEW         0xC0000019U
@@ -692,8 +693,13 @@ int main(void)
 			args[6] = (uintptr_t)&remap_sz;
 			args[9] = PAGE_READONLY;
 			remap_base = base2 + 1;
-			check(svc_call(s_map, args) == STATUS_CONFLICTING_ADDRESSES,
-			      "remap rejects a rounded-down address");
+			check(svc_call(s_map, args) == STATUS_MAPPED_ALIGNMENT &&
+			      remap_base == base2 + 1 && remap_sz == 4096,
+			      "reject unaligned view base before testing for a collision");
+			remap_base = base2 + 4096;
+			check(svc_call(s_map, args) == STATUS_MAPPED_ALIGNMENT &&
+			      remap_base == base2 + 4096 && remap_sz == 4096,
+			      "user mapping requires allocation granularity even on a free page");
 			remap_base = base2;
 			remap_sz = 8192;
 			check(svc_call(s_map, args) == STATUS_CONFLICTING_ADDRESSES,

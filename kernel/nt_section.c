@@ -34,6 +34,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/module.h>
 #include <linux/shmem_fs.h>
+#include <linux/random.h>
 #include <linux/vmalloc.h>
 #include <linux/version.h>
 #include <linux/uaccess.h>
@@ -79,10 +80,12 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_SEC_MEMORY_NOT_ALLOCATED  ((NTSTATUS)0xC00000A0L)
 #define GB_SECTION_MAP_WRITE         0x02U
 #define GB_SECTION_MAP_READ          0x04U
+#define GB_SECTION_MAP_EXECUTE       0x08U
 #define GB_FILE_READ_DATA            0x01U
 #define GB_OBJ_INHERIT               0x00000002U
 #define GB_OBJ_OPENIF                0x00000080U
 
+#define GB_SEC_BASED                 0x00200000U
 #define GB_SEC_FILE                  0x00800000U
 #define GB_SEC_IMAGE                 0x01000000U
 #define GB_SEC_RESERVE               0x04000000U
@@ -111,6 +114,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 
 #define GB_STATUS_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000L)
 #define GB_STATUS_NOT_MAPPED_VIEW    ((NTSTATUS)0xC0000019L)
+#define GB_STATUS_MAPPED_ALIGNMENT   ((NTSTATUS)0xC0000220L)
 #define GB_STATUS_INVALID_VIEW_SIZE  ((NTSTATUS)0xC000001FL)
 #define GB_STATUS_INVALID_FILE_SEC   ((NTSTATUS)0xC0000020L)
 #define GB_STATUS_INVALID_PAGE_PROT  ((NTSTATUS)0xC0000045L)
@@ -157,6 +161,7 @@ struct gb_section {
 	 */
 	struct file *image_source;
 	u64 preferred_base;
+	u64 data_hint; /* randomized per data section, never derived from a caller pointer */
 	struct gb_sec_image_info image;
 	u64 max_size;
 	u32 page_prot;
@@ -393,7 +398,7 @@ static bool gb_sec_prot_valid(u32 win_prot)
 	}
 }
 
-static void gb_sec_prot_to_linux(u32 win_prot, bool sec_readonly,
+static void gb_sec_prot_to_linux(u32 win_prot,
 				 unsigned long *out_prot, unsigned long *out_flags)
 {
 	u32 base = win_prot & 0xFFU;
@@ -408,7 +413,7 @@ static void gb_sec_prot_to_linux(u32 win_prot, bool sec_readonly,
 		p = PROT_READ;
 		break;
 	case GB_PAGE_READWRITE:
-		p = sec_readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
+		p = PROT_READ | PROT_WRITE;
 		break;
 	case GB_PAGE_WRITECOPY:
 		p = PROT_READ | PROT_WRITE;
@@ -418,19 +423,61 @@ static void gb_sec_prot_to_linux(u32 win_prot, bool sec_readonly,
 		p = PROT_READ | PROT_EXEC;
 		break;
 	case GB_PAGE_EXECUTE_READWRITE:
-		p = sec_readonly ? (PROT_READ | PROT_EXEC) :
-				   (PROT_READ | PROT_WRITE | PROT_EXEC);
+		p = PROT_READ | PROT_WRITE | PROT_EXEC;
 		break;
 	case GB_PAGE_EXECUTE_WRITECOPY:
 		p = PROT_READ | PROT_WRITE | PROT_EXEC;
 		break;
 	default:
-		p = sec_readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
+		p = PROT_READ | PROT_WRITE;
 		break;
 	}
 
 	*out_prot = p;
 	*out_flags = cow ? MAP_PRIVATE : MAP_SHARED;
+}
+
+/* Prefer a common allocation-granularity-aligned location across address
+ * spaces for a named shared allocation. Ordinary views remain relocatable.
+ * SEC_BASED instead owns an exact base, reported even before its first view.
+ * Use a randomized 64-bit user VA below the normal top-down mmap region.
+ * MAP_FIXED_NOREPLACE, never this hint, decides if the range is available. */
+static u64 gb_sec_data_hint(void)
+{
+	return BIT_ULL(45) | (get_random_u64() & GENMASK_ULL(43, 16));
+}
+
+static NTSTATUS gb_sec_data_range(const struct gb_section *sec, u64 size, u64 offset,
+				   u64 length, u32 protect, ACCESS_MASK granted, u64 alignment,
+				   u64 *view_offset, u64 *view_length)
+{
+	u32 prot = protect & 0xff, original = sec->page_prot & 0xff;
+	bool write = prot == GB_PAGE_READWRITE || prot == GB_PAGE_EXECUTE_READWRITE;
+	bool exec = prot >= GB_PAGE_EXECUTE;
+	ACCESS_MASK need = write ? GB_SECTION_MAP_WRITE : GB_SECTION_MAP_READ;
+
+	if (prot == GB_PAGE_EXECUTE)
+		need = GB_SECTION_MAP_EXECUTE;
+	else if (exec)
+		need |= GB_SECTION_MAP_EXECUTE;
+	if ((granted & need) != need)
+		return STATUS_ACCESS_DENIED;
+	if ((exec && original < GB_PAGE_EXECUTE) ||
+	    (write && (sec->readonly ||
+		       (original != GB_PAGE_READWRITE && original != GB_PAGE_EXECUTE_READWRITE))))
+		return GB_STATUS_SECTION_PROTECTION;
+	if (!IS_ALIGNED(offset, alignment))
+		return GB_STATUS_MAPPED_ALIGNMENT;
+	/* Only NtExtendSection may grow the backing. Check by subtraction
+	 * before rounding a caller-controlled length or computing its end. */
+	if (offset >= size || length > size - offset)
+		return GB_STATUS_INVALID_VIEW_SIZE;
+	length = length ?: size - offset;
+	if (length >= GB_VM_USER_END)
+		return GB_STATUS_INVALID_VIEW_SIZE;
+	*view_offset = offset;
+	*view_length = PAGE_ALIGN(length);
+	return STATUS_SUCCESS;
 }
 
 /* ---- Cross-subsystem helpers ---- */
@@ -796,6 +843,8 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 	sec->alloc_attrs = alloc_attrs ? alloc_attrs : GB_SEC_COMMIT;
 	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 	sec->is_file_backed = backing_file != NULL;
+	if (alloc_attrs & GB_SEC_BASED)
+		sec->data_hint = gb_sec_data_hint();
 	if (alloc_attrs & GB_SEC_IMAGE) {
 		st = gb_sec_build_image(sec, backing_file);
 		if (!NT_SUCCESS(st)) {
@@ -952,6 +1001,8 @@ NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 		mutex_lock(&gb_sec_lock);
 		list_add_tail(&sec->reg_node, &gb_sec_named_list);
 		sec->registered = true;
+		if (!sec->data_hint && !sec->is_file_backed)
+			sec->data_hint = gb_sec_data_hint();
 		mutex_unlock(&gb_sec_lock);
 	}
 
@@ -1320,6 +1371,9 @@ static unsigned long gb_sec_vm_mmap_current(struct file *f, u64 req_base, u64 ze
 					    u64 aligned_off, u64 aligned_len,
 					    unsigned long prot, unsigned long map_flags)
 {
+	unsigned long len = (unsigned long)aligned_len;
+	unsigned int attempt;
+
 	if (req_base != 0) {
 		unsigned long fixed_addr = (unsigned long)(req_base & PAGE_MASK);
 
@@ -1331,33 +1385,36 @@ static unsigned long gb_sec_vm_mmap_current(struct file *f, u64 req_base, u64 ze
 		return vm_mmap(f, fixed_addr, (unsigned long)aligned_len,
 			       prot, map_flags, (unsigned long)aligned_off);
 	}
-	if (zero_bits != 0) {
-		return vm_mmap(f, 0, (unsigned long)aligned_len,
-			       prot, map_flags | MAP_32BIT, (unsigned long)aligned_off);
+	/* Ask the mm for an aligned candidate, then acquire the range without
+	 * replacing anything. A concurrent native mmap can win the gap between
+	 * lookup and install. Only that collision warrants another lookup. */
+	if (!len || len > GB_VM_USER_END - GB_SEC_ALLOC_GRANULARITY)
+		return -ENOMEM;
+	for (attempt = 0; attempt < 16; ++attempt) {
+		unsigned long span = len + GB_SEC_ALLOC_GRANULARITY - PAGE_SIZE;
+		unsigned long flags = MAP_PRIVATE | MAP_ANONYMOUS | (zero_bits ? MAP_32BIT : 0);
+		unsigned long addr, mapped;
+
+		mmap_read_lock(current->mm);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+		addr = mm_get_unmapped_area(NULL, 0, span, 0, flags);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+		addr = mm_get_unmapped_area(current->mm, NULL, 0, span, 0, flags);
+#else
+		addr = current->mm->get_unmapped_area(NULL, 0, span, 0, flags);
+#endif
+		mmap_read_unlock(current->mm);
+		if (IS_ERR_VALUE(addr))
+			return addr;
+		addr = ALIGN(addr, (unsigned long)GB_SEC_ALLOC_GRANULARITY);
+		if (!addr || addr > GB_VM_USER_END - len)
+			return -ENOMEM;
+		mapped = vm_mmap(f, addr, len, prot, map_flags | MAP_FIXED_NOREPLACE,
+				 (unsigned long)aligned_off);
+		if (mapped != (unsigned long)-EEXIST)
+			return mapped;
 	}
-	{
-		unsigned long rsv = vm_mmap(NULL, 0,
-					    (unsigned long)(aligned_len + GB_SEC_ALLOC_GRANULARITY),
-					    PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
-		unsigned long aligned_addr, tail_start, tail_end, mapped;
-
-		if (IS_ERR_VALUE(rsv))
-			return rsv;
-		aligned_addr = ALIGN(rsv, (unsigned long)GB_SEC_ALLOC_GRANULARITY);
-		tail_start = aligned_addr + (unsigned long)aligned_len;
-		tail_end = rsv + (unsigned long)(aligned_len + GB_SEC_ALLOC_GRANULARITY);
-
-		if (aligned_addr > rsv)
-			vm_munmap(rsv, aligned_addr - rsv);
-		if (tail_end > tail_start)
-			vm_munmap(tail_start, tail_end - tail_start);
-
-		mapped = vm_mmap(f, aligned_addr, (unsigned long)aligned_len,
-				 prot, map_flags | MAP_FIXED, (unsigned long)aligned_off);
-		if (IS_ERR_VALUE(mapped))
-			vm_munmap(aligned_addr, (unsigned long)aligned_len);
-		return mapped;
-	}
+	return -ENOMEM;
 }
 
 static void gb_sec_mm_worker(struct work_struct *w)
@@ -1664,6 +1721,28 @@ static void gb_sec_release_process_target(struct mm_struct *mm, struct task_stru
 	if (task)
 		put_task_struct(task);
 }
+
+static unsigned long gb_sec_map_data(struct gb_section *sec, struct mm_struct *mm,
+				     struct file *file, u64 base, u64 zero_bits, u64 offset,
+				     u64 size, unsigned long prot, unsigned long flags)
+{
+	bool based = (sec->alloc_attrs & GB_SEC_BASED) != 0;
+	u64 hint = sec->data_hint;
+	unsigned long mapped;
+
+	if (hint && (based || (!base && !zero_bits))) {
+		if (offset >= GB_VM_USER_END - hint || size > GB_VM_USER_END - hint - offset)
+			return -ENOMEM;
+		hint += offset;
+		if (based && ((base && base != hint) || zero_bits))
+			return -EEXIST;
+		mapped = gb_sec_vm_mmap_for(mm, file, hint, 0, offset, size, prot, flags);
+		if (based || mapped != (unsigned long)-EEXIST)
+			return mapped;
+	}
+	return gb_sec_vm_mmap_for(mm, file, base, zero_bits, offset, size, prot, flags);
+}
+
 NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 				ULONG_PTR zero_bits, PLARGE_INTEGER sec_off,
 				PSIZE_T view_sz, ULONG win_prot)
@@ -1674,7 +1753,6 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 	struct mm_struct *target_mm = NULL;
 	u32 target_tgid;
 	u64 sec_size = 0;
-	bool readonly = false;
 	u64 req_base, req_off, req_len;
 	u64 aligned_off, aligned_len;
 	unsigned long prot = PROT_READ, map_flags = MAP_SHARED;
@@ -1722,11 +1800,14 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 
 	req_base = (u64)(uintptr_t)*base_addr;
 	req_len = (u64)*view_sz;
-	req_off = (sec_off && sec_off->QuadPart > 0) ? (u64)sec_off->QuadPart : 0;
+	if (sec_off && sec_off->QuadPart < 0) {
+		gb_sec_release_process_target(target_mm, target_task);
+		return STATUS_INVALID_PARAMETER;
+	}
+	req_off = sec_off ? (u64)sec_off->QuadPart : 0;
 
 	mutex_lock(&gb_sec_lock);
 	sec_size = sec->max_size;
-	readonly = sec->readonly;
 	if (sec->file)
 		f = get_file(sec->file);
 	mutex_unlock(&gb_sec_lock);
@@ -1738,48 +1819,28 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 		return STATUS_INVALID_HANDLE;
 	}
 
-	aligned_off = req_off & ~(u64)(GB_SEC_ALLOC_GRANULARITY - 1);
-	if (aligned_off >= sec_size && sec_size > 0) {
+	win_prot = win_prot ?: GB_PAGE_READWRITE;
+	/* Kernel object mappings can select a page slice of a section. The
+	 * Nt application interface has the stricter allocation granularity. */
+	st = gb_sec_data_range(sec, sec_size, req_off, req_len, win_prot, ~(ACCESS_MASK)0,
+			       PAGE_SIZE, &aligned_off, &aligned_len);
+	if (!NT_SUCCESS(st)) {
 		fput(f);
-		mmput(target_mm);
-		if (target_task)
-			put_task_struct(target_task);
-		return GB_STATUS_INVALID_VIEW_SIZE;
+		gb_sec_release_process_target(target_mm, target_task);
+		return st;
 	}
-	if (req_len == 0)
-		aligned_len = PAGE_ALIGN(sec_size - aligned_off);
-	else
-		aligned_len = PAGE_ALIGN((req_off - aligned_off) + req_len);
-	if (aligned_len == 0)
-		aligned_len = PAGE_SIZE;
-
-	if (aligned_off + aligned_len > sec_size) {
-		if (readonly || aligned_off + aligned_len > GB_SEC_MAX_SHMEM_SIZE) {
-			aligned_len = PAGE_ALIGN(sec_size - aligned_off);
-		} else {
-			u64 new_sz = PAGE_ALIGN(aligned_off + aligned_len);
-
-			mutex_lock(&gb_sec_lock);
-			if (new_sz > sec->max_size) {
-				if (vfs_truncate(&f->f_path, (loff_t)new_sz) == 0)
-					sec->max_size = new_sz;
-			}
-			mutex_unlock(&gb_sec_lock);
-		}
-	}
-
-	gb_sec_prot_to_linux(win_prot ? win_prot : GB_PAGE_READWRITE, readonly,
-			     &prot, &map_flags);
+	gb_sec_prot_to_linux(win_prot, &prot, &map_flags);
 	if ((prot & PROT_READ) && aligned_len <= (64ULL << 20))
 		map_flags |= MAP_POPULATE;
 
-	mapped = gb_sec_vm_mmap_for(target_mm, f, req_base, zero_bits, aligned_off,
+	mapped = gb_sec_map_data(sec, target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
-	if (unlikely(gb_trace_session) && ((sec->alloc_attrs & 0x00200000U) ||
+	if (unlikely(gb_trace_session) && (sec->data_hint ||
 					   (target_mm != current->mm && !sec->is_file_backed)))
-		pr_info_ratelimited("glassbone[session]: shared section pid=%d target=%u attrs=%x map=%u fixed=%u size=%llu offset=%llu prot=%x\n",
+		pr_info_ratelimited("glassbone[session]: shared section pid=%d target=%u attrs=%x map=%u fixed=%u common=%u size=%llu offset=%llu prot=%x\n",
 				    task_tgid_vnr(current), target_tgid, sec->alloc_attrs,
-				    !IS_ERR_VALUE(mapped), !!req_base, (u64)aligned_len, (u64)aligned_off, win_prot);
+				    !IS_ERR_VALUE(mapped), !!req_base, sec->data_hint && mapped == sec->data_hint + aligned_off,
+				    aligned_len, aligned_off, win_prot);
 	fput(f);
 
 	if (IS_ERR_VALUE(mapped)) {
@@ -2460,6 +2521,8 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 			   (file_h ? GB_SEC_FILE : GB_SEC_COMMIT);
 	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 	sec->is_file_backed = (file_h != NULL);
+	if ((alloc_attrs & GB_SEC_BASED) || (has_name && !file_h))
+		sec->data_hint = gb_sec_data_hint();
 	if (file_h != NULL) {
 		PVOID fobj = NULL;
 
@@ -2605,7 +2668,6 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 	struct task_struct *target_task = NULL;
 	u32 target_tgid = 0;
 	u64 sec_size = 0;
-	bool readonly = false;
 	u64 req_base = 0, req_off = 0, req_len = 0;
 	u64 aligned_off, aligned_len;
 	unsigned long prot = PROT_READ, map_flags = MAP_SHARED;
@@ -2671,7 +2733,6 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	mutex_lock(&gb_sec_lock);
 	sec_size = sec->max_size;
-	readonly = sec->readonly;
 	if (sec->file)
 		f = get_file(sec->file);
 	mutex_unlock(&gb_sec_lock);
@@ -2682,38 +2743,18 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		return STATUS_INVALID_HANDLE;
 	}
 
-	aligned_off = req_off & ~(u64)(GB_SEC_ALLOC_GRANULARITY - 1);
-	if (aligned_off >= sec_size && sec_size > 0) {
+	win_prot = win_prot ?: GB_PAGE_READWRITE;
+	st = gb_sec_data_range(sec, sec_size, req_off, req_len, win_prot, granted,
+			       GB_SEC_ALLOC_GRANULARITY, &aligned_off, &aligned_len);
+	if (NT_SUCCESS(st) && !IS_ALIGNED(req_base, GB_SEC_ALLOC_GRANULARITY))
+		st = GB_STATUS_MAPPED_ALIGNMENT;
+	if (!NT_SUCCESS(st)) {
 		fput(f);
 		gb_ob_dereference(sec_obj);
 		gb_sec_release_process_target(target_mm, target_task);
-		return GB_STATUS_INVALID_VIEW_SIZE;
+		return st;
 	}
-	if (req_len == 0)
-		aligned_len = PAGE_ALIGN(sec_size - aligned_off);
-	else
-		aligned_len = PAGE_ALIGN((req_off - aligned_off) + req_len);
-	if (aligned_len == 0)
-		aligned_len = PAGE_SIZE;
-
-	/* Extend shmem if requested view extends beyond current size for writable sections. */
-	if (aligned_off + aligned_len > sec_size) {
-		if (readonly || aligned_off + aligned_len > GB_SEC_MAX_SHMEM_SIZE) {
-			aligned_len = PAGE_ALIGN(sec_size - aligned_off);
-		} else {
-			u64 new_sz = PAGE_ALIGN(aligned_off + aligned_len);
-
-			mutex_lock(&gb_sec_lock);
-			if (new_sz > sec->max_size) {
-				if (vfs_truncate(&f->f_path, (loff_t)new_sz) == 0)
-					sec->max_size = new_sz;
-			}
-			mutex_unlock(&gb_sec_lock);
-		}
-	}
-
-	gb_sec_prot_to_linux(win_prot, readonly, &prot, &map_flags);
-
+	gb_sec_prot_to_linux(win_prot, &prot, &map_flags);
 	v = req_base ? gb_sec_take_placeholder(target_mm, target_tgid,
 					       req_base, aligned_len) : NULL;
 	if (v) {
@@ -2721,14 +2762,11 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		 * Complete fallible output copies first so a bad pointer leaves
 		 * the placeholder usable. The existing record retains its mm.
 		 */
-		if ((req_len && req_len != aligned_len) || req_off != aligned_off)
+		if ((req_len && req_len != aligned_len) || req_off != aligned_off ||
+		    ((sec->alloc_attrs & GB_SEC_BASED) && req_base != sec->data_hint + aligned_off))
 			st = GB_SEC_CONFLICTING_ADDRESSES;
 		else if (sec->is_file_backed || (prot & PROT_EXEC))
 			st = STATUS_NOT_SUPPORTED;
-		else if (((prot & PROT_READ) && !(granted & GB_SECTION_MAP_READ)) ||
-			 ((prot & PROT_WRITE) && (map_flags & MAP_SHARED) &&
-			  !(granted & GB_SECTION_MAP_WRITE)))
-			st = STATUS_ACCESS_DENIED;
 		else
 			st = gb_sec_write_map_outputs(base_ptr, view_sz_ptr, off_ptr,
 						      v->base, v->size, aligned_off);
@@ -2750,13 +2788,14 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		return st;
 	}
 
-	mapped = gb_sec_vm_mmap_for(target_mm, f, req_base, zero_bits, aligned_off,
+	mapped = gb_sec_map_data(sec, target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
-	if (unlikely(gb_trace_session) && ((sec->alloc_attrs & 0x00200000U) ||
+	if (unlikely(gb_trace_session) && (sec->data_hint ||
 					   (target_mm != current->mm && !sec->is_file_backed)))
-		pr_info_ratelimited("glassbone[session]: shared section pid=%d target=%u attrs=%x map=%u fixed=%u size=%llu offset=%llu prot=%x\n",
+		pr_info_ratelimited("glassbone[session]: shared section pid=%d target=%u attrs=%x map=%u fixed=%u common=%u size=%llu offset=%llu prot=%x\n",
 				    task_tgid_vnr(current), target_tgid, sec->alloc_attrs,
-				    !IS_ERR_VALUE(mapped), !!req_base, (u64)aligned_len, (u64)aligned_off, win_prot);
+				    !IS_ERR_VALUE(mapped), !!req_base, sec->data_hint && mapped == sec->data_hint + aligned_off,
+				    aligned_len, aligned_off, win_prot);
 	fput(f);
 
 	if (IS_ERR_VALUE(mapped)) {
@@ -2930,6 +2969,8 @@ NTSTATUS gb_svc_NtQuerySection(const u64 *a)
 	}
 	if (info_class == GB_SEC_INFO_BASIC) {
 		mutex_lock(&gb_sec_lock);
+		if (sec->alloc_attrs & GB_SEC_BASED)
+			basic.base_address = sec->data_hint;
 		basic.allocation_attributes = sec->alloc_attrs;
 		basic.maximum_size = sec->max_size;
 		mutex_unlock(&gb_sec_lock);
