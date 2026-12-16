@@ -1071,6 +1071,24 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 				gb_ps_process_session_id(proc), req->ssn,
 				!!(req->cb_buf_ptr && req->cb_buf_cap && current->mm),
 				!!READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)));
+		if (req->ssn == 0x1033U && (req->args[3] & 0x10U) == 0U &&
+		    req->args[5] >= 0x10000ULL && req->args[5] < TASK_SIZE_MAX &&
+		    req->args[6] > 0 && req->args[6] <= 128U) {
+			u32 c = min_t(u32, (u32)req->args[6], 120U);
+			WCHAR wbuf[120];
+			char ascii[121];
+			u32 i;
+
+			if (copy_from_user(wbuf, (const void __user *)(uintptr_t)req->args[5],
+					   c * sizeof(WCHAR)) == 0) {
+				for (i = 0; i < c; i++)
+					ascii[i] = (wbuf[i] >= 0x20U && wbuf[i] < 0x7fU)
+						   ? (char)wbuf[i] : '.';
+				ascii[c] = '\0';
+				pr_info_ratelimited("glassbone[w32text]: pid=%d text=\"%s\"\n",
+						    task_tgid_vnr(current), ascii);
+			}
+		}
 	}
 	if (req->cb_buf_ptr && req->cb_buf_cap > 0 && current->mm) {
 		PETHREAD thr = gb_ps_current_thread();

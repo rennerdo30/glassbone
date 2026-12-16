@@ -1256,6 +1256,68 @@ int main(void)
 						      (bhdr[1] == STATUS_SUCCESS || bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND),
 						      "CMApi 0x47085B SW key handles unbooted registry cleanly");
 					}
+
+					/* 0x47086B OPEN_OBJ_KEY for obj_type=1 (DeviceInstance) */
+					*(uint32_t *)(req30 + 0x04) = 0x11U;
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x0047086BU,
+							req30, sizeof(req30), big_out, 64, &io);
+					if (hive_mounted) {
+						uint64_t kh = *(uint64_t *)(big_out + 8);
+
+						check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS && kh != 0,
+						      "CMApi 0x47086B OPEN_OBJ_KEY opens DeviceInstance key");
+						if (kh)
+							close_handle(kh);
+					} else {
+						check(st == STATUS_SUCCESS && bhdr[0] == 0x10U &&
+						      (bhdr[1] == STATUS_SUCCESS || bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND),
+						      "CMApi 0x47086B OPEN_OBJ_KEY handles DeviceInstance cleanly");
+					}
+
+					/* 0x47080F / 0x470813 on SetupClass (obj_type=2, MEDIA GUID) */
+					{
+						static const uint8_t pk_cls_cname[20] = {
+							0xfc, 0xbf, 0x9a, 0x25, 0xa7, 0x50, 0xce, 0x47,
+							0xaf, 0x08, 0x68, 0xc9, 0xa7, 0xd7, 0x33, 0x66,
+							2, 0, 0, 0
+						};
+						uint16_t cls_w[48];
+						const char *cls_s = "{4d36e96c-e325-11ce-bfc1-08002be10318}";
+						uint32_t cls_b = (uint32_t)((strlen(cls_s) + 1) * 2);
+						size_t ci;
+
+						for (ci = 0; ci <= strlen(cls_s); ci++)
+							cls_w[ci] = (uint16_t)(unsigned char)cls_s[ci];
+
+						memset(req28, 0, sizeof(req28));
+						*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+						*(uint32_t *)(req28 + 0x08) = 2U; /* SetupClass */
+						*(uint64_t *)(req28 + 0x10) = (uintptr_t)cls_w;
+						*(uint32_t *)(req28 + 0x18) = cls_b;
+						*(uint32_t *)(req28 + 0x20) = 0x14U;
+						memset(big_out, 0, sizeof(big_out));
+						st = cmapi_call(s_ioctl, cma_h, 0x0047080FU,
+								req28, sizeof(req28), big_out, sizeof(big_out), &io);
+						check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+						      bhdr[2] >= 60U && (bhdr[2] % 20U) == 0,
+						      "CMApi 0x47080F lists MEDIA SetupClass property keys");
+
+						memset(req48, 0, sizeof(req48));
+						*(uint32_t *)(req48 + 0x00) = sizeof(req48);
+						*(uint32_t *)(req48 + 0x08) = 2U;
+						*(uint64_t *)(req48 + 0x10) = (uintptr_t)cls_w;
+						*(uint32_t *)(req48 + 0x18) = cls_b;
+						memcpy(req48 + 0x1C, pk_cls_cname, 20);
+						*(uint32_t *)(req48 + 0x44) = 0x14U;
+						memset(big_out, 0, sizeof(big_out));
+						st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+								req48, sizeof(req48), big_out, sizeof(big_out), &io);
+						check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+						      bhdr[3] == 0x12U &&
+						      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "MEDIA"),
+						      "CMApi 0x470813 returns MEDIA SetupClass ClassName");
+					}
 				}
 			}
 
@@ -1535,6 +1597,81 @@ int main(void)
 			      *(int64_t *)(out_buf + 0x18) > 0,
 			      "PhysicalDrive0 IOCTL_DISK_GET_DRIVE_GEOMETRY_EX returns 512B sectors and size");
 
+			/* PropertyExistsQuery + StorageDeviceWriteCacheProperty (id=4) */
+			query[0] = 4U;
+			query[1] = 1U; /* PropertyExistsQuery */
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x002D1400U;
+			args[6] = (uintptr_t)query;
+			args[7] = sizeof(query);
+			args[8] = 0;
+			args[9] = 0;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 0,
+			      "PhysicalDrive0 PropertyExistsQuery succeeds for WriteCacheProperty");
+
+			query[1] = 0U; /* PropertyStandardQuery */
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 28U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 28U &&
+			      *(uint32_t *)(out_buf + 0x00) == 28U &&
+			      *(uint32_t *)(out_buf + 0x08) == 2U &&
+			      out_buf[0x18] == 1U,
+			      "PhysicalDrive0 StorageDeviceWriteCacheProperty returns WriteBack descriptor");
+
+			/* IOCTL_DISK_IS_WRITABLE & IOCTL_STORAGE_CHECK_VERIFY2 */
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x00070024U;
+			args[6] = 0;
+			args[7] = 0;
+			args[8] = 0;
+			args[9] = 0;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS,
+			      "PhysicalDrive0 IOCTL_DISK_IS_WRITABLE returns STATUS_SUCCESS");
+
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x002D0800U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS,
+			      "PhysicalDrive0 IOCTL_STORAGE_CHECK_VERIFY2 returns STATUS_SUCCESS");
+
+			/* IOCTL_STORAGE_GET_MEDIA_TYPES_EX */
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x002D0C00U;
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 40U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 40U &&
+			      *(uint32_t *)(out_buf + 0x00) == 7U &&
+			      *(uint32_t *)(out_buf + 0x04) == 1U &&
+			      *(uint32_t *)(out_buf + 0x10) == 12U && /* FixedMedia */
+			      *(uint32_t *)(out_buf + 0x1C) == 512U,
+			      "PhysicalDrive0 IOCTL_STORAGE_GET_MEDIA_TYPES_EX returns FixedMedia");
+
+			/* IOCTL_DISK_GET_DRIVE_LAYOUT_EX (192B GPT layout with 1 partition) */
+			{
+				_Alignas(8) uint8_t layout[192];
+
+				memset(layout, 0, sizeof(layout));
+				memset(&io, 0, sizeof(io));
+				args[5] = 0x00070050U;
+				args[8] = (uintptr_t)layout;
+				args[9] = sizeof(layout);
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == 192U &&
+				      *(uint32_t *)(layout + 0x00) == 1U && /* PARTITION_STYLE_GPT */
+				      *(uint32_t *)(layout + 0x04) == 1U && /* PartitionCount */
+				      *(uint32_t *)(layout + 0x30) == 1U && /* Entry[0].PartitionStyle */
+				      *(uint32_t *)(layout + 0x48) == 1U && /* Entry[0].PartitionNumber */
+				      *(int64_t *)(layout + 0x40) > 0,
+				      "PhysicalDrive0 IOCTL_DISK_GET_DRIVE_LAYOUT_EX returns 192B GPT layout");
+			}
+
 			close_handle(vh);
 			vh = 0;
 		}
@@ -1627,6 +1764,128 @@ int main(void)
 
 			close_handle(vh);
 			vh = 0;
+		}
+	}
+
+	/* 11. \Device\MountPointManager & CMApi SetupClass/OpenObjKey queries */
+	{
+		int32_t s_ioctl = svc_lookup("NtDeviceIoControlFile");
+		uint16_t path_w[128];
+		struct ustr path_us;
+		uint64_t mh = 0;
+
+		make_ustr(&path_us, path_w, "\\Device\\MountPointManager");
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &path_us;
+		oa.attributes = 0x40;
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&mh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && mh != 0,
+		      "NtCreateFile('\\Device\\MountPointManager') opens MountPointManager");
+
+		if (mh) {
+			uint8_t qin[24];
+			_Alignas(8) uint8_t qout[512];
+			uint32_t need_sz = 0;
+
+			/* 11a. IOCTL_MOUNTMGR_QUERY_POINTS short buffer -> BUFFER_OVERFLOW + Size */
+			memset(qin, 0, sizeof(qin));
+			memset(qout, 0, sizeof(qout));
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = mh;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x006D0008U; /* IOCTL_MOUNTMGR_QUERY_POINTS */
+			args[6] = (uintptr_t)qin;
+			args[7] = sizeof(qin);
+			args[8] = (uintptr_t)qout;
+			args[9] = 32U;
+			st = svc_call(s_ioctl, args);
+			need_sz = *(uint32_t *)(qout + 0x00);
+			check(st == 0x80000005U /* STATUS_BUFFER_OVERFLOW */ &&
+			      need_sz > 32U && need_sz <= sizeof(qout) &&
+			      *(uint32_t *)(qout + 0x04) == 2U,
+			      "MOUNTMGR_QUERY_POINTS short buffer returns BUFFER_OVERFLOW with required Size");
+
+			/* 11b. Full IOCTL_MOUNTMGR_QUERY_POINTS returns C: and Volume GUID */
+			memset(qout, 0, sizeof(qout));
+			memset(&io, 0, sizeof(io));
+			args[9] = need_sz;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == need_sz &&
+			      *(uint32_t *)(qout + 0x04) == 2U &&
+			      utf16_eq_ascii((const uint16_t *)(qout + *(uint32_t *)(qout + 0x08)),
+					     *(uint16_t *)(qout + 0x0C), "\\DosDevices\\C:") &&
+			      utf16_eq_ascii((const uint16_t *)(qout + *(uint32_t *)(qout + 0x18)),
+					     *(uint16_t *)(qout + 0x1C), "\\Device\\HarddiskVolume1"),
+			      "MOUNTMGR_QUERY_POINTS maps \\DosDevices\\C: to \\Device\\HarddiskVolume1");
+
+			/* 11c. IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH (single-NUL C:\) */
+			{
+				_Alignas(2) uint8_t tgt[64];
+				const char *dev = "\\Device\\HarddiskVolume1";
+				uint16_t dlen = (uint16_t)(strlen(dev) * 2U);
+				size_t i;
+
+				memset(tgt, 0, sizeof(tgt));
+				*(uint16_t *)(tgt + 0) = dlen;
+				for (i = 0; i < strlen(dev); i++)
+					*(uint16_t *)(tgt + 2 + i * 2) = (uint16_t)(unsigned char)dev[i];
+
+				memset(qout, 0, sizeof(qout));
+				memset(&io, 0, sizeof(io));
+				args[5] = 0x006D0030U; /* QUERY_DOS_VOLUME_PATH */
+				args[6] = (uintptr_t)tgt;
+				args[7] = 2U + dlen;
+				args[8] = (uintptr_t)qout;
+				args[9] = 4U;
+				st = svc_call(s_ioctl, args);
+				check(st == 0x80000005U && *(uint32_t *)qout == 8U,
+				      "QUERY_DOS_VOLUME_PATH short buffer reports MultiSzLength=8");
+
+				memset(qout, 0, sizeof(qout));
+				memset(&io, 0, sizeof(io));
+				args[9] = 16U;
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == 12U &&
+				      *(uint32_t *)qout == 8U &&
+				      utf16_eq_ascii((const uint16_t *)(qout + 4), 8U, "C:\\"),
+				      "QUERY_DOS_VOLUME_PATH returns single-NUL C:\\");
+
+				/* 11d. IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATHS (double-NUL C:\) */
+				memset(qout, 0, sizeof(qout));
+				memset(&io, 0, sizeof(io));
+				args[5] = 0x006D0034U; /* QUERY_DOS_VOLUME_PATHS */
+				args[9] = 4U;
+				st = svc_call(s_ioctl, args);
+				check(st == 0x80000005U && *(uint32_t *)qout == 10U,
+				      "QUERY_DOS_VOLUME_PATHS short buffer reports MultiSzLength=10");
+
+				memset(qout, 0, sizeof(qout));
+				memset(&io, 0, sizeof(io));
+				args[9] = 16U;
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == 14U &&
+				      *(uint32_t *)qout == 10U &&
+				      *(uint16_t *)(qout + 4) == 'C' &&
+				      *(uint16_t *)(qout + 6) == ':' &&
+				      *(uint16_t *)(qout + 8) == '\\' &&
+				      *(uint16_t *)(qout + 10) == 0 &&
+				      *(uint16_t *)(qout + 12) == 0,
+				      "QUERY_DOS_VOLUME_PATHS returns double-NUL C:\\");
+			}
+
+			close_handle(mh);
+			mh = 0;
 		}
 	}
 
