@@ -3117,3 +3117,26 @@ NTSTATUS gb_svc_NtWriteVirtualMemory(const u64 *a)
 {
 	return gb_ps_vm_rw(a, true);
 }
+
+/* NtRegisterThreadTerminatePort(HANDLE PortHandle) */
+NTSTATUS gb_svc_NtRegisterThreadTerminatePort(const u64 *a)
+{
+	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
+	PETHREAD thread;
+	PVOID port = NULL;
+	NTSTATUS st;
+
+	if (!port_h || gb_ob_is_kernel_handle(port_h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	thread = gb_ps_current_thread();
+	if (!thread) {
+		gb_ob_dereference(port);
+		return STATUS_NO_MEMORY;
+	}
+	st = gb_ps_register_thread_terminate_port(thread, port);
+	gb_ob_dereference(port);
+	return st;
+}

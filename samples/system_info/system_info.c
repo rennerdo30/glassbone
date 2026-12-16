@@ -27,12 +27,14 @@
 #define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL     ((int32_t)0xC0000023)
+#define STATUS_PRIVILEGE_NOT_HELD   ((int32_t)0xC0000061)
 #define STATUS_INVALID_CPU_SET      ((int32_t)0xC00001AF)
 
 #define CLS_BASIC                       0U
 #define CLS_PROCESSOR                   1U
 #define CLS_PERFORMANCE                 2U
 #define CLS_PROCESSOR_PERFORMANCE       8U
+#define CLS_PRIORITY_SEPARATION         0x27U
 #define CLS_CODEINTEGRITY_POLICY        0xA4U
 #define CLS_ALLOWED_CPU_SETS            0xA8U
 #define CLS_CPU_SET                     0xAFU
@@ -782,6 +784,33 @@ static void test_set_cpu_sets_info(void)
 	(void)ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &adj);
 }
 
+static void test_set_priority_separation(void)
+{
+	uint32_t val = 2U;
+	uint32_t buf4[4] = { 2U, 0U, 0U, 0U };
+	uint32_t ret_len = 0;
+
+	if (g_svc_ssi < 0)
+		return;
+
+	/* Class 0x27 (SystemPrioritySeparation) is set-only */
+	CHECK(qsi(CLS_PRIORITY_SEPARATION, &val, sizeof(val), &ret_len) ==
+	      STATUS_INVALID_INFO_CLASS,
+	      "PrioritySeparation(0x27): QSI returns STATUS_INVALID_INFO_CLASS");
+
+	/* Exact 4-byte length check precedes privilege check */
+	CHECK(ssi(CLS_PRIORITY_SEPARATION, NULL, 0) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ssi(CLS_PRIORITY_SEPARATION, &val, 2) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ssi(CLS_PRIORITY_SEPARATION, buf4, 8) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ssi(CLS_PRIORITY_SEPARATION, buf4, 16) == STATUS_INFO_LENGTH_MISMATCH,
+	      "PrioritySeparation(0x27): non-4-byte lengths return STATUS_INFO_LENGTH_MISMATCH");
+
+	/* Unprivileged caller (lacking SeTcbPrivilege) returns STATUS_PRIVILEGE_NOT_HELD */
+	CHECK(ssi(CLS_PRIORITY_SEPARATION, &val, sizeof(val)) == STATUS_PRIVILEGE_NOT_HELD &&
+	      ssi(CLS_PRIORITY_SEPARATION, NULL, sizeof(val)) == STATUS_PRIVILEGE_NOT_HELD,
+	      "PrioritySeparation(0x27): caller without SeTcbPrivilege returns STATUS_PRIVILEGE_NOT_HELD");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -811,6 +840,7 @@ int main(void)
 	test_processor_features_bitmap_info();
 	test_cpu_set_info(&basic);
 	test_set_cpu_sets_info();
+	test_set_priority_separation();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

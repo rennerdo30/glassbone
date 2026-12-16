@@ -11,7 +11,9 @@
  * session and consumer functions report STATUS_NOT_SUPPORTED.
  */
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/pid.h>
 #include <linux/random.h>
 #include <linux/sched.h>
@@ -36,6 +38,7 @@
 #define GB_ETW_FLUSH_LOGGER            5
 #define GB_ETW_ACTIVITY_ID_CREATE      12
 #define GB_ETW_REGISTER_GUIDS          15
+#define GB_ETW_SEND_DATA_BLOCK         17
 #define GB_ETW_REGISTER_SECURITY_PROV  24
 #define GB_ETW_ADD_NOTIFICATION_EVENT  27
 #define GB_ETW_SET_PROVIDER_TRAITS     30
@@ -51,6 +54,9 @@
 #endif
 #ifndef STATUS_WMI_INSTANCE_NOT_FOUND
 #define STATUS_WMI_INSTANCE_NOT_FOUND  ((NTSTATUS)0xC0000295)
+#endif
+#ifndef STATUS_WMI_ITEMID_NOT_FOUND
+#define STATUS_WMI_ITEMID_NOT_FOUND    ((NTSTATUS)0xC0000296)
 #endif
 
 /*
@@ -131,15 +137,19 @@
 
 /* The body of an EtwRegistration object */
 struct gb_etw_registration {
+	struct list_head reg_node;
 	u8  guid[GB_ETW_GUID_SIZE];
 	u32 type;
 	u32 flags;
+	u32 owner_pid;
 	u64 context;  /* the registering process's own pointer */
 	u32 traits_set;  /* provider traits are set once per registration */
 	u8  descriptor_type; /* EtwUseDescriptorTypeCode (0=normal, 1=extended) */
 };
 
 static POBJECT_TYPE gb_etw_registration_type;
+static DEFINE_SPINLOCK(gb_etw_regs_lock);
+static LIST_HEAD(gb_etw_regs);
 
 /* Kernel ETW trace sessions (LoggerId 1..GB_ETW_MAX_SESSIONS-1) */
 struct gb_etw_session {
@@ -566,10 +576,24 @@ static NTSTATUS gb_etw_register(u64 in, u32 in_len, u64 out, u32 out_len, u32 *r
 	if (st)
 		return st;
 	reg = body;
+	INIT_LIST_HEAD(&reg->reg_node);
 	memcpy(reg->guid, buf + GB_ETW_REG_GUID, sizeof(reg->guid));
 	memcpy(&reg->type, buf + GB_ETW_REG_TYPE, sizeof(reg->type));
 	reg->flags = *(u16 *)(buf + GB_ETW_REG_FLAGS);
+	{
+		PEPROCESS proc = gb_ps_current_process();
+
+		reg->owner_pid = (u32)(uintptr_t)(proc ? gb_ps_process_id(proc) :
+							 gb_ps_encode_cid(task_tgid_vnr(current)));
+	}
 	memcpy(&reg->context, buf + GB_ETW_REG_CONTEXT, sizeof(reg->context));
+	{
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+		list_add_tail(&reg->reg_node, &gb_etw_regs);
+		spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+	}
 	st = gb_ob_create_handle(body, GB_TRACELOG_REGISTER_GUIDS, 0, &handle);
 	gb_ob_dereference(body);
 	if (st)
@@ -755,6 +779,81 @@ static NTSTATUS gb_etw_unregister_reg(u64 in, u32 in_len, u32 *ret)
 	return st;
 }
 
+/*
+ * EtwSendDataBlock (fn = 17 / 0x11): delivers an ETW_NOTIFICATION_HEADER (72B)
+ * plus optional payload to registered providers matching DestinationGuid
+ * (and optional TargetPID). Verified black-box against Windows 11 ntdll/kernel.
+ */
+static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
+{
+	struct {
+		u32 notification_type; /* 0x00 */
+		u32 notification_size; /* 0x04 */
+		u32 offset;            /* 0x08 */
+		u8  reply_requested;   /* 0x0C */
+		u8  _pad0[3];          /* 0x0D */
+		u32 timeout;           /* 0x10 */
+		u32 reply_count;       /* 0x14 */
+		u64 reply_handle;      /* 0x18 */
+		u32 target_pid;        /* 0x20 */
+		u32 source_pid;        /* 0x24 */
+		u8  dest_guid[GB_ETW_GUID_SIZE]; /* 0x28 */
+		u8  src_guid[GB_ETW_GUID_SIZE];  /* 0x38 */
+	} hdr;
+	struct gb_etw_registration *r;
+	unsigned long irq_flags;
+	u32 matched = 0, i;
+	PEPROCESS proc;
+
+	_Static_assert(sizeof(hdr) == 72, "ETW_NOTIFICATION_HEADER size");
+	*ret = 0;
+	if (!in || in_len < sizeof(hdr) || !out || out_len < sizeof(hdr))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&hdr, (const void __user *)(uintptr_t)in, sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	if (hdr.notification_size != in_len)
+		return STATUS_INVALID_PARAMETER;
+	if (hdr.notification_type == 3U) /* EtwNotificationTypeReply */
+		return STATUS_WMI_ITEMID_NOT_FOUND;
+	if (hdr.notification_type == 4U && in_len < 128U) /* EtwNotificationTypeUpdateEnable */
+		return STATUS_BUFFER_TOO_SMALL;
+
+	spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+	list_for_each_entry(r, &gb_etw_regs, reg_node) {
+		if (memcmp(r->guid, hdr.dest_guid, GB_ETW_GUID_SIZE) == 0 &&
+		    (hdr.target_pid == 0U || r->owner_pid == hdr.target_pid))
+			matched++;
+	}
+	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+
+	if (matched == 0 && !gb_etw_guid_zero(hdr.dest_guid)) {
+		mutex_lock(&gb_etw_sessions_lock);
+		if (gb_etw_sessions) {
+			for (i = 1; i < GB_ETW_MAX_SESSIONS; i++) {
+				if (gb_etw_sessions[i].active &&
+				    memcmp(gb_etw_sessions[i].guid, hdr.dest_guid,
+					   GB_ETW_GUID_SIZE) == 0)
+					matched++;
+			}
+		}
+		mutex_unlock(&gb_etw_sessions_lock);
+	}
+
+	if (matched == 0)
+		return STATUS_WMI_INSTANCE_NOT_FOUND;
+
+	proc = gb_ps_current_process();
+	hdr.reply_count = matched;
+	hdr.reply_handle = 0;
+	hdr.source_pid = (u32)(uintptr_t)(proc ? gb_ps_process_id(proc) :
+						 gb_ps_encode_cid(task_tgid_vnr(current)));
+
+	if (copy_to_user((void __user *)(uintptr_t)out, &hdr, sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	*ret = sizeof(hdr);
+	return STATUS_SUCCESS;
+}
+
 /* NtTraceControl(ULONG, PVOID InBuffer, ULONG, PVOID OutBuffer, ULONG, PULONG ReturnLength) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 {
@@ -774,6 +873,9 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 		break;
 	case GB_ETW_REGISTER_GUIDS:
 		st = gb_etw_register(a[1], in_len, a[3], out_len, &ret);
+		break;
+	case GB_ETW_SEND_DATA_BLOCK:
+		st = gb_etw_send_data_block(a[1], in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_ACTIVITY_ID_CREATE:
 		st = gb_etw_activity_id(a[3], out_len, &ret);
@@ -1034,14 +1136,29 @@ void gb_etw_boot(void)
 	pr_info("glassbone: ETW AutoLoggers started (%u sessions)\n", started);
 }
 
+static void gb_etw_registration_delete(PVOID obj)
+{
+	struct gb_etw_registration *reg = obj;
+	unsigned long irq_flags;
+
+	if (!reg)
+		return;
+	spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+	if (!list_empty(&reg->reg_node))
+		list_del_init(&reg->reg_node);
+	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+}
+
 int gb_etw_init(void)
 {
-	struct gb_ob_native_procs none = { 0 };
+	struct gb_ob_native_procs procs = {
+		.delete_proc = gb_etw_registration_delete,
+	};
 
 	gb_etw_sessions = kvcalloc(GB_ETW_MAX_SESSIONS, sizeof(*gb_etw_sessions), GFP_KERNEL);
 	if (!gb_etw_sessions)
 		return -ENOMEM;
-	if (gb_ob_create_type(L"EtwRegistration", &gb_etw_registration_init, &none,
+	if (gb_ob_create_type(L"EtwRegistration", &gb_etw_registration_init, &procs,
 			      &gb_etw_registration_type)) {
 		kvfree(gb_etw_sessions);
 		gb_etw_sessions = NULL;

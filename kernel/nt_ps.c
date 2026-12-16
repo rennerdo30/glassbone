@@ -166,6 +166,11 @@ enum gb_ps_termination {
 	GB_PS_TERMINATION_ACCEPTED,
 };
 
+struct gb_ps_term_port {
+	struct gb_ps_term_port *next;
+	PVOID port; /* referenced ALPC port object */
+};
+
 struct gb_ps_object {
 	struct hlist_node    by_body;  /* until the object is freed */
 	struct hlist_node    by_pid;   /* while its task exists */
@@ -215,6 +220,7 @@ struct gb_ps_object {
 	struct gb_ke_thread  ke;       /* threads: dispatcher state (mutants, active wait, APC) */
 	PVOID                exception_port;
 	u32                  exception_port_flags;
+	struct gb_ps_term_port *term_ports; /* threads: NtRegisterThreadTerminatePort */
 	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
 	u32                  dynamic_code_policy;
 	u32                  image_load_policy_10;
@@ -315,6 +321,18 @@ static struct gb_ps_object *gb_ps_find_pid(bool process, struct pid *pid)
 	return NULL;
 }
 
+static void gb_ps_free_term_ports(struct gb_ps_term_port *head)
+{
+	while (head) {
+		struct gb_ps_term_port *next = head->next;
+
+		if (head->port)
+			gb_ob_dereference(head->port);
+		kfree(head);
+		head = next;
+	}
+}
+
 static void gb_ps_free_rcu(struct rcu_head *head)
 {
 	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
@@ -323,6 +341,10 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 		gb_child_session_put(obj->child_session);
 	if (obj->exception_port)
 		gb_ob_dereference(obj->exception_port);
+	if (obj->term_ports) {
+		gb_ps_free_term_ports(obj->term_ports);
+		obj->term_ports = NULL;
+	}
 	if (obj->primary_token)
 		gb_ob_dereference(obj->primary_token);
 	if (obj->impersonation_token)
@@ -2304,6 +2326,20 @@ static void gb_ps_finish_thread_locked(struct gb_ps_object *thread)
 	}
 }
 
+static void gb_ps_teardown_thread_ports(struct work_struct *work)
+{
+	struct gb_ps_object *obj = container_of(work, struct gb_ps_object, teardown);
+	struct gb_ps_term_port *ports;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	ports = obj->term_ports;
+	obj->term_ports = NULL;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	gb_ps_free_term_ports(ports);
+	gb_ps_put(obj);
+}
+
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
 {
 	WRITE_ONCE(obj->pid_hashed, false);
@@ -2325,6 +2361,15 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 		gb_ps_finish_thread_locked(obj);
 		gb_ps_list_remove(gb_ps_at(obj, L.ethread_thread_list_entry));
 		(*(u32 *)gb_ps_at(obj->process, L.eprocess_active_threads))--;
+		if (obj->term_ports) {
+			refcount_inc(&obj->refs);
+			INIT_WORK(&obj->teardown, gb_ps_teardown_thread_ports);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+			queue_work(system_dfl_wq, &obj->teardown);
+#else
+			queue_work(system_unbound_wq, &obj->teardown);
+#endif
+		}
 	}
 	obj->reap_next = *victims;
 	*victims = obj;
@@ -2473,6 +2518,33 @@ PVOID gb_ps_reference_exception_port(PEPROCESS process, u32 *state_flags)
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return port;
+}
+
+NTSTATUS gb_ps_register_thread_terminate_port(PETHREAD thread, PVOID port)
+{
+	struct gb_ps_object *obj;
+	struct gb_ps_term_port *tp;
+	unsigned long flags;
+	NTSTATUS st = (NTSTATUS)0xC000004BL; /* STATUS_THREAD_IS_TERMINATING */
+
+	if (!thread || !port)
+		return STATUS_INVALID_PARAMETER;
+	tp = kmalloc(sizeof(*tp), GFP_KERNEL);
+	if (!tp)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(thread);
+	if (obj && !obj->is_process && obj->pid_hashed) {
+		gb_ob_reference(port);
+		tp->port = port;
+		tp->next = obj->term_ports;
+		obj->term_ports = tp;
+		tp = NULL;
+		st = STATUS_SUCCESS;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	kfree(tp);
+	return st;
 }
 
 PVOID gb_ps_get_primary_token(PEPROCESS process)

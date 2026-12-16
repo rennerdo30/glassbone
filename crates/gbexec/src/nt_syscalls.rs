@@ -10626,10 +10626,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtQuerySystemInformation" => {
             invoke_kernel_nt_syscall(glassbone_uapi::NT_SSN_QUERY_SYSTEM_INFORMATION, *args)
         }
-        "NtQuerySystemInformationEx" => crate::runtime::kernel_service(name)
-            .map_or(STATUS_NOT_IMPLEMENTED, |id| {
+        "NtQuerySystemInformationEx" | "NtRegisterThreadTerminatePort" => {
+            crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
                 crate::runtime::kernel_service_call(id, args)
-            }),
+            })
+        }
         "NtSetInformationProcess" => nt_set_information_process(args),
         "NtSetInformationThread" => {
             let h = args[0];

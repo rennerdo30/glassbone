@@ -44,6 +44,10 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 
+#ifndef STATUS_PRIVILEGE_NOT_HELD
+#define STATUS_PRIVILEGE_NOT_HELD ((NTSTATUS)0xC0000061L)
+#endif
+
 /* Compile-time ABI layout verification against x64 NT 10.0/11 public layouts */
 static_assert(sizeof(struct gb_sysinfo_basic) == 0x40);
 static_assert(offsetof(struct gb_sysinfo_basic, TimerResolution) == 0x04);
@@ -130,6 +134,7 @@ static atomic64_t gb_sysinfo_peak_commit = ATOMIC64_INIT(0);
 static atomic64_t gb_sysinfo_allowed_cpu_sets = ATOMIC64_INIT(0);
 static atomic64_t gb_sysinfo_workload_decay = ATOMIC64_INIT(0);
 static atomic64_t gb_sysinfo_workload_cpu_sets = ATOMIC64_INIT(0);
+static atomic_t gb_sysinfo_priority_separation = ATOMIC_INIT(2);
 
 struct gb_sysinfo_dst {
 	bool         is_user;
@@ -739,12 +744,14 @@ NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a)
 
 bool gb_sysinfo_handles_set_class(u32 info_class)
 {
-	return info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
+	return info_class == GB_SYSINFO_PRIORITY_SEPARATION ||
+	       info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
 	       info_class == GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS;
 }
 
 /*
  * NtSetSystemInformation(SystemInformationClass, SystemInformation, Length)
+ *   - 0x27 SystemPrioritySeparation: 4-byte ULONG quantum/boost separation (SeTcbPrivilege)
  *   - 0xA8 SystemAllowedCpuSetsInformation: 0 (clear) or 8-byte group-0 mask
  *   - 0xCC SystemWorkloadAllowedCpuSetsInformation: 8-byte decay + optional 8-byte mask
  */
@@ -755,6 +762,20 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 	u32 len = (u32)a[2];
 
 	switch (info_class) {
+	case GB_SYSINFO_PRIORITY_SEPARATION: {
+		u32 val = 0;
+
+		if (len != sizeof(val))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!gb_se_single_privilege_check(7 /* SeTcbPrivilege */, UserMode))
+			return STATUS_PRIVILEGE_NOT_HELD;
+		if (!buf_ptr ||
+		    copy_from_user(&val, (const void __user *)(uintptr_t)buf_ptr,
+				   sizeof(val)))
+			return STATUS_ACCESS_VIOLATION;
+		atomic_set(&gb_sysinfo_priority_separation, (int)val);
+		return STATUS_SUCCESS;
+	}
 	case GB_SYSINFO_ALLOWED_CPU_SETS: {
 		u64 mask = 0;
 

@@ -25,6 +25,7 @@
 #define STATUS_OBJECT_TYPE_MISMATCH   ((int32_t)0xC0000024)
 #define STATUS_OBJECT_NAME_COLLISION  ((int32_t)0xC0000035)
 #define STATUS_WMI_INSTANCE_NOT_FOUND ((int32_t)0xC0000295)
+#define STATUS_WMI_ITEMID_NOT_FOUND   ((int32_t)0xC0000296)
 #define STATUS_ALREADY_REGISTERED     ((int32_t)0xC0000718)
 #define STATUS_NOT_SUPPORTED          ((int32_t)0xC00000BB)
 #define ETW_START_LOGGER              1
@@ -34,6 +35,7 @@
 #define ETW_FLUSH_LOGGER              5
 #define ETW_ACTIVITY_ID_CREATE        12
 #define ETW_REGISTER_GUIDS            15
+#define ETW_SEND_DATA_BLOCK           17
 #define ETW_ADD_NOTIFICATION_EVENT    27
 #define ETW_SET_PROVIDER_TRAITS       30
 #define ETW_USE_DESCRIPTOR_TYPE       31
@@ -298,6 +300,77 @@ int main(void)
 		st = trace_control(ETW_QUERY_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
 		check(st == STATUS_WMI_INSTANCE_NOT_FOUND,
 		      "QueryLogger returns WMI_INSTANCE_NOT_FOUND after stop");
+	}
+
+	/* EtwSendDataBlock (fn = 17 / 0x11): in=120, out=72 ETW_NOTIFICATION_HEADER */
+	{
+		static const uint8_t target_guid[16] = {
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x17
+		};
+		uint8_t sdb_in[120];
+		uint8_t sdb_out[72];
+		uint8_t rbuf[REG_BUFFER];
+		uint64_t reg_h = 0;
+
+		memset(sdb_in, 0, sizeof(sdb_in));
+		memset(sdb_out, 0, sizeof(sdb_out));
+
+		check(trace_control(ETW_SEND_DATA_BLOCK, NULL, 0, NULL, 0, &ret) ==
+		      STATUS_INVALID_PARAMETER,
+		      "SendDataBlock(17) rejects NULL/0 buffers");
+		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_INVALID_PARAMETER,
+		      "SendDataBlock(17) rejects NotificationSize != in_len");
+
+		*(uint32_t *)(sdb_in + 0x00) = 1U; /* EtwNotificationTypeEnable */
+		*(uint32_t *)(sdb_in + 0x04) = sizeof(sdb_in);
+		memcpy(sdb_in + 0x28, target_guid, 16);
+
+		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, 71, sdb_out, sizeof(sdb_out), &ret) ==
+		      STATUS_INVALID_PARAMETER &&
+		      trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in), sdb_out, 71, &ret) ==
+		      STATUS_INVALID_PARAMETER,
+		      "SendDataBlock(17) rejects undersized input/output (< 72)");
+
+		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
+		      "SendDataBlock(17) returns WMI_INSTANCE_NOT_FOUND for unregistered GUID");
+
+		*(uint32_t *)(sdb_in + 0x00) = 3U; /* EtwNotificationTypeReply */
+		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_ITEMID_NOT_FOUND,
+		      "SendDataBlock(17) returns WMI_ITEMID_NOT_FOUND for Reply type");
+
+		/* Register target_guid, send notification, verify 72B reply, then unregister */
+		memset(rbuf, 0, sizeof(rbuf));
+		memcpy(rbuf, target_guid, 16);
+		*(uint32_t *)(rbuf + 0x10) = REG_TYPE_EVENT;
+		st = trace_control(ETW_REGISTER_GUIDS, rbuf, sizeof(rbuf),
+				   rbuf, sizeof(rbuf), &ret);
+		reg_h = *(uint64_t *)(rbuf + REG_HANDLE);
+		check(st == STATUS_SUCCESS && reg_h != 0,
+		      "RegisterGuids for SendDataBlock(17) target succeeds");
+
+		*(uint32_t *)(sdb_in + 0x00) = 1U;
+		memset(sdb_out, 0, sizeof(sdb_out));
+		ret = 0;
+		st = trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
+				   sdb_out, sizeof(sdb_out), &ret);
+		check(st == STATUS_SUCCESS && ret == 72U &&
+		      *(uint32_t *)(sdb_out + 0x00) == 1U &&
+		      *(uint32_t *)(sdb_out + 0x04) == sizeof(sdb_in) &&
+		      *(uint32_t *)(sdb_out + 0x14) == 1U && /* ReplyCount == 1 */
+		      *(uint32_t *)(sdb_out + 0x24) != 0U && /* SourcePID populated */
+		      memcmp(sdb_out + 0x28, target_guid, 16) == 0,
+		      "SendDataBlock(17) succeeds for registered provider and fills 72B header");
+
+		if (reg_h)
+			close_handle(reg_h);
+
+		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
+		      "SendDataBlock(17) returns WMI_INSTANCE_NOT_FOUND after provider close");
 	}
 
 	close_handle(event.handle);

@@ -1316,6 +1316,41 @@ int main(int argc, char **argv)
 		      "ProcessHandleTracing(0x20) accepts 4, 8, and 0 bytes");
 	}
 
+	/* 7. NtRegisterThreadTerminatePort (0x017c) */
+	{
+		int32_t s_reg_tp = svc_lookup("NtRegisterThreadTerminatePort");
+		int32_t s_alpc_create = svc_lookup("NtAlpcCreatePort");
+		int32_t s_create_ev = svc_lookup("NtCreateEvent");
+		uint64_t ev_h = 0, port_h = 0;
+
+		CHECK(s_reg_tp >= 0 && s_alpc_create >= 0 && s_create_ev >= 0,
+		      "lookup NtRegisterThreadTerminatePort, NtAlpcCreatePort, NtCreateEvent");
+		if (s_reg_tp >= 0) {
+			CHECK(svc_call(s_reg_tp, 0, 0, 0, 0, 0, 0) == (int32_t)0xC0000008,
+			      "NtRegisterThreadTerminatePort(NULL) -> STATUS_INVALID_HANDLE");
+			CHECK(svc_call(s_reg_tp, 0xdeadULL, 0, 0, 0, 0, 0) == (int32_t)0xC0000008,
+			      "NtRegisterThreadTerminatePort(0xdead) -> STATUS_INVALID_HANDLE");
+
+			if (s_create_ev >= 0 &&
+			    svc_call(s_create_ev, (uintptr_t)&ev_h, 0x1F0003U, 0, 1, 0, 0) == STATUS_SUCCESS &&
+			    ev_h != 0) {
+				CHECK(svc_call(s_reg_tp, ev_h, 0, 0, 0, 0, 0) == (int32_t)0xC0000024,
+				      "NtRegisterThreadTerminatePort(Event) -> STATUS_OBJECT_TYPE_MISMATCH");
+				close_handle(ev_h);
+			}
+
+			if (s_alpc_create >= 0 &&
+			    svc_call(s_alpc_create, (uintptr_t)&port_h, 0, 0, 0, 0, 0) == STATUS_SUCCESS &&
+			    port_h != 0) {
+				CHECK(svc_call(s_reg_tp, port_h, 0, 0, 0, 0, 0) == STATUS_SUCCESS,
+				      "NtRegisterThreadTerminatePort(ALPC port) succeeds (1st)");
+				CHECK(svc_call(s_reg_tp, port_h, 0, 0, 0, 0, 0) == STATUS_SUCCESS,
+				      "NtRegisterThreadTerminatePort(ALPC port) succeeds (2nd)");
+				close_handle(port_h);
+			}
+		}
+	}
+
 	close(g_fd);
 	printf("ps_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

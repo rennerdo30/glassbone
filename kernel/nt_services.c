@@ -137,6 +137,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtGetNextThread",            gb_svc_NtGetNextThread },
 	{ "NtReadVirtualMemory",        gb_svc_NtReadVirtualMemory },
 	{ "NtWriteVirtualMemory",       gb_svc_NtWriteVirtualMemory },
+	{ "NtRegisterThreadTerminatePort", gb_svc_NtRegisterThreadTerminatePort },
 	{ "NtCreateWnfStateName",       gb_svc_NtCreateWnfStateName },
 	{ "NtDeleteWnfStateName",       gb_svc_NtDeleteWnfStateName },
 	{ "NtQueryWnfStateData",        gb_svc_NtQueryWnfStateData },

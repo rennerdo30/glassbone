@@ -156,6 +156,7 @@ NTSTATUS gb_svc_NtGetNextProcess(const u64 *a);
 NTSTATUS gb_svc_NtGetNextThread(const u64 *a);
 NTSTATUS gb_svc_NtReadVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtWriteVirtualMemory(const u64 *a);
+NTSTATUS gb_svc_NtRegisterThreadTerminatePort(const u64 *a);
 
 /* Windows Notification Facility (nt_wnf.c) */
 NTSTATUS gb_svc_NtCreateWnfStateName(const u64 *a);
