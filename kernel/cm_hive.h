@@ -8,7 +8,8 @@
 #include <linux/types.h>
 #include "nt_abi.h"
 
-#define GB_HCELL_NIL 0xFFFFFFFFU
+#define GB_HCELL_NIL         0xFFFFFFFFU
+#define GB_HIVE_KEY_SYM_LINK 0x0010U /* nk cell flag: KEY_SYM_LINK */
 
 struct gb_hive {
 	u8    *data;     /* the whole file */
@@ -47,6 +48,12 @@ int  gb_hive_load(const char *path, struct gb_hive **out);
 void gb_hive_free(struct gb_hive *hive);
 
 bool gb_hive_key_info(const struct gb_hive *h, u32 nk, struct gb_hive_key *out);
+static inline bool gb_hive_key_is_link(const struct gb_hive *h, u32 nk)
+{
+	struct gb_hive_key info;
+
+	return gb_hive_key_info(h, nk, &info) && (info.flags & GB_HIVE_KEY_SYM_LINK);
+}
 /* The key's name as UTF-16 into buf (at most cap characters); returns characters */
 size_t gb_hive_key_name(const struct gb_hive *h, u32 nk, WCHAR *buf, size_t cap);
 /* A subkey by name (case-insensitive) or index; GB_HCELL_NIL when absent */

@@ -54,6 +54,8 @@ u32  gb_cmo_value_entries(const WCHAR *path, size_t chars);
 bool gb_cmo_key_created(const WCHAR *path, size_t chars);
 /* The key was created volatile (its changes are not journaled) */
 bool gb_cmo_key_volatile(const WCHAR *path, size_t chars);
+/* The key was created as a registry symbolic link (REG_OPTION_CREATE_LINK) */
+bool gb_cmo_key_is_link(const WCHAR *path, size_t chars);
 const u8 *gb_cmo_key_class(const WCHAR *path, size_t chars, u16 *len);
 /* FILETIME of the overlay's last change to the key (values, subkeys, creation), 0 if none */
 u64  gb_cmo_key_time(const WCHAR *path, size_t chars);
@@ -63,7 +65,7 @@ bool gb_cmo_child_at(const WCHAR *path, size_t chars, u32 index, WCHAR *name,
 u32  gb_cmo_child_count(const WCHAR *path, size_t chars);
 
 NTSTATUS gb_cmo_create_key(const WCHAR *path, size_t chars, const u8 *class_data,
-			   u16 class_len, bool is_volatile);
+			   u16 class_len, bool is_volatile, bool is_link);
 NTSTATUS gb_cmo_delete_key(const WCHAR *path, size_t chars);
 
 enum gb_cmo_lookup gb_cmo_get_value(const WCHAR *path, size_t chars, const WCHAR *name,

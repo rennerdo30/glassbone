@@ -25,9 +25,10 @@
 #define GB_CMO_MAGIC          "GBREG001"
 #define GB_CMO_MAGIC_LEN      8
 #define GB_CMO_RECORD_HDR     16
-#define GB_CMO_TOMBSTONE      0xFFFFFFFFU
-#define GB_CMO_KEY_CREATE     0xFFFFFFFEU
-#define GB_CMO_KEY_DELETE     0xFFFFFFFDU
+#define GB_CMO_TOMBSTONE       0xFFFFFFFFU
+#define GB_CMO_KEY_CREATE      0xFFFFFFFEU
+#define GB_CMO_KEY_DELETE      0xFFFFFFFDU
+#define GB_CMO_KEY_CREATE_LINK 0xFFFFFFFCU
 #define GB_CMO_HASH_BITS      14
 #define GB_CMO_MAX_PATH       512
 #define GB_CMO_MAX_NAME       16383
@@ -60,6 +61,7 @@ struct gb_cmo_key {
 	bool              created;
 	bool              masked;      /* the hive's copy is hidden */
 	bool              is_volatile; /* created volatile: its changes are not journaled */
+	bool              is_link;     /* created with REG_OPTION_CREATE_LINK */
 	u16               class_len;
 	u8               *klass;
 	u32               live_values;
@@ -336,7 +338,7 @@ out:
 /* ---- Changes (no journaling) ---- */
 
 static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
-				 bool is_volatile)
+				 bool is_volatile, bool is_link)
 {
 	struct gb_cmo_key *k = gb_cmo_get(p, n);
 
@@ -352,6 +354,7 @@ static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cl
 	}
 	k->created = true;
 	k->is_volatile = is_volatile;
+	k->is_link = is_link;
 	k->last_write = gb_cmo_now();
 	gb_cmo_touch_parent(p, n);
 	return STATUS_SUCCESS;
@@ -369,6 +372,8 @@ static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
 	k->live_values = 0;
 	k->value_entries = 0;
 	k->created = false;
+	k->is_volatile = false;
+	k->is_link = false;
 	if (!k->masked) {
 		size_t pn = gb_cmo_parent_len(p, n);
 		struct gb_cmo_key *parent = pn ? gb_cmo_get(p, pn) : NULL;
@@ -491,6 +496,13 @@ bool gb_cmo_key_volatile(const WCHAR *p, size_t n)
 	return k && k->created && k->is_volatile;
 }
 
+bool gb_cmo_key_is_link(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	return k && k->created && k->is_link;
+}
+
 u64 gb_cmo_key_time(const WCHAR *p, size_t n)
 {
 	struct gb_cmo_key *k = gb_cmo_find(p, n);
@@ -587,19 +599,23 @@ u32 gb_cmo_value_count(const WCHAR *p, size_t n)
 /* ---- Changes (journaled unless volatile) ---- */
 
 NTSTATUS gb_cmo_create_key(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
-			   bool is_volatile)
+			   bool is_volatile, bool is_link)
 {
-	NTSTATUS st = gb_cmo_do_create(p, n, cls, cls_len, is_volatile);
+	NTSTATUS st = gb_cmo_do_create(p, n, cls, cls_len, is_volatile, is_link);
 
 	if (!st && !is_volatile)
-		gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_CREATE, cls, cls_len);
+		gb_cmo_append(p, n, NULL, 0, is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE,
+			      cls, cls_len);
 	return st;
 }
 
 NTSTATUS gb_cmo_delete_key(const WCHAR *p, size_t n)
 {
+	bool was_volatile = gb_cmo_key_volatile(p, n);
+
 	gb_cmo_do_delete_key(p, n);
-	gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
+	if (!was_volatile)
+		gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
 	return STATUS_SUCCESS;
 }
 
@@ -671,12 +687,17 @@ static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist)
 				gb_cmo_do_set(key, kn, val, vn, 0, NULL, 0, true);
 			break;
 		case GB_CMO_KEY_CREATE:
+		case GB_CMO_KEY_CREATE_LINK: {
+			bool link = (hdr[2] == GB_CMO_KEY_CREATE_LINK);
+
 			if (persist)
-				gb_cmo_create_key(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3], false);
+				gb_cmo_create_key(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3],
+						  false, link);
 			else
 				gb_cmo_do_create(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3],
-						 false);
+						 false, link);
 			break;
+		}
 		case GB_CMO_KEY_DELETE:
 			if (persist)
 				gb_cmo_delete_key(key, kn);

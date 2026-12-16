@@ -68,10 +68,17 @@
 #define GB_KV_PARTIAL_HDR   0x0c
 #define GB_KV_PARTIAL64_HDR 0x08
 
-#define GB_REG_DWORD 4
+#define GB_REG_DWORD               4U
+#define GB_REG_LINK                6U
+#define GB_CM_MAX_LINK_DEPTH       16U
+#ifndef STATUS_OBJECT_PATH_INVALID
+#define STATUS_OBJECT_PATH_INVALID ((NTSTATUS)0xC0000039L)
+#endif
 
-/* NtCreateKey options and dispositions */
-#define GB_REG_OPTION_VOLATILE     0x1
+/* NtCreateKey / NtOpenKeyEx options and dispositions */
+#define GB_REG_OPTION_VOLATILE     0x00000001U
+#define GB_REG_OPTION_CREATE_LINK  0x00000002U
+#define GB_REG_OPTION_OPEN_LINK    0x00000008U
 #define GB_REG_CREATED_NEW_KEY     1
 #define GB_REG_OPENED_EXISTING_KEY 2
 
@@ -90,6 +97,7 @@ struct gb_cm_key {
 	struct gb_hive *hive;    /* the mount's hive; NULL above the hives */
 	u32             cell;    /* the hive's copy, GB_HCELL_NIL when only the overlay has it */
 	bool            is_volatile;
+	bool            is_link; /* opened/created as the symbolic link key itself */
 	size_t          chars;
 	WCHAR           path[GB_CM_MAX_PATH];
 };
@@ -154,106 +162,277 @@ static bool gb_cm_is_virtual(const WCHAR *p, size_t n)
 	return false;
 }
 
+static bool gb_cm_key_is_link(const WCHAR *path, size_t chars, const struct gb_hive *hive,
+			      u32 cell)
+{
+	if (gb_cmo_key_is_link(path, chars))
+		return true;
+	return hive && cell != GB_HCELL_NIL && gb_hive_key_is_link(hive, cell);
+}
+
+static bool gb_cm_read_link_target(const WCHAR *path, size_t chars, const struct gb_hive *hive,
+				   u32 cell, WCHAR *target, size_t *out_chars)
+{
+	static const WCHAR sym_val[] = L"SymbolicLinkValue";
+	struct gb_cmo_value_ref r;
+	struct gb_hive_value hv;
+	size_t tchars = 0;
+
+	switch (gb_cmo_get_value(path, chars, sym_val, ARRAY_SIZE(sym_val) - 1, &r)) {
+	case GB_CMO_DELETED:
+		return false;
+	case GB_CMO_PRESENT:
+		if (r.type != GB_REG_LINK || !r.data || r.len < sizeof(WCHAR) || (r.len & 1))
+			return false;
+		tchars = r.len / sizeof(WCHAR);
+		if (tchars >= GB_CM_MAX_PATH)
+			return false;
+		memcpy(target, r.data, r.len);
+		break;
+	default:
+		if (!hive || cell == GB_HCELL_NIL ||
+		    !gb_hive_find_value(hive, cell, sym_val, ARRAY_SIZE(sym_val) - 1, &hv))
+			return false;
+		if (hv.type != GB_REG_LINK || hv.data_len < sizeof(WCHAR) || (hv.data_len & 1))
+			return false;
+		tchars = hv.data_len / sizeof(WCHAR);
+		if (tchars >= GB_CM_MAX_PATH)
+			return false;
+		if (gb_hive_value_data(hive, &hv, (u8 *)target, hv.data_len) != hv.data_len)
+			return false;
+		break;
+	}
+	/* Per WDK, REG_LINK values are typically not NUL-terminated; trim defensively if present. */
+	while (tchars > 0 && target[tchars - 1] == 0)
+		tchars--;
+	while (tchars > 1 && target[tchars - 1] == '\\')
+		tchars--;
+	if (!tchars || target[0] != '\\')
+		return false;
+	*out_chars = tchars;
+	return true;
+}
+
 /*
  * Resolves a key path into `key` with the canonical path (CurrentControlSet
- * replaced by the control set) and the hive cell. A key exists when the hive
- * has it and no deletion hides it, or when the overlay created it.
+ * and REG_LINK symbolic links resolved) and the hive cell. A key exists when
+ * the hive has it and no deletion hides it, or when the overlay created it.
+ * When `open_link` is true (OBJ_OPENLINK), a final symbolic link component is
+ * opened as itself instead of being followed.
  */
-static NTSTATUS gb_cm_resolve_locked(const WCHAR *in, size_t chars, struct gb_cm_key *key)
+static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link,
+				   struct gb_cm_key *key)
 {
 	static const WCHAR ccs[] = L"CurrentControlSet";
 	static const WCHAR s1518[] = L"\\REGISTRY\\USER\\S-1-5-18";
 	static const WCHAR def_u[] = L"\\REGISTRY\\USER\\.DEFAULT";
-	struct gb_cm_mount *m = NULL;
-	size_t i, pos, best = 0, out;
-	WCHAR *src;
-	u32 cell;
+	WCHAR *buf, *cur_in, *next_in, *target;
+	size_t cur_len = chars;
+	unsigned int depth;
+	NTSTATUS st;
 
-	while (chars > 1 && in[chars - 1] == '\\')
-		chars--;
 	if (chars >= GB_CM_MAX_PATH)
 		return STATUS_OBJECT_NAME_INVALID;
-	/* On Windows, HKU\S-1-5-18 (LocalSystem) is an alias for HKU\.DEFAULT (both 23 WCHARs). */
-	if (gb_prefix_ci(in, chars, s1518, ARRAY_SIZE(s1518) - 1)) {
-		if (in != key->path)
-			memcpy(key->path, in, chars * sizeof(WCHAR));
-		memcpy(key->path, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
-		in = key->path;
-	}
-	key->hive = NULL;
-	key->cell = GB_HCELL_NIL;
-	key->is_volatile = false;
-
-	for (i = 0; i < gb_cm_mount_count; i++) {
-		if (gb_cm_mounts[i].chars > best &&
-		    gb_prefix_ci(in, chars, gb_cm_mounts[i].path, gb_cm_mounts[i].chars)) {
-			m = &gb_cm_mounts[i];
-			best = m->chars;
-		}
-	}
-	if (!m) {
-		if (in != key->path)
-			memcpy(key->path, in, chars * sizeof(WCHAR));
-		key->chars = chars;
-		if (gb_cm_is_virtual(key->path, chars))
-			return STATUS_SUCCESS;
-		/* e.g. \REGISTRY\USER\<sid> keys the overlay created */
-		if (gb_cmo_key_created(key->path, chars) && !gb_cmo_key_masked(key->path, chars)) {
-			key->is_volatile = gb_cmo_key_volatile(key->path, chars);
-			return STATUS_SUCCESS;
-		}
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-	}
-
-	/* Rebuild the path component by component (in and key->path may alias) */
-	src = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
-	if (!src)
+	buf = kmalloc_array(GB_CM_MAX_PATH * 3, sizeof(WCHAR), GFP_KERNEL);
+	if (!buf)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	memcpy(src, in, chars * sizeof(WCHAR));
-	memcpy(key->path, m->path, m->chars * sizeof(WCHAR));
-	out = m->chars;
-	key->hive = m->hive;
-	cell = m->hive->root;
-	pos = m->chars;
-	while (pos < chars) {
-		size_t start = ++pos, n;
-		const WCHAR *comp;
+	cur_in = buf;
+	next_in = buf + GB_CM_MAX_PATH;
+	target = buf + GB_CM_MAX_PATH * 2;
+	if (chars)
+		memcpy(cur_in, in, chars * sizeof(WCHAR));
 
-		while (pos < chars && src[pos] != '\\')
-			pos++;
-		n = pos - start;
-		if (!n)
+	for (depth = 0; ; depth++) {
+		struct gb_cm_mount *m = NULL;
+		size_t i, pos, best = 0, out;
+		bool followed = false;
+		u32 cell;
+
+		while (cur_len > 1 && cur_in[cur_len - 1] == '\\')
+			cur_len--;
+		if (!cur_len || cur_len >= GB_CM_MAX_PATH) {
+			st = STATUS_OBJECT_NAME_INVALID;
+			goto done;
+		}
+		/* On Windows, HKU\S-1-5-18 (LocalSystem) is an alias for HKU\.DEFAULT (23 WCHARs). */
+		if (gb_prefix_ci(cur_in, cur_len, s1518, ARRAY_SIZE(s1518) - 1))
+			memcpy(cur_in, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
+
+		key->hive = NULL;
+		key->cell = GB_HCELL_NIL;
+		key->is_volatile = false;
+		key->is_link = false;
+
+		for (i = 0; i < gb_cm_mount_count; i++) {
+			if (gb_cm_mounts[i].chars > best &&
+			    gb_prefix_ci(cur_in, cur_len, gb_cm_mounts[i].path,
+					 gb_cm_mounts[i].chars)) {
+				m = &gb_cm_mounts[i];
+				best = m->chars;
+			}
+		}
+
+		if (!m) {
+			pos = 0;
+			while (pos < cur_len) {
+				size_t rem, tchars = 0;
+				bool is_final;
+
+				if (cur_in[pos] == '\\')
+					pos++;
+				while (pos < cur_len && cur_in[pos] != '\\')
+					pos++;
+				rem = pos;
+				while (rem < cur_len && cur_in[rem] == '\\')
+					rem++;
+				is_final = (rem >= cur_len);
+				if (gb_cmo_key_created(cur_in, pos) &&
+				    !gb_cmo_key_masked(cur_in, pos) &&
+				    gb_cmo_key_is_link(cur_in, pos) &&
+				    (!is_final || !open_link)) {
+					if (depth >= GB_CM_MAX_LINK_DEPTH) {
+						st = STATUS_OBJECT_PATH_INVALID;
+						goto done;
+					}
+					if (!gb_cm_read_link_target(cur_in, pos, NULL,
+								    GB_HCELL_NIL, target,
+								    &tchars)) {
+						memcpy(key->path, cur_in, pos * sizeof(WCHAR));
+						key->chars = pos;
+						st = STATUS_OBJECT_NAME_NOT_FOUND;
+						goto done;
+					}
+					if (!is_final) {
+						size_t tail = cur_len - rem;
+
+						if (tchars + 1 + tail >= GB_CM_MAX_PATH) {
+							st = STATUS_OBJECT_NAME_INVALID;
+							goto done;
+						}
+						memcpy(next_in, target, tchars * sizeof(WCHAR));
+						next_in[tchars] = '\\';
+						memcpy(next_in + tchars + 1, cur_in + rem,
+						       tail * sizeof(WCHAR));
+						cur_len = tchars + 1 + tail;
+					} else {
+						memcpy(next_in, target, tchars * sizeof(WCHAR));
+						cur_len = tchars;
+					}
+					memcpy(cur_in, next_in, cur_len * sizeof(WCHAR));
+					followed = true;
+					break;
+				}
+			}
+			if (followed)
+				continue;
+			memcpy(key->path, cur_in, cur_len * sizeof(WCHAR));
+			key->chars = cur_len;
+			if (gb_cm_is_virtual(key->path, cur_len)) {
+				st = STATUS_SUCCESS;
+				goto done;
+			}
+			/* e.g. \REGISTRY\USER\<sid> keys the overlay created */
+			if (gb_cmo_key_created(key->path, cur_len) &&
+			    !gb_cmo_key_masked(key->path, cur_len)) {
+				key->is_volatile = gb_cmo_key_volatile(key->path, cur_len);
+				key->is_link = gb_cmo_key_is_link(key->path, cur_len);
+				st = STATUS_SUCCESS;
+				goto done;
+			}
+			st = STATUS_OBJECT_NAME_NOT_FOUND;
+			goto done;
+		}
+
+		memcpy(key->path, m->path, m->chars * sizeof(WCHAR));
+		out = m->chars;
+		key->hive = m->hive;
+		cell = m->hive->root;
+		pos = m->chars;
+		while (pos < cur_len) {
+			size_t start = ++pos, n, rem;
+			const WCHAR *comp;
+			bool is_final;
+
+			while (pos < cur_len && cur_in[pos] != '\\')
+				pos++;
+			n = pos - start;
+			if (!n)
+				continue;
+			rem = pos;
+			while (rem < cur_len && cur_in[rem] == '\\')
+				rem++;
+			is_final = (rem >= cur_len);
+			comp = cur_in + start;
+			if (cell == m->hive->root && m->control_set != GB_HCELL_NIL &&
+			    gb_eq_ci(comp, n, ccs, ARRAY_SIZE(ccs) - 1)) {
+				comp = m->ccs_name;
+				n = m->ccs_chars;
+				cell = m->control_set;
+			} else if (cell != GB_HCELL_NIL) {
+				cell = gb_hive_find_subkey(m->hive, cell, comp, n);
+			}
+			if (out + 1 + n >= GB_CM_MAX_PATH) {
+				st = STATUS_OBJECT_NAME_INVALID;
+				goto done;
+			}
+			key->path[out++] = '\\';
+			memcpy(key->path + out, comp, n * sizeof(WCHAR));
+			out += n;
+			if (cell != GB_HCELL_NIL && gb_cmo_key_masked(key->path, out))
+				cell = GB_HCELL_NIL;
+			if (cell == GB_HCELL_NIL && !gb_cmo_key_created(key->path, out)) {
+				key->chars = out;
+				st = is_final ? STATUS_OBJECT_NAME_NOT_FOUND :
+						STATUS_OBJECT_PATH_NOT_FOUND;
+				goto done;
+			}
+			if (gb_cm_key_is_link(key->path, out, m->hive, cell) &&
+			    (!is_final || !open_link)) {
+				size_t tchars = 0;
+
+				if (depth >= GB_CM_MAX_LINK_DEPTH) {
+					st = STATUS_OBJECT_PATH_INVALID;
+					goto done;
+				}
+				if (!gb_cm_read_link_target(key->path, out, m->hive, cell,
+							    target, &tchars)) {
+					key->chars = out;
+					st = STATUS_OBJECT_NAME_NOT_FOUND;
+					goto done;
+				}
+				if (!is_final) {
+					size_t tail = cur_len - rem;
+
+					if (tchars + 1 + tail >= GB_CM_MAX_PATH) {
+						st = STATUS_OBJECT_NAME_INVALID;
+						goto done;
+					}
+					memcpy(next_in, target, tchars * sizeof(WCHAR));
+					next_in[tchars] = '\\';
+					memcpy(next_in + tchars + 1, cur_in + rem,
+					       tail * sizeof(WCHAR));
+					cur_len = tchars + 1 + tail;
+				} else {
+					memcpy(next_in, target, tchars * sizeof(WCHAR));
+					cur_len = tchars;
+				}
+				memcpy(cur_in, next_in, cur_len * sizeof(WCHAR));
+				followed = true;
+				break;
+			}
+		}
+		if (followed)
 			continue;
-		comp = src + start;
-		if (cell == m->hive->root && m->control_set != GB_HCELL_NIL &&
-		    gb_eq_ci(comp, n, ccs, ARRAY_SIZE(ccs) - 1)) {
-			comp = m->ccs_name;
-			n = m->ccs_chars;
-			cell = m->control_set;
-		} else if (cell != GB_HCELL_NIL) {
-			cell = gb_hive_find_subkey(m->hive, cell, comp, n);
-		}
-		if (out + 1 + n >= GB_CM_MAX_PATH) {
-			kfree(src);
-			return STATUS_OBJECT_NAME_INVALID;
-		}
-		key->path[out++] = '\\';
-		memcpy(key->path + out, comp, n * sizeof(WCHAR));
-		out += n;
-		if (cell != GB_HCELL_NIL && gb_cmo_key_masked(key->path, out))
-			cell = GB_HCELL_NIL;
-		if (cell == GB_HCELL_NIL && !gb_cmo_key_created(key->path, out)) {
-			kfree(src);
-			key->chars = out;
-			return pos < chars ? STATUS_OBJECT_PATH_NOT_FOUND :
-					     STATUS_OBJECT_NAME_NOT_FOUND;
-		}
+		key->chars = out;
+		key->cell = cell;
+		key->is_volatile = gb_cmo_key_volatile(key->path, key->chars);
+		key->is_link = gb_cm_key_is_link(key->path, key->chars, key->hive, key->cell);
+		st = STATUS_SUCCESS;
+		goto done;
 	}
-	kfree(src);
-	key->chars = out;
-	key->cell = cell;
-	key->is_volatile = gb_cmo_key_volatile(key->path, key->chars);
-	return STATUS_SUCCESS;
+done:
+	kfree(buf);
+	return st;
 }
 
 /* ---- Boot ---- */
@@ -399,6 +578,81 @@ static void gb_cm_installation_build(void)
 	}
 }
 
+/*
+ * Creates standard NT kernel volatile registry symbolic links after boot hives
+ * are mounted (caller holds gb_cm_lock for writing):
+ *   \REGISTRY\MACHINE\SECURITY\SAM -> \REGISTRY\MACHINE\SAM\SAM
+ *   \REGISTRY\MACHINE\SYSTEM\ControlSetNNN\Hardware Profiles\Current -> ...\0001
+ */
+static void gb_cm_create_volatile_link(const WCHAR *link_path, size_t link_chars,
+				       const WCHAR *target_path, size_t target_chars)
+{
+	static const WCHAR sym_val[] = L"SymbolicLinkValue";
+
+	if (gb_cmo_create_key(link_path, link_chars, NULL, 0, true, true) == STATUS_SUCCESS)
+		(void)gb_cmo_set_value(link_path, link_chars, sym_val, ARRAY_SIZE(sym_val) - 1,
+				       GB_REG_LINK, (const u8 *)target_path,
+				       (u32)(target_chars * sizeof(WCHAR)), true);
+}
+
+static void gb_cm_seed_boot_links(void)
+{
+	static const WCHAR sec_root[] = L"\\REGISTRY\\MACHINE\\SECURITY";
+	static const WCHAR sec_sam[] = L"\\REGISTRY\\MACHINE\\SECURITY\\SAM";
+	static const WCHAR sam_sam[] = L"\\REGISTRY\\MACHINE\\SAM\\SAM";
+	static const WCHAR sys_root[] = L"\\REGISTRY\\MACHINE\\SYSTEM";
+	static const WCHAR hw_cur_sfx[] = L"\\Hardware Profiles\\Current";
+	static const WCHAR hw_0001_sfx[] = L"\\Hardware Profiles\\0001";
+	struct gb_cm_key *tmp;
+	unsigned int i;
+
+	tmp = kmalloc(sizeof(*tmp), GFP_KERNEL);
+	if (!tmp)
+		return;
+
+	/* \REGISTRY\MACHINE\SECURITY\SAM -> \REGISTRY\MACHINE\SAM\SAM */
+	if (gb_cm_resolve_opts(sec_root, ARRAY_SIZE(sec_root) - 1, false, tmp) == STATUS_SUCCESS &&
+	    tmp->hive &&
+	    gb_cm_resolve_opts(sam_sam, ARRAY_SIZE(sam_sam) - 1, false, tmp) == STATUS_SUCCESS &&
+	    gb_cm_resolve_opts(sec_sam, ARRAY_SIZE(sec_sam) - 1, true, tmp) != STATUS_SUCCESS)
+		gb_cm_create_volatile_link(sec_sam, ARRAY_SIZE(sec_sam) - 1,
+					   sam_sam, ARRAY_SIZE(sam_sam) - 1);
+
+	/* \REGISTRY\MACHINE\SYSTEM\ControlSetNNN\Hardware Profiles\Current -> ...\0001 */
+	for (i = 0; i < gb_cm_mount_count; i++) {
+		struct gb_cm_mount *m = &gb_cm_mounts[i];
+		WCHAR *p_cur, *p_0001;
+		size_t base_len, cur_len, p0001_len;
+
+		if (m->dynamic || !m->hive || m->control_set == GB_HCELL_NIL ||
+		    !gb_eq_ci(m->path, m->chars, sys_root, ARRAY_SIZE(sys_root) - 1))
+			continue;
+		base_len = m->chars + 1 + m->ccs_chars;
+		cur_len = base_len + ARRAY_SIZE(hw_cur_sfx) - 1;
+		p0001_len = base_len + ARRAY_SIZE(hw_0001_sfx) - 1;
+		if (cur_len >= GB_CM_MAX_PATH || p0001_len >= GB_CM_MAX_PATH)
+			break;
+		p_cur = kmalloc_array(GB_CM_MAX_PATH * 2, sizeof(WCHAR), GFP_KERNEL);
+		if (!p_cur)
+			break;
+		p_0001 = p_cur + GB_CM_MAX_PATH;
+		memcpy(p_cur, m->path, m->chars * sizeof(WCHAR));
+		p_cur[m->chars] = '\\';
+		memcpy(p_cur + m->chars + 1, m->ccs_name, m->ccs_chars * sizeof(WCHAR));
+		memcpy(p_0001, p_cur, base_len * sizeof(WCHAR));
+		memcpy(p_cur + base_len, hw_cur_sfx, (ARRAY_SIZE(hw_cur_sfx) - 1) * sizeof(WCHAR));
+		memcpy(p_0001 + base_len, hw_0001_sfx,
+		       (ARRAY_SIZE(hw_0001_sfx) - 1) * sizeof(WCHAR));
+		if (gb_cm_resolve_opts(p_0001, p0001_len, false, tmp) == STATUS_SUCCESS &&
+		    gb_cm_resolve_opts(p_cur, cur_len, true, tmp) != STATUS_SUCCESS)
+			gb_cm_create_volatile_link(p_cur, cur_len, p_0001, p0001_len);
+		kfree(p_cur);
+		break;
+	}
+
+	kfree(tmp);
+}
+
 int gb_cm_boot(struct gb_boot *req)
 {
 	char *journal;
@@ -451,6 +705,7 @@ int gb_cm_boot(struct gb_boot *req)
 		if (rc)
 			pr_warn("glassbone: importing %s: %d\n", req->import_journal, rc);
 	}
+	gb_cm_seed_boot_links();
 	up_write(&gb_cm_lock);
 	kfree(journal);
 	(void)gb_host_load_apiset_schema(req->system_root);
@@ -1096,7 +1351,7 @@ static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
 	else
 		down_read(&gb_cm_lock);
 	memcpy(cur->path, k->path, k->chars * sizeof(WCHAR));
-	st = gb_cm_resolve_locked(cur->path, k->chars, cur);
+	st = gb_cm_resolve_opts(cur->path, k->chars, k->is_link, cur);
 	st = st ? STATUS_KEY_DELETED : fn(cur, ctx);
 	if (write)
 		up_write(&gb_cm_lock);
@@ -1133,7 +1388,9 @@ NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attr
 	st = gb_cm_compose(root, name, chars, key->path, &n);
 	if (!st) {
 		down_read(&gb_cm_lock);
-		st = gb_cm_service_status(gb_cm_resolve_locked(key->path, n, key));
+		st = gb_cm_service_status(gb_cm_resolve_opts(key->path, n,
+							     !!(attributes & GB_OBJ_OPENLINK),
+							     key));
 		up_read(&gb_cm_lock);
 	}
 	if (!st)
@@ -1164,31 +1421,39 @@ NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG at
 	if (st)
 		goto out;
 	down_write(&gb_cm_lock);
-	st = gb_cm_resolve_locked(key->path, n, key);
-	if (!st) {
-		if (disposition)
-			*disposition = GB_REG_OPENED_EXISTING_KEY;
-	} else if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
-		/* The parent must exist; the key path is canonical up to it */
-		pn = key->chars;
-		while (pn > 0 && key->path[pn - 1] != '\\')
-			pn--;
-		if (pn < 2) {
-			st = STATUS_OBJECT_NAME_INVALID;
-		} else {
-			memcpy(parent->path, key->path, (pn - 1) * sizeof(WCHAR));
-			st = gb_cm_resolve_locked(parent->path, pn - 1, parent);
-			if (!st && !parent->hive && !gb_cmo_key_created(parent->path, parent->chars))
-				st = STATUS_ACCESS_DENIED; /* nothing directly above the hives */
-			if (!st && parent->is_volatile && !(options & GB_REG_OPTION_VOLATILE))
-				st = STATUS_CHILD_MUST_BE_VOLATILE;
-			if (!st)
-				st = gb_cmo_create_key(key->path, key->chars, class_data, class_len,
-						       options & GB_REG_OPTION_VOLATILE);
-			if (!st)
-				st = gb_cm_resolve_locked(key->path, key->chars, key);
-			if (!st && disposition)
-				*disposition = GB_REG_CREATED_NEW_KEY;
+	{
+		bool open_link = !!(attributes & GB_OBJ_OPENLINK);
+		bool is_volatile = !!(options & GB_REG_OPTION_VOLATILE);
+		bool is_link = !!(options & GB_REG_OPTION_CREATE_LINK);
+
+		st = gb_cm_resolve_opts(key->path, n, open_link, key);
+		if (!st) {
+			if (disposition)
+				*disposition = GB_REG_OPENED_EXISTING_KEY;
+		} else if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+			/* The parent must exist; the key path is canonical up to it */
+			pn = key->chars;
+			while (pn > 0 && key->path[pn - 1] != '\\')
+				pn--;
+			if (pn < 2) {
+				st = STATUS_OBJECT_NAME_INVALID;
+			} else {
+				memcpy(parent->path, key->path, (pn - 1) * sizeof(WCHAR));
+				st = gb_cm_resolve_opts(parent->path, pn - 1, false, parent);
+				if (!st && !parent->hive &&
+				    !gb_cmo_key_created(parent->path, parent->chars))
+					st = STATUS_ACCESS_DENIED; /* nothing directly above hives */
+				if (!st && parent->is_volatile && !is_volatile)
+					st = STATUS_CHILD_MUST_BE_VOLATILE;
+				if (!st)
+					st = gb_cmo_create_key(key->path, key->chars, class_data,
+							       class_len, is_volatile, is_link);
+				if (!st)
+					st = gb_cm_resolve_opts(key->path, key->chars,
+								open_link || is_link, key);
+				if (!st && disposition)
+					*disposition = GB_REG_CREATED_NEW_KEY;
+			}
 		}
 	}
 	up_write(&gb_cm_lock);
@@ -1250,7 +1515,7 @@ static NTSTATUS gb_cm_do_enumerate_key(struct gb_cm_key *k, void *p)
 	memcpy(sub->path, k->path, k->chars * sizeof(WCHAR));
 	sub->path[k->chars] = '\\';
 	memcpy(sub->path + k->chars + 1, name, n * sizeof(WCHAR));
-	st = gb_cm_resolve_locked(sub->path, k->chars + 1 + n, sub);
+	st = gb_cm_resolve_opts(sub->path, k->chars + 1 + n, true, sub);
 	if (!st)
 		st = gb_cm_key_record(sub, c->klass, c->buf, c->cap, c->needed);
 	kfree(sub);
@@ -1467,7 +1732,24 @@ NTSTATUS gb_svc_NtOpenKey(const u64 *a)
 /* NtOpenKeyEx(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG OpenOptions) */
 NTSTATUS gb_svc_NtOpenKeyEx(const u64 *a)
 {
-	return gb_svc_NtOpenKey(a);
+	WCHAR *name = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	OBJECT_ATTRIBUTES oa;
+	size_t chars;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!name)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_cm_user_oa(a[2], &oa, name, &chars);
+	if (!st) {
+		if ((ULONG)a[3] & GB_REG_OPTION_OPEN_LINK)
+			oa.Attributes |= GB_OBJ_OPENLINK;
+		st = gb_cm_open_key(oa.RootDirectory, name, chars, oa.Attributes, &h);
+	}
+	if (!st)
+		st = gb_cm_put_handle(a[0], h);
+	kfree(name);
+	return st;
 }
 
 /*
@@ -1825,7 +2107,16 @@ static NTSTATUS NTAPI cm_ZwOpenKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTR
 static NTSTATUS NTAPI cm_ZwOpenKeyEx(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 				     ULONG options)
 {
-	return cm_ZwOpenKey(out, access, oa);
+	ULONG attrs;
+
+	if (!out || !oa)
+		return STATUS_INVALID_PARAMETER;
+	attrs = oa->Attributes;
+	if (options & GB_REG_OPTION_OPEN_LINK)
+		attrs |= GB_OBJ_OPENLINK;
+	return gb_cm_open_key(oa->RootDirectory, oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+			      oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+			      attrs, out);
 }
 
 static NTSTATUS NTAPI cm_ZwCreateKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -1994,7 +2285,7 @@ static void gb_cm_seed_hardware_keys(void)
 		size_t n = gb_wlen(hw_keys[i]);
 
 		if (!gb_cmo_key_created(hw_keys[i], n))
-			(void)gb_cmo_create_key(hw_keys[i], n, NULL, 0, true);
+			(void)gb_cmo_create_key(hw_keys[i], n, NULL, 0, true, false);
 	}
 	for (cpu = 0; cpu < ncpus; cpu++) {
 		size_t plen, wlen;
@@ -2004,7 +2295,7 @@ static void gb_cm_seed_hardware_keys(void)
 			 cpu);
 		plen = gb_cm_ascii_to_utf16z(cpu_path_a, cpu_path, ARRAY_SIZE(cpu_path)) - 1;
 		if (!gb_cmo_key_created(cpu_path, plen))
-			(void)gb_cmo_create_key(cpu_path, plen, NULL, 0, true);
+			(void)gb_cmo_create_key(cpu_path, plen, NULL, 0, true, false);
 
 		(void)gb_cmo_set_value(cpu_path, plen, val_mhz, gb_wlen(val_mhz),
 				       GB_REG_DWORD, (const u8 *)&mhz, sizeof(mhz), true);

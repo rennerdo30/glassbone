@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,14 +21,22 @@
 #include "glassbone_uapi.h"
 
 #define OBJ_CASE_INSENSITIVE 0x40
+#define OBJ_OPENLINK 0x100
 #define KEY_READ 0x20019
+#define KEY_ALL_ACCESS 0xF003F
 #define KEY_BASIC 0
 #define KEY_FULL 2
+#define KEY_NAME 3
 #define KV_PARTIAL 2
 #define REG_SZ 1
+#define REG_LINK 6
+#define REG_OPTION_VOLATILE 0x1
+#define REG_OPTION_CREATE_LINK 0x2
+#define REG_OPTION_OPEN_LINK 0x8
 #define STATUS_SUCCESS 0
 #define STATUS_NO_MORE_ENTRIES ((int32_t)0x8000001A)
 #define STATUS_BUFFER_OVERFLOW ((int32_t)0x80000005)
+#define STATUS_OBJECT_PATH_INVALID ((int32_t)0xC0000039)
 #define NAME_CHARS 256
 #define BIG_DATA_SEGMENT 16344
 #define BIG_VALUE_CAP (256 * 1024)
@@ -260,6 +269,221 @@ static void check_writes(const char *phase)
 	      "a deleted key is gone");
 }
 
+static int32_t open_key_opts(const char *path, uint64_t root, uint32_t attrs, uint64_t *h)
+{
+	uint16_t buf[NAME_CHARS];
+	struct ustr u;
+	struct oattr oa = { .length = sizeof(oa), .root = root, .name = &u,
+			    .attributes = OBJ_CASE_INSENSITIVE | attrs };
+
+	*h = 0;
+	make_ustr(&u, buf, path);
+	return service("NtOpenKey", (uint64_t)(uintptr_t)h, KEY_ALL_ACCESS,
+		       (uint64_t)(uintptr_t)&oa, 0, 0, 0);
+}
+
+static int32_t create_key_opts(const char *path, uint32_t attrs, uint32_t options,
+			       uint64_t *h, uint32_t *disposition)
+{
+	uint16_t buf[NAME_CHARS];
+	struct ustr u;
+	struct oattr oa = { .length = sizeof(oa), .name = &u,
+			    .attributes = OBJ_CASE_INSENSITIVE | attrs };
+	struct gb_service_lookup lk = { 0 };
+	struct gb_service_call call = { 0 };
+
+	*h = 0;
+	make_ustr(&u, buf, path);
+	strncpy(lk.name, "NtCreateKey", sizeof(lk.name) - 1);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) || lk.service < 0)
+		return -1;
+	call.service = (uint32_t)lk.service;
+	call.args[0] = (uint64_t)(uintptr_t)h;
+	call.args[1] = KEY_ALL_ACCESS;
+	call.args[2] = (uint64_t)(uintptr_t)&oa;
+	call.args[5] = options;
+	call.args[6] = (uint64_t)(uintptr_t)disposition;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
+		return -2;
+	return call.nt_status;
+}
+
+static int32_t set_link_target(uint64_t link_key, const char *target)
+{
+	uint16_t nbuf[NAME_CHARS], tbuf[NAME_CHARS];
+	struct ustr u, tu;
+
+	make_ustr(&u, nbuf, "SymbolicLinkValue");
+	make_ustr(&tu, tbuf, target);
+	return service("NtSetValueKey", link_key, (uint64_t)(uintptr_t)&u, 0, REG_LINK,
+		       (uint64_t)(uintptr_t)tbuf, tu.length);
+}
+
+static int query_key_name_ascii(uint64_t key, char *out, size_t cap)
+{
+	uint8_t rec[512];
+	uint32_t ret = 0, len = 0, i;
+
+	out[0] = 0;
+	if (service("NtQueryKey", key, KEY_NAME, (uint64_t)(uintptr_t)rec, sizeof(rec),
+		    (uint64_t)(uintptr_t)&ret, 0) != STATUS_SUCCESS)
+		return 0;
+	memcpy(&len, rec, 4);
+	for (i = 0; i < len / 2 && i + 1 < cap; i++)
+		out[i] = (char)rec[4 + 2 * i];
+	out[i] = 0;
+	return 1;
+}
+
+static void check_symlinks(void)
+{
+	const char *target = "\\Registry\\Machine\\Software\\GbSymTarget";
+	const char *target_sub = "\\Registry\\Machine\\Software\\GbSymTarget\\Sub";
+	const char *link = "\\Registry\\Machine\\Software\\GbSymLink";
+	const char *link_sub = "\\Registry\\Machine\\Software\\GbSymLink\\Sub";
+	const char *loop_a = "\\Registry\\Machine\\Software\\GbSymLoopA";
+	const char *loop_b = "\\Registry\\Machine\\Software\\GbSymLoopB";
+	uint64_t h_tgt = 0, h_sub = 0, h_lnk = 0, h_via = 0, h_via_sub = 0;
+	uint64_t h_la = 0, h_lb = 0, h_bad = 0, h_sam = 0, h_sec_sam = 0, h_sec_lnk = 0;
+	uint32_t disp = 0, val = 0, vtype = 0, vlen = 0, ret = 0;
+	uint16_t nbuf[NAME_CHARS];
+	uint8_t rec[256];
+	struct ustr u;
+	char kname[256];
+	int32_t st;
+
+	st = create_key_opts(target, 0, REG_OPTION_VOLATILE, &h_tgt, &disp);
+	check(st == STATUS_SUCCESS && disp == REG_CREATED_NEW_KEY,
+	      "REG_LINK test creates volatile target key");
+	st = create_key_opts(target_sub, 0, REG_OPTION_VOLATILE, &h_sub, &disp);
+	check(st == STATUS_SUCCESS && disp == REG_CREATED_NEW_KEY,
+	      "REG_LINK test creates volatile target subkey");
+	check(set_dword(h_sub, "Before", 0x11223344u) == STATUS_SUCCESS,
+	      "REG_LINK test sets initial value on target subkey");
+
+	st = create_key_opts(link, 0, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, &h_lnk, &disp);
+	check(st == STATUS_SUCCESS && disp == REG_CREATED_NEW_KEY && h_lnk != 0,
+	      "NtCreateKey creates volatile REG_LINK key");
+	st = set_link_target(h_lnk, target);
+	check(st == STATUS_SUCCESS, "NtSetValueKey sets SymbolicLinkValue (REG_LINK)");
+	close_handle(h_lnk);
+
+	/* Open through symlink and verify canonical resolved path */
+	st = open_key(link, 0, &h_via);
+	check(st == STATUS_SUCCESS && h_via != 0 &&
+	      query_key_name_ascii(h_via, kname, sizeof(kname)) &&
+	      !strcasecmp(kname, target),
+	      "NtOpenKey follows REG_LINK to target key");
+	if (h_via)
+		close_handle(h_via);
+
+	/* Open subkey through symlink, read existing value, write new value back to target */
+	st = open_key_opts(link_sub, 0, 0, &h_via_sub);
+	check(st == STATUS_SUCCESS && h_via_sub != 0,
+	      "NtOpenKey traverses subkeys beneath REG_LINK");
+	check(get_dword(h_via_sub, "Before", &val) == STATUS_SUCCESS && val == 0x11223344u,
+	      "reading value through REG_LINK returns target value");
+	check(set_dword(h_via_sub, "ThroughLink", 0x55667788u) == STATUS_SUCCESS &&
+	      get_dword(h_sub, "ThroughLink", &val) == STATUS_SUCCESS && val == 0x55667788u,
+	      "writing value through REG_LINK updates target key");
+	if (h_via_sub)
+		close_handle(h_via_sub);
+
+	/* Open link itself with OBJ_OPENLINK and inspect SymbolicLinkValue */
+	st = open_key_opts(link, 0, OBJ_OPENLINK, &h_lnk);
+	check(st == STATUS_SUCCESS && h_lnk != 0 &&
+	      query_key_name_ascii(h_lnk, kname, sizeof(kname)) &&
+	      !strcasecmp(kname, link),
+	      "NtOpenKey(OBJ_OPENLINK) opens the link key itself");
+	make_ustr(&u, nbuf, "SymbolicLinkValue");
+	memset(rec, 0, sizeof(rec));
+	st = service("NtQueryValueKey", h_lnk, (uint64_t)(uintptr_t)&u, KV_PARTIAL,
+		     (uint64_t)(uintptr_t)rec, sizeof(rec), (uint64_t)(uintptr_t)&ret);
+	if (st == STATUS_SUCCESS) {
+		memcpy(&vtype, rec + 4, 4);
+		memcpy(&vlen, rec + 8, 4);
+	}
+	check(st == STATUS_SUCCESS && vtype == REG_LINK && vlen == strlen(target) * 2,
+	      "OBJ_OPENLINK reads SymbolicLinkValue with type REG_LINK");
+
+	/* Also verify NtOpenKeyEx(REG_OPTION_OPEN_LINK) opens the link itself */
+	{
+		uint16_t lbuf[NAME_CHARS];
+		struct ustr lu;
+		struct oattr loa = { .length = sizeof(loa), .name = &lu,
+				     .attributes = OBJ_CASE_INSENSITIVE };
+		uint64_t h_ex = 0;
+
+		make_ustr(&lu, lbuf, link);
+		st = service("NtOpenKeyEx", (uint64_t)(uintptr_t)&h_ex, KEY_READ,
+			     (uint64_t)(uintptr_t)&loa, REG_OPTION_OPEN_LINK, 0, 0);
+		check(st == STATUS_SUCCESS && h_ex != 0 &&
+		      query_key_name_ascii(h_ex, kname, sizeof(kname)) &&
+		      !strcasecmp(kname, link),
+		      "NtOpenKeyEx(REG_OPTION_OPEN_LINK) opens the link key itself");
+		if (h_ex)
+			close_handle(h_ex);
+	}
+
+	/* Delete the link via OBJ_OPENLINK without deleting the target */
+	st = service("NtDeleteKey", h_lnk, 0, 0, 0, 0, 0);
+	close_handle(h_lnk);
+	check(st == STATUS_SUCCESS &&
+	      open_key_opts(link, 0, OBJ_OPENLINK, &h_bad) == STATUS_OBJECT_NAME_NOT_FOUND &&
+	      get_dword(h_sub, "Before", &val) == STATUS_SUCCESS && val == 0x11223344u,
+	      "NtDeleteKey on OBJ_OPENLINK deletes only the link, leaving target intact");
+
+	/* Symlink loop detection */
+	st = create_key_opts(loop_a, 0, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, &h_la, &disp);
+	if (st == STATUS_SUCCESS)
+		(void)set_link_target(h_la, loop_b);
+	st = create_key_opts(loop_b, 0, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, &h_lb, &disp);
+	if (st == STATUS_SUCCESS)
+		(void)set_link_target(h_lb, loop_a);
+	st = open_key(loop_a, 0, &h_bad);
+	check(st == STATUS_OBJECT_PATH_INVALID && h_bad == 0,
+	      "REG_LINK loop stops with STATUS_OBJECT_PATH_INVALID");
+	if (h_la) {
+		(void)service("NtDeleteKey", h_la, 0, 0, 0, 0, 0);
+		close_handle(h_la);
+	}
+	if (h_lb) {
+		(void)service("NtDeleteKey", h_lb, 0, 0, 0, 0, 0);
+		close_handle(h_lb);
+	}
+
+	/* Cleanup test target */
+	if (h_sub) {
+		(void)service("NtDeleteKey", h_sub, 0, 0, 0, 0, 0);
+		close_handle(h_sub);
+	}
+	if (h_tgt) {
+		(void)service("NtDeleteKey", h_tgt, 0, 0, 0, 0, 0);
+		close_handle(h_tgt);
+	}
+
+	/* Standard NT boot symlink: \REGISTRY\MACHINE\SECURITY\SAM -> \REGISTRY\MACHINE\SAM\SAM */
+	if (open_key("\\Registry\\Machine\\SAM\\SAM", 0, &h_sam) == STATUS_SUCCESS) {
+		close_handle(h_sam);
+		st = open_key("\\Registry\\Machine\\SECURITY\\SAM", 0, &h_sec_sam);
+		check(st == STATUS_SUCCESS && h_sec_sam != 0 &&
+		      query_key_name_ascii(h_sec_sam, kname, sizeof(kname)) &&
+		      !strcasecmp(kname, "\\Registry\\Machine\\SAM\\SAM"),
+		      "\\Registry\\Machine\\SECURITY\\SAM links to \\Registry\\Machine\\SAM\\SAM");
+		if (h_sec_sam)
+			close_handle(h_sec_sam);
+
+		st = open_key_opts("\\Registry\\Machine\\SECURITY\\SAM", 0, OBJ_OPENLINK,
+				   &h_sec_lnk);
+		check(st == STATUS_SUCCESS && h_sec_lnk != 0 &&
+		      query_key_name_ascii(h_sec_lnk, kname, sizeof(kname)) &&
+		      !strcasecmp(kname, "\\Registry\\Machine\\SECURITY\\SAM"),
+		      "\\Registry\\Machine\\SECURITY\\SAM opens as link with OBJ_OPENLINK");
+		if (h_sec_lnk)
+			close_handle(h_sec_lnk);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct gb_boot boot = { 0 };
@@ -474,6 +698,8 @@ int main(int argc, char **argv)
 			close_handle(cpu0);
 		}
 	}
+
+	check_symlinks();
 
 	close_handle(sub);
 	close_handle(lsa);
