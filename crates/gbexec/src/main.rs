@@ -1411,15 +1411,6 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         }
     }
 
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec] trapped NT syscall raw=0x{raw_ssn:04x} canon=0x{ssn:04x} (a0=0x{:x}, a1=0x{:x})",
-            args[0],
-            args[1]
-        );
-    }
-
     let status = if let Some(nt_name) = resolve_ssn_name(raw_ssn) {
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
@@ -1932,6 +1923,14 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         }
         nt_syscalls::dispatch_nt_syscall(nt_name, raw_ssn, &args)
     } else {
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gbexec] trapped NT syscall raw=0x{raw_ssn:04x} canon=0x{ssn:04x} (a0=0x{:x}, a1=0x{:x})",
+                args[0],
+                args[1]
+            );
+        }
         match ssn {
             NT_SSN_TERMINATE_PROCESS => {
                 nt_syscalls::dispatch_nt_syscall("NtTerminateProcess", raw_ssn, &args)

@@ -98,6 +98,13 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
     }
 }
 
+fn trace_registry_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("GLASSBONE_TRACE_REG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Runs the system call in the kernel.
 pub fn call(name: &str, args: &[u64; 11]) -> i32 {
     const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
@@ -105,7 +112,7 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
         return STATUS_NOT_IMPLEMENTED;
     };
     let status = kernel_service_call(id, args);
-    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 && trace_registry_enabled() {
         let what = match name {
             "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" if args[2] != 0 => {
                 let a = unsafe { &*(args[2] as *const ObjectAttributes) };
