@@ -1263,6 +1263,190 @@ int main(void)
 		}
 	}
 
+	/* 10. Volume device opens (\??\C:, \GLOBAL??\C:, \Device\HarddiskVolume1) vs root dir (\??\C:\) */
+	{
+		int32_t s_ioctl = svc_lookup("NtDeviceIoControlFile");
+		uint16_t path_w[128];
+		struct ustr path_us;
+		uint64_t vh = 0;
+
+		/* 10a. \??\C: with FILE_NON_DIRECTORY_FILE opens the volume device */
+		make_ustr(&path_us, path_w, "\\??\\C:");
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &path_us;
+		oa.attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U; /* SYNCHRONIZE | FILE_READ_ATTRIBUTES */
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3; /* FILE_SHARE_READ | FILE_SHARE_WRITE */
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && vh != 0 && io.info == 1,
+		      "NtCreateFile('\\??\\C:', FILE_NON_DIRECTORY_FILE) opens volume device");
+
+		if (vh) {
+			uint32_t query[3] = { 7U /* StorageDeviceSeekPenaltyProperty */, 0U, 0U };
+			_Alignas(8) uint8_t out_buf[128];
+
+			/* StorageDeviceSeekPenaltyProperty (12B) */
+			memset(out_buf, 0xa5, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = vh;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x002D1400U; /* IOCTL_STORAGE_QUERY_PROPERTY */
+			args[6] = (uintptr_t)query;
+			args[7] = sizeof(query);
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 12U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 12U &&
+			      *(uint32_t *)(out_buf + 0) == 12U &&
+			      *(uint32_t *)(out_buf + 4) == 12U &&
+			      out_buf[8] == 0U,
+			      "IOCTL_STORAGE_QUERY_PROPERTY SeekPenalty reports non-rotational SSD");
+
+			/* StorageDeviceProperty: 8B header probe then full fetch */
+			query[0] = 0U; /* StorageDeviceProperty */
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 8U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 8U &&
+			      *(uint32_t *)(out_buf + 0) == 40U &&
+			      *(uint32_t *)(out_buf + 4) >= 40U &&
+			      *(uint32_t *)(out_buf + 4) <= sizeof(out_buf),
+			      "IOCTL_STORAGE_QUERY_PROPERTY DeviceProperty 8B header probe succeeds");
+
+			{
+				uint32_t need = *(uint32_t *)(out_buf + 4);
+
+				memset(out_buf, 0, sizeof(out_buf));
+				memset(&io, 0, sizeof(io));
+				args[8] = (uintptr_t)out_buf;
+				args[9] = need;
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == need &&
+				      *(uint32_t *)(out_buf + 0) == 40U &&
+				      *(uint32_t *)(out_buf + 4) == need &&
+				      out_buf[10] == 0U && /* RemovableMedia == FALSE */
+				      *(uint32_t *)(out_buf + 28) == 0x11U, /* BusTypeNvme */
+				      "IOCTL_STORAGE_QUERY_PROPERTY DeviceProperty returns full NVMe descriptor");
+			}
+
+			/* StorageAccessAlignmentProperty + StorageDeviceTrimProperty */
+			query[0] = 6U;
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[9] = 28U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 28U &&
+			      *(uint32_t *)(out_buf + 16) == 512U &&
+			      *(uint32_t *)(out_buf + 20) == 4096U,
+			      "IOCTL_STORAGE_QUERY_PROPERTY AccessAlignment reports 512/4096 sectors");
+
+			query[0] = 8U;
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[9] = 12U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 12U && out_buf[8] == 1U,
+			      "IOCTL_STORAGE_QUERY_PROPERTY Trim reports TrimEnabled=1");
+
+			/* IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS */
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x00560000U;
+			args[6] = 0;
+			args[7] = 0;
+			args[9] = 32U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 32U &&
+			      *(uint32_t *)(out_buf + 0) == 1U &&
+			      *(int64_t *)(out_buf + 24) > 0,
+			      "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS returns 1 extent with positive length");
+
+			close_handle(vh);
+			vh = 0;
+		}
+
+		/* 10b. \??\C: with FILE_DIRECTORY_FILE -> STATUS_NOT_A_DIRECTORY */
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == 0xC0000103U /* STATUS_NOT_A_DIRECTORY */ && vh == 0,
+		      "NtCreateFile('\\??\\C:', FILE_DIRECTORY_FILE) returns STATUS_NOT_A_DIRECTORY");
+
+		/* 10c. \Device\HarddiskVolume1 with FILE_NON_DIRECTORY_FILE opens volume device */
+		make_ustr(&path_us, path_w, "\\Device\\HarddiskVolume1");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && vh != 0,
+		      "NtCreateFile('\\Device\\HarddiskVolume1', FILE_NON_DIRECTORY_FILE) opens volume device");
+		if (vh) {
+			uint32_t dev_num[3] = { 0, 0, 0 };
+
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = vh;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x002D1080U; /* IOCTL_STORAGE_GET_DEVICE_NUMBER */
+			args[8] = (uintptr_t)dev_num;
+			args[9] = sizeof(dev_num);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == sizeof(dev_num) &&
+			      dev_num[0] == 7U && dev_num[2] == 1U,
+			      "IOCTL_STORAGE_GET_DEVICE_NUMBER succeeds on HarddiskVolume1 handle");
+			close_handle(vh);
+			vh = 0;
+		}
+
+		/* 10d. \??\C:\ (with trailing backslash) is still the root directory */
+		make_ustr(&path_us, path_w, "\\??\\C:\\");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == 0xC00000BAU /* STATUS_FILE_IS_A_DIRECTORY */ && vh == 0,
+		      "NtCreateFile('\\??\\C:\\', FILE_NON_DIRECTORY_FILE) returns STATUS_FILE_IS_A_DIRECTORY");
+
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && vh != 0,
+		      "NtCreateFile('\\??\\C:\\', FILE_DIRECTORY_FILE) opens root directory");
+		if (vh) {
+			close_handle(vh);
+			vh = 0;
+		}
+	}
+
 	close(g_fd);
 	printf("file_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;
