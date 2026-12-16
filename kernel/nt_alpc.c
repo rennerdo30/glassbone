@@ -2023,6 +2023,49 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 	return st;
 }
 
+static void gb_alpc_trace_connect(const char *key, NTSTATUS st)
+{
+	static DEFINE_SPINLOCK(seen_lock);
+	static struct {
+		pid_t pid;
+		u32 st;
+		char key[128];
+	} seen[32];
+	static unsigned int seen_next;
+	pid_t pid;
+	unsigned long flags;
+	unsigned int i;
+	bool is_new = true;
+
+	if (likely(!gb_trace_session))
+		return;
+	if (NT_SUCCESS(st)) {
+		pr_info_ratelimited("glassbone[alpc]: connect pid=%d name=%*pE st=%08x\n",
+			task_tgid_vnr(current), (int)strnlen(key, 255), key, (u32)st);
+		return;
+	}
+	pid = task_tgid_vnr(current);
+	spin_lock_irqsave(&seen_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(seen); i++) {
+		if (seen[i].pid == pid && seen[i].st == (u32)st &&
+		    !strncmp(seen[i].key, key, sizeof(seen[i].key) - 1)) {
+			is_new = false;
+			break;
+		}
+	}
+	if (is_new) {
+		unsigned int slot = seen_next++ % ARRAY_SIZE(seen);
+
+		seen[slot].pid = pid;
+		seen[slot].st = (u32)st;
+		strscpy(seen[slot].key, key, sizeof(seen[slot].key));
+	}
+	spin_unlock_irqrestore(&seen_lock, flags);
+	if (is_new)
+		pr_info_ratelimited("glassbone[alpc]: connect-fail pid=%d name=%*pE st=%08x\n",
+			pid, (int)strnlen(key, 255), key, (u32)st);
+}
+
 /* NtAlpcConnectPort(PortHandle, PUNICODE_STRING PortName, ..., PSID RequiredServerSid, ...) */
 NTSTATUS gb_svc_NtAlpcConnectPort(const u64 *a)
 {
@@ -2034,12 +2077,14 @@ NTSTATUS gb_alpc_NtAlpcConnectPort(bool from_kernel, const u64 *a)
 	char key[256];
 	NTSTATUS st;
 
-	if (!gb_alpc_read_ustr_key(from_kernel, a[1], key, sizeof(key)))
+	if (!gb_alpc_read_ustr_key(from_kernel, a[1], key, sizeof(key))) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[alpc]: connect pid=%d bad-key\n",
+					    task_tgid_vnr(current));
 		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
 	st = gb_alpc_connect_common(from_kernel, key, a, a[5]);
-	if (unlikely(gb_trace_session))
-		pr_info_ratelimited("glassbone[alpc]: connect pid=%d name=%*pE st=%08x\n",
-			task_tgid_vnr(current), (int)strnlen(key, 255), key, (u32)st);
+	gb_alpc_trace_connect(key, st);
 	return st;
 }
 
@@ -2057,12 +2102,14 @@ NTSTATUS gb_alpc_NtAlpcConnectPortEx(bool from_kernel, const u64 *a)
 	char key[256];
 	NTSTATUS st;
 
-	if (!gb_alpc_read_oa_key(from_kernel, a[1], key, sizeof(key), NULL))
+	if (!gb_alpc_read_oa_key(from_kernel, a[1], key, sizeof(key), NULL)) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[alpc]: connect pid=%d bad-key\n",
+					    task_tgid_vnr(current));
 		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
 	st = gb_alpc_connect_common(from_kernel, key, a, 0);
-	if (unlikely(gb_trace_session))
-		pr_info_ratelimited("glassbone[alpc]: connect pid=%d name=%*pE st=%08x\n",
-			task_tgid_vnr(current), (int)strnlen(key, 255), key, (u32)st);
+	gb_alpc_trace_connect(key, st);
 	return st;
 }
 
@@ -3836,7 +3883,8 @@ NTSTATUS gb_alpc_NtAlpcCancelMessage(bool from_kernel, const u64 *a)
 /* Both open operations share the same x64 arguments. Preserve a zero
  * desired mask instead of silently granting full process or thread access.
  */
-static NTSTATUS gb_alpc_open_sender(const u64 *a, enum gb_sender_object kind)
+static NTSTATUS gb_alpc_open_sender(bool from_kernel, const u64 *a,
+				    enum gb_sender_object kind)
 {
 	HANDLE port = (HANDLE)(uintptr_t)a[1], h = NULL;
 	struct gb_port_message_u pm;
@@ -3846,17 +3894,21 @@ static NTSTATUS gb_alpc_open_sender(const u64 *a, enum gb_sender_object kind)
 
 	if (!a[0] || !a[2])
 		return STATUS_INVALID_PARAMETER;
-	if (gb_ob_is_kernel_handle(port))
+	if (!from_kernel && gb_ob_is_kernel_handle(port))
 		return STATUS_INVALID_HANDLE;
-	if (copy_from_user(&pm, (const void __user *)(uintptr_t)a[2], sizeof(pm)))
+	if (gb_alpc_copy_in(from_kernel, &pm, a[2], sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
 	if (a[5]) {
 		OBJECT_ATTRIBUTES oa;
 
-		if (copy_from_user(&oa, (const void __user *)(uintptr_t)a[5], sizeof(oa)))
+		if (gb_alpc_copy_in(from_kernel, &oa, a[5], sizeof(oa)))
 			return STATUS_ACCESS_VIOLATION;
-		attrs = oa.Attributes & GB_OBJ_INHERIT;
+		attrs = oa.Attributes &
+			(gb_alpc_is_kptr(from_kernel, a[5]) ?
+			 (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE) : GB_OBJ_INHERIT);
 	}
+	if (gb_alpc_is_kptr(from_kernel, a[0]))
+		attrs |= GB_OBJ_KERNEL_HANDLE;
 	st = gb_alpc_reference_sender(port, &pm, kind, &target, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -3864,21 +3916,32 @@ static NTSTATUS gb_alpc_open_sender(const u64 *a, enum gb_sender_object kind)
 	gb_ps_dereference(target);
 	if (!NT_SUCCESS(st))
 		return st;
-	if (put_user((u64)(uintptr_t)h, (u64 __user *)(uintptr_t)a[0])) {
+	st = gb_alpc_write_handle_user(from_kernel, a[0], h);
+	if (!NT_SUCCESS(st)) {
 		gb_ob_close_handle(h);
-		return STATUS_ACCESS_VIOLATION;
+		return st;
 	}
 	return STATUS_SUCCESS;
 }
 
+NTSTATUS gb_alpc_NtAlpcOpenSenderProcess(bool from_kernel, const u64 *a)
+{
+	return gb_alpc_open_sender(from_kernel, a, GB_SENDER_PROCESS);
+}
+
+NTSTATUS gb_alpc_NtAlpcOpenSenderThread(bool from_kernel, const u64 *a)
+{
+	return gb_alpc_open_sender(from_kernel, a, GB_SENDER_THREAD);
+}
+
 NTSTATUS gb_svc_NtAlpcOpenSenderProcess(const u64 *a)
 {
-	return gb_alpc_open_sender(a, GB_SENDER_PROCESS);
+	return gb_alpc_NtAlpcOpenSenderProcess(false, a);
 }
 
 NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a)
 {
-	return gb_alpc_open_sender(a, GB_SENDER_THREAD);
+	return gb_alpc_NtAlpcOpenSenderThread(false, a);
 }
 
 NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)

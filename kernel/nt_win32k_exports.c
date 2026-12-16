@@ -634,6 +634,18 @@ static NTSTATUS NTAPI w32_ZwAlpcQueryInformationMessage(HANDLE port_h, PVOID por
 	return w32_alpc_call(gb_alpc_NtAlpcQueryInformationMessage, a);
 }
 
+static NTSTATUS NTAPI w32_ZwAlpcOpenSenderProcess(PHANDLE proc_h, HANDLE port_h,
+						  PVOID port_msg, ULONG flags,
+						  ACCESS_MASK desired,
+						  POBJECT_ATTRIBUTES oa)
+{
+	u64 a[11] = { (u64)(uintptr_t)proc_h, (u64)(uintptr_t)port_h,
+		      (u64)(uintptr_t)port_msg, (u64)flags,
+		      (u64)desired, (u64)(uintptr_t)oa };
+
+	return w32_alpc_call(gb_alpc_NtAlpcOpenSenderProcess, a);
+}
+
 static NTSTATUS NTAPI w32_LpcRequestPort(PVOID port_obj, PVOID msg)
 {
 	NTSTATUS st = gb_alpc_kernel_request_port(port_obj, msg);
@@ -1208,6 +1220,155 @@ static NTSTATUS NTAPI w32_SeConvertStringSecurityDescriptorToSecurityDescriptor(
 	return STATUS_SUCCESS;
 }
 
+static bool w32_parse_sid_u64(const WCHAR **pp, u64 max_val, u64 *out)
+{
+	const WCHAR *p = *pp;
+	u64 val = 0, base = 10;
+	bool any = false;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		base = 16;
+		p += 2;
+	}
+	while (*p) {
+		u64 digit;
+		WCHAR ch = *p;
+
+		if (ch >= '0' && ch <= '9')
+			digit = (u64)(ch - '0');
+		else if (base == 16 && ch >= 'a' && ch <= 'f')
+			digit = (u64)(ch - 'a' + 10);
+		else if (base == 16 && ch >= 'A' && ch <= 'F')
+			digit = (u64)(ch - 'A' + 10);
+		else
+			break;
+		if (val > (max_val - digit) / base)
+			return false;
+		val = val * base + digit;
+		any = true;
+		p++;
+	}
+	if (!any)
+		return false;
+	*pp = p;
+	*out = val;
+	return true;
+}
+
+static NTSTATUS w32_alloc_sid_pool(u8 rev, u64 auth, const u32 *subs,
+				   u8 sub_count, PVOID *sid_out)
+{
+	size_t len = 8 + (size_t)sub_count * 4;
+	u8 *sid;
+	u8 i;
+
+	if (rev != 1 || sub_count > 15 || auth > 0xFFFFFFFFFFFFULL)
+		return STATUS_INVALID_SID;
+	sid = gb_nt_pool_alloc(len, 0x69536553U, true);
+	if (!sid)
+		return STATUS_NO_MEMORY;
+	sid[0] = rev;
+	sid[1] = sub_count;
+	sid[2] = (u8)((auth >> 40) & 0xffU);
+	sid[3] = (u8)((auth >> 32) & 0xffU);
+	sid[4] = (u8)((auth >> 24) & 0xffU);
+	sid[5] = (u8)((auth >> 16) & 0xffU);
+	sid[6] = (u8)((auth >> 8) & 0xffU);
+	sid[7] = (u8)(auth & 0xffU);
+	for (i = 0; i < sub_count; i++) {
+		u32 v = subs[i];
+
+		sid[8 + i * 4 + 0] = (u8)(v & 0xffU);
+		sid[8 + i * 4 + 1] = (u8)((v >> 8) & 0xffU);
+		sid[8 + i * 4 + 2] = (u8)((v >> 16) & 0xffU);
+		sid[8 + i * 4 + 3] = (u8)((v >> 24) & 0xffU);
+	}
+	*sid_out = sid;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI w32_SeConvertStringSidToSid(const WCHAR *str_sid, PVOID *sid_out)
+{
+	static const struct {
+		char tag[2];
+		u64 auth;
+		u8 count;
+		u32 subs[6];
+	} aliases[] = {
+		{ { 'S', 'Y' },  5, 1, { 18 } },
+		{ { 'B', 'A' },  5, 2, { 32, 544 } },
+		{ { 'B', 'U' },  5, 2, { 32, 545 } },
+		{ { 'B', 'G' },  5, 2, { 32, 546 } },
+		{ { 'P', 'U' },  5, 2, { 32, 547 } },
+		{ { 'W', 'D' },  1, 1, { 0 } },
+		{ { 'A', 'U' },  5, 1, { 11 } },
+		{ { 'L', 'S' },  5, 1, { 19 } },
+		{ { 'N', 'S' },  5, 1, { 20 } },
+		{ { 'I', 'U' },  5, 1, { 4 } },
+		{ { 'S', 'U' },  5, 1, { 6 } },
+		{ { 'A', 'N' },  5, 1, { 7 } },
+		{ { 'P', 'S' },  5, 1, { 10 } },
+		{ { 'N', 'U' },  5, 1, { 2 } },
+		{ { 'O', 'W' },  3, 1, { 4 } },
+		{ { 'C', 'O' },  3, 1, { 0 } },
+		{ { 'C', 'G' },  3, 1, { 1 } },
+		{ { 'R', 'C' },  5, 1, { 12 } },
+		{ { 'W', 'R' },  5, 1, { 33 } },
+		{ { 'A', 'C' }, 15, 2, { 2, 1 } },
+		{ { 'L', 'P' }, 15, 2, { 2, 2 } },
+		{ { 'L', 'W' }, 16, 1, { 4096 } },
+		{ { 'M', 'E' }, 16, 1, { 8192 } },
+		{ { 'M', 'P' }, 16, 1, { 8448 } },
+		{ { 'H', 'I' }, 16, 1, { 12288 } },
+		{ { 'S', 'I' }, 16, 1, { 16384 } },
+		{ { 'U', 'D' },  5, 6, { 84, 0, 0, 0, 0, 0 } },
+	};
+	const WCHAR *p;
+	u64 rev = 0, auth = 0;
+	u32 subs[15];
+	u8 sub_count = 0;
+
+	if (sid_out)
+		*sid_out = NULL;
+	if (!str_sid || !sid_out || !str_sid[0])
+		return STATUS_INVALID_PARAMETER;
+
+	if (str_sid[1] && !str_sid[2] && str_sid[0] < 128 && str_sid[1] < 128) {
+		char c0 = (char)toupper((unsigned char)str_sid[0]);
+		char c1 = (char)toupper((unsigned char)str_sid[1]);
+		size_t i;
+
+		for (i = 0; i < ARRAY_SIZE(aliases); i++) {
+			if (aliases[i].tag[0] == c0 && aliases[i].tag[1] == c1)
+				return w32_alloc_sid_pool(1, aliases[i].auth,
+							  aliases[i].subs,
+							  aliases[i].count, sid_out);
+		}
+		return STATUS_INVALID_SID;
+	}
+
+	p = str_sid;
+	if ((*p != 'S' && *p != 's') || p[1] != '-')
+		return STATUS_INVALID_SID;
+	p += 2;
+	if (!w32_parse_sid_u64(&p, 255, &rev) || rev != 1 || *p != '-')
+		return STATUS_INVALID_SID;
+	p++;
+	if (!w32_parse_sid_u64(&p, 0xFFFFFFFFFFFFULL, &auth))
+		return STATUS_INVALID_SID;
+	while (*p == '-') {
+		u64 sub = 0;
+
+		p++;
+		if (sub_count >= 15 || !w32_parse_sid_u64(&p, 0xFFFFFFFFULL, &sub))
+			return STATUS_INVALID_SID;
+		subs[sub_count++] = (u32)sub;
+	}
+	if (*p != 0)
+		return STATUS_INVALID_SID;
+	return w32_alloc_sid_pool((u8)rev, auth, subs, sub_count, sid_out);
+}
+
 static NTSTATUS NTAPI w32_SeAuditFipsCryptoSelftests(BOOLEAN success)
 {
 	return STATUS_SUCCESS;
@@ -1347,6 +1508,12 @@ static PVOID NTAPI w32_IoCsqRemoveNextIrp(struct gb_io_csq *csq, PVOID peek_ctx)
 	if (csq->CsqReleaseLock)
 		((gb_csq_release_lock_fn)csq->CsqReleaseLock)(csq, irql);
 	return irp;
+}
+
+static NTSTATUS NTAPI w32_IoAddBugcheckTriageThread(PVOID thread)
+{
+	(void)thread;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI w32_IoConnectInterruptEx(PVOID params)
@@ -2787,6 +2954,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "ZwAlpcDeleteSectionView",             (void *)w32_ZwAlpcDeleteSectionView },
 	{ "ZwAlpcDeleteSecurityContext",         (void *)w32_ZwAlpcDeleteSecurityContext },
 	{ "ZwAlpcDisconnectPort",                (void *)w32_ZwAlpcDisconnectPort },
+	{ "ZwAlpcOpenSenderProcess",             (void *)w32_ZwAlpcOpenSenderProcess },
 	{ "ZwAlpcQueryInformation",              (void *)w32_ZwAlpcQueryInformation },
 	{ "ZwAlpcQueryInformationMessage",       (void *)w32_ZwAlpcQueryInformationMessage },
 	{ "ZwAlpcSendWaitReceivePort",           (void *)w32_ZwAlpcSendWaitReceivePort },
@@ -2822,6 +2990,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "SeAuditFipsCryptoSelftests",          (void *)w32_SeAuditFipsCryptoSelftests },
 	{ "SeConvertStringSecurityDescriptorToSecurityDescriptor",
 	  (void *)w32_SeConvertStringSecurityDescriptorToSecurityDescriptor },
+	{ "SeConvertStringSidToSid",             (void *)w32_SeConvertStringSidToSid },
 	{ "SeCreateClientSecurity",              (void *)w32_SeCreateClientSecurity },
 	{ "SeDeleteClientSecurity",              (void *)w32_SeDeleteClientSecurity },
 	{ "SeImpersonateClientEx",               (void *)w32_SeImpersonateClientEx },
@@ -2835,6 +3004,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "SeTokenIsRestricted",                 (void *)w32_SeTokenIsRestricted },
 
 	/* Io / CSQ / PnP / WMI */
+	{ "IoAddBugcheckTriageThread",           (void *)w32_IoAddBugcheckTriageThread },
 	{ "IoCsqInitialize",                     (void *)w32_IoCsqInitialize },
 	{ "IoCsqInitializeEx",                   (void *)w32_IoCsqInitializeEx },
 	{ "IoCsqInsertIrp",                      (void *)w32_IoCsqInsertIrp },

@@ -17930,10 +17930,28 @@ static u8 gb_power_display_off;
 static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_len,
 					    PVOID out_buf, ULONG out_len)
 {
-	(void)in_buf;
-	(void)in_len;
+	if (unlikely(gb_trace_session)) {
+		u32 w0 = (in_buf && in_len >= 4) ? *(const u32 *)in_buf : 0;
+		u32 w1 = (in_buf && in_len >= 8) ? *((const u32 *)in_buf + 1) : 0;
+		pr_info_ratelimited("glassbone[pwr]: ZwPowerInformation(level=%u in=%u out=%u w0=0x%x w1=0x%x)\n",
+			level, in_len, out_len, w0, w1);
+	}
 	if (out_buf && out_len > 0)
 		memset(out_buf, 0, out_len);
+	/*
+	 * POWER_INFORMATION_LEVEL 87 (0x57, PowerInformationInternal):
+	 * Kernel power-manager internal sub-opcodes return pointers/structures
+	 * in out_buf; never lie with STATUS_SUCCESS and a zeroed out_buf.
+	 */
+	if (level == 87) {
+		u32 sub = 0;
+
+		if (in_buf && in_len >= sizeof(u32))
+			sub = *(const u32 *)in_buf;
+		pr_info_ratelimited("glassbone: ZwPowerInformation(level=87 sub=0x%x in=%u out=%u) -> STATUS_NOT_SUPPORTED\n",
+				    sub, in_len, out_len);
+		return STATUS_NOT_SUPPORTED;
+	}
 	/*
 	 * POWER_INFORMATION_LEVEL 41 (0x29, Win32kPowerInitialize / SessionPowerInit):
 	 * win32kbase.sys expects a 0x40-byte output block whose +0x08 qword is a
