@@ -217,6 +217,8 @@ struct gb_ps_object {
 	u32                  exception_port_flags;
 	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
 	u32                  dynamic_code_policy;
+	u32                  image_load_policy_10;
+	u32                  child_process_policy;
 	u32                  redirection_trust_policy;
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
@@ -1920,12 +1922,15 @@ struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
 #define GB_EXTENSION_POINT_DISABLE_POLICY 6U
 #define GB_SIGNATURE_POLICY               8U
 #define GB_IMAGE_LOAD_POLICY              9U
+#define GB_IMAGE_LOAD_POLICY_10           10U
+#define GB_CHILD_PROCESS_POLICY           13U
 #define GB_REDIRECTION_TRUST_POLICY       16U
 
 #define GB_DYNAMIC_CODE_VALID_MASK        0x0FU
 #define GB_EXTENSION_POINT_VALID_MASK     0x01U
 #define GB_SIGNATURE_POLICY_VALID_MASK    0x1FU
 #define GB_IMAGE_LOAD_POLICY_VALID_MASK   0x1FU
+#define GB_CHILD_PROCESS_VALID_MASK       0x07U
 #define GB_REDIRECTION_TRUST_VALID_MASK   0x03U
 
 static u32 *gb_ps_mitigation_slot(struct gb_ps_object *obj, u32 policy,
@@ -1948,6 +1953,14 @@ static u32 *gb_ps_mitigation_slot(struct gb_ps_object *obj, u32 policy,
 		if (valid_mask)
 			*valid_mask = GB_IMAGE_LOAD_POLICY_VALID_MASK;
 		return &obj->attrs.image_load_policy;
+	case GB_IMAGE_LOAD_POLICY_10:
+		if (valid_mask)
+			*valid_mask = GB_IMAGE_LOAD_POLICY_VALID_MASK;
+		return &obj->image_load_policy_10;
+	case GB_CHILD_PROCESS_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_CHILD_PROCESS_VALID_MASK;
+		return &obj->child_process_policy;
 	case GB_REDIRECTION_TRUST_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_REDIRECTION_TRUST_VALID_MASK;
@@ -1990,17 +2003,39 @@ NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags)
 	if ((policy == GB_SIGNATURE_POLICY || policy == GB_IMAGE_LOAD_POLICY) &&
 	    (((flags & 0x09U) == 0x09U) || ((flags & 0x12U) == 0x12U)))
 		return STATUS_INVALID_PARAMETER;
-	/* Enforce supersedes Audit on DynamicCode (bit 0 vs bit 3) and RedirectionTrust (bit 0 vs bit 1). */
+	if (policy == GB_CHILD_PROCESS_POLICY && (flags & 0x05U) == 0x04U)
+		return STATUS_INVALID_PARAMETER;
+	/* Enforce supersedes Audit on DynamicCode, ImageLoad(10), ChildProcess(13), RedirectionTrust(16). */
 	if (policy == GB_DYNAMIC_CODE_POLICY && (flags & 0x01U))
 		flags &= ~0x08U;
-	else if (policy == GB_REDIRECTION_TRUST_POLICY && (flags & 0x01U))
+	else if (policy == GB_IMAGE_LOAD_POLICY_10) {
+		if (flags & 0x01U)
+			flags &= ~0x08U;
+		if (flags & 0x02U)
+			flags &= ~0x10U;
+	} else if ((policy == GB_CHILD_PROCESS_POLICY || policy == GB_REDIRECTION_TRUST_POLICY) &&
+		   (flags & 0x01U)) {
 		flags &= ~0x02U;
+	}
 
 	spin_lock_irqsave(&gb_ps_lock, irq_flags);
 	old = *slot;
 	if (policy == GB_DYNAMIC_CODE_POLICY) {
 		if (((old & 0x01U) && (!(flags & 0x01U) || (flags & ~old & 0x06U))) ||
 		    ((old & 0x08U) && !(flags & 0x09U)))
+			st = STATUS_ACCESS_DENIED;
+		else
+			WRITE_ONCE(*slot, flags);
+	} else if (policy == GB_IMAGE_LOAD_POLICY_10) {
+		if (((old & 0x07U) & ~flags) ||
+		    ((old & 0x08U) && !(flags & 0x09U)) ||
+		    ((old & 0x10U) && !(flags & 0x12U)))
+			st = STATUS_ACCESS_DENIED;
+		else
+			WRITE_ONCE(*slot, flags);
+	} else if (policy == GB_CHILD_PROCESS_POLICY) {
+		if (((old & 0x01U) && (!(flags & 0x01U) || (flags & ~old & 0x04U))) ||
+		    ((old & 0x02U) && !(flags & 0x03U)))
 			st = STATUS_ACCESS_DENIED;
 		else
 			WRITE_ONCE(*slot, flags);

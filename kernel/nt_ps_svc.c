@@ -65,6 +65,7 @@
 
 /* ProcessInformationClass values */
 #define GB_PROC_INFO_BASIC               0U
+#define GB_PROC_INFO_QUOTA_LIMITS        1U
 #define GB_PROC_INFO_TIMES               4U
 #define GB_PROC_INFO_BASE_PRIORITY       5U
 #define GB_PROC_INFO_DEBUG_PORT          7U
@@ -1156,6 +1157,43 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			if (NT_SUCCESS(st))
 				st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, data, sizeof(data));
 		}
+		break;
+	}
+	case GB_PROC_INFO_QUOTA_LIMITS: {
+		/* QUOTA_LIMITS (48 bytes) and QUOTA_LIMITS_EX (88 bytes) on x64 */
+		struct {
+			u64 paged_pool_limit;
+			u64 non_paged_pool_limit;
+			u64 min_working_set;
+			u64 max_working_set;
+			u64 pagefile_limit;
+			s64 time_limit;
+			u64 working_set_limit;
+			u64 reserved2;
+			u64 reserved3;
+			u64 reserved4;
+			u32 flags;
+			u32 cpu_rate_limit;
+		} ql;
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (buf_len != 48U && buf_len != sizeof(ql)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&ql, 0, sizeof(ql));
+		ql.paged_pool_limit = 0x10000000ULL;
+		ql.non_paged_pool_limit = 0x08000000ULL;
+		ql.min_working_set = 0x00032000ULL;
+		ql.max_working_set = 0x00159000ULL;
+		ql.pagefile_limit = ~0ULL;
+		ql.time_limit = -1LL;
+		ql.working_set_limit = ~0ULL;
+		ql.flags = 0xAU; /* QUOTA_LIMITS_HARDWS_MIN_DISABLE | HARDWS_MAX_DISABLE */
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &ql, buf_len);
 		break;
 	}
 	case GB_PROC_INFO_BASIC: {

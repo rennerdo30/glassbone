@@ -42,6 +42,7 @@
 #define STATUS_INVALID_CLASS    ((int32_t)0xC0000003)
 #define STATUS_LENGTH_MISMATCH  ((int32_t)0xC0000004)
 #define STATUS_ACCESS_VIOLATION ((int32_t)0xC0000005)
+#define STATUS_INFO_LENGTH_MISMATCH ((int32_t)0xC0000004)
 #define STATUS_INVALID_PARAMETER ((int32_t)0xC000000D)
 #define STATUS_PRIVILEGE_NOT_HELD ((int32_t)0xC0000061)
 #define STATUS_ACCESS_DENIED    ((int32_t)0xC0000022)
@@ -325,6 +326,83 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 		data[1] = 0x02U;
 		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
 		      "ProcessRedirectionTrustPolicy refuses downgrading enforce to audit");
+
+		/* ProcessImageLoadPolicy (10) */
+		data[0] = 10;
+		data[1] = 0xDEADBEEFU;
+		len = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, (uintptr_t)&len, 0) == 0 &&
+		      len == 8 && data[0] == 10 && data[1] == 0,
+		      "ProcessImageLoadPolicy(10) starts clear");
+		data[1] = 0x20U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_INVALID_PARAMETER,
+		      "ProcessImageLoadPolicy(10) rejects reserved bit 0x20");
+		data[1] = 0x08U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessImageLoadPolicy(10) sets AuditNoRemoteImages (0x08)");
+		data[1] = 0x13U; /* enforce 0x01 + 0x02 supersedes audit 0x10 -> 0x03 */
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessImageLoadPolicy(10) upgrades to enforce 0x03 (clearing superseded audit)");
+		data[1] = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 && data[1] == 0x03U,
+		      "ProcessImageLoadPolicy(10) reads back 0x03");
+		data[1] = 0x01U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessImageLoadPolicy(10) refuses dropping NoLowMandatoryLabelImages");
+
+		/* ProcessChildProcessPolicy (13) */
+		data[0] = 13;
+		data[1] = 0xDEADBEEFU;
+		len = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, (uintptr_t)&len, 0) == 0 &&
+		      len == 8 && data[0] == 13 && data[1] == 0,
+		      "ProcessChildProcessPolicy(13) starts clear");
+		data[1] = 0x08U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_INVALID_PARAMETER,
+		      "ProcessChildProcessPolicy(13) rejects reserved bit 0x08");
+		data[1] = 0x04U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_INVALID_PARAMETER,
+		      "ProcessChildProcessPolicy(13) rejects AllowSecureProcessCreation without enforce");
+		data[1] = 0x02U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessChildProcessPolicy(13) sets AuditNoChildProcessCreation (0x02)");
+		data[1] = 0x05U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessChildProcessPolicy(13) upgrades audit to enforce+AllowSecure (0x05)");
+		data[1] = 0x03U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessChildProcessPolicy(13) tightens 0x05 -> 0x01 (superseding audit)");
+		data[1] = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 && data[1] == 0x01U,
+		      "ProcessChildProcessPolicy(13) reads back 0x01");
+		data[1] = 0x05U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessChildProcessPolicy(13) refuses re-adding AllowSecureProcessCreation");
+		data[1] = 0x00U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessChildProcessPolicy(13) refuses clearing enforce");
+
+		/* ProcessQuotaLimits (1): 48-byte QUOTA_LIMITS and 88-byte QUOTA_LIMITS_EX */
+		{
+			uint64_t ql[11];
+			uint32_t qlen = 0;
+
+			memset(ql, 0, sizeof(ql));
+			CHECK(svc_call(query, read, 1, (uintptr_t)ql, 40, (uintptr_t)&qlen, 0) ==
+			      STATUS_INFO_LENGTH_MISMATCH,
+			      "ProcessQuotaLimits rejects invalid buffer length 40");
+			CHECK(svc_call(query, write, 1, (uintptr_t)ql, 48, (uintptr_t)&qlen, 0) ==
+			      STATUS_ACCESS_DENIED,
+			      "ProcessQuotaLimits rejects write-only handle");
+			CHECK(svc_call(query, read, 1, (uintptr_t)ql, 48, (uintptr_t)&qlen, 0) == 0 &&
+			      qlen == 48 && ql[0] > 0 && ql[2] > 0 && ql[3] >= ql[2],
+			      "ProcessQuotaLimits returns 48-byte QUOTA_LIMITS");
+			memset(ql, 0, sizeof(ql));
+			qlen = 0;
+			CHECK(svc_call(query, read, 1, (uintptr_t)ql, 88, (uintptr_t)&qlen, 0) == 0 &&
+			      qlen == 88 && ql[0] > 0 && ql[6] == UINT64_MAX,
+			      "ProcessQuotaLimits returns 88-byte QUOTA_LIMITS_EX");
+		}
 
 		/* ProcessSignaturePolicy (8) and ProcessImageLoadPolicy (9) */
 		{
