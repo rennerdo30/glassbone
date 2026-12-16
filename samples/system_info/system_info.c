@@ -28,10 +28,12 @@
 #define CLS_PROCESSOR               1U
 #define CLS_PERFORMANCE             2U
 #define CLS_PROCESSOR_PERFORMANCE   8U
-#define CLS_CODEINTEGRITY_POLICY    0xA4U
+#define CLS_CODEINTEGRITY_POLICY        0xA4U
+#define CLS_PROCESSOR_FEATURES_BITMAP   0xFAU
 
 #define BASIC_SIZE                  0x40U
 #define CI_POLICY_SIZE              0x20U
+#define PF_BITMAP_SIZE              0x10U
 #define PROC_SIZE                   0x0CU
 #define PERF_SIZE_V1                0x138U
 #define PERF_SIZE_V2                0x148U
@@ -579,6 +581,38 @@ static void test_code_integrity_policy_info(void)
 	      "CiPolicy(0xa4): exact 32-byte buffer succeeds with zeroed policy");
 }
 
+static void test_processor_features_bitmap_info(void)
+{
+	uint8_t buf[32];
+	uint32_t ret_len = 0;
+
+	CHECK(qsi(CLS_PROCESSOR_FEATURES_BITMAP, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == PF_BITMAP_SIZE, "PfBitmap(0xfa): len=0 probe reports 0x10");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_FEATURES_BITMAP, buf, PF_BITMAP_SIZE - 1, &ret_len) ==
+	      STATUS_INFO_LENGTH_MISMATCH && ret_len == PF_BITMAP_SIZE &&
+	      is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "PfBitmap(0xfa): undersize fails without modifying buffer");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_FEATURES_BITMAP, buf, PF_BITMAP_SIZE, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PF_BITMAP_SIZE &&
+	      is_all_byte(buf, PF_BITMAP_SIZE, 0) &&
+	      is_all_byte(buf + PF_BITMAP_SIZE, sizeof(buf) - PF_BITMAP_SIZE, CANARY_BYTE),
+	      "PfBitmap(0xfa): exact 16-byte buffer succeeds");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_PROCESSOR_FEATURES_BITMAP, buf, sizeof(buf), &ret_len) == STATUS_SUCCESS &&
+	      ret_len == PF_BITMAP_SIZE &&
+	      is_all_byte(buf, PF_BITMAP_SIZE, 0) &&
+	      is_all_byte(buf + PF_BITMAP_SIZE, sizeof(buf) - PF_BITMAP_SIZE, CANARY_BYTE),
+	      "PfBitmap(0xfa): larger buffer succeeds and returns 16 bytes without touching tail");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -603,6 +637,7 @@ int main(void)
 	test_performance_info(&basic);
 	test_processor_performance_info(&basic);
 	test_code_integrity_policy_info();
+	test_processor_features_bitmap_info();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

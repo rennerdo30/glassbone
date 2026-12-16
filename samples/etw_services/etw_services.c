@@ -19,6 +19,7 @@
 
 #define STATUS_SUCCESS                0
 #define STATUS_UNSUCCESSFUL           ((int32_t)0xC0000001)
+#define STATUS_INVALID_HANDLE         ((int32_t)0xC0000008)
 #define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
 #define STATUS_OBJECT_TYPE_MISMATCH   ((int32_t)0xC0000024)
@@ -35,6 +36,9 @@
 #define ETW_REGISTER_GUIDS            15
 #define ETW_ADD_NOTIFICATION_EVENT    27
 #define ETW_SET_PROVIDER_TRAITS       30
+#define ETW_USE_DESCRIPTOR_TYPE       31
+#define ETW_MAX_LOGGERS               42
+#define ETW_UNREGISTER_REG            47
 #define WLI_SIZE                      0xb0
 #define TRAITS_INPUT                  0x18
 #define TRAITS_OUTPUT                 0x78
@@ -193,7 +197,55 @@ int main(void)
 		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
 		check(st == STATUS_OBJECT_TYPE_MISMATCH, "traits need a registration handle");
 	}
+	/* EtwUseDescriptorTypeCode (31) and registration teardown control (47) */
+	{
+		uint8_t dt_req[16] = { 0 };
+		uint64_t zero_h = 0;
+
+		memcpy(dt_req, &reg, sizeof(reg));
+		dt_req[8] = 1;
+		st = trace_control(ETW_USE_DESCRIPTOR_TYPE, dt_req, sizeof(dt_req), NULL, 0, &ret);
+		check(st == STATUS_SUCCESS && ret == 0,
+		      "EtwUseDescriptorTypeCode accepts descriptor type 1 on registration");
+		dt_req[8] = 2;
+		st = trace_control(ETW_USE_DESCRIPTOR_TYPE, dt_req, sizeof(dt_req), NULL, 0, &ret);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "EtwUseDescriptorTypeCode rejects unknown descriptor type 2");
+		dt_req[8] = 0;
+		st = trace_control(ETW_USE_DESCRIPTOR_TYPE, dt_req, sizeof(dt_req), &ret, 4, &ret);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "EtwUseDescriptorTypeCode rejects non-zero output buffer");
+		memcpy(dt_req, &event.handle, sizeof(event.handle));
+		st = trace_control(ETW_USE_DESCRIPTOR_TYPE, dt_req, sizeof(dt_req), NULL, 0, &ret);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH,
+		      "EtwUseDescriptorTypeCode requires an EtwRegistration handle");
+
+		st = trace_control(ETW_UNREGISTER_REG, &reg, sizeof(reg), NULL, 0, &ret);
+		check(st == STATUS_SUCCESS && ret == 0,
+		      "NtTraceControl(47) accepts valid EtwRegistration handle");
+		st = trace_control(ETW_UNREGISTER_REG, &reg, 4, NULL, 0, &ret);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "NtTraceControl(47) requires 8-byte handle input");
+		st = trace_control(ETW_UNREGISTER_REG, &zero_h, sizeof(zero_h), NULL, 0, &ret);
+		check(st == STATUS_INVALID_HANDLE,
+		      "NtTraceControl(47) rejects zero handle");
+		st = trace_control(ETW_UNREGISTER_REG, &event.handle, sizeof(event.handle), NULL, 0, &ret);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH,
+		      "NtTraceControl(47) requires an EtwRegistration handle");
+	}
 	check(close_handle(reg), "the registration closes (EventUnregister)");
+
+	/* EtwMaxLoggers (42) */
+	{
+		uint32_t max_loggers = 0;
+
+		st = trace_control(ETW_MAX_LOGGERS, NULL, 0, &max_loggers, 3, &ret);
+		check(st == STATUS_INVALID_PARAMETER && ret == 0,
+		      "EtwMaxLoggers rejects output buffer < 4 bytes");
+		st = trace_control(ETW_MAX_LOGGERS, NULL, 0, &max_loggers, sizeof(max_loggers), &ret);
+		check(st == STATUS_SUCCESS && ret == sizeof(max_loggers) && max_loggers == 64,
+		      "EtwMaxLoggers returns configured session cap (64)");
+	}
 
 	st = trace_control(ETW_ACTIVITY_ID_CREATE, id1, sizeof(id1), id1, sizeof(id1), &ret);
 	st |= trace_control(ETW_ACTIVITY_ID_CREATE, id2, sizeof(id2), id2, sizeof(id2), &ret);

@@ -306,6 +306,7 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_EMULATION_BASIC:
 	case GB_SYSINFO_CODEINTEGRITY_POLICY:
 	case GB_SYSINFO_MEMORY_USAGE:
+	case GB_SYSINFO_PROCESSOR_FEATURES_BITMAP:
 	case GB_SYSINFO_PROCESSOR:
 	case GB_SYSINFO_PERFORMANCE:
 	case GB_SYSINFO_PROCESSOR_PERFORMANCE:
@@ -568,6 +569,18 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return gb_sysinfo_complete_mismatch(dst, sizeof(mem));
 		gb_sysinfo_memory_snapshot(&mem);
 		return gb_sysinfo_complete_copy(dst, &mem, sizeof(mem));
+	}
+	case GB_SYSINFO_PROCESSOR_FEATURES_BITMAP: {
+		/*
+		 * SystemProcessorFeaturesBitMapInformation (0xFA / 250):
+		 * 128-bit bitmap (ULONG64[2]) for extended PF_* indices >= 64
+		 * (bits 0..63 live in KUSER_SHARED_DATA.ProcessorFeatures).
+		 */
+		u64 bitmap[2] = { 0ULL, 0ULL };
+
+		if (len < sizeof(bitmap))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(bitmap));
+		return gb_sysinfo_complete_copy(dst, bitmap, sizeof(bitmap));
 	}
 	case GB_SYSINFO_EMULATION_BASIC:
 	case GB_SYSINFO_BASIC: {

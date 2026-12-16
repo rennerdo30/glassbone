@@ -22,6 +22,7 @@
 
 #include "nt_etw.h"
 #include "nt_cm.h"
+#include "nt_exports.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -38,6 +39,9 @@
 #define GB_ETW_REGISTER_SECURITY_PROV  24
 #define GB_ETW_ADD_NOTIFICATION_EVENT  27
 #define GB_ETW_SET_PROVIDER_TRAITS     30
+#define GB_ETW_USE_DESCRIPTOR_TYPE     31
+#define GB_ETW_MAX_LOGGERS             42
+#define GB_ETW_UNREGISTER_REG          47
 
 #ifndef STATUS_OBJECT_NAME_COLLISION
 #define STATUS_OBJECT_NAME_COLLISION   ((NTSTATUS)0xC0000035)
@@ -132,6 +136,7 @@ struct gb_etw_registration {
 	u32 flags;
 	u64 context;  /* the registering process's own pointer */
 	u32 traits_set;  /* provider traits are set once per registration */
+	u8  descriptor_type; /* EtwUseDescriptorTypeCode (0=normal, 1=extended) */
 };
 
 static POBJECT_TYPE gb_etw_registration_type;
@@ -678,6 +683,78 @@ static NTSTATUS gb_etw_activity_id(u64 out, u32 out_len, u32 *ret)
 	return STATUS_SUCCESS;
 }
 
+/* EtwUseDescriptorTypeCode (fn = 31): in[16] = { u64 handle, u8 type, ... }, out_len = 0 */
+static NTSTATUS gb_etw_use_descriptor_type(u64 in, u32 in_len, u32 out_len, u32 *ret)
+{
+	u8 req[16];
+	u64 handle;
+	u8 desc_type;
+	ACCESS_MASK granted = 0;
+	PVOID object;
+	struct gb_etw_registration *reg;
+	NTSTATUS st;
+
+	*ret = 0;
+	if (!in || in_len != sizeof(req) || out_len != 0)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(req, (const void __user *)(uintptr_t)in, sizeof(req)))
+		return STATUS_ACCESS_VIOLATION;
+	memcpy(&handle, req, sizeof(handle));
+	desc_type = req[8];
+	if (desc_type > 1U)
+		return STATUS_INVALID_PARAMETER;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle, gb_etw_registration_type,
+				       &object, &granted);
+	if (st)
+		return st;
+	if (!(granted & GB_TRACELOG_REGISTER_GUIDS)) {
+		gb_ob_dereference(object);
+		return STATUS_ACCESS_DENIED;
+	}
+	reg = object;
+	WRITE_ONCE(reg->descriptor_type, desc_type);
+	gb_ob_dereference(object);
+	return STATUS_SUCCESS;
+}
+
+/* EtwMaxLoggers (fn = 42): out[4] = u32 max concurrent ETW sessions */
+static NTSTATUS gb_etw_max_loggers(u64 out, u32 out_len, u32 *ret)
+{
+	u32 max_loggers = GB_ETW_MAX_SESSIONS;
+
+	*ret = 0;
+	if (!out || out_len < sizeof(max_loggers))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_to_user((void __user *)(uintptr_t)out, &max_loggers, sizeof(max_loggers)))
+		return STATUS_ACCESS_VIOLATION;
+	*ret = sizeof(max_loggers);
+	return STATUS_SUCCESS;
+}
+
+/* fn = 47 (0x2f): Win11 registration notification/teardown on an EtwRegistration handle */
+static NTSTATUS gb_etw_unregister_reg(u64 in, u32 in_len, u32 *ret)
+{
+	u64 handle = 0;
+	ACCESS_MASK granted = 0;
+	PVOID object;
+	NTSTATUS st;
+
+	*ret = 0;
+	if (!in || in_len != sizeof(handle))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&handle, (const void __user *)(uintptr_t)in, sizeof(handle)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle, gb_etw_registration_type,
+				       &object, &granted);
+	if (st)
+		return st;
+	if (!(granted & GB_TRACELOG_REGISTER_GUIDS))
+		st = STATUS_ACCESS_DENIED;
+	gb_ob_dereference(object);
+	return st;
+}
+
 /* NtTraceControl(ULONG, PVOID InBuffer, ULONG, PVOID OutBuffer, ULONG, PULONG ReturnLength) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 {
@@ -704,11 +781,23 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 	case GB_ETW_SET_PROVIDER_TRAITS:
 		st = gb_etw_set_traits(a[1], in_len, &ret);
 		break;
+	case GB_ETW_USE_DESCRIPTOR_TYPE:
+		st = gb_etw_use_descriptor_type(a[1], in_len, out_len, &ret);
+		break;
+	case GB_ETW_MAX_LOGGERS:
+		st = gb_etw_max_loggers(a[3], out_len, &ret);
+		break;
+	case GB_ETW_UNREGISTER_REG:
+		st = gb_etw_unregister_reg(a[1], in_len, &ret);
+		break;
 	case GB_ETW_REGISTER_SECURITY_PROV:
 		/* LSA's audit subsystem announces itself; the kernel records nothing more */
 		st = STATUS_SUCCESS;
 		break;
 	default:
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[etw]: unhandled NtTraceControl fn=%u (0x%x) in=%u out=%u\n",
+					    fn, fn, in_len, out_len);
 		return STATUS_NOT_SUPPORTED;
 	}
 	if (gb_etw_put_length(a[5], ret))
