@@ -325,6 +325,9 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 		mutex_unlock(&gb_w32_sess_init_lock);
 		return STATUS_UNSUCCESSFUL;
 	}
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[session]: '%s' Session %u init start pid=%d\n",
+			drv->name, session_id, task_tgid_vnr(current));
 	gb_driver_scope_push(&scope, drv, true);
 	st = (NTSTATUS)gb_win64_call2_catch(drv->drv_obj->DriverInit,
 					    (u64)(uintptr_t)drv->drv_obj,
@@ -3504,8 +3507,9 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 		}
 		if (!claimed)
 			continue;
-		pr_info("glassbone: initializing '%s' (%s)\n", drv->name,
-			driver_entry ? "DriverEntry" : "DllInitialize");
+		pr_info("glassbone: initializing '%s' (%s base=%px size=0x%x)\n", drv->name,
+			driver_entry ? "DriverEntry" : "DllInitialize",
+			drv->image_base, drv->image_size);
 		gb_driver_scope_push(&scope, drv, true);
 		mutex_unlock(&gb_host_lock);
 		{
@@ -4107,6 +4111,14 @@ NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a)
 
 	if ((u32)a[0] == 0x83 || (u32)a[0] == 0x92)
 		return STATUS_ACCESS_DENIED;
+	if ((u32)a[0] == 0xB1U) { /* SystemWin32WerStartCallout */
+		if (len == 0)
+			return STATUS_SUCCESS;
+		if (len != 8)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		return gb_se_single_privilege_check(7, UserMode) ?
+			STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
+	}
 	if ((u32)a[0] != 0x26) /* SystemExtendServiceTableInformation */
 		return STATUS_INVALID_INFO_CLASS;
 	/* NT supports the original UNICODE_STRING. Current session startup

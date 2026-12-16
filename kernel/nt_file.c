@@ -24,6 +24,8 @@
 #include <linux/stat.h>
 #include <linux/version.h>
 #include <linux/uaccess.h>
+#include <linux/mm.h>
+#include <linux/sizes.h>
 
 #include "nt_file.h"
 #include "driver_host.h"
@@ -1917,6 +1919,75 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 	return st;
 }
 
+static ssize_t gb_file_kread_safe(struct file *filp, void *buf, size_t len, loff_t *pos)
+{
+	size_t bounce_sz, done = 0;
+	u8 *bounce;
+
+	if (!len)
+		return 0;
+	if (!is_vmalloc_addr(buf) && len <= SZ_64K)
+		return kernel_read(filp, buf, len, pos);
+	bounce_sz = min_t(size_t, len, SZ_64K);
+	bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	if (!bounce && bounce_sz > PAGE_SIZE) {
+		bounce_sz = PAGE_SIZE;
+		bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	}
+	if (!bounce)
+		return -ENOMEM;
+	while (done < len) {
+		size_t chunk = min(len - done, bounce_sz);
+		ssize_t nr = kernel_read(filp, bounce, chunk, pos);
+
+		if (nr < 0) {
+			kfree(bounce);
+			return done ? (ssize_t)done : nr;
+		}
+		if (nr == 0)
+			break;
+		memcpy((u8 *)buf + done, bounce, (size_t)nr);
+		done += (size_t)nr;
+	}
+	kfree(bounce);
+	return (ssize_t)done;
+}
+
+static ssize_t gb_file_kwrite_safe(struct file *filp, const void *buf, size_t len, loff_t *pos)
+{
+	size_t bounce_sz, done = 0;
+	u8 *bounce;
+
+	if (!len)
+		return 0;
+	if (!is_vmalloc_addr(buf) && len <= SZ_64K)
+		return kernel_write(filp, buf, len, pos);
+	bounce_sz = min_t(size_t, len, SZ_64K);
+	bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	if (!bounce && bounce_sz > PAGE_SIZE) {
+		bounce_sz = PAGE_SIZE;
+		bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	}
+	if (!bounce)
+		return -ENOMEM;
+	while (done < len) {
+		size_t chunk = min(len - done, bounce_sz);
+		ssize_t nw;
+
+		memcpy(bounce, (const u8 *)buf + done, chunk);
+		nw = kernel_write(filp, bounce, chunk, pos);
+		if (nw < 0) {
+			kfree(bounce);
+			return done ? (ssize_t)done : nw;
+		}
+		if (nw == 0)
+			break;
+		done += (size_t)nw;
+	}
+	kfree(bounce);
+	return (ssize_t)done;
+}
+
 NTSTATUS gb_file_read_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, PVOID buf,
 			     ULONG len, PLARGE_INTEGER byte_off)
 {
@@ -1938,7 +2009,7 @@ NTSTATUS gb_file_read_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, PVOID buf,
 	}
 	mutex_lock(&f->io_lock);
 	pos = (byte_off && byte_off->QuadPart >= 0) ? (loff_t)byte_off->QuadPart : f->filp->f_pos;
-	nr = kernel_read(f->filp, buf, len, &pos);
+	nr = gb_file_kread_safe(f->filp, buf, len, &pos);
 	if (nr >= 0) {
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
@@ -1985,7 +2056,7 @@ NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *
 		pos = (loff_t)byte_off->QuadPart;
 	else
 		pos = f->filp->f_pos;
-	nw = kernel_write(f->filp, buf, len, &pos);
+	nw = gb_file_kwrite_safe(f->filp, buf, len, &pos);
 	if (nw >= 0) {
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
@@ -2199,7 +2270,7 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	mutex_lock(&f->io_lock);
 	pos = (has_off && req_off >= 0) ? (loff_t)req_off : f->filp->f_pos;
 	if (len > 0)
-		nr = kernel_read(f->filp, kbuf, len, &pos);
+		nr = gb_file_kread_safe(f->filp, kbuf, len, &pos);
 	if (nr >= 0) {
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
@@ -2287,7 +2358,7 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	else
 		pos = f->filp->f_pos;
 	if (len > 0)
-		nw = kernel_write(f->filp, kbuf, len, &pos);
+		nw = gb_file_kwrite_safe(f->filp, kbuf, len, &pos);
 	if (nw >= 0) {
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;

@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/list.h>
 #include <linux/ctype.h>
 #include <linux/cred.h>
@@ -205,21 +206,114 @@ struct gb_sec_view {
 };
 
 struct gb_sec_sys_view {
+	refcount_t refs;
+	struct mutex wb_lock;
 	bool system_process;
 	bool writable;
+	bool file_writeback;
 	struct list_head node;
 	void *va;
 	size_t size;
 	struct page **pages;
 	unsigned int npages;
 	struct gb_section *sec;
+	struct file *wb_file;
+	u64 wb_off;
+	size_t wb_bytes;
 };
 
-static void gb_sec_sys_view_free(struct gb_sec_sys_view *sv)
+static DEFINE_MUTEX(gb_sec_lock);
+static LIST_HEAD(gb_sec_named_list);
+static LIST_HEAD(gb_sec_views);
+static LIST_HEAD(gb_sec_sys_views);
+
+static size_t gb_sec_read_to_va(struct file *f, void *va, size_t len, loff_t *pos,
+				ssize_t *out_err)
+{
+	size_t bounce_sz = min_t(size_t, len, SZ_64K);
+	size_t done = 0;
+	u8 *bounce;
+
+	if (out_err)
+		*out_err = 0;
+	if (!f || !va || !len)
+		return 0;
+	bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	if (!bounce && bounce_sz > PAGE_SIZE) {
+		bounce_sz = PAGE_SIZE;
+		bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	}
+	if (!bounce) {
+		if (out_err)
+			*out_err = -ENOMEM;
+		return 0;
+	}
+	while (done < len) {
+		size_t chunk = min(len - done, bounce_sz);
+		ssize_t nr = kernel_read(f, bounce, chunk, pos);
+
+		if (nr < 0) {
+			if (out_err)
+				*out_err = nr;
+			break;
+		}
+		if (nr == 0)
+			break;
+		memcpy((u8 *)va + done, bounce, (size_t)nr);
+		done += (size_t)nr;
+	}
+	kfree(bounce);
+	return done;
+}
+
+static size_t gb_sec_write_from_va(struct file *f, const void *va, size_t len, loff_t *pos)
+{
+	size_t bounce_sz = min_t(size_t, len, SZ_64K);
+	size_t done = 0;
+	u8 *bounce;
+
+	if (!f || !va || !len)
+		return 0;
+	bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	if (!bounce && bounce_sz > PAGE_SIZE) {
+		bounce_sz = PAGE_SIZE;
+		bounce = kmalloc(bounce_sz, GFP_KERNEL);
+	}
+	if (!bounce)
+		return 0;
+	while (done < len) {
+		size_t chunk = min(len - done, bounce_sz);
+		ssize_t nw;
+
+		memcpy(bounce, (const u8 *)va + done, chunk);
+		nw = kernel_write(f, bounce, chunk, pos);
+		if (nw <= 0)
+			break;
+		done += (size_t)nw;
+	}
+	kfree(bounce);
+	return done;
+}
+
+static void gb_sec_sys_view_flush(struct gb_sec_sys_view *sv)
+{
+	loff_t pos;
+
+	if (!sv || !sv->file_writeback || !sv->wb_file || !sv->va || !sv->wb_bytes)
+		return;
+	if (!(sv->wb_file->f_mode & FMODE_WRITE))
+		return;
+	mutex_lock(&sv->wb_lock);
+	pos = (loff_t)sv->wb_off;
+	gb_sec_write_from_va(sv->wb_file, sv->va, sv->wb_bytes, &pos);
+	mutex_unlock(&sv->wb_lock);
+}
+
+static void gb_sec_sys_view_put(struct gb_sec_sys_view *sv)
 {
 	unsigned int i;
 
-	if (!sv)
+	if (!sv || !refcount_dec_and_test(&sv->refs))
 		return;
 	if (sv->pages) {
 		vunmap(sv->va);
@@ -231,15 +325,35 @@ static void gb_sec_sys_view_free(struct gb_sec_sys_view *sv)
 	} else {
 		vfree(sv->va);
 	}
+	if (sv->wb_file)
+		fput(sv->wb_file);
 	if (sv->sec)
 		gb_ob_dereference(sv->sec);
 	kfree(sv);
 }
 
-static DEFINE_MUTEX(gb_sec_lock);
-static LIST_HEAD(gb_sec_named_list);
-static LIST_HEAD(gb_sec_views);
-static LIST_HEAD(gb_sec_sys_views);
+static void gb_sec_flush_inode_views(struct inode *ino)
+{
+	struct gb_sec_sys_view *batch[16];
+	struct gb_sec_sys_view *sv;
+	unsigned int n = 0, i;
+
+	if (!ino)
+		return;
+	mutex_lock(&gb_sec_lock);
+	list_for_each_entry(sv, &gb_sec_sys_views, node) {
+		if (n >= ARRAY_SIZE(batch))
+			break;
+		if (sv->file_writeback && sv->wb_file && file_inode(sv->wb_file) == ino &&
+		    refcount_inc_not_zero(&sv->refs))
+			batch[n++] = sv;
+	}
+	mutex_unlock(&gb_sec_lock);
+	for (i = 0; i < n; i++) {
+		gb_sec_sys_view_flush(batch[i]);
+		gb_sec_sys_view_put(batch[i]);
+	}
+}
 
 /* ---- Name normalization ---- */
 
@@ -829,9 +943,19 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 		sz = 0;
 	} else if (backing_file) {
 		loff_t fsz = i_size_read(file_inode(backing_file));
+		u32 base_prot = page_prot & 0xFFU;
+		bool need_write = (base_prot == GB_PAGE_READWRITE ||
+				   base_prot == GB_PAGE_EXECUTE_READWRITE);
 
-		sz = max_size ? PAGE_ALIGN(max_size) :
-		     (fsz > 0 ? PAGE_ALIGN((u64)fsz) : PAGE_SIZE);
+		if (need_write && !(backing_file->f_mode & FMODE_WRITE))
+			return STATUS_ACCESS_DENIED;
+		if (!max_size && fsz <= 0)
+			return (NTSTATUS)0xC000011EL; /* STATUS_MAPPED_FILE_SIZE_ZERO */
+		sz = max_size ? PAGE_ALIGN(max_size) : PAGE_ALIGN((u64)fsz);
+		if (need_write && max_size > (u64)fsz) {
+			if (vfs_truncate(&backing_file->f_path, (loff_t)max_size) != 0)
+				return STATUS_ACCESS_DENIED;
+		}
 		f = get_file(backing_file);
 	} else {
 		sz = max_size ? PAGE_ALIGN(max_size) : PAGE_SIZE;
@@ -853,8 +977,10 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 	sec->file = f;
 	sec->max_size = sz;
 	sec->page_prot = page_prot ? page_prot : GB_PAGE_READWRITE;
-	sec->alloc_attrs = alloc_attrs ? alloc_attrs : GB_SEC_COMMIT;
-	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY;
+	sec->alloc_attrs = alloc_attrs ? alloc_attrs :
+			   (backing_file ? GB_SEC_FILE : GB_SEC_COMMIT);
+	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY ||
+			(page_prot & 0xFFU) == GB_PAGE_EXECUTE_READ;
 	sec->is_file_backed = backing_file != NULL;
 	if (alloc_attrs & GB_SEC_BASED)
 		sec->data_hint = gb_sec_data_hint();
@@ -927,8 +1053,10 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 
 static bool gb_sec_oa_key_kernel(POBJECT_ATTRIBUTES oa, char *out_key, size_t cap, ULONG *out_attrs)
 {
-	size_t i, n, pos = 0;
+	const WCHAR *wbuf;
+	size_t nchars, pos = 0;
 
+	out_key[0] = '\0';
 	if (out_attrs)
 		*out_attrs = 0;
 	if (!oa)
@@ -937,16 +1065,26 @@ static bool gb_sec_oa_key_kernel(POBJECT_ATTRIBUTES oa, char *out_key, size_t ca
 		*out_attrs = oa->Attributes;
 	if (!oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length == 0)
 		return false;
-	n = oa->ObjectName->Length / sizeof(WCHAR);
-	for (i = 0; i < n && pos + 1 < cap; i++) {
-		WCHAR c = oa->ObjectName->Buffer[i];
-		if (c == '/')
-			c = '\\';
-		if (c >= 'A' && c <= 'Z')
-			c += ('a' - 'A');
-		out_key[pos++] = (c < 0x80) ? (char)c : '?';
+	wbuf = oa->ObjectName->Buffer;
+	nchars = oa->ObjectName->Length / sizeof(WCHAR);
+	if (oa->RootDirectory && wbuf[0] != '\\' && wbuf[0] != '/') {
+		PVOID root_obj = NULL;
+
+		if (NT_SUCCESS(gb_ob_reference_by_handle(oa->RootDirectory, NULL, &root_obj, NULL))) {
+			UNICODE_STRING rname;
+			WCHAR *rbuf = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
+
+			if (rbuf &&
+			    NT_SUCCESS(gb_ob_query_name(root_obj, &rname, rbuf, 256)) &&
+			    rname.Buffer && rname.Length > 0)
+				pos = gb_sec_append_wstr_norm(out_key, pos, cap,
+							      rname.Buffer,
+							      rname.Length / sizeof(WCHAR));
+			kfree(rbuf);
+			gb_ob_dereference(root_obj);
+		}
 	}
-	out_key[pos] = '\0';
+	pos = gb_sec_append_wstr_norm(out_key, pos, cap, wbuf, nchars);
 	return pos > 0;
 }
 
@@ -1067,9 +1205,10 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 {
 	struct gb_section *sec;
 	struct gb_sec_sys_view *sv;
-	struct file *f = NULL;
+	struct file *f = NULL, *wb_file = NULL;
 	bool is_file_backed = false;
 	u64 max_size, aligned_off, sz;
+	size_t wb_bytes = 0;
 	NTSTATUS st;
 	void *va = NULL;
 	struct page **pages = NULL;
@@ -1154,18 +1293,26 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 			return STATUS_NO_MEMORY;
 		}
 		if (f) {
-			size_t done = 0;
-
 			size_t file_bytes = min_t(u64, sz, max_size - aligned_off);
+			ssize_t read_err = 0;
+			size_t done;
 
-			while (done < file_bytes) {
-				ssize_t nr = kernel_read(f, (u8 *)va + done, file_bytes - done, &pos);
-
-				if (nr <= 0)
-					break;
-				done += (size_t)nr;
+			gb_sec_flush_inode_views(file_inode(f));
+			done = gb_sec_read_to_va(f, va, file_bytes, &pos, &read_err);
+			if (unlikely(gb_trace_session) && is_file_backed &&
+			    file_bytes > 0 && (done == 0 || read_err < 0))
+				pr_info_ratelimited("glassbone[session]: sec_map_kernel file '%pd' read=%zu/0x%zx err=%zd fsz=%lld off=%llu flags=0x%x mode=0x%x va=%px\n",
+						    f->f_path.dentry,
+						    done, file_bytes, read_err,
+						    (long long)i_size_read(file_inode(f)),
+						    (unsigned long long)aligned_off,
+						    f->f_flags, (u32)f->f_mode, va);
+			if (writable && !sec->readonly && (f->f_mode & FMODE_WRITE)) {
+				wb_file = f; /* transfer reference */
+				wb_bytes = file_bytes;
+			} else {
+				fput(f);
 			}
-			fput(f);
 		}
 	}
 
@@ -1179,13 +1326,21 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 		} else {
 			vfree(va);
 		}
+		if (wb_file)
+			fput(wb_file);
 		return STATUS_NO_MEMORY;
 	}
+	refcount_set(&sv->refs, 1);
+	mutex_init(&sv->wb_lock);
 	gb_ob_reference(sec_obj);
 	sv->va = va;
 	sv->size = sz;
 	sv->system_process = system_process;
-	sv->writable = writable && !sec->image_source;
+	sv->writable = writable && !sec->readonly && !sec->image_source;
+	sv->file_writeback = wb_file != NULL;
+	sv->wb_file = wb_file;
+	sv->wb_off = aligned_off;
+	sv->wb_bytes = wb_bytes;
 	sv->pages = pages;
 	sv->npages = npages;
 	sv->sec = sec;
@@ -1232,7 +1387,8 @@ static NTSTATUS gb_sec_unmap_kernel(PVOID mapped_base, bool system_process)
 	mutex_unlock(&gb_sec_lock);
 	if (!found)
 		return GB_STATUS_NOT_MAPPED_VIEW;
-	gb_sec_sys_view_free(found);
+	gb_sec_sys_view_flush(found);
+	gb_sec_sys_view_put(found);
 	return STATUS_SUCCESS;
 }
 
@@ -1846,6 +2002,9 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 	gb_sec_prot_to_linux(win_prot, &prot, &map_flags);
 	if ((prot & PROT_READ) && aligned_len <= (64ULL << 20))
 		map_flags |= MAP_POPULATE;
+
+	if (sec->is_file_backed && !sec->image_source)
+		gb_sec_flush_inode_views(file_inode(f));
 
 	mapped = gb_sec_map_data(sec, target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
@@ -3052,6 +3211,9 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 		return st;
 	}
 
+	if (sec->is_file_backed && !sec->image_source)
+		gb_sec_flush_inode_views(file_inode(f));
+
 	mapped = gb_sec_map_data(sec, target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
 	if (unlikely(gb_trace_session) && (sec->data_hint ||
@@ -3840,7 +4002,8 @@ void gb_section_exit(void)
 	}
 	list_for_each_entry_safe(sv, svtmp, &dead_sys_views, node) {
 		list_del(&sv->node);
-		gb_sec_sys_view_free(sv);
+		gb_sec_sys_view_flush(sv);
+		gb_sec_sys_view_put(sv);
 	}
 
 	gb_mm_section_object_type = NULL;

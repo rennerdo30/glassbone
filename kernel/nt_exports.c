@@ -1224,8 +1224,44 @@ static int NTAPI nt_sprintf(char *buf, const char *fmt, ...)
 static DEFINE_SPINLOCK(gb_pool_lock);
 static DEFINE_HASHTABLE(gb_pool_hash, 12);
 static LIST_HEAD(gb_pool_orphans);
+static atomic_t gb_trace_vmalloc_cnt = ATOMIC_INIT(0);
 
-static PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
+void gb_trace_vmalloc_event(const char *api, void *va, u64 sz, u32 tag, void *caller)
+{
+	PEPROCESS proc;
+	u32 sid;
+	void *img;
+	char tc[5];
+	int i;
+
+	if (likely(!gb_trace_session) || !va || !is_vmalloc_addr(va))
+		return;
+	if (atomic_inc_return(&gb_trace_vmalloc_cnt) > 512)
+		return;
+	proc = gb_ps_current_process();
+	sid = proc ? gb_ps_process_session_id(proc) : 0;
+	img = caller ? gb_host_find_image_base_for_ptr(caller) : NULL;
+	for (i = 0; i < 4; i++) {
+		u8 b = (u8)((tag >> (i * 8)) & 0xFFU);
+
+		tc[i] = (b >= 0x20 && b <= 0x7E) ? (char)b : '.';
+	}
+	tc[4] = '\0';
+	pr_info("glassbone[session]: vmalloc %s sid=%u pid=%d tid=%d va=%px sz=%llu tag=0x%08x('%s') caller=%px(img=%px+0x%llx)\n",
+		api, sid, task_tgid_vnr(current), task_pid_vnr(current),
+		va, (unsigned long long)sz, tag, tc, caller, img,
+		img ? (unsigned long long)((uintptr_t)caller - (uintptr_t)img) : 0ULL);
+}
+
+static bool gb_nt_lock_should_abort(void)
+{
+	if (gb_ke_is_unloading() || gb_w32_current_frame_aborted())
+		return true;
+	return (current->flags & PF_KTHREAD) ? kthread_should_stop() :
+		fatal_signal_pending(current);
+}
+
+static PVOID gb_pool_alloc_impl(SIZE_T num_bytes, ULONG tag, bool zero_init, void *caller)
 {
 	struct gb_loaded_driver *drv = gb_current_driver();
 	struct gb_pool_alloc *rec;
@@ -1243,6 +1279,9 @@ static PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
 	if (!ptr)
 		return NULL;
 
+	gb_trace_vmalloc_event(zero_init ? "ExAllocPoolZ" : "ExAllocPool",
+			       ptr, (u64)num_bytes, tag, caller);
+
 	rec = kmalloc(sizeof(*rec), base_gfp);
 	if (rec) {
 		unsigned long flags;
@@ -1259,35 +1298,40 @@ static PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
 	return ptr;
 }
 
+static PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
+{
+	return gb_pool_alloc_impl(num_bytes, tag, zero_init, __builtin_return_address(0));
+}
+
 static PVOID NTAPI nt_ExAllocatePool2(POOL_FLAGS flags, SIZE_T num_bytes, ULONG tag)
 {
 	bool zero_init = !(flags & POOL_FLAG_UNINITIALIZED);
 
-	return gb_pool_alloc_common(num_bytes, tag, zero_init);
+	return gb_pool_alloc_impl(num_bytes, tag, zero_init, __builtin_return_address(0));
 }
 
 static PVOID NTAPI nt_ExAllocatePoolWithTag(ULONG pool_type, SIZE_T num_bytes, ULONG tag)
 {
 	(void)pool_type;
-	return gb_pool_alloc_common(num_bytes, tag, false);
+	return gb_pool_alloc_impl(num_bytes, tag, false, __builtin_return_address(0));
 }
 
 static PVOID NTAPI nt_ExAllocatePool(ULONG pool_type, SIZE_T num_bytes)
 {
 	(void)pool_type;
-	return gb_pool_alloc_common(num_bytes, 0x656E6F4EU, false);
+	return gb_pool_alloc_impl(num_bytes, 0x656E6F4EU, false, __builtin_return_address(0));
 }
 
 static PVOID NTAPI nt_ExAllocatePoolWithQuotaTag(ULONG pool_type, SIZE_T num_bytes, ULONG tag)
 {
 	(void)pool_type;
-	return gb_pool_alloc_common(num_bytes, tag, false);
+	return gb_pool_alloc_impl(num_bytes, tag, false, __builtin_return_address(0));
 }
 
 static PVOID NTAPI nt_ExAllocatePoolZero(ULONG pool_type, SIZE_T num_bytes, ULONG tag)
 {
 	(void)pool_type;
-	return gb_pool_alloc_common(num_bytes, tag, true);
+	return gb_pool_alloc_impl(num_bytes, tag, true, __builtin_return_address(0));
 }
 
 static void NTAPI nt_ExFreePoolWithTag(PVOID ptr, ULONG tag)
@@ -1296,7 +1340,6 @@ static void NTAPI nt_ExFreePoolWithTag(PVOID ptr, ULONG tag)
 	struct hlist_node *tmp;
 	unsigned long flags;
 
-	(void)tag;
 	if (!ptr)
 		return;
 
@@ -1312,6 +1355,8 @@ static void NTAPI nt_ExFreePoolWithTag(PVOID ptr, ULONG tag)
 	spin_unlock_irqrestore(&gb_pool_lock, flags);
 
 	if (found) {
+		gb_trace_vmalloc_event("ExFreePool", ptr, (u64)found->size,
+				       tag ? tag : found->tag, __builtin_return_address(0));
 		kfree(found);
 		kvfree(ptr);
 	}
@@ -3178,6 +3223,10 @@ static void NTAPI nt_ExAcquireFastMutex(PFAST_MUTEX fm)
 	if (!fm)
 		return;
 	while (!__sync_bool_compare_and_swap(&fm->Count, 1, 0)) {
+		if (gb_nt_lock_should_abort()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+			return;
+		}
 		if (in_atomic())
 			cpu_relax();
 		else
@@ -9360,8 +9409,10 @@ static void NTAPI nt_ExAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG
 				current->pid, push_lock, (u64)READ_ONCE(*push_lock),
 				ra, base, base ? ((u64)(uintptr_t)ra - base) : 0ULL);
 		}
-		if (fatal_signal_pending(current))
+		if (gb_nt_lock_should_abort()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 			return;
+		}
 		if (in_atomic())
 			cpu_relax();
 		else
@@ -9412,8 +9463,10 @@ static void NTAPI nt_ExAcquirePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG fl
 				current->pid, push_lock, (u64)cur,
 				ra, base, base ? ((u64)(uintptr_t)ra - base) : 0ULL);
 		}
-		if (fatal_signal_pending(current))
+		if (gb_nt_lock_should_abort()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 			return;
+		}
 		if (in_atomic())
 			cpu_relax();
 		else
@@ -9570,6 +9623,10 @@ static void NTAPI nt_ExAcquireFastMutexUnsafe(PFAST_MUTEX fm)
 	if (!fm)
 		return;
 	while (!__sync_bool_compare_and_swap(&fm->Count, 1, 0)) {
+		if (gb_nt_lock_should_abort()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+			return;
+		}
 		if (in_atomic())
 			cpu_relax();
 		else
@@ -13044,6 +13101,8 @@ static PMDL NTAPI nt_MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS low,
 	spin_lock_irqsave(&gb_mdl_lock, irqf);
 	list_add(&ext->list, &gb_mdl_exts);
 	spin_unlock_irqrestore(&gb_mdl_lock, irqf);
+	gb_trace_vmalloc_event("MmAllocPagesMdl", vmap_va, (u64)aligned_sz, 0,
+			       __builtin_return_address(0));
 	return mdl;
 }
 
@@ -13356,6 +13415,12 @@ static void NTAPI nt_ExAcquirePushLockShared(PULONG_PTR push_lock)
 
 static void NTAPI nt_ExReleasePushLockShared(PULONG_PTR push_lock)
 {
+	nt_ExReleasePushLockSharedEx(push_lock, 0);
+}
+
+static void NTAPI nt_ExfReleasePushLock(PULONG_PTR push_lock)
+{
+	/* Handles both exclusive (0x1 -> 0) and shared ((N*0x10)|1 -> ((N-1)*0x10)|1). */
 	nt_ExReleasePushLockSharedEx(push_lock, 0);
 }
 
@@ -13765,6 +13830,9 @@ static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *
 	if (NT_SUCCESS(status)) {
 		status = gb_section_map_process(obj, target, base_addr, zero_bits,
 						 sec_off, view_sz, prot ? prot : NT_PAGE_READWRITE);
+		if (NT_SUCCESS(status) && base_addr && view_sz)
+			gb_trace_vmalloc_event("ZwMapViewOfSection", *base_addr, (u64)*view_sz,
+					       0, __builtin_return_address(0));
 		gb_ps_dereference(target);
 	}
 	gb_ob_dereference(obj);
@@ -17334,14 +17402,19 @@ static NTSTATUS NTAPI nt_MmMapViewInSystemSpace(PVOID sec, PVOID *mapped_base, P
 {
 	NTSTATUS st = gb_section_map_system(sec, mapped_base, view_sz);
 
+	if (NT_SUCCESS(st) && mapped_base && view_sz)
+		gb_trace_vmalloc_event("MmMapViewInSystemSpace", *mapped_base, (u64)*view_sz,
+				       0, __builtin_return_address(0));
 	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
-		pr_info_ratelimited("glassbone[session]: MmMapViewInSystemSpace(size=%zu) -> %08x\n",
-				    view_sz ? (size_t)*view_sz : 0, (u32)st);
+		pr_info_ratelimited("glassbone[session]: MmMapViewInSystemSpace(size=%llu) -> %08x\n",
+				    view_sz ? (unsigned long long)*view_sz : 0ULL, (u32)st);
 	return st;
 }
 
 static NTSTATUS NTAPI nt_MmUnmapViewInSystemSpace(PVOID mapped_base)
 {
+	gb_trace_vmalloc_event("MmUnmapViewInSystemSpace", mapped_base, 0,
+			       0, __builtin_return_address(0));
 	return gb_section_unmap_system(mapped_base);
 }
 
@@ -18298,6 +18371,9 @@ static NTSTATUS NTAPI nt_MmMapViewOfSection(PVOID sec_obj, PEPROCESS proc, PVOID
 	(void)alloc_type;
 	st = gb_section_map_process(sec_obj, proc, base_addr, zero_bits,
 				    sec_off, view_sz, prot);
+	if (NT_SUCCESS(st) && base_addr && view_sz)
+		gb_trace_vmalloc_event("MmMapViewOfSection", *base_addr, (u64)*view_sz,
+				       0, __builtin_return_address(0));
 	if (unlikely(gb_trace_nt || (gb_trace_session && !NT_SUCCESS(st))))
 		pr_info("glassbone[trace]: MmMapViewOfSection(target=%u session=%u size=%zu) -> 0x%08x\n",
 			proc ? (u32)(uintptr_t)gb_ps_process_id(proc) : 0,
@@ -18312,21 +18388,23 @@ static NTSTATUS NTAPI nt_MmUnmapViewOfSection(PEPROCESS proc, PVOID base_addr)
 	return gb_section_unmap_process(proc, base_addr);
 }
 
+static atomic_t gb_trace_mm_csec_cnt = ATOMIC_INIT(0);
+
 static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 					 PLARGE_INTEGER max_sz, ULONG page_prot, ULONG alloc_attrs,
 					 HANDLE file_h, PVOID file_obj)
 {
 	struct file *filp = NULL;
+	bool is_dir = false;
 	NTSTATUS st;
 
 	(void)access;
 	(void)oa;
-	(void)file_obj;
 	if (!sec_obj)
 		return STATUS_INVALID_PARAMETER;
 	if (file_h) {
-		filp = gb_file_ref_filp(file_h, NULL);
-		if (!filp) {
+		filp = gb_file_ref_filp(file_h, &is_dir);
+		if (!filp && !is_dir) {
 			struct gb_khandle_entry *fent;
 			unsigned long flags;
 
@@ -18336,13 +18414,46 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 				filp = get_file(fent->filp);
 			spin_unlock_irqrestore(&gb_khandle_lock, flags);
 		}
+		if (is_dir || !filp) {
+			if (filp)
+				fput(filp);
+			return (NTSTATUS)0xC0000020L; /* STATUS_INVALID_FILE_FOR_SECTION */
+		}
+	} else if (file_obj) {
+		filp = gb_file_ref_object_filp(file_obj, &is_dir);
+		if (!filp && !is_dir) {
+			struct gb_khandle_entry *ke;
+			unsigned long flags;
+
+			spin_lock_irqsave(&gb_khandle_lock, flags);
+			list_for_each_entry(ke, &gb_khandles, list) {
+				if (ke->kind == GB_KHND_FILE && (PVOID)ke->filp == file_obj) {
+					filp = get_file(ke->filp);
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		}
+		if (is_dir || !filp) {
+			if (filp)
+				fput(filp);
+			return (NTSTATUS)0xC0000020L; /* STATUS_INVALID_FILE_FOR_SECTION */
+		}
 	}
 	st = gb_section_create_kernel(sec_obj, max_sz ? (u64)max_sz->QuadPart : 0,
 				      page_prot, alloc_attrs, filp);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: MmCreateSection(sz=0x%llx) -> 0x%08x sec=%px\n",
-			max_sz ? (unsigned long long)max_sz->QuadPart : 0ULL, (u32)st,
+	if (unlikely(gb_trace_nt) ||
+	    (unlikely(gb_trace_session) && (file_h || file_obj) &&
+	     atomic_inc_return(&gb_trace_mm_csec_cnt) <= 128)) {
+		PEPROCESS proc = gb_ps_current_process();
+
+		pr_info("glassbone[session]: MmCreateSection sid=%u pid=%d file_h=%px file_obj=%px filp=%px sz=%llu prot=0x%x attrs=0x%x -> 0x%08x sec=%px\n",
+			proc ? gb_ps_process_session_id(proc) : 0, task_tgid_vnr(current),
+			file_h, file_obj, filp,
+			max_sz ? (unsigned long long)max_sz->QuadPart : 0ULL,
+			page_prot, alloc_attrs, (u32)st,
 			sec_obj ? *sec_obj : NULL);
+	}
 	if (filp)
 		fput(filp);
 	return st;
@@ -18350,12 +18461,22 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 
 static NTSTATUS NTAPI nt_MmMapViewInSessionSpace(PVOID sec, PVOID *mapped_base, PSIZE_T view_sz)
 {
-	return nt_MmMapViewInSystemSpace(sec, mapped_base, view_sz);
+	NTSTATUS st = gb_section_map_system(sec, mapped_base, view_sz);
+
+	if (NT_SUCCESS(st) && mapped_base && view_sz)
+		gb_trace_vmalloc_event("MmMapViewInSessionSpace", *mapped_base, (u64)*view_sz,
+				       0, __builtin_return_address(0));
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[session]: MmMapViewInSessionSpace(size=%llu) -> %08x\n",
+				    view_sz ? (unsigned long long)*view_sz : 0ULL, (u32)st);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_MmUnmapViewInSessionSpace(PVOID mapped_base)
 {
-	return nt_MmUnmapViewInSystemSpace(mapped_base);
+	gb_trace_vmalloc_event("MmUnmapViewInSessionSpace", mapped_base, 0,
+			       0, __builtin_return_address(0));
+	return gb_section_unmap_system(mapped_base);
 }
 
 static BOOLEAN NTAPI nt_MmIsThisAnNtAsSystem(void)
@@ -18384,7 +18505,8 @@ static BOOLEAN NTAPI nt_MmIsDriverVerifyingByAddress(PVOID addr)
 
 static PVOID NTAPI nt_MmAllocateMappingAddress(SIZE_T num_bytes, ULONG tag)
 {
-	return gb_pool_alloc_common(num_bytes ? num_bytes : PAGE_SIZE, tag, true);
+	return gb_pool_alloc_impl(num_bytes ? num_bytes : PAGE_SIZE, tag, true,
+				  __builtin_return_address(0));
 }
 
 static void NTAPI nt_MmFreeMappingAddress(PVOID base, ULONG tag)
@@ -19648,7 +19770,8 @@ static void NTAPI nt_PsReturnProcessPoolQuota(PEPROCESS proc, ULONG pool_type, U
 static PVOID NTAPI nt_MmAllocateIndependentPages(SIZE_T num_bytes, ULONG node)
 {
 	(void)node;
-	return gb_pool_alloc_common(num_bytes ? num_bytes : PAGE_SIZE, 0x64496D4DU, true);
+	return gb_pool_alloc_impl(num_bytes ? num_bytes : PAGE_SIZE, 0x64496D4DU, true,
+				  __builtin_return_address(0));
 }
 
 static void NTAPI nt_MmFreeIndependentPages(PVOID base, SIZE_T num_bytes)
@@ -21745,7 +21868,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExfUnblockPushLock",                 (void *)nt_ExfUnblockPushLock },
 	{ "ExfAcquirePushLockExclusive",        (void *)nt_ExAcquirePushLockExclusive },
 	{ "ExfAcquirePushLockShared",           (void *)nt_ExAcquirePushLockShared },
-	{ "ExfReleasePushLock",                 (void *)nt_ExReleasePushLockExclusive },
+	{ "ExfReleasePushLock",                 (void *)nt_ExfReleasePushLock },
 	{ "ExfReleasePushLockExclusive",        (void *)nt_ExReleasePushLockExclusive },
 	{ "ExfReleasePushLockShared",           (void *)nt_ExReleasePushLockShared },
 	{ "ExfTryToWakePushLock",               (void *)nt_ExfTryToWakePushLock },
@@ -22527,6 +22650,8 @@ int gb_nt_exports_init(void)
 {
 	int rc;
 
+	atomic_set(&gb_trace_vmalloc_cnt, 0);
+	atomic_set(&gb_trace_mm_csec_cnt, 0);
 	gb_ke_number_processors = (CCHAR)min_t(unsigned int, num_online_cpus(), 64U);
 	rc = gb_ke_init();
 	if (rc)

@@ -2682,6 +2682,8 @@ static PVOID NTAPI rt_RtlAllocateHeap(PVOID heap, ULONG flags, SIZE_T size)
 
 		if (!p)
 			return NULL;
+		gb_trace_vmalloc_event("RtlAllocateHeap", p, (u64)(size ? size : 16), 0,
+				       __builtin_return_address(0));
 		fb = kmalloc(sizeof(*fb), GFP_KERNEL);
 		if (fb) {
 			fb->ptr = p;
@@ -2949,17 +2951,29 @@ static NTSTATUS NTAPI rt_MmUnloadSystemImage(PVOID sec)
 static NTSTATUS NTAPI rt_MmMapViewInSessionSpaceEx(PVOID sec, PVOID *base, PSIZE_T sz,
 						   PLARGE_INTEGER off, ULONG_PTR flags)
 {
+	NTSTATUS st;
+
 	if (flags & ~1ULL)
 		return STATUS_INVALID_PARAMETER_5;
-	return gb_section_map_system_ex(sec, base, sz, off);
+	st = gb_section_map_system_ex(sec, base, sz, off);
+	if (NT_SUCCESS(st) && base && sz)
+		gb_trace_vmalloc_event("MmMapViewInSessionSpaceEx", *base, (u64)*sz, 0,
+				       __builtin_return_address(0));
+	return st;
 }
 
 static NTSTATUS NTAPI rt_MmMapViewInSystemSpaceEx(PVOID sec, PVOID *base, PSIZE_T sz,
 						  PLARGE_INTEGER off, ULONG_PTR flags)
 {
+	NTSTATUS st;
+
 	if (flags & ~1ULL)
 		return STATUS_INVALID_PARAMETER_5;
-	return gb_section_map_system_ex(sec, base, sz, off);
+	st = gb_section_map_system_ex(sec, base, sz, off);
+	if (NT_SUCCESS(st) && base && sz)
+		gb_trace_vmalloc_event("MmMapViewInSystemSpaceEx", *base, (u64)*sz, 0,
+				       __builtin_return_address(0));
+	return st;
 }
 
 static NTSTATUS NTAPI rt_MmCommitSessionMappedView(PVOID base, SIZE_T sz)
