@@ -554,7 +554,8 @@ static NTSTATUS gb_ob_lookup(const WCHAR *path, size_t chars, ULONG attributes,
 	NTSTATUS st = STATUS_SUCCESS;
 
 	*found = NULL;
-	*parent = NULL;
+	if (parent)
+		*parent = NULL;
 	if (!chars || path[0] != '\\' || chars >= GB_OB_MAX_NAME)
 		return STATUS_OBJECT_PATH_SYNTAX_BAD;
 	work = kmalloc_array(GB_OB_MAX_NAME * 2, sizeof(WCHAR), GFP_KERNEL);
@@ -583,16 +584,24 @@ restart:
 			st = STATUS_OBJECT_PATH_NOT_FOUND;
 			break;
 		}
-		next = gb_ob_dir_find_locked(cur, work + start, n, ci);
+		/* Inserting a new object (parent != NULL) checks only the local
+		 * target directory on the final component so new entries shadow
+		 * inherited names from cur->shadow instead of colliding with them.
+		 */
+		next = (parent && last) ?
+		       gb_ob_dir_find_local_locked(cur, work + start, n, ci) :
+		       gb_ob_dir_find_locked(cur, work + start, n, ci);
 		if (!next) {
 			if (!last) {
 				st = STATUS_OBJECT_PATH_NOT_FOUND;
 				break;
 			}
-			memcpy(leaf, work + start, n * sizeof(WCHAR));
-			*leaf_chars = n;
-			gb_ob_reference(cur->body);
-			*parent = cur;
+			if (parent) {
+				memcpy(leaf, work + start, n * sizeof(WCHAR));
+				*leaf_chars = n;
+				gb_ob_reference(cur->body);
+				*parent = cur;
+			}
 			st = STATUS_OBJECT_NAME_NOT_FOUND;
 			break;
 		}
@@ -621,7 +630,7 @@ restart:
 			break;
 		}
 	}
-	if (pos >= len && !*found && !*parent && st == STATUS_SUCCESS) {
+	if (pos >= len && !*found && (!parent || !*parent) && st == STATUS_SUCCESS) {
 		/* the path named a directory itself, e.g. "\" */
 		gb_ob_reference(cur->body);
 		*found = cur;
@@ -2134,22 +2143,14 @@ fail:
 NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 				 POBJECT_TYPE type, PVOID *object)
 {
-	struct gb_ob_object *found = NULL, *dir = NULL;
-	WCHAR *leaf;
-	size_t leaf_chars;
+	struct gb_ob_object *found = NULL;
 	NTSTATUS st;
 
 	*object = NULL;
 	if (!path || !path->Buffer)
 		return STATUS_OBJECT_NAME_INVALID;
-	leaf = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
-	if (!leaf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_ob_lookup(path->Buffer, path->Length / sizeof(WCHAR), attributes, &found, &dir,
-			  leaf, &leaf_chars);
-	kfree(leaf);
-	if (dir)
-		gb_ob_dereference(dir->body);
+	st = gb_ob_lookup(path->Buffer, path->Length / sizeof(WCHAR), attributes, &found, NULL,
+			  NULL, NULL);
 	if (!found)
 		return st ? st : STATUS_OBJECT_NAME_NOT_FOUND;
 	if (type && gb_ob_rec(found)->body != type) {

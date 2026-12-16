@@ -452,6 +452,113 @@ static void test_duplicate_grants(void)
 		if (d_ex)
 			close_handle(d_ex);
 	}
+
+	{
+		/* Shadow directory insert: creating "Global" inside a child directory whose
+		 * shadow already contains a "Global" symlink must create a new local "Global"
+		 * directory (STATUS_SUCCESS, NOT STATUS_OBJECT_NAME_EXISTS) and shadow the base. */
+		uint16_t bbuf[NAME_MAX_CHARS], tbuf[NAME_MAX_CHARS], sbuf[NAME_MAX_CHARS];
+		struct ustr uname, target_u;
+		struct oattr oa;
+		uint64_t base_dir = 0, target_dir = 0, sym_global = 0, base_other = 0;
+		uint64_t child_dir = 0, shadow_global = 0, dup_global = 0;
+		uint64_t open_global = 0, open_other = 0;
+		uint8_t nbuf[256] = { 0 };
+		uint32_t d_info[14] = { 0 }, nret = 0;
+		int32_t st;
+
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.name = &uname;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+
+		make_ustr(&uname, bbuf, "\\GbShadowBase");
+		check(!service("NtCreateDirectoryObject", (uintptr_t)&base_dir, 0xf000f,
+			       (uintptr_t)&oa, 0, 0, 0, 0) && base_dir != 0,
+		      "shadow test creates base directory");
+
+		make_ustr(&uname, bbuf, "\\GbShadowTarget");
+		check(!service("NtCreateDirectoryObject", (uintptr_t)&target_dir, 0xf000f,
+			       (uintptr_t)&oa, 0, 0, 0, 0) && target_dir != 0,
+		      "shadow test creates target directory");
+
+		oa.root = base_dir;
+		make_ustr(&uname, bbuf, "Global");
+		make_ustr(&target_u, tbuf, "\\GbShadowTarget");
+		check(!service("NtCreateSymbolicLinkObject", (uintptr_t)&sym_global, 0xf0001,
+			       (uintptr_t)&oa, (uintptr_t)&target_u, 0, 0, 0) && sym_global != 0,
+		      "shadow test creates base\\Global symlink");
+
+		make_ustr(&uname, bbuf, "InheritedDir");
+		check(!service("NtCreateDirectoryObject", (uintptr_t)&base_other, 0xf000f,
+			       (uintptr_t)&oa, 0, 0, 0, 0) && base_other != 0,
+		      "shadow test creates base\\InheritedDir");
+
+		oa.root = 0;
+		make_ustr(&uname, bbuf, "\\GbShadowChild");
+		check(!service("NtCreateDirectoryObjectEx", (uintptr_t)&child_dir, 0xf000f,
+			       (uintptr_t)&oa, base_dir, 0, 0, 0) && child_dir != 0,
+		      "shadow test creates child directory with shadow=base");
+
+		/* Mirror winlogon: OBJ_OPENIF | OBJ_CASE_INSENSITIVE, access=0xf, shadow=target_dir */
+		oa.root = child_dir;
+		oa.attributes = OBJ_CASE_INSENSITIVE | 0x80 /* OBJ_OPENIF */;
+		make_ustr(&uname, sbuf, "Global");
+		st = service("NtCreateDirectoryObjectEx", (uintptr_t)&shadow_global, 0xf,
+			     (uintptr_t)&oa, target_dir, 0, 0, 0);
+		check(st == STATUS_SUCCESS && shadow_global != 0,
+		      "NtCreateDirectoryObjectEx creates local Global shadowing base symlink (STATUS_SUCCESS)");
+		check(!nt_duplicate(CURRENT_PROCESS, shadow_global, CURRENT_PROCESS, &dup_global,
+				    0xf000f, 0, 0) &&
+		      !basic_info(dup_global, d_info) && d_info[1] == 0xf000f,
+		      "shadowing Global(0xf) duplicates to DIRECTORY_ALL_ACCESS (0xf000f)");
+
+		/* Opening child\Global must resolve to \GbShadowChild\Global (NOT \GbShadowTarget) */
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		st = service("NtOpenDirectoryObject", (uintptr_t)&open_global, 0x1,
+			     (uintptr_t)&oa, 0, 0, 0, 0);
+		{
+			const uint16_t want_name[] = {
+				'\\', 'G', 'b', 'S', 'h', 'a', 'd', 'o', 'w',
+				'C', 'h', 'i', 'l', 'd', '\\', 'G', 'l', 'o', 'b', 'a', 'l'
+			};
+			uint16_t got_len = 0;
+
+			check(st == STATUS_SUCCESS && open_global != 0 &&
+			      service("NtQueryObject", open_global, 1, (uintptr_t)nbuf,
+				      sizeof(nbuf), (uintptr_t)&nret, 0, 0) == STATUS_SUCCESS,
+			      "opening child\\Global succeeds and queries name");
+			memcpy(&got_len, nbuf, sizeof(got_len));
+			check(got_len == sizeof(want_name) &&
+			      memcmp(nbuf + 16, want_name, sizeof(want_name)) == 0,
+			      "opening child\\Global opens the new shadowing directory");
+		}
+
+		/* Opening child\InheritedDir must still fall back to shadow=base */
+		make_ustr(&uname, sbuf, "InheritedDir");
+		check(!service("NtOpenDirectoryObject", (uintptr_t)&open_other, 0x1,
+			       (uintptr_t)&oa, 0, 0, 0, 0) && open_other != 0,
+		      "opening non-shadowed name still falls back to shadow directory");
+
+		if (open_other)
+			close_handle(open_other);
+		if (open_global)
+			close_handle(open_global);
+		if (dup_global)
+			close_handle(dup_global);
+		if (shadow_global)
+			close_handle(shadow_global);
+		if (child_dir)
+			close_handle(child_dir);
+		if (base_other)
+			close_handle(base_other);
+		if (sym_global)
+			close_handle(sym_global);
+		if (target_dir)
+			close_handle(target_dir);
+		if (base_dir)
+			close_handle(base_dir);
+	}
 }
 
 static int inherit_child(uint64_t first, uint64_t second, uint64_t hidden, int explicit)
