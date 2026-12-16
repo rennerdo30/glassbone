@@ -1318,6 +1318,34 @@ int main(void)
 						      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "MEDIA"),
 						      "CMApi 0x470813 returns MEDIA SetupClass ClassName");
 					}
+
+					/* 0x470827 GET_DEV_STATUS (valid devnode, root devnode, missing devnode) */
+					{
+						uint32_t srep[5];
+
+						memset(req28, 0, sizeof(req28));
+						*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+						*(uint32_t *)(req28 + 0x08) = 1U;
+						*(uint64_t *)(req28 + 0x10) = (uintptr_t)dev_w2;
+						*(uint32_t *)(req28 + 0x18) = dev_b;
+						*(uint32_t *)(req28 + 0x20) = 20U;
+						memset(srep, 0, sizeof(srep));
+						st = cmapi_call(s_ioctl, cma_h, 0x00470827U,
+								req28, sizeof(req28), srep, sizeof(srep), &io);
+						check(st == STATUS_SUCCESS && io.info == 20U &&
+						      srep[0] == 20U && srep[1] == STATUS_SUCCESS &&
+						      (srep[2] & 0x0AU) == 0x0AU && srep[3] == 0U,
+						      "CMApi 0x470827 returns started status for ROOT\\GBAUDIO\\0001");
+
+						*(uint64_t *)(req28 + 0x10) = (uintptr_t)miss_w;
+						*(uint32_t *)(req28 + 0x18) = miss_b;
+						memset(srep, 0, sizeof(srep));
+						st = cmapi_call(s_ioctl, cma_h, 0x00470827U,
+								req28, sizeof(req28), srep, sizeof(srep), &io);
+						check(st == STATUS_SUCCESS && io.info == 20U &&
+						      srep[0] == 20U && srep[1] == 0xC000000EU /* STATUS_NO_SUCH_DEVICE */,
+						      "CMApi 0x470827 returns STATUS_NO_SUCH_DEVICE for missing devnode");
+					}
 				}
 			}
 
@@ -1670,6 +1698,32 @@ int main(void)
 				      *(uint32_t *)(layout + 0x48) == 1U && /* Entry[0].PartitionNumber */
 				      *(int64_t *)(layout + 0x40) > 0,
 				      "PhysicalDrive0 IOCTL_DISK_GET_DRIVE_LAYOUT_EX returns 192B GPT layout");
+			}
+
+			/* IOCTL_DISK_GET_PERFORMANCE_INFO (0x00070224, in=8 -> out=88) */
+			{
+				uint32_t pparams[2] = { 8U, 0U };
+				_Alignas(8) uint8_t pperf[88];
+
+				memset(pperf, 0, sizeof(pperf));
+				memset(&io, 0, sizeof(io));
+				args[5] = 0x00070224U;
+				args[6] = (uintptr_t)pparams;
+				args[7] = sizeof(pparams);
+				args[8] = (uintptr_t)pperf;
+				args[9] = sizeof(pperf);
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == 88U &&
+				      *(uint32_t *)(pperf + 0x00) == 88U &&
+				      *(uint32_t *)(pperf + 0x04) == 0U &&
+				      *(int64_t *)(pperf + 0x08) > 116444736000000000LL,
+				      "PhysicalDrive0 IOCTL_DISK_GET_PERFORMANCE_INFO returns 88B perf info");
+
+				pparams[0] = 1U; /* invalid Version != 8 */
+				memset(&io, 0, sizeof(io));
+				st = svc_call(s_ioctl, args);
+				check(st == 0xC000000DU /* STATUS_INVALID_PARAMETER */,
+				      "IOCTL_DISK_GET_PERFORMANCE_INFO rejects Version != 8");
 			}
 
 			close_handle(vh);

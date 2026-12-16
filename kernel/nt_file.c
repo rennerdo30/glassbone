@@ -24,6 +24,7 @@
 #include <linux/stat.h>
 #include <linux/statfs.h>
 #include <linux/math64.h>
+#include <linux/timekeeping.h>
 #include <linux/version.h>
 #include <linux/uaccess.h>
 #include <linux/mm.h>
@@ -99,6 +100,7 @@
 #define GB_IOCTL_DEVAPI_SET_OBJ_PROP          0x00470817U
 #define GB_IOCTL_DEVAPI_GET_REG_PROP          0x0047081BU
 #define GB_IOCTL_DEVAPI_GET_RELATED_DEV       0x00470823U
+#define GB_IOCTL_DEVAPI_GET_DEV_STATUS        0x00470827U
 #define GB_IOCTL_DEVAPI_GET_IFACE_ALIAS       0x0047083FU
 #define GB_IOCTL_DEVAPI_VALIDATE_DEV_INST     0x00470843U
 #define GB_IOCTL_DEVAPI_OPEN_IFACE_KEY        0x00470853U
@@ -112,6 +114,7 @@
 #define GB_IOCTL_DISK_GET_PARTITION_INFO_EX   0x00070048U
 #define GB_IOCTL_DISK_GET_DRIVE_LAYOUT_EX     0x00070050U
 #define GB_IOCTL_DISK_GET_DRIVE_GEOMETRY_EX   0x000700A0U
+#define GB_IOCTL_DISK_GET_PERFORMANCE_INFO    0x00070224U
 #define GB_IOCTL_DISK_GET_LENGTH_INFO         0x0007405CU
 #define GB_IOCTL_STORAGE_CHECK_VERIFY2        0x002D0800U
 #define GB_IOCTL_STORAGE_GET_MEDIA_TYPES_EX   0x002D0C00U
@@ -3765,6 +3768,57 @@ static NTSTATUS gb_file_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
 		kfree(kbuf);
 		return st;
 	}
+	case GB_IOCTL_DEVAPI_GET_DEV_STATUS: {
+		u8 req[0x28];
+		u32 rep[5];
+		u32 obj_type, name_len, out_hdr_sz;
+		u64 name_ptr;
+		char *name_a;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < sizeof(rep))
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		out_hdr_sz = *(const u32 *)(req + 0x20);
+		if (out_hdr_sz != 0U && out_hdr_sz != sizeof(rep))
+			return STATUS_INVALID_PARAMETER;
+
+		memset(rep, 0, sizeof(rep));
+		rep[0] = sizeof(rep); /* 0x14 */
+		if (obj_type != 1U) {
+			rep[1] = (u32)STATUS_INVALID_PARAMETER;
+		} else {
+			name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+			if (!name_a)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+						    GLASSBONE_MAX_NAME, true);
+			if (!NT_SUCCESS(st)) {
+				kfree(name_a);
+				return st;
+			}
+			if (!name_a[0]) {
+				rep[1] = (u32)STATUS_INVALID_PARAMETER;
+			} else if (gb_pnp_validate_dev_instance(name_a)) {
+				rep[1] = (u32)STATUS_SUCCESS;
+				/* DN_STARTED | DN_DRIVER_LOADED | DN_NT_ENUMERATOR | DN_NT_DRIVER (+ DN_ROOT_ENUMERATED) */
+				rep[2] = (strcasecmp(name_a, "HTREE\\ROOT\\0") == 0)
+					 ? 0x4180000AU : 0x4180000BU;
+				rep[3] = 0U; /* ProblemNumber */
+				rep[4] = 0U; /* ProblemStatus */
+			} else {
+				rep[1] = (u32)STATUS_NO_SUCH_DEVICE;
+			}
+			kfree(name_a);
+		}
+		if (copy_to_user(u64_to_user_ptr(out_ptr), rep, sizeof(rep)))
+			return STATUS_ACCESS_VIOLATION;
+		*out_info = sizeof(rep);
+		return STATUS_SUCCESS;
+	}
 	case GB_IOCTL_DEVAPI_VALIDATE_DEV_INST: {
 		u8 req[0x28];
 		u32 obj_type, name_len;
@@ -4491,6 +4545,49 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 		if (copy_to_user(u64_to_user_ptr(out_ptr), &vol_bytes, sizeof(vol_bytes)))
 			return STATUS_ACCESS_VIOLATION;
 		*out_info = sizeof(vol_bytes);
+		return STATUS_SUCCESS;
+	}
+	case GB_IOCTL_DISK_GET_PERFORMANCE_INFO: {
+		/* Exact WDK ntdddisk.h DISK_PERFORMANCE_PARAMETERS (8B) -> DISK_PERFORMANCE_INFO (88B) */
+		u32 params[2];
+		struct {
+			u32 version;       /* 0x00: sizeof(DISK_PERFORMANCE_INFO) = 88 */
+			u32 type;          /* 0x04: DISK_PERFORMANCE_TYPE */
+			s64 query_time;    /* 0x08: FILETIME (100ns ticks since 1601) */
+			s64 bytes_read;    /* 0x10 */
+			s64 bytes_written; /* 0x18 */
+			s64 read_time;     /* 0x20 */
+			s64 write_time;    /* 0x28 */
+			s64 flush_time;    /* 0x30 */
+			s64 idle_time;     /* 0x38 */
+			u32 read_count;    /* 0x40 */
+			u32 write_count;   /* 0x44 */
+			u32 flush_count;   /* 0x48 */
+			u32 queue_depth;   /* 0x4C */
+			u32 split_count;   /* 0x50 */
+			u32 _pad;          /* 0x54 */
+		} perf;
+		struct timespec64 ts;
+
+		BUILD_BUG_ON(sizeof(perf) != 88);
+		if (!in_ptr || in_len < sizeof(params))
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(params, u64_to_user_ptr(in_ptr), sizeof(params)))
+			return STATUS_ACCESS_VIOLATION;
+		if (params[0] != sizeof(params) || params[1] >= 2U)
+			return STATUS_INVALID_PARAMETER;
+		if (!out_ptr || out_len < sizeof(perf))
+			return STATUS_BUFFER_TOO_SMALL;
+
+		ktime_get_real_ts64(&ts);
+		memset(&perf, 0, sizeof(perf));
+		perf.version = (u32)sizeof(perf);
+		perf.type = params[1];
+		perf.query_time = (s64)gb_ts_to_filetime(ts);
+		perf.idle_time = (s64)div_u64(ktime_get_ns(), 100U);
+		if (copy_to_user(u64_to_user_ptr(out_ptr), &perf, sizeof(perf)))
+			return STATUS_ACCESS_VIOLATION;
+		*out_info = sizeof(perf);
 		return STATUS_SUCCESS;
 	}
 	default:
