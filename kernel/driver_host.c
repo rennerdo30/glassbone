@@ -2110,8 +2110,8 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 				   gb_resolve_nt_export, drv,
 				   missing, sizeof(missing));
 	if (rc) {
-		pr_err("glassbone: PE64 import resolution failed (%d, symbol='%s')\n",
-		       rc, missing);
+		pr_warn("glassbone: PE64 import resolution failed for '%s' (%d, symbol='%s')\n",
+			drv->name, rc, missing);
 		free_driver_locked(drv);
 		mutex_unlock(&gb_host_lock);
 		return rc;

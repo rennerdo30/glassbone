@@ -40,6 +40,9 @@ NTSTATUS gb_svc_NtNotifyChangeSession(const u64 *a);
 NTSTATUS gb_svc_NtOpenPartition(const u64 *a);
 NTSTATUS gb_svc_NtCreatePartition(const u64 *a);
 NTSTATUS gb_svc_NtManagePartition(const u64 *a);
+NTSTATUS gb_svc_NtCreatePrivateNamespace(const u64 *a);
+NTSTATUS gb_svc_NtOpenPrivateNamespace(const u64 *a);
+NTSTATUS gb_svc_NtDeletePrivateNamespace(const u64 *a);
 
 /* Configuration manager (nt_cm.c) */
 NTSTATUS gb_svc_NtOpenKey(const u64 *a);
@@ -157,6 +160,10 @@ NTSTATUS gb_svc_NtGetNextThread(const u64 *a);
 NTSTATUS gb_svc_NtReadVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtWriteVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtRegisterThreadTerminatePort(const u64 *a);
+NTSTATUS gb_svc_NtCreateThreadStateChange(const u64 *a);
+NTSTATUS gb_svc_NtChangeThreadState(const u64 *a);
+NTSTATUS gb_svc_NtCreateProcessStateChange(const u64 *a);
+NTSTATUS gb_svc_NtChangeProcessState(const u64 *a);
 
 /* Windows Notification Facility (nt_wnf.c) */
 NTSTATUS gb_svc_NtCreateWnfStateName(const u64 *a);
@@ -215,6 +222,8 @@ NTSTATUS gb_svc_NtImpersonateThread(const u64 *a);
 NTSTATUS gb_svc_NtConnectPort(const u64 *a);
 NTSTATUS gb_svc_NtSecureConnectPort(const u64 *a);
 NTSTATUS gb_svc_NtRequestWaitReplyPort(const u64 *a);
+NTSTATUS gb_svc_NtReplyWaitReceivePort(const u64 *a);
+NTSTATUS gb_svc_NtReplyWaitReceivePortEx(const u64 *a);
 NTSTATUS gb_svc_NtSetDefaultHardErrorPort(const u64 *a);
 
 /* Sections and mapped views (nt_section.c) */

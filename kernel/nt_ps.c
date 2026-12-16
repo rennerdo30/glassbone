@@ -206,6 +206,7 @@ struct gb_ps_object {
 	char                *image_path; /* processes: full NT image path */
 	WCHAR               *thread_name; /* threads: ThreadNameInformation */
 	u16                  thread_name_bytes;
+	const void          *activity_id; /* threads: Io{Get,Set,Clear}ActivityIdThread */
 	PVOID                primary_token; /* processes: referenced Token object, or NULL */
 	PVOID                impersonation_token; /* threads: referenced Token object, or NULL */
 	u32                  impersonation_level; /* threads: SECURITY_IMPERSONATION_LEVEL */
@@ -250,6 +251,8 @@ static atomic64_t gb_ps_sequence = ATOMIC64_INIT(0);
 
 POBJECT_TYPE gb_ps_process_type;
 POBJECT_TYPE gb_ps_thread_type;
+POBJECT_TYPE gb_ps_thread_state_change_type;
+POBJECT_TYPE gb_ps_process_state_change_type;
 
 static gfp_t gb_ps_gfp(void)
 {
@@ -2980,10 +2983,77 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	}
 }
 
+void gb_ps_adjust_freeze_count(PEPROCESS process, bool freeze)
+{
+	struct gb_ps_object *p = gb_ps_from_body(process);
+	unsigned long flags;
+	u32 *fc;
+
+	if (!p || !p->is_process)
+		return;
+	fc = (u32 *)gb_ps_at(p, L.kprocess_freeze_count);
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	if (freeze)
+		(*fc)++;
+	else if (*fc > 0)
+		(*fc)--;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+}
+
+static void gb_ps_state_change_delete(PVOID object)
+{
+	struct gb_ps_state_change *sc = object;
+
+	if (!sc || !sc->target)
+		return;
+	if (sc->suspended) {
+		if (sc->is_process) {
+			gb_ps_adjust_freeze_count((PEPROCESS)sc->target, false);
+		} else if (sc->held_start_suspend) {
+			(void)gb_ps_adjust_suspend_count((PETHREAD)sc->target, false, NULL);
+			sc->held_start_suspend = false;
+		}
+		sc->suspended = false;
+	}
+	gb_ps_dereference(sc->target);
+	sc->target = NULL;
+}
+
+static const struct gb_ob_native_procs gb_ps_state_change_procs = {
+	.delete_proc = gb_ps_state_change_delete,
+};
+
+const void *gb_ps_get_thread_activity_id(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_from_body(thread);
+
+	if (!obj || obj->is_process)
+		return NULL;
+	return READ_ONCE(obj->activity_id);
+}
+
+const void *gb_ps_set_thread_activity_id(PETHREAD thread, const void *activity_id)
+{
+	struct gb_ps_object *obj = gb_ps_from_body(thread);
+	const void *prev;
+
+	if (!obj || obj->is_process)
+		return NULL;
+	prev = READ_ONCE(obj->activity_id);
+	WRITE_ONCE(obj->activity_id, activity_id);
+	return prev;
+}
+
 int gb_ps_types_init(void)
 {
 	static const WCHAR proc_name[] = { 'P', 'r', 'o', 'c', 'e', 's', 's', 0 };
 	static const WCHAR thrd_name[] = { 'T', 'h', 'r', 'e', 'a', 'd', 0 };
+	static const WCHAR tsc_name[] = {
+		'T', 'h', 'r', 'e', 'a', 'd', 'S', 't', 'a', 't', 'e', 'C', 'h', 'a', 'n', 'g', 'e', 0
+	};
+	static const WCHAR psc_name[] = {
+		'P', 'r', 'o', 'c', 'e', 's', 's', 'S', 't', 'a', 't', 'e', 'C', 'h', 'a', 'n', 'g', 'e', 0
+	};
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
 
@@ -3014,7 +3084,35 @@ int gb_ps_types_init(void)
 		gb_ps_process_type = NULL;
 		return -ENOMEM;
 	}
+
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020001U;
+	init.GenericMapping[1] = 0x00020002U;
+	init.GenericMapping[2] = 0x00120000U;
+	init.GenericMapping[3] = 0x001F0003U;
+	init.ValidAccessMask = 0x001F0003U;
+	init.DefaultNonPagedPoolCharge = sizeof(struct gb_ps_state_change);
+	st = gb_ob_create_type(tsc_name, &init, &gb_ps_state_change_procs,
+			       &gb_ps_thread_state_change_type);
+	if (!NT_SUCCESS(st)) {
+		gb_ps_thread_type = NULL;
+		gb_ps_process_type = NULL;
+		return -ENOMEM;
+	}
+	st = gb_ob_create_type(psc_name, &init, &gb_ps_state_change_procs,
+			       &gb_ps_process_state_change_type);
+	if (!NT_SUCCESS(st)) {
+		gb_ps_thread_state_change_type = NULL;
+		gb_ps_thread_type = NULL;
+		gb_ps_process_type = NULL;
+		return -ENOMEM;
+	}
+
 	if (gb_scheduler_init()) {
+		gb_ps_process_state_change_type = NULL;
+		gb_ps_thread_state_change_type = NULL;
 		gb_ps_thread_type = NULL;
 		gb_ps_process_type = NULL;
 		return -ENOMEM;
@@ -3025,6 +3123,8 @@ int gb_ps_types_init(void)
 void gb_ps_types_exit(void)
 {
 	gb_scheduler_exit();
+	gb_ps_process_state_change_type = NULL;
+	gb_ps_thread_state_change_type = NULL;
 	gb_ps_thread_type = NULL;
 	gb_ps_process_type = NULL;
 }
@@ -3042,6 +3142,7 @@ int gb_ps_init(void)
 	}
 	gb_ps_init_process_body(gb_ps_system, GB_PS_SYSTEM_PROCESS_ID, 0,
 				gb_ps_task_start_time(&init_task), "System");
+	*(u8 *)gb_ps_at(gb_ps_system, L.eprocess_protection) = 0x72U; /* PsProtectedSignerWinSystem-Protected */
 	*(u32 *)gb_ps_at(gb_ps_system, L.eprocess_flags3) |= GB_EPROCESS_FLAGS3_SYSTEM_PROCESS;
 	gb_ps_system->session_id = GB_PS_SYSTEM_SESSION;
 	hash_add_rcu(gb_ps_by_body, &gb_ps_system->by_body, (unsigned long)gb_ps_system->body);

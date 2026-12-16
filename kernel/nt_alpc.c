@@ -348,11 +348,18 @@ struct gb_alpc_port {
  */
 struct gb_alpc_sender {
 	bool delivered;
+	bool has_sec_ctx;
 	u32 pid, tid, callback;
 	u32 impersonation_level;
+	u32 conn_level;
 	PEPROCESS process;
 	PETHREAD thread;
 	PVOID token;
+};
+
+struct gb_alpc_sender_diag {
+	u32 conn_level;
+	bool has_sec_ctx;
 };
 
 struct gb_alpc_pending_conn {
@@ -1470,6 +1477,9 @@ static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alp
 		sender->thread = m->sender_thread;
 		sender->token = m->sender_token;
 		sender->impersonation_level = min_t(u32, m->sender_level, GB_SEC_IMPERSONATION);
+		sender->conn_level = m->conn ? m->conn->client_impersonation_level :
+					       GB_SEC_IMPERSONATION;
+		sender->has_sec_ctx = m->has_sec_ctx;
 		if (!m->has_sec_ctx && m->conn && m->conn->server_inbox == port->inbox)
 			sender->impersonation_level = min(sender->impersonation_level,
 							 m->conn->client_impersonation_level);
@@ -1647,9 +1657,53 @@ struct gb_alpc_port_attrs_u {
 	u64 max_msg_len;
 };
 
-/* Legacy LPC supplies SECURITY_QUALITY_OF_SERVICE directly. ALPC embeds it
- * after Flags. An omitted QoS retains the local impersonation default.
+/* Legacy LPC supplies SECURITY_QUALITY_OF_SERVICE directly and defaults to
+ * SecurityImpersonation when omitted. ALPC embeds SECURITY_QUALITY_OF_SERVICE
+ * after Flags and defaults to SecurityAnonymous when PortAttributes or QoS is
+ * omitted (empirically verified on Windows 11 x64).
  */
+static void gb_alpc_trace_client_level(u32 pa_flags, u32 qos_len, u32 qos_lvl, u32 eff_lvl, bool had_addr)
+{
+	static DEFINE_SPINLOCK(lock);
+	static struct {
+		pid_t pid;
+		u32 pa_flags;
+		u32 qos_len;
+		u32 qos_lvl;
+		u32 eff_lvl;
+		bool had_addr;
+	} seen[32];
+	static unsigned int count;
+	pid_t pid = task_tgid_vnr(current);
+	unsigned long irq;
+	unsigned int i;
+	bool emit = false;
+
+	spin_lock_irqsave(&lock, irq);
+	for (i = 0; i < count; i++) {
+		if (seen[i].pid == pid && seen[i].pa_flags == pa_flags &&
+		    seen[i].qos_len == qos_len && seen[i].qos_lvl == qos_lvl &&
+		    seen[i].eff_lvl == eff_lvl && seen[i].had_addr == had_addr)
+			break;
+	}
+	if (i == count) {
+		if (count < ARRAY_SIZE(seen)) {
+			seen[count].pid = pid;
+			seen[count].pa_flags = pa_flags;
+			seen[count].qos_len = qos_len;
+			seen[count].qos_lvl = qos_lvl;
+			seen[count].eff_lvl = eff_lvl;
+			seen[count].had_addr = had_addr;
+			count++;
+		}
+		emit = true;
+	}
+	spin_unlock_irqrestore(&lock, irq);
+	if (emit)
+		pr_info("glassbone[alpc]: client_level pid=%d addr=%u pa_flags=%#x qos_len=%u qos_lvl=%u -> lvl=%u\n",
+			pid, had_addr ? 1U : 0U, pa_flags, qos_len, qos_lvl, eff_lvl);
+}
+
 static NTSTATUS gb_alpc_client_level(bool from_kernel, u64 address, bool alpc, u32 *level)
 {
 	struct {
@@ -1657,19 +1711,45 @@ static NTSTATUS gb_alpc_client_level(bool from_kernel, u64 address, bool alpc, u
 		u8 tracking, effective_only;
 		u16 pad;
 	} qos;
+	u32 pa_flags = 0;
 
-	*level = GB_SEC_IMPERSONATION;
-	if (!address)
+	*level = alpc ? GB_SEC_ANONYMOUS : GB_SEC_IMPERSONATION;
+	if (!address) {
+		if (unlikely(gb_trace_session && alpc))
+			gb_alpc_trace_client_level(0, 0, 0, *level, false);
 		return STATUS_SUCCESS;
-	if (alpc)
-		address += offsetof(struct gb_alpc_port_attrs_u, qos_len);
-	if (gb_alpc_copy_in(from_kernel, &qos, address, sizeof(qos)))
-		return STATUS_ACCESS_VIOLATION;
-	if (!qos.length)
+	}
+	if (alpc) {
+		struct {
+			u32 flags;
+			u32 length, level;
+			u8 tracking, effective_only;
+			u16 pad;
+		} alpc_head;
+
+		if (gb_alpc_copy_in(from_kernel, &alpc_head, address, sizeof(alpc_head)))
+			return STATUS_ACCESS_VIOLATION;
+		pa_flags = alpc_head.flags;
+		qos.length = alpc_head.length;
+		qos.level = alpc_head.level;
+		qos.tracking = alpc_head.tracking;
+		qos.effective_only = alpc_head.effective_only;
+		qos.pad = alpc_head.pad;
+	} else {
+		if (gb_alpc_copy_in(from_kernel, &qos, address, sizeof(qos)))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	if (!qos.length) {
+		if (unlikely(gb_trace_session && alpc))
+			gb_alpc_trace_client_level(pa_flags, 0, qos.level, *level, true);
 		return STATUS_SUCCESS;
+	}
 	if (qos.length < sizeof(qos) || qos.level > GB_SEC_DELEGATION)
 		return STATUS_BAD_IMPERSONATION_LEVEL;
 	*level = min_t(u32, qos.level, GB_SEC_IMPERSONATION);
+	if (unlikely(gb_trace_session && alpc &&
+		     (*level == GB_SEC_ANONYMOUS || !(pa_flags & 0x10000U))))
+		gb_alpc_trace_client_level(pa_flags, qos.length, qos.level, *level, true);
 	return STATUS_SUCCESS;
 }
 
@@ -3024,6 +3104,32 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *p
 				out->sec_level = lvl;
 				out->has_sec_ctx = true;
 			}
+		} else if (sa.qos_ptr) {
+			struct {
+				u32 length, level;
+				u8 tracking, effective_only;
+				u16 pad;
+			} qos;
+
+			if (gb_alpc_copy_in(from_kernel, &qos, sa.qos_ptr, sizeof(qos)))
+				return STATUS_ACCESS_VIOLATION;
+			if (qos.length) {
+				PETHREAD thr = gb_ps_current_thread();
+				PEPROCESS prc = gb_ps_current_process();
+				u32 cur_lvl = GB_SEC_IMPERSONATION;
+
+				if (qos.length < sizeof(qos) || qos.level > GB_SEC_DELEGATION)
+					return STATUS_BAD_IMPERSONATION_LEVEL;
+				lvl = min_t(u32, qos.level, GB_SEC_IMPERSONATION);
+				if (thr)
+					tok = gb_se_reference_impersonation_token(
+						thr, NULL, NULL, &cur_lvl);
+				if (!tok && prc)
+					tok = gb_se_reference_primary_token(prc);
+				out->sec_token = tok;
+				out->sec_level = min(lvl, cur_lvl);
+				out->has_sec_ctx = true;
+			}
 		}
 	}
 	if ((hdr.valid & GB_ALPC_ATTR_CONTEXT) &&
@@ -3146,14 +3252,56 @@ static bool gb_alpc_inbox_has_matching(struct gb_alpc_inbox *in, u64 only_conn_i
  *                           PSIZE_T BufferLength, PALPC_MESSAGE_ATTRIBUTES RecvAttr,
  *                           PLARGE_INTEGER Timeout)
  */
+static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr);
+
 NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 {
 	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)a[0]))
 		return STATUS_INVALID_HANDLE;
-	return gb_alpc_NtAlpcSendWaitReceivePort(false, a);
+	return gb_alpc_swr_impl(false, a, 0);
 }
 
 NTSTATUS gb_alpc_NtAlpcSendWaitReceivePort(bool from_kernel, const u64 *a)
+{
+	return gb_alpc_swr_impl(from_kernel, a, 0);
+}
+
+/* Legacy LPC NtReplyWaitReceivePort(Port, PortContext, ReplyMsg, RecvMsg) */
+NTSTATUS gb_svc_NtReplyWaitReceivePort(const u64 *a);
+NTSTATUS gb_svc_NtReplyWaitReceivePort(const u64 *a)
+{
+	u64 swr[11];
+
+	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)a[0]))
+		return STATUS_INVALID_HANDLE;
+	if (!a[3])
+		return STATUS_INVALID_PARAMETER;
+	memset(swr, 0, sizeof(swr));
+	swr[0] = a[0]; /* PortHandle */
+	swr[2] = a[2]; /* ReplyMessage */
+	swr[4] = a[3]; /* ReceiveMessage */
+	return gb_alpc_swr_impl(false, swr, a[1]);
+}
+
+/* Legacy LPC NtReplyWaitReceivePortEx(Port, PortContext, ReplyMsg, RecvMsg, Timeout) */
+NTSTATUS gb_svc_NtReplyWaitReceivePortEx(const u64 *a);
+NTSTATUS gb_svc_NtReplyWaitReceivePortEx(const u64 *a)
+{
+	u64 swr[11];
+
+	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)a[0]))
+		return STATUS_INVALID_HANDLE;
+	if (!a[3])
+		return STATUS_INVALID_PARAMETER;
+	memset(swr, 0, sizeof(swr));
+	swr[0] = a[0]; /* PortHandle */
+	swr[2] = a[2]; /* ReplyMessage */
+	swr[4] = a[3]; /* ReceiveMessage */
+	swr[7] = a[4]; /* Timeout */
+	return gb_alpc_swr_impl(false, swr, a[1]);
+}
+
+static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr)
 {
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
 	u32 flags = (u32)a[1];
@@ -3619,6 +3767,11 @@ after_send:
 					st = gb_alpc_deliver_msg(from_kernel, port, m, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
+					if (NT_SUCCESS(st) && port_ctx_out_ptr &&
+					    gb_alpc_copy_out(from_kernel, port_ctx_out_ptr,
+							     &m->port_context,
+							     sizeof(m->port_context)))
+						st = STATUS_ACCESS_VIOLATION;
 					gb_alpc_end_receive(port, m, st);
 				} else if (need) {
 					if (buf_len_ptr &&
@@ -3644,6 +3797,11 @@ after_send:
 			if (m) {
 				st = gb_alpc_deliver_msg(from_kernel, port, m, recv_msg_ptr, buf_len_ptr,
 							 recv_attr_ptr, max_total);
+				if (NT_SUCCESS(st) && port_ctx_out_ptr &&
+				    gb_alpc_copy_out(from_kernel, port_ctx_out_ptr,
+						     &m->port_context,
+						     sizeof(m->port_context)))
+					st = STATUS_ACCESS_VIOLATION;
 				gb_alpc_end_receive(port, m, st);
 				break;
 			}
@@ -3780,10 +3938,12 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 			gb_ps_dereference(old_proc);
 		if (queued_cnt > 0)
 			gb_alpc_schedule_cb(port->inbox);
-		if (unlikely(gb_trace_session))
-			pr_info("glassbone[alpc]: ksetinfo class=%u cb=%px ctx=%px queued=%u st=00000000\n",
+		if (unlikely(gb_trace_session || gb_trace_nt))
+			pr_info("glassbone[alpc]: ksetinfo class=%u cb=%px ctx=%px proc=%llu queued=%u st=00000000\n",
 				info_class, (PVOID)(uintptr_t)cb.callback_object,
-				(PVOID)(uintptr_t)cb.callback_context, queued_cnt);
+				(PVOID)(uintptr_t)cb.callback_context,
+				new_proc ? (unsigned long long)(uintptr_t)gb_ps_process_id(new_proc) : 0ULL,
+				queued_cnt);
 		gb_ob_dereference(port_obj);
 		return STATUS_SUCCESS;
 	}
@@ -3903,7 +4063,8 @@ enum gb_sender_object {
  * requested reference while reply, cancellation and disconnect are excluded.
  */
 static NTSTATUS gb_alpc_reference_sender(HANDLE handle, const struct gb_port_message_u *pm,
-					 enum gb_sender_object kind, PVOID *out, u32 *level)
+					 enum gb_sender_object kind, PVOID *out, u32 *level,
+					 struct gb_alpc_sender_diag *diag)
 {
 	struct gb_alpc_port *port;
 	struct gb_alpc_awaiting *aw;
@@ -3949,6 +4110,10 @@ static NTSTATUS gb_alpc_reference_sender(HANDLE handle, const struct gb_port_mes
 			*out = sender->token;
 			if (level)
 				*level = sender->impersonation_level;
+			if (diag) {
+				diag->conn_level = sender->conn_level;
+				diag->has_sec_ctx = sender->has_sec_ctx;
+			}
 		}
 	} else {
 		PVOID target = kind == GB_SENDER_PROCESS ? (PVOID)sender->process :
@@ -3989,7 +4154,7 @@ NTSTATUS gb_alpc_NtAlpcQueryInformationMessage(bool from_kernel, const u64 *a)
 		return STATUS_ACCESS_VIOLATION;
 	if (info_class != GB_ALPC_MSG_INFO_SID && info_class != GB_ALPC_MSG_INFO_MODIFIED_ID)
 		return STATUS_NOT_SUPPORTED;
-	st = gb_alpc_reference_sender((HANDLE)(uintptr_t)a[0], &pm, GB_SENDER_TOKEN, &tok, NULL);
+	st = gb_alpc_reference_sender((HANDLE)(uintptr_t)a[0], &pm, GB_SENDER_TOKEN, &tok, NULL, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
 	if (info_class == GB_ALPC_MSG_INFO_SID) {
@@ -4470,7 +4635,7 @@ static NTSTATUS gb_alpc_open_sender(bool from_kernel, const u64 *a,
 	}
 	if (gb_alpc_is_kptr(from_kernel, a[0]))
 		attrs |= GB_OBJ_KERNEL_HANDLE;
-	st = gb_alpc_reference_sender(port, &pm, kind, &target, NULL);
+	st = gb_alpc_reference_sender(port, &pm, kind, &target, NULL, NULL);
 	if (!NT_SUCCESS(st)) {
 		if (unlikely(gb_trace_session && from_kernel))
 			pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u desired=%08x st=%08x\n",
@@ -4478,29 +4643,36 @@ static NTSTATUS gb_alpc_open_sender(bool from_kernel, const u64 *a,
 				pm.message_id, (u32)a[4], (u32)st);
 		return st;
 	}
-	st = gb_ob_create_handle(target, (ACCESS_MASK)a[4], attrs, &h);
-	gb_ps_dereference(target);
-	if (!NT_SUCCESS(st)) {
-		if (unlikely(gb_trace_session && from_kernel))
-			pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u desired=%08x st=%08x\n",
+	{
+		u64 target_id = kind == GB_SENDER_PROCESS ?
+				(u64)(uintptr_t)gb_ps_process_id(target) :
+				(u64)(uintptr_t)gb_ps_thread_id(target);
+
+		st = gb_ob_create_handle(target, (ACCESS_MASK)a[4], attrs, &h);
+		gb_ps_dereference(target);
+		if (!NT_SUCCESS(st)) {
+			if (unlikely((gb_trace_session || gb_trace_nt) && from_kernel))
+				pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u desired=%08x st=%08x\n",
+					kind == GB_SENDER_PROCESS ? "proc" : "thrd",
+					pm.message_id, (u32)a[4], (u32)st);
+			return st;
+		}
+		st = gb_alpc_write_handle_user(from_kernel, a[0], h);
+		if (!NT_SUCCESS(st)) {
+			gb_ob_close_handle(h);
+			if (unlikely((gb_trace_session || gb_trace_nt) && from_kernel))
+				pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u desired=%08x st=%08x\n",
+					kind == GB_SENDER_PROCESS ? "proc" : "thrd",
+					pm.message_id, (u32)a[4], (u32)st);
+			return st;
+		}
+		if (unlikely((gb_trace_session || gb_trace_nt) && from_kernel))
+			pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u tid=%llu flg=%x oa=%llx(%x) desired=%08x h=%px st=00000000\n",
 				kind == GB_SENDER_PROCESS ? "proc" : "thrd",
-				pm.message_id, (u32)a[4], (u32)st);
-		return st;
+				pm.message_id, (unsigned long long)target_id,
+				(u32)a[3], (unsigned long long)a[5],
+				raw_oa_attrs, (u32)a[4], h);
 	}
-	st = gb_alpc_write_handle_user(from_kernel, a[0], h);
-	if (!NT_SUCCESS(st)) {
-		gb_ob_close_handle(h);
-		if (unlikely(gb_trace_session && from_kernel))
-			pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u desired=%08x st=%08x\n",
-				kind == GB_SENDER_PROCESS ? "proc" : "thrd",
-				pm.message_id, (u32)a[4], (u32)st);
-		return st;
-	}
-	if (unlikely(gb_trace_session && from_kernel))
-		pr_info("glassbone[alpc]: kopensender kind=%s msg_id=%u flg=%x oa=%llx(%x) desired=%08x h=%px st=00000000\n",
-			kind == GB_SENDER_PROCESS ? "proc" : "thrd",
-			pm.message_id, (u32)a[3], (unsigned long long)a[5],
-			raw_oa_attrs, (u32)a[4], h);
 	return STATUS_SUCCESS;
 }
 
@@ -4524,10 +4696,54 @@ NTSTATUS gb_svc_NtAlpcOpenSenderThread(const u64 *a)
 	return gb_alpc_NtAlpcOpenSenderThread(false, a);
 }
 
+static void gb_alpc_trace_impersonate(u32 flags, u32 level, u32 conn_lvl,
+				      bool has_sec_ctx, u32 mid, NTSTATUS st)
+{
+	static DEFINE_SPINLOCK(lock);
+	static struct {
+		pid_t pid;
+		u32 flags;
+		u32 level;
+		u32 conn_lvl;
+		u32 st;
+		bool has_sec_ctx;
+	} seen[32];
+	static unsigned int count;
+	pid_t pid = task_tgid_vnr(current);
+	unsigned long irq;
+	unsigned int i;
+	bool emit = false;
+
+	spin_lock_irqsave(&lock, irq);
+	for (i = 0; i < count; i++) {
+		if (seen[i].pid == pid && seen[i].flags == flags &&
+		    seen[i].level == level && seen[i].conn_lvl == conn_lvl &&
+		    seen[i].has_sec_ctx == has_sec_ctx && seen[i].st == (u32)st)
+			break;
+	}
+	if (i == count) {
+		if (count < ARRAY_SIZE(seen)) {
+			seen[count].pid = pid;
+			seen[count].flags = flags;
+			seen[count].level = level;
+			seen[count].conn_lvl = conn_lvl;
+			seen[count].has_sec_ctx = has_sec_ctx;
+			seen[count].st = (u32)st;
+			count++;
+		}
+		emit = true;
+	}
+	spin_unlock_irqrestore(&lock, irq);
+	if (emit)
+		pr_info("glassbone[alpc]: imp pid=%d flags=%#x level=%u conn_lvl=%u sec_ctx=%u mid=%u st=%08x\n",
+			pid, flags, level, conn_lvl, has_sec_ctx ? 1U : 0U, mid, (u32)st);
+}
+
 NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 {
 	HANDLE port = (HANDLE)(uintptr_t)a[0];
 	struct gb_port_message_u pm;
+	struct gb_alpc_sender_diag diag = { };
 	PVOID tok = NULL;
 	u32 flags = (u32)a[2];
 	u32 level = 0;
@@ -4539,44 +4755,51 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 		return STATUS_NO_TOKEN;
 	if (copy_from_user(&pm, (const void __user *)(uintptr_t)a[1], sizeof(pm)))
 		return STATUS_ACCESS_VIOLATION;
-	st = gb_alpc_reference_sender(port, &pm, GB_SENDER_TOKEN, &tok, &level);
-	if (!NT_SUCCESS(st))
+	st = gb_alpc_reference_sender(port, &pm, GB_SENDER_TOKEN, &tok, &level, &diag);
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_session))
+			gb_alpc_trace_impersonate(flags, 0, 0, false, pm.message_id, st);
 		return st;
+	}
 	if (flags & ~0xfU) {
 		st = STATUS_INVALID_PARAMETER;
 	} else {
-		u32 target = (flags & 1U) ? GB_SEC_IMPERSONATION : level;
+		u32 target = level;
 
 		/*
-		 * Bit 0 (ALPC_IMPERSONATEFLG_ANONYMOUS) impersonates the Anonymous
-		 * Logon (S-1-5-7) token instead of the client's token.
-		 * Bits 1..3 encode an optional explicit target impersonation level
-		 * (ALPC_IMPERSONATEFLG_LEVEL_*): 0x2/0x3 = Anonymous, 0x4..0x7 =
-		 * Identification, 0x8..0xb = Impersonation, 0xc..0xf = Delegation.
-		 * Never upgrade past the client's granted SQOS level.
+		 * Empirically verified on Windows 11 x64:
+		 * - Bit 0 (ALPC_IMPERSONATEFLG_ANONYMOUS) allows anonymous fallback
+		 *   without replacing a non-anonymous client's real token.
+		 * - Bits 1..3 select an explicit target impersonation level
+		 *   (0x2/0x3 = Anonymous, 0x4..0x7 = Identification, 0x8..0xb =
+		 *   Impersonation, 0xc..0xf = Delegation). Never upgrade past the
+		 *   client's granted SQOS level (returns STATUS_ACCESS_DENIED).
+		 * - Anonymous impersonation (S-1-5-7 at SecurityAnonymous) is used
+		 *   only when the effective target level is SecurityAnonymous (0).
 		 */
 		if (flags & 0xeU) {
 			u32 req = (flags & 0xcU) >> 2;
 
 			if (level < req) {
-				if (unlikely(gb_trace_session))
-					pr_info_ratelimited("glassbone[session]: NtAlpcImpersonateClientOfPort pid=%d flags=%#x level=%u req=%u -> ACCESS_DENIED\n",
-							    task_tgid_vnr(current), flags,
-							    level, req);
 				gb_ob_dereference(tok);
+				if (unlikely(gb_trace_session))
+					gb_alpc_trace_impersonate(flags, level, diag.conn_level,
+								  diag.has_sec_ctx, pm.message_id,
+								  STATUS_ACCESS_DENIED);
 				return STATUS_ACCESS_DENIED;
 			}
 			target = req;
 		}
-		if (flags & 1U)
-			st = gb_se_impersonate_anonymous_kernel(gb_ps_current_thread(), target);
+		if (target == GB_SEC_ANONYMOUS)
+			st = gb_se_impersonate_anonymous_kernel(gb_ps_current_thread(),
+								 GB_SEC_ANONYMOUS);
 		else
 			st = gb_se_impersonate_token_kernel(tok, target);
 	}
 	gb_ob_dereference(tok);
-	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
-		pr_info_ratelimited("glassbone[session]: NtAlpcImpersonateClientOfPort pid=%d flags=%#x level=%u -> %08x\n",
-				    task_tgid_vnr(current), flags, level, (u32)st);
+	if (unlikely(gb_trace_session))
+		gb_alpc_trace_impersonate(flags, level, diag.conn_level,
+					  diag.has_sec_ctx, pm.message_id, st);
 	return st;
 }
 

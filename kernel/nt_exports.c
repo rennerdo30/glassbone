@@ -3157,10 +3157,46 @@ static void NTAPI nt_KeReleaseInStackQueuedSpinLock(PKLOCK_QUEUE_HANDLE handle)
 
 static void NTAPI nt_KeEnterCriticalRegion(void)
 {
+	PETHREAD t = gb_ps_current_thread();
+
+	if (t) {
+		s16 *p = (s16 *)gb_ps_field(t, gb_ps_layout.kthread_kernel_apc_disable);
+
+		WRITE_ONCE(*p, (s16)(READ_ONCE(*p) - 1));
+	}
 }
 
 static void NTAPI nt_KeLeaveCriticalRegion(void)
 {
+	PETHREAD t = gb_ps_current_thread();
+
+	if (t) {
+		s16 *p = (s16 *)gb_ps_field(t, gb_ps_layout.kthread_kernel_apc_disable);
+
+		WRITE_ONCE(*p, (s16)(READ_ONCE(*p) + 1));
+	}
+}
+
+static void NTAPI nt_KeEnterGuardedRegion(void)
+{
+	PETHREAD t = gb_ps_current_thread();
+
+	if (t) {
+		s16 *p = (s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable);
+
+		WRITE_ONCE(*p, (s16)(READ_ONCE(*p) - 1));
+	}
+}
+
+static void NTAPI nt_KeLeaveGuardedRegion(void)
+{
+	PETHREAD t = gb_ps_current_thread();
+
+	if (t) {
+		s16 *p = (s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable);
+
+		WRITE_ONCE(*p, (s16)(READ_ONCE(*p) + 1));
+	}
 }
 
 static void NTAPI nt_KeInitializeEvent(PKEVENT event, ULONG type, BOOLEAN state)
@@ -10418,8 +10454,12 @@ static PIRP NTAPI nt_IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
 	return irp;
 }
 
+static void gb_irp_activity_clear(PIRP irp);
+
 static void NTAPI nt_IoFreeIrp(PIRP irp)
 {
+	if (irp)
+		gb_irp_activity_clear(irp);
 	kfree(irp);
 }
 
@@ -10431,6 +10471,7 @@ static void NTAPI nt_IoReuseIrp(PIRP irp, NTSTATUS status)
 
 	if (!irp)
 		return;
+	gb_irp_activity_clear(irp);
 	stack_count = irp->StackCount > 0 ? irp->StackCount : 1;
 	size = irp->Size;
 	memset(irp, 0, sizeof(*irp) + (size_t)stack_count * sizeof(IO_STACK_LOCATION));
@@ -13328,12 +13369,27 @@ static void NTAPI nt_KeRevertToUserGroupAffinityThread(PGROUP_AFFINITY prev_affi
 
 static BOOLEAN NTAPI nt_KeAreAllApcsDisabled(void)
 {
-	return in_atomic() ? 1 : 0;
+	PETHREAD t;
+
+	if (in_atomic())
+		return 1;
+	t = gb_ps_current_thread();
+	if (t && READ_ONCE(*(s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable)) != 0)
+		return 1;
+	return 0;
 }
 
 static BOOLEAN NTAPI nt_KeAreApcsDisabled(void)
 {
-	return in_atomic() ? 1 : 0;
+	PETHREAD t;
+
+	if (in_atomic())
+		return 1;
+	t = gb_ps_current_thread();
+	if (t && (READ_ONCE(*(s16 *)gb_ps_field(t, gb_ps_layout.kthread_kernel_apc_disable)) != 0 ||
+		  READ_ONCE(*(s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable)) != 0))
+		return 1;
+	return 0;
 }
 
 static void NTAPI nt_KeInitializeApc(PVOID apc, PETHREAD thread, ULONG env,
@@ -17344,18 +17400,135 @@ static void NTAPI nt_DbgBreakPoint(void)
 		pr_info("glassbone[trace]: DbgBreakPoint invoked (ignored)\n");
 }
 
+struct gb_irp_activity_entry {
+	struct list_head list;
+	PIRP irp;
+	GUID guid;
+};
+
+static DEFINE_SPINLOCK(gb_irp_act_lock);
+static LIST_HEAD(gb_irp_act_list);
+
+static void gb_irp_activity_clear(PIRP irp)
+{
+	struct gb_irp_activity_entry *e, *tmp;
+	unsigned long flags;
+
+	if (!irp)
+		return;
+	spin_lock_irqsave(&gb_irp_act_lock, flags);
+	list_for_each_entry_safe(e, tmp, &gb_irp_act_list, list) {
+		if (e->irp == irp) {
+			list_del(&e->list);
+			kfree(e);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
+}
+
+static const GUID * NTAPI nt_IoGetActivityIdThread(void)
+{
+	return (const GUID *)gb_ps_get_thread_activity_id(gb_ps_current_thread());
+}
+
+static const GUID * NTAPI nt_IoSetActivityIdThread(const GUID *activity_id)
+{
+	return (const GUID *)gb_ps_set_thread_activity_id(gb_ps_current_thread(), activity_id);
+}
+
+static void NTAPI nt_IoClearActivityIdThread(const GUID *original_id)
+{
+	(void)gb_ps_set_thread_activity_id(gb_ps_current_thread(), original_id);
+}
+
 static NTSTATUS NTAPI nt_IoGetActivityIdIrp(PIRP irp, GUID *guid)
 {
-	(void)irp;
-	(void)guid;
-	return (NTSTATUS)0xC0000225L; /* STATUS_NOT_FOUND */
+	struct gb_irp_activity_entry *e;
+	unsigned long flags;
+	NTSTATUS st = (NTSTATUS)0xC0000225L; /* STATUS_NOT_FOUND */
+
+	if (!irp || !guid)
+		return STATUS_INVALID_PARAMETER;
+	spin_lock_irqsave(&gb_irp_act_lock, flags);
+	list_for_each_entry(e, &gb_irp_act_list, list) {
+		if (e->irp == irp) {
+			*guid = e->guid;
+			st = STATUS_SUCCESS;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_IoSetActivityIdIrp(PIRP irp, const GUID *guid)
 {
-	(void)irp;
-	(void)guid;
+	const GUID *src = guid;
+	struct gb_irp_activity_entry *e, *fresh = NULL;
+	unsigned long flags;
+
+	if (!irp)
+		return STATUS_INVALID_PARAMETER;
+	if (!src)
+		src = nt_IoGetActivityIdThread();
+	if (!src) {
+		gb_irp_activity_clear(irp);
+		return STATUS_SUCCESS;
+	}
+
+	spin_lock_irqsave(&gb_irp_act_lock, flags);
+	list_for_each_entry(e, &gb_irp_act_list, list) {
+		if (e->irp == irp) {
+			e->guid = *src;
+			spin_unlock_irqrestore(&gb_irp_act_lock, flags);
+			return STATUS_SUCCESS;
+		}
+	}
+	fresh = kmalloc(sizeof(*fresh), GFP_ATOMIC);
+	if (!fresh) {
+		spin_unlock_irqrestore(&gb_irp_act_lock, flags);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	fresh->irp = irp;
+	fresh->guid = *src;
+	list_add_tail(&fresh->list, &gb_irp_act_list);
+	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_IoPropagateActivityIdToThread(PIRP irp, GUID *propagated_id,
+						      const GUID **original_id)
+{
+	NTSTATUS st;
+
+	if (!irp || !propagated_id || !original_id)
+		return STATUS_INVALID_PARAMETER;
+	st = nt_IoGetActivityIdIrp(irp, propagated_id);
+	if (!NT_SUCCESS(st)) {
+		*original_id = NULL;
+		return st;
+	}
+	*original_id = nt_IoSetActivityIdThread(propagated_id);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_IoAllocateActivityIdIrp(PIRP irp, PVOID unused)
+{
+	(void)unused;
+	return nt_IoSetActivityIdIrp(irp, NULL);
+}
+
+static void NTAPI nt_IoFreeActivityIdIrp(PIRP irp)
+{
+	gb_irp_activity_clear(irp);
+}
+
+static void NTAPI nt_IoTransferActivityId(const GUID *activity_id,
+					  const GUID *related_activity_id)
+{
+	(void)activity_id;
+	(void)related_activity_id;
 }
 
 static PEPROCESS NTAPI nt_IoGetInitiatorProcess(PVOID file_obj)
@@ -18037,12 +18210,13 @@ static u8 gb_power_display_off;
 #define GB_PDC_CB_DECL(idx) \
 static NTSTATUS NTAPI gb_pdc_po_cb_##idx(u64 a0, u64 a1, u64 a2, u64 a3) \
 { \
-	if (unlikely(gb_trace_session)) { \
-		u32 d[4] = { }; \
+	if (unlikely(gb_trace_session || gb_trace_nt)) { \
+		u32 d[8] = { }; \
 		if ((idx) == 1 && a3 && gb_is_kernel_va((unsigned long)a3)) \
 			(void)copy_from_kernel_nofault(d, (const void *)(uintptr_t)a3, sizeof(d)); \
-		pr_info_ratelimited("glassbone[pdc-cb]: slot=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx d=%08x %08x %08x %08x\n", \
-				    (unsigned int)(idx), a0, a1, a2, a3, d[0], d[1], d[2], d[3]); \
+		pr_info("glassbone[pdc-cb]: slot=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx d=%08x %08x %08x %08x %08x %08x %08x %08x\n", \
+			(unsigned int)(idx), a0, a1, a2, a3, \
+			d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]); \
 	} \
 	return STATUS_SUCCESS; \
 }
@@ -18084,11 +18258,12 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 	if (level == 67) {
 		u32 op = (in_buf && in_len >= sizeof(u32)) ? *(const u32 *)in_buf : 0;
 
-		if (unlikely(gb_trace_session && in_buf && in_len >= 40)) {
+		if (unlikely((gb_trace_session || gb_trace_nt) && in_buf && in_len >= 72)) {
 			const u64 *q = (const u64 *)in_buf;
 
-			pr_info("glassbone[pwr]: PdcInvocation op=%u in=%u out=%u q1=%llx q2=%llx q3=%llx q4=%llx\n",
-				op, in_len, out_len, q[1], q[2], q[3], q[4]);
+			pr_info("glassbone[pwr]: PdcInvocation op=%u in=%u out=%u q1=%llx q2=%llx q3=%llx q4=%llx q5=%llx q6=%llx q7=%llx q8=%llx\n",
+				op, in_len, out_len, q[1], q[2], q[3], q[4],
+				q[5], q[6], q[7], q[8]);
 		}
 		if (op == 0 && out_buf && out_len >= sizeof(u64)) {
 			size_t n = min_t(size_t, out_len / sizeof(u64),
@@ -21925,8 +22100,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KeRevertToUserAffinityThreadEx",     (void *)nt_KeRevertToUserAffinityThreadEx },
 	{ "KeSetSystemGroupAffinityThread",     (void *)nt_KeSetSystemGroupAffinityThread },
 	{ "KeRevertToUserGroupAffinityThread",  (void *)nt_KeRevertToUserGroupAffinityThread },
-	{ "KeEnterGuardedRegion",               (void *)nt_KeEnterCriticalRegion },
-	{ "KeLeaveGuardedRegion",               (void *)nt_KeLeaveCriticalRegion },
+	{ "KeEnterGuardedRegion",               (void *)nt_KeEnterGuardedRegion },
+	{ "KeLeaveGuardedRegion",               (void *)nt_KeLeaveGuardedRegion },
 	{ "KeAreAllApcsDisabled",               (void *)nt_KeAreAllApcsDisabled },
 	{ "KeAreApcsDisabled",                  (void *)nt_KeAreApcsDisabled },
 	{ "KeInitializeApc",                    (void *)nt_KeInitializeApc },
@@ -22133,6 +22308,13 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "DbgBreakPoint",                      (void *)nt_DbgBreakPoint },
 	{ "IoGetActivityIdIrp",                 (void *)nt_IoGetActivityIdIrp },
 	{ "IoSetActivityIdIrp",                 (void *)nt_IoSetActivityIdIrp },
+	{ "IoGetActivityIdThread",              (void *)nt_IoGetActivityIdThread },
+	{ "IoSetActivityIdThread",              (void *)nt_IoSetActivityIdThread },
+	{ "IoClearActivityIdThread",            (void *)nt_IoClearActivityIdThread },
+	{ "IoPropagateActivityIdToThread",      (void *)nt_IoPropagateActivityIdToThread },
+	{ "IoAllocateActivityIdIrp",            (void *)nt_IoAllocateActivityIdIrp },
+	{ "IoFreeActivityIdIrp",                (void *)nt_IoFreeActivityIdIrp },
+	{ "IoTransferActivityId",               (void *)nt_IoTransferActivityId },
 	{ "IoGetInitiatorProcess",              (void *)nt_IoGetInitiatorProcess },
 	{ "IoRequestDeviceEject",               (void *)nt_IoRequestDeviceEject },
 	{ "KeAcquireInterruptSpinLock",         (void *)nt_KeAcquireInterruptSpinLock },
@@ -23326,11 +23508,19 @@ void gb_nt_exports_exit(void)
 
 	{
 		struct gb_drv_ext_entry *de, *de_tmp;
+		struct gb_irp_activity_entry *iae, *iae_tmp;
 		struct gb_pnp_prop_entry *pe, *pe_tmp;
 		struct gb_mdl_ext *me, *me_tmp;
 		struct gb_alloc_mdl *am, *am_tmp;
 		LIST_HEAD(dead_mdl_exts);
 		LIST_HEAD(dead_alloc_mdls);
+
+		spin_lock_irqsave(&gb_irp_act_lock, flags);
+		list_for_each_entry_safe(iae, iae_tmp, &gb_irp_act_list, list) {
+			list_del(&iae->list);
+			kfree(iae);
+		}
+		spin_unlock_irqrestore(&gb_irp_act_lock, flags);
 
 		spin_lock_irqsave(&gb_drv_ext_lock, flags);
 		list_for_each_entry_safe(de, de_tmp, &gb_drv_exts, list) {

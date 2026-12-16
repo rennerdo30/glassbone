@@ -41,6 +41,7 @@
 #define GB_PROCESS_TERMINATE      0x00000001U
 #define GB_PROCESS_SET_INFORMATION 0x00000200U
 #define GB_PROCESS_QUERY           0x00000400U
+#define GB_PROCESS_SUSPEND_RESUME  0x00000800U
 #define GB_PROCESS_QUERY_LIMITED   0x00001000U
 #define GB_PROCESS_SET_LIMITED     0x00002000U
 #define GB_SE_INCREASE_BASE_PRIORITY 14U
@@ -3259,4 +3260,216 @@ NTSTATUS gb_svc_NtRegisterThreadTerminatePort(const u64 *a)
 	st = gb_ps_register_thread_terminate_port(thread, port);
 	gb_ob_dereference(port);
 	return st;
+}
+
+/* ---- Thread / Process State Change objects (Windows 11) ---- */
+
+static ACCESS_MASK gb_ps_map_state_change_access(ACCESS_MASK desired)
+{
+	ACCESS_MASK m = desired;
+
+	if (m & (GB_MAXIMUM_ALLOWED | GB_GENERIC_ALL))
+		return 0x001F0003U;
+	if (m & GB_GENERIC_READ)
+		m = (m & ~GB_GENERIC_READ) | 0x00020001U;
+	if (m & GB_GENERIC_WRITE)
+		m = (m & ~GB_GENERIC_WRITE) | 0x00020002U;
+	if (m & GB_GENERIC_EXECUTE)
+		m = (m & ~GB_GENERIC_EXECUTE) | 0x00120000U;
+	return m & 0x001F0003U;
+}
+
+static NTSTATUS gb_ps_create_state_change(const u64 *a, bool is_process)
+{
+	u64 out_ptr = a[0];
+	ACCESS_MASK desired = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	HANDLE target_h = (HANDLE)(uintptr_t)a[3];
+	u64 flags = a[4];
+	ULONG handle_attrs = 0;
+	PVOID target = NULL;
+	ACCESS_MASK target_granted = 0;
+	bool need_deref = false;
+	PVOID sc_obj = NULL;
+	struct gb_ps_state_change *sc;
+	HANDLE out_h = NULL;
+	NTSTATUS st;
+
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (flags != 0)
+		return STATUS_INVALID_PARAMETER;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+	}
+
+	if (is_process) {
+		PEPROCESS proc = NULL;
+
+		st = gb_ps_resolve_process_handle(target_h, &proc, &target_granted, &need_deref);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!(target_granted & GB_PROCESS_SUSPEND_RESUME)) {
+			if (need_deref)
+				gb_ob_dereference(proc);
+			return STATUS_ACCESS_DENIED;
+		}
+		target = proc;
+	} else {
+		PETHREAD thread = NULL;
+
+		st = gb_ps_resolve_thread_handle(target_h, &thread, &target_granted, &need_deref);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!(target_granted & GB_THREAD_SUSPEND_RESUME)) {
+			if (need_deref)
+				gb_ob_dereference(thread);
+			return STATUS_ACCESS_DENIED;
+		}
+		target = thread;
+	}
+
+	if (!gb_ps_reference(target)) {
+		if (need_deref)
+			gb_ob_dereference(target);
+		return is_process ? STATUS_PROCESS_IS_TERMINATING : STATUS_THREAD_IS_TERMINATING;
+	}
+	if (need_deref)
+		gb_ob_dereference(target);
+
+	st = gb_ob_create_object(is_process ? gb_ps_process_state_change_type :
+					      gb_ps_thread_state_change_type,
+				 NULL, 0, NULL, sizeof(*sc), &sc_obj);
+	if (!NT_SUCCESS(st)) {
+		gb_ps_dereference(target);
+		return st;
+	}
+	sc = sc_obj;
+	mutex_init(&sc->lock);
+	sc->target = target;
+	sc->is_process = is_process;
+	sc->suspended = false;
+	sc->held_start_suspend = false;
+
+	st = gb_ob_create_handle(sc_obj, gb_ps_map_state_change_access(desired),
+				 handle_attrs, &out_h);
+	gb_ob_dereference(sc_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ps_write_handle_user(out_ptr, out_h);
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(out_h);
+	return st;
+}
+
+static NTSTATUS gb_ps_change_state(const u64 *a, bool is_process)
+{
+	HANDLE sc_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE target_h = (HANDLE)(uintptr_t)a[1];
+	u32 action = (u32)a[2];
+	u64 flags = a[5];
+	PVOID sc_obj = NULL;
+	struct gb_ps_state_change *sc;
+	PVOID target = NULL;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	if (flags != 0)
+		return STATUS_INVALID_PARAMETER;
+	if (gb_ob_is_kernel_handle(sc_h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(sc_h,
+				       is_process ? gb_ps_process_state_change_type :
+						    gb_ps_thread_state_change_type,
+				       &sc_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	sc = sc_obj;
+
+	if (is_process) {
+		PEPROCESS proc = NULL;
+
+		st = gb_ps_resolve_process_handle(target_h, &proc, NULL, &need_deref);
+		target = proc;
+	} else {
+		PETHREAD thread = NULL;
+
+		st = gb_ps_resolve_thread_handle(target_h, &thread, NULL, &need_deref);
+		target = thread;
+	}
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(sc_obj);
+		return st;
+	}
+	if (sc->target != target) {
+		if (need_deref)
+			gb_ob_dereference(target);
+		gb_ob_dereference(sc_obj);
+		return STATUS_INVALID_PARAMETER;
+	}
+	if (need_deref)
+		gb_ob_dereference(target);
+
+	if (action > 1U) {
+		gb_ob_dereference(sc_obj);
+		return STATUS_INVALID_INFO_CLASS;
+	}
+
+	mutex_lock(&sc->lock);
+	if (action == 0U) { /* Suspend */
+		if (!sc->suspended) {
+			if (is_process) {
+				gb_ps_adjust_freeze_count((PEPROCESS)sc->target, true);
+			} else if ((PETHREAD)sc->target != gb_ps_current_thread()) {
+				if (NT_SUCCESS(gb_ps_adjust_suspend_count((PETHREAD)sc->target,
+									  true, NULL)))
+					sc->held_start_suspend = true;
+			}
+			sc->suspended = true;
+		}
+		st = STATUS_SUCCESS;
+	} else { /* Resume (action == 1) */
+		if (sc->suspended) {
+			if (is_process) {
+				gb_ps_adjust_freeze_count((PEPROCESS)sc->target, false);
+			} else if (sc->held_start_suspend) {
+				(void)gb_ps_adjust_suspend_count((PETHREAD)sc->target,
+								 false, NULL);
+				sc->held_start_suspend = false;
+			}
+			sc->suspended = false;
+		}
+		st = STATUS_SUCCESS;
+	}
+	mutex_unlock(&sc->lock);
+	gb_ob_dereference(sc_obj);
+	return st;
+}
+
+NTSTATUS gb_svc_NtCreateThreadStateChange(const u64 *a);
+NTSTATUS gb_svc_NtCreateThreadStateChange(const u64 *a)
+{
+	return gb_ps_create_state_change(a, false);
+}
+
+NTSTATUS gb_svc_NtChangeThreadState(const u64 *a);
+NTSTATUS gb_svc_NtChangeThreadState(const u64 *a)
+{
+	return gb_ps_change_state(a, false);
+}
+
+NTSTATUS gb_svc_NtCreateProcessStateChange(const u64 *a);
+NTSTATUS gb_svc_NtCreateProcessStateChange(const u64 *a)
+{
+	return gb_ps_create_state_change(a, true);
+}
+
+NTSTATUS gb_svc_NtChangeProcessState(const u64 *a);
+NTSTATUS gb_svc_NtChangeProcessState(const u64 *a)
+{
+	return gb_ps_change_state(a, true);
 }

@@ -1400,6 +1400,70 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* 8. ThreadStateChange & ProcessStateChange (Windows 11, when wired) */
+	{
+		int32_t s_ctsc = svc_lookup("NtCreateThreadStateChange");
+		int32_t s_cts = svc_lookup("NtChangeThreadState");
+		int32_t s_cpsc = svc_lookup("NtCreateProcessStateChange");
+		int32_t s_cps = svc_lookup("NtChangeProcessState");
+
+		if (s_ctsc >= 0 && s_cts >= 0 && s_cpsc >= 0 && s_cps >= 0) {
+			uint64_t tsc = 0, psc = 0;
+			uint8_t tbuf[256];
+			uint32_t tlen = 0;
+
+			CHECK(svc_call(s_ctsc, (uintptr_t)&tsc, 0x001F0003U, 0, CURRENT_THREAD, 1, 0) ==
+			      STATUS_INVALID_PARAMETER,
+			      "NtCreateThreadStateChange rejects non-zero Flags");
+			CHECK(svc_call(s_ctsc, (uintptr_t)&tsc, 0x001F0003U, 0, 0xdeadULL, 0, 0) ==
+			      (int32_t)0xC0000008,
+			      "NtCreateThreadStateChange rejects invalid ThreadHandle");
+			CHECK(svc_call(s_ctsc, (uintptr_t)&tsc, 0x001F0003U, 0, CURRENT_THREAD, 0, 0) ==
+			      STATUS_SUCCESS && tsc != 0,
+			      "NtCreateThreadStateChange(CURRENT_THREAD) succeeds");
+			if (tsc) {
+				memset(tbuf, 0, sizeof(tbuf));
+				CHECK(svc_call(s_q_obj, tsc, 2, (uintptr_t)tbuf, sizeof(tbuf),
+					       (uintptr_t)&tlen, 0) == STATUS_SUCCESS &&
+				      ustr_equals_ascii((const struct ustr *)tbuf, "ThreadStateChange"),
+				      "NtQueryObject(ThreadStateChange) == ThreadStateChange");
+				CHECK(svc_call(s_cts, tsc, CURRENT_THREAD, 0, 0, 0, 1) ==
+				      STATUS_INVALID_PARAMETER,
+				      "NtChangeThreadState rejects non-zero Flags");
+				CHECK(svc_call(s_cts, tsc, CURRENT_THREAD, 2, 0, 0, 0) ==
+				      STATUS_INVALID_CLASS,
+				      "NtChangeThreadState rejects Action >= 2 with STATUS_INVALID_INFO_CLASS");
+				CHECK(svc_call(s_cts, tsc, CURRENT_THREAD, 0, 0, 0, 0) == STATUS_SUCCESS &&
+				      svc_call(s_cts, tsc, CURRENT_THREAD, 0, 0, 0, 0) == STATUS_SUCCESS &&
+				      svc_call(s_cts, tsc, CURRENT_THREAD, 1, 0, 0, 0) == STATUS_SUCCESS &&
+				      svc_call(s_cts, tsc, CURRENT_THREAD, 1, 0, 0, 0) == STATUS_SUCCESS,
+				      "NtChangeThreadState Suspend/Resume are idempotent");
+				close_handle(tsc);
+			}
+
+			CHECK(svc_call(s_cpsc, (uintptr_t)&psc, 0x001F0003U, 0, CURRENT_PROCESS, 1, 0) ==
+			      STATUS_INVALID_PARAMETER,
+			      "NtCreateProcessStateChange rejects non-zero Flags");
+			CHECK(svc_call(s_cpsc, (uintptr_t)&psc, 0x001F0003U, 0, CURRENT_PROCESS, 0, 0) ==
+			      STATUS_SUCCESS && psc != 0,
+			      "NtCreateProcessStateChange(CURRENT_PROCESS) succeeds");
+			if (psc) {
+				memset(tbuf, 0, sizeof(tbuf));
+				CHECK(svc_call(s_q_obj, psc, 2, (uintptr_t)tbuf, sizeof(tbuf),
+					       (uintptr_t)&tlen, 0) == STATUS_SUCCESS &&
+				      ustr_equals_ascii((const struct ustr *)tbuf, "ProcessStateChange"),
+				      "NtQueryObject(ProcessStateChange) == ProcessStateChange");
+				CHECK(svc_call(s_cps, psc, CURRENT_PROCESS, 2, 0, 0, 0) ==
+				      STATUS_INVALID_CLASS,
+				      "NtChangeProcessState rejects Action >= 2 with STATUS_INVALID_INFO_CLASS");
+				CHECK(svc_call(s_cps, psc, CURRENT_PROCESS, 0, 0, 0, 0) == STATUS_SUCCESS &&
+				      svc_call(s_cps, psc, CURRENT_PROCESS, 1, 0, 0, 0) == STATUS_SUCCESS,
+				      "NtChangeProcessState Suspend/Resume succeed");
+				close_handle(psc);
+			}
+		}
+	}
+
 	close(g_fd);
 	printf("ps_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

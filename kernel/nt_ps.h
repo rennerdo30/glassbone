@@ -11,6 +11,7 @@
 #define _GLASSBONE_NT_PS_H
 
 #include <linux/types.h>
+#include <linux/mutex.h>
 #include "nt_abi.h"
 
 struct task_struct;
@@ -124,6 +125,16 @@ static inline bool gb_ps_decode_cid(HANDLE id, pid_t *out_nr)
 /* Real Object Manager types for EPROCESS and ETHREAD (K3). */
 extern POBJECT_TYPE gb_ps_process_type;
 extern POBJECT_TYPE gb_ps_thread_type;
+extern POBJECT_TYPE gb_ps_thread_state_change_type;
+extern POBJECT_TYPE gb_ps_process_state_change_type;
+
+struct gb_ps_state_change {
+	struct mutex lock;
+	PVOID target; /* referenced PETHREAD or PEPROCESS */
+	bool is_process;
+	bool suspended;
+	bool held_start_suspend;
+};
 
 int  gb_ps_init(void);
 void gb_ps_exit(void);
@@ -241,6 +252,11 @@ NTSTATUS  gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG re
 /* Thread name storage (ThreadNameInformation = 38) */
 NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes);
 u16      gb_ps_copy_thread_name(PETHREAD thread, WCHAR *buf, u16 cap_bytes);
+
+/* Per-thread I/O ETW activity ID pointer (Io{Get,Set,Clear}ActivityIdThread) */
+const void *gb_ps_get_thread_activity_id(PETHREAD thread);
+const void *gb_ps_set_thread_activity_id(PETHREAD thread, const void *activity_id);
+void gb_ps_adjust_freeze_count(PEPROCESS process, bool freeze);
 
 /* The PWIN32_CALLOUTS_FPNS win32k registered with PsEstablishWin32Callouts, or NULL */
 PVOID gb_ps_get_win32_callouts(void);

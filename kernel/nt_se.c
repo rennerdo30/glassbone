@@ -10,6 +10,7 @@
 #include <linux/atomic.h>
 #include <linux/kernel.h>
 #include <linux/rwsem.h>
+#include <linux/spinlock.h>
 #include <linux/slab.h>
 #include <linux/capability.h>
 #include <linux/sched/signal.h>
@@ -898,14 +899,26 @@ static NTSTATUS gb_se_ref_token_handle(HANDLE h, struct gb_se_token **out, ACCES
 		return STATUS_SUCCESS;
 	}
 	if (h == GB_CURRENT_THREAD_TOKEN_HANDLE) {
-		tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
+		u32 level = 0;
+
+		tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, &level);
 		if (!tok)
 			return STATUS_NO_TOKEN;
+		if (level == GB_SEC_ANONYMOUS) {
+			gb_ob_dereference(tok);
+			return STATUS_CANT_OPEN_ANONYMOUS;
+		}
 		*out = tok;
 		return STATUS_SUCCESS;
 	}
 	if (h == GB_CURRENT_EFFECTIVE_TOKEN_HANDLE) {
-		tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
+		u32 level = 0;
+
+		tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, &level);
+		if (tok && level == GB_SEC_ANONYMOUS) {
+			gb_ob_dereference(tok);
+			return STATUS_CANT_OPEN_ANONYMOUS;
+		}
 		if (!tok)
 			tok = gb_se_reference_primary_token(gb_ps_current_process());
 		if (!tok)
@@ -1003,13 +1016,14 @@ enum gb_se_cond_result {
 };
 
 enum gb_se_cond_vkind {
-	GB_COND_V_UNKNOWN   = 0,
-	GB_COND_V_BOOL      = 1,
-	GB_COND_V_INT       = 2,
-	GB_COND_V_UNICODE   = 3,
-	GB_COND_V_OCTET     = 4,
-	GB_COND_V_SID       = 5,
-	GB_COND_V_COMPOSITE = 6,
+	GB_COND_V_UNKNOWN     = 0,
+	GB_COND_V_BOOL        = 1,
+	GB_COND_V_INT         = 2,
+	GB_COND_V_UNICODE     = 3,
+	GB_COND_V_OCTET       = 4,
+	GB_COND_V_SID         = 5,
+	GB_COND_V_COMPOSITE   = 6,
+	GB_COND_V_ABSENT_ATTR = 7,
 };
 
 struct gb_se_cond_val {
@@ -1269,7 +1283,8 @@ static enum gb_se_cond_result gb_se_cond_cmp_scalar(u8 op,
 {
 	int cmp;
 
-	if (lhs->kind == GB_COND_V_UNKNOWN || rhs->kind == GB_COND_V_UNKNOWN)
+	if (lhs->kind == GB_COND_V_UNKNOWN || rhs->kind == GB_COND_V_UNKNOWN ||
+	    lhs->kind == GB_COND_V_ABSENT_ATTR || rhs->kind == GB_COND_V_ABSENT_ATTR)
 		return GB_COND_UNKNOWN;
 	if (lhs->kind != rhs->kind)
 		return GB_COND_UNKNOWN;
@@ -1354,7 +1369,8 @@ static enum gb_se_cond_result gb_se_cond_eval_set_op(u8 op,
 	bool negate = (op == 0x8E || op == 0x8F);
 	enum gb_se_cond_result res;
 
-	if (lhs->kind == GB_COND_V_UNKNOWN || rhs->kind == GB_COND_V_UNKNOWN)
+	if (lhs->kind == GB_COND_V_UNKNOWN || rhs->kind == GB_COND_V_UNKNOWN ||
+	    lhs->kind == GB_COND_V_ABSENT_ATTR || rhs->kind == GB_COND_V_ABSENT_ATTR)
 		return GB_COND_UNKNOWN;
 
 	if (is_contains) {
@@ -1519,6 +1535,8 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 			sp++;
 		} else if (op >= 0xF8 && op <= 0xFB) {
 			u32 slen;
+			const u8 *name_ptr;
+			bool is_pkg = false;
 
 			pos++;
 			if (sp >= GB_SE_COND_MAX_STACK || len - pos < 4U)
@@ -1527,17 +1545,52 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 			pos += 4U;
 			if (!slen || (slen & 1U) || slen > len - pos)
 				return GB_COND_UNKNOWN;
+			name_ptr = expr + pos;
 			pos += slen;
-			/* Claim/resource attributes are not populated; fail-closed as UNKNOWN. */
+			/*
+			 * AppContainer tokens carry WIN://PKG; desktop/service tokens do not.
+			 * Other unpopulated claims evaluate as absent attributes so Exists -> FALSE,
+			 * Not_Exists -> TRUE ([MS-DTYP] 2.4.4.17.7), while comparisons remain UNKNOWN.
+			 */
+			if (tok->is_app_container && (op == 0xF8 || op == 0xF9) && slen == 18U) {
+				static const char win_pkg[] = "win://pkg";
+				u32 k;
+
+				is_pkg = true;
+				for (k = 0; k < 9U; k++) {
+					u16 wc;
+
+					memcpy(&wc, name_ptr + k * 2U, sizeof(wc));
+					if (gb_se_cond_tolower(wc) != (u16)win_pkg[k]) {
+						is_pkg = false;
+						break;
+					}
+				}
+			}
 			memset(&stack[sp], 0, sizeof(stack[sp]));
-			stack[sp].kind = GB_COND_V_UNKNOWN;
+			if (is_pkg) {
+				stack[sp].kind = GB_COND_V_INT;
+				stack[sp].num = 1;
+			} else {
+				stack[sp].kind = GB_COND_V_ABSENT_ATTR;
+			}
 			sp++;
 		} else if (op == 0x87 || op == 0x8D) { /* Exists / Not_Exists */
+			u8 k;
+			enum gb_se_cond_result r;
+
 			pos++;
 			if (sp < 1U)
 				return GB_COND_UNKNOWN;
+			k = stack[sp - 1U].kind;
+			if (k == GB_COND_V_ABSENT_ATTR)
+				r = (op == 0x87) ? GB_COND_FALSE : GB_COND_TRUE;
+			else if (k == GB_COND_V_UNKNOWN || k == GB_COND_V_BOOL)
+				r = GB_COND_UNKNOWN;
+			else
+				r = (op == 0x87) ? GB_COND_TRUE : GB_COND_FALSE;
 			stack[sp - 1U].kind = GB_COND_V_BOOL;
-			stack[sp - 1U].tri = GB_COND_UNKNOWN;
+			stack[sp - 1U].tri = (u8)r;
 		} else if (op == 0x89 || op == 0x8A || op == 0x8B || op == 0x8C ||
 			   op == 0x90 || op == 0x91 || op == 0x92 || op == 0x93) {
 			enum gb_se_cond_result r;
@@ -5142,31 +5195,114 @@ NTSTATUS gb_svc_NtCompareTokens(const u64 *a)
 
 /* ---- NtAccessCheck / NtAccessCheckByType / *AndAuditAlarm ---- */
 
-static void gb_se_trace_access_denied(struct gb_se_token *tok, u32 desired,
-				      u32 granted, NTSTATUS access_st,
-				      bool dacl_present, u32 dacl_len)
+static void gb_se_sid_summary(const struct gb_se_sid *sid, char *out, size_t cap)
 {
-	u32 rid = 0, grp_cnt = 0;
-	u8 auth = 0, sub_cnt = 0;
+	u32 rid = 0;
+	u8 auth, sub_cnt;
+
+	if (!sid || sid->len < 8) {
+		strscpy(out, "none", cap);
+		return;
+	}
+	auth = sid->bytes[7];
+	sub_cnt = sid->bytes[1];
+	if (sub_cnt >= 1 && 8U + (size_t)sub_cnt * 4U <= sid->len)
+		memcpy(&rid, sid->bytes + 8U + (size_t)(sub_cnt - 1) * 4U, sizeof(rid));
+	snprintf(out, cap, "S-1-%u-(n=%u,rid=%u)", auth, sub_cnt, rid);
+}
+
+static void gb_se_trace_access_denied(u64 tok_h, struct gb_se_token *tok,
+				      const struct gb_se_sid *owner_sid,
+				      u32 desired, u32 granted, NTSTATUS access_st,
+				      bool dacl_present, const u8 *dacl, u32 dacl_len)
+{
+	static DEFINE_SPINLOCK(seen_lock);
+	static struct {
+		pid_t pid;
+		u32 desired, st, dacl_len;
+	} seen[32];
+	static unsigned int seen_next;
+	pid_t pid = task_tgid_vnr(current);
+	unsigned long flags;
+	bool is_new = true;
+	u32 i, grp_cnt = 0;
+	u16 ace_cnt = 0;
+	char user_s[40], owner_s[40], aces_s[160] = "";
+	int apos = 0;
+
+	spin_lock_irqsave(&seen_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(seen); i++) {
+		if (seen[i].pid == pid && seen[i].desired == desired &&
+		    seen[i].st == (u32)access_st && seen[i].dacl_len == dacl_len) {
+			is_new = false;
+			break;
+		}
+	}
+	if (is_new) {
+		unsigned int slot = seen_next++ % ARRAY_SIZE(seen);
+
+		seen[slot].pid = pid;
+		seen[slot].desired = desired;
+		seen[slot].st = (u32)access_st;
+		seen[slot].dacl_len = dacl_len;
+	}
+	spin_unlock_irqrestore(&seen_lock, flags);
+	if (!is_new)
+		return;
 
 	down_read(&tok->lock);
 	grp_cnt = tok->group_count;
-	if (tok->user.len >= 8) {
-		auth = tok->user.bytes[7];
-		sub_cnt = tok->user.bytes[1];
-		if (sub_cnt >= 1 && 8U + (size_t)sub_cnt * 4U <= tok->user.len)
-			memcpy(&rid, tok->user.bytes + 8U + (size_t)(sub_cnt - 1) * 4U,
-			       sizeof(rid));
-	}
+	gb_se_sid_summary(&tok->user, user_s, sizeof(user_s));
 	up_read(&tok->lock);
-	pr_info_ratelimited("glassbone[session]: AccessCheck denied pid=%d desired=%#x granted=%#x st=%08x tok=%u/%u user=S-1-%u-(n=%u,rid=%u) groups=%u dacl=%u/%u\n",
-			    task_tgid_vnr(current), desired, granted, (u32)access_st,
-			    tok->token_type, tok->impersonation_level,
-			    auth, sub_cnt, rid, grp_cnt, (u32)dacl_present, dacl_len);
+	gb_se_sid_summary(owner_sid, owner_s, sizeof(owner_s));
+
+	if (dacl_present && dacl && dacl_len >= sizeof(ACL)) {
+		const ACL *acl = (const ACL *)dacl;
+		u32 off = sizeof(ACL);
+		u16 idx, shown = 0;
+
+		ace_cnt = acl->AceCount;
+		for (idx = 0; idx < ace_cnt && shown < 4 && off + sizeof(ACE_HEADER) <= dacl_len;
+		     idx++) {
+			const ACE_HEADER *ah = (const ACE_HEADER *)(dacl + off);
+			u32 ace_sz = ah->AceSize;
+			u32 mask, sid_off = 8;
+			struct gb_se_sid asid;
+			char asid_s[36] = "?";
+
+			if (ace_sz < 8 || off + ace_sz > dacl_len)
+				break;
+			mask = *(const u32 *)(dacl + off + 4);
+			if (ah->AceType == GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
+			    ah->AceType == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
+			    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
+			    ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
+				if (ace_sz >= 12) {
+					u32 oflags = *(const u32 *)(dacl + off + 8);
+
+					sid_off = 12 + ((oflags & 1) ? 16 : 0) +
+						  ((oflags & 2) ? 16 : 0);
+				}
+			}
+			if (sid_off < ace_sz &&
+			    gb_se_sid_from_buf(dacl + off + sid_off, ace_sz - sid_off, &asid))
+				gb_se_sid_summary(&asid, asid_s, sizeof(asid_s));
+			apos += scnprintf(aces_s + apos, sizeof(aces_s) - apos,
+					  "%s[t=%u m=%#x %s]",
+					  shown ? " " : "", ah->AceType, mask, asid_s);
+			shown++;
+			off += ace_sz;
+		}
+	}
+
+	pr_info("glassbone[se]: AccessCheck denied pid=%d h=%#llx desired=%#x granted=%#x st=%08x tok=%u/%u user=%s grp=%u owner=%s dacl=%u/%u(n=%u) %s\n",
+		pid, (unsigned long long)tok_h, desired, granted, (u32)access_st,
+		tok->token_type, tok->impersonation_level, user_s, grp_cnt, owner_s,
+		(u32)dacl_present, dacl_len, ace_cnt, aces_s);
 }
 
 static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
-					struct gb_se_token *tok, u32 desired_access,
+					u64 tok_h, struct gb_se_token *tok, u32 desired_access,
 					u64 mapping_ptr, u64 privset_ptr, u64 privset_len_ptr,
 					u64 granted_ptr, u64 access_status_ptr,
 					u64 gen_on_close_ptr)
@@ -5243,9 +5379,10 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 			  has_pself ? &pself_sid : NULL,
 			  desired_access, has_map ? &map : NULL,
 			  &granted, &access_st);
-	if (unlikely(gb_trace_session && !NT_SUCCESS(access_st)))
-		gb_se_trace_access_denied(tok, desired_access, granted, access_st,
-					  dacl_present, dacl_len);
+	if (unlikely((gb_trace_session || gb_trace_nt) && !NT_SUCCESS(access_st)))
+		gb_se_trace_access_denied(tok_h, tok, has_owner ? &owner_sid : NULL,
+					  desired_access, granted, access_st,
+					  dacl_present, dacl, dacl_len);
 	kfree(dacl);
 
 	if (copy_to_user((void __user *)(uintptr_t)granted_ptr, &granted, sizeof(granted)) ||
@@ -5276,8 +5413,8 @@ NTSTATUS gb_svc_NtAccessCheck(const u64 *a)
 					    (u32)st);
 		return st;
 	}
-	st = gb_se_access_check_user(a[0], 0, tok, (u32)a[2], a[3], a[4], a[5], a[6], a[7], 0);
-	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+	st = gb_se_access_check_user(a[0], 0, a[1], tok, (u32)a[2], a[3], a[4], a[5], a[6], a[7], 0);
+	if (unlikely((gb_trace_session || gb_trace_nt) && !NT_SUCCESS(st)))
 		pr_info_ratelimited("glassbone[session]: NtAccessCheck err pid=%d h=%#llx desired=%#x st=%08x\n",
 				    task_tgid_vnr(current), (unsigned long long)a[1],
 				    (u32)a[2], (u32)st);
@@ -5297,7 +5434,7 @@ NTSTATUS gb_svc_NtAccessCheckByType(const u64 *a)
 	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_se_access_check_user(a[0], a[1], tok, (u32)a[3], a[6], a[7], a[8], a[9], a[10], 0);
+	st = gb_se_access_check_user(a[0], a[1], a[2], tok, (u32)a[3], a[6], a[7], a[8], a[9], a[10], 0);
 	gb_ob_dereference(tok);
 	return st;
 }
@@ -5323,7 +5460,8 @@ NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a)
 
 	if (!tok)
 		return STATUS_NO_TOKEN;
-	st = gb_se_access_check_user(a[4], 0, tok, (u32)a[5], a[6], 0, 0, a[8], a[9], a[10]);
+	st = gb_se_access_check_user(a[4], 0, (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
+				     tok, (u32)a[5], a[6], 0, 0, a[8], a[9], a[10]);
 	gb_ob_dereference(tok);
 	return st;
 }
@@ -5340,13 +5478,15 @@ NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a)
 
 	if (!tok)
 		return STATUS_NO_TOKEN;
-	st = gb_se_access_check_user(a[4], a[5], tok, (u32)a[6], a[11], 0, 0, a[13], a[14], a[15]);
+	st = gb_se_access_check_user(a[4], a[5], (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
+				     tok, (u32)a[6], a[11], 0, 0, a[13], a[14], a[15]);
 	gb_ob_dereference(tok);
 	return st;
 }
 
 static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_sid_ptr,
-						    struct gb_se_token *tok, u32 desired_access,
+						    u64 tok_h, struct gb_se_token *tok,
+						    u32 desired_access,
 						    u32 obj_type_cnt, u64 mapping_ptr,
 						    u64 privset_ptr, u64 privset_len_ptr,
 						    u64 granted_list_ptr, u64 status_list_ptr,
@@ -5390,13 +5530,17 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 				return st;
 		}
 		if (privset_len_ptr) {
-			u32 pset_len = 0, min_len = 20U;
+			u32 pset_len = 0, min_len;
 			u8 zero_pset[20];
 
 			if (copy_from_user(&pset_len,
 					   (const void __user *)(uintptr_t)privset_len_ptr,
-					   sizeof(pset_len)) ||
-			    copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
+					   sizeof(pset_len))) {
+				kfree(dacl);
+				return STATUS_ACCESS_VIOLATION;
+			}
+			min_len = (pset_len >= 8U && pset_len < 20U) ? 8U : 20U;
+			if (copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
 					 sizeof(min_len))) {
 				kfree(dacl);
 				return STATUS_ACCESS_VIOLATION;
@@ -5407,7 +5551,7 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 			}
 			memset(zero_pset, 0, sizeof(zero_pset));
 			if (copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_pset,
-					 sizeof(zero_pset))) {
+					 min_len)) {
 				kfree(dacl);
 				return STATUS_ACCESS_VIOLATION;
 			}
@@ -5417,9 +5561,10 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 				  has_pself ? &pself_sid : NULL,
 				  desired_access, has_map ? &map : NULL,
 				  &granted, &access_st);
-		if (unlikely(gb_trace_session && !NT_SUCCESS(access_st)))
-			gb_se_trace_access_denied(tok, desired_access, granted, access_st,
-						  dacl_present, dacl_len);
+		if (unlikely((gb_trace_session || gb_trace_nt) && !NT_SUCCESS(access_st)))
+			gb_se_trace_access_denied(tok_h, tok, has_owner ? &owner_sid : NULL,
+						  desired_access, granted, access_st,
+						  dacl_present, dacl, dacl_len);
 		kfree(dacl);
 	}
 
@@ -5458,7 +5603,7 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultList(const u64 *a)
 	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_se_access_check_result_list_user(a[0], a[1], tok, (u32)a[3], (u32)a[5],
+	st = gb_se_access_check_result_list_user(a[0], a[1], a[2], tok, (u32)a[3], (u32)a[5],
 						 a[6], a[7], a[8], a[9], a[10], 0);
 	gb_ob_dereference(tok);
 	return st;
@@ -5471,7 +5616,9 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarm(const u64 *a)
 
 	if (!tok)
 		return STATUS_NO_TOKEN;
-	st = gb_se_access_check_result_list_user(a[4], a[5], tok, (u32)a[6], (u32)a[10],
+	st = gb_se_access_check_result_list_user(a[4], a[5],
+						 (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
+						 tok, (u32)a[6], (u32)a[10],
 						 a[11], 0, 0, a[13], a[14], a[15]);
 	gb_ob_dereference(tok);
 	return st;
@@ -5485,7 +5632,7 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(const u64 *a)
 	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_se_access_check_result_list_user(a[5], a[6], tok, (u32)a[7], (u32)a[11],
+	st = gb_se_access_check_result_list_user(a[5], a[6], a[2], tok, (u32)a[7], (u32)a[11],
 						 a[12], 0, 0, a[14], a[15], a[16]);
 	gb_ob_dereference(tok);
 	return st;
@@ -5604,11 +5751,13 @@ NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level)
 		return STATUS_INVALID_HANDLE;
 	if (!src || !gb_ob_is_object(src))
 		return STATUS_NO_TOKEN;
-	if (src->token_type == GB_TOKEN_IMPERSONATION) {
-		gb_ps_set_impersonation_token(cur, src, 0, 0,
-					      min_t(u32, level, src->impersonation_level));
+	if (src->token_type == GB_TOKEN_IMPERSONATION &&
+	    src->impersonation_level <= level) {
+		gb_ps_set_impersonation_token(cur, src, 0, 0, src->impersonation_level);
 		return STATUS_SUCCESS;
 	}
+	if (src->token_type == GB_TOKEN_IMPERSONATION)
+		level = min_t(u32, level, src->impersonation_level);
 	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level, false, false, &imp);
 	if (!NT_SUCCESS(st))
 		return st;

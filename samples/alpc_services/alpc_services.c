@@ -1585,10 +1585,10 @@ int main(void)
 
 		impa[2] = 1;
 		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
-		      "NtAlpcImpersonateClientOfPort(flags=1) installs Anonymous Logon token");
+		      "NtAlpcImpersonateClientOfPort(flags=1) preserves client token on Win11");
 		ttok = 0;
 		CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
-		      "NtOpenThreadToken succeeds for flags=1 Anonymous Logon token");
+		      "NtOpenThreadToken succeeds for flags=1 client impersonation token");
 		if (ttok) {
 			uint8_t ubuf[128];
 			uint32_t ulen = 0;
@@ -1617,8 +1617,8 @@ int main(void)
 						   s[6] == 0 && s[7] == 5 && rid == 7U);
 				}
 			}
-			CHECK(is_anon && svc_call11(s_q_tok, qla) == STATUS_SUCCESS && ilvl == 2,
-			      "flags=1 installs S-1-5-7 Anonymous Logon token at SecurityImpersonation");
+			CHECK(!is_anon && svc_call11(s_q_tok, qla) == STATUS_SUCCESS && ilvl == 2,
+			      "flags=1 on Impersonation client keeps real client SID at SecurityImpersonation");
 			close_handle(ttok);
 		}
 		svc_call11(s_set_thrd, rva);
@@ -1910,9 +1910,9 @@ int main(void)
 							   s[6] == 0 && s[7] == 5 && rid == 7U);
 					}
 				}
-				CHECK(is_anon && svc_call11(s_q_tok, qla) == STATUS_SUCCESS &&
-				      ilvl == 2,
-				      "flags=1 on Identification client yields S-1-5-7 at SecurityImpersonation");
+				CHECK(!is_anon && svc_call11(s_q_tok, qla) == STATUS_SUCCESS &&
+				      ilvl == 1,
+				      "flags=1 on Identification client keeps real client SID at SecurityIdentification");
 				close_handle(ttok);
 			}
 			svc_call11(s_set_thrd, rva);
@@ -2325,6 +2325,30 @@ int main(void)
 				CHECK(ist == STATUS_SUCCESS,
 				      "ALPC security context permits SecurityImpersonation over Identification port");
 				svc_call11(s_set_thr, ta);
+
+				/* Downgrade to SecurityIdentification (flags=0x4) and verify token level == 1 */
+				ia[2] = 0x4ULL;
+				ist = svc_call11(s_imp_port, ia);
+				CHECK(ist == STATUS_SUCCESS,
+				      "ALPC security context downgrade to SecurityIdentification succeeds");
+				{
+					int32_t s_q_tok = svc_lookup("NtQueryInformationToken");
+					uint64_t ttok = 0;
+					uint32_t ilvl = 99, ilen = 0;
+					uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1, PTR(&ttok), 0 };
+
+					if (svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok) {
+						uint64_t qla[11] = { ttok, 9, PTR(&ilvl), sizeof(ilvl), PTR(&ilen) };
+						CHECK(s_q_tok >= 0 &&
+						      svc_call11(s_q_tok, qla) == STATUS_SUCCESS &&
+						      ilvl == 1,
+						      "Downgraded impersonation token reports SecurityIdentification (1)");
+						close_handle(ttok);
+					} else {
+						CHECK(0, "NtOpenThreadToken succeeds after downgraded impersonation");
+					}
+				}
+				svc_call11(s_set_thr, ta);
 			}
 			{
 				uint64_t repa[11] = { scomm, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
@@ -2340,6 +2364,256 @@ int main(void)
 			close_handle(scomm);
 		if (slisten)
 			close_handle(slisten);
+	}
+
+	/* ALPC default SQOS (PortAttributes == NULL) -> SecurityAnonymous (0)
+	 * Verified on Windows 11 x64: NtOpenThreadToken(-2) and NtAccessCheck(-5/-6)
+	 * both return STATUS_CANT_OPEN_ANONYMOUS (0xC00000A6).
+	 */
+	{
+		uint16_t aw[64];
+		char aname[64];
+		struct ustr aus;
+		struct oattr aoa;
+		uint64_t alisten = 0, acomm = 0;
+		int32_t s_ac = svc_lookup("NtAccessCheck");
+		pid_t apid;
+
+		snprintf(aname, sizeof(aname), "\\RPC Control\\gb_alpc_anon_%d", getpid());
+		make_ustr(&aus, aw, aname);
+		memset(&aoa, 0, sizeof(aoa));
+		aoa.length = sizeof(aoa);
+		aoa.name = PTR(&aus);
+		{
+			uint64_t ca[11] = { PTR(&alisten), PTR(&aoa), 0 };
+			CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && alisten != 0,
+			      "create ALPC port for default-anonymous SQOS test");
+		}
+		apid = fork();
+		if (apid == 0) {
+			uint64_t cport = 0;
+			uint8_t mbuf[128], rbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t rlen = sizeof(rbuf);
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(40);
+			g_fd = cfd;
+
+			/* PortAttributes == NULL -> SecurityAnonymous */
+			{
+				uint64_t cna[11] = { PTR(&cport), PTR(&aus), 0, 0,
+						     0, 0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
+					_exit(41);
+			}
+			memset(mbuf, 0, sizeof(mbuf));
+			m->data_len = 4;
+			m->total_len = sizeof(*m) + 4;
+			memcpy(mbuf + sizeof(*m), "ANON", 4);
+			{
+				uint64_t swa[11] = { cport, ALPC_MSGFLG_SYNC_REQUEST,
+						     PTR(mbuf), 0, PTR(rbuf), PTR(&rlen), 0, 0 };
+				if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+					_exit(42);
+			}
+			close_handle(cport);
+			close(g_fd);
+			_exit(0);
+		}
+		if (apid > 0) {
+			uint8_t mbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { alisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "default-anon client connection request received");
+			{
+				uint64_t aa[11] = { PTR(&acomm), alisten, 0, 0, 0, 0xCAFEBEEFULL,
+						    PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && acomm != 0,
+				      "default-anon client connection accepted");
+			}
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && m->data_len == 4 &&
+			      memcmp(mbuf + sizeof(*m), "ANON", 4) == 0,
+			      "default-anon client message received");
+
+			/* Build self-relative SD: Owner=S-1-5-32-544, Group=Owner, DACL=[ALLOW 0x20001 S-1-5-7] */
+			uint8_t sd[64];
+			uint32_t gm[4] = { 0x20001U, 0x20002U, 0x20000U, 0xF000FU };
+			uint8_t ps[64];
+			uint32_t psl = sizeof(ps), gr = 0;
+			int32_t ast = 0;
+			uint64_t ttok = 0, rev = 0;
+			uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1, PTR(&ttok), 0 };
+			uint64_t rva[11] = { (uint64_t)-2LL, 5, PTR(&rev), sizeof(rev) };
+
+			memset(sd, 0, sizeof(sd));
+			sd[0] = 1;
+			*(uint16_t *)(sd + 2) = 0x8004U;
+			*(uint32_t *)(sd + 4) = 20;
+			*(uint32_t *)(sd + 8) = 20;
+			*(uint32_t *)(sd + 16) = 36;
+			static const uint8_t sid_ba[16] = {
+				1, 2, 0,0,0,0,0,5, 32,0,0,0, 0x20,0x02,0,0
+			};
+			static const uint8_t sid_an[12] = {
+				1, 1, 0,0,0,0,0,5, 7,0,0,0
+			};
+			memcpy(sd + 20, sid_ba, sizeof(sid_ba));
+			sd[36] = 2; *(uint16_t *)(sd + 38) = 28; *(uint16_t *)(sd + 40) = 1;
+			sd[44] = 0; *(uint16_t *)(sd + 46) = 20;
+			*(uint32_t *)(sd + 48) = 0x20001U;
+			memcpy(sd + 52, sid_an, sizeof(sid_an));
+
+			uint64_t ia[11] = { acomm, PTR(mbuf), 1 };
+			CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+			      "default-anon client NtAlpcImpersonateClientOfPort(flags=1) succeeds");
+			CHECK(svc_call11(s_open_ttok, ota) == STATUS_CANT_OPEN_ANONYMOUS,
+			      "default-anon client NtOpenThreadToken -> STATUS_CANT_OPEN_ANONYMOUS");
+			if (s_ac >= 0) {
+				uint64_t ac5[11] = { PTR(sd), (uint64_t)-5LL, 0x02000000U,
+						     PTR(gm), PTR(ps), PTR(&psl),
+						     PTR(&gr), PTR(&ast) };
+				uint64_t ac6[11] = { PTR(sd), (uint64_t)-6LL, 0x02000000U,
+						     PTR(gm), PTR(ps), PTR(&psl),
+						     PTR(&gr), PTR(&ast) };
+				CHECK(svc_call11(s_ac, ac5) == STATUS_CANT_OPEN_ANONYMOUS,
+				      "default-anon client NtAccessCheck(-5) -> STATUS_CANT_OPEN_ANONYMOUS");
+				CHECK(svc_call11(s_ac, ac6) == STATUS_CANT_OPEN_ANONYMOUS,
+				      "default-anon client NtAccessCheck(-6) -> STATUS_CANT_OPEN_ANONYMOUS");
+			}
+			svc_call11(s_set_thrd, rva);
+
+			ia[2] = 4;
+			CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+			      "default-anon client rejects Identification upgrade (flags=4)");
+
+			uint64_t repa[11] = { acomm, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+			CHECK(svc_call11(s_swr, repa) == STATUS_SUCCESS,
+			      "default-anon client reply succeeds");
+			int awst = 0;
+			waitpid(apid, &awst, 0);
+			CHECK(WIFEXITED(awst) && WEXITSTATUS(awst) == 0,
+			      "default-anon client exited cleanly");
+		}
+		if (acomm)
+			close_handle(acomm);
+		if (alisten)
+			close_handle(alisten);
+	}
+
+	/* Legacy LPC NtReplyWaitReceivePort / NtReplyWaitReceivePortEx (when wired) */
+	{
+		int32_t s_rwr = svc_lookup("NtReplyWaitReceivePort");
+		int32_t s_rwrex = svc_lookup("NtReplyWaitReceivePortEx");
+
+		if (s_rwr >= 0 && s_rwrex >= 0) {
+			uint16_t lw[64];
+			char lname[64];
+			struct ustr lus;
+			struct oattr loa;
+			uint64_t llisten = 0, lcomm = 0;
+			pid_t lpid;
+
+			snprintf(lname, sizeof(lname), "\\RPC Control\\gb_lpc_rwr_%d", getpid());
+			make_ustr(&lus, lw, lname);
+			memset(&loa, 0, sizeof(loa));
+			loa.length = sizeof(loa);
+			loa.name = PTR(&lus);
+			{
+				uint64_t ca[11] = { PTR(&llisten), PTR(&loa), 0 };
+				CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && llisten != 0,
+				      "create port for NtReplyWaitReceivePort test");
+			}
+			lpid = fork();
+			if (lpid == 0) {
+				uint64_t cport = 0;
+				uint8_t mbuf[128], rbuf[128];
+				struct port_msg *m = (struct port_msg *)mbuf;
+				uint64_t rlen = sizeof(rbuf);
+				int cfd;
+
+				alarm(10);
+				close(g_fd);
+				cfd = open("/dev/glassbone", O_RDWR);
+				if (cfd < 0)
+					_exit(50);
+				g_fd = cfd;
+				{
+					uint64_t cna[11] = { PTR(&cport), PTR(&lus), 0, 0,
+							     0, 0, 0, 0, 0, 0, 0 };
+					if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
+						_exit(51);
+				}
+				memset(mbuf, 0, sizeof(mbuf));
+				m->data_len = 4;
+				m->total_len = sizeof(*m) + 4;
+				memcpy(mbuf + sizeof(*m), "LPC!", 4);
+				{
+					uint64_t swa[11] = { cport, ALPC_MSGFLG_SYNC_REQUEST,
+							     PTR(mbuf), 0, PTR(rbuf), PTR(&rlen), 0, 0 };
+					if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+						_exit(52);
+					if (memcmp(rbuf + sizeof(*m), "RPLY", 4) != 0)
+						_exit(53);
+				}
+				close_handle(cport);
+				close(g_fd);
+				_exit(0);
+			}
+			if (lpid > 0) {
+				uint8_t mbuf[128], mbuf2[128];
+				struct port_msg *m = (struct port_msg *)mbuf;
+				uint64_t pctx = 0;
+				int64_t to = -20000000LL;
+				int64_t short_to = -100000LL;
+				uint64_t r1[11] = { llisten, PTR(&pctx), 0, PTR(mbuf), PTR(&to) };
+
+				CHECK(svc_call11(s_rwrex, r1) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+				      "NtReplyWaitReceivePortEx receives connection request");
+				{
+					uint64_t aa[11] = { PTR(&lcomm), llisten, 0, 0, 0, 0x1122334455667788ULL,
+							    PTR(mbuf), 0, 1 };
+					CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && lcomm != 0,
+					      "accept connection for NtReplyWaitReceivePort test");
+				}
+				pctx = 0;
+				memset(mbuf, 0, sizeof(mbuf));
+				{
+					uint64_t r2[11] = { llisten, PTR(&pctx), 0, PTR(mbuf) };
+					CHECK(svc_call11(s_rwr, r2) == STATUS_SUCCESS &&
+					      pctx == 0x1122334455667788ULL &&
+					      memcmp(mbuf + sizeof(*m), "LPC!", 4) == 0,
+					      "NtReplyWaitReceivePort delivers message + PortContext");
+				}
+				memcpy(mbuf + sizeof(*m), "RPLY", 4);
+				m->data_len = 4;
+				m->total_len = sizeof(*m) + 4;
+				{
+					uint64_t r3[11] = { llisten, PTR(&pctx), PTR(mbuf),
+							    PTR(mbuf2), PTR(&short_to) };
+					int32_t st3 = svc_call11(s_rwrex, r3);
+					CHECK(st3 == STATUS_TIMEOUT || st3 == STATUS_SUCCESS,
+					      "NtReplyWaitReceivePortEx sends reply and waits with timeout");
+				}
+				int lwst = 0;
+				waitpid(lpid, &lwst, 0);
+				CHECK(WIFEXITED(lwst) && WEXITSTATUS(lwst) == 0,
+				      "NtReplyWaitReceivePort client received RPLY and exited cleanly");
+			}
+			if (lcomm)
+				close_handle(lcomm);
+			if (llisten)
+				close_handle(llisten);
+		}
 	}
 
 	close(g_fd);

@@ -32,6 +32,7 @@
 #define STATUS_PRIVILEGE_NOT_HELD     ((int32_t)0xC0000061)
 #define STATUS_NO_TOKEN               ((int32_t)0xC000007C)
 #define STATUS_BAD_IMPERSONATION      ((int32_t)0xC00000A5)
+#define STATUS_CANT_OPEN_ANONYMOUS    ((int32_t)0xC00000A6)
 #define STATUS_BAD_TOKEN_TYPE         ((int32_t)0xC00000A7)
 #define STATUS_NOT_FOUND              ((int32_t)0xC0000225)
 #define STATUS_CANT_ENABLE_DENY_ONLY  ((int32_t)0xC00002B3)
@@ -953,6 +954,50 @@ static void test_access_check(void)
 		st = svc_call("NtAccessCheck", a, 8);
 		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
 		      "Malformed 0x09 condition fails closed: acc=0x%x granted=0x%x", acc_st, granted);
+
+		/* 6. [MS-DTYP] 2.4.4.17.7 Not_Exists(WIN://PKG) -> TRUE for desktop token, Exists -> FALSE */
+		{
+			/* artx + Local_Attribute(0xF8, len=18, "WIN://PKG") + Not_Exists(0x8D) = 4+1+4+18+1 = 28B */
+			uint8_t cond_not_pkg[28] = {
+				'a', 'r', 't', 'x',
+				0xF8, 18, 0, 0, 0,
+				'W', 0, 'I', 0, 'N', 0, ':', 0, '/', 0, '/', 0, 'P', 0, 'K', 0, 'G', 0,
+				0x8D
+			};
+			uint8_t cond_has_pkg[28];
+
+			memcpy(cond_has_pkg, cond_not_pkg, sizeof(cond_not_pkg));
+			cond_has_pkg[27] = 0x87; /* Exists */
+
+			memset(c_sd, 0, sizeof(c_sd));
+			c_sd[0] = 1;
+			*(uint16_t *)(c_sd + 2) = 0x8004;
+			*(uint32_t *)(c_sd + 16) = 20;
+			sz0 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_not_pkg);
+			c_acl[0] = 4;
+			*(uint16_t *)(c_acl + 2) = 8 + sz0;
+			*(uint16_t *)(c_acl + 4) = 1;
+			q = c_acl + 8;
+			q[0] = 9;
+			*(uint16_t *)(q + 2) = sz0;
+			*(uint32_t *)(q + 4) = 0x0001;
+			memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+			memcpy(q + 8 + sizeof(SID_EVERYONE), cond_not_pkg, sizeof(cond_not_pkg));
+
+			pset_len = sizeof(pset);
+			a[2] = 0x0001;
+			st = svc_call("NtAccessCheck", a, 8);
+			CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0001,
+			      "Conditional 0x09 Not_Exists(WIN://PKG) allows non-AppContainer: acc=0x%x granted=0x%x",
+			      acc_st, granted);
+
+			memcpy(q + 8 + sizeof(SID_EVERYONE), cond_has_pkg, sizeof(cond_has_pkg));
+			pset_len = sizeof(pset);
+			st = svc_call("NtAccessCheck", a, 8);
+			CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+			      "Conditional 0x09 Exists(WIN://PKG) denies non-AppContainer: acc=0x%x granted=0x%x",
+			      acc_st, granted);
+		}
 	}
 
 	/* ACCESS_SYSTEM_SECURITY without SeSecurityPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
@@ -1519,6 +1564,83 @@ static void test_lowbox_handle_pinning(void)
 	close_handle(base_tok);
 }
 
+static void test_anonymous_pseudo_token_access_check(void)
+{
+	uint64_t base_tok = 0, anon_tok = 0, zero = 0;
+	struct sqos qos = { sizeof(qos), 0 /* SecurityAnonymous */, 0, 0, 0 };
+	struct oattr oa;
+	uint64_t a[8];
+	uint8_t sd[64], ps[64], qbuf[16];
+	uint32_t gm[4] = { 0x20001U, 0x20002U, 0x20000U, 0xF000FU };
+	uint32_t psl = sizeof(ps), gr = 0, qlen = 0;
+	int32_t ast = 0, st;
+
+	a[0] = CURRENT_PROCESS; a[1] = 0x000F01FFU; a[2] = (uint64_t)(uintptr_t)&base_tok;
+	st = svc_call("NtOpenProcessToken", a, 3);
+	CHECK(st == STATUS_SUCCESS && base_tok != 0,
+	      "anon pseudo-handle test OpenProcessToken: 0x%x", st);
+
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.sqos = &qos;
+	a[0] = base_tok; a[1] = 0x000F01FFU; a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = 0; a[4] = TOKEN_IMPERSONATION; a[5] = (uint64_t)(uintptr_t)&anon_tok;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(st == STATUS_SUCCESS && anon_tok != 0,
+	      "NtDuplicateToken(SecurityAnonymous): 0x%x", st);
+
+	a[0] = CURRENT_THREAD; a[1] = 5 /* ThreadImpersonationToken */;
+	a[2] = (uint64_t)(uintptr_t)&anon_tok; a[3] = sizeof(anon_tok);
+	st = svc_call("NtSetInformationThread", a, 4);
+	CHECK(st == STATUS_SUCCESS,
+	      "NtSetInformationThread(SecurityAnonymous): 0x%x", st);
+
+	/* Self-relative SD: Owner=S-1-1-0, Group=Owner, DACL=[ALLOW 0x20001 S-1-1-0] */
+	memset(sd, 0, sizeof(sd));
+	sd[0] = 1;
+	*(uint16_t *)(sd + 2) = 0x8004U;
+	*(uint32_t *)(sd + 4) = 20;
+	*(uint32_t *)(sd + 8) = 20;
+	*(uint32_t *)(sd + 16) = 32;
+	memcpy(sd + 20, SID_EVERYONE, sizeof(SID_EVERYONE));
+	sd[32] = 2; *(uint16_t *)(sd + 34) = 28; *(uint16_t *)(sd + 36) = 1;
+	sd[40] = 0; *(uint16_t *)(sd + 42) = 20;
+	*(uint32_t *)(sd + 44) = 0x20001U;
+	memcpy(sd + 48, SID_EVERYONE, sizeof(SID_EVERYONE));
+
+	a[0] = (uint64_t)(uintptr_t)sd; a[1] = CURRENT_THREAD_TOKEN;
+	a[2] = 0x02000000U; a[3] = (uint64_t)(uintptr_t)gm;
+	a[4] = (uint64_t)(uintptr_t)ps; a[5] = (uint64_t)(uintptr_t)&psl;
+	a[6] = (uint64_t)(uintptr_t)&gr; a[7] = (uint64_t)(uintptr_t)&ast;
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK(st == STATUS_CANT_OPEN_ANONYMOUS,
+	      "NtAccessCheck(-5) under SecurityAnonymous -> STATUS_CANT_OPEN_ANONYMOUS (0x%x)", st);
+
+	a[1] = CURRENT_EFFECTIVE_TOKEN;
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK(st == STATUS_CANT_OPEN_ANONYMOUS,
+	      "NtAccessCheck(-6) under SecurityAnonymous -> STATUS_CANT_OPEN_ANONYMOUS (0x%x)", st);
+
+	a[0] = CURRENT_THREAD_TOKEN; a[1] = 9;
+	a[2] = (uint64_t)(uintptr_t)qbuf; a[3] = 4; a[4] = (uint64_t)(uintptr_t)&qlen;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_CANT_OPEN_ANONYMOUS,
+	      "NtQueryInformationToken(-5) under SecurityAnonymous -> STATUS_CANT_OPEN_ANONYMOUS (0x%x)", st);
+
+	a[0] = CURRENT_EFFECTIVE_TOKEN;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == STATUS_CANT_OPEN_ANONYMOUS,
+	      "NtQueryInformationToken(-6) under SecurityAnonymous -> STATUS_CANT_OPEN_ANONYMOUS (0x%x)", st);
+
+	/* Revert impersonation */
+	a[0] = CURRENT_THREAD; a[1] = 5;
+	a[2] = (uint64_t)(uintptr_t)&zero; a[3] = sizeof(zero);
+	svc_call("NtSetInformationThread", a, 4);
+
+	close_handle(anon_tok);
+	close_handle(base_tok);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -1534,6 +1656,7 @@ int main(void)
 	test_process_token_replace_and_handle_ioctl();
 	test_lowbox_anonymous_and_security_object();
 	test_lowbox_handle_pinning();
+	test_anonymous_pseudo_token_access_check();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);
