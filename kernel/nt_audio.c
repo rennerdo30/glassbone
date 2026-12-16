@@ -1140,6 +1140,24 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 			return gb_audio_validate_proposed_fmt(fbuf, min_t(u32, out_len, (u32)sizeof(fbuf)))
 			       ? STATUS_SUCCESS : STATUS_NO_MATCH;
 		}
+		/* KSPROPERTY_PIN_PROPOSEDATAFORMAT2 uses GET with the proposed
+		 * KSDATAFORMAT (+ optional KSMULTIPLE_ITEM attributes) embedded
+		 * directly after KSP_PIN in the input buffer and a 0-byte output. */
+		if (prop->Id == 15U &&
+		    in_len >= sizeof(*ksp) + sizeof(struct gb_ks_dataformat) + sizeof(struct gb_waveformatex)) {
+			const u8 *fbuf = in_buf + sizeof(*ksp);
+			u32 flen = in_len - (u32)sizeof(*ksp);
+
+			if (!gb_audio_validate_proposed_fmt(fbuf, flen))
+				return STATUS_NO_MATCH;
+			if (!out_len) {
+				*info = 0;
+				return STATUS_SUCCESS;
+			}
+			return gb_audio_copy_out(out_ptr, out_len, fbuf,
+						 min_t(u32, flen, (u32)sizeof(struct gb_ks_dataformat_wfext)),
+						 info);
+		}
 		{
 			struct gb_ks_dataformat_wfext fmt;
 
@@ -1656,6 +1674,19 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 			return gb_audio_copy_out(out_ptr, out_len, &v, sizeof(v), info);
 		}
 	}
+	case 22U: /* KSPROPERTY_AUDIO_CHANNEL_CONFIG */ {
+		u32 mask = 0x00000003U; /* KSAUDIO_SPEAKER_STEREO */
+
+		if (prop->Flags & KSPROPERTY_TYPE_SET) {
+			if (!out_ptr || out_len < sizeof(mask))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&mask, u64_to_user_ptr(out_ptr), sizeof(mask)))
+				return STATUS_ACCESS_VIOLATION;
+			*info = sizeof(mask);
+			return STATUS_SUCCESS;
+		}
+		return gb_audio_copy_out(out_ptr, out_len, &mask, sizeof(mask), info);
+	}
 	case 33U: /* KSPROPERTY_AUDIO_CPU_RESOURCES */ {
 		u32 res = 0U; /* KSAUDIO_CPU_RESOURCES_NOT_HOST_CPU */
 
@@ -1724,9 +1755,11 @@ NTSTATUS gb_audio_ioctl(struct gb_audio_handle *h, ACCESS_MASK grant,
 	u32 in_len = (u32)a[7];
 	u64 out_ptr = a[8];
 	u32 out_len = (u32)a[9];
-	u8 kbuf[512];
+	u8 sbuf[512];
+	u8 *kbuf = sbuf;
 	u32 copy_len;
 	const struct gb_ks_identifier *prop;
+	NTSTATUS st;
 
 	(void)grant;
 	*info = 0;
@@ -1740,29 +1773,46 @@ NTSTATUS gb_audio_ioctl(struct gb_audio_handle *h, ACCESS_MASK grant,
 	if (!in_ptr || in_len < sizeof(*prop))
 		return STATUS_INVALID_PARAMETER;
 
-	copy_len = min_t(u32, in_len, (u32)sizeof(kbuf));
-	if (copy_from_user(kbuf, u64_to_user_ptr(in_ptr), copy_len))
+	copy_len = min_t(u32, in_len, 4096U);
+	if (copy_len > sizeof(sbuf)) {
+		kbuf = kmalloc(copy_len, GFP_KERNEL);
+		if (!kbuf)
+			return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (copy_from_user(kbuf, u64_to_user_ptr(in_ptr), copy_len)) {
+		if (kbuf != sbuf)
+			kfree(kbuf);
 		return STATUS_ACCESS_VIOLATION;
+	}
 	prop = (const struct gb_ks_identifier *)kbuf;
 
 	if (gb_guid_eq(&prop->Set, &kspropset_general))
-		return gb_audio_prop_general(h, prop, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_pin))
-		return gb_audio_prop_pin(h, kbuf, copy_len, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_topology))
-		return gb_audio_prop_topology(h, kbuf, copy_len, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_jack))
-		return gb_audio_prop_jack(h, prop, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_connection))
-		return gb_audio_prop_connection(h, prop, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_rtaudio))
-		return gb_audio_prop_rtaudio(h, kbuf, copy_len, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_audio))
-		return gb_audio_prop_audio(h, prop, out_ptr, out_len, info);
-	if (gb_guid_eq(&prop->Set, &kspropset_sigproc))
-		return gb_audio_prop_sigproc(h, kbuf, copy_len, out_ptr, out_len, info);
+		st = gb_audio_prop_general(h, prop, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_pin))
+		st = gb_audio_prop_pin(h, kbuf, copy_len, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_topology))
+		st = gb_audio_prop_topology(h, kbuf, copy_len, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_jack))
+		st = gb_audio_prop_jack(h, prop, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_connection))
+		st = gb_audio_prop_connection(h, prop, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_rtaudio))
+		st = gb_audio_prop_rtaudio(h, kbuf, copy_len, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_audio))
+		st = gb_audio_prop_audio(h, prop, out_ptr, out_len, info);
+	else if (gb_guid_eq(&prop->Set, &kspropset_sigproc))
+		st = gb_audio_prop_sigproc(h, kbuf, copy_len, out_ptr, out_len, info);
+	else
+		st = STATUS_NOT_FOUND;
 
-	return STATUS_NOT_FOUND;
+	if (unlikely(gb_trace_session) && !NT_SUCCESS(st) &&
+	    st != STATUS_BUFFER_OVERFLOW && st != STATUS_BUFFER_TOO_SMALL)
+		pr_info_ratelimited("glassbone[session]: audio KS prop kind=%u set=%08x-%04x-%04x id=%u flags=0x%x in=%u out=%u -> 0x%08x\n",
+				    h->kind, prop->Set.Data1, prop->Set.Data2, prop->Set.Data3,
+				    prop->Id, prop->Flags, in_len, out_len, (u32)st);
+	if (kbuf != sbuf)
+		kfree(kbuf);
+	return st;
 }
 
 /* ---------------- Driver & PnP Registration ---------------- */
