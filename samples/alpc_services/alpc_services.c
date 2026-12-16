@@ -37,6 +37,7 @@
 #define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
 #define STATUS_PORT_DISCONNECTED    ((int32_t)0xC0000037)
+#define STATUS_PORT_CONNECTION_REFUSED ((int32_t)0xC0000041)
 #define STATUS_INVALID_SID          ((int32_t)0xC0000078)
 #define STATUS_REPLY_MISMATCH       ((int32_t)0xC000021F)
 #define STATUS_NO_TOKEN             ((int32_t)0xC000007C)
@@ -50,6 +51,9 @@
 #define ALPC_MSGFLG_SYNC_REQUEST    0x00020000U
 #define ALPC_ATTR_VIEW              0x40000000U
 #define ALPC_ATTR_CONTEXT           0x20000000U
+#define ALPC_ATTR_HANDLE            0x10000000U
+#define ALPC_ATTR_TOKEN             0x08000000U
+#define ALPC_HANDLEFLG_SAME_ACCESS  0x00010000U
 
 struct ustr {
 	uint16_t len;
@@ -102,6 +106,20 @@ struct ctx_attr {
 	uint32_t msg_id;
 	uint32_t cb_id;
 	uint32_t pad;
+};
+
+struct handle_attr {
+	uint32_t flags;
+	uint32_t pad;
+	uint64_t handle;
+	uint32_t obj_type;
+	uint32_t desired_access;
+};
+
+struct token_attr {
+	uint64_t token_id;
+	uint64_t auth_id;
+	uint64_t modified_id;
 };
 
 struct iosb {
@@ -1922,6 +1940,245 @@ int main(void)
 			close_handle(icomm);
 		if (ilisten)
 			close_handle(ilisten);
+	}
+
+	/* Handle + Token attributes across Connect/Accept/SendWaitReceive & refusal reply payload */
+	{
+		struct {
+			struct attr_hdr hdr;
+			struct ctx_attr ctx;
+			struct handle_attr ha;
+		} cli_out_attr, cli_in_attr, srv_acc_attr;
+		struct {
+			struct attr_hdr hdr;
+			struct ctx_attr ctx;
+			struct handle_attr ha;
+			struct token_attr tok;
+		} srv_recv_attr;
+		uint16_t hw[64];
+		struct ustr hus;
+		struct oattr hoa;
+		char hname[64];
+		uint64_t hlisten = 0, hcomm = 0, ev_s = 0;
+		int32_t s_cev = svc_lookup("NtCreateEvent");
+		int32_t s_sev = svc_lookup("NtSetEvent");
+		int32_t s_wait = svc_lookup("NtWaitForSingleObject");
+
+		snprintf(hname, sizeof(hname), "\\RPC Control\\gb_alpc_htok_%d", (int)getpid());
+		make_ustr(&hus, hw, hname);
+		memset(&hoa, 0, sizeof(hoa));
+		hoa.length = sizeof(hoa);
+		hoa.name = PTR(&hus);
+		uint64_t ca[11] = { PTR(&hlisten), PTR(&hoa), 0 };
+		CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && hlisten != 0,
+		      "create ALPC port for Handle/Token attr test");
+
+		uint64_t cea[11] = { PTR(&ev_s), 0x001F0003U, 0, 0, 0 };
+		CHECK(s_cev >= 0 && svc_call11(s_cev, cea) == STATUS_SUCCESS && ev_s != 0,
+		      "create server event for ALPC handle passing");
+
+		pid_t hpid = fork();
+		if (hpid == 0) {
+			uint64_t cport = 0, ev_c = 0;
+			uint8_t sreq[128], srep[128];
+			struct port_msg *qm = (struct port_msg *)sreq;
+			uint64_t rlen = sizeof(srep);
+			int64_t zto = 0;
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(10);
+			g_fd = cfd;
+
+			uint64_t eca[11] = { PTR(&ev_c), 0x001F0003U, 0, 0, 0 };
+			if (svc_call11(s_cev, eca) != STATUS_SUCCESS || !ev_c)
+				_exit(11);
+
+			memset(&cli_out_attr, 0, sizeof(cli_out_attr));
+			cli_out_attr.hdr.allocated = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE;
+			cli_out_attr.hdr.valid = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE;
+			cli_out_attr.ctx.msg_ctx = 0x55AAULL;
+			cli_out_attr.ha.flags = ALPC_HANDLEFLG_SAME_ACCESS;
+			cli_out_attr.ha.handle = ev_c;
+
+			memset(&cli_in_attr, 0, sizeof(cli_in_attr));
+			cli_in_attr.hdr.allocated = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE;
+
+			uint64_t cna[11] = { PTR(&cport), PTR(&hus), 0, 0, 0, 0, 0, 0,
+					     PTR(&cli_out_attr), PTR(&cli_in_attr), 0 };
+			if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
+				_exit(12);
+			if (!(cli_in_attr.hdr.valid & ALPC_ATTR_HANDLE) || !cli_in_attr.ha.handle)
+				_exit(13);
+			if (!(cli_in_attr.hdr.valid & ALPC_ATTR_CONTEXT) ||
+			    cli_in_attr.ctx.msg_ctx != 0x55AAULL)
+				_exit(14);
+			/* Server signaled our ev_c before accepting */
+			uint64_t wa[11] = { ev_c, 0, PTR(&zto) };
+			if (svc_call11(s_wait, wa) != STATUS_SUCCESS)
+				_exit(15);
+			/* Signal server's ev_s via the received handle */
+			uint64_t sa[11] = { cli_in_attr.ha.handle, 0 };
+			if (svc_call11(s_sev, sa) != STATUS_SUCCESS)
+				_exit(16);
+			close_handle(cli_in_attr.ha.handle);
+
+			/* Send a sync request with ev_c attached */
+			memset(sreq, 0, sizeof(sreq));
+			memset(srep, 0, sizeof(srep));
+			qm->data_len = 4;
+			qm->total_len = sizeof(*qm) + 4;
+			memcpy(sreq + sizeof(*qm), "HMSG", 4);
+			cli_out_attr.hdr.valid = ALPC_ATTR_HANDLE;
+			uint64_t swa[11] = { cport, ALPC_MSGFLG_SYNC_REQUEST, PTR(sreq),
+					     PTR(&cli_out_attr), PTR(srep), PTR(&rlen), 0, 0 };
+			if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+				_exit(17);
+
+			close_handle(cport);
+			close_handle(ev_c);
+			close(g_fd);
+			_exit(0);
+		}
+		if (hpid > 0) {
+			uint8_t msgbuf[128];
+			struct port_msg *m = (struct port_msg *)msgbuf;
+			uint64_t mlen = sizeof(msgbuf);
+			int64_t to = -20000000LL;
+			int64_t zto = 0;
+
+			memset(&srv_recv_attr, 0, sizeof(srv_recv_attr));
+			srv_recv_attr.hdr.allocated = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE |
+						      ALPC_ATTR_TOKEN;
+			uint64_t ra[11] = { hlisten, 0, 0, 0, PTR(msgbuf), PTR(&mlen),
+					    PTR(&srv_recv_attr), PTR(&to) };
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS,
+			      "receive connection request with Handle/Token attrs");
+			CHECK((srv_recv_attr.hdr.valid & (ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE |
+							  ALPC_ATTR_TOKEN)) ==
+			      (ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE | ALPC_ATTR_TOKEN),
+			      "connection request received CONTEXT|HANDLE|TOKEN valid mask");
+			CHECK(srv_recv_attr.ctx.msg_ctx == 0x55AAULL &&
+			      srv_recv_attr.ha.handle != 0 &&
+			      srv_recv_attr.tok.auth_id != 0 &&
+			      srv_recv_attr.tok.modified_id != 0,
+			      "connection request received valid handle & token LUIDs");
+			if (srv_recv_attr.ha.handle) {
+				uint64_t sa[11] = { srv_recv_attr.ha.handle, 0 };
+				CHECK(s_sev >= 0 && svc_call11(s_sev, sa) == STATUS_SUCCESS,
+				      "server signals client event received via ALPC_HANDLE_ATTR");
+				close_handle(srv_recv_attr.ha.handle);
+			}
+
+			memset(&srv_acc_attr, 0, sizeof(srv_acc_attr));
+			srv_acc_attr.hdr.allocated = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE;
+			srv_acc_attr.hdr.valid = ALPC_ATTR_HANDLE;
+			srv_acc_attr.ha.flags = ALPC_HANDLEFLG_SAME_ACCESS;
+			srv_acc_attr.ha.handle = ev_s;
+			uint64_t aa[11] = { PTR(&hcomm), hlisten, 0, 0, 0, 0xCAFE1234ULL,
+					    PTR(msgbuf), PTR(&srv_acc_attr), 1 };
+			CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && hcomm != 0,
+			      "accept connection passing server handle via ConnMsgAttrs");
+
+			/* Receive client's sync request */
+			mlen = sizeof(msgbuf);
+			memset(&srv_recv_attr, 0, sizeof(srv_recv_attr));
+			srv_recv_attr.hdr.allocated = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE |
+						      ALPC_ATTR_TOKEN;
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS,
+			      "receive sync request with Handle/Token attrs");
+			CHECK(srv_recv_attr.ctx.port_ctx == 0xCAFE1234ULL &&
+			      (srv_recv_attr.hdr.valid & (ALPC_ATTR_HANDLE | ALPC_ATTR_TOKEN)) ==
+			      (ALPC_ATTR_HANDLE | ALPC_ATTR_TOKEN) &&
+			      srv_recv_attr.ha.handle != 0,
+			      "sync request carries PortContext + Handle + Token attrs");
+			if (srv_recv_attr.ha.handle)
+				close_handle(srv_recv_attr.ha.handle);
+
+			/* Client signaled our ev_s before sending the sync request */
+			uint64_t wa[11] = { ev_s, 0, PTR(&zto) };
+			CHECK(s_wait >= 0 && svc_call11(s_wait, wa) == STATUS_SUCCESS,
+			      "server event signaled by client via InMessageAttributes handle");
+
+			/* Reply to client */
+			m->data_len = 4;
+			m->total_len = sizeof(*m) + 4;
+			uint64_t repa[11] = { hlisten, 0, PTR(msgbuf), 0, 0, 0, 0, 0 };
+			CHECK(svc_call11(s_swr, repa) == STATUS_SUCCESS,
+			      "reply to Handle/Token attr client");
+
+			int hwst = 0;
+			waitpid(hpid, &hwst, 0);
+			CHECK(WIFEXITED(hwst) && WEXITSTATUS(hwst) == 0,
+			      "Handle/Token attr client exited cleanly");
+		}
+
+		/* Refusal reply payload propagation */
+		pid_t rpid = fork();
+		if (rpid == 0) {
+			uint64_t cport = 0;
+			uint8_t cbuf[128];
+			struct port_msg *cm = (struct port_msg *)cbuf;
+			uint64_t clen = sizeof(cbuf);
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(20);
+			g_fd = cfd;
+
+			memset(cbuf, 0, sizeof(cbuf));
+			cm->data_len = 4;
+			cm->total_len = sizeof(*cm) + 4;
+			memcpy(cbuf + sizeof(*cm), "PING", 4);
+			uint64_t cna[11] = { PTR(&cport), PTR(&hus), 0, 0, 0, 0,
+					     PTR(cbuf), PTR(&clen), 0, 0, 0 };
+			int32_t cst = svc_call11(s_conn, cna);
+			if (cst != STATUS_PORT_CONNECTION_REFUSED)
+				_exit(21);
+			if (cm->data_len != 4 || memcmp(cbuf + sizeof(*cm), "NOPE", 4) != 0)
+				_exit(22);
+			close(g_fd);
+			_exit(0);
+		}
+		if (rpid > 0) {
+			uint8_t msgbuf[128];
+			struct port_msg *m = (struct port_msg *)msgbuf;
+			uint64_t mlen = sizeof(msgbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { hlisten, 0, 0, 0, PTR(msgbuf), PTR(&mlen), 0, PTR(&to) };
+
+			int32_t rst = STATUS_SUCCESS;
+			for (int tries = 0; tries < 4; tries++) {
+				mlen = sizeof(msgbuf);
+				rst = svc_call11(s_swr, ra);
+				if (rst != STATUS_SUCCESS || (m->type & 0xFF) == 10 /* LPC_CONNECTION_REQUEST */)
+					break;
+			}
+			CHECK(rst == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "receive connection request for refusal payload test");
+			m->data_len = 4;
+			m->total_len = sizeof(*m) + 4;
+			memcpy(msgbuf + sizeof(*m), "NOPE", 4);
+			uint64_t aa[11] = { 0, hlisten, 0, 0, 0, 0, PTR(msgbuf), 0, 0 };
+			CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS,
+			      "refuse connection with 4-byte reply payload");
+			int rwst = 0;
+			waitpid(rpid, &rwst, 0);
+			CHECK(WIFEXITED(rwst) && WEXITSTATUS(rwst) == 0,
+			      "refused client received STATUS_PORT_CONNECTION_REFUSED + payload");
+		}
+		if (ev_s)
+			close_handle(ev_s);
+		if (hcomm)
+			close_handle(hcomm);
+		if (hlisten)
+			close_handle(hlisten);
 	}
 
 	close(g_fd);
