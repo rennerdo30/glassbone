@@ -65,6 +65,7 @@
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_input.h"
+#include "nt_audio.h"
 #include "nt_wddm.h"
 #include "nt_services.h"
 #include "nt_system_info.h"
@@ -12522,7 +12523,67 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 					(u32)st, *out_handle);
 			return st;
 		}
-		gb_ob_dereference(root_obj);
+		if (!obj_attr->ObjectName || obj_attr->ObjectName->Length == 0 ||
+		    !obj_attr->ObjectName->Buffer) {
+			st = nt_ObOpenObjectByPointer(root_obj, obj_attr->Attributes, access_state,
+						      desired_access, obj_type, access_mode,
+						      out_handle);
+			gb_ob_dereference(root_obj);
+			return st;
+		}
+		{
+			WCHAR *comp_buf = kmalloc_array(512, sizeof(WCHAR), GFP_KERNEL);
+			UNICODE_STRING root_us, full_us;
+			size_t nchars = obj_attr->ObjectName->Length / sizeof(WCHAR);
+
+			if (!comp_buf) {
+				gb_ob_dereference(root_obj);
+				return STATUS_INSUFFICIENT_RESOURCES;
+			}
+			memset(&root_us, 0, sizeof(root_us));
+			memset(&full_us, 0, sizeof(full_us));
+			if (NT_SUCCESS(gb_ob_query_name(root_obj, &root_us, comp_buf, 256))) {
+				size_t rchars = root_us.Length / sizeof(WCHAR);
+				const WCHAR *rel = obj_attr->ObjectName->Buffer;
+				bool need_sep = rchars > 0 && comp_buf[rchars - 1] != '\\' &&
+						rel[0] != '\\';
+				bool skip_lead = rchars > 0 && comp_buf[rchars - 1] == '\\' &&
+						 rel[0] == '\\';
+				size_t rel_off = skip_lead ? 1 : 0;
+				size_t copy_n = nchars - rel_off;
+
+				if (rchars + (need_sep ? 1 : 0) + copy_n < 512) {
+					if (need_sep)
+						comp_buf[rchars++] = '\\';
+					if (copy_n > 0) {
+						memcpy(comp_buf + rchars, rel + rel_off,
+						       copy_n * sizeof(WCHAR));
+						rchars += copy_n;
+					}
+					comp_buf[rchars] = 0;
+					full_us.Buffer = comp_buf;
+					full_us.Length = (USHORT)(rchars * sizeof(WCHAR));
+					full_us.MaximumLength = (USHORT)((rchars + 1) * sizeof(WCHAR));
+				}
+			}
+			gb_ob_dereference(root_obj);
+			if (full_us.Length > 0) {
+				st = nt_ObReferenceObjectByName(&full_us, obj_attr->Attributes,
+								access_state, desired_access,
+								obj_type, access_mode, parse_ctx,
+								&obj);
+				kfree(comp_buf);
+				if (!NT_SUCCESS(st))
+					return st;
+				st = nt_ObOpenObjectByPointer(obj, obj_attr->Attributes,
+							      access_state, desired_access,
+							      obj_type, access_mode, out_handle);
+				if (gb_ob_is_object(obj))
+					gb_ob_dereference(obj);
+				return st;
+			}
+			kfree(comp_buf);
+		}
 	}
 
 	if (!obj_attr->ObjectName)
@@ -15507,6 +15568,8 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	case 0: /* DevicePropertyDeviceDescription */
 		if (gb_wddm_is_gpu_pdo(dev))
 			str = "Glassbone VirtIO-GPU";
+		else if (gb_audio_is_device(dev))
+			str = "Glassbone Audio Speakers";
 		else if (gb_input_device_kind(dev) == 1)
 			str = "HID-compliant mouse";
 		else if (gb_input_device_kind(dev) == 2)
@@ -15524,6 +15587,8 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		if (gb_wddm_is_gpu_pdo(dev)) {
 			strscpy(ascii, "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01",
 				sizeof(ascii));
+		} else if (gb_audio_is_device(dev)) {
+			strscpy(ascii, "ROOT\\GBAUDIO", sizeof(ascii));
 		} else if (gb_input_device_kind(dev) == 1) {
 			strscpy(ascii, "ROOT\\GLASSBONE_MOU", sizeof(ascii));
 		} else if (gb_input_device_kind(dev) == 2) {
@@ -15542,7 +15607,9 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		break;
 	}
 	case 5: /* DevicePropertyClassName */
-		if (gb_input_device_kind(dev) == 1)
+		if (gb_audio_is_device(dev))
+			str = "MEDIA";
+		else if (gb_input_device_kind(dev) == 1)
 			str = "Mouse";
 		else if (gb_input_device_kind(dev) == 2)
 			str = "Keyboard";
@@ -15550,7 +15617,9 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)) ? "Monitor" : "Display";
 		break;
 	case 6: /* DevicePropertyClassGuid */
-		if (gb_input_device_kind(dev) == 1)
+		if (gb_audio_is_device(dev))
+			str = "{4d36e96c-e325-11ce-bfc1-08002be10318}";
+		else if (gb_input_device_kind(dev) == 1)
 			str = "{4d36e96f-e325-11ce-bfc1-08002be10318}";
 		else if (gb_input_device_kind(dev) == 2)
 			str = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
@@ -15560,7 +15629,9 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 				: "{4d36e968-e325-11ce-bfc1-08002be10318}";
 		break;
 	case 7: /* DevicePropertyDriverKeyName */
-		if (gb_input_device_kind(dev) == 1) {
+		if (gb_audio_is_device(dev)) {
+			str = "{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000";
+		} else if (gb_input_device_kind(dev) == 1) {
 			str = "{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000";
 		} else if (gb_input_device_kind(dev) == 2) {
 			str = "{4d36e96b-e325-11ce-bfc1-08002be10318}\\0000";
@@ -15574,11 +15645,13 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		}
 		break;
 	case 8: /* DevicePropertyManufacturer */
-		str = gb_wddm_is_gpu_pdo(dev) ? "Glassbone" : "Microsoft";
+		str = (gb_wddm_is_gpu_pdo(dev) || gb_audio_is_device(dev)) ? "Glassbone" : "Microsoft";
 		break;
 	case 11: /* DevicePropertyPhysicalDeviceObjectName */
 		if (gb_wddm_is_gpu_pdo(dev)) {
 			str = "\\Device\\NTPNP_PCI0000";
+		} else if (gb_audio_is_device(dev)) {
+			str = "\\Device\\GbAudio";
 		} else if (gb_input_device_kind(dev) == 1) {
 			str = "\\Device\\PointerClass0";
 		} else if (gb_input_device_kind(dev) == 2) {
@@ -15880,7 +15953,12 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 	 * Separate child-PDO (e.g. monitor) keys from display-adapter keys so
 	 * driver/device parameters never collide.
 	 */
-	if (gb_input_device_kind(dev) == 1) {
+	if (gb_audio_is_device(dev)) {
+		if (key_type & 2)
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000";
+		else
+			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GBAUDIO\\0001\\Device Parameters";
+	} else if (gb_input_device_kind(dev) == 1) {
 		if (key_type & 2)
 			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000";
 		else

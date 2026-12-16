@@ -28,6 +28,7 @@
 #include "nt_file.h"
 #include "driver_host.h"
 #include "nt_afd.h"
+#include "nt_audio.h"
 #include "nt_cmnotify.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
@@ -79,6 +80,7 @@
 #define GB_FILE_DEV_CMAPI             1U
 #define GB_FILE_DEV_CMNOTIFY          2U
 #define GB_FILE_DEV_AFD               3U
+#define GB_FILE_DEV_AUDIO             4U
 #define GB_AFD_ENDPOINT "\\Device\\Afd\\Endpoint"
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 
@@ -162,6 +164,7 @@ struct gb_file {
 	u8 dev_kind;                      /* GB_FILE_DEV_* for kernel-builtin devices */
 	struct gb_afd *afd;
 	struct gb_cmnotify *cmnotify;
+	struct gb_audio_handle *audio;
 	PVOID iocp_obj;                   /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
 	struct gb_dir_ent *dir_entries;
@@ -788,6 +791,10 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	if (handle_count <= 1) {
 		gb_afd_close(f->afd);
 		gb_cmnotify_close(f->cmnotify);
+		if (f->audio) {
+			gb_audio_close(f->audio);
+			f->audio = NULL;
+		}
 	}
 	if (handle_count <= 1 && f->delete_on_close && f->linux_path)
 		(void)gb_vfs_unlink_or_rmdir(f->linux_path);
@@ -804,6 +811,10 @@ static void gb_file_delete(PVOID obj)
 	gb_file_free_dir_cache(f);
 	gb_afd_free(f->afd);
 	gb_cmnotify_free(f->cmnotify);
+	if (f->audio) {
+		gb_audio_close(f->audio);
+		f->audio = NULL;
+	}
 	if (f->iocp_obj) {
 		gb_ob_dereference(f->iocp_obj);
 		f->iocp_obj = NULL;
@@ -947,8 +958,8 @@ static bool gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)
 	return !copy_to_user((void __user *)(uintptr_t)iosb_ptr, &iosb, sizeof(iosb));
 }
 
-static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, size_t cap,
-				 ULONG *out_attrs)
+static bool gb_file_read_oa_user_raw(u64 oa_ptr, HANDLE *out_root, char *out_name, size_t cap,
+				     ULONG *out_attrs, u8 **out_raw_bytes, size_t *out_raw_len)
 {
 	OBJECT_ATTRIBUTES oa;
 	UNICODE_STRING us;
@@ -959,6 +970,10 @@ static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, s
 	out_name[0] = '\0';
 	if (out_attrs)
 		*out_attrs = 0;
+	if (out_raw_bytes)
+		*out_raw_bytes = NULL;
+	if (out_raw_len)
+		*out_raw_len = 0;
 	if (!oa_ptr)
 		return false;
 	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
@@ -972,14 +987,39 @@ static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, s
 		return false;
 	if (us.Length == 0 || !us.Buffer)
 		return true;
+	if (out_raw_bytes && out_raw_len && us.Length <= 4096U) {
+		u8 *raw = kmalloc(us.Length, GFP_KERNEL);
+
+		if (!raw)
+			return false;
+		if (copy_from_user(raw, (const void __user *)us.Buffer, us.Length)) {
+			kfree(raw);
+			return false;
+		}
+		*out_raw_bytes = raw;
+		*out_raw_len = us.Length;
+	}
 	nchars = us.Length / sizeof(WCHAR);
 	if (nchars >= cap)
 		nchars = cap - 1;
 	wbuf = kmalloc_array(nchars, sizeof(WCHAR), GFP_KERNEL);
-	if (!wbuf)
+	if (!wbuf) {
+		if (out_raw_bytes && *out_raw_bytes) {
+			kfree(*out_raw_bytes);
+			*out_raw_bytes = NULL;
+			if (out_raw_len)
+				*out_raw_len = 0;
+		}
 		return false;
+	}
 	if (copy_from_user(wbuf, (const void __user *)us.Buffer, nchars * sizeof(WCHAR))) {
 		kfree(wbuf);
+		if (out_raw_bytes && *out_raw_bytes) {
+			kfree(*out_raw_bytes);
+			*out_raw_bytes = NULL;
+			if (out_raw_len)
+				*out_raw_len = 0;
+		}
 		return false;
 	}
 	for (i = 0; i < nchars; i++)
@@ -989,9 +1029,16 @@ static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, s
 	return true;
 }
 
+static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, size_t cap,
+				 ULONG *out_attrs)
+{
+	return gb_file_read_oa_user_raw(oa_ptr, out_root, out_name, cap, out_attrs, NULL, NULL);
+}
+
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG create_disp,
 				    ULONG create_opts, u64 ea, u32 ea_len,
+				    const u8 *raw_bytes, size_t raw_len,
 				    HANDLE *out_handle, u64 *out_info)
 {
 	char *raw_linux = NULL, *resolved = NULL, *nt_full = NULL;
@@ -1019,17 +1066,36 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 	}
 
 	/* Built-in devices with real File handles. */
-	if (!root_h && nt_raw) {
+	if (nt_raw) {
 		u8 dk = GB_FILE_DEV_NONE;
+		PVOID parent_obj = NULL;
+		struct gb_audio_handle *audio_parent = NULL;
 
-		if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
-		    strcasecmp(nt_raw, "\\Device\\DeviceApi") == 0)
-			dk = GB_FILE_DEV_CMAPI;
-		else if (!strcasecmp(nt_raw, GB_CMNOTIFY_PATH))
-			dk = GB_FILE_DEV_CMNOTIFY;
-		else if (!strcasecmp(nt_raw, GB_AFD_ENDPOINT) ||
-			 !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER))
-			dk = GB_FILE_DEV_AFD;
+		if (!root_h) {
+			if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
+			    strcasecmp(nt_raw, "\\Device\\DeviceApi") == 0)
+				dk = GB_FILE_DEV_CMAPI;
+			else if (!strcasecmp(nt_raw, GB_CMNOTIFY_PATH))
+				dk = GB_FILE_DEV_CMNOTIFY;
+			else if (!strcasecmp(nt_raw, GB_AFD_ENDPOINT) ||
+				 !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER))
+				dk = GB_FILE_DEV_AFD;
+			else if (gb_audio_match_path(nt_raw, NULL))
+				dk = GB_FILE_DEV_AUDIO;
+		} else if (gb_audio_is_pin_subpath(nt_raw)) {
+			if (NT_SUCCESS(gb_ob_reference_by_handle(root_h, gb_io_file_object_type,
+								 &parent_obj, NULL))) {
+				struct gb_file *pf = parent_obj;
+
+				if (pf->audio) {
+					audio_parent = pf->audio;
+					dk = GB_FILE_DEV_AUDIO;
+				} else {
+					gb_ob_dereference(parent_obj);
+					parent_obj = NULL;
+				}
+			}
+		}
 		if (dk != GB_FILE_DEV_NONE) {
 			size_t body_size = sizeof(*f);
 
@@ -1038,8 +1104,11 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			st = gb_ob_create_object(gb_io_file_object_type, NULL,
 						 oa_attrs & GB_OBJ_INHERIT, NULL,
 						 body_size, &obj);
-			if (!NT_SUCCESS(st))
+			if (!NT_SUCCESS(st)) {
+				if (parent_obj)
+					gb_ob_dereference(parent_obj);
 				goto out_free;
+			}
 			f = obj;
 			mutex_init(&f->io_lock);
 			f->fo.type = 5;
@@ -1107,6 +1176,15 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				}
 				if (!NT_SUCCESS(st))
 					goto device_fail;
+			} else if (dk == GB_FILE_DEV_AUDIO) {
+				st = gb_audio_open(&f->audio, audio_parent, nt_raw,
+						   raw_bytes, raw_len);
+				if (parent_obj) {
+					gb_ob_dereference(parent_obj);
+					parent_obj = NULL;
+				}
+				if (!NT_SUCCESS(st))
+					goto device_fail;
 			}
 			f->mode = create_opts & 0x30U;
 			f->sync_io = (create_opts & (GB_FILE_SYNCHRONOUS_IO_ALERT |
@@ -1115,6 +1193,8 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 						 oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE),
 						 &h);
 device_fail:
+			if (parent_obj)
+				gb_ob_dereference(parent_obj);
 			gb_ob_dereference(obj);
 			if (!NT_SUCCESS(st))
 				goto out_free;
@@ -1813,7 +1893,9 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 
 	st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
 				 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
-				 desired_access, create_disp, create_opts, 0, 0, &h, &info);
+				 desired_access, create_disp, create_opts, 0, 0,
+				 (const u8 *)obj_attr->ObjectName->Buffer,
+				 obj_attr->ObjectName->Length, &h, &info);
 	if (iosb) {
 		iosb->Status = st;
 		iosb->Information = NT_SUCCESS(st) ? (ULONG_PTR)info : 0;
@@ -1994,15 +2076,19 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	u64 hval;
 	NTSTATUS st;
 	bool device;
+	u8 *raw_bytes = NULL;
+	size_t raw_len = 0;
 
 	if (!out_h_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (!gb_file_read_oa_user(oa_ptr, &root_h, nt_name, sizeof(nt_name), &oa_attrs))
+	if (!gb_file_read_oa_user_raw(oa_ptr, &root_h, nt_name, sizeof(nt_name), &oa_attrs,
+				      &raw_bytes, &raw_len))
 		return STATUS_ACCESS_VIOLATION;
 
 	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired,
 				 create_disp, create_opts, is_create ? a[9] : 0,
-				 is_create ? (u32)a[10] : 0, &h, &info);
+				 is_create ? (u32)a[10] : 0, raw_bytes, raw_len, &h, &info);
+	kfree(raw_bytes);
 	if (!NT_SUCCESS(st)) {
 		if (st != STATUS_NOT_IMPLEMENTED)
 			gb_file_write_iosb_user(iosb_ptr, st, 0);
@@ -2728,7 +2814,9 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		gb_ob_dereference(obj);
 		return st;
 	}
-	if (f->dev_kind == GB_FILE_DEV_CMAPI) {
+	if (f->audio) {
+		st = gb_audio_ioctl(f->audio, grant, a, &info);
+	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
 		if (ioctl_code == GB_IOCTL_DEVAPI_GET_IFACE_LIST &&
 		    in_ptr && in_len >= 0x28U && out_ptr && out_len >= 0x14U) {
 			u8 req[0x28];

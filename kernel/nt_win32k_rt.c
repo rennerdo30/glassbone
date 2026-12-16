@@ -350,6 +350,19 @@ static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 			pr_info("glassbone: W32 ThreadCallout(init, tid=%u) -> 0x%08x (w32t=%px)\n",
 				(u32)(uintptr_t)gb_ps_thread_id(thr), (u32)st,
 				READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)));
+		if (unlikely(gb_trace_session) && NT_SUCCESS(st)) {
+			u64 teb = READ_ONCE(*(u64 *)gb_ps_field(thr, gb_ps_layout.kthread_teb));
+			u64 pdesk = 0, delta = 0;
+
+			if (teb >= 0x10000ULL && teb + 0x830ULL < TASK_SIZE_MAX) {
+				(void)get_user(pdesk, (u64 __user *)(uintptr_t)(teb + 0x820ULL));
+				(void)get_user(delta, (u64 __user *)(uintptr_t)(teb + 0x828ULL));
+			}
+			pr_info_ratelimited("glassbone[session]: ThreadCallout pid=%u tid=%u pDeskInfo=%#llx ulClientDelta=%#llx\n",
+					    (u32)(uintptr_t)gb_ps_process_id(proc),
+					    (u32)(uintptr_t)gb_ps_thread_id(thr),
+					    (unsigned long long)pdesk, (unsigned long long)delta);
+		}
 		if (!NT_SUCCESS(st))
 			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
 	}

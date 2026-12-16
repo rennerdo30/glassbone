@@ -43,6 +43,20 @@
 #define DXGK_INTERRUPT_DMA_PREEMPTED        2U
 #define DXGK_INTERRUPT_DMA_FAULTED          4U
 
+/* D3DKMDT_GDISURFACETYPE (d3dkmdt.h) */
+#define D3DKMDT_GDISURFACE_TEXTURE                              1U
+#define D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE                   2U
+#define D3DKMDT_GDISURFACE_STAGING                              3U
+#define D3DKMDT_GDISURFACE_LOOKUPTABLE                          4U
+#define D3DKMDT_GDISURFACE_EXISTINGSYSMEM                       5U
+#define D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE                   6U
+#define D3DKMDT_GDISURFACE_TEXTURE_CROSSADAPTER                 7U
+#define D3DKMDT_GDISURFACE_TEXTURE_STAGING_CPUVISIBLE_XADAPTER  8U
+
+/* Private flags stored in priv[6] of GBAL standard-allocation descriptors. */
+#define GB_WDDM_ALLOC_FLAG_EXISTING_SYSMEM                      0x00000001U
+#define GB_WDDM_ALLOC_FLAG_NON_BGRA32                           0x00000002U
+
 /* DXGK_STANDARD_ALLOCATION_TYPE (d3dkmddi.h) */
 #define D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE 1U
 #define D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE        2U
@@ -114,10 +128,16 @@ struct gb_wddm_adapter {
 	struct mutex            paging;
 	wait_queue_head_t       idle;
 	struct list_head        allocs;
+	struct list_head        resources;
 	u32                     last_fence;
 	u64                     next_alloc_id;
 	u64                     copies, faults;
 	bool                    started;
+};
+
+struct gb_wddm_resource {
+	struct list_head link;
+	u64 id;
 };
 
 struct gb_wddm_device {
@@ -145,6 +165,9 @@ struct gb_wddm_alloc {
 	u32 format;
 	u32 users;
 	size_t aperture_page;
+	size_t mapped_pages;
+	bool existing_sysmem;
+	bool blittable;
 };
 
 static DEFINE_MUTEX(gb_wddm_mutex);
@@ -414,6 +437,7 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 
 	spin_lock_init(&adp->lock);
 	INIT_LIST_HEAD(&adp->allocs);
+	INIT_LIST_HEAD(&adp->resources);
 	mutex_init(&adp->paging);
 	init_waitqueue_head(&adp->idle);
 	adp->pdo = pdo;
@@ -471,6 +495,7 @@ static NTSTATUS NTAPI gb_ddi_stop_device(PVOID miniport_ctx)
 static void gb_wddm_free_adapter(struct gb_wddm_adapter *adp)
 {
 	struct gb_wddm_alloc *al, *next;
+	struct gb_wddm_resource *res, *rnext;
 
 	if (!adp)
 		return;
@@ -479,6 +504,10 @@ static void gb_wddm_free_adapter(struct gb_wddm_adapter *adp)
 		list_del(&al->link);
 		wait_event(adp->idle, !READ_ONCE(al->users));
 		kfree(al);
+	}
+	list_for_each_entry_safe(res, rnext, &adp->resources, link) {
+		list_del(&res->link);
+		kfree(res);
 	}
 	kfree(adp);
 }
@@ -581,21 +610,33 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		 * +0x48 DXGK_GPUENGINETOPOLOGY GpuEngineTopology (NbAsymetricProcessingNodes)
 		 * +0x150 DXGK_WDDMVERSION WDDMVersion
 		 */
-		*(u64 *)(out + 0x00) = ~0ULL;          /* HighestAcceptableAddress */
-		*(u32 *)(out + 0x08) = 256U;           /* MaxAllocationListSlotId */
-		*(u64 *)(out + 0x10) = 0x10000000ULL;  /* ApertureSegmentCommitLimit (256 MiB) */
-		*(u32 *)(out + 0x18) = 64U;            /* MaxPointerWidth */
-		*(u32 *)(out + 0x1C) = 64U;            /* MaxPointerHeight */
-		*(u32 *)(out + 0x34) = 0x0000C003U;    /* PresentationCaps */
-		*(u32 *)(out + 0x3C) = 0;              /* Render-only, no MMIO flips */
-		*(u32 *)(out + 0x40) = 0x00000001U;    /* SchedulingCaps: MultiEngineAware */
-		*(u32 *)(out + 0x44) = 0x00000000U;    /* MemoryManagementCaps */
-		*(u32 *)(out + 0x4C) = 1U;             /* GpuEngineTopology.NbAsymetricProcessingNodes (+0x4C on Win11 x64!) */
+		*(u64 *)(out + 0x00) = ~0ULL;                  /* HighestAcceptableAddress */
+		*(u32 *)(out + 0x08) = 256U;                   /* MaxAllocationListSlotId */
+		*(u64 *)(out + 0x10) = GB_WDDM_SEGMENT_BYTES;  /* ApertureSegmentCommitLimit (1 GiB, matches seg 1) */
+		*(u32 *)(out + 0x18) = 64U;                    /* MaxPointerWidth */
+		*(u32 *)(out + 0x1C) = 64U;                    /* MaxPointerHeight */
+		*(u32 *)(out + 0x34) = 0x0000C003U;            /* PresentationCaps */
+		*(u32 *)(out + 0x3C) = 0;                      /* Render-only, no MMIO flips */
+		*(u32 *)(out + 0x40) = 0x00000001U;            /* SchedulingCaps: MultiEngineAware */
+		*(u32 *)(out + 0x44) = 0x00000001U;            /* MemoryManagementCaps: OutOfOrderLock */
+		*(u32 *)(out + 0x4C) = 1U;                     /* GpuEngineTopology.NbAsymetricProcessingNodes (+0x4C on Win11 x64!) */
 		*(u32 *)(out + 0x150) = DXGKDDI_WDDMv1_2;
 		if (out_sz >= 0x158)
 			*(u32 *)(out + 0x154) = 0x00000001U;
 		pr_info("glassbone: gbwddm: QueryAdapterInfo(DRIVERCAPS, sz=0x%x) -> STATUS_SUCCESS\n",
 			out_sz);
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_ADAPTERREGISTRYINFO) {
+		/* DXGK_ADAPTER_REGISTRY_INFO: 4 x WCHAR[MAX_PATH(260)] = 0x820 bytes */
+		if (!out || out_sz < 0x820U)
+			return STATUS_BUFFER_TOO_SMALL;
+		memset(out, 0, 0x820U);
+		gb_ascii_to_utf16("Glassbone VirtIO-GPU", (WCHAR *)(out + 0x000), 259);
+		gb_ascii_to_utf16("Glassbone WDDM 1.2", (WCHAR *)(out + 0x208), 259);
+		gb_ascii_to_utf16("Internal", (WCHAR *)(out + 0x410), 259);
+		gb_ascii_to_utf16("VirtIO 1.0 GPU", (WCHAR *)(out + 0x618), 259);
 		return STATUS_SUCCESS;
 	}
 
@@ -750,10 +791,38 @@ static NTSTATUS NTAPI gb_ddi_destroy_context(PVOID h_context)
 	return STATUS_SUCCESS;
 }
 
+static u32 gb_wddm_format_bpp(u32 fmt)
+{
+	switch (fmt) {
+	case 21U:  /* D3DDDIFMT_A8R8G8B8 */
+	case 22U:  /* D3DDDIFMT_X8R8G8B8 */
+	case 31U:  /* D3DDDIFMT_A2B10G10R10 */
+	case 32U:  /* D3DDDIFMT_A8B8G8R8 */
+	case 33U:  /* D3DDDIFMT_X8B8G8R8 */
+	case 35U:  /* D3DDDIFMT_A2R10G10B10 */
+		return 4U;
+	case 23U:  /* D3DDDIFMT_R5G6B5 */
+	case 24U:  /* D3DDDIFMT_X1R5G5B5 */
+	case 25U:  /* D3DDDIFMT_A1R5G5B5 */
+	case 26U:  /* D3DDDIFMT_A4R4G4B4 */
+		return 2U;
+	case 28U:  /* D3DDDIFMT_A8 */
+	case 41U:  /* D3DDDIFMT_P8 */
+	case 50U:  /* D3DDDIFMT_L8 */
+		return 1U;
+	case 113U: /* D3DDDIFMT_A16B16G16R16F */
+		return 8U;
+	default:
+		return 0U;
+	}
+}
+
 static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_ptr)
 {
 	u8 *arg = p_arg_ptr, *data;
-	u32 type, *priv, width, height, pitch, format = 21U;
+	u32 type, *priv, width, height, pitch, format = 21U, bpp = 4U;
+	u32 gdi_type = 0, alloc_flags = 0;
+	u64 total_bytes;
 	void *resource;
 
 	if (!miniport_ctx || !arg)
@@ -763,8 +832,10 @@ static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_
 	priv = *(u32 **)(arg + 0x10);
 	resource = *(void **)(arg + 0x20);
 	if (type < D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE ||
-	    type > D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+	    type > D3DKMDT_STANDARDALLOCATION_GDISURFACE) {
+		pr_warn_ratelimited("glassbone: gbwddm: GetStdAlloc unsupported type=%u\n", type);
 		return STATUS_NOT_SUPPORTED;
+	}
 	if (!priv) {
 		*(u32 *)(arg + 0x18) = 32U;
 		*(u32 *)(arg + 0x28) = 16U;
@@ -776,27 +847,85 @@ static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_
 
 	width = *(u32 *)data;
 	height = *(u32 *)(data + 4);
-	if (!width || width > GB_WDDM_MAX_DIMENSION || !height || height > GB_WDDM_MAX_DIMENSION)
-		return STATUS_INVALID_PARAMETER;
-	if (type != D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
+	if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+		gdi_type = *(u32 *)(data + 0x0c);
+
+	/* Per WDK D3DKMDT_GDISURFACE_EXISTINGSYSMEM: Width carries the byte size
+	 * of the pre-existing system memory buffer (can exceed 16384), Height is 1,
+	 * and Format may be D3DDDIFMT_UNKNOWN (0). */
+	if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
+	    gdi_type == D3DKMDT_GDISURFACE_EXISTINGSYSMEM) {
 		format = *(u32 *)(data + 8);
-	if (format != 21U && format != 22U) /* A8R8G8B8, X8R8G8B8 */
-		return STATUS_NOT_SUPPORTED;
-	pitch = width * 4U;
-	if (type == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
-		*(u32 *)(data + 0x08) = pitch;
-	else if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE)
-		*(u32 *)(data + 0x0c) = pitch;
-	else if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+		if (!width || !height || width > GB_WDDM_SEGMENT_BYTES ||
+		    height > GB_WDDM_MAX_DIMENSION) {
+			pr_warn_ratelimited("glassbone: gbwddm: GetStdAlloc ExistingSysMem bad dim %ux%u fmt=%u\n",
+					    width, height, format);
+			return STATUS_INVALID_PARAMETER;
+		}
+		if (format == 0U) {
+			bpp = 1U;
+			pitch = width;
+		} else {
+			bpp = gb_wddm_format_bpp(format);
+			if (!bpp) {
+				pr_warn_ratelimited("glassbone: gbwddm: GetStdAlloc ExistingSysMem bad fmt=%u\n",
+						    format);
+				return STATUS_NOT_SUPPORTED;
+			}
+			if ((u64)width * bpp > GB_WDDM_SEGMENT_BYTES)
+				return STATUS_INVALID_PARAMETER;
+			pitch = ALIGN(width * bpp, 4U);
+		}
+		total_bytes = (u64)pitch * height;
+		if (!total_bytes || total_bytes > GB_WDDM_SEGMENT_BYTES)
+			return STATUS_INVALID_PARAMETER;
+		alloc_flags = GB_WDDM_ALLOC_FLAG_EXISTING_SYSMEM;
+		if (format != 21U && format != 22U)
+			alloc_flags |= GB_WDDM_ALLOC_FLAG_NON_BGRA32;
 		*(u32 *)(data + 0x14) = pitch;
+	} else {
+		if (!width || width > GB_WDDM_MAX_DIMENSION ||
+		    !height || height > GB_WDDM_MAX_DIMENSION) {
+			pr_warn_ratelimited("glassbone: gbwddm: GetStdAlloc bad dim type=%u %ux%u\n",
+					    type, width, height);
+			return STATUS_INVALID_PARAMETER;
+		}
+		if (type != D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
+			format = *(u32 *)(data + 8);
+		if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
+		    gdi_type == D3DKMDT_GDISURFACE_LOOKUPTABLE && format == 0U) {
+			bpp = 1U;
+		} else {
+			bpp = gb_wddm_format_bpp(format);
+			if (!bpp) {
+				pr_warn_ratelimited("glassbone: gbwddm: GetStdAlloc unsupported type=%u gdi=%u fmt=%u %ux%u\n",
+						    type, gdi_type, format, width, height);
+				return STATUS_NOT_SUPPORTED;
+			}
+		}
+		pitch = ALIGN(width * bpp, 4U);
+		total_bytes = (u64)pitch * height;
+		if (!total_bytes || total_bytes > GB_WDDM_SEGMENT_BYTES)
+			return STATUS_INVALID_PARAMETER;
+		if (format != 21U && format != 22U)
+			alloc_flags |= GB_WDDM_ALLOC_FLAG_NON_BGRA32;
+		if (type == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
+			*(u32 *)(data + 0x08) = pitch;
+		else if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE)
+			*(u32 *)(data + 0x0c) = pitch;
+		else if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE)
+			*(u32 *)(data + 0x14) = pitch;
+	}
 
 	memset(priv, 0, 32);
 	priv[0] = GB_WDDM_ALLOC_MAGIC;
-	priv[1] = pitch * height;
+	priv[1] = (u32)total_bytes;
 	priv[2] = width;
 	priv[3] = height;
 	priv[4] = pitch;
 	priv[5] = format;
+	priv[6] = alloc_flags;
+	priv[7] = gdi_type;
 	if (resource)
 		memset(resource, 0, 16);
 	return STATUS_SUCCESS;
@@ -816,12 +945,24 @@ static struct gb_wddm_alloc *gb_wddm_find_locked(struct gb_wddm_adapter *adp,
 	return NULL;
 }
 
+static struct gb_wddm_resource *gb_wddm_find_res_locked(struct gb_wddm_adapter *adp,
+							PVOID handle)
+{
+	struct gb_wddm_resource *res;
+
+	list_for_each_entry(res, &adp->resources, link)
+		if (res == handle)
+			return res;
+	return NULL;
+}
+
 static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_create_ptr)
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
 	struct gb_wddm_alloc *pending[64];
+	struct gb_wddm_resource *new_res = NULL;
 	u8 *arg = p_create_ptr, *infos;
-	u32 count, i;
+	u32 count, create_flags, i;
 	unsigned long flags;
 	NTSTATUS status;
 
@@ -829,8 +970,17 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		return STATUS_INVALID_PARAMETER;
 	count = *(u32 *)(arg + 0x0c);
 	infos = *(u8 **)(arg + 0x10);
+	create_flags = *(u32 *)(arg + 0x20);
 	if (!infos || !count || count > ARRAY_SIZE(pending))
 		return STATUS_INVALID_PARAMETER;
+
+	/* DXGKARG_CREATEALLOCATION.Flags.Resource (bit 0): allocate a KMD resource
+	 * handle when dxgkrnl creates a new shared/D3D11 resource container. */
+	if ((create_flags & 1U) && !*(PVOID *)(arg + 0x18)) {
+		new_res = kzalloc(sizeof(*new_res), GFP_KERNEL);
+		if (!new_res)
+			return STATUS_INSUFFICIENT_RESOURCES;
+	}
 
 	/* Allocate the whole batch before publishing any handles or list entries. */
 	for (i = 0; i < count; i++) {
@@ -838,16 +988,59 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		const u32 *priv = *(const u32 **)ai;
 		u32 len = *(u32 *)(ai + 8);
 		struct gb_wddm_surface surface;
-		u32 format;
+		u32 format, aflags = 0;
+		bool existing_sysmem = false, blittable = true;
 
-		status = gb_wddm_surface_init(&surface, priv, len);
-		if (!NT_SUCCESS(status))
-			goto rollback;
-		format = len >= 24 && priv[5] ? priv[5] : 21U;
-		if (format != 21U && format != 22U) {
-			status = STATUS_NOT_SUPPORTED;
+		if (!priv || len < 16U || priv[0] != GB_WDDM_ALLOC_MAGIC) {
+			pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation bad priv=%px len=%u magic=0x%x\n",
+					    priv, len, (priv && len >= 4U) ? priv[0] : 0U);
+			status = STATUS_INVALID_PARAMETER;
 			goto rollback;
 		}
+		if (len >= 28U)
+			aflags = priv[6];
+		existing_sysmem = (aflags & GB_WDDM_ALLOC_FLAG_EXISTING_SYSMEM) != 0;
+		format = (len >= 24U && (priv[5] || existing_sysmem)) ? priv[5] : 21U;
+
+		if (existing_sysmem || (aflags & GB_WDDM_ALLOC_FLAG_NON_BGRA32)) {
+			u32 w = priv[2], h = priv[3], sz = priv[1], p = priv[4];
+
+			if (!w || !h || !sz || !p || sz > GB_WDDM_SEGMENT_BYTES ||
+			    p > GB_WDDM_SEGMENT_BYTES || (u64)p * h > sz ||
+			    (!existing_sysmem && (w > GB_WDDM_MAX_DIMENSION || h > GB_WDDM_MAX_DIMENSION))) {
+				pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation bad GDI surf %ux%u pitch=%u sz=%u flags=0x%x\n",
+						    w, h, p, sz, aflags);
+				status = STATUS_INVALID_PARAMETER;
+				goto rollback;
+			}
+			if (format && !gb_wddm_format_bpp(format)) {
+				pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation unsupported fmt=%u\n",
+						    format);
+				status = STATUS_NOT_SUPPORTED;
+				goto rollback;
+			}
+			surface = (struct gb_wddm_surface) {
+				.width = w, .height = h, .pitch = p, .size = sz,
+			};
+			blittable = false;
+		} else {
+			status = gb_wddm_surface_init(&surface, priv, len);
+			if (!NT_SUCCESS(status)) {
+				pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation surface_init failed (0x%08x)\n",
+						    (u32)status);
+				goto rollback;
+			}
+			if (format != 21U && format != 22U) {
+				if (!gb_wddm_format_bpp(format)) {
+					pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation unsupported fmt=%u\n",
+							    format);
+					status = STATUS_NOT_SUPPORTED;
+					goto rollback;
+				}
+				blittable = false;
+			}
+		}
+
 		pending[i] = kzalloc(sizeof(*pending[i]), GFP_KERNEL);
 		if (!pending[i]) {
 			status = STATUS_INSUFFICIENT_RESOURCES;
@@ -855,9 +1048,16 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		}
 		pending[i]->surface = surface;
 		pending[i]->format = format;
+		pending[i]->existing_sysmem = existing_sysmem;
+		pending[i]->blittable = blittable;
 	}
 
 	spin_lock_irqsave(&adp->lock, flags);
+	if (new_res) {
+		new_res->id = adp->next_alloc_id++;
+		list_add_tail(&new_res->link, &adp->resources);
+		*(PVOID *)(arg + 0x18) = new_res;
+	}
 	for (i = 0; i < count; i++) {
 		u8 *ai = infos + (size_t)i * 0x58;
 		struct gb_wddm_alloc *al = pending[i];
@@ -867,13 +1067,15 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		list_add_tail(&al->link, &adp->allocs);
 		*(u32 *)(ai + 0x0c) = 4096U;
 		*(u64 *)(ai + 0x10) = bytes;
-		*(u64 *)(ai + 0x18) = bytes;
+		/* Segment 1 does not set DXGK_SEGMENTFLAGS::PitchAlignment; WDK requires 0. */
+		*(u64 *)(ai + 0x18) = 0ULL;
 		*(u32 *)(ai + 0x24) = 1U; /* Preferred, read, write, eviction segment */
 		*(u32 *)(ai + 0x28) = 1U;
 		*(u32 *)(ai + 0x2c) = 1U;
 		*(u32 *)(ai + 0x30) = 1U;
 		*(PVOID *)(ai + 0x38) = al;
-		*(u32 *)(ai + 0x40) = 5U; /* CpuVisible | Cached */
+		/* CpuVisible(0x1) | Cached(0x4) [| ExistingSysMem(0x10)] */
+		*(u32 *)(ai + 0x40) = al->existing_sysmem ? 0x15U : 0x05U;
 	}
 	spin_unlock_irqrestore(&adp->lock, flags);
 	return STATUS_SUCCESS;
@@ -881,6 +1083,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 rollback:
 	while (i)
 		kfree(pending[--i]);
+	kfree(new_res);
 	return status;
 }
 
@@ -888,8 +1091,10 @@ static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_dest
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
 	u8 *arg = p_destroy_ptr;
-	u32 num, i;
+	u32 num, destroy_flags, i;
 	struct gb_wddm_alloc **list;
+	PVOID h_res;
+	struct gb_wddm_resource *retired_res = NULL;
 	LIST_HEAD(retired);
 	struct gb_wddm_alloc *al, *next;
 	unsigned long flags;
@@ -899,6 +1104,8 @@ static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_dest
 		return STATUS_INVALID_PARAMETER;
 	num = *(u32 *)arg;
 	list = *(struct gb_wddm_alloc ***)(arg + 8);
+	h_res = *(PVOID *)(arg + 0x10);
+	destroy_flags = *(u32 *)(arg + 0x18);
 	if ((num && !list) || num > 64)
 		return STATUS_INVALID_PARAMETER;
 
@@ -913,12 +1120,18 @@ static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_dest
 		}
 		list_move(&al->link, &retired);
 	}
+	if (NT_SUCCESS(status) && (destroy_flags & 1U) && h_res) {
+		retired_res = gb_wddm_find_res_locked(adp, h_res);
+		if (retired_res)
+			list_del(&retired_res->link);
+	}
 	spin_unlock_irqrestore(&adp->lock, flags);
 	list_for_each_entry_safe(al, next, &retired, link) {
 		list_del(&al->link);
 		wait_event(adp->idle, !READ_ONCE(al->users));
 		kfree(al);
 	}
+	kfree(retired_res);
 	mutex_unlock(&adp->paging);
 	return status;
 }
@@ -1113,6 +1326,8 @@ static NTSTATUS NTAPI gb_ddi_present(PVOID h_context, PVOID p_present_ptr)
 	dst = gb_wddm_resolve_locked(dev, *(PVOID *)(list + 0x30));
 	if (!dst || (!src && cmd.flags == GB_WDDM_BLT)) {
 		status = STATUS_INVALID_HANDLE;
+	} else if (!dst->blittable || (src && !src->blittable)) {
+		status = STATUS_NOT_SUPPORTED;
 	} else {
 		cmd.src = src ? src->id : 0;
 		cmd.dst = dst->id;
@@ -1163,16 +1378,58 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 	op = *(u32 *)(arg + 0x1c);
 	if (op == 2) /* DiscardContent: no preservation needed for unified memory. */
 		return STATUS_SUCCESS;
-	if (op != 5 && op != 6)
+	if (op == 0 || op == 7) /* Transfer / SpecialLockTransfer on unified aperture. */
+		return STATUS_SUCCESS;
+	if (op == 1) {
+		/* DXGK_OPERATION_FILL: zero or pattern-fill aperture allocation.
+		 * +0x30 hAllocation, +0x38 FillSize, +0x40 FillPattern. */
+		handle = *(PVOID *)(arg + 0x30);
+		if (!handle)
+			return STATUS_SUCCESS;
+		mutex_lock(&adp->paging);
+		spin_lock_irqsave(&adp->lock, flags);
+		al = gb_wddm_find_locked(adp, handle, 0);
+		if (al && al->surface.kva && al->surface.kva_len > 0) {
+			size_t fill_sz = min_t(size_t, *(size_t *)(arg + 0x38), al->surface.kva_len);
+			u32 pat = *(u32 *)(arg + 0x40);
+			u8 *dst = al->surface.kva;
+
+			al->users++;
+			spin_unlock_irqrestore(&adp->lock, flags);
+			if (pat == 0U) {
+				memset(dst, 0, fill_sz);
+			} else {
+				u32 *w = (u32 *)dst;
+				size_t nw = fill_sz / sizeof(u32), j;
+
+				for (j = 0; j < nw; j++)
+					w[j] = pat;
+			}
+			spin_lock_irqsave(&adp->lock, flags);
+			al->users--;
+			spin_unlock_irqrestore(&adp->lock, flags);
+			wake_up_all(&adp->idle);
+		} else {
+			spin_unlock_irqrestore(&adp->lock, flags);
+		}
+		mutex_unlock(&adp->paging);
+		return STATUS_SUCCESS;
+	}
+	if (op != 5 && op != 6) {
+		pr_warn_ratelimited("glassbone: gbwddm: BuildPagingBuffer unsupported op=%u\n", op);
 		return STATUS_NOT_SUPPORTED;
+	}
 	handle = *(PVOID *)(arg + 0x30);
 	page = *(size_t *)(arg + 0x40);
 	pages = *(size_t *)(arg + 0x48);
 	if (*(u32 *)(arg + 0x38) != 1 || !pages ||
 	    (op == 5 && !*(PMDL *)(arg + 0x50)) ||
 	    pages > GB_WDDM_SEGMENT_BYTES / PAGE_SIZE ||
-	    page > GB_WDDM_SEGMENT_BYTES / PAGE_SIZE - pages)
+	    page > GB_WDDM_SEGMENT_BYTES / PAGE_SIZE - pages) {
+		pr_warn_ratelimited("glassbone: gbwddm: BuildPagingBuffer bad range op=%u seg=%u page=%zu pages=%zu\n",
+				    op, *(u32 *)(arg + 0x38), page, pages);
 		return STATUS_INVALID_PARAMETER;
+	}
 	/* The OS uses a null allocation for its own DMA buffer. The CPU engine
 	 * already addresses those command buffers directly via the DDI.
 	 */
@@ -1194,13 +1451,28 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 		PMDL mdl = *(PMDL *)(arg + 0x50);
 		size_t skip = (size_t)*(u32 *)(arg + 0x5c) << PAGE_SHIFT;
 
-		if (mdl->ByteOffset != 0) {
-			status = STATUS_INVALID_PARAMETER;
-			goto done;
+		if (al->blittable) {
+			if (mdl->ByteOffset != 0) {
+				pr_warn_ratelimited("glassbone: gbwddm: MapAperture bad ByteOffset=%u\n",
+						    mdl->ByteOffset);
+				status = STATUS_INVALID_PARAMETER;
+				goto done;
+			}
+			status = gb_wddm_map_span(al->surface.size, pages, skip, mdl->ByteCount, &len);
+			if (!NT_SUCCESS(status)) {
+				pr_warn_ratelimited("glassbone: gbwddm: MapAperture span failed (0x%08x) sz=%u pages=%zu skip=%zu mdl=%u\n",
+						    (u32)status, al->surface.size, pages, skip, mdl->ByteCount);
+				goto done;
+			}
+		} else {
+			/* ExistingSysMem and non-blittable GDI surfaces may arrive with
+			 * sub-range page counts or non-zero MDL byte offsets. */
+			if (skip >= mdl->ByteCount) {
+				status = STATUS_INVALID_PARAMETER;
+				goto done;
+			}
+			len = min_t(size_t, mdl->ByteCount - skip, pages * PAGE_SIZE);
 		}
-		status = gb_wddm_map_span(al->surface.size, pages, skip, mdl->ByteCount, &len);
-		if (!NT_SUCCESS(status))
-			goto done;
 		kva = gb_nt_mdl_map_kernel(mdl);
 		if (!kva) {
 			status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1208,7 +1480,10 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 		}
 		kva += skip;
 	} else if (!al->surface.kva || al->aperture_page != page ||
-		   pages != DIV_ROUND_UP(al->surface.size, PAGE_SIZE)) {
+		   (al->blittable ? pages != DIV_ROUND_UP(al->surface.size, PAGE_SIZE)
+				  : pages != al->mapped_pages)) {
+		pr_warn_ratelimited("glassbone: gbwddm: UnmapAperture mismatch page=%zu/%zu pages=%zu/%zu\n",
+				    page, al->aperture_page, pages, al->mapped_pages);
 		status = STATUS_INVALID_PARAMETER;
 		goto done;
 	}
@@ -1216,6 +1491,7 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 	spin_lock_irqsave(&adp->lock, flags);
 	al->surface.kva = NULL;
 	al->surface.kva_len = 0;
+	al->mapped_pages = 0;
 	spin_unlock_irqrestore(&adp->lock, flags);
 	wait_event(adp->idle, !READ_ONCE(al->users));
 	if (kva) {
@@ -1223,6 +1499,7 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 		al->surface.kva = kva;
 		al->surface.kva_len = len;
 		al->aperture_page = page;
+		al->mapped_pages = pages;
 		spin_unlock_irqrestore(&adp->lock, flags);
 	}
 
