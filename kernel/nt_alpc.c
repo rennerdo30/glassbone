@@ -3871,15 +3871,28 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 	st = gb_alpc_reference_sender(port, &pm, GB_SENDER_TOKEN, &tok, &level);
 	if (!NT_SUCCESS(st))
 		return st;
-	/* The security monitor can install a local impersonation token. Do not
-	 * upgrade an anonymous or identification-only client to that level.
-	 */
-	if ((flags & 1) || (flags & 0xc) == 4 || level < GB_SEC_IMPERSONATION)
-		st = STATUS_BAD_IMPERSONATION_LEVEL;
-	else if (flags & ~0xfU)
+	if (flags & ~0xfU) {
 		st = STATUS_INVALID_PARAMETER;
-	else
-		st = gb_se_impersonate_token_kernel(tok, level);
+	} else {
+		u32 target = level;
+
+		/*
+		 * Bits 1..3 encode an optional explicit target impersonation level
+		 * (ALPC_IMPERSONATEFLG_LEVEL_*): 0x2/0x3 = Anonymous, 0x4..0x7 =
+		 * Identification, 0x8..0xb = Impersonation, 0xc..0xf = Delegation.
+		 * Never upgrade past the client's granted SQOS level.
+		 */
+		if (flags & 0xeU) {
+			u32 req = (flags & 0xcU) >> 2;
+
+			if (level < req) {
+				gb_ob_dereference(tok);
+				return STATUS_ACCESS_DENIED;
+			}
+			target = req;
+		}
+		st = gb_se_impersonate_token_kernel(tok, target);
+	}
 	gb_ob_dereference(tok);
 	return st;
 }

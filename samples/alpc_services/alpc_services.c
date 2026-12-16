@@ -33,6 +33,7 @@
 
 #define STATUS_SUCCESS              0
 #define STATUS_ACCESS_VIOLATION     ((int32_t)0xC0000005)
+#define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
 #define STATUS_PORT_DISCONNECTED    ((int32_t)0xC0000037)
@@ -40,6 +41,7 @@
 #define STATUS_REPLY_MISMATCH       ((int32_t)0xC000021F)
 #define STATUS_NO_TOKEN             ((int32_t)0xC000007C)
 #define STATUS_BAD_IMPERSONATION_LEVEL ((int32_t)0xc00000a5)
+#define STATUS_CANT_OPEN_ANONYMOUS  ((int32_t)0xC00000A6)
 #define STATUS_SERVER_SID_MISMATCH  ((int32_t)0xC00002A0)
 #define STATUS_TIMEOUT              ((int32_t)0x00000102)
 #define PTR(p) ((uint64_t)(uintptr_t)(p))
@@ -1539,20 +1541,60 @@ int main(void)
 		CHECK(svc_call11(s_q_msg, qma) == STATUS_SUCCESS && sid_len >= 12 && sid[0] == 1,
 		      "NtAlpcQueryInformationMessage(SID) returns real sender SID");
 
+		int s_q_tok = svc_lookup("NtQueryInformationToken");
+		uint64_t ttok = 0, z = 0;
+		uint32_t ilvl = 99, ilen = 0;
+		uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1,
+				     (uint64_t)(uintptr_t)&ttok, 0 };
+		uint64_t rva[11] = { (uint64_t)-2LL, 5, (uint64_t)(uintptr_t)&z, sizeof(z), 0 };
 		uint64_t impa[11] = { listen_h, (uint64_t)(uintptr_t)rbuf, 4 };
-		CHECK(svc_call11(s_imp, impa) == STATUS_BAD_IMPERSONATION_LEVEL,
-		      "identification request cannot turn into full impersonation");
+
+		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
+		      "NtAlpcImpersonateClientOfPort(flags=4) installs Identification token");
+		ttok = 0;
+		CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
+		      "NtOpenThreadToken succeeds for Identification impersonation token");
+		if (ttok) {
+			uint64_t qta[11] = { ttok, 9 /* TokenImpersonationLevel */,
+					     (uint64_t)(uintptr_t)&ilvl, sizeof(ilvl),
+					     (uint64_t)(uintptr_t)&ilen };
+			CHECK(s_q_tok >= 0 && svc_call11(s_q_tok, qta) == STATUS_SUCCESS &&
+			      ilvl == 1,
+			      "flags=4 downgrades to SecurityIdentification (1), not full impersonation");
+			close_handle(ttok);
+		}
+		svc_call11(s_set_thrd, rva);
+
+		impa[2] = 2;
+		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
+		      "NtAlpcImpersonateClientOfPort(flags=2) installs Anonymous token");
+		ttok = 0;
+		CHECK(svc_call11(s_open_ttok, ota) == STATUS_CANT_OPEN_ANONYMOUS,
+		      "NtOpenThreadToken rejects Anonymous token with STATUS_CANT_OPEN_ANONYMOUS");
+		svc_call11(s_set_thrd, rva);
+
+		impa[2] = 0xc;
+		CHECK(svc_call11(s_imp, impa) == STATUS_ACCESS_DENIED,
+		      "NtAlpcImpersonateClientOfPort(flags=0xc) denies Delegation past Impersonation");
+		impa[2] = 0x10;
+		CHECK(svc_call11(s_imp, impa) == STATUS_INVALID_PARAMETER,
+		      "NtAlpcImpersonateClientOfPort(flags=0x10) rejects unknown flag bits");
+
 		impa[2] = 0;
 		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
 		      "NtAlpcImpersonateClientOfPort impersonates sender token");
-		uint64_t ttok = 0;
-		uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1,
-				     (uint64_t)(uintptr_t)&ttok, 0 };
+		ttok = 0;
 		CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
 		      "NtOpenThreadToken succeeds during ALPC client impersonation");
-		close_handle(ttok);
-		uint64_t z = 0;
-		uint64_t rva[11] = { (uint64_t)-2LL, 5, (uint64_t)(uintptr_t)&z, sizeof(z), 0 };
+		if (ttok) {
+			ilvl = 99;
+			uint64_t qta[11] = { ttok, 9, (uint64_t)(uintptr_t)&ilvl, sizeof(ilvl),
+					     (uint64_t)(uintptr_t)&ilen };
+			CHECK(s_q_tok >= 0 && svc_call11(s_q_tok, qta) == STATUS_SUCCESS &&
+			      ilvl == 2,
+			      "flags=0 installs SecurityImpersonation (2) for Impersonation client");
+			close_handle(ttok);
+		}
 		svc_call11(s_set_thrd, rva);
 
 		/* Unmap receiver view + send reply "PONG-OK" */
@@ -1671,6 +1713,130 @@ int main(void)
 	/* RO-84: NtAlpcConnectPort RequiredServerSid + NtAlpcConnectPortEx SD separation */
 	test_alpc_server_sid(s_create, s_conn, s_conn_ex, s_accept, s_swr, s_set_info,
 			     s_iocp_create, s_iocp_rm);
+
+	/* Identification-level client SQOS impersonation (e.g. RPC_C_IMP_LEVEL_IDENTIFY / RpcEptMapper) */
+	{
+		struct {
+			uint32_t flags;
+			uint32_t qos_len;
+			uint32_t qos_imp;
+			uint8_t  qos_ctx;
+			uint8_t  qos_eff;
+			uint16_t qos_pad;
+			uint64_t max_msg_len;
+		} cli_pa;
+		uint16_t iw[64];
+		struct ustr ius;
+		struct oattr ioa;
+		char iname[64];
+		uint64_t ilisten = 0, icomm = 0;
+		int s_q_tok = svc_lookup("NtQueryInformationToken");
+
+		snprintf(iname, sizeof(iname), "\\RPC Control\\gb_alpc_ident_%d", (int)getpid());
+		make_ustr(&ius, iw, iname);
+		memset(&ioa, 0, sizeof(ioa));
+		ioa.length = sizeof(ioa);
+		ioa.name = PTR(&ius);
+		uint64_t ca[11] = { PTR(&ilisten), PTR(&ioa), 0 };
+		CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && ilisten != 0,
+		      "create ALPC port for Identification SQOS test");
+
+		pid_t ipid = fork();
+		if (ipid == 0) {
+			uint64_t cport = 0;
+			uint8_t sreq[128], srep[128];
+			struct port_msg *qm = (struct port_msg *)sreq;
+			uint64_t rlen = sizeof(srep);
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(10);
+			g_fd = cfd;
+
+			memset(&cli_pa, 0, sizeof(cli_pa));
+			cli_pa.qos_len = 12;
+			cli_pa.qos_imp = 1; /* SecurityIdentification */
+			cli_pa.qos_ctx = 1;
+			cli_pa.max_msg_len = 256;
+			uint64_t cna[11] = { PTR(&cport), PTR(&ius), 0, PTR(&cli_pa),
+					     0, 0, 0, 0, 0, 0, 0 };
+			if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
+				_exit(2);
+			memset(sreq, 0, sizeof(sreq));
+			memset(srep, 0, sizeof(srep));
+			qm->data_len = 4;
+			qm->total_len = sizeof(*qm) + 4;
+			memcpy(sreq + sizeof(*qm), "IDNT", 4);
+			uint64_t swa[11] = { cport, ALPC_MSGFLG_SYNC_REQUEST, PTR(sreq), 0,
+					     PTR(srep), PTR(&rlen), 0, 0 };
+			if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+				_exit(3);
+			close_handle(cport);
+			close(g_fd);
+			_exit(0);
+		}
+		if (ipid > 0) {
+			uint8_t msgbuf[128];
+			struct port_msg *m = (struct port_msg *)msgbuf;
+			uint64_t mlen = sizeof(msgbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { ilisten, 0, 0, 0, PTR(msgbuf), PTR(&mlen), 0, PTR(&to) };
+
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS,
+			      "Identification client connection request received");
+			uint64_t aa[11] = { PTR(&icomm), ilisten, 0, 0, 0, 0, PTR(msgbuf), 0, 1 };
+			CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && icomm != 0,
+			      "accept Identification client connection");
+			mlen = sizeof(msgbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS,
+			      "receive request from Identification client");
+
+			uint64_t ttok = 0, z = 0;
+			uint32_t ilvl = 99, ilen = 0;
+			uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1, PTR(&ttok), 0 };
+			uint64_t rva[11] = { (uint64_t)-2LL, 5, PTR(&z), sizeof(z), 0 };
+			uint64_t ia[11] = { ilisten, PTR(msgbuf), 0 };
+
+			CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+			      "NtAlpcImpersonateClientOfPort(flags=0) succeeds for Identification client");
+			CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
+			      "NtOpenThreadToken succeeds on Identification client token");
+			if (ttok) {
+				uint64_t qta[11] = { ttok, 9, PTR(&ilvl), sizeof(ilvl), PTR(&ilen) };
+				CHECK(s_q_tok >= 0 && svc_call11(s_q_tok, qta) == STATUS_SUCCESS &&
+				      ilvl == 1,
+				      "Identification client impersonates at SecurityIdentification (1)");
+				close_handle(ttok);
+			}
+			svc_call11(s_set_thrd, rva);
+
+			ia[2] = 4;
+			CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+			      "NtAlpcImpersonateClientOfPort(flags=4) succeeds for Identification client");
+			svc_call11(s_set_thrd, rva);
+
+			ia[2] = 8;
+			CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+			      "NtAlpcImpersonateClientOfPort(flags=8) denies upgrading Identification client");
+
+			m->data_len = 4;
+			m->total_len = sizeof(*m) + 4;
+			uint64_t sa[11] = { ilisten, 0, PTR(msgbuf), 0, 0, 0, 0, 0 };
+			CHECK(svc_call11(s_swr, sa) == STATUS_SUCCESS,
+			      "reply to Identification client");
+			int iwst = 0;
+			waitpid(ipid, &iwst, 0);
+			CHECK(WIFEXITED(iwst) && WEXITSTATUS(iwst) == 0,
+			      "Identification client exited cleanly");
+		}
+		if (icomm)
+			close_handle(icomm);
+		if (ilisten)
+			close_handle(ilisten);
+	}
 
 	close(g_fd);
 	printf("alpc_services: %d passed, %d failed\n", g_pass, g_fail);
