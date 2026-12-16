@@ -23,16 +23,21 @@
 #define STATUS_INVALID_INFO_CLASS   ((int32_t)0xC0000003)
 #define STATUS_INFO_LENGTH_MISMATCH ((int32_t)0xC0000004)
 #define STATUS_ACCESS_VIOLATION     ((int32_t)0xC0000005)
+#define STATUS_INVALID_HANDLE       ((int32_t)0xC0000008)
+#define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
+#define STATUS_BUFFER_TOO_SMALL     ((int32_t)0xC0000023)
 
-#define CLS_BASIC                   0U
-#define CLS_PROCESSOR               1U
-#define CLS_PERFORMANCE             2U
-#define CLS_PROCESSOR_PERFORMANCE   8U
+#define CLS_BASIC                       0U
+#define CLS_PROCESSOR                   1U
+#define CLS_PERFORMANCE                 2U
+#define CLS_PROCESSOR_PERFORMANCE       8U
 #define CLS_CODEINTEGRITY_POLICY        0xA4U
+#define CLS_CPU_SET                     0xAFU
 #define CLS_PROCESSOR_FEATURES_BITMAP   0xFAU
 
 #define BASIC_SIZE                  0x40U
 #define CI_POLICY_SIZE              0x20U
+#define CPU_SET_ENTRY_SIZE          0x20U
 #define PF_BITMAP_SIZE              0x10U
 #define PROC_SIZE                   0x0CU
 #define PERF_SIZE_V1                0x138U
@@ -85,6 +90,7 @@ _Static_assert(sizeof(struct abi_cpu_perf) == CPU_PERF_ENTRY_SIZE,
 
 static int g_fd = -1;
 static int32_t g_svc_qsi = -1;
+static int32_t g_svc_qsi_ex = -1;
 static int g_pass;
 static int g_fail;
 
@@ -126,6 +132,24 @@ static int32_t qsi_raw(uint32_t cls, uint64_t buf_ptr, uint32_t len, uint64_t re
 static int32_t qsi(uint32_t cls, void *buf, uint32_t len, uint32_t *ret_len)
 {
 	return qsi_raw(cls, PTR(buf), len, PTR(ret_len));
+}
+
+static int32_t qsi_ex(uint32_t cls, const void *in_buf, uint32_t in_len,
+		      void *out_buf, uint32_t out_len, uint32_t *ret_len)
+{
+	struct gb_service_call req;
+
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)g_svc_qsi_ex;
+	req.args[0] = cls;
+	req.args[1] = PTR(in_buf);
+	req.args[2] = in_len;
+	req.args[3] = PTR(out_buf);
+	req.args[4] = out_len;
+	req.args[5] = PTR(ret_len);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return (int32_t)0xC0000001;
+	return req.nt_status;
 }
 
 static int is_all_byte(const uint8_t *p, size_t n, uint8_t val)
@@ -613,6 +637,66 @@ static void test_processor_features_bitmap_info(void)
 	      "PfBitmap(0xfa): larger buffer succeeds and returns 16 bytes without touching tail");
 }
 
+static void test_cpu_set_info(const struct abi_basic *basic)
+{
+	uint64_t h_null = 0, h_self = UINT64_MAX, h_bad = 0x123456ULL;
+	uint8_t buf[MAX_GROUP_CPUS * CPU_SET_ENTRY_SIZE + 64];
+	uint32_t expected_cpus = (uint32_t)(uint8_t)basic->num_processors;
+	uint32_t expected_bytes = expected_cpus * CPU_SET_ENTRY_SIZE;
+	uint32_t ret_len = 0;
+
+	CHECK(g_svc_qsi_ex >= 0, "Lookup NtQuerySystemInformationEx service");
+	if (g_svc_qsi_ex < 0)
+		return;
+
+	/* Non-Ex NtQuerySystemInformation(0xAF) and Ex with invalid in_len -> INVALID_PARAMETER */
+	CHECK(qsi(CLS_CPU_SET, buf, sizeof(buf), &ret_len) == STATUS_INVALID_PARAMETER,
+	      "CpuSet(0xaf): non-Ex QSI returns STATUS_INVALID_PARAMETER");
+	CHECK(qsi_ex(CLS_CPU_SET, NULL, 0, buf, sizeof(buf), &ret_len) == STATUS_INVALID_PARAMETER,
+	      "CpuSet(0xaf): Ex with in_len=0 returns STATUS_INVALID_PARAMETER");
+	CHECK(qsi_ex(CLS_CPU_SET, &h_null, 4, buf, sizeof(buf), &ret_len) == STATUS_INVALID_PARAMETER,
+	      "CpuSet(0xaf): Ex with in_len=4 returns STATUS_INVALID_PARAMETER");
+	CHECK(qsi_ex(CLS_CPU_SET, &h_bad, sizeof(h_bad), buf, sizeof(buf), &ret_len) ==
+	      STATUS_INVALID_HANDLE,
+	      "CpuSet(0xaf): Ex with invalid process handle returns STATUS_INVALID_HANDLE");
+
+	/* Short-buffer probes return STATUS_BUFFER_TOO_SMALL and exact N*32 ReturnLength */
+	ret_len = 0;
+	CHECK(qsi_ex(CLS_CPU_SET, &h_null, sizeof(h_null), NULL, 0, &ret_len) ==
+	      STATUS_BUFFER_TOO_SMALL && ret_len == expected_bytes,
+	      "CpuSet(0xaf): len=0 probe with ProcessHandle=0 returns BUFFER_TOO_SMALL and N*32");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi_ex(CLS_CPU_SET, &h_self, sizeof(h_self), buf, expected_bytes - 1, &ret_len) ==
+	      STATUS_BUFFER_TOO_SMALL && ret_len == expected_bytes &&
+	      is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "CpuSet(0xaf): short buffer with ProcessHandle=-1 leaves buffer untouched");
+
+	/* Full query with ProcessHandle=0 and ProcessHandle=-1 */
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi_ex(CLS_CPU_SET, &h_null, sizeof(h_null), buf, sizeof(buf), &ret_len) ==
+	      STATUS_SUCCESS && ret_len == expected_bytes &&
+	      is_all_byte(buf + expected_bytes, sizeof(buf) - expected_bytes, CANARY_BYTE),
+	      "CpuSet(0xaf): full query with ProcessHandle=0 succeeds");
+	for (uint32_t i = 0; i < expected_cpus; i++) {
+		const uint8_t *e = buf + i * CPU_SET_ENTRY_SIZE;
+
+		CHECK(read_u32(e, 0x00) == CPU_SET_ENTRY_SIZE &&
+		      read_u32(e, 0x04) == 0U &&
+		      read_u32(e, 0x08) == 0x100U + i &&
+		      e[0x0C] == 0U && e[0x0D] == 0U &&
+		      e[0x0E] == (uint8_t)i && e[0x0F] == (uint8_t)i &&
+		      read_u64(e, 0x18) == 0ULL,
+		      "CpuSet(0xaf): entry layout and ID/indices match x64 ABI");
+	}
+
+	ret_len = 0;
+	CHECK(qsi_ex(CLS_CPU_SET, &h_self, sizeof(h_self), buf, expected_bytes, &ret_len) ==
+	      STATUS_SUCCESS && ret_len == expected_bytes,
+	      "CpuSet(0xaf): exact-size query with ProcessHandle=-1 succeeds");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -624,6 +708,7 @@ int main(void)
 	}
 
 	g_svc_qsi = svc_lookup("NtQuerySystemInformation");
+	g_svc_qsi_ex = svc_lookup("NtQuerySystemInformationEx");
 	CHECK(g_svc_qsi >= 0, "Lookup NtQuerySystemInformation service");
 	if (g_svc_qsi < 0) {
 		close(g_fd);
@@ -638,6 +723,7 @@ int main(void)
 	test_processor_performance_info(&basic);
 	test_code_integrity_policy_info();
 	test_processor_features_bitmap_info();
+	test_cpu_set_info(&basic);
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

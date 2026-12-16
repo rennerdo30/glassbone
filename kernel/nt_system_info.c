@@ -40,6 +40,8 @@
 #endif
 
 #include "nt_system_info.h"
+#include "nt_ob.h"
+#include "nt_ps.h"
 
 /* Compile-time ABI layout verification against x64 NT 10.0/11 public layouts */
 static_assert(sizeof(struct gb_sysinfo_basic) == 0x40);
@@ -85,6 +87,15 @@ static_assert(offsetof(struct gb_sysinfo_processor_performance, UserTime) == 0x1
 static_assert(offsetof(struct gb_sysinfo_processor_performance, DpcTime) == 0x18);
 static_assert(offsetof(struct gb_sysinfo_processor_performance, InterruptTime) == 0x20);
 static_assert(offsetof(struct gb_sysinfo_processor_performance, InterruptCount) == 0x28);
+
+static_assert(sizeof(struct gb_sysinfo_cpu_set) == 0x20);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, Id) == 0x08);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, Group) == 0x0C);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, LogicalProcessorIndex) == 0x0E);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, CoreIndex) == 0x0F);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, AllFlags) == 0x13);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, SchedulingClass) == 0x14);
+static_assert(offsetof(struct gb_sysinfo_cpu_set, AllocationTag) == 0x18);
 
 /* NT x64 architectural user-mode virtual address limits and granularity */
 #define GB_NT_ALLOC_GRANULARITY 65536U
@@ -305,6 +316,7 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_TIME_OF_DAY:
 	case GB_SYSINFO_EMULATION_BASIC:
 	case GB_SYSINFO_CODEINTEGRITY_POLICY:
+	case GB_SYSINFO_CPU_SET:
 	case GB_SYSINFO_MEMORY_USAGE:
 	case GB_SYSINFO_PROCESSOR_FEATURES_BITMAP:
 	case GB_SYSINFO_PROCESSOR:
@@ -562,6 +574,9 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return gb_sysinfo_complete_mismatch(dst, sizeof(ci_policy));
 		return gb_sysinfo_complete_copy(dst, ci_policy, sizeof(ci_policy));
 	}
+	case GB_SYSINFO_CPU_SET:
+		/* SystemCpuSetInformation requires NtQuerySystemInformationEx with a HANDLE input. */
+		return STATUS_INVALID_PARAMETER;
 	case GB_SYSINFO_MEMORY_USAGE: {
 		struct gb_sysinfo_memory mem;
 
@@ -649,6 +664,72 @@ NTSTATUS gb_sysinfo_query_user(const u64 *a)
 	};
 
 	return gb_sysinfo_query_common((u32)a[0], &dst, (u32)a[2]);
+}
+
+/*
+ * NtQuerySystemInformationEx(SystemCpuSetInformation = 0xAF,
+ *                            InputBuffer = PHANDLE ProcessHandle, InputBufferLength = 8,
+ *                            SystemInformation, SystemInformationLength, ReturnLength)
+ */
+NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a)
+{
+	struct gb_sysinfo_dst dst = {
+		.is_user = true,
+		.user_buf = (void __user *)(uintptr_t)a[3],
+		.user_ret = (u32 __user *)(uintptr_t)a[5],
+	};
+	u64 in_ptr = a[1];
+	u32 in_len = (u32)a[2];
+	u32 out_len = (u32)a[4];
+	HANDLE proc_h = NULL;
+	struct gb_sysinfo_cpu_set *entries;
+	u32 ncpus = 0, needed, i;
+	NTSTATUS st;
+
+	if (!in_ptr || in_len != sizeof(proc_h))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&proc_h, (const void __user *)(uintptr_t)in_ptr, sizeof(proc_h)))
+		return STATUS_ACCESS_VIOLATION;
+	if (proc_h != NULL && proc_h != (HANDLE)(uintptr_t)-1LL) {
+		PVOID proc_obj = NULL;
+
+		if (gb_ob_is_kernel_handle(proc_h))
+			return STATUS_INVALID_HANDLE;
+		st = gb_ob_reference_granted(proc_h, gb_ps_process_type, 0x1000U, &proc_obj);
+		if (!NT_SUCCESS(st))
+			return st;
+		gb_ob_dereference(proc_obj);
+	}
+
+	gb_sysinfo_online_cpu_mask(&ncpus);
+	if (!ncpus)
+		ncpus = 1U;
+	needed = ncpus * (u32)sizeof(*entries);
+	if (out_len < needed) {
+		st = gb_sysinfo_write_ret(&dst, needed);
+		return NT_SUCCESS(st) ? STATUS_BUFFER_TOO_SMALL : st;
+	}
+
+	entries = kcalloc(ncpus, sizeof(*entries), GFP_KERNEL);
+	if (!entries)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	for (i = 0; i < ncpus; i++) {
+		entries[i].Size = (ULONG)sizeof(*entries);
+		entries[i].Type = 0U; /* CpuSetInformation */
+		entries[i].Id = 0x100U + i;
+		entries[i].Group = 0U;
+		entries[i].LogicalProcessorIndex = (UCHAR)i;
+		entries[i].CoreIndex = (UCHAR)i;
+		entries[i].LastLevelCacheIndex = 0U;
+		entries[i].NumaNodeIndex = 0U;
+		entries[i].EfficiencyClass = 0U;
+		entries[i].AllFlags = 0U;
+		entries[i].SchedulingClass = 0U;
+		entries[i].AllocationTag = 0ULL;
+	}
+	st = gb_sysinfo_complete_copy(&dst, entries, needed);
+	kfree(entries);
+	return st;
 }
 
 NTSTATUS gb_sysinfo_query_kernel(ULONG info_class, PVOID buf, ULONG len,

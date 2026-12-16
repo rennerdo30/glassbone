@@ -586,6 +586,8 @@ NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a)
 		return gb_topology_query_ex((u32)a[0], false, (const void *)(uintptr_t)a[1],
 					    (u32)a[2], (void *)(uintptr_t)a[3], (u32)a[4],
 					    (u32 *)(uintptr_t)a[5]);
+	if ((u32)a[0] == GB_SYSINFO_CPU_SET)
+		return gb_sysinfo_query_cpu_set_ex(a);
 	return gb_svc_NtQuerySystemInformation(basic);
 }
 

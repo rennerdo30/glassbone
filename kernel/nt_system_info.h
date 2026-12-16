@@ -19,6 +19,7 @@
 #define GB_SYSINFO_PROCESSOR_PERFORMANCE 8U
 #define GB_SYSINFO_EMULATION_BASIC       0x3eU
 #define GB_SYSINFO_CODEINTEGRITY_POLICY      0xa4U
+#define GB_SYSINFO_CPU_SET                   0xafU
 #define GB_SYSINFO_MEMORY_USAGE              0xb6U
 #define GB_SYSINFO_PROCESSOR_FEATURES_BITMAP 0xfaU
 
@@ -166,7 +167,27 @@ struct gb_sysinfo_processor_performance {
 	ULONG         _pad0;          /* 0x2C */
 };
 
-/* Returns true iff info_class is implemented by this module (0, 1, 2, 8). */
+/*
+ * Clean-room x64 SYSTEM_CPU_SET_INFORMATION (0x20 = 32 bytes).
+ * Public layout verified against GetSystemCpuSetInformation / NT 10.0/11 x64 ABI.
+ */
+struct gb_sysinfo_cpu_set {
+	ULONG     Size;                  /* 0x00: 32 */
+	ULONG     Type;                  /* 0x04: 0 (CpuSetInformation) */
+	ULONG     Id;                    /* 0x08: 0x100 + logical index */
+	USHORT    Group;                 /* 0x0C: 0 */
+	UCHAR     LogicalProcessorIndex; /* 0x0E */
+	UCHAR     CoreIndex;             /* 0x0F */
+	UCHAR     LastLevelCacheIndex;   /* 0x10 */
+	UCHAR     NumaNodeIndex;         /* 0x11 */
+	UCHAR     EfficiencyClass;       /* 0x12 */
+	UCHAR     AllFlags;              /* 0x13 */
+	UCHAR     SchedulingClass;       /* 0x14 */
+	UCHAR     Reserved[3];           /* 0x15 */
+	ULONGLONG AllocationTag;         /* 0x18 */
+};
+
+/* Returns true iff info_class is implemented by this module. */
 bool gb_sysinfo_handles_class(u32 info_class);
 
 /* Group-0 online processor affinity mask and count (1..64). */
@@ -192,6 +213,7 @@ u32  gb_sysinfo_snapshot_processor_performance(
 NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a);
 NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a);
 NTSTATUS gb_sysinfo_query_user(const u64 *a);
+NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a);
 u32 gb_nt_current_processor(void);
 NTSTATUS gb_svc_NtGetCurrentProcessorNumber(const u64 *a);
 NTSTATUS gb_svc_NtGetCurrentProcessorNumberEx(const u64 *a);
