@@ -227,7 +227,15 @@ fn spawn(
             options: flags,
             ..Default::default()
         };
-        handle_op(&mut op)?;
+        if let Err(st) = handle_op(&mut op) {
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                eprintln!(
+                    "[gbexec-proc] prepare_child failed (token={token:#x}, flags={flags:#x}, status={:#x})",
+                    st as u32
+                );
+            }
+            return Err(st);
+        }
         owned_file(i32::try_from(op.handle).map_err(|_| STATUS_INVALID_HANDLE)?)
     };
     cmd.env_remove("GLASSBONE_TOKEN_SPEC")
@@ -677,10 +685,11 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let exe = nt_path_to_linux(0, &attr.image);
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
-            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={flags:#x}, selected={})",
+            "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={flags:#x}, selected={}, token={:#x})",
             attr.image,
             exe.display(),
-            attr.handles.len()
+            attr.handles.len(),
+            attr.token
         );
     }
     if !exe.is_file() {

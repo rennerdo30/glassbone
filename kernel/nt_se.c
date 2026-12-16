@@ -196,7 +196,7 @@ struct gb_priv_init {
 
 static const struct gb_priv_init gb_local_system_privs[] = {
 	{ 2, 0 },           /* SeCreateTokenPrivilege */
-	{ 3, 0 },           /* SeAssignPrimaryTokenPrivilege */
+	{ 3, GB_PRIV_ON },  /* SeAssignPrimaryTokenPrivilege */
 	{ 4, GB_PRIV_ON },  /* SeLockMemoryPrivilege */
 	{ 5, 0 },           /* SeIncreaseQuotaPrivilege */
 	{ 7, GB_PRIV_ON },  /* SeTcbPrivilege */
@@ -273,11 +273,10 @@ struct gb_se_token {
 	u64 token_id;
 	u64 auth_id;
 	u64 modified_id;
-	/* Kernel-issued modification IDs bind a restricted child to its source.
-	 * Neither a caller-supplied SID nor an authentication ID proves this.
+	/* Kernel-issued ParentTokenId (NT _TOKEN.ParentTokenId) tracks filtered
+	 * and LowBox children across privilege/DACL adjustments and duplication.
 	 */
-	u64 restricted_parent_revision;
-	u64 restricted_revision;
+	u64 parent_token_id;
 	u64 origin_luid;
 	s64 expiration_time;
 	u32 token_type;
@@ -690,13 +689,7 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 		return st;
 
 	down_read(&src->lock);
-	if (restricting) {
-		dst->restricted_parent_revision = src->modified_id;
-		dst->restricted_revision = dst->modified_id;
-	} else if (src->restricted_revision == src->modified_id) {
-		dst->restricted_parent_revision = src->restricted_parent_revision;
-		dst->restricted_revision = dst->modified_id;
-	}
+	dst->parent_token_id = restricting ? src->token_id : src->parent_token_id;
 	dst->auth_id = src->auth_id;
 	dst->origin_luid = src->origin_luid;
 	dst->expiration_time = src->expiration_time;
@@ -1958,23 +1951,66 @@ static struct gb_se_token *gb_se_primary_snapshot(PEPROCESS proc, u32 *session)
 	return tok;
 }
 
-/* A restricted version of the caller's own primary token is assignable
- * without SeAssignPrimaryTokenPrivilege. A change to either token revokes
- * that shortcut. Check the private snapshot, never a still-mutable handle.
+static u32 gb_se_integrity_rid_locked(const struct gb_se_token *tok)
+{
+	u32 rid = 0x2000U; /* SECURITY_MANDATORY_MEDIUM_RID */
+
+	if (tok->integrity.len >= 12 && tok->integrity.bytes[1] >= 1) {
+		u8 cnt = tok->integrity.bytes[1];
+		size_t off = 8 + (size_t)(cnt - 1) * 4;
+
+		if (off + 4 <= tok->integrity.len)
+			memcpy(&rid, tok->integrity.bytes + off, sizeof(rid));
+	}
+	return rid;
+}
+
+static bool gb_se_caller_has_priv(u64 luid)
+{
+	struct gb_se_token *caller;
+	bool has = false;
+
+	caller = gb_se_reference_primary_token(gb_ps_current_process());
+	if (caller) {
+		down_read(&caller->lock);
+		has = gb_se_token_has_priv_locked(caller, luid);
+		up_read(&caller->lock);
+		gb_se_dereference_token(caller);
+	}
+	return has || gb_se_single_privilege_check(luid, UserMode);
+}
+
+/* Match Windows NT PspAllocateProcess / SeIsChildTokenByPointer semantics:
+ * a caller may assign a child (filtered/LowBox) or same-logon-session sibling
+ * token in the same session at equal-or-lower integrity without holding
+ * SeAssignPrimaryTokenPrivilege. Otherwise require SeAssignPrimaryTokenPrivilege
+ * on the caller's primary process token (services.exe impersonates the service
+ * token across CreateProcessAsUserW for image-path access checks) or effective
+ * thread token.
  */
 static bool gb_se_child_assignable(struct gb_se_token *src, struct gb_se_token *copy)
 {
 	struct gb_se_token *caller;
 	u32 session = U32_MAX;
+	u32 copy_rid = gb_se_integrity_rid_locked(copy);
 	bool allowed;
 
 	caller = gb_se_primary_snapshot(gb_ps_current_process(), &session);
 	if (!caller)
 		return false;
 	down_read(&caller->lock);
-	allowed = copy->session_id == session &&
-		  (src == caller || (copy->restricted_revision == copy->modified_id &&
-				     copy->restricted_parent_revision == caller->modified_id));
+	allowed = gb_se_token_has_priv_locked(caller, GB_SE_ASSIGN_PRIMARY_PRIVILEGE);
+	if (!allowed && copy->session_id == session &&
+	    copy_rid <= gb_se_integrity_rid_locked(caller)) {
+		bool is_child = copy->parent_token_id &&
+				copy->parent_token_id == caller->token_id;
+		bool is_sibling = copy->auth_id &&
+				  copy->auth_id == caller->auth_id &&
+				  copy->parent_token_id == caller->parent_token_id &&
+				  gb_se_sid_equal(&copy->user, &caller->user);
+
+		allowed = src == caller || is_child || is_sibling;
+	}
 	up_read(&caller->lock);
 	gb_ob_dereference(caller);
 	return allowed || gb_se_single_privilege_check(GB_SE_ASSIGN_PRIMARY_PRIVILEGE, UserMode);
@@ -1995,8 +2031,8 @@ NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
 		return STATUS_INVALID_PARAMETER;
 	session = *session_id;
 	if (token_handle) {
-		st = gb_se_reference_user_token(token_handle, GB_TOKEN_ASSIGN_PRIMARY |
-					      GB_TOKEN_DUPLICATE | GB_TOKEN_QUERY, &src, &granted);
+		st = gb_se_reference_user_token(token_handle, GB_TOKEN_ASSIGN_PRIMARY,
+						&src, &granted);
 		if (!NT_SUCCESS(st))
 			return st;
 	} else {
@@ -2027,7 +2063,7 @@ NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
 				st = STATUS_ACCESS_DENIED;
 				goto out;
 			}
-			if (!gb_se_single_privilege_check(GB_SE_TCB_PRIVILEGE, UserMode)) {
+			if (!gb_se_caller_has_priv(GB_SE_TCB_PRIVILEGE)) {
 				st = STATUS_PRIVILEGE_NOT_HELD;
 				goto out;
 			}
@@ -2093,7 +2129,7 @@ static NTSTATUS gb_se_assign_primary_handle(PEPROCESS proc, HANDLE h)
 	if (!NT_SUCCESS(st))
 		return st;
 	if (proc != gb_ps_current_process() &&
-	    !gb_se_single_privilege_check(GB_SE_ASSIGN_PRIMARY_PRIVILEGE, UserMode)) {
+	    !gb_se_caller_has_priv(GB_SE_ASSIGN_PRIMARY_PRIVILEGE)) {
 		gb_ob_dereference(src);
 		return STATUS_PRIVILEGE_NOT_HELD;
 	}

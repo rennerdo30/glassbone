@@ -281,6 +281,46 @@ static void test_snapshot(uint64_t parent_id)
 	snapshot_event = unselected_event = 0;
 }
 
+static void test_child_and_impersonation_tokens(void)
+{
+	uint64_t primary = open_primary(0x0b);
+	uint64_t assign_only = open_primary(1); /* TOKEN_ASSIGN_PRIMARY only */
+	uint64_t filtered = 0, foreign = 0, imp = 0, no_tok = 0, priv_tok = 0;
+	int ticket;
+
+	/* TOKEN_ASSIGN_PRIMARY alone is sufficient (matching NT ObReferenceObjectByHandle). */
+	ticket = prepare(assign_only, 0);
+	CHECK(close(ticket) == 0);
+	close_token(assign_only);
+
+	/* Filtered child token stays assignable even after NtAdjustPrivilegesToken bumps modified_id. */
+	CHECK(CALL("NtFilterToken", primary, 1 /* DISABLE_MAX_PRIVILEGE */, 0, 0, 0,
+		   PTR(&filtered)) == 0 && filtered);
+	CHECK(CALL("NtAdjustPrivilegesToken", filtered, 1 /* DisableAllPrivileges */,
+		   0, 0, 0, 0) == 0);
+	ticket = prepare(filtered, 0);
+	CHECK(close(ticket) == 0);
+	close_token(filtered);
+	close_token(primary);
+
+	/* Process holding SeAssignPrimaryTokenPrivilege while impersonating a stripped token
+	 * (exact services.exe ImpersonateLoggedOnUser + CreateProcessAsUserW flow) must still
+	 * be allowed to prepare a child with a foreign logon-session token. */
+	priv_tok = make_token(1, 0x1247U, 3 /* SeAssignPrimaryTokenPrivilege */);
+	operation(GB_HANDLE_OP_SET_PROCESS_TOKEN, priv_tok, 0, 0);
+	close_token(priv_tok);
+	foreign = make_token(1, 0x1248U, 23 /* SeChangeNotifyPrivilege only */);
+	imp = make_token(2, 0x1248U, 23 /* impersonation token without assign-primary */);
+	CHECK(CALL("NtSetInformationThread", (uint64_t)-2, 5 /* ThreadImpersonationToken */,
+		   PTR(&imp), sizeof(imp)) == 0);
+	ticket = prepare(foreign, 0);
+	CHECK(close(ticket) == 0);
+	CHECK(CALL("NtSetInformationThread", (uint64_t)-2, 5 /* ThreadImpersonationToken */,
+		   PTR(&no_tok), sizeof(no_tok)) == 0);
+	close_token(imp);
+	close_token(foreign);
+}
+
 int main(void)
 {
 	uint64_t token, first_id, parent_id, zero_id, one_id;
@@ -341,6 +381,7 @@ int main(void)
 	CHECK(one_id != zero_id && check_identity(0, AUTH_PARENT) == parent_id);
 	CHECK(reap_last());
 	CHECK(reap_last());
+	test_child_and_impersonation_tokens();
 	close(fd);
 	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant)");
 	return 0;
