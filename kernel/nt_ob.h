@@ -159,6 +159,10 @@ extern POBJECT_TYPE gb_ob_device_type;
 /* Remove the permanent device name. Existing Ob references remain valid. */
 void gb_ob_unpublish_device(PDEVICE_OBJECT device);
 extern POBJECT_TYPE gb_ob_symlink_type;
+extern POBJECT_TYPE gb_ob_session_type;
 extern POBJECT_TYPE gb_ob_type_type;
+
+/* Ensures \KernelObjects\Session<id> exists as a permanent Session object. */
+NTSTATUS gb_ob_ensure_session_object(u32 session_id);
 
 #endif /* _GLASSBONE_NT_OB_H */

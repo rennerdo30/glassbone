@@ -35,6 +35,7 @@ NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a);
 NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationObject(const u64 *a);
 NTSTATUS gb_svc_NtAllocateReserveObject(const u64 *a);
+NTSTATUS gb_svc_NtOpenSession(const u64 *a);
 
 /* Configuration manager (nt_cm.c) */
 NTSTATUS gb_svc_NtOpenKey(const u64 *a);

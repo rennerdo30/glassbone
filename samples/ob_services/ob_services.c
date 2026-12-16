@@ -20,6 +20,8 @@
 
 #define OBJ_CASE_INSENSITIVE 0x40
 #define STATUS_SUCCESS 0
+#define STATUS_TIMEOUT 0x00000102
+#define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
 #define STATUS_OBJECT_NAME_COLLISION ((int32_t)0xC0000035)
 #define STATUS_NO_MORE_ENTRIES ((int32_t)0x8000001A)
 #define STATUS_INVALID_PARAMETER ((int32_t)0xC000000D)
@@ -532,6 +534,121 @@ static void test_inheritance(uint64_t first, uint64_t second)
 		  "child changes leave the parent handle flags and lifetime intact");
 }
 
+static void test_open_session(void)
+{
+	uint16_t buf[NAME_MAX_CHARS];
+	struct ustr name;
+	struct oattr oa;
+	uint64_t h = 0, h_all = 0, h_exec = 0, h_rel = 0, h_dup = 0, h_ko = 0, h_bad = 0;
+	uint32_t obi[14] = { 0 };
+	uint8_t oti[256] = { 0 };
+	uint32_t ret = 0;
+	int64_t zero_timeout = 0;
+	uint64_t null_tok = 0;
+	int32_t st;
+
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = &name;
+	oa.attributes = OBJ_CASE_INSENSITIVE;
+
+	make_ustr(&name, buf, "\\KernelObjects\\Session0");
+	st = service("NtOpenSession", (uintptr_t)&h, 0xC0000000U, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_SUCCESS && h != 0 && handle_kind(h) == GB_HANDLE_KIND_KERNEL,
+	      "NtOpenSession opens \\KernelObjects\\Session0 with GENERIC_READ|GENERIC_WRITE");
+
+	st = service("NtQueryObject", h, 0, (uintptr_t)obi, sizeof(obi), (uintptr_t)&ret, 0, 0);
+	check(st == STATUS_SUCCESS && obi[1] == 0x00020003U,
+	      "NtOpenSession maps GENERIC_READ|GENERIC_WRITE to 0x00020003");
+
+	st = service("NtQueryObject", h, 2, (uintptr_t)oti, sizeof(oti), (uintptr_t)&ret, 0, 0);
+	{
+		uint16_t tlen = 0;
+		const uint16_t want[7] = { 'S', 'e', 's', 's', 'i', 'o', 'n' };
+
+		memcpy(&tlen, oti, sizeof(tlen));
+		check(st == STATUS_SUCCESS && tlen == sizeof(want) &&
+		      memcmp(oti + 0x68, want, sizeof(want)) == 0,
+		      "NtQueryObject(ObjectTypeInformation) reports type Session");
+	}
+
+	st = nt_duplicate(CURRENT_PROCESS, h, CURRENT_PROCESS, &h_dup, 0, 0, GB_DUPLICATE_SAME_ACCESS);
+	check(st == STATUS_SUCCESS && h_dup != 0 && h_dup != h,
+	      "NtDuplicateObject duplicates Session handle");
+	if (h_dup)
+		check(close_handle(h_dup), "duplicated Session handle closes");
+	if (h)
+		check(close_handle(h), "Session0 handle closes");
+
+	st = service("NtOpenSession", (uintptr_t)&h_all, 0x10000000U, (uintptr_t)&oa, 0, 0, 0, 0);
+	memset(obi, 0, sizeof(obi));
+	check(st == STATUS_SUCCESS &&
+	      service("NtQueryObject", h_all, 0, (uintptr_t)obi, sizeof(obi), 0, 0, 0) == STATUS_SUCCESS &&
+	      obi[1] == 0x000F0003U,
+	      "NtOpenSession maps GENERIC_ALL to SESSION_ALL_ACCESS (0x000F0003)");
+	if (h_all)
+		close_handle(h_all);
+
+	st = service("NtOpenSession", (uintptr_t)&h_exec, 0x20000000U, (uintptr_t)&oa, 0, 0, 0, 0);
+	memset(obi, 0, sizeof(obi));
+	check(st == STATUS_SUCCESS &&
+	      service("NtQueryObject", h_exec, 0, (uintptr_t)obi, sizeof(obi), 0, 0, 0) == STATUS_SUCCESS &&
+	      obi[1] == 0x00120001U,
+	      "NtOpenSession maps GENERIC_EXECUTE to 0x00120001 (with SYNCHRONIZE)");
+	st = service("NtWaitForSingleObject", h_exec, 0, (uintptr_t)&zero_timeout, 0, 0, 0, 0);
+	check(st == STATUS_TIMEOUT, "Session handle is waitable via NtWaitForSingleObject");
+	if (h_exec)
+		close_handle(h_exec);
+
+	make_ustr(&name, buf, "\\KernelObjects");
+	st = service("NtOpenDirectoryObject", (uintptr_t)&h_ko, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_SUCCESS && h_ko != 0, "NtOpenDirectoryObject opens \\KernelObjects");
+	if (h_ko) {
+		oa.root = h_ko;
+		make_ustr(&name, buf, "Session0");
+		st = service("NtOpenSession", (uintptr_t)&h_rel, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && h_rel != 0,
+		      "NtOpenSession opens Session0 relative to \\KernelObjects");
+		if (h_rel)
+			close_handle(h_rel);
+		oa.root = 0;
+		close_handle(h_ko);
+	}
+
+	make_ustr(&name, buf, "\\KernelObjects\\Session99");
+	st = service("NtOpenSession", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_OBJECT_NAME_NOT_FOUND && h_bad == 0,
+	      "NtOpenSession returns STATUS_OBJECT_NAME_NOT_FOUND for missing session");
+
+	make_ustr(&name, buf, "\\KernelObjects");
+	st = service("NtOpenSession", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_OBJECT_TYPE_MISMATCH && h_bad == 0,
+	      "NtOpenSession returns STATUS_OBJECT_TYPE_MISMATCH for non-Session object");
+
+	st = service("NtImpersonateAnonymousToken", CURRENT_THREAD, 0, 0, 0, 0, 0, 0);
+	check(st == STATUS_SUCCESS, "NtImpersonateAnonymousToken succeeds for Session access test");
+	if (st == STATUS_SUCCESS) {
+		make_ustr(&name, buf, "\\KernelObjects\\Session0");
+		st = service("NtOpenSession", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+		check(st == STATUS_ACCESS_DENIED && h_bad == 0,
+		      "NtOpenSession denies unprivileged Anonymous caller");
+
+		make_ustr(&name, buf, "\\KernelObjects\\Session99");
+		st = service("NtOpenSession", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND,
+		      "NtOpenSession checks name before access for missing session");
+
+		make_ustr(&name, buf, "\\KernelObjects");
+		st = service("NtOpenSession", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH,
+		      "NtOpenSession checks object type before access");
+
+		st = service("NtSetInformationThread", CURRENT_THREAD, 5, (uintptr_t)&null_tok,
+			     sizeof(null_tok), 0, 0, 0);
+		check(st == STATUS_SUCCESS, "revert impersonation after Session access test");
+	}
+}
+
 int main(void)
 {
 	uint16_t buf[NAME_MAX_CHARS], tbuf[NAME_MAX_CHARS], qbuf[NAME_MAX_CHARS];
@@ -569,6 +686,7 @@ int main(void)
 	test_duplicate_grants();
 	test_dispatcher_grants();
 	test_native_duplicate(dir);
+	test_open_session();
 	test_inheritance(dir, sub);
 	copy = duplicate(dir | 2, GB_DUPLICATE_SAME_ACCESS, &st);
 	check(st == STATUS_SUCCESS && copy >= 0x20000 && copy != dir &&

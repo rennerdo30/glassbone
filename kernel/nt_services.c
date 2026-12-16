@@ -28,6 +28,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtQuerySymbolicLinkObject",  gb_svc_NtQuerySymbolicLinkObject },
 	{ "NtQueryObject",              gb_svc_NtQueryObject },
 	{ "NtAllocateReserveObject",    gb_svc_NtAllocateReserveObject },
+	{ "NtOpenSession",              gb_svc_NtOpenSession },
 	{ "NtOpenKey",                  gb_svc_NtOpenKey },
 	{ "NtOpenKeyEx",                gb_svc_NtOpenKeyEx },
 	{ "NtQueryKey",                 gb_svc_NtQueryKey },

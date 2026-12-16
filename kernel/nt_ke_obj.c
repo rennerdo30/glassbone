@@ -296,6 +296,7 @@ static bool ke_obj_is_waitable(PVOID object)
 	       t == gb_ke_timer_type ||
 	       t == gb_io_completion_type ||
 	       t == gb_alpc_port_type ||
+	       t == gb_ob_session_type ||
 	       gb_ps_is_process(object) ||
 	       gb_ps_is_thread(object);
 }

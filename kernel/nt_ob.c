@@ -33,6 +33,7 @@
 #include "nt_ob.h"
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
+#include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_section.h"
@@ -168,6 +169,7 @@ POBJECT_TYPE gb_ob_type_type;
 POBJECT_TYPE gb_ob_directory_type;
 POBJECT_TYPE gb_ob_device_type;
 POBJECT_TYPE gb_ob_symlink_type;
+POBJECT_TYPE gb_ob_session_type;
 static POBJECT_TYPE gb_ob_user_apc_reserve_type;
 static POBJECT_TYPE gb_ob_io_comp_reserve_type;
 
@@ -2376,6 +2378,61 @@ static const struct gb_object_type_initializer gb_ob_directory_init = {
 	.ValidAccessMask = 0xf000f,
 };
 
+struct gb_ob_session {
+	KEVENT event;
+	u32 session_id;
+};
+
+static const struct gb_object_type_initializer gb_ob_session_init = {
+	.Length = sizeof(struct gb_object_type_initializer),
+	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
+	/* SESSION_QUERY_ACCESS (0x1), SESSION_MODIFY_ACCESS (0x2), SESSION_ALL_ACCESS (0xf0003) */
+	.GenericMapping = { 0x00020001U, 0x00020002U, 0x00120001U, 0x000F0003U },
+	.ValidAccessMask = 0x001F0003U,
+};
+
+NTSTATUS gb_ob_ensure_session_object(u32 session_id)
+{
+	char apath[48];
+	WCHAR wpath[48];
+	UNICODE_STRING name;
+	PVOID existing = NULL, body = NULL;
+	struct gb_ob_session *sess;
+	int n, i;
+	NTSTATUS st;
+
+	if (!gb_ob_session_type || session_id >= BITS_PER_LONG)
+		return STATUS_INVALID_PARAMETER;
+	n = snprintf(apath, sizeof(apath), "\\KernelObjects\\Session%u", session_id);
+	if (n <= 0 || n >= (int)ARRAY_SIZE(wpath))
+		return STATUS_NAME_TOO_LONG;
+	for (i = 0; i < n; i++)
+		wpath[i] = (WCHAR)(unsigned char)apath[i];
+	wpath[n] = 0;
+	name.Buffer = wpath;
+	name.Length = name.MaximumLength = (USHORT)(n * sizeof(WCHAR));
+
+	st = gb_ob_reference_by_name(&name, GB_OBJ_CASE_INSENSITIVE, gb_ob_session_type,
+				     &existing);
+	if (NT_SUCCESS(st)) {
+		gb_ob_dereference(existing);
+		return STATUS_SUCCESS;
+	}
+
+	st = gb_ob_create_object(gb_ob_session_type, &name,
+				 GB_OBJ_PERMANENT | GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE,
+				 NULL, sizeof(*sess), &body);
+	if (!NT_SUCCESS(st))
+		return st;
+	sess = body;
+	gb_ke_initialize_event(&sess->event, 0, false);
+	sess->session_id = session_id;
+	st = gb_ob_insert(body, 0, 0, NULL, NULL);
+	if (st == STATUS_OBJECT_NAME_COLLISION)
+		return STATUS_SUCCESS;
+	return st < 0 ? st : STATUS_SUCCESS;
+}
+
 static void gb_ob_dir_delete(PVOID object)
 {
 	struct gb_ob_dir *d = (struct gb_ob_dir *)object;
@@ -2465,6 +2522,9 @@ int gb_ob_init(void)
 			      &gb_ob_user_apc_reserve_type) ||
 	    gb_ob_create_type(L"IoCompletionReserve", &gb_ob_kernel_type_init, NULL,
 			      &gb_ob_io_comp_reserve_type) ||
+	    gb_ob_create_type(L"Session", &gb_ob_session_init, NULL,
+			      &gb_ob_session_type) ||
+	    gb_ob_ensure_session_object(0) ||
 	    gb_ob_create_object(gb_ob_gbexec_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, 0,
 				&gb_ob_gbexec_object))
 		goto nomem;
@@ -2506,6 +2566,7 @@ void gb_ob_exit(void)
 	gb_ob_gbexec_object = NULL;
 	gb_ob_user_apc_reserve_type = NULL;
 	gb_ob_io_comp_reserve_type = NULL;
+	gb_ob_session_type = NULL;
 	memset(gb_ob_types, 0, sizeof(gb_ob_types));
 	gb_ob_type_count = 0;
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
@@ -3118,6 +3179,8 @@ static NTSTATUS gb_ob_set_directory_session(HANDLE handle, bool bind)
 	}
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
 	gb_ob_dereference(body);
+	if (NT_SUCCESS(st))
+		(void)gb_ob_ensure_session_object(session);
 	return st;
 }
 
@@ -3335,4 +3398,76 @@ NTSTATUS gb_svc_NtAllocateReserveObject(const u64 *a)
 		return STATUS_ACCESS_VIOLATION;
 	}
 	return STATUS_SUCCESS;
+}
+
+/*
+ * NtOpenSession(PHANDLE SessionHandle, ACCESS_MASK DesiredAccess,
+ *               POBJECT_ATTRIBUTES ObjectAttributes)
+ * Opens a named kernel Session object (e.g. \KernelObjects\Session0).
+ */
+NTSTATUS gb_svc_NtOpenSession(const u64 *a)
+{
+	WCHAR *path;
+	UNICODE_STRING name;
+	size_t chars = 0;
+	ULONG attributes = 0;
+	PVOID object = NULL;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!a[0])
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_ob_session_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_user_path(a[2], path, &chars, &attributes);
+	if (st)
+		goto out;
+	if (!chars) {
+		st = STATUS_OBJECT_NAME_INVALID;
+		goto out;
+	}
+	name.Buffer = path;
+	name.Length = name.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+	st = gb_ob_reference_by_name(&name, attributes, gb_ob_session_type, &object);
+	if (st)
+		goto out;
+	{
+		PETHREAD cur_th = gb_ps_current_thread();
+		PEPROCESS cur_proc = gb_ps_current_process();
+		u32 imp_level = 0;
+		PVOID tok = cur_th ?
+			gb_se_reference_impersonation_token(cur_th, NULL, NULL, &imp_level) : NULL;
+		bool allowed = true;
+
+		if (tok) {
+			if (imp_level < GB_SEC_IMPERSONATION || !gb_se_token_is_admin(tok))
+				allowed = false;
+		} else if (cur_proc) {
+			tok = gb_se_reference_primary_token(cur_proc);
+			if (!tok || !gb_se_token_is_admin(tok))
+				allowed = false;
+		} else {
+			allowed = false;
+		}
+		if (tok)
+			gb_se_dereference_token(tok);
+		if (!allowed) {
+			gb_ob_dereference(object);
+			st = STATUS_ACCESS_DENIED;
+			goto out;
+		}
+	}
+	st = gb_ob_create_handle(object, (ACCESS_MASK)a[1], attributes, &h);
+	gb_ob_dereference(object);
+	if (!st)
+		st = gb_ob_put_user_handle(a[0], h);
+out:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: NtOpenSession(pid=%d access=0x%x) -> 0x%08x\n",
+				    task_tgid_vnr(current), (u32)a[1], (u32)st);
+	kfree(path);
+	return st;
 }

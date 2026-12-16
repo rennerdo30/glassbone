@@ -2470,6 +2470,8 @@ NTSTATUS gb_ps_set_primary_token_session(PEPROCESS process, PVOID token, u32 ses
 	put_task_struct(task);
 	if (old)
 		gb_ob_dereference(old);
+	if (NT_SUCCESS(st))
+		(void)gb_ob_ensure_session_object(session_id);
 	return st;
 }
 

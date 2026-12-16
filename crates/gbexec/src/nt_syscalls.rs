@@ -11293,6 +11293,21 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_NO_MORE_ENTRIES
         }
+        "NtOpenSession" => match crate::runtime::kernel_service(name) {
+            Some(id) => {
+                let st = crate::runtime::kernel_service_call(id, args);
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let (_, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-ob] kernel NtOpenSession('{raw}', access={:#x}) -> {st:#x}",
+                        args[1]
+                    );
+                }
+                st
+            }
+            None => STATUS_NOT_IMPLEMENTED,
+        },
         "NtCreateSymbolicLinkObject" => match crate::runtime::kernel_service(name) {
             Some(id) => {
                 let st = crate::runtime::kernel_service_call(id, args);
