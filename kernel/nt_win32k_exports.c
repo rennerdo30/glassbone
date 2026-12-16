@@ -16,6 +16,8 @@
 #include <linux/ctype.h>
 #include <linux/atomic.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/preempt.h>
 #include <linux/stdarg.h>
 #include <linux/file.h>
 #include <crypto/hash.h>
@@ -1654,8 +1656,25 @@ static void NTAPI w32_SkInitializePushLock(ULONG_PTR *lock)
 		*lock = 0;
 }
 
-static void NTAPI w32_SkAcquirePushLockExclusive(ULONG_PTR *lock) {}
-static void NTAPI w32_SkReleasePushLockExclusive(ULONG_PTR *lock) {}
+static void NTAPI w32_SkAcquirePushLockExclusive(ULONG_PTR *lock)
+{
+	if (!lock)
+		return;
+	while (!__sync_bool_compare_and_swap(lock, 0ULL, 1ULL)) {
+		if (fatal_signal_pending(current))
+			return;
+		if (in_atomic())
+			cpu_relax();
+		else
+			schedule_timeout_killable(1);
+	}
+}
+
+static void NTAPI w32_SkReleasePushLockExclusive(ULONG_PTR *lock)
+{
+	if (lock)
+		__sync_lock_test_and_set(lock, 0ULL);
+}
 
 static PVOID NTAPI w32_SkAllocatePool(ULONG pool_type, SIZE_T bytes, ULONG tag)
 {

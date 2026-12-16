@@ -229,6 +229,8 @@ struct gb_w32_parse_params {
 };
 
 static DECLARE_WAIT_QUEUE_HEAD(gb_w32_winsta_wq);
+static DECLARE_WAIT_QUEUE_HEAD(gb_fast_mutex_wq);
+static DECLARE_WAIT_QUEUE_HEAD(gb_run_once_wq);
 static unsigned long gb_w32_desktop_ready_mask;
 
 bool gb_w32_current_frame_aborted(void);
@@ -1000,6 +1002,8 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 
 	WRITE_ONCE(frame->aborted, true);
 	wake_up_all(&gb_w32_winsta_wq);
+	wake_up_all(&gb_fast_mutex_wq);
+	wake_up_all(&gb_run_once_wq);
 	complete(&frame->worker_resume);
 	wake_up_process(frame->worker_task);
 	gb_fast_res_wake_all();
@@ -1807,14 +1811,47 @@ static BOOLEAN NTAPI rt_ExIsFastResourceContended(PVOID res)
 	return contended;
 }
 
-static void NTAPI rt_ExEnterCriticalRegionAndAcquireFastMutexUnsafe(PVOID fm)
+static void NTAPI rt_ExEnterCriticalRegionAndAcquireFastMutexUnsafe(PVOID fm_ptr)
 {
-	(void)fm;
+	PFAST_MUTEX fm = fm_ptr;
+	u32 loops = 0;
+
+	if (!fm)
+		return;
+	while (!__sync_bool_compare_and_swap(&fm->Count, 1, 0)) {
+		if (gb_fast_res_should_abort()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+			return;
+		}
+		if (++loops == 2500U) {
+			void *ra = __builtin_return_address(0);
+			u64 base = (u64)(uintptr_t)gb_host_find_image_base_for_ptr(ra);
+
+			pr_warn_ratelimited(
+				"glassbone: FastMutexUnsafe %px wait >5s pid=%d count=%d owner=%px caller=%px(img=%llx+0x%llx)\n",
+				fm, current->pid, READ_ONCE(fm->Count), READ_ONCE(fm->Owner),
+				ra, base, base ? ((u64)(uintptr_t)ra - base) : 0ULL);
+		}
+		if (in_atomic())
+			cpu_relax();
+		else
+			wait_event_killable_timeout(gb_fast_mutex_wq,
+						    gb_fast_res_should_abort() ||
+						    READ_ONCE(fm->Count) == 1,
+						    msecs_to_jiffies(2));
+	}
+	WRITE_ONCE(fm->Owner, gb_fast_res_cur_owner());
 }
 
-static void NTAPI rt_ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(PVOID fm)
+static void NTAPI rt_ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(PVOID fm_ptr)
 {
-	(void)fm;
+	PFAST_MUTEX fm = fm_ptr;
+
+	if (!fm)
+		return;
+	WRITE_ONCE(fm->Owner, NULL);
+	__sync_lock_test_and_set(&fm->Count, 1);
+	wake_up_all(&gb_fast_mutex_wq);
 }
 
 static DEFINE_SPINLOCK(gb_interlocked_list_spin);
@@ -2805,23 +2842,34 @@ static NTSTATUS NTAPI rt_RtlRunOnceBeginInitialize(u64 *run_once, ULONG flags, P
 
 	if (!run_once)
 		return STATUS_INVALID_PARAMETER;
-	cur = READ_ONCE(*run_once);
-	if ((cur & 3ULL) == 2ULL) {
-		if (ctx)
-			*ctx = (PVOID)(uintptr_t)(cur & ~3ULL);
-		return STATUS_SUCCESS;
+	for (;;) {
+		cur = READ_ONCE(*run_once);
+		if ((cur & 3ULL) == 2ULL) {
+			if (ctx)
+				*ctx = (PVOID)(uintptr_t)(cur & ~3ULL);
+			return STATUS_SUCCESS;
+		}
+		if (flags & 1U) /* RTL_RUN_ONCE_CHECK_ONLY */
+			return STATUS_UNSUCCESSFUL;
+		if (flags & 2U) /* RTL_RUN_ONCE_ASYNC */
+			return STATUS_PENDING;
+		if (cur == 0ULL) {
+			if (cmpxchg(run_once, 0ULL, 1ULL) == 0ULL)
+				return STATUS_PENDING;
+			continue;
+		}
+		if (gb_fast_res_should_abort()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
+			return STATUS_UNSUCCESSFUL;
+		}
+		if (in_atomic())
+			cpu_relax();
+		else
+			wait_event_killable_timeout(gb_run_once_wq,
+						    gb_fast_res_should_abort() ||
+						    READ_ONCE(*run_once) != cur,
+						    msecs_to_jiffies(10));
 	}
-	if (flags & 1U) /* RTL_RUN_ONCE_CHECK_ONLY */
-		return STATUS_UNSUCCESSFUL;
-	if (cmpxchg(run_once, 0ULL, 1ULL) == 0ULL)
-		return STATUS_PENDING;
-	cur = READ_ONCE(*run_once);
-	if ((cur & 3ULL) == 2ULL) {
-		if (ctx)
-			*ctx = (PVOID)(uintptr_t)(cur & ~3ULL);
-		return STATUS_SUCCESS;
-	}
-	return STATUS_PENDING;
 }
 
 static NTSTATUS NTAPI rt_RtlRunOnceComplete(u64 *run_once, ULONG flags, PVOID ctx)
@@ -2830,9 +2878,11 @@ static NTSTATUS NTAPI rt_RtlRunOnceComplete(u64 *run_once, ULONG flags, PVOID ct
 		return STATUS_INVALID_PARAMETER;
 	if (flags & 4U) { /* RTL_RUN_ONCE_INIT_FAILED */
 		WRITE_ONCE(*run_once, 0ULL);
+		wake_up_all(&gb_run_once_wq);
 		return STATUS_SUCCESS;
 	}
 	WRITE_ONCE(*run_once, ((u64)(uintptr_t)ctx & ~3ULL) | 2ULL);
+	wake_up_all(&gb_run_once_wq);
 	return STATUS_SUCCESS;
 }
 
