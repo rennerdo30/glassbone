@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../../include/glassbone_uapi.h"
@@ -650,22 +651,81 @@ int main(void)
 	st = svc_call(s_del, args);
 	check(st == STATUS_SUCCESS, "NtDeleteFile removes empty test directory");
 
-	/* 8. Large-directory case-insensitive lookup (virtiofs multi-page readdir regression) */
+	/* 8. Large-directory case-insensitive lookup (multi-page readdir regression) */
 	{
-		uint16_t k32_w[128];
+		char ldir[128], lpath[192], nt_target[256];
+		uint16_t k32_w[256];
 		struct ustr k32_us;
 		struct file_basic_info bi;
+		int ci_ok = 1;
 
-		make_ustr(&k32_us, k32_w, "\\??\\C:\\Windows\\SYSTEM32\\KERNEL32.DLL");
+		snprintf(ldir, sizeof(ldir), "/tmp/gb_ci_large_%ld", (long)getpid());
+		if (mkdir(ldir, 0755) < 0 && errno != EEXIST)
+			ci_ok = 0;
+		for (int idx = 0; ci_ok && idx < 500; idx++) {
+			int tfd;
+
+			if (idx == 499)
+				snprintf(lpath, sizeof(lpath), "%s/Zebra_MixedCase_499.Dll", ldir);
+			else
+				snprintf(lpath, sizeof(lpath), "%s/entry_%04d_placeholder_name.dat", ldir, idx);
+			tfd = open(lpath, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+			if (tfd < 0)
+				ci_ok = 0;
+			else
+				close(tfd);
+		}
+		if (ci_ok) {
+			snprintf(nt_target, sizeof(nt_target),
+				 "\\??\\Z:\\tmp\\gb_ci_large_%ld\\ZEBRA_MIXEDCASE_499.DLL",
+				 (long)getpid());
+			make_ustr(&k32_us, k32_w, nt_target);
+			memset(&oa, 0, sizeof(oa));
+			oa.length = sizeof(oa);
+			oa.object_name = &k32_us;
+			oa.attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+			memset(&bi, 0, sizeof(bi));
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&oa;
+			args[1] = (uintptr_t)&bi;
+			st = svc_call(s_qattr, args);
+			check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+			      "case-insensitive NtQueryAttributesFile finds mixed-case file in 500-entry dir");
+		} else {
+			check(0, "setup 500-entry dir for case-insensitive NtQueryAttributesFile");
+		}
+		for (int idx = 0; idx < 500; idx++) {
+			if (idx == 499)
+				snprintf(lpath, sizeof(lpath), "%s/Zebra_MixedCase_499.Dll", ldir);
+			else
+				snprintf(lpath, sizeof(lpath), "%s/entry_%04d_placeholder_name.dat", ldir, idx);
+			unlink(lpath);
+		}
+		rmdir(ldir);
+
+		/* Also verify Windows System32 KERNEL32.DLL when Windows sysroot or win11-ro is mounted */
+		make_ustr(&k32_us, k32_w, "\\??\\C:\\Windows\\System32");
 		memset(&oa, 0, sizeof(oa));
 		oa.length = sizeof(oa);
 		oa.object_name = &k32_us;
+		oa.attributes = 0x40;
+		memset(&bi, 0, sizeof(bi));
 		memset(args, 0, sizeof(args));
 		args[0] = (uintptr_t)&oa;
 		args[1] = (uintptr_t)&bi;
-		st = svc_call(s_qattr, args);
-		check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
-		      "case-insensitive NtQueryAttributesFile finds KERNEL32.DLL in large System32 dir");
+		if (svc_call(s_qattr, args) == STATUS_SUCCESS) {
+			make_ustr(&k32_us, k32_w, "\\??\\C:\\Windows\\SYSTEM32\\KERNEL32.DLL");
+			memset(&bi, 0, sizeof(bi));
+			st = svc_call(s_qattr, args);
+			check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+			      "case-insensitive NtQueryAttributesFile finds KERNEL32.DLL in large System32 dir");
+		} else if (access("/tmp/win11-ro/Windows/System32", F_OK) == 0) {
+			make_ustr(&k32_us, k32_w, "\\??\\Z:\\tmp\\win11-ro\\Windows\\SYSTEM32\\KERNEL32.DLL");
+			memset(&bi, 0, sizeof(bi));
+			st = svc_call(s_qattr, args);
+			check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+			      "case-insensitive NtQueryAttributesFile finds KERNEL32.DLL in large System32 dir");
+		}
 	}
 
 	/* 9. Milestone 12: Ring-0 \Device\DeviceApi\{CMNotify,CMApi} + NtDeviceIoControlFile */
@@ -2036,6 +2096,21 @@ int main(void)
 		st = svc_call(s_create, args);
 		check(st == 0xC0000002U /* STATUS_NOT_IMPLEMENTED */ && nh == 0,
 		      "Regular named pipe endpoint \\Device\\NamedPipe\\svcctl stays unintercepted");
+
+		/* 12f. Uninstalled \Device\* paths (e.g. \Device\SrpDevice) return OBJECT_NAME_NOT_FOUND */
+		make_ustr(&path_us, path_w, "\\Device\\SrpDevice");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&nh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND && nh == 0,
+		      "Uninstalled \\Device\\SrpDevice returns STATUS_OBJECT_NAME_NOT_FOUND (not 0xc0000002)");
 	}
 
 	close(g_fd);

@@ -104,7 +104,8 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_PRIVATE_GUARD             0x100U
 #define GB_VM_USER_END               0x00007fffffff0000ULL
 
-#define GB_MEM_PRESERVE_PLACEHOLDER  0x00000002U
+#define GB_MEM_UNMAP_WITH_TRANSIENT_BOOST 0x00000001U
+#define GB_MEM_PRESERVE_PLACEHOLDER       0x00000002U
 
 #define GB_SEC_ALLOC_GRANULARITY     0x10000ULL /* 64KB Windows view granularity */
 #define GB_SEC_MAX_SHMEM_SIZE        (1024ULL * 1024ULL * 1024ULL) /* 1 GiB cap */
@@ -3291,7 +3292,7 @@ static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)
 
 	if (!base)
 		return GB_STATUS_NOT_MAPPED_VIEW;
-	if (flags & ~GB_MEM_PRESERVE_PLACEHOLDER)
+	if (flags & ~(GB_MEM_UNMAP_WITH_TRANSIENT_BOOST | GB_MEM_PRESERVE_PLACEHOLDER))
 		return STATUS_NOT_SUPPORTED;
 
 	st = gb_sec_resolve_process_target(proc_h, GB_SEC_PROCESS_VM_OPERATION,

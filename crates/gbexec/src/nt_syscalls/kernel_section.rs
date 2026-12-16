@@ -155,6 +155,12 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => {
             let base = args[1] as usize;
+            // Fixed-base DBWIN_BUFFER stays mapped for the process debug capture hook.
+            if self_handle(args[0])
+                && with_nt(|st| st.dbwin_buf != 0 && base == st.dbwin_buf as usize)
+            {
+                return Some(STATUS_SUCCESS);
+            }
             // If gbexec tracks this view (SEC_IMAGE or legacy section), let gbexec unmap it.
             if self_handle(args[0])
                 && with_nt(|st| {

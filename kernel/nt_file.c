@@ -928,6 +928,41 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, bool may_cre
 	return out[0] == '/';
 }
 
+/*
+ * Uninstalled \Device\* paths (e.g. \Device\SrpDevice, \Device\KsecDD,
+ * \Device\CNG, \Device\AppID) must return STATUS_OBJECT_NAME_NOT_FOUND rather
+ * than STATUS_NOT_IMPLEMENTED. Keep \Device\Null and \Device\NamedPipe* on
+ * STATUS_NOT_IMPLEMENTED so the loader's legacy Null/NamedPipe paths still
+ * handle them.
+ */
+static bool gb_file_is_uninstalled_device_path(HANDLE root_h, const char *nt_path)
+{
+	const char *dev, *slash;
+	char dev_root[GLASSBONE_MAX_NAME];
+	size_t root_len;
+
+	if (root_h != NULL || !nt_path || strncasecmp(nt_path, "\\Device\\", 8) != 0)
+		return false;
+	dev = nt_path + 8;
+	if (!strcasecmp(dev, "Null"))
+		return false;
+	if (!strncasecmp(dev, "NamedPipe", 9) &&
+	    (dev[9] == '\0' || dev[9] == '\\'))
+		return false;
+	if (!strncasecmp(dev, "Mailslot", 8) &&
+	    (dev[8] == '\0' || dev[8] == '\\'))
+		return false;
+	slash = strchr(dev, '\\');
+	root_len = slash ? (size_t)(slash - nt_path) : strlen(nt_path);
+	if (root_len > 8 && root_len < sizeof(dev_root)) {
+		memcpy(dev_root, nt_path, root_len);
+		dev_root[root_len] = '\0';
+		if (gb_host_find_device_object(dev_root) != NULL)
+			return false;
+	}
+	return true;
+}
+
 bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz)
 {
 	return gb_file_nt_to_linux(root_h, nt_path, false, out, out_sz, NULL, 0);
@@ -1642,7 +1677,8 @@ device_fail:
 	} else {
 		if (!gb_file_nt_to_linux(root_h, nt_raw, may_create, raw_linux, PATH_MAX,
 					 nt_full, GLASSBONE_MAX_WIN_PATH)) {
-			st = STATUS_NOT_IMPLEMENTED;
+			st = gb_file_is_uninstalled_device_path(root_h, nt_raw) ?
+			     STATUS_OBJECT_NAME_NOT_FOUND : STATUS_NOT_IMPLEMENTED;
 			goto out_free;
 		}
 
@@ -3115,7 +3151,8 @@ static NTSTATUS gb_file_stat_oa(u64 oa_ptr, bool full, u64 out_ptr)
 		return STATUS_NO_MEMORY;
 	}
 	if (!gb_file_nt_to_linux(root_h, nt_name, false, raw_linux, PATH_MAX, NULL, 0)) {
-		st = STATUS_NOT_IMPLEMENTED;
+		st = gb_file_is_uninstalled_device_path(root_h, nt_name) ?
+		     STATUS_OBJECT_NAME_NOT_FOUND : STATUS_NOT_IMPLEMENTED;
 		goto out_free;
 	}
 	if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, false) ||
@@ -3190,7 +3227,8 @@ NTSTATUS gb_svc_NtDeleteFile(const u64 *a)
 		return STATUS_NO_MEMORY;
 	}
 	if (!gb_file_nt_to_linux(root_h, nt_name, false, raw_linux, PATH_MAX, NULL, 0)) {
-		st = STATUS_NOT_IMPLEMENTED;
+		st = gb_file_is_uninstalled_device_path(root_h, nt_name) ?
+		     STATUS_OBJECT_NAME_NOT_FOUND : STATUS_NOT_IMPLEMENTED;
 		goto out_free;
 	}
 	if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, false)) {

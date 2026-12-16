@@ -14,17 +14,22 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/ipv6.h>
 #include <linux/mm.h>
 #include <linux/net.h>
 #include <linux/nsproxy.h>
 #include <linux/pid.h>
 #include <linux/poll.h>
 #include <linux/sched/signal.h>
+#include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/tcp.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <linux/workqueue.h>
 #include <net/ip.h>
+#include <net/ipv6.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
 #include <net/tcp_states.h>
@@ -35,19 +40,28 @@
 #include "nt_ke.h"
 #include "nt_ob.h"
 
-#define AFD_BIND           0x12003
-#define AFD_CONNECT        0x12007
-#define AFD_RECEIVE        0x12017
-#define AFD_SEND           0x1201f
-#define AFD_POLL           0x12024
-#define AFD_DISCONNECT     0x1202b
-#define AFD_ADDRESS        0x1202f
-#define AFD_SET_INFO       0x1203b
-#define AFD_PEER           0x1203f
-#define AFD_GET_CONTEXT    0x12043
-#define AFD_SET_CONTEXT    0x12047
-#define AFD_GET_INFO       0x1207b
-#define AFD_TRANSPORT      0x120bf
+#define AFD_BIND                0x12003
+#define AFD_CONNECT             0x12007
+#define AFD_START_LISTEN        0x1200b
+#define AFD_RECEIVE             0x12017
+#define AFD_SEND                0x1201f
+#define AFD_POLL                0x12024
+#define AFD_DISCONNECT          0x1202b
+#define AFD_ADDRESS             0x1202f
+#define AFD_SET_INFO            0x1203b
+#define AFD_PEER                0x1203f
+#define AFD_GET_CONTEXT         0x12043
+#define AFD_SET_CONTEXT         0x12047
+#define AFD_GET_INFO            0x1207b
+#define AFD_EVENT_SELECT        0x12087
+#define AFD_ENUM_NETWORK_EVENTS 0x1208b
+#define AFD_TRANSPORT           0x120bf
+
+#define WIN_AF_INET6            23U
+#define AFD_ENDPOINT_CONN_LESS  0x00000001U
+#define AFD_ENDPOINT_MSG_ORIENT 0x00000010U
+#define AFD_ENDPOINT_ALLOWED    (AFD_ENDPOINT_CONN_LESS | AFD_ENDPOINT_MSG_ORIENT | BIT(24))
+#define AFD_NUM_POLL_EVENTS     13U
 
 #define AFD_READABLE       0x001
 #define AFD_URGENT         0x002
@@ -56,6 +70,7 @@
 #define AFD_ABORT          0x010
 #define AFD_CLOSED         0x020
 #define AFD_CONNECTED      0x040
+#define AFD_ACCEPT         0x080
 #define AFD_CONNECT_FAILED 0x100
 #define AFD_READ           1U
 #define AFD_WRITE          2U
@@ -75,10 +90,26 @@ struct gb_afd {
 	struct mutex lock;
 	void *context;
 	u32 context_len;
+	u16 win_family;
+	u16 linux_family;
+	int sock_type;
+	int sock_proto;
+	PKEVENT select_event;
+	u32 select_mask;
+	u32 snd_timeout_ms;
+	u32 rcv_timeout_ms;
+	u16 linger_onoff;
+	u16 linger_sec;
 	bool closed;
 	bool nonblocking;
 	bool reuse_unicast;
+	bool circular_queueing;
+	bool report_port_unreach;
+	bool tcp_nodelay;
+	bool v6only;
+	bool exclusive_addr;
 	bool bound;
+	bool listening;
 	bool connecting;
 	bool connected;
 	u64 connected_at;
@@ -128,9 +159,10 @@ static bool afd_current_ns(struct gb_afd *ep)
 }
 
 /* FILE_FULL_EA_INFORMATION followed by AfdOpenPacketXX and
- * AFD_OPEN_PACKET. No named transport, group, raw or datagram support.
+ * AFD_OPEN_PACKET. Supports IPv4/IPv6 loopback TCP and UDP endpoints.
  */
-static NTSTATUS afd_parse_ea(u64 ea, u32 len)
+static NTSTATUS afd_parse_ea(u64 ea, u32 len, u16 *win_af, u16 *linux_af,
+			     int *sock_type, int *sock_proto)
 {
 	struct {
 		u32 next;
@@ -152,16 +184,39 @@ static NTSTATUS afd_parse_ea(u64 ea, u32 len)
 	    p.value_len < 24 || p.value_len > len - 24 || len - 24 - p.value_len > 3 ||
 	    p.transport_bytes > p.value_len - 24 || (p.transport_bytes & 1))
 		return STATUS_INVALID_PARAMETER;
-	if (p.transport_bytes || p.group || (p.endpoint_flags & ~BIT(24)) ||
-	    p.family != AF_INET || p.type != SOCK_STREAM ||
-	    (p.protocol && p.protocol != IPPROTO_TCP))
-		return STATUS_NOT_SUPPORTED;
+	if (p.transport_bytes || p.group || (p.endpoint_flags & ~AFD_ENDPOINT_ALLOWED))
+		goto unsupported;
+	if (p.family == AF_INET) {
+		*win_af = AF_INET;
+		*linux_af = AF_INET;
+	} else if (p.family == WIN_AF_INET6) {
+		*win_af = WIN_AF_INET6;
+		*linux_af = AF_INET6;
+	} else {
+		goto unsupported;
+	}
+	if (p.type == SOCK_STREAM && (!p.protocol || p.protocol == IPPROTO_TCP)) {
+		*sock_type = SOCK_STREAM;
+		*sock_proto = IPPROTO_TCP;
+	} else if (p.type == SOCK_DGRAM && (!p.protocol || p.protocol == IPPROTO_UDP)) {
+		*sock_type = SOCK_DGRAM;
+		*sock_proto = IPPROTO_UDP;
+	} else {
+		goto unsupported;
+	}
 	return STATUS_SUCCESS;
+unsupported:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[afd]: open UNSUPPORTED flags=%x group=%u family=%u type=%u proto=%u transport=%u\n",
+			p.endpoint_flags, p.group, p.family, p.type, p.protocol, p.transport_bytes);
+	return STATUS_NOT_SUPPORTED;
 }
 
 NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 {
 	struct gb_afd *ep;
+	u16 win_af = AF_INET, linux_af = AF_INET;
+	int sock_type = SOCK_STREAM, sock_proto = IPPROTO_TCP;
 	NTSTATUS st;
 	int err;
 
@@ -174,7 +229,7 @@ NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 		if (len)
 			return STATUS_NOT_SUPPORTED;
 	} else {
-		st = afd_parse_ea(ea, len);
+		st = afd_parse_ea(ea, len, &win_af, &linux_af, &sock_type, &sock_proto);
 		if (!NT_SUCCESS(st))
 			return st;
 	}
@@ -190,8 +245,13 @@ NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 		*out = ep;
 		return STATUS_SUCCESS;
 	}
+	ep->win_family = win_af;
+	ep->linux_family = linux_af;
+	ep->sock_type = sock_type;
+	ep->sock_proto = sock_proto;
+	ep->v6only = (linux_af == AF_INET6);
 	/* sock_create uses the invoking task's credentials and net namespace. */
-	err = sock_create(AF_INET, SOCK_STREAM, IPPROTO_TCP, &ep->sock);
+	err = sock_create(linux_af, sock_type, sock_proto, &ep->sock);
 	if (err)
 		goto fail;
 	ep->file = sock_alloc_file(ep->sock, O_NONBLOCK, NULL);
@@ -252,6 +312,10 @@ void gb_afd_close(struct gb_afd *ep)
 void gb_afd_free(struct gb_afd *ep)
 {
 	if (ep) {
+		if (ep->select_event) {
+			gb_ob_dereference(ep->select_event);
+			ep->select_event = NULL;
+		}
 		if (ep->file)
 			fput(ep->file);
 		if (ep->owner) {
@@ -275,37 +339,79 @@ static NTSTATUS afd_put(void __user *out, u32 size, const void *data, u32 len, u
 
 static NTSTATUS afd_address(struct gb_afd *ep, bool peer, void __user *out, u32 size, u64 *info)
 {
-	struct sockaddr_in addr = {};
+	struct sockaddr_storage addr = {};
+	u32 out_len;
 	int n;
 
-	n = peer ? kernel_getpeername(ep->sock, (void *)&addr) :
-		   kernel_getsockname(ep->sock, (void *)&addr);
+	n = peer ? kernel_getpeername(ep->sock, (struct sockaddr *)&addr) :
+		   kernel_getsockname(ep->sock, (struct sockaddr *)&addr);
 	if (n < 0)
 		return afd_error(n);
-	return afd_put(out, size, &addr, sizeof(addr), info);
+	if (addr.ss_family == AF_INET6) {
+		addr.ss_family = WIN_AF_INET6;
+		out_len = sizeof(struct sockaddr_in6);
+	} else {
+		out_len = sizeof(struct sockaddr_in);
+	}
+	return afd_put(out, size, &addr, out_len, info);
 }
 
 static NTSTATUS afd_bind(struct gb_afd *ep, const void __user *in, u32 len,
 			 void __user *out, u32 size, u64 *info)
 {
-	struct { u32 sharing; struct sockaddr_in local; } request;
-	int err;
+	struct sockaddr_storage bind_addr = {};
+	int bind_len, err;
 
-	if (len < sizeof(request))
-		return STATUS_INVALID_PARAMETER;
-	if (size && size < sizeof(request.local))
-		return STATUS_BUFFER_TOO_SMALL;
-	if (copy_from_user(&request, in, sizeof(request)))
-		return STATUS_ACCESS_VIOLATION;
-	if (request.sharing > 3 || request.local.sin_family != AF_INET ||
-	    request.local.sin_port || (request.local.sin_addr.s_addr &&
-	    request.local.sin_addr.s_addr != htonl(INADDR_LOOPBACK)))
-		return STATUS_NOT_SUPPORTED;
-	/* A wildcard ephemeral bind is confined to the transport's loopback scope. */
-	request.local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (ep->linux_family == AF_INET6) {
+		struct { u32 sharing; struct sockaddr_in6 local; } req6;
+
+		if (len < sizeof(req6))
+			return STATUS_INVALID_PARAMETER;
+		if (size && size < sizeof(req6.local))
+			return STATUS_BUFFER_TOO_SMALL;
+		if (copy_from_user(&req6, in, sizeof(req6)))
+			return STATUS_ACCESS_VIOLATION;
+		if (req6.sharing > 3 || req6.local.sin6_family != WIN_AF_INET6 ||
+		    req6.local.sin6_port ||
+		    (!ipv6_addr_any(&req6.local.sin6_addr) &&
+		     !ipv6_addr_loopback(&req6.local.sin6_addr))) {
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[afd]: bind6 UNSUPPORTED sharing=%u af=%u port=%u\n",
+					req6.sharing, req6.local.sin6_family, ntohs(req6.local.sin6_port));
+			return STATUS_NOT_SUPPORTED;
+		}
+		static const struct in6_addr loop6 = IN6ADDR_LOOPBACK_INIT;
+
+		req6.local.sin6_family = AF_INET6;
+		req6.local.sin6_addr = loop6;
+		memcpy(&bind_addr, &req6.local, sizeof(req6.local));
+		bind_len = sizeof(req6.local);
+	} else {
+		struct { u32 sharing; struct sockaddr_in local; } request;
+
+		if (len < sizeof(request))
+			return STATUS_INVALID_PARAMETER;
+		if (size && size < sizeof(request.local))
+			return STATUS_BUFFER_TOO_SMALL;
+		if (copy_from_user(&request, in, sizeof(request)))
+			return STATUS_ACCESS_VIOLATION;
+		if (request.sharing > 3 || request.local.sin_family != AF_INET ||
+		    request.local.sin_port || (request.local.sin_addr.s_addr &&
+		    request.local.sin_addr.s_addr != htonl(INADDR_LOOPBACK))) {
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[afd]: bind4 UNSUPPORTED sharing=%u af=%u port=%u addr=%08x\n",
+					request.sharing, request.local.sin_family,
+					ntohs(request.local.sin_port), ntohl(request.local.sin_addr.s_addr));
+			return STATUS_NOT_SUPPORTED;
+		}
+		/* A wildcard ephemeral bind is confined to the transport's loopback scope. */
+		request.local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		memcpy(&bind_addr, &request.local, sizeof(request.local));
+		bind_len = sizeof(request.local);
+	}
 	mutex_lock(&ep->lock);
 	err = ep->bound || ep->connecting ? -EINVAL :
-		kernel_bind(ep->sock, (void *)&request.local, sizeof(request.local));
+		kernel_bind(ep->sock, (void *)&bind_addr, bind_len);
 	if (!err)
 		ep->bound = true;
 	mutex_unlock(&ep->lock);
@@ -330,7 +436,8 @@ struct afd_async_connect {
 	struct afd_iosb iosb, result;
 	struct gb_afd *helper, *ep;
 	PVOID target;
-	struct sockaddr_in remote;
+	struct sockaddr_storage remote;
+	int remote_len;
 };
 
 static struct workqueue_struct *afd_workers;
@@ -410,8 +517,8 @@ static NTSTATUS afd_connect_result(struct gb_afd *ep, int err)
  * request cannot replace the peer. Finalize the existing Linux handshake
  * or disconnect it on timeout, explicit cancellation, or last close.
  */
-static NTSTATUS afd_finish_connect(struct gb_afd *ep, struct sockaddr_in *remote,
-				   struct afd_request *r)
+static NTSTATUS afd_finish_connect(struct gb_afd *ep, struct sockaddr_storage *remote,
+				   int remote_len, struct afd_request *r)
 {
 	const struct sock *sk = ep->sock->sk;
 	long left;
@@ -427,7 +534,7 @@ static NTSTATUS afd_finish_connect(struct gb_afd *ep, struct sockaddr_in *remote
 		kernel_connect(ep->sock, (void *)&unspec, sizeof(unspec), O_NONBLOCK);
 		err = !left ? -ETIMEDOUT : -EINTR;
 	} else if (ep->sock->state == SS_CONNECTING) {
-		err = kernel_connect(ep->sock, (void *)remote, sizeof(*remote), O_NONBLOCK);
+		err = kernel_connect(ep->sock, (void *)remote, remote_len, O_NONBLOCK);
 	} else {
 		err = -ENOTCONN;
 	}
@@ -444,7 +551,7 @@ static void afd_complete_connect(struct work_struct *work)
 	spin_lock(&helper->pending_lock);
 	job->request.task = current;
 	spin_unlock(&helper->pending_lock);
-	st = afd_finish_connect(job->ep, &job->remote, &job->request);
+	st = afd_finish_connect(job->ep, &job->remote, job->remote_len, &job->request);
 	spin_lock(&helper->pending_lock);
 	list_del(&job->request.entry);
 	spin_unlock(&helper->pending_lock);
@@ -467,8 +574,9 @@ static void afd_complete_connect(struct work_struct *work)
 	afd_free_job(job);
 }
 
-static NTSTATUS afd_connect_socket(struct gb_afd *ep, struct sockaddr_in *remote,
-				   struct afd_request *r, struct afd_async_connect *job)
+static NTSTATUS afd_connect_socket(struct gb_afd *ep, struct sockaddr_storage *remote,
+				   int remote_len, struct afd_request *r,
+				   struct afd_async_connect *job)
 {
 	struct gb_afd *helper;
 	int err;
@@ -486,18 +594,19 @@ static NTSTATUS afd_connect_socket(struct gb_afd *ep, struct sockaddr_in *remote
 	WRITE_ONCE(ep->connecting, true);
 	WRITE_ONCE(ep->connect_error, STATUS_SUCCESS);
 	xchg(&ep->pending_error, 0);
-	err = kernel_connect(ep->sock, (void *)remote, sizeof(*remote), O_NONBLOCK);
+	err = kernel_connect(ep->sock, (void *)remote, remote_len, O_NONBLOCK);
 	if (err != -EINPROGRESS)
 		return afd_connect_result(ep, err);
 	mutex_unlock(&ep->lock);
 	if (!job || READ_ONCE(ep->sock->sk->sk_state) != TCP_SYN_SENT)
-		return afd_finish_connect(ep, remote, r);
+		return afd_finish_connect(ep, remote, remote_len, r);
 	helper = job->helper;
 	INIT_WORK(&job->work, afd_complete_connect);
 	job->completion = *r->completion;
 	gb_ob_reference(job->completion.file);
 	job->ep = ep;
 	job->remote = *remote;
+	job->remote_len = remote_len;
 	job->request.thread = get_pid(r->thread);
 	job->request.process = get_pid(r->process);
 	job->request.iosb = r->iosb;
@@ -512,38 +621,68 @@ static NTSTATUS afd_connect_socket(struct gb_afd *ep, struct sockaddr_in *remote
 static NTSTATUS afd_connect(struct gb_afd *file, u64 handle, const void __user *in,
 			    u32 len, void __user *out, u32 size, struct afd_request *r)
 {
-	struct { u8 san; u64 root, leaf; struct sockaddr_in remote; } req;
+	struct { u8 san; u64 root, leaf; } hdr;
+	struct sockaddr_storage remote = {};
+	int remote_len = 0;
+	u16 raw_af = 0;
 	struct afd_async_connect *job = NULL;
 	struct gb_afd *ep = file;
 	PVOID ref = NULL;
 	NTSTATUS st;
 
-	if (len < sizeof(req))
+	if (len < sizeof(hdr) + sizeof(struct sockaddr_in))
 		return STATUS_INVALID_PARAMETER;
 	if (size && size < sizeof(IO_STATUS_BLOCK))
 		return STATUS_BUFFER_TOO_SMALL;
-	if (copy_from_user(&req, in, sizeof(req)))
+	if (copy_from_user(&hdr, in, sizeof(hdr)) ||
+	    copy_from_user(&raw_af, (const u8 __user *)in + sizeof(hdr), sizeof(raw_af)))
 		return STATUS_ACCESS_VIOLATION;
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[afd]: connect helper=%d san=%d root=%d leaf=%d self=%d af=%u\n",
-			!!file->owner, !!req.san, req.root && req.root != U64_MAX,
-			req.leaf && req.leaf != U64_MAX, req.leaf == handle, req.remote.sin_family);
-	if (req.san || (req.root && req.root != U64_MAX) ||
-	    req.remote.sin_family != AF_INET || !req.remote.sin_port ||
-	    req.remote.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+			!!file->owner, !!hdr.san, hdr.root && hdr.root != U64_MAX,
+			hdr.leaf && hdr.leaf != U64_MAX, hdr.leaf == handle, raw_af);
+	if (hdr.san || (hdr.root && hdr.root != U64_MAX))
 		return STATUS_NOT_SUPPORTED;
+	if (raw_af == AF_INET) {
+		struct sockaddr_in sa4;
+
+		if (copy_from_user(&sa4, (const u8 __user *)in + sizeof(hdr), sizeof(sa4)))
+			return STATUS_ACCESS_VIOLATION;
+		if (!sa4.sin_port || sa4.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+			return STATUS_NOT_SUPPORTED;
+		memcpy(&remote, &sa4, sizeof(sa4));
+		remote_len = sizeof(sa4);
+	} else if (raw_af == WIN_AF_INET6) {
+		struct sockaddr_in6 sa6;
+
+		if (len < sizeof(hdr) + sizeof(sa6))
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(&sa6, (const u8 __user *)in + sizeof(hdr), sizeof(sa6)))
+			return STATUS_ACCESS_VIOLATION;
+		if (!sa6.sin6_port || !ipv6_addr_loopback(&sa6.sin6_addr))
+			return STATUS_NOT_SUPPORTED;
+		sa6.sin6_family = AF_INET6;
+		memcpy(&remote, &sa6, sizeof(sa6));
+		remote_len = sizeof(sa6);
+	} else {
+		return STATUS_NOT_SUPPORTED;
+	}
 	if (file->owner) {
 		ACCESS_MASK grant;
 
-		st = gb_file_afd_get((HANDLE)(uintptr_t)req.leaf, &ref, &ep, &grant);
+		st = gb_file_afd_get((HANDLE)(uintptr_t)hdr.leaf, &ref, &ep, &grant);
 		if (!NT_SUCCESS(st))
 			return st;
 		if (!ep->sock || !afd_current_ns(ep) || !(grant & AFD_WRITE)) {
 			gb_ob_dereference(ref);
 			return STATUS_ACCESS_DENIED;
 		}
-	} else if (req.leaf && req.leaf != U64_MAX && req.leaf != handle) {
+	} else if (hdr.leaf && hdr.leaf != U64_MAX && hdr.leaf != handle) {
 		return STATUS_NOT_SUPPORTED;
+	}
+	if (remote.ss_family != ep->linux_family) {
+		st = STATUS_NOT_SUPPORTED;
+		goto release;
 	}
 	if (file->owner && r->completion) {
 		/* Bound both worker occupancy and transient pinned memory across
@@ -563,7 +702,7 @@ static NTSTATUS afd_connect(struct gb_afd *file, u64 handle, const void __user *
 			goto release;
 		}
 	}
-	st = afd_connect_socket(ep, &req.remote, r, job);
+	st = afd_connect_socket(ep, &remote, remote_len, r, job);
 	if (st == STATUS_PENDING)
 		return st;
 release:
@@ -612,7 +751,19 @@ static u32 afd_ready(struct gb_afd *ep, NTSTATUS *status)
 	*status = STATUS_SUCCESS;
 	if (READ_ONCE(ep->closed))
 		return AFD_CLOSED;
-	if (!READ_ONCE(ep->connected)) {
+	if (READ_ONCE(ep->listening)) {
+		bits = vfs_poll(ep->file, NULL);
+		if (bits & EPOLLIN)
+			mask |= AFD_ACCEPT | AFD_READABLE;
+		if (bits & EPOLLERR) {
+			err = READ_ONCE(ep->sock->sk->sk_err);
+			*status = afd_error(err ? -err : -ECONNRESET);
+			mask |= AFD_ABORT;
+		}
+		return mask;
+	}
+	if (!READ_ONCE(ep->connected) &&
+	    !(ep->sock_type == SOCK_DGRAM && READ_ONCE(ep->bound))) {
 		*status = READ_ONCE(ep->connect_error);
 		return NT_SUCCESS(*status) ? 0 : AFD_CONNECT_FAILED;
 	}
@@ -630,7 +781,7 @@ static u32 afd_ready(struct gb_afd *ep, NTSTATUS *status)
 		*status = afd_error(err ? -err : -ECONNRESET);
 		mask |= AFD_ABORT;
 	}
-	return mask | AFD_CONNECTED;
+	return READ_ONCE(ep->connected) ? (mask | AFD_CONNECTED) : mask;
 }
 
 /* Relative or absolute NT time in units of 100 ns. Threads wait on the
@@ -831,6 +982,7 @@ static NTSTATUS afd_information(struct gb_afd *ep, bool set, const void __user *
 {
 	struct { u32 type, pad; u64 value; } p;
 	struct sock *sk = ep->sock->sk;
+	int val;
 
 	if (len < sizeof(p))
 		return STATUS_INVALID_PARAMETER;
@@ -840,15 +992,38 @@ static NTSTATUS afd_information(struct gb_afd *ep, bool set, const void __user *
 		pr_info_ratelimited("glassbone[afd]: %s information class=%u\n",
 				    set ? "set" : "get", p.type);
 	if (set) {
-		if (p.type == 2) { /* AFD_NONBLOCKING_MODE */
+		switch (p.type) {
+		case 0: /* AFD_INLINE_MODE */
+			val = (u8)p.value != 0;
+			return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, SO_OOBINLINE,
+							 KERNEL_SOCKPTR(&val), sizeof(val)));
+		case 2: /* AFD_NONBLOCKING_MODE */
 			WRITE_ONCE(ep->nonblocking, (u8)p.value != 0);
 			return STATUS_SUCCESS;
+		case 6: /* AFD_RECEIVE_WINDOW_SIZE */
+			val = (int)min_t(u64, p.value, (u64)INT_MAX);
+			return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, SO_RCVBUF,
+							 KERNEL_SOCKPTR(&val), sizeof(val)));
+		case 7: /* AFD_SEND_WINDOW_SIZE */
+			val = (int)min_t(u64, p.value, (u64)INT_MAX);
+			return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, SO_SNDBUF,
+							 KERNEL_SOCKPTR(&val), sizeof(val)));
+		case 9: /* AFD_CIRCULAR_QUEUEING */
+			WRITE_ONCE(ep->circular_queueing, (u8)p.value != 0);
+			return STATUS_SUCCESS;
+		case 11: /* AFD_REPORT_PORT_UNREACHABLE */
+			WRITE_ONCE(ep->report_port_unreach, (u8)p.value != 0);
+			return STATUS_SUCCESS;
+		default:
+			return STATUS_NOT_SUPPORTED;
 		}
-		return STATUS_NOT_SUPPORTED;
 	}
 	p.pad = 0;
 	switch (p.type) {
+	case 0: p.value = sock_flag(sk, SOCK_URGINLINE) ? 1 : 0; break;
 	case 2: p.value = READ_ONCE(ep->nonblocking); break;
+	case 4: p.value = 65536; break; /* AFD_MAX_SEND_SIZE */
+	case 5: p.value = 0; break; /* AFD_SENDS_PENDING */
 	case 6: p.value = READ_ONCE(sk->sk_rcvbuf); break;
 	case 7: p.value = READ_ONCE(sk->sk_sndbuf); break;
 	case 8:
@@ -856,7 +1031,9 @@ static NTSTATUS afd_information(struct gb_afd *ep, bool set, const void __user *
 		p.value = ep->connected ? ktime_get_boottime_seconds() - ep->connected_at : U32_MAX;
 		mutex_unlock(&ep->lock);
 		break;
+	case 9: p.value = READ_ONCE(ep->circular_queueing); break;
 	case 10: p.value = 0; break; /* Ungrouped endpoints only. */
+	case 11: p.value = READ_ONCE(ep->report_port_unreach); break;
 	default: return STATUS_NOT_SUPPORTED;
 	}
 	return afd_put(out, size, &p, sizeof(p), info);
@@ -888,7 +1065,7 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 	 * the IP_BIND_ADDRESS_NO_PORT contract, distinct from SO_REUSEADDR.
 	 */
 	if (request.level == 0xffff && request.code == 0x3007) {
-		int err;
+		int err = 0;
 
 		if (request.type == 2) {
 			value = READ_ONCE(ep->reuse_unicast);
@@ -901,19 +1078,32 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 			return STATUS_ACCESS_VIOLATION;
 		value = !!value;
 		mutex_lock(&ep->lock);
-		err = ip_setsockopt(sk, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT,
-				    KERNEL_SOCKPTR(&value), sizeof(value));
+		if (ep->linux_family == AF_INET)
+			err = ip_setsockopt(sk, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT,
+					    KERNEL_SOCKPTR(&value), sizeof(value));
 		if (!err)
 			WRITE_ONCE(ep->reuse_unicast, value);
 		mutex_unlock(&ep->lock);
 		return afd_error(err);
 	}
-	if (request.type == 2 && request.level == 0xffff) { /* SOL_SOCKET */
+	if (request.type == 2 && request.level == 0xffff) { /* SOL_SOCKET getsockopt */
+		if (request.code == 0x0080) { /* SO_LINGER */
+			u16 lg[2] = { READ_ONCE(ep->linger_onoff), READ_ONCE(ep->linger_sec) };
+
+			return afd_put(out, size, lg, sizeof(lg), info);
+		}
 		if (size < sizeof(value))
 			return STATUS_BUFFER_TOO_SMALL;
 		switch (request.code) {
+		case 0x0004: value = sk->sk_reuse ? 1 : 0; break; /* SO_REUSEADDR */
+		case 0x0008: value = sock_flag(sk, SOCK_KEEPOPEN) ? 1 : 0; break; /* SO_KEEPALIVE */
+		case 0x0020: value = sock_flag(sk, SOCK_BROADCAST) ? 1 : 0; break; /* SO_BROADCAST */
+		case 0x0100: value = sock_flag(sk, SOCK_URGINLINE) ? 1 : 0; break; /* SO_OOBINLINE */
 		case 0x1001: value = READ_ONCE(sk->sk_sndbuf); break;
 		case 0x1002: value = READ_ONCE(sk->sk_rcvbuf); break;
+		case 0x1004: value = READ_ONCE(ep->listening) ? 1 : 0; break; /* SO_ACCEPTCONN */
+		case 0x1005: value = (int)READ_ONCE(ep->snd_timeout_ms); break; /* SO_SNDTIMEO */
+		case 0x1006: value = (int)READ_ONCE(ep->rcv_timeout_ms); break; /* SO_RCVTIMEO */
 		case 0x1007: /* SO_ERROR */
 			value = xchg(&ep->pending_error, 0);
 			if (!value && !READ_ONCE(ep->connecting))
@@ -928,14 +1118,83 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 			}
 			break;
 		case 0x1008: value = ep->sock->type; break;
+		case 0x2008: value = ep->sock_type == SOCK_DGRAM ? 65507 : -1; break; /* SO_MAX_MSG_SIZE */
+		case 0x3005: /* SO_CONNECT_TIME */
+			mutex_lock(&ep->lock);
+			value = ep->connected ?
+				(int)(ktime_get_boottime_seconds() - ep->connected_at) : -1;
+			mutex_unlock(&ep->lock);
+			break;
+		case 0xfffffffbU: value = READ_ONCE(ep->exclusive_addr) ? 1 : 0; break; /* SO_EXCLUSIVEADDRUSE */
 		default: return STATUS_NOT_SUPPORTED;
 		}
 		return afd_put(out, size, &value, sizeof(value), info);
 	}
-	if (request.type == 1 && request.level == 0xffff) {
+	if (request.type == 1 && request.level == 0xffff) { /* SOL_SOCKET setsockopt */
+		if (request.code == 0x0080) { /* SO_LINGER */
+			u16 lg[2];
+			struct linger l;
+
+			if (request.bytes != sizeof(lg))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(lg, u64_to_user_ptr(request.data), sizeof(lg)))
+				return STATUS_ACCESS_VIOLATION;
+			l.l_onoff = lg[0] ? 1 : 0;
+			l.l_linger = lg[1];
+			WRITE_ONCE(ep->linger_onoff, lg[0]);
+			WRITE_ONCE(ep->linger_sec, lg[1]);
+			return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, SO_LINGER,
+							 KERNEL_SOCKPTR(&l), sizeof(l)));
+		}
+		if (request.code == 0xffffff7fU) { /* SO_DONTLINGER */
+			struct linger l = { };
+
+			if (request.bytes != sizeof(value))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&value, u64_to_user_ptr(request.data), sizeof(value)))
+				return STATUS_ACCESS_VIOLATION;
+			l.l_onoff = value ? 0 : 1;
+			WRITE_ONCE(ep->linger_onoff, (u16)l.l_onoff);
+			WRITE_ONCE(ep->linger_sec, 0);
+			return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, SO_LINGER,
+							 KERNEL_SOCKPTR(&l), sizeof(l)));
+		}
+		if (request.code == 0xfffffffbU) { /* SO_EXCLUSIVEADDRUSE */
+			if (request.bytes != sizeof(value))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&value, u64_to_user_ptr(request.data), sizeof(value)))
+				return STATUS_ACCESS_VIOLATION;
+			WRITE_ONCE(ep->exclusive_addr, !!value);
+			if (value) {
+				int zero = 0;
+
+				(void)sock_setsockopt(ep->sock, SOL_SOCKET, SO_REUSEADDR,
+						      KERNEL_SOCKPTR(&zero), sizeof(zero));
+			}
+			return STATUS_SUCCESS;
+		}
+		if (request.code == 0x1005 || request.code == 0x1006) { /* SO_SNDTIMEO / SO_RCVTIMEO */
+			struct __kernel_sock_timeval tv;
+
+			if (request.bytes != sizeof(value))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&value, u64_to_user_ptr(request.data), sizeof(value)))
+				return STATUS_ACCESS_VIOLATION;
+			tv.tv_sec = (u32)value / 1000U;
+			tv.tv_usec = ((u32)value % 1000U) * 1000U;
+			if (request.code == 0x1005)
+				WRITE_ONCE(ep->snd_timeout_ms, (u32)value);
+			else
+				WRITE_ONCE(ep->rcv_timeout_ms, (u32)value);
+			opt = request.code == 0x1005 ? SO_SNDTIMEO_NEW : SO_RCVTIMEO_NEW;
+			return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, opt,
+							 KERNEL_SOCKPTR(&tv), sizeof(tv)));
+		}
 		switch (request.code) {
-		case 8: opt = SO_KEEPALIVE; break;
-		case 0x100: opt = SO_OOBINLINE; break;
+		case 0x0004: opt = SO_REUSEADDR; break;
+		case 0x0008: opt = SO_KEEPALIVE; break;
+		case 0x0020: opt = SO_BROADCAST; break;
+		case 0x0100: opt = SO_OOBINLINE; break;
 		case 0x1001: opt = SO_SNDBUF; break;
 		case 0x1002: opt = SO_RCVBUF; break;
 		default: return STATUS_NOT_SUPPORTED;
@@ -947,6 +1206,46 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 		return afd_error(sock_setsockopt(ep->sock, SOL_SOCKET, opt, KERNEL_SOCKPTR(&value),
 						 sizeof(value)));
 	}
+	if (request.level == IPPROTO_TCP && request.code == 1 && ep->sock_proto == IPPROTO_TCP) {
+		/* TCP_NODELAY */
+		if (request.type == 2) {
+			value = READ_ONCE(ep->tcp_nodelay) ? 1 : 0;
+			return afd_put(out, size, &value, sizeof(value), info);
+		}
+		if (request.type == 1 && ep->sock->ops && ep->sock->ops->setsockopt) {
+			int err;
+
+			if (request.bytes != sizeof(value))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&value, u64_to_user_ptr(request.data), sizeof(value)))
+				return STATUS_ACCESS_VIOLATION;
+			err = ep->sock->ops->setsockopt(ep->sock, IPPROTO_TCP, TCP_NODELAY,
+							KERNEL_SOCKPTR(&value), sizeof(value));
+			if (!err)
+				WRITE_ONCE(ep->tcp_nodelay, !!value);
+			return afd_error(err);
+		}
+	}
+	if (request.level == 41 && request.code == 27 && ep->linux_family == AF_INET6) {
+		/* IPPROTO_IPV6 / IPV6_V6ONLY */
+		if (request.type == 2) {
+			value = READ_ONCE(ep->v6only) ? 1 : 0;
+			return afd_put(out, size, &value, sizeof(value), info);
+		}
+		if (request.type == 1 && ep->sock->ops && ep->sock->ops->setsockopt) {
+			int err;
+
+			if (request.bytes != sizeof(value))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&value, u64_to_user_ptr(request.data), sizeof(value)))
+				return STATUS_ACCESS_VIOLATION;
+			err = ep->sock->ops->setsockopt(ep->sock, IPPROTO_IPV6, IPV6_V6ONLY,
+							KERNEL_SOCKPTR(&value), sizeof(value));
+			if (!err)
+				WRITE_ONCE(ep->v6only, !!value);
+			return afd_error(err);
+		}
+	}
 	if (request.type == 3 && !request.level && request.code == 0x8004667eU) { /* FIONBIO */
 		if (request.bytes != sizeof(value))
 			return STATUS_INVALID_PARAMETER;
@@ -955,7 +1254,114 @@ static NTSTATUS afd_transport(struct gb_afd *ep, ACCESS_MASK grant, const void _
 		WRITE_ONCE(ep->nonblocking, !!value);
 		return STATUS_SUCCESS;
 	}
+	if (request.type == 3 && !request.level && request.code == 0x4004667fU) { /* FIONREAD */
+		struct sk_buff *skb;
+		u32 avail = 0;
+
+		spin_lock_bh(&sk->sk_receive_queue.lock);
+		skb_queue_walk(&sk->sk_receive_queue, skb)
+			avail += skb->len;
+		spin_unlock_bh(&sk->sk_receive_queue.lock);
+		return afd_put(out, size, &avail, sizeof(avail), info);
+	}
 	return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS afd_start_listen(struct gb_afd *ep, const void __user *in, u32 len)
+{
+	struct {
+		u8 san;
+		u8 pad0[3];
+		u32 backlog;
+		u8 delayed;
+		u8 pad1[3];
+	} req;
+	int err;
+
+	if (len < sizeof(req))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&req, in, sizeof(req)))
+		return STATUS_ACCESS_VIOLATION;
+	if (req.san || ep->sock_type != SOCK_STREAM)
+		return STATUS_NOT_SUPPORTED;
+	mutex_lock(&ep->lock);
+	err = ep->connected || ep->connecting ? -EINVAL :
+		kernel_listen(ep->sock, clamp_t(int, req.backlog ? req.backlog : 128U, 1, SOMAXCONN));
+	if (!err)
+		WRITE_ONCE(ep->listening, true);
+	mutex_unlock(&ep->lock);
+	return afd_error(err);
+}
+
+static NTSTATUS afd_event_select(struct gb_afd *ep, const void __user *in, u32 len)
+{
+	struct {
+		u64 event_h;
+		u32 events;
+	} req;
+	PVOID ev = NULL, old_ev = NULL;
+	NTSTATUS st, dummy_st = STATUS_SUCCESS;
+
+	if (len < 12)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&req, in, 12))
+		return STATUS_ACCESS_VIOLATION;
+	if (req.event_h && req.events) {
+		st = gb_ob_reference_granted((HANDLE)(uintptr_t)req.event_h,
+					     gb_ke_event_type, 0x0002U, &ev);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+	mutex_lock(&ep->lock);
+	old_ev = ep->select_event;
+	ep->select_event = (PKEVENT)ev;
+	ep->select_mask = ev ? req.events : 0U;
+	mutex_unlock(&ep->lock);
+	if (old_ev)
+		gb_ob_dereference(old_ev);
+	if (ev && (afd_ready(ep, &dummy_st) & req.events))
+		gb_ke_set_event((PKEVENT)ev);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS afd_enum_network_events(struct gb_afd *ep, const void __user *in, u32 len,
+					void __user *out, u32 size, u64 *info)
+{
+	struct {
+		u32 events;
+		NTSTATUS status[AFD_NUM_POLL_EVENTS];
+	} res = { };
+	u32 mask, triggered, i;
+	NTSTATUS err_st = STATUS_SUCCESS;
+
+	if (len >= sizeof(u64)) {
+		u64 event_h = 0;
+		PVOID ev = NULL;
+		NTSTATUS st;
+
+		if (copy_from_user(&event_h, in, sizeof(event_h)))
+			return STATUS_ACCESS_VIOLATION;
+		if (event_h) {
+			st = gb_ob_reference_granted((HANDLE)(uintptr_t)event_h,
+						     gb_ke_event_type, 0x0002U, &ev);
+			if (!NT_SUCCESS(st))
+				return st;
+			gb_ke_reset_event((PKEVENT)ev);
+			gb_ob_dereference(ev);
+		}
+	}
+	mask = READ_ONCE(ep->select_mask);
+	triggered = afd_ready(ep, &err_st);
+	if (mask)
+		triggered &= mask;
+	res.events = triggered;
+	if (!NT_SUCCESS(err_st)) {
+		for (i = 0; i < AFD_NUM_POLL_EVENTS; i++) {
+			if (triggered & BIT(i))
+				res.status[i] = err_st;
+		}
+	}
+	return afd_put(out, size, &res, sizeof(res), info);
 }
 
 static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a, u64 *info,
@@ -975,7 +1381,8 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 	if (a[2])
 		return STATUS_NOT_SUPPORTED; /* No deferred user APC delivery. */
 	if (code == AFD_SEND || code == AFD_SET_INFO || code == AFD_SET_CONTEXT ||
-	    code == AFD_BIND || code == AFD_CONNECT || code == AFD_DISCONNECT)
+	    code == AFD_BIND || code == AFD_CONNECT || code == AFD_DISCONNECT ||
+	    code == AFD_START_LISTEN || code == AFD_EVENT_SELECT)
 		need = AFD_WRITE;
 	else if (code == AFD_POLL || code == AFD_TRANSPORT)
 		need = AFD_READ | AFD_WRITE; /* Each selected file is also checked. */
@@ -988,6 +1395,7 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 		return afd_transport(ep, grant, in, len, out, size, info);
 	case AFD_BIND: return afd_bind(ep, in, len, out, size, info);
 	case AFD_CONNECT: return afd_connect(ep, a[0], in, len, out, size, r);
+	case AFD_START_LISTEN: return afd_start_listen(ep, in, len);
 	case AFD_ADDRESS: case AFD_PEER:
 		return afd_address(ep, code == AFD_PEER, out, size, info);
 	case AFD_POLL:
@@ -998,6 +1406,10 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, ACCESS_MASK grant, const u64 *a,
 		return afd_context(ep, code == AFD_SET_CONTEXT, in, len, out, size, info);
 	case AFD_SET_INFO: case AFD_GET_INFO:
 		return afd_information(ep, code == AFD_SET_INFO, in, len, out, size, info);
+	case AFD_EVENT_SELECT:
+		return afd_event_select(ep, in, len);
+	case AFD_ENUM_NETWORK_EVENTS:
+		return afd_enum_network_events(ep, in, len, out, size, info);
 	case AFD_DISCONNECT:
 		if (len < 16)
 			return STATUS_INVALID_PARAMETER;

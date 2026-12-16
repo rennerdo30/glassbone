@@ -135,6 +135,29 @@ static atomic64_t gb_sysinfo_allowed_cpu_sets = ATOMIC64_INIT(0);
 static atomic64_t gb_sysinfo_workload_decay = ATOMIC64_INIT(0);
 static atomic64_t gb_sysinfo_workload_cpu_sets = ATOMIC64_INIT(0);
 static atomic_t gb_sysinfo_priority_separation = ATOMIC_INIT(2);
+static atomic_t gb_sysinfo_crash_dump_state = ATOMIC_INIT(0);
+
+/* Additional clean-room SYSTEM_INFORMATION_CLASS numbers (Windows 10/11) */
+#define GB_SYSINFO_CRASH_DUMP_STATE      0x22U
+#define GB_SYSINFO_RANGE_START           0x32U
+#define GB_SYSINFO_OBJECT_SECURITY_MODE  0x46U
+#define GB_SYSINFO_FIRMWARE_TABLE        0x4CU
+#define GB_SYSINFO_SUPERFETCH            0x4FU
+#define GB_SYSINFO_SYSTEM_PARTITION      0x62U
+#define GB_SYSINFO_CPU_QUOTA             0x71U
+#define GB_SYSINFO_ERROR_PORT_TIMEOUTS   0x73U
+#define GB_SYSINFO_PLATFORM_BINARY       0x85U
+#define GB_SYSINFO_POLICY                0x86U
+#define GB_SYSINFO_MEMORY_TOPOLOGY       0x8AU
+#define GB_SYSINFO_SECURE_BOOT           0x91U
+#define GB_SYSINFO_ENERGY_ESTIMATION     0x9EU
+#define GB_SYSINFO_ISOLATED_USER_MODE    0xA5U
+#define GB_SYSINFO_VSM_PROTECTION        0xA9U
+#define GB_SYSINFO_PHYSICAL_MEMORY       0xB8U
+#define GB_SYSINFO_FLUSH                 0xC0U
+#define GB_SYSINFO_HYPERVISOR_SHARED_PG  0xC5U
+#define GB_SYSINFO_FIRMWARE_PARTITION    0xC8U
+#define GB_SYSINFO_SHADOW_STACK          0xDDU
 
 struct gb_sysinfo_dst {
 	bool         is_user;
@@ -189,6 +212,23 @@ static NTSTATUS gb_sysinfo_write_ret(const struct gb_sysinfo_dst *dst, u32 val)
 	if (!gb_sysinfo_kptr_valid(dst->kern_ret, sizeof(*dst->kern_ret)))
 		return STATUS_ACCESS_VIOLATION;
 	*dst->kern_ret = val;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_sysinfo_copy_in(const struct gb_sysinfo_dst *dst,
+				   void *out, u32 bytes)
+{
+	if (bytes == 0)
+		return STATUS_SUCCESS;
+	if (dst->is_user) {
+		if (!dst->user_buf)
+			return STATUS_ACCESS_VIOLATION;
+		return copy_from_user(out, dst->user_buf, bytes) ?
+			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	}
+	if (!gb_sysinfo_kptr_valid(dst->kern_buf, bytes))
+		return STATUS_ACCESS_VIOLATION;
+	memcpy(out, dst->kern_buf, bytes);
 	return STATUS_SUCCESS;
 }
 
@@ -324,9 +364,28 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	switch (info_class) {
 	case GB_SYSINFO_BASIC:
 	case GB_SYSINFO_TIME_OF_DAY:
+	case GB_SYSINFO_RANGE_START:
+	case GB_SYSINFO_OBJECT_SECURITY_MODE:
+	case GB_SYSINFO_FIRMWARE_TABLE:
+	case GB_SYSINFO_SUPERFETCH:
+	case GB_SYSINFO_SYSTEM_PARTITION:
+	case GB_SYSINFO_CPU_QUOTA:
+	case GB_SYSINFO_ERROR_PORT_TIMEOUTS:
+	case GB_SYSINFO_PLATFORM_BINARY:
+	case GB_SYSINFO_POLICY:
+	case GB_SYSINFO_MEMORY_TOPOLOGY:
+	case GB_SYSINFO_SECURE_BOOT:
+	case GB_SYSINFO_ENERGY_ESTIMATION:
+	case GB_SYSINFO_ISOLATED_USER_MODE:
+	case GB_SYSINFO_VSM_PROTECTION:
+	case GB_SYSINFO_PHYSICAL_MEMORY:
 	case GB_SYSINFO_EMULATION_BASIC:
 	case GB_SYSINFO_CODEINTEGRITY_POLICY:
 	case GB_SYSINFO_CPU_SET:
+	case GB_SYSINFO_FLUSH:
+	case GB_SYSINFO_HYPERVISOR_SHARED_PG:
+	case GB_SYSINFO_FIRMWARE_PARTITION:
+	case GB_SYSINFO_SHADOW_STACK:
 	case GB_SYSINFO_MEMORY_USAGE:
 	case GB_SYSINFO_PROCESSOR_FEATURES_BITMAP:
 	case GB_SYSINFO_PROCESSOR:
@@ -584,6 +643,328 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return gb_sysinfo_complete_mismatch(dst, sizeof(ci_policy));
 		return gb_sysinfo_complete_copy(dst, ci_policy, sizeof(ci_policy));
 	}
+	case GB_SYSINFO_RANGE_START: {
+		/* SystemRangeStartInformation (0x32 / 50): x64 kernel-space start address. */
+		const u64 range_start = 0xFFFF800000000000ULL;
+
+		if (len != sizeof(range_start))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(range_start));
+		return gb_sysinfo_complete_copy(dst, &range_start, sizeof(range_start));
+	}
+	case GB_SYSINFO_SYSTEM_PARTITION:
+	case GB_SYSINFO_FIRMWARE_PARTITION: {
+		/*
+		 * SystemSystemPartitionInformation (0x62 / 98) and
+		 * SystemFirmwarePartitionInformation (0xC8 / 200):
+		 * UNICODE_STRING header (16B) followed by inline UTF-16LE
+		 * "\Device\HarddiskVolume1" (46B + 2B NUL = 48B; total 64B).
+		 */
+		static const char part_path[] = "\\Device\\HarddiskVolume1";
+		const u32 str_chars = sizeof(part_path) - 1;
+		const u32 str_bytes = str_chars * sizeof(WCHAR);
+		const u32 str_max = (str_chars + 1U) * sizeof(WCHAR);
+		const u32 total = 16U + str_max;
+		u8 buf[16U + sizeof(part_path) * sizeof(WCHAR)];
+		u64 base_addr;
+		u32 i;
+
+		if (len < total) {
+			NTSTATUS st = gb_sysinfo_write_ret(dst, total);
+
+			return NT_SUCCESS(st) ? STATUS_BUFFER_TOO_SMALL : st;
+		}
+		memset(buf, 0, sizeof(buf));
+		base_addr = dst->is_user ? (u64)(uintptr_t)dst->user_buf :
+					   (u64)(uintptr_t)dst->kern_buf;
+		*(u16 *)(buf + 0) = (u16)str_bytes;
+		*(u16 *)(buf + 2) = (u16)str_max;
+		*(u64 *)(buf + 8) = base_addr + 16U;
+		for (i = 0; i < str_chars; i++)
+			*(u16 *)(buf + 16U + i * 2U) = (u16)(unsigned char)part_path[i];
+		return gb_sysinfo_complete_copy(dst, buf, total);
+	}
+	case GB_SYSINFO_ERROR_PORT_TIMEOUTS: {
+		/* SystemErrorPortTimeouts (0x73 / 115): { StartTimeout, CommTimeout } ms. */
+		const u32 timeouts[2] = { 15000U, 10000U };
+
+		if (len < sizeof(timeouts))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(timeouts));
+		return gb_sysinfo_complete_copy(dst, timeouts, sizeof(timeouts));
+	}
+	case GB_SYSINFO_SECURE_BOOT: {
+		/* SystemSecureBootInformation (0x91 / 145): { Enabled, Capable }. */
+		const u8 sb[2] = { 0, 0 };
+
+		if (len < sizeof(sb))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(sb));
+		return gb_sysinfo_complete_copy(dst, sb, sizeof(sb));
+	}
+	case GB_SYSINFO_ISOLATED_USER_MODE: {
+		/* SystemIsolatedUserModeInformation (0xA5 / 165): 16B (VBS/IUM disabled). */
+		static const u8 ium[16];
+
+		if (len != sizeof(ium))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(ium));
+		return gb_sysinfo_complete_copy(dst, ium, sizeof(ium));
+	}
+	case GB_SYSINFO_FLUSH: {
+		/*
+		 * SystemFlushInformation (0xC0 / 192): 32B SYSTEM_FLUSH_INFORMATION
+		 * backed by real CPU cache flush capabilities from boot_cpu_data.
+		 */
+		struct {
+			u32 supported_methods;
+			u32 cache_flush_size;
+			u64 capabilities;
+			u64 reserved[2];
+		} flush_info = { };
+
+		if (len < sizeof(flush_info))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(flush_info));
+		flush_info.supported_methods = 1U; /* MethodAlwaysPresent */
+#ifdef CONFIG_X86
+#ifdef X86_FEATURE_CLFLUSHOPT
+		if (boot_cpu_has(X86_FEATURE_CLFLUSHOPT))
+			flush_info.supported_methods |= 2U;
+#endif
+#ifdef X86_FEATURE_CLWB
+		if (boot_cpu_has(X86_FEATURE_CLWB))
+			flush_info.supported_methods |= 4U;
+#endif
+		flush_info.cache_flush_size = boot_cpu_data.x86_clflush_size ?
+					      (u32)boot_cpu_data.x86_clflush_size : 64U;
+#else
+		flush_info.cache_flush_size = 64U;
+#endif
+		return gb_sysinfo_complete_copy(dst, &flush_info, sizeof(flush_info));
+	}
+	case GB_SYSINFO_HYPERVISOR_SHARED_PG: {
+		/* SystemHypervisorSharedPageInformation (0xC5 / 197): NULL when no Hyper-V page. */
+		const u64 shared_va = 0ULL;
+
+		if (len < sizeof(shared_va))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(shared_va));
+		return gb_sysinfo_complete_copy(dst, &shared_va, sizeof(shared_va));
+	}
+	case GB_SYSINFO_OBJECT_SECURITY_MODE: {
+		/* SystemObjectSecurityMode (0x46 / 70): exact 4-byte ULONG (1 = standard). */
+		const u32 mode = 1U;
+
+		if (len != sizeof(mode))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(mode));
+		return gb_sysinfo_complete_copy(dst, &mode, sizeof(mode));
+	}
+	case GB_SYSINFO_FIRMWARE_TABLE: {
+		/*
+		 * SystemFirmwareTableInformation (0x4C / 76):
+		 * 16-byte SYSTEM_FIRMWARE_TABLE_INFORMATION header { ProviderSignature,
+		 * Action, TableID, TableBufferLength }.
+		 */
+		struct {
+			u32 provider_sig;
+			u32 action;
+			u32 table_id;
+			u32 table_buf_len;
+		} hdr = { };
+		NTSTATUS st;
+
+		if (len < sizeof(hdr))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(hdr));
+		st = gb_sysinfo_copy_in(dst, &hdr, sizeof(hdr));
+		if (!NT_SUCCESS(st))
+			return st;
+		if (hdr.provider_sig != 0x41435049U && /* 'ACPI' */
+		    hdr.provider_sig != 0x52534D42U) { /* 'RSMB' */
+			st = gb_sysinfo_write_ret(dst, 0U);
+			return NT_SUCCESS(st) ? (NTSTATUS)0xC0000002L : st;
+		}
+		if (hdr.action == 0U) { /* SystemFirmwareTable_Enumerate */
+			hdr.table_buf_len = 0U;
+			return gb_sysinfo_complete_copy(dst, &hdr, sizeof(hdr));
+		}
+		if (hdr.action == 1U) { /* SystemFirmwareTable_Get */
+			hdr.table_buf_len = 0U;
+			st = gb_sysinfo_copy_out(dst, &hdr, sizeof(hdr));
+			if (!NT_SUCCESS(st))
+				return st;
+			st = gb_sysinfo_write_ret(dst, len);
+			return NT_SUCCESS(st) ? (NTSTATUS)0xC0000225L : st;
+		}
+		st = gb_sysinfo_write_ret(dst, len);
+		return NT_SUCCESS(st) ? (NTSTATUS)0xC00000EFL : st;
+	}
+	case GB_SYSINFO_SUPERFETCH: {
+		/*
+		 * SystemSuperfetchInformation (0x4F / 79):
+		 * x64 SUPERFETCH_INFORMATION is 32 bytes and requires SeProfileSingleProcessPrivilege.
+		 */
+		struct {
+			u32 version;
+			u32 magic;
+			u32 info_class;
+			u32 pad0;
+			u64 data;
+			u32 length;
+			u32 pad1;
+		} sf = { };
+		NTSTATUS st;
+
+		if (len != sizeof(sf)) {
+			st = gb_sysinfo_write_ret(dst, 0U);
+			return NT_SUCCESS(st) ? STATUS_INFO_LENGTH_MISMATCH : st;
+		}
+		if (dst->is_user &&
+		    !gb_se_single_privilege_check(13 /* SeProfileSingleProcessPrivilege */,
+						  UserMode)) {
+			st = gb_sysinfo_write_ret(dst, 0U);
+			return NT_SUCCESS(st) ? STATUS_ACCESS_DENIED : st;
+		}
+		st = gb_sysinfo_copy_in(dst, &sf, sizeof(sf));
+		if (!NT_SUCCESS(st))
+			return st;
+		if (sf.magic != 0x6B756843U) /* 'kuhC' */
+			return STATUS_INVALID_PARAMETER;
+		return (NTSTATUS)0xC00000BBL; /* STATUS_NOT_SUPPORTED */
+	}
+	case GB_SYSINFO_CPU_QUOTA: {
+		/* SystemCpuQuotaInformation (0x71 / 113): STATUS_QUOTA_NOT_ENABLED when DFSS off. */
+		NTSTATUS st = gb_sysinfo_write_ret(dst, 0U);
+
+		return NT_SUCCESS(st) ? (NTSTATUS)0xC00001A9L : st;
+	}
+	case GB_SYSINFO_PLATFORM_BINARY: {
+		/*
+		 * SystemPlatformBinaryInformation (0x85 / 133): WPBT ACPI table query.
+		 * Requires SeTcbPrivilege; returns STATUS_NOT_FOUND when no WPBT table exists.
+		 */
+		if (dst->is_user &&
+		    !gb_se_single_privilege_check(7 /* SeTcbPrivilege */, UserMode)) {
+			NTSTATUS st = gb_sysinfo_write_ret(dst, 0U);
+
+			return NT_SUCCESS(st) ? STATUS_PRIVILEGE_NOT_HELD : st;
+		}
+		if (len != 32U)
+			return gb_sysinfo_complete_mismatch(dst, 32U);
+		return (NTSTATUS)0xC0000225L; /* STATUS_NOT_FOUND */
+	}
+	case GB_SYSINFO_POLICY: {
+		/*
+		 * SystemPolicyInformation (0x86 / 134): 32-byte SYSTEM_POLICY_INFORMATION.
+		 * Empty input returns STATUS_BUFFER_TOO_SMALL (ret=32); opaque WarBird/CLIPSP
+		 * payloads without clipsp.sys return STATUS_DATA_ERROR (ret=32), matching Win11.
+		 */
+		struct {
+			u64 input_data;
+			u64 output_data;
+			u32 input_size;
+			u32 output_size;
+			u32 version;
+			u32 result;
+		} pol = { };
+		NTSTATUS st;
+
+		if (len != sizeof(pol))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(pol));
+		st = gb_sysinfo_copy_in(dst, &pol, sizeof(pol));
+		if (!NT_SUCCESS(st))
+			return st;
+		st = gb_sysinfo_write_ret(dst, sizeof(pol));
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!pol.input_data || !pol.input_size)
+			return STATUS_BUFFER_TOO_SMALL;
+		return (NTSTATUS)0xC000003EL; /* STATUS_DATA_ERROR */
+	}
+	case GB_SYSINFO_MEMORY_TOPOLOGY: {
+		/*
+		 * SystemMemoryTopologyInformation (0x8A / 138):
+		 * 16B header + 1 x 32B PHYSICAL_CHANNEL_RUN = 48 bytes.
+		 */
+		struct {
+			u64 number_of_runs;
+			u32 number_of_nodes;
+			u32 number_of_channels;
+			u32 node_number;
+			u32 channel_number;
+			u64 base_page;
+			u64 page_count;
+			u32 flags;
+			u32 pad;
+		} topo = { };
+		struct sysinfo si;
+		u64 total_pages;
+
+		if (len < sizeof(topo)) {
+			NTSTATUS st = gb_sysinfo_write_ret(dst, sizeof(topo));
+
+			return NT_SUCCESS(st) ? STATUS_BUFFER_TOO_SMALL : st;
+		}
+		si_meminfo(&si);
+		total_pages = si.totalram ? (u64)si.totalram : (u64)totalram_pages();
+		topo.number_of_runs = 1ULL;
+		topo.number_of_nodes = 1U;
+		topo.number_of_channels = 1U;
+		topo.node_number = 0U;
+		topo.channel_number = 0U;
+		topo.base_page = 1ULL;
+		topo.page_count = total_pages;
+		topo.flags = 0U;
+		return gb_sysinfo_complete_copy(dst, &topo, sizeof(topo));
+	}
+	case GB_SYSINFO_ENERGY_ESTIMATION: {
+		/* SystemEnergyEstimationConfigInformation (0x9E / 158): 1-byte BOOLEAN Enabled. */
+		const u8 enabled = 0U;
+
+		if (len < sizeof(enabled))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(enabled));
+		return gb_sysinfo_complete_copy(dst, &enabled, sizeof(enabled));
+	}
+	case GB_SYSINFO_VSM_PROTECTION: {
+		/*
+		 * SystemVsmProtectionInformation (0xA9 / 169):
+		 * 3-byte (pre-20H1) or 4-byte (20H1+) BOOLEAN tuple; len < 3 returns
+		 * STATUS_INVALID_PARAMETER_2 without updating ReturnLength (exact Win11 ABI).
+		 */
+		static const u8 vsm[4];
+		u32 copy_len;
+
+		if (len < 3U)
+			return (NTSTATUS)0xC00000F0L; /* STATUS_INVALID_PARAMETER_2 */
+		copy_len = len >= sizeof(vsm) ? sizeof(vsm) : 3U;
+		return gb_sysinfo_complete_copy(dst, vsm, copy_len);
+	}
+	case GB_SYSINFO_PHYSICAL_MEMORY: {
+		/*
+		 * SystemPhysicalMemoryInformation (0xB8 / 184):
+		 * Exact 24-byte { TotalPhysicalBytes, LowestPhysicalAddress, HighestPhysicalAddress }.
+		 */
+		struct {
+			u64 total_bytes;
+			u64 lowest_addr;
+			u64 highest_addr;
+		} pm = { };
+		struct sysinfo si;
+		u64 total_pages, total_bytes;
+
+		if (len != sizeof(pm))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(pm));
+		si_meminfo(&si);
+		total_pages = si.totalram ? (u64)si.totalram : (u64)totalram_pages();
+		total_bytes = total_pages * (u64)(si.mem_unit ? si.mem_unit : PAGE_SIZE);
+		pm.total_bytes = total_bytes;
+		pm.lowest_addr = (u64)PAGE_SIZE;
+		pm.highest_addr = total_bytes > (u64)PAGE_SIZE ?
+				  total_bytes - 1ULL : (u64)PAGE_SIZE;
+		return gb_sysinfo_complete_copy(dst, &pm, sizeof(pm));
+	}
+	case GB_SYSINFO_SHADOW_STACK: {
+		/* SystemShadowStackInformation (0xDD / 221): exact 4-byte ULONG Flags (0 = off). */
+		const u32 flags = 0U;
+
+		if (len != sizeof(flags))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(flags));
+		return gb_sysinfo_complete_copy(dst, &flags, sizeof(flags));
+	}
 	case GB_SYSINFO_CPU_SET:
 		/* SystemCpuSetInformation requires NtQuerySystemInformationEx with a HANDLE input. */
 		return STATUS_INVALID_PARAMETER;
@@ -744,13 +1125,15 @@ NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a)
 
 bool gb_sysinfo_handles_set_class(u32 info_class)
 {
-	return info_class == GB_SYSINFO_PRIORITY_SEPARATION ||
+	return info_class == GB_SYSINFO_CRASH_DUMP_STATE ||
+	       info_class == GB_SYSINFO_PRIORITY_SEPARATION ||
 	       info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
 	       info_class == GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS;
 }
 
 /*
  * NtSetSystemInformation(SystemInformationClass, SystemInformation, Length)
+ *   - 0x22 SystemCrashDumpStateInformation: 4-byte crash dump config (SeTcbPrivilege)
  *   - 0x27 SystemPrioritySeparation: 4-byte ULONG quantum/boost separation (SeTcbPrivilege)
  *   - 0xA8 SystemAllowedCpuSetsInformation: 0 (clear) or 8-byte group-0 mask
  *   - 0xCC SystemWorkloadAllowedCpuSetsInformation: 8-byte decay + optional 8-byte mask
@@ -762,6 +1145,20 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 	u32 len = (u32)a[2];
 
 	switch (info_class) {
+	case GB_SYSINFO_CRASH_DUMP_STATE: {
+		u32 val = 0;
+
+		if (!gb_se_single_privilege_check(7 /* SeTcbPrivilege */, UserMode))
+			return STATUS_PRIVILEGE_NOT_HELD;
+		if (len < sizeof(val))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!buf_ptr ||
+		    copy_from_user(&val, (const void __user *)(uintptr_t)buf_ptr,
+				   sizeof(val)))
+			return STATUS_ACCESS_VIOLATION;
+		atomic_set(&gb_sysinfo_crash_dump_state, (int)val);
+		return STATUS_SUCCESS;
+	}
 	case GB_SYSINFO_PRIORITY_SEPARATION: {
 		u32 val = 0;
 

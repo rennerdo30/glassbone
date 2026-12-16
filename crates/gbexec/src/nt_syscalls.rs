@@ -5654,9 +5654,10 @@ fn nt_unmap_view_of_section(args: &[u64; 11], is_ex: bool) -> i32 {
     let _mapping = crate::runtime::mapping_guard();
     let address = args[1] as usize;
     let flags = if is_ex { args[2] as u32 } else { 0 };
+    const UNMAP_TRANSIENT_BOOST: u32 = 1;
     const PRESERVE_PLACEHOLDER: u32 = 2;
     const NOT_MAPPED_VIEW: i32 = 0xc0000019u32 as i32;
-    if flags & !PRESERVE_PLACEHOLDER != 0 {
+    if flags & !(UNMAP_TRANSIENT_BOOST | PRESERVE_PLACEHOLDER) != 0 {
         return STATUS_INVALID_PARAMETER;
     }
     with_nt(|st| {

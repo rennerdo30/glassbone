@@ -811,6 +811,205 @@ static void test_set_priority_separation(void)
 	      "PrioritySeparation(0x27): caller without SeTcbPrivilege returns STATUS_PRIVILEGE_NOT_HELD");
 }
 
+static void test_round10_sysinfo_classes(void)
+{
+	uint8_t buf[128];
+	uint32_t ret_len = 0;
+
+	/* 0x32 SystemRangeStartInformation: exact 8 bytes = 0xFFFF800000000000 */
+	ret_len = 0;
+	CHECK(qsi(0x32U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 8U &&
+	      qsi(0x32U, buf, 16, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 8U,
+	      "RangeStart(0x32): enforces exact 8-byte length");
+	memset(buf, 0, sizeof(buf));
+	CHECK(qsi(0x32U, buf, 8, &ret_len) == STATUS_SUCCESS && ret_len == 8U &&
+	      *(uint64_t *)buf == 0xFFFF800000000000ULL,
+	      "RangeStart(0x32): returns x64 kernel range start");
+
+	/* 0xC0 SystemFlushInformation: 32 bytes with valid flush methods & cache line size */
+	ret_len = 0;
+	CHECK(qsi(0xC0U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 32U,
+	      "FlushInfo(0xc0): len=0 probe reports 32");
+	memset(buf, 0, sizeof(buf));
+	CHECK(qsi(0xC0U, buf, 32, &ret_len) == STATUS_SUCCESS && ret_len == 32U &&
+	      (*(uint32_t *)buf & 1U) == 1U && *(uint32_t *)(buf + 4) >= 32U,
+	      "FlushInfo(0xc0): returns valid SupportedFlushMethods & ProcessorCacheFlushSize");
+
+	/* 0xC5 SystemHypervisorSharedPageInformation: 8 bytes (0 when no Hyper-V page) */
+	ret_len = 0;
+	CHECK(qsi(0xC5U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 8U,
+	      "HypervisorSharedPage(0xc5): len=0 probe reports 8");
+	memset(buf, 0xAA, sizeof(buf));
+	CHECK(qsi(0xC5U, buf, 8, &ret_len) == STATUS_SUCCESS && ret_len == 8U &&
+	      *(uint64_t *)buf == 0ULL,
+	      "HypervisorSharedPage(0xc5): returns NULL HypervisorSharedUserVa");
+
+	/* 0x62 SystemPartition & 0xC8 FirmwarePartition: UNICODE_STRING "\Device\HarddiskVolume1" (64B) */
+	for (uint32_t i = 0; i < 2; i++) {
+		uint32_t cls = i == 0 ? 0x62U : 0xC8U;
+
+		ret_len = 0;
+		CHECK(qsi(cls, NULL, 0, &ret_len) == STATUS_BUFFER_TOO_SMALL && ret_len == 64U,
+		      "Partition(0x62/0xc8): len=0 returns STATUS_BUFFER_TOO_SMALL (64)");
+		memset(buf, 0, sizeof(buf));
+		CHECK(qsi(cls, buf, sizeof(buf), &ret_len) == STATUS_SUCCESS && ret_len == 64U &&
+		      *(uint16_t *)buf == 46U && *(uint16_t *)(buf + 2) == 48U &&
+		      *(uint64_t *)(buf + 8) == (uint64_t)(uintptr_t)(buf + 16),
+		      "Partition(0x62/0xc8): returns valid inline UNICODE_STRING");
+	}
+
+	/* 0x73 SystemErrorPortTimeouts (8B), 0x91 SystemSecureBoot (2B), 0xA5 IsolatedUserMode (16B) */
+	memset(buf, 0, sizeof(buf));
+	CHECK(qsi(0x73U, buf, 8, &ret_len) == STATUS_SUCCESS && ret_len == 8U &&
+	      *(uint32_t *)buf == 15000U && *(uint32_t *)(buf + 4) == 10000U,
+	      "ErrorPortTimeouts(0x73): returns 15000/10000 ms");
+	CHECK(qsi(0x91U, buf, 2, &ret_len) == STATUS_SUCCESS && ret_len == 2U &&
+	      buf[0] == 0 && buf[1] == 0,
+	      "SecureBoot(0x91): returns {0, 0}");
+	CHECK(qsi(0xA5U, buf, 32, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 16U &&
+	      qsi(0xA5U, buf, 16, &ret_len) == STATUS_SUCCESS && ret_len == 16U,
+	      "IsolatedUserMode(0xa5): enforces exact 16-byte length and succeeds");
+
+	/* NtSetSystemInformation(0x22 SystemCrashDumpStateInformation) requires SeTcbPrivilege */
+	if (g_svc_ssi >= 0) {
+		uint32_t val = 0;
+
+		CHECK(ssi(0x22U, &val, sizeof(val)) == STATUS_PRIVILEGE_NOT_HELD,
+		      "CrashDumpState(0x22): unprivileged set returns STATUS_PRIVILEGE_NOT_HELD");
+	}
+}
+
+static void test_round11_sysinfo_classes(void)
+{
+	uint8_t buf[128];
+	uint32_t ret_len = 0;
+
+	/* 0x46 SystemObjectSecurityMode: exact 4-byte ULONG == 1 */
+	ret_len = 0;
+	CHECK(qsi(0x46U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U &&
+	      qsi(0x46U, buf, 8, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U,
+	      "ObjectSecurityMode(0x46): enforces exact 4-byte length");
+	memset(buf, 0, sizeof(buf));
+	CHECK(qsi(0x46U, buf, 4, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      read_u32(buf, 0) == 1U,
+	      "ObjectSecurityMode(0x46): returns standard mode (1)");
+
+	/* 0x4C SystemFirmwareTableInformation: 16B header, Enumerate/Get/unknown provider */
+	ret_len = 0;
+	CHECK(qsi(0x4CU, buf, 8, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 16U,
+	      "FirmwareTable(0x4c): short buffer reports 16");
+	memset(buf, 0, 32);
+	CHECK(qsi(0x4CU, buf, 16, &ret_len) == (int32_t)0xC0000002 && ret_len == 0U,
+	      "FirmwareTable(0x4c): unknown provider returns STATUS_NOT_IMPLEMENTED");
+	{
+		uint32_t hdr[4] = { 0x41435049U, 0U, 0U, 0U }; /* 'ACPI', Enumerate */
+
+		CHECK(qsi(0x4CU, hdr, sizeof(hdr), &ret_len) == STATUS_SUCCESS &&
+		      ret_len == 16U && hdr[3] == 0U,
+		      "FirmwareTable(0x4c): ACPI Enumerate returns 0 tables cleanly");
+		hdr[1] = 1U; /* Get */
+		hdr[2] = 0x12345678U;
+		CHECK(qsi(0x4CU, hdr, sizeof(hdr), &ret_len) == (int32_t)0xC0000225 &&
+		      ret_len == 16U,
+		      "FirmwareTable(0x4c): ACPI Get unknown table returns STATUS_NOT_FOUND");
+		hdr[1] = 2U; /* Invalid action */
+		CHECK(qsi(0x4CU, hdr, sizeof(hdr), &ret_len) == (int32_t)0xC00000EF,
+		      "FirmwareTable(0x4c): invalid action returns STATUS_INVALID_PARAMETER_1");
+	}
+
+	/* 0x4F SystemSuperfetchInformation: 32B length check & privilege check */
+	ret_len = 0x55U;
+	CHECK(qsi(0x4FU, buf, 24, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 0U,
+	      "Superfetch(0x4f): non-32-byte buffer returns STATUS_INFO_LENGTH_MISMATCH");
+	memset(buf, 0, 32);
+	CHECK(qsi(0x4FU, buf, 32, &ret_len) == STATUS_ACCESS_DENIED && ret_len == 0U,
+	      "Superfetch(0x4f): unprivileged caller returns STATUS_ACCESS_DENIED");
+
+	/* 0x71 SystemCpuQuotaInformation: STATUS_QUOTA_NOT_ENABLED (0xC00001A9) */
+	ret_len = 0x55U;
+	CHECK(qsi(0x71U, buf, sizeof(buf), &ret_len) == (int32_t)0xC00001A9 && ret_len == 0U,
+	      "CpuQuota(0x71): returns STATUS_QUOTA_NOT_ENABLED");
+
+	/* 0x85 SystemPlatformBinaryInformation: requires SeTcbPrivilege */
+	ret_len = 0x55U;
+	CHECK(qsi(0x85U, buf, 32, &ret_len) == STATUS_PRIVILEGE_NOT_HELD && ret_len == 0U,
+	      "PlatformBinary(0x85): unprivileged caller returns STATUS_PRIVILEGE_NOT_HELD");
+
+	/* 0x86 SystemPolicyInformation: exact 32B in/out struct */
+	ret_len = 0;
+	CHECK(qsi(0x86U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 32U &&
+	      qsi(0x86U, buf, 64, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 32U,
+	      "PolicyInfo(0x86): enforces exact 32-byte length");
+	memset(buf, 0, 32);
+	CHECK(qsi(0x86U, buf, 32, &ret_len) == STATUS_BUFFER_TOO_SMALL && ret_len == 32U,
+	      "PolicyInfo(0x86): empty input returns STATUS_BUFFER_TOO_SMALL");
+	{
+		uint8_t dummy_in[16] = { 0 };
+		uint8_t dummy_out[16] = { 0 };
+		struct {
+			uint64_t in_ptr, out_ptr;
+			uint32_t in_sz, out_sz, ver, res;
+		} pol = { PTR(dummy_in), PTR(dummy_out), sizeof(dummy_in), sizeof(dummy_out), 1U, 0U };
+
+		CHECK(qsi(0x86U, &pol, sizeof(pol), &ret_len) == (int32_t)0xC000003E &&
+		      ret_len == 32U,
+		      "PolicyInfo(0x86): unrecognized payload returns STATUS_DATA_ERROR");
+	}
+
+	/* 0x8A SystemMemoryTopologyInformation: 48 bytes (16B header + 1 run) */
+	ret_len = 0;
+	CHECK(qsi(0x8AU, NULL, 0, &ret_len) == STATUS_BUFFER_TOO_SMALL && ret_len == 48U &&
+	      qsi(0x8AU, buf, 32, &ret_len) == STATUS_BUFFER_TOO_SMALL && ret_len == 48U,
+	      "MemoryTopology(0x8a): short buffer returns STATUS_BUFFER_TOO_SMALL (48)");
+	memset(buf, 0, sizeof(buf));
+	CHECK(qsi(0x8AU, buf, sizeof(buf), &ret_len) == STATUS_SUCCESS && ret_len == 48U &&
+	      read_u64(buf, 0) == 1ULL && read_u32(buf, 8) == 1U && read_u32(buf, 12) == 1U &&
+	      read_u64(buf, 32) > 0ULL,
+	      "MemoryTopology(0x8a): returns valid 1-node 1-run topology");
+
+	/* 0x9E SystemEnergyEstimationConfigInformation: 1-byte BOOLEAN */
+	ret_len = 0;
+	CHECK(qsi(0x9EU, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 1U,
+	      "EnergyEstimation(0x9e): len=0 returns STATUS_INFO_LENGTH_MISMATCH (1)");
+	buf[0] = 0xAA;
+	CHECK(qsi(0x9EU, buf, 4, &ret_len) == STATUS_SUCCESS && ret_len == 1U && buf[0] == 0U,
+	      "EnergyEstimation(0x9e): returns 1-byte BOOLEAN (0)");
+
+	/* 0xA9 SystemVsmProtectionInformation: len<3 -> INVALID_PARAMETER_2; len=3 or >=4 -> OK */
+	ret_len = 0x55U;
+	CHECK(qsi(0xA9U, buf, 0, &ret_len) == (int32_t)0xC00000F0 && ret_len == 0x55U &&
+	      qsi(0xA9U, buf, 2, &ret_len) == (int32_t)0xC00000F0,
+	      "VsmProtection(0xa9): len<3 returns STATUS_INVALID_PARAMETER_2");
+	memset(buf, 0xAA, 8);
+	CHECK(qsi(0xA9U, buf, 3, &ret_len) == STATUS_SUCCESS && ret_len == 3U &&
+	      buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0xAA,
+	      "VsmProtection(0xa9): len=3 writes 3 bytes cleanly");
+	CHECK(qsi(0xA9U, buf, 8, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      buf[3] == 0,
+	      "VsmProtection(0xa9): len>=4 writes 4 bytes cleanly");
+
+	/* 0xB8 SystemPhysicalMemoryInformation: exact 24 bytes */
+	ret_len = 0;
+	CHECK(qsi(0xB8U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 24U &&
+	      qsi(0xB8U, buf, 32, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 24U,
+	      "PhysicalMemory(0xb8): enforces exact 24-byte length");
+	memset(buf, 0, 24);
+	CHECK(qsi(0xB8U, buf, 24, &ret_len) == STATUS_SUCCESS && ret_len == 24U &&
+	      read_u64(buf, 0) >= 4096ULL && read_u64(buf, 8) == 4096ULL &&
+	      read_u64(buf, 16) > read_u64(buf, 8),
+	      "PhysicalMemory(0xb8): returns consistent physical memory bounds");
+
+	/* 0xDD SystemShadowStackInformation: exact 4-byte ULONG */
+	ret_len = 0;
+	CHECK(qsi(0xDDU, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U &&
+	      qsi(0xDDU, buf, 8, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U,
+	      "ShadowStack(0xdd): enforces exact 4-byte length");
+	memset(buf, 0xAA, 4);
+	CHECK(qsi(0xDDU, buf, 4, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      read_u32(buf, 0) == 0U,
+	      "ShadowStack(0xdd): returns 0 (CET inactive)");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -841,6 +1040,8 @@ int main(void)
 	test_cpu_set_info(&basic);
 	test_set_cpu_sets_info();
 	test_set_priority_separation();
+	test_round10_sysinfo_classes();
+	test_round11_sysinfo_classes();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);
