@@ -1452,7 +1452,10 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		switch (prop->Id) {
 		case 1U: case 2U: case 5U: case 8U: case 9U: case 10U:
 			return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET, out_ptr, out_len, info);
-		case 6U: case 7U: case 12U:
+		case 6U: case 7U:
+			return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET,
+						      out_ptr, out_len, info);
+		case 12U:
 			return gb_audio_basic_support(KSPROPERTY_SUPPORT_SET, out_ptr, out_len, info);
 		default:
 			return STATUS_NOT_SUPPORTED;
@@ -1537,19 +1540,26 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		return STATUS_NOT_SUPPORTED;
 	case 6U: /* KSPROPERTY_RTAUDIO_REGISTER_NOTIFICATION_EVENT */
 	case 7U: /* KSPROPERTY_RTAUDIO_UNREGISTER_NOTIFICATION_EVENT */ {
-		const struct gb_ksrt_notif_event_prop *ep =
-			(const struct gb_ksrt_notif_event_prop *)in_buf;
+		HANDLE notif_h = NULL;
 		PVOID ev_obj = NULL;
 		ACCESS_MASK ev_grant = 0;
 		NTSTATUS st;
 		unsigned long flags;
 		u32 i;
 
-		if (in_len < sizeof(*ep) || !ep->notify_event)
+		if (in_len >= sizeof(struct gb_ksrt_notif_event_prop)) {
+			const struct gb_ksrt_notif_event_prop *ep =
+				(const struct gb_ksrt_notif_event_prop *)in_buf;
+			notif_h = ep->notify_event;
+		} else if (out_ptr && out_len >= sizeof(HANDLE)) {
+			if (copy_from_user(&notif_h, u64_to_user_ptr(out_ptr), sizeof(notif_h)))
+				return STATUS_ACCESS_VIOLATION;
+		}
+		if (!notif_h)
 			return STATUS_INVALID_PARAMETER;
-		if (gb_ob_is_kernel_handle(ep->notify_event))
+		if (gb_ob_is_kernel_handle(notif_h))
 			return STATUS_INVALID_HANDLE;
-		st = gb_ob_reference_by_handle(ep->notify_event, gb_ke_event_type,
+		st = gb_ob_reference_by_handle(notif_h, gb_ke_event_type,
 					       &ev_obj, &ev_grant);
 		if (!NT_SUCCESS(st))
 			return st;
@@ -1954,10 +1964,16 @@ static void gb_audio_set_iface_props(const char *link_a, const GUID *cls_guid,
 		0x78c34fc8U, 0x104aU, 0x4acaU,
 		{ 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 }
 	};
+	/* DEVPKEY_Device_ContainerId: {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid=2 */
+	static const GUID fmt_cid = {
+		0x8c7ed206U, 0x3f8aU, 0x4827U,
+		{ 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c }
+	};
 	WCHAR link_w[160], val_w[64];
 	UNICODE_STRING us;
 	struct gb_audio_devpropkey k;
-	s8 enabled = -1; /* DEVPROP_TRUE */
+	s8 enabled = -1;    /* DEVPROP_TRUE */
+	s8 restricted = 0;  /* DEVPROP_FALSE */
 	int n;
 
 	n = gb_ascii_to_utf16(link_a, link_w, ARRAY_SIZE(link_w) - 1);
@@ -1986,6 +2002,9 @@ static void gb_audio_set_iface_props(const char *link_a, const GUID *cls_guid,
 		val_w[n] = 0;
 		gb_pnp_set_iface_prop(&us, &k, 0x12U, (ULONG)((n + 1) * sizeof(WCHAR)), val_w);
 	}
+	k.pid = 6U; /* Restricted */
+	gb_pnp_set_iface_prop(&us, &k, 0x11U /* DEVPROP_TYPE_BOOLEAN */,
+			      sizeof(restricted), &restricted);
 
 	k.fmtid = fmt_inst;
 	k.pid = 256U; /* InstanceId */
@@ -1994,6 +2013,11 @@ static void gb_audio_set_iface_props(const char *link_a, const GUID *cls_guid,
 		val_w[n] = 0;
 		gb_pnp_set_iface_prop(&us, &k, 0x12U, (ULONG)((n + 1) * sizeof(WCHAR)), val_w);
 	}
+
+	k.fmtid = fmt_cid;
+	k.pid = 2U; /* DEVPKEY_Device_ContainerId */
+	gb_pnp_set_iface_prop(&us, &k, 0x0DU /* DEVPROP_TYPE_GUID */,
+			      sizeof(gb_audio_container_id), (PVOID)&gb_audio_container_id);
 }
 
 int gb_audio_init(void)
@@ -2007,6 +2031,11 @@ int gb_audio_init(void)
 	static const GUID fmt_inst = {
 		0x78c34fc8U, 0x104aU, 0x4acaU,
 		{ 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 }
+	};
+	/* DEVPKEY_Device_ContainerId {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid=2 */
+	static const GUID fmt_cid = {
+		0x8c7ed206U, 0x3f8aU, 0x4827U,
+		{ 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c }
 	};
 	/* DEVPKEY_Device_DevNodeStatus/ProblemCode {4340a6c5-93fa-4706-972c-7b648008a5a7} */
 	static const GUID fmt_status = {
@@ -2037,7 +2066,8 @@ int gb_audio_init(void)
 	struct gb_audio_devpropkey k_cls = { fmt_dev, 10U };
 	struct gb_audio_devpropkey k_caps = { fmt_dev, 17U };
 	struct gb_audio_devpropkey k_bus = { fmt_dev, 21U };
-	struct gb_audio_devpropkey k_cont = { fmt_dev, 38U };
+	struct gb_audio_devpropkey k_cont = { fmt_dev, 38U }; /* BaseContainerId */
+	struct gb_audio_devpropkey k_cid = { fmt_cid, 2U };   /* ContainerId */
 	struct gb_audio_devpropkey k_stat = { fmt_status, 2U };
 	struct gb_audio_devpropkey k_prob = { fmt_status, 3U };
 	struct gb_audio_devpropkey k_pres = { fmt_present, 5U };
@@ -2102,6 +2132,8 @@ int gb_audio_init(void)
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_bus, 0x0DU, sizeof(bus_internal), (PVOID)&bus_internal);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 24U, 0x12U, "ROOT", false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_cont, 0x0DU, sizeof(gb_audio_container_id),
+			    (PVOID)&gb_audio_container_id);
+	gb_pnp_set_dev_prop(gb_audio_dev, &k_cid, 0x0DU, sizeof(gb_audio_container_id),
 			    (PVOID)&gb_audio_container_id);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_inst, 256U, 0x12U, "ROOT\\GBAUDIO\\0001", false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_stat, 0x07U, sizeof(devnode_status), &devnode_status);

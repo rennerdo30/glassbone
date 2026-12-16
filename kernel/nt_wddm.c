@@ -31,12 +31,19 @@
 #define DXGKDDI_INTERFACE_VERSION_WIN8      0x300EU
 #define DXGKDDI_WDDMv1_2                    0x1200U
 
-/* DXGK_QUERYADAPTERINFOTYPE (d3dkmddi.h) */
+/* DXGK_QUERYADAPTERINFOTYPE (WDK d3dkmddi.h) */
 #define DXGKQAITYPE_UMDRIVERPRIVATE         0U
 #define DXGKQAITYPE_DRIVERCAPS              1U
 #define DXGKQAITYPE_QUERYSEGMENT            2U
+#define DXGKQAITYPE_QUERYSEGMENT2           4U
 #define DXGKQAITYPE_QUERYSEGMENT3           5U
-#define DXGKQAITYPE_ADAPTERREGISTRYINFO     6U
+#define DXGKQAITYPE_NUMPOWERCOMPONENTS      6U
+#define DXGKQAITYPE_PREFERREDGPUNODE        8U
+#define DXGKQAITYPE_NODEPERFDATA            24U
+#define DXGKQAITYPE_ADAPTERPERFDATA         25U
+#define DXGKQAITYPE_ADAPTERPERFDATA_CAPS    26U
+#define DXGKQAITYPE_GPUVERSION              27U
+#define DXGKQAITYPE_64BITONLYCAPS           47U
 
 /* DXGK_INTERRUPT_TYPE (d3dkmddi.h) */
 #define DXGK_INTERRUPT_DMA_COMPLETED        1U
@@ -416,7 +423,7 @@ static void gb_wddm_seed_driver_key(PDEVICE_OBJECT pdo)
 	gb_wddm_set_reg_sz(kh, "HardwareInformation.AdapterString", "Glassbone VirtIO-GPU", 1U);
 	gb_wddm_set_reg_sz(kh, "HardwareInformation.ChipType", "VirtIO 1.0 GPU (Mesa OpenGL 4.3)", 1U);
 	gb_wddm_set_reg_sz(kh, "HardwareInformation.DacType", "Internal", 1U);
-	gb_wddm_set_reg_sz(kh, "HardwareInformation.BiosString", "Glassbone WDDM 1.1", 1U);
+	gb_wddm_set_reg_sz(kh, "HardwareInformation.BiosString", "Glassbone WDDM 1.2", 1U);
 	gb_wddm_set_reg_dword(kh, "HardwareInformation.MemorySize", 0x10000000U); /* 256 MiB */
 	gb_wddm_set_reg_dword(kh, "FeatureScore", 0x000000D1U);
 	gb_wddm_set_reg_dword(kh, "D3D11Support", 1U);
@@ -563,13 +570,37 @@ static void NTAPI gb_ddi_control_etw_logging(BOOLEAN enable, ULONG flags, UCHAR 
 	(void)level;
 }
 
+/* WDK d3dkmdt.h packed DXGK_ADAPTER_PERFDATA (53 bytes) & CAPS (28 bytes). */
+struct gb_dxgk_adapter_perfdata {
+	u64 memory_frequency;
+	u64 max_memory_frequency;
+	u64 max_memory_frequency_oc;
+	u64 memory_bandwidth;
+	u64 pcie_bandwidth;
+	u32 fan_rpm;
+	u32 power;
+	u32 temperature;
+	u8  power_state_override;
+} __packed;
+
+struct gb_dxgk_adapter_perfdatacaps {
+	u64 max_memory_bandwidth;
+	u64 max_pcie_bandwidth;
+	u32 max_fan_rpm;
+	u32 temperature_max;
+	u32 temperature_warning;
+} __packed;
+
 static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_query_ptr)
 {
 	u8 *q = p_query_ptr;
-	ULONG type, out_sz;
+	ULONG type, in_sz, out_sz;
+	const u8 *in;
 	u8 *out;
 
 	(void)miniport_ctx;
+	BUILD_BUG_ON(sizeof(struct gb_dxgk_adapter_perfdata) != 53);
+	BUILD_BUG_ON(sizeof(struct gb_dxgk_adapter_perfdatacaps) != 28);
 	if (!q)
 		return STATUS_INVALID_PARAMETER;
 
@@ -581,6 +612,8 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 	 * +0x20 UINT  OutputDataSize
 	 */
 	type = *(ULONG *)(q + 0x00);
+	in = *(const u8 **)(q + 0x08);
+	in_sz = *(ULONG *)(q + 0x10);
 	out = *(u8 **)(q + 0x18);
 	out_sz = *(ULONG *)(q + 0x20);
 
@@ -628,19 +661,101 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		return STATUS_SUCCESS;
 	}
 
-	if (type == DXGKQAITYPE_ADAPTERREGISTRYINFO) {
-		/* DXGK_ADAPTER_REGISTRY_INFO: 4 x WCHAR[MAX_PATH(260)] = 0x820 bytes */
-		if (!out || out_sz < 0x820U)
+	if (type == DXGKQAITYPE_NUMPOWERCOMPONENTS) {
+		/* WDDM 1.2 PoFx power component count: 0 (no runtime F-state components). */
+		if (!out || out_sz < sizeof(u32))
 			return STATUS_BUFFER_TOO_SMALL;
-		memset(out, 0, 0x820U);
-		gb_ascii_to_utf16("Glassbone VirtIO-GPU", (WCHAR *)(out + 0x000), 259);
-		gb_ascii_to_utf16("Glassbone WDDM 1.2", (WCHAR *)(out + 0x208), 259);
-		gb_ascii_to_utf16("Internal", (WCHAR *)(out + 0x410), 259);
-		gb_ascii_to_utf16("VirtIO 1.0 GPU", (WCHAR *)(out + 0x618), 259);
+		*(u32 *)out = 0U;
 		return STATUS_SUCCESS;
 	}
 
-	if (type == DXGKQAITYPE_QUERYSEGMENT || type == DXGKQAITYPE_QUERYSEGMENT3) {
+	if (type == DXGKQAITYPE_PREFERREDGPUNODE) {
+		/* DXGK_PREFERREDGPUNODE: single processing node 0. */
+		if (!out || out_sz < sizeof(u32))
+			return STATUS_BUFFER_TOO_SMALL;
+		*(u32 *)out = 0U;
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_NODEPERFDATA) {
+		/* Input: { UINT32 NodeOrdinal; UINT32 PhysicalAdapterIndex; } (8B).
+		 * Output: DXGK_NODE_PERFDATA (36B pre-WDDM 2.5, 44B WDDM 2.5+). */
+		if (!in || in_sz < 8U || *(const u32 *)in != 0U || *(const u32 *)(in + 4) != 0U)
+			return STATUS_INVALID_PARAMETER;
+		if (!out || out_sz < 36U)
+			return STATUS_BUFFER_TOO_SMALL;
+		memset(out, 0, out_sz);
+		*(u64 *)(out + 0x00) = 1000000000ULL; /* Frequency (1 GHz) */
+		*(u64 *)(out + 0x08) = 1000000000ULL; /* MaxFrequency */
+		*(u64 *)(out + 0x10) = 1000000000ULL; /* MaxFrequencyOC */
+		*(u32 *)(out + 0x18) = 1000U;         /* Voltage (mV) */
+		*(u32 *)(out + 0x1c) = 1000U;         /* VoltageMax */
+		*(u32 *)(out + 0x20) = 1000U;         /* VoltageMaxOC */
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_ADAPTERPERFDATA) {
+		struct gb_dxgk_adapter_perfdata pd = {
+			.memory_frequency = 1000000000ULL,
+			.max_memory_frequency = 1000000000ULL,
+			.max_memory_frequency_oc = 1000000000ULL,
+			.memory_bandwidth = 0ULL,
+			.pcie_bandwidth = 0ULL,
+			.fan_rpm = 0U,
+			.power = 0U,
+			.temperature = 400U, /* 40.0 C */
+			.power_state_override = 1U,
+		};
+
+		if (!in || in_sz < sizeof(u32) || *(const u32 *)in != 0U)
+			return STATUS_INVALID_PARAMETER;
+		if (!out || out_sz < sizeof(pd))
+			return STATUS_BUFFER_TOO_SMALL;
+		memset(out, 0, out_sz);
+		memcpy(out, &pd, sizeof(pd));
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_ADAPTERPERFDATA_CAPS) {
+		struct gb_dxgk_adapter_perfdatacaps caps = {
+			.max_memory_bandwidth = 16ULL * 1024ULL * 1024ULL * 1024ULL,
+			.max_pcie_bandwidth = 16ULL * 1024ULL * 1024ULL * 1024ULL,
+			.max_fan_rpm = 0U,
+			.temperature_max = 1000U,     /* 100.0 C */
+			.temperature_warning = 850U,  /* 85.0 C */
+		};
+
+		if (!in || in_sz < sizeof(u32) || *(const u32 *)in != 0U)
+			return STATUS_INVALID_PARAMETER;
+		if (!out || out_sz < sizeof(caps))
+			return STATUS_BUFFER_TOO_SMALL;
+		memset(out, 0, out_sz);
+		memcpy(out, &caps, sizeof(caps));
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_GPUVERSION) {
+		/* DXGK_GPUVERSION: WCHAR BiosVersion[32] + WCHAR GpuArchitecture[32] = 128B */
+		if (!in || in_sz < sizeof(u32) || *(const u32 *)in != 0U)
+			return STATUS_INVALID_PARAMETER;
+		if (!out || out_sz < 128U)
+			return STATUS_BUFFER_TOO_SMALL;
+		memset(out, 0, out_sz);
+		gb_ascii_to_utf16("Glassbone WDDM 1.2", (WCHAR *)(out + 0x00), 31);
+		gb_ascii_to_utf16("VirtIO-GPU", (WCHAR *)(out + 0x40), 31);
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_64BITONLYCAPS) {
+		/* Win11 24H2 (WDDM 3.2): 4B flags; 0 = supports both 64-bit and WoW64 UMDs. */
+		if (!out || out_sz < sizeof(u32))
+			return STATUS_BUFFER_TOO_SMALL;
+		*(u32 *)out = 0U;
+		return STATUS_SUCCESS;
+	}
+
+	if (type == DXGKQAITYPE_QUERYSEGMENT || type == DXGKQAITYPE_QUERYSEGMENT2 ||
+	    type == DXGKQAITYPE_QUERYSEGMENT3) {
 		/*
 		 * DXGK_QUERYSEGMENTOUT (0x20 bytes, WDDM 1.0/1.1):
 		 *   +0x00 UINT NbSegment
@@ -673,7 +788,7 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		*(u32 *)(out + 0x14) = 0x1000U;  /* 4 KiB paging buffer (matches BasicRender.sys) */
 		*(u32 *)(out + 0x18) = 0x130U;   /* PagingBufferPrivateDataSize */
 
-		if (type == DXGKQAITYPE_QUERYSEGMENT) {
+		if (type != DXGKQAITYPE_QUERYSEGMENT3) {
 			u8 *s0 = segs;
 
 			memset(s0, 0, 0x38);
@@ -706,6 +821,9 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		return STATUS_SUCCESS;
 	}
 
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[wddm]: QueryAdapterInfo unhandled type=%u in=%u out=%u\n",
+				    type, in_sz, out_sz);
 	return STATUS_NOT_SUPPORTED;
 }
 
@@ -799,19 +917,31 @@ static u32 gb_wddm_format_bpp(u32 fmt)
 	case 31U:  /* D3DDDIFMT_A2B10G10R10 */
 	case 32U:  /* D3DDDIFMT_A8B8G8R8 */
 	case 33U:  /* D3DDDIFMT_X8B8G8R8 */
+	case 34U:  /* D3DDDIFMT_G16R16 */
 	case 35U:  /* D3DDDIFMT_A2R10G10B10 */
+	case 112U: /* D3DDDIFMT_G16R16F */
+	case 114U: /* D3DDDIFMT_R32F */
 		return 4U;
+	case 20U:  /* D3DDDIFMT_R8G8B8 */
+		return 3U;
 	case 23U:  /* D3DDDIFMT_R5G6B5 */
 	case 24U:  /* D3DDDIFMT_X1R5G5B5 */
 	case 25U:  /* D3DDDIFMT_A1R5G5B5 */
 	case 26U:  /* D3DDDIFMT_A4R4G4B4 */
+	case 40U:  /* D3DDDIFMT_A8P8 */
+	case 51U:  /* D3DDDIFMT_A8L8 */
+	case 111U: /* D3DDDIFMT_R16F */
 		return 2U;
 	case 28U:  /* D3DDDIFMT_A8 */
 	case 41U:  /* D3DDDIFMT_P8 */
 	case 50U:  /* D3DDDIFMT_L8 */
 		return 1U;
+	case 36U:  /* D3DDDIFMT_A16B16G16R16 */
 	case 113U: /* D3DDDIFMT_A16B16G16R16F */
+	case 115U: /* D3DDDIFMT_G32R32F */
 		return 8U;
+	case 116U: /* D3DDDIFMT_A32B32G32R32F */
+		return 16U;
 	default:
 		return 0U;
 	}
@@ -1294,8 +1424,12 @@ static NTSTATUS NTAPI gb_ddi_present(PVOID h_context, PVOID p_present_ptr)
 	dev = ctx->dev;
 	adp = dev->adapter;
 	cmd.flags = *(u32 *)(arg + 0x6c);
-	if (cmd.flags != GB_WDDM_BLT && cmd.flags != GB_WDDM_COLOR_FILL)
+	if (cmd.flags != GB_WDDM_BLT && cmd.flags != GB_WDDM_COLOR_FILL) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[wddm]: Present unsupported flags=0x%x\n",
+					    cmd.flags);
 		return STATUS_NOT_SUPPORTED;
+	}
 	patch_count = cmd.flags == GB_WDDM_BLT ? 2 : 1;
 	dma = *(u8 **)arg;
 	priv = *(u8 **)(arg + 0x10);
@@ -1327,6 +1461,10 @@ static NTSTATUS NTAPI gb_ddi_present(PVOID h_context, PVOID p_present_ptr)
 	if (!dst || (!src && cmd.flags == GB_WDDM_BLT)) {
 		status = STATUS_INVALID_HANDLE;
 	} else if (!dst->blittable || (src && !src->blittable)) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[wddm]: Present non-blittable src_fmt=%u(%u) dst_fmt=%u(%u)\n",
+					    src ? src->format : 0U, src ? (u32)src->blittable : 1U,
+					    dst->format, (u32)dst->blittable);
 		status = STATUS_NOT_SUPPORTED;
 	} else {
 		cmd.src = src ? src->id : 0;
