@@ -418,6 +418,29 @@ static void check_queue(uint64_t event)
 	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
 	check_idle(event);
 
+	/* Combined ACK+Get with non-retry callback status retires delivery #1
+	 * and delivers the queued follow-up event synchronously in the same call. */
+	{
+		union {
+			struct delivery header;
+			uint8_t storage[0x1030];
+		} next = {};
+
+		CHECK(!set_interface(1));
+		CHECK(!set_interface(0));
+		first = receive_pending(event, 0);
+		CHECK(get_change(h, &got, 0) == bytes && !memcmp(&a, &got, bytes));
+		CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1,
+			    (uint32_t)NO_MORE_ENTRIES, PTR(&next), sizeof(next)));
+		CHECK(next.header.state == state && next.header.id == id &&
+		      next.header.stamp > first.stamp && next.header.bytes == bytes &&
+		      !memcmp(&b, &next.header.body, bytes));
+		CHECK(get_change(h, &got, 1) == bytes && !memcmp(&b, &got, bytes));
+		CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+		CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0));
+		check_idle(event);
+	}
+
 	/* Overflow while subscribed: WNF wakes on overflow, CM_GET reports
 	 * BUFFER_OVERFLOW once, short buffer preserves head, and all 16 oldest
 	 * records drain in strict FIFO order. */

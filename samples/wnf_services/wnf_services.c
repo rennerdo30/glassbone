@@ -385,9 +385,13 @@ int main(void)
 	CHECK(st == STATUS_SUCCESS && wnf_name != 0, "NtCreateWnfStateName");
 
 	uint32_t exists = 0, has_subs = 99;
+	uint8_t exists_b = 0;
 	st = svc_call7(s_info, (uint64_t)(uintptr_t)&wnf_name, 0, 0,
 		       (uint64_t)(uintptr_t)&exists, sizeof(exists), 0, 0);
 	CHECK(st == STATUS_SUCCESS && exists == 1, "WnfInfoStateNameExist == 1");
+	st = svc_call7(s_info, (uint64_t)(uintptr_t)&wnf_name, 0, 0,
+		       (uint64_t)(uintptr_t)&exists_b, sizeof(exists_b), 0, 0);
+	CHECK(st == STATUS_SUCCESS && exists_b == 1, "WnfInfoStateNameExist accepts BOOLEAN");
 	st = svc_call7(s_info, (uint64_t)(uintptr_t)&wnf_name, 1, 0,
 		       (uint64_t)(uintptr_t)&has_subs, sizeof(has_subs), 0, 0);
 	CHECK(st == STATUS_SUCCESS && has_subs == 0, "WnfInfoSubscribersPresent == 0");
@@ -515,8 +519,15 @@ int main(void)
 	      desc->state_data_offset == sizeof(*desc) &&
 	      !memcmp(desc_buf + sizeof(*desc), msg2, sizeof(msg2)),
 	      "Combined acknowledgement delivers the pending update exactly once");
+	CHECK(!svc_call7(s_get_sub, PTR(&wnf_name), PTR(&sub_id), 1, (uint32_t)STATUS_UNSUCCESSFUL,
+			 0, 0, 0),
+	      "Non-retry callback error status still retires the delivery");
+	CHECK(!svc_call7(s_update, PTR(&wnf_name), PTR(msg1), sizeof(msg1), 0, 0, 0, 0) &&
+	      !svc_call7(s_get_sub, 0, 0, 0, 0, PTR(desc_buf), sizeof(desc_buf), 0) &&
+	      desc->change_stamp == 6 && desc->state_data_size == sizeof(msg1),
+	      "Subsequent update delivers after non-retry error acknowledgement");
 	CHECK(!svc_call7(s_get_sub, PTR(&wnf_name), PTR(&sub_id), 1, 0, 0, 0, 0),
-	      "Release the second descriptor");
+	      "Release the post-error descriptor");
 
 	/* Delete data resets stamp=0 without signaling event */
 	svc_call7(s_ev_reset, ev_h, 0, 0, 0, 0, 0, 0);

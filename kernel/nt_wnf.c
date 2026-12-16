@@ -531,33 +531,49 @@ NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source, u32 capacity,
 	return e ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
-void gb_wnf_source_publish(const struct gb_wnf_source *source)
+static bool gb_wnf_source_load_locked(struct gb_wnf_entry *e, struct gb_wnf_proc *skip_proc)
 {
-	struct gb_wnf_entry *e;
+	struct gb_wnf_sub *sub;
 	u32 len, stamp;
 
-	mutex_lock(&gb_wnf_lock);
-	e = gb_wnf_find_locked(source->name, source->scope);
 	if (!e || !e->source_ops || e->source_ready)
-		goto out;
+		return false;
 	len = e->source_ops->peek(e->state_name, e->data, e->max_size, &stamp);
 	if (!len)
-		goto out;
+		return false;
 	e->data_len = len;
 	e->change_stamp = stamp;
 	e->source_ready = true;
 	e->has_data = true;
-	gb_wnf_notify_entry_locked(e);
+	list_for_each_entry(sub, &e->subs, entry_node) {
+		if (!(sub->event_mask & 1))
+			continue;
+		sub->dirty = true;
+		if (!sub->pending_stamp && sub->proc != skip_proc)
+			gb_wnf_signal_proc_locked(sub->proc);
+	}
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[cmnotify]: WNF stamp=%u bytes=%u subscribed=%d\n",
 				    stamp, len, !list_empty(&e->subs));
-out:
+	return true;
+}
+
+void gb_wnf_source_publish(const struct gb_wnf_source *source)
+{
+	struct gb_wnf_entry *e;
+
+	mutex_lock(&gb_wnf_lock);
+	e = gb_wnf_find_locked(source->name, source->scope);
+	gb_wnf_source_load_locked(e, NULL);
 	mutex_unlock(&gb_wnf_lock);
 }
 
 /* An acknowledgement retires a publication, leaving any backing driver
- * queue to the driver. A failed copy or STATUS_RETRY keeps the same stamp. */
-static bool gb_wnf_consume_locked(struct gb_wnf_entry *e, u32 stamp)
+ * queue to the driver. A failed copy or STATUS_RETRY keeps the same stamp.
+ * Immediately peek any pending follow-up record so a combined ACK+Get syscall
+ * delivers it without waiting for an asynchronous workqueue turn. */
+static bool gb_wnf_consume_locked(struct gb_wnf_entry *e, u32 stamp,
+				  struct gb_wnf_proc *skip_proc)
 {
 	struct gb_wnf_sub *sub;
 
@@ -567,6 +583,7 @@ static bool gb_wnf_consume_locked(struct gb_wnf_entry *e, u32 stamp)
 	e->source_ready = false;
 	list_for_each_entry(sub, &e->subs, entry_node)
 		sub->dirty = false;
+	gb_wnf_source_load_locked(e, skip_proc);
 	return true;
 }
 
@@ -586,7 +603,7 @@ void gb_wnf_source_clear(const struct gb_wnf_source *source, u32 stamp)
 	list_for_each_entry(sub, &e->subs, entry_node)
 		if (sub->pending_stamp)
 			goto out;
-	gb_wnf_consume_locked(e, stamp);
+	gb_wnf_consume_locked(e, stamp, NULL);
 out:
 	mutex_unlock(&gb_wnf_lock);
 }
@@ -754,10 +771,11 @@ NTSTATUS gb_svc_NtQueryWnfStateData(const u64 *a)
 			st = STATUS_BUFFER_TOO_SMALL;
 		}
 	}
-	if (unlikely(gb_trace_session) && !NT_SUCCESS(st))
-		pr_info_ratelimited("glassbone[wnf]: query lifetime=%u scope=%u explicit=%d caller_type=%d declared=%d data=%d status=%08x\n",
+	if (unlikely(gb_trace_session) && (!NT_SUCCESS(st) || (e && e->producer_scope)))
+		pr_info_ratelimited("glassbone[wnf]: query lifetime=%u scope=%u explicit=%d caller_type=%d declared=%d data=%d stamp=%u len=%u status=%08x\n",
 				    gb_wnf_decode_lifetime(state_name), gb_wnf_decode_scope(state_name),
-				    !!explicit_scope, !!a[1], e && e->has_type_id, e && e->has_data, (u32)st);
+				    !!explicit_scope, !!a[1], e && e->has_type_id, e && e->has_data,
+				    out_stamp, out_len, (u32)st);
 	mutex_unlock(&gb_wnf_lock);
 
 	if (!NT_SUCCESS(st) && st != STATUS_BUFFER_TOO_SMALL)
@@ -947,7 +965,8 @@ NTSTATUS gb_svc_NtQueryWnfStateNameInformation(const u64 *a)
 	if (copy_from_user(&state_name, (const void __user *)(uintptr_t)name_ptr,
 			   sizeof(state_name)))
 		return STATUS_ACCESS_VIOLATION;
-	if (buf_len < sizeof(u32) || (info_class == GB_WNF_INFO_EXIST && explicit_scope))
+	if ((buf_len != sizeof(u8) && buf_len < sizeof(u32)) ||
+	    (info_class == GB_WNF_INFO_EXIST && explicit_scope))
 		return STATUS_INVALID_PARAMETER;
 	if (!buf_ptr)
 		return STATUS_ACCESS_VIOLATION;
@@ -988,6 +1007,12 @@ NTSTATUS gb_svc_NtQueryWnfStateNameInformation(const u64 *a)
 	}
 	mutex_unlock(&gb_wnf_lock);
 
+	if (buf_len == sizeof(u8)) {
+		u8 b = result ? 1 : 0;
+
+		return copy_to_user((void __user *)(uintptr_t)buf_ptr, &b, sizeof(b)) ?
+			STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	}
 	return copy_to_user((void __user *)(uintptr_t)buf_ptr, &result, sizeof(result)) ?
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
@@ -1044,8 +1069,9 @@ NTSTATUS gb_svc_NtSubscribeWnfStateChange(const u64 *a)
 update:
 	sub_id = sub->subscription_id;
 	sub->event_mask = event_mask;
-	sub->dirty = (event_mask & 1) && e->has_data && (!e->source_ops || e->source_ready) &&
-		     e->change_stamp != caller_stamp;
+	sub->dirty = (event_mask & 1) &&
+		     (sub->dirty || (e->has_data && (!e->source_ops || e->source_ready) &&
+				     e->change_stamp != caller_stamp));
 	if (sub->dirty && !sub->pending_stamp)
 		gb_wnf_signal_proc_locked(p);
 	st = STATUS_SUCCESS;
@@ -1151,7 +1177,8 @@ NTSTATUS gb_svc_NtSetWnfProcessNotificationEvent(const u64 *a)
 #define GB_WNF_STATUS_RETRY ((NTSTATUS)0xc000022dU)
 #define GB_WNF_MIN_DESCRIPTOR 0x1030U
 
-static bool gb_wnf_finish_locked(struct gb_wnf_proc *p, u64 name, u64 id, u32 stamp, bool retry)
+static bool gb_wnf_finish_locked(struct gb_wnf_proc *p, u64 name, u64 id, u32 stamp,
+				 bool retry, bool signal_if_dirty)
 {
 	struct gb_wnf_sub *sub;
 
@@ -1162,11 +1189,12 @@ static bool gb_wnf_finish_locked(struct gb_wnf_proc *p, u64 name, u64 id, u32 st
 		    !sub->pending_stamp || (stamp && stamp != sub->pending_stamp))
 			continue;
 		if (!retry && sub->owner_entry->source_ops)
-			gb_wnf_consume_locked(sub->owner_entry, sub->pending_stamp);
+			gb_wnf_consume_locked(sub->owner_entry, sub->pending_stamp,
+					      signal_if_dirty ? NULL : p);
 		sub->pending_stamp = 0;
 		if (retry && (sub->event_mask & 1) && sub->owner_entry->has_data)
 			sub->dirty = true;
-		if (sub->dirty)
+		if (signal_if_dirty && sub->dirty)
 			gb_wnf_signal_proc_locked(p);
 		return true;
 	}
@@ -1201,9 +1229,12 @@ NTSTATUS gb_svc_NtGetCompleteWnfStateSubscription(const u64 *a)
 	if (desc_size && (!desc_ptr || !access_ok(u64_to_user_ptr(desc_ptr), desc_size)))
 		return STATUS_ACCESS_VIOLATION;
 	if (ack) {
-		if (!a[0] || !a[1] || old_mask != 1 ||
-		    (old_status && old_status != GB_WNF_STATUS_RETRY))
+		if (!a[0] || !a[1] || !(old_mask & 1U)) {
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[wnf]: complete invalid ack name=%d id=%d mask=%x status=%08x\n",
+						    !!a[0], !!a[1], old_mask, (u32)old_status);
 			return STATUS_INVALID_PARAMETER;
+		}
 		if (copy_from_user(&old_name, u64_to_user_ptr(a[0]), sizeof(old_name)) ||
 		    copy_from_user(&old_id, u64_to_user_ptr(a[1]), sizeof(old_id)))
 			return STATUS_ACCESS_VIOLATION;
@@ -1214,10 +1245,17 @@ NTSTATUS gb_svc_NtGetCompleteWnfStateSubscription(const u64 *a)
 	memset(&desc, 0, sizeof(desc));
 	mutex_lock(&gb_wnf_lock);
 	p = gb_wnf_proc_get_locked(false);
-	if (ack && !gb_wnf_finish_locked(p, old_name, old_id, 0, old_status == GB_WNF_STATUS_RETRY)) {
+	if (ack && !gb_wnf_finish_locked(p, old_name, old_id, 0,
+					 old_status == GB_WNF_STATUS_RETRY, !desc_size)) {
 		mutex_unlock(&gb_wnf_lock);
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[wnf]: complete not found mask=%x status=%08x\n",
+					    old_mask, (u32)old_status);
 		return STATUS_NOT_FOUND;
 	}
+	if (unlikely(gb_trace_session) && ack && old_status)
+		pr_info_ratelimited("glassbone[wnf]: complete ack mask=%x status=%08x retry=%d\n",
+				    old_mask, (u32)old_status, old_status == GB_WNF_STATUS_RETRY);
 	if (!desc_size) {
 		mutex_unlock(&gb_wnf_lock);
 		return STATUS_SUCCESS;
@@ -1271,7 +1309,7 @@ NTSTATUS gb_svc_NtGetCompleteWnfStateSubscription(const u64 *a)
 		if (!too_small) {
 			mutex_lock(&gb_wnf_lock);
 			gb_wnf_finish_locked(gb_wnf_proc_get_locked(false), desc.state_name,
-					     desc.subscription_id, desc.change_stamp, true);
+					     desc.subscription_id, desc.change_stamp, true, true);
 			mutex_unlock(&gb_wnf_lock);
 		}
 	} else if (too_small) {

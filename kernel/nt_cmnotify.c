@@ -118,6 +118,7 @@ static u32 cm_source_peek(u64 name, void *out, u32 capacity, u32 *stamp)
 				++watch->wnf_seq;
 			watch->wnf_stamp = watch->wnf_seq;
 			watch->notify_pending = false;
+			watch->kick = false;
 			bytes = record->bytes;
 			*stamp = watch->wnf_stamp;
 			memcpy(out, &record->body, bytes);
@@ -144,10 +145,6 @@ static bool cm_source_consume(u64 name, u32 stamp)
 		if (!watch->wnf_stamp || watch->wnf_stamp != stamp)
 			break;
 		watch->wnf_stamp = 0;
-		if (watch->notify_pending && (watch->queued || watch->overflow)) {
-			watch->kick = true;
-			schedule_work(&cm_work);
-		}
 		taken = true;
 		break;
 	}
