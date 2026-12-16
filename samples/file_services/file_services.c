@@ -738,15 +738,30 @@ int main(void)
 				check(!svc_call(s_unsub, args), "WNF unsubscribe succeeds");
 			}
 
-			/* 0x470804 GET_NOTIFICATION -> STATUS_NO_MORE_ENTRIES */
+			/* 0x470804 GET_NOTIFICATION when idle:
+			 * out_len=0 -> STATUS_INVALID_PARAMETER, out_len>=5 -> STATUS_SUCCESS + [u32 0] */
+			{
+				uint32_t empty_out[2] = { 0xa5a5a5a5U, 0x5a5a5a5aU };
+
+				memset(&io, 0, sizeof(io));
+				memset(args, 0, sizeof(args));
+				args[0] = cmn_h;
+				args[4] = (uintptr_t)&io;
+				args[5] = 0x00470804U;
+				st = svc_call(s_ioctl, args);
+				check(st == 0xc000000dU /* STATUS_INVALID_PARAMETER */,
+				      "CMNotify 0x470804 rejects 0-byte output when idle");
+				args[8] = (uintptr_t)empty_out;
+				args[9] = sizeof(empty_out);
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == sizeof(uint32_t) &&
+				      empty_out[0] == 0U && empty_out[1] == 0x5a5a5a5aU,
+				      "CMNotify 0x470804 returns info=4 EventCount=0 when idle");
+			}
 			memset(&io, 0, sizeof(io));
 			memset(args, 0, sizeof(args));
 			args[0] = cmn_h;
 			args[4] = (uintptr_t)&io;
-			args[5] = 0x00470804U;
-			st = svc_call(s_ioctl, args);
-			check(st == 0x8000001AU /* STATUS_NO_MORE_ENTRIES */,
-			      "CMNotify 0x470804 returns STATUS_NO_MORE_ENTRIES when idle");
 			args[5] = 0x0047080cU;
 			check(!svc_call(s_ioctl, args) && !io.info,
 			      "CMNotify 0x47080c unregisters the filter");

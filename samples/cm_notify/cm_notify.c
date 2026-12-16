@@ -143,24 +143,53 @@ struct registration {
 };
 _Static_assert(sizeof(struct registration) == 936, "x64 CMNotify registration");
 
-struct change {
-	uint32_t action, type, reserved, class_id[4];
+#define CM_WNF_EVENT_HINT_STRIDE 0x1040U
+
+struct pnp_record {
+	uint32_t record_size;
+	uint32_t sync_flags;
+	uint32_t category;
+	uint8_t event_guid[16];
+	uint32_t reserved[2];
+	uint8_t class_guid[16];
 	uint16_t link[GLASSBONE_MAX_NAME];
 };
-_Static_assert(offsetof(struct change, link) == 28, "action and CM_NOTIFY_EVENT_DATA");
+_Static_assert(offsetof(struct pnp_record, event_guid) == 0x0c, "pnp_record event_guid");
+_Static_assert(offsetof(struct pnp_record, reserved) == 0x1c, "pnp_record reserved");
+_Static_assert(offsetof(struct pnp_record, class_guid) == 0x24, "pnp_record class_guid");
+_Static_assert(offsetof(struct pnp_record, link) == 0x34, "pnp_record link");
 
-static void check_change(const struct change *c, size_t bytes, uint32_t action)
+struct change {
+	uint32_t count;
+	struct pnp_record rec;
+};
+_Static_assert(offsetof(struct change, rec) == 4, "CM_GET EventCount header");
+
+static void check_record(const struct pnp_record *r, size_t bytes, uint32_t action)
 {
+	static const uint8_t arrival_guid[16] = {
+		0x04, 0x40, 0x3a, 0xcb, 0xf0, 0x46, 0xd0, 0x11,
+		0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f
+	};
+	static const uint8_t removal_guid[16] = {
+		0x05, 0x40, 0x3a, 0xcb, 0xf0, 0x46, 0xd0, 0x11,
+		0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f
+	};
 	static const uint32_t guid[] = { 0x21d74987, 0x49bb2d16, 0xe562ec94, 0x475b9c03 };
+	const uint8_t *want_ev = action ? removal_guid : arrival_guid;
 	size_t chars;
 
-	CHECK(bytes <= sizeof(*c) && bytes >= offsetof(struct change, link) + 4 && !(bytes & 1));
-	CHECK(c->action == action && !c->type && !c->reserved);
-	CHECK(!memcmp(guid, c->class_id, sizeof(guid)));
-	chars = (bytes - offsetof(struct change, link)) / sizeof(c->link[0]);
-	CHECK(!c->link[chars - 1]);
+	CHECK(bytes <= sizeof(*r) && bytes >= offsetof(struct pnp_record, link) + 4 && !(bytes & 1));
+	CHECK(r->record_size == bytes && !r->sync_flags && r->category == 2U);
+	CHECK(!r->reserved[0] && !r->reserved[1]);
+	CHECK(!memcmp(want_ev, r->event_guid, sizeof(r->event_guid)));
+	CHECK(!memcmp(guid, r->class_guid, sizeof(guid)));
+	chars = (bytes - offsetof(struct pnp_record, link)) / sizeof(r->link[0]);
+	CHECK(chars >= 5 && r->link[0] == '\\' && r->link[1] == '\\' &&
+	      r->link[2] == '?' && r->link[3] == '\\');
+	CHECK(!r->link[chars - 1]);
 	for (size_t i = 0; i < chars - 1; i++)
-		CHECK(c->link[i]);
+		CHECK(r->link[i]);
 }
 
 struct delivery {
@@ -168,9 +197,9 @@ struct delivery {
 	uint32_t stamp, bytes, mask;
 	uint8_t type_id[16];
 	uint32_t offset;
-	struct change body;
+	uint32_t hint;
 };
-_Static_assert(offsetof(struct delivery, body) == 48, "x64 WNF_DELIVERY_DESCRIPTOR");
+_Static_assert(offsetof(struct delivery, hint) == 48, "x64 WNF_DELIVERY_DESCRIPTOR");
 
 static int32_t get_delivery(struct delivery *d)
 {
@@ -221,11 +250,10 @@ static void check_idle(uint64_t event)
 	check_event(event, 0);
 }
 
-static struct delivery receive_pending(uint64_t event, uint32_t action)
+static struct delivery receive_pending(uint64_t event, uint32_t min_events)
 {
 	struct delivery d = {};
-	struct change current = {};
-	uint32_t stamp = 0, size = sizeof(current);
+	uint32_t current = 0, stamp = 0, size = sizeof(current);
 	int32_t st;
 
 	/* Drain already queued work before waiting. Two subscriptions may
@@ -237,16 +265,18 @@ static struct delivery receive_pending(uint64_t event, uint32_t action)
 		st = get_delivery(&d);
 	}
 	CHECK(!st && d.id && d.state && d.mask == 1 && d.stamp);
-	CHECK(d.offset == offsetof(struct delivery, body));
-	check_change(&d.body, d.bytes, action);
+	CHECK(d.offset == offsetof(struct delivery, hint));
+	CHECK(d.bytes == sizeof(uint32_t));
+	CHECK(d.hint >= min_events * CM_WNF_EVENT_HINT_STRIDE &&
+	      !(d.hint % CM_WNF_EVENT_HINT_STRIDE));
 	CHECK(!CALL("NtQueryWnfStateData", PTR(&d.state), 0, 0, PTR(&stamp), PTR(&current), PTR(&size)));
-	CHECK(stamp == d.stamp && size == d.bytes && !memcmp(&current, &d.body, size));
+	CHECK(stamp == d.stamp && size == sizeof(current) && current == d.hint);
 	return d;
 }
 
-static struct delivery receive(uint64_t event, uint32_t action)
+static struct delivery receive(uint64_t event, uint32_t min_events)
 {
-	struct delivery d = receive_pending(event, action);
+	struct delivery d = receive_pending(event, min_events);
 
 	CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&d.state), PTR(&d.id), d.mask, 0, 0, 0));
 	return d;
@@ -263,6 +293,19 @@ static int32_t register_filter(uint64_t h, struct registration *filter, size_t b
 	return st;
 }
 
+static void check_empty_get(uint64_t h)
+{
+	struct iosb io = { .status = -1 };
+	uint32_t buf[2] = { 0xa5a5a5a5U, 0x5a5a5a5aU };
+
+	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == INVALID_PARAMETER);
+	CHECK(notify_ioctl(h, 0x470804, buf, sizeof(uint32_t)) == INVALID_PARAMETER);
+	CHECK(!CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470804,
+		    0, 0, PTR(buf), sizeof(buf)));
+	CHECK(!io.status && !io.reserved && io.bytes == sizeof(uint32_t));
+	CHECK(!buf[0] && buf[1] == 0x5a5a5a5aU);
+}
+
 static uint32_t get_change_sized(uint64_t h, struct change *c, size_t size, uint32_t action)
 {
 	struct iosb io = { .status = -1 };
@@ -270,8 +313,9 @@ static uint32_t get_change_sized(uint64_t h, struct change *c, size_t size, uint
 	CHECK(size <= sizeof(*c));
 	memset(c, 0xa5, sizeof(*c));
 	CHECK(!CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470804, 0, 0, PTR(c), size));
-	CHECK(!io.status && !io.reserved && io.bytes <= size);
-	check_change(c, io.bytes, action);
+	CHECK(!io.status && !io.reserved && io.bytes > sizeof(c->count) && io.bytes <= size);
+	CHECK(c->count == 1U);
+	check_record(&c->rec, io.bytes - sizeof(c->count), action);
 	for (size_t i = io.bytes; i < sizeof(*c); i++)
 		CHECK(((unsigned char *)c)[i] == 0xa5);
 	return io.bytes;
@@ -302,9 +346,18 @@ static void check_filters(uint64_t event)
 	req.target[0] ^= 1;
 	CHECK(!register_filter(files[1], &req, sizeof(req), &states[1]));
 	memset(req.target, 0, sizeof(req.target));
+	req.type = 1;
+	req.flags = 0;
+	CHECK(register_filter(files[2], &req, sizeof(req), &states[2]) == INVALID_PARAMETER);
 	req.type = 2;
+	req.flags = 1;
+	CHECK(register_filter(files[2], &req, sizeof(req), &states[2]) == INVALID_PARAMETER);
+	req.flags = 0;
+	CHECK(register_filter(files[2], &req, sizeof(req), &states[2]) == NAME_NOT_FOUND);
 	req.flags = 2;
-	CHECK(register_filter(files[2], &req, sizeof(req), &states[2]) == NOT_SUPPORTED);
+	CHECK(!register_filter(files[2], &req, sizeof(req), &states[2]));
+	CHECK(!notify_ioctl(files[2], 0x47080c, NULL, 0));
+	states[2] = 0;
 	req.type = 0;
 	req.flags = 1;
 	CHECK(!register_filter(files[2], &req, sizeof(req), &states[2]));
@@ -315,51 +368,59 @@ static void check_filters(uint64_t event)
 
 		CHECK(!set_interface(enabled));
 		for (int i = 0; i < 2; i++) {
-			struct delivery d = receive(event, !enabled);
+			struct delivery d = receive(event, 1);
 			int slot = d.state == states[0] ? 0 : 2;
 			struct change got;
 
 			CHECK(d.state == states[slot] && d.id == ids[slot]);
-			CHECK(d.stamp == 2U - enabled);
-			CHECK(get_change(files[slot], &got, !enabled) == d.bytes &&
-			      !memcmp(&got, &d.body, d.bytes));
-			CHECK(notify_ioctl(files[slot], 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+			CHECK(d.stamp == 2U - enabled && d.hint == CM_WNF_EVENT_HINT_STRIDE);
+			CHECK(get_change(files[slot], &got, !enabled) > sizeof(got.count));
+			check_empty_get(files[slot]);
 			seen |= 1U << slot;
 		}
 		CHECK(seen == 5);
 		check_idle(event);
 	}
-	CHECK(notify_ioctl(files[1], 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+	check_empty_get(files[1]);
 	for (int i = 0; i < 3; i++) {
 		release(files[i]);
 		CHECK(!state_info(states[i], 0));
 	}
 }
 
-static void check_queue(uint64_t event)
+static uint32_t check_queue(uint64_t event)
 {
 	struct registration req = { .bytes = 416, .flags = 1 };
 	uint64_t h = open_device(1), state = 0, id;
 	struct delivery first, retry, last, d;
 	struct change a, b, got;
-	uint32_t bytes;
+	uint32_t bytes, rec_bytes;
 	size_t probe;
 
 	CHECK(!register_filter(h, &req, sizeof(req), &state));
+	check_empty_get(h);
+	/* Capture reference single arrival and removal records. */
+	CHECK(!set_interface(1));
+	bytes = get_change(h, &a, 0);
+	rec_bytes = bytes - sizeof(a.count);
+	check_empty_get(h);
+	CHECK(!set_interface(0));
+	CHECK(get_change(h, &b, 1) == bytes &&
+	      !memcmp(a.rec.link, b.rec.link, bytes - offsetof(struct change, rec.link)));
+	check_empty_get(h);
+
+	/* Short-buffer probes (0, doubling powers of two, bytes - 1) and invalid
+	 * or overlapping buffers must leave queued records intact for retry. */
 	CHECK(!set_interface(1));
 	CHECK(!set_interface(0));
 	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == BUFFER_TOO_SMALL);
-	CHECK(notify_ioctl(h, 0x470804, &a, 1) == BUFFER_TOO_SMALL);
-	CHECK(notify_ioctl(h, 0x470804, (void *)1, sizeof(a)) == ACCESS_VIOLATION);
-	CHECK(CALL("NtDeviceIoControlFile", h, 0, 0, 0, 1, 0x470804, 0, 0, PTR(&a), sizeof(a)) ==
+	CHECK(notify_ioctl(h, 0x470804, &got, 1) == BUFFER_TOO_SMALL);
+	CHECK(notify_ioctl(h, 0x470804, (void *)1, bytes) == ACCESS_VIOLATION);
+	CHECK(CALL("NtDeviceIoControlFile", h, 0, 0, 0, 1, 0x470804, 0, 0, PTR(&got), bytes) ==
 	      ACCESS_VIOLATION);
-	bytes = get_change(h, &a, 0);
-	/* Short-buffer probes (0, doubling powers of two, bytes - 1) and invalid
-	 * overlapping buffers must leave the queued head intact for retry. */
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == BUFFER_TOO_SMALL);
 	for (probe = 1; probe < bytes; probe *= 2)
-		CHECK(notify_ioctl(h, 0x470804, &b, probe) == BUFFER_TOO_SMALL);
-	CHECK(notify_ioctl(h, 0x470804, &b, bytes - 1) == BUFFER_TOO_SMALL);
+		CHECK(notify_ioctl(h, 0x470804, &got, probe) == BUFFER_TOO_SMALL);
+	CHECK(notify_ioctl(h, 0x470804, &got, bytes - 1) == BUFFER_TOO_SMALL);
 	{
 		struct {
 			struct iosb io;
@@ -370,9 +431,36 @@ static void check_queue(uint64_t event)
 			   0, 0, PTR(&overlap.io) + 8, bytes) == INVALID_PARAMETER);
 		CHECK(overlap.io.status == INVALID_PARAMETER && !overlap.io.bytes);
 	}
-	CHECK(get_change_sized(h, &b, bytes, 1) == bytes &&
-	      !memcmp(a.link, b.link, bytes - offsetof(struct change, link)));
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+	/* Single-record capacity drains only the head record; tail remains queued. */
+	CHECK(get_change_sized(h, &got, bytes, 0) == bytes && !memcmp(&a, &got, bytes));
+	CHECK(notify_ioctl(h, 0x470804, &got, bytes - 1) == BUFFER_TOO_SMALL);
+	CHECK(get_change_sized(h, &got, bytes, 1) == bytes && !memcmp(&b, &got, bytes));
+	check_empty_get(h);
+
+	/* Multi-event batch drain: two queued transitions pack tightly after EventCount=2. */
+	{
+		uint8_t batch[1024];
+		struct iosb io = { .status = -1 };
+		uint32_t batch_count = 0;
+		struct pnp_record r0 = {}, r1 = {};
+
+		CHECK(4U + 2U * rec_bytes <= sizeof(batch));
+		CHECK(!set_interface(1));
+		CHECK(!set_interface(0));
+		memset(batch, 0xa5, sizeof(batch));
+		CHECK(!CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470804,
+			    0, 0, PTR(batch), sizeof(batch)));
+		CHECK(!io.status && !io.reserved && io.bytes == 4U + 2U * rec_bytes);
+		memcpy(&batch_count, batch, sizeof(batch_count));
+		CHECK(batch_count == 2U);
+		memcpy(&r0, batch + 4U, rec_bytes);
+		memcpy(&r1, batch + 4U + rec_bytes, rec_bytes);
+		check_record(&r0, rec_bytes, 0);
+		check_record(&r1, rec_bytes, 1);
+		CHECK(!memcmp(&r0, &a.rec, rec_bytes) && !memcmp(&r1, &b.rec, rec_bytes));
+		CHECK(batch[io.bytes] == 0xa5);
+		check_empty_get(h);
+	}
 
 	id = subscribe(state);
 	check_idle(event);
@@ -383,39 +471,37 @@ static void check_queue(uint64_t event)
 	 * once the first WNF delivery is acknowledged. */
 	CHECK(!set_interface(1));
 	CHECK(!set_interface(0));
-	first = receive_pending(event, 0);
+	first = receive_pending(event, 1);
 	CHECK(first.state == state && first.id == id && first.stamp);
-	CHECK(first.bytes == bytes && !memcmp(&a, &first.body, bytes));
 	CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, RETRY, 0, 0));
-	retry = receive_pending(event, 0);
-	CHECK(retry.stamp == first.stamp && retry.bytes == bytes && !memcmp(&a, &retry.body, bytes));
+	retry = receive_pending(event, 1);
+	CHECK(retry.stamp == first.stamp && retry.hint == first.hint);
 	for (probe = 1; probe < bytes; probe *= 2)
 		CHECK(notify_ioctl(h, 0x470804, &got, probe) == BUFFER_TOO_SMALL);
-	CHECK(probe <= sizeof(got));
-	CHECK(get_change_sized(h, &got, probe, 0) == bytes && !memcmp(&a, &got, bytes));
+	CHECK(get_change_sized(h, &got, bytes, 0) == bytes && !memcmp(&a, &got, bytes));
 	CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0));
 	last = receive_pending(event, 1);
 	CHECK(last.state == state && last.id == id && last.stamp > retry.stamp);
-	CHECK(last.bytes == bytes && !memcmp(&b, &last.body, bytes));
-	CHECK(get_change(h, &got, 1) == bytes && !memcmp(&b, &got, bytes));
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+	CHECK(last.hint == CM_WNF_EVENT_HINT_STRIDE);
+	CHECK(get_change_sized(h, &got, bytes, 1) == bytes && !memcmp(&b, &got, bytes));
+	check_empty_get(h);
 	CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0));
 	check_idle(event);
 
 	/* WNF acknowledgement must NOT dequeue unread live events or spin-loop. */
 	CHECK(!set_interface(1));
-	d = receive(event, 0);
+	d = receive(event, 1);
 	CHECK(d.state == state && d.id == id && d.stamp > last.stamp);
-	CHECK(d.bytes == bytes && !memcmp(&a, &d.body, bytes));
+	CHECK(d.hint == CM_WNF_EVENT_HINT_STRIDE);
 	check_idle(event);
 	CHECK(!set_interface(0));
-	last = receive(event, 0);
+	last = receive(event, 2);
 	CHECK(last.state == state && last.id == id && last.stamp > d.stamp);
-	CHECK(last.bytes == bytes && !memcmp(&a, &last.body, bytes));
+	CHECK(last.hint == 2U * CM_WNF_EVENT_HINT_STRIDE);
 	check_idle(event);
-	CHECK(get_change(h, &got, 0) == bytes && !memcmp(&a, &got, bytes));
-	CHECK(get_change(h, &got, 1) == bytes && !memcmp(&b, &got, bytes));
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+	CHECK(get_change_sized(h, &got, bytes, 0) == bytes && !memcmp(&a, &got, bytes));
+	CHECK(get_change_sized(h, &got, bytes, 1) == bytes && !memcmp(&b, &got, bytes));
+	check_empty_get(h);
 	check_idle(event);
 
 	/* Combined ACK+Get with non-retry callback status retires delivery #1
@@ -428,15 +514,15 @@ static void check_queue(uint64_t event)
 
 		CHECK(!set_interface(1));
 		CHECK(!set_interface(0));
-		first = receive_pending(event, 0);
-		CHECK(get_change(h, &got, 0) == bytes && !memcmp(&a, &got, bytes));
+		first = receive_pending(event, 1);
+		CHECK(get_change_sized(h, &got, bytes, 0) == bytes && !memcmp(&a, &got, bytes));
 		CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1,
 			    (uint32_t)NO_MORE_ENTRIES, PTR(&next), sizeof(next)));
 		CHECK(next.header.state == state && next.header.id == id &&
-		      next.header.stamp > first.stamp && next.header.bytes == bytes &&
-		      !memcmp(&b, &next.header.body, bytes));
-		CHECK(get_change(h, &got, 1) == bytes && !memcmp(&b, &got, bytes));
-		CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+		      next.header.stamp > first.stamp && next.header.bytes == sizeof(uint32_t) &&
+		      next.header.hint == CM_WNF_EVENT_HINT_STRIDE);
+		CHECK(get_change_sized(h, &got, bytes, 1) == bytes && !memcmp(&b, &got, bytes));
+		check_empty_get(h);
 		CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0));
 		check_idle(event);
 	}
@@ -445,17 +531,17 @@ static void check_queue(uint64_t event)
 	 * BUFFER_OVERFLOW once, short buffer preserves head, and all 16 oldest
 	 * records drain in strict FIFO order. */
 	CHECK(!set_interface(1));
-	d = receive(event, 0);
-	CHECK(d.state == state && d.id == id);
+	d = receive(event, 1);
+	CHECK(d.state == state && d.id == id && d.hint == CM_WNF_EVENT_HINT_STRIDE);
 	for (int i = 1; i < 18; ++i)
 		CHECK(!set_interface(!(i & 1)));
-	d = receive_pending(event, 0);
+	d = receive_pending(event, 2);
 	CHECK(d.state == state && d.id == id);
 	CHECK(notify_ioctl(h, 0x470804, &got, sizeof(got)) == BUFFER_OVERFLOW);
 	CHECK(notify_ioctl(h, 0x470804, &got, 1) == BUFFER_TOO_SMALL);
 	for (int i = 0; i < 16; ++i)
-		CHECK(get_change(h, &got, i & 1) == bytes);
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+		CHECK(get_change_sized(h, &got, bytes, i & 1) == bytes);
+	check_empty_get(h);
 	CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0));
 	check_idle(event);
 
@@ -465,13 +551,14 @@ static void check_queue(uint64_t event)
 		CHECK(!set_interface(!(i & 1)));
 	CHECK(notify_ioctl(h, 0x470804, &got, sizeof(got)) == BUFFER_OVERFLOW);
 	for (int i = 0; i < 16; ++i)
-		CHECK(get_change(h, &got, i & 1) == bytes);
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+		CHECK(get_change_sized(h, &got, bytes, i & 1) == bytes);
+	check_empty_get(h);
 	release(h);
 	CHECK(!state_info(state, 0));
+	return bytes;
 }
 
-static void check_close(uint64_t event)
+static void check_close(uint64_t event, uint32_t single_bytes)
 {
 	struct registration req = { .bytes = 416, .flags = 1 };
 	uint64_t h = open_device(1), dup = 0, state = 0, state2 = 0, id;
@@ -483,14 +570,14 @@ static void check_close(uint64_t event)
 	id = subscribe(state);
 	CHECK(!set_interface(1));
 	CHECK(!set_interface(0));
-	d = receive_pending(event, 0);
+	d = receive_pending(event, 1);
 	CHECK(d.state == state && d.id == id);
 	CHECK(!notify_ioctl(h, 0x47080c, NULL, 0));
 	CHECK(!state_info(state, 0));
 	CHECK(CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0) == NOT_FOUND);
 	CHECK(notify_ioctl(h, 0x470804, &got, sizeof(got)) == INVALID_HANDLE);
 	CHECK(!register_filter(h, &req, sizeof(req), &state2) && state2 != state);
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+	check_empty_get(h);
 	release(h);
 	CHECK(!state_info(state2, 0));
 	check_idle(event);
@@ -504,11 +591,11 @@ static void check_close(uint64_t event)
 	CHECK(!CALL("NtDuplicateObject", UINT64_MAX, h, UINT64_MAX, PTR(&dup), 0, 0, 2));
 	CHECK(!set_interface(1));
 	CHECK(!set_interface(0));
-	d = receive_pending(event, 0);
+	d = receive_pending(event, 1);
 	CHECK(d.state == state && d.id == id);
 	release(h);
 	CHECK(state_info(state, 0) == 1);
-	CHECK(get_change(dup, &got, 0) == d.bytes && !memcmp(&got, &d.body, d.bytes));
+	CHECK(get_change_sized(dup, &got, single_bytes, 0) == single_bytes);
 	release(dup);
 	CHECK(!state_info(state, 0));
 	CHECK(CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0) == NOT_FOUND);
@@ -544,14 +631,14 @@ static void check_wait_packet(void)
 			    PTR(&io), PTR(&timeout)));
 		CHECK(key == 0x3250 && context == 0x1234 && !io.status && io.bytes == stamp);
 		check_event(event, 0);
-		d = receive(event, stamp - 1);
-		CHECK(d.state == state && d.id == id && d.stamp == stamp);
+		d = receive(event, 1);
+		CHECK(d.state == state && d.id == id && d.stamp == stamp &&
+		      d.hint == CM_WNF_EVENT_HINT_STRIDE);
 		{
 			struct change got;
 
-			CHECK(get_change(h, &got, stamp - 1) == d.bytes &&
-			      !memcmp(&got, &d.body, d.bytes));
-			CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+			CHECK(get_change(h, &got, stamp - 1) > sizeof(got.count));
+			check_empty_get(h);
 		}
 		CHECK(CALL("NtRemoveIoCompletion", port, PTR(&key), PTR(&context),
 			   PTR(&io), PTR(&now)) == 0x102);
@@ -647,14 +734,15 @@ static int peer_main(void *argument)
 	if (write(args->ready[1], &remote, sizeof(remote)) != (ssize_t)sizeof(remote) ||
 	    read(args->finish[0], &byte, 1) != 1)
 		return 7;
-	d = receive(event, 0);
-	if (d.id != id || d.state != state || d.stamp != 1)
+	d = receive(event, 1);
+	if (d.id != id || d.state != state || d.stamp != 1 || d.hint != CM_WNF_EVENT_HINT_STRIDE)
 		return 8;
 	{
 		struct change got;
 
-		if (get_change(mine, &got, 0) != d.bytes || memcmp(&got, &d.body, d.bytes))
+		if (get_change(mine, &got, 0) <= sizeof(got.count))
 			return 9;
+		check_empty_get(mine);
 	}
 	if (args->close_explicitly) {
 		release(mine);
@@ -750,8 +838,8 @@ static void test_lifecycle(void)
 	event = process_event();
 	CHECK(!register_filter(h, &req, sizeof(req), &state));
 	CHECK(register_filter(h, &req, sizeof(req), &spare) == ALREADY_REGISTERED && !spare);
-	CHECK(notify_ioctl(h, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
-	CHECK(notify_ioctl(h, 0x470808, NULL, 0) == INVALID_REQUEST);
+	check_empty_get(h);
+	CHECK(notify_ioctl(h, 0x470808, NULL, 0) == INVALID_PARAMETER);
 	CHECK(CALL("NtDeleteWnfStateName", PTR(&state)) == ACCESS_DENIED);
 	CHECK(CALL("NtDeleteWnfStateData", PTR(&state), 0) == ACCESS_DENIED);
 	CHECK(CALL("NtUpdateWnfStateData", PTR(&state), 0, 0, 0, 0, 0, 0) == ACCESS_DENIED);
@@ -766,13 +854,13 @@ static void test_lifecycle(void)
 	check_event(event, 1);
 	CHECK(CALL("NtGetCompleteWnfStateSubscription", 0, 0, 0, 0, PTR(&d), sizeof(d) - 1) == BUFFER_TOO_SMALL);
 	CHECK(CALL("NtGetCompleteWnfStateSubscription", 0, 0, 0, 0, 8, 0x1030) == ACCESS_VIOLATION);
-	d = receive(event, 0);
-	CHECK(d.id == id && d.state == state && d.stamp == 1);
+	d = receive(event, 1);
+	CHECK(d.id == id && d.state == state && d.stamp == 1 && d.hint == CM_WNF_EVENT_HINT_STRIDE);
 	{
 		struct change got;
 
-		CHECK(get_change(duplicate, &got, 0) == d.bytes && !memcmp(&got, &d.body, d.bytes));
-		CHECK(notify_ioctl(duplicate, 0x470804, NULL, 0) == NO_MORE_ENTRIES);
+		CHECK(get_change(duplicate, &got, 0) > sizeof(got.count));
+		check_empty_get(duplicate);
 	}
 	CHECK(set_interface(1) == NAME_EXISTS);
 	check_idle(event);
@@ -791,14 +879,16 @@ static void test_lifecycle(void)
 			struct change got;
 
 			d = receive(event, 1);
-			if (d.state == state && d.id == id && d.stamp == 2) {
-				CHECK(get_change(duplicate, &got, 1) == d.bytes &&
-				      !memcmp(&got, &d.body, d.bytes));
+			if (d.state == state && d.id == id && d.stamp == 2 &&
+			    d.hint == CM_WNF_EVENT_HINT_STRIDE) {
+				CHECK(get_change(duplicate, &got, 1) > sizeof(got.count));
+				check_empty_get(duplicate);
 				seen |= 1;
 			}
-			if (d.state == spare && d.id == other && d.stamp == 1) {
-				CHECK(get_change(h, &got, 1) == d.bytes &&
-				      !memcmp(&got, &d.body, d.bytes));
+			if (d.state == spare && d.id == other && d.stamp == 1 &&
+			    d.hint == CM_WNF_EVENT_HINT_STRIDE) {
+				CHECK(get_change(h, &got, 1) > sizeof(got.count));
+				check_empty_get(h);
 				seen |= 2;
 			}
 		}
@@ -825,8 +915,7 @@ static void test_lifecycle(void)
 	check_idle(event);
 	release(api);
 	check_filters(event);
-	check_queue(event);
-	check_close(event);
+	check_close(event, check_queue(event));
 	CHECK(!CALL("NtSetWnfProcessNotificationEvent", 0));
 	release(event);
 	check_wait_packet();

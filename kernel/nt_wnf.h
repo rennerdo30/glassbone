@@ -25,7 +25,7 @@ struct gb_wnf_source {
 
 /* Called under the WNF mutex, with no user addresses or File pointers. */
 struct gb_wnf_source_ops {
-	u32 (*peek)(u64 name, void *out, u32 capacity, u32 *stamp);
+	bool (*peek)(u64 name, void *out, u32 capacity, u32 *out_len, u32 *stamp);
 	bool (*consume)(u64 name, u32 stamp);
 };
 NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source, u32 capacity,

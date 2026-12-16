@@ -534,12 +534,13 @@ NTSTATUS gb_wnf_source_create(struct gb_wnf_source *source, u32 capacity,
 static bool gb_wnf_source_load_locked(struct gb_wnf_entry *e, struct gb_wnf_proc *skip_proc)
 {
 	struct gb_wnf_sub *sub;
-	u32 len, stamp;
+	u32 len = 0, stamp = 0;
 
 	if (!e || !e->source_ops || e->source_ready)
 		return false;
-	len = e->source_ops->peek(e->state_name, e->data, e->max_size, &stamp);
-	if (!len)
+	if (!e->source_ops->peek(e->state_name, e->data, e->max_size, &len, &stamp))
+		return false;
+	if (len > e->max_size)
 		return false;
 	e->data_len = len;
 	e->change_stamp = stamp;
@@ -1253,9 +1254,10 @@ NTSTATUS gb_svc_NtGetCompleteWnfStateSubscription(const u64 *a)
 					    old_mask, (u32)old_status);
 		return STATUS_NOT_FOUND;
 	}
-	if (unlikely(gb_trace_session) && ack && old_status)
-		pr_info_ratelimited("glassbone[wnf]: complete ack mask=%x status=%08x retry=%d\n",
-				    old_mask, (u32)old_status, old_status == GB_WNF_STATUS_RETRY);
+	if (unlikely(gb_trace_session) && ack)
+		pr_info_ratelimited("glassbone[wnf]: complete ack mask=%x status=%08x retry=%d desc_sz=%u\n",
+				    old_mask, (u32)old_status,
+				    old_status == GB_WNF_STATUS_RETRY, desc_size);
 	if (!desc_size) {
 		mutex_unlock(&gb_wnf_lock);
 		return STATUS_SUCCESS;
