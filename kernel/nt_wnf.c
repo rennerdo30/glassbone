@@ -828,8 +828,6 @@ NTSTATUS gb_svc_NtCreateWnfStateName(const u64 *a)
 	if (lifetime != GB_WNF_LIFETIME_TEMPORARY &&
 	    !gb_se_single_privilege_check(GB_SE_CREATE_PERMANENT_PRIVILEGE, UserMode))
 		return STATUS_PRIVILEGE_NOT_HELD;
-	if (lifetime == GB_WNF_LIFETIME_PERMANENT)
-		return STATUS_NOT_SUPPORTED; /* No durable WNF backing store yet. */
 	if (a[4] && copy_from_user(type_id, u64_to_user_ptr(a[4]), sizeof(type_id)))
 		return STATUS_ACCESS_VIOLATION;
 	st = gb_se_capture_state_sd(a[6], &security);

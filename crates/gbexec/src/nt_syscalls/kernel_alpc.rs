@@ -56,7 +56,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 return Some(st);
             }
         }
-        "NtRequestWaitReplyPort" => {
+        "NtRequestWaitReplyPort" | "NtReplyWaitReceivePort" | "NtReplyWaitReceivePortEx" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return Some(STATUS_INVALID_HANDLE);
             }

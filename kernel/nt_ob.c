@@ -123,9 +123,12 @@ struct gb_ob_object {
 	u8                     body[] __aligned(16);
 };
 
+struct gb_ob_private_ns;
+
 struct gb_ob_dir {                /* body of a Directory */
 	struct list_head     entries;
 	struct gb_ob_object *shadow;
+	struct gb_ob_private_ns *private_ns;
 	u32 session_id;         /* U32_MAX until associated by the session owner */
 	bool session_bound;    /* ObjectSessionObjectInformation is one-shot */
 };
@@ -2447,6 +2450,67 @@ static const struct gb_object_type_initializer gb_ob_session_init = {
 	.ValidAccessMask = 0x001F0003U,
 };
 
+static NTSTATUS gb_ob_make_dir_or_ok(const WCHAR *path)
+{
+	NTSTATUS st = gb_ob_make_dir(path, NULL);
+
+	return (st == STATUS_OBJECT_NAME_COLLISION || NT_SUCCESS(st)) ? STATUS_SUCCESS : st;
+}
+
+static NTSTATUS gb_ob_make_link_or_ok(const WCHAR *path, const WCHAR *target)
+{
+	NTSTATUS st = gb_ob_make_link(path, target);
+
+	return (st == STATUS_OBJECT_NAME_COLLISION || NT_SUCCESS(st)) ? STATUS_SUCCESS : st;
+}
+
+static void gb_ob_ascii_to_w(const char *src, WCHAR *dst, size_t cap)
+{
+	size_t i = 0;
+
+	while (src[i] && i + 1 < cap) {
+		dst[i] = (WCHAR)(unsigned char)src[i];
+		i++;
+	}
+	dst[i] = 0;
+}
+
+static void gb_ob_ensure_session_dirs(u32 session_id)
+{
+	char a1[96], a2[96];
+	WCHAR w1[96], w2[96];
+
+	if (session_id == 0)
+		return;
+	snprintf(a1, sizeof(a1), "\\Sessions\\%u", session_id);
+	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
+	(void)gb_ob_make_dir_or_ok(w1);
+
+	snprintf(a1, sizeof(a1), "\\Sessions\\%u\\BaseNamedObjects", session_id);
+	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
+	(void)gb_ob_make_dir_or_ok(w1);
+
+	snprintf(a1, sizeof(a1), "\\Sessions\\%u\\AppContainerNamedObjects", session_id);
+	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
+	(void)gb_ob_make_dir_or_ok(w1);
+
+	snprintf(a1, sizeof(a1), "\\Sessions\\%u\\BaseNamedObjects\\Global", session_id);
+	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
+	(void)gb_ob_make_link_or_ok(w1, L"\\BaseNamedObjects");
+
+	snprintf(a1, sizeof(a1), "\\Sessions\\%u\\BaseNamedObjects\\Local", session_id);
+	snprintf(a2, sizeof(a2), "\\Sessions\\%u\\BaseNamedObjects", session_id);
+	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
+	gb_ob_ascii_to_w(a2, w2, ARRAY_SIZE(w2));
+	(void)gb_ob_make_link_or_ok(w1, w2);
+
+	snprintf(a1, sizeof(a1), "\\Sessions\\BNOLINKS\\%u", session_id);
+	snprintf(a2, sizeof(a2), "\\Sessions\\%u\\BaseNamedObjects", session_id);
+	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
+	gb_ob_ascii_to_w(a2, w2, ARRAY_SIZE(w2));
+	(void)gb_ob_make_link_or_ok(w1, w2);
+}
+
 NTSTATUS gb_ob_ensure_session_object(u32 session_id)
 {
 	char apath[48];
@@ -2459,6 +2523,7 @@ NTSTATUS gb_ob_ensure_session_object(u32 session_id)
 
 	if (!gb_ob_session_type || session_id >= BITS_PER_LONG)
 		return STATUS_INVALID_PARAMETER;
+	gb_ob_ensure_session_dirs(session_id);
 	n = snprintf(apath, sizeof(apath), "\\KernelObjects\\Session%u", session_id);
 	if (n <= 0 || n >= (int)ARRAY_SIZE(wpath))
 		return STATUS_NAME_TOO_LONG;
@@ -2533,11 +2598,57 @@ static NTSTATUS gb_ob_make_partition0(void)
 	return (st == STATUS_OBJECT_NAME_COLLISION || st >= 0) ? STATUS_SUCCESS : st;
 }
 
+static DEFINE_SPINLOCK(gb_ob_private_ns_lock);
+static LIST_HEAD(gb_ob_private_ns_list);
+static atomic64_t gb_ob_private_ns_seq = ATOMIC64_INIT(0);
+
+struct gb_ob_private_ns {
+	struct list_head node;
+	u32 session_id;
+	u32 flags;
+	u8 *key;
+	u32 key_len;
+	struct gb_ob_object *dir_obj;
+	bool unlinked;
+};
+
+static void gb_ob_dir_close(PEPROCESS process, PVOID object, ULONG handle_count)
+{
+	struct gb_ob_dir *d = (struct gb_ob_dir *)object;
+	unsigned long irq_flags;
+
+	(void)process;
+	if (handle_count > 1 || !d->private_ns)
+		return;
+	spin_lock_irqsave(&gb_ob_private_ns_lock, irq_flags);
+	if (d->private_ns && !d->private_ns->unlinked) {
+		list_del_init(&d->private_ns->node);
+		d->private_ns->unlinked = true;
+	}
+	spin_unlock_irqrestore(&gb_ob_private_ns_lock, irq_flags);
+}
+
 static void gb_ob_dir_delete(PVOID object)
 {
 	struct gb_ob_dir *d = (struct gb_ob_dir *)object;
 	struct gb_ob_object *shadow = d->shadow;
+	struct gb_ob_private_ns *pns;
+	unsigned long irq_flags;
 
+	spin_lock_irqsave(&gb_ob_private_ns_lock, irq_flags);
+	pns = d->private_ns;
+	if (pns) {
+		if (!pns->unlinked) {
+			list_del_init(&pns->node);
+			pns->unlinked = true;
+		}
+		d->private_ns = NULL;
+	}
+	spin_unlock_irqrestore(&gb_ob_private_ns_lock, irq_flags);
+	if (pns) {
+		kfree(pns->key);
+		kfree(pns);
+	}
 	d->shadow = NULL;
 	if (shadow)
 		gb_ob_dereference(shadow->body);
@@ -2549,13 +2660,15 @@ int gb_ob_init(void)
 		L"\\Device", L"\\Driver", L"\\DriverStore", L"\\DriverStore\\Nodes",
 		L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
 		L"\\Callback", L"\\Security", L"\\ArcName", L"\\RPC Control",
+		L"\\PrivateNamespaces",
 		L"\\Sessions", L"\\Sessions\\0",
-		L"\\Sessions\\0\\BaseNamedObjects", L"\\Sessions\\0\\AppContainerNamedObjects",
+		L"\\Sessions\\0\\AppContainerNamedObjects",
 		L"\\Sessions\\1", L"\\Sessions\\1\\BaseNamedObjects",
 		L"\\Sessions\\1\\AppContainerNamedObjects", L"\\Sessions\\BNOLINKS",
 		L"\\BaseNamedObjects", L"\\UMDFCommunicationPorts",
 	};
 	struct gb_ob_native_procs dir_procs = {
+		.close_proc = gb_ob_dir_close,
 		.delete_proc = gb_ob_dir_delete,
 	};
 	struct gb_ob_native_procs gbexec_procs = { 0 };
@@ -2604,15 +2717,15 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\X:", L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\Nsi", L"\\Device\\Nsi") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\0\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\0\\BaseNamedObjects\\Local",
-			    L"\\Sessions\\0\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\BaseNamedObjects\\Session", L"\\Sessions\\BNOLINKS") ||
+	    gb_ob_make_link(L"\\Sessions\\0\\BaseNamedObjects", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\Sessions\\1\\BaseNamedObjects\\Local",
 			    L"\\Sessions\\1\\BaseNamedObjects") ||
-	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\0", L"\\Sessions\\0\\BaseNamedObjects") ||
+	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\0", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\Sessions\\BNOLINKS\\1", L"\\Sessions\\1\\BaseNamedObjects"))
 		goto nomem;
 	/* The stand-in for objects gbexec still implements; its creation reference keeps it */
@@ -2657,8 +2770,20 @@ void gb_ob_exit(void)
 		gb_ob_kernel_table = NULL;
 	}
 	/* All drivers are gone: free every object without running procedures */
+	spin_lock_irqsave(&gb_ob_private_ns_lock, flags);
+	INIT_LIST_HEAD(&gb_ob_private_ns_list);
+	spin_unlock_irqrestore(&gb_ob_private_ns_lock, flags);
 	spin_lock_irqsave(&gb_ob_lock, flags);
 	hash_for_each_safe(gb_ob_by_body, bkt, tmp, o, by_body) {
+		if (gb_ob_directory_type && gb_ob_rec(o)->body == gb_ob_directory_type) {
+			struct gb_ob_dir *d = (struct gb_ob_dir *)o->body;
+
+			if (d->private_ns) {
+				kfree(d->private_ns->key);
+				kfree(d->private_ns);
+				d->private_ns = NULL;
+			}
+		}
 		hash_del_rcu(&o->by_body);
 		call_rcu(&o->rcu, gb_ob_free_rcu);
 	}
@@ -3569,9 +3694,16 @@ NTSTATUS gb_svc_NtOpenSession(const u64 *a)
 	if (!st)
 		st = gb_ob_put_user_handle(a[0], h);
 out:
-	if (unlikely(gb_trace_session))
-		pr_info_ratelimited("glassbone[session]: NtOpenSession(pid=%d access=0x%x) -> 0x%08x\n",
-				    task_tgid_vnr(current), (u32)a[1], (u32)st);
+	if (unlikely(gb_trace_session)) {
+		char apath[64];
+		size_t k, n = min_t(size_t, chars, sizeof(apath) - 1);
+
+		for (k = 0; k < n; k++)
+			apath[k] = (path[k] >= 0x20 && path[k] < 0x7f) ? (char)path[k] : '?';
+		apath[n] = '\0';
+		pr_info_ratelimited("glassbone[session]: NtOpenSession(pid=%d path='%s' access=0x%x) -> 0x%08x\n",
+				    task_tgid_vnr(current), apath, (u32)a[1], (u32)st);
+	}
 	kfree(path);
 	return st;
 }
@@ -4040,5 +4172,371 @@ out_deref:
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[session]: NtManagePartition(pid=%d cls=%u len=%u) -> 0x%08x\n",
 				    task_tgid_vnr(current), info_class, buf_len, (u32)st);
+	return st;
+}
+
+/* ---- Private Namespaces (NtCreatePrivateNamespace / Open / Delete) ---- */
+
+NTSTATUS gb_svc_NtCreatePrivateNamespace(const u64 *a);
+NTSTATUS gb_svc_NtOpenPrivateNamespace(const u64 *a);
+NTSTATUS gb_svc_NtDeletePrivateNamespace(const u64 *a);
+
+#define GB_OB_BOUNDARY_VERSION   1U
+#define GB_OB_BOUNDARY_MAX_SIZE  4096U
+#define GB_OB_BOUNDARY_MAX_ITEMS 64U
+#define GB_OB_BOUNDARY_NAME      1U
+#define GB_OB_BOUNDARY_SID       2U
+#define GB_OB_BOUNDARY_IL        3U
+
+/*
+ * Parse a user-mode OBJECT_BOUNDARY_DESCRIPTOR (16B header + 8B-aligned entries:
+ * Name=1, SID=2, IntegrityLabel=3) into a canonical comparison key.
+ */
+static NTSTATUS gb_ob_parse_boundary_desc(u64 desc_ptr, u32 *out_flags,
+					  u8 **out_key, u32 *out_key_len)
+{
+	struct {
+		u32 version;
+		u32 items;
+		u32 total_size;
+		u32 flags;
+	} hdr;
+	u8 *raw = NULL, *canon = NULL;
+	u32 off, i, cpos = 0;
+	u32 name_count = 0, il_count = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	*out_flags = 0;
+	*out_key = NULL;
+	*out_key_len = 0;
+	if (!desc_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&hdr, (const void __user *)(uintptr_t)desc_ptr, sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	if (hdr.version != GB_OB_BOUNDARY_VERSION ||
+	    hdr.items == 0 || hdr.items > GB_OB_BOUNDARY_MAX_ITEMS ||
+	    hdr.total_size < sizeof(hdr) || hdr.total_size > GB_OB_BOUNDARY_MAX_SIZE ||
+	    (hdr.total_size & 7U) != 0 || (hdr.flags & ~1U) != 0)
+		return STATUS_INVALID_PARAMETER;
+
+	raw = kmalloc(hdr.total_size, GFP_KERNEL);
+	canon = kmalloc(hdr.total_size, GFP_KERNEL);
+	if (!raw || !canon) {
+		kfree(raw);
+		kfree(canon);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (copy_from_user(raw, (const void __user *)(uintptr_t)desc_ptr, hdr.total_size)) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto fail;
+	}
+
+	off = (u32)sizeof(hdr);
+	for (i = 0; i < hdr.items; i++) {
+		u32 etype, esize, pay_len, keep_len;
+		const u8 *pay;
+
+		if (off + 8U > hdr.total_size) {
+			st = STATUS_INVALID_PARAMETER;
+			goto fail;
+		}
+		etype = *(const u32 *)(raw + off);
+		esize = *(const u32 *)(raw + off + 4);
+		if (esize < 8U || off + esize > hdr.total_size) {
+			st = STATUS_INVALID_PARAMETER;
+			goto fail;
+		}
+		pay = raw + off + 8U;
+		pay_len = esize - 8U;
+
+		switch (etype) {
+		case GB_OB_BOUNDARY_NAME: {
+			u32 j;
+
+			if (++name_count > 1U || pay_len < 2U || (pay_len & 1U) != 0) {
+				st = STATUS_INVALID_PARAMETER;
+				goto fail;
+			}
+			keep_len = pay_len;
+			while (keep_len >= 2U && *(const u16 *)(pay + keep_len - 2U) == 0U)
+				keep_len -= 2U;
+			if (keep_len == 0) {
+				st = STATUS_INVALID_PARAMETER;
+				goto fail;
+			}
+			if (cpos + 8U + keep_len > hdr.total_size) {
+				st = STATUS_INVALID_PARAMETER;
+				goto fail;
+			}
+			*(u32 *)(canon + cpos) = etype;
+			*(u32 *)(canon + cpos + 4U) = keep_len;
+			cpos += 8U;
+			for (j = 0; j < keep_len; j += 2U) {
+				u16 ch = *(const u16 *)(pay + j);
+
+				if (ch >= 'A' && ch <= 'Z')
+					ch = (u16)(ch + ('a' - 'A'));
+				*(u16 *)(canon + cpos + j) = ch;
+			}
+			cpos += keep_len;
+			break;
+		}
+		case GB_OB_BOUNDARY_SID:
+		case GB_OB_BOUNDARY_IL: {
+			u32 sub_cnt, sid_len;
+
+			if (etype == GB_OB_BOUNDARY_IL && ++il_count > 1U) {
+				st = STATUS_INVALID_PARAMETER;
+				goto fail;
+			}
+			if (pay_len < 8U || pay[0] != 1U || pay[1] > 15U) {
+				st = STATUS_INVALID_PARAMETER;
+				goto fail;
+			}
+			sub_cnt = pay[1];
+			sid_len = 8U + sub_cnt * 4U;
+			if (sid_len > pay_len || cpos + 8U + sid_len > hdr.total_size) {
+				st = STATUS_INVALID_PARAMETER;
+				goto fail;
+			}
+			*(u32 *)(canon + cpos) = etype;
+			*(u32 *)(canon + cpos + 4U) = sid_len;
+			memcpy(canon + cpos + 8U, pay, sid_len);
+			cpos += 8U + sid_len;
+			break;
+		}
+		default:
+			st = STATUS_INVALID_PARAMETER;
+			goto fail;
+		}
+		off += ALIGN(esize, 8U);
+	}
+
+	if (name_count != 1U || cpos == 0) {
+		st = STATUS_INVALID_PARAMETER;
+		goto fail;
+	}
+	kfree(raw);
+	*out_flags = hdr.flags;
+	*out_key = canon;
+	*out_key_len = cpos;
+	return STATUS_SUCCESS;
+
+fail:
+	kfree(raw);
+	kfree(canon);
+	return st;
+}
+
+static struct gb_ob_private_ns *gb_ob_find_private_ns_locked(u32 session_id, u32 flags,
+							     const u8 *key, u32 key_len)
+{
+	struct gb_ob_private_ns *pns;
+
+	list_for_each_entry(pns, &gb_ob_private_ns_list, node) {
+		if (!pns->unlinked && pns->session_id == session_id &&
+		    pns->flags == flags && pns->key_len == key_len &&
+		    memcmp(pns->key, key, key_len) == 0)
+			return pns;
+	}
+	return NULL;
+}
+
+/*
+ * NtCreatePrivateNamespace(PHANDLE NamespaceHandle, ACCESS_MASK DesiredAccess,
+ *                          POBJECT_ATTRIBUTES ObjectAttributes,
+ *                          PVOID BoundaryDescriptor)
+ */
+NTSTATUS gb_svc_NtCreatePrivateNamespace(const u64 *a)
+{
+	u64 out_h_ptr = a[0];
+	ACCESS_MASK access = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	u64 desc_ptr = a[3];
+	ULONG attrs = 0;
+	u32 flags = 0, key_len = 0, session_id;
+	u8 *key = NULL;
+	struct gb_ob_private_ns *pns = NULL;
+	char apath[80];
+	WCHAR wpath[80];
+	UNICODE_STRING uname;
+	PVOID body = NULL;
+	struct gb_ob_dir *dir;
+	HANDLE h = NULL;
+	u64 seq;
+	NTSTATUS st;
+
+	if (!out_h_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_ob_directory_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		attrs = oa.Attributes & ~GB_OBJ_KERNEL_HANDLE;
+	}
+	st = gb_ob_parse_boundary_desc(desc_ptr, &flags, &key, &key_len);
+	if (!NT_SUCCESS(st))
+		goto log_out;
+
+	session_id = gb_ps_process_session_id(gb_ps_current_process());
+	pns = kzalloc(sizeof(*pns), GFP_KERNEL);
+	if (!pns) {
+		kfree(key);
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto log_out;
+	}
+	INIT_LIST_HEAD(&pns->node);
+	pns->session_id = session_id;
+	pns->flags = flags;
+	pns->key = key;
+	pns->key_len = key_len;
+
+	seq = (u64)atomic64_inc_return(&gb_ob_private_ns_seq);
+	snprintf(apath, sizeof(apath), "\\PrivateNamespaces\\S%u_%llu", session_id, seq);
+	gb_ob_ascii_to_w(apath, wpath, ARRAY_SIZE(wpath));
+	uname.Buffer = wpath;
+	uname.Length = uname.MaximumLength = (USHORT)(strlen(apath) * sizeof(WCHAR));
+
+	st = gb_ob_create_object(gb_ob_directory_type, &uname,
+				 GB_OBJ_CASE_INSENSITIVE | (attrs & GB_OBJ_INHERIT),
+				 NULL, sizeof(struct gb_ob_dir), &body);
+	if (!NT_SUCCESS(st)) {
+		kfree(pns->key);
+		kfree(pns);
+		goto log_out;
+	}
+	gb_ob_dir_init(body);
+
+	{
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&gb_ob_private_ns_lock, irq_flags);
+		if (gb_ob_find_private_ns_locked(session_id, flags, key, key_len)) {
+			spin_unlock_irqrestore(&gb_ob_private_ns_lock, irq_flags);
+			gb_ob_dereference(body);
+			kfree(pns->key);
+			kfree(pns);
+			st = STATUS_OBJECT_NAME_COLLISION;
+			goto log_out;
+		}
+		dir = body;
+		dir->private_ns = pns;
+		pns->dir_obj = gb_ob_of(body);
+		list_add_tail(&pns->node, &gb_ob_private_ns_list);
+		spin_unlock_irqrestore(&gb_ob_private_ns_lock, irq_flags);
+	}
+
+	st = gb_ob_insert(body, access ? access : 0x000F000FU, 0, NULL, &h);
+	if (!NT_SUCCESS(st))
+		goto log_out;
+	st = gb_ob_put_user_handle(out_h_ptr, h);
+log_out:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[ob]: NtCreatePrivateNamespace(pid=%d access=0x%x) -> 0x%08x\n",
+				    task_tgid_vnr(current), (u32)access, (u32)st);
+	return st;
+}
+
+/*
+ * NtOpenPrivateNamespace(PHANDLE NamespaceHandle, ACCESS_MASK DesiredAccess,
+ *                        POBJECT_ATTRIBUTES ObjectAttributes,
+ *                        PVOID BoundaryDescriptor)
+ */
+NTSTATUS gb_svc_NtOpenPrivateNamespace(const u64 *a)
+{
+	u64 out_h_ptr = a[0];
+	ACCESS_MASK access = (ACCESS_MASK)a[1];
+	u64 oa_ptr = a[2];
+	u64 desc_ptr = a[3];
+	ULONG attrs = 0;
+	u32 flags = 0, key_len = 0, session_id;
+	u8 *key = NULL;
+	struct gb_ob_private_ns *pns;
+	PVOID dir_body = NULL;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!out_h_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_ob_directory_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		attrs = oa.Attributes & ~GB_OBJ_KERNEL_HANDLE;
+	}
+	st = gb_ob_parse_boundary_desc(desc_ptr, &flags, &key, &key_len);
+	if (!NT_SUCCESS(st))
+		goto log_out;
+
+	session_id = gb_ps_process_session_id(gb_ps_current_process());
+	{
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&gb_ob_private_ns_lock, irq_flags);
+		pns = gb_ob_find_private_ns_locked(session_id, flags, key, key_len);
+		if (pns && pns->dir_obj) {
+			dir_body = pns->dir_obj->body;
+			gb_ob_reference(dir_body);
+		}
+		spin_unlock_irqrestore(&gb_ob_private_ns_lock, irq_flags);
+	}
+	kfree(key);
+
+	if (!dir_body) {
+		st = STATUS_OBJECT_PATH_NOT_FOUND;
+		goto log_out;
+	}
+	st = gb_ob_create_handle(dir_body, access ? access : 0x000F000FU,
+				 attrs & GB_OBJ_INHERIT, &h);
+	gb_ob_dereference(dir_body);
+	if (NT_SUCCESS(st))
+		st = gb_ob_put_user_handle(out_h_ptr, h);
+log_out:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[ob]: NtOpenPrivateNamespace(pid=%d access=0x%x) -> 0x%08x\n",
+				    task_tgid_vnr(current), (u32)access, (u32)st);
+	return st;
+}
+
+/* NtDeletePrivateNamespace(HANDLE NamespaceHandle) */
+NTSTATUS gb_svc_NtDeletePrivateNamespace(const u64 *a)
+{
+	HANDLE ns_h = (HANDLE)(uintptr_t)a[0];
+	PVOID obj = NULL;
+	struct gb_ob_dir *dir;
+	NTSTATUS st;
+
+	if (!ns_h || gb_ob_is_kernel_handle(ns_h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(ns_h, gb_ob_directory_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		goto log_out;
+	dir = obj;
+	{
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&gb_ob_private_ns_lock, irq_flags);
+		if (!dir->private_ns) {
+			st = STATUS_INVALID_PARAMETER;
+		} else {
+			if (!dir->private_ns->unlinked) {
+				list_del_init(&dir->private_ns->node);
+				dir->private_ns->unlinked = true;
+			}
+			st = STATUS_SUCCESS;
+		}
+		spin_unlock_irqrestore(&gb_ob_private_ns_lock, irq_flags);
+	}
+	gb_ob_dereference(obj);
+log_out:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[ob]: NtDeletePrivateNamespace(pid=%d) -> 0x%08x\n",
+				    task_tgid_vnr(current), (u32)st);
 	return st;
 }

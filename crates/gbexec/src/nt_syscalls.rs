@@ -2775,9 +2775,20 @@ pub fn host_path_to_windows_dos(host: &str) -> String {
 }
 
 /// `%SystemRoot%` subtrees Windows writes at run time. The sysroot is a read-only image,
-/// so these live under `drive_c\Windows` instead. `System32\Microsoft\Protect` holds the
-/// DPAPI master keys lsass creates for SYSTEM.
-const WRITABLE_WINDOWS_DIRS: [&str; 2] = ["Temp", "System32\\Microsoft\\Protect"];
+/// so these live under `drive_c\Windows` instead (seeding existing files from the sysroot
+/// on first access so pre-populated stores such as `Registration\R000000000001.clb`,
+/// `ServiceProfiles\LocalService`, and `System32\winevt\Logs\*.evtx` remain readable and
+/// writable on a read-only Windows image).
+const WRITABLE_WINDOWS_DIRS: [&str; 8] = [
+    "Temp",
+    "Logs",
+    "Registration",
+    "ServiceProfiles",
+    "System32\\Microsoft\\Protect",
+    "System32\\winevt\\Logs",
+    "System32\\LogFiles",
+    "System32\\config\\systemprofile",
+];
 
 /// The writable subtree `sub` (a path below `C:\Windows`) lies in, if any.
 fn writable_windows_dir(sub: &str) -> Option<&'static str> {
@@ -2789,12 +2800,44 @@ fn writable_windows_dir(sub: &str) -> Option<&'static str> {
     })
 }
 
+/// Seed a writable overlay file or shallow directory from the read-only sysroot once,
+/// without overwriting any runtime writes already present in `drive_c\Windows`.
+fn seed_overlay_entry(src: &Path, dst: &Path) {
+    if src.is_file() {
+        if !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(src, dst);
+        }
+    } else if src.is_dir() {
+        let _ = std::fs::create_dir_all(dst);
+        if let Ok(entries) = std::fs::read_dir(src) {
+            for entry in entries.flatten() {
+                if let Ok(ft) = entry.file_type()
+                    && ft.is_file()
+                {
+                    let target = dst.join(entry.file_name());
+                    if !target.exists() {
+                        let _ = std::fs::copy(entry.path(), target);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Resolve `sub` (a path below `C:\Windows`) against the sysroot or its writable overlay.
 fn resolve_windows_subpath(win_root: &Path, sub: &str) -> PathBuf {
     if let Some(dir) = writable_windows_dir(sub) {
         let overlay = drive_c_dir().join("Windows");
         let _ = std::fs::create_dir_all(overlay.join(dir.replace('\\', "/")));
-        return resolve_ci_path(&overlay, sub);
+        let ov_path = resolve_ci_path(&overlay, sub);
+        let sys_path = resolve_ci_path(win_root, sub);
+        if sys_path.exists() {
+            seed_overlay_entry(&sys_path, &ov_path);
+        }
+        return ov_path;
     }
     resolve_ci_path(win_root, sub)
 }
@@ -2876,15 +2919,19 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
                 let sub = after_win.trim_start_matches(['\\', '/']);
                 return resolve_windows_subpath(wr, sub);
             }
+            let drive_c = drive_c_dir();
+            let _ = std::fs::create_dir_all(&drive_c);
+            let dc_cand = resolve_ci_path(&drive_c, rest);
+            if dc_cand.exists() {
+                return dc_cand;
+            }
             if let Some(wr_parent) = win_root.as_ref().and_then(|p| p.parent()) {
                 let sys_cand = resolve_ci_path(wr_parent, rest);
                 if sys_cand.exists() {
                     return sys_cand;
                 }
             }
-            let drive_c = drive_c_dir();
-            let _ = std::fs::create_dir_all(&drive_c);
-            return resolve_ci_path(&drive_c, rest);
+            return dc_cand;
         }
         return resolve_ci_path(Path::new("/"), rest);
     }
@@ -10627,7 +10674,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtQuerySystemInformation" => {
             invoke_kernel_nt_syscall(glassbone_uapi::NT_SSN_QUERY_SYSTEM_INFORMATION, *args)
         }
-        "NtQuerySystemInformationEx" | "NtRegisterThreadTerminatePort" => {
+        "NtQuerySystemInformationEx"
+        | "NtRegisterThreadTerminatePort"
+        | "NtCreatePrivateNamespace"
+        | "NtOpenPrivateNamespace"
+        | "NtDeletePrivateNamespace"
+        | "NtCreateThreadStateChange"
+        | "NtChangeThreadState"
+        | "NtCreateProcessStateChange"
+        | "NtChangeProcessState" => {
             crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
                 crate::runtime::kernel_service_call(id, args)
             })
@@ -11742,7 +11797,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             None => STATUS_NOT_IMPLEMENTED,
         },
         // Unhandled port calls may never manufacture a client, server, or reply.
-        "NtConnectPort" | "NtSecureConnectPort" | "NtRequestWaitReplyPort" => {
+        "NtConnectPort"
+        | "NtSecureConnectPort"
+        | "NtRequestWaitReplyPort"
+        | "NtReplyWaitReceivePort"
+        | "NtReplyWaitReceivePortEx" => {
             STATUS_NOT_IMPLEMENTED
         }
         n if n.starts_with("NtAlpc") => STATUS_NOT_IMPLEMENTED,
@@ -12786,6 +12845,26 @@ mod nt_core_tests {
         assert_eq!(
             writable_windows_dir("system32/microsoft/protect/S-1-5-18/User"),
             Some("System32\\Microsoft\\Protect")
+        );
+        assert_eq!(
+            writable_windows_dir("Registration\\R000000000001.clb"),
+            Some("Registration")
+        );
+        assert_eq!(
+            writable_windows_dir("ServiceProfiles\\LocalService\\NTUSER.DAT"),
+            Some("ServiceProfiles")
+        );
+        assert_eq!(
+            writable_windows_dir("System32\\winevt\\Logs\\System.evtx"),
+            Some("System32\\winevt\\Logs")
+        );
+        assert_eq!(
+            writable_windows_dir("System32\\config\\systemprofile\\AppData"),
+            Some("System32\\config\\systemprofile")
+        );
+        assert_eq!(
+            writable_windows_dir("System32\\LogFiles\\WMI"),
+            Some("System32\\LogFiles")
         );
         assert_eq!(writable_windows_dir("System32\\Microsoft"), None);
         assert_eq!(writable_windows_dir("System32\\kernel32.dll"), None);

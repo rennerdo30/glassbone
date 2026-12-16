@@ -25,6 +25,7 @@
 #include "cm_hive.h"
 #include "cm_overlay.h"
 #include "nt_file.h"
+#include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_se.h"
@@ -1902,7 +1903,8 @@ NTSTATUS gb_svc_NtFlushKey(const u64 *a)
  * Dynamic hive loading: NtLoadKey / NtLoadKey2 / NtLoadKeyEx / NtLoadKey3
  * and NtUnloadKey / NtUnloadKey2 / NtUnloadKeyEx.
  */
-static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u64 out_root_ptr)
+static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr,
+				      u64 ev_h_raw, u64 out_root_ptr, u64 iosb_ptr)
 {
 	WCHAR *target_raw = NULL, *target_full = NULL, *file_raw = NULL;
 	char *nt_file_utf8 = NULL, *linux_path = NULL;
@@ -1994,11 +1996,32 @@ open_root:
 	if (NT_SUCCESS(st) && out_root_ptr) {
 		HANDLE root_h = NULL;
 
-		st = gb_cm_open_key(NULL, target_full, full_chars, 0, &root_h);
+		st = gb_cm_open_key(NULL, target_full, full_chars,
+				    GB_OBJ_CASE_INSENSITIVE, &root_h);
 		if (NT_SUCCESS(st))
 			st = gb_cm_put_handle(out_root_ptr, root_h);
 	}
 out:
+	if (iosb_ptr) {
+		IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+
+		iosb.Status = st;
+		iosb.Information = 0;
+		if (copy_to_user((void __user *)(uintptr_t)iosb_ptr, &iosb, sizeof(iosb)))
+			st = STATUS_ACCESS_VIOLATION;
+	}
+	if (ev_h_raw) {
+		PVOID ev_obj = NULL;
+
+		if (NT_SUCCESS(gb_ob_reference_by_handle((HANDLE)(uintptr_t)ev_h_raw,
+							 gb_ke_event_type, &ev_obj, NULL))) {
+			(void)gb_ke_set_event((PKEVENT)ev_obj);
+			gb_ob_dereference(ev_obj);
+		}
+	}
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[cm]: LoadKey file='%s' -> 0x%08x\n",
+				    linux_path ? linux_path : "?", (u32)st);
 	kfree(linux_path);
 	kfree(nt_file_utf8);
 	kfree(file_raw);
@@ -2009,22 +2032,22 @@ out:
 
 NTSTATUS gb_svc_NtLoadKey(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0);
+	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0);
 }
 
 NTSTATUS gb_svc_NtLoadKey2(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0);
+	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0);
 }
 
 NTSTATUS gb_svc_NtLoadKeyEx(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], a[6]);
+	return gb_cm_load_key_common(a[0], a[1], a[4], a[6], a[7]);
 }
 
 NTSTATUS gb_svc_NtLoadKey3(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], a[6]);
+	return gb_cm_load_key_common(a[0], a[1], 0, a[6], 0);
 }
 
 static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr)

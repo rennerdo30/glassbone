@@ -2113,6 +2113,319 @@ int main(void)
 		      "Uninstalled \\Device\\SrpDevice returns STATUS_OBJECT_NAME_NOT_FOUND (not 0xc0000002)");
 	}
 
+	/* 13. Cross-session BaseNamedObjects / Session / BNOLINKS namespace resolution */
+	{
+		int32_t s_cev = svc_lookup("NtCreateEvent");
+		int32_t s_oev = svc_lookup("NtOpenEvent");
+		uint16_t ev_w[160];
+		struct ustr ev_us;
+		uint64_t ev_s0 = 0, ev_s1 = 0, ev_open = 0;
+
+		if (s_cev >= 0 && s_oev >= 0) {
+			char n0[128], n0_via_s0[128], n0_via_s1[128], n1[128], n1_via_s0[128];
+
+			snprintf(n0, sizeof(n0), "\\BaseNamedObjects\\GbCrossS0_%ld", (long)getpid());
+			snprintf(n0_via_s0, sizeof(n0_via_s0),
+				 "\\Sessions\\0\\BaseNamedObjects\\GbCrossS0_%ld", (long)getpid());
+			snprintf(n0_via_s1, sizeof(n0_via_s1),
+				 "\\Sessions\\BNOLINKS\\0\\GbCrossS0_%ld",
+				 (long)getpid());
+			snprintf(n1, sizeof(n1), "\\Sessions\\1\\BaseNamedObjects\\GbCrossS1_%ld",
+				 (long)getpid());
+			snprintf(n1_via_s0, sizeof(n1_via_s0),
+				 "\\BaseNamedObjects\\Session\\1\\GbCrossS1_%ld", (long)getpid());
+
+			make_ustr(&ev_us, ev_w, n0);
+			memset(&oa, 0, sizeof(oa));
+			oa.length = sizeof(oa);
+			oa.object_name = &ev_us;
+			oa.attributes = 0x40;
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&ev_s0;
+			args[1] = 0x001F0003U;
+			args[2] = (uintptr_t)&oa;
+			args[3] = 0;
+			args[4] = 0;
+			st = svc_call(s_cev, args);
+			check(st == STATUS_SUCCESS && ev_s0 != 0,
+			      "NtCreateEvent creates event in \\BaseNamedObjects");
+
+			make_ustr(&ev_us, ev_w, n0_via_s0);
+			ev_open = 0;
+			args[0] = (uintptr_t)&ev_open;
+			args[1] = 0x00100002U;
+			st = svc_call(s_oev, args);
+			check(st == STATUS_SUCCESS && ev_open != 0,
+			      "\\Sessions\\0\\BaseNamedObjects aliases \\BaseNamedObjects");
+			if (ev_open)
+				close_handle(ev_open);
+
+			make_ustr(&ev_us, ev_w, n0_via_s1);
+			ev_open = 0;
+			args[0] = (uintptr_t)&ev_open;
+			st = svc_call(s_oev, args);
+			check(st == STATUS_SUCCESS && ev_open != 0,
+			      "Session 1 resolves Session\\0\\<name> via BNOLINKS\\0 to \\BaseNamedObjects");
+			if (ev_open)
+				close_handle(ev_open);
+
+			make_ustr(&ev_us, ev_w, n1);
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&ev_s1;
+			args[1] = 0x001F0003U;
+			args[2] = (uintptr_t)&oa;
+			st = svc_call(s_cev, args);
+			check(st == STATUS_SUCCESS && ev_s1 != 0,
+			      "NtCreateEvent creates event in \\Sessions\\1\\BaseNamedObjects");
+
+			make_ustr(&ev_us, ev_w, n1_via_s0);
+			ev_open = 0;
+			args[0] = (uintptr_t)&ev_open;
+			args[1] = 0x00100002U;
+			st = svc_call(s_oev, args);
+			check(st == STATUS_SUCCESS && ev_open != 0,
+			      "Session 0 resolves \\BaseNamedObjects\\Session\\1\\<name> via BNOLINKS\\1");
+			if (ev_open)
+				close_handle(ev_open);
+
+			if (ev_s0)
+				close_handle(ev_s0);
+			if (ev_s1)
+				close_handle(ev_s1);
+		}
+	}
+
+	/* 14. Round 13: \??\Nsi, \??\GLOBALROOT\, NtOpenFile("\"), Mailslot, StorageProp55, PrivateNamespaces */
+	{
+		int32_t s_open = svc_lookup("NtOpenFile");
+		int32_t s_ioctl = svc_lookup("NtDeviceIoControlFile");
+		int32_t s_cpns = svc_lookup("NtCreatePrivateNamespace");
+		int32_t s_opns = svc_lookup("NtOpenPrivateNamespace");
+		int32_t s_dpns = svc_lookup("NtDeletePrivateNamespace");
+		int32_t s_cev = svc_lookup("NtCreateEvent");
+		int32_t s_oev = svc_lookup("NtOpenEvent");
+		uint16_t p_w[256];
+		struct ustr p_us;
+		uint64_t h = 0;
+
+		/* 14a. NtOpenFile("\") -> STATUS_OBJECT_TYPE_MISMATCH (0xC0000024) */
+		if (s_open >= 0) {
+			make_ustr(&p_us, p_w, "\\");
+			memset(&oa, 0, sizeof(oa));
+			oa.length = sizeof(oa);
+			oa.object_name = &p_us;
+			oa.attributes = 0x40;
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&h;
+			args[1] = 0x00100080U;
+			args[2] = (uintptr_t)&oa;
+			args[3] = (uintptr_t)&io;
+			args[4] = 7;
+			args[5] = FILE_SYNCHRONOUS_IO_NONALERT;
+			st = svc_call(s_open, args);
+			check(st == 0xC0000024U && h == 0,
+			      "NtOpenFile(\"\\\") returns STATUS_OBJECT_TYPE_MISMATCH");
+		}
+
+		/* 14b. NtCreateFile("\Device\mailslot\ProtectedPrefix") -> STATUS_OBJECT_NAME_INVALID (0xC0000033) */
+		make_ustr(&p_us, p_w, "\\Device\\mailslot\\ProtectedPrefix");
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &p_us;
+		oa.attributes = 0x40;
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 7;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == 0xC0000033U && h == 0,
+		      "NtCreateFile(\\Device\\mailslot\\ProtectedPrefix) returns STATUS_OBJECT_NAME_INVALID");
+
+		/* 14c. \??\GLOBALROOT\Device\HarddiskVolume1\... resolves without STATUS_NOT_IMPLEMENTED */
+		make_ustr(&p_us, p_w, "\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\GbMissingEfiFile.stl");
+		memset(&io, 0, sizeof(io));
+		h = 0;
+		st = svc_call(s_create, args);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND && h == 0,
+		      "\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\... resolves cleanly (not 0xc0000002)");
+
+		/* 14d. \??\Nsi opens as Ring-0 NSI device and serves IOCTL_NSI_GETALLPARAM (0x12001B) */
+		make_ustr(&p_us, p_w, "\\??\\Nsi");
+		memset(&io, 0, sizeof(io));
+		h = 0;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && h != 0,
+		      "NtCreateFile opens Ring-0 \\??\\Nsi device");
+		if (h && s_ioctl >= 0) {
+			uint8_t nsi_buf[112];
+
+			memset(nsi_buf, 0, sizeof(nsi_buf));
+			*(uint64_t *)(nsi_buf + 0x68) = 99ULL;
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = h;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x0012001BU; /* IOCTL_NSI_GETALLPARAM */
+			args[6] = (uintptr_t)nsi_buf;
+			args[7] = sizeof(nsi_buf);
+			args[8] = (uintptr_t)nsi_buf;
+			args[9] = sizeof(nsi_buf);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 112U &&
+			      *(uint64_t *)(nsi_buf + 0x68) == 0ULL,
+			      "NSI IOCTL_NSI_GETALLPARAM returns 0 entries cleanly");
+		}
+		if (h) {
+			close_handle(h);
+			h = 0;
+		}
+
+		/* 14e. StorageDeviceAttributesProperty (55) on \??\C: volume handle */
+		if (s_ioctl >= 0) {
+			make_ustr(&p_us, p_w, "\\??\\C:");
+			memset(&oa, 0, sizeof(oa));
+			oa.length = sizeof(oa);
+			oa.object_name = &p_us;
+			oa.attributes = 0x40;
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&h;
+			args[1] = 0x00100080U;
+			args[2] = (uintptr_t)&oa;
+			args[3] = (uintptr_t)&io;
+			args[6] = 7;
+			args[7] = FILE_OPEN;
+			args[8] = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+			st = svc_call(s_create, args);
+			if (st == STATUS_SUCCESS && h) {
+				uint32_t q55[3] = { 55U, 0U, 0U };
+				uint32_t out55[4] = { 0 };
+
+				memset(&io, 0, sizeof(io));
+				memset(args, 0, sizeof(args));
+				args[0] = h;
+				args[4] = (uintptr_t)&io;
+				args[5] = 0x002D1400U; /* IOCTL_STORAGE_QUERY_PROPERTY */
+				args[6] = (uintptr_t)q55;
+				args[7] = sizeof(q55);
+				args[8] = (uintptr_t)out55;
+				args[9] = sizeof(out55);
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == 16U &&
+				      out55[0] == 16U && out55[1] == 16U,
+				      "IOCTL_STORAGE_QUERY_PROPERTY(55) returns 16B descriptor");
+				close_handle(h);
+				h = 0;
+			}
+		}
+
+		/* 14f. Ring-0 Private Namespaces (NtCreate/Open/DeletePrivateNamespace) */
+		if (s_cpns >= 0 && s_opns >= 0 && s_dpns >= 0 && s_cev >= 0 && s_oev >= 0) {
+			/* OBJECT_BOUNDARY_DESCRIPTOR: ver=1, items=2, total=64, flags=0
+			 * Entry 0: type=1 (Name), size=24 ("GbTestNS")
+			 * Entry 1: type=2 (SID), size=24 (Everyone S-1-1-0)
+			 */
+			uint8_t bd[64];
+			uint64_t ns1 = 0, ns2 = 0, ns_dup = 0, ev1 = 0, ev2 = 0;
+
+			memset(bd, 0, sizeof(bd));
+			*(uint32_t *)(bd + 0x00) = 1U;
+			*(uint32_t *)(bd + 0x04) = 2U;
+			*(uint32_t *)(bd + 0x08) = 64U;
+			*(uint32_t *)(bd + 0x10) = 1U;
+			*(uint32_t *)(bd + 0x14) = 24U;
+			{
+				static const uint16_t ns_name[8] = {
+					'G', 'b', 'T', 'e', 's', 't', 'N', 'S'
+				};
+				memcpy(bd + 0x18, ns_name, sizeof(ns_name));
+			}
+			*(uint32_t *)(bd + 0x28) = 2U;
+			*(uint32_t *)(bd + 0x2C) = 24U;
+			{
+				static const uint8_t ev_sid[12] = {
+					1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0
+				};
+				memcpy(bd + 0x30, ev_sid, sizeof(ev_sid));
+			}
+
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&ns1;
+			args[1] = 0x02000000U;
+			args[2] = 0;
+			args[3] = (uintptr_t)bd;
+			st = svc_call(s_cpns, args);
+			check(st == STATUS_SUCCESS && ns1 != 0,
+			      "NtCreatePrivateNamespace creates Ring-0 namespace directory");
+
+			args[0] = (uintptr_t)&ns_dup;
+			st = svc_call(s_cpns, args);
+			check(st == STATUS_OBJECT_NAME_COLLISION && ns_dup == 0,
+			      "NtCreatePrivateNamespace rejects duplicate boundary with COLLISION");
+
+			args[0] = (uintptr_t)&ns2;
+			st = svc_call(s_opns, args);
+			check(st == STATUS_SUCCESS && ns2 != 0,
+			      "NtOpenPrivateNamespace opens existing private namespace");
+
+			/* Create an Event inside ns1 via RootDirectory and open via ns2 */
+			if (ns1 && ns2) {
+				make_ustr(&p_us, p_w, "PrivateEv");
+				memset(&oa, 0, sizeof(oa));
+				oa.length = sizeof(oa);
+				oa.root_dir = ns1;
+				oa.object_name = &p_us;
+				oa.attributes = 0x40;
+				memset(args, 0, sizeof(args));
+				args[0] = (uintptr_t)&ev1;
+				args[1] = 0x001F0003U;
+				args[2] = (uintptr_t)&oa;
+				st = svc_call(s_cev, args);
+				check(st == STATUS_SUCCESS && ev1 != 0,
+				      "NtCreateEvent succeeds inside PrivateNamespace via RootDirectory");
+
+				oa.root_dir = ns2;
+				memset(args, 0, sizeof(args));
+				args[0] = (uintptr_t)&ev2;
+				args[1] = 0x00100002U;
+				args[2] = (uintptr_t)&oa;
+				st = svc_call(s_oev, args);
+				check(st == STATUS_SUCCESS && ev2 != 0,
+				      "NtOpenEvent finds Event via opened PrivateNamespace handle");
+				if (ev2)
+					close_handle(ev2);
+				if (ev1)
+					close_handle(ev1);
+			}
+
+			memset(args, 0, sizeof(args));
+			args[0] = ns1;
+			st = svc_call(s_dpns, args);
+			check(st == STATUS_SUCCESS,
+			      "NtDeletePrivateNamespace unlinks private namespace");
+
+			ns_dup = 0;
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&ns_dup;
+			args[1] = 0x02000000U;
+			args[3] = (uintptr_t)bd;
+			st = svc_call(s_opns, args);
+			check(st == 0xC000003AU && ns_dup == 0,
+			      "NtOpenPrivateNamespace returns OBJECT_PATH_NOT_FOUND after delete");
+
+			if (ns2)
+				close_handle(ns2);
+			if (ns1)
+				close_handle(ns1);
+		}
+	}
+
 	close(g_fd);
 	printf("file_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;

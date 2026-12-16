@@ -88,9 +88,15 @@
 #define GB_FILE_DEV_AUDIO             4U
 #define GB_FILE_DEV_MOUNTMGR          5U
 #define GB_FILE_DEV_NPFS_DIR          6U
+#define GB_FILE_DEV_NSI               7U
 #define GB_AFD_ENDPOINT "\\Device\\Afd\\Endpoint"
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 #define GB_MOUNTMGR_PATH "\\Device\\MountPointManager"
+#define GB_NSI_PATH "\\Device\\Nsi"
+#define GB_IOCTL_NSI_GETPARAM         0x00120007U
+#define GB_IOCTL_NSI_SETPARAM         0x0012000BU
+#define GB_IOCTL_NSI_GETALLPARAM      0x0012001BU
+#define GB_IOCTL_NSI_REG_CHANGE       0x0012001FU
 
 #define GB_CMNOTIFY_PATH "\\Device\\DeviceApi\\CMNotify"
 #define GB_IOCTL_DEVAPI_GET_DEV_ID_LIST       0x00470803U
@@ -493,18 +499,81 @@ static bool gb_file_resolve_ci(const char *in_path, char *out_path, size_t out_s
 	return true;
 }
 
+static const char *gb_file_match_writable_win_subpath(const char *sub)
+{
+	static const char *const dirs[] = {
+		"Temp",
+		"Logs",
+		"Registration",
+		"ServiceProfiles",
+		"System32/Microsoft/Protect",
+		"System32/winevt/Logs",
+		"System32/LogFiles",
+		"System32/config/systemprofile",
+	};
+	size_t i, j;
+
+	for (i = 0; i < ARRAY_SIZE(dirs); i++) {
+		const char *d = dirs[i];
+		size_t len = strlen(d);
+
+		for (j = 0; j < len; j++) {
+			char sc = sub[j];
+			char dc = d[j];
+
+			if (!sc)
+				break;
+			if (sc == '\\')
+				sc = '/';
+			if (tolower((unsigned char)sc) != tolower((unsigned char)dc))
+				break;
+		}
+		if (j == len && (sub[len] == '\0' || sub[len] == '\\' || sub[len] == '/'))
+			return d;
+	}
+	return NULL;
+}
+
 static bool gb_file_is_writable_win_subpath(const char *sub)
 {
-	if (!strncasecmp(sub, "Temp", 4) &&
-	    (sub[4] == '\0' || sub[4] == '\\' || sub[4] == '/'))
-		return true;
-	if (!strncasecmp(sub, "System32\\Microsoft\\Protect", 26) &&
-	    (sub[26] == '\0' || sub[26] == '\\' || sub[26] == '/'))
-		return true;
-	if (!strncasecmp(sub, "System32/Microsoft/Protect", 26) &&
-	    (sub[26] == '\0' || sub[26] == '\\' || sub[26] == '/'))
-		return true;
-	return false;
+	return gb_file_match_writable_win_subpath(sub) != NULL;
+}
+
+static void gb_file_copy_up_if_needed(const char *src_path, const char *dst_path)
+{
+	struct file *src = NULL, *dst = NULL;
+	char *buf = NULL;
+	loff_t rpos = 0, wpos = 0;
+	ssize_t n;
+
+	src = filp_open(src_path, O_RDONLY, 0);
+	if (IS_ERR(src))
+		return;
+	{
+		umode_t mode = file_inode(src)->i_mode;
+
+		if (!S_ISREG(mode)) {
+			filp_close(src, NULL);
+			if (S_ISDIR(mode))
+				(void)gb_vfs_mkdir_p(dst_path);
+			return;
+		}
+	}
+	dst = filp_open(dst_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	if (IS_ERR(dst)) {
+		filp_close(src, NULL);
+		return;
+	}
+	buf = kmalloc(16384, GFP_KERNEL);
+	if (buf) {
+		while ((n = kernel_read(src, buf, 16384, &rpos)) > 0) {
+			if (kernel_write(dst, buf, n, &wpos) != n)
+				break;
+		}
+		kfree(buf);
+	}
+	filp_close(dst, NULL);
+	filp_close(src, NULL);
 }
 
 static bool gb_file_is_virtual_device_path(const char *nt_path)
@@ -557,12 +626,15 @@ static const char *gb_file_windows_root(char *fallback_buf, size_t cap)
 
 static void gb_file_ensure_overlay_dir(const char *drive_c, const char *sub)
 {
-	char *ov_dir = kmalloc(PATH_MAX, GFP_KERNEL);
+	const char *matched = gb_file_match_writable_win_subpath(sub);
+	char *ov_dir;
 
+	if (!matched)
+		return;
+	ov_dir = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!ov_dir)
 		return;
-	snprintf(ov_dir, PATH_MAX, "%s/Windows/%s", drive_c,
-		 !strncasecmp(sub, "Temp", 4) ? "Temp" : "System32/Microsoft/Protect");
+	snprintf(ov_dir, PATH_MAX, "%s/Windows/%s", drive_c, matched);
 	(void)gb_vfs_mkdir_p(ov_dir);
 	kfree(ov_dir);
 }
@@ -608,6 +680,66 @@ static bool gb_file_drive_is_hd1(char letter)
 	return strncasecmp(target_a, "\\Device\\HarddiskVolume", 22) == 0;
 }
 
+static void gb_file_map_win_subpath(const char *win_root, const char *drive_c,
+				    const char *sub, bool may_create,
+				    char *out, size_t out_sz)
+{
+	while (*sub == '\\' || *sub == '/')
+		sub++;
+	if (*sub && gb_file_is_writable_win_subpath(sub)) {
+		char *cand = kmalloc(PATH_MAX, GFP_KERNEL);
+		char *probe = kmalloc(PATH_MAX, GFP_KERNEL);
+		char *ro_cand = kmalloc(PATH_MAX, GFP_KERNEL);
+		char *ro_probe = kmalloc(PATH_MAX, GFP_KERNEL);
+		size_t i;
+
+		if (may_create || !strncasecmp(sub, "Temp", 4))
+			gb_file_ensure_overlay_dir(drive_c, sub);
+		snprintf(out, out_sz, "%s/Windows/%s", drive_c, sub);
+		if (cand && probe && ro_cand && ro_probe) {
+			strscpy(cand, out, PATH_MAX);
+			for (i = 0; cand[i]; i++)
+				if (cand[i] == '\\')
+					cand[i] = '/';
+			if (!gb_file_resolve_ci(cand, probe, PATH_MAX, false)) {
+				snprintf(ro_cand, PATH_MAX, "%s/%s", win_root, sub);
+				for (i = 0; ro_cand[i]; i++)
+					if (ro_cand[i] == '\\')
+						ro_cand[i] = '/';
+				if (gb_file_resolve_ci(ro_cand, ro_probe, PATH_MAX, false)) {
+					if (!may_create) {
+						strscpy(out, ro_probe, out_sz);
+					} else {
+						char *slash = strrchr(cand, '/');
+
+						if (slash && slash > cand) {
+							*slash = '\0';
+							(void)gb_vfs_mkdir_p(cand);
+							*slash = '/';
+						}
+						gb_file_copy_up_if_needed(ro_probe, cand);
+					}
+				} else if (may_create) {
+					char *slash = strrchr(cand, '/');
+
+					if (slash && slash > cand) {
+						*slash = '\0';
+						(void)gb_vfs_mkdir_p(cand);
+					}
+				}
+			}
+		}
+		kfree(cand);
+		kfree(probe);
+		kfree(ro_cand);
+		kfree(ro_probe);
+	} else if (*sub) {
+		snprintf(out, out_sz, "%s/%s", win_root, sub);
+	} else {
+		strscpy(out, win_root, out_sz);
+	}
+}
+
 static void gb_file_map_volume1(const char *win_root, const char *drive_c,
 				const char *rest, bool may_create,
 				char *out, size_t out_sz)
@@ -616,18 +748,8 @@ static void gb_file_map_volume1(const char *win_root, const char *drive_c,
 		rest++;
 	if (!strncasecmp(rest, "Windows", 7) &&
 	    (rest[7] == '\0' || rest[7] == '\\' || rest[7] == '/')) {
-		const char *sub = rest + 7;
-
-		while (*sub == '\\' || *sub == '/')
-			sub++;
-		if (*sub && gb_file_is_writable_win_subpath(sub)) {
-			gb_file_ensure_overlay_dir(drive_c, sub);
-			snprintf(out, out_sz, "%s/Windows/%s", drive_c, sub);
-		} else if (*sub) {
-			snprintf(out, out_sz, "%s/%s", win_root, sub);
-		} else {
-			strscpy(out, win_root, out_sz);
-		}
+		gb_file_map_win_subpath(win_root, drive_c, rest + 7, may_create,
+					out, out_sz);
 		return;
 	}
 	if (!*rest) {
@@ -727,10 +849,37 @@ static bool gb_file_parse_u32_exact(const char *s, u32 *out)
 	return true;
 }
 
+/*
+ * Strip standard Windows NT \??\GLOBALROOT (and \Global??\GLOBALROOT,
+ * \DosDevices\GLOBALROOT, \\?\GLOBALROOT) symlink prefixes that map to "\".
+ */
+static const char *gb_file_strip_globalroot(const char *p)
+{
+	const char *s = p;
+
+	if (!p)
+		return p;
+	if (!strncasecmp(s, "\\??\\", 4) || !strncasecmp(s, "\\\\?\\", 4))
+		s += 4;
+	else if (!strncasecmp(s, "\\Global??\\", 10))
+		s += 10;
+	else if (!strncasecmp(s, "\\DosDevices\\", 12))
+		s += 12;
+	else
+		return p;
+	if (!strncasecmp(s, "GLOBALROOT", 10)) {
+		if (s[10] == '\\')
+			return s + 10;
+		if (s[10] == '\0')
+			return "\\";
+	}
+	return p;
+}
+
 static bool gb_file_parse_storage_device_path(HANDLE root_h, const char *nt_path,
 					      struct gb_storage_dev_info *info)
 {
-	const char *p = nt_path;
+	const char *p = gb_file_strip_globalroot(nt_path);
 	bool has_dos_prefix = false;
 	u32 disk = 0, part = 1;
 
@@ -833,7 +982,7 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, bool may_cre
 				char *out, size_t out_sz,
 				char *out_nt_full, size_t out_nt_sz)
 {
-	const char *p = nt_path ? nt_path : "";
+	const char *p = nt_path ? (root_h ? nt_path : gb_file_strip_globalroot(nt_path)) : "";
 	const char *drive_c = gb_drive_c_dir ? gb_drive_c_dir :
 			      "/home/tom/.local/state/glassbone/drive_c";
 	char win_root_buf[GLASSBONE_MAX_WIN_PATH];
@@ -888,18 +1037,8 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path, bool may_cre
 
 	if (!strncasecmp(p, "\\SystemRoot", 11) &&
 	    (p[11] == '\0' || p[11] == '\\' || p[11] == '/')) {
-		const char *sub = p + 11;
-
-		while (*sub == '\\' || *sub == '/')
-			sub++;
-		if (*sub && gb_file_is_writable_win_subpath(sub)) {
-			gb_file_ensure_overlay_dir(drive_c, sub);
-			snprintf(out, out_sz, "%s/Windows/%s", drive_c, sub);
-		} else if (*sub) {
-			snprintf(out, out_sz, "%s/%s", win_root, sub);
-		} else {
-			strscpy(out, win_root, out_sz);
-		}
+		gb_file_map_win_subpath(win_root, drive_c, p + 11, may_create,
+					out, out_sz);
 	} else if (!strncasecmp(p, "\\Device\\HarddiskVolume", 22)) {
 		const char *slash = strchr(p + 22, '\\');
 		const char *rest = slash ? slash + 1 : "";
@@ -965,7 +1104,21 @@ static bool gb_file_is_uninstalled_device_path(HANDLE root_h, const char *nt_pat
 
 bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz)
 {
-	return gb_file_nt_to_linux(root_h, nt_path, false, out, out_sz, NULL, 0);
+	char *raw;
+	bool ok;
+
+	if (!out || out_sz == 0)
+		return false;
+	raw = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!raw)
+		return gb_file_nt_to_linux(root_h, nt_path, false, out, out_sz, NULL, 0);
+	ok = gb_file_nt_to_linux(root_h, nt_path, false, raw, PATH_MAX, NULL, 0);
+	if (ok) {
+		if (!gb_file_resolve_ci(raw, out, out_sz, false))
+			strscpy(out, raw, out_sz);
+	}
+	kfree(raw);
+	return ok;
 }
 
 /* ---- NPFS (\Device\NamedPipe\...) virtual directory namespace ---- */
@@ -1489,8 +1642,28 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		u8 dk = GB_FILE_DEV_NONE;
 		PVOID parent_obj = NULL;
 		struct gb_audio_handle *audio_parent = NULL;
-		const char *dev_nt_name = nt_raw;
+		const char *dev_nt_name;
 		u64 dev_info = GB_FILE_OPENED;
+
+		if (!root_h) {
+			nt_raw = gb_file_strip_globalroot(nt_raw);
+			if (strcmp(nt_raw, "\\") == 0) {
+				st = STATUS_OBJECT_TYPE_MISMATCH;
+				goto out_free;
+			}
+			if (!strncasecmp(nt_raw, "\\Device\\Mailslot", 16) &&
+			    (nt_raw[16] == '\0' || nt_raw[16] == '\\')) {
+				if (want_dir || nt_raw[16] == '\0' ||
+				    (nt_raw[16] == '\\' && nt_raw[17] == '\0')) {
+					dev_info = want_dir ? GB_FILE_CREATED : GB_FILE_OPENED;
+					dk = GB_FILE_DEV_NPFS_DIR;
+				} else {
+					st = STATUS_OBJECT_NAME_INVALID;
+					goto out_free;
+				}
+			}
+		}
+		dev_nt_name = nt_raw;
 
 		if (!root_h) {
 			if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
@@ -1503,7 +1676,13 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				dk = GB_FILE_DEV_AFD;
 			else if (!strcasecmp(nt_raw, GB_MOUNTMGR_PATH))
 				dk = GB_FILE_DEV_MOUNTMGR;
-			else if (gb_audio_match_path(nt_raw, NULL))
+			else if (!strcasecmp(nt_raw, GB_NSI_PATH) ||
+				 !strcasecmp(nt_raw, "\\??\\Nsi") ||
+				 !strcasecmp(nt_raw, "\\Global??\\Nsi") ||
+				 !strcasecmp(nt_raw, "\\DosDevices\\Nsi")) {
+				dev_nt_name = GB_NSI_PATH;
+				dk = GB_FILE_DEV_NSI;
+			} else if (gb_audio_match_path(nt_raw, NULL))
 				dk = GB_FILE_DEV_AUDIO;
 		} else if (gb_audio_is_pin_subpath(nt_raw)) {
 			if (NT_SUCCESS(gb_ob_reference_by_handle(root_h, gb_io_file_object_type,
@@ -4589,6 +4768,7 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 			case 6U: /* StorageAccessAlignmentProperty */
 			case 7U: /* StorageDeviceSeekPenaltyProperty */
 			case 8U: /* StorageDeviceTrimProperty */
+			case 55U: /* StorageDeviceAttributesProperty */
 				*out_info = 0;
 				return STATUS_SUCCESS;
 			default:
@@ -4687,6 +4867,12 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 			*(u32 *)(desc + 0x00) = 12U; /* Version */
 			*(u32 *)(desc + 0x04) = 12U; /* Size */
 			desc[0x08] = 1U;             /* TrimEnabled = TRUE */
+			break;
+		case 55U: /* StorageDeviceAttributesProperty (16B) */
+			full_size = 16U;
+			*(u32 *)(desc + 0x00) = 16U; /* Version */
+			*(u32 *)(desc + 0x04) = 16U; /* Size */
+			*(u64 *)(desc + 0x08) = 0ULL; /* Attributes */
 			break;
 		default:
 			if (unlikely(gb_trace_session))
@@ -4902,6 +5088,72 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 }
 
 /*
+ * Basic Ring-0 \Device\Nsi (nsiproxy) IOCTL handler for lsass/iphlpapi/dnsapi.
+ */
+static NTSTATUS gb_file_nsi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
+				  u64 out_ptr, u32 out_len, u64 *out_info)
+{
+	*out_info = 0;
+	switch (ioctl_code) {
+	case GB_IOCTL_NSI_GETALLPARAM: {
+		struct {
+			u64 unknown[2];
+			u64 module;
+			u64 table;
+			u32 first_arg;
+			u32 second_arg;
+			u64 key_data;
+			u32 key_size;
+			u32 pad0;
+			u64 rw_data;
+			u32 rw_size;
+			u32 pad1;
+			u64 dynamic_data;
+			u32 dynamic_size;
+			u32 pad2;
+			u64 static_data;
+			u32 static_size;
+			u32 pad3;
+			u64 count;
+		} req;
+
+		BUILD_BUG_ON(sizeof(req) != 112);
+		BUILD_BUG_ON(offsetof(typeof(req), count) != 0x68);
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < sizeof(req))
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[nsi]: GETALLPARAM table=%llu arg1=%u arg2=%u\n",
+					    req.table, req.first_arg, req.second_arg);
+		req.count = 0ULL;
+		if (copy_to_user(u64_to_user_ptr(out_ptr), &req, sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		*out_info = sizeof(req);
+		return STATUS_SUCCESS;
+	}
+	case GB_IOCTL_NSI_GETPARAM:
+		if (!in_ptr || in_len < 16U)
+			return STATUS_INVALID_PARAMETER;
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[nsi]: GETPARAM in=%u out=%u -> NOT_FOUND\n",
+					    in_len, out_len);
+		return GB_STATUS_NOT_FOUND;
+	case GB_IOCTL_NSI_SETPARAM:
+	case GB_IOCTL_NSI_REG_CHANGE:
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[nsi]: ioctl=0x%08x in=%u out=%u -> ACCESS_DENIED\n",
+					    ioctl_code, in_len, out_len);
+		return STATUS_ACCESS_DENIED;
+	default:
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[nsi]: unhandled ioctl=0x%08x in=%u out=%u\n",
+					    ioctl_code, in_len, out_len);
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
+}
+
+/*
  * NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
  *                       IoControlCode, InputBuffer, InputBufferLength,
  *                       OutputBuffer, OutputBufferLength)
@@ -4944,6 +5196,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		st = gb_file_cmapi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_MOUNTMGR) {
 		st = gb_file_mountmgr_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
+	} else if (f->dev_kind == GB_FILE_DEV_NSI) {
+		st = gb_file_nsi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->is_volume) {
 		st = gb_file_volume_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else {
