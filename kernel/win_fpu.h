@@ -33,6 +33,7 @@ struct gb_wfpu_thread {
 /* What one entry did, so the matching exit can undo it */
 struct gb_wfpu_frame {
 	struct gb_wfpu_thread *thread;
+	void *owned_alloc;
 	unsigned int prior_depth;
 	u8 mode;
 	u8 irq_slot;

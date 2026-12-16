@@ -71,8 +71,12 @@ static struct gb_wfpu_irq_slots __percpu *gb_wfpu_irq;
 /*
  * The CPU's kernel-FPU flag: `kernel_fpu_allowed` (true when free) on
  * current kernels, `in_kernel_fpu` (true when busy) on older ones.
+ * `fpu_fpregs_owner_ctx` is Linux's per-CPU lazy FPU owner cache; any CPU
+ * whose hardware FPU registers we load with Windows state must clear it so
+ * returning Linux user tasks never skip xrstor and observe Windows XMM state.
  */
 static bool __percpu *gb_wfpu_flag;
+static void * __percpu *gb_wfpu_owner_ctx;
 static bool gb_wfpu_flag_means_free;
 static u64 gb_wfpu_xfeatures;
 static bool gb_wfpu_ready;
@@ -110,6 +114,12 @@ static void gb_wfpu_set_cpu_busy(bool busy)
 	*this_cpu_ptr(gb_wfpu_flag) = gb_wfpu_flag_means_free ? !busy : busy;
 }
 
+static void gb_wfpu_invalidate_cpu_owner(void)
+{
+	if (gb_wfpu_owner_ctx)
+		*this_cpu_ptr(gb_wfpu_owner_ctx) = NULL;
+}
+
 static bool gb_wfpu_cpu_busy(void)
 {
 	bool v = *this_cpu_ptr(gb_wfpu_flag);
@@ -120,18 +130,26 @@ static bool gb_wfpu_cpu_busy(void)
 static void gb_wfpu_sched_out(struct preempt_notifier *pn, struct task_struct *next)
 {
 	struct gb_wfpu_thread *t = container_of(pn, struct gb_wfpu_thread, notifier);
+	unsigned long flags;
 
+	local_irq_save(flags);
 	gb_wfpu_save(t->area);
+	gb_wfpu_invalidate_cpu_owner();
 	gb_wfpu_set_cpu_busy(false);
+	local_irq_restore(flags);
 }
 
 static void gb_wfpu_sched_in(struct preempt_notifier *pn, int cpu)
 {
 	struct gb_wfpu_thread *t = container_of(pn, struct gb_wfpu_thread, notifier);
 	struct gb_bc_trap *guard = READ_ONCE(t->guard);
+	unsigned long flags;
 
+	local_irq_save(flags);
 	gb_wfpu_set_cpu_busy(true);
+	gb_wfpu_invalidate_cpu_owner();
 	gb_wfpu_restore(t->area);
+	local_irq_restore(flags);
 	/* No ETHREAD lookup or allocation from the scheduler. */
 	if ((guard && guard->uac) || gb_ke_attach_uac_active())
 		gb_uac_rearm();
@@ -165,8 +183,10 @@ static void gb_wfpu_enter_irq(struct gb_wfpu_frame *frame)
 void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 {
 	struct gb_wfpu_thread *t;
+	unsigned long flags;
 
 	frame->thread = NULL;
+	frame->owned_alloc = NULL;
 	frame->mode = GB_WFPU_NONE;
 	if (!gb_wfpu_ready)
 		return;
@@ -176,8 +196,20 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 	}
 	t = gb_ps_current_wfpu();
 	if (!t) {
-		pr_warn_once("glassbone: no FPU context for Windows code in %s\n", current->comm);
-		return;
+		/* Teardown paths (e.g. opener release after ETHREAD unregister)
+		 * can still invoke Windows driver cleanup in task context.
+		 * Allocate a temporary 64-byte-aligned FPU save context so we
+		 * never execute Windows SSE instructions on live user FPU regs.
+		 */
+		void *raw = kzalloc(sizeof(*t) + 64, GFP_KERNEL);
+
+		if (!raw) {
+			pr_warn_once("glassbone: no FPU context for Windows code in %s\n",
+				     current->comm);
+			return;
+		}
+		frame->owned_alloc = raw;
+		t = PTR_ALIGN(raw, 64);
 	}
 	frame->thread = t;
 	frame->prior_depth = t->depth;
@@ -185,15 +217,21 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 		frame->mode = GB_WFPU_NESTED;
 		return;
 	}
-	/* Move the user FPU state to memory; it is reloaded on return to user mode */
+	/* Move current's user FPU state to memory and keep preemption disabled
+	 * across the handoff so no other task can claim this CPU's lazy FPU
+	 * owner before we mark the CPU busy and invalidate the owner cache.
+	 */
+	preempt_notifier_init(&t->notifier, &gb_wfpu_ops);
 	kernel_fpu_begin();
+	preempt_disable();
 	kernel_fpu_end();
 
-	preempt_disable();
-	preempt_notifier_init(&t->notifier, &gb_wfpu_ops);
-	preempt_notifier_register(&t->notifier);
+	local_irq_save(flags);
 	gb_wfpu_set_cpu_busy(true);
+	gb_wfpu_invalidate_cpu_owner();
 	gb_wfpu_load_defaults();
+	preempt_notifier_register(&t->notifier);
+	local_irq_restore(flags);
 	preempt_enable();
 	frame->mode = GB_WFPU_TASK;
 }
@@ -201,6 +239,7 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 void gb_wfpu_leave(struct gb_wfpu_frame *frame)
 {
 	struct gb_wfpu_thread *t = frame->thread;
+	unsigned long flags;
 
 	switch (frame->mode) {
 	case GB_WFPU_NESTED:
@@ -209,10 +248,14 @@ void gb_wfpu_leave(struct gb_wfpu_frame *frame)
 		break;
 	case GB_WFPU_TASK:
 		preempt_disable();
+		local_irq_save(flags);
 		preempt_notifier_unregister(&t->notifier);
 		t->depth = 0;
+		gb_wfpu_invalidate_cpu_owner();
 		gb_wfpu_set_cpu_busy(false);
+		local_irq_restore(flags);
 		preempt_enable();
+		kfree(frame->owned_alloc);
 		break;
 	case GB_WFPU_IRQ_KFPU:
 		kernel_fpu_end();
@@ -229,6 +272,7 @@ void gb_wfpu_leave(struct gb_wfpu_frame *frame)
 void gb_wfpu_unwind_current(void)
 {
 	struct gb_wfpu_thread *t;
+	unsigned long flags;
 
 	if (!gb_wfpu_ready || in_interrupt())
 		return;
@@ -246,9 +290,12 @@ void gb_wfpu_unwind_current(void)
 	}
 	gb_uac_clear();
 	preempt_disable();
+	local_irq_save(flags);
 	preempt_notifier_unregister(&t->notifier);
 	t->depth = 0;
+	gb_wfpu_invalidate_cpu_owner();
 	gb_wfpu_set_cpu_busy(false);
+	local_irq_restore(flags);
 	preempt_enable();
 }
 
@@ -417,7 +464,9 @@ static u64 gb_wfpu_xcr0(void)
 int gb_wfpu_init(void)
 {
 	unsigned long addr = gb_wfpu_kallsyms("kernel_fpu_allowed");
+	unsigned long owner_addr;
 
+	BUILD_BUG_ON(offsetof(struct gb_wfpu_thread, area) % 64 != 0);
 	gb_wfpu_flag_means_free = true;
 	if (!addr) {
 		addr = gb_wfpu_kallsyms("in_kernel_fpu");
@@ -427,7 +476,13 @@ int gb_wfpu_init(void)
 		pr_err("glassbone: cannot find the kernel FPU state flag\n");
 		return -ENOENT;
 	}
+	owner_addr = gb_wfpu_kallsyms("fpu_fpregs_owner_ctx");
+	if (!owner_addr) {
+		pr_err("glassbone: cannot find fpu_fpregs_owner_ctx\n");
+		return -ENOENT;
+	}
 	gb_wfpu_flag = (bool __percpu *)addr;
+	gb_wfpu_owner_ctx = (void * __percpu *)owner_addr;
 	gb_wfpu_irq = alloc_percpu(struct gb_wfpu_irq_slots);
 	if (!gb_wfpu_irq)
 		return -ENOMEM;
