@@ -1943,6 +1943,101 @@ int main(void)
 		}
 	}
 
+	/* 12. NPFS (\Device\NamedPipe\Sessions\...) AppContainer virtual directories */
+	{
+		uint16_t path_w[160];
+		struct ustr path_us;
+		uint64_t nh = 0;
+		const char *ac_dir =
+			"\\Device\\NamedPipe\\Sessions\\1\\AppContainerNamedObjects\\S-1-15-2-test";
+
+		/* 12a. FILE_OPEN on non-existent NPFS directory -> STATUS_OBJECT_NAME_NOT_FOUND */
+		make_ustr(&path_us, path_w, ac_dir);
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &path_us;
+		oa.attributes = 0x40;
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&nh;
+		args[1] = 0x001F0006U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND && nh == 0,
+		      "NPFS AppContainer dir FILE_OPEN fails before creation");
+
+		/* 12b. FILE_OPEN_IF creates virtual directory -> FILE_CREATED (2) */
+		memset(&io, 0, sizeof(io));
+		args[7] = FILE_OPEN_IF;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && nh != 0 && io.info == 2U,
+		      "NPFS AppContainer dir FILE_OPEN_IF creates dir (FILE_CREATED)");
+		if (nh) {
+			if (s_qinfo >= 0) {
+				uint8_t sinfo[24];
+
+				memset(sinfo, 0, sizeof(sinfo));
+				memset(&io, 0, sizeof(io));
+				memset(args, 0, sizeof(args));
+				args[0] = nh;
+				args[1] = (uintptr_t)&io;
+				args[2] = (uintptr_t)sinfo;
+				args[3] = sizeof(sinfo);
+				args[4] = 5U; /* FileStandardInformation */
+				st = svc_call(s_qinfo, args);
+				check(st == STATUS_SUCCESS && sinfo[21] == 1U,
+				      "NPFS AppContainer dir reports Directory=1 via FileStandardInformation");
+			}
+			close_handle(nh);
+			nh = 0;
+		}
+
+		/* 12c. FILE_CREATE on existing NPFS directory -> STATUS_OBJECT_NAME_COLLISION */
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&nh;
+		args[1] = 0x001F0006U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_CREATE;
+		args[8] = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == 0xC0000035U /* STATUS_OBJECT_NAME_COLLISION */ && nh == 0,
+		      "NPFS AppContainer dir FILE_CREATE rejects existing dir with COLLISION");
+
+		/* 12d. FILE_OPEN on existing NPFS directory -> FILE_OPENED (1) + delete_on_close */
+		memset(&io, 0, sizeof(io));
+		args[7] = FILE_OPEN;
+		args[8] = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && nh != 0 && io.info == 1U,
+		      "NPFS AppContainer dir FILE_OPEN opens existing dir (FILE_OPENED)");
+		if (nh) {
+			close_handle(nh);
+			nh = 0;
+		}
+
+		/* 12e. Bare \Device\NamedPipe\ and pipe endpoints stay unintercepted (STATUS_NOT_IMPLEMENTED) */
+		make_ustr(&path_us, path_w, "\\Device\\NamedPipe\\svcctl");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&nh;
+		args[1] = 0x0012019FU;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_create, args);
+		check(st == 0xC0000002U /* STATUS_NOT_IMPLEMENTED */ && nh == 0,
+		      "Regular named pipe endpoint \\Device\\NamedPipe\\svcctl stays unintercepted");
+	}
+
 	close(g_fd);
 	printf("file_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;

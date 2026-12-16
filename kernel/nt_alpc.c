@@ -1683,6 +1683,10 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 		if (gb_alpc_find_port_locked(port->name_key)) {
 			mutex_unlock(&gb_alpc_lock);
 			gb_ob_dereference(obj);
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[alpc]: create pid=%d name=%*pE st=%08x\n",
+					task_tgid_vnr(current), (int)strnlen(key, 255), key,
+					(u32)STATUS_OBJECT_NAME_COLLISION);
 			return STATUS_OBJECT_NAME_COLLISION;
 		}
 		list_add_tail(&port->reg_node, &gb_alpc_ports);
@@ -1692,11 +1696,22 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 
 	st = gb_ob_create_handle(obj, GB_ALPC_PORT_ALL_ACCESS, handle_attrs, &h);
 	gb_ob_dereference(obj);
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[alpc]: create pid=%d name=%*pE st=%08x\n",
+				task_tgid_vnr(current),
+				has_name ? (int)strnlen(key, 255) : 6,
+				has_name ? key : "<anon>", (u32)st);
 		return st;
+	}
 	st = gb_alpc_write_handle_user(from_kernel, out_ptr, h);
 	if (!NT_SUCCESS(st))
 		gb_ob_close_handle(h);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[alpc]: create pid=%d name=%*pE st=%08x\n",
+			task_tgid_vnr(current),
+			has_name ? (int)strnlen(key, 255) : 6,
+			has_name ? key : "<anon>", (u32)st);
 	return st;
 }
 
@@ -2017,10 +2032,15 @@ NTSTATUS gb_svc_NtAlpcConnectPort(const u64 *a)
 NTSTATUS gb_alpc_NtAlpcConnectPort(bool from_kernel, const u64 *a)
 {
 	char key[256];
+	NTSTATUS st;
 
 	if (!gb_alpc_read_ustr_key(from_kernel, a[1], key, sizeof(key)))
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_alpc_connect_common(from_kernel, key, a, a[5]);
+	st = gb_alpc_connect_common(from_kernel, key, a, a[5]);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[alpc]: connect pid=%d name=%*pE st=%08x\n",
+			task_tgid_vnr(current), (int)strnlen(key, 255), key, (u32)st);
+	return st;
 }
 
 /* NtAlpcConnectPortEx(PortHandle, POBJECT_ATTRIBUTES ConnectionPortOA, ...,
@@ -2035,10 +2055,15 @@ NTSTATUS gb_svc_NtAlpcConnectPortEx(const u64 *a)
 NTSTATUS gb_alpc_NtAlpcConnectPortEx(bool from_kernel, const u64 *a)
 {
 	char key[256];
+	NTSTATUS st;
 
 	if (!gb_alpc_read_oa_key(from_kernel, a[1], key, sizeof(key), NULL))
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_alpc_connect_common(from_kernel, key, a, 0);
+	st = gb_alpc_connect_common(from_kernel, key, a, 0);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[alpc]: connect pid=%d name=%*pE st=%08x\n",
+			task_tgid_vnr(current), (int)strnlen(key, 255), key, (u32)st);
+	return st;
 }
 
 /* x64 legacy LPC PORT_VIEW (0x30 = 48 bytes) & REMOTE_PORT_VIEW (0x18 = 24 bytes) */
@@ -2306,6 +2331,9 @@ done:
 	gb_alpc_conn_put(conn);
 	gb_alpc_inbox_put(inbox);
 	gb_alpc_inbox_put(listener);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[alpc]: connect pid=%d name=%*pE st=%08x\n",
+			task_tgid_vnr(current), (int)strnlen(key, 255), key, (u32)st);
 	return st;
 }
 

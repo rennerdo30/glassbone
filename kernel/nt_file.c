@@ -87,6 +87,7 @@
 #define GB_FILE_DEV_AFD               3U
 #define GB_FILE_DEV_AUDIO             4U
 #define GB_FILE_DEV_MOUNTMGR          5U
+#define GB_FILE_DEV_NPFS_DIR          6U
 #define GB_AFD_ENDPOINT "\\Device\\Afd\\Endpoint"
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 #define GB_MOUNTMGR_PATH "\\Device\\MountPointManager"
@@ -932,6 +933,217 @@ bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size
 	return gb_file_nt_to_linux(root_h, nt_path, false, out, out_sz, NULL, 0);
 }
 
+/* ---- NPFS (\Device\NamedPipe\...) virtual directory namespace ---- */
+
+struct gb_npfs_dir_ent {
+	struct list_head node;
+	char *norm_path; /* lowercase "\device\namedpipe\..." without trailing '\' */
+};
+
+static DEFINE_MUTEX(gb_npfs_dir_lock);
+static LIST_HEAD(gb_npfs_dirs);
+
+static const char *gb_npfs_strip_prefix(const char *p)
+{
+	if (!p)
+		return NULL;
+	if (!strncasecmp(p, "\\Device\\NamedPipe\\", 18))
+		return p + 18;
+	if (!strncasecmp(p, "\\??\\PIPE\\", 9))
+		return p + 9;
+	if (!strncasecmp(p, "\\Global??\\PIPE\\", 15))
+		return p + 15;
+	if (!strncasecmp(p, "\\DosDevices\\PIPE\\", 17))
+		return p + 17;
+	if (!strncasecmp(p, "\\\\.\\PIPE\\", 9))
+		return p + 9;
+	return NULL;
+}
+
+static bool gb_npfs_is_session_dir_subpath(const char *sub)
+{
+	const char *p, *slash;
+
+	if (!sub || !sub[0])
+		return false;
+	if (strcasecmp(sub, "Sessions") == 0)
+		return true;
+	if (strncasecmp(sub, "Sessions\\", 9) != 0)
+		return false;
+	p = sub + 9;
+	if (!isdigit((unsigned char)p[0]))
+		return false;
+	while (isdigit((unsigned char)*p))
+		p++;
+	if (*p == '\0')
+		return true; /* Sessions\<sid> */
+	if (*p != '\\')
+		return false;
+	p++;
+	if (strcasecmp(p, "AppContainerNamedObjects") == 0)
+		return true; /* Sessions\<sid>\AppContainerNamedObjects */
+	if (strncasecmp(p, "AppContainerNamedObjects\\", 25) != 0)
+		return false;
+	p += 25;
+	if (!p[0])
+		return false;
+	/* Single AppContainer SID leaf (deeper paths are actual pipe endpoints) */
+	slash = strchr(p, '\\');
+	return slash == NULL;
+}
+
+static bool gb_npfs_normalize_dir_path(HANDLE root_h, const char *nt_raw,
+				       bool want_dir, bool want_nondir,
+				       char *out_norm, size_t out_norm_sz,
+				       char *out_nt, size_t out_nt_sz)
+{
+	char sub_buf[GLASSBONE_MAX_WIN_PATH];
+	size_t len, i;
+
+	if (!nt_raw || want_nondir)
+		return false;
+
+	if (root_h != NULL) {
+		PVOID obj = NULL;
+		struct gb_file *rf;
+		const char *parent_sub, *rel = nt_raw;
+
+		if (!NT_SUCCESS(gb_ob_reference_by_handle(root_h, gb_io_file_object_type,
+							  &obj, NULL)))
+			return false;
+		rf = obj;
+		if (rf->dev_kind != GB_FILE_DEV_NPFS_DIR || !rf->nt_name) {
+			gb_ob_dereference(obj);
+			return false;
+		}
+		parent_sub = gb_npfs_strip_prefix(rf->nt_name);
+		if (!parent_sub || !parent_sub[0]) {
+			gb_ob_dereference(obj);
+			return false;
+		}
+		while (*rel == '\\' || *rel == '/')
+			rel++;
+		if (*rel)
+			snprintf(sub_buf, sizeof(sub_buf), "%s\\%s", parent_sub, rel);
+		else
+			strscpy(sub_buf, parent_sub, sizeof(sub_buf));
+		gb_ob_dereference(obj);
+	} else {
+		const char *sub = gb_npfs_strip_prefix(nt_raw);
+
+		if (!sub)
+			return false;
+		while (*sub == '\\' || *sub == '/')
+			sub++;
+		strscpy(sub_buf, sub, sizeof(sub_buf));
+	}
+
+	for (i = 0; sub_buf[i]; i++) {
+		if (sub_buf[i] == '/')
+			sub_buf[i] = '\\';
+	}
+	len = strlen(sub_buf);
+	while (len > 0 && sub_buf[len - 1] == '\\')
+		sub_buf[--len] = '\0';
+	/* Never intercept bare \Device\NamedPipe root (handled for pipe IPC/FSCTL_PIPE_WAIT). */
+	if (len == 0)
+		return false;
+	if (!want_dir && !gb_npfs_is_session_dir_subpath(sub_buf))
+		return false;
+
+	snprintf(out_nt, out_nt_sz, "\\Device\\NamedPipe\\%s", sub_buf);
+	snprintf(out_norm, out_norm_sz, "\\device\\namedpipe\\%s", sub_buf);
+	for (i = 0; out_norm[i]; i++)
+		out_norm[i] = (char)tolower((unsigned char)out_norm[i]);
+	return true;
+}
+
+static NTSTATUS gb_npfs_dir_open_or_create(const char *norm_path, ULONG create_disp,
+					   u64 *out_info)
+{
+	struct gb_npfs_dir_ent *e;
+	bool existed = false;
+
+	mutex_lock(&gb_npfs_dir_lock);
+	list_for_each_entry(e, &gb_npfs_dirs, node) {
+		if (strcmp(e->norm_path, norm_path) == 0) {
+			existed = true;
+			break;
+		}
+	}
+	if (existed) {
+		mutex_unlock(&gb_npfs_dir_lock);
+		if (create_disp == GB_FILE_CREATE)
+			return STATUS_OBJECT_NAME_COLLISION;
+		if (out_info) {
+			if (create_disp == GB_FILE_SUPERSEDE)
+				*out_info = GB_FILE_SUPERSEDED;
+			else if (create_disp == GB_FILE_OVERWRITE ||
+				 create_disp == GB_FILE_OVERWRITE_IF)
+				*out_info = GB_FILE_OVERWRITTEN;
+			else
+				*out_info = GB_FILE_OPENED;
+		}
+		return STATUS_SUCCESS;
+	}
+	if (create_disp == GB_FILE_OPEN || create_disp == GB_FILE_OVERWRITE) {
+		mutex_unlock(&gb_npfs_dir_lock);
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e) {
+		mutex_unlock(&gb_npfs_dir_lock);
+		return STATUS_NO_MEMORY;
+	}
+	e->norm_path = kstrdup(norm_path, GFP_KERNEL);
+	if (!e->norm_path) {
+		kfree(e);
+		mutex_unlock(&gb_npfs_dir_lock);
+		return STATUS_NO_MEMORY;
+	}
+	list_add_tail(&e->node, &gb_npfs_dirs);
+	mutex_unlock(&gb_npfs_dir_lock);
+	if (out_info)
+		*out_info = GB_FILE_CREATED;
+	return STATUS_SUCCESS;
+}
+
+static void gb_npfs_dir_remove_nt(const char *nt_name)
+{
+	char norm[GLASSBONE_MAX_WIN_PATH];
+	struct gb_npfs_dir_ent *e, *tmp;
+	size_t i;
+
+	if (!nt_name || !nt_name[0])
+		return;
+	strscpy(norm, nt_name, sizeof(norm));
+	for (i = 0; norm[i]; i++)
+		norm[i] = (char)tolower((unsigned char)norm[i]);
+	mutex_lock(&gb_npfs_dir_lock);
+	list_for_each_entry_safe(e, tmp, &gb_npfs_dirs, node) {
+		if (strcmp(e->norm_path, norm) == 0) {
+			list_del(&e->node);
+			kfree(e->norm_path);
+			kfree(e);
+			break;
+		}
+	}
+	mutex_unlock(&gb_npfs_dir_lock);
+}
+
+static void gb_npfs_dir_cleanup_all(void)
+{
+	struct gb_npfs_dir_ent *e, *tmp;
+
+	mutex_lock(&gb_npfs_dir_lock);
+	list_for_each_entry_safe(e, tmp, &gb_npfs_dirs, node) {
+		list_del(&e->node);
+		kfree(e->norm_path);
+		kfree(e);
+	}
+	mutex_unlock(&gb_npfs_dir_lock);
+}
+
 /* ---- Object Manager Close / Delete ---- */
 
 static void gb_file_free_dir_cache(struct gb_file *f)
@@ -966,6 +1178,9 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	}
 	if (handle_count <= 1 && f->delete_on_close && !f->is_volume && f->linux_path)
 		(void)gb_vfs_unlink_or_rmdir(f->linux_path);
+	if (handle_count <= 1 && f->delete_on_close &&
+	    f->dev_kind == GB_FILE_DEV_NPFS_DIR && f->nt_name)
+		gb_npfs_dir_remove_nt(f->nt_name);
 }
 
 static void gb_file_delete(PVOID obj)
@@ -1239,6 +1454,8 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		u8 dk = GB_FILE_DEV_NONE;
 		PVOID parent_obj = NULL;
 		struct gb_audio_handle *audio_parent = NULL;
+		const char *dev_nt_name = nt_raw;
+		u64 dev_info = GB_FILE_OPENED;
 
 		if (!root_h) {
 			if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
@@ -1266,6 +1483,16 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 					parent_obj = NULL;
 				}
 			}
+		}
+		if (dk == GB_FILE_DEV_NONE &&
+		    gb_npfs_normalize_dir_path(root_h, nt_raw, want_dir, want_nondir,
+					       raw_linux, GLASSBONE_MAX_WIN_PATH,
+					       nt_full, GLASSBONE_MAX_WIN_PATH)) {
+			st = gb_npfs_dir_open_or_create(raw_linux, create_disp, &dev_info);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			dev_nt_name = nt_full;
+			dk = GB_FILE_DEV_NPFS_DIR;
 		}
 		if (dk != GB_FILE_DEV_NONE) {
 			size_t body_size = sizeof(*f);
@@ -1301,7 +1528,11 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			f->fo.event.Header.WaitListHead.Flink = &f->fo.event.Header.WaitListHead;
 			f->fo.event.Header.WaitListHead.Blink = &f->fo.event.Header.WaitListHead;
 			f->dev_kind = dk;
-			f->nt_name = kstrdup(nt_raw, GFP_KERNEL);
+			f->is_dir = (dk == GB_FILE_DEV_NPFS_DIR);
+			f->delete_on_close = (dk == GB_FILE_DEV_NPFS_DIR) &&
+					     ((create_opts & GB_FILE_DELETE_ON_CLOSE) != 0);
+			f->fo.delete_pending = f->delete_on_close ? 1 : 0;
+			f->nt_name = kstrdup(dev_nt_name, GFP_KERNEL);
 			if (f->nt_name) {
 				size_t n = strlen(f->nt_name), j;
 
@@ -1371,7 +1602,7 @@ device_fail:
 				goto out_free;
 			*out_handle = h;
 			if (out_info)
-				*out_info = GB_FILE_OPENED;
+				*out_info = dev_info;
 			st = STATUS_SUCCESS;
 			goto out_free;
 		}
@@ -1615,6 +1846,38 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 				memcpy(buf + 4, f->nt_name_w, name_bytes);
 			*out_written = need;
 			return STATUS_SUCCESS;
+		}
+		if (f->dev_kind == GB_FILE_DEV_NPFS_DIR) {
+			if (info_class == 4) { /* FileBasicInformation (40B) */
+				if (len < 40)
+					return STATUS_INFO_LENGTH_MISMATCH;
+				memset(buf, 0, 40);
+				*(u64 *)(buf + 0) = GB_EPOCH_DIFF_100NS;
+				*(u64 *)(buf + 8) = GB_EPOCH_DIFF_100NS;
+				*(u64 *)(buf + 16) = GB_EPOCH_DIFF_100NS;
+				*(u64 *)(buf + 24) = GB_EPOCH_DIFF_100NS;
+				*(u32 *)(buf + 32) = GB_FILE_ATTR_DIRECTORY;
+				*out_written = 40;
+				return STATUS_SUCCESS;
+			}
+			if (info_class == 5) { /* FileStandardInformation (24B) */
+				if (len < 24)
+					return STATUS_INFO_LENGTH_MISMATCH;
+				memset(buf, 0, 24);
+				*(u32 *)(buf + 16) = 1U; /* NumberOfLinks */
+				buf[20] = f->delete_on_close ? 1 : 0;
+				buf[21] = 1; /* Directory */
+				*out_written = 24;
+				return STATUS_SUCCESS;
+			}
+			if (info_class == 35) { /* FileAttributeTagInformation (8B) */
+				if (len < 8)
+					return STATUS_INFO_LENGTH_MISMATCH;
+				*(u32 *)(buf + 0) = GB_FILE_ATTR_DIRECTORY;
+				*(u32 *)(buf + 4) = 0U;
+				*out_written = 8;
+				return STATUS_SUCCESS;
+			}
 		}
 		return GB_STATUS_INVALID_DEV_REQ;
 	}
@@ -4740,6 +5003,7 @@ int gb_file_init(void)
 
 void gb_file_exit(void)
 {
+	gb_npfs_dir_cleanup_all();
 	gb_cmnotify_exit();
 	gb_afd_exit();
 	gb_io_file_object_type = NULL;
