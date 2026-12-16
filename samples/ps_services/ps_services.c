@@ -404,6 +404,55 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 			      "ProcessQuotaLimits returns 88-byte QUOTA_LIMITS_EX");
 		}
 
+		/* ProcessIoCounters (2), ProcessVmCounters (3), ProcessCycleTime (38), ProcessGroupInformation (47) */
+		{
+			uint64_t io[6], vm[14], cyc[2];
+			uint16_t grp[2] = { 0xFFFFU, 0xFFFFU };
+			uint32_t rlen = 0;
+
+			memset(io, 0, sizeof(io));
+			CHECK(svc_call(query, read, 2, (uintptr_t)io, 40, (uintptr_t)&rlen, 0) ==
+			      STATUS_INFO_LENGTH_MISMATCH,
+			      "ProcessIoCounters rejects invalid length 40");
+			CHECK(svc_call(query, write, 2, (uintptr_t)io, 48, (uintptr_t)&rlen, 0) ==
+			      STATUS_ACCESS_DENIED,
+			      "ProcessIoCounters rejects write-only handle");
+			CHECK(svc_call(query, read, 2, (uintptr_t)io, 48, (uintptr_t)&rlen, 0) == 0 &&
+			      rlen == 48,
+			      "ProcessIoCounters returns 48-byte IO_COUNTERS");
+
+			memset(vm, 0, sizeof(vm));
+			CHECK(svc_call(query, read, 3, (uintptr_t)vm, 80, (uintptr_t)&rlen, 0) ==
+			      STATUS_INFO_LENGTH_MISMATCH,
+			      "ProcessVmCounters rejects invalid length 80");
+			CHECK(svc_call(query, read, 3, (uintptr_t)vm, 88, (uintptr_t)&rlen, 0) == 0 &&
+			      rlen == 88 && vm[1] > 0 && vm[4] > 0,
+			      "ProcessVmCounters returns 88-byte VM_COUNTERS with live mm stats");
+			CHECK(svc_call(query, read, 3, (uintptr_t)vm, 96, (uintptr_t)&rlen, 0) == 0 &&
+			      rlen == 96 && vm[11] > 0,
+			      "ProcessVmCounters returns 96-byte VM_COUNTERS_EX");
+			CHECK(svc_call(query, read, 3, (uintptr_t)vm, 112, (uintptr_t)&rlen, 0) == 0 &&
+			      rlen == 112 && vm[12] > 0,
+			      "ProcessVmCounters returns 112-byte VM_COUNTERS_EX2");
+
+			memset(cyc, 0, sizeof(cyc));
+			CHECK(svc_call(query, read, 38, (uintptr_t)cyc, 8, (uintptr_t)&rlen, 0) ==
+			      STATUS_INFO_LENGTH_MISMATCH,
+			      "ProcessCycleTime rejects invalid length 8");
+			CHECK(svc_call(query, read, 38, (uintptr_t)cyc, 16, (uintptr_t)&rlen, 0) == 0 &&
+			      rlen == 16,
+			      "ProcessCycleTime returns 16-byte PROCESS_CYCLE_TIME_INFORMATION");
+
+			rlen = 0;
+			CHECK(svc_call(query, read, 47, (uintptr_t)grp, 0, (uintptr_t)&rlen, 0) ==
+			      (int32_t)0xC0000023 && rlen == 2,
+			      "ProcessGroupInformation returns STATUS_BUFFER_TOO_SMALL with ret=2");
+			rlen = 0;
+			CHECK(svc_call(query, read, 47, (uintptr_t)grp, sizeof(grp), (uintptr_t)&rlen,
+				       0) == 0 && rlen == 2 && grp[0] == 0,
+			      "ProcessGroupInformation returns group 0 (ret=2)");
+		}
+
 		/* ProcessSignaturePolicy (8) and ProcessImageLoadPolicy (9) */
 		{
 			static const uint32_t policies[2] = { 8U, 9U };

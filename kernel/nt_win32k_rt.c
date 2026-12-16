@@ -1089,6 +1089,58 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 						    task_tgid_vnr(current), ascii);
 			}
 		}
+		if (req->ssn == 0x106fU &&
+		    req->args[3] >= 0x10000ULL && req->args[3] < TASK_SIZE_MAX) {
+			struct {
+				u32 length;
+				u32 max_len_and_ansi;
+				u64 buffer;
+			} lstr;
+
+			if (copy_from_user(&lstr, (const void __user *)(uintptr_t)req->args[3],
+					   sizeof(lstr)) == 0 &&
+			    lstr.length > 0 && lstr.length <= 512U &&
+			    lstr.buffer >= 0x10000ULL && lstr.buffer < TASK_SIZE_MAX) {
+				char ascii[121];
+				u32 c = 0, i;
+
+				if (!(lstr.max_len_and_ansi & 0x80000000U)) {
+					WCHAR wbuf[120];
+
+					c = min_t(u32, lstr.length / (u32)sizeof(WCHAR), 120U);
+					if (c > 0 &&
+					    copy_from_user(wbuf,
+							   (const void __user *)(uintptr_t)lstr.buffer,
+							   c * sizeof(WCHAR)) == 0) {
+						for (i = 0; i < c; i++)
+							ascii[i] = (wbuf[i] >= 0x20U &&
+								    wbuf[i] < 0x7fU)
+								   ? (char)wbuf[i] : '.';
+						ascii[c] = '\0';
+						pr_info("glassbone[w32win]: pid=%d style=0x%x text=\"%s\"\n",
+							task_tgid_vnr(current),
+							(u32)req->args[4], ascii);
+					}
+				} else {
+					u8 abuf[120];
+
+					c = min_t(u32, lstr.length, 120U);
+					if (c > 0 &&
+					    copy_from_user(abuf,
+							   (const void __user *)(uintptr_t)lstr.buffer,
+							   c) == 0) {
+						for (i = 0; i < c; i++)
+							ascii[i] = (abuf[i] >= 0x20U &&
+								    abuf[i] < 0x7fU)
+								   ? (char)abuf[i] : '.';
+						ascii[c] = '\0';
+						pr_info("glassbone[w32win]: pid=%d style=0x%x text=\"%s\"\n",
+							task_tgid_vnr(current),
+							(u32)req->args[4], ascii);
+					}
+				}
+			}
+		}
 	}
 	if (req->cb_buf_ptr && req->cb_buf_cap > 0 && current->mm) {
 		PETHREAD thr = gb_ps_current_thread();

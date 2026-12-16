@@ -15,6 +15,7 @@
 #include <linux/mm.h>
 #include <linux/highmem.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/cpumask.h>
 #include <linux/string.h>
@@ -66,6 +67,8 @@
 /* ProcessInformationClass values */
 #define GB_PROC_INFO_BASIC               0U
 #define GB_PROC_INFO_QUOTA_LIMITS        1U
+#define GB_PROC_INFO_IO_COUNTERS         2U
+#define GB_PROC_INFO_VM_COUNTERS         3U
 #define GB_PROC_INFO_TIMES               4U
 #define GB_PROC_INFO_BASE_PRIORITY       5U
 #define GB_PROC_INFO_DEBUG_PORT          7U
@@ -90,9 +93,11 @@
 #define GB_PROC_INFO_TLS                 35U
 #define GB_PROC_INFO_COOKIE              36U
 #define GB_PROC_INFO_IMAGE_INFO          37U
+#define GB_PROC_INFO_CYCLE_TIME          38U
 #define GB_PROC_INFO_PAGE_PRIORITY       39U
 #define GB_PROC_INFO_INSTRUMENTATION_CB  40U
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
+#define GB_PROC_INFO_GROUP_INFORMATION   47U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_MITIGATION_POLICY   52U
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
@@ -1194,6 +1199,146 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		ql.working_set_limit = ~0ULL;
 		ql.flags = 0xAU; /* QUOTA_LIMITS_HARDWS_MIN_DISABLE | HARDWS_MAX_DISABLE */
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &ql, buf_len);
+		break;
+	}
+	case GB_PROC_INFO_IO_COUNTERS: {
+		/* IO_COUNTERS (48 bytes on x64) */
+		struct {
+			u64 read_ops;
+			u64 write_ops;
+			u64 other_ops;
+			u64 read_bytes;
+			u64 write_bytes;
+			u64 other_bytes;
+		} io;
+		struct task_struct *task;
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (buf_len != sizeof(io)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&io, 0, sizeof(io));
+		task = gb_ps_get_task(proc);
+		if (task) {
+#ifdef CONFIG_TASK_IO_ACCOUNTING
+			io.read_ops = READ_ONCE(task->ioac.syscr);
+			io.write_ops = READ_ONCE(task->ioac.syscw);
+			io.read_bytes = READ_ONCE(task->ioac.rchar);
+			io.write_bytes = READ_ONCE(task->ioac.wchar);
+#endif
+			put_task_struct(task);
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &io, sizeof(io));
+		break;
+	}
+	case GB_PROC_INFO_VM_COUNTERS: {
+		/* VM_COUNTERS (88), VM_COUNTERS_EX (96), VM_COUNTERS_EX2 (112) on x64 */
+		struct {
+			u64 peak_virtual_size;
+			u64 virtual_size;
+			u32 page_fault_count;
+			u32 _pad;
+			u64 peak_working_set_size;
+			u64 working_set_size;
+			u64 quota_peak_paged_pool;
+			u64 quota_paged_pool;
+			u64 quota_peak_non_paged_pool;
+			u64 quota_non_paged_pool;
+			u64 pagefile_usage;
+			u64 peak_pagefile_usage;
+			u64 private_usage;             /* +0x58 (VM_COUNTERS_EX) */
+			u64 private_working_set_size;  /* +0x60 (VM_COUNTERS_EX2) */
+			u64 shared_commit_usage;       /* +0x68 (VM_COUNTERS_EX2) */
+		} vm;
+		struct task_struct *task;
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (buf_len != 88U && buf_len != 96U && buf_len != sizeof(vm)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&vm, 0, sizeof(vm));
+		task = gb_ps_get_task(proc);
+		if (task) {
+			struct mm_struct *mm = get_task_mm(task);
+
+			vm.page_fault_count = (u32)(READ_ONCE(task->min_flt) +
+						    READ_ONCE(task->maj_flt));
+			if (mm) {
+				u64 rss = (u64)get_mm_rss(mm) * (u64)PAGE_SIZE;
+				u64 peak_rss = (u64)READ_ONCE(mm->hiwater_rss) * (u64)PAGE_SIZE;
+				u64 vsize = (u64)READ_ONCE(mm->total_vm) * (u64)PAGE_SIZE;
+				u64 peak_vsize = (u64)READ_ONCE(mm->hiwater_vm) * (u64)PAGE_SIZE;
+
+				vm.working_set_size = rss;
+				vm.peak_working_set_size = max(rss, peak_rss);
+				vm.virtual_size = vsize;
+				vm.peak_virtual_size = max(vsize, peak_vsize);
+				vm.pagefile_usage = rss;
+				vm.peak_pagefile_usage = vm.peak_working_set_size;
+				vm.private_usage = rss;
+				vm.private_working_set_size = rss;
+				mmput(mm);
+			}
+			put_task_struct(task);
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &vm, buf_len);
+		break;
+	}
+	case GB_PROC_INFO_CYCLE_TIME: {
+		/* PROCESS_CYCLE_TIME_INFORMATION (16 bytes) */
+		struct {
+			u64 accumulated_cycles;
+			u64 current_cycle_count;
+		} cyc;
+		struct task_struct *task;
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (buf_len != sizeof(cyc)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&cyc, 0, sizeof(cyc));
+		task = gb_ps_get_task(proc);
+		if (task) {
+			u64 ns = READ_ONCE(task->utime) + READ_ONCE(task->stime);
+
+			cyc.accumulated_cycles = ns * 2ULL;
+			put_task_struct(task);
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &cyc, sizeof(cyc));
+		break;
+	}
+	case GB_PROC_INFO_GROUP_INFORMATION: {
+		u16 group = 0;
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		st = gb_ps_write_u32_user(ret_ptr, sizeof(group));
+		if (!NT_SUCCESS(st))
+			break;
+		if (buf_len < sizeof(group)) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		if (!buf_ptr) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		st = copy_to_user((void __user *)(uintptr_t)buf_ptr, &group, sizeof(group)) ?
+		     STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 		break;
 	}
 	case GB_PROC_INFO_BASIC: {
