@@ -14,13 +14,17 @@
  * Build: cc -O2 -Wall -Wextra -I../../include -o alpc_services alpc_services.c
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,13 +32,18 @@
 #include "glassbone_uapi.h"
 
 #define STATUS_SUCCESS              0
+#define STATUS_ACCESS_VIOLATION     ((int32_t)0xC0000005)
+#define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
 #define STATUS_PORT_DISCONNECTED    ((int32_t)0xC0000037)
+#define STATUS_INVALID_SID          ((int32_t)0xC0000078)
 #define STATUS_REPLY_MISMATCH       ((int32_t)0xC000021F)
 #define STATUS_NO_TOKEN             ((int32_t)0xC000007C)
 #define STATUS_BAD_IMPERSONATION_LEVEL ((int32_t)0xc00000a5)
+#define STATUS_SERVER_SID_MISMATCH  ((int32_t)0xC00002A0)
 #define STATUS_TIMEOUT              ((int32_t)0x00000102)
 #define PTR(p) ((uint64_t)(uintptr_t)(p))
+#define HANDLE_SENTINEL             0x3333333333333333ULL
 
 #define ALPC_MSGFLG_SYNC_REQUEST    0x00020000U
 #define ALPC_ATTR_VIEW              0x40000000U
@@ -162,16 +171,23 @@ static int32_t svc_lookup(const char *name)
 	return req.service;
 }
 
-static int32_t svc_call11(int32_t id, const uint64_t a[11])
+static int32_t svc_call_n(int32_t id, const uint64_t *a, size_t nargs)
 {
 	struct gb_service_call req;
 
+	if (nargs > GB_SERVICE_MAX_ARGS)
+		return (int32_t)0xC000000D;
 	memset(&req, 0, sizeof(req));
 	req.service = (uint32_t)id;
-	memcpy(req.args, a, 11 * sizeof(uint64_t));
+	memcpy(req.args, a, nargs * sizeof(uint64_t));
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
 		return (int32_t)0xC0000001;
 	return req.nt_status;
+}
+
+static int32_t svc_call11(int32_t id, const uint64_t a[11])
+{
+	return svc_call_n(id, a, 11);
 }
 
 static void close_handle(uint64_t h)
@@ -272,14 +288,959 @@ static int ustr_eq(const struct ustr *u, const char *s)
 	return 1;
 }
 
+static int write_all_fd(int fd, const void *buf, size_t n)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+
+	while (n > 0) {
+		ssize_t w = write(fd, p, n);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += (size_t)w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
+static int read_all_fd(int fd, void *buf, size_t n)
+{
+	uint8_t *p = (uint8_t *)buf;
+
+	while (n > 0) {
+		ssize_t r = read(fd, p, n);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (r == 0)
+			return -1;
+		p += (size_t)r;
+		n -= (size_t)r;
+	}
+	return 0;
+}
+
+struct sid_child_counts {
+	int pass;
+	int fail;
+};
+
+static void collect_sid_child(pid_t pid, int pipe_rd)
+{
+	struct sid_child_counts cc = { 0, 0 };
+	int st = 0, waited = 0, got = 0;
+
+	while (waited < 8000) {
+		pid_t r = waitpid(pid, &st, WNOHANG);
+
+		if (r == pid)
+			break;
+		if (r < 0 && errno != EINTR)
+			break;
+		usleep(5000);
+		waited += 5;
+	}
+	if (waited >= 8000) {
+		(void)kill(pid, SIGKILL);
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
+	}
+	if (read_all_fd(pipe_rd, &cc, sizeof(cc)) == 0) {
+		g_pass += cc.pass;
+		g_fail += cc.fail;
+		got = 1;
+	}
+	close(pipe_rd);
+	CHECK(got && waited < 8000 && WIFEXITED(st) &&
+	      (WEXITSTATUS(st) == 0 || (cc.fail > 0 && WEXITSTATUS(st) == 1)),
+	      "SID test child exited without crash or timeout");
+}
+
+static int32_t create_sid_token(uint32_t token_type, const uint8_t *user_sid, uint64_t *out_tok)
+{
+	static const uint8_t sid_group[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+	struct {
+		uint64_t sid;
+		uint32_t attrs;
+		uint32_t pad;
+	} user = { PTR(user_sid), 0, 0 };
+	struct {
+		uint32_t count;
+		uint32_t pad;
+		struct {
+			uint64_t sid;
+			uint32_t attrs;
+			uint32_t pad;
+		} g[1];
+	} groups;
+	struct __attribute__((packed)) {
+		uint32_t count;
+		uint64_t luid;
+		uint32_t attrs;
+	} privs = { 1, 23ULL, 3U };
+	uint64_t auth_id = 0x6677ULL, owner = PTR(user_sid), pgroup = PTR(sid_group);
+	int64_t expires = INT64_MAX;
+	uint8_t source[16];
+	uint64_t a[13];
+	int32_t s_create_tok = svc_lookup("NtCreateToken");
+
+	*out_tok = 0;
+	if (s_create_tok < 0)
+		return (int32_t)0xC0000001;
+	memset(&groups, 0, sizeof(groups));
+	groups.count = 1;
+	groups.g[0].sid = PTR(sid_group);
+	groups.g[0].attrs = 7U;
+	memset(source, 0, sizeof(source));
+	memcpy(source, "GBALPCS ", 8);
+
+	memset(a, 0, sizeof(a));
+	a[0] = PTR(out_tok);
+	a[1] = 0x000F01FFU;
+	a[3] = token_type;
+	a[4] = PTR(&auth_id);
+	a[5] = PTR(&expires);
+	a[6] = PTR(&user);
+	a[7] = PTR(&groups);
+	a[8] = PTR(&privs);
+	a[9] = PTR(&owner);
+	a[10] = PTR(&pgroup);
+	a[12] = PTR(source);
+	return svc_call_n(s_create_tok, a, 13);
+}
+
+static int32_t set_proc_primary_sid(const uint8_t *user_sid)
+{
+	struct gb_handle_op op;
+	uint64_t tok = 0;
+	int32_t st = create_sid_token(1U, user_sid, &tok);
+
+	if (st != STATUS_SUCCESS || !tok)
+		return st ? st : (int32_t)0xC0000001;
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_SET_PROCESS_TOKEN;
+	op.handle = tok;
+	st = (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0) ? op.nt_status : (int32_t)0xC0000001;
+	close_handle(tok);
+	return st;
+}
+
+static int32_t set_thread_imp_sid(const uint8_t *user_sid)
+{
+	int32_t s_set_thrd = svc_lookup("NtSetInformationThread");
+	uint64_t tok = 0, a[11];
+	int32_t st;
+
+	if (s_set_thrd < 0)
+		return (int32_t)0xC0000001;
+	if (!user_sid) {
+		uint64_t z = 0;
+
+		memset(a, 0, sizeof(a));
+		a[0] = (uint64_t)-2LL;
+		a[1] = 5U;
+		a[2] = PTR(&z);
+		a[3] = sizeof(z);
+		return svc_call11(s_set_thrd, a);
+	}
+	st = create_sid_token(2U, user_sid, &tok);
+	if (st != STATUS_SUCCESS || !tok)
+		return st ? st : (int32_t)0xC0000001;
+	memset(a, 0, sizeof(a));
+	a[0] = (uint64_t)-2LL;
+	a[1] = 5U;
+	a[2] = PTR(&tok);
+	a[3] = sizeof(tok);
+	st = svc_call11(s_set_thrd, a);
+	close_handle(tok);
+	return st;
+}
+
+struct alpc_sid_srv_ctx {
+	int32_t s_swr;
+	int32_t s_accept;
+	uint64_t listen_h;
+	_Atomic int stop;
+	_Atomic int accepted;
+	uint64_t comms[32];
+	size_t comm_n;
+};
+
+static void *alpc_sid_srv_thread(void *arg)
+{
+	struct alpc_sid_srv_ctx *s = (struct alpc_sid_srv_ctx *)arg;
+	uint8_t rbuf[256];
+
+	while (!atomic_load(&s->stop)) {
+		uint64_t rlen = sizeof(rbuf);
+		int64_t to = -1000000LL; /* 100 ms */
+		uint64_t swa[11];
+		int32_t st;
+
+		memset(rbuf, 0, sizeof(rbuf));
+		memset(swa, 0, sizeof(swa));
+		swa[0] = s->listen_h;
+		swa[4] = PTR(rbuf);
+		swa[5] = PTR(&rlen);
+		swa[7] = PTR(&to);
+		st = svc_call11(s->s_swr, swa);
+		if (st == STATUS_TIMEOUT)
+			continue;
+		if (st != STATUS_SUCCESS)
+			break;
+		{
+			struct port_msg *rm = (struct port_msg *)rbuf;
+
+			if ((rm->type & 0xFFU) == 10U) {
+				uint64_t ch = 0, aa[11];
+
+				memcpy(rbuf + sizeof(*rm), "ALPC-SID-ACK", 13);
+				rm->data_len = 13;
+				rm->total_len = (uint16_t)(sizeof(*rm) + 13);
+				memset(aa, 0, sizeof(aa));
+				aa[0] = PTR(&ch);
+				aa[1] = s->listen_h;
+				aa[5] = 0x55AA1122ULL;
+				aa[6] = PTR(rbuf);
+				aa[8] = 1;
+				if (svc_call11(s->s_accept, aa) == STATUS_SUCCESS && ch) {
+					atomic_fetch_add(&s->accepted, 1);
+					if (s->comm_n < 32)
+						s->comms[s->comm_n++] = ch;
+					else
+						close_handle(ch);
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+static void test_alpc_server_sid(int32_t s_create, int32_t s_conn, int32_t s_conn_ex,
+				 int32_t s_accept, int32_t s_swr, int32_t s_set_info,
+				 int32_t s_iocp_create, int32_t s_iocp_rm)
+{
+	static const uint8_t sid_system[12] = {
+		1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0
+	};
+	static const uint8_t sid_srv[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 98, 0, 0, 0, 0x01, 0x04, 0, 0
+	};
+	static const uint8_t sid_imp[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 98, 0, 0, 0, 0x02, 0x08, 0, 0
+	};
+	static const uint8_t sid_cli[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 98, 0, 0, 0, 0x03, 0x0C, 0, 0
+	};
+	static const uint8_t sid_other[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 98, 0, 0, 0, 0x04, 0x10, 0, 0
+	};
+	static const uint8_t sid_prefix[12] = {
+		1, 1, 0, 0, 0, 0, 0, 5, 98, 0, 0, 0
+	};
+	static const uint8_t sid_extended[20] = {
+		1, 3, 0, 0, 0, 0, 0, 5, 98, 0, 0, 0, 0x01, 0x04, 0, 0, 0, 0, 0, 0
+	};
+	static const uint8_t sid_zero_sub[8] = {
+		1, 0, 0, 0, 0, 0, 0, 5
+	};
+	int32_t s_dup = svc_lookup("NtDuplicateObject");
+	int32_t s_disc = svc_lookup("NtAlpcDisconnectPort");
+	int32_t s_open_p = svc_lookup("NtOpenProcess");
+
+	CHECK(s_conn_ex >= 0 && s_dup >= 0 && s_disc >= 0 && s_open_p >= 0,
+	      "lookup NtAlpcConnectPortEx / NtDuplicateObject / NtAlpcDisconnectPort / NtOpenProcess");
+
+	/* A. Built-in kernel \PowerPort verifies against real System primary identity (S-1-5-18) */
+	{
+		uint16_t w[64];
+		struct ustr us;
+		uint64_t ph = HANDLE_SENTINEL;
+		uint8_t bad_rev[12] = { 2, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
+		uint8_t bad_cnt[68];
+		uint8_t *noacc;
+
+		make_ustr(&us, w, "\\PowerPort");
+		memset(bad_cnt, 0, sizeof(bad_cnt));
+		bad_cnt[0] = 1;
+		bad_cnt[1] = 16;
+		bad_cnt[7] = 5;
+
+		{
+			uint64_t a[11] = { PTR(&ph), PTR(&us), 0, 0, 0, PTR(sid_system) };
+
+			CHECK(svc_call11(s_conn, a) == STATUS_SUCCESS &&
+			      ph != HANDLE_SENTINEL && ph != 0,
+			      "NtAlpcConnectPort(\\PowerPort, S-1-5-18) matches System primary");
+			if (ph != HANDLE_SENTINEL && ph != 0)
+				close_handle(ph);
+		}
+		{
+			uint64_t a[11] = { PTR(&ph), PTR(&us), 0, 0, 0, PTR(sid_other) };
+
+			ph = HANDLE_SENTINEL;
+			CHECK(svc_call11(s_conn, a) == STATUS_SERVER_SID_MISMATCH &&
+			      ph == HANDLE_SENTINEL,
+			      "NtAlpcConnectPort(\\PowerPort, non-System SID) -> STATUS_SERVER_SID_MISMATCH");
+		}
+		{
+			uint64_t a[11] = { PTR(&ph), PTR(&us), 0, 0, 0, PTR(bad_rev) };
+
+			ph = HANDLE_SENTINEL;
+			CHECK(svc_call11(s_conn, a) == STATUS_INVALID_SID &&
+			      ph == HANDLE_SENTINEL,
+			      "NtAlpcConnectPort(\\PowerPort, bad revision) -> STATUS_INVALID_SID");
+		}
+		{
+			uint64_t a[11] = { PTR(&ph), PTR(&us), 0, 0, 0, PTR(bad_cnt) };
+
+			ph = HANDLE_SENTINEL;
+			CHECK(svc_call11(s_conn, a) == STATUS_INVALID_SID &&
+			      ph == HANDLE_SENTINEL,
+			      "NtAlpcConnectPort(\\PowerPort, SubAuthorityCount=16) -> STATUS_INVALID_SID");
+		}
+		noacc = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (noacc != MAP_FAILED) {
+			uint64_t a1[11] = { PTR(&ph), PTR(&us), 0, 0, 0, PTR(noacc) };
+			uint64_t a2[11] = { PTR(&ph), PTR(&us), 0, 0, 0, 0xFFFF800000000000ULL };
+
+			ph = HANDLE_SENTINEL;
+			CHECK(svc_call11(s_conn, a1) == STATUS_ACCESS_VIOLATION &&
+			      ph == HANDLE_SENTINEL,
+			      "NtAlpcConnectPort(\\PowerPort, PROT_NONE SID) -> STATUS_ACCESS_VIOLATION");
+			ph = HANDLE_SENTINEL;
+			CHECK(svc_call11(s_conn, a2) == STATUS_ACCESS_VIOLATION &&
+			      ph == HANDLE_SENTINEL,
+			      "NtAlpcConnectPort(\\PowerPort, kernel ptr SID) -> STATUS_ACCESS_VIOLATION");
+			munmap(noacc, 4096);
+		}
+	}
+
+	/* B. User-mode ALPC server with distinct primary SID + IOCP stray check + ConnectPortEx + dup */
+	{
+		char pname[96];
+		uint16_t wname[128];
+		struct ustr u_name;
+		struct oattr conn_oa;
+		int srv_ready[2], srv_cmd[2], srv_cnt[2], cli_cnt[2];
+		pid_t spid, cpid;
+		uint8_t msg = 0;
+
+		snprintf(pname, sizeof(pname), "\\RPC Control\\k6c_sid_test_%d", (int)getpid());
+		make_ustr(&u_name, wname, pname);
+		memset(&conn_oa, 0, sizeof(conn_oa));
+		conn_oa.length = sizeof(conn_oa);
+		conn_oa.name = PTR(&u_name);
+
+		if (pipe(srv_ready) != 0 || pipe(srv_cmd) != 0 || pipe(srv_cnt) != 0 ||
+		    pipe(cli_cnt) != 0) {
+			CHECK(0, "create ALPC SID test pipes");
+			return;
+		}
+
+		fflush(stdout);
+		fflush(stderr);
+		spid = fork();
+		if (spid == 0) {
+			uint64_t listen_h = 0, dup_h = 0, iocp_h = 0;
+			struct alpc_sid_srv_ctx sctx;
+			pthread_t thr;
+			struct sid_child_counts cc;
+			uint8_t cmd = 0;
+			size_t i;
+
+			alarm(12);
+			close(srv_ready[0]);
+			close(srv_cmd[1]);
+			close(srv_cnt[0]);
+			close(cli_cnt[0]);
+			close(cli_cnt[1]);
+			g_pass = 0;
+			g_fail = 0;
+			g_fd = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
+			CHECK(g_fd >= 0, "ALPC SID server open /dev/glassbone");
+			if (g_fd < 0)
+				goto alpc_srv_exit;
+
+			CHECK(set_proc_primary_sid(sid_srv) == STATUS_SUCCESS,
+			      "ALPC server sets primary SID");
+			CHECK(set_thread_imp_sid(sid_imp) == STATUS_SUCCESS,
+			      "ALPC server impersonates distinct SID during port creation");
+			{
+				uint64_t ca[11] = { PTR(&listen_h), PTR(&conn_oa), 0 };
+
+				CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && listen_h,
+				      "ALPC server creates named connection port");
+			}
+			CHECK(set_thread_imp_sid(NULL) == STATUS_SUCCESS,
+			      "ALPC server reverts thread impersonation");
+
+			{
+				uint64_t ia[11] = { PTR(&iocp_h), 0x001F0003U, 0, 1, 0 };
+				uint64_t assoc[2] = { 0xBEEF51D0ULL, 0 };
+
+				CHECK(svc_call11(s_iocp_create, ia) == STATUS_SUCCESS && iocp_h,
+				      "ALPC server creates IoCompletion for stray-delivery check");
+				assoc[1] = iocp_h;
+				{
+					uint64_t sa[11] = { listen_h, 2, PTR(assoc), sizeof(assoc) };
+
+					CHECK(svc_call11(s_set_info, sa) == STATUS_SUCCESS,
+					      "ALPC server associates IoCompletion with listener");
+				}
+			}
+
+			msg = '1';
+			(void)write_all_fd(srv_ready[1], &msg, 1);
+
+			/* Phase 1: wait while client runs all negative cases, then poll IOCP & inbox */
+			if (read_all_fd(srv_cmd[0], &cmd, 1) == 0 && cmd == 'N') {
+				uint64_t ck = 0, ca_ctx = 0;
+				struct iosb io;
+				int64_t poll = 0;
+				uint8_t rbuf[128];
+				uint64_t rlen = sizeof(rbuf);
+				uint64_t ra[11] = { iocp_h, PTR(&ck), PTR(&ca_ctx),
+						    PTR(&io), PTR(&poll) };
+				uint64_t swa[11] = { listen_h, 0, 0, 0, PTR(rbuf),
+						     PTR(&rlen), 0, PTR(&poll) };
+				int clean = (svc_call11(s_iocp_rm, ra) == STATUS_TIMEOUT &&
+					     svc_call11(s_swr, swa) == STATUS_TIMEOUT);
+
+				CHECK(clean,
+				      "zero stray IOCP completions or inbox messages on ALPC SID rejections");
+				msg = clean ? '0' : 'E';
+				(void)write_all_fd(srv_ready[1], &msg, 1);
+			}
+
+			/* Phase 2: start accept thread for positive + ConnectPortEx + copyout tests */
+			memset(&sctx, 0, sizeof(sctx));
+			sctx.s_swr = s_swr;
+			sctx.s_accept = s_accept;
+			sctx.listen_h = listen_h;
+			atomic_init(&sctx.stop, 0);
+			atomic_init(&sctx.accepted, 0);
+			CHECK(pthread_create(&thr, NULL, alpc_sid_srv_thread, &sctx) == 0,
+			      "start ALPC SID server accept thread");
+			msg = 'A';
+			(void)write_all_fd(srv_ready[1], &msg, 1);
+
+			/* Phase 3: same-process port duplication + close original handle */
+			if (read_all_fd(srv_cmd[0], &cmd, 1) == 0 && cmd == 'D') {
+				uint64_t da[11] = { UINT64_MAX, listen_h, UINT64_MAX,
+						    PTR(&dup_h), 0, 0, 2U };
+
+				atomic_store(&sctx.stop, 1);
+				pthread_join(thr, NULL);
+				CHECK(svc_call11(s_dup, da) == STATUS_SUCCESS && dup_h,
+				      "ALPC server duplicates listener handle in owner process");
+				close_handle(listen_h);
+				listen_h = dup_h;
+				sctx.listen_h = listen_h;
+				atomic_store(&sctx.stop, 0);
+				atomic_store(&sctx.accepted, 0);
+				CHECK(pthread_create(&thr, NULL, alpc_sid_srv_thread, &sctx) == 0,
+				      "restart ALPC SID accept thread on duplicated handle");
+				msg = '2';
+				(void)write_all_fd(srv_ready[1], &msg, 1);
+
+				if (read_all_fd(srv_cmd[0], &cmd, 1) == 0 && cmd == 'Q') {
+					CHECK(atomic_load(&sctx.accepted) == 1,
+					      "duplicated ALPC listener accepted only the matching connect");
+				}
+			}
+
+			atomic_store(&sctx.stop, 1);
+			{
+				uint64_t da[11] = { listen_h };
+
+				(void)svc_call11(s_disc, da);
+			}
+			pthread_join(thr, NULL);
+			for (i = 0; i < sctx.comm_n; i++)
+				close_handle(sctx.comms[i]);
+			close_handle(listen_h);
+			close_handle(iocp_h);
+			close(g_fd);
+alpc_srv_exit:
+			cc.pass = g_pass;
+			cc.fail = g_fail;
+			(void)write_all_fd(srv_cnt[1], &cc, sizeof(cc));
+			close(srv_ready[1]);
+			close(srv_cmd[0]);
+			close(srv_cnt[1]);
+			_exit(g_fail ? 1 : 0);
+		}
+
+		close(srv_ready[1]);
+		close(srv_cmd[0]);
+		close(srv_cnt[1]);
+		CHECK(spid > 0 && read_all_fd(srv_ready[0], &msg, 1) == 0 && msg == '1',
+		      "ALPC SID server child ready");
+		if (spid <= 0 || msg != '1') {
+			close(srv_ready[0]);
+			close(srv_cmd[1]);
+			close(cli_cnt[0]);
+			close(cli_cnt[1]);
+			if (spid > 0)
+				collect_sid_child(spid, srv_cnt[0]);
+			else
+				close(srv_cnt[0]);
+			return;
+		}
+
+		fflush(stdout);
+		fflush(stderr);
+		cpid = fork();
+		if (cpid == 0) {
+			uint8_t *guard_pair = MAP_FAILED, *ro_page = MAP_FAILED;
+			uint8_t sid_max[68];
+			struct sid_child_counts cc;
+			uint8_t ack = 0;
+
+			alarm(12);
+			close(cli_cnt[0]);
+			close(srv_cnt[0]);
+			g_pass = 0;
+			g_fail = 0;
+			g_fd = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
+			CHECK(g_fd >= 0, "ALPC SID client open /dev/glassbone");
+			if (g_fd < 0)
+				goto alpc_cli_exit;
+
+			CHECK(set_proc_primary_sid(sid_cli) == STATUS_SUCCESS,
+			      "ALPC client sets distinct primary SID");
+			CHECK(set_thread_imp_sid(sid_srv) == STATUS_SUCCESS,
+			      "ALPC client impersonates server SID to verify no token conflation");
+
+			guard_pair = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (guard_pair != MAP_FAILED)
+				CHECK(mprotect(guard_pair + 4096, 4096, PROT_NONE) == 0,
+				      "protect ALPC SID guard page PROT_NONE");
+			ro_page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+			memset(sid_max, 0, sizeof(sid_max));
+			sid_max[0] = 1;
+			sid_max[1] = 15;
+			sid_max[7] = 5;
+
+			/* 1. Mismatch cases on NtAlpcConnectPort */
+			{
+				const uint8_t *mismatches[7] = {
+					sid_other, sid_imp, sid_cli, sid_prefix,
+					sid_extended, sid_zero_sub, sid_max
+				};
+				size_t i;
+
+				for (i = 0; i < 7; i++) {
+					uint64_t ch = HANDLE_SENTINEL;
+					int64_t to = -10000000LL;
+					uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
+							   PTR(mismatches[i]), 0, 0, 0, 0, PTR(&to) };
+
+					CHECK(svc_call11(s_conn, a) == STATUS_SERVER_SID_MISMATCH &&
+					      ch == HANDLE_SENTINEL,
+					      "NtAlpcConnectPort mismatch -> STATUS_SERVER_SID_MISMATCH");
+					if (ch != HANDLE_SENTINEL)
+						close_handle(ch);
+				}
+			}
+
+			/* 2. Malformed revision and subauthority count */
+			{
+				const uint8_t bad[5][2] = {
+					{ 0, 1 }, { 2, 1 }, { 0x11, 1 }, { 1, 16 }, { 1, 255 }
+				};
+				size_t i;
+
+				for (i = 0; i < 5; i++) {
+					uint8_t buf[68];
+					uint64_t ch = HANDLE_SENTINEL;
+					uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0, PTR(buf) };
+
+					memset(buf, 0, sizeof(buf));
+					buf[0] = bad[i][0];
+					buf[1] = bad[i][1];
+					buf[7] = 5;
+					CHECK(svc_call11(s_conn, a) == STATUS_INVALID_SID &&
+					      ch == HANDLE_SENTINEL,
+					      "NtAlpcConnectPort malformed SID -> STATUS_INVALID_SID");
+					if (ch != HANDLE_SENTINEL)
+						close_handle(ch);
+				}
+			}
+
+			/* 3. Unreadable / truncated / kernel-pointer SID copy-in faults */
+			if (guard_pair != MAP_FAILED) {
+				uint8_t *hdr_trunc = guard_pair + 4096 - 4;
+				uint8_t *sub_trunc = guard_pair + 4096 - 12;
+				const uint64_t ptrs[4] = {
+					PTR(guard_pair + 4096),
+					PTR(hdr_trunc),
+					PTR(sub_trunc),
+					0xFFFF800000000000ULL,
+				};
+				size_t i;
+
+				memset(hdr_trunc, 0, 4);
+				hdr_trunc[0] = 1;
+				hdr_trunc[1] = 1;
+				memcpy(sub_trunc, sid_srv, 12);
+				for (i = 0; i < 4; i++) {
+					uint64_t ch = HANDLE_SENTINEL;
+					uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0, ptrs[i] };
+
+					CHECK(svc_call11(s_conn, a) == STATUS_ACCESS_VIOLATION &&
+					      ch == HANDLE_SENTINEL,
+					      "NtAlpcConnectPort bad SID ptr -> STATUS_ACCESS_VIOLATION");
+					if (ch != HANDLE_SENTINEL)
+						close_handle(ch);
+				}
+			}
+
+			/* Ask server to verify zero stray IOCP completions & zero stray inbox msgs */
+			ack = 'N';
+			CHECK(write_all_fd(srv_cmd[1], &ack, 1) == 0 &&
+			      read_all_fd(srv_ready[0], &ack, 1) == 0 && ack == '0',
+			      "ALPC server confirmed zero stray deliveries after rejections");
+
+			/* Wait for server accept thread */
+			CHECK(read_all_fd(srv_ready[0], &ack, 1) == 0 && ack == 'A',
+			      "ALPC SID server accept thread started");
+
+			/* 4. Positive: NULL optional SID succeeds */
+			{
+				uint64_t ch = HANDLE_SENTINEL;
+				int64_t to = -20000000LL;
+				uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0, 0, 0, 0, 0, 0, PTR(&to) };
+
+				CHECK(svc_call11(s_conn, a) == STATUS_SUCCESS &&
+				      ch != HANDLE_SENTINEL && ch != 0,
+				      "NtAlpcConnectPort with NULL RequiredServerSid succeeds");
+				if (ch != HANDLE_SENTINEL && ch != 0)
+					close_handle(ch);
+			}
+
+			/* 5. Positive: matching primary SID with connection message succeeds */
+			{
+				uint64_t ch = HANDLE_SENTINEL;
+				uint8_t cmsg[128];
+				struct port_msg *cm = (struct port_msg *)cmsg;
+				uint64_t clen = sizeof(cmsg);
+				int64_t to = -20000000LL;
+				uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
+						   PTR(sid_srv), PTR(cmsg), PTR(&clen),
+						   0, 0, PTR(&to) };
+
+				memset(cmsg, 0, sizeof(cmsg));
+				memcpy(cmsg + sizeof(*cm), "ALPC-SID-OK", 12);
+				cm->data_len = 12;
+				cm->total_len = (uint16_t)(sizeof(*cm) + 12);
+				CHECK(svc_call11(s_conn, a) == STATUS_SUCCESS &&
+				      ch != HANDLE_SENTINEL && ch != 0 &&
+				      strcmp((char *)(cmsg + sizeof(*cm)), "ALPC-SID-ACK") == 0,
+				      "NtAlpcConnectPort with matching primary SID succeeds");
+				if (ch != HANDLE_SENTINEL && ch != 0)
+					close_handle(ch);
+			}
+
+			/* 6. Copy-out error path with matching SID: read-only PortHandle -> AV */
+			if (ro_page != MAP_FAILED) {
+				int64_t to = -20000000LL;
+				uint64_t a[11] = { PTR(ro_page), PTR(&u_name), 0, 0, 0,
+						   PTR(sid_srv), 0, 0, 0, 0, PTR(&to) };
+
+				CHECK(svc_call11(s_conn, a) == STATUS_ACCESS_VIOLATION,
+				      "NtAlpcConnectPort matching SID with RO PortHandle -> AV");
+			}
+
+			/* 7. API difference: NtAlpcConnectPortEx a[5] is PSECURITY_DESCRIPTOR, never PSID */
+			{
+				/* Self-relative SECURITY_DESCRIPTOR headers:
+				 * sd1 looks like rev=1, sub_count=0 if wrongly parsed as SID;
+				 * sd2 has byte[1]=0x20 (>15) which would be STATUS_INVALID_SID if parsed as SID.
+				 */
+				uint8_t sd1[20], sd2[20];
+				uint64_t ch = HANDLE_SENTINEL;
+				int64_t to = -20000000LL;
+				uint64_t a1[11] = { PTR(&ch), PTR(&conn_oa), 0, 0, 0,
+						    PTR(sd1), 0, 0, 0, 0, PTR(&to) };
+				uint64_t a2[11] = { PTR(&ch), PTR(&conn_oa), 0, 0, 0,
+						    PTR(sd2), 0, 0, 0, 0, PTR(&to) };
+
+				memset(sd1, 0, sizeof(sd1));
+				sd1[0] = 1;    /* SECURITY_DESCRIPTOR_REVISION */
+				sd1[1] = 0;    /* Sbz1 */
+				sd1[2] = 0x04; /* SE_DACL_PRESENT */
+				sd1[3] = 0x80; /* SE_SELF_RELATIVE */
+
+				memset(sd2, 0, sizeof(sd2));
+				sd2[0] = 1;
+				sd2[1] = 0x20;
+				sd2[3] = 0x80;
+
+				CHECK(svc_call11(s_conn_ex, a1) == STATUS_SUCCESS &&
+				      ch != HANDLE_SENTINEL && ch != 0,
+				      "NtAlpcConnectPortEx does not treat ServerSecurityRequirements SD as SID (sd1)");
+				if (ch != HANDLE_SENTINEL && ch != 0)
+					close_handle(ch);
+
+				ch = HANDLE_SENTINEL;
+				CHECK(svc_call11(s_conn_ex, a2) == STATUS_SUCCESS &&
+				      ch != HANDLE_SENTINEL && ch != 0,
+				      "NtAlpcConnectPortEx does not treat ServerSecurityRequirements SD as SID (sd2)");
+				if (ch != HANDLE_SENTINEL && ch != 0)
+					close_handle(ch);
+			}
+
+			/* 8. Same-process port duplication + close original */
+			ack = 'D';
+			CHECK(write_all_fd(srv_cmd[1], &ack, 1) == 0 &&
+			      read_all_fd(srv_ready[0], &ack, 1) == 0 && ack == '2',
+			      "ALPC server duplicated listener and closed original");
+			if (ack == '2') {
+				uint64_t ch = HANDLE_SENTINEL;
+				int64_t to = -20000000LL;
+				uint64_t am[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
+						    PTR(sid_other), 0, 0, 0, 0, PTR(&to) };
+				uint64_t ap[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
+						    PTR(sid_srv), 0, 0, 0, 0, PTR(&to) };
+
+				CHECK(svc_call11(s_conn, am) == STATUS_SERVER_SID_MISMATCH &&
+				      ch == HANDLE_SENTINEL,
+				      "duplicated ALPC listener rejects mismatched SID");
+				ch = HANDLE_SENTINEL;
+				CHECK(svc_call11(s_conn, ap) == STATUS_SUCCESS &&
+				      ch != HANDLE_SENTINEL && ch != 0,
+				      "duplicated ALPC listener accepts matching owner primary SID");
+				if (ch != HANDLE_SENTINEL && ch != 0)
+					close_handle(ch);
+			}
+
+			ack = 'Q';
+			(void)write_all_fd(srv_cmd[1], &ack, 1);
+
+			if (ro_page != MAP_FAILED)
+				munmap(ro_page, 4096);
+			if (guard_pair != MAP_FAILED)
+				munmap(guard_pair, 8192);
+			close(g_fd);
+alpc_cli_exit:
+			cc.pass = g_pass;
+			cc.fail = g_fail;
+			(void)write_all_fd(cli_cnt[1], &cc, sizeof(cc));
+			close(srv_ready[0]);
+			close(srv_cmd[1]);
+			close(cli_cnt[1]);
+			_exit(g_fail ? 1 : 0);
+		}
+
+		close(cli_cnt[1]);
+		if (cpid > 0) {
+			collect_sid_child(cpid, cli_cnt[0]);
+		} else {
+			CHECK(0, "fork ALPC SID client child");
+			close(cli_cnt[0]);
+			msg = 'Q';
+			(void)write_all_fd(srv_cmd[1], &msg, 1);
+		}
+		collect_sid_child(spid, srv_cnt[0]);
+		close(srv_ready[0]);
+		close(srv_cmd[1]);
+	}
+
+	/* C. Cross-process port duplication: owner closing handle disconnects port */
+	{
+		char pname[96];
+		uint16_t wname[128];
+		struct ustr u_name;
+		struct oattr conn_oa;
+		int p_b_ready[2], p_a_to_b[2], p_b_done[2], p_closed[2], p_exit[2];
+		int a_cnt[2], b_cnt[2];
+		pid_t apid, bpid;
+		uint8_t byte = 0;
+
+		snprintf(pname, sizeof(pname), "\\RPC Control\\k6c_sid_xdup_%d", (int)getpid());
+		make_ustr(&u_name, wname, pname);
+		memset(&conn_oa, 0, sizeof(conn_oa));
+		conn_oa.length = sizeof(conn_oa);
+		conn_oa.name = PTR(&u_name);
+
+		if (pipe(p_b_ready) != 0 || pipe(p_a_to_b) != 0 || pipe(p_b_done) != 0 ||
+		    pipe(p_closed) != 0 || pipe(p_exit) != 0 ||
+		    pipe(a_cnt) != 0 || pipe(b_cnt) != 0) {
+			CHECK(0, "create ALPC cross-dup pipes");
+			return;
+		}
+
+		fflush(stdout);
+		fflush(stderr);
+		bpid = fork();
+		if (bpid == 0) {
+			uint64_t dup_h = 0;
+			uint8_t rbuf[128];
+			uint64_t rlen = sizeof(rbuf);
+			int64_t poll = 0;
+			struct sid_child_counts cc;
+
+			alarm(10);
+			close(p_b_ready[0]);
+			close(p_a_to_b[1]);
+			close(p_b_done[0]);
+			close(p_closed[0]);
+			close(p_closed[1]);
+			close(p_exit[1]);
+			close(a_cnt[0]);
+			close(a_cnt[1]);
+			close(b_cnt[0]);
+			g_pass = 0;
+			g_fail = 0;
+			g_fd = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
+			if (g_fd >= 0) {
+				CHECK(set_proc_primary_sid(sid_other) == STATUS_SUCCESS,
+				      "ALPC xdup holder B sets distinct SID");
+				byte = 'B';
+				(void)write_all_fd(p_b_ready[1], &byte, 1);
+				if (read_all_fd(p_a_to_b[0], &dup_h, sizeof(dup_h)) == 0 && dup_h) {
+					uint64_t swa[11] = { dup_h, 0, 0, 0, PTR(rbuf),
+							     PTR(&rlen), 0, PTR(&poll) };
+
+					CHECK(svc_call11(s_swr, swa) == STATUS_ACCESS_DENIED,
+					      "ALPC non-owner holder B cannot receive on duplicated listener");
+					byte = 'D';
+					(void)write_all_fd(p_b_done[1], &byte, 1);
+					(void)read_all_fd(p_exit[0], &byte, 1);
+					close_handle(dup_h);
+				}
+				close(g_fd);
+			}
+			cc.pass = g_pass;
+			cc.fail = g_fail;
+			(void)write_all_fd(b_cnt[1], &cc, sizeof(cc));
+			close(p_b_ready[1]);
+			close(p_a_to_b[0]);
+			close(p_b_done[1]);
+			close(p_exit[0]);
+			close(b_cnt[1]);
+			_exit(g_fail ? 1 : 0);
+		}
+
+		fflush(stdout);
+		fflush(stderr);
+		apid = (bpid > 0) ? fork() : -1;
+		if (apid == 0) {
+			uint64_t listen_h = 0, proc_b = 0, dup_h = 0;
+			uint64_t cid[2] = { (uint64_t)bpid << 2, 0 };
+			struct sid_child_counts cc;
+
+			alarm(10);
+			close(p_b_ready[1]);
+			close(p_a_to_b[0]);
+			close(p_b_done[1]);
+			close(p_closed[0]);
+			close(p_exit[0]);
+			close(p_exit[1]);
+			close(a_cnt[0]);
+			close(b_cnt[0]);
+			close(b_cnt[1]);
+			g_pass = 0;
+			g_fail = 0;
+			g_fd = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
+			if (g_fd >= 0) {
+				uint64_t ca[11] = { PTR(&listen_h), PTR(&conn_oa), 0 };
+				uint64_t oa[11] = { PTR(&proc_b), 0x40U, 0, PTR(cid) };
+
+				CHECK(set_proc_primary_sid(sid_srv) == STATUS_SUCCESS,
+				      "ALPC xdup owner A sets primary SID");
+				CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && listen_h,
+				      "ALPC xdup owner A creates listener");
+				CHECK(read_all_fd(p_b_ready[0], &byte, 1) == 0 && byte == 'B',
+				      "ALPC xdup holder B ready");
+				CHECK(svc_call11(s_open_p, oa) == STATUS_SUCCESS && proc_b,
+				      "ALPC xdup owner A opens holder B");
+				if (listen_h && proc_b) {
+					uint64_t da[11] = { UINT64_MAX, listen_h, proc_b,
+							    PTR(&dup_h), 0, 0, 2U };
+
+					CHECK(svc_call11(s_dup, da) == STATUS_SUCCESS && dup_h,
+					      "ALPC xdup owner A duplicates listener into holder B");
+					(void)write_all_fd(p_a_to_b[1], &dup_h, sizeof(dup_h));
+					CHECK(read_all_fd(p_b_done[0], &byte, 1) == 0 && byte == 'D',
+					      "ALPC xdup holder B checked non-owner receive");
+				}
+				if (listen_h)
+					close_handle(listen_h);
+				if (proc_b)
+					close_handle(proc_b);
+				close(g_fd);
+			}
+			byte = 'C';
+			(void)write_all_fd(p_closed[1], &byte, 1);
+			cc.pass = g_pass;
+			cc.fail = g_fail;
+			(void)write_all_fd(a_cnt[1], &cc, sizeof(cc));
+			close(p_b_ready[0]);
+			close(p_a_to_b[1]);
+			close(p_b_done[0]);
+			close(p_closed[1]);
+			close(a_cnt[1]);
+			_exit(g_fail ? 1 : 0);
+		}
+
+		close(p_b_ready[0]);
+		close(p_b_ready[1]);
+		close(p_a_to_b[0]);
+		close(p_a_to_b[1]);
+		close(p_b_done[0]);
+		close(p_b_done[1]);
+		close(p_closed[1]);
+		close(p_exit[0]);
+		close(a_cnt[1]);
+		close(b_cnt[1]);
+
+		CHECK(apid > 0 && bpid > 0 &&
+		      read_all_fd(p_closed[0], &byte, 1) == 0 && byte == 'C',
+		      "ALPC xdup owner closed its handle while holder B stays alive");
+		if (byte == 'C') {
+			uint64_t ch = HANDLE_SENTINEL;
+			uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0, PTR(sid_srv) };
+
+			CHECK(svc_call11(s_conn, a) == STATUS_OBJECT_NAME_NOT_FOUND &&
+			      ch == HANDLE_SENTINEL,
+			      "NtAlpcConnectPort fails after owner closes handle despite peer duplicate");
+			if (ch != HANDLE_SENTINEL)
+				close_handle(ch);
+		}
+		byte = 'X';
+		(void)write_all_fd(p_exit[1], &byte, 1);
+		close(p_closed[0]);
+		close(p_exit[1]);
+		if (apid > 0)
+			collect_sid_child(apid, a_cnt[0]);
+		else
+			close(a_cnt[0]);
+		if (bpid > 0)
+			collect_sid_child(bpid, b_cnt[0]);
+		else
+			close(b_cnt[0]);
+	}
+}
+
 int main(void)
 {
-	int32_t s_create, s_conn, s_accept, s_swr, s_set_info, s_q_info, s_q_msg;
+	int32_t s_create, s_conn, s_conn_ex, s_accept, s_swr, s_set_info, s_q_info, s_q_msg;
 	int32_t s_sec_create, s_sec_del, s_view_create, s_view_del;
 	int32_t s_open_proc, s_imp, s_q_obj, s_iocp_create, s_iocp_rm;
 	int32_t s_open_ttok, s_set_thrd;
 
-	alarm(15);
+	alarm(25);
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
 		perror("open /dev/glassbone");
@@ -288,6 +1249,7 @@ int main(void)
 
 	s_create      = svc_lookup("NtAlpcCreatePort");
 	s_conn        = svc_lookup("NtAlpcConnectPort");
+	s_conn_ex     = svc_lookup("NtAlpcConnectPortEx");
 	s_accept      = svc_lookup("NtAlpcAcceptConnectPort");
 	s_swr         = svc_lookup("NtAlpcSendWaitReceivePort");
 	s_set_info    = svc_lookup("NtAlpcSetInformation");
@@ -705,6 +1667,11 @@ int main(void)
 	close_handle(unrelated);
 	close_handle(listen_h);
 	close_handle(iocp_h);
+
+	/* RO-84: NtAlpcConnectPort RequiredServerSid + NtAlpcConnectPortEx SD separation */
+	test_alpc_server_sid(s_create, s_conn, s_conn_ex, s_accept, s_swr, s_set_info,
+			     s_iocp_create, s_iocp_rm);
+
 	close(g_fd);
 	printf("alpc_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

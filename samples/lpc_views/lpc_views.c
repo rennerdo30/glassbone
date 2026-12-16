@@ -49,7 +49,9 @@
 #define STATUS_PORT_DISCONNECTED       ((int32_t)0xC0000037)
 #define STATUS_PORT_CONNECTION_REFUSED ((int32_t)0xC0000041)
 #define STATUS_SECTION_PROTECTION      ((int32_t)0xC000004E)
+#define STATUS_INVALID_SID             ((int32_t)0xC0000078)
 #define STATUS_INTEGER_OVERFLOW        ((int32_t)0xC0000095)
+#define STATUS_SERVER_SID_MISMATCH     ((int32_t)0xC00002A0)
 
 /* Section constants */
 #define SECTION_QUERY                  0x00000001U
@@ -193,6 +195,10 @@ struct svc_ids {
 	int32_t map_view;
 	int32_t unmap_view;
 	int32_t create_event;
+	int32_t create_token;
+	int32_t set_info_thread;
+	int32_t dup_object;
+	int32_t open_process;
 };
 
 struct child_counts {
@@ -229,16 +235,23 @@ static int32_t svc_lookup(int fd, const char *name)
 	return req.service;
 }
 
-static int32_t svc_call(int fd, int32_t id, const uint64_t a[11])
+static int32_t svc_call_n(int fd, int32_t id, const uint64_t *a, size_t nargs)
 {
 	struct gb_service_call req;
 
+	if (nargs > GB_SERVICE_MAX_ARGS)
+		return STATUS_INVALID_PARAMETER;
 	memset(&req, 0, sizeof(req));
 	req.service = (uint32_t)id;
-	memcpy(req.args, a, 11 * sizeof(uint64_t));
+	memcpy(req.args, a, nargs * sizeof(uint64_t));
 	if (ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
 		return STATUS_UNSUCCESSFUL;
 	return req.nt_status;
+}
+
+static int32_t svc_call(int fd, int32_t id, const uint64_t a[11])
+{
+	return svc_call_n(fd, id, a, 11);
 }
 
 static int32_t close_handle(int fd, uint64_t h)
@@ -255,9 +268,10 @@ static int32_t close_handle(int fd, uint64_t h)
 	return op.nt_status;
 }
 
-static int32_t legacy_connect(int fd, int secure, uint64_t out_ptr, uint64_t name_ptr,
-			      uint64_t qos_ptr, uint64_t cli_view_ptr, uint64_t srv_view_ptr,
-			      uint64_t max_msg_ptr, uint64_t conn_info_ptr, uint64_t conn_len_ptr)
+static int32_t legacy_connect_sid(int fd, int secure, uint64_t out_ptr, uint64_t name_ptr,
+				  uint64_t qos_ptr, uint64_t cli_view_ptr, uint64_t req_sid_ptr,
+				  uint64_t srv_view_ptr, uint64_t max_msg_ptr,
+				  uint64_t conn_info_ptr, uint64_t conn_len_ptr)
 {
 	uint64_t a[11];
 
@@ -267,7 +281,7 @@ static int32_t legacy_connect(int fd, int secure, uint64_t out_ptr, uint64_t nam
 	a[2] = qos_ptr;
 	a[3] = cli_view_ptr;
 	if (secure) {
-		a[4] = 0; /* RequiredServerSid */
+		a[4] = req_sid_ptr;
 		a[5] = srv_view_ptr;
 		a[6] = max_msg_ptr;
 		a[7] = conn_info_ptr;
@@ -279,6 +293,14 @@ static int32_t legacy_connect(int fd, int secure, uint64_t out_ptr, uint64_t nam
 	a[6] = conn_info_ptr;
 	a[7] = conn_len_ptr;
 	return svc_call(fd, g_svc.connect_port, a);
+}
+
+static int32_t legacy_connect(int fd, int secure, uint64_t out_ptr, uint64_t name_ptr,
+			      uint64_t qos_ptr, uint64_t cli_view_ptr, uint64_t srv_view_ptr,
+			      uint64_t max_msg_ptr, uint64_t conn_info_ptr, uint64_t conn_len_ptr)
+{
+	return legacy_connect_sid(fd, secure, out_ptr, name_ptr, qos_ptr, cli_view_ptr, 0,
+				  srv_view_ptr, max_msg_ptr, conn_info_ptr, conn_len_ptr);
 }
 
 static void make_ustr(struct ustr *u, uint16_t *wbuf, size_t wcap, const char *ascii)
@@ -2078,6 +2100,892 @@ fault_child_done:
 	      "server MAP_SHARED VMA count returns to baseline after copyout tests");
 }
 
+/* ---- RO-84: NtSecureConnectPort RequiredServerSid regression suite ---- */
+
+static int32_t create_test_token_with_sid(int fd, uint32_t token_type, const uint8_t *user_sid,
+					  uint64_t *out_tok)
+{
+	static const uint8_t sid_group[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+	struct {
+		uint64_t sid;
+		uint32_t attrs;
+		uint32_t pad;
+	} user;
+	struct {
+		uint32_t count;
+		uint32_t pad;
+		struct {
+			uint64_t sid;
+			uint32_t attrs;
+			uint32_t pad;
+		} g[1];
+	} groups;
+	struct __attribute__((packed)) {
+		uint32_t count;
+		uint64_t luid;
+		uint32_t attrs;
+	} privs;
+	uint64_t auth_id = 0x7788ULL;
+	int64_t expires = INT64_MAX;
+	uint64_t owner = PTR(user_sid);
+	uint64_t pgroup = PTR(sid_group);
+	uint8_t source[16];
+	uint64_t a[13];
+
+	*out_tok = 0;
+	memset(&user, 0, sizeof(user));
+	user.sid = PTR(user_sid);
+	memset(&groups, 0, sizeof(groups));
+	groups.count = 1;
+	groups.g[0].sid = PTR(sid_group);
+	groups.g[0].attrs = 7U;
+	privs.count = 1;
+	privs.luid = 23ULL; /* SeChangeNotifyPrivilege */
+	privs.attrs = 3U;
+	memset(source, 0, sizeof(source));
+	memcpy(source, "GBSIDTST", 8);
+
+	memset(a, 0, sizeof(a));
+	a[0] = PTR(out_tok);
+	a[1] = 0x000F01FFU;
+	a[2] = 0;
+	a[3] = token_type;
+	a[4] = PTR(&auth_id);
+	a[5] = PTR(&expires);
+	a[6] = PTR(&user);
+	a[7] = PTR(&groups);
+	a[8] = PTR(&privs);
+	a[9] = PTR(&owner);
+	a[10] = PTR(&pgroup);
+	a[11] = 0;
+	a[12] = PTR(source);
+	return svc_call_n(fd, g_svc.create_token, a, 13);
+}
+
+static int32_t set_self_primary_sid(int fd, const uint8_t *user_sid)
+{
+	struct gb_handle_op op;
+	uint64_t tok = 0;
+	int32_t st;
+
+	st = create_test_token_with_sid(fd, 1U /* TokenPrimary */, user_sid, &tok);
+	if (st != STATUS_SUCCESS || !tok)
+		return st ? st : STATUS_UNSUCCESSFUL;
+	memset(&op, 0, sizeof(op));
+	op.op = GB_HANDLE_OP_SET_PROCESS_TOKEN;
+	op.handle = tok;
+	st = (ioctl(fd, GLASSBONE_IOC_HANDLE, &op) == 0) ? op.nt_status : STATUS_UNSUCCESSFUL;
+	(void)close_handle(fd, tok);
+	return st;
+}
+
+static int32_t set_self_impersonation_sid(int fd, const uint8_t *user_sid)
+{
+	uint64_t tok = 0;
+	uint64_t a[11];
+	int32_t st;
+
+	if (!user_sid) {
+		uint64_t zero = 0;
+
+		memset(a, 0, sizeof(a));
+		a[0] = (uint64_t)-2LL;
+		a[1] = 5U; /* ThreadImpersonationToken */
+		a[2] = PTR(&zero);
+		a[3] = sizeof(zero);
+		return svc_call(fd, g_svc.set_info_thread, a);
+	}
+	st = create_test_token_with_sid(fd, 2U /* TokenImpersonation */, user_sid, &tok);
+	if (st != STATUS_SUCCESS || !tok)
+		return st ? st : STATUS_UNSUCCESSFUL;
+	memset(a, 0, sizeof(a));
+	a[0] = (uint64_t)-2LL;
+	a[1] = 5U;
+	a[2] = PTR(&tok);
+	a[3] = sizeof(tok);
+	st = svc_call(fd, g_svc.set_info_thread, a);
+	(void)close_handle(fd, tok);
+	return st;
+}
+
+struct sid_accept_ctx {
+	int fd;
+	uint64_t listen_h;
+	_Atomic int stop;
+	_Atomic int accepted;
+	uint64_t comm_handles[32];
+	size_t comm_count;
+};
+
+static void *sid_accept_thread(void *arg)
+{
+	struct sid_accept_ctx *s = (struct sid_accept_ctx *)arg;
+	uint8_t rbuf[256];
+	uint8_t rattr[8 + sizeof(struct alpc_view_attr)];
+
+	while (!atomic_load(&s->stop)) {
+		uint64_t rlen = sizeof(rbuf);
+		int64_t to = -1000000LL; /* 100 ms */
+		uint64_t swa[11];
+		int32_t st;
+
+		memset(rbuf, 0, sizeof(rbuf));
+		memset(rattr, 0, sizeof(rattr));
+		((struct alpc_attr_hdr *)rattr)->allocated = ALPC_ATTR_VIEW;
+
+		memset(swa, 0, sizeof(swa));
+		swa[0] = s->listen_h;
+		swa[4] = PTR(rbuf);
+		swa[5] = PTR(&rlen);
+		swa[6] = PTR(rattr);
+		swa[7] = PTR(&to);
+
+		st = svc_call(s->fd, g_svc.send_wait_recv, swa);
+		if (st == STATUS_TIMEOUT)
+			continue;
+		if (st != STATUS_SUCCESS)
+			break;
+
+		{
+			struct port_message *rm = (struct port_message *)rbuf;
+			struct alpc_attr_hdr *rh = (struct alpc_attr_hdr *)rattr;
+			struct alpc_view_attr *rv = (struct alpc_view_attr *)(rattr + 8);
+
+			if ((rm->type & LPC_TYPE_MASK) == LPC_CONNECTION_REQUEST) {
+				uint64_t comm_h = 0;
+				uint64_t aa[11];
+
+				if ((rh->valid & ALPC_ATTR_VIEW) && rv->view_base &&
+				    rv->view_size >= 16)
+					memcpy((void *)(uintptr_t)rv->view_base, "SID-VIEW-OK!", 13);
+
+				memcpy(rbuf + sizeof(*rm), "SID-ACK!", 9);
+				rm->data_length = 9;
+				rm->total_length = (uint16_t)(sizeof(*rm) + 9);
+
+				memset(aa, 0, sizeof(aa));
+				aa[0] = PTR(&comm_h);
+				aa[1] = s->listen_h;
+				aa[5] = PORT_CTX_MAGIC;
+				aa[6] = PTR(rbuf);
+				aa[8] = 1;
+				if (svc_call(s->fd, g_svc.accept_connect, aa) == STATUS_SUCCESS &&
+				    comm_h) {
+					atomic_fetch_add(&s->accepted, 1);
+					if (s->comm_count < 32)
+						s->comm_handles[s->comm_count++] = comm_h;
+					else
+						(void)close_handle(s->fd, comm_h);
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+static void test_secure_server_sid(void)
+{
+	/* Disposable test SIDs (no real accounts or system names) */
+	static const uint8_t sid_srv[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0xE9, 0x03, 0, 0
+	};
+	static const uint8_t sid_imp[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0xD2, 0x07, 0, 0
+	};
+	static const uint8_t sid_cli[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0xBB, 0x0B, 0, 0
+	};
+	static const uint8_t sid_other[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0xA4, 0x0F, 0, 0
+	};
+	static const uint8_t sid_prefix[12] = {
+		1, 1, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0
+	};
+	static const uint8_t sid_extended[20] = {
+		1, 3, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0xE9, 0x03, 0, 0, 0, 0, 0, 0
+	};
+	static const uint8_t sid_zero_sub[8] = {
+		1, 0, 0, 0, 0, 0, 0, 5
+	};
+	const char *ctx = "secure_sid";
+	char pname[128];
+	uint16_t wname[128];
+	struct ustr u_name;
+	int srv_ready[2], srv_cmd[2], srv_cnt[2];
+	int cli_cnt[2];
+	pid_t spid, cpid;
+	uint8_t msg = 0;
+
+	snprintf(pname, sizeof(pname), "\\RPC Control\\gb_lpc_views_sid_%d", (int)getpid());
+	make_ustr(&u_name, wname, sizeof(wname) / sizeof(wname[0]), pname);
+
+	if (pipe(srv_ready) != 0 || pipe(srv_cmd) != 0 || pipe(srv_cnt) != 0) {
+		CHECK(ctx, 0, "create server control pipes");
+		return;
+	}
+
+	fflush(stdout);
+	fflush(stderr);
+	spid = fork();
+	if (spid == 0) {
+		int sfd;
+		uint64_t listen_h = 0, dup_h = 0;
+		struct sid_accept_ctx sctx;
+		pthread_t thr;
+		struct child_counts cc;
+		uint8_t cmd = 0;
+		size_t i;
+
+		alarm(12);
+		close(srv_ready[0]);
+		close(srv_cmd[1]);
+		close(srv_cnt[0]);
+		g_pass = 0;
+		g_fail = 0;
+
+		sfd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+		CHECK(ctx, sfd >= 0, "server child open /dev/glassbone");
+		if (sfd < 0)
+			goto srv_done;
+
+		/* Set server primary token to sid_srv, and impersonate sid_imp while creating port. */
+		CHECK(ctx, set_self_primary_sid(sfd, sid_srv) == STATUS_SUCCESS,
+		      "server sets primary token SID");
+		CHECK(ctx, set_self_impersonation_sid(sfd, sid_imp) == STATUS_SUCCESS,
+		      "server impersonates distinct SID during NtAlpcCreatePort");
+		CHECK(ctx, create_test_port(sfd, pname, &listen_h) == STATUS_SUCCESS && listen_h,
+		      "server creates named connection port while impersonating");
+		CHECK(ctx, set_self_impersonation_sid(sfd, NULL) == STATUS_SUCCESS,
+		      "server reverts thread impersonation");
+		if (!listen_h)
+			goto srv_close_fd;
+
+		memset(&sctx, 0, sizeof(sctx));
+		sctx.fd = sfd;
+		sctx.listen_h = listen_h;
+		atomic_init(&sctx.stop, 0);
+		atomic_init(&sctx.accepted, 0);
+		CHECK(ctx, pthread_create(&thr, NULL, sid_accept_thread, &sctx) == 0,
+		      "start server accept thread");
+
+		msg = '1';
+		(void)write_all(srv_ready[1], &msg, 1);
+
+		/* Wait for check-zero-strays command ('C') */
+		if (read_all(srv_cmd[0], &cmd, 1) == 0 && cmd == 'C') {
+			CHECK(ctx, atomic_load(&sctx.accepted) == 0,
+			      "zero stray connection requests reached server on rejected SIDs");
+			msg = (atomic_load(&sctx.accepted) == 0) ? '0' : 'E';
+			(void)write_all(srv_ready[1], &msg, 1);
+		}
+
+		/* Wait for same-process duplicate command ('D') */
+		if (read_all(srv_cmd[0], &cmd, 1) == 0 && cmd == 'D') {
+			uint64_t da[11];
+
+			atomic_store(&sctx.stop, 1);
+			pthread_join(thr, NULL);
+
+			memset(da, 0, sizeof(da));
+			da[0] = UINT64_MAX;
+			da[1] = listen_h;
+			da[2] = UINT64_MAX;
+			da[3] = PTR(&dup_h);
+			da[6] = 2U; /* DUPLICATE_SAME_ACCESS */
+			CHECK(ctx, svc_call(sfd, g_svc.dup_object, da) == STATUS_SUCCESS && dup_h,
+			      "duplicate server connection port within owner process");
+			CHECK(ctx, close_handle(sfd, listen_h) == STATUS_SUCCESS,
+			      "close original server port handle after duplication");
+			listen_h = dup_h;
+
+			sctx.listen_h = listen_h;
+			atomic_store(&sctx.stop, 0);
+			atomic_store(&sctx.accepted, 0);
+			CHECK(ctx, pthread_create(&thr, NULL, sid_accept_thread, &sctx) == 0,
+			      "restart server accept thread on duplicated handle");
+			msg = '2';
+			(void)write_all(srv_ready[1], &msg, 1);
+
+			if (read_all(srv_cmd[0], &cmd, 1) == 0 && cmd == 'Q') {
+				CHECK(ctx, atomic_load(&sctx.accepted) == 1,
+				      "duplicated server port accepted exactly the one matching connect");
+			}
+		}
+
+		atomic_store(&sctx.stop, 1);
+		disconnect_port(sfd, listen_h);
+		pthread_join(thr, NULL);
+		for (i = 0; i < sctx.comm_count; i++)
+			(void)close_handle(sfd, sctx.comm_handles[i]);
+		(void)close_handle(sfd, listen_h);
+srv_close_fd:
+		close(sfd);
+srv_done:
+		cc.pass = g_pass;
+		cc.fail = g_fail;
+		(void)write_all(srv_cnt[1], &cc, sizeof(cc));
+		close(srv_ready[1]);
+		close(srv_cmd[0]);
+		close(srv_cnt[1]);
+		_exit(g_fail ? 1 : 0);
+	}
+
+	close(srv_ready[1]);
+	close(srv_cmd[0]);
+	close(srv_cnt[1]);
+	CHECK(ctx, spid > 0 && read_all(srv_ready[0], &msg, 1) == 0 && msg == '1',
+	      "SID test server child ready");
+	if (spid <= 0 || msg != '1') {
+		close(srv_ready[0]);
+		close(srv_cmd[1]);
+		if (spid > 0)
+			finish_child_and_collect(ctx, spid, srv_cnt[0]);
+		else
+			close(srv_cnt[0]);
+		return;
+	}
+
+	if (pipe(cli_cnt) != 0) {
+		CHECK(ctx, 0, "create client count pipe");
+		msg = 'Q';
+		(void)write_all(srv_cmd[1], &msg, 1);
+		finish_child_and_collect(ctx, spid, srv_cnt[0]);
+		close(srv_ready[0]);
+		close(srv_cmd[1]);
+		return;
+	}
+
+	fflush(stdout);
+	fflush(stderr);
+	cpid = fork();
+	if (cpid == 0) {
+		int cfd;
+		uint64_t sec_rw = 0;
+		uint8_t *guard_pair = MAP_FAILED;
+		uint8_t *ro_page = MAP_FAILED;
+		uint8_t *noacc;
+		int shared_base;
+		struct sec_qos qos;
+		struct child_counts cc;
+		uint8_t sid_max[68];
+		uint8_t ack = 0;
+
+		alarm(12);
+		close(cli_cnt[0]);
+		close(srv_cnt[0]);
+		g_pass = 0;
+		g_fail = 0;
+
+		cfd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+		CHECK(ctx, cfd >= 0, "client child open /dev/glassbone");
+		if (cfd < 0)
+			goto cli_done;
+
+		/* Client primary is sid_cli, while client thread impersonates sid_srv. */
+		CHECK(ctx, set_self_primary_sid(cfd, sid_cli) == STATUS_SUCCESS,
+		      "client sets distinct primary token SID");
+		CHECK(ctx, set_self_impersonation_sid(cfd, sid_srv) == STATUS_SUCCESS,
+		      "client impersonates server SID to verify no token conflation");
+
+		CHECK(ctx, create_anon_section(cfd, SECTION_ALL_ACCESS, 0x4000,
+					       PAGE_READWRITE, &sec_rw) == STATUS_SUCCESS && sec_rw,
+		      "create client 16 KiB RW section for SID tests");
+
+		guard_pair = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		CHECK(ctx, guard_pair != MAP_FAILED, "allocate 2-page guard pair for SID tests");
+		if (guard_pair != MAP_FAILED) {
+			CHECK(ctx, mprotect(guard_pair + 4096, 4096, PROT_NONE) == 0,
+			      "protect SID guard page PROT_NONE");
+			noacc = guard_pair + 4096;
+		} else {
+			noacc = (uint8_t *)(uintptr_t)0x1000;
+		}
+		ro_page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		CHECK(ctx, ro_page != MAP_FAILED, "allocate PROT_READ page for copyout fault");
+
+		memset(&qos, 0, sizeof(qos));
+		qos.length = sizeof(qos);
+		qos.impersonation_level = 2;
+
+		memset(sid_max, 0, sizeof(sid_max));
+		sid_max[0] = 1;
+		sid_max[1] = 15;
+		sid_max[7] = 5;
+
+		shared_base = count_shared_vmas();
+		CHECK(ctx, shared_base >= 0, "baseline MAP_SHARED VMA count readable");
+
+		/* 1. Real SID mismatches with valid PORT_VIEW: must fail before mapping/delivery */
+		{
+			const struct {
+				const uint8_t *sid;
+				const char *desc;
+			} mismatches[] = {
+				{ sid_other,    "unrelated SID returns STATUS_SERVER_SID_MISMATCH" },
+				{ sid_imp,      "server impersonation SID is not server primary" },
+				{ sid_cli,      "client primary SID mismatches server primary" },
+				{ sid_prefix,   "shorter prefix SID mismatches server primary" },
+				{ sid_extended, "longer extended SID mismatches server primary" },
+				{ sid_zero_sub, "0-subauthority SID mismatches server primary" },
+				{ sid_max,      "15-subauthority SID mismatches server primary" },
+			};
+			size_t i;
+
+			for (i = 0; i < sizeof(mismatches) / sizeof(mismatches[0]); i++) {
+				struct lpc_port_view cv;
+				uint64_t ph = HANDLE_SENTINEL;
+				int32_t st;
+
+				memset(&cv, 0, sizeof(cv));
+				cv.length = sizeof(cv);
+				cv.section_handle = sec_rw;
+				cv.view_size = 4096;
+				cv.view_base = BASE_SENTINEL;
+				cv.view_remote_base = REMOTE_SENTINEL;
+
+				st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+							PTR(&cv), PTR(mismatches[i].sid),
+							0, 0, 0, 0);
+				CHECK(ctx, st == STATUS_SERVER_SID_MISMATCH &&
+				      ph == HANDLE_SENTINEL &&
+				      cv.view_base == BASE_SENTINEL &&
+				      cv.view_remote_base == REMOTE_SENTINEL &&
+				      count_shared_vmas() == shared_base,
+				      mismatches[i].desc);
+				if (ph != HANDLE_SENTINEL)
+					(void)close_handle(cfd, ph);
+			}
+		}
+
+		/* 2. Malformed SID revision / subauthority count */
+		{
+			const struct {
+				uint8_t rev;
+				uint8_t cnt;
+				const char *desc;
+			} bad_sids[] = {
+				{ 0,    1,   "Revision=0 returns STATUS_INVALID_SID" },
+				{ 2,    1,   "Revision=2 returns STATUS_INVALID_SID" },
+				{ 0x11, 1,   "Revision=0x11 returns STATUS_INVALID_SID" },
+				{ 1,    16,  "SubAuthorityCount=16 returns STATUS_INVALID_SID" },
+				{ 1,    255, "SubAuthorityCount=255 returns STATUS_INVALID_SID" },
+			};
+			size_t i;
+
+			for (i = 0; i < sizeof(bad_sids) / sizeof(bad_sids[0]); i++) {
+				uint8_t buf[68];
+				struct lpc_port_view cv;
+				uint64_t ph = HANDLE_SENTINEL;
+				int32_t st;
+
+				memset(buf, 0, sizeof(buf));
+				buf[0] = bad_sids[i].rev;
+				buf[1] = bad_sids[i].cnt;
+				buf[7] = 5;
+
+				memset(&cv, 0, sizeof(cv));
+				cv.length = sizeof(cv);
+				cv.section_handle = sec_rw;
+				cv.view_size = 4096;
+				cv.view_base = BASE_SENTINEL;
+				cv.view_remote_base = REMOTE_SENTINEL;
+
+				st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+							PTR(&cv), PTR(buf), 0, 0, 0, 0);
+				CHECK(ctx, st == STATUS_INVALID_SID &&
+				      ph == HANDLE_SENTINEL &&
+				      cv.view_base == BASE_SENTINEL &&
+				      count_shared_vmas() == shared_base,
+				      bad_sids[i].desc);
+				if (ph != HANDLE_SENTINEL)
+					(void)close_handle(cfd, ph);
+			}
+		}
+
+		/* 3. Unreadable / truncated / kernel-pointer SID copy-in faults */
+		if (guard_pair != MAP_FAILED) {
+			uint8_t *hdr_trunc = guard_pair + 4096 - 4;
+			uint8_t *sub_trunc = guard_pair + 4096 - 12; /* claims 2 subauths (16B) */
+			const uint64_t fault_ptrs[4] = {
+				PTR(noacc),
+				PTR(hdr_trunc),
+				PTR(sub_trunc),
+				0xFFFF800000000000ULL,
+			};
+			size_t i;
+
+			memset(hdr_trunc, 0, 4);
+			hdr_trunc[0] = 1;
+			hdr_trunc[1] = 1;
+			memcpy(sub_trunc, sid_srv, 12); /* rev=1, cnt=2 -> needs 16B */
+
+			for (i = 0; i < 4; i++) {
+				struct lpc_port_view cv;
+				uint64_t ph = HANDLE_SENTINEL;
+				int32_t st;
+
+				memset(&cv, 0, sizeof(cv));
+				cv.length = sizeof(cv);
+				cv.section_handle = sec_rw;
+				cv.view_size = 4096;
+				cv.view_base = BASE_SENTINEL;
+
+				st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+							PTR(&cv), fault_ptrs[i], 0, 0, 0, 0);
+				CHECK(ctx, st == STATUS_ACCESS_VIOLATION &&
+				      ph == HANDLE_SENTINEL &&
+				      cv.view_base == BASE_SENTINEL &&
+				      count_shared_vmas() == shared_base,
+				      "faulting/truncated/kernel SID returns STATUS_ACCESS_VIOLATION");
+				if (ph != HANDLE_SENTINEL)
+					(void)close_handle(cfd, ph);
+			}
+		}
+
+		/* Confirm zero stray deliveries hit the server across all negative cases */
+		ack = 'C';
+		CHECK(ctx, write_all(srv_cmd[1], &ack, 1) == 0 &&
+		      read_all(srv_ready[0], &ack, 1) == 0 && ack == '0',
+		      "server saw zero stray deliveries across all SID rejections");
+
+		/* 4. Positive: NULL optional RequiredServerSid succeeds */
+		{
+			struct lpc_port_view cv;
+			uint64_t ph = HANDLE_SENTINEL;
+			int32_t st;
+
+			memset(&cv, 0, sizeof(cv));
+			cv.length = sizeof(cv);
+			cv.section_handle = sec_rw;
+			cv.view_size = 4096;
+			st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+						PTR(&cv), 0, 0, 0, 0, 0);
+			CHECK(ctx, st == STATUS_SUCCESS && ph != HANDLE_SENTINEL && ph != 0 &&
+			      cv.view_base != 0,
+			      "NtSecureConnectPort with NULL RequiredServerSid succeeds");
+			if (ph != HANDLE_SENTINEL)
+				(void)close_handle(cfd, ph);
+			CHECK(ctx, count_shared_vmas() == shared_base,
+			      "NULL-SID connect view unmaps cleanly on close");
+		}
+
+		/* 5. Positive: matching RequiredServerSid with view + connection info succeeds */
+		{
+			struct lpc_port_view cv;
+			uint64_t ph = HANDLE_SENTINEL;
+			uint8_t cinfo[32];
+			uint32_t clen = 16;
+			int32_t st;
+
+			memset(cinfo, 0, sizeof(cinfo));
+			memcpy(cinfo, "HELLO-SID", 10);
+			memset(&cv, 0, sizeof(cv));
+			cv.length = sizeof(cv);
+			cv.section_handle = sec_rw;
+			cv.view_size = 4096;
+
+			st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+						PTR(&cv), PTR(sid_srv), 0, 0,
+						PTR(cinfo), PTR(&clen));
+			CHECK(ctx, st == STATUS_SUCCESS && ph != HANDLE_SENTINEL && ph != 0 &&
+			      cv.view_base != 0 &&
+			      memcmp((void *)(uintptr_t)cv.view_base, "SID-VIEW-OK!", 13) == 0 &&
+			      clen == 9 && memcmp(cinfo, "SID-ACK!", 9) == 0,
+			      "NtSecureConnectPort with matching primary SID succeeds with view+info");
+			if (ph != HANDLE_SENTINEL)
+				(void)close_handle(cfd, ph);
+			CHECK(ctx, count_shared_vmas() == shared_base,
+			      "matching-SID connect view unmaps cleanly on close");
+		}
+
+		/* 6. Error copy-out path with matching SID: read-only PortHandle -> AV, zero VMA leak */
+		if (ro_page != MAP_FAILED) {
+			struct lpc_port_view cv;
+			int32_t st;
+
+			memset(&cv, 0, sizeof(cv));
+			cv.length = sizeof(cv);
+			cv.section_handle = sec_rw;
+			cv.view_size = 4096;
+			st = legacy_connect_sid(cfd, 1, PTR(ro_page), PTR(&u_name), PTR(&qos),
+						PTR(&cv), PTR(sid_srv), 0, 0, 0, 0);
+			CHECK(ctx, st == STATUS_ACCESS_VIOLATION &&
+			      count_shared_vmas() == shared_base,
+			      "matching SID with read-only PortHandle returns AV with zero VMA leak");
+		}
+
+		/* 7. Same-process port duplication: owner duplicates handle and closes original */
+		ack = 'D';
+		CHECK(ctx, write_all(srv_cmd[1], &ack, 1) == 0 &&
+		      read_all(srv_ready[0], &ack, 1) == 0 && ack == '2',
+		      "server duplicated connection port handle and closed original");
+		if (ack == '2') {
+			struct lpc_port_view cv;
+			uint64_t ph = HANDLE_SENTINEL;
+			int32_t st;
+
+			memset(&cv, 0, sizeof(cv));
+			cv.length = sizeof(cv);
+			cv.section_handle = sec_rw;
+			cv.view_size = 4096;
+			cv.view_base = BASE_SENTINEL;
+			st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+						PTR(&cv), PTR(sid_other), 0, 0, 0, 0);
+			CHECK(ctx, st == STATUS_SERVER_SID_MISMATCH &&
+			      ph == HANDLE_SENTINEL &&
+			      cv.view_base == BASE_SENTINEL &&
+			      count_shared_vmas() == shared_base,
+			      "duplicated port rejects mismatched SID with zero VMA leak");
+
+			memset(&cv, 0, sizeof(cv));
+			cv.length = sizeof(cv);
+			cv.section_handle = sec_rw;
+			cv.view_size = 4096;
+			ph = HANDLE_SENTINEL;
+			st = legacy_connect_sid(cfd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+						PTR(&cv), PTR(sid_srv), 0, 0, 0, 0);
+			CHECK(ctx, st == STATUS_SUCCESS && ph != HANDLE_SENTINEL && ph != 0 &&
+			      cv.view_base != 0,
+			      "duplicated port accepts matching owner primary SID");
+			if (ph != HANDLE_SENTINEL)
+				(void)close_handle(cfd, ph);
+			CHECK(ctx, count_shared_vmas() == shared_base,
+			      "duplicated-port view unmaps cleanly on close");
+		}
+
+		ack = 'Q';
+		(void)write_all(srv_cmd[1], &ack, 1);
+
+		if (ro_page != MAP_FAILED)
+			munmap(ro_page, 4096);
+		if (guard_pair != MAP_FAILED)
+			munmap(guard_pair, 8192);
+		(void)close_handle(cfd, sec_rw);
+		close(cfd);
+cli_done:
+		cc.pass = g_pass;
+		cc.fail = g_fail;
+		(void)write_all(cli_cnt[1], &cc, sizeof(cc));
+		close(srv_ready[0]);
+		close(srv_cmd[1]);
+		close(cli_cnt[1]);
+		_exit(g_fail ? 1 : 0);
+	}
+
+	close(cli_cnt[1]);
+	CHECK(ctx, cpid > 0, "fork SID client child");
+	if (cpid > 0) {
+		finish_child_and_collect(ctx, cpid, cli_cnt[0]);
+	} else {
+		close(cli_cnt[0]);
+		msg = 'Q';
+		(void)write_all(srv_cmd[1], &msg, 1);
+	}
+	finish_child_and_collect(ctx, spid, srv_cnt[0]);
+	close(srv_ready[0]);
+	close(srv_cmd[1]);
+}
+
+static void test_secure_server_sid_cross_dup(void)
+{
+	static const uint8_t sid_owner[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0x11, 0x11, 0, 0
+	};
+	static const uint8_t sid_holder[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0, 0x22, 0x22, 0, 0
+	};
+	const char *ctx = "secure_sid_xdup";
+	char pname[128];
+	uint16_t wname[128];
+	struct ustr u_name;
+	int p_b_ready[2], p_a_to_b[2], p_b_done[2], p_owner_closed[2], p_done[2];
+	int a_cnt[2], b_cnt[2];
+	pid_t apid, bpid;
+	uint8_t byte = 0;
+
+	snprintf(pname, sizeof(pname), "\\RPC Control\\gb_lpc_views_xdup_%d", (int)getpid());
+	make_ustr(&u_name, wname, sizeof(wname) / sizeof(wname[0]), pname);
+
+	if (pipe(p_b_ready) != 0 || pipe(p_a_to_b) != 0 || pipe(p_b_done) != 0 ||
+	    pipe(p_owner_closed) != 0 || pipe(p_done) != 0 ||
+	    pipe(a_cnt) != 0 || pipe(b_cnt) != 0) {
+		CHECK(ctx, 0, "create cross-process dup pipes");
+		return;
+	}
+
+	fflush(stdout);
+	fflush(stderr);
+	bpid = fork();
+	if (bpid == 0) {
+		int bfd;
+		uint64_t dup_h = 0;
+		uint8_t rbuf[128];
+		uint64_t rlen = sizeof(rbuf);
+		int64_t poll = 0;
+		uint64_t swa[11];
+		struct child_counts cc;
+
+		alarm(10);
+		close(p_b_ready[0]);
+		close(p_a_to_b[1]);
+		close(p_b_done[0]);
+		close(p_owner_closed[0]);
+		close(p_owner_closed[1]);
+		close(p_done[1]);
+		close(a_cnt[0]);
+		close(a_cnt[1]);
+		close(b_cnt[0]);
+		g_pass = 0;
+		g_fail = 0;
+
+		bfd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+		CHECK(ctx, bfd >= 0, "holder process B open /dev/glassbone");
+		if (bfd >= 0) {
+			CHECK(ctx, set_self_primary_sid(bfd, sid_holder) == STATUS_SUCCESS,
+			      "holder process B sets distinct primary SID");
+			byte = 'B';
+			(void)write_all(p_b_ready[1], &byte, 1);
+
+			if (read_all(p_a_to_b[0], &dup_h, sizeof(dup_h)) == 0 && dup_h) {
+				memset(swa, 0, sizeof(swa));
+				swa[0] = dup_h;
+				swa[4] = PTR(rbuf);
+				swa[5] = PTR(&rlen);
+				swa[7] = PTR(&poll);
+				CHECK(ctx, svc_call(bfd, g_svc.send_wait_recv, swa) ==
+				      STATUS_ACCESS_DENIED,
+				      "non-owner holder B cannot receive on duplicated connection port");
+				byte = 'D';
+				(void)write_all(p_b_done[1], &byte, 1);
+				(void)read_all(p_done[0], &byte, 1);
+				(void)close_handle(bfd, dup_h);
+			}
+			close(bfd);
+		}
+		cc.pass = g_pass;
+		cc.fail = g_fail;
+		(void)write_all(b_cnt[1], &cc, sizeof(cc));
+		close(p_b_ready[1]);
+		close(p_a_to_b[0]);
+		close(p_b_done[1]);
+		close(p_done[0]);
+		close(b_cnt[1]);
+		_exit(g_fail ? 1 : 0);
+	}
+
+	fflush(stdout);
+	fflush(stderr);
+	apid = (bpid > 0) ? fork() : -1;
+	if (apid == 0) {
+		int afd;
+		uint64_t listen_h = 0, proc_b = 0, dup_h = 0;
+		uint64_t cid[2] = { (uint64_t)bpid << 2, 0 };
+		uint64_t oa[11], da[11];
+		struct child_counts cc;
+
+		alarm(10);
+		close(p_b_ready[1]);
+		close(p_a_to_b[0]);
+		close(p_b_done[1]);
+		close(p_owner_closed[0]);
+		close(p_done[0]);
+		close(p_done[1]);
+		close(a_cnt[0]);
+		close(b_cnt[0]);
+		close(b_cnt[1]);
+		g_pass = 0;
+		g_fail = 0;
+
+		afd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+		CHECK(ctx, afd >= 0, "owner process A open /dev/glassbone");
+		if (afd >= 0) {
+			CHECK(ctx, set_self_primary_sid(afd, sid_owner) == STATUS_SUCCESS,
+			      "owner process A sets primary SID");
+			CHECK(ctx, create_test_port(afd, pname, &listen_h) == STATUS_SUCCESS &&
+			      listen_h, "owner process A creates connection port");
+			CHECK(ctx, read_all(p_b_ready[0], &byte, 1) == 0 && byte == 'B',
+			      "holder process B ready");
+			memset(oa, 0, sizeof(oa));
+			oa[0] = PTR(&proc_b);
+			oa[1] = 0x40U; /* PROCESS_DUP_HANDLE */
+			oa[3] = PTR(cid);
+			CHECK(ctx, svc_call(afd, g_svc.open_process, oa) == STATUS_SUCCESS &&
+			      proc_b, "owner A opens holder process B for duplication");
+			if (listen_h && proc_b) {
+				memset(da, 0, sizeof(da));
+				da[0] = UINT64_MAX;
+				da[1] = listen_h;
+				da[2] = proc_b;
+				da[3] = PTR(&dup_h);
+				da[6] = 2U; /* DUPLICATE_SAME_ACCESS */
+				CHECK(ctx, svc_call(afd, g_svc.dup_object, da) == STATUS_SUCCESS &&
+				      dup_h, "owner A duplicates connection port into holder B");
+				(void)write_all(p_a_to_b[1], &dup_h, sizeof(dup_h));
+				CHECK(ctx, read_all(p_b_done[0], &byte, 1) == 0 && byte == 'D',
+				      "holder B finished non-owner receive check");
+			}
+			if (listen_h)
+				CHECK(ctx, close_handle(afd, listen_h) == STATUS_SUCCESS,
+				      "owner A closes its own port handle while B holds duplicate");
+			if (proc_b)
+				(void)close_handle(afd, proc_b);
+			close(afd);
+		}
+		byte = 'C';
+		(void)write_all(p_owner_closed[1], &byte, 1);
+		cc.pass = g_pass;
+		cc.fail = g_fail;
+		(void)write_all(a_cnt[1], &cc, sizeof(cc));
+		close(p_b_ready[0]);
+		close(p_a_to_b[1]);
+		close(p_b_done[0]);
+		close(p_owner_closed[1]);
+		close(a_cnt[1]);
+		_exit(g_fail ? 1 : 0);
+	}
+
+	close(p_b_ready[0]);
+	close(p_b_ready[1]);
+	close(p_a_to_b[0]);
+	close(p_a_to_b[1]);
+	close(p_b_done[0]);
+	close(p_b_done[1]);
+	close(p_owner_closed[1]);
+	close(p_done[0]);
+	close(a_cnt[1]);
+	close(b_cnt[1]);
+
+	CHECK(ctx, apid > 0 && bpid > 0 &&
+	      read_all(p_owner_closed[0], &byte, 1) == 0 && byte == 'C',
+	      "owner process A closed its handle while holder B stays alive");
+	if (byte == 'C') {
+		struct sec_qos qos = { sizeof(qos), 2, 0, 0, 0 };
+		uint64_t ph = HANDLE_SENTINEL;
+		int32_t st;
+
+		st = legacy_connect_sid(g_fd, 1, PTR(&ph), PTR(&u_name), PTR(&qos),
+					0, PTR(sid_owner), 0, 0, 0, 0);
+		CHECK(ctx, st == STATUS_OBJECT_NAME_NOT_FOUND && ph == HANDLE_SENTINEL,
+		      "closing owner handle disconnects port even while another process holds duplicate");
+		if (ph != HANDLE_SENTINEL)
+			(void)close_handle(g_fd, ph);
+	}
+
+	byte = 'X';
+	(void)write_all(p_done[1], &byte, 1);
+	close(p_owner_closed[0]);
+	close(p_done[1]);
+	if (apid > 0)
+		finish_child_and_collect(ctx, apid, a_cnt[0]);
+	else
+		close(a_cnt[0]);
+	if (bpid > 0)
+		finish_child_and_collect(ctx, bpid, b_cnt[0]);
+	else
+		close(b_cnt[0]);
+}
+
 int main(void)
 {
 	alarm(30);
@@ -2103,6 +3011,10 @@ int main(void)
 	g_svc.map_view            = svc_lookup(g_fd, "NtMapViewOfSection");
 	g_svc.unmap_view          = svc_lookup(g_fd, "NtUnmapViewOfSection");
 	g_svc.create_event        = svc_lookup(g_fd, "NtCreateEvent");
+	g_svc.create_token        = svc_lookup(g_fd, "NtCreateToken");
+	g_svc.set_info_thread     = svc_lookup(g_fd, "NtSetInformationThread");
+	g_svc.dup_object          = svc_lookup(g_fd, "NtDuplicateObject");
+	g_svc.open_process        = svc_lookup(g_fd, "NtOpenProcess");
 
 	CHECK("init",
 	      g_svc.create_port >= 0 && g_svc.connect_port >= 0 &&
@@ -2111,8 +3023,10 @@ int main(void)
 	      g_svc.disconnect_port >= 0 && g_svc.create_port_sec >= 0 &&
 	      g_svc.delete_port_sec >= 0 && g_svc.create_sec_view >= 0 &&
 	      g_svc.delete_sec_view >= 0 && g_svc.create_section >= 0 &&
-	      g_svc.map_view >= 0 && g_svc.unmap_view >= 0 && g_svc.create_event >= 0,
-	      "lookup all required ALPC/LPC and Section kernel services");
+	      g_svc.map_view >= 0 && g_svc.unmap_view >= 0 && g_svc.create_event >= 0 &&
+	      g_svc.create_token >= 0 && g_svc.set_info_thread >= 0 &&
+	      g_svc.dup_object >= 0 && g_svc.open_process >= 0,
+	      "lookup all required ALPC/LPC, Section, and Security kernel services");
 
 	if (g_fail == 0) {
 		/* Regression validation & refusal suites first */
@@ -2128,6 +3042,10 @@ int main(void)
 		/* Short output & copyout access-violation suites */
 		test_short_output_and_copyout_errors(0);
 		test_short_output_and_copyout_errors(1);
+
+		/* RO-84: NtSecureConnectPort server SID matching, duplication, and lifetime */
+		test_secure_server_sid();
+		test_secure_server_sid_cross_dup();
 	}
 
 	close(g_fd);

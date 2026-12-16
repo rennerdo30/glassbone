@@ -137,6 +137,10 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_STATUS_PORT_DISCONNECTED       ((NTSTATUS)0xC0000037L)
 #define GB_STATUS_REPLY_MESSAGE_MISMATCH  ((NTSTATUS)0xC000021FL)
 #define GB_STATUS_INVALID_VIEW_SIZE       ((NTSTATUS)0xC000001FL)
+#define GB_STATUS_SERVER_SID_MISMATCH     ((NTSTATUS)0xC00002A0L)
+
+#define GB_ALPC_MAX_SID_SUBAUTHS          15U
+#define GB_ALPC_MAX_SID_LEN               (8U + GB_ALPC_MAX_SID_SUBAUTHS * 4U)
 
 POBJECT_TYPE gb_alpc_port_type;
 
@@ -303,6 +307,7 @@ struct gb_alpc_port {
 	bool closing; /* gb_alpc_lock serializes resource publication with last close */
 	struct gb_alpc_inbox *inbox;
 	struct gb_alpc_conn *conn;
+	PEPROCESS owner_proc; /* referenced creator/owner of GB_ALPC_CONNECTION */
 	u64 port_context;
 	atomic_t sequence;
 	u32 max_msg_len;
@@ -1229,9 +1234,14 @@ static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port)
 
 static void gb_alpc_port_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 {
-	(void)proc;
-	if (handle_count <= 1)
-		gb_alpc_disconnect_port_obj((struct gb_alpc_port *)obj);
+	struct gb_alpc_port *port = obj;
+
+	if (handle_count <= 1 ||
+	    (port->kind == GB_ALPC_CONNECTION && port->owner_proc &&
+	     proc == port->owner_proc && port->owner_proc != gb_ps_system_process() &&
+	     !gb_ob_find_handle_for_object(port->owner_proc, obj,
+					   gb_alpc_port_type, 0, 0, NULL)))
+		gb_alpc_disconnect_port_obj(port);
 }
 
 static void gb_alpc_port_delete(PVOID obj)
@@ -1242,6 +1252,10 @@ static void gb_alpc_port_delete(PVOID obj)
 	gb_alpc_conn_put(port->conn);
 	port->conn = NULL;
 	gb_alpc_port_detach_inbox(port);
+	if (port->owner_proc) {
+		gb_ps_dereference(port->owner_proc);
+		port->owner_proc = NULL;
+	}
 }
 
 static const struct gb_ob_native_procs gb_alpc_port_procs = {
@@ -1531,6 +1545,64 @@ static NTSTATUS gb_alpc_client_level(u64 address, bool alpc, u32 *level)
 	return STATUS_SUCCESS;
 }
 
+struct gb_alpc_sid {
+	u8 bytes[GB_ALPC_MAX_SID_LEN];
+	u8 len;
+};
+
+static NTSTATUS gb_alpc_capture_sid(bool from_kernel, u64 sid_ptr,
+				    struct gb_alpc_sid *out)
+{
+	u8 hdr[8];
+	u8 sub_count;
+	size_t len;
+
+	memset(out, 0, sizeof(*out));
+	if (!sid_ptr)
+		return STATUS_INVALID_SID;
+	if (sid_ptr > U64_MAX - sizeof(hdr) ||
+	    gb_alpc_copy_in(from_kernel, hdr, sid_ptr, sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	if (hdr[0] != SID_REVISION)
+		return STATUS_INVALID_SID;
+	sub_count = hdr[1];
+	if (sub_count > GB_ALPC_MAX_SID_SUBAUTHS)
+		return STATUS_INVALID_SID;
+	len = 8U + (size_t)sub_count * 4U;
+	if (sid_ptr > U64_MAX - len)
+		return STATUS_ACCESS_VIOLATION;
+	memcpy(out->bytes, hdr, sizeof(hdr));
+	if (len > sizeof(hdr) &&
+	    gb_alpc_copy_in(from_kernel, out->bytes + sizeof(hdr),
+			    sid_ptr + sizeof(hdr), len - sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	out->len = (u8)len;
+	return STATUS_SUCCESS;
+}
+
+/* Verify the required SID against the listener's primary process identity only.
+ * Never fall back to the caller's process or any thread impersonation token.
+ */
+static NTSTATUS gb_alpc_verify_server_sid(PEPROCESS srv_proc,
+					  const struct gb_alpc_sid *req_sid)
+{
+	PVOID srv_tok;
+	u8 srv_sid[GB_ALPC_MAX_SID_LEN];
+	size_t srv_len;
+
+	if (!srv_proc)
+		return GB_STATUS_SERVER_SID_MISMATCH;
+	srv_tok = gb_se_reference_primary_token(srv_proc);
+	if (!srv_tok)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	srv_len = gb_se_copy_token_user_sid(srv_tok, srv_sid, sizeof(srv_sid));
+	gb_se_dereference_token(srv_tok);
+	if (srv_len < 8 || srv_len != req_sid->len ||
+	    memcmp(srv_sid, req_sid->bytes, srv_len) != 0)
+		return GB_STATUS_SERVER_SID_MISMATCH;
+	return STATUS_SUCCESS;
+}
+
 /* NtAlpcCreatePort(PHANDLE PortHandle, POBJECT_ATTRIBUTES OA, PALPC_PORT_ATTRIBUTES PortAttrs) */
 NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 {
@@ -1546,6 +1618,7 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	ULONG handle_attrs = 0;
 	bool has_name;
 	PVOID obj = NULL;
+	PEPROCESS owner_proc = NULL;
 	struct gb_alpc_port *port;
 	HANDLE h = NULL;
 	u32 max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
@@ -1554,6 +1627,8 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
 	has_name = gb_alpc_read_oa_key(from_kernel, oa_ptr, key, sizeof(key), &handle_attrs);
+	if (gb_alpc_is_kptr(from_kernel, out_ptr))
+		handle_attrs |= GB_OBJ_KERNEL_HANDLE;
 	if (pa_ptr) {
 		struct gb_alpc_port_attrs_u pa;
 
@@ -1563,15 +1638,23 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 			max_msg_len = (u32)pa.max_msg_len;
 	}
 
+	owner_proc = (handle_attrs & GB_OBJ_KERNEL_HANDLE) ?
+		     gb_ps_system_process() : gb_ps_current_process();
+	if (!owner_proc || !gb_ps_reference(owner_proc))
+		return STATUS_NO_MEMORY;
+
 	st = gb_ob_create_object(gb_alpc_port_type, NULL, handle_attrs, NULL, sizeof(*port), &obj);
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		gb_ps_dereference(owner_proc);
 		return st;
+	}
 	port = obj;
 	port->header.Type = NotificationEvent;
 	port->header.Size = sizeof(DISPATCHER_HEADER) / sizeof(u32);
 	port->header.WaitListHead.Flink = &port->header.WaitListHead;
 	port->header.WaitListHead.Blink = &port->header.WaitListHead;
 	port->kind = GB_ALPC_CONNECTION;
+	port->owner_proc = owner_proc; /* ref transferred; dropped in gb_alpc_port_delete */
 	INIT_LIST_HEAD(&port->reg_node);
 	port->max_msg_len = max_msg_len;
 	{
@@ -1597,8 +1680,6 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 		mutex_unlock(&gb_alpc_lock);
 	}
 
-	if (gb_alpc_is_kptr(from_kernel, out_ptr))
-		handle_attrs |= GB_OBJ_KERNEL_HANDLE;
 	st = gb_ob_create_handle(obj, GB_ALPC_PORT_ALL_ACCESS, handle_attrs, &h);
 	gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
@@ -1609,7 +1690,8 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	return st;
 }
 
-static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const u64 *a)
+static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const u64 *a,
+				       u64 required_sid_ptr)
 {
 	u64 out_ptr = a[0];
 	u64 conn_msg_ptr = a[6];
@@ -1619,6 +1701,9 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 	const s64 *timeout = NULL;
 	bool is_srm = !strcmp(key, "sermcommandport");
 	bool is_power = !strcmp(key, "powerport");
+	bool has_req_sid = false;
+	struct gb_alpc_sid req_sid;
+	PEPROCESS srv_proc = NULL;
 	struct gb_alpc_inbox *srv_inbox = NULL, *cli_inbox = NULL;
 	struct gb_alpc_conn *conn = NULL;
 	PVOID port_obj = NULL;
@@ -1635,6 +1720,12 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		st = gb_alpc_client_level(a[3], true, &level);
 		if (!NT_SUCCESS(st))
 			return st;
+	}
+	if (required_sid_ptr) {
+		st = gb_alpc_capture_sid(from_kernel, required_sid_ptr, &req_sid);
+		if (!NT_SUCCESS(st))
+			return st;
+		has_req_sid = true;
 	}
 	if (to_ptr) {
 		if (gb_alpc_copy_in(from_kernel, &to_val, to_ptr, sizeof(to_val)))
@@ -1661,23 +1752,46 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		}
 	}
 
-	if (!is_srm && !is_power) {
+	if (is_srm || is_power) {
+		srv_proc = gb_ps_system_process();
+		if (srv_proc && !gb_ps_reference(srv_proc))
+			srv_proc = NULL;
+	} else {
 		struct gb_alpc_port *srv;
 
 		mutex_lock(&gb_alpc_lock);
 		srv = gb_alpc_find_port_locked(key);
-		if (srv && srv->inbox) {
+		if (srv && srv->inbox && !srv->closing) {
 			srv_inbox = srv->inbox;
 			gb_alpc_inbox_get(srv_inbox);
+			if (srv->owner_proc && gb_ps_reference(srv->owner_proc))
+				srv_proc = srv->owner_proc;
 		}
 		mutex_unlock(&gb_alpc_lock);
 		if (!srv_inbox) {
+			if (srv_proc)
+				gb_ps_dereference(srv_proc);
 			if (unlikely(gb_trace_session))
 				pr_info_ratelimited("glassbone[session]: missing ALPC pid=%d name=%*pE\n",
 					task_tgid_vnr(current), (int)strnlen(key, 255), key);
 			kfree(req_data);
 			return STATUS_OBJECT_NAME_NOT_FOUND;
 		}
+	}
+
+	if (has_req_sid) {
+		st = gb_alpc_verify_server_sid(srv_proc, &req_sid);
+		if (!NT_SUCCESS(st)) {
+			if (srv_proc)
+				gb_ps_dereference(srv_proc);
+			gb_alpc_inbox_put(srv_inbox);
+			kfree(req_data);
+			return st;
+		}
+	}
+	if (srv_proc) {
+		gb_ps_dereference(srv_proc);
+		srv_proc = NULL;
 	}
 
 	cli_inbox = gb_alpc_inbox_alloc();
@@ -1821,6 +1935,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 
 		if (buf_len_ptr &&
 		    gb_alpc_copy_in(from_kernel, &cap, buf_len_ptr, sizeof(cap))) {
+			gb_alpc_abort_connect(conn);
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1836,6 +1951,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		if (gb_alpc_copy_out(from_kernel, conn_msg_ptr, &pm, sizeof(pm)) ||
 		    (copy_n > 0 && conn->connect_reply &&
 		     gb_alpc_copy_out(from_kernel, (conn_msg_ptr + GB_PORT_MESSAGE_LEN), conn->connect_reply, copy_n))) {
+			gb_alpc_abort_connect(conn);
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
@@ -1845,6 +1961,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 
 			if (gb_alpc_copy_out(from_kernel, buf_len_ptr, &total,
 					 sizeof(total))) {
+				gb_alpc_abort_connect(conn);
 				gb_alpc_conn_put(conn);
 				gb_alpc_inbox_put(cli_inbox);
 				return STATUS_ACCESS_VIOLATION;
@@ -1880,7 +1997,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 	return st;
 }
 
-/* NtAlpcConnectPort(PortHandle, PUNICODE_STRING PortName, ...) */
+/* NtAlpcConnectPort(PortHandle, PUNICODE_STRING PortName, ..., PSID RequiredServerSid, ...) */
 NTSTATUS gb_svc_NtAlpcConnectPort(const u64 *a)
 {
 	return gb_alpc_NtAlpcConnectPort(false, a);
@@ -1892,10 +2009,13 @@ NTSTATUS gb_alpc_NtAlpcConnectPort(bool from_kernel, const u64 *a)
 
 	if (!gb_alpc_read_ustr_key(from_kernel, a[1], key, sizeof(key)))
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_alpc_connect_common(from_kernel, key, a);
+	return gb_alpc_connect_common(from_kernel, key, a, a[5]);
 }
 
-/* NtAlpcConnectPortEx(PortHandle, POBJECT_ATTRIBUTES ConnectionPortOA, ...) */
+/* NtAlpcConnectPortEx(PortHandle, POBJECT_ATTRIBUTES ConnectionPortOA, ...,
+ *                     PSECURITY_DESCRIPTOR ServerSecurityRequirements, ...)
+ * Parameter a[5] is a security descriptor, never a PSID.
+ */
 NTSTATUS gb_svc_NtAlpcConnectPortEx(const u64 *a)
 {
 	return gb_alpc_NtAlpcConnectPortEx(false, a);
@@ -1907,7 +2027,7 @@ NTSTATUS gb_alpc_NtAlpcConnectPortEx(bool from_kernel, const u64 *a)
 
 	if (!gb_alpc_read_oa_key(from_kernel, a[1], key, sizeof(key), NULL))
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_alpc_connect_common(from_kernel, key, a);
+	return gb_alpc_connect_common(from_kernel, key, a, 0);
 }
 
 /* x64 legacy LPC PORT_VIEW (0x30 = 48 bytes) & REMOTE_PORT_VIEW (0x18 = 24 bytes) */
@@ -1936,11 +2056,15 @@ struct gb_lpc_remote_view_u {
 static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secure)
 {
 	u64 out_ptr = a[0], cli_view_ptr = a[3];
+	u64 required_sid_ptr = secure ? a[4] : 0;
 	u64 srv_view_ptr = a[secure ? 5 : 4];
 	u64 max_msg_ptr = a[secure ? 6 : 5];
 	u64 conn_info_ptr = a[secure ? 7 : 6];
 	u64 conn_len_ptr = a[secure ? 8 : 7];
 	bool kernel = gb_alpc_is_kptr(from_kernel, out_ptr);
+	bool has_req_sid = false;
+	struct gb_alpc_sid req_sid;
+	PEPROCESS srv_proc = NULL;
 	char key[256];
 	struct gb_alpc_port *srv, *cli;
 	struct gb_alpc_inbox *listener = NULL, *inbox = NULL;
@@ -1963,6 +2087,12 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 		st = gb_alpc_client_level(a[2], false, &level);
 		if (!NT_SUCCESS(st))
 			return st;
+	}
+	if (required_sid_ptr) {
+		st = gb_alpc_capture_sid(from_kernel, required_sid_ptr, &req_sid);
+		if (!NT_SUCCESS(st))
+			return st;
+		has_req_sid = true;
 	}
 	if (cli_view_ptr) {
 		if (gb_alpc_copy_in(from_kernel, &cv, cli_view_ptr, sizeof(cv)))
@@ -1987,12 +2117,27 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 	if (srv && srv->inbox && !srv->closing) {
 		listener = srv->inbox;
 		gb_alpc_inbox_get(listener);
+		if (srv->owner_proc && gb_ps_reference(srv->owner_proc))
+			srv_proc = srv->owner_proc;
 		if (srv->max_msg_len)
 			max_msg = srv->max_msg_len;
 	}
 	mutex_unlock(&gb_alpc_lock);
-	if (!listener)
+	if (!listener) {
+		if (srv_proc)
+			gb_ps_dereference(srv_proc);
 		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+
+	if (has_req_sid) {
+		st = gb_alpc_verify_server_sid(srv_proc, &req_sid);
+		if (!NT_SUCCESS(st))
+			goto done;
+	}
+	if (srv_proc) {
+		gb_ps_dereference(srv_proc);
+		srv_proc = NULL;
+	}
 
 	st = STATUS_NO_MEMORY;
 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
@@ -2139,6 +2284,8 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 abort:
 	gb_alpc_abort_connect(conn);
 done:
+	if (srv_proc)
+		gb_ps_dereference(srv_proc);
 	if (obj)
 		gb_ob_dereference(obj);
 	gb_alpc_unmap_view_free(remote, true);
@@ -2240,6 +2387,12 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 		return st;
 	}
 	listen_port = listen_obj;
+	if (!from_kernel && listen_port->kind == GB_ALPC_CONNECTION &&
+	    listen_port->owner_proc && gb_ps_current_process() != listen_port->owner_proc) {
+		gb_ob_dereference(listen_obj);
+		kfree(reply_data);
+		return STATUS_ACCESS_DENIED;
+	}
 
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry(pc, &gb_alpc_pending_conns, node) {
@@ -2509,6 +2662,11 @@ NTSTATUS gb_alpc_NtAlpcSendWaitReceivePort(bool from_kernel, const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	port = port_obj;
+	if (!from_kernel && port->kind == GB_ALPC_CONNECTION &&
+	    port->owner_proc && gb_ps_current_process() != port->owner_proc) {
+		gb_ob_dereference(port_obj);
+		return STATUS_ACCESS_DENIED;
+	}
 
 	if (send_msg_ptr) {
 		struct gb_port_message_u pm;
