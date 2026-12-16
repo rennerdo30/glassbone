@@ -1213,6 +1213,16 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
 	}
 
+	if (unlikely(gb_trace_session) &&
+	    (req->ssn == 0x14a9U || req->ssn == 0x151fU)) {
+		PEPROCESS proc = gb_ps_current_process();
+
+		pr_info("glassbone[session]: w32 ssn=0x%04x pid=%d sid=%u -> 0x%llx\n",
+			req->ssn, task_tgid_vnr(current),
+			proc ? gb_ps_process_session_id(proc) : 0U,
+			(unsigned long long)req->ret);
+	}
+
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[w32]: ssn=0x%04x fn=%px nargs=%u a=(0x%llx,0x%llx,0x%llx,0x%llx) -> 0x%llx\n",
 			req->ssn, fn, nargs,

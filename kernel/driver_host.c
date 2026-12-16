@@ -287,7 +287,8 @@ static void gb_kuser_populate_static(u8 *page)
 	*(u16 *)(page + 0x2D6) = 10;          /* CyclesPerYield */
 	*(u32 *)(page + 0x2D8) = GB_PS_INTERACTIVE_SESSION; /* ActiveConsoleId */
 	*(u32 *)(page + 0x2E8) = (u32)min_t(unsigned long, totalram_pages(), U32_MAX);
-	*(u32 *)(page + 0x2F0) = 0; /* No multi-session SKU or debugger flags. */
+	/* DbgElevationEnabled (bit 1) | DbgMultiSessionSku (bit 8) matching Windows 11 Pro. */
+	*(u32 *)(page + 0x2F0) = 0x00000102U;
 	*(u64 *)(page + 0x300) = 10000000ULL; /* QpcFrequency, in 100 ns units */
 	*(u64 *)(page + 0x310) = totalram_pages(); /* FullNumberOfPhysicalPages */
 	*(u32 *)(page + 0x330) = get_random_u32() | 1U; /* Cookie */

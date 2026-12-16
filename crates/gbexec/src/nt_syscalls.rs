@@ -5094,6 +5094,127 @@ fn nt_query_directory_file(args: &[u64; 11], is_ex: bool) -> i32 {
     status
 }
 
+fn resolve_ob_root_name(root_h: u64) -> String {
+    if root_h == 0 {
+        return String::new();
+    }
+    if kernel_sync::is_kernel_handle(root_h) {
+        let mut buf = [0u8; 528];
+        let mut ret_len: u32 = 0;
+        let qargs = [
+            root_h,
+            1, // ObjectNameInformation
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            (&mut ret_len as *mut u32) as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        if kernel_sync::call("NtQueryObject", &qargs) == STATUS_SUCCESS {
+            let len_bytes = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+            let ptr_val = u64::from_le_bytes([
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+            ]) as usize;
+            let base = buf.as_ptr() as usize;
+            if len_bytes > 0 && ptr_val >= base && ptr_val + len_bytes <= base + buf.len() {
+                let off = ptr_val - base;
+                let n = len_bytes / 2;
+                let mut units = Vec::with_capacity(n);
+                for i in 0..n {
+                    units.push(u16::from_le_bytes([buf[off + i * 2], buf[off + i * 2 + 1]]));
+                }
+                return String::from_utf16_lossy(&units);
+            }
+        }
+        return String::new();
+    }
+    with_nt(|st| match st.handles.get(&root_h) {
+        Some(NtObject::NamedDirectory(s)) => s.clone(),
+        _ => String::new(),
+    })
+}
+
+fn canonicalize_nt_section_path(root_name: &str, raw: &str) -> String {
+    let mut path = if raw.starts_with('\\') {
+        raw.to_ascii_lowercase()
+    } else if !root_name.is_empty() {
+        format!("{}\\{}", root_name.trim_end_matches('\\'), raw).to_ascii_lowercase()
+    } else {
+        raw.to_ascii_lowercase()
+    };
+
+    for _ in 0..4 {
+        if let Some(rest) = path.strip_prefix("\\sessions\\0\\basenamedobjects\\") {
+            path = format!("\\basenamedobjects\\{rest}");
+            continue;
+        }
+        if let Some(rest) = path.strip_prefix("\\sessions\\bnolinks\\0\\") {
+            path = format!("\\basenamedobjects\\{rest}");
+            continue;
+        }
+        if let Some(rest) = path.strip_prefix("\\sessions\\bnolinks\\")
+            && let Some((sid, tail)) = rest.split_once('\\')
+            && !sid.is_empty()
+            && sid.bytes().all(|b| b.is_ascii_digit())
+        {
+            path = format!("\\sessions\\{sid}\\basenamedobjects\\{tail}");
+            continue;
+        }
+        if let Some(rest) = path.strip_prefix("\\basenamedobjects\\global\\") {
+            path = format!("\\basenamedobjects\\{rest}");
+            continue;
+        }
+        if let Some(rest) = path.strip_prefix("\\basenamedobjects\\local\\") {
+            path = format!("\\basenamedobjects\\{rest}");
+            continue;
+        }
+        if let Some(rest) = path.strip_prefix("\\basenamedobjects\\session\\") {
+            path = format!("\\sessions\\bnolinks\\{rest}");
+            continue;
+        }
+        if let Some(after_sess) = path.strip_prefix("\\sessions\\")
+            && let Some((sid, rest)) = after_sess.split_once("\\basenamedobjects\\")
+            && !sid.is_empty()
+            && sid.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Some(tail) = rest.strip_prefix("global\\") {
+                path = format!("\\basenamedobjects\\{tail}");
+                continue;
+            }
+            if let Some(tail) = rest.strip_prefix("local\\") {
+                path = format!("\\sessions\\{sid}\\basenamedobjects\\{tail}");
+                continue;
+            }
+            if let Some(tail) = rest.strip_prefix("session\\") {
+                path = format!("\\sessions\\bnolinks\\{tail}");
+                continue;
+            }
+        }
+        if let Some(rest) = path.strip_prefix("global\\") {
+            path = format!("\\basenamedobjects\\{rest}");
+            continue;
+        }
+        break;
+    }
+    path
+}
+
+fn section_shm_path(canon: &str) -> String {
+    let mut shm = String::from("/dev/shm/gb_ntsec_");
+    for ch in canon.chars().take(160) {
+        shm.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            ch
+        } else {
+            '_'
+        });
+    }
+    shm
+}
+
 fn nt_create_section(args: &[u64; 11]) -> i32 {
     let out_h = args[0] as *mut u64;
     let oa = args[2] as *const ObjectAttributes;
@@ -5101,11 +5222,12 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
     let prot = args[4] as u32;
     let alloc_attrs = args[5] as u32;
     let file_h = args[6];
-    let (_, raw_name) = read_obj_attr_path(oa);
+    let (root_h, raw_name) = read_obj_attr_path(oa);
     let name_opt = if raw_name.is_empty() {
         None
     } else {
-        Some(raw_name.clone())
+        let root_name = resolve_ob_root_name(root_h);
+        Some(canonicalize_nt_section_path(&root_name, &raw_name))
     };
     let req_sz = if max_sz_ptr.is_null() {
         0usize
@@ -5208,14 +5330,7 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             fd_opt = Some(dup);
         }
     } else if let Some(ref n) = name_opt {
-        let mut shm = String::from("/dev/shm/gb_ntsec_");
-        for ch in n.chars().take(160) {
-            shm.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            });
-        }
+        let shm = section_shm_path(n);
         already_existed = Path::new(&shm).exists();
         if let Ok(f) = OpenOptions::new()
             .read(true)
@@ -8182,14 +8297,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtOpenSection" => {
             let out_h = args[0] as *mut u64;
             let (root_h, raw) = read_obj_attr_path(args[2] as *const ObjectAttributes);
-            let root_name = with_nt(|st| match st.handles.get(&root_h) {
-                Some(NtObject::NamedDirectory(s)) => s.clone(),
-                _ => String::new(),
-            });
+            let root_name = resolve_ob_root_name(root_h);
+            let canon = canonicalize_nt_section_path(&root_name, &raw);
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[gbexec-nt] NtOpenSection(root='{root_name}', '{raw}')"
+                    "[gbexec-nt] NtOpenSection(root='{root_name}', '{raw}' -> '{canon}')"
                 );
             }
             let lower = raw.to_ascii_lowercase();
@@ -8224,7 +8337,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
             }
             let existing = with_nt(|st| {
-                let eh = st.named_sections.get(&lower).copied()?;
+                let eh = st
+                    .named_sections
+                    .get(&canon)
+                    .or_else(|| st.named_sections.get(&lower))
+                    .copied()?;
                 st.handles.get(&eh).map(NtObject::clone_for_dup)
             });
             if let Some(cloned) = existing {
@@ -8257,7 +8374,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         fixed_base: base,
                     });
                     with_nt(|st| {
-                        st.named_sections.insert(lower.clone(), h);
+                        st.named_sections.insert(canon.clone(), h);
                         st.dbwin_buf = base;
                     });
                     if !out_h.is_null() {
@@ -8284,7 +8401,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         fixed_base: 0,
                     });
                     with_nt(|st| {
-                        st.named_sections.insert(lower.clone(), h);
+                        st.named_sections.insert(canon.clone(), h);
                         st.section_paths.insert(h, shm.to_string());
                     });
                     if !out_h.is_null() {
@@ -8294,26 +8411,25 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
             }
             // Cross-process named sections backed by /dev/shm/gb_ntsec_*
-            let mut shm = String::from("/dev/shm/gb_ntsec_");
-            for ch in raw.chars().take(160) {
-                shm.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                    ch
-                } else {
-                    '_'
-                });
-            }
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&shm) {
+            let shm = section_shm_path(&canon);
+            let open_res = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shm)
+                .map(|f| (f, false))
+                .or_else(|_| OpenOptions::new().read(true).open(&shm).map(|f| (f, true)));
+            if let Ok((f, readonly)) = open_res {
                 let flen = f.metadata().ok().map(|m| m.len() as usize).unwrap_or(4096);
                 let fd = f.into_raw_fd();
                 let h = alloc_handle(NtObject::Section {
                     fd: Some(fd),
                     size: flen.max(4096),
-                    readonly: false,
+                    readonly,
                     fixed_base: 0,
                 });
-                publish_section_htab(h, &shm, flen.max(4096), false);
+                publish_section_htab(h, &shm, flen.max(4096), readonly);
                 with_nt(|st| {
-                    st.named_sections.insert(lower, h);
+                    st.named_sections.insert(canon, h);
                     st.section_paths.insert(h, shm);
                 });
                 if !out_h.is_null() {
@@ -13556,5 +13672,32 @@ mod nt_core_tests {
     #[test]
     fn process_objects_cannot_be_imported_from_a_pid() {
         assert!(import_handle_from_spec("proc 42").is_none());
+    }
+
+    #[test]
+    fn named_section_paths_canonicalize_across_sessions() {
+        let s0_create =
+            canonicalize_nt_section_path("\\BaseNamedObjects", "__ComCatalogCache__");
+        let s1_global = canonicalize_nt_section_path(
+            "\\Sessions\\1\\BaseNamedObjects",
+            "Global\\__ComCatalogCache__",
+        );
+        let bare_global = canonicalize_nt_section_path("", "Global\\__ComCatalogCache__");
+        let s0_explicit = canonicalize_nt_section_path(
+            "",
+            "\\Sessions\\0\\BaseNamedObjects\\__COMCATALOGCACHE__",
+        );
+        assert_eq!(s0_create, "\\basenamedobjects\\__comcatalogcache__");
+        assert_eq!(s1_global, s0_create);
+        assert_eq!(bare_global, s0_create);
+        assert_eq!(s0_explicit, s0_create);
+        assert_eq!(section_shm_path(&s1_global), section_shm_path(&s0_create));
+
+        let s1_local =
+            canonicalize_nt_section_path("\\Sessions\\1\\BaseNamedObjects", "Local\\Foo");
+        let s1_bnolink =
+            canonicalize_nt_section_path("\\BaseNamedObjects", "Session\\1\\Foo");
+        assert_eq!(s1_local, "\\sessions\\1\\basenamedobjects\\foo");
+        assert_eq!(s1_bnolink, s1_local);
     }
 }

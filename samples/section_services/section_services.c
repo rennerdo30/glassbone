@@ -19,6 +19,7 @@
 #define STATUS_INFO_LENGTH_MISMATCH    0xC0000004U
 #define STATUS_ACCESS_VIOLATION        0xC0000005U
 #define STATUS_ACCESS_DENIED           0xC0000022U
+#define STATUS_OBJECT_TYPE_MISMATCH    0xC0000024U
 #define STATUS_FILE_INVALID            0xC0000098U
 #define STATUS_MAPPED_ALIGNMENT          0xC0000220U
 #define STATUS_CONFLICTING_ADDRESSES   0xC0000018U
@@ -33,6 +34,7 @@
 #define PAGE_WRITECOPY                 0x08U
 #define SEC_COMMIT                     0x08000000U
 #define SECTION_ALL_ACCESS             0x000F001FU
+#define OBJ_CASE_INSENSITIVE           0x00000040U
 #define OBJ_OPENIF                     0x00000080U
 #define MEM_PRESERVE_PLACEHOLDER       0x00000002U
 #define MEM_COMMIT                     0x1000U
@@ -969,6 +971,250 @@ int main(void)
 		st = svc_call(s_open, args);
 		check(st == STATUS_OBJECT_NAME_NOT_FOUND,
 		      "named section auto-unlinks when last handle closes");
+	}
+
+	/* 2b. Cross-session Object Manager namespace & Global/Local symlink resolution */
+	{
+		int32_t s_opendir = svc_lookup("NtOpenDirectoryObject");
+		uint16_t w_bno[64], w_s0[64], w_s1[64], w_rel[128], w_rel_up[128], w_loc[128];
+		char ascii_rel[128], ascii_rel_up[128], ascii_loc[128], ascii_full[128];
+		struct ustr u_bno, u_s0, u_s1, u_rel, u_rel_up, u_loc;
+		struct obj_attr oa;
+		uint64_t d_bno = 0, d_s0 = 0, d_s1 = 0;
+		uint64_t h_s0 = 0, h_s1 = 0, h_ci = 0, h_openif = 0, h_loc = 0, h_bad = 0;
+		uint64_t sz = 4096, base0 = 0, vsz0 = 0, base1 = 0, vsz1 = 0;
+		uint32_t st;
+
+		check(s_opendir >= 0, "NtOpenDirectoryObject registered for section namespace test");
+
+		make_ustr(&u_bno, w_bno, "\\BaseNamedObjects");
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &u_bno;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&d_bno;
+		args[1] = 0x000F000FU;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_opendir, args);
+		check(st == STATUS_SUCCESS && d_bno != 0, "open \\BaseNamedObjects directory");
+
+		make_ustr(&u_s0, w_s0, "\\Sessions\\0\\BaseNamedObjects");
+		oa.object_name = &u_s0;
+		args[0] = (uintptr_t)&d_s0;
+		st = svc_call(s_opendir, args);
+		check(st == STATUS_SUCCESS && d_s0 != 0, "open \\Sessions\\0\\BaseNamedObjects");
+
+		make_ustr(&u_s1, w_s1, "\\Sessions\\1\\BaseNamedObjects");
+		oa.object_name = &u_s1;
+		args[0] = (uintptr_t)&d_s1;
+		st = svc_call(s_opendir, args);
+		check(st == STATUS_SUCCESS && d_s1 != 0, "open \\Sessions\\1\\BaseNamedObjects");
+
+		/* Create via RootDirectory=\BaseNamedObjects, Name="Global\\gb_xsec_<pid>" */
+		snprintf(ascii_rel, sizeof(ascii_rel), "Global\\gb_xsec_%d", (int)getpid());
+		snprintf(ascii_rel_up, sizeof(ascii_rel_up), "GB_XSEC_%d", (int)getpid());
+		snprintf(ascii_full, sizeof(ascii_full), "\\BaseNamedObjects\\gb_xsec_%d",
+			 (int)getpid());
+		make_ustr(&u_rel, w_rel, ascii_rel);
+		make_ustr(&u_rel_up, w_rel_up, ascii_rel_up);
+
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.root_dir = d_bno;
+		oa.object_name = &u_rel;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_s0;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && h_s0 != 0,
+		      "create named section via \\BaseNamedObjects + Global\\ symlink");
+
+		/* NtQueryObject(ObjectNameInformation) reports canonical Ob path */
+		{
+			struct {
+				struct ustr u;
+				uint16_t chars[248];
+			} nbuf;
+			uint32_t nr = 0;
+			size_t expect_len = strlen(ascii_full), k;
+			int match = 0;
+
+			memset(&nbuf, 0, sizeof(nbuf));
+			memset(args, 0, sizeof(args));
+			args[0] = h_s0;
+			args[1] = 1; /* ObjectNameInformation */
+			args[2] = (uintptr_t)&nbuf;
+			args[3] = sizeof(nbuf);
+			args[4] = (uintptr_t)&nr;
+			st = svc_call(s_qobj, args);
+			if (st == STATUS_SUCCESS && nbuf.u.buffer &&
+			    nbuf.u.length == expect_len * 2) {
+				match = 1;
+				for (k = 0; k < expect_len; k++) {
+					if (nbuf.u.buffer[k] !=
+					    (uint16_t)(unsigned char)ascii_full[k]) {
+						match = 0;
+						break;
+					}
+				}
+			}
+			check(match, "ObjectNameInformation returns canonical \\BaseNamedObjects\\<name>");
+		}
+
+		/* Map in creator and write marker */
+		memset(args, 0, sizeof(args));
+		args[0] = h_s0;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base0;
+		args[6] = (uintptr_t)&vsz0;
+		args[9] = PAGE_READWRITE;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && base0 != 0, "map Global\\ section in Session 0");
+		if (base0)
+			strcpy((char *)(uintptr_t)base0, "session0-com-catalog");
+
+		/* Open SAME section via Session 1 RootDirectory + "Global\\..." symlink */
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.root_dir = d_s1;
+		oa.object_name = &u_rel;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_s1;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_open, args);
+		check(st == STATUS_SUCCESS && h_s1 != 0,
+		      "Session 1 NtOpenSection(Root=\\Sessions\\1\\BaseNamedObjects, Global\\...) resolves symlink");
+
+		memset(args, 0, sizeof(args));
+		args[0] = h_s1;
+		args[1] = (uint64_t)-1;
+		args[2] = (uintptr_t)&base1;
+		args[6] = (uintptr_t)&vsz1;
+		args[9] = PAGE_READONLY;
+		st = svc_call(s_map, args);
+		check(st == STATUS_SUCCESS && base1 != 0 &&
+		      strcmp((const char *)(uintptr_t)base1, "session0-com-catalog") == 0,
+		      "Session 1 Global\\ view reads Session 0 section pages");
+
+		/* Case-insensitive open via \Sessions\0\BaseNamedObjects */
+		oa.root_dir = d_s0;
+		oa.object_name = &u_rel_up;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		args[0] = (uintptr_t)&h_ci;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_open, args);
+		check(st == STATUS_SUCCESS && h_ci != 0,
+		      "case-insensitive NtOpenSection via \\Sessions\\0\\BaseNamedObjects succeeds");
+
+		/* OBJ_OPENIF via Session 1 Global\\ symlink returns STATUS_OBJECT_NAME_EXISTS */
+		oa.root_dir = d_s1;
+		oa.object_name = &u_rel;
+		oa.attributes = OBJ_CASE_INSENSITIVE | OBJ_OPENIF;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_openif;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_OBJECT_NAME_EXISTS && h_openif != 0,
+		      "Session 1 OBJ_OPENIF via Global\\ symlink returns STATUS_OBJECT_NAME_EXISTS");
+
+		/* Session 1 Local\\ symlink isolates section to \\Sessions\\1\\BaseNamedObjects */
+		snprintf(ascii_loc, sizeof(ascii_loc), "Local\\gb_s1_loc_%d", (int)getpid());
+		make_ustr(&u_loc, w_loc, ascii_loc);
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.root_dir = d_s1;
+		oa.object_name = &u_loc;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_loc;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&sz;
+		args[4] = PAGE_READWRITE;
+		args[5] = SEC_COMMIT;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && h_loc != 0,
+		      "create section via Session 1 Local\\ symlink succeeds");
+
+		/* Must NOT exist in \\BaseNamedObjects (Session 0 global namespace) */
+		snprintf(ascii_loc, sizeof(ascii_loc), "gb_s1_loc_%d", (int)getpid());
+		make_ustr(&u_loc, w_loc, ascii_loc);
+		oa.root_dir = d_bno;
+		oa.object_name = &u_loc;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_bad;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_open, args);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND && h_bad == 0,
+		      "Session 1 Local\\ section is isolated from \\BaseNamedObjects");
+
+		/* Opening a Directory via NtOpenSection returns STATUS_OBJECT_TYPE_MISMATCH */
+		memset(&oa, 0, sizeof(oa));
+		oa.length = sizeof(oa);
+		oa.object_name = &u_bno;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		args[0] = (uintptr_t)&h_bad;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_open, args);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH && h_bad == 0,
+		      "NtOpenSection on Directory returns STATUS_OBJECT_TYPE_MISMATCH");
+
+		if (base1) {
+			memset(args, 0, sizeof(args));
+			args[0] = (uint64_t)-1;
+			args[1] = base1;
+			svc_call(s_unmap, args);
+		}
+		if (base0) {
+			memset(args, 0, sizeof(args));
+			args[0] = (uint64_t)-1;
+			args[1] = base0;
+			svc_call(s_unmap, args);
+		}
+		if (h_loc)
+			close_handle(h_loc);
+		if (h_openif)
+			close_handle(h_openif);
+		if (h_ci)
+			close_handle(h_ci);
+		if (h_s1)
+			close_handle(h_s1);
+		if (h_s0)
+			close_handle(h_s0);
+
+		/* Verify auto-unlink across symlink after last close */
+		oa.root_dir = d_s1;
+		oa.object_name = &u_rel;
+		oa.attributes = OBJ_CASE_INSENSITIVE;
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&h_bad;
+		args[1] = SECTION_ALL_ACCESS;
+		args[2] = (uintptr_t)&oa;
+		st = svc_call(s_open, args);
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND && h_bad == 0,
+		      "Global\\ section unlinks cleanly across symlinks on last close");
+
+		if (d_s1)
+			close_handle(d_s1);
+		if (d_s0)
+			close_handle(d_s0);
+		if (d_bno)
+			close_handle(d_bno);
 	}
 
 	/* 3. Cross-process NtMapViewOfSection / NtUnmapViewOfSection (used by csrss/sxssrv) */

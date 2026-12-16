@@ -153,10 +153,7 @@ static_assert(sizeof(struct gb_sec_image_info) == 64);
 static_assert(offsetof(struct gb_sec_image_info, machine) == 48);
 
 struct gb_section {
-	struct list_head reg_node;
-	char name_key[256];
 	char file_nt_path[GLASSBONE_MAX_WIN_PATH];
-	bool registered;
 	struct file *file;
 	/* For SEC_IMAGE, file is the RVA-layout snapshot. Retain the original
 	 * separately for identity queries and keep it out of writable views.
@@ -224,7 +221,6 @@ struct gb_sec_sys_view {
 };
 
 static DEFINE_MUTEX(gb_sec_lock);
-static LIST_HEAD(gb_sec_named_list);
 static LIST_HEAD(gb_sec_views);
 static LIST_HEAD(gb_sec_sys_views);
 
@@ -356,96 +352,60 @@ static void gb_sec_flush_inode_views(struct inode *ino)
 	}
 }
 
-/* ---- Name normalization ---- */
+/* ---- User OBJECT_ATTRIBUTES capture ---- */
 
-static size_t gb_sec_append_wstr_norm(char *out, size_t pos, size_t cap,
-				      const WCHAR *wbuf, size_t nchars)
-{
-	size_t i = 0;
-
-	while (i < nchars && (wbuf[i] == '\\' || wbuf[i] == '/'))
-		i++;
-	while (nchars > i && (wbuf[nchars - 1] == '\\' || wbuf[nchars - 1] == '/'))
-		nchars--;
-	if (i >= nchars)
-		return pos;
-	if (pos > 0 && out[pos - 1] != '\\' && pos + 1 < cap)
-		out[pos++] = '\\';
-	for (; i < nchars && pos + 1 < cap; i++) {
-		WCHAR c = wbuf[i];
-
-		if (c == '/')
-			c = '\\';
-		if (c < 128)
-			out[pos++] = (char)tolower((unsigned char)c);
-	}
-	out[pos] = '\0';
-	return pos;
-}
-
-static bool gb_sec_read_oa_key(u64 oa_ptr, char *out_key, size_t cap, ULONG *out_attrs)
+static NTSTATUS gb_sec_capture_user_oa(u64 oa_ptr, WCHAR **out_buf, UNICODE_STRING *out_name,
+				       HANDLE *out_root, ULONG *out_attrs, bool *out_has_name)
 {
 	OBJECT_ATTRIBUTES oa;
 	UNICODE_STRING us;
 	WCHAR *wbuf;
-	size_t nchars, pos = 0;
+	size_t nchars;
 
-	out_key[0] = '\0';
-	if (out_attrs)
-		*out_attrs = 0;
+	*out_buf = NULL;
+	memset(out_name, 0, sizeof(*out_name));
+	*out_root = NULL;
+	*out_attrs = 0;
+	*out_has_name = false;
+
 	if (!oa_ptr)
-		return false;
+		return STATUS_SUCCESS;
 	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
-		return false;
-	if (out_attrs)
-		*out_attrs = oa.Attributes;
+		return STATUS_ACCESS_VIOLATION;
+	/* User mode cannot create kernel handles */
+	*out_attrs = oa.Attributes & ~GB_OBJ_KERNEL_HANDLE;
+	if (oa.RootDirectory) {
+		if (gb_ob_is_kernel_handle(oa.RootDirectory))
+			return STATUS_INVALID_HANDLE;
+		*out_root = oa.RootDirectory;
+	}
 	if (!oa.ObjectName)
-		return false;
+		return *out_root ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
 	if (copy_from_user(&us, (const void __user *)oa.ObjectName, sizeof(us)))
-		return false;
-	if (us.Length == 0 || !us.Buffer)
-		return false;
+		return STATUS_ACCESS_VIOLATION;
+	if (us.Length & 1)
+		return STATUS_OBJECT_NAME_INVALID;
+	if (us.Length == 0)
+		return *out_root ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
+	if (!us.Buffer)
+		return STATUS_ACCESS_VIOLATION;
 	nchars = us.Length / sizeof(WCHAR);
-	if (nchars > 512)
-		nchars = 512;
-	wbuf = kmalloc_array(nchars, sizeof(WCHAR), GFP_KERNEL);
+	if (nchars >= 260)
+		return STATUS_NAME_TOO_LONG;
+	wbuf = kmalloc_array(nchars + 1, sizeof(WCHAR), GFP_KERNEL);
 	if (!wbuf)
-		return false;
+		return STATUS_INSUFFICIENT_RESOURCES;
 	if (copy_from_user(wbuf, (const void __user *)us.Buffer, nchars * sizeof(WCHAR))) {
 		kfree(wbuf);
-		return false;
+		return STATUS_ACCESS_VIOLATION;
 	}
-	if (oa.RootDirectory && wbuf[0] != '\\' && wbuf[0] != '/') {
-		PVOID root_obj = NULL;
-
-		if (NT_SUCCESS(gb_ob_reference_by_handle(oa.RootDirectory, NULL, &root_obj, NULL))) {
-			UNICODE_STRING rname;
-			WCHAR *rbuf = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
-
-			if (rbuf &&
-			    NT_SUCCESS(gb_ob_query_name(root_obj, &rname, rbuf, 256)) &&
-			    rname.Buffer && rname.Length > 0)
-				pos = gb_sec_append_wstr_norm(out_key, pos, cap,
-							      rname.Buffer,
-							      rname.Length / sizeof(WCHAR));
-			kfree(rbuf);
-			gb_ob_dereference(root_obj);
-		}
-	}
-	pos = gb_sec_append_wstr_norm(out_key, pos, cap, wbuf, nchars);
-	kfree(wbuf);
-	return pos > 0;
-}
-
-static struct gb_section *gb_sec_find_named_locked(const char *key)
-{
-	struct gb_section *s;
-
-	list_for_each_entry(s, &gb_sec_named_list, reg_node) {
-		if (!strcmp(s->name_key, key))
-			return s;
-	}
-	return NULL;
+	wbuf[nchars] = 0;
+	out_name->Buffer = wbuf;
+	out_name->Length = (USHORT)(nchars * sizeof(WCHAR));
+	out_name->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
+	*out_buf = wbuf;
+	*out_has_name = true;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS gb_sec_write_handle_user(u64 out_ptr, HANDLE h)
@@ -458,30 +418,12 @@ static NTSTATUS gb_sec_write_handle_user(u64 out_ptr, HANDLE h)
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
-/* ---- Object Manager Close / Delete procedures ---- */
-
-static void gb_sec_unlink_named(struct gb_section *sec)
-{
-	mutex_lock(&gb_sec_lock);
-	if (sec->registered) {
-		list_del_init(&sec->reg_node);
-		sec->registered = false;
-	}
-	mutex_unlock(&gb_sec_lock);
-}
-
-static void gb_sec_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
-{
-	(void)proc;
-	if (handle_count <= 1)
-		gb_sec_unlink_named((struct gb_section *)obj);
-}
+/* ---- Object Manager Delete procedure ---- */
 
 static void gb_sec_delete(PVOID obj)
 {
 	struct gb_section *sec = obj;
 
-	gb_sec_unlink_named(sec);
 	if (sec->image_source)
 		fput(sec->image_source);
 	if (sec->file) {
@@ -491,7 +433,6 @@ static void gb_sec_delete(PVOID obj)
 }
 
 static const struct gb_ob_native_procs gb_sec_procs = {
-	.close_proc  = gb_sec_close,
 	.delete_proc = gb_sec_delete,
 };
 
@@ -920,8 +861,9 @@ out:
 	return st;
 }
 
-NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
-				  u32 alloc_attrs, struct file *backing_file)
+static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, HANDLE root,
+				    u64 max_size, u32 page_prot, u32 alloc_attrs,
+				    struct file *backing_file, PVOID *out_obj)
 {
 	PVOID obj = NULL;
 	struct gb_section *sec;
@@ -967,14 +909,14 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 			return STATUS_NO_MEMORY;
 	}
 
-	st = gb_ob_create_object(gb_mm_section_object_type, NULL, 0, NULL, sizeof(*sec), &obj);
+	st = gb_ob_create_object(gb_mm_section_object_type, name, oa_attrs, root,
+				 sizeof(*sec), &obj);
 	if (!NT_SUCCESS(st)) {
 		if (f)
 			fput(f);
 		return st;
 	}
 	sec = obj;
-	INIT_LIST_HEAD(&sec->reg_node);
 	sec->file = f;
 	sec->max_size = sz;
 	sec->page_prot = page_prot ? page_prot : GB_PAGE_READWRITE;
@@ -983,7 +925,7 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY ||
 			(page_prot & 0xFFU) == GB_PAGE_EXECUTE_READ;
 	sec->is_file_backed = backing_file != NULL;
-	if (alloc_attrs & GB_SEC_BASED)
+	if ((alloc_attrs & GB_SEC_BASED) || (name && !backing_file))
 		sec->data_hint = gb_sec_data_hint();
 	if (alloc_attrs & GB_SEC_IMAGE) {
 		st = gb_sec_build_image(sec, backing_file);
@@ -996,6 +938,13 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 
 	*out_obj = obj;
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
+				  u32 alloc_attrs, struct file *backing_file)
+{
+	return gb_sec_alloc_object(NULL, 0, NULL, max_size, page_prot, alloc_attrs,
+				   backing_file, out_obj);
 }
 
 /* User-mode process creation hands out an anonymous image section. Capture
@@ -1052,85 +1001,22 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 	return st;
 }
 
-static bool gb_sec_oa_key_kernel(POBJECT_ATTRIBUTES oa, char *out_key, size_t cap, ULONG *out_attrs)
-{
-	const WCHAR *wbuf;
-	size_t nchars, pos = 0;
-
-	out_key[0] = '\0';
-	if (out_attrs)
-		*out_attrs = 0;
-	if (!oa)
-		return false;
-	if (out_attrs)
-		*out_attrs = oa->Attributes;
-	if (!oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length == 0)
-		return false;
-	wbuf = oa->ObjectName->Buffer;
-	nchars = oa->ObjectName->Length / sizeof(WCHAR);
-	if (oa->RootDirectory && wbuf[0] != '\\' && wbuf[0] != '/') {
-		PVOID root_obj = NULL;
-
-		if (NT_SUCCESS(gb_ob_reference_by_handle(oa->RootDirectory, NULL, &root_obj, NULL))) {
-			UNICODE_STRING rname;
-			WCHAR *rbuf = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
-
-			if (rbuf &&
-			    NT_SUCCESS(gb_ob_query_name(root_obj, &rname, rbuf, 256)) &&
-			    rname.Buffer && rname.Length > 0)
-				pos = gb_sec_append_wstr_norm(out_key, pos, cap,
-							      rname.Buffer,
-							      rname.Length / sizeof(WCHAR));
-			kfree(rbuf);
-			gb_ob_dereference(root_obj);
-		}
-	}
-	pos = gb_sec_append_wstr_norm(out_key, pos, cap, wbuf, nchars);
-	return pos > 0;
-}
-
 NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 					 POBJECT_ATTRIBUTES oa, PLARGE_INTEGER max_sz,
 					 ULONG page_prot, ULONG alloc_attrs, HANDLE file_h)
 {
-	char key[256];
-	ULONG oa_attrs = 0;
-	bool has_name;
+	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
+				     oa->ObjectName : NULL;
+	ULONG oa_attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	HANDLE root = oa ? oa->RootDirectory : NULL;
 	struct file *backing = NULL;
 	PVOID obj = NULL;
-	struct gb_section *sec;
 	HANDLE h = NULL;
 	NTSTATUS st;
 
 	if (!out_h)
 		return STATUS_INVALID_PARAMETER;
 	*out_h = NULL;
-
-	has_name = gb_sec_oa_key_kernel(oa, key, sizeof(key), &oa_attrs);
-	if (has_name) {
-		PVOID existing = NULL;
-
-		mutex_lock(&gb_sec_lock);
-		sec = gb_sec_find_named_locked(key);
-		if (sec) {
-			existing = sec;
-			gb_ob_reference(existing);
-		}
-		mutex_unlock(&gb_sec_lock);
-		if (existing) {
-			if (!(oa_attrs & GB_OBJ_OPENIF)) {
-				gb_ob_dereference(existing);
-				return STATUS_OBJECT_NAME_COLLISION;
-			}
-			st = gb_ob_create_handle(existing, access ? access : GB_SEC_ALL_ACCESS,
-						 (oa_attrs & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE,
-						 &h);
-			gb_ob_dereference(existing);
-			if (NT_SUCCESS(st))
-				*out_h = h;
-			return NT_SUCCESS(st) ? GB_STATUS_OBJECT_NAME_EXISTS : st;
-		}
-	}
 
 	if (file_h) {
 		backing = gb_file_ref_filp(file_h, NULL);
@@ -1140,60 +1026,89 @@ NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 			return STATUS_INVALID_HANDLE;
 	}
 
-	st = gb_section_create_kernel(&obj, max_sz ? (u64)max_sz->QuadPart : 0,
-				      page_prot, alloc_attrs, backing);
+	st = gb_sec_alloc_object(name, oa_attrs, root, max_sz ? (u64)max_sz->QuadPart : 0,
+				 page_prot, alloc_attrs, backing, &obj);
 	if (backing)
 		fput(backing);
 	if (!NT_SUCCESS(st))
 		return st;
 
-	sec = obj;
-	if (has_name) {
-		strscpy(sec->name_key, key, sizeof(sec->name_key));
-		mutex_lock(&gb_sec_lock);
-		list_add_tail(&sec->reg_node, &gb_sec_named_list);
-		sec->registered = true;
-		if (!sec->data_hint && !sec->is_file_backed)
-			sec->data_hint = gb_sec_data_hint();
-		mutex_unlock(&gb_sec_lock);
-	}
-
-	st = gb_ob_create_handle(obj, access ? access : GB_SEC_ALL_ACCESS,
-				 (oa_attrs & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, &h);
-	gb_ob_dereference(obj);
+	st = gb_ob_insert(obj, access ? access : GB_SEC_ALL_ACCESS, 0, NULL, &h);
 	if (!NT_SUCCESS(st))
 		return st;
 	*out_h = h;
-	return STATUS_SUCCESS;
+	return st;
 }
 
 NTSTATUS gb_section_open_handle_kernel(PHANDLE out_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
 {
-	char key[256];
-	ULONG oa_attrs = 0;
+	ULONG attrs;
 	PVOID existing = NULL;
-	struct gb_section *sec;
 	HANDLE h = NULL;
 	NTSTATUS st;
 
 	if (!out_h)
 		return STATUS_INVALID_PARAMETER;
 	*out_h = NULL;
-	if (!gb_sec_oa_key_kernel(oa, key, sizeof(key), &oa_attrs))
-		return STATUS_OBJECT_NAME_NOT_FOUND;
+	if (!oa || !oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length == 0)
+		return STATUS_OBJECT_NAME_INVALID;
 
-	mutex_lock(&gb_sec_lock);
-	sec = gb_sec_find_named_locked(key);
-	if (sec) {
-		existing = sec;
-		gb_ob_reference(existing);
+	attrs = oa->Attributes | GB_OBJ_KERNEL_HANDLE;
+	if (oa->RootDirectory && oa->ObjectName->Buffer[0] != '\\') {
+		PVOID root_obj = NULL;
+		WCHAR *rbuf = NULL, *full = NULL;
+		UNICODE_STRING root_us, full_us;
+		size_t rchars, nchars, total;
+		bool need_sep;
+
+		st = gb_ob_reference_by_handle(oa->RootDirectory, NULL, &root_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		rbuf = kmalloc_array(260, sizeof(WCHAR), GFP_KERNEL);
+		if (!rbuf) {
+			gb_ob_dereference(root_obj);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memset(&root_us, 0, sizeof(root_us));
+		st = gb_ob_query_name(root_obj, &root_us, rbuf, 260);
+		gb_ob_dereference(root_obj);
+		if (!NT_SUCCESS(st)) {
+			kfree(rbuf);
+			return st;
+		}
+		rchars = root_us.Length / sizeof(WCHAR);
+		nchars = oa->ObjectName->Length / sizeof(WCHAR);
+		need_sep = (rchars > 0 && rbuf[rchars - 1] != '\\');
+		total = rchars + (need_sep ? 1 : 0) + nchars;
+		if (total >= 260) {
+			kfree(rbuf);
+			return STATUS_NAME_TOO_LONG;
+		}
+		full = kmalloc_array(total + 1, sizeof(WCHAR), GFP_KERNEL);
+		if (!full) {
+			kfree(rbuf);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		memcpy(full, rbuf, rchars * sizeof(WCHAR));
+		if (need_sep)
+			full[rchars] = '\\';
+		memcpy(full + rchars + (need_sep ? 1 : 0), oa->ObjectName->Buffer,
+		       nchars * sizeof(WCHAR));
+		full[total] = 0;
+		kfree(rbuf);
+		full_us.Length = (USHORT)(total * sizeof(WCHAR));
+		full_us.MaximumLength = (USHORT)((total + 1) * sizeof(WCHAR));
+		full_us.Buffer = full;
+		st = gb_ob_reference_by_name(&full_us, attrs, gb_mm_section_object_type, &existing);
+		kfree(full);
+	} else {
+		st = gb_ob_reference_by_name(oa->ObjectName, attrs, gb_mm_section_object_type,
+					     &existing);
 	}
-	mutex_unlock(&gb_sec_lock);
-	if (!existing)
-		return STATUS_OBJECT_NAME_NOT_FOUND;
+	if (!NT_SUCCESS(st))
+		return st;
 
-	st = gb_ob_create_handle(existing, access ? access : GB_SEC_ALL_ACCESS,
-				 (oa_attrs & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, &h);
+	st = gb_ob_create_handle(existing, access ? access : GB_SEC_ALL_ACCESS, attrs, &h);
 	gb_ob_dereference(existing);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -2836,15 +2751,17 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 	u32 page_prot = (u32)a[4];
 	u32 alloc_attrs = (u32)a[5];
 	HANDLE file_h = (HANDLE)(uintptr_t)a[6];
-	char key[256];
-	ULONG oa_attrs = 0, handle_attrs;
-	bool has_name;
+	WCHAR *name_buf = NULL;
+	UNICODE_STRING name_us;
+	HANDLE root_h = NULL;
+	ULONG oa_attrs = 0;
+	bool has_name = false;
 	u64 req_sz = 0, final_sz;
 	struct file *file = NULL;
 	PVOID obj = NULL;
 	struct gb_section *sec;
 	HANDLE h = NULL;
-	NTSTATUS st;
+	NTSTATUS st, put_st;
 
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
@@ -2866,39 +2783,9 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		return gb_sec_create_user_image(out_ptr, desired, oa_ptr, req_sz,
 						page_prot, alloc_attrs, file_h);
 
-	has_name = gb_sec_read_oa_key(oa_ptr, key, sizeof(key), &oa_attrs);
-	handle_attrs = oa_attrs & GB_OBJ_INHERIT;
-
-	/* Check existing named section before allocating shmem. */
-	if (has_name) {
-		PVOID existing = NULL;
-
-		mutex_lock(&gb_sec_lock);
-		sec = gb_sec_find_named_locked(key);
-		if (sec) {
-			existing = sec;
-			gb_ob_reference(existing);
-		}
-		mutex_unlock(&gb_sec_lock);
-
-		if (existing) {
-			if (!(oa_attrs & GB_OBJ_OPENIF)) {
-				gb_ob_dereference(existing);
-				return STATUS_OBJECT_NAME_COLLISION;
-			}
-			st = gb_ob_create_handle(existing, desired ? desired : GB_SEC_ALL_ACCESS,
-						 handle_attrs, &h);
-			gb_ob_dereference(existing);
-			if (!NT_SUCCESS(st))
-				return st;
-			st = gb_sec_write_handle_user(out_ptr, h);
-			if (!NT_SUCCESS(st)) {
-				gb_ob_close_handle(h);
-				return st;
-			}
-			return GB_STATUS_OBJECT_NAME_EXISTS;
-		}
-	}
+	st = gb_sec_capture_user_oa(oa_ptr, &name_buf, &name_us, &root_h, &oa_attrs, &has_name);
+	if (!NT_SUCCESS(st))
+		return st;
 
 	if (file_h != NULL) {
 		bool is_dir = false;
@@ -2906,38 +2793,47 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		bool ro = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 
 		file = gb_file_ref_filp(file_h, &is_dir);
-		if (!file)
-			return STATUS_NOT_IMPLEMENTED;
+		if (!file) {
+			st = STATUS_NOT_IMPLEMENTED;
+			goto out_free_name;
+		}
 		if (is_dir) {
 			fput(file);
-			return GB_STATUS_INVALID_FILE_SEC;
+			st = GB_STATUS_INVALID_FILE_SEC;
+			goto out_free_name;
 		}
 		fsz = i_size_read(file_inode(file));
 		final_sz = req_sz ? req_sz : (fsz > 0 ? (u64)fsz : PAGE_SIZE);
 		if (!ro && final_sz > (u64)fsz) {
 			if (vfs_truncate(&file->f_path, (loff_t)final_sz) != 0) {
 				fput(file);
-				return STATUS_ACCESS_DENIED;
+				st = STATUS_ACCESS_DENIED;
+				goto out_free_name;
 			}
 		}
 	} else {
 		final_sz = req_sz ? PAGE_ALIGN(req_sz) : PAGE_SIZE;
-		if (final_sz == 0 || final_sz > GB_SEC_MAX_SHMEM_SIZE)
-			return STATUS_NO_MEMORY;
+		if (final_sz == 0 || final_sz > GB_SEC_MAX_SHMEM_SIZE) {
+			st = STATUS_NO_MEMORY;
+			goto out_free_name;
+		}
 
 		file = gb_sec_shmem_setup("gb_sec", (loff_t)final_sz);
-		if (IS_ERR(file))
-			return STATUS_NO_MEMORY;
+		if (IS_ERR(file)) {
+			st = STATUS_NO_MEMORY;
+			goto out_free_name;
+		}
 	}
 
-	st = gb_ob_create_object(gb_mm_section_object_type, NULL, handle_attrs, NULL,
-				 sizeof(*sec), &obj);
+	st = gb_ob_create_object(gb_mm_section_object_type, has_name ? &name_us : NULL,
+				 oa_attrs, root_h, sizeof(*sec), &obj);
+	kfree(name_buf);
+	name_buf = NULL;
 	if (!NT_SUCCESS(st)) {
 		fput(file);
 		return st;
 	}
 	sec = obj;
-	INIT_LIST_HEAD(&sec->reg_node);
 	sec->file = file;
 	sec->max_size = final_sz;
 	sec->page_prot = page_prot ? page_prot : GB_PAGE_READWRITE;
@@ -2958,47 +2854,18 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		}
 	}
 
-	if (has_name) {
-		PVOID existing = NULL;
-
-		strscpy(sec->name_key, key, sizeof(sec->name_key));
-		mutex_lock(&gb_sec_lock);
-		existing = gb_sec_find_named_locked(sec->name_key);
-		if (existing) {
-			gb_ob_reference(existing);
-		} else {
-			list_add_tail(&sec->reg_node, &gb_sec_named_list);
-			sec->registered = true;
-		}
-		mutex_unlock(&gb_sec_lock);
-
-		if (existing) {
-			gb_ob_dereference(obj);
-			if (!(oa_attrs & GB_OBJ_OPENIF)) {
-				gb_ob_dereference(existing);
-				return STATUS_OBJECT_NAME_COLLISION;
-			}
-			st = gb_ob_create_handle(existing, desired ? desired : GB_SEC_ALL_ACCESS,
-						 handle_attrs, &h);
-			gb_ob_dereference(existing);
-			if (!NT_SUCCESS(st))
-				return st;
-			st = gb_sec_write_handle_user(out_ptr, h);
-			if (!NT_SUCCESS(st)) {
-				gb_ob_close_handle(h);
-				return st;
-			}
-			return GB_STATUS_OBJECT_NAME_EXISTS;
-		}
-	}
-
-	st = gb_ob_create_handle(obj, desired ? desired : GB_SEC_ALL_ACCESS, handle_attrs, &h);
-	gb_ob_dereference(obj);
+	st = gb_ob_insert(obj, desired ? desired : GB_SEC_ALL_ACCESS, 0, NULL, &h);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_sec_write_handle_user(out_ptr, h);
-	if (!NT_SUCCESS(st))
+	put_st = gb_sec_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(put_st)) {
 		gb_ob_close_handle(h);
+		return put_st;
+	}
+	return st;
+
+out_free_name:
+	kfree(name_buf);
 	return st;
 }
 
@@ -3012,41 +2879,12 @@ NTSTATUS gb_svc_NtCreateSectionEx(const u64 *a)
 /* NtOpenSection(PHANDLE SectionHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES OA) */
 NTSTATUS gb_svc_NtOpenSection(const u64 *a)
 {
-	u64 out_ptr = a[0];
 	ACCESS_MASK desired = (ACCESS_MASK)a[1];
-	u64 oa_ptr = a[2];
-	char key[256];
-	ULONG oa_attrs = 0;
-	PVOID existing = NULL;
-	struct gb_section *sec;
-	HANDLE h = NULL;
-	NTSTATUS st;
 
-	if (!out_ptr)
+	if (!a[0])
 		return STATUS_INVALID_PARAMETER;
-	if (!gb_sec_read_oa_key(oa_ptr, key, sizeof(key), &oa_attrs))
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-
-	mutex_lock(&gb_sec_lock);
-	sec = gb_sec_find_named_locked(key);
-	if (sec) {
-		existing = sec;
-		gb_ob_reference(existing);
-	}
-	mutex_unlock(&gb_sec_lock);
-
-	if (!existing)
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-
-	st = gb_ob_create_handle(existing, desired ? desired : GB_SEC_ALL_ACCESS,
-				 oa_attrs & GB_OBJ_INHERIT, &h);
-	gb_ob_dereference(existing);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_sec_write_handle_user(out_ptr, h);
-	if (!NT_SUCCESS(st))
-		gb_ob_close_handle(h);
-	return st;
+	return gb_ob_svc_open(a[0], desired ? desired : GB_SEC_ALL_ACCESS,
+			      a[2], gb_mm_section_object_type, 0);
 }
 
 static NTSTATUS gb_sec_resolve_process_target(HANDLE h, ACCESS_MASK access,
@@ -3974,7 +3812,7 @@ int gb_section_init(void)
 
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
-	init.ObjectTypeFlags = GB_OBTYPE_MAINTAIN_HANDLES;
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_MAINTAIN_HANDLES;
 	init.GenericMapping[0] = 0x00020004U; /* STANDARD_RIGHTS_READ | SECTION_MAP_READ */
 	init.GenericMapping[1] = 0x00020002U; /* STANDARD_RIGHTS_WRITE | SECTION_MAP_WRITE */
 	init.GenericMapping[2] = 0x00020008U; /* STANDARD_RIGHTS_EXECUTE | SECTION_MAP_EXECUTE */

@@ -362,18 +362,61 @@ static void ke_init_event_body(PVOID body, const void *ctx)
 	gb_ke_initialize_event((PKEVENT)body, c->type, c->state);
 }
 
+static void ke_trace_named_event(const char *op, u64 handle_ptr, u32 type, bool init,
+				 NTSTATUS st, bool require_name)
+{
+	HANDLE h = NULL;
+	PVOID obj = NULL;
+	WCHAR *wbuf;
+	UNICODE_STRING u = { 0 };
+	char abuf[128];
+	size_t i, n = 0;
+
+	if (!handle_ptr || !NT_SUCCESS(st))
+		return;
+	if (copy_from_user(&h, (const void __user *)(uintptr_t)handle_ptr, sizeof(h)))
+		return;
+	if (!NT_SUCCESS(gb_ob_reference_by_handle(h, gb_ke_event_type, &obj, NULL)))
+		return;
+	wbuf = kmalloc_array(128, sizeof(WCHAR), GFP_KERNEL);
+	if (wbuf) {
+		if (NT_SUCCESS(gb_ob_query_name(obj, &u, wbuf, 128))) {
+			n = min_t(size_t, u.Length / sizeof(WCHAR), sizeof(abuf) - 1);
+			for (i = 0; i < n; i++)
+				abuf[i] = wbuf[i] < 0x80 ? (char)wbuf[i] : '?';
+		}
+		abuf[n] = '\0';
+		if (!require_name || n > 0) {
+			if (require_name)
+				pr_info_ratelimited("glassbone[session]: %s(pid=%d h=0x%llx type=%u init=%u st=0x%08x name='%s')\n",
+						    op, task_tgid_vnr(current), (u64)(uintptr_t)h,
+						    type, init ? 1U : 0U, (u32)st, abuf);
+			else
+				pr_info_ratelimited("glassbone[session]: %s(pid=%d h=0x%llx name='%s')\n",
+						    op, task_tgid_vnr(current), (u64)(uintptr_t)h,
+						    abuf);
+		}
+		kfree(wbuf);
+	}
+	gb_ob_dereference(obj);
+}
+
 /* NtCreateEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, EVENT_TYPE, BOOLEAN) */
 NTSTATUS gb_svc_NtCreateEvent(const u64 *a)
 {
 	struct ke_event_init_ctx ctx;
 	u32 type = (u32)a[3];
+	NTSTATUS st;
 
 	if (type != NotificationEvent && type != SynchronizationEvent)
 		return STATUS_INVALID_PARAMETER;
 	ctx.type = type;
 	ctx.state = ((u8)a[4]) != 0;
-	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type,
-				sizeof(KEVENT), ke_init_event_body, &ctx);
+	st = gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type,
+			      sizeof(KEVENT), ke_init_event_body, &ctx);
+	if (unlikely(gb_trace_session))
+		ke_trace_named_event("NtCreateEvent", a[0], type, ctx.state, st, true);
+	return st;
 }
 
 /* NtOpenEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
@@ -381,34 +424,8 @@ NTSTATUS gb_svc_NtOpenEvent(const u64 *a)
 {
 	NTSTATUS st = gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type, 0);
 
-	if (unlikely(gb_trace_session) && NT_SUCCESS(st) && a[0]) {
-		HANDLE h = NULL;
-		PVOID obj = NULL;
-
-		if (!copy_from_user(&h, (const void __user *)(uintptr_t)a[0], sizeof(h)) &&
-		    NT_SUCCESS(gb_ob_reference_by_handle(h, gb_ke_event_type, &obj, NULL))) {
-			WCHAR *wbuf = kmalloc_array(128, sizeof(WCHAR), GFP_KERNEL);
-
-			if (wbuf) {
-				UNICODE_STRING u = { 0 };
-				char abuf[128];
-				size_t i, n = 0;
-
-				if (NT_SUCCESS(gb_ob_query_name(obj, &u, wbuf, 128))) {
-					n = min_t(size_t, u.Length / sizeof(WCHAR),
-						  sizeof(abuf) - 1);
-					for (i = 0; i < n; i++)
-						abuf[i] = wbuf[i] < 0x80 ? (char)wbuf[i] : '?';
-				}
-				abuf[n] = '\0';
-				pr_info_ratelimited("glassbone[session]: NtOpenEvent(pid=%d h=0x%llx name='%s')\n",
-						    task_tgid_vnr(current), (u64)(uintptr_t)h,
-						    abuf);
-				kfree(wbuf);
-			}
-			gb_ob_dereference(obj);
-		}
-	}
+	if (unlikely(gb_trace_session))
+		ke_trace_named_event("NtOpenEvent", a[0], 0, false, st, false);
 	return st;
 }
 

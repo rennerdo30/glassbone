@@ -902,13 +902,73 @@ static NTSTATUS NTAPI w32_ZwQueryWnfStateNameInformation(const u64 *state_name,
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_ExQueryWnfStateData(PVOID sub_or_name, PULONG change_stamp,
+struct gb_kwnf_sub {
+	u32 magic;
+	u32 event_mask;
+	u64 state_name;
+	PVOID callback;
+	PVOID callback_ctx;
+};
+
+#define GB_KWNF_SUB_MAGIC 0x4B574E46U
+
+static NTSTATUS NTAPI w32_ExQueryWnfStateData(PVOID sub_ptr, PULONG change_stamp,
 					      PVOID buf, PULONG buf_sz)
 {
+	const struct gb_kwnf_sub *sub = sub_ptr;
+	struct gb_kwnf_entry *e;
+	unsigned long flags;
+	u32 stamp = 0, cap = buf_sz ? *buf_sz : 0;
+	u32 klen = cap;
+	NTSTATUS st;
+
+	if (!sub || sub->magic != GB_KWNF_SUB_MAGIC) {
+		if (change_stamp)
+			*change_stamp = 0;
+		if (buf_sz)
+			*buf_sz = 0;
+		return STATUS_SUCCESS;
+	}
+
+	/* First check the real Ring-0 WNF store shared with user-mode services. */
+	st = gb_wnf_query_kernel(&sub->state_name, 0, &stamp, buf, &klen);
+	if (st == STATUS_BUFFER_TOO_SMALL) {
+		if (change_stamp)
+			*change_stamp = stamp;
+		if (buf_sz)
+			*buf_sz = klen;
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	if (NT_SUCCESS(st) && (stamp != 0 || klen != 0)) {
+		if (change_stamp)
+			*change_stamp = stamp;
+		if (buf_sz)
+			*buf_sz = klen;
+		return STATUS_SUCCESS;
+	}
+
+	/* Fall back to kernel-only WNF entries written via w32_ZwUpdateWnfStateData. */
+	spin_lock_irqsave(&gb_kwnf_lock, flags);
+	e = w32_kwnf_find_locked(sub->state_name);
+	if (!e) {
+		spin_unlock_irqrestore(&gb_kwnf_lock, flags);
+		if (change_stamp)
+			*change_stamp = 0;
+		if (buf_sz)
+			*buf_sz = 0;
+		return STATUS_SUCCESS;
+	}
 	if (change_stamp)
-		*change_stamp = 0;
+		*change_stamp = e->change_stamp;
 	if (buf_sz)
-		*buf_sz = 0;
+		*buf_sz = e->data_len;
+	if (e->data_len > cap) {
+		spin_unlock_irqrestore(&gb_kwnf_lock, flags);
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	if (e->data_len && buf && e->data)
+		memcpy(buf, e->data, e->data_len);
+	spin_unlock_irqrestore(&gb_kwnf_lock, flags);
 	return STATUS_SUCCESS;
 }
 
@@ -916,15 +976,31 @@ static NTSTATUS NTAPI w32_ExSubscribeWnfStateChange(PVOID *sub_out, const u64 *s
 						    ULONG event_mask, PULONG change_stamp,
 						    PVOID callback, PVOID callback_ctx)
 {
-	void *sub;
+	struct gb_kwnf_sub *sub;
 
 	if (!sub_out)
 		return STATUS_INVALID_PARAMETER;
-	sub = kzalloc(256, GFP_KERNEL);
+	sub = kzalloc(sizeof(*sub), GFP_KERNEL);
 	if (!sub)
 		return STATUS_NO_MEMORY;
-	if (change_stamp)
-		*change_stamp = 0;
+	sub->magic = GB_KWNF_SUB_MAGIC;
+	sub->event_mask = event_mask;
+	sub->state_name = state_name ? *state_name : 0;
+	sub->callback = callback;
+	sub->callback_ctx = callback_ctx;
+	if (unlikely(gb_trace_session) && state_name)
+		pr_info_ratelimited("glassbone[session]: ExSubscribeWnfStateChange name=0x%016llx mask=0x%x\n",
+				    (unsigned long long)*state_name, event_mask);
+	if (change_stamp) {
+		u32 stp = 0, zero = 0;
+
+		if (state_name &&
+		    (gb_wnf_query_kernel(state_name, 0, &stp, NULL, &zero) == STATUS_SUCCESS ||
+		     stp != 0))
+			*change_stamp = stp;
+		else
+			*change_stamp = 0;
+	}
 	*sub_out = sub;
 	return STATUS_SUCCESS;
 }
@@ -2287,6 +2363,10 @@ static ULONG NTAPI w32_RtlGetActiveConsoleId(void)
 
 static NTSTATUS NTAPI w32_RtlSetActiveConsoleId(ULONG session_id)
 {
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[session]: RtlSetActiveConsoleId(%u -> %u) pid=%d sid=%u\n",
+			gb_active_console_id, session_id, task_tgid_vnr(current),
+			gb_ps_process_session_id(gb_ps_current_process()));
 	gb_active_console_id = session_id;
 	gb_kuser_set_active_console_id(session_id);
 	return STATUS_SUCCESS;
