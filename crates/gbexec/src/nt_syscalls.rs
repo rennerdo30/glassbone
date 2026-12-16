@@ -10640,10 +10640,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 // ThreadWow64Context (29 / 0x1D): store per-thread WOW64_CONTEXT AND
                 // update the live WOW64_CPURESERVED context at TEB64->TlsSlots[1] + 4
                 // so wow64cpu!BTCpuSimulate immediately resumes at the new 32-bit Eip/Esp (NtContinue!).
-                let target_tid = with_nt(|st| match st.handles.get(&h) {
-                    Some(NtObject::Thread { tid, .. }) => *tid,
-                    _ => crate::runtime::current_win_tid(),
-                });
+                let target_tid = resolve_thread_handle_tid(h)
+                    .map(|(tid, _)| tid)
+                    .unwrap_or_else(crate::runtime::current_win_tid);
                 let data = unsafe { core::slice::from_raw_parts(info, len) }.to_vec();
                 let teb_opt = with_nt(|st| {
                     st.thread_wow64_ctx.insert(target_tid, data.clone());
@@ -10688,10 +10687,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let target_tid = if h == u64::MAX - 1 || h == 0 {
                 crate::runtime::current_win_tid()
             } else {
-                with_nt(|st| match st.handles.get(&h) {
-                    Some(NtObject::Thread { tid, .. }) => *tid,
-                    _ => 0,
-                })
+                resolve_thread_handle_tid(h).map_or(0, |(tid, _)| tid)
             };
             if target_tid != 0 && routine != 0 {
                 queue_user_apc(
@@ -10745,13 +10741,17 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let out = args[2] as *mut u8;
             let len = (args[3] as u32) as usize;
             let ret = args[4] as *mut u32;
-            let (target_tid, exit_status) = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::Thread { tid, done, .. }) => {
-                    let st_code = done.0.lock().ok().and_then(|g| *g).unwrap_or(0x0000_0103); // STATUS_PENDING (STILL_ACTIVE = 259)
-                    (*tid, st_code)
-                }
-                _ => (crate::runtime::current_win_tid(), 0x0000_0103),
-            });
+            let (target_tid, exit_status) = if let Some((tid, _)) = resolve_thread_handle_tid(h) {
+                let st_code = with_nt(|st| {
+                    st.thread_sync
+                        .get(&tid)
+                        .and_then(|(done, _)| done.0.lock().ok().and_then(|g| *g))
+                })
+                .unwrap_or(0x0000_0103); // STATUS_PENDING (STILL_ACTIVE = 259)
+                (tid, st_code)
+            } else {
+                (crate::runtime::current_win_tid(), 0x0000_0103)
+            };
             if class == 0x1D && !out.is_null() && len > 0 {
                 // ThreadWow64Context (29 / 0x1D): return stored WOW64_CONTEXT (or live cpu_area + 4)
                 let saved = with_nt(|st| st.thread_wow64_ctx.get(&target_tid).cloned());
@@ -11456,12 +11456,22 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtCreateThreadEx" => {
             let out_h = args[0] as *mut u64;
+            let desired = args[1];
+            let oa_ptr = args[2];
             let start = args[4];
             let param = args[5];
             let flags = args[6] as u32;
             let attr_list = args[10] as *const u8;
-            let suspended = (flags & 1) != 0;
-            if let Some(tid) = crate::runtime::spawn_win32_thread(start, param, suspended) {
+            let caller_suspended = (flags & 1) != 0;
+            let open_id = if !out_h.is_null() {
+                crate::runtime::kernel_service("NtOpenThread")
+            } else {
+                None
+            };
+            // Pause briefly on the start gate when opening a real kernel Thread
+            // handle so the child's _ETHREAD is guaranteed live during NtOpenThread.
+            let spawn_suspended = caller_suspended || open_id.is_some();
+            if let Some(tid) = crate::runtime::spawn_win32_thread(start, param, spawn_suspended) {
                 let (done, gate) = with_nt(|st| {
                     st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
                         (
@@ -11518,8 +11528,47 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         off += 32;
                     }
                 }
-                let h = alloc_handle(NtObject::Thread { tid, done, gate });
+                let mut kernel_h: u64 = 0;
+                if let Some(oid) = open_id {
+                    let cid: [u64; 2] = [crate::runtime::current_win_pid() as u64, tid as u64];
+                    let mut open_args = [0u64; 11];
+                    open_args[0] = (&mut kernel_h as *mut u64) as u64;
+                    open_args[1] = if desired != 0 { desired } else { 0x001F_FFFF };
+                    open_args[2] = oa_ptr;
+                    open_args[3] = cid.as_ptr() as u64;
+                    let mut ost = crate::runtime::kernel_service_call(oid, &open_args);
+                    if (ost != STATUS_SUCCESS || kernel_h == 0) && oa_ptr != 0 {
+                        open_args[2] = 0;
+                        ost = crate::runtime::kernel_service_call(oid, &open_args);
+                    }
+                    if ost == STATUS_SUCCESS && kernel_h != 0 {
+                        if let Some(set_id) =
+                            crate::runtime::kernel_service("NtSetInformationThread")
+                        {
+                            let mut set_args = [0u64; 11];
+                            set_args[0] = kernel_h;
+                            set_args[1] = 9; // ThreadQuerySetWin32StartAddress
+                            set_args[2] = (&start as *const u64) as u64;
+                            set_args[3] = 8;
+                            let _ = crate::runtime::kernel_service_call(set_id, &set_args);
+                        }
+                    } else {
+                        kernel_h = 0;
+                    }
+                }
+                if !caller_suspended && spawn_suspended {
+                    let (lock, cvar) = &*gate;
+                    if let Ok(mut s) = lock.lock() {
+                        *s = false;
+                        cvar.notify_all();
+                    }
+                }
                 if !out_h.is_null() {
+                    let h = if kernel_h != 0 {
+                        kernel_h
+                    } else {
+                        alloc_handle(NtObject::Thread { tid, done, gate })
+                    };
                     unsafe { *out_h = h };
                 }
                 STATUS_SUCCESS
@@ -11554,9 +11603,41 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtResumeThread" | "NtSuspendThread" => {
             let h = norm_nt_handle(args[0]);
             if kernel_sync::is_kernel_handle(h) || h == u64::MAX - 1 {
-                return crate::runtime::kernel_service(name)
-                    .map(|id| crate::runtime::kernel_service_call(id, args))
-                    .unwrap_or(STATUS_NOT_IMPLEMENTED);
+                let Some(id) = crate::runtime::kernel_service(name) else {
+                    return STATUS_NOT_IMPLEMENTED;
+                };
+                if name == "NtResumeThread" && kernel_sync::is_kernel_handle(h) {
+                    let tid_opt = kernel_ps::kernel_thread_tid(h);
+                    let mut k_prev: u32 = 0;
+                    let mut k_args = *args;
+                    k_args[1] = (&mut k_prev as *mut u32) as u64;
+                    let st = crate::runtime::kernel_service_call(id, &k_args);
+                    if st == STATUS_SUCCESS {
+                        let mut total_prev = k_prev;
+                        if let Some(tid) = tid_opt
+                            && let Some(gate) =
+                                with_nt(|s| s.thread_sync.get(&tid).map(|(_, g)| Arc::clone(g)))
+                        {
+                            let (lock, cvar) = &*gate;
+                            if let Ok(mut suspended) = lock.lock()
+                                && *suspended
+                            {
+                                total_prev = total_prev.saturating_add(1);
+                                if k_prev == 0 {
+                                    *suspended = false;
+                                    cvar.notify_all();
+                                }
+                            }
+                        }
+                        if args[1] != 0
+                            && let Err(wst) = creation::write(args[1], &total_prev.to_le_bytes())
+                        {
+                            return wst;
+                        }
+                    }
+                    return st;
+                }
+                return crate::runtime::kernel_service_call(id, args);
             }
             // Only same-process gbexec worker threads have a local start gate.
             let Some(gate) = with_nt(|st| match st.handles.get(&h) {

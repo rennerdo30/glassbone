@@ -318,6 +318,11 @@ pub fn is_signaled_non_consuming(h: u64) -> bool {
     if call_raw("NtQueryTimer", &args) == STATUS_SUCCESS {
         return buf[8] != 0;
     }
+    args[1] = 20; // ThreadIsTerminated
+    args[3] = 4;
+    if call_raw("NtQueryInformationThread", &args) == STATUS_SUCCESS {
+        return u32::from_ne_bytes(buf[0..4].try_into().unwrap()) != 0;
+    }
     false
 }
 
