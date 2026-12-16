@@ -78,6 +78,9 @@
 #ifndef STATUS_CANT_OPEN_ANONYMOUS
 #define STATUS_CANT_OPEN_ANONYMOUS     ((NTSTATUS)0xC00000A6L)
 #endif
+#ifndef STATUS_CANT_ENABLE_DENY_ONLY
+#define STATUS_CANT_ENABLE_DENY_ONLY   ((NTSTATUS)0xC00002B3L)
+#endif
 
 /* Windows SECURITY_SUBJECT_CONTEXT (32 bytes on x64) */
 struct gb_se_subject_context {

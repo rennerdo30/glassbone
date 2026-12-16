@@ -304,6 +304,7 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_BASIC:
 	case GB_SYSINFO_TIME_OF_DAY:
 	case GB_SYSINFO_EMULATION_BASIC:
+	case GB_SYSINFO_CODEINTEGRITY_POLICY:
 	case GB_SYSINFO_MEMORY_USAGE:
 	case GB_SYSINFO_PROCESSOR:
 	case GB_SYSINFO_PERFORMANCE:
@@ -547,6 +548,18 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		info.current_time = 116444736000000000ULL + div_u64(now, 100);
 		info.boot_time = info.current_time - div_u64(uptime, 100);
 		return gb_sysinfo_complete_copy(dst, &info, len);
+	}
+	case GB_SYSINFO_CODEINTEGRITY_POLICY: {
+		/*
+		 * SYSTEM_CODEINTEGRITYPOLICY_INFORMATION (32 bytes):
+		 *   ULONG Options; ULONG HVCIOptions; ULONGLONG Version; GUID PolicyGuid;
+		 * Code integrity / HVCI policy is not enforced (consistent with class 0x67).
+		 */
+		static const u8 ci_policy[32];
+
+		if (len != sizeof(ci_policy))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(ci_policy));
+		return gb_sysinfo_complete_copy(dst, ci_policy, sizeof(ci_policy));
 	}
 	case GB_SYSINFO_MEMORY_USAGE: {
 		struct gb_sysinfo_memory mem;

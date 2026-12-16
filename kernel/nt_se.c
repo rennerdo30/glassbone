@@ -12,6 +12,7 @@
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/capability.h>
+#include <linux/sched/signal.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
@@ -1005,9 +1006,27 @@ static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
 	u32 req_explicit = desired & ~GB_MAXIMUM_ALLOWED;
 	u32 granted = 0, denied = 0;
 
+	/*
+	 * ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege regardless of
+	 * whether the security descriptor has a NULL or non-NULL DACL.
+	 */
+	if (req_explicit & GB_ACCESS_SYSTEM_SECURITY) {
+		bool has_sec_priv;
+
+		down_read(&tok->lock);
+		has_sec_priv = gb_se_token_has_priv_locked(tok, GB_SE_SECURITY_PRIVILEGE);
+		up_read(&tok->lock);
+		if (!has_sec_priv) {
+			*granted_out = 0;
+			*access_status_out = STATUS_PRIVILEGE_NOT_HELD;
+			return STATUS_SUCCESS;
+		}
+		granted |= GB_ACCESS_SYSTEM_SECURITY;
+	}
+
 	if (!has_sd || !dacl_present || !dacl) {
 		/* NULL DACL or absent DACL grants all requested access in NT. */
-		granted = req_explicit;
+		granted |= req_explicit;
 		if (want_max)
 			granted |= full_all;
 		*granted_out = granted;
@@ -1017,13 +1036,6 @@ static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
 
 	down_read(&tok->lock);
 
-	/* ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege */
-	if (req_explicit & GB_ACCESS_SYSTEM_SECURITY) {
-		if (gb_se_token_has_priv_locked(tok, GB_SE_SECURITY_PRIVILEGE))
-			granted |= GB_ACCESS_SYSTEM_SECURITY;
-		else
-			denied |= GB_ACCESS_SYSTEM_SECURITY;
-	}
 	/* SeTakeOwnershipPrivilege grants WRITE_OWNER */
 	if (((req_explicit & GB_WRITE_OWNER) || want_max) &&
 	    gb_se_token_has_priv_locked(tok, GB_SE_TAKE_OWNERSHIP_PRIVILEGE))
@@ -4080,14 +4092,20 @@ NTSTATUS gb_svc_NtAdjustGroupsToken(const u64 *a)
 	struct gb_se_group *req_groups = NULL;
 	struct gb_se_group *prev_groups = NULL;
 	u32 req_cnt = 0, prev_cnt = 0, i, j;
+	bool all_assigned = true;
 	NTSTATUS st;
 
 	if (!reset && !new_state_ptr)
 		return STATUS_INVALID_PARAMETER;
 
 	st = gb_se_ref_token_handle(tok_h, &tok, NULL);
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[session]: NtAdjustGroupsToken pid=%d h=%#lx -> %08x\n",
+					    task_tgid_vnr(current), (unsigned long)(uintptr_t)tok_h,
+					    (u32)st);
 		return st;
+	}
 
 	if (!reset) {
 		st = gb_se_copy_groups_from_user(new_state_ptr, &req_groups, &req_cnt);
@@ -4098,6 +4116,27 @@ NTSTATUS gb_svc_NtAdjustGroupsToken(const u64 *a)
 	}
 
 	down_write(&tok->lock);
+
+	/* Validate requested SIDs: detect unknown SIDs and deny-only enable attempts */
+	if (!reset) {
+		for (j = 0; j < req_cnt; j++) {
+			bool found = false;
+
+			for (i = 0; i < tok->group_count; i++) {
+				if (!gb_se_sid_equal(&tok->groups[i].sid, &req_groups[j].sid))
+					continue;
+				found = true;
+				if ((tok->groups[i].attributes & GB_SE_GROUP_USE_FOR_DENY_ONLY) &&
+				    (req_groups[j].attributes & GB_SE_GROUP_ENABLED)) {
+					st = STATUS_CANT_ENABLE_DENY_ONLY;
+					goto out_unlock;
+				}
+				break;
+			}
+			if (!found)
+				all_assigned = false;
+		}
+	}
 
 	if (prev_state_ptr && tok->group_count > 0) {
 		prev_groups = kcalloc(tok->group_count, sizeof(*prev_groups), GFP_KERNEL);
@@ -4114,7 +4153,8 @@ NTSTATUS gb_svc_NtAdjustGroupsToken(const u64 *a)
 		u32 cur = tok->groups[i].attributes;
 		u32 next = cur;
 
-		if (cur & (GB_SE_GROUP_MANDATORY | GB_SE_GROUP_INTEGRITY))
+		if (cur & (GB_SE_GROUP_MANDATORY | GB_SE_GROUP_INTEGRITY |
+			   GB_SE_GROUP_USE_FOR_DENY_ONLY))
 			continue;
 		if (reset) {
 			next = (cur & GB_SE_GROUP_ENABLED_BY_DEFAULT) ?
@@ -4140,20 +4180,14 @@ NTSTATUS gb_svc_NtAdjustGroupsToken(const u64 *a)
 				      prev_groups, prev_cnt, false);
 		if (!NT_SUCCESS(st))
 			goto out_unlock;
-	} else if (ret_len_ptr) {
-		u32 zero = 0;
-
-		if (copy_to_user((void __user *)(uintptr_t)ret_len_ptr, &zero, sizeof(zero))) {
-			st = STATUS_ACCESS_VIOLATION;
-			goto out_unlock;
-		}
 	}
 
 	/* Apply changes */
 	for (i = 0; i < tok->group_count; i++) {
 		u32 cur = tok->groups[i].attributes;
 
-		if (cur & (GB_SE_GROUP_MANDATORY | GB_SE_GROUP_INTEGRITY))
+		if (cur & (GB_SE_GROUP_MANDATORY | GB_SE_GROUP_INTEGRITY |
+			   GB_SE_GROUP_USE_FOR_DENY_ONLY))
 			continue;
 		if (reset) {
 			tok->groups[i].attributes = (cur & GB_SE_GROUP_ENABLED_BY_DEFAULT) ?
@@ -4170,13 +4204,16 @@ NTSTATUS gb_svc_NtAdjustGroupsToken(const u64 *a)
 		}
 	}
 	tok->modified_id = gb_se_alloc_luid();
-	st = STATUS_SUCCESS;
+	st = all_assigned ? STATUS_SUCCESS : STATUS_NOT_ALL_ASSIGNED;
 
 out_unlock:
 	up_write(&tok->lock);
 	kfree(prev_groups);
 	kfree(req_groups);
 	gb_ob_dereference(tok);
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[session]: NtAdjustGroupsToken pid=%d reset=%u cnt=%u -> %08x\n",
+				    task_tgid_vnr(current), (u32)reset, req_cnt, (u32)st);
 	return st;
 }
 
@@ -4337,6 +4374,28 @@ NTSTATUS gb_svc_NtCompareTokens(const u64 *a)
 
 /* ---- NtAccessCheck / NtAccessCheckByType / *AndAuditAlarm ---- */
 
+static void gb_se_trace_access_denied(struct gb_se_token *tok, u32 desired,
+				      u32 granted, NTSTATUS access_st,
+				      bool dacl_present, u32 dacl_len)
+{
+	u32 rid = 0, grp_cnt = 0;
+	u8 auth = 0, sub_cnt = 0;
+
+	down_read(&tok->lock);
+	grp_cnt = tok->group_count;
+	if (tok->user.len >= 8) {
+		auth = tok->user.bytes[7];
+		sub_cnt = tok->user.bytes[1];
+		if (sub_cnt >= 1 && 8U + (size_t)sub_cnt * 4U <= tok->user.len)
+			memcpy(&rid, tok->user.bytes + 8U + (size_t)(sub_cnt - 1) * 4U,
+			       sizeof(rid));
+	}
+	up_read(&tok->lock);
+	pr_info_ratelimited("glassbone[session]: AccessCheck denied pid=%d desired=%#x granted=%#x st=%08x user=S-1-%u-(n=%u,rid=%u) groups=%u dacl=%u/%u\n",
+			    task_tgid_vnr(current), desired, granted, (u32)access_st,
+			    auth, sub_cnt, rid, grp_cnt, (u32)dacl_present, dacl_len);
+}
+
 static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 					struct gb_se_token *tok, u32 desired_access,
 					u64 mapping_ptr, u64 privset_ptr, u64 privset_len_ptr,
@@ -4370,8 +4429,12 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 	if (sd_ptr) {
 		st = gb_se_copy_sd_from_user(sd_ptr, &dacl_present, &dacl, &dacl_len,
 					     &owner_sid, &has_owner);
-		if (!NT_SUCCESS(st))
+		if (!NT_SUCCESS(st)) {
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[session]: AccessCheck bad SD pid=%d st=%08x\n",
+						    task_tgid_vnr(current), (u32)st);
 			return st;
+		}
 	}
 
 	/* Validate optional PrivilegeSet output buffer */
@@ -4410,6 +4473,9 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 			  has_pself ? &pself_sid : NULL,
 			  desired_access, has_map ? &map : NULL,
 			  &granted, &access_st);
+	if (unlikely(gb_trace_session && !NT_SUCCESS(access_st)))
+		gb_se_trace_access_denied(tok, desired_access, granted, access_st,
+					  dacl_present, dacl_len);
 	kfree(dacl);
 
 	if (copy_to_user((void __user *)(uintptr_t)granted_ptr, &granted, sizeof(granted)) ||
@@ -4572,6 +4638,9 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 				  has_pself ? &pself_sid : NULL,
 				  desired_access, has_map ? &map : NULL,
 				  &granted, &access_st);
+		if (unlikely(gb_trace_session && !NT_SUCCESS(access_st)))
+			gb_se_trace_access_denied(tok, desired_access, granted, access_st,
+						  dacl_present, dacl_len);
 		kfree(dacl);
 	}
 
@@ -5048,12 +5117,15 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 {
 	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u32 sec_info = (u32)a[1];
 	u64 sd_ptr = a[2];
 	PVOID obj = NULL;
 	bool deref = false;
 	bool dacl_present = false, has_owner = false;
-	u8 *dacl = NULL, *packed = NULL;
-	u32 dacl_len = 0, total, owner_off = 0, group_off = 0, dacl_off = 0;
+	bool set_owner = !sec_info || (sec_info & 0x1U);
+	bool set_dacl = !sec_info || (sec_info & 0x4U);
+	u8 *dacl = NULL, *packed = NULL, *old_sd = NULL;
+	u32 dacl_len = 0, old_len = 0, total, owner_off = 0, group_off = 0, dacl_off = 0;
 	struct gb_se_sid owner_sid;
 	struct gb_sd_relative_u *hdr;
 	NTSTATUS st;
@@ -5076,6 +5148,48 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 				     &owner_sid, &has_owner);
 	if (!NT_SUCCESS(st))
 		goto out_deref;
+
+	/* Preserve existing owner or DACL components not selected by SecurityInformation. */
+	if (!set_owner)
+		has_owner = false;
+	if (!set_dacl) {
+		kfree(dacl);
+		dacl = NULL;
+		dacl_len = 0;
+		dacl_present = false;
+	}
+	if ((!set_owner || !set_dacl) &&
+	    NT_SUCCESS(gb_ob_get_security_desc(obj, &old_sd, &old_len)) &&
+	    old_sd && old_len >= sizeof(struct gb_sd_relative_u)) {
+		const struct gb_sd_relative_u *orel = (const struct gb_sd_relative_u *)old_sd;
+
+		if (orel->revision == SECURITY_DESCRIPTOR_REVISION &&
+		    (orel->control & SE_SELF_RELATIVE)) {
+			if (!set_owner && orel->owner >= sizeof(*orel) && orel->owner < old_len &&
+			    gb_se_sid_from_buf(old_sd + orel->owner, old_len - orel->owner,
+					       &owner_sid))
+				has_owner = true;
+			if (!set_dacl) {
+				dacl_present = (orel->control & SE_DACL_PRESENT) != 0;
+				if (dacl_present && orel->dacl >= sizeof(*orel) &&
+				    orel->dacl <= old_len - sizeof(ACL)) {
+					const ACL *oacl = (const ACL *)(old_sd + orel->dacl);
+
+					if (oacl->AclSize >= sizeof(ACL) &&
+					    oacl->AclSize <= old_len - orel->dacl) {
+						dacl = kmemdup(oacl, oacl->AclSize, GFP_KERNEL);
+						if (!dacl) {
+							kfree(old_sd);
+							st = STATUS_NO_MEMORY;
+							goto out_deref;
+						}
+						dacl_len = oacl->AclSize;
+					}
+				}
+			}
+		}
+	}
+	kfree(old_sd);
 
 	total = 20U;
 	if (has_owner && owner_sid.len >= 8) {

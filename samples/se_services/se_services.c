@@ -28,10 +28,12 @@
 #define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED          ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
+#define STATUS_PRIVILEGE_NOT_HELD     ((int32_t)0xC0000061)
 #define STATUS_NO_TOKEN               ((int32_t)0xC000007C)
 #define STATUS_BAD_IMPERSONATION      ((int32_t)0xC00000A5)
 #define STATUS_BAD_TOKEN_TYPE         ((int32_t)0xC00000A7)
 #define STATUS_NOT_FOUND              ((int32_t)0xC0000225)
+#define STATUS_CANT_ENABLE_DENY_ONLY  ((int32_t)0xC00002B3)
 
 #define CURRENT_PROCESS               ((uint64_t)-1LL)
 #define CURRENT_THREAD                ((uint64_t)-2LL)
@@ -514,6 +516,58 @@ static void test_privileges_groups_filter_compare(void)
 		CHECK((ga[1].attrs & SE_GROUP_ENABLED) == 0, "Optional group not disabled!");
 	}
 
+	/* AdjustGroups: unknown SID returns STATUS_NOT_ALL_ASSIGNED and preserves ret when prev==NULL */
+	{
+		static const uint8_t SID_UNKNOWN[12] = { 1, 1, 0,0,0,0,0,5, 99,0,0,0 };
+		struct {
+			uint32_t count;
+			uint32_t pad;
+			struct sid_and_attrs g[1];
+		} gunk = { 1, 0, { { (uint64_t)(uintptr_t)SID_UNKNOWN, SE_GROUP_ENABLED, 0 } } };
+		uint32_t keep_ret = 0xCAFE1234U;
+
+		a[0] = t1;
+		a[1] = 0;
+		a[2] = (uint64_t)(uintptr_t)&gunk;
+		a[3] = 0;
+		a[4] = 0;
+		a[5] = (uint64_t)(uintptr_t)&keep_ret;
+		st = svc_call("NtAdjustGroupsToken", a, 6);
+		CHECK(st == STATUS_NOT_ALL_ASSIGNED && keep_ret == 0xCAFE1234U,
+		      "AdjustGroups unknown SID: st=0x%x ret=0x%x", st, keep_ret);
+	}
+
+	/* FilterToken with DISABLE_MAX_PRIVILEGE and SID_CUSTOM_B disabled (USE_FOR_DENY_ONLY) */
+	{
+		struct {
+			uint32_t count;
+			uint32_t pad;
+			struct sid_and_attrs g[1];
+		} sdis = { 1, 0, { { (uint64_t)(uintptr_t)SID_CUSTOM_B, 0, 0 } } };
+		uint64_t t_deny = 0;
+
+		a[0] = t1;
+		a[1] = 0;
+		a[2] = (uint64_t)(uintptr_t)&sdis;
+		a[3] = 0;
+		a[4] = 0;
+		a[5] = (uint64_t)(uintptr_t)&t_deny;
+		st = svc_call("NtFilterToken", a, 6);
+		CHECK(st == STATUS_SUCCESS && t_deny != 0, "NtFilterToken(disable CustomB): 0x%x", st);
+
+		sdis.g[0].attrs = SE_GROUP_ENABLED;
+		a[0] = t_deny;
+		a[1] = 0;
+		a[2] = (uint64_t)(uintptr_t)&sdis;
+		a[3] = 0;
+		a[4] = 0;
+		a[5] = 0;
+		st = svc_call("NtAdjustGroupsToken", a, 6);
+		CHECK(st == STATUS_CANT_ENABLE_DENY_ONLY,
+		      "AdjustGroups enable deny-only expected 0xc00002b3 got 0x%x", st);
+		close_handle(t_deny);
+	}
+
 	/* FilterToken with DISABLE_MAX_PRIVILEGE keeps only SeChangeNotifyPrivilege (23) */
 	a[0] = t1;
 	a[1] = 1; /* DISABLE_MAX_PRIVILEGE */
@@ -699,6 +753,74 @@ static void test_access_check(void)
 		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
 		      "CallbackObject ACE(12) GENERIC_WRITE expected DENIED: acc=0x%x granted=0x%x",
 		      acc_st, granted);
+	}
+
+	/* ACCESS_SYSTEM_SECURITY without SeSecurityPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
+	{
+		uint8_t null_dacl_sd[32];
+
+		memset(null_dacl_sd, 0, sizeof(null_dacl_sd));
+		null_dacl_sd[0] = 1;
+		*(uint16_t *)(null_dacl_sd + 2) = 0x8004; /* SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL) */
+
+		pset_len = sizeof(pset);
+		a[0] = (uint64_t)(uintptr_t)sd_buf;
+		a[1] = tok;
+		a[2] = 0x01000000U; /* ACCESS_SYSTEM_SECURITY */
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_PRIVILEGE_NOT_HELD && granted == 0,
+		      "AccessCheck ACCESS_SYSTEM_SECURITY (DACL): st=0x%x acc=0x%x granted=0x%x",
+		      st, acc_st, granted);
+
+		pset_len = sizeof(pset);
+		a[0] = (uint64_t)(uintptr_t)null_dacl_sd;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_PRIVILEGE_NOT_HELD && granted == 0,
+		      "AccessCheck ACCESS_SYSTEM_SECURITY (NULL DACL): st=0x%x acc=0x%x granted=0x%x",
+		      st, acc_st, granted);
+	}
+
+	/* NtAccessCheckAndAuditAlarm (11 args) using impersonated thread token */
+	{
+		uint64_t aa[11];
+		uint64_t null_tok = 0;
+		uint8_t gen_on_close = 0xFF;
+
+		a[0] = CURRENT_THREAD;
+		a[1] = 5; /* ThreadImpersonationToken */
+		a[2] = (uint64_t)(uintptr_t)&tok;
+		a[3] = sizeof(tok);
+		st = svc_call("NtSetInformationThread", a, 4);
+		CHECK(st == STATUS_SUCCESS, "Impersonate for AuditAlarm: 0x%x", st);
+
+		memset(aa, 0, sizeof(aa));
+		aa[4] = (uint64_t)(uintptr_t)sd_buf;
+		aa[5] = 0x80000000U; /* GENERIC_READ -> 0x0001 ALLOWED */
+		aa[6] = (uint64_t)(uintptr_t)&map;
+		aa[8] = (uint64_t)(uintptr_t)&granted;
+		aa[9] = (uint64_t)(uintptr_t)&acc_st;
+		aa[10] = (uint64_t)(uintptr_t)&gen_on_close;
+		granted = 0;
+		acc_st = -1;
+		st = svc_call("NtAccessCheckAndAuditAlarm", aa, 11);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS &&
+		      granted == 0x0001 && gen_on_close == 0,
+		      "AuditAlarm GENERIC_READ: st=0x%x acc=0x%x granted=0x%x goc=%u",
+		      st, acc_st, granted, gen_on_close);
+
+		aa[5] = 0x40000000U; /* GENERIC_WRITE -> DENIED */
+		gen_on_close = 0xFF;
+		st = svc_call("NtAccessCheckAndAuditAlarm", aa, 11);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED &&
+		      granted == 0 && gen_on_close == 0,
+		      "AuditAlarm GENERIC_WRITE expected DENIED: st=0x%x acc=0x%x granted=0x%x goc=%u",
+		      st, acc_st, granted, gen_on_close);
+
+		a[0] = CURRENT_THREAD;
+		a[1] = 5;
+		a[2] = (uint64_t)(uintptr_t)&null_tok;
+		a[3] = sizeof(null_tok);
+		(void)svc_call("NtSetInformationThread", a, 4);
 	}
 
 	close_handle(tok);
@@ -895,6 +1017,43 @@ static void test_lowbox_anonymous_and_security_object(void)
 	CHECK(st == STATUS_SUCCESS && own_off >= 20 && own_off + sizeof(SID_EVERYONE) <= ret &&
 	      memcmp(buf + own_off, SID_EVERYONE, sizeof(SID_EVERYONE)) == 0,
 	      "NtQuerySecurityObject reads back set owner SID: st=0x%x off=%u", st, own_off);
+
+	/* Partial NtSetSecurityObject(DACL_SECURITY_INFORMATION) preserves existing owner SID */
+	{
+		uint8_t dacl_sd[64];
+		uint8_t *acl = dacl_sd + 20;
+		uint16_t ace_sz = 8 + sizeof(SID_EVERYONE);
+		uint16_t acl_sz = 8 + ace_sz;
+
+		memset(dacl_sd, 0, sizeof(dacl_sd));
+		dacl_sd[0] = 1;
+		*(uint16_t *)(dacl_sd + 2) = 0x8004; /* SE_SELF_RELATIVE | SE_DACL_PRESENT */
+		*(uint32_t *)(dacl_sd + 16) = 20;
+		acl[0] = 2;
+		*(uint16_t *)(acl + 2) = acl_sz;
+		*(uint16_t *)(acl + 4) = 1;
+		acl[8] = 0;
+		*(uint16_t *)(acl + 10) = ace_sz;
+		*(uint32_t *)(acl + 12) = 0x001F0003U;
+		memcpy(acl + 16, SID_EVERYONE, sizeof(SID_EVERYONE));
+
+		a[0] = ev; a[1] = 0x4; a[2] = (uint64_t)(uintptr_t)dacl_sd;
+		st = svc_call("NtSetSecurityObject", a, 3);
+		CHECK(st == STATUS_SUCCESS, "NtSetSecurityObject(DACL only): 0x%x", st);
+
+		memset(buf, 0, sizeof(buf));
+		a[0] = ev; a[1] = 0x5; a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+		a[4] = (uint64_t)(uintptr_t)&ret;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		own_off = *(uint32_t *)(buf + 4);
+		uint32_t dacl_off = *(uint32_t *)(buf + 16);
+		CHECK(st == STATUS_SUCCESS && own_off >= 20 &&
+		      own_off + sizeof(SID_EVERYONE) <= ret &&
+		      memcmp(buf + own_off, SID_EVERYONE, sizeof(SID_EVERYONE)) == 0 &&
+		      dacl_off >= 20 && dacl_off + acl_sz <= ret,
+		      "Partial SetSecurityObject(DACL) preserves owner & stores DACL: st=0x%x own=%u dacl=%u",
+		      st, own_off, dacl_off);
+	}
 	close_handle(ev);
 
 	/* 4. NtSetUuidSeed */

@@ -3888,6 +3888,10 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 			u32 req = (flags & 0xcU) >> 2;
 
 			if (level < req) {
+				if (unlikely(gb_trace_session))
+					pr_info_ratelimited("glassbone[session]: NtAlpcImpersonateClientOfPort pid=%d flags=%#x level=%u req=%u -> ACCESS_DENIED\n",
+							    task_tgid_vnr(current), flags,
+							    level, req);
 				gb_ob_dereference(tok);
 				return STATUS_ACCESS_DENIED;
 			}
@@ -3899,6 +3903,9 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 			st = gb_se_impersonate_token_kernel(tok, target);
 	}
 	gb_ob_dereference(tok);
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[session]: NtAlpcImpersonateClientOfPort pid=%d flags=%#x level=%u -> %08x\n",
+				    task_tgid_vnr(current), flags, level, (u32)st);
 	return st;
 }
 

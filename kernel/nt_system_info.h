@@ -18,6 +18,7 @@
 #define GB_SYSINFO_TIME_OF_DAY           3U
 #define GB_SYSINFO_PROCESSOR_PERFORMANCE 8U
 #define GB_SYSINFO_EMULATION_BASIC       0x3eU
+#define GB_SYSINFO_CODEINTEGRITY_POLICY  0xa4U
 #define GB_SYSINFO_MEMORY_USAGE          0xb6U
 
 /* NT group-0 logical processor ceiling for KAFFINITY / CCHAR NumberOfProcessors */

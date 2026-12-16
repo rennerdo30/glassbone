@@ -28,8 +28,10 @@
 #define CLS_PROCESSOR               1U
 #define CLS_PERFORMANCE             2U
 #define CLS_PROCESSOR_PERFORMANCE   8U
+#define CLS_CODEINTEGRITY_POLICY    0xA4U
 
 #define BASIC_SIZE                  0x40U
+#define CI_POLICY_SIZE              0x20U
 #define PROC_SIZE                   0x0CU
 #define PERF_SIZE_V1                0x138U
 #define PERF_SIZE_V2                0x148U
@@ -547,6 +549,36 @@ static void test_processor_performance_info(const struct abi_basic *basic)
 	      "CpuPerf: SystemPerformanceInformation.IdleProcessTime brackets sum(CpuPerf.IdleTime)");
 }
 
+static void test_code_integrity_policy_info(void)
+{
+	uint8_t buf[64];
+	uint32_t ret_len = 0;
+
+	CHECK(qsi(CLS_CODEINTEGRITY_POLICY, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ret_len == CI_POLICY_SIZE, "CiPolicy(0xa4): len=0 probe reports 0x20");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_CODEINTEGRITY_POLICY, buf, CI_POLICY_SIZE - 1, &ret_len) ==
+	      STATUS_INFO_LENGTH_MISMATCH && ret_len == CI_POLICY_SIZE &&
+	      is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "CiPolicy(0xa4): undersize fails without modifying buffer");
+
+	ret_len = 0;
+	CHECK(qsi(CLS_CODEINTEGRITY_POLICY, buf, CI_POLICY_SIZE + 1, &ret_len) ==
+	      STATUS_INFO_LENGTH_MISMATCH && ret_len == CI_POLICY_SIZE &&
+	      is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+	      "CiPolicy(0xa4): oversize fails (exact size enforced)");
+
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	ret_len = 0;
+	CHECK(qsi(CLS_CODEINTEGRITY_POLICY, buf, CI_POLICY_SIZE, &ret_len) == STATUS_SUCCESS &&
+	      ret_len == CI_POLICY_SIZE &&
+	      is_all_byte(buf, CI_POLICY_SIZE, 0) &&
+	      is_all_byte(buf + CI_POLICY_SIZE, sizeof(buf) - CI_POLICY_SIZE, CANARY_BYTE),
+	      "CiPolicy(0xa4): exact 32-byte buffer succeeds with zeroed policy");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -570,6 +602,7 @@ int main(void)
 	test_processor_info(&basic);
 	test_performance_info(&basic);
 	test_processor_performance_info(&basic);
+	test_code_integrity_policy_info();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);
