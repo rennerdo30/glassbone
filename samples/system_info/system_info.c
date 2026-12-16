@@ -1010,6 +1010,59 @@ static void test_round11_sysinfo_classes(void)
 	      "ShadowStack(0xdd): returns 0 (CET inactive)");
 }
 
+static void test_round14_sysinfo_classes(void)
+{
+	uint8_t buf[64];
+	uint32_t ret_len = 0;
+
+	/* 0x3A SystemComPlusPackage: len<4 -> MISMATCH(4); len>=4 -> 0x40 (4B) */
+	ret_len = 0;
+	CHECK(qsi(0x3AU, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U &&
+	      qsi(0x3AU, buf, 2, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U,
+	      "ComPlusPackage(0x3a): len<4 returns STATUS_INFO_LENGTH_MISMATCH (4)");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	CHECK(qsi(0x3AU, buf, 4, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      read_u32(buf, 0) == 0x40U && buf[4] == CANARY_BYTE,
+	      "ComPlusPackage(0x3a): len=4 returns 0x40 (COMPLUS_ENABLE_64BIT)");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	CHECK(qsi(0x3AU, buf, 16, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      read_u32(buf, 0) == 0x40U && is_all_byte(buf + 4, 12, CANARY_BYTE),
+	      "ComPlusPackage(0x3a): len=16 writes only 4 bytes and preserves tail");
+
+	/* 0x25 SystemRegistryQuotaInformation: len<16 -> MISMATCH(16); len>=16 -> 16B */
+	ret_len = 0;
+	CHECK(qsi(0x25U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 16U &&
+	      qsi(0x25U, buf, 12, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 16U,
+	      "RegistryQuota(0x25): len<16 returns STATUS_INFO_LENGTH_MISMATCH (16)");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	CHECK(qsi(0x25U, buf, 16, &ret_len) == STATUS_SUCCESS && ret_len == 16U &&
+	      read_u32(buf, 0) == 0xFFFFFFFFU && read_u64(buf, 8) > 0ULL &&
+	      buf[16] == CANARY_BYTE,
+	      "RegistryQuota(0x25): returns valid 16-byte quota structure");
+
+	/* 0xC4 SystemKernelVaShadowInformation: len<4 -> MISMATCH(4); len>=4 -> 4B */
+	ret_len = 0;
+	CHECK(qsi(0xC4U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 4U,
+	      "KernelVaShadow(0xc4): len=0 returns STATUS_INFO_LENGTH_MISMATCH (4)");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	CHECK(qsi(0xC4U, buf, 8, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      read_u32(buf, 0) == 0U && buf[4] == CANARY_BYTE,
+	      "KernelVaShadow(0xc4): writes 4 bytes and preserves tail");
+
+	/* 0xC9 SystemSpeculationControlInformation: len<4 -> MISMATCH(8); len=4 -> 4B; len>=8 -> 8B */
+	ret_len = 0;
+	CHECK(qsi(0xC9U, NULL, 0, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 8U,
+	      "SpeculationControl(0xc9): len=0 returns STATUS_INFO_LENGTH_MISMATCH (8)");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	CHECK(qsi(0xC9U, buf, 4, &ret_len) == STATUS_SUCCESS && ret_len == 4U &&
+	      read_u32(buf, 0) == 0U && buf[4] == CANARY_BYTE,
+	      "SpeculationControl(0xc9): len=4 writes 4 bytes cleanly");
+	memset(buf, CANARY_BYTE, sizeof(buf));
+	CHECK(qsi(0xC9U, buf, 16, &ret_len) == STATUS_SUCCESS && ret_len == 8U &&
+	      read_u64(buf, 0) == 0ULL && buf[8] == CANARY_BYTE,
+	      "SpeculationControl(0xc9): len>=8 writes 8 bytes and preserves tail");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -1042,6 +1095,7 @@ int main(void)
 	test_set_priority_separation();
 	test_round10_sysinfo_classes();
 	test_round11_sysinfo_classes();
+	test_round14_sysinfo_classes();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

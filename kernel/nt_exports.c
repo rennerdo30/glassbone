@@ -1876,6 +1876,9 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 			if (NT_SUCCESS(st) && hi) {
 				hi->HandleAttributes = 0;
 				hi->GrantedAccess = granted;
+			} else if (unlikely(gb_trace_session && !NT_SUCCESS(st))) {
+				pr_info_ratelimited("glassbone[ob]: ObReferenceObjectByHandle(h=%px type=%px mode=%u) -> 0x%08x\n",
+						    handle, obj_type, (u32)access_mode, (u32)st);
 			}
 			return st;
 		}
@@ -1885,6 +1888,9 @@ static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
 	ent = gb_khandle_find_locked(handle);
 	if (!ent) {
 		spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[ob]: ObReferenceObjectByHandle(h=%px type=%px mode=%u) -> INVALID_HANDLE\n",
+					    handle, obj_type, (u32)access_mode);
 		if (unlikely(gb_trace_nt)) {
 			void *ra = __builtin_return_address(0);
 			PVOID img = gb_host_find_image_base_for_ptr(ra);
@@ -5645,6 +5651,20 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 	case 0: /* ProcessBasicInformation */
 		st = gb_vm_process_basic(proc, proc_info, proc_info_len, ret_len);
 		break;
+	case 4: { /* ProcessTimes (KERNEL_USER_TIMES, 32B) */
+		struct {
+			LONGLONG create_time;
+			LONGLONG exit_time;
+			LONGLONG kernel_time;
+			LONGLONG user_time;
+		} times = { };
+		const struct gb_ps_layout *l = &gb_ps_layout;
+
+		times.create_time = READ_ONCE(*(LONGLONG *)gb_ps_field(proc, l->eprocess_create_time));
+		times.exit_time = READ_ONCE(*(LONGLONG *)gb_ps_field(proc, l->eprocess_exit_time));
+		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &times, sizeof(times));
+		break;
+	}
 	case 7: { /* ProcessDebugPort */
 		ULONG_PTR port = 0;
 
@@ -5750,6 +5770,12 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		u32 subsys = 1U; /* SubsystemInformationTypeWin32 */
 
 		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &subsys, sizeof(subsys));
+		break;
+	}
+	case 87: { /* ProcessSecurityDomainInformation (8B) */
+		u64 domain = 0ULL;
+
+		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &domain, sizeof(domain));
 		break;
 	}
 	default:
@@ -10454,6 +10480,12 @@ static PIRP NTAPI nt_IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
 	return irp;
 }
 
+static PIRP NTAPI nt_IoAllocateIrpEx(PDEVICE_OBJECT dev_obj, CCHAR stack_size, BOOLEAN charge_quota)
+{
+	(void)dev_obj;
+	return nt_IoAllocateIrp(stack_size, charge_quota);
+}
+
 static void gb_irp_activity_clear(PIRP irp);
 
 static void NTAPI nt_IoFreeIrp(PIRP irp)
@@ -11679,17 +11711,75 @@ static NTSTATUS NTAPI nt_RtlSetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
 	return STATUS_SUCCESS;
 }
 
+#ifndef SE_OWNER_DEFAULTED
+#define SE_OWNER_DEFAULTED              0x0001U
+#endif
+#ifndef SE_GROUP_DEFAULTED
+#define SE_GROUP_DEFAULTED              0x0002U
+#endif
+#ifndef SE_SACL_PRESENT
+#define SE_SACL_PRESENT                 0x0010U
+#endif
+#ifndef SE_SACL_DEFAULTED
+#define SE_SACL_DEFAULTED               0x0020U
+#endif
+#ifndef ACCESS_DENIED_ACE_TYPE
+#define ACCESS_DENIED_ACE_TYPE          1U
+#endif
+
+struct gb_sd_rel {
+	UCHAR  Revision;
+	UCHAR  Sbz1;
+	USHORT Control;
+	ULONG  Owner;
+	ULONG  Group;
+	ULONG  Sacl;
+	ULONG  Dacl;
+};
+_Static_assert(sizeof(struct gb_sd_rel) == 20, "x64 SECURITY_DESCRIPTOR_RELATIVE size");
+
+static void gb_sd_get_ptrs(PVOID raw_sd, PSID *owner, PSID *group, PACL *sacl, PACL *dacl)
+{
+	PSECURITY_DESCRIPTOR abs = (PSECURITY_DESCRIPTOR)raw_sd;
+	struct gb_sd_rel *rel = (struct gb_sd_rel *)raw_sd;
+
+	if (abs->Control & SE_SELF_RELATIVE) {
+		if (owner)
+			*owner = rel->Owner ? (PSID)((u8 *)raw_sd + rel->Owner) : NULL;
+		if (group)
+			*group = rel->Group ? (PSID)((u8 *)raw_sd + rel->Group) : NULL;
+		if (sacl)
+			*sacl = ((rel->Control & SE_SACL_PRESENT) && rel->Sacl) ?
+				(PACL)((u8 *)raw_sd + rel->Sacl) : NULL;
+		if (dacl)
+			*dacl = ((rel->Control & SE_DACL_PRESENT) && rel->Dacl) ?
+				(PACL)((u8 *)raw_sd + rel->Dacl) : NULL;
+	} else {
+		if (owner)
+			*owner = (PSID)abs->Owner;
+		if (group)
+			*group = (PSID)abs->Group;
+		if (sacl)
+			*sacl = (abs->Control & SE_SACL_PRESENT) ? abs->Sacl : NULL;
+		if (dacl)
+			*dacl = (abs->Control & SE_DACL_PRESENT) ? abs->Dacl : NULL;
+	}
+}
+
 static NTSTATUS NTAPI nt_RtlGetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
 						      BOOLEAN *dacl_present,
 						      PACL *dacl,
 						      BOOLEAN *dacl_defaulted)
 {
+	PACL resolved = NULL;
+
 	if (!sd || !dacl_present || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
 		return STATUS_INVALID_PARAMETER;
 	if (sd->Control & SE_DACL_PRESENT) {
+		gb_sd_get_ptrs(sd, NULL, NULL, NULL, &resolved);
 		*dacl_present = 1;
 		if (dacl)
-			*dacl = sd->Dacl;
+			*dacl = resolved;
 		if (dacl_defaulted)
 			*dacl_defaulted = (sd->Control & SE_DACL_DEFAULTED) ? 1 : 0;
 	} else {
@@ -11704,20 +11794,23 @@ static NTSTATUS NTAPI nt_RtlGetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
 
 static ULONG NTAPI nt_RtlLengthSecurityDescriptor(PSECURITY_DESCRIPTOR sd)
 {
-	ULONG total = sizeof(SECURITY_DESCRIPTOR);
+	PSID owner = NULL, group = NULL;
+	PACL sacl = NULL, dacl = NULL;
+	ULONG total;
 
 	if (!sd)
 		return 0;
-	if (!(sd->Control & SE_SELF_RELATIVE)) {
-		if (sd->Owner)
-			total += nt_RtlLengthSid((PSID)sd->Owner);
-		if (sd->Group)
-			total += nt_RtlLengthSid((PSID)sd->Group);
-		if (sd->Dacl)
-			total += sd->Dacl->AclSize;
-		if (sd->Sacl)
-			total += sd->Sacl->AclSize;
-	}
+	gb_sd_get_ptrs(sd, &owner, &group, &sacl, &dacl);
+	total = (sd->Control & SE_SELF_RELATIVE) ?
+		(ULONG)sizeof(struct gb_sd_rel) : (ULONG)sizeof(SECURITY_DESCRIPTOR);
+	if (owner)
+		total += ALIGN(nt_RtlLengthSid(owner), 4U);
+	if (group)
+		total += ALIGN(nt_RtlLengthSid(group), 4U);
+	if (sacl)
+		total += ALIGN((ULONG)sacl->AclSize, 4U);
+	if (dacl)
+		total += ALIGN((ULONG)dacl->AclSize, 4U);
 	return total;
 }
 
@@ -11734,15 +11827,14 @@ static NTSTATUS NTAPI nt_RtlCreateAcl(PACL acl, ULONG acl_len, ULONG acl_rev)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
-						ACCESS_MASK access_mask, PSID sid)
+static NTSTATUS gb_rtl_add_std_ace(PACL acl, UCHAR ace_type, UCHAR ace_flags,
+				   ACCESS_MASK access_mask, PSID sid)
 {
 	ULONG sid_len, ace_size;
 	size_t off;
 	USHORT i;
 	PACCESS_ALLOWED_ACE ace;
 
-	(void)ace_rev;
 	if (!acl || !sid)
 		return STATUS_INVALID_PARAMETER;
 	sid_len = nt_RtlLengthSid(sid);
@@ -11764,13 +11856,20 @@ static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
 		return STATUS_ALLOTTED_SPACE_EXCEEDED;
 
 	ace = (PACCESS_ALLOWED_ACE)((u8 *)acl + off);
-	ace->Header.AceType = ACCESS_ALLOWED_ACE_TYPE;
-	ace->Header.AceFlags = 0;
+	ace->Header.AceType = ace_type;
+	ace->Header.AceFlags = ace_flags;
 	ace->Header.AceSize = (USHORT)ace_size;
 	ace->Mask = access_mask;
 	memcpy((u8 *)ace + offsetof(ACCESS_ALLOWED_ACE, SidStart), sid, sid_len);
 	acl->AceCount++;
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
+						ACCESS_MASK access_mask, PSID sid)
+{
+	(void)ace_rev;
+	return gb_rtl_add_std_ace(acl, ACCESS_ALLOWED_ACE_TYPE, 0, access_mask, sid);
 }
 
 static NTSTATUS NTAPI nt_RtlQueryRegistryValuesEx(ULONG relative_to,
@@ -11995,6 +12094,186 @@ static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle,
 		iosb->Status = st;
 		iosb->Information = written;
 	}
+	return st;
+}
+
+static NTSTATUS NTAPI nt_IoQueryFileInformation(PVOID file_object,
+						ULONG info_class,
+						ULONG length,
+						PVOID file_info,
+						PULONG returned_length)
+{
+	struct file *filp = NULL;
+	struct inode *inode = NULL;
+	bool is_dir = false;
+	NTSTATUS st = STATUS_INVALID_INFO_CLASS;
+	ULONG written = 0;
+
+	if (returned_length)
+		*returned_length = 0;
+	if (!file_object || !file_info || !returned_length)
+		return STATUS_INVALID_PARAMETER;
+
+	filp = gb_file_ref_object_filp(file_object, &is_dir);
+	if (filp)
+		inode = file_inode(filp);
+
+	switch (info_class) {
+	case 4: { /* FileBasicInformation */
+		FILE_BASIC_INFORMATION bi;
+
+		if (length < sizeof(bi)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&bi, 0, sizeof(bi));
+		if (inode) {
+			struct timespec64 mt = inode_get_mtime(inode);
+			LONGLONG ft = ((LONGLONG)mt.tv_sec + 11644473600LL) * 10000000LL +
+				      (LONGLONG)(mt.tv_nsec / 100);
+
+			bi.CreationTime.QuadPart = ft;
+			bi.LastAccessTime.QuadPart = ft;
+			bi.LastWriteTime.QuadPart = ft;
+			bi.ChangeTime.QuadPart = ft;
+			bi.FileAttributes = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
+		} else {
+			bi.FileAttributes = is_dir ? 0x10U : 0x80U;
+		}
+		memcpy(file_info, &bi, sizeof(bi));
+		written = sizeof(bi);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 5: { /* FileStandardInformation */
+		FILE_STANDARD_INFORMATION si;
+		loff_t sz = inode ? i_size_read(inode) : 0;
+
+		if (length < sizeof(si)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&si, 0, sizeof(si));
+		si.EndOfFile.QuadPart = (LONGLONG)sz;
+		si.AllocationSize.QuadPart = (LONGLONG)ALIGN((u64)sz, 4096ULL);
+		si.NumberOfLinks = inode ? inode->i_nlink : 1U;
+		si.Directory = (inode ? S_ISDIR(inode->i_mode) : is_dir) ? 1 : 0;
+		memcpy(file_info, &si, sizeof(si));
+		written = sizeof(si);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 6: { /* FileInternalInformation (8B) */
+		u64 ino = inode ? (u64)inode->i_ino : (u64)(uintptr_t)file_object;
+
+		if (length < sizeof(ino)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memcpy(file_info, &ino, sizeof(ino));
+		written = sizeof(ino);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 9:  /* FileNameInformation */
+	case 48: /* FileNormalizedNameInformation */ {
+		char name_a[GLASSBONE_MAX_WIN_PATH];
+		WCHAR *dst_w;
+		ULONG name_bytes, copy_chars, i;
+
+		if (length < sizeof(ULONG)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (!gb_file_query_object_name(file_object, name_a, sizeof(name_a)))
+			strscpy(name_a, "\\", sizeof(name_a));
+		name_bytes = (ULONG)(strlen(name_a) * sizeof(WCHAR));
+		*(ULONG *)file_info = name_bytes;
+		dst_w = (WCHAR *)((u8 *)file_info + sizeof(ULONG));
+		if (length < sizeof(ULONG) + name_bytes) {
+			copy_chars = (length - (ULONG)sizeof(ULONG)) / (ULONG)sizeof(WCHAR);
+			for (i = 0; i < copy_chars; i++)
+				dst_w[i] = (WCHAR)(unsigned char)name_a[i];
+			written = (ULONG)sizeof(ULONG) + copy_chars * (ULONG)sizeof(WCHAR);
+			st = STATUS_BUFFER_OVERFLOW;
+		} else {
+			copy_chars = (ULONG)strlen(name_a);
+			for (i = 0; i < copy_chars; i++)
+				dst_w[i] = (WCHAR)(unsigned char)name_a[i];
+			written = (ULONG)sizeof(ULONG) + name_bytes;
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case 14: { /* FilePositionInformation */
+		FILE_POSITION_INFORMATION pi;
+
+		if (length < sizeof(pi)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		pi.CurrentByteOffset.QuadPart = filp ? (LONGLONG)filp->f_pos : 0LL;
+		memcpy(file_info, &pi, sizeof(pi));
+		written = sizeof(pi);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 34: { /* FileNetworkOpenInformation (56B) */
+		struct {
+			LONGLONG creation_time;
+			LONGLONG last_access_time;
+			LONGLONG last_write_time;
+			LONGLONG change_time;
+			LONGLONG alloc_size;
+			LONGLONG end_of_file;
+			ULONG    attrs;
+			ULONG    pad;
+		} ni;
+		loff_t sz = inode ? i_size_read(inode) : 0;
+
+		if (length < sizeof(ni)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		memset(&ni, 0, sizeof(ni));
+		if (inode) {
+			struct timespec64 mt = inode_get_mtime(inode);
+			LONGLONG ft = ((LONGLONG)mt.tv_sec + 11644473600LL) * 10000000LL +
+				      (LONGLONG)(mt.tv_nsec / 100);
+
+			ni.creation_time = ft;
+			ni.last_access_time = ft;
+			ni.last_write_time = ft;
+			ni.change_time = ft;
+			ni.attrs = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
+		} else {
+			ni.attrs = is_dir ? 0x10U : 0x80U;
+		}
+		ni.alloc_size = (LONGLONG)ALIGN((u64)sz, 4096ULL);
+		ni.end_of_file = (LONGLONG)sz;
+		memcpy(file_info, &ni, sizeof(ni));
+		written = sizeof(ni);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 51: { /* FileIsRemoteDeviceInformation (1B BOOLEAN) */
+		if (length < 1) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		*(u8 *)file_info = 0;
+		written = 1;
+		st = STATUS_SUCCESS;
+		break;
+	}
+	default:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	}
+
+	if (filp)
+		fput(filp);
+	*returned_length = written;
 	return st;
 }
 
@@ -12483,14 +12762,22 @@ static LONGLONG NTAPI nt_PsGetProcessCreateTimeQuadPart(PEPROCESS proc)
 
 static BOOLEAN NTAPI nt_PsIsProtectedProcess(PEPROCESS proc)
 {
-	(void)proc;
-	return 0;
+	u8 prot;
+
+	if (!proc)
+		return 0;
+	prot = READ_ONCE(*(u8 *)gb_ps_field(proc, gb_ps_layout.eprocess_protection));
+	return (prot & 0x7U) != 0 ? 1 : 0;
 }
 
 static BOOLEAN NTAPI nt_PsIsProtectedProcessLight(PEPROCESS proc)
 {
-	(void)proc;
-	return 0;
+	u8 prot;
+
+	if (!proc)
+		return 0;
+	prot = READ_ONCE(*(u8 *)gb_ps_field(proc, gb_ps_layout.eprocess_protection));
+	return (prot & 0x7U) == 1U ? 1 : 0;
 }
 
 static BOOLEAN NTAPI nt_PsIsSystemThread(PETHREAD thread)
@@ -14187,14 +14474,22 @@ static NTSTATUS NTAPI nt_ZwQueryInformationToken(HANDLE token_h, ULONG info_clas
 static NTSTATUS NTAPI nt_ZwQuerySecurityObject(HANDLE handle, ULONG sec_info,
 					       PVOID sd, ULONG len, PULONG needed)
 {
+	static const u8 sys_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
+	struct gb_sd_rel rel;
+	const ULONG req = (ULONG)(sizeof(rel) + sizeof(sys_sid));
+
 	(void)handle;
 	(void)sec_info;
 	if (needed)
-		*needed = 40;
-	if (!sd || len < 40)
+		*needed = req;
+	if (!sd || len < req)
 		return STATUS_BUFFER_TOO_SMALL;
-	memset(sd, 0, 40);
-	((u8 *)sd)[0] = 1; /* Revision */
+	memset(&rel, 0, sizeof(rel));
+	rel.Revision = SECURITY_DESCRIPTOR_REVISION;
+	rel.Control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+	rel.Owner = (ULONG)sizeof(rel);
+	memcpy(sd, &rel, sizeof(rel));
+	memcpy((u8 *)sd + sizeof(rel), sys_sid, sizeof(sys_sid));
 	return STATUS_SUCCESS;
 }
 
@@ -14312,9 +14607,13 @@ static PVOID gb_se_pool_alloc_zero(size_t size)
 
 static BOOLEAN NTAPI nt_SeSinglePrivilegeCheck(LUID priv, KPROCESSOR_MODE prev_mode)
 {
-	u64 luid = ((u64)(u32)priv.HighPart << 32) | (u64)priv.LowPart;
+	u64 luid = ((u64)(u32)priv.HighPart * 0x100000000ULL) | (u64)priv.LowPart;
+	BOOLEAN ok = gb_se_single_privilege_check(luid, (u8)prev_mode);
 
-	return gb_se_single_privilege_check(luid, (u8)prev_mode);
+	if (unlikely(gb_trace_session && !ok))
+		pr_info_ratelimited("glassbone[se]: SeSinglePrivilegeCheck denied luid=%llu mode=%u\n",
+				    (unsigned long long)luid, (u32)prev_mode);
+	return ok;
 }
 
 static NTSTATUS NTAPI nt_SeLocateProcessImageName(PEPROCESS proc, PUNICODE_STRING *out_name)
@@ -14340,9 +14639,10 @@ static NTSTATUS NTAPI nt_SeQueryAuthenticationIdToken(PVOID token, PLUID auth_id
 static NTSTATUS NTAPI nt_SeQueryInformationToken(PVOID token, ULONG info_class, PVOID *out_info)
 {
 	NTSTATUS st = gb_se_query_information_kernel(token, info_class, gb_se_pool_alloc_zero, out_info);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: SeQueryInformationToken(class=%u) -> 0x%08x\n",
-			info_class, (u32)st);
+
+	if (unlikely(gb_trace_nt || (gb_trace_session && !NT_SUCCESS(st))))
+		pr_info_ratelimited("glassbone[se]: SeQueryInformationToken(class=%u) -> 0x%08x\n",
+				    info_class, (u32)st);
 	return st;
 }
 
@@ -14363,7 +14663,11 @@ static void NTAPI nt_SeReleaseSubjectContext(PVOID ctx)
 
 static BOOLEAN NTAPI nt_SePrivilegeCheck(PVOID req_privs, PVOID subj_ctx, KPROCESSOR_MODE mode)
 {
-	return gb_se_privilege_check_kernel(req_privs, subj_ctx, (u8)mode);
+	BOOLEAN ok = gb_se_privilege_check_kernel(req_privs, subj_ctx, (u8)mode);
+
+	if (unlikely(gb_trace_session && !ok))
+		pr_info_ratelimited("glassbone[se]: SePrivilegeCheck denied mode=%u\n", (u32)mode);
+	return ok;
 }
 
 static BOOLEAN NTAPI nt_SeTokenIsAdmin(PVOID token)
@@ -14857,6 +15161,35 @@ static NTSTATUS NTAPI nt_RtlUpcaseUnicodeString(PUNICODE_STRING dst, PCUNICODE_S
 	nchars = dst->Length / sizeof(WCHAR);
 	for (i = 0; i < nchars; i++)
 		dst->Buffer[i] = gb_upcase_wchar(dst->Buffer[i]);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlUpcaseUnicodeStringToOemString(PANSI_STRING dst,
+							   PCUNICODE_STRING src,
+							   BOOLEAN alloc_dst)
+{
+	USHORT chars, i;
+
+	if (!dst || !src)
+		return STATUS_INVALID_PARAMETER;
+	chars = (USHORT)(src->Length / sizeof(WCHAR));
+	if (alloc_dst) {
+		dst->Buffer = gb_pool_alloc_common((size_t)chars + 1, 0x6D654F52U, true);
+		if (!dst->Buffer)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		dst->MaximumLength = (USHORT)(chars + 1);
+	} else {
+		if (!dst->Buffer || dst->MaximumLength < chars)
+			return STATUS_BUFFER_OVERFLOW;
+	}
+	for (i = 0; i < chars; i++) {
+		WCHAR ch = gb_upcase_wchar(src->Buffer[i]);
+
+		dst->Buffer[i] = (ch < 0x100) ? (CHAR)ch : '?';
+	}
+	if ((size_t)chars + 1 <= dst->MaximumLength)
+		dst->Buffer[chars] = '\0';
+	dst->Length = chars;
 	return STATUS_SUCCESS;
 }
 
@@ -17825,19 +18158,35 @@ static PUCHAR NTAPI nt_RtlSubAuthorityCountSid(PVOID sid)
 	return sid ? ((PUCHAR)sid + 1) : NULL;
 }
 
-static NTSTATUS NTAPI nt_RtlSetOwnerSecurityDescriptor(PVOID sd, PVOID owner, BOOLEAN defaulted)
+static NTSTATUS NTAPI nt_RtlSetOwnerSecurityDescriptor(PVOID raw_sd, PVOID owner, BOOLEAN defaulted)
 {
-	(void)sd;
-	(void)owner;
-	(void)defaulted;
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	if (sd->Control & SE_SELF_RELATIVE)
+		return STATUS_BAD_DESCRIPTOR_FORMAT;
+	sd->Owner = owner;
+	if (defaulted)
+		sd->Control |= SE_OWNER_DEFAULTED;
+	else
+		sd->Control &= ~SE_OWNER_DEFAULTED;
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_RtlSetGroupSecurityDescriptor(PVOID sd, PVOID group, BOOLEAN defaulted)
+static NTSTATUS NTAPI nt_RtlSetGroupSecurityDescriptor(PVOID raw_sd, PVOID group, BOOLEAN defaulted)
 {
-	(void)sd;
-	(void)group;
-	(void)defaulted;
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	if (sd->Control & SE_SELF_RELATIVE)
+		return STATUS_BAD_DESCRIPTOR_FORMAT;
+	sd->Group = group;
+	if (defaulted)
+		sd->Control |= SE_GROUP_DEFAULTED;
+	else
+		sd->Control &= ~SE_GROUP_DEFAULTED;
 	return STATUS_SUCCESS;
 }
 
@@ -17923,6 +18272,79 @@ static WCHAR *NTAPI nt_RtlIpv4AddressToStringW(const u8 *addr, WCHAR *s)
 		return s;
 	snprintf(tmp, sizeof(tmp), "%u.%u.%u.%u", addr[0], addr[1], addr[2], addr[3]);
 	n = gb_ascii_to_utf16(tmp, s, 16);
+	return s + (n > 0 ? n : 0);
+}
+
+static int gb_format_ipv6_ascii(const u8 *addr, char *out, size_t cap)
+{
+	u16 w[8];
+	int i, best_base = -1, best_len = 0, cur_base = -1, cur_len = 0;
+	int pos = 0;
+
+	for (i = 0; i < 8; i++)
+		w[i] = (u16)((u16)addr[i * 2] * 256U + (u16)addr[i * 2 + 1]);
+
+	/* RFC 5952 IPv4-mapped (::ffff:a.b.c.d) & IPv4-compatible (::a.b.c.d) */
+	if (w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0xFFFFU)
+		return snprintf(out, cap, "::ffff:%u.%u.%u.%u",
+				addr[12], addr[13], addr[14], addr[15]);
+	if (w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0 &&
+	    (w[6] != 0 || (w[7] != 0 && w[7] != 1)))
+		return snprintf(out, cap, "::%u.%u.%u.%u",
+				addr[12], addr[13], addr[14], addr[15]);
+
+	/* Find longest contiguous run of >= 2 zero 16-bit groups (leftmost wins ties). */
+	for (i = 0; i < 8; i++) {
+		if (w[i] == 0) {
+			if (cur_base < 0) {
+				cur_base = i;
+				cur_len = 1;
+			} else {
+				cur_len++;
+			}
+			if (cur_len >= 2 && cur_len > best_len) {
+				best_base = cur_base;
+				best_len = cur_len;
+			}
+		} else {
+			cur_base = -1;
+			cur_len = 0;
+		}
+	}
+
+	for (i = 0; i < 8; ) {
+		if (i == best_base) {
+			pos += snprintf(out + pos, cap > (size_t)pos ? cap - (size_t)pos : 0, "::");
+			i += best_len;
+			continue;
+		}
+		if (i > 0 && !(best_base >= 0 && i == best_base + best_len))
+			pos += snprintf(out + pos, cap > (size_t)pos ? cap - (size_t)pos : 0, ":");
+		pos += snprintf(out + pos, cap > (size_t)pos ? cap - (size_t)pos : 0, "%x", w[i]);
+		i++;
+	}
+	return pos;
+}
+
+static char *NTAPI nt_RtlIpv6AddressToStringA(const u8 *addr, char *s)
+{
+	int n;
+
+	if (!addr || !s)
+		return s;
+	n = gb_format_ipv6_ascii(addr, s, 46);
+	return s + (n > 0 ? n : 0);
+}
+
+static WCHAR *NTAPI nt_RtlIpv6AddressToStringW(const u8 *addr, WCHAR *s)
+{
+	char tmp[46];
+	int n;
+
+	if (!addr || !s)
+		return s;
+	gb_format_ipv6_ascii(addr, tmp, sizeof(tmp));
+	n = gb_ascii_to_utf16(tmp, s, 46);
 	return s + (n > 0 ? n : 0);
 }
 
@@ -18543,8 +18965,13 @@ static BOOLEAN NTAPI nt_SeAccessCheck(PVOID sd, PVOID subj_ctx, BOOLEAN locked,
 				      PVOID *privs, PVOID generic_map, KPROCESSOR_MODE mode,
 				      ACCESS_MASK *granted, NTSTATUS *status)
 {
-	return gb_se_access_check_kernel(sd, subj_ctx, locked, desired, prev_granted, privs,
-					 generic_map, (u8)mode, granted, status);
+	BOOLEAN ok = gb_se_access_check_kernel(sd, subj_ctx, locked, desired, prev_granted, privs,
+					       generic_map, (u8)mode, granted, status);
+
+	if (unlikely(gb_trace_session && !ok))
+		pr_info_ratelimited("glassbone[se]: SeAccessCheck denied desired=0x%x mode=%u st=0x%08x\n",
+				    (u32)desired, (u32)mode, status ? (u32)*status : 0U);
+	return ok;
 }
 
 static void NTAPI nt_SeLockSubjectContext(PVOID subj_ctx)
@@ -19623,85 +20050,206 @@ static ULONG NTAPI nt_RtlNumberOfClearBits(PRTL_BITMAP bm)
 	return bm->SizeOfBitMap - nt_RtlNumberOfSetBits(bm);
 }
 
-static NTSTATUS NTAPI nt_RtlGetOwnerSecurityDescriptor(PVOID sd, PVOID *owner, PBOOLEAN defaulted)
+static NTSTATUS NTAPI nt_RtlGetOwnerSecurityDescriptor(PVOID raw_sd, PVOID *owner, PBOOLEAN defaulted)
 {
-	(void)sd;
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+	PSID resolved = NULL;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	gb_sd_get_ptrs(raw_sd, &resolved, NULL, NULL, NULL);
 	if (owner)
-		*owner = NULL;
+		*owner = resolved;
 	if (defaulted)
-		*defaulted = 0;
+		*defaulted = (sd->Control & SE_OWNER_DEFAULTED) ? 1 : 0;
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_RtlGetSaclSecurityDescriptor(PVOID sd, PBOOLEAN present, PVOID *sacl,
+static NTSTATUS NTAPI nt_RtlGetGroupSecurityDescriptor(PVOID raw_sd, PVOID *group, PBOOLEAN defaulted)
+{
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+	PSID resolved = NULL;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	gb_sd_get_ptrs(raw_sd, NULL, &resolved, NULL, NULL);
+	if (group)
+		*group = resolved;
+	if (defaulted)
+		*defaulted = (sd->Control & SE_GROUP_DEFAULTED) ? 1 : 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlGetSaclSecurityDescriptor(PVOID raw_sd, PBOOLEAN present, PVOID *sacl,
 						      PBOOLEAN defaulted)
 {
-	(void)sd;
-	if (present)
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+	PACL resolved = NULL;
+
+	if (!sd || !present || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	if (sd->Control & SE_SACL_PRESENT) {
+		gb_sd_get_ptrs(raw_sd, NULL, NULL, &resolved, NULL);
+		*present = 1;
+		if (sacl)
+			*sacl = resolved;
+		if (defaulted)
+			*defaulted = (sd->Control & SE_SACL_DEFAULTED) ? 1 : 0;
+	} else {
 		*present = 0;
-	if (sacl)
-		*sacl = NULL;
-	if (defaulted)
-		*defaulted = 0;
+		if (sacl)
+			*sacl = NULL;
+		if (defaulted)
+			*defaulted = 0;
+	}
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_RtlSetSaclSecurityDescriptor(PVOID sd, BOOLEAN present, PVOID sacl,
+static NTSTATUS NTAPI nt_RtlSetSaclSecurityDescriptor(PVOID raw_sd, BOOLEAN present, PVOID sacl,
 						      BOOLEAN defaulted)
 {
-	(void)sd;
-	(void)present;
-	(void)sacl;
-	(void)defaulted;
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	if (sd->Control & SE_SELF_RELATIVE)
+		return STATUS_BAD_DESCRIPTOR_FORMAT;
+	if (present) {
+		sd->Control |= SE_SACL_PRESENT;
+		sd->Sacl = (PACL)sacl;
+		if (defaulted)
+			sd->Control |= SE_SACL_DEFAULTED;
+		else
+			sd->Control &= ~SE_SACL_DEFAULTED;
+	} else {
+		sd->Control &= ~(SE_SACL_PRESENT | SE_SACL_DEFAULTED);
+		sd->Sacl = NULL;
+	}
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_RtlGetControlSecurityDescriptor(PVOID sd, PUSHORT ctrl, PULONG rev)
+static NTSTATUS NTAPI nt_RtlGetControlSecurityDescriptor(PVOID raw_sd, PUSHORT ctrl, PULONG rev)
 {
-	(void)sd;
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
 	if (ctrl)
-		*ctrl = 0x8004U; /* SE_SELF_RELATIVE | SE_DACL_PRESENT */
+		*ctrl = sd->Control;
 	if (rev)
-		*rev = 1;
+		*rev = sd->Revision;
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_RtlSetControlSecurityDescriptor(PVOID sd, USHORT bits_of_int, USHORT bits_to_set)
+static NTSTATUS NTAPI nt_RtlSetControlSecurityDescriptor(PVOID raw_sd, USHORT bits_of_int, USHORT bits_to_set)
 {
-	(void)sd;
-	(void)bits_of_int;
-	(void)bits_to_set;
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)raw_sd;
+
+	if (!sd || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_INVALID_PARAMETER;
+	sd->Control = (USHORT)((sd->Control & ~bits_of_int) | (bits_to_set & bits_of_int));
 	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_RtlAddAccessAllowedAceEx(PVOID acl, ULONG rev, ULONG flags,
 						  ACCESS_MASK mask, PVOID sid)
 {
-	(void)flags;
-	return nt_RtlAddAccessAllowedAce(acl, rev, mask, sid);
+	(void)rev;
+	return gb_rtl_add_std_ace((PACL)acl, ACCESS_ALLOWED_ACE_TYPE, (UCHAR)flags, mask, (PSID)sid);
 }
 
-static NTSTATUS NTAPI nt_RtlGetAce(PVOID acl, ULONG idx, PVOID *ace)
+static NTSTATUS NTAPI nt_RtlAddAccessDeniedAce(PACL acl, ULONG ace_rev,
+					       ACCESS_MASK access_mask, PSID sid)
 {
-	(void)acl;
-	(void)idx;
-	if (ace)
-		*ace = NULL;
-	return STATUS_INVALID_PARAMETER;
+	(void)ace_rev;
+	return gb_rtl_add_std_ace(acl, ACCESS_DENIED_ACE_TYPE, 0, access_mask, sid);
+}
+
+static NTSTATUS NTAPI nt_RtlAddAccessDeniedAceEx(PVOID acl, ULONG rev, ULONG flags,
+						 ACCESS_MASK mask, PVOID sid)
+{
+	(void)rev;
+	return gb_rtl_add_std_ace((PACL)acl, ACCESS_DENIED_ACE_TYPE, (UCHAR)flags, mask, (PSID)sid);
+}
+
+static NTSTATUS NTAPI nt_RtlGetAce(PVOID raw_acl, ULONG idx, PVOID *ace)
+{
+	PACL acl = (PACL)raw_acl;
+	size_t off;
+	ULONG i;
+
+	if (!acl || !ace || idx >= acl->AceCount)
+		return STATUS_INVALID_PARAMETER;
+	off = sizeof(ACL);
+	for (i = 0; i < idx; i++) {
+		PACE_HEADER hdr;
+
+		if (off + sizeof(ACE_HEADER) > acl->AclSize)
+			return STATUS_INVALID_ACL;
+		hdr = (PACE_HEADER)((u8 *)acl + off);
+		if (hdr->AceSize < sizeof(ACE_HEADER) || off + hdr->AceSize > acl->AclSize)
+			return STATUS_INVALID_ACL;
+		off += hdr->AceSize;
+	}
+	if (off + sizeof(ACE_HEADER) > acl->AclSize)
+		return STATUS_INVALID_ACL;
+	*ace = (u8 *)acl + off;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_RtlAbsoluteToSelfRelativeSD(PVOID abs_sd, PVOID rel_sd, PULONG buf_len)
 {
-	(void)abs_sd;
-	if (!buf_len)
+	PSECURITY_DESCRIPTOR sd = (PSECURITY_DESCRIPTOR)abs_sd;
+	PSID owner = NULL, group = NULL;
+	PACL sacl = NULL, dacl = NULL;
+	ULONG owner_sz = 0, group_sz = 0, sacl_sz = 0, dacl_sz = 0;
+	ULONG total, off;
+	struct gb_sd_rel *out;
+
+	if (!sd || !buf_len || sd->Revision != SECURITY_DESCRIPTOR_REVISION)
 		return STATUS_INVALID_PARAMETER;
-	if (!rel_sd || *buf_len < 40) {
-		*buf_len = 40;
+	gb_sd_get_ptrs(abs_sd, &owner, &group, &sacl, &dacl);
+	if (owner)
+		owner_sz = nt_RtlLengthSid(owner);
+	if (group)
+		group_sz = nt_RtlLengthSid(group);
+	if (sacl)
+		sacl_sz = sacl->AclSize;
+	if (dacl)
+		dacl_sz = dacl->AclSize;
+	total = (ULONG)sizeof(struct gb_sd_rel) +
+		ALIGN(owner_sz, 4U) + ALIGN(group_sz, 4U) +
+		ALIGN(sacl_sz, 4U) + ALIGN(dacl_sz, 4U);
+	if (!rel_sd || *buf_len < total) {
+		*buf_len = total;
 		return STATUS_BUFFER_TOO_SMALL;
 	}
-	memset(rel_sd, 0, 40);
-	((u8 *)rel_sd)[0] = 1;
-	*buf_len = 40;
+	memset(rel_sd, 0, total);
+	out = (struct gb_sd_rel *)rel_sd;
+	out->Revision = sd->Revision;
+	out->Control = (USHORT)(sd->Control | SE_SELF_RELATIVE);
+	off = (ULONG)sizeof(struct gb_sd_rel);
+	if (owner && owner_sz) {
+		out->Owner = off;
+		memcpy((u8 *)rel_sd + off, owner, owner_sz);
+		off += ALIGN(owner_sz, 4U);
+	}
+	if (group && group_sz) {
+		out->Group = off;
+		memcpy((u8 *)rel_sd + off, group, group_sz);
+		off += ALIGN(group_sz, 4U);
+	}
+	if (sacl && sacl_sz) {
+		out->Sacl = off;
+		memcpy((u8 *)rel_sd + off, sacl, sacl_sz);
+		off += ALIGN(sacl_sz, 4U);
+	}
+	if (dacl && dacl_sz) {
+		out->Dacl = off;
+		memcpy((u8 *)rel_sd + off, dacl, dacl_sz);
+		off += ALIGN(dacl_sz, 4U);
+	}
+	*buf_len = total;
 	return STATUS_SUCCESS;
 }
 
@@ -19710,28 +20258,68 @@ static NTSTATUS NTAPI nt_RtlSelfRelativeToAbsoluteSD(PVOID rel_sd, PVOID abs_sd,
 						     PULONG sacl_len, PVOID owner, PULONG owner_len,
 						     PVOID group, PULONG group_len)
 {
-	(void)rel_sd;
-	(void)dacl;
-	(void)sacl;
-	(void)owner;
-	(void)group;
-	if (dacl_len)
-		*dacl_len = 0;
-	if (sacl_len)
-		*sacl_len = 0;
-	if (owner_len)
-		*owner_len = 0;
-	if (group_len)
-		*group_len = 0;
-	if (!abs_len)
+	PSECURITY_DESCRIPTOR src = (PSECURITY_DESCRIPTOR)rel_sd;
+	PSECURITY_DESCRIPTOR dst = (PSECURITY_DESCRIPTOR)abs_sd;
+	PSID s_owner = NULL, s_group = NULL;
+	PACL s_sacl = NULL, s_dacl = NULL;
+	ULONG req_abs = (ULONG)sizeof(SECURITY_DESCRIPTOR);
+	ULONG req_dacl = 0, req_sacl = 0, req_owner = 0, req_group = 0;
+	bool too_small = false;
+
+	if (!src || !abs_len || src->Revision != SECURITY_DESCRIPTOR_REVISION)
 		return STATUS_INVALID_PARAMETER;
-	if (!abs_sd || *abs_len < 40) {
-		*abs_len = 40;
+	gb_sd_get_ptrs(rel_sd, &s_owner, &s_group, &s_sacl, &s_dacl);
+	if (s_dacl)
+		req_dacl = s_dacl->AclSize;
+	if (s_sacl)
+		req_sacl = s_sacl->AclSize;
+	if (s_owner)
+		req_owner = nt_RtlLengthSid(s_owner);
+	if (s_group)
+		req_group = nt_RtlLengthSid(s_group);
+
+	if (!dst || *abs_len < req_abs)
+		too_small = true;
+	if (req_dacl && (!dacl || !dacl_len || *dacl_len < req_dacl))
+		too_small = true;
+	if (req_sacl && (!sacl || !sacl_len || *sacl_len < req_sacl))
+		too_small = true;
+	if (req_owner && (!owner || !owner_len || *owner_len < req_owner))
+		too_small = true;
+	if (req_group && (!group || !group_len || *group_len < req_group))
+		too_small = true;
+
+	*abs_len = req_abs;
+	if (dacl_len)
+		*dacl_len = req_dacl;
+	if (sacl_len)
+		*sacl_len = req_sacl;
+	if (owner_len)
+		*owner_len = req_owner;
+	if (group_len)
+		*group_len = req_group;
+	if (too_small)
 		return STATUS_BUFFER_TOO_SMALL;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->Revision = src->Revision;
+	dst->Control = (USHORT)(src->Control & ~SE_SELF_RELATIVE);
+	if (req_dacl) {
+		memcpy(dacl, s_dacl, req_dacl);
+		dst->Dacl = (PACL)dacl;
 	}
-	memset(abs_sd, 0, 40);
-	((u8 *)abs_sd)[0] = 1;
-	*abs_len = 40;
+	if (req_sacl) {
+		memcpy(sacl, s_sacl, req_sacl);
+		dst->Sacl = (PACL)sacl;
+	}
+	if (req_owner) {
+		memcpy(owner, s_owner, req_owner);
+		dst->Owner = owner;
+	}
+	if (req_group) {
+		memcpy(group, s_group, req_group);
+		dst->Group = group;
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -19988,25 +20576,65 @@ static NTSTATUS NTAPI nt_ZwAdjustPrivilegesToken(HANDLE tok, BOOLEAN disable_all
 	return STATUS_SUCCESS;
 }
 
+static PVOID gb_se_ref_kernel_token_handle(HANDLE tok)
+{
+	PVOID tok_obj = NULL;
+	s64 hv = (s64)(intptr_t)tok;
+
+	if (hv == -4)
+		return gb_se_reference_primary_token(gb_ps_current_process());
+	if (hv == -5)
+		return gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
+	if (hv == -6) {
+		tok_obj = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
+		if (!tok_obj)
+			tok_obj = gb_se_reference_primary_token(gb_ps_current_process());
+		return tok_obj;
+	}
+	if (!tok)
+		return NULL;
+	if (!NT_SUCCESS(gb_ob_reference_by_handle(tok, gb_se_token_type, &tok_obj, NULL)))
+		return NULL;
+	return tok_obj;
+}
+
 static NTSTATUS NTAPI nt_ZwDuplicateToken(HANDLE tok, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 					  BOOLEAN eff_only, ULONG tok_type, PHANDLE new_tok)
 {
-	(void)access;
-	(void)oa;
+	PVOID tok_obj;
+	ULONG attrs = GB_OBJ_KERNEL_HANDLE;
+	NTSTATUS st;
+
 	(void)eff_only;
 	(void)tok_type;
 	if (!new_tok)
 		return STATUS_INVALID_PARAMETER;
-	*new_tok = tok ? tok : (HANDLE)(uintptr_t)0x544F4B01ULL;
-	return STATUS_SUCCESS;
+	*new_tok = NULL;
+	tok_obj = gb_se_ref_kernel_token_handle(tok);
+	if (!tok_obj)
+		return STATUS_INVALID_HANDLE;
+	if (oa)
+		attrs |= (oa->Attributes & GB_OBJ_INHERIT);
+	st = gb_ob_create_handle(tok_obj, access ? access : GB_TOKEN_ALL_ACCESS, attrs, new_tok);
+	gb_ob_dereference(tok_obj);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwPrivilegeCheck(HANDLE tok, PVOID req_privs, PBOOLEAN res)
 {
-	(void)tok;
-	(void)req_privs;
-	if (res)
-		*res = 1;
+	struct gb_se_subject_context ctx;
+	PVOID tok_obj;
+
+	if (!res)
+		return STATUS_INVALID_PARAMETER;
+	*res = 0;
+	tok_obj = gb_se_ref_kernel_token_handle(tok);
+	if (!tok_obj)
+		return STATUS_INVALID_HANDLE;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.primary_token = tok_obj;
+	*res = gb_se_privilege_check_kernel(req_privs, &ctx, UserMode);
+	gb_ob_dereference(tok_obj);
 	return STATUS_SUCCESS;
 }
 
@@ -20473,18 +21101,21 @@ static void NTAPI nt_SeAuditHardLinkCreation(PUNICODE_STRING file_name, PUNICODE
 static NTSTATUS NTAPI nt_SeQuerySecurityDescriptorInfo(PULONG sec_info, PVOID sd, PULONG len,
 						       PVOID *obj_sd)
 {
-	(void)sec_info;
-	(void)obj_sd;
+	ULONG needed = 0;
+	NTSTATUS st;
+
 	if (!len)
 		return STATUS_INVALID_PARAMETER;
-	if (!sd || *len < 40) {
-		*len = 40;
-		return STATUS_BUFFER_TOO_SMALL;
+	if (obj_sd && *obj_sd) {
+		ULONG cap = *len;
+
+		st = nt_RtlAbsoluteToSelfRelativeSD(*obj_sd, sd, &cap);
+		*len = cap;
+		return st;
 	}
-	memset(sd, 0, 40);
-	((u8 *)sd)[0] = 1;
-	*len = 40;
-	return STATUS_SUCCESS;
+	st = nt_ZwQuerySecurityObject(NULL, sec_info ? *sec_info : 0U, sd, *len, &needed);
+	*len = needed;
+	return st;
 }
 
 static NTSTATUS NTAPI nt_SeSetSecurityDescriptorInfo(PVOID obj, PULONG sec_info, PVOID mod_sd,
@@ -21124,7 +21755,26 @@ static PVOID gb_rtl_table_insert(PVOID table, struct list_head *head, ULONG *cou
 	}
 	n->buf_size = buf_sz;
 	memcpy(n->data, buf, buf_sz);
-	list_add_tail(&n->list, head);
+	if (compare_fn) {
+		struct gb_rtl_table_node *pos;
+		bool inserted = false;
+
+		list_for_each_entry(pos, head, list) {
+			ULONG cmp = (ULONG)gb_win64_call3(compare_fn,
+							  (u64)(uintptr_t)table,
+							  (u64)(uintptr_t)buf,
+							  (u64)(uintptr_t)pos->data);
+			if (cmp == 0) { /* GenericLessThan: insert before pos */
+				list_add_tail(&n->list, &pos->list);
+				inserted = true;
+				break;
+			}
+		}
+		if (!inserted)
+			list_add_tail(&n->list, head);
+	} else {
+		list_add_tail(&n->list, head);
+	}
 	(*count)++;
 	if (new_elem)
 		*new_elem = 1;
@@ -21250,9 +21900,757 @@ static PVOID NTAPI nt_RtlInsertElementGenericTableAvl(PVOID table, PVOID buf, UL
 static BOOLEAN NTAPI nt_RtlDeleteElementGenericTableAvl(PVOID table, PVOID buf)
 {
 	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+	BOOLEAN ok;
 
-	return t ? gb_rtl_table_delete(table, &t->head, &t->count, &t->enum_cursor,
-				       t->compare_fn, t->free_fn, buf) : 0;
+	if (!t)
+		return 0;
+	ok = gb_rtl_table_delete(table, &t->head, &t->count, &t->enum_cursor,
+				 t->compare_fn, t->free_fn, buf);
+	if (ok)
+		t->delete_count++;
+	return ok;
+}
+
+#ifndef STATUS_NO_MATCH
+#define STATUS_NO_MATCH          ((NTSTATUS)0xC0000272L)
+#endif
+#ifndef STATUS_NO_MORE_MATCHES
+#define STATUS_NO_MORE_MATCHES   ((NTSTATUS)0xC0000273L)
+#endif
+#ifndef STATUS_NOT_FOUND
+#define STATUS_NOT_FOUND         ((NTSTATUS)0xC0000225L)
+#endif
+
+static PVOID NTAPI nt_RtlEnumerateGenericTableLikeADirectory(PVOID table,
+							     void *match_fn,
+							     PVOID match_data,
+							     ULONG next_flag,
+							     PVOID *restart_key,
+							     PULONG delete_count,
+							     PVOID buffer)
+{
+	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
+	struct gb_rtl_table_node *cur = NULL;
+	bool key_valid = false;
+
+	if (!t)
+		return NULL;
+	if (list_empty(&t->head)) {
+		if (restart_key)
+			*restart_key = NULL;
+		if (delete_count)
+			*delete_count = t->delete_count;
+		return NULL;
+	}
+
+	if (restart_key && *restart_key &&
+	    (!delete_count || *delete_count == t->delete_count)) {
+		/* Verify *restart_key still lives in t->head before dereferencing. */
+		struct gb_rtl_table_node *probe;
+
+		list_for_each_entry(probe, &t->head, list) {
+			if ((PVOID)probe == *restart_key) {
+				cur = probe;
+				key_valid = true;
+				break;
+			}
+		}
+	}
+
+	if (key_valid) {
+		if (next_flag) {
+			if (list_is_last(&cur->list, &t->head)) {
+				*restart_key = NULL;
+				if (delete_count)
+					*delete_count = t->delete_count;
+				return NULL;
+			}
+			cur = list_next_entry(cur, list);
+		}
+	} else if (buffer && t->compare_fn) {
+		struct gb_rtl_table_node *pos;
+
+		list_for_each_entry(pos, &t->head, list) {
+			ULONG cmp = (ULONG)gb_win64_call3(t->compare_fn,
+							  (u64)(uintptr_t)table,
+							  (u64)(uintptr_t)buffer,
+							  (u64)(uintptr_t)pos->data);
+			if (cmp == 2) { /* GenericEqual */
+				if (!next_flag) {
+					cur = pos;
+				} else if (!list_is_last(&pos->list, &t->head)) {
+					cur = list_next_entry(pos, list);
+				}
+				break;
+			}
+			if (cmp == 0) { /* buffer < pos->data: first element strictly greater */
+				cur = pos;
+				break;
+			}
+		}
+	} else {
+		cur = list_first_entry(&t->head, struct gb_rtl_table_node, list);
+	}
+
+	while (cur) {
+		bool matched = true;
+
+		if (match_fn) {
+			NTSTATUS mst = (NTSTATUS)gb_win64_call3(match_fn,
+								(u64)(uintptr_t)table,
+								(u64)(uintptr_t)cur->data,
+								(u64)(uintptr_t)match_data);
+			if (mst == STATUS_NO_MORE_MATCHES) {
+				if (restart_key)
+					*restart_key = NULL;
+				if (delete_count)
+					*delete_count = t->delete_count;
+				return NULL;
+			}
+			matched = (mst == STATUS_SUCCESS);
+		}
+		if (matched) {
+			if (restart_key)
+				*restart_key = cur;
+			if (delete_count)
+				*delete_count = t->delete_count;
+			return cur->data;
+		}
+		if (list_is_last(&cur->list, &t->head))
+			break;
+		cur = list_next_entry(cur, list);
+	}
+
+	if (restart_key)
+		*restart_key = NULL;
+	if (delete_count)
+		*delete_count = t->delete_count;
+	return NULL;
+}
+
+/* ---------------- Red-Black Tree (RTL_RB_TREE / RTL_BALANCED_NODE) ---------------- */
+
+struct gb_rtl_rb_node {
+	struct gb_rtl_rb_node *children[2]; /* 0 = Left, 1 = Right */
+	ULONG_PTR              parent_val;  /* bit 0 = Red, & ~3ULL = Parent */
+};
+
+struct gb_rtl_rb_tree {
+	struct gb_rtl_rb_node *root;
+	union {
+		u8                     encoded; /* bit 0 = Encoded (pointer XOR) */
+		struct gb_rtl_rb_node *min;
+	};
+};
+
+static inline bool gb_rb_encoded(const struct gb_rtl_rb_tree *t)
+{
+	return (t->encoded & 1U) != 0;
+}
+
+static inline struct gb_rtl_rb_node *gb_rb_decode_ptr(bool enc, const void *base, ULONG_PTR raw)
+{
+	if (!raw)
+		return NULL;
+	return (struct gb_rtl_rb_node *)(enc ? (raw ^ (ULONG_PTR)base) : raw);
+}
+
+static inline ULONG_PTR gb_rb_encode_ptr(bool enc, const void *base, struct gb_rtl_rb_node *ptr)
+{
+	if (!ptr)
+		return 0;
+	return enc ? ((ULONG_PTR)ptr ^ (ULONG_PTR)base) : (ULONG_PTR)ptr;
+}
+
+static inline struct gb_rtl_rb_node *gb_rb_root(const struct gb_rtl_rb_tree *t)
+{
+	return gb_rb_decode_ptr(gb_rb_encoded(t), t, (ULONG_PTR)t->root);
+}
+
+static inline void gb_rb_set_root(struct gb_rtl_rb_tree *t, struct gb_rtl_rb_node *n)
+{
+	t->root = (struct gb_rtl_rb_node *)gb_rb_encode_ptr(gb_rb_encoded(t), t, n);
+}
+
+static inline struct gb_rtl_rb_node *gb_rb_min(const struct gb_rtl_rb_tree *t)
+{
+	ULONG_PTR raw = (ULONG_PTR)t->min & ~1ULL;
+
+	return gb_rb_decode_ptr(gb_rb_encoded(t), t, raw);
+}
+
+static inline void gb_rb_set_min(struct gb_rtl_rb_tree *t, struct gb_rtl_rb_node *n)
+{
+	bool enc = gb_rb_encoded(t);
+	ULONG_PTR raw = gb_rb_encode_ptr(enc, t, n);
+
+	t->min = (struct gb_rtl_rb_node *)(raw | (enc ? 1ULL : 0ULL));
+}
+
+static inline struct gb_rtl_rb_node *gb_rb_child(const struct gb_rtl_rb_tree *t,
+						 const struct gb_rtl_rb_node *n, int side)
+{
+	return gb_rb_decode_ptr(gb_rb_encoded(t), n, (ULONG_PTR)n->children[side]);
+}
+
+static inline void gb_rb_set_child(const struct gb_rtl_rb_tree *t, struct gb_rtl_rb_node *n,
+				   int side, struct gb_rtl_rb_node *c)
+{
+	n->children[side] = (struct gb_rtl_rb_node *)gb_rb_encode_ptr(gb_rb_encoded(t), n, c);
+}
+
+static inline struct gb_rtl_rb_node *gb_rb_parent(const struct gb_rtl_rb_tree *t,
+						  const struct gb_rtl_rb_node *n)
+{
+	ULONG_PTR raw = n->parent_val & ~3ULL;
+
+	return gb_rb_decode_ptr(gb_rb_encoded(t), n, raw);
+}
+
+static inline bool gb_rb_is_red(const struct gb_rtl_rb_node *n)
+{
+	return n && (n->parent_val & 1ULL) != 0;
+}
+
+static inline void gb_rb_set_parent_color(const struct gb_rtl_rb_tree *t,
+					  struct gb_rtl_rb_node *n,
+					  struct gb_rtl_rb_node *p, bool red)
+{
+	ULONG_PTR raw = gb_rb_encode_ptr(gb_rb_encoded(t), n, p) & ~3ULL;
+
+	n->parent_val = raw | (red ? 1ULL : 0ULL);
+}
+
+static inline void gb_rb_set_red(struct gb_rtl_rb_node *n, bool red)
+{
+	if (red)
+		n->parent_val |= 1ULL;
+	else
+		n->parent_val &= ~1ULL;
+}
+
+static void gb_rb_rotate(struct gb_rtl_rb_tree *t, struct gb_rtl_rb_node *x, int dir)
+{
+	int opp = dir ^ 1;
+	struct gb_rtl_rb_node *y = gb_rb_child(t, x, opp);
+	struct gb_rtl_rb_node *y_sub, *xp;
+
+	if (!y)
+		return;
+	y_sub = gb_rb_child(t, y, dir);
+	gb_rb_set_child(t, x, opp, y_sub);
+	if (y_sub)
+		gb_rb_set_parent_color(t, y_sub, x, gb_rb_is_red(y_sub));
+
+	xp = gb_rb_parent(t, x);
+	gb_rb_set_parent_color(t, y, xp, gb_rb_is_red(y));
+	if (!xp)
+		gb_rb_set_root(t, y);
+	else if (gb_rb_child(t, xp, dir) == x)
+		gb_rb_set_child(t, xp, dir, y);
+	else
+		gb_rb_set_child(t, xp, opp, y);
+
+	gb_rb_set_child(t, y, dir, x);
+	gb_rb_set_parent_color(t, x, y, gb_rb_is_red(x));
+}
+
+static void gb_rb_transplant(struct gb_rtl_rb_tree *t, struct gb_rtl_rb_node *u,
+			     struct gb_rtl_rb_node *v)
+{
+	struct gb_rtl_rb_node *up = gb_rb_parent(t, u);
+
+	if (!up)
+		gb_rb_set_root(t, v);
+	else if (gb_rb_child(t, up, 0) == u)
+		gb_rb_set_child(t, up, 0, v);
+	else
+		gb_rb_set_child(t, up, 1, v);
+	if (v)
+		gb_rb_set_parent_color(t, v, up, gb_rb_is_red(v));
+}
+
+static void NTAPI nt_RtlRbInsertNodeEx(PVOID raw_tree, PVOID raw_parent,
+				       BOOLEAN right, PVOID raw_node)
+{
+	struct gb_rtl_rb_tree *t = (struct gb_rtl_rb_tree *)raw_tree;
+	struct gb_rtl_rb_node *parent = (struct gb_rtl_rb_node *)raw_parent;
+	struct gb_rtl_rb_node *node = (struct gb_rtl_rb_node *)raw_node;
+	struct gb_rtl_rb_node *p, *g, *u, *root;
+
+	if (!t || !node)
+		return;
+	node->children[0] = NULL;
+	node->children[1] = NULL;
+
+	if (!parent) {
+		gb_rb_set_parent_color(t, node, NULL, false);
+		gb_rb_set_root(t, node);
+		gb_rb_set_min(t, node);
+		return;
+	}
+
+	gb_rb_set_parent_color(t, node, parent, true);
+	gb_rb_set_child(t, parent, right ? 1 : 0, node);
+	if (!right && parent == gb_rb_min(t))
+		gb_rb_set_min(t, node);
+
+	while ((p = gb_rb_parent(t, node)) != NULL && gb_rb_is_red(p)) {
+		int p_side;
+
+		g = gb_rb_parent(t, p);
+		if (!g)
+			break;
+		p_side = (gb_rb_child(t, g, 0) == p) ? 0 : 1;
+		u = gb_rb_child(t, g, p_side ^ 1);
+		if (gb_rb_is_red(u)) {
+			gb_rb_set_red(p, false);
+			gb_rb_set_red(u, false);
+			gb_rb_set_red(g, true);
+			node = g;
+		} else {
+			if (gb_rb_child(t, p, p_side ^ 1) == node) {
+				node = p;
+				gb_rb_rotate(t, node, p_side);
+				p = gb_rb_parent(t, node);
+				g = p ? gb_rb_parent(t, p) : NULL;
+			}
+			if (p)
+				gb_rb_set_red(p, false);
+			if (g) {
+				gb_rb_set_red(g, true);
+				gb_rb_rotate(t, g, p_side ^ 1);
+			}
+			break;
+		}
+	}
+	root = gb_rb_root(t);
+	if (root)
+		gb_rb_set_red(root, false);
+}
+
+static void NTAPI nt_RtlRbRemoveNode(PVOID raw_tree, PVOID raw_node)
+{
+	struct gb_rtl_rb_tree *t = (struct gb_rtl_rb_tree *)raw_tree;
+	struct gb_rtl_rb_node *z = (struct gb_rtl_rb_node *)raw_node;
+	struct gb_rtl_rb_node *y, *x, *xp, *left, *right, *root;
+	bool y_orig_red;
+
+	if (!t || !z)
+		return;
+
+	left = gb_rb_child(t, z, 0);
+	right = gb_rb_child(t, z, 1);
+
+	/* Update Min cache if z is the leftmost node. */
+	if (gb_rb_min(t) == z) {
+		struct gb_rtl_rb_node *next_min = right;
+
+		if (next_min) {
+			while (gb_rb_child(t, next_min, 0))
+				next_min = gb_rb_child(t, next_min, 0);
+		} else {
+			next_min = gb_rb_parent(t, z);
+		}
+		gb_rb_set_min(t, next_min);
+	}
+
+	y = z;
+	y_orig_red = gb_rb_is_red(y);
+	if (!left) {
+		x = right;
+		xp = gb_rb_parent(t, z);
+		gb_rb_transplant(t, z, right);
+	} else if (!right) {
+		x = left;
+		xp = gb_rb_parent(t, z);
+		gb_rb_transplant(t, z, left);
+	} else {
+		y = right;
+		while (gb_rb_child(t, y, 0))
+			y = gb_rb_child(t, y, 0);
+		y_orig_red = gb_rb_is_red(y);
+		x = gb_rb_child(t, y, 1);
+		if (gb_rb_parent(t, y) == z) {
+			xp = y;
+		} else {
+			xp = gb_rb_parent(t, y);
+			gb_rb_transplant(t, y, x);
+			gb_rb_set_child(t, y, 1, right);
+			gb_rb_set_parent_color(t, right, y, gb_rb_is_red(right));
+		}
+		gb_rb_transplant(t, z, y);
+		gb_rb_set_child(t, y, 0, left);
+		gb_rb_set_parent_color(t, left, y, gb_rb_is_red(left));
+		gb_rb_set_red(y, gb_rb_is_red(z));
+	}
+
+	if (!y_orig_red) {
+		while (x != gb_rb_root(t) && !gb_rb_is_red(x)) {
+			struct gb_rtl_rb_node *w;
+			int side;
+
+			if (!xp)
+				break;
+			side = (gb_rb_child(t, xp, 0) == x) ? 0 : 1;
+			w = gb_rb_child(t, xp, side ^ 1);
+			if (gb_rb_is_red(w)) {
+				gb_rb_set_red(w, false);
+				gb_rb_set_red(xp, true);
+				gb_rb_rotate(t, xp, side);
+				w = gb_rb_child(t, xp, side ^ 1);
+			}
+			if (!w || (!gb_rb_is_red(gb_rb_child(t, w, 0)) &&
+				   !gb_rb_is_red(gb_rb_child(t, w, 1)))) {
+				if (w)
+					gb_rb_set_red(w, true);
+				x = xp;
+				xp = gb_rb_parent(t, x);
+			} else {
+				if (!gb_rb_is_red(gb_rb_child(t, w, side ^ 1))) {
+					struct gb_rtl_rb_node *w_near = gb_rb_child(t, w, side);
+
+					if (w_near)
+						gb_rb_set_red(w_near, false);
+					gb_rb_set_red(w, true);
+					gb_rb_rotate(t, w, side ^ 1);
+					w = gb_rb_child(t, xp, side ^ 1);
+				}
+				if (w) {
+					struct gb_rtl_rb_node *w_far = gb_rb_child(t, w, side ^ 1);
+
+					gb_rb_set_red(w, gb_rb_is_red(xp));
+					if (w_far)
+						gb_rb_set_red(w_far, false);
+				}
+				gb_rb_set_red(xp, false);
+				gb_rb_rotate(t, xp, side);
+				x = gb_rb_root(t);
+				break;
+			}
+		}
+		if (x)
+			gb_rb_set_red(x, false);
+	}
+	root = gb_rb_root(t);
+	if (root)
+		gb_rb_set_red(root, false);
+	z->children[0] = NULL;
+	z->children[1] = NULL;
+	z->parent_val = 0;
+}
+
+/* ---------------- FsRtl Extra Create Parameter (ECP) List APIs ---------------- */
+
+#define GB_ECP_LIST_SIG       0x4C504345U /* 'ECPL' */
+#define GB_ECP_ENTRY_SIG      0x48504345U /* 'ECPH' */
+#define GB_ECP_FLAG_ACK       0x00000001U
+#define GB_ECP_FLAG_USERMODE  0x00000002U
+
+struct gb_ecp_list {
+	ULONG            signature;
+	ULONG            flags;
+	struct list_head entries;
+};
+
+struct gb_ecp_entry {
+	ULONG            signature;
+	ULONG            flags;
+	struct list_head link;
+	GUID             ecp_type;
+	ULONG            ctx_size;
+	ULONG            _pad;
+	void            *cleanup_cb;
+	u8               data[];
+};
+
+static NTSTATUS NTAPI nt_FsRtlAllocateExtraCreateParameterList(ULONG flags, PVOID *ecp_list)
+{
+	struct gb_ecp_list *list;
+
+	if (!ecp_list)
+		return STATUS_INVALID_PARAMETER;
+	*ecp_list = NULL;
+	list = kzalloc(sizeof(*list), GFP_KERNEL);
+	if (!list)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	list->signature = GB_ECP_LIST_SIG;
+	list->flags = flags;
+	INIT_LIST_HEAD(&list->entries);
+	*ecp_list = list;
+	return STATUS_SUCCESS;
+}
+
+static inline struct gb_ecp_entry *gb_ecp_from_ctx(PVOID ctx)
+{
+	return (struct gb_ecp_entry *)((u8 *)ctx - offsetof(struct gb_ecp_entry, data));
+}
+
+static void NTAPI nt_FsRtlFreeExtraCreateParameter(PVOID ecp_ctx)
+{
+	struct gb_ecp_entry *ent;
+
+	if (!ecp_ctx)
+		return;
+	ent = gb_ecp_from_ctx(ecp_ctx);
+	if (ent->signature != GB_ECP_ENTRY_SIG)
+		return;
+	if (ent->cleanup_cb)
+		gb_win64_call2(ent->cleanup_cb, (u64)(uintptr_t)ent->data,
+			       (u64)(uintptr_t)&ent->ecp_type);
+	ent->signature = 0;
+	kfree(ent);
+}
+
+static void NTAPI nt_FsRtlFreeExtraCreateParameterList(PVOID raw_list)
+{
+	struct gb_ecp_list *list = (struct gb_ecp_list *)raw_list;
+	struct gb_ecp_entry *ent, *tmp;
+
+	if (!list || list->signature != GB_ECP_LIST_SIG)
+		return;
+	list_for_each_entry_safe(ent, tmp, &list->entries, link) {
+		list_del_init(&ent->link);
+		nt_FsRtlFreeExtraCreateParameter(ent->data);
+	}
+	list->signature = 0;
+	kfree(list);
+}
+
+static NTSTATUS NTAPI nt_FsRtlAllocateExtraCreateParameter(const GUID *ecp_type,
+							   ULONG size_of_ctx,
+							   ULONG flags,
+							   void *cleanup_cb,
+							   ULONG pool_tag,
+							   PVOID *ecp_ctx)
+{
+	struct gb_ecp_entry *ent;
+
+	(void)pool_tag;
+	if (!ecp_type || !ecp_ctx)
+		return STATUS_INVALID_PARAMETER;
+	*ecp_ctx = NULL;
+	ent = kzalloc(sizeof(*ent) + size_of_ctx, GFP_KERNEL);
+	if (!ent)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	ent->signature = GB_ECP_ENTRY_SIG;
+	ent->flags = flags;
+	INIT_LIST_HEAD(&ent->link);
+	ent->ecp_type = *ecp_type;
+	ent->ctx_size = size_of_ctx;
+	ent->cleanup_cb = cleanup_cb;
+	*ecp_ctx = ent->data;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_FsRtlInsertExtraCreateParameter(PVOID raw_list, PVOID ecp_ctx)
+{
+	struct gb_ecp_list *list = (struct gb_ecp_list *)raw_list;
+	struct gb_ecp_entry *ent, *pos;
+
+	if (!list || list->signature != GB_ECP_LIST_SIG || !ecp_ctx)
+		return STATUS_INVALID_PARAMETER;
+	ent = gb_ecp_from_ctx(ecp_ctx);
+	if (ent->signature != GB_ECP_ENTRY_SIG)
+		return STATUS_INVALID_PARAMETER;
+	list_for_each_entry(pos, &list->entries, link) {
+		if (memcmp(&pos->ecp_type, &ent->ecp_type, sizeof(GUID)) == 0)
+			return STATUS_INVALID_PARAMETER;
+	}
+	list_add_tail(&ent->link, &list->entries);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_FsRtlFindExtraCreateParameter(PVOID raw_list, const GUID *ecp_type,
+						       PVOID *ecp_ctx, PULONG ecp_ctx_sz)
+{
+	struct gb_ecp_list *list = (struct gb_ecp_list *)raw_list;
+	struct gb_ecp_entry *pos;
+
+	if (ecp_ctx)
+		*ecp_ctx = NULL;
+	if (ecp_ctx_sz)
+		*ecp_ctx_sz = 0;
+	if (!list || list->signature != GB_ECP_LIST_SIG || !ecp_type)
+		return STATUS_NOT_FOUND;
+	list_for_each_entry(pos, &list->entries, link) {
+		if (memcmp(&pos->ecp_type, ecp_type, sizeof(GUID)) == 0) {
+			if (ecp_ctx)
+				*ecp_ctx = pos->data;
+			if (ecp_ctx_sz)
+				*ecp_ctx_sz = pos->ctx_size;
+			return STATUS_SUCCESS;
+		}
+	}
+	return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS NTAPI nt_FsRtlRemoveExtraCreateParameter(PVOID raw_list, const GUID *ecp_type,
+							 PVOID *ecp_ctx, PULONG ecp_ctx_sz)
+{
+	struct gb_ecp_list *list = (struct gb_ecp_list *)raw_list;
+	struct gb_ecp_entry *pos, *tmp;
+
+	if (ecp_ctx)
+		*ecp_ctx = NULL;
+	if (ecp_ctx_sz)
+		*ecp_ctx_sz = 0;
+	if (!list || list->signature != GB_ECP_LIST_SIG || !ecp_type)
+		return STATUS_NOT_FOUND;
+	list_for_each_entry_safe(pos, tmp, &list->entries, link) {
+		if (memcmp(&pos->ecp_type, ecp_type, sizeof(GUID)) == 0) {
+			list_del_init(&pos->link);
+			if (ecp_ctx)
+				*ecp_ctx = pos->data;
+			if (ecp_ctx_sz)
+				*ecp_ctx_sz = pos->ctx_size;
+			return STATUS_SUCCESS;
+		}
+	}
+	return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS NTAPI nt_FsRtlGetNextExtraCreateParameter(PVOID raw_list, PVOID cur_ctx,
+							  GUID *next_type, PVOID *next_ctx,
+							  PULONG next_sz)
+{
+	struct gb_ecp_list *list = (struct gb_ecp_list *)raw_list;
+	struct gb_ecp_entry *next = NULL;
+
+	if (next_ctx)
+		*next_ctx = NULL;
+	if (next_sz)
+		*next_sz = 0;
+	if (!list || list->signature != GB_ECP_LIST_SIG || list_empty(&list->entries))
+		return STATUS_NOT_FOUND;
+	if (!cur_ctx) {
+		next = list_first_entry(&list->entries, struct gb_ecp_entry, link);
+	} else {
+		struct gb_ecp_entry *cur = gb_ecp_from_ctx(cur_ctx);
+
+		if (cur->signature != GB_ECP_ENTRY_SIG || list_is_last(&cur->link, &list->entries))
+			return STATUS_NOT_FOUND;
+		next = list_next_entry(cur, link);
+	}
+	if (next_type)
+		*next_type = next->ecp_type;
+	if (next_ctx)
+		*next_ctx = next->data;
+	if (next_sz)
+		*next_sz = next->ctx_size;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_FsRtlAcknowledgeEcp(PVOID ecp_ctx)
+{
+	struct gb_ecp_entry *ent;
+
+	if (!ecp_ctx)
+		return;
+	ent = gb_ecp_from_ctx(ecp_ctx);
+	if (ent->signature == GB_ECP_ENTRY_SIG)
+		ent->flags |= GB_ECP_FLAG_ACK;
+}
+
+static BOOLEAN NTAPI nt_FsRtlIsEcpAcknowledged(PVOID ecp_ctx)
+{
+	struct gb_ecp_entry *ent;
+
+	if (!ecp_ctx)
+		return 0;
+	ent = gb_ecp_from_ctx(ecp_ctx);
+	return (ent->signature == GB_ECP_ENTRY_SIG && (ent->flags & GB_ECP_FLAG_ACK)) ? 1 : 0;
+}
+
+static BOOLEAN NTAPI nt_FsRtlIsEcpFromUserMode(PVOID ecp_ctx)
+{
+	struct gb_ecp_entry *ent;
+
+	if (!ecp_ctx)
+		return 0;
+	ent = gb_ecp_from_ctx(ecp_ctx);
+	return (ent->signature == GB_ECP_ENTRY_SIG && (ent->flags & GB_ECP_FLAG_USERMODE)) ? 1 : 0;
+}
+
+/* ---------------- Ob Security Descriptor Cache Refcounting ---------------- */
+
+#ifndef STATUS_INVALID_SECURITY_DESCR
+#define STATUS_INVALID_SECURITY_DESCR ((NTSTATUS)0xC0000079L)
+#endif
+#define GB_OB_SD_MAGIC 0x5344524546474221ULL
+
+struct gb_ob_sd_hdr {
+	u64      magic;
+	atomic_t refs;
+	u32      size;
+	u8       data[];
+};
+
+static inline struct gb_ob_sd_hdr *gb_ob_sd_from_ptr(PSECURITY_DESCRIPTOR sd)
+{
+	return (struct gb_ob_sd_hdr *)((u8 *)sd - offsetof(struct gb_ob_sd_hdr, data));
+}
+
+static NTSTATUS NTAPI nt_ObLogSecurityDescriptor(PSECURITY_DESCRIPTOR in_sd,
+						 PSECURITY_DESCRIPTOR *out_sd,
+						 ULONG ref_count)
+{
+	struct gb_ob_sd_hdr *hdr;
+	ULONG sd_len = 0;
+	NTSTATUS st;
+
+	if (!out_sd)
+		return STATUS_INVALID_PARAMETER;
+	*out_sd = NULL;
+	if (!in_sd)
+		return STATUS_SUCCESS;
+
+	nt_RtlAbsoluteToSelfRelativeSD(in_sd, NULL, &sd_len);
+	if (sd_len < sizeof(struct gb_sd_rel))
+		return STATUS_INVALID_SECURITY_DESCR;
+	hdr = kzalloc(sizeof(*hdr) + sd_len, GFP_KERNEL);
+	if (!hdr)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = nt_RtlAbsoluteToSelfRelativeSD(in_sd, hdr->data, &sd_len);
+	if (!NT_SUCCESS(st)) {
+		kfree(hdr);
+		return st;
+	}
+	hdr->magic = GB_OB_SD_MAGIC;
+	atomic_set(&hdr->refs, ref_count ? (int)ref_count : 1);
+	hdr->size = sd_len;
+	*out_sd = (PSECURITY_DESCRIPTOR)hdr->data;
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_ObReferenceSecurityDescriptor(PSECURITY_DESCRIPTOR sd, ULONG count)
+{
+	struct gb_ob_sd_hdr *hdr;
+	u64 magic = 0;
+
+	if (!sd || !count)
+		return;
+	hdr = gb_ob_sd_from_ptr(sd);
+	if (copy_from_kernel_nofault(&magic, &hdr->magic, sizeof(magic)) == 0 &&
+	    magic == GB_OB_SD_MAGIC)
+		atomic_add((int)count, &hdr->refs);
+}
+
+static void NTAPI nt_ObDereferenceSecurityDescriptor(PSECURITY_DESCRIPTOR sd, ULONG count)
+{
+	struct gb_ob_sd_hdr *hdr;
+	u64 magic = 0;
+
+	if (!sd || !count)
+		return;
+	hdr = gb_ob_sd_from_ptr(sd);
+	if (copy_from_kernel_nofault(&magic, &hdr->magic, sizeof(magic)) == 0 &&
+	    magic == GB_OB_SD_MAGIC) {
+		if (atomic_sub_return((int)count, &hdr->refs) <= 0) {
+			hdr->magic = 0;
+			kfree(hdr);
+		}
+	}
 }
 
 static PVOID NTAPI nt_RtlEnumerateGenericTableAvl(PVOID table, BOOLEAN restart)
@@ -22586,13 +23984,14 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlAreBitsSet",                      (void *)nt_RtlAreBitsSet },
 	{ "RtlNumberOfClearBits",               (void *)nt_RtlNumberOfClearBits },
 	{ "RtlGetOwnerSecurityDescriptor",      (void *)nt_RtlGetOwnerSecurityDescriptor },
-	{ "RtlGetGroupSecurityDescriptor",      (void *)nt_RtlGetOwnerSecurityDescriptor },
+	{ "RtlGetGroupSecurityDescriptor",      (void *)nt_RtlGetGroupSecurityDescriptor },
 	{ "RtlGetSaclSecurityDescriptor",       (void *)nt_RtlGetSaclSecurityDescriptor },
 	{ "RtlSetSaclSecurityDescriptor",       (void *)nt_RtlSetSaclSecurityDescriptor },
 	{ "RtlGetControlSecurityDescriptor",    (void *)nt_RtlGetControlSecurityDescriptor },
 	{ "RtlSetControlSecurityDescriptor",    (void *)nt_RtlSetControlSecurityDescriptor },
 	{ "RtlAddAccessAllowedAceEx",           (void *)nt_RtlAddAccessAllowedAceEx },
-	{ "RtlAddAccessDeniedAce",              (void *)nt_RtlAddAccessAllowedAce },
+	{ "RtlAddAccessDeniedAce",              (void *)nt_RtlAddAccessDeniedAce },
+	{ "RtlAddAccessDeniedAceEx",            (void *)nt_RtlAddAccessDeniedAceEx },
 	{ "RtlGetAce",                          (void *)nt_RtlGetAce },
 	{ "RtlAbsoluteToSelfRelativeSD",        (void *)nt_RtlAbsoluteToSelfRelativeSD },
 	{ "RtlSelfRelativeToAbsoluteSD",        (void *)nt_RtlSelfRelativeToAbsoluteSD },
@@ -22751,6 +24150,28 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlNumberGenericTableElements",      (void *)nt_RtlNumberGenericTableElements },
 	{ "RtlIsGenericTableEmpty",             (void *)nt_RtlIsGenericTableEmpty },
 	{ "RtlGetElementGenericTable",          (void *)nt_RtlGetElementGenericTable },
+	{ "RtlEnumerateGenericTableLikeADirectory", (void *)nt_RtlEnumerateGenericTableLikeADirectory },
+	{ "RtlRbInsertNodeEx",                  (void *)nt_RtlRbInsertNodeEx },
+	{ "RtlRbRemoveNode",                    (void *)nt_RtlRbRemoveNode },
+	{ "IoAllocateIrpEx",                    (void *)nt_IoAllocateIrpEx },
+	{ "IoQueryFileInformation",             (void *)nt_IoQueryFileInformation },
+	{ "RtlUpcaseUnicodeStringToOemString",  (void *)nt_RtlUpcaseUnicodeStringToOemString },
+	{ "RtlIpv6AddressToStringA",            (void *)nt_RtlIpv6AddressToStringA },
+	{ "RtlIpv6AddressToStringW",            (void *)nt_RtlIpv6AddressToStringW },
+	{ "ObLogSecurityDescriptor",            (void *)nt_ObLogSecurityDescriptor },
+	{ "ObReferenceSecurityDescriptor",      (void *)nt_ObReferenceSecurityDescriptor },
+	{ "ObDereferenceSecurityDescriptor",    (void *)nt_ObDereferenceSecurityDescriptor },
+	{ "FsRtlAllocateExtraCreateParameterList", (void *)nt_FsRtlAllocateExtraCreateParameterList },
+	{ "FsRtlFreeExtraCreateParameterList",  (void *)nt_FsRtlFreeExtraCreateParameterList },
+	{ "FsRtlAllocateExtraCreateParameter",  (void *)nt_FsRtlAllocateExtraCreateParameter },
+	{ "FsRtlFreeExtraCreateParameter",      (void *)nt_FsRtlFreeExtraCreateParameter },
+	{ "FsRtlInsertExtraCreateParameter",    (void *)nt_FsRtlInsertExtraCreateParameter },
+	{ "FsRtlFindExtraCreateParameter",      (void *)nt_FsRtlFindExtraCreateParameter },
+	{ "FsRtlRemoveExtraCreateParameter",    (void *)nt_FsRtlRemoveExtraCreateParameter },
+	{ "FsRtlGetNextExtraCreateParameter",   (void *)nt_FsRtlGetNextExtraCreateParameter },
+	{ "FsRtlAcknowledgeEcp",                (void *)nt_FsRtlAcknowledgeEcp },
+	{ "FsRtlIsEcpAcknowledged",             (void *)nt_FsRtlIsEcpAcknowledged },
+	{ "FsRtlIsEcpFromUserMode",             (void *)nt_FsRtlIsEcpFromUserMode },
 };
 
 static const struct nt_export_entry fltmgr_exports[] = {

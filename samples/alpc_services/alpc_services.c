@@ -1384,7 +1384,7 @@ int main(void)
 		cm->total_len = sizeof(*cm) + 6;
 		uint64_t clen = sizeof(cmsg);
 		struct { uint32_t flags, length, level, padding; uint64_t max_length; }
-			attrs = { 0, 12, 2, 0, 0 };
+			attrs = { 0x10000U, 12, 2, 0, 0 };
 		uint64_t ca[11] = { (uint64_t)(uintptr_t)&ch, (uint64_t)(uintptr_t)&u_name,
 				    0, PTR(&attrs), 0, 0, (uint64_t)(uintptr_t)cmsg,
 				    (uint64_t)(uintptr_t)&clen, 0, 0, 0 };
@@ -1823,6 +1823,7 @@ int main(void)
 			g_fd = cfd;
 
 			memset(&cli_pa, 0, sizeof(cli_pa));
+			cli_pa.flags = 0x10000U;
 			cli_pa.qos_len = 12;
 			cli_pa.qos_imp = 1; /* SecurityIdentification */
 			cli_pa.qos_ctx = 1;
@@ -2238,6 +2239,7 @@ int main(void)
 			      "create ALPC port for security context test");
 		}
 		memset(&pa_ident, 0, sizeof(pa_ident));
+		pa_ident.flags = 0x10000U;
 		pa_ident.qos_len = 12;
 		pa_ident.qos_imp = 1; /* SecurityIdentification */
 		pa_ident.max_msg_len = 256;
@@ -2614,6 +2616,282 @@ int main(void)
 			if (llisten)
 				close_handle(llisten);
 		}
+	}
+
+	/* ALPC_PORFLG_ALLOW_IMPERSONATION (0x10000) gating + ALPC_IMPERSONATEFLG_ANONYMOUS (0x1)
+	 * fallback on bad client impersonation level + Static vs Dynamic ContextTrackingMode
+	 * (all empirically verified on Windows 11 x64).
+	 */
+	{
+		struct {
+			uint32_t flags;
+			uint32_t qos_len;
+			uint32_t qos_imp;
+			uint8_t qos_ctx;
+			uint8_t qos_eff;
+			uint16_t qos_pad;
+			uint64_t max_msg_len;
+		} noallow_pa, dyn_pa;
+		uint16_t gw[64];
+		char gname[64];
+		struct ustr gus;
+		struct oattr goa;
+		uint64_t glisten = 0, gcomm1 = 0, gcomm2 = 0;
+		int32_t s_create_sec = svc_lookup("NtAlpcCreateSecurityContext");
+		int32_t s_del_sec = svc_lookup("NtAlpcDeleteSecurityContext");
+		int32_t s_open_ptok = svc_lookup("NtOpenProcessToken");
+		int32_t s_dup_tok = svc_lookup("NtDuplicateToken");
+		pid_t gpid;
+
+		snprintf(gname, sizeof(gname), "\\RPC Control\\gb_alpc_gate_%d", getpid());
+		make_ustr(&gus, gw, gname);
+		memset(&goa, 0, sizeof(goa));
+		goa.length = sizeof(goa);
+		goa.name = PTR(&gus);
+		{
+			uint64_t ca[11] = { PTR(&glisten), PTR(&goa), 0 };
+			CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && glisten != 0,
+			      "create ALPC port for ALLOW_IMPERSONATION & bad-imp fallback test");
+		}
+		memset(&noallow_pa, 0, sizeof(noallow_pa));
+		noallow_pa.flags = 0; /* omits ALPC_PORFLG_ALLOW_IMPERSONATION (0x10000) */
+		noallow_pa.qos_len = 12;
+		noallow_pa.qos_imp = 2;
+		noallow_pa.max_msg_len = 256;
+
+		memset(&dyn_pa, 0, sizeof(dyn_pa));
+		dyn_pa.flags = 0x10000U;
+		dyn_pa.qos_len = 12;
+		dyn_pa.qos_imp = 2;
+		dyn_pa.qos_ctx = 1; /* SECURITY_DYNAMIC_TRACKING */
+		dyn_pa.max_msg_len = 256;
+
+		gpid = fork();
+		if (gpid == 0) {
+			uint64_t cp1 = 0, cp2 = 0;
+			uint8_t mbuf[128], rbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t rlen = sizeof(rbuf);
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(60);
+			g_fd = cfd;
+
+			/* 1. Connect without 0x10000: plain msg denied, ALPC_ATTR_SECURITY msg allowed */
+			{
+				uint64_t cna[11] = { PTR(&cp1), PTR(&gus), 0, PTR(&noallow_pa),
+						     0, 0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cp1)
+					_exit(61);
+			}
+			memset(mbuf, 0, sizeof(mbuf));
+			m->data_len = 4; m->total_len = sizeof(*m) + 4;
+			memcpy(mbuf + sizeof(*m), "NOAL", 4);
+			{
+				uint64_t swa[11] = { cp1, ALPC_MSGFLG_SYNC_REQUEST,
+						     PTR(mbuf), 0, PTR(rbuf), PTR(&rlen), 0, 0 };
+				if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+					_exit(62);
+			}
+			/* Same port, with ALPC_ATTR_SECURITY context attached */
+			{
+				struct {
+					uint32_t length, level;
+					uint8_t tracking, effective_only;
+					uint16_t pad;
+				} sq = { 12, 2, 0, 0, 0 };
+				struct {
+					uint32_t flags, pad;
+					uint64_t qos_ptr, ctx_handle;
+				} sa = { 0, 0, PTR(&sq), 0 };
+				struct {
+					uint32_t allocated, valid;
+					uint32_t sec_flags, sec_pad;
+					uint64_t sec_qos_ptr, sec_ctx;
+				} ma;
+				uint64_t csa[11] = { cp1, 0, PTR(&sa) };
+
+				if (s_create_sec < 0 || svc_call11(s_create_sec, csa) != STATUS_SUCCESS || !sa.ctx_handle)
+					_exit(63);
+				memset(&ma, 0, sizeof(ma));
+				ma.allocated = 0x80000000U;
+				ma.valid = 0x80000000U;
+				ma.sec_ctx = sa.ctx_handle;
+				memset(mbuf, 0, sizeof(mbuf));
+				m->data_len = 4; m->total_len = sizeof(*m) + 4;
+				memcpy(mbuf + sizeof(*m), "SCTX", 4);
+				rlen = sizeof(rbuf);
+				{
+					uint64_t swa[11] = { cp1, ALPC_MSGFLG_SYNC_REQUEST,
+							     PTR(mbuf), PTR(&ma),
+							     PTR(rbuf), PTR(&rlen), 0, 0 };
+					if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+						_exit(64);
+				}
+				{
+					uint64_t dsa[11] = { cp1, 0, sa.ctx_handle };
+					svc_call11(s_del_sec, dsa);
+				}
+			}
+			close_handle(cp1);
+
+			/* 2. Connect with 0x10000 + Dynamic tracking, then impersonate Identification (1) */
+			{
+				uint64_t cna[11] = { PTR(&cp2), PTR(&gus), 0, PTR(&dyn_pa),
+						     0, 0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cp2)
+					_exit(65);
+			}
+			if (s_open_ptok >= 0 && s_dup_tok >= 0) {
+				uint64_t pt = 0, it = 0, rev = 0;
+				struct {
+					uint32_t length, level;
+					uint8_t tracking, effective_only;
+					uint16_t pad;
+				} iq = { 12, 1 /* SecurityIdentification */, 0, 0, 0 };
+				struct oattr toa;
+				uint64_t opa[11] = { (uint64_t)-1LL, 0x000F01FFU, PTR(&pt) };
+
+				memset(&toa, 0, sizeof(toa));
+				toa.length = sizeof(toa);
+				toa.sqos = PTR(&iq);
+				if (svc_call11(s_open_ptok, opa) != STATUS_SUCCESS || !pt)
+					_exit(66);
+				{
+					uint64_t dpa[11] = { pt, 0x000F01FFU, PTR(&toa), 0, 2, PTR(&it) };
+					if (svc_call11(s_dup_tok, dpa) != STATUS_SUCCESS || !it)
+						_exit(67);
+				}
+				{
+					uint64_t sta[11] = { (uint64_t)-2LL, 5, PTR(&it), sizeof(it) };
+					if (svc_call11(s_set_thrd, sta) != STATUS_SUCCESS)
+						_exit(68);
+				}
+				memset(mbuf, 0, sizeof(mbuf));
+				m->data_len = 4; m->total_len = sizeof(*m) + 4;
+				memcpy(mbuf + sizeof(*m), "BIMP", 4);
+				rlen = sizeof(rbuf);
+				{
+					uint64_t swa[11] = { cp2, ALPC_MSGFLG_SYNC_REQUEST,
+							     PTR(mbuf), 0, PTR(rbuf), PTR(&rlen), 0, 0 };
+					if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+						_exit(69);
+				}
+				{
+					uint64_t rva[11] = { (uint64_t)-2LL, 5, PTR(&rev), sizeof(rev) };
+					svc_call11(s_set_thrd, rva);
+				}
+				close_handle(it);
+				close_handle(pt);
+			}
+			close_handle(cp2);
+			close(g_fd);
+			_exit(0);
+		}
+		if (gpid > 0) {
+			uint8_t mbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { glisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+			uint64_t ttok = 0, rev = 0;
+			uint64_t ota[11] = { (uint64_t)-2LL, 0x000F01FFU, 1, PTR(&ttok), 0 };
+			uint64_t rva[11] = { (uint64_t)-2LL, 5, PTR(&rev), sizeof(rev) };
+
+			/* Conn 1: no 0x10000 */
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "no-ALLOW_IMPERSONATION client connect received");
+			{
+				uint64_t aa[11] = { PTR(&gcomm1), glisten, 0, 0, 0, 0, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && gcomm1 != 0,
+				      "no-ALLOW_IMPERSONATION client accepted");
+			}
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && memcmp(mbuf + sizeof(*m), "NOAL", 4) == 0,
+			      "received NOAL msg without security context");
+			{
+				uint64_t ia[11] = { gcomm1, PTR(mbuf), 0 };
+				CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+				      "omitted ALPC_PORFLG_ALLOW_IMPERSONATION denies flags=0");
+				ia[2] = 1;
+				CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+				      "omitted ALPC_PORFLG_ALLOW_IMPERSONATION denies flags=1");
+				ia[2] = 8;
+				CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+				      "omitted ALPC_PORFLG_ALLOW_IMPERSONATION denies flags=8");
+			}
+			{
+				uint64_t repa[11] = { gcomm1, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+				svc_call11(s_swr, repa);
+			}
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && memcmp(mbuf + sizeof(*m), "SCTX", 4) == 0,
+			      "received SCTX msg with per-message ALPC_ATTR_SECURITY");
+			{
+				uint64_t ia[11] = { gcomm1, PTR(mbuf), 1 };
+				CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+				      "per-message ALPC_ATTR_SECURITY overrides omitted ALLOW_IMPERSONATION");
+				ttok = 0;
+				CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
+				      "per-message ALPC_ATTR_SECURITY installs real client token");
+				if (ttok)
+					close_handle(ttok);
+				svc_call11(s_set_thrd, rva);
+			}
+			{
+				uint64_t repa[11] = { gcomm1, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+				svc_call11(s_swr, repa);
+			}
+
+			/* Conn 2: client impersonating Identification on Impersonation port */
+			for (int tries = 0; tries < 4; tries++) {
+				mlen = sizeof(mbuf);
+				if (svc_call11(s_swr, ra) != STATUS_SUCCESS || (m->type & 0xFF) == 10)
+					break;
+			}
+			CHECK((m->type & 0xFF) == 10, "dynamic client connect received");
+			{
+				uint64_t aa[11] = { PTR(&gcomm2), glisten, 0, 0, 0, 0, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && gcomm2 != 0,
+				      "dynamic client accepted");
+			}
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && memcmp(mbuf + sizeof(*m), "BIMP", 4) == 0,
+			      "received BIMP msg from Identification-impersonating client");
+			{
+				uint64_t ia[11] = { gcomm2, PTR(mbuf), 0 };
+				CHECK(svc_call11(s_imp, ia) == STATUS_BAD_IMPERSONATION_LEVEL,
+				      "bad client impersonation level: flags=0 -> STATUS_BAD_IMPERSONATION_LEVEL");
+				ia[2] = 4;
+				CHECK(svc_call11(s_imp, ia) == STATUS_BAD_IMPERSONATION_LEVEL,
+				      "bad client impersonation level: flags=4 -> STATUS_BAD_IMPERSONATION_LEVEL");
+				ia[2] = 1;
+				CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+				      "bad client impersonation level: flags=1 falls back to SecurityAnonymous");
+				ttok = 0;
+				CHECK(svc_call11(s_open_ttok, ota) == STATUS_CANT_OPEN_ANONYMOUS,
+				      "flags=1 fallback installs SecurityAnonymous (CANT_OPEN_ANONYMOUS)");
+				svc_call11(s_set_thrd, rva);
+			}
+			{
+				uint64_t repa[11] = { gcomm2, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+				svc_call11(s_swr, repa);
+			}
+			int gwst = 0;
+			waitpid(gpid, &gwst, 0);
+			CHECK(WIFEXITED(gwst) && WEXITSTATUS(gwst) == 0,
+			      "ALLOW_IMPERSONATION & bad-imp client exited cleanly");
+		}
+		if (gcomm2)
+			close_handle(gcomm2);
+		if (gcomm1)
+			close_handle(gcomm1);
+		if (glisten)
+			close_handle(glisten);
 	}
 
 	close(g_fd);

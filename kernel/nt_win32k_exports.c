@@ -1142,15 +1142,29 @@ static NTSTATUS NTAPI w32_SeCreateClientSecurity(PETHREAD thread, PVOID sqos,
 						 BOOLEAN remote_client,
 						 struct gb_sec_client_ctx *ctx)
 {
-	PEPROCESS proc = gb_ps_current_process();
-	PVOID tok;
+	PETHREAD target = thread ? thread : gb_ps_current_thread();
+	PEPROCESS proc;
+	PVOID tok = NULL;
+	BOOLEAN coo = 0, eff = 0;
+	u32 lvl = GB_SEC_IMPERSONATION;
 
+	(void)sqos;
+	(void)remote_client;
 	if (!ctx)
 		return STATUS_INVALID_PARAMETER;
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->sqos_length = 12;
-	ctx->imp_level = GB_SEC_IMPERSONATION;
-	tok = gb_se_reference_primary_token(proc);
+	if (target)
+		tok = gb_se_reference_impersonation_token(target, &coo, &eff, &lvl);
+	if (!tok) {
+		proc = target ? gb_ps_thread_process(target) : NULL;
+		if (!proc)
+			proc = gb_ps_current_process();
+		tok = gb_se_reference_primary_token(proc);
+		lvl = GB_SEC_IMPERSONATION;
+	}
+	ctx->imp_level = lvl;
+	ctx->direct_access_effective_only = eff;
 	ctx->client_token = tok;
 	return STATUS_SUCCESS;
 }

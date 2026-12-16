@@ -139,7 +139,9 @@ static atomic_t gb_sysinfo_crash_dump_state = ATOMIC_INIT(0);
 
 /* Additional clean-room SYSTEM_INFORMATION_CLASS numbers (Windows 10/11) */
 #define GB_SYSINFO_CRASH_DUMP_STATE      0x22U
+#define GB_SYSINFO_REGISTRY_QUOTA        0x25U
 #define GB_SYSINFO_RANGE_START           0x32U
+#define GB_SYSINFO_COMPLUS_PACKAGE       0x3AU
 #define GB_SYSINFO_OBJECT_SECURITY_MODE  0x46U
 #define GB_SYSINFO_FIRMWARE_TABLE        0x4CU
 #define GB_SYSINFO_SUPERFETCH            0x4FU
@@ -155,8 +157,10 @@ static atomic_t gb_sysinfo_crash_dump_state = ATOMIC_INIT(0);
 #define GB_SYSINFO_VSM_PROTECTION        0xA9U
 #define GB_SYSINFO_PHYSICAL_MEMORY       0xB8U
 #define GB_SYSINFO_FLUSH                 0xC0U
+#define GB_SYSINFO_KERNEL_VA_SHADOW      0xC4U
 #define GB_SYSINFO_HYPERVISOR_SHARED_PG  0xC5U
 #define GB_SYSINFO_FIRMWARE_PARTITION    0xC8U
+#define GB_SYSINFO_SPECULATION_CONTROL   0xC9U
 #define GB_SYSINFO_SHADOW_STACK          0xDDU
 
 struct gb_sysinfo_dst {
@@ -364,7 +368,9 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	switch (info_class) {
 	case GB_SYSINFO_BASIC:
 	case GB_SYSINFO_TIME_OF_DAY:
+	case GB_SYSINFO_REGISTRY_QUOTA:
 	case GB_SYSINFO_RANGE_START:
+	case GB_SYSINFO_COMPLUS_PACKAGE:
 	case GB_SYSINFO_OBJECT_SECURITY_MODE:
 	case GB_SYSINFO_FIRMWARE_TABLE:
 	case GB_SYSINFO_SUPERFETCH:
@@ -383,8 +389,10 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_CODEINTEGRITY_POLICY:
 	case GB_SYSINFO_CPU_SET:
 	case GB_SYSINFO_FLUSH:
+	case GB_SYSINFO_KERNEL_VA_SHADOW:
 	case GB_SYSINFO_HYPERVISOR_SHARED_PG:
 	case GB_SYSINFO_FIRMWARE_PARTITION:
+	case GB_SYSINFO_SPECULATION_CONTROL:
 	case GB_SYSINFO_SHADOW_STACK:
 	case GB_SYSINFO_MEMORY_USAGE:
 	case GB_SYSINFO_PROCESSOR_FEATURES_BITMAP:
@@ -643,6 +651,22 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return gb_sysinfo_complete_mismatch(dst, sizeof(ci_policy));
 		return gb_sysinfo_complete_copy(dst, ci_policy, sizeof(ci_policy));
 	}
+	case GB_SYSINFO_REGISTRY_QUOTA: {
+		/*
+		 * SystemRegistryQuotaInformation (0x25 / 37):
+		 * SYSTEM_REGISTRY_QUOTA_INFORMATION (16B on x64):
+		 *   ULONG RegistryQuotaAllowed; ULONG RegistryQuotaUsed; SIZE_T PagedPoolSize;
+		 */
+		struct {
+			u32 quota_allowed;
+			u32 quota_used;
+			u64 paged_pool_size;
+		} rq = { 0xFFFFFFFFU, 0x01000000U, 0x00100000ULL };
+
+		if (len < sizeof(rq))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(rq));
+		return gb_sysinfo_complete_copy(dst, &rq, sizeof(rq));
+	}
 	case GB_SYSINFO_RANGE_START: {
 		/* SystemRangeStartInformation (0x32 / 50): x64 kernel-space start address. */
 		const u64 range_start = 0xFFFF800000000000ULL;
@@ -650,6 +674,17 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		if (len != sizeof(range_start))
 			return gb_sysinfo_complete_mismatch(dst, sizeof(range_start));
 		return gb_sysinfo_complete_copy(dst, &range_start, sizeof(range_start));
+	}
+	case GB_SYSINFO_COMPLUS_PACKAGE: {
+		/*
+		 * SystemComPlusPackage (0x3A / 58):
+		 * 4-byte ULONG flags (0x40 = COMPLUS_ENABLE_64BIT on x64 Windows 11).
+		 */
+		const u32 pkg = 0x40U;
+
+		if (len < sizeof(pkg))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(pkg));
+		return gb_sysinfo_complete_copy(dst, &pkg, sizeof(pkg));
 	}
 	case GB_SYSINFO_SYSTEM_PARTITION:
 	case GB_SYSINFO_FIRMWARE_PARTITION: {
@@ -956,6 +991,27 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		pm.highest_addr = total_bytes > (u64)PAGE_SIZE ?
 				  total_bytes - 1ULL : (u64)PAGE_SIZE;
 		return gb_sysinfo_complete_copy(dst, &pm, sizeof(pm));
+	}
+	case GB_SYSINFO_KERNEL_VA_SHADOW: {
+		/* SystemKernelVaShadowInformation (0xC4 / 196): 4-byte ULONG KvaShadowFlags. */
+		const u32 flags = 0U;
+
+		if (len < sizeof(flags))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(flags));
+		return gb_sysinfo_complete_copy(dst, &flags, sizeof(flags));
+	}
+	case GB_SYSINFO_SPECULATION_CONTROL: {
+		/*
+		 * SystemSpeculationControlInformation (0xC9 / 201):
+		 * 4-byte (v1) or 8-byte (v2) speculation mitigation flags.
+		 */
+		const u32 flags[2] = { 0U, 0U };
+		u32 copy_len;
+
+		if (len < sizeof(u32))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(flags));
+		copy_len = len >= sizeof(flags) ? sizeof(flags) : sizeof(u32);
+		return gb_sysinfo_complete_copy(dst, flags, copy_len);
 	}
 	case GB_SYSINFO_SHADOW_STACK: {
 		/* SystemShadowStackInformation (0xDD / 221): exact 4-byte ULONG Flags (0 = off). */

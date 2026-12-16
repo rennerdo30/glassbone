@@ -941,7 +941,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 	u32 pin_id = 0;
 
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT) {
-		u32 acc = (prop->Id == 14U || prop->Id == 15U)
+		u32 acc = (prop->Id == 14U)
 			  ? (KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET)
 			  : KSPROPERTY_SUPPORT_GET;
 		return gb_audio_basic_support(acc, out_ptr, out_len, info);
@@ -1122,8 +1122,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		name[n] = 0;
 		return gb_audio_copy_out(out_ptr, out_len, name, (size_t)(n + 1) * sizeof(WCHAR), info);
 	}
-	case 14U: /* KSPROPERTY_PIN_PROPOSEDATAFORMAT */
-	case 15U: /* KSPROPERTY_PIN_PROPOSEDATAFORMAT2 */ {
+	case 14U: /* KSPROPERTY_PIN_PROPOSEDATAFORMAT */ {
 		if (!is_wave || pin_id != 0U)
 			return STATUS_NO_MATCH;
 		if (prop->Flags & KSPROPERTY_TYPE_SET) {
@@ -1137,24 +1136,6 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 			return gb_audio_validate_proposed_fmt(fbuf, min_t(u32, out_len, (u32)sizeof(fbuf)))
 			       ? STATUS_SUCCESS : STATUS_NO_MATCH;
 		}
-		/* KSPROPERTY_PIN_PROPOSEDATAFORMAT2 uses GET with the proposed
-		 * KSDATAFORMAT (+ optional KSMULTIPLE_ITEM attributes) embedded
-		 * directly after KSP_PIN in the input buffer and a 0-byte output. */
-		if (prop->Id == 15U &&
-		    in_len >= sizeof(*ksp) + sizeof(struct gb_ks_dataformat) + sizeof(struct gb_waveformatex)) {
-			const u8 *fbuf = in_buf + sizeof(*ksp);
-			u32 flen = in_len - (u32)sizeof(*ksp);
-
-			if (!gb_audio_validate_proposed_fmt(fbuf, flen))
-				return STATUS_NO_MATCH;
-			if (!out_len) {
-				*info = 0;
-				return STATUS_SUCCESS;
-			}
-			return gb_audio_copy_out(out_ptr, out_len, fbuf,
-						 min_t(u32, flen, (u32)sizeof(struct gb_ks_dataformat_wfext)),
-						 info);
-		}
 		{
 			struct gb_ks_dataformat_wfext fmt;
 
@@ -1162,6 +1143,20 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 					    32U, true);
 			return gb_audio_copy_out(out_ptr, out_len, &fmt, sizeof(fmt), info);
 		}
+	}
+	case 15U: /* KSPROPERTY_PIN_PROPOSEDATAFORMAT2 */ {
+		/* WDK ks.h: GET-only; input is KSP_PIN + KSMULTIPLE_ITEM of
+		 * KSATTRIBUTE_AUDIOSIGNALPROCESSING_MODE; output is the pin's
+		 * preferred KSDATAFORMAT_WAVEFORMATEXTENSIBLE (two-pass sized). */
+		struct gb_ks_dataformat_wfext fmt;
+
+		if (!is_wave || pin_id != 0U)
+			return STATUS_NOT_SUPPORTED;
+		if (prop->Flags & KSPROPERTY_TYPE_SET)
+			return STATUS_NOT_SUPPORTED;
+		gb_audio_fill_wfext(&fmt, GB_AUDIO_DEFAULT_RATE, GB_AUDIO_DEFAULT_CHANNELS,
+				    32U, true);
+		return gb_audio_copy_out(out_ptr, out_len, &fmt, sizeof(fmt), info);
 	}
 	case 16U: /* KSPROPERTY_PIN_MODEDATAFORMATS */ {
 		/* WDK layout: KSMULTIPLE_ITEM followed by ULONGLONG byte offsets from start of
