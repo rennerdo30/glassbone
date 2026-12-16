@@ -11308,6 +11308,25 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             None => STATUS_NOT_IMPLEMENTED,
         },
+        "NtNotifyChangeSession" => match crate::runtime::kernel_service(name) {
+            Some(id) => {
+                let st = crate::runtime::kernel_service_call(id, args);
+                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[gbexec-ob] kernel NtNotifyChangeSession(h={:#x}, seq={}, ev={}, new={}, prev={}, sz={}) -> {st:#x}",
+                        args[0],
+                        args[1] as u32,
+                        args[3] as u32,
+                        args[4] as u32,
+                        args[5] as u32,
+                        args[7] as u32
+                    );
+                }
+                st
+            }
+            None => STATUS_NOT_IMPLEMENTED,
+        },
         "NtCreateSymbolicLinkObject" => match crate::runtime::kernel_service(name) {
             Some(id) => {
                 let st = crate::runtime::kernel_service_call(id, args);

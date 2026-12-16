@@ -2378,9 +2378,23 @@ static const struct gb_object_type_initializer gb_ob_directory_init = {
 	.ValidAccessMask = 0xf000f,
 };
 
+#define GB_SESSION_QUERY_ACCESS   0x0001U
+#define GB_SESSION_MODIFY_ACCESS  0x0002U
+#define GB_IO_SESSION_EVENT_TERM  2U
+#define GB_IO_SESSION_EVENT_MAX   7U
+#define GB_IO_SESSION_STATE_TERM  8U
+#define GB_IO_SESSION_STATE_MAX   9U
+#define GB_IO_SESSION_MAX_PAYLOAD 4096U
+
 struct gb_ob_session {
 	KEVENT event;
+	spinlock_t lock;
 	u32 session_id;
+	u32 change_seq;
+	u32 state;
+	u32 prev_state;
+	u32 last_event;
+	s64 change_timestamp;
 };
 
 static const struct gb_object_type_initializer gb_ob_session_init = {
@@ -2426,7 +2440,9 @@ NTSTATUS gb_ob_ensure_session_object(u32 session_id)
 		return st;
 	sess = body;
 	gb_ke_initialize_event(&sess->event, 0, false);
+	spin_lock_init(&sess->lock);
 	sess->session_id = session_id;
+	sess->state = 1U; /* IoSessionStateCreated */
 	st = gb_ob_insert(body, 0, 0, NULL, NULL);
 	if (st == STATUS_OBJECT_NAME_COLLISION)
 		return STATUS_SUCCESS;
@@ -3469,5 +3485,96 @@ out:
 		pr_info_ratelimited("glassbone[session]: NtOpenSession(pid=%d access=0x%x) -> 0x%08x\n",
 				    task_tgid_vnr(current), (u32)a[1], (u32)st);
 	kfree(path);
+	return st;
+}
+
+/*
+ * NtNotifyChangeSession(HANDLE SessionHandle, ULONG ChangeSequenceNumber,
+ *                       PLARGE_INTEGER ChangeTimeStamp, IO_SESSION_EVENT Event,
+ *                       IO_SESSION_STATE NewState, IO_SESSION_STATE PreviousState,
+ *                       PVOID Payload, ULONG PayloadSize)
+ */
+NTSTATUS gb_svc_NtNotifyChangeSession(const u64 *a)
+{
+	HANDLE session_h = (HANDLE)(uintptr_t)a[0];
+	u32 seq = (u32)a[1];
+	u64 ts_ptr = a[2];
+	u32 ev = (u32)a[3];
+	u32 new_state = (u32)a[4];
+	u32 prev_state = (u32)a[5];
+	u64 payload_ptr = a[6];
+	u32 payload_size = (u32)a[7];
+	PVOID object = NULL;
+	struct gb_ob_session *sess;
+	s64 ts = 0;
+	u32 sid = 0;
+	unsigned long flags;
+	NTSTATUS st;
+
+	if (!gb_ob_session_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	/* Reference & check Session type + SESSION_MODIFY_ACCESS before parameter checks. */
+	st = gb_ob_reference_user_granted(session_h, gb_ob_session_type,
+					  GB_SESSION_MODIFY_ACCESS, &object);
+	if (!NT_SUCCESS(st))
+		goto log_out;
+
+	sess = object;
+	sid = sess->session_id;
+
+	if (ev >= GB_IO_SESSION_EVENT_MAX ||
+	    new_state == 0 || new_state >= GB_IO_SESSION_STATE_MAX ||
+	    prev_state >= GB_IO_SESSION_STATE_MAX ||
+	    payload_size > GB_IO_SESSION_MAX_PAYLOAD) {
+		st = STATUS_INVALID_PARAMETER;
+		goto deref;
+	}
+
+	if (ts_ptr && copy_from_user(&ts, (const void __user *)(uintptr_t)ts_ptr, sizeof(ts))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto deref;
+	}
+
+	if (payload_size > 0) {
+		void *tmp;
+
+		if (!payload_ptr) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto deref;
+		}
+		tmp = kmalloc(payload_size, GFP_KERNEL);
+		if (!tmp) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			goto deref;
+		}
+		if (copy_from_user(tmp, (const void __user *)(uintptr_t)payload_ptr,
+				   payload_size)) {
+			kfree(tmp);
+			st = STATUS_ACCESS_VIOLATION;
+			goto deref;
+		}
+		kfree(tmp);
+	}
+
+	spin_lock_irqsave(&sess->lock, flags);
+	sess->change_seq = seq;
+	sess->change_timestamp = ts;
+	sess->last_event = ev;
+	sess->prev_state = prev_state;
+	sess->state = new_state;
+	spin_unlock_irqrestore(&sess->lock, flags);
+
+	if (ev == GB_IO_SESSION_EVENT_TERM || new_state == GB_IO_SESSION_STATE_TERM)
+		(void)gb_ke_set_event(&sess->event);
+
+	st = STATUS_SUCCESS;
+deref:
+	gb_ob_dereference(object);
+log_out:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: NtNotifyChangeSession(pid=%d sid=%u seq=%u ev=%u new=%u prev=%u sz=%u) -> 0x%08x\n",
+				    task_tgid_vnr(current), sid, seq, ev, new_state, prev_state,
+				    payload_size, (u32)st);
 	return st;
 }

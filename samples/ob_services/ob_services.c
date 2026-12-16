@@ -76,8 +76,8 @@ static void make_ustr(struct ustr *u, uint16_t *buf, const char *s)
 	u->maximum_length = (uint16_t)(n * 2);
 }
 
-static int32_t service(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
-		       uint64_t a4, uint64_t a5, uint64_t a6)
+static int32_t service8(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+			uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
 	struct gb_service_lookup lk = { 0 };
 	struct gb_service_call call = { 0 };
@@ -89,10 +89,16 @@ static int32_t service(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, 
 	}
 	call.service = (uint32_t)lk.service;
 	call.args[0] = a0; call.args[1] = a1; call.args[2] = a2; call.args[3] = a3;
-	call.args[4] = a4; call.args[5] = a5; call.args[6] = a6;
+	call.args[4] = a4; call.args[5] = a5; call.args[6] = a6; call.args[7] = a7;
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
 		return -2;
 	return call.nt_status;
+}
+
+static int32_t service(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+		       uint64_t a4, uint64_t a5, uint64_t a6)
+{
+	return service8(name, a0, a1, a2, a3, a4, a5, a6, 0);
 }
 
 static int close_handle(uint64_t h)
@@ -646,6 +652,93 @@ static void test_open_session(void)
 		st = service("NtSetInformationThread", CURRENT_THREAD, 5, (uintptr_t)&null_tok,
 			     sizeof(null_tok), 0, 0, 0);
 		check(st == STATUS_SUCCESS, "revert impersonation after Session access test");
+	}
+
+	/* NtNotifyChangeSession tests */
+	{
+		uint64_t h_mod = 0, h_ro = 0, h_dir = 0;
+		int64_t ts = 133000000000000000LL;
+		uint8_t payload[16] = { 1, 2, 3, 4 };
+
+		make_ustr(&name, buf, "\\KernelObjects\\Session0");
+		st = service("NtOpenSession", (uintptr_t)&h_mod, 0xC0000000U, (uintptr_t)&oa,
+			     0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && h_mod != 0,
+		      "open Session0 with SESSION_MODIFY_ACCESS for NtNotifyChangeSession");
+		st = service("NtOpenSession", (uintptr_t)&h_ro, 0x00000001U, (uintptr_t)&oa,
+			     0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && h_ro != 0,
+		      "open Session0 with SESSION_QUERY_ACCESS only");
+		make_ustr(&name, buf, "\\KernelObjects");
+		st = service("NtOpenDirectoryObject", (uintptr_t)&h_dir, 0x1, (uintptr_t)&oa,
+			     0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && h_dir != 0,
+		      "open \\KernelObjects for NtNotifyChangeSession type-mismatch test");
+
+		st = service8("NtNotifyChangeSession", h_mod, 1, (uintptr_t)&ts, 1, 1, 0, 0, 0);
+		check(st == STATUS_SUCCESS,
+		      "NtNotifyChangeSession succeeds on SESSION_MODIFY_ACCESS handle");
+
+		st = service8("NtNotifyChangeSession", h_mod, 2, (uintptr_t)&ts, 3, 3, 1,
+			      (uintptr_t)payload, sizeof(payload));
+		check(st == STATUS_SUCCESS,
+		      "NtNotifyChangeSession succeeds with timestamp and payload");
+
+		st = service8("NtNotifyChangeSession", h_ro, 3, (uintptr_t)&ts, 3, 3, 1, 0, 0);
+		check(st == STATUS_ACCESS_DENIED,
+		      "NtNotifyChangeSession rejects query-only Session handle with ACCESS_DENIED");
+
+		st = service8("NtNotifyChangeSession", 0, 1, (uintptr_t)&ts, 1, 1, 0, 0, 0);
+		check(st == STATUS_INVALID_HANDLE,
+		      "NtNotifyChangeSession rejects NULL handle with INVALID_HANDLE");
+
+		st = service8("NtNotifyChangeSession", h_dir, 1, (uintptr_t)&ts, 1, 1, 0, 0, 0);
+		check(st == STATUS_OBJECT_TYPE_MISMATCH,
+		      "NtNotifyChangeSession rejects non-Session handle with OBJECT_TYPE_MISMATCH");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 0, 1, 1, 0, 0);
+		check(st == STATUS_SUCCESS,
+		      "NtNotifyChangeSession accepts IoSessionEventIgnore (Event=0) state sync");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 7, 1, 0, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "NtNotifyChangeSession rejects Event>=Max with INVALID_PARAMETER");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 1, 0, 0, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "NtNotifyChangeSession rejects NewState=0 with INVALID_PARAMETER");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 1, 9, 0, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "NtNotifyChangeSession rejects NewState>=Max with INVALID_PARAMETER");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 1, 1, 9, 0, 0);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "NtNotifyChangeSession rejects PreviousState>=Max with INVALID_PARAMETER");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, 0x1000, 1, 1, 0, 0, 0);
+		check(st == STATUS_ACCESS_VIOLATION,
+		      "NtNotifyChangeSession rejects bad ChangeTimeStamp with ACCESS_VIOLATION");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 1, 1, 0, 0x1000, 8);
+		check(st == STATUS_ACCESS_VIOLATION,
+		      "NtNotifyChangeSession rejects bad Payload pointer with ACCESS_VIOLATION");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 1, 1, 0, 0, 8);
+		check(st == STATUS_ACCESS_VIOLATION,
+		      "NtNotifyChangeSession rejects NULL Payload with non-zero size");
+
+		st = service8("NtNotifyChangeSession", h_mod, 4, (uintptr_t)&ts, 1, 1, 0,
+			      (uintptr_t)payload, 8192);
+		check(st == STATUS_INVALID_PARAMETER,
+		      "NtNotifyChangeSession rejects oversized Payload with INVALID_PARAMETER");
+
+		if (h_dir)
+			close_handle(h_dir);
+		if (h_ro)
+			close_handle(h_ro);
+		if (h_mod)
+			close_handle(h_mod);
 	}
 }
 
