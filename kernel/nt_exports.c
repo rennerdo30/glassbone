@@ -17927,6 +17927,32 @@ static NTSTATUS NTAPI nt_ZwCreateDirectoryObject(PHANDLE dir_h, ACCESS_MASK acce
 
 static u8 gb_power_display_off;
 
+#define GB_PDC_CB_DECL(idx) \
+static NTSTATUS NTAPI gb_pdc_po_cb_##idx(u64 a0, u64 a1, u64 a2, u64 a3) \
+{ \
+	if (unlikely(gb_trace_session)) \
+		pr_info_ratelimited("glassbone[pdc-cb]: slot=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx\n", \
+				    (unsigned int)(idx), a0, a1, a2, a3); \
+	return STATUS_SUCCESS; \
+}
+
+GB_PDC_CB_DECL(0)  GB_PDC_CB_DECL(1)  GB_PDC_CB_DECL(2)  GB_PDC_CB_DECL(3)
+GB_PDC_CB_DECL(4)  GB_PDC_CB_DECL(5)  GB_PDC_CB_DECL(6)  GB_PDC_CB_DECL(7)
+GB_PDC_CB_DECL(8)  GB_PDC_CB_DECL(9)  GB_PDC_CB_DECL(10) GB_PDC_CB_DECL(11)
+GB_PDC_CB_DECL(12) GB_PDC_CB_DECL(13) GB_PDC_CB_DECL(14) GB_PDC_CB_DECL(15)
+GB_PDC_CB_DECL(16) GB_PDC_CB_DECL(17) GB_PDC_CB_DECL(18) GB_PDC_CB_DECL(19)
+GB_PDC_CB_DECL(20)
+
+static void * const gb_pdc_po_callbacks[21] = {
+	(void *)gb_pdc_po_cb_0,  (void *)gb_pdc_po_cb_1,  (void *)gb_pdc_po_cb_2,
+	(void *)gb_pdc_po_cb_3,  (void *)gb_pdc_po_cb_4,  (void *)gb_pdc_po_cb_5,
+	(void *)gb_pdc_po_cb_6,  (void *)gb_pdc_po_cb_7,  (void *)gb_pdc_po_cb_8,
+	(void *)gb_pdc_po_cb_9,  (void *)gb_pdc_po_cb_10, (void *)gb_pdc_po_cb_11,
+	(void *)gb_pdc_po_cb_12, (void *)gb_pdc_po_cb_13, (void *)gb_pdc_po_cb_14,
+	(void *)gb_pdc_po_cb_15, (void *)gb_pdc_po_cb_16, (void *)gb_pdc_po_cb_17,
+	(void *)gb_pdc_po_cb_18, (void *)gb_pdc_po_cb_19, (void *)gb_pdc_po_cb_20,
+};
+
 static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_len,
 					    PVOID out_buf, ULONG out_len)
 {
@@ -17938,6 +17964,25 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 	}
 	if (out_buf && out_len > 0)
 		memset(out_buf, 0, out_len);
+	/*
+	 * POWER_INFORMATION_LEVEL 67 (0x43, PdcInvocation):
+	 * pdc.sys registers its PDC_INVOCATION table (Operation == 0) and receives
+	 * the kernel Power Manager's PDC_INVOCATION_CALLBACKS table (up to 21
+	 * NTAPI function pointers in out_buf).
+	 */
+	if (level == 67 && out_buf && out_len >= sizeof(u64)) {
+		u32 op = (in_buf && in_len >= sizeof(u32)) ? *(const u32 *)in_buf : 0;
+
+		if (op == 0) {
+			size_t n = min_t(size_t, out_len / sizeof(u64),
+					 ARRAY_SIZE(gb_pdc_po_callbacks));
+			size_t i;
+
+			for (i = 0; i < n; i++)
+				((u64 *)out_buf)[i] = (u64)(uintptr_t)gb_pdc_po_callbacks[i];
+		}
+		return STATUS_SUCCESS;
+	}
 	/*
 	 * POWER_INFORMATION_LEVEL 87 (0x57, PowerInformationInternal):
 	 * Kernel power-manager internal sub-opcodes return pointers/structures

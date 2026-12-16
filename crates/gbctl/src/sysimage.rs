@@ -224,6 +224,7 @@ const BOOT_DRIVERS: &[(&str, &[&str])] = &[
     ),
     ("WdfLdr.sys", &["Wdf01000.sys"]),
     ("CEA.sys", &[]),
+    ("pdc.sys", &[]),
     ("monitor.sys", &[]),
     ("BasicDisplay.sys", &[]),
     ("BasicRender.sys", &[]),
