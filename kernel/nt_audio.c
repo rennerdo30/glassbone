@@ -44,6 +44,7 @@
 #define IOCTL_KS_ENABLE_EVENT           0x002F0007U
 #define IOCTL_KS_DISABLE_EVENT          0x002F000BU
 #define IOCTL_KS_METHOD                 0x002F000FU
+#define IOCTL_KS_RESET_STATE            0x002F001BU
 
 #define KSPROPERTY_TYPE_GET             0x00000001U
 #define KSPROPERTY_TYPE_SET             0x00000002U
@@ -941,9 +942,15 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 	u32 pin_id = 0;
 
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT) {
-		u32 acc = (prop->Id == 14U)
-			  ? (KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET)
-			  : KSPROPERTY_SUPPORT_GET;
+		u32 acc;
+
+		if (!is_wave && (prop->Id == 14U || prop->Id == 15U || prop->Id == 16U))
+			return STATUS_NOT_SUPPORTED;
+		if (prop->Id > 16U)
+			return STATUS_NOT_FOUND;
+		acc = (prop->Id == 14U)
+		      ? (KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET)
+		      : KSPROPERTY_SUPPORT_GET;
 		return gb_audio_basic_support(acc, out_ptr, out_len, info);
 	}
 
@@ -1348,10 +1355,46 @@ static NTSTATUS gb_audio_prop_connection(struct gb_audio_handle *h,
 	if (h->kind != GB_AUDIO_KIND_PIN)
 		return STATUS_NOT_SUPPORTED;
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT) {
-		u32 acc = (prop->Id == 0U || prop->Id == 2U)
-			  ? (KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET)
-			  : KSPROPERTY_SUPPORT_GET;
-		return gb_audio_basic_support(acc, out_ptr, out_len, info);
+		switch (prop->Id) {
+		case 0U: /* KSPROPERTY_CONNECTION_STATE */
+		case 1U: /* KSPROPERTY_CONNECTION_PRIORITY */
+		case 2U: /* KSPROPERTY_CONNECTION_DATAFORMAT */
+			return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET,
+						      out_ptr, out_len, info);
+		case 4U: /* KSPROPERTY_CONNECTION_PROPOSEDATAFORMAT */
+			return gb_audio_basic_support(KSPROPERTY_SUPPORT_SET,
+						      out_ptr, out_len, info);
+		default:
+			return STATUS_NOT_FOUND;
+		}
+	}
+
+	if (prop->Id == 1U /* KSPROPERTY_CONNECTION_PRIORITY */) {
+		struct {
+			ULONG PriorityClass;
+			ULONG PrioritySubClass;
+		} prio = { 0x80000000U, 0x80000000U }; /* KSPRIORITY_NORMAL */
+
+		if (prop->Flags & KSPROPERTY_TYPE_SET) {
+			if (!out_ptr || out_len < sizeof(prio))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&prio, u64_to_user_ptr(out_ptr), sizeof(prio)))
+				return STATUS_ACCESS_VIOLATION;
+			*info = sizeof(prio);
+			return STATUS_SUCCESS;
+		}
+		return gb_audio_copy_out(out_ptr, out_len, &prio, sizeof(prio), info);
+	}
+	if (prop->Id == 4U /* KSPROPERTY_CONNECTION_PROPOSEDATAFORMAT */) {
+		u8 fbuf[128];
+		u32 flen = min_t(u32, out_len, (u32)sizeof(fbuf));
+
+		if (!out_ptr || out_len < sizeof(struct gb_ks_dataformat) + sizeof(struct gb_waveformatex))
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(fbuf, u64_to_user_ptr(out_ptr), flen))
+			return STATUS_ACCESS_VIOLATION;
+		return gb_audio_validate_proposed_fmt(fbuf, flen)
+		       ? STATUS_SUCCESS : STATUS_NO_MATCH;
 	}
 
 	if (prop->Id == 0U /* KSPROPERTY_CONNECTION_STATE */) {
@@ -1492,11 +1535,25 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		aligned_sz = (u32)PAGE_ALIGN(req_sz);
 
 		mutex_lock(&h->lock);
-		/* Ensure cyclic buffer size is an integer multiple of block_align (e.g. 24-bit stereo = 6B). */
-		if (h->block_align > 0U && (aligned_sz % h->block_align) != 0U) {
-			while ((aligned_sz % h->block_align) != 0U &&
-			       aligned_sz + PAGE_SIZE <= GB_AUDIO_MAX_BUF_BYTES)
-				aligned_sz += PAGE_SIZE;
+		/* Ensure cyclic buffer size is an integer multiple of block_align * notif_cnt
+		 * so each WaveRT notification period contains an exact integer number of frames. */
+		{
+			u32 unit = (u32)h->block_align * max_t(u32, notif_cnt, 1U);
+
+			if (unit > 0U && (aligned_sz % unit) != 0U) {
+				u32 cand = aligned_sz;
+
+				while ((cand % unit) != 0U &&
+				       cand + PAGE_SIZE <= GB_AUDIO_MAX_BUF_BYTES)
+					cand += PAGE_SIZE;
+				if ((cand % unit) == 0U)
+					aligned_sz = cand;
+			}
+			if (h->block_align > 0U && (aligned_sz % h->block_align) != 0U) {
+				while ((aligned_sz % h->block_align) != 0U &&
+				       aligned_sz + PAGE_SIZE <= GB_AUDIO_MAX_BUF_BYTES)
+					aligned_sz += PAGE_SIZE;
+			}
 		}
 		if (!h->shmem_file) {
 			shmem_f = gb_sec_shmem_setup("gb_wavert", (loff_t)aligned_sz);
@@ -1657,7 +1714,8 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 				    u64 out_ptr, u32 out_len, u64 *info)
 {
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT) {
-		if (prop->Id == 4U /* KSPROPERTY_AUDIO_VOLUMELEVEL */) {
+		switch (prop->Id) {
+		case 4U: /* KSPROPERTY_AUDIO_VOLUMELEVEL */ {
 			struct gb_ks_vol_desc vd;
 
 			if (out_len == sizeof(u32)) {
@@ -1683,8 +1741,27 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 							 sizeof(vd.desc), info);
 			return gb_audio_copy_out(out_ptr, out_len, &vd, sizeof(vd), info);
 		}
-		return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET,
-					      out_ptr, out_len, info);
+		case 3U:  /* KSPROPERTY_AUDIO_CHANNEL_CONFIG */
+		case 8U:  /* KSPROPERTY_AUDIO_SAMPLING_RATE */
+		case 13U: /* KSPROPERTY_AUDIO_MUTE */
+			return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET,
+						      out_ptr, out_len, info);
+		case 1U:  /* KSPROPERTY_AUDIO_LATENCY */
+		case 5U:  /* KSPROPERTY_AUDIO_POSITION */
+		case 9U:  /* KSPROPERTY_AUDIO_DYNAMIC_SAMPLING_RATE */
+		case 33U: /* KSPROPERTY_AUDIO_CPU_RESOURCES */
+		case 50U: /* KSPROPERTY_AUDIO_POSITIONEX */
+		case 52U: /* KSPROPERTY_AUDIO_PRESENTATION_POSITION */
+		case 54U: /* KSPROPERTY_AUDIO_LINEAR_BUFFER_POSITION */
+			return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET,
+						      out_ptr, out_len, info);
+		case 53U: /* KSPROPERTY_AUDIO_WAVERT_CURRENT_WRITE_POSITION */
+		case 56U: /* KSPROPERTY_AUDIO_WAVERT_CURRENT_WRITE_LASTBUFFER_POSITION */
+			return gb_audio_basic_support(KSPROPERTY_SUPPORT_SET,
+						      out_ptr, out_len, info);
+		default:
+			return STATUS_NOT_FOUND;
+		}
 	}
 
 	switch (prop->Id) {
@@ -1692,6 +1769,19 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 		struct gb_ks_time lat = { .Time = 100000LL, .Numerator = 1U, .Denominator = 1U };
 
 		return gb_audio_copy_out(out_ptr, out_len, &lat, sizeof(lat), info);
+	}
+	case 3U: /* KSPROPERTY_AUDIO_CHANNEL_CONFIG */ {
+		u32 mask = 0x00000003U; /* KSAUDIO_SPEAKER_STEREO */
+
+		if (prop->Flags & KSPROPERTY_TYPE_SET) {
+			if (!out_ptr || out_len < sizeof(mask))
+				return STATUS_INVALID_PARAMETER;
+			if (copy_from_user(&mask, u64_to_user_ptr(out_ptr), sizeof(mask)))
+				return STATUS_ACCESS_VIOLATION;
+			*info = sizeof(mask);
+			return STATUS_SUCCESS;
+		}
+		return gb_audio_copy_out(out_ptr, out_len, &mask, sizeof(mask), info);
 	}
 	case 4U: /* KSPROPERTY_AUDIO_VOLUMELEVEL */ {
 		if (prop->Flags & KSPROPERTY_TYPE_SET) {
@@ -1713,32 +1803,28 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 	}
 	case 5U: /* KSPROPERTY_AUDIO_POSITION */ {
 		struct gb_ks_audio_position pos;
+		u64 play;
 
 		mutex_lock(&h->lock);
-		pos.PlayOffset = gb_audio_current_play_bytes_locked(h);
-		pos.WriteOffset = max(pos.PlayOffset, h->write_pos_bytes);
+		play = gb_audio_current_play_bytes_locked(h);
+		if (h->block_align) {
+			u64 rem = 0;
+
+			div64_u64_rem(play, h->block_align, &rem);
+			play -= rem;
+		}
+		if (h->buffer_bytes) {
+			u64 rem = 0;
+
+			div64_u64_rem(play, h->buffer_bytes, &rem);
+			play = rem;
+		}
+		pos.PlayOffset = play;
+		pos.WriteOffset = play;
 		mutex_unlock(&h->lock);
 		return gb_audio_copy_out(out_ptr, out_len, &pos, sizeof(pos), info);
 	}
-	case 13U: /* KSPROPERTY_AUDIO_MUTE */ {
-		if (prop->Flags & KSPROPERTY_TYPE_SET) {
-			u32 v = 0;
-
-			if (!out_ptr || out_len < sizeof(v))
-				return STATUS_INVALID_PARAMETER;
-			if (copy_from_user(&v, u64_to_user_ptr(out_ptr), sizeof(v)))
-				return STATUS_ACCESS_VIOLATION;
-			WRITE_ONCE(gb_audio_muted, v ? 1U : 0U);
-			*info = sizeof(v);
-			return STATUS_SUCCESS;
-		}
-		{
-			u32 v = READ_ONCE(gb_audio_muted);
-
-			return gb_audio_copy_out(out_ptr, out_len, &v, sizeof(v), info);
-		}
-	}
-	case 19U: /* KSPROPERTY_AUDIO_SAMPLING_RATE */ {
+	case 8U: /* KSPROPERTY_AUDIO_SAMPLING_RATE */ {
 		if (prop->Flags & KSPROPERTY_TYPE_SET) {
 			u32 rate = 0;
 
@@ -1763,23 +1849,28 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 			return gb_audio_copy_out(out_ptr, out_len, &rate, sizeof(rate), info);
 		}
 	}
-	case 20U: /* KSPROPERTY_AUDIO_DYNAMIC_SAMPLING_RATE */ {
+	case 9U: /* KSPROPERTY_AUDIO_DYNAMIC_SAMPLING_RATE */ {
 		u32 dyn = 0U; /* FALSE */
 
 		return gb_audio_copy_out(out_ptr, out_len, &dyn, sizeof(dyn), info);
 	}
-	case 22U: /* KSPROPERTY_AUDIO_CHANNEL_CONFIG */ {
-		u32 mask = 0x00000003U; /* KSAUDIO_SPEAKER_STEREO */
-
+	case 13U: /* KSPROPERTY_AUDIO_MUTE */ {
 		if (prop->Flags & KSPROPERTY_TYPE_SET) {
-			if (!out_ptr || out_len < sizeof(mask))
+			u32 v = 0;
+
+			if (!out_ptr || out_len < sizeof(v))
 				return STATUS_INVALID_PARAMETER;
-			if (copy_from_user(&mask, u64_to_user_ptr(out_ptr), sizeof(mask)))
+			if (copy_from_user(&v, u64_to_user_ptr(out_ptr), sizeof(v)))
 				return STATUS_ACCESS_VIOLATION;
-			*info = sizeof(mask);
+			WRITE_ONCE(gb_audio_muted, v ? 1U : 0U);
+			*info = sizeof(v);
 			return STATUS_SUCCESS;
 		}
-		return gb_audio_copy_out(out_ptr, out_len, &mask, sizeof(mask), info);
+		{
+			u32 v = READ_ONCE(gb_audio_muted);
+
+			return gb_audio_copy_out(out_ptr, out_len, &v, sizeof(v), info);
+		}
 	}
 	case 33U: /* KSPROPERTY_AUDIO_CPU_RESOURCES */ {
 		u32 res = 0U; /* KSAUDIO_CPU_RESOURCES_NOT_HOST_CPU */
@@ -1788,14 +1879,28 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 	}
 	case 50U: /* KSPROPERTY_AUDIO_POSITIONEX */ {
 		struct gb_ks_audio_positionex px;
+		u64 play;
 		s64 ts;
 
 		mutex_lock(&h->lock);
 		ts = (s64)div_u64(ktime_get_ns(), 100U); /* 10 MHz QPC ticks */
+		play = gb_audio_current_play_bytes_locked(h);
+		if (h->block_align) {
+			u64 rem = 0;
+
+			div64_u64_rem(play, h->block_align, &rem);
+			play -= rem;
+		}
+		if (h->buffer_bytes) {
+			u64 rem = 0;
+
+			div64_u64_rem(play, h->buffer_bytes, &rem);
+			play = rem;
+		}
 		px.TimerFrequency = 10000000LL;
 		px.TimeStamp1 = ts;
-		px.Position.PlayOffset = gb_audio_current_play_bytes_locked(h);
-		px.Position.WriteOffset = max(px.Position.PlayOffset, h->write_pos_bytes);
+		px.Position.PlayOffset = play;
+		px.Position.WriteOffset = play;
 		px.TimeStamp2 = ts;
 		mutex_unlock(&h->lock);
 		return gb_audio_copy_out(out_ptr, out_len, &px, sizeof(px), info);
@@ -1862,6 +1967,23 @@ NTSTATUS gb_audio_ioctl(struct gb_audio_handle *h, ACCESS_MASK grant,
 
 	if (ioctl_code == IOCTL_KS_ENABLE_EVENT || ioctl_code == IOCTL_KS_DISABLE_EVENT)
 		return STATUS_SUCCESS;
+	if (ioctl_code == IOCTL_KS_RESET_STATE) {
+		u32 reset_val = 0U;
+
+		if (in_ptr && in_len >= sizeof(reset_val)) {
+			if (copy_from_user(&reset_val, u64_to_user_ptr(in_ptr), sizeof(reset_val)))
+				return STATUS_ACCESS_VIOLATION;
+		}
+		if (reset_val == 0U /* KSRESET_BEGIN */) {
+			mutex_lock(&h->lock);
+			h->base_play_bytes = 0;
+			h->write_pos_bytes = 0;
+			h->last_write_packet = 0;
+			h->run_start_ns = (h->state == KSSTATE_RUN) ? ktime_get_ns() : 0;
+			mutex_unlock(&h->lock);
+		}
+		return STATUS_SUCCESS;
+	}
 	if (ioctl_code != IOCTL_KS_PROPERTY)
 		return STATUS_INVALID_DEVICE_REQUEST;
 	if (!in_ptr || in_len < sizeof(*prop))

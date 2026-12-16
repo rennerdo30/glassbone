@@ -25,6 +25,8 @@
 #define STATUS_SUCCESS                0
 #define STATUS_NOT_ALL_ASSIGNED       ((int32_t)0x00000106)
 #define STATUS_INVALID_INFO_CLASS     ((int32_t)0xC0000003)
+#define STATUS_INFO_LENGTH_MISMATCH   ((int32_t)0xC0000004)
+#define STATUS_ACCESS_VIOLATION       ((int32_t)0xC0000005)
 #define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED          ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
@@ -1061,30 +1063,52 @@ static void test_access_check(void)
 		      "AuditAlarm GENERIC_WRITE expected DENIED: st=0x%x acc=0x%x granted=0x%x goc=%u",
 		      st, acc_st, granted, gen_on_close);
 
-		/* NtAccessCheck with -5 (NtCurrentThreadToken) and 8-byte PRIVILEGE_SET header */
+		/* NtAccessCheck PRIVILEGE_SET sizing (verified on Windows 11 x64):
+		 * < 20B -> STATUS_BUFFER_TOO_SMALL (writes required 20B, does not write granted/status);
+		 * >= 20B -> STATUS_SUCCESS, zeroes 8B header, preserves caller's buffer length;
+		 * NULL PrivilegeSet with >= 20B -> STATUS_ACCESS_VIOLATION. */
 		{
-			uint8_t min_pset[8];
-			uint32_t min_pset_len = sizeof(min_pset);
+			uint8_t small_pset[8];
+			uint8_t big_pset[256];
+			uint32_t pset_len = sizeof(small_pset);
 			uint64_t ac[8] = {
 				(uint64_t)(uintptr_t)sd_buf,
 				(uint64_t)-5LL, /* NtCurrentThreadToken */
 				0x80000000U,    /* GENERIC_READ -> 0x0001 */
 				(uint64_t)(uintptr_t)&map,
-				(uint64_t)(uintptr_t)min_pset,
-				(uint64_t)(uintptr_t)&min_pset_len,
+				(uint64_t)(uintptr_t)small_pset,
+				(uint64_t)(uintptr_t)&pset_len,
 				(uint64_t)(uintptr_t)&granted,
 				(uint64_t)(uintptr_t)&acc_st,
 			};
 
-			memset(min_pset, 0xCC, sizeof(min_pset));
+			granted = 0xDEADBEEFU;
+			acc_st = 0x12345678;
+			st = svc_call("NtAccessCheck", ac, 8);
+			CHECK(st == STATUS_BUFFER_TOO_SMALL && pset_len == 20 &&
+			      granted == 0xDEADBEEFU && acc_st == 0x12345678,
+			      "AccessCheck (-5 + 8B PRIVILEGE_SET -> TOO_SMALL/20): st=0x%x len=%u g=0x%x",
+			      st, pset_len, granted);
+
+			memset(big_pset, 0xCC, sizeof(big_pset));
+			pset_len = sizeof(big_pset);
+			ac[4] = (uint64_t)(uintptr_t)big_pset;
 			granted = 0;
 			acc_st = -1;
 			st = svc_call("NtAccessCheck", ac, 8);
 			CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS &&
-			      granted == 0x0001 && min_pset_len == 8 &&
-			      *(uint32_t *)min_pset == 0,
-			      "AccessCheck (-5 + 8B PRIVILEGE_SET): st=0x%x acc=0x%x granted=0x%x len=%u",
-			      st, acc_st, granted, min_pset_len);
+			      granted == 0x0001 && pset_len == sizeof(big_pset) &&
+			      *(uint32_t *)big_pset == 0 && *(uint32_t *)(big_pset + 4) == 0 &&
+			      big_pset[8] == 0xCC,
+			      "AccessCheck (-5 + 256B PRIVILEGE_SET preserves len=256): st=0x%x acc=0x%x g=0x%x len=%u",
+			      st, acc_st, granted, pset_len);
+
+			pset_len = 20;
+			ac[4] = 0;
+			st = svc_call("NtAccessCheck", ac, 8);
+			CHECK(st == STATUS_ACCESS_VIOLATION,
+			      "AccessCheck (NULL PrivilegeSet with len=20 -> ACCESS_VIOLATION): st=0x%x",
+			      st);
 		}
 
 		a[0] = CURRENT_THREAD;
@@ -1641,6 +1665,309 @@ static void test_anonymous_pseudo_token_access_check(void)
 	close_handle(base_tok);
 }
 
+static void test_boot_dir_security_and_token_sizing(void)
+{
+	static const uint8_t SID_SY[12] = {
+		1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0
+	};
+	static const uint8_t SID_BA[16] = {
+		1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0
+	};
+	static const uint8_t SID_RC[12] = {
+		1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0
+	};
+	static const uint8_t SID_CO[12] = {
+		1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0
+	};
+	static const uint8_t SID_LW[12] = {
+		1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0
+	};
+	uint16_t wname[64];
+	struct ustr us;
+	struct oattr oa;
+	uint64_t a[6];
+	uint64_t dir_h = 0, ev_h = 0;
+	uint8_t buf[512];
+	uint32_t ret = 0;
+	int32_t st;
+
+	/* 1. \RPC Control exact Win11 SD & SecurityInformation filtering */
+	make_ustr(&us, wname, 64, "\\RPC Control");
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = &us;
+	oa.attrs = 0x40U; /* OBJ_CASE_INSENSITIVE */
+	a[0] = (uint64_t)(uintptr_t)&dir_h;
+	a[1] = 0x20001U; /* READ_CONTROL | DIRECTORY_QUERY */
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && dir_h != 0,
+	      "NtOpenDirectoryObject(\\RPC Control): st=0x%x h=0x%llx",
+	      st, (unsigned long long)dir_h);
+
+	if (dir_h) {
+		/* 0x00: header only */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[0] = dir_h; a[1] = 0x00U;
+		a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+		a[4] = (uint64_t)(uintptr_t)&ret;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 20U &&
+		      *(uint16_t *)(buf + 2) == 0x8000U &&
+		      *(uint32_t *)(buf + 4) == 0U && *(uint32_t *)(buf + 8) == 0U &&
+		      *(uint32_t *)(buf + 12) == 0U && *(uint32_t *)(buf + 16) == 0U,
+		      "\\RPC Control SD(0x00): st=0x%x len=%u ctrl=0x%x",
+		      st, ret, *(uint16_t *)(buf + 2));
+
+		/* 0x01: OWNER = BA (len=36, O=20) */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[1] = 0x01U;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 36U &&
+		      *(uint16_t *)(buf + 2) == 0x8000U &&
+		      *(uint32_t *)(buf + 4) == 20U && *(uint32_t *)(buf + 8) == 0U &&
+		      memcmp(buf + 20, SID_BA, sizeof(SID_BA)) == 0,
+		      "\\RPC Control SD(0x01 OWNER=BA): st=0x%x len=%u ctrl=0x%x",
+		      st, ret, *(uint16_t *)(buf + 2));
+
+		/* 0x02: GROUP = SY (len=32, G=20) */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[1] = 0x02U;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 32U &&
+		      *(uint16_t *)(buf + 2) == 0x8000U &&
+		      *(uint32_t *)(buf + 4) == 0U && *(uint32_t *)(buf + 8) == 20U &&
+		      memcmp(buf + 20, SID_SY, sizeof(SID_SY)) == 0,
+		      "\\RPC Control SD(0x02 GROUP=SY): st=0x%x len=%u ctrl=0x%x",
+		      st, ret, *(uint16_t *)(buf + 2));
+
+		/* 0x04: DACL (len=176, ctrl=0x8004, D=20, 7 ACEs incl. 4 OICIIO ACEs) */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[1] = 0x04U;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 176U &&
+		      *(uint16_t *)(buf + 2) == 0x8004U &&
+		      *(uint32_t *)(buf + 16) == 20U &&
+		      *(uint16_t *)(buf + 20 + 4) == 7U,
+		      "\\RPC Control SD(0x04 DACL): st=0x%x len=%u ctrl=0x%x aces=%u",
+		      st, ret, *(uint16_t *)(buf + 2), *(uint16_t *)(buf + 24));
+		if (st == STATUS_SUCCESS && ret == 176U) {
+			const uint8_t *p = buf + 28;
+			int ok_aces = 1;
+			/* ACE 0: A;;0x2000f;;;WD */
+			ok_aces &= (p[0] == 0 && p[1] == 0 && *(const uint32_t *)(p + 4) == 0x2000FU &&
+				    memcmp(p + 8, SID_EVERYONE, 12) == 0);
+			p += *(const uint16_t *)(p + 2);
+			/* ACE 1: A;;0x2000f;;;RC */
+			ok_aces &= (p[0] == 0 && p[1] == 0 && *(const uint32_t *)(p + 4) == 0x2000FU &&
+				    memcmp(p + 8, SID_RC, 12) == 0);
+			p += *(const uint16_t *)(p + 2);
+			/* ACE 2: A;;0xf000f;;;BA */
+			ok_aces &= (p[0] == 0 && p[1] == 0 && *(const uint32_t *)(p + 4) == 0xF000FU &&
+				    memcmp(p + 8, SID_BA, 16) == 0);
+			p += *(const uint16_t *)(p + 2);
+			/* ACE 3: A;OICIIO;GXGWGR;;;WD */
+			ok_aces &= (p[0] == 0 && p[1] == 0x0BU && *(const uint32_t *)(p + 4) == 0xE0000000U &&
+				    memcmp(p + 8, SID_EVERYONE, 12) == 0);
+			p += *(const uint16_t *)(p + 2);
+			/* ACE 4: A;OICIIO;GXGWGR;;;RC */
+			ok_aces &= (p[0] == 0 && p[1] == 0x0BU && *(const uint32_t *)(p + 4) == 0xE0000000U &&
+				    memcmp(p + 8, SID_RC, 12) == 0);
+			p += *(const uint16_t *)(p + 2);
+			/* ACE 5: A;OICIIO;GA;;;BA */
+			ok_aces &= (p[0] == 0 && p[1] == 0x0BU && *(const uint32_t *)(p + 4) == 0x10000000U &&
+				    memcmp(p + 8, SID_BA, 16) == 0);
+			p += *(const uint16_t *)(p + 2);
+			/* ACE 6: A;OICIIO;GA;;;CO */
+			ok_aces &= (p[0] == 0 && p[1] == 0x0BU && *(const uint32_t *)(p + 4) == 0x10000000U &&
+				    memcmp(p + 8, SID_CO, 12) == 0);
+			CHECK(ok_aces, "\\RPC Control DACL carries all 7 Win11 ACEs incl. 4 OICIIO");
+		}
+
+		/* 0x07: OWNER|GROUP|DACL (len=204, O=20, G=36, D=48) */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[1] = 0x07U;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 204U &&
+		      *(uint16_t *)(buf + 2) == 0x8004U &&
+		      *(uint32_t *)(buf + 4) == 20U && *(uint32_t *)(buf + 8) == 36U &&
+		      *(uint32_t *)(buf + 12) == 0U && *(uint32_t *)(buf + 16) == 48U,
+		      "\\RPC Control SD(0x07): st=0x%x len=%u ctrl=0x%x O=%u G=%u D=%u",
+		      st, ret, *(uint16_t *)(buf + 2),
+		      *(uint32_t *)(buf + 4), *(uint32_t *)(buf + 8), *(uint32_t *)(buf + 16));
+
+		/* 0x10: LABEL (len=48, ctrl=0x8810, S=20, ML;;NW;;;LW) */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[1] = 0x10U;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 48U &&
+		      *(uint16_t *)(buf + 2) == 0x8810U &&
+		      *(uint32_t *)(buf + 12) == 20U &&
+		      *(uint16_t *)(buf + 24) == 1U &&
+		      buf[28] == 0x11U && *(uint32_t *)(buf + 32) == 1U &&
+		      memcmp(buf + 36, SID_LW, sizeof(SID_LW)) == 0,
+		      "\\RPC Control SD(0x10 LABEL=ML;;NW;;;LW): st=0x%x len=%u ctrl=0x%x",
+		      st, ret, *(uint16_t *)(buf + 2));
+
+		/* 0x17: OWNER|GROUP|DACL|LABEL (len=232, ctrl=0x8814, O=20 G=36 D=48 S=204) */
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[1] = 0x17U;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && ret == 232U &&
+		      *(uint16_t *)(buf + 2) == 0x8814U &&
+		      *(uint32_t *)(buf + 4) == 20U && *(uint32_t *)(buf + 8) == 36U &&
+		      *(uint32_t *)(buf + 16) == 48U && *(uint32_t *)(buf + 12) == 204U,
+		      "\\RPC Control SD(0x17): st=0x%x len=%u ctrl=0x%x O=%u G=%u D=%u S=%u",
+		      st, ret, *(uint16_t *)(buf + 2),
+		      *(uint32_t *)(buf + 4), *(uint32_t *)(buf + 8),
+		      *(uint32_t *)(buf + 16), *(uint32_t *)(buf + 12));
+
+		close_handle(dir_h);
+		dir_h = 0;
+	}
+
+	/* 2. \BaseNamedObjects & \Sessions\1\BaseNamedObjects carry LABEL + O:BA G:SY */
+	make_ustr(&us, wname, 64, "\\BaseNamedObjects");
+	a[0] = (uint64_t)(uintptr_t)&dir_h;
+	a[1] = 0x20001U;
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && dir_h != 0,
+	      "NtOpenDirectoryObject(\\BaseNamedObjects): st=0x%x", st);
+	if (dir_h) {
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[0] = dir_h; a[1] = 0x17U;
+		a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+		a[4] = (uint64_t)(uintptr_t)&ret;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS && (*(uint16_t *)(buf + 2) & 0x8814U) == 0x8814U &&
+		      *(uint32_t *)(buf + 4) == 20U &&
+		      memcmp(buf + 20, SID_BA, sizeof(SID_BA)) == 0 &&
+		      *(uint32_t *)(buf + 12) >= 20U,
+		      "\\BaseNamedObjects SD(0x17) has O:BA + DACL + S:AI(ML): st=0x%x ctrl=0x%x",
+		      st, *(uint16_t *)(buf + 2));
+		close_handle(dir_h);
+		dir_h = 0;
+	}
+
+	/* 3. NtSetSecurityObject preserves GROUP + LABEL + SACL flags when updating DACL */
+	a[0] = (uint64_t)(uintptr_t)&ev_h; a[1] = 0x001F0003U; a[2] = 0; a[3] = 1; a[4] = 0;
+	st = svc_call("NtCreateEvent", a, 5);
+	CHECK(st == STATUS_SUCCESS && ev_h != 0, "CreateEvent for GROUP/LABEL SD test: 0x%x", st);
+	if (ev_h) {
+		uint8_t set_sd[128];
+		uint8_t *p;
+
+		/* Set GROUP=BA + LABEL=ML;;NW;;;LW with SE_SACL_AUTO_INHERITED */
+		memset(set_sd, 0, sizeof(set_sd));
+		set_sd[0] = 1;
+		*(uint16_t *)(set_sd + 2) = 0x8810U; /* SE_SELF_RELATIVE | SE_SACL_AUTO_INHERITED | SE_SACL_PRESENT */
+		*(uint32_t *)(set_sd + 8) = 20U;     /* Group */
+		*(uint32_t *)(set_sd + 12) = 36U;    /* SACL */
+		memcpy(set_sd + 20, SID_BA, sizeof(SID_BA));
+		p = set_sd + 36;
+		p[0] = 2; *(uint16_t *)(p + 2) = 28U; *(uint16_t *)(p + 4) = 1U;
+		p[8] = 0x11U; *(uint16_t *)(p + 10) = 20U; *(uint32_t *)(p + 12) = 1U;
+		memcpy(p + 16, SID_LW, sizeof(SID_LW));
+		a[0] = ev_h; a[1] = 0x12U; /* GROUP | LABEL */
+		a[2] = (uint64_t)(uintptr_t)set_sd;
+		st = svc_call("NtSetSecurityObject", a, 3);
+		CHECK(st == STATUS_SUCCESS, "NtSetSecurityObject(GROUP|LABEL): 0x%x", st);
+
+		/* Now update DACL only and verify GROUP + LABEL + AI flag survive */
+		memset(set_sd, 0, sizeof(set_sd));
+		set_sd[0] = 1;
+		*(uint16_t *)(set_sd + 2) = 0x8004U;
+		*(uint32_t *)(set_sd + 16) = 20U;
+		p = set_sd + 20;
+		p[0] = 2; *(uint16_t *)(p + 2) = 28U; *(uint16_t *)(p + 4) = 1U;
+		p[8] = 0; *(uint16_t *)(p + 10) = 20U; *(uint32_t *)(p + 12) = 0x1F0003U;
+		memcpy(p + 16, SID_EVERYONE, sizeof(SID_EVERYONE));
+		a[0] = ev_h; a[1] = 0x04U;
+		a[2] = (uint64_t)(uintptr_t)set_sd;
+		st = svc_call("NtSetSecurityObject", a, 3);
+		CHECK(st == STATUS_SUCCESS, "NtSetSecurityObject(DACL only): 0x%x", st);
+
+		memset(buf, 0, sizeof(buf));
+		ret = 0;
+		a[0] = ev_h; a[1] = 0x16U; /* GROUP | DACL | LABEL */
+		a[2] = (uint64_t)(uintptr_t)buf; a[3] = sizeof(buf);
+		a[4] = (uint64_t)(uintptr_t)&ret;
+		st = svc_call("NtQuerySecurityObject", a, 5);
+		CHECK(st == STATUS_SUCCESS &&
+		      *(uint16_t *)(buf + 2) == 0x8814U &&
+		      *(uint32_t *)(buf + 8) == 20U &&
+		      memcmp(buf + 20, SID_BA, sizeof(SID_BA)) == 0 &&
+		      *(uint32_t *)(buf + 16) == 36U &&
+		      *(uint32_t *)(buf + 12) == 64U &&
+		      buf[64 + 8] == 0x11U,
+		      "Partial SetSecurityObject(DACL) preserves GROUP+LABEL+S:AI: st=0x%x ctrl=0x%x G=%u D=%u S=%u",
+		      st, *(uint16_t *)(buf + 2),
+		      *(uint32_t *)(buf + 8), *(uint32_t *)(buf + 16), *(uint32_t *)(buf + 12));
+
+		close_handle(ev_h);
+	}
+
+	/* 4. TokenElevation (20): exact Win11 STATUS_INFO_LENGTH_MISMATCH for len != 4 */
+	{
+		uint8_t tbuf[8];
+		uint32_t rl = 0;
+
+		memset(tbuf, 0, sizeof(tbuf));
+		a[0] = CURRENT_PROCESS_TOKEN; a[1] = 20U;
+		a[2] = (uint64_t)(uintptr_t)tbuf; a[3] = 0U; a[4] = (uint64_t)(uintptr_t)&rl;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_INFO_LENGTH_MISMATCH && rl == 4U,
+		      "TokenElevation(len=0) -> INFO_LENGTH_MISMATCH rl=4 (st=0x%x rl=%u)", st, rl);
+
+		rl = 0; a[3] = 1U;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_INFO_LENGTH_MISMATCH && rl == 4U,
+		      "TokenElevation(len=1) -> INFO_LENGTH_MISMATCH rl=4 (st=0x%x rl=%u)", st, rl);
+
+		rl = 0; a[3] = 8U;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_INFO_LENGTH_MISMATCH && rl == 4U,
+		      "TokenElevation(len=8) -> INFO_LENGTH_MISMATCH rl=4 (st=0x%x rl=%u)", st, rl);
+
+		rl = 0; a[3] = 4U;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_SUCCESS && rl == 4U,
+		      "TokenElevation(len=4) -> SUCCESS rl=4 (st=0x%x rl=%u)", st, rl);
+	}
+
+	/* 5. TokenHasRestrictions (21): 1-byte BOOLEAN */
+	{
+		uint8_t tbuf[4];
+		uint32_t rl = 0;
+
+		memset(tbuf, 0xCC, sizeof(tbuf));
+		a[0] = CURRENT_PROCESS_TOKEN; a[1] = 21U;
+		a[2] = (uint64_t)(uintptr_t)tbuf; a[3] = 0U; a[4] = (uint64_t)(uintptr_t)&rl;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_BUFFER_TOO_SMALL && rl == 1U,
+		      "TokenHasRestrictions(len=0) -> BUFFER_TOO_SMALL rl=1 (st=0x%x rl=%u)", st, rl);
+
+		rl = 0; a[3] = 1U;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_SUCCESS && rl == 1U && tbuf[0] == 0U && tbuf[1] == 0xCCU,
+		      "TokenHasRestrictions(len=1) -> SUCCESS rl=1 val=%u (st=0x%x)", tbuf[0], st);
+
+		rl = 0; a[3] = 4U;
+		st = svc_call("NtQueryInformationToken", a, 5);
+		CHECK(st == STATUS_SUCCESS && rl == 1U,
+		      "TokenHasRestrictions(len=4) -> SUCCESS rl=1 (st=0x%x rl=%u)", st, rl);
+	}
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -1657,6 +1984,7 @@ int main(void)
 	test_lowbox_anonymous_and_security_object();
 	test_lowbox_handle_pinning();
 	test_anonymous_pseudo_token_access_check();
+	test_boot_dir_security_and_token_sizing();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);

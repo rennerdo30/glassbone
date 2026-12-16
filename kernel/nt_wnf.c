@@ -333,7 +333,17 @@ static NTSTATUS gb_wnf_user_scope(u64 name, u64 selector, struct gb_wnf_scope_ta
 			gb_wnf_scope_release(t);
 			return STATUS_INVALID_HANDLE;
 		}
-		st = gb_ob_reference_granted(handle, gb_ps_process_type, 0x1000, &target);
+		{
+			ACCESS_MASK granted = 0;
+
+			/* PROCESS_QUERY_INFORMATION (0x0400) implies QUERY_LIMITED (0x1000). */
+			st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &target, &granted);
+			if (NT_SUCCESS(st) && !(granted & (0x0400U | 0x1000U))) {
+				gb_ob_dereference(target);
+				target = NULL;
+				st = STATUS_ACCESS_DENIED;
+			}
+		}
 		if (!NT_SUCCESS(st)) {
 			gb_wnf_scope_release(t);
 			return st;

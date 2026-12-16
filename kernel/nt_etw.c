@@ -39,14 +39,24 @@
 #define GB_ETW_INCREMENT_LOGGER_FILE   6
 #define GB_ETW_ACTIVITY_ID_CREATE      12
 #define GB_ETW_REGISTER_GUIDS          15
+#define GB_ETW_RECEIVE_NOTIFICATIONS   16
 #define GB_ETW_SEND_DATA_BLOCK         17
+#define GB_ETW_SEND_REPLY_DATA_BLOCK   18
+#define GB_ETW_RECV_REPLY_DATA_BLOCK   19
+#define GB_ETW_ENUM_TRACE_GUID_LIST    21
 #define GB_ETW_QUERY_TRACE_GUID        22
 #define GB_ETW_ENUMERATE_TRACE_GUIDS   23
 #define GB_ETW_REGISTER_SECURITY_PROV  24
+#define GB_ETW_REFERENCE_TIME          25
+#define GB_ETW_TRACK_BINARY            26
 #define GB_ETW_ADD_NOTIFICATION_EVENT  27
 #define GB_ETW_SET_PROVIDER_TRAITS     30
 #define GB_ETW_USE_DESCRIPTOR_TYPE     31
+#define GB_ETW_ENUM_TRACE_GROUP_LIST   32
+#define GB_ETW_GET_TRACE_GROUP_INFO    33
 #define GB_ETW_MAX_LOGGERS             42
+#define GB_ETW_MAX_PMC_COUNTER         43
+#define GB_ETW_GET_PMC_SESSIONS        46
 #define GB_ETW_UNREGISTER_REG          47
 
 #ifndef STATUS_OBJECT_NAME_COLLISION
@@ -178,6 +188,8 @@ struct gb_etw_session {
 	u32   rt_bufs_lost;
 	u32   provider_id;
 	u64   owner_pid;
+	s64   start_time_nt;
+	s64   start_perf_clock;
 	WCHAR name[GB_ETW_MAX_NAME_CHARS + 1];
 	u16   name_chars;
 	WCHAR log_file[GB_ETW_MAX_NAME_CHARS + 1];
@@ -450,6 +462,8 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 			s->owner_pid = (u64)(uintptr_t)(proc ? gb_ps_process_id(proc) :
 							       gb_ps_encode_cid(task_tgid_vnr(current)));
 		}
+		s->start_time_nt = (s64)(ktime_get_real_ns() / 100ULL + GB_ETW_NT_EPOCH_BIAS_100NS);
+		s->start_perf_clock = (s64)(ktime_get_ns() / 100ULL);
 		memcpy(s->name, tmp->name, (name_chars + 1) * sizeof(WCHAR));
 		s->name_chars = name_chars;
 		memcpy(s->log_file, tmp->log_file, (file_chars + 1) * sizeof(WCHAR));
@@ -843,7 +857,7 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 		mutex_unlock(&gb_etw_sessions_lock);
 	}
 
-	if (matched == 0)
+	if (matched == 0 && hdr.notification_type != 4U)
 		return STATUS_WMI_INSTANCE_NOT_FOUND;
 
 	proc = gb_ps_current_process();
@@ -855,6 +869,176 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 	if (copy_to_user((void __user *)(uintptr_t)out, &hdr, sizeof(hdr)))
 		return STATUS_ACCESS_VIOLATION;
 	*ret = sizeof(hdr);
+	return STATUS_SUCCESS;
+}
+
+/*
+ * EtwReceiveNotificationsCode (fn = 16 / 0x10): drains queued ETW notifications
+ * for the calling process. When none are queued, Windows 11 returns
+ * STATUS_NO_MORE_ENTRIES (0x8000001A) with ReturnLength = 0.
+ */
+static NTSTATUS gb_etw_receive_notifications(u32 in_len, u32 *ret)
+{
+	*ret = 0;
+	if (in_len != 0)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_NO_MORE_ENTRIES;
+}
+
+/*
+ * EtwEnumTraceGuidList (fn = 21 / 0x15): outputs deduplicated 16-byte GUIDs of
+ * all registered ETW providers (sechost!EnumerateTraceGuidsEx(TraceGuidQueryList)).
+ */
+static NTSTATUS gb_etw_enum_trace_guid_list(u32 in_len, u64 out, u32 out_len, u32 *ret)
+{
+	struct gb_etw_registration *r;
+	unsigned long irq_flags;
+	u8 (*guids)[GB_ETW_GUID_SIZE] = NULL;
+	u32 cap = 0, unique = 0, needed;
+
+	*ret = 0;
+	if (in_len != 0)
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+	list_for_each_entry(r, &gb_etw_regs, reg_node)
+		cap++;
+	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+
+	if (cap == 0)
+		return STATUS_SUCCESS;
+
+	guids = kmalloc_array(cap, GB_ETW_GUID_SIZE, GFP_KERNEL);
+	if (!guids)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+	list_for_each_entry(r, &gb_etw_regs, reg_node) {
+		u32 j;
+		bool seen = false;
+
+		for (j = 0; j < unique; j++) {
+			if (memcmp(guids[j], r->guid, GB_ETW_GUID_SIZE) == 0) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen && unique < cap) {
+			memcpy(guids[unique], r->guid, GB_ETW_GUID_SIZE);
+			unique++;
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+
+	needed = unique * GB_ETW_GUID_SIZE;
+	*ret = needed;
+	if (!out || out_len < needed) {
+		kfree(guids);
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	if (needed && copy_to_user((void __user *)(uintptr_t)out, guids, needed)) {
+		kfree(guids);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	kfree(guids);
+	return STATUS_SUCCESS;
+}
+
+/*
+ * EtwReferenceTimeCode (fn = 25 / 0x19): in[4] = u32 LoggerId,
+ * out[16] = ETW_REF_CLOCK { LARGE_INTEGER StartTime, StartPerfClock }.
+ */
+static NTSTATUS gb_etw_reference_time(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
+{
+	u32 logger_id = 0;
+	s64 clock[2] = { 0, 0 };
+	bool found = false;
+
+	*ret = 0;
+	if (!in || in_len != sizeof(logger_id) || !out || out_len != sizeof(clock))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&logger_id, (const void __user *)(uintptr_t)in, sizeof(logger_id)))
+		return STATUS_ACCESS_VIOLATION;
+
+	mutex_lock(&gb_etw_sessions_lock);
+	if (gb_etw_sessions && logger_id > 0 && logger_id < GB_ETW_MAX_SESSIONS &&
+	    gb_etw_sessions[logger_id].active) {
+		clock[0] = gb_etw_sessions[logger_id].start_time_nt;
+		clock[1] = gb_etw_sessions[logger_id].start_perf_clock;
+		found = true;
+	}
+	mutex_unlock(&gb_etw_sessions_lock);
+
+	if (!found)
+		return STATUS_WMI_ITEMID_NOT_FOUND;
+	if (copy_to_user((void __user *)(uintptr_t)out, clock, sizeof(clock)))
+		return STATUS_ACCESS_VIOLATION;
+	*ret = sizeof(clock);
+	return STATUS_SUCCESS;
+}
+
+/* EtwSendReplyDataBlock (fn = 18 / 0x12): 72B+ ETW_NOTIFICATION_HEADER reply */
+static NTSTATUS gb_etw_send_reply_data_block(u64 in, u32 in_len, u32 *ret)
+{
+	u32 hdr[2];
+
+	*ret = 0;
+	if (!in || in_len < 72U)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(hdr, (const void __user *)(uintptr_t)in, sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	if (hdr[1] != in_len)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_INVALID_HANDLE;
+}
+
+/* EtwReceiveReplyDataBlock (fn = 19 / 0x13): 8B reply handle input */
+static NTSTATUS gb_etw_recv_reply_data_block(u64 in, u32 in_len, u32 *ret)
+{
+	u64 reply_h = 0;
+
+	*ret = 0;
+	if (!in || in_len != sizeof(reply_h))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&reply_h, (const void __user *)(uintptr_t)in, sizeof(reply_h)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_INVALID_HANDLE;
+}
+
+/* EtwTrackBinaryCode (fn = 26 / 0x1a): 8B EtwRegistration handle */
+static NTSTATUS gb_etw_track_binary(u64 in, u32 in_len, u32 *ret)
+{
+	u64 handle = 0;
+	ACCESS_MASK granted = 0;
+	PVOID object;
+	NTSTATUS st;
+
+	*ret = 0;
+	if (!in || in_len != sizeof(handle))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&handle, (const void __user *)(uintptr_t)in, sizeof(handle)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle, gb_etw_registration_type,
+				       &object, &granted);
+	if (st)
+		return st;
+	if (!(granted & GB_TRACELOG_REGISTER_GUIDS))
+		st = STATUS_ACCESS_DENIED;
+	gb_ob_dereference(object);
+	return st;
+}
+
+/* EtwMaxPmcCounter (fn = 43 / 0x2b): 4-byte max hardware PMC counter count (0) */
+static NTSTATUS gb_etw_max_pmc_counter(u64 out, u32 out_len, u32 *ret)
+{
+	u32 val = 0;
+
+	*ret = 0;
+	if (!out || out_len < sizeof(val))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_to_user((void __user *)(uintptr_t)out, &val, sizeof(val)))
+		return STATUS_ACCESS_VIOLATION;
+	*ret = sizeof(val);
 	return STATUS_SUCCESS;
 }
 
@@ -1004,14 +1188,32 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 	case GB_ETW_REGISTER_GUIDS:
 		st = gb_etw_register(a[1], in_len, a[3], out_len, &ret);
 		break;
+	case GB_ETW_RECEIVE_NOTIFICATIONS:
+		st = gb_etw_receive_notifications(in_len, &ret);
+		break;
 	case GB_ETW_SEND_DATA_BLOCK:
 		st = gb_etw_send_data_block(a[1], in_len, a[3], out_len, &ret);
+		break;
+	case GB_ETW_SEND_REPLY_DATA_BLOCK:
+		st = gb_etw_send_reply_data_block(a[1], in_len, &ret);
+		break;
+	case GB_ETW_RECV_REPLY_DATA_BLOCK:
+		st = gb_etw_recv_reply_data_block(a[1], in_len, &ret);
+		break;
+	case GB_ETW_ENUM_TRACE_GUID_LIST:
+		st = gb_etw_enum_trace_guid_list(in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_QUERY_TRACE_GUID:
 		st = gb_etw_query_trace_guid(a[1], in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_ENUMERATE_TRACE_GUIDS:
 		st = gb_etw_enumerate_trace_guids(a[3], out_len, &ret);
+		break;
+	case GB_ETW_REFERENCE_TIME:
+		st = gb_etw_reference_time(a[1], in_len, a[3], out_len, &ret);
+		break;
+	case GB_ETW_TRACK_BINARY:
+		st = gb_etw_track_binary(a[1], in_len, &ret);
 		break;
 	case GB_ETW_ACTIVITY_ID_CREATE:
 		st = gb_etw_activity_id(a[3], out_len, &ret);
@@ -1022,8 +1224,24 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 	case GB_ETW_USE_DESCRIPTOR_TYPE:
 		st = gb_etw_use_descriptor_type(a[1], in_len, out_len, &ret);
 		break;
+	case GB_ETW_ENUM_TRACE_GROUP_LIST:
+		ret = 0;
+		st = STATUS_SUCCESS;
+		break;
+	case GB_ETW_GET_TRACE_GROUP_INFO:
+		ret = 0;
+		st = (!a[1] || in_len != GB_ETW_GUID_SIZE) ?
+		     STATUS_INVALID_PARAMETER : STATUS_WMI_INSTANCE_NOT_FOUND;
+		break;
 	case GB_ETW_MAX_LOGGERS:
 		st = gb_etw_max_loggers(a[3], out_len, &ret);
+		break;
+	case GB_ETW_MAX_PMC_COUNTER:
+		st = gb_etw_max_pmc_counter(a[3], out_len, &ret);
+		break;
+	case GB_ETW_GET_PMC_SESSIONS:
+		ret = 0;
+		st = STATUS_SUCCESS;
 		break;
 	case GB_ETW_UNREGISTER_REG:
 		st = gb_etw_unregister_reg(a[1], in_len, &ret);
@@ -1253,6 +1471,9 @@ void gb_etw_boot(void)
 				s->num_buffers = s->min_buffers;
 				s->free_buffers = s->min_buffers;
 				s->owner_pid = GB_PS_SYSTEM_PROCESS_ID;
+				s->start_time_nt = (s64)(ktime_get_real_ns() / 100ULL +
+							 GB_ETW_NT_EPOCH_BIAS_100NS);
+				s->start_perf_clock = (s64)(ktime_get_ns() / 100ULL);
 				memcpy(s->name, name_w, (name_chars + 1) * sizeof(WCHAR));
 				s->name_chars = name_chars;
 				if (gb_etw_reg_read_wstr(sub, L"FileName", tmp_w,

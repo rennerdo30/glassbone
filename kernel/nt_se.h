@@ -130,6 +130,7 @@ u32      gb_se_token_type_of(PVOID token);
 BOOLEAN  gb_se_token_is_admin(PVOID token);
 NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);
+NTSTATUS gb_se_query_token_id(PVOID token, u64 *token_id);
 BOOLEAN  gb_se_single_privilege_check(u64 luid, u8 previous_mode);
 BOOLEAN  gb_se_privilege_check_kernel(const void *required_privs,
 				      struct gb_se_subject_context *ctx,
@@ -177,5 +178,16 @@ NTSTATUS gb_se_query_token_kernel(HANDLE token_h, ULONG info_class, PVOID buf,
 				  ULONG len, PULONG ret_len);
 NTSTATUS gb_se_check_token_membership_kernel(HANDLE token_h, PVOID sid,
 					     BOOLEAN *is_member);
+
+/* Boot Object Manager directory security descriptors (self-relative, kfree'd by caller). */
+enum gb_se_boot_dir_sd {
+	GB_SE_BOOT_DIR_ROOT = 0,          /* \ and \Device */
+	GB_SE_BOOT_DIR_RPC_CONTROL,       /* \RPC Control */
+	GB_SE_BOOT_DIR_BNO,               /* \BaseNamedObjects */
+	GB_SE_BOOT_DIR_SESSION_BNO,       /* \Sessions\<N>\BaseNamedObjects */
+	GB_SE_BOOT_DIR_KERNEL_OBJECTS,    /* \KernelObjects */
+};
+
+u8 *gb_se_build_boot_dir_sd(enum gb_se_boot_dir_sd kind, u32 session_id, u32 *out_len);
 
 #endif /* _GLASSBONE_NT_SE_H */

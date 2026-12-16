@@ -63,7 +63,7 @@
 #define GB_KEY_NODE_HDR     0x18
 #define GB_KEY_FULL_HDR     0x2c
 #define GB_KEY_NAME_HDR     0x04
-#define GB_KEY_CACHED_HDR   0x24
+#define GB_KEY_CACHED_HDR   0x28
 #define GB_KV_BASIC_HDR     0x0c
 #define GB_KV_FULL_HDR      0x14
 #define GB_KV_PARTIAL_HDR   0x0c
@@ -153,13 +153,18 @@ static bool gb_eq_ci(const WCHAR *a, size_t an, const WCHAR *b, size_t bn)
 
 /* ---- Resolution ---- */
 
-static bool gb_cm_is_virtual(const WCHAR *p, size_t n)
+static bool gb_cm_canonicalize_virtual(WCHAR *p, size_t n)
 {
 	size_t i;
 
-	for (i = 0; i < ARRAY_SIZE(gb_cm_virtual); i++)
-		if (gb_eq_ci(p, n, gb_cm_virtual[i], gb_wlen(gb_cm_virtual[i])))
+	for (i = 0; i < ARRAY_SIZE(gb_cm_virtual); i++) {
+		size_t vn = gb_wlen(gb_cm_virtual[i]);
+
+		if (gb_eq_ci(p, n, gb_cm_virtual[i], vn)) {
+			memcpy(p, gb_cm_virtual[i], vn * sizeof(WCHAR));
 			return true;
+		}
+	}
 	return false;
 }
 
@@ -328,7 +333,7 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 				continue;
 			memcpy(key->path, cur_in, cur_len * sizeof(WCHAR));
 			key->chars = cur_len;
-			if (gb_cm_is_virtual(key->path, cur_len)) {
+			if (gb_cm_canonicalize_virtual(key->path, cur_len)) {
 				st = STATUS_SUCCESS;
 				goto done;
 			}
@@ -352,6 +357,7 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 		while (pos < cur_len) {
 			size_t start = ++pos, n, rem;
 			const WCHAR *comp;
+			WCHAR canon[GB_CM_MAX_NAME];
 			bool is_final;
 
 			while (pos < cur_len && cur_in[pos] != '\\')
@@ -371,6 +377,14 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 				cell = m->control_set;
 			} else if (cell != GB_HCELL_NIL) {
 				cell = gb_hive_find_subkey(m->hive, cell, comp, n);
+				if (cell != GB_HCELL_NIL) {
+					size_t cn = gb_hive_key_name(m->hive, cell, canon,
+								     ARRAY_SIZE(canon));
+					if (cn > 0) {
+						comp = canon;
+						n = cn;
+					}
+				}
 			}
 			if (out + 1 + n >= GB_CM_MAX_PATH) {
 				st = STATUS_OBJECT_NAME_INVALID;
@@ -1255,10 +1269,12 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		break;
 	case GB_KEY_VIRTUALIZATION:
 	case GB_KEY_HANDLE_TAGS:
-	case GB_KEY_LAYER:
-		/* not virtualized, no handle tags, no layer flags */
+		/* not virtualized, no handle tags */
 		hdr = size = sizeof(u32);
 		break;
+	case GB_KEY_LAYER:
+		/* Non-layered keys return STATUS_INVALID_PARAMETER on Windows 10/11. */
+		return STATUS_INVALID_PARAMETER;
 	case GB_KEY_TRUST:
 		/*
 		 * KEY_TRUST_INFORMATION: bit 0 (TrustedKey) is set for keys in
@@ -1294,7 +1310,8 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 	case GB_KV_FULL:
 	case GB_KV_FULL_ALIGN64:
 		hdr = GB_KV_FULL_HDR;
-		data_off = ALIGN(hdr + nb, klass == GB_KV_FULL ? 4 : 8);
+		/* x64 Windows NT aligns KeyValueFullInformation DataOffset to 8 bytes. */
+		data_off = ALIGN(hdr + nb, 8);
 		size = data_off + v->len;
 		gb_put32(buf, cap, 4, v->type);
 		gb_put32(buf, cap, 8, data_off);
@@ -1376,8 +1393,26 @@ static NTSTATUS gb_cm_service_status(NTSTATUS st)
 	return st == STATUS_OBJECT_PATH_NOT_FOUND ? STATUS_OBJECT_NAME_NOT_FOUND : st;
 }
 
-NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
-			PHANDLE out)
+static ACCESS_MASK gb_cm_map_key_access(ACCESS_MASK desired)
+{
+	ACCESS_MASK m = desired;
+
+	if (!m || (m & 0x02000000U)) /* 0 or MAXIMUM_ALLOWED */
+		return 0x000F003FU;  /* KEY_ALL_ACCESS */
+	if (m & 0x80000000U) /* GENERIC_READ */
+		m |= 0x00020019U;
+	if (m & 0x40000000U) /* GENERIC_WRITE */
+		m |= 0x00020006U;
+	if (m & 0x20000000U) /* GENERIC_EXECUTE */
+		m |= 0x00020019U;
+	if (m & 0x10000000U) /* GENERIC_ALL */
+		m |= 0x000F003FU;
+	m &= 0x000F003FU;
+	return m ? m : 0x00020019U;
+}
+
+static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t chars,
+				      ACCESS_MASK desired_access, ULONG attributes, PHANDLE out)
 {
 	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
 	PVOID obj = NULL;
@@ -1399,14 +1434,21 @@ NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attr
 	kfree(key);
 	if (st)
 		return st;
-	st = gb_ob_create_handle(obj, 0, attributes, out);
+	st = gb_ob_create_handle(obj, gb_cm_map_key_access(desired_access), attributes, out);
 	gb_ob_dereference(obj);
 	return st;
 }
 
-NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
-			  const u8 *class_data, u16 class_len, ULONG options, PHANDLE out,
-			  ULONG *disposition)
+NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
+			PHANDLE out)
+{
+	return gb_cm_open_key_access(root, name, chars, 0x000F003FU, attributes, out);
+}
+
+static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t chars,
+					ACCESS_MASK desired_access, ULONG attributes,
+					const u8 *class_data, u16 class_len, ULONG options,
+					PHANDLE out, ULONG *disposition)
 {
 	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
 	struct gb_cm_key *parent = kmalloc(sizeof(*parent), GFP_KERNEL);
@@ -1467,9 +1509,17 @@ out:
 	kfree(key);
 	if (st)
 		return st;
-	st = gb_ob_create_handle(obj, 0, attributes, out);
+	st = gb_ob_create_handle(obj, gb_cm_map_key_access(desired_access), attributes, out);
 	gb_ob_dereference(obj);
 	return st;
+}
+
+NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
+			  const u8 *class_data, u16 class_len, ULONG options, PHANDLE out,
+			  ULONG *disposition)
+{
+	return gb_cm_create_key_access(root, name, chars, 0x000F003FU, attributes,
+				       class_data, class_len, options, out, disposition);
 }
 
 struct gb_cm_op {
@@ -1528,6 +1578,9 @@ NTSTATUS gb_cm_enumerate_key(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap, u
 	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
 			      .index = index };
 
+	/* Windows NT NtEnumerateKey only supports Basic (0), Node (1), and Full (2). */
+	if (klass > GB_KEY_FULL)
+		return STATUS_INVALID_PARAMETER;
 	return gb_cm_with_key(h, false, gb_cm_do_enumerate_key, &c);
 }
 
@@ -1665,6 +1718,8 @@ static NTSTATUS gb_cm_user_ustr(u64 uptr, WCHAR *buf, size_t cap, size_t *chars)
 		return STATUS_SUCCESS;
 	if (copy_from_user(&us, (const void __user *)(uintptr_t)uptr, sizeof(us)))
 		return STATUS_ACCESS_VIOLATION;
+	if (us.Length & 1U)
+		return STATUS_OBJECT_NAME_INVALID;
 	*chars = us.Length / sizeof(WCHAR);
 	if (*chars > cap)
 		return STATUS_OBJECT_NAME_INVALID;
@@ -1723,7 +1778,8 @@ NTSTATUS gb_svc_NtOpenKey(const u64 *a)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	st = gb_cm_user_oa(a[2], &oa, name, &chars);
 	if (!st)
-		st = gb_cm_open_key(oa.RootDirectory, name, chars, oa.Attributes, &h);
+		st = gb_cm_open_key_access(oa.RootDirectory, name, chars, (ACCESS_MASK)a[1],
+					   oa.Attributes, &h);
 	if (!st)
 		st = gb_cm_put_handle(a[0], h);
 	kfree(name);
@@ -1745,7 +1801,8 @@ NTSTATUS gb_svc_NtOpenKeyEx(const u64 *a)
 	if (!st) {
 		if ((ULONG)a[3] & GB_REG_OPTION_OPEN_LINK)
 			oa.Attributes |= GB_OBJ_OPENLINK;
-		st = gb_cm_open_key(oa.RootDirectory, name, chars, oa.Attributes, &h);
+		st = gb_cm_open_key_access(oa.RootDirectory, name, chars, (ACCESS_MASK)a[1],
+					   oa.Attributes, &h);
 	}
 	if (!st)
 		st = gb_cm_put_handle(a[0], h);
@@ -1772,10 +1829,10 @@ NTSTATUS gb_svc_NtCreateKey(const u64 *a)
 	if (!st)
 		st = gb_cm_user_ustr(a[4], name + GB_CM_MAX_PATH, GB_CM_MAX_PATH - 1, &class_chars);
 	if (!st)
-		st = gb_cm_create_key(oa.RootDirectory, name, chars, oa.Attributes,
-				      (const u8 *)(name + GB_CM_MAX_PATH),
-				      (u16)(class_chars * sizeof(WCHAR)), (ULONG)a[5], &h,
-				      &disposition);
+		st = gb_cm_create_key_access(oa.RootDirectory, name, chars, (ACCESS_MASK)a[1],
+					     oa.Attributes, (const u8 *)(name + GB_CM_MAX_PATH),
+					     (u16)(class_chars * sizeof(WCHAR)), (ULONG)a[5], &h,
+					     &disposition);
 	if (!st)
 		st = gb_cm_put_handle(a[0], h);
 	if (!st && a[6] &&
@@ -1904,7 +1961,8 @@ NTSTATUS gb_svc_NtFlushKey(const u64 *a)
  * and NtUnloadKey / NtUnloadKey2 / NtUnloadKeyEx.
  */
 static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr,
-				      u64 ev_h_raw, u64 out_root_ptr, u64 iosb_ptr)
+				      u64 ev_h_raw, ACCESS_MASK desired_access,
+				      u64 out_root_ptr, u64 iosb_ptr)
 {
 	WCHAR *target_raw = NULL, *target_full = NULL, *file_raw = NULL;
 	char *nt_file_utf8 = NULL, *linux_path = NULL;
@@ -1996,8 +2054,8 @@ open_root:
 	if (NT_SUCCESS(st) && out_root_ptr) {
 		HANDLE root_h = NULL;
 
-		st = gb_cm_open_key(NULL, target_full, full_chars,
-				    GB_OBJ_CASE_INSENSITIVE, &root_h);
+		st = gb_cm_open_key_access(NULL, target_full, full_chars, desired_access,
+					   GB_OBJ_CASE_INSENSITIVE, &root_h);
 		if (NT_SUCCESS(st))
 			st = gb_cm_put_handle(out_root_ptr, root_h);
 	}
@@ -2032,22 +2090,22 @@ out:
 
 NTSTATUS gb_svc_NtLoadKey(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0);
+	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0, 0);
 }
 
 NTSTATUS gb_svc_NtLoadKey2(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0);
+	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0, 0);
 }
 
 NTSTATUS gb_svc_NtLoadKeyEx(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], a[4], a[6], a[7]);
+	return gb_cm_load_key_common(a[0], a[1], a[4], (ACCESS_MASK)a[5], a[6], a[7]);
 }
 
 NTSTATUS gb_svc_NtLoadKey3(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0, a[6], 0);
+	return gb_cm_load_key_common(a[0], a[1], 0, (ACCESS_MASK)a[5], a[6], 0);
 }
 
 static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr)
@@ -2122,9 +2180,10 @@ static NTSTATUS NTAPI cm_ZwOpenKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTR
 {
 	if (!out || !oa)
 		return STATUS_INVALID_PARAMETER;
-	return gb_cm_open_key(oa->RootDirectory, oa->ObjectName ? oa->ObjectName->Buffer : NULL,
-			      oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
-			      oa->Attributes, out);
+	return gb_cm_open_key_access(oa->RootDirectory,
+				     oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+				     oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+				     access, oa->Attributes, out);
 }
 
 static NTSTATUS NTAPI cm_ZwOpenKeyEx(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -2137,9 +2196,10 @@ static NTSTATUS NTAPI cm_ZwOpenKeyEx(PHANDLE out, ACCESS_MASK access, POBJECT_AT
 	attrs = oa->Attributes;
 	if (options & GB_REG_OPTION_OPEN_LINK)
 		attrs |= GB_OBJ_OPENLINK;
-	return gb_cm_open_key(oa->RootDirectory, oa->ObjectName ? oa->ObjectName->Buffer : NULL,
-			      oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
-			      attrs, out);
+	return gb_cm_open_key_access(oa->RootDirectory,
+				     oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+				     oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+				     access, attrs, out);
 }
 
 static NTSTATUS NTAPI cm_ZwCreateKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -2148,10 +2208,12 @@ static NTSTATUS NTAPI cm_ZwCreateKey(PHANDLE out, ACCESS_MASK access, POBJECT_AT
 {
 	if (!out || !oa)
 		return STATUS_INVALID_PARAMETER;
-	return gb_cm_create_key(oa->RootDirectory, oa->ObjectName ? oa->ObjectName->Buffer : NULL,
-				oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
-				oa->Attributes, klass ? (const u8 *)klass->Buffer : NULL,
-				klass ? klass->Length : 0, options, out, disposition);
+	return gb_cm_create_key_access(oa->RootDirectory,
+				       oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+				       oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+				       access, oa->Attributes,
+				       klass ? (const u8 *)klass->Buffer : NULL,
+				       klass ? klass->Length : 0, options, out, disposition);
 }
 
 static NTSTATUS NTAPI cm_ZwQueryKey(HANDLE h, ULONG klass, PVOID buf, ULONG len, PULONG ret)

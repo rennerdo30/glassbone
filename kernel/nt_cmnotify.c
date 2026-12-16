@@ -19,6 +19,8 @@
 
 #include "nt_cmnotify.h"
 #include "nt_exports.h"
+#include "nt_file.h"
+#include "nt_ob.h"
 #include "nt_wnf.h"
 
 #define CM_REGISTER     0x00470800U
@@ -552,10 +554,23 @@ static NTSTATUS cm_parse_filter(const void __user *in, u32 len, struct cm_select
 		st = STATUS_INVALID_PARAMETER;
 	} else if (request->filter.type == 1) {
 		/* CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE */
-		if (request->filter.flags || !request->filter.target.handle)
+		if (request->filter.flags || !request->filter.target.handle) {
 			st = STATUS_INVALID_PARAMETER;
-		else
-			st = STATUS_NOT_SUPPORTED;
+		} else {
+			HANDLE dev_h = (HANDLE)(uintptr_t)request->filter.target.handle;
+			PVOID fobj = NULL;
+
+			if (gb_ob_is_kernel_handle(dev_h)) {
+				st = STATUS_INVALID_HANDLE;
+			} else {
+				st = gb_ob_reference_by_handle(dev_h, gb_io_file_object_type,
+							       &fobj, NULL);
+				if (NT_SUCCESS(st)) {
+					gb_ob_dereference(fobj);
+					selector->filter_type = 1;
+				}
+			}
+		}
 	} else if (request->filter.type == 2) {
 		/* CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE */
 		if (request->filter.flags == 2) {

@@ -67,7 +67,32 @@
 #define GB_ACCESS_DENIED_CALLBACK_ACE_TYPE         10U
 #define GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE 11U
 #define GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE  12U
-#define GB_INHERIT_ONLY_ACE                 0x08U
+#define GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE         0x11U
+#define GB_ACE_FLAG_CI                             0x02U
+#define GB_INHERIT_ONLY_ACE                        0x08U
+#define GB_ACE_FLAG_OICIIO                         0x0BU
+#define GB_SYSTEM_MANDATORY_LABEL_NO_WRITE_UP      0x00000001U
+
+/* Security descriptor control bits beyond nt_abi.h */
+#define GB_SE_OWNER_DEFAULTED       0x0001U
+#define GB_SE_GROUP_DEFAULTED       0x0002U
+#define GB_SE_SACL_PRESENT          0x0010U
+#define GB_SE_SACL_DEFAULTED        0x0020U
+#define GB_SE_DACL_AUTO_INHERITED   0x0400U
+#define GB_SE_SACL_AUTO_INHERITED   0x0800U
+#define GB_SE_DACL_PROTECTED        0x1000U
+#define GB_SE_SACL_PROTECTED        0x2000U
+
+/* SECURITY_INFORMATION bitmask */
+#define GB_OWNER_SECURITY_INFORMATION            0x00000001U
+#define GB_GROUP_SECURITY_INFORMATION            0x00000002U
+#define GB_DACL_SECURITY_INFORMATION             0x00000004U
+#define GB_SACL_SECURITY_INFORMATION             0x00000008U
+#define GB_LABEL_SECURITY_INFORMATION            0x00000010U
+#define GB_UNPROTECTED_SACL_SECURITY_INFORMATION 0x10000000U
+#define GB_UNPROTECTED_DACL_SECURITY_INFORMATION 0x20000000U
+#define GB_PROTECTED_SACL_SECURITY_INFORMATION   0x40000000U
+#define GB_PROTECTED_DACL_SECURITY_INFORMATION   0x80000000U
 
 /* Token information classes (exact Windows 11 26100 _TOKEN_INFORMATION_CLASS) */
 #define GB_TOKEN_INFO_USER                     1U
@@ -182,6 +207,12 @@ static const u8 gb_sid_all_app_packages[16] = {
 };
 static const u8 gb_sid_all_restr_app_packages[16] = {
 	1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0
+};
+static const u8 gb_sid_restricted_code[12] = {
+	1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0
+};
+static const u8 gb_sid_creator_owner[12] = {
+	1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0
 };
 
 #define GB_ANONYMOUS_LOGON_LUID 0x3E6ULL
@@ -2290,7 +2321,13 @@ BOOLEAN gb_se_token_is_admin(PVOID token)
 	return match ? 1 : 0;
 }
 
-static NTSTATUS gb_se_query_token_luid(PVOID token, u64 *id, bool modified)
+enum gb_se_token_luid_kind {
+	GB_SE_LUID_AUTH = 0,
+	GB_SE_LUID_MODIFIED = 1,
+	GB_SE_LUID_TOKEN = 2,
+};
+
+static NTSTATUS gb_se_query_token_luid(PVOID token, u64 *id, enum gb_se_token_luid_kind kind)
 {
 	struct gb_se_token *tok = token;
 
@@ -2299,19 +2336,29 @@ static NTSTATUS gb_se_query_token_luid(PVOID token, u64 *id, bool modified)
 	if (!tok || !gb_ob_is_object(tok) || gb_ob_type_of(tok) != gb_se_token_type)
 		return STATUS_OBJECT_TYPE_MISMATCH;
 	down_read(&tok->lock);
-	*id = modified ? tok->modified_id : tok->auth_id;
+	if (kind == GB_SE_LUID_MODIFIED)
+		*id = tok->modified_id;
+	else if (kind == GB_SE_LUID_TOKEN)
+		*id = tok->token_id;
+	else
+		*id = tok->auth_id;
 	up_read(&tok->lock);
 	return STATUS_SUCCESS;
 }
 
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id)
 {
-	return gb_se_query_token_luid(token, auth_id, false);
+	return gb_se_query_token_luid(token, auth_id, GB_SE_LUID_AUTH);
 }
 
 NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id)
 {
-	return gb_se_query_token_luid(token, modified_id, true);
+	return gb_se_query_token_luid(token, modified_id, GB_SE_LUID_MODIFIED);
+}
+
+NTSTATUS gb_se_query_token_id(PVOID token, u64 *token_id)
+{
+	return gb_se_query_token_luid(token, token_id, GB_SE_LUID_TOKEN);
 }
 
 BOOLEAN gb_se_single_privilege_check(u64 luid, u8 previous_mode)
@@ -4071,10 +4118,36 @@ static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_p
 			}
 		}
 		break;
-	case GB_TOKEN_INFO_ELEVATION:
-		st = gb_se_out_u32(is_kernel, out_ptr, len, ret_ptr, tok->elevated);
+	case GB_TOKEN_INFO_ELEVATION: {
+		u32 val = tok->elevated ? 1U : 0U;
+
+		st = gb_se_write_ret_len(is_kernel, ret_ptr, sizeof(val));
+		if (!NT_SUCCESS(st))
+			break;
+		if (len != sizeof(val)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (!out_ptr) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		st = gb_se_copy_out(is_kernel, out_ptr, &val, sizeof(val));
 		break;
-	case GB_TOKEN_INFO_HAS_RESTRICTIONS:
+	}
+	case GB_TOKEN_INFO_HAS_RESTRICTIONS: {
+		u8 val = tok->is_restricted ? 1U : 0U;
+
+		st = gb_se_write_ret_len(is_kernel, ret_ptr, sizeof(val));
+		if (!NT_SUCCESS(st))
+			break;
+		if (!out_ptr || len < sizeof(val)) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		st = gb_se_copy_out(is_kernel, out_ptr, &val, sizeof(val));
+		break;
+	}
 	case GB_TOKEN_INFO_IS_RESTRICTED:
 		st = gb_se_out_u32(is_kernel, out_ptr, len, ret_ptr, tok->is_restricted);
 		break;
@@ -5303,7 +5376,8 @@ static void gb_se_trace_access_denied(u64 tok_h, struct gb_se_token *tok,
 
 static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 					u64 tok_h, struct gb_se_token *tok, u32 desired_access,
-					u64 mapping_ptr, u64 privset_ptr, u64 privset_len_ptr,
+					u64 mapping_ptr, bool has_privset,
+					u64 privset_ptr, u64 privset_len_ptr,
 					u64 granted_ptr, u64 access_status_ptr,
 					u64 gen_on_close_ptr)
 {
@@ -5342,35 +5416,42 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 		}
 	}
 
-	/* Validate optional PrivilegeSet output buffer (8B header minimum when PrivilegeCount==0). */
-	if (privset_len_ptr) {
+	/*
+	 * Validate PRIVILEGE_SET output buffer (empirically verified on Windows 11 x64):
+	 * - Minimum required size is sizeof(PRIVILEGE_SET) == 20 bytes; smaller sizes
+	 *   write 20 into *PrivilegeSetLength and return STATUS_BUFFER_TOO_SMALL without
+	 *   touching GrantedAccess / AccessStatus.
+	 * - When >= 20 bytes and no privileges are used, zero the 8-byte header
+	 *   (PrivilegeCount=0, Control=0) and leave *PrivilegeSetLength unchanged.
+	 */
+	if (has_privset) {
 		u32 pset_len = 0;
-		u32 min_len;
+		u32 min_len = 20U;
+		u8 zero_hdr[8] = { };
 
+		if (!privset_len_ptr) {
+			kfree(dacl);
+			return STATUS_ACCESS_VIOLATION;
+		}
 		if (copy_from_user(&pset_len, (const void __user *)(uintptr_t)privset_len_ptr,
 				   sizeof(pset_len))) {
 			kfree(dacl);
 			return STATUS_ACCESS_VIOLATION;
 		}
-		min_len = (pset_len >= 8U && pset_len < 20U) ? 8U : 20U;
-		if (copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
-				 sizeof(min_len))) {
-			kfree(dacl);
-			return STATUS_ACCESS_VIOLATION;
-		}
-		if (pset_len < min_len || !privset_ptr) {
-			kfree(dacl);
-			return STATUS_BUFFER_TOO_SMALL;
-		}
-		{
-			u8 zero_pset[20];
-
-			memset(zero_pset, 0, sizeof(zero_pset));
-			if (copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_pset,
-					 min_len)) {
+		if (pset_len < min_len) {
+			if (copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
+					 sizeof(min_len))) {
 				kfree(dacl);
 				return STATUS_ACCESS_VIOLATION;
 			}
+			kfree(dacl);
+			return STATUS_BUFFER_TOO_SMALL;
+		}
+		if (!privset_ptr ||
+		    copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_hdr,
+				 sizeof(zero_hdr))) {
+			kfree(dacl);
+			return STATUS_ACCESS_VIOLATION;
 		}
 	}
 
@@ -5413,7 +5494,8 @@ NTSTATUS gb_svc_NtAccessCheck(const u64 *a)
 					    (u32)st);
 		return st;
 	}
-	st = gb_se_access_check_user(a[0], 0, a[1], tok, (u32)a[2], a[3], a[4], a[5], a[6], a[7], 0);
+	st = gb_se_access_check_user(a[0], 0, a[1], tok, (u32)a[2], a[3], true,
+				     a[4], a[5], a[6], a[7], 0);
 	if (unlikely((gb_trace_session || gb_trace_nt) && !NT_SUCCESS(st)))
 		pr_info_ratelimited("glassbone[session]: NtAccessCheck err pid=%d h=%#llx desired=%#x st=%08x\n",
 				    task_tgid_vnr(current), (unsigned long long)a[1],
@@ -5434,7 +5516,8 @@ NTSTATUS gb_svc_NtAccessCheckByType(const u64 *a)
 	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_se_access_check_user(a[0], a[1], a[2], tok, (u32)a[3], a[6], a[7], a[8], a[9], a[10], 0);
+	st = gb_se_access_check_user(a[0], a[1], a[2], tok, (u32)a[3], a[6], true,
+				     a[7], a[8], a[9], a[10], 0);
 	gb_ob_dereference(tok);
 	return st;
 }
@@ -5461,7 +5544,7 @@ NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a)
 	if (!tok)
 		return STATUS_NO_TOKEN;
 	st = gb_se_access_check_user(a[4], 0, (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
-				     tok, (u32)a[5], a[6], 0, 0, a[8], a[9], a[10]);
+				     tok, (u32)a[5], a[6], false, 0, 0, a[8], a[9], a[10]);
 	gb_ob_dereference(tok);
 	return st;
 }
@@ -5479,7 +5562,7 @@ NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a)
 	if (!tok)
 		return STATUS_NO_TOKEN;
 	st = gb_se_access_check_user(a[4], a[5], (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
-				     tok, (u32)a[6], a[11], 0, 0, a[13], a[14], a[15]);
+				     tok, (u32)a[6], a[11], false, 0, 0, a[13], a[14], a[15]);
 	gb_ob_dereference(tok);
 	return st;
 }
@@ -5530,8 +5613,8 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 				return st;
 		}
 		if (privset_len_ptr) {
-			u32 pset_len = 0, min_len;
-			u8 zero_pset[20];
+			u32 pset_len = 0, min_len = 20U;
+			u8 zero_hdr[8] = { };
 
 			if (copy_from_user(&pset_len,
 					   (const void __user *)(uintptr_t)privset_len_ptr,
@@ -5539,19 +5622,18 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 				kfree(dacl);
 				return STATUS_ACCESS_VIOLATION;
 			}
-			min_len = (pset_len >= 8U && pset_len < 20U) ? 8U : 20U;
-			if (copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
-					 sizeof(min_len))) {
-				kfree(dacl);
-				return STATUS_ACCESS_VIOLATION;
-			}
-			if (pset_len < min_len || !privset_ptr) {
+			if (pset_len < min_len) {
+				if (copy_to_user((void __user *)(uintptr_t)privset_len_ptr,
+						 &min_len, sizeof(min_len))) {
+					kfree(dacl);
+					return STATUS_ACCESS_VIOLATION;
+				}
 				kfree(dacl);
 				return STATUS_BUFFER_TOO_SMALL;
 			}
-			memset(zero_pset, 0, sizeof(zero_pset));
-			if (copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_pset,
-					 min_len)) {
+			if (!privset_ptr ||
+			    copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_hdr,
+					 sizeof(zero_hdr))) {
 				kfree(dacl);
 				return STATUS_ACCESS_VIOLATION;
 			}
@@ -5920,78 +6002,591 @@ NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a)
 	return st;
 }
 
-/* Builds a self-relative default SD (Owner=SYSTEM, Group=SYSTEM, permissive DACL). */
-static u8 *gb_se_build_default_object_sd(u32 *out_len)
+struct gb_se_ace_spec {
+	u8 type;
+	u8 flags;
+	u32 mask;
+	const u8 *sid;
+	u8 sid_len;
+};
+
+static u8 *gb_se_pack_sd_specs(const u8 *owner, u8 owner_len,
+			       const u8 *group, u8 group_len,
+			       u16 extra_ctrl,
+			       const struct gb_se_ace_spec *dacl_aces, u32 dacl_count,
+			       const struct gb_se_ace_spec *sacl_aces, u32 sacl_count,
+			       u32 *out_len)
 {
-	u32 owner_off = 20U;
-	u32 group_off = owner_off + sizeof(gb_sid_local_system);
-	u32 dacl_off = group_off + sizeof(gb_sid_local_system);
-	u16 ace1 = 8 + sizeof(gb_sid_local_system);
-	u16 ace2 = 8 + sizeof(gb_sid_administrators);
-	u16 ace3 = 8 + sizeof(gb_sid_everyone);
-	u16 ace4 = 8 + sizeof(gb_sid_all_app_packages);
-	u16 acl_sz = sizeof(ACL) + ace1 + ace2 + ace3 + ace4;
-	u32 total = dacl_off + acl_sz;
+	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
+	u32 dacl_sz = 0, sacl_sz = 0, total = sizeof(struct gb_sd_relative_u), i;
 	u8 *buf, *p;
 	struct gb_sd_relative_u *hdr;
 	ACL *acl;
+
+	if (owner && owner_len >= 8) {
+		owner_off = total;
+		total += owner_len;
+	}
+	if (group && group_len >= 8) {
+		group_off = total;
+		total += group_len;
+	}
+	if (dacl_aces && dacl_count > 0) {
+		dacl_sz = sizeof(ACL);
+		for (i = 0; i < dacl_count; i++)
+			dacl_sz += 8U + dacl_aces[i].sid_len;
+		dacl_off = total;
+		total += dacl_sz;
+	}
+	if (sacl_aces && sacl_count > 0) {
+		sacl_sz = sizeof(ACL);
+		for (i = 0; i < sacl_count; i++)
+			sacl_sz += 8U + sacl_aces[i].sid_len;
+		sacl_off = total;
+		total += sacl_sz;
+	}
 
 	buf = kzalloc(total, GFP_KERNEL);
 	if (!buf)
 		return NULL;
 	hdr = (struct gb_sd_relative_u *)buf;
 	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
-	hdr->control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+	hdr->control = (u16)(SE_SELF_RELATIVE | extra_ctrl |
+			     (dacl_off ? SE_DACL_PRESENT : 0U) |
+			     (sacl_off ? GB_SE_SACL_PRESENT : 0U));
 	hdr->owner = owner_off;
 	hdr->group = group_off;
 	hdr->dacl = dacl_off;
-	memcpy(buf + owner_off, gb_sid_local_system, sizeof(gb_sid_local_system));
-	memcpy(buf + group_off, gb_sid_local_system, sizeof(gb_sid_local_system));
+	hdr->sacl = sacl_off;
 
-	acl = (ACL *)(buf + dacl_off);
-	acl->AclRevision = ACL_REVISION;
-	acl->AclSize = acl_sz;
-	acl->AceCount = 4;
+	if (owner_off)
+		memcpy(buf + owner_off, owner, owner_len);
+	if (group_off)
+		memcpy(buf + group_off, group, group_len);
+	if (dacl_off) {
+		acl = (ACL *)(buf + dacl_off);
+		acl->AclRevision = ACL_REVISION;
+		acl->AclSize = (u16)dacl_sz;
+		acl->AceCount = (u16)dacl_count;
+		p = buf + dacl_off + sizeof(ACL);
+		for (i = 0; i < dacl_count; i++) {
+			u16 ace_sz = (u16)(8U + dacl_aces[i].sid_len);
 
-	p = buf + dacl_off + sizeof(ACL);
-	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
-	*(u16 *)(p + 2) = ace1;
-	*(u32 *)(p + 4) = GB_GENERIC_ALL;
-	memcpy(p + 8, gb_sid_local_system, sizeof(gb_sid_local_system));
-	p += ace1;
+			p[0] = dacl_aces[i].type;
+			p[1] = dacl_aces[i].flags;
+			*(u16 *)(p + 2) = ace_sz;
+			*(u32 *)(p + 4) = dacl_aces[i].mask;
+			memcpy(p + 8, dacl_aces[i].sid, dacl_aces[i].sid_len);
+			p += ace_sz;
+		}
+	}
+	if (sacl_off) {
+		acl = (ACL *)(buf + sacl_off);
+		acl->AclRevision = ACL_REVISION;
+		acl->AclSize = (u16)sacl_sz;
+		acl->AceCount = (u16)sacl_count;
+		p = buf + sacl_off + sizeof(ACL);
+		for (i = 0; i < sacl_count; i++) {
+			u16 ace_sz = (u16)(8U + sacl_aces[i].sid_len);
 
-	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
-	*(u16 *)(p + 2) = ace2;
-	*(u32 *)(p + 4) = GB_GENERIC_ALL;
-	memcpy(p + 8, gb_sid_administrators, sizeof(gb_sid_administrators));
-	p += ace2;
-
-	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
-	*(u16 *)(p + 2) = ace3;
-	*(u32 *)(p + 4) = GB_GENERIC_ALL;
-	memcpy(p + 8, gb_sid_everyone, sizeof(gb_sid_everyone));
-	p += ace3;
-
-	p[0] = GB_ACCESS_ALLOWED_ACE_TYPE;
-	*(u16 *)(p + 2) = ace4;
-	*(u32 *)(p + 4) = GB_GENERIC_ALL;
-	memcpy(p + 8, gb_sid_all_app_packages, sizeof(gb_sid_all_app_packages));
-
+			p[0] = sacl_aces[i].type;
+			p[1] = sacl_aces[i].flags;
+			*(u16 *)(p + 2) = ace_sz;
+			*(u32 *)(p + 4) = sacl_aces[i].mask;
+			memcpy(p + 8, sacl_aces[i].sid, sacl_aces[i].sid_len);
+			p += ace_sz;
+		}
+	}
 	*out_len = total;
 	return buf;
+}
+
+/*
+ * Builds Windows 11 self-relative security descriptors for permanent boot
+ * Object Manager directories (including inheritable OICIIO ACEs on \RPC Control
+ * and mandatory integrity labels).
+ */
+u8 *gb_se_build_boot_dir_sd(enum gb_se_boot_dir_sd kind, u32 session_id, u32 *out_len)
+{
+	static const u32 dir_ccdc = 0x00000003U;
+	static const u32 dir_dc = 0x00000002U;
+	static const u32 dir_ccdcrc = 0x00020003U;
+	static const u32 dir_ccdclcswrc = 0x0002000FU;
+	static const u32 dir_all = 0x000F000FU;
+	static const u32 gxgwgr = GB_GENERIC_READ | GB_GENERIC_WRITE | GB_GENERIC_EXECUTE;
+	static const struct gb_se_ace_spec low_label[1] = {
+		{ GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0,
+		  GB_SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+		  gb_sid_label_low, sizeof(gb_sid_label_low) },
+	};
+	u8 sid_dwm[20] = {
+		1, 3, 0, 0, 0, 0, 0, 5,
+		90, 0, 0, 0,
+		0, 0, 0, 0,
+		(u8)(session_id & 0xFFU),
+		(u8)((session_id >> 8) & 0xFFU),
+		(u8)((session_id >> 16) & 0xFFU),
+		(u8)((session_id >> 24) & 0xFFU),
+	};
+
+	*out_len = 0;
+	switch (kind) {
+	case GB_SE_BOOT_DIR_ROOT: {
+		/* \ and \Device */
+		const struct gb_se_ace_spec dacl[] = {
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdcrc,
+			  gb_sid_everyone, sizeof(gb_sid_everyone) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_local_system, sizeof(gb_sid_local_system) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_administrators, sizeof(gb_sid_administrators) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdcrc,
+			  gb_sid_restricted_code, sizeof(gb_sid_restricted_code) },
+		};
+		return gb_se_pack_sd_specs(gb_sid_administrators, sizeof(gb_sid_administrators),
+					   gb_sid_local_system, sizeof(gb_sid_local_system),
+					   0, dacl, ARRAY_SIZE(dacl), NULL, 0, out_len);
+	}
+	case GB_SE_BOOT_DIR_RPC_CONTROL: {
+		/* \RPC Control */
+		const struct gb_se_ace_spec dacl[] = {
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdclcswrc,
+			  gb_sid_everyone, sizeof(gb_sid_everyone) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdclcswrc,
+			  gb_sid_restricted_code, sizeof(gb_sid_restricted_code) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_administrators, sizeof(gb_sid_administrators) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, gxgwgr,
+			  gb_sid_everyone, sizeof(gb_sid_everyone) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, gxgwgr,
+			  gb_sid_restricted_code, sizeof(gb_sid_restricted_code) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, GB_GENERIC_ALL,
+			  gb_sid_administrators, sizeof(gb_sid_administrators) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, GB_GENERIC_ALL,
+			  gb_sid_creator_owner, sizeof(gb_sid_creator_owner) },
+		};
+		return gb_se_pack_sd_specs(gb_sid_administrators, sizeof(gb_sid_administrators),
+					   gb_sid_local_system, sizeof(gb_sid_local_system),
+					   GB_SE_SACL_AUTO_INHERITED,
+					   dacl, ARRAY_SIZE(dacl),
+					   low_label, ARRAY_SIZE(low_label), out_len);
+	}
+	case GB_SE_BOOT_DIR_BNO: {
+		/* \BaseNamedObjects */
+		const struct gb_se_ace_spec dacl[] = {
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdclcswrc,
+			  gb_sid_everyone, sizeof(gb_sid_everyone) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_dc,
+			  gb_sid_restricted_code, sizeof(gb_sid_restricted_code) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  sid_dwm, sizeof(sid_dwm) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_local_system, sizeof(gb_sid_local_system) },
+		};
+		return gb_se_pack_sd_specs(gb_sid_administrators, sizeof(gb_sid_administrators),
+					   gb_sid_local_system, sizeof(gb_sid_local_system),
+					   GB_SE_SACL_AUTO_INHERITED,
+					   dacl, ARRAY_SIZE(dacl),
+					   low_label, ARRAY_SIZE(low_label), out_len);
+	}
+	case GB_SE_BOOT_DIR_SESSION_BNO: {
+		/* \Sessions\<N>\BaseNamedObjects */
+		const struct gb_se_ace_spec dacl[] = {
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  sid_dwm, sizeof(sid_dwm) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_local_system, sizeof(gb_sid_local_system) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, GB_GENERIC_ALL,
+			  gb_sid_local_system, sizeof(gb_sid_local_system) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, GB_GENERIC_ALL,
+			  gb_sid_creator_owner, sizeof(gb_sid_creator_owner) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdclcswrc,
+			  gb_sid_administrators, sizeof(gb_sid_administrators) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdclcswrc,
+			  gb_sid_authenticated_users, sizeof(gb_sid_authenticated_users) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_CI, dir_ccdc,
+			  gb_sid_everyone, sizeof(gb_sid_everyone) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_dc,
+			  gb_sid_restricted_code, sizeof(gb_sid_restricted_code) },
+		};
+		return gb_se_pack_sd_specs(gb_sid_administrators, sizeof(gb_sid_administrators),
+					   gb_sid_local_system, sizeof(gb_sid_local_system),
+					   0, dacl, ARRAY_SIZE(dacl),
+					   low_label, ARRAY_SIZE(low_label), out_len);
+	}
+	case GB_SE_BOOT_DIR_KERNEL_OBJECTS: {
+		/* \KernelObjects */
+		const struct gb_se_ace_spec dacl[] = {
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_ccdcrc,
+			  gb_sid_everyone, sizeof(gb_sid_everyone) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_administrators, sizeof(gb_sid_administrators) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all,
+			  gb_sid_local_system, sizeof(gb_sid_local_system) },
+		};
+		return gb_se_pack_sd_specs(gb_sid_administrators, sizeof(gb_sid_administrators),
+					   gb_sid_local_system, sizeof(gb_sid_local_system),
+					   0, dacl, ARRAY_SIZE(dacl), NULL, 0, out_len);
+	}
+	default:
+		return NULL;
+	}
+}
+
+/* Builds a self-relative default SD (Owner=SYSTEM, Group=SYSTEM, permissive DACL). */
+static u8 *gb_se_build_default_object_sd(u32 *out_len)
+{
+	static const struct gb_se_ace_spec dacl[] = {
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_GENERIC_ALL,
+		  gb_sid_local_system, sizeof(gb_sid_local_system) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_GENERIC_ALL,
+		  gb_sid_administrators, sizeof(gb_sid_administrators) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_GENERIC_ALL,
+		  gb_sid_everyone, sizeof(gb_sid_everyone) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_GENERIC_ALL,
+		  gb_sid_all_app_packages, sizeof(gb_sid_all_app_packages) },
+	};
+
+	return gb_se_pack_sd_specs(gb_sid_local_system, sizeof(gb_sid_local_system),
+				   gb_sid_local_system, sizeof(gb_sid_local_system),
+				   0, dacl, ARRAY_SIZE(dacl), NULL, 0, out_len);
+}
+
+struct gb_se_rel_sd_view {
+	u16 ctrl;
+	struct gb_se_sid owner;
+	bool has_owner;
+	struct gb_se_sid group;
+	bool has_group;
+	const u8 *dacl;
+	u32 dacl_len;
+	const u8 *sacl;
+	u32 sacl_len;
+};
+
+static bool gb_se_parse_rel_sd(const u8 *sd, u32 sd_len, struct gb_se_rel_sd_view *v)
+{
+	const struct gb_sd_relative_u *rel;
+
+	memset(v, 0, sizeof(*v));
+	if (!sd || sd_len < sizeof(*rel))
+		return false;
+	rel = (const struct gb_sd_relative_u *)sd;
+	if (rel->revision != SECURITY_DESCRIPTOR_REVISION ||
+	    !(rel->control & SE_SELF_RELATIVE))
+		return false;
+	v->ctrl = rel->control;
+	if (rel->owner >= sizeof(*rel) && rel->owner < sd_len &&
+	    gb_se_sid_from_buf(sd + rel->owner, sd_len - rel->owner, &v->owner))
+		v->has_owner = true;
+	if (rel->group >= sizeof(*rel) && rel->group < sd_len &&
+	    gb_se_sid_from_buf(sd + rel->group, sd_len - rel->group, &v->group))
+		v->has_group = true;
+	if ((rel->control & SE_DACL_PRESENT) && rel->dacl >= sizeof(*rel) &&
+	    rel->dacl <= sd_len - sizeof(ACL)) {
+		const ACL *acl = (const ACL *)(sd + rel->dacl);
+
+		if (acl->AclSize >= sizeof(ACL) && acl->AclSize <= sd_len - rel->dacl) {
+			v->dacl = (const u8 *)acl;
+			v->dacl_len = acl->AclSize;
+		}
+	}
+	if ((rel->control & GB_SE_SACL_PRESENT) && rel->sacl >= sizeof(*rel) &&
+	    rel->sacl <= sd_len - sizeof(ACL)) {
+		const ACL *acl = (const ACL *)(sd + rel->sacl);
+
+		if (acl->AclSize >= sizeof(ACL) && acl->AclSize <= sd_len - rel->sacl) {
+			v->sacl = (const u8 *)acl;
+			v->sacl_len = acl->AclSize;
+		}
+	}
+	return true;
+}
+
+static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
+				  bool want_audit, bool want_label,
+				  u8 **out_acl, u32 *out_len, bool *out_present)
+{
+	const ACL *acl;
+	u32 off, aces_sz = 0, count = 0, i;
+	u8 *buf, *dst;
+	ACL *oacl;
+
+	*out_acl = NULL;
+	*out_len = 0;
+	*out_present = false;
+	if (!src || src_len < sizeof(ACL))
+		return STATUS_SUCCESS;
+	acl = (const ACL *)src;
+	if (acl->AclSize < sizeof(ACL) || acl->AclSize > src_len)
+		return STATUS_SUCCESS;
+	if (want_audit && want_label) {
+		buf = kmemdup(src, acl->AclSize, GFP_KERNEL);
+		if (!buf)
+			return STATUS_NO_MEMORY;
+		*out_acl = buf;
+		*out_len = acl->AclSize;
+		*out_present = true;
+		return STATUS_SUCCESS;
+	}
+
+	off = sizeof(ACL);
+	for (i = 0; i < acl->AceCount; i++) {
+		const ACE_HEADER *ah;
+		bool is_label, keep;
+
+		if (off + sizeof(*ah) > acl->AclSize)
+			break;
+		ah = (const ACE_HEADER *)(src + off);
+		if (ah->AceSize < sizeof(*ah) || ah->AceSize > acl->AclSize - off)
+			break;
+		is_label = (ah->AceType == GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE);
+		keep = is_label ? want_label : want_audit;
+		if (keep) {
+			aces_sz += ah->AceSize;
+			count++;
+		}
+		off += ah->AceSize;
+	}
+	if (count == 0) {
+		if (want_audit && acl->AceCount == 0) {
+			buf = kmemdup(src, sizeof(ACL), GFP_KERNEL);
+			if (!buf)
+				return STATUS_NO_MEMORY;
+			oacl = (ACL *)buf;
+			oacl->AclSize = sizeof(ACL);
+			oacl->AceCount = 0;
+			*out_acl = buf;
+			*out_len = sizeof(ACL);
+			*out_present = true;
+		}
+		return STATUS_SUCCESS;
+	}
+	if (sizeof(ACL) + aces_sz > 0xFFFFU)
+		return STATUS_INVALID_ACL;
+	buf = kzalloc(sizeof(ACL) + aces_sz, GFP_KERNEL);
+	if (!buf)
+		return STATUS_NO_MEMORY;
+	oacl = (ACL *)buf;
+	oacl->AclRevision = acl->AclRevision;
+	oacl->AclSize = (u16)(sizeof(ACL) + aces_sz);
+	oacl->AceCount = (u16)count;
+	dst = buf + sizeof(ACL);
+	off = sizeof(ACL);
+	for (i = 0; i < acl->AceCount; i++) {
+		const ACE_HEADER *ah;
+		bool is_label, keep;
+
+		if (off + sizeof(*ah) > acl->AclSize)
+			break;
+		ah = (const ACE_HEADER *)(src + off);
+		if (ah->AceSize < sizeof(*ah) || ah->AceSize > acl->AclSize - off)
+			break;
+		is_label = (ah->AceType == GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE);
+		keep = is_label ? want_label : want_audit;
+		if (keep) {
+			memcpy(dst, ah, ah->AceSize);
+			dst += ah->AceSize;
+		}
+		off += ah->AceSize;
+	}
+	*out_acl = buf;
+	*out_len = (u32)(sizeof(ACL) + aces_sz);
+	*out_present = true;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_se_merge_sacl(const u8 *old_sacl, u32 old_len,
+				 const u8 *new_sacl, u32 new_len,
+				 bool set_audit, bool set_label,
+				 u8 **out_acl, u32 *out_len, bool *out_present)
+{
+	u8 *keep_old = NULL, *take_new = NULL, *merged = NULL;
+	u32 keep_len = 0, take_len = 0;
+	bool keep_present = false, take_present = false;
+	const ACL *a1, *a2;
+	u32 aces1 = 0, aces2 = 0, total_sz, total_cnt;
+	ACL *oacl;
+	NTSTATUS st;
+
+	*out_acl = NULL;
+	*out_len = 0;
+	*out_present = false;
+
+	st = gb_se_filter_sacl(old_sacl, old_len, !set_audit, !set_label,
+			       &keep_old, &keep_len, &keep_present);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_filter_sacl(new_sacl, new_len, set_audit, set_label,
+			       &take_new, &take_len, &take_present);
+	if (!NT_SUCCESS(st)) {
+		kfree(keep_old);
+		return st;
+	}
+	if (!keep_present && !take_present) {
+		kfree(keep_old);
+		kfree(take_new);
+		return STATUS_SUCCESS;
+	}
+	if (keep_present && !take_present) {
+		*out_acl = keep_old;
+		*out_len = keep_len;
+		*out_present = true;
+		kfree(take_new);
+		return STATUS_SUCCESS;
+	}
+	if (!keep_present && take_present) {
+		*out_acl = take_new;
+		*out_len = take_len;
+		*out_present = true;
+		kfree(keep_old);
+		return STATUS_SUCCESS;
+	}
+
+	a1 = (const ACL *)keep_old;
+	a2 = (const ACL *)take_new;
+	aces1 = keep_len - sizeof(ACL);
+	aces2 = take_len - sizeof(ACL);
+	total_sz = sizeof(ACL) + aces1 + aces2;
+	total_cnt = (u32)a1->AceCount + (u32)a2->AceCount;
+	if (total_sz > 0xFFFFU || total_cnt > 0xFFFFU) {
+		kfree(keep_old);
+		kfree(take_new);
+		return STATUS_INVALID_ACL;
+	}
+	merged = kzalloc(total_sz, GFP_KERNEL);
+	if (!merged) {
+		kfree(keep_old);
+		kfree(take_new);
+		return STATUS_NO_MEMORY;
+	}
+	oacl = (ACL *)merged;
+	oacl->AclRevision = max(a1->AclRevision, a2->AclRevision);
+	oacl->AclSize = (u16)total_sz;
+	oacl->AceCount = (u16)total_cnt;
+	if (aces1)
+		memcpy(merged + sizeof(ACL), keep_old + sizeof(ACL), aces1);
+	if (aces2)
+		memcpy(merged + sizeof(ACL) + aces1, take_new + sizeof(ACL), aces2);
+	kfree(keep_old);
+	kfree(take_new);
+	*out_acl = merged;
+	*out_len = total_sz;
+	*out_present = true;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_se_parse_user_sd_set(u64 sd_ptr, u32 sec_info,
+					u16 *ctrl_out,
+					struct gb_se_sid *owner_out, bool *has_owner_out,
+					struct gb_se_sid *group_out, bool *has_group_out,
+					bool *dacl_present_out, u8 **dacl_out, u32 *dacl_len_out,
+					bool *sacl_present_out, u8 **sacl_out, u32 *sacl_len_out)
+{
+	struct gb_sd_relative_u rel;
+	SECURITY_DESCRIPTOR abs_sd;
+	u64 owner_ptr = 0, group_ptr = 0, dacl_ptr = 0, sacl_ptr = 0;
+	bool want_owner = (sec_info & GB_OWNER_SECURITY_INFORMATION) != 0;
+	bool want_group = (sec_info & GB_GROUP_SECURITY_INFORMATION) != 0;
+	bool want_dacl = (sec_info & GB_DACL_SECURITY_INFORMATION) != 0;
+	bool want_sacl = (sec_info & (GB_SACL_SECURITY_INFORMATION |
+				      GB_LABEL_SECURITY_INFORMATION)) != 0;
+	NTSTATUS st;
+
+	*ctrl_out = 0;
+	*has_owner_out = false;
+	*has_group_out = false;
+	*dacl_present_out = false;
+	*dacl_out = NULL;
+	*dacl_len_out = 0;
+	*sacl_present_out = false;
+	*sacl_out = NULL;
+	*sacl_len_out = 0;
+
+	if (copy_from_user(&rel, (const void __user *)(uintptr_t)sd_ptr, sizeof(rel)))
+		return STATUS_ACCESS_VIOLATION;
+	if (rel.revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_REVISION_MISMATCH;
+	*ctrl_out = rel.control;
+
+	if (rel.control & SE_SELF_RELATIVE) {
+		if (rel.owner)
+			owner_ptr = sd_ptr + rel.owner;
+		if (rel.group)
+			group_ptr = sd_ptr + rel.group;
+		if ((rel.control & SE_DACL_PRESENT) && rel.dacl)
+			dacl_ptr = sd_ptr + rel.dacl;
+		if ((rel.control & GB_SE_SACL_PRESENT) && rel.sacl)
+			sacl_ptr = sd_ptr + rel.sacl;
+	} else {
+		if (copy_from_user(&abs_sd, (const void __user *)(uintptr_t)sd_ptr, sizeof(abs_sd)))
+			return STATUS_ACCESS_VIOLATION;
+		owner_ptr = (u64)(uintptr_t)abs_sd.Owner;
+		group_ptr = (u64)(uintptr_t)abs_sd.Group;
+		if (rel.control & SE_DACL_PRESENT)
+			dacl_ptr = (u64)(uintptr_t)abs_sd.Dacl;
+		if (rel.control & GB_SE_SACL_PRESENT)
+			sacl_ptr = (u64)(uintptr_t)abs_sd.Sacl;
+	}
+
+	if (want_owner && owner_ptr) {
+		st = gb_se_copy_sid_from_user(owner_ptr, owner_out);
+		if (!NT_SUCCESS(st))
+			return st;
+		*has_owner_out = true;
+	}
+	if (want_group && group_ptr) {
+		st = gb_se_copy_sid_from_user(group_ptr, group_out);
+		if (!NT_SUCCESS(st))
+			return st;
+		*has_group_out = true;
+	}
+	if (want_dacl) {
+		*dacl_present_out = (rel.control & SE_DACL_PRESENT) != 0;
+		if (dacl_ptr) {
+			st = gb_se_copy_acl_from_user(dacl_ptr, dacl_out, dacl_len_out);
+			if (!NT_SUCCESS(st))
+				return st;
+		}
+	}
+	if (want_sacl) {
+		*sacl_present_out = (rel.control & GB_SE_SACL_PRESENT) != 0;
+		if (sacl_ptr) {
+			st = gb_se_copy_acl_from_user(sacl_ptr, sacl_out, sacl_len_out);
+			if (!NT_SUCCESS(st)) {
+				kfree(*dacl_out);
+				*dacl_out = NULL;
+				*dacl_len_out = 0;
+				return st;
+			}
+		}
+	}
+	return STATUS_SUCCESS;
 }
 
 /* NtQuerySecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 {
 	HANDLE h = (HANDLE)(uintptr_t)a[0];
+	u32 sec_info = (u32)a[1];
 	u64 out_ptr = a[2];
 	u32 out_len = (u32)a[3];
 	u64 needed_ptr = a[4];
+	bool want_owner = (sec_info & GB_OWNER_SECURITY_INFORMATION) != 0;
+	bool want_group = (sec_info & GB_GROUP_SECURITY_INFORMATION) != 0;
+	bool want_dacl = (sec_info & GB_DACL_SECURITY_INFORMATION) != 0;
+	bool want_sacl = (sec_info & GB_SACL_SECURITY_INFORMATION) != 0;
+	bool want_label = (sec_info & GB_LABEL_SECURITY_INFORMATION) != 0;
 	PVOID obj = NULL;
 	bool deref = false;
-	u8 *sd = NULL;
-	u32 sd_len = 0;
+	u8 *sd = NULL, *filt_sacl = NULL, *out_sd = NULL;
+	u32 sd_len = 0, filt_sacl_len = 0;
+	bool filt_sacl_present = false;
+	struct gb_se_rel_sd_view v;
+	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
+	u32 total = sizeof(struct gb_sd_relative_u);
+	u16 out_ctrl = SE_SELF_RELATIVE;
+	struct gb_sd_relative_u *hdr;
 	NTSTATUS st;
 
 	if (!needed_ptr)
@@ -6024,19 +6619,93 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 
-	if (!sd || sd_len == 0) {
+	if (!sd || sd_len == 0 || !gb_se_parse_rel_sd(sd, sd_len, &v)) {
+		kfree(sd);
 		sd = gb_se_build_default_object_sd(&sd_len);
 		if (!sd)
 			return STATUS_NO_MEMORY;
+		gb_se_parse_rel_sd(sd, sd_len, &v);
 	}
 
-	st = gb_se_write_ret_len(false, needed_ptr, sd_len);
-	if (NT_SUCCESS(st)) {
-		if (!out_ptr || out_len < sd_len)
-			st = STATUS_BUFFER_TOO_SMALL;
-		else if (copy_to_user((void __user *)(uintptr_t)out_ptr, sd, sd_len))
-			st = STATUS_ACCESS_VIOLATION;
+	if (want_owner) {
+		out_ctrl |= v.ctrl & GB_SE_OWNER_DEFAULTED;
+		if (v.has_owner && v.owner.len >= 8) {
+			owner_off = total;
+			total += v.owner.len;
+		}
 	}
+	if (want_group) {
+		out_ctrl |= v.ctrl & GB_SE_GROUP_DEFAULTED;
+		if (v.has_group && v.group.len >= 8) {
+			group_off = total;
+			total += v.group.len;
+		}
+	}
+	if (want_dacl) {
+		out_ctrl |= v.ctrl & (SE_DACL_PRESENT | SE_DACL_DEFAULTED |
+				      GB_SE_DACL_AUTO_INHERITED | GB_SE_DACL_PROTECTED);
+		if ((v.ctrl & SE_DACL_PRESENT) && v.dacl && v.dacl_len >= sizeof(ACL)) {
+			dacl_off = total;
+			total += v.dacl_len;
+		}
+	}
+	if ((want_sacl || want_label) && (v.ctrl & GB_SE_SACL_PRESENT)) {
+		if (v.sacl && v.sacl_len >= sizeof(ACL)) {
+			st = gb_se_filter_sacl(v.sacl, v.sacl_len, want_sacl, want_label,
+					       &filt_sacl, &filt_sacl_len, &filt_sacl_present);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			if (filt_sacl_present) {
+				out_ctrl |= GB_SE_SACL_PRESENT |
+					    (v.ctrl & (GB_SE_SACL_DEFAULTED |
+						       GB_SE_SACL_AUTO_INHERITED |
+						       GB_SE_SACL_PROTECTED));
+				sacl_off = total;
+				total += filt_sacl_len;
+			}
+		} else if (want_sacl) {
+			out_ctrl |= GB_SE_SACL_PRESENT |
+				    (v.ctrl & (GB_SE_SACL_DEFAULTED |
+					       GB_SE_SACL_AUTO_INHERITED |
+					       GB_SE_SACL_PROTECTED));
+		}
+	}
+
+	st = gb_se_write_ret_len(false, needed_ptr, total);
+	if (!NT_SUCCESS(st))
+		goto out_free;
+	if (!out_ptr || out_len < total) {
+		st = STATUS_BUFFER_TOO_SMALL;
+		goto out_free;
+	}
+
+	out_sd = kzalloc(total, GFP_KERNEL);
+	if (!out_sd) {
+		st = STATUS_NO_MEMORY;
+		goto out_free;
+	}
+	hdr = (struct gb_sd_relative_u *)out_sd;
+	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
+	hdr->control = out_ctrl;
+	hdr->owner = owner_off;
+	hdr->group = group_off;
+	hdr->dacl = dacl_off;
+	hdr->sacl = sacl_off;
+	if (owner_off)
+		memcpy(out_sd + owner_off, v.owner.bytes, v.owner.len);
+	if (group_off)
+		memcpy(out_sd + group_off, v.group.bytes, v.group.len);
+	if (dacl_off)
+		memcpy(out_sd + dacl_off, v.dacl, v.dacl_len);
+	if (sacl_off && filt_sacl)
+		memcpy(out_sd + sacl_off, filt_sacl, filt_sacl_len);
+
+	if (copy_to_user((void __user *)(uintptr_t)out_ptr, out_sd, total))
+		st = STATUS_ACCESS_VIOLATION;
+
+out_free:
+	kfree(out_sd);
+	kfree(filt_sacl);
 	kfree(sd);
 	return st;
 }
@@ -6047,14 +6716,28 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 	HANDLE h = (HANDLE)(uintptr_t)a[0];
 	u32 sec_info = (u32)a[1];
 	u64 sd_ptr = a[2];
+	bool set_owner = (sec_info & GB_OWNER_SECURITY_INFORMATION) != 0;
+	bool set_group = (sec_info & GB_GROUP_SECURITY_INFORMATION) != 0;
+	bool set_dacl = (sec_info & GB_DACL_SECURITY_INFORMATION) != 0;
+	bool set_sacl = (sec_info & GB_SACL_SECURITY_INFORMATION) != 0;
+	bool set_label = (sec_info & GB_LABEL_SECURITY_INFORMATION) != 0;
 	PVOID obj = NULL;
 	bool deref = false;
-	bool dacl_present = false, has_owner = false;
-	bool set_owner = !sec_info || (sec_info & 0x1U);
-	bool set_dacl = !sec_info || (sec_info & 0x4U);
-	u8 *dacl = NULL, *packed = NULL, *old_sd = NULL;
-	u32 dacl_len = 0, old_len = 0, total, owner_off = 0, group_off = 0, dacl_off = 0;
-	struct gb_se_sid owner_sid;
+	u16 new_ctrl = 0, out_ctrl = SE_SELF_RELATIVE;
+	struct gb_se_sid new_owner = { 0 }, new_group = { 0 };
+	bool has_new_owner = false, has_new_group = false;
+	bool new_dacl_present = false, new_sacl_present = false;
+	u8 *new_dacl = NULL, *new_sacl = NULL, *old_sd = NULL;
+	u8 *merged_sacl = NULL, *packed = NULL;
+	u32 new_dacl_len = 0, new_sacl_len = 0, old_len = 0, merged_sacl_len = 0;
+	bool merged_sacl_present = false;
+	struct gb_se_rel_sd_view old_v;
+	struct gb_se_sid fin_owner = { 0 }, fin_group = { 0 };
+	bool has_fin_owner = false, has_fin_group = false;
+	const u8 *fin_dacl = NULL, *fin_sacl = NULL;
+	u32 fin_dacl_len = 0, fin_sacl_len = 0;
+	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
+	u32 total = sizeof(struct gb_sd_relative_u);
 	struct gb_sd_relative_u *hdr;
 	NTSTATUS st;
 
@@ -6065,6 +6748,16 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		obj = gb_ps_current_process();
 	} else if (h == GB_CURRENT_THREAD_HANDLE) {
 		obj = gb_ps_current_thread();
+	} else if (h == GB_CURRENT_PROCESS_TOKEN_HANDLE ||
+		   h == GB_CURRENT_THREAD_TOKEN_HANDLE ||
+		   h == GB_CURRENT_EFFECTIVE_TOKEN_HANDLE) {
+		struct gb_se_token *tok = NULL;
+
+		st = gb_se_ref_token_handle(h, &tok, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		obj = tok;
+		deref = true;
 	} else {
 		st = gb_ob_reference_by_handle(h, NULL, &obj, NULL);
 		if (!NT_SUCCESS(st))
@@ -6072,67 +6765,143 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		deref = true;
 	}
 
-	st = gb_se_copy_sd_from_user(sd_ptr, &dacl_present, &dacl, &dacl_len,
-				     &owner_sid, &has_owner);
+	st = gb_se_parse_user_sd_set(sd_ptr, sec_info, &new_ctrl,
+				     &new_owner, &has_new_owner,
+				     &new_group, &has_new_group,
+				     &new_dacl_present, &new_dacl, &new_dacl_len,
+				     &new_sacl_present, &new_sacl, &new_sacl_len);
 	if (!NT_SUCCESS(st))
 		goto out_deref;
 
-	/* Preserve existing owner or DACL components not selected by SecurityInformation. */
-	if (!set_owner)
-		has_owner = false;
-	if (!set_dacl) {
-		kfree(dacl);
-		dacl = NULL;
-		dacl_len = 0;
-		dacl_present = false;
+	if (!(set_owner || set_group || set_dacl || set_sacl || set_label)) {
+		st = STATUS_SUCCESS;
+		goto out_free;
 	}
-	if ((!set_owner || !set_dacl) &&
-	    NT_SUCCESS(gb_ob_get_security_desc(obj, &old_sd, &old_len)) &&
-	    old_sd && old_len >= sizeof(struct gb_sd_relative_u)) {
-		const struct gb_sd_relative_u *orel = (const struct gb_sd_relative_u *)old_sd;
 
-		if (orel->revision == SECURITY_DESCRIPTOR_REVISION &&
-		    (orel->control & SE_SELF_RELATIVE)) {
-			if (!set_owner && orel->owner >= sizeof(*orel) && orel->owner < old_len &&
-			    gb_se_sid_from_buf(old_sd + orel->owner, old_len - orel->owner,
-					       &owner_sid))
-				has_owner = true;
-			if (!set_dacl) {
-				dacl_present = (orel->control & SE_DACL_PRESENT) != 0;
-				if (dacl_present && orel->dacl >= sizeof(*orel) &&
-				    orel->dacl <= old_len - sizeof(ACL)) {
-					const ACL *oacl = (const ACL *)(old_sd + orel->dacl);
+	st = gb_ob_get_security_desc(obj, &old_sd, &old_len);
+	if (!NT_SUCCESS(st))
+		goto out_free;
+	if (!old_sd || old_len == 0 || !gb_se_parse_rel_sd(old_sd, old_len, &old_v)) {
+		kfree(old_sd);
+		old_sd = gb_se_build_default_object_sd(&old_len);
+		if (!old_sd) {
+			st = STATUS_NO_MEMORY;
+			goto out_free;
+		}
+		gb_se_parse_rel_sd(old_sd, old_len, &old_v);
+	}
 
-					if (oacl->AclSize >= sizeof(ACL) &&
-					    oacl->AclSize <= old_len - orel->dacl) {
-						dacl = kmemdup(oacl, oacl->AclSize, GFP_KERNEL);
-						if (!dacl) {
-							kfree(old_sd);
-							st = STATUS_NO_MEMORY;
-							goto out_deref;
-						}
-						dacl_len = oacl->AclSize;
-					}
-				}
-			}
+	/* Owner */
+	if (set_owner) {
+		out_ctrl |= new_ctrl & GB_SE_OWNER_DEFAULTED;
+		if (has_new_owner) {
+			fin_owner = new_owner;
+			has_fin_owner = true;
+		}
+	} else {
+		out_ctrl |= old_v.ctrl & GB_SE_OWNER_DEFAULTED;
+		if (old_v.has_owner) {
+			fin_owner = old_v.owner;
+			has_fin_owner = true;
 		}
 	}
-	kfree(old_sd);
 
-	total = 20U;
-	if (has_owner && owner_sid.len >= 8) {
-		owner_off = total;
-		total += owner_sid.len;
-		group_off = owner_off;
+	/* Group */
+	if (set_group) {
+		out_ctrl |= new_ctrl & GB_SE_GROUP_DEFAULTED;
+		if (has_new_group) {
+			fin_group = new_group;
+			has_fin_group = true;
+		}
 	} else {
+		out_ctrl |= old_v.ctrl & GB_SE_GROUP_DEFAULTED;
+		if (old_v.has_group) {
+			fin_group = old_v.group;
+			has_fin_group = true;
+		}
+	}
+
+	/* DACL */
+	if (set_dacl) {
+		out_ctrl |= new_ctrl & (SE_DACL_PRESENT | SE_DACL_DEFAULTED |
+					GB_SE_DACL_AUTO_INHERITED | GB_SE_DACL_PROTECTED);
+		if (sec_info & GB_PROTECTED_DACL_SECURITY_INFORMATION)
+			out_ctrl |= GB_SE_DACL_PROTECTED;
+		else if (sec_info & GB_UNPROTECTED_DACL_SECURITY_INFORMATION)
+			out_ctrl &= (u16)~GB_SE_DACL_PROTECTED;
+		if (new_dacl_present && new_dacl && new_dacl_len >= sizeof(ACL)) {
+			fin_dacl = new_dacl;
+			fin_dacl_len = new_dacl_len;
+		}
+	} else {
+		out_ctrl |= old_v.ctrl & (SE_DACL_PRESENT | SE_DACL_DEFAULTED |
+					  GB_SE_DACL_AUTO_INHERITED | GB_SE_DACL_PROTECTED);
+		if ((old_v.ctrl & SE_DACL_PRESENT) && old_v.dacl && old_v.dacl_len >= sizeof(ACL)) {
+			fin_dacl = old_v.dacl;
+			fin_dacl_len = old_v.dacl_len;
+		}
+	}
+
+	/* SACL / Mandatory Label */
+	if (!set_sacl && !set_label) {
+		out_ctrl |= old_v.ctrl & (GB_SE_SACL_PRESENT | GB_SE_SACL_DEFAULTED |
+					  GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED);
+		if ((old_v.ctrl & GB_SE_SACL_PRESENT) && old_v.sacl &&
+		    old_v.sacl_len >= sizeof(ACL)) {
+			fin_sacl = old_v.sacl;
+			fin_sacl_len = old_v.sacl_len;
+		}
+	} else if (set_sacl && set_label) {
+		out_ctrl |= new_ctrl & (GB_SE_SACL_PRESENT | GB_SE_SACL_DEFAULTED |
+					GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED);
+		if (sec_info & GB_PROTECTED_SACL_SECURITY_INFORMATION)
+			out_ctrl |= GB_SE_SACL_PROTECTED;
+		else if (sec_info & GB_UNPROTECTED_SACL_SECURITY_INFORMATION)
+			out_ctrl &= (u16)~GB_SE_SACL_PROTECTED;
+		if (new_sacl_present && new_sacl && new_sacl_len >= sizeof(ACL)) {
+			fin_sacl = new_sacl;
+			fin_sacl_len = new_sacl_len;
+		}
+	} else {
+		st = gb_se_merge_sacl(old_v.sacl, old_v.sacl_len,
+				      new_sacl_present ? new_sacl : NULL,
+				      new_sacl_present ? new_sacl_len : 0,
+				      set_sacl, set_label,
+				      &merged_sacl, &merged_sacl_len, &merged_sacl_present);
+		if (!NT_SUCCESS(st))
+			goto out_free;
+		if (merged_sacl_present) {
+			out_ctrl |= GB_SE_SACL_PRESENT |
+				    ((old_v.ctrl | new_ctrl) &
+				     (GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED));
+			fin_sacl = merged_sacl;
+			fin_sacl_len = merged_sacl_len;
+		} else if (set_sacl && new_sacl_present && !new_sacl) {
+			out_ctrl |= GB_SE_SACL_PRESENT;
+		}
+		if (sec_info & GB_PROTECTED_SACL_SECURITY_INFORMATION)
+			out_ctrl |= GB_SE_SACL_PROTECTED;
+		else if (sec_info & GB_UNPROTECTED_SACL_SECURITY_INFORMATION)
+			out_ctrl &= (u16)~GB_SE_SACL_PROTECTED;
+	}
+
+	if (has_fin_owner && fin_owner.len >= 8) {
 		owner_off = total;
-		total += sizeof(gb_sid_local_system);
-		group_off = owner_off;
+		total += fin_owner.len;
 	}
-	if (dacl_present && dacl && dacl_len > 0) {
+	if (has_fin_group && fin_group.len >= 8) {
+		group_off = total;
+		total += fin_group.len;
+	}
+	if (fin_dacl && fin_dacl_len >= sizeof(ACL)) {
 		dacl_off = total;
-		total += dacl_len;
+		total += fin_dacl_len;
 	}
+	if (fin_sacl && fin_sacl_len >= sizeof(ACL)) {
+		sacl_off = total;
+		total += fin_sacl_len;
+	}
+
 	packed = kzalloc(total, GFP_KERNEL);
 	if (!packed) {
 		st = STATUS_NO_MEMORY;
@@ -6140,21 +6909,27 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 	}
 	hdr = (struct gb_sd_relative_u *)packed;
 	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
-	hdr->control = SE_SELF_RELATIVE | (dacl_present ? SE_DACL_PRESENT : 0);
+	hdr->control = out_ctrl;
 	hdr->owner = owner_off;
 	hdr->group = group_off;
 	hdr->dacl = dacl_off;
-	if (has_owner && owner_sid.len >= 8)
-		memcpy(packed + owner_off, owner_sid.bytes, owner_sid.len);
-	else
-		memcpy(packed + owner_off, gb_sid_local_system, sizeof(gb_sid_local_system));
-	if (dacl_off && dacl)
-		memcpy(packed + dacl_off, dacl, dacl_len);
+	hdr->sacl = sacl_off;
+	if (owner_off)
+		memcpy(packed + owner_off, fin_owner.bytes, fin_owner.len);
+	if (group_off)
+		memcpy(packed + group_off, fin_group.bytes, fin_group.len);
+	if (dacl_off)
+		memcpy(packed + dacl_off, fin_dacl, fin_dacl_len);
+	if (sacl_off)
+		memcpy(packed + sacl_off, fin_sacl, fin_sacl_len);
 
 	st = gb_ob_set_security_desc(obj, packed, total);
 	kfree(packed);
 out_free:
-	kfree(dacl);
+	kfree(merged_sacl);
+	kfree(old_sd);
+	kfree(new_dacl);
+	kfree(new_sacl);
 out_deref:
 	if (deref)
 		gb_ob_dereference(obj);

@@ -278,14 +278,51 @@ static NTSTATUS NTAPI w32_ZwGetNextProcess(HANDLE proc_h, ACCESS_MASK access,
 					   ULONG handle_attrs, ULONG flags,
 					   PHANDLE new_proc_h)
 {
-	if (new_proc_h)
-		*new_proc_h = NULL;
-	return STATUS_NO_MORE_ENTRIES;
+	PVOID prev_obj = NULL;
+	PEPROCESS next;
+	NTSTATUS st;
+
+	(void)flags;
+	if (!new_proc_h)
+		return STATUS_INVALID_PARAMETER;
+	*new_proc_h = NULL;
+	if (proc_h) {
+		st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &prev_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+	next = gb_ps_next_process((PEPROCESS)prev_obj);
+	if (prev_obj)
+		gb_ob_dereference(prev_obj);
+	if (!next)
+		return STATUS_NO_MORE_ENTRIES;
+	st = gb_ob_create_handle(next, access ? access : 0x001FFFFFU,
+				 (handle_attrs & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE,
+				 new_proc_h);
+	gb_ps_dereference(next);
+	return st;
 }
 
 static NTSTATUS NTAPI w32_ZwImpersonateAnonymousToken(HANDLE thread_h)
 {
-	return STATUS_SUCCESS;
+	PVOID ref_thr = NULL;
+	PETHREAD thr;
+	NTSTATUS st;
+
+	if (thread_h == (HANDLE)(LONG_PTR)-2) {
+		thr = gb_ps_current_thread();
+		if (!thr)
+			return STATUS_INVALID_HANDLE;
+	} else {
+		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &ref_thr, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		thr = (PETHREAD)ref_thr;
+	}
+	st = gb_se_impersonate_anonymous_kernel(thr, GB_SEC_IMPERSONATION);
+	if (ref_thr)
+		gb_ob_dereference(ref_thr);
+	return st;
 }
 
 static NTSTATUS NTAPI w32_ZwNotifyChangeKey(HANDLE key_h, HANDLE event_h, PVOID apc_rtn,
@@ -304,18 +341,30 @@ static NTSTATUS NTAPI w32_ZwOpenThreadTokenEx(HANDLE thread_h, ACCESS_MASK acces
 					      BOOLEAN open_as_self, ULONG handle_attrs,
 					      PHANDLE token_h)
 {
-	PETHREAD thr = gb_ps_current_thread();
+	PVOID ref_thr = NULL;
+	PETHREAD thr;
 	PVOID tok;
 	BOOLEAN coo = 0, eff = 0;
 	u32 lvl = 0;
 	NTSTATUS st;
 
+	(void)open_as_self;
 	if (!token_h)
 		return STATUS_INVALID_PARAMETER;
 	*token_h = NULL;
-	if (!thr)
-		return STATUS_NO_TOKEN;
+	if (thread_h == (HANDLE)(LONG_PTR)-2) {
+		thr = gb_ps_current_thread();
+		if (!thr)
+			return STATUS_NO_TOKEN;
+	} else {
+		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &ref_thr, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		thr = (PETHREAD)ref_thr;
+	}
 	tok = gb_se_reference_impersonation_token(thr, &coo, &eff, &lvl);
+	if (ref_thr)
+		gb_ob_dereference(ref_thr);
 	if (!tok)
 		return STATUS_NO_TOKEN;
 	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,

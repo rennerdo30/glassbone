@@ -18,6 +18,7 @@
 #include "glassbone_uapi.h"
 
 #define STATUS_SUCCESS                0
+#define STATUS_NO_MORE_ENTRIES        ((int32_t)0x8000001A)
 #define STATUS_UNSUCCESSFUL           ((int32_t)0xC0000001)
 #define STATUS_INVALID_HANDLE         ((int32_t)0xC0000008)
 #define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
@@ -35,11 +36,21 @@
 #define ETW_FLUSH_LOGGER              5
 #define ETW_ACTIVITY_ID_CREATE        12
 #define ETW_REGISTER_GUIDS            15
+#define ETW_RECEIVE_NOTIFICATIONS     16
 #define ETW_SEND_DATA_BLOCK           17
+#define ETW_SEND_REPLY_DATA_BLOCK     18
+#define ETW_RECV_REPLY_DATA_BLOCK     19
+#define ETW_ENUM_TRACE_GUID_LIST      21
+#define ETW_REFERENCE_TIME            25
+#define ETW_TRACK_BINARY              26
 #define ETW_ADD_NOTIFICATION_EVENT    27
 #define ETW_SET_PROVIDER_TRAITS       30
 #define ETW_USE_DESCRIPTOR_TYPE       31
+#define ETW_ENUM_TRACE_GROUP_LIST     32
+#define ETW_GET_TRACE_GROUP_INFO      33
 #define ETW_MAX_LOGGERS               42
+#define ETW_MAX_PMC_COUNTER           43
+#define ETW_GET_PMC_SESSIONS          46
 #define ETW_UNREGISTER_REG            47
 #define WLI_SIZE                      0xb0
 #define TRAITS_INPUT                  0x18
@@ -371,6 +382,141 @@ int main(void)
 		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
 				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
 		      "SendDataBlock(17) returns WMI_INSTANCE_NOT_FOUND after provider close");
+
+		/* EtwNotificationTypeUpdateEnable (4) succeeds even before provider registers */
+		{
+			uint8_t en_in[128];
+
+			memset(en_in, 0, sizeof(en_in));
+			*(uint32_t *)(en_in + 0x00) = 4U; /* EtwNotificationTypeUpdateEnable */
+			*(uint32_t *)(en_in + 0x04) = sizeof(en_in);
+			memcpy(en_in + 0x28, target_guid, 16);
+			st = trace_control(ETW_SEND_DATA_BLOCK, en_in, sizeof(en_in),
+					   sdb_out, sizeof(sdb_out), &ret);
+			check(st == STATUS_SUCCESS && ret == 72U &&
+			      *(uint32_t *)(sdb_out + 0x14) == 0U,
+			      "SendDataBlock(17) UpdateEnable(4) succeeds with 0 registered providers");
+		}
+	}
+
+	/* EtwReceiveNotificationsCode (16), EtwEnumTraceGuidList (21), EtwReferenceTimeCode (25) */
+	{
+		uint8_t out_buf[256];
+		uint32_t dummy = 0;
+
+		ret = 0x55U;
+		check(trace_control(ETW_RECEIVE_NOTIFICATIONS, NULL, 0, out_buf, sizeof(out_buf),
+				    &ret) == STATUS_NO_MORE_ENTRIES && ret == 0U,
+		      "ReceiveNotifications(16) returns STATUS_NO_MORE_ENTRIES when idle");
+		check(trace_control(ETW_RECEIVE_NOTIFICATIONS, &dummy, 4, out_buf, sizeof(out_buf),
+				    &ret) == STATUS_INVALID_PARAMETER,
+		      "ReceiveNotifications(16) rejects non-zero input length");
+
+		/* EtwEnumTraceGuidList (21): lists deduplicated 16B registered provider GUIDs */
+		{
+			static const uint8_t list_guid[16] = {
+				0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+				0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x21, 0x21
+			};
+			uint8_t rbuf[REG_BUFFER];
+			uint64_t rh = 0;
+			int found = 0;
+
+			memset(rbuf, 0, sizeof(rbuf));
+			memcpy(rbuf, list_guid, 16);
+			*(uint32_t *)(rbuf + 0x10) = REG_TYPE_EVENT;
+			st = trace_control(ETW_REGISTER_GUIDS, rbuf, sizeof(rbuf),
+					   rbuf, sizeof(rbuf), &ret);
+			rh = *(uint64_t *)(rbuf + REG_HANDLE);
+			check(st == STATUS_SUCCESS && rh != 0,
+			      "RegisterGuids for EnumTraceGuidList(21)");
+
+			st = trace_control(ETW_ENUM_TRACE_GUID_LIST, NULL, 0, NULL, 0, &ret);
+			check(st == STATUS_BUFFER_TOO_SMALL && ret >= 16U && (ret % 16U) == 0U,
+			      "EnumTraceGuidList(21) reports required 16B-aligned size");
+
+			st = trace_control(ETW_ENUM_TRACE_GUID_LIST, NULL, 0, out_buf,
+					   sizeof(out_buf), &ret);
+			if (st == STATUS_SUCCESS) {
+				for (uint32_t off = 0; off + 16U <= ret; off += 16U) {
+					if (memcmp(out_buf + off, list_guid, 16) == 0)
+						found = 1;
+				}
+			}
+			check(st == STATUS_SUCCESS && found,
+			      "EnumTraceGuidList(21) returns registered provider GUID");
+			if (rh)
+				close_handle(rh);
+		}
+
+		/* EtwReferenceTimeCode (25): validates sizes and returns 16B clock for active logger */
+		{
+			uint32_t bad_id = 0;
+			int64_t clk[2] = { 0, 0 };
+			uint8_t wli[WLI_SIZE + 64];
+			uint16_t lname[] = { 'G', 'b', 'R', 'e', 'f', 'T', 'i', 'm', 'e', 0 };
+			struct ustr lu = { sizeof(lname) - 2, sizeof(lname), 0, lname };
+			uint32_t lid = 0;
+
+			check(trace_control(ETW_REFERENCE_TIME, &bad_id, 4, clk, sizeof(clk),
+					    &ret) == STATUS_WMI_ITEMID_NOT_FOUND,
+			      "ReferenceTime(25) returns WMI_ITEMID_NOT_FOUND for logger 0");
+			check(trace_control(ETW_REFERENCE_TIME, &bad_id, 4, clk, 8, &ret) ==
+			      STATUS_INVALID_PARAMETER,
+			      "ReferenceTime(25) rejects non-16B output buffer");
+
+			memset(wli, 0, sizeof(wli));
+			*(uint32_t *)(wli + 0x00) = sizeof(wli);
+			memcpy(wli + 0x90, &lu, sizeof(lu));
+			st = trace_control(ETW_START_LOGGER, wli, sizeof(wli), wli, sizeof(wli),
+					   &ret);
+			lid = (uint32_t)(*(uint64_t *)(wli + 0x08) & 0xffffU);
+			if (st == STATUS_SUCCESS && lid > 0) {
+				st = trace_control(ETW_REFERENCE_TIME, &lid, 4, clk, sizeof(clk),
+						   &ret);
+				check(st == STATUS_SUCCESS && ret == 16U &&
+				      clk[0] > 0 && clk[1] > 0,
+				      "ReferenceTime(25) returns non-zero StartTime & PerfClock");
+				(void)trace_control(ETW_STOP_LOGGER, wli, sizeof(wli),
+						    wli, sizeof(wli), &ret);
+			} else {
+				check(0, "StartLogger for ReferenceTime(25) test");
+			}
+		}
+
+		/* SendReply(18), RecvReply(19), TrackBinary(26), GroupList(32), GroupInfo(33),
+		 * MaxPmcCounter(43), GetPmcSessions(46) */
+		{
+			uint8_t r72[72];
+			uint64_t bad_h = 0;
+			uint8_t g16[16] = { 1, 2, 3, 4 };
+			uint32_t pmc = 0x55U;
+
+			memset(r72, 0, sizeof(r72));
+			*(uint32_t *)(r72 + 0) = 3U;
+			*(uint32_t *)(r72 + 4) = sizeof(r72);
+			check(trace_control(ETW_SEND_REPLY_DATA_BLOCK, r72, sizeof(r72), NULL, 0,
+					    &ret) == STATUS_INVALID_HANDLE,
+			      "SendReplyDataBlock(18) returns STATUS_INVALID_HANDLE for unknown reply");
+			check(trace_control(ETW_RECV_REPLY_DATA_BLOCK, &bad_h, sizeof(bad_h),
+					    out_buf, sizeof(out_buf), &ret) == STATUS_INVALID_HANDLE,
+			      "RecvReplyDataBlock(19) returns STATUS_INVALID_HANDLE for bad handle");
+			check(trace_control(ETW_TRACK_BINARY, &bad_h, sizeof(bad_h), NULL, 0,
+					    &ret) == STATUS_INVALID_HANDLE,
+			      "TrackBinary(26) rejects invalid handle");
+			check(trace_control(ETW_ENUM_TRACE_GROUP_LIST, NULL, 0, out_buf,
+					    sizeof(out_buf), &ret) == STATUS_SUCCESS && ret == 0U,
+			      "EnumTraceGroupList(32) returns empty group list cleanly");
+			check(trace_control(ETW_GET_TRACE_GROUP_INFO, g16, sizeof(g16), out_buf,
+					    sizeof(out_buf), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
+			      "GetTraceGroupInfo(33) returns WMI_INSTANCE_NOT_FOUND for unknown group");
+			check(trace_control(ETW_MAX_PMC_COUNTER, NULL, 0, &pmc, sizeof(pmc),
+					    &ret) == STATUS_SUCCESS && ret == 4U && pmc == 0U,
+			      "MaxPmcCounter(43) returns 0 cleanly");
+			check(trace_control(ETW_GET_PMC_SESSIONS, NULL, 0, out_buf,
+					    sizeof(out_buf), &ret) == STATUS_SUCCESS && ret == 0U,
+			      "GetPmcSessions(46) returns 0 sessions cleanly");
+		}
 	}
 
 	close_handle(event.handle);

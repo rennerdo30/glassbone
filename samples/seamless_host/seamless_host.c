@@ -293,7 +293,18 @@ static void handle_command(GbWmHeader *hdr, uint8_t *cap_buf) {
                 if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
                 SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
-                result = SetForegroundWindow(hwnd) ? 1 : 0;
+                if (SetForegroundWindow(hwnd)) {
+                    result = 1;
+                } else {
+                    HWND fg = GetForegroundWindow();
+                    DWORD cur_tid = GetCurrentThreadId();
+                    DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+                    if (fg_tid && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, TRUE)) {
+                        BringWindowToTop(hwnd);
+                        result = SetForegroundWindow(hwnd) ? 1 : 0;
+                        AttachThreadInput(cur_tid, fg_tid, FALSE);
+                    }
+                }
             }
             break;
         case GB_WM_CMD_RESIZE:

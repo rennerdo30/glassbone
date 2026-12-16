@@ -2450,6 +2450,35 @@ static const struct gb_object_type_initializer gb_ob_session_init = {
 	.ValidAccessMask = 0x001F0003U,
 };
 
+static NTSTATUS gb_ob_apply_boot_dir_sd(struct gb_ob_object *dir_obj,
+					enum gb_se_boot_dir_sd kind, u32 session_id)
+{
+	u8 *sd;
+	u32 sd_len = 0;
+	NTSTATUS st;
+
+	sd = gb_se_build_boot_dir_sd(kind, session_id, &sd_len);
+	if (!sd)
+		return STATUS_NO_MEMORY;
+	st = gb_ob_set_security_desc(dir_obj->body, sd, sd_len);
+	kfree(sd);
+	return st;
+}
+
+static NTSTATUS gb_ob_make_dir_sd(const WCHAR *path, enum gb_se_boot_dir_sd kind,
+				  u32 session_id)
+{
+	struct gb_ob_object *dir_obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_make_dir(path, &dir_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_apply_boot_dir_sd(dir_obj, kind, session_id);
+	gb_ob_dereference(dir_obj->body);
+	return st;
+}
+
 static NTSTATUS gb_ob_make_dir_or_ok(const WCHAR *path)
 {
 	NTSTATUS st = gb_ob_make_dir(path, NULL);
@@ -2488,7 +2517,16 @@ static void gb_ob_ensure_session_dirs(u32 session_id)
 
 	snprintf(a1, sizeof(a1), "\\Sessions\\%u\\BaseNamedObjects", session_id);
 	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
-	(void)gb_ob_make_dir_or_ok(w1);
+	{
+		struct gb_ob_object *bno_dir = NULL;
+		NTSTATUS bst = gb_ob_make_dir(w1, &bno_dir);
+
+		if (NT_SUCCESS(bst) && bno_dir) {
+			(void)gb_ob_apply_boot_dir_sd(bno_dir, GB_SE_BOOT_DIR_SESSION_BNO,
+						      session_id);
+			gb_ob_dereference(bno_dir->body);
+		}
+	}
 
 	snprintf(a1, sizeof(a1), "\\Sessions\\%u\\AppContainerNamedObjects", session_id);
 	gb_ob_ascii_to_w(a1, w1, ARRAY_SIZE(w1));
@@ -2656,16 +2694,33 @@ static void gb_ob_dir_delete(PVOID object)
 
 int gb_ob_init(void)
 {
-	static const WCHAR *const dirs[] = {
-		L"\\Device", L"\\Driver", L"\\DriverStore", L"\\DriverStore\\Nodes",
-		L"\\FileSystem", L"\\GLOBAL??", L"\\KernelObjects",
-		L"\\Callback", L"\\Security", L"\\ArcName", L"\\RPC Control",
-		L"\\PrivateNamespaces",
-		L"\\Sessions", L"\\Sessions\\0",
-		L"\\Sessions\\0\\AppContainerNamedObjects",
-		L"\\Sessions\\1", L"\\Sessions\\1\\BaseNamedObjects",
-		L"\\Sessions\\1\\AppContainerNamedObjects", L"\\Sessions\\BNOLINKS",
-		L"\\BaseNamedObjects", L"\\UMDFCommunicationPorts",
+	static const struct {
+		const WCHAR *path;
+		bool has_sd;
+		enum gb_se_boot_dir_sd sd_kind;
+		u32 session_id;
+	} dirs[] = {
+		{ L"\\Device", true, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Driver", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\DriverStore", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\DriverStore\\Nodes", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\FileSystem", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\GLOBAL??", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\KernelObjects", true, GB_SE_BOOT_DIR_KERNEL_OBJECTS, 0 },
+		{ L"\\Callback", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Security", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\ArcName", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\RPC Control", true, GB_SE_BOOT_DIR_RPC_CONTROL, 0 },
+		{ L"\\PrivateNamespaces", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions\\0", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions\\0\\AppContainerNamedObjects", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions\\1", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions\\1\\BaseNamedObjects", true, GB_SE_BOOT_DIR_SESSION_BNO, 1 },
+		{ L"\\Sessions\\1\\AppContainerNamedObjects", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions\\BNOLINKS", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\BaseNamedObjects", true, GB_SE_BOOT_DIR_BNO, 0 },
+		{ L"\\UMDFCommunicationPorts", false, GB_SE_BOOT_DIR_ROOT, 0 },
 	};
 	struct gb_ob_native_procs dir_procs = {
 		.close_proc = gb_ob_dir_close,
@@ -2696,6 +2751,8 @@ int gb_ob_init(void)
 	root->inserted = true;
 	root->header[GB_OB_HEADER_FLAGS] = GB_OB_FLAG_KERNEL_OBJECT | GB_OB_FLAG_PERMANENT;
 	gb_ob_root = root;
+	if (!NT_SUCCESS(gb_ob_apply_boot_dir_sd(root, GB_SE_BOOT_DIR_ROOT, 0)))
+		goto nomem;
 
 	if (gb_ob_make_dir(L"\\ObjectTypes", &gb_ob_types_dir))
 		goto nomem;
@@ -2709,9 +2766,13 @@ int gb_ob_init(void)
 		if (gb_ob_link_name(t, gb_ob_types_dir, gb_ob_types[i].name, n))
 			goto nomem;
 	}
-	for (i = 0; i < ARRAY_SIZE(dirs); i++)
-		if (gb_ob_make_dir(dirs[i], NULL))
+	for (i = 0; i < ARRAY_SIZE(dirs); i++) {
+		NTSTATUS dst = dirs[i].has_sd ?
+			gb_ob_make_dir_sd(dirs[i].path, dirs[i].sd_kind, dirs[i].session_id) :
+			gb_ob_make_dir(dirs[i].path, NULL);
+		if (dst)
 			goto nomem;
+	}
 	if (gb_ob_make_link(L"\\??", L"\\GLOBAL??") ||
 	    gb_ob_make_link(L"\\DosDevices", L"\\??") ||
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||

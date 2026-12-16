@@ -33,6 +33,7 @@
 
 #define STATUS_SUCCESS              0
 #define STATUS_ACCESS_VIOLATION     ((int32_t)0xC0000005)
+#define STATUS_INVALID_HANDLE       ((int32_t)0xC0000008)
 #define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
@@ -2892,6 +2893,590 @@ int main(void)
 			close_handle(gcomm1);
 		if (glisten)
 			close_handle(glisten);
+	}
+
+	/* Verify LPC_NO_IMPERSONATE (0x4000) preservation & impersonation denial,
+	 * ALPC_ATTR_SECURITY zero/bogus context handle -> STATUS_INVALID_HANDLE,
+	 * and cross-port (comm -> listen same inbox) security context on reply. */
+	{
+		uint16_t nbuf[64];
+		char nstr[64];
+		struct ustr nus;
+		struct oattr noa;
+		uint64_t nlisten = 0, ncomm = 0;
+		int32_t s_imp = svc_lookup("NtAlpcImpersonateClientOfPort");
+		int32_t s_create_sec = svc_lookup("NtAlpcCreateSecurityContext");
+		int32_t s_del_sec = svc_lookup("NtAlpcDeleteSecurityContext");
+		struct {
+			uint32_t flags;
+			uint32_t qos_len;
+			uint32_t qos_imp;
+			uint8_t  qos_trk;
+			uint8_t  qos_eff;
+			uint16_t qos_pad;
+			uint64_t max_msg_len;
+			uint64_t mem_bw, max_pool, max_sec, max_view, max_total_sec;
+			uint32_t dup_types, reserved;
+		} npa;
+		pid_t npid;
+
+		snprintf(nstr, sizeof(nstr), "\\RPC Control\\gb_alpc_noimp_%d", getpid());
+		make_ustr(&nus, nbuf, nstr);
+		memset(&noa, 0, sizeof(noa));
+		noa.length = sizeof(noa);
+		noa.name = PTR(&nus);
+		memset(&npa, 0, sizeof(npa));
+		npa.flags = 0x10000U;
+		npa.qos_len = 12;
+		npa.qos_imp = 2;
+		npa.max_msg_len = 256;
+		{
+			uint64_t ca[11] = { PTR(&nlisten), PTR(&noa), PTR(&npa) };
+			CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && nlisten != 0,
+			      "create ALPC port for LPC_NO_IMPERSONATE & sec-attr tests");
+		}
+		npid = fork();
+		if (npid == 0) {
+			uint64_t cp = 0;
+			uint8_t mbuf[128], rbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t rlen = sizeof(rbuf);
+			struct {
+				uint32_t length, level;
+				uint8_t tracking, effective_only;
+				uint16_t pad;
+			} sq = { 12, 2, 0, 0, 0 };
+			struct {
+				uint32_t flags, pad;
+				uint64_t qos_ptr, ctx_handle;
+			} sa = { 0, 0, PTR(&sq), 0 };
+			struct {
+				uint32_t allocated, valid;
+				uint32_t sec_flags, sec_pad;
+				uint64_t sec_qos_ptr, sec_ctx;
+			} ma;
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(70);
+			g_fd = cfd;
+			{
+				uint64_t cna[11] = { PTR(&cp), PTR(&nus), 0, PTR(&npa),
+						     0, 0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cp)
+					_exit(71);
+			}
+			/* Zero and bogus ALPC_ATTR_SECURITY context handles must fail STATUS_INVALID_HANDLE */
+			memset(&ma, 0, sizeof(ma));
+			ma.allocated = 0x80000000U;
+			ma.valid = 0x80000000U;
+			ma.sec_ctx = 0;
+			memset(mbuf, 0, sizeof(mbuf));
+			m->data_len = 4; m->total_len = sizeof(*m) + 4;
+			memcpy(mbuf + sizeof(*m), "BAD0", 4);
+			{
+				uint64_t swa[11] = { cp, ALPC_MSGFLG_SYNC_REQUEST,
+						     PTR(mbuf), PTR(&ma),
+						     PTR(rbuf), PTR(&rlen), 0, 0 };
+				if (svc_call11(s_swr, swa) != STATUS_INVALID_HANDLE)
+					_exit(72);
+				ma.sec_ctx = 0x123456ULL;
+				if (svc_call11(s_swr, swa) != STATUS_INVALID_HANDLE)
+					_exit(73);
+			}
+			/* Create valid security context, then send with LPC_NO_IMPERSONATE (0x4000) */
+			{
+				uint64_t csa[11] = { cp, 0, PTR(&sa) };
+				if (svc_call11(s_create_sec, csa) != STATUS_SUCCESS || !sa.ctx_handle)
+					_exit(74);
+			}
+			ma.sec_ctx = sa.ctx_handle;
+			memset(mbuf, 0, sizeof(mbuf));
+			m->data_len = 4; m->total_len = sizeof(*m) + 4;
+			m->type = 0x4001; /* LPC_REQUEST | LPC_NO_IMPERSONATE */
+			memcpy(mbuf + sizeof(*m), "NIMP", 4);
+			rlen = sizeof(rbuf);
+			{
+				uint64_t swa[11] = { cp, ALPC_MSGFLG_SYNC_REQUEST,
+						     PTR(mbuf), PTR(&ma),
+						     PTR(rbuf), PTR(&rlen), 0, 0 };
+				if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+					_exit(75);
+			}
+			{
+				uint64_t dsa[11] = { cp, 0, sa.ctx_handle };
+				svc_call11(s_del_sec, dsa);
+			}
+			close_handle(cp);
+			close(g_fd);
+			_exit(0);
+		}
+		if (npid > 0) {
+			uint8_t mbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			struct {
+				uint32_t allocated, valid;
+				uint64_t token_id, auth_id, modified_id;
+			} rattr;
+			uint64_t ra[11] = { nlisten, 0, 0, 0, PTR(mbuf), PTR(&mlen),
+					    PTR(&rattr), PTR(&to) };
+
+			memset(&rattr, 0, sizeof(rattr));
+			rattr.allocated = ALPC_ATTR_TOKEN;
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "noimp test received connection request");
+			{
+				uint64_t aa[11] = { PTR(&ncomm), nlisten, 0, 0, 0, 0,
+						    PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && ncomm != 0,
+				      "noimp test accepted connection");
+			}
+			mlen = sizeof(mbuf);
+			memset(&rattr, 0, sizeof(rattr));
+			rattr.allocated = ALPC_ATTR_TOKEN;
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS &&
+			      memcmp(mbuf + sizeof(*m), "NIMP", 4) == 0,
+			      "noimp test received NIMP request");
+			CHECK((m->type & 0x4000U) != 0,
+			      "LPC_NO_IMPERSONATE (0x4000) preserved in delivered PORT_MESSAGE.Type");
+			CHECK((rattr.valid & ALPC_ATTR_TOKEN) != 0 && rattr.token_id != 0,
+			      "ALPC_ATTR_TOKEN delivered with non-zero TokenId under LPC_NO_IMPERSONATE");
+			{
+				uint64_t ia[11] = { ncomm, PTR(mbuf), 0 };
+				CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+				      "LPC_NO_IMPERSONATE denies NtAlpcImpersonateClientOfPort flags=0");
+				ia[2] = 1;
+				CHECK(svc_call11(s_imp, ia) == STATUS_ACCESS_DENIED,
+				      "LPC_NO_IMPERSONATE denies NtAlpcImpersonateClientOfPort flags=1");
+			}
+			/* Create security context on comm port (ncomm) and reply via listen port (nlisten) */
+			{
+				struct {
+					uint32_t length, level;
+					uint8_t tracking, effective_only;
+					uint16_t pad;
+				} sq = { 12, 2, 0, 0, 0 };
+				struct {
+					uint32_t flags, pad;
+					uint64_t qos_ptr, ctx_handle;
+				} sa = { 0, 0, PTR(&sq), 0 };
+				struct {
+					uint32_t allocated, valid;
+					uint32_t sec_flags, sec_pad;
+					uint64_t sec_qos_ptr, sec_ctx;
+				} ma;
+				uint64_t csa[11] = { ncomm, 0, PTR(&sa) };
+
+				CHECK(svc_call11(s_create_sec, csa) == STATUS_SUCCESS &&
+				      sa.ctx_handle != 0,
+				      "NtAlpcCreateSecurityContext on server comm port succeeds");
+				memset(&ma, 0, sizeof(ma));
+				ma.allocated = 0x80000000U;
+				ma.valid = 0x80000000U;
+				ma.sec_ctx = sa.ctx_handle;
+				{
+					uint64_t repa[11] = { nlisten, 0, PTR(mbuf), PTR(&ma),
+							      0, 0, 0, 0 };
+					CHECK(svc_call11(s_swr, repa) == STATUS_SUCCESS,
+					      "reply on listen port accepts comm-port security context");
+				}
+				{
+					uint64_t dsa[11] = { ncomm, 0, sa.ctx_handle };
+					svc_call11(s_del_sec, dsa);
+				}
+			}
+			int nwst = 0;
+			waitpid(npid, &nwst, 0);
+			CHECK(WIFEXITED(nwst) && WEXITSTATUS(nwst) == 0,
+			      "LPC_NO_IMPERSONATE & invalid sec-attr client exited cleanly");
+		}
+		if (ncomm)
+			close_handle(ncomm);
+		if (nlisten)
+			close_handle(nlisten);
+	}
+
+	/*
+	 * 27. SecurityQos.Length == 0 in ALPC_PORT_ATTRIBUTES (smss.exe pattern)
+	 *     and ALPC_CREATE_SECURITY_CONTEXT sentinel (-2) inline per-message QoS
+	 *     (msrpc.sys pattern), both empirically verified on Windows 11 x64.
+	 */
+	{
+		uint16_t qbuf[64];
+		char qstr[64];
+		struct ustr qname;
+		struct oattr qoa;
+		uint64_t qlisten = 0, qcomm = 0;
+		int32_t s_imp = svc_lookup("NtAlpcImpersonateClientOfPort");
+
+		snprintf(qstr, sizeof(qstr), "\\RPC Control\\gb_alpc_qlen_inline_%d", getpid());
+		make_ustr(&qname, qbuf, qstr);
+		memset(&qoa, 0, sizeof(qoa));
+		qoa.length = sizeof(qoa);
+		qoa.name = PTR(&qname);
+		{
+			struct {
+				uint32_t flags;
+				uint32_t qos_len, qos_imp;
+				uint8_t qos_ctx, qos_eff;
+				uint16_t qos_pad;
+				uint64_t max_msg, mem_bw, max_pool, max_sec, max_view, max_tot;
+				uint32_t dup_types, resv;
+			} spa;
+			uint64_t ca[11] = { PTR(&qlisten), PTR(&qoa), PTR(&spa) };
+
+			memset(&spa, 0, sizeof(spa));
+			spa.flags = 0x10000U;
+			spa.max_msg = 256;
+			CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && qlisten != 0,
+			      "qlen/inline test listen port created");
+		}
+		pid_t qpid = fork();
+		if (qpid == 0) {
+			alarm(10);
+			close(g_fd);
+			g_fd = open("/dev/glassbone", O_RDWR);
+			if (g_fd < 0)
+				_exit(70);
+			int ok = 1;
+			/* Connect #1: qos_len = 0, qos_imp = 2, ALPC_PORFLG_ALLOW_IMPERSONATION */
+			struct {
+				uint32_t flags;
+				uint32_t qos_len, qos_imp;
+				uint8_t qos_ctx, qos_eff;
+				uint16_t qos_pad;
+				uint64_t max_msg, mem_bw, max_pool, max_sec, max_view, max_tot;
+				uint32_t dup_types, resv;
+			} cpa;
+			uint64_t c1 = 0, c2 = 0;
+
+			memset(&cpa, 0, sizeof(cpa));
+			cpa.flags = 0x10000U;
+			cpa.qos_len = 0;
+			cpa.qos_imp = 2;
+			cpa.qos_ctx = 1;
+			cpa.max_msg = 256;
+			{
+				uint64_t ca[11] = { PTR(&c1), PTR(&qname), 0, PTR(&cpa), 0x20000,
+						    0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !c1)
+					ok = 0;
+			}
+			if (ok) {
+				uint8_t sb[128], rb[128];
+				struct port_msg *sm = (struct port_msg *)sb;
+				uint64_t rlen = sizeof(rb);
+
+				memset(sb, 0, sizeof(sb));
+				sm->data_len = 4;
+				sm->total_len = sizeof(*sm) + 4;
+				memcpy(sb + sizeof(*sm), "QL0!", 4);
+				{
+					uint64_t sa[11] = { c1, 0x20000, PTR(sb), 0, PTR(rb),
+							    PTR(&rlen), 0, 0 };
+					if (svc_call11(s_swr, sa) != STATUS_SUCCESS)
+						ok = 0;
+				}
+			}
+			if (c1)
+				close_handle(c1);
+
+			/* Connect #2: no ALLOW_IMPERSONATION, test ContextHandle == -2 */
+			memset(&cpa, 0, sizeof(cpa));
+			cpa.flags = 0;
+			cpa.qos_len = 12;
+			cpa.qos_imp = 0;
+			cpa.qos_ctx = 1;
+			cpa.max_msg = 256;
+			{
+				uint64_t ca[11] = { PTR(&c2), PTR(&qname), 0, PTR(&cpa), 0x20000,
+						    0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !c2)
+					ok = 0;
+			}
+			if (ok) {
+				uint8_t sb[128], rb[128];
+				struct port_msg *sm = (struct port_msg *)sb;
+				struct {
+					uint32_t length, level;
+					uint8_t tracking, effective_only;
+					uint16_t pad;
+				} sq = { 12, 2, 1, 0, 0 };
+				struct {
+					uint32_t allocated, valid;
+					uint32_t sec_flags, sec_pad;
+					uint64_t sec_qos_ptr, sec_ctx;
+				} ma;
+				uint64_t rlen = sizeof(rb);
+
+				/* -2 with ALPC_SECFLG_RELEASE_HANDLE (0x10000) -> STATUS_INVALID_HANDLE */
+				memset(sb, 0, sizeof(sb));
+				sm->data_len = 4;
+				sm->total_len = sizeof(*sm) + 4;
+				memcpy(sb + sizeof(*sm), "BAD2", 4);
+				memset(&ma, 0, sizeof(ma));
+				ma.allocated = 0x80000000U;
+				ma.valid = 0x80000000U;
+				ma.sec_flags = 0x10000U;
+				ma.sec_qos_ptr = PTR(&sq);
+				ma.sec_ctx = (uint64_t)-2LL;
+				{
+					uint64_t sa[11] = { c2, 0x20000, PTR(sb), PTR(&ma),
+							    PTR(rb), PTR(&rlen), 0, 0 };
+					if (svc_call11(s_swr, sa) != STATUS_INVALID_HANDLE)
+						ok = 0;
+				}
+
+				/* -2 with pQoS -> succeeds with SecurityImpersonation */
+				ma.sec_flags = 0;
+				memcpy(sb + sizeof(*sm), "INL2", 4);
+				rlen = sizeof(rb);
+				{
+					uint64_t sa[11] = { c2, 0x20000, PTR(sb), PTR(&ma),
+							    PTR(rb), PTR(&rlen), 0, 0 };
+					if (svc_call11(s_swr, sa) != STATUS_SUCCESS)
+						ok = 0;
+				}
+			}
+			if (c2)
+				close_handle(c2);
+			_exit(ok ? 0 : 1);
+		}
+		if (qpid > 0) {
+			uint8_t mbuf[256];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { qlisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+			uint64_t tok = 0, zero_h = 0;
+
+			/* Connection #1: qos_len = 0, qos_imp = 2 */
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "qlen=0 test received connect #1");
+			{
+				uint64_t aa[11] = { PTR(&qcomm), qlisten, 0, 0, 0, 0, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && qcomm != 0,
+				      "qlen=0 test accepted connect #1");
+			}
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS &&
+			      memcmp(mbuf + sizeof(*m), "QL0!", 4) == 0,
+			      "qlen=0 test received QL0! request");
+			{
+				uint64_t ia[11] = { qcomm, PTR(mbuf), 0 };
+				uint64_t oa_tt[11] = { (uint64_t)-2LL, 8, 1, PTR(&tok) };
+				uint64_t st_rev[11] = { (uint64_t)-2LL, 5, PTR(&zero_h), 8 };
+
+				CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+				      "qlen=0 with qlvl=2 allows NtAlpcImpersonateClientOfPort");
+				CHECK(svc_call11(s_open_ttok, oa_tt) == STATUS_SUCCESS && tok != 0,
+				      "qlen=0 with qlvl=2 impersonates real token (not anonymous)");
+				if (tok) {
+					close_handle(tok);
+					tok = 0;
+				}
+				svc_call11(s_set_thrd, st_rev);
+			}
+			{
+				uint64_t repa[11] = { qcomm, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+				svc_call11(s_swr, repa);
+			}
+			close_handle(qcomm);
+			qcomm = 0;
+
+			/* Connection #2: ContextHandle == -2 inline pQoS */
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "ctx=-2 test received connect #2");
+			{
+				uint64_t aa[11] = { PTR(&qcomm), qlisten, 0, 0, 0, 0, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && qcomm != 0,
+				      "ctx=-2 test accepted connect #2");
+			}
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS &&
+			      memcmp(mbuf + sizeof(*m), "INL2", 4) == 0,
+			      "ctx=-2 test received INL2 request");
+			{
+				uint64_t ia[11] = { qcomm, PTR(mbuf), 0 };
+				uint64_t oa_tt[11] = { (uint64_t)-2LL, 8, 1, PTR(&tok) };
+				uint64_t st_rev[11] = { (uint64_t)-2LL, 5, PTR(&zero_h), 8 };
+
+				CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+				      "ctx=-2 with pQoS overrides port without ALLOW_IMPERSONATION");
+				CHECK(svc_call11(s_open_ttok, oa_tt) == STATUS_SUCCESS && tok != 0,
+				      "ctx=-2 with pQoS impersonates real token");
+				if (tok) {
+					close_handle(tok);
+					tok = 0;
+				}
+				svc_call11(s_set_thrd, st_rev);
+			}
+			{
+				uint64_t repa[11] = { qcomm, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+				svc_call11(s_swr, repa);
+			}
+			int qwst = 0;
+			waitpid(qpid, &qwst, 0);
+			CHECK(WIFEXITED(qwst) && WEXITSTATUS(qwst) == 0,
+			      "qlen=0 & ctx=-2 inline security client exited cleanly");
+		}
+		if (qcomm)
+			close_handle(qcomm);
+		if (qlisten)
+			close_handle(qlisten);
+	}
+
+	/*
+	 * Verify NtAlpcQueryInformation(AlpcBasicInformation = 0) reports actual
+	 * port Flags for listening, client-comm, and server-comm ports.
+	 */
+	{
+		char fn_ascii[96];
+		uint16_t fn_w[96];
+		struct ustr fname;
+		struct oattr foa;
+		uint64_t flisten = 0, fcomm1 = 0, fcomm2 = 0;
+		struct {
+			uint32_t flags;
+			uint32_t qos_len, qos_imp;
+			uint8_t qos_ctx, qos_eff;
+			uint16_t qos_pad;
+			uint64_t max_msg, mem_bw, max_pool, max_sec, max_view, max_tot;
+			uint32_t dup_types, resv;
+		} fpa;
+		uint8_t bi[16];
+		uint32_t bi_ret = 0;
+
+		snprintf(fn_ascii, sizeof(fn_ascii), "\\RPC Control\\gb_alpc_bflags_%d", getpid());
+		make_ustr(&fname, fn_w, fn_ascii);
+		memset(&foa, 0, sizeof(foa));
+		foa.length = sizeof(foa);
+		foa.name = PTR(&fname);
+		foa.attrs = 0x40;
+
+		memset(&fpa, 0, sizeof(fpa));
+		fpa.flags = 0x020B0000U;
+		fpa.max_msg = 256;
+		{
+			uint64_t ca[11] = { PTR(&flisten), PTR(&foa), PTR(&fpa) };
+			CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && flisten != 0,
+			      "AlpcBasicInformation flags listen port created");
+		}
+		memset(bi, 0, sizeof(bi));
+		{
+			uint64_t qa[11] = { flisten, 0, PTR(bi), sizeof(bi), PTR(&bi_ret) };
+			CHECK(svc_call11(s_q_info, qa) == STATUS_SUCCESS &&
+			      bi_ret == sizeof(bi) && *(uint32_t *)bi == 0x020B0000U,
+			      "AlpcBasicInformation(listen) returns Flags=0x020B0000");
+		}
+
+		pid_t fpid = fork();
+		if (fpid == 0) {
+			alarm(10);
+			close(g_fd);
+			g_fd = open("/dev/glassbone", O_RDWR);
+			if (g_fd < 0)
+				_exit(71);
+			int ok = 1;
+			uint64_t fc1 = 0, fc2 = 0;
+			uint8_t cbi[16];
+			uint32_t cbi_ret = 0;
+
+			memset(&fpa, 0, sizeof(fpa));
+			fpa.flags = 0x02090000U;
+			fpa.qos_len = 12;
+			fpa.qos_imp = 2;
+			fpa.qos_ctx = 1;
+			fpa.max_msg = 256;
+			{
+				uint64_t ca[11] = { PTR(&fc1), PTR(&fname), 0, PTR(&fpa), 0x20000,
+						    0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !fc1)
+					ok = 0;
+			}
+			if (ok) {
+				memset(cbi, 0, sizeof(cbi));
+				uint64_t qa[11] = { fc1, 0, PTR(cbi), sizeof(cbi), PTR(&cbi_ret) };
+				if (svc_call11(s_q_info, qa) != STATUS_SUCCESS ||
+				    cbi_ret != sizeof(cbi) || *(uint32_t *)cbi != 0x02090000U)
+					ok = 0;
+			}
+			{
+				uint64_t ca[11] = { PTR(&fc2), PTR(&fname), 0, PTR(&fpa), 0x20000,
+						    0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !fc2)
+					ok = 0;
+			}
+			if (fc1)
+				close_handle(fc1);
+			if (fc2)
+				close_handle(fc2);
+			_exit(ok ? 0 : 1);
+		}
+		if (fpid > 0) {
+			uint8_t mbuf[256];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { flisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+
+			/* Accept #1 with NULL PortAttributes -> inherits listen flags */
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "AlpcBasicInformation flags recv connect #1");
+			{
+				uint64_t aa[11] = { PTR(&fcomm1), flisten, 0, 0, 0,
+						    0xABCDEF01ULL, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && fcomm1 != 0,
+				      "AlpcBasicInformation flags accept #1");
+			}
+			memset(bi, 0, sizeof(bi));
+			{
+				uint64_t qa[11] = { fcomm1, 0, PTR(bi), sizeof(bi), PTR(&bi_ret) };
+				CHECK(svc_call11(s_q_info, qa) == STATUS_SUCCESS &&
+				      *(uint32_t *)bi == 0x020B0000U &&
+				      *(uint64_t *)(bi + 8) == 0xABCDEF01ULL,
+				      "AlpcBasicInformation(srv_comm inherit) returns Flags=0x020B0000");
+			}
+
+			/* Accept #2 with explicit PortAttributes -> overrides flags */
+			mlen = sizeof(mbuf);
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "AlpcBasicInformation flags recv connect #2");
+			memset(&fpa, 0, sizeof(fpa));
+			fpa.flags = 0x00090000U;
+			fpa.max_msg = 256;
+			{
+				uint64_t aa[11] = { PTR(&fcomm2), flisten, 0, 0, PTR(&fpa),
+						    0x13572468ULL, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && fcomm2 != 0,
+				      "AlpcBasicInformation flags accept #2");
+			}
+			memset(bi, 0, sizeof(bi));
+			{
+				uint64_t qa[11] = { fcomm2, 0, PTR(bi), sizeof(bi), PTR(&bi_ret) };
+				CHECK(svc_call11(s_q_info, qa) == STATUS_SUCCESS &&
+				      *(uint32_t *)bi == 0x00090000U &&
+				      *(uint64_t *)(bi + 8) == 0x13572468ULL,
+				      "AlpcBasicInformation(srv_comm explicit) returns Flags=0x00090000");
+			}
+
+			int fwst = 0;
+			waitpid(fpid, &fwst, 0);
+			CHECK(WIFEXITED(fwst) && WEXITSTATUS(fwst) == 0,
+			      "AlpcBasicInformation(client_comm) returns Flags=0x02090000");
+		}
+		if (fcomm1)
+			close_handle(fcomm1);
+		if (fcomm2)
+			close_handle(fcomm2);
+		if (flisten)
+			close_handle(flisten);
 	}
 
 	close(g_fd);

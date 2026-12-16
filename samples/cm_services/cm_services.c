@@ -701,6 +701,92 @@ int main(int argc, char **argv)
 
 	check_symlinks();
 
+	{
+		/* Milestone 14: Win11 ABI checks (KeyCachedInformation 40B, KeyValueFullInformation
+		 * 8-byte DataOffset alignment, KeyLayerInformation, NtEnumerateKey class bounds,
+		 * and Key handle GrantedAccess propagation) */
+		uint8_t kbuf[512];
+		uint32_t ret = 0;
+		uint16_t vname[NAME_CHARS];
+		struct ustr vu;
+
+		/* KeyCachedInformation (4): exact 40B (0x28) struct */
+		st = service("NtQueryKey", cv, 4, (uint64_t)(uintptr_t)kbuf, 36,
+			     (uint64_t)(uintptr_t)&ret, 0);
+		check(st == (int32_t)0xC0000023 && ret == 40U,
+		      "NtQueryKey(KeyCachedInformation) requires 40 bytes");
+		st = service("NtQueryKey", cv, 4, (uint64_t)(uintptr_t)kbuf, sizeof(kbuf),
+			     (uint64_t)(uintptr_t)&ret, 0);
+		check(st == STATUS_SUCCESS && ret == 40U,
+		      "NtQueryKey(KeyCachedInformation) returns 40 bytes");
+
+		/* KeyLayerInformation (9) -> STATUS_INVALID_PARAMETER on non-layered key */
+		st = service("NtQueryKey", cv, 9, (uint64_t)(uintptr_t)kbuf, sizeof(kbuf),
+			     (uint64_t)(uintptr_t)&ret, 0);
+		check(st == (int32_t)0xC000000D,
+		      "NtQueryKey(KeyLayerInformation) returns STATUS_INVALID_PARAMETER");
+
+		/* NtEnumerateKey rejects non-enum classes (>= 3) with STATUS_INVALID_PARAMETER */
+		st = service("NtEnumerateKey", machine, 0, 3, (uint64_t)(uintptr_t)kbuf,
+			     sizeof(kbuf), (uint64_t)(uintptr_t)&ret);
+		check(st == (int32_t)0xC000000D,
+		      "NtEnumerateKey(KeyNameInformation) returns STATUS_INVALID_PARAMETER");
+
+		/* KeyValueFullInformation (1): DataOffset is 8-byte aligned on x64 */
+		make_ustr(&vu, vname, "ProductName");
+		memset(kbuf, 0, sizeof(kbuf));
+		st = service("NtQueryValueKey", cv, (uint64_t)(uintptr_t)&vu, 1,
+			     (uint64_t)(uintptr_t)kbuf, sizeof(kbuf), (uint64_t)(uintptr_t)&ret);
+		if (st == STATUS_SUCCESS) {
+			uint32_t doff = 0;
+
+			memcpy(&doff, kbuf + 8, 4);
+			check((doff & 7U) == 0U && doff == 48U,
+			      "NtQueryValueKey(KeyValueFullInformation) 8-byte aligns DataOffset");
+		} else {
+			check(0, "NtQueryValueKey(KeyValueFullInformation) ProductName succeeded");
+		}
+
+		/* Key handle preserves real non-zero GrantedAccess (KEY_READ = 0x20019) */
+		memset(kbuf, 0, 64);
+		st = service("NtQueryObject", cv, 0 /* ObjectBasicInformation */,
+			     (uint64_t)(uintptr_t)kbuf, 56, (uint64_t)(uintptr_t)&ret, 0);
+		if (st == STATUS_SUCCESS) {
+			uint32_t granted = 0;
+
+			memcpy(&granted, kbuf + 4, 4);
+			check((granted & KEY_READ) == KEY_READ,
+			      "Registry key handle preserves KEY_READ GrantedAccess");
+		} else {
+			check(0, "NtQueryObject(ObjectBasicInformation) on key handle");
+		}
+
+		/* Lowercase open yields canonical hive casing in KeyNameInformation (3) */
+		{
+			uint64_t hlow = 0;
+			char cname[256];
+
+			st = open_key("\\registry\\machine\\software\\microsoft\\windows nt\\currentversion",
+				      0, &hlow);
+			check(st == STATUS_SUCCESS && hlow != 0 &&
+			      query_key_name_ascii(hlow, cname, sizeof(cname)) &&
+			      strcmp(cname, "\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion") == 0,
+			      "NtQueryKey(KeyNameInformation) returns canonical hive casing");
+			if (hlow)
+				close_handle(hlow);
+		}
+
+		/* Exact STATUS_BUFFER_TOO_SMALL vs STATUS_BUFFER_OVERFLOW on KeyNameInformation (3) */
+		st = service("NtQueryKey", cv, KEY_NAME, (uint64_t)(uintptr_t)kbuf, 3,
+			     (uint64_t)(uintptr_t)&ret, 0);
+		check(st == (int32_t)0xC0000023 && ret > 4U,
+		      "NtQueryKey(KeyNameInformation) len=3 returns STATUS_BUFFER_TOO_SMALL");
+		st = service("NtQueryKey", cv, KEY_NAME, (uint64_t)(uintptr_t)kbuf, 4,
+			     (uint64_t)(uintptr_t)&ret, 0);
+		check(st == STATUS_BUFFER_OVERFLOW && ret > 4U,
+		      "NtQueryKey(KeyNameInformation) len=4 returns STATUS_BUFFER_OVERFLOW");
+	}
+
 	close_handle(sub);
 	close_handle(lsa);
 	close_handle(cv);
