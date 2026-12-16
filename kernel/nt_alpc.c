@@ -3874,9 +3874,11 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 	if (flags & ~0xfU) {
 		st = STATUS_INVALID_PARAMETER;
 	} else {
-		u32 target = level;
+		u32 target = (flags & 1U) ? GB_SEC_IMPERSONATION : level;
 
 		/*
+		 * Bit 0 (ALPC_IMPERSONATEFLG_ANONYMOUS) impersonates the Anonymous
+		 * Logon (S-1-5-7) token instead of the client's token.
 		 * Bits 1..3 encode an optional explicit target impersonation level
 		 * (ALPC_IMPERSONATEFLG_LEVEL_*): 0x2/0x3 = Anonymous, 0x4..0x7 =
 		 * Identification, 0x8..0xb = Impersonation, 0xc..0xf = Delegation.
@@ -3891,7 +3893,10 @@ NTSTATUS gb_svc_NtAlpcImpersonateClientOfPort(const u64 *a)
 			}
 			target = req;
 		}
-		st = gb_se_impersonate_token_kernel(tok, target);
+		if (flags & 1U)
+			st = gb_se_impersonate_anonymous_kernel(gb_ps_current_thread(), target);
+		else
+			st = gb_se_impersonate_token_kernel(tok, target);
 	}
 	gb_ob_dereference(tok);
 	return st;

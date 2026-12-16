@@ -39,7 +39,7 @@ SERVICES = ("RpcEptMapper", "RpcSs", "DcomLaunch", "Power", "PlugPlay", "DeviceI
 IMAGES = {"smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe", "svchost.exe",
           "winlogon.exe", "dwm.exe", "fontdrvhost.exe", "autochk.exe", "setupcl.exe"}
 CRITICAL = {"csrss.exe", "wininit.exe", "services.exe", "lsass.exe", "winlogon.exe"}
-LIMIT = 16 * 1024 * 1024
+LIMIT = 48 * 1024 * 1024
 PROC = Path("/proc")
 BOOT = b"[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk"
 REGISTER = re.compile(rb"\[gbexec-proc\] registering session=([0-9]{1,10}) suspended=(true|false)")

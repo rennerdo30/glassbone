@@ -4851,33 +4851,23 @@ out_server:
 	return st;
 }
 
-/* NtImpersonateAnonymousToken(HANDLE ThreadHandle) */
-NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a)
+NTSTATUS gb_se_impersonate_anonymous_kernel(PETHREAD thread, u32 level)
 {
-	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
-	PETHREAD thread = NULL;
-	PVOID thread_obj = NULL;
 	struct gb_se_token *tok = NULL;
 	struct gb_se_token *cur_prim;
 	NTSTATUS st;
 
-	if (thread_h == GB_CURRENT_THREAD_HANDLE) {
-		thread = gb_ps_current_thread();
-		if (!thread)
-			return STATUS_INVALID_HANDLE;
-	} else {
-		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &thread_obj, NULL);
-		if (!NT_SUCCESS(st))
-			return st;
-		thread = thread_obj;
-	}
+	if (!thread)
+		return STATUS_INVALID_HANDLE;
+	if (level > GB_SEC_DELEGATION)
+		return STATUS_BAD_IMPERSONATION_LEVEL;
 
 	st = gb_se_alloc_token(&tok);
 	if (!NT_SUCCESS(st))
-		goto out_thread;
+		return st;
 
 	tok->token_type = GB_TOKEN_IMPERSONATION;
-	tok->impersonation_level = GB_SEC_IMPERSONATION;
+	tok->impersonation_level = level;
 	tok->auth_id = GB_ANONYMOUS_LOGON_LUID;
 	tok->elevation_type = 1; /* TokenElevationTypeDefault */
 	tok->elevated = 0;
@@ -4894,8 +4884,7 @@ NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a)
 	tok->groups = kcalloc(2, sizeof(*tok->groups), GFP_KERNEL);
 	if (!tok->groups) {
 		gb_ob_dereference(tok);
-		st = STATUS_NO_MEMORY;
-		goto out_thread;
+		return STATUS_NO_MEMORY;
 	}
 	tok->group_count = 2;
 	gb_se_sid_set(&tok->groups[0].sid, gb_sid_everyone, sizeof(gb_sid_everyone));
@@ -4903,11 +4892,32 @@ NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a)
 	gb_se_sid_set(&tok->groups[1].sid, gb_sid_label_untrusted, sizeof(gb_sid_label_untrusted));
 	tok->groups[1].attributes = GB_LABEL_ON;
 
-	gb_ps_set_impersonation_token(thread, tok, 0, 0, GB_SEC_IMPERSONATION);
+	gb_ps_set_impersonation_token(thread, tok, 0, 0, level);
 	gb_ob_dereference(tok);
-	st = STATUS_SUCCESS;
+	return STATUS_SUCCESS;
+}
 
-out_thread:
+/* NtImpersonateAnonymousToken(HANDLE ThreadHandle) */
+NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a)
+{
+	HANDLE thread_h = (HANDLE)(uintptr_t)a[0];
+	PETHREAD thread = NULL;
+	PVOID thread_obj = NULL;
+	NTSTATUS st;
+
+	if (thread_h == GB_CURRENT_THREAD_HANDLE) {
+		thread = gb_ps_current_thread();
+		if (!thread)
+			return STATUS_INVALID_HANDLE;
+	} else {
+		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &thread_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+		thread = thread_obj;
+	}
+
+	st = gb_se_impersonate_anonymous_kernel(thread, GB_SEC_IMPERSONATION);
+
 	if (thread_obj)
 		gb_ob_dereference(thread_obj);
 	return st;

@@ -1565,6 +1565,54 @@ int main(void)
 		}
 		svc_call11(s_set_thrd, rva);
 
+		impa[2] = 1;
+		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
+		      "NtAlpcImpersonateClientOfPort(flags=1) installs Anonymous Logon token");
+		ttok = 0;
+		CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
+		      "NtOpenThreadToken succeeds for flags=1 Anonymous Logon token");
+		if (ttok) {
+			uint8_t ubuf[128];
+			uint32_t ulen = 0;
+			uint64_t qta[11] = { ttok, 1 /* TokenUser */,
+					     (uint64_t)(uintptr_t)ubuf, sizeof(ubuf),
+					     (uint64_t)(uintptr_t)&ulen };
+			uint64_t qla[11] = { ttok, 9 /* TokenImpersonationLevel */,
+					     (uint64_t)(uintptr_t)&ilvl, sizeof(ilvl),
+					     (uint64_t)(uintptr_t)&ilen };
+			uint64_t sid_ptr = 0;
+			int is_anon = 0;
+
+			memset(ubuf, 0, sizeof(ubuf));
+			ilvl = 99;
+			if (s_q_tok >= 0 && svc_call11(s_q_tok, qta) == STATUS_SUCCESS &&
+			    ulen >= 28) {
+				const uint8_t *s;
+				uint32_t rid = 0;
+
+				memcpy(&sid_ptr, ubuf, sizeof(sid_ptr));
+				s = (const uint8_t *)(uintptr_t)sid_ptr;
+				if (s >= ubuf && s + 12 <= ubuf + sizeof(ubuf)) {
+					memcpy(&rid, s + 8, sizeof(rid));
+					is_anon = (s[0] == 1 && s[1] == 1 && s[2] == 0 &&
+						   s[3] == 0 && s[4] == 0 && s[5] == 0 &&
+						   s[6] == 0 && s[7] == 5 && rid == 7U);
+				}
+			}
+			CHECK(is_anon && svc_call11(s_q_tok, qla) == STATUS_SUCCESS && ilvl == 2,
+			      "flags=1 installs S-1-5-7 Anonymous Logon token at SecurityImpersonation");
+			close_handle(ttok);
+		}
+		svc_call11(s_set_thrd, rva);
+
+		impa[2] = 3;
+		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
+		      "NtAlpcImpersonateClientOfPort(flags=3) installs S-1-5-7 at SecurityAnonymous");
+		ttok = 0;
+		CHECK(svc_call11(s_open_ttok, ota) == STATUS_CANT_OPEN_ANONYMOUS,
+		      "flags=3 Anonymous-level S-1-5-7 rejects NtOpenThreadToken with CANT_OPEN_ANONYMOUS");
+		svc_call11(s_set_thrd, rva);
+
 		impa[2] = 2;
 		CHECK(svc_call11(s_imp, impa) == STATUS_SUCCESS,
 		      "NtAlpcImpersonateClientOfPort(flags=2) installs Anonymous token");
@@ -1809,6 +1857,44 @@ int main(void)
 				CHECK(s_q_tok >= 0 && svc_call11(s_q_tok, qta) == STATUS_SUCCESS &&
 				      ilvl == 1,
 				      "Identification client impersonates at SecurityIdentification (1)");
+				close_handle(ttok);
+			}
+			svc_call11(s_set_thrd, rva);
+
+			ia[2] = 1;
+			CHECK(svc_call11(s_imp, ia) == STATUS_SUCCESS,
+			      "NtAlpcImpersonateClientOfPort(flags=1) succeeds for Identification client");
+			ttok = 0;
+			CHECK(svc_call11(s_open_ttok, ota) == STATUS_SUCCESS && ttok != 0,
+			      "NtOpenThreadToken succeeds for flags=1 on Identification client");
+			if (ttok) {
+				uint8_t ubuf[128];
+				uint32_t ulen = 0;
+				uint64_t qta[11] = { ttok, 1 /* TokenUser */,
+						     PTR(ubuf), sizeof(ubuf), PTR(&ulen) };
+				uint64_t qla[11] = { ttok, 9, PTR(&ilvl), sizeof(ilvl), PTR(&ilen) };
+				uint64_t sid_ptr = 0;
+				int is_anon = 0;
+
+				memset(ubuf, 0, sizeof(ubuf));
+				ilvl = 99;
+				if (s_q_tok >= 0 && svc_call11(s_q_tok, qta) == STATUS_SUCCESS &&
+				    ulen >= 28) {
+					const uint8_t *s;
+					uint32_t rid = 0;
+
+					memcpy(&sid_ptr, ubuf, sizeof(sid_ptr));
+					s = (const uint8_t *)(uintptr_t)sid_ptr;
+					if (s >= ubuf && s + 12 <= ubuf + sizeof(ubuf)) {
+						memcpy(&rid, s + 8, sizeof(rid));
+						is_anon = (s[0] == 1 && s[1] == 1 && s[2] == 0 &&
+							   s[3] == 0 && s[4] == 0 && s[5] == 0 &&
+							   s[6] == 0 && s[7] == 5 && rid == 7U);
+					}
+				}
+				CHECK(is_anon && svc_call11(s_q_tok, qla) == STATUS_SUCCESS &&
+				      ilvl == 2,
+				      "flags=1 on Identification client yields S-1-5-7 at SecurityImpersonation");
 				close_handle(ttok);
 			}
 			svc_call11(s_set_thrd, rva);
