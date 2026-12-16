@@ -138,7 +138,10 @@ static int child_pulls(uint64_t h, uint32_t options)
 
 	if (child == 0) {
 		uint64_t cid[2] = { (uint64_t)parent << 2, 0 };
-		uint64_t process = 0, mine = 0, remote = 0;
+		uint64_t process = 0, no_dup = 0, dup_proc = 0, dup_q = 0, dup_thr = 0;
+		uint64_t mine = 0, remote = 0;
+		uint64_t pbi[6] = { 0 }, tbi[6] = { 0 };
+		uint32_t obi[14] = { 0 };
 		struct gb_handle_op reserve = { .op = GB_HANDLE_OP_RESERVE_IN,
 						.target_pid = (uint32_t)cid[0] };
 		int32_t st;
@@ -147,11 +150,42 @@ static int child_pulls(uint64_t h, uint32_t options)
 		if (duplicate_from(parent, h, options, &st) || st != STATUS_ACCESS_DENIED ||
 		    ioctl(g_fd, GLASSBONE_IOC_HANDLE, &reserve) || reserve.nt_status != STATUS_ACCESS_DENIED)
 			_exit(1);
+		if (service("NtOpenProcess", (uintptr_t)&no_dup, 0x1000, 0, (uintptr_t)cid, 0, 0, 0))
+			_exit(2);
+		/* Without PROCESS_DUP_HANDLE, duplicating remote -1 must fail with ACCESS_DENIED. */
+		if (nt_duplicate(no_dup, CURRENT_PROCESS, CURRENT_PROCESS, &dup_proc, 0, 0,
+				 GB_DUPLICATE_SAME_ACCESS) != STATUS_ACCESS_DENIED || dup_proc)
+			_exit(3);
+		close_handle(no_dup);
 		if (service("NtOpenProcess", (uintptr_t)&process, 0x40, 0, (uintptr_t)cid, 0, 0, 0))
 			_exit(2);
-		if (nt_duplicate(process, CURRENT_PROCESS, CURRENT_PROCESS, &mine, 0, 0,
-				 GB_DUPLICATE_SAME_ACCESS) != STATUS_INVALID_HANDLE)
+		/* With PROCESS_DUP_HANDLE, duplicating remote -1 yields SourceProcessHandle's EPROCESS
+		 * with PROCESS_ALL_ACCESS (SAME_ACCESS) or mapped DesiredAccess; CLOSE_SOURCE is a no-op.
+		 */
+		if (nt_duplicate(process, CURRENT_PROCESS, CURRENT_PROCESS, &dup_proc, 0, 0,
+				 GB_DUPLICATE_SAME_ACCESS | GB_DUPLICATE_CLOSE_SOURCE) ||
+		    !dup_proc || handle_kind(process) != GB_HANDLE_KIND_KERNEL ||
+		    service("NtQueryObject", dup_proc, 0, (uintptr_t)obi, sizeof(obi), 0, 0, 0) ||
+		    obi[1] != 0x1fffffU ||
+		    service("NtQueryInformationProcess", dup_proc, 0, (uintptr_t)pbi, sizeof(pbi), 0, 0, 0) ||
+		    pbi[4] != cid[0] || !close_handle(dup_proc))
 			_exit(3);
+		if (nt_duplicate(process, CURRENT_PROCESS, CURRENT_PROCESS, &dup_q, 0x400, 0, 0) ||
+		    !dup_q ||
+		    service("NtQueryObject", dup_q, 0, (uintptr_t)obi, sizeof(obi), 0, 0, 0) ||
+		    obi[1] != 0x1400U || !close_handle(dup_q))
+			_exit(7);
+		if (nt_duplicate(process, CURRENT_PROCESS, 0, NULL, 0, 0, GB_DUPLICATE_CLOSE_SOURCE) ||
+		    handle_kind(process) != GB_HANDLE_KIND_KERNEL)
+			_exit(8);
+		/* Remote SourceProcessHandle + NtCurrentThread (-2) duplicates the calling thread. */
+		if (nt_duplicate(process, CURRENT_THREAD, CURRENT_PROCESS, &dup_thr, 0, 0,
+				 GB_DUPLICATE_SAME_ACCESS) || !dup_thr ||
+		    service("NtQueryObject", dup_thr, 0, (uintptr_t)obi, sizeof(obi), 0, 0, 0) ||
+		    obi[1] != 0x1fffffU ||
+		    service("NtQueryInformationThread", dup_thr, 0, (uintptr_t)tbi, sizeof(tbi), 0, 0, 0) ||
+		    tbi[3] != ((uint64_t)getpid() << 2) || !close_handle(dup_thr))
+			_exit(9);
 		if (options & GB_DUPLICATE_CLOSE_SOURCE)
 			st = nt_duplicate(process, h, CURRENT_PROCESS, &mine, 0, 0, options);
 		else

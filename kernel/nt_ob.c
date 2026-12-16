@@ -1526,12 +1526,18 @@ static NTSTATUS gb_ob_duplicate_user(const u64 *a, struct gb_handle_op *legacy)
 	if (st)
 		return st;
 	if (pseudo) {
-		/* The process and thread pseudo handles refer to the caller only. */
-		if (legacy || source != caller) {
+		/*
+		 * NtCurrentProcess (-1) resolves to SourceProcessHandle's EPROCESS
+		 * (including remote process handles, e.g. csrss.exe SxS activation
+		 * context creation). NtCurrentThread (-2) resolves to the calling
+		 * thread. SourceProcessHandle already passed PROCESS_DUP_HANDLE
+		 * validation in gb_ob_dup_process(); CLOSE_SOURCE is a no-op.
+		 */
+		if (legacy) {
 			st = STATUS_INVALID_HANDLE;
 			goto out;
 		}
-		entry.object = a[1] == (u64)-1 ? (PVOID)caller : (PVOID)gb_ps_current_thread();
+		entry.object = a[1] == (u64)-1 ? (PVOID)source : (PVOID)gb_ps_current_thread();
 		if (!entry.object || !gb_ps_reference(entry.object)) {
 			entry.object = NULL;
 			st = STATUS_INVALID_HANDLE;
@@ -1631,10 +1637,11 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 				ACCESS_MASK access, ULONG attrs,
 				ULONG options, KPROCESSOR_MODE prev_mode)
 {
-	struct gb_ob_handle_table *st_table, *t = NULL;
+	struct gb_ob_handle_table *st_table = NULL, *t = NULL;
 	struct gb_ob_type_rec *rec;
 	ACCESS_MASK granted = 0;
 	PVOID object = NULL, open;
+	bool pseudo = src_h == (HANDLE)(uintptr_t)-1 || src_h == (HANDLE)(uintptr_t)-2;
 	size_t index;
 	s64 handles;
 	NTSTATUS st;
@@ -1646,21 +1653,29 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	if (!src_proc)
 		return STATUS_INVALID_PARAMETER;
 
-	if (prev_mode != KernelMode && gb_ob_is_kernel_handle(src_h))
-		return STATUS_INVALID_HANDLE;
-	if (gb_ob_is_kernel_handle(src_h))
-		st_table = gb_ob_kernel_table;
-	else
-		st_table = gb_ob_process_table(src_proc);
-	if (!st_table)
-		return STATUS_INVALID_HANDLE;
+	if (pseudo) {
+		object = src_h == (HANDLE)(uintptr_t)-1 ?
+			 (PVOID)src_proc : (PVOID)gb_ps_current_thread();
+		if (!object || !gb_ps_reference(object))
+			return STATUS_INVALID_HANDLE;
+		granted = gb_ob_map_grant(gb_ob_rec_any(object), GB_GENERIC_ALL);
+	} else {
+		if (prev_mode != KernelMode && gb_ob_is_kernel_handle(src_h))
+			return STATUS_INVALID_HANDLE;
+		if (gb_ob_is_kernel_handle(src_h))
+			st_table = gb_ob_kernel_table;
+		else
+			st_table = gb_ob_process_table(src_proc);
+		if (!st_table)
+			return STATUS_INVALID_HANDLE;
 
-	st = gb_ob_table_reference(st_table, src_h, &object, &granted);
-	if (st)
-		return st;
+		st = gb_ob_table_reference(st_table, src_h, &object, &granted);
+		if (st)
+			return st;
+	}
 
 	if (!dst_proc) {
-		if (options & GB_DUPLICATE_CLOSE_SOURCE)
+		if ((options & GB_DUPLICATE_CLOSE_SOURCE) && !pseudo)
 			gb_ob_table_close(st_table, src_proc, src_h);
 		gb_ob_dereference(object);
 		return STATUS_SUCCESS;
@@ -1713,7 +1728,7 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	}
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
 	*dst_h = gb_ob_handle_value(index, t == gb_ob_kernel_table);
-	if (options & GB_DUPLICATE_CLOSE_SOURCE)
+	if ((options & GB_DUPLICATE_CLOSE_SOURCE) && !pseudo)
 		gb_ob_table_close(st_table, src_proc, src_h);
 	return STATUS_SUCCESS;
 }
