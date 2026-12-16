@@ -320,6 +320,9 @@ struct gb_ps_proc_attrs {
 	u32 signature_policy;
 	u32 image_load_policy;
 	u32 raise_um_exception;
+	u32 handle_tracing_flags;
+	u64 default_cpu_sets;
+	u64 allowed_cpu_sets;
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);

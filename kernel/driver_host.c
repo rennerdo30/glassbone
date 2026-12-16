@@ -42,6 +42,7 @@
 #include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_services.h"
+#include "nt_system_info.h"
 #include "nt_se.h"
 #include <linux/uaccess.h>
 #include "nt_win32k_exports.h"
@@ -4119,6 +4120,8 @@ NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a)
 		return gb_se_single_privilege_check(7, UserMode) ?
 			STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
 	}
+	if (gb_sysinfo_handles_set_class((u32)a[0]))
+		return gb_sysinfo_set_user(a);
 	if ((u32)a[0] != 0x26) /* SystemExtendServiceTableInformation */
 		return STATUS_INVALID_INFO_CLASS;
 	/* NT supports the original UNICODE_STRING. Current session startup

@@ -19,8 +19,10 @@
 #define GB_SYSINFO_PROCESSOR_PERFORMANCE 8U
 #define GB_SYSINFO_EMULATION_BASIC       0x3eU
 #define GB_SYSINFO_CODEINTEGRITY_POLICY      0xa4U
+#define GB_SYSINFO_ALLOWED_CPU_SETS          0xa8U
 #define GB_SYSINFO_CPU_SET                   0xafU
 #define GB_SYSINFO_MEMORY_USAGE              0xb6U
+#define GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS 0xccU
 #define GB_SYSINFO_PROCESSOR_FEATURES_BITMAP 0xfaU
 
 /* NT group-0 logical processor ceiling for KAFFINITY / CCHAR NumberOfProcessors */
@@ -189,6 +191,7 @@ struct gb_sysinfo_cpu_set {
 
 /* Returns true iff info_class is implemented by this module. */
 bool gb_sysinfo_handles_class(u32 info_class);
+bool gb_sysinfo_handles_set_class(u32 info_class);
 
 /* Group-0 online processor affinity mask and count (1..64). */
 u64 gb_sysinfo_online_cpu_mask(u32 *out_count);
@@ -214,6 +217,7 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a);
 NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a);
 NTSTATUS gb_sysinfo_query_user(const u64 *a);
 NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a);
+NTSTATUS gb_sysinfo_set_user(const u64 *a);
 u32 gb_nt_current_processor(void);
 NTSTATUS gb_svc_NtGetCurrentProcessorNumber(const u64 *a);
 NTSTATUS gb_svc_NtGetCurrentProcessorNumberEx(const u64 *a);

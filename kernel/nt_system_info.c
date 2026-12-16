@@ -42,6 +42,7 @@
 #include "nt_system_info.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_se.h"
 
 /* Compile-time ABI layout verification against x64 NT 10.0/11 public layouts */
 static_assert(sizeof(struct gb_sysinfo_basic) == 0x40);
@@ -125,6 +126,10 @@ static_assert(offsetof(struct gb_sysinfo_cpu_set, AllocationTag) == 0x18);
 
 /* Observed kernel-wide peak committed page watermark (real monotonic max). */
 static atomic64_t gb_sysinfo_peak_commit = ATOMIC64_INIT(0);
+/* System-wide CPU set masks configured via NtSetSystemInformation (0xA8 / 0xCC). */
+static atomic64_t gb_sysinfo_allowed_cpu_sets = ATOMIC64_INIT(0);
+static atomic64_t gb_sysinfo_workload_decay = ATOMIC64_INIT(0);
+static atomic64_t gb_sysinfo_workload_cpu_sets = ATOMIC64_INIT(0);
 
 struct gb_sysinfo_dst {
 	bool         is_user;
@@ -730,6 +735,77 @@ NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a)
 	st = gb_sysinfo_complete_copy(&dst, entries, needed);
 	kfree(entries);
 	return st;
+}
+
+bool gb_sysinfo_handles_set_class(u32 info_class)
+{
+	return info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
+	       info_class == GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS;
+}
+
+/*
+ * NtSetSystemInformation(SystemInformationClass, SystemInformation, Length)
+ *   - 0xA8 SystemAllowedCpuSetsInformation: 0 (clear) or 8-byte group-0 mask
+ *   - 0xCC SystemWorkloadAllowedCpuSetsInformation: 8-byte decay + optional 8-byte mask
+ */
+NTSTATUS gb_sysinfo_set_user(const u64 *a)
+{
+	u32 info_class = (u32)a[0];
+	u64 buf_ptr = a[1];
+	u32 len = (u32)a[2];
+
+	switch (info_class) {
+	case GB_SYSINFO_ALLOWED_CPU_SETS: {
+		u64 mask = 0;
+
+		if (len & 7U)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!gb_se_single_privilege_check(14 /* SeIncreaseBasePriorityPrivilege */,
+						  UserMode))
+			return STATUS_ACCESS_DENIED;
+		if (len > sizeof(mask))
+			return (NTSTATUS)0xC00001AFL;
+		if (len == sizeof(mask)) {
+			if (!buf_ptr ||
+			    copy_from_user(&mask, (const void __user *)(uintptr_t)buf_ptr,
+					   sizeof(mask)))
+				return STATUS_ACCESS_VIOLATION;
+			if (mask & ~gb_sysinfo_online_cpu_mask(NULL))
+				return (NTSTATUS)0xC00001AFL;
+		}
+		atomic64_set(&gb_sysinfo_allowed_cpu_sets, (s64)mask);
+		return STATUS_SUCCESS;
+	}
+	case GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS: {
+		u64 req[2] = { 0ULL, 0ULL };
+
+		if (len < sizeof(u64) || (len & 7U))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!gb_se_single_privilege_check(14 /* SeIncreaseBasePriorityPrivilege */,
+						  UserMode))
+			return STATUS_ACCESS_DENIED;
+		if (len > sizeof(req))
+			return (NTSTATUS)0xC00001AFL;
+		if (!buf_ptr)
+			return STATUS_ACCESS_VIOLATION;
+		if (len == sizeof(u64)) {
+			if (copy_from_user(&req[0], (const void __user *)(uintptr_t)buf_ptr,
+					   sizeof(req[0])))
+				return STATUS_ACCESS_VIOLATION;
+		} else {
+			if (copy_from_user(req, (const void __user *)(uintptr_t)buf_ptr,
+					   sizeof(req)))
+				return STATUS_ACCESS_VIOLATION;
+			if (req[1] & ~gb_sysinfo_online_cpu_mask(NULL))
+				return (NTSTATUS)0xC00001AFL;
+		}
+		atomic64_set(&gb_sysinfo_workload_decay, (s64)req[0]);
+		atomic64_set(&gb_sysinfo_workload_cpu_sets, (s64)req[1]);
+		return STATUS_SUCCESS;
+	}
+	default:
+		return STATUS_INVALID_INFO_CLASS;
+	}
 }
 
 NTSTATUS gb_sysinfo_query_kernel(ULONG info_class, PVOID buf, ULONG len,

@@ -1247,6 +1247,75 @@ int main(int argc, char **argv)
 		CHECK(found_self_thrd, "NtGetNextThread enumerated self thread");
 	}
 
+	/* 6. ProcessDefaultCpuSets (0x42), ProcessAllowedCpuSets (0x43), ProcessHandleTracing (0x20) */
+	{
+		int32_t s_set_proc = svc_lookup("NtSetInformationProcess");
+		int32_t s_adj_priv = svc_lookup("NtAdjustPrivilegesToken");
+		uint64_t mask = 0, got = 0xdeadbeefULL, bad_mask = 0x8000000000000000ULL;
+		uint64_t two_masks[2] = { 0, 0 };
+		uint32_t ret_len = 0, ht_flags[2] = { 1U, 64U };
+		struct __attribute__((packed)) {
+			uint32_t count;
+			uint64_t luid;
+			uint32_t attrs;
+		} tp = { 1U, 14ULL /* SeIncreaseBasePriorityPrivilege */, 2U /* SE_PRIVILEGE_ENABLED */ };
+
+		CHECK(s_set_proc >= 0 && s_adj_priv >= 0, "lookup NtSetInformationProcess & NtAdjustPrivilegesToken");
+
+		/* Query 0x42 / 0x43 length=0 probe, odd length, full read */
+		ret_len = 0;
+		CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x42, 0, 0, (uintptr_t)&ret_len, 0) == STATUS_SUCCESS &&
+		      ret_len == 8, "ProcessDefaultCpuSets(0x42) len=0 probe returns 8");
+		CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&got, 4, (uintptr_t)&ret_len, 0) ==
+		      STATUS_INFO_LENGTH_MISMATCH, "ProcessDefaultCpuSets(0x42) rejects 4-byte query");
+		CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&got, 8, (uintptr_t)&ret_len, 0) ==
+		      STATUS_SUCCESS && ret_len == 8 && got == 0,
+		      "ProcessDefaultCpuSets(0x42) defaults to 0");
+
+		/* Set 0x42 mask=1 -> read back -> reject offline CPU / multi-group -> clear via len=0 */
+		mask = 1ULL;
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&mask, 4, 0, 0) ==
+		      STATUS_INFO_LENGTH_MISMATCH, "ProcessDefaultCpuSets(0x42) rejects 4-byte set");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&mask, 8, 0, 0) == STATUS_SUCCESS,
+		      "ProcessDefaultCpuSets(0x42) accepts valid online CPU mask");
+		got = 0;
+		CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&got, 8, (uintptr_t)&ret_len, 0) ==
+		      STATUS_SUCCESS && got == 1ULL, "ProcessDefaultCpuSets(0x42) round-trips mask=1");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&bad_mask, 8, 0, 0) ==
+		      (int32_t)0xC00001AF, "ProcessDefaultCpuSets(0x42) rejects offline CPU bit");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x42, (uintptr_t)two_masks, 16, 0, 0) ==
+		      (int32_t)0xC00001AF, "ProcessDefaultCpuSets(0x42) rejects >1 group mask");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x42, 0, 0, 0, 0) == STATUS_SUCCESS,
+		      "ProcessDefaultCpuSets(0x42) len=0 clears mask");
+		CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x42, (uintptr_t)&got, 8, (uintptr_t)&ret_len, 0) ==
+		      STATUS_SUCCESS && got == 0ULL, "ProcessDefaultCpuSets(0x42) cleared to 0");
+
+		/* ProcessAllowedCpuSets(0x43): unprivileged denied, privileged succeeds */
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x43, (uintptr_t)&mask, 4, 0, 0) ==
+		      STATUS_INFO_LENGTH_MISMATCH, "ProcessAllowedCpuSets(0x43) checks length before privilege");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x43, (uintptr_t)&mask, 8, 0, 0) ==
+		      STATUS_ACCESS_DENIED, "ProcessAllowedCpuSets(0x43) denies unprivileged caller");
+		CHECK(svc_call(s_adj_priv, (uint64_t)-4LL, 0, (uintptr_t)&tp, sizeof(tp), 0, 0) == STATUS_SUCCESS,
+		      "enable SeIncreaseBasePriorityPrivilege for AllowedCpuSets test");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x43, (uintptr_t)&mask, 8, 0, 0) == STATUS_SUCCESS,
+		      "ProcessAllowedCpuSets(0x43) succeeds with privilege");
+		got = 0;
+		CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x43, (uintptr_t)&got, 8, (uintptr_t)&ret_len, 0) ==
+		      STATUS_SUCCESS && got == 1ULL, "ProcessAllowedCpuSets(0x43) round-trips mask=1");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x43, 0, 0, 0, 0) == STATUS_SUCCESS,
+		      "ProcessAllowedCpuSets(0x43) len=0 clears mask");
+		tp.attrs = 0U;
+		(void)svc_call(s_adj_priv, (uint64_t)-4LL, 0, (uintptr_t)&tp, sizeof(tp), 0, 0);
+
+		/* ProcessHandleTracing(0x20): 0/4/8 accepted, 2 rejected */
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x20, (uintptr_t)ht_flags, 2, 0, 0) ==
+		      STATUS_INFO_LENGTH_MISMATCH, "ProcessHandleTracing(0x20) rejects 2-byte buffer");
+		CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x20, (uintptr_t)ht_flags, 4, 0, 0) == STATUS_SUCCESS &&
+		      svc_call(s_set_proc, CURRENT_PROCESS, 0x20, (uintptr_t)ht_flags, 8, 0, 0) == STATUS_SUCCESS &&
+		      svc_call(s_set_proc, CURRENT_PROCESS, 0x20, 0, 0, 0, 0) == STATUS_SUCCESS,
+		      "ProcessHandleTracing(0x20) accepts 4, 8, and 0 bytes");
+	}
+
 	close(g_fd);
 	printf("ps_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

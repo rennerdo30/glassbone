@@ -25,14 +25,18 @@
 #define STATUS_ACCESS_VIOLATION     ((int32_t)0xC0000005)
 #define STATUS_INVALID_HANDLE       ((int32_t)0xC0000008)
 #define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
+#define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL     ((int32_t)0xC0000023)
+#define STATUS_INVALID_CPU_SET      ((int32_t)0xC00001AF)
 
 #define CLS_BASIC                       0U
 #define CLS_PROCESSOR                   1U
 #define CLS_PERFORMANCE                 2U
 #define CLS_PROCESSOR_PERFORMANCE       8U
 #define CLS_CODEINTEGRITY_POLICY        0xA4U
+#define CLS_ALLOWED_CPU_SETS            0xA8U
 #define CLS_CPU_SET                     0xAFU
+#define CLS_WORKLOAD_ALLOWED_CPU_SETS   0xCCU
 #define CLS_PROCESSOR_FEATURES_BITMAP   0xFAU
 
 #define BASIC_SIZE                  0x40U
@@ -91,6 +95,7 @@ _Static_assert(sizeof(struct abi_cpu_perf) == CPU_PERF_ENTRY_SIZE,
 static int g_fd = -1;
 static int32_t g_svc_qsi = -1;
 static int32_t g_svc_qsi_ex = -1;
+static int32_t g_svc_ssi = -1;
 static int g_pass;
 static int g_fail;
 
@@ -147,6 +152,20 @@ static int32_t qsi_ex(uint32_t cls, const void *in_buf, uint32_t in_len,
 	req.args[3] = PTR(out_buf);
 	req.args[4] = out_len;
 	req.args[5] = PTR(ret_len);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
+		return (int32_t)0xC0000001;
+	return req.nt_status;
+}
+
+static int32_t ssi(uint32_t cls, const void *buf, uint32_t len)
+{
+	struct gb_service_call req;
+
+	memset(&req, 0, sizeof(req));
+	req.service = (uint32_t)g_svc_ssi;
+	req.args[0] = cls;
+	req.args[1] = PTR(buf);
+	req.args[2] = len;
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
 		return (int32_t)0xC0000001;
 	return req.nt_status;
@@ -697,6 +716,72 @@ static void test_cpu_set_info(const struct abi_basic *basic)
 	      "CpuSet(0xaf): exact-size query with ProcessHandle=-1 succeeds");
 }
 
+static void test_set_cpu_sets_info(void)
+{
+	int32_t s_adj_priv = svc_lookup("NtAdjustPrivilegesToken");
+	uint64_t mask = 1ULL, bad_mask = 0x8000000000000000ULL;
+	uint64_t wl_buf[2] = { 0ULL, 1ULL };
+	uint32_t ret_len = 0;
+	struct __attribute__((packed)) {
+		uint32_t count;
+		uint64_t luid;
+		uint32_t attrs;
+	} tp = { 1U, 14ULL /* SeIncreaseBasePriorityPrivilege */, 2U /* SE_PRIVILEGE_ENABLED */ };
+	struct gb_service_call adj;
+
+	CHECK(g_svc_ssi >= 0 && s_adj_priv >= 0, "Lookup NtSetSystemInformation & NtAdjustPrivilegesToken");
+	if (g_svc_ssi < 0 || s_adj_priv < 0)
+		return;
+
+	/* Both 0xA8 and 0xCC are set-only */
+	CHECK(qsi(CLS_ALLOWED_CPU_SETS, &mask, sizeof(mask), &ret_len) == STATUS_INVALID_INFO_CLASS,
+	      "AllowedCpuSets(0xa8): QSI returns STATUS_INVALID_INFO_CLASS");
+	CHECK(qsi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, sizeof(wl_buf), &ret_len) ==
+	      STATUS_INVALID_INFO_CLASS,
+	      "WorkloadAllowedCpuSets(0xcc): QSI returns STATUS_INVALID_INFO_CLASS");
+
+	/* Length validation precedes privilege check */
+	CHECK(ssi(CLS_ALLOWED_CPU_SETS, &mask, 4) == STATUS_INFO_LENGTH_MISMATCH,
+	      "AllowedCpuSets(0xa8): 4-byte set returns INFO_LENGTH_MISMATCH");
+	CHECK(ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, NULL, 0) == STATUS_INFO_LENGTH_MISMATCH &&
+	      ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, 4) == STATUS_INFO_LENGTH_MISMATCH,
+	      "WorkloadAllowedCpuSets(0xcc): 0/4-byte set returns INFO_LENGTH_MISMATCH");
+
+	/* Unprivileged callers denied */
+	CHECK(ssi(CLS_ALLOWED_CPU_SETS, NULL, 0) == STATUS_ACCESS_DENIED &&
+	      ssi(CLS_ALLOWED_CPU_SETS, &mask, 8) == STATUS_ACCESS_DENIED,
+	      "AllowedCpuSets(0xa8): unprivileged caller returns STATUS_ACCESS_DENIED");
+	CHECK(ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, 8) == STATUS_ACCESS_DENIED,
+	      "WorkloadAllowedCpuSets(0xcc): unprivileged caller returns STATUS_ACCESS_DENIED");
+
+	/* Enable SeIncreaseBasePriorityPrivilege and verify privileged sets */
+	memset(&adj, 0, sizeof(adj));
+	adj.service = (uint32_t)s_adj_priv;
+	adj.args[0] = (uint64_t)-4LL;
+	adj.args[2] = PTR(&tp);
+	adj.args[3] = sizeof(tp);
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &adj) == 0 && adj.nt_status == STATUS_SUCCESS,
+	      "Enable SeIncreaseBasePriorityPrivilege for NtSetSystemInformation");
+
+	CHECK(ssi(CLS_ALLOWED_CPU_SETS, &mask, 8) == STATUS_SUCCESS &&
+	      ssi(CLS_ALLOWED_CPU_SETS, &bad_mask, 8) == STATUS_INVALID_CPU_SET &&
+	      ssi(CLS_ALLOWED_CPU_SETS, NULL, 0) == STATUS_SUCCESS,
+	      "AllowedCpuSets(0xa8): set valid mask, reject offline bit, and clear via len=0");
+	CHECK(ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, 8) == STATUS_SUCCESS &&
+	      ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, 16) == STATUS_SUCCESS,
+	      "WorkloadAllowedCpuSets(0xcc): 8-byte and 16-byte privileged sets succeed");
+	wl_buf[1] = bad_mask;
+	CHECK(ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, 16) == STATUS_INVALID_CPU_SET,
+	      "WorkloadAllowedCpuSets(0xcc): rejects offline CPU bit");
+	wl_buf[0] = 0ULL;
+	wl_buf[1] = 0ULL;
+	CHECK(ssi(CLS_WORKLOAD_ALLOWED_CPU_SETS, wl_buf, 8) == STATUS_SUCCESS,
+	      "WorkloadAllowedCpuSets(0xcc): resets cleanly");
+
+	tp.attrs = 0U;
+	(void)ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &adj);
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -709,6 +794,7 @@ int main(void)
 
 	g_svc_qsi = svc_lookup("NtQuerySystemInformation");
 	g_svc_qsi_ex = svc_lookup("NtQuerySystemInformationEx");
+	g_svc_ssi = svc_lookup("NtSetSystemInformation");
 	CHECK(g_svc_qsi >= 0, "Lookup NtQuerySystemInformation service");
 	if (g_svc_qsi < 0) {
 		close(g_fd);
@@ -724,6 +810,7 @@ int main(void)
 	test_code_integrity_policy_info();
 	test_processor_features_bitmap_info();
 	test_cpu_set_info(&basic);
+	test_set_cpu_sets_info();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

@@ -31,6 +31,7 @@
 #include "nt_alpc.h"
 #include "nt_se.h"
 #include "nt_services.h"
+#include "nt_system_info.h"
 #include "nt_exports.h"
 
 #define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)(~(u64)0))
@@ -103,6 +104,8 @@
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
 #define GB_PROC_INFO_COMMAND_LINE        60U
 #define GB_PROC_INFO_PROTECTION          61U
+#define GB_PROC_INFO_DEFAULT_CPU_SETS    66U /* 0x42 */
+#define GB_PROC_INFO_ALLOWED_CPU_SETS    67U /* 0x43 */
 #define GB_PROC_INFO_SUBSYSTEM_PROCESS   68U
 #define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
 #define GB_PROC_INFO_SUBSYSTEM           75U
@@ -124,6 +127,7 @@
 #define GB_MEM_EXECUTE_OPTION_ENABLE         0x02U
 #define GB_MEM_EXECUTE_OPTION_PERMANENT      0x08U
 #define GB_MEM_EXECUTE_OPTION_VALID_MASK     0x7FU
+#define GB_STATUS_INVALID_CPU_SET            ((NTSTATUS)0xC00001AFL)
 
 struct gb_process_priority_ex_u {
 	u16 valid;
@@ -1631,6 +1635,40 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &subsys, sizeof(subsys));
 		break;
 	}
+	case GB_PROC_INFO_DEFAULT_CPU_SETS:
+	case GB_PROC_INFO_ALLOWED_CPU_SETS: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u64 mask;
+		u32 out_len = sizeof(mask);
+
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (buf_len & 7U) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (!attrs) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			break;
+		}
+		mask = (info_class == GB_PROC_INFO_DEFAULT_CPU_SETS)
+		       ? READ_ONCE(attrs->default_cpu_sets)
+		       : READ_ONCE(attrs->allowed_cpu_sets);
+		if (buf_len >= sizeof(mask) &&
+		    (!buf_ptr || copy_to_user((void __user *)(uintptr_t)buf_ptr,
+					      &mask, sizeof(mask)))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (ret_ptr && put_user(out_len, (u32 __user *)(uintptr_t)ret_ptr)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		st = STATUS_SUCCESS;
+		break;
+	}
 	case GB_PROC_INFO_SEQUENCE_NUMBER: {
 		u64 seq;
 
@@ -2393,6 +2431,70 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			WRITE_ONCE(attrs->handle_checking, value);
 		else if (value <= 1)
 			WRITE_ONCE(attrs->raise_um_exception, value);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_PROC_INFO_HANDLE_TRACING: {
+		u32 flags = 0;
+
+		if (buf_len != 0 && buf_len != 4 && buf_len != 8) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
+		} else if (buf_len > 0 &&
+			   (!buf_ptr || copy_from_user(&flags,
+						       (const void __user *)(uintptr_t)buf_ptr,
+						       sizeof(flags)))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+		} else {
+			WRITE_ONCE(attrs->handle_tracing_flags, buf_len ? flags : 0U);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_DEFAULT_CPU_SETS:
+	case GB_PROC_INFO_ALLOWED_CPU_SETS: {
+		u64 mask = 0;
+
+		if (buf_len & 7U) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (!(granted & (GB_PROCESS_SET_LIMITED | GB_PROCESS_SET_INFORMATION))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (info_class == GB_PROC_INFO_ALLOWED_CPU_SETS &&
+		    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			break;
+		}
+		if (buf_len > sizeof(mask)) {
+			st = GB_STATUS_INVALID_CPU_SET;
+			break;
+		}
+		if (buf_len == sizeof(mask)) {
+			if (!buf_ptr ||
+			    copy_from_user(&mask, (const void __user *)(uintptr_t)buf_ptr,
+					   sizeof(mask))) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+			if (mask & ~gb_sysinfo_online_cpu_mask(NULL)) {
+				st = GB_STATUS_INVALID_CPU_SET;
+				break;
+			}
+		}
+		if (info_class == GB_PROC_INFO_DEFAULT_CPU_SETS)
+			WRITE_ONCE(attrs->default_cpu_sets, mask);
+		else
+			WRITE_ONCE(attrs->allowed_cpu_sets, mask);
 		st = STATUS_SUCCESS;
 		break;
 	}
