@@ -755,6 +755,183 @@ static void test_access_check(void)
 		      acc_st, granted);
 	}
 
+	/* [MS-DTYP] 2.4.4.17 Conditional ACEs (0x09 ALLOW / 0x0A DENY with "artx" bytecode) */
+	{
+		/* artx + SID(SID_CUSTOM_B, 12B) + Member_of(0x89) -> 4+1+4+12+1 = 22 -> 24B */
+		uint8_t cond_member_true[24] = { 'a', 'r', 't', 'x', 0x51, 12, 0, 0, 0 };
+		/* artx + SID(SID_ADMINS, 16B) + Member_of(0x89) -> 4+1+4+16+1 = 26 -> 28B */
+		uint8_t cond_member_false[28] = { 'a', 'r', 't', 'x', 0x51, 16, 0, 0, 0 };
+		/* artx + User_Attribute("X") + Int32(1) + == -> UNKNOWN (4+7+11+1 = 23 -> 24B) */
+		uint8_t cond_unknown[24] = {
+			'a', 'r', 't', 'x',
+			0xF9, 2, 0, 0, 0, 'X', 0,
+			0x03, 1, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x02,
+			0x80, 0x00
+		};
+		/* Malformed ApplicationData (not "artx") -> 4B */
+		uint8_t cond_bad[4] = { 'B', 'A', 'D', '!' };
+		uint8_t c_sd[256];
+		uint8_t *c_acl = c_sd + 20;
+		uint8_t *q;
+		uint16_t sz0, sz1, sz2;
+
+		memcpy(cond_member_true + 9, SID_CUSTOM_B, sizeof(SID_CUSTOM_B));
+		cond_member_true[21] = 0x89; /* Member_of */
+		memcpy(cond_member_false + 9, SID_ADMINS, sizeof(SID_ADMINS));
+		cond_member_false[25] = 0x89; /* Member_of */
+
+		/* 1. Mixed 0x00 + 0x09(TRUE) + 0x09(FALSE) DACL */
+		memset(c_sd, 0, sizeof(c_sd));
+		c_sd[0] = 1;
+		*(uint16_t *)(c_sd + 2) = 0x8004;
+		*(uint32_t *)(c_sd + 16) = 20;
+		sz0 = 8 + sizeof(SID_CUSTOM_B);
+		sz1 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_member_true);
+		sz2 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_member_false);
+		c_acl[0] = 4;
+		*(uint16_t *)(c_acl + 2) = 8 + sz0 + sz1 + sz2;
+		*(uint16_t *)(c_acl + 4) = 3;
+		q = c_acl + 8;
+		q[0] = 0; /* unconditional ALLOW 0x0001 to SID_CUSTOM_B */
+		*(uint16_t *)(q + 2) = sz0;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_CUSTOM_B, sizeof(SID_CUSTOM_B));
+		q += sz0;
+		q[0] = 9; /* conditional ALLOW 0x0002 to Everyone if Member_of(SID_CUSTOM_B) */
+		*(uint16_t *)(q + 2) = sz1;
+		*(uint32_t *)(q + 4) = 0x0002;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+		memcpy(q + 8 + sizeof(SID_EVERYONE), cond_member_true, sizeof(cond_member_true));
+		q += sz1;
+		q[0] = 9; /* conditional ALLOW 0x0004 to Everyone if Member_of(SID_ADMINS) */
+		*(uint16_t *)(q + 2) = sz2;
+		*(uint32_t *)(q + 4) = 0x0004;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+		memcpy(q + 8 + sizeof(SID_EVERYONE), cond_member_false, sizeof(cond_member_false));
+
+		a[0] = (uint64_t)(uintptr_t)c_sd;
+		a[1] = tok;
+		pset_len = sizeof(pset);
+		a[2] = 0x0001;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0001,
+		      "Mixed 0x00+0x09 unconditional READ allowed: acc=0x%x granted=0x%x", acc_st, granted);
+
+		pset_len = sizeof(pset);
+		a[2] = 0x0002;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0002,
+		      "Conditional 0x09 Member_of(TRUE) grants WRITE: acc=0x%x granted=0x%x", acc_st, granted);
+
+		pset_len = sizeof(pset);
+		a[2] = 0x0004;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+		      "Conditional 0x09 Member_of(FALSE) denies EXEC: acc=0x%x granted=0x%x", acc_st, granted);
+
+		/* 2. 3-valued UNKNOWN on 0x09 (ALLOW skips) */
+		memset(c_sd, 0, sizeof(c_sd));
+		c_sd[0] = 1;
+		*(uint16_t *)(c_sd + 2) = 0x8004;
+		*(uint32_t *)(c_sd + 16) = 20;
+		sz0 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_unknown);
+		c_acl[0] = 4;
+		*(uint16_t *)(c_acl + 2) = 8 + sz0;
+		*(uint16_t *)(c_acl + 4) = 1;
+		q = c_acl + 8;
+		q[0] = 9;
+		*(uint16_t *)(q + 2) = sz0;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+		memcpy(q + 8 + sizeof(SID_EVERYONE), cond_unknown, sizeof(cond_unknown));
+
+		pset_len = sizeof(pset);
+		a[2] = 0x0001;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+		      "Conditional 0x09 UNKNOWN attribute skips ALLOW: acc=0x%x granted=0x%x", acc_st, granted);
+
+		/* 3. 3-valued UNKNOWN on 0x0A (DENY applies, fail-closed) before unconditional ALLOW */
+		memset(c_sd, 0, sizeof(c_sd));
+		c_sd[0] = 1;
+		*(uint16_t *)(c_sd + 2) = 0x8004;
+		*(uint32_t *)(c_sd + 16) = 20;
+		sz0 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_unknown);
+		sz1 = 8 + sizeof(SID_EVERYONE);
+		c_acl[0] = 4;
+		*(uint16_t *)(c_acl + 2) = 8 + sz0 + sz1;
+		*(uint16_t *)(c_acl + 4) = 2;
+		q = c_acl + 8;
+		q[0] = 10; /* ACCESS_DENIED_CALLBACK_ACE_TYPE */
+		*(uint16_t *)(q + 2) = sz0;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+		memcpy(q + 8 + sizeof(SID_EVERYONE), cond_unknown, sizeof(cond_unknown));
+		q += sz0;
+		q[0] = 0;
+		*(uint16_t *)(q + 2) = sz1;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+
+		pset_len = sizeof(pset);
+		a[2] = 0x0001;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+		      "Conditional 0x0A UNKNOWN attribute fails closed (DENY): acc=0x%x granted=0x%x",
+		      acc_st, granted);
+
+		/* 4. 0x0A DENY with FALSE condition skips deny -> following ALLOW grants */
+		memset(c_sd, 0, sizeof(c_sd));
+		c_sd[0] = 1;
+		*(uint16_t *)(c_sd + 2) = 0x8004;
+		*(uint32_t *)(c_sd + 16) = 20;
+		sz0 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_member_false);
+		sz1 = 8 + sizeof(SID_EVERYONE);
+		c_acl[0] = 4;
+		*(uint16_t *)(c_acl + 2) = 8 + sz0 + sz1;
+		*(uint16_t *)(c_acl + 4) = 2;
+		q = c_acl + 8;
+		q[0] = 10;
+		*(uint16_t *)(q + 2) = sz0;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+		memcpy(q + 8 + sizeof(SID_EVERYONE), cond_member_false, sizeof(cond_member_false));
+		q += sz0;
+		q[0] = 0;
+		*(uint16_t *)(q + 2) = sz1;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+
+		pset_len = sizeof(pset);
+		a[2] = 0x0001;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0001,
+		      "Conditional 0x0A Member_of(FALSE) skips DENY: acc=0x%x granted=0x%x",
+		      acc_st, granted);
+
+		/* 5. Malformed 0x09 ("BAD!") fails closed in NtAccessCheck */
+		memset(c_sd, 0, sizeof(c_sd));
+		c_sd[0] = 1;
+		*(uint16_t *)(c_sd + 2) = 0x8004;
+		*(uint32_t *)(c_sd + 16) = 20;
+		sz0 = 8 + sizeof(SID_EVERYONE) + sizeof(cond_bad);
+		c_acl[0] = 4;
+		*(uint16_t *)(c_acl + 2) = 8 + sz0;
+		*(uint16_t *)(c_acl + 4) = 1;
+		q = c_acl + 8;
+		q[0] = 9;
+		*(uint16_t *)(q + 2) = sz0;
+		*(uint32_t *)(q + 4) = 0x0001;
+		memcpy(q + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+		memcpy(q + 8 + sizeof(SID_EVERYONE), cond_bad, sizeof(cond_bad));
+
+		pset_len = sizeof(pset);
+		a[2] = 0x0001;
+		st = svc_call("NtAccessCheck", a, 8);
+		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED && granted == 0,
+		      "Malformed 0x09 condition fails closed: acc=0x%x granted=0x%x", acc_st, granted);
+	}
+
 	/* ACCESS_SYSTEM_SECURITY without SeSecurityPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
 	{
 		uint8_t null_dacl_sd[32];

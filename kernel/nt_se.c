@@ -989,6 +989,634 @@ static u32 gb_se_map_generic(u32 mask, const struct gb_generic_mapping *map)
 	return mask;
 }
 
+/* ---- [MS-DTYP] 2.4.4.17 Conditional ACE bytecode validator & evaluator ---- */
+
+#define GB_SE_COND_MAX_STEPS     512U
+#define GB_SE_COND_MAX_STACK     32U
+#define GB_SE_COND_MAX_COMP_ELEM 64U
+
+enum gb_se_cond_result {
+	GB_COND_FALSE   = 0,
+	GB_COND_TRUE    = 1,
+	GB_COND_UNKNOWN = 2,
+};
+
+enum gb_se_cond_vkind {
+	GB_COND_V_UNKNOWN   = 0,
+	GB_COND_V_BOOL      = 1,
+	GB_COND_V_INT       = 2,
+	GB_COND_V_UNICODE   = 3,
+	GB_COND_V_OCTET     = 4,
+	GB_COND_V_SID       = 5,
+	GB_COND_V_COMPOSITE = 6,
+};
+
+struct gb_se_cond_val {
+	u8 kind;
+	u8 tri;
+	u16 _pad;
+	u32 len;
+	union {
+		s64 num;
+		const u8 *ptr;
+	};
+};
+
+static inline u32 gb_se_le32(const u8 *p)
+{
+	u32 v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline s64 gb_se_le64s(const u8 *p)
+{
+	s64 v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline u16 gb_se_cond_tolower(u16 c)
+{
+	return (c >= 'A' && c <= 'Z') ? (u16)(c + 32U) : c;
+}
+
+/* Parse one literal token inside a composite payload (0x50). */
+static bool gb_se_cond_read_lit(const u8 *buf, u32 len, u32 *pos,
+				struct gb_se_cond_val *out, bool validate_only)
+{
+	u8 op;
+
+	if (*pos >= len)
+		return false;
+	op = buf[(*pos)++];
+	memset(out, 0, sizeof(*out));
+
+	switch (op) {
+	case 0x01: /* Signed Int8 */
+	case 0x02: /* Signed Int16 */
+	case 0x03: /* Signed Int32 */
+	case 0x04: /* Signed Int64 */ {
+		u8 sign, base;
+
+		if (len - *pos < 10U)
+			return false;
+		sign = buf[*pos + 8U];
+		base = buf[*pos + 9U];
+		if (sign < 1U || sign > 3U || base < 1U || base > 3U)
+			return false;
+		out->kind = GB_COND_V_INT;
+		out->num = gb_se_le64s(buf + *pos);
+		*pos += 10U;
+		return true;
+	}
+	case 0x10: /* Unicode string */ {
+		u32 slen;
+
+		if (len - *pos < 4U)
+			return false;
+		slen = gb_se_le32(buf + *pos);
+		*pos += 4U;
+		if ((slen & 1U) || slen > len - *pos)
+			return false;
+		out->kind = GB_COND_V_UNICODE;
+		out->ptr = buf + *pos;
+		out->len = slen;
+		*pos += slen;
+		return true;
+	}
+	case 0x18: /* Octet string */ {
+		u32 slen;
+
+		if (len - *pos < 4U)
+			return false;
+		slen = gb_se_le32(buf + *pos);
+		*pos += 4U;
+		if (slen > len - *pos)
+			return false;
+		out->kind = GB_COND_V_OCTET;
+		out->ptr = buf + *pos;
+		out->len = slen;
+		*pos += slen;
+		return true;
+	}
+	case 0x51: /* SID */ {
+		u32 slen;
+		struct gb_se_sid sid;
+
+		if (len - *pos < 4U)
+			return false;
+		slen = gb_se_le32(buf + *pos);
+		*pos += 4U;
+		if (slen < 8U || slen > len - *pos)
+			return false;
+		if (validate_only &&
+		    (!gb_se_sid_from_buf(buf + *pos, slen, &sid) || sid.len != slen))
+			return false;
+		out->kind = GB_COND_V_SID;
+		out->ptr = buf + *pos;
+		out->len = slen;
+		*pos += slen;
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+/* Validate a composite literal payload (0x50) iteratively with bounded depth. */
+static bool gb_se_cond_validate_composite(const u8 *buf, u32 len)
+{
+	struct {
+		const u8 *ptr;
+		u32 len;
+		u32 pos;
+	} frames[4];
+	u32 sp = 0, steps = 0;
+
+	if (!len)
+		return false;
+	frames[0].ptr = buf;
+	frames[0].len = len;
+	frames[0].pos = 0;
+	sp = 1;
+
+	while (sp > 0) {
+		u32 f = sp - 1U;
+		u8 op;
+
+		if (frames[f].pos >= frames[f].len) {
+			sp--;
+			continue;
+		}
+		if (++steps > GB_SE_COND_MAX_STEPS)
+			return false;
+		op = frames[f].ptr[frames[f].pos];
+		if (op == 0x50) {
+			u32 slen;
+
+			if (sp >= ARRAY_SIZE(frames) || frames[f].len - frames[f].pos < 5U)
+				return false;
+			slen = gb_se_le32(frames[f].ptr + frames[f].pos + 1U);
+			frames[f].pos += 5U;
+			if (!slen || slen > frames[f].len - frames[f].pos)
+				return false;
+			frames[sp].ptr = frames[f].ptr + frames[f].pos;
+			frames[sp].len = slen;
+			frames[sp].pos = 0;
+			frames[f].pos += slen;
+			sp++;
+		} else {
+			struct gb_se_cond_val dummy;
+
+			if (!gb_se_cond_read_lit(frames[f].ptr, frames[f].len,
+						 &frames[f].pos, &dummy, true))
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Validate [MS-DTYP] 2.4.4.17 conditional ACE ApplicationData.
+ * Empty ApplicationData is valid and evaluates to TRUE.
+ */
+static bool gb_se_validate_cond_expr(const u8 *expr, u32 len)
+{
+	u32 pos = 4U, depth = 0, steps = 0;
+
+	if (len == 0)
+		return true;
+	if (len < 4U || memcmp(expr, "artx", 4) != 0)
+		return false;
+
+	while (pos < len) {
+		u8 op = expr[pos];
+
+		if (++steps > GB_SE_COND_MAX_STEPS)
+			return false;
+		if (op == 0x00) {
+			while (pos < len) {
+				if (expr[pos++] != 0x00)
+					return false;
+			}
+			break;
+		}
+		if (op >= 0x01 && op <= 0x04) {
+			struct gb_se_cond_val dummy;
+
+			if (depth >= GB_SE_COND_MAX_STACK ||
+			    !gb_se_cond_read_lit(expr, len, &pos, &dummy, true))
+				return false;
+			depth++;
+		} else if (op == 0x10 || op == 0x18 || op == 0x51) {
+			struct gb_se_cond_val dummy;
+
+			if (depth >= GB_SE_COND_MAX_STACK ||
+			    !gb_se_cond_read_lit(expr, len, &pos, &dummy, true))
+				return false;
+			depth++;
+		} else if (op == 0x50) {
+			u32 slen;
+
+			pos++;
+			if (depth >= GB_SE_COND_MAX_STACK || len - pos < 4U)
+				return false;
+			slen = gb_se_le32(expr + pos);
+			pos += 4U;
+			if (!slen || slen > len - pos ||
+			    !gb_se_cond_validate_composite(expr + pos, slen))
+				return false;
+			pos += slen;
+			depth++;
+		} else if (op >= 0xF8 && op <= 0xFB) {
+			u32 slen;
+
+			pos++;
+			if (depth >= GB_SE_COND_MAX_STACK || len - pos < 4U)
+				return false;
+			slen = gb_se_le32(expr + pos);
+			pos += 4U;
+			if (!slen || (slen & 1U) || slen > len - pos)
+				return false;
+			pos += slen;
+			depth++;
+		} else if (op == 0x87 || op == 0x89 || op == 0x8A || op == 0x8B ||
+			   op == 0x8C || op == 0x8D || op == 0x90 || op == 0x91 ||
+			   op == 0x92 || op == 0x93 || op == 0xA2) {
+			pos++;
+			if (depth < 1U)
+				return false;
+		} else if ((op >= 0x80 && op <= 0x86) || op == 0x88 ||
+			   op == 0x8E || op == 0x8F || op == 0xA0 || op == 0xA1) {
+			pos++;
+			if (depth < 2U)
+				return false;
+			depth--;
+		} else {
+			return false;
+		}
+	}
+	return depth == 1U;
+}
+
+static enum gb_se_cond_result gb_se_cond_cmp_scalar(u8 op,
+						    const struct gb_se_cond_val *lhs,
+						    const struct gb_se_cond_val *rhs)
+{
+	int cmp;
+
+	if (lhs->kind == GB_COND_V_UNKNOWN || rhs->kind == GB_COND_V_UNKNOWN)
+		return GB_COND_UNKNOWN;
+	if (lhs->kind != rhs->kind)
+		return GB_COND_UNKNOWN;
+
+	switch (lhs->kind) {
+	case GB_COND_V_INT:
+		cmp = (lhs->num < rhs->num) ? -1 : (lhs->num > rhs->num) ? 1 : 0;
+		break;
+	case GB_COND_V_UNICODE: {
+		u32 n1 = lhs->len / 2U, n2 = rhs->len / 2U;
+		u32 n = min_t(u32, n1, n2), i;
+
+		cmp = 0;
+		for (i = 0; i < n; i++) {
+			u16 c1, c2;
+
+			memcpy(&c1, lhs->ptr + i * 2U, 2);
+			memcpy(&c2, rhs->ptr + i * 2U, 2);
+			c1 = gb_se_cond_tolower(c1);
+			c2 = gb_se_cond_tolower(c2);
+			if (c1 != c2) {
+				cmp = (c1 < c2) ? -1 : 1;
+				break;
+			}
+		}
+		if (!cmp && n1 != n2)
+			cmp = (n1 < n2) ? -1 : 1;
+		break;
+	}
+	case GB_COND_V_OCTET:
+	case GB_COND_V_SID:
+		if (op != 0x80 && op != 0x81)
+			return GB_COND_UNKNOWN;
+		cmp = (lhs->len == rhs->len && !memcmp(lhs->ptr, rhs->ptr, lhs->len)) ? 0 : 1;
+		break;
+	default:
+		return GB_COND_UNKNOWN;
+	}
+
+	switch (op) {
+	case 0x80: /* == */ return cmp == 0 ? GB_COND_TRUE : GB_COND_FALSE;
+	case 0x81: /* != */ return cmp != 0 ? GB_COND_TRUE : GB_COND_FALSE;
+	case 0x82: /* <  */ return cmp < 0 ? GB_COND_TRUE : GB_COND_FALSE;
+	case 0x83: /* <= */ return cmp <= 0 ? GB_COND_TRUE : GB_COND_FALSE;
+	case 0x84: /* >  */ return cmp > 0 ? GB_COND_TRUE : GB_COND_FALSE;
+	case 0x85: /* >= */ return cmp >= 0 ? GB_COND_TRUE : GB_COND_FALSE;
+	default:
+		return GB_COND_UNKNOWN;
+	}
+}
+
+/* Checks whether `needle` matches any element of scalar-or-composite `haystack`. */
+static enum gb_se_cond_result gb_se_cond_in_set(const struct gb_se_cond_val *haystack,
+						const struct gb_se_cond_val *needle)
+{
+	u32 pos = 0, elems = 0;
+
+	if (haystack->kind != GB_COND_V_COMPOSITE)
+		return gb_se_cond_cmp_scalar(0x80, haystack, needle);
+
+	while (pos < haystack->len) {
+		struct gb_se_cond_val item;
+		enum gb_se_cond_result r;
+
+		if (++elems > GB_SE_COND_MAX_COMP_ELEM ||
+		    !gb_se_cond_read_lit(haystack->ptr, haystack->len, &pos, &item, false))
+			return GB_COND_UNKNOWN;
+		r = gb_se_cond_cmp_scalar(0x80, &item, needle);
+		if (r == GB_COND_UNKNOWN)
+			return GB_COND_UNKNOWN;
+		if (r == GB_COND_TRUE)
+			return GB_COND_TRUE;
+	}
+	return GB_COND_FALSE;
+}
+
+static enum gb_se_cond_result gb_se_cond_eval_set_op(u8 op,
+						     const struct gb_se_cond_val *lhs,
+						     const struct gb_se_cond_val *rhs)
+{
+	bool is_contains = (op == 0x86 || op == 0x8E);
+	bool negate = (op == 0x8E || op == 0x8F);
+	enum gb_se_cond_result res;
+
+	if (lhs->kind == GB_COND_V_UNKNOWN || rhs->kind == GB_COND_V_UNKNOWN)
+		return GB_COND_UNKNOWN;
+
+	if (is_contains) {
+		/* Contains: every element of RHS must appear in LHS. */
+		if (rhs->kind != GB_COND_V_COMPOSITE) {
+			res = gb_se_cond_in_set(lhs, rhs);
+		} else {
+			u32 pos = 0, elems = 0;
+
+			res = GB_COND_TRUE;
+			while (pos < rhs->len) {
+				struct gb_se_cond_val item;
+				enum gb_se_cond_result r;
+
+				if (++elems > GB_SE_COND_MAX_COMP_ELEM ||
+				    !gb_se_cond_read_lit(rhs->ptr, rhs->len, &pos, &item, false))
+					return GB_COND_UNKNOWN;
+				r = gb_se_cond_in_set(lhs, &item);
+				if (r == GB_COND_UNKNOWN)
+					return GB_COND_UNKNOWN;
+				if (r == GB_COND_FALSE) {
+					res = GB_COND_FALSE;
+					break;
+				}
+			}
+		}
+	} else {
+		/* Any_of: at least one element of LHS must appear in RHS. */
+		if (lhs->kind != GB_COND_V_COMPOSITE) {
+			res = gb_se_cond_in_set(rhs, lhs);
+		} else {
+			u32 pos = 0, elems = 0;
+
+			res = GB_COND_FALSE;
+			while (pos < lhs->len) {
+				struct gb_se_cond_val item;
+				enum gb_se_cond_result r;
+
+				if (++elems > GB_SE_COND_MAX_COMP_ELEM ||
+				    !gb_se_cond_read_lit(lhs->ptr, lhs->len, &pos, &item, false))
+					return GB_COND_UNKNOWN;
+				r = gb_se_cond_in_set(rhs, &item);
+				if (r == GB_COND_UNKNOWN)
+					return GB_COND_UNKNOWN;
+				if (r == GB_COND_TRUE) {
+					res = GB_COND_TRUE;
+					break;
+				}
+			}
+		}
+	}
+
+	if (res == GB_COND_UNKNOWN)
+		return GB_COND_UNKNOWN;
+	if (negate)
+		return res == GB_COND_TRUE ? GB_COND_FALSE : GB_COND_TRUE;
+	return res;
+}
+
+static enum gb_se_cond_result gb_se_cond_eval_member_locked(const struct gb_se_token *tok,
+							    u8 op,
+							    const struct gb_se_cond_val *arg)
+{
+	bool is_device = (op == 0x8A || op == 0x8C || op == 0x91 || op == 0x93);
+	bool is_any = (op == 0x8B || op == 0x8C || op == 0x92 || op == 0x93);
+	bool negate = (op == 0x90 || op == 0x91 || op == 0x92 || op == 0x93);
+	bool matched_all = true, matched_any = false;
+	u32 count = 0;
+
+	if (arg->kind == GB_COND_V_SID) {
+		struct gb_se_sid sid;
+		bool m;
+
+		if (!gb_se_sid_from_buf(arg->ptr, arg->len, &sid) || sid.len != arg->len)
+			return GB_COND_UNKNOWN;
+		m = !is_device && gb_se_token_matches_sid_locked(tok, &sid, false);
+		matched_all = m;
+		matched_any = m;
+		count = 1U;
+	} else if (arg->kind == GB_COND_V_COMPOSITE) {
+		u32 pos = 0;
+
+		while (pos < arg->len) {
+			struct gb_se_cond_val item;
+			struct gb_se_sid sid;
+			bool m;
+
+			if (++count > GB_SE_COND_MAX_COMP_ELEM ||
+			    !gb_se_cond_read_lit(arg->ptr, arg->len, &pos, &item, false) ||
+			    item.kind != GB_COND_V_SID ||
+			    !gb_se_sid_from_buf(item.ptr, item.len, &sid) ||
+			    sid.len != item.len)
+				return GB_COND_UNKNOWN;
+			m = !is_device && gb_se_token_matches_sid_locked(tok, &sid, false);
+			if (m)
+				matched_any = true;
+			else
+				matched_all = false;
+		}
+	} else {
+		return GB_COND_UNKNOWN;
+	}
+
+	if (!count)
+		return GB_COND_UNKNOWN;
+	{
+		bool res = is_any ? matched_any : matched_all;
+
+		if (negate)
+			res = !res;
+		return res ? GB_COND_TRUE : GB_COND_FALSE;
+	}
+}
+
+/*
+ * Evaluate [MS-DTYP] 2.4.4.17 conditional ACE bytecode with 3-valued logic.
+ * Caller holds down_read(&tok->lock).
+ */
+static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_token *tok,
+							  const u8 *expr, u32 len)
+{
+	struct gb_se_cond_val stack[GB_SE_COND_MAX_STACK];
+	u32 pos = 4U, sp = 0, steps = 0;
+
+	if (len == 0)
+		return GB_COND_TRUE;
+	if (len < 4U || memcmp(expr, "artx", 4) != 0)
+		return GB_COND_UNKNOWN;
+
+	while (pos < len) {
+		u8 op = expr[pos];
+
+		if (++steps > GB_SE_COND_MAX_STEPS)
+			return GB_COND_UNKNOWN;
+		if (op == 0x00) {
+			while (pos < len) {
+				if (expr[pos++] != 0x00)
+					return GB_COND_UNKNOWN;
+			}
+			break;
+		}
+		if ((op >= 0x01 && op <= 0x04) || op == 0x10 || op == 0x18 || op == 0x51) {
+			if (sp >= GB_SE_COND_MAX_STACK ||
+			    !gb_se_cond_read_lit(expr, len, &pos, &stack[sp], false))
+				return GB_COND_UNKNOWN;
+			sp++;
+		} else if (op == 0x50) {
+			u32 slen;
+
+			pos++;
+			if (sp >= GB_SE_COND_MAX_STACK || len - pos < 4U)
+				return GB_COND_UNKNOWN;
+			slen = gb_se_le32(expr + pos);
+			pos += 4U;
+			if (!slen || slen > len - pos)
+				return GB_COND_UNKNOWN;
+			memset(&stack[sp], 0, sizeof(stack[sp]));
+			stack[sp].kind = GB_COND_V_COMPOSITE;
+			stack[sp].ptr = expr + pos;
+			stack[sp].len = slen;
+			pos += slen;
+			sp++;
+		} else if (op >= 0xF8 && op <= 0xFB) {
+			u32 slen;
+
+			pos++;
+			if (sp >= GB_SE_COND_MAX_STACK || len - pos < 4U)
+				return GB_COND_UNKNOWN;
+			slen = gb_se_le32(expr + pos);
+			pos += 4U;
+			if (!slen || (slen & 1U) || slen > len - pos)
+				return GB_COND_UNKNOWN;
+			pos += slen;
+			/* Claim/resource attributes are not populated; fail-closed as UNKNOWN. */
+			memset(&stack[sp], 0, sizeof(stack[sp]));
+			stack[sp].kind = GB_COND_V_UNKNOWN;
+			sp++;
+		} else if (op == 0x87 || op == 0x8D) { /* Exists / Not_Exists */
+			pos++;
+			if (sp < 1U)
+				return GB_COND_UNKNOWN;
+			stack[sp - 1U].kind = GB_COND_V_BOOL;
+			stack[sp - 1U].tri = GB_COND_UNKNOWN;
+		} else if (op == 0x89 || op == 0x8A || op == 0x8B || op == 0x8C ||
+			   op == 0x90 || op == 0x91 || op == 0x92 || op == 0x93) {
+			enum gb_se_cond_result r;
+
+			pos++;
+			if (sp < 1U)
+				return GB_COND_UNKNOWN;
+			r = gb_se_cond_eval_member_locked(tok, op, &stack[sp - 1U]);
+			stack[sp - 1U].kind = GB_COND_V_BOOL;
+			stack[sp - 1U].tri = (u8)r;
+		} else if (op >= 0x80 && op <= 0x85) {
+			enum gb_se_cond_result r;
+
+			pos++;
+			if (sp < 2U)
+				return GB_COND_UNKNOWN;
+			r = gb_se_cond_cmp_scalar(op, &stack[sp - 2U], &stack[sp - 1U]);
+			sp--;
+			stack[sp - 1U].kind = GB_COND_V_BOOL;
+			stack[sp - 1U].tri = (u8)r;
+		} else if (op == 0x86 || op == 0x88 || op == 0x8E || op == 0x8F) {
+			enum gb_se_cond_result r;
+
+			pos++;
+			if (sp < 2U)
+				return GB_COND_UNKNOWN;
+			r = gb_se_cond_eval_set_op(op, &stack[sp - 2U], &stack[sp - 1U]);
+			sp--;
+			stack[sp - 1U].kind = GB_COND_V_BOOL;
+			stack[sp - 1U].tri = (u8)r;
+		} else if (op == 0xA0 || op == 0xA1) { /* && / || (Kleene 3-valued logic) */
+			enum gb_se_cond_result a, b, r;
+
+			pos++;
+			if (sp < 2U)
+				return GB_COND_UNKNOWN;
+			a = (stack[sp - 2U].kind == GB_COND_V_BOOL)
+			    ? (enum gb_se_cond_result)stack[sp - 2U].tri : GB_COND_UNKNOWN;
+			b = (stack[sp - 1U].kind == GB_COND_V_BOOL)
+			    ? (enum gb_se_cond_result)stack[sp - 1U].tri : GB_COND_UNKNOWN;
+			if (op == 0xA0) {
+				if (a == GB_COND_FALSE || b == GB_COND_FALSE)
+					r = GB_COND_FALSE;
+				else if (a == GB_COND_TRUE && b == GB_COND_TRUE)
+					r = GB_COND_TRUE;
+				else
+					r = GB_COND_UNKNOWN;
+			} else {
+				if (a == GB_COND_TRUE || b == GB_COND_TRUE)
+					r = GB_COND_TRUE;
+				else if (a == GB_COND_FALSE && b == GB_COND_FALSE)
+					r = GB_COND_FALSE;
+				else
+					r = GB_COND_UNKNOWN;
+			}
+			sp--;
+			stack[sp - 1U].kind = GB_COND_V_BOOL;
+			stack[sp - 1U].tri = (u8)r;
+		} else if (op == 0xA2) { /* ! */
+			enum gb_se_cond_result a, r;
+
+			pos++;
+			if (sp < 1U)
+				return GB_COND_UNKNOWN;
+			a = (stack[sp - 1U].kind == GB_COND_V_BOOL)
+			    ? (enum gb_se_cond_result)stack[sp - 1U].tri : GB_COND_UNKNOWN;
+			r = (a == GB_COND_TRUE) ? GB_COND_FALSE :
+			    (a == GB_COND_FALSE) ? GB_COND_TRUE : GB_COND_UNKNOWN;
+			stack[sp - 1U].kind = GB_COND_V_BOOL;
+			stack[sp - 1U].tri = (u8)r;
+		} else {
+			return GB_COND_UNKNOWN;
+		}
+	}
+
+	if (sp != 1U || stack[0].kind != GB_COND_V_BOOL)
+		return GB_COND_UNKNOWN;
+	return (enum gb_se_cond_result)stack[0].tri;
+}
+
 /* ---- Access check core (evaluates DACL + Owner + Privileges) ---- */
 
 static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
@@ -1111,10 +1739,28 @@ static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
 
 			ace_mask = gb_se_map_generic(ace_mask, map);
 			if (gb_se_token_matches_sid_locked(tok, &ace_sid, is_deny)) {
-				if (is_deny)
-					denied |= ace_mask & ~granted;
-				else
-					granted |= ace_mask & ~denied;
+				bool applies = true;
+
+				if (ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+				    ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
+				    ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
+					u32 app_off = sid_off + ace_sid.len;
+					u32 app_len = ace_sz - app_off;
+					enum gb_se_cond_result cr;
+
+					cr = gb_se_eval_cond_expr_locked(tok,
+									 dacl + off + app_off,
+									 app_len);
+					applies = is_deny ? (cr != GB_COND_FALSE)
+							  : (cr == GB_COND_TRUE);
+				}
+				if (applies) {
+					if (is_deny)
+						denied |= ace_mask & ~granted;
+					else
+						granted |= ace_mask & ~denied;
+				}
 			}
 			off += ace_sz;
 		}
@@ -1255,15 +1901,29 @@ static NTSTATUS gb_se_validate_state_acl(const struct gb_se_captured_sd *sd)
 	for (i = 0; i < acl->AceCount; i++) {
 		const ACE_HEADER *ah = (const ACE_HEADER *)(sd->dacl + off);
 		struct gb_se_sid sid;
+		bool is_cb;
 
 		if (sd->len - off < sizeof(*ah) || ah->AceSize < 16 || (ah->AceSize & 3) ||
 		    ah->AceSize > sd->len - off)
 			return STATUS_INVALID_ACL;
-		if (ah->AceType != GB_ACCESS_ALLOWED_ACE_TYPE && ah->AceType != GB_ACCESS_DENIED_ACE_TYPE)
+		is_cb = (ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+			 ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
+		if (!is_cb &&
+		    ah->AceType != GB_ACCESS_ALLOWED_ACE_TYPE &&
+		    ah->AceType != GB_ACCESS_DENIED_ACE_TYPE)
 			return STATUS_NOT_SUPPORTED;
-		if (!gb_se_sid_from_buf(sd->dacl + off + 8, ah->AceSize - 8, &sid) ||
-		    ah->AceSize != 8 + sid.len)
+		if (!gb_se_sid_from_buf(sd->dacl + off + 8, ah->AceSize - 8, &sid))
 			return STATUS_INVALID_ACL;
+		if (is_cb) {
+			u32 app_off = 8U + sid.len;
+
+			if (ah->AceSize < app_off ||
+			    !gb_se_validate_cond_expr(sd->dacl + off + app_off,
+						      ah->AceSize - app_off))
+				return STATUS_INVALID_ACL;
+		} else if (ah->AceSize != 8 + sid.len) {
+			return STATUS_INVALID_ACL;
+		}
 		off += ah->AceSize;
 	}
 	return STATUS_SUCCESS;
@@ -1441,17 +2101,36 @@ static bool gb_se_state_restricted_access(const struct gb_se_captured_sd *sd,
 	for (i = 0; i < acl->AceCount && need; i++) {
 		const ACCESS_ALLOWED_ACE *ace = (const ACCESS_ALLOWED_ACE *)(sd->dacl + off);
 		const u8 *sid = sd->dacl + off + 8;
+		struct gb_se_sid ace_sid;
+		bool is_deny, is_cb;
 
 		off += ace->Header.AceSize;
 		if (ace->Header.AceFlags & GB_INHERIT_ONLY_ACE)
 			continue;
+		if (ace->Header.AceSize < 16 ||
+		    !gb_se_sid_from_buf(sid, ace->Header.AceSize - 8, &ace_sid))
+			continue;
+		is_cb = (ace->Header.AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+			 ace->Header.AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
+		is_deny = (ace->Header.AceType == GB_ACCESS_DENIED_ACE_TYPE ||
+			   ace->Header.AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
 		for (j = 0; j < tok->restricted_sid_count; j++) {
 			u32 mask;
 
-			if (!gb_se_sid_equal_raw(&tok->restricted_sids[j].sid, sid, ace->Header.AceSize - 8))
+			if (!gb_se_sid_equal(&tok->restricted_sids[j].sid, &ace_sid))
 				continue;
+			if (is_cb) {
+				u32 app_off = 8U + ace_sid.len;
+				enum gb_se_cond_result cr;
+
+				cr = gb_se_eval_cond_expr_locked(tok,
+								 (const u8 *)ace + app_off,
+								 ace->Header.AceSize - app_off);
+				if (is_deny ? (cr == GB_COND_FALSE) : (cr != GB_COND_TRUE))
+					break;
+			}
 			mask = gb_se_map_generic(ace->Mask, map);
-			if (ace->Header.AceType == GB_ACCESS_DENIED_ACE_TYPE && (mask & need))
+			if (is_deny && (mask & need))
 				return false;
 			need &= ~mask;
 			break;

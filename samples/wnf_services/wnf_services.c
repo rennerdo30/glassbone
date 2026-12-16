@@ -141,9 +141,54 @@ static void check_security(int32_t create, int32_t query, int32_t update, int32_
 	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc0000077,
 	      "ACE extending past the captured ACL is invalid");
 	sd = test_access;
-	sd.kind = 9;
+	sd.kind = 5;
 	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc00000bb,
-	      "Conditional access is never treated as an unconditional grant");
+	      "Unsupported object ACE type is still rejected");
+	/* Malformed 0x09 conditional ACE (missing "artx" header) -> STATUS_INVALID_ACL */
+	{
+		struct {
+			struct test_sd base;
+			uint8_t bad[4];
+		} bad_cb = { .base = test_access, .bad = { 'B', 'A', 'D', '!' } };
+
+		bad_cb.base.kind = 9;
+		bad_cb.base.ace_size += 4;
+		bad_cb.base.acl_size += 4;
+		CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&bad_cb)) == (int32_t)0xc0000077 && !name,
+		      "Malformed conditional ACE payload is rejected as INVALID_ACL");
+	}
+	/* Mixed 0x00 (DELETE) + 0x09 (false condition for QUERY|UPDATE):
+	 * conditional access is evaluated, never treated as an unconditional grant. */
+	{
+		struct {
+			struct test_sd first;
+			uint8_t ace_hdr[8];
+			uint8_t sid[12];
+			uint8_t cond[24];
+		} cond_sd = { .first = test_access };
+		/* artx + SID(S-1-5-9999, 12B) + Member_of(0x89) = 4+1+4+12+1 = 22 -> 24B */
+		static const uint8_t false_cond[24] = {
+			'a', 'r', 't', 'x', 0x51, 12, 0, 0, 0,
+			1, 1, 0, 0, 0, 0, 0, 5, 0x0f, 0x27, 0, 0,
+			0x89, 0x00, 0x00
+		};
+
+		cond_sd.first.rights = 0x10000; /* DELETE only via unconditional ACE */
+		cond_sd.first.count = 2;
+		cond_sd.first.acl_size += (uint16_t)(8 + 12 + sizeof(false_cond));
+		cond_sd.ace_hdr[0] = 9; /* ACCESS_ALLOWED_CALLBACK_ACE_TYPE */
+		*(uint16_t *)(cond_sd.ace_hdr + 2) = (uint16_t)(8 + 12 + sizeof(false_cond));
+		*(uint32_t *)(cond_sd.ace_hdr + 4) = 0x00003; /* QUERY | UPDATE */
+		memcpy(cond_sd.sid, test_access.sid, sizeof(cond_sd.sid));
+		memcpy(cond_sd.cond, false_cond, sizeof(false_cond));
+		CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&cond_sd)) && name,
+		      "Create state name with mixed 0x00 + 0x09 conditional DACL");
+		CHECK(svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), 0, PTR(&cap), 0) == ACCESS_DENIED,
+		      "Conditional access is never treated as an unconditional grant");
+		CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0),
+		      "Delete conditional-ACL state name");
+		name = 0;
+	}
 	sd = test_access;
 	sd.sid[1] = 15;
 	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc0000077,
@@ -206,6 +251,66 @@ static void check_security(int32_t create, int32_t query, int32_t update, int32_
 	CHECK(svc_call7(sub, PTR(&name), 0, 1, PTR(&id), 0, 0, 0) == ACCESS_DENIED && !id,
 	      "Write-only access cannot subscribe to the payload");
 	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "Delete typed name");
+}
+
+static void check_explicit_scope(int32_t create, int32_t query, int32_t update,
+				 int32_t clear, int32_t remove, int32_t info)
+{
+	uint64_t name = 0;
+	uint32_t sess_other = 42, val_local = 0x11223344U, val_other = 0x55667788U;
+	uint32_t got = 0, stamp = 0, sz = sizeof(got), subs = 99;
+	static const uint8_t sid_sys[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
+	static const uint8_t sid_ls[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0 };
+	static const uint8_t sid_bad[12] = { 99, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
+
+	/* 1. Cross-session ExplicitScope isolation */
+	CHECK(!svc_call7(create, PTR(&name), 3, 1 /* Session */, 0, 0, 16, PTR(&test_access)) && name,
+	      "Create session-scoped name for cross-session ExplicitScope test");
+	CHECK(!svc_call7(update, PTR(&name), PTR(&val_local), sizeof(val_local), 0, 0, 0, 0),
+	      "Update default session scope");
+	CHECK(!svc_call7(update, PTR(&name), PTR(&val_other), sizeof(val_other), 0, PTR(&sess_other), 0, 0),
+	      "Update explicit remote session (42) scope");
+	got = 0; stamp = 0; sz = sizeof(got);
+	CHECK(!svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), PTR(&got), PTR(&sz), 0) &&
+	      stamp == 1 && sz == sizeof(got) && got == val_local,
+	      "Default session scope retains its own payload");
+	got = 0; stamp = 0; sz = sizeof(got);
+	CHECK(!svc_call7(query, PTR(&name), 0, PTR(&sess_other), PTR(&stamp), PTR(&got), PTR(&sz), 0) &&
+	      stamp == 1 && sz == sizeof(got) && got == val_other,
+	      "Explicit remote session (42) returns its own payload");
+	CHECK(!svc_call7(info, PTR(&name), 1, PTR(&sess_other), PTR(&subs), sizeof(subs), 0, 0) &&
+	      subs == 0, "NtQueryWnfStateNameInformation accepts cross-session ExplicitScope");
+	CHECK(!svc_call7(clear, PTR(&name), PTR(&sess_other), 0, 0, 0, 0, 0),
+	      "NtDeleteWnfStateData clears only explicit remote session");
+	got = 0; stamp = 99; sz = sizeof(got);
+	CHECK(!svc_call7(query, PTR(&name), 0, PTR(&sess_other), PTR(&stamp), PTR(&got), PTR(&sz), 0) &&
+	      stamp == 0 && sz == 0, "Cleared remote session is empty");
+	got = 0; stamp = 0; sz = sizeof(got);
+	CHECK(!svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), PTR(&got), PTR(&sz), 0) &&
+	      stamp == 1 && got == val_local, "Default session survived remote session clear");
+	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0),
+	      "Delete session-scoped name cleans up all scope instances");
+	CHECK(svc_call7(query, PTR(&name), 0, PTR(&sess_other), PTR(&stamp), PTR(&got), PTR(&sz), 0) == NAME_NOT_FOUND,
+	      "Remote session instance is gone after NtDeleteWnfStateName");
+
+	/* 2. Cross-user ExplicitScope isolation */
+	name = 0;
+	CHECK(!svc_call7(create, PTR(&name), 3, 2 /* User */, 0, 0, 16, PTR(&test_access)) && name,
+	      "Create user-scoped name for cross-user ExplicitScope test");
+	CHECK(svc_call7(query, PTR(&name), 0, PTR(sid_bad), PTR(&stamp), PTR(&got), PTR(&sz), 0)
+	      == (int32_t)0xc0000078, "Invalid explicit user SID is rejected");
+	CHECK(!svc_call7(update, PTR(&name), PTR(&val_local), sizeof(val_local), 0, PTR(sid_sys), 0, 0),
+	      "Update explicit user SID S-1-5-18");
+	CHECK(!svc_call7(update, PTR(&name), PTR(&val_other), sizeof(val_other), 0, PTR(sid_ls), 0, 0),
+	      "Update explicit user SID S-1-5-19");
+	got = 0; stamp = 0; sz = sizeof(got);
+	CHECK(!svc_call7(query, PTR(&name), 0, PTR(sid_sys), PTR(&stamp), PTR(&got), PTR(&sz), 0) &&
+	      got == val_local, "Explicit user SID S-1-5-18 returns its own payload");
+	got = 0; stamp = 0; sz = sizeof(got);
+	CHECK(!svc_call7(query, PTR(&name), 0, PTR(sid_ls), PTR(&stamp), PTR(&got), PTR(&sz), 0) &&
+	      got == val_other, "Explicit user SID S-1-5-19 returns its own payload");
+	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0),
+	      "Delete user-scoped name cleans up all user instances");
 }
 
 static void check_labels(int32_t create, int32_t query, int32_t update, int32_t remove, int32_t sub)
@@ -373,6 +478,7 @@ int main(void)
 	      "lookup WNF subscription/info services");
 
 	check_security(s_create, s_query, s_update, s_del_data, s_del_name, s_sub);
+	check_explicit_scope(s_create, s_query, s_update, s_del_data, s_del_name, s_info);
 	check_labels(s_create, s_query, s_update, s_del_name, s_sub);
 	check_creator_exit(s_create, s_info, s_del_name, s_sub, s_wait1);
 
