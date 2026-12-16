@@ -1565,6 +1565,7 @@ struct SubresourceData {
     slice_pitch: u32,
     data: Box<[u8]>,
     dirty_cpu: bool,
+    dirty_km: bool,
     gpu_written: bool,
     // Owned by this backing store. Swapchain rotations move it with the pixels.
     km_alloc: u32,
@@ -1582,6 +1583,7 @@ struct D3d11Resource {
     sample_count: u32,
     usage: u32,
     bind_flags: u32,
+    misc_flags: u32,
     byte_stride: u32,
     subresources: Vec<SubresourceData>,
     gl_buf: u32,
@@ -1589,6 +1591,11 @@ struct D3d11Resource {
     gl_target: u32,
     gpu_written: bool,
     last_map_read_only: bool,
+    hrt_res: usize,
+    km_resource: u32,
+    km_pitch: u32,
+    is_shared: bool,
+    opened_shared: bool,
 }
 
 impl D3d11Resource {
@@ -3309,13 +3316,288 @@ unsafe extern "win64" fn ddi_resource_is_staging_busy(
     0
 }
 
+// Shared-surface WDDM DDI constants & private-driver-data descriptors.
+const D3D10_DDI_RESOURCE_MISC_SHARED: u32 = 0x0000_0002;
+const D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX: u32 = 0x0000_0010;
+const D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE: u32 = 0x0000_0800;
+const SHARED_RESOURCE_MISC_MASK: u32 = D3D10_DDI_RESOURCE_MISC_SHARED
+    | D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
+    | D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE;
+
+const GB_WDDM_ALLOC_MAGIC: u32 = 0x4742_414c; // "GBAL"
+const GB_WDDM_ALLOC_FLAG_NON_BGRA32: u32 = 0x0000_0002;
+const GB_WDDM_SEGMENT_BYTES: u32 = 0x4000_0000;
+const GB_SHARED_RES_MAGIC: u32 = 0x4742_5352; // "GBSR"
+const GB_SHARED_RES_VERSION: u32 = 1;
+
+// D3DDDICB_LOCKFLAGS: ReadOnly(0x01), WriteOnly(0x02), LockEntire(0x10).
+const D3DDDI_LOCK_READ_ENTIRE: u32 = 0x01 | 0x10;
+const D3DDDI_LOCK_WRITE_ENTIRE: u32 = 0x02 | 0x10;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SharedResourceDesc {
+    magic: u32,
+    version: u32,
+    dim: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    array_size: u32,
+    sample_count: u32,
+    usage: u32,
+    bind_flags: u32,
+    misc_flags: u32,
+    byte_stride: u32,
+    row_pitch: u32,
+    byte_size: u32,
+}
+
+#[repr(C)]
+struct D3dddiOpenAllocationInfo {
+    h_allocation: u32,
+    _pad0: u32,
+    p_private_driver_data: *const c_void,
+    private_driver_data_size: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+struct D3d10DdiArgOpenResource {
+    num_allocations: u32,
+    _pad0: u32,
+    p_open_allocation_info: *const D3dddiOpenAllocationInfo,
+    h_km_resource: u32,
+    _pad1: u32,
+    p_private_driver_data: *const c_void,
+    private_driver_data_size: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+struct DxgiResolveSharedArgs {
+    device: *const c_void,
+    resource: *const c_void,
+}
+
+fn dxgi_to_d3dddi_format(dxgi_fmt: u32) -> (u32, u32) {
+    match dxgi_fmt {
+        87 | 90 | 91 => (21, 0), // B8G8R8A8 -> D3DDDIFMT_A8R8G8B8
+        88 | 92 | 93 => (22, 0), // B8G8R8X8 -> D3DDDIFMT_X8R8G8B8
+        27 | 28 | 29 => (32, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R8G8B8A8 -> D3DDDIFMT_A8B8G8R8
+        23 | 24 => (31, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R10G10B10A2 -> D3DDDIFMT_A2B10G10R10
+        10 => (113, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R16G16B16A16F -> D3DDDIFMT_A16B16G16R16F
+        65 => (28, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // A8 -> D3DDDIFMT_A8
+        85 => (23, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // B5G6R5 -> D3DDDIFMT_R5G6B5
+        86 => (25, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // B5G5R5A1 -> D3DDDIFMT_A1R5G5B5
+        _ => (21, GB_WDDM_ALLOC_FLAG_NON_BGRA32),
+    }
+}
+
+fn d3dddi_to_dxgi_format(d3d_fmt: u32) -> u32 {
+    match d3d_fmt {
+        21 => 87,  // D3DDDIFMT_A8R8G8B8 -> B8G8R8A8_UNORM
+        22 => 88,  // D3DDDIFMT_X8R8G8B8 -> B8G8R8X8_UNORM
+        32 => 28,  // D3DDDIFMT_A8B8G8R8 -> R8G8B8A8_UNORM
+        31 => 24,  // D3DDDIFMT_A2B10G10R10 -> R10G10B10A2_UNORM
+        113 => 10, // D3DDDIFMT_A16B16G16R16F -> R16G16B16A16_FLOAT
+        28 => 65,  // D3DDDIFMT_A8 -> A8_UNORM
+        23 => 85,  // D3DDDIFMT_R5G6B5 -> B5G6R5_UNORM
+        25 => 86,  // D3DDDIFMT_A1R5G5B5 -> B5G5R5A1_UNORM
+        _ => 87,
+    }
+}
+
+// Copy rows between a CPU subresource buffer and a locked kernel allocation.
+// Must run with SudGuard dropped (zero Linux syscalls / Rust allocations).
+unsafe fn km_lock_copy_out(
+    cb: KmCallbacks,
+    h_alloc: &mut u32,
+    src: &[u8],
+    src_pitch: u32,
+    dst_pitch: u32,
+    rows: u32,
+) -> Result<(), i32> {
+    if *h_alloc == 0 || cb.rt == 0 {
+        return Err(E_INVALIDARG);
+    }
+    let lock = cb.kmt.lock.ok_or(E_NOTIMPL)?;
+    let unlock = cb.kmt.unlock.ok_or(E_NOTIMPL)?;
+    let mut mapping = D3dddiCbLock {
+        h_allocation: *h_alloc,
+        flags: D3DDDI_LOCK_WRITE_ENTIRE,
+        ..unsafe { core::mem::zeroed() }
+    };
+    check_callback(unsafe { lock(cb.rt, &mut mapping) })?;
+    if mapping.h_allocation != 0 {
+        *h_alloc = mapping.h_allocation;
+    }
+    let valid = mapping.h_allocation != 0 && !mapping.p_data.is_null();
+    if valid {
+        let sp = src_pitch as usize;
+        let dp = dst_pitch.max(src_pitch) as usize;
+        let copy_row = sp.min(dp);
+        if sp == dp {
+            let n = src.len().min(sp.saturating_mul(rows as usize));
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), mapping.p_data, n) };
+        } else {
+            for y in 0..(rows as usize) {
+                let s_off = y.saturating_mul(sp);
+                let d_off = y.saturating_mul(dp);
+                if s_off.saturating_add(copy_row) <= src.len() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            src.as_ptr().add(s_off),
+                            mapping.p_data.add(d_off),
+                            copy_row,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let unlock_args = D3dddiCbUnlock {
+        num_allocations: 1,
+        _pad0: 0,
+        ph_allocations: h_alloc,
+    };
+    check_callback(unsafe { unlock(cb.rt, &unlock_args) })?;
+    if !valid {
+        return Err(E_FAIL);
+    }
+    Ok(())
+}
+
+unsafe fn km_lock_copy_in(
+    cb: KmCallbacks,
+    h_alloc: &mut u32,
+    dst: &mut [u8],
+    dst_pitch: u32,
+    src_pitch: u32,
+    rows: u32,
+) -> Result<(), i32> {
+    if *h_alloc == 0 || cb.rt == 0 {
+        return Err(E_INVALIDARG);
+    }
+    let lock = cb.kmt.lock.ok_or(E_NOTIMPL)?;
+    let unlock = cb.kmt.unlock.ok_or(E_NOTIMPL)?;
+    let mut mapping = D3dddiCbLock {
+        h_allocation: *h_alloc,
+        flags: D3DDDI_LOCK_READ_ENTIRE,
+        ..unsafe { core::mem::zeroed() }
+    };
+    check_callback(unsafe { lock(cb.rt, &mut mapping) })?;
+    if mapping.h_allocation != 0 {
+        *h_alloc = mapping.h_allocation;
+    }
+    let valid = mapping.h_allocation != 0 && !mapping.p_data.is_null();
+    if valid {
+        let dp = dst_pitch as usize;
+        let sp = if src_pitch == 0 {
+            dp
+        } else {
+            src_pitch as usize
+        };
+        let copy_row = sp.min(dp);
+        if sp == dp {
+            let n = dst.len().min(dp.saturating_mul(rows as usize));
+            unsafe { ptr::copy_nonoverlapping(mapping.p_data, dst.as_mut_ptr(), n) };
+        } else {
+            for y in 0..(rows as usize) {
+                let s_off = y.saturating_mul(sp);
+                let d_off = y.saturating_mul(dp);
+                if d_off.saturating_add(copy_row) <= dst.len() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            mapping.p_data.add(s_off),
+                            dst.as_mut_ptr().add(d_off),
+                            copy_row,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let unlock_args = D3dddiCbUnlock {
+        num_allocations: 1,
+        _pad0: 0,
+        ph_allocations: h_alloc,
+    };
+    check_callback(unsafe { unlock(cb.rt, &unlock_args) })?;
+    if !valid {
+        return Err(E_FAIL);
+    }
+    Ok(())
+}
+
+// Refresh one opened shared resource from its kernel allocation before a consumer reads it.
+// Takes ownership of the active SudGuard and returns a fresh SudGuard after any callback.
+fn pull_opened_shared_res(guard: SudGuard, dev_id: u64, res_id: u64) -> SudGuard {
+    let job = with_umd11(|st| {
+        let dev = st.devices.get(&dev_id)?;
+        if dev.callbacks.rt == 0
+            || dev.callbacks.kmt.lock.is_none()
+            || dev.callbacks.kmt.unlock.is_none()
+        {
+            return None;
+        }
+        let res = dev.resources.get(&res_id)?;
+        if !res.opened_shared || res.gpu_written {
+            return None;
+        }
+        let sr = res.subresources.first()?;
+        if sr.km_alloc == 0 || sr.data.is_empty() {
+            return None;
+        }
+        let fi = dxgi_format_to_gl(res.format, res.bind_flags);
+        let rows = if fi.is_compressed {
+            sr.height.div_ceil(4).max(1)
+        } else {
+            sr.height.max(1)
+        };
+        Some((
+            dev.callbacks,
+            sr.km_alloc,
+            sr.row_pitch,
+            res.km_pitch,
+            rows,
+            vec![0u8; sr.data.len()],
+        ))
+    });
+    let Some((cb, mut h_alloc, dst_pitch, src_pitch, rows, mut buf)) = job else {
+        return guard;
+    };
+    drop(guard);
+    let ok =
+        unsafe { km_lock_copy_in(cb, &mut h_alloc, &mut buf, dst_pitch, src_pitch, rows) }.is_ok();
+    let guard = SudGuard::enter();
+    if ok {
+        with_umd11(|st| {
+            if let Some(dev) = st.devices.get_mut(&dev_id)
+                && let Some(res) = dev.resources.get_mut(&res_id)
+                && let Some(sr) = res.subresources.first_mut()
+            {
+                sr.km_alloc = h_alloc;
+                if sr.data.len() == buf.len() {
+                    sr.data.copy_from_slice(&buf);
+                    sr.dirty_cpu = true;
+                }
+            }
+        });
+    }
+    drop(buf);
+    guard
+}
+
 unsafe extern "win64" fn ddi_create_resource(
     hdev: *mut c_void,
     p_create: *const u8,
     hres: *mut c_void,
-    _hrt_res: *mut c_void,
+    hrt_res: *mut c_void,
 ) {
-    let _g = SudGuard::enter();
+    let guard = SudGuard::enter();
     if p_create.is_null() {
         return;
     }
@@ -3323,12 +3605,15 @@ unsafe extern "win64" fn ddi_create_resource(
     let res_id = alloc_id();
     unsafe { write_drv_id(hres, res_id) };
 
+    let mut shared_job: Option<(KmCallbacks, SharedResourceDesc, [u32; 8], Option<Vec<u8>>)> = None;
+
     unsafe {
         let mip_ptr = *(p_create as *const *const u32);
         let init_ptr = *(p_create.add(8) as *const *const u8);
         let dim = *(p_create.add(16) as *const u32);
         let usage = *(p_create.add(20) as *const u32);
         let bind_flags = *(p_create.add(24) as *const u32);
+        let misc_flags = *(p_create.add(32) as *const u32);
         let format = *(p_create.add(36) as *const u32);
         let sample_count = (*(p_create.add(40) as *const u32)).max(1);
         let mip_levels = (*(p_create.add(48) as *const u32)).clamp(1, 16);
@@ -3432,13 +3717,62 @@ unsafe extern "win64" fn ddi_create_resource(
                 slice_pitch,
                 data,
                 dirty_cpu: true,
+                dirty_km: false,
                 gpu_written: false,
                 km_alloc: 0,
             });
         }
 
+        let want_shared = (misc_flags & SHARED_RESOURCE_MISC_MASK) != 0
+            && !is_buf
+            && !hrt_res.is_null()
+            && !subresources.is_empty()
+            && width <= 16384
+            && height <= 16384;
+        let km_pitch = subresources.first().map_or(0, |s| s.row_pitch);
+
         with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
+                if want_shared
+                    && dev.callbacks.rt != 0
+                    && dev.callbacks.kmt.allocate.is_some()
+                    && let Some(sr0) = subresources.first()
+                    && !sr0.data.is_empty()
+                    && sr0.data.len() <= GB_WDDM_SEGMENT_BYTES as usize
+                {
+                    let byte_size = sr0.data.len() as u32;
+                    let (d3d_fmt, gbal_flags) = dxgi_to_d3dddi_format(format);
+                    let desc = SharedResourceDesc {
+                        magic: GB_SHARED_RES_MAGIC,
+                        version: GB_SHARED_RES_VERSION,
+                        dim,
+                        format,
+                        width,
+                        height,
+                        depth,
+                        mip_levels,
+                        array_size,
+                        sample_count,
+                        usage,
+                        bind_flags,
+                        misc_flags,
+                        byte_stride,
+                        row_pitch: sr0.row_pitch,
+                        byte_size,
+                    };
+                    let gbal = [
+                        GB_WDDM_ALLOC_MAGIC,
+                        byte_size,
+                        width,
+                        height,
+                        sr0.row_pitch,
+                        d3d_fmt,
+                        gbal_flags,
+                        0,
+                    ];
+                    let init_bytes = (!init_ptr.is_null()).then(|| sr0.data.to_vec());
+                    shared_job = Some((dev.callbacks, desc, gbal, init_bytes));
+                }
                 dev.resources.insert(
                     res_id,
                     D3d11Resource {
@@ -3452,6 +3786,7 @@ unsafe extern "win64" fn ddi_create_resource(
                         sample_count,
                         usage,
                         bind_flags,
+                        misc_flags,
                         byte_stride,
                         subresources,
                         gl_buf: 0,
@@ -3459,11 +3794,262 @@ unsafe extern "win64" fn ddi_create_resource(
                         gl_target: GL_TEXTURE_2D,
                         gpu_written: false,
                         last_map_read_only: false,
+                        hrt_res: 0,
+                        km_resource: 0,
+                        km_pitch,
+                        is_shared: false,
+                        opened_shared: false,
                     },
                 );
             }
         });
     }
+
+    if let Some((cb, desc, mut gbal, init_bytes)) = shared_job {
+        let rows = if dxgi_format_to_gl(desc.format, desc.bind_flags).is_compressed {
+            desc.height.div_ceil(4).max(1)
+        } else {
+            desc.height.max(1)
+        };
+        drop(guard);
+        let mut alloc_info = D3dddiAllocationInfo {
+            p_private_driver_data: gbal.as_mut_ptr().cast(),
+            private_driver_data_size: core::mem::size_of_val(&gbal) as u32,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut alloc_args = D3dddiCbAllocate {
+            p_private_driver_data: ptr::from_ref(&desc).cast(),
+            private_driver_data_size: core::mem::size_of::<SharedResourceDesc>() as u32,
+            _pad0: 0,
+            h_resource: hrt_res as usize,
+            h_km_resource: 0,
+            num_allocations: 1,
+            p_allocation_info: &mut alloc_info,
+        };
+        let mut h_alloc = 0u32;
+        let mut h_km_res = 0u32;
+        if let Some(alloc_fn) = cb.kmt.allocate {
+            let hr = unsafe { alloc_fn(cb.rt, &mut alloc_args) };
+            if hr == S_OK && alloc_info.h_allocation != 0 {
+                h_alloc = alloc_info.h_allocation;
+                h_km_res = if alloc_args.h_km_resource != 0 {
+                    alloc_args.h_km_resource
+                } else {
+                    h_alloc
+                };
+                if let Some(ref bytes) = init_bytes {
+                    let _ = unsafe {
+                        km_lock_copy_out(
+                            cb,
+                            &mut h_alloc,
+                            bytes,
+                            desc.row_pitch,
+                            desc.row_pitch,
+                            rows,
+                        )
+                    };
+                }
+            }
+        }
+        let _guard = SudGuard::enter();
+        if h_alloc != 0 {
+            with_umd11(|st| {
+                if let Some(dev) = st.devices.get_mut(&dev_id)
+                    && let Some(res) = dev.resources.get_mut(&res_id)
+                {
+                    if let Some(sr) = res.subresources.first_mut() {
+                        sr.km_alloc = h_alloc;
+                    }
+                    res.hrt_res = hrt_res as usize;
+                    res.km_resource = h_km_res;
+                    res.km_pitch = desc.row_pitch;
+                    res.is_shared = true;
+                }
+            });
+        }
+        drop(init_bytes);
+    }
+}
+
+unsafe extern "win64" fn ddi_open_resource(
+    hdev: *mut c_void,
+    p_open: *const D3d10DdiArgOpenResource,
+    hres: *mut c_void,
+    hrt_res: *mut c_void,
+) {
+    let guard = SudGuard::enter();
+    let Some(open) = (unsafe { p_open.as_ref() }) else {
+        return;
+    };
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let res_id = alloc_id();
+    unsafe { write_drv_id(hres, res_id) };
+
+    let alloc_info = if open.num_allocations >= 1 && !open.p_open_allocation_info.is_null() {
+        Some(unsafe { &*open.p_open_allocation_info })
+    } else {
+        None
+    };
+    let h_alloc = alloc_info.map_or(0, |a| a.h_allocation);
+
+    // Decode resource geometry from either our GBSR resource private data (D3D11 shared texture)
+    // or GBAL allocation private data (GDI/DWM standard allocation from nt_wddm.c).
+    let parsed = if !open.p_private_driver_data.is_null()
+        && open.private_driver_data_size as usize >= core::mem::size_of::<SharedResourceDesc>()
+    {
+        let desc =
+            unsafe { ptr::read_unaligned(open.p_private_driver_data.cast::<SharedResourceDesc>()) };
+        if desc.magic == GB_SHARED_RES_MAGIC && desc.version == GB_SHARED_RES_VERSION {
+            Some((desc, desc.row_pitch))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        let ai = alloc_info?;
+        if ai.p_private_driver_data.is_null() || ai.private_driver_data_size < 16 {
+            return None;
+        }
+        let words = ai.p_private_driver_data.cast::<u32>();
+        let magic = unsafe { ptr::read_unaligned(words) };
+        if magic != GB_WDDM_ALLOC_MAGIC {
+            return None;
+        }
+        let byte_size = unsafe { ptr::read_unaligned(words.add(1)) };
+        let width = unsafe { ptr::read_unaligned(words.add(2)) }.clamp(1, 16384);
+        let height = unsafe { ptr::read_unaligned(words.add(3)) }.clamp(1, 16384);
+        let pitch = if ai.private_driver_data_size >= 20 {
+            let p = unsafe { ptr::read_unaligned(words.add(4)) };
+            if p != 0 { p } else { width.saturating_mul(4) }
+        } else {
+            width.saturating_mul(4)
+        };
+        let d3d_fmt = if ai.private_driver_data_size >= 24 {
+            let f = unsafe { ptr::read_unaligned(words.add(5)) };
+            if f != 0 { f } else { 21 }
+        } else {
+            21
+        };
+        let format = d3dddi_to_dxgi_format(d3d_fmt);
+        let desc = SharedResourceDesc {
+            magic: GB_SHARED_RES_MAGIC,
+            version: GB_SHARED_RES_VERSION,
+            dim: 3, // Texture2D
+            format,
+            width,
+            height,
+            depth: 1,
+            mip_levels: 1,
+            array_size: 1,
+            sample_count: 1,
+            usage: 0,
+            bind_flags: 0x28, // SHADER_RESOURCE | RENDER_TARGET
+            misc_flags: D3D10_DDI_RESOURCE_MISC_SHARED,
+            byte_stride: 0,
+            row_pitch: pitch,
+            byte_size,
+        };
+        Some((desc, pitch))
+    });
+
+    let Some((desc, km_pitch)) = parsed else {
+        return;
+    };
+
+    let dim = desc.dim;
+    let width = desc.width.clamp(1, 16384);
+    let height = desc.height.clamp(1, 16384);
+    let depth = desc.depth.max(1);
+    let mip_levels = desc.mip_levels.clamp(1, 16);
+    let array_size = if dim == 1 || dim == 6 || dim == 4 {
+        1
+    } else if dim == 5 {
+        desc.array_size.clamp(6, 64)
+    } else {
+        desc.array_size.clamp(1, 2048)
+    };
+    let sample_count = desc.sample_count.max(1);
+    let fi = dxgi_format_to_gl(desc.format, desc.bind_flags);
+    let is_buf = dim == 1 || dim == 6;
+    let num_subres = if is_buf {
+        1usize
+    } else {
+        (mip_levels as usize).saturating_mul(array_size as usize)
+    };
+    let mut subresources = Vec::with_capacity(num_subres);
+    for sub_idx in 0..num_subres {
+        let mip = if is_buf {
+            0
+        } else {
+            (sub_idx as u32) % mip_levels
+        };
+        let (mw, mh, md) = if is_buf {
+            (width, 1, 1)
+        } else {
+            (
+                (width >> mip).max(1),
+                (height >> mip).max(1),
+                (depth >> mip).max(1),
+            )
+        };
+        let (row_pitch, slice_pitch, byte_size) = if is_buf {
+            (mw, mw, mw as usize)
+        } else {
+            fi.subresource_layout(mw, mh, md)
+        };
+        subresources.push(SubresourceData {
+            width: mw,
+            height: mh,
+            depth: md,
+            row_pitch,
+            slice_pitch,
+            data: vec![0u8; byte_size].into_boxed_slice(),
+            dirty_cpu: true,
+            dirty_km: false,
+            gpu_written: false,
+            km_alloc: if sub_idx == 0 { h_alloc } else { 0 },
+        });
+    }
+    let km_res = if open.h_km_resource != 0 {
+        open.h_km_resource
+    } else {
+        h_alloc
+    };
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            dev.resources.insert(
+                res_id,
+                D3d11Resource {
+                    dim,
+                    format: desc.format,
+                    width,
+                    height,
+                    depth,
+                    mip_levels,
+                    array_size,
+                    sample_count,
+                    usage: desc.usage,
+                    bind_flags: desc.bind_flags,
+                    misc_flags: desc.misc_flags | D3D10_DDI_RESOURCE_MISC_SHARED,
+                    byte_stride: desc.byte_stride,
+                    subresources,
+                    gl_buf: 0,
+                    gl_tex: 0,
+                    gl_target: GL_TEXTURE_2D,
+                    gpu_written: false,
+                    last_map_read_only: false,
+                    hrt_res: hrt_res as usize,
+                    km_resource: km_res,
+                    km_pitch,
+                    is_shared: h_alloc != 0,
+                    opened_shared: h_alloc != 0,
+                },
+            );
+        }
+    });
+    let _guard = pull_opened_shared_res(guard, dev_id, res_id);
 }
 
 impl D3d11Resource {
@@ -3479,6 +4065,10 @@ impl D3d11Resource {
     }
 
     unsafe fn release_allocations(&self, callbacks: KmCallbacks) {
+        if self.hrt_res != 0 && self.km_resource != 0 {
+            unsafe { callbacks.free_resource(self.hrt_res) };
+            return;
+        }
         for sr in &self.subresources {
             unsafe { callbacks.free(sr.km_alloc) };
         }
@@ -3517,7 +4107,7 @@ unsafe extern "win64" fn ddi_resource_map(
     _map_flags: u32,
     p_mapped: *mut u8,
 ) {
-    let _g = SudGuard::enter();
+    let mut guard = SudGuard::enter();
     if p_mapped.is_null() {
         return;
     }
@@ -3526,6 +4116,10 @@ unsafe extern "win64" fn ddi_resource_map(
     // D3D10_DDI_MAP: 1=READ, 2=WRITE, 3=READWRITE, 4=WRITE_DISCARD, 5=WRITE_NOOVERWRITE
     let needs_readback = map_type == 1 || map_type == 3;
     let is_read_only = map_type == 1;
+    if needs_readback {
+        guard = pull_opened_shared_res(guard, dev_id, res_id);
+    }
+    let _g = guard;
     with_umd11(|st| {
         let gl_ptr = if needs_readback {
             ensure_gl(st).map(|g| g as *const Gl11Backend)
@@ -3574,6 +4168,7 @@ unsafe extern "win64" fn ddi_resource_unmap(
             let sub_idx = res.subresource_index(subresource);
             if let Some(sr) = res.subresources.get_mut(sub_idx) {
                 sr.dirty_cpu = true;
+                sr.dirty_km = true;
                 need_sync = true;
             }
         }
@@ -3758,6 +4353,7 @@ unsafe extern "win64" fn ddi_resource_update_subresource_up(
                     partial_gl_upload = true;
                 }
             }
+            sr.dirty_km = true;
             if !partial_gl_upload {
                 sr.dirty_cpu = true;
                 sr.gpu_written = false;
@@ -3945,13 +4541,14 @@ unsafe extern "win64" fn ddi_resource_copy(
     h_dst: *mut c_void,
     h_src: *mut c_void,
 ) {
-    let _g = SudGuard::enter();
+    let guard = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
     let dst_id = unsafe { read_drv_id(h_dst) };
     let src_id = unsafe { read_drv_id(h_src) };
     if dst_id == 0 || src_id == 0 || dst_id == src_id {
         return;
     }
+    let _g = pull_opened_shared_res(guard, dev_id, src_id);
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
             return;
@@ -4048,13 +4645,14 @@ unsafe extern "win64" fn ddi_resource_copy_region(
     src_subres: u32,
     p_src_box: *const u32,
 ) {
-    let _g = SudGuard::enter();
+    let guard = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
     let dst_id = unsafe { read_drv_id(h_dst) };
     let src_id = unsafe { read_drv_id(h_src) };
     if dst_id == 0 || src_id == 0 {
         return;
     }
+    let _g = pull_opened_shared_res(guard, dev_id, src_id);
     let src_box = if !p_src_box.is_null() {
         unsafe {
             Some([
@@ -5213,13 +5811,39 @@ unsafe extern "win64" fn ddi_ps_set_srvs(
     count: u32,
     handles: *const *const c_void,
 ) {
-    let _g = SudGuard::enter();
+    let mut guard = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
-    with_umd11(|st| {
+    let shared_res_ids = with_umd11(|st| {
+        let mut to_pull: Option<Vec<u64>> = None;
         if let Some(dev) = st.devices.get_mut(&dev_id) {
             unsafe { set_handle_slots(&mut dev.ps_srvs, start, count, handles) };
+            let end = (start as usize)
+                .saturating_add(count as usize)
+                .min(dev.ps_srvs.len());
+            for slot in (start as usize)..end {
+                let srv_id = dev.ps_srvs[slot];
+                if srv_id != 0
+                    && let Some(view) = dev.srvs.get(&srv_id)
+                    && let Some(res) = dev.resources.get(&view.res_id)
+                    && res.opened_shared
+                    && !res.gpu_written
+                    && res.subresources.first().is_some_and(|s| s.km_alloc != 0)
+                {
+                    let list = to_pull.get_or_insert_with(Vec::new);
+                    if !list.contains(&view.res_id) {
+                        list.push(view.res_id);
+                    }
+                }
+            }
         }
+        to_pull
     });
+    if let Some(ids) = shared_res_ids {
+        for res_id in ids {
+            guard = pull_opened_shared_res(guard, dev_id, res_id);
+        }
+    }
+    let _g = guard;
 }
 
 unsafe extern "win64" fn ddi_vs_set_srvs(
@@ -6450,13 +7074,82 @@ unsafe extern "win64" fn ddi_set_resource_min_lod(
     });
 }
 
-unsafe extern "win64" fn ddi_flush(_hdev: *mut c_void) {
-    let _g = SudGuard::enter();
-    with_umd11(|st| {
+unsafe extern "win64" fn ddi_flush(hdev: *mut c_void) {
+    let guard = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let push_jobs = with_umd11(|st| {
         if let Some(gl) = ensure_gl(st) {
             unsafe { (gl.flush)() };
         }
+        let gl_ptr = st.gl.as_ref().map(|g| g as *const Gl11Backend);
+        let dev = st.devices.get_mut(&dev_id)?;
+        if dev.callbacks.rt == 0
+            || dev.callbacks.kmt.lock.is_none()
+            || dev.callbacks.kmt.unlock.is_none()
+        {
+            return None;
+        }
+        let cb = dev.callbacks;
+        let mut jobs: Vec<(u64, u32, u32, u32, u32, Vec<u8>)> = Vec::new();
+        for (&res_id, res) in &mut dev.resources {
+            if !res.is_shared {
+                continue;
+            }
+            let dirty_gpu =
+                res.gpu_written || res.subresources.first().is_some_and(|s| s.gpu_written);
+            let dirty_km = res.subresources.first().is_some_and(|s| s.dirty_km);
+            if !dirty_gpu && !dirty_km {
+                continue;
+            }
+            if dirty_gpu && let Some(gp) = gl_ptr {
+                readback_resource_from_gl(unsafe { &*gp }, res, 0);
+            }
+            let fi = dxgi_format_to_gl(res.format, res.bind_flags);
+            if let Some(sr) = res.subresources.first_mut()
+                && sr.km_alloc != 0
+                && !sr.data.is_empty()
+            {
+                let rows = if fi.is_compressed {
+                    sr.height.div_ceil(4).max(1)
+                } else {
+                    sr.height.max(1)
+                };
+                sr.dirty_km = false;
+                jobs.push((
+                    res_id,
+                    sr.km_alloc,
+                    sr.row_pitch,
+                    res.km_pitch,
+                    rows,
+                    sr.data.to_vec(),
+                ));
+            }
+        }
+        if jobs.is_empty() {
+            None
+        } else {
+            Some((cb, jobs))
+        }
     });
+    if let Some((cb, mut jobs)) = push_jobs {
+        drop(guard);
+        for job in &mut jobs {
+            let _ = unsafe { km_lock_copy_out(cb, &mut job.1, &job.5, job.2, job.3, job.4) };
+        }
+        let _guard = SudGuard::enter();
+        with_umd11(|st| {
+            if let Some(dev) = st.devices.get_mut(&dev_id) {
+                for &(res_id, h_alloc, ..) in &jobs {
+                    if let Some(res) = dev.resources.get_mut(&res_id)
+                        && let Some(sr) = res.subresources.first_mut()
+                    {
+                        sr.km_alloc = h_alloc;
+                    }
+                }
+            }
+        });
+        drop(jobs);
+    }
 }
 
 unsafe extern "win64" fn ddi_gen_mips(hdev: *mut c_void, hsrv: *mut c_void) {
@@ -6765,6 +7458,20 @@ impl KmCallbacks {
         }
     }
 
+    unsafe fn free_resource(self, hrt_res: usize) {
+        if hrt_res != 0
+            && let Some(free) = self.kmt.deallocate
+        {
+            let args = D3dddiCbDeallocate {
+                h_resource: hrt_res,
+                num_allocations: 0,
+                _pad0: 0,
+                handle_list: ptr::null(),
+            };
+            unsafe { free(self.rt, &args) };
+        }
+    }
+
     unsafe fn destroy(self, ctx: usize) {
         if ctx != 0
             && let Some(destroy) = self.kmt.destroy
@@ -6815,6 +7522,7 @@ struct PresentSurface {
     width: u32,
     height: u32,
     handle: u32,
+    shared: bool,
 }
 
 impl PresentSurface {
@@ -6832,6 +7540,7 @@ impl PresentSurface {
             width: sr.width,
             height: sr.height,
             handle: 0,
+            shared: res.hrt_res != 0 && res.km_resource != 0,
         })
     }
 
@@ -7005,9 +7714,15 @@ impl KmPresentPlan {
 
     unsafe fn release(&mut self) {
         unsafe {
-            self.cb.free(core::mem::take(&mut self.src.handle));
+            let src_handle = core::mem::take(&mut self.src.handle);
+            if !self.src.shared {
+                self.cb.free(src_handle);
+            }
             if let Some(dst) = self.dst.as_mut() {
-                self.cb.free(core::mem::take(&mut dst.handle));
+                let dst_handle = core::mem::take(&mut dst.handle);
+                if !dst.shared {
+                    self.cb.free(dst_handle);
+                }
             }
             self.cb.destroy(core::mem::take(&mut self.ctx));
         }
@@ -7324,6 +8039,8 @@ unsafe extern "win64" fn dxgi_ddi_rotate_resource_identities(p: *const DxgiRotat
         for pair in ids.windows(2) {
             if let [Some(a), Some(b)] = dev.resources.get_disjoint_mut([&pair[0], &pair[1]]) {
                 core::mem::swap(a, b);
+                // Keep each runtime slot's hRTResource bound to its own runtime identity.
+                core::mem::swap(&mut a.hrt_res, &mut b.hrt_res);
             }
         }
         S_OK
@@ -7372,7 +8089,7 @@ impl DxgiBltArgs {
 }
 
 unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
-    let _g = SudGuard::enter();
+    let guard = SudGuard::enter();
     let Some(args) = (unsafe { p.as_ref() }) else {
         return E_INVALIDARG;
     };
@@ -7382,6 +8099,7 @@ unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
     if src_id == dst_id {
         return E_INVALIDARG;
     }
+    let _g = pull_opened_shared_res(guard, dev_id, src_id);
     let result = with_umd11(|st| {
         ensure_gl(st).ok_or(E_FAIL)?;
         let gl = st.gl.as_ref().ok_or(E_FAIL)?;
@@ -7425,9 +8143,70 @@ unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
     result.err().unwrap_or(S_OK)
 }
 
-unsafe extern "win64" fn dxgi_ddi_resolve_shared_resource(_p_args: *const u8) -> i32 {
-    // No shared-surface ownership transfer until OpenResource can import it.
-    E_NOTIMPL
+unsafe extern "win64" fn dxgi_ddi_resolve_shared_resource(
+    p_args: *const DxgiResolveSharedArgs,
+) -> i32 {
+    let guard = SudGuard::enter();
+    let Some(args) = (unsafe { p_args.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let dev_id = unsafe { read_drv_id(args.device) };
+    let res_id = unsafe { read_drv_id(args.resource) };
+    let job = with_umd11(|st| {
+        let gl_ptr = st.gl.as_ref().map(|g| g as *const Gl11Backend);
+        let dev = st.devices.get_mut(&dev_id).ok_or(E_INVALIDARG)?;
+        let cb = dev.callbacks;
+        let res = dev.resources.get_mut(&res_id).ok_or(E_INVALIDARG)?;
+        if (res.gpu_written || res.subresources.first().is_some_and(|s| s.gpu_written))
+            && let Some(gp) = gl_ptr
+        {
+            readback_resource_from_gl(unsafe { &*gp }, res, 0);
+        }
+        let fi = dxgi_format_to_gl(res.format, res.bind_flags);
+        let Some(sr) = res.subresources.first_mut() else {
+            return Ok(None);
+        };
+        if sr.km_alloc == 0 || sr.data.is_empty() || cb.rt == 0 {
+            return Ok(None);
+        }
+        let rows = if fi.is_compressed {
+            sr.height.div_ceil(4).max(1)
+        } else {
+            sr.height.max(1)
+        };
+        sr.dirty_km = false;
+        Ok(Some((
+            cb,
+            sr.km_alloc,
+            sr.row_pitch,
+            res.km_pitch,
+            rows,
+            sr.data.to_vec(),
+        )))
+    });
+    let Some((cb, mut h_alloc, src_pitch, dst_pitch, rows, bytes)) = (match job {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    }) else {
+        return S_OK;
+    };
+    drop(guard);
+    let hr = unsafe { km_lock_copy_out(cb, &mut h_alloc, &bytes, src_pitch, dst_pitch, rows) }
+        .err()
+        .unwrap_or(S_OK);
+    let _guard = SudGuard::enter();
+    if hr == S_OK {
+        with_umd11(|st| {
+            if let Some(dev) = st.devices.get_mut(&dev_id)
+                && let Some(res) = dev.resources.get_mut(&res_id)
+                && let Some(sr) = res.subresources.first_mut()
+            {
+                sr.km_alloc = h_alloc;
+            }
+        });
+    }
+    drop(bytes);
+    hr
 }
 
 /* ---------------- Adapter Functions & OpenAdapter10_2 ---------------- */
@@ -7512,6 +8291,7 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(56, ddi_calc_private_8 as *const () as usize);
         set(57, ddi_calc_private_8 as *const () as usize);
         set(58, ddi_create_resource as *const () as usize);
+        set(59, ddi_open_resource as *const () as usize);
         set(60, ddi_destroy_resource as *const () as usize);
         set(61, ddi_calc_private_8 as *const () as usize);
         set(62, ddi_create_srv as *const () as usize);
@@ -7769,6 +8549,7 @@ mod presentation_tests {
         Unlock(u32),
         Present(u32, u32, usize, usize),
         Free(u32),
+        FreeResource(usize),
         Destroy(usize),
         Priority(u32, u32),
         Residency(u32),
@@ -7781,6 +8562,8 @@ mod presentation_tests {
         next: u32,
         rename: u32,
         data: [u8; 32],
+        last_res_priv: Vec<u8>,
+        last_alloc_priv: Vec<u8>,
     }
 
     unsafe fn trace<'a>(rt: usize) -> std::cell::RefMut<'a, Trace> {
@@ -7803,18 +8586,40 @@ mod presentation_tests {
 
     unsafe extern "win64" fn allocate(rt: usize, args: *mut D3dddiCbAllocate) -> i32 {
         let mut t = unsafe { trace(rt) };
-        let info = unsafe { &mut *(*args).p_allocation_info };
-        if info.private_driver_data_size != 20 {
+        let args = unsafe { &mut *args };
+        let info = unsafe { &mut *args.p_allocation_info };
+        if info.private_driver_data_size != 20 && info.private_driver_data_size != 32 {
             return E_INVALIDARG;
         }
         let layout = unsafe { *info.p_private_driver_data.cast::<[u32; 5]>() };
         t.events.push(Event::Alloc(layout));
+        if !args.p_private_driver_data.is_null() && args.private_driver_data_size > 0 {
+            let slice = unsafe {
+                core::slice::from_raw_parts(
+                    args.p_private_driver_data.cast::<u8>(),
+                    args.private_driver_data_size as usize,
+                )
+            };
+            t.last_res_priv = slice.to_vec();
+        }
+        if !info.p_private_driver_data.is_null() && info.private_driver_data_size > 0 {
+            let slice = unsafe {
+                core::slice::from_raw_parts(
+                    info.p_private_driver_data.cast::<u8>(),
+                    info.private_driver_data_size as usize,
+                )
+            };
+            t.last_alloc_priv = slice.to_vec();
+        }
         if t.fail == "allocate" || (t.fail == "destination" && t.next != 0) {
             return ERROR;
         }
         if t.fail != "no-allocation" {
             t.next += 1;
             info.h_allocation = t.next;
+            if args.h_resource != 0 {
+                args.h_km_resource = 0x100 + t.next;
+            }
         }
         S_OK
     }
@@ -7858,9 +8663,16 @@ mod presentation_tests {
     }
 
     unsafe extern "win64" fn free(rt: usize, args: *const D3dddiCbDeallocate) -> i32 {
-        unsafe { trace(rt) }
-            .events
-            .push(Event::Free(unsafe { *(*args).handle_list }));
+        let a = unsafe { &*args };
+        if a.h_resource != 0 && a.num_allocations == 0 {
+            unsafe { trace(rt) }
+                .events
+                .push(Event::FreeResource(a.h_resource));
+        } else {
+            unsafe { trace(rt) }
+                .events
+                .push(Event::Free(unsafe { *a.handle_list }));
+        }
         S_OK
     }
 
@@ -7907,6 +8719,7 @@ mod presentation_tests {
             sample_count: 1,
             usage: 0,
             bind_flags: 0x20,
+            misc_flags: 0,
             byte_stride: 0,
             subresources: vec![SubresourceData {
                 width: 3,
@@ -7916,6 +8729,7 @@ mod presentation_tests {
                 slice_pitch: 24,
                 data: vec![id as u8; 24].into_boxed_slice(),
                 dirty_cpu: true,
+                dirty_km: false,
                 gpu_written: false,
                 km_alloc: 0,
             }],
@@ -7924,6 +8738,11 @@ mod presentation_tests {
             gl_target: GL_TEXTURE_2D,
             gpu_written: false,
             last_map_read_only: false,
+            hrt_res: 0,
+            km_resource: 0,
+            km_pitch: 12,
+            is_shared: false,
+            opened_shared: false,
         }
     }
 
@@ -7969,6 +8788,200 @@ mod presentation_tests {
         assert_eq!(offset_of!(KmDeviceCallbacks, lock), 7 * 8);
         assert_eq!(offset_of!(KmDeviceCallbacks, create), 14 * 8);
         assert_eq!(size_of::<KmDeviceCallbacks>(), 16 * 8);
+        assert_eq!(
+            offset_of!(D3dddiOpenAllocationInfo, p_private_driver_data),
+            8
+        );
+        assert_eq!(
+            offset_of!(D3dddiOpenAllocationInfo, private_driver_data_size),
+            16
+        );
+        assert_eq!(size_of::<D3dddiOpenAllocationInfo>(), 24);
+        assert_eq!(
+            offset_of!(D3d10DdiArgOpenResource, p_open_allocation_info),
+            8
+        );
+        assert_eq!(offset_of!(D3d10DdiArgOpenResource, h_km_resource), 16);
+        assert_eq!(
+            offset_of!(D3d10DdiArgOpenResource, p_private_driver_data),
+            24
+        );
+        assert_eq!(
+            offset_of!(D3d10DdiArgOpenResource, private_driver_data_size),
+            32
+        );
+        assert_eq!(size_of::<D3d10DdiArgOpenResource>(), 40);
+        assert_eq!(offset_of!(DxgiResolveSharedArgs, resource), 8);
+        assert_eq!(size_of::<DxgiResolveSharedArgs>(), 16);
+        assert_eq!(size_of::<SharedResourceDesc>(), 64);
+    }
+
+    #[test]
+    fn shared_resource_create_open_resolve_and_destroy_roundtrip() {
+        let t = RefCell::new(Trace::default());
+        let dev = device(&t);
+        let mut dev_id = register(dev);
+        let dev_ptr = ptr::from_mut(&mut dev_id).cast::<c_void>();
+
+        let mip_info: [u32; 6] = [3, 2, 1, 3, 2, 1];
+        let init_bytes: Vec<u8> = PIXELS.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let mut init_up = [0u8; 16];
+        unsafe {
+            *(init_up.as_mut_ptr() as *mut *const u8) = init_bytes.as_ptr();
+            *(init_up.as_mut_ptr().add(8) as *mut u32) = 12;
+            *(init_up.as_mut_ptr().add(12) as *mut u32) = 24;
+        }
+        let mut create_args = [0u8; 72];
+        unsafe {
+            *(create_args.as_mut_ptr() as *mut *const u32) = mip_info.as_ptr();
+            *(create_args.as_mut_ptr().add(8) as *mut *const u8) = init_up.as_ptr();
+            *(create_args.as_mut_ptr().add(16) as *mut u32) = 3; // Texture2D
+            *(create_args.as_mut_ptr().add(20) as *mut u32) = 0; // Default usage
+            *(create_args.as_mut_ptr().add(24) as *mut u32) = 0x28; // SRV | RTV
+            *(create_args.as_mut_ptr().add(32) as *mut u32) = D3D10_DDI_RESOURCE_MISC_SHARED;
+            *(create_args.as_mut_ptr().add(36) as *mut u32) = 87; // B8G8R8A8_UNORM
+            *(create_args.as_mut_ptr().add(40) as *mut u32) = 1; // SampleCount
+            *(create_args.as_mut_ptr().add(48) as *mut u32) = 1; // MipLevels
+            *(create_args.as_mut_ptr().add(52) as *mut u32) = 1; // ArraySize
+        }
+
+        let mut created_handle: u64 = 0;
+        let hrt_created = 0xdead_0001usize as *mut c_void;
+        unsafe {
+            ddi_create_resource(
+                dev_ptr,
+                create_args.as_ptr(),
+                ptr::from_mut(&mut created_handle).cast(),
+                hrt_created,
+            );
+        }
+        assert_ne!(created_handle, 0);
+        assert_eq!(&t.borrow().data[1..25], init_bytes.as_slice());
+
+        // Open the same shared resource via GBSR private driver data.
+        let res_priv = t.borrow().last_res_priv.clone();
+        let alloc_priv = t.borrow().last_alloc_priv.clone();
+        assert_eq!(res_priv.len(), core::mem::size_of::<SharedResourceDesc>());
+        assert_eq!(alloc_priv.len(), 32);
+
+        let open_alloc = D3dddiOpenAllocationInfo {
+            h_allocation: 1,
+            _pad0: 0,
+            p_private_driver_data: alloc_priv.as_ptr().cast(),
+            private_driver_data_size: alloc_priv.len() as u32,
+            _pad1: 0,
+        };
+        let open_args = D3d10DdiArgOpenResource {
+            num_allocations: 1,
+            _pad0: 0,
+            p_open_allocation_info: &open_alloc,
+            h_km_resource: 0x101,
+            _pad1: 0,
+            p_private_driver_data: res_priv.as_ptr().cast(),
+            private_driver_data_size: res_priv.len() as u32,
+            _pad2: 0,
+        };
+        let mut opened_handle: u64 = 0;
+        let hrt_opened = 0xdead_0002usize as *mut c_void;
+        unsafe {
+            ddi_open_resource(
+                dev_ptr,
+                &open_args,
+                ptr::from_mut(&mut opened_handle).cast(),
+                hrt_opened,
+            );
+        }
+        assert_ne!(opened_handle, 0);
+        with_umd11(|st| {
+            let res = &st.devices[&dev_id].resources[&opened_handle];
+            assert_eq!((res.width, res.height, res.format), (3, 2, 87));
+            assert!(res.is_shared && res.opened_shared);
+            assert_eq!(res.subresources[0].data.as_ref(), init_bytes.as_slice());
+        });
+
+        // Update producer CPU pixels, resolve shared resource, and verify KM data updated.
+        let updated = [0x5au8; 24];
+        with_umd11(|st| {
+            let res = st
+                .devices
+                .get_mut(&dev_id)
+                .unwrap()
+                .resources
+                .get_mut(&created_handle)
+                .unwrap();
+            res.subresources[0].data.copy_from_slice(&updated);
+            res.subresources[0].dirty_km = true;
+        });
+        let resolve = DxgiResolveSharedArgs {
+            device: dev_ptr,
+            resource: ptr::from_ref(&created_handle).cast(),
+        };
+        assert_eq!(unsafe { dxgi_ddi_resolve_shared_resource(&resolve) }, S_OK);
+        assert_eq!(&t.borrow().data[1..25], &updated);
+
+        // Destroy both shared handles and confirm DeallocateCb receives hResource.
+        unsafe {
+            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut opened_handle).cast());
+            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut created_handle).cast());
+            ddi_destroy_device(dev_ptr);
+        }
+        let events = &t.borrow().events;
+        assert!(events.contains(&Event::FreeResource(hrt_opened as usize)));
+        assert!(events.contains(&Event::FreeResource(hrt_created as usize)));
+    }
+
+    #[test]
+    fn open_resource_decodes_gdi_gbal_redirection_surface() {
+        let mut t = Trace::default();
+        let expected: Vec<u8> = PIXELS.iter().flat_map(|p| p.to_le_bytes()).collect();
+        t.data[1..25].copy_from_slice(&expected);
+        let t = RefCell::new(t);
+        let dev = device(&t);
+        let mut dev_id = register(dev);
+        let dev_ptr = ptr::from_mut(&mut dev_id).cast::<c_void>();
+
+        // Simulate a GDI/DWM standard allocation from nt_wddm.c (GBAL only, no GBSR).
+        let gbal: [u32; 8] = [GB_WDDM_ALLOC_MAGIC, 24, 3, 2, 12, 22, 0, 1]; // X8R8G8B8
+        let open_alloc = D3dddiOpenAllocationInfo {
+            h_allocation: 7,
+            _pad0: 0,
+            p_private_driver_data: gbal.as_ptr().cast(),
+            private_driver_data_size: core::mem::size_of_val(&gbal) as u32,
+            _pad1: 0,
+        };
+        let open_args = D3d10DdiArgOpenResource {
+            num_allocations: 1,
+            _pad0: 0,
+            p_open_allocation_info: &open_alloc,
+            h_km_resource: 0x207,
+            _pad1: 0,
+            p_private_driver_data: ptr::null(),
+            private_driver_data_size: 0,
+            _pad2: 0,
+        };
+        let mut opened_handle: u64 = 0;
+        let hrt_gdi = 0xbeef_0007usize as *mut c_void;
+        unsafe {
+            ddi_open_resource(
+                dev_ptr,
+                &open_args,
+                ptr::from_mut(&mut opened_handle).cast(),
+                hrt_gdi,
+            );
+        }
+        assert_ne!(opened_handle, 0);
+        with_umd11(|st| {
+            let res = &st.devices[&dev_id].resources[&opened_handle];
+            assert_eq!((res.dim, res.width, res.height, res.format), (3, 3, 2, 88));
+            assert_eq!(res.subresources[0].km_alloc, 7);
+            assert_eq!(res.subresources[0].data.as_ref(), expected.as_slice());
+        });
+        unsafe { ddi_destroy_device(dev_ptr) };
+        assert!(
+            t.borrow()
+                .events
+                .contains(&Event::FreeResource(hrt_gdi as usize))
+        );
     }
 
     #[test]
