@@ -86,6 +86,11 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 NTSTATUS gb_ob_reference_granted(HANDLE handle, POBJECT_TYPE type, ACCESS_MASK required,
 				 PVOID *object);
 NTSTATUS gb_ob_close_handle(HANDLE handle);
+/* Pin/unpin an object's handle count (used e.g. by LowBox tokens to keep
+ * non-permanent named directories and symlinks linked after caller closes).
+ */
+void     gb_ob_pin_object_handle(PVOID object);
+void     gb_ob_unpin_object_handle(PVOID object);
 NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 				PEPROCESS dst_proc, PHANDLE dst_h,
 				ACCESS_MASK access, ULONG attrs,

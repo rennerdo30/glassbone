@@ -517,7 +517,7 @@ static void gb_se_token_delete(PVOID object)
 
 	for (i = 0; i < tok->lowbox_object_count; i++)
 		if (tok->lowbox_objects && tok->lowbox_objects[i])
-			gb_ob_dereference(tok->lowbox_objects[i]);
+			gb_ob_unpin_object_handle(tok->lowbox_objects[i]);
 	kfree(tok->lowbox_objects);
 	if (tok->linked_token)
 		gb_ob_dereference(tok->linked_token);
@@ -805,7 +805,7 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 		}
 		for (i = 0; i < src->lowbox_object_count; i++) {
 			if (src->lowbox_objects[i]) {
-				gb_ob_reference(src->lowbox_objects[i]);
+				gb_ob_pin_object_handle(src->lowbox_objects[i]);
 				dst->lowbox_objects[i] = src->lowbox_objects[i];
 			}
 		}
@@ -3510,9 +3510,15 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 			}
 			if (!raw_h)
 				continue;
+			if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)raw_h)) {
+				st = STATUS_INVALID_HANDLE;
+				goto out_free;
+			}
 			st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)raw_h, NULL, &obj, NULL);
 			if (!NT_SUCCESS(st))
 				goto out_free;
+			gb_ob_pin_object_handle(obj);
+			gb_ob_dereference(obj);
 			pinned[pinned_cnt++] = obj;
 		}
 	}
@@ -3581,7 +3587,7 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 	if (pinned_cnt > 0) {
 		for (i = 0; i < dst->lowbox_object_count; i++)
 			if (dst->lowbox_objects && dst->lowbox_objects[i])
-				gb_ob_dereference(dst->lowbox_objects[i]);
+				gb_ob_unpin_object_handle(dst->lowbox_objects[i]);
 		kfree(dst->lowbox_objects);
 		dst->lowbox_objects = pinned;
 		dst->lowbox_object_count = pinned_cnt;
@@ -3599,7 +3605,7 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 
 out_free:
 	for (i = 0; i < pinned_cnt; i++)
-		gb_ob_dereference(pinned[i]);
+		gb_ob_unpin_object_handle(pinned[i]);
 	kfree(pinned);
 	kfree(caps);
 out_src:

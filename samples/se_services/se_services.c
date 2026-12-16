@@ -28,6 +28,7 @@
 #define STATUS_INVALID_PARAMETER      ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED          ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
+#define STATUS_OBJECT_NAME_NOT_FOUND  ((int32_t)0xC0000034)
 #define STATUS_PRIVILEGE_NOT_HELD     ((int32_t)0xC0000061)
 #define STATUS_NO_TOKEN               ((int32_t)0xC000007C)
 #define STATUS_BAD_IMPERSONATION      ((int32_t)0xC00000A5)
@@ -76,6 +77,13 @@ struct sqos {
 	uint16_t pad;
 };
 
+struct ustr {
+	uint16_t  length;
+	uint16_t  max_length;
+	uint32_t  pad;
+	uint16_t *buffer;
+};
+
 struct oattr {
 	uint32_t length;
 	uint32_t pad0;
@@ -86,6 +94,21 @@ struct oattr {
 	void    *sd;
 	void    *sqos;
 };
+
+static void make_ustr(struct ustr *u, uint16_t *buf, size_t cap, const char *s)
+{
+	size_t i = 0;
+
+	while (s[i] && i + 1 < cap) {
+		buf[i] = (uint16_t)(unsigned char)s[i];
+		i++;
+	}
+	buf[i] = 0;
+	u->length = (uint16_t)(i * sizeof(uint16_t));
+	u->max_length = (uint16_t)((i + 1) * sizeof(uint16_t));
+	u->pad = 0;
+	u->buffer = buf;
+}
 
 struct generic_map {
 	uint32_t read;
@@ -1240,6 +1263,236 @@ static void test_lowbox_anonymous_and_security_object(void)
 	CHECK(st == STATUS_SUCCESS, "NtSetUuidSeed: 0x%x", st);
 }
 
+static void test_lowbox_handle_pinning(void)
+{
+	/* AppContainer SID S-1-15-2-10-20-30-40-50-60-71 */
+	static const uint8_t SID_AC_PIN[40] = {
+		1, 8, 0,0,0,0,0,15,
+		2,0,0,0, 10,0,0,0, 20,0,0,0, 30,0,0,0,
+		40,0,0,0, 50,0,0,0, 60,0,0,0, 71,0,0,0
+	};
+	uint16_t w_dir[128], w_child_rel[32], w_child_full[160];
+	uint16_t w_link_rel[32], w_link_full[160], w_target[32];
+	struct ustr us_dir, us_child_rel, us_child_full;
+	struct ustr us_link_rel, us_link_full, us_target;
+	struct oattr oa;
+	uint64_t a[9];
+	uint64_t handles[3];
+	uint64_t base_tok = 0, lb_tok = 0, dup_tok = 0, dup_h = 0;
+	uint64_t dir_h = 0, child_h = 0, link_h = 0, probe_h = 0;
+	int32_t st;
+
+	make_ustr(&us_dir, w_dir, 128,
+		  "\\Sessions\\1\\AppContainerNamedObjects\\GbLowBoxPinTest");
+	make_ustr(&us_child_rel, w_child_rel, 32, "Child");
+	make_ustr(&us_child_full, w_child_full, 160,
+		  "\\Sessions\\1\\AppContainerNamedObjects\\GbLowBoxPinTest\\Child");
+	make_ustr(&us_link_rel, w_link_rel, 32, "Link");
+	make_ustr(&us_link_full, w_link_full, 160,
+		  "\\Sessions\\1\\AppContainerNamedObjects\\GbLowBoxPinTest\\Link");
+	make_ustr(&us_target, w_target, 32, "\\Device");
+
+	/* Open base primary token */
+	a[0] = CURRENT_PROCESS;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&base_tok;
+	st = svc_call("NtOpenProcessToken", a, 3);
+	CHECK(st == STATUS_SUCCESS && base_tok != 0,
+	      "LowBox pin OpenProcessToken: 0x%x", st);
+
+	/* Create temporary (non-permanent) directory, child directory, and child symlink */
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = &us_dir;
+	oa.attrs = 0x40; /* OBJ_CASE_INSENSITIVE */
+	a[0] = (uint64_t)(uintptr_t)&dir_h;
+	a[1] = 0x000F000F; /* DIRECTORY_ALL_ACCESS */
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtCreateDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && dir_h != 0,
+	      "LowBox pin create dir: 0x%x h=0x%llx", st, (unsigned long long)dir_h);
+
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.root = dir_h;
+	oa.name = &us_child_rel;
+	oa.attrs = 0x40;
+	a[0] = (uint64_t)(uintptr_t)&child_h;
+	a[1] = 0x000F000F;
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtCreateDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && child_h != 0,
+	      "LowBox pin create child dir: 0x%x h=0x%llx", st, (unsigned long long)child_h);
+
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.root = dir_h;
+	oa.name = &us_link_rel;
+	oa.attrs = 0x40;
+	a[0] = (uint64_t)(uintptr_t)&link_h;
+	a[1] = 0x000F0001; /* SYMBOLIC_LINK_ALL_ACCESS */
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = (uint64_t)(uintptr_t)&us_target;
+	st = svc_call("NtCreateSymbolicLinkObject", a, 4);
+	CHECK(st == STATUS_SUCCESS && link_h != 0,
+	      "LowBox pin create child symlink: 0x%x h=0x%llx", st, (unsigned long long)link_h);
+
+	/* Pass all 3 handles into NtCreateLowBoxToken */
+	handles[0] = dir_h;
+	handles[1] = child_h;
+	handles[2] = link_h;
+	a[0] = (uint64_t)(uintptr_t)&lb_tok;
+	a[1] = base_tok;
+	a[2] = 0x000F01FF;
+	a[3] = 0; /* OA */
+	a[4] = (uint64_t)(uintptr_t)SID_AC_PIN;
+	a[5] = 0; /* CapabilityCount */
+	a[6] = 0; /* Capabilities */
+	a[7] = 3; /* HandleCount */
+	a[8] = (uint64_t)(uintptr_t)handles;
+	st = svc_call("NtCreateLowBoxToken", a, 9);
+	CHECK(st == STATUS_SUCCESS && lb_tok != 0,
+	      "NtCreateLowBoxToken with 3 pinned handles: 0x%x h=0x%llx",
+	      st, (unsigned long long)lb_tok);
+
+	/* Close all original creator handles (mirrors winlogon.exe) */
+	close_handle(link_h);
+	close_handle(child_h);
+	close_handle(dir_h);
+
+	/* All 3 objects must remain linked and openable by name while LowBox token lives */
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = &us_dir;
+	oa.attrs = 0x40;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	a[1] = 0x0003; /* DIRECTORY_QUERY | DIRECTORY_TRAVERSE */
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned parent dir survives creator close: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	oa.name = &us_child_full;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned child dir survives creator close: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	oa.name = &us_link_full;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	a[1] = 0x0001; /* SYMBOLIC_LINK_QUERY */
+	st = svc_call("NtOpenSymbolicLinkObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned child symlink survives creator close: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	/* Duplicate LowBox token (new token object via NtDuplicateToken) and close original */
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	a[0] = lb_tok;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = 0;
+	a[4] = TOKEN_PRIMARY;
+	a[5] = (uint64_t)(uintptr_t)&dup_tok;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(st == STATUS_SUCCESS && dup_tok != 0,
+	      "NtDuplicateToken(LowBox): 0x%x", st);
+
+	/* Also duplicate handle to dup_tok via NtDuplicateObject */
+	a[0] = CURRENT_PROCESS;
+	a[1] = dup_tok;
+	a[2] = CURRENT_PROCESS;
+	a[3] = (uint64_t)(uintptr_t)&dup_h;
+	a[4] = 0;
+	a[5] = 0;
+	a[6] = 2; /* DUPLICATE_SAME_ACCESS */
+	st = svc_call("NtDuplicateObject", a, 7);
+	CHECK(st == STATUS_SUCCESS && dup_h != 0,
+	      "NtDuplicateObject(LowBox): 0x%x", st);
+
+	/* Close original LowBox token; duplicated token must keep namespace pinned */
+	close_handle(lb_tok);
+
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = &us_dir;
+	oa.attrs = 0x40;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	a[1] = 0x0003;
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned parent dir survives original LowBox close: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	oa.name = &us_child_full;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned child dir survives original LowBox close: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	oa.name = &us_link_full;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	a[1] = 0x0001;
+	st = svc_call("NtOpenSymbolicLinkObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned child symlink survives original LowBox close: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	/* Close first handle to dup_tok; second handle dup_h still pins */
+	close_handle(dup_tok);
+
+	oa.name = &us_dir;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	a[1] = 0x0003;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_SUCCESS && probe_h != 0,
+	      "Pinned parent dir survives while dup_h remains open: 0x%x", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	/* Close final LowBox handle; non-permanent directory tree must unlink automatically */
+	close_handle(dup_h);
+
+	oa.name = &us_dir;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	a[1] = 0x0003;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == STATUS_OBJECT_NAME_NOT_FOUND && probe_h == 0,
+	      "Parent dir unlinked after last LowBox close (got 0x%x)", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	oa.name = &us_child_full;
+	probe_h = 0;
+	a[0] = (uint64_t)(uintptr_t)&probe_h;
+	st = svc_call("NtOpenDirectoryObject", a, 3);
+	CHECK(st == 0xC000003AU && probe_h == 0,
+	      "Child dir path gone after last LowBox close (got 0x%x)", st);
+	if (probe_h)
+		close_handle(probe_h);
+
+	close_handle(base_tok);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -1254,6 +1507,7 @@ int main(void)
 	test_access_check();
 	test_process_token_replace_and_handle_ioctl();
 	test_lowbox_anonymous_and_security_object();
+	test_lowbox_handle_pinning();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);

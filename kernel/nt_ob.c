@@ -1188,6 +1188,35 @@ static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
 	gb_ob_drop_handle(process, object, true);
 }
 
+/*
+ * Pin an object's handle count without creating a handle-table slot.
+ * Keeps non-permanent named objects (e.g. AppContainer directories/symlinks
+ * attached to a LowBox token) linked in the namespace even after the creator
+ * closes its own handles. Balanced by gb_ob_unpin_object_handle().
+ */
+void gb_ob_pin_object_handle(PVOID object)
+{
+	struct gb_ob_type_rec *rec;
+
+	if (!object || (!gb_ob_is_ps(object) && !gb_ob_is_object(object)))
+		return;
+	rec = gb_ob_rec_any(object);
+	gb_ob_reference(object);
+	atomic64_inc(gb_ob_handles_any(object));
+	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
+}
+
+void gb_ob_unpin_object_handle(PVOID object)
+{
+	struct gb_ob_type_rec *rec;
+
+	if (!object || (!gb_ob_is_ps(object) && !gb_ob_is_object(object)))
+		return;
+	rec = gb_ob_rec_any(object);
+	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
+	gb_ob_drop_handle(gb_ps_current_process(), object, false);
+}
+
 /* Closes a handle of the table `t`, which belongs to `process`. */
 static NTSTATUS gb_ob_table_close_checked(struct gb_ob_handle_table *t, PEPROCESS process,
 					  HANDLE handle, u64 serial, KPROCESSOR_MODE mode)
