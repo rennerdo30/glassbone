@@ -27,6 +27,7 @@
 #include <linux/log2.h>
 #include <linux/uaccess.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/bitmap.h>
 #include <linux/sched/signal.h>
 
@@ -170,6 +171,7 @@ POBJECT_TYPE gb_ob_directory_type;
 POBJECT_TYPE gb_ob_device_type;
 POBJECT_TYPE gb_ob_symlink_type;
 POBJECT_TYPE gb_ob_session_type;
+POBJECT_TYPE gb_ob_partition_type;
 static POBJECT_TYPE gb_ob_user_apc_reserve_type;
 static POBJECT_TYPE gb_ob_io_comp_reserve_type;
 
@@ -2460,6 +2462,48 @@ NTSTATUS gb_ob_ensure_session_object(u32 session_id)
 	return st < 0 ? st : STATUS_SUCCESS;
 }
 
+#define GB_PARTITION_QUERY_ACCESS  0x0001U
+#define GB_PARTITION_MODIFY_ACCESS 0x0002U
+
+struct gb_ob_partition {
+	spinlock_t lock;
+	u32 partition_id;
+	u32 preferred_node;
+	u64 attributes;
+};
+
+static const struct gb_object_type_initializer gb_ob_partition_init = {
+	.Length = sizeof(struct gb_object_type_initializer),
+	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
+	.InvalidAttributes = GB_OBJ_PERMANENT,
+	/* MEMORY_PARTITION_QUERY_ACCESS (0x1), MODIFY_ACCESS (0x2), ALL_ACCESS (0x1f0003) */
+	.GenericMapping = { 0x00020001U, 0x00020002U, 0x00120001U, 0x001F0003U },
+	.ValidAccessMask = 0x001F0003U,
+};
+
+static NTSTATUS gb_ob_make_partition0(void)
+{
+	static const WCHAR p0_path[] = L"\\KernelObjects\\MemoryPartition0";
+	UNICODE_STRING name;
+	PVOID body = NULL;
+	struct gb_ob_partition *part;
+	NTSTATUS st;
+
+	name.Buffer = (WCHAR *)p0_path;
+	name.Length = name.MaximumLength = (USHORT)((ARRAY_SIZE(p0_path) - 1) * sizeof(WCHAR));
+	st = gb_ob_create_object(gb_ob_partition_type, &name,
+				 GB_OBJ_PERMANENT | GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE,
+				 NULL, sizeof(*part), &body);
+	if (!NT_SUCCESS(st))
+		return st;
+	part = body;
+	spin_lock_init(&part->lock);
+	part->partition_id = 0;
+	part->preferred_node = U32_MAX;
+	st = gb_ob_insert(body, 0, 0, NULL, NULL);
+	return (st == STATUS_OBJECT_NAME_COLLISION || st >= 0) ? STATUS_SUCCESS : st;
+}
+
 static void gb_ob_dir_delete(PVOID object)
 {
 	struct gb_ob_dir *d = (struct gb_ob_dir *)object;
@@ -2552,6 +2596,9 @@ int gb_ob_init(void)
 	    gb_ob_create_type(L"Session", &gb_ob_session_init, NULL,
 			      &gb_ob_session_type) ||
 	    gb_ob_ensure_session_object(0) ||
+	    gb_ob_create_type(L"Partition", &gb_ob_partition_init, NULL,
+			      &gb_ob_partition_type) ||
+	    gb_ob_make_partition0() ||
 	    gb_ob_create_object(gb_ob_gbexec_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, 0,
 				&gb_ob_gbexec_object))
 		goto nomem;
@@ -2594,6 +2641,7 @@ void gb_ob_exit(void)
 	gb_ob_user_apc_reserve_type = NULL;
 	gb_ob_io_comp_reserve_type = NULL;
 	gb_ob_session_type = NULL;
+	gb_ob_partition_type = NULL;
 	memset(gb_ob_types, 0, sizeof(gb_ob_types));
 	gb_ob_type_count = 0;
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
@@ -3587,5 +3635,381 @@ log_out:
 		pr_info_ratelimited("glassbone[session]: NtNotifyChangeSession(pid=%d sid=%u seq=%u ev=%u new=%u prev=%u sz=%u) -> 0x%08x\n",
 				    task_tgid_vnr(current), sid, seq, ev, new_state, prev_state,
 				    payload_size, (u32)st);
+	return st;
+}
+
+/* ---- Memory Partitions (NtOpenPartition / NtCreatePartition / NtManagePartition) ---- */
+
+static bool gb_ob_caller_is_admin(void)
+{
+	PETHREAD cur_th = gb_ps_current_thread();
+	PEPROCESS cur_proc = gb_ps_current_process();
+	u32 imp_level = 0;
+	PVOID tok = cur_th ?
+		gb_se_reference_impersonation_token(cur_th, NULL, NULL, &imp_level) : NULL;
+	bool allowed = true;
+
+	if (tok) {
+		if (imp_level < GB_SEC_IMPERSONATION || !gb_se_token_is_admin(tok))
+			allowed = false;
+	} else if (cur_proc) {
+		tok = gb_se_reference_primary_token(cur_proc);
+		if (!tok || !gb_se_token_is_admin(tok))
+			allowed = false;
+	} else {
+		allowed = false;
+	}
+	if (tok)
+		gb_se_dereference_token(tok);
+	return allowed;
+}
+
+static void gb_ob_init_partition_body(PVOID body, const void *ctx)
+{
+	struct gb_ob_partition *part = body;
+	u32 pref = ctx ? *(const u32 *)ctx : U32_MAX;
+
+	spin_lock_init(&part->lock);
+	part->partition_id = 1;
+	part->preferred_node = pref;
+	part->attributes = 0;
+}
+
+/*
+ * NtOpenPartition(PHANDLE PartitionHandle, ACCESS_MASK DesiredAccess,
+ *                 POBJECT_ATTRIBUTES ObjectAttributes)
+ */
+NTSTATUS gb_svc_NtOpenPartition(const u64 *a)
+{
+	WCHAR *path;
+	UNICODE_STRING name;
+	size_t chars = 0;
+	ULONG attributes = 0;
+	PVOID object = NULL;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!a[0])
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_ob_partition_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	path = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_user_path(a[2], path, &chars, &attributes);
+	if (st)
+		goto out;
+	if (!chars) {
+		st = STATUS_OBJECT_NAME_INVALID;
+		goto out;
+	}
+	name.Buffer = path;
+	name.Length = name.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+	st = gb_ob_reference_by_name(&name, attributes, gb_ob_partition_type, &object);
+	if (st)
+		goto out;
+	if (!gb_ob_caller_is_admin()) {
+		gb_ob_dereference(object);
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	st = gb_ob_create_handle(object, (ACCESS_MASK)a[1], attributes, &h);
+	gb_ob_dereference(object);
+	if (!st)
+		st = gb_ob_put_user_handle(a[0], h);
+out:
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: NtOpenPartition(pid=%d access=0x%x) -> 0x%08x\n",
+				    task_tgid_vnr(current), (u32)a[1], (u32)st);
+	kfree(path);
+	return st;
+}
+
+/*
+ * NtCreatePartition(HANDLE ParentPartitionHandle, PHANDLE PartitionHandle,
+ *                   ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
+ *                   ULONG PreferredNode)
+ */
+NTSTATUS gb_svc_NtCreatePartition(const u64 *a)
+{
+	HANDLE parent_h = (HANDLE)(uintptr_t)a[0];
+	u64 out_handle = a[1];
+	ACCESS_MASK access = (ACCESS_MASK)a[2];
+	u64 oa_ptr = a[3];
+	u32 pref_node = (u32)a[4];
+	PVOID parent_obj = NULL;
+	NTSTATUS st;
+
+	if (!out_handle)
+		return STATUS_ACCESS_VIOLATION;
+	if (!gb_ob_partition_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (oa_ptr) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		if (oa.Attributes & GB_OBJ_PERMANENT)
+			return STATUS_INVALID_PARAMETER;
+	}
+	if (parent_h && parent_h != (HANDLE)(uintptr_t)-1 && parent_h != (HANDLE)(uintptr_t)-2) {
+		st = gb_ob_reference_user_granted(parent_h, gb_ob_partition_type,
+						  GB_PARTITION_MODIFY_ACCESS, &parent_obj);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+	if (!gb_ob_caller_is_admin()) {
+		if (parent_obj)
+			gb_ob_dereference(parent_obj);
+		return STATUS_ACCESS_DENIED;
+	}
+	st = gb_ob_svc_create(out_handle, access, oa_ptr, gb_ob_partition_type,
+			      sizeof(struct gb_ob_partition), gb_ob_init_partition_body,
+			      &pref_node);
+	if (parent_obj)
+		gb_ob_dereference(parent_obj);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: NtCreatePartition(pid=%d access=0x%x) -> 0x%08x\n",
+				    task_tgid_vnr(current), (u32)access, (u32)st);
+	return st;
+}
+
+static NTSTATUS gb_ob_open_kernel_event_handle(const WCHAR *wpath, ACCESS_MASK access,
+					       ULONG attrs, HANDLE *out_h)
+{
+	UNICODE_STRING us;
+	PVOID obj = NULL;
+	size_t n = 0;
+	NTSTATUS st;
+
+	while (wpath[n])
+		n++;
+	us.Buffer = (WCHAR *)wpath;
+	us.Length = us.MaximumLength = (USHORT)(n * sizeof(WCHAR));
+	st = gb_ob_reference_by_name(&us, GB_OBJ_CASE_INSENSITIVE, gb_ke_event_type, &obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(obj, access ? access : 0x00100001U, attrs & GB_OBJ_INHERIT, out_h);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+static NTSTATUS gb_ob_ref_partition_target(HANDLE h, ACCESS_MASK required, PVOID *out_obj,
+					   bool *is_pseudo)
+{
+	*out_obj = NULL;
+	*is_pseudo = false;
+	if (h == (HANDLE)(uintptr_t)-1 || h == (HANDLE)(uintptr_t)-2) {
+		*is_pseudo = true;
+		return STATUS_SUCCESS;
+	}
+	return gb_ob_reference_user_granted(h, gb_ob_partition_type, required, out_obj);
+}
+
+/*
+ * NtManagePartition(HANDLE TargetHandle, HANDLE SourceHandle,
+ *                   MEMORY_PARTITION_INFORMATION_CLASS PartitionInformationClass,
+ *                   PVOID PartitionInformation, ULONG PartitionInformationLength)
+ */
+NTSTATUS gb_svc_NtManagePartition(const u64 *a)
+{
+	HANDLE target_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[2];
+	u64 buf_ptr = a[3];
+	u32 buf_len = (u32)a[4];
+	PVOID part_obj = NULL;
+	bool is_pseudo = false;
+	NTSTATUS st;
+
+	if (!gb_ob_partition_type)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	switch (info_class) {
+	case 0: { /* SystemMemoryPartitionInformation (240 bytes) */
+		struct {
+			u32 flags;
+			u32 numa_node;
+			u32 channel;
+			u32 number_of_numa_nodes;
+			u64 resident_available_pages;
+			u64 committed_pages;
+			u64 commit_limit;
+			u64 peak_commitment;
+			u64 total_number_of_pages;
+			u64 available_pages;
+			u64 zero_pages;
+			u64 free_pages;
+			u64 standby_pages;
+			u64 standby_page_count[8];
+			u64 extra[11];
+		} cfg;
+		struct sysinfo si;
+		u64 total_pages, free_pages, avail_pages, swap_pages, committed;
+
+		if (buf_len != sizeof(cfg))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		st = gb_ob_ref_partition_target(target_h, GB_PARTITION_QUERY_ACCESS,
+						&part_obj, &is_pseudo);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!buf_ptr || copy_from_user(&cfg, (const void __user *)(uintptr_t)buf_ptr,
+					       16U)) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_deref;
+		}
+		if (cfg.flags != 0 ||
+		    (cfg.numa_node != U32_MAX && cfg.numa_node != 0) ||
+		    cfg.channel != U32_MAX) {
+			st = STATUS_INVALID_PARAMETER;
+			goto out_deref;
+		}
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.numa_node = U32_MAX;
+		cfg.channel = U32_MAX;
+		cfg.number_of_numa_nodes = 1;
+		si_meminfo(&si);
+		total_pages = si.totalram ? (u64)si.totalram : (u64)totalram_pages();
+		free_pages = (u64)si.freeram;
+		avail_pages = min_t(u64, max(si_mem_available(), 0L), total_pages);
+		swap_pages = (u64)si.totalswap;
+		committed = (u64)vm_memory_committed();
+		cfg.resident_available_pages = avail_pages;
+		cfg.committed_pages = committed;
+		cfg.commit_limit = total_pages + swap_pages;
+		cfg.peak_commitment = committed;
+		cfg.total_number_of_pages = total_pages;
+		cfg.available_pages = avail_pages;
+		cfg.free_pages = free_pages;
+		cfg.standby_pages = avail_pages > free_pages ? avail_pages - free_pages : 0;
+		cfg.standby_page_count[5] = cfg.standby_pages;
+		st = copy_to_user((void __user *)(uintptr_t)buf_ptr, &cfg, sizeof(cfg)) ?
+		     STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		break;
+	}
+	case 5: { /* SystemMemoryPartitionGetMemoryEvents (40 bytes) */
+		struct {
+			u32 flags;
+			u32 handle_attributes;
+			u32 desired_access;
+			u32 _pad;
+			u64 low_event;
+			u64 high_event;
+			u64 max_event;
+		} ev;
+		HANDLE h_low = NULL, h_high = NULL, h_max = NULL;
+		const WCHAR *p_low, *p_high;
+
+		if (buf_len != sizeof(ev))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		st = gb_ob_ref_partition_target(target_h, GB_PARTITION_QUERY_ACCESS,
+						&part_obj, &is_pseudo);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (is_pseudo && !gb_ob_caller_is_admin()) {
+			st = STATUS_ACCESS_DENIED;
+			goto out_deref;
+		}
+		if (!buf_ptr || copy_from_user(&ev, (const void __user *)(uintptr_t)buf_ptr,
+					       sizeof(ev))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_deref;
+		}
+		if (!ev.flags || (ev.flags & ~0x3U)) {
+			st = STATUS_INVALID_PARAMETER;
+			goto out_deref;
+		}
+		p_low = (ev.flags & 0x1U) ? L"\\KernelObjects\\LowCommitCondition" :
+					    L"\\KernelObjects\\LowMemoryCondition";
+		p_high = (ev.flags & 0x1U) ? L"\\KernelObjects\\HighCommitCondition" :
+					     L"\\KernelObjects\\HighMemoryCondition";
+		st = gb_ob_open_kernel_event_handle(p_low, ev.desired_access,
+						    ev.handle_attributes, &h_low);
+		if (NT_SUCCESS(st))
+			st = gb_ob_open_kernel_event_handle(p_high, ev.desired_access,
+							    ev.handle_attributes, &h_high);
+		if (NT_SUCCESS(st) && (ev.flags & 0x1U))
+			st = gb_ob_open_kernel_event_handle(L"\\KernelObjects\\MaximumCommitCondition",
+							    ev.desired_access,
+							    ev.handle_attributes, &h_max);
+		if (NT_SUCCESS(st)) {
+			ev.low_event = (u64)(uintptr_t)h_low;
+			ev.high_event = (u64)(uintptr_t)h_high;
+			ev.max_event = (u64)(uintptr_t)h_max;
+			if (copy_to_user((void __user *)(uintptr_t)buf_ptr, &ev, sizeof(ev)))
+				st = STATUS_ACCESS_VIOLATION;
+		}
+		if (!NT_SUCCESS(st)) {
+			if (h_max)
+				gb_ob_close_handle(h_max);
+			if (h_high)
+				gb_ob_close_handle(h_high);
+			if (h_low)
+				gb_ob_close_handle(h_low);
+		}
+		break;
+	}
+	case 6: { /* SystemMemoryPartitionSetAttributes (8 bytes) */
+		u64 attrs = 0;
+
+		if (buf_len != sizeof(attrs))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		st = gb_ob_ref_partition_target(target_h, GB_PARTITION_MODIFY_ACCESS,
+						&part_obj, &is_pseudo);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (is_pseudo && !gb_ob_caller_is_admin()) {
+			st = STATUS_ACCESS_DENIED;
+			goto out_deref;
+		}
+		if (!buf_ptr || copy_from_user(&attrs, (const void __user *)(uintptr_t)buf_ptr,
+					       sizeof(attrs))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_deref;
+		}
+		if (part_obj) {
+			struct gb_ob_partition *part = part_obj;
+			unsigned long flags;
+
+			spin_lock_irqsave(&part->lock, flags);
+			part->attributes = attrs;
+			spin_unlock_irqrestore(&part->lock, flags);
+		}
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case 7: { /* SystemMemoryPartitionNodeInformation (16 bytes) */
+		struct {
+			u32 number_of_nodes;
+			u32 _pad;
+			u64 node_info_ptr;
+		} ni;
+
+		if (buf_len != sizeof(ni))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		st = gb_ob_ref_partition_target(target_h, GB_PARTITION_QUERY_ACCESS,
+						&part_obj, &is_pseudo);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!buf_ptr || copy_from_user(&ni, (const void __user *)(uintptr_t)buf_ptr,
+					       sizeof(ni))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_deref;
+		}
+		ni.number_of_nodes = 1;
+		ni._pad = 0;
+		st = copy_to_user((void __user *)(uintptr_t)buf_ptr, &ni, sizeof(ni)) ?
+		     STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		break;
+	}
+	default:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	}
+out_deref:
+	if (part_obj)
+		gb_ob_dereference(part_obj);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[session]: NtManagePartition(pid=%d cls=%u len=%u) -> 0x%08x\n",
+				    task_tgid_vnr(current), info_class, buf_len, (u32)st);
 	return st;
 }

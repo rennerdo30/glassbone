@@ -160,6 +160,7 @@ extern POBJECT_TYPE gb_ob_device_type;
 void gb_ob_unpublish_device(PDEVICE_OBJECT device);
 extern POBJECT_TYPE gb_ob_symlink_type;
 extern POBJECT_TYPE gb_ob_session_type;
+extern POBJECT_TYPE gb_ob_partition_type;
 extern POBJECT_TYPE gb_ob_type_type;
 
 /* Ensures \KernelObjects\Session<id> exists as a permanent Session object. */

@@ -901,6 +901,170 @@ static void test_open_session(void)
 	}
 }
 
+static void test_partitions(void)
+{
+	uint16_t buf[NAME_MAX_CHARS];
+	struct ustr name;
+	struct oattr oa;
+	uint64_t h0 = 0, h_dup = 0, h_new = 0, h_bad = 0;
+	uint32_t obi[14] = { 0 };
+	uint8_t oti[256] = { 0 };
+	uint32_t ret = 0;
+	uint64_t null_tok = 0;
+	int32_t st;
+
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.name = &name;
+	oa.attributes = OBJ_CASE_INSENSITIVE;
+
+	make_ustr(&name, buf, "\\KernelObjects\\MemoryPartition0");
+	st = service("NtOpenPartition", (uintptr_t)&h0, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_SUCCESS && h0 != 0 && handle_kind(h0) == GB_HANDLE_KIND_KERNEL,
+	      "NtOpenPartition opens \\KernelObjects\\MemoryPartition0 with QUERY_ACCESS");
+
+	st = service("NtQueryObject", h0, 0, (uintptr_t)obi, sizeof(obi), (uintptr_t)&ret, 0, 0);
+	check(st == STATUS_SUCCESS && obi[1] == 0x1U,
+	      "NtOpenPartition preserves MEMORY_PARTITION_QUERY_ACCESS (0x1)");
+
+	st = service("NtQueryObject", h0, 2, (uintptr_t)oti, sizeof(oti), (uintptr_t)&ret, 0, 0);
+	{
+		uint16_t tlen = 0;
+		const uint16_t want[9] = { 'P', 'a', 'r', 't', 'i', 't', 'i', 'o', 'n' };
+
+		memcpy(&tlen, oti, sizeof(tlen));
+		check(st == STATUS_SUCCESS && tlen == sizeof(want) &&
+		      memcmp(oti + 0x68, want, sizeof(want)) == 0,
+		      "NtQueryObject(ObjectTypeInformation) reports type Partition");
+	}
+
+	st = nt_duplicate(CURRENT_PROCESS, h0, CURRENT_PROCESS, &h_dup, 0, 0,
+			  GB_DUPLICATE_SAME_ACCESS);
+	check(st == STATUS_SUCCESS && h_dup != 0 && h_dup != h0,
+	      "NtDuplicateObject duplicates Partition handle");
+	if (h_dup)
+		check(close_handle(h_dup), "duplicated Partition handle closes");
+
+	/* NtManagePartition(SystemMemoryPartitionInformation = 0, 240 bytes) */
+	{
+		uint8_t cfg[240];
+		uint32_t hdr[4] = { 0, 0xFFFFFFFFU, 0xFFFFFFFFU, 0 };
+		uint64_t total_pages = 0, avail_pages = 0, commit_limit = 0;
+
+		memset(cfg, 0, sizeof(cfg));
+		memcpy(cfg, hdr, sizeof(hdr));
+		st = service("NtManagePartition", h0, 0, 0, (uintptr_t)cfg, 64, 0, 0);
+		check(st == (int32_t)0xC0000004,
+		      "NtManagePartition(0) rejects wrong length 64 with INFO_LENGTH_MISMATCH");
+
+		st = service("NtManagePartition", h0, 0, 0, (uintptr_t)cfg, sizeof(cfg), 0, 0);
+		memcpy(hdr, cfg, sizeof(hdr));
+		memcpy(&commit_limit, cfg + 0x20, 8);
+		memcpy(&total_pages, cfg + 0x30, 8);
+		memcpy(&avail_pages, cfg + 0x38, 8);
+		check(st == STATUS_SUCCESS && hdr[3] == 1U && total_pages > 0 &&
+		      avail_pages > 0 && commit_limit >= total_pages,
+		      "NtManagePartition(SystemMemoryPartitionInformation) returns live memory stats");
+
+		memset(cfg, 0, sizeof(cfg));
+		hdr[0] = 0; hdr[1] = 0xFFFFFFFFU; hdr[2] = 0xFFFFFFFFU; hdr[3] = 0;
+		memcpy(cfg, hdr, sizeof(hdr));
+		st = service("NtManagePartition", CURRENT_PROCESS, 0, 0,
+			     (uintptr_t)cfg, sizeof(cfg), 0, 0);
+		check(st == STATUS_SUCCESS,
+		      "NtManagePartition(0) accepts current partition pseudo-handle (-1)");
+	}
+
+	/* NtManagePartition(SystemMemoryPartitionGetMemoryEvents = 5, 40 bytes) */
+	{
+		struct {
+			uint32_t flags;
+			uint32_t attrs;
+			uint32_t access;
+			uint32_t pad;
+			uint64_t low_ev;
+			uint64_t high_ev;
+			uint64_t max_ev;
+		} ev;
+		int64_t zero_to = 0;
+
+		memset(&ev, 0, sizeof(ev));
+		ev.flags = 1; /* CommitEvents */
+		ev.access = 0x00100001U; /* SYNCHRONIZE | EVENT_QUERY_STATE */
+		st = service("NtManagePartition", h0, 0, 5, (uintptr_t)&ev, sizeof(ev), 0, 0);
+		check(st == STATUS_SUCCESS && ev.low_ev && ev.high_ev && ev.max_ev &&
+		      service("NtWaitForSingleObject", ev.high_ev, 0, (uintptr_t)&zero_to,
+			      0, 0, 0, 0) == STATUS_SUCCESS &&
+		      service("NtWaitForSingleObject", ev.low_ev, 0, (uintptr_t)&zero_to,
+			      0, 0, 0, 0) == STATUS_TIMEOUT,
+		      "NtManagePartition(GetMemoryEvents) returns live commit condition events");
+		if (ev.low_ev)
+			close_handle(ev.low_ev);
+		if (ev.high_ev)
+			close_handle(ev.high_ev);
+		if (ev.max_ev)
+			close_handle(ev.max_ev);
+	}
+
+	/* Query-only handle cannot call SetAttributes (6) */
+	{
+		uint64_t attr = 0;
+
+		st = service("NtManagePartition", h0, 0, 6, (uintptr_t)&attr, sizeof(attr), 0, 0);
+		check(st == STATUS_ACCESS_DENIED,
+		      "NtManagePartition(SetAttributes) rejects query-only Partition handle");
+	}
+
+	/* NtCreatePartition + SetAttributes (6) + NodeInformation (7) */
+	st = service("NtCreatePartition", 0, (uintptr_t)&h_new, 0x001F0003U, 0, 0, 0, 0);
+	check(st == STATUS_SUCCESS && h_new != 0 && handle_kind(h_new) == GB_HANDLE_KIND_KERNEL,
+	      "NtCreatePartition creates unnamed Partition handle");
+	if (h_new) {
+		uint64_t attr = 1;
+		struct { uint32_t nodes, pad; uint64_t ptr; } ni = { 0, 0, 0 };
+
+		st = service("NtManagePartition", h_new, 0, 6, (uintptr_t)&attr, sizeof(attr), 0, 0);
+		check(st == STATUS_SUCCESS,
+		      "NtManagePartition(SetAttributes) succeeds on MODIFY handle");
+		st = service("NtManagePartition", h_new, 0, 7, (uintptr_t)&ni, sizeof(ni), 0, 0);
+		check(st == STATUS_SUCCESS && ni.nodes == 1U,
+		      "NtManagePartition(NodeInformation) reports 1 NUMA node");
+		close_handle(h_new);
+	}
+
+	/* Missing partition & type mismatch */
+	make_ustr(&name, buf, "\\KernelObjects\\MemoryPartition99");
+	st = service("NtOpenPartition", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_OBJECT_NAME_NOT_FOUND && h_bad == 0,
+	      "NtOpenPartition returns STATUS_OBJECT_NAME_NOT_FOUND for missing partition");
+
+	make_ustr(&name, buf, "\\KernelObjects");
+	st = service("NtOpenPartition", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+	check(st == STATUS_OBJECT_TYPE_MISMATCH && h_bad == 0,
+	      "NtOpenPartition returns STATUS_OBJECT_TYPE_MISMATCH for non-Partition object");
+
+	/* Anonymous impersonation denied on NtOpenPartition & NtCreatePartition */
+	st = service("NtImpersonateAnonymousToken", CURRENT_THREAD, 0, 0, 0, 0, 0, 0);
+	check(st == STATUS_SUCCESS, "NtImpersonateAnonymousToken succeeds for Partition access test");
+	if (st == STATUS_SUCCESS) {
+		make_ustr(&name, buf, "\\KernelObjects\\MemoryPartition0");
+		st = service("NtOpenPartition", (uintptr_t)&h_bad, 0x1, (uintptr_t)&oa, 0, 0, 0, 0);
+		check(st == STATUS_ACCESS_DENIED && h_bad == 0,
+		      "NtOpenPartition denies unprivileged Anonymous caller");
+
+		st = service("NtCreatePartition", 0, (uintptr_t)&h_bad, 0x001F0003U, 0, 0, 0, 0);
+		check(st == STATUS_ACCESS_DENIED && h_bad == 0,
+		      "NtCreatePartition denies unprivileged Anonymous caller");
+
+		st = service("NtSetInformationThread", CURRENT_THREAD, 5, (uintptr_t)&null_tok,
+			     sizeof(null_tok), 0, 0, 0);
+		check(st == STATUS_SUCCESS, "revert impersonation after Partition access test");
+	}
+
+	if (h0)
+		check(close_handle(h0), "MemoryPartition0 handle closes");
+}
+
 int main(void)
 {
 	uint16_t buf[NAME_MAX_CHARS], tbuf[NAME_MAX_CHARS], qbuf[NAME_MAX_CHARS];
@@ -939,6 +1103,7 @@ int main(void)
 	test_dispatcher_grants();
 	test_native_duplicate(dir);
 	test_open_session();
+	test_partitions();
 	test_inheritance(dir, sub);
 	copy = duplicate(dir | 2, GB_DUPLICATE_SAME_ACCESS, &st);
 	check(st == STATUS_SUCCESS && copy >= 0x20000 && copy != dir &&

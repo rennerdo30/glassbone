@@ -11327,6 +11327,22 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             None => STATUS_NOT_IMPLEMENTED,
         },
+        "NtOpenPartition" | "NtCreatePartition" | "NtManagePartition" => {
+            match crate::runtime::kernel_service(name) {
+                Some(id) => {
+                    let st = crate::runtime::kernel_service_call(id, args);
+                    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-ob] kernel {name}(a0={:#x}, a1={:#x}, a2={:#x}) -> {st:#x}",
+                            args[0], args[1], args[2]
+                        );
+                    }
+                    st
+                }
+                None => STATUS_NOT_IMPLEMENTED,
+            }
+        }
         "NtCreateSymbolicLinkObject" => match crate::runtime::kernel_service(name) {
             Some(id) => {
                 let st = crate::runtime::kernel_service_call(id, args);
