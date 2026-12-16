@@ -630,8 +630,9 @@ static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
 		if (!proc)
 			return NULL;
 	} else if (task->flags & PF_KTHREAD) {
-		proc = gb_ps_system;
-		refcount_inc(&proc->refs);
+		proc = READ_ONCE(gb_ps_system);
+		if (!proc || !refcount_inc_not_zero(&proc->refs))
+			return NULL;
 	} else {
 		proc = gb_ps_user_process_get(task);
 		if (!proc)
@@ -707,8 +708,10 @@ PEPROCESS gb_ps_reference_process_of_task(struct task_struct *task)
 	if (!task)
 		return NULL;
 	if (task->flags & PF_KTHREAD) {
-		refcount_inc(&gb_ps_system->refs);
-		return (PEPROCESS)gb_ps_system->body;
+		proc = READ_ONCE(gb_ps_system);
+		if (!proc || !refcount_inc_not_zero(&proc->refs))
+			return NULL;
+		return (PEPROCESS)proc->body;
 	}
 	proc = gb_ps_user_process_get(task);
 	return proc ? (PEPROCESS)proc->body : NULL;
@@ -2340,6 +2343,8 @@ static void gb_ps_teardown_thread_ports(struct work_struct *work)
 	gb_ps_put(obj);
 }
 
+static struct workqueue_struct *gb_ps_wq;
+
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
 {
 	WRITE_ONCE(obj->pid_hashed, false);
@@ -2350,11 +2355,7 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 			/* Closing handles runs type procedures: in a worker, holding the object */
 			refcount_inc(&obj->refs);
 			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-			queue_work(system_dfl_wq, &obj->teardown);
-#else
-			queue_work(system_unbound_wq, &obj->teardown);
-#endif
+			queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
 		}
 	} else {
 		gb_scheduler_thread_exit((PETHREAD)obj->body);
@@ -2364,11 +2365,7 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 		if (obj->term_ports) {
 			refcount_inc(&obj->refs);
 			INIT_WORK(&obj->teardown, gb_ps_teardown_thread_ports);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-			queue_work(system_dfl_wq, &obj->teardown);
-#else
-			queue_work(system_unbound_wq, &obj->teardown);
-#endif
+			queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
 		}
 	}
 	obj->reap_next = *victims;
@@ -2962,9 +2959,15 @@ void gb_ps_types_exit(void)
 
 int gb_ps_init(void)
 {
-	gb_ps_system = gb_ps_alloc(true);
-	if (!gb_ps_system)
+	gb_ps_wq = alloc_workqueue("glassbone_ps", WQ_UNBOUND, 0);
+	if (!gb_ps_wq)
 		return -ENOMEM;
+	gb_ps_system = gb_ps_alloc(true);
+	if (!gb_ps_system) {
+		destroy_workqueue(gb_ps_wq);
+		gb_ps_wq = NULL;
+		return -ENOMEM;
+	}
 	gb_ps_init_process_body(gb_ps_system, GB_PS_SYSTEM_PROCESS_ID, 0,
 				gb_ps_task_start_time(&init_task), "System");
 	*(u32 *)gb_ps_at(gb_ps_system, L.eprocess_flags3) |= GB_EPROCESS_FLAGS3_SYSTEM_PROCESS;
@@ -2990,6 +2993,10 @@ void gb_ps_exit(void)
 		tracepoint_probe_unregister(gb_ps_exit_tp, (void *)gb_ps_exit_probe, NULL);
 		tracepoint_synchronize_unregister();
 		gb_ps_exit_tp = NULL;
+	}
+	if (gb_ps_wq) {
+		destroy_workqueue(gb_ps_wq);
+		gb_ps_wq = NULL;
 	}
 
 	/* All drivers are gone: free every object regardless of outstanding references. */

@@ -1214,7 +1214,7 @@ void gb_ob_unpin_object_handle(PVOID object)
 		return;
 	rec = gb_ob_rec_any(object);
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
-	gb_ob_drop_handle(gb_ps_current_process(), object, false);
+	gb_ob_drop_handle(gb_ps_system_process(), object, false);
 }
 
 /* Closes a handle of the table `t`, which belongs to `process`. */
