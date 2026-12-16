@@ -341,6 +341,105 @@ static void kernel_private_accounting(void)
 	check(!svc_call(svc_lookup("NtFreeVirtualMemory"), release), "release kernel private region");
 }
 
+static void kernel_private_reserve_commit_decommit(void)
+{
+	int s_alloc = svc_lookup("NtAllocateVirtualMemory");
+	int s_free = svc_lookup("NtFreeVirtualMemory");
+	uint64_t base = 0, size = 4 * 1024 * 1024;
+	uint64_t bad_base = 0, bad_size = 4096;
+	uint64_t alloc[11] = { UINT64_MAX, (uintptr_t)&base, 0, (uintptr_t)&size,
+			       MEM_RESERVE, PAGE_READWRITE };
+	uint64_t bad_exec[11] = { UINT64_MAX, (uintptr_t)&bad_base, 0, (uintptr_t)&bad_size,
+				  MEM_RESERVE, 0x40 };
+	uint64_t caddr, csize;
+	const uint64_t m1 = 0x1122334455667788ULL, m2 = 0x99aabbccddeeff00ULL;
+
+	check(svc_call(s_alloc, bad_exec) == 0xc0000045U && !bad_base,
+	      "pure MEM_RESERVE still rejects PAGE_EXECUTE_READWRITE (0x40)");
+	if (svc_call(s_alloc, alloc) || !base) {
+		check(0, "pure MEM_RESERVE 4 MiB succeeds");
+		return;
+	}
+	check(!(base & 65535) && size == 4 * 1024 * 1024 &&
+	      private_run(UINT64_MAX, base, 0, size, 0) &&
+	      private_region(UINT64_MAX, base, size, 0),
+	      "pure MEM_RESERVE 4 MiB is 64KB-aligned, reserved, and 0 commit");
+
+	/* Partial MEM_COMMIT [base + 4K, base + 12K) */
+	caddr = base + 4096;
+	csize = 8192;
+	{
+		uint64_t ca[11] = { UINT64_MAX, (uintptr_t)&caddr, 0, (uintptr_t)&csize,
+				    MEM_COMMIT, PAGE_READWRITE };
+		check(!svc_call(s_alloc, ca) && caddr == base + 4096 && csize == 8192,
+		      "partial MEM_COMMIT inside reserved region succeeds");
+	}
+	check(private_run(UINT64_MAX, base, 0, 4096, 0) &&
+	      private_run(UINT64_MAX, base, 4096, 8192, PAGE_READWRITE) &&
+	      private_region(UINT64_MAX, base, size, 8192),
+	      "partial MEM_COMMIT updates query runs and commit charge");
+	*(volatile uint64_t *)(uintptr_t)(base + 4096) = m1;
+	*(volatile uint64_t *)(uintptr_t)(base + 8192) = m2;
+
+	/* Overlapping MEM_COMMIT [base + 4K, base + 16K) preserves existing bytes & commits new page */
+	caddr = base + 4096;
+	csize = 12288;
+	{
+		uint64_t ca[11] = { UINT64_MAX, (uintptr_t)&caddr, 0, (uintptr_t)&csize,
+				    MEM_COMMIT, PAGE_READWRITE };
+		check(!svc_call(s_alloc, ca) && caddr == base + 4096 && csize == 12288 &&
+		      *(volatile uint64_t *)(uintptr_t)(base + 4096) == m1 &&
+		      *(volatile uint64_t *)(uintptr_t)(base + 8192) == m2 &&
+		      *(volatile uint64_t *)(uintptr_t)(base + 12288) == 0 &&
+		      private_region(UINT64_MAX, base, size, 12288),
+		      "overlapping MEM_COMMIT preserves committed data and zeroes newly committed page");
+	}
+
+	/* Partial MEM_DECOMMIT [base + 4K, base + 8K) */
+	caddr = base + 4096;
+	csize = 4096;
+	{
+		uint64_t da[11] = { UINT64_MAX, (uintptr_t)&caddr, (uintptr_t)&csize, 0x4000 };
+		check(!svc_call(s_free, da) && caddr == base + 4096 && csize == 4096 &&
+		      private_run(UINT64_MAX, base, 0, 8192, 0) &&
+		      private_region(UINT64_MAX, base, size, 8192) &&
+		      *(volatile uint64_t *)(uintptr_t)(base + 8192) == m2,
+		      "partial MEM_DECOMMIT coalesces reserve run without disturbing neighbor");
+	}
+
+	/* Re-commit [base + 4K, base + 8K) yields freshly zeroed page */
+	caddr = base + 4096;
+	csize = 4096;
+	{
+		uint64_t ca[11] = { UINT64_MAX, (uintptr_t)&caddr, 0, (uintptr_t)&csize,
+				    MEM_COMMIT, PAGE_READWRITE };
+		check(!svc_call(s_alloc, ca) &&
+		      *(volatile uint64_t *)(uintptr_t)(base + 4096) == 0 &&
+		      private_region(UINT64_MAX, base, size, 12288),
+		      "re-commit after MEM_DECOMMIT returns fresh zero page");
+	}
+
+	/* Full MEM_DECOMMIT (size = 0) then MEM_RELEASE (size = 0) */
+	caddr = base;
+	csize = 0;
+	{
+		uint64_t da[11] = { UINT64_MAX, (uintptr_t)&caddr, (uintptr_t)&csize, 0x4000 };
+		check(!svc_call(s_free, da) && caddr == base && csize == size &&
+		      private_run(UINT64_MAX, base, 0, size, 0) &&
+		      private_region(UINT64_MAX, base, size, 0),
+		      "full MEM_DECOMMIT (size=0) drops commit charge to zero");
+	}
+	caddr = base;
+	csize = 0;
+	{
+		uint64_t ra[11] = { UINT64_MAX, (uintptr_t)&caddr, (uintptr_t)&csize, 0x8000 };
+		uint64_t ra2[11] = { UINT64_MAX, (uintptr_t)&base, (uintptr_t)&csize, 0x8000 };
+		check(!svc_call(s_free, ra) && !caddr &&
+		      svc_call(s_free, ra2) == 0xc00000a0U,
+		      "MEM_RELEASE frees full reserved region and rejects duplicate release");
+	}
+}
+
 static void make_ustr(struct ustr *us, uint16_t *buf, const char *ascii)
 {
 	size_t i = 0;
@@ -448,6 +547,7 @@ int main(void)
 
 	private_accounting();
 	kernel_private_accounting();
+	kernel_private_reserve_commit_decommit();
 
 	/* 1. Anonymous pagefile section: create, 64KB-aligned map, query, shared views, COW, extend */
 	{

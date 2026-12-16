@@ -187,6 +187,8 @@ struct gb_private_state {
 	struct gb_private_run *runs;
 	u32 count;
 	bool reported, placeholder, retired;
+	atomic_t updating;
+	u64 update_start, update_end;
 };
 
 struct gb_sec_view {
@@ -1290,6 +1292,7 @@ struct gb_sec_mm_work {
 	unsigned long map_flags;
 	unsigned long mapped;
 	bool is_unmap;
+	bool is_remap;
 	unsigned long unmap_addr;
 	unsigned long unmap_len;
 };
@@ -1410,6 +1413,10 @@ static void gb_sec_mm_worker(struct work_struct *w)
 	kthread_use_mm(req->mm);
 	if (req->is_unmap) {
 		req->mapped = vm_munmap(req->unmap_addr, req->unmap_len);
+	} else if (req->is_remap) {
+		req->mapped = vm_mmap(NULL, (unsigned long)req->req_base,
+				      (unsigned long)req->aligned_len,
+				      req->prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
 	} else {
 		req->mapped = gb_sec_vm_mmap_current(req->file, req->req_base, req->zero_bits,
 						     req->aligned_off, req->aligned_len,
@@ -1510,6 +1517,29 @@ static struct gb_sec_view *gb_sec_take_placeholder(struct mm_struct *mm, u32 tgi
 	}
 	mutex_unlock(&gb_sec_lock);
 	return found;
+}
+
+static unsigned long gb_sec_vm_remap_private_for(struct mm_struct *target_mm,
+						 unsigned long addr, unsigned long len,
+						 unsigned long prot)
+{
+	struct gb_sec_mm_work req;
+
+	if (!target_mm)
+		return (unsigned long)-ESRCH;
+	if (target_mm == current->mm)
+		return vm_mmap(NULL, addr, len, prot,
+			       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+
+	memset(&req, 0, sizeof(req));
+	req.mm = target_mm;
+	req.req_base = addr;
+	req.aligned_len = len;
+	req.prot = prot;
+	req.is_remap = true;
+	req.mapped = (unsigned long)-ENOMEM;
+	gb_sec_run_mm_work(&req);
+	return req.mapped;
 }
 
 static int gb_sec_vm_munmap_for(struct mm_struct *target_mm, unsigned long addr,
@@ -1946,8 +1976,14 @@ static bool gb_private_invalidated(struct mmu_interval_notifier *interval,
 
 	/* A replacement must never inherit the old allocation's identity, even
 	 * if it has the same permissions. No translations are cached here.
+	 * Kernel-initiated commit/decommit on a kernel-owned private region
+	 * brackets its own sub-range remap with p->updating.
 	 */
-	if (range->event == MMU_NOTIFY_UNMAP || range->event == MMU_NOTIFY_RELEASE)
+	if (range->event == MMU_NOTIFY_RELEASE ||
+	    (range->event == MMU_NOTIFY_UNMAP &&
+	     !(atomic_read(&p->updating) &&
+	       range->start >= READ_ONCE(p->update_start) &&
+	       range->end <= READ_ONCE(p->update_end))))
 		WRITE_ONCE(p->retired, true);
 	return true;
 }
@@ -2239,45 +2275,265 @@ out:
 	return err;
 }
 
+/* Serializes kernel-owned private VM commit/decommit/release operations.
+ * Lock order: gb_sec_private_vm_lock -> gb_sec_lock -> mmap_read_lock,
+ * and gb_sec_private_vm_lock -> vm_mmap/vm_munmap (never holding gb_sec_lock).
+ */
+static DEFINE_MUTEX(gb_sec_private_vm_lock);
+
+static int gb_private_set_run_locked(struct gb_sec_view *v, u64 start, u64 end, u32 state)
+{
+	struct gb_private_state *p = v->priv;
+	struct gb_private_run *next;
+	u32 count = 0;
+
+	if (!p)
+		return 0;
+	next = kvmalloc_array(p->count + 2, sizeof(*next), GFP_KERNEL_ACCOUNT);
+	if (!next)
+		return -ENOMEM;
+	gb_private_copy(next, &count, p, v->base, start);
+	gb_private_append(next, &count, end, state);
+	gb_private_copy(next, &count, p, end, v->base + v->size);
+	swap(p->runs, next);
+	p->count = count;
+	kvfree(next);
+	return 0;
+}
+
+static bool gb_private_range_is_anon(struct mm_struct *mm, u64 pos, u64 end, bool require_none)
+{
+	while (pos < end) {
+		struct vm_area_struct *vma = find_vma(mm, pos);
+
+		if (!gb_private_vma(vma, pos))
+			return false;
+		if (require_none && (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))
+			return false;
+		pos = vma->vm_end;
+	}
+	return true;
+}
+
+static unsigned long gb_sec_remap_bracketed(struct mm_struct *mm, struct gb_private_state *p,
+					    unsigned long addr, unsigned long len,
+					    unsigned long prot)
+{
+	unsigned long mapped;
+
+	if (p) {
+		WRITE_ONCE(p->update_start, addr);
+		WRITE_ONCE(p->update_end, addr + len);
+		smp_mb__before_atomic();
+		atomic_inc(&p->updating);
+	}
+	mapped = gb_sec_vm_remap_private_for(mm, addr, len, prot);
+	if (p)
+		atomic_dec(&p->updating);
+	return mapped;
+}
+
+static NTSTATUS gb_sec_commit_private(struct mm_struct *mm, struct gb_sec_view *v,
+				      unsigned long addr, unsigned long len,
+				      unsigned long prot)
+{
+	struct gb_private_state *p = v->priv;
+	struct gb_private_run *snap = NULL;
+	u32 snap_count = 0, i;
+	u64 pos = addr, end = addr + len, committed_end = addr;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (p) {
+		mutex_lock(&gb_sec_lock);
+		if (READ_ONCE(p->retired)) {
+			mutex_unlock(&gb_sec_lock);
+			return GB_SEC_MEMORY_NOT_ALLOCATED;
+		}
+		snap_count = p->count;
+		snap = kvmalloc_array(snap_count, sizeof(*snap), GFP_KERNEL);
+		if (snap)
+			memcpy(snap, p->runs, snap_count * sizeof(*snap));
+		mutex_unlock(&gb_sec_lock);
+		if (!snap)
+			return STATUS_NO_MEMORY;
+	}
+
+	if (!snap) {
+		if (prot != PROT_NONE)
+			st = gb_sec_fault_view(mm, addr, len, prot & PROT_WRITE);
+		return st;
+	}
+
+	for (i = 0; i < snap_count && pos < end; i++) {
+		u64 seg_lo, seg_hi;
+
+		if (snap[i].end <= pos)
+			continue;
+		seg_lo = pos;
+		seg_hi = min_t(u64, end, snap[i].end);
+
+		if (snap[i].state == 0) {
+			bool valid;
+
+			mmap_read_lock(mm);
+			valid = !READ_ONCE(p->retired) &&
+				gb_private_range_is_anon(mm, seg_lo, seg_hi, true);
+			mmap_read_unlock(mm);
+			if (!valid) {
+				st = GB_SEC_MEMORY_NOT_ALLOCATED;
+				break;
+			}
+			if (prot != PROT_NONE) {
+				unsigned long mapped = gb_sec_remap_bracketed(
+					mm, p, (unsigned long)seg_lo,
+					(unsigned long)(seg_hi - seg_lo), prot);
+
+				if (mapped != (unsigned long)seg_lo) {
+					st = STATUS_NO_MEMORY;
+					break;
+				}
+				st = gb_sec_fault_view(mm, (unsigned long)seg_lo,
+						       (unsigned long)(seg_hi - seg_lo),
+						       prot & PROT_WRITE);
+				if (!NT_SUCCESS(st))
+					break;
+			}
+		} else if (prot != PROT_NONE) {
+			st = gb_sec_fault_view(mm, (unsigned long)seg_lo,
+					       (unsigned long)(seg_hi - seg_lo),
+					       prot & PROT_WRITE);
+			if (!NT_SUCCESS(st))
+				break;
+		}
+		committed_end = seg_hi;
+		pos = seg_hi;
+	}
+
+	kvfree(snap);
+	if (committed_end > addr) {
+		mutex_lock(&gb_sec_lock);
+		if (!READ_ONCE(p->retired)) {
+			if (gb_private_set_run_locked(v, addr, committed_end, 1) &&
+			    NT_SUCCESS(st))
+				st = STATUS_NO_MEMORY;
+		} else if (NT_SUCCESS(st)) {
+			st = GB_SEC_MEMORY_NOT_ALLOCATED;
+		}
+		mutex_unlock(&gb_sec_lock);
+	}
+	return st;
+}
+
+static NTSTATUS gb_sec_decommit_private(struct mm_struct *mm, struct gb_sec_view *v,
+					unsigned long addr, unsigned long len)
+{
+	struct gb_private_state *p = v->priv;
+	unsigned long mapped;
+	bool valid;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	mmap_read_lock(mm);
+	valid = (!p || !READ_ONCE(p->retired)) &&
+		gb_private_range_is_anon(mm, addr, addr + len, false);
+	mmap_read_unlock(mm);
+	if (!valid)
+		return GB_SEC_MEMORY_NOT_ALLOCATED;
+
+	mapped = gb_sec_remap_bracketed(mm, p, addr, len, PROT_NONE);
+	if (mapped != addr)
+		return STATUS_NO_MEMORY;
+
+	if (p) {
+		mutex_lock(&gb_sec_lock);
+		if (!READ_ONCE(p->retired)) {
+			if (gb_private_set_run_locked(v, addr, addr + len, 0))
+				st = STATUS_NO_MEMORY;
+		} else {
+			st = GB_SEC_MEMORY_NOT_ALLOCATED;
+		}
+		mutex_unlock(&gb_sec_lock);
+	}
+	return st;
+}
+
 /* Only touch known data views in this exact address space. Private
  * allocations are not sections and cannot be released by unmapping an
  * unrelated view at the same numeric address in another process.
  */
 static NTSTATUS gb_sec_existing_vm(struct mm_struct *mm, u32 tgid,
-				   unsigned long addr, unsigned long len,
-				   bool release, bool write)
+				   unsigned long addr, unsigned long *io_len,
+				   u32 op_type, unsigned long prot)
 {
 	struct gb_sec_view *v, *found = NULL;
+	unsigned long len = io_len ? *io_len : 0;
+	bool is_release = op_type == 0x8000U;
+	bool is_decommit = op_type == 0x4000U;
+	bool is_section = false;
 	NTSTATUS st = GB_SEC_MEMORY_NOT_ALLOCATED;
 
+	mutex_lock(&gb_sec_private_vm_lock);
 	mutex_lock(&gb_sec_lock);
 	list_for_each_entry(v, &gb_sec_views, node) {
+		unsigned long eff_len = len;
+
 		if (v->placeholder || (v->priv && (v->priv->reported || READ_ONCE(v->priv->retired))) ||
-		    v->mm != mm || v->tgid != tgid || addr < v->base ||
-		    len > v->size || addr - v->base > v->size - len)
+		    v->mm != mm || v->tgid != tgid)
 			continue;
-		if (release) {
+		if (is_decommit && !eff_len) {
+			if (v->sec || addr != v->base)
+				continue;
+			eff_len = (unsigned long)v->size;
+		}
+		if (addr < v->base || eff_len > v->size || addr - v->base > v->size - eff_len)
+			continue;
+		if (is_release) {
 			if (v->sec || addr != v->base)
 				continue;
 			list_del(&v->node);
 			found = v;
-		} else if (!v->sec || !v->sec->image_source) {
+			st = STATUS_SUCCESS;
+		} else if (is_decommit) {
+			if (v->sec)
+				continue;
+			found = v;
+			len = eff_len;
+			st = STATUS_SUCCESS;
+		} else if (!v->sec) {
+			found = v;
+			st = STATUS_SUCCESS;
+		} else if (!v->sec->image_source) {
+			is_section = true;
 			st = STATUS_SUCCESS;
 		}
 		break;
 	}
 	mutex_unlock(&gb_sec_lock);
-	if (found) {
-		if (gb_sec_vm_munmap_for(mm, addr, found->size)) {
-			mutex_lock(&gb_sec_lock);
-			list_add_tail(&found->node, &gb_sec_views);
-			mutex_unlock(&gb_sec_lock);
-			return STATUS_UNSUCCESSFUL;
+
+	if (is_release) {
+		if (found) {
+			if (gb_sec_vm_munmap_for(mm, addr, found->size)) {
+				mutex_lock(&gb_sec_lock);
+				list_add_tail(&found->node, &gb_sec_views);
+				mutex_unlock(&gb_sec_lock);
+				st = STATUS_UNSUCCESSFUL;
+			} else {
+				gb_sec_drop_view(found);
+				st = STATUS_SUCCESS;
+			}
 		}
-		gb_sec_drop_view(found);
-		return STATUS_SUCCESS;
+	} else if (is_decommit) {
+		if (found) {
+			st = gb_sec_decommit_private(mm, found, addr, len);
+			if (NT_SUCCESS(st) && io_len)
+				*io_len = len;
+		}
+	} else if (found) {
+		st = gb_sec_commit_private(mm, found, addr, len, prot);
+	} else if (is_section && NT_SUCCESS(st) && prot != PROT_NONE) {
+		st = gb_sec_fault_view(mm, addr, len, prot & PROT_WRITE);
 	}
-	return NT_SUCCESS(st) ? gb_sec_fault_view(mm, addr, len, write) : st;
+	mutex_unlock(&gb_sec_private_vm_lock);
+	return st;
 }
 
 NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_bits,
@@ -2286,7 +2542,8 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 	struct mm_struct *mm;
 	struct task_struct *task;
 	struct gb_sec_view *view;
-	unsigned long addr, start, len, prot = PROT_NONE, mapped;
+	unsigned long addr, start, len, prot = PROT_NONE, map_prot, mapped;
+	bool commit = false;
 	u32 tgid;
 	NTSTATUS st;
 
@@ -2296,19 +2553,28 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 	if (addr >= TASK_SIZE_MAX || *region_sz > TASK_SIZE_MAX - addr)
 		return STATUS_INVALID_PARAMETER;
 	if (release) {
-		if (type != 0x8000U) /* MEM_RELEASE */
+		if (type == 0x8000U) { /* MEM_RELEASE */
+			if (!addr || *region_sz)
+				return STATUS_INVALID_PARAMETER;
+		} else if (type == 0x4000U) { /* MEM_DECOMMIT */
+			if (!addr)
+				return STATUS_INVALID_PARAMETER;
+		} else {
 			return STATUS_NOT_SUPPORTED;
-		if (!addr || *region_sz)
-			return STATUS_INVALID_PARAMETER;
+		}
 	} else {
 		if (!*region_sz)
 			return STATUS_INVALID_PARAMETER;
-		if (!(type & MEM_COMMIT) || type & ~(MEM_COMMIT | MEM_RESERVE | 0x100000U))
+		if (!(type & (MEM_COMMIT | MEM_RESERVE)) ||
+		    (type & ~(MEM_COMMIT | MEM_RESERVE | 0x100000U)))
 			return STATUS_NOT_SUPPORTED;
+		commit = (type & MEM_COMMIT) != 0;
 		/* Driver data only. Do not grant an executable mapping for an
 		 * unrecognized protection or a modifier that cannot be honored.
 		 */
-		if (protect == NT_PAGE_READONLY)
+		if (protect == NT_PAGE_NOACCESS)
+			prot = PROT_NONE;
+		else if (protect == NT_PAGE_READONLY)
 			prot = PROT_READ;
 		else if (protect == NT_PAGE_READWRITE)
 			prot = PROT_READ | PROT_WRITE;
@@ -2319,19 +2585,29 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 	if (!NT_SUCCESS(st))
 		return st;
 	if (release) {
-		st = gb_sec_existing_vm(mm, tgid, addr, 0, true, false);
-		if (NT_SUCCESS(st))
-			*base_addr = NULL;
+		if (type == 0x4000U) {
+			start = addr & PAGE_MASK;
+			len = *region_sz ? (PAGE_ALIGN(addr + *region_sz) - start) : 0;
+			st = gb_sec_existing_vm(mm, tgid, start, &len, type, PROT_NONE);
+			if (NT_SUCCESS(st)) {
+				*base_addr = (PVOID)start;
+				*region_sz = len;
+			}
+		} else {
+			st = gb_sec_existing_vm(mm, tgid, addr, NULL, type, PROT_NONE);
+			if (NT_SUCCESS(st))
+				*base_addr = NULL;
+		}
 		goto out;
 	}
 	start = addr & ((type & MEM_RESERVE) ? ~(GB_SEC_ALLOC_GRANULARITY - 1) : PAGE_MASK);
 	len = PAGE_ALIGN(addr + *region_sz) - start;
-	if (len > SZ_64M) {
+	if (len > (commit ? SZ_64M : SZ_256M)) {
 		st = STATUS_INSUFFICIENT_RESOURCES;
 		goto out;
 	}
 	if (addr && !(type & MEM_RESERVE)) {
-		st = gb_sec_existing_vm(mm, tgid, start, len, false, prot & PROT_WRITE);
+		st = gb_sec_existing_vm(mm, tgid, start, &len, MEM_COMMIT, prot);
 		if (NT_SUCCESS(st)) {
 			*base_addr = (PVOID)start;
 			*region_sz = len;
@@ -2347,24 +2623,28 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 		st = STATUS_NO_MEMORY;
 		goto out;
 	}
-	mapped = gb_sec_vm_mmap_for(mm, NULL, start, zero_bits, 0, len, prot,
+	map_prot = commit ? prot : PROT_NONE;
+	mapped = gb_sec_vm_mmap_for(mm, NULL, start, zero_bits, 0, len, map_prot,
 				    MAP_PRIVATE | MAP_ANONYMOUS);
 	if (IS_ERR_VALUE(mapped)) {
 		st = mapped == (unsigned long)-EEXIST ? GB_SEC_CONFLICTING_ADDRESSES : STATUS_NO_MEMORY;
 		kfree(view);
 		goto out;
 	}
-	st = gb_sec_fault_view(mm, mapped, len, prot & PROT_WRITE);
-	if (!NT_SUCCESS(st)) {
-		gb_sec_vm_munmap_for(mm, mapped, len);
-		kfree(view);
-		goto out;
+	if (commit && map_prot != PROT_NONE) {
+		st = gb_sec_fault_view(mm, mapped, len, map_prot & PROT_WRITE);
+		if (!NT_SUCCESS(st)) {
+			gb_sec_vm_munmap_for(mm, mapped, len);
+			kfree(view);
+			goto out;
+		}
 	}
 	view->tgid = tgid;
 	view->base = mapped;
 	view->size = len;
 	view->win_prot = protect;
-	if (IS_ENABLED(CONFIG_MMU_NOTIFIER) && gb_private_watch(view, mm, false, 1, NULL)) {
+	if (IS_ENABLED(CONFIG_MMU_NOTIFIER) &&
+	    gb_private_watch(view, mm, false, commit ? 1 : 0, NULL)) {
 		gb_sec_vm_munmap_for(mm, mapped, len);
 		kfree(view);
 		st = STATUS_INSUFFICIENT_RESOURCES;
