@@ -400,6 +400,58 @@ static void test_duplicate_grants(void)
 	      "token duplication maps generic read and cannot add ADJUST_PRIVILEGES");
 	check(close_handle(token) && close_handle(process) && close_handle(thread),
 	      "denied duplicates leave the source handles usable");
+
+	{
+		/* Creator of a Directory requesting specific rights (0xf) can duplicate to 0xf000f,
+		 * whereas an NtOpenDirectoryObject(0x1) handle cannot widen to 0xf000f. */
+		uint16_t dbuf[NAME_MAX_CHARS];
+		struct ustr dname;
+		struct oattr doa;
+		uint64_t d_new = 0, d_ex = 0, d_dup = 0, d_open = 0;
+		uint32_t d_info[14] = { 0 };
+
+		memset(&doa, 0, sizeof(doa));
+		doa.length = sizeof(doa);
+		doa.name = &dname;
+		doa.attributes = OBJ_CASE_INSENSITIVE;
+
+		make_ustr(&dname, dbuf, "\\GbTestDirGrant");
+		check(!service("NtCreateDirectoryObject", (uintptr_t)&d_new, 0xf,
+			       (uintptr_t)&doa, 0, 0, 0, 0) && d_new != 0,
+		      "NtCreateDirectoryObject(desired_access=0xf) succeeds");
+		check(!nt_duplicate(CURRENT_PROCESS, d_new, CURRENT_PROCESS, &d_dup,
+				    0xf000f, 0, 0) &&
+		      !basic_info(d_dup, d_info) && d_info[1] == 0xf000f,
+		      "newly created Directory(0xf) duplicates to DIRECTORY_ALL_ACCESS (0xf000f)");
+		if (d_dup)
+			close_handle(d_dup);
+		d_dup = 0;
+
+		check(!service("NtOpenDirectoryObject", (uintptr_t)&d_open, 0x1,
+			       (uintptr_t)&doa, 0, 0, 0, 0) && d_open != 0,
+		      "NtOpenDirectoryObject(0x1) opens existing directory");
+		check(nt_duplicate(CURRENT_PROCESS, d_open, CURRENT_PROCESS, &d_dup,
+				   0xf000f, 0, 0) == STATUS_ACCESS_DENIED && !d_dup,
+		      "opened Directory(0x1) cannot widen to 0xf000f");
+		if (d_open)
+			close_handle(d_open);
+		if (d_new)
+			close_handle(d_new);
+
+		make_ustr(&dname, dbuf, "\\GbTestDirGrantEx");
+		check(!service("NtCreateDirectoryObjectEx", (uintptr_t)&d_ex, 0xf,
+			       (uintptr_t)&doa, 0, 0, 0, 0) && d_ex != 0,
+		      "NtCreateDirectoryObjectEx(desired_access=0xf) succeeds");
+		memset(d_info, 0, sizeof(d_info));
+		check(!nt_duplicate(CURRENT_PROCESS, d_ex, CURRENT_PROCESS, &d_dup,
+				    0xf000f, 0, 0) &&
+		      !basic_info(d_dup, d_info) && d_info[1] == 0xf000f,
+		      "newly created DirectoryEx(0xf) duplicates to DIRECTORY_ALL_ACCESS (0xf000f)");
+		if (d_dup)
+			close_handle(d_dup);
+		if (d_ex)
+			close_handle(d_ex);
+	}
 }
 
 static int inherit_child(uint64_t first, uint64_t second, uint64_t hidden, int explicit)

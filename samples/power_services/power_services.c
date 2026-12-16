@@ -154,15 +154,22 @@ int main(void)
 		      ppi[0] == 0 && ppi[1] == 3200 && ppi[6] == 1 && ppi[7] == 3200,
 		      "ProcessorInformation populates per-CPU entries");
 
-		check(svc_call(s_power, POWER_LEVEL_66, PTR(&l66), 4,
-			       PTR(&l66), sizeof(l66), 0) == STATUS_INVALID_PARAMETER,
-		      "level 0x42 rejects non-zero input length");
-		check(svc_call(s_power, POWER_LEVEL_66, 0, 0,
-			       PTR(&l66), 2, 0) == STATUS_INVALID_PARAMETER,
-		      "level 0x42 rejects < 4-byte output");
-		check(svc_call(s_power, POWER_LEVEL_66, 0, 0,
-			       PTR(&l66), sizeof(l66), 0) == STATUS_SUCCESS && l66 == 0,
-		      "level 0x42 succeeds and zero-fills output");
+		{
+			uint8_t b = 0xAA;
+
+			check(svc_call(s_power, POWER_LEVEL_66, PTR(&l66), 4,
+				       PTR(&l66), sizeof(l66), 0) == STATUS_INVALID_PARAMETER,
+			      "level 0x42 rejects non-zero input length");
+			check(svc_call(s_power, POWER_LEVEL_66, 0, 0,
+				       PTR(&b), 0, 0) == STATUS_INVALID_PARAMETER,
+			      "level 0x42 rejects zero-byte output");
+			check(svc_call(s_power, POWER_LEVEL_66, 0, 0,
+				       PTR(&b), sizeof(b), 0) == STATUS_SUCCESS && b == 0,
+			      "level 0x42 succeeds and zero-fills 1-byte BOOLEAN output");
+			check(svc_call(s_power, POWER_LEVEL_66, 0, 0,
+				       PTR(&l66), sizeof(l66), 0) == STATUS_SUCCESS && l66 == 0,
+			      "level 0x42 succeeds and zero-fills 8-byte output");
+		}
 	}
 
 	/* 3. PowerSettingNotificationName (0x3a) + WNF query/subscribe/deliver + 0x3b */

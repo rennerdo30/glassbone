@@ -2098,7 +2098,17 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 	kfree(leaf);
 
 	if (handle) {
-		NTSTATUS hs = gb_ob_create_handle(object, access, handle_attrs, handle);
+		ACCESS_MASK grant = access;
+		NTSTATUS hs;
+
+		/* A creator of a brand-new Directory requesting directory specific rights
+		 * (e.g. 0xf) also owns STANDARD_RIGHTS_REQUIRED (0xf0000), allowing
+		 * winlogon/userenv to duplicate the handle with DIRECTORY_ALL_ACCESS (0xf000f).
+		 */
+		if (st == STATUS_SUCCESS && gb_ob_rec(o)->body == gb_ob_directory_type &&
+		    (access & 0x0000000FU))
+			grant |= 0x000F0000U;
+		hs = gb_ob_create_handle(object, grant, handle_attrs, handle);
 
 		if (hs) {
 			gb_ob_dereference(object);

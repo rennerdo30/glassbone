@@ -406,7 +406,7 @@ NTSTATUS gb_svc_NtPowerInformation(const u64 *a)
 	case GB_POWER_SETTING_VALUE:
 		return gb_power_setting_value(in_ptr, in_len, out_ptr, out_len);
 	case GB_POWER_LEVEL_66:
-		if (in_len != 0 || !out_ptr || out_len < sizeof(u32) ||
+		if (in_len != 0 || !out_ptr || out_len == 0 ||
 		    out_len > GB_POWER_MAX_ZERO_LEN)
 			return STATUS_INVALID_PARAMETER;
 		if (clear_user((void __user *)(uintptr_t)out_ptr, out_len))
