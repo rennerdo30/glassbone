@@ -422,7 +422,7 @@ class SessionTests(unittest.TestCase):
     def test_launcher_is_isolated_and_bounded(self):
         command = check.command(self.args, self.session)
         self.assertTrue({"--collect", "--pipe", "--wait", "UMask=0077", "RuntimeMaxSec=22",
-                         "LimitCORE=0", "TimeoutStopSec=2", "TasksMax=100", "MemoryMax=1200M",
+                         "LimitCORE=0", "TimeoutStopSec=2", "TasksMax=1024", "MemoryMax=4G",
                          "GLASSBONE_SESSION_ID=0", "GLASSBONE_BOOT_PROCESS=1", "GLASSBONE_TOKEN=system"}.issubset(command))
         self.assertEqual(command[-5:], [str(self.args.gbexec), "--sysroot", str(self.args.sysroot),
                                         "--trace", str(self.args.sysroot / "smss.exe")])

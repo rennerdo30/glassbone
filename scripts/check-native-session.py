@@ -206,10 +206,15 @@ def inspect_image(proc, name, trace, args, unit):
     cwd = proc / "cwd"
     directory = cwd.stat()
     require(stat.S_ISDIR(directory.st_mode), "missing working directory")
-    root, image = cwd / os.fsdecode(argv[1]), cwd / os.fsdecode(argv[3])
-    resolved = image.resolve()
-    require(root.samefile(args.sysroot) and image.name.lower() == name and image.is_file()
-            and resolved.name.lower() == name and resolved.parent.samefile(args.sysroot),
+    cwd_str = os.fspath(cwd)
+    root_s = os.path.join(cwd_str, os.fsdecode(argv[1]))
+    image_s = os.path.join(cwd_str, os.fsdecode(argv[3]))
+    resolved_s = os.path.realpath(image_s)
+    sysroot_s = os.fspath(args.sysroot)
+    require(os.path.samefile(root_s, sysroot_s)
+            and os.path.basename(image_s).lower() == name and os.path.isfile(image_s)
+            and os.path.basename(resolved_s).lower() == name
+            and os.path.samefile(os.path.dirname(resolved_s), sysroot_s),
             "wrong installation or image")
     service = ""
     if name == "svchost.exe":
@@ -577,7 +582,7 @@ def command(args, session):
                "f.close(); os.execv(sys.argv[2],sys.argv[2:])")
     return ["systemd-run", "--collect", "--quiet", "--wait", "--pipe", "--service-type=exec",
             f"--unit={session.unit}", f"--working-directory={args.sysroot}",
-            "-p", "TasksMax=100", "-p", "MemoryMax=1200M", "-p", "TimeoutStopSec=2",
+            "-p", "TasksMax=1024", "-p", "MemoryMax=4G", "-p", "TimeoutStopSec=2",
             "-p", "UMask=0077", "-p", "LimitCORE=0", "-p", f"LimitFSIZE={LIMIT}",
             "-p", f"RuntimeMaxSec={args.timeout + 2}", "-E", "GLASSBONE_TOKEN=system",
             "-E", "GLASSBONE_BOOT_PROCESS=1", "-E", "GLASSBONE_SESSION_ID=0", "-E", r"GLASSBONE_WIN_CMDLINE=\SystemRoot\System32\smss.exe",
