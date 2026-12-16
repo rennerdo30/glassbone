@@ -217,15 +217,13 @@ static int gb_vfs_mkdir_one(const char *path)
 	if (!d_is_negative(dentry)) {
 		err = -EEXIST;
 	} else {
-		struct dentry *res = vfs_mkdir(mnt_idmap(parent.mnt), d_inode(parent.dentry),
-					       dentry, 0755, NULL);
-
-		if (IS_ERR(res)) {
-			err = PTR_ERR(res);
-		} else if (res != dentry) {
-			dput(dentry);
-			dentry = res;
-		}
+		/* Linux 6.19+: vfs_mkdir consumes dentry on both success (may return
+		 * a new dentry) and failure (calls dput before returning ERR_PTR).
+		 * Pass its return value directly to end_creating_path to avoid double dput. */
+		dentry = vfs_mkdir(mnt_idmap(parent.mnt), d_inode(parent.dentry),
+				   dentry, 0755, NULL);
+		if (IS_ERR(dentry))
+			err = PTR_ERR(dentry);
 	}
 	end_creating_path(&parent, dentry);
 #else
