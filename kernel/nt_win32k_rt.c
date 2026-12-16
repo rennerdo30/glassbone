@@ -34,6 +34,7 @@
 #include <linux/wait.h>
 #include <linux/jiffies.h>
 #include <linux/pid.h>
+#include <linux/version.h>
 #include <linux/uaccess.h>
 #include <linux/preempt.h>
 #include <asm/msr.h>
@@ -857,8 +858,13 @@ void gb_w32_thread_exit(PETHREAD thread)
 		list_move(&f->susp_node, &gb_w32_exiting_frames);
 		found = true;
 	}
-	if (found)
-		schedule_work(&gb_w32_exit_work);
+	if (found) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+		queue_work(system_dfl_wq, &gb_w32_exit_work);
+#else
+		queue_work(system_unbound_wq, &gb_w32_exit_work);
+#endif
+	}
 	spin_unlock_irqrestore(&gb_w32_suspended_lock, flags);
 }
 

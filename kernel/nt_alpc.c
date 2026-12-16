@@ -1265,6 +1265,15 @@ static const struct gb_ob_native_procs gb_alpc_port_procs = {
 
 /* ---- Kernel SRM connect-back worker (\SeLsaCommandPort) ---- */
 
+static inline struct workqueue_struct *gb_alpc_dfl_wq(void)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	return system_dfl_wq;
+#else
+	return system_unbound_wq;
+#endif
+}
+
 static void gb_alpc_srm_connect_fn(struct work_struct *work)
 {
 	struct gb_alpc_port *lsa_port;
@@ -1290,7 +1299,8 @@ static void gb_alpc_srm_connect_fn(struct work_struct *work)
 
 	if (!srv_inbox) {
 		if (!READ_ONCE(gb_alpc_exiting) && gb_alpc_srm_retries++ < 80)
-			schedule_delayed_work(&gb_alpc_srm_work, msecs_to_jiffies(100));
+			queue_delayed_work(gb_alpc_dfl_wq(), &gb_alpc_srm_work,
+					   msecs_to_jiffies(100));
 		return;
 	}
 
@@ -1826,7 +1836,8 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 			}
 			if (!gb_alpc_exiting) {
 				gb_alpc_srm_retries = 0;
-				mod_delayed_work(system_wq, &gb_alpc_srm_work, msecs_to_jiffies(20));
+				mod_delayed_work(gb_alpc_dfl_wq(), &gb_alpc_srm_work,
+						 msecs_to_jiffies(20));
 			}
 			mutex_unlock(&gb_alpc_lock);
 		}

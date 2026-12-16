@@ -13980,6 +13980,16 @@ struct gb_sys_gdi_driver_info {
 
 static NTSTATUS NTAPI nt_ZwSetSystemInformation(ULONG info_class, PVOID info, ULONG len)
 {
+	/* SystemThreadPriorityClientIdInformation (0x52 / 82):
+	 * { HANDLE UniqueProcess; HANDLE UniqueThread; ULONG Priority; ULONG Pad; } (24 bytes on x64).
+	 */
+	if (info_class == 0x52U) {
+		if (len != 24U)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!info)
+			return STATUS_INVALID_PARAMETER;
+		return STATUS_SUCCESS;
+	}
 	if (info_class == 0x83) { /* SystemEntropyInterruptTimingInformation */
 		struct gb_entropy_timing timing;
 

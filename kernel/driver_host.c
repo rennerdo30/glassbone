@@ -3934,7 +3934,8 @@ void gb_host_release_files(struct gb_nt_process *opener)
 		if (file->opened) {
 			NTSTATUS cleanup = gb_host_cleanup_file(file, false);
 
-			if (!NT_SUCCESS(cleanup))
+			/* Drivers without an IRP_MJ_CLEANUP handler return STATUS_NOT_IMPLEMENTED. */
+			if (!NT_SUCCESS(cleanup) && cleanup != STATUS_NOT_IMPLEMENTED)
 				pr_warn_ratelimited("glassbone: opener teardown cleanup=0x%08x\n",
 						    (u32)cleanup);
 		}
