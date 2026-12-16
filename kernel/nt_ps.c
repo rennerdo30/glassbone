@@ -216,6 +216,8 @@ struct gb_ps_object {
 	PVOID                exception_port;
 	u32                  exception_port_flags;
 	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
+	u32                  dynamic_code_policy;
+	u32                  redirection_trust_policy;
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
 };
@@ -1914,30 +1916,42 @@ struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
  * per-process state. Enabled restriction bits are monotonic and cannot be
  * cleared once set.
  */
+#define GB_DYNAMIC_CODE_POLICY            2U
 #define GB_EXTENSION_POINT_DISABLE_POLICY 6U
 #define GB_SIGNATURE_POLICY               8U
 #define GB_IMAGE_LOAD_POLICY              9U
+#define GB_REDIRECTION_TRUST_POLICY       16U
 
+#define GB_DYNAMIC_CODE_VALID_MASK        0x0FU
 #define GB_EXTENSION_POINT_VALID_MASK     0x01U
 #define GB_SIGNATURE_POLICY_VALID_MASK    0x1FU
 #define GB_IMAGE_LOAD_POLICY_VALID_MASK   0x1FU
+#define GB_REDIRECTION_TRUST_VALID_MASK   0x03U
 
-static u32 *gb_ps_mitigation_slot(struct gb_ps_proc_attrs *attrs, u32 policy,
+static u32 *gb_ps_mitigation_slot(struct gb_ps_object *obj, u32 policy,
 				  u32 *valid_mask)
 {
 	switch (policy) {
+	case GB_DYNAMIC_CODE_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_DYNAMIC_CODE_VALID_MASK;
+		return &obj->dynamic_code_policy;
 	case GB_EXTENSION_POINT_DISABLE_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_EXTENSION_POINT_VALID_MASK;
-		return &attrs->extension_points_disabled;
+		return &obj->attrs.extension_points_disabled;
 	case GB_SIGNATURE_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_SIGNATURE_POLICY_VALID_MASK;
-		return &attrs->signature_policy;
+		return &obj->attrs.signature_policy;
 	case GB_IMAGE_LOAD_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_IMAGE_LOAD_POLICY_VALID_MASK;
-		return &attrs->image_load_policy;
+		return &obj->attrs.image_load_policy;
+	case GB_REDIRECTION_TRUST_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_REDIRECTION_TRUST_VALID_MASK;
+		return &obj->redirection_trust_policy;
 	default:
 		return NULL;
 	}
@@ -1945,12 +1959,12 @@ static u32 *gb_ps_mitigation_slot(struct gb_ps_proc_attrs *attrs, u32 policy,
 
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags)
 {
-	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+	struct gb_ps_object *obj = gb_ps_from_body(process);
 	u32 *slot;
 
-	if (!attrs || !flags)
+	if (!obj || !obj->is_process || !flags)
 		return STATUS_INVALID_PARAMETER;
-	slot = gb_ps_mitigation_slot(attrs, policy, NULL);
+	slot = gb_ps_mitigation_slot(obj, policy, NULL);
 	if (!slot)
 		return STATUS_NOT_SUPPORTED;
 	*flags = READ_ONCE(*slot);
@@ -1959,16 +1973,16 @@ NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags)
 
 NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags)
 {
-	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+	struct gb_ps_object *obj = gb_ps_from_body(process);
 	unsigned long irq_flags;
 	u32 valid_mask = 0;
 	u32 *slot, old;
 	NTSTATUS st = STATUS_SUCCESS;
 
-	if (!attrs || process != gb_ps_thread_process(gb_ps_current_thread()) ||
+	if (!obj || !obj->is_process || process != gb_ps_thread_process(gb_ps_current_thread()) ||
 	    process == gb_ps_system_process())
 		return STATUS_ACCESS_DENIED;
-	slot = gb_ps_mitigation_slot(attrs, policy, &valid_mask);
+	slot = gb_ps_mitigation_slot(obj, policy, &valid_mask);
 	if (!slot)
 		return STATUS_NOT_SUPPORTED;
 	if (flags & ~valid_mask)
@@ -1976,13 +1990,31 @@ NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags)
 	if ((policy == GB_SIGNATURE_POLICY || policy == GB_IMAGE_LOAD_POLICY) &&
 	    (((flags & 0x09U) == 0x09U) || ((flags & 0x12U) == 0x12U)))
 		return STATUS_INVALID_PARAMETER;
+	/* Enforce supersedes Audit on DynamicCode (bit 0 vs bit 3) and RedirectionTrust (bit 0 vs bit 1). */
+	if (policy == GB_DYNAMIC_CODE_POLICY && (flags & 0x01U))
+		flags &= ~0x08U;
+	else if (policy == GB_REDIRECTION_TRUST_POLICY && (flags & 0x01U))
+		flags &= ~0x02U;
 
 	spin_lock_irqsave(&gb_ps_lock, irq_flags);
 	old = *slot;
-	if (old & ~flags)
+	if (policy == GB_DYNAMIC_CODE_POLICY) {
+		if (((old & 0x01U) && (!(flags & 0x01U) || (flags & ~old & 0x06U))) ||
+		    ((old & 0x08U) && !(flags & 0x09U)))
+			st = STATUS_ACCESS_DENIED;
+		else
+			WRITE_ONCE(*slot, flags);
+	} else if (policy == GB_REDIRECTION_TRUST_POLICY) {
+		if (((old & 0x01U) && !(flags & 0x01U)) ||
+		    ((old & 0x02U) && !(flags & 0x03U)))
+			st = STATUS_ACCESS_DENIED;
+		else
+			WRITE_ONCE(*slot, flags);
+	} else if (old & ~flags) {
 		st = STATUS_ACCESS_DENIED;
-	else
+	} else {
 		WRITE_ONCE(*slot, flags);
+	}
 	spin_unlock_irqrestore(&gb_ps_lock, irq_flags);
 	return st;
 }

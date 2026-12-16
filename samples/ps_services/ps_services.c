@@ -264,12 +264,67 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED,
 		      "unsupported policies never report success");
 
-		/* ProcessDynamicCodePolicy (2) stays honestly unsupported */
-		data[0] = 2;
+		/* Unsupported mitigation policy (17) stays honestly unsupported */
+		data[0] = 17;
 		data[1] = 1;
 		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED &&
 		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED,
-		      "ProcessDynamicCodePolicy returns STATUS_NOT_SUPPORTED");
+		      "unsupported mitigation policy 17 returns STATUS_NOT_SUPPORTED");
+
+		/* ProcessDynamicCodePolicy (2) */
+		data[0] = 2;
+		data[1] = 0xDEADBEEFU;
+		len = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, (uintptr_t)&len, 0) == 0 &&
+		      len == 8 && data[0] == 2 && data[1] == 0,
+		      "ProcessDynamicCodePolicy starts clear");
+		data[1] = 0x10U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_INVALID_PARAMETER,
+		      "ProcessDynamicCodePolicy rejects reserved bit 0x10");
+		data[1] = 0x08U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessDynamicCodePolicy sets AuditProhibitDynamicCode (0x08)");
+		data[1] = 0x00U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessDynamicCodePolicy refuses clearing audit to 0");
+		data[1] = 0x09U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessDynamicCodePolicy upgrades audit to enforce (0x09 -> 0x01)");
+		data[1] = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 && data[1] == 0x01U,
+		      "ProcessDynamicCodePolicy enforce supersedes audit (reads 0x01)");
+		data[1] = 0x03U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessDynamicCodePolicy refuses relaxing enforce with AllowThreadOptOut");
+		data[1] = 0x00U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessDynamicCodePolicy refuses clearing ProhibitDynamicCode");
+
+		/* ProcessRedirectionTrustPolicy (16) */
+		data[0] = 16;
+		data[1] = 0xDEADBEEFU;
+		len = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, (uintptr_t)&len, 0) == 0 &&
+		      len == 8 && data[0] == 16 && data[1] == 0,
+		      "ProcessRedirectionTrustPolicy starts clear");
+		data[1] = 0x04U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_INVALID_PARAMETER,
+		      "ProcessRedirectionTrustPolicy rejects reserved bit 0x04");
+		data[1] = 0x02U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessRedirectionTrustPolicy sets AuditRedirectionTrust (0x02)");
+		data[1] = 0x00U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessRedirectionTrustPolicy refuses clearing audit to 0");
+		data[1] = 0x03U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+		      "ProcessRedirectionTrustPolicy upgrades audit to enforce (0x03 -> 0x01)");
+		data[1] = 0;
+		CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 && data[1] == 0x01U,
+		      "ProcessRedirectionTrustPolicy enforce supersedes audit (reads 0x01)");
+		data[1] = 0x02U;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_ACCESS_DENIED,
+		      "ProcessRedirectionTrustPolicy refuses downgrading enforce to audit");
 
 		/* ProcessSignaturePolicy (8) and ProcessImageLoadPolicy (9) */
 		{
