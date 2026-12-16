@@ -31,6 +31,8 @@
 #include <linux/sched/signal.h>
 #include <linux/kthread.h>
 #include <linux/completion.h>
+#include <linux/wait.h>
+#include <linux/jiffies.h>
 #include <linux/pid.h>
 #include <linux/uaccess.h>
 #include <linux/preempt.h>
@@ -225,6 +227,11 @@ struct gb_w32_parse_params {
 	PVOID          *object_out;      /* +0x50 */
 };
 
+static DECLARE_WAIT_QUEUE_HEAD(gb_w32_winsta_wq);
+static unsigned long gb_w32_desktop_ready_mask;
+
+bool gb_w32_current_frame_aborted(void);
+
 NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state,
 				     KPROCESSOR_MODE access_mode, ULONG attrs,
 				     PUNICODE_STRING complete_name,
@@ -260,10 +267,141 @@ NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID acce
 	cargs[2] = (u64)(uintptr_t)&params;
 	st = (NTSTATUS)gb_win64_call_varargs_uac(callout_fn, cargs, 3);
 	gb_uac_restore_if_active();
+	if (NT_SUCCESS(st) && *out_obj && gb_ex_desktop_type &&
+	    gb_ob_type_of(*out_obj) == gb_ex_desktop_type) {
+		PEPROCESS cproc = gb_ps_current_process();
+		u32 sid = cproc ? gb_ps_process_session_id(cproc) : 0;
+
+		if (sid < BITS_PER_LONG) {
+			set_bit(sid, &gb_w32_desktop_ready_mask);
+			wake_up_all(&gb_w32_winsta_wq);
+		}
+	}
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: ParseWindowStation(winsta=%px type=%px) -> 0x%08x obj=%px\n",
 			parse_obj, obj_type, (u32)st, *out_obj);
 	return st;
+}
+
+static bool gb_w32_ob_exists(const UNICODE_STRING *path, POBJECT_TYPE type)
+{
+	PVOID obj = NULL;
+
+	if (!NT_SUCCESS(gb_ob_reference_by_name(path, GB_OBJ_CASE_INSENSITIVE, type, &obj)))
+		return false;
+	if (obj)
+		gb_ob_dereference(obj);
+	return true;
+}
+
+/*
+ * Interactive clients in session > 0 specify RTL_USER_PROCESS_PARAMETERS.DesktopInfo
+ * (e.g. "WinSta0\\Default"). If such a client enters win32k ThreadCallout(init)
+ * before the session's logon process has created its WindowStation/Desktop,
+ * win32kbase!xxxCreateThreadInfo sees grpWinStaList == NULL, skips desktop
+ * resolution/mapping, and leaves pti->rpdesk = NULL and pti->ulClientDelta = 0
+ * permanently for that thread (causing subsequent CreateWindowExW callbacks to
+ * pass unsubtracted kernel pool addresses in TEB+0x848). Wait killably while
+ * the session's WindowStations directory already exists and the requested
+ * WindowStation is still being initialized.
+ */
+static void gb_w32_wait_session_winsta(PEPROCESS proc)
+{
+	u32 sid = gb_ps_process_session_id(proc);
+	u64 peb, params_ptr = 0, desk_buf = 0;
+	u16 desk_len = 0;
+	WCHAR desk_w[65];
+	WCHAR dir_w[64];
+	WCHAR ws_w[128];
+	char dir_a[64];
+	size_t desk_chars, ws_chars = 0, dir_len, i;
+	bool has_desktop = false;
+	UNICODE_STRING dir_us, ws_us;
+	unsigned long deadline, ws_seen_at = 0;
+
+	if (sid == 0 || !gb_ex_window_station_type || !gb_ob_directory_type || !current->mm)
+		return;
+	peb = READ_ONCE(*(u64 *)gb_ps_field(proc, gb_ps_layout.eprocess_peb));
+	if (peb < 0x10000ULL || peb + 0x28ULL >= TASK_SIZE_MAX)
+		return;
+	if (get_user(params_ptr, (u64 __user *)(uintptr_t)(peb + 0x20ULL)) != 0)
+		return;
+	if (params_ptr < 0x10000ULL || params_ptr + 0xD0ULL >= TASK_SIZE_MAX)
+		return;
+	if (get_user(desk_len, (u16 __user *)(uintptr_t)(params_ptr + 0xC0ULL)) != 0 ||
+	    get_user(desk_buf, (u64 __user *)(uintptr_t)(params_ptr + 0xC8ULL)) != 0)
+		return;
+	if (desk_len < sizeof(WCHAR) || desk_len > 256U ||
+	    desk_buf < 0x10000ULL || desk_buf + desk_len >= TASK_SIZE_MAX)
+		return;
+
+	desk_chars = min_t(size_t, desk_len / sizeof(WCHAR), 64U);
+	if (copy_from_user(desk_w, (const void __user *)(uintptr_t)desk_buf,
+			   desk_chars * sizeof(WCHAR)) != 0)
+		return;
+	desk_w[desk_chars] = 0;
+	while (ws_chars < desk_chars && desk_w[ws_chars] != 0 && desk_w[ws_chars] != (WCHAR)'\\')
+		ws_chars++;
+	if (ws_chars == 0 || ws_chars > 48U)
+		return;
+	if (ws_chars + 1 < desk_chars && desk_w[ws_chars] == (WCHAR)'\\' &&
+	    desk_w[ws_chars + 1] != 0)
+		has_desktop = true;
+
+	dir_len = (size_t)snprintf(dir_a, sizeof(dir_a), "\\Sessions\\%u\\Windows\\WindowStations", sid);
+	if (dir_len == 0 || dir_len >= ARRAY_SIZE(dir_w) ||
+	    dir_len + 1 + ws_chars >= ARRAY_SIZE(ws_w))
+		return;
+	for (i = 0; i < dir_len; i++) {
+		dir_w[i] = (WCHAR)(unsigned char)dir_a[i];
+		ws_w[i] = dir_w[i];
+	}
+	dir_w[dir_len] = 0;
+	ws_w[dir_len] = (WCHAR)'\\';
+	for (i = 0; i < ws_chars; i++)
+		ws_w[dir_len + 1 + i] = desk_w[i];
+	ws_w[dir_len + 1 + ws_chars] = 0;
+
+	dir_us.Buffer = dir_w;
+	dir_us.Length = (USHORT)(dir_len * sizeof(WCHAR));
+	dir_us.MaximumLength = (USHORT)((dir_len + 1) * sizeof(WCHAR));
+	ws_us.Buffer = ws_w;
+	ws_us.Length = (USHORT)((dir_len + 1 + ws_chars) * sizeof(WCHAR));
+	ws_us.MaximumLength = (USHORT)((dir_len + 2 + ws_chars) * sizeof(WCHAR));
+
+	/* Fast path: requested WindowStation & desktop are already live. */
+	if (gb_w32_ob_exists(&ws_us, gb_ex_window_station_type) &&
+	    (!has_desktop || (sid < BITS_PER_LONG && test_bit(sid, &gb_w32_desktop_ready_mask))))
+		return;
+
+	/* Only wait if CSRSS has created the session's WindowStations directory. */
+	if (!gb_w32_ob_exists(&dir_us, gb_ob_directory_type))
+		return;
+	/* Clear stale readiness bit from a prior session lifetime if WinSta isn't up yet. */
+	if (!gb_w32_ob_exists(&ws_us, gb_ex_window_station_type) && sid < BITS_PER_LONG)
+		clear_bit(sid, &gb_w32_desktop_ready_mask);
+
+	deadline = jiffies + msecs_to_jiffies(5000);
+	while (time_before(jiffies, deadline)) {
+		bool ws_up;
+
+		if (fatal_signal_pending(current) || gb_w32_current_frame_aborted())
+			break;
+		ws_up = gb_w32_ob_exists(&ws_us, gb_ex_window_station_type);
+		if (ws_up) {
+			if (!has_desktop ||
+			    (sid < BITS_PER_LONG && test_bit(sid, &gb_w32_desktop_ready_mask)))
+				break;
+			if (!ws_seen_at)
+				ws_seen_at = jiffies;
+			else if (time_after(jiffies, ws_seen_at + msecs_to_jiffies(200)))
+				break;
+		}
+		wait_event_interruptible_timeout(gb_w32_winsta_wq,
+			fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+			(sid < BITS_PER_LONG && test_bit(sid, &gb_w32_desktop_ready_mask)),
+			msecs_to_jiffies(25));
+	}
 }
 
 /*
@@ -350,18 +488,26 @@ static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 			pr_info("glassbone: W32 ThreadCallout(init, tid=%u) -> 0x%08x (w32t=%px)\n",
 				(u32)(uintptr_t)gb_ps_thread_id(thr), (u32)st,
 				READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)));
-		if (unlikely(gb_trace_session) && NT_SUCCESS(st)) {
+		if (NT_SUCCESS(st)) {
 			u64 teb = READ_ONCE(*(u64 *)gb_ps_field(thr, gb_ps_layout.kthread_teb));
-			u64 pdesk = 0, delta = 0;
+			u64 pdesk = 0, client_base = 0;
+			u32 sid = gb_ps_process_session_id(proc);
 
 			if (teb >= 0x10000ULL && teb + 0x830ULL < TASK_SIZE_MAX) {
 				(void)get_user(pdesk, (u64 __user *)(uintptr_t)(teb + 0x820ULL));
-				(void)get_user(delta, (u64 __user *)(uintptr_t)(teb + 0x828ULL));
+				(void)get_user(client_base, (u64 __user *)(uintptr_t)(teb + 0x828ULL));
 			}
-			pr_info_ratelimited("glassbone[session]: ThreadCallout pid=%u tid=%u pDeskInfo=%#llx ulClientDelta=%#llx\n",
-					    (u32)(uintptr_t)gb_ps_process_id(proc),
-					    (u32)(uintptr_t)gb_ps_thread_id(thr),
-					    (unsigned long long)pdesk, (unsigned long long)delta);
+			if (client_base && sid < BITS_PER_LONG) {
+				set_bit(sid, &gb_w32_desktop_ready_mask);
+				wake_up_all(&gb_w32_winsta_wq);
+			}
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[session]: ThreadCallout sid=%u pid=%u tid=%u pDeskInfo=%#llx ulClientBase=%#llx\n",
+						    sid,
+						    (u32)(uintptr_t)gb_ps_process_id(proc),
+						    (u32)(uintptr_t)gb_ps_thread_id(thr),
+						    (unsigned long long)pdesk,
+						    (unsigned long long)client_base);
 		}
 		if (!NT_SUCCESS(st))
 			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
@@ -383,6 +529,9 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 		READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)) &&
 		gb_ps_process_w32_callout_done(proc))
 		return STATUS_SUCCESS;
+
+	if (!READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread)))
+		gb_w32_wait_session_winsta(proc);
 
 	st = gb_w32_pin_environment(thr, proc, &env);
 	if (unlikely(gb_trace_session))
@@ -781,6 +930,7 @@ void gb_w32_workers_shutdown(void)
 			wake_up_process(w->task);
 	}
 	mutex_unlock(&gb_w32_pool_lock);
+	wake_up_all(&gb_w32_winsta_wq);
 	gb_fast_res_wake_all();
 	gb_eres_wake_waiters();
 
@@ -843,6 +993,7 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 		return 0;
 
 	WRITE_ONCE(frame->aborted, true);
+	wake_up_all(&gb_w32_winsta_wq);
 	complete(&frame->worker_resume);
 	wake_up_process(frame->worker_task);
 	gb_fast_res_wake_all();
