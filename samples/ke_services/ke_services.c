@@ -110,8 +110,7 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static int32_t svc(const char *name, uint64_t a0, uint64_t a1, uint64_t a2,
-		   uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+static int32_t svc_args(const char *name, const uint64_t *args, size_t count)
 {
 	struct gb_service_lookup lk = { 0 };
 	struct gb_service_call call = { 0 };
@@ -120,12 +119,55 @@ static int32_t svc(const char *name, uint64_t a0, uint64_t a1, uint64_t a2,
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) || lk.service < 0)
 		return -1;
 	call.service = (uint32_t)lk.service;
-	call.args[0] = a0; call.args[1] = a1; call.args[2] = a2;
-	call.args[3] = a3; call.args[4] = a4; call.args[5] = a5;
-	call.args[6] = a6;
+	if (count > GB_SERVICE_MAX_ARGS)
+		count = GB_SERVICE_MAX_ARGS;
+	memcpy(call.args, args, count * sizeof(uint64_t));
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
 		return -2;
 	return call.nt_status;
+}
+
+static int32_t svc(const char *name, uint64_t a0, uint64_t a1, uint64_t a2,
+		   uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+	uint64_t args[7] = { a0, a1, a2, a3, a4, a5, a6 };
+
+	return svc_args(name, args, 7);
+}
+
+static int grant_tcb_privilege(void)
+{
+	static const uint8_t sid_a[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 99 };
+	static const uint8_t sid_b[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 88 };
+	struct sid_attrs { uint64_t sid; uint32_t attrs, pad; };
+	struct sid_attrs user = { (uintptr_t)sid_a, 0, 0 };
+	struct { uint32_t count, pad; struct sid_attrs groups[1]; } groups =
+		{ 1, 0, { { (uintptr_t)sid_b, 7, 0 } } };
+	struct __attribute__((packed)) { uint32_t count; uint64_t luid; uint32_t attrs; }
+		privs = { 1, 7ULL /* SeTcbPrivilege */, 3U };
+	uint64_t token = 0, auth_id = 0x1245, owner = (uintptr_t)sid_a, group = (uintptr_t)sid_b;
+	int64_t expires = INT64_MAX;
+	uint8_t source[16] = "GBKEIR";
+	uint64_t args[13] = {
+		(uintptr_t)&token, 0x000F01FFU, 0, 1, (uintptr_t)&auth_id, (uintptr_t)&expires,
+		(uintptr_t)&user, (uintptr_t)&groups, (uintptr_t)&privs, (uintptr_t)&owner,
+		(uintptr_t)&group, 0, (uintptr_t)source
+	};
+	struct gb_handle_op set_op = { .op = GB_HANDLE_OP_SET_PROCESS_TOKEN };
+
+	if (svc_args("NtCreateToken", args, 13) != STATUS_SUCCESS || !token)
+		return 0;
+	set_op.handle = token;
+	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &set_op) || set_op.nt_status) {
+		struct gb_handle_op close_op = { .op = GB_HANDLE_OP_CLOSE, .handle = token };
+		(void)ioctl(g_fd, GLASSBONE_IOC_HANDLE, &close_op);
+		return 0;
+	}
+	{
+		struct gb_handle_op close_op = { .op = GB_HANDLE_OP_CLOSE, .handle = token };
+		(void)ioctl(g_fd, GLASSBONE_IOC_HANDLE, &close_op);
+	}
+	return 1;
 }
 
 static int close_handle(uint64_t h)
@@ -655,6 +697,44 @@ int main(void)
 		st = svc("NtCreateIRTimer", (uintptr_t)&ir, (uintptr_t)&timer_id, 0x1f0003, 0, 0, 0, 0);
 		check(st == STATUS_INVALID_PARAMETER && !ir, "IR timer rejects ID zero");
 		if (!st) close_handle(ir);
+
+		/* Without SeTcbPrivilege, a valid provider ID is denied */
+		timer_id = 1;
+		ir = 0;
+		st = svc("NtCreateIRTimer", (uintptr_t)&ir, (uintptr_t)&timer_id, 0x1f0003, 0, 0, 0, 0);
+		check(st == STATUS_ACCESS_DENIED && !ir,
+		      "IR timer rejects valid provider ID without SeTcbPrivilege");
+		if (!st) close_handle(ir);
+
+		/* With SeTcbPrivilege, NtCreateIRTimer creates a working timer; Anonymous stays denied */
+		check(grant_tcb_privilege(), "acquire SeTcbPrivilege test token for IR timer");
+		ir = 0;
+		st = svc("NtCreateIRTimer", (uintptr_t)&ir, (uintptr_t)&timer_id, 0x1f0003, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS && ir != 0,
+		      "NtCreateIRTimer succeeds with SeTcbPrivilege and valid provider ID");
+		if (ir) {
+			st = svc("NtSetIRTimer", ir, (uintptr_t)&due_30ms, 0, 0, 0, 0, 0);
+			check(st == STATUS_SUCCESS, "NtSetIRTimer arms 30ms IR timer");
+			st = svc("NtWaitForSingleObject", ir, 0, (uintptr_t)&wait_1s, 0, 0, 0, 0);
+			check(st == STATUS_WAIT_0, "NtWaitForSingleObject wakes on NtSetIRTimer expiry");
+			close_handle(ir);
+		}
+		st = svc("NtImpersonateAnonymousToken", (uint64_t)-2, 0, 0, 0, 0, 0, 0);
+		check(st == STATUS_SUCCESS, "impersonate Anonymous token for IR timer denial check");
+		if (st == STATUS_SUCCESS) {
+			uint64_t null_tok = 0;
+
+			ir = 0;
+			st = svc("NtCreateIRTimer", (uintptr_t)&ir, (uintptr_t)&timer_id, 0x1f0003,
+				 0, 0, 0, 0);
+			check(st == STATUS_ACCESS_DENIED && !ir,
+			      "NtCreateIRTimer denies Anonymous impersonation with ACCESS_DENIED");
+			if (ir)
+				close_handle(ir);
+			st = svc("NtSetInformationThread", (uint64_t)-2, 5, (uintptr_t)&null_tok,
+				 sizeof(null_tok), 0, 0, 0);
+			check(st == STATUS_SUCCESS, "revert Anonymous impersonation after IR timer test");
+		}
 	}
 
 	printf("%d failures\n", g_failures);

@@ -18,12 +18,15 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/build_bug.h>
+#include <linux/sched/signal.h>
 
 #include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_se.h"
+#include "nt_exports.h"
 #include "nt_services.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -376,7 +379,37 @@ NTSTATUS gb_svc_NtCreateEvent(const u64 *a)
 /* NtOpenEvent(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES) */
 NTSTATUS gb_svc_NtOpenEvent(const u64 *a)
 {
-	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type, 0);
+	NTSTATUS st = gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_event_type, 0);
+
+	if (unlikely(gb_trace_session) && NT_SUCCESS(st) && a[0]) {
+		HANDLE h = NULL;
+		PVOID obj = NULL;
+
+		if (!copy_from_user(&h, (const void __user *)(uintptr_t)a[0], sizeof(h)) &&
+		    NT_SUCCESS(gb_ob_reference_by_handle(h, gb_ke_event_type, &obj, NULL))) {
+			WCHAR *wbuf = kmalloc_array(128, sizeof(WCHAR), GFP_KERNEL);
+
+			if (wbuf) {
+				UNICODE_STRING u = { 0 };
+				char abuf[128];
+				size_t i, n = 0;
+
+				if (NT_SUCCESS(gb_ob_query_name(obj, &u, wbuf, 128))) {
+					n = min_t(size_t, u.Length / sizeof(WCHAR),
+						  sizeof(abuf) - 1);
+					for (i = 0; i < n; i++)
+						abuf[i] = wbuf[i] < 0x80 ? (char)wbuf[i] : '?';
+				}
+				abuf[n] = '\0';
+				pr_info_ratelimited("glassbone[session]: NtOpenEvent(pid=%d h=0x%llx name='%s')\n",
+						    task_tgid_vnr(current), (u64)(uintptr_t)h,
+						    abuf);
+				kfree(wbuf);
+			}
+			gb_ob_dereference(obj);
+		}
+	}
+	return st;
 }
 
 /* NtSetEvent(HANDLE, PLONG PreviousState) */
@@ -653,9 +686,9 @@ NTSTATUS gb_svc_NtCreateTimer2(const u64 *a)
 			return STATUS_ACCESS_VIOLATION;
 		if (!(u16)id || (u16)id > 19)
 			return STATUS_INVALID_PARAMETER;
-		/* No IR provider grants have been registered. An ordinary
-		 * dispatcher timer cannot stand in for a provider timer. */
-		return STATUS_ACCESS_DENIED;
+		if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+			return STATUS_ACCESS_DENIED;
+		break;
 	default:
 		return STATUS_INVALID_PARAMETER_4;
 	}
