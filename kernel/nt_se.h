@@ -170,4 +170,12 @@ NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level);
 /* Impersonates the Anonymous Logon (S-1-5-7) token on thread at the requested level. */
 NTSTATUS gb_se_impersonate_anonymous_kernel(PETHREAD thread, u32 level);
 
+/* Ring-0 Zw* / Rtl* token helpers (backed by real kernel Token objects). */
+NTSTATUS gb_se_open_process_token_kernel(PEPROCESS proc, ACCESS_MASK access,
+					 ULONG handle_attrs, PHANDLE out_h);
+NTSTATUS gb_se_query_token_kernel(HANDLE token_h, ULONG info_class, PVOID buf,
+				  ULONG len, PULONG ret_len);
+NTSTATUS gb_se_check_token_membership_kernel(HANDLE token_h, PVOID sid,
+					     BOOLEAN *is_member);
+
 #endif /* _GLASSBONE_NT_SE_H */

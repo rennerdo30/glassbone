@@ -5574,8 +5574,12 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 	const char *source, *reason = "target";
 	NTSTATUS st = gb_vm_resolve_process(proc_handle, GB_VM_QUERY | GB_VM_LIMITED, &proc, &source);
 
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_session && info_class != 37))
+			pr_info_ratelimited("glassbone[session]: ZwQueryInformationProcess resolve failed h=%px class=%u source=%s st=0x%08x\n",
+					    proc_handle, info_class, source, (u32)st);
 		goto out;
+	}
 	switch (info_class) {
 	case 0: /* ProcessBasicInformation */
 		st = gb_vm_process_basic(proc, proc_info, proc_info_len, ret_len);
@@ -5650,7 +5654,17 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 					    result[0], gb_ps_process_linux_tgid(proc), (u32)st);
 		break;
 	}
+	case 61: { /* ProcessProtectionInformation */
+		u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, gb_ps_layout.eprocess_protection));
+
+		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &prot, sizeof(prot));
+		break;
+	}
 	default:
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[session]: ZwQueryInformationProcess unimpl class=%u pid=%d len=%u\n",
+					    info_class, gb_ps_process_linux_tgid(proc),
+					    proc_info_len);
 		st = STATUS_INVALID_INFO_CLASS;
 		break;
 	}
@@ -13995,13 +14009,51 @@ static NTSTATUS NTAPI nt_ZwQuerySymbolicLinkObject(HANDLE link_h, PUNICODE_STRIN
 static NTSTATUS NTAPI nt_ZwOpenProcessTokenEx(HANDLE proc_h, ACCESS_MASK access,
 					      ULONG handle_attrs, PHANDLE token_h)
 {
-	(void)proc_h;
-	(void)access;
-	(void)handle_attrs;
+	struct gb_khandle_entry *ent;
+	PEPROCESS proc = NULL;
+	PVOID proc_obj = NULL;
+	unsigned long flags;
+	NTSTATUS st;
+
 	if (!token_h)
 		return STATUS_INVALID_PARAMETER;
-	*token_h = (HANDLE)(uintptr_t)0x544F4B00ULL;
-	return STATUS_SUCCESS;
+	*token_h = NULL;
+
+	if (proc_h == (HANDLE)(LONG_PTR)-1) {
+		proc = gb_ps_current_process();
+		if (!proc || !gb_ps_reference(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			goto trace_err;
+		}
+	} else if (!proc_h || proc_h == (HANDLE)(LONG_PTR)-2) {
+		st = STATUS_INVALID_HANDLE;
+		goto trace_err;
+	} else {
+		st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &proc_obj, NULL);
+		if (NT_SUCCESS(st)) {
+			proc = proc_obj;
+		} else if (st == STATUS_INVALID_HANDLE) {
+			spin_lock_irqsave(&gb_khandle_lock, flags);
+			ent = gb_khandle_find_locked(proc_h);
+			if (ent && ent->kind == GB_KHND_PROCESS &&
+			    gb_ps_reference(ent->object)) {
+				proc = ent->object;
+				st = STATUS_SUCCESS;
+			}
+			spin_unlock_irqrestore(&gb_khandle_lock, flags);
+		}
+		if (!NT_SUCCESS(st))
+			goto trace_err;
+	}
+
+	st = gb_se_open_process_token_kernel(proc, access,
+					     handle_attrs | GB_OBJ_KERNEL_HANDLE, token_h);
+	gb_ps_dereference(proc);
+trace_err:
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[se]: ZwOpenProcessTokenEx(proc_h=%px access=0x%x) -> 0x%08x\n",
+				    proc_h, (u32)access, (u32)st);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwOpenProcessToken(HANDLE proc_h, ACCESS_MASK access, PHANDLE token_h)
@@ -14012,13 +14064,12 @@ static NTSTATUS NTAPI nt_ZwOpenProcessToken(HANDLE proc_h, ACCESS_MASK access, P
 static NTSTATUS NTAPI nt_ZwQueryInformationToken(HANDLE token_h, ULONG info_class,
 						 PVOID info, ULONG len, PULONG ret_len)
 {
-	(void)token_h;
-	(void)info_class;
-	if (ret_len)
-		*ret_len = len;
-	if (info && len > 0)
-		memset(info, 0, len);
-	return STATUS_SUCCESS;
+	NTSTATUS st = gb_se_query_token_kernel(token_h, info_class, info, len, ret_len);
+
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st) && st != STATUS_BUFFER_TOO_SMALL))
+		pr_info_ratelimited("glassbone[se]: ZwQueryInformationToken(h=%px class=%u len=%u) -> 0x%08x\n",
+				    token_h, info_class, len, (u32)st);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwQuerySecurityObject(HANDLE handle, ULONG sec_info,

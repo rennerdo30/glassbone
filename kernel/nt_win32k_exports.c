@@ -2097,9 +2097,12 @@ static NTSTATUS NTAPI w32_RtlCapabilityCheckForSingleSessionSku(HANDLE token_h,
 
 static NTSTATUS NTAPI w32_RtlCheckTokenMembership(HANDLE token_h, PVOID sid, BOOLEAN *is_member)
 {
-	if (is_member)
-		*is_member = 1;
-	return STATUS_SUCCESS;
+	NTSTATUS st = gb_se_check_token_membership_kernel(token_h, sid, is_member);
+
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[se]: RtlCheckTokenMembership(h=%px sid=%px) -> 0x%08x\n",
+				    token_h, sid, (u32)st);
+	return st;
 }
 
 static void NTAPI w32_RtlCaptureContext(PVOID ctx_record)
