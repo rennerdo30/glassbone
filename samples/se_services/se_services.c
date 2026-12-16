@@ -1016,6 +1016,32 @@ static void test_access_check(void)
 		      "AuditAlarm GENERIC_WRITE expected DENIED: st=0x%x acc=0x%x granted=0x%x goc=%u",
 		      st, acc_st, granted, gen_on_close);
 
+		/* NtAccessCheck with -5 (NtCurrentThreadToken) and 8-byte PRIVILEGE_SET header */
+		{
+			uint8_t min_pset[8];
+			uint32_t min_pset_len = sizeof(min_pset);
+			uint64_t ac[8] = {
+				(uint64_t)(uintptr_t)sd_buf,
+				(uint64_t)-5LL, /* NtCurrentThreadToken */
+				0x80000000U,    /* GENERIC_READ -> 0x0001 */
+				(uint64_t)(uintptr_t)&map,
+				(uint64_t)(uintptr_t)min_pset,
+				(uint64_t)(uintptr_t)&min_pset_len,
+				(uint64_t)(uintptr_t)&granted,
+				(uint64_t)(uintptr_t)&acc_st,
+			};
+
+			memset(min_pset, 0xCC, sizeof(min_pset));
+			granted = 0;
+			acc_st = -1;
+			st = svc_call("NtAccessCheck", ac, 8);
+			CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS &&
+			      granted == 0x0001 && min_pset_len == 8 &&
+			      *(uint32_t *)min_pset == 0,
+			      "AccessCheck (-5 + 8B PRIVILEGE_SET): st=0x%x acc=0x%x granted=0x%x len=%u",
+			      st, acc_st, granted, min_pset_len);
+		}
+
 		a[0] = CURRENT_THREAD;
 		a[1] = 5;
 		a[2] = (uint64_t)(uintptr_t)&null_tok;
@@ -1485,7 +1511,7 @@ static void test_lowbox_handle_pinning(void)
 	probe_h = 0;
 	a[0] = (uint64_t)(uintptr_t)&probe_h;
 	st = svc_call("NtOpenDirectoryObject", a, 3);
-	CHECK(st == 0xC000003AU && probe_h == 0,
+	CHECK(st == (int32_t)0xC000003AU && probe_h == 0,
 	      "Child dir path gone after last LowBox close (got 0x%x)", st);
 	if (probe_h)
 		close_handle(probe_h);

@@ -1314,6 +1314,55 @@ int main(int argc, char **argv)
 		      svc_call(s_set_proc, CURRENT_PROCESS, 0x20, (uintptr_t)ht_flags, 8, 0, 0) == STATUS_SUCCESS &&
 		      svc_call(s_set_proc, CURRENT_PROCESS, 0x20, 0, 0, 0, 0) == STATUS_SUCCESS,
 		      "ProcessHandleTracing(0x20) accepts 4, 8, and 0 bytes");
+
+		/* ProcessDeviceMap(0x17) & ProcessLUIDDeviceMapsEnabled(0x1c) */
+		{
+			uint8_t dmap[36];
+			uint32_t luid_en = 0;
+
+			memset(dmap, 0, sizeof(dmap));
+			CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x17, (uintptr_t)dmap, 32, (uintptr_t)&ret_len, 0) ==
+			      STATUS_INFO_LENGTH_MISMATCH, "ProcessDeviceMap(0x17) rejects 32-byte buffer");
+			CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x17, (uintptr_t)dmap, sizeof(dmap), (uintptr_t)&ret_len, 0) ==
+			      STATUS_SUCCESS && ret_len == 36 && (*(uint32_t *)dmap & 0x4U) != 0 && dmap[4 + 2] == 3,
+			      "ProcessDeviceMap(0x17) reports C: DRIVE_FIXED");
+			CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x1c, (uintptr_t)&luid_en, sizeof(luid_en), (uintptr_t)&ret_len, 0) ==
+			      STATUS_SUCCESS && ret_len == 4 && luid_en == 1U,
+			      "ProcessLUIDDeviceMapsEnabled(0x1c) returns 1");
+		}
+
+		/* ProcessFaultInformation(0x3f), ProcessPowerThrottlingState(0x4d),
+		 * ProcessLeapSecondInformation(0x52), ProcessEnclaveInformation(0x56)
+		 */
+		{
+			uint32_t fi[2] = { 1U, 0x42U };
+			uint32_t pt[3] = { 1U, 0x05U, 0x05U };
+			uint32_t pt_bad[3] = { 2U, 0U, 0U };
+			uint32_t pt_out[3] = { 0, 0, 0 };
+			uint32_t ls[2] = { 0U, 0U };
+			uint32_t ls_bad[2] = { 0U, 1U };
+			uint32_t ls_out[2] = { 99U, 99U };
+
+			CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x3f, (uintptr_t)fi, sizeof(fi), 0, 0) == STATUS_SUCCESS &&
+			      svc_call(s_q_proc, CURRENT_PROCESS, 0x3f, (uintptr_t)fi, sizeof(fi), (uintptr_t)&ret_len, 0) == (int32_t)0xC0000003,
+			      "ProcessFaultInformation(0x3f) set succeeds and query returns INVALID_INFO_CLASS");
+			CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x4d, (uintptr_t)pt_bad, sizeof(pt_bad), 0, 0) == STATUS_INVALID_PARAMETER,
+			      "ProcessPowerThrottlingState(0x4d) rejects version != 1");
+			pt_bad[0] = 1U; pt_bad[1] = 0x01U; pt_bad[2] = 0x04U;
+			CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x4d, (uintptr_t)pt_bad, sizeof(pt_bad), 0, 0) == STATUS_INVALID_PARAMETER,
+			      "ProcessPowerThrottlingState(0x4d) rejects StateMask outside ControlMask");
+			CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x4d, (uintptr_t)pt, sizeof(pt), 0, 0) == STATUS_SUCCESS &&
+			      svc_call(s_q_proc, CURRENT_PROCESS, 0x4d, (uintptr_t)pt_out, sizeof(pt_out), (uintptr_t)&ret_len, 0) == STATUS_SUCCESS &&
+			      ret_len == 12 && pt_out[0] == 1U && pt_out[1] == 0x05U && pt_out[2] == 0x05U,
+			      "ProcessPowerThrottlingState(0x4d) round-trips");
+			CHECK(svc_call(s_set_proc, CURRENT_PROCESS, 0x52, (uintptr_t)ls_bad, sizeof(ls_bad), 0, 0) == STATUS_INVALID_PARAMETER &&
+			      svc_call(s_set_proc, CURRENT_PROCESS, 0x52, (uintptr_t)ls, sizeof(ls), 0, 0) == STATUS_SUCCESS &&
+			      svc_call(s_q_proc, CURRENT_PROCESS, 0x52, (uintptr_t)ls_out, sizeof(ls_out), (uintptr_t)&ret_len, 0) == STATUS_SUCCESS &&
+			      ret_len == 8 && ls_out[0] == 0U && ls_out[1] == 0U,
+			      "ProcessLeapSecondInformation(0x52) validates and round-trips");
+			CHECK(svc_call(s_q_proc, CURRENT_PROCESS, 0x56, (uintptr_t)ls_out, sizeof(ls_out), (uintptr_t)&ret_len, 0) == (int32_t)0xC0000003,
+			      "ProcessEnclaveInformation(0x56) returns STATUS_INVALID_INFO_CLASS");
+		}
 	}
 
 	/* 7. NtRegisterThreadTerminatePort (0x017c) */

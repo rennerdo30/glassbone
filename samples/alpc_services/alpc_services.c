@@ -2181,6 +2181,167 @@ int main(void)
 			close_handle(hlisten);
 	}
 
+	/* Per-message ALPC security context (ALPC_MESSAGE_SECURITY_ATTRIBUTE = 0x80000000)
+	 * overrides a lower connection-level SQOS (SecurityIdentification -> SecurityImpersonation).
+	 */
+	{
+		struct {
+			uint32_t flags;
+			uint32_t qos_len;
+			uint32_t qos_imp;
+			uint8_t qos_ctx;
+			uint8_t qos_eff;
+			uint16_t qos_pad;
+			uint64_t max_msg_len;
+			uint64_t extra[4];
+		} pa_ident;
+		struct {
+			uint32_t length;
+			uint32_t level;
+			uint8_t tracking;
+			uint8_t effective_only;
+			uint16_t pad;
+		} sec_qos = { 12, 2 /* SecurityImpersonation */, 0 /* static */, 0, 0 };
+		struct {
+			uint32_t flags;
+			uint32_t pad;
+			uint64_t qos_ptr;
+			uint64_t ctx_handle;
+		} sec_attr = { 0, 0, PTR(&sec_qos), 0 };
+		struct {
+			uint32_t allocated;
+			uint32_t valid;
+			uint32_t sec_flags;
+			uint32_t sec_pad;
+			uint64_t sec_qos_ptr;
+			uint64_t sec_ctx;
+		} send_sec_attr;
+		uint16_t pname[64];
+		char pstr[64];
+		struct ustr pus;
+		struct oattr poa;
+		uint64_t slisten = 0, scomm = 0;
+		uint32_t s_create_sec = svc_lookup("NtAlpcCreateSecurityContext");
+		uint32_t s_del_sec = svc_lookup("NtAlpcDeleteSecurityContext");
+		uint32_t s_imp_port = svc_lookup("NtAlpcImpersonateClientOfPort");
+		uint32_t s_set_thr = svc_lookup("NtSetInformationThread");
+		pid_t spid;
+
+		snprintf(pstr, sizeof(pstr), "\\RPC Control\\gb_alpc_secctx_%d", getpid());
+		make_ustr(&pus, pname, pstr);
+		memset(&poa, 0, sizeof(poa));
+		poa.length = sizeof(poa);
+		poa.name = PTR(&pus);
+		{
+			uint64_t ca[11] = { PTR(&slisten), PTR(&poa), 0 };
+			CHECK(svc_call11(s_create, ca) == STATUS_SUCCESS && slisten != 0,
+			      "create ALPC port for security context test");
+		}
+		memset(&pa_ident, 0, sizeof(pa_ident));
+		pa_ident.qos_len = 12;
+		pa_ident.qos_imp = 1; /* SecurityIdentification */
+		pa_ident.max_msg_len = 256;
+
+		spid = fork();
+		if (spid == 0) {
+			uint64_t cport = 0;
+			uint8_t mbuf[128], rbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t rlen = sizeof(rbuf);
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(30);
+			g_fd = cfd;
+
+			{
+				uint64_t cna[11] = { PTR(&cport), PTR(&pus), 0, PTR(&pa_ident),
+						     0, 0, 0, 0, 0, 0, 0 };
+				if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
+					_exit(31);
+			}
+			{
+				uint64_t csa[11] = { cport, 0, PTR(&sec_attr) };
+				if (svc_call11(s_create_sec, csa) != STATUS_SUCCESS ||
+				    sec_attr.ctx_handle == 0)
+					_exit(32);
+			}
+			memset(&send_sec_attr, 0, sizeof(send_sec_attr));
+			send_sec_attr.allocated = 0x80000000U;
+			send_sec_attr.valid = 0x80000000U;
+			send_sec_attr.sec_ctx = sec_attr.ctx_handle;
+			memset(mbuf, 0, sizeof(mbuf));
+			m->data_len = 4;
+			m->total_len = sizeof(*m) + 4;
+			memcpy(mbuf + sizeof(*m), "SECC", 4);
+			{
+				uint64_t swa[11] = { cport, ALPC_MSGFLG_SYNC_REQUEST,
+						     PTR(mbuf), PTR(&send_sec_attr),
+						     PTR(rbuf), PTR(&rlen), 0, 0 };
+				if (svc_call11(s_swr, swa) != STATUS_SUCCESS)
+					_exit(33);
+			}
+			{
+				uint64_t dsa[11] = { cport, 0, sec_attr.ctx_handle };
+				if (svc_call11(s_del_sec, dsa) != STATUS_SUCCESS)
+					_exit(34);
+			}
+			close_handle(cport);
+			close(g_fd);
+			_exit(0);
+		}
+		if (spid > 0) {
+			uint8_t mbuf[128];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { slisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+			int32_t st;
+
+			st = svc_call11(s_swr, ra);
+			CHECK(st == STATUS_SUCCESS && (m->type & 0xFF) == 10,
+			      "secctx test received connection request");
+			{
+				uint64_t aa[11] = { PTR(&scomm), slisten, 0, 0, 0, 0,
+						    PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && scomm != 0,
+				      "secctx test accepted SecurityIdentification connection");
+			}
+			mlen = sizeof(mbuf);
+			st = svc_call11(s_swr, ra);
+			CHECK(st == STATUS_SUCCESS && m->data_len == 4 &&
+			      memcmp(mbuf + sizeof(*m), "SECC", 4) == 0,
+			      "secctx test received message with security context");
+			{
+				/* Request SecurityImpersonation (flags=0x8: req=(0x8>>2)=2) */
+				uint64_t ia[11] = { scomm, PTR(mbuf), 0x8ULL };
+				uint64_t rev = 0;
+				uint64_t ta[11] = { (uint64_t)-2LL, 5, PTR(&rev), sizeof(rev) };
+				int32_t ist = svc_call11(s_imp_port, ia);
+
+				CHECK(ist == STATUS_SUCCESS,
+				      "ALPC security context permits SecurityImpersonation over Identification port");
+				svc_call11(s_set_thr, ta);
+			}
+			{
+				uint64_t repa[11] = { scomm, 0, PTR(mbuf), 0, 0, 0, 0, 0 };
+				CHECK(svc_call11(s_swr, repa) == STATUS_SUCCESS,
+				      "secctx test replied cleanly");
+			}
+			int swst = 0;
+			waitpid(spid, &swst, 0);
+			CHECK(WIFEXITED(swst) && WEXITSTATUS(swst) == 0,
+			      "secctx client exited cleanly");
+		}
+		if (scomm)
+			close_handle(scomm);
+		if (slisten)
+			close_handle(slisten);
+	}
+
 	close(g_fd);
 	printf("alpc_services: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

@@ -222,10 +222,20 @@ struct gb_ps_object {
 	u32                  exception_port_flags;
 	struct gb_ps_term_port *term_ports; /* threads: NtRegisterThreadTerminatePort */
 	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
+	u32                  dep_policy;
+	u32                  aslr_policy;
 	u32                  dynamic_code_policy;
+	u32                  strict_handle_policy;
+	u32                  syscall_disable_policy;
+	u32                  cfg_policy;
 	u32                  image_load_policy_10;
+	u32                  syscall_filter_policy;
+	u32                  payload_restriction_policy;
 	u32                  child_process_policy;
+	u32                  side_channel_policy;
+	u32                  user_shadow_stack_policy;
 	u32                  redirection_trust_policy;
+	u32                  sehop_policy;
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
 };
@@ -431,6 +441,8 @@ static void gb_ps_init_process_body(struct gb_ps_object *proc, u64 process_id,
 	*(u64 *)gb_ps_at(proc, L.eprocess_sequence_number) =
 		(u64)atomic64_inc_return(&gb_ps_sequence);
 	*(u16 *)gb_ps_at(proc, L.eprocess_machine) = GB_PS_MACHINE_AMD64;
+	proc->dep_policy = 0x01U;  /* x64 DEP permanently enabled */
+	proc->aslr_policy = 0x05U; /* BottomUp + HighEntropy */
 }
 
 static void gb_ps_publish_process_exit_locked(struct gb_ps_object *proc)
@@ -1943,33 +1955,73 @@ struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
  * per-process state. Enabled restriction bits are monotonic and cannot be
  * cleared once set.
  */
+#define GB_DEP_POLICY                     0U
+#define GB_ASLR_POLICY                    1U
 #define GB_DYNAMIC_CODE_POLICY            2U
+#define GB_STRICT_HANDLE_POLICY           3U
+#define GB_SYSCALL_DISABLE_POLICY         4U
 #define GB_EXTENSION_POINT_DISABLE_POLICY 6U
+#define GB_CFG_POLICY                     7U
 #define GB_SIGNATURE_POLICY               8U
 #define GB_IMAGE_LOAD_POLICY              9U
 #define GB_IMAGE_LOAD_POLICY_10           10U
+#define GB_SYSCALL_FILTER_POLICY          11U
+#define GB_PAYLOAD_RESTRICTION_POLICY     12U
 #define GB_CHILD_PROCESS_POLICY           13U
+#define GB_SIDE_CHANNEL_POLICY            14U
+#define GB_USER_SHADOW_STACK_POLICY       15U
 #define GB_REDIRECTION_TRUST_POLICY       16U
+#define GB_SEHOP_POLICY                   18U
 
+#define GB_DEP_VALID_MASK                 0x03U
+#define GB_ASLR_VALID_MASK                0x0FU
 #define GB_DYNAMIC_CODE_VALID_MASK        0x0FU
+#define GB_STRICT_HANDLE_VALID_MASK       0x03U
+#define GB_SYSCALL_DISABLE_VALID_MASK     0x0FU
 #define GB_EXTENSION_POINT_VALID_MASK     0x01U
+#define GB_CFG_VALID_MASK                 0x0FU
 #define GB_SIGNATURE_POLICY_VALID_MASK    0x1FU
 #define GB_IMAGE_LOAD_POLICY_VALID_MASK   0x1FU
+#define GB_SYSCALL_FILTER_VALID_MASK      0x0FU
+#define GB_PAYLOAD_RESTRICTION_VALID_MASK 0xFFFU
 #define GB_CHILD_PROCESS_VALID_MASK       0x07U
+#define GB_SIDE_CHANNEL_VALID_MASK        0x3FU
+#define GB_USER_SHADOW_STACK_VALID_MASK   0x3FFU
 #define GB_REDIRECTION_TRUST_VALID_MASK   0x03U
+#define GB_SEHOP_VALID_MASK               0x01U
 
 static u32 *gb_ps_mitigation_slot(struct gb_ps_object *obj, u32 policy,
 				  u32 *valid_mask)
 {
 	switch (policy) {
+	case GB_DEP_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_DEP_VALID_MASK;
+		return &obj->dep_policy;
+	case GB_ASLR_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_ASLR_VALID_MASK;
+		return &obj->aslr_policy;
 	case GB_DYNAMIC_CODE_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_DYNAMIC_CODE_VALID_MASK;
 		return &obj->dynamic_code_policy;
+	case GB_STRICT_HANDLE_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_STRICT_HANDLE_VALID_MASK;
+		return &obj->strict_handle_policy;
+	case GB_SYSCALL_DISABLE_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_SYSCALL_DISABLE_VALID_MASK;
+		return &obj->syscall_disable_policy;
 	case GB_EXTENSION_POINT_DISABLE_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_EXTENSION_POINT_VALID_MASK;
 		return &obj->attrs.extension_points_disabled;
+	case GB_CFG_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_CFG_VALID_MASK;
+		return &obj->cfg_policy;
 	case GB_SIGNATURE_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_SIGNATURE_POLICY_VALID_MASK;
@@ -1982,14 +2034,34 @@ static u32 *gb_ps_mitigation_slot(struct gb_ps_object *obj, u32 policy,
 		if (valid_mask)
 			*valid_mask = GB_IMAGE_LOAD_POLICY_VALID_MASK;
 		return &obj->image_load_policy_10;
+	case GB_SYSCALL_FILTER_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_SYSCALL_FILTER_VALID_MASK;
+		return &obj->syscall_filter_policy;
+	case GB_PAYLOAD_RESTRICTION_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_PAYLOAD_RESTRICTION_VALID_MASK;
+		return &obj->payload_restriction_policy;
 	case GB_CHILD_PROCESS_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_CHILD_PROCESS_VALID_MASK;
 		return &obj->child_process_policy;
+	case GB_SIDE_CHANNEL_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_SIDE_CHANNEL_VALID_MASK;
+		return &obj->side_channel_policy;
+	case GB_USER_SHADOW_STACK_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_USER_SHADOW_STACK_VALID_MASK;
+		return &obj->user_shadow_stack_policy;
 	case GB_REDIRECTION_TRUST_POLICY:
 		if (valid_mask)
 			*valid_mask = GB_REDIRECTION_TRUST_VALID_MASK;
 		return &obj->redirection_trust_policy;
+	case GB_SEHOP_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_SEHOP_VALID_MASK;
+		return &obj->sehop_policy;
 	default:
 		return NULL;
 	}

@@ -593,6 +593,7 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 			      sizeof(gb_sid_local_system));
 		tok->auth_id = 0x3E7ULL; /* SYSTEM_LUID */
 		tok->session_id = GB_PS_SYSTEM_SESSION;
+		tok->elevation_type = 1; /* TokenElevationTypeDefault (non-split SYSTEM token) */
 		pinits = gb_local_system_privs;
 		pcount = ARRAY_SIZE(gb_local_system_privs);
 	} else {
@@ -5158,8 +5159,9 @@ static void gb_se_trace_access_denied(struct gb_se_token *tok, u32 desired,
 			       sizeof(rid));
 	}
 	up_read(&tok->lock);
-	pr_info_ratelimited("glassbone[session]: AccessCheck denied pid=%d desired=%#x granted=%#x st=%08x user=S-1-%u-(n=%u,rid=%u) groups=%u dacl=%u/%u\n",
+	pr_info_ratelimited("glassbone[session]: AccessCheck denied pid=%d desired=%#x granted=%#x st=%08x tok=%u/%u user=S-1-%u-(n=%u,rid=%u) groups=%u dacl=%u/%u\n",
 			    task_tgid_vnr(current), desired, granted, (u32)access_st,
+			    tok->token_type, tok->impersonation_level,
 			    auth, sub_cnt, rid, grp_cnt, (u32)dacl_present, dacl_len);
 }
 
@@ -5204,16 +5206,17 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 		}
 	}
 
-	/* Validate optional PrivilegeSet output buffer */
+	/* Validate optional PrivilegeSet output buffer (8B header minimum when PrivilegeCount==0). */
 	if (privset_len_ptr) {
 		u32 pset_len = 0;
-		u32 min_len = 20U; /* sizeof(PRIVILEGE_SET) */
+		u32 min_len;
 
 		if (copy_from_user(&pset_len, (const void __user *)(uintptr_t)privset_len_ptr,
 				   sizeof(pset_len))) {
 			kfree(dacl);
 			return STATUS_ACCESS_VIOLATION;
 		}
+		min_len = (pset_len >= 8U && pset_len < 20U) ? 8U : 20U;
 		if (copy_to_user((void __user *)(uintptr_t)privset_len_ptr, &min_len,
 				 sizeof(min_len))) {
 			kfree(dacl);
@@ -5228,7 +5231,7 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 
 			memset(zero_pset, 0, sizeof(zero_pset));
 			if (copy_to_user((void __user *)(uintptr_t)privset_ptr, zero_pset,
-					 sizeof(zero_pset))) {
+					 min_len)) {
 				kfree(dacl);
 				return STATUS_ACCESS_VIOLATION;
 			}
@@ -5266,9 +5269,18 @@ NTSTATUS gb_svc_NtAccessCheck(const u64 *a)
 	NTSTATUS st;
 
 	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[1], &tok, NULL);
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[session]: NtAccessCheck bad-tok pid=%d h=%#llx st=%08x\n",
+					    task_tgid_vnr(current), (unsigned long long)a[1],
+					    (u32)st);
 		return st;
+	}
 	st = gb_se_access_check_user(a[0], 0, tok, (u32)a[2], a[3], a[4], a[5], a[6], a[7], 0);
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info_ratelimited("glassbone[session]: NtAccessCheck err pid=%d h=%#llx desired=%#x st=%08x\n",
+				    task_tgid_vnr(current), (unsigned long long)a[1],
+				    (u32)a[2], (u32)st);
 	gb_ob_dereference(tok);
 	return st;
 }

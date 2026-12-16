@@ -81,10 +81,12 @@
 #define GB_PROC_INFO_HANDLE_COUNT        20U
 #define GB_PROC_INFO_AFFINITY_MASK       21U
 #define GB_PROC_INFO_PRIORITY_BOOST      22U
+#define GB_PROC_INFO_DEVICE_MAP          23U
 #define GB_PROC_INFO_SESSION             24U
 #define GB_PROC_INFO_FOREGROUND          25U
 #define GB_PROC_INFO_WOW64               26U
 #define GB_PROC_INFO_IMAGE_FILE_NAME     27U
+#define GB_PROC_INFO_LUID_DEVICEMAPS     28U
 #define GB_PROC_INFO_BREAK_ON_TERM       29U
 #define GB_PROC_INFO_DEBUG_OBJECT_HANDLE 30U
 #define GB_PROC_INFO_DEBUG_FLAGS         31U
@@ -104,11 +106,15 @@
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
 #define GB_PROC_INFO_COMMAND_LINE        60U
 #define GB_PROC_INFO_PROTECTION          61U
+#define GB_PROC_INFO_FAULT_INFO          63U /* 0x3f */
 #define GB_PROC_INFO_DEFAULT_CPU_SETS    66U /* 0x42 */
 #define GB_PROC_INFO_ALLOWED_CPU_SETS    67U /* 0x43 */
 #define GB_PROC_INFO_SUBSYSTEM_PROCESS   68U
 #define GB_PROC_INFO_RAISE_UM_EXCEPTION  71U
 #define GB_PROC_INFO_SUBSYSTEM           75U
+#define GB_PROC_INFO_POWER_THROTTLING    77U /* 0x4d */
+#define GB_PROC_INFO_LEAP_SECOND         82U /* 0x52 */
+#define GB_PROC_INFO_ENCLAVE             86U /* 0x56 */
 #define GB_PROC_INFO_SEQUENCE_NUMBER     92U
 #define GB_PROC_INFO_PRIORITY_CLASS_EX       108U
 #define GB_PROC_INFO_MEMBERSHIP              109U
@@ -1426,6 +1432,29 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &mask, sizeof(mask));
 		break;
 	}
+	case GB_PROC_INFO_DEVICE_MAP: {
+		u8 dmap[40] = { };
+		u32 out_sz = (buf_len >= 40U) ? 40U : 36U;
+
+		if (!(granted & GB_PROCESS_QUERY)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		*(u32 *)(dmap + 0) = 0x00000004U; /* C: drive bit */
+		dmap[4 + 2] = 3; /* DRIVE_FIXED */
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, dmap, out_sz);
+		break;
+	}
+	case GB_PROC_INFO_LUID_DEVICEMAPS: {
+		u32 enabled = 1U;
+
+		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &enabled, sizeof(enabled));
+		break;
+	}
 	case GB_PROC_INFO_SESSION: {
 		u32 sid = gb_ps_process_session_id(proc);
 
@@ -1635,6 +1664,37 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &subsys, sizeof(subsys));
 		break;
 	}
+	case GB_PROC_INFO_POWER_THROTTLING: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 pt[3];
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		pt[0] = 1U; /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */
+		pt[1] = attrs ? READ_ONCE(attrs->power_throttling_control) : 0U;
+		pt[2] = attrs ? READ_ONCE(attrs->power_throttling_state) : 0U;
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, pt, sizeof(pt));
+		break;
+	}
+	case GB_PROC_INFO_LEAP_SECOND: {
+		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
+		u32 ls[2];
+
+		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		ls[0] = attrs ? READ_ONCE(attrs->leap_second_flags) : 0U;
+		ls[1] = 0U;
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, ls, sizeof(ls));
+		break;
+	}
+	case GB_PROC_INFO_FAULT_INFO:
+	case GB_PROC_INFO_ENCLAVE:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
 	case GB_PROC_INFO_DEFAULT_CPU_SETS:
 	case GB_PROC_INFO_ALLOWED_CPU_SETS: {
 		struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(proc);
@@ -2496,6 +2556,66 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		else
 			WRITE_ONCE(attrs->allowed_cpu_sets, mask);
 		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_PROC_INFO_FAULT_INFO: {
+		u32 fi[2];
+
+		if (buf_len != sizeof(fi)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & (GB_PROCESS_SET_INFORMATION | GB_PROCESS_SET_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+		} else if (!buf_ptr ||
+			   copy_from_user(fi, (const void __user *)(uintptr_t)buf_ptr, sizeof(fi))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+		} else {
+			WRITE_ONCE(attrs->fault_flags, fi[0]);
+			WRITE_ONCE(attrs->fault_info, fi[1]);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_POWER_THROTTLING: {
+		u32 pt[3];
+
+		if (buf_len != sizeof(pt)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & (GB_PROCESS_SET_INFORMATION | GB_PROCESS_SET_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+		} else if (!buf_ptr ||
+			   copy_from_user(pt, (const void __user *)(uintptr_t)buf_ptr, sizeof(pt))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else if (pt[0] != 1U || (pt[1] & ~0x07U) != 0U || (pt[2] & ~pt[1]) != 0U) {
+			st = STATUS_INVALID_PARAMETER;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+		} else {
+			WRITE_ONCE(attrs->power_throttling_control, pt[1]);
+			WRITE_ONCE(attrs->power_throttling_state, pt[2]);
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
+	case GB_PROC_INFO_LEAP_SECOND: {
+		u32 ls[2];
+
+		if (buf_len != sizeof(ls)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & (GB_PROCESS_SET_INFORMATION | GB_PROCESS_SET_LIMITED))) {
+			st = STATUS_ACCESS_DENIED;
+		} else if (!buf_ptr ||
+			   copy_from_user(ls, (const void __user *)(uintptr_t)buf_ptr, sizeof(ls))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else if (ls[0] > 1U || ls[1] != 0U) {
+			st = STATUS_INVALID_PARAMETER;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+		} else {
+			WRITE_ONCE(attrs->leap_second_flags, ls[0]);
+			st = STATUS_SUCCESS;
+		}
 		break;
 	}
 	case GB_PROC_INFO_COMMAND_LINE:

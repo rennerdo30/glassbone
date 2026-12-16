@@ -324,6 +324,11 @@ struct gb_ps_proc_attrs {
 	u32 handle_tracing_flags;
 	u64 default_cpu_sets;
 	u64 allowed_cpu_sets;
+	u32 fault_flags;
+	u32 fault_info;
+	u32 power_throttling_control;
+	u32 power_throttling_state;
+	u32 leap_second_flags;
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);

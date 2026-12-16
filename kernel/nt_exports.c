@@ -803,6 +803,13 @@ static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
 	ent->kind = kind;
 	ent->owner = gb_current_driver();
 	ent->object = object;
+	if (kind == GB_KHND_PROCESS) {
+		if (!granted || (granted & 0x12000000U)) /* 0, GENERIC_ALL, MAXIMUM_ALLOWED */
+			granted |= 0x001FFFFFU;
+		if (granted & 0x80000000U) /* GENERIC_READ */
+			granted |= 0x00021400U;
+		granted |= 0x00001400U; /* Kernel-mode process handles always allow QUERY/QUERY_LIMITED */
+	}
 	ent->granted = granted;
 	ent->filp = filp;
 	ent->regkey = regkey;
@@ -4650,6 +4657,21 @@ static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 					dst->Buffer[cp / sizeof(WCHAR)] = 0;
 					dst->Length = (USHORT)cp;
 				}
+			} else if (vtype == 7) { /* REG_MULTI_SZ */
+				PUNICODE_STRING dst = (PUNICODE_STRING)ent->EntryContext;
+				size_t bytes = vlen;
+
+				if (!dst->Buffer && bytes > 0) {
+					dst->Buffer = gb_pool_alloc_common(bytes, 0x67655252U, true);
+					if (dst->Buffer)
+						dst->MaximumLength = (USHORT)bytes;
+				}
+				if (dst->Buffer && dst->MaximumLength > 0) {
+					size_t cp = min(bytes, (size_t)dst->MaximumLength);
+
+					memcpy(dst->Buffer, vdata, cp);
+					dst->Length = (USHORT)cp;
+				}
 			} else if (vtype == 3) { /* REG_BINARY */
 				LONG cap = *(LONG *)ent->EntryContext;
 
@@ -4664,6 +4686,9 @@ static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 					((ULONG *)ent->EntryContext)[1] = vtype;
 					memcpy((u8 *)ent->EntryContext + 8, vdata, cp);
 				}
+			} else if (unlikely(gb_trace_session)) {
+				pr_info_ratelimited("glassbone[reg]: RtlQueryRegistryValues DIRECT unhandled vtype=%u vlen=%u\n",
+						    vtype, vlen);
 			}
 		} else if (ent->QueryRoutine) {
 			NTSTATUS cb_st = gb_rtl_reg_invoke_cb(
@@ -5590,6 +5615,15 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &port, sizeof(port));
 		break;
 	}
+	case 23: { /* ProcessDeviceMap */
+		u8 dmap[40] = { };
+		u32 out_sz = (proc_info_len >= 40) ? 40U : 36U;
+
+		*(u32 *)(dmap + 0) = 0x00000004U; /* C: drive bit */
+		dmap[4 + 2] = 3; /* DRIVE_FIXED */
+		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, dmap, out_sz);
+		break;
+	}
 	case 24: { /* ProcessSessionInformation */
 		ULONG sid = gb_ps_process_session_id(proc);
 
@@ -5658,6 +5692,28 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		u8 prot = READ_ONCE(*(u8 *)gb_ps_field(proc, gb_ps_layout.eprocess_protection));
 
 		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &prot, sizeof(prot));
+		break;
+	}
+	case 64: { /* ProcessTelemetryIdInformation */
+		u8 tel[0x60] = { };
+		const struct gb_ps_layout *l = &gb_ps_layout;
+		u64 seq = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number));
+		u64 ctime = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_create_time));
+
+		*(u32 *)(tel + 0x00) = sizeof(tel); /* HeaderSize = 0x60 on Win11 */
+		*(u32 *)(tel + 0x04) = (u32)(uintptr_t)gb_ps_process_id(proc);
+		*(u64 *)(tel + 0x08) = seq; /* ProcessStartKey */
+		*(u64 *)(tel + 0x10) = ctime; /* CreateTime */
+		*(u64 *)(tel + 0x28) = seq; /* ProcessSequenceNumber */
+		*(u32 *)(tel + 0x38) = gb_ps_process_session_id(proc);
+		*(u32 *)(tel + 0x3C) = 1U; /* BootId */
+		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, tel, sizeof(tel));
+		break;
+	}
+	case 75: { /* ProcessSubsystemInformation */
+		u32 subsys = 1U; /* SubsystemInformationTypeWin32 */
+
+		st = gb_vm_process_output(proc_info, proc_info_len, ret_len, &subsys, sizeof(subsys));
 		break;
 	}
 	default:
@@ -17981,9 +18037,13 @@ static u8 gb_power_display_off;
 #define GB_PDC_CB_DECL(idx) \
 static NTSTATUS NTAPI gb_pdc_po_cb_##idx(u64 a0, u64 a1, u64 a2, u64 a3) \
 { \
-	if (unlikely(gb_trace_session)) \
-		pr_info_ratelimited("glassbone[pdc-cb]: slot=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx\n", \
-				    (unsigned int)(idx), a0, a1, a2, a3); \
+	if (unlikely(gb_trace_session)) { \
+		u32 d[4] = { }; \
+		if ((idx) == 1 && a3 && gb_is_kernel_va((unsigned long)a3)) \
+			(void)copy_from_kernel_nofault(d, (const void *)(uintptr_t)a3, sizeof(d)); \
+		pr_info_ratelimited("glassbone[pdc-cb]: slot=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx d=%08x %08x %08x %08x\n", \
+				    (unsigned int)(idx), a0, a1, a2, a3, d[0], d[1], d[2], d[3]); \
+	} \
 	return STATUS_SUCCESS; \
 }
 
@@ -18021,10 +18081,16 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 	 * the kernel Power Manager's PDC_INVOCATION_CALLBACKS table (up to 21
 	 * NTAPI function pointers in out_buf).
 	 */
-	if (level == 67 && out_buf && out_len >= sizeof(u64)) {
+	if (level == 67) {
 		u32 op = (in_buf && in_len >= sizeof(u32)) ? *(const u32 *)in_buf : 0;
 
-		if (op == 0) {
+		if (unlikely(gb_trace_session && in_buf && in_len >= 40)) {
+			const u64 *q = (const u64 *)in_buf;
+
+			pr_info("glassbone[pwr]: PdcInvocation op=%u in=%u out=%u q1=%llx q2=%llx q3=%llx q4=%llx\n",
+				op, in_len, out_len, q[1], q[2], q[3], q[4]);
+		}
+		if (op == 0 && out_buf && out_len >= sizeof(u64)) {
 			size_t n = min_t(size_t, out_len / sizeof(u64),
 					 ARRAY_SIZE(gb_pdc_po_callbacks));
 			size_t i;
