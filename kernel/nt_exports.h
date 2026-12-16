@@ -110,6 +110,33 @@ NTSTATUS gb_pnp_set_iface_prop(PUNICODE_STRING sym_link, PVOID prop_key, ULONG t
 NTSTATUS gb_pnp_open_dev_reg_key(PDEVICE_OBJECT dev, ULONG key_type, PHANDLE reg_h);
 NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool present_only,
 					      WCHAR **out_buf, size_t *out_bytes);
+NTSTATUS gb_pnp_query_device_interfaces_utf16_filtered(const GUID *iface_guid,
+						       const char *dev_inst_id,
+						       bool present_only,
+						       WCHAR **out_buf, size_t *out_bytes);
+NTSTATUS gb_pnp_query_device_ids_utf16(const char *filter, u32 flags,
+				       WCHAR **out_buf, size_t *out_bytes);
+bool     gb_pnp_validate_dev_instance(const char *instance_id);
+NTSTATUS gb_pnp_get_related_dev_instance(const char *instance_id, u32 relation,
+					 WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes);
+NTSTATUS gb_pnp_get_object_prop_keys(bool is_iface, const char *object_name,
+				     void *out_keys, u32 cap_bytes, u32 *req_bytes);
+NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
+				const void *prop_key, void *out_data, u32 cap_bytes,
+				u32 *req_bytes, u32 *prop_type);
+NTSTATUS gb_pnp_set_object_prop(bool is_iface, const char *object_name,
+				const void *prop_key, u32 prop_type,
+				const void *data, u32 data_size);
+NTSTATUS gb_pnp_get_iface_alias(const char *sym_link, const GUID *alias_guid,
+				WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes);
+NTSTATUS gb_pnp_get_dev_reg_prop(const char *instance_id, u32 cm_drp,
+				 void *out_data, u32 cap_bytes,
+				 u32 *req_bytes, u32 *reg_type);
+NTSTATUS gb_pnp_open_user_dev_key(const char *instance_id, u32 cm_flags,
+				  bool create, PHANDLE out_h);
+NTSTATUS gb_pnp_open_user_iface_key(const char *sym_link, bool create, PHANDLE out_h);
+NTSTATUS gb_pnp_open_user_class_key(bool is_iface_class, const char *guid_str,
+				    bool create, PHANDLE out_h);
 
 /* Zero-copy kernel GOP boot framebuffer UAPI helpers */
 void gb_nt_boot_fb_info(struct gb_fb_info *out);

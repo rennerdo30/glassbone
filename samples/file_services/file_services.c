@@ -151,6 +151,86 @@ static void make_ustr(struct ustr *us, uint16_t *buf, const char *ascii)
 	us->buffer = buf;
 }
 
+static uint32_t make_wstr_bytes(uint16_t *buf, const char *ascii)
+{
+	size_t i = 0;
+
+	while (ascii[i]) {
+		buf[i] = (uint16_t)(unsigned char)ascii[i];
+		i++;
+	}
+	buf[i] = 0;
+	return (uint32_t)((i + 1) * sizeof(uint16_t));
+}
+
+static int utf16_eq_ascii(const uint16_t *w, uint32_t bytes, const char *ascii)
+{
+	size_t i, n = bytes / sizeof(uint16_t);
+
+	while (n > 0 && w[n - 1] == 0)
+		n--;
+	for (i = 0; i < n && ascii[i]; i++) {
+		if (w[i] != (uint16_t)(unsigned char)ascii[i])
+			return 0;
+	}
+	return i == n && ascii[i] == '\0';
+}
+
+static int multi_sz_has_ascii(const uint16_t *w, uint32_t bytes, const char *needle)
+{
+	size_t n = bytes / sizeof(uint16_t);
+	size_t nlen = strlen(needle);
+	size_t i = 0;
+
+	while (i < n && w[i] != 0) {
+		size_t start = i;
+
+		while (i < n && w[i] != 0)
+			i++;
+		if (i - start == nlen) {
+			size_t j;
+			int eq = 1;
+
+			for (j = 0; j < nlen; j++) {
+				uint16_t a = w[start + j];
+				uint16_t b = (uint16_t)(unsigned char)needle[j];
+
+				if (a >= 'A' && a <= 'Z')
+					a += 32;
+				if (b >= 'A' && b <= 'Z')
+					b += 32;
+				if (a != b) {
+					eq = 0;
+					break;
+				}
+			}
+			if (eq)
+				return 1;
+		}
+		if (i < n)
+			i++;
+	}
+	return 0;
+}
+
+static uint32_t cmapi_call(int32_t s_ioctl, uint64_t h, uint32_t code,
+			   const void *in_buf, uint32_t in_len,
+			   void *out_buf, uint32_t out_len, struct iosb *io)
+{
+	uint64_t a[11];
+
+	memset(io, 0, sizeof(*io));
+	memset(a, 0, sizeof(a));
+	a[0] = h;
+	a[4] = (uintptr_t)io;
+	a[5] = code;
+	a[6] = (uintptr_t)in_buf;
+	a[7] = in_len;
+	a[8] = (uintptr_t)out_buf;
+	a[9] = out_len;
+	return svc_call(s_ioctl, a);
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -733,6 +813,436 @@ int main(void)
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && hdr[0] == 64 && hdr[1] == 0x8000001AU,
 			      "CMApi 0x47080B reports STATUS_NO_MORE_ENTRIES in response header");
+
+			/* 10. Ring-0 \Device\GbAudio KS interfaces, properties, aliases & keys via CMApi */
+			{
+				static const uint8_t kscat_audio[16] = {
+					0x04, 0xad, 0x94, 0x69, 0xef, 0x93, 0xd0, 0x11,
+					0xa3, 0xcc, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96
+				};
+				static const uint8_t kscat_render[16] = {
+					0x3e, 0x77, 0xe8, 0x65, 0x56, 0x8f, 0xd0, 0x11,
+					0xa3, 0xb9, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96
+				};
+				static const uint8_t kscat_realtime[16] = {
+					0xfc, 0x5f, 0x11, 0xeb, 0xc8, 0x10, 0x64, 0x49,
+					0x83, 0x1d, 0x6d, 0xcb, 0x02, 0xe6, 0xf2, 0x3f
+				};
+				static const uint8_t kscat_topo[16] = {
+					0xd7, 0x13, 0xf2, 0xdf, 0xf0, 0x85, 0xd0, 0x11,
+					0x90, 0xa2, 0x00, 0xc0, 0x4f, 0xc2, 0xd6, 0x81
+				};
+				static const uint8_t pk_iface_fn[20] = {
+					0x6e, 0x51, 0x6e, 0x02, 0x14, 0xb8, 0x4b, 0x41,
+					0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22,
+					2, 0, 0, 0
+				};
+				static const uint8_t pk_iface_en[20] = {
+					0x6e, 0x51, 0x6e, 0x02, 0x14, 0xb8, 0x4b, 0x41,
+					0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22,
+					3, 0, 0, 0
+				};
+				static const uint8_t pk_inst_id[20] = {
+					0xc8, 0x4f, 0xc3, 0x78, 0x4a, 0x10, 0xca, 0x4a,
+					0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57,
+					0x00, 0x01, 0x00, 0x00
+				};
+				static const uint8_t pk_dev_fn[20] = {
+					0x4e, 0x25, 0x5c, 0xa4, 0x1c, 0xdf, 0xfd, 0x4e,
+					0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0,
+					14, 0, 0, 0
+				};
+				static const uint8_t pk_dev_pdo[20] = {
+					0x4e, 0x25, 0x5c, 0xa4, 0x1c, 0xdf, 0xfd, 0x4e,
+					0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0,
+					16, 0, 0, 0
+				};
+				static const uint8_t pk_custom[20] = {
+					0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+					0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+					99, 0, 0, 0
+				};
+				const char *wave_link =
+					"\\\\?\\ROOT#GBAUDIO#0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\WaveSpeaker";
+				const char *topo_link =
+					"\\\\?\\ROOT#GBAUDIO#0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\TopologySpeaker";
+				const char *wave_render =
+					"\\\\?\\ROOT#GBAUDIO#0001#{65e8773e-8f56-11d0-a3b9-00a0c9223196}\\WaveSpeaker";
+				const char *wave_rt =
+					"\\\\?\\ROOT#GBAUDIO#0001#{eb115ffc-10c8-4964-831d-6dcb02e6f23f}\\WaveSpeaker";
+				const char *topo_topo =
+					"\\\\?\\ROOT#GBAUDIO#0001#{dff213d7-85f0-11d0-90a2-00c04fc2d681}\\TopologySpeaker";
+				const char *dev_inst = "ROOT\\GBAUDIO\\0001";
+				const char *missing_inst = "ROOT\\DOES_NOT_EXIST\\9999";
+				uint16_t wave_w[160], topo_w[160], dev_w2[64], miss_w[64];
+				uint32_t wave_b = make_wstr_bytes(wave_w, wave_link);
+				uint32_t topo_b = make_wstr_bytes(topo_w, topo_link);
+				uint32_t dev_b = make_wstr_bytes(dev_w2, dev_inst);
+				uint32_t miss_b = make_wstr_bytes(miss_w, missing_inst);
+				uint8_t big_out[2048];
+				uint32_t *bhdr = (uint32_t *)big_out;
+				uint8_t req48[0x48];
+				uint8_t req38[0x38];
+				uint8_t req30[0x30];
+				uint8_t req28[0x28];
+				uint8_t req18[0x18];
+
+				/* 0x470807 KSCATEGORY_AUDIO returns WaveSpeaker & TopologySpeaker */
+				memset(req28, 0, sizeof(req28));
+				*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+				*(uint32_t *)(req28 + 0x04) = 0x10000U; /* PRESENT */
+				memcpy(req28 + 0x08, kscat_audio, 16);
+				*(uint32_t *)(req28 + 0x24) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470807U,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[0] == 0x14U && bhdr[1] == STATUS_SUCCESS &&
+				      multi_sz_has_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], wave_link) &&
+				      multi_sz_has_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], topo_link),
+				      "CMApi 0x470807 lists \\Device\\GbAudio KSCATEGORY_AUDIO interfaces");
+
+				/* 0x470803 GET_DEVICE_ID_LIST includes ROOT\GBAUDIO\0001 */
+				memset(req18, 0, sizeof(req18));
+				*(uint32_t *)(req18 + 0x00) = sizeof(req18);
+				*(uint32_t *)(req18 + 0x14) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470803U,
+						req18, sizeof(req18), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[0] == 0x14U && bhdr[1] == STATUS_SUCCESS &&
+				      multi_sz_has_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], dev_inst),
+				      "CMApi 0x470803 lists ROOT\\GBAUDIO\\0001 devnode");
+
+				/* 0x470843 VALIDATE_DEVICE_INSTANCE (CM_Locate_DevNodeW) */
+				memset(req28, 0, sizeof(req28));
+				*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+				*(uint32_t *)(req28 + 0x04) = 1U;
+				*(uint32_t *)(req28 + 0x08) = 1U; /* DevNode */
+				*(uint64_t *)(req28 + 0x10) = (uintptr_t)dev_w2;
+				*(uint32_t *)(req28 + 0x18) = dev_b;
+				*(uint32_t *)(req28 + 0x20) = 8U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470843U,
+						req28, sizeof(req28), big_out, 64, &io);
+				check(st == STATUS_SUCCESS && bhdr[0] == 8U && bhdr[1] == STATUS_SUCCESS,
+				      "CMApi 0x470843 locates ROOT\\GBAUDIO\\0001");
+
+				*(uint64_t *)(req28 + 0x10) = (uintptr_t)miss_w;
+				*(uint32_t *)(req28 + 0x18) = miss_b;
+				st = cmapi_call(s_ioctl, cma_h, 0x00470843U,
+						req28, sizeof(req28), big_out, 64, &io);
+				check(st == STATUS_SUCCESS && bhdr[0] == 8U &&
+				      bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND,
+				      "CMApi 0x470843 reports NOT_FOUND for unknown devnode");
+
+				/* 0x470823 GET_RELATED_DEVICE_INSTANCE parent of ROOT\GBAUDIO\0001 -> HTREE\ROOT\0 */
+				memset(req28, 0, sizeof(req28));
+				*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+				*(uint32_t *)(req28 + 0x08) = 1U;
+				*(uint64_t *)(req28 + 0x10) = (uintptr_t)dev_w2;
+				*(uint32_t *)(req28 + 0x18) = dev_b;
+				*(uint32_t *)(req28 + 0x1C) = 1U; /* Parent */
+				*(uint32_t *)(req28 + 0x20) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470823U,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "HTREE\\ROOT\\0"),
+				      "CMApi 0x470823 returns HTREE\\ROOT\\0 as parent of ROOT\\GBAUDIO\\0001");
+
+				/* 0x47083F GET_DEVICE_INTERFACE_ALIAS (Wave->Render/Realtime, Topo->Topo, mismatch) */
+				memset(req28, 0, sizeof(req28));
+				*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+				memcpy(req28 + 0x08, kscat_render, 16);
+				*(uint64_t *)(req28 + 0x18) = (uintptr_t)wave_w;
+				*(uint32_t *)(req28 + 0x20) = wave_b;
+				*(uint32_t *)(req28 + 0x24) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047083FU,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], wave_render),
+				      "CMApi 0x47083F maps WaveSpeaker AUDIO -> RENDER alias");
+
+				memcpy(req28 + 0x08, kscat_realtime, 16);
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047083FU,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], wave_rt),
+				      "CMApi 0x47083F maps WaveSpeaker AUDIO -> REALTIME alias");
+
+				memcpy(req28 + 0x08, kscat_topo, 16);
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047083FU,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == 0xC00002B9U,
+				      "CMApi 0x47083F rejects WaveSpeaker -> TOPOLOGY with STATUS_NO_INTERFACE");
+
+				*(uint64_t *)(req28 + 0x18) = (uintptr_t)topo_w;
+				*(uint32_t *)(req28 + 0x20) = topo_b;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047083FU,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], topo_topo),
+				      "CMApi 0x47083F maps TopologySpeaker AUDIO -> TOPOLOGY alias");
+
+				/* 0x47080F GET_OBJECT_PROPERTY_KEYS (interface & devnode) */
+				memset(req28, 0, sizeof(req28));
+				*(uint32_t *)(req28 + 0x00) = sizeof(req28);
+				*(uint32_t *)(req28 + 0x08) = 4U; /* DeviceInterface */
+				*(uint64_t *)(req28 + 0x10) = (uintptr_t)wave_w;
+				*(uint32_t *)(req28 + 0x18) = wave_b;
+				*(uint32_t *)(req28 + 0x20) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047080FU,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[0] == 0x14U &&
+				      bhdr[1] == STATUS_SUCCESS && bhdr[2] >= 80U && (bhdr[2] % 20U) == 0,
+				      "CMApi 0x47080F lists WaveSpeaker interface property keys");
+
+				*(uint32_t *)(req28 + 0x08) = 1U; /* DevNode */
+				*(uint64_t *)(req28 + 0x10) = (uintptr_t)dev_w2;
+				*(uint32_t *)(req28 + 0x18) = dev_b;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047080FU,
+						req28, sizeof(req28), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      bhdr[2] >= 160U && (bhdr[2] % 20U) == 0,
+				      "CMApi 0x47080F lists ROOT\\GBAUDIO\\0001 devnode property keys");
+
+				/* 0x470813 GET_OBJECT_PROPERTY: short buffer probe + full read */
+				memset(req48, 0, sizeof(req48));
+				*(uint32_t *)(req48 + 0x00) = sizeof(req48);
+				*(uint32_t *)(req48 + 0x08) = 4U; /* DeviceInterface */
+				*(uint64_t *)(req48 + 0x10) = (uintptr_t)wave_w;
+				*(uint32_t *)(req48 + 0x18) = wave_b;
+				memcpy(req48 + 0x1C, pk_iface_fn, 20);
+				*(uint32_t *)(req48 + 0x44) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+						req48, sizeof(req48), big_out, 0x14U, &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == 0xC0000023U &&
+				      bhdr[2] == 18U && bhdr[3] == 0x12U && io.info == 0x14U,
+				      "CMApi 0x470813 reports BUFFER_TOO_SMALL + size + type on short buffer");
+
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+						req48, sizeof(req48), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      bhdr[3] == 0x12U &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "Speakers"),
+				      "CMApi 0x470813 returns WaveSpeaker FriendlyName = Speakers");
+
+				memcpy(req48 + 0x1C, pk_iface_en, 20);
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+						req48, sizeof(req48), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      bhdr[2] == 1U && bhdr[3] == 0x11U && big_out[0x10] == 0xFFU &&
+				      io.info >= 0x14U,
+				      "CMApi 0x470813 returns WaveSpeaker Enabled = DEVPROP_TRUE");
+
+				memcpy(req48 + 0x1C, pk_inst_id, 20);
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+						req48, sizeof(req48), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], dev_inst),
+				      "CMApi 0x470813 returns WaveSpeaker InstanceId = ROOT\\GBAUDIO\\0001");
+
+				/* DevNode properties via 0x470813 */
+				*(uint32_t *)(req48 + 0x08) = 1U;
+				*(uint64_t *)(req48 + 0x10) = (uintptr_t)dev_w2;
+				*(uint32_t *)(req48 + 0x18) = dev_b;
+				memcpy(req48 + 0x1C, pk_dev_fn, 20);
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+						req48, sizeof(req48), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "Glassbone Speakers"),
+				      "CMApi 0x470813 returns DevNode FriendlyName = Glassbone Speakers");
+
+				memcpy(req48 + 0x1C, pk_dev_pdo, 20);
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+						req48, sizeof(req48), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "\\Device\\GbAudio"),
+				      "CMApi 0x470813 returns DevNode PDOName = \\Device\\GbAudio");
+
+				/* 0x470817 SET_OBJECT_PROPERTY + round-trip read + delete */
+				{
+					uint32_t test_val = 0x12345678U;
+
+					memset(req48, 0, sizeof(req48));
+					*(uint32_t *)(req48 + 0x00) = sizeof(req48);
+					*(uint32_t *)(req48 + 0x08) = 4U;
+					*(uint64_t *)(req48 + 0x10) = (uintptr_t)wave_w;
+					*(uint32_t *)(req48 + 0x18) = wave_b;
+					memcpy(req48 + 0x1C, pk_custom, 20);
+					*(uint32_t *)(req48 + 0x30) = 0x07U; /* DEVPROP_TYPE_UINT32 */
+					*(uint64_t *)(req48 + 0x38) = (uintptr_t)&test_val;
+					*(uint32_t *)(req48 + 0x40) = sizeof(test_val);
+					*(uint32_t *)(req48 + 0x44) = 8U;
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x00470817U,
+							req48, sizeof(req48), big_out, 64, &io);
+					check(st == STATUS_SUCCESS && bhdr[0] == 8U && bhdr[1] == STATUS_SUCCESS,
+					      "CMApi 0x470817 sets custom interface property");
+
+					*(uint32_t *)(req48 + 0x44) = 0x14U;
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+							req48, sizeof(req48), big_out, sizeof(big_out), &io);
+					check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
+					      bhdr[2] == 4U && bhdr[3] == 0x07U &&
+					      *(uint32_t *)(big_out + 0x10) == test_val,
+					      "CMApi 0x470813 reads back property written via 0x470817");
+
+					*(uint32_t *)(req48 + 0x30) = 0U; /* delete */
+					*(uint64_t *)(req48 + 0x38) = 0;
+					*(uint32_t *)(req48 + 0x40) = 0U;
+					*(uint32_t *)(req48 + 0x44) = 8U;
+					st = cmapi_call(s_ioctl, cma_h, 0x00470817U,
+							req48, sizeof(req48), big_out, 64, &io);
+					check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS,
+					      "CMApi 0x470817 deletes custom interface property");
+
+					*(uint32_t *)(req48 + 0x44) = 0x14U;
+					st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
+							req48, sizeof(req48), big_out, sizeof(big_out), &io);
+					check(st == STATUS_SUCCESS && bhdr[1] == 0xC0000225U,
+					      "CMApi 0x470813 reports STATUS_NOT_FOUND after delete");
+				}
+
+				/* 0x47081B GET_REGISTRY_PROPERTY (CM_DRP_DEVICEDESC & CM_DRP_CLASSGUID) */
+				memset(req38, 0, sizeof(req38));
+				*(uint32_t *)(req38 + 0x00) = sizeof(req38);
+				*(uint32_t *)(req38 + 0x08) = 1U;
+				*(uint64_t *)(req38 + 0x10) = (uintptr_t)dev_w2;
+				*(uint32_t *)(req38 + 0x18) = dev_b;
+				*(uint32_t *)(req38 + 0x1C) = 1U; /* CM_DRP_DEVICEDESC */
+				*(uint32_t *)(req38 + 0x34) = 0x14U;
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047081BU,
+						req38, sizeof(req38), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS && bhdr[3] == 1U &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2],
+						     "Glassbone Audio Device"),
+				      "CMApi 0x47081B returns CM_DRP_DEVICEDESC for ROOT\\GBAUDIO\\0001");
+
+				*(uint32_t *)(req38 + 0x1C) = 9U; /* CM_DRP_CLASSGUID */
+				memset(big_out, 0, sizeof(big_out));
+				st = cmapi_call(s_ioctl, cma_h, 0x0047081BU,
+						req38, sizeof(req38), big_out, sizeof(big_out), &io);
+				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS && bhdr[3] == 1U &&
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2],
+						     "{4d36e96c-e325-11ce-bfc1-08002be10318}"),
+				      "CMApi 0x47081B formats CM_DRP_CLASSGUID as REG_SZ GUID");
+
+				/* 0x470853 OPEN_DEVICE_INTERFACE_KEY & 0x47085B OPEN_DEVICE_KEY */
+				{
+					int32_t s_open_key = svc_lookup("NtOpenKey");
+					uint64_t sys_h = 0;
+					uint16_t sys_w[64];
+					struct ustr sys_us;
+					int hive_mounted = 0;
+
+					if (s_open_key >= 0) {
+						make_ustr(&sys_us, sys_w, "\\Registry\\Machine\\System");
+						memset(&oa, 0, sizeof(oa));
+						oa.length = sizeof(oa);
+						oa.object_name = &sys_us;
+						oa.attributes = 0x40;
+						memset(args, 0, sizeof(args));
+						args[0] = (uintptr_t)&sys_h;
+						args[1] = 0x20019U;
+						args[2] = (uintptr_t)&oa;
+						if (svc_call(s_open_key, args) == STATUS_SUCCESS && sys_h) {
+							hive_mounted = 1;
+							close_handle(sys_h);
+						}
+					}
+
+					/* Missing interface -> STATUS_OBJECT_NAME_NOT_FOUND */
+					memset(req30, 0, sizeof(req30));
+					*(uint32_t *)(req30 + 0x00) = sizeof(req30);
+					*(uint32_t *)(req30 + 0x08) = 4U;
+					*(uint64_t *)(req30 + 0x10) = (uintptr_t)miss_w;
+					*(uint32_t *)(req30 + 0x18) = miss_b;
+					*(uint32_t *)(req30 + 0x1C) = 0x20019U;
+					*(uint32_t *)(req30 + 0x28) = 0x10U;
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x00470853U,
+							req30, sizeof(req30), big_out, 64, &io);
+					check(st == STATUS_SUCCESS && bhdr[0] == 0x10U &&
+					      bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND,
+					      "CMApi 0x470853 rejects unknown interface key");
+
+					/* WaveSpeaker interface key */
+					*(uint64_t *)(req30 + 0x10) = (uintptr_t)wave_w;
+					*(uint32_t *)(req30 + 0x18) = wave_b;
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x00470853U,
+							req30, sizeof(req30), big_out, 64, &io);
+					if (hive_mounted) {
+						uint64_t kh = *(uint64_t *)(big_out + 8);
+
+						check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS && kh != 0,
+						      "CMApi 0x470853 opens WaveSpeaker Device Parameters key");
+						if (kh)
+							check(close_handle(kh) == STATUS_SUCCESS,
+							      "WaveSpeaker interface key is a valid user handle");
+					} else {
+						check(st == STATUS_SUCCESS && bhdr[0] == 0x10U &&
+						      (bhdr[1] == STATUS_SUCCESS || bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND),
+						      "CMApi 0x470853 handles unbooted registry cleanly");
+					}
+
+					/* DevNode HW (0x11) & SW (0x12) keys */
+					memset(req30, 0, sizeof(req30));
+					*(uint32_t *)(req30 + 0x00) = sizeof(req30);
+					*(uint32_t *)(req30 + 0x04) = 0x11U; /* Hardware/Device */
+					*(uint32_t *)(req30 + 0x08) = 1U;
+					*(uint64_t *)(req30 + 0x10) = (uintptr_t)dev_w2;
+					*(uint32_t *)(req30 + 0x18) = dev_b;
+					*(uint32_t *)(req30 + 0x1C) = 0x20019U;
+					*(uint32_t *)(req30 + 0x28) = 0x10U;
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x0047085BU,
+							req30, sizeof(req30), big_out, 64, &io);
+					if (hive_mounted) {
+						uint64_t kh = *(uint64_t *)(big_out + 8);
+
+						check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS && kh != 0,
+						      "CMApi 0x47085B opens ROOT\\GBAUDIO\\0001 Hardware key");
+						if (kh)
+							close_handle(kh);
+					} else {
+						check(st == STATUS_SUCCESS && bhdr[0] == 0x10U &&
+						      (bhdr[1] == STATUS_SUCCESS || bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND),
+						      "CMApi 0x47085B HW key handles unbooted registry cleanly");
+					}
+
+					*(uint32_t *)(req30 + 0x04) = 0x12U; /* Software/Driver */
+					memset(big_out, 0, sizeof(big_out));
+					st = cmapi_call(s_ioctl, cma_h, 0x0047085BU,
+							req30, sizeof(req30), big_out, 64, &io);
+					if (hive_mounted) {
+						uint64_t kh = *(uint64_t *)(big_out + 8);
+
+						check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS && kh != 0,
+						      "CMApi 0x47085B opens ROOT\\GBAUDIO\\0001 Software/Driver key");
+						if (kh)
+							close_handle(kh);
+					} else {
+						check(st == STATUS_SUCCESS && bhdr[0] == 0x10U &&
+						      (bhdr[1] == STATUS_SUCCESS || bhdr[1] == STATUS_OBJECT_NAME_NOT_FOUND),
+						      "CMApi 0x47085B SW key handles unbooted registry cleanly");
+					}
+				}
+			}
 
 			close_handle(cma_h);
 		}

@@ -7263,6 +7263,25 @@ static void gb_pnp_deliver_dev_iface_notif(PVOID cb_fn, PVOID ctx,
 	kfree(link_w);
 }
 
+static const char *gb_pnp_strip_dos_prefix(const char *link)
+{
+	if (!link)
+		return "";
+	if (strncasecmp(link, "\\GLOBAL??\\", 10) == 0)
+		return link + 10;
+	if ((link[0] == '\\' && link[1] == '?' && link[2] == '?' && link[3] == '\\') ||
+	    (link[0] == '\\' && link[1] == '\\' && link[2] == '?' && link[3] == '\\'))
+		return link + 4;
+	return link;
+}
+
+static bool gb_pnp_iface_link_eq(const char *a, const char *b)
+{
+	if (!a || !b || !a[0] || !b[0])
+		return false;
+	return strcasecmp(gb_pnp_strip_dos_prefix(a), gb_pnp_strip_dos_prefix(b)) == 0;
+}
+
 static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
 {
 	struct gb_dev_iface_entry *ent;
@@ -7273,7 +7292,7 @@ static PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
 		return NULL;
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry(ent, &gb_dev_ifaces, list) {
-		if (ent->enabled && strcasecmp(ent->link, link_name) == 0) {
+		if (ent->enabled && gb_pnp_iface_link_eq(ent->link, link_name)) {
 			pdo = gb_host_reference_stack(ent->pdo, false);
 			break;
 		}
@@ -15468,15 +15487,21 @@ static NTSTATUS NTAPI nt_IoGetDeviceInterfaces(PVOID iface_guid, PDEVICE_OBJECT 
 	return STATUS_SUCCESS;
 }
 
+static PDEVICE_OBJECT gb_pnp_find_pdo_by_instance_id(const char *instance_id);
+
 /*
- * Query registered Ring-0 PnP device interfaces matching `iface_guid` as a
- * kmalloc-allocated UTF-16LE MULTI_SZ buffer (at least 2 bytes for an empty
- * double-NUL list) for Ring-0 \Device\DeviceApi\CMApi (IOCTL 0x00470807).
+ * Query registered Ring-0 PnP device interfaces matching `iface_guid` (and
+ * optionally filtered to `dev_inst_id`) as a kmalloc-allocated UTF-16LE
+ * MULTI_SZ buffer (at least 2 bytes for an empty double-NUL list) for Ring-0
+ * \Device\DeviceApi\CMApi (IOCTL 0x00470807).
  */
-NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool present_only,
-					      WCHAR **out_buf, size_t *out_bytes)
+NTSTATUS gb_pnp_query_device_interfaces_utf16_filtered(const GUID *iface_guid,
+						       const char *dev_inst_id,
+						       bool present_only,
+						       WCHAR **out_buf, size_t *out_bytes)
 {
 	struct gb_dev_iface_entry *ent;
+	PDEVICE_OBJECT filter_pdo = NULL;
 	unsigned long flags;
 	size_t total_chars = 1; /* trailing NUL */
 	WCHAR *buf, *dst;
@@ -15484,11 +15509,25 @@ NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool prese
 	if (!iface_guid || !out_buf || !out_bytes)
 		return STATUS_INVALID_PARAMETER;
 
+	if (dev_inst_id && dev_inst_id[0]) {
+		filter_pdo = gb_pnp_find_pdo_by_instance_id(dev_inst_id);
+		if (!filter_pdo) {
+			buf = kcalloc(2, sizeof(WCHAR), GFP_KERNEL);
+			if (!buf)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			*out_buf = buf;
+			*out_bytes = sizeof(WCHAR);
+			return STATUS_SUCCESS;
+		}
+	}
+
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry(ent, &gb_dev_ifaces, list) {
 		if (memcmp(&ent->guid, iface_guid, sizeof(GUID)) != 0)
 			continue;
 		if (present_only && !ent->enabled)
+			continue;
+		if (filter_pdo && ent->pdo != filter_pdo)
 			continue;
 		total_chars += strlen(ent->link) + 1;
 	}
@@ -15507,10 +15546,16 @@ NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool prese
 			continue;
 		if (present_only && !ent->enabled)
 			continue;
+		if (filter_pdo && ent->pdo != filter_pdo)
+			continue;
 		n = strlen(ent->link);
 		if ((size_t)(dst - buf) + n + 2 > total_chars + 1)
 			break;
 		gb_ascii_to_utf16(ent->link, dst, n + 1);
+		/* Present Win32 \\?\ device-namespace prefix to user-mode CMApi callers. */
+		if (n >= 4 && dst[0] == '\\' && dst[1] == '?' &&
+		    dst[2] == '?' && dst[3] == '\\')
+			dst[1] = '\\';
 		dst += n + 1;
 	}
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
@@ -15519,6 +15564,13 @@ NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool prese
 	*out_buf = buf;
 	*out_bytes = ((size_t)(dst - buf) + 1) * sizeof(WCHAR);
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_pnp_query_device_interfaces_utf16(const GUID *iface_guid, bool present_only,
+					      WCHAR **out_buf, size_t *out_bytes)
+{
+	return gb_pnp_query_device_interfaces_utf16_filtered(iface_guid, NULL, present_only,
+							     out_buf, out_bytes);
 }
 
 static DEFINE_SPINLOCK(gb_display_pdo_lock);
@@ -15757,7 +15809,7 @@ static NTSTATUS gb_pnp_prop_set_common(bool is_iface, PDEVICE_OBJECT pdo,
 	list_for_each_entry_safe(e, tmp, &gb_pnp_props, list) {
 		bool same = (e->is_iface == is_iface) &&
 			    (memcmp(e->prop_key, prop_key, 20) == 0) &&
-			    (is_iface ? (strcasecmp(e->sym_link, sym_link) == 0) : (e->pdo == pdo));
+			    (is_iface ? gb_pnp_iface_link_eq(e->sym_link, sym_link) : (e->pdo == pdo));
 		if (same) {
 			if (size == 0 || !data) {
 				list_del(&e->list);
@@ -15819,7 +15871,7 @@ static NTSTATUS gb_pnp_prop_get_common(bool is_iface, PDEVICE_OBJECT pdo,
 	list_for_each_entry(e, &gb_pnp_props, list) {
 		bool same = (e->is_iface == is_iface) &&
 			    (memcmp(e->prop_key, prop_key, 20) == 0) &&
-			    (is_iface ? (strcasecmp(e->sym_link, sym_link) == 0) : (e->pdo == pdo));
+			    (is_iface ? gb_pnp_iface_link_eq(e->sym_link, sym_link) : (e->pdo == pdo));
 		if (same) {
 			if (req_sz)
 				*req_sz = e->data_size;
@@ -15897,21 +15949,36 @@ static NTSTATUS NTAPI nt_IoGetDevicePropertyData(PDEVICE_OBJECT pdo, PVOID prop_
 	return st;
 }
 
-static NTSTATUS gb_cm_open_or_create_path(const char *path, PHANDLE reg_h)
+static NTSTATUS gb_cm_open_or_create_path_ex(const char *path, ULONG handle_attrs,
+					     bool create, PHANDLE reg_h)
 {
-	WCHAR wide[192];
-	char prefix[192];
+	WCHAR *wide;
+	char *prefix;
 	const char *p;
 	ULONG disp = 0;
 	NTSTATUS st;
 	int n;
 
-	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide) - 1);
-	if (n <= 0)
+	if (!path || !path[0] || !reg_h)
 		return STATUS_INVALID_PARAMETER;
-	st = gb_cm_open_key(NULL, wide, (size_t)n, 0x00000240U, reg_h);
-	if (NT_SUCCESS(st))
-		return st;
+	*reg_h = NULL;
+
+	wide = kmalloc_array(512, sizeof(WCHAR), GFP_KERNEL);
+	prefix = kmalloc(512, GFP_KERNEL);
+	if (!wide || !prefix) {
+		kfree(wide);
+		kfree(prefix);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	n = gb_ascii_to_utf16(path, wide, 511);
+	if (n <= 0) {
+		st = STATUS_INVALID_PARAMETER;
+		goto out;
+	}
+	st = gb_cm_open_key(NULL, wide, (size_t)n, handle_attrs, reg_h);
+	if (NT_SUCCESS(st) || !create)
+		goto out;
 
 	/* Create missing intermediate components under \Registry\Machine\... */
 	for (p = path + 1; *p; p++) {
@@ -15921,26 +15988,74 @@ static NTSTATUS gb_cm_open_or_create_path(const char *path, PHANDLE reg_h)
 		if (*p != '\\')
 			continue;
 		plen = (size_t)(p - path);
-		if (plen >= sizeof(prefix) || plen <= 17)
+		if (plen >= 512 || plen <= 17)
 			continue;
 		memcpy(prefix, path, plen);
 		prefix[plen] = '\0';
-		n = gb_ascii_to_utf16(prefix, wide, ARRAY_SIZE(wide) - 1);
+		n = gb_ascii_to_utf16(prefix, wide, 511);
 		if (n > 0 && NT_SUCCESS(gb_cm_create_key(NULL, wide, (size_t)n, 0x00000240U,
 							 NULL, 0, 1, &tmp, &disp)))
 			gb_ob_close_handle(tmp);
 	}
 
-	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide) - 1);
-	return gb_cm_create_key(NULL, wide, (size_t)n, 0x00000240U,
-				NULL, 0, 1 /* REG_OPTION_VOLATILE */, reg_h, &disp);
+	n = gb_ascii_to_utf16(path, wide, 511);
+	st = gb_cm_create_key(NULL, wide, (size_t)n, handle_attrs,
+			      NULL, 0, 1 /* REG_OPTION_VOLATILE */, reg_h, &disp);
+out:
+	kfree(wide);
+	kfree(prefix);
+	return st;
+}
+
+static NTSTATUS gb_cm_open_or_create_path(const char *path, PHANDLE reg_h)
+{
+	return gb_cm_open_or_create_path_ex(path, 0x00000240U, true, reg_h);
+}
+
+static void gb_pnp_build_dev_reg_path(PDEVICE_OBJECT dev, const char *instance_id,
+				      ULONG key_type, char *out, size_t cap)
+{
+	char hwids[192];
+
+	if (gb_audio_is_device(dev)) {
+		if (key_type & 2)
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000", cap);
+		else
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GBAUDIO\\0001\\Device Parameters", cap);
+	} else if (gb_input_device_kind(dev) == 1) {
+		if (key_type & 2)
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000", cap);
+		else
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_MOU\\0001\\Device Parameters", cap);
+	} else if (gb_input_device_kind(dev) == 2) {
+		if (key_type & 2)
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96b-e325-11ce-bfc1-08002be10318}\\0000", cap);
+		else
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_KBD\\0001\\Device Parameters", cap);
+	} else if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
+		if (key_type & 2)
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000", cap);
+		else
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\Default_Monitor\\0000\\Device Parameters", cap);
+	} else if (instance_id && instance_id[0] && !(key_type & 2)) {
+		snprintf(out, cap,
+			 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\%s\\Device Parameters",
+			 instance_id);
+	} else if (key_type & 2) {
+		snprintf(out, cap,
+			 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\%04u",
+			 gb_display_pdo_index(dev));
+	} else {
+		snprintf(out, cap,
+			 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_DISP\\%04u\\Device Parameters",
+			 gb_display_pdo_index(dev));
+	}
 }
 
 static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_type,
 						 ACCESS_MASK access, PHANDLE reg_h)
 {
-	char hwids[192];
-	const char *path;
+	char path[256];
 	NTSTATUS st;
 
 	(void)access;
@@ -15953,37 +16068,7 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 	 * Separate child-PDO (e.g. monitor) keys from display-adapter keys so
 	 * driver/device parameters never collide.
 	 */
-	if (gb_audio_is_device(dev)) {
-		if (key_type & 2)
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000";
-		else
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GBAUDIO\\0001\\Device Parameters";
-	} else if (gb_input_device_kind(dev) == 1) {
-		if (key_type & 2)
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96f-e325-11ce-bfc1-08002be10318}\\0000";
-		else
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_MOU\\0001\\Device Parameters";
-	} else if (gb_input_device_kind(dev) == 2) {
-		if (key_type & 2)
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96b-e325-11ce-bfc1-08002be10318}\\0000";
-		else
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_KBD\\0001\\Device Parameters";
-	} else if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
-		if (key_type & 2)
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
-		else
-			path = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\Default_Monitor\\0000\\Device Parameters";
-	} else if (key_type & 2) {
-		snprintf(hwids, sizeof(hwids),
-			 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\%04u",
-			 gb_display_pdo_index(dev));
-		path = hwids;
-	} else {
-		snprintf(hwids, sizeof(hwids),
-			 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GLASSBONE_DISP\\%04u\\Device Parameters",
-			 gb_display_pdo_index(dev));
-		path = hwids;
-	}
+	gb_pnp_build_dev_reg_path(dev, NULL, key_type, path, sizeof(path));
 
 	st = gb_cm_open_or_create_path(path, reg_h);
 	if (unlikely(gb_trace_nt))
@@ -15995,6 +16080,694 @@ static NTSTATUS NTAPI nt_IoOpenDeviceRegistryKey(PDEVICE_OBJECT dev, ULONG key_t
 NTSTATUS gb_pnp_open_dev_reg_key(PDEVICE_OBJECT dev, ULONG key_type, PHANDLE reg_h)
 {
 	return nt_IoOpenDeviceRegistryKey(dev, key_type, 0x000F003FU, reg_h);
+}
+
+/* DEVPKEY_Device_InstanceId: {78c34fc8-104a-4aca-9ea4-524d52996e57}, pid=256 */
+static const u8 gb_devpkey_instance_id[20] = {
+	0xc8, 0x4f, 0xc3, 0x78, 0x4a, 0x10, 0xca, 0x4a,
+	0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57,
+	0x00, 0x01, 0x00, 0x00
+};
+
+/* DEVPKEY_Device_* fmtid: {a45c254e-df1c-4efd-8020-67d146a850e0} */
+static const GUID gb_fmtid_dev_prop = {
+	0xa45c254eU, 0xdf1cU, 0x4efdU,
+	{ 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 }
+};
+
+/* DEVPKEY_Device_DevNodeStatus / ProblemCode fmtid: {4340a6c5-93fa-4706-972c-7b648008a5a7} */
+static const GUID gb_fmtid_dev_status = {
+	0x4340a6c5U, 0x93faU, 0x4706U,
+	{ 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7 }
+};
+
+/* DEVPKEY_DeviceInterface_* fmtid: {026e516e-b814-414b-83cd-856d6fef4822} */
+static const GUID gb_fmtid_iface_prop = {
+	0x026e516eU, 0xb814U, 0x414bU,
+	{ 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22 }
+};
+
+static bool gb_pnp_utf16_bytes_eq_ascii(const void *data, u32 data_size, const char *ascii)
+{
+	const WCHAR *w = data;
+	size_t wchars, i;
+
+	if (!data || !ascii || data_size < sizeof(WCHAR))
+		return false;
+	wchars = data_size / sizeof(WCHAR);
+	while (wchars > 0 && w[wchars - 1] == 0)
+		wchars--;
+	for (i = 0; i < wchars && ascii[i]; i++) {
+		WCHAR c1 = w[i];
+		WCHAR c2 = (unsigned char)ascii[i];
+
+		if (c1 >= 'a' && c1 <= 'z')
+			c1 -= 32;
+		if (c2 >= 'a' && c2 <= 'z')
+			c2 -= 32;
+		if (c1 != c2)
+			return false;
+	}
+	return i == wchars && ascii[i] == '\0';
+}
+
+static PDEVICE_OBJECT gb_pnp_find_pdo_by_instance_id(const char *instance_id)
+{
+	struct gb_pnp_prop_entry *e;
+	PDEVICE_OBJECT pdo = NULL;
+	unsigned long flags;
+
+	if (!instance_id || !instance_id[0])
+		return NULL;
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		if (e->is_iface || !e->pdo)
+			continue;
+		if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
+			continue;
+		if (gb_pnp_utf16_bytes_eq_ascii(e->data, e->data_size, instance_id)) {
+			pdo = e->pdo;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	return pdo;
+}
+
+static bool gb_pnp_iface_lookup_meta(const char *sym_link, bool *out_enabled, GUID *out_guid)
+{
+	struct gb_dev_iface_entry *ent;
+	struct gb_pnp_prop_entry *pe;
+	unsigned long flags;
+	bool found = false;
+
+	if (!sym_link || !sym_link[0])
+		return false;
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (gb_pnp_iface_link_eq(ent->link, sym_link)) {
+			if (out_enabled)
+				*out_enabled = ent->enabled;
+			if (out_guid)
+				*out_guid = ent->guid;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	if (found)
+		return true;
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(pe, &gb_pnp_props, list) {
+		if (pe->is_iface && gb_pnp_iface_link_eq(pe->sym_link, sym_link)) {
+			if (out_enabled)
+				*out_enabled = true;
+			if (out_guid)
+				memset(out_guid, 0, sizeof(*out_guid));
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	return found;
+}
+
+bool gb_pnp_validate_dev_instance(const char *instance_id)
+{
+	if (!instance_id || !instance_id[0])
+		return true; /* NULL/empty targets HTREE\ROOT\0 */
+	if (strcasecmp(instance_id, "HTREE\\ROOT\\0") == 0)
+		return true;
+	return gb_pnp_find_pdo_by_instance_id(instance_id) != NULL;
+}
+
+NTSTATUS gb_pnp_query_device_ids_utf16(const char *filter, u32 flags_in,
+				       WCHAR **out_buf, size_t *out_bytes)
+{
+	struct gb_pnp_prop_entry *e;
+	unsigned long flags;
+	size_t total_chars = 1;
+	WCHAR *buf, *dst;
+	size_t flen = filter ? strlen(filter) : 0;
+
+	if (!out_buf || !out_bytes)
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		size_t wchars;
+
+		if (e->is_iface || !e->pdo || !e->data || e->data_size < sizeof(WCHAR))
+			continue;
+		if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
+			continue;
+		if ((flags_in & 0x00000001U) && flen > 0) {
+			/* CM_GETIDLIST_FILTER_ENUMERATOR: match prefix before '\' */
+			const WCHAR *w = e->data;
+			size_t i;
+			bool match = (e->data_size / sizeof(WCHAR)) > flen;
+
+			for (i = 0; match && i < flen; i++) {
+				WCHAR c1 = w[i];
+				WCHAR c2 = (unsigned char)filter[i];
+
+				if (c1 >= 'a' && c1 <= 'z')
+					c1 -= 32;
+				if (c2 >= 'a' && c2 <= 'z')
+					c2 -= 32;
+				if (c1 != c2)
+					match = false;
+			}
+			if (!match || w[flen] != '\\')
+				continue;
+		}
+		wchars = e->data_size / sizeof(WCHAR);
+		while (wchars > 0 && ((const WCHAR *)e->data)[wchars - 1] == 0)
+			wchars--;
+		if (wchars > 0)
+			total_chars += wchars + 1;
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+
+	buf = kcalloc(total_chars + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	dst = buf;
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		const WCHAR *w;
+		size_t wchars;
+
+		if (e->is_iface || !e->pdo || !e->data || e->data_size < sizeof(WCHAR))
+			continue;
+		if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
+			continue;
+		w = e->data;
+		if ((flags_in & 0x00000001U) && flen > 0) {
+			size_t i;
+			bool match = (e->data_size / sizeof(WCHAR)) > flen;
+
+			for (i = 0; match && i < flen; i++) {
+				WCHAR c1 = w[i];
+				WCHAR c2 = (unsigned char)filter[i];
+
+				if (c1 >= 'a' && c1 <= 'z')
+					c1 -= 32;
+				if (c2 >= 'a' && c2 <= 'z')
+					c2 -= 32;
+				if (c1 != c2)
+					match = false;
+			}
+			if (!match || w[flen] != '\\')
+				continue;
+		}
+		wchars = e->data_size / sizeof(WCHAR);
+		while (wchars > 0 && w[wchars - 1] == 0)
+			wchars--;
+		if (wchars == 0 || (size_t)(dst - buf) + wchars + 2 > total_chars + 1)
+			continue;
+		memcpy(dst, w, wchars * sizeof(WCHAR));
+		dst[wchars] = 0;
+		dst += wchars + 1;
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	*dst = 0;
+
+	*out_buf = buf;
+	*out_bytes = ((size_t)(dst - buf) + 1) * sizeof(WCHAR);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_pnp_get_related_dev_instance(const char *instance_id, u32 relation,
+					 WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes)
+{
+	struct gb_pnp_prop_entry *e;
+	unsigned long flags;
+	bool is_root;
+
+	if (!req_bytes)
+		return STATUS_INVALID_PARAMETER;
+	*req_bytes = 0;
+	if (!instance_id || !instance_id[0])
+		instance_id = "HTREE\\ROOT\\0";
+
+	is_root = (strcasecmp(instance_id, "HTREE\\ROOT\\0") == 0);
+	if (!is_root && !gb_pnp_find_pdo_by_instance_id(instance_id))
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	if (relation == 1U) { /* Parent */
+		static const WCHAR root_w[] = u"HTREE\\ROOT\\0";
+		u32 need = sizeof(root_w);
+
+		if (is_root)
+			return STATUS_NO_SUCH_DEVICE;
+		*req_bytes = need;
+		if (!out_buf || cap_bytes < need)
+			return STATUS_BUFFER_TOO_SMALL;
+		memcpy(out_buf, root_w, need);
+		return STATUS_SUCCESS;
+	}
+
+	if (relation == 2U && is_root) { /* First child of HTREE\ROOT\0 */
+		NTSTATUS st = STATUS_NO_SUCH_DEVICE;
+
+		spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+		list_for_each_entry(e, &gb_pnp_props, list) {
+			if (e->is_iface || !e->pdo || !e->data || e->data_size < sizeof(WCHAR))
+				continue;
+			if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
+				continue;
+			*req_bytes = e->data_size;
+			if (!out_buf || cap_bytes < e->data_size) {
+				st = STATUS_BUFFER_TOO_SMALL;
+			} else {
+				memcpy(out_buf, e->data, e->data_size);
+				st = STATUS_SUCCESS;
+			}
+			break;
+		}
+		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+		return st;
+	}
+
+	if (relation == 3U && !is_root) { /* Next sibling under HTREE\ROOT\0 */
+		bool seen_self = false;
+		NTSTATUS st = STATUS_NO_SUCH_DEVICE;
+
+		spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+		list_for_each_entry(e, &gb_pnp_props, list) {
+			if (e->is_iface || !e->pdo || !e->data || e->data_size < sizeof(WCHAR))
+				continue;
+			if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
+				continue;
+			if (!seen_self) {
+				if (gb_pnp_utf16_bytes_eq_ascii(e->data, e->data_size, instance_id))
+					seen_self = true;
+				continue;
+			}
+			*req_bytes = e->data_size;
+			if (!out_buf || cap_bytes < e->data_size) {
+				st = STATUS_BUFFER_TOO_SMALL;
+			} else {
+				memcpy(out_buf, e->data, e->data_size);
+				st = STATUS_SUCCESS;
+			}
+			break;
+		}
+		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+		return st;
+	}
+
+	return STATUS_NO_SUCH_DEVICE;
+}
+
+NTSTATUS gb_pnp_get_object_prop_keys(bool is_iface, const char *object_name,
+				     void *out_keys, u32 cap_bytes, u32 *req_bytes)
+{
+	struct gb_pnp_prop_entry *e;
+	PDEVICE_OBJECT pdo = NULL;
+	unsigned long flags;
+	u32 count = 0, need;
+	u8 *dst = out_keys;
+
+	if (!object_name || !object_name[0] || !req_bytes)
+		return STATUS_INVALID_PARAMETER;
+	*req_bytes = 0;
+
+	if (is_iface) {
+		if (!gb_pnp_iface_lookup_meta(object_name, NULL, NULL))
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+	} else {
+		pdo = gb_pnp_find_pdo_by_instance_id(object_name);
+		if (!pdo)
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		bool same = (e->is_iface == is_iface) &&
+			    (is_iface ? gb_pnp_iface_link_eq(e->sym_link, object_name) : (e->pdo == pdo));
+		if (same)
+			count++;
+	}
+	need = count * 20U;
+	*req_bytes = need;
+	if (need > 0 && (!out_keys || cap_bytes < need)) {
+		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		bool same = (e->is_iface == is_iface) &&
+			    (is_iface ? gb_pnp_iface_link_eq(e->sym_link, object_name) : (e->pdo == pdo));
+		if (same && dst) {
+			memcpy(dst, e->prop_key, 20U);
+			dst += 20U;
+		}
+	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
+				const void *prop_key, void *out_data, u32 cap_bytes,
+				u32 *req_bytes, u32 *prop_type)
+{
+	PDEVICE_OBJECT pdo = NULL;
+	bool iface_enabled = false;
+	GUID iface_guid = {};
+	ULONG rsz = 0, ptype = 0;
+	NTSTATUS st;
+
+	if (!object_name || !object_name[0] || !prop_key || !req_bytes || !prop_type)
+		return STATUS_INVALID_PARAMETER;
+	*req_bytes = 0;
+	*prop_type = 0;
+
+	if (is_iface) {
+		if (!gb_pnp_iface_lookup_meta(object_name, &iface_enabled, &iface_guid))
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+	} else {
+		pdo = gb_pnp_find_pdo_by_instance_id(object_name);
+		if (!pdo)
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+
+	st = gb_pnp_prop_get_common(is_iface, pdo, object_name, prop_key,
+				    cap_bytes, out_data, &rsz, &ptype);
+	if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+		*req_bytes = (u32)rsz;
+		*prop_type = (u32)ptype;
+		return st;
+	}
+
+	/* Synthesize standard PnP properties backed by real Ring-0 state if not explicitly set. */
+	if (is_iface && memcmp(prop_key, &gb_fmtid_iface_prop, sizeof(GUID)) == 0) {
+		u32 pid;
+
+		memcpy(&pid, (const u8 *)prop_key + 16, sizeof(pid));
+		if (pid == 3U) { /* DEVPKEY_DeviceInterface_Enabled */
+			s8 val = iface_enabled ? -1 : 0;
+
+			*req_bytes = sizeof(val);
+			*prop_type = 0x11U; /* DEVPROP_TYPE_BOOLEAN */
+			if (!out_data || cap_bytes < sizeof(val))
+				return STATUS_BUFFER_TOO_SMALL;
+			memcpy(out_data, &val, sizeof(val));
+			return STATUS_SUCCESS;
+		}
+		if (pid == 4U) { /* DEVPKEY_DeviceInterface_ClassGuid */
+			*req_bytes = sizeof(GUID);
+			*prop_type = 0x0DU; /* DEVPROP_TYPE_GUID */
+			if (!out_data || cap_bytes < sizeof(GUID))
+				return STATUS_BUFFER_TOO_SMALL;
+			memcpy(out_data, &iface_guid, sizeof(GUID));
+			return STATUS_SUCCESS;
+		}
+	} else if (!is_iface && pdo) {
+		u32 pid;
+
+		memcpy(&pid, (const u8 *)prop_key + 16, sizeof(pid));
+		if (memcmp(prop_key, &gb_fmtid_dev_prop, sizeof(GUID)) == 0) {
+			ULONG io_prop = 0xFFFFFFFFU;
+
+			if (pid == 11U) /* DEVPKEY_Device_Driver */
+				io_prop = 7U;
+			else if (pid == 24U) /* DEVPKEY_Device_EnumeratorName */
+				io_prop = 15U;
+			if (io_prop != 0xFFFFFFFFU) {
+				st = nt_IoGetDeviceProperty(pdo, io_prop, cap_bytes,
+							    out_data, &rsz);
+				*req_bytes = (u32)rsz;
+				*prop_type = 0x12U; /* DEVPROP_TYPE_STRING */
+				return (st == STATUS_OBJECT_NAME_NOT_FOUND) ? STATUS_NOT_FOUND : st;
+			}
+		} else if (memcmp(prop_key, &gb_fmtid_dev_status, sizeof(GUID)) == 0) {
+			if (pid == 2U || pid == 3U) { /* DevNodeStatus / ProblemCode */
+				/* DN_DRIVER_LOADED | DN_STARTED | DN_NT_ENUMERATOR | DN_NT_DRIVER */
+				u32 val = (pid == 2U) ? 0x0180000AU : 0U;
+
+				*req_bytes = sizeof(val);
+				*prop_type = 0x07U; /* DEVPROP_TYPE_UINT32 */
+				if (!out_data || cap_bytes < sizeof(val))
+					return STATUS_BUFFER_TOO_SMALL;
+				memcpy(out_data, &val, sizeof(val));
+				return STATUS_SUCCESS;
+			}
+		}
+	}
+
+	return STATUS_NOT_FOUND;
+}
+
+NTSTATUS gb_pnp_set_object_prop(bool is_iface, const char *object_name,
+				const void *prop_key, u32 prop_type,
+				const void *data, u32 data_size)
+{
+	PDEVICE_OBJECT pdo = NULL;
+
+	if (!object_name || !object_name[0] || !prop_key)
+		return STATUS_INVALID_PARAMETER;
+	if (is_iface) {
+		if (!gb_pnp_iface_lookup_meta(object_name, NULL, NULL))
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+	} else {
+		pdo = gb_pnp_find_pdo_by_instance_id(object_name);
+		if (!pdo)
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	return gb_pnp_prop_set_common(is_iface, pdo, object_name, prop_key, prop_type,
+				      (prop_type == 0U) ? 0U : data_size, data);
+}
+
+static const char *gb_pnp_iface_ref_suffix(const char *sym_link)
+{
+	const char *rbrace;
+
+	if (!sym_link)
+		return "";
+	rbrace = strrchr(sym_link, '}');
+	if (!rbrace || rbrace[1] != '\\')
+		return "";
+	return rbrace + 2;
+}
+
+NTSTATUS gb_pnp_get_iface_alias(const char *sym_link, const GUID *alias_guid,
+				WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes)
+{
+	struct gb_dev_iface_entry *ent;
+	PDEVICE_OBJECT pdo = NULL;
+	const char *want_ref;
+	char match_link[GLASSBONE_MAX_NAME];
+	unsigned long flags;
+	bool src_found = false, alias_found = false;
+	size_t n;
+	u32 need;
+
+	if (!sym_link || !sym_link[0] || !alias_guid || !req_bytes)
+		return STATUS_INVALID_PARAMETER;
+	*req_bytes = 0;
+
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (gb_pnp_iface_link_eq(ent->link, sym_link)) {
+			pdo = ent->pdo;
+			src_found = true;
+			break;
+		}
+	}
+	if (src_found) {
+		want_ref = gb_pnp_iface_ref_suffix(sym_link);
+		list_for_each_entry(ent, &gb_dev_ifaces, list) {
+			if (ent->pdo != pdo)
+				continue;
+			if (memcmp(&ent->guid, alias_guid, sizeof(GUID)) != 0)
+				continue;
+			if (strcasecmp(gb_pnp_iface_ref_suffix(ent->link), want_ref) != 0)
+				continue;
+			strscpy(match_link, ent->link, sizeof(match_link));
+			alias_found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+
+	if (!src_found)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	if (!alias_found)
+		return (NTSTATUS)0xC00002B9L; /* STATUS_NO_INTERFACE */
+
+	n = strlen(match_link);
+	need = (u32)((n + 1) * sizeof(WCHAR));
+	*req_bytes = need;
+	if (!out_buf || cap_bytes < need)
+		return STATUS_BUFFER_TOO_SMALL;
+
+	gb_ascii_to_utf16(match_link, out_buf, n + 1);
+	if (n >= 4 && out_buf[0] == '\\' && out_buf[1] == '?' &&
+	    out_buf[2] == '?' && out_buf[3] == '\\')
+		out_buf[1] = '\\';
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_pnp_get_dev_reg_prop(const char *instance_id, u32 cm_drp,
+				 void *out_data, u32 cap_bytes,
+				 u32 *req_bytes, u32 *reg_type)
+{
+	PDEVICE_OBJECT pdo;
+	u8 pk[20];
+	u32 pid = 0, ptype = 0, rsz = 0;
+	NTSTATUS st;
+
+	if (!instance_id || !instance_id[0] || !req_bytes || !reg_type)
+		return STATUS_INVALID_PARAMETER;
+	*req_bytes = 0;
+	*reg_type = 0;
+
+	pdo = gb_pnp_find_pdo_by_instance_id(instance_id);
+	if (!pdo)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	switch (cm_drp) {
+	case 1U:  pid = 2U;  *reg_type = 1U; break; /* CM_DRP_DEVICEDESC -> REG_SZ */
+	case 2U:  pid = 3U;  *reg_type = 7U; break; /* CM_DRP_HARDWAREID -> REG_MULTI_SZ */
+	case 3U:  pid = 4U;  *reg_type = 7U; break; /* CM_DRP_COMPATIBLEIDS -> REG_MULTI_SZ */
+	case 5U:  pid = 6U;  *reg_type = 1U; break; /* CM_DRP_SERVICE -> REG_SZ */
+	case 8U:  pid = 9U;  *reg_type = 1U; break; /* CM_DRP_CLASS -> REG_SZ */
+	case 9U: { /* CM_DRP_CLASSGUID -> REG_SZ "{xxxxxxxx-...}" */
+		GUID g = {};
+		char g_a[48];
+		WCHAR g_w[48];
+		int n;
+		u32 need;
+
+		memcpy(pk, &gb_fmtid_dev_prop, 16);
+		pid = 10U;
+		memcpy(pk + 16, &pid, 4);
+		st = gb_pnp_get_object_prop(false, instance_id, pk, &g, sizeof(g), &rsz, &ptype);
+		if (!NT_SUCCESS(st) || rsz != sizeof(GUID))
+			return STATUS_NOT_FOUND;
+		snprintf(g_a, sizeof(g_a),
+			 "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+			 g.Data1, g.Data2, g.Data3,
+			 g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+			 g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+		n = gb_ascii_to_utf16(g_a, g_w, ARRAY_SIZE(g_w) - 1);
+		if (n <= 0)
+			return STATUS_NOT_FOUND;
+		g_w[n] = 0;
+		need = (u32)((n + 1) * sizeof(WCHAR));
+		*req_bytes = need;
+		*reg_type = 1U; /* REG_SZ */
+		if (!out_data || cap_bytes < need)
+			return STATUS_BUFFER_TOO_SMALL;
+		memcpy(out_data, g_w, need);
+		return STATUS_SUCCESS;
+	}
+	case 10U: pid = 11U; *reg_type = 1U; break; /* CM_DRP_DRIVER -> REG_SZ */
+	case 12U: pid = 13U; *reg_type = 1U; break; /* CM_DRP_MFG -> REG_SZ */
+	case 13U: pid = 14U; *reg_type = 1U; break; /* CM_DRP_FRIENDLYNAME -> REG_SZ */
+	case 15U: pid = 16U; *reg_type = 1U; break; /* CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME -> REG_SZ */
+	case 23U: pid = 24U; *reg_type = 1U; break; /* CM_DRP_ENUMERATOR_NAME -> REG_SZ */
+	default:
+		return STATUS_NOT_FOUND;
+	}
+
+	memcpy(pk, &gb_fmtid_dev_prop, 16);
+	memcpy(pk + 16, &pid, 4);
+	st = gb_pnp_get_object_prop(false, instance_id, pk, out_data, cap_bytes, req_bytes, &ptype);
+	if (!NT_SUCCESS(st) && st != STATUS_BUFFER_TOO_SMALL)
+		*reg_type = 0;
+	return st;
+}
+
+NTSTATUS gb_pnp_open_user_dev_key(const char *instance_id, u32 cm_flags,
+				  bool create, PHANDLE out_h)
+{
+	PDEVICE_OBJECT pdo;
+	char *path;
+	ULONG key_type;
+	NTSTATUS st;
+
+	if (!instance_id || !instance_id[0] || !out_h)
+		return STATUS_INVALID_PARAMETER;
+	*out_h = NULL;
+
+	pdo = gb_pnp_find_pdo_by_instance_id(instance_id);
+	if (!pdo)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	/* cm_flags low nibble: 1 = Hardware/Device, 2 = Software/Driver */
+	key_type = ((cm_flags & 0x0FU) == 2U) ? 2U : 1U;
+	path = kmalloc(384, GFP_KERNEL);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	gb_pnp_build_dev_reg_path(pdo, instance_id, key_type, path, 384);
+	/* Registered PDOs materialize their volatile Device/Driver key lazily. */
+	(void)create;
+	st = gb_cm_open_or_create_path_ex(path, 0x00000040U, true, out_h);
+	kfree(path);
+	return st;
+}
+
+NTSTATUS gb_pnp_open_user_iface_key(const char *sym_link, bool create, PHANDLE out_h)
+{
+	const char *body, *lbrace, *rbrace, *ref;
+	char *path;
+	size_t guid_len, base_len;
+	NTSTATUS st;
+
+	if (!sym_link || !sym_link[0] || !out_h)
+		return STATUS_INVALID_PARAMETER;
+	*out_h = NULL;
+
+	if (!gb_pnp_iface_lookup_meta(sym_link, NULL, NULL))
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+
+	body = gb_pnp_strip_dos_prefix(sym_link);
+	lbrace = strchr(body, '{');
+	rbrace = lbrace ? strchr(lbrace, '}') : NULL;
+	if (!lbrace || !rbrace || rbrace <= lbrace)
+		return STATUS_OBJECT_NAME_INVALID;
+	guid_len = (size_t)(rbrace - lbrace + 1);
+	base_len = (size_t)(rbrace - body + 1);
+	ref = (rbrace[1] == '\\' && rbrace[2]) ? (rbrace + 2) : "";
+
+	path = kmalloc(512, GFP_KERNEL);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	snprintf(path, 512,
+		 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\%.*s\\##?#%.*s\\#%s\\Device Parameters",
+		 (int)guid_len, lbrace, (int)base_len, body, ref);
+	/* Registered interfaces materialize their volatile Device Parameters key lazily. */
+	(void)create;
+	st = gb_cm_open_or_create_path_ex(path, 0x00000040U, true, out_h);
+	kfree(path);
+	return st;
+}
+
+NTSTATUS gb_pnp_open_user_class_key(bool is_iface_class, const char *guid_str,
+				    bool create, PHANDLE out_h)
+{
+	char *path;
+	NTSTATUS st;
+
+	if (!guid_str || guid_str[0] != '{' || !out_h)
+		return STATUS_INVALID_PARAMETER;
+	*out_h = NULL;
+
+	path = kmalloc(256, GFP_KERNEL);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	snprintf(path, 256,
+		 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\%s\\%s",
+		 is_iface_class ? "DeviceClasses" : "Class", guid_str);
+	st = gb_cm_open_or_create_path_ex(path, 0x00000040U, create, out_h);
+	kfree(path);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_flags,

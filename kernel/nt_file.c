@@ -85,8 +85,20 @@
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 
 #define GB_CMNOTIFY_PATH "\\Device\\DeviceApi\\CMNotify"
+#define GB_IOCTL_DEVAPI_GET_DEV_ID_LIST       0x00470803U
 #define GB_IOCTL_DEVAPI_GET_IFACE_LIST        0x00470807U
 #define GB_IOCTL_DEVAPI_ENUM_CLASSES          0x0047080BU
+#define GB_IOCTL_DEVAPI_GET_OBJ_PROP_KEYS     0x0047080FU
+#define GB_IOCTL_DEVAPI_GET_OBJ_PROP          0x00470813U
+#define GB_IOCTL_DEVAPI_SET_OBJ_PROP          0x00470817U
+#define GB_IOCTL_DEVAPI_GET_REG_PROP          0x0047081BU
+#define GB_IOCTL_DEVAPI_GET_RELATED_DEV       0x00470823U
+#define GB_IOCTL_DEVAPI_GET_IFACE_ALIAS       0x0047083FU
+#define GB_IOCTL_DEVAPI_VALIDATE_DEV_INST     0x00470843U
+#define GB_IOCTL_DEVAPI_OPEN_IFACE_KEY        0x00470853U
+#define GB_IOCTL_DEVAPI_OPEN_DEV_KEY          0x0047085BU
+#define GB_IOCTL_DEVAPI_OPEN_CLASS_KEY        0x00470863U
+#define GB_IOCTL_DEVAPI_OPEN_OBJ_KEY          0x0047086BU
 
 /* 100ns ticks between 1601-01-01 and 1970-01-01 */
 #define GB_EPOCH_DIFF_100NS           116444736000000000ULL
@@ -2778,6 +2790,593 @@ static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const
 	return st;
 }
 
+static NTSTATUS gb_cmapi_read_user_str(u64 user_ptr, u32 byte_len,
+				       char *out, size_t cap, bool optional)
+{
+	WCHAR *wbuf;
+	size_t wchars, i, pos = 0;
+
+	if (!out || cap == 0)
+		return STATUS_INVALID_PARAMETER;
+	out[0] = '\0';
+
+	if (!user_ptr && byte_len == 0)
+		return optional ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+	if (!user_ptr || byte_len < sizeof(WCHAR) || byte_len > 2048U)
+		return STATUS_INVALID_PARAMETER;
+	if (user_ptr & 1ULL)
+		return (NTSTATUS)0x80000002L; /* STATUS_DATATYPE_MISALIGNMENT */
+
+	wbuf = kmalloc(byte_len + sizeof(WCHAR), GFP_KERNEL);
+	if (!wbuf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (copy_from_user(wbuf, u64_to_user_ptr(user_ptr), byte_len)) {
+		kfree(wbuf);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	wchars = byte_len / sizeof(WCHAR);
+	for (i = 0; i < wchars && wbuf[i] != 0 && pos + 1 < cap; i++)
+		out[pos++] = (wbuf[i] < 0x80U) ? (char)wbuf[i] : '?';
+	out[pos] = '\0';
+	kfree(wbuf);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_cmapi_reply_data(u64 out_ptr, u32 out_len, u32 hdr_cb_size,
+				    NTSTATUS inner_st, u32 data_bytes, u32 extra_u32,
+				    const void *payload, bool exact_info, u64 *out_info)
+{
+	u8 __user *dest = u64_to_user_ptr(out_ptr);
+	u32 hdr[5];
+	u32 avail;
+
+	if (!out_ptr || out_len < 0x14U)
+		return STATUS_INVALID_PARAMETER;
+	avail = out_len - 0x10U;
+
+	memset(hdr, 0, sizeof(hdr));
+	hdr[0] = hdr_cb_size ? hdr_cb_size : out_len;
+	hdr[1] = (u32)inner_st;
+	hdr[2] = data_bytes;
+	hdr[3] = extra_u32;
+
+	if (!NT_SUCCESS(inner_st)) {
+		if (copy_to_user(dest, hdr, sizeof(hdr)))
+			return STATUS_ACCESS_VIOLATION;
+		*out_info = sizeof(hdr);
+		return STATUS_SUCCESS;
+	}
+	if (data_bytes > avail) {
+		hdr[1] = (u32)STATUS_BUFFER_TOO_SMALL;
+		if (copy_to_user(dest, hdr, sizeof(hdr)))
+			return STATUS_ACCESS_VIOLATION;
+		*out_info = sizeof(hdr);
+		return STATUS_SUCCESS;
+	}
+	if (!access_ok(dest, max_t(u32, exact_info ? (0x10U + data_bytes) : 0x14U,
+				   0x10U + data_bytes)) ||
+	    copy_to_user(dest, hdr, 0x10U))
+		return STATUS_ACCESS_VIOLATION;
+	if (data_bytes > 0 && payload && copy_to_user(dest + 0x10U, payload, data_bytes))
+		return STATUS_ACCESS_VIOLATION;
+	if (!exact_info && data_bytes < 4U) {
+		static const u8 zpad[4] = { 0, 0, 0, 0 };
+
+		if (copy_to_user(dest + 0x10U + data_bytes, zpad, 4U - data_bytes))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	*out_info = exact_info ? (0x10U + data_bytes) : max_t(u32, 0x14U, 0x10U + data_bytes);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_cmapi_reply_status(u64 out_ptr, u32 out_len, NTSTATUS inner_st, u64 *out_info)
+{
+	u32 hdr[2];
+
+	if (!out_ptr || out_len < sizeof(hdr))
+		return STATUS_INVALID_PARAMETER;
+	hdr[0] = sizeof(hdr);
+	hdr[1] = (u32)inner_st;
+	if (copy_to_user(u64_to_user_ptr(out_ptr), hdr, sizeof(hdr)))
+		return STATUS_ACCESS_VIOLATION;
+	*out_info = sizeof(hdr);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_cmapi_reply_handle(u64 out_ptr, u32 out_len, NTSTATUS inner_st,
+				      HANDLE h, u64 *out_info)
+{
+	struct {
+		u32 cb_size;
+		u32 status;
+		u64 handle;
+	} rep;
+
+	if (!out_ptr || out_len < sizeof(rep)) {
+		if (NT_SUCCESS(inner_st) && h)
+			gb_ob_close_handle(h);
+		return STATUS_INVALID_PARAMETER;
+	}
+	rep.cb_size = sizeof(rep);
+	rep.status = (u32)inner_st;
+	rep.handle = NT_SUCCESS(inner_st) ? (u64)(uintptr_t)h : 0ULL;
+	if (copy_to_user(u64_to_user_ptr(out_ptr), &rep, sizeof(rep))) {
+		if (NT_SUCCESS(inner_st) && h)
+			gb_ob_close_handle(h);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	*out_info = sizeof(rep);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_file_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
+				    u64 out_ptr, u32 out_len, u64 *out_info)
+{
+	NTSTATUS st;
+
+	switch (ioctl_code) {
+	case GB_IOCTL_DEVAPI_GET_DEV_ID_LIST: {
+		u8 req[0x18];
+		char *filter_a;
+		WCHAR *list_w = NULL;
+		size_t list_bytes = 0;
+		u32 flags_in, flen, out_hdr_sz;
+		u64 fptr;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		flags_in = *(const u32 *)(req + 0x04);
+		fptr = *(const u64 *)(req + 0x08);
+		flen = *(const u32 *)(req + 0x10);
+		out_hdr_sz = *(const u32 *)(req + 0x14);
+
+		filter_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!filter_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(fptr, flen, filter_a, GLASSBONE_MAX_NAME, true);
+		if (!NT_SUCCESS(st)) {
+			kfree(filter_a);
+			return st;
+		}
+		st = gb_pnp_query_device_ids_utf16(filter_a[0] ? filter_a : NULL, flags_in,
+						   &list_w, &list_bytes);
+		kfree(filter_a);
+		if (!NT_SUCCESS(st))
+			return st;
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+					 STATUS_SUCCESS, (u32)list_bytes, 0U, list_w,
+					 false, out_info);
+		kfree(list_w);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_GET_IFACE_LIST: {
+		u8 req[0x28];
+		u32 req_flags, inst_len, out_hdr_sz;
+		u64 inst_ptr;
+		GUID guid;
+		char *inst_a = NULL;
+		WCHAR *list_w = NULL;
+		size_t list_bytes = 0;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		req_flags = *(const u32 *)(req + 0x04);
+		memcpy(&guid, req + 0x08, sizeof(guid));
+		inst_ptr = *(const u64 *)(req + 0x18);
+		inst_len = *(const u32 *)(req + 0x20);
+		out_hdr_sz = *(const u32 *)(req + 0x24);
+
+		if (inst_ptr || inst_len) {
+			inst_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+			if (!inst_a)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			st = gb_cmapi_read_user_str(inst_ptr, inst_len, inst_a,
+						    GLASSBONE_MAX_NAME, false);
+			if (!NT_SUCCESS(st)) {
+				kfree(inst_a);
+				return st;
+			}
+		}
+		st = gb_pnp_query_device_interfaces_utf16_filtered(
+			&guid, (inst_a && inst_a[0]) ? inst_a : NULL,
+			(req_flags & 0x10000U) != 0, &list_w, &list_bytes);
+		kfree(inst_a);
+		if (!NT_SUCCESS(st))
+			return st;
+		/* Keep exact_info=true and hdr[0]=out_len when caller omits out_hdr_sz. */
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0U,
+					 STATUS_SUCCESS, (u32)list_bytes, 0U, list_w,
+					 true, out_info);
+		kfree(list_w);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_GET_OBJ_PROP_KEYS: {
+		u8 req[0x28];
+		u32 obj_type, name_len, out_hdr_sz, cap, req_bytes = 0;
+		u64 name_ptr;
+		char *name_a;
+		u8 *kbuf;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		out_hdr_sz = *(const u32 *)(req + 0x20);
+		if (obj_type != 1U && obj_type != 4U)
+			return gb_cmapi_reply_data(out_ptr, out_len,
+						   (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+						   STATUS_OBJECT_NAME_NOT_FOUND, 0U, 0U,
+						   NULL, false, out_info);
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, false);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		cap = min_t(u32, out_len - 0x10U, 65536U);
+		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
+		if (cap && !kbuf) {
+			kfree(name_a);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		inner = gb_pnp_get_object_prop_keys(obj_type == 4U, name_a,
+						    kbuf, cap, &req_bytes);
+		kfree(name_a);
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+					 inner, req_bytes, 0U, kbuf, false, out_info);
+		kfree(kbuf);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_GET_OBJ_PROP: {
+		u8 req[0x48];
+		u32 obj_type, name_len, out_hdr_sz, cap, req_bytes = 0, prop_type = 0;
+		u64 name_ptr;
+		char *name_a;
+		u8 *kbuf;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		out_hdr_sz = *(const u32 *)(req + 0x44);
+		if (obj_type != 1U && obj_type != 4U)
+			return gb_cmapi_reply_data(out_ptr, out_len,
+						   (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+						   STATUS_OBJECT_NAME_NOT_FOUND, 0U, 0U,
+						   NULL, false, out_info);
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, false);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		cap = min_t(u32, out_len - 0x10U, 65536U);
+		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
+		if (cap && !kbuf) {
+			kfree(name_a);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		inner = gb_pnp_get_object_prop(obj_type == 4U, name_a, req + 0x1C,
+					       kbuf, cap, &req_bytes, &prop_type);
+		kfree(name_a);
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+					 inner, req_bytes, prop_type, kbuf, false, out_info);
+		kfree(kbuf);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_SET_OBJ_PROP: {
+		u8 req[0x48];
+		u32 obj_type, name_len, prop_type, data_size;
+		u64 name_ptr, data_ptr;
+		char *name_a;
+		void *kdata = NULL;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 8U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		prop_type = *(const u32 *)(req + 0x30);
+		data_ptr = *(const u64 *)(req + 0x38);
+		data_size = *(const u32 *)(req + 0x40);
+		if (obj_type != 1U && obj_type != 4U)
+			return gb_cmapi_reply_status(out_ptr, out_len,
+						     STATUS_OBJECT_NAME_NOT_FOUND, out_info);
+		if (data_size > 65536U || (data_size > 0 && !data_ptr))
+			return STATUS_INVALID_PARAMETER;
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, false);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		if (data_size > 0) {
+			kdata = kmalloc(data_size, GFP_KERNEL);
+			if (!kdata) {
+				kfree(name_a);
+				return STATUS_INSUFFICIENT_RESOURCES;
+			}
+			if (copy_from_user(kdata, u64_to_user_ptr(data_ptr), data_size)) {
+				kfree(kdata);
+				kfree(name_a);
+				return STATUS_ACCESS_VIOLATION;
+			}
+		}
+		inner = gb_pnp_set_object_prop(obj_type == 4U, name_a, req + 0x1C,
+					       prop_type, kdata, data_size);
+		kfree(kdata);
+		kfree(name_a);
+		return gb_cmapi_reply_status(out_ptr, out_len, inner, out_info);
+	}
+	case GB_IOCTL_DEVAPI_GET_REG_PROP: {
+		u8 req[0x38];
+		u32 obj_type, name_len, prop_id, out_hdr_sz, cap, req_bytes = 0, reg_type = 0;
+		u64 name_ptr;
+		char *name_a;
+		u8 *kbuf;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		prop_id = *(const u32 *)(req + 0x1C);
+		out_hdr_sz = *(const u32 *)(req + 0x34);
+		if (obj_type != 1U)
+			return gb_cmapi_reply_data(out_ptr, out_len,
+						   (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+						   STATUS_OBJECT_NAME_NOT_FOUND, 0U, 0U,
+						   NULL, false, out_info);
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, false);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		cap = min_t(u32, out_len - 0x10U, 65536U);
+		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
+		if (cap && !kbuf) {
+			kfree(name_a);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		inner = gb_pnp_get_dev_reg_prop(name_a, prop_id, kbuf, cap,
+						&req_bytes, &reg_type);
+		kfree(name_a);
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+					 inner, req_bytes, reg_type, kbuf, false, out_info);
+		kfree(kbuf);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_GET_RELATED_DEV: {
+		u8 req[0x28];
+		u32 obj_type, name_len, relation, out_hdr_sz, cap, req_bytes = 0;
+		u64 name_ptr;
+		char *name_a;
+		WCHAR *kbuf;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		relation = *(const u32 *)(req + 0x1C);
+		out_hdr_sz = *(const u32 *)(req + 0x20);
+		if (obj_type != 1U)
+			return gb_cmapi_reply_data(out_ptr, out_len,
+						   (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+						   STATUS_INVALID_PARAMETER, 0U, 0U,
+						   NULL, false, out_info);
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, true);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		cap = min_t(u32, out_len - 0x10U, 2048U);
+		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
+		if (cap && !kbuf) {
+			kfree(name_a);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		inner = gb_pnp_get_related_dev_instance(name_a, relation, kbuf, cap, &req_bytes);
+		kfree(name_a);
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+					 inner, req_bytes, 0U, kbuf, false, out_info);
+		kfree(kbuf);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_GET_IFACE_ALIAS: {
+		u8 req[0x28];
+		GUID alias_guid;
+		u64 link_ptr;
+		u32 link_len, out_hdr_sz, cap, req_bytes = 0;
+		char *link_a;
+		WCHAR *kbuf;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		memcpy(&alias_guid, req + 0x08, sizeof(alias_guid));
+		link_ptr = *(const u64 *)(req + 0x18);
+		link_len = *(const u32 *)(req + 0x20);
+		out_hdr_sz = *(const u32 *)(req + 0x24);
+
+		link_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!link_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(link_ptr, link_len, link_a,
+					    GLASSBONE_MAX_NAME, false);
+		if (!NT_SUCCESS(st)) {
+			kfree(link_a);
+			return st;
+		}
+		cap = min_t(u32, out_len - 0x10U, 2048U);
+		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
+		if (cap && !kbuf) {
+			kfree(link_a);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+		inner = gb_pnp_get_iface_alias(link_a, &alias_guid, kbuf, cap, &req_bytes);
+		kfree(link_a);
+		st = gb_cmapi_reply_data(out_ptr, out_len,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
+					 inner, req_bytes, 0U, kbuf, false, out_info);
+		kfree(kbuf);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_VALIDATE_DEV_INST: {
+		u8 req[0x28];
+		u32 obj_type, name_len;
+		u64 name_ptr;
+		char *name_a;
+		bool exists;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 8U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		if (obj_type != 1U)
+			return gb_cmapi_reply_status(out_ptr, out_len,
+						     STATUS_INVALID_PARAMETER, out_info);
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, true);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		exists = gb_pnp_validate_dev_instance(name_a);
+		kfree(name_a);
+		return gb_cmapi_reply_status(out_ptr, out_len,
+					     exists ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND,
+					     out_info);
+	}
+	case GB_IOCTL_DEVAPI_OPEN_IFACE_KEY:
+	case GB_IOCTL_DEVAPI_OPEN_DEV_KEY:
+	case GB_IOCTL_DEVAPI_OPEN_CLASS_KEY:
+	case GB_IOCTL_DEVAPI_OPEN_OBJ_KEY: {
+		u8 req[0x30];
+		u32 cm_flags, obj_type, name_len, disp;
+		u64 name_ptr;
+		char *name_a;
+		HANDLE reg_h = NULL;
+		NTSTATUS inner;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		cm_flags = *(const u32 *)(req + 0x04);
+		obj_type = *(const u32 *)(req + 0x08);
+		name_ptr = *(const u64 *)(req + 0x10);
+		name_len = *(const u32 *)(req + 0x18);
+		disp = *(const u32 *)(req + 0x20);
+
+		name_a = kmalloc(GLASSBONE_MAX_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(name_ptr, name_len, name_a,
+					    GLASSBONE_MAX_NAME, false);
+		if (!NT_SUCCESS(st)) {
+			kfree(name_a);
+			return st;
+		}
+		if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_IFACE_KEY && obj_type == 4U)
+			inner = gb_pnp_open_user_iface_key(name_a, disp == 0U, &reg_h);
+		else if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_DEV_KEY && obj_type == 1U)
+			inner = gb_pnp_open_user_dev_key(name_a, cm_flags, disp == 0U, &reg_h);
+		else if ((ioctl_code == GB_IOCTL_DEVAPI_OPEN_CLASS_KEY ||
+			  ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY) &&
+			 (obj_type == 2U || obj_type == 3U))
+			inner = gb_pnp_open_user_class_key(obj_type == 3U, name_a,
+							   disp == 0U, &reg_h);
+		else if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY && obj_type == 4U)
+			inner = gb_pnp_open_user_iface_key(name_a, disp == 0U, &reg_h);
+		else
+			inner = STATUS_INVALID_PARAMETER;
+		kfree(name_a);
+		return gb_cmapi_reply_handle(out_ptr, out_len, inner, reg_h, out_info);
+	}
+	default:
+		if (out_ptr && out_len >= 8U) {
+			u32 hdr[2];
+			u32 zero_len = min_t(u32, out_len, 4096U);
+			u8 *kout = kzalloc(zero_len, GFP_KERNEL);
+
+			if (!kout)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			hdr[0] = out_len;
+			hdr[1] = (ioctl_code == GB_IOCTL_DEVAPI_ENUM_CLASSES)
+				 ? (u32)GB_STATUS_NO_MORE_ENTRIES
+				 : (u32)GB_STATUS_NOT_FOUND;
+			memcpy(kout, hdr, sizeof(hdr));
+			if (copy_to_user(u64_to_user_ptr(out_ptr), kout, zero_len)) {
+				kfree(kout);
+				return STATUS_ACCESS_VIOLATION;
+			}
+			kfree(kout);
+			*out_info = out_len;
+			return STATUS_SUCCESS;
+		}
+		return GB_STATUS_NO_MORE_ENTRIES;
+	}
+}
+
 /*
  * NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
  *                       IoControlCode, InputBuffer, InputBufferLength,
@@ -2817,78 +3416,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	if (f->audio) {
 		st = gb_audio_ioctl(f->audio, grant, a, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
-		if (ioctl_code == GB_IOCTL_DEVAPI_GET_IFACE_LIST &&
-		    in_ptr && in_len >= 0x28U && out_ptr && out_len >= 0x14U) {
-			u8 req[0x28];
-			u32 req_flags;
-			GUID guid;
-			WCHAR *list_w = NULL;
-			size_t list_bytes = 0;
-
-			if (copy_from_user(req, (const void __user *)(uintptr_t)in_ptr,
-					   sizeof(req))) {
-				st = STATUS_ACCESS_VIOLATION;
-			} else {
-				req_flags = *(const u32 *)(req + 4);
-				memcpy(&guid, req + 8, sizeof(guid));
-				st = gb_pnp_query_device_interfaces_utf16(
-					&guid, (req_flags & 0x10000U) != 0,
-					&list_w, &list_bytes);
-				if (NT_SUCCESS(st)) {
-					u8 __user *dest = u64_to_user_ptr(out_ptr);
-					u32 avail = out_len - 0x10U;
-					u32 hdr[5];
-
-					memset(hdr, 0, sizeof(hdr));
-					hdr[0] = out_len;
-					hdr[2] = (u32)list_bytes;
-					if (list_bytes > avail) {
-						hdr[1] = (u32)STATUS_BUFFER_TOO_SMALL;
-						if (copy_to_user((void __user *)(uintptr_t)out_ptr,
-								 hdr, sizeof(hdr))) {
-							st = STATUS_ACCESS_VIOLATION;
-						} else {
-							info = sizeof(hdr);
-							st = STATUS_SUCCESS;
-						}
-					} else {
-						/* Only write the actual header and MULTI_SZ. The
-						 * caller's spare capacity is not part of this reply. */
-						if (!access_ok(dest, 0x10U + list_bytes) ||
-						    copy_to_user(dest, hdr, 0x10U) ||
-						    copy_to_user(dest + 0x10U, list_w, list_bytes))
-							st = STATUS_ACCESS_VIOLATION;
-						else
-							info = 0x10U + list_bytes;
-					}
-					kfree(list_w);
-				}
-			}
-		} else if (out_ptr && out_len >= 8U) {
-			u32 hdr[2];
-			u8 *kout = kzalloc(min_t(u32, out_len, 4096U), GFP_KERNEL);
-
-			hdr[0] = out_len;
-			hdr[1] = (ioctl_code == GB_IOCTL_DEVAPI_ENUM_CLASSES)
-				 ? (u32)GB_STATUS_NO_MORE_ENTRIES
-				 : (u32)GB_STATUS_NOT_FOUND;
-			if (kout) {
-				u32 zero_len = min_t(u32, out_len, 4096U);
-
-				memcpy(kout, hdr, sizeof(hdr));
-				if (copy_to_user((void __user *)(uintptr_t)out_ptr, kout, zero_len))
-					st = STATUS_ACCESS_VIOLATION;
-				else {
-					info = out_len;
-					st = STATUS_SUCCESS;
-				}
-				kfree(kout);
-			} else {
-				st = STATUS_INSUFFICIENT_RESOURCES;
-			}
-		} else {
-			st = GB_STATUS_NO_MORE_ENTRIES;
-		}
+		st = gb_file_cmapi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else {
 		st = GB_STATUS_INVALID_DEV_REQ;
 	}
