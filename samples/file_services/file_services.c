@@ -1372,6 +1372,26 @@ int main(void)
 			      *(int64_t *)(out_buf + 24) > 0,
 			      "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS returns 1 extent with positive length");
 
+			/* IOCTL_DISK_GET_PARTITION_INFO_EX (144B GPT PARTITION_INFORMATION_EX) */
+			{
+				_Alignas(8) uint8_t pinfo[144];
+
+				memset(pinfo, 0, sizeof(pinfo));
+				memset(&io, 0, sizeof(io));
+				args[5] = 0x00070048U; /* IOCTL_DISK_GET_PARTITION_INFO_EX */
+				args[6] = 0;
+				args[7] = 0;
+				args[8] = (uintptr_t)pinfo;
+				args[9] = sizeof(pinfo);
+				st = svc_call(s_ioctl, args);
+				check(st == STATUS_SUCCESS && io.info == 144U &&
+				      *(uint32_t *)(pinfo + 0x00) == 1U && /* PARTITION_STYLE_GPT */
+				      *(int64_t *)(pinfo + 0x08) == 0x00100000LL &&
+				      *(int64_t *)(pinfo + 0x10) > 0 &&
+				      *(uint32_t *)(pinfo + 0x18) == 1U, /* PartitionNumber */
+				      "IOCTL_DISK_GET_PARTITION_INFO_EX returns 144B GPT info on \\??\\C:");
+			}
+
 			close_handle(vh);
 			vh = 0;
 		}
@@ -1442,6 +1462,169 @@ int main(void)
 		check(st == STATUS_SUCCESS && vh != 0,
 		      "NtCreateFile('\\??\\C:\\', FILE_DIRECTORY_FILE) opens root directory");
 		if (vh) {
+			close_handle(vh);
+			vh = 0;
+		}
+
+		/* 10e. \??\PhysicalDrive0 physical disk device open & storage IOCTLs */
+		make_ustr(&path_us, path_w, "\\??\\PhysicalDrive0");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && vh != 0 && io.info == 1,
+		      "NtCreateFile('\\??\\PhysicalDrive0', FILE_NON_DIRECTORY_FILE) opens physical disk");
+		if (vh) {
+			uint32_t query[3] = { 7U /* StorageDeviceSeekPenaltyProperty */, 0U, 0U };
+			uint32_t dev_num[3] = { 0, 0, 99U };
+			_Alignas(8) uint8_t out_buf[128];
+
+			/* StorageDeviceSeekPenaltyProperty */
+			memset(out_buf, 0xa5, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = vh;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x002D1400U; /* IOCTL_STORAGE_QUERY_PROPERTY */
+			args[6] = (uintptr_t)query;
+			args[7] = sizeof(query);
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 12U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 12U && out_buf[8] == 0U,
+			      "PhysicalDrive0 StorageDeviceSeekPenaltyProperty returns SSD");
+
+			/* StorageDeviceProperty */
+			query[0] = 0U;
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[9] = sizeof(out_buf);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info >= 40U &&
+			      *(uint32_t *)(out_buf + 0) == 40U &&
+			      *(uint32_t *)(out_buf + 28) == 0x11U, /* BusTypeNvme */
+			      "PhysicalDrive0 StorageDeviceProperty returns NVMe descriptor");
+
+			/* IOCTL_STORAGE_GET_DEVICE_NUMBER -> Disk 0, Partition 0 */
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x002D1080U;
+			args[6] = 0;
+			args[7] = 0;
+			args[8] = (uintptr_t)dev_num;
+			args[9] = sizeof(dev_num);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == sizeof(dev_num) &&
+			      dev_num[0] == 7U && dev_num[1] == 0U && dev_num[2] == 0U,
+			      "PhysicalDrive0 IOCTL_STORAGE_GET_DEVICE_NUMBER reports Disk=0 Partition=0");
+
+			/* IOCTL_DISK_GET_DRIVE_GEOMETRY_EX */
+			memset(out_buf, 0, sizeof(out_buf));
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x000700A0U;
+			args[8] = (uintptr_t)out_buf;
+			args[9] = 40U;
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info >= 32U &&
+			      *(uint32_t *)(out_buf + 0x14) == 512U &&
+			      *(int64_t *)(out_buf + 0x18) > 0,
+			      "PhysicalDrive0 IOCTL_DISK_GET_DRIVE_GEOMETRY_EX returns 512B sectors and size");
+
+			close_handle(vh);
+			vh = 0;
+		}
+
+		/* 10f. \Device\Harddisk0\DR0 raw disk device open & IOCTLs */
+		make_ustr(&path_us, path_w, "\\Device\\Harddisk0\\DR0");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && vh != 0,
+		      "NtCreateFile('\\Device\\Harddisk0\\DR0', FILE_NON_DIRECTORY_FILE) opens raw disk");
+		if (vh) {
+			uint32_t dev_num[3] = { 0, 99U, 99U };
+			_Alignas(8) uint8_t geom[40];
+
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = vh;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x002D1080U;
+			args[8] = (uintptr_t)dev_num;
+			args[9] = sizeof(dev_num);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == sizeof(dev_num) &&
+			      dev_num[0] == 7U && dev_num[1] == 0U && dev_num[2] == 0U,
+			      "Harddisk0\\DR0 IOCTL_STORAGE_GET_DEVICE_NUMBER reports Disk=0 Partition=0");
+
+			memset(geom, 0, sizeof(geom));
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x000700A0U;
+			args[8] = (uintptr_t)geom;
+			args[9] = sizeof(geom);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info >= 32U &&
+			      *(int64_t *)(geom + 0x18) > 0,
+			      "Harddisk0\\DR0 IOCTL_DISK_GET_DRIVE_GEOMETRY_EX returns positive size");
+
+			close_handle(vh);
+			vh = 0;
+		}
+
+		/* 10g. \Device\Harddisk0\Partition1 reports Partition=1 and GPT partition info */
+		make_ustr(&path_us, path_w, "\\Device\\Harddisk0\\Partition1");
+		memset(&io, 0, sizeof(io));
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&vh;
+		args[1] = 0x00100080U;
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[6] = 3;
+		args[7] = FILE_OPEN;
+		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
+		st = svc_call(s_create, args);
+		check(st == STATUS_SUCCESS && vh != 0,
+		      "NtCreateFile('\\Device\\Harddisk0\\Partition1', FILE_NON_DIRECTORY_FILE) opens partition");
+		if (vh) {
+			uint32_t dev_num[3] = { 0, 99U, 0 };
+			_Alignas(8) uint8_t pinfo[144];
+
+			memset(&io, 0, sizeof(io));
+			memset(args, 0, sizeof(args));
+			args[0] = vh;
+			args[4] = (uintptr_t)&io;
+			args[5] = 0x002D1080U;
+			args[8] = (uintptr_t)dev_num;
+			args[9] = sizeof(dev_num);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == sizeof(dev_num) &&
+			      dev_num[0] == 7U && dev_num[1] == 0U && dev_num[2] == 1U,
+			      "Harddisk0\\Partition1 IOCTL_STORAGE_GET_DEVICE_NUMBER reports Disk=0 Partition=1");
+
+			memset(pinfo, 0, sizeof(pinfo));
+			memset(&io, 0, sizeof(io));
+			args[5] = 0x00070048U;
+			args[8] = (uintptr_t)pinfo;
+			args[9] = sizeof(pinfo);
+			st = svc_call(s_ioctl, args);
+			check(st == STATUS_SUCCESS && io.info == 144U &&
+			      *(uint32_t *)(pinfo + 0x00) == 1U &&
+			      *(uint32_t *)(pinfo + 0x18) == 1U &&
+			      *(int64_t *)(pinfo + 0x10) > 0,
+			      "Harddisk0\\Partition1 IOCTL_DISK_GET_PARTITION_INFO_EX succeeds");
+
 			close_handle(vh);
 			vh = 0;
 		}
