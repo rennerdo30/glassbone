@@ -1908,40 +1908,82 @@ struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
 	return &obj->attrs;
 }
 
-/* The Windows clients that load legacy extensions read the process policy
- * with ProcessMitigationPolicy. Both Nt and driver Zw queries must see the
- * same value. The flag can only transition to the more restrictive state.
+/* Windows processes query and tighten these process mitigation policies with
+ * ProcessMitigationPolicy (52). Both Nt and driver Zw queries read the same
+ * per-process state. Enabled restriction bits are monotonic and cannot be
+ * cleared once set.
  */
 #define GB_EXTENSION_POINT_DISABLE_POLICY 6U
+#define GB_SIGNATURE_POLICY               8U
+#define GB_IMAGE_LOAD_POLICY              9U
+
+#define GB_EXTENSION_POINT_VALID_MASK     0x01U
+#define GB_SIGNATURE_POLICY_VALID_MASK    0x1FU
+#define GB_IMAGE_LOAD_POLICY_VALID_MASK   0x1FU
+
+static u32 *gb_ps_mitigation_slot(struct gb_ps_proc_attrs *attrs, u32 policy,
+				  u32 *valid_mask)
+{
+	switch (policy) {
+	case GB_EXTENSION_POINT_DISABLE_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_EXTENSION_POINT_VALID_MASK;
+		return &attrs->extension_points_disabled;
+	case GB_SIGNATURE_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_SIGNATURE_POLICY_VALID_MASK;
+		return &attrs->signature_policy;
+	case GB_IMAGE_LOAD_POLICY:
+		if (valid_mask)
+			*valid_mask = GB_IMAGE_LOAD_POLICY_VALID_MASK;
+		return &attrs->image_load_policy;
+	default:
+		return NULL;
+	}
+}
 
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags)
 {
 	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+	u32 *slot;
 
 	if (!attrs || !flags)
 		return STATUS_INVALID_PARAMETER;
-	if (policy != GB_EXTENSION_POINT_DISABLE_POLICY)
+	slot = gb_ps_mitigation_slot(attrs, policy, NULL);
+	if (!slot)
 		return STATUS_NOT_SUPPORTED;
-	*flags = READ_ONCE(attrs->extension_points_disabled);
+	*flags = READ_ONCE(*slot);
 	return STATUS_SUCCESS;
 }
 
 NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags)
 {
 	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+	unsigned long irq_flags;
+	u32 valid_mask = 0;
+	u32 *slot, old;
+	NTSTATUS st = STATUS_SUCCESS;
 
 	if (!attrs || process != gb_ps_thread_process(gb_ps_current_thread()) ||
 	    process == gb_ps_system_process())
 		return STATUS_ACCESS_DENIED;
-	if (policy != GB_EXTENSION_POINT_DISABLE_POLICY)
+	slot = gb_ps_mitigation_slot(attrs, policy, &valid_mask);
+	if (!slot)
 		return STATUS_NOT_SUPPORTED;
-	if (flags & ~1U)
+	if (flags & ~valid_mask)
 		return STATUS_INVALID_PARAMETER;
-	if (flags)
-		WRITE_ONCE(attrs->extension_points_disabled, 1);
-	else if (READ_ONCE(attrs->extension_points_disabled))
-		return STATUS_ACCESS_DENIED;
-	return STATUS_SUCCESS;
+	if ((policy == GB_SIGNATURE_POLICY || policy == GB_IMAGE_LOAD_POLICY) &&
+	    (((flags & 0x09U) == 0x09U) || ((flags & 0x12U) == 0x12U)))
+		return STATUS_INVALID_PARAMETER;
+
+	spin_lock_irqsave(&gb_ps_lock, irq_flags);
+	old = *slot;
+	if (old & ~flags)
+		st = STATUS_ACCESS_DENIED;
+	else
+		WRITE_ONCE(*slot, flags);
+	spin_unlock_irqrestore(&gb_ps_lock, irq_flags);
+	return st;
 }
 
 size_t gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap)

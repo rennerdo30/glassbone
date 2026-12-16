@@ -48,6 +48,7 @@
 #define STATUS_PARTIAL_COPY     ((int32_t)0x8000000D)
 #define STATUS_PROCESS_IS_TERMINATING ((int32_t)0xC000010A)
 #define STATUS_NO_TOKEN         ((int32_t)0xC000007C)
+#define STATUS_NOT_SUPPORTED    ((int32_t)0xC00000BB)
 #define STATUS_PORT_NOT_SET     ((int32_t)0xC0000353)
 
 #define CURRENT_PROCESS         ((uint64_t)-1LL)
@@ -259,9 +260,96 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 &&
 		      data[1] == 1, "policy is sticky across handles");
 		data[0] = UINT32_MAX;
-		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) < 0 &&
-		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) < 0,
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED &&
+		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED,
 		      "unsupported policies never report success");
+
+		/* ProcessDynamicCodePolicy (2) stays honestly unsupported */
+		data[0] = 2;
+		data[1] = 1;
+		CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED &&
+		      svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == STATUS_NOT_SUPPORTED,
+		      "ProcessDynamicCodePolicy returns STATUS_NOT_SUPPORTED");
+
+		/* ProcessSignaturePolicy (8) and ProcessImageLoadPolicy (9) */
+		{
+			static const uint32_t policies[2] = { 8U, 9U };
+			size_t i;
+
+			for (i = 0; i < 2; i++) {
+				uint32_t pol = policies[i];
+
+				data[0] = pol;
+				data[1] = 0xaa55U;
+				len = 0;
+				CHECK(svc_call(query, read, 52, (uintptr_t)data, 8,
+					       (uintptr_t)&len, 0) == 0 &&
+				      len == 8 && data[0] == pol && data[1] == 0,
+				      "signature/image-load policy starts clear");
+				CHECK(svc_call(query, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_ACCESS_DENIED &&
+				      svc_call(set, read, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_ACCESS_DENIED,
+				      "signature/image-load policy enforces query/set access");
+
+				/* Reserved bits & mutually-exclusive enforce+audit pairs */
+				data[1] = 0x20U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_INVALID_PARAMETER,
+				      "signature/image-load policy rejects reserved bit 0x20");
+				data[1] = 0x80000000U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_INVALID_PARAMETER,
+				      "signature/image-load policy rejects high reserved bit");
+				data[1] = 0x09U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_INVALID_PARAMETER,
+				      "signature/image-load policy rejects enforce+audit pair 0x09");
+				data[1] = 0x12U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_INVALID_PARAMETER,
+				      "signature/image-load policy rejects enforce+audit pair 0x12");
+				data[1] = 0x1FU;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_INVALID_PARAMETER,
+				      "signature/image-load policy rejects combined enforce+audit 0x1f");
+
+				/* Set bit 0 (MicrosoftSignedOnly / NoRemoteImages) and verify round-trip */
+				data[1] = 0x01U;
+				CHECK(svc_call(set, CURRENT_PROCESS, 52, (uintptr_t)data, 8, 0, 0) == 0,
+				      "signature/image-load policy sets bit 0");
+				data[1] = 0;
+				len = 0;
+				CHECK(svc_call(query, read, 52, (uintptr_t)data, 8,
+					       (uintptr_t)&len, 0) == 0 &&
+				      len == 8 && data[0] == pol && data[1] == 0x01U,
+				      "signature/image-load policy query reflects bit 0");
+
+				/* Monotonic tightening: clearing or dropping bit 0 fails */
+				data[1] = 0x00U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_ACCESS_DENIED,
+				      "signature/image-load policy refuses clearing to 0");
+				data[1] = 0x04U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_ACCESS_DENIED,
+				      "signature/image-load policy refuses dropping bit 0 when setting bit 2");
+
+				/* Tightening 0x01 -> 0x05 succeeds; subsequent downgrade 0x05 -> 0x01 fails */
+				data[1] = 0x05U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0 &&
+				      svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) == 0,
+				      "signature/image-load policy allows monotonic tightening and idempotent set");
+				data[1] = 0x01U;
+				CHECK(svc_call(set, write, 52, (uintptr_t)data, 8, 0, 0) ==
+				      STATUS_ACCESS_DENIED,
+				      "signature/image-load policy refuses downgrading 0x05 -> 0x01");
+				data[1] = 0;
+				CHECK(svc_call(query, read, 52, (uintptr_t)data, 8, 0, 0) == 0 &&
+				      data[1] == 0x05U,
+				      "signature/image-load policy retains 0x05 after denied downgrades");
+			}
+		}
 	}
 	CHECK(priority_matches(query, read, 0, 2), "default priority class is normal");
 	CHECK(svc_call(query, write, 18, (uintptr_t)normal, 2, 0, 0) == STATUS_ACCESS_DENIED,

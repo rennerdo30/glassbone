@@ -317,6 +317,8 @@ struct gb_ps_proc_attrs {
 	u32 debug_flags;
 	u32 handle_checking;
 	u32 extension_points_disabled;
+	u32 signature_policy;
+	u32 image_load_policy;
 	u32 raise_um_exception;
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
