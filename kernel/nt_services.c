@@ -83,6 +83,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtSignalAndWaitForSingleObject", gb_svc_NtSignalAndWaitForSingleObject },
 	{ "NtDelayExecution",           gb_svc_NtDelayExecution },
 	{ "NtTraceControl",             gb_svc_NtTraceControl },
+	{ "NtPowerInformation",         gb_svc_NtPowerInformation },
 	{ "NtSerializeBoot",            gb_svc_NtSerializeBoot },
 	{ "NtQueryLicenseValue",        gb_svc_NtQueryLicenseValue },
 	{ "NtOpenProcessToken",         gb_svc_NtOpenProcessToken },

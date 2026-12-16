@@ -58,6 +58,7 @@
 #include "nt_ob.h"
 #include "nt_se.h"
 #include "nt_wnf.h"
+#include "nt_power.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
 #include "nt_file.h"
@@ -23081,6 +23082,7 @@ void gb_nt_exports_exit(void)
 	gb_win32k_exports_exit();
 	gb_section_exit();
 	gb_file_exit();
+	gb_power_exit();
 	gb_alpc_exit();
 	gb_wnf_exit();
 	gb_etw_exit();

@@ -97,6 +97,9 @@ NTSTATUS gb_svc_NtDelayExecution(const u64 *a);
 /* Event tracing (nt_etw.c) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a);
 
+/* Power manager (nt_power.c) */
+NTSTATUS gb_svc_NtPowerInformation(const u64 *a);
+
 /* Plug and Play (driver_host.c) */
 NTSTATUS gb_svc_NtSerializeBoot(const u64 *a);
 

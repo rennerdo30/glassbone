@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Power Manager system services (NtPowerInformation) of glassbone.ko.
+ *
+ * Implements Ring-0 NtPowerInformation queries including SystemPowerCapabilities,
+ * SystemBatteryState, ProcessorInformation, PowerSettingNotificationName (0x3a)
+ * backed by real kernel WNF sources (nt_wnf.h), PowerSettingValue (0x3b), and
+ * level 0x42.
+ */
+#include <linux/kernel.h>
+#include <linux/list.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
+
+#include "nt_power.h"
+#include "nt_wnf.h"
+
+#define GB_POWER_CAPABILITIES              4U
+#define GB_POWER_BATTERY_STATE             5U
+#define GB_POWER_PROCESSOR_INFO            11U
+#define GB_POWER_EXECUTION_STATE           16U
+#define GB_POWER_SETTING_NOTIFICATION_NAME 0x3aU
+#define GB_POWER_SETTING_VALUE             0x3bU
+#define GB_POWER_LEVEL_66                  0x42U
+
+#define GB_POWER_GUID_LEN                  16U
+#define GB_POWER_NOTIFY_IN_LEN             20U
+#define GB_POWER_WNF_DATA_LEN              36U
+#define GB_POWER_VALUE_OUT_LEN             (4U + GB_POWER_WNF_DATA_LEN)
+#define GB_POWER_MAX_ZERO_LEN              (1024U * 1024U)
+#define GB_POWER_MAX_CPUS                  1024U
+
+/* Known Windows power setting GUIDs (little-endian wire layout). */
+static const u8 gb_guid_console_display_state[GB_POWER_GUID_LEN] = {
+	0x56, 0x95, 0xe6, 0x6f, 0x4a, 0x70, 0xa0, 0x47,
+	0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47,
+};
+static const u8 gb_guid_monitor_power_on[GB_POWER_GUID_LEN] = {
+	0x15, 0x10, 0x73, 0x02, 0x10, 0x45, 0x26, 0x45,
+	0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0x1a, 0xea,
+};
+static const u8 gb_guid_session_display_status[GB_POWER_GUID_LEN] = {
+	0xe5, 0x0e, 0x84, 0x2b, 0x09, 0x9a, 0x70, 0x4f,
+	0x8c, 0x85, 0x61, 0x5c, 0x10, 0x64, 0x9e, 0x84,
+};
+static const u8 gb_guid_session_user_presence[GB_POWER_GUID_LEN] = {
+	0x1c, 0x50, 0x0f, 0x3c, 0x89, 0xc7, 0xfe, 0x4d,
+	0x97, 0x8c, 0x9a, 0x1b, 0xf2, 0x5b, 0x70, 0xd8,
+};
+static const u8 gb_guid_acdc_power_source[GB_POWER_GUID_LEN] = {
+	0x59, 0x9a, 0x3e, 0x5d, 0xd5, 0xe9, 0x00, 0x4b,
+	0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48,
+};
+
+struct gb_power_wnf_node {
+	struct list_head node;
+	struct pid *owner;
+	u64 exec_id;
+	u8 guid[GB_POWER_GUID_LEN];
+	struct gb_wnf_source source;
+	u32 stamp;
+	bool pending;
+};
+
+/* Lock ordering: gb_wnf_lock (mutex) -> gb_power_lock (spinlock).
+ * Never hold gb_power_lock across gb_wnf_source_create/publish/delete.
+ */
+static DEFINE_SPINLOCK(gb_power_lock);
+static LIST_HEAD(gb_power_sources);
+
+/*
+ * Format the 36-byte power setting state payload shared by WNF notifications
+ * (level 0x3a) and direct power setting queries (level 0x3b): three 12-byte
+ * records { u32 id, u32 data_len (4), u32 value }.
+ */
+static void gb_power_fill_setting_payload(const u8 guid[GB_POWER_GUID_LEN],
+					  u8 out[GB_POWER_WNF_DATA_LEN])
+{
+	u32 id = 1U;
+	u32 val = 0U;
+	u32 rec[3];
+	unsigned int i;
+
+	if (!memcmp(guid, gb_guid_console_display_state, GB_POWER_GUID_LEN)) {
+		id = 0x114U;
+		val = 1U; /* DisplayOn */
+	} else if (!memcmp(guid, gb_guid_monitor_power_on, GB_POWER_GUID_LEN)) {
+		id = 0x115U;
+		val = 1U; /* On */
+	} else if (!memcmp(guid, gb_guid_session_display_status, GB_POWER_GUID_LEN) ||
+		   !memcmp(guid, gb_guid_session_user_presence, GB_POWER_GUID_LEN)) {
+		id = 0x114U;
+		val = 1U; /* Active / Present */
+	} else if (!memcmp(guid, gb_guid_acdc_power_source, GB_POWER_GUID_LEN)) {
+		id = 1U;
+		val = 0U; /* PoAc */
+	}
+
+	rec[0] = id;
+	rec[1] = sizeof(u32);
+	rec[2] = val;
+	for (i = 0; i < 3; i++)
+		memcpy(out + i * sizeof(rec), rec, sizeof(rec));
+}
+
+static bool gb_power_wnf_peek(u64 name, void *out, u32 capacity, u32 *out_len, u32 *stamp)
+{
+	struct gb_power_wnf_node *p;
+	u8 guid[GB_POWER_GUID_LEN];
+	u32 s = 0;
+	bool found = false;
+	unsigned long flags;
+
+	if (capacity < GB_POWER_WNF_DATA_LEN)
+		return false;
+
+	spin_lock_irqsave(&gb_power_lock, flags);
+	list_for_each_entry(p, &gb_power_sources, node) {
+		if (p->source.name == name) {
+			if (p->pending) {
+				memcpy(guid, p->guid, sizeof(guid));
+				s = p->stamp;
+				found = true;
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_power_lock, flags);
+
+	if (!found)
+		return false;
+
+	gb_power_fill_setting_payload(guid, out);
+	*out_len = GB_POWER_WNF_DATA_LEN;
+	*stamp = s;
+	return true;
+}
+
+static bool gb_power_wnf_consume(u64 name, u32 stamp)
+{
+	struct gb_power_wnf_node *p;
+	bool ok = false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_power_lock, flags);
+	list_for_each_entry(p, &gb_power_sources, node) {
+		if (p->source.name == name) {
+			if (p->pending && p->stamp == stamp) {
+				p->pending = false;
+				ok = true;
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_power_lock, flags);
+	return ok;
+}
+
+static const struct gb_wnf_source_ops gb_power_wnf_ops = {
+	.peek = gb_power_wnf_peek,
+	.consume = gb_power_wnf_consume,
+};
+
+static NTSTATUS gb_power_get_or_create_wnf(const u8 guid[GB_POWER_GUID_LEN], u64 *out_name)
+{
+	struct pid *cur_pid = task_tgid(current);
+	u64 cur_exec = READ_ONCE(current->self_exec_id);
+	struct gb_power_wnf_node *p, *fresh;
+	struct gb_wnf_source src;
+	unsigned long flags;
+	NTSTATUS st;
+
+	if (current->flags & PF_EXITING)
+		return STATUS_PROCESS_IS_TERMINATING;
+
+	spin_lock_irqsave(&gb_power_lock, flags);
+	list_for_each_entry(p, &gb_power_sources, node) {
+		if (p->owner == cur_pid && p->exec_id == cur_exec &&
+		    !memcmp(p->guid, guid, GB_POWER_GUID_LEN)) {
+			*out_name = p->source.name;
+			spin_unlock_irqrestore(&gb_power_lock, flags);
+			return STATUS_SUCCESS;
+		}
+	}
+	spin_unlock_irqrestore(&gb_power_lock, flags);
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return STATUS_NO_MEMORY;
+
+	st = gb_wnf_source_create(&fresh->source, GB_POWER_WNF_DATA_LEN, &gb_power_wnf_ops);
+	if (!NT_SUCCESS(st)) {
+		kfree(fresh);
+		return st;
+	}
+	fresh->owner = get_pid(cur_pid);
+	fresh->exec_id = cur_exec;
+	memcpy(fresh->guid, guid, GB_POWER_GUID_LEN);
+	fresh->stamp = 1U;
+	fresh->pending = true;
+
+	spin_lock_irqsave(&gb_power_lock, flags);
+	if (current->flags & PF_EXITING) {
+		spin_unlock_irqrestore(&gb_power_lock, flags);
+		gb_wnf_source_delete(&fresh->source);
+		put_pid(fresh->owner);
+		kfree(fresh);
+		return STATUS_PROCESS_IS_TERMINATING;
+	}
+	list_for_each_entry(p, &gb_power_sources, node) {
+		if (p->owner == cur_pid && p->exec_id == cur_exec &&
+		    !memcmp(p->guid, guid, GB_POWER_GUID_LEN)) {
+			*out_name = p->source.name;
+			spin_unlock_irqrestore(&gb_power_lock, flags);
+			gb_wnf_source_delete(&fresh->source);
+			put_pid(fresh->owner);
+			kfree(fresh);
+			return STATUS_SUCCESS;
+		}
+	}
+	list_add_tail(&fresh->node, &gb_power_sources);
+	src = fresh->source;
+	*out_name = src.name;
+	spin_unlock_irqrestore(&gb_power_lock, flags);
+
+	gb_wnf_source_publish(&src);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_power_query_capabilities(u32 in_len, u64 out_ptr, u32 out_len)
+{
+	u8 cap[76];
+	u32 rtc_wake = 4U; /* PowerSystemSleeping3 */
+	u32 min_wake = 4U;
+	u32 low_lat = 1U;
+
+	if (in_len != 0)
+		return STATUS_INVALID_PARAMETER;
+	if (!out_ptr || out_len < sizeof(cap))
+		return STATUS_BUFFER_TOO_SMALL;
+
+	memset(cap, 0, sizeof(cap));
+	cap[0] = 1; /* PowerButtonPresent */
+	cap[1] = 1; /* SleepButtonPresent */
+	cap[5] = 1; /* SystemS3 */
+	cap[7] = 1; /* SystemS5 */
+	cap[9] = 1; /* FullWake */
+	memcpy(cap + 16, &rtc_wake, sizeof(rtc_wake));
+	memcpy(cap + 20, &min_wake, sizeof(min_wake));
+	memcpy(cap + 24, &low_lat, sizeof(low_lat));
+
+	if (copy_to_user((void __user *)(uintptr_t)out_ptr, cap, sizeof(cap)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_power_query_battery_state(u32 in_len, u64 out_ptr, u32 out_len)
+{
+	u8 bat[32];
+
+	if (in_len != 0)
+		return STATUS_INVALID_PARAMETER;
+	if (!out_ptr || out_len < sizeof(bat))
+		return STATUS_BUFFER_TOO_SMALL;
+
+	memset(bat, 0, sizeof(bat));
+	bat[0] = 1; /* AcOnLine */
+	if (copy_to_user((void __user *)(uintptr_t)out_ptr, bat, sizeof(bat)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_power_query_processor_info(u64 out_ptr, u32 out_len)
+{
+	u32 n, i, rem;
+	struct {
+		u32 number;
+		u32 max_mhz;
+		u32 current_mhz;
+		u32 mhz_limit;
+		u32 max_idle_state;
+		u32 current_idle_state;
+	} info;
+
+	if (!out_ptr || out_len < sizeof(info))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (out_len > GB_POWER_MAX_ZERO_LEN)
+		return STATUS_INVALID_PARAMETER;
+
+	n = min_t(u32, out_len / (u32)sizeof(info), GB_POWER_MAX_CPUS);
+	for (i = 0; i < n; i++) {
+		info.number = i;
+		info.max_mhz = 3200U;
+		info.current_mhz = 3200U;
+		info.mhz_limit = 3200U;
+		info.max_idle_state = 1U;
+		info.current_idle_state = 1U;
+		if (copy_to_user((void __user *)(uintptr_t)(out_ptr + (u64)i * sizeof(info)),
+				 &info, sizeof(info)))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	rem = out_len - n * (u32)sizeof(info);
+	if (rem && clear_user((void __user *)(uintptr_t)(out_ptr + (u64)n * sizeof(info)), rem))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_power_setting_notification_name(u64 in_ptr, u32 in_len,
+						   u64 out_ptr, u32 out_len)
+{
+	u8 guid[GB_POWER_GUID_LEN];
+	u8 in_buf[GB_POWER_NOTIFY_IN_LEN];
+	u64 wnf_name = 0;
+	NTSTATUS st;
+
+	if (!out_ptr || out_len != sizeof(wnf_name))
+		return STATUS_BUFFER_TOO_SMALL;
+
+	if (in_len == 0) {
+		memset(guid, 0, sizeof(guid));
+	} else if (in_len == GB_POWER_NOTIFY_IN_LEN) {
+		if (!in_ptr)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(in_buf, (const void __user *)(uintptr_t)in_ptr,
+				   sizeof(in_buf)))
+			return STATUS_ACCESS_VIOLATION;
+		memcpy(guid, in_buf, sizeof(guid));
+	} else {
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+
+	st = gb_power_get_or_create_wnf(guid, &wnf_name);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	if (copy_to_user((void __user *)(uintptr_t)out_ptr, &wnf_name, sizeof(wnf_name)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_power_setting_value(u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_len)
+{
+	u8 guid[GB_POWER_GUID_LEN];
+	u8 out_buf[GB_POWER_VALUE_OUT_LEN];
+	u32 data_len = GB_POWER_WNF_DATA_LEN;
+
+	if (!in_ptr || in_len == 0 || !out_ptr || out_len == 0)
+		return STATUS_INVALID_PARAMETER;
+	if (in_len != GB_POWER_GUID_LEN)
+		return STATUS_BUFFER_TOO_SMALL;
+	if (out_len > GB_POWER_MAX_ZERO_LEN)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(guid, (const void __user *)(uintptr_t)in_ptr, sizeof(guid)))
+		return STATUS_ACCESS_VIOLATION;
+	if (out_len < sizeof(out_buf))
+		return STATUS_BUFFER_TOO_SMALL;
+
+	memcpy(out_buf, &data_len, sizeof(data_len));
+	gb_power_fill_setting_payload(guid, out_buf + sizeof(data_len));
+
+	if (copy_to_user((void __user *)(uintptr_t)out_ptr, out_buf, sizeof(out_buf)))
+		return STATUS_ACCESS_VIOLATION;
+	if (out_len > sizeof(out_buf) &&
+	    clear_user((void __user *)(uintptr_t)(out_ptr + sizeof(out_buf)),
+		       out_len - sizeof(out_buf)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * NtPowerInformation(POWER_INFORMATION_LEVEL InformationLevel,
+ *                    PVOID InputBuffer, ULONG InputBufferLength,
+ *                    PVOID OutputBuffer, ULONG OutputBufferLength)
+ */
+NTSTATUS gb_svc_NtPowerInformation(const u64 *a)
+{
+	u32 level = (u32)a[0];
+	u64 in_ptr = a[1];
+	u32 in_len = (u32)a[2];
+	u64 out_ptr = a[3];
+	u32 out_len = (u32)a[4];
+
+	switch (level) {
+	case GB_POWER_CAPABILITIES:
+		return gb_power_query_capabilities(in_len, out_ptr, out_len);
+	case GB_POWER_BATTERY_STATE:
+		return gb_power_query_battery_state(in_len, out_ptr, out_len);
+	case GB_POWER_PROCESSOR_INFO:
+		return gb_power_query_processor_info(out_ptr, out_len);
+	case GB_POWER_EXECUTION_STATE: {
+		u32 state = 0;
+
+		if (!out_ptr || out_len < sizeof(state))
+			return STATUS_BUFFER_TOO_SMALL;
+		if (copy_to_user((void __user *)(uintptr_t)out_ptr, &state, sizeof(state)))
+			return STATUS_ACCESS_VIOLATION;
+		return STATUS_SUCCESS;
+	}
+	case GB_POWER_SETTING_NOTIFICATION_NAME:
+		return gb_power_setting_notification_name(in_ptr, in_len, out_ptr, out_len);
+	case GB_POWER_SETTING_VALUE:
+		return gb_power_setting_value(in_ptr, in_len, out_ptr, out_len);
+	case GB_POWER_LEVEL_66:
+		if (in_len != 0 || !out_ptr || out_len < sizeof(u32) ||
+		    out_len > GB_POWER_MAX_ZERO_LEN)
+			return STATUS_INVALID_PARAMETER;
+		if (clear_user((void __user *)(uintptr_t)out_ptr, out_len))
+			return STATUS_ACCESS_VIOLATION;
+		return STATUS_SUCCESS;
+	default:
+		if (out_len > GB_POWER_MAX_ZERO_LEN)
+			return STATUS_INVALID_PARAMETER;
+		if (out_ptr && out_len > 0) {
+			if (clear_user((void __user *)(uintptr_t)out_ptr, out_len))
+				return STATUS_ACCESS_VIOLATION;
+		}
+		return STATUS_SUCCESS;
+	}
+}
+
+void gb_power_process_exit(struct pid *owner, u64 exec_id)
+{
+	struct gb_power_wnf_node *p, *tmp;
+	LIST_HEAD(dead);
+	unsigned long flags;
+
+	if (!owner)
+		return;
+	spin_lock_irqsave(&gb_power_lock, flags);
+	list_for_each_entry_safe(p, tmp, &gb_power_sources, node) {
+		if (p->owner == owner && p->exec_id == exec_id)
+			list_move_tail(&p->node, &dead);
+	}
+	spin_unlock_irqrestore(&gb_power_lock, flags);
+
+	list_for_each_entry_safe(p, tmp, &dead, node) {
+		list_del(&p->node);
+		gb_wnf_source_delete(&p->source);
+		put_pid(p->owner);
+		kfree(p);
+	}
+}
+
+void gb_power_exit(void)
+{
+	struct gb_power_wnf_node *p, *tmp;
+	LIST_HEAD(dead);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_power_lock, flags);
+	list_splice_init(&gb_power_sources, &dead);
+	spin_unlock_irqrestore(&gb_power_lock, flags);
+
+	list_for_each_entry_safe(p, tmp, &dead, node) {
+		list_del(&p->node);
+		gb_wnf_source_delete(&p->source);
+		put_pid(p->owner);
+		kfree(p);
+	}
+}

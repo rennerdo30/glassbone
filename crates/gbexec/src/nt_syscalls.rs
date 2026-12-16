@@ -11164,6 +11164,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtFindAtom" => STATUS_OBJECT_NAME_NOT_FOUND,
         "NtDeleteAtom" => STATUS_SUCCESS,
         "NtPowerInformation" => {
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                return crate::runtime::kernel_service_call(id, args);
+            }
             let level = args[0] as u32;
             let out = args[3] as *mut u8;
             let out_len = (args[4] as u32) as usize;

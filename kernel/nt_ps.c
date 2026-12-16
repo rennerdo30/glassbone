@@ -47,6 +47,7 @@
 #include "nt_se.h"
 #include "nt_section.h"
 #include "nt_wnf.h"
+#include "nt_power.h"
 #include "nt_alpc.h"
 #include "nt_iocp.h"
 #include "nt_win32k_exports.h"
@@ -2147,6 +2148,7 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	if (READ_ONCE(obj->handle_table))
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	gb_alpc_process_exit(obj->pid, obj->exec_id);
+	gb_power_process_exit(obj->pid, obj->exec_id);
 	if (READ_ONCE(obj->wnf_active))
 		gb_wnf_process_exit(obj->pid, obj->exec_id);
 	gb_ps_put(obj);
