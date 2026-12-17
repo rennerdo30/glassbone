@@ -772,7 +772,9 @@ impl DriverImage {
 }
 
 pub fn driver_path(leaf: &str) -> Option<PathBuf> {
-    let driver = DRIVER_IMAGES.iter().find(|d| d.name == leaf)?;
+    let driver = DRIVER_IMAGES
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(leaf))?;
     driver.file.get_or_init(|| driver.create());
     // A failed creation must not resolve a filesystem image under this name.
     Some(
@@ -825,6 +827,10 @@ mod tests {
         use std::io::Write;
         for image in &DRIVER_IMAGES {
             let path = driver_path(image.name).unwrap();
+            assert_eq!(
+                driver_path(&image.name.to_ascii_uppercase()),
+                Some(path.clone())
+            );
             assert_eq!(driver_name(&path), Some(image.name));
             assert_eq!(std::fs::read(&path).unwrap(), (image.build)());
             assert!(

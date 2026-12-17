@@ -9,6 +9,7 @@
 #include "nt_abi.h"
 
 struct file;
+struct gb_file;
 
 extern POBJECT_TYPE gb_io_file_object_type;
 /* Internal driver file. The returned Ob reference pins the selected device. */
@@ -48,6 +49,11 @@ NTSTATUS gb_file_query_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 NTSTATUS gb_file_set_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 				 const void *info, ULONG len, ULONG info_class);
 NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb);
+NTSTATUS gb_file_query_attributes_kernel(POBJECT_ATTRIBUTES oa, PVOID info, bool full);
+
+/* Populates a 0x4000-byte mapped PE32+ image for \SystemRoot\System32\drivers\gbwddm.sys
+ * (with .rsrc RT_VERSION 32.0.1.0) so DriverObject->DriverStart / DriverSection are valid. */
+int gb_file_build_wddm_sys_mapped(u8 *out, size_t cap);
 
 /* NT system services */
 NTSTATUS gb_svc_NtCreateFile(const u64 *a);

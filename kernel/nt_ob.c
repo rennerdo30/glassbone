@@ -952,7 +952,7 @@ static NTSTATUS gb_ob_table_reserve(struct gb_ob_handle_table *t, size_t index)
 			    roundup_pow_of_two(index + 1));
 		if (cap > GB_OB_TABLE_MAX)
 			return STATUS_INSUFFICIENT_RESOURCES;
-		grown = kcalloc(cap, sizeof(*grown), GFP_KERNEL);
+		grown = kvcalloc(cap, sizeof(*grown), GFP_KERNEL);
 		if (!grown)
 			return STATUS_INSUFFICIENT_RESOURCES;
 		spin_lock_irqsave(&t->lock, flags);
@@ -963,7 +963,7 @@ static NTSTATUS gb_ob_table_reserve(struct gb_ob_handle_table *t, size_t index)
 			t->count = cap;
 		}
 		spin_unlock_irqrestore(&t->lock, flags);
-		kfree(grown);
+		kvfree(grown);
 	}
 }
 
@@ -1034,7 +1034,7 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 		if (cap >= GB_OB_TABLE_MAX)
 			return STATUS_INSUFFICIENT_RESOURCES;
 
-		grown = kcalloc(cap ? cap * 2 : GB_OB_TABLE_INITIAL, sizeof(*grown), GFP_KERNEL);
+		grown = kvcalloc(cap ? cap * 2 : GB_OB_TABLE_INITIAL, sizeof(*grown), GFP_KERNEL);
 		if (!grown)
 			return STATUS_INSUFFICIENT_RESOURCES;
 		spin_lock_irqsave(&t->lock, flags);
@@ -1045,7 +1045,7 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 			t->count = cap ? cap * 2 : GB_OB_TABLE_INITIAL;
 		}
 		spin_unlock_irqrestore(&t->lock, flags);
-		kfree(grown);
+		kvfree(grown);
 	}
 }
 
@@ -1303,7 +1303,7 @@ void gb_ob_destroy_handle_table(PEPROCESS process, void *table)
 	for (i = 0; i < count; i++)
 		if (entries[i].object)
 			gb_ob_handle_closed(process, entries[i].object);
-	kfree(entries);
+	kvfree(entries);
 }
 
 void gb_ob_free_handle_table_memory(void *table)
@@ -1312,7 +1312,7 @@ void gb_ob_free_handle_table_memory(void *table)
 
 	if (!t)
 		return;
-	kfree(t->entries);
+	kvfree(t->entries);
 	kfree(t);
 }
 
@@ -1798,7 +1798,7 @@ static void gb_ob_drop_inheritance(struct gb_ob_inheritance *table, PEPROCESS ta
 		for (i = 0; i < table->next; i++)
 			if (table->entries[i].object)
 				gb_ob_drop_handle(target, table->entries[i].object, i < prepared);
-		kfree(table->entries);
+		kvfree(table->entries);
 	}
 	kfree(table);
 }
@@ -1863,8 +1863,8 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 			break;
 		cap = src->count;
 		spin_unlock_irqrestore(&src->lock, flags);
-		kfree(entries);
-		entries = kcalloc(cap, sizeof(*entries), GFP_KERNEL);
+		kvfree(entries);
+		entries = kvcalloc(cap, sizeof(*entries), GFP_KERNEL);
 		if (!entries) {
 			st = STATUS_INSUFFICIENT_RESOURCES;
 			goto out;
@@ -2826,7 +2826,7 @@ void gb_ob_exit(void)
 		gb_ob_wq = NULL;
 	}
 	if (gb_ob_kernel_table) {
-		kfree(gb_ob_kernel_table->entries);
+		kvfree(gb_ob_kernel_table->entries);
 		kfree(gb_ob_kernel_table);
 		gb_ob_kernel_table = NULL;
 	}

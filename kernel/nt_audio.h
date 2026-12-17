@@ -22,6 +22,11 @@ struct gb_audio_handle;
 int  gb_audio_init(void);
 void gb_audio_exit(void);
 
+/* Seed HKLM\SYSTEM\CurrentControlSet\{Enum,Control\Class,Control\DeviceClasses}
+ * registry keys for ROOT\GBAUDIO\0001 once the registry hives are booted. Safe to
+ * call repeatedly (no-op before boot or after first successful seed). */
+void gb_audio_seed_registry(void);
+
 /* Returns true if dev is the Ring-0 KS audio PDO (\Device\GbAudio). */
 bool gb_audio_is_device(PDEVICE_OBJECT dev);
 

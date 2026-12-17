@@ -10583,6 +10583,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtEnumerateValueKey"
         | "NtQueryKey"
         | "NtFlushKey"
+        | "NtNotifyChangeKey"
+        | "NtNotifyChangeMultipleKeys"
         | "NtLoadKey"
         | "NtLoadKey2"
         | "NtLoadKeyEx"
@@ -11888,7 +11890,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtQuerySecurityObject" | "NtSetSecurityObject" => STATUS_NOT_IMPLEMENTED,
-        "NtTraceEvent" => STATUS_SUCCESS,
+        "NtTraceEvent" => {
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                return crate::runtime::kernel_service_call(id, args);
+            }
+            STATUS_SUCCESS
+        }
         "NtTraceControl" => {
             // Event tracing is the kernel's (glassbone.ko, nt_etw.c): provider registration,
             // notification events, activity ids.

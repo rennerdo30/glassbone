@@ -136,6 +136,7 @@ static atomic64_t gb_sysinfo_workload_decay = ATOMIC64_INIT(0);
 static atomic64_t gb_sysinfo_workload_cpu_sets = ATOMIC64_INIT(0);
 static atomic_t gb_sysinfo_priority_separation = ATOMIC_INIT(2);
 static atomic_t gb_sysinfo_crash_dump_state = ATOMIC_INIT(0);
+static atomic_t gb_sysinfo_console_state = ATOMIC_INIT(0);
 
 /* Additional clean-room SYSTEM_INFORMATION_CLASS numbers (Windows 10/11) */
 #define GB_SYSINFO_CRASH_DUMP_STATE      0x22U
@@ -148,6 +149,7 @@ static atomic_t gb_sysinfo_crash_dump_state = ATOMIC_INIT(0);
 #define GB_SYSINFO_SYSTEM_PARTITION      0x62U
 #define GB_SYSINFO_CPU_QUOTA             0x71U
 #define GB_SYSINFO_ERROR_PORT_TIMEOUTS   0x73U
+#define GB_SYSINFO_CONSOLE               0x84U
 #define GB_SYSINFO_PLATFORM_BINARY       0x85U
 #define GB_SYSINFO_POLICY                0x86U
 #define GB_SYSINFO_MEMORY_TOPOLOGY       0x8AU
@@ -377,6 +379,7 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_SYSTEM_PARTITION:
 	case GB_SYSINFO_CPU_QUOTA:
 	case GB_SYSINFO_ERROR_PORT_TIMEOUTS:
+	case GB_SYSINFO_CONSOLE:
 	case GB_SYSINFO_PLATFORM_BINARY:
 	case GB_SYSINFO_POLICY:
 	case GB_SYSINFO_MEMORY_TOPOLOGY:
@@ -867,6 +870,14 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 
 		return NT_SUCCESS(st) ? (NTSTATUS)0xC00001A9L : st;
 	}
+	case GB_SYSINFO_CONSOLE: {
+		/* SystemConsoleInformation (0x84 / 132): 4-byte ULONG console host state. */
+		const u32 val = (u32)atomic_read(&gb_sysinfo_console_state);
+
+		if (len != sizeof(val))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(val));
+		return gb_sysinfo_complete_copy(dst, &val, sizeof(val));
+	}
 	case GB_SYSINFO_PLATFORM_BINARY: {
 		/*
 		 * SystemPlatformBinaryInformation (0x85 / 133): WPBT ACPI table query.
@@ -1183,6 +1194,7 @@ bool gb_sysinfo_handles_set_class(u32 info_class)
 {
 	return info_class == GB_SYSINFO_CRASH_DUMP_STATE ||
 	       info_class == GB_SYSINFO_PRIORITY_SEPARATION ||
+	       info_class == GB_SYSINFO_CONSOLE ||
 	       info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
 	       info_class == GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS;
 }
@@ -1191,6 +1203,7 @@ bool gb_sysinfo_handles_set_class(u32 info_class)
  * NtSetSystemInformation(SystemInformationClass, SystemInformation, Length)
  *   - 0x22 SystemCrashDumpStateInformation: 4-byte crash dump config (SeTcbPrivilege)
  *   - 0x27 SystemPrioritySeparation: 4-byte ULONG quantum/boost separation (SeTcbPrivilege)
+ *   - 0x84 SystemConsoleInformation: 4-byte ULONG console host configuration
  *   - 0xA8 SystemAllowedCpuSetsInformation: 0 (clear) or 8-byte group-0 mask
  *   - 0xCC SystemWorkloadAllowedCpuSetsInformation: 8-byte decay + optional 8-byte mask
  */
@@ -1201,6 +1214,18 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 	u32 len = (u32)a[2];
 
 	switch (info_class) {
+	case GB_SYSINFO_CONSOLE: {
+		u32 val = 0;
+
+		if (len != sizeof(val))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!buf_ptr ||
+		    copy_from_user(&val, (const void __user *)(uintptr_t)buf_ptr,
+				   sizeof(val)))
+			return STATUS_ACCESS_VIOLATION;
+		atomic_set(&gb_sysinfo_console_state, (int)val);
+		return STATUS_SUCCESS;
+	}
 	case GB_SYSINFO_CRASH_DUMP_STATE: {
 		u32 val = 0;
 

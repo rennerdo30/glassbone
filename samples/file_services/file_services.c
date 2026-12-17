@@ -904,8 +904,8 @@ int main(void)
 					0x83, 0x1d, 0x6d, 0xcb, 0x02, 0xe6, 0xf2, 0x3f
 				};
 				static const uint8_t kscat_topo[16] = {
-					0xd7, 0x13, 0xf2, 0xdf, 0xf0, 0x85, 0xd0, 0x11,
-					0x90, 0xa2, 0x00, 0xc0, 0x4f, 0xc2, 0xd6, 0x81
+					0x40, 0x4a, 0xa5, 0xdd, 0x4c, 0x1e, 0xd1, 0x11,
+					0xa0, 0x50, 0x40, 0x57, 0x05, 0xc1, 0x00, 0x00
 				};
 				static const uint8_t pk_iface_fn[20] = {
 					0x6e, 0x51, 0x6e, 0x02, 0x14, 0xb8, 0x4b, 0x41,
@@ -946,7 +946,7 @@ int main(void)
 				const char *wave_rt =
 					"\\\\?\\ROOT#GBAUDIO#0001#{eb115ffc-10c8-4964-831d-6dcb02e6f23f}\\WaveSpeaker";
 				const char *topo_topo =
-					"\\\\?\\ROOT#GBAUDIO#0001#{dff213d7-85f0-11d0-90a2-00c04fc2d681}\\TopologySpeaker";
+					"\\\\?\\ROOT#GBAUDIO#0001#{dda54a40-1e4c-11d1-a050-405705c10000}\\TopologySpeaker";
 				const char *dev_inst = "ROOT\\GBAUDIO\\0001";
 				const char *missing_inst = "ROOT\\DOES_NOT_EXIST\\9999";
 				uint16_t wave_w[160], topo_w[160], dev_w2[64], miss_w[64];

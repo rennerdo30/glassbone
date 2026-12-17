@@ -234,6 +234,8 @@ static inline u64 gb_win64_call3(void *fn, u64 a1, u64 a2, u64 a3)
 	return gb_win64_call4(fn, a1, a2, a3, 0);
 }
 
+bool gb_host_describe_ptr(PVOID ptr, char *name_out, size_t cap, unsigned long *rva_out);
+
 /* Load the Windows installation's System32/apisetschema.dll (.apiset v6) into Ring 0. */
 int gb_host_load_apiset_schema(const char *system_root);
 

@@ -9,6 +9,7 @@
  * KeWaitFor* routines.
  */
 #include <linux/kernel.h>
+#include <linux/atomic.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
@@ -28,6 +29,7 @@
 #include "nt_se.h"
 #include "nt_exports.h"
 #include "nt_services.h"
+#include "nt_win32k_exports.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 #define gb_hrtimer_setup(t, fn, clk, mode) hrtimer_setup(t, fn, clk, mode)
@@ -680,6 +682,58 @@ NTSTATUS gb_svc_NtCreateTimer(const u64 *a)
 #define GB_TIMER2_PROVIDER       0x00000002U
 #define GB_TIMER2_NOTIFICATION   0x80000000U
 
+/*
+ * Authorize IR timer provider creation (ExpCheckIRTimerAccess).
+ * Windows maps provider indices 1..19 to system/service providers (e.g.
+ * BrokerInfrastructure, TimeBrokerSvc, AudioSrv) and permits callers holding
+ * SeTcbPrivilege or executing under a built-in NT service account
+ * (LocalSystem S-1-5-18, LocalService S-1-5-19, NetworkService S-1-5-20)
+ * while denying anonymous/identification impersonation and unprivileged users.
+ */
+static bool ke_check_ir_timer_access(u32 id)
+{
+	struct gb_se_subject_context subj = { 0 };
+	PVOID eff_tok;
+	u8 sid[68];
+	size_t sid_len = 0;
+	u32 rid = 0;
+	bool allowed = false;
+
+	if (gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+		return true;
+
+	gb_se_capture_subject_context(&subj);
+	if (subj.client_token) {
+		if (subj.impersonation_level < GB_SEC_IMPERSONATION)
+			goto out;
+		eff_tok = subj.client_token;
+	} else {
+		eff_tok = subj.primary_token;
+	}
+	if (eff_tok) {
+		sid_len = gb_se_copy_token_user_sid(eff_tok, sid, sizeof(sid));
+		if (sid_len == 12U && sid[0] == 1U && sid[1] == 1U &&
+		    sid[2] == 0U && sid[3] == 0U && sid[4] == 0U &&
+		    sid[5] == 0U && sid[6] == 0U && sid[7] == 5U) {
+			rid = (u32)sid[8] | ((u32)sid[9] << 8) |
+			      ((u32)sid[10] << 16) | ((u32)sid[11] << 24);
+			if (rid == 18U || rid == 19U || rid == 20U)
+				allowed = true;
+		}
+	}
+out:
+	gb_se_release_subject_context(&subj);
+	if (unlikely(gb_trace_session)) {
+		static atomic_t ir_logs = ATOMIC_INIT(0);
+
+		if (!allowed || atomic_inc_return(&ir_logs) <= 20)
+			pr_info("glassbone[ke]: NtCreateIRTimer pid=%d id=0x%x sid_len=%zu rid=%u -> %s\n",
+				task_tgid_vnr(current), id, sid_len, rid,
+				allowed ? "allow" : "DENY");
+	}
+	return allowed;
+}
+
 NTSTATUS gb_svc_NtCreateTimer2(const u64 *a)
 {
 	u32 attrs = (u32)a[3], id;
@@ -703,7 +757,7 @@ NTSTATUS gb_svc_NtCreateTimer2(const u64 *a)
 			return STATUS_ACCESS_VIOLATION;
 		if (!(u16)id || (u16)id > 19)
 			return STATUS_INVALID_PARAMETER;
-		if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+		if (!ke_check_ir_timer_access(id))
 			return STATUS_ACCESS_DENIED;
 		break;
 	default:
@@ -1080,6 +1134,10 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
 	st = ke_ref_waitable(a[0], &obj);
 	if (st)
 		return st;
+	if (gb_w32_current_aborted()) {
+		gb_ob_dereference(obj);
+		return STATUS_ALERTED;
+	}
 	st = gb_ke_wait(1, &obj, WaitAny, UserMode, alertable, timeout);
 	gb_ob_dereference(obj);
 	return st;
@@ -1122,6 +1180,10 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 		refd++;
 	}
 
+	if (gb_w32_current_aborted()) {
+		st = STATUS_ALERTED;
+		goto out_deref;
+	}
 	st = gb_ke_wait(count, objects, wait_type, UserMode, alertable, timeout);
 
 out_deref:
@@ -1184,7 +1246,8 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 		st = gb_ke_release_mutant((PKMUTANT)sig_obj, false, NULL);
 
 	if (!st)
-		st = gb_ke_wait(1, &wait_obj, WaitAny, UserMode, alertable, timeout);
+		st = gb_w32_current_aborted() ? STATUS_ALERTED :
+		     gb_ke_wait(1, &wait_obj, WaitAny, UserMode, alertable, timeout);
 
 	gb_ob_dereference(wait_obj);
 out_sig:
@@ -1201,5 +1264,7 @@ NTSTATUS gb_svc_NtDelayExecution(const u64 *a)
 	if (!a[1] || copy_from_user(&interval, (const void __user *)(uintptr_t)a[1],
 				    sizeof(interval)))
 		return STATUS_ACCESS_VIOLATION;
+	if (gb_w32_current_aborted())
+		return STATUS_ALERTED;
 	return gb_ke_delay(UserMode, alertable, interval);
 }

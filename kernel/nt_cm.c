@@ -12,7 +12,15 @@
  * serve drivers (kernel buffers). Both run the same operations.
  */
 #include <linux/kernel.h>
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/ctype.h>
+#include <linux/list.h>
+#include <linux/mm.h>
+#include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/rwsem.h>
@@ -75,6 +83,25 @@
 #ifndef STATUS_OBJECT_PATH_INVALID
 #define STATUS_OBJECT_PATH_INVALID ((NTSTATUS)0xC0000039L)
 #endif
+#ifndef STATUS_PENDING
+#define STATUS_PENDING             ((NTSTATUS)0x00000103L)
+#endif
+#ifndef STATUS_NOTIFY_CLEANUP
+#define STATUS_NOTIFY_CLEANUP      ((NTSTATUS)0x0000010BL)
+#endif
+#ifndef STATUS_ALERTED
+#define STATUS_ALERTED             ((NTSTATUS)0x00000101L)
+#endif
+#ifndef STATUS_CANCELLED
+#define STATUS_CANCELLED           ((NTSTATUS)0xC0000120L)
+#endif
+
+#define GB_REG_NOTIFY_CHANGE_NAME       0x00000001U
+#define GB_REG_NOTIFY_CHANGE_ATTRIBUTES 0x00000002U
+#define GB_REG_NOTIFY_CHANGE_LAST_SET   0x00000004U
+#define GB_REG_NOTIFY_CHANGE_SECURITY   0x00000008U
+#define GB_REG_NOTIFY_CHANGE_MASK       0x0000000FU
+#define GB_CM_MAX_WATCHES               512U
 
 /* NtCreateKey / NtOpenKeyEx options and dispositions */
 #define GB_REG_OPTION_VOLATILE     0x00000001U
@@ -1298,11 +1325,11 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 {
 	u32 hdr, nb = (u32)(v->name_chars * sizeof(WCHAR)), data_off, size;
 
-	memset(buf, 0, cap);
 	switch (klass) {
 	case GB_KV_BASIC:
 		hdr = GB_KV_BASIC_HDR;
 		size = hdr + nb;
+		memset(buf, 0, min(cap, hdr));
 		gb_put32(buf, cap, 4, v->type);
 		gb_put32(buf, cap, 8, nb);
 		gb_copy_clamped(buf, cap, hdr, v->name, nb);
@@ -1313,6 +1340,7 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 		/* x64 Windows NT aligns KeyValueFullInformation DataOffset to 8 bytes. */
 		data_off = ALIGN(hdr + nb, 8);
 		size = data_off + v->len;
+		memset(buf, 0, min(cap, data_off));
 		gb_put32(buf, cap, 4, v->type);
 		gb_put32(buf, cap, 8, data_off);
 		gb_put32(buf, cap, 0xc, v->len);
@@ -1324,6 +1352,7 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 	case GB_KV_PARTIAL:
 		hdr = GB_KV_PARTIAL_HDR;
 		size = hdr + v->len;
+		memset(buf, 0, min(cap, hdr));
 		gb_put32(buf, cap, 4, v->type);
 		gb_put32(buf, cap, 8, v->len);
 		if (cap > hdr)
@@ -1332,6 +1361,7 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 	case GB_KV_PARTIAL_ALIGN64:
 		hdr = GB_KV_PARTIAL64_HDR;
 		size = hdr + v->len;
+		memset(buf, 0, min(cap, hdr));
 		gb_put32(buf, cap, 0, v->type);
 		gb_put32(buf, cap, 4, v->len);
 		if (cap > hdr)
@@ -1348,9 +1378,33 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 
 /* ---- Operations (kernel pointers) ---- */
 
+struct gb_cm_watch {
+	struct list_head   node;
+	struct gb_cm_key  *key_obj;
+	u32                filter;
+	bool               watch_tree;
+	bool               sync_wait;
+	bool               active;
+	struct completion *sync_done;
+	NTSTATUS          *sync_status;
+	PVOID              ev_obj;
+	u64                iosb_ptr;
+	struct mm_struct  *wait_mm;
+	struct task_struct *wait_task;
+	size_t             chars;
+	WCHAR              path[GB_CM_MAX_PATH];
+};
+
+static DEFINE_SPINLOCK(gb_cm_watch_lock);
+static LIST_HEAD(gb_cm_watches);
+static u32 gb_cm_watch_count;
+static bool gb_cm_stopping;
+
+static void gb_cm_notify_watches(const WCHAR *path, size_t chars, u32 event_bits);
+
 /* Runs `fn` on the current state of the key behind a handle. */
-static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
-			       NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
+static NTSTATUS gb_cm_with_key_notify(HANDLE h, bool write, u32 notify_bits,
+				      NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
 {
 	struct gb_cm_key *cur, *k;
 	PVOID obj;
@@ -1375,11 +1429,19 @@ static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
 		up_write(&gb_cm_lock);
 	else
 		up_read(&gb_cm_lock);
+	if (write && NT_SUCCESS(st) && notify_bits)
+		gb_cm_notify_watches(cur->path, cur->chars, notify_bits);
 	kfree(cur);
 	gb_ob_dereference(obj);
 	if (write)
 		gb_uac_restore_if_active();
 	return st;
+}
+
+static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
+			       NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
+{
+	return gb_cm_with_key_notify(h, write, 0, fn, ctx);
 }
 
 /*
@@ -1411,12 +1473,172 @@ static ACCESS_MASK gb_cm_map_key_access(ACCESS_MASK desired)
 	return m ? m : 0x00020019U;
 }
 
+static void gb_cm_trace_audio_path(const WCHAR *path, size_t chars, const char *op,
+				   const WCHAR *val, size_t val_chars, u32 desired, NTSTATUS st)
+{
+	static atomic_t audio_reg_logs = ATOMIC_INIT(0);
+	char abuf[256];
+	size_t i, lim;
+
+	if (!path || !chars || (current->flags & PF_KTHREAD))
+		return;
+	lim = min_t(size_t, chars, sizeof(abuf) - 1);
+	for (i = 0; i < lim; i++)
+		abuf[i] = path[i] < 0x80U ? (char)tolower((unsigned char)path[i]) : '?';
+	abuf[lim] = '\0';
+	if (strstr(abuf, "services\\audioendpointbuilder"))
+		return;
+	if (!strstr(abuf, "mmdevices") && !strstr(abuf, "mmdevapi") &&
+	    !strstr(abuf, "drivers32") && !strstr(abuf, "mediaresources") &&
+	    !strstr(abuf, "currentversion\\audio") &&
+	    !strstr(abuf, "mediacategories") && !strstr(abuf, "mediaproperties") &&
+	    !strstr(abuf, "mediainterfaces") && !strstr(abuf, "mediasets") &&
+	    !strstr(abuf, "4d36e96c") && !strstr(abuf, "c166523c") &&
+	    !strstr(abuf, "gbaudio") && !strstr(abuf, "audioendpoint") &&
+	    !(strstr(abuf, "deviceclasses") &&
+	      (strstr(abuf, "6994ad04") || strstr(abuf, "65e8773e") ||
+	       strstr(abuf, "eb115ffc") || strstr(abuf, "dda54a40") ||
+	       strstr(abuf, "e6327cad") || strstr(abuf, "2eef81be") ||
+	       strstr(abuf, "6dc23320"))))
+		return;
+	if (atomic_inc_return(&audio_reg_logs) > 600)
+		return;
+	if (val) {
+		char vbuf[96];
+		size_t vlim = min_t(size_t, val_chars, sizeof(vbuf) - 1);
+
+		for (i = 0; i < vlim; i++)
+			vbuf[i] = val[i] < 0x80U ? (char)val[i] : '?';
+		vbuf[vlim] = '\0';
+		pr_info("glassbone[cm-audio]: pid=%d op=%s path='%s' val='%s' st=0x%08x\n",
+			current->tgid, op, abuf, vbuf, (u32)st);
+	} else {
+		pr_info("glassbone[cm-audio]: pid=%d op=%s path='%s' desired=0x%x st=0x%08x\n",
+			current->tgid, op, abuf, desired, (u32)st);
+	}
+}
+
+static void gb_cm_complete_watch(struct gb_cm_watch *w, NTSTATUS st)
+{
+	struct {
+		u64 status;
+		u64 information;
+	} iosb;
+
+	if (w->iosb_ptr) {
+		iosb.status = (u64)(u32)st;
+		iosb.information = 0;
+		if (w->wait_mm && current->mm == w->wait_mm) {
+			if (copy_to_user(u64_to_user_ptr(w->iosb_ptr), &iosb, sizeof(iosb))) {
+				/* User buffer unmapped; still signal event below */
+			}
+		} else if (w->wait_task) {
+			access_process_vm(w->wait_task, (unsigned long)w->iosb_ptr,
+					  &iosb, sizeof(iosb), FOLL_WRITE);
+		}
+	}
+	if (w->ev_obj) {
+		gb_ke_signal_object((DISPATCHER_HEADER *)w->ev_obj);
+		gb_ob_dereference(w->ev_obj);
+		w->ev_obj = NULL;
+	}
+	if (w->wait_task) {
+		put_task_struct(w->wait_task);
+		w->wait_task = NULL;
+	}
+	if (w->sync_done) {
+		if (w->sync_status)
+			*w->sync_status = st;
+		complete(w->sync_done);
+		return;
+	}
+	kfree(w);
+}
+
+static bool gb_cm_watch_matches(const struct gb_cm_watch *w, const WCHAR *path, size_t chars,
+				u32 event_bits)
+{
+	if (!(w->filter & event_bits))
+		return false;
+	if (w->watch_tree)
+		return gb_prefix_ci(path, chars, w->path, w->chars);
+	if (gb_eq_ci(path, chars, w->path, w->chars))
+		return true;
+	if (event_bits & GB_REG_NOTIFY_CHANGE_NAME) {
+		size_t pn = chars;
+
+		while (pn > 0 && path[pn - 1] != '\\')
+			pn--;
+		if (pn > 1 && gb_eq_ci(path, pn - 1, w->path, w->chars))
+			return true;
+	}
+	return false;
+}
+
+static void gb_cm_notify_watches(const WCHAR *path, size_t chars, u32 event_bits)
+{
+	struct gb_cm_watch *w, *tmp;
+	LIST_HEAD(fired);
+	unsigned long flags;
+
+	if (!path || !chars || !event_bits)
+		return;
+	spin_lock_irqsave(&gb_cm_watch_lock, flags);
+	list_for_each_entry_safe(w, tmp, &gb_cm_watches, node) {
+		if (gb_cm_watch_matches(w, path, chars, event_bits)) {
+			w->active = false;
+			list_move_tail(&w->node, &fired);
+			if (gb_cm_watch_count > 0)
+				gb_cm_watch_count--;
+		}
+	}
+	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+
+	list_for_each_entry_safe(w, tmp, &fired, node) {
+		list_del_init(&w->node);
+		if (unlikely(gb_trace_session))
+			gb_cm_trace_audio_path(w->path, w->chars, "wfire", NULL, 0,
+					       event_bits, STATUS_SUCCESS);
+		gb_cm_complete_watch(w, STATUS_SUCCESS);
+	}
+}
+
+static void gb_cm_cancel_watches_for_key(struct gb_cm_key *key_obj)
+{
+	struct gb_cm_watch *w, *tmp;
+	LIST_HEAD(dead);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_cm_watch_lock, flags);
+	list_for_each_entry_safe(w, tmp, &gb_cm_watches, node) {
+		if (!key_obj || w->key_obj == key_obj) {
+			w->active = false;
+			list_move_tail(&w->node, &dead);
+			if (gb_cm_watch_count > 0)
+				gb_cm_watch_count--;
+		}
+	}
+	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+
+	list_for_each_entry_safe(w, tmp, &dead, node) {
+		list_del_init(&w->node);
+		gb_cm_complete_watch(w, STATUS_NOTIFY_CLEANUP);
+	}
+}
+
+static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_count)
+{
+	(void)process;
+	if (object && handle_count <= 1U)
+		gb_cm_cancel_watches_for_key((struct gb_cm_key *)object);
+}
+
 static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t chars,
 				      ACCESS_MASK desired_access, ULONG attributes, PHANDLE out)
 {
 	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
 	PVOID obj = NULL;
-	size_t n;
+	size_t n = 0;
 	NTSTATUS st;
 
 	if (!key)
@@ -1428,6 +1650,9 @@ static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t cha
 							     !!(attributes & GB_OBJ_OPENLINK),
 							     key));
 		up_read(&gb_cm_lock);
+		if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
+			gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "open",
+					       NULL, 0, (u32)desired_access, st);
 	}
 	if (!st)
 		st = gb_cm_new_key_object(key, &obj);
@@ -1454,6 +1679,7 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 	struct gb_cm_key *parent = kmalloc(sizeof(*parent), GFP_KERNEL);
 	PVOID obj = NULL;
 	size_t n, pn;
+	bool created_new = false;
 	NTSTATUS st;
 
 	if (!key || !parent) {
@@ -1494,14 +1720,22 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 				if (!st)
 					st = gb_cm_resolve_opts(key->path, key->chars,
 								open_link || is_link, key);
-				if (!st && disposition)
-					*disposition = GB_REG_CREATED_NEW_KEY;
+				if (!st) {
+					created_new = true;
+					if (disposition)
+						*disposition = GB_REG_CREATED_NEW_KEY;
+				}
 			}
 		}
 	}
 	up_write(&gb_cm_lock);
 	gb_uac_restore_if_active();
+	if (created_new && !st)
+		gb_cm_notify_watches(key->path, key->chars, GB_REG_NOTIFY_CHANGE_NAME);
 	st = gb_cm_service_status(st);
+	if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
+		gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "create",
+				       NULL, 0, (u32)desired_access, st);
 	if (!st)
 		st = gb_cm_new_key_object(key, &obj);
 out:
@@ -1533,6 +1767,7 @@ struct gb_cm_op {
 	u32          type;
 	const u8    *data;
 	u32          len;
+	bool         is_kernel_h;
 };
 
 static NTSTATUS gb_cm_do_query_key(struct gb_cm_key *k, void *p)
@@ -1596,6 +1831,8 @@ static NTSTATUS gb_cm_do_query_value(struct gb_cm_key *k, void *p)
 		st = STATUS_OBJECT_NAME_NOT_FOUND;
 	else
 		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
+	if (unlikely(gb_trace_session) && !c->is_kernel_h)
+		gb_cm_trace_audio_path(k->path, k->chars, "qval", c->name, c->chars, 0, st);
 	kfree(v);
 	return st;
 }
@@ -1604,7 +1841,8 @@ NTSTATUS gb_cm_query_value(HANDLE h, const WCHAR *name, size_t chars, u32 klass,
 			   u32 cap, u32 *needed)
 {
 	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
-			      .name = name, .chars = chars };
+			      .name = name, .chars = chars,
+			      .is_kernel_h = gb_ob_is_kernel_handle(h) };
 
 	return gb_cm_with_key(h, false, gb_cm_do_query_value, &c);
 }
@@ -1636,20 +1874,26 @@ NTSTATUS gb_cm_enumerate_value(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap,
 static NTSTATUS gb_cm_do_set_value(struct gb_cm_key *k, void *p)
 {
 	struct gb_cm_op *c = p;
+	NTSTATUS st;
 
 	if (!k->hive && !gb_cmo_key_created(k->path, k->chars))
-		return STATUS_ACCESS_DENIED;
-	return gb_cmo_set_value(k->path, k->chars, c->name, c->chars, c->type, c->data, c->len,
-				k->is_volatile);
+		st = STATUS_ACCESS_DENIED;
+	else
+		st = gb_cmo_set_value(k->path, k->chars, c->name, c->chars, c->type, c->data,
+				      c->len, k->is_volatile);
+	if (unlikely(gb_trace_session) && !c->is_kernel_h)
+		gb_cm_trace_audio_path(k->path, k->chars, "sval", c->name, c->chars, c->type, st);
+	return st;
 }
 
 NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, const u8 *data,
 			 u32 len)
 {
 	struct gb_cm_op c = { .name = name, .chars = chars, .type = type, .data = data,
-			      .len = len };
+			      .len = len, .is_kernel_h = gb_ob_is_kernel_handle(h) };
 
-	return gb_cm_with_key(h, true, gb_cm_do_set_value, &c);
+	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_LAST_SET, gb_cm_do_set_value,
+				     &c);
 }
 
 static NTSTATUS gb_cm_do_delete_value(struct gb_cm_key *k, void *p)
@@ -1672,7 +1916,8 @@ NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars)
 {
 	struct gb_cm_op c = { .name = name, .chars = chars };
 
-	return gb_cm_with_key(h, true, gb_cm_do_delete_value, &c);
+	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_LAST_SET,
+				     gb_cm_do_delete_value, &c);
 }
 
 static NTSTATUS gb_cm_do_delete_key(struct gb_cm_key *k, void *p)
@@ -1690,7 +1935,8 @@ static NTSTATUS gb_cm_do_delete_key(struct gb_cm_key *k, void *p)
 
 NTSTATUS gb_cm_delete_key(HANDLE h)
 {
-	return gb_cm_with_key(h, true, gb_cm_do_delete_key, NULL);
+	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_NAME, gb_cm_do_delete_key,
+				     NULL);
 }
 
 /* Every change is in the journal already; flushing checks the handle. */
@@ -1838,6 +2084,17 @@ NTSTATUS gb_svc_NtCreateKey(const u64 *a)
 	if (!st && a[6] &&
 	    copy_to_user((void __user *)(uintptr_t)a[6], &disposition, sizeof(disposition)))
 		st = STATUS_ACCESS_VIOLATION;
+	if (unlikely(gb_trace_session) && st == STATUS_OBJECT_NAME_NOT_FOUND) {
+		char abuf[160];
+		size_t i, lim = min_t(size_t, chars, sizeof(abuf) - 1);
+
+		for (i = 0; i < lim; i++)
+			abuf[i] = name[i] < 0x80U ? (char)name[i] : '?';
+		abuf[lim] = '\0';
+		pr_info_ratelimited("glassbone[cm]: NtCreateKey(pid=%d root=%d access=0x%x opts=0x%x name='%s') -> NOT_FOUND\n",
+				    current->tgid, !!oa.RootDirectory, (u32)a[1],
+				    (u32)a[5], abuf);
+	}
 	kfree(name);
 	return st;
 }
@@ -1954,6 +2211,160 @@ NTSTATUS gb_svc_NtDeleteKey(const u64 *a)
 NTSTATUS gb_svc_NtFlushKey(const u64 *a)
 {
 	return gb_cm_flush_key((HANDLE)(uintptr_t)a[0]);
+}
+
+static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32 filter,
+				    bool watch_tree, bool async_mode)
+{
+	HANDLE clean_ev = (HANDLE)((uintptr_t)ev_h & ~(uintptr_t)1U);
+	PVOID key_obj = NULL, ev_obj = NULL;
+	struct gb_cm_key *k;
+	struct gb_cm_watch *w;
+	unsigned long flags;
+	NTSTATUS st;
+
+	if (gb_ob_is_kernel_handle(key_h))
+		return STATUS_INVALID_HANDLE;
+	if (!iosb_ptr)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_ob_reference_by_handle(key_h, gb_cm_key_type, &key_obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (clean_ev) {
+		if (gb_ob_is_kernel_handle(clean_ev)) {
+			gb_ob_dereference(key_obj);
+			return STATUS_INVALID_HANDLE;
+		}
+		st = gb_ob_reference_by_handle(clean_ev, gb_ke_event_type, &ev_obj, NULL);
+		if (!NT_SUCCESS(st)) {
+			gb_ob_dereference(key_obj);
+			return st;
+		}
+		gb_ke_reset_event((PKEVENT)ev_obj);
+	}
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w) {
+		if (ev_obj)
+			gb_ob_dereference(ev_obj);
+		gb_ob_dereference(key_obj);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	k = key_obj;
+	INIT_LIST_HEAD(&w->node);
+	w->key_obj = k;
+	w->filter = (filter & GB_REG_NOTIFY_CHANGE_MASK) ? (filter & GB_REG_NOTIFY_CHANGE_MASK) :
+							   GB_REG_NOTIFY_CHANGE_MASK;
+	w->watch_tree = watch_tree;
+	w->sync_wait = !async_mode;
+	w->ev_obj = ev_obj;
+	/* Async Win32 RegNotifyChangeKeyValue passes a stack-local IO_STATUS_BLOCK
+	 * (or REG_NOTIFY_THREAD_AGNOSTIC) and returns immediately after STATUS_PENDING;
+	 * writing iosb_ptr cross-process later would corrupt the caller's stack. */
+	w->iosb_ptr = (!async_mode || (!ev_obj && !(filter & 0x10000000U))) ? iosb_ptr : 0;
+	w->wait_mm = current->mm;
+	get_task_struct(current);
+	w->wait_task = current;
+	w->chars = min_t(size_t, k->chars, GB_CM_MAX_PATH - 1);
+	memcpy(w->path, k->path, w->chars * sizeof(WCHAR));
+	w->path[w->chars] = 0;
+
+	if (unlikely(gb_trace_session))
+		gb_cm_trace_audio_path(w->path, w->chars, "watch", NULL, 0,
+				       (w->filter | (watch_tree ? 0x100U : 0U) |
+					(async_mode ? 0x200U : 0U)), STATUS_PENDING);
+
+	if (async_mode) {
+		spin_lock_irqsave(&gb_cm_watch_lock, flags);
+		if (gb_cm_stopping || gb_cm_watch_count >= GB_CM_MAX_WATCHES) {
+			st = gb_cm_stopping ? STATUS_NOTIFY_CLEANUP : STATUS_INSUFFICIENT_RESOURCES;
+			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+			put_task_struct(w->wait_task);
+			if (w->ev_obj)
+				gb_ob_dereference(w->ev_obj);
+			kfree(w);
+			gb_ob_dereference(key_obj);
+			return st;
+		}
+		w->active = true;
+		list_add_tail(&w->node, &gb_cm_watches);
+		gb_cm_watch_count++;
+		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+		gb_ob_dereference(key_obj);
+		return STATUS_PENDING;
+	}
+
+	{
+		DECLARE_COMPLETION_ONSTACK(done);
+		NTSTATUS done_st = STATUS_NOTIFY_CLEANUP;
+		int rc;
+
+		w->sync_done = &done;
+		w->sync_status = &done_st;
+
+		spin_lock_irqsave(&gb_cm_watch_lock, flags);
+		if (gb_cm_stopping || gb_cm_watch_count >= GB_CM_MAX_WATCHES) {
+			st = gb_cm_stopping ? STATUS_NOTIFY_CLEANUP : STATUS_INSUFFICIENT_RESOURCES;
+			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+			put_task_struct(w->wait_task);
+			if (w->ev_obj)
+				gb_ob_dereference(w->ev_obj);
+			kfree(w);
+			gb_ob_dereference(key_obj);
+			return st;
+		}
+		w->active = true;
+		list_add_tail(&w->node, &gb_cm_watches);
+		gb_cm_watch_count++;
+		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+		gb_ob_dereference(key_obj);
+
+		rc = wait_for_completion_interruptible(&done);
+		if (rc) {
+			bool removed = false;
+
+			spin_lock_irqsave(&gb_cm_watch_lock, flags);
+			if (w->active) {
+				w->active = false;
+				list_del_init(&w->node);
+				if (gb_cm_watch_count > 0)
+					gb_cm_watch_count--;
+				removed = true;
+			}
+			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+			if (removed) {
+				put_task_struct(w->wait_task);
+				if (w->ev_obj)
+					gb_ob_dereference(w->ev_obj);
+				kfree(w);
+				return STATUS_ALERTED;
+			}
+			wait_for_completion(&done);
+		}
+		kfree(w);
+		return done_st;
+	}
+}
+
+/* NtNotifyChangeKey(KeyHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+ *                   CompletionFilter, WatchTree, Buffer, BufferSize, Asynchronous) */
+NTSTATUS gb_svc_NtNotifyChangeKey(const u64 *a)
+{
+	return gb_cm_notify_common((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[1],
+				   a[4], (u32)a[5], a[6] != 0, a[9] != 0);
+}
+
+/* NtNotifyChangeMultipleKeys(MasterKeyHandle, Count, SubordinateObjects, Event,
+ *                            ApcRoutine, ApcContext, IoStatusBlock, CompletionFilter,
+ *                            WatchTree, Buffer, BufferSize, Asynchronous) */
+NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a)
+{
+	/* Note: gb_svc_call forwards a[0..10] (11 slots); never index a[11].
+	 * RegNotifyChangeKeyValue passes Event!=NULL or ApcRoutine!=NULL when async. */
+	bool async_mode = (a[3] != 0 || a[4] != 0);
+
+	return gb_cm_notify_common((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[3],
+				   a[6], (u32)a[7], a[8] != 0, async_mode);
 }
 
 /*
@@ -2178,12 +2589,42 @@ NTSTATUS gb_svc_NtUnloadKeyEx(const u64 *a)
 
 static NTSTATUS NTAPI cm_ZwOpenKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
 {
+	NTSTATUS st;
+
 	if (!out || !oa)
 		return STATUS_INVALID_PARAMETER;
-	return gb_cm_open_key_access(oa->RootDirectory,
-				     oa->ObjectName ? oa->ObjectName->Buffer : NULL,
-				     oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
-				     access, oa->Attributes, out);
+	st = gb_cm_open_key_access(oa->RootDirectory,
+				   oa->ObjectName ? oa->ObjectName->Buffer : NULL,
+				   oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
+				   access, oa->Attributes, out);
+	if (unlikely(gb_trace_session && oa->ObjectName && oa->ObjectName->Buffer)) {
+		bool log_gbctl = !strcmp(current->comm, "gbctl") && !NT_SUCCESS(st);
+		bool log_w32 = false;
+
+		if (!log_gbctl && !strcmp(current->comm, "gb_w32/1")) {
+			static atomic_t gb_cm_w32_open_cnt = ATOMIC_INIT(0);
+
+			if (atomic_inc_return(&gb_cm_w32_open_cnt) <= 60)
+				log_w32 = true;
+		}
+		if (log_gbctl || log_w32) {
+			char asc[160];
+			size_t n = min_t(size_t, oa->ObjectName->Length / sizeof(WCHAR),
+					 sizeof(asc) - 1);
+			size_t k;
+
+			for (k = 0; k < n; k++) {
+				WCHAR c = oa->ObjectName->Buffer[k];
+
+				asc[k] = (c >= 32 && c < 127) ? (char)c : '?';
+			}
+			asc[n] = '\0';
+			pr_info("glassbone[cm-k]: open comm=%s root=%px h=%px '%s' -> 0x%08x\n",
+				current->comm, oa->RootDirectory,
+				NT_SUCCESS(st) ? *out : NULL, asc, (u32)st);
+		}
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI cm_ZwOpenKeyEx(PHANDLE out, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -2247,6 +2688,37 @@ static NTSTATUS NTAPI cm_ZwQueryValueKey(HANDLE h, PUNICODE_STRING name, ULONG k
 
 	if (ret)
 		*ret = needed;
+	if (unlikely(gb_trace_session && name && name->Buffer)) {
+		bool log_gbctl = !strcmp(current->comm, "gbctl") &&
+				 !NT_SUCCESS(st) &&
+				 st != STATUS_BUFFER_OVERFLOW &&
+				 st != STATUS_BUFFER_TOO_SMALL;
+		bool log_w32 = false;
+
+		if (!log_gbctl && strncmp(current->comm, "gb_w32", 6) == 0) {
+			static atomic_t gb_cm_w32_qval_cnt = ATOMIC_INIT(0);
+
+			if (atomic_inc_return(&gb_cm_w32_qval_cnt) <= 60)
+				log_w32 = true;
+		}
+		if (log_gbctl || log_w32) {
+			char asc[96];
+			size_t n = min_t(size_t, name->Length / sizeof(WCHAR), sizeof(asc) - 1);
+			size_t k;
+			u32 vtype = 0;
+
+			for (k = 0; k < n; k++) {
+				WCHAR c = name->Buffer[k];
+
+				asc[k] = (c >= 32 && c < 127) ? (char)c : '?';
+			}
+			asc[n] = '\0';
+			if (NT_SUCCESS(st) && buf && len >= 8 && klass <= 2)
+				vtype = *(const u32 *)((const u8 *)buf + 4);
+			pr_info("glassbone[cm-k]: qval comm=%s h=%px cls=%u len=%u need=%u vtype=%u '%s' -> 0x%08x\n",
+				current->comm, h, klass, len, needed, vtype, asc, (u32)st);
+		}
+	}
 	return st;
 }
 
@@ -2496,13 +2968,21 @@ NTSTATUS gb_svc_NtCreateKeyTransacted(const u64 *a)
 
 int gb_cm_init(void)
 {
+	struct gb_ob_native_procs key_procs = {
+		.close_proc = gb_cm_key_close_proc,
+	};
 	struct gb_ob_native_procs none = { 0 };
+	unsigned long flags;
 	int rc;
+
+	spin_lock_irqsave(&gb_cm_watch_lock, flags);
+	gb_cm_stopping = false;
+	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 
 	if (gb_cmo_init())
 		return -ENOMEM;
-	rc = gb_ob_create_type(L"Key", &gb_cm_key_type_init, &none, &gb_cm_key_type) ? -ENOMEM
-										     : 0;
+	rc = gb_ob_create_type(L"Key", &gb_cm_key_type_init, &key_procs, &gb_cm_key_type) ? -ENOMEM
+											  : 0;
 	if (!rc)
 		rc = gb_ob_create_type(L"RegistryTransaction", &gb_cm_key_type_init, &none,
 				       &gb_cm_tx_type) ? -ENOMEM : 0;
@@ -2514,6 +2994,12 @@ int gb_cm_init(void)
 void gb_cm_exit(void)
 {
 	unsigned int i;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_cm_watch_lock, flags);
+	gb_cm_stopping = true;
+	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+	gb_cm_cancel_watches_for_key(NULL);
 
 	down_write(&gb_cm_lock);
 	for (i = 0; i < gb_cm_mount_count; i++)

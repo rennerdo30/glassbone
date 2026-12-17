@@ -36,4 +36,7 @@ NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars);
 NTSTATUS gb_cm_delete_key(HANDLE h);
 NTSTATUS gb_cm_flush_key(HANDLE h);
 
+NTSTATUS gb_svc_NtNotifyChangeKey(const u64 *a);
+NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a);
+
 #endif /* _GLASSBONE_NT_CM_H */

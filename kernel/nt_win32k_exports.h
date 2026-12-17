@@ -41,6 +41,7 @@ struct gb_w32_callback_return;
 int  gb_w32_syscall_ioctl(struct gb_w32_syscall *req);
 int  gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req);
 bool gb_w32_current_frame_aborted(void);
+bool gb_w32_current_aborted(void);
 void gb_w32_report_current_call(void);
 void gb_w32_teardown_current_process(void);
 void gb_w32_thread_exit(PETHREAD thread);

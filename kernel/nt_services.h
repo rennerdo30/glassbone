@@ -104,6 +104,7 @@ NTSTATUS gb_svc_NtDelayExecution(const u64 *a);
 
 /* Event tracing (nt_etw.c) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a);
+NTSTATUS gb_svc_NtTraceEvent(const u64 *a);
 
 /* Power manager (nt_power.c) */
 NTSTATUS gb_svc_NtPowerInformation(const u64 *a);

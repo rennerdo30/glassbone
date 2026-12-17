@@ -38,6 +38,7 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a);
 NTSTATUS gb_alpc_NtAlpcQueryInformationMessage(bool from_kernel, const u64 *a);
 NTSTATUS gb_alpc_NtAlpcOpenSenderProcess(bool from_kernel, const u64 *a);
 NTSTATUS gb_alpc_NtAlpcOpenSenderThread(bool from_kernel, const u64 *a);
+NTSTATUS gb_alpc_NtAlpcImpersonateClientOfPort(bool from_kernel, const u64 *a);
 
 NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *msg);
 NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,

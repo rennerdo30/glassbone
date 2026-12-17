@@ -9,6 +9,7 @@
 #include <linux/string.h>
 
 #include "nt_services.h"
+#include "nt_cm.h"
 #include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
 
@@ -47,6 +48,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtDeleteValueKey",           gb_svc_NtDeleteValueKey },
 	{ "NtDeleteKey",                gb_svc_NtDeleteKey },
 	{ "NtFlushKey",                 gb_svc_NtFlushKey },
+	{ "NtNotifyChangeKey",          gb_svc_NtNotifyChangeKey },
+	{ "NtNotifyChangeMultipleKeys", gb_svc_NtNotifyChangeMultipleKeys },
 	{ "NtLoadKey",                  gb_svc_NtLoadKey },
 	{ "NtLoadKey2",                 gb_svc_NtLoadKey2 },
 	{ "NtLoadKeyEx",                gb_svc_NtLoadKeyEx },
@@ -91,6 +94,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtSignalAndWaitForSingleObject", gb_svc_NtSignalAndWaitForSingleObject },
 	{ "NtDelayExecution",           gb_svc_NtDelayExecution },
 	{ "NtTraceControl",             gb_svc_NtTraceControl },
+	{ "NtTraceEvent",               gb_svc_NtTraceEvent },
 	{ "NtPowerInformation",         gb_svc_NtPowerInformation },
 	{ "NtSerializeBoot",            gb_svc_NtSerializeBoot },
 	{ "NtQueryLicenseValue",        gb_svc_NtQueryLicenseValue },

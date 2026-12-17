@@ -7,6 +7,7 @@
  * backed by real kernel WNF sources (nt_wnf.h), PowerSettingValue (0x3b), and
  * level 0x42.
  */
+#include <linux/atomic.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/pid.h>
@@ -18,15 +19,19 @@
 #include <linux/uaccess.h>
 
 #include "nt_power.h"
+#include "nt_exports.h"
 #include "nt_wnf.h"
 
 #define GB_POWER_CAPABILITIES              4U
 #define GB_POWER_BATTERY_STATE             5U
 #define GB_POWER_PROCESSOR_INFO            11U
 #define GB_POWER_EXECUTION_STATE           16U
+#define GB_POWER_VIDEO_STATE               29U
 #define GB_POWER_SETTING_NOTIFICATION_NAME 0x3aU
 #define GB_POWER_SETTING_VALUE             0x3bU
 #define GB_POWER_LEVEL_66                  0x42U
+#define GB_POWER_PLATFORM_ROLE             75U
+#define GB_POWER_INFORMATION_INTERNAL      87U
 
 #define GB_POWER_GUID_LEN                  16U
 #define GB_POWER_NOTIFY_IN_LEN             20U
@@ -250,9 +255,12 @@ static NTSTATUS gb_power_query_capabilities(u32 in_len, u64 out_ptr, u32 out_len
 	cap[5] = 1; /* SystemS3 */
 	cap[7] = 1; /* SystemS5 */
 	cap[9] = 1; /* FullWake */
-	memcpy(cap + 16, &rtc_wake, sizeof(rtc_wake));
-	memcpy(cap + 20, &min_wake, sizeof(min_wake));
-	memcpy(cap + 24, &low_lat, sizeof(low_lat));
+	/* Win11 SDK winnt.h SYSTEM_POWER_CAPABILITIES (76 bytes):
+	 * cap[20] = AoAc (0 = S3 desktop), cap[64..75] = RtcWake/MinDeviceWakeState/DefaultLowLatencyWake.
+	 */
+	memcpy(cap + 64, &rtc_wake, sizeof(rtc_wake));
+	memcpy(cap + 68, &min_wake, sizeof(min_wake));
+	memcpy(cap + 72, &low_lat, sizeof(low_lat));
 
 	if (copy_to_user((void __user *)(uintptr_t)out_ptr, cap, sizeof(cap)))
 		return STATUS_ACCESS_VIOLATION;
@@ -384,43 +392,174 @@ NTSTATUS gb_svc_NtPowerInformation(const u64 *a)
 	u32 in_len = (u32)a[2];
 	u64 out_ptr = a[3];
 	u32 out_len = (u32)a[4];
+	NTSTATUS st;
 
 	switch (level) {
 	case GB_POWER_CAPABILITIES:
-		return gb_power_query_capabilities(in_len, out_ptr, out_len);
+		st = gb_power_query_capabilities(in_len, out_ptr, out_len);
+		break;
 	case GB_POWER_BATTERY_STATE:
-		return gb_power_query_battery_state(in_len, out_ptr, out_len);
+		st = gb_power_query_battery_state(in_len, out_ptr, out_len);
+		break;
 	case GB_POWER_PROCESSOR_INFO:
-		return gb_power_query_processor_info(out_ptr, out_len);
+		st = gb_power_query_processor_info(out_ptr, out_len);
+		break;
 	case GB_POWER_EXECUTION_STATE: {
 		u32 state = 0;
 
-		if (!out_ptr || out_len < sizeof(state))
-			return STATUS_BUFFER_TOO_SMALL;
-		if (copy_to_user((void __user *)(uintptr_t)out_ptr, &state, sizeof(state)))
-			return STATUS_ACCESS_VIOLATION;
-		return STATUS_SUCCESS;
+		if (!out_ptr || out_len < sizeof(state)) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		if (copy_to_user((void __user *)(uintptr_t)out_ptr, &state, sizeof(state))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		st = STATUS_SUCCESS;
+		break;
+	}
+	case GB_POWER_VIDEO_STATE: {
+		u32 state = 1U; /* PowerMonitorOn */
+
+		if (in_len != 0 || out_len > GB_POWER_MAX_ZERO_LEN) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		if (!out_ptr || out_len < sizeof(state)) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		if (copy_to_user((void __user *)(uintptr_t)out_ptr, &state, sizeof(state))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (out_len > sizeof(state) &&
+		    clear_user((void __user *)(uintptr_t)(out_ptr + sizeof(state)),
+			       out_len - sizeof(state))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		st = STATUS_SUCCESS;
+		break;
 	}
 	case GB_POWER_SETTING_NOTIFICATION_NAME:
-		return gb_power_setting_notification_name(in_ptr, in_len, out_ptr, out_len);
+		st = gb_power_setting_notification_name(in_ptr, in_len, out_ptr, out_len);
+		break;
 	case GB_POWER_SETTING_VALUE:
-		return gb_power_setting_value(in_ptr, in_len, out_ptr, out_len);
+		st = gb_power_setting_value(in_ptr, in_len, out_ptr, out_len);
+		break;
 	case GB_POWER_LEVEL_66:
 		if (in_len != 0 || !out_ptr || out_len == 0 ||
-		    out_len > GB_POWER_MAX_ZERO_LEN)
-			return STATUS_INVALID_PARAMETER;
-		if (clear_user((void __user *)(uintptr_t)out_ptr, out_len))
-			return STATUS_ACCESS_VIOLATION;
-		return STATUS_SUCCESS;
-	default:
-		if (out_len > GB_POWER_MAX_ZERO_LEN)
-			return STATUS_INVALID_PARAMETER;
-		if (out_ptr && out_len > 0) {
-			if (clear_user((void __user *)(uintptr_t)out_ptr, out_len))
-				return STATUS_ACCESS_VIOLATION;
+		    out_len > GB_POWER_MAX_ZERO_LEN) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
 		}
-		return STATUS_SUCCESS;
+		if (clear_user((void __user *)(uintptr_t)out_ptr, out_len)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		st = STATUS_SUCCESS;
+		break;
+	case GB_POWER_PLATFORM_ROLE: {
+		static atomic_t role_logs = ATOMIC_INIT(0);
+		u32 role = 1U; /* PlatformRoleDesktop */
+
+		if (in_len != 0 || out_len > GB_POWER_MAX_ZERO_LEN) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		if (!out_ptr || out_len < sizeof(role)) {
+			st = STATUS_BUFFER_TOO_SMALL;
+			break;
+		}
+		if (copy_to_user((void __user *)(uintptr_t)out_ptr, &role, sizeof(role))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (out_len > sizeof(role) &&
+		    clear_user((void __user *)(uintptr_t)(out_ptr + sizeof(role)),
+			       out_len - sizeof(role))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (unlikely(gb_trace_session)) {
+			if (atomic_inc_return(&role_logs) <= 30)
+				pr_info("glassbone[pwr]: NtPowerInformation(75 PlatformRole) pid=%d out=%u -> role=%u\n",
+					task_tgid_vnr(current), out_len, role);
+			else
+				pr_info_ratelimited("glassbone[pwr]: NtPowerInformation(75 PlatformRole) pid=%d out=%u -> role=%u\n",
+						    task_tgid_vnr(current), out_len, role);
+		}
+		st = STATUS_SUCCESS;
+		break;
 	}
+	case GB_POWER_INFORMATION_INTERNAL: {
+		static atomic_t int_logs = ATOMIC_INIT(0);
+		u32 w[6] = { };
+
+		if (out_len > GB_POWER_MAX_ZERO_LEN) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		if (in_ptr && in_len > 0) {
+			size_t cp = min_t(size_t, in_len, sizeof(w));
+
+			if (copy_from_user(w, (const void __user *)(uintptr_t)in_ptr, cp)) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+		}
+		if (out_ptr && out_len > 0) {
+			if (clear_user((void __user *)(uintptr_t)out_ptr, out_len)) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+		}
+		if (unlikely(gb_trace_session)) {
+			if (atomic_inc_return(&int_logs) <= 30)
+				pr_info("glassbone[pwr]: NtPowerInformation(87) pid=%d in=%u out=%u sub=0x%x w=%08x %08x %08x %08x %08x %08x -> 0x0\n",
+					task_tgid_vnr(current), in_len, out_len, w[0],
+					w[0], w[1], w[2], w[3], w[4], w[5]);
+			else
+				pr_info_ratelimited("glassbone[pwr]: NtPowerInformation(87) pid=%d in=%u out=%u sub=0x%x w=%08x %08x %08x %08x %08x %08x -> 0x0\n",
+						    task_tgid_vnr(current), in_len, out_len, w[0],
+						    w[0], w[1], w[2], w[3], w[4], w[5]);
+		}
+		st = STATUS_SUCCESS;
+		break;
+	}
+	default: {
+		u32 w[4] = { };
+
+		if (out_len > GB_POWER_MAX_ZERO_LEN) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		if (unlikely(gb_trace_session) && in_ptr && in_len > 0) {
+			size_t cp = min_t(size_t, in_len, sizeof(w));
+
+			if (copy_from_user(w, (const void __user *)(uintptr_t)in_ptr, cp)) {
+			}
+		}
+		if (out_ptr && out_len > 0) {
+			if (clear_user((void __user *)(uintptr_t)out_ptr, out_len)) {
+				st = STATUS_ACCESS_VIOLATION;
+				break;
+			}
+		}
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[pwr]: NtPowerInformation default level=%u (0x%x) pid=%d in=%u out=%u w=%08x %08x %08x %08x -> 0x0\n",
+					    level, level, task_tgid_vnr(current), in_len, out_len,
+					    w[0], w[1], w[2], w[3]);
+		st = STATUS_SUCCESS;
+		break;
+	}
+	}
+
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info("glassbone[pwr]: NtPowerInformation err level=%u (0x%x) pid=%d in=%u out=%u -> 0x%08x\n",
+			level, level, task_tgid_vnr(current), in_len, out_len, (u32)st);
+	return st;
 }
 
 void gb_power_process_exit(struct pid *owner, u64 exec_id)

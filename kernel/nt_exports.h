@@ -154,4 +154,7 @@ NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h, PVOID *base_addr,
 /* Map an NT MDL into kernel virtual address space (for clean-room Ring-0 drivers like gbwddm). */
 PVOID gb_nt_mdl_map_kernel(PMDL mdl);
 
+/* Drain boot-queued ExQueueWorkItem / PoRegisterPowerSettingCallback / DPC work. */
+void gb_nt_flush_boot_work(void);
+
 #endif /* _GLASSBONE_NT_EXPORTS_H */

@@ -28,6 +28,7 @@
 #include "nt_cm.h"
 #include "nt_input.h"
 #include "nt_audio.h"
+#include "nt_condrv.h"
 #include "nt_iocp.h"
 #include "nt_wddm.h"
 #include "nt_win32k_exports.h"
@@ -739,12 +740,22 @@ static int __init glassbone_init(void)
 		return rc;
 	}
 
+	rc = gb_condrv_init();
+	if (rc) {
+		gb_audio_exit();
+		gb_input_exit();
+		gb_driver_host_exit();
+		gb_wfpu_exit_module();
+		return rc;
+	}
+
 	rc = misc_register(&gb_misc_dev);
 	if (rc) {
 		pr_err("glassbone: misc_register failed (%d)\n", rc);
 		gb_audio_exit();
 		gb_input_exit();
 		gb_driver_host_exit();
+		gb_condrv_exit();
 		gb_wfpu_exit_module();
 		return rc;
 	}
@@ -760,6 +771,7 @@ static void __exit glassbone_exit(void)
 	gb_audio_exit();
 	gb_input_exit();
 	gb_driver_host_exit();
+	gb_condrv_exit();
 	gb_wddm_exit();
 	gb_wfpu_exit_module();
 	pr_info("glassbone: unloaded cleanly\n");

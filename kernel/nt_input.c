@@ -9,6 +9,7 @@
 #include <linux/spinlock.h>
 #include <linux/list.h>
 #include <linux/string.h>
+#include <linux/ktime.h>
 
 #include "nt_input.h"
 #include "nt_exports.h"
@@ -203,8 +204,14 @@ static NTSTATUS NTAPI gb_input_dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp)
 			} else {
 				rel->Count = 1;
 				rel->Objects[0] = dev;
+				/*
+				 * Per WDK IRP_MN_QUERY_DEVICE_RELATIONS (TargetDeviceRelation),
+				 * the PDO MUST take an Object Manager reference on each returned
+				 * DEVICE_OBJECT; callers (e.g. win32kbase RIM) release it with
+				 * ObfDereferenceObject(pdo).
+				 */
 				if (dev)
-					dev->ReferenceCount++;
+					gb_ob_reference(dev);
 				st = STATUS_SUCCESS;
 				irp->IoStatus.Information = (ULONG_PTR)rel;
 			}
@@ -632,6 +639,30 @@ static void gb_input_populate_props(struct gb_input_channel *ch, PDEVICE_OBJECT 
 		0x78c34fc8U, 0x104aU, 0x4acaU,
 		{ 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 }
 	};
+	/* DEVPKEY_Device_ContainerId fmtid: {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid=2 */
+	static const GUID fmt_cid = {
+		0x8c7ed206U, 0x3f8aU, 0x4827U,
+		{ 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c }
+	};
+	/* DEVPKEY_Device_DevNodeStatus / ProblemCode / Parent: {4340a6c5-93fa-4706-972c-7b648008a5a7} */
+	static const GUID fmt_status = {
+		0x4340a6c5U, 0x93faU, 0x4706U,
+		{ 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7 }
+	};
+	/* DEVPKEY_Device_IsPresent / PostInstallInProgress / IsRebootRequired: {540b947e-8b40-45bc-a8a2-6a0b894cbda2} */
+	static const GUID fmt_present = {
+		0x540b947eU, 0x8b40U, 0x45bcU,
+		{ 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2 }
+	};
+	/* DEVPKEY_DeviceContainer_InstallInProgress (9), InstallDate (100..102): {83da6326-97a6-4088-9453-a1923f573b29} */
+	static const GUID fmt_install = {
+		0x83da6326U, 0x97a6U, 0x4088U,
+		{ 0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29 }
+	};
+	static const GUID base_cid = {
+		0x00000000U, 0x0000U, 0x0000U,
+		{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }
+	};
 	static const GUID cls_mouse = {
 		0x4d36e96fU, 0xe325U, 0x11ceU,
 		{ 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
@@ -640,8 +671,13 @@ static void gb_input_populate_props(struct gb_input_channel *ch, PDEVICE_OBJECT 
 		0x4d36e96bU, 0xe325U, 0x11ceU,
 		{ 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
 	};
-	struct gb_nt_devpropkey k_guid;
+	struct gb_nt_devpropkey k;
 	GUID cls = ch->is_mouse ? cls_mouse : cls_kbd;
+	u32 status_val = 0x0180200AU;
+	u32 problem_val = 0U;
+	s8 present_val = -1; /* DEVPROP_TRUE */
+	s8 false_val = 0;    /* DEVPROP_FALSE */
+	u64 install_ft = (ktime_get_real_ns() / 100ULL) + 116444736000000000ULL;
 
 	gb_input_set_utf16_prop(dev, &fmt_dev, 2U, 0x00000012U /* DEVPROP_TYPE_STRING */,
 				ch->is_mouse ? "HID-compliant mouse" : "Standard PS/2 Keyboard",
@@ -652,16 +688,101 @@ static void gb_input_populate_props(struct gb_input_channel *ch, PDEVICE_OBJECT 
 	gb_input_set_utf16_prop(dev, &fmt_dev, 9U, 0x00000012U,
 				ch->is_mouse ? "Mouse" : "Keyboard",
 				false);
-	k_guid.fmtid = fmt_dev;
-	k_guid.pid = 10U;
-	gb_pnp_set_dev_prop(dev, &k_guid, 0x0000000DU /* DEVPROP_TYPE_GUID */,
+	k.fmtid = fmt_dev;
+	k.pid = 10U;
+	gb_pnp_set_dev_prop(dev, &k, 0x0000000DU /* DEVPROP_TYPE_GUID */,
 			    sizeof(cls), &cls);
+	gb_input_set_utf16_prop(dev, &fmt_dev, 14U, 0x00000012U,
+				ch->is_mouse ? "HID-compliant mouse" : "Standard PS/2 Keyboard",
+				false);
 	gb_input_set_utf16_prop(dev, &fmt_dev, 16U, 0x00000012U,
 				ch->is_mouse ? "\\Device\\PointerClass0" : "\\Device\\KeyboardClass0",
 				false);
+	gb_input_set_utf16_prop(dev, &fmt_dev, 24U, 0x00000012U, "ROOT", false);
+	k.fmtid = fmt_dev;
+	k.pid = 38U; /* BaseContainerId */
+	gb_pnp_set_dev_prop(dev, &k, 0x0000000DU, sizeof(base_cid), (PVOID)&base_cid);
+	k.fmtid = fmt_cid;
+	k.pid = 2U; /* ContainerId */
+	gb_pnp_set_dev_prop(dev, &k, 0x0000000DU, sizeof(base_cid), (PVOID)&base_cid);
 	gb_input_set_utf16_prop(dev, &fmt_inst, 256U, 0x00000012U,
 				ch->is_mouse ? "ROOT\\GLASSBONE_MOU\\0001" : "ROOT\\GLASSBONE_KBD\\0001",
 				false);
+	k.fmtid = fmt_status;
+	k.pid = 2U;
+	gb_pnp_set_dev_prop(dev, &k, 0x00000007U, sizeof(status_val), &status_val);
+	k.pid = 3U;
+	gb_pnp_set_dev_prop(dev, &k, 0x00000007U, sizeof(problem_val), &problem_val);
+	gb_input_set_utf16_prop(dev, &fmt_status, 8U, 0x00000012U, "HTREE\\ROOT\\0", false);
+	k.fmtid = fmt_present;
+	k.pid = 5U;
+	gb_pnp_set_dev_prop(dev, &k, 0x00000011U, sizeof(present_val), &present_val);
+	k.pid = 13U; /* PostInstallInProgress */
+	gb_pnp_set_dev_prop(dev, &k, 0x00000011U, sizeof(false_val), &false_val);
+	k.pid = 16U; /* IsRebootRequired */
+	gb_pnp_set_dev_prop(dev, &k, 0x00000011U, sizeof(false_val), &false_val);
+	k.fmtid = fmt_install;
+	k.pid = 9U; /* DeviceContainer_InstallInProgress */
+	gb_pnp_set_dev_prop(dev, &k, 0x00000011U, sizeof(false_val), &false_val);
+	k.pid = 100U; /* InstallDate */
+	gb_pnp_set_dev_prop(dev, &k, 0x00000010U, sizeof(install_ft), &install_ft);
+	k.pid = 101U; /* FirstInstallDate */
+	gb_pnp_set_dev_prop(dev, &k, 0x00000010U, sizeof(install_ft), &install_ft);
+	k.pid = 102U; /* LastArrivalDate */
+	gb_pnp_set_dev_prop(dev, &k, 0x00000010U, sizeof(install_ft), &install_ft);
+}
+
+static void gb_input_populate_iface_props(struct gb_input_channel *ch,
+					  const GUID *iface_guid,
+					  const char *iface_link)
+{
+	static const GUID fmt_if = {
+		0x026e516eU, 0xb814U, 0x414bU,
+		{ 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22 }
+	};
+	static const GUID fmt_inst = {
+		0x78c34fc8U, 0x104aU, 0x4acaU,
+		{ 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 }
+	};
+	static const GUID fmt_cid = {
+		0x8c7ed206U, 0x3f8aU, 0x4827U,
+		{ 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c }
+	};
+	static const GUID base_cid = {
+		0x00000000U, 0x0000U, 0x0000U,
+		{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }
+	};
+	WCHAR link_w[160], inst_w[64];
+	UNICODE_STRING us;
+	struct gb_nt_devpropkey k;
+	s8 enabled = -1;
+	int n;
+
+	n = gb_ascii_to_utf16(iface_link, link_w, ARRAY_SIZE(link_w) - 1);
+	if (n <= 0)
+		return;
+	link_w[n] = 0;
+	us.Buffer = link_w;
+	us.Length = (USHORT)(n * sizeof(WCHAR));
+	us.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+
+	k.fmtid = fmt_if;
+	k.pid = 3U; /* Enabled */
+	gb_pnp_set_iface_prop(&us, &k, 0x11U, sizeof(enabled), &enabled);
+	k.pid = 4U; /* ClassGuid */
+	gb_pnp_set_iface_prop(&us, &k, 0x0DU, sizeof(*iface_guid), (PVOID)iface_guid);
+
+	k.fmtid = fmt_inst;
+	k.pid = 256U;
+	n = gb_ascii_to_utf16(ch->is_mouse ? "ROOT\\GLASSBONE_MOU\\0001" : "ROOT\\GLASSBONE_KBD\\0001",
+			      inst_w, ARRAY_SIZE(inst_w) - 1);
+	if (n > 0) {
+		inst_w[n] = 0;
+		gb_pnp_set_iface_prop(&us, &k, 0x12U, (ULONG)((n + 1) * sizeof(WCHAR)), inst_w);
+	}
+	k.fmtid = fmt_cid;
+	k.pid = 2U;
+	gb_pnp_set_iface_prop(&us, &k, 0x0DU, sizeof(base_cid), (PVOID)&base_cid);
 }
 
 static int gb_input_create_class_dev(struct gb_input_channel *ch,
@@ -689,6 +810,7 @@ static int gb_input_create_class_dev(struct gb_input_channel *ch,
 	dev->Flags &= ~0x00000080U; /* clear DO_DEVICE_INITIALIZING */
 	ch->dev_obj = dev;
 	gb_input_populate_props(ch, dev);
+	gb_input_populate_iface_props(ch, iface_guid, iface_link);
 
 	st = gb_dev_iface_register_builtin(dev, iface_guid, iface_link);
 	if (!NT_SUCCESS(st)) {

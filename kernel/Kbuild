@@ -3,5 +3,6 @@ glassbone-y := glassbone_main.o pe_loader.o nt_exports.o nt_ps.o nt_child.o nt_p
 glassbone-y += nt_afd.o
 glassbone-y += nt_cmnotify.o
 glassbone-y += nt_audio.o
+glassbone-y += nt_condrv.o
 glassbone-y += nt_power.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter

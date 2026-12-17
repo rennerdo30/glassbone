@@ -36,8 +36,19 @@ void gb_wnf_source_delete(struct gb_wnf_source *source);
 void gb_wnf_process_exit(struct pid *owner, u64 exec_id);
 
 int  gb_wnf_init(void);
+void gb_wnf_quiesce(void);
 void gb_wnf_exit(void);
 NTSTATUS gb_wnf_query_kernel(const u64 *state_name, u64 explicit_scope,
 			     u32 *change_stamp, void *buf, u32 *buf_size);
+NTSTATUS gb_wnf_update_kernel(const u64 *state_name, const void *buf, u32 len,
+			      const void *type_id, u64 explicit_scope,
+			      u32 match_stamp, bool check_stamp);
+NTSTATUS gb_wnf_subscribe_kernel(u64 state_name, u32 event_mask,
+				 u32 *io_stamp, u32 init_stamp,
+				 PVOID callback, PVOID callback_ctx,
+				 PVOID *out_sub);
+void gb_wnf_unsubscribe_kernel(PVOID sub_ptr);
+NTSTATUS gb_wnf_query_sub_kernel(PVOID sub_ptr, u32 *change_stamp,
+				 void *buf, u32 *buf_size);
 
 #endif /* _GLASSBONE_NT_WNF_H */

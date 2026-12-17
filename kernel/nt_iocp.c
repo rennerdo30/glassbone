@@ -29,6 +29,7 @@
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
+#include "nt_win32k_exports.h"
 
 #define GB_IOCP_ALL_ACCESS        0x001F0003U
 #define GB_WAIT_PKT_SET_STATE     0x0001U
@@ -164,7 +165,8 @@ static LIST_HEAD(gb_iocp_all_list);
 static inline bool gb_iocp_kthread_stopping(void)
 {
 	return (current->flags & PF_KTHREAD) &&
-	       (kthread_should_stop() || gb_ke_is_unloading());
+	       (kthread_should_stop() || gb_ke_is_unloading() ||
+		gb_w32_current_aborted());
 }
 
 /* ---- Object Manager Delete Procedures ---- */
@@ -706,6 +708,11 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 	for (;;) {
 		int rc;
 
+		if (gb_iocp_kthread_stopping()) {
+			gb_ob_dereference(obj);
+			*removed_out = 0;
+			return STATUS_ALERTED;
+		}
 		if (gb_ke_drain_io_apcs()) {
 			n = gb_iocp_pop_batch(iocp, entries, count);
 			if (n > 0)
@@ -715,6 +722,11 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 		if (n > 0)
 			break;
 		rc = gb_iocp_wait_for_data(iocp, timeout);
+		if (gb_iocp_kthread_stopping()) {
+			gb_ob_dereference(obj);
+			*removed_out = 0;
+			return STATUS_ALERTED;
+		}
 		if (gb_ke_drain_io_apcs())
 			continue;
 		if (rc == -ETIMEDOUT) {
@@ -1019,7 +1031,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a)
 		}
 		if (rc < 0) {
 			gb_ob_dereference(obj);
-			return GB_STATUS_KERNEL_APC;
+			return gb_iocp_kthread_stopping() ? STATUS_ALERTED : GB_STATUS_KERNEL_APC;
 		}
 	}
 	gb_ob_dereference(obj);
@@ -1111,6 +1123,8 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 			if (entries != stack_entries)
 				kfree(entries);
 			gb_ob_dereference(obj);
+			if (gb_iocp_kthread_stopping())
+				return STATUS_ALERTED;
 			return alertable ? STATUS_USER_APC : GB_STATUS_KERNEL_APC;
 		}
 	}
@@ -1689,7 +1703,7 @@ NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a)
 static bool gb_wf_has_work(struct gb_wf_obj *wf, struct gb_iocp_obj *iocp)
 {
 	return READ_ONCE(wf->shutdown) || READ_ONCE(iocp->depth) > 0 ||
-	       READ_ONCE(wf->pending_releases) > 0;
+	       READ_ONCE(wf->pending_releases) > 0 || gb_iocp_kthread_stopping();
 }
 
 /* x64 WORKER_FACTORY_DEFERRED_WORK. The caller still owns both the
@@ -1825,6 +1839,10 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 		spin_unlock_irqrestore(&wf->lock, flags);
 
 		rc = wait_event_interruptible(iocp->wq, gb_wf_has_work(wf, iocp));
+		if (gb_iocp_kthread_stopping()) {
+			st = STATUS_ALERTED;
+			break;
+		}
 		if (rc < 0) {
 			st = GB_STATUS_KERNEL_APC;
 			break;

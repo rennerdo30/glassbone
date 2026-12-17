@@ -516,7 +516,7 @@ def decode_scm(data, pid, before, after, manager):
         prior = before.get(host)
         if host_error:
             errors[name] = {"session": host_error}
-        elif host_sid != 0 or (kind & 0x30) not in (0x10, 0x20):  # SERVICE_WIN32
+        elif host_sid != 0 or (kind & 0x30) not in (0x10, 0x20, 0x30):  # Win10/11 split-svchost reports SERVICE_WIN32 (0x30)
             errors[name] = "wrong session or service type"
         elif (host_cid & 3 or host <= 1 or not prior or prior != after.get(host)
               or prior.parent != manager or prior.image != "svchost.exe"

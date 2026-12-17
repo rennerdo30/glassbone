@@ -20,6 +20,7 @@
 #include <linux/preempt.h>
 #include <linux/stdarg.h>
 #include <linux/file.h>
+#include <linux/uaccess.h>
 #include <crypto/hash.h>
 
 #include "nt_win32k_exports.h"
@@ -482,17 +483,42 @@ static NTSTATUS NTAPI w32_AlpcInitializeMessageAttribute(ULONG attr_flags,
 static PVOID NTAPI w32_AlpcGetMessageAttribute(struct gb_alpc_msg_attr *buf, ULONG attr_flag)
 {
 	size_t off = sizeof(struct gb_alpc_msg_attr);
+	PVOID res = NULL;
 	u32 bit;
 
-	if (!buf || !(buf->allocated_attributes & attr_flag))
-		return NULL;
-	for (bit = 0x80000000U; bit >= 0x02000000U; bit >>= 1) {
-		if (bit == attr_flag)
-			return (u8 *)buf + off;
-		if (buf->allocated_attributes & bit)
-			off += w32_alpc_attr_size(bit);
+	if (buf && attr_flag && !(attr_flag & (attr_flag - 1U)) &&
+	    (buf->allocated_attributes & attr_flag)) {
+		for (bit = 0x80000000U; bit >= 0x02000000U; bit >>= 1) {
+			if (bit == attr_flag) {
+				res = (u8 *)buf + off;
+				break;
+			}
+			if (buf->allocated_attributes & bit)
+				off += w32_alpc_attr_size(bit);
+		}
 	}
-	return NULL;
+	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD))) {
+		static atomic_t attr_logs = ATOMIC_INIT(0);
+
+		if (attr_flag != 0x20000000U || !res || atomic_inc_return(&attr_logs) <= 30) {
+			if (attr_flag == 0x20000000U && res) {
+				const u64 *q = (const u64 *)res;
+				const u32 *d = (const u32 *)res;
+
+				pr_info("glassbone[alpc]: kgetmsgattr comm=%s pid=%d flag=0x%x alloc=0x%x valid=0x%x pctx=%llx mctx=%llx seq=%u mid=%u cid=%u\n",
+					current->comm, task_pid_vnr(current), (u32)attr_flag,
+					buf ? (u32)buf->allocated_attributes : 0U,
+					buf ? (u32)buf->valid_attributes : 0U,
+					q[0], q[1], d[4], d[5], d[6]);
+			} else {
+				pr_info_ratelimited("glassbone[alpc]: kgetmsgattr comm=%s pid=%d flag=0x%x alloc=0x%x valid=0x%x ok=%u\n",
+						    current->comm, task_pid_vnr(current), (u32)attr_flag,
+						    buf ? (u32)buf->allocated_attributes : 0U,
+						    buf ? (u32)buf->valid_attributes : 0U, !!res);
+			}
+		}
+	}
+	return res;
 }
 
 static NTSTATUS w32_alpc_call(NTSTATUS (*fn)(bool, const u64 *), const u64 *args)
@@ -695,6 +721,14 @@ static NTSTATUS NTAPI w32_ZwAlpcOpenSenderProcess(PHANDLE proc_h, HANDLE port_h,
 	return w32_alpc_call(gb_alpc_NtAlpcOpenSenderProcess, a);
 }
 
+static NTSTATUS NTAPI w32_ZwAlpcImpersonateClientOfPort(HANDLE port_h, PVOID port_msg,
+							ULONG flags)
+{
+	u64 a[11] = { (u64)(uintptr_t)port_h, (u64)(uintptr_t)port_msg, (u64)flags };
+
+	return w32_alpc_call(gb_alpc_NtAlpcImpersonateClientOfPort, a);
+}
+
 static NTSTATUS NTAPI w32_LpcRequestPort(PVOID port_obj, PVOID msg)
 {
 	NTSTATUS st = gb_alpc_kernel_request_port(port_obj, msg);
@@ -721,6 +755,7 @@ static NTSTATUS NTAPI w32_LpcSendWaitReceivePort(PVOID port_obj, ULONG flags,
 		pr_info("glassbone[trace]: LpcSendWaitReceivePort(port=%px flags=0x%x send=%px recv=%px len=%zu) -> 0x%08x\n",
 			port_obj, flags, send_msg, recv_msg, len, (u32)st);
 	gb_uac_restore_if_active();
+	gb_maybe_terminate_stopping_kthread(st);
 	return st;
 }
 
@@ -800,28 +835,12 @@ static NTSTATUS NTAPI w32_ZwCancelWaitCompletionPacket(HANDLE pkt_h, BOOLEAN rem
 	return gb_wait_pkt_cancel_kernel(pkt_h, remove_signaled != 0);
 }
 
-/* Kernel-mode WNF state store (lightweight in-kernel cache for Ring-0 Ex*Wnf* / Zw*Wnf*) */
-struct gb_kwnf_entry {
-	struct list_head list;
-	u64 state_name;
-	u32 change_stamp;
-	u32 data_len;
-	u8 *data;
-};
-
-static DEFINE_SPINLOCK(gb_kwnf_lock);
-static LIST_HEAD(gb_kwnf_list);
+/* Kernel-mode WNF exports backed by the unified Ring-0 WNF store in nt_wnf.c */
 static atomic64_t gb_kwnf_name_seq = ATOMIC64_INIT(0x41C64E6DA3BC0001ULL);
 
-static struct gb_kwnf_entry *w32_kwnf_find_locked(u64 name)
+static inline bool w32_is_kernel_va(unsigned long addr)
 {
-	struct gb_kwnf_entry *e;
-
-	list_for_each_entry(e, &gb_kwnf_list, list) {
-		if (e->state_name == name)
-			return e;
-	}
-	return NULL;
+	return addr >= 0xffff800000000000UL;
 }
 
 static NTSTATUS NTAPI w32_ZwCreateWnfStateName(u64 *state_name, ULONG name_lifetime,
@@ -836,21 +855,8 @@ static NTSTATUS NTAPI w32_ZwCreateWnfStateName(u64 *state_name, ULONG name_lifet
 
 static NTSTATUS NTAPI w32_ZwDeleteWnfStateName(const u64 *state_name)
 {
-	struct gb_kwnf_entry *e;
-	unsigned long flags;
-	u8 *old = NULL;
-
 	if (!state_name)
 		return STATUS_INVALID_PARAMETER;
-	spin_lock_irqsave(&gb_kwnf_lock, flags);
-	e = w32_kwnf_find_locked(*state_name);
-	if (e) {
-		list_del(&e->list);
-		old = e->data;
-		kfree(e);
-	}
-	spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-	kfree(old);
 	return STATUS_SUCCESS;
 }
 
@@ -858,156 +864,99 @@ static NTSTATUS NTAPI w32_ZwUpdateWnfStateData(const u64 *state_name, const void
 					       ULONG len, PVOID type_id, PVOID scope,
 					       ULONG match_stamp, ULONG check_stamp)
 {
-	struct gb_kwnf_entry *e;
-	u8 *copy = NULL, *old = NULL;
-	unsigned long flags;
-
-	if (!state_name)
-		return STATUS_INVALID_PARAMETER;
-	if (len > 4096)
-		return STATUS_INVALID_PARAMETER;
-	if (len && buf) {
-		copy = kmemdup(buf, len, GFP_KERNEL);
-		if (!copy)
-			return STATUS_NO_MEMORY;
-	}
-	spin_lock_irqsave(&gb_kwnf_lock, flags);
-	e = w32_kwnf_find_locked(*state_name);
-	if (!e) {
-		e = kzalloc(sizeof(*e), GFP_ATOMIC);
-		if (!e) {
-			spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-			kfree(copy);
-			return STATUS_NO_MEMORY;
-		}
-		e->state_name = *state_name;
-		list_add_tail(&e->list, &gb_kwnf_list);
-	}
-	old = e->data;
-	e->data = copy;
-	e->data_len = len;
-	e->change_stamp++;
-	spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-	kfree(old);
-	return STATUS_SUCCESS;
+	return gb_wnf_update_kernel(state_name, buf, len, type_id,
+				    (u64)(uintptr_t)scope, match_stamp,
+				    check_stamp != 0);
 }
 
 static NTSTATUS NTAPI w32_ZwQueryWnfStateNameInformation(const u64 *state_name,
 							 ULONG info_class, PVOID scope,
 							 PVOID info_buf, ULONG info_len)
 {
-	if (!info_buf || info_len < sizeof(ULONG))
-		return STATUS_BUFFER_TOO_SMALL;
-	*(ULONG *)info_buf = 1; /* name exists / subscribers present */
+	u32 result = 0;
+
+	if (!state_name || !info_buf)
+		return STATUS_INVALID_PARAMETER;
+	if (info_len != sizeof(u8) && info_len < sizeof(u32))
+		return STATUS_INVALID_PARAMETER;
+	if (info_class == 0 /* WnfInfoStateNameExist */ && scope)
+		return STATUS_INVALID_PARAMETER;
+
+	switch (info_class) {
+	case 0: { /* WnfInfoStateNameExist */
+		u32 stamp = 0, sz = 0;
+		u64 dec = *state_name ^ 0x41C64E6DA3BC0074ULL;
+		u32 ver = (u32)(dec & 0xFULL);
+		u32 lifetime = (u32)((dec >> 4) & 3ULL);
+		u32 wscope = (u32)((dec >> 6) & 0xFULL);
+
+		(void)gb_wnf_query_kernel(state_name, 0, &stamp, NULL, &sz);
+		if (stamp != 0 || sz != 0) {
+			result = 1U;
+		} else if (lifetime == 0U /* WellKnown */ && ver == 1U && wscope <= 4U) {
+			struct gb_se_captured_sd *sd = NULL;
+			NTSTATUS st = gb_cm_notification_sd(*state_name, &sd);
+
+			if (NT_SUCCESS(st)) {
+				gb_se_release_state_sd(sd);
+				result = 1U;
+			} else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+				return st;
+			}
+		}
+		break;
+	}
+	case 1: /* WnfInfoSubscribersPresent */
+		result = 1U;
+		break;
+	case 2: /* WnfInfoIsQuiescent */
+		result = 1U;
+		break;
+	default:
+		return STATUS_INVALID_INFO_CLASS;
+	}
+
+	if (info_len == sizeof(u8))
+		*(u8 *)info_buf = result ? 1U : 0U;
+	else
+		*(u32 *)info_buf = result;
 	return STATUS_SUCCESS;
 }
-
-struct gb_kwnf_sub {
-	u32 magic;
-	u32 event_mask;
-	u64 state_name;
-	PVOID callback;
-	PVOID callback_ctx;
-};
-
-#define GB_KWNF_SUB_MAGIC 0x4B574E46U
 
 static NTSTATUS NTAPI w32_ExQueryWnfStateData(PVOID sub_ptr, PULONG change_stamp,
 					      PVOID buf, PULONG buf_sz)
 {
-	const struct gb_kwnf_sub *sub = sub_ptr;
-	struct gb_kwnf_entry *e;
-	unsigned long flags;
-	u32 stamp = 0, cap = buf_sz ? *buf_sz : 0;
-	u32 klen = cap;
-	NTSTATUS st;
-
-	if (!sub || sub->magic != GB_KWNF_SUB_MAGIC) {
-		if (change_stamp)
-			*change_stamp = 0;
-		if (buf_sz)
-			*buf_sz = 0;
-		return STATUS_SUCCESS;
-	}
-
-	/* First check the real Ring-0 WNF store shared with user-mode services. */
-	st = gb_wnf_query_kernel(&sub->state_name, 0, &stamp, buf, &klen);
-	if (st == STATUS_BUFFER_TOO_SMALL) {
-		if (change_stamp)
-			*change_stamp = stamp;
-		if (buf_sz)
-			*buf_sz = klen;
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	if (NT_SUCCESS(st) && (stamp != 0 || klen != 0)) {
-		if (change_stamp)
-			*change_stamp = stamp;
-		if (buf_sz)
-			*buf_sz = klen;
-		return STATUS_SUCCESS;
-	}
-
-	/* Fall back to kernel-only WNF entries written via w32_ZwUpdateWnfStateData. */
-	spin_lock_irqsave(&gb_kwnf_lock, flags);
-	e = w32_kwnf_find_locked(sub->state_name);
-	if (!e) {
-		spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-		if (change_stamp)
-			*change_stamp = 0;
-		if (buf_sz)
-			*buf_sz = 0;
-		return STATUS_SUCCESS;
-	}
-	if (change_stamp)
-		*change_stamp = e->change_stamp;
-	if (buf_sz)
-		*buf_sz = e->data_len;
-	if (e->data_len > cap) {
-		spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	if (e->data_len && buf && e->data)
-		memcpy(buf, e->data, e->data_len);
-	spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-	return STATUS_SUCCESS;
+	return gb_wnf_query_sub_kernel(sub_ptr, change_stamp, buf, buf_sz);
 }
 
 static NTSTATUS NTAPI w32_ExSubscribeWnfStateChange(PVOID *sub_out, const u64 *state_name,
 						    ULONG event_mask, PULONG change_stamp,
 						    PVOID callback, PVOID callback_ctx)
 {
-	struct gb_kwnf_sub *sub;
+	bool stamp_is_ptr;
+	u32 init_stamp;
 
-	if (!sub_out)
+	if (!sub_out || !state_name)
 		return STATUS_INVALID_PARAMETER;
-	sub = kzalloc(sizeof(*sub), GFP_KERNEL);
-	if (!sub)
-		return STATUS_NO_MEMORY;
-	sub->magic = GB_KWNF_SUB_MAGIC;
-	sub->event_mask = event_mask;
-	sub->state_name = state_name ? *state_name : 0;
-	sub->callback = callback;
-	sub->callback_ctx = callback_ctx;
-	if (unlikely(gb_trace_session) && state_name)
-		pr_info_ratelimited("glassbone[session]: ExSubscribeWnfStateChange name=0x%016llx mask=0x%x\n",
-				    (unsigned long long)*state_name, event_mask);
-	if (change_stamp) {
-		u32 stp = 0, zero = 0;
 
-		if (state_name &&
-		    (gb_wnf_query_kernel(state_name, 0, &stp, NULL, &zero) == STATUS_SUCCESS ||
-		     stp != 0))
-			*change_stamp = stp;
-		else
-			*change_stamp = 0;
-	}
-	*sub_out = sub;
-	return STATUS_SUCCESS;
+	stamp_is_ptr = change_stamp && w32_is_kernel_va((unsigned long)change_stamp);
+	init_stamp = stamp_is_ptr ? *change_stamp : (u32)(uintptr_t)change_stamp;
+
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[wnf]: ksub name=0x%016llx mask=0x%x arg4=0x%llx(ptr=%d,init=%u) cb=%px ctx=%px\n",
+			(unsigned long long)*state_name, event_mask,
+			(unsigned long long)(uintptr_t)change_stamp, stamp_is_ptr,
+			init_stamp, callback, callback_ctx);
+
+	return gb_wnf_subscribe_kernel(*state_name, event_mask,
+				       stamp_is_ptr ? change_stamp : NULL,
+				       init_stamp, callback, callback_ctx,
+				       sub_out);
 }
 
 static NTSTATUS NTAPI w32_ExUnsubscribeWnfStateChange(PVOID sub)
 {
-	kfree(sub);
+	gb_wnf_unsubscribe_kernel(sub);
 	return STATUS_SUCCESS;
 }
 
@@ -1047,6 +996,7 @@ static NTSTATUS NTAPI w32_ObWaitForMultipleObjects(ULONG count, HANDLE *handles,
 	st = gb_ke_wait(count, objs, wait_type, wait_mode, alertable != 0, tp);
 	while (refd > 0)
 		gb_ob_dereference(objs[--refd]);
+	gb_maybe_terminate_stopping_kthread(st);
 	return st;
 }
 
@@ -1335,41 +1285,39 @@ static NTSTATUS NTAPI w32_SeIsParentOfChildAppContainer(PVOID parent_sid, PVOID 
 static BOOLEAN NTAPI w32_SeSecurityAttributePresent(PVOID token, PUNICODE_STRING name)
 {
 	(void)token;
-	(void)name;
+	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD))) {
+		static atomic_t secattr_logs = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&secattr_logs) <= 30) {
+			char nbuf[96] = "<null>";
+
+			if (name && name->Buffer && name->Length) {
+				size_t i, n = min_t(size_t, name->Length / sizeof(WCHAR),
+						    sizeof(nbuf) - 1);
+
+				for (i = 0; i < n; i++)
+					nbuf[i] = name->Buffer[i] < 0x80U ?
+						  (char)name->Buffer[i] : '?';
+				nbuf[n] = '\0';
+			}
+			pr_info("glassbone[se]: kSeSecurityAttributePresent comm=%s pid=%d attr='%s' -> 0\n",
+				current->comm, task_pid_vnr(current), nbuf);
+		}
+	}
 	return 0;
 }
 
-static NTSTATUS NTAPI w32_SeConvertStringSecurityDescriptorToSecurityDescriptor(
-	PUNICODE_STRING str_sd, ULONG rev, PVOID *sd_out, PULONG sd_len)
-{
-	u8 *sd;
-
-	if (!sd_out)
-		return STATUS_INVALID_PARAMETER;
-	/* Minimal valid self-relative SECURITY_DESCRIPTOR (20 bytes, rev=1, SE_SELF_RELATIVE) */
-	sd = gb_nt_pool_alloc(20, 0x64536553U, true);
-	if (!sd)
-		return STATUS_NO_MEMORY;
-	sd[0] = 1; /* Revision */
-	sd[2] = 0x04; /* SE_DACL_PRESENT */
-	sd[3] = 0x80; /* SE_SELF_RELATIVE */
-	*sd_out = sd;
-	if (sd_len)
-		*sd_len = 20;
-	return STATUS_SUCCESS;
-}
-
-static bool w32_parse_sid_u64(const WCHAR **pp, u64 max_val, u64 *out)
+static bool w32_parse_sid_u64(const WCHAR **pp, const WCHAR *end, u64 max_val, u64 *out)
 {
 	const WCHAR *p = *pp;
 	u64 val = 0, base = 10;
 	bool any = false;
 
-	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+	if (p + 1 < end && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
 		base = 16;
 		p += 2;
 	}
-	while (*p) {
+	while (p < end && *p) {
 		u64 digit;
 		WCHAR ch = *p;
 
@@ -1394,39 +1342,34 @@ static bool w32_parse_sid_u64(const WCHAR **pp, u64 max_val, u64 *out)
 	return true;
 }
 
-static NTSTATUS w32_alloc_sid_pool(u8 rev, u64 auth, const u32 *subs,
-				   u8 sub_count, PVOID *sid_out)
+static bool w32_encode_sid_buf(u8 rev, u64 auth, const u32 *subs, u8 sub_count,
+			       u8 *out_buf, u8 *out_len)
 {
-	size_t len = 8 + (size_t)sub_count * 4;
-	u8 *sid;
 	u8 i;
 
 	if (rev != 1 || sub_count > 15 || auth > 0xFFFFFFFFFFFFULL)
-		return STATUS_INVALID_SID;
-	sid = gb_nt_pool_alloc(len, 0x69536553U, true);
-	if (!sid)
-		return STATUS_NO_MEMORY;
-	sid[0] = rev;
-	sid[1] = sub_count;
-	sid[2] = (u8)((auth >> 40) & 0xffU);
-	sid[3] = (u8)((auth >> 32) & 0xffU);
-	sid[4] = (u8)((auth >> 24) & 0xffU);
-	sid[5] = (u8)((auth >> 16) & 0xffU);
-	sid[6] = (u8)((auth >> 8) & 0xffU);
-	sid[7] = (u8)(auth & 0xffU);
+		return false;
+	out_buf[0] = rev;
+	out_buf[1] = sub_count;
+	out_buf[2] = (u8)((auth >> 40) & 0xffU);
+	out_buf[3] = (u8)((auth >> 32) & 0xffU);
+	out_buf[4] = (u8)((auth >> 24) & 0xffU);
+	out_buf[5] = (u8)((auth >> 16) & 0xffU);
+	out_buf[6] = (u8)((auth >> 8) & 0xffU);
+	out_buf[7] = (u8)(auth & 0xffU);
 	for (i = 0; i < sub_count; i++) {
 		u32 v = subs[i];
 
-		sid[8 + i * 4 + 0] = (u8)(v & 0xffU);
-		sid[8 + i * 4 + 1] = (u8)((v >> 8) & 0xffU);
-		sid[8 + i * 4 + 2] = (u8)((v >> 16) & 0xffU);
-		sid[8 + i * 4 + 3] = (u8)((v >> 24) & 0xffU);
+		out_buf[8 + i * 4 + 0] = (u8)(v & 0xffU);
+		out_buf[8 + i * 4 + 1] = (u8)((v >> 8) & 0xffU);
+		out_buf[8 + i * 4 + 2] = (u8)((v >> 16) & 0xffU);
+		out_buf[8 + i * 4 + 3] = (u8)((v >> 24) & 0xffU);
 	}
-	*sid_out = sid;
-	return STATUS_SUCCESS;
+	*out_len = (u8)(8U + (size_t)sub_count * 4U);
+	return true;
 }
 
-static NTSTATUS NTAPI w32_SeConvertStringSidToSid(const WCHAR *str_sid, PVOID *sid_out)
+static bool w32_parse_sid_str(const WCHAR *s, size_t nchars, u8 *out_buf, u8 *out_len)
 {
 	static const struct {
 		char tag[2];
@@ -1439,6 +1382,13 @@ static NTSTATUS NTAPI w32_SeConvertStringSidToSid(const WCHAR *str_sid, PVOID *s
 		{ { 'B', 'U' },  5, 2, { 32, 545 } },
 		{ { 'B', 'G' },  5, 2, { 32, 546 } },
 		{ { 'P', 'U' },  5, 2, { 32, 547 } },
+		{ { 'A', 'O' },  5, 2, { 32, 548 } },
+		{ { 'S', 'O' },  5, 2, { 32, 549 } },
+		{ { 'P', 'O' },  5, 2, { 32, 550 } },
+		{ { 'B', 'O' },  5, 2, { 32, 551 } },
+		{ { 'R', 'D' },  5, 2, { 32, 555 } },
+		{ { 'M', 'U' },  5, 2, { 32, 558 } },
+		{ { 'R', 'M' },  5, 2, { 32, 580 } },
 		{ { 'W', 'D' },  1, 1, { 0 } },
 		{ { 'A', 'U' },  5, 1, { 11 } },
 		{ { 'L', 'S' },  5, 1, { 19 } },
@@ -1462,50 +1412,513 @@ static NTSTATUS NTAPI w32_SeConvertStringSidToSid(const WCHAR *str_sid, PVOID *s
 		{ { 'S', 'I' }, 16, 1, { 16384 } },
 		{ { 'U', 'D' },  5, 6, { 84, 0, 0, 0, 0, 0 } },
 	};
-	const WCHAR *p;
+	const WCHAR *p = s, *end = s + nchars;
 	u64 rev = 0, auth = 0;
 	u32 subs[15];
 	u8 sub_count = 0;
 
-	if (sid_out)
-		*sid_out = NULL;
-	if (!str_sid || !sid_out || !str_sid[0])
-		return STATUS_INVALID_PARAMETER;
-
-	if (str_sid[1] && !str_sid[2] && str_sid[0] < 128 && str_sid[1] < 128) {
-		char c0 = (char)toupper((unsigned char)str_sid[0]);
-		char c1 = (char)toupper((unsigned char)str_sid[1]);
+	if (!s || nchars == 0)
+		return false;
+	if (nchars == 2 && s[0] < 128 && s[1] < 128) {
+		char c0 = (char)toupper((unsigned char)s[0]);
+		char c1 = (char)toupper((unsigned char)s[1]);
 		size_t i;
 
 		for (i = 0; i < ARRAY_SIZE(aliases); i++) {
 			if (aliases[i].tag[0] == c0 && aliases[i].tag[1] == c1)
-				return w32_alloc_sid_pool(1, aliases[i].auth,
+				return w32_encode_sid_buf(1, aliases[i].auth,
 							  aliases[i].subs,
-							  aliases[i].count, sid_out);
+							  aliases[i].count,
+							  out_buf, out_len);
 		}
-		return STATUS_INVALID_SID;
+		return false;
 	}
-
-	p = str_sid;
-	if ((*p != 'S' && *p != 's') || p[1] != '-')
-		return STATUS_INVALID_SID;
+	if (nchars < 4 || (p[0] != 'S' && p[0] != 's') || p[1] != '-')
+		return false;
 	p += 2;
-	if (!w32_parse_sid_u64(&p, 255, &rev) || rev != 1 || *p != '-')
-		return STATUS_INVALID_SID;
+	if (!w32_parse_sid_u64(&p, end, 255, &rev) || rev != 1 || p >= end || *p != '-')
+		return false;
 	p++;
-	if (!w32_parse_sid_u64(&p, 0xFFFFFFFFFFFFULL, &auth))
-		return STATUS_INVALID_SID;
-	while (*p == '-') {
+	if (!w32_parse_sid_u64(&p, end, 0xFFFFFFFFFFFFULL, &auth))
+		return false;
+	while (p < end && *p == '-') {
 		u64 sub = 0;
 
 		p++;
-		if (sub_count >= 15 || !w32_parse_sid_u64(&p, 0xFFFFFFFFULL, &sub))
-			return STATUS_INVALID_SID;
+		if (sub_count >= 15 || !w32_parse_sid_u64(&p, end, 0xFFFFFFFFULL, &sub))
+			return false;
 		subs[sub_count++] = (u32)sub;
 	}
-	if (*p != 0)
-		return STATUS_INVALID_SID;
-	return w32_alloc_sid_pool((u8)rev, auth, subs, sub_count, sid_out);
+	if (p != end)
+		return false;
+	return w32_encode_sid_buf((u8)rev, auth, subs, sub_count, out_buf, out_len);
+}
+
+static NTSTATUS NTAPI w32_SeConvertStringSidToSid(const void *str_arg, PVOID *sid_out)
+{
+	WCHAR wbuf[257];
+	u8 raw[68];
+	u8 raw_len = 0;
+	size_t nchars = 0;
+	u8 *sid;
+	NTSTATUS st;
+
+	if (sid_out)
+		*sid_out = NULL;
+	if (!str_arg || !sid_out)
+		return STATUS_INVALID_PARAMETER;
+
+	/*
+	 * Probe whether caller passed PCWSTR (null-terminated UTF-16LE) or
+	 * PUNICODE_STRING so both conventions work safely without faulting.
+	 */
+	{
+		u8 hdr[16] = { };
+		const WCHAR *src = str_arg;
+		size_t max_chars = 256;
+
+		if (!copy_from_kernel_nofault(hdr, str_arg, sizeof(hdr))) {
+			u16 ulen = *(const u16 *)(hdr + 0);
+			u16 umax = *(const u16 *)(hdr + 2);
+			u64 uptr = *(const u64 *)(hdr + 8);
+			WCHAR w0 = *(const WCHAR *)(hdr + 0);
+			WCHAR w1 = *(const WCHAR *)(hdr + 2);
+
+			if (!((w0 == 'S' || w0 == 's') && w1 == '-') &&
+			    ulen > 0 && !(ulen & 1U) && ulen <= umax && umax <= 1024U &&
+			    uptr >= (u64)PAGE_OFFSET) {
+				src = (const WCHAR *)(uintptr_t)uptr;
+				max_chars = min_t(size_t, ulen / 2U, 256U);
+			}
+		}
+		while (nchars < max_chars) {
+			WCHAR ch = 0;
+
+			if (copy_from_kernel_nofault(&ch, src + nchars, sizeof(ch)))
+				break;
+			if (!ch)
+				break;
+			wbuf[nchars++] = ch;
+		}
+		wbuf[nchars] = 0;
+	}
+
+	if (!nchars)
+		st = STATUS_INVALID_PARAMETER;
+	else if (!w32_parse_sid_str(wbuf, nchars, raw, &raw_len))
+		st = STATUS_INVALID_SID;
+	else {
+		sid = gb_nt_pool_alloc(raw_len, 0x69536553U, true);
+		if (!sid) {
+			st = STATUS_NO_MEMORY;
+		} else {
+			memcpy(sid, raw, raw_len);
+			*sid_out = sid;
+			st = STATUS_SUCCESS;
+		}
+	}
+
+	if (unlikely(gb_trace_session)) {
+		char asc[160];
+		size_t k, show = min_t(size_t, nchars, sizeof(asc) - 1);
+
+		for (k = 0; k < show; k++)
+			asc[k] = (wbuf[k] >= 32 && wbuf[k] < 127) ? (char)wbuf[k] : '?';
+		asc[show] = '\0';
+		pr_info_ratelimited("glassbone[se]: SeConvertStringSidToSid comm=%s '%s' (nchars=%zu sub=%u len=%u) -> 0x%08x\n",
+				    current->comm, asc, nchars,
+				    NT_SUCCESS(st) ? (u32)raw[1] : 0U,
+				    NT_SUCCESS(st) ? (u32)raw_len : 0U, (u32)st);
+	}
+	return st;
+}
+
+static bool w32_sddl_parse_rights(const WCHAR *s, size_t n, u32 *out_mask)
+{
+	static const struct {
+		char tag[2];
+		u32 mask;
+	} rmap[] = {
+		{ { 'G', 'A' }, 0x10000000U }, { { 'G', 'R' }, 0x80000000U },
+		{ { 'G', 'W' }, 0x40000000U }, { { 'G', 'X' }, 0x20000000U },
+		{ { 'R', 'C' }, 0x00020000U }, { { 'S', 'D' }, 0x00010000U },
+		{ { 'W', 'D' }, 0x00040000U }, { { 'W', 'O' }, 0x00080000U },
+		{ { 'F', 'A' }, 0x001F01FFU }, { { 'F', 'R' }, 0x00120089U },
+		{ { 'F', 'W' }, 0x00120116U }, { { 'F', 'X' }, 0x001200A0U },
+		{ { 'K', 'A' }, 0x000F003FU }, { { 'K', 'R' }, 0x00020019U },
+		{ { 'K', 'W' }, 0x00020006U }, { { 'K', 'X' }, 0x00020019U },
+		{ { 'C', 'C' }, 0x00000001U }, { { 'D', 'C' }, 0x00000002U },
+		{ { 'L', 'C' }, 0x00000004U }, { { 'S', 'W' }, 0x00000008U },
+		{ { 'R', 'P' }, 0x00000010U }, { { 'W', 'P' }, 0x00000020U },
+		{ { 'D', 'T' }, 0x00000040U }, { { 'L', 'O' }, 0x00000080U },
+		{ { 'C', 'R' }, 0x00000100U }, { { 'N', 'W' }, 0x00000001U },
+		{ { 'N', 'R' }, 0x00000002U }, { { 'N', 'X' }, 0x00000004U },
+	};
+	u32 mask = 0;
+	size_t i = 0;
+
+	if (n == 0) {
+		*out_mask = 0;
+		return true;
+	}
+	if (n >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		const WCHAR *p = s;
+		u64 v = 0;
+
+		if (!w32_parse_sid_u64(&p, s + n, 0xFFFFFFFFULL, &v) || p != s + n)
+			return false;
+		*out_mask = (u32)v;
+		return true;
+	}
+	if (n & 1)
+		return false;
+	while (i + 1 < n) {
+		char c0, c1;
+		bool found = false;
+		size_t k;
+
+		if (s[i] >= 128 || s[i + 1] >= 128)
+			return false;
+		c0 = (char)toupper((unsigned char)s[i]);
+		c1 = (char)toupper((unsigned char)s[i + 1]);
+		for (k = 0; k < ARRAY_SIZE(rmap); k++) {
+			if (rmap[k].tag[0] == c0 && rmap[k].tag[1] == c1) {
+				mask |= rmap[k].mask;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+		i += 2;
+	}
+	*out_mask = mask;
+	return true;
+}
+
+static bool w32_sddl_parse_acl(const WCHAR **pp, const WCHAR *end, bool is_sacl,
+			       u16 *ctrl_out, bool *null_acl_out,
+			       u8 *acl_buf, size_t acl_cap, u32 *acl_len_out, u16 *ace_cnt_out)
+{
+	const WCHAR *p = *pp;
+	u16 ctrl = is_sacl ? 0x0010U : 0x0004U; /* SE_SACL_PRESENT / SE_DACL_PRESENT */
+	u32 off = 8;
+	u16 ace_cnt = 0;
+
+	*null_acl_out = false;
+	*acl_len_out = 0;
+	*ace_cnt_out = 0;
+
+	/* Optional NO_ACCESS_CONTROL -> NULL DACL/SACL */
+	if ((size_t)(end - p) >= 17) {
+		static const char nac[] = "NO_ACCESS_CONTROL";
+		size_t k;
+		bool match = true;
+
+		for (k = 0; k < 17; k++) {
+			if (p[k] >= 128 || toupper((unsigned char)p[k]) != nac[k]) {
+				match = false;
+				break;
+			}
+		}
+		if (match) {
+			*pp = p + 17;
+			*ctrl_out |= ctrl;
+			*null_acl_out = true;
+			return true;
+		}
+	}
+
+	/* Control flags before '(' */
+	while (p < end && *p != '(') {
+		if (p + 1 < end && p[1] == ':')
+			break; /* next section */
+		if (*p == 'P' || *p == 'p') {
+			ctrl |= is_sacl ? 0x2000U : 0x1000U;
+			p++;
+		} else if (p + 1 < end &&
+			   (*p == 'A' || *p == 'a') &&
+			   (p[1] == 'I' || p[1] == 'i')) {
+			ctrl |= is_sacl ? 0x0800U : 0x0400U;
+			p += 2;
+		} else if (p + 1 < end &&
+			   (*p == 'A' || *p == 'a') &&
+			   (p[1] == 'R' || p[1] == 'r')) {
+			ctrl |= is_sacl ? 0x0200U : 0x0100U;
+			p += 2;
+		} else {
+			p++;
+		}
+	}
+
+	/* Parse zero or more (type;flags;rights;obj_guid;inh_guid;sid[;cond]) ACEs */
+	while (p < end && *p == '(') {
+		const WCHAR *close = p + 1;
+		const WCHAR *fields[7];
+		size_t flens[7];
+		int nf = 0;
+		const WCHAR *fstart;
+		u8 ace_type = 0, ace_flags = 0, sid_len = 0;
+		u8 sid_raw[68];
+		u32 mask = 0, ace_sz;
+		bool skip = false;
+
+		while (close < end && *close != ')')
+			close++;
+		if (close >= end)
+			return false;
+		fstart = p + 1;
+		while (fstart <= close && nf < 7) {
+			const WCHAR *semi = fstart;
+
+			while (semi < close && *semi != ';')
+				semi++;
+			fields[nf] = fstart;
+			flens[nf] = (size_t)(semi - fstart);
+			nf++;
+			if (semi >= close)
+				break;
+			fstart = semi + 1;
+		}
+		p = close + 1;
+		if (nf < 6)
+			continue;
+
+		/* ACE type */
+		if (flens[0] == 1 && (fields[0][0] == 'A' || fields[0][0] == 'a'))
+			ace_type = 0; /* ACCESS_ALLOWED_ACE_TYPE */
+		else if (flens[0] == 1 && (fields[0][0] == 'D' || fields[0][0] == 'd'))
+			ace_type = 1; /* ACCESS_DENIED_ACE_TYPE */
+		else if (flens[0] == 2 &&
+			 (fields[0][0] == 'A' || fields[0][0] == 'a') &&
+			 (fields[0][1] == 'U' || fields[0][1] == 'u'))
+			ace_type = 2; /* SYSTEM_AUDIT_ACE_TYPE */
+		else if (flens[0] == 2 &&
+			 (fields[0][0] == 'M' || fields[0][0] == 'm') &&
+			 (fields[0][1] == 'L' || fields[0][1] == 'l'))
+			ace_type = 0x11; /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */
+		else
+			skip = true;
+		if (skip)
+			continue;
+
+		/* ACE flags */
+		if ((flens[1] & 1) == 0) {
+			size_t k;
+
+			for (k = 0; k + 1 < flens[1]; k += 2) {
+				char c0 = (fields[1][k] < 128) ?
+					  (char)toupper((unsigned char)fields[1][k]) : 0;
+				char c1 = (fields[1][k + 1] < 128) ?
+					  (char)toupper((unsigned char)fields[1][k + 1]) : 0;
+
+				if (c0 == 'O' && c1 == 'I') ace_flags |= 0x01;
+				else if (c0 == 'C' && c1 == 'I') ace_flags |= 0x02;
+				else if (c0 == 'N' && c1 == 'P') ace_flags |= 0x04;
+				else if (c0 == 'I' && c1 == 'O') ace_flags |= 0x08;
+				else if (c0 == 'I' && c1 == 'D') ace_flags |= 0x10;
+				else if (c0 == 'S' && c1 == 'A') ace_flags |= 0x40;
+				else if (c0 == 'F' && c1 == 'A') ace_flags |= 0x80;
+			}
+		}
+
+		if (!w32_sddl_parse_rights(fields[2], flens[2], &mask))
+			continue;
+		if (!w32_parse_sid_str(fields[5], flens[5], sid_raw, &sid_len))
+			continue;
+
+		ace_sz = 8U + sid_len;
+		if (off + ace_sz > acl_cap)
+			return false;
+		acl_buf[off + 0] = ace_type;
+		acl_buf[off + 1] = ace_flags;
+		*(u16 *)(acl_buf + off + 2) = (u16)ace_sz;
+		*(u32 *)(acl_buf + off + 4) = mask;
+		memcpy(acl_buf + off + 8, sid_raw, sid_len);
+		off += ace_sz;
+		ace_cnt++;
+	}
+
+	/* Fill 8-byte ACL header */
+	acl_buf[0] = 2; /* ACL_REVISION */
+	acl_buf[1] = 0;
+	*(u16 *)(acl_buf + 2) = (u16)off;
+	*(u16 *)(acl_buf + 4) = ace_cnt;
+	*(u16 *)(acl_buf + 6) = 0;
+
+	*pp = p;
+	*ctrl_out |= ctrl;
+	*acl_len_out = off;
+	*ace_cnt_out = ace_cnt;
+	return true;
+}
+
+static NTSTATUS NTAPI w32_SeConvertStringSecurityDescriptorToSecurityDescriptor(
+	const void *str_arg, ULONG rev, PVOID *sd_out, PULONG sd_len)
+{
+	WCHAR *wbuf = NULL;
+	size_t nchars = 0;
+	u8 owner[68], group[68];
+	u8 owner_len = 0, group_len = 0;
+	u8 *dacl_buf = NULL, *sacl_buf = NULL;
+	u32 dacl_len = 0, sacl_len = 0;
+	u16 dacl_aces = 0, sacl_aces = 0;
+	bool has_dacl = false, dacl_null = false;
+	bool has_sacl = false, sacl_null = false;
+	u16 ctrl = 0x8000U; /* SE_SELF_RELATIVE */
+	const WCHAR *p, *end;
+	u32 total, cur, o_off = 0, g_off = 0, s_off = 0, d_off = 0;
+	u8 *sd;
+
+	if (!sd_out)
+		return STATUS_INVALID_PARAMETER;
+	*sd_out = NULL;
+	if (sd_len)
+		*sd_len = 0;
+	if (!str_arg || (rev && rev != 1U))
+		return STATUS_INVALID_PARAMETER;
+
+	wbuf = kmalloc_array(2049, sizeof(WCHAR), GFP_KERNEL);
+	dacl_buf = kzalloc(4096, GFP_KERNEL);
+	sacl_buf = kzalloc(1024, GFP_KERNEL);
+	if (!wbuf || !dacl_buf || !sacl_buf) {
+		kfree(wbuf);
+		kfree(dacl_buf);
+		kfree(sacl_buf);
+		return STATUS_NO_MEMORY;
+	}
+
+	/*
+	 * Windows ntoskrnl!SeConvertStringSecurityDescriptorToSecurityDescriptor
+	 * takes PCWSTR (null-terminated UTF-16LE). Probe the header safely so a
+	 * PUNICODE_STRING caller cannot fault either.
+	 */
+	{
+		u8 hdr[16] = { };
+		const WCHAR *src = str_arg;
+		size_t max_chars = 2048;
+
+		if (!copy_from_kernel_nofault(hdr, str_arg, sizeof(hdr))) {
+			u16 ulen = *(const u16 *)(hdr + 0);
+			u16 umax = *(const u16 *)(hdr + 2);
+			u64 uptr = *(const u64 *)(hdr + 8);
+			WCHAR w0 = *(const WCHAR *)(hdr + 0);
+			WCHAR w1 = *(const WCHAR *)(hdr + 2);
+
+			if (w1 != ':' && w0 != '(' &&
+			    ulen > 0 && !(ulen & 1U) && ulen <= umax && umax <= 8192U &&
+			    uptr >= (u64)PAGE_OFFSET) {
+				src = (const WCHAR *)(uintptr_t)uptr;
+				max_chars = min_t(size_t, ulen / 2U, 2048U);
+			}
+		}
+		while (nchars < max_chars) {
+			WCHAR ch = 0;
+
+			if (copy_from_kernel_nofault(&ch, src + nchars, sizeof(ch)))
+				break;
+			if (!ch)
+				break;
+			wbuf[nchars++] = ch;
+		}
+		wbuf[nchars] = 0;
+	}
+
+	p = wbuf;
+	end = wbuf + nchars;
+	while (p + 1 < end) {
+		WCHAR sec = *p;
+
+		if (p[1] != ':') {
+			p++;
+			continue;
+		}
+		p += 2;
+		if (sec == 'O' || sec == 'o' || sec == 'G' || sec == 'g') {
+			const WCHAR *sstart = p;
+
+			while (p < end && !(p + 1 < end && p[1] == ':'))
+				p++;
+			if (sec == 'O' || sec == 'o')
+				(void)w32_parse_sid_str(sstart, (size_t)(p - sstart),
+							owner, &owner_len);
+			else
+				(void)w32_parse_sid_str(sstart, (size_t)(p - sstart),
+							group, &group_len);
+		} else if (sec == 'D' || sec == 'd') {
+			if (w32_sddl_parse_acl(&p, end, false, &ctrl, &dacl_null,
+					       dacl_buf, 4096, &dacl_len, &dacl_aces))
+				has_dacl = true;
+		} else if (sec == 'S' || sec == 's') {
+			if (w32_sddl_parse_acl(&p, end, true, &ctrl, &sacl_null,
+					       sacl_buf, 1024, &sacl_len, &sacl_aces))
+				has_sacl = true;
+		}
+	}
+
+	if (!has_dacl && !has_sacl && !owner_len && !group_len)
+		ctrl |= 0x0004U; /* fallback minimal valid self-relative SD */
+
+	cur = 20U;
+	if (owner_len) {
+		o_off = cur;
+		cur += ALIGN(owner_len, 4U);
+	}
+	if (group_len) {
+		g_off = cur;
+		cur += ALIGN(group_len, 4U);
+	}
+	if (has_sacl && !sacl_null && sacl_len >= 8) {
+		s_off = cur;
+		cur += ALIGN(sacl_len, 4U);
+	}
+	if (has_dacl && !dacl_null && dacl_len >= 8) {
+		d_off = cur;
+		cur += ALIGN(dacl_len, 4U);
+	}
+	total = cur;
+
+	sd = gb_nt_pool_alloc(total, 0x64536553U, true);
+	if (!sd) {
+		kfree(wbuf);
+		kfree(dacl_buf);
+		kfree(sacl_buf);
+		return STATUS_NO_MEMORY;
+	}
+	sd[0] = 1; /* Revision */
+	sd[1] = 0;
+	*(u16 *)(sd + 2) = ctrl;
+	*(u32 *)(sd + 4) = o_off;
+	*(u32 *)(sd + 8) = g_off;
+	*(u32 *)(sd + 12) = s_off;
+	*(u32 *)(sd + 16) = d_off;
+	if (o_off)
+		memcpy(sd + o_off, owner, owner_len);
+	if (g_off)
+		memcpy(sd + g_off, group, group_len);
+	if (s_off)
+		memcpy(sd + s_off, sacl_buf, sacl_len);
+	if (d_off)
+		memcpy(sd + d_off, dacl_buf, dacl_len);
+
+	if (unlikely(gb_trace_session)) {
+		char asc[161];
+		size_t k, show = min_t(size_t, nchars, sizeof(asc) - 1);
+
+		for (k = 0; k < show; k++)
+			asc[k] = (wbuf[k] >= 32 && wbuf[k] < 127) ? (char)wbuf[k] : '?';
+		asc[show] = '\0';
+		pr_info_ratelimited("glassbone[se]: SDDL comm=%s '%s' -> len=%u ctrl=0x%x dacl_aces=%u sacl_aces=%u\n",
+				    current->comm, asc, total, (u32)ctrl, dacl_aces, sacl_aces);
+	}
+
+	kfree(wbuf);
+	kfree(dacl_buf);
+	kfree(sacl_buf);
+	*sd_out = sd;
+	if (sd_len)
+		*sd_len = total;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI w32_SeAuditFipsCryptoSelftests(BOOLEAN success)
@@ -1967,8 +2380,11 @@ static void NTAPI w32_SkAcquirePushLockExclusive(ULONG_PTR *lock)
 	if (!lock)
 		return;
 	while (!__sync_bool_compare_and_swap(lock, 0ULL, 1ULL)) {
-		if (fatal_signal_pending(current))
+		if (fatal_signal_pending(current) || gb_w32_current_aborted() ||
+		    gb_ke_is_unloading()) {
+			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
 			return;
+		}
 		if (in_atomic())
 			cpu_relax();
 		else
@@ -1984,13 +2400,17 @@ static void NTAPI w32_SkReleasePushLockExclusive(ULONG_PTR *lock)
 
 static PVOID NTAPI w32_SkAllocatePool(ULONG pool_type, SIZE_T bytes, ULONG tag)
 {
-	return kzalloc(bytes ? bytes : 16, GFP_KERNEL);
+	(void)pool_type;
+	(void)tag;
+	if (bytes > (32UL * 1024UL * 1024UL))
+		return NULL;
+	return kvzalloc(bytes ? bytes : 16, GFP_KERNEL);
 }
 
 static void NTAPI w32_SkFreePool(ULONG pool_type, PVOID ptr)
 {
 	(void)pool_type;
-	kfree(ptr);
+	kvfree(ptr);
 }
 
 static NTSTATUS NTAPI w32_VslExchangeEntropy(ULONG flags, PVOID in_buf, ULONG in_len,
@@ -2429,22 +2849,41 @@ static const WCHAR *NTAPI w32_RtlGetNtSystemRoot(void)
 	return gb_nt_system_root_w;
 }
 
-static NTSTATUS NTAPI w32_RtlGetPersistedStateLocation(const WCHAR *src_id, const WCHAR *def_path,
-						       const WCHAR *target_val, ULONG type,
+static NTSTATUS NTAPI w32_RtlGetPersistedStateLocation(const WCHAR *src_id, const WCHAR *custom_val,
+						       const WCHAR *def_path, ULONG type,
 						       WCHAR *out_buf, ULONG out_bytes,
 						       PULONG req_bytes)
 {
 	size_t len = 0;
 
-	if (def_path) {
-		while (def_path[len] && len < 260)
-			len++;
+	if (unlikely(gb_trace_session)) {
+		char s_asc[64] = { }, c_asc[64] = { }, d_asc[128] = { };
+		size_t k;
+
+		if (src_id) {
+			for (k = 0; k < sizeof(s_asc) - 1 && src_id[k]; k++)
+				s_asc[k] = (src_id[k] >= 32 && src_id[k] < 127) ? (char)src_id[k] : '?';
+		}
+		if (custom_val) {
+			for (k = 0; k < sizeof(c_asc) - 1 && custom_val[k]; k++)
+				c_asc[k] = (custom_val[k] >= 32 && custom_val[k] < 127) ? (char)custom_val[k] : '?';
+		}
+		if (def_path) {
+			for (k = 0; k < sizeof(d_asc) - 1 && def_path[k]; k++)
+				d_asc[k] = (def_path[k] >= 32 && def_path[k] < 127) ? (char)def_path[k] : '?';
+		}
+		pr_info_ratelimited("glassbone[reg]: RtlGetPersistedStateLocation comm=%s src='%s' cust='%s' def='%s' type=%u out=%u\n",
+				    current->comm, s_asc, c_asc, d_asc, type, out_bytes);
 	}
+	if (!def_path)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	while (def_path[len] && len < 260)
+		len++;
 	if (req_bytes)
 		*req_bytes = (ULONG)((len + 1) * sizeof(WCHAR));
 	if (!out_buf || out_bytes < (len + 1) * sizeof(WCHAR))
 		return STATUS_BUFFER_OVERFLOW;
-	if (def_path && len)
+	if (len)
 		memcpy(out_buf, def_path, len * sizeof(WCHAR));
 	out_buf[len] = 0;
 	return STATUS_SUCCESS;
@@ -2452,7 +2891,7 @@ static NTSTATUS NTAPI w32_RtlGetPersistedStateLocation(const WCHAR *src_id, cons
 
 static ULONG NTAPI w32_RtlGetSuiteMask(void)
 {
-	return 0x00000100U; /* VER_SUITE_SINGLEUSERTS */
+	return 0x00000110U; /* VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL */
 }
 
 static NTSTATUS NTAPI w32_RtlGetThreadLangIdByIndex(PETHREAD thread, ULONG idx, USHORT *lang_id,
@@ -3100,6 +3539,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "ZwAlpcDeleteSectionView",             (void *)w32_ZwAlpcDeleteSectionView },
 	{ "ZwAlpcDeleteSecurityContext",         (void *)w32_ZwAlpcDeleteSecurityContext },
 	{ "ZwAlpcDisconnectPort",                (void *)w32_ZwAlpcDisconnectPort },
+	{ "ZwAlpcImpersonateClientOfPort",       (void *)w32_ZwAlpcImpersonateClientOfPort },
 	{ "ZwAlpcOpenSenderProcess",             (void *)w32_ZwAlpcOpenSenderProcess },
 	{ "ZwAlpcQueryInformation",              (void *)w32_ZwAlpcQueryInformation },
 	{ "ZwAlpcQueryInformationMessage",       (void *)w32_ZwAlpcQueryInformationMessage },
@@ -3292,17 +3732,6 @@ const struct gb_export_table gb_win32k_export_table = {
 
 void gb_win32k_kwnf_exit(void)
 {
-	struct gb_kwnf_entry *e, *tmp;
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_kwnf_lock, flags);
-	list_for_each_entry_safe(e, tmp, &gb_kwnf_list, list) {
-		list_del(&e->list);
-		kfree(e->data);
-		kfree(e);
-	}
-	spin_unlock_irqrestore(&gb_kwnf_lock, flags);
-
 	mutex_lock(&gb_apiset_lock);
 	if (gb_apiset_schema_buf) {
 		vfree(gb_apiset_schema_buf);

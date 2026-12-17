@@ -45,8 +45,10 @@ const UMD11_ADAPTER_MAGIC: usize = 0x4431_3141; // "D11A"
 const RTLD_LAZY: c_int = 1;
 const RTLD_GLOBAL: c_int = 0x100;
 
+const EGL_PLATFORM_DEVICE_EXT: u32 = 0x313F;
 const EGL_PLATFORM_GBM_MESA: u32 = 0x31D7;
 const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
+const EGL_EXTENSIONS: i32 = 0x3055;
 const EGL_OPENGL_API: u32 = 0x30A2;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
@@ -579,9 +581,16 @@ impl Gl11Backend {
     #[allow(clippy::missing_transmute_annotations)]
     fn init() -> Option<Self> {
         let lib_egl = unsafe { dlopen(c"libEGL.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
-        let lib_gl = unsafe { dlopen(c"libOpenGL.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
+        let mut lib_gl = unsafe { dlopen(c"libOpenGL.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
+        if lib_gl.is_null() {
+            lib_gl = unsafe { dlopen(c"libGL.so.1".as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
+        }
         if lib_egl.is_null() || lib_gl.is_null() {
-            eprintln!("[glassbone-d3d11] failed to dlopen libEGL.so.1 / libOpenGL.so.0");
+            eprintln!(
+                "[glassbone-d3d11] failed to dlopen EGL/GL (libEGL={}, libGL={})",
+                !lib_egl.is_null(),
+                !lib_gl.is_null()
+            );
             return None;
         }
         unsafe {
@@ -625,24 +634,70 @@ impl Gl11Backend {
                     let destroy = dlsym(lib, c"gbm_device_destroy".as_ptr());
                     if !create.is_null() && !destroy.is_null() {
                         let create: FnGbmCreateDevice = core::mem::transmute(create);
-                        let drm_fd = open(c"/dev/dri/renderD128".as_ptr(), 2 | 0x80000); // O_RDWR | O_CLOEXEC
-                        if drm_fd >= 0 {
-                            let dev = create(drm_fd);
-                            if dev.is_null() {
-                                close(drm_fd);
-                            } else {
-                                gbm_api = Some(GbmApi {
-                                    drm_fd,
-                                    dev,
-                                    destroy_device: core::mem::transmute(destroy),
-                                });
+                        const RENDER_NODES: [&core::ffi::CStr; 4] = [
+                            c"/dev/dri/renderD128",
+                            c"/dev/dri/renderD129",
+                            c"/dev/dri/renderD130",
+                            c"/dev/dri/renderD131",
+                        ];
+                        for node in RENDER_NODES {
+                            let drm_fd = open(node.as_ptr(), 2 | 0x80000); // O_RDWR | O_CLOEXEC
+                            if drm_fd >= 0 {
+                                let dev = create(drm_fd);
+                                if dev.is_null() {
+                                    close(drm_fd);
+                                } else {
+                                    gbm_api = Some(GbmApi {
+                                        drm_fd,
+                                        dev,
+                                        destroy_device: core::mem::transmute(destroy),
+                                    });
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             }
+            let try_make_ctx_43 = |dpy: *mut c_void, cfg: *mut c_void, surf: *mut c_void| {
+                // Request EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR when supported so releasing the
+                // context between DDI calls does not trigger an implicit glFlush() on every draw.
+                let ctx_attrs_43_no_flush = [
+                    EGL_CONTEXT_MAJOR_VERSION,
+                    4,
+                    EGL_CONTEXT_MINOR_VERSION,
+                    3,
+                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    EGL_CONTEXT_RELEASE_BEHAVIOR_KHR,
+                    EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR,
+                    EGL_NONE,
+                ];
+                let ctx_attrs_43 = [
+                    EGL_CONTEXT_MAJOR_VERSION,
+                    4,
+                    EGL_CONTEXT_MINOR_VERSION,
+                    3,
+                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    EGL_NONE,
+                ];
+                let mut no_flush = true;
+                let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43_no_flush.as_ptr());
+                if ctx.is_null() {
+                    no_flush = false;
+                    ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
+                }
+                if ctx.is_null() || make_current(dpy, surf, surf, ctx) == 0 {
+                    if !ctx.is_null() {
+                        destroy_ctx(dpy, ctx);
+                    }
+                    return None;
+                }
+                Some((ctx, no_flush))
+            };
             let try_context = |dpy: *mut c_void, gbm: bool| {
-                let cfg_attrs_gbm = [
+                let cfg_attrs_minimal = [
                     EGL_RENDERABLE_TYPE,
                     EGL_OPENGL_BIT,
                     EGL_RED_SIZE,
@@ -672,73 +727,50 @@ impl Gl11Backend {
                     8,
                     EGL_NONE,
                 ];
+                // On non-GBM displays (surfaceless / device), prefer a small pbuffer when
+                // available, then fall back to EGL_NO_SURFACE (EGL_KHR_surfaceless_context)
+                // because all D3D11 rendering targets FBOs.
+                if !gbm {
+                    let mut cfg: *mut c_void = ptr::null_mut();
+                    let mut ncfg = 0i32;
+                    if choose_cfg(dpy, cfg_attrs_pbuf.as_ptr(), &mut cfg, 1, &mut ncfg) != 0
+                        && ncfg > 0
+                    {
+                        let pbuf_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
+                        let surf = create_pbuf(dpy, cfg, pbuf_attrs.as_ptr());
+                        if !surf.is_null() {
+                            if let Some((ctx, no_flush)) = try_make_ctx_43(dpy, cfg, surf) {
+                                return Some((ctx, surf, no_flush));
+                            }
+                            destroy_surf(dpy, surf);
+                        }
+                    }
+                }
                 let mut cfg: *mut c_void = ptr::null_mut();
                 let mut ncfg = 0i32;
-                let cfg_ptr = if gbm {
-                    cfg_attrs_gbm.as_ptr()
-                } else {
-                    cfg_attrs_pbuf.as_ptr()
-                };
-                if choose_cfg(dpy, cfg_ptr, &mut cfg, 1, &mut ncfg) == 0 || ncfg == 0 {
-                    return None;
-                }
-                let surf = if gbm {
-                    ptr::null_mut()
-                } else {
-                    let pbuf_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
-                    create_pbuf(dpy, cfg, pbuf_attrs.as_ptr())
-                };
-
-                // Request EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR when supported so releasing the
-                // context between DDI calls does not trigger an implicit glFlush() on every draw.
-                let ctx_attrs_43_no_flush = [
-                    EGL_CONTEXT_MAJOR_VERSION,
-                    4,
-                    EGL_CONTEXT_MINOR_VERSION,
-                    3,
-                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                    EGL_CONTEXT_RELEASE_BEHAVIOR_KHR,
-                    EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR,
-                    EGL_NONE,
-                ];
-                let ctx_attrs_43 = [
-                    EGL_CONTEXT_MAJOR_VERSION,
-                    4,
-                    EGL_CONTEXT_MINOR_VERSION,
-                    3,
-                    EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                    EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                    EGL_NONE,
-                ];
-                let mut no_flush = true;
-                let mut ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43_no_flush.as_ptr());
-                if ctx.is_null() {
-                    no_flush = false;
-                    ctx = create_ctx(dpy, cfg, ptr::null_mut(), ctx_attrs_43.as_ptr());
-                }
-                if (!gbm && surf.is_null())
-                    || ctx.is_null()
-                    || make_current(dpy, surf, surf, ctx) == 0
+                if choose_cfg(dpy, cfg_attrs_minimal.as_ptr(), &mut cfg, 1, &mut ncfg) == 0
+                    || ncfg == 0
                 {
                     eprintln!(
-                        "[glassbone-d3d11] GL 4.3 context failed (gbm={gbm}, EGL={:#x})",
+                        "[glassbone-d3d11] GL 4.3 chooseConfig failed (gbm={gbm}, EGL={:#x})",
                         egl_error()
                     );
-                    if !ctx.is_null() {
-                        destroy_ctx(dpy, ctx);
-                    }
-                    if !surf.is_null() {
-                        destroy_surf(dpy, surf);
-                    }
                     return None;
                 }
-                Some((ctx, surf, no_flush))
+                if let Some((ctx, no_flush)) = try_make_ctx_43(dpy, cfg, ptr::null_mut()) {
+                    return Some((ctx, ptr::null_mut(), no_flush));
+                }
+                eprintln!(
+                    "[glassbone-d3d11] GL 4.3 context failed (gbm={gbm}, EGL={:#x})",
+                    egl_error()
+                );
+                None
             };
 
             // The renderer uses core 4.3 features. An unconstrained context can
             // silently be 2.1 and turn the first frame into GL_INVALID_ENUM.
-            let (dpy, ctx, surf, no_flush) = loop {
+            let mut found = None;
+            loop {
                 let dpy = match &gbm_api {
                     Some(gbm) => get_plat_dpy(EGL_PLATFORM_GBM_MESA, gbm.dev, ptr::null()),
                     None => {
@@ -748,7 +780,8 @@ impl Gl11Backend {
                 let (mut major, mut minor) = (0, 0);
                 if !dpy.is_null() && egl_init(dpy, &mut major, &mut minor) != 0 {
                     if let Some((ctx, surf, no_flush)) = try_context(dpy, gbm_api.is_some()) {
-                        break (dpy, ctx, surf, no_flush);
+                        found = Some((dpy, ctx, surf, no_flush));
+                        break;
                     }
                     // Only the display bound to our private GBM device belongs to us.
                     if gbm_api.is_some() {
@@ -756,13 +789,67 @@ impl Gl11Backend {
                     }
                 }
                 if gbm_api.take().is_none() {
-                    eprintln!(
-                        "[glassbone-d3d11] no EGL OpenGL 4.3 backend available (EGL={:#x})",
-                        egl_error()
-                    );
-                    return None;
+                    break;
                 }
                 eprintln!("[glassbone-d3d11] retrying GL 4.3 on surfaceless EGL");
+            }
+            // Final fallback: enumerate EGL devices via EGL_EXT_device_enumeration and
+            // try EGL_MESA_device_software (llvmpipe) first so headless/virgl hosts
+            // without hardware GL 4.3 still succeed without mutating process env vars.
+            if found.is_none() {
+                let q_devs_ptr = get_proc(c"eglQueryDevicesEXT".as_ptr());
+                if !q_devs_ptr.is_null() {
+                    type FnEglQueryDevicesExt =
+                        unsafe extern "C" fn(i32, *mut *mut c_void, *mut i32) -> u32;
+                    type FnEglQueryDevStrExt =
+                        unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+                    let query_devs: FnEglQueryDevicesExt = core::mem::transmute(q_devs_ptr);
+                    let q_str_ptr = get_proc(c"eglQueryDeviceStringEXT".as_ptr());
+                    let query_str: Option<FnEglQueryDevStrExt> =
+                        (!q_str_ptr.is_null()).then(|| {
+                            core::mem::transmute::<*mut c_void, FnEglQueryDevStrExt>(q_str_ptr)
+                        });
+                    let mut devs = [ptr::null_mut(); 16];
+                    let mut ndevs = 0i32;
+                    if query_devs(devs.len() as i32, devs.as_mut_ptr(), &mut ndevs) != 0
+                        && ndevs > 0
+                    {
+                        let count = (ndevs as usize).min(devs.len());
+                        let is_sw = |dev: *mut c_void| -> bool {
+                            let Some(qs) = query_str else {
+                                return false;
+                            };
+                            let s = qs(dev, EGL_EXTENSIONS);
+                            !s.is_null()
+                                && core::ffi::CStr::from_ptr(s)
+                                    .to_str()
+                                    .is_ok_and(|ext| ext.contains("EGL_MESA_device_software"))
+                        };
+                        'dev_search: for prefer_sw in [true, false] {
+                            for &dev in &devs[..count] {
+                                if dev.is_null() || is_sw(dev) != prefer_sw {
+                                    continue;
+                                }
+                                let dpy = get_plat_dpy(EGL_PLATFORM_DEVICE_EXT, dev, ptr::null());
+                                let (mut major, mut minor) = (0, 0);
+                                if !dpy.is_null()
+                                    && egl_init(dpy, &mut major, &mut minor) != 0
+                                    && let Some((ctx, surf, no_flush)) = try_context(dpy, false)
+                                {
+                                    found = Some((dpy, ctx, surf, no_flush));
+                                    break 'dev_search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((dpy, ctx, surf, no_flush)) = found else {
+                eprintln!(
+                    "[glassbone-d3d11] no EGL OpenGL 4.3 backend available (EGL={:#x})",
+                    egl_error()
+                );
+                return None;
             };
 
             let gl_sym = |name: &str| -> *mut c_void {
@@ -3319,10 +3406,17 @@ unsafe extern "win64" fn ddi_resource_is_staging_busy(
 // Shared-surface WDDM DDI constants & private-driver-data descriptors.
 const D3D10_DDI_RESOURCE_MISC_SHARED: u32 = 0x0000_0002;
 const D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX: u32 = 0x0000_0010;
+const D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX: u32 = 0x0000_0100;
 const D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE: u32 = 0x0000_0800;
 const SHARED_RESOURCE_MISC_MASK: u32 = D3D10_DDI_RESOURCE_MISC_SHARED
     | D3D10_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
+    | D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
     | D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE;
+
+// DXGI_DDI_PRIMARY_DESC / D3DDDI_ALLOCATIONINFO flags (WinSDK dxgiddi.h / d3dumddi.h).
+const DXGI_DDI_PRIMARY_OPTIONAL: u32 = 0x0000_0001;
+const DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT: u32 = 0x0000_0001;
+const D3DDDI_ALLOCATION_FLAG_PRIMARY: u32 = 0x0000_0001;
 
 const GB_WDDM_ALLOC_MAGIC: u32 = 0x4742_414c; // "GBAL"
 const GB_WDDM_ALLOC_FLAG_NON_BGRA32: u32 = 0x0000_0002;
@@ -3605,7 +3699,15 @@ unsafe extern "win64" fn ddi_create_resource(
     let res_id = alloc_id();
     unsafe { write_drv_id(hres, res_id) };
 
-    let mut shared_job: Option<(KmCallbacks, SharedResourceDesc, [u32; 8], Option<Vec<u8>>)> = None;
+    let mut km_alloc_job: Option<(
+        KmCallbacks,
+        SharedResourceDesc,
+        [u32; 8],
+        Option<Vec<u8>>,
+        bool,
+        bool,
+        u32,
+    )> = None;
 
     unsafe {
         let mip_ptr = *(p_create as *const *const u32);
@@ -3624,6 +3726,20 @@ unsafe extern "win64" fn ddi_create_resource(
         } else {
             (*(p_create.add(52) as *const u32)).clamp(1, 2048)
         };
+        let primary_desc = *(p_create.add(56) as *const *mut u8);
+        let mut want_primary = false;
+        let mut primary_vidpn = 0u32;
+        if !primary_desc.is_null() {
+            let p_flags = *(primary_desc as *const u32);
+            if (p_flags & DXGI_DDI_PRIMARY_OPTIONAL) != 0 {
+                // Opt out of optional primary scanout so DXGI uses copy-present cleanly.
+                let drv_flags = primary_desc.add(44) as *mut u32;
+                *drv_flags |= DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+            } else {
+                want_primary = true;
+                primary_vidpn = *(primary_desc.add(4) as *const u32);
+            }
+        }
         let byte_stride = *(p_create.add(64) as *const u32);
         let (width, height, depth) = if !mip_ptr.is_null() {
             (
@@ -3729,11 +3845,17 @@ unsafe extern "win64" fn ddi_create_resource(
             && !subresources.is_empty()
             && width <= 16384
             && height <= 16384;
+        let want_km_primary = want_primary
+            && !is_buf
+            && !hrt_res.is_null()
+            && !subresources.is_empty()
+            && width <= 16384
+            && height <= 16384;
         let km_pitch = subresources.first().map_or(0, |s| s.row_pitch);
 
         with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
-                if want_shared
+                if (want_shared || want_km_primary)
                     && dev.callbacks.rt != 0
                     && dev.callbacks.kmt.allocate.is_some()
                     && let Some(sr0) = subresources.first()
@@ -3771,7 +3893,15 @@ unsafe extern "win64" fn ddi_create_resource(
                         0,
                     ];
                     let init_bytes = (!init_ptr.is_null()).then(|| sr0.data.to_vec());
-                    shared_job = Some((dev.callbacks, desc, gbal, init_bytes));
+                    km_alloc_job = Some((
+                        dev.callbacks,
+                        desc,
+                        gbal,
+                        init_bytes,
+                        want_shared,
+                        want_km_primary,
+                        primary_vidpn,
+                    ));
                 }
                 dev.resources.insert(
                     res_id,
@@ -3805,7 +3935,9 @@ unsafe extern "win64" fn ddi_create_resource(
         });
     }
 
-    if let Some((cb, desc, mut gbal, init_bytes)) = shared_job {
+    if let Some((cb, desc, mut gbal, init_bytes, is_shared, is_primary, vid_pn_source_id)) =
+        km_alloc_job
+    {
         let rows = if dxgi_format_to_gl(desc.format, desc.bind_flags).is_compressed {
             desc.height.div_ceil(4).max(1)
         } else {
@@ -3815,6 +3947,12 @@ unsafe extern "win64" fn ddi_create_resource(
         let mut alloc_info = D3dddiAllocationInfo {
             p_private_driver_data: gbal.as_mut_ptr().cast(),
             private_driver_data_size: core::mem::size_of_val(&gbal) as u32,
+            vid_pn_source_id: if is_primary { vid_pn_source_id } else { 0 },
+            flags: if is_primary {
+                D3DDDI_ALLOCATION_FLAG_PRIMARY
+            } else {
+                0
+            },
             ..unsafe { core::mem::zeroed() }
         };
         let mut alloc_args = D3dddiCbAllocate {
@@ -3863,7 +4001,7 @@ unsafe extern "win64" fn ddi_create_resource(
                     res.hrt_res = hrt_res as usize;
                     res.km_resource = h_km_res;
                     res.km_pitch = desc.row_pitch;
-                    res.is_shared = true;
+                    res.is_shared = is_shared;
                 }
             });
         }
@@ -7406,6 +7544,12 @@ struct DxgiDdiCbPresent {
     interval: u32,
 }
 
+#[repr(C)]
+struct D3dddiCbSetDisplayMode {
+    h_primary_allocation: u32,
+    private_driver_format_attribute: u32,
+}
+
 // D3DDDI_DEVICECALLBACKS, through the context pair. Keep the callbacks typed:
 // a missing runtime entry must fail the operation before we detach its handles.
 #[repr(C)]
@@ -7415,7 +7559,8 @@ struct KmDeviceCallbacks {
     deallocate: Option<unsafe extern "win64" fn(usize, *const D3dddiCbDeallocate) -> i32>,
     set_priority: Option<unsafe extern "win64" fn(usize, *const KmAllocationList) -> i32>,
     residency: Option<unsafe extern "win64" fn(usize, *const KmAllocationList) -> i32>,
-    _mode_present_render: [usize; 3],
+    set_display_mode: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbSetDisplayMode) -> i32>,
+    _present_render: [usize; 2],
     lock: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbLock) -> i32>,
     unlock: Option<unsafe extern "win64" fn(usize, *const D3dddiCbUnlock) -> i32>,
     _escape_overlays: [usize; 5],
@@ -7883,9 +8028,46 @@ unsafe extern "win64" fn dxgi_ddi_get_gamma_caps(p_args: *mut u8) -> i32 {
     S_OK
 }
 
-unsafe extern "win64" fn dxgi_ddi_set_display_mode(_p_args: *const u8) -> i32 {
-    // Windowed presentation allocations cannot be scanned out as a primary.
-    E_NOTIMPL
+#[repr(C)]
+struct DxgiSetDisplayModeArgs {
+    device: *const c_void,
+    resource: *const c_void,
+    subresource: u32,
+}
+
+unsafe extern "win64" fn dxgi_ddi_set_display_mode(p_args: *const DxgiSetDisplayModeArgs) -> i32 {
+    let guard = SudGuard::enter();
+    let Some(args) = (unsafe { p_args.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let dev_id = unsafe { read_drv_id(args.device) };
+    let res_id = unsafe { read_drv_id(args.resource) };
+    let job = with_umd11(|st| {
+        let dev = st.devices.get(&dev_id).ok_or(E_INVALIDARG)?;
+        let res = dev.resources.get(&res_id).ok_or(E_INVALIDARG)?;
+        let sr = res
+            .subresources
+            .get(args.subresource as usize)
+            .ok_or(E_INVALIDARG)?;
+        if sr.km_alloc == 0 || dev.callbacks.rt == 0 {
+            // Windowed presentation allocations without a primary KM allocation cannot be scanned out.
+            return Err(E_NOTIMPL);
+        }
+        let cb_fn = dev.callbacks.kmt.set_display_mode.ok_or(E_NOTIMPL)?;
+        Ok((dev.callbacks.rt, cb_fn, sr.km_alloc))
+    });
+    let (rt, cb_fn, h_alloc) = match job {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    drop(guard);
+    let mut cb_args = D3dddiCbSetDisplayMode {
+        h_primary_allocation: h_alloc,
+        private_driver_format_attribute: 0,
+    };
+    let hr = unsafe { cb_fn(rt, &mut cb_args) };
+    let _guard = SudGuard::enter();
+    hr
 }
 
 // SETPRIORITY and QUERYRESIDENCY have the same x64 allocation-list layout.
@@ -7910,7 +8092,7 @@ struct DxgiResidencyArgs {
     device: *const c_void,
     resources: *const *const c_void,
     status: *mut u32,
-    count: u32,
+    count: usize,
 }
 
 unsafe fn allocation_request(
@@ -7981,7 +8163,7 @@ unsafe extern "win64" fn dxgi_ddi_query_resource_residency(p: *const DxgiResiden
         return E_INVALIDARG;
     }
     let mut worst = 1;
-    for i in 0..args.count as usize {
+    for i in 0..args.count {
         let status = match unsafe { allocation_request(args.device, *args.resources.add(i), None) }
         {
             Ok(s) => s,
@@ -8153,7 +8335,11 @@ unsafe extern "win64" fn dxgi_ddi_resolve_shared_resource(
     let dev_id = unsafe { read_drv_id(args.device) };
     let res_id = unsafe { read_drv_id(args.resource) };
     let job = with_umd11(|st| {
-        let gl_ptr = st.gl.as_ref().map(|g| g as *const Gl11Backend);
+        let gl_ptr = if st.gl.is_some() {
+            ensure_gl(st).map(|g| g as *const Gl11Backend)
+        } else {
+            None
+        };
         let dev = st.devices.get_mut(&dev_id).ok_or(E_INVALIDARG)?;
         let cb = dev.callbacks;
         let res = dev.resources.get_mut(&res_id).ok_or(E_INVALIDARG)?;
@@ -8361,10 +8547,12 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
     }
 }
 
-fn fill_dxgi_base_funcs(dst: *mut usize) {
+fn fill_dxgi_base_funcs(dst: *mut usize, iface: u32) {
     if dst.is_null() {
         return;
     }
+    let major = iface >> 16;
+    let minor = iface & 0xFFFF;
     unsafe {
         *dst = dxgi_ddi_present as *const () as usize;
         *dst.add(1) = dxgi_ddi_get_gamma_caps as *const () as usize;
@@ -8373,7 +8561,11 @@ fn fill_dxgi_base_funcs(dst: *mut usize) {
         *dst.add(4) = dxgi_ddi_query_resource_residency as *const () as usize;
         *dst.add(5) = dxgi_ddi_rotate_resource_identities as *const () as usize;
         *dst.add(6) = dxgi_ddi_blt as *const () as usize;
-        *dst.add(7) = dxgi_ddi_resolve_shared_resource as *const () as usize;
+        // DXGI_DDI_BASE_FUNCTIONS (D3D10.0) has 7 slots; pfnResolveSharedResource
+        // was added in DXGI1_1_DDI_BASE_FUNCTIONS (D3D10.1 / D3D11.0).
+        if major >= 11 || minor >= 1 {
+            *dst.add(7) = dxgi_ddi_resolve_shared_resource as *const () as usize;
+        }
     }
 }
 
@@ -8409,7 +8601,7 @@ unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut 
         let dev_id = alloc_id();
         unsafe { write_drv_id(h_drv_dev, dev_id) };
         fill_d3d11_device_funcs(dev_funcs, iface);
-        fill_dxgi_base_funcs(dxgi_funcs);
+        fill_dxgi_base_funcs(dxgi_funcs, iface);
         let mut dev = D3d11Device::new();
         dev.callbacks.rt = h_rt_dev;
         if !kt_cbs.is_null() {
@@ -8483,7 +8675,7 @@ unsafe extern "win64" fn adapter_get_caps(_hadapter: usize, p_data: *const u8) -
         128 | 1050 | 1056 | 1057 => S_OK,
         _ => E_NOTIMPL,
     };
-    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+    if hr != S_OK || crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!("[glassbone-d3d11] GetCaps(type={cap_type}, sz={sz}) -> 0x{hr:08x}");
     }
     hr
@@ -8553,6 +8745,7 @@ mod presentation_tests {
         Destroy(usize),
         Priority(u32, u32),
         Residency(u32),
+        SetDisplayMode(u32),
     }
 
     #[derive(Default)]
@@ -8564,6 +8757,8 @@ mod presentation_tests {
         data: [u8; 32],
         last_res_priv: Vec<u8>,
         last_alloc_priv: Vec<u8>,
+        last_alloc_flags: u32,
+        last_alloc_vidpn: u32,
     }
 
     unsafe fn trace<'a>(rt: usize) -> std::cell::RefMut<'a, Trace> {
@@ -8593,6 +8788,8 @@ mod presentation_tests {
         }
         let layout = unsafe { *info.p_private_driver_data.cast::<[u32; 5]>() };
         t.events.push(Event::Alloc(layout));
+        t.last_alloc_flags = info.flags;
+        t.last_alloc_vidpn = info.vid_pn_source_id;
         if !args.p_private_driver_data.is_null() && args.private_driver_data_size > 0 {
             let slice = unsafe {
                 core::slice::from_raw_parts(
@@ -8707,6 +8904,17 @@ mod presentation_tests {
         S_OK
     }
 
+    unsafe extern "win64" fn set_display_mode(rt: usize, args: *mut D3dddiCbSetDisplayMode) -> i32 {
+        let a = unsafe { &*args };
+        let mut t = unsafe { trace(rt) };
+        t.events.push(Event::SetDisplayMode(a.h_primary_allocation));
+        if t.fail == "set-display-mode" {
+            ERROR
+        } else {
+            S_OK
+        }
+    }
+
     fn texture(id: u32) -> D3d11Resource {
         D3d11Resource {
             dim: 3,
@@ -8760,6 +8968,7 @@ mod presentation_tests {
                 unlock: Some(unlock),
                 set_priority: Some(priority),
                 residency: Some(residency),
+                set_display_mode: Some(set_display_mode),
                 ..Default::default()
             },
         };
@@ -8785,9 +8994,14 @@ mod presentation_tests {
         assert_eq!(offset_of!(D3dddiCbCreateContext, h_context), 32);
         assert_eq!(offset_of!(D3dddiCbAllocate, p_allocation_info), 32);
         assert_eq!(offset_of!(D3dddiCbLock, p_data), 24);
+        assert_eq!(offset_of!(KmDeviceCallbacks, set_display_mode), 4 * 8);
         assert_eq!(offset_of!(KmDeviceCallbacks, lock), 7 * 8);
         assert_eq!(offset_of!(KmDeviceCallbacks, create), 14 * 8);
         assert_eq!(size_of::<KmDeviceCallbacks>(), 16 * 8);
+        assert_eq!(size_of::<D3dddiCbSetDisplayMode>(), 8);
+        assert_eq!(size_of::<DxgiSetDisplayModeArgs>(), 24);
+        assert_eq!(offset_of!(DxgiResidencyArgs, count), 24);
+        assert_eq!(size_of::<DxgiResidencyArgs>(), 32);
         assert_eq!(
             offset_of!(D3dddiOpenAllocationInfo, p_private_driver_data),
             8
@@ -9253,6 +9467,126 @@ mod presentation_tests {
         assert_eq!(args.filter(&src, &dst, 1), Err(E_NOTIMPL));
         args.bottom = 3;
         assert_eq!(args.filter(&src, &dst, 1), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn fill_dxgi_base_funcs_respects_d3d10_0_vs_dxgi1_1_table_size() {
+        const SENTINEL: usize = 0xDEAD_BEEF_CAFE_BABE;
+        let mut table10 = [SENTINEL; 9];
+        fill_dxgi_base_funcs(table10.as_mut_ptr(), 0x000A_0000);
+        assert!(table10[..7].iter().all(|&p| p != SENTINEL && p != 0));
+        assert_eq!(table10[7], SENTINEL);
+        assert_eq!(table10[8], SENTINEL);
+
+        let mut table11 = [SENTINEL; 9];
+        fill_dxgi_base_funcs(table11.as_mut_ptr(), 0x000B_000A);
+        assert!(table11[..8].iter().all(|&p| p != SENTINEL && p != 0));
+        assert_eq!(
+            table11[7],
+            dxgi_ddi_resolve_shared_resource as *const () as usize
+        );
+        assert_eq!(table11[8], SENTINEL);
+    }
+
+    #[test]
+    fn shared_resource_misc_mask_includes_keyedmutex_and_nthandle() {
+        assert_ne!(
+            SHARED_RESOURCE_MISC_MASK & D3D10_DDI_RESOURCE_MISC_SHARED,
+            0
+        );
+        assert_ne!(
+            SHARED_RESOURCE_MISC_MASK & D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+            0
+        );
+        assert_ne!(
+            SHARED_RESOURCE_MISC_MASK & D3D11_DDI_RESOURCE_MISC_SHARED_NTHANDLE,
+            0
+        );
+    }
+
+    #[test]
+    fn primary_desc_handles_optional_opt_out_and_mandatory_primary_set_display_mode() {
+        let t = RefCell::new(Trace::default());
+        let dev = device(&t);
+        let mut dev_id = register(dev);
+        let dev_ptr = ptr::from_mut(&mut dev_id).cast::<c_void>();
+
+        let mip_info: [u32; 6] = [3, 2, 1, 3, 2, 1];
+        // 1. Optional primary: sets DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT, no KM alloc,
+        //    and SetDisplayMode returns E_NOTIMPL for windowed/non-primary resources.
+        let mut opt_primary = [0u8; 48];
+        unsafe {
+            *(opt_primary.as_mut_ptr() as *mut u32) = DXGI_DDI_PRIMARY_OPTIONAL;
+            *(opt_primary.as_mut_ptr().add(4) as *mut u32) = 2;
+        }
+        let mut create_opt = [0u8; 72];
+        unsafe {
+            *(create_opt.as_mut_ptr() as *mut *const u32) = mip_info.as_ptr();
+            *(create_opt.as_mut_ptr().add(16) as *mut u32) = 3; // Texture2D
+            *(create_opt.as_mut_ptr().add(24) as *mut u32) = 0x120; // RTV | PRESENT
+            *(create_opt.as_mut_ptr().add(36) as *mut u32) = 87; // B8G8R8A8_UNORM
+            *(create_opt.as_mut_ptr().add(40) as *mut u32) = 1;
+            *(create_opt.as_mut_ptr().add(48) as *mut u32) = 1;
+            *(create_opt.as_mut_ptr().add(52) as *mut u32) = 1;
+            *(create_opt.as_mut_ptr().add(56) as *mut *mut u8) = opt_primary.as_mut_ptr();
+        }
+        let mut opt_handle: u64 = 0;
+        let hrt_opt = 0xdead_0010usize as *mut c_void;
+        unsafe {
+            ddi_create_resource(
+                dev_ptr,
+                create_opt.as_ptr(),
+                ptr::from_mut(&mut opt_handle).cast(),
+                hrt_opt,
+            );
+        }
+        assert_ne!(opt_handle, 0);
+        let drv_flags = unsafe { *(opt_primary.as_ptr().add(44) as *const u32) };
+        assert_eq!(drv_flags, DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT);
+        assert!(t.borrow().events.is_empty());
+        let opt_mode = DxgiSetDisplayModeArgs {
+            device: dev_ptr,
+            resource: ptr::from_ref(&opt_handle).cast(),
+            subresource: 0,
+        };
+        assert_eq!(unsafe { dxgi_ddi_set_display_mode(&opt_mode) }, E_NOTIMPL);
+
+        // 2. Non-optional primary: allocates KM primary with Primary flag + VidPnSourceId
+        //    and forwards SetDisplayMode to pfnSetDisplayModeCb.
+        let mut mand_primary = [0u8; 48];
+        unsafe {
+            *(mand_primary.as_mut_ptr() as *mut u32) = 0;
+            *(mand_primary.as_mut_ptr().add(4) as *mut u32) = 3; // VidPnSourceId
+        }
+        let mut create_mand = create_opt;
+        unsafe {
+            *(create_mand.as_mut_ptr().add(56) as *mut *mut u8) = mand_primary.as_mut_ptr();
+        }
+        let mut mand_handle: u64 = 0;
+        let hrt_mand = 0xdead_0011usize as *mut c_void;
+        unsafe {
+            ddi_create_resource(
+                dev_ptr,
+                create_mand.as_ptr(),
+                ptr::from_mut(&mut mand_handle).cast(),
+                hrt_mand,
+            );
+        }
+        assert_ne!(mand_handle, 0);
+        assert_eq!(t.borrow().last_alloc_flags, D3DDDI_ALLOCATION_FLAG_PRIMARY);
+        assert_eq!(t.borrow().last_alloc_vidpn, 3);
+        let mand_mode = DxgiSetDisplayModeArgs {
+            device: dev_ptr,
+            resource: ptr::from_ref(&mand_handle).cast(),
+            subresource: 0,
+        };
+        assert_eq!(unsafe { dxgi_ddi_set_display_mode(&mand_mode) }, S_OK);
+        assert_eq!(t.borrow().events.last(), Some(&Event::SetDisplayMode(1)));
+        unsafe {
+            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut mand_handle).cast());
+            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut opt_handle).cast());
+            ddi_destroy_device(dev_ptr);
+        }
     }
 
     #[test]

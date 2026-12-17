@@ -319,6 +319,13 @@ static NTSTATUS sys_nt_write_file(struct gb_nt_process *proc, const u64 *a)
 	if (!filp)
 		return STATUS_INVALID_PARAMETER;
 
+	if (!(filp->f_mode & FMODE_WRITE) || !(filp->f_mode & FMODE_CAN_WRITE)) {
+		if (need_fput)
+			fput(filp);
+		write_iosb(iosb_ptr, STATUS_ACCESS_DENIED, 0);
+		return STATUS_ACCESS_DENIED;
+	}
+
 	kbuf = kzalloc(len ? len : 1, GFP_KERNEL);
 	if (!kbuf) {
 		if (need_fput)
@@ -379,6 +386,12 @@ static NTSTATUS sys_nt_read_file(struct gb_nt_process *proc, const u64 *a)
 
 	if (!filp)
 		return STATUS_INVALID_PARAMETER;
+
+	if (!(filp->f_mode & FMODE_READ) || !(filp->f_mode & FMODE_CAN_READ)) {
+		fput(filp);
+		write_iosb(iosb_ptr, STATUS_ACCESS_DENIED, 0);
+		return STATUS_ACCESS_DENIED;
+	}
 
 	kbuf = kzalloc(len ? len : 1, GFP_KERNEL);
 	if (!kbuf) {

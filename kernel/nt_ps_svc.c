@@ -1656,7 +1656,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	case GB_PROC_INFO_SUBSYSTEM: {
-		u32 subsys = 1; /* SubsystemInformationTypeWin32 */
+		u32 subsys = 0; /* SubsystemInformationTypeWin32 (0; 1 = WSL) */
 
 		if (!(granted & GB_PROCESS_QUERY_LIMITED)) {
 			st = STATUS_ACCESS_DENIED;

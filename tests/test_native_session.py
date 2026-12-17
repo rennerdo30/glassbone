@@ -1007,6 +1007,33 @@ class ScmTests(unittest.TestCase):
         self.live[17] = self.live[17]._replace(service="RpcSs")
         self.assertEqual(self.decode(packet())["host_pids"], {"RpcSs": 17})
 
+    def test_split_svchost_service_win32_type_requires_dedicated_host(self):
+        self.live[22] = P(22, 15, 160, "svchost.exe", "Themes")
+        result = self.decode(packet(rows={"Themes": {"kind": 0x30, "host": 22 << 2}}))
+        self.assertEqual(result["verified"], 16)
+        self.assertEqual(result["states"]["Themes"], "running")
+        self.assertEqual(result["host_pids"]["Themes"], 22)
+        self.assertEqual(result["errors"], {})
+
+        # Two services claiming the same host PID with split-svchost type 0x30 must fail.
+        self.live[22] = P(22, 15, 160, "svchost.exe", "")
+        with self.assertRaisesRegex(check.Failure, "contradictory exclusive service host"):
+            self.decode(packet(rows={
+                "Themes": {"kind": 0x30, "host": 22 << 2},
+                "ProfSvc": {"kind": 0x30, "host": 22 << 2},
+            }))
+
+        # Sharing an existing 0x20 host PID with a 0x30 service must also fail.
+        with self.assertRaisesRegex(check.Failure, "contradictory exclusive service host"):
+            self.decode(packet(rows={"Themes": {"kind": 0x30, "host": 17 << 2}}))
+
+        # Non-Win32 service types (0 and 1) remain rejected.
+        for bad_kind in (0, 1):
+            res = self.decode(packet(rows={"Themes": {"kind": bad_kind, "host": 22 << 2}}))
+            self.assertEqual(res["states"]["Themes"], "unknown")
+            self.assertEqual(res["errors"]["Themes"], "wrong session or service type")
+            self.assertEqual(res["verified"], 15)
+
     def query(self, data, rc=0):
         self.child = Mock(pid=20)
         self.child.poll.side_effect = [None, rc, rc]
