@@ -3420,6 +3420,7 @@ const D3DDDI_ALLOCATION_FLAG_PRIMARY: u32 = 0x0000_0001;
 
 const GB_WDDM_ALLOC_MAGIC: u32 = 0x4742_414c; // "GBAL"
 const GB_WDDM_ALLOC_FLAG_NON_BGRA32: u32 = 0x0000_0002;
+const GB_WDDM_ALLOC_FLAG_PRIMARY: u32 = 0x0000_0004;
 const GB_WDDM_SEGMENT_BYTES: u32 = 0x4000_0000;
 const GB_SHARED_RES_MAGIC: u32 = 0x4742_5352; // "GBSR"
 const GB_SHARED_RES_VERSION: u32 = 1;
@@ -3889,8 +3890,8 @@ unsafe extern "win64" fn ddi_create_resource(
                         height,
                         sr0.row_pitch,
                         d3d_fmt,
-                        gbal_flags,
-                        0,
+                        gbal_flags | if want_km_primary { GB_WDDM_ALLOC_FLAG_PRIMARY } else { 0 },
+                        if want_km_primary { primary_vidpn } else { 0 },
                     ];
                     let init_bytes = (!init_ptr.is_null()).then(|| sr0.data.to_vec());
                     km_alloc_job = Some((

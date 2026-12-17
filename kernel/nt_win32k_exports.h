@@ -43,6 +43,8 @@ int  gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req);
 bool gb_w32_current_frame_aborted(void);
 bool gb_w32_current_aborted(void);
 void gb_w32_report_current_call(void);
+/* Logs every in-flight W32 frame (gb_trace_session diagnostics) */
+void gb_w32_trace_active_frames(const char *why, u32 session_id);
 void gb_w32_teardown_current_process(void);
 void gb_w32_thread_exit(PETHREAD thread);
 void gb_w32_callback_undelivered(u64 token);

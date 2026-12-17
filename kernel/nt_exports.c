@@ -3931,9 +3931,7 @@ static void NTAPI nt_ExReleaseResourceForThreadLite(PERESOURCE res, ULONG_PTR th
 	owner = thread_id ? (u64)thread_id : gb_eres_current_owner();
 
 	spin_lock_irqsave(&ent->lock, flags);
-	if (ent->excl_depth > 0 &&
-	    (ent->excl_owner == owner ||
-	     (thread_id == 0 && ent->excl_task == current))) {
+	if (ent->excl_depth > 0 && ent->excl_owner == owner) {
 		ent->excl_depth--;
 		if (ent->excl_depth == 0) {
 			ent->excl_owner = 0;
@@ -3983,7 +3981,7 @@ static void NTAPI nt_ExSetResourceOwnerPointerEx(PERESOURCE res, PVOID owner_ptr
 	me = gb_eres_current_owner();
 	dst = (u64)(uintptr_t)owner_ptr;
 	spin_lock_irqsave(&ent->lock, flags);
-	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
+	if (ent->excl_depth > 0 && ent->excl_owner == me) {
 		ent->excl_owner = dst;
 		ent->excl_task = NULL;
 	} else if ((slot = gb_eres_find_shared_locked(ent, me)) != NULL) {
@@ -5848,6 +5846,8 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 				bg.Width, bg.Height, (unsigned long long)GB_BOOT_FB_PHYS);
 		return STATUS_SUCCESS;
 	}
+	case 156: /* SystemEdidInformation (0x9C, 128-byte firmware boot EDID) */
+		return STATUS_NOT_FOUND;
 	case 184: { /* SystemPhysicalMemoryInformation (0xB8, 24 bytes) */
 		struct {
 			u64 TotalPhysicalBytes;
@@ -12817,6 +12817,14 @@ static NTSTATUS NTAPI nt_RtlSetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
 		sd->Control &= ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED);
 		sd->Dacl = NULL;
 	}
+	if (unlikely(gb_trace_session && !strcmp(current->comm, "gbctl"))) {
+		static atomic_t sd_logs = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&sd_logs) <= 20)
+			pr_info("glassbone[se]: RtlSetDaclSecurityDescriptor sd=%px present=%u dacl=%px aces=%u\n",
+				sd, (u32)dacl_present, dacl,
+				dacl ? (u32)dacl->AceCount : 0U);
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -12977,8 +12985,23 @@ static NTSTATUS gb_rtl_add_std_ace(PACL acl, UCHAR ace_type, UCHAR ace_flags,
 static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
 						ACCESS_MASK access_mask, PSID sid)
 {
+	NTSTATUS st;
+
 	(void)ace_rev;
-	return gb_rtl_add_std_ace(acl, ACCESS_ALLOWED_ACE_TYPE, 0, access_mask, sid);
+	st = gb_rtl_add_std_ace(acl, ACCESS_ALLOWED_ACE_TYPE, 0, access_mask, sid);
+	if (unlikely(gb_trace_session && !strcmp(current->comm, "gbctl"))) {
+		static atomic_t ace_logs = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&ace_logs) <= 30) {
+			const u8 *s = (const u8 *)sid;
+			u32 sub0 = (s && s[1] >= 1) ? *(const u32 *)(s + 8) : 0U;
+
+			pr_info("glassbone[se]: RtlAddAccessAllowedAce acl=%px mask=0x%x sid_auth=%u sid_cnt=%u sub0=%u -> 0x%08x\n",
+				acl, (u32)access_mask, s ? (u32)s[7] : 0U,
+				s ? (u32)s[1] : 0U, sub0, (u32)st);
+		}
+	}
+	return st;
 }
 
 static NTSTATUS NTAPI nt_RtlQueryRegistryValuesEx(ULONG relative_to,
@@ -16961,7 +16984,7 @@ static void NTAPI nt_ExConvertExclusiveToSharedLite(PVOID res)
 
 	me = gb_eres_current_owner();
 	spin_lock_irqsave(&ent->lock, flags);
-	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
+	if (ent->excl_depth > 0 && ent->excl_owner == me) {
 		u32 depth = ent->excl_depth;
 
 		/* Conversion from exclusive always has the inline slot available. */
@@ -16997,8 +17020,7 @@ static BOOLEAN NTAPI nt_ExIsResourceAcquiredExclusiveLite(PVOID res)
 
 	me = gb_eres_current_owner();
 	spin_lock_irqsave(&ent->lock, flags);
-	held = (ent->excl_depth > 0 &&
-		(ent->excl_owner == me || ent->excl_task == current)) ? 1 : 0;
+	held = (ent->excl_depth > 0 && ent->excl_owner == me) ? 1 : 0;
 	spin_unlock_irqrestore(&ent->lock, flags);
 	return held;
 }
@@ -17021,7 +17043,7 @@ static ULONG NTAPI nt_ExIsResourceAcquiredSharedLite(PVOID res)
 
 	me = gb_eres_current_owner();
 	spin_lock_irqsave(&ent->lock, flags);
-	if (ent->excl_depth > 0 && (ent->excl_owner == me || ent->excl_task == current)) {
+	if (ent->excl_depth > 0 && ent->excl_owner == me) {
 		cnt = ent->excl_depth;
 	} else {
 		slot = gb_eres_find_shared_locked(ent, me);
@@ -19859,21 +19881,50 @@ static PKEVENT NTAPI nt_IoCreateSynchronizationEvent(PUNICODE_STRING name, PHAND
 	return ev;
 }
 
+/* WDK: PVOID MmGetSystemRoutineAddressEx(PUNICODE_STRING ModuleName, PSTRING FunctionName) */
 static PVOID NTAPI nt_MmGetSystemRoutineAddressEx(PUNICODE_STRING mod_name,
-						  const char *routine_name)
+						  PVOID routine_arg)
 {
 	char mod_a[128] = "ntoskrnl.exe";
+	char fn_a[128] = { };
+	u8 hdr[16] = { };
 	void *fn;
 
-	if (!routine_name)
+	if (!routine_arg)
+		return NULL;
+	if (!copy_from_kernel_nofault(hdr, routine_arg, sizeof(hdr))) {
+		u16 len = *(const u16 *)(hdr + 0);
+		u16 max_len = *(const u16 *)(hdr + 2);
+		u64 buf = *(const u64 *)(hdr + 8);
+
+		if (len > 0 && len <= max_len && max_len <= 512U && buf >= (u64)PAGE_OFFSET) {
+			size_t cp = min_t(size_t, len, sizeof(fn_a) - 1);
+
+			if (!copy_from_kernel_nofault(fn_a, (const void *)(uintptr_t)buf, cp))
+				fn_a[cp] = '\0';
+		}
+	}
+	if (!fn_a[0]) {
+		size_t i;
+
+		for (i = 0; i < sizeof(fn_a) - 1; i++) {
+			char c = 0;
+
+			if (copy_from_kernel_nofault(&c, (const char *)routine_arg + i, 1) || !c)
+				break;
+			fn_a[i] = c;
+		}
+		fn_a[i] = '\0';
+	}
+	if (!fn_a[0])
 		return NULL;
 	if (mod_name && gb_utf16_to_ascii(mod_name, mod_a, sizeof(mod_a)) > 0)
-		fn = gb_resolve_nt_export(mod_a, routine_name, NULL);
+		fn = gb_resolve_nt_export(mod_a, fn_a, NULL);
 	else
-		fn = gb_lookup_ntoskrnl_symbol(routine_name);
+		fn = gb_lookup_ntoskrnl_symbol(fn_a);
 	if (unlikely(gb_trace_nt || (gb_trace_session && !fn)))
 		pr_info("glassbone[trace]: MmGetSystemRoutineAddressEx('%s'!%s) -> %px%s\n",
-			mod_a, routine_name, fn, fn ? "" : " [MISSING]");
+			mod_a, fn_a, fn, fn ? "" : " [MISSING]");
 	return fn;
 }
 
@@ -20517,13 +20568,97 @@ static void gb_pdc_po_cb_dump_ptr(unsigned int idx, const char *label, u64 ptr)
 		d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], txt);
 }
 
-static void gb_pdc_po_cb_trace(unsigned int idx, u64 a0, u64 a1, u64 a2, u64 a3)
+/*
+ * Session trace: pdc.sys hands the Po PDC callbacks pointers into its own
+ * image (e.g. slot 12 a0, a 1-byte global). Remember those image-resident
+ * arguments so later trace points (the \PdcPort connection reject, PDC
+ * invocations) can show whether that pdc.sys state ever changes.
+ */
+#define GB_PDC_WATCH_MAX   8U
+#define GB_PDC_WATCH_BYTES 16U
+#define GB_PDC_PORT_MESSAGE_LEN 0x28U  /* x64 PORT_MESSAGE header */
+#define GB_PDC_INV_BODY_MAX     0x400U /* bounded copy of an invocation message body */
+#define GB_PDC_CB_ARGS     6U /* a4/a5 are the caller's stack slots, maybe unused */
+
+/* POWER_INFORMATION_LEVEL PowerInformationInternal and the
+ * POWER_INFORMATION_LEVEL_INTERNAL sub-levels used below (phnt ntpoapi.h). */
+#define GB_PWR_INFORMATION_INTERNAL          87U
+#define GB_PWR_INT_REAPPLY_BRIGHTNESS        0x02U
+#define GB_PWR_INT_SLEEPSTUDY_HELPER_BLOCK   0x3fU
+#define GB_PWR_INT_PDC_AGENT_SESSION_QUERY   0x61U
+
+struct gb_pdc_watch {
+	u64 ptr;
+	u8 slot;
+	u8 arg;
+};
+
+static struct gb_pdc_watch gb_pdc_watches[GB_PDC_WATCH_MAX];
+static unsigned int gb_pdc_watch_count;
+static DEFINE_SPINLOCK(gb_pdc_watch_lock);
+
+static void gb_pdc_watch_add(unsigned int idx, unsigned int arg, u64 ptr)
 {
-	u64 args[4] = { a0, a1, a2, a3 };
+	unsigned long flags;
 	unsigned int i;
 
-	pr_info("glassbone[pdc-cb]: slot=%u comm=%s pid=%d a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx\n",
-		idx, current->comm, task_pid_vnr(current), a0, a1, a2, a3);
+	if (!ptr || !gb_is_kernel_va((unsigned long)ptr) ||
+	    !gb_host_find_image_base_for_ptr((PVOID)(uintptr_t)ptr))
+		return;
+	spin_lock_irqsave(&gb_pdc_watch_lock, flags);
+	for (i = 0; i < gb_pdc_watch_count; i++) {
+		if (gb_pdc_watches[i].ptr == ptr)
+			break;
+	}
+	if (i == gb_pdc_watch_count && i < GB_PDC_WATCH_MAX) {
+		gb_pdc_watches[i].ptr = ptr;
+		gb_pdc_watches[i].slot = (u8)idx;
+		gb_pdc_watches[i].arg = (u8)arg;
+		gb_pdc_watch_count++;
+	}
+	spin_unlock_irqrestore(&gb_pdc_watch_lock, flags);
+}
+
+void gb_pdc_trace_watch(const char *tag)
+{
+	struct gb_pdc_watch w[GB_PDC_WATCH_MAX];
+	unsigned long flags;
+	unsigned int n, i;
+
+	spin_lock_irqsave(&gb_pdc_watch_lock, flags);
+	n = gb_pdc_watch_count;
+	memcpy(w, gb_pdc_watches, sizeof(w));
+	spin_unlock_irqrestore(&gb_pdc_watch_lock, flags);
+	if (!n) {
+		pr_info("glassbone[pdc-cb]: watch@%s: no image-resident callback arguments\n", tag);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		u8 b[GB_PDC_WATCH_BYTES] = { };
+		char mod[32] = "?";
+		unsigned long rva = 0;
+
+		(void)gb_host_describe_ptr((PVOID)(uintptr_t)w[i].ptr, mod, sizeof(mod), &rva);
+		if (copy_from_kernel_nofault(b, (const void *)(uintptr_t)w[i].ptr, sizeof(b))) {
+			pr_info("glassbone[pdc-cb]: watch@%s slot=%u a%u=%s+0x%lx unreadable\n",
+				tag, w[i].slot, w[i].arg, mod, rva);
+			continue;
+		}
+		pr_info("glassbone[pdc-cb]: watch@%s slot=%u a%u=%s+0x%lx = %*ph\n",
+			tag, w[i].slot, w[i].arg, mod, rva, (int)sizeof(b), b);
+	}
+}
+
+static void gb_pdc_po_cb_trace(unsigned int idx, u64 a0, u64 a1, u64 a2, u64 a3,
+			       u64 a4, u64 a5)
+{
+	u64 args[GB_PDC_CB_ARGS] = { a0, a1, a2, a3, a4, a5 };
+	unsigned int i;
+
+	pr_info("glassbone[pdc-cb]: slot=%u comm=%s pid=%d a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx stk4=0x%llx stk5=0x%llx\n",
+		idx, current->comm, task_pid_vnr(current), a0, a1, a2, a3, a4, a5);
+	for (i = 0; i < GB_PDC_CB_ARGS; i++)
+		gb_pdc_watch_add(idx, i, args[i]);
 	for (i = 0; i < 4; i++) {
 		u32 d[8] = { };
 
@@ -20552,10 +20687,11 @@ static void gb_pdc_po_cb_trace(unsigned int idx, u64 a0, u64 a1, u64 a2, u64 a3)
 }
 
 #define GB_PDC_CB_DECL(idx) \
-static NTSTATUS NTAPI gb_pdc_po_cb_##idx(u64 a0, u64 a1, u64 a2, u64 a3) \
+static NTSTATUS NTAPI gb_pdc_po_cb_##idx(u64 a0, u64 a1, u64 a2, u64 a3, \
+					   u64 a4, u64 a5) \
 { \
 	if (unlikely(gb_trace_session || gb_trace_nt)) \
-		gb_pdc_po_cb_trace((unsigned int)(idx), a0, a1, a2, a3); \
+		gb_pdc_po_cb_trace((unsigned int)(idx), a0, a1, a2, a3, a4, a5); \
 	return STATUS_SUCCESS; \
 }
 
@@ -20718,7 +20854,21 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 				}
 				if (q[1] && gb_is_kernel_va((unsigned long)q[1])) {
 					u32 p1[24] = { };
+					u16 body_len = 0;
+					u8 *body = kmalloc(GB_PDC_INV_BODY_MAX, GFP_KERNEL);
 
+					/* Whole PORT_MESSAGE body, comparable with the
+					 * kconnreq dump of a \PdcPort client. */
+					if (body && !copy_from_kernel_nofault(&body_len, (const void *)(uintptr_t)q[1],
+									      sizeof(body_len))) {
+						size_t n = min_t(size_t, body_len, GB_PDC_INV_BODY_MAX);
+
+						if (!copy_from_kernel_nofault(body, (const u8 *)(uintptr_t)q[1] +
+									      GB_PDC_PORT_MESSAGE_LEN, n))
+							gb_alpc_trace_nonzero("pdcinv-q1", op, body, n);
+					}
+					kfree(body);
+					gb_pdc_trace_watch("pdcinv");
 					if (!copy_from_kernel_nofault(p1, (const u8 *)(uintptr_t)q[1] + 0x28, sizeof(p1))) {
 						pr_info("glassbone[pwr]: PdcInvocation op=%u q1+28=%08x %08x %08x %08x %08x %08x %08x %08x\n",
 							op, p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7]);
@@ -20763,14 +20913,22 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 		return STATUS_SUCCESS;
 	}
 	/*
-	 * POWER_INFORMATION_LEVEL 87 (0x57, PowerInformationInternal):
-	 * Handle known safe scalar/notification sub-opcodes cleanly:
-	 * - sub 0x02 (PowerInternalReapplyBrightnessSettings): out_len == 0 notification.
-	 * - sub 0x61: 1-byte BOOLEAN query (FALSE, already zeroed in out_buf).
-	 * Other sub-opcodes may expect kernel pointers/structures in out_buf, so
-	 * keep returning STATUS_NOT_SUPPORTED instead of lying with NULL pointers.
+	 * POWER_INFORMATION_LEVEL 87 (0x57, PowerInformationInternal). The input
+	 * starts with POWER_INFORMATION_INTERNAL_HEADER { InternalType; Version; }
+	 * (8 bytes); InternalType is a POWER_INFORMATION_LEVEL_INTERNAL value
+	 * (public phnt ntpoapi.h numbering). Handled sub-levels:
+	 * - ReapplyBrightnessSettings (0x02): no output, a pure notification.
+	 * - PdcAgentSessionQuery (0x61): out BOOLEAN, FALSE (out_buf is zeroed).
+	 * Everything else reports STATUS_NOT_SUPPORTED instead of fabricating
+	 * output. Notably QuerySleepStudyHelperRoutineBlock (0x3f, issued by
+	 * pdc.sys DriverEntry with in=8/out=8) returns
+	 * POWER_INTERNAL_QUERY_SLEEPSTUDY_HELPER_ROUTINE_BLOCK_OUTPUT
+	 * { PVOID HelperRoutineBlock; }: a pointer to an ntoskrnl SleepStudy
+	 * routine table whose layout is not public, so a NULL or invented table
+	 * would be a guess. pdc.sys tolerates the failure (it goes on to register
+	 * with PdcInvocation and create \PdcPort).
 	 */
-	if (level == 87) {
+	if (level == GB_PWR_INFORMATION_INTERNAL) {
 		u32 w[4] = { };
 		u32 sub;
 		NTSTATUS st = STATUS_NOT_SUPPORTED;
@@ -20778,13 +20936,16 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 		if (in_buf && in_len > 0)
 			memcpy(w, in_buf, min_t(size_t, in_len, sizeof(w)));
 		sub = w[0];
-		if ((sub == 0x02U && out_len == 0U) ||
-		    (sub == 0x61U && out_len == 1U))
+		if ((sub == GB_PWR_INT_REAPPLY_BRIGHTNESS && out_len == 0U) ||
+		    (sub == GB_PWR_INT_PDC_AGENT_SESSION_QUERY &&
+		     out_len == sizeof(BOOLEAN)))
 			st = STATUS_SUCCESS;
 		if (unlikely(gb_trace_session))
-			pr_info("glassbone[pwr]: ZwPowerInformation(level=87 comm=%s pid=%d sub=0x%x in=%u out=%u w=%08x %08x %08x %08x) -> 0x%08x\n",
-				current->comm, task_pid_vnr(current), sub, in_len, out_len,
-				w[0], w[1], w[2], w[3], (u32)st);
+			pr_info("glassbone[pwr]: ZwPowerInformation(level=87 comm=%s pid=%d sub=0x%x%s in=%u out=%u w=%08x %08x %08x %08x) -> 0x%08x\n",
+				current->comm, task_pid_vnr(current), sub,
+				sub == GB_PWR_INT_SLEEPSTUDY_HELPER_BLOCK ?
+				" QuerySleepStudyHelperRoutineBlock" : "",
+				in_len, out_len, w[0], w[1], w[2], w[3], (u32)st);
 		else if (!NT_SUCCESS(st))
 			pr_info_ratelimited("glassbone: ZwPowerInformation(level=87 sub=0x%x in=%u out=%u) -> 0x%08x\n",
 					    sub, in_len, out_len, (u32)st);

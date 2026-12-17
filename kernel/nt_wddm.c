@@ -52,6 +52,11 @@
 #define DXGKQAITYPE_GPUVERSION              27U
 #define DXGKQAITYPE_64BITONLYCAPS           47U
 
+/* NODEPERFDATA: dxgkrnl passes a UINT32 NodeOrdinal; output is the packed
+ * DXGK_NODE_PERFDATA prefix (3x ULONGLONG + 3x ULONG = 36B before WDDM 2.5). */
+#define GB_QAI_NODE_ORDINAL_BYTES           4U
+#define GB_QAI_NODE_PERFDATA_MIN_BYTES      36U
+
 /* DXGK_INTERRUPT_TYPE (d3dkmddi.h) */
 #define DXGK_INTERRUPT_DMA_COMPLETED        1U
 #define DXGK_INTERRUPT_DMA_PREEMPTED        2U
@@ -108,6 +113,7 @@
 /* Private flags stored in priv[6] of GBAL standard-allocation descriptors. */
 #define GB_WDDM_ALLOC_FLAG_EXISTING_SYSMEM                      0x00000001U
 #define GB_WDDM_ALLOC_FLAG_NON_BGRA32                           0x00000002U
+#define GB_WDDM_ALLOC_FLAG_PRIMARY                              0x00000004U
 
 /* DXGK_STANDARD_ALLOCATION_TYPE (d3dkmddi.h) */
 #define D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE 1U
@@ -410,6 +416,7 @@ struct gb_wddm_alloc {
 	size_t aperture_page;
 	size_t mapped_pages;
 	bool existing_sysmem;
+	bool is_primary;
 	bool blittable;
 };
 
@@ -1244,9 +1251,11 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		 * MaxTextureHeightShift=3 (bits 17..19) | SupportSoftwareDeviceBitmaps (bit 21). */
 		*(u32 *)(out + 0x034) = 0x0026C803U;            /* PresentationCaps */
 		*(u32 *)(out + 0x038) = 1U;                     /* MaxQueuedFlipOnVSync */
-		*(u32 *)(out + 0x03C) = 0x0000000AU;            /* FlipCaps: FlipOnVSyncMmIo | FlipImmediateMmIo */
+		*(u32 *)(out + 0x03C) = 0x0000001AU;            /* FlipCaps: FlipOnVSyncMmIo | FlipImmediateMmIo | FlipIndependent */
 		*(u32 *)(out + 0x040) = 0x00000015U;            /* SchedulingCaps: MultiEngineAware | PreemptionAware | CancelCommandAware */
-		*(u32 *)(out + 0x044) = 0x00000011U;            /* MemoryManagementCaps: OutOfOrderLock | CrossAdapterResource (WDDM 1.3) */
+		/* MemoryManagementCaps: OutOfOrderLock(0x1) | SectionBackedPrimary(0x8) | CrossAdapterResource(0x10).
+		 * Per WDK d3dkmddi.h, SectionBackedPrimary=1 is required for SHAREDPRIMARYSURFACE in an aperture segment. */
+		*(u32 *)(out + 0x044) = 0x00000019U;
 		*(u32 *)(out + 0x04C) = 1U;                     /* GpuEngineTopology.NbAsymetricProcessingNodes */
 		*(u32 *)(out + 0x150) = DXGKDDI_WDDMv1_3;       /* WDDMVersion */
 		if (out_sz >= 0x218) {
@@ -1296,13 +1305,17 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 	}
 
 	if (type == DXGKQAITYPE_NODEPERFDATA) {
-		/* Input: { UINT32 NodeOrdinal; UINT32 PhysicalAdapterIndex; } (8B).
-		 * Output: DXGK_NODE_PERFDATA (36B pre-WDDM 2.5, 44B WDDM 2.5+). */
-		if (!in || in_sz < 8U || *(const u32 *)in != 0U || *(const u32 *)(in + 4) != 0U) {
+		/* Input: UINT32 NodeOrdinal (4B, live dxgkrnl); an 8B form may append
+		 * UINT32 PhysicalAdapterIndex (cf. D3DKMT_NODE_PERFDATA in d3dkmthk.h).
+		 * Output: packed DXGK_NODE_PERFDATA: 36B pre-WDDM 2.5, 44B WDDM 2.5+
+		 * (+0x24 ULONGLONG MaxTransitionLatency). We expose one node (0). */
+		if (!in || in_sz < GB_QAI_NODE_ORDINAL_BYTES || *(const u32 *)in != 0U ||
+		    (in_sz >= GB_QAI_NODE_ORDINAL_BYTES + sizeof(u32) &&
+		     *(const u32 *)(in + GB_QAI_NODE_ORDINAL_BYTES) != 0U)) {
 			st = STATUS_INVALID_PARAMETER;
 			goto out_log;
 		}
-		if (!out || out_sz < 36U) {
+		if (!out || out_sz < GB_QAI_NODE_PERFDATA_MIN_BYTES) {
 			st = STATUS_BUFFER_TOO_SMALL;
 			goto out_log;
 		}
@@ -1313,6 +1326,7 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		*(u32 *)(out + 0x18) = 1000U;         /* Voltage (mV) */
 		*(u32 *)(out + 0x1c) = 1000U;         /* VoltageMax */
 		*(u32 *)(out + 0x20) = 1000U;         /* VoltageMaxOC */
+		/* MaxTransitionLatency (100 ns units) stays 0: fixed clock, no DVFS. */
 		st = STATUS_SUCCESS;
 		goto out_log;
 	}
@@ -1442,7 +1456,7 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 			*(u64 *)(s0 + 0x28) = 0x40000000ULL;
 			*(u32 *)(s0 + 0x30) = 0x00000415U;
 		} else {
-			/* Exact WDK x64 DXGK_SEGMENTDESCRIPTOR3 (0x38 bytes, verified vs BasicRender.sys):
+			/* Exact WDK x64 DXGK_SEGMENTDESCRIPTOR3 (0x48 bytes):
 			 * +0x00 DXGK_SEGMENTFLAGS Flags (4B + 4B pad)
 			 * +0x08 PHYSICAL_ADDRESS  BaseAddress
 			 * +0x10 PHYSICAL_ADDRESS  CpuTranslatedAddress
@@ -1450,10 +1464,12 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 			 * +0x20 UINT              NbOfBanks (4B + 4B pad)
 			 * +0x28 SIZE_T           *pBankRangeTable
 			 * +0x30 SIZE_T            CommitLimit
+			 * +0x38 SIZE_T            SystemMemoryEndAddress
+			 * +0x40 SIZE_T            Reserved
 			 */
 			u8 *s0 = segs;
 
-			memset(s0, 0, 0x38);
+			memset(s0, 0, 0x48);
 			*(u32 *)(s0 + 0x00) = 0x00000415U;          /* Aperture | CpuVisible | CacheCoherent | DirectFlip */
 			*(u64 *)(s0 + 0x08) = 0xC0000000ULL;        /* BaseAddress */
 			*(u64 *)(s0 + 0x10) = 0xFFFFFFFE00000000ULL;/* CpuTranslatedAddress */
@@ -1686,6 +1702,8 @@ static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_
 			return STATUS_INVALID_PARAMETER;
 		if (format != 21U && format != 22U)
 			alloc_flags |= GB_WDDM_ALLOC_FLAG_NON_BGRA32;
+		if (type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE)
+			alloc_flags |= GB_WDDM_ALLOC_FLAG_PRIMARY;
 		if (type == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)
 			*(u32 *)(data + 0x08) = pitch;
 		else if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE)
@@ -1702,9 +1720,13 @@ static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_
 	priv[4] = pitch;
 	priv[5] = format;
 	priv[6] = alloc_flags;
-	priv[7] = gdi_type;
+	priv[7] = (type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE)
+		  ? *(u32 *)(data + 0x14) : gdi_type;
 	if (resource)
 		memset(resource, 0, 16);
+	if (type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE && gb_wddm_trace_take())
+		pr_info("glassbone[wddm]: GetStdAlloc SHAREDPRIMARY %ux%u pitch=%u fmt=%u src=%u bytes=%llu\n",
+			width, height, pitch, format, priv[7], total_bytes);
 	return STATUS_SUCCESS;
 }
 
@@ -1766,7 +1788,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		u32 len = *(u32 *)(ai + 8);
 		struct gb_wddm_surface surface;
 		u32 format, aflags = 0;
-		bool existing_sysmem = false, blittable = true;
+		bool existing_sysmem = false, is_primary = false, blittable = true;
 
 		if (!priv || len < 16U || priv[0] != GB_WDDM_ALLOC_MAGIC) {
 			pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation bad priv=%px len=%u magic=0x%x\n",
@@ -1777,6 +1799,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		if (len >= 28U)
 			aflags = priv[6];
 		existing_sysmem = (aflags & GB_WDDM_ALLOC_FLAG_EXISTING_SYSMEM) != 0;
+		is_primary = (aflags & GB_WDDM_ALLOC_FLAG_PRIMARY) != 0;
 		format = (len >= 24U && (priv[5] || existing_sysmem)) ? priv[5] : 21U;
 
 		if (existing_sysmem || (aflags & GB_WDDM_ALLOC_FLAG_NON_BGRA32)) {
@@ -1826,6 +1849,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		pending[i]->surface = surface;
 		pending[i]->format = format;
 		pending[i]->existing_sysmem = existing_sysmem;
+		pending[i]->is_primary = is_primary;
 		pending[i]->blittable = blittable;
 	}
 
@@ -1839,6 +1863,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		u8 *ai = infos + (size_t)i * 0x58;
 		struct gb_wddm_alloc *al = pending[i];
 		u32 bytes = ALIGN(al->surface.size, 4096U);
+		u32 ai_flags;
 
 		al->id = adp->next_alloc_id++;
 		list_add_tail(&al->link, &adp->allocs);
@@ -1846,15 +1871,22 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		*(u64 *)(ai + 0x10) = bytes;
 		/* Segment 1 does not set DXGK_SEGMENTFLAGS::PitchAlignment; WDK requires 0. */
 		*(u64 *)(ai + 0x18) = 0ULL;
-		*(u32 *)(ai + 0x24) = 1U; /* Preferred, read, write, eviction segment */
-		*(u32 *)(ai + 0x28) = 1U;
-		*(u32 *)(ai + 0x2c) = 1U;
-		*(u32 *)(ai + 0x30) = 1U;
+		*(u32 *)(ai + 0x24) = 1U; /* PreferredSegment = seg 1 */
+		*(u32 *)(ai + 0x28) = 1U; /* SupportedReadSegmentSet */
+		*(u32 *)(ai + 0x2c) = 1U; /* SupportedWriteSegmentSet */
+		*(u32 *)(ai + 0x30) = al->is_primary ? 0U : 1U; /* EvictionSegmentSet */
 		*(PVOID *)(ai + 0x38) = al;
-		/* CpuVisible(0x1) | Cached(0x4) [| ExistingSysMem(0x10)] */
-		*(u32 *)(ai + 0x40) = al->existing_sysmem ? 0x15U : 0x05U;
+		/* Flippable primary allocations MUST NOT set Flags.Cached (0x4) in WDDM! */
+		ai_flags = al->is_primary ? 0x01U : (al->existing_sysmem ? 0x15U : 0x05U);
+		*(u32 *)(ai + 0x40) = ai_flags;
+		*(PVOID *)(ai + 0x48) = NULL;      /* pAllocationUsageHint */
+		*(u32 *)(ai + 0x50) = 0x78000000U; /* D3DDDI_ALLOCATIONPRIORITY_NORMAL */
 	}
 	spin_unlock_irqrestore(&adp->lock, flags);
+	if (count == 1 && pending[0]->is_primary && gb_wddm_trace_take())
+		pr_info("glassbone[wddm]: CreateAllocation PRIMARY id=%llu al=%px %ux%u fmt=%u flags=0x01\n",
+			pending[0]->id, pending[0], pending[0]->surface.width,
+			pending[0]->surface.height, pending[0]->format);
 	return STATUS_SUCCESS;
 
 rollback:
@@ -1966,8 +1998,8 @@ static NTSTATUS NTAPI gb_ddi_open_allocation(PVOID h_device, PVOID p_open_ptr)
 		return STATUS_INVALID_PARAMETER;
 	for (i = 0; i < num; i++) {
 		u8 *oi = infos + (size_t)i * 0x20;
-		/* DXGK_HANDLE_ALLOCATION, DeviceSpecific = 0 */
-		u32 query[3] = { *(u32 *)oi, 0, 0 };
+		/* DXGK_HANDLE_ALLOCATION (1 in WDK d3dkmddi.h), DeviceSpecific = 0 */
+		u32 query[3] = { *(u32 *)oi, 1U, 0 };
 		struct gb_wddm_alloc *al;
 		PVOID handle;
 		u64 id;
@@ -2006,6 +2038,11 @@ static NTSTATUS NTAPI gb_ddi_open_allocation(PVOID h_device, PVOID p_open_ptr)
 	return STATUS_SUCCESS;
 
 rollback:
+	if (gb_wddm_trace_take()) {
+		u8 *oi = (i < num) ? (infos + (size_t)i * 0x20) : NULL;
+		pr_info("glassbone[wddm]: OpenAllocation FAILED num=%u i=%u hobj=0x%x st=0x%08x\n",
+			num, i, oi ? *(u32 *)oi : 0U, (u32)status);
+	}
 	while (i)
 		kfree(pending[--i]);
 	return status;
@@ -2071,10 +2108,18 @@ static NTSTATUS NTAPI gb_ddi_present(PVOID h_context, PVOID p_present_ptr)
 	dev = ctx->dev;
 	adp = dev->adapter;
 	cmd.flags = *(u32 *)(arg + 0x6c);
+	if (cmd.flags & 4U /* DXGK_PRESENTFLAGS.Flip */) {
+		/* With FlipOnVSyncMmIo, MMIO flips require no DMA buffer (pDmaBuffer = NULL);
+		 * dxgkrnl dispatches the flip via DxgkDdiSetVidPnSourceAddress. */
+		if (gb_wddm_trace_take())
+			pr_info("glassbone[wddm]: Present Flip flags=0x%x -> MMIO flip (STATUS_SUCCESS)\n",
+				cmd.flags);
+		*(u8 **)arg = NULL;
+		return STATUS_SUCCESS;
+	}
 	if (cmd.flags != GB_WDDM_BLT && cmd.flags != GB_WDDM_COLOR_FILL) {
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[wddm]: Present unsupported flags=0x%x\n",
-					    cmd.flags);
+		if (gb_wddm_trace_take())
+			pr_info("glassbone[wddm]: Present unsupported flags=0x%x\n", cmd.flags);
 		return STATUS_NOT_SUPPORTED;
 	}
 	patch_count = cmd.flags == GB_WDDM_BLT ? 2 : 1;
@@ -2139,6 +2184,7 @@ static NTSTATUS NTAPI gb_ddi_present(PVOID h_context, PVOID p_present_ptr)
 		patch += 0x18;
 	}
 	*(u8 **)arg = dma + GB_WDDM_DMA_SIZE;
+	*(u8 **)(arg + 0x10) = priv + sizeof(cmd);
 	*(u8 **)(arg + 0x28) = patch;
 	if (first + cmd.count < total) {
 		*(u32 *)(arg + 0x34) = first + cmd.count;
@@ -2432,8 +2478,9 @@ static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_p
 		spin_lock_irqsave(&adp->lock, flags);
 		count = ++adp->faults;
 		spin_unlock_irqrestore(&adp->lock, flags);
-		pr_warn_ratelimited("glassbone: gbwddm: DMA fault fence=%u status=0x%x flags=0x%x faults=%llu\n",
-				    fence, status, sub.flags, count);
+		pr_warn_ratelimited("glassbone: gbwddm: DMA fault fence=%u status=0x%x flags=0x%x dma=%u..%u/%u priv=%u..%u/%u faults=%llu\n",
+				    fence, status, sub.flags, sub.dma_start, sub.dma_end,
+				    sub.dma_size, sub.start, sub.end, sub.size, count);
 	} else {
 		irq.data.type = DXGK_INTERRUPT_DMA_COMPLETED;
 		irq.data.completed.fence = fence;
@@ -3239,13 +3286,16 @@ static NTSTATUS NTAPI gb_ddi_commit_vidpn(PVOID miniport_ctx, PVOID arg_ptr)
 	adp->primary_alloc = h_primary;
 	spin_unlock_irqrestore(&adp->lock, flags);
 
-	if (h_vidpn && adp->pfn_query_vidpn && src_id == GB_WDDM_VIDPN_SOURCE_ID) {
+	if (h_vidpn && adp->pfn_query_vidpn &&
+	    (src_id == GB_WDDM_VIDPN_SOURCE_ID || src_id == 0xFFFFFFFFU /* D3DDDI_ID_ALL */)) {
+		u32 q_src = GB_WDDM_VIDPN_SOURCE_ID;
+
 		st = (NTSTATUS)gb_win64_call4_raw(adp->pfn_query_vidpn,
 						  (u64)(uintptr_t)h_vidpn, 1U,
 						  (u64)(uintptr_t)&vidpn_iface, 0);
 		if (NT_SUCCESS(st) && vidpn_iface) {
 			st = (NTSTATUS)gb_win64_call4_raw(vidpn_iface->pfn_acquire_source_mode_set,
-							  (u64)(uintptr_t)h_vidpn, src_id,
+							  (u64)(uintptr_t)h_vidpn, q_src,
 							  (u64)(uintptr_t)&h_src_set,
 							  (u64)(uintptr_t)&src_iface);
 			if (NT_SUCCESS(st) && h_src_set && src_iface) {

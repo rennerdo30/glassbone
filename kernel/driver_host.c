@@ -26,6 +26,7 @@
 #include <linux/refcount.h>
 #include <linux/hashtable.h>
 #include <linux/hardirq.h>
+#include <linux/wait.h>
 #include <asm/set_memory.h>
 #include <asm/cpufeature.h>
 #include <asm/pgtable.h>
@@ -285,7 +286,7 @@ static void gb_kuser_populate_static(u8 *page)
 	*(u32 *)(page + 0x2D0) = 0x00000110U; /* VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL */
 	*(u8  *)(page + 0x2D4) = 0U;          /* KdDebuggerEnabled = 0 */
 	*(u16 *)(page + 0x2D6) = 10;          /* CyclesPerYield */
-	*(u32 *)(page + 0x2D8) = GB_PS_INTERACTIVE_SESSION; /* ActiveConsoleId */
+	*(u32 *)(page + GB_KUSD_ACTIVE_CONSOLE_ID) = GB_PS_INTERACTIVE_SESSION;
 	*(u32 *)(page + 0x2E8) = (u32)min_t(unsigned long, totalram_pages(), U32_MAX);
 	/* DbgElevationEnabled (bit 1) | DbgMultiSessionSku (bit 8) matching Windows 11 Pro. */
 	*(u32 *)(page + 0x2F0) = 0x00000102U;
@@ -304,7 +305,31 @@ static void gb_kuser_populate_static(u8 *page)
 
 static DEFINE_MUTEX(gb_w32_sess_init_lock);
 static unsigned long gb_w32_inited_sessions;
+static unsigned long gb_w32_session_init_done_at[BITS_PER_LONG];
 static struct gb_loaded_driver *gb_w32_main_drv;
+
+static void gb_w32_mark_session_inited(u32 session_id, bool replace)
+{
+	WRITE_ONCE(gb_w32_session_init_done_at[session_id], jiffies);
+	smp_wmb();
+	WRITE_ONCE(gb_w32_inited_sessions,
+		   replace ? BIT(session_id) : (gb_w32_inited_sessions | BIT(session_id)));
+}
+
+unsigned long gb_host_win32k_session_state(u32 session_id, unsigned int *age_ms)
+{
+	unsigned long mask = READ_ONCE(gb_w32_inited_sessions);
+
+	if (age_ms) {
+		*age_ms = 0;
+		if (session_id < BITS_PER_LONG && (mask & BIT(session_id))) {
+			smp_rmb();
+			*age_ms = jiffies_to_msecs(jiffies -
+				READ_ONCE(gb_w32_session_init_done_at[session_id]));
+		}
+	}
+	return mask;
+}
 
 NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 {
@@ -327,19 +352,36 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 		mutex_unlock(&gb_w32_sess_init_lock);
 		return STATUS_UNSUCCESSFUL;
 	}
-	if (unlikely(gb_trace_session))
-		pr_info("glassbone[session]: '%s' Session %u init start pid=%d\n",
-			drv->name, session_id, task_tgid_vnr(current));
+	if (unlikely(gb_trace_session)) {
+		pr_info("glassbone[session]: '%s' Session %u init start pid=%d inited=%#lx\n",
+			drv->name, session_id, task_tgid_vnr(current),
+			READ_ONCE(gb_w32_inited_sessions));
+		/* Win32k work of other sessions that overlaps this session's init */
+		gb_w32_trace_active_frames("session-init-start", session_id);
+	}
 	gb_driver_scope_push(&scope, drv, true);
-	st = (NTSTATUS)gb_win64_call2_catch(drv->drv_obj->DriverInit,
-					    (u64)(uintptr_t)drv->drv_obj,
-					    (u64)(uintptr_t)&drv->reg_path);
+	{
+		PETHREAD thr = gb_ps_current_thread();
+		s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
+				   : KernelMode;
+
+		if (thr)
+			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+				   KernelMode);
+		st = (NTSTATUS)gb_win64_call2_catch(drv->drv_obj->DriverInit,
+						    (u64)(uintptr_t)drv->drv_obj,
+						    (u64)(uintptr_t)&drv->reg_path);
+		if (thr)
+			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+				   prev_mode);
+	}
 	gb_driver_scope_leave(&scope);
 	pr_info("glassbone: '%s' Session %u init returned 0x%08x\n",
 		drv->name, session_id, (u32)st);
+	if (unlikely(gb_trace_session))
+		gb_w32_trace_active_frames("session-init-end", session_id);
 	if (NT_SUCCESS(st))
-		WRITE_ONCE(gb_w32_inited_sessions,
-			   gb_w32_inited_sessions | BIT(session_id));
+		gb_w32_mark_session_inited(session_id, false);
 	mutex_unlock(&gb_w32_sess_init_lock);
 	return st;
 }
@@ -347,7 +389,7 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 void gb_kuser_set_active_console_id(u32 session_id)
 {
 	if (gb_kuser_data_page)
-		WRITE_ONCE(*(u32 *)(gb_kuser_data_page + 0x2D8), session_id);
+		WRITE_ONCE(*(u32 *)(gb_kuser_data_page + GB_KUSD_ACTIVE_CONSOLE_ID), session_id);
 }
 
 static void gb_kuser_sync_all_mm(u64 expected_old, u64 new_val)
@@ -1160,14 +1202,24 @@ NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_p
 		PETHREAD thr = gb_ps_current_thread();
 		PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
 		PEPROCESS sys_proc = gb_ps_system_process();
+		s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
+				   : KernelMode;
 
-		if (thr && sys_proc)
-			gb_ps_set_thread_apc_process(thr, sys_proc);
+		if (thr) {
+			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+				   KernelMode);
+			if (sys_proc)
+				gb_ps_set_thread_apc_process(thr, sys_proc);
+		}
 		st = (NTSTATUS)gb_win64_call2(drv->drv_obj->DriverInit,
 					      (u64)(uintptr_t)drv->drv_obj,
 					      (u64)(uintptr_t)(reg_path ? reg_path : &drv->reg_path));
-		if (thr && prev_proc)
-			gb_ps_set_thread_apc_process(thr, prev_proc);
+		if (thr) {
+			if (prev_proc)
+				gb_ps_set_thread_apc_process(thr, prev_proc);
+			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+				   prev_mode);
+		}
 	}
 	gb_driver_scope_leave(&scope);
 	pr_info("glassbone: ZwLoadDriver '%s' returned 0x%08x\n", drv->name, (u32)st);
@@ -2247,9 +2299,29 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	drv->initialized = true;
 	gb_driver_scope_push(&scope, drv, true);
 	mutex_unlock(&gb_host_lock);
-	st = (NTSTATUS)gb_win64_call2(entry_fn,
-				      (u64)(uintptr_t)drv_obj,
-				      (u64)(uintptr_t)&reg_path);
+	{
+		PETHREAD thr = gb_ps_current_thread();
+		PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
+		PEPROCESS sys_proc = gb_ps_system_process();
+		s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
+				   : KernelMode;
+
+		if (thr) {
+			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+				   KernelMode);
+			if (sys_proc)
+				gb_ps_set_thread_apc_process(thr, sys_proc);
+		}
+		st = (NTSTATUS)gb_win64_call2(entry_fn,
+					      (u64)(uintptr_t)drv_obj,
+					      (u64)(uintptr_t)&reg_path);
+		if (thr) {
+			if (prev_proc)
+				gb_ps_set_thread_apc_process(thr, prev_proc);
+			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+				   prev_mode);
+		}
+	}
 	mutex_lock(&gb_host_lock);
 	gb_driver_scope_leave(&scope);
 
@@ -3023,6 +3095,35 @@ static struct workqueue_struct *gb_pnp_wq;
 static DEFINE_MUTEX(gb_pnp_child_lock);
 static LIST_HEAD(gb_pnp_started_children);
 static atomic_t gb_pnp_unloading = ATOMIC_INIT(0);
+/*
+ * Bus-relations enumeration queued but not finished. A work item may queue
+ * more (child FDOs invalidating their own relations) before it drops its own
+ * count, so 0 means the device tree has settled.
+ */
+static atomic_t gb_pnp_pending = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(gb_pnp_idle_wq);
+static struct task_struct *gb_pnp_worker;
+
+static void gb_pnp_work_done(void)
+{
+	if (atomic_dec_and_test(&gb_pnp_pending))
+		wake_up_all(&gb_pnp_idle_wq);
+}
+
+/*
+ * NT enumerates the devices present at boot in IoInitSystem, before smss
+ * starts any session. Session csrss.exe NtUserInitialize lets win32k and
+ * dxgkrnl walk every display adapter and its children, so it must not run
+ * while one of them is still mid-enumeration. Returns false on timeout.
+ */
+bool gb_host_pnp_wait_idle(unsigned int timeout_ms)
+{
+	if (READ_ONCE(gb_pnp_worker) == current)
+		return false; /* waiting on ourselves would only burn the timeout */
+	return wait_event_killable_timeout(gb_pnp_idle_wq,
+		atomic_read(&gb_pnp_pending) == 0 || atomic_read(&gb_pnp_unloading),
+		msecs_to_jiffies(timeout_ms)) > 0;
+}
 
 static NTSTATUS gb_pnp_send_sync_irp(PDEVICE_OBJECT top, UCHAR minor, PVOID arg1,
 				     PIO_STATUS_BLOCK iosb_out)
@@ -3322,17 +3423,11 @@ static struct gb_pnp_child_rec *gb_pnp_register_child(PDEVICE_OBJECT child)
 	return rec;
 }
 
-static void gb_pnp_bus_relations_work(struct work_struct *w)
+static void gb_pnp_enumerate_bus_relations(PDEVICE_OBJECT pdo)
 {
-	struct gb_pnp_rel_work *rw = container_of(w, struct gb_pnp_rel_work, work);
-	PDEVICE_OBJECT pdo = rw->pdo, top;
-	ULONG type = rw->type;
+	PDEVICE_OBJECT top;
 	IO_STATUS_BLOCK iosb;
 	NTSTATUS st;
-
-	kfree(rw);
-	if (atomic_read(&gb_pnp_unloading) || !pdo || type != 0 /* BusRelations */)
-		return;
 
 	top = pdo;
 	while (top->AttachedDevice)
@@ -3418,6 +3513,21 @@ static void gb_pnp_bus_relations_work(struct work_struct *w)
 	}
 }
 
+static void gb_pnp_bus_relations_work(struct work_struct *w)
+{
+	struct gb_pnp_rel_work *rw = container_of(w, struct gb_pnp_rel_work, work);
+	PDEVICE_OBJECT pdo = rw->pdo;
+	ULONG type = rw->type;
+
+	kfree(rw);
+	if (!atomic_read(&gb_pnp_unloading) && pdo && type == 0 /* BusRelations */) {
+		WRITE_ONCE(gb_pnp_worker, current);
+		gb_pnp_enumerate_bus_relations(pdo);
+		WRITE_ONCE(gb_pnp_worker, NULL);
+	}
+	gb_pnp_work_done();
+}
+
 void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type)
 {
 	struct gb_pnp_rel_work *rw;
@@ -3432,6 +3542,7 @@ void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type)
 	INIT_WORK(&rw->work, gb_pnp_bus_relations_work);
 	rw->pdo = pdo;
 	rw->type = type;
+	atomic_inc(&gb_pnp_pending); /* dropped by the work item itself */
 	queue_work(gb_pnp_wq, &rw->work);
 }
 
@@ -3597,9 +3708,15 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 			PETHREAD thr = gb_ps_current_thread();
 			PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
 			PEPROCESS sys_proc = gb_ps_system_process();
+			s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
+					   : KernelMode;
 
-			if (thr && sys_proc)
-				gb_ps_set_thread_apc_process(thr, sys_proc);
+			if (thr) {
+				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+					   KernelMode);
+				if (sys_proc)
+					gb_ps_set_thread_apc_process(thr, sys_proc);
+			}
 			if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
 				st = (NTSTATUS)gb_win64_call2_catch(init, (u64)(uintptr_t)drv->drv_obj,
 								    (u64)(uintptr_t)&drv->reg_path);
@@ -3623,7 +3740,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 				if (add_tbl) {
 					(void)gb_win64_call2_catch(add_tbl, 0, 0);
 					WRITE_ONCE(gb_w32_main_drv, drv);
-					WRITE_ONCE(gb_w32_inited_sessions, BIT(GB_PS_SYSTEM_SESSION));
+					gb_w32_mark_session_inited(GB_PS_SYSTEM_SESSION, true);
 				}
 				if (drv->drv_obj && drv->drv_obj->DriverExtension &&
 				    drv->drv_obj->DriverExtension->AddDevice) {
@@ -3639,8 +3756,12 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 						flush_workqueue(gb_pnp_wq);
 				}
 			}
-			if (thr && prev_proc)
-				gb_ps_set_thread_apc_process(thr, prev_proc);
+			if (thr) {
+				if (prev_proc)
+					gb_ps_set_thread_apc_process(thr, prev_proc);
+				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+					   prev_mode);
+			}
 		}
 		mutex_lock(&gb_host_lock);
 		gb_driver_scope_leave(&scope);
@@ -4294,6 +4415,7 @@ void gb_driver_host_exit(void)
 	 * session/GPU worker threads.
 	 */
 	atomic_set(&gb_pnp_unloading, 1);
+	wake_up_all(&gb_pnp_idle_wq);
 	gb_ke_begin_unload();
 	if (gb_pnp_wq) {
 		destroy_workqueue(gb_pnp_wq);
@@ -4332,17 +4454,28 @@ void gb_driver_host_exit(void)
 			struct gb_driver_scope scope;
 			PETHREAD thr;
 			PEPROCESS prev_proc, sys_proc;
+			s8 prev_mode;
 
 			gb_driver_scope_push(&scope, drv, false);
 			mutex_unlock(&gb_host_lock);
 			thr = gb_ps_current_thread();
 			prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
 			sys_proc = gb_ps_system_process();
-			if (thr && sys_proc)
-				gb_ps_set_thread_apc_process(thr, sys_proc);
+			prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
+					: KernelMode;
+			if (thr) {
+				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+					   KernelMode);
+				if (sys_proc)
+					gb_ps_set_thread_apc_process(thr, sys_proc);
+			}
 			gb_win64_call1(unload_fn, (u64)(uintptr_t)drv->drv_obj);
-			if (thr && prev_proc)
-				gb_ps_set_thread_apc_process(thr, prev_proc);
+			if (thr) {
+				if (prev_proc)
+					gb_ps_set_thread_apc_process(thr, prev_proc);
+				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
+					   prev_mode);
+			}
 			mutex_lock(&gb_host_lock);
 			gb_driver_scope_leave(&scope);
 		}

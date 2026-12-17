@@ -90,11 +90,13 @@ const struct gb_ps_layout gb_ps_layout = {
 	.eprocess_active_process_links             = 0x1d8,
 	.eprocess_flags                            = 0x1f4,
 	.eprocess_create_time                      = 0x1f8,
+	.eprocess_token                            = 0x248,
 	.eprocess_win32_process                    = 0x298,
 	.eprocess_section_base_address             = 0x2b0,
 	.eprocess_win32_window_station             = 0x2c8,
 	.eprocess_inherited_from_unique_process_id = 0x2d0,
 	.eprocess_peb                              = 0x2e0,
+	.eprocess_object_table                     = 0x300,
 	.eprocess_image_file_name                  = 0x338,
 	.eprocess_thread_list_head                 = 0x370,
 	.eprocess_active_threads                   = 0x380,
@@ -262,6 +264,13 @@ static gfp_t gb_ps_gfp(void)
 static void *gb_ps_at(struct gb_ps_object *obj, u32 offset)
 {
 	return obj->body + offset;
+}
+
+static inline void gb_ps_write_body_token(struct gb_ps_object *obj, PVOID token)
+{
+	/* _EX_FAST_REF at _EPROCESS.Token: 16-byte aligned pointer, low 4 bits = fast-ref count */
+	WRITE_ONCE(*(u64 *)gb_ps_at(obj, L.eprocess_token),
+		   (u64)(uintptr_t)token & ~0xFULL);
 }
 
 static void gb_ps_init_list(struct gb_ps_object *obj, u32 offset)
@@ -574,6 +583,7 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 			inherited_tok = parent_obj->primary_token;
 			gb_ob_reference(inherited_tok);
 			proc->primary_token = inherited_tok;
+			gb_ps_write_body_token(proc, inherited_tok);
 			proc->session_id = parent_obj->session_id;
 		}
 	}
@@ -2368,6 +2378,8 @@ void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void))
 	table = READ_ONCE(obj->pid_hashed) ? cmpxchg(&obj->handle_table, NULL, fresh) :
 					     READ_ONCE(obj->handle_table);
 	installed = READ_ONCE(obj->handle_table) == fresh;
+	if (installed)
+		WRITE_ONCE(*(PVOID *)gb_ps_at(obj, L.eprocess_object_table), fresh);
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	if (!installed)
 		gb_ob_free_handle_table_memory(fresh);
@@ -2490,7 +2502,7 @@ bool gb_ps_set_etw_notification(PEPROCESS process, u64 event_handle)
 u32 gb_ps_process_session_id(PEPROCESS process)
 {
 	struct gb_ps_object *obj;
-	u32 session = GB_PS_INTERACTIVE_SESSION;
+	u32 session = GB_PS_SYSTEM_SESSION;
 
 	rcu_read_lock();
 	obj = gb_ps_from_body(process);
@@ -2674,6 +2686,7 @@ NTSTATUS gb_ps_set_primary_token_session(PEPROCESS process, PVOID token, u32 ses
 		gb_ob_reference(token);
 		old = obj->primary_token;
 		obj->primary_token = token;
+		gb_ps_write_body_token(obj, token);
 		WRITE_ONCE(obj->session_id, session_id);
 		st = STATUS_SUCCESS;
 	}
@@ -2699,6 +2712,7 @@ bool gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token)
 	if (obj && obj->is_process && !obj->primary_token) {
 		gb_ob_reference(token);
 		obj->primary_token = token;
+		gb_ps_write_body_token(obj, token);
 		installed = true;
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
@@ -2720,6 +2734,7 @@ void gb_ps_set_primary_token(PEPROCESS process, PVOID token)
 		if (token)
 			gb_ob_reference(token);
 		obj->primary_token = token;
+		gb_ps_write_body_token(obj, token);
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	if (old)
@@ -3144,6 +3159,7 @@ int gb_ps_init(void)
 				gb_ps_task_start_time(&init_task), "System");
 	*(u8 *)gb_ps_at(gb_ps_system, L.eprocess_protection) = 0x72U; /* PsProtectedSignerWinSystem-Protected */
 	*(u32 *)gb_ps_at(gb_ps_system, L.eprocess_flags3) |= GB_EPROCESS_FLAGS3_SYSTEM_PROCESS;
+	*(PVOID *)gb_ps_at(gb_ps_system, L.eprocess_object_table) = gb_ob_get_kernel_table();
 	gb_ps_system->session_id = GB_PS_SYSTEM_SESSION;
 	hash_add_rcu(gb_ps_by_body, &gb_ps_system->by_body, (unsigned long)gb_ps_system->body);
 

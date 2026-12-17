@@ -59,11 +59,13 @@ struct gb_ps_layout {
 	u32 eprocess_active_process_links;
 	u32 eprocess_flags;
 	u32 eprocess_create_time;
+	u32 eprocess_token;
 	u32 eprocess_win32_process;
 	u32 eprocess_section_base_address;
 	u32 eprocess_win32_window_station;
 	u32 eprocess_inherited_from_unique_process_id;
 	u32 eprocess_peb;
+	u32 eprocess_object_table;
 	u32 eprocess_image_file_name;
 	u32 eprocess_thread_list_head;
 	u32 eprocess_active_threads;
@@ -263,6 +265,7 @@ PVOID gb_ps_get_win32_callouts(void);
 
 /* The object manager's handle table of a process, created with `create` on first use */
 void *gb_ps_process_handle_table(PEPROCESS process, void *(*create)(void));
+void *gb_ob_get_kernel_table(void);
 bool gb_ps_mark_wnf_active(PEPROCESS process);
 
 /* The Windows session a process belongs to */

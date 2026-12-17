@@ -38,6 +38,8 @@
 #include <linux/version.h>
 #include <linux/uaccess.h>
 #include <linux/preempt.h>
+#include <linux/kdebug.h>
+#include <linux/notifier.h>
 #include <asm/msr.h>
 #include <asm/processor.h>
 
@@ -236,6 +238,7 @@ static DECLARE_WAIT_QUEUE_HEAD(gb_fast_mutex_wq);
 static DECLARE_WAIT_QUEUE_HEAD(gb_run_once_wq);
 static unsigned long gb_w32_desktop_ready_mask;
 static unsigned long gb_w32_user_init_done_mask;
+static PEPROCESS gb_w32_user_init_owner[BITS_PER_LONG];
 static atomic_t gb_w32_user_init_in_progress = ATOMIC_INIT(0);
 static PEPROCESS gb_w32_user_init_proc;
 
@@ -396,7 +399,8 @@ static void gb_w32_wait_session_winsta(PEPROCESS proc)
 	while (time_before(jiffies, deadline)) {
 		bool ws_up;
 
-		if (fatal_signal_pending(current) || gb_w32_current_frame_aborted())
+		if (fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+		    gb_ke_is_unloading())
 			break;
 		ws_up = gb_w32_ob_exists(&ws_us, gb_ex_window_station_type);
 		if (ws_up) {
@@ -410,6 +414,7 @@ static void gb_w32_wait_session_winsta(PEPROCESS proc)
 		}
 		wait_event_interruptible_timeout(gb_w32_winsta_wq,
 			fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+			gb_ke_is_unloading() ||
 			(sid < BITS_PER_LONG && test_bit(sid, &gb_w32_desktop_ready_mask)),
 			msecs_to_jiffies(25));
 	}
@@ -508,6 +513,9 @@ static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 		if (!gb_ps_process_w32_callout_done(proc)) {
 			w32p = READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process));
 			w32t = READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread));
+			if (unlikely(gb_trace_session))
+				gb_w32_trace_active_frames("pre-ProcessCallout",
+							   gb_ps_process_session_id(proc));
 			st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
 			if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
 				pr_info("glassbone: W32 ProcessCallout(create, pid=%u) -> 0x%08x (w32p=%px)\n",
@@ -601,8 +609,32 @@ static bool gb_w32_smss_boot_active(void)
 	return gb_w32_ob_exists(&us, NULL);
 }
 
+/* Upper bound for boot device enumeration to settle before NtUserInitialize. */
+#define GB_W32_PNP_SETTLE_TIMEOUT_MS 5000U
+
+/*
+ * On NT, IoInitSystem finishes enumerating the boot device tree before smss
+ * starts csrss.exe, so NtUserInitialize never meets a display adapter whose
+ * child relations are still being queried. Our PnP enumeration is
+ * asynchronous; drain it first. Called with no NT locks held. On timeout we
+ * proceed (logged) rather than stall session startup.
+ */
+static void gb_w32_settle_pnp_before_user_init(PEPROCESS proc)
+{
+	if (gb_host_pnp_wait_idle(GB_W32_PNP_SETTLE_TIMEOUT_MS))
+		return;
+	pr_warn("glassbone[session]: NtUserInitialize sid=%u: PnP enumeration still busy after %u ms\n",
+		proc ? gb_ps_process_session_id(proc) : 0U, GB_W32_PNP_SETTLE_TIMEOUT_MS);
+}
+
 static void gb_w32_user_init_enter(PEPROCESS proc)
 {
+	if (proc) {
+		u32 sid = gb_ps_process_session_id(proc);
+
+		if (sid < BITS_PER_LONG)
+			WRITE_ONCE(gb_w32_user_init_owner[sid], proc);
+	}
 	WRITE_ONCE(gb_w32_user_init_proc, proc);
 	smp_wmb();
 	atomic_inc(&gb_w32_user_init_in_progress);
@@ -622,55 +654,96 @@ static void gb_w32_user_init_leave(PEPROCESS proc, NTSTATUS st)
 }
 
 /*
- * Serialize Session > 0 win32k initialization (DriverEntry + ProcessCallout)
- * behind Session 0 csrss.exe's NtUserInitialize, and serialize any concurrent
- * ProcessCallout behind an active NtUserInitialize. Prevents Session 1
- * csrss.exe from racing into win32kbase before Session 0 finishes initializing
- * shared Win32k state (NULL+0x18 under slow/traced timing).
+ * Serialize GUI thread/process conversion in every session behind that
+ * session's csrss.exe NtUserInitialize (and serialize Session > 0 behind
+ * Session 0 NtUserInitialize as well as any active NtUserInitialize).
+ * Prevents Session 1 processes such as winlogon.exe from racing into
+ * win32kbase ProcessCallout/ThreadCallout before Session 1 csrss.exe finishes
+ * NtUserInitialize (NULL+0x18 under fast/concurrent session startup).
  */
-static NTSTATUS gb_w32_wait_session0_init(PEPROCESS proc)
+static bool gb_w32_is_native_subsystem(PEPROCESS proc)
 {
+	u64 peb;
+	u32 subsys = 0;
+
+	if (!proc || !current->mm)
+		return false;
+	peb = READ_ONCE(*(u64 *)gb_ps_field(proc, gb_ps_layout.eprocess_peb));
+	if (peb < 0x10000ULL || peb + 0x12CULL >= TASK_SIZE_MAX)
+		return false;
+	if (get_user(subsys, (u32 __user *)(uintptr_t)(peb + 0x128ULL)) != 0)
+		return false;
+	return subsys == 1U; /* IMAGE_SUBSYSTEM_NATIVE (e.g. csrss.exe) */
+}
+
+static NTSTATUS gb_w32_wait_session_init(PEPROCESS proc, bool is_user_init)
+{
+	struct gb_ps_proc_attrs *attrs;
 	u32 sid;
+	bool smss_active;
+	bool is_subsys;
 	bool need_s0;
+	bool need_sid;
 	bool need_inprog;
 	unsigned long deadline;
 
 	if (!proc)
 		return STATUS_SUCCESS;
+	attrs = gb_ps_process_attrs(proc);
+	is_subsys = (attrs && READ_ONCE(attrs->subsystem_process)) ||
+		    gb_w32_is_native_subsystem(proc);
 	sid = gb_ps_process_session_id(proc);
+	smss_active = gb_w32_smss_boot_active();
 	need_inprog = atomic_read(&gb_w32_user_init_in_progress) > 0 &&
 		      READ_ONCE(gb_w32_user_init_proc) != proc;
 	need_s0 = sid > 0 && !test_bit(0, &gb_w32_user_init_done_mask) &&
-		  gb_w32_smss_boot_active();
-	if (!need_inprog && !need_s0)
+		  smss_active;
+	need_sid = !is_user_init && !is_subsys && sid < BITS_PER_LONG &&
+		   !test_bit(sid, &gb_w32_user_init_done_mask) &&
+		   READ_ONCE(gb_w32_user_init_owner[sid]) != proc &&
+		   smss_active;
+	if (!need_inprog && !need_s0 && !need_sid) {
+		if ((is_user_init || is_subsys) && sid < BITS_PER_LONG)
+			WRITE_ONCE(gb_w32_user_init_owner[sid], proc);
 		return STATUS_SUCCESS;
+	}
 
-	deadline = jiffies + msecs_to_jiffies(5000);
+	deadline = jiffies + msecs_to_jiffies(8000);
 	while (time_before(jiffies, deadline)) {
 		if (fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
 		    gb_ke_is_unloading())
 			return STATUS_PROCESS_IS_TERMINATING;
 		need_inprog = atomic_read(&gb_w32_user_init_in_progress) > 0 &&
 			      READ_ONCE(gb_w32_user_init_proc) != proc;
-		if (!need_inprog && (!need_s0 || test_bit(0, &gb_w32_user_init_done_mask)))
+		if (!need_inprog &&
+		    (!need_s0 || test_bit(0, &gb_w32_user_init_done_mask)) &&
+		    (!need_sid || (sid < BITS_PER_LONG &&
+				   (test_bit(sid, &gb_w32_user_init_done_mask) ||
+				    READ_ONCE(gb_w32_user_init_owner[sid]) == proc))))
 			break;
 		wait_event_interruptible_timeout(gb_w32_user_init_wq,
 			fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
 			gb_ke_is_unloading() ||
 			((atomic_read(&gb_w32_user_init_in_progress) == 0 ||
 			  READ_ONCE(gb_w32_user_init_proc) == proc) &&
-			 (!need_s0 || test_bit(0, &gb_w32_user_init_done_mask))),
+			 (!need_s0 || test_bit(0, &gb_w32_user_init_done_mask)) &&
+			 (!need_sid || (sid < BITS_PER_LONG &&
+					(test_bit(sid, &gb_w32_user_init_done_mask) ||
+					 READ_ONCE(gb_w32_user_init_owner[sid]) == proc)))),
 			msecs_to_jiffies(50));
 	}
+	if ((is_user_init || is_subsys) && sid < BITS_PER_LONG)
+		WRITE_ONCE(gb_w32_user_init_owner[sid], proc);
 	if (unlikely(gb_trace_session))
-		pr_info_ratelimited("glassbone[session]: waited Session 0 NtUserInitialize sid=%u pid=%u s0_done=%u inprog=%d\n",
+		pr_info_ratelimited("glassbone[session]: waited NtUserInitialize sid=%u pid=%u s0_done=%u sid_done=%u inprog=%d\n",
 				    sid, (u32)(uintptr_t)gb_ps_process_id(proc),
 				    test_bit(0, &gb_w32_user_init_done_mask) ? 1U : 0U,
+				    (sid < BITS_PER_LONG && test_bit(sid, &gb_w32_user_init_done_mask)) ? 1U : 0U,
 				    atomic_read(&gb_w32_user_init_in_progress));
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_w32_ensure_gui_thread(void)
+static NTSTATUS gb_w32_ensure_gui_thread(bool is_user_init)
 {
 	struct gb_w32_environment env = {};
 	PETHREAD thr = gb_ps_current_thread();
@@ -686,7 +759,7 @@ static NTSTATUS gb_w32_ensure_gui_thread(void)
 		return STATUS_SUCCESS;
 
 	if (!gb_ps_process_w32_callout_done(proc)) {
-		st = gb_w32_wait_session0_init(proc);
+		st = gb_w32_wait_session_init(proc, is_user_init);
 		if (!NT_SUCCESS(st))
 			return st;
 	}
@@ -845,16 +918,126 @@ bool gb_w32_current_aborted(void)
 /* Called from a driver fault with arbitrary locks held. The current worker
  * owns the frame and its ETHREAD. Do not walk userspace or take pool locks.
  */
+#define GB_W32_FRAME_FMT \
+	"glassbone[session]: %s W32 frame worker=%d state=%u pid=%d cid=%u tid=%u sid=%u ssn=%#x cb_state=%u cb=%u api=%u aborted=%u\n"
+
+static void gb_w32_print_frame(const char *why, bool fault, struct task_struct *wt,
+			       struct gb_w32_frame *f)
+{
+	PEPROCESS p = gb_ps_thread_process(f->caller_ethread);
+	u32 sid = p ? gb_ps_process_session_id(p) : U32_MAX;
+
+	if (fault)
+		pr_err(GB_W32_FRAME_FMT, why, task_pid_nr(wt), task_state_index(wt),
+		       f->caller_tgid, p ? (u32)(uintptr_t)gb_ps_process_id(p) : 0U,
+		       (u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread), sid, f->ssn,
+		       READ_ONCE(f->cb_state), READ_ONCE(f->cb_count),
+		       READ_ONCE(f->cb_api_num), READ_ONCE(f->aborted));
+	else
+		pr_info(GB_W32_FRAME_FMT, why, task_pid_nr(wt), task_state_index(wt),
+			f->caller_tgid, p ? (u32)(uintptr_t)gb_ps_process_id(p) : 0U,
+			(u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread), sid, f->ssn,
+			READ_ONCE(f->cb_state), READ_ONCE(f->cb_count),
+			READ_ONCE(f->cb_api_num), READ_ONCE(f->aborted));
+}
+
+/* A registered frame stays alive until its worker unregisters it, which
+ * takes gb_w32_active_lock. Holding the lock pins every listed frame.
+ */
+static void gb_w32_dump_frames_locked(const char *why, bool fault,
+				      struct gb_w32_frame *self)
+{
+	int i;
+
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
+		struct task_struct *wt = READ_ONCE(gb_w32_active_tasks[i]);
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+
+		if (wt && f && f != self)
+			gb_w32_print_frame(why, fault, wt, f);
+	}
+}
+
+void gb_w32_trace_active_frames(const char *why, u32 session_id)
+{
+	unsigned long flags;
+	unsigned int age_ms = 0;
+	unsigned long inited = gb_host_win32k_session_state(session_id, &age_ms);
+
+	pr_info("glassbone[session]: %s sid=%u inited=%#lx user_init_done=%#lx desktop_ready=%#lx inprog=%d console=%u live_frames=%d\n",
+		why, session_id, inited, READ_ONCE(gb_w32_user_init_done_mask),
+		READ_ONCE(gb_w32_desktop_ready_mask),
+		atomic_read(&gb_w32_user_init_in_progress),
+		gb_kuser_read_u32(GB_KUSD_ACTIVE_CONSOLE_ID),
+		atomic_read(&gb_w32_live_frames));
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	gb_w32_dump_frames_locked(why, false, NULL);
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+}
+
 void gb_w32_report_current_call(void)
 {
 	struct gb_w32_frame *f = gb_w32_active_current();
+	PEPROCESS p;
+	PEPROCESS init_proc;
+	unsigned long flags;
+	unsigned int age_ms = 0;
+	unsigned long inited;
+	u32 sid;
 
-	if (f)
-		pr_err("glassbone: GUI fault pid=%d tid=%u ssn=%#x callbacks=%u last_api=%u aborted=%u caller_mm=%u\n",
-			   f->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread),
-			   f->ssn, f->cb_count, f->cb_api_num, READ_ONCE(f->aborted),
-			   current->mm == f->caller_mm);
+	if (!f)
+		return;
+	pr_err("glassbone: GUI fault pid=%d tid=%u ssn=%#x callbacks=%u last_api=%u aborted=%u caller_mm=%u\n",
+		   f->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread),
+		   f->ssn, f->cb_count, f->cb_api_num, READ_ONCE(f->aborted),
+		   current->mm == f->caller_mm);
+
+	/* Session state the faulting call ran against, and every other Win32k
+	 * call in flight at that moment (the overlap that made it fault).
+	 */
+	p = gb_ps_thread_process(f->caller_ethread);
+	sid = p ? gb_ps_process_session_id(p) : U32_MAX;
+	inited = gb_host_win32k_session_state(sid, &age_ms);
+	init_proc = READ_ONCE(gb_w32_user_init_proc);
+	pr_err("glassbone: GUI fault session sid=%u cid=%u apc_cid=%u callout_done=%u w32p=%u w32t=%u inited=%#lx sid_init_age_ms=%u user_init_done=%#lx desktop_ready=%#lx inprog=%d init_cid=%u console=%u live_frames=%d\n",
+	       sid, p ? (u32)(uintptr_t)gb_ps_process_id(p) : 0U,
+	       gb_ps_current_process() ?
+			(u32)(uintptr_t)gb_ps_process_id(gb_ps_current_process()) : 0U,
+	       p ? gb_ps_process_w32_callout_done(p) : 0U,
+	       p ? !!READ_ONCE(*(PVOID *)gb_ps_field(p, gb_ps_layout.eprocess_win32_process)) : 0U,
+	       !!READ_ONCE(*(PVOID *)gb_ps_field(f->caller_ethread,
+						gb_ps_layout.kthread_win32_thread)),
+	       inited, age_ms, READ_ONCE(gb_w32_user_init_done_mask),
+	       READ_ONCE(gb_w32_desktop_ready_mask),
+	       atomic_read(&gb_w32_user_init_in_progress),
+	       init_proc ? (u32)(uintptr_t)gb_ps_process_id(init_proc) : 0U,
+	       gb_kuser_read_u32(GB_KUSD_ACTIVE_CONSOLE_ID),
+	       atomic_read(&gb_w32_live_frames));
+	/* The fault can interrupt a holder of the table lock: never spin on it. */
+	if (!spin_trylock_irqsave(&gb_w32_active_lock, flags)) {
+		pr_err("glassbone: GUI fault frame table busy\n");
+		return;
+	}
+	gb_w32_dump_frames_locked("fault-overlap", true, f);
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
 }
+
+/* A driver NULL dereference on a W32 worker is a Linux oops, not a
+ * KeBugCheckEx: report the call and its overlap from the die chain too.
+ */
+static int gb_w32_die_notify(struct notifier_block *nb, unsigned long val, void *data)
+{
+	(void)nb;
+	(void)data;
+	if (val == DIE_OOPS && (current->flags & PF_KTHREAD))
+		gb_w32_report_current_call();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block gb_w32_die_nb = {
+	.notifier_call = gb_w32_die_notify,
+};
+static bool gb_w32_die_nb_registered;
 
 static void gb_w32_maybe_flush_gdi_batch(void)
 {
@@ -917,7 +1100,7 @@ static int gb_w32_worker_fn(void *arg)
 		frame->mm_used = true;
 
 		st = READ_ONCE(frame->aborted) ? STATUS_PROCESS_IS_TERMINATING :
-			gb_w32_ensure_gui_thread();
+			gb_w32_ensure_gui_thread(frame->ssn == GB_W32_SSN_NT_USER_INITIALIZE);
 		if (!NT_SUCCESS(st)) {
 			ret = (u64)(u32)st;
 		} else {
@@ -930,8 +1113,10 @@ static int gb_w32_worker_fn(void *arg)
 			if (READ_ONCE(frame->aborted)) {
 				ret = (u32)STATUS_PROCESS_IS_TERMINATING;
 			} else {
-				if (is_user_init)
+				if (is_user_init) {
+					gb_w32_settle_pnp_before_user_init(call_proc);
 					gb_w32_user_init_enter(call_proc);
+				}
 				ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
 				if (is_user_init)
 					gb_w32_user_init_leave(call_proc, (NTSTATUS)(u32)ret);
@@ -1422,10 +1607,23 @@ void gb_w32_teardown_current_process(void)
 
 	gb_w32_abort_frames_for_tgid(task_tgid_vnr(current), false);
 
+	proc = gb_ps_current_process();
+	if (proc) {
+		u32 sid = gb_ps_process_session_id(proc);
+
+		if (sid < BITS_PER_LONG &&
+		    READ_ONCE(gb_w32_user_init_owner[sid]) == proc) {
+			WRITE_ONCE(gb_w32_user_init_owner[sid], NULL);
+			clear_bit(sid, &gb_w32_user_init_done_mask);
+			clear_bit(sid, &gb_w32_desktop_ready_mask);
+			wake_up_all(&gb_w32_user_init_wq);
+			wake_up_all(&gb_w32_winsta_wq);
+		}
+	}
+
 	if (!gb_w32_ssdt[1].registered || !gb_ps_get_win32_callouts())
 		return;
 	thr = gb_ps_current_thread();
-	proc = gb_ps_current_process();
 	if (!thr || !proc)
 		return;
 
@@ -1797,7 +1995,7 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		PEPROCESS call_proc = gb_ps_current_process();
 		bool is_user_init = (req->ssn == GB_W32_SSN_NT_USER_INITIALIZE);
 
-		st = gb_w32_ensure_gui_thread();
+		st = gb_w32_ensure_gui_thread(is_user_init);
 		if (!NT_SUCCESS(st)) {
 			req->ret = (u64)(u32)st;
 			return 0;
@@ -1805,8 +2003,10 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		gb_w32_pin_teb_peb(gb_ps_current_thread(), call_proc, &env);
 		if (env.teb_ok)
 			gb_w32_maybe_flush_gdi_batch();
-		if (is_user_init)
+		if (is_user_init) {
+			gb_w32_settle_pnp_before_user_init(call_proc);
 			gb_w32_user_init_enter(call_proc);
+		}
 		req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
 		if (is_user_init)
 			gb_w32_user_init_leave(call_proc, (NTSTATUS)(u32)req->ret);
@@ -2147,6 +2347,13 @@ static NTSTATUS NTAPI rt_ExRegisterExtension(PVOID *out_ext, ULONG flags, PVOID 
 	list_add_tail(&eh->node, &gb_ext_hosts);
 	mutex_unlock(&gb_w32rt_lock);
 
+	/* No host table is supplied: an extension that calls through one
+	 * would fault at a small offset from NULL.
+	 */
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[session]: ExRegisterExtension id=%u ver=%u funcs=%u host_table=%px pid=%d\n",
+			ri->ext_id, ri->ext_version, ri->func_count, ri->host_table,
+			task_tgid_vnr(current));
 	*out_ext = eh;
 	return STATUS_SUCCESS;
 }
@@ -2699,6 +2906,21 @@ static bool gb_silo_slot_used[GB_SILO_MAX_SLOTS];
 static struct gb_silo_ctx *gb_host_silo_slots[GB_SILO_MAX_SLOTS];
 static LIST_HEAD(gb_silo_monitors);
 
+/* Silo context slots are host-global, shared by every session (the win32k
+ * images are too). Trace who allocates and fills them per session.
+ */
+static void gb_silo_trace(const char *what, u32 slot, NTSTATUS st)
+{
+	PEPROCESS proc;
+
+	if (likely(!gb_trace_session))
+		return;
+	proc = gb_ps_current_process();
+	pr_info_ratelimited("glassbone[session]: silo %s slot=%u pid=%d sid=%u st=%08x\n",
+			    what, slot, task_tgid_vnr(current),
+			    proc ? gb_ps_process_session_id(proc) : U32_MAX, (u32)st);
+}
+
 static PVOID NTAPI rt_PsGetHostSilo(void)
 {
 	return NULL; /* Windows Host Silo is NULL */
@@ -2769,6 +2991,7 @@ static NTSTATUS NTAPI rt_PsAllocSiloContextSlot(u64 reserved, PULONG out_slot)
 			gb_host_silo_slots[i] = NULL;
 			*out_slot = i;
 			mutex_unlock(&gb_w32rt_lock);
+			gb_silo_trace("alloc slot", i, STATUS_SUCCESS);
 			return STATUS_SUCCESS;
 		}
 	}
@@ -2835,11 +3058,13 @@ static NTSTATUS NTAPI rt_PsInsertPermanentSiloContext(PVOID silo, ULONG slot, PV
 	mutex_lock(&gb_w32rt_lock);
 	if (gb_host_silo_slots[slot]) {
 		mutex_unlock(&gb_w32rt_lock);
+		gb_silo_trace("insert collision", slot, STATUS_OBJECT_NAME_COLLISION);
 		return STATUS_OBJECT_NAME_COLLISION;
 	}
 	refcount_inc(&c->refs);
 	gb_host_silo_slots[slot] = c;
 	mutex_unlock(&gb_w32rt_lock);
+	gb_silo_trace("insert", slot, STATUS_SUCCESS);
 	return STATUS_SUCCESS;
 }
 
@@ -2855,6 +3080,7 @@ static NTSTATUS NTAPI rt_PsGetPermanentSiloContext(PVOID silo, ULONG slot, PVOID
 	mutex_unlock(&gb_w32rt_lock);
 	if (!c) {
 		*out_ctx = NULL;
+		gb_silo_trace("get miss", slot, STATUS_NOT_FOUND);
 		return STATUS_NOT_FOUND;
 	}
 	*out_ctx = c->body;
@@ -3686,14 +3912,16 @@ static NTSTATUS NTAPI rt_MmLoadSystemImage(PUNICODE_STRING img_name, PUNICODE_ST
 	char ascii[256];
 	PVOID base = NULL;
 	u32 sz = 0;
+	PEPROCESS proc = gb_ps_current_process();
 
-	(void)name_pfx;
 	(void)loaded_name;
-	(void)flags;
 	if (!img_name || gb_utf16_to_ascii(img_name, ascii, sizeof(ascii)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	if (gb_host_find_loaded_image(ascii, &base, &sz, NULL)) {
-		pr_info("glassbone: MmLoadSystemImage('%s') -> %px\n", ascii, base);
+		/* The image is shared by every session: one copy of its data. */
+		pr_info("glassbone: MmLoadSystemImage('%s' flags=%#x prefix=%u pid=%d sid=%u) -> %px\n",
+			ascii, flags, name_pfx ? 1U : 0U, task_tgid_vnr(current),
+			proc ? gb_ps_process_session_id(proc) : U32_MAX, base);
 		if (base_out)
 			*base_out = base;
 		if (sec_out)
@@ -3999,6 +4227,7 @@ int gb_win32k_exports_init(void)
 	memset(gb_host_silo_slots, 0, sizeof(gb_host_silo_slots));
 	gb_w32_desktop_ready_mask = 0;
 	gb_w32_user_init_done_mask = 0;
+	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
 
@@ -4011,8 +4240,17 @@ int gb_win32k_exports_init(void)
 	    gb_create_w32_type(n_act, &gb_ex_activation_type) ||
 	    gb_create_w32_type(n_raw, &gb_ex_raw_input_manager_type))
 		return -ENOMEM;
+	gb_w32_die_nb_registered = register_die_notifier(&gb_w32_die_nb) == 0;
 #ifdef GB_TEST_GUARD_UNWIND
-	return gb_guard_unwind_test();
+	{
+		int rc = gb_guard_unwind_test();
+
+		if (rc && gb_w32_die_nb_registered) {
+			unregister_die_notifier(&gb_w32_die_nb);
+			gb_w32_die_nb_registered = false;
+		}
+		return rc;
+	}
 #else
 	return 0;
 #endif
@@ -4026,6 +4264,10 @@ void gb_win32k_exports_exit(void)
 	unsigned long flags;
 	u32 i;
 
+	if (gb_w32_die_nb_registered) {
+		unregister_die_notifier(&gb_w32_die_nb);
+		gb_w32_die_nb_registered = false;
+	}
 	gb_w32_workers_shutdown();
 
 	mutex_lock(&gb_w32rt_lock);
@@ -4080,6 +4322,11 @@ void gb_win32k_exports_exit(void)
 	}
 
 	gb_win32k_kwnf_exit();
+	gb_w32_desktop_ready_mask = 0;
+	gb_w32_user_init_done_mask = 0;
+	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
+	atomic_set(&gb_w32_user_init_in_progress, 0);
+	gb_w32_user_init_proc = NULL;
 	gb_ex_window_station_type = NULL;
 	gb_ex_desktop_type = NULL;
 	gb_ex_composition_type = NULL;

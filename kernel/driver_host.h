@@ -166,7 +166,15 @@ extern ULONG gb_nt_build_number;
 void gb_kuser_set_build(u32 build);
 u32 gb_kuser_read_u32(u32 offset);
 void gb_kuser_set_active_console_id(u32 session_id);
+/* KUSER_SHARED_DATA.ActiveConsoleId (public KUSER_SHARED_DATA layout) */
+#define GB_KUSD_ACTIVE_CONSOLE_ID 0x2D8U
 NTSTATUS gb_host_ensure_win32k_session(u32 session_id);
+/* Mask of sessions whose win32k.sys DriverEntry succeeded; *age_ms gets the
+ * time since session_id finished it (0 if it has not).
+ */
+unsigned long gb_host_win32k_session_state(u32 session_id, unsigned int *age_ms);
+/* Wait for queued PnP bus-relations enumeration to settle (false on timeout). */
+bool gb_host_pnp_wait_idle(unsigned int timeout_ms);
 
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);

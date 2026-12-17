@@ -872,6 +872,11 @@ NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULON
 
 /* ---- Handle tables ---- */
 
+void *gb_ob_get_kernel_table(void)
+{
+	return (void *)gb_ob_kernel_table;
+}
+
 static struct gb_ob_handle_table *gb_ob_table_new(void)
 {
 	struct gb_ob_handle_table *t = kzalloc(sizeof(*t), GFP_KERNEL);

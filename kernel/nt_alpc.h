@@ -40,6 +40,12 @@ NTSTATUS gb_alpc_NtAlpcOpenSenderProcess(bool from_kernel, const u64 *a);
 NTSTATUS gb_alpc_NtAlpcOpenSenderThread(bool from_kernel, const u64 *a);
 NTSTATUS gb_alpc_NtAlpcImpersonateClientOfPort(bool from_kernel, const u64 *a);
 
+/* Session-trace diagnostics: callers gate them on gb_trace_session. */
+void gb_alpc_trace_nonzero(const char *tag, u32 id, const void *buf, size_t len);
+/* Defined in nt_exports.c next to the Po PDC callbacks: prints the current
+ * contents of image-resident pointers pdc.sys passed to those callbacks. */
+void gb_pdc_trace_watch(const char *tag);
+
 NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *msg);
 NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,
 					void *recv_msg, size_t *io_buf_len,

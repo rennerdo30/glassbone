@@ -99,10 +99,17 @@ static inline NTSTATUS gb_wddm_decode(const struct gb_wddm_submission *s,
 	if (s->flags != GB_WDDM_SUBMIT_PRESENT)
 		return STATUS_NOT_SUPPORTED;
 	if (s->dma_end - s->dma_start != GB_WDDM_DMA_SIZE || !s->data ||
-	    s->start || s->end > s->size || s->end < sizeof(*s->data) ||
-	    s->data->magic != GB_WDDM_DMA_PRESENT_MAGIC)
+	    s->start > s->end || s->end > s->size ||
+	    s->end - s->start < sizeof(*s->data))
 		return STATUS_INVALID_PARAMETER;
-	*out = s->data;
+	{
+		const struct gb_wddm_dma_present *p =
+			(const struct gb_wddm_dma_present *)((const u8 *)s->data + s->start);
+
+		if (p->magic != GB_WDDM_DMA_PRESENT_MAGIC)
+			return STATUS_INVALID_PARAMETER;
+		*out = p;
+	}
 	return STATUS_SUCCESS;
 }
 

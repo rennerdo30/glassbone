@@ -150,6 +150,11 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_ALPC_MAX_SID_SUBAUTHS          15U
 #define GB_ALPC_MAX_SID_LEN               (8U + GB_ALPC_MAX_SID_SUBAUTHS * 4U)
 
+/* Session-trace bounds for full kernel-server connection payload dumps */
+#define GB_ALPC_TRACE_NZ_MAX              128U /* nonzero dwords per payload */
+#define GB_ALPC_TRACE_NZ_PER_LINE         12U
+#define GB_ALPC_TRACE_NZ_PAYLOADS         8 /* payloads per call site */
+
 POBJECT_TYPE gb_alpc_port_type;
 
 /* Exact x64 PORT_MESSAGE (0x28 = 40 bytes) */
@@ -1521,6 +1526,40 @@ static void gb_alpc_srm_connect_fn(struct work_struct *work)
 
 /* ---- Message delivery to user space ---- */
 
+/* Session trace: every nonzero dword of a payload as +offset=value, so a
+ * kernel server's connection request and its reply can be compared field by
+ * field. Offsets are relative to the start of buf. */
+void gb_alpc_trace_nonzero(const char *tag, u32 id, const void *buf, size_t len)
+{
+	char line[GB_ALPC_TRACE_NZ_PER_LINE * 16U + 1U];
+	const u8 *p = buf;
+	size_t off, pos = 0;
+	unsigned int shown = 0, in_line = 0;
+
+	if (!buf)
+		return;
+	line[0] = '\0';
+	for (off = 0; off + sizeof(u32) <= len && shown < GB_ALPC_TRACE_NZ_MAX;
+	     off += sizeof(u32)) {
+		u32 v;
+
+		memcpy(&v, p + off, sizeof(v));
+		if (!v)
+			continue;
+		pos += scnprintf(line + pos, sizeof(line) - pos, " +%03zx=%08x", off, v);
+		shown++;
+		if (++in_line == GB_ALPC_TRACE_NZ_PER_LINE) {
+			pr_info("glassbone[alpc]: %s id=%u len=%zu nz%s\n", tag, id, len, line);
+			pos = 0;
+			in_line = 0;
+			line[0] = '\0';
+		}
+	}
+	if (in_line || !shown)
+		pr_info("glassbone[alpc]: %s id=%u len=%zu nz%s%s\n", tag, id, len, line,
+			shown ? "" : " (all zero)");
+}
+
 static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alpc_msg *m,
 										struct gb_alpc_view *view)
 {
@@ -1731,6 +1770,7 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 		int cur_pmode = cur_thr ? (int)*(const s8 *)gb_ps_field(cur_thr, gb_ps_layout.kthread_previous_mode) : -1;
 		PEPROCESS apc_p = cur_thr ? gb_ps_thread_apc_process(cur_thr) : NULL;
 		PEPROCESS own_p = cur_thr ? gb_ps_thread_process(cur_thr) : NULL;
+		static atomic_t connreq_nz_logs = ATOMIC_INIT(0);
 		u32 w[16] = { };
 		char asc[65];
 		size_t cp = min_t(size_t, m->data_len, sizeof(w));
@@ -1768,6 +1808,8 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 			(unsigned long long)tok_auth, (unsigned long long)tok_id,
 			w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
 			w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], asc);
+		if (m->data && atomic_inc_return(&connreq_nz_logs) <= GB_ALPC_TRACE_NZ_PAYLOADS)
+			gb_alpc_trace_nonzero("kconnreq", m->msg_id, m->data, m->data_len);
 	} else if (unlikely(gb_trace_session && from_kernel)) {
 		static atomic_t kmsg_logs = ATOMIC_INIT(0);
 
@@ -3163,31 +3205,22 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 		PETHREAD thrd = gb_ps_current_thread();
 
 		if (unlikely(gb_trace_session && from_kernel && reply_data && reply_len >= 4)) {
+			static atomic_t reject_nz_logs = ATOMIC_INIT(0);
 			u32 rw[16] = { };
 			size_t cp = min_t(size_t, reply_len, sizeof(rw));
 
 			memcpy(rw, reply_data, cp);
-			pr_info("glassbone[alpc]: kreject id=%u rlen=%u w0=%08x %08x %08x %08x %08x %08x %08x %08x w8=%08x %08x %08x %08x %08x %08x %08x %08x\n",
-				pm.message_id, reply_len,
+			pr_info("glassbone[alpc]: kreject id=%u rlen=%u type=0x%x cid=%llx.%llx w0=%08x %08x %08x %08x %08x %08x %08x %08x w8=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+				pm.message_id, reply_len, (u32)pm.type,
+				(unsigned long long)pm.unique_process,
+				(unsigned long long)pm.unique_thread,
 				rw[0], rw[1], rw[2], rw[3], rw[4], rw[5], rw[6], rw[7],
 				rw[8], rw[9], rw[10], rw[11], rw[12], rw[13], rw[14], rw[15]);
-			if (reply_len > 64) {
-				char nz[224];
-				size_t off, pos = 0, shown = 0;
-
-				for (off = 64; off + 4 <= reply_len && shown < 16 && pos + 18 < sizeof(nz); off += 4) {
-					u32 v = *(const u32 *)(reply_data + off);
-
-					if (v) {
-						pos += scnprintf(nz + pos, sizeof(nz) - pos,
-								 "%s+%zx=%08x",
-								 shown ? " " : "", off, v);
-						shown++;
-					}
-				}
-				if (shown)
-					pr_info("glassbone[alpc]: kreject-tail id=%u nz=%s\n",
-						pm.message_id, nz);
+			/* Full reply (compare with the kconnreq dump of the same id)
+			 * and the pdc.sys globals handed to the Po PDC callbacks. */
+			if (atomic_inc_return(&reject_nz_logs) <= GB_ALPC_TRACE_NZ_PAYLOADS) {
+				gb_alpc_trace_nonzero("kreject", pm.message_id, reply_data, reply_len);
+				gb_pdc_trace_watch("kreject");
 			}
 		}
 		st = out_ptr ? gb_alpc_write_handle_user(from_kernel, out_ptr, NULL) : STATUS_SUCCESS;
