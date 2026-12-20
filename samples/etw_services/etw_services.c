@@ -34,7 +34,9 @@
 #define ETW_QUERY_LOGGER              3
 #define ETW_UPDATE_LOGGER             4
 #define ETW_FLUSH_LOGGER              5
+#define ETW_REALTIME_CONNECT          11
 #define ETW_ACTIVITY_ID_CREATE        12
+#define ETW_REALTIME_DISCONNECT       14
 #define ETW_REGISTER_GUIDS            15
 #define ETW_RECEIVE_NOTIFICATIONS     16
 #define ETW_SEND_DATA_BLOCK           17
@@ -50,6 +52,7 @@
 #define ETW_GET_TRACE_GROUP_INFO      33
 #define ETW_MAX_LOGGERS               42
 #define ETW_MAX_PMC_COUNTER           43
+#define ETW_QUERY_USED_PROC_COUNT     44
 #define ETW_GET_PMC_SESSIONS          46
 #define ETW_UNREGISTER_REG            47
 #define WLI_SIZE                      0xb0
@@ -516,6 +519,145 @@ int main(void)
 			check(trace_control(ETW_GET_PMC_SESSIONS, NULL, 0, out_buf,
 					    sizeof(out_buf), &ret) == STATUS_SUCCESS && ret == 0U,
 			      "GetPmcSessions(46) returns 0 sessions cleanly");
+		}
+
+		/*
+		 * Real-time consumer + EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING (0x10000000):
+		 * verifies EtwQueryUsedProcessorCount(44) returns 1 for single-stream loggers,
+		 * EtwRealtimeConnect(11) connects cleanly, and NtTraceEvent delivers multiple
+		 * events into the consumer's buffer slot with ProcessorIndex == 0.
+		 */
+		{
+			uint8_t wli[WLI_SIZE + 64];
+			uint16_t lname[] = { 'G', 'b', 'R', 't', 'N', 'o', 'P', 'e', 'r', 'C', 'p', 'u', 0 };
+			struct ustr lu = { sizeof(lname) - 2, sizeof(lname), 0, lname };
+			uint8_t prov_guid[16] = {
+				0x71, 0x72, 0x73, 0x74, 0x10, 0x20, 0x30, 0x40,
+				0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc1
+			};
+			uint32_t lid = 0, used_cpus = 0;
+			uint64_t qh = 0;
+			static uint8_t rt_reserve[0x8000] __attribute__((aligned(4096)));
+			uint64_t rt_bitmap = 0;
+			uint64_t rt_slist[2] = { 0, 0 };
+			uint32_t rt_buf_cnt = 0, rt_ev_lost = 0, rt_buf_lost = 0;
+			struct {
+				uint32_t logger_id;
+				uint32_t reserve_sz;
+				uint64_t reserve_ptr;
+				uint64_t bitmap_ptr;
+				uint64_t disc_ev;
+				uint64_t data_ev;
+				uint64_t buf_list_ptr;
+				uint64_t buf_cnt_ptr;
+				uint64_t ev_lost_ptr;
+				uint64_t buf_lost_ptr;
+				uint64_t conn_handle;
+				int64_t  ref_time[2];
+			} rt_ctx;
+			uint8_t enable_blk[120];
+			uint8_t reg_buf[REG_BUFFER];
+			uint64_t reg_h = 0, data_ev = 0;
+
+			st = service("NtCreateEvent", (uint64_t)(uintptr_t)&data_ev, 0x1f0003U, 0, 1, 0, 0);
+			check(st == STATUS_SUCCESS && data_ev != 0,
+			      "Create real KEVENT for RealtimeConnect(11)");
+
+			memset(wli, 0, sizeof(wli));
+			*(uint32_t *)(wli + 0x00) = sizeof(wli);
+			*(uint32_t *)(wli + 0x30) = 16U;                /* BufferSize = 16 KiB */
+			*(uint32_t *)(wli + 0x40) = 0x10000100U;        /* NO_PER_PROCESSOR_BUFFERING | REAL_TIME_MODE */
+			memcpy(wli + 0x90, &lu, sizeof(lu));
+			st = trace_control(ETW_START_LOGGER, wli, sizeof(wli), wli, sizeof(wli), &ret);
+			lid = (uint32_t)(*(uint64_t *)(wli + 0x08) & 0xffffU);
+			check(st == STATUS_SUCCESS && lid > 0,
+			      "StartLogger with NO_PER_PROCESSOR_BUFFERING | REAL_TIME_MODE");
+
+			qh = lid;
+			st = trace_control(ETW_QUERY_USED_PROC_COUNT, &qh, sizeof(qh),
+					   &used_cpus, sizeof(used_cpus), &ret);
+			check(st == STATUS_SUCCESS && ret == 4U && used_cpus == 1U,
+			      "QueryUsedProcessorCount(44) returns 1 for NO_PER_PROCESSOR_BUFFERING");
+
+			memset(rt_reserve, 0, sizeof(rt_reserve));
+			memset(&rt_ctx, 0, sizeof(rt_ctx));
+			rt_ctx.logger_id = lid;
+			rt_ctx.reserve_sz = sizeof(rt_reserve);
+			rt_ctx.reserve_ptr = (uint64_t)(uintptr_t)rt_reserve;
+			rt_ctx.bitmap_ptr = (uint64_t)(uintptr_t)&rt_bitmap;
+			rt_ctx.data_ev = data_ev;
+			rt_ctx.buf_list_ptr = (uint64_t)(uintptr_t)rt_slist;
+			rt_ctx.buf_cnt_ptr = (uint64_t)(uintptr_t)&rt_buf_cnt;
+			rt_ctx.ev_lost_ptr = (uint64_t)(uintptr_t)&rt_ev_lost;
+			rt_ctx.buf_lost_ptr = (uint64_t)(uintptr_t)&rt_buf_lost;
+			st = trace_control(ETW_REALTIME_CONNECT, &rt_ctx, sizeof(rt_ctx),
+					   &rt_ctx, sizeof(rt_ctx), &ret);
+			check(st == STATUS_SUCCESS && ret == sizeof(rt_ctx) && rt_ctx.conn_handle != 0,
+			      "RealtimeConnect(11) returns valid connection handle");
+
+			/* Register provider + enable it on this logger + emit 2 events */
+			memset(reg_buf, 0, sizeof(reg_buf));
+			memcpy(reg_buf, prov_guid, 16);
+			*(uint32_t *)(reg_buf + 0x10) = REG_TYPE_EVENT;
+			st = trace_control(ETW_REGISTER_GUIDS, reg_buf, sizeof(reg_buf),
+					   reg_buf, sizeof(reg_buf), &ret);
+			reg_h = *(uint64_t *)(reg_buf + REG_HANDLE);
+
+			memset(enable_blk, 0, sizeof(enable_blk));
+			*(uint32_t *)(enable_blk + 0x00) = 3U;          /* EtwNotificationTypeEnable */
+			*(uint32_t *)(enable_blk + 0x04) = sizeof(enable_blk);
+			memcpy(enable_blk + 0x28, prov_guid, 16);       /* DestinationGuid */
+			*(uint32_t *)(enable_blk + 72 + 0x00) = 1U;     /* IsEnabled = 1 */
+			*(uint8_t *)(enable_blk + 72 + 0x04) = 4U;      /* Level = INFO */
+			*(uint16_t *)(enable_blk + 72 + 0x06) = (uint16_t)lid;
+			st = trace_control(ETW_SEND_DATA_BLOCK, enable_blk, sizeof(enable_blk),
+					   enable_blk, sizeof(enable_blk), &ret);
+			check(st == STATUS_SUCCESS && reg_h != 0,
+			      "Enable provider GUID on real-time logger");
+
+			if (st == STATUS_SUCCESS && reg_h != 0 && rt_ctx.conn_handle != 0) {
+				uint8_t ev1[96], ev2[96];
+
+				memset(ev1, 0, sizeof(ev1));
+				memset(ev2, 0, sizeof(ev2));
+				*(uint16_t *)(ev1 + 0x00) = sizeof(ev1);
+				*(uint32_t *)(ev1 + 0x50) = 0x11223344U;
+				*(uint16_t *)(ev2 + 0x00) = sizeof(ev2);
+				*(uint32_t *)(ev2 + 0x50) = 0x55667788U;
+				(void)service("NtTraceEvent", reg_h, 0x00000100U,
+					      sizeof(ev1), (uint64_t)(uintptr_t)ev1, 0, 0);
+				(void)service("NtTraceEvent", reg_h, 0x00000100U,
+					      sizeof(ev2), (uint64_t)(uintptr_t)ev2, 0, 0);
+
+				uint16_t proc_idx = *(uint16_t *)(rt_reserve + 0x28);
+				uint32_t saved_off = *(uint32_t *)(rt_reserve + 0x04);
+				int got_ev1 = 0, got_ev2 = 0;
+
+				for (uint32_t p = 0x48U; p + 4U <= sizeof(rt_reserve); p += 4U) {
+					uint32_t w = *(uint32_t *)(rt_reserve + p);
+					if (w == 0x11223344U)
+						got_ev1 = 1;
+					if (w == 0x55667788U)
+						got_ev2 = 1;
+				}
+				check(rt_buf_cnt >= 1U && rt_bitmap != 0 && proc_idx == 0U &&
+				      saved_off > 0x48U && got_ev1 && got_ev2,
+				      "Realtime multi-event delivery uses ProcessorIndex=0 and delivers both payloads");
+			}
+			if (rt_ctx.conn_handle) {
+				uint64_t ch = rt_ctx.conn_handle;
+
+				st = trace_control(ETW_REALTIME_DISCONNECT, &ch, sizeof(ch),
+						   NULL, 0, &ret);
+				check(st == STATUS_SUCCESS, "RealtimeDisconnect(14) succeeds cleanly");
+			}
+			if (reg_h)
+				close_handle(reg_h);
+			if (data_ev)
+				close_handle(data_ev);
+			if (lid > 0)
+				(void)trace_control(ETW_STOP_LOGGER, wli, sizeof(wli),
+						    wli, sizeof(wli), &ret);
 		}
 	}
 

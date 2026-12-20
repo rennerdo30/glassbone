@@ -177,9 +177,9 @@ static UCHAR NTAPI ps_PsGetProcessProtection(PEPROCESS process)
 	return F(process, L.eprocess_protection, u8);
 }
 
-static BOOLEAN NTAPI ps_PsIsSystemProcess(PEPROCESS process)
+static ULONG NTAPI ps_PsIsSystemProcess(PEPROCESS process)
 {
-	return (F(process, L.eprocess_flags3, u32) & GB_EPROCESS_FLAGS3_SYSTEM_PROCESS) ? 1 : 0;
+	return (F(process, L.eprocess_flags3, u32) & GB_EPROCESS_FLAGS3_SYSTEM_PROCESS) ? 1U : 0U;
 }
 
 static ULONG NTAPI ps_PsGetThreadSessionId(PETHREAD thread)
@@ -195,10 +195,10 @@ static ULONG NTAPI ps_PsGetThreadFreezeCount(PETHREAD thread)
 	return deep + F(p, L.kprocess_freeze_count, u32);
 }
 
-static BOOLEAN NTAPI ps_PsIsThreadImpersonating(PETHREAD thread)
+static ULONG NTAPI ps_PsIsThreadImpersonating(PETHREAD thread)
 {
 	return (F(thread, L.ethread_cross_thread_flags, u32) >>
-		GB_ETHREAD_CROSS_IMPERSONATING_BIT) & 1;
+		GB_ETHREAD_CROSS_IMPERSONATING_BIT) & 1U;
 }
 
 /* ---- Kernel stack and priority ---- */
@@ -293,22 +293,22 @@ static BOOLEAN gb_ps_mitigation_bit(PEPROCESS p, int bit)
 	return p ? (F(p, L.eprocess_mitigation_flags, u32) >> bit) & 1 : 0;
 }
 
-static BOOLEAN NTAPI ps_PsIsWin32KFilterEnabledForProcess(PEPROCESS process)
+static ULONG NTAPI ps_PsIsWin32KFilterEnabledForProcess(PEPROCESS process)
 {
 	return gb_ps_mitigation_bit(process, GB_MITIGATION_WIN32K_FILTER_BIT);
 }
 
-static BOOLEAN NTAPI ps_PsIsWin32KFilterEnabled(void)
+static ULONG NTAPI ps_PsIsWin32KFilterEnabled(void)
 {
 	return gb_ps_mitigation_bit(gb_ps_current_process(), GB_MITIGATION_WIN32K_FILTER_BIT);
 }
 
-static BOOLEAN NTAPI ps_PsIsWin32KFilterAuditEnabledForProcess(PEPROCESS process)
+static ULONG NTAPI ps_PsIsWin32KFilterAuditEnabledForProcess(PEPROCESS process)
 {
 	return gb_ps_mitigation_bit(process, GB_MITIGATION_WIN32K_FILTER_AUDIT_BIT);
 }
 
-static BOOLEAN NTAPI ps_PsIsWin32KFilterAuditEnabled(void)
+static ULONG NTAPI ps_PsIsWin32KFilterAuditEnabled(void)
 {
 	return gb_ps_mitigation_bit(gb_ps_current_process(),
 				    GB_MITIGATION_WIN32K_FILTER_AUDIT_BIT);
@@ -348,7 +348,7 @@ static void NTAPI ps_PsEstablishWin32Callouts(PVOID callouts)
 }
 
 /* Windows bugchecks here (win32k is never unloaded); glassbone can unload it. */
-static BOOLEAN NTAPI ps_PsUnEstablishWin32Callouts(void)
+static ULONG NTAPI ps_PsUnEstablishWin32Callouts(void)
 {
 	WRITE_ONCE(gb_ps_win32_callouts, NULL);
 	return 1;

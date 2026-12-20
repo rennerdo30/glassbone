@@ -88,6 +88,8 @@ static void test_submit(void)
 	sub.end = sizeof(cmd);
 	sub.start = 4;
 	assert(gb_wddm_decode(&sub, &found) == STATUS_INVALID_PARAMETER);
+	sub.start = 1;
+	assert(gb_wddm_decode(&sub, &found) == STATUS_INVALID_PARAMETER && !found);
 	sub.start = 0;
 	sub.dma_end = sub.dma_size + 1;
 	assert(gb_wddm_decode(&sub, &found) == STATUS_INVALID_PARAMETER);
@@ -102,6 +104,57 @@ static void test_submit(void)
 	assert(gb_wddm_decode(&sub, &found) == STATUS_NOT_SUPPORTED);
 	sub.dma_end = 0;
 	assert(gb_wddm_decode(&sub, &found) == STATUS_SUCCESS && !found);
+	{
+		u32 noop_magic = GB_WDDM_DMA_NOOP_MAGIC;
+		struct gb_wddm_submission noop = {
+			.dma_size = 65536, .dma_end = GB_WDDM_DMA_SIZE,
+			.data = (const struct gb_wddm_dma_present *)&noop_magic,
+			.size = sizeof(noop_magic), .end = sizeof(noop_magic),
+			.flags = 0U,
+		};
+
+		assert(gb_wddm_decode(&noop, &found) == STATUS_SUCCESS && !found);
+		noop.end = sizeof(noop_magic) - 1;
+		assert(gb_wddm_decode(&noop, &found) == STATUS_INVALID_PARAMETER && !found);
+		noop.end = sizeof(noop_magic);
+		noop_magic = 0U;
+		assert(gb_wddm_decode(&noop, &found) == STATUS_INVALID_PARAMETER && !found);
+
+		/* MMIO flip, flip-no-wait, redirected present, resubmission, null rendering */
+		struct gb_wddm_submission empty = {
+			.dma_size = 65536, .dma_start = 0, .dma_end = 0,
+			.flags = GB_WDDM_SUBMIT_FLIP,
+		};
+		assert(gb_wddm_decode(&empty, &found) == STATUS_SUCCESS && !found);
+		empty.flags = GB_WDDM_SUBMIT_PRESENT | GB_WDDM_SUBMIT_FLIP;
+		assert(gb_wddm_decode(&empty, &found) == STATUS_SUCCESS && !found);
+		empty.flags = GB_WDDM_SUBMIT_FLIP_NO_WAIT;
+		assert(gb_wddm_decode(&empty, &found) == STATUS_SUCCESS && !found);
+		empty.flags = GB_WDDM_SUBMIT_REDIRECTED_PRESENT;
+		assert(gb_wddm_decode(&empty, &found) == STATUS_SUCCESS && !found);
+		empty.flags = 0x1000U;
+		assert(gb_wddm_decode(&empty, &found) == STATUS_NOT_SUPPORTED && !found);
+
+		cmd.magic = GB_WDDM_DMA_PRESENT_MAGIC;
+		sub.data = &cmd;
+		sub.size = sizeof(cmd);
+		sub.start = 0;
+		sub.end = sizeof(cmd);
+		sub.dma_start = 0;
+		sub.dma_end = GB_WDDM_DMA_SIZE;
+		sub.flags = GB_WDDM_SUBMIT_REDIRECTED_PRESENT;
+		assert(gb_wddm_decode(&sub, &found) == STATUS_SUCCESS && found == &cmd);
+		sub.flags = GB_WDDM_SUBMIT_PRESENT | GB_WDDM_SUBMIT_RESUBMISSION;
+		assert(gb_wddm_decode(&sub, &found) == STATUS_SUCCESS && found == &cmd);
+		sub.flags = GB_WDDM_SUBMIT_PRESENT | GB_WDDM_SUBMIT_NULL_RENDERING;
+		assert(gb_wddm_decode(&sub, &found) == STATUS_SUCCESS && !found);
+		sub.flags = 0x1000U;
+		assert(gb_wddm_decode(&sub, &found) == STATUS_NOT_SUPPORTED && !found);
+
+		noop_magic = GB_WDDM_DMA_NOOP_MAGIC;
+		noop.flags = GB_WDDM_SUBMIT_REDIRECTED_PRESENT;
+		assert(gb_wddm_decode(&noop, &found) == STATUS_SUCCESS && !found);
+	}
 }
 
 static void test_copy(void)

@@ -862,6 +862,7 @@ int main(void)
 			memset(req_in, 0, sizeof(req_in));
 			memset(out_buf, 0xAA, sizeof(out_buf));
 			*(uint32_t *)(req_in + 0) = sizeof(req_in);
+			*(uint32_t *)(req_in + 0x24) = 0x14U;
 			memset(&io, 0, sizeof(io));
 			memset(args, 0, sizeof(args));
 			args[0] = cma_h;
@@ -872,7 +873,7 @@ int main(void)
 			args[8] = (uintptr_t)out_buf;
 			args[9] = sizeof(out_buf);
 			st = svc_call(s_ioctl, args);
-			check(st == STATUS_SUCCESS && hdr[0] == sizeof(out_buf) &&
+			check(st == STATUS_SUCCESS && hdr[0] == 0x14U &&
 			      hdr[1] == STATUS_SUCCESS && hdr[2] >= 2 && io.info >= 0x12U,
 			      "CMApi 0x470807 queries Ring-0 PnP device interfaces");
 

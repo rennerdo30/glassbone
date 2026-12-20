@@ -247,9 +247,16 @@ int gb_ke_obj_init(void)
 		{ L"\\KernelObjects\\SystemErrorPortReady",   false },
 		{ L"\\KernelObjects\\LowMemoryCondition",     false },
 		{ L"\\KernelObjects\\HighMemoryCondition",    true  },
+		{ L"\\KernelObjects\\LowPagedPoolCondition",  false },
+		{ L"\\KernelObjects\\HighPagedPoolCondition", true  },
+		{ L"\\KernelObjects\\LowNonPagedPoolCondition", false },
+		{ L"\\KernelObjects\\HighNonPagedPoolCondition", true },
 		{ L"\\KernelObjects\\MaximumCommitCondition", false },
 		{ L"\\KernelObjects\\LowCommitCondition",     false },
 		{ L"\\KernelObjects\\HighCommitCondition",    true  },
+		{ L"\\KernelObjects\\PhysicalMemoryChange",   false },
+		{ L"\\Security\\LSA_AUTHENTICATION_INITIALIZED", false },
+		{ L"\\Security\\TRKWKS_EVENT",                false },
 	};
 	size_t i;
 

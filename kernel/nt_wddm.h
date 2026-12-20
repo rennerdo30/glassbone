@@ -18,7 +18,10 @@
 /* Register and start the clean-room Ring-0 WDDM GPU adapter with dxgkrnl.sys. */
 int  gb_wddm_register_gpu(void);
 
-/* Tear down the WDDM GPU adapter cleanly before dxgkrnl.sys unloads on rmmod. */
+/* Quiesce the WDDM adapter's vsync timer/work before dxgkrnl.sys unloads. */
+void gb_wddm_quiesce(void);
+
+/* Tear down the WDDM GPU adapter cleanly after dxgkrnl.sys unloads on rmmod. */
 void gb_wddm_exit(void);
 
 /* Returns true if dev is the clean-room WDDM GPU PCI PDO. */

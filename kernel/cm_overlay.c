@@ -69,6 +69,8 @@ struct gb_cmo_key {
 	u32               masked_children; /* children whose hive copy a deletion hides */
 	struct list_head  values;
 	struct list_head  children;    /* keys created below this one */
+	struct gb_cmo_key   *parent_key;
+	struct gb_cmo_child *parent_entry;
 	u32               child_count;
 	u64               last_write;  /* FILETIME of the last change, 0: none */
 };
@@ -208,58 +210,43 @@ static void gb_cmo_touch_parent(const WCHAR *p, size_t n)
 		parent->last_write = gb_cmo_now();
 }
 
-static struct gb_cmo_child *gb_cmo_find_child(struct gb_cmo_key *parent, const WCHAR *name,
-					      size_t n)
-{
-	struct gb_cmo_child *c;
-
-	list_for_each_entry(c, &parent->children, link)
-		if (gb_cmo_eq(c->name, c->chars, name, n))
-			return c;
-	return NULL;
-}
-
 /* Lists the key under each ancestor so enumeration finds it. */
-static int gb_cmo_index_ancestors(const WCHAR *p, size_t n)
+static int gb_cmo_index_ancestors(struct gb_cmo_key *cur)
 {
-	while (n > 0) {
-		size_t pn = gb_cmo_parent_len(p, n);
+	while (cur && !cur->parent_entry) {
+		size_t n = cur->chars;
+		size_t pn = gb_cmo_parent_len(cur->path, n);
 		struct gb_cmo_key *parent;
 		struct gb_cmo_child *c;
 
 		if (!pn)
 			break;
-		parent = gb_cmo_get(p, pn);
+		parent = gb_cmo_get(cur->path, pn);
 		if (!parent)
 			return -ENOMEM;
-		if (gb_cmo_find_child(parent, p + pn + 1, n - pn - 1))
-			break;  /* ancestors above are indexed already */
 		c = kmalloc(struct_size(c, name, n - pn - 1), GFP_KERNEL);
 		if (!c)
 			return -ENOMEM;
 		c->chars = (u16)(n - pn - 1);
-		memcpy(c->name, p + pn + 1, c->chars * sizeof(WCHAR));
+		memcpy(c->name, cur->path + pn + 1, c->chars * sizeof(WCHAR));
 		list_add_tail(&c->link, &parent->children);
 		parent->child_count++;
-		n = pn;
+		cur->parent_entry = c;
+		cur->parent_key = parent;
+		cur = parent;
 	}
 	return 0;
 }
 
-static void gb_cmo_unindex(const WCHAR *p, size_t n)
+static void gb_cmo_unindex(struct gb_cmo_key *k)
 {
-	size_t pn = gb_cmo_parent_len(p, n);
-	struct gb_cmo_key *parent = pn ? gb_cmo_find(p, pn) : NULL;
-	struct gb_cmo_child *c;
-
-	if (!parent)
+	if (!k->parent_entry)
 		return;
-	c = gb_cmo_find_child(parent, p + pn + 1, n - pn - 1);
-	if (c) {
-		list_del(&c->link);
-		kfree(c);
-		parent->child_count--;
-	}
+	list_del(&k->parent_entry->link);
+	kfree(k->parent_entry);
+	k->parent_entry = NULL;
+	k->parent_key->child_count--;
+	k->parent_key = NULL;
 }
 
 static void gb_cmo_free_value(struct gb_cmo_val *v)
@@ -342,7 +329,7 @@ static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cl
 {
 	struct gb_cmo_key *k = gb_cmo_get(p, n);
 
-	if (!k || gb_cmo_index_ancestors(p, n))
+	if (!k || gb_cmo_index_ancestors(k))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	kfree(k->klass);
 	k->klass = NULL;
@@ -387,7 +374,7 @@ static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
 	k->klass = NULL;
 	k->class_len = 0;
 	k->last_write = 0;
-	gb_cmo_unindex(p, n);
+	gb_cmo_unindex(k);
 	gb_cmo_touch_parent(p, n);
 }
 
@@ -433,7 +420,7 @@ static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_
 	v->type = type;
 	v->deleted = deleted;
 	k->last_write = gb_cmo_now();
-	if (!deleted && gb_cmo_index_ancestors(p, n))
+	if (!deleted && gb_cmo_index_ancestors(k))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	return STATUS_SUCCESS;
 }

@@ -19,6 +19,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_power.h"
+#include "nt_alpc.h"
 #include "nt_exports.h"
 #include "nt_wnf.h"
 
@@ -50,12 +51,28 @@ static const u8 gb_guid_monitor_power_on[GB_POWER_GUID_LEN] = {
 	0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0x1a, 0xea,
 };
 static const u8 gb_guid_session_display_status[GB_POWER_GUID_LEN] = {
-	0xe5, 0x0e, 0x84, 0x2b, 0x09, 0x9a, 0x70, 0x4f,
-	0x8c, 0x85, 0x61, 0x5c, 0x10, 0x64, 0x9e, 0x84,
+	0x0e, 0xc2, 0x84, 0x2b, 0x23, 0xad, 0xdf, 0x4d,
+	0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5,
 };
 static const u8 gb_guid_session_user_presence[GB_POWER_GUID_LEN] = {
-	0x1c, 0x50, 0x0f, 0x3c, 0x89, 0xc7, 0xfe, 0x4d,
-	0x97, 0x8c, 0x9a, 0x1b, 0xf2, 0x5b, 0x70, 0xd8,
+	0x48, 0x45, 0x0f, 0x3c, 0x3f, 0xc0, 0x4d, 0x4c,
+	0xb9, 0xf2, 0x23, 0x7e, 0xde, 0x68, 0x63, 0x76,
+};
+static const u8 gb_guid_global_user_presence[GB_POWER_GUID_LEN] = {
+	0x1d, 0x8a, 0x6e, 0x78, 0x27, 0xb4, 0x44, 0x43,
+	0x92, 0x07, 0x09, 0xe7, 0x0b, 0xdc, 0xbe, 0xa9,
+};
+static const u8 gb_guid_lidswitch_state_change[GB_POWER_GUID_LEN] = {
+	0x4d, 0x0f, 0x3e, 0xba, 0x17, 0xb8, 0x94, 0x40,
+	0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3,
+};
+static const u8 gb_guid_allow_display_required[GB_POWER_GUID_LEN] = {
+	0xda, 0xb8, 0xce, 0xa9, 0x46, 0xcd, 0xfb, 0x44,
+	0xa9, 0x8b, 0x02, 0xaf, 0x69, 0xde, 0x46, 0x23,
+};
+static const u8 gb_guid_battery_percentage_remaining[GB_POWER_GUID_LEN] = {
+	0x41, 0x80, 0xad, 0xa7, 0x5a, 0xb4, 0xae, 0x4c,
+	0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1,
 };
 static const u8 gb_guid_acdc_power_source[GB_POWER_GUID_LEN] = {
 	0x59, 0x9a, 0x3e, 0x5d, 0xd5, 0xe9, 0x00, 0x4b,
@@ -93,14 +110,24 @@ static void gb_power_fill_setting_payload(const u8 guid[GB_POWER_GUID_LEN],
 
 	if (!memcmp(guid, gb_guid_console_display_state, GB_POWER_GUID_LEN)) {
 		id = 0x114U;
-		val = 1U; /* DisplayOn */
+		val = 1U; /* PowerMonitorOn */
 	} else if (!memcmp(guid, gb_guid_monitor_power_on, GB_POWER_GUID_LEN)) {
 		id = 0x115U;
 		val = 1U; /* On */
-	} else if (!memcmp(guid, gb_guid_session_display_status, GB_POWER_GUID_LEN) ||
-		   !memcmp(guid, gb_guid_session_user_presence, GB_POWER_GUID_LEN)) {
+	} else if (!memcmp(guid, gb_guid_session_display_status, GB_POWER_GUID_LEN)) {
 		id = 0x114U;
-		val = 1U; /* Active / Present */
+		val = 1U; /* PowerMonitorOn */
+	} else if (!memcmp(guid, gb_guid_session_user_presence, GB_POWER_GUID_LEN) ||
+		   !memcmp(guid, gb_guid_global_user_presence, GB_POWER_GUID_LEN)) {
+		id = 0x114U;
+		val = 0U; /* PowerUserPresent */
+	} else if (!memcmp(guid, gb_guid_lidswitch_state_change, GB_POWER_GUID_LEN) ||
+		   !memcmp(guid, gb_guid_allow_display_required, GB_POWER_GUID_LEN)) {
+		id = 0x114U;
+		val = 1U;
+	} else if (!memcmp(guid, gb_guid_battery_percentage_remaining, GB_POWER_GUID_LEN)) {
+		id = 1U;
+		val = 100U;
 	} else if (!memcmp(guid, gb_guid_acdc_power_source, GB_POWER_GUID_LEN)) {
 		id = 1U;
 		val = 0U; /* PoAc */
@@ -585,11 +612,55 @@ void gb_power_process_exit(struct pid *owner, u64 exec_id)
 	}
 }
 
+static atomic_t gb_pdc_conn_logs = ATOMIC_INIT(0);
+static atomic_t gb_pdc_req_logs = ATOMIC_INIT(0);
+
+#define GB_PDC_TRACE_CONN_LIMIT 24
+#define GB_PDC_TRACE_REQ_LIMIT  48
+
+/*
+ * Built-in clean-room Ring-0 Power Dependency Coordinator (\PdcPort) handlers.
+ * Used only when pdc.sys is not loaded; if pdc.sys registers \PdcPort, ALPC
+ * routes directly to pdc.sys instead.
+ */
+void gb_power_pdc_handle_connect(u8 *buf, u32 len)
+{
+	u32 status = 0U;
+
+	if (!buf || len < sizeof(u32))
+		return;
+	if (unlikely(gb_trace_session) &&
+	    atomic_inc_return(&gb_pdc_conn_logs) <= GB_PDC_TRACE_CONN_LIMIT) {
+		pr_info("glassbone[pdc]: connect pid=%d dlen=%u\n",
+			task_tgid_vnr(current), len);
+		gb_alpc_trace_nonzero("pdc-conn", (u32)task_tgid_vnr(current), buf, len);
+	}
+	memcpy(buf, &status, sizeof(status));
+}
+
+void gb_power_pdc_handle_request(u8 *buf, u32 len, u32 msg_id)
+{
+	u32 status = 0U;
+
+	if (!buf || len < sizeof(u32))
+		return;
+	if (unlikely(gb_trace_session) &&
+	    atomic_inc_return(&gb_pdc_req_logs) <= GB_PDC_TRACE_REQ_LIMIT) {
+		pr_info("glassbone[pdc]: req pid=%d id=%u dlen=%u\n",
+			task_tgid_vnr(current), msg_id, len);
+		gb_alpc_trace_nonzero("pdc-req", msg_id, buf, len);
+	}
+	memcpy(buf, &status, sizeof(status));
+}
+
 void gb_power_exit(void)
 {
 	struct gb_power_wnf_node *p, *tmp;
 	LIST_HEAD(dead);
 	unsigned long flags;
+
+	atomic_set(&gb_pdc_conn_logs, 0);
+	atomic_set(&gb_pdc_req_logs, 0);
 
 	spin_lock_irqsave(&gb_power_lock, flags);
 	list_splice_init(&gb_power_sources, &dead);

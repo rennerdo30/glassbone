@@ -845,8 +845,9 @@ int main(int argc, char **argv)
 		st = svc_call(s_q_proc, h, 36, (uint64_t)(uintptr_t)&cookie1, sizeof(cookie1), 0, 0);
 		st = svc_call(s_q_proc, h, 36, (uint64_t)(uintptr_t)&cookie2, sizeof(cookie2), 0, 0);
 		CHECK(st == STATUS_SUCCESS && cookie1 != 0 && cookie1 == cookie2, "ProcessCookie stable");
+		subsys = 0xdeadbeefU;
 		st = svc_call(s_q_proc, h, 75, (uint64_t)(uintptr_t)&subsys, sizeof(subsys), 0, 0);
-		CHECK(st == STATUS_SUCCESS && subsys == 1, "ProcessSubsystemInformation == 1");
+		CHECK(st == STATUS_SUCCESS && subsys == 0, "ProcessSubsystemInformation == 0 (Win32)");
 		uint32_t set_info = svc_lookup("NtSetInformationProcess");
 		uint32_t enable = 1, prior = 0, invalid = 2;
 		uint64_t port = 0;
@@ -977,7 +978,7 @@ int main(int argc, char **argv)
 		      "query ThreadNameInformation round-trip");
 
 		uint32_t is_term = 99;
-		st = svc_call(s_q_thrd, th, 16, (uint64_t)(uintptr_t)&is_term, sizeof(is_term), 0, 0);
+		st = svc_call(s_q_thrd, th, 20, (uint64_t)(uintptr_t)&is_term, sizeof(is_term), 0, 0);
 		CHECK(st == STATUS_SUCCESS && is_term == 0, "ThreadIsTerminated == 0 while alive");
 
 		close_handle(th);
@@ -1011,7 +1012,7 @@ int main(int argc, char **argv)
 		st = svc_call(s_wait1, th, 0, (uint64_t)(uintptr_t)&timeout, 0, 0, 0);
 		CHECK(st == STATUS_WAIT_0, "NtWaitForSingleObject(Thread handle) wakes on exit");
 
-		st = svc_call(s_q_thrd, th, 16, (uint64_t)(uintptr_t)&is_term, sizeof(is_term), 0, 0);
+		st = svc_call(s_q_thrd, th, 20, (uint64_t)(uintptr_t)&is_term, sizeof(is_term), 0, 0);
 		CHECK(st == STATUS_SUCCESS && is_term == 1, "ThreadIsTerminated == 1 after exit");
 
 		pthread_join(pt, NULL);

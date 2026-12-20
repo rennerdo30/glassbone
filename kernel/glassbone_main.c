@@ -770,6 +770,7 @@ static void __exit glassbone_exit(void)
 	misc_deregister(&gb_misc_dev);
 	gb_audio_exit();
 	gb_input_exit();
+	gb_wddm_quiesce();
 	gb_driver_host_exit();
 	gb_condrv_exit();
 	gb_wddm_exit();

@@ -479,7 +479,7 @@ static atomic_t gb_audio_pin_instances = ATOMIC_INIT(0);
 static atomic_t gb_audio_reg_seeded = ATOMIC_INIT(0);
 static atomic_t gb_audio_trace_count = ATOMIC_INIT(0);
 static atomic_t gb_audio_trace_pin_count = ATOMIC_INIT(0);
-static atomic_t gb_audio_propose64_logged = ATOMIC_INIT(0);
+/* Reserved for audio diagnostics */
 static s32 gb_audio_volume_db[2]; /* L/R in fixed-point 1/65536 dB (0 dB default) */
 static u32 gb_audio_muted[2];     /* L/R mute state */
 
@@ -1386,14 +1386,13 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT) {
 		u32 acc;
 
-		if ((prop->Id == 14U || prop->Id == 15U || prop->Id == 16U) &&
+		if ((prop->Id == 14U || prop->Id == 15U) &&
 		    (!is_wave || (in_len >= sizeof(*ksp) && ksp->PinId != 0U)))
 			return STATUS_NOT_SUPPORTED;
-		if (prop->Id > 16U)
+		if (prop->Id > 15U)
 			return STATUS_NOT_FOUND;
-		/* WDK ks.h DEFINE_KSPROPERTY_ITEM_PIN_PROPOSEDATAFORMAT is SET-only (0x202). */
 		acc = (prop->Id == 14U)
-		      ? KSPROPERTY_SUPPORT_SET
+		      ? (KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET)
 		      : KSPROPERTY_SUPPORT_GET;
 		return gb_audio_basic_support(acc, out_ptr, out_len, info);
 	}
@@ -1437,24 +1436,24 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 			ranges.hdr.Size = sizeof(ranges);
 			ranges.hdr.Count = 2U;
 
-			/* Range 0: IEEE Float 32-bit, 1-2 ch, 44.1-48 kHz (Win11 default mix) */
+			/* Range 0: PCM 16/24/32-bit, 1-2 ch, 44.1-48 kHz (standard PortCls WaveRT pin) */
 			ranges.r[0].DataRange.FormatSize = sizeof(ranges.r[0]);
 			ranges.r[0].DataRange.MajorFormat = ksfmt_type_audio;
-			ranges.r[0].DataRange.SubFormat = ksfmt_sub_ieee_float;
+			ranges.r[0].DataRange.SubFormat = ksfmt_sub_pcm;
 			ranges.r[0].DataRange.Specifier = ksfmt_spec_waveformatex;
 			ranges.r[0].MaximumChannels = 2U;
-			ranges.r[0].MinimumBitsPerSample = 32U;
+			ranges.r[0].MinimumBitsPerSample = 16U;
 			ranges.r[0].MaximumBitsPerSample = 32U;
 			ranges.r[0].MinimumSampleFrequency = 44100U;
 			ranges.r[0].MaximumSampleFrequency = 48000U;
 
-			/* Range 1: PCM 16/24/32-bit, 1-2 ch, 44.1-48 kHz */
+			/* Range 1: IEEE Float 32-bit, 1-2 ch, 44.1-48 kHz */
 			ranges.r[1].DataRange.FormatSize = sizeof(ranges.r[1]);
 			ranges.r[1].DataRange.MajorFormat = ksfmt_type_audio;
-			ranges.r[1].DataRange.SubFormat = ksfmt_sub_pcm;
+			ranges.r[1].DataRange.SubFormat = ksfmt_sub_ieee_float;
 			ranges.r[1].DataRange.Specifier = ksfmt_spec_waveformatex;
 			ranges.r[1].MaximumChannels = 2U;
-			ranges.r[1].MinimumBitsPerSample = 16U;
+			ranges.r[1].MinimumBitsPerSample = 32U;
 			ranges.r[1].MaximumBitsPerSample = 32U;
 			ranges.r[1].MinimumSampleFrequency = 44100U;
 			ranges.r[1].MaximumSampleFrequency = 48000U;
@@ -1484,8 +1483,27 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		if (!is_wave || pin_id != 0U)
 			return STATUS_NO_MATCH;
 		st = gb_audio_intersect_ranges(in_buf, in_len, &fmt);
-		if (!NT_SUCCESS(st))
+		if (!NT_SUCCESS(st)) {
+			if (unlikely(gb_trace_session)) {
+				u32 cnt = 0, fsz = 0, sub = 0, spec = 0;
+
+				if (in_len >= sizeof(struct gb_ksp_pin) + sizeof(struct gb_ks_multiple_item)) {
+					const struct gb_ks_multiple_item *mi =
+						(const struct gb_ks_multiple_item *)(in_buf + sizeof(struct gb_ksp_pin));
+					cnt = mi->Count;
+					if (in_len >= sizeof(struct gb_ksp_pin) + sizeof(*mi) + sizeof(struct gb_ks_dataformat)) {
+						const struct gb_ks_dataformat *dr =
+							(const struct gb_ks_dataformat *)(in_buf + sizeof(struct gb_ksp_pin) + sizeof(*mi));
+						fsz = dr->FormatSize;
+						sub = dr->SubFormat.Data1;
+						spec = dr->Specifier.Data1;
+					}
+				}
+				pr_info_ratelimited("glassbone[audio]: DATAINTERSECTION fail st=0x%08x in=%u out=%u cnt=%u fsz=%u sub=%08x spec=%08x\n",
+						    (u32)st, in_len, out_len, cnt, fsz, sub, spec);
+			}
 			return st;
+		}
 		return gb_audio_copy_out(out_ptr, out_len, &fmt, sizeof(fmt), info);
 	}
 	case 5U: /* KSPROPERTY_PIN_INTERFACES */ {
@@ -1602,24 +1620,41 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 			if (!out_ptr || out_len < sizeof(struct gb_ks_dataformat))
 				return STATUS_INVALID_PARAMETER;
 			if (out_len < sizeof(struct gb_ks_dataformat) + sizeof(struct gb_waveformatex)) {
-				if (unlikely(gb_trace_session) &&
-				    atomic_inc_return(&gb_audio_propose64_logged) <= 3) {
-					struct gb_ks_dataformat df64;
+				struct gb_ks_dataformat df64;
 
-					if (!copy_from_user(&df64, u64_to_user_ptr(out_ptr), sizeof(df64)))
-						pr_info("glassbone[audio]: propose64 sz=%u flg=0x%x maj={%08x-%04x-%04x} sub={%08x-%04x-%04x} spec={%08x-%04x-%04x}\n",
-							df64.FormatSize, df64.Flags,
-							df64.MajorFormat.Data1, df64.MajorFormat.Data2, df64.MajorFormat.Data3,
-							df64.SubFormat.Data1, df64.SubFormat.Data2, df64.SubFormat.Data3,
-							df64.Specifier.Data1, df64.Specifier.Data2, df64.Specifier.Data3);
+				if (copy_from_user(&df64, u64_to_user_ptr(out_ptr), sizeof(df64)))
+					return STATUS_ACCESS_VIOLATION;
+				if (gb_guid_eq(&df64.MajorFormat, &ksfmt_type_audio) &&
+				    (gb_guid_eq(&df64.SubFormat, &ksfmt_sub_pcm) ||
+				     gb_guid_eq(&df64.SubFormat, &ksfmt_sub_ieee_float) ||
+				     gb_guid_eq(&df64.SubFormat, &ksfmt_sub_wildcard))) {
+					*info = out_len;
+					return STATUS_SUCCESS;
 				}
+				if (unlikely(gb_trace_session))
+					pr_info_ratelimited("glassbone[audio]: PROPOSE64 reject len=%u maj=%08x sub=%08x spec=%08x\n",
+							    out_len, df64.MajorFormat.Data1,
+							    df64.SubFormat.Data1, df64.Specifier.Data1);
 				return STATUS_NO_MATCH;
 			}
 			if (copy_from_user(fbuf, u64_to_user_ptr(out_ptr),
 					   min_t(u32, out_len, (u32)sizeof(fbuf))))
 				return STATUS_ACCESS_VIOLATION;
-			if (!gb_audio_validate_proposed_fmt(fbuf, min_t(u32, out_len, (u32)sizeof(fbuf))))
+			if (!gb_audio_validate_proposed_fmt(fbuf, min_t(u32, out_len, (u32)sizeof(fbuf)))) {
+				if (unlikely(gb_trace_session)) {
+					const struct gb_ks_dataformat *df =
+						(const struct gb_ks_dataformat *)fbuf;
+					const struct gb_waveformatex *wf =
+						(const struct gb_waveformatex *)(fbuf + sizeof(*df));
+					pr_info_ratelimited("glassbone[audio]: PROPOSE reject len=%u maj=%08x sub=%08x spec=%08x tag=0x%x ch=%u hz=%u bits=%u cb=%u\n",
+							    out_len, df->MajorFormat.Data1,
+							    df->SubFormat.Data1, df->Specifier.Data1,
+							    wf->wFormatTag, wf->nChannels,
+							    wf->nSamplesPerSec, wf->wBitsPerSample,
+							    wf->cbSize);
+				}
 				return STATUS_NO_MATCH;
+			}
 			*info = out_len;
 			return STATUS_SUCCESS;
 		}
@@ -1627,7 +1662,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 			struct gb_ks_dataformat_wfext fmt;
 
 			gb_audio_fill_wfext(&fmt, GB_AUDIO_DEFAULT_RATE, GB_AUDIO_DEFAULT_CHANNELS,
-					    32U, true);
+					    GB_AUDIO_DEFAULT_BITS, false);
 			return gb_audio_copy_out(out_ptr, out_len, &fmt, sizeof(fmt), info);
 		}
 	}
@@ -1666,7 +1701,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		}
 		memset(&out, 0, sizeof(out));
 		gb_audio_fill_wfext(&out.fmt, GB_AUDIO_DEFAULT_RATE, GB_AUDIO_DEFAULT_CHANNELS,
-				    32U, true);
+				    GB_AUDIO_DEFAULT_BITS, false);
 		if (req_mode) {
 			out.fmt.DataFormat.Flags = KSDATAFORMAT_ATTRIBUTES;
 			out.mi.Size = sizeof(out.mi) + 40U;
@@ -1679,40 +1714,11 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		}
 		return gb_audio_copy_out(out_ptr, out_len, &out.fmt, sizeof(out.fmt), info);
 	}
-	case 16U: /* KSPROPERTY_PIN_MODEDATAFORMATS */ {
-		/* WDK layout: KSMULTIPLE_ITEM followed by ULONGLONG byte offsets from start of
-		 * KSMULTIPLE_ITEM to each 8-byte-aligned KSDATAFORMAT_WAVEFORMATEXTENSIBLE. */
-		struct {
-			struct gb_ks_multiple_item hdr;
-			u64 offsets[2];
-			struct gb_ks_dataformat_wfext fmts[2];
-		} mf;
-
-		BUILD_BUG_ON(sizeof(mf.fmts[0]) != 104);
-		if (!is_wave || pin_id != 0U)
-			return STATUS_NOT_SUPPORTED;
-		if (in_len >= sizeof(struct gb_ksp_pin) + sizeof(struct gb_ks_multiple_item) + 40U) {
-			const u8 *attr = in_buf + sizeof(struct gb_ksp_pin) +
-					 sizeof(struct gb_ks_multiple_item);
-			const GUID *aid = (const GUID *)(attr + 8);
-			const GUID *mid = (const GUID *)(attr + 24);
-
-			if (gb_guid_eq(aid, &ksattr_sigproc_mode) &&
-			    !gb_guid_eq(mid, &audio_mode_default) &&
-			    !gb_guid_eq(mid, &audio_mode_raw))
-				return STATUS_NOT_SUPPORTED;
-		}
-		memset(&mf, 0, sizeof(mf));
-		mf.hdr.Size = sizeof(mf);
-		mf.hdr.Count = 2U;
-		mf.offsets[0] = (u64)((const u8 *)&mf.fmts[0] - (const u8 *)&mf);
-		mf.offsets[1] = (u64)((const u8 *)&mf.fmts[1] - (const u8 *)&mf);
-		gb_audio_fill_wfext(&mf.fmts[0], GB_AUDIO_DEFAULT_RATE, GB_AUDIO_DEFAULT_CHANNELS,
-				    32U, true);
-		gb_audio_fill_wfext(&mf.fmts[1], GB_AUDIO_DEFAULT_RATE, GB_AUDIO_DEFAULT_CHANNELS,
-				    16U, false);
-		return gb_audio_copy_out(out_ptr, out_len, &mf, sizeof(mf), info);
-	}
+	case 16U: /* KSPROPERTY_PIN_MODEDATAFORMATS */
+		/* Standard WaveRT drivers without per-mode format restrictions return
+		 * STATUS_NOT_FOUND here (matching live Windows 11 PortCls/USB audio
+		 * drivers), letting AudioSrv negotiate via DATARANGES/PROPOSEDATAFORMAT. */
+		return STATUS_NOT_FOUND;
 	default:
 		return STATUS_NOT_FOUND;
 	}
@@ -2714,7 +2720,7 @@ NTSTATUS gb_audio_ioctl(struct gb_audio_handle *h, ACCESS_MASK grant,
 		int seq = atomic_inc_return(&gb_audio_trace_count);
 		int pseq = (h->kind == GB_AUDIO_KIND_PIN)
 			   ? atomic_inc_return(&gb_audio_trace_pin_count) : 0;
-		bool in_window = (seq <= 250 || (pseq > 0 && pseq <= 100));
+		bool in_window = (seq <= 450 || (pseq > 0 && pseq <= 100));
 
 		if (in_window || is_err) {
 			u32 pin_or_node = (copy_len >= sizeof(struct gb_ksp_pin))
@@ -3100,7 +3106,6 @@ void gb_audio_exit(void)
 	atomic_set(&gb_audio_reg_seeded, 0);
 	atomic_set(&gb_audio_trace_count, 0);
 	atomic_set(&gb_audio_trace_pin_count, 0);
-	atomic_set(&gb_audio_propose64_logged, 0);
 	WRITE_ONCE(gb_audio_volume_db[0], 0);
 	WRITE_ONCE(gb_audio_volume_db[1], 0);
 	WRITE_ONCE(gb_audio_muted[0], 0U);

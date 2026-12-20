@@ -173,6 +173,12 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id);
  * time since session_id finished it (0 if it has not).
  */
 unsigned long gb_host_win32k_session_state(u32 session_id, unsigned int *age_ms);
+/* Built-in Ring-0 driver names provided natively by glassbone.ko (e.g. AFD, Tcpip, Mup). */
+int  gb_host_register_builtin_driver(const char *name);
+int  gb_host_register_builtin_fs_driver(const char *name);
+void gb_host_unregister_builtin_driver(const char *name);
+bool gb_host_is_builtin_driver(const char *name);
+
 /* Wait for queued PnP bus-relations enumeration to settle (false on timeout). */
 bool gb_host_pnp_wait_idle(unsigned int timeout_ms);
 

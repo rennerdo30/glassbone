@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #define GB_WM_MAGIC         0x4742574Du
 #define GB_WM_VERSION       1u
@@ -191,19 +192,42 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp) {
 }
 
 static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
-    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return 0;
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx invisible/iconic\n",
+                (unsigned long long)(uintptr_t)hwnd);
+        fflush(stderr);
+        return 0;
+    }
     RECT r = {0};
-    if (!GetWindowRect(hwnd, &r)) return 0;
+    if (!GetWindowRect(hwnd, &r)) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx GetWindowRect gle=%lu\n",
+                (unsigned long long)(uintptr_t)hwnd, GetLastError());
+        fflush(stderr);
+        return 0;
+    }
     int w = r.right - r.left;
     int h = r.bottom - r.top;
-    if (w <= 0 || h <= 0) return 0;
-    if ((uint64_t)w * (uint64_t)h * 4u > GB_WM_CAP_CAP) return 0;
+    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h * 4u > GB_WM_CAP_CAP) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d invalid\n",
+                (unsigned long long)(uintptr_t)hwnd, w, h);
+        fflush(stderr);
+        return 0;
+    }
 
     HDC screen_dc = GetDC(NULL);
-    if (!screen_dc) return 0;
+    if (!screen_dc) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d GetDC gle=%lu\n",
+                (unsigned long long)(uintptr_t)hwnd, w, h, GetLastError());
+        fflush(stderr);
+        return 0;
+    }
     HDC mem_dc = CreateCompatibleDC(screen_dc);
     if (!mem_dc) {
+        DWORD gle = GetLastError();
         ReleaseDC(NULL, screen_dc);
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d CreateCompatibleDC gle=%lu\n",
+                (unsigned long long)(uintptr_t)hwnd, w, h, gle);
+        fflush(stderr);
         return 0;
     }
 
@@ -221,9 +245,19 @@ static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
     int ok = 0;
     if (dib && bits) {
         HGDIOBJ old = SelectObject(mem_dc, dib);
-        /* PW_RENDERFULLCONTENT (2) first, fallback to 0 */
-        ok = PrintWindow(hwnd, mem_dc, 2);
-        if (!ok) ok = PrintWindow(hwnd, mem_dc, 0);
+        DWORD gle2 = 0, gle0 = 0;
+        /* Try WM_PRINT (0) first so capture does not block on synchronous DWM ALPC 0x80000007. */
+        SetLastError(0);
+        int pw0 = PrintWindow(hwnd, mem_dc, 0);
+        gle0 = pw0 ? 0 : GetLastError();
+        int pw2 = 0;
+        ok = pw0;
+        if (!ok) {
+            SetLastError(0);
+            pw2 = PrintWindow(hwnd, mem_dc, 2);
+            gle2 = pw2 ? 0 : GetLastError();
+            ok = pw2;
+        }
         if (ok) {
             uint32_t stride = (uint32_t)w * 4u;
             memcpy(dst_buf, bits, (size_t)stride * (size_t)h);
@@ -232,9 +266,18 @@ static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
             hdr->cap_height = (uint32_t)h;
             hdr->cap_stride = stride;
             hdr->cap_seq++;
+        } else {
+            fprintf(stderr,
+                    "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d pw2=%d(gle=%lu) pw0=%d(gle=%lu)\n",
+                    (unsigned long long)(uintptr_t)hwnd, w, h, pw2, gle2, pw0, gle0);
+            fflush(stderr);
         }
         SelectObject(mem_dc, old);
         DeleteObject(dib);
+    } else {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d CreateDIBSection gle=%lu\n",
+                (unsigned long long)(uintptr_t)hwnd, w, h, GetLastError());
+        fflush(stderr);
     }
     DeleteDC(mem_dc);
     ReleaseDC(NULL, screen_dc);
@@ -348,11 +391,35 @@ int main(void) {
     HWINSTA ws = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED);
     if (!ws || !SetProcessWindowStation(ws)) {
         fprintf(stderr, "[seamless-host] no interactive window station (%lu)\n", GetLastError());
+        if (ws) CloseWindowStation(ws);
         return 1;
     }
     HDESK dk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
-    if (!dk || !SetThreadDesktop(dk)) {
+    if (!dk) {
         fprintf(stderr, "[seamless-host] no default desktop (%lu)\n", GetLastError());
+        CloseWindowStation(ws);
+        return 1;
+    }
+    int need_switch = 1;
+    HDESK cur = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (cur) {
+        WCHAR name[64];
+        DWORD needed = 0;
+        if (GetUserObjectInformationW(cur, UOI_NAME, name, sizeof(name), &needed)) {
+            name[(sizeof(name) / sizeof(name[0])) - 1] = L'\0';
+            if (_wcsicmp(name, L"Default") == 0) {
+                need_switch = 0;
+            }
+        }
+        CloseDesktop(cur);
+    }
+    if (need_switch && !SwitchDesktop(dk)) {
+        fprintf(stderr, "[seamless-host] SwitchDesktop(Default) warning gle=%lu\n", GetLastError());
+    }
+    if (!SetThreadDesktop(dk)) {
+        fprintf(stderr, "[seamless-host] SetThreadDesktop(Default) failed (%lu)\n", GetLastError());
+        CloseDesktop(dk);
+        CloseWindowStation(ws);
         return 1;
     }
 
@@ -367,6 +434,8 @@ int main(void) {
         NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "[seamless-host] CreateFileW wm_state.bin failed gle=%lu\n", GetLastError());
+        CloseDesktop(dk);
+        CloseWindowStation(ws);
         return 1;
     }
 
@@ -379,6 +448,8 @@ int main(void) {
     if (!hMap) {
         fprintf(stderr, "[seamless-host] CreateFileMappingW failed gle=%lu\n", GetLastError());
         CloseHandle(hFile);
+        CloseDesktop(dk);
+        CloseWindowStation(ws);
         return 1;
     }
     uint8_t *base = (uint8_t *)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, GB_WM_SHM_SIZE);
@@ -386,6 +457,8 @@ int main(void) {
         fprintf(stderr, "[seamless-host] MapViewOfFile failed gle=%lu\n", GetLastError());
         CloseHandle(hMap);
         CloseHandle(hFile);
+        CloseDesktop(dk);
+        CloseWindowStation(ws);
         return 1;
     }
 

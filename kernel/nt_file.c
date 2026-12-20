@@ -697,7 +697,9 @@ static bool gb_file_is_virtual_device_path(const char *nt_path)
 	if (!strncasecmp(p, "\\??\\", 4)) {
 		const char *rest = p + 4;
 
-		if (!(isalpha((unsigned char)rest[0]) && rest[1] == ':'))
+		if (!(isalpha((unsigned char)rest[0]) && rest[1] == ':') &&
+		    !(!strncasecmp(rest, "Volume{4742564f-0000-4000-8000-000000000001}", 44) &&
+		      (rest[44] == '\\' || rest[44] == '/')))
 			return true;
 	}
 	return false;
@@ -1137,6 +1139,17 @@ static bool gb_file_parse_storage_device_path(HANDLE root_h, const char *nt_path
 			info->disk_num = disk;
 			info->part_num = 0;
 			info->is_raw_disk = true;
+		}
+		return true;
+	}
+
+	/* Exact volume GUID alias: \??\Volume{4742564f-0000-4000-8000-000000000001} */
+	if (has_dos_prefix &&
+	    !strcasecmp(p, "Volume{4742564f-0000-4000-8000-000000000001}")) {
+		if (info) {
+			info->disk_num = 0;
+			info->part_num = 1U;
+			info->is_raw_disk = false;
 		}
 		return true;
 	}
@@ -1929,6 +1942,9 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path,
 	    (p[11] == '\0' || p[11] == '\\' || p[11] == '/')) {
 		gb_file_map_win_subpath(win_root, drive_c, p + 11, may_create, want_write,
 					out, out_sz);
+	} else if (!strncasecmp(p, "Volume{4742564f-0000-4000-8000-000000000001}", 44) &&
+		   (p[44] == '\0' || p[44] == '\\' || p[44] == '/')) {
+		gb_file_map_volume1(win_root, drive_c, p + 44, may_create, want_write, out, out_sz);
 	} else if (!strncasecmp(p, "\\Device\\HarddiskVolume", 22)) {
 		const char *slash = strchr(p + 22, '\\');
 		const char *rest = slash ? slash + 1 : "";
@@ -2604,8 +2620,13 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			else if (!strcasecmp(nt_raw, GB_AFD_ENDPOINT) ||
 				 !strcasecmp(nt_raw, GB_AFD_CONNECT_HELPER))
 				dk = GB_FILE_DEV_AFD;
-			else if (!strcasecmp(nt_raw, GB_MOUNTMGR_PATH))
+			else if (!strcasecmp(nt_raw, GB_MOUNTMGR_PATH) ||
+				 !strcasecmp(nt_raw, "\\??\\MountPointManager") ||
+				 !strcasecmp(nt_raw, "\\Global??\\MountPointManager") ||
+				 !strcasecmp(nt_raw, "\\DosDevices\\MountPointManager")) {
+				dev_nt_name = GB_MOUNTMGR_PATH;
 				dk = GB_FILE_DEV_MOUNTMGR;
+			}
 			else if (!strcasecmp(nt_raw, GB_NSI_PATH) ||
 				 !strcasecmp(nt_raw, "\\??\\Nsi") ||
 				 !strcasecmp(nt_raw, "\\Global??\\Nsi") ||
@@ -3979,34 +4000,50 @@ static bool gb_dir_scan_filldir(struct dir_context *ctx, const char *name, int n
 	e->ctime = GB_EPOCH_DIFF_100NS;
 	e->atime = GB_EPOCH_DIFF_100NS;
 	e->mtime = GB_EPOCH_DIFF_100NS;
+	return true;
+}
 
-	if (sc->dir_path && strcmp(cname, ".") != 0 && strcmp(cname, "..") != 0) {
-		char *full = kmalloc(PATH_MAX, GFP_KERNEL);
+/*
+ * Populate per-entry metadata AFTER iterate_dir() releases the directory's
+ * i_rwsem. Calling kern_path() inside filldir self-deadlocks on btrfs/overlayfs
+ * because lookup_slow() acquires i_rwsem on the same directory inode.
+ */
+static void gb_dir_stat_entries(const char *dir_path, struct gb_dir_ent *entries,
+				size_t start, size_t end)
+{
+	char *full;
+	size_t i;
 
-		if (full) {
-			struct path ep;
+	if (!dir_path || !entries || start >= end)
+		return;
+	full = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!full)
+		return;
+	for (i = start; i < end; i++) {
+		struct gb_dir_ent *e = &entries[i];
+		struct path ep;
 
-			snprintf(full, PATH_MAX, "%s/%s", sc->dir_path, cname);
-			if (kern_path(full, LOOKUP_FOLLOW, &ep) == 0) {
-				struct inode *ei = d_inode(ep.dentry);
+		if (!e->name || strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0)
+			continue;
+		snprintf(full, PATH_MAX, "%s/%s", dir_path, e->name);
+		if (kern_path(full, LOOKUP_FOLLOW, &ep) == 0) {
+			struct inode *ei = d_inode(ep.dentry);
 
-				if (ei) {
-					gb_inode_times(ei, &e->ctime, &e->atime, &e->mtime);
-					e->ino = ei->i_ino;
-					if (S_ISDIR(ei->i_mode)) {
-						e->attrs = GB_FILE_ATTR_DIRECTORY;
-						e->size = 0;
-					} else {
-						e->attrs = GB_FILE_ATTR_NORMAL;
-						e->size = (u64)i_size_read(ei);
-					}
+			if (ei) {
+				gb_inode_times(ei, &e->ctime, &e->atime, &e->mtime);
+				e->ino = ei->i_ino;
+				if (S_ISDIR(ei->i_mode)) {
+					e->attrs = GB_FILE_ATTR_DIRECTORY;
+					e->size = 0;
+				} else {
+					e->attrs = GB_FILE_ATTR_NORMAL;
+					e->size = (u64)i_size_read(ei);
 				}
-				path_put(&ep);
 			}
-			kfree(full);
+			path_put(&ep);
 		}
 	}
-	return true;
+	kfree(full);
 }
 
 static size_t gb_dir_entry_fixed_size(u32 info_class)
@@ -4844,8 +4881,11 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 						break;
 				}
 				filp_close(dir, NULL);
+				gb_dir_stat_entries(primary, sc.entries, 0, sc.count);
 			}
 			if (secondary) {
+				size_t sec_start = sc.count;
+
 				dir = filp_open(secondary, O_RDONLY | O_DIRECTORY, 0);
 				if (!IS_ERR(dir)) {
 					sc.ctx.pos = 0;
@@ -4858,6 +4898,8 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 							break;
 					}
 					filp_close(dir, NULL);
+					gb_dir_stat_entries(secondary, sc.entries,
+							    sec_start, sc.count);
 				}
 			}
 			kfree(ov_dir);
@@ -5253,47 +5295,44 @@ static NTSTATUS gb_cmapi_reply_data(u64 out_ptr, u32 out_len, u32 hdr_cb_size,
 				    NTSTATUS inner_st, u32 data_bytes, u32 extra_u32,
 				    const void *payload, bool exact_info, u64 *out_info)
 {
+	static const u8 zpad[4] = { 0, 0, 0, 0 };
 	u8 __user *dest = u64_to_user_ptr(out_ptr);
 	u32 hdr[5];
-	u32 avail, min_hdr;
+	u32 hdr_sz, avail, total_info;
 
-	if (!out_ptr || out_len < 0x10U)
+	(void)exact_info;
+	hdr_sz = (hdr_cb_size >= (u32)sizeof(hdr)) ? hdr_cb_size : (u32)sizeof(hdr);
+	if (!out_ptr || out_len < (u32)sizeof(hdr))
 		return STATUS_INVALID_PARAMETER;
-	avail = out_len - 0x10U;
-	min_hdr = min_t(u32, out_len, (u32)sizeof(hdr));
+	avail = out_len - (u32)sizeof(hdr);
 
 	memset(hdr, 0, sizeof(hdr));
-	hdr[0] = hdr_cb_size ? hdr_cb_size : out_len;
+	hdr[0] = hdr_sz;
 	hdr[1] = (u32)inner_st;
 	hdr[2] = data_bytes;
 	hdr[3] = extra_u32;
 
 	if (!NT_SUCCESS(inner_st)) {
-		if (copy_to_user(dest, hdr, min_hdr))
+		if (copy_to_user(dest, hdr, sizeof(hdr)))
 			return STATUS_ACCESS_VIOLATION;
-		*out_info = min_hdr;
+		*out_info = sizeof(hdr);
 		return STATUS_SUCCESS;
 	}
 	if (data_bytes > avail) {
 		hdr[1] = (u32)STATUS_BUFFER_TOO_SMALL;
-		if (copy_to_user(dest, hdr, min_hdr))
+		if (copy_to_user(dest, hdr, sizeof(hdr)))
 			return STATUS_ACCESS_VIOLATION;
-		*out_info = min_hdr;
+		*out_info = sizeof(hdr);
 		return STATUS_SUCCESS;
 	}
-	if (!access_ok(dest, max_t(u32, exact_info ? (0x10U + data_bytes) : min_hdr,
-				   0x10U + data_bytes)) ||
-	    copy_to_user(dest, hdr, 0x10U))
+	total_info = (u32)sizeof(hdr) + data_bytes;
+	if (!access_ok(dest, total_info) || copy_to_user(dest, hdr, 0x10U))
 		return STATUS_ACCESS_VIOLATION;
 	if (data_bytes > 0 && payload && copy_to_user(dest + 0x10U, payload, data_bytes))
 		return STATUS_ACCESS_VIOLATION;
-	if (!exact_info && 0x10U + data_bytes < min_hdr) {
-		static const u8 zpad[4] = { 0, 0, 0, 0 };
-
-		if (copy_to_user(dest + 0x10U + data_bytes, zpad, min_hdr - (0x10U + data_bytes)))
-			return STATUS_ACCESS_VIOLATION;
-	}
-	*out_info = exact_info ? (0x10U + data_bytes) : max_t(u32, min_hdr, 0x10U + data_bytes);
+	if (copy_to_user(dest + 0x10U + data_bytes, zpad, sizeof(zpad)))
+		return STATUS_ACCESS_VIOLATION;
+	*out_info = total_info;
 	return STATUS_SUCCESS;
 }
 
@@ -5644,7 +5683,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		u32 flags_in, flen, out_hdr_sz;
 		u64 fptr;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -5688,7 +5727,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		WCHAR *list_w = NULL;
 		size_t list_bytes = 0;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -5724,11 +5763,10 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		kfree(inst_a);
 		if (!NT_SUCCESS(st))
 			return st;
-		/* Keep exact_info=true and hdr[0]=out_len when caller omits out_hdr_sz. */
 		st = gb_cmapi_reply_data(out_ptr, out_len,
-					 (out_hdr_sz >= 0x10U) ? out_hdr_sz : 0U,
+					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
 					 STATUS_SUCCESS, (u32)list_bytes, 0U, list_w,
-					 true, out_info);
+					 false, out_info);
 		kvfree(list_w);
 		return st;
 	}
@@ -5762,7 +5800,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		u8 *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -5785,7 +5823,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 			kfree(name_a);
 			return st;
 		}
-		cap = min_t(u32, out_len - 0x10U, 65536U);
+		cap = min_t(u32, (out_len > 0x14U) ? (out_len - 0x14U) : 0U, 65536U);
 		kbuf = cap ? kvmalloc(cap, GFP_KERNEL) : NULL;
 		if (cap && !kbuf) {
 			kfree(name_a);
@@ -5816,7 +5854,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		u8 *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -5839,7 +5877,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 			kfree(name_a);
 			return st;
 		}
-		cap = min_t(u32, out_len - 0x10U, 65536U);
+		cap = min_t(u32, (out_len > 0x14U) ? (out_len - 0x14U) : 0U, 65536U);
 		kbuf = cap ? kvmalloc(cap, GFP_KERNEL) : NULL;
 		if (cap && !kbuf) {
 			kfree(name_a);
@@ -5978,7 +6016,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		u8 *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -6002,7 +6040,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 			kfree(name_a);
 			return st;
 		}
-		cap = min_t(u32, out_len - 0x10U, 65536U);
+		cap = min_t(u32, (out_len > 0x14U) ? (out_len - 0x14U) : 0U, 65536U);
 		kbuf = cap ? kvmalloc(cap, GFP_KERNEL) : NULL;
 		if (cap && !kbuf) {
 			kfree(name_a);
@@ -6029,7 +6067,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		WCHAR *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -6053,7 +6091,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 			kfree(name_a);
 			return st;
 		}
-		cap = min_t(u32, out_len - 0x10U, 2048U);
+		cap = min_t(u32, (out_len > 0x14U) ? (out_len - 0x14U) : 0U, 2048U);
 		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
 		if (cap && !kbuf) {
 			kfree(name_a);
@@ -6085,7 +6123,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		WCHAR *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
 			return STATUS_ACCESS_VIOLATION;
@@ -6103,7 +6141,7 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 			kfree(link_a);
 			return st;
 		}
-		cap = min_t(u32, out_len - 0x10U, 2048U);
+		cap = min_t(u32, (out_len > 0x14U) ? (out_len - 0x14U) : 0U, 2048U);
 		kbuf = cap ? kmalloc(cap, GFP_KERNEL) : NULL;
 		if (cap && !kbuf) {
 			kfree(link_a);
@@ -7233,7 +7271,10 @@ int gb_file_init(void)
 	init.DefaultNonPagedPoolCharge = sizeof(struct gb_nt_file_object);
 
 	st = gb_ob_create_type(file_name, &init, &gb_file_procs, &gb_io_file_object_type);
-	return NT_SUCCESS(st) ? gb_afd_init() : -ENOMEM;
+	if (!NT_SUCCESS(st))
+		return -ENOMEM;
+	gb_host_register_builtin_fs_driver("Mup");
+	return gb_afd_init();
 }
 
 void gb_file_exit(void)
@@ -7243,5 +7284,6 @@ void gb_file_exit(void)
 	gb_condrv_stop();
 	gb_cmnotify_exit();
 	gb_afd_exit();
+	gb_host_unregister_builtin_driver("Mup");
 	gb_io_file_object_type = NULL;
 }

@@ -1486,20 +1486,8 @@ static void gb_cm_trace_audio_path(const WCHAR *path, size_t chars, const char *
 	for (i = 0; i < lim; i++)
 		abuf[i] = path[i] < 0x80U ? (char)tolower((unsigned char)path[i]) : '?';
 	abuf[lim] = '\0';
-	if (strstr(abuf, "services\\audioendpointbuilder"))
-		return;
-	if (!strstr(abuf, "mmdevices") && !strstr(abuf, "mmdevapi") &&
-	    !strstr(abuf, "drivers32") && !strstr(abuf, "mediaresources") &&
-	    !strstr(abuf, "currentversion\\audio") &&
-	    !strstr(abuf, "mediacategories") && !strstr(abuf, "mediaproperties") &&
-	    !strstr(abuf, "mediainterfaces") && !strstr(abuf, "mediasets") &&
-	    !strstr(abuf, "4d36e96c") && !strstr(abuf, "c166523c") &&
-	    !strstr(abuf, "gbaudio") && !strstr(abuf, "audioendpoint") &&
-	    !(strstr(abuf, "deviceclasses") &&
-	      (strstr(abuf, "6994ad04") || strstr(abuf, "65e8773e") ||
-	       strstr(abuf, "eb115ffc") || strstr(abuf, "dda54a40") ||
-	       strstr(abuf, "e6327cad") || strstr(abuf, "2eef81be") ||
-	       strstr(abuf, "6dc23320"))))
+	if (!strstr(abuf, "mmdevices\\audio") && !strstr(abuf, "deviceinstall") &&
+	    !strstr(abuf, "\\rpc\\") && !strstr(abuf, "ubpm"))
 		return;
 	if (atomic_inc_return(&audio_reg_logs) > 600)
 		return;
@@ -1636,7 +1624,7 @@ static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_c
 static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t chars,
 				      ACCESS_MASK desired_access, ULONG attributes, PHANDLE out)
 {
-	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
+	struct gb_cm_key *key = kzalloc(sizeof(*key), GFP_KERNEL);
 	PVOID obj = NULL;
 	size_t n = 0;
 	NTSTATUS st;
@@ -1675,7 +1663,7 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 					const u8 *class_data, u16 class_len, ULONG options,
 					PHANDLE out, ULONG *disposition)
 {
-	struct gb_cm_key *key = kmalloc(sizeof(*key), GFP_KERNEL);
+	struct gb_cm_key *key = kzalloc(sizeof(*key), GFP_KERNEL);
 	struct gb_cm_key *parent = kmalloc(sizeof(*parent), GFP_KERNEL);
 	PVOID obj = NULL;
 	size_t n, pn;
@@ -1881,8 +1869,11 @@ static NTSTATUS gb_cm_do_set_value(struct gb_cm_key *k, void *p)
 	else
 		st = gb_cmo_set_value(k->path, k->chars, c->name, c->chars, c->type, c->data,
 				      c->len, k->is_volatile);
-	if (unlikely(gb_trace_session) && !c->is_kernel_h)
-		gb_cm_trace_audio_path(k->path, k->chars, "sval", c->name, c->chars, c->type, st);
+	if (unlikely(gb_trace_session) && !c->is_kernel_h) {
+		gb_cm_trace_audio_path(k->path, k->chars, "sval", c->name, c->chars,
+				       (c->len == sizeof(u32) && c->data) ?
+				       *(const u32 *)c->data : c->type, st);
+	}
 	return st;
 }
 

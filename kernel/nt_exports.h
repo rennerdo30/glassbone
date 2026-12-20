@@ -142,6 +142,8 @@ NTSTATUS gb_pnp_open_user_class_key(bool is_iface_class, const char *guid_str,
 /* Zero-copy kernel GOP boot framebuffer UAPI helpers */
 void gb_nt_boot_fb_info(struct gb_fb_info *out);
 int  gb_nt_boot_fb_mmap(struct vm_area_struct *vma);
+void gb_nt_boot_fb_init(void);
+void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch);
 
 /* Reference the Linux struct file behind a kernel-mode GB_KHND_FILE handle. */
 struct file *gb_khandle_ref_file(HANDLE handle);

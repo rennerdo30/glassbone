@@ -85,15 +85,6 @@ pub(crate) struct View {
     pub nonzero_pixels: u64,
 }
 
-impl View {
-    fn same_metadata(self, other: Self) -> bool {
-        self == (Self {
-            nonzero_pixels: self.nonzero_pixels,
-            ..other
-        })
-    }
-}
-
 impl fmt::Display for View {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -124,11 +115,7 @@ pub(crate) struct Frames {
 
 impl Frames {
     pub fn observe(&mut self, events: &mut Events<'_>, view: View) -> Result<bool, String> {
-        if self
-            .current
-            .replace(view)
-            .is_some_and(|p| p.same_metadata(view))
-        {
+        if self.current.replace(view).is_some_and(|p| p == view) {
             return Ok(false);
         }
         events.record("window", format_args!("{view}"))?;
@@ -170,10 +157,7 @@ impl Frames {
             return Ok(false);
         };
         // A late callback must not undo a newer minimize, resize or occlusion.
-        if !self
-            .current
-            .is_some_and(|current| current.same_metadata(view))
-        {
+        if !self.current.is_some_and(|current| current == view) {
             return Ok(false);
         }
         events.record(
@@ -305,6 +289,47 @@ mod presenter_tests {
             f.previous.is_empty(),
             "disabled logging must not retain pixel copies"
         );
+    }
+
+    #[test]
+    fn nonzero_pixel_change_emits_window_before_frame() {
+        let mut bytes = Vec::new();
+        let mut events = Events::new(Some(&mut bytes), "windows");
+        let mut f = Frames::default();
+        let mut pixels = [0u8; 8];
+        pixels[0] = 1;
+        assert!(f.observe(&mut events, sample()).unwrap());
+        f.submit(&events, &pixels, 4);
+        assert!(f.complete(&mut events).unwrap());
+
+        let updated = View {
+            nonzero_pixels: 2,
+            ..sample()
+        };
+        assert!(f.observe(&mut events, updated).unwrap());
+        pixels[4] = 2;
+        f.submit(&events, &pixels, 4);
+        assert!(f.complete(&mut events).unwrap());
+
+        // An in-flight frame captured before a nonzero_pixels change must be dropped.
+        f.submit(&events, &pixels, 4);
+        let next = View {
+            nonzero_pixels: 1,
+            ..sample()
+        };
+        assert!(f.observe(&mut events, next).unwrap());
+        assert!(!f.complete(&mut events).unwrap());
+
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[2].contains(r#""event":"window""#));
+        assert!(lines[2].contains(r#""nonzero_pixels":2"#));
+        assert!(lines[3].contains(r#""event":"frame""#));
+        assert!(lines[3].contains(r#""nonzero_pixels":2"#));
+        assert!(lines[3].ends_with(r#""frames":2,"updates":1}"#));
+        assert!(lines[4].contains(r#""event":"window""#));
+        assert!(lines[4].contains(r#""nonzero_pixels":1"#));
     }
 
     #[test]

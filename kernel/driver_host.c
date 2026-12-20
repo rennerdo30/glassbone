@@ -1183,6 +1183,8 @@ NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_p
 	}
 	if (!drv) {
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		if (gb_host_is_builtin_driver(svc_name))
+			return (NTSTATUS)0xc000010eL; /* STATUS_IMAGE_ALREADY_LOADED */
 		pr_info("glassbone: ZwLoadDriver('%s'): not loaded\n", svc_name);
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
@@ -2031,6 +2033,124 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 
 /* ---------------- Driver Lifecycle ---------------- */
 
+/* Built-in Ring-0 drivers provided natively by glassbone.ko (e.g. AFD, Tcpip) */
+struct gb_builtin_driver {
+	struct list_head list;
+	char name[GLASSBONE_MAX_NAME];
+	PVOID ob_obj; /* permanent \Driver\<name> object in NT namespace */
+};
+static LIST_HEAD(gb_builtin_drivers);
+
+static int gb_host_register_builtin_driver_dir(const char *name, const char *dir_prefix)
+{
+	struct gb_builtin_driver *bd, *it;
+	WCHAR wpath[GLASSBONE_MAX_NAME + 24];
+	char apath[GLASSBONE_MAX_NAME + 24];
+	UNICODE_STRING ustr;
+	PVOID body = NULL;
+	NTSTATUS st;
+	unsigned long flags;
+	int n;
+
+	if (!name || !name[0])
+		return -EINVAL;
+	bd = kzalloc(sizeof(*bd), GFP_KERNEL);
+	if (!bd)
+		return -ENOMEM;
+	strscpy(bd->name, name, sizeof(bd->name));
+
+	/* Publish \Driver\<name> or \FileSystem\<name> in NT Object Manager. */
+	if (gb_ob_driver_type) {
+		snprintf(apath, sizeof(apath), "%s\\%s", dir_prefix, bd->name);
+		n = gb_ascii_to_utf16(apath, wpath, ARRAY_SIZE(wpath));
+		ustr.Buffer = wpath;
+		ustr.Length = (USHORT)(n * sizeof(WCHAR));
+		ustr.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+		st = gb_ob_create_object(gb_ob_driver_type, &ustr,
+					 GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE |
+					 GB_OBJ_PERMANENT, NULL, sizeof(DRIVER_OBJECT), &body);
+		if (NT_SUCCESS(st)) {
+			DRIVER_OBJECT *d = body;
+
+			d->Type = 4; /* IO_TYPE_DRIVER */
+			d->Size = sizeof(*d);
+			st = gb_ob_insert(body, 0, 0, &body, NULL);
+			if (NT_SUCCESS(st))
+				bd->ob_obj = body;
+		}
+	}
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(it, &gb_builtin_drivers, list) {
+		if (strcasecmp(it->name, name) == 0) {
+			spin_unlock_irqrestore(&gb_registry_lock, flags);
+			if (bd->ob_obj) {
+				gb_ob_unpublish_object(bd->ob_obj);
+				gb_ob_dereference(bd->ob_obj);
+			}
+			kfree(bd);
+			return 0;
+		}
+	}
+	list_add_tail(&bd->list, &gb_builtin_drivers);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return 0;
+}
+
+int gb_host_register_builtin_driver(const char *name)
+{
+	return gb_host_register_builtin_driver_dir(name, "\\Driver");
+}
+
+int gb_host_register_builtin_fs_driver(const char *name)
+{
+	return gb_host_register_builtin_driver_dir(name, "\\FileSystem");
+}
+
+void gb_host_unregister_builtin_driver(const char *name)
+{
+	struct gb_builtin_driver *it, *found = NULL;
+	unsigned long flags;
+
+	if (!name || !name[0])
+		return;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(it, &gb_builtin_drivers, list) {
+		if (strcasecmp(it->name, name) == 0) {
+			list_del(&it->list);
+			found = it;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	if (found) {
+		if (found->ob_obj) {
+			gb_ob_unpublish_object(found->ob_obj);
+			gb_ob_dereference(found->ob_obj);
+		}
+		kfree(found);
+	}
+}
+
+bool gb_host_is_builtin_driver(const char *name)
+{
+	struct gb_builtin_driver *it;
+	unsigned long flags;
+	bool found = false;
+
+	if (!name || !name[0])
+		return false;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(it, &gb_builtin_drivers, list) {
+		if (strcasecmp(it->name, name) == 0) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return found;
+}
+
 static struct gb_loaded_driver *find_driver_locked(const char *name)
 {
 	struct gb_loaded_driver *drv;
@@ -2159,7 +2279,7 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 
 	mutex_lock(&gb_host_lock);
 
-	if (find_driver_locked(name)) {
+	if (find_driver_locked(name) || gb_host_is_builtin_driver(name)) {
 		mutex_unlock(&gb_host_lock);
 		return -EEXIST;
 	}

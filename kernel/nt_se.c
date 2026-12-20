@@ -2173,6 +2173,134 @@ NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_c
 	return st;
 }
 
+NTSTATUS gb_se_capture_state_sd_kernel(const void *sd_ptr, struct gb_se_captured_sd **out)
+{
+	struct gb_sd_relative_u rel;
+	const void *owner_ptr = NULL, *dacl_ptr = NULL, *sacl_ptr = NULL;
+	struct gb_se_captured_sd *sd;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!sd_ptr || !out)
+		return STATUS_INVALID_PARAMETER;
+	*out = NULL;
+	if (copy_from_kernel_nofault(&rel, sd_ptr, sizeof(rel)))
+		return STATUS_ACCESS_VIOLATION;
+	if (rel.revision != SECURITY_DESCRIPTOR_REVISION)
+		return STATUS_REVISION_MISMATCH;
+	if (rel.control & SE_SELF_RELATIVE) {
+		if ((rel.owner && (rel.owner < sizeof(rel) || (rel.owner & 3))) ||
+		    (rel.dacl && (rel.dacl < sizeof(rel) || (rel.dacl & 3))) ||
+		    (rel.sacl && (rel.sacl < sizeof(rel) || (rel.sacl & 3))))
+			return STATUS_INVALID_PARAMETER;
+		if (rel.owner)
+			owner_ptr = (const u8 *)sd_ptr + rel.owner;
+		if (rel.dacl)
+			dacl_ptr = (const u8 *)sd_ptr + rel.dacl;
+		if (rel.sacl)
+			sacl_ptr = (const u8 *)sd_ptr + rel.sacl;
+	} else {
+		SECURITY_DESCRIPTOR abs_sd;
+
+		if (copy_from_kernel_nofault(&abs_sd, sd_ptr, sizeof(abs_sd)))
+			return STATUS_ACCESS_VIOLATION;
+		owner_ptr = abs_sd.Owner;
+		dacl_ptr = abs_sd.Dacl;
+		sacl_ptr = abs_sd.Sacl;
+	}
+
+	sd = kzalloc(sizeof(*sd), GFP_KERNEL_ACCOUNT);
+	if (!sd)
+		return STATUS_NO_MEMORY;
+	sd->present = (rel.control & SE_DACL_PRESENT) != 0;
+	sd->integrity = 0x2000;
+	sd->policy = 1;
+
+	if (owner_ptr) {
+		u8 sid_buf[68];
+		size_t sid_len;
+
+		if (copy_from_kernel_nofault(sid_buf, owner_ptr, 8)) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_err;
+		}
+		if (sid_buf[0] != 1U || sid_buf[1] > 15U) {
+			st = STATUS_INVALID_SID;
+			goto out_err;
+		}
+		sid_len = 8U + (size_t)sid_buf[1] * 4U;
+		if (sid_len > sizeof(sid_buf)) {
+			st = STATUS_INVALID_SID;
+			goto out_err;
+		}
+		if (copy_from_kernel_nofault(sid_buf, owner_ptr, sid_len)) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_err;
+		}
+		if (!gb_se_sid_from_buf(sid_buf, sid_len, &sd->owner)) {
+			st = STATUS_INVALID_SID;
+			goto out_err;
+		}
+		sd->has_owner = true;
+	}
+
+	if (sd->present && dacl_ptr) {
+		ACL acl_hdr;
+
+		if (copy_from_kernel_nofault(&acl_hdr, dacl_ptr, sizeof(acl_hdr))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_err;
+		}
+		if (acl_hdr.AclSize < sizeof(ACL) || acl_hdr.AclSize > 65536U) {
+			st = STATUS_INVALID_ACL;
+			goto out_err;
+		}
+		sd->dacl = kmalloc(acl_hdr.AclSize, GFP_KERNEL_ACCOUNT);
+		if (!sd->dacl) {
+			st = STATUS_NO_MEMORY;
+			goto out_err;
+		}
+		if (copy_from_kernel_nofault(sd->dacl, dacl_ptr, acl_hdr.AclSize)) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out_err;
+		}
+		sd->len = acl_hdr.AclSize;
+		st = gb_se_validate_state_acl(sd);
+		if (!NT_SUCCESS(st))
+			goto out_err;
+	}
+
+	if ((rel.control & 0x10) && sacl_ptr) {
+		ACL sacl_hdr;
+
+		if (!copy_from_kernel_nofault(&sacl_hdr, sacl_ptr, sizeof(sacl_hdr)) &&
+		    sacl_hdr.AclSize >= sizeof(ACL) && sacl_hdr.AclSize <= 4096U) {
+			u8 *sacl_buf = kmalloc(sacl_hdr.AclSize, GFP_KERNEL_ACCOUNT);
+
+			if (!sacl_buf) {
+				st = STATUS_NO_MEMORY;
+				goto out_err;
+			}
+			if (!copy_from_kernel_nofault(sacl_buf, sacl_ptr, sacl_hdr.AclSize)) {
+				NTSTATUS lst = gb_se_state_label(sd, sacl_buf, sacl_hdr.AclSize);
+
+				if (!NT_SUCCESS(lst) && lst != STATUS_NOT_SUPPORTED) {
+					kfree_sensitive(sacl_buf);
+					st = lst;
+					goto out_err;
+				}
+			}
+			kfree_sensitive(sacl_buf);
+		}
+	}
+
+	*out = sd;
+	return STATUS_SUCCESS;
+
+out_err:
+	gb_se_release_state_sd(sd);
+	return st;
+}
+
 /* Restricting SIDs must independently grant access. The regular evaluator
  * already handles the account and enabled or deny-only group memberships.
  * For WRITE_RESTRICTED tokens (NtFilterToken flag 0x8), restricting SIDs apply
@@ -6521,7 +6649,7 @@ u8 *gb_se_build_boot_dir_sd(enum gb_se_boot_dir_sd kind, u32 session_id, u32 *ou
 }
 
 /* Builds a self-relative default SD (Owner=SYSTEM, Group=SYSTEM, permissive DACL). */
-static u8 *gb_se_build_default_object_sd(u32 *out_len)
+u8 *gb_se_build_default_object_sd(u32 *out_len)
 {
 	static const struct gb_se_ace_spec dacl[] = {
 		{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_GENERIC_ALL,

@@ -14,6 +14,12 @@ Public repository: `https://github.com/rennerdo30/glassbone` (GPL-2.0-only).
    - If a real component seemingly cannot run, stop and ask the owner before writing any user-mode substitute.
    - **Existing violations are debt, not precedent.** Do not extend them; replace each with the real component when you work in that area: the DLL bridges in `gbexec` (`user32`, `gdi32`, `ws2_32`, `mswsock`, `iphlpapi`, `opengl32`, `dpapi`, `sspicli`), the in-process SCM and CSR ALPC ports, the `lsarpc` scaffold, and the activation-context builder that stands in for `csrss`/`sxssrv`.
 
+## Kernel & VM Debugging Discipline
+- **Two-Strike Offline Audit Gate:** Never run more than 2 consecutive Qorral VM debug runs for the same failure without stopping to audit all related kernel/UMD/WDK struct layouts, flags, and captured logs offline in one cohesive batch.
+- **Trace-Tool First:** Run `python3 scripts/gb_trace_tool.py summary|frames|diff <log>` on captured `gbexec --trace` logs instead of writing throwaway one-off log scrapers.
+- **Observability-Before-Boot:** Before booting a diagnostic VM, verify every boundary call on the suspect path emits compact single-line traces (gated on `TRACE_SYSCALLS` / `gb_trace_session`), and strip all temporary diagnostic traces before CI/commit.
+- **Event-Driven Readiness Over Blind Sleeps:** Wait on explicit readiness signals (log/event/window state) instead of fixed `sleep()` calls that race DWM/session startup.
+
 ## Public Repository Hygiene
 - Never commit private paths, local machine paths, credentials, or third-party proprietary binaries/ISOs.
 - Commit with the repo's public identity (`rennerdo30`), with no AI trailers.

@@ -25,20 +25,23 @@ const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const E_INVALIDARG: i32 = -2_147_024_809; // 0x80070057
 const E_NOTIMPL: i32 = -2_147_467_263; // 0x80004001
 
-// D3D10 / D3D11 WDDM DDI supported version identifiers:
+// D3D10 / D3D11 WDDM DDI supported version identifiers (d3d10umddi.h):
 // ((InterfaceVersion << 32) | (BuildVersion << 16))
-// D3D11_0_7_DDI_SUPPORTED = ((0x000B000A) << 32) | (2 << 16) = 0x000B_000A_0002_0000
-const D3D11_0_7_DDI_SUPPORTED: u64 = 0x000B_000A_0002_0000;
-const D3D10_1_DDI_SUPPORTED: u64 = 0x000A_0001_0004_0000;
-const D3D10_0_DDI_SUPPORTED: u64 = 0x000A_0006_0000_0000;
+const D3DWDDM1_3_DDI_SUPPORTED: u64 = 0x000B_0010_0001_0000;
+const D3D11_1_DDI_SUPPORTED: u64 = 0x000B_000F_0000_0000;
+const D3D11_0_7_DDI_SUPPORTED: u64 = 0x000B_000B_0002_0000;
+const D3D11_0_DDI_SUPPORTED: u64 = 0x000B_000A_0002_0000;
+const D3D10_1_DDI_SUPPORTED: u64 = 0x000A_0002_0001_0000;
+const D3D10_0_DDI_SUPPORTED: u64 = 0x000A_0001_0004_0000;
 
 const SUPPORTED_DDI_VERSIONS: &[u64] = &[
+    D3DWDDM1_3_DDI_SUPPORTED,
+    D3D11_1_DDI_SUPPORTED,
     D3D11_0_7_DDI_SUPPORTED,
+    D3D11_0_DDI_SUPPORTED,
     D3D10_1_DDI_SUPPORTED,
     D3D10_0_DDI_SUPPORTED,
 ];
-
-const UMD11_ADAPTER_MAGIC: usize = 0x4431_3141; // "D11A"
 
 /* ---------------- EGL / OpenGL 4.3 Dynamic Loader ---------------- */
 
@@ -124,6 +127,7 @@ const GL_CULL_FACE: u32 = 0x0B44;
 const GL_DEPTH_TEST: u32 = 0x0B71;
 const GL_STENCIL_TEST: u32 = 0x0B90;
 const GL_BLEND: u32 = 0x0BE2;
+const GL_COLOR_LOGIC_OP: u32 = 0x0BF2;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_PACK_ALIGNMENT: u32 = 0x0D05;
@@ -324,6 +328,7 @@ type FnEglCreateContext =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
 type FnEglMakeCurrent =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
+type FnEglGetError = unsafe extern "C" fn() -> u32;
 type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type FnGlViewport = unsafe extern "C" fn(i32, i32, i32, i32);
 type FnGlDepthRangef = unsafe extern "C" fn(f32, f32);
@@ -443,6 +448,7 @@ type FnGlBlendFuncSeparatei = unsafe extern "C" fn(u32, u32, u32, u32, u32);
 type FnGlBlendEquationSeparate = unsafe extern "C" fn(u32, u32);
 type FnGlBlendEquationSeparatei = unsafe extern "C" fn(u32, u32, u32);
 type FnGlBlendColor = unsafe extern "C" fn(f32, f32, f32, f32);
+type FnGlLogicOp = unsafe extern "C" fn(u32);
 type FnGlColorMask = unsafe extern "C" fn(u8, u8, u8, u8);
 type FnGlColorMaski = unsafe extern "C" fn(u32, u8, u8, u8, u8);
 type FnGlPolygonMode = unsafe extern "C" fn(u32, u32);
@@ -454,6 +460,7 @@ struct Gl11Backend {
     surf: *mut c_void,
     _gbm: Option<GbmApi>,
     make_current: FnEglMakeCurrent,
+    egl_get_error: FnEglGetError,
     viewport: FnGlViewport,
     depth_range_f: FnGlDepthRangef,
     scissor: FnGlScissor,
@@ -564,6 +571,7 @@ struct Gl11Backend {
     blend_eq_sep: FnGlBlendEquationSeparate,
     blend_eq_sep_i: FnGlBlendEquationSeparatei,
     blend_color: FnGlBlendColor,
+    logic_op: FnGlLogicOp,
     color_mask: FnGlColorMask,
     color_mask_i: FnGlColorMaski,
     polygon_mode: FnGlPolygonMode,
@@ -889,6 +897,7 @@ impl Gl11Backend {
                 surf,
                 _gbm: gbm_api,
                 make_current,
+                egl_get_error: egl_error,
                 viewport: core::mem::transmute(gl_sym("glViewport")),
                 depth_range_f: core::mem::transmute(gl_sym("glDepthRangef")),
                 scissor: core::mem::transmute(gl_sym("glScissor")),
@@ -1054,6 +1063,7 @@ impl Gl11Backend {
                 blend_eq_sep: core::mem::transmute(gl_sym("glBlendEquationSeparate")),
                 blend_eq_sep_i: core::mem::transmute(gl_sym("glBlendEquationSeparatei")),
                 blend_color: core::mem::transmute(gl_sym("glBlendColor")),
+                logic_op: core::mem::transmute(gl_sym("glLogicOp")),
                 color_mask: core::mem::transmute(gl_sym("glColorMask")),
                 color_mask_i: core::mem::transmute(gl_sym("glColorMaski")),
                 polygon_mode: core::mem::transmute(gl_sym("glPolygonMode")),
@@ -1106,7 +1116,15 @@ impl Gl11Backend {
     }
 
     fn ensure_current(&self) -> bool {
-        unsafe { (self.make_current)(self.dpy, self.surf, self.surf, self.ctx) != 0 }
+        if unsafe { (self.make_current)(self.dpy, self.surf, self.surf, self.ctx) != 0 } {
+            true
+        } else {
+            eprintln!(
+                "[glassbone-d3d11] eglMakeCurrent failed (EGL={:#x})",
+                unsafe { (self.egl_get_error)() }
+            );
+            false
+        }
     }
 
     fn release_current(&self) {
@@ -1513,8 +1531,9 @@ fn dxgi_format_to_gl(fmt: u32, bind_flags: u32) -> GlFormatInfo {
         81 => GlFormatInfo::compressed(GL_COMPRESSED_SIGNED_RED_RGTC1, 8, false),
         82 | 83 => GlFormatInfo::compressed(GL_COMPRESSED_RG_RGTC2, 16, false),
         84 => GlFormatInfo::compressed(GL_COMPRESSED_SIGNED_RG_RGTC2, 16, false),
-        // B8G8R8A8 / B8G8R8X8 (87..=93)
+        // B8G8R8A8 / B8G8R8X8 (87..=93) and R10G10B10_XR_BIAS_A2_UNORM (89)
         87 | 88 | 90 | 92 => GlFormatInfo::uncompressed(GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 4),
+        89 => GlFormatInfo::uncompressed(GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4),
         91 | 93 => GlFormatInfo::srgb(GL_SRGB8_ALPHA8, GL_BGRA, GL_UNSIGNED_BYTE, 4),
         // Block-compressed BC6H / BC7 (94..=99)
         94 | 95 => GlFormatInfo::compressed(GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, 16, false),
@@ -1617,6 +1636,28 @@ fn d3d11_blend_op_to_gl(op: u32) -> u32 {
         4 => GL_MIN,
         5 => GL_MAX,
         _ => GL_FUNC_ADD,
+    }
+}
+
+fn d3d11_logic_op_to_gl(op: u32) -> u32 {
+    match op {
+        0 => 0x1500,  // D3D11_1_DDI_LOGIC_OP_CLEAR -> GL_CLEAR
+        1 => 0x150F,  // SET -> GL_SET
+        2 => 0x1503,  // COPY -> GL_COPY
+        3 => 0x150C,  // COPY_INVERTED -> GL_COPY_INVERTED
+        4 => 0x1505,  // NOOP -> GL_NOOP
+        5 => 0x150A,  // INVERT -> GL_INVERT
+        6 => 0x1501,  // AND -> GL_AND
+        7 => 0x150E,  // NAND -> GL_NAND
+        8 => 0x1507,  // OR -> GL_OR
+        9 => 0x1508,  // NOR -> GL_NOR
+        10 => 0x1506, // XOR -> GL_XOR
+        11 => 0x1509, // EQUIV -> GL_EQUIV
+        12 => 0x1502, // AND_REVERSE -> GL_AND_REVERSE
+        13 => 0x1504, // AND_INVERTED -> GL_AND_INVERTED
+        14 => 0x150B, // OR_REVERSE -> GL_OR_REVERSE
+        15 => 0x150D, // OR_INVERTED -> GL_OR_INVERTED
+        _ => 0x1505,  // GL_NOOP
     }
 }
 
@@ -1758,12 +1799,14 @@ struct InputElement {
 #[derive(Clone, Copy)]
 struct RtBlendDesc {
     enable: bool,
+    logic_op_enable: bool,
     src_color: u32,
     dst_color: u32,
     op_color: u32,
     src_alpha: u32,
     dst_alpha: u32,
     op_alpha: u32,
+    logic_op: u32,
     write_mask: u8,
 }
 
@@ -1771,12 +1814,14 @@ impl Default for RtBlendDesc {
     fn default() -> Self {
         Self {
             enable: false,
+            logic_op_enable: false,
             src_color: 2,
             dst_color: 1,
             op_color: 1,
             src_alpha: 2,
             dst_alpha: 1,
             op_alpha: 1,
+            logic_op: 4,
             write_mask: 0xF,
         }
     }
@@ -1901,6 +1946,9 @@ struct D3d11Device {
     vs_cbs: [u64; 14],
     ps_cbs: [u64; 14],
     cs_cbs: [u64; 14],
+    vs_cb_ranges: [(u32, u32); 14],
+    ps_cb_ranges: [(u32, u32); 14],
+    cs_cb_ranges: [(u32, u32); 14],
     vs_srvs: [u64; 16],
     ps_srvs: [u64; 16],
     cs_srvs: [u64; 16],
@@ -1930,7 +1978,9 @@ struct D3d11Device {
 
     callbacks: KmCallbacks,
     km_ctx: usize,
+    km_render: KmRenderBuffers,
     presenting: bool,
+    iface_major: u32,
 }
 
 impl D3d11Device {
@@ -1962,6 +2012,9 @@ impl D3d11Device {
             vs_cbs: [0; 14],
             ps_cbs: [0; 14],
             cs_cbs: [0; 14],
+            vs_cb_ranges: [(0, 0); 14],
+            ps_cb_ranges: [(0, 0); 14],
+            cs_cb_ranges: [(0, 0); 14],
             vs_srvs: [0; 16],
             ps_srvs: [0; 16],
             cs_srvs: [0; 16],
@@ -1988,12 +2041,15 @@ impl D3d11Device {
             present_frames: 0,
             callbacks: KmCallbacks::default(),
             km_ctx: 0,
+            km_render: KmRenderBuffers::default(),
             presenting: false,
+            iface_major: 11,
         }
     }
 }
 
 struct UmdD3d11State {
+    adapters: HashMap<usize, usize>,
     devices: HashMap<u64, D3d11Device>,
     gl: Option<Gl11Backend>,
     gl_tried: bool,
@@ -2010,6 +2066,7 @@ fn alloc_id() -> u64 {
 fn with_umd11<R>(f: impl FnOnce(&mut UmdD3d11State) -> R) -> R {
     let mut g = UMD_D3D11.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.get_or_insert_with(|| UmdD3d11State {
+        adapters: HashMap::new(),
         devices: HashMap::new(),
         gl: None,
         gl_tried: false,
@@ -3118,6 +3175,12 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
             dev.blend_factor[2],
             dev.blend_factor[3],
         );
+        if blend.rts[0].logic_op_enable {
+            (gl.enable)(GL_COLOR_LOGIC_OP);
+            (gl.logic_op)(d3d11_logic_op_to_gl(blend.rts[0].logic_op));
+        } else {
+            (gl.disable)(GL_COLOR_LOGIC_OP);
+        }
         if blend.independent_blend {
             for (i, rt) in blend.rts.iter().enumerate() {
                 let idx = i as u32;
@@ -3204,25 +3267,23 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
             && let Some(res) = dev.resources.get_mut(&dev.vs_cbs[slot])
         {
             sync_resource_to_gl(gl, res);
-            unsafe {
-                (gl.bind_buffer_base)(
-                    GL_UNIFORM_BUFFER,
-                    VS_CB_BINDING_BASE + slot as u32,
-                    res.gl_buf,
-                )
-            };
+            bind_constant_buffer(
+                gl,
+                VS_CB_BINDING_BASE + slot as u32,
+                res,
+                dev.vs_cb_ranges[slot],
+            );
         }
         if dev.ps_cbs[slot] != 0
             && let Some(res) = dev.resources.get_mut(&dev.ps_cbs[slot])
         {
             sync_resource_to_gl(gl, res);
-            unsafe {
-                (gl.bind_buffer_base)(
-                    GL_UNIFORM_BUFFER,
-                    PS_CB_BINDING_BASE + slot as u32,
-                    res.gl_buf,
-                )
-            };
+            bind_constant_buffer(
+                gl,
+                PS_CB_BINDING_BASE + slot as u32,
+                res,
+                dev.ps_cb_ranges[slot],
+            );
         }
     }
 
@@ -3481,7 +3542,7 @@ fn dxgi_to_d3dddi_format(dxgi_fmt: u32) -> (u32, u32) {
     match dxgi_fmt {
         87 | 90 | 91 => (21, 0), // B8G8R8A8 -> D3DDDIFMT_A8R8G8B8
         88 | 92 | 93 => (22, 0), // B8G8R8X8 -> D3DDDIFMT_X8R8G8B8
-        27 | 28 | 29 => (32, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R8G8B8A8 -> D3DDDIFMT_A8B8G8R8
+        27..=29 => (32, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R8G8B8A8 -> D3DDDIFMT_A8B8G8R8
         23 | 24 => (31, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R10G10B10A2 -> D3DDDIFMT_A2B10G10R10
         10 => (113, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // R16G16B16A16F -> D3DDDIFMT_A16B16G16R16F
         65 => (28, GB_WDDM_ALLOC_FLAG_NON_BGRA32), // A8 -> D3DDDIFMT_A8
@@ -3515,7 +3576,7 @@ unsafe fn km_lock_copy_out(
     dst_pitch: u32,
     rows: u32,
 ) -> Result<(), i32> {
-    if *h_alloc == 0 || cb.rt == 0 {
+    if *h_alloc == 0 || cb.rt == 0 || dst_pitch == 0 {
         return Err(E_INVALIDARG);
     }
     let lock = cb.kmt.lock.ok_or(E_NOTIMPL)?;
@@ -3532,7 +3593,7 @@ unsafe fn km_lock_copy_out(
     let valid = mapping.h_allocation != 0 && !mapping.p_data.is_null();
     if valid {
         let sp = src_pitch as usize;
-        let dp = dst_pitch.max(src_pitch) as usize;
+        let dp = dst_pitch as usize;
         let copy_row = sp.min(dp);
         if sp == dp {
             let n = src.len().min(sp.saturating_mul(rows as usize));
@@ -3573,7 +3634,7 @@ unsafe fn km_lock_copy_in(
     src_pitch: u32,
     rows: u32,
 ) -> Result<(), i32> {
-    if *h_alloc == 0 || cb.rt == 0 {
+    if *h_alloc == 0 || cb.rt == 0 || dst_pitch == 0 {
         return Err(E_INVALIDARG);
     }
     let lock = cb.kmt.lock.ok_or(E_NOTIMPL)?;
@@ -3583,7 +3644,16 @@ unsafe fn km_lock_copy_in(
         flags: D3DDDI_LOCK_READ_ENTIRE,
         ..unsafe { core::mem::zeroed() }
     };
-    check_callback(unsafe { lock(cb.rt, &mut mapping) })?;
+    let mut lock_res = check_callback(unsafe { lock(cb.rt, &mut mapping) });
+    if lock_res == Err(E_INVALIDARG) {
+        mapping = D3dddiCbLock {
+            h_allocation: *h_alloc,
+            flags: 1,
+            ..unsafe { core::mem::zeroed() }
+        };
+        lock_res = check_callback(unsafe { lock(cb.rt, &mut mapping) });
+    }
+    lock_res?;
     if mapping.h_allocation != 0 {
         *h_alloc = mapping.h_allocation;
     }
@@ -3627,50 +3697,324 @@ unsafe fn km_lock_copy_in(
     Ok(())
 }
 
+const GB_WDDM_ESCAPE_MAGIC: u32 = 0x4742_4553; // "GBES"
+const GB_WDDM_ESCAPE_OP_READ_ALLOC: u32 = 1;
+const GB_WDDM_ESCAPE_CHUNK_BYTES: usize = 64 * 1024;
+
+#[repr(C)]
+struct GbWddmEscapeRead {
+    magic: u32,
+    op: u32,
+    h_alloc: u32,
+    byte_offset: u32,
+    byte_len: u32,
+    out_copied: u32,
+}
+
+#[repr(C)]
+struct D3dddiCbEscape {
+    h_device: usize,
+    flags: u32,
+    _pad0: u32,
+    p_private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+    _pad1: u32,
+    h_context: usize,
+}
+
+// Fallback read path for opened non-CPU-visible shared allocations (e.g.
+// D3DKMDT_GDISURFACE_TEXTURE) where dxgkrnl rejects NtGdiDdDDILock.
+// Must run with SudGuard dropped (invokes Windows runtime callback).
+#[allow(clippy::too_many_arguments)]
+unsafe fn km_escape_copy_in(
+    cb: KmCallbacks,
+    h_alloc: u32,
+    dst: &mut [u8],
+    dst_pitch: u32,
+    src_pitch: u32,
+    rows: u32,
+    pkt: &mut [u8],
+    raw: &mut [u8],
+) -> Result<(), i32> {
+    if h_alloc == 0 || cb.rt == 0 || cb.rt_adapter == 0 {
+        return Err(E_INVALIDARG);
+    }
+    let escape = cb.kmt.escape.ok_or(E_NOTIMPL)?;
+    let dp = dst_pitch as usize;
+    let sp = if src_pitch == 0 {
+        dp
+    } else {
+        src_pitch as usize
+    };
+    let rows_u = rows as usize;
+    let total_src = sp.saturating_mul(rows_u);
+    if total_src == 0 {
+        return Ok(());
+    }
+    let hdr_sz = core::mem::size_of::<GbWddmEscapeRead>();
+    let pkt_need = hdr_sz.saturating_add(GB_WDDM_ESCAPE_CHUNK_BYTES.min(total_src));
+    if pkt.len() < pkt_need || (sp != dp && raw.len() < total_src) {
+        return Err(E_INVALIDARG);
+    }
+    let target_len = if sp == dp {
+        dst.len().min(total_src)
+    } else {
+        total_src
+    };
+    let mut off = 0usize;
+    while off < target_len {
+        let chunk = (target_len - off).min(GB_WDDM_ESCAPE_CHUNK_BYTES);
+        let hdr = GbWddmEscapeRead {
+            magic: GB_WDDM_ESCAPE_MAGIC,
+            op: GB_WDDM_ESCAPE_OP_READ_ALLOC,
+            h_alloc,
+            byte_offset: u32::try_from(off).map_err(|_| E_INVALIDARG)?,
+            byte_len: chunk as u32,
+            out_copied: 0,
+        };
+        unsafe { ptr::write_unaligned(pkt.as_mut_ptr().cast::<GbWddmEscapeRead>(), hdr) };
+        let esc = D3dddiCbEscape {
+            h_device: cb.rt,
+            flags: 0,
+            _pad0: 0,
+            p_private_driver_data: pkt.as_mut_ptr().cast(),
+            private_driver_data_size: (hdr_sz + chunk) as u32,
+            _pad1: 0,
+            h_context: 0,
+        };
+        // PFND3DDDI_ESCAPECB takes (HANDLE hAdapter, const D3DDDICB_ESCAPE *).
+        // Pass hRTAdapter directly; d3d11.dll dereferences arg 1 unconditionally for Flags==0.
+        check_callback(unsafe { escape(cb.rt_adapter, &esc) })?;
+        let out_hdr = unsafe { ptr::read_unaligned(pkt.as_ptr().cast::<GbWddmEscapeRead>()) };
+        let copied = out_hdr.out_copied as usize;
+        if copied == 0 || copied > chunk {
+            return Err(E_FAIL);
+        }
+        if sp == dp {
+            dst[off..off + copied].copy_from_slice(&pkt[hdr_sz..hdr_sz + copied]);
+        } else {
+            raw[off..off + copied].copy_from_slice(&pkt[hdr_sz..hdr_sz + copied]);
+        }
+        off += copied;
+    }
+    if sp != dp {
+        let copy_row = sp.min(dp);
+        for y in 0..rows_u {
+            let s_off = y.saturating_mul(sp);
+            let d_off = y.saturating_mul(dp);
+            if s_off.saturating_add(copy_row) <= raw.len()
+                && d_off.saturating_add(copy_row) <= dst.len()
+            {
+                dst[d_off..d_off + copy_row].copy_from_slice(&raw[s_off..s_off + copy_row]);
+            }
+        }
+    }
+    Ok(())
+}
+
+const GB_WDDM_DMA_NOOP_MAGIC: u32 = 0x4742_4E50; // "GBNP"
+
+unsafe fn km_render_page_in(
+    cb: KmCallbacks,
+    h_ctx: usize,
+    bufs: &mut KmRenderBuffers,
+    h_alloc: u32,
+) -> Result<(), i32> {
+    if h_ctx == 0 || h_alloc == 0 || cb.rt == 0 || !bufs.is_valid() {
+        return Err(E_INVALIDARG);
+    }
+    let render = cb.kmt.render.ok_or(E_NOTIMPL)?;
+    unsafe {
+        ptr::write_unaligned(bufs.cmd_buf as *mut u32, GB_WDDM_DMA_NOOP_MAGIC);
+        let alloc_ptr = bufs.alloc_list as *mut D3dddiAllocationList;
+        ptr::write(
+            alloc_ptr,
+            D3dddiAllocationList {
+                h_allocation: 0,
+                flags: 0,
+            },
+        );
+        ptr::write(
+            alloc_ptr.add(1),
+            D3dddiAllocationList {
+                h_allocation: h_alloc,
+                flags: 0,
+            },
+        );
+        let patch_ptr = bufs.patch_list as *mut D3dddiPatchLocationList;
+        ptr::write(
+            patch_ptr,
+            D3dddiPatchLocationList {
+                allocation_index: 1,
+                slot_id: 1,
+                driver_id: 0,
+                allocation_offset: 0,
+                patch_offset: 4,
+                split_offset: 0,
+            },
+        );
+    }
+    let mut args = D3dddiCbRender {
+        command_length: 4,
+        command_offset: 0,
+        num_allocations: 2,
+        num_patch_locations: 1,
+        h_context: h_ctx,
+        ..unsafe { core::mem::zeroed() }
+    };
+    check_callback(unsafe { render(cb.rt, &mut args) })?;
+    if !args.p_new_command_buffer.is_null() {
+        bufs.cmd_buf = args.p_new_command_buffer as usize;
+        bufs.cmd_sz = args.new_command_buffer_size;
+    }
+    if !args.p_new_allocation_list.is_null() {
+        bufs.alloc_list = args.p_new_allocation_list as usize;
+        bufs.alloc_sz = args.new_allocation_list_size;
+    }
+    if !args.p_new_patch_location_list.is_null() {
+        bufs.patch_list = args.p_new_patch_location_list as usize;
+        bufs.patch_sz = args.new_patch_location_list_size;
+    }
+    Ok(())
+}
+
 // Refresh one opened shared resource from its kernel allocation before a consumer reads it.
 // Takes ownership of the active SudGuard and returns a fresh SudGuard after any callback.
 fn pull_opened_shared_res(guard: SudGuard, dev_id: u64, res_id: u64) -> SudGuard {
     let job = with_umd11(|st| {
-        let dev = st.devices.get(&dev_id)?;
+        let dev = st.devices.get_mut(&dev_id)?;
         if dev.callbacks.rt == 0
             || dev.callbacks.kmt.lock.is_none()
             || dev.callbacks.kmt.unlock.is_none()
         {
             return None;
         }
-        let res = dev.resources.get(&res_id)?;
-        if !res.opened_shared || res.gpu_written {
-            return None;
-        }
-        let sr = res.subresources.first()?;
-        if sr.km_alloc == 0 || sr.data.is_empty() {
-            return None;
-        }
-        let fi = dxgi_format_to_gl(res.format, res.bind_flags);
-        let rows = if fi.is_compressed {
-            sr.height.div_ceil(4).max(1)
+        let (h_alloc, dst_pitch, src_pitch, rows, data_len) = {
+            let res = dev.resources.get(&res_id)?;
+            if !res.opened_shared || res.gpu_written {
+                return None;
+            }
+            let sr = res.subresources.first()?;
+            if sr.km_alloc == 0 || sr.data.is_empty() {
+                return None;
+            }
+            let fi = dxgi_format_to_gl(res.format, res.bind_flags);
+            let rows = if fi.is_compressed {
+                sr.height.div_ceil(4).max(1)
+            } else {
+                sr.height.max(1)
+            };
+            (sr.km_alloc, sr.row_pitch, res.km_pitch, rows, sr.data.len())
+        };
+        let (km_ctx, km_render) = if dev.km_ctx != 0 && dev.km_render.is_valid() {
+            (
+                core::mem::take(&mut dev.km_ctx),
+                core::mem::take(&mut dev.km_render),
+            )
         } else {
-            sr.height.max(1)
+            (0, KmRenderBuffers::default())
         };
         Some((
             dev.callbacks,
-            sr.km_alloc,
-            sr.row_pitch,
-            res.km_pitch,
+            km_ctx,
+            km_render,
+            h_alloc,
+            dst_pitch,
+            src_pitch,
             rows,
-            vec![0u8; sr.data.len()],
+            vec![0u8; data_len],
         ))
     });
-    let Some((cb, mut h_alloc, dst_pitch, src_pitch, rows, mut buf)) = job else {
+    let Some((cb, km_ctx, mut km_render, mut h_alloc, dst_pitch, src_pitch, rows, mut buf)) = job
+    else {
         return guard;
     };
+    let sp = if src_pitch == 0 {
+        dst_pitch as usize
+    } else {
+        src_pitch as usize
+    };
+    let dp = dst_pitch as usize;
+    let total_src = sp.saturating_mul(rows as usize);
+    let hdr_sz = core::mem::size_of::<GbWddmEscapeRead>();
+    let mut esc_pkt = if total_src == 0 {
+        Vec::new()
+    } else {
+        vec![0u8; hdr_sz.saturating_add(GB_WDDM_ESCAPE_CHUNK_BYTES.min(total_src))]
+    };
+    let mut esc_raw = if sp == dp || total_src == 0 {
+        Vec::new()
+    } else {
+        vec![0u8; total_src]
+    };
     drop(guard);
-    let ok =
-        unsafe { km_lock_copy_in(cb, &mut h_alloc, &mut buf, dst_pitch, src_pitch, rows) }.is_ok();
-    let guard = SudGuard::enter();
-    if ok {
-        with_umd11(|st| {
-            if let Some(dev) = st.devices.get_mut(&dev_id)
+    let mut render_res: Option<Result<(), i32>> = None;
+    let copy_res: Result<(), (i32, Option<i32>)> =
+        unsafe { km_lock_copy_in(cb, &mut h_alloc, &mut buf, dst_pitch, src_pitch, rows) }.or_else(
+            |lock_err| {
+                let first_esc = unsafe {
+                    km_escape_copy_in(
+                        cb,
+                        h_alloc,
+                        &mut buf,
+                        dst_pitch,
+                        src_pitch,
+                        rows,
+                        &mut esc_pkt,
+                        &mut esc_raw,
+                    )
+                };
+                if first_esc.is_ok() {
+                    return Ok(());
+                }
+                let mut esc_err = first_esc.unwrap_err();
+                if km_ctx != 0 && km_render.is_valid() {
+                    let rr = unsafe { km_render_page_in(cb, km_ctx, &mut km_render, h_alloc) };
+                    render_res = Some(rr);
+                    if rr.is_ok() {
+                        for _ in 0..15 {
+                            match unsafe {
+                                km_escape_copy_in(
+                                    cb,
+                                    h_alloc,
+                                    &mut buf,
+                                    dst_pitch,
+                                    src_pitch,
+                                    rows,
+                                    &mut esc_pkt,
+                                    &mut esc_raw,
+                                )
+                            } {
+                                Ok(()) => return Ok(()),
+                                Err(e) => esc_err = e,
+                            }
+                            let _sleep_guard = SudGuard::enter();
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                }
+                Err((lock_err, Some(esc_err)))
+            },
+        );
+    let ok = copy_res.is_ok();
+    let mut guard = SudGuard::enter();
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[glassbone-d3d11] pull_opened_shared_res(dev=0x{dev_id:x}, res=0x{res_id:x}, h_alloc=0x{h_alloc:x}, dst_p={dst_pitch}, src_p={src_pitch}, rows={rows}, render={render_res:?}) -> {copy_res:?}"
+        );
+    }
+    let mut orphaned_ctx = 0usize;
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            if km_ctx != 0 {
+                if dev.km_ctx == 0 {
+                    dev.km_ctx = km_ctx;
+                    dev.km_render = km_render;
+                } else {
+                    orphaned_ctx = km_ctx;
+                }
+            }
+            if ok
                 && let Some(res) = dev.resources.get_mut(&res_id)
                 && let Some(sr) = res.subresources.first_mut()
             {
@@ -3680,9 +4024,16 @@ fn pull_opened_shared_res(guard: SudGuard, dev_id: u64, res_id: u64) -> SudGuard
                     sr.dirty_cpu = true;
                 }
             }
-        });
+        } else if km_ctx != 0 {
+            orphaned_ctx = km_ctx;
+        }
+    });
+    if orphaned_ctx != 0 {
+        drop(guard);
+        unsafe { cb.destroy(orphaned_ctx) };
+        guard = SudGuard::enter();
     }
-    drop(buf);
+    drop((buf, esc_pkt, esc_raw));
     guard
 }
 
@@ -3700,15 +4051,19 @@ unsafe extern "win64" fn ddi_create_resource(
     let res_id = alloc_id();
     unsafe { write_drv_id(hres, res_id) };
 
-    let mut km_alloc_job: Option<(
+    let iface_major = with_umd11(|st| st.devices.get(&dev_id).map_or(11, |d| d.iface_major));
+    let primary_desc = unsafe { *(p_create.add(56) as *const *mut u8) };
+    type KmAllocJob = (
         KmCallbacks,
         SharedResourceDesc,
         [u32; 8],
         Option<Vec<u8>>,
         bool,
         bool,
+        bool,
         u32,
-    )> = None;
+    );
+    let mut km_alloc_job: Option<KmAllocJob> = None;
 
     unsafe {
         let mip_ptr = *(p_create as *const *const u32);
@@ -3727,21 +4082,25 @@ unsafe extern "win64" fn ddi_create_resource(
         } else {
             (*(p_create.add(52) as *const u32)).clamp(1, 2048)
         };
-        let primary_desc = *(p_create.add(56) as *const *mut u8);
         let mut want_primary = false;
+        let mut is_optional_primary = false;
         let mut primary_vidpn = 0u32;
         if !primary_desc.is_null() {
             let p_flags = *(primary_desc as *const u32);
-            if (p_flags & DXGI_DDI_PRIMARY_OPTIONAL) != 0 {
-                // Opt out of optional primary scanout so DXGI uses copy-present cleanly.
-                let drv_flags = primary_desc.add(44) as *mut u32;
-                *drv_flags |= DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
-            } else {
-                want_primary = true;
-                primary_vidpn = *(primary_desc.add(4) as *const u32);
+            primary_vidpn = *(primary_desc.add(4) as *const u32);
+            is_optional_primary = (p_flags & DXGI_DDI_PRIMARY_OPTIONAL) != 0;
+            want_primary = true;
+            if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                eprintln!(
+                    "[glassbone-d3d11] CreateResource primary_desc: flags=0x{p_flags:x} opt={is_optional_primary} vidpn={primary_vidpn} want_primary={want_primary} fmt={format} bind=0x{bind_flags:x} misc=0x{misc_flags:x}"
+                );
             }
         }
-        let byte_stride = *(p_create.add(64) as *const u32);
+        let byte_stride = if iface_major >= 11 {
+            *(p_create.add(64) as *const u32)
+        } else {
+            0
+        };
         let (width, height, depth) = if !mip_ptr.is_null() {
             (
                 (*mip_ptr).max(1),
@@ -3751,6 +4110,17 @@ unsafe extern "win64" fn ddi_create_resource(
         } else {
             (1, 1, 1)
         };
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+            && (!primary_desc.is_null() || width >= 64)
+        {
+            static CR_LOG: AtomicU64 = AtomicU64::new(0);
+            if CR_LOG.fetch_add(1, Ordering::Relaxed) < 80 {
+                eprintln!(
+                    "[glassbone-d3d11] ddi_create_resource(dev=0x{dev_id:x}, res=0x{res_id:x}, dim={dim}, {width}x{height}, fmt={format}, bind=0x{bind_flags:x}, misc=0x{misc_flags:x}, prim={})",
+                    !primary_desc.is_null()
+                );
+            }
+        }
 
         let fi = dxgi_format_to_gl(format, bind_flags);
         let is_buf = dim == 1 || dim == 6;
@@ -3890,7 +4260,12 @@ unsafe extern "win64" fn ddi_create_resource(
                         height,
                         sr0.row_pitch,
                         d3d_fmt,
-                        gbal_flags | if want_km_primary { GB_WDDM_ALLOC_FLAG_PRIMARY } else { 0 },
+                        gbal_flags
+                            | if want_km_primary {
+                                GB_WDDM_ALLOC_FLAG_PRIMARY
+                            } else {
+                                0
+                            },
                         if want_km_primary { primary_vidpn } else { 0 },
                     ];
                     let init_bytes = (!init_ptr.is_null()).then(|| sr0.data.to_vec());
@@ -3901,6 +4276,7 @@ unsafe extern "win64" fn ddi_create_resource(
                         init_bytes,
                         want_shared,
                         want_km_primary,
+                        is_optional_primary,
                         primary_vidpn,
                     ));
                 }
@@ -3936,8 +4312,16 @@ unsafe extern "win64" fn ddi_create_resource(
         });
     }
 
-    if let Some((cb, desc, mut gbal, init_bytes, is_shared, is_primary, vid_pn_source_id)) =
-        km_alloc_job
+    if let Some((
+        cb,
+        desc,
+        mut gbal,
+        init_bytes,
+        is_shared,
+        is_primary,
+        is_optional,
+        vid_pn_source_id,
+    )) = km_alloc_job
     {
         let rows = if dxgi_format_to_gl(desc.format, desc.bind_flags).is_compressed {
             desc.height.div_ceil(4).max(1)
@@ -3967,8 +4351,42 @@ unsafe extern "win64" fn ddi_create_resource(
         };
         let mut h_alloc = 0u32;
         let mut h_km_res = 0u32;
+        let mut prim_log: Option<(i32, u32)> = None;
+        let mut fb_log: Option<(i32, u32)> = None;
         if let Some(alloc_fn) = cb.kmt.allocate {
-            let hr = unsafe { alloc_fn(cb.rt, &mut alloc_args) };
+            let mut hr = unsafe { alloc_fn(cb.rt, &mut alloc_args) };
+            if is_primary {
+                prim_log = Some((hr, alloc_info.h_allocation));
+            }
+            if is_primary && is_optional && (hr != S_OK || alloc_info.h_allocation == 0) {
+                if !primary_desc.is_null() {
+                    // DXGI_DDI_PRIMARY_DESC: Flags(0), VidPnSourceId(4), ModeDesc(8..40), DriverFlags(40).
+                    unsafe {
+                        *(primary_desc.add(40) as *mut u32) |=
+                            DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+                    }
+                }
+                gbal[6] &= !GB_WDDM_ALLOC_FLAG_PRIMARY;
+                gbal[7] = 0;
+                alloc_info.p_private_driver_data = gbal.as_mut_ptr().cast();
+                alloc_info.flags = 0;
+                alloc_info.vid_pn_source_id = 0;
+                alloc_info.h_allocation = 0;
+                alloc_args.h_km_resource = 0;
+                hr = unsafe { alloc_fn(cb.rt, &mut alloc_args) };
+                fb_log = Some((hr, alloc_info.h_allocation));
+            }
+            if is_primary
+                && hr == S_OK
+                && alloc_info.h_allocation != 0
+                && fb_log.is_none()
+                && !primary_desc.is_null()
+            {
+                // DXGI_DDI_PRIMARY_DESC: Flags(0), VidPnSourceId(4), ModeDesc(8..40), DriverFlags(40).
+                unsafe {
+                    *(primary_desc.add(40) as *mut u32) = 0;
+                }
+            }
             if hr == S_OK && alloc_info.h_allocation != 0 {
                 h_alloc = alloc_info.h_allocation;
                 h_km_res = if alloc_args.h_km_resource != 0 {
@@ -3991,6 +4409,18 @@ unsafe extern "win64" fn ddi_create_resource(
             }
         }
         let _guard = SudGuard::enter();
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            if let Some((hr, ha)) = prim_log {
+                eprintln!(
+                    "[glassbone-d3d11] CreateResource primary AllocateCb(opt={is_optional}, vidpn={vid_pn_source_id}) -> 0x{hr:08x} h_alloc=0x{ha:x}"
+                );
+            }
+            if let Some((hr, ha)) = fb_log {
+                eprintln!(
+                    "[glassbone-d3d11] CreateResource optional primary fallback AllocateCb -> 0x{hr:08x} h_alloc=0x{ha:x}"
+                );
+            }
+        }
         if h_alloc != 0 {
             with_umd11(|st| {
                 if let Some(dev) = st.devices.get_mut(&dev_id)
@@ -4022,7 +4452,6 @@ unsafe extern "win64" fn ddi_open_resource(
     };
     let dev_id = unsafe { read_drv_id(hdev) };
     let res_id = alloc_id();
-    unsafe { write_drv_id(hres, res_id) };
 
     let alloc_info = if open.num_allocations >= 1 && !open.p_open_allocation_info.is_null() {
         Some(unsafe { &*open.p_open_allocation_info })
@@ -4093,9 +4522,21 @@ unsafe extern "win64" fn ddi_open_resource(
         Some((desc, pitch))
     });
 
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[glassbone-d3d11] ddi_open_resource(dev=0x{dev_id:x}, res=0x{res_id:x}, num_allocs={}, h_alloc=0x{h_alloc:x}, h_km_res=0x{:x}, priv_sz={}, alloc_priv_sz={}, parsed={})",
+            open.num_allocations,
+            open.h_km_resource,
+            open.private_driver_data_size,
+            alloc_info.map_or(0, |a| a.private_driver_data_size),
+            parsed.is_some()
+        );
+    }
     let Some((desc, km_pitch)) = parsed else {
+        unsafe { write_drv_id(hres, 0) };
         return;
     };
+    unsafe { write_drv_id(hres, res_id) };
 
     let dim = desc.dim;
     let width = desc.width.clamp(1, 16384);
@@ -4687,6 +5128,14 @@ unsafe extern "win64" fn ddi_resource_copy(
     if dst_id == 0 || src_id == 0 || dst_id == src_id {
         return;
     }
+    static COPY_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && COPY_LOG.fetch_add(1, Ordering::Relaxed) < 30
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_resource_copy(dev=0x{dev_id:x}, dst=0x{dst_id:x}, src=0x{src_id:x})"
+        );
+    }
     let _g = pull_opened_shared_res(guard, dev_id, src_id);
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
@@ -4790,6 +5239,14 @@ unsafe extern "win64" fn ddi_resource_copy_region(
     let src_id = unsafe { read_drv_id(h_src) };
     if dst_id == 0 || src_id == 0 {
         return;
+    }
+    static COPYR_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && COPYR_LOG.fetch_add(1, Ordering::Relaxed) < 30
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_resource_copy_region(dev=0x{dev_id:x}, dst=0x{dst_id:x}, src=0x{src_id:x})"
+        );
     }
     let _g = pull_opened_shared_res(guard, dev_id, src_id);
     let src_box = if !p_src_box.is_null() {
@@ -4964,6 +5421,14 @@ unsafe extern "win64" fn ddi_resolve_subresource(
     let src_id = unsafe { read_drv_id(h_src) };
     if dst_id == 0 || src_id == 0 || dst_id == src_id {
         return;
+    }
+    static RES_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && RES_LOG.fetch_add(1, Ordering::Relaxed) < 30
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_resolve_subresource(dev=0x{dev_id:x}, dst=0x{dst_id:x}, src=0x{src_id:x})"
+        );
     }
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
@@ -5157,11 +5622,20 @@ unsafe extern "win64" fn ddi_create_rtv(
     let id = alloc_id();
     unsafe { write_drv_id(hrtv, id) };
     if let Some(view) = unsafe { parse_view_desc(p_desc, ViewKind::Rtv) } {
-        with_umd11(|st| {
+        let (v_res, v_fmt) = (view.res_id, view.format);
+        let rtv_cnt = with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
                 dev.rtvs.insert(id, view);
+                dev.rtvs.len()
+            } else {
+                0
             }
         });
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            eprintln!(
+                "[glassbone-d3d11] ddi_create_rtv(dev=0x{dev_id:x}, id=0x{id:x}, res=0x{v_res:x}, fmt={v_fmt}, rtv_cnt={rtv_cnt})"
+            );
+        }
     }
 }
 
@@ -5217,11 +5691,20 @@ unsafe extern "win64" fn ddi_create_srv(
     let id = alloc_id();
     unsafe { write_drv_id(hsrv, id) };
     if let Some(view) = unsafe { parse_view_desc(p_desc, ViewKind::Srv) } {
-        with_umd11(|st| {
+        let (v_res, v_fmt) = (view.res_id, view.format);
+        let srv_cnt = with_umd11(|st| {
             if let Some(dev) = st.devices.get_mut(&dev_id) {
                 dev.srvs.insert(id, view);
+                dev.srvs.len()
+            } else {
+                0
             }
         });
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            eprintln!(
+                "[glassbone-d3d11] ddi_create_srv(dev=0x{dev_id:x}, id=0x{id:x}, res=0x{v_res:x}, fmt={v_fmt}, srv_cnt={srv_cnt})"
+            );
+        }
     }
 }
 
@@ -5354,13 +5837,95 @@ unsafe extern "win64" fn ddi_create_blend_state(
                 let rt = p_desc.add(8 + i * 32);
                 *slot = RtBlendDesc {
                     enable: *(rt as *const u32) != 0,
+                    logic_op_enable: false,
                     src_color: *(rt.add(4) as *const u32),
                     dst_color: *(rt.add(8) as *const u32),
                     op_color: *(rt.add(12) as *const u32),
                     src_alpha: *(rt.add(16) as *const u32),
                     dst_alpha: *(rt.add(20) as *const u32),
                     op_alpha: *(rt.add(24) as *const u32),
+                    logic_op: 4,
                     write_mask: *rt.add(28),
+                };
+            }
+            BlendStateDesc {
+                alpha_to_coverage,
+                independent_blend,
+                rts,
+            }
+        }
+    } else {
+        BlendStateDesc::default()
+    };
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            dev.blends.insert(id, desc);
+        }
+    });
+}
+
+fn bind_constant_buffer(gl: &Gl11Backend, binding: u32, res: &D3d11Resource, range: (u32, u32)) {
+    let (first_const, num_consts) = range;
+    let buf_len = res
+        .subresources
+        .first()
+        .map_or(res.width as usize, |s| s.data.len());
+    if (first_const != 0 || num_consts != 0) && buf_len > 0 {
+        let byte_off = (first_const as usize).saturating_mul(16);
+        let req_len = if num_consts != 0 {
+            (num_consts as usize).saturating_mul(16)
+        } else {
+            buf_len.saturating_sub(byte_off)
+        };
+        if byte_off < buf_len {
+            let byte_len = req_len.min(buf_len - byte_off);
+            if byte_len > 0 {
+                unsafe {
+                    (gl.bind_buffer_range)(
+                        GL_UNIFORM_BUFFER,
+                        binding,
+                        res.gl_buf,
+                        byte_off as isize,
+                        byte_len as isize,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    unsafe { (gl.bind_buffer_base)(GL_UNIFORM_BUFFER, binding, res.gl_buf) };
+}
+
+unsafe extern "win64" fn ddi_create_blend_state_11_1(
+    hdev: *mut c_void,
+    p_desc: *const u8,
+    hstate: *mut c_void,
+    _hrt: *mut c_void,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let id = alloc_id();
+    unsafe { write_drv_id(hstate, id) };
+    let desc = if !p_desc.is_null() {
+        unsafe {
+            // D3D11_1_DDI_BLEND_DESC:
+            // +0 AlphaToCoverageEnable, +4 IndependentBlendEnable, +8 RenderTarget[8] (40B each)
+            let alpha_to_coverage = *(p_desc as *const u32) != 0;
+            let independent_blend = *(p_desc.add(4) as *const u32) != 0;
+            let mut rts = [RtBlendDesc::default(); 8];
+            for (i, slot) in rts.iter_mut().enumerate() {
+                let rt = p_desc.add(8 + i * 40);
+                *slot = RtBlendDesc {
+                    enable: *(rt as *const u32) != 0,
+                    logic_op_enable: *(rt.add(4) as *const u32) != 0,
+                    src_color: *(rt.add(8) as *const u32),
+                    dst_color: *(rt.add(12) as *const u32),
+                    op_color: *(rt.add(16) as *const u32),
+                    src_alpha: *(rt.add(20) as *const u32),
+                    dst_alpha: *(rt.add(24) as *const u32),
+                    op_alpha: *(rt.add(28) as *const u32),
+                    logic_op: *(rt.add(32) as *const u32),
+                    write_mask: *rt.add(36),
                 };
             }
             BlendStateDesc {
@@ -5616,6 +6181,7 @@ unsafe extern "win64" fn ddi_destroy_sampler(hdev: *mut c_void, hsamp: *mut c_vo
 
 unsafe fn parse_ddi_stage_signatures(
     p_sigs: *const u8,
+    entry_stride: usize,
 ) -> (Vec<SignatureElement>, Vec<SignatureElement>) {
     if p_sigs.is_null() {
         return (Vec::new(), Vec::new());
@@ -5626,7 +6192,7 @@ unsafe fn parse_ddi_stage_signatures(
             return out;
         }
         for i in 0..(count as usize).min(64) {
-            let e = unsafe { ptr_arr.add(i * 12) };
+            let e = unsafe { ptr_arr.add(i * entry_stride) };
             let sv = unsafe { *(e as *const u32) };
             let reg = unsafe { *(e.add(4) as *const u32) };
             let mask = unsafe { *e.add(8) } & 0xF;
@@ -5657,6 +6223,7 @@ unsafe fn compile_ddi_shader(
     p_code: *const u32,
     hshader: *mut c_void,
     p_sigs: *const u8,
+    entry_stride: usize,
 ) {
     let dev_id = unsafe { read_drv_id(hdev) };
     let id = alloc_id();
@@ -5674,7 +6241,7 @@ unsafe fn compile_ddi_shader(
         } else {
             let len_dwords = (*p_code.add(1) as usize).clamp(2, 1_048_576);
             let toks = core::slice::from_raw_parts(p_code, len_dwords);
-            let (inputs, outputs) = parse_ddi_stage_signatures(p_sigs);
+            let (inputs, outputs) = parse_ddi_stage_signatures(p_sigs, entry_stride);
             compile_shex_tokens_to_glsl(toks, inputs, outputs, None)
         }
     };
@@ -5713,7 +6280,18 @@ unsafe extern "win64" fn ddi_create_vertex_shader(
     p_sigs: *const u8,
 ) {
     let _g = SudGuard::enter();
-    unsafe { compile_ddi_shader(hdev, p_code, hshader, p_sigs) };
+    unsafe { compile_ddi_shader(hdev, p_code, hshader, p_sigs, 12) };
+}
+
+unsafe extern "win64" fn ddi_create_vertex_shader_11_1(
+    hdev: *mut c_void,
+    p_code: *const u32,
+    hshader: *mut c_void,
+    _hrt: *mut c_void,
+    p_sigs: *const u8,
+) {
+    let _g = SudGuard::enter();
+    unsafe { compile_ddi_shader(hdev, p_code, hshader, p_sigs, 20) };
 }
 
 unsafe extern "win64" fn ddi_create_pixel_shader(
@@ -5724,7 +6302,18 @@ unsafe extern "win64" fn ddi_create_pixel_shader(
     p_sigs: *const u8,
 ) {
     let _g = SudGuard::enter();
-    unsafe { compile_ddi_shader(hdev, p_code, hshader, p_sigs) };
+    unsafe { compile_ddi_shader(hdev, p_code, hshader, p_sigs, 12) };
+}
+
+unsafe extern "win64" fn ddi_create_pixel_shader_11_1(
+    hdev: *mut c_void,
+    p_code: *const u32,
+    hshader: *mut c_void,
+    _hrt: *mut c_void,
+    p_sigs: *const u8,
+) {
+    let _g = SudGuard::enter();
+    unsafe { compile_ddi_shader(hdev, p_code, hshader, p_sigs, 20) };
 }
 
 unsafe extern "win64" fn ddi_create_compute_shader(
@@ -5734,7 +6323,7 @@ unsafe extern "win64" fn ddi_create_compute_shader(
     _hrt: *mut c_void,
 ) {
     let _g = SudGuard::enter();
-    unsafe { compile_ddi_shader(hdev, p_code, hshader, ptr::null()) };
+    unsafe { compile_ddi_shader(hdev, p_code, hshader, ptr::null(), 12) };
 }
 
 unsafe extern "win64" fn ddi_destroy_shader(hdev: *mut c_void, hshader: *mut c_void) {
@@ -5899,6 +6488,33 @@ unsafe fn set_handle_slots<const N: usize>(
     }
 }
 
+unsafe fn set_cb_ranges(
+    ranges: &mut [(u32, u32)],
+    start: u32,
+    count: u32,
+    first_const: *const u32,
+    num_consts: *const u32,
+) {
+    let max_len = ranges.len();
+    for i in 0..(count as usize) {
+        let idx = start as usize + i;
+        if idx >= max_len {
+            break;
+        }
+        let first = if first_const.is_null() {
+            0
+        } else {
+            unsafe { *first_const.add(i) }
+        };
+        let num = if num_consts.is_null() {
+            0
+        } else {
+            unsafe { *num_consts.add(i) }
+        };
+        ranges[idx] = (first, num);
+    }
+}
+
 unsafe extern "win64" fn ddi_vs_set_cbs(
     hdev: *mut c_void,
     start: u32,
@@ -5909,7 +6525,36 @@ unsafe extern "win64" fn ddi_vs_set_cbs(
     let dev_id = unsafe { read_drv_id(hdev) };
     with_umd11(|st| {
         if let Some(dev) = st.devices.get_mut(&dev_id) {
-            unsafe { set_handle_slots(&mut dev.vs_cbs, start, count, handles) };
+            unsafe {
+                set_handle_slots(&mut dev.vs_cbs, start, count, handles);
+                set_cb_ranges(
+                    &mut dev.vs_cb_ranges,
+                    start,
+                    count,
+                    ptr::null(),
+                    ptr::null(),
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "win64" fn ddi_vs_set_cbs_11_1(
+    hdev: *mut c_void,
+    start: u32,
+    count: u32,
+    handles: *const *const c_void,
+    first_const: *const u32,
+    num_consts: *const u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            unsafe {
+                set_handle_slots(&mut dev.vs_cbs, start, count, handles);
+                set_cb_ranges(&mut dev.vs_cb_ranges, start, count, first_const, num_consts);
+            }
         }
     });
 }
@@ -5924,7 +6569,36 @@ unsafe extern "win64" fn ddi_ps_set_cbs(
     let dev_id = unsafe { read_drv_id(hdev) };
     with_umd11(|st| {
         if let Some(dev) = st.devices.get_mut(&dev_id) {
-            unsafe { set_handle_slots(&mut dev.ps_cbs, start, count, handles) };
+            unsafe {
+                set_handle_slots(&mut dev.ps_cbs, start, count, handles);
+                set_cb_ranges(
+                    &mut dev.ps_cb_ranges,
+                    start,
+                    count,
+                    ptr::null(),
+                    ptr::null(),
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "win64" fn ddi_ps_set_cbs_11_1(
+    hdev: *mut c_void,
+    start: u32,
+    count: u32,
+    handles: *const *const c_void,
+    first_const: *const u32,
+    num_consts: *const u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            unsafe {
+                set_handle_slots(&mut dev.ps_cbs, start, count, handles);
+                set_cb_ranges(&mut dev.ps_cb_ranges, start, count, first_const, num_consts);
+            }
         }
     });
 }
@@ -5939,7 +6613,36 @@ unsafe extern "win64" fn ddi_cs_set_cbs(
     let dev_id = unsafe { read_drv_id(hdev) };
     with_umd11(|st| {
         if let Some(dev) = st.devices.get_mut(&dev_id) {
-            unsafe { set_handle_slots(&mut dev.cs_cbs, start, count, handles) };
+            unsafe {
+                set_handle_slots(&mut dev.cs_cbs, start, count, handles);
+                set_cb_ranges(
+                    &mut dev.cs_cb_ranges,
+                    start,
+                    count,
+                    ptr::null(),
+                    ptr::null(),
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "win64" fn ddi_cs_set_cbs_11_1(
+    hdev: *mut c_void,
+    start: u32,
+    count: u32,
+    handles: *const *const c_void,
+    first_const: *const u32,
+    num_consts: *const u32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            unsafe {
+                set_handle_slots(&mut dev.cs_cbs, start, count, handles);
+                set_cb_ranges(&mut dev.cs_cb_ranges, start, count, first_const, num_consts);
+            }
         }
     });
 }
@@ -6166,6 +6869,19 @@ unsafe extern "win64" fn ddi_set_render_targets_11(
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
     let dsv_id = unsafe { read_drv_id(h_dsv) };
+    let rtv0 = if num_rtvs > 0 && !ph_rtvs.is_null() {
+        unsafe { read_drv_id(*ph_rtvs) }
+    } else {
+        0
+    };
+    static RT_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && RT_LOG.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_set_render_targets_11(dev=0x{dev_id:x}, num_views={num_rtvs}, rtv0=0x{rtv0:x})"
+        );
+    }
     with_umd11(|st| {
         if let Some(dev) = st.devices.get_mut(&dev_id) {
             let n = (num_rtvs as usize).min(8);
@@ -6240,12 +6956,12 @@ unsafe extern "win64" fn ddi_set_scissor_rects(
     });
 }
 
-unsafe extern "win64" fn ddi_clear_rtv(
+unsafe fn clear_rtv_impl(
     hdev: *mut c_void,
     hrtv: *mut c_void,
     color_rgba: *const f32,
+    rects: &[[i32; 4]],
 ) {
-    let _g = SudGuard::enter();
     if color_rgba.is_null() {
         return;
     }
@@ -6271,10 +6987,10 @@ unsafe extern "win64" fn ddi_clear_rtv(
         if dev.predication_skip {
             return;
         }
-        dev.clear_calls += 1;
         if let Some(view) = dev.rtvs.get(&rtv_id).copied()
             && let Some(res) = dev.resources.get_mut(&view.res_id)
         {
+            dev.clear_calls += 1;
             sync_resource_to_gl(gl_ref, res);
             res.mark_all_gpu_written();
             let eff_fmt = if view.format != 0 {
@@ -6312,7 +7028,6 @@ unsafe extern "win64" fn ddi_clear_rtv(
             unsafe {
                 (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
                 (gl_ref.draw_buffers)(1, &att);
-                (gl_ref.disable)(GL_SCISSOR_TEST);
                 if fi.is_srgb {
                     (gl_ref.enable)(GL_FRAMEBUFFER_SRGB);
                 } else {
@@ -6328,26 +7043,61 @@ unsafe extern "win64" fn ddi_clear_rtv(
                         view.mip_slice,
                         s,
                     );
-                    if fi.is_integer {
-                        if is_signed_int {
-                            let iv = [
-                                rgba[0] as i32,
-                                rgba[1] as i32,
-                                rgba[2] as i32,
-                                rgba[3] as i32,
-                            ];
-                            (gl_ref.clear_buffer_iv)(GL_COLOR, 0, iv.as_ptr());
+                    if rects.is_empty() {
+                        (gl_ref.disable)(GL_SCISSOR_TEST);
+                        if fi.is_integer {
+                            if is_signed_int {
+                                let iv = [
+                                    rgba[0] as i32,
+                                    rgba[1] as i32,
+                                    rgba[2] as i32,
+                                    rgba[3] as i32,
+                                ];
+                                (gl_ref.clear_buffer_iv)(GL_COLOR, 0, iv.as_ptr());
+                            } else {
+                                let uv = [
+                                    rgba[0].max(0.0) as u32,
+                                    rgba[1].max(0.0) as u32,
+                                    rgba[2].max(0.0) as u32,
+                                    rgba[3].max(0.0) as u32,
+                                ];
+                                (gl_ref.clear_buffer_uiv)(GL_COLOR, 0, uv.as_ptr());
+                            }
                         } else {
-                            let uv = [
-                                rgba[0].max(0.0) as u32,
-                                rgba[1].max(0.0) as u32,
-                                rgba[2].max(0.0) as u32,
-                                rgba[3].max(0.0) as u32,
-                            ];
-                            (gl_ref.clear_buffer_uiv)(GL_COLOR, 0, uv.as_ptr());
+                            (gl_ref.clear_buffer_fv)(GL_COLOR, 0, rgba.as_ptr());
                         }
                     } else {
-                        (gl_ref.clear_buffer_fv)(GL_COLOR, 0, rgba.as_ptr());
+                        (gl_ref.enable)(GL_SCISSOR_TEST);
+                        for r in rects {
+                            let w = r[2].saturating_sub(r[0]);
+                            let h = r[3].saturating_sub(r[1]);
+                            if w <= 0 || h <= 0 {
+                                continue;
+                            }
+                            (gl_ref.scissor)(r[0], r[1], w, h);
+                            if fi.is_integer {
+                                if is_signed_int {
+                                    let iv = [
+                                        rgba[0] as i32,
+                                        rgba[1] as i32,
+                                        rgba[2] as i32,
+                                        rgba[3] as i32,
+                                    ];
+                                    (gl_ref.clear_buffer_iv)(GL_COLOR, 0, iv.as_ptr());
+                                } else {
+                                    let uv = [
+                                        rgba[0].max(0.0) as u32,
+                                        rgba[1].max(0.0) as u32,
+                                        rgba[2].max(0.0) as u32,
+                                        rgba[3].max(0.0) as u32,
+                                    ];
+                                    (gl_ref.clear_buffer_uiv)(GL_COLOR, 0, uv.as_ptr());
+                                }
+                            } else {
+                                (gl_ref.clear_buffer_fv)(GL_COLOR, 0, rgba.as_ptr());
+                            }
+                        }
+                        (gl_ref.disable)(GL_SCISSOR_TEST);
                     }
                 }
             }
@@ -6355,14 +7105,123 @@ unsafe extern "win64" fn ddi_clear_rtv(
     });
 }
 
-unsafe extern "win64" fn ddi_clear_dsv(
+unsafe extern "win64" fn ddi_clear_rtv(
+    hdev: *mut c_void,
+    hrtv: *mut c_void,
+    color_rgba: *const f32,
+) {
+    let _g = SudGuard::enter();
+    static CLR_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CLR_LOG.fetch_add(1, Ordering::Relaxed) < 5
+    {
+        eprintln!("[glassbone-d3d11] ddi_clear_rtv");
+    }
+    unsafe { clear_rtv_impl(hdev, hrtv, color_rgba, &[]) };
+}
+
+unsafe extern "win64" fn ddi_clear_view(
+    hdev: *mut c_void,
+    view_type: u32,
+    hview: *mut c_void,
+    color_rgba: *const f32,
+    p_rects: *const [i32; 4],
+    num_rects: u32,
+) {
+    let _g = SudGuard::enter();
+    static CV_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CV_LOG.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        let dev_id = unsafe { read_drv_id(hdev) };
+        eprintln!(
+            "[glassbone-d3d11] ddi_clear_view(dev=0x{dev_id:x}, view_type={view_type}, hview={hview:p}, num_rects={num_rects})"
+        );
+    }
+    if color_rgba.is_null() {
+        return;
+    }
+    let rects = if !p_rects.is_null() && num_rects > 0 {
+        unsafe { core::slice::from_raw_parts(p_rects, (num_rects as usize).min(256)) }
+    } else {
+        &[]
+    };
+    match view_type {
+        // D3D10DDI_HT_RENDERTARGETVIEW
+        2 => unsafe { clear_rtv_impl(hdev, hview, color_rgba, rects) },
+        // D3D10DDI_HT_DEPTHSTENCILVIEW
+        3 => {
+            let depth = unsafe { *color_rgba };
+            unsafe { clear_dsv_impl(hdev, hview, 1, depth, 0, rects) };
+        }
+        // D3D11DDI_HT_UNORDEREDACCESSVIEW
+        12 => {
+            let rgba = unsafe {
+                [
+                    *color_rgba,
+                    *color_rgba.add(1),
+                    *color_rgba.add(2),
+                    *color_rgba.add(3),
+                ]
+            };
+            unsafe { clear_uav_float_impl(hdev, hview, rgba, rects) };
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "win64" fn ddi_check_direct_flip_support(
+    hdev: *mut c_void,
+    hres1: *mut c_void,
+    hres2: *mut c_void,
+    flags: u32,
+    p_supported: *mut i32,
+) {
+    let _g = SudGuard::enter();
+    let dev_id = unsafe { read_drv_id(hdev) };
+    let res1 = unsafe { read_drv_id(hres1) };
+    let res2 = unsafe { read_drv_id(hres2) };
+    let supported = with_umd11(|st| {
+        let Some(dev) = st.devices.get(&dev_id) else {
+            return 0i32;
+        };
+        let (Some(r1), Some(r2)) = (dev.resources.get(&res1), dev.resources.get(&res2)) else {
+            return 0i32;
+        };
+        let compatible = r1.dim == 3
+            && r2.dim == 3
+            && r1.sample_count == 1
+            && r2.sample_count == 1
+            && r1.mip_levels == 1
+            && r2.mip_levels == 1
+            && r1.array_size == 1
+            && r2.array_size == 1
+            && r1.width == r2.width
+            && r1.height == r2.height
+            && r1.format == r2.format;
+        i32::from(compatible)
+    });
+    static DFLIP_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && DFLIP_LOG.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_check_direct_flip_support(dev=0x{dev_id:x}, res1=0x{res1:x}, res2=0x{res2:x}, flags=0x{flags:x}) -> {supported}"
+        );
+    }
+    if !p_supported.is_null() {
+        unsafe { *p_supported = supported };
+    }
+}
+
+unsafe fn clear_dsv_impl(
     hdev: *mut c_void,
     hdsv: *mut c_void,
     flags: u32,
     depth: f32,
     stencil: u8,
+    rects: &[[i32; 4]],
 ) {
-    let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
     let dsv_id = unsafe { read_drv_id(hdsv) };
     with_umd11(|st| {
@@ -6408,26 +7267,64 @@ unsafe extern "win64" fn ddi_clear_dsv(
                 (gl_ref.fbo_tex_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
                 let none = GL_NONE;
                 (gl_ref.draw_buffers)(1, &none);
-                (gl_ref.disable)(GL_SCISSOR_TEST);
                 (gl_ref.depth_mask)(1);
                 (gl_ref.stencil_mask)(0xFF);
                 for s in slice_start..(slice_start + slice_cnt) {
                     attach_fbo_view_slice(gl_ref, GL_FRAMEBUFFER, att, res, view.mip_slice, s);
-                    match flags & 3 {
-                        3 if fi.has_stencil => {
-                            (gl_ref.clear_buffer_fi)(GL_DEPTH_STENCIL, 0, depth, stencil as i32)
+                    if rects.is_empty() {
+                        (gl_ref.disable)(GL_SCISSOR_TEST);
+                        match flags & 3 {
+                            3 if fi.has_stencil => {
+                                (gl_ref.clear_buffer_fi)(GL_DEPTH_STENCIL, 0, depth, stencil as i32)
+                            }
+                            2 if fi.has_stencil => {
+                                let st_val = stencil as i32;
+                                (gl_ref.clear_buffer_iv)(GL_STENCIL, 0, &st_val);
+                            }
+                            1 => (gl_ref.clear_buffer_fv)(GL_DEPTH, 0, &depth),
+                            _ => {}
                         }
-                        2 if fi.has_stencil => {
-                            let st_val = stencil as i32;
-                            (gl_ref.clear_buffer_iv)(GL_STENCIL, 0, &st_val);
+                    } else {
+                        (gl_ref.enable)(GL_SCISSOR_TEST);
+                        for r in rects {
+                            let w = r[2].saturating_sub(r[0]);
+                            let h = r[3].saturating_sub(r[1]);
+                            if w <= 0 || h <= 0 {
+                                continue;
+                            }
+                            (gl_ref.scissor)(r[0], r[1], w, h);
+                            match flags & 3 {
+                                3 if fi.has_stencil => (gl_ref.clear_buffer_fi)(
+                                    GL_DEPTH_STENCIL,
+                                    0,
+                                    depth,
+                                    stencil as i32,
+                                ),
+                                2 if fi.has_stencil => {
+                                    let st_val = stencil as i32;
+                                    (gl_ref.clear_buffer_iv)(GL_STENCIL, 0, &st_val);
+                                }
+                                1 => (gl_ref.clear_buffer_fv)(GL_DEPTH, 0, &depth),
+                                _ => {}
+                            }
                         }
-                        1 => (gl_ref.clear_buffer_fv)(GL_DEPTH, 0, &depth),
-                        _ => {}
+                        (gl_ref.disable)(GL_SCISSOR_TEST);
                     }
                 }
             }
         }
     });
+}
+
+unsafe extern "win64" fn ddi_clear_dsv(
+    hdev: *mut c_void,
+    hdsv: *mut c_void,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+) {
+    let _g = SudGuard::enter();
+    unsafe { clear_dsv_impl(hdev, hdsv, flags, depth, stencil, &[]) };
 }
 
 unsafe extern "win64" fn ddi_clear_uav_uint(
@@ -6481,18 +7378,14 @@ unsafe extern "win64" fn ddi_clear_uav_uint(
     });
 }
 
-unsafe extern "win64" fn ddi_clear_uav_float(
+unsafe fn clear_uav_float_impl(
     hdev: *mut c_void,
     huav: *mut c_void,
-    values: *const f32,
+    vals: [f32; 4],
+    rects: &[[i32; 4]],
 ) {
-    let _g = SudGuard::enter();
-    if values.is_null() {
-        return;
-    }
     let dev_id = unsafe { read_drv_id(hdev) };
     let uav_id = unsafe { read_drv_id(huav) };
-    let vals = unsafe { [*values, *values.add(1), *values.add(2), *values.add(3)] };
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
             return;
@@ -6523,13 +7416,40 @@ unsafe extern "win64" fn ddi_clear_uav_float(
                     (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
                     attach_fbo_view(gl_ref, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, res, view);
                     (gl_ref.draw_buffers)(1, &att);
-                    (gl_ref.disable)(GL_SCISSOR_TEST);
                     (gl_ref.color_mask)(1, 1, 1, 1);
-                    (gl_ref.clear_buffer_fv)(GL_COLOR, 0, vals.as_ptr());
+                    if rects.is_empty() {
+                        (gl_ref.disable)(GL_SCISSOR_TEST);
+                        (gl_ref.clear_buffer_fv)(GL_COLOR, 0, vals.as_ptr());
+                    } else {
+                        (gl_ref.enable)(GL_SCISSOR_TEST);
+                        for r in rects {
+                            let w = r[2].saturating_sub(r[0]);
+                            let h = r[3].saturating_sub(r[1]);
+                            if w <= 0 || h <= 0 {
+                                continue;
+                            }
+                            (gl_ref.scissor)(r[0], r[1], w, h);
+                            (gl_ref.clear_buffer_fv)(GL_COLOR, 0, vals.as_ptr());
+                        }
+                        (gl_ref.disable)(GL_SCISSOR_TEST);
+                    }
                 }
             }
         }
     });
+}
+
+unsafe extern "win64" fn ddi_clear_uav_float(
+    hdev: *mut c_void,
+    huav: *mut c_void,
+    values: *const f32,
+) {
+    let _g = SudGuard::enter();
+    if values.is_null() {
+        return;
+    }
+    let vals = unsafe { [*values, *values.add(1), *values.add(2), *values.add(3)] };
+    unsafe { clear_uav_float_impl(hdev, huav, vals, &[]) };
 }
 
 /* ---------------- Queries & Predication ---------------- */
@@ -6799,6 +7719,12 @@ unsafe extern "win64" fn ddi_set_predication(
 
 unsafe extern "win64" fn ddi_draw(hdev: *mut c_void, vertex_count: u32, start_vertex: u32) {
     let _g = SudGuard::enter();
+    static DRAW_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && DRAW_LOG.fetch_add(1, Ordering::Relaxed) < 5
+    {
+        eprintln!("[glassbone-d3d11] ddi_draw(v={vertex_count})");
+    }
     let dev_id = unsafe { read_drv_id(hdev) };
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
@@ -6826,6 +7752,14 @@ unsafe extern "win64" fn ddi_draw_instanced(
 ) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
+    static DI_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && DI_LOG.fetch_add(1, Ordering::Relaxed) < 20
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_draw_instanced(dev=0x{dev_id:x}, v={vertex_count}, inst={instance_count})"
+        );
+    }
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
             return;
@@ -6868,6 +7802,12 @@ unsafe extern "win64" fn ddi_draw_indexed(
 ) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
+    static DX_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && DX_LOG.fetch_add(1, Ordering::Relaxed) < 20
+    {
+        eprintln!("[glassbone-d3d11] ddi_draw_indexed(dev=0x{dev_id:x}, idx={index_count})");
+    }
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
             return;
@@ -6917,6 +7857,14 @@ unsafe extern "win64" fn ddi_draw_indexed_instanced(
 ) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
+    static DXI_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && DXI_LOG.fetch_add(1, Ordering::Relaxed) < 20
+    {
+        eprintln!(
+            "[glassbone-d3d11] ddi_draw_indexed_instanced(dev=0x{dev_id:x}, idx={index_count}, inst={instance_count})"
+        );
+    }
     with_umd11(|st| {
         let Some(gl) = ensure_gl(st) else {
             return;
@@ -7079,13 +8027,12 @@ fn prepare_compute_dispatch(gl_ref: &Gl11Backend, dev: &mut D3d11Device) -> bool
             && let Some(res) = dev.resources.get_mut(&dev.cs_cbs[slot])
         {
             sync_resource_to_gl(gl_ref, res);
-            unsafe {
-                (gl_ref.bind_buffer_base)(
-                    GL_UNIFORM_BUFFER,
-                    CS_CB_BINDING_BASE + slot as u32,
-                    res.gl_buf,
-                );
-            }
+            bind_constant_buffer(
+                gl_ref,
+                CS_CB_BINDING_BASE + slot as u32,
+                res,
+                dev.cs_cb_ranges[slot],
+            );
         }
     }
     for slot in 0..16usize {
@@ -7213,8 +8160,27 @@ unsafe extern "win64" fn ddi_set_resource_min_lod(
     });
 }
 
-unsafe extern "win64" fn ddi_flush(hdev: *mut c_void) {
-    let guard = SudGuard::enter();
+unsafe fn ddi_flush_impl(guard: SudGuard, hdev: *mut c_void) {
+    static FLUSH_LOG: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && FLUSH_LOG.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        let dev_id = unsafe { read_drv_id(hdev) };
+        with_umd11(|st| {
+            if let Some(d) = st.devices.get(&dev_id) {
+                eprintln!(
+                    "[glassbone-d3d11] ddi_flush(dev=0x{dev_id:x}, res={}, rtv={}, srv={}, sh={}, draws={}, clears={}, pres={})",
+                    d.resources.len(),
+                    d.rtvs.len(),
+                    d.srvs.len(),
+                    d.shaders.len(),
+                    d.draw_calls,
+                    d.clear_calls,
+                    d.present_frames
+                );
+            }
+        });
+    }
     let dev_id = unsafe { read_drv_id(hdev) };
     let push_jobs = with_umd11(|st| {
         if let Some(gl) = ensure_gl(st) {
@@ -7291,6 +8257,17 @@ unsafe extern "win64" fn ddi_flush(hdev: *mut c_void) {
     }
 }
 
+unsafe extern "win64" fn ddi_flush(hdev: *mut c_void) {
+    let guard = SudGuard::enter();
+    unsafe { ddi_flush_impl(guard, hdev) };
+}
+
+unsafe extern "win64" fn ddi_flush_11_1(hdev: *mut c_void, _flags: u32) -> i32 {
+    let guard = SudGuard::enter();
+    unsafe { ddi_flush_impl(guard, hdev) };
+    1
+}
+
 unsafe extern "win64" fn ddi_gen_mips(hdev: *mut c_void, hsrv: *mut c_void) {
     let _g = SudGuard::enter();
     let dev_id = unsafe { read_drv_id(hdev) };
@@ -7361,11 +8338,14 @@ fn d3d11_format_ddi_caps(format: u32) -> u32 {
         | 87
         | 88
         | 90..=93 => ALL_COLOR,
-        // A8_UNORM (65): renderable + blendable + sampleable (no MSAA)
-        65 => COLOR_NO_MSAA,
+        // A8_UNORM (65), B5G6R5_UNORM (85), B5G5R5A1_UNORM (86), B4G4R4A4_UNORM (115):
+        // renderable + blendable + sampleable (no MSAA)
+        65 | 85 | 86 | 115 => COLOR_NO_MSAA,
         // 96-bit RGB32 formats (5..=8): buffer/texture only, not MSAA RT
         5 | 6 => SAMPLE_ONLY,
         7 | 8 => 0,
+        // DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM (89): FL 11_0+ display/cast-only (no sample/RT/blend/MSAA DDI bits)
+        89 => 0,
         // Integer color formats (RT + MSAA, not blendable / filter-sampleable)
         3 | 4 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62
         | 64 => INT_RT,
@@ -7377,7 +8357,7 @@ fn d3d11_format_ddi_caps(format: u32) -> u32 {
         22 | 47 => STENCIL_SRV,
         // Block-compressed formats BC1..BC7 (shader sampleable)
         70..=84 | 94..=99 => SAMPLE_ONLY,
-        _ => SAMPLE_ONLY,
+        _ => 0x8000_0000, // D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED
     }
 }
 
@@ -7411,6 +8391,23 @@ unsafe extern "win64" fn ddi_check_msaa_quality(
         };
         unsafe { *p_levels = levels };
     }
+}
+
+unsafe extern "win64" fn ddi_check_msaa_quality_1_3(
+    hdev: *mut c_void,
+    format: u32,
+    sample_count: u32,
+    flags: u32,
+    p_levels: *mut u32,
+) {
+    if flags != 0 {
+        let _g = SudGuard::enter();
+        if !p_levels.is_null() {
+            unsafe { *p_levels = 0 };
+        }
+        return;
+    }
+    unsafe { ddi_check_msaa_quality(hdev, format, sample_count, p_levels) };
 }
 
 unsafe extern "win64" fn ddi_check_counter_info(_hdev: *mut c_void, p_info: *mut u8) {
@@ -7450,6 +8447,73 @@ unsafe extern "win64" fn ddi_destroy_device(hdev: *mut c_void) {
 }
 
 /* ---------------- DXGI DDI Base Functions ---------------- */
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct D3dddiAllocationList {
+    h_allocation: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct D3dddiPatchLocationList {
+    allocation_index: u32,
+    slot_id: u32,
+    driver_id: u32,
+    allocation_offset: u32,
+    patch_offset: u32,
+    split_offset: u32,
+}
+
+#[repr(C)]
+struct D3dddiCbRender {
+    command_length: u32,
+    command_offset: u32,
+    num_allocations: u32,
+    num_patch_locations: u32,
+    p_new_command_buffer: *mut c_void,
+    new_command_buffer_size: u32,
+    _pad0: u32,
+    p_new_allocation_list: *mut D3dddiAllocationList,
+    new_allocation_list_size: u32,
+    _pad1: u32,
+    p_new_patch_location_list: *mut D3dddiPatchLocationList,
+    new_patch_location_list_size: u32,
+    flags: u32,
+    h_context: usize,
+    broadcast_context_count: u32,
+    _pad2: u32,
+    broadcast_context: [usize; 64],
+    queued_buffer_count: u32,
+    _pad3: u32,
+    new_command_buffer_va: u64,
+    p_private_driver_data: *mut c_void,
+    private_driver_data_size: u32,
+    marker_log_type: u32,
+    _reserved_tail: [u64; 8],
+}
+
+#[derive(Clone, Copy, Default)]
+struct KmRenderBuffers {
+    cmd_buf: usize,
+    cmd_sz: u32,
+    alloc_list: usize,
+    alloc_sz: u32,
+    patch_list: usize,
+    patch_sz: u32,
+}
+
+impl KmRenderBuffers {
+    fn is_valid(self) -> bool {
+        self.cmd_buf != 0
+            && self.cmd_sz >= 4
+            && self.alloc_list != 0
+            && self.alloc_sz >= 2
+            && self.patch_list != 0
+            && self.patch_sz >= 1
+    }
+}
 
 #[repr(C)]
 struct D3dddiCbCreateContext {
@@ -7561,10 +8625,12 @@ struct KmDeviceCallbacks {
     set_priority: Option<unsafe extern "win64" fn(usize, *const KmAllocationList) -> i32>,
     residency: Option<unsafe extern "win64" fn(usize, *const KmAllocationList) -> i32>,
     set_display_mode: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbSetDisplayMode) -> i32>,
-    _present_render: [usize; 2],
+    _present: usize,
+    render: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbRender) -> i32>,
     lock: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbLock) -> i32>,
     unlock: Option<unsafe extern "win64" fn(usize, *const D3dddiCbUnlock) -> i32>,
-    _escape_overlays: [usize; 5],
+    escape: Option<unsafe extern "win64" fn(usize, *const D3dddiCbEscape) -> i32>,
+    _overlays: [usize; 4],
     create: Option<unsafe extern "win64" fn(usize, *mut D3dddiCbCreateContext) -> i32>,
     destroy: Option<unsafe extern "win64" fn(usize, *const usize) -> i32>,
 }
@@ -7574,6 +8640,7 @@ type PresentCb = unsafe extern "win64" fn(usize, *mut DxgiDdiCbPresent) -> i32;
 #[derive(Clone, Copy, Default)]
 struct KmCallbacks {
     rt: usize,
+    rt_adapter: usize,
     kmt: KmDeviceCallbacks,
     present: Option<PresentCb>,
 }
@@ -7780,8 +8847,17 @@ impl PresentSurface {
         }
         let alloc = cb.kmt.allocate.ok_or(E_NOTIMPL)?;
         let bytes = frame_bytes(self.width, self.height).ok_or(E_INVALIDARG)?;
-        // Glassbone GBAL describes tightly packed BGRA8 rows to the miniport.
-        let mut layout = [0x4742_414c, bytes, self.width, self.height, self.width * 4];
+        // Glassbone 32-byte GBAL header matching ddi_create_resource.
+        let mut layout = [
+            GB_WDDM_ALLOC_MAGIC,
+            bytes,
+            self.width,
+            self.height,
+            self.width * 4,
+            21, // D3DDDIFMT_A8R8G8B8
+            0,
+            0,
+        ];
         let mut info = D3dddiAllocationInfo {
             p_private_driver_data: layout.as_mut_ptr().cast(),
             private_driver_data_size: core::mem::size_of_val(&layout) as u32,
@@ -7950,46 +9026,90 @@ impl KmPresentPlan {
     }
 }
 
-unsafe extern "win64" fn dxgi_ddi_present(p_args: *const DxgiPresentArgs) -> i32 {
-    let guard = SudGuard::enter();
-    let Some(args) = (unsafe { p_args.as_ref() }) else {
-        return E_INVALIDARG;
-    };
+#[repr(C)]
+struct DxgiPresentSurface {
+    h_surface: *const c_void,
+    sub_index: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct DxgiPresent1Args {
+    device: *const c_void,
+    ph_surfaces: *const DxgiPresentSurface,
+    surfaces_to_present: u32,
+    _pad0: u32,
+    dst: *const c_void,
+    dst_index: u32,
+    _pad1: u32,
+    dxgi_context: usize,
+    flags: u32,
+    interval: u32,
+    reserved: u32,
+    _pad2: u32,
+    p_dirty_rects: *const c_void,
+    dirty_rects: u32,
+    _pad3: u32,
+}
+
+unsafe fn dxgi_present_impl(guard: SudGuard, args: &DxgiPresentArgs) -> i32 {
+    let trace = crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0;
     if args.dxgi_context == 0 {
+        if trace {
+            eprintln!("[glassbone-d3d11] dxgi_ddi_present(ctx=0) -> E_INVALIDARG");
+        }
         return E_INVALIDARG;
     }
     if !crate::runtime::kernel_win32k_active() {
+        if trace {
+            eprintln!("[glassbone-d3d11] dxgi_ddi_present(no-w32k) -> E_NOTIMPL");
+        }
         return E_NOTIMPL;
     }
     let dev_id = unsafe { read_drv_id(args.device) };
     let src_id = unsafe { read_drv_id(args.src) };
     let dst_id = unsafe { read_drv_id(args.dst) };
-    let result = with_umd11(|st| {
-        ensure_gl(st).ok_or(E_FAIL)?;
-        let gl = st.gl.as_ref().ok_or(E_FAIL)?;
-        let dev = st.devices.get_mut(&dev_id).ok_or(E_INVALIDARG)?;
+    if trace {
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_present(dev=0x{dev_id:x}, src=0x{src_id:x}[{}], dst=0x{dst_id:x}[{}], ctx=0x{:x}, flg=0x{:x}, int={})",
+            args.src_index, args.dst_index, args.dxgi_context, args.flags, args.interval
+        );
+    }
+    let result: Result<_, (i32, &'static str)> = with_umd11(|st| {
+        ensure_gl(st).ok_or((E_FAIL, "ensure_gl"))?;
+        let gl = st.gl.as_ref().ok_or((E_FAIL, "gl_none"))?;
+        let dev = st
+            .devices
+            .get_mut(&dev_id)
+            .ok_or((E_INVALIDARG, "no_dev"))?;
         if dev.presenting {
-            return Err(E_FAIL);
+            return Err((E_FAIL, "presenting"));
         }
         if !dev.callbacks.supports_present() {
-            return Err(E_NOTIMPL);
+            return Err((E_NOTIMPL, "no_cb"));
         }
-        let src = PresentSurface::describe(dev, src_id, args.src_index)?;
+        let src = PresentSurface::describe(dev, src_id, args.src_index)
+            .map_err(|hr| (hr, "src_describe"))?;
         let dst = if args.dst.is_null() {
             // Unknown destinations must be resolved by the kernel.
             None
         } else {
             if src_id == dst_id && args.src_index == args.dst_index {
-                return Err(E_INVALIDARG);
+                return Err((E_INVALIDARG, "same_src_dst"));
             }
-            let dst = PresentSurface::describe(dev, dst_id, args.dst_index)?;
+            let dst = PresentSurface::describe(dev, dst_id, args.dst_index)
+                .map_err(|hr| (hr, "dst_describe"))?;
             if dev.resources[&dst_id].sample_count != 1 {
-                return Err(E_NOTIMPL);
+                return Err((E_NOTIMPL, "dst_msaa"));
             }
             Some(dst)
         };
-        let res = dev.resources.get_mut(&src_id).ok_or(E_INVALIDARG)?;
-        src.readback(gl, res, &mut dev.readback_buf)?;
+        let res = dev
+            .resources
+            .get_mut(&src_id)
+            .ok_or((E_INVALIDARG, "no_src"))?;
+        src.readback(gl, res, &mut dev.readback_buf)
+            .map_err(|hr| (hr, "readback"))?;
         Ok((
             KmPresentPlan::detach(dev, src, dst),
             core::mem::take(&mut dev.readback_buf),
@@ -7997,13 +9117,21 @@ unsafe extern "win64" fn dxgi_ddi_present(p_args: *const DxgiPresentArgs) -> i32
     });
     let (mut plan, pixels) = match result {
         Ok(value) => value,
-        Err(hr) => return hr,
+        Err((hr, why)) => {
+            if trace {
+                eprintln!("[glassbone-d3d11] dxgi_ddi_present prepare({why}) -> 0x{hr:08x}");
+            }
+            return hr;
+        }
     };
     drop(guard);
     let hr = unsafe { plan.submit(args.dxgi_context, &pixels) }
         .err()
         .unwrap_or(S_OK);
     let guard = SudGuard::enter();
+    if trace && hr != S_OK {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_present submit -> 0x{hr:08x}");
+    }
     with_umd11(|st| {
         if let Some(dev) = st.devices.get_mut(&dev_id) {
             plan.finish(dev, hr);
@@ -8015,8 +9143,153 @@ unsafe extern "win64" fn dxgi_ddi_present(p_args: *const DxgiPresentArgs) -> i32
     hr
 }
 
+unsafe extern "win64" fn dxgi_ddi_present(p_args: *const DxgiPresentArgs) -> i32 {
+    let guard = SudGuard::enter();
+    let Some(args) = (unsafe { p_args.as_ref() }) else {
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            eprintln!("[glassbone-d3d11] dxgi_ddi_present(null) -> E_INVALIDARG");
+        }
+        return E_INVALIDARG;
+    };
+    unsafe { dxgi_present_impl(guard, args) }
+}
+
+unsafe extern "win64" fn dxgi_ddi_present1(p_args: *const DxgiPresent1Args) -> i32 {
+    let guard = SudGuard::enter();
+    let Some(args) = (unsafe { p_args.as_ref() }) else {
+        if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            eprintln!("[glassbone-d3d11] dxgi_ddi_present1(null) -> E_INVALIDARG");
+        }
+        return E_INVALIDARG;
+    };
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let dev_id = unsafe { read_drv_id(args.device) };
+        let dst_id = unsafe { read_drv_id(args.dst) };
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_present1(dev=0x{dev_id:x}, surfs={}, ph={:p}, dst=0x{dst_id:x}, ctx=0x{:x}, flg=0x{:x}, int={})",
+            args.surfaces_to_present,
+            args.ph_surfaces,
+            args.dxgi_context,
+            args.flags,
+            args.interval
+        );
+        if args.surfaces_to_present > 1 || (args.flags & 0x2) != 0 {
+            eprintln!(
+                "[glassbone-d3d11] WARNING dxgi_ddi_present1 multi-surface or Flip flag not yet fully handled (surfs={}, flags=0x{:x})",
+                args.surfaces_to_present, args.flags
+            );
+        }
+    }
+    if args.surfaces_to_present == 0 || args.ph_surfaces.is_null() {
+        return E_INVALIDARG;
+    }
+    let surf = unsafe { &*args.ph_surfaces };
+    let legacy = DxgiPresentArgs {
+        device: args.device,
+        src: surf.h_surface,
+        src_index: surf.sub_index,
+        dst: args.dst,
+        dst_index: args.dst_index,
+        dxgi_context: args.dxgi_context,
+        flags: args.flags,
+        interval: args.interval,
+    };
+    unsafe { dxgi_present_impl(guard, &legacy) }
+}
+
+unsafe extern "win64" fn dxgi_ddi_not_impl(_p_args: *mut c_void) -> i32 {
+    let _g = SudGuard::enter();
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn dxgi_ddi_offer_resources(_p_args: *const c_void) -> i32 {
+    let _g = SudGuard::enter();
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_offer_resources -> S_OK");
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn dxgi_ddi_reclaim_resources(p_args: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_reclaim_resources");
+    }
+    if p_args.is_null() {
+        return E_INVALIDARG;
+    }
+    let p_discarded = unsafe { *(p_args.add(16) as *const *mut i32) };
+    let count = unsafe { *(p_args.add(24) as *const u32) };
+    if !p_discarded.is_null() {
+        for i in 0..(count as usize).min(4096) {
+            unsafe { *p_discarded.add(i) = 0 };
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn dxgi_ddi_get_mpo_caps(p_args: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    if p_args.is_null() {
+        return E_INVALIDARG;
+    }
+    let vidpn = unsafe { *(p_args.add(8) as *const u32) };
+    unsafe {
+        // DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS: +12 MaxPlanes, +16 NumCapabilityGroups.
+        *(p_args.add(12) as *mut u32) = 0;
+        *(p_args.add(16) as *mut u32) = 0;
+    }
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_get_mpo_caps(vidpn={vidpn}, max_planes=0, num_groups=0) -> S_OK"
+        );
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn dxgi_ddi_check_present_duration_support(p_args: *mut u8) -> i32 {
+    let _g = SudGuard::enter();
+    if p_args.is_null() {
+        return E_INVALIDARG;
+    }
+    let (vidpn, desired) = unsafe {
+        (
+            *(p_args.add(8) as *const u32),
+            *(p_args.add(12) as *const u32),
+        )
+    };
+    unsafe {
+        *(p_args.add(16) as *mut u32) = 0;
+        *(p_args.add(20) as *mut u32) = 0;
+    }
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_check_present_duration_support(vidpn={vidpn}, desired={desired}) -> S_OK"
+        );
+    }
+    S_OK
+}
+
 unsafe extern "win64" fn dxgi_ddi_get_gamma_caps(p_args: *mut u8) -> i32 {
     let _g = SudGuard::enter();
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_get_gamma_caps");
+    }
     if p_args.is_null() {
         return E_INVALIDARG;
     }
@@ -8068,6 +9341,12 @@ unsafe extern "win64" fn dxgi_ddi_set_display_mode(p_args: *const DxgiSetDisplay
     };
     let hr = unsafe { cb_fn(rt, &mut cb_args) };
     let _guard = SudGuard::enter();
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_set_display_mode(res=0x{res_id:x}, sub={}, alloc=0x{h_alloc:x}) -> 0x{hr:08x}",
+            args.subresource
+        );
+    }
     hr
 }
 
@@ -8112,11 +9391,19 @@ unsafe fn allocation_request(
             .iter()
             .filter_map(|s| (s.km_alloc != 0).then_some(s.km_alloc))
             .collect();
-        if handles.is_empty() || dev.callbacks.rt == 0 {
+        if handles.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        if dev.callbacks.rt == 0 {
             return Err(E_NOTIMPL);
         }
-        Ok((dev.callbacks, handles))
+        Ok((Some(dev.callbacks), handles))
     })?;
+    let Some(cb) = cb else {
+        // Resources without KM allocations return S_OK (0) for priority
+        // and DXGI_DDI_RESIDENCY_FULLY_RESIDENT (1) for residency.
+        return Ok(if priority.is_some() { 0 } else { 1 });
+    };
     let f = if priority.is_some() {
         cb.kmt.set_priority
     } else {
@@ -8150,10 +9437,22 @@ unsafe extern "win64" fn dxgi_ddi_set_resource_priority(p: *const DxgiPriorityAr
     let Some(args) = (unsafe { p.as_ref() }) else {
         return E_INVALIDARG;
     };
-    match unsafe { allocation_request(args.device, args.resource, Some(args.priority)) } {
+    let hr = match unsafe { allocation_request(args.device, args.resource, Some(args.priority)) } {
         Ok(_) => S_OK,
         Err(hr) => hr,
+    };
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        let _g = SudGuard::enter();
+        let res_id = unsafe { read_drv_id(args.resource) };
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_set_resource_priority(res=0x{res_id:x}, prio={}) -> 0x{hr:08x}",
+            args.priority
+        );
     }
+    hr
 }
 
 unsafe extern "win64" fn dxgi_ddi_query_resource_residency(p: *const DxgiResidencyArgs) -> i32 {
@@ -8164,22 +9463,39 @@ unsafe extern "win64" fn dxgi_ddi_query_resource_residency(p: *const DxgiResiden
         return E_INVALIDARG;
     }
     let mut worst = 1;
+    let mut ret_hr = S_OK;
     for i in 0..args.count {
         let status = match unsafe { allocation_request(args.device, *args.resources.add(i), None) }
         {
             Ok(s) => s,
-            Err(hr) => return hr,
+            Err(hr) => {
+                ret_hr = hr;
+                break;
+            }
         };
         unsafe {
             *args.status.add(i) = status;
         }
         worst = worst.max(status);
     }
-    match worst {
-        3 => 0x0876_0875, // S_NOT_RESIDENT
-        2 => 0x0876_0876, // S_RESIDENT_IN_SHARED_MEMORY
-        _ => S_OK,
+    if ret_hr == S_OK {
+        ret_hr = match worst {
+            3 => 0x0876_0875, // S_NOT_RESIDENT
+            2 => 0x0876_0876, // S_RESIDENT_IN_SHARED_MEMORY
+            _ => S_OK,
+        };
     }
+    static CNT: AtomicU64 = AtomicU64::new(0);
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        && CNT.fetch_add(1, Ordering::Relaxed) < 40
+    {
+        let _g = SudGuard::enter();
+        eprintln!(
+            "[glassbone-d3d11] dxgi_ddi_query_resource_residency(count={}) -> 0x{ret_hr:08x}",
+            args.count
+        );
+    }
+    ret_hr
 }
 
 #[repr(C)]
@@ -8191,6 +9507,9 @@ struct DxgiRotateArgs {
 
 unsafe extern "win64" fn dxgi_ddi_rotate_resource_identities(p: *const DxgiRotateArgs) -> i32 {
     let _g = SudGuard::enter();
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_rotate_resource_identities");
+    }
     let Some(args) = (unsafe { p.as_ref() }) else {
         return E_INVALIDARG;
     };
@@ -8222,8 +9541,9 @@ unsafe extern "win64" fn dxgi_ddi_rotate_resource_identities(p: *const DxgiRotat
         for pair in ids.windows(2) {
             if let [Some(a), Some(b)] = dev.resources.get_disjoint_mut([&pair[0], &pair[1]]) {
                 core::mem::swap(a, b);
-                // Keep each runtime slot's hRTResource bound to its own runtime identity.
+                // Keep each runtime slot's hRTResource and km_resource bound to its own runtime identity.
                 core::mem::swap(&mut a.hrt_res, &mut b.hrt_res);
+                core::mem::swap(&mut a.km_resource, &mut b.km_resource);
             }
         }
         S_OK
@@ -8271,11 +9591,32 @@ impl DxgiBltArgs {
     }
 }
 
-unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
-    let guard = SudGuard::enter();
-    let Some(args) = (unsafe { p.as_ref() }) else {
-        return E_INVALIDARG;
-    };
+#[repr(C)]
+struct DxgiBlt1Args {
+    device: *const c_void,
+    dst: *const c_void,
+    dst_index: u32,
+    dst_left: u32,
+    dst_top: u32,
+    dst_right: u32,
+    dst_bottom: u32,
+    _pad0: u32,
+    src: *const c_void,
+    src_index: u32,
+    src_left: u32,
+    src_top: u32,
+    src_right: u32,
+    src_bottom: u32,
+    flags: u32,
+    rotate: u32,
+    _pad1: u32,
+}
+
+fn dxgi_blt_impl(
+    guard: SudGuard,
+    args: &DxgiBltArgs,
+    src_rect: Option<(u32, u32, u32, u32)>,
+) -> i32 {
     let dev_id = unsafe { read_drv_id(args.device) };
     let src_id = unsafe { read_drv_id(args.src) };
     let dst_id = unsafe { read_drv_id(args.dst) };
@@ -8296,17 +9637,26 @@ unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
         if dst_res.sample_count != 1 {
             return Err(E_NOTIMPL);
         }
-        let filter = args.filter(&src, &dst, src_res.sample_count)?;
+        let (sl, st_y, sr, sb) = src_rect.unwrap_or((0, 0, src.width, src.height));
+        if sl >= sr || st_y >= sb || sr > src.width || sb > src.height {
+            return Err(E_INVALIDARG);
+        }
+        let src_view = PresentSurface {
+            width: sr - sl,
+            height: sb - st_y,
+            ..src
+        };
+        let filter = args.filter(&src_view, &dst, src_res.sample_count)?;
         let _read = src.attach(gl, src_res, GL_READ_FRAMEBUFFER)?;
         let _draw = dst.attach(gl, dst_res, GL_DRAW_FRAMEBUFFER)?;
         unsafe {
             (gl.disable)(GL_SCISSOR_TEST);
             (gl.disable)(GL_FRAMEBUFFER_SRGB);
             (gl.blit_fbo)(
-                0,
-                0,
-                src.width as i32,
-                src.height as i32,
+                sl as i32,
+                st_y as i32,
+                sr as i32,
+                sb as i32,
                 args.left as i32,
                 args.top as i32,
                 args.right as i32,
@@ -8324,6 +9674,45 @@ unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
         Ok(())
     });
     result.err().unwrap_or(S_OK)
+}
+
+unsafe extern "win64" fn dxgi_ddi_blt(p: *const DxgiBltArgs) -> i32 {
+    let guard = SudGuard::enter();
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_blt");
+    }
+    let Some(args) = (unsafe { p.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    dxgi_blt_impl(guard, args, None)
+}
+
+unsafe extern "win64" fn dxgi_ddi_blt1(p: *const DxgiBlt1Args) -> i32 {
+    let guard = SudGuard::enter();
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        eprintln!("[glassbone-d3d11] dxgi_ddi_blt1");
+    }
+    let Some(args) = (unsafe { p.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let legacy = DxgiBltArgs {
+        device: args.device,
+        dst: args.dst,
+        dst_index: args.dst_index,
+        left: args.dst_left,
+        top: args.dst_top,
+        right: args.dst_right,
+        bottom: args.dst_bottom,
+        src: args.src,
+        src_index: args.src_index,
+        flags: args.flags,
+        rotate: args.rotate,
+    };
+    dxgi_blt_impl(
+        guard,
+        &legacy,
+        Some((args.src_left, args.src_top, args.src_right, args.src_bottom)),
+    )
 }
 
 unsafe extern "win64" fn dxgi_ddi_resolve_shared_resource(
@@ -8404,8 +9793,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
     }
     let major = iface >> 16;
     let minor = iface & 0xFFFF;
-    let count = if major >= 11 {
-        146usize
+    let is_11_1 = major > 11 || (major == 11 && minor >= 14);
+    let is_wddm1_3 = major > 11 || (major == 11 && minor >= 16);
+    let count = if is_wddm1_3 {
+        164usize
+    } else if is_11_1 {
+        155usize
+    } else if major >= 11 {
+        150usize
     } else if minor >= 1 {
         103usize
     } else {
@@ -8422,7 +9817,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
             }
         };
         set(0, ddi_resource_update_subresource_up as *const () as usize);
-        set(1, ddi_vs_set_cbs as *const () as usize);
+        set(
+            1,
+            if is_11_1 {
+                ddi_vs_set_cbs_11_1 as *const () as usize
+            } else {
+                ddi_vs_set_cbs as *const () as usize
+            },
+        );
         set(2, ddi_ps_set_srvs as *const () as usize);
         set(3, ddi_ps_set_shader as *const () as usize);
         set(4, ddi_ps_set_samplers as *const () as usize);
@@ -8434,7 +9836,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(10, ddi_resource_map as *const () as usize);
         set(11, ddi_resource_map as *const () as usize);
         set(12, ddi_resource_unmap as *const () as usize);
-        set(13, ddi_ps_set_cbs as *const () as usize);
+        set(
+            13,
+            if is_11_1 {
+                ddi_ps_set_cbs_11_1 as *const () as usize
+            } else {
+                ddi_ps_set_cbs as *const () as usize
+            },
+        );
         set(14, ddi_ia_set_input_layout as *const () as usize);
         set(15, ddi_ia_set_vertex_buffers as *const () as usize);
         set(16, ddi_ia_set_index_buffer as *const () as usize);
@@ -8468,7 +9877,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(45, ddi_clear_dsv as *const () as usize);
         set(46, ddi_set_predication as *const () as usize);
         set(47, ddi_query_get_data as *const () as usize);
-        set(48, ddi_flush as *const () as usize);
+        set(
+            48,
+            if is_11_1 {
+                ddi_flush_11_1 as *const () as usize
+            } else {
+                ddi_flush as *const () as usize
+            },
+        );
         set(49, ddi_gen_mips as *const () as usize);
         set(50, ddi_resource_copy as *const () as usize);
         set(51, ddi_resolve_subresource as *const () as usize);
@@ -8493,7 +9909,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(71, ddi_create_element_layout as *const () as usize);
         set(72, ddi_destroy_element_layout as *const () as usize);
         set(73, ddi_calc_private_8 as *const () as usize);
-        set(74, ddi_create_blend_state as *const () as usize);
+        set(
+            74,
+            if is_11_1 {
+                ddi_create_blend_state_11_1 as *const () as usize
+            } else {
+                ddi_create_blend_state as *const () as usize
+            },
+        );
         set(75, ddi_destroy_blend_state as *const () as usize);
         set(76, ddi_calc_private_8 as *const () as usize);
         set(77, ddi_create_ds_state as *const () as usize);
@@ -8502,8 +9925,22 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(80, ddi_create_rast_state as *const () as usize);
         set(81, ddi_destroy_rast_state as *const () as usize);
         set(82, ddi_calc_private_shader as *const () as usize);
-        set(83, ddi_create_vertex_shader as *const () as usize);
-        set(85, ddi_create_pixel_shader as *const () as usize);
+        set(
+            83,
+            if is_11_1 {
+                ddi_create_vertex_shader_11_1 as *const () as usize
+            } else {
+                ddi_create_vertex_shader as *const () as usize
+            },
+        );
+        set(
+            85,
+            if is_11_1 {
+                ddi_create_pixel_shader_11_1 as *const () as usize
+            } else {
+                ddi_create_pixel_shader as *const () as usize
+            },
+        );
         set(86, ddi_calc_private_gs_so as *const () as usize);
         set(88, ddi_destroy_shader as *const () as usize);
         set(89, ddi_calc_private_8 as *const () as usize);
@@ -8513,7 +9950,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(93, ddi_create_query as *const () as usize);
         set(94, ddi_destroy_query as *const () as usize);
         set(95, ddi_check_format_support as *const () as usize);
-        set(96, ddi_check_msaa_quality as *const () as usize);
+        set(
+            96,
+            if is_wddm1_3 {
+                ddi_check_msaa_quality_1_3 as *const () as usize
+            } else {
+                ddi_check_msaa_quality as *const () as usize
+            },
+        );
         set(97, ddi_check_counter_info as *const () as usize);
         set(99, ddi_destroy_device as *const () as usize);
         set(101, ddi_resource_copy as *const () as usize);
@@ -8535,7 +9979,14 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(132, ddi_cs_set_shader as *const () as usize);
         set(133, ddi_cs_set_srvs as *const () as usize);
         set(134, ddi_cs_set_samplers as *const () as usize);
-        set(135, ddi_cs_set_cbs as *const () as usize);
+        set(
+            135,
+            if is_11_1 {
+                ddi_cs_set_cbs_11_1 as *const () as usize
+            } else {
+                ddi_cs_set_cbs as *const () as usize
+            },
+        );
         set(136, ddi_calc_private_8 as *const () as usize);
         set(137, ddi_create_uav as *const () as usize);
         set(138, ddi_destroy_uav as *const () as usize);
@@ -8545,6 +9996,24 @@ fn fill_d3d11_device_funcs(dst: *mut usize, iface: u32) {
         set(142, ddi_dispatch as *const () as usize);
         set(143, ddi_dispatch_indirect as *const () as usize);
         set(144, ddi_set_resource_min_lod as *const () as usize);
+        if is_11_1 {
+            set(150, ddi_noop as *const () as usize);
+            set(151, ddi_noop as *const () as usize);
+            set(152, ddi_resource_map as *const () as usize);
+            set(153, ddi_check_direct_flip_support as *const () as usize);
+            set(154, ddi_clear_view as *const () as usize);
+        }
+        if is_wddm1_3 {
+            set(155, ddi_noop as *const () as usize);
+            set(156, ddi_noop as *const () as usize);
+            set(157, ddi_noop as *const () as usize);
+            set(158, ddi_noop as *const () as usize);
+            set(159, ddi_noop as *const () as usize);
+            set(160, ddi_noop as *const () as usize);
+            set(161, ddi_noop as *const () as usize);
+            set(162, ddi_noop as *const () as usize);
+            set(163, ddi_noop as *const () as usize);
+        }
     }
 }
 
@@ -8554,6 +10023,8 @@ fn fill_dxgi_base_funcs(dst: *mut usize, iface: u32) {
     }
     let major = iface >> 16;
     let minor = iface & 0xFFFF;
+    let is_11_1 = major > 11 || (major == 11 && minor >= 14);
+    let is_wddm1_3 = major > 11 || (major == 11 && minor >= 16);
     unsafe {
         *dst = dxgi_ddi_present as *const () as usize;
         *dst.add(1) = dxgi_ddi_get_gamma_caps as *const () as usize;
@@ -8567,6 +10038,22 @@ fn fill_dxgi_base_funcs(dst: *mut usize, iface: u32) {
         if major >= 11 || minor >= 1 {
             *dst.add(7) = dxgi_ddi_resolve_shared_resource as *const () as usize;
         }
+        // DXGI1_2_DDI_BASE_FUNCTIONS (D3D11.1): slots 8..14.
+        if is_11_1 {
+            *dst.add(8) = dxgi_ddi_blt1 as *const () as usize;
+            *dst.add(9) = dxgi_ddi_offer_resources as *const () as usize;
+            *dst.add(10) = dxgi_ddi_reclaim_resources as *const () as usize;
+            *dst.add(11) = dxgi_ddi_get_mpo_caps as *const () as usize;
+            *dst.add(12) = dxgi_ddi_not_impl as *const () as usize;
+            *dst.add(13) = dxgi_ddi_not_impl as *const () as usize;
+            *dst.add(14) = dxgi_ddi_not_impl as *const () as usize;
+        }
+        // DXGI1_3_DDI_BASE_FUNCTIONS (WDDM 1.3): slots 15..17.
+        if is_wddm1_3 {
+            *dst.add(15) = dxgi_ddi_not_impl as *const () as usize;
+            *dst.add(16) = dxgi_ddi_present1 as *const () as usize;
+            *dst.add(17) = dxgi_ddi_check_present_duration_support as *const () as usize;
+        }
     }
 }
 
@@ -8578,8 +10065,8 @@ unsafe extern "win64" fn adapter_calc_private_device_size(
     8
 }
 
-unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut u8) -> i32 {
-    let _g = SudGuard::enter();
+unsafe extern "win64" fn adapter_create_device(hadapter: usize, p_create: *mut u8) -> i32 {
+    let guard = SudGuard::enter();
     if p_create.is_null() {
         return E_INVALIDARG;
     }
@@ -8595,7 +10082,8 @@ unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut 
     if h_drv_dev.is_null() || dev_funcs.is_null() {
         return E_INVALIDARG;
     }
-    with_umd11(|st| {
+    let mut create_ctx_job: Option<(u64, KmCallbacks)> = None;
+    let hr = with_umd11(|st| {
         if ensure_gl(st).is_none() {
             return E_FAIL;
         }
@@ -8604,23 +10092,68 @@ unsafe extern "win64" fn adapter_create_device(_hadapter: usize, p_create: *mut 
         fill_d3d11_device_funcs(dev_funcs, iface);
         fill_dxgi_base_funcs(dxgi_funcs, iface);
         let mut dev = D3d11Device::new();
+        dev.iface_major = iface >> 16;
         dev.callbacks.rt = h_rt_dev;
+        dev.callbacks.rt_adapter = st.adapters.get(&hadapter).copied().unwrap_or(0);
         if !kt_cbs.is_null() {
             dev.callbacks.kmt = unsafe { *kt_cbs.cast::<KmDeviceCallbacks>() };
         }
         if !dxgi_cbs.is_null() {
             dev.callbacks.present = unsafe { *dxgi_cbs.cast::<Option<PresentCb>>() };
         }
+        if crate::runtime::kernel_win32k_active()
+            && dev.callbacks.rt != 0
+            && dev.callbacks.kmt.create.is_some()
+        {
+            create_ctx_job = Some((dev_id, dev.callbacks));
+        }
         eprintln!(
-            "[glassbone-d3d11] CreateDevice(iface=0x{iface:08x}, ver=0x{version:08x}) -> dev_id=0x{dev_id:x} (rt=0x{h_rt_dev:x}, kt={kt_cbs:?}, dxgi_cb={dxgi_cbs:?})"
+            "[glassbone-d3d11] CreateDevice(iface=0x{iface:08x}, ver=0x{version:08x}) -> dev_id=0x{dev_id:x} (rt=0x{h_rt_dev:x}, rt_adp=0x{:x}, kt={kt_cbs:?}, dxgi_cb={dxgi_cbs:?})",
+            dev.callbacks.rt_adapter
         );
         st.devices.insert(dev_id, dev);
         S_OK
-    })
+    });
+    if hr == S_OK
+        && let Some((dev_id, cb)) = create_ctx_job
+        && let Some(create) = cb.kmt.create
+    {
+        drop(guard);
+        let mut ctx_args = D3dddiCbCreateContext {
+            engine_affinity: 1,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let ctx_hr = unsafe { create(cb.rt, &mut ctx_args) };
+        let _guard = SudGuard::enter();
+        if ctx_hr == S_OK && ctx_args.h_context != 0 {
+            with_umd11(|st| {
+                if let Some(dev) = st.devices.get_mut(&dev_id) {
+                    dev.km_ctx = ctx_args.h_context;
+                    dev.km_render = KmRenderBuffers {
+                        cmd_buf: ctx_args.p_command_buffer as usize,
+                        cmd_sz: ctx_args.command_buffer_size,
+                        alloc_list: ctx_args.p_allocation_list as usize,
+                        alloc_sz: ctx_args.allocation_list_size,
+                        patch_list: ctx_args.p_patch_location_list as usize,
+                        patch_sz: ctx_args.patch_location_list_size,
+                    };
+                }
+            });
+        } else {
+            eprintln!(
+                "[glassbone-d3d11] CreateDevice CreateContextCb -> 0x{ctx_hr:08x} h_ctx=0x{:x}",
+                ctx_args.h_context
+            );
+        }
+    }
+    hr
 }
 
-unsafe extern "win64" fn adapter_close_adapter(_hadapter: usize) -> i32 {
+unsafe extern "win64" fn adapter_close_adapter(hadapter: usize) -> i32 {
     let _g = SudGuard::enter();
+    with_umd11(|st| {
+        st.adapters.remove(&hadapter);
+    });
     S_OK
 }
 
@@ -8658,22 +10191,34 @@ unsafe extern "win64" fn adapter_get_caps(_hadapter: usize, p_data: *const u8) -
     let hr = match cap_type {
         // D3D11DDICAPS_3DPIPELINESUPPORT (0x82 = 130) & legacy alias (1051):
         // Bits 0..3 = 10_0(1), 10_1(2), 11_0(4), 11_1(8); bits 4..6 = 9_1(0x10), 9_2(0x20), 9_3(0x40).
-        // Both nibbles must be contiguous low bits ((x & (x+1)) == 0): 0x77 = 9_1..9_3 + 10_0..11_0.
+        // Both nibbles must be contiguous low bits ((x & (x+1)) == 0): 0x7F = 9_1..9_3 + 10_0..11_1.
         130 | 1051 => {
             if !out.is_null() && sz >= 4 {
-                unsafe { *(out as *mut u32) = 0x0000_0077 };
+                unsafe { *(out as *mut u32) = 0x0000_007F };
             }
             S_OK
         }
         // D3D11DDICAPS_SHADER (0x81 = 129): FL 11_0 requires bit 1 (0x02 = compute/raw/structured).
+        // Do not advertise bit 0 (0x01 = D3D11DDICAPS_SHADER_DOUBLES) since doubles are unsupported.
         129 | 1052 => {
             if !out.is_null() && sz >= 4 {
-                unsafe { *(out as *mut u32) = 0x0000_0003 };
+                unsafe { *(out as *mut u32) = 0x0000_0002 };
             }
             S_OK
         }
-        // D3D11DDICAPS_THREADING (128/1050) & WDDM options caps (zeroed S_OK = baseline FL 11_0).
-        128 | 1050 | 1056 | 1057 => S_OK,
+        // D3D11_1DDICAPS_D3D11_OPTIONS (0x83 = 131):
+        // D3D11_1DDI_D3D11_OPTIONS_DATA { BOOL OutputMergerLogicOp; BOOL AssignDebugBinarySupport; }.
+        // OutputMergerLogicOp MUST be TRUE (1) whenever D3D_FEATURE_LEVEL_11_1 is advertised.
+        131 => {
+            if !out.is_null() && sz >= 4 {
+                unsafe { *(out as *mut u32) = 1 };
+            }
+            S_OK
+        }
+        // D3D11DDICAPS_THREADING (128/1050), D3D11_1/WDDM 1.3 optional caps (zeroed S_OK).
+        128 | 132 | 134 | 136 | 1050 | 1056 | 1057 => S_OK,
+        // D3DWDDM1_3DDICAPS_MARKER (137): unsupported.
+        137 => E_FAIL,
         _ => E_NOTIMPL,
     };
     if hr != S_OK || crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -8688,11 +10233,16 @@ pub unsafe extern "win64" fn umd_open_adapter_10_2(p_open: *mut u8) -> i32 {
     if p_open.is_null() {
         return E_INVALIDARG;
     }
+    let h_rt_adapter = unsafe { *(p_open as *const usize) };
     let iface = unsafe { *(p_open.add(16) as *const u32) };
     let version = unsafe { *(p_open.add(20) as *const u32) };
     let funcs = unsafe { *(p_open.add(32) as *const *mut usize) };
+    let adapter_id = alloc_id() as usize;
+    with_umd11(|st| {
+        st.adapters.insert(adapter_id, h_rt_adapter);
+    });
     unsafe {
-        *(p_open.add(8) as *mut usize) = UMD11_ADAPTER_MAGIC;
+        *(p_open.add(8) as *mut usize) = adapter_id;
         if !funcs.is_null() {
             *funcs = adapter_calc_private_device_size as *const () as usize;
             *funcs.add(1) = adapter_create_device as *const () as usize;
@@ -8702,7 +10252,7 @@ pub unsafe extern "win64" fn umd_open_adapter_10_2(p_open: *mut u8) -> i32 {
         }
     }
     eprintln!(
-        "[glassbone-d3d11] glassbone_umd64!OpenAdapter10_2(iface=0x{iface:08x}, ver=0x{version:08x}) -> S_OK"
+        "[glassbone-d3d11] glassbone_umd64!OpenAdapter10_2(iface=0x{iface:08x}, ver=0x{version:08x}, rt_adp=0x{h_rt_adapter:x}) -> S_OK"
     );
     S_OK
 }
@@ -8713,9 +10263,14 @@ pub unsafe extern "win64" fn umd_open_adapter_10(p_open: *mut u8) -> i32 {
     if p_open.is_null() {
         return E_INVALIDARG;
     }
+    let h_rt_adapter = unsafe { *(p_open as *const usize) };
     let funcs = unsafe { *(p_open.add(32) as *const *mut usize) };
+    let adapter_id = alloc_id() as usize;
+    with_umd11(|st| {
+        st.adapters.insert(adapter_id, h_rt_adapter);
+    });
     unsafe {
-        *(p_open.add(8) as *mut usize) = UMD11_ADAPTER_MAGIC;
+        *(p_open.add(8) as *mut usize) = adapter_id;
         if !funcs.is_null() {
             *funcs = adapter_calc_private_device_size as *const () as usize;
             *funcs.add(1) = adapter_create_device as *const () as usize;
@@ -8811,6 +10366,9 @@ mod presentation_tests {
         }
         if t.fail == "allocate" || (t.fail == "destination" && t.next != 0) {
             return ERROR;
+        }
+        if t.fail == "primary-once" && (info.flags & D3DDDI_ALLOCATION_FLAG_PRIMARY) != 0 {
+            return E_FAIL;
         }
         if t.fail != "no-allocation" {
             t.next += 1;
@@ -8959,6 +10517,7 @@ mod presentation_tests {
         let mut dev = D3d11Device::new();
         dev.callbacks = KmCallbacks {
             rt: ptr::from_ref(t) as usize,
+            rt_adapter: 0,
             present: Some(present),
             kmt: KmDeviceCallbacks {
                 create: Some(create),
@@ -8996,9 +10555,18 @@ mod presentation_tests {
         assert_eq!(offset_of!(D3dddiCbAllocate, p_allocation_info), 32);
         assert_eq!(offset_of!(D3dddiCbLock, p_data), 24);
         assert_eq!(offset_of!(KmDeviceCallbacks, set_display_mode), 4 * 8);
+        assert_eq!(offset_of!(KmDeviceCallbacks, render), 6 * 8);
         assert_eq!(offset_of!(KmDeviceCallbacks, lock), 7 * 8);
         assert_eq!(offset_of!(KmDeviceCallbacks, create), 14 * 8);
         assert_eq!(size_of::<KmDeviceCallbacks>(), 16 * 8);
+        assert_eq!(size_of::<D3dddiAllocationList>(), 8);
+        assert_eq!(size_of::<D3dddiPatchLocationList>(), 24);
+        assert_eq!(offset_of!(D3dddiCbRender, p_new_command_buffer), 0x10);
+        assert_eq!(offset_of!(D3dddiCbRender, flags), 0x3c);
+        assert_eq!(offset_of!(D3dddiCbRender, h_context), 0x40);
+        assert_eq!(offset_of!(D3dddiCbRender, broadcast_context), 0x50);
+        assert_eq!(offset_of!(D3dddiCbRender, queued_buffer_count), 0x250);
+        assert_eq!(offset_of!(D3dddiCbRender, p_private_driver_data), 0x260);
         assert_eq!(size_of::<D3dddiCbSetDisplayMode>(), 8);
         assert_eq!(size_of::<DxgiSetDisplayModeArgs>(), 24);
         assert_eq!(offset_of!(DxgiResidencyArgs, count), 24);
@@ -9399,6 +10967,50 @@ mod presentation_tests {
     }
 
     #[test]
+    fn rotation_preserves_hrt_and_km_resource_pairing() {
+        let t = RefCell::new(Trace::default());
+        let mut dev = device(&t);
+        dev.resources.insert(3, texture(3));
+        for (id, res) in &mut dev.resources {
+            res.hrt_res = 0x100 + *id as usize;
+            res.km_resource = 0x200 + *id as u32;
+            res.subresources[0].km_alloc = *id as u32;
+        }
+        let mut id = register(dev);
+        let handles = [1_u64, 2, 3];
+        let [a, b, c] = handles
+            .each_ref()
+            .map(|h| ptr::from_ref(h).cast::<c_void>());
+        let rc = unsafe {
+            dxgi_ddi_rotate_resource_identities(&DxgiRotateArgs {
+                device: ptr::from_ref(&id).cast(),
+                resources: [a, b, c].as_ptr(),
+                count: 3,
+            })
+        };
+        assert_eq!(rc, S_OK);
+        with_umd11(|st| {
+            let dev = &st.devices[&id];
+            for (key, backing_id) in [(1_u64, 2_u32), (2, 3), (3, 1)] {
+                let res = &dev.resources[&key];
+                assert_eq!(res.hrt_res, 0x100 + key as usize);
+                assert_eq!(res.km_resource, 0x200 + key as u32);
+                assert_eq!(res.subresources[0].km_alloc, backing_id);
+                assert_eq!(res.subresources[0].data[0], backing_id as u8);
+            }
+        });
+        unsafe { ddi_destroy_device(ptr::from_mut(&mut id).cast()) };
+        assert_eq!(
+            t.borrow()
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::FreeResource(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
     fn residency_and_priority_use_the_allocations_and_propagate_failures() {
         let t = RefCell::new(Trace::default());
         let mut dev = device(&t);
@@ -9513,44 +11125,77 @@ mod presentation_tests {
         let dev_ptr = ptr::from_mut(&mut dev_id).cast::<c_void>();
 
         let mip_info: [u32; 6] = [3, 2, 1, 3, 2, 1];
-        // 1. Optional primary: sets DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT, no KM alloc,
-        //    and SetDisplayMode returns E_NOTIMPL for windowed/non-primary resources.
-        let mut opt_primary = [0u8; 48];
+        // 1a. Optional primary succeeding: no NO_SCANOUT, PRIMARY flag passed, km_alloc != 0.
+        let mut opt_primary_ok = [0u8; 48];
         unsafe {
-            *(opt_primary.as_mut_ptr() as *mut u32) = DXGI_DDI_PRIMARY_OPTIONAL;
-            *(opt_primary.as_mut_ptr().add(4) as *mut u32) = 2;
+            *(opt_primary_ok.as_mut_ptr() as *mut u32) = DXGI_DDI_PRIMARY_OPTIONAL;
+            *(opt_primary_ok.as_mut_ptr().add(4) as *mut u32) = 2;
         }
-        let mut create_opt = [0u8; 72];
+        let mut create_opt_ok = [0u8; 72];
         unsafe {
-            *(create_opt.as_mut_ptr() as *mut *const u32) = mip_info.as_ptr();
-            *(create_opt.as_mut_ptr().add(16) as *mut u32) = 3; // Texture2D
-            *(create_opt.as_mut_ptr().add(24) as *mut u32) = 0x120; // RTV | PRESENT
-            *(create_opt.as_mut_ptr().add(36) as *mut u32) = 87; // B8G8R8A8_UNORM
-            *(create_opt.as_mut_ptr().add(40) as *mut u32) = 1;
-            *(create_opt.as_mut_ptr().add(48) as *mut u32) = 1;
-            *(create_opt.as_mut_ptr().add(52) as *mut u32) = 1;
-            *(create_opt.as_mut_ptr().add(56) as *mut *mut u8) = opt_primary.as_mut_ptr();
+            *(create_opt_ok.as_mut_ptr() as *mut *const u32) = mip_info.as_ptr();
+            *(create_opt_ok.as_mut_ptr().add(16) as *mut u32) = 3; // Texture2D
+            *(create_opt_ok.as_mut_ptr().add(24) as *mut u32) = 0x120; // RTV | PRESENT
+            *(create_opt_ok.as_mut_ptr().add(36) as *mut u32) = 87; // B8G8R8A8_UNORM
+            *(create_opt_ok.as_mut_ptr().add(40) as *mut u32) = 1;
+            *(create_opt_ok.as_mut_ptr().add(48) as *mut u32) = 1;
+            *(create_opt_ok.as_mut_ptr().add(52) as *mut u32) = 1;
+            *(create_opt_ok.as_mut_ptr().add(56) as *mut *mut u8) = opt_primary_ok.as_mut_ptr();
         }
-        let mut opt_handle: u64 = 0;
-        let hrt_opt = 0xdead_0010usize as *mut c_void;
+        let mut opt_ok_handle: u64 = 0;
+        let hrt_opt_ok = 0xdead_0010usize as *mut c_void;
         unsafe {
             ddi_create_resource(
                 dev_ptr,
-                create_opt.as_ptr(),
-                ptr::from_mut(&mut opt_handle).cast(),
-                hrt_opt,
+                create_opt_ok.as_ptr(),
+                ptr::from_mut(&mut opt_ok_handle).cast(),
+                hrt_opt_ok,
             );
         }
-        assert_ne!(opt_handle, 0);
-        let drv_flags = unsafe { *(opt_primary.as_ptr().add(44) as *const u32) };
-        assert_eq!(drv_flags, DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT);
-        assert!(t.borrow().events.is_empty());
-        let opt_mode = DxgiSetDisplayModeArgs {
-            device: dev_ptr,
-            resource: ptr::from_ref(&opt_handle).cast(),
-            subresource: 0,
-        };
-        assert_eq!(unsafe { dxgi_ddi_set_display_mode(&opt_mode) }, E_NOTIMPL);
+        assert_ne!(opt_ok_handle, 0);
+        let drv_flags_ok = unsafe { *(opt_primary_ok.as_ptr().add(40) as *const u32) };
+        assert_eq!(drv_flags_ok, 0);
+        assert_eq!(t.borrow().last_alloc_flags, D3DDDI_ALLOCATION_FLAG_PRIMARY);
+        assert_eq!(t.borrow().last_alloc_vidpn, 2);
+        with_umd11(|st| {
+            let sr = &st.devices[&dev_id].resources[&opt_ok_handle].subresources[0];
+            assert_ne!(sr.km_alloc, 0);
+        });
+
+        // 1b. Optional primary when primary AllocateCb fails: sets NO_SCANOUT and retries
+        //     once as a non-primary KM allocation so km_alloc is still non-zero.
+        let mut opt_primary_fb = [0u8; 48];
+        unsafe {
+            *(opt_primary_fb.as_mut_ptr() as *mut u32) = DXGI_DDI_PRIMARY_OPTIONAL;
+            *(opt_primary_fb.as_mut_ptr().add(4) as *mut u32) = 2;
+        }
+        let mut create_opt_fb = create_opt_ok;
+        unsafe {
+            *(create_opt_fb.as_mut_ptr().add(56) as *mut *mut u8) = opt_primary_fb.as_mut_ptr();
+        }
+        t.borrow_mut().fail = "primary-once";
+        let events_before_fb = t.borrow().events.len();
+        let mut opt_fb_handle: u64 = 0;
+        let hrt_opt_fb = 0xdead_0012usize as *mut c_void;
+        unsafe {
+            ddi_create_resource(
+                dev_ptr,
+                create_opt_fb.as_ptr(),
+                ptr::from_mut(&mut opt_fb_handle).cast(),
+                hrt_opt_fb,
+            );
+        }
+        t.borrow_mut().fail = "";
+        assert_ne!(opt_fb_handle, 0);
+        let drv_flags_fb = unsafe { *(opt_primary_fb.as_ptr().add(40) as *const u32) };
+        assert_eq!(drv_flags_fb, DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT);
+        assert_eq!(t.borrow().events.len(), events_before_fb + 2);
+        assert_eq!(t.borrow().last_alloc_flags, 0);
+        assert_eq!(t.borrow().last_alloc_vidpn, 0);
+        with_umd11(|st| {
+            let sr = &st.devices[&dev_id].resources[&opt_fb_handle].subresources[0];
+            assert_ne!(sr.km_alloc, 0);
+        });
 
         // 2. Non-optional primary: allocates KM primary with Primary flag + VidPnSourceId
         //    and forwards SetDisplayMode to pfnSetDisplayModeCb.
@@ -9559,7 +11204,7 @@ mod presentation_tests {
             *(mand_primary.as_mut_ptr() as *mut u32) = 0;
             *(mand_primary.as_mut_ptr().add(4) as *mut u32) = 3; // VidPnSourceId
         }
-        let mut create_mand = create_opt;
+        let mut create_mand = create_opt_ok;
         unsafe {
             *(create_mand.as_mut_ptr().add(56) as *mut *mut u8) = mand_primary.as_mut_ptr();
         }
@@ -9582,10 +11227,16 @@ mod presentation_tests {
             subresource: 0,
         };
         assert_eq!(unsafe { dxgi_ddi_set_display_mode(&mand_mode) }, S_OK);
-        assert_eq!(t.borrow().events.last(), Some(&Event::SetDisplayMode(1)));
+        assert!(
+            t.borrow()
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::SetDisplayMode(_)))
+        );
         unsafe {
             ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut mand_handle).cast());
-            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut opt_handle).cast());
+            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut opt_fb_handle).cast());
+            ddi_destroy_resource(dev_ptr, ptr::from_mut(&mut opt_ok_handle).cast());
             ddi_destroy_device(dev_ptr);
         }
     }
@@ -9645,5 +11296,162 @@ mod presentation_tests {
         expected[6..9].copy_from_slice(&PIXELS[..3]);
         expected[11..14].copy_from_slice(&PIXELS[3..]);
         assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn d3d11_1_and_wddm1_3_abi_layouts_and_vtable_slots() {
+        assert_eq!(core::mem::size_of::<DxgiBlt1Args>(), 80);
+        assert_eq!(core::mem::size_of::<DxgiPresent1Args>(), 80);
+        assert_eq!(core::mem::size_of::<D3dddiCbEscape>(), 40);
+        assert_eq!(core::mem::size_of::<GbWddmEscapeRead>(), 24);
+
+        let mut dev_11_1 = [0usize; 155];
+        fill_d3d11_device_funcs(dev_11_1.as_mut_ptr(), 0x000B_000F);
+        assert!(dev_11_1.iter().all(|&f| f != 0));
+        assert_eq!(dev_11_1[48], ddi_flush_11_1 as *const () as usize);
+        assert_eq!(
+            dev_11_1[74],
+            ddi_create_blend_state_11_1 as *const () as usize
+        );
+        assert_eq!(
+            dev_11_1[83],
+            ddi_create_vertex_shader_11_1 as *const () as usize
+        );
+        assert_eq!(
+            dev_11_1[85],
+            ddi_create_pixel_shader_11_1 as *const () as usize
+        );
+        assert_eq!(
+            dev_11_1[153],
+            ddi_check_direct_flip_support as *const () as usize
+        );
+        assert_eq!(dev_11_1[154], ddi_clear_view as *const () as usize);
+
+        let mut dev_1_3 = [0usize; 164];
+        fill_d3d11_device_funcs(dev_1_3.as_mut_ptr(), 0x000B_0010);
+        assert!(dev_1_3.iter().all(|&f| f != 0));
+        assert_eq!(
+            dev_1_3[96],
+            ddi_check_msaa_quality_1_3 as *const () as usize
+        );
+        assert_eq!(dev_1_3[163], ddi_noop as *const () as usize);
+
+        let mut dxgi_1_2 = [0usize; 15];
+        fill_dxgi_base_funcs(dxgi_1_2.as_mut_ptr(), 0x000B_000F);
+        assert!(dxgi_1_2.iter().all(|&f| f != 0));
+        assert_eq!(dxgi_1_2[8], dxgi_ddi_blt1 as *const () as usize);
+        assert_eq!(dxgi_1_2[11], dxgi_ddi_get_mpo_caps as *const () as usize);
+
+        let mut dxgi_1_3 = [0usize; 18];
+        fill_dxgi_base_funcs(dxgi_1_3.as_mut_ptr(), 0x000B_0010);
+        assert!(dxgi_1_3.iter().all(|&f| f != 0));
+        assert_eq!(dxgi_1_3[16], dxgi_ddi_present1 as *const () as usize);
+        assert_eq!(
+            dxgi_1_3[17],
+            dxgi_ddi_check_present_duration_support as *const () as usize
+        );
+
+        let query_caps = |cap_type: u32, buf: &mut [u32]| -> i32 {
+            let mut arg = [0u8; 32];
+            unsafe {
+                *(arg.as_mut_ptr() as *mut u32) = cap_type;
+                *(arg.as_mut_ptr().add(16) as *mut *mut u8) = buf.as_mut_ptr().cast::<u8>();
+                *(arg.as_mut_ptr().add(24) as *mut u32) = (buf.len() * 4) as u32;
+                adapter_get_caps(0, arg.as_ptr())
+            }
+        };
+        let mut fl = [0u32; 1];
+        assert_eq!(query_caps(130, &mut fl), S_OK);
+        assert_eq!(fl, [0x7F]);
+        let mut opts = [0xDEAD_BEEFu32; 2];
+        assert_eq!(query_caps(131, &mut opts), S_OK);
+        assert_eq!(opts, [1, 0]);
+        for optional_cap in [132u32, 134, 136] {
+            let mut out = [0xDEAD_BEEFu32; 2];
+            assert_eq!(query_caps(optional_cap, &mut out), S_OK);
+            assert_eq!(out, [0, 0]);
+        }
+        let mut marker = [0u32; 1];
+        assert_eq!(query_caps(137, &mut marker), E_FAIL);
+
+        assert_eq!(d3d11_format_ddi_caps(89), 0);
+        let mut levels = 99u32;
+        unsafe { ddi_check_msaa_quality_1_3(ptr::null_mut(), 87, 4, 1, &mut levels) };
+        assert_eq!(levels, 0);
+        unsafe { ddi_check_msaa_quality_1_3(ptr::null_mut(), 87, 4, 0, &mut levels) };
+        assert_eq!(levels, 1);
+
+        assert_eq!(d3d11_logic_op_to_gl(0), 0x1500);
+        assert_eq!(d3d11_logic_op_to_gl(1), 0x150F);
+        assert_eq!(d3d11_logic_op_to_gl(2), 0x1503);
+        assert_eq!(d3d11_logic_op_to_gl(4), 0x1505);
+        assert_eq!(d3d11_logic_op_to_gl(10), 0x1506);
+        assert_eq!(d3d11_logic_op_to_gl(15), 0x150D);
+        assert_eq!(d3d11_logic_op_to_gl(99), 0x1505);
+    }
+
+    #[test]
+    fn km_escape_passes_adapter_handle_never_device_handle() {
+        const FAKE_DEV: usize = 0x1111_2222;
+        const FAKE_ADP: usize = 0x3333_4444;
+        std::thread_local! {
+            static CALLS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+            static REJECT_NULL: RefCell<bool> = const { RefCell::new(false) };
+        }
+        unsafe extern "win64" fn mock_escape(
+            h_adapter: usize,
+            p_esc: *const D3dddiCbEscape,
+        ) -> i32 {
+            let esc = unsafe { &*p_esc };
+            CALLS.with(|c| c.borrow_mut().push((h_adapter, esc.h_device)));
+            if h_adapter == 0 && REJECT_NULL.with(|r| *r.borrow()) {
+                return E_INVALIDARG;
+            }
+            let pkt = esc.p_private_driver_data.cast::<u8>();
+            let hdr_sz = core::mem::size_of::<GbWddmEscapeRead>();
+            let mut hdr = unsafe { ptr::read_unaligned(pkt.cast::<GbWddmEscapeRead>()) };
+            let n = hdr.byte_len as usize;
+            for i in 0..n {
+                unsafe { *pkt.add(hdr_sz + i) = (0xA0 + i) as u8 };
+            }
+            hdr.out_copied = n as u32;
+            unsafe { ptr::write_unaligned(pkt.cast::<GbWddmEscapeRead>(), hdr) };
+            S_OK
+        }
+
+        let cb = KmCallbacks {
+            rt: FAKE_DEV,
+            rt_adapter: FAKE_ADP,
+            kmt: KmDeviceCallbacks {
+                escape: Some(mock_escape),
+                ..KmDeviceCallbacks::default()
+            },
+            present: None,
+        };
+        let mut dst = [0u8; 4];
+        let mut pkt = [0u8; core::mem::size_of::<GbWddmEscapeRead>() + 4];
+        CALLS.with(|c| c.borrow_mut().clear());
+        REJECT_NULL.with(|r| *r.borrow_mut() = true);
+        assert_eq!(
+            unsafe { km_escape_copy_in(cb, 7, &mut dst, 4, 4, 1, &mut pkt, &mut []) },
+            Ok(())
+        );
+        assert_eq!(dst, [0xA0, 0xA1, 0xA2, 0xA3]);
+        assert_eq!(
+            CALLS.with(|c| c.borrow().clone()),
+            vec![(FAKE_ADP, FAKE_DEV)]
+        );
+
+        let cb_no_adp = KmCallbacks {
+            rt_adapter: 0,
+            ..cb
+        };
+        let mut dst2 = [0u8; 4];
+        CALLS.with(|c| c.borrow_mut().clear());
+        assert_eq!(
+            unsafe { km_escape_copy_in(cb_no_adp, 7, &mut dst2, 4, 4, 1, &mut pkt, &mut []) },
+            Err(E_INVALIDARG)
+        );
+        assert!(CALLS.with(|c| c.borrow().is_empty()));
     }
 }

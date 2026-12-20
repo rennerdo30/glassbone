@@ -104,6 +104,7 @@
 #define GB_PROC_INFO_GROUP_INFORMATION   47U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_MITIGATION_POLICY   52U
+#define GB_PROC_INFO_DYNAMIC_FUNC_TABLE  53U
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
 #define GB_PROC_INFO_COMMAND_LINE        60U
 #define GB_PROC_INFO_PROTECTION          61U
@@ -151,10 +152,11 @@ static_assert(sizeof(struct gb_process_priority_ex_u) == 4);
 #define GB_THRD_INFO_BASE_PRIORITY       3U
 #define GB_THRD_INFO_IMPERSONATION_TOKEN 5U
 #define GB_THRD_INFO_WIN32_START_ADDR    9U
-#define GB_THRD_INFO_IS_IO_PENDING       12U
+#define GB_THRD_INFO_AM_I_LAST_THREAD    12U
 #define GB_THRD_INFO_IDEAL_PROCESSOR     13U
-#define GB_THRD_INFO_IS_TERMINATED       16U
+#define GB_THRD_INFO_IS_IO_PENDING       16U
 #define GB_THRD_INFO_HIDE_FROM_DEBUGGER  17U
+#define GB_THRD_INFO_IS_TERMINATED       20U
 #define GB_THRD_INFO_SUSPEND_COUNT       35U
 #define GB_THRD_INFO_NAME                38U
 #define GB_THRD_INFO_SCHEDULER_SLOT      57U
@@ -2311,6 +2313,28 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		}
 		break;
 	}
+	case GB_PROC_INFO_DYNAMIC_FUNC_TABLE: {
+		struct {
+			u64 table;
+			u8 remove;
+			u8 pad[7];
+		} dft;
+
+		if (buf_len != sizeof(dft)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
+			st = STATUS_ACCESS_DENIED;
+		} else if (!buf_ptr ||
+			   copy_from_user(&dft, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(dft))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else if (!attrs || gb_ps_signaled(proc)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+		} else {
+			st = STATUS_SUCCESS;
+		}
+		break;
+	}
 	case GB_PROC_INFO_EXCEPTION_PORT:
 		st = gb_ps_set_exception_port(proc, granted, buf_ptr, buf_len);
 		break;
@@ -2764,10 +2788,11 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &addr, sizeof(addr));
 		break;
 	}
+	case GB_THRD_INFO_AM_I_LAST_THREAD:
 	case GB_THRD_INFO_IS_IO_PENDING: {
-		u32 pending = 0;
+		u32 val = 0;
 
-		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &pending, sizeof(pending));
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &val, sizeof(val));
 		break;
 	}
 	case GB_THRD_INFO_IS_TERMINATED: {

@@ -98,6 +98,14 @@ int main(void)
 		0x59, 0x9a, 0x3e, 0x5d, 0xd5, 0xe9, 0x00, 0x4b,
 		0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48,
 	};
+	static const uint8_t guid_session_display[16] = {
+		0x0e, 0xc2, 0x84, 0x2b, 0x23, 0xad, 0xdf, 0x4d,
+		0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5,
+	};
+	static const uint8_t guid_session_presence[16] = {
+		0x48, 0x45, 0x0f, 0x3c, 0x3f, 0xc0, 0x4d, 0x4c,
+		0xb9, 0xf2, 0x23, 0x7e, 0xde, 0x68, 0x63, 0x76,
+	};
 
 	g_fd = open("/dev/glassbone", O_RDWR);
 	if (g_fd < 0) {
@@ -269,6 +277,20 @@ int main(void)
 		      *(uint32_t *)val40 == 36U &&
 		      memcmp(val40 + 4, qbuf, 36) == 0,
 		      "0x3b(GUID_CONSOLE_DISPLAY_STATE) matches 0x3a WNF payload");
+
+		memset(val40, 0, sizeof(val40));
+		check(svc_call(s_power, POWER_SETTING_VALUE, PTR(guid_session_display), 16,
+			       PTR(val40), sizeof(val40), 0) == STATUS_SUCCESS &&
+		      *(uint32_t *)val40 == 36U &&
+		      *(uint32_t *)(val40 + 12) == 1U,
+		      "0x3b(GUID_SESSION_DISPLAY_STATUS) returns PowerMonitorOn (1)");
+
+		memset(val40, 0xFF, sizeof(val40));
+		check(svc_call(s_power, POWER_SETTING_VALUE, PTR(guid_session_presence), 16,
+			       PTR(val40), sizeof(val40), 0) == STATUS_SUCCESS &&
+		      *(uint32_t *)val40 == 36U &&
+		      *(uint32_t *)(val40 + 12) == 0U,
+		      "0x3b(GUID_SESSION_USER_PRESENCE) returns PowerUserPresent (0)");
 
 		/* Cross-process isolation & process-exit cleanup */
 		pid_t cpid = fork();

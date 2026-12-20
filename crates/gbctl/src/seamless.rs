@@ -171,7 +171,7 @@ impl WmShm {
         if ptr == usize::MAX as *mut c_void || ptr.is_null() {
             return None;
         }
-        let hdr = unsafe { &*(ptr as *const GbWmHeader) };
+        let hdr = unsafe { ptr::read_volatile(ptr.cast::<GbWmHeader>()) };
         if hdr.magic != GB_WM_MAGIC || hdr.version != GB_WM_VERSION {
             unsafe {
                 munmap(ptr, GB_WM_SHM_SIZE);
@@ -188,23 +188,31 @@ impl WmShm {
         })
     }
 
-    fn hdr(&self) -> &GbWmHeader {
-        unsafe { &*(self.ptr as *const GbWmHeader) }
+    fn hdr_ptr(&self) -> *const GbWmHeader {
+        self.ptr.cast::<GbWmHeader>()
     }
 
-    fn hdr_mut(&mut self) -> &mut GbWmHeader {
-        unsafe { &mut *(self.ptr as *mut GbWmHeader) }
+    fn hdr_mut_ptr(&mut self) -> *mut GbWmHeader {
+        self.ptr.cast::<GbWmHeader>()
+    }
+
+    fn read_hdr(&self) -> GbWmHeader {
+        unsafe { ptr::read_volatile(self.hdr_ptr()) }
+    }
+
+    fn atomic_u32_at(&self, byte_off: usize) -> &AtomicU32 {
+        unsafe { &*(self.ptr.add(byte_off) as *const AtomicU32) }
     }
 
     fn read_snapshot(&self) -> Option<WmSnapshot> {
         for _ in 0..8 {
-            let seq_ptr = unsafe { &*((self.ptr.add(8)) as *const AtomicU32) };
+            let seq_ptr = self.atomic_u32_at(core::mem::offset_of!(GbWmHeader, state_seq));
             let seq1 = seq_ptr.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
                 thread::yield_now();
                 continue;
             }
-            let hdr = unsafe { ptr::read_volatile(self.ptr.cast::<GbWmHeader>()) };
+            let hdr = self.read_hdr();
             if hdr.magic != GB_WM_MAGIC
                 || hdr.version != GB_WM_VERSION
                 || hdr.agent_pid == 0
@@ -258,26 +266,36 @@ impl WmShm {
         arg1: i32,
         timeout_ms: u64,
     ) -> Option<i32> {
-        let next_seq = {
-            let h = self.hdr_mut();
-            if h.cmd_seq != h.cmd_ack_seq {
+        let cmd_seq_off = core::mem::offset_of!(GbWmHeader, cmd_seq);
+        let ack_seq_off = core::mem::offset_of!(GbWmHeader, cmd_ack_seq);
+        let cur_seq = {
+            let cmd_seq_atom = self.atomic_u32_at(cmd_seq_off);
+            let ack_seq_atom = self.atomic_u32_at(ack_seq_off);
+            let cur = cmd_seq_atom.load(Ordering::Acquire);
+            if cur != ack_seq_atom.load(Ordering::Acquire) {
                 return None;
             }
-            h.cmd_op = op;
-            h.cmd_hwnd = hwnd;
-            h.cmd_arg0 = arg0;
-            h.cmd_arg1 = arg1;
-            h.cmd_result = 0;
-            h.cmd_seq.wrapping_add(1).max(1)
+            cur
         };
-        let cmd_seq_atom = unsafe { &*(self.ptr.add(0x28) as *const AtomicU32) };
-        let ack_seq_atom = unsafe { &*(self.ptr.add(0x2C) as *const AtomicU32) };
+        let hp = self.hdr_mut_ptr();
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).cmd_op), op);
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).cmd_hwnd), hwnd);
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).cmd_arg0), arg0);
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).cmd_arg1), arg1);
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).cmd_result), 0);
+        }
+        let next_seq = cur_seq.wrapping_add(1).max(1);
+        let cmd_seq_atom = self.atomic_u32_at(cmd_seq_off);
+        let ack_seq_atom = self.atomic_u32_at(ack_seq_off);
         cmd_seq_atom.store(next_seq, Ordering::Release);
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
             if ack_seq_atom.load(Ordering::Acquire) == next_seq {
-                return Some(self.hdr().cmd_result);
+                return Some(unsafe {
+                    ptr::read_volatile(ptr::addr_of!((*self.hdr_ptr()).cmd_result))
+                });
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -290,26 +308,44 @@ impl WmShm {
     }
 
     fn capture_into(&mut self, hwnd: u64, dst: &mut [u8], expect_w: u32, expect_h: u32) -> bool {
-        let previous = self.hdr().cap_seq;
-        let res = self
-            .send_cmd(GB_WM_CMD_CAPTURE, hwnd, 0, 0, 120)
-            .unwrap_or(0);
+        let previous = unsafe { ptr::read_volatile(ptr::addr_of!((*self.hdr_ptr()).cap_seq)) };
+        let send_res = self.send_cmd(GB_WM_CMD_CAPTURE, hwnd, 0, 0, 2000);
+        let Some(res) = send_res else {
+            eprintln!(
+                "[seamless] capture_into hwnd=0x{hwnd:x} {expect_w}x{expect_h} timed out (prev_seq={previous})"
+            );
+            return false;
+        };
         if res == 0 {
+            eprintln!(
+                "[seamless] capture_into hwnd=0x{hwnd:x} {expect_w}x{expect_h} returned 0 (prev_seq={previous})"
+            );
             return false;
         }
-        let h = self.hdr();
+        let h = self.read_hdr();
         if h.cap_hwnd != hwnd
             || h.cap_width != expect_w
             || h.cap_height != expect_h
             || h.cap_seq == previous
         {
+            eprintln!(
+                "[seamless] capture_into hwnd=0x{hwnd:x} mismatch got hwnd=0x{:x} {}x{} seq={} (expect {}x{} prev={previous})",
+                h.cap_hwnd, h.cap_width, h.cap_height, h.cap_seq, expect_w, expect_h
+            );
             return false;
         }
         let cw = expect_w as usize;
         let ch = expect_h as usize;
         let src_stride = h.cap_stride as usize;
         let dst_stride = expect_w as usize * 4;
-        if src_stride < dst_stride || src_stride * ch > GB_WM_CAPTURE_CAP {
+        if src_stride < dst_stride
+            || src_stride
+                .checked_mul(ch)
+                .is_none_or(|n| n > GB_WM_CAPTURE_CAP)
+        {
+            eprintln!(
+                "[seamless] capture_into hwnd=0x{hwnd:x} invalid stride src={src_stride} dst={dst_stride} ch={ch}"
+            );
             return false;
         }
         let src = unsafe {
@@ -1492,9 +1528,15 @@ pub fn run_seamless(
             }
         }
 
-        // Create non-popups first so popups find their parent xdg_surface immediately.
+        // Create non-popups bottom-to-top so the foreground window (idx 0) is
+        // created last on Wayland and stays on top; create popups after them.
         let mut order: Vec<usize> = (0..snap.windows.len()).collect();
-        order.sort_by_key(|&idx| usize::from((snap.windows[idx].flags & GB_WM_FLAG_POPUP) != 0));
+        order.sort_by_key(|&idx| {
+            (
+                usize::from((snap.windows[idx].flags & GB_WM_FLAG_POPUP) != 0),
+                std::cmp::Reverse(idx),
+            )
+        });
 
         let fb_stride = fb.info.stride as usize;
         let fb_bytes = fb.bytes();
@@ -1723,20 +1765,34 @@ mod presenter_tests {
         slot.as_mut_slice()[4..8].copy_from_slice(&GB_WM_VERSION.to_ne_bytes());
         let mut wm = WmShm::map(File::from(fd)).unwrap();
         wm.publisher_pid = 12;
-        wm.hdr_mut().agent_pid = 12;
-        wm.hdr_mut().state_seq = 1;
+        let hp = wm.hdr_mut_ptr();
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).agent_pid), 12);
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).state_seq), 1);
+        }
         assert!(wm.read_snapshot().is_none());
-        wm.hdr_mut().state_seq = 2;
-        wm.hdr_mut().window_count = GB_WM_MAX_WINDOWS as u32 + 1;
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).state_seq), 2);
+            ptr::write_volatile(
+                ptr::addr_of_mut!((*hp).window_count),
+                GB_WM_MAX_WINDOWS as u32 + 1,
+            );
+        }
         assert!(wm.read_snapshot().is_none());
-        wm.hdr_mut().window_count = 0;
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).window_count), 0);
+        }
         let snapshot = wm.next_snapshot().unwrap().unwrap();
         assert_eq!((snapshot.publisher_pid, snapshot.seq), (12, 2));
         wm.last_publish = Instant::now() - Duration::from_secs(3);
         assert!(wm.next_snapshot().is_err());
-        wm.hdr_mut().state_seq = 4;
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).state_seq), 4);
+        }
         assert_eq!(wm.next_snapshot().unwrap().unwrap().seq, 4);
-        wm.hdr_mut().agent_pid = 16;
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*hp).agent_pid), 16);
+        }
         assert!(wm.next_snapshot().is_err());
     }
 }

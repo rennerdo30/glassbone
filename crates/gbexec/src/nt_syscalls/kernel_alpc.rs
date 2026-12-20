@@ -39,19 +39,56 @@ pub fn send_wait_receive(args: &[u64; 11]) -> i32 {
     }
 }
 
+fn trace_alpc_enabled() -> bool {
+    super::TRACE_SYSCALLS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Dispatches Stage K6c ALPC system calls to `glassbone.ko`.
 pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
     if !is_available() {
         return None;
     }
     match name {
-        "NtAlpcCreatePort" => call_kernel(name, args),
+        "NtAlpcCreatePort" | "NtCreatePort" | "NtCreateWaitablePort" => {
+            let st = call_kernel(name, args)?;
+            if trace_alpc_enabled() {
+                let (_, pname) =
+                    super::read_obj_attr_path(args[1] as *const super::ObjectAttributes);
+                let out_h = if st >= 0 && args[0] != 0 {
+                    unsafe { *(args[0] as *const u64) }
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[gbexec-alpc] {name}('{pname}') -> h={out_h:#x} st={:#x}",
+                    st as u32
+                );
+            }
+            Some(st)
+        }
         "NtAlpcConnectPort" | "NtAlpcConnectPortEx" | "NtConnectPort" | "NtSecureConnectPort" => {
             loop {
                 let st = call_kernel(name, args)?;
                 if st == STATUS_KERNEL_APC {
                     let _ = deliver_pending_user_apcs();
                     continue;
+                }
+                if trace_alpc_enabled() {
+                    let pname = if name == "NtAlpcConnectPortEx" {
+                        super::read_obj_attr_path(args[1] as *const super::ObjectAttributes).1
+                    } else {
+                        super::read_unicode_string(args[1] as *const super::UnicodeString)
+                            .unwrap_or_default()
+                    };
+                    let out_h = if st >= 0 && args[0] != 0 {
+                        unsafe { *(args[0] as *const u64) }
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "[gbexec-alpc] {name}('{pname}') -> h={out_h:#x} st={:#x}",
+                        st as u32
+                    );
                 }
                 return Some(st);
             }
@@ -73,13 +110,89 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             if !kernel_sync::is_kernel_handle(args[1]) {
                 return Some(STATUS_INVALID_HANDLE);
             }
-            call_kernel(name, args)
+            let st = call_kernel(name, args)?;
+            if trace_alpc_enabled() {
+                let out_h = if st >= 0 && args[0] != 0 {
+                    unsafe { *(args[0] as *const u64) }
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[gbexec-alpc] Accept(listen={:#x}, accept={}) -> h={out_h:#x} st={:#x}",
+                    args[1], args[6], st as u32
+                );
+            }
+            Some(st)
         }
         "NtAlpcSendWaitReceivePort" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return Some(STATUS_INVALID_HANDLE);
             }
-            Some(send_wait_receive(args))
+            let st = send_wait_receive(args);
+            if trace_alpc_enabled() {
+                let stype = if args[2] != 0 {
+                    unsafe { *((args[2] + 4) as *const u16) }
+                } else {
+                    0
+                };
+                let smid = if args[2] != 0 {
+                    unsafe { *((args[2] + 24) as *const u32) }
+                } else {
+                    0
+                };
+                let rtype = if st >= 0 && args[4] != 0 {
+                    unsafe { *((args[4] + 4) as *const u16) }
+                } else {
+                    0
+                };
+                let rmid = if st >= 0 && args[4] != 0 {
+                    unsafe { *((args[4] + 24) as *const u32) }
+                } else {
+                    0
+                };
+                let rdlen = if st >= 0 && args[4] != 0 {
+                    unsafe { *(args[4] as *const u16) }
+                } else {
+                    0
+                };
+                if st >= 0 && args[4] != 0 && rdlen >= 4 {
+                    let nw = ((rdlen as usize) / 4).min(12);
+                    let mut words = String::new();
+                    for wi in 0..nw {
+                        let w = unsafe { *((args[4] + 40 + (wi * 4) as u64) as *const u32) };
+                        if wi > 0 {
+                            words.push(' ');
+                        }
+                        let _ = std::fmt::Write::write_fmt(&mut words, format_args!("{w:08x}"));
+                    }
+                    eprintln!(
+                        "[gbexec-alpc] SWR(h={:#x}, flg={:#x}, s={}(t={:#x},id={}), r={}(t={:#x},id={},dl={rdlen} [{words}])) -> {:#x}",
+                        args[0],
+                        args[1],
+                        args[2] != 0,
+                        stype,
+                        smid,
+                        args[4] != 0,
+                        rtype,
+                        rmid,
+                        st as u32
+                    );
+                } else {
+                    eprintln!(
+                        "[gbexec-alpc] SWR(h={:#x}, flg={:#x}, s={}(t={:#x},id={}), r={}(t={:#x},id={})) -> {:#x}",
+                        args[0],
+                        args[1],
+                        args[2] != 0,
+                        stype,
+                        smid,
+                        args[4] != 0,
+                        rtype,
+                        rmid,
+                        st as u32
+                    );
+                }
+            }
+            Some(st)
         }
         "NtAlpcSetInformation"
         | "NtAlpcQueryInformation"

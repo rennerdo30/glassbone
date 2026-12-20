@@ -277,5 +277,43 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
     let Some(id) = kernel_service(name) else {
         return STATUS_NOT_IMPLEMENTED;
     };
-    kernel_service_call(id, args)
+    let st = kernel_service_call(id, args);
+    if crate::runtime::TRACE_SYSCALLS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        match name {
+            "NtAccessCheck" if st == 0 && args[7] != 0 => {
+                let ast = unsafe { *(args[7] as *const u32) };
+                if ast != 0 {
+                    let g = if args[6] != 0 {
+                        unsafe { *(args[6] as *const u32) }
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "[gbexec-ac] NtAccessCheck(tok={:#x}, desired={:#x}) -> access_st={ast:#x} granted={g:#x}",
+                        args[1], args[2]
+                    );
+                }
+            }
+            "NtAccessCheckAndAuditAlarm" if st == 0 && args[9] != 0 => {
+                let ast = unsafe { *(args[9] as *const u32) };
+                if ast != 0 {
+                    let g = if args[8] != 0 {
+                        unsafe { *(args[8] as *const u32) }
+                    } else {
+                        0
+                    };
+                    eprintln!(
+                        "[gbexec-ac] NtAccessCheckAndAuditAlarm(desired={:#x}) -> access_st={ast:#x} granted={g:#x}",
+                        args[5]
+                    );
+                }
+            }
+            "NtQueryInformationToken" if st == 0 && args[1] == 12 && args[2] != 0 => {
+                let sid = unsafe { *(args[2] as *const u32) };
+                eprintln!("[gbexec-tok] TokenSessionId(h={:#x}) -> {sid}", args[0]);
+            }
+            _ => {}
+        }
+    }
+    st
 }

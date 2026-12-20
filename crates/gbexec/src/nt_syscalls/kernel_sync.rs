@@ -43,6 +43,7 @@ fn is_kernel_namespace_path(oa_ptr: u64) -> bool {
         low.starts_with("\\kernelobjects\\")
             || low.starts_with("\\sessions\\")
             || low.starts_with("\\basenamedobjects\\")
+            || low.starts_with("\\security\\")
     })
 }
 
@@ -274,6 +275,31 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
             set_args[5] = u64::from(period_ms);
             set_args[6] = prev_ptr;
             call_raw("NtSetTimer", &set_args)
+        }
+        "NtCreateEvent" | "NtOpenEvent" => {
+            let st = call_raw(name, args);
+            if crate::runtime::TRACE_SYSCALLS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                let oa_ptr = args[2];
+                let (root, ev_name) = if oa_ptr != 0 {
+                    let oa = unsafe { &*(oa_ptr as *const ObjectAttributes) };
+                    (
+                        oa.root_directory,
+                        read_unicode_string(oa.object_name).unwrap_or_default(),
+                    )
+                } else {
+                    (0, String::new())
+                };
+                let out_h = if st >= 0 && args[0] != 0 {
+                    unsafe { *(args[0] as *const u64) }
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[gbexec-ev] {name}(root={root:#x}, '{ev_name}', a3={:#x}, a4={:#x}) -> h={out_h:#x} st={:#x}",
+                    args[3], args[4], st as u32
+                );
+            }
+            st
         }
         _ => call_raw(name, args),
     }

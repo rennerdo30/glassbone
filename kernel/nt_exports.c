@@ -121,9 +121,6 @@ static ULONG     gb_init_safe_boot_mode;
 static struct workqueue_struct *gb_dpc_wq;
 static struct workqueue_struct *gb_work_wq;
 
-/* Per-CPU logical IRQL state (kept non-atomic-safe for sleeping helpers) */
-static DEFINE_PER_CPU(KIRQL, gb_cpu_irql);
-
 /* Tracked kernel handles (ZwOpenProcess, PsCreateSystemThread, ZwCreateFile, ZwOpenKey) */
 #define GB_KOBJ_REGKEY_MAGIC  0x4742524BU /* 'GBRK' */
 
@@ -244,13 +241,17 @@ static LIST_HEAD(gb_timers);
 /* Deferred DPC work item for KeInsertQueueDpc */
 struct gb_dpc_work_item {
 	struct work_struct work;
+	struct list_head   node;
 	struct gb_driver_activity *activity;
 	PKDPC              dpc;
 	PKDEFERRED_ROUTINE routine;
 	PVOID              ctx;
 	PVOID              arg1;
 	PVOID              arg2;
+	bool               cancelled;
 };
+static DEFINE_SPINLOCK(gb_dpc_lock);
+static LIST_HEAD(gb_dpc_pending);
 
 /* Notification & ObCallback registries */
 enum gb_notify_kind {
@@ -855,7 +856,8 @@ static NTSTATUS gb_khandle_free_entry(struct gb_khandle_entry *ent)
 			 */
 			if (gb_file_begin_cleanup(ent->object)) {
 				gb_input_cancel_file(ent->object);
-				st = gb_zw_file_end(ent->object, IRP_MJ_CLEANUP);
+				if (!gb_ke_is_unloading())
+					st = gb_zw_file_end(ent->object, IRP_MJ_CLEANUP);
 			}
 			gb_ob_dereference(ent->object);
 		}
@@ -1476,7 +1478,7 @@ static void gb_held_locks_release_task(struct task_struct *task)
 			break;
 	}
 	if (total_released > 0 && task == current)
-		raw_cpu_write(gb_cpu_irql, PASSIVE_LEVEL);
+		gb_ps_lower_current_irql(PASSIVE_LEVEL);
 }
 
 static void gb_held_locks_reset(void)
@@ -2350,7 +2352,7 @@ static NTSTATUS NTAPI nt_MmCopyMemory(PVOID target_addr,
 	return STATUS_INVALID_PARAMETER;
 }
 
-static BOOLEAN NTAPI nt_MmIsAddressValid(PVOID va)
+static ULONG NTAPI nt_MmIsAddressValid(PVOID va)
 {
 	u8 probe = 0;
 	unsigned long addr = (unsigned long)va;
@@ -2443,6 +2445,33 @@ void gb_nt_boot_fb_info(struct gb_fb_info *out)
 	out->size = GB_BOOT_FB_SIZE;
 	out->phys_addr = GB_BOOT_FB_PHYS;
 	out->active = READ_ONCE(gb_boot_fb) ? 1U : 0U;
+}
+
+void gb_nt_boot_fb_init(void)
+{
+	(void)gb_boot_fb_ensure();
+}
+
+void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch)
+{
+	void *fb = READ_ONCE(gb_boot_fb);
+	u32 copy_w, copy_h, row_bytes, y;
+
+	if (!fb || !src || !width || !height || !pitch)
+		return;
+	copy_w = min_t(u32, width, GB_BOOT_FB_WIDTH);
+	copy_h = min_t(u32, height, GB_BOOT_FB_HEIGHT);
+	row_bytes = copy_w * 4U;
+	if (row_bytes > pitch)
+		return;
+	if (copy_w == GB_BOOT_FB_WIDTH && pitch == GB_BOOT_FB_WIDTH * 4U) {
+		memcpy(fb, src, (size_t)copy_h * row_bytes);
+		return;
+	}
+	for (y = 0; y < copy_h; y++)
+		memcpy((u8 *)fb + (size_t)y * (GB_BOOT_FB_WIDTH * 4U),
+		       (const u8 *)src + (size_t)y * pitch,
+		       row_bytes);
 }
 
 int gb_nt_boot_fb_mmap(struct vm_area_struct *vma)
@@ -3362,21 +3391,17 @@ static ULONG NTAPI nt_KeGetCurrentProcessorNumber(void)
 
 static KIRQL NTAPI nt_KeGetCurrentIrql(void)
 {
-	return raw_cpu_read(gb_cpu_irql);
+	return (KIRQL)gb_ps_get_current_irql();
 }
 
 static KIRQL NTAPI nt_KfRaiseIrql(KIRQL new_irql)
 {
-	KIRQL old = raw_cpu_read(gb_cpu_irql);
-
-	if (new_irql > old)
-		raw_cpu_write(gb_cpu_irql, new_irql);
-	return old;
+	return (KIRQL)gb_ps_raise_current_irql((u8)new_irql);
 }
 
 static void NTAPI nt_KeLowerIrql(KIRQL new_irql)
 {
-	raw_cpu_write(gb_cpu_irql, new_irql);
+	gb_ps_lower_current_irql((u8)new_irql);
 }
 
 static KIRQL NTAPI nt_KeRaiseIrqlToDpcLevel(void)
@@ -3771,7 +3796,7 @@ static NTSTATUS NTAPI nt_ExReinitializeResourceLite(PERESOURCE res)
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_ExAcquireResourceExclusiveLite(PERESOURCE res, BOOLEAN wait)
+static ULONG NTAPI nt_ExAcquireResourceExclusiveLite(PERESOURCE res, BOOLEAN wait)
 {
 	struct gb_eresource_entry *ent;
 	unsigned long flags;
@@ -3902,12 +3927,12 @@ static BOOLEAN gb_eres_acquire_shared(PERESOURCE res, BOOLEAN wait, bool wait_fo
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_ExAcquireResourceSharedLite(PERESOURCE res, BOOLEAN wait)
+static ULONG NTAPI nt_ExAcquireResourceSharedLite(PERESOURCE res, BOOLEAN wait)
 {
 	return gb_eres_acquire_shared(res, wait, false);
 }
 
-static BOOLEAN NTAPI nt_ExAcquireSharedWaitForExclusive(PERESOURCE res, BOOLEAN wait)
+static ULONG NTAPI nt_ExAcquireSharedWaitForExclusive(PERESOURCE res, BOOLEAN wait)
 {
 	return gb_eres_acquire_shared(res, wait, true);
 }
@@ -4107,8 +4132,19 @@ static void gb_dpc_work_fn(struct work_struct *w)
 {
 	struct gb_dpc_work_item *item = container_of(w, struct gb_dpc_work_item, work);
 	struct gb_driver_scope scope;
+	unsigned long flags;
+	bool cancelled;
 
-	if (gb_ke_is_unloading())
+	spin_lock_irqsave(&gb_dpc_lock, flags);
+	cancelled = item->cancelled;
+	if (!cancelled) {
+		if (item->dpc && item->dpc->DpcData == item)
+			item->dpc->DpcData = NULL;
+		list_del_init(&item->node);
+	}
+	spin_unlock_irqrestore(&gb_dpc_lock, flags);
+
+	if (cancelled || gb_ke_is_unloading())
 		gb_driver_activity_put(item->activity);
 	else if (gb_driver_activity_enter(&scope, item->activity)) {
 		scope.dpc = true;
@@ -4133,28 +4169,58 @@ static void NTAPI nt_KeInitializeDpc(PKDPC dpc,
 	dpc->DeferredContext = deferred_context;
 }
 
-static BOOLEAN NTAPI nt_KeInsertQueueDpc(PKDPC dpc, PVOID sys_arg1, PVOID sys_arg2)
+static ULONG NTAPI nt_KeInsertQueueDpc(PKDPC dpc, PVOID sys_arg1, PVOID sys_arg2)
 {
 	struct gb_dpc_work_item *item;
+	unsigned long flags;
 
 	if (!dpc || !dpc->DeferredRoutine || !gb_dpc_wq)
 		return 0;
+
+	spin_lock_irqsave(&gb_dpc_lock, flags);
+	if (dpc->DpcData) {
+		spin_unlock_irqrestore(&gb_dpc_lock, flags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&gb_dpc_lock, flags);
 
 	item = kmalloc(sizeof(*item), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!item)
 		return 0;
 
 	INIT_WORK(&item->work, gb_dpc_work_fn);
+	INIT_LIST_HEAD(&item->node);
 	item->dpc = dpc;
 	item->routine = dpc->DeferredRoutine;
 	item->ctx = dpc->DeferredContext;
 	item->arg1 = sys_arg1;
 	item->arg2 = sys_arg2;
+	item->cancelled = false;
+	item->activity = gb_driver_activity_get(__builtin_return_address(0), item->routine);
+	if (!item->activity) {
+		kfree(item);
+		return 0;
+	}
+
+	spin_lock_irqsave(&gb_dpc_lock, flags);
+	if (dpc->DpcData) {
+		spin_unlock_irqrestore(&gb_dpc_lock, flags);
+		gb_driver_activity_put(item->activity);
+		kfree(item);
+		return 0;
+	}
 	dpc->SystemArgument1 = sys_arg1;
 	dpc->SystemArgument2 = sys_arg2;
+	dpc->DpcData = item;
+	list_add_tail(&item->node, &gb_dpc_pending);
+	spin_unlock_irqrestore(&gb_dpc_lock, flags);
 
-	item->activity = gb_driver_activity_get(__builtin_return_address(0), item->routine);
-	if (!item->activity || !queue_work(gb_dpc_wq, &item->work)) {
+	if (!queue_work(gb_dpc_wq, &item->work)) {
+		spin_lock_irqsave(&gb_dpc_lock, flags);
+		if (dpc->DpcData == item)
+			dpc->DpcData = NULL;
+		list_del_init(&item->node);
+		spin_unlock_irqrestore(&gb_dpc_lock, flags);
 		gb_driver_activity_put(item->activity);
 		kfree(item);
 		return 0;
@@ -4272,7 +4338,7 @@ static u64 gb_nt_timeout_to_usecs(LONGLONG due_time)
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_KeSetTimerEx(PKTIMER timer,
+static ULONG NTAPI nt_KeSetTimerEx(PKTIMER timer,
 				     LARGE_INTEGER due_time,
 				     LONG period_ms,
 				     PKDPC dpc)
@@ -4304,12 +4370,12 @@ static BOOLEAN NTAPI nt_KeSetTimerEx(PKTIMER timer,
 	return was_active ? 1 : 0;
 }
 
-static BOOLEAN NTAPI nt_KeSetTimer(PKTIMER timer, LARGE_INTEGER due_time, PKDPC dpc)
+static ULONG NTAPI nt_KeSetTimer(PKTIMER timer, LARGE_INTEGER due_time, PKDPC dpc)
 {
 	return nt_KeSetTimerEx(timer, due_time, 0, dpc);
 }
 
-static BOOLEAN NTAPI nt_KeCancelTimer(PKTIMER timer)
+static ULONG NTAPI nt_KeCancelTimer(PKTIMER timer)
 {
 	struct gb_timer_entry *te;
 	unsigned long flags;
@@ -4572,7 +4638,7 @@ static LONG NTAPI nt_RtlCompareUnicodeString(const UNICODE_STRING *s1,
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_RtlEqualUnicodeString(const UNICODE_STRING *s1,
+static ULONG NTAPI nt_RtlEqualUnicodeString(const UNICODE_STRING *s1,
 					      const UNICODE_STRING *s2,
 					      BOOLEAN case_insensitive)
 {
@@ -9467,7 +9533,7 @@ static int NTAPI nt_memcpy_s(PVOID dst, SIZE_T dst_sz, const void *src, SIZE_T c
 
 /* ---------------- Version, Hardware, Timing, Semaphores & Processor APIs ---------------- */
 
-static BOOLEAN NTAPI nt_PsGetVersion(PULONG major, PULONG minor,
+static ULONG NTAPI nt_PsGetVersion(PULONG major, PULONG minor,
 				     PULONG build, PUNICODE_STRING csd)
 {
 	if (major)
@@ -9547,7 +9613,7 @@ static void NTAPI nt_KeStallExecutionProcessor(ULONG microsecs)
 	}
 }
 
-static BOOLEAN NTAPI nt_KeIsExecutingDpc(void)
+static ULONG NTAPI nt_KeIsExecutingDpc(void)
 {
 	struct gb_driver_scope *scope = gb_driver_scope_mark();
 
@@ -9610,6 +9676,7 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 	dump_stack();
 	gb_eres_release_for_task(current);
 	gb_fast_res_release_for_task(current);
+	gb_ps_lower_current_irql(PASSIVE_LEVEL);
 	if (gb_nt_thread_driver())
 		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
 	gb_win64_try_bugcheck_unwind((u64)(u32)STATUS_UNSUCCESSFUL);
@@ -9645,7 +9712,7 @@ static KPRIORITY NTAPI nt_KeSetPriorityThread(PETHREAD thread, KPRIORITY priorit
 
 static KPROCESSOR_MODE NTAPI nt_ExGetPreviousMode(void)
 {
-	return KernelMode;
+	return gb_ps_get_previous_mode();
 }
 
 static LONG NTAPI nt_KeReadStateEvent(PKEVENT event)
@@ -9653,7 +9720,7 @@ static LONG NTAPI nt_KeReadStateEvent(PKEVENT event)
 	return event ? gb_ke_read_state(&event->Header) : 0;
 }
 
-static BOOLEAN NTAPI nt_KeReadStateTimer(PKTIMER timer)
+static ULONG NTAPI nt_KeReadStateTimer(PKTIMER timer)
 {
 	return (timer && gb_ke_read_state(&timer->Header) != 0) ? 1 : 0;
 }
@@ -9676,7 +9743,7 @@ static LONG NTAPI nt_KeReleaseSemaphore(PKSEMAPHORE sem, KPRIORITY inc,
 	return prev;
 }
 
-static BOOLEAN NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_time,
+static ULONG NTAPI nt_KeSetCoalescableTimer(PKTIMER timer, LARGE_INTEGER due_time,
 					      ULONG period, ULONG tolerable_delay,
 					      PKDPC dpc)
 {
@@ -10031,15 +10098,16 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 					       PHANDLE out_handle)
 {
 	enum gb_khandle_kind kind;
+	ACCESS_MASK eff;
 	HANDLE h;
 
 	(void)handle_attrs;
-	(void)passed_access_state;
 	(void)access_mode;
 
 	if (!object || !out_handle)
 		return STATUS_INVALID_PARAMETER;
 	*out_handle = NULL;
+	eff = gb_ob_effective_access(passed_access_state, desired_access);
 
 	if (gb_ps_is_process(object))
 		kind = GB_KHND_PROCESS;
@@ -10053,7 +10121,14 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 					object, obj_type);
 			return STATUS_OBJECT_TYPE_MISMATCH;
 		}
-		st = gb_ob_create_handle(object, desired_access, handle_attrs, out_handle);
+		st = gb_ob_create_handle(object, eff, handle_attrs, out_handle);
+		if (NT_SUCCESS(st) && passed_access_state)
+			gb_ob_record_access_state(passed_access_state, object, eff);
+		if (unlikely(gb_trace_session && gb_ex_composition_type &&
+			     gb_ob_type_of(object) == gb_ex_composition_type))
+			pr_info("glassbone[ob]: ObOpenObjectByPointer(comp obj=%px as=%px acc=0x%x eff=0x%x attrs=0x%x mode=%u) -> 0x%08x h=%px\n",
+				object, passed_access_state, (u32)desired_access, (u32)eff,
+				(u32)handle_attrs, (u32)access_mode, (u32)st, *out_handle);
 		if (unlikely(gb_trace_nt))
 			pr_info("glassbone[trace]: ObOpenObjectByPointer(ob=%px) -> 0x%08x h=%px\n",
 				object, (u32)st, *out_handle);
@@ -10066,11 +10141,13 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
 
 	if (!gb_ps_reference(object))
 		return STATUS_INVALID_PARAMETER;
-	h = gb_khandle_alloc(kind, object, NULL, NULL, desired_access);
+	h = gb_khandle_alloc(kind, object, NULL, NULL, eff);
 	if (!h) {
 		gb_ps_dereference(object);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
+	if (passed_access_state)
+		gb_ob_record_access_state(passed_access_state, object, eff);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: ObOpenObjectByPointer(obj=%px type=%px) -> 0x%08x\n",
 			object, obj_type, (u32)STATUS_SUCCESS);
@@ -10104,13 +10181,13 @@ static LONG_PTR NTAPI nt_ObfDereferenceObjectWithTag(PVOID object, ULONG tag)
 	return nt_ObfDereferenceObject(object);
 }
 
-static BOOLEAN NTAPI nt_IoIs32bitProcess(PIRP irp)
+static ULONG NTAPI nt_IoIs32bitProcess(PIRP irp)
 {
 	(void)irp;
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_IoIsWdmVersionAvailable(UCHAR major_ver, UCHAR minor_ver)
+static ULONG NTAPI nt_IoIsWdmVersionAvailable(UCHAR major_ver, UCHAR minor_ver)
 {
 	if (major_ver < 6)
 		return 1;
@@ -10142,7 +10219,7 @@ static void NTAPI nt_ExInitializePushLock(PEX_PUSH_LOCK push_lock)
 		*push_lock = 0;
 }
 
-static BOOLEAN NTAPI nt_ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG flags)
+static ULONG NTAPI nt_ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG flags)
 {
 	(void)flags;
 	if (!push_lock)
@@ -10205,7 +10282,7 @@ static void NTAPI nt_ExAcquirePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG fl
 				return;
 			continue;
 		}
-		if ((cur & ~0xFULL) != 0ULL) {
+		if ((cur & ~0xFULL) != 0ULL && (cur & 0x2ULL) == 0ULL) {
 			ULONG_PTR next = (cur + 0x10ULL) | 1ULL;
 
 			if (__sync_bool_compare_and_swap(push_lock, cur, next))
@@ -10265,7 +10342,7 @@ static void NTAPI nt_ExReInitializeRundownProtection(PEX_RUNDOWN_REF ref)
 		__sync_lock_test_and_set(&ref->Count, 0);
 }
 
-static BOOLEAN NTAPI nt_ExAcquireRundownProtection(PEX_RUNDOWN_REF ref)
+static ULONG NTAPI nt_ExAcquireRundownProtection(PEX_RUNDOWN_REF ref)
 {
 	if (!ref)
 		return 0;
@@ -10667,7 +10744,7 @@ static PVOID NTAPI nt_ExAllocateTimer(PEXT_CALLBACK callback,
 	return (PVOID)et;
 }
 
-static BOOLEAN NTAPI nt_ExSetTimer(PVOID timer, LONGLONG due_time,
+static ULONG NTAPI nt_ExSetTimer(PVOID timer, LONGLONG due_time,
 				   LONGLONG period, PVOID parameters)
 {
 	struct gb_extimer_entry *et = (struct gb_extimer_entry *)timer;
@@ -10686,7 +10763,7 @@ static BOOLEAN NTAPI nt_ExSetTimer(PVOID timer, LONGLONG due_time,
 	return was_active ? 1 : 0;
 }
 
-static BOOLEAN NTAPI nt_ExCancelTimer(PVOID timer, PVOID parameters)
+static ULONG NTAPI nt_ExCancelTimer(PVOID timer, PVOID parameters)
 {
 	struct gb_extimer_entry *et = (struct gb_extimer_entry *)timer;
 	bool was_active;
@@ -10700,7 +10777,7 @@ static BOOLEAN NTAPI nt_ExCancelTimer(PVOID timer, PVOID parameters)
 	return was_active ? 1 : 0;
 }
 
-static BOOLEAN NTAPI nt_ExDeleteTimer(PVOID timer, BOOLEAN cancel,
+static ULONG NTAPI nt_ExDeleteTimer(PVOID timer, BOOLEAN cancel,
 				      BOOLEAN wait, PEXT_DELETE_PARAMETERS params)
 {
 	struct gb_extimer_entry *et = (struct gb_extimer_entry *)timer;
@@ -11199,7 +11276,7 @@ static void NTAPI nt_IoReuseIrp(PIRP irp, NTSTATUS status)
 	irp->IoStatus.Status = status;
 }
 
-static BOOLEAN NTAPI nt_IoCancelIrp(PIRP irp)
+static ULONG NTAPI nt_IoCancelIrp(PIRP irp)
 {
 	if (!irp)
 		return 0;
@@ -11231,9 +11308,17 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 		u8 major = sl->MajorFunction;
 		u32 ioctl_c = (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL)
 			      ? sl->Parameters.DeviceIoControl.IoControlCode : 0U;
-		NTSTATUS st = (NTSTATUS)gb_win64_call2(fn,
-						       (u64)(uintptr_t)dev_obj,
-						       (u64)(uintptr_t)irp);
+		KPROCESSOR_MODE prev_mode = KernelMode;
+		bool switch_mode = (irp->RequestorMode == KernelMode);
+		NTSTATUS st;
+
+		if (switch_mode)
+			prev_mode = gb_ps_set_previous_mode(KernelMode);
+		st = (NTSTATUS)gb_win64_call2(fn,
+					      (u64)(uintptr_t)dev_obj,
+					      (u64)(uintptr_t)irp);
+		if (switch_mode)
+			gb_ps_set_previous_mode(prev_mode);
 		gb_driver_scope_leave(&scope);
 		if (unlikely(gb_trace_nt) &&
 		    (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL))
@@ -11272,7 +11357,7 @@ static NTSTATUS NTAPI gb_fwd_sync_completion(PDEVICE_OBJECT dev, PIRP irp, PVOID
 	return (NTSTATUS)0xC0000016L; /* STATUS_MORE_PROCESSING_REQUIRED */
 }
 
-static BOOLEAN NTAPI nt_IoForwardIrpSynchronously(PDEVICE_OBJECT dev_obj, PIRP irp)
+static ULONG NTAPI nt_IoForwardIrpSynchronously(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	KEVENT ev;
 	PIO_STACK_LOCATION cur, next;
@@ -12276,7 +12361,7 @@ static NTSTATUS NTAPI nt_RtlNotifyFeatureUsage(PVOID report)
 
 /* ---------------- RTL Extended Strings, GUIDs, BitMaps, Security Descriptors & Registry ---------------- */
 
-static BOOLEAN NTAPI nt_RtlPrefixUnicodeString(const UNICODE_STRING *prefix,
+static ULONG NTAPI nt_RtlPrefixUnicodeString(const UNICODE_STRING *prefix,
 					       const UNICODE_STRING *str,
 					       BOOLEAN case_insensitive)
 {
@@ -12550,7 +12635,7 @@ static void NTAPI nt_RtlClearBit(PRTL_BITMAP bm, ULONG bit)
 	bm->Buffer[bit >> 5] &= ~(1U << (bit & 31));
 }
 
-static BOOLEAN NTAPI nt_RtlTestBit(const RTL_BITMAP *bm, ULONG bit)
+static ULONG NTAPI nt_RtlTestBit(const RTL_BITMAP *bm, ULONG bit)
 {
 	if (!bm || !bm->Buffer || bit >= bm->SizeOfBitMap)
 		return 0;
@@ -12639,7 +12724,7 @@ static bool gb_bm_ex_test(const GB_RTL_BITMAP_EX *bm, ULONG64 bit)
 	return (bm->Buffer[bit / 64ULL] & BIT_ULL(bit & 63ULL)) != 0ULL;
 }
 
-static BOOLEAN NTAPI nt_RtlAreBitsClearEx(const GB_RTL_BITMAP_EX *bm, ULONG64 start, ULONG64 count)
+static ULONG NTAPI nt_RtlAreBitsClearEx(const GB_RTL_BITMAP_EX *bm, ULONG64 start, ULONG64 count)
 {
 	ULONG64 i;
 
@@ -12773,7 +12858,7 @@ static PULONG NTAPI nt_RtlSubAuthoritySid(PSID sid, ULONG sub_auth_idx)
 	return &sid->SubAuthority[sub_auth_idx];
 }
 
-static BOOLEAN NTAPI nt_RtlEqualSid(PSID s1, PSID s2)
+static ULONG NTAPI nt_RtlEqualSid(PSID s1, PSID s2)
 {
 	ULONG len1, len2;
 
@@ -13895,53 +13980,50 @@ static LONGLONG NTAPI nt_PsGetProcessCreateTimeQuadPart(PEPROCESS proc)
 	return *(LONGLONG *)gb_ps_field(proc, gb_ps_layout.eprocess_create_time);
 }
 
-static BOOLEAN NTAPI nt_PsIsProtectedProcess(PEPROCESS proc)
+/*
+ * Return LOGICAL (ULONG, 32-bit zero-extended in RAX) rather than 8-bit BOOLEAN:
+ * ntoskrnl's PsIsProtectedProcess* / PsIsSystemThread / PsIsThreadTerminating
+ * are called by Windows kernel modules (e.g. win32kfull!NtUserLoadUserApiHook)
+ * that test full 32-bit EAX, whereas GCC returning 8-bit BOOLEAN can leave
+ * caller garbage in bits 8..31 of EAX.
+ */
+static ULONG NTAPI nt_PsIsProtectedProcess(PEPROCESS proc)
 {
 	u8 prot;
-	BOOLEAN res;
 
 	if (!proc)
-		return 0;
+		return 0U;
 	prot = READ_ONCE(*(u8 *)gb_ps_field(proc, gb_ps_layout.eprocess_protection));
-	res = (prot & 0x7U) != 0 ? 1 : 0;
-	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD)))
-		pr_info("glassbone[se]: kPsIsProtectedProcess pid=%d prot=0x%02x -> %u\n",
-			gb_ps_process_linux_tgid(proc), (u32)prot, (u32)res);
-	return res;
+	return (prot & 0x7U) != 0U ? 1U : 0U;
 }
 
-static BOOLEAN NTAPI nt_PsIsProtectedProcessLight(PEPROCESS proc)
+static ULONG NTAPI nt_PsIsProtectedProcessLight(PEPROCESS proc)
 {
 	u8 prot;
-	BOOLEAN res;
 
 	if (!proc)
-		return 0;
+		return 0U;
 	prot = READ_ONCE(*(u8 *)gb_ps_field(proc, gb_ps_layout.eprocess_protection));
-	res = (prot & 0x7U) == 1U ? 1 : 0;
-	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD)))
-		pr_info("glassbone[se]: kPsIsProtectedProcessLight pid=%d prot=0x%02x -> %u\n",
-			gb_ps_process_linux_tgid(proc), (u32)prot, (u32)res);
-	return res;
+	return (prot & 0x7U) == 1U ? 1U : 0U;
 }
 
-static BOOLEAN NTAPI nt_PsIsSystemThread(PETHREAD thread)
+static ULONG NTAPI nt_PsIsSystemThread(PETHREAD thread)
 {
 	if (!thread)
 		thread = gb_ps_current_thread();
-	return gb_ps_is_system_thread(thread) ? 1 : 0;
+	return gb_ps_is_system_thread(thread) ? 1U : 0U;
 }
 
-static BOOLEAN NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
+static ULONG NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
 {
 	if (!thread)
 		thread = gb_ps_current_thread();
 	if (!thread)
-		return 0;
+		return 0U;
 	if (thread == gb_ps_current_thread())
 		return ((current->flags & PF_EXITING) || fatal_signal_pending(current) ||
-			gb_w32_current_frame_aborted()) ? 1 : 0;
-	return gb_ps_signaled(thread) ? 1 : 0;
+			gb_w32_current_frame_aborted()) ? 1U : 0U;
+	return gb_ps_signaled(thread) ? 1U : 0U;
 }
 
 static PVOID NTAPI nt_PsGetThreadTeb(PETHREAD thread)
@@ -14156,8 +14238,12 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 				return st;
 			if (!obj)
 				return STATUS_OBJECT_NAME_NOT_FOUND;
-			st = gb_ob_create_handle(obj, desired_access ? desired_access : 0x001F01FFU,
-						 obj_attr->Attributes, out_handle);
+			{
+				ACCESS_MASK eff = gb_ob_effective_access(access_state, desired_access);
+
+				st = gb_ob_create_handle(obj, eff ? eff : 0x001F01FFU,
+							 obj_attr->Attributes, out_handle);
+			}
 			gb_ob_dereference(obj);
 			if (unlikely(gb_trace_nt))
 				pr_info("glassbone[trace]: ObOpenObjectByName(winsta_parse) -> 0x%08x h=%px\n",
@@ -14346,7 +14432,7 @@ static PVOID gb_mm_highest_user_address = (PVOID)0x00007FFFFFFEFFFFULL;
 static PVOID gb_mm_system_range_start   = (PVOID)0xFFFF800000000000ULL;
 static PVOID gb_mm_bad_pointer          = (PVOID)0xFFFFFFFFFFF00000ULL;
 
-static BOOLEAN NTAPI nt_MmIsNonPagedSystemAddressValid(PVOID va)
+static ULONG NTAPI nt_MmIsNonPagedSystemAddressValid(PVOID va)
 {
 	return nt_MmIsAddressValid(va);
 }
@@ -14437,7 +14523,7 @@ static void NTAPI nt_MmFreeContiguousMemorySpecifyCache(PVOID base, SIZE_T num_b
 	nt_ExFreePool(base);
 }
 
-static BOOLEAN NTAPI nt_MmIsIoSpaceActive(PHYSICAL_ADDRESS start, SIZE_T num_bytes)
+static ULONG NTAPI nt_MmIsIoSpaceActive(PHYSICAL_ADDRESS start, SIZE_T num_bytes)
 {
 	u64 s = (u64)start.QuadPart;
 	u64 e = s + (u64)num_bytes;
@@ -14481,7 +14567,7 @@ static struct {
 } gb_ps_partition_type_obj = { 0x74726150U };
 static PVOID gb_ps_partition_type = &gb_ps_partition_type_obj;
 
-static BOOLEAN NTAPI nt_PsIsProcessCommitRelinquished(PEPROCESS proc)
+static ULONG NTAPI nt_PsIsProcessCommitRelinquished(PEPROCESS proc)
 {
 	(void)proc;
 	return 0;
@@ -14821,7 +14907,7 @@ static void NTAPI nt_KeRevertToUserGroupAffinityThread(PGROUP_AFFINITY prev_affi
 	(void)prev_affinity;
 }
 
-static BOOLEAN NTAPI nt_KeAreAllApcsDisabled(void)
+static ULONG NTAPI nt_KeAreAllApcsDisabled(void)
 {
 	PETHREAD t;
 
@@ -14833,7 +14919,7 @@ static BOOLEAN NTAPI nt_KeAreAllApcsDisabled(void)
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_KeAreApcsDisabled(void)
+static ULONG NTAPI nt_KeAreApcsDisabled(void)
 {
 	PETHREAD t;
 
@@ -14861,11 +14947,8 @@ static void NTAPI nt_KeInitializeApc(PVOID apc, PETHREAD thread, ULONG env,
 		memset(apc, 0, 88);
 }
 
-static BOOLEAN NTAPI nt_KeInsertQueueApc(PVOID apc, PVOID a1, PVOID a2, LONG inc)
+static ULONG NTAPI nt_KeInsertQueueApc(PVOID apc, PVOID a1, PVOID a2, LONG inc)
 {
-	(void)apc;
-	(void)a1;
-	(void)a2;
 	(void)inc;
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: KeInsertQueueApc(apc=%px)\n", apc);
@@ -14913,13 +14996,13 @@ static void NTAPI nt_KeSignalCallDpcDone(PVOID sys_arg1)
 	(void)sys_arg1;
 }
 
-static BOOLEAN NTAPI nt_KeSignalCallDpcSynchronize(PVOID sys_arg2)
+static ULONG NTAPI nt_KeSignalCallDpcSynchronize(PVOID sys_arg2)
 {
 	(void)sys_arg2;
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_KeRegisterBugCheckCallback(PVOID rec, PVOID fn, PVOID buf,
+static ULONG NTAPI nt_KeRegisterBugCheckCallback(PVOID rec, PVOID fn, PVOID buf,
 						   ULONG len, PUCHAR comp)
 {
 	(void)rec;
@@ -14930,7 +15013,7 @@ static BOOLEAN NTAPI nt_KeRegisterBugCheckCallback(PVOID rec, PVOID fn, PVOID bu
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_KeRegisterBugCheckReasonCallback(PVOID rec, PVOID fn, ULONG reason,
+static ULONG NTAPI nt_KeRegisterBugCheckReasonCallback(PVOID rec, PVOID fn, ULONG reason,
 							 PUCHAR comp)
 {
 	(void)rec;
@@ -14940,7 +15023,7 @@ static BOOLEAN NTAPI nt_KeRegisterBugCheckReasonCallback(PVOID rec, PVOID fn, UL
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_KeDeregisterBugCheckReasonCallback(PVOID rec)
+static ULONG NTAPI nt_KeDeregisterBugCheckReasonCallback(PVOID rec)
 {
 	(void)rec;
 	return 1;
@@ -14958,7 +15041,7 @@ static NTSTATUS NTAPI nt_KeDeregisterNmiCallback(PVOID handle)
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_KeTryToAcquireGuardedMutex(PVOID gm)
+static ULONG NTAPI nt_KeTryToAcquireGuardedMutex(PVOID gm)
 {
 	PFAST_MUTEX fm = (PFAST_MUTEX)gm;
 
@@ -14971,14 +15054,14 @@ static BOOLEAN NTAPI nt_KeTryToAcquireGuardedMutex(PVOID gm)
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_KeAlertThread(PETHREAD thread, KPROCESSOR_MODE mode)
+static ULONG NTAPI nt_KeAlertThread(PETHREAD thread, KPROCESSOR_MODE mode)
 {
 	(void)thread;
 	(void)mode;
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_KeTestAlertThread(KPROCESSOR_MODE mode)
+static ULONG NTAPI nt_KeTestAlertThread(KPROCESSOR_MODE mode)
 {
 	(void)mode;
 	return 0;
@@ -15791,7 +15874,7 @@ static PVOID gb_se_pool_alloc_zero(size_t size)
 	return gb_pool_alloc_common(size, 0x6B546553U, true);
 }
 
-static BOOLEAN NTAPI nt_SeSinglePrivilegeCheck(LUID priv, KPROCESSOR_MODE prev_mode)
+static ULONG NTAPI nt_SeSinglePrivilegeCheck(LUID priv, KPROCESSOR_MODE prev_mode)
 {
 	u64 luid = ((u64)(u32)priv.HighPart * 0x100000000ULL) | (u64)priv.LowPart;
 	BOOLEAN ok = gb_se_single_privilege_check(luid, (u8)prev_mode);
@@ -15856,7 +15939,7 @@ static void NTAPI nt_SeReleaseSubjectContext(PVOID ctx)
 	gb_se_release_subject_context(ctx);
 }
 
-static BOOLEAN NTAPI nt_SePrivilegeCheck(PVOID req_privs, PVOID subj_ctx, KPROCESSOR_MODE mode)
+static ULONG NTAPI nt_SePrivilegeCheck(PVOID req_privs, PVOID subj_ctx, KPROCESSOR_MODE mode)
 {
 	BOOLEAN ok = gb_se_privilege_check_kernel(req_privs, subj_ctx, (u8)mode);
 
@@ -15875,7 +15958,7 @@ static BOOLEAN NTAPI nt_SePrivilegeCheck(PVOID req_privs, PVOID subj_ctx, KPROCE
 	return ok;
 }
 
-static BOOLEAN NTAPI nt_SeTokenIsAdmin(PVOID token)
+static ULONG NTAPI nt_SeTokenIsAdmin(PVOID token)
 {
 	BOOLEAN ok = gb_se_token_is_admin(token);
 
@@ -16300,7 +16383,7 @@ static PVOID NTAPI nt_RtlFindExportedRoutineByName(PVOID base, const char *routi
 	return NULL;
 }
 
-static BOOLEAN NTAPI nt_RtlCreateUnicodeString(PUNICODE_STRING dst, const WCHAR *src)
+static ULONG NTAPI nt_RtlCreateUnicodeString(PUNICODE_STRING dst, const WCHAR *src)
 {
 	SIZE_T n;
 	WCHAR *buf;
@@ -16449,7 +16532,7 @@ static LONG NTAPI nt_RtlCompareString(const ANSI_STRING *s1, const ANSI_STRING *
 	return (LONG)s1->Length - (LONG)s2->Length;
 }
 
-static BOOLEAN NTAPI nt_RtlEqualString(const ANSI_STRING *s1, const ANSI_STRING *s2,
+static ULONG NTAPI nt_RtlEqualString(const ANSI_STRING *s1, const ANSI_STRING *s2,
 				       BOOLEAN case_insensitive)
 {
 	return nt_RtlCompareString(s1, s2, case_insensitive) == 0 ? 1 : 0;
@@ -16502,7 +16585,7 @@ static void NTAPI nt_RtlTimeToTimeFields(PLARGE_INTEGER time_val, PTIME_FIELDS t
 	tf->Weekday = (int16_t)tm_val.tm_wday;
 }
 
-static BOOLEAN NTAPI nt_RtlTimeFieldsToTime(PTIME_FIELDS tf, PLARGE_INTEGER time_val)
+static ULONG NTAPI nt_RtlTimeFieldsToTime(PTIME_FIELDS tf, PLARGE_INTEGER time_val)
 {
 	time64_t secs;
 
@@ -16520,7 +16603,7 @@ static void NTAPI nt_RtlSecondsSince1970ToTime(ULONG elapsed_secs, PLARGE_INTEGE
 		time_val->QuadPart = (LONGLONG)elapsed_secs * 10000000LL + 116444736000000000LL;
 }
 
-static BOOLEAN NTAPI nt_RtlTimeToSecondsSince1970(PLARGE_INTEGER time_val, PULONG elapsed_secs)
+static ULONG NTAPI nt_RtlTimeToSecondsSince1970(PLARGE_INTEGER time_val, PULONG elapsed_secs)
 {
 	s64 secs;
 
@@ -16692,7 +16775,7 @@ static HANDLE NTAPI flt_FltGetRequestorProcessIdEx(PVOID cb_data)
 	return nt_PsGetCurrentProcessId();
 }
 
-static BOOLEAN NTAPI flt_FltIs32bitProcess(PVOID cb_data)
+static ULONG NTAPI flt_FltIs32bitProcess(PVOID cb_data)
 {
 	(void)cb_data;
 	return 0;
@@ -16882,7 +16965,7 @@ static void NTAPI flt_FltSetCallbackDataDirty(PVOID data)
 	(void)data;
 }
 
-static BOOLEAN NTAPI flt_FltIsCallbackDataDirty(PVOID data)
+static ULONG NTAPI flt_FltIsCallbackDataDirty(PVOID data)
 {
 	(void)data;
 	return 0;
@@ -16949,7 +17032,7 @@ static void NTAPI nt_ExfTryToWakePushLock(PULONG_PTR push_lock)
 	(void)push_lock;
 }
 
-static BOOLEAN NTAPI nt_ExAcquireRundownProtectionEx(PVOID run_ref, ULONG count)
+static ULONG NTAPI nt_ExAcquireRundownProtectionEx(PVOID run_ref, ULONG count)
 {
 	(void)count;
 	return nt_ExAcquireRundownProtection(run_ref);
@@ -17003,7 +17086,7 @@ static void NTAPI nt_ExConvertExclusiveToSharedLite(PVOID res)
 		wake_up_all(&ent->wq);
 }
 
-static BOOLEAN NTAPI nt_ExIsResourceAcquiredExclusiveLite(PVOID res)
+static ULONG NTAPI nt_ExIsResourceAcquiredExclusiveLite(PVOID res)
 {
 	struct gb_eresource_entry *ent;
 	unsigned long flags;
@@ -17080,7 +17163,7 @@ static void NTAPI nt_ExReleaseResourceAndLeaveCriticalRegion(PVOID res)
 	nt_KeLeaveCriticalRegion();
 }
 
-static BOOLEAN NTAPI nt_KeTryToAcquireSpinLockAtDpcLevel(PVOID lock)
+static ULONG NTAPI nt_KeTryToAcquireSpinLockAtDpcLevel(PVOID lock)
 {
 	if (!lock)
 		return 0;
@@ -17106,7 +17189,7 @@ static void NTAPI nt_ObReleaseObjectSecurity(PVOID sd, BOOLEAN mem_alloc)
 		nt_ExFreePool(sd);
 }
 
-static BOOLEAN NTAPI nt_ObReferenceObjectSafe(PVOID obj)
+static ULONG NTAPI nt_ObReferenceObjectSafe(PVOID obj)
 {
 	if (!obj)
 		return 0;
@@ -19369,7 +19452,7 @@ static inline ULONG gb_rtl_ht_bucket(const struct gb_rtl_hash_table *ht, ULONG_P
 	return (ULONG)((h >> 32) ^ h) & ht->DivisorMask;
 }
 
-static BOOLEAN NTAPI nt_RtlCreateHashTable(struct gb_rtl_hash_table **out_ht,
+static ULONG NTAPI nt_RtlCreateHashTable(struct gb_rtl_hash_table **out_ht,
 					   ULONG shift, ULONG flags)
 {
 	struct gb_rtl_hash_table *ht;
@@ -19422,7 +19505,7 @@ static void NTAPI nt_RtlDeleteHashTable(struct gb_rtl_hash_table *ht)
 		nt_ExFreePool(ht);
 }
 
-static BOOLEAN NTAPI nt_RtlInsertEntryHashTable(struct gb_rtl_hash_table *ht,
+static ULONG NTAPI nt_RtlInsertEntryHashTable(struct gb_rtl_hash_table *ht,
 						struct gb_rtl_hash_entry *entry,
 						ULONG_PTR sig,
 						struct gb_rtl_hash_ctx *ctx)
@@ -19454,7 +19537,7 @@ static BOOLEAN NTAPI nt_RtlInsertEntryHashTable(struct gb_rtl_hash_table *ht,
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_RtlRemoveEntryHashTable(struct gb_rtl_hash_table *ht,
+static ULONG NTAPI nt_RtlRemoveEntryHashTable(struct gb_rtl_hash_table *ht,
 						struct gb_rtl_hash_entry *entry,
 						struct gb_rtl_hash_ctx *ctx)
 {
@@ -19529,7 +19612,7 @@ nt_RtlGetNextEntryHashTable(struct gb_rtl_hash_table *ht,
 	return NULL;
 }
 
-static BOOLEAN NTAPI nt_RtlInitEnumerationHashTable(struct gb_rtl_hash_table *ht,
+static ULONG NTAPI nt_RtlInitEnumerationHashTable(struct gb_rtl_hash_table *ht,
 						    struct gb_rtl_hash_enum *en)
 {
 	LIST_ENTRY *buckets;
@@ -19598,7 +19681,7 @@ static void NTAPI nt_PoSetSystemState(ULONG flags)
 	(void)flags;
 }
 
-static BOOLEAN NTAPI nt_PoGetSystemWake(PIRP irp)
+static ULONG NTAPI nt_PoGetSystemWake(PIRP irp)
 {
 	(void)irp;
 	return 0;
@@ -19994,21 +20077,21 @@ static void NTAPI nt_MmProbeAndLockProcessPages(PMDL mdl, PEPROCESS proc,
 	gb_mdl_probe_and_lock_for_process(mdl, proc, mode, op);
 }
 
-static BOOLEAN NTAPI nt_MmFlushImageSection(PVOID sec_ptrs, ULONG flush_type)
+static ULONG NTAPI nt_MmFlushImageSection(PVOID sec_ptrs, ULONG flush_type)
 {
 	(void)sec_ptrs;
 	(void)flush_type;
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_MmCanFileBeTruncated(PVOID sec_ptrs, PLARGE_INTEGER new_sz)
+static ULONG NTAPI nt_MmCanFileBeTruncated(PVOID sec_ptrs, PLARGE_INTEGER new_sz)
 {
 	(void)sec_ptrs;
 	(void)new_sz;
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_MmForceSectionClosed(PVOID sec_ptrs, BOOLEAN delay_close)
+static ULONG NTAPI nt_MmForceSectionClosed(PVOID sec_ptrs, BOOLEAN delay_close)
 {
 	(void)sec_ptrs;
 	(void)delay_close;
@@ -20036,21 +20119,21 @@ static NTSTATUS NTAPI nt_RtlInitUnicodeStringEx(PUNICODE_STRING dst, const WCHAR
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_RtlValidSid(PVOID sid)
+static ULONG NTAPI nt_RtlValidSid(PVOID sid)
 {
 	const u8 *s = (const u8 *)sid;
 
 	return (s && s[0] == 1 && s[1] <= 15) ? 1 : 0;
 }
 
-static BOOLEAN NTAPI nt_RtlValidSecurityDescriptor(PVOID sd)
+static ULONG NTAPI nt_RtlValidSecurityDescriptor(PVOID sd)
 {
 	const u8 *s = (const u8 *)sd;
 
 	return (s && s[0] == 1) ? 1 : 0;
 }
 
-static BOOLEAN NTAPI nt_RtlValidAcl(PVOID acl)
+static ULONG NTAPI nt_RtlValidAcl(PVOID acl)
 {
 	const u8 *a = (const u8 *)acl;
 
@@ -20129,7 +20212,7 @@ static NTSTATUS NTAPI nt_RtlDeleteRegistryValue(ULONG rel_to, const WCHAR *path,
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_RtlIsNtDdiVersionAvailable(ULONG ver)
+static ULONG NTAPI nt_RtlIsNtDdiVersionAvailable(ULONG ver)
 {
 	return (ver <= 0x0A000010U) ? 1 : 0; /* NTDDI_WIN11_GE (24H2+) */
 }
@@ -21071,10 +21154,28 @@ static void NTAPI nt_KeSetImportanceDpc(PKDPC dpc, ULONG imp)
 	(void)imp;
 }
 
-static BOOLEAN NTAPI nt_KeRemoveQueueDpc(PKDPC dpc)
+static ULONG NTAPI nt_KeRemoveQueueDpc(PKDPC dpc)
 {
-	(void)dpc;
-	return 0;
+	struct gb_dpc_work_item *item;
+	unsigned long flags;
+	ULONG removed = 0;
+
+	if (!dpc)
+		return 0;
+	spin_lock_irqsave(&gb_dpc_lock, flags);
+	if (dpc->DpcData) {
+		list_for_each_entry(item, &gb_dpc_pending, node) {
+			if (item == dpc->DpcData) {
+				item->cancelled = true;
+				list_del_init(&item->node);
+				dpc->DpcData = NULL;
+				removed = 1;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&gb_dpc_lock, flags);
+	return removed;
 }
 
 static PVOID NTAPI nt_KeRegisterProcessorChangeCallback(PVOID fn, PVOID ctx, ULONG flags)
@@ -21096,14 +21197,14 @@ static NTSTATUS NTAPI nt_KeQueryDpcWatchdogInformation(PVOID info)
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_KdRefreshDebuggerNotPresent(void)
+static ULONG NTAPI nt_KdRefreshDebuggerNotPresent(void)
 {
 	return 1;
 }
 
 /* ---------------- Handle Table, Kernel Lists, Security, ETW, Power & AuxKlib ---------------- */
 
-static BOOLEAN NTAPI nt_ExEnumHandleTable(PVOID handle_table, void *enum_proc,
+static ULONG NTAPI nt_ExEnumHandleTable(PVOID handle_table, void *enum_proc,
 					  PVOID enum_param, PHANDLE out_handle)
 {
 	(void)handle_table;
@@ -21129,7 +21230,7 @@ static void NTAPI nt_ExUnlockHandleTableEntry(PVOID handle_table, PVOID entry)
 	(void)entry;
 }
 
-static BOOLEAN NTAPI nt_ExDestroyHandle(PVOID handle_table, HANDLE handle, PVOID entry)
+static ULONG NTAPI nt_ExDestroyHandle(PVOID handle_table, HANDLE handle, PVOID entry)
 {
 	(void)handle_table;
 	(void)handle;
@@ -21158,7 +21259,7 @@ static PVOID gb_cm_key_obj_type      = &gb_key_obj_type_val;
 static BOOLEAN gb_kd_entered_debugger;
 static BOOLEAN gb_kd_pitch_debugger = 1;
 
-static BOOLEAN NTAPI nt_KeInvalidateAllCaches(void)
+static ULONG NTAPI nt_KeInvalidateAllCaches(void)
 {
 	return 1;
 }
@@ -21166,17 +21267,42 @@ static BOOLEAN NTAPI nt_KeInvalidateAllCaches(void)
 static NTSTATUS NTAPI nt_SeCreateAccessState(PVOID access_state, PVOID aux_data,
 					     ACCESS_MASK desired, PVOID generic_map)
 {
-	(void)aux_data;
-	(void)desired;
-	(void)generic_map;
-	if (access_state)
-		memset(access_state, 0, 128);
+	struct gb_access_state *as = access_state;
+	const u32 *gm = generic_map;
+	ACCESS_MASK mapped = desired;
+
+	BUILD_BUG_ON(sizeof(struct gb_access_state) != 0xa0);
+	if (!as)
+		return STATUS_SUCCESS;
+	memset(as, 0, sizeof(*as));
+	gb_se_capture_subject_context(&as->subject_ctx);
+	as->original_desired_access = desired;
+	if (gm) {
+		if (mapped & 0x80000000U)
+			mapped |= gm[0];
+		if (mapped & 0x40000000U)
+			mapped |= gm[1];
+		if (mapped & 0x20000000U)
+			mapped |= gm[2];
+		if (mapped & 0x10000000U)
+			mapped |= gm[3];
+		mapped &= 0x0FFFFFFFU;
+		if (aux_data) {
+			memset(aux_data, 0, 0x20);
+			memcpy((u8 *)aux_data + 0x08, gm, sizeof(struct gb_generic_mapping));
+		}
+	}
+	as->remaining_desired_access = mapped;
+	as->aux_data = aux_data;
 	return STATUS_SUCCESS;
 }
 
 static void NTAPI nt_SeDeleteAccessState(PVOID access_state)
 {
-	(void)access_state;
+	struct gb_access_state *as = access_state;
+
+	if (as)
+		gb_se_release_subject_context(&as->subject_ctx);
 }
 
 static NTSTATUS NTAPI nt_SeCaptureSecurityDescriptor(PVOID in_sd, KPROCESSOR_MODE req_mode,
@@ -21200,7 +21326,7 @@ static void NTAPI nt_SeReleaseSecurityDescriptor(PVOID cap_sd, KPROCESSOR_MODE r
 	(void)force_capture;
 }
 
-static BOOLEAN NTAPI nt_SeAccessCheck(PVOID sd, PVOID subj_ctx, BOOLEAN locked,
+static ULONG NTAPI nt_SeAccessCheck(PVOID sd, PVOID subj_ctx, BOOLEAN locked,
 				      ACCESS_MASK desired, ACCESS_MASK prev_granted,
 				      PVOID *privs, PVOID generic_map, KPROCESSOR_MODE mode,
 				      ACCESS_MASK *granted, NTSTATUS *status)
@@ -21628,14 +21754,14 @@ static NTSTATUS NTAPI nt_PoUnregisterPowerSettingCallback(PVOID handle)
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_EtwEventEnabled(ULONGLONG reg_handle, PVOID ev_desc)
+static ULONG NTAPI nt_EtwEventEnabled(ULONGLONG reg_handle, PVOID ev_desc)
 {
 	(void)reg_handle;
 	(void)ev_desc;
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_EtwProviderEnabled(ULONGLONG reg_handle, UCHAR level, ULONGLONG keyword)
+static ULONG NTAPI nt_EtwProviderEnabled(ULONGLONG reg_handle, UCHAR level, ULONGLONG keyword)
 {
 	(void)reg_handle;
 	(void)level;
@@ -21811,25 +21937,25 @@ static NTSTATUS NTAPI nt_MmUnmapViewInSessionSpace(PVOID mapped_base)
 	return gb_section_unmap_system(mapped_base);
 }
 
-static BOOLEAN NTAPI nt_MmIsThisAnNtAsSystem(void)
+static ULONG NTAPI nt_MmIsThisAnNtAsSystem(void)
 {
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_MmIsVerifierEnabled(PULONG flags)
+static ULONG NTAPI nt_MmIsVerifierEnabled(PULONG flags)
 {
 	if (flags)
 		*flags = 0;
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_MmIsDriverVerifying(PDRIVER_OBJECT drv)
+static ULONG NTAPI nt_MmIsDriverVerifying(PDRIVER_OBJECT drv)
 {
 	(void)drv;
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_MmIsDriverVerifyingByAddress(PVOID addr)
+static ULONG NTAPI nt_MmIsDriverVerifyingByAddress(PVOID addr)
 {
 	(void)addr;
 	return 0;
@@ -21898,7 +22024,7 @@ static PVOID NTAPI nt_PsGetProcessWin32Process(PEPROCESS proc)
 	return *(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process);
 }
 
-static BOOLEAN NTAPI nt_PsIsProcessBeingDebugged(PEPROCESS proc)
+static ULONG NTAPI nt_PsIsProcessBeingDebugged(PEPROCESS proc)
 {
 	(void)proc;
 	return 0;
@@ -21951,7 +22077,7 @@ static void NTAPI nt_ObDereferenceObjectWithTag(PVOID obj, ULONG tag)
 	nt_ObfDereferenceObject(obj);
 }
 
-static BOOLEAN NTAPI nt_ObIsKernelHandle(HANDLE h)
+static ULONG NTAPI nt_ObIsKernelHandle(HANDLE h)
 {
 	return (gb_ob_is_kernel_handle(h) || (uintptr_t)h >= 0x80000000ULL) ? 1 : 0;
 }
@@ -22089,12 +22215,12 @@ static NTSTATUS NTAPI nt_IoVerifyVolume(PDEVICE_OBJECT dev, BOOLEAN allow_raw)
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_IoGetThreadHardErrorMode(void)
+static ULONG NTAPI nt_IoGetThreadHardErrorMode(void)
 {
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_IoSetThreadHardErrorMode(BOOLEAN enable)
+static ULONG NTAPI nt_IoSetThreadHardErrorMode(BOOLEAN enable)
 {
 	(void)enable;
 	return 1;
@@ -22218,7 +22344,7 @@ static LONG NTAPI nt_KePulseEvent(PKEVENT ev, LONG inc, BOOLEAN wait)
 	return gb_ke_pulse_event(ev);
 }
 
-static BOOLEAN NTAPI nt_KeTestSpinLock(PVOID lock)
+static ULONG NTAPI nt_KeTestSpinLock(PVOID lock)
 {
 	return (lock && *(volatile ULONG_PTR *)lock != 0) ? 0 : 1;
 }
@@ -22333,7 +22459,7 @@ static void NTAPI nt_ExQueryTimerResolution(PULONG max_t, PULONG min_t_out, PULO
 		*cur_t = 156250U;
 }
 
-static BOOLEAN NTAPI nt_ExIsProcessorFeaturePresent(ULONG feat)
+static ULONG NTAPI nt_ExIsProcessorFeaturePresent(ULONG feat)
 {
 	u32 word;
 
@@ -22416,13 +22542,14 @@ static ULONG_PTR NTAPI nt_ExAcquireAutoExpandPushLockShared(PVOID lock, ULONG fl
 {
 	(void)flags;
 	nt_ExAcquirePushLockShared((PULONG_PTR)lock);
-	return 0;
+	return (ULONG_PTR)lock;
 }
 
 static void NTAPI nt_ExReleaseAutoExpandPushLockShared(PVOID lock, ULONG_PTR cookie)
 {
-	(void)cookie;
-	nt_ExReleasePushLockShared((PULONG_PTR)lock);
+	PULONG_PTR target = (PULONG_PTR)(lock ? lock : (PVOID)cookie);
+
+	nt_ExReleasePushLockShared(target);
 }
 
 static ULONGLONG NTAPI nt_RtlGetEnabledExtendedFeatures(ULONGLONG mask)
@@ -22505,7 +22632,7 @@ static NTSTATUS NTAPI nt_RtlUnicodeToMultiByteSize(PULONG out_bytes, const WCHAR
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_RtlCreateUnicodeStringFromAsciiz(PUNICODE_STRING dst, const char *src)
+static ULONG NTAPI nt_RtlCreateUnicodeStringFromAsciiz(PUNICODE_STRING dst, const char *src)
 {
 	size_t n;
 	WCHAR *buf;
@@ -22646,7 +22773,7 @@ static void NTAPI nt_RtlSetBits(PRTL_BITMAP bm, ULONG start, ULONG num)
 		nt_RtlSetBit(bm, start + i);
 }
 
-static BOOLEAN NTAPI nt_RtlAreBitsClear(PRTL_BITMAP bm, ULONG start, ULONG num)
+static ULONG NTAPI nt_RtlAreBitsClear(PRTL_BITMAP bm, ULONG start, ULONG num)
 {
 	ULONG i;
 
@@ -22659,7 +22786,7 @@ static BOOLEAN NTAPI nt_RtlAreBitsClear(PRTL_BITMAP bm, ULONG start, ULONG num)
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_RtlAreBitsSet(PRTL_BITMAP bm, ULONG start, ULONG num)
+static ULONG NTAPI nt_RtlAreBitsSet(PRTL_BITMAP bm, ULONG start, ULONG num)
 {
 	ULONG i;
 
@@ -23041,10 +23168,27 @@ static NTSTATUS NTAPI nt_ZwCancelIoFileEx(HANDLE file_h, PIO_STATUS_BLOCK io_to_
 static NTSTATUS NTAPI nt_ZwWaitForMultipleObjects(ULONG count, HANDLE *handles, ULONG wait_type,
 						  BOOLEAN alertable, PLARGE_INTEGER timeout)
 {
-	(void)wait_type;
-	if (count == 0 || !handles)
+	PVOID objs[GB_KE_MAXIMUM_WAIT_OBJECTS];
+	ULONG i;
+	NTSTATUS st;
+
+	if (count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS || !handles)
 		return STATUS_INVALID_PARAMETER;
-	return nt_ZwWaitForSingleObject(handles[0], alertable, timeout);
+	for (i = 0; i < count; i++) {
+		objs[i] = NULL;
+		st = nt_ObReferenceObjectByHandle(handles[i], 0, NULL, KernelMode,
+						  &objs[i], NULL);
+		if (!NT_SUCCESS(st)) {
+			while (i > 0)
+				nt_ObfDereferenceObject(objs[--i]);
+			return st;
+		}
+	}
+	st = nt_KeWaitForMultipleObjects(count, objs, wait_type, 0, KernelMode,
+					 alertable, timeout, NULL);
+	for (i = 0; i < count; i++)
+		nt_ObfDereferenceObject(objs[i]);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateMutant(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -23339,7 +23483,7 @@ static ULONG NTAPI nt_HalGetBusData(ULONG bus_type, ULONG bus_num, ULONG slot, P
 	return nt_HalGetBusDataByOffset(bus_type, bus_num, slot, buf, 0, len);
 }
 
-static BOOLEAN NTAPI nt_HalTranslateBusAddress(ULONG iface_type, ULONG bus_num,
+static ULONG NTAPI nt_HalTranslateBusAddress(ULONG iface_type, ULONG bus_num,
 					       PHYSICAL_ADDRESS bus_addr, PULONG addr_space,
 					       PHYSICAL_ADDRESS *xlat_addr)
 {
@@ -23351,7 +23495,7 @@ static BOOLEAN NTAPI nt_HalTranslateBusAddress(ULONG iface_type, ULONG bus_num,
 	return 1;
 }
 
-static BOOLEAN NTAPI nt_HalQueryRealTimeClock(PTIME_FIELDS tf)
+static ULONG NTAPI nt_HalQueryRealTimeClock(PTIME_FIELDS tf)
 {
 	LARGE_INTEGER now = { 0 };
 
@@ -23434,7 +23578,7 @@ static void NTAPI nt_MmFreeIndependentPages(PVOID base, SIZE_T num_bytes)
 	nt_ExFreePool(base);
 }
 
-static BOOLEAN NTAPI nt_MmSetPageProtection(PVOID addr, SIZE_T num_bytes, ULONG new_prot)
+static ULONG NTAPI nt_MmSetPageProtection(PVOID addr, SIZE_T num_bytes, ULONG new_prot)
 {
 	(void)addr;
 	(void)num_bytes;
@@ -23700,7 +23844,7 @@ static NTSTATUS NTAPI nt_RtlCompressBuffer(USHORT fmt_eng, const UCHAR *uncomp, 
 	return STATUS_NOT_SUPPORTED;
 }
 
-static BOOLEAN NTAPI nt_RtlPrefixString(const ANSI_STRING *prefix, const ANSI_STRING *str,
+static ULONG NTAPI nt_RtlPrefixString(const ANSI_STRING *prefix, const ANSI_STRING *str,
 					BOOLEAN case_insensitive)
 {
 	ANSI_STRING slice;
@@ -23810,7 +23954,7 @@ static NTSTATUS NTAPI nt_ObSetHandleAttributes(HANDLE h, PVOID info, KPROCESSOR_
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI nt_ObFindHandleForObject(PEPROCESS proc, PVOID obj, PVOID obj_type,
+static ULONG NTAPI nt_ObFindHandleForObject(PEPROCESS proc, PVOID obj, PVOID obj_type,
 					      PVOID info, PHANDLE out_h)
 {
 	struct gb_obj_handle_info {
@@ -23967,13 +24111,13 @@ static NTSTATUS NTAPI flt_FltIsDirectory(PVOID file_obj, PVOID inst, PBOOLEAN is
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI flt_FltIsIoCanceled(PVOID data)
+static ULONG NTAPI flt_FltIsIoCanceled(PVOID data)
 {
 	(void)data;
 	return 0;
 }
 
-static BOOLEAN NTAPI flt_FltCancelIo(PVOID data)
+static ULONG NTAPI flt_FltCancelIo(PVOID data)
 {
 	(void)data;
 	return 1;
@@ -23986,7 +24130,7 @@ static void NTAPI flt_FltCompletePendedOp(PVOID data, ULONG ret_status, PVOID ct
 	(void)ctx;
 }
 
-static BOOLEAN NTAPI flt_FltDoCompletionProcessingWhenSafe(PVOID data, PVOID objs, PVOID ctx,
+static ULONG NTAPI flt_FltDoCompletionProcessingWhenSafe(PVOID data, PVOID objs, PVOID ctx,
 							 ULONG flags, PVOID safe_cb, PULONG ret_st)
 {
 	(void)data;
@@ -24039,7 +24183,7 @@ static void NTAPI flt_FltReleaseContexts(PVOID ctxs)
 	(void)ctxs;
 }
 
-static BOOLEAN NTAPI flt_FltSupportsContextsTrue(PVOID obj)
+static ULONG NTAPI flt_FltSupportsContextsTrue(PVOID obj)
 {
 	(void)obj;
 	return 1;
@@ -24209,7 +24353,7 @@ static LONGLONG NTAPI nt_PsGetProcessExitTime(void)
 	return 0;
 }
 
-static BOOLEAN NTAPI nt_PsGetProcessExitProcessCalled(PEPROCESS proc)
+static ULONG NTAPI nt_PsGetProcessExitProcessCalled(PEPROCESS proc)
 {
 	return (proc && gb_ps_signaled(proc)) ? 1 : 0;
 }
@@ -24308,7 +24452,7 @@ static NTSTATUS NTAPI nt_ExGetSystemFirmwareTable(ULONG prov_sig, ULONG tbl_id, 
 	return STATUS_NOT_FOUND;
 }
 
-static BOOLEAN NTAPI nt_RtlGetProductInfo(ULONG major, ULONG minor, ULONG sp_maj, ULONG sp_min,
+static ULONG NTAPI nt_RtlGetProductInfo(ULONG major, ULONG minor, ULONG sp_maj, ULONG sp_min,
 					  PULONG prod_type)
 {
 	(void)major;
@@ -24572,7 +24716,7 @@ static PVOID NTAPI nt_RtlInsertElementGenericTableAvl(PVOID table, PVOID buf, UL
 				   buf, buf_sz, new_elem);
 }
 
-static BOOLEAN NTAPI nt_RtlDeleteElementGenericTableAvl(PVOID table, PVOID buf)
+static ULONG NTAPI nt_RtlDeleteElementGenericTableAvl(PVOID table, PVOID buf)
 {
 	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
 	BOOLEAN ok;
@@ -25227,7 +25371,7 @@ static void NTAPI nt_FsRtlAcknowledgeEcp(PVOID ecp_ctx)
 		ent->flags |= GB_ECP_FLAG_ACK;
 }
 
-static BOOLEAN NTAPI nt_FsRtlIsEcpAcknowledged(PVOID ecp_ctx)
+static ULONG NTAPI nt_FsRtlIsEcpAcknowledged(PVOID ecp_ctx)
 {
 	struct gb_ecp_entry *ent;
 
@@ -25237,7 +25381,7 @@ static BOOLEAN NTAPI nt_FsRtlIsEcpAcknowledged(PVOID ecp_ctx)
 	return (ent->signature == GB_ECP_ENTRY_SIG && (ent->flags & GB_ECP_FLAG_ACK)) ? 1 : 0;
 }
 
-static BOOLEAN NTAPI nt_FsRtlIsEcpFromUserMode(PVOID ecp_ctx)
+static ULONG NTAPI nt_FsRtlIsEcpFromUserMode(PVOID ecp_ctx)
 {
 	struct gb_ecp_entry *ent;
 
@@ -25258,7 +25402,7 @@ static void NTAPI nt_FsRtlPrepareToReuseEcp(PVOID ecp_ctx)
 		ent->flags &= ~GB_ECP_FLAG_ACK;
 }
 
-static BOOLEAN NTAPI nt_FsRtlIsPagingFile(PVOID file_obj)
+static ULONG NTAPI nt_FsRtlIsPagingFile(PVOID file_obj)
 {
 	(void)file_obj;
 	return 0;
@@ -25388,7 +25532,7 @@ static ULONG NTAPI nt_RtlNumberGenericTableElementsAvl(PVOID table)
 	return t ? t->count : 0;
 }
 
-static BOOLEAN NTAPI nt_RtlIsGenericTableEmptyAvl(PVOID table)
+static ULONG NTAPI nt_RtlIsGenericTableEmptyAvl(PVOID table)
 {
 	struct gb_rtl_avl_table_hdr *t = (struct gb_rtl_avl_table_hdr *)table;
 
@@ -25438,7 +25582,7 @@ static PVOID NTAPI nt_RtlInsertElementGenericTable(PVOID table, PVOID buf, ULONG
 				   buf, buf_sz, new_elem);
 }
 
-static BOOLEAN NTAPI nt_RtlDeleteElementGenericTable(PVOID table, PVOID buf)
+static ULONG NTAPI nt_RtlDeleteElementGenericTable(PVOID table, PVOID buf)
 {
 	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
 
@@ -25467,7 +25611,7 @@ static ULONG NTAPI nt_RtlNumberGenericTableElements(PVOID table)
 	return t ? t->count : 0;
 }
 
-static BOOLEAN NTAPI nt_RtlIsGenericTableEmpty(PVOID table)
+static ULONG NTAPI nt_RtlIsGenericTableEmpty(PVOID table)
 {
 	struct gb_rtl_gen_table_hdr *t = (struct gb_rtl_gen_table_hdr *)table;
 
@@ -25581,7 +25725,7 @@ static void NTAPI ndis_NdisResetEvent(PKEVENT event)
 	nt_KeResetEvent(event);
 }
 
-static BOOLEAN NTAPI ndis_NdisWaitEvent(PKEVENT event, ULONG ms_to_wait)
+static ULONG NTAPI ndis_NdisWaitEvent(PKEVENT event, ULONG ms_to_wait)
 {
 	LARGE_INTEGER timeout;
 	PLARGE_INTEGER ptimeout = NULL;
@@ -27579,7 +27723,7 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		/* Driver cleanup runs under gb_host_lock. Never call back into a
 		 * target driver under that lock. This queue drains on shutdown.
 		 */
-		if (kh->kind == GB_KHND_DEVFILE && gb_work_wq) {
+		if (kh->kind == GB_KHND_DEVFILE && gb_work_wq && !gb_ke_is_unloading()) {
 			INIT_WORK(&kh->release_work, gb_khandle_release_work);
 			queue_work(gb_work_wq, &kh->release_work);
 		} else {

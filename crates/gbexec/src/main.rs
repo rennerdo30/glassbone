@@ -1358,6 +1358,215 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                                 read_ustr(w32_args[2]),
                                 w32_args[5]
                             );
+                        } else if nm == "NtUserSystemParametersInfo"
+                            && w32_args[0] == 0x42
+                            && w32_args[2] > 0x10000
+                        {
+                            let (cb, flg) = unsafe {
+                                (
+                                    ptr::read_unaligned(w32_args[2] as *const u32),
+                                    ptr::read_unaligned((w32_args[2] + 4) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, hc_cb={cb:#x}, hc_flags={flg:#x}) -> {w32_ret:#x}",
+                                w32_args[0],
+                                w32_args[1]
+                            );
+                        } else if nm == "NtUserEnumDisplayDevices"
+                            && w32_ret == 0
+                            && w32_args[2] > 0x10000
+                        {
+                            let (cb, sf) = unsafe {
+                                (
+                                    ptr::read_unaligned(w32_args[2] as *const u32),
+                                    ptr::read_unaligned((w32_args[2] + 324) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, dd_cb={cb:#x}, state={sf:#x}) -> {w32_ret:#x}",
+                                w32_args[0],
+                                w32_args[1]
+                            );
+                        } else if nm == "NtGdiDdDDIQueryAdapterInfo" && w32_args[0] > 0x10000 {
+                            let (qtype, qsz) = unsafe {
+                                (
+                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 16) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, type={qtype}, sz={qsz}) -> {w32_ret:#x}"
+                            );
+                        } else if (nm == "NtUserDisplayConfigGetDeviceInfo"
+                            || nm == "NtGdiDdDDIGetMultiPlaneOverlayCaps"
+                            || nm == "NtGdiDdDDIGetPostCompositionCaps")
+                            && w32_args[0] > 0x10000
+                        {
+                            let (d0, d1, d2, d3, d4, d5, d6, d7) = unsafe {
+                                (
+                                    ptr::read_unaligned(w32_args[0] as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 16) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 20) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 24) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 28) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, d=[{d0:#x},{d1:#x},{d2:#x},{d3:#x},{d4:#x},{d5:#x},{d6:#x},{d7:#x}]) -> {w32_ret:#x}"
+                            );
+                        } else if nm == "NtGdiDdDDILock" && w32_args[0] > 0x10000 {
+                            let (hdev, halloc, privd, npages, ppages, pdata, flags) = unsafe {
+                                (
+                                    ptr::read_unaligned(w32_args[0] as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 16) as *const u64),
+                                    ptr::read_unaligned((w32_args[0] + 24) as *const u64),
+                                    ptr::read_unaligned((w32_args[0] + 32) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, hdev={hdev:#x}, halloc={halloc:#x}, priv={privd:#x}, npages={npages}, ppages={ppages:#x}, pdata={pdata:#x}, flags={flags:#x}) -> {w32_ret:#x}"
+                            );
+                        } else if nm == "NtDCompositionBeginFrame"
+                            || nm == "NtDCompositionConfirmFrame"
+                        {
+                            let is_user_ptr = |p: u64| p > 0x10000 && p < 0x0000_7fff_ffff_0000;
+                            let read_u32s = |p: u64, n: usize| -> Vec<u32> {
+                                if !is_user_ptr(p) {
+                                    return Vec::new();
+                                }
+                                (0..n)
+                                    .map(|i| unsafe {
+                                        ptr::read_unaligned((p + (i * 4) as u64) as *const u32)
+                                    })
+                                    .collect()
+                            };
+                            let a1w = read_u32s(w32_args[1], 6);
+                            let a2w = if nm == "NtDCompositionBeginFrame" {
+                                read_u32s(w32_args[2], 4)
+                            } else {
+                                Vec::new()
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={a1w:x?}, a2={a2w:x?}) -> {w32_ret:#x}",
+                                w32_args[0]
+                            );
+                        } else if nm == "NtGdiDdDDISetVidPnSourceOwner"
+                            && w32_args[0] > 0x10000
+                            && w32_args[0] < 0x0000_7fff_ffff_0000
+                        {
+                            let is_user_ptr = |p: u64| p > 0x10000 && p < 0x0000_7fff_ffff_0000;
+                            // D3DKMT_SETVIDPNSOURCEOWNER (x64):
+                            // +0x00 hDevice(u32), +0x04 pad, +0x08 pType(*const u32),
+                            // +0x10 pVidPnSourceId(*const u32), +0x18 VidPnSourceCount(u32).
+                            let (h_dev, p_type, p_vidpn, count) = unsafe {
+                                (
+                                    ptr::read_unaligned(w32_args[0] as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 8) as *const u64),
+                                    ptr::read_unaligned((w32_args[0] + 16) as *const u64),
+                                    ptr::read_unaligned((w32_args[0] + 24) as *const u32),
+                                )
+                            };
+                            let owner_type = if count > 0 && count <= 16 && is_user_ptr(p_type) {
+                                Some(unsafe { ptr::read_unaligned(p_type as *const u32) })
+                            } else {
+                                None
+                            };
+                            let source_id = if count > 0 && count <= 16 && is_user_ptr(p_vidpn) {
+                                Some(unsafe { ptr::read_unaligned(p_vidpn as *const u32) })
+                            } else {
+                                None
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, hdev={h_dev:#x}, count={count}, type={owner_type:?}, src={source_id:?}) -> {w32_ret:#x}"
+                            );
+                        } else if (nm == "NtGdiDdDDICheckMonitorPowerState"
+                            || nm == "NtGdiDdDDICheckVidPnExclusiveOwnership")
+                            && w32_args[0] > 0x10000
+                            && w32_args[0] < 0x0000_7fff_ffff_0000
+                        {
+                            let (d0, d1, d2, d3) = unsafe {
+                                (
+                                    ptr::read_unaligned(w32_args[0] as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0=[{d0:#x},{d1:#x},{d2:#x},{d3:#x}]) -> {w32_ret:#x}"
+                            );
+                        } else if nm == "NtGdiDdDDIGetDeviceState" && w32_args[0] > 0x10000 {
+                            let (stype, v0, v1) = unsafe {
+                                (
+                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, stype={stype}, v0={v0:#x}, v1={v1:#x}) -> {w32_ret:#x}"
+                            );
+                        } else if nm == "NtUserCreateWindowEx"
+                            && w32_ret == 0
+                            && w32_args[1] > 0x10000
+                        {
+                            let read_lstr = |ptr: u64| -> String {
+                                if ptr <= 0x10000 {
+                                    return format!("{ptr:#x}");
+                                }
+                                let len =
+                                    unsafe { ptr::read_unaligned(ptr as *const u32) } as usize;
+                                let buf = unsafe { ptr::read_unaligned((ptr + 8) as *const u64) };
+                                if buf > 0x10000 && len > 0 && len <= 256 {
+                                    let units = unsafe {
+                                        core::slice::from_raw_parts(buf as *const u16, len / 2)
+                                    };
+                                    String::from_utf16_lossy(units)
+                                } else {
+                                    format!("len={len},buf={buf:#x}")
+                                }
+                            };
+                            let cls1 = read_lstr(w32_args[1]);
+                            let cls2 = read_lstr(w32_args[2]);
+                            let title = read_lstr(w32_args[3]);
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, cls1='{cls1}', cls2='{cls2}', title='{title}') -> 0x0",
+                                w32_args[0]
+                            );
+                        } else if nm == "NtUserEnumDisplaySettings"
+                            && w32_ret == 0
+                            && w32_args[2] > 0x10000
+                        {
+                            let (w, h, hz) = unsafe {
+                                (
+                                    ptr::read_unaligned((w32_args[2] + 172) as *const u32),
+                                    ptr::read_unaligned((w32_args[2] + 176) as *const u32),
+                                    ptr::read_unaligned((w32_args[2] + 184) as *const u32),
+                                )
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, mode={w}x{h}@{hz}) -> {w32_ret:#x}",
+                                w32_args[0],
+                                w32_args[1]
+                            );
                         } else {
                             let _ = writeln!(
                                 std::io::stderr(),
@@ -1413,9 +1622,23 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
 
     let status = if let Some(nt_name) = resolve_ssn_name(raw_ssn) {
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let extra = if raw_ssn == 0x01cd && args[0] > 0x10000 && args[0] < 0x0000_7fff_ffff_0000
+            {
+                let wnf = unsafe { ptr::read_unaligned(args[0] as *const u64) };
+                format!(", wnf=0x{wnf:016x}")
+            } else if raw_ssn == 0x01c1
+                && args[1] == 0
+                && args[2] > 0x10000
+                && args[2] < 0x0000_7fff_ffff_0000
+            {
+                let due = unsafe { ptr::read_unaligned(args[2] as *const i64) };
+                format!(", due={due}")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 std::io::stderr(),
-                "[gbexec-nt] {nt_name} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x})",
+                "[gbexec-nt] {nt_name} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}{extra})",
                 args[0],
                 args[1]
             );
@@ -2750,7 +2973,29 @@ fn spawn_win32_thread_cb(
                 );
             }
             // Keep per-thread SUD selector alive for the entire lifetime of this thread.
+            struct ThreadSudGuard {
+                active: bool,
+            }
+            impl ThreadSudGuard {
+                fn disarm(&mut self) {
+                    if self.active {
+                        self.active = false;
+                        sud_set(SUD_ALLOW);
+                        unsafe {
+                            prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+                        }
+                        set_thread_sud_ptr(ptr::null());
+                        mark_sud_active_on_current_thread(false);
+                    }
+                }
+            }
+            impl Drop for ThreadSudGuard {
+                fn drop(&mut self) {
+                    self.disarm();
+                }
+            }
             let local_sel = Box::new(core::sync::atomic::AtomicU8::new(SUD_ALLOW));
+            let mut sud_guard = ThreadSudGuard { active: false };
             if full_win {
                 let restorer_start = gb_sigreturn_restorer as *const () as usize as u64;
                 let restorer_len = (gb_sigreturn_restorer_end as *const () as usize
@@ -2767,6 +3012,7 @@ fn spawn_win32_thread_cb(
                     );
                 }
                 mark_sud_active_on_current_thread(true);
+                sud_guard.active = true;
             } else {
                 // Import-free NT samples have no user-mode loader
                 unsafe {
@@ -3031,6 +3277,7 @@ fn spawn_win32_thread_cb(
                                 }
                             }
                             // Leak local_sel because NtTerminateThread exits the thread via SYS_EXIT
+                            core::mem::forget(sud_guard);
                             let _ = Box::leak(local_sel);
                             let ldr_rsp = (stk_base - 0x4000) & !0xF;
                             sud_set(SUD_BLOCK);
@@ -3060,14 +3307,7 @@ fn spawn_win32_thread_cb(
                 let entry: extern "win64" fn(u64) -> u32 =
                     unsafe { core::mem::transmute(start_addr) };
                 let exit_code = entry(param);
-                if full_win {
-                    sud_set(SUD_ALLOW);
-                    unsafe {
-                        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
-                    }
-                    set_thread_sud_ptr(ptr::null());
-                    mark_sud_active_on_current_thread(false);
-                }
+                sud_guard.disarm();
                 let mut args = [0; 11];
                 args[0] = u64::MAX - 1;
                 args[1] = u64::from(exit_code);
@@ -3325,6 +3565,22 @@ fn main() -> ExitCode {
             0usize,
             8usize,
         );
+    }
+
+    // Preset WINDOWS_ROOT_DIR before building PEB.ProcessParameters so sysroot
+    // executables (e.g. C:\Windows\regedit.exe) get canonical C:\Windows\...
+    // paths instead of Z:\... (required for WinSxS activation contexts).
+    if let Some(sysroot) = LOADER.lock().ok().and_then(|s| s.sysroot.clone()) {
+        if let Some(parent) = sysroot.parent()
+            && sysroot
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("system32"))
+        {
+            nt_syscalls::preset_windows_root(parent.to_path_buf());
+        } else {
+            nt_syscalls::preset_windows_root(sysroot);
+        }
     }
 
     let (peb, mut launch, supplied) = match setup_early_teb_peb(detached) {

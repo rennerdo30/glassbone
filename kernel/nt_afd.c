@@ -34,6 +34,7 @@
 #include <net/sock.h>
 #include <net/tcp_states.h>
 
+#include "driver_host.h"
 #include "nt_afd.h"
 #include "nt_exports.h"
 #include "nt_iocp.h"
@@ -446,11 +447,17 @@ static atomic_t afd_outstanding = ATOMIC_INIT(0);
 int gb_afd_init(void)
 {
 	afd_workers = alloc_workqueue("glassbone_afd", WQ_UNBOUND, 0);
-	return afd_workers ? 0 : -ENOMEM;
+	if (!afd_workers)
+		return -ENOMEM;
+	gb_host_register_builtin_driver("AFD");
+	gb_host_register_builtin_driver("Tcpip");
+	return 0;
 }
 
 void gb_afd_exit(void)
 {
+	gb_host_unregister_builtin_driver("Tcpip");
+	gb_host_unregister_builtin_driver("AFD");
 	destroy_workqueue(afd_workers);
 	afd_workers = NULL;
 }

@@ -836,8 +836,6 @@ static NTSTATUS NTAPI w32_ZwCancelWaitCompletionPacket(HANDLE pkt_h, BOOLEAN rem
 }
 
 /* Kernel-mode WNF exports backed by the unified Ring-0 WNF store in nt_wnf.c */
-static atomic64_t gb_kwnf_name_seq = ATOMIC64_INIT(0x41C64E6DA3BC0001ULL);
-
 static inline bool w32_is_kernel_va(unsigned long addr)
 {
 	return addr >= 0xffff800000000000UL;
@@ -847,17 +845,13 @@ static NTSTATUS NTAPI w32_ZwCreateWnfStateName(u64 *state_name, ULONG name_lifet
 					       ULONG data_scope, BOOLEAN persist,
 					       PVOID type_id, ULONG max_size, PVOID sd)
 {
-	if (!state_name)
-		return STATUS_INVALID_PARAMETER;
-	*state_name = (u64)atomic64_inc_return(&gb_kwnf_name_seq);
-	return STATUS_SUCCESS;
+	return gb_wnf_create_kernel(state_name, name_lifetime, data_scope,
+				    persist != 0, type_id, max_size, sd);
 }
 
 static NTSTATUS NTAPI w32_ZwDeleteWnfStateName(const u64 *state_name)
 {
-	if (!state_name)
-		return STATUS_INVALID_PARAMETER;
-	return STATUS_SUCCESS;
+	return gb_wnf_delete_kernel(state_name);
 }
 
 static NTSTATUS NTAPI w32_ZwUpdateWnfStateData(const u64 *state_name, const void *buf,
@@ -873,54 +867,8 @@ static NTSTATUS NTAPI w32_ZwQueryWnfStateNameInformation(const u64 *state_name,
 							 ULONG info_class, PVOID scope,
 							 PVOID info_buf, ULONG info_len)
 {
-	u32 result = 0;
-
-	if (!state_name || !info_buf)
-		return STATUS_INVALID_PARAMETER;
-	if (info_len != sizeof(u8) && info_len < sizeof(u32))
-		return STATUS_INVALID_PARAMETER;
-	if (info_class == 0 /* WnfInfoStateNameExist */ && scope)
-		return STATUS_INVALID_PARAMETER;
-
-	switch (info_class) {
-	case 0: { /* WnfInfoStateNameExist */
-		u32 stamp = 0, sz = 0;
-		u64 dec = *state_name ^ 0x41C64E6DA3BC0074ULL;
-		u32 ver = (u32)(dec & 0xFULL);
-		u32 lifetime = (u32)((dec >> 4) & 3ULL);
-		u32 wscope = (u32)((dec >> 6) & 0xFULL);
-
-		(void)gb_wnf_query_kernel(state_name, 0, &stamp, NULL, &sz);
-		if (stamp != 0 || sz != 0) {
-			result = 1U;
-		} else if (lifetime == 0U /* WellKnown */ && ver == 1U && wscope <= 4U) {
-			struct gb_se_captured_sd *sd = NULL;
-			NTSTATUS st = gb_cm_notification_sd(*state_name, &sd);
-
-			if (NT_SUCCESS(st)) {
-				gb_se_release_state_sd(sd);
-				result = 1U;
-			} else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
-				return st;
-			}
-		}
-		break;
-	}
-	case 1: /* WnfInfoSubscribersPresent */
-		result = 1U;
-		break;
-	case 2: /* WnfInfoIsQuiescent */
-		result = 1U;
-		break;
-	default:
-		return STATUS_INVALID_INFO_CLASS;
-	}
-
-	if (info_len == sizeof(u8))
-		*(u8 *)info_buf = result ? 1U : 0U;
-	else
-		*(u32 *)info_buf = result;
-	return STATUS_SUCCESS;
+	return gb_wnf_query_info_kernel(state_name, info_class,
+					(u64)(uintptr_t)scope, info_buf, info_len);
 }
 
 static NTSTATUS NTAPI w32_ExQueryWnfStateData(PVOID sub_ptr, PULONG change_stamp,
@@ -1006,7 +954,7 @@ static NTSTATUS NTAPI w32_ObAssignSecurity(PVOID access_state, PVOID parent_sd, 
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI w32_ObCheckCreateObjectAccess(PVOID dir_obj, ACCESS_MASK create_access,
+static ULONG NTAPI w32_ObCheckCreateObjectAccess(PVOID dir_obj, ACCESS_MASK create_access,
 						   PVOID access_state, PUNICODE_STRING name,
 						   BOOLEAN lock_held, KPROCESSOR_MODE mode,
 						   NTSTATUS *access_status)
@@ -1016,7 +964,7 @@ static BOOLEAN NTAPI w32_ObCheckCreateObjectAccess(PVOID dir_obj, ACCESS_MASK cr
 	return 1;
 }
 
-static BOOLEAN NTAPI w32_ObCheckObjectAccess(PVOID object, PVOID access_state,
+static ULONG NTAPI w32_ObCheckObjectAccess(PVOID object, PVOID access_state,
 					     BOOLEAN lock_held, KPROCESSOR_MODE mode,
 					     NTSTATUS *access_status)
 {
@@ -1264,7 +1212,7 @@ static ULONG NTAPI w32_SeTokenImpersonationLevel(PVOID token)
 	return GB_SEC_IMPERSONATION;
 }
 
-static BOOLEAN NTAPI w32_SeTokenIsRestricted(PVOID token)
+static ULONG NTAPI w32_SeTokenIsRestricted(PVOID token)
 {
 	return 0;
 }
@@ -1282,7 +1230,7 @@ static NTSTATUS NTAPI w32_SeIsParentOfChildAppContainer(PVOID parent_sid, PVOID 
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI w32_SeSecurityAttributePresent(PVOID token, PUNICODE_STRING name)
+static ULONG NTAPI w32_SeSecurityAttributePresent(PVOID token, PUNICODE_STRING name)
 {
 	(void)token;
 	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD))) {
@@ -2141,7 +2089,7 @@ static void NTAPI w32_IoQueueThreadIrp(PVOID irp)
 {
 }
 
-static BOOLEAN NTAPI w32_IoRaiseInformationalHardError(NTSTATUS status, PUNICODE_STRING str,
+static ULONG NTAPI w32_IoRaiseInformationalHardError(NTSTATUS status, PUNICODE_STRING str,
 						       PETHREAD thread)
 {
 	return 1;
@@ -2330,8 +2278,8 @@ static ULONG NTAPI w32_ExGetFirmwareType(void)
 	return 2; /* FirmwareTypeUefi */
 }
 
-static BOOLEAN NTAPI w32_ExIsManufacturingModeEnabled(void) { return 0; }
-static BOOLEAN NTAPI w32_ExIsSoftBoot(void) { return 0; }
+static ULONG NTAPI w32_ExIsManufacturingModeEnabled(void) { return 0; }
+static ULONG NTAPI w32_ExIsSoftBoot(void) { return 0; }
 
 static NTSTATUS NTAPI w32_ExQueryFastCacheDevLicense(PVOID info)
 {
@@ -2557,12 +2505,12 @@ static NTSTATUS NTAPI w32_RtlAddMandatoryAce(struct gb_acl_hdr *acl, ULONG ace_r
 	return w32_RtlAddAce(acl, ace_rev, 0xFFFFFFFFU, buf, ace_sz);
 }
 
-static BOOLEAN NTAPI w32_RtlAreAllAccessesGranted(ACCESS_MASK granted, ACCESS_MASK desired)
+static ULONG NTAPI w32_RtlAreAllAccessesGranted(ACCESS_MASK granted, ACCESS_MASK desired)
 {
 	return (granted & desired) == desired ? 1 : 0;
 }
 
-static BOOLEAN NTAPI w32_RtlAreAnyAccessesGranted(ACCESS_MASK granted, ACCESS_MASK desired)
+static ULONG NTAPI w32_RtlAreAnyAccessesGranted(ACCESS_MASK granted, ACCESS_MASK desired)
 {
 	return (granted & desired) != 0 ? 1 : 0;
 }
@@ -2833,7 +2781,7 @@ static NTSTATUS NTAPI w32_RtlGetMultiTimePrecise(u64 *times, ULONG mask, PULONG 
 	return STATUS_SUCCESS;
 }
 
-static BOOLEAN NTAPI w32_RtlGetNtProductType(PULONG product_type)
+static ULONG NTAPI w32_RtlGetNtProductType(PULONG product_type)
 {
 	if (product_type)
 		*product_type = 1; /* NtProductWinNt (Workstation) */
@@ -3048,12 +2996,12 @@ static NTSTATUS NTAPI w32_RtlIsApiSetImplemented(const char *contract)
 	return (NTSTATUS)0xC0000481L; /* STATUS_APISET_NOT_PRESENT */
 }
 
-static BOOLEAN NTAPI w32_RtlIsFunctionalityAvailable(ULONG feature_id) { return 1; }
+static ULONG NTAPI w32_RtlIsFunctionalityAvailable(ULONG feature_id) { return 1; }
 /* Matches real ntoskrnl!RtlIsMultiSessionSku reading KUSER_SHARED_DATA+0x2F0 bit 8 (DbgMultiSessionSku). */
-static BOOLEAN NTAPI w32_RtlIsMultiSessionSku(void) { return 1; }
-static BOOLEAN NTAPI w32_RtlIsStateSeparationEnabled(void) { return 0; }
+static ULONG NTAPI w32_RtlIsMultiSessionSku(void) { return 1; }
+static ULONG NTAPI w32_RtlIsStateSeparationEnabled(void) { return 0; }
 
-static BOOLEAN NTAPI w32_RtlIsZeroMemory(const void *buf, SIZE_T len)
+static ULONG NTAPI w32_RtlIsZeroMemory(const void *buf, SIZE_T len)
 {
 	const u8 *p = buf;
 	SIZE_T i;

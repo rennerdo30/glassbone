@@ -38,7 +38,9 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_section.h"
+#include "nt_file.h"
 #include "nt_exports.h"
+#include "nt_win32k_exports.h"
 #include "driver_host.h"
 
 #define GB_OB_HEADER_SIZE        0x30
@@ -75,6 +77,7 @@
 #define GB_OB_USER_HANDLE_BASE 0x20000ULL
 #define GB_OB_PROTECT_CLOSE 0x00000001U
 #define GB_OB_DUP_SAME_ATTRIBUTES 0x00000004U
+#define GB_OB_DUP_NO_RIGHTS_UPGRADE 0x00000008U
 #define GB_OB_PROCESS_DUP_HANDLE  0x00000040U
 
 /* Kernel handles: bit 31 set and sign-extended, like Windows' KERNEL_HANDLE_MASK */
@@ -142,6 +145,7 @@ struct gb_ob_handle_entry {
 	PVOID       object;
 	ACCESS_MASK access;
 	u32         attributes;
+	bool        no_rights_upgrade;
 	u64         serial; /* distinguish reuse while a duplicate callback is running */
 };
 
@@ -172,6 +176,7 @@ static struct workqueue_struct *gb_ob_wq;
 POBJECT_TYPE gb_ob_type_type;
 POBJECT_TYPE gb_ob_directory_type;
 POBJECT_TYPE gb_ob_device_type;
+POBJECT_TYPE gb_ob_driver_type;
 POBJECT_TYPE gb_ob_symlink_type;
 POBJECT_TYPE gb_ob_session_type;
 POBJECT_TYPE gb_ob_partition_type;
@@ -249,8 +254,13 @@ static ACCESS_MASK gb_ob_map_grant(struct gb_ob_type_rec *rec, ACCESS_MASK acces
 {
 	if (!rec->body)
 		return access;
-	if (gb_ob_init_of(rec)->GenericMapping[3])
-		access = gb_ob_map_generic(gb_ob_init_of(rec), access);
+	{
+		const struct gb_object_type_initializer *init = gb_ob_init_of(rec);
+
+		if (init->GenericMapping[0] || init->GenericMapping[1] ||
+		    init->GenericMapping[2] || init->GenericMapping[3])
+			access = gb_ob_map_generic(init, access);
+	}
 	if (rec->body == gb_ps_thread_type) {
 		if (access & 0x0002U) /* THREAD_SUSPEND_RESUME */
 			access |= 0x1000U; /* THREAD_RESUME */
@@ -267,23 +277,57 @@ static ACCESS_MASK gb_ob_map_grant(struct gb_ob_type_rec *rec, ACCESS_MASK acces
 	return access;
 }
 
-static NTSTATUS gb_ob_duplicate_grant(struct gb_ob_type_rec *rec, KPROCESSOR_MODE mode,
-				      ULONG options, ACCESS_MASK desired, ACCESS_MASK *granted)
+static NTSTATUS gb_ob_duplicate_grant_obj(struct gb_ob_type_rec *rec, PVOID object,
+					  bool no_rights_upgrade,
+					  KPROCESSOR_MODE mode, ULONG options,
+					  ACCESS_MASK desired, ACCESS_MASK *granted)
 {
-	ACCESS_MASK requested;
+	ACCESS_MASK requested, extra;
 
 	if (options & GB_DUPLICATE_SAME_ACCESS)
 		return STATUS_SUCCESS;
 	if (mode != KernelMode) {
-		/* Duplicate never performs a new object access check here. Map
-		 * generic rights before comparing, and resolve MAXIMUM_ALLOWED
-		 * against the authorized source, including for files and ports.
-		 */
+		const struct gb_object_type_initializer *ti = rec->body ? gb_ob_init_of(rec) : NULL;
+		u32 valid_mask = (ti && ti->ValidAccessMask) ? (ti->ValidAccessMask | 0x01000000U) : ~0U;
+
 		requested = gb_ob_map_grant(rec, desired & ~GB_MAXIMUM_ALLOWED);
-		if (requested & ~*granted)
-			return STATUS_ACCESS_DENIED;
-		if (desired & GB_MAXIMUM_ALLOWED)
+		requested &= valid_mask;
+		extra = requested & ~*granted;
+		if (extra) {
+			struct gb_se_subject_context ctx;
+			struct gb_generic_mapping gm;
+			u8 *sd = NULL;
+			u32 sd_len = 0, checked_granted = 0;
+			NTSTATUS sd_st, acc_st = STATUS_ACCESS_DENIED;
+			BOOLEAN ok;
+
+			if (no_rights_upgrade || !ti || ti->SecurityProcedure ||
+			    !object || gb_ob_is_ps(object) || !gb_ob_is_object(object))
+				return STATUS_ACCESS_DENIED;
+			sd_st = gb_ob_get_security_desc(object, &sd, &sd_len);
+			if (!NT_SUCCESS(sd_st) || !sd || !sd_len) {
+				kfree(sd);
+				return STATUS_ACCESS_DENIED;
+			}
+			gm.generic_read = ti->GenericMapping[0];
+			gm.generic_write = ti->GenericMapping[1];
+			gm.generic_execute = ti->GenericMapping[2];
+			gm.generic_all = ti->GenericMapping[3];
+			gb_se_capture_subject_context(&ctx);
+			ok = gb_se_access_check_kernel(sd, &ctx, 0,
+						       requested | (desired & GB_MAXIMUM_ALLOWED),
+						       *granted & requested,
+						       NULL, &gm, UserMode,
+						       &checked_granted, &acc_st);
+			gb_se_release_subject_context(&ctx);
+			kfree(sd);
+			if (!ok || !NT_SUCCESS(acc_st))
+				return STATUS_ACCESS_DENIED;
+			if (desired & GB_MAXIMUM_ALLOWED)
+				requested = checked_granted & valid_mask;
+		} else if (desired & GB_MAXIMUM_ALLOWED) {
 			requested = *granted;
+		}
 	} else {
 		requested = gb_ob_map_grant(rec, desired);
 	}
@@ -344,6 +388,32 @@ ACCESS_MASK gb_ob_map_object_access(PVOID object, ACCESS_MASK access)
 	return gb_ob_map_grant(gb_ob_rec_any(object), access);
 }
 
+ACCESS_MASK gb_ob_effective_access(PVOID access_state, ACCESS_MASK desired)
+{
+	const struct gb_access_state *as = access_state;
+	ACCESS_MASK eff = desired;
+
+	if (as) {
+		ACCESS_MASK from_as = as->previously_granted_access |
+				      as->remaining_desired_access;
+
+		if (!from_as)
+			from_as = as->original_desired_access;
+		eff |= from_as;
+	}
+	return eff;
+}
+
+void gb_ob_record_access_state(PVOID access_state, PVOID object, ACCESS_MASK granted)
+{
+	struct gb_access_state *as = access_state;
+
+	if (!as || !object)
+		return;
+	as->previously_granted_access |= gb_ob_map_object_access(object, granted);
+	as->remaining_desired_access = 0;
+}
+
 /* ---- Deletion ---- */
 
 static void gb_ob_free_rcu(struct rcu_head *head)
@@ -376,6 +446,29 @@ NTSTATUS gb_ob_set_security_desc(PVOID object, const u8 *sd, u32 len)
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
 	kfree(old);
 	return STATUS_SUCCESS;
+}
+
+static void gb_ob_ensure_default_sd(struct gb_ob_object *o)
+{
+	u8 *sd;
+	u32 sd_len = 0;
+	unsigned long flags;
+
+	if (!o || o->sd_buf)
+		return;
+	sd = gb_se_build_default_object_sd(&sd_len);
+	if (!sd || !sd_len) {
+		kfree(sd);
+		return;
+	}
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	if (!o->sd_buf) {
+		o->sd_buf = sd;
+		o->sd_len = sd_len;
+		sd = NULL;
+	}
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	kfree(sd);
 }
 
 NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len)
@@ -722,15 +815,20 @@ static bool gb_ob_unlink_name(struct gb_ob_object *o)
 	return dir != NULL;
 }
 
+void gb_ob_unpublish_object(PVOID obj)
+{
+	struct gb_ob_object *o;
+
+	if (!obj)
+		return;
+	o = gb_ob_of(obj);
+	if (gb_ob_unlink_name(o))
+		gb_ob_dereference(obj);
+}
+
 void gb_ob_unpublish_device(PDEVICE_OBJECT device)
 {
-	struct gb_ob_object *o = gb_ob_of(device);
-
-	/* Only the host owner removes this name. ObInsertObject takes one
-	 * permanent reference for a named object in addition to the owner's.
-	 */
-	if (gb_ob_unlink_name(o))
-		gb_ob_dereference(device);
+	gb_ob_unpublish_object(device);
 }
 
 /* ---- Types and objects ---- */
@@ -991,6 +1089,7 @@ static NTSTATUS gb_ob_table_add_at(struct gb_ob_handle_table *t, size_t index, P
 		t->entries[index].object = object;
 		t->entries[index].access = access;
 		t->entries[index].attributes = attributes;
+		t->entries[index].no_rights_upgrade = false;
 		t->entries[index].serial = ++t->serial;
 		if (index >= t->next)
 			t->next = index + 1;
@@ -1000,8 +1099,9 @@ static NTSTATUS gb_ob_table_add_at(struct gb_ob_handle_table *t, size_t index, P
 }
 
 /* Stores a referenced object in a table; the reference moves into the entry. */
-static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCESS_MASK access,
-				u32 attributes, size_t *index_out, u64 *serial)
+static NTSTATUS gb_ob_table_add_flags(struct gb_ob_handle_table *t, PVOID object,
+				      ACCESS_MASK access, u32 attributes,
+				      bool no_rights_upgrade, size_t *index_out, u64 *serial)
 {
 	struct gb_ob_handle_entry *grown;
 	unsigned long flags;
@@ -1026,6 +1126,7 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 				t->entries[at].object = object;
 				t->entries[at].access = access;
 				t->entries[at].attributes = attributes;
+				t->entries[at].no_rights_upgrade = no_rights_upgrade;
 				t->entries[at].serial = ++t->serial;
 				if (serial)
 					*serial = t->serial;
@@ -1052,6 +1153,12 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 		spin_unlock_irqrestore(&t->lock, flags);
 		kvfree(grown);
 	}
+}
+
+static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCESS_MASK access,
+				u32 attributes, size_t *index_out, u64 *serial)
+{
+	return gb_ob_table_add_flags(t, object, access, attributes, false, index_out, serial);
 }
 
 NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
@@ -1518,10 +1625,13 @@ static NTSTATUS gb_ob_publish_duplicate(struct gb_ob_handle_table *table, PEPROC
 	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
 	PVOID open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
 	ACCESS_MASK granted = entry->access;
+	bool no_upgrade = entry->no_rights_upgrade ||
+			  !!(options & GB_OB_DUP_NO_RIGHTS_UPGRADE);
 	s64 handles;
 	NTSTATUS st;
 
-	st = gb_ob_duplicate_grant(rec, UserMode, options, desired, &granted);
+	st = gb_ob_duplicate_grant_obj(rec, object, entry->no_rights_upgrade,
+				       UserMode, options, desired, &granted);
 	if (st)
 		return st;
 	handles = atomic64_inc_return(gb_ob_handles_any(object));
@@ -1540,7 +1650,7 @@ static NTSTATUS gb_ob_publish_duplicate(struct gb_ob_handle_table *table, PEPROC
 	}
 	gb_ob_reference(object);
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
-	st = gb_ob_table_add(table, object, granted, attrs, index, serial);
+	st = gb_ob_table_add_flags(table, object, granted, attrs, no_upgrade, index, serial);
 	if (st)
 		gb_ob_handle_closed(target, object);
 	return st;
@@ -1562,15 +1672,8 @@ static NTSTATUS gb_ob_duplicate_user(const u64 *a, struct gb_handle_op *legacy)
 
 	if (legacy)
 		legacy->kind = GB_HANDLE_KIND_NONE;
-	/* Current NT uses Options 0x9 for an in-process move with explicit
-	 * access and attributes. Accept that observed form only. Bit 3 never
-	 * confers additional access and cannot suppress protect-close checks.
-	 */
-	if (!legacy && options == (GB_DUPLICATE_CLOSE_SOURCE | 8U) &&
-		a[0] == (u64)-1 && a[2] == (u64)-1 && out && !pseudo)
-		options = GB_DUPLICATE_CLOSE_SOURCE;
 	if (options & ~(GB_DUPLICATE_SAME_ACCESS | GB_DUPLICATE_CLOSE_SOURCE |
-			GB_OB_DUP_SAME_ATTRIBUTES))
+			GB_OB_DUP_SAME_ATTRIBUTES | GB_OB_DUP_NO_RIGHTS_UPGRADE))
 		return STATUS_INVALID_PARAMETER;
 	st = gb_ob_dup_process(caller, a[0], !!legacy, &source);
 	if (st)
@@ -1688,10 +1791,12 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 				ULONG options, KPROCESSOR_MODE prev_mode)
 {
 	struct gb_ob_handle_table *st_table = NULL, *t = NULL;
+	struct gb_ob_handle_entry src_entry = { 0 };
 	struct gb_ob_type_rec *rec;
 	ACCESS_MASK granted = 0;
 	PVOID object = NULL, open;
 	bool pseudo = src_h == (HANDLE)(uintptr_t)-1 || src_h == (HANDLE)(uintptr_t)-2;
+	bool src_nru = false;
 	size_t index;
 	s64 handles;
 	NTSTATUS st;
@@ -1719,9 +1824,12 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 		if (!st_table)
 			return STATUS_INVALID_HANDLE;
 
-		st = gb_ob_table_reference(st_table, src_h, &object, &granted);
+		st = gb_ob_table_snapshot(st_table, src_h, &src_entry);
 		if (st)
 			return st;
+		object = src_entry.object;
+		granted = src_entry.access;
+		src_nru = src_entry.no_rights_upgrade;
 	}
 
 	if (!dst_proc) {
@@ -1746,7 +1854,7 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	}
 
 	rec = gb_ob_rec_any(object);
-	st = gb_ob_duplicate_grant(rec, prev_mode, options, access, &granted);
+	st = gb_ob_duplicate_grant_obj(rec, object, src_nru, prev_mode, options, access, &granted);
 	if (st) {
 		gb_ob_dereference(object);
 		return st;
@@ -2145,6 +2253,10 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 	}
 	kfree(leaf);
 
+	if (st == STATUS_SUCCESS && gb_ob_rec(o)->body &&
+	    (gb_ob_init_of(gb_ob_rec(o))->ObjectTypeFlags & GB_OBTYPE_SECURITY_REQUIRED))
+		gb_ob_ensure_default_sd(o);
+
 	if (handle) {
 		ACCESS_MASK grant = access;
 		NTSTATUS hs;
@@ -2365,12 +2477,15 @@ static NTSTATUS NTAPI ob_ObCreateObject(KPROCESSOR_MODE probe_mode, POBJECT_TYPE
 static NTSTATUS NTAPI ob_ObInsertObject(PVOID object, PVOID access_state, ACCESS_MASK access,
 					ULONG pointer_bias, PVOID *new_object, PHANDLE handle)
 {
+	ACCESS_MASK eff;
 	NTSTATUS st;
 
-	(void)access_state;
 	if (!object || !gb_ob_is_object(object))
 		return STATUS_INVALID_PARAMETER;
-	st = gb_ob_insert(object, access, pointer_bias, new_object, handle);
+	eff = gb_ob_effective_access(access_state, access);
+	st = gb_ob_insert(object, eff, pointer_bias, new_object, handle);
+	if (NT_SUCCESS(st) && access_state)
+		gb_ob_record_access_state(access_state, object, eff);
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: ObInsertObject(obj=%px) -> 0x%08x h=%px\n",
 			object, (u32)st, handle ? *handle : NULL);
@@ -2744,7 +2859,8 @@ int gb_ob_init(void)
 			      &gb_ob_directory_type) ||
 	    gb_ob_create_type(L"SymbolicLink", &gb_ob_kernel_type_init, NULL,
 			      &gb_ob_symlink_type) ||
-	    gb_ob_create_type(L"Device", &gb_ob_kernel_type_init, NULL, &gb_ob_device_type))
+	    gb_ob_create_type(L"Device", &gb_ob_kernel_type_init, NULL, &gb_ob_device_type) ||
+	    gb_ob_create_type(L"Driver", &gb_ob_kernel_type_init, NULL, &gb_ob_driver_type))
 		goto nomem;
 
 	/* The root directory has no name and no parent */
@@ -2783,6 +2899,9 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\X:", L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\MountPointManager", L"\\Device\\MountPointManager") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000001}",
+			    L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Nsi", L"\\Device\\Nsi") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||

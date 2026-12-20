@@ -198,6 +198,7 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a);
 
 /* ALPC ports and cross-process messaging (nt_alpc.c) */
 NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a);
+NTSTATUS gb_svc_NtCreatePort(const u64 *a);
 NTSTATUS gb_svc_NtAlpcConnectPort(const u64 *a);
 NTSTATUS gb_svc_NtAlpcConnectPortEx(const u64 *a);
 NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a);

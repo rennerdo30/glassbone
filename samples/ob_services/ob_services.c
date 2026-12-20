@@ -264,7 +264,7 @@ static void test_native_duplicate(uint64_t dir)
 	check(nt_duplicate(current, 0xffffffff80000004ULL, current, &output, 0, 0, same) ==
 		      STATUS_INVALID_HANDLE &&
 	      nt_duplicate(current, dir, current, &output, 0, 0x200, same) == STATUS_INVALID_PARAMETER &&
-	      nt_duplicate(current, dir, current, &output, 0, 0, 8) == STATUS_INVALID_PARAMETER &&
+	      nt_duplicate(current, dir, current, &output, 0, 0, 0x10) == STATUS_INVALID_PARAMETER &&
 	      !output, "reject kernel handles, kernel-only attributes and invalid options");
 	/* Current session startup moves a read/write handle to an inheritable
 	 * read-only one with Options=9. The extended form grants no extra rights.
@@ -278,6 +278,38 @@ static void test_native_duplicate(uint64_t dir)
 		  nt_duplicate(current, first, current, &output, 2, OBJ_INHERIT, 9) == STATUS_ACCESS_DENIED &&
 		  !output && handle_kind(first) == GB_HANDLE_KIND_NONE,
 		  "extended move cannot add suspend rights");
+	check(!nt_duplicate(current, dir, current, &first, 0x00000001, 0, 8) &&
+	      !basic_info(first, before) && before[1] == 0x00000001 &&
+	      nt_duplicate(current, first, current, &output, 0x00020001, 0, 0) == STATUS_ACCESS_DENIED &&
+	      !output && close_handle(first),
+	      "options=8 sets no-rights-upgrade and denies later standard-right elevation");
+	{
+		uint16_t bbuf[NAME_MAX_CHARS];
+		struct ustr bname;
+		struct oattr boa = { .length = sizeof(boa), .name = &bname,
+				     .attributes = OBJ_CASE_INSENSITIVE };
+		uint64_t bno = 0, dup_rc = 0, bno_nru = 0;
+
+		make_ustr(&bname, bbuf, "\\BaseNamedObjects");
+		check(!service("NtOpenDirectoryObject", (uintptr_t)&bno, 0x00000001,
+			       (uintptr_t)&boa, 0, 0, 0, 0) && bno != 0,
+		      "open \\BaseNamedObjects with DIRECTORY_QUERY for SD-backed dup check");
+		output = 0;
+		check(!nt_duplicate(current, bno, current, &dup_rc, 0x00020001, 0, 0) &&
+		      !basic_info(dup_rc, before) && before[1] == 0x00020001,
+		      "SD-backed duplicate grants READ_CONTROL when allowed by object SD");
+		check(!nt_duplicate(current, bno, current, &bno_nru, 0x00000001, 0, 8) &&
+		      !basic_info(bno_nru, after) && after[1] == 0x00000001 &&
+		      nt_duplicate(current, bno_nru, current, &output, 0x00020001, 0, 0) == STATUS_ACCESS_DENIED &&
+		      !output,
+		      "NoRightsUpgrade blocks SD-backed READ_CONTROL elevation");
+		if (dup_rc)
+			close_handle(dup_rc);
+		if (bno_nru)
+			close_handle(bno_nru);
+		if (bno)
+			close_handle(bno);
+	}
 	check(!nt_duplicate(source, dir | 3, target, &first, 0, both, same) &&
 	      !flags_for(first, 0, flags) && flags[0] && flags[1] &&
 	      !nt_duplicate(source, first, target, &second, 0, 0, same | DUPLICATE_SAME_ATTRIBUTES) &&

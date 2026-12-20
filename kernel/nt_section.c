@@ -2644,17 +2644,27 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 		    (type & ~(MEM_COMMIT | MEM_RESERVE | 0x100000U)))
 			return STATUS_NOT_SUPPORTED;
 		commit = (type & MEM_COMMIT) != 0;
-		/* Driver data only. Do not grant an executable mapping for an
-		 * unrecognized protection or a modifier that cannot be honored.
+		/* Driver data only. Accept standard WDK caching modifiers
+		 * (PAGE_NOCACHE 0x200, PAGE_WRITECOMBINE 0x400 — mutually
+		 * exclusive, never combined with PAGE_NOACCESS) used by
+		 * dxgmms2.sys for CPU-visible aperture/primary surfaces, while
+		 * still rejecting PAGE_GUARD and executable/unknown bits.
 		 */
-		if (protect == NT_PAGE_NOACCESS)
-			prot = PROT_NONE;
-		else if (protect == NT_PAGE_READONLY)
-			prot = PROT_READ;
-		else if (protect == NT_PAGE_READWRITE)
-			prot = PROT_READ | PROT_WRITE;
-		else
-			return GB_STATUS_INVALID_PAGE_PROT;
+		{
+			ULONG cache = protect & (0x200U | 0x400U);
+			ULONG base_prot = protect & ~(0x200U | 0x400U);
+
+			if (cache == (0x200U | 0x400U))
+				return GB_STATUS_INVALID_PAGE_PROT;
+			if (base_prot == NT_PAGE_NOACCESS && !cache)
+				prot = PROT_NONE;
+			else if (base_prot == NT_PAGE_READONLY)
+				prot = PROT_READ;
+			else if (base_prot == NT_PAGE_READWRITE)
+				prot = PROT_READ | PROT_WRITE;
+			else
+				return GB_STATUS_INVALID_PAGE_PROT;
+		}
 	}
 	st = gb_sec_process_target(proc, false, &mm, &task, &tgid);
 	if (!NT_SUCCESS(st))

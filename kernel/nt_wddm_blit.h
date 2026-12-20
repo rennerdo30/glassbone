@@ -5,12 +5,19 @@
 /* Private to the glassbone WDDM miniport. All surfaces have 32-bit pixels. */
 #define GB_WDDM_ALLOC_MAGIC       0x4742414CU
 #define GB_WDDM_DMA_PRESENT_MAGIC 0x47425052U
+#define GB_WDDM_DMA_NOOP_MAGIC    0x47424E50U
 #define GB_WDDM_DMA_SIZE          16U
 #define GB_WDDM_BLT               1U
 #define GB_WDDM_COLOR_FILL        2U
-#define GB_WDDM_SUBMIT_PAGING     1U
-#define GB_WDDM_SUBMIT_PRESENT    2U
-#define GB_WDDM_SUBMIT_SWITCH     0x40U
+#define GB_WDDM_SUBMIT_PAGING             0x01U
+#define GB_WDDM_SUBMIT_PRESENT            0x02U
+#define GB_WDDM_SUBMIT_REDIRECTED_PRESENT 0x04U
+#define GB_WDDM_SUBMIT_NULL_RENDERING     0x08U
+#define GB_WDDM_SUBMIT_FLIP               0x10U
+#define GB_WDDM_SUBMIT_FLIP_NO_WAIT       0x20U
+#define GB_WDDM_SUBMIT_SWITCH             0x40U
+#define GB_WDDM_SUBMIT_RESUBMISSION       0x80U
+#define GB_WDDM_SUBMIT_KNOWN_MASK         0xFFU
 #define GB_WDDM_MAX_CLIPS         12U
 #define GB_WDDM_MAX_DIMENSION     16384U
 #define GB_WDDM_SEGMENT_BYTES     0x40000000U
@@ -85,32 +92,47 @@ static inline NTSTATUS gb_wddm_map_span(u32 size, size_t pages, size_t skip,
 static inline NTSTATUS gb_wddm_decode(const struct gb_wddm_submission *s,
 				      const struct gb_wddm_dma_present **out)
 {
+	u32 f, magic;
+
 	*out = NULL;
 	if (s->dma_start > s->dma_end || s->dma_end > s->dma_size)
 		return STATUS_INVALID_PARAMETER;
-	/* Paging work happens synchronously at BuildPagingBuffer. Context
-	 * switches have no payload on this single-engine software adapter.
-	 */
-	if (s->flags == GB_WDDM_SUBMIT_PAGING ||
-	    ((s->flags & GB_WDDM_SUBMIT_SWITCH) &&
-	     !(s->flags & ~(GB_WDDM_SUBMIT_PAGING | GB_WDDM_SUBMIT_SWITCH)) &&
-	     s->dma_start == s->dma_end))
+	if (s->flags & ~GB_WDDM_SUBMIT_KNOWN_MASK)
+		return STATUS_NOT_SUPPORTED;
+	f = s->flags & ~GB_WDDM_SUBMIT_RESUBMISSION;
+	/* Paging work happens synchronously at BuildPagingBuffer. */
+	if (f & GB_WDDM_SUBMIT_PAGING)
+		return !(f & ~(GB_WDDM_SUBMIT_PAGING | GB_WDDM_SUBMIT_SWITCH |
+			       GB_WDDM_SUBMIT_NULL_RENDERING)) ?
+			STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+	/* Empty DMA: MMIO flip, context switch, null rendering, or sync/fence packet. */
+	if (s->dma_start == s->dma_end)
 		return STATUS_SUCCESS;
-	if (s->flags != GB_WDDM_SUBMIT_PRESENT)
+	if (f & GB_WDDM_SUBMIT_SWITCH)
 		return STATUS_NOT_SUPPORTED;
 	if (s->dma_end - s->dma_start != GB_WDDM_DMA_SIZE || !s->data ||
 	    s->start > s->end || s->end > s->size ||
-	    s->end - s->start < sizeof(*s->data))
+	    s->end - s->start < sizeof(u32) || (s->start & 3U) != 0)
 		return STATUS_INVALID_PARAMETER;
-	{
-		const struct gb_wddm_dma_present *p =
-			(const struct gb_wddm_dma_present *)((const u8 *)s->data + s->start);
-
-		if (p->magic != GB_WDDM_DMA_PRESENT_MAGIC)
-			return STATUS_INVALID_PARAMETER;
-		*out = p;
+	magic = *(const u32 *)((const u8 *)s->data + s->start);
+	if (f & (GB_WDDM_SUBMIT_PRESENT | GB_WDDM_SUBMIT_REDIRECTED_PRESENT)) {
+		if (magic == GB_WDDM_DMA_PRESENT_MAGIC) {
+			if (s->end - s->start < sizeof(*s->data))
+				return STATUS_INVALID_PARAMETER;
+			if (!(f & GB_WDDM_SUBMIT_NULL_RENDERING))
+				*out = (const struct gb_wddm_dma_present *)
+					((const u8 *)s->data + s->start);
+			return STATUS_SUCCESS;
+		}
+		if ((f & GB_WDDM_SUBMIT_REDIRECTED_PRESENT) &&
+		    magic == GB_WDDM_DMA_NOOP_MAGIC)
+			return STATUS_SUCCESS;
+		return STATUS_INVALID_PARAMETER;
 	}
-	return STATUS_SUCCESS;
+	if (f == 0U || f == GB_WDDM_SUBMIT_NULL_RENDERING)
+		return (magic == GB_WDDM_DMA_NOOP_MAGIC) ?
+			STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+	return STATUS_NOT_SUPPORTED;
 }
 
 static inline NTSTATUS gb_wddm_collect_clips(struct gb_wddm_dma_present *cmd,

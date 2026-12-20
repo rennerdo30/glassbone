@@ -38,6 +38,13 @@ void gb_wnf_process_exit(struct pid *owner, u64 exec_id);
 int  gb_wnf_init(void);
 void gb_wnf_quiesce(void);
 void gb_wnf_exit(void);
+NTSTATUS gb_wnf_create_kernel(u64 *state_name, u32 lifetime, u32 scope,
+			      bool persist, const void *type_id,
+			      u32 max_size, PVOID sd);
+NTSTATUS gb_wnf_delete_kernel(const u64 *state_name);
+NTSTATUS gb_wnf_query_info_kernel(const u64 *state_name, u32 info_class,
+				  u64 explicit_scope, void *info_buf,
+				  u32 info_len);
 NTSTATUS gb_wnf_query_kernel(const u64 *state_name, u64 explicit_scope,
 			     u32 *change_stamp, void *buf, u32 *buf_size);
 NTSTATUS gb_wnf_update_kernel(const u64 *state_name, const void *buf, u32 len,

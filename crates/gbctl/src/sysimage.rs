@@ -224,7 +224,8 @@ const BOOT_DRIVERS: &[(&str, &[&str])] = &[
     ),
     ("WdfLdr.sys", &["Wdf01000.sys"]),
     ("CEA.sys", &[]),
-    ("pdc.sys", &[]),
+    // \PdcPort is served by glassbone.ko's clean-room Ring-0 Power Manager
+    // (which yields automatically if pdc.sys is explicitly loaded).
     ("monitor.sys", &[]),
     ("BasicDisplay.sys", &[]),
     ("BasicRender.sys", &[]),

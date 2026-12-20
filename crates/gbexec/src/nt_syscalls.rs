@@ -254,6 +254,14 @@ fn load_linux_root_certs_into_registry(st: &mut NtState) -> usize {
 /// `\Registry\Machine` (HKLM) in handle-name form.
 const MACHINE_KEY: &str = "\\registry\\machine";
 
+/// Record the host `Windows` root early so `host_path_to_windows_dos` maps
+/// sysroot binaries (such as `C:\Windows\regedit.exe`) before PEB creation.
+pub fn preset_windows_root(root: PathBuf) {
+    if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {
+        *g = Some(root);
+    }
+}
+
 pub fn set_windows_root(root: PathBuf) -> Result<(), String> {
     kernel_registry::init(&root)?;
     kernel_security::init().map_err(|status| format!("kernel token setup failed ({status:#x})"))?;
@@ -3094,7 +3102,9 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
             } else {
                 None
             };
-            if let Some(sock_path) = connect_path {
+            if let Some(sock_path) = connect_path
+                .map(|p| resolve_npfs_client_socket(p, raw_name.trim_start_matches('\\')))
+            {
                 if let Ok((f, is_msg_pipe)) = connect_unix_pipe(&sock_path) {
                     // For anonymous CreatePipe (opening client end via server root handle),
                     // immediately accept the server end so both ends are connected right away.
@@ -3139,9 +3149,14 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
 
     // Windows Named Pipe client open: \??\PIPE\<name>, \DosDevices\pipe\<name>,
     // \Global??\pipe\<name>, \Device\NamedPipe\<name>, or \\.\pipe\<name>
-    if let Some(sock_path) = named_pipe_socket_path(&raw_name) {
+    if let Some(raw_sock_path) = named_pipe_socket_path(&raw_name) {
+        let sock_path = if let Some(leaf) = extract_named_pipe_leaf(&raw_name) {
+            resolve_npfs_client_socket(raw_sock_path, leaf)
+        } else {
+            raw_sock_path
+        };
         if let Ok((f, is_msg_pipe)) = connect_unix_pipe(&sock_path) {
-            if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 eprintln!(
                     "[gbexec-pipe] CLIENT OPEN '{}' -> '{}' OK (msg_type={})",
                     raw_name,
@@ -3176,6 +3191,14 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
             }
             write_iosb(iosb, STATUS_SUCCESS, 1);
             return STATUS_SUCCESS;
+        }
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            let err = connect_unix_pipe(&sock_path).err();
+            eprintln!(
+                "[gbexec-pipe] CLIENT OPEN '{}' -> '{}' FAIL err={err:?}",
+                raw_name,
+                sock_path.display()
+            );
         }
         write_iosb(iosb, STATUS_OBJECT_NAME_NOT_FOUND, 0);
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -3368,6 +3391,134 @@ fn named_pipe_socket_path(raw_name: &str) -> Option<PathBuf> {
         );
     }
     Some(PathBuf::from(path))
+}
+
+/// Loads Windows NPFS pipe aliases from
+/// `\Registry\Machine\System\CurrentControlSet\Services\Npfs\Aliases` via the
+/// kernel Configuration Manager (`REG_MULTI_SZ`: value name = canonical pipe,
+/// multi-string entries = alias names).
+fn lookup_npfs_alias(leaf: &str) -> Option<String> {
+    static ALIASES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let map = ALIASES.get_or_init(|| {
+        let mut out = HashMap::new();
+        let (Some(open_id), Some(enum_id)) = (
+            crate::runtime::kernel_service("NtOpenKey"),
+            crate::runtime::kernel_service("NtEnumerateValueKey"),
+        ) else {
+            return out;
+        };
+        let key_path = "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Npfs\\Aliases";
+        let mut wide: Vec<u16> = key_path.encode_utf16().collect();
+        wide.push(0);
+        let ustr = UnicodeString {
+            length: ((wide.len() - 1) * 2) as u16,
+            maximum_length: (wide.len() * 2) as u16,
+            _pad: 0,
+            buffer: wide.as_ptr(),
+        };
+        let oa = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            _pad0: 0,
+            root_directory: 0,
+            object_name: &ustr,
+            attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            _pad1: 0,
+            security_descriptor: std::ptr::null(),
+            security_qos: std::ptr::null(),
+        };
+        let mut key_h: u64 = 0;
+        let open_args = [
+            (&mut key_h as *mut u64) as u64,
+            0x0001, // KEY_QUERY_VALUE
+            (&oa as *const ObjectAttributes) as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let open_st = crate::runtime::kernel_service_call(open_id, &open_args);
+        if open_st != STATUS_SUCCESS || key_h == 0 {
+            if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                eprintln!(
+                    "[gbexec-pipe] Npfs Aliases NtOpenKey st={:#x} h={key_h:#x}",
+                    open_st as u32
+                );
+            }
+            return out;
+        }
+        let mut buf = vec![0u8; 2048];
+        for idx in 0u64..128 {
+            let mut ret_len: u32 = 0;
+            let enum_args = [
+                key_h,
+                idx,
+                1, // KeyValueFullInformation
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                (&mut ret_len as *mut u32) as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let st = crate::runtime::kernel_service_call(enum_id, &enum_args);
+            if st != STATUS_SUCCESS {
+                break;
+            }
+            let val_type = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
+            let data_off = u32::from_le_bytes(buf[8..12].try_into().unwrap_or([0; 4])) as usize;
+            let data_len = u32::from_le_bytes(buf[12..16].try_into().unwrap_or([0; 4])) as usize;
+            let name_len = u32::from_le_bytes(buf[16..20].try_into().unwrap_or([0; 4])) as usize;
+            if 20 + name_len > buf.len() || data_off + data_len > buf.len() {
+                continue;
+            }
+            let target_u16: Vec<u16> = buf[20..20 + name_len]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let target = String::from_utf16_lossy(&target_u16).to_ascii_lowercase();
+            if target.is_empty() || (val_type != 1 && val_type != 7) {
+                continue;
+            }
+            let data_u16: Vec<u16> = buf[data_off..data_off + data_len]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            for part in data_u16.split(|&c| c == 0) {
+                if !part.is_empty() {
+                    let alias = String::from_utf16_lossy(part).to_ascii_lowercase();
+                    out.insert(alias, target.clone());
+                }
+            }
+        }
+        let _ = crate::runtime::kernel_close_handle(key_h);
+        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            eprintln!("[gbexec-pipe] Npfs Aliases loaded: {out:?}");
+        }
+        out
+    });
+    map.get(&leaf.to_ascii_lowercase()).cloned()
+}
+
+fn resolve_npfs_client_socket(direct: PathBuf, leaf: &str) -> PathBuf {
+    if direct.exists() {
+        return direct;
+    }
+    if let Some(target) = lookup_npfs_alias(leaf)
+        && let Some(aliased) = named_pipe_socket_path(&format!("\\Device\\NamedPipe\\{target}"))
+    {
+        return aliased;
+    }
+    direct
 }
 
 fn nt_create_named_pipe_file(args: &[u64; 11]) -> i32 {
@@ -9102,10 +9253,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         });
                     }
                     let pipe_leaf = String::from_utf16_lossy(&units);
-                    let sock_path = named_pipe_socket_path(&format!(
-                        "\\Device\\NamedPipe\\{}",
-                        pipe_leaf.trim_start_matches('\\')
-                    ));
+                    let leaf_clean = pipe_leaf.trim_start_matches('\\');
+                    let sock_path =
+                        named_pipe_socket_path(&format!("\\Device\\NamedPipe\\{leaf_clean}"))
+                            .map(|p| resolve_npfs_client_socket(p, leaf_clean));
                     let wait_ms: u64 = if timeout_spec && timeout_100ns < 0 {
                         ((-timeout_100ns) as u64 / 10_000).min(5_000)
                     } else if timeout_spec && timeout_100ns == 0 {
@@ -9285,6 +9436,254 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         signal_nt_event_handle(ev_h);
                     }
                     return STATUS_SUCCESS;
+                }
+                if ioctl_code == 0x0011_001c || ioctl_code == 0x0011_0054 {
+                    // FSCTL_PIPE_IMPERSONATE (0x0011001c) and
+                    // FSCTL_PIPE_QUERY_CLIENT_PROCESS_V2 (0x00110054).
+                    const SYS_GETSOCKOPT: i64 = 55;
+                    const SOL_SOCKET: i64 = 1;
+                    const SO_PEERCRED: i64 = 17;
+                    const STATUS_PIPE_DISCONNECTED: i32 = 0xC000_00B0u32 as i32;
+                    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+                    const PROCESS_QUERY_LIMITED_INFORMATION: u64 = 0x1000;
+                    const TOKEN_QUERY: u64 = 0x0008;
+                    const TOKEN_IMPERSONATE_ACCESS: u64 = 0x000E;
+                    const TOKEN_IMPERSONATION_TYPE: u64 = 2;
+                    const SECURITY_IMPERSONATION_LEVEL: u32 = 2;
+                    const THREAD_IMPERSONATION_TOKEN: u64 = 5;
+                    const TOKEN_SESSION_ID_CLASS: u64 = 12;
+                    const CURRENT_THREAD: u64 = u64::MAX - 1;
+
+                    #[repr(C)]
+                    struct LinuxUcred {
+                        pid: i32,
+                        uid: u32,
+                        gid: u32,
+                    }
+                    #[repr(C)]
+                    struct NtClientId {
+                        unique_process: u64,
+                        unique_thread: u64,
+                    }
+                    #[repr(C)]
+                    struct NtSecurityQos {
+                        length: u32,
+                        impersonation_level: u32,
+                        context_tracking_mode: u8,
+                        effective_only: u8,
+                        _pad: u16,
+                    }
+
+                    let peer_fd = stream_slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(AsRawFd::as_raw_fd));
+                    let Some(fd) = peer_fd else {
+                        write_iosb(iosb, STATUS_PIPE_DISCONNECTED, 0);
+                        let ev_h = args[1];
+                        if ev_h != 0 {
+                            signal_nt_event_handle(ev_h);
+                        }
+                        return STATUS_PIPE_DISCONNECTED;
+                    };
+                    let mut cred = LinuxUcred {
+                        pid: 0,
+                        uid: 0,
+                        gid: 0,
+                    };
+                    let mut optlen: u32 = core::mem::size_of::<LinuxUcred>() as u32;
+                    let rc = unsafe {
+                        syscall(
+                            SYS_GETSOCKOPT,
+                            fd as i64,
+                            SOL_SOCKET,
+                            SO_PEERCRED,
+                            (&mut cred as *mut LinuxUcred) as i64,
+                            (&mut optlen as *mut u32) as i64,
+                        )
+                    };
+                    if rc != 0 || cred.pid <= 0 {
+                        write_iosb(iosb, STATUS_PIPE_DISCONNECTED, 0);
+                        let ev_h = args[1];
+                        if ev_h != 0 {
+                            signal_nt_event_handle(ev_h);
+                        }
+                        return STATUS_PIPE_DISCONNECTED;
+                    }
+                    let client_cid = (cred.pid as u64).wrapping_mul(4);
+                    let close_kh = |kh: u64| {
+                        if kh != 0
+                            && let Some(id) = crate::runtime::kernel_service("NtClose")
+                        {
+                            let mut a = [0u64; 11];
+                            a[0] = kh;
+                            let _ = crate::runtime::kernel_service_call(id, &a);
+                        }
+                    };
+
+                    let mut st_res = STATUS_SUCCESS;
+                    let mut info_bytes: usize = 0;
+
+                    if ioctl_code == 0x0011_001c {
+                        let Some(open_proc_id) = crate::runtime::kernel_service("NtOpenProcess")
+                        else {
+                            return STATUS_NOT_IMPLEMENTED;
+                        };
+                        let Some(open_tok_id) =
+                            crate::runtime::kernel_service("NtOpenProcessToken")
+                        else {
+                            return STATUS_NOT_IMPLEMENTED;
+                        };
+                        let Some(dup_tok_id) = crate::runtime::kernel_service("NtDuplicateToken")
+                        else {
+                            return STATUS_NOT_IMPLEMENTED;
+                        };
+                        let Some(set_thr_id) =
+                            crate::runtime::kernel_service("NtSetInformationThread")
+                        else {
+                            return STATUS_NOT_IMPLEMENTED;
+                        };
+
+                        let oa = ObjectAttributes {
+                            length: core::mem::size_of::<ObjectAttributes>() as u32,
+                            _pad0: 0,
+                            root_directory: 0,
+                            object_name: ptr::null(),
+                            attributes: 0,
+                            _pad1: 0,
+                            security_descriptor: ptr::null(),
+                            security_qos: ptr::null(),
+                        };
+                        let cid = NtClientId {
+                            unique_process: client_cid,
+                            unique_thread: 0,
+                        };
+                        let mut proc_h: u64 = 0;
+                        let mut op_args = [0u64; 11];
+                        op_args[0] = (&mut proc_h as *mut u64) as u64;
+                        op_args[1] = PROCESS_QUERY_LIMITED_INFORMATION;
+                        op_args[2] = (&oa as *const ObjectAttributes) as u64;
+                        op_args[3] = (&cid as *const NtClientId) as u64;
+                        st_res = crate::runtime::kernel_service_call(open_proc_id, &op_args);
+                        let mut tok_h: u64 = 0;
+                        let mut imp_tok_h: u64 = 0;
+                        if st_res == STATUS_SUCCESS {
+                            let mut ot_args = [0u64; 11];
+                            ot_args[0] = proc_h;
+                            ot_args[1] = TOKEN_IMPERSONATE_ACCESS;
+                            ot_args[2] = (&mut tok_h as *mut u64) as u64;
+                            st_res = crate::runtime::kernel_service_call(open_tok_id, &ot_args);
+                        }
+                        if st_res == STATUS_SUCCESS {
+                            let qos = NtSecurityQos {
+                                length: core::mem::size_of::<NtSecurityQos>() as u32,
+                                impersonation_level: SECURITY_IMPERSONATION_LEVEL,
+                                context_tracking_mode: 0,
+                                effective_only: 0,
+                                _pad: 0,
+                            };
+                            let oa_qos = ObjectAttributes {
+                                length: core::mem::size_of::<ObjectAttributes>() as u32,
+                                _pad0: 0,
+                                root_directory: 0,
+                                object_name: ptr::null(),
+                                attributes: 0,
+                                _pad1: 0,
+                                security_descriptor: ptr::null(),
+                                security_qos: (&qos as *const NtSecurityQos) as *const c_void,
+                            };
+                            let mut dt_args = [0u64; 11];
+                            dt_args[0] = tok_h;
+                            dt_args[1] = TOKEN_IMPERSONATE_ACCESS;
+                            dt_args[2] = (&oa_qos as *const ObjectAttributes) as u64;
+                            dt_args[3] = 0;
+                            dt_args[4] = TOKEN_IMPERSONATION_TYPE;
+                            dt_args[5] = (&mut imp_tok_h as *mut u64) as u64;
+                            st_res = crate::runtime::kernel_service_call(dup_tok_id, &dt_args);
+                        }
+                        if st_res == STATUS_SUCCESS {
+                            let mut st_args = [0u64; 11];
+                            st_args[0] = CURRENT_THREAD;
+                            st_args[1] = THREAD_IMPERSONATION_TOKEN;
+                            st_args[2] = (&imp_tok_h as *const u64) as u64;
+                            st_args[3] = 8;
+                            st_res = crate::runtime::kernel_service_call(set_thr_id, &st_args);
+                        }
+                        close_kh(imp_tok_h);
+                        close_kh(tok_h);
+                        close_kh(proc_h);
+                    } else {
+                        // FSCTL_PIPE_QUERY_CLIENT_PROCESS_V2: 16-byte { ClientSession, ClientProcess }
+                        if out_buf.is_null() || out_len < 16 {
+                            st_res = STATUS_BUFFER_TOO_SMALL;
+                        } else {
+                            let mut session_id: u32 = 0;
+                            if let (Some(open_proc_id), Some(open_tok_id), Some(q_tok_id)) = (
+                                crate::runtime::kernel_service("NtOpenProcess"),
+                                crate::runtime::kernel_service("NtOpenProcessToken"),
+                                crate::runtime::kernel_service("NtQueryInformationToken"),
+                            ) {
+                                let oa = ObjectAttributes {
+                                    length: core::mem::size_of::<ObjectAttributes>() as u32,
+                                    _pad0: 0,
+                                    root_directory: 0,
+                                    object_name: ptr::null(),
+                                    attributes: 0,
+                                    _pad1: 0,
+                                    security_descriptor: ptr::null(),
+                                    security_qos: ptr::null(),
+                                };
+                                let cid = NtClientId {
+                                    unique_process: client_cid,
+                                    unique_thread: 0,
+                                };
+                                let mut proc_h: u64 = 0;
+                                let mut op_args = [0u64; 11];
+                                op_args[0] = (&mut proc_h as *mut u64) as u64;
+                                op_args[1] = PROCESS_QUERY_LIMITED_INFORMATION;
+                                op_args[2] = (&oa as *const ObjectAttributes) as u64;
+                                op_args[3] = (&cid as *const NtClientId) as u64;
+                                if crate::runtime::kernel_service_call(open_proc_id, &op_args)
+                                    == STATUS_SUCCESS
+                                {
+                                    let mut tok_h: u64 = 0;
+                                    let mut ot_args = [0u64; 11];
+                                    ot_args[0] = proc_h;
+                                    ot_args[1] = TOKEN_QUERY;
+                                    ot_args[2] = (&mut tok_h as *mut u64) as u64;
+                                    if crate::runtime::kernel_service_call(open_tok_id, &ot_args)
+                                        == STATUS_SUCCESS
+                                    {
+                                        let mut ret_len: u32 = 0;
+                                        let mut qt_args = [0u64; 11];
+                                        qt_args[0] = tok_h;
+                                        qt_args[1] = TOKEN_SESSION_ID_CLASS;
+                                        qt_args[2] = (&mut session_id as *mut u32) as u64;
+                                        qt_args[3] = 4;
+                                        qt_args[4] = (&mut ret_len as *mut u32) as u64;
+                                        let _ =
+                                            crate::runtime::kernel_service_call(q_tok_id, &qt_args);
+                                    }
+                                    close_kh(tok_h);
+                                    close_kh(proc_h);
+                                }
+                            }
+                            let mut payload = [0u8; 16];
+                            payload[0..8].copy_from_slice(&u64::from(session_id).to_le_bytes());
+                            payload[8..16].copy_from_slice(&client_cid.to_le_bytes());
+                            unsafe {
+                                ptr::copy_nonoverlapping(payload.as_ptr(), out_buf, 16);
+                            }
+                            info_bytes = 16;
+                        }
+                    }
+
+                    write_iosb(iosb, st_res, info_bytes);
+                    let ev_h = args[1];
+                    if ev_h != 0 {
+                        signal_nt_event_handle(ev_h);
+                    }
+                    return st_res;
                 }
                 if std::env::var_os("GLASSBONE_TRACE_PIPE").is_some() {
                     eprintln!(
@@ -10800,11 +11199,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtCreateThreadStateChange"
         | "NtChangeThreadState"
         | "NtCreateProcessStateChange"
-        | "NtChangeProcessState" => {
-            crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
+        | "NtChangeProcessState" => crate::runtime::kernel_service(name)
+            .map_or(STATUS_NOT_IMPLEMENTED, |id| {
                 crate::runtime::kernel_service_call(id, args)
-            })
-        }
+            }),
         "NtSetInformationProcess" => nt_set_information_process(args),
         "NtSetInformationThread" => {
             let h = args[0];
@@ -11510,7 +11908,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         let _ = writeln!(
                             std::io::stderr(),
                             "[gbexec-ob] kernel {name}(a0={:#x}, a1={:#x}, a2={:#x}) -> {st:#x}",
-                            args[0], args[1], args[2]
+                            args[0],
+                            args[1],
+                            args[2]
                         );
                     }
                     st
@@ -11924,9 +12324,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtSecureConnectPort"
         | "NtRequestWaitReplyPort"
         | "NtReplyWaitReceivePort"
-        | "NtReplyWaitReceivePortEx" => {
-            STATUS_NOT_IMPLEMENTED
-        }
+        | "NtReplyWaitReceivePortEx" => STATUS_NOT_IMPLEMENTED,
         n if n.starts_with("NtAlpc") => STATUS_NOT_IMPLEMENTED,
         "NtInitializeNlsFiles" => {
             let out_base = args[0] as *mut u64;
@@ -13683,8 +14081,7 @@ mod nt_core_tests {
 
     #[test]
     fn named_section_paths_canonicalize_across_sessions() {
-        let s0_create =
-            canonicalize_nt_section_path("\\BaseNamedObjects", "__ComCatalogCache__");
+        let s0_create = canonicalize_nt_section_path("\\BaseNamedObjects", "__ComCatalogCache__");
         let s1_global = canonicalize_nt_section_path(
             "\\Sessions\\1\\BaseNamedObjects",
             "Global\\__ComCatalogCache__",
@@ -13702,8 +14099,7 @@ mod nt_core_tests {
 
         let s1_local =
             canonicalize_nt_section_path("\\Sessions\\1\\BaseNamedObjects", "Local\\Foo");
-        let s1_bnolink =
-            canonicalize_nt_section_path("\\BaseNamedObjects", "Session\\1\\Foo");
+        let s1_bnolink = canonicalize_nt_section_path("\\BaseNamedObjects", "Session\\1\\Foo");
         assert_eq!(s1_local, "\\sessions\\1\\basenamedobjects\\foo");
         assert_eq!(s1_bnolink, s1_local);
     }

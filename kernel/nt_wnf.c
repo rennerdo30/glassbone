@@ -152,6 +152,7 @@ struct gb_wnf_entry {
 	u8 *data;
 	bool has_data;
 	bool has_type_id;
+	bool unrestricted_sd;
 	struct list_head subs;
 };
 
@@ -590,6 +591,8 @@ static NTSTATUS gb_wnf_access_locked(const struct gb_wnf_entry *e, u32 access)
 		return STATUS_ACCESS_DENIED;
 	if (e->security && e->security->sd)
 		return gb_se_check_state_sd(e->security->sd, access, &gb_wnf_access_map);
+	if (e->unrestricted_sd)
+		return STATUS_SUCCESS;
 	/* A kernel producer owns its source. */
 	return access == GB_WNF_QUERY ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
@@ -1351,6 +1354,201 @@ NTSTATUS gb_svc_NtQueryWnfStateData(const u64 *a)
 	return st;
 }
 
+NTSTATUS gb_wnf_create_kernel(u64 *state_name, u32 lifetime, u32 scope,
+			      bool persist, const void *type_id,
+			      u32 max_size, PVOID sd)
+{
+	struct gb_se_captured_sd *security = NULL;
+	struct gb_wnf_sd_ref *sd_ref = NULL;
+	struct gb_wnf_scope_target target;
+	struct gb_wnf_entry *e;
+	u8 ktype[16];
+	bool has_type = false;
+	bool unrestricted = false;
+	u64 encoded;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!state_name || !lifetime || lifetime > GB_WNF_LIFETIME_TEMPORARY ||
+	    scope >= GB_WNF_SCOPE_PHYSICAL || max_size > GB_WNF_MAX_DATA_SIZE)
+		return STATUS_INVALID_PARAMETER;
+	if (sd) {
+		st = gb_se_capture_state_sd_kernel(sd, &security);
+		if (NT_SUCCESS(st)) {
+			sd_ref = gb_wnf_sd_ref_new(security);
+			if (!sd_ref) {
+				gb_se_release_state_sd(security);
+				return STATUS_NO_MEMORY;
+			}
+		} else if (st == STATUS_NOT_SUPPORTED) {
+			if (unlikely(gb_trace_session))
+				pr_info_ratelimited("glassbone[wnf]: kcreate unsupported SD left unrestricted\n");
+			unrestricted = true;
+			st = STATUS_SUCCESS;
+		} else {
+			return st;
+		}
+	}
+	if (type_id && !copy_from_kernel_nofault(ktype, type_id, sizeof(ktype)))
+		has_type = true;
+
+	encoded = gb_wnf_encode_name(lifetime, scope, persist,
+				     atomic64_inc_return(&gb_wnf_seq));
+	gb_wnf_scope_default(encoded, &target);
+	mutex_lock(&gb_wnf_lock);
+	e = gb_wnf_get_or_create_locked(encoded, &target,
+					max_size ? max_size : GB_WNF_MAX_DATA_SIZE);
+	if (!e) {
+		st = STATUS_NO_MEMORY;
+		goto out;
+	}
+	if (sd_ref) {
+		gb_wnf_sd_ref_put(e->security);
+		e->security = sd_ref;
+		sd_ref = NULL;
+		e->unrestricted_sd = false;
+	} else if (unrestricted) {
+		e->unrestricted_sd = true;
+	}
+	if (has_type) {
+		memcpy(e->type_id, ktype, sizeof(e->type_id));
+		e->has_type_id = true;
+	}
+out:
+	mutex_unlock(&gb_wnf_lock);
+	gb_wnf_scope_release(&target);
+	gb_wnf_sd_ref_put(sd_ref);
+	if (NT_SUCCESS(st))
+		*state_name = encoded;
+	return st;
+}
+
+NTSTATUS gb_wnf_delete_kernel(const u64 *state_name)
+{
+	struct gb_wnf_entry *it;
+	struct hlist_node *tmp;
+	u64 name;
+	bool found = false;
+	int bkt;
+
+	if (!state_name)
+		return STATUS_INVALID_PARAMETER;
+	name = *state_name;
+	mutex_lock(&gb_wnf_lock);
+	hash_for_each_safe(gb_wnf_table, bkt, tmp, it, hnode) {
+		if (it->state_name == name && !it->producer_scope) {
+			found = true;
+			gb_wnf_ksub_notify_event(it->state_name, it->scope_key,
+						 it->user_sid, it->user_sid_len,
+						 GB_WNF_EVENT_DESTROYED,
+						 it->change_stamp,
+						 it->type_id, it->has_type_id);
+			gb_wnf_free_entry_locked(it);
+		}
+	}
+	mutex_unlock(&gb_wnf_lock);
+	return found ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS gb_wnf_query_info_kernel(const u64 *state_name, u32 info_class,
+				  u64 explicit_scope, void *info_buf,
+				  u32 info_len)
+{
+	u64 name;
+	struct gb_wnf_scope_target target;
+	struct gb_wnf_entry *e;
+	u32 result = 0;
+
+	if (!state_name || !info_buf)
+		return STATUS_INVALID_PARAMETER;
+	if (info_len != sizeof(u8) && info_len < sizeof(u32))
+		return STATUS_INVALID_PARAMETER;
+	if (info_class == GB_WNF_INFO_EXIST && explicit_scope)
+		return STATUS_INVALID_PARAMETER;
+
+	name = *state_name;
+	gb_wnf_kernel_scope(name, explicit_scope, &target);
+	mutex_lock(&gb_wnf_lock);
+	switch (info_class) {
+	case GB_WNF_INFO_EXIST: {
+		u32 lifetime = gb_wnf_decode_lifetime(name);
+		u32 scope = gb_wnf_decode_scope(name);
+
+		e = gb_wnf_find_locked(name, &target);
+		if (!e && (scope == GB_WNF_SCOPE_SESSION || scope == GB_WNF_SCOPE_USER))
+			e = gb_wnf_find_template_locked(name);
+		if (e) {
+			result = 1U;
+		} else if (lifetime == GB_WNF_LIFETIME_WELLKNOWN &&
+			   ((name ^ GB_WNF_STATE_KEY) & 15) == GB_WNF_VERSION &&
+			   scope <= GB_WNF_SCOPE_PHYSICAL) {
+			struct gb_se_captured_sd *security = NULL;
+			NTSTATUS st = gb_cm_notification_sd(name, &security);
+
+			if (NT_SUCCESS(st)) {
+				gb_se_release_state_sd(security);
+				result = 1U;
+			} else if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+				mutex_unlock(&gb_wnf_lock);
+				gb_wnf_scope_release(&target);
+				return st;
+			}
+		}
+		break;
+	}
+	case GB_WNF_INFO_SUBSCRIBERS:
+		e = gb_wnf_find_locked(name, &target);
+		result = ((e && !list_empty(&e->subs)) ||
+			  gb_wnf_has_ksub(name, &target, 0)) ? 1U : 0U;
+		break;
+	case GB_WNF_INFO_QUIESCENT: {
+		struct gb_wnf_sub *sub;
+
+		e = gb_wnf_find_locked(name, &target);
+		result = 1U;
+		if (e) {
+			list_for_each_entry(sub, &e->subs, entry_node) {
+				if (sub->dirty || sub->pending_stamp) {
+					result = 0U;
+					break;
+				}
+			}
+		}
+		if (result) {
+			struct gb_wnf_ksub *ksub;
+			unsigned long flags;
+
+			spin_lock_irqsave(&gb_wnf_ksub_lock, flags);
+			list_for_each_entry(ksub, &gb_wnf_ksubs, node) {
+				if (ksub->unsubscribed)
+					continue;
+				if (!gb_wnf_ksub_matches(ksub, name, target.key,
+							 target.user_sid,
+							 target.user_sid_len))
+					continue;
+				if (ksub->pending || READ_ONCE(ksub->running_task) != NULL) {
+					result = 0U;
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&gb_wnf_ksub_lock, flags);
+		}
+		break;
+	}
+	default:
+		mutex_unlock(&gb_wnf_lock);
+		gb_wnf_scope_release(&target);
+		return STATUS_INVALID_INFO_CLASS;
+	}
+	mutex_unlock(&gb_wnf_lock);
+	gb_wnf_scope_release(&target);
+
+	if (info_len == sizeof(u8))
+		*(u8 *)info_buf = result ? 1U : 0U;
+	else
+		*(u32 *)info_buf = result;
+	return STATUS_SUCCESS;
+}
+
 /* Kernel-mode ZwQueryWnfStateData helper (kernel pointers, no copy_from/to_user) */
 NTSTATUS gb_wnf_query_kernel(const u64 *state_name, u64 explicit_scope,
 			     u32 *change_stamp, void *buf, u32 *buf_size)
@@ -1436,6 +1634,10 @@ NTSTATUS gb_wnf_update_kernel(const u64 *state_name, const void *buf, u32 len,
 	} else if (check_stamp && e->change_stamp != match_stamp) {
 		st = STATUS_UNSUCCESSFUL;
 	} else {
+		if (type_id && !e->has_type_id) {
+			memcpy(e->type_id, type_id, sizeof(e->type_id));
+			e->has_type_id = true;
+		}
 		kfree_sensitive(e->data);
 		e->data = kbuf;
 		kbuf = NULL;
@@ -1447,12 +1649,6 @@ NTSTATUS gb_wnf_update_kernel(const u64 *state_name, const void *buf, u32 len,
 		gb_wnf_notify_entry_locked(e);
 	}
 out:
-	if (unlikely(gb_trace_session) &&
-	    gb_wnf_decode_lifetime(name) == GB_WNF_LIFETIME_WELLKNOWN)
-		pr_info_ratelimited("glassbone[wnf]: kupdate name=%016llx scope=%u bytes=%u subs=%d ksubs=%d status=%08x\n",
-				    name, gb_wnf_decode_scope(name), len,
-				    e ? !list_empty(&e->subs) : 0,
-				    gb_wnf_has_ksub(name, &target, 0), (u32)st);
 	mutex_unlock(&gb_wnf_lock);
 	gb_wnf_scope_release(&target);
 	kfree_sensitive(kbuf);
@@ -1694,12 +1890,6 @@ NTSTATUS gb_svc_NtUpdateWnfStateData(const u64 *a)
 		gb_wnf_notify_entry_locked(e);
 	}
 out:
-	if (unlikely(gb_trace_session) &&
-	    gb_wnf_decode_lifetime(state_name) == GB_WNF_LIFETIME_WELLKNOWN)
-		pr_info_ratelimited("glassbone[wnf]: update name=%016llx scope=%u typed=%d bytes=%u subs=%d ksubs=%d status=%08x\n",
-				    state_name, gb_wnf_decode_scope(state_name), !!a[3], len,
-				    e ? !list_empty(&e->subs) : 0,
-				    gb_wnf_has_ksub(state_name, &target, 0), (u32)st);
 	mutex_unlock(&gb_wnf_lock);
 	gb_wnf_scope_release(&target);
 	kfree_sensitive(kbuf);
@@ -1831,10 +2021,29 @@ NTSTATUS gb_svc_NtQueryWnfStateNameInformation(const u64 *a)
 		if (e) {
 			list_for_each_entry(sub, &e->subs, entry_node) {
 				if (sub->dirty || sub->pending_stamp) {
-					result = 0;
+					result = 0U;
 					break;
 				}
 			}
+		}
+		if (result) {
+			struct gb_wnf_ksub *ksub;
+			unsigned long flags;
+
+			spin_lock_irqsave(&gb_wnf_ksub_lock, flags);
+			list_for_each_entry(ksub, &gb_wnf_ksubs, node) {
+				if (ksub->unsubscribed)
+					continue;
+				if (!gb_wnf_ksub_matches(ksub, state_name, target.key,
+							 target.user_sid,
+							 target.user_sid_len))
+					continue;
+				if (ksub->pending || READ_ONCE(ksub->running_task) != NULL) {
+					result = 0U;
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&gb_wnf_ksub_lock, flags);
 		}
 		break;
 	}
@@ -1931,11 +2140,6 @@ update:
 	}
 	st = STATUS_SUCCESS;
 out:
-	if (unlikely(gb_trace_session) && !NT_SUCCESS(st) &&
-	    gb_wnf_decode_lifetime(state_name) == GB_WNF_LIFETIME_WELLKNOWN)
-		pr_info_ratelimited("glassbone[wnf]: subscribe failed name=%016llx scope=%u pid=%d comm=%s status=%08x\n",
-				    state_name, gb_wnf_decode_scope(state_name),
-				    task_tgid_vnr(current), current->comm, (u32)st);
 	if (!NT_SUCCESS(st))
 		gb_wnf_release_unused_locked(e);
 	mutex_unlock(&gb_wnf_lock);

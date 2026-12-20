@@ -101,7 +101,7 @@ bool gb_w32_table_ready(void)
 		   table.limit <= (size - ((unsigned long)table.base - (unsigned long)base)) / sizeof(u32);
 }
 
-static BOOLEAN NTAPI rt_KeAddSystemServiceTable(PVOID base, PVOID count, ULONG limit,
+static ULONG NTAPI rt_KeAddSystemServiceTable(PVOID base, PVOID count, ULONG limit,
 						UCHAR *number, ULONG index)
 {
 	PVOID img_base;
@@ -2104,7 +2104,7 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
  *   [6] KfGetProcessAntiTamperIdentity
  *   [7] KfGetProcessAntiTamperUIPolicy
  */
-static BOOLEAN NTAPI rt_KfIsProcessDeepFrozen(PEPROCESS proc)
+static ULONG NTAPI rt_KfIsProcessDeepFrozen(PEPROCESS proc)
 {
 	(void)proc;
 	return 0;
@@ -2258,7 +2258,7 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 	return st;
 }
 
-static BOOLEAN NTAPI rt_KeIsAttachedProcess(void)
+static ULONG NTAPI rt_KeIsAttachedProcess(void)
 {
 	PETHREAD t = gb_ps_current_thread();
 
@@ -2273,12 +2273,12 @@ static LONG NTAPI rt_KeSetActualBasePriorityThread(PETHREAD thread, LONG prio)
 	return prio;
 }
 
-static BOOLEAN NTAPI rt_KeSetKernelStackSwapEnable(BOOLEAN enable)
+static ULONG NTAPI rt_KeSetKernelStackSwapEnable(BOOLEAN enable)
 {
 	return enable;
 }
 
-static BOOLEAN NTAPI rt_KeSynchronizeExecution(PVOID interrupt, PVOID sync_routine, PVOID ctx)
+static ULONG NTAPI rt_KeSynchronizeExecution(PVOID interrupt, PVOID sync_routine, PVOID ctx)
 {
 	(void)interrupt;
 	if (!sync_routine)
@@ -2398,7 +2398,7 @@ static void NTAPI rt_ExReleasePushLockEx(u64 *lock, ULONG flags)
 	}
 }
 
-static BOOLEAN NTAPI rt_ExTryAcquirePushLockSharedEx(u64 *lock, ULONG flags)
+static ULONG NTAPI rt_ExTryAcquirePushLockSharedEx(u64 *lock, ULONG flags)
 {
 	(void)flags;
 	if (!lock)
@@ -2420,7 +2420,7 @@ static BOOLEAN NTAPI rt_ExTryAcquirePushLockSharedEx(u64 *lock, ULONG flags)
 	}
 }
 
-static BOOLEAN NTAPI rt_ExTryConvertPushLockSharedToExclusiveEx(u64 *lock, ULONG flags)
+static ULONG NTAPI rt_ExTryConvertPushLockSharedToExclusiveEx(u64 *lock, ULONG flags)
 {
 	(void)flags;
 	if (!lock)
@@ -2653,13 +2653,13 @@ failed:
 	return 0;
 }
 
-static BOOLEAN NTAPI rt_ExAcquireFastResourceExclusive(PVOID res, PVOID owner_entry,
+static ULONG NTAPI rt_ExAcquireFastResourceExclusive(PVOID res, PVOID owner_entry,
 						       BOOLEAN wait)
 {
 	return gb_fast_res_acquire(res, owner_entry, wait, true);
 }
 
-static BOOLEAN NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry,
+static ULONG NTAPI rt_ExAcquireFastResourceShared(PVOID res, PVOID owner_entry,
 						    BOOLEAN wait)
 {
 	return gb_fast_res_acquire(res, owner_entry, wait, false);
@@ -2696,7 +2696,7 @@ static void NTAPI rt_ExReleaseFastResource(PVOID res, PVOID owner_entry)
 		gb_fast_res_wake_all();
 }
 
-static BOOLEAN NTAPI rt_ExIsFastResourceContended(PVOID res)
+static ULONG NTAPI rt_ExIsFastResourceContended(PVOID res)
 {
 	struct gb_fast_res_entry *e;
 	unsigned long flags;
@@ -2926,7 +2926,7 @@ static PVOID NTAPI rt_PsGetHostSilo(void)
 	return NULL; /* Windows Host Silo is NULL */
 }
 
-static BOOLEAN NTAPI rt_PsIsHostSilo(PVOID silo)
+static ULONG NTAPI rt_PsIsHostSilo(PVOID silo)
 {
 	return silo == NULL ? 1 : 0;
 }
@@ -2942,7 +2942,7 @@ static PVOID NTAPI rt_PsGetProcessServerSilo(PEPROCESS proc)
 	return NULL;
 }
 
-static BOOLEAN NTAPI rt_PsIsCurrentThreadInServerSilo(void)
+static ULONG NTAPI rt_PsIsCurrentThreadInServerSilo(void)
 {
 	return 0;
 }
@@ -3204,7 +3204,7 @@ static size_t gb_wstr_len(const WCHAR *s)
 	return n;
 }
 
-static BOOLEAN NTAPI rt_RtlGetIntegerAtom(const WCHAR *name, u16 *out_atom)
+static ULONG NTAPI rt_RtlGetIntegerAtom(const WCHAR *name, u16 *out_atom)
 {
 	u64 val = 0;
 	const WCHAR *p;
@@ -3683,7 +3683,7 @@ static PVOID NTAPI rt_RtlAllocateHeap(PVOID heap, ULONG flags, SIZE_T size)
 	}
 }
 
-static BOOLEAN NTAPI rt_RtlFreeHeap(PVOID heap, ULONG flags, PVOID ptr)
+static ULONG NTAPI rt_RtlFreeHeap(PVOID heap, ULONG flags, PVOID ptr)
 {
 	struct gb_kheap *h;
 	struct gb_kheap_fallback *fb, *fbtmp;
@@ -4186,19 +4186,19 @@ static NTSTATUS NTAPI rt_LdrResFindResourceDirectory(PVOID dll_handle, u64 type,
 /* ---- Module init / exit for real Win32k Object Manager types ---- */
 
 static int gb_create_w32_type_ex(const WCHAR *name, u32 gr, u32 gw, u32 ge, u32 ga,
-				 POBJECT_TYPE *out)
+				 u32 valid_access, POBJECT_TYPE *out)
 {
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
 
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
-	init.ObjectTypeFlags = GB_OBTYPE_MAINTAIN_HANDLES;
+	init.ObjectTypeFlags = GB_OBTYPE_SECURITY_REQUIRED | GB_OBTYPE_MAINTAIN_HANDLES;
 	init.GenericMapping[0] = gr;
 	init.GenericMapping[1] = gw;
 	init.GenericMapping[2] = ge;
 	init.GenericMapping[3] = ga;
-	init.ValidAccessMask = ga;
+	init.ValidAccessMask = valid_access;
 	st = gb_ob_create_type(name, &init, NULL, out);
 	return NT_SUCCESS(st) ? 0 : -ENOMEM;
 }
@@ -4206,7 +4206,7 @@ static int gb_create_w32_type_ex(const WCHAR *name, u32 gr, u32 gw, u32 ge, u32 
 static int gb_create_w32_type(const WCHAR *name, POBJECT_TYPE *out)
 {
 	return gb_create_w32_type_ex(name, 0x00020001U, 0x00020002U,
-				     0x00020004U, 0x001F000FU, out);
+				     0x00020004U, 0x001F000FU, 0x001F000FU, out);
 }
 
 #ifdef GB_TEST_GUARD_UNWIND
@@ -4232,10 +4232,12 @@ int gb_win32k_exports_init(void)
 	gb_w32_user_init_proc = NULL;
 
 	if (gb_create_w32_type_ex(n_winsta, 0x00020303U, 0x0002001CU, 0x00020060U, 0x000F037FU,
-				  &gb_ex_window_station_type) ||
+				  0x000F037FU, &gb_ex_window_station_type) ||
 	    gb_create_w32_type_ex(n_desk, 0x00020041U, 0x000200BEU, 0x00020100U, 0x000F01FFU,
-				  &gb_ex_desktop_type) ||
-	    gb_create_w32_type(n_comp, &gb_ex_composition_type) ||
+				  0x000F01FFU, &gb_ex_desktop_type) ||
+	    /* Windows 11 ObjectTypesInformation: Composition GenericMapping & ValidAccessMask. */
+	    gb_create_w32_type_ex(n_comp, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
+				  0x000F0003U, &gb_ex_composition_type) ||
 	    gb_create_w32_type(n_core, &gb_ex_core_messaging_type) ||
 	    gb_create_w32_type(n_act, &gb_ex_activation_type) ||
 	    gb_create_w32_type(n_raw, &gb_ex_raw_input_manager_type))

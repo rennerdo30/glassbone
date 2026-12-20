@@ -99,6 +99,28 @@ struct gb_generic_mapping {
 	u32 generic_all;
 };
 
+/* Windows ACCESS_STATE (0xa0 bytes on x64, wdm.h) */
+struct gb_access_state {
+	u64 operation_id;                         /* +0x00 LUID */
+	u8  security_evaluated;                   /* +0x08 BOOLEAN */
+	u8  generate_audit;                       /* +0x09 BOOLEAN */
+	u8  generate_on_close;                    /* +0x0a BOOLEAN */
+	u8  privileges_allocated;                 /* +0x0b BOOLEAN */
+	u32 flags;                                /* +0x0c ULONG */
+	u32 remaining_desired_access;             /* +0x10 ACCESS_MASK */
+	u32 previously_granted_access;            /* +0x14 ACCESS_MASK */
+	u32 original_desired_access;              /* +0x18 ACCESS_MASK */
+	u32 _pad1c;                               /* +0x1c */
+	struct gb_se_subject_context subject_ctx; /* +0x20 (32 bytes) */
+	PVOID security_descriptor;                /* +0x40 */
+	PVOID aux_data;                           /* +0x48 */
+	u8  privileges[44];                       /* +0x50 INITIAL_PRIVILEGE_SET */
+	u8  audit_privileges;                     /* +0x7c BOOLEAN */
+	u8  _pad7d[3];                            /* +0x7d */
+	UNICODE_STRING object_name;               /* +0x80 */
+	UNICODE_STRING object_type_name;          /* +0x90 */
+};
+
 /* The Object Manager Token type */
 extern POBJECT_TYPE gb_se_token_type;
 
@@ -122,6 +144,7 @@ void     gb_se_release_subject_context(struct gb_se_subject_context *ctx);
 struct gb_se_captured_sd;
 NTSTATUS gb_se_capture_state_sd(u64 address, struct gb_se_captured_sd **out);
 NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_captured_sd **out);
+NTSTATUS gb_se_capture_state_sd_kernel(const void *sd_ptr, struct gb_se_captured_sd **out);
 void gb_se_release_state_sd(struct gb_se_captured_sd *sd);
 NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 			      const struct gb_generic_mapping *map);
@@ -143,6 +166,7 @@ BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				   const struct gb_generic_mapping *mapping,
 				   u8 access_mode, u32 *granted_access,
 				   NTSTATUS *access_status);
+u8      *gb_se_build_default_object_sd(u32 *out_len);
 
 /*
  * Snapshot a primary token for a child before publishing its process identity.

@@ -956,7 +956,7 @@ alpc_srv_exit:
 				struct port_msg *cm = (struct port_msg *)cmsg;
 				uint64_t clen = sizeof(cmsg);
 				int64_t to = -20000000LL;
-				uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
+				uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, ALPC_MSGFLG_SYNC_REQUEST,
 						   PTR(sid_srv), PTR(cmsg), PTR(&clen),
 						   0, 0, PTR(&to) };
 
@@ -1031,7 +1031,7 @@ alpc_srv_exit:
 				int64_t to = -20000000LL;
 				uint64_t am[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
 						    PTR(sid_other), 0, 0, 0, 0, PTR(&to) };
-				uint64_t ap[11] = { PTR(&ch), PTR(&u_name), 0, 0, 0,
+				uint64_t ap[11] = { PTR(&ch), PTR(&u_name), 0, 0, ALPC_MSGFLG_SYNC_REQUEST,
 						    PTR(sid_srv), 0, 0, 0, 0, PTR(&to) };
 
 				CHECK(svc_call11(s_conn, am) == STATUS_SERVER_SID_MISMATCH &&
@@ -1387,7 +1387,8 @@ int main(void)
 		struct { uint32_t flags, length, level, padding; uint64_t max_length; }
 			attrs = { 0x10000U, 12, 2, 0, 0 };
 		uint64_t ca[11] = { (uint64_t)(uintptr_t)&ch, (uint64_t)(uintptr_t)&u_name,
-				    0, PTR(&attrs), 0, 0, (uint64_t)(uintptr_t)cmsg,
+				    0, PTR(&attrs), ALPC_MSGFLG_SYNC_REQUEST, 0,
+				    (uint64_t)(uintptr_t)cmsg,
 				    (uint64_t)(uintptr_t)&clen, 0, 0, 0 };
 		if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !ch)
 			_exit(11);
@@ -2009,7 +2010,8 @@ int main(void)
 			memset(&cli_in_attr, 0, sizeof(cli_in_attr));
 			cli_in_attr.hdr.allocated = ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE;
 
-			uint64_t cna[11] = { PTR(&cport), PTR(&hus), 0, 0, 0, 0, 0, 0,
+			uint64_t cna[11] = { PTR(&cport), PTR(&hus), 0, 0, ALPC_MSGFLG_SYNC_REQUEST,
+					     0, 0, 0,
 					     PTR(&cli_out_attr), PTR(&cli_in_attr), 0 };
 			if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
 				_exit(12);
@@ -2138,8 +2140,8 @@ int main(void)
 			cm->data_len = 4;
 			cm->total_len = sizeof(*cm) + 4;
 			memcpy(cbuf + sizeof(*cm), "PING", 4);
-			uint64_t cna[11] = { PTR(&cport), PTR(&hus), 0, 0, 0, 0,
-					     PTR(cbuf), PTR(&clen), 0, 0, 0 };
+			uint64_t cna[11] = { PTR(&cport), PTR(&hus), 0, 0, ALPC_MSGFLG_SYNC_REQUEST,
+					     0, PTR(cbuf), PTR(&clen), 0, 0, 0 };
 			int32_t cst = svc_call11(s_conn, cna);
 			if (cst != STATUS_PORT_CONNECTION_REFUSED)
 				_exit(21);
@@ -2552,7 +2554,7 @@ int main(void)
 				g_fd = cfd;
 				{
 					uint64_t cna[11] = { PTR(&cport), PTR(&lus), 0, 0,
-							     0, 0, 0, 0, 0, 0, 0 };
+							     ALPC_MSGFLG_SYNC_REQUEST, 0, 0, 0, 0, 0, 0 };
 					if (svc_call11(s_conn, cna) != STATUS_SUCCESS || !cport)
 						_exit(51);
 				}
@@ -3477,6 +3479,417 @@ int main(void)
 			close_handle(fcomm2);
 		if (flisten)
 			close_handle(flisten);
+	}
+
+	/* Async NtAlpcConnectPort(Flags=0): accept delivers LPC_CONNECTION_REPLY (0x000b)
+	 * on client inbox; refuse fails subsequent receive with STATUS_PORT_CONNECTION_REFUSED. */
+	{
+		uint16_t aname_buf[64];
+		struct ustr aname;
+		struct oattr aoa;
+		struct {
+			uint32_t flags, qos_len, qos_imp, pad;
+			uint64_t max_msg, mem_bw, max_pool, max_sec, max_view, max_tot, dup_obj;
+		} apa;
+		uint64_t alisten = 0, acomm = 0;
+
+		make_ustr(&aname, aname_buf, "\\BaseNamedObjects\\GbAlpcAsyncConnTest");
+		memset(&aoa, 0, sizeof(aoa));
+		aoa.length = sizeof(aoa);
+		aoa.name = PTR(&aname);
+		memset(&apa, 0, sizeof(apa));
+		apa.flags = 0x00090000U;
+		apa.max_msg = 256;
+		{
+			uint64_t a[11] = { PTR(&alisten), PTR(&aoa), PTR(&apa) };
+
+			CHECK(svc_call11(s_create, a) == STATUS_SUCCESS && alisten != 0,
+			      "create listener for async NtAlpcConnectPort(Flags=0) test");
+		}
+		pid_t apid = fork();
+		if (apid == 0) {
+			uint64_t ac1 = 0, ac2 = 0;
+			uint8_t cbuf[128], rbuf[128];
+			struct port_msg *cm = (struct port_msg *)cbuf;
+			struct port_msg *rm = (struct port_msg *)rbuf;
+			uint64_t clen = sizeof(cbuf), rlen = sizeof(rbuf);
+			int64_t to = -20000000LL;
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(80);
+			g_fd = cfd;
+
+			/* 1. Async accept: Flags=0 returns STATUS_SUCCESS immediately,
+			 *    then NtAlpcSendWaitReceivePort receives LPC_CONNECTION_REPLY (11). */
+			memset(cbuf, 0, sizeof(cbuf));
+			cm->data_len = 5;
+			cm->total_len = sizeof(*cm) + 5;
+			memcpy(cbuf + sizeof(*cm), "ASYNC", 5);
+			{
+				uint64_t ca[11] = { PTR(&ac1), PTR(&aname), 0, PTR(&apa), 0,
+						    0, PTR(cbuf), PTR(&clen), 0, 0, PTR(&to) };
+				if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !ac1)
+					_exit(81);
+			}
+			memset(rbuf, 0, sizeof(rbuf));
+			rlen = sizeof(rbuf);
+			{
+				uint64_t ra[11] = { ac1, 0, 0, 0, PTR(rbuf), PTR(&rlen), 0, PTR(&to) };
+				if (svc_call11(s_swr, ra) != STATUS_SUCCESS)
+					_exit(82);
+			}
+			if ((rm->type & 0xFFU) != 11U /* LPC_CONNECTION_REPLY */ ||
+			    rm->data_len != 6 || memcmp(rbuf + sizeof(*rm), "A-OKAY", 6) != 0)
+				_exit(83);
+			close_handle(ac1);
+
+			/* 2. Async refuse: Flags=0 returns STATUS_SUCCESS or REFUSED if server
+			 *    already refused, and receiving on ac2 yields REFUSED/DISCONNECTED. */
+			memset(cbuf, 0, sizeof(cbuf));
+			cm->data_len = 4;
+			cm->total_len = sizeof(*cm) + 4;
+			memcpy(cbuf + sizeof(*cm), "DENY", 4);
+			clen = sizeof(cbuf);
+			{
+				uint64_t ca[11] = { PTR(&ac2), PTR(&aname), 0, PTR(&apa), 0,
+						    0, PTR(cbuf), PTR(&clen), 0, 0, PTR(&to) };
+				int32_t cst = svc_call11(s_conn, ca);
+				if (cst == STATUS_SUCCESS && ac2 != 0) {
+					rlen = sizeof(rbuf);
+					uint64_t ra[11] = { ac2, 0, 0, 0, PTR(rbuf), PTR(&rlen), 0, PTR(&to) };
+					int32_t rst = svc_call11(s_swr, ra);
+					close_handle(ac2);
+					if (rst != STATUS_PORT_CONNECTION_REFUSED &&
+					    rst != STATUS_PORT_DISCONNECTED &&
+					    !(rst == STATUS_SUCCESS && (rm->type & 0xFFU) == 5U))
+						_exit(84);
+				} else if (cst != STATUS_PORT_CONNECTION_REFUSED) {
+					_exit(85);
+				}
+			}
+			close(g_fd);
+			_exit(0);
+		}
+		if (apid > 0) {
+			uint8_t mbuf[256];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			uint64_t ra[11] = { alisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+
+			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFFU) == 10U,
+			      "async connect #1 received LPC_CONNECTION_REQUEST");
+			m->data_len = 6;
+			m->total_len = sizeof(*m) + 6;
+			memcpy(mbuf + sizeof(*m), "A-OKAY", 6);
+			{
+				uint64_t aa[11] = { PTR(&acomm), alisten, 0, 0, 0, 0, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && acomm != 0,
+				      "async connect #1 accepted with reply payload");
+			}
+
+			int32_t rst = STATUS_SUCCESS;
+			for (int tries = 0; tries < 4; tries++) {
+				mlen = sizeof(mbuf);
+				rst = svc_call11(s_swr, ra);
+				if (rst != STATUS_SUCCESS || (m->type & 0xFFU) == 10U)
+					break;
+			}
+			CHECK(rst == STATUS_SUCCESS && (m->type & 0xFFU) == 10U,
+			      "async connect #2 received LPC_CONNECTION_REQUEST");
+			{
+				uint64_t aa[11] = { 0, alisten, 0, 0, 0, 0, PTR(mbuf), 0, 0 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS,
+				      "async connect #2 refused");
+			}
+			int awst = 0;
+			waitpid(apid, &awst, 0);
+			CHECK(WIFEXITED(awst) && WEXITSTATUS(awst) == 0,
+			      "async NtAlpcConnectPort(Flags=0) accept + refuse verified");
+		}
+		if (acomm)
+			close_handle(acomm);
+		if (alisten)
+			close_handle(alisten);
+	}
+
+	/*
+	 * 31. ALPC_PORFLG_ALLOW_MULTIHANDLE_ATTRIBUTE (0x02000000):
+	 *     - Single-handle send to a multi-handle-enabled port delivers
+	 *       ALPC_HANDLEFLG_INDIRECT (0x40000) with object_type=1 (count),
+	 *       and NtAlpcQueryInformationMessage(AlpcMessageHandleInformation=3)
+	 *       retrieves the duplicated handle.
+	 *     - Indirect multi-handle send (2 event handles via 16B ALPC_HANDLE_ATTR32
+	 *       array) delivers both handles retrievable via index 0 and index 1,
+	 *       rejects out-of-range index 2, and releases cleanly on reply.
+	 */
+	{
+		uint16_t mname_buf[64];
+		struct ustr mname;
+		struct oattr moa;
+		struct {
+			uint32_t flags, qos_len, qos_imp, pad;
+			uint64_t max_msg, mem_bw, max_pool, max_sec, max_view, max_tot, dup_obj;
+		} mpa;
+		struct {
+			uint32_t flags;
+			uint32_t handle;
+			uint32_t obj_type;
+			uint32_t desired_access;
+		} ih_arr[2];
+		struct {
+			uint32_t index;
+			uint32_t flags;
+			uint32_t handle;
+			uint32_t obj_type;
+			uint32_t granted_access;
+		} mhi;
+		uint64_t mlisten = 0, mcomm = 0, mcli = 0;
+		uint64_t ev1 = 0, ev2 = 0;
+		int s_create_ev = svc_lookup("NtCreateEvent");
+		int s_wait = svc_lookup("NtWaitForSingleObject");
+
+		make_ustr(&mname, mname_buf, "\\BaseNamedObjects\\GbAlpcMultiHandleTest");
+		memset(&moa, 0, sizeof(moa));
+		moa.length = sizeof(moa);
+		moa.name = PTR(&mname);
+		memset(&mpa, 0, sizeof(mpa));
+		mpa.flags = 0x02090000U; /* ALLOW_MULTIHANDLE_ATTRIBUTE | ALLOW_DUP_OBJECT | ALLOW_IMPERSONATION */
+		mpa.max_msg = 256;
+		{
+			uint64_t a[11] = { PTR(&mlisten), PTR(&moa), PTR(&mpa) };
+
+			CHECK(svc_call11(s_create, a) == STATUS_SUCCESS && mlisten != 0,
+			      "create listener with ALPC_PORFLG_ALLOW_MULTIHANDLE_ATTRIBUTE");
+		}
+		{
+			uint64_t ea1[11] = { PTR(&ev1), 0x1F0003U, 0, 0, 1 }; /* manual, signaled */
+			uint64_t ea2[11] = { PTR(&ev2), 0x1F0003U, 0, 0, 0 }; /* manual, non-signaled */
+
+			CHECK(svc_call11(s_create_ev, ea1) == STATUS_SUCCESS && ev1 != 0 &&
+			      svc_call11(s_create_ev, ea2) == STATUS_SUCCESS && ev2 != 0,
+			      "create two events for ALPC multihandle test");
+		}
+		pid_t mpid = fork();
+		if (mpid == 0) {
+			uint8_t cbuf[128], rbuf[128];
+			struct port_msg *cm = (struct port_msg *)cbuf;
+			uint64_t clen = sizeof(cbuf), rlen = sizeof(rbuf);
+			int64_t to = -20000000LL;
+			int cfd;
+
+			alarm(10);
+			close(g_fd);
+			cfd = open("/dev/glassbone", O_RDWR);
+			if (cfd < 0)
+				_exit(90);
+			g_fd = cfd;
+
+			/* Connect asynchronously so parent can accept before messages */
+			memset(cbuf, 0, sizeof(cbuf));
+			cm->data_len = 4;
+			cm->total_len = sizeof(*cm) + 4;
+			memcpy(cbuf + sizeof(*cm), "MHGO", 4);
+			{
+				uint64_t ca[11] = { PTR(&mcli), PTR(&mname), 0, PTR(&mpa), 0,
+						    0, PTR(cbuf), PTR(&clen), 0, 0, PTR(&to) };
+				if (svc_call11(s_conn, ca) != STATUS_SUCCESS || !mcli)
+					_exit(91);
+			}
+			memset(rbuf, 0, sizeof(rbuf));
+			rlen = sizeof(rbuf);
+			{
+				uint64_t ra[11] = { mcli, 0, 0, 0, PTR(rbuf), PTR(&rlen), 0, PTR(&to) };
+				if (svc_call11(s_swr, ra) != STATUS_SUCCESS)
+					_exit(92);
+			}
+
+			/* Create two events in child process (ev1 signaled, ev2 unsignaled) */
+			uint64_t cev1 = 0, cev2 = 0;
+			{
+				uint64_t ea1[11] = { PTR(&cev1), 0x1F0003U, 0, 0, 1 };
+				uint64_t ea2[11] = { PTR(&cev2), 0x1F0003U, 0, 0, 0 };
+				if (svc_call11(s_create_ev, ea1) != STATUS_SUCCESS ||
+				    svc_call11(s_create_ev, ea2) != STATUS_SUCCESS)
+					_exit(93);
+			}
+
+			/* 1. Single-handle direct send -> server must receive INDIRECT count=1 */
+			struct {
+				struct attr_hdr hdr;
+				struct handle_attr ha;
+			} sattr;
+			memset(&sattr, 0, sizeof(sattr));
+			sattr.hdr.allocated = ALPC_ATTR_HANDLE;
+			sattr.hdr.valid = ALPC_ATTR_HANDLE;
+			sattr.ha.flags = ALPC_HANDLEFLG_SAME_ACCESS;
+			sattr.ha.handle = cev1;
+			memset(cbuf, 0, sizeof(cbuf));
+			cm->data_len = 4;
+			cm->total_len = sizeof(*cm) + 4;
+			memcpy(cbuf + sizeof(*cm), "ONEH", 4);
+			rlen = sizeof(rbuf);
+			{
+				uint64_t sa[11] = { mcli, ALPC_MSGFLG_SYNC_REQUEST, PTR(cbuf),
+						    PTR(&sattr), PTR(rbuf), PTR(&rlen), 0, PTR(&to) };
+				if (svc_call11(s_swr, sa) != STATUS_SUCCESS)
+					_exit(94);
+			}
+
+			/* 2. Indirect 2-handle array send */
+			memset(ih_arr, 0, sizeof(ih_arr));
+			ih_arr[0].flags = ALPC_HANDLEFLG_SAME_ACCESS;
+			ih_arr[0].handle = (uint32_t)cev1;
+			ih_arr[1].flags = ALPC_HANDLEFLG_SAME_ACCESS;
+			ih_arr[1].handle = (uint32_t)cev2;
+			memset(&sattr, 0, sizeof(sattr));
+			sattr.hdr.allocated = ALPC_ATTR_HANDLE;
+			sattr.hdr.valid = ALPC_ATTR_HANDLE;
+			sattr.ha.flags = 0x00040000U; /* ALPC_HANDLEFLG_INDIRECT */
+			sattr.ha.handle = PTR(ih_arr);
+			sattr.ha.obj_type = 2U;
+			memset(cbuf, 0, sizeof(cbuf));
+			cm->data_len = 4;
+			cm->total_len = sizeof(*cm) + 4;
+			memcpy(cbuf + sizeof(*cm), "TWOH", 4);
+			rlen = sizeof(rbuf);
+			{
+				uint64_t sa[11] = { mcli, ALPC_MSGFLG_SYNC_REQUEST, PTR(cbuf),
+						    PTR(&sattr), PTR(rbuf), PTR(&rlen), 0, PTR(&to) };
+				if (svc_call11(s_swr, sa) != STATUS_SUCCESS)
+					_exit(95);
+			}
+			close_handle(cev1);
+			close_handle(cev2);
+			close_handle(mcli);
+			close(g_fd);
+			_exit(0);
+		}
+		if (mpid > 0) {
+			uint8_t mbuf[256];
+			struct port_msg *m = (struct port_msg *)mbuf;
+			uint64_t mlen = sizeof(mbuf);
+			int64_t to = -20000000LL;
+			int64_t zero_to = 0;
+			struct {
+				struct attr_hdr hdr;
+				struct handle_attr ha;
+			} rattr;
+			uint32_t qret = 0;
+
+			/* Accept connection */
+			{
+				uint64_t ra[11] = { mlisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), 0, PTR(&to) };
+				CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS && (m->type & 0xFFU) == 10U,
+				      "multihandle port received connection request");
+			}
+			{
+				uint64_t aa[11] = { PTR(&mcomm), mlisten, 0, PTR(&mpa), 0, 0, PTR(mbuf), 0, 1 };
+				CHECK(svc_call11(s_accept, aa) == STATUS_SUCCESS && mcomm != 0,
+				      "multihandle port accepted connection");
+			}
+
+			/* Receive #1 (single-handle sent -> must arrive as INDIRECT count=1) */
+			memset(&rattr, 0, sizeof(rattr));
+			rattr.hdr.allocated = ALPC_ATTR_HANDLE;
+			mlen = sizeof(mbuf);
+			{
+				uint64_t ra[11] = { mlisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), PTR(&rattr), PTR(&to) };
+				CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS &&
+				      (rattr.hdr.valid & ALPC_ATTR_HANDLE) != 0 &&
+				      (rattr.ha.flags & 0x00040000U) != 0 &&
+				      rattr.ha.obj_type == 1U,
+				      "ALLOW_MULTIHANDLE_ATTRIBUTE delivers single handle as INDIRECT count=1");
+			}
+			memset(&mhi, 0, sizeof(mhi));
+			mhi.index = 0;
+			qret = 0;
+			{
+				uint64_t qa[11] = { mlisten, PTR(mbuf), 3 /* AlpcMessageHandleInformation */,
+						    PTR(&mhi), sizeof(mhi), PTR(&qret) };
+				int32_t qst = svc_call11(s_q_msg, qa);
+				uint64_t wa[11] = { (uint64_t)mhi.handle, 0, PTR(&zero_to) };
+				CHECK(qst == STATUS_SUCCESS && mhi.handle != 0 &&
+				      svc_call11(s_wait, wa) == STATUS_SUCCESS,
+				      "AlpcMessageHandleInformation(0) returns live signaled event handle");
+				if (mhi.handle)
+					close_handle((uint64_t)mhi.handle);
+			}
+			memset(&mhi, 0, sizeof(mhi));
+			mhi.index = 1;
+			{
+				uint64_t qa[11] = { mlisten, PTR(mbuf), 3, PTR(&mhi), sizeof(mhi), PTR(&qret) };
+				CHECK(svc_call11(s_q_msg, qa) != STATUS_SUCCESS,
+				      "AlpcMessageHandleInformation(1) rejects out-of-range index");
+			}
+			/* Reply to #1 (releases continuation) */
+			{
+				uint64_t sa[11] = { mlisten, 0, PTR(mbuf), 0, 0, 0, 0, PTR(&to) };
+				CHECK(svc_call11(s_swr, sa) == STATUS_SUCCESS,
+				      "reply to single-handle indirect request succeeds");
+			}
+
+			/* Receive #2 (2-handle indirect array) */
+			memset(&rattr, 0, sizeof(rattr));
+			rattr.hdr.allocated = ALPC_ATTR_HANDLE;
+			mlen = sizeof(mbuf);
+			{
+				uint64_t ra[11] = { mlisten, 0, 0, 0, PTR(mbuf), PTR(&mlen), PTR(&rattr), PTR(&to) };
+				CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS &&
+				      (rattr.hdr.valid & ALPC_ATTR_HANDLE) != 0 &&
+				      (rattr.ha.flags & 0x00040000U) != 0 &&
+				      rattr.ha.obj_type == 2U,
+				      "2-handle indirect array arrives with INDIRECT count=2");
+			}
+			uint64_t rh0 = 0, rh1 = 0;
+			memset(&mhi, 0, sizeof(mhi));
+			mhi.index = 0;
+			{
+				uint64_t qa[11] = { mlisten, PTR(mbuf), 3, PTR(&mhi), sizeof(mhi), PTR(&qret) };
+				if (svc_call11(s_q_msg, qa) == STATUS_SUCCESS)
+					rh0 = mhi.handle;
+			}
+			memset(&mhi, 0, sizeof(mhi));
+			mhi.index = 1;
+			{
+				uint64_t qa[11] = { mlisten, PTR(mbuf), 3, PTR(&mhi), sizeof(mhi), PTR(&qret) };
+				if (svc_call11(s_q_msg, qa) == STATUS_SUCCESS)
+					rh1 = mhi.handle;
+			}
+			{
+				uint64_t w0[11] = { rh0, 0, PTR(&zero_to) };
+				uint64_t w1[11] = { rh1, 0, PTR(&zero_to) };
+				CHECK(rh0 != 0 && rh1 != 0 && rh0 != rh1 &&
+				      svc_call11(s_wait, w0) == STATUS_SUCCESS &&
+				      svc_call11(s_wait, w1) == STATUS_TIMEOUT,
+				      "AlpcMessageHandleInformation(0,1) returns both distinct event handles");
+			}
+			if (rh0)
+				close_handle(rh0);
+			if (rh1)
+				close_handle(rh1);
+			{
+				uint64_t sa[11] = { mlisten, 0, PTR(mbuf), 0, 0, 0, 0, PTR(&to) };
+				CHECK(svc_call11(s_swr, sa) == STATUS_SUCCESS,
+				      "reply to 2-handle indirect request succeeds");
+			}
+			int mwst = 0;
+			waitpid(mpid, &mwst, 0);
+			CHECK(WIFEXITED(mwst) && WEXITSTATUS(mwst) == 0,
+			      "ALPC multihandle child completed cleanly");
+		}
+		if (ev1)
+			close_handle(ev1);
+		if (ev2)
+			close_handle(ev2);
+		if (mcomm)
+			close_handle(mcomm);
+		if (mlisten)
+			close_handle(mlisten);
 	}
 
 	close(g_fd);

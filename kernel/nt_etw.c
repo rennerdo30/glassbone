@@ -11,17 +11,25 @@
  * session and consumer functions report STATUS_NOT_SUPPORTED.
  */
 #include <linux/cpumask.h>
+#include <linux/highmem.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/pid.h>
 #include <linux/random.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include "nt_etw.h"
 #include "nt_cm.h"
@@ -163,13 +171,19 @@ struct gb_etw_registration {
 	u32 traits_set;  /* provider traits are set once per registration */
 	u8  descriptor_type; /* EtwUseDescriptorTypeCode (0=normal, 1=extended) */
 	u8  enabled;
+	u16 logger_id;
+	u8  enable_level;
+	u32 enable_property;
+	u64 match_any;
+	u64 match_all;
 };
 
 static POBJECT_TYPE gb_etw_registration_type;
+static POBJECT_TYPE gb_etw_rt_conn_type;
 static DEFINE_SPINLOCK(gb_etw_regs_lock);
 static LIST_HEAD(gb_etw_regs);
 
-#define GB_ETW_MAX_QUEUED_NOTIFS       64U
+#define GB_ETW_MAX_QUEUED_NOTIFS       256U
 #define GB_ETW_MAX_NOTIF_BYTES         4096U
 
 struct gb_etw_notif_msg {
@@ -189,12 +203,18 @@ struct gb_etw_proc_notify {
 static DEFINE_SPINLOCK(gb_etw_notifs_lock);
 static LIST_HEAD(gb_etw_notifs);
 
-#define GB_ETW_MAX_ENABLES             128U
+#define GB_ETW_MAX_ENABLES             256U
 
 struct gb_etw_enable_rec {
 	struct list_head node;
 	u8  guid[GB_ETW_GUID_SIZE];
 	u32 source_pid;
+	u16 logger_id;
+	u8  level;
+	u8  is_enabled;
+	u32 enable_property;
+	u64 match_any;
+	u64 match_all;
 	u32 len;
 	u8  data[];
 };
@@ -306,25 +326,40 @@ static void gb_etw_enqueue_notif_pid(u32 target_pid, const void *data, u32 len)
 }
 
 static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid,
+				 u16 logger_id, u8 is_enabled, u8 level,
+				 u32 enable_property, u64 match_any, u64 match_all,
 				 const void *payload, u32 len)
 {
-	struct gb_etw_enable_rec *rec, *cur, *old = NULL;
+	struct gb_etw_enable_rec *rec = NULL, *cur, *old = NULL;
 	unsigned long irq_flags;
 
-	if (!payload || !len || len > GB_ETW_MAX_NOTIF_BYTES)
+	if (is_enabled && (!payload || !len || len > GB_ETW_MAX_NOTIF_BYTES))
 		return;
-	rec = kmalloc(sizeof(*rec) + len, GFP_KERNEL);
-	if (!rec)
-		return;
-	INIT_LIST_HEAD(&rec->node);
-	memcpy(rec->guid, guid, GB_ETW_GUID_SIZE);
-	rec->source_pid = source_pid;
-	rec->len = len;
-	memcpy(rec->data, payload, len);
+	if (is_enabled) {
+		rec = kmalloc(sizeof(*rec) + len, GFP_KERNEL);
+		if (!rec)
+			return;
+		INIT_LIST_HEAD(&rec->node);
+		memcpy(rec->guid, guid, GB_ETW_GUID_SIZE);
+		rec->source_pid = source_pid;
+		rec->logger_id = logger_id;
+		rec->level = level;
+		rec->is_enabled = is_enabled;
+		rec->enable_property = enable_property;
+		rec->match_any = match_any;
+		rec->match_all = match_all;
+		rec->len = len;
+		memcpy(rec->data, payload, len);
+		if (len >= 72U) {
+			rec->data[0x0c] = 0; /* replayed enables do not request a reply */
+			*(u64 *)(rec->data + 0x18) = 0;
+		}
+	}
 
 	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
 	list_for_each_entry(cur, &gb_etw_enables, node) {
-		if (cur->source_pid == source_pid &&
+		if (cur->logger_id == logger_id &&
+		    (logger_id != 0 || cur->source_pid == source_pid) &&
 		    memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0) {
 			list_del(&cur->node);
 			old = cur;
@@ -333,7 +368,7 @@ static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid
 			break;
 		}
 	}
-	if (gb_etw_enables_count < GB_ETW_MAX_ENABLES) {
+	if (rec && gb_etw_enables_count < GB_ETW_MAX_ENABLES) {
 		list_add_tail(&rec->node, &gb_etw_enables);
 		gb_etw_enables_count++;
 		rec = NULL;
@@ -341,6 +376,35 @@ static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid
 	spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
 	kfree(old);
 	kfree(rec);
+}
+
+static bool gb_etw_lookup_enable_info(const u8 guid[GB_ETW_GUID_SIZE],
+				      u16 *out_logger_id, u8 *out_level,
+				      u32 *out_prop, u64 *out_any, u64 *out_all)
+{
+	struct gb_etw_enable_rec *cur;
+	unsigned long irq_flags;
+	bool found = false;
+
+	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
+	list_for_each_entry(cur, &gb_etw_enables, node) {
+		if (cur->is_enabled && memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0) {
+			if (out_logger_id)
+				*out_logger_id = cur->logger_id;
+			if (out_level)
+				*out_level = cur->level;
+			if (out_prop)
+				*out_prop = cur->enable_property;
+			if (out_any)
+				*out_any = cur->match_any;
+			if (out_all)
+				*out_all = cur->match_all;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
+	return found;
 }
 
 static bool gb_etw_replay_enables_for_reg(const u8 guid[GB_ETW_GUID_SIZE], u32 owner_pid)
@@ -353,7 +417,9 @@ static bool gb_etw_replay_enables_for_reg(const u8 guid[GB_ETW_GUID_SIZE], u32 o
 
 	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
 	list_for_each_entry(cur, &gb_etw_enables, node) {
-		if (memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0 && n < ARRAY_SIZE(copies)) {
+		if (cur->is_enabled &&
+		    memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0 &&
+		    n < ARRAY_SIZE(copies)) {
 			copies[n] = kmemdup(cur->data, cur->len, GFP_ATOMIC);
 			if (copies[n]) {
 				lens[n] = cur->len;
@@ -368,6 +434,88 @@ static bool gb_etw_replay_enables_for_reg(const u8 guid[GB_ETW_GUID_SIZE], u32 o
 		kfree(copies[i]);
 	}
 	return n > 0;
+}
+
+/* Real-time ETW consumer connection (EtwRealtimeConnect / EtwRealtimeDisconnect) */
+struct gb_etw_rt_conn {
+	struct list_head node;
+	struct mutex io_lock;
+	struct task_struct *task;
+	u32 logger_id;
+	u32 reserve_sz;
+	u32 slot_sz;
+	u32 max_slots;
+	u64 reserve_ptr;
+	u64 bitmap_ptr;
+	u64 buf_list_ptr;
+	u64 buf_cnt_ptr;
+	u64 ev_lost_ptr;
+	u64 buf_lost_ptr;
+	PVOID disc_ev; /* referenced gb_ke_event_type */
+	PVOID data_ev; /* referenced gb_ke_event_type */
+	u64 seq_no;
+	struct list_head backlog;
+	u32 backlog_cnt;
+	struct delayed_work flush_work;
+	bool no_per_cpu;
+	bool disconnected;
+};
+
+#define GB_ETW_RT_PENDING_MAX 128U
+
+struct gb_etw_rt_pending_ev {
+	struct list_head node;
+	u32 logger_id;
+	u32 len;
+	u8  data[];
+};
+
+static DEFINE_SPINLOCK(gb_etw_rt_lock);
+static LIST_HEAD(gb_etw_rt_conns);
+static LIST_HEAD(gb_etw_rt_pending);
+static u32 gb_etw_rt_pending_cnt;
+
+static void gb_etw_rt_deliver_one(struct gb_etw_rt_conn *c, const u8 *ev_rec, u32 ev_len);
+static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c);
+static void gb_etw_rt_flush_work_fn(struct work_struct *work);
+
+static void gb_etw_rt_signal_session_stop(u32 logger_id)
+{
+	LIST_HEAD(dead_pending);
+	struct gb_etw_rt_conn *c;
+	struct gb_etw_rt_pending_ev *pe, *ptmp;
+	PVOID evs[16];
+	u32 n = 0, i;
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+	list_for_each_entry(c, &gb_etw_rt_conns, node) {
+		if (c->logger_id == logger_id && !c->disconnected) {
+			c->disconnected = true;
+			if (c->disc_ev && n < ARRAY_SIZE(evs)) {
+				evs[n] = c->disc_ev;
+				gb_ob_reference(evs[n]);
+				n++;
+			}
+		}
+	}
+	list_for_each_entry_safe(pe, ptmp, &gb_etw_rt_pending, node) {
+		if (pe->logger_id == logger_id) {
+			list_move_tail(&pe->node, &dead_pending);
+			if (gb_etw_rt_pending_cnt > 0)
+				gb_etw_rt_pending_cnt--;
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+
+	list_for_each_entry_safe(pe, ptmp, &dead_pending, node) {
+		list_del(&pe->node);
+		kfree(pe);
+	}
+	for (i = 0; i < n; i++) {
+		(void)gb_ke_set_event((PKEVENT)evs[i]);
+		gb_ob_dereference(evs[i]);
+	}
 }
 
 /* Kernel ETW trace sessions (LoggerId 1..GB_ETW_MAX_SESSIONS-1) */
@@ -732,6 +880,8 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 		goto out_free;
 	}
 	mutex_unlock(&gb_etw_sessions_lock);
+	if (fn == GB_ETW_STOP_LOGGER)
+		gb_etw_rt_signal_session_stop(tmp->snap.logger_id);
 
 	st = gb_etw_write_logger_info(&tmp->snap, out, out_len, ret);
 out_free:
@@ -842,9 +992,35 @@ static NTSTATUS gb_etw_register(u64 in, u32 in_len, u64 out, u32 out_len, u32 *r
 	if (st)
 		return st;
 
-	/* The handle, and enable information that enables nothing */
+	/* Populate initial enable info @0x28..0x9f if any session already enabled this GUID. */
 	memset(buf + GB_ETW_REG_HANDLE, 0, sizeof(buf) - GB_ETW_REG_HANDLE);
 	*(u64 *)(buf + GB_ETW_REG_HANDLE) = (u64)(uintptr_t)handle;
+	{
+		u16 en_lid = 0;
+		u8 en_lvl = 0;
+		u32 en_prop = 0;
+		u64 en_any = 0, en_all = 0;
+
+		if (gb_etw_lookup_enable_info(reg->guid, &en_lid, &en_lvl, &en_prop,
+					      &en_any, &en_all)) {
+			WRITE_ONCE(reg->enabled, 1);
+			WRITE_ONCE(reg->logger_id, en_lid);
+			WRITE_ONCE(reg->enable_level, en_lvl);
+			WRITE_ONCE(reg->enable_property, en_prop);
+			WRITE_ONCE(reg->match_any, en_any);
+			WRITE_ONCE(reg->match_all, en_all);
+			*(u32 *)(buf + 0x2c) = GB_ETW_REG_BUFFER;
+			*(u32 *)(buf + 0x70) = 1U;
+			buf[0x74] = en_lvl;
+			*(u32 *)(buf + 0x78) = en_prop;
+			*(u64 *)(buf + 0x80) = en_any;
+			*(u64 *)(buf + 0x88) = en_all;
+			*(u16 *)(buf + 0x90) = en_lid;
+			buf[0x92] = en_lvl;
+			*(u32 *)(buf + 0x94) = (u32)en_any;
+			*(u32 *)(buf + 0x98) = 1U;
+		}
+	}
 	if (copy_to_user((void __user *)out, buf, sizeof(buf))) {
 		gb_ob_close_handle(handle);
 		return STATUS_ACCESS_VIOLATION;
@@ -1027,6 +1203,8 @@ static NTSTATUS gb_etw_unregister_reg(u64 in, u32 in_len, u32 *ret)
  * plus optional payload to registered providers matching DestinationGuid
  * (and optional TargetPID). Verified black-box against Windows 11 ntdll/kernel.
  */
+static u32 gb_etw_reply_alloc(u32 expected, const u8 dest_guid[GB_ETW_GUID_SIZE], u32 source_pid);
+
 static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
 {
 	struct {
@@ -1048,6 +1226,12 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 	u32 matched = 0, i;
 	u32 target_pids[32];
 	u32 n_target_pids = 0;
+	u32 en_ctrl = 1U;
+	u16 en_logger_id = 0;
+	u8  en_level = 0, raw_level = 0;
+	u32 en_prop = 0;
+	u64 en_any = 0, raw_any = 0, en_all = 0;
+	u32 reply_id = 0U;
 	PEPROCESS proc;
 
 	_Static_assert(sizeof(hdr) == 72, "ETW_NOTIFICATION_HEADER size");
@@ -1058,8 +1242,46 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 		return STATUS_ACCESS_VIOLATION;
 	if (hdr.notification_size != in_len)
 		return STATUS_INVALID_PARAMETER;
-	if (hdr.notification_type == 3U) /* EtwNotificationTypeReply */
-		return STATUS_WMI_ITEMID_NOT_FOUND;
+	if (hdr.notification_type == 3U) { /* EtwNotificationTypeEnable */
+		u8 tei[32];
+		bool active = false;
+
+		if (in_len < 120U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(tei,
+				   (const void __user *)(uintptr_t)(in + sizeof(hdr)),
+				   sizeof(tei)))
+			return STATUS_ACCESS_VIOLATION;
+		en_ctrl = *(const u32 *)(tei + 0x00);
+		raw_level = tei[0x04];
+		en_level = raw_level;
+		en_logger_id = *(const u16 *)(tei + 0x06);
+		en_prop = *(const u32 *)(tei + 0x08);
+		raw_any = *(const u64 *)(tei + 0x10);
+		en_any = raw_any;
+		en_all = *(const u64 *)(tei + 0x18);
+		if (en_ctrl == 1U) {
+			/*
+			 * Windows normalizes Level=0 -> 255 (all levels) and
+			 * MatchAnyKeyword=0 -> ~0ULL + EVENT_ENABLE_PROPERTY_ENABLE_KEYWORD_0
+			 * (0x40), verified black-box against Win11 EnableTraceEx2.
+			 */
+			if (en_level == 0U)
+				en_level = 0xffU;
+			if (en_any == 0ULL) {
+				en_any = ~0ULL;
+				en_prop |= 0x40U;
+			}
+		}
+		mutex_lock(&gb_etw_sessions_lock);
+		if (gb_etw_sessions && en_logger_id > 0 &&
+		    en_logger_id < GB_ETW_MAX_SESSIONS &&
+		    gb_etw_sessions[en_logger_id].active)
+			active = true;
+		mutex_unlock(&gb_etw_sessions_lock);
+		if (!active)
+			return STATUS_WMI_ITEMID_NOT_FOUND;
+	}
 	if (hdr.notification_type == 4U && in_len < 128U) /* EtwNotificationTypeUpdateEnable */
 		return STATUS_BUFFER_TOO_SMALL;
 
@@ -1068,11 +1290,20 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 		if (memcmp(r->guid, hdr.dest_guid, GB_ETW_GUID_SIZE) == 0 &&
 		    (hdr.target_pid == 0U || r->owner_pid == hdr.target_pid)) {
 			matched++;
-			if (hdr.notification_type == 4U || hdr.notification_type == 2U) {
+			if (hdr.notification_type == 4U ||
+			    hdr.notification_type == 3U ||
+			    hdr.notification_type == 2U) {
 				bool dup = false;
 				u32 j;
 
-				r->enabled = 1;
+				r->enabled = (hdr.notification_type == 3U && en_ctrl == 0U) ? 0 : 1;
+				if (hdr.notification_type == 3U) {
+					r->logger_id = en_ctrl ? en_logger_id : 0;
+					r->enable_level = en_level;
+					r->enable_property = en_prop;
+					r->match_any = en_any;
+					r->match_all = en_all;
+				}
 				for (j = 0; j < n_target_pids; j++) {
 					if (target_pids[j] == r->owner_pid) {
 						dup = true;
@@ -1102,19 +1333,28 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 	if (unlikely(gb_trace_session)) {
 		static atomic_t gb_etw_upd_logs = ATOMIC_INIT(0);
 
-		if (atomic_inc_return(&gb_etw_upd_logs) <= 40)
-			pr_info("glassbone[etw]: send_data pid=%d type=%u len=%u tpid=%u matched=%u dst=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+		if (atomic_inc_return(&gb_etw_upd_logs) <= 12) {
+			u32 w[12] = { };
+
+			if (in_len >= 120U)
+				if (copy_from_user(w, (const void __user *)(uintptr_t)(in + 72U), sizeof(w)))
+					memset(w, 0, sizeof(w));
+			pr_info("glassbone[etw]: send_data pid=%d type=%u len=%u off=%u rr=%u to=%u matched=%u dst=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x pay=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
 				task_tgid_vnr(current), hdr.notification_type, in_len,
-				hdr.target_pid, matched,
+				hdr.offset, (u32)hdr.reply_requested, hdr.timeout,
+				matched,
 				*(const u32 *)(hdr.dest_guid + 0),
 				*(const u16 *)(hdr.dest_guid + 4),
 				*(const u16 *)(hdr.dest_guid + 6),
 				hdr.dest_guid[8], hdr.dest_guid[9], hdr.dest_guid[10],
 				hdr.dest_guid[11], hdr.dest_guid[12], hdr.dest_guid[13],
-				hdr.dest_guid[14], hdr.dest_guid[15]);
+				hdr.dest_guid[14], hdr.dest_guid[15],
+				w[0], w[1], w[2], w[3], w[4], w[5],
+				w[6], w[7], w[8], w[9], w[10], w[11]);
+		}
 	}
 
-	if (matched == 0 && hdr.notification_type != 4U)
+	if (matched == 0 && hdr.notification_type != 4U && hdr.notification_type != 3U)
 		return STATUS_WMI_INSTANCE_NOT_FOUND;
 
 	proc = gb_ps_current_process();
@@ -1122,8 +1362,13 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 	hdr.reply_handle = 0;
 	hdr.source_pid = (u32)(uintptr_t)(proc ? gb_ps_process_id(proc) :
 						 gb_ps_encode_cid(task_tgid_vnr(current)));
+	if (hdr.reply_requested && matched > 0) {
+		reply_id = gb_etw_reply_alloc(matched, hdr.dest_guid, hdr.source_pid);
+		hdr.reply_handle = (u64)reply_id;
+	}
 
-	if ((hdr.notification_type == 4U || hdr.notification_type == 2U) &&
+	if ((hdr.notification_type == 4U || hdr.notification_type == 3U ||
+	     hdr.notification_type == 2U) &&
 	    in_len >= sizeof(hdr) && in_len <= GB_ETW_MAX_NOTIF_BYTES) {
 		u8 *payload = kmalloc(in_len, GFP_KERNEL);
 
@@ -1132,8 +1377,29 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 				u32 j;
 
 				memcpy(payload, &hdr, sizeof(hdr));
+				if (hdr.notification_type == 3U && in_len >= 120U) {
+					/* Normalized TRACE_ENABLE_INFO @+0x48..+0x67 */
+					*(u32 *)(payload + 0x48) = en_ctrl ? 1U : 0U;
+					payload[0x4c] = en_level;
+					payload[0x4d] = 0;
+					*(u16 *)(payload + 0x4e) = en_ctrl ? en_logger_id : 0U;
+					*(u32 *)(payload + 0x50) = en_prop;
+					*(u32 *)(payload + 0x54) = 0U;
+					*(u64 *)(payload + 0x58) = en_any;
+					*(u64 *)(payload + 0x60) = en_all;
+					/* Trailing 16B legacy enable block @+0x68..+0x77 */
+					*(u16 *)(payload + 0x68) = en_ctrl ? en_logger_id : 0U;
+					payload[0x6a] = raw_level;
+					payload[0x6b] = 0;
+					*(u32 *)(payload + 0x6c) = (u32)raw_any;
+					*(u32 *)(payload + 0x70) = en_ctrl ? 1U : 0U;
+					*(u32 *)(payload + 0x74) = 0U;
+				}
 				if (hdr.target_pid == 0U && !gb_etw_guid_zero(hdr.dest_guid))
 					gb_etw_record_enable(hdr.dest_guid, hdr.source_pid,
+							     en_logger_id,
+							     (hdr.notification_type == 3U && en_ctrl == 0U) ? 0 : 1,
+							     en_level, en_prop, en_any, en_all,
 							     payload, in_len);
 				for (j = 0; j < n_target_pids; j++)
 					gb_etw_enqueue_notif_pid(target_pids[j], payload, in_len);
@@ -1157,6 +1423,7 @@ static NTSTATUS gb_etw_receive_notifications(u32 in_len, u64 out, u32 out_len, u
 {
 	struct gb_etw_proc_notify *pn;
 	struct gb_etw_notif_msg *msg = NULL;
+	PVOID ev_resignal = NULL;
 	unsigned long irq_flags;
 	u32 pid;
 	NTSTATUS st = STATUS_NO_MORE_ENTRIES;
@@ -1178,11 +1445,19 @@ static NTSTATUS gb_etw_receive_notifications(u32 in_len, u64 out, u32 out_len, u
 			list_del_init(&msg->node);
 			if (pn->msg_count > 0)
 				pn->msg_count--;
+			if (!list_empty(&pn->msgs) && pn->event_obj) {
+				ev_resignal = pn->event_obj;
+				gb_ob_reference(ev_resignal);
+			}
 			st = STATUS_SUCCESS;
 		}
 	}
 	spin_unlock_irqrestore(&gb_etw_notifs_lock, irq_flags);
 
+	if (ev_resignal) {
+		(void)gb_ke_set_event((PKEVENT)ev_resignal);
+		gb_ob_dereference(ev_resignal);
+	}
 	if (msg) {
 		if (copy_to_user((void __user *)(uintptr_t)out, msg->data, msg->len))
 			st = STATUS_ACCESS_VIOLATION;
@@ -1212,9 +1487,16 @@ static NTSTATUS gb_etw_query_used_proc_count(u64 in, u32 in_len, u64 out, u32 ou
 	if (handle == 0) {
 		found = true;
 	} else {
+		struct gb_etw_session *s;
+
 		mutex_lock(&gb_etw_sessions_lock);
-		if (gb_etw_sessions && gb_etw_find_session_locked(handle, NULL, 0, NULL))
+		s = gb_etw_sessions ? gb_etw_find_session_locked(handle, NULL, 0, NULL) : NULL;
+		if (s) {
 			found = true;
+			/* EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING (0x10000000): single buffer stream */
+			if (s->log_file_mode & 0x10000000U)
+				cpus = 1U;
+		}
 		mutex_unlock(&gb_etw_sessions_lock);
 	}
 	if (!found)
@@ -1226,62 +1508,578 @@ static NTSTATUS gb_etw_query_used_proc_count(u64 in, u32 in_len, u64 out, u32 ou
 }
 
 /*
- * EtwRealtimeConnectCode (fn = 11 / 0x0b): logs 96-byte ETW_REALTIME_CONNECT_CONTEXT
- * target session under gb_trace_session and returns STATUS_NOT_SUPPORTED (real-time
- * ring buffers are not implemented yet).
+ * EtwRealtimeConnectCode (fn = 11 / 0x0b): attaches a real-time consumer
+ * (sechost!OpenTraceW / ProcessTrace) to an active ETW session.
+ * Layout verified black-box against Windows 11 (96 bytes).
  */
-static NTSTATUS gb_etw_realtime_connect(u64 in, u32 in_len, u32 *ret)
+struct gb_etw_rt_ctx_u {
+	u32 logger_id;       /* +0x00 */
+	u32 reserve_sz;      /* +0x04 */
+	u64 reserve_ptr;     /* +0x08 */
+	u64 bitmap_ptr;      /* +0x10 */
+	u64 disc_ev;         /* +0x18 */
+	u64 data_ev;         /* +0x20 */
+	u64 buf_list_ptr;    /* +0x28 */
+	u64 buf_cnt_ptr;     /* +0x30 */
+	u64 ev_lost_ptr;     /* +0x38 */
+	u64 buf_lost_ptr;    /* +0x40 */
+	u64 conn_handle;     /* +0x48 */
+	s64 ref_time[2];     /* +0x50 */
+};
+
+static NTSTATUS gb_etw_realtime_connect(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
 {
-	struct {
-		u32 logger_id;
-		u32 reserve_sz;
-		u64 reserve_ptr;
-		u64 bitmap_ptr;
-		u64 disc_ev;
-		u64 data_ev;
-		u64 buf_list_ptr;
-		u64 buf_cnt_ptr;
-		u64 ev_lost_ptr;
-		u64 buf_lost_ptr;
-		u64 conn_handle;
-		s64 ref_time[2];
-	} ctx;
+	struct gb_etw_rt_ctx_u ctx;
+	struct gb_etw_rt_conn *c;
+	PVOID body = NULL, disc_obj = NULL, data_obj = NULL;
+	HANDLE ch = NULL;
+	u32 buf_kb = 16;
+	bool no_per_cpu = false;
+	s64 ref0 = 0, ref1 = 0;
+	bool active = false;
+	unsigned long irq_flags;
+	NTSTATUS st;
 
+	_Static_assert(sizeof(ctx) == 96, "ETW_REALTIME_CONNECT_CONTEXT size");
 	*ret = 0;
-	if (unlikely(gb_trace_session && in && in_len >= 8U)) {
-		static atomic_t gb_etw_rt_logs = ATOMIC_INIT(0);
+	if (!in || in_len != sizeof(ctx))
+		return STATUS_INVALID_PARAMETER;
+	if (out && out_len < sizeof(ctx))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (copy_from_user(&ctx, (const void __user *)(uintptr_t)in, sizeof(ctx)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!ctx.reserve_ptr || !ctx.bitmap_ptr || !ctx.buf_list_ptr ||
+	    !ctx.buf_cnt_ptr || ctx.reserve_sz < 0x1000U)
+		return STATUS_INVALID_PARAMETER;
 
-		if (atomic_inc_return(&gb_etw_rt_logs) <= 20) {
-			memset(&ctx, 0, sizeof(ctx));
-			if (!copy_from_user(&ctx, (const void __user *)(uintptr_t)in,
-					    min_t(u32, in_len, sizeof(ctx)))) {
-				char sname[64] = "<none>";
+	mutex_lock(&gb_etw_sessions_lock);
+	if (gb_etw_sessions && ctx.logger_id > 0 && ctx.logger_id < GB_ETW_MAX_SESSIONS &&
+	    gb_etw_sessions[ctx.logger_id].active) {
+		struct gb_etw_session *s = &gb_etw_sessions[ctx.logger_id];
 
-				mutex_lock(&gb_etw_sessions_lock);
-				if (gb_etw_sessions) {
-					struct gb_etw_session *s =
-						gb_etw_find_session_locked(ctx.logger_id, NULL, 0, NULL);
+		active = true;
+		buf_kb = s->buffer_size_kb ? s->buffer_size_kb : 16U;
+		no_per_cpu = (s->log_file_mode & 0x10000000U) != 0U;
+		ref0 = s->start_time_nt;
+		ref1 = s->start_perf_clock;
+	}
+	mutex_unlock(&gb_etw_sessions_lock);
+	if (!active)
+		return STATUS_WMI_ITEMID_NOT_FOUND;
 
-					if (s && s->name_chars > 0) {
-						u16 k, lim = min_t(u16, s->name_chars, sizeof(sname) - 1);
-
-						for (k = 0; k < lim; k++)
-							sname[k] = (s->name[k] >= 32 && s->name[k] < 127) ?
-								   (char)s->name[k] : '?';
-						sname[lim] = '\0';
-					}
-				}
-				mutex_unlock(&gb_etw_sessions_lock);
-				pr_info("glassbone[etw]: realtime_connect pid=%d logger_id=%u('%s') rsz=0x%x rptr=%llx disc=%llx data=%llx list=%llx len=%u -> NOT_SUPPORTED\n",
-					task_tgid_vnr(current), ctx.logger_id, sname, ctx.reserve_sz,
-					(unsigned long long)ctx.reserve_ptr,
-					(unsigned long long)ctx.disc_ev,
-					(unsigned long long)ctx.data_ev,
-					(unsigned long long)ctx.buf_list_ptr, in_len);
-			}
+	if (ctx.disc_ev) {
+		st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)ctx.disc_ev,
+					       gb_ke_event_type, &disc_obj, NULL);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+	if (ctx.data_ev) {
+		st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)ctx.data_ev,
+					       gb_ke_event_type, &data_obj, NULL);
+		if (!NT_SUCCESS(st)) {
+			if (disc_obj)
+				gb_ob_dereference(disc_obj);
+			return st;
 		}
 	}
-	return STATUS_NOT_SUPPORTED;
+
+	st = gb_ob_create_object(gb_etw_rt_conn_type, NULL, 0, NULL, sizeof(*c), &body);
+	if (!NT_SUCCESS(st)) {
+		if (data_obj)
+			gb_ob_dereference(data_obj);
+		if (disc_obj)
+			gb_ob_dereference(disc_obj);
+		return st;
+	}
+	c = body;
+	INIT_LIST_HEAD(&c->node);
+	INIT_LIST_HEAD(&c->backlog);
+	c->backlog_cnt = 0;
+	INIT_DELAYED_WORK(&c->flush_work, gb_etw_rt_flush_work_fn);
+	mutex_init(&c->io_lock);
+	c->task = current->group_leader;
+	get_task_struct(c->task);
+	c->logger_id = ctx.logger_id;
+	c->reserve_sz = ctx.reserve_sz;
+	c->slot_sz = min_t(u32, max_t(u32, buf_kb * 1024U, 0x1000U), ctx.reserve_sz);
+	c->max_slots = max_t(u32, ctx.reserve_sz / c->slot_sz, 1U);
+	if (c->max_slots > 64U)
+		c->max_slots = 64U;
+	c->reserve_ptr = ctx.reserve_ptr;
+	c->bitmap_ptr = ctx.bitmap_ptr;
+	c->buf_list_ptr = ctx.buf_list_ptr;
+	c->buf_cnt_ptr = ctx.buf_cnt_ptr;
+	c->ev_lost_ptr = ctx.ev_lost_ptr;
+	c->buf_lost_ptr = ctx.buf_lost_ptr;
+	c->disc_ev = disc_obj;
+	c->data_ev = data_obj;
+	c->seq_no = 0;
+	c->no_per_cpu = no_per_cpu;
+	c->disconnected = false;
+
+	st = gb_ob_create_handle(body, GB_ETW_GENERIC_ALL, 0, &ch);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(body);
+		return st;
+	}
+
+	{
+		LIST_HEAD(pending);
+		struct gb_etw_rt_pending_ev *pe, *ptmp;
+
+		spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+		list_add_tail(&c->node, &gb_etw_rt_conns);
+		list_for_each_entry_safe(pe, ptmp, &gb_etw_rt_pending, node) {
+			if (pe->logger_id == c->logger_id) {
+				list_move_tail(&pe->node, &pending);
+				if (gb_etw_rt_pending_cnt > 0)
+					gb_etw_rt_pending_cnt--;
+			}
+		}
+		spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+
+		/* Flush any events buffered before this consumer connected, packing
+		 * them into the consumer's buffer slot(s). */
+		if (!list_empty(&pending)) {
+			mutex_lock(&c->io_lock);
+			list_for_each_entry_safe(pe, ptmp, &pending, node) {
+				list_move_tail(&pe->node, &c->backlog);
+				c->backlog_cnt++;
+			}
+			gb_etw_rt_flush_locked(c);
+			mutex_unlock(&c->io_lock);
+		}
+	}
+	gb_ob_dereference(body);
+
+	ctx.conn_handle = (u64)(uintptr_t)ch;
+	ctx.ref_time[0] = ref0;
+	ctx.ref_time[1] = ref1;
+	if (out) {
+		if (copy_to_user((void __user *)(uintptr_t)out, &ctx, sizeof(ctx))) {
+			gb_ob_close_handle(ch);
+			return STATUS_ACCESS_VIOLATION;
+		}
+		*ret = sizeof(ctx);
+	}
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[etw]: realtime_connect pid=%d lid=%u rsz=0x%x slot=0x%x slots=%u ch=%llx -> OK\n",
+			task_tgid_vnr(current), c->logger_id, c->reserve_sz,
+			c->slot_sz, c->max_slots, (unsigned long long)ctx.conn_handle);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_etw_realtime_disconnect(u64 in, u32 in_len, u32 *ret)
+{
+	u64 ch = 0;
+	PVOID obj = NULL;
+	struct gb_etw_rt_conn *c;
+	unsigned long irq_flags;
+	NTSTATUS st;
+
+	*ret = 0;
+	if (!in || in_len < sizeof(ch))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&ch, (const void __user *)(uintptr_t)in, sizeof(ch)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!ch)
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)ch, gb_etw_rt_conn_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	c = obj;
+	spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+	c->disconnected = true;
+	if (!list_empty(&c->node))
+		list_del_init(&c->node);
+	spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+	gb_ob_dereference(obj);
+	gb_ob_close_handle((HANDLE)(uintptr_t)ch);
+	return STATUS_SUCCESS;
+}
+
+static struct page *gb_etw_pin_user_page(struct mm_struct *mm, u64 va)
+{
+	struct page *page = NULL;
+	long got;
+
+	mmap_read_lock(mm);
+	got = pin_user_pages_remote(mm, (unsigned long)(va & PAGE_MASK), 1,
+				    FOLL_WRITE, &page,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+				    NULL,
+#endif
+				    NULL);
+	mmap_read_unlock(mm);
+	return (got == 1) ? page : NULL;
+}
+
+static bool gb_etw_rt_claim_slot(struct mm_struct *mm, u64 bitmap_va,
+				 u32 max_slots, u32 *out_slot)
+{
+	struct page *page;
+	u8 *base;
+	u64 *p;
+	u64 old_v;
+	u32 slot;
+	bool claimed = false;
+
+	if ((bitmap_va & 7ULL) != 0 || ((bitmap_va & ~PAGE_MASK) + 8ULL) > PAGE_SIZE)
+		return false;
+	page = gb_etw_pin_user_page(mm, bitmap_va);
+	if (!page)
+		return false;
+	base = kmap_local_page(page);
+	p = (u64 *)(base + (bitmap_va & ~PAGE_MASK));
+	old_v = READ_ONCE(*p);
+	for (;;) {
+		claimed = false;
+		for (slot = 0; slot < max_slots; slot++) {
+			if (!(old_v & BIT_ULL(slot))) {
+				u64 new_v = old_v | BIT_ULL(slot);
+
+				if (try_cmpxchg64(p, &old_v, new_v)) {
+					*out_slot = slot;
+					claimed = true;
+					goto out;
+				}
+				break;
+			}
+		}
+		if (slot >= max_slots)
+			break;
+	}
+out:
+	kunmap_local(base);
+	if (claimed)
+		set_page_dirty_lock(page);
+	unpin_user_page(page);
+	return claimed;
+}
+
+static void gb_etw_rt_release_slot(struct mm_struct *mm, u64 bitmap_va, u32 slot)
+{
+	struct page *page;
+	u8 *base;
+	u64 *p;
+	u64 old_v;
+
+	if (slot >= 64U || (bitmap_va & 7ULL) != 0 ||
+	    ((bitmap_va & ~PAGE_MASK) + 8ULL) > PAGE_SIZE)
+		return;
+	page = gb_etw_pin_user_page(mm, bitmap_va);
+	if (!page)
+		return;
+	base = kmap_local_page(page);
+	p = (u64 *)(base + (bitmap_va & ~PAGE_MASK));
+	old_v = READ_ONCE(*p);
+	while (!try_cmpxchg64(p, &old_v, old_v & ~BIT_ULL(slot)))
+		;
+	kunmap_local(base);
+	set_page_dirty_lock(page);
+	unpin_user_page(page);
+}
+
+static bool gb_etw_rt_push_slist(struct mm_struct *mm, u64 list_va,
+				 u64 next_va, u64 new_head)
+{
+	struct page *list_pg = NULL, *next_pg = NULL;
+	bool same_pg = (list_va & PAGE_MASK) == (next_va & PAGE_MASK);
+	u8 *list_base, *next_base;
+	u64 *list_p, *next_p;
+	u64 old_head;
+
+	if ((list_va & 7ULL) != 0 || (next_va & 7ULL) != 0 ||
+	    ((list_va & ~PAGE_MASK) + 8ULL) > PAGE_SIZE ||
+	    ((next_va & ~PAGE_MASK) + 8ULL) > PAGE_SIZE)
+		return false;
+	list_pg = gb_etw_pin_user_page(mm, list_va);
+	if (!list_pg)
+		return false;
+	if (!same_pg) {
+		next_pg = gb_etw_pin_user_page(mm, next_va);
+		if (!next_pg) {
+			unpin_user_page(list_pg);
+			return false;
+		}
+	}
+	list_base = kmap_local_page(list_pg);
+	next_base = same_pg ? list_base : kmap_local_page(next_pg);
+	list_p = (u64 *)(list_base + (list_va & ~PAGE_MASK));
+	next_p = (u64 *)(next_base + (next_va & ~PAGE_MASK));
+
+	old_head = READ_ONCE(*list_p);
+	for (;;) {
+		WRITE_ONCE(*next_p, old_head);
+		smp_wmb();
+		if (try_cmpxchg64(list_p, &old_head, new_head))
+			break;
+	}
+
+	if (!same_pg)
+		kunmap_local(next_base);
+	kunmap_local(list_base);
+	if (next_pg) {
+		set_page_dirty_lock(next_pg);
+		unpin_user_page(next_pg);
+	}
+	set_page_dirty_lock(list_pg);
+	unpin_user_page(list_pg);
+	return true;
+}
+
+static void gb_etw_rt_atomic_inc_u32(struct mm_struct *mm, u64 va)
+{
+	struct page *page;
+	u8 *base;
+	u32 *p;
+	u32 old_v;
+
+	if (!va || (va & 3ULL) != 0 || ((va & ~PAGE_MASK) + 4ULL) > PAGE_SIZE)
+		return;
+	page = gb_etw_pin_user_page(mm, va);
+	if (!page)
+		return;
+	base = kmap_local_page(page);
+	p = (u32 *)(base + (va & ~PAGE_MASK));
+	old_v = READ_ONCE(*p);
+	while (!try_cmpxchg(p, &old_v, old_v + 1U))
+		;
+	kunmap_local(base);
+	set_page_dirty_lock(page);
+	unpin_user_page(page);
+}
+
+static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
+{
+	struct mm_struct *mm;
+	bool need_resched = false;
+
+	if (READ_ONCE(c->disconnected) || gb_ke_is_unloading() ||
+	    !c->task || list_empty(&c->backlog))
+		return;
+	mm = get_task_mm(c->task);
+	if (!mm)
+		return;
+
+	while (!list_empty(&c->backlog) && !READ_ONCE(c->disconnected) && !gb_ke_is_unloading()) {
+		struct gb_etw_rt_pending_ev *pe, *ptmp;
+		LIST_HEAD(batch);
+		u32 slot = 0, off = 0x48U, batch_cnt = 0;
+		u8 *kbuf;
+		u64 slot_va, now_qpc;
+
+		/* Discard any malformed/oversized head entry that can never fit. */
+		pe = list_first_entry(&c->backlog, struct gb_etw_rt_pending_ev, node);
+		if (0x48U + pe->len > c->slot_sz) {
+			list_del(&pe->node);
+			if (c->backlog_cnt > 0)
+				c->backlog_cnt--;
+			kfree(pe);
+			continue;
+		}
+
+		if (!gb_etw_rt_claim_slot(mm, c->bitmap_ptr, c->max_slots, &slot)) {
+			need_resched = true;
+			break;
+		}
+
+		kbuf = kzalloc(c->slot_sz, GFP_KERNEL);
+		if (!kbuf) {
+			gb_etw_rt_release_slot(mm, c->bitmap_ptr, slot);
+			need_resched = true;
+			break;
+		}
+
+		/* Pack as many queued events as fit into this WMI buffer slot. */
+		list_for_each_entry_safe(pe, ptmp, &c->backlog, node) {
+			if (off + pe->len > c->slot_sz)
+				break;
+			memcpy(kbuf + off, pe->data, pe->len);
+			off += pe->len;
+			list_move_tail(&pe->node, &batch);
+			batch_cnt++;
+			if (c->backlog_cnt > 0)
+				c->backlog_cnt--;
+		}
+
+		now_qpc = ktime_get_ns() / 100ULL;
+		slot_va = c->reserve_ptr + (u64)slot * (u64)c->slot_sz;
+		/* WMI_BUFFER_HEADER (0x48 bytes, verified black-box on Win11) */
+		*(u32 *)(kbuf + 0x00) = c->slot_sz;           /* BufferSize */
+		*(u32 *)(kbuf + 0x04) = off;                  /* SavedOffset */
+		*(u32 *)(kbuf + 0x08) = c->slot_sz + off;     /* CurrentOffset */
+		*(s64 *)(kbuf + 0x10) = (s64)now_qpc;         /* TimeStamp */
+		*(s64 *)(kbuf + 0x18) = (s64)(++c->seq_no);   /* SequenceNumber */
+		*(u64 *)(kbuf + 0x20) = 0ULL;                 /* SlistEntry.Next (set atomically) */
+		*(u16 *)(kbuf + 0x28) = c->no_per_cpu ? 0U : (u16)raw_smp_processor_id(); /* ProcessorIndex */
+		*(u16 *)(kbuf + 0x2a) = (u16)c->logger_id;    /* LoggerId */
+		*(u32 *)(kbuf + 0x2c) = 3U;                   /* State = Flushed */
+		*(u32 *)(kbuf + 0x30) = off;                  /* Offset */
+		*(u16 *)(kbuf + 0x34) = 0x0021U;              /* BufferFlag (FLUSH_MARKER|PROC_INDEX) */
+
+		if (access_process_vm(c->task, (unsigned long)slot_va,
+				      kbuf, off, FOLL_WRITE) == (int)off &&
+		    gb_etw_rt_push_slist(mm, c->buf_list_ptr,
+					 slot_va + 0x20ULL, slot_va + 0x20ULL)) {
+			static atomic_t rt_flushes = ATOMIC_INIT(0);
+
+			if (atomic_inc_return(&rt_flushes) <= 25) {
+				u64 bm_now = 0, head_now = 0;
+				u32 cnt_now = 0;
+
+				(void)access_process_vm(c->task, (unsigned long)c->bitmap_ptr,
+							&bm_now, sizeof(bm_now), 0);
+				(void)access_process_vm(c->task, (unsigned long)c->buf_list_ptr,
+							&head_now, sizeof(head_now), 0);
+				(void)access_process_vm(c->task, (unsigned long)c->buf_cnt_ptr,
+							&cnt_now, sizeof(cnt_now), 0);
+				pr_info("glassbone[etw-diag]: flush lid=%u slot=%u cpu=%u nopc=%u batch=%u off=%u seq=%llu bm=0x%llx head=0x%llx cnt=%u\n",
+					c->logger_id, slot, (u32)(*(u16 *)(kbuf + 0x28)),
+					(u32)c->no_per_cpu, batch_cnt, off, c->seq_no,
+					(unsigned long long)bm_now, (unsigned long long)head_now, cnt_now);
+			}
+			gb_etw_rt_atomic_inc_u32(mm, c->buf_cnt_ptr);
+			smp_wmb();
+			if (c->data_ev)
+				(void)gb_ke_set_event((PKEVENT)c->data_ev);
+			list_for_each_entry_safe(pe, ptmp, &batch, node) {
+				list_del(&pe->node);
+				kfree(pe);
+			}
+		} else {
+			/* Requeue batch at head and release the slot. */
+			gb_etw_rt_release_slot(mm, c->bitmap_ptr, slot);
+			list_splice(&batch, &c->backlog);
+			c->backlog_cnt += batch_cnt;
+			kfree(kbuf);
+			need_resched = true;
+			break;
+		}
+		kfree(kbuf);
+	}
+
+	mmput(mm);
+	if (need_resched && !READ_ONCE(c->disconnected) && !gb_ke_is_unloading())
+		schedule_delayed_work(&c->flush_work, msecs_to_jiffies(2));
+}
+
+static void gb_etw_rt_flush_work_fn(struct work_struct *work)
+{
+	struct gb_etw_rt_conn *c = container_of(to_delayed_work(work),
+						struct gb_etw_rt_conn, flush_work);
+
+	if (READ_ONCE(c->disconnected) || gb_ke_is_unloading())
+		return;
+	mutex_lock(&c->io_lock);
+	gb_etw_rt_flush_locked(c);
+	mutex_unlock(&c->io_lock);
+}
+
+static void gb_etw_rt_deliver_one(struct gb_etw_rt_conn *c, const u8 *ev_rec, u32 ev_len)
+{
+	struct gb_etw_rt_pending_ev *pe, *drop = NULL;
+
+	if (READ_ONCE(c->disconnected) || !c->task || 0x48U + ev_len > c->slot_sz)
+		return;
+	pe = kmalloc(sizeof(*pe) + ev_len, GFP_KERNEL);
+	if (!pe)
+		return;
+	INIT_LIST_HEAD(&pe->node);
+	pe->logger_id = c->logger_id;
+	pe->len = ev_len;
+	memcpy(pe->data, ev_rec, ev_len);
+
+	mutex_lock(&c->io_lock);
+	if (READ_ONCE(c->disconnected)) {
+		mutex_unlock(&c->io_lock);
+		kfree(pe);
+		return;
+	}
+	if (c->backlog_cnt >= GB_ETW_RT_PENDING_MAX && !list_empty(&c->backlog)) {
+		struct mm_struct *mm = get_task_mm(c->task);
+
+		drop = list_first_entry(&c->backlog, struct gb_etw_rt_pending_ev, node);
+		list_del(&drop->node);
+		c->backlog_cnt--;
+		if (mm) {
+			if (c->ev_lost_ptr)
+				gb_etw_rt_atomic_inc_u32(mm, c->ev_lost_ptr);
+			mmput(mm);
+		}
+	}
+	list_add_tail(&pe->node, &c->backlog);
+	c->backlog_cnt++;
+	gb_etw_rt_flush_locked(c);
+	mutex_unlock(&c->io_lock);
+	kfree(drop);
+}
+
+/*
+ * Deliver one ETW event record (EVENT_HEADER + payload, already 8B-aligned)
+ * into all active real-time consumers attached to logger_id, or buffer it
+ * until a consumer connects.
+ */
+static void gb_etw_rt_deliver_to_session(u32 logger_id, const u8 *ev_rec, u32 ev_len)
+{
+	struct gb_etw_rt_conn *c, *targets[8];
+	struct gb_etw_rt_pending_ev *pe = NULL, *drop = NULL;
+	u32 n = 0, i;
+	unsigned long irq_flags;
+
+	if (!logger_id || !ev_rec || ev_len < 80U || ev_len > 0x3f00U)
+		return;
+
+	spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+	list_for_each_entry(c, &gb_etw_rt_conns, node) {
+		if (c->logger_id == logger_id && !c->disconnected && n < ARRAY_SIZE(targets)) {
+			gb_ob_reference(c);
+			targets[n++] = c;
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+
+	if (n == 0) {
+		pe = kmalloc(sizeof(*pe) + ev_len, GFP_KERNEL);
+		if (!pe)
+			return;
+		INIT_LIST_HEAD(&pe->node);
+		pe->logger_id = logger_id;
+		pe->len = ev_len;
+		memcpy(pe->data, ev_rec, ev_len);
+
+		spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+		/* Recheck under lock in case a consumer just connected. */
+		list_for_each_entry(c, &gb_etw_rt_conns, node) {
+			if (c->logger_id == logger_id && !c->disconnected &&
+			    n < ARRAY_SIZE(targets)) {
+				gb_ob_reference(c);
+				targets[n++] = c;
+			}
+		}
+		if (n == 0) {
+			if (gb_etw_rt_pending_cnt >= GB_ETW_RT_PENDING_MAX &&
+			    !list_empty(&gb_etw_rt_pending)) {
+				drop = list_first_entry(&gb_etw_rt_pending,
+							struct gb_etw_rt_pending_ev, node);
+				list_del(&drop->node);
+				gb_etw_rt_pending_cnt--;
+			}
+			list_add_tail(&pe->node, &gb_etw_rt_pending);
+			gb_etw_rt_pending_cnt++;
+			pe = NULL;
+		}
+		spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+		kfree(drop);
+		kfree(pe);
+		if (n == 0)
+			return;
+	}
+
+	for (i = 0; i < n; i++) {
+		gb_etw_rt_deliver_one(targets[i], ev_rec, ev_len);
+		gb_ob_dereference(targets[i]);
+	}
 }
 
 /* NtTraceEvent(HANDLE TraceHandle, ULONG Flags, ULONG FieldSize, PVOID Fields) */
@@ -1291,53 +2089,234 @@ NTSTATUS gb_svc_NtTraceEvent(const u64 *a)
 	u32 flags = (u32)a[1];
 	u32 field_sz = (u32)a[2];
 	u64 fields = a[3];
+	u8 g[GB_ETW_GUID_SIZE] = { };
+	u16 target_lids[8];
+	u32 n_lids = 0, i;
+	bool have_guid = false;
 
-	if (unlikely(gb_trace_session && fields && field_sz >= 16U)) {
-		static atomic_t gb_etw_ev_logs = ATOMIC_INIT(0);
+	if (!fields || field_sz < 16U || field_sz > 0x3e00U)
+		return STATUS_SUCCESS;
 
-		if (atomic_inc_return(&gb_etw_ev_logs) <= 40) {
-			u8 hdr[64] = { };
-			u8 g[GB_ETW_GUID_SIZE] = { };
-			const char *src = "none";
-			size_t cp = min_t(size_t, field_sz, sizeof(hdr));
+	/* Resolve ProviderId GUID and target real-time session(s). */
+	if ((flags & 0x700U) == 0x700U && handle >= 0x10000ULL && handle < TASK_SIZE_MAX) {
+		if (!copy_from_user(g, (const void __user *)(uintptr_t)handle, sizeof(g)))
+			have_guid = !gb_etw_guid_zero(g);
+	} else if (handle && handle < 0x10000000ULL) {
+		PVOID obj = NULL;
 
-			if (!copy_from_user(hdr, (const void __user *)(uintptr_t)fields, cp)) {
-				/*
-				 * ETW_NT_FLAGS_TRACE_EVENT_NOREG (0x700, EtwEventWriteNoRegistration):
-				 * TraceHandle is a user-mode LPCGUID pointing directly to ProviderId.
-				 */
-				if ((flags & 0x700U) == 0x700U && handle >= 0x10000ULL &&
-				    handle < TASK_SIZE_MAX &&
-				    !copy_from_user(g, (const void __user *)(uintptr_t)handle,
-						    GB_ETW_GUID_SIZE)) {
-					src = "noreg";
-				} else if (cp >= 40U && !gb_etw_guid_zero(hdr + 24)) {
-					memcpy(g, hdr + 24, GB_ETW_GUID_SIZE);
-					src = "hdr";
-				} else if (handle) {
-					PVOID obj = NULL;
+		if (NT_SUCCESS(gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle,
+							 gb_etw_registration_type,
+							 &obj, NULL))) {
+			struct gb_etw_registration *reg = obj;
 
-					if (NT_SUCCESS(gb_ob_reference_by_handle(
-							(HANDLE)(uintptr_t)handle,
-							gb_etw_registration_type,
-							&obj, NULL))) {
-						struct gb_etw_registration *reg = obj;
+			memcpy(g, reg->guid, sizeof(g));
+			have_guid = true;
+			if (READ_ONCE(reg->enabled) && READ_ONCE(reg->logger_id))
+				target_lids[n_lids++] = READ_ONCE(reg->logger_id);
+			gb_ob_dereference(obj);
+		}
+	}
 
-						memcpy(g, reg->guid, GB_ETW_GUID_SIZE);
-						src = "reg";
-						gb_ob_dereference(obj);
+	if (have_guid) {
+		struct gb_etw_enable_rec *er;
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
+		list_for_each_entry(er, &gb_etw_enables, node) {
+			if (er->is_enabled && er->logger_id &&
+			    memcmp(er->guid, g, sizeof(g)) == 0) {
+				bool dup = false;
+
+				for (i = 0; i < n_lids; i++) {
+					if (target_lids[i] == er->logger_id) {
+						dup = true;
+						break;
 					}
 				}
-				pr_info("glassbone[etw]: NtTraceEvent pid=%d h=%llx flg=0x%x sz=%u w0=%08x w1=%08x w8=%08x w9=%08x src=%s guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+				if (!dup && n_lids < ARRAY_SIZE(target_lids))
+					target_lids[n_lids++] = er->logger_id;
+			}
+		}
+		spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
+	}
+
+	if (unlikely(gb_trace_session)) {
+		static atomic_t gb_etw_ev_logs = ATOMIC_INIT(0);
+
+		if ((n_lids > 0 || (handle && handle < 0x10000000ULL)) &&
+		    atomic_inc_return(&gb_etw_ev_logs) <= 30) {
+			u8 hdr[120] = { };
+
+			if (!copy_from_user(hdr, (const void __user *)(uintptr_t)fields,
+					    min_t(u32, field_sz, sizeof(hdr))))
+				pr_info("glassbone[etw]: NtTraceEvent pid=%d h=%llx flg=0x%x sz=%u lids=%u d0=%08x d1=%08x q50=%llx q58=%llx q60=%llx q68=%llx q70=%llx guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
 					task_tgid_vnr(current), (unsigned long long)handle,
-					flags, field_sz,
-					*(const u32 *)(hdr + 0), *(const u32 *)(hdr + 4),
-					*(const u32 *)(hdr + 32), *(const u32 *)(hdr + 36),
-					src,
+					flags, field_sz, n_lids,
+					*(const u32 *)(hdr + 0x28), *(const u32 *)(hdr + 0x2c),
+					(unsigned long long)(*(const u64 *)(hdr + 0x50)),
+					(unsigned long long)(*(const u64 *)(hdr + 0x58)),
+					(unsigned long long)(*(const u64 *)(hdr + 0x60)),
+					(unsigned long long)(*(const u64 *)(hdr + 0x68)),
+					(unsigned long long)(*(const u64 *)(hdr + 0x70)),
 					*(const u32 *)(g + 0), *(const u16 *)(g + 4),
 					*(const u16 *)(g + 6), g[8], g[9], g[10],
 					g[11], g[12], g[13], g[14], g[15]);
+		}
+	}
+
+	if (n_lids > 0) {
+		/*
+		 * Build an 8B-aligned WMI buffer event record: 80B EVENT_HEADER
+		 * (+0x00 unaligned Size, +0x02 marker 0xc013) + gathered UserData.
+		 * For ETW_NT_FLAGS_TRACE_EVENT (0x300) with FieldSize == 120:
+		 *   +0x00..+0x4f: EVENT_HEADER (with EventDescriptor @+0x28)
+		 *   +0x54:        u32 UserDataCount
+		 *   +0x58:        u64 UserData (EVENT_DATA_DESCRIPTOR[UserDataCount])
+		 */
+		u8 *raw = kmalloc(field_sz, GFP_KERNEL);
+
+		if (raw) {
+			if (!copy_from_user(raw, (const void __user *)(uintptr_t)fields, field_sz)) {
+				u8 *ev = NULL;
+				u32 raw_ev_sz = 0, ev_len = 0;
+				u32 pid_nt = gb_etw_cur_pid();
+				u32 tid_nt = (u32)(uintptr_t)gb_ps_encode_cid(task_pid_vnr(current));
+				s64 now_qpc = (s64)(ktime_get_ns() / 100ULL);
+
+				if (field_sz == 120U && (flags & 0x700U) == 0x300U) {
+					u32 ud_cnt = *(const u32 *)(raw + 0x54);
+					u64 ud_ptr = *(const u64 *)(raw + 0x58);
+					struct {
+						u64 ptr;
+						u32 size;
+						u32 reserved;
+					} *descs = NULL;
+					u32 total_ud = 0, d;
+
+					if (ud_cnt > 128U)
+						ud_cnt = 128U;
+					if (ud_cnt > 0U && ud_ptr) {
+						descs = kmalloc_array(ud_cnt, sizeof(*descs), GFP_KERNEL);
+						if (descs &&
+						    !copy_from_user(descs,
+								    (const void __user *)(uintptr_t)ud_ptr,
+								    ud_cnt * sizeof(*descs))) {
+							for (d = 0; d < ud_cnt; d++) {
+								if ((descs[d].reserved & 0xffU) != 0U)
+									continue;
+								if (descs[d].size > 0x3e00U - total_ud)
+									break;
+								total_ud += descs[d].size;
+							}
+						} else {
+							kfree(descs);
+							descs = NULL;
+							ud_cnt = 0;
+						}
+					}
+					raw_ev_sz = 80U + total_ud;
+					ev_len = ALIGN(raw_ev_sz, 8U);
+					ev = kzalloc(ev_len, GFP_KERNEL);
+					if (ev) {
+						u32 off = 80U;
+
+						memcpy(ev, raw, 80U);
+						*(u16 *)(ev + 0x00) = (u16)raw_ev_sz;
+						*(u16 *)(ev + 0x02) = 0xc013U;
+						if (*(u16 *)(ev + 0x04) == 0)
+							*(u16 *)(ev + 0x04) = 0x0050U;
+						if (*(u32 *)(ev + 0x08) == 0)
+							*(u32 *)(ev + 0x08) = tid_nt;
+						if (*(u32 *)(ev + 0x0c) == 0)
+							*(u32 *)(ev + 0x0c) = pid_nt;
+						if (*(s64 *)(ev + 0x10) == 0)
+							*(s64 *)(ev + 0x10) = now_qpc;
+						if (gb_etw_guid_zero(ev + 0x18))
+							memcpy(ev + 0x18, g, GB_ETW_GUID_SIZE);
+						for (d = 0; descs && d < ud_cnt; d++) {
+							if ((descs[d].reserved & 0xffU) != 0U)
+								continue;
+							if (!descs[d].size || off + descs[d].size > raw_ev_sz)
+								continue;
+							if (descs[d].ptr &&
+							    !copy_from_user(ev + off,
+									    (const void __user *)(uintptr_t)descs[d].ptr,
+									    descs[d].size))
+								off += descs[d].size;
+						}
+						if (unlikely(gb_trace_session)) {
+							char sbuf[160];
+							u32 si = 0, bi;
+
+							for (bi = 0; bi + 1 < total_ud && si + 1 < sizeof(sbuf); bi += 2) {
+								u16 ch = *(const u16 *)(ev + 80 + bi);
+
+								sbuf[si++] = (ch >= 32 && ch < 127) ? (char)ch : (ch == 0 ? '|' : '.');
+							}
+							sbuf[si] = '\0';
+							pr_info("glassbone[etw]: ev_built pid=%d raw_sz=%u ev_len=%u ud_cnt=%u tot_ud=%u txt='%s'\n",
+								task_tgid_vnr(current), raw_ev_sz, ev_len, ud_cnt, total_ud, sbuf);
+						}
+					}
+					kfree(descs);
+				} else if (field_sz >= 80U) {
+					raw_ev_sz = field_sz;
+					ev_len = ALIGN(raw_ev_sz, 8U);
+					ev = kzalloc(ev_len, GFP_KERNEL);
+					if (ev) {
+						memcpy(ev, raw, field_sz);
+						*(u16 *)(ev + 0x00) = (u16)raw_ev_sz;
+						*(u16 *)(ev + 0x02) = 0xc013U;
+						if (*(u16 *)(ev + 0x04) == 0)
+							*(u16 *)(ev + 0x04) = 0x0050U;
+						if (*(u32 *)(ev + 0x08) == 0)
+							*(u32 *)(ev + 0x08) = tid_nt;
+						if (*(u32 *)(ev + 0x0c) == 0)
+							*(u32 *)(ev + 0x0c) = pid_nt;
+						if (*(s64 *)(ev + 0x10) == 0)
+							*(s64 *)(ev + 0x10) = now_qpc;
+						if (gb_etw_guid_zero(ev + 0x18))
+							memcpy(ev + 0x18, g, GB_ETW_GUID_SIZE);
+					}
+				} else {
+					/* Wrap descriptor + user data into 80B EVENT_HEADER */
+					u32 pay_len = (field_sz > 16U) ? (field_sz - 16U) : 0U;
+
+					raw_ev_sz = 80U + pay_len;
+					ev_len = ALIGN(raw_ev_sz, 8U);
+					ev = kzalloc(ev_len, GFP_KERNEL);
+					if (ev) {
+						*(u16 *)(ev + 0x00) = (u16)raw_ev_sz;
+						*(u16 *)(ev + 0x02) = 0xc013U;
+						*(u16 *)(ev + 0x04) = 0x0050U;
+						*(u32 *)(ev + 0x08) = tid_nt;
+						*(u32 *)(ev + 0x0c) = pid_nt;
+						*(s64 *)(ev + 0x10) = now_qpc;
+						memcpy(ev + 0x18, g, GB_ETW_GUID_SIZE);
+						if (field_sz >= 16U)
+							memcpy(ev + 0x28, raw, 16U);
+						if (pay_len > 0U)
+							memcpy(ev + 0x50, raw + 16U, pay_len);
+					}
+				}
+				if (ev) {
+					static atomic_t rt_ev_diag = ATOMIC_INIT(0);
+
+					if (atomic_inc_return(&rt_ev_diag) <= 25)
+						pr_info("glassbone[etw-diag]: ev pid=%d lid0=%u nlids=%u raw=%u len=%u ud0=%08x %08x %08x %08x\n",
+							task_tgid_vnr(current), target_lids[0], n_lids,
+							raw_ev_sz, ev_len,
+							raw_ev_sz >= 84U ? *(const u32 *)(ev + 80) : 0U,
+							raw_ev_sz >= 88U ? *(const u32 *)(ev + 84) : 0U,
+							raw_ev_sz >= 92U ? *(const u32 *)(ev + 88) : 0U,
+							raw_ev_sz >= 96U ? *(const u32 *)(ev + 92) : 0U);
+					for (i = 0; i < n_lids; i++)
+						gb_etw_rt_deliver_to_session(target_lids[i],
+									     ev, ev_len);
+					kfree(ev);
+				}
 			}
+			kfree(raw);
 		}
 	}
 	return STATUS_SUCCESS;
@@ -1435,32 +2414,210 @@ static NTSTATUS gb_etw_reference_time(u64 in, u32 in_len, u64 out, u32 out_len, 
 	return STATUS_SUCCESS;
 }
 
+/*
+ * Synchronous ETW reply slots: link EtwSendDataBlock(fn=17, reply_requested=1)
+ * -> EtwSendReplyDataBlock(fn=18) -> EtwReceiveReplyDataBlock(fn=19).
+ */
+struct gb_etw_reply_slot {
+	struct list_head node;
+	u32 id;
+	u32 expected;
+	u32 received;
+	u32 source_pid;
+	u8 dest_guid[GB_ETW_GUID_SIZE];
+	u8 *reply_buf;
+	u32 reply_len;
+	wait_queue_head_t wq;
+	refcount_t refs;
+};
+
+static DEFINE_SPINLOCK(gb_etw_replies_lock);
+static LIST_HEAD(gb_etw_replies);
+static atomic_t gb_etw_next_reply_id = ATOMIC_INIT(1);
+
+static void gb_etw_reply_put(struct gb_etw_reply_slot *s)
+{
+	if (!s || !refcount_dec_and_test(&s->refs))
+		return;
+	kfree(s->reply_buf);
+	kfree(s);
+}
+
+static u32 gb_etw_reply_alloc(u32 expected, const u8 dest_guid[GB_ETW_GUID_SIZE], u32 source_pid)
+{
+	struct gb_etw_reply_slot *s, *old = NULL;
+	unsigned long irq_flags;
+	u32 id, count = 0;
+
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return 0;
+	do {
+		id = (u32)atomic_inc_return(&gb_etw_next_reply_id) & 0x7fffffffU;
+	} while (id == 0);
+	s->id = id;
+	s->expected = expected;
+	s->source_pid = source_pid;
+	memcpy(s->dest_guid, dest_guid, GB_ETW_GUID_SIZE);
+	init_waitqueue_head(&s->wq);
+	refcount_set(&s->refs, 1);
+
+	spin_lock_irqsave(&gb_etw_replies_lock, irq_flags);
+	list_add_tail(&s->node, &gb_etw_replies);
+	{
+		struct gb_etw_reply_slot *it;
+
+		list_for_each_entry(it, &gb_etw_replies, node)
+			count++;
+		if (count > 64U) {
+			old = list_first_entry(&gb_etw_replies, struct gb_etw_reply_slot, node);
+			list_del_init(&old->node);
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_replies_lock, irq_flags);
+	if (old)
+		gb_etw_reply_put(old);
+	return id;
+}
+
 /* EtwSendReplyDataBlock (fn = 18 / 0x12): 72B+ ETW_NOTIFICATION_HEADER reply */
 static NTSTATUS gb_etw_send_reply_data_block(u64 in, u32 in_len, u32 *ret)
 {
-	u32 hdr[2];
+	u8 hdr_raw[72];
+	u32 notif_sz, reply_id;
+	u8 *buf;
+	struct gb_etw_reply_slot *s = NULL, *it;
+	unsigned long irq_flags;
 
 	*ret = 0;
-	if (!in || in_len < 72U)
+	if (!in || in_len < 72U || in_len > GB_ETW_MAX_NOTIF_BYTES)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(hdr, (const void __user *)(uintptr_t)in, sizeof(hdr)))
+	if (copy_from_user(hdr_raw, (const void __user *)(uintptr_t)in, sizeof(hdr_raw)))
 		return STATUS_ACCESS_VIOLATION;
-	if (hdr[1] != in_len)
+	notif_sz = *(const u32 *)(hdr_raw + 0x04);
+	if (notif_sz != in_len)
 		return STATUS_INVALID_PARAMETER;
-	return STATUS_INVALID_HANDLE;
+	reply_id = (u32)(*(const u64 *)(hdr_raw + 0x18));
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[etw]: send_reply_in pid=%d type=%u sz=%u rh=%llx\n",
+			task_tgid_vnr(current), *(const u32 *)(hdr_raw + 0x00),
+			notif_sz, (unsigned long long)(*(const u64 *)(hdr_raw + 0x18)));
+	if (reply_id == 0U)
+		return STATUS_INVALID_HANDLE;
+
+	buf = kmalloc(in_len, GFP_KERNEL);
+	if (!buf)
+		return STATUS_NO_MEMORY;
+	if (copy_from_user(buf, (const void __user *)(uintptr_t)in, in_len)) {
+		kfree(buf);
+		return STATUS_ACCESS_VIOLATION;
+	}
+
+	spin_lock_irqsave(&gb_etw_replies_lock, irq_flags);
+	list_for_each_entry(it, &gb_etw_replies, node) {
+		if (it->id == reply_id) {
+			s = it;
+			refcount_inc(&s->refs);
+			if (!s->reply_buf) {
+				s->reply_buf = buf;
+				s->reply_len = in_len;
+				buf = NULL;
+			}
+			s->received++;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_replies_lock, irq_flags);
+	kfree(buf);
+	if (!s)
+		return STATUS_INVALID_HANDLE;
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[etw]: send_reply pid=%d id=%u len=%u\n",
+			task_tgid_vnr(current), reply_id, in_len);
+	wake_up_all(&s->wq);
+	gb_etw_reply_put(s);
+	return STATUS_SUCCESS;
 }
 
-/* EtwReceiveReplyDataBlock (fn = 19 / 0x13): 8B reply handle input */
-static NTSTATUS gb_etw_recv_reply_data_block(u64 in, u32 in_len, u32 *ret)
+/* EtwReceiveReplyDataBlock (fn = 19 / 0x13): 8B { u32 reply_id, u32 timeout_ms } */
+static NTSTATUS gb_etw_recv_reply_data_block(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
 {
-	u64 reply_h = 0;
+	u64 raw_in = 0;
+	u32 reply_id, timeout_ms, wait_ms;
+	struct gb_etw_reply_slot *s = NULL, *it;
+	unsigned long irq_flags;
+	u8 synth[72];
+	u8 *src = NULL;
+	u32 src_len = 0;
+	NTSTATUS st = STATUS_SUCCESS;
 
 	*ret = 0;
-	if (!in || in_len != sizeof(reply_h))
+	if (!in || in_len != sizeof(raw_in))
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&reply_h, (const void __user *)(uintptr_t)in, sizeof(reply_h)))
+	if (copy_from_user(&raw_in, (const void __user *)(uintptr_t)in, sizeof(raw_in)))
 		return STATUS_ACCESS_VIOLATION;
-	return STATUS_INVALID_HANDLE;
+	reply_id = (u32)(raw_in & 0xffffffffULL);
+	timeout_ms = (u32)(raw_in >> 32);
+	if (reply_id == 0U)
+		return STATUS_INVALID_HANDLE;
+
+	spin_lock_irqsave(&gb_etw_replies_lock, irq_flags);
+	list_for_each_entry(it, &gb_etw_replies, node) {
+		if (it->id == reply_id) {
+			s = it;
+			refcount_inc(&s->refs);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_etw_replies_lock, irq_flags);
+	if (!s)
+		return STATUS_INVALID_HANDLE;
+
+	wait_ms = (timeout_ms == 0U) ? 0U :
+		  (timeout_ms == 0xffffffffU) ? 2U : min_t(u32, timeout_ms, 2U);
+	if (wait_ms > 0U && READ_ONCE(s->received) == 0U)
+		(void)wait_event_interruptible_timeout(s->wq, READ_ONCE(s->received) > 0U,
+						       msecs_to_jiffies(wait_ms));
+
+	spin_lock_irqsave(&gb_etw_replies_lock, irq_flags);
+	if (s->reply_buf && s->reply_len >= 72U) {
+		src_len = s->reply_len;
+		src = kmemdup(s->reply_buf, src_len, GFP_ATOMIC);
+	}
+	if (!list_empty(&s->node)) {
+		list_del_init(&s->node);
+		/* Drop list ownership reference after releasing spinlock. */
+		spin_unlock_irqrestore(&gb_etw_replies_lock, irq_flags);
+		gb_etw_reply_put(s);
+	} else {
+		spin_unlock_irqrestore(&gb_etw_replies_lock, irq_flags);
+	}
+
+	if (!src) {
+		memset(synth, 0, sizeof(synth));
+		*(u32 *)(synth + 0x00) = 3U;
+		*(u32 *)(synth + 0x04) = sizeof(synth);
+		*(u32 *)(synth + 0x14) = 1U;
+		*(u64 *)(synth + 0x18) = (u64)reply_id;
+		*(u32 *)(synth + 0x24) = s->source_pid;
+		memcpy(synth + 0x28, s->dest_guid, GB_ETW_GUID_SIZE);
+		src = synth;
+		src_len = sizeof(synth);
+	}
+
+	if (!out || out_len < src_len) {
+		*ret = src_len;
+		st = STATUS_BUFFER_TOO_SMALL;
+	} else if (copy_to_user((void __user *)(uintptr_t)out, src, src_len)) {
+		st = STATUS_ACCESS_VIOLATION;
+	} else {
+		*ret = src_len;
+		st = STATUS_SUCCESS;
+	}
+	if (src != synth)
+		kfree(src);
+	gb_etw_reply_put(s);
+	return st;
 }
 
 /* EtwTrackBinaryCode (fn = 26 / 0x1a): 8B EtwRegistration handle */
@@ -1641,11 +2798,10 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 		st = gb_etw_logger_control(fn, a[1], in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_REALTIME_CONNECT:
-		st = gb_etw_realtime_connect(a[1], in_len, &ret);
+		st = gb_etw_realtime_connect(a[1], in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_REALTIME_DISCONNECT:
-		ret = 0;
-		st = (!a[1] || in_len < sizeof(u64)) ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+		st = gb_etw_realtime_disconnect(a[1], in_len, &ret);
 		break;
 	case GB_ETW_ADD_NOTIFICATION_EVENT:
 		st = gb_etw_add_notification_event(a[1], in_len);
@@ -1663,7 +2819,7 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 		st = gb_etw_send_reply_data_block(a[1], in_len, &ret);
 		break;
 	case GB_ETW_RECV_REPLY_DATA_BLOCK:
-		st = gb_etw_recv_reply_data_block(a[1], in_len, &ret);
+		st = gb_etw_recv_reply_data_block(a[1], in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_ENUM_TRACE_GUID_LIST:
 		st = gb_etw_enum_trace_guid_list(in_len, a[3], out_len, &ret);
@@ -1974,10 +3130,48 @@ static void gb_etw_registration_delete(PVOID obj)
 	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
 }
 
+static void gb_etw_rt_conn_delete(PVOID obj)
+{
+	struct gb_etw_rt_conn *c = obj;
+	struct gb_etw_rt_pending_ev *pe, *ptmp;
+	unsigned long irq_flags;
+
+	if (!c)
+		return;
+	spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+	WRITE_ONCE(c->disconnected, true);
+	if (!list_empty(&c->node))
+		list_del_init(&c->node);
+	spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+	cancel_delayed_work_sync(&c->flush_work);
+	mutex_lock(&c->io_lock);
+	list_for_each_entry_safe(pe, ptmp, &c->backlog, node) {
+		list_del(&pe->node);
+		kfree(pe);
+	}
+	c->backlog_cnt = 0;
+	mutex_unlock(&c->io_lock);
+	if (c->data_ev) {
+		gb_ob_dereference(c->data_ev);
+		c->data_ev = NULL;
+	}
+	if (c->disc_ev) {
+		gb_ob_dereference(c->disc_ev);
+		c->disc_ev = NULL;
+	}
+	if (c->task) {
+		put_task_struct(c->task);
+		c->task = NULL;
+	}
+}
+
 int gb_etw_init(void)
 {
 	struct gb_ob_native_procs procs = {
 		.delete_proc = gb_etw_registration_delete,
+	};
+	struct gb_ob_native_procs rt_procs = {
+		.delete_proc = gb_etw_rt_conn_delete,
 	};
 
 	gb_etw_sessions = kvcalloc(GB_ETW_MAX_SESSIONS, sizeof(*gb_etw_sessions), GFP_KERNEL);
@@ -1989,6 +3183,13 @@ int gb_etw_init(void)
 		gb_etw_sessions = NULL;
 		return -ENOMEM;
 	}
+	if (gb_ob_create_type(L"EtwConsumer", &gb_etw_registration_init, &rt_procs,
+			      &gb_etw_rt_conn_type)) {
+		kvfree(gb_etw_sessions);
+		gb_etw_sessions = NULL;
+		gb_etw_registration_type = NULL;
+		return -ENOMEM;
+	}
 	return 0;
 }
 
@@ -1996,10 +3197,43 @@ void gb_etw_exit(void)
 {
 	LIST_HEAD(dead_notifs);
 	LIST_HEAD(dead_enables);
+	LIST_HEAD(dead_replies);
+	LIST_HEAD(dead_conns);
+	LIST_HEAD(dead_pending);
 	struct gb_etw_proc_notify *pn, *pntmp;
 	struct gb_etw_notif_msg *m, *mtmp;
 	struct gb_etw_enable_rec *er, *ertmp;
+	struct gb_etw_reply_slot *rs, *rstmp;
+	struct gb_etw_rt_conn *rc, *rctmp;
+	struct gb_etw_rt_pending_ev *pe, *ptmp;
 	unsigned long irq_flags;
+
+	spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+	list_for_each_entry_safe(rc, rctmp, &gb_etw_rt_conns, node) {
+		WRITE_ONCE(rc->disconnected, true);
+		gb_ob_reference(rc);
+		list_move_tail(&rc->node, &dead_conns);
+	}
+	list_splice_init(&gb_etw_rt_pending, &dead_pending);
+	gb_etw_rt_pending_cnt = 0;
+	spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+	list_for_each_entry_safe(rc, rctmp, &dead_conns, node) {
+		list_del_init(&rc->node);
+		cancel_delayed_work_sync(&rc->flush_work);
+		gb_ob_dereference(rc);
+	}
+	list_for_each_entry_safe(pe, ptmp, &dead_pending, node) {
+		list_del(&pe->node);
+		kfree(pe);
+	}
+
+	spin_lock_irqsave(&gb_etw_replies_lock, irq_flags);
+	list_splice_init(&gb_etw_replies, &dead_replies);
+	spin_unlock_irqrestore(&gb_etw_replies_lock, irq_flags);
+	list_for_each_entry_safe(rs, rstmp, &dead_replies, node) {
+		list_del_init(&rs->node);
+		gb_etw_reply_put(rs);
+	}
 
 	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
 	list_splice_init(&gb_etw_enables, &dead_enables);
@@ -2029,4 +3263,5 @@ void gb_etw_exit(void)
 	gb_etw_sessions = NULL;
 	mutex_unlock(&gb_etw_sessions_lock);
 	gb_etw_registration_type = NULL;
+	gb_etw_rt_conn_type = NULL;
 }

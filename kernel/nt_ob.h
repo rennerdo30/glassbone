@@ -47,6 +47,7 @@ struct gb_object_type_initializer {
 /* ObjectTypeFlags bits */
 #define GB_OBTYPE_CASE_INSENSITIVE   BIT(0)
 #define GB_OBTYPE_UNNAMED_ONLY       BIT(1)
+#define GB_OBTYPE_SECURITY_REQUIRED  BIT(3)
 #define GB_OBTYPE_MAINTAIN_HANDLES   BIT(4)
 
 /* Procedures of kernel-implemented types are C functions, not Windows code. */
@@ -64,6 +65,8 @@ NTSTATUS gb_ob_create_type(const WCHAR *name, const struct gb_object_type_initia
 POBJECT_TYPE gb_ob_type_of(PVOID object);
 const UNICODE_STRING *gb_ob_type_name(POBJECT_TYPE type);
 ACCESS_MASK gb_ob_map_object_access(PVOID object, ACCESS_MASK access);
+ACCESS_MASK gb_ob_effective_access(PVOID access_state, ACCESS_MASK desired);
+void gb_ob_record_access_state(PVOID access_state, PVOID object, ACCESS_MASK granted);
 
 /* Objects: the body pointer is the object. */
 bool     gb_ob_is_object(const void *object);
@@ -161,8 +164,10 @@ NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len);
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;
 extern POBJECT_TYPE gb_ob_device_type;
-/* Remove the permanent device name. Existing Ob references remain valid. */
+/* Remove a permanent object name from its directory. Existing Ob references remain valid. */
 void gb_ob_unpublish_device(PDEVICE_OBJECT device);
+void gb_ob_unpublish_object(PVOID obj);
+extern POBJECT_TYPE gb_ob_driver_type;
 extern POBJECT_TYPE gb_ob_symlink_type;
 extern POBJECT_TYPE gb_ob_session_type;
 extern POBJECT_TYPE gb_ob_partition_type;

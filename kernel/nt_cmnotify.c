@@ -4996,8 +4996,16 @@ static NTSTATUS swd_handle_create(struct swd_device *swd, const u8 *kin, u32 in_
 	swd_cm_seed_device_key(full_id);
 
 	st = swd_write_utf16_user(full_id, out_ptr, out_len, out_info);
-	if (NT_SUCCESS(st))
+	if (NT_SUCCESS(st)) {
+		static const u64 wnf_pnp_device_install = 0x0296003da3bc1075ULL;
+		u32 dev_install_flag = 1U;
+
 		dq_notify_object_change(DQ_ACTION_ADD, DQ_OBJ_DEVICE, full_id, NULL);
+		(void)gb_wnf_update_kernel(&wnf_pnp_device_install,
+					   &dev_install_flag,
+					   sizeof(dev_install_flag),
+					   NULL, 0, 0, false);
+	}
 
 	if (unlikely(gb_trace_session)) {
 		pr_info("glassbone[swdevice]: CREATE fmt=%u id='%s' parent='%s' caps=0x%x props=%u hw=%u compat=%u -> st=0x%08x bytes=%llu\n",

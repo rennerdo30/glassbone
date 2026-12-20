@@ -191,6 +191,7 @@ struct gb_ps_object {
 	bool                 user_thread;
 	bool                 rundown_owner;
 	bool                 thread_exit_pending;
+	u8                   irql;     /* threads: emulated NT IRQL (0 = PASSIVE_LEVEL) */
 	NTSTATUS             thread_exit_status;
 	u64                  exec_id; /* process image generation at Ps creation */
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
@@ -864,6 +865,77 @@ PETHREAD gb_ps_current_thread(void)
 	return gb_ps_thread_of_task(current);
 }
 
+static struct gb_ps_object *gb_ps_current_thread_obj_rcu(void)
+{
+	if (unlikely(current->flags & PF_KTHREAD)) {
+		PETHREAD aliased = gb_ps_lookup_kthread_alias(current);
+
+		if (aliased)
+			return container_of((u8 *)aliased, struct gb_ps_object, body[0]);
+	}
+	return gb_ps_find_pid(false, task_pid(current));
+}
+
+u8 gb_ps_get_current_irql(void)
+{
+	struct gb_ps_object *obj;
+	u8 irql = 0;
+
+	if (in_hardirq() || in_nmi())
+		return 0;
+	rcu_read_lock();
+	obj = gb_ps_current_thread_obj_rcu();
+	if (obj)
+		irql = READ_ONCE(obj->irql);
+	rcu_read_unlock();
+	return irql;
+}
+
+u8 gb_ps_raise_current_irql(u8 new_irql)
+{
+	struct gb_ps_object *obj;
+	u8 old = 0;
+
+	if (in_hardirq() || in_nmi())
+		return 0;
+	rcu_read_lock();
+	obj = gb_ps_current_thread_obj_rcu();
+	if (obj) {
+		old = READ_ONCE(obj->irql);
+		if (new_irql > old)
+			WRITE_ONCE(obj->irql, new_irql);
+		rcu_read_unlock();
+		return old;
+	}
+	rcu_read_unlock();
+
+	if (!in_atomic() && !in_interrupt()) {
+		(void)gb_ps_thread_of_task(current);
+		rcu_read_lock();
+		obj = gb_ps_current_thread_obj_rcu();
+		if (obj) {
+			old = READ_ONCE(obj->irql);
+			if (new_irql > old)
+				WRITE_ONCE(obj->irql, new_irql);
+		}
+		rcu_read_unlock();
+	}
+	return old;
+}
+
+void gb_ps_lower_current_irql(u8 new_irql)
+{
+	struct gb_ps_object *obj;
+
+	if (in_hardirq() || in_nmi())
+		return;
+	rcu_read_lock();
+	obj = gb_ps_current_thread_obj_rcu();
+	if (obj)
+		WRITE_ONCE(obj->irql, new_irql);
+	rcu_read_unlock();
+}
+
 struct gb_wfpu_thread *gb_ps_current_wfpu(void)
 {
 	PETHREAD thread;
@@ -1109,6 +1181,28 @@ bool gb_ps_is_system_thread(PETHREAD thread)
 {
 	return thread &&
 	       (*(u32 *)gb_ps_field(thread, L.kthread_misc_flags) & GB_KTHREAD_MISC_SYSTEM_THREAD);
+}
+
+KPROCESSOR_MODE gb_ps_get_previous_mode(void)
+{
+	PETHREAD t = gb_ps_current_thread();
+
+	return t ? (KPROCESSOR_MODE)READ_ONCE(*(s8 *)gb_ps_field(t, L.kthread_previous_mode))
+		 : KernelMode;
+}
+
+KPROCESSOR_MODE gb_ps_set_previous_mode(KPROCESSOR_MODE mode)
+{
+	PETHREAD t = gb_ps_current_thread();
+	s8 *slot;
+	KPROCESSOR_MODE prev;
+
+	if (!t)
+		return KernelMode;
+	slot = (s8 *)gb_ps_field(t, L.kthread_previous_mode);
+	prev = (KPROCESSOR_MODE)READ_ONCE(*slot);
+	WRITE_ONCE(*slot, (s8)mode);
+	return prev;
 }
 
 bool gb_ps_signaled(PVOID object)

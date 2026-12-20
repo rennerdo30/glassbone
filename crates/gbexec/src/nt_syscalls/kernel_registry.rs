@@ -101,7 +101,8 @@ pub fn routes(name: &str, args: &[u64; 11]) -> bool {
 fn trace_registry_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("GLASSBONE_TRACE_REG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        std::env::var("GLASSBONE_TRACE_REG")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
@@ -112,24 +113,86 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
         return STATUS_NOT_IMPLEMENTED;
     };
     let status = kernel_service_call(id, args);
-    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 && trace_registry_enabled() {
-        let what = match name {
-            "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" if args[2] != 0 => {
-                let a = unsafe { &*(args[2] as *const ObjectAttributes) };
-                format!(
-                    "root={:#x} '{}'",
-                    a.root_directory,
-                    read_unicode_string(a.object_name).unwrap_or_default()
-                )
+    if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        if trace_registry_enabled() {
+            let what = match name {
+                "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" if args[2] != 0 => {
+                    let a = unsafe { &*(args[2] as *const ObjectAttributes) };
+                    format!(
+                        "root={:#x} '{}'",
+                        a.root_directory,
+                        read_unicode_string(a.object_name).unwrap_or_default()
+                    )
+                }
+                "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => format!(
+                    "h={:#x} '{}'",
+                    args[0],
+                    read_unicode_string(args[1] as *const _).unwrap_or_default()
+                ),
+                _ => format!("h={:#x} {:#x}", args[0], args[1]),
+            };
+            eprintln!("[gbexec-reg] kernel {name}({what}) -> {:#x}", status as u32);
+        } else {
+            match name {
+                "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" if args[2] != 0 => {
+                    let a = unsafe { &*(args[2] as *const ObjectAttributes) };
+                    let s = read_unicode_string(a.object_name).unwrap_or_default();
+                    let low = s.to_ascii_lowercase();
+                    if low.contains("mmdevices")
+                        || low.contains("gbaudio")
+                        || low.contains("render")
+                    {
+                        let out_h = if status >= 0 && args[0] != 0 {
+                            unsafe { *(args[0] as *const u64) }
+                        } else {
+                            0
+                        };
+                        eprintln!(
+                            "[gbexec-mmdev] {name}(root={:#x}, '{s}') -> h={out_h:#x} st={:#x}",
+                            a.root_directory, status as u32
+                        );
+                    }
+                }
+                "NtSetValueKey" => {
+                    let v = read_unicode_string(args[1] as *const _).unwrap_or_default();
+                    if v.eq_ignore_ascii_case("DeviceState") {
+                        let dval = if args[4] != 0 && args[5] >= 4 {
+                            unsafe { *(args[4] as *const u32) }
+                        } else {
+                            0xDEAD_BEEF
+                        };
+                        eprintln!(
+                            "[gbexec-mmdev] NtSetValueKey(h={:#x}, '{v}', type={}, val={:#x}) -> st={:#x}",
+                            args[0], args[3], dval, status as u32
+                        );
+                    }
+                }
+                "NtQueryValueKey" => {
+                    let v = read_unicode_string(args[1] as *const _).unwrap_or_default();
+                    if v.eq_ignore_ascii_case("DeviceState") {
+                        let dval = if status == 0 && args[3] != 0 && args[4] >= 16 {
+                            let base = args[3] as *const u32;
+                            unsafe {
+                                let class = args[2] as u32;
+                                if class == 2 {
+                                    // KeyValuePartialInformation: TitleIndex(0), Type(4), DataLength(8), Data(12)
+                                    *base.add(3)
+                                } else {
+                                    *base.add(2)
+                                }
+                            }
+                        } else {
+                            0xDEAD_BEEF
+                        };
+                        eprintln!(
+                            "[gbexec-mmdev] NtQueryValueKey(h={:#x}, '{v}', cls={}, val={:#x}) -> st={:#x}",
+                            args[0], args[2], dval, status as u32
+                        );
+                    }
+                }
+                _ => {}
             }
-            "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => format!(
-                "h={:#x} '{}'",
-                args[0],
-                read_unicode_string(args[1] as *const _).unwrap_or_default()
-            ),
-            _ => format!("h={:#x} {:#x}", args[0], args[1]),
-        };
-        eprintln!("[gbexec-reg] kernel {name}({what}) -> {:#x}", status as u32);
+        }
     }
     status
 }

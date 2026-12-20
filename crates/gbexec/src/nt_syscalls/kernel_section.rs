@@ -85,8 +85,14 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             let alloc_attrs = args[5] as u32;
             let file_h = args[6];
             if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                let oa_ptr = args[2] as *const ObjectAttributes;
+                let (root_h, raw) = if !oa_ptr.is_null() {
+                    read_obj_attr_path(oa_ptr)
+                } else {
+                    (0, String::new())
+                };
                 eprintln!(
-                    "[gbexec-sec] {name} protection={:#x} attributes={alloc_attrs:#x} file={file_h:#x}",
+                    "[gbexec-sec] {name} protection={:#x} attributes={alloc_attrs:#x} file={file_h:#x} root={root_h:#x} name='{raw}'",
                     args[4]
                 );
             }
@@ -121,6 +127,19 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 }
             }
             let st = call_with_resolved_oa(name, args, 2)?;
+            if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                let (root_h, raw) = if !oa_ptr.is_null() {
+                    read_obj_attr_path(oa_ptr)
+                } else {
+                    (0, String::new())
+                };
+                if !raw.is_empty() && !raw.to_ascii_lowercase().ends_with(".dll") {
+                    eprintln!(
+                        "[gbexec-sec] NtOpenSection(root={root_h:#x}, '{raw}', acc={:#x}) -> {st:#x}",
+                        args[1]
+                    );
+                }
+            }
             if st == STATUS_OBJECT_NAME_NOT_FOUND {
                 return None;
             }
@@ -139,6 +158,14 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 Err(st) => return Some(st),
             };
             let st = call_kernel(name, args)?;
+            if st < 0
+                && crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0
+            {
+                eprintln!(
+                    "[gbexec-sec] {name}(h={:#x}, proc={:#x}, req_base={requested:#x}, alloc={:#x}, prot={:#x}) -> {st:#x}",
+                    args[0], args[1], args[8], args[9]
+                );
+            }
             if st == STATUS_SUCCESS && requested != 0 {
                 let size = args[if name == "NtMapViewOfSectionEx" { 4 } else { 6 }];
                 match (capture(args[2]), capture(size)) {
