@@ -5683,6 +5683,21 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             unsafe { munmap(mapped, aligned) };
             return STATUS_INVALID_PARAMETER;
         }
+        // Real ntoskrnl!MmMapViewOfSection(SEC_IMAGE) relocates the image and updates
+        // OptionalHeader.ImageBase when mapped away from its preferred base, so ntdll
+        // sees delta == 0 during user-mode init (only apply for PE32 DLLs here to keep
+        // native x64 behavior unchanged).
+        let relocated_pe32 = if meta.is_pe32 && (mapped as u64) != meta.preferred_base {
+            let _ = glassbone_pe::apply_relocations(img, &meta, mapped as u64);
+            let pe_off = u32::from_le_bytes([img[0x3C], img[0x3D], img[0x3E], img[0x3F]]) as usize;
+            if pe_off + 0x38 <= img.len() {
+                let ib = (mapped as u32).to_le_bytes();
+                img[pe_off + 0x34..pe_off + 0x38].copy_from_slice(&ib);
+            }
+            true
+        } else {
+            false
+        };
         // No Windows DLL gets rewritten. Only the two display drivers that this
         // loader generates carry process-local entry points for the WDDM callbacks.
         if let Err(status) = crate::d3dkmt::bind_generated_driver(&lower_base, &raw, img) {
@@ -5767,8 +5782,9 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
                 std::io::stderr(),
-                "[gbexec-nt] MappedImage('{base_name}' @ 0x{:x}, size={:#x})",
+                "[gbexec-nt] MappedImage('{base_name}' @ 0x{:x}, pref=0x{:x}, size={:#x})",
                 mapped as u64,
+                meta.preferred_base,
                 aligned
             );
         }
@@ -5776,7 +5792,7 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         if meta.is_pe32 && crate::runtime::WOW64_MODE.load(Ordering::Relaxed) == 0 {
             return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
         }
-        if (mapped as u64) != meta.preferred_base {
+        if !relocated_pe32 && (mapped as u64) != meta.preferred_base {
             return STATUS_IMAGE_NOT_AT_BASE;
         }
         return STATUS_SUCCESS;

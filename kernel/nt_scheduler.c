@@ -229,6 +229,8 @@ static struct gb_sched_page *gb_sched_get_page(struct gb_scheduler *data)
 {
 	struct gb_sched_page *page;
 	unsigned long addr;
+	unsigned long mmap_flags = MAP_SHARED;
+	PEPROCESS proc = gb_ps_current_process();
 
 	list_for_each_entry(page, &data->pages, link) {
 		if (READ_ONCE(page->busy) == ULONG_MAX)
@@ -249,7 +251,11 @@ static struct gb_sched_page *gb_sched_get_page(struct gb_scheduler *data)
 	page->file = gb_sec_shmem_setup("gb_scheduler", PAGE_SIZE);
 	if (IS_ERR(page->file))
 		goto fail;
-	addr = vm_mmap(page->file, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+#ifdef MAP_32BIT
+	if (proc && *(const u64 *)gb_ps_field(proc, gb_ps_layout.eprocess_wow64_process))
+		mmap_flags |= MAP_32BIT;
+#endif
+	addr = vm_mmap(page->file, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, mmap_flags, 0);
 	if (IS_ERR_VALUE(addr)) {
 		fput(page->file);
 		goto fail;

@@ -631,6 +631,93 @@ fn image_handles(image: &str) -> Result<(PendingHandle, PendingHandle), i32> {
     Ok((file, section))
 }
 
+fn read_child(process: u64, address: u64, buf: &mut [u8]) -> Option<()> {
+    let mut bytes = 0u64;
+    call(
+        "NtReadVirtualMemory",
+        &[
+            process,
+            address,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            &mut bytes as *mut u64 as u64,
+        ],
+    )
+    .ok()?;
+    (bytes as usize == buf.len()).then_some(())
+}
+
+/// Locates the process manifest (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID, first
+/// language) in the child's mapped image, as ntoskrnl reports it in
+/// PS_CREATE_INFO.SuccessState. The creator hands it to csrss, which builds
+/// PEB->ActivationContextData. Returns the child VA and size.
+fn process_manifest(process: u64, peb: u64) -> Option<(u64, u32)> {
+    const RT_MANIFEST: u32 = 24;
+    const SUBDIR: u32 = 0x8000_0000;
+    let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let mut base = [0u8; 8];
+    read_child(process, peb.checked_add(0x10)?, &mut base)?;
+    let base = u64::from_le_bytes(base);
+    let mut dos = [0u8; 0x40];
+    read_child(process, base, &mut dos)?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let mut nt = [0u8; 0xa0];
+    read_child(process, base.checked_add(u64::from(u32_at(&dos, 0x3c)))?, &mut nt)?;
+    if &nt[..4] != b"PE\0\0" {
+        return None;
+    }
+    let (count_off, dirs_off) = match u16_at(&nt, 0x18) {
+        0x10b => (0x18 + 0x5c, 0x18 + 0x60),
+        0x20b => (0x18 + 0x6c, 0x18 + 0x70),
+        _ => return None,
+    };
+    if u32_at(&nt, count_off) <= 2 {
+        return None;
+    }
+    let image_size = u64::from(u32_at(&nt, 0x18 + 0x38));
+    let rsrc = u64::from(u32_at(&nt, dirs_off + 2 * 8));
+    if rsrc == 0 || rsrc >= image_size {
+        return None;
+    }
+    // IMAGE_RESOURCE_DIRECTORY followed by named entries, then id entries.
+    let entries = |dir: u32| -> Option<Vec<(u32, u32)>> {
+        let at = base + rsrc + u64::from(dir);
+        let mut hdr = [0u8; 16];
+        read_child(process, at, &mut hdr)?;
+        let n = usize::from(u16_at(&hdr, 12)) + usize::from(u16_at(&hdr, 14));
+        let mut raw = vec![0u8; n.min(4096) * 8];
+        read_child(process, at + 16, &mut raw)?;
+        Some(
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|e| (u32_at(e, 0), u32_at(e, 4)))
+                .collect(),
+        )
+    };
+    let subdir = |list: Vec<(u32, u32)>, id: u32| {
+        list.into_iter()
+            .find(|&(name, off)| name == id && off & SUBDIR != 0)
+            .map(|(_, off)| off & !SUBDIR)
+    };
+    let names = subdir(entries(0)?, RT_MANIFEST)?;
+    let langs = subdir(entries(names)?, 1)?;
+    let (_, leaf) = *entries(langs)?.first()?;
+    if leaf & SUBDIR != 0 {
+        return None;
+    }
+    let mut data = [0u8; 8];
+    read_child(process, base + rsrc + u64::from(leaf), &mut data)?;
+    let (rva, size) = (u64::from(u32_at(&data, 0)), u32_at(&data, 4));
+    if size == 0 || rva.checked_add(u64::from(size))? > image_size {
+        return None;
+    }
+    Some((base + rva, size))
+}
+
 fn output(attr: (u64, u64), data: &[u8]) -> Result<(), i32> {
     if attr.0 != 0 {
         write(attr.0, data)?;
@@ -786,9 +873,38 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         if bytes != 8 || upp == 0 {
             return Err(INVALID_IMAGE);
         }
+        // The creator rewrites the child's ProcessParameters->Flags from
+        // CurrentParameterFlags (e.g. | RTL_USER_PROC_APP_MANIFEST_PRESENT), so it
+        // must carry the child's actual flags, including PARAMS_NORMALIZED.
+        let mut flags = [0u8; 4];
+        read_child(process.0, upp + 8, &mut flags).ok_or(INVALID_IMAGE)?;
+        let mut peb32 = 0u64;
+        call(
+            "NtQueryInformationProcess",
+            &[process.0, 26, &mut peb32 as *mut u64 as u64, 8, 0],
+        )?;
+        let mut upp32 = [0u8; 4];
+        if peb32 != 0 {
+            read_child(process.0, peb32 + 0x10, &mut upp32).ok_or(INVALID_IMAGE)?;
+        }
+        let (manifest, manifest_size) = process_manifest(process.0, peb).unwrap_or((0, 0));
+        // `success` holds PS_CREATE_INFO from +0x08 (State) through +0x58.
         let mut success = [0u8; 0x50];
         success[..4].copy_from_slice(&6u32.to_le_bytes()); // PsCreateSuccess
-        for (offset, value) in [(0x18, file.0), (0x20, section.0), (0x28, upp), (0x38, peb)] {
+        success[0x28..0x2c].copy_from_slice(&upp32); // UserProcessParametersWow64
+        success[0x2c..0x30].copy_from_slice(&flags); // CurrentParameterFlags
+        success[0x38..0x3c].copy_from_slice(&(peb32 as u32).to_le_bytes()); // PebAddressWow64
+        if manifest_size != 0 {
+            success[0x08..0x0c].copy_from_slice(&0x8u32.to_le_bytes()); // OutputFlags.ManifestDetected
+            success[0x48..0x4c].copy_from_slice(&manifest_size.to_le_bytes()); // ManifestSize
+        }
+        for (offset, value) in [
+            (0x18, file.0),
+            (0x20, section.0),
+            (0x28, upp),
+            (0x38, peb),
+            (0x48, manifest),
+        ] {
             success[offset - 8..offset].copy_from_slice(&value.to_le_bytes());
         }
         write(a[9] + 8, &success)?;

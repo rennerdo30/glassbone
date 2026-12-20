@@ -643,26 +643,97 @@ fn bt_exception_code() -> Option<u32> {
     })
 }
 
+#[inline]
+unsafe extern "C" fn recover_gs_base_if_zero() -> u64 {
+    let cur: u64;
+    unsafe {
+        core::arch::asm!("rdgsbase {}", out(reg) cur, options(nostack, readonly));
+    }
+    if cur != 0 {
+        return 0;
+    }
+    // Zero-syscall, async-signal-safe recovery for WoW64 threads whose 64-bit
+    // runtime (`wow64cpu.dll`) cleared `GS_BASE` by loading `0x2B` into `%gs`:
+    // `%fs` still points at `TEB32`, located at `TEB64 + 0x2000` with
+    // `TEB32.NtTib.Self` at `+0x18` and `TEB32.WowTebOffset` (`-0x2000`) at `+0xFDC`.
+    let fs_sel: u16;
+    unsafe {
+        core::arch::asm!("mov {:x}, fs", out(reg) fs_sel, options(nostack, readonly));
+    }
+    if fs_sel == 0 {
+        return 0;
+    }
+    let teb32: u32;
+    let wow_off: i32;
+    unsafe {
+        core::arch::asm!(
+            "mov {self32:e}, fs:[0x18]",
+            "mov {woff:e}, fs:[0xfdc]",
+            self32 = out(reg) teb32,
+            woff = out(reg) wow_off,
+            options(nostack, readonly)
+        );
+    }
+    if teb32 < 0x1_0000 || wow_off != -0x2000 {
+        return 0;
+    }
+    let teb64 = (teb32 as u64).wrapping_sub(0x2000);
+    if teb64 < 0x1_0000 {
+        return 0;
+    }
+    // Verify TEB64.NtTib.Self == teb64 before trusting it.
+    let self64 = unsafe { *((teb64 + 0x30) as *const u64) };
+    if self64 != teb64 {
+        return 0;
+    }
+    unsafe {
+        core::arch::asm!("wrgsbase {}", in(reg) teb64, options(nostack));
+    }
+    teb64
+}
+
 #[unsafe(naked)]
 unsafe extern "C" fn gb_crash_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
     naked_asm!(
         "push r12",
+        "push r13",
+        "push rdi",
+        "push rsi",
+        "push rdx",
         "xor r12d, r12d",
         "mov r12w, fs",
+        "xor r13d, r13d",
+        "rdgsbase rax",
+        "test rax, rax",
+        "jnz 1f",
+        "call {recover}",
+        "mov r13, rax",
+        "1:",
         "test r12w, r12w",
+        "jz 2f",
+        "rdgsbase rax",
+        "test rax, rax",
         "jz 2f",
         "mov rax, gs:[0x1f80]",
         "test rax, rax",
         "jz 2f",
         "wrfsbase rax",
         "2:",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov rcx, r13",
+        "sub rsp, 8",
         "call {handler}",
+        "add rsp, 8",
         "test r12w, r12w",
         "jz 3f",
         "mov fs, r12w",
         "3:",
+        "pop r13",
         "pop r12",
         "ret",
+        recover = sym recover_gs_base_if_zero,
         handler = sym gb_crash_handler,
     );
 }
@@ -671,15 +742,31 @@ unsafe extern "C" fn gb_crash_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c
 unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
     naked_asm!(
         "push r12",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "sub rsp, 8",
         "xor r12d, r12d",
         "mov r12w, fs",
+        "rdgsbase rax",
+        "test rax, rax",
+        "jnz 1f",
+        "call {recover}",
+        "1:",
         "test r12w, r12w",
+        "jz 2f",
+        "rdgsbase rax",
+        "test rax, rax",
         "jz 2f",
         "mov rax, gs:[0x1f80]",
         "test rax, rax",
         "jz 2f",
         "wrfsbase rax",
         "2:",
+        "add rsp, 8",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
         "call {handler}",
         "test r12w, r12w",
         "jz 3f",
@@ -687,6 +774,7 @@ unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut 
         "3:",
         "pop r12",
         "ret",
+        recover = sym recover_gs_base_if_zero,
         handler = sym gb_sigsys_handler,
     );
 }
@@ -728,7 +816,12 @@ unsafe fn is_privileged_x86_instruction(rip: u64, is_64: bool) -> bool {
     false
 }
 
-unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c_void) {
+unsafe extern "C" fn gb_crash_handler(
+    sig: i32,
+    _info: *mut c_void,
+    uctx: *mut c_void,
+    recovered_gs: u64,
+) {
     let prev_sud = sud_swap(SUD_ALLOW);
     let uc = unsafe { &mut *(uctx as *mut UContext) };
     let rip = uc.uc_mcontext.gregs[REG_RIP] as u64;
@@ -737,6 +830,10 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
     let rsp = uc.uc_mcontext.gregs[REG_RSP] as u64;
     let efl = uc.uc_mcontext.gregs[REG_EFL] as u64;
     let cs = (uc.uc_mcontext.gregs[18] as u64) & 0xFFFF;
+    if recovered_gs != 0 && sig == SIGSEGV && cr2 < 0x1_0000 {
+        sud_set(prev_sud);
+        return;
+    }
     if sig == SIGSEGV && runtime::try_handle_guard_page_fault(cr2, cs == 0x23) {
         sud_set(prev_sud);
         return;
@@ -890,10 +987,38 @@ unsafe extern "C" fn gb_crash_handler(sig: i32, _info: *mut c_void, uctx: *mut c
                     }
                 }
                 if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                    let g = &uc.uc_mcontext.gregs;
                     let _ = writeln!(
                         std::io::stderr(),
-                        "[gbexec-exc32] dispatch sig={sig} code=0x{exc_code:08x} eip=0x{exc_addr:x} cr2=0x{cr2:x} -> ntdll32!KiUserExceptionDispatcher"
+                        "[gbexec-exc32] dispatch sig={sig} code=0x{exc_code:08x} eip=0x{exc_addr:x} cr2=0x{cr2:x} eax=0x{:x} ebx=0x{:x} ecx=0x{:x} edx=0x{:x} esi=0x{:x} edi=0x{:x} ebp=0x{:x} esp=0x{:x} -> ntdll32!KiUserExceptionDispatcher",
+                        g[REG_RAX] as u32,
+                        g[REG_RBX] as u32,
+                        g[REG_RCX] as u32,
+                        g[REG_RDX] as u32,
+                        g[REG_RSI] as u32,
+                        g[REG_RDI] as u32,
+                        g[REG_RBP] as u32,
+                        rsp as u32,
                     );
+                    if rep == 0 && rsp > 0x1_0000 && rsp < 0xFFF0_0000 {
+                        let s = rsp as usize as *const u32;
+                        let teb64 = MAIN_TEB_ADDR.load(Ordering::Relaxed);
+                        let wow32_res = if teb64 != 0 {
+                            unsafe { *((teb64 + 0x2000 + 0xC0) as *const u32) }
+                        } else {
+                            0
+                        };
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-exc32-stk] wow32res=0x{wow32_res:x} [esp]=0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x}",
+                            unsafe { *s },
+                            unsafe { *s.add(1) },
+                            unsafe { *s.add(2) },
+                            unsafe { *s.add(3) },
+                            unsafe { *s.add(4) },
+                            unsafe { *s.add(5) },
+                        );
+                    }
                 }
                 uc.uc_mcontext.gregs[REG_RSP] = sp32 as i64;
                 uc.uc_mcontext.gregs[REG_RIP] = ki32 as i64;
@@ -2680,7 +2805,8 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
 
     let teb = alloc_low32_pages(0x3000, 0, PROT_READ | PROT_WRITE)
         .ok_or_else(|| "mmap low32 TEB64+TEB32 failed".to_string())?;
-    let peb = alloc_pages(4096)?;
+    let peb = alloc_low32_pages(4096, 0, PROT_READ | PROT_WRITE)
+        .ok_or_else(|| "mmap low32 PEB failed".to_string())?;
     let ldr = alloc_pages(4096)?;
     let params = alloc_pages(startup::CAPACITY)?;
     let inherited_params = nt_syscalls::creation::parameters()?;
@@ -3120,11 +3246,21 @@ fn spawn_win32_thread_cb(
                     let nt_base = NTDLL_BASE_ADDR.load(Ordering::Acquire);
                     let rtl_start = RTL_USER_THREAD_START_ADDR.load(Ordering::Acquire);
                     if ldr_init != 0 && nt_base != 0 && rtl_start != 0 {
-                        let ctx_mem = alloc_pg(4096);
-                        let stk_mem = alloc_pg(2 * 1024 * 1024) as u64;
-                        if !ctx_mem.is_null() && stk_mem != 0 {
+                        // A WoW64 process keeps every 64-bit thread stack below 4 GB:
+                        // wow64.dll zero-extends 32-bit copies of 64-bit stack scratch
+                        // pointers, exactly as for the main thread's stack.
+                        let stk_mem = if wow64 {
+                            alloc_low32_pages(2 * 1024 * 1024, 0, PROT_READ | PROT_WRITE)
+                                .map_or(0, |p| p as u64)
+                        } else {
+                            alloc_pg(2 * 1024 * 1024) as u64
+                        };
+                        if stk_mem != 0 {
                             let stk_base = stk_mem + 2 * 1024 * 1024;
                             let stk_top = (stk_base - 0x88) & !0xF;
+                            // The initial CONTEXT lives at the stack top, as the NT kernel
+                            // builds it (see the main thread).
+                            let ctx_mem = (stk_base - 0x1000) as *mut u8;
                             unsafe {
                                 ptr::copy_nonoverlapping(
                                     stk_base.to_le_bytes().as_ptr(),
@@ -3812,16 +3948,6 @@ fn main() -> ExitCode {
             {
                 NTDLL_RTL_ALLOCATE_HEAP_ADDR.store(rtl_alloc, Ordering::Release);
             }
-            let ctx_mem = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    4096,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            } as *mut u8;
             let stk_mem = if exe_meta.is_pe32 {
                 // Microsoft's wow64.dll (e.g. whNtSetInformationFile) allocates scratch buffers
                 // from WOW64_TLS_TEMPLIST on the 64-bit stack and zero-extends 32-bit pointers
@@ -3841,8 +3967,16 @@ fn main() -> ExitCode {
                     ) as u64
                 }
             };
+            if stk_mem == 0 || stk_mem == MAP_FAILED as u64 {
+                eprintln!("gbexec: failed to allocate the initial thread stack");
+                return ExitCode::FAILURE;
+            }
             let stk_base = stk_mem + 2 * 1024 * 1024;
             let stk_top = (stk_base - 0x88) & !0xF;
+            // Like the NT kernel, build the initial CONTEXT on the thread's own stack, at its
+            // top and above LdrInitializeThunk's frame: WoW64 keeps 32-bit copies of pointers
+            // derived from it, so it must never sit in a separate high page.
+            let ctx_mem = (stk_base - 0x1000) as *mut u8;
             // Point TEB StackBase/StackLimit to the real 2MB Windows stack so __chkstk works!
             // Leave TEB->ThreadLocalStoragePointer (+0x58) NULL so real ntdll!LdrpAllocateTls
             // initializes and manages the authentic Windows TLS vector!

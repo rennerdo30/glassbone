@@ -975,6 +975,69 @@ void gb_w32_trace_active_frames(const char *why, u32 session_id)
 	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
 }
 
+/* A WoW64 caller can hand Win32k a 32-bit truncation of a 64-bit pointer.
+ * Name the high mapping whose low 32 bits match, if one exists.
+ */
+static void gb_w32_report_ptr_alias(struct mm_struct *mm, unsigned long low)
+{
+	struct vm_area_struct *vma;
+	unsigned long start = 1UL << 32;
+	int hits = 0, n = 0;
+
+	if (!mm || !low || low >= (1UL << 32) || !mmap_read_trylock(mm))
+		return;
+	while (n++ < 4096 && hits < 4 && (vma = find_vma(mm, start))) {
+		unsigned long hi;
+
+		for (hi = vma->vm_start & ~0xffffffffUL;
+		     hi < vma->vm_end && hits < 4; hi += 1UL << 32) {
+			unsigned long cand = hi | low;
+
+			if (cand >= vma->vm_start && cand < vma->vm_end) {
+				pr_err("glassbone: GUI fault alias %#lx -> %#lx vma=[%#lx-%#lx) flags=%#lx %s\n",
+				       low, cand, vma->vm_start, vma->vm_end,
+				       (unsigned long)vma->vm_flags,
+				       vma->vm_file ? "file" : "anon");
+				hits++;
+			}
+		}
+		start = vma->vm_end;
+	}
+	mmap_read_unlock(mm);
+}
+
+static void gb_w32_report_args(struct gb_w32_frame *f)
+{
+	u64 teb = READ_ONCE(*(u64 *)gb_ps_field(f->caller_ethread, gb_ps_layout.kthread_teb));
+	u64 stk[2] = { 0, 0 }, bridge = 0;
+	unsigned long cr2 = read_cr2();
+	u32 i, n = min_t(u32, f->nargs, 8U);
+
+	if (current->mm == f->caller_mm && teb >= 0x10000ULL &&
+	    teb + 0x2000ULL < TASK_SIZE_MAX) {
+		if (copy_from_user_nofault(stk, (const void __user *)(uintptr_t)(teb + 0x08),
+					   sizeof(stk)))
+			stk[0] = stk[1] = 0;
+		if (copy_from_user_nofault(&bridge,
+					   (const void __user *)(uintptr_t)(teb + 0x1F90),
+					   sizeof(bridge)))
+			bridge = 0;
+	}
+	pr_err("glassbone: GUI fault args n=%u [%llx %llx %llx %llx %llx %llx %llx %llx] cr2=%#lx teb=%#llx stack=[%#llx-%#llx) bridge_rsp=%#llx\n",
+	       f->nargs, n > 0 ? f->args[0] : 0, n > 1 ? f->args[1] : 0,
+	       n > 2 ? f->args[2] : 0, n > 3 ? f->args[3] : 0,
+	       n > 4 ? f->args[4] : 0, n > 5 ? f->args[5] : 0,
+	       n > 6 ? f->args[6] : 0, n > 7 ? f->args[7] : 0,
+	       cr2, teb, stk[1], stk[0], bridge);
+	if (current->mm != f->caller_mm)
+		return;
+	gb_w32_report_ptr_alias(f->caller_mm, cr2 < (1UL << 32) ? cr2 : 0);
+	for (i = 0; i < n; i++)
+		if (f->args[i] >= 0x10000ULL && f->args[i] < (1ULL << 32) &&
+		    (f->args[i] >> 12) != (cr2 >> 12))
+			gb_w32_report_ptr_alias(f->caller_mm, (unsigned long)f->args[i]);
+}
+
 void gb_w32_report_current_call(void)
 {
 	struct gb_w32_frame *f = gb_w32_active_current();
@@ -991,6 +1054,7 @@ void gb_w32_report_current_call(void)
 		   f->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread),
 		   f->ssn, f->cb_count, f->cb_api_num, READ_ONCE(f->aborted),
 		   current->mm == f->caller_mm);
+	gb_w32_report_args(f);
 
 	/* Session state the faulting call ran against, and every other Win32k
 	 * call in flight at that moment (the overlap that made it fault).
@@ -1067,6 +1131,51 @@ static void gb_fast_res_release_task(struct task_struct *task, bool cancelled);
 static void gb_fast_res_wake_all(void);
 static void gb_fast_mutex_release_task(struct task_struct *task);
 
+static void gb_w32_prefault_one_rw(struct mm_struct *mm, unsigned long page_addr)
+{
+	struct vm_area_struct *vma;
+	struct page *pg = NULL;
+	int locked = 1;
+	long got;
+
+	mmap_read_lock(mm);
+	vma = find_vma(mm, page_addr);
+	if (!vma || page_addr < vma->vm_start || !(vma->vm_flags & VM_WRITE)) {
+		mmap_read_unlock(mm);
+		return;
+	}
+	got = get_user_pages_remote(mm, page_addr, 1, FOLL_WRITE, &pg,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+				    NULL,
+#endif
+				    &locked);
+	if (locked)
+		mmap_read_unlock(mm);
+	if (got == 1 && pg)
+		put_page(pg);
+}
+
+static void gb_w32_prefault_rw_args(struct mm_struct *mm, const u64 *args, u32 nargs)
+{
+	u32 i, n = min_t(u32, nargs, 8U);
+
+	if (!mm || !args)
+		return;
+	for (i = 0; i < n; i++) {
+		unsigned long addr = (unsigned long)args[i];
+		unsigned long page_addr;
+
+		if (addr < 0x10000UL || addr >= TASK_SIZE_MAX ||
+		    !access_ok((void __user *)addr, 1))
+			continue;
+		page_addr = addr & PAGE_MASK;
+		gb_w32_prefault_one_rw(mm, page_addr);
+		if ((addr & ~PAGE_MASK) > (PAGE_SIZE - 64U) &&
+		    access_ok((void __user *)(page_addr + PAGE_SIZE), 1))
+			gb_w32_prefault_one_rw(mm, page_addr + PAGE_SIZE);
+	}
+}
+
 static int gb_w32_worker_fn(void *arg)
 {
 	struct gb_w32_worker *w = arg;
@@ -1117,6 +1226,7 @@ static int gb_w32_worker_fn(void *arg)
 					gb_w32_settle_pnp_before_user_init(call_proc);
 					gb_w32_user_init_enter(call_proc);
 				}
+				gb_w32_prefault_rw_args(frame->caller_mm, frame->args, frame->nargs);
 				ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
 				if (is_user_init)
 					gb_w32_user_init_leave(call_proc, (NTSTATUS)(u32)ret);

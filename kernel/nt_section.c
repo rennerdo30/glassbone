@@ -1922,6 +1922,11 @@ NTSTATUS gb_section_map_process(PVOID sec_obj, PEPROCESS proc, PVOID *base_addr,
 	if (sec->is_file_backed && !sec->image_source)
 		gb_sec_flush_inode_views(file_inode(f));
 
+	if (!req_base && !zero_bits && !(sec->alloc_attrs & GB_SEC_BASED) &&
+	    proc && *(const u64 *)gb_ps_field(proc, gb_ps_layout.eprocess_wow64_process) &&
+	    aligned_len <= 0x20000000ULL)
+		zero_bits = 0x7FFFFFFFUL;
+
 	mapped = gb_sec_map_data(sec, target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);
 	if (unlikely(gb_trace_session) && (sec->data_hint ||
@@ -2703,6 +2708,12 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 		st = STATUS_INVALID_PARAMETER;
 		goto out;
 	}
+	/* Like views, private memory a kernel caller allocates in a WoW64
+	 * process stays below the 32-bit limit: wow64 keeps 32-bit copies.
+	 */
+	if (!addr && !zero_bits && proc &&
+	    *(const u64 *)gb_ps_field(proc, gb_ps_layout.eprocess_wow64_process))
+		zero_bits = 1;
 	view = kzalloc(sizeof(*view), GFP_KERNEL);
 	if (!view) {
 		st = STATUS_NO_MEMORY;
@@ -3062,6 +3073,25 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	if (sec->is_file_backed && !sec->image_source)
 		gb_sec_flush_inode_views(file_inode(f));
+
+	if (!req_base && !zero_bits && !(sec->alloc_attrs & GB_SEC_BASED) &&
+	    aligned_len <= 0x20000000ULL) {
+		PEPROCESS target_proc = NULL;
+		PVOID tmp_proc = NULL;
+
+		if (target_mm == current->mm) {
+			target_proc = gb_ps_current_process();
+		} else if (!gb_ob_is_kernel_handle(proc_h) &&
+			   NT_SUCCESS(gb_ob_reference_by_handle(proc_h, gb_ps_process_type,
+								&tmp_proc, NULL))) {
+			target_proc = tmp_proc;
+		}
+		if (target_proc &&
+		    *(const u64 *)gb_ps_field(target_proc, gb_ps_layout.eprocess_wow64_process))
+			zero_bits = 0x7FFFFFFFUL;
+		if (tmp_proc)
+			gb_ob_dereference(tmp_proc);
+	}
 
 	mapped = gb_sec_map_data(sec, target_mm, f, req_base, zero_bits, aligned_off,
 				    aligned_len, prot, map_flags);

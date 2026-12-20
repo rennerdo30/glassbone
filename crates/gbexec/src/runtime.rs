@@ -1186,16 +1186,24 @@ pub unsafe fn handle_nt_alloc_vm_ex(
 
     // When ZeroBits != 0 (e.g. WoW64 32-bit allocations with ZeroBits = 0x7FFFFFFF or 32..34),
     // respect the upper address limit so 32-bit / truncated pointers never overflow.
+    // A WoW64 process's own 64-bit allocations (ZeroBits = 0: wow64.dll, 64-bit ntdll heaps)
+    // also land low, MEM_TOP_DOWN included (Windows tops a WoW64 process out below the
+    // 32-bit limit), because wow64 keeps 32-bit copies of them. Only reservations too large
+    // for the low window (e.g. the 4 GB + 128 KB one at WoW64 init) are placed high.
     let zero_bits = args[2];
-    if hint_u64 == 0 && zero_bits != 0 {
-        let max_limit: usize = if zero_bits >= 0x1_0000 {
+    let wow64_default =
+        zero_bits == 0 && WOW64_MODE.load(Ordering::Relaxed) != 0 && aligned <= 0x4000_0000;
+    if hint_u64 == 0 && (zero_bits != 0 || wow64_default) {
+        let max_limit: usize = if wow64_default {
+            0x7E00_0000
+        } else if zero_bits >= 0x1_0000 {
             (zero_bits as usize).min(0x7FFF_FFFE_FFFF)
         } else if zero_bits < 48 {
             ((1u64 << (64 - zero_bits)) - 1) as usize
         } else {
             0x7E00_0000
         };
-        if max_limit <= 0x8000_0000 {
+        if max_limit <= 0x8000_0000 && align <= 0x10000 {
             let Some(low) = alloc_low32_pages(aligned, 0, map_prot) else {
                 return STATUS_INSUFFICIENT_RESOURCES;
             };
