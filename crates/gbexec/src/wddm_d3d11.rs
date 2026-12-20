@@ -582,8 +582,21 @@ struct Gl11Backend {
     // Keep display transfers independent of the draw pipeline's MRT/depth state.
     present_fbos: [u32; 2],
     default_tex_2d: u32,
+    is_virgl: bool,
 }
 unsafe impl Send for Gl11Backend {}
+
+/// QEMU's host `virglrenderer` emits `gl_SampleMaskIn[0]` without the GLSL 4.00 /
+/// `GL_ARB_sample_shading` declaration when translating TGSI shaders, failing shader
+/// compilation (`DRAW_VBO: 127`) and permanently dropping subsequent rendering in the
+/// context. Replace it with `1` (exact for single-sample render targets) on `virgl`.
+fn patch_virgl_fragment_glsl(is_virgl: bool, src: &str) -> std::borrow::Cow<'_, str> {
+    if is_virgl && src.contains("gl_SampleMaskIn[0]") {
+        std::borrow::Cow::Owned(src.replace("gl_SampleMaskIn[0]", "1"))
+    } else {
+        std::borrow::Cow::Borrowed(src)
+    }
+}
 
 impl Gl11Backend {
     #[allow(clippy::missing_transmute_annotations)]
@@ -1073,6 +1086,7 @@ impl Gl11Backend {
                 read_fbo: 0,
                 present_fbos: [0; 2],
                 default_tex_2d: 0,
+                is_virgl: rstr.contains("virgl"),
             };
 
             (be.gen_vaos)(1, &mut be.vao);
@@ -1134,6 +1148,13 @@ impl Gl11Backend {
     }
 
     fn compile_gl_shader(&self, stage: u32, src: &str) -> Result<u32, String> {
+        let patched;
+        let src = if self.is_virgl && stage == GL_FRAGMENT_SHADER {
+            patched = patch_virgl_fragment_glsl(true, src);
+            patched.as_ref()
+        } else {
+            src
+        };
         unsafe {
             let sh = (self.create_shader)(stage);
             let cs = CString::new(src).map_err(|e| e.to_string())?;
@@ -11453,5 +11474,20 @@ mod presentation_tests {
             Err(E_INVALIDARG)
         );
         assert!(CALLS.with(|c| c.borrow().is_empty()));
+    }
+
+    #[test]
+    fn virgl_fragment_glsl_rewrites_sample_mask_in() {
+        let src = "#version 430 core\nvoid main() { uint m = uint(gl_SampleMaskIn[0]); }\n";
+        assert_eq!(patch_virgl_fragment_glsl(false, src).as_ref(), src);
+        assert_eq!(
+            patch_virgl_fragment_glsl(true, src).as_ref(),
+            "#version 430 core\nvoid main() { uint m = uint(1); }\n"
+        );
+        let unchanged = "#version 430 core\nvoid main() { gl_SampleMask[0] = 1; }\n";
+        assert!(matches!(
+            patch_virgl_fragment_glsl(true, unchanged),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }
