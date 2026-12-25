@@ -20,6 +20,7 @@
 #include <linux/list.h>
 #include <linux/timekeeping.h>
 
+#include "cm_hive.h"
 #include "cm_overlay.h"
 
 #define GB_CMO_MAGIC          "GBREG001"
@@ -217,7 +218,7 @@ static int gb_cmo_index_ancestors(struct gb_cmo_key *cur)
 		size_t n = cur->chars;
 		size_t pn = gb_cmo_parent_len(cur->path, n);
 		struct gb_cmo_key *parent;
-		struct gb_cmo_child *c;
+		struct gb_cmo_child *c, *before;
 
 		if (!pn)
 			break;
@@ -229,7 +230,11 @@ static int gb_cmo_index_ancestors(struct gb_cmo_key *cur)
 			return -ENOMEM;
 		c->chars = (u16)(n - pn - 1);
 		memcpy(c->name, cur->path + pn + 1, c->chars * sizeof(WCHAR));
-		list_add_tail(&c->link, &parent->children);
+		/* Sorted by name. Keys mostly arrive in order: search from the end. */
+		list_for_each_entry_reverse(before, &parent->children, link)
+			if (gb_cm_name_cmp(before->name, before->chars, c->name, c->chars) <= 0)
+				break;
+		list_add(&c->link, &before->link);
 		parent->child_count++;
 		cur->parent_entry = c;
 		cur->parent_key = parent;

@@ -970,14 +970,112 @@ static u32 gb_cm_hive_children(const struct gb_cm_key *k, u32 index, WCHAR *name
 	return w.seen;
 }
 
+/* The next child from `*pos` on that only the overlay has, in name order */
+static bool gb_cm_next_added(const struct gb_cm_key *k, u32 *pos, WCHAR *name, size_t *chars,
+			     WCHAR *scratch)
+{
+	while (gb_cmo_child_at(k->path, k->chars, (*pos)++, name, chars)) {
+		if (k->cell == GB_HCELL_NIL ||
+		    gb_hive_find_subkey(k->hive, k->cell, name, *chars) == GB_HCELL_NIL ||
+		    !gb_cm_hive_child_visible(k, name, *chars, scratch))
+			return true;
+	}
+	return false;
+}
+
+/* How many of the hive's n sorted subkeys come before `name`; `other` is scratch space */
+static u32 gb_cm_hive_rank(const struct gb_cm_key *k, u32 n, const WCHAR *name, size_t chars,
+			   WCHAR *other)
+{
+	u32 lo = 0, hi = n;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2, sub = gb_hive_subkey_at(k->hive, k->cell, mid);
+		size_t on = sub == GB_HCELL_NIL ? 0 :
+			    gb_hive_key_name(k->hive, sub, other, GB_CM_MAX_NAME);
+
+		if (gb_cm_name_cmp(other, on, name, chars) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* Merges the visible hive subkeys, met in order, with the keys only the overlay has */
+struct gb_cm_merge_walk {
+	const struct gb_cm_key *k;
+	WCHAR                  *scratch;
+	WCHAR                  *name;      /* out: subkey `want` */
+	size_t                  chars;
+	WCHAR                   added[GB_CM_MAX_NAME]; /* the next added key */
+	size_t                  added_chars;
+	bool                    have_added;
+	u32                     pos;
+	u32                     want;
+	u32                     seen;
+	bool                    found;
+};
+
+static bool gb_cm_merge_take_added(struct gb_cm_merge_walk *w)
+{
+	if (w->seen++ == w->want) {
+		memcpy(w->name, w->added, w->added_chars * sizeof(WCHAR));
+		w->chars = w->added_chars;
+		w->found = true;
+		return true;
+	}
+	w->have_added = gb_cm_next_added(w->k, &w->pos, w->added, &w->added_chars, w->scratch);
+	return false;
+}
+
+static bool gb_cm_visit_merge(const struct gb_hive *h, u32 sub, u32 index, void *ctx)
+{
+	struct gb_cm_merge_walk *w = ctx;
+	size_t n = gb_hive_key_name(h, sub, w->name, GB_CM_MAX_NAME);
+
+	if (!gb_cm_hive_child_visible(w->k, w->name, n, w->scratch))
+		return false;
+	while (w->have_added && gb_cm_name_cmp(w->added, w->added_chars, w->name, n) < 0)
+		if (gb_cm_merge_take_added(w))
+			return true;
+	w->chars = n;
+	w->found = w->seen++ == w->want;
+	return w->found;
+}
+
+static bool gb_cm_merged_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name,
+				   size_t *chars, WCHAR *scratch)
+{
+	struct gb_cm_merge_walk *w = kzalloc(sizeof(*w), GFP_KERNEL);
+	bool found;
+
+	if (!w)
+		return false;
+	w->k = k;
+	w->scratch = scratch;
+	w->name = name;
+	w->want = index;
+	w->have_added = gb_cm_next_added(k, &w->pos, w->added, &w->added_chars, scratch);
+	if (k->cell != GB_HCELL_NIL)
+		gb_hive_walk_subkeys(k->hive, k->cell, gb_cm_visit_merge, w);
+	while (!w->found && w->have_added)
+		gb_cm_merge_take_added(w);
+	found = w->found;
+	*chars = w->chars;
+	kfree(w);
+	return found;
+}
+
 /*
- * Subkey `index` of a key: visible hive subkeys, then keys only the overlay has.
+ * Subkey `index` of a key: hive subkeys and added keys as one list sorted by
+ * name, as NT keeps it. SAM relies on that order to find its first account.
  * `scratch` holds GB_CM_MAX_PATH characters.
  */
 static bool gb_cm_subkey_at_buf(const struct gb_cm_key *k, u32 index, WCHAR *name,
 				size_t *chars, WCHAR *scratch)
 {
-	u32 i, seen;
+	u32 i, seen, n;
 	bool found;
 
 	if (!k->hive) {
@@ -1000,19 +1098,20 @@ static bool gb_cm_subkey_at_buf(const struct gb_cm_key *k, u32 index, WCHAR *nam
 		}
 		return false;
 	}
-	seen = gb_cm_hive_children(k, index, name, chars, NULL, scratch, &found);
-	if (found)
-		return true;
-	for (i = 0; gb_cmo_child_at(k->path, k->chars, i, name, chars); i++) {
-		/* children the hive lists already were counted above */
-		if (k->cell != GB_HCELL_NIL &&
-		    gb_hive_find_subkey(k->hive, k->cell, name, *chars) != GB_HCELL_NIL &&
-		    gb_cm_hive_child_visible(k, name, *chars, scratch))
-			continue;
-		if (seen++ == index)
+	if (gb_cmo_children_masked(k->path, k->chars))
+		return gb_cm_merged_subkey_at(k, index, name, chars, scratch);
+	/* Added key number `seen` sits after the hive keys that sort before it */
+	n = k->cell != GB_HCELL_NIL ? gb_hive_subkey_count(k->hive, k->cell) : 0;
+	for (i = 0, seen = 0; gb_cm_next_added(k, &i, name, chars, scratch); seen++) {
+		u32 at = seen + gb_cm_hive_rank(k, n, name, *chars, scratch);
+
+		if (at == index)
 			return true;
+		if (at > index)
+			break;
 	}
-	return false;
+	gb_cm_hive_children(k, index - seen, name, chars, NULL, scratch, &found);
+	return found;
 }
 
 static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)

@@ -56,6 +56,21 @@ static inline bool gb_hive_key_is_link(const struct gb_hive *h, u32 nk)
 }
 /* The key's name as UTF-16 into buf (at most cap characters); returns characters */
 size_t gb_hive_key_name(const struct gb_hive *h, u32 nk, WCHAR *buf, size_t cap);
+
+/* The order of subkeys in a hive and in NtEnumerateKey: upcased name, shorter first. */
+static inline int gb_cm_name_cmp(const WCHAR *a, size_t an, const WCHAR *b, size_t bn)
+{
+	size_t i;
+
+	for (i = 0; i < an && i < bn; i++) {
+		WCHAR x = a[i] >= 'a' && a[i] <= 'z' ? a[i] - ('a' - 'A') : a[i];
+		WCHAR y = b[i] >= 'a' && b[i] <= 'z' ? b[i] - ('a' - 'A') : b[i];
+
+		if (x != y)
+			return x < y ? -1 : 1;
+	}
+	return an == bn ? 0 : an < bn ? -1 : 1;
+}
 /* A subkey by name (case-insensitive) or index; GB_HCELL_NIL when absent */
 u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars);
 u32 gb_hive_subkey_at(const struct gb_hive *h, u32 nk, u32 index);
