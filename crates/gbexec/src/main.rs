@@ -3579,6 +3579,20 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    // GLASSBONE_TRACE_ONLY=<text>[,<text>...]: trace the programs whose command line contains
+    // one of them and no others. Tracing a whole session changes its timing too much to study a
+    // race.
+    if let Ok(only) = env::var("GLASSBONE_TRACE_ONLY")
+        && !only.is_empty()
+    {
+        let command = guest_args.join(" ").to_ascii_lowercase();
+        let traced = only
+            .to_ascii_lowercase()
+            .split(',')
+            .any(|text| !text.is_empty() && command.contains(text));
+        TRACE_SYSCALLS.store(u8::from(traced), Ordering::Relaxed);
+    }
+
     // GLASSBONE_TRACE_DIR: a traced process (and its traced children) writes its diagnostics
     // to <dir>/<pid>-<image>.log instead of the shared stderr.
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
