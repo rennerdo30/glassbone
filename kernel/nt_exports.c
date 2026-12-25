@@ -10683,8 +10683,14 @@ static void NTAPI nt_ExFreeToLookasideListEx(PLOOKASIDE_LIST_EX la, PVOID entry)
 	nt_ExFreePool(entry);
 }
 
-/* ExAllocateTimer / ExSetTimer / ExCancelTimer / ExDeleteTimer */
+/*
+ * ExAllocateTimer / ExSetTimer / ExCancelTimer / ExDeleteTimer. Drivers may wait on the timer
+ * they get, so it starts with a dispatcher object.
+ */
+#define GB_EX_TIMER_NOTIFICATION (1U << 31)
+
 struct gb_extimer_entry {
+	KTIMER                   timer;
 	struct list_head         list;
 	struct gb_loaded_driver *owner;
 	PEXT_CALLBACK            callback;
@@ -10721,6 +10727,7 @@ static void gb_extimer_cb(struct timer_list *t)
 		et->active = false;
 		return;
 	}
+	gb_ke_signal_object(&et->timer.Header);
 	if (et->callback && gb_dpc_wq)
 		queue_work(gb_dpc_wq, &et->work);
 	if (et->active && et->period_ms > 0)
@@ -10736,11 +10743,12 @@ static PVOID NTAPI nt_ExAllocateTimer(PEXT_CALLBACK callback,
 	struct gb_extimer_entry *et;
 	unsigned long flags;
 
-	(void)attributes;
 	et = kzalloc(sizeof(*et), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!et)
 		return NULL;
 
+	gb_ke_initialize_timer(&et->timer, (attributes & GB_EX_TIMER_NOTIFICATION) ?
+				TimerNotificationObject : TimerSynchronizationObject);
 	et->owner = gb_current_driver();
 	et->callback = callback;
 	et->context = callback_ctx;
@@ -10765,6 +10773,7 @@ static ULONG NTAPI nt_ExSetTimer(PVOID timer, LONGLONG due_time,
 		return 0;
 
 	was_active = et->active;
+	gb_ke_unsignal_object(&et->timer.Header);
 	et->period_ms = (period > 0) ? (u32)(period / 10000LL) : 0;
 	et->active = true;
 	usecs = gb_nt_timeout_to_usecs(due_time);

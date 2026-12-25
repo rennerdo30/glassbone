@@ -80,10 +80,22 @@ static inline void ke_list_init(LIST_ENTRY *head)
 	head->Blink = head;
 }
 
-static inline void ke_list_ensure(LIST_ENTRY *head)
+/*
+ * Drivers may wait on zeroed memory they never initialized: both links are NULL then. One
+ * NULL link means the address is no dispatcher object (any more); initializing it would
+ * damage whoever owns the memory now.
+ */
+static inline bool ke_list_ensure(LIST_ENTRY *head)
 {
-	if (!head->Flink || !head->Blink)
-		ke_list_init(head);
+	if (likely(head->Flink && head->Blink))
+		return true;
+	if (WARN_ONCE(head->Flink || head->Blink,
+		      "glassbone: %s (%d) uses %px as a dispatcher object, which it is not\n",
+		      current->comm, task_pid_nr(current),
+		      container_of(head, DISPATCHER_HEADER, WaitListHead)))
+		return false;
+	ke_list_init(head);
+	return true;
 }
 
 static inline bool ke_list_empty(const LIST_ENTRY *head)
@@ -95,7 +107,10 @@ static inline void ke_list_add_tail(LIST_ENTRY *head, LIST_ENTRY *entry)
 {
 	LIST_ENTRY *last;
 
-	ke_list_ensure(head);
+	if (!ke_list_ensure(head)) {
+		ke_list_init(entry);
+		return;
+	}
 	last = head->Blink;
 	entry->Flink = head;
 	entry->Blink = last;
@@ -224,7 +239,8 @@ static void ke_satisfy_waiters_locked(DISPATCHER_HEADER *hdr)
 	LIST_ENTRY *cur, *next;
 	bool notify_all = ke_is_notification_type(hdr->Type);
 
-	ke_list_ensure(head);
+	if (!ke_list_ensure(head))
+		return;
 	for (cur = head->Flink; cur != head; cur = next) {
 		struct gb_ke_wait_block *wb = container_of(cur, struct gb_ke_wait_block, entry);
 		struct gb_ke_waiter *w = wb->waiter;
