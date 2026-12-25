@@ -161,6 +161,8 @@ NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 /* Per-object self-relative security descriptor storage */
 NTSTATUS gb_ob_set_security_desc(PVOID object, const u8 *sd, u32 len);
 NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len);
+struct gb_generic_mapping;
+bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map);
 
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;

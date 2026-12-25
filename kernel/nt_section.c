@@ -68,6 +68,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_se.h"
 #include "nt_services.h"
 #include "pe_loader.h"
 #include "../include/glassbone_uapi.h"
@@ -2897,6 +2898,11 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		}
 	}
 
+	st = gb_se_set_creator_sd(obj, oa_ptr);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+		return st;
+	}
 	st = gb_ob_insert(obj, desired ? desired : GB_SEC_ALL_ACCESS, 0, NULL, &h);
 	if (!NT_SUCCESS(st))
 		return st;

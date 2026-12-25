@@ -2008,6 +2008,87 @@ static void test_boot_dir_security_and_token_sizing(void)
 	}
 }
 
+/* Reads a new object's descriptor back and compares it with what Windows 11 stores. */
+static void check_creator_sd(uint64_t h, const char *what, const uint32_t want[3])
+{
+	uint64_t a[8] = { 0 };
+	uint8_t out[512];
+	uint32_t ret = 0, dacl, off, i;
+	int32_t st;
+
+	memset(out, 0, sizeof(out));
+	a[0] = h; a[1] = 0x7; a[2] = (uint64_t)(uintptr_t)out; a[3] = sizeof(out);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQuerySecurityObject", a, 5);
+	CHECK(st == STATUS_SUCCESS && *(uint16_t *)(out + 2) == 0x8004U,
+	      "%s: descriptor of the creator: st=0x%x ctrl=0x%x", what, st, *(uint16_t *)(out + 2));
+	CHECK(*(uint32_t *)(out + 4) >= 20 && *(uint32_t *)(out + 8) >= 20,
+	      "%s: owner and group come from the token", what);
+	dacl = *(uint32_t *)(out + 16);
+	CHECK(dacl >= 20 && dacl + 8 < sizeof(out) && *(uint16_t *)(out + dacl + 4) == 3U,
+	      "%s: three entries: dacl=%u", what, dacl);
+	if (dacl < 20 || dacl + 8 >= sizeof(out))
+		return;
+	for (i = 0, off = dacl + 8; i < 3 && off + 8 < sizeof(out); i++) {
+		CHECK(*(uint32_t *)(out + off + 4) == want[i], "%s: entry %u mask 0x%x, want 0x%x",
+		      what, i, *(uint32_t *)(out + off + 4), want[i]);
+		off += *(uint16_t *)(out + off + 2);
+	}
+}
+
+/* An object keeps the access list it is created with; masks as measured on Windows 11. */
+static void test_creator_security_descriptor(void)
+{
+	/* GENERIC_ALL; SYNCHRONIZE | 2; GENERIC_ALL that is only there to be inherited */
+	static const uint32_t given[3] = { 0x10000000U, 0x00100002U, 0x10000000U };
+	static const uint8_t flags[3] = { 0x00, 0x00, 0x0B };
+	static const uint32_t event_masks[3] = { 0x001F0003U, 0x00100002U, 0x10000000U };
+	static const uint32_t section_masks[3] = { 0x000F001FU, 0x00000002U, 0x10000000U };
+	const uint16_t ace_size = 8 + sizeof(SID_EVERYONE);
+	uint8_t sd[128];
+	uint8_t *acl = sd + 20, *ace = acl + 8;
+	uint64_t a[8] = { 0 }, h = 0, size = 4096;
+	struct oattr oa;
+	int32_t st;
+	int i;
+
+	memset(sd, 0, sizeof(sd));
+	sd[0] = 1;
+	*(uint16_t *)(sd + 2) = 0x8004; /* SE_SELF_RELATIVE | SE_DACL_PRESENT */
+	*(uint32_t *)(sd + 16) = 20;
+	acl[0] = 2;
+	*(uint16_t *)(acl + 2) = (uint16_t)(8 + 3 * ace_size);
+	*(uint16_t *)(acl + 4) = 3;
+	for (i = 0; i < 3; i++, ace += ace_size) {
+		ace[1] = flags[i];
+		*(uint16_t *)(ace + 2) = ace_size;
+		*(uint32_t *)(ace + 4) = given[i];
+		memcpy(ace + 8, SID_EVERYONE, sizeof(SID_EVERYONE));
+	}
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.sd = sd;
+
+	a[0] = (uint64_t)(uintptr_t)&h; a[1] = 0x001F0003; a[2] = (uint64_t)(uintptr_t)&oa;
+	st = svc_call("NtCreateEvent", a, 5);
+	CHECK(st == STATUS_SUCCESS, "NtCreateEvent with a descriptor: 0x%x", st);
+	if (st == STATUS_SUCCESS) {
+		check_creator_sd(h, "event", event_masks);
+		close_handle(h);
+	}
+
+	memset(a, 0, sizeof(a));
+	h = 0;
+	a[0] = (uint64_t)(uintptr_t)&h; a[1] = 0x000F001F; a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = (uint64_t)(uintptr_t)&size; a[4] = 0x04; a[5] = 0x08000000;
+	st = svc_call("NtCreateSection", a, 7);
+	CHECK(st == STATUS_SUCCESS, "NtCreateSection with a descriptor: 0x%x", st);
+	if (st == STATUS_SUCCESS) {
+		check_creator_sd(h, "section", section_masks);
+		close_handle(h);
+	}
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -2026,6 +2107,7 @@ int main(void)
 	test_lowbox_handle_pinning();
 	test_anonymous_pseudo_token_access_check();
 	test_boot_dir_security_and_token_sizing();
+	test_creator_security_descriptor();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);

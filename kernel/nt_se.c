@@ -7182,6 +7182,58 @@ out_free:
 	return st;
 }
 
+/* Stores a self-relative descriptor made of these parts as the object's own. */
+static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *owner,
+			       const struct gb_se_sid *group, const u8 *dacl, u32 dacl_len,
+			       const u8 *sacl, u32 sacl_len)
+{
+	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
+	u32 total = sizeof(struct gb_sd_relative_u);
+	struct gb_sd_relative_u *hdr;
+	NTSTATUS st;
+	u8 *packed;
+
+	if (owner && owner->len >= 8) {
+		owner_off = total;
+		total += owner->len;
+	}
+	if (group && group->len >= 8) {
+		group_off = total;
+		total += group->len;
+	}
+	if (dacl && dacl_len >= sizeof(ACL)) {
+		dacl_off = total;
+		total += dacl_len;
+	}
+	if (sacl && sacl_len >= sizeof(ACL)) {
+		sacl_off = total;
+		total += sacl_len;
+	}
+
+	packed = kzalloc(total, GFP_KERNEL);
+	if (!packed)
+		return STATUS_NO_MEMORY;
+	hdr = (struct gb_sd_relative_u *)packed;
+	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
+	hdr->control = ctrl;
+	hdr->owner = owner_off;
+	hdr->group = group_off;
+	hdr->dacl = dacl_off;
+	hdr->sacl = sacl_off;
+	if (owner_off)
+		memcpy(packed + owner_off, owner->bytes, owner->len);
+	if (group_off)
+		memcpy(packed + group_off, group->bytes, group->len);
+	if (dacl_off)
+		memcpy(packed + dacl_off, dacl, dacl_len);
+	if (sacl_off)
+		memcpy(packed + sacl_off, sacl, sacl_len);
+
+	st = gb_ob_set_security_desc(object, packed, total);
+	kfree(packed);
+	return st;
+}
+
 /* NtSetSecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) */
 NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 {
@@ -7200,7 +7252,7 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 	bool has_new_owner = false, has_new_group = false;
 	bool new_dacl_present = false, new_sacl_present = false;
 	u8 *new_dacl = NULL, *new_sacl = NULL, *old_sd = NULL;
-	u8 *merged_sacl = NULL, *packed = NULL;
+	u8 *merged_sacl = NULL;
 	u32 new_dacl_len = 0, new_sacl_len = 0, old_len = 0, merged_sacl_len = 0;
 	bool merged_sacl_present = false;
 	struct gb_se_rel_sd_view old_v;
@@ -7208,9 +7260,6 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 	bool has_fin_owner = false, has_fin_group = false;
 	const u8 *fin_dacl = NULL, *fin_sacl = NULL;
 	u32 fin_dacl_len = 0, fin_sacl_len = 0;
-	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
-	u32 total = sizeof(struct gb_sd_relative_u);
-	struct gb_sd_relative_u *hdr;
 	NTSTATUS st;
 
 	if (!sd_ptr)
@@ -7357,46 +7406,9 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 			out_ctrl &= (u16)~GB_SE_SACL_PROTECTED;
 	}
 
-	if (has_fin_owner && fin_owner.len >= 8) {
-		owner_off = total;
-		total += fin_owner.len;
-	}
-	if (has_fin_group && fin_group.len >= 8) {
-		group_off = total;
-		total += fin_group.len;
-	}
-	if (fin_dacl && fin_dacl_len >= sizeof(ACL)) {
-		dacl_off = total;
-		total += fin_dacl_len;
-	}
-	if (fin_sacl && fin_sacl_len >= sizeof(ACL)) {
-		sacl_off = total;
-		total += fin_sacl_len;
-	}
-
-	packed = kzalloc(total, GFP_KERNEL);
-	if (!packed) {
-		st = STATUS_NO_MEMORY;
-		goto out_free;
-	}
-	hdr = (struct gb_sd_relative_u *)packed;
-	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
-	hdr->control = out_ctrl;
-	hdr->owner = owner_off;
-	hdr->group = group_off;
-	hdr->dacl = dacl_off;
-	hdr->sacl = sacl_off;
-	if (owner_off)
-		memcpy(packed + owner_off, fin_owner.bytes, fin_owner.len);
-	if (group_off)
-		memcpy(packed + group_off, fin_group.bytes, fin_group.len);
-	if (dacl_off)
-		memcpy(packed + dacl_off, fin_dacl, fin_dacl_len);
-	if (sacl_off)
-		memcpy(packed + sacl_off, fin_sacl, fin_sacl_len);
-
-	st = gb_ob_set_security_desc(obj, packed, total);
-	kfree(packed);
+	st = gb_se_store_sd(obj, out_ctrl, has_fin_owner ? &fin_owner : NULL,
+			    has_fin_group ? &fin_group : NULL,
+			    fin_dacl, fin_dacl_len, fin_sacl, fin_sacl_len);
 out_free:
 	kfree(merged_sacl);
 	kfree(old_sd);
@@ -7405,6 +7417,122 @@ out_free:
 out_deref:
 	if (deref)
 		gb_ob_dereference(obj);
+	return st;
+}
+
+static bool gb_se_ace_has_mask(u8 type)
+{
+	switch (type) {
+	case GB_ACCESS_ALLOWED_ACE_TYPE:
+	case GB_ACCESS_DENIED_ACE_TYPE:
+	case GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+	case GB_ACCESS_DENIED_OBJECT_ACE_TYPE:
+	case GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+	case GB_ACCESS_DENIED_CALLBACK_ACE_TYPE:
+	case GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+	case GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Turns the masks of an access list into the ones an object of this type stores: generic rights
+ * become the type's own, and rights its GENERIC_ALL does not include go. Entries that are only
+ * there to be inherited stay as they are.
+ */
+static void gb_se_map_acl(u8 *acl_bytes, u32 len, const struct gb_generic_mapping *map)
+{
+	const u32 generic = GB_GENERIC_READ | GB_GENERIC_WRITE | GB_GENERIC_EXECUTE |
+			    GB_GENERIC_ALL;
+	u32 off = sizeof(ACL), i;
+
+	for (i = 0; i < ((const ACL *)acl_bytes)->AceCount && off + 8U <= len; i++) {
+		const ACE_HEADER *ace = (const ACE_HEADER *)(acl_bytes + off);
+		u32 size = ace->AceSize, mask, own;
+
+		if (size < 8U || off + size > len)
+			return;
+		if (gb_se_ace_has_mask(ace->AceType) && !(ace->AceFlags & GB_INHERIT_ONLY_ACE)) {
+			memcpy(&mask, acl_bytes + off + sizeof(*ace), sizeof(mask));
+			own = mask & ~generic;
+			if (mask & GB_GENERIC_READ)
+				own |= map->generic_read;
+			if (mask & GB_GENERIC_WRITE)
+				own |= map->generic_write;
+			if (mask & GB_GENERIC_EXECUTE)
+				own |= map->generic_execute;
+			if (mask & GB_GENERIC_ALL)
+				own |= map->generic_all;
+			own &= map->generic_all | GB_ACCESS_SYSTEM_SECURITY;
+			memcpy(acl_bytes + off + sizeof(*ace), &own, sizeof(own));
+		}
+		off += size;
+	}
+}
+
+/*
+ * The descriptor in a caller's OBJECT_ATTRIBUTES becomes the new object's own. An owner, group or
+ * access list it leaves out comes from the caller's token. Without a descriptor the object keeps
+ * the default one.
+ */
+NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr)
+{
+	OBJECT_ATTRIBUTES oa;
+	struct gb_se_token *tok = NULL;
+	struct gb_generic_mapping map;
+	struct gb_se_sid owner = { 0 }, group = { 0 };
+	bool has_owner, has_group, has_dacl, has_sacl;
+	u8 *dacl = NULL, *sacl = NULL;
+	u32 dacl_len = 0, sacl_len = 0;
+	u16 given, ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+	NTSTATUS st;
+
+	if (!oa_ptr)
+		return STATUS_SUCCESS;
+	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!oa.SecurityDescriptor)
+		return STATUS_SUCCESS;
+	st = gb_se_parse_user_sd_set((u64)(uintptr_t)oa.SecurityDescriptor,
+				     GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
+				     GB_DACL_SECURITY_INFORMATION | GB_SACL_SECURITY_INFORMATION,
+				     &given, &owner, &has_owner, &group, &has_group,
+				     &has_dacl, &dacl, &dacl_len, &has_sacl, &sacl, &sacl_len);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	if (!has_owner || !has_group || !has_dacl) {
+		st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
+		if (!NT_SUCCESS(st))
+			goto out;
+		down_read(&tok->lock);
+		if (!has_owner)
+			owner = tok->owner;
+		if (!has_group)
+			group = tok->primary_group;
+		if (!has_dacl && tok->default_dacl && tok->default_dacl_len) {
+			dacl = kmemdup(tok->default_dacl, tok->default_dacl_len, GFP_KERNEL);
+			dacl_len = dacl ? tok->default_dacl_len : 0;
+			st = dacl ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+		}
+		up_read(&tok->lock);
+		gb_ob_dereference(tok);
+		if (!NT_SUCCESS(st))
+			goto out;
+	}
+	if (has_dacl)
+		ctrl |= given & GB_SE_DACL_PROTECTED;
+	if (has_sacl)
+		ctrl |= GB_SE_SACL_PRESENT | GB_SE_SACL_AUTO_INHERITED |
+			(given & GB_SE_SACL_PROTECTED);
+	if (dacl && gb_ob_generic_mapping(object, &map))
+		gb_se_map_acl(dacl, dacl_len, &map);
+	st = gb_se_store_sd(object, ctrl, &owner, &group, dacl, dacl_len, sacl, sacl_len);
+out:
+	kfree(dacl);
+	kfree(sacl);
 	return st;
 }
 

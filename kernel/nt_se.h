@@ -167,6 +167,8 @@ BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				   u8 access_mode, u32 *granted_access,
 				   NTSTATUS *access_status);
 u8      *gb_se_build_default_object_sd(u32 *out_len);
+/* Gives a new object the descriptor of the caller's OBJECT_ATTRIBUTES, if there is one. */
+NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr);
 
 /*
  * Snapshot a primary token for a child before publishing its process identity.

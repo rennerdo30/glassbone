@@ -247,6 +247,22 @@ static ACCESS_MASK gb_ob_map_generic(const struct gb_object_type_initializer *in
 	return out;
 }
 
+/* The generic mapping of the object's type; false when the type defines none. */
+bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map)
+{
+	struct gb_ob_type_rec *rec = gb_ob_rec(gb_ob_of(object));
+	const struct gb_object_type_initializer *init;
+
+	if (!rec->body)
+		return false;
+	init = gb_ob_init_of(rec);
+	map->generic_read = init->GenericMapping[0];
+	map->generic_write = init->GenericMapping[1];
+	map->generic_execute = init->GenericMapping[2];
+	map->generic_all = init->GenericMapping[3];
+	return map->generic_all != 0;
+}
+
 /* Rights implied by the full query, set and suspend/resume operations. Record
  * them in the actual grant so query, inheritance and duplication agree.
  */
@@ -3130,6 +3146,11 @@ NTSTATUS gb_ob_svc_create(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 		goto out;
 	if (init)
 		init(body, ctx);
+	st = gb_se_set_creator_sd(body, oa_ptr);
+	if (st) {
+		gb_ob_dereference(body);
+		goto out;
+	}
 	st = gb_ob_insert(body, access, 0, NULL, &h);
 	if (st >= 0) {
 		NTSTATUS put = gb_ob_put_user_handle(out_handle, h);
