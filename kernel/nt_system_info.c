@@ -389,6 +389,7 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_VSM_PROTECTION:
 	case GB_SYSINFO_PHYSICAL_MEMORY:
 	case GB_SYSINFO_EMULATION_BASIC:
+	case GB_SYSINFO_EMULATION_PROCESSOR:
 	case GB_SYSINFO_CODEINTEGRITY_POLICY:
 	case GB_SYSINFO_CPU_SET:
 	case GB_SYSINFO_FLUSH:
@@ -1064,12 +1065,16 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		gb_sysinfo_snapshot_basic(&info);
 		return gb_sysinfo_complete_copy(dst, &info, sizeof(info));
 	}
+	case GB_SYSINFO_EMULATION_PROCESSOR:
 	case GB_SYSINFO_PROCESSOR: {
 		struct gb_sysinfo_processor info;
 
 		if (len < sizeof(info))
 			return gb_sysinfo_complete_mismatch(dst, sizeof(info));
 		gb_sysinfo_snapshot_processor(&info);
+		/* 32-bit GetSystemInfo fails as a whole without this class. */
+		if (info_class == GB_SYSINFO_EMULATION_PROCESSOR)
+			info.ProcessorArchitecture = 0; /* PROCESSOR_ARCHITECTURE_INTEL */
 		return gb_sysinfo_complete_copy(dst, &info, sizeof(info));
 	}
 	case GB_SYSINFO_PERFORMANCE: {

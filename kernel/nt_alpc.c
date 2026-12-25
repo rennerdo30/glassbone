@@ -121,6 +121,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_KERNELMODE_MESSAGE    0x8000U
 
 #define GB_ALPC_MSGFLG_SYNC_REQUEST  0x00020000U
+#define GB_ALPC_MSGFLG_WOW64_CALL    0x80000000U /* attributes use the 32-bit layout */
 
 #define GB_ALPC_ATTR_SECURITY        0x80000000U
 #define GB_ALPC_ATTR_VIEW            0x40000000U
@@ -1306,17 +1307,137 @@ static struct gb_alpc_port *gb_alpc_find_port_locked(const char *key)
 static const struct {
 	u32 flag;
 	u32 size;
+	u32 size32;
 } gb_alpc_attr_layout[] = {
-	{ GB_ALPC_ATTR_SECURITY,       0x18U },
-	{ GB_ALPC_ATTR_VIEW,           0x20U },
-	{ GB_ALPC_ATTR_CONTEXT,        0x20U },
-	{ GB_ALPC_ATTR_HANDLE,         0x18U },
-	{ GB_ALPC_ATTR_TOKEN,          0x18U },
-	{ GB_ALPC_ATTR_DIRECT,         0x08U },
-	{ GB_ALPC_ATTR_WORK_ON_BEHALF, 0x08U },
+	{ GB_ALPC_ATTR_SECURITY,       0x18U, 0x0CU },
+	{ GB_ALPC_ATTR_VIEW,           0x20U, 0x10U },
+	{ GB_ALPC_ATTR_CONTEXT,        0x20U, 0x14U },
+	{ GB_ALPC_ATTR_HANDLE,         0x18U, 0x10U },
+	{ GB_ALPC_ATTR_TOKEN,          0x18U, 0x18U },
+	{ GB_ALPC_ATTR_DIRECT,         0x08U, 0x04U },
+	{ GB_ALPC_ATTR_WORK_ON_BEHALF, 0x08U, 0x08U },
 };
 
-static bool gb_alpc_attr_offset(u32 allocated, u32 flag, u32 *out_off)
+/* wow64.dll converts the message of a 32-bit caller but hands its attribute
+ * buffer over as it is, marked by ALPC_MSGFLG_WOW64_CALL. Fields keep their
+ * order; pointer-sized ones are 32 bits wide.
+ */
+union gb_alpc_attr32 {
+	struct { u32 flags, qos_ptr, context_handle; } security;
+	struct { u32 flags, section_handle, view_base, view_size; } view;
+	struct { u32 port_context, message_context, sequence, message_id, callback_id; } context;
+	struct gb_alpc_handle_attr32_u handle;
+	struct { u32 event_handle; } direct;
+	u8 largest[0x20];
+};
+static_assert(sizeof_field(union gb_alpc_attr32, security) == 0x0C);
+static_assert(sizeof_field(union gb_alpc_attr32, view) == 0x10);
+static_assert(sizeof_field(union gb_alpc_attr32, context) == 0x14);
+static_assert(sizeof_field(union gb_alpc_attr32, direct) == 0x04);
+
+static u32 gb_alpc_attr_size(bool wow, u32 flag)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(gb_alpc_attr_layout); i++)
+		if (gb_alpc_attr_layout[i].flag == flag)
+			return wow ? gb_alpc_attr_layout[i].size32 : gb_alpc_attr_layout[i].size;
+	return 0;
+}
+
+/* Reads one attribute into its x64 structure. Nonzero on a fault. */
+static int gb_alpc_attr_in(bool from_kernel, bool wow, u32 flag, void *native, u64 ptr)
+{
+	union gb_alpc_attr32 n = { };
+
+	if (!wow)
+		return gb_alpc_copy_in(from_kernel, native, ptr, gb_alpc_attr_size(false, flag)) ? 1 : 0;
+	if (gb_alpc_copy_in(from_kernel, &n, ptr, gb_alpc_attr_size(true, flag)))
+		return 1;
+	switch (flag) {
+	case GB_ALPC_ATTR_SECURITY: /* a handle: -2 asks for an inline context */
+		*(struct gb_alpc_sec_attr_u *)native = (struct gb_alpc_sec_attr_u){
+			.flags = n.security.flags, .qos_ptr = n.security.qos_ptr,
+			.context_handle = (u64)(s64)(s32)n.security.context_handle,
+		};
+		return 0;
+	case GB_ALPC_ATTR_VIEW:
+		*(struct gb_alpc_view_attr_u *)native = (struct gb_alpc_view_attr_u){
+			.flags = n.view.flags, .section_handle = n.view.section_handle,
+			.view_base = n.view.view_base, .view_size = n.view.view_size,
+		};
+		return 0;
+	case GB_ALPC_ATTR_CONTEXT:
+		*(struct gb_alpc_ctx_attr_u *)native = (struct gb_alpc_ctx_attr_u){
+			.port_context = n.context.port_context,
+			.message_context = n.context.message_context,
+			.sequence = n.context.sequence, .message_id = n.context.message_id,
+			.callback_id = n.context.callback_id,
+		};
+		return 0;
+	case GB_ALPC_ATTR_HANDLE:
+		*(struct gb_alpc_handle_attr_u *)native = (struct gb_alpc_handle_attr_u){
+			.flags = n.handle.flags, .handle = n.handle.handle,
+			.object_type = n.handle.object_type,
+			.desired_access = n.handle.desired_access,
+		};
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+/* Writes one attribute from its x64 structure. Nonzero on a fault. */
+static int gb_alpc_attr_out(bool from_kernel, bool wow, u32 flag, u64 ptr, const void *native)
+{
+	union gb_alpc_attr32 n = { };
+
+	if (wow) {
+		switch (flag) {
+		case GB_ALPC_ATTR_VIEW: {
+			const struct gb_alpc_view_attr_u *v = native;
+
+			n.view.flags = v->flags;
+			n.view.section_handle = (u32)v->section_handle;
+			n.view.view_base = (u32)v->view_base;
+			n.view.view_size = (u32)v->view_size;
+			native = &n;
+			break;
+		}
+		case GB_ALPC_ATTR_CONTEXT: {
+			const struct gb_alpc_ctx_attr_u *c = native;
+
+			n.context.port_context = (u32)c->port_context;
+			n.context.message_context = (u32)c->message_context;
+			n.context.sequence = c->sequence;
+			n.context.message_id = c->message_id;
+			n.context.callback_id = c->callback_id;
+			native = &n;
+			break;
+		}
+		case GB_ALPC_ATTR_HANDLE: {
+			const struct gb_alpc_handle_attr_u *h = native;
+
+			n.handle.flags = h->flags;
+			n.handle.handle = (u32)h->handle;
+			n.handle.object_type = h->object_type;
+			n.handle.desired_access = h->desired_access;
+			native = &n;
+			break;
+		}
+		case GB_ALPC_ATTR_DIRECT:
+			n.direct.event_handle =
+				(u32)((const struct gb_alpc_direct_attr_u *)native)->event_handle;
+			native = &n;
+			break;
+		default: /* TOKEN and WORK_ON_BEHALF have one layout */
+			break;
+		}
+	}
+	return gb_alpc_copy_out(from_kernel, ptr, native, gb_alpc_attr_size(wow, flag)) ? 1 : 0;
+}
+
+static bool gb_alpc_attr_offset(bool wow, u32 allocated, u32 flag, u32 *out_off)
 {
 	u32 off = sizeof(struct gb_alpc_attr_hdr_u);
 	size_t i;
@@ -1329,7 +1450,7 @@ static bool gb_alpc_attr_offset(u32 allocated, u32 flag, u32 *out_off)
 			return true;
 		}
 		if (allocated & gb_alpc_attr_layout[i].flag)
-			off += gb_alpc_attr_layout[i].size;
+			off += wow ? gb_alpc_attr_layout[i].size32 : gb_alpc_attr_layout[i].size;
 	}
 	return false;
 }
@@ -1826,7 +1947,7 @@ static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alp
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port, struct gb_alpc_msg *m,
+static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, struct gb_alpc_port *port, struct gb_alpc_msg *m,
 				    u64 recv_msg_ptr, u64 buf_len_ptr, u64 recv_attr_ptr,
 				    size_t max_total)
 {
@@ -1880,7 +2001,7 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 			return STATUS_ACCESS_VIOLATION;
 		recv_alloc = hdr.allocated;
 
-		if (gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
+		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
 			struct gb_alpc_ctx_attr_u ctx;
 
 			memset(&ctx, 0, sizeof(ctx));
@@ -1889,13 +2010,13 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 			ctx.sequence = (u32)atomic_inc_return(&port->sequence);
 			ctx.message_id = m->msg_id;
 			ctx.callback_id = m->callback_id;
-			if (gb_alpc_copy_out(from_kernel, (recv_attr_ptr + off), &ctx, sizeof(ctx)))
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, recv_attr_ptr + off, &ctx))
 				goto fault;
 			valid |= GB_ALPC_ATTR_CONTEXT;
 		}
 
 		if (m->view_file && m->view_size > 0 &&
-		    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
+		    gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
 			struct gb_alpc_view_attr_u va = { };
 
 			st = gb_alpc_map_view(m->view_file, m->view_offset, m->view_size,
@@ -1904,13 +2025,13 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 				goto rollback;
 			va.view_base = view->base;
 			va.view_size = view->size;
-			if (gb_alpc_copy_out(from_kernel, recv_attr_ptr + off, &va, sizeof(va)))
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_VIEW, recv_attr_ptr + off, &va))
 				goto fault;
 			valid |= GB_ALPC_ATTR_VIEW;
 		}
 
 		if (m->handle_cnt > 0U &&
-		    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
+		    gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
 			struct gb_alpc_handle_attr_u ha = { };
 			bool is_k = gb_alpc_is_kptr(from_kernel, recv_attr_ptr);
 			u32 i;
@@ -1943,14 +2064,14 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 				ha.object_type = m->handles[0].obj_type;
 				ha.desired_access = m->handles[0].access;
 			}
-			if (gb_alpc_copy_out(from_kernel, recv_attr_ptr + off, &ha, sizeof(ha)))
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_HANDLE, recv_attr_ptr + off, &ha))
 				goto fault;
 			valid |= GB_ALPC_ATTR_HANDLE;
 		}
 
 		if (m->sender_token &&
 		    (m->msg_type & GB_LPC_TYPE_MASK) != GB_LPC_REPLY &&
-		    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_TOKEN, &off)) {
+		    gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_TOKEN, &off)) {
 			struct gb_alpc_token_attr_u ta = { };
 
 			(void)gb_se_query_token_id(m->sender_token, &ta.token_id);
@@ -1958,22 +2079,22 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, struct gb_alpc_port *port,
 			(void)gb_se_query_modified_id(m->sender_token, &ta.modified_id);
 			tok_id = ta.token_id;
 			tok_auth = ta.auth_id;
-			if (gb_alpc_copy_out(from_kernel, recv_attr_ptr + off, &ta, sizeof(ta)))
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_TOKEN, recv_attr_ptr + off, &ta))
 				goto fault;
 			valid |= GB_ALPC_ATTR_TOKEN;
 		}
 
-		if (gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_DIRECT, &off)) {
+		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_DIRECT, &off)) {
 			struct gb_alpc_direct_attr_u da = { };
 
-			if (gb_alpc_copy_out(from_kernel, recv_attr_ptr + off, &da, sizeof(da)))
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_DIRECT, recv_attr_ptr + off, &da))
 				goto fault;
 		}
 
-		if (gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_WORK_ON_BEHALF, &off)) {
+		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_WORK_ON_BEHALF, &off)) {
 			struct gb_alpc_wob_attr_u wob = { };
 
-			if (gb_alpc_copy_out(from_kernel, recv_attr_ptr + off, &wob, sizeof(wob)))
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_WORK_ON_BEHALF, recv_attr_ptr + off, &wob))
 				goto fault;
 		}
 
@@ -2278,7 +2399,7 @@ static void gb_alpc_apply_send_sec(struct gb_alpc_msg *msg,
 	msg->has_sec_ctx = true;
 }
 
-static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *port,
+static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, bool wow, struct gb_alpc_port *port,
 					u64 send_attr_ptr, u32 default_sec_level,
 					struct gb_alpc_send_attrs *out);
 
@@ -2464,6 +2585,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 {
 	u64 out_ptr = a[0];
 	u32 conn_flags = (u32)a[4];
+	const bool wow = conn_flags & GB_ALPC_MSGFLG_WOW64_CALL;
 	u64 conn_msg_ptr = a[6];
 	u64 buf_len_ptr = a[7];
 	u64 out_attr_ptr = a[8];
@@ -2511,7 +2633,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		timeout = &to_val;
 	}
 	if (out_attr_ptr) {
-		st = gb_alpc_read_send_attrs(from_kernel, NULL, out_attr_ptr, level, &out_sa);
+		st = gb_alpc_read_send_attrs(from_kernel, wow, NULL, out_attr_ptr, level, &out_sa);
 		if (!NT_SUCCESS(st))
 			return st;
 	}
@@ -2921,18 +3043,18 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 			st = STATUS_ACCESS_VIOLATION;
 			goto connect_attr_fail;
 		}
-		if (gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
+		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
 			struct gb_alpc_ctx_attr_u ctx = { };
 
 			ctx.message_context = out_sa.msg_ctx;
-			if (gb_alpc_copy_out(from_kernel, in_attr_ptr + off, &ctx, sizeof(ctx))) {
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, in_attr_ptr + off, &ctx)) {
 				st = STATUS_ACCESS_VIOLATION;
 				goto connect_attr_fail;
 			}
 			valid |= GB_ALPC_ATTR_CONTEXT;
 		}
 		if (conn->server_view_file && conn->server_view_size > 0 &&
-		    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
+		    gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
 			struct gb_alpc_view_attr_u va = { };
 
 			st = gb_alpc_map_view(conn->server_view_file, conn->server_view_off,
@@ -2943,14 +3065,14 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 				goto connect_attr_fail;
 			va.view_base = remote_view->base;
 			va.view_size = remote_view->size;
-			if (gb_alpc_copy_out(from_kernel, in_attr_ptr + off, &va, sizeof(va))) {
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_VIEW, in_attr_ptr + off, &va)) {
 				st = STATUS_ACCESS_VIOLATION;
 				goto connect_attr_fail;
 			}
 			valid |= GB_ALPC_ATTR_VIEW;
 		}
 		if (conn->server_handle_cnt > 0U &&
-		    gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
+		    gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
 			struct gb_alpc_handle_attr_u ha = { };
 			ULONG h_attrs = (gb_alpc_is_kptr(from_kernel, in_attr_ptr) ?
 					 GB_OBJ_KERNEL_HANDLE : 0U) |
@@ -2964,7 +3086,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 			ha.handle = (u64)(uintptr_t)dup_h;
 			ha.object_type = conn->server_handles[0].obj_type;
 			ha.desired_access = conn->server_handles[0].access;
-			if (gb_alpc_copy_out(from_kernel, in_attr_ptr + off, &ha, sizeof(ha))) {
+			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_HANDLE, in_attr_ptr + off, &ha)) {
 				st = STATUS_ACCESS_VIOLATION;
 				goto connect_attr_fail;
 			}
@@ -3593,7 +3715,8 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 		st = STATUS_ACCESS_VIOLATION;
 		goto refuse;
 	}
-	st = gb_alpc_read_send_attrs(from_kernel, listen_port, conn_attr_ptr,
+	st = gb_alpc_read_send_attrs(from_kernel, (u32)a[2] & GB_ALPC_MSGFLG_WOW64_CALL,
+				     listen_port, conn_attr_ptr,
 				     GB_SEC_ANONYMOUS, &sa);
 	if (!NT_SUCCESS(st))
 		goto refuse;
@@ -3767,7 +3890,7 @@ static bool gb_alpc_has_view(struct gb_alpc_port *port, struct gb_alpc_view *vie
 	       gb_alpc_same_port_group(port, view->owner.port);
 }
 
-static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *port,
+static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, bool wow, struct gb_alpc_port *port,
 					u64 send_attr_ptr, u32 default_sec_level,
 					struct gb_alpc_send_attrs *out)
 {
@@ -3782,14 +3905,14 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *p
 	if (hdr.valid & ~hdr.allocated)
 		return STATUS_INVALID_PARAMETER;
 	if ((hdr.valid & GB_ALPC_ATTR_SECURITY) &&
-		gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_SECURITY, &off)) {
+		gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_SECURITY, &off)) {
 		struct gb_alpc_sec_attr_u sa;
 		struct gb_alpc_sec_ctx *ctx;
 		bool found = false, dyn = false;
 		PVOID tok = NULL;
 		u32 lvl = GB_SEC_IMPERSONATION;
 
-		if (gb_alpc_copy_in(from_kernel, &sa, send_attr_ptr + off, sizeof(sa)))
+		if (gb_alpc_attr_in(from_kernel, wow, GB_ALPC_ATTR_SECURITY, &sa, send_attr_ptr + off))
 			return STATUS_ACCESS_VIOLATION;
 		if (sa.context_handle == (u64)(s64)-2) {
 			/*
@@ -3909,20 +4032,20 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *p
 		}
 	}
 	if ((hdr.valid & GB_ALPC_ATTR_CONTEXT) &&
-		gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
+		gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
 		struct gb_alpc_ctx_attr_u ctx;
 
-		if (gb_alpc_copy_in(from_kernel, &ctx, send_attr_ptr + off, sizeof(ctx))) {
+		if (gb_alpc_attr_in(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, &ctx, send_attr_ptr + off)) {
 			gb_alpc_send_attrs_put(out);
 			return STATUS_ACCESS_VIOLATION;
 		}
 		out->msg_ctx = ctx.message_context;
 	}
 	if ((hdr.valid & GB_ALPC_ATTR_HANDLE) &&
-		gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
+		gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
 		struct gb_alpc_handle_attr_u ha;
 
-		if (gb_alpc_copy_in(from_kernel, &ha, send_attr_ptr + off, sizeof(ha))) {
+		if (gb_alpc_attr_in(from_kernel, wow, GB_ALPC_ATTR_HANDLE, &ha, send_attr_ptr + off)) {
 			gb_alpc_send_attrs_put(out);
 			return STATUS_ACCESS_VIOLATION;
 		}
@@ -3993,7 +4116,7 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *p
 		}
 	}
 	if ((hdr.valid & GB_ALPC_ATTR_VIEW) &&
-		gb_alpc_attr_offset(hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
+		gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_VIEW, &off)) {
 		struct gb_alpc_view_attr_u va;
 		struct gb_alpc_view *v;
 		bool kernel = gb_alpc_is_kptr(from_kernel, send_attr_ptr);
@@ -4003,7 +4126,7 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, struct gb_alpc_port *p
 			gb_alpc_send_attrs_put(out);
 			return GB_STATUS_INVALID_VIEW_SIZE;
 		}
-		if (gb_alpc_copy_in(from_kernel, &va, send_attr_ptr + off, sizeof(va))) {
+		if (gb_alpc_attr_in(from_kernel, wow, GB_ALPC_ATTR_VIEW, &va, send_attr_ptr + off)) {
 			gb_alpc_send_attrs_put(out);
 			return STATUS_ACCESS_VIOLATION;
 		}
@@ -4151,6 +4274,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 {
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
 	u32 flags = (u32)a[1];
+	const bool wow = flags & GB_ALPC_MSGFLG_WOW64_CALL;
 	u64 send_msg_ptr = a[2];
 	u64 send_attr_ptr = a[3];
 	u64 recv_msg_ptr = a[4];
@@ -4211,7 +4335,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				return STATUS_ACCESS_VIOLATION;
 			}
 		}
-		st = gb_alpc_read_send_attrs(from_kernel, port, send_attr_ptr,
+		st = gb_alpc_read_send_attrs(from_kernel, wow, port, send_attr_ptr,
 					     (port->kind == GB_ALPC_CLIENT_COMM && port->conn) ?
 					     port->conn->client_impersonation_level :
 					     GB_SEC_ANONYMOUS, &sa);
@@ -4488,7 +4612,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				kfree(payload);
 				gb_alpc_send_attrs_put(&sa);
 				if (sync && recv_msg_ptr) {
-					st = gb_alpc_deliver_msg(from_kernel, port, krep, recv_msg_ptr,
+					st = gb_alpc_deliver_msg(from_kernel, wow, port, krep, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
 					gb_alpc_msg_free(krep);
@@ -4519,7 +4643,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 					krep->message_context = sa.msg_ctx;
 					krep->data = kzalloc(4, GFP_KERNEL);
 					krep->data_len = krep->data ? 4 : 0;
-					st = gb_alpc_deliver_msg(from_kernel, port, krep, recv_msg_ptr,
+					st = gb_alpc_deliver_msg(from_kernel, wow, port, krep, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
 					gb_alpc_msg_free(krep);
@@ -4687,7 +4811,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						gb_alpc_cancel_request(dst_inbox, new_id);
 					if (sw.reply) {
 						sw.reply->message_context = sa.msg_ctx;
-						st = gb_alpc_deliver_msg(from_kernel, port, sw.reply,
+						st = gb_alpc_deliver_msg(from_kernel, wow, port, sw.reply,
 									 recv_msg_ptr, buf_len_ptr,
 									 recv_attr_ptr, max_total);
 						gb_alpc_msg_free(sw.reply);
@@ -4740,7 +4864,7 @@ after_send:
 									     &need);
 
 				if (m) {
-					st = gb_alpc_deliver_msg(from_kernel, port, m, recv_msg_ptr,
+					st = gb_alpc_deliver_msg(from_kernel, wow, port, m, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
 					if (NT_SUCCESS(st) && port_ctx_out_ptr &&
@@ -4771,7 +4895,7 @@ after_send:
 
 			m = gb_alpc_pop_matching(port->inbox, only_conn, max_total, &need);
 			if (m) {
-				st = gb_alpc_deliver_msg(from_kernel, port, m, recv_msg_ptr, buf_len_ptr,
+				st = gb_alpc_deliver_msg(from_kernel, wow, port, m, recv_msg_ptr, buf_len_ptr,
 							 recv_attr_ptr, max_total);
 				if (NT_SUCCESS(st) && port_ctx_out_ptr &&
 				    gb_alpc_copy_out(from_kernel, port_ctx_out_ptr,
