@@ -307,6 +307,46 @@ static void test_open_and_query_type(void)
 	close_handle(tok);
 }
 
+static uint32_t token_u32(uint64_t tok, uint32_t info_class)
+{
+	uint32_t val = 0xFFFFFFFFU, ret = 0;
+	uint64_t a[5] = { tok, info_class, (uint64_t)(uintptr_t)&val, sizeof(val),
+			  (uint64_t)(uintptr_t)&ret };
+
+	return svc_call("NtQueryInformationToken", a, 5) == STATUS_SUCCESS ? val : 0xFFFFFFFFU;
+}
+
+/* A standard user's token is neither elevated nor split; winlogon relies on it. */
+static void test_elevation(void)
+{
+	uint64_t user = make_custom_token(TOKEN_PRIMARY, 0x5150, 0);
+	uint64_t admin = make_custom_token(TOKEN_PRIMARY, 0x5151, 1);
+	uint64_t linked = 0, a[5];
+	uint32_t ret = 0;
+	int32_t st;
+
+	CHECK(token_u32(user, 18) == 1 && token_u32(user, 20) == 0,
+	      "standard token: type %u elevated %u", token_u32(user, 18), token_u32(user, 20));
+	CHECK(token_u32(admin, 18) == 1 && token_u32(admin, 20) == 1,
+	      "token with SeDebugPrivilege: type %u elevated %u", token_u32(admin, 18),
+	      token_u32(admin, 20));
+	a[0] = user;
+	a[1] = 19; /* TokenLinkedToken */
+	a[2] = (uint64_t)(uintptr_t)&linked;
+	a[3] = sizeof(linked);
+	a[4] = (uint64_t)(uintptr_t)&ret;
+	st = svc_call("NtQueryInformationToken", a, 5);
+	CHECK(st == (int32_t)0xC000005F, "linked token of an unsplit token: 0x%x", st);
+
+	a[0] = admin;
+	a[2] = (uint64_t)(uintptr_t)&user;
+	st = svc_call("NtSetInformationToken", a, 4);
+	CHECK(st == STATUS_SUCCESS && token_u32(admin, 18) == 2 && token_u32(user, 18) == 3,
+	      "linked pair: 0x%x, types %u and %u", st, token_u32(admin, 18), token_u32(user, 18));
+	close_handle(user);
+	close_handle(admin);
+}
+
 static void test_impersonation_and_duplicate(void)
 {
 	uint64_t tok_prim = make_custom_token(TOKEN_PRIMARY, 0x99887766ULL, 1);
@@ -1977,6 +2017,7 @@ int main(void)
 	}
 
 	test_open_and_query_type();
+	test_elevation();
 	test_impersonation_and_duplicate();
 	test_privileges_groups_filter_compare();
 	test_access_check();

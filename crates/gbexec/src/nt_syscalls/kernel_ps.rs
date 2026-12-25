@@ -122,10 +122,38 @@ fn finish_thread(code: u32) -> ! {
     std::process::abort()
 }
 
+/// Logs that this process is about to end another one.
+fn log_ending_another(handle: u64, code: u32) {
+    const UNIQUE_PROCESS_ID: usize = 32; // PROCESS_BASIC_INFORMATION
+    let mut info = [0u8; 48];
+    let args = [
+        handle,
+        0, // ProcessBasicInformation
+        info.as_mut_ptr() as u64,
+        info.len() as u64,
+        0,
+    ];
+    let known = kernel_service("NtQueryInformationProcess")
+        .is_some_and(|id| runtime::kernel_service_reply(id, &args).nt_status == STATUS_SUCCESS);
+    let cid = u32::from_le_bytes(
+        info[UNIQUE_PROCESS_ID..UNIQUE_PROCESS_ID + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let target = match runtime::linux_pid_from_win(cid) {
+        Some(pid) if known => format!("{} ({pid})", runtime::program_name(pid)),
+        _ => "a process".to_string(),
+    };
+    runtime::log_process_event(&format!("ends {target} with 0x{code:08x}"));
+}
+
 fn terminate(name: &str, handle: u64, code: u32) -> i32 {
     let Some(id) = kernel_service(name) else {
         return STATUS_NOT_IMPLEMENTED;
     };
+    if name == "NtTerminateProcess" && handle != 0 && handle != CURRENT_PROCESS {
+        log_ending_another(handle, code);
+    }
     let mut request = [handle, u64::from(code)];
     // A NULL process call initiates user-mode rundown. A second call is needed
     // here only if a peer could not exit before the kernel's bounded wait.
@@ -139,6 +167,9 @@ fn terminate(name: &str, handle: u64, code: u32) -> i32 {
             Err(status) => return status,
             Ok(Disposition::Return) => return STATUS_SUCCESS,
             Ok(Disposition::Group(status)) => {
+                if status != 0 {
+                    runtime::log_process_event(&format!("ended with 0x{status:08x}"));
+                }
                 if super::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                     eprintln!(
                         "[gbexec-nt] NtTerminateProcess(pid={}, h={handle:#x}, code=0x{status:08x} ({status}))",

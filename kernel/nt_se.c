@@ -591,6 +591,55 @@ static NTSTATUS gb_se_alloc_token(struct gb_se_token **out)
 	return STATUS_SUCCESS;
 }
 
+/* TOKEN_ELEVATION_TYPE */
+#define GB_ELEVATION_DEFAULT 1U /* no linked token */
+#define GB_ELEVATION_FULL    2U
+#define GB_ELEVATION_LIMITED 3U
+
+/*
+ * Whether a new token is elevated: it is LocalSystem's, or it has one of the groups or
+ * privileges that User Account Control removes from an administrator's filtered token
+ * (Microsoft, "User Account Control architecture").
+ */
+static bool gb_se_grants_elevation(const struct gb_se_token *tok)
+{
+	static const u32 builtin[] = { 544, 547, 548, 549, 550, 551, 553, 554, 556, 569 };
+	static const u32 domain[] = { 512, 516, 517, 518, 519, 520 };
+	/* CreateToken, Tcb, TakeOwnership, LoadDriver, Backup, Restore, Debug, Impersonate, Relabel */
+	static const u64 privileges[] = { 2, 7, 9, 10, 17, 18, 20, 29, 32 };
+	u32 i, j;
+
+	if (gb_se_sid_equal_raw(&tok->user, gb_sid_local_system, sizeof(gb_sid_local_system)))
+		return true;
+	for (i = 0; i < tok->group_count; i++) {
+		const struct gb_se_group *g = &tok->groups[i];
+		const u32 *rids = NULL;
+		u32 count = 0, authority, rid;
+
+		if (!(g->attributes & GB_SE_GROUP_ENABLED) ||
+		    (g->attributes & GB_SE_GROUP_USE_FOR_DENY_ONLY) || g->sid.len < 16 ||
+		    g->sid.bytes[7] != 5) /* SECURITY_NT_AUTHORITY */
+			continue;
+		memcpy(&authority, g->sid.bytes + 8, sizeof(authority));
+		memcpy(&rid, g->sid.bytes + g->sid.len - sizeof(rid), sizeof(rid));
+		if (authority == 32 && g->sid.len == 16) { /* BUILTIN */
+			rids = builtin;
+			count = ARRAY_SIZE(builtin);
+		} else if (authority == 21) { /* an account domain */
+			rids = domain;
+			count = ARRAY_SIZE(domain);
+		}
+		for (j = 0; j < count; j++)
+			if (rids[j] == rid)
+				return true;
+	}
+	for (i = 0; i < tok->privilege_count; i++)
+		for (j = 0; j < ARRAY_SIZE(privileges); j++)
+			if (tok->privileges[i].luid == privileges[j])
+				return true;
+	return false;
+}
+
 static void gb_se_derive_integrity(struct gb_se_token *tok)
 {
 	u32 i;
@@ -3766,6 +3815,9 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	}
 
 	gb_se_derive_integrity(tok);
+	/* winlogon asks a split token for its other half, and fails the sign-in without one. */
+	tok->elevated = gb_se_grants_elevation(tok);
+	tok->elevation_type = GB_ELEVATION_DEFAULT;
 
 	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
 				 handle_attrs & GB_OBJ_INHERIT, &h);
@@ -5134,6 +5186,11 @@ NTSTATUS gb_svc_NtSetInformationToken(const u64 *a)
 		if (tok->linked_token)
 			gb_ob_dereference(tok->linked_token);
 		tok->linked_token = lt;
+		tok->elevation_type = !lt ? GB_ELEVATION_DEFAULT :
+				      tok->elevated ? GB_ELEVATION_FULL : GB_ELEVATION_LIMITED;
+		if (lt)
+			WRITE_ONCE(lt->elevation_type, READ_ONCE(lt->elevated) ? GB_ELEVATION_FULL :
+								  GB_ELEVATION_LIMITED);
 		tok->modified_id = gb_se_alloc_luid();
 		up_write(&tok->lock);
 		st = STATUS_SUCCESS;

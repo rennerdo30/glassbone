@@ -772,6 +772,25 @@ pub fn kernel_service_reply(id: u32, args: &[u64]) -> GbServiceCall {
     req
 }
 
+/// The Windows program of a process, from its Linux name (`unknown` when it is gone).
+pub fn program_name(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).map_or_else(
+        |_| "unknown".to_string(),
+        |name| name.trim_end().to_string(),
+    )
+}
+
+/// Logs a rare event of this process: failed starts, error exits, ending another process.
+pub fn log_process_event(event: &str) {
+    let pid = std::process::id();
+    let uptime = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
+    let seconds = uptime.split('.').next().unwrap_or("?");
+    eprintln!(
+        "[gbexec-proc] {seconds}s {} ({pid}) {event}",
+        program_name(pid)
+    );
+}
+
 /* ---- User APCs: the kernel owns the queues ---- */
 
 const STATUS_USER_APC: i32 = 0x0000_00C0;

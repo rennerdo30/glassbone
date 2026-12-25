@@ -611,8 +611,12 @@ impl Drop for PendingChild {
     }
 }
 
+/// Windows waits for a new process as long as it takes. This limit only ends the wait for a
+/// child that hangs; a busy machine can need well over 15 seconds to load one.
+const CHILD_START_LIMIT: Duration = Duration::from_secs(300);
+
 fn await_registration(child: &mut Child, thread: u64) -> Result<(), i32> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + CHILD_START_LIMIT;
     loop {
         if !matches!(child.try_wait(), Ok(None)) {
             return Err(INVALID_IMAGE);
@@ -626,6 +630,7 @@ fn await_registration(child: &mut Child, thread: u64) -> Result<(), i32> {
             return Ok(());
         }
         if Instant::now() >= deadline {
+            eprintln!("[gbexec-proc] child {} did not start", child.id());
             return Err(IO_TIMEOUT);
         }
         std::thread::sleep(Duration::from_millis(2));

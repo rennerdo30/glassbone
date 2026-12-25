@@ -652,12 +652,20 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 	return 0;
 }
 
+static void gb_ke_attach_common(PEPROCESS process, PKAPC_STATE apc_state);
+static void gb_ke_detach_common(PKAPC_STATE apc_state);
+
 static void gb_win_proc_exit(struct gb_win_proc *wp)
 {
 	struct gb_notify_snap snaps[32];
 	pid_t tgid = wp->tgid, ppid = wp->ppid;
+	KAPC_STATE attached;
 	size_t n_proc, i;
 
+	/* Windows calls the exit callbacks in the process that ends. dxgkrnl looks up its
+	 * own state of the current process there, and a system worker has none.
+	 */
+	gb_ke_attach_common(wp->process, &attached);
 	down_read(&gb_notify_exec_rwsem);
 	n_proc = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), true, false);
 	for (i = 0; i < n_proc; i++) {
@@ -677,6 +685,7 @@ static void gb_win_proc_exit(struct gb_win_proc *wp)
 		}
 	}
 	up_read(&gb_notify_exec_rwsem);
+	gb_ke_detach_common(&attached);
 	gb_win_proc_put(wp);
 }
 

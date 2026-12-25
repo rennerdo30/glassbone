@@ -12031,13 +12031,19 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             0xC000_0225u32 as i32 // STATUS_NOT_FOUND (no WDAC/AppLocker security policy configured)
         }
         "NtRaiseHardError" => {
-            // Never decode caller pointers into the host log. The kernel
+            // Only a number goes to the host log, never a caller's string. The kernel
             // validates the request and transmits it to the registered port.
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-nt] NtRaiseHardError(status={:#010x})",
+            let strings = args[2] as u32;
+            let reason = (args[1] as u32 > 0 && strings & 1 == 0)
+                .then(|| creation::read::<4>(args[3]).ok())
+                .flatten()
+                .map_or(String::new(), |v| {
+                    format!(", 0x{:08x}", u32::from_le_bytes(v))
+                });
+            crate::runtime::log_process_event(&format!(
+                "NtRaiseHardError(status={:#010x}{reason})",
                 args[0] as u32
-            );
+            ));
             crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
                 crate::runtime::kernel_service_call(id, args)
             })
