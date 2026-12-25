@@ -1645,7 +1645,93 @@ fn d3d11_blend_to_gl(b: u32) -> u32 {
         11 => GL_SRC_ALPHA_SATURATE,
         14 => GL_CONSTANT_COLOR,
         15 => GL_ONE_MINUS_CONSTANT_COLOR,
+        16 => GL_SRC1_COLOR,
+        17 => GL_ONE_MINUS_SRC1_COLOR,
+        18 => GL_SRC1_ALPHA,
+        19 => GL_ONE_MINUS_SRC1_ALPHA,
         _ => GL_ONE,
+    }
+}
+
+const GL_CONSTANT_ALPHA: u32 = 0x8003;
+const GL_ONE_MINUS_CONSTANT_ALPHA: u32 = 0x8004;
+const GL_SRC1_ALPHA: u32 = 0x8589;
+const GL_SRC1_COLOR: u32 = 0x88F9;
+const GL_ONE_MINUS_SRC1_COLOR: u32 = 0x88FA;
+const GL_ONE_MINUS_SRC1_ALPHA: u32 = 0x88FB;
+
+/// An alpha blend factor for a target whose alpha is stored in the red channel.
+fn d3d11_alpha_blend_to_gl_red(b: u32) -> u32 {
+    match d3d11_blend_to_gl(b) {
+        GL_DST_ALPHA => GL_DST_COLOR,
+        GL_ONE_MINUS_DST_ALPHA => GL_ONE_MINUS_DST_COLOR,
+        GL_CONSTANT_COLOR => GL_CONSTANT_ALPHA,
+        GL_ONE_MINUS_CONSTANT_COLOR => GL_ONE_MINUS_CONSTANT_ALPHA,
+        factor => factor,
+    }
+}
+
+/// What the bound state asks of a pixel shader's outputs beyond the shader itself.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+struct PixelOutputs {
+    /// Targets that keep only alpha (`DXGI_FORMAT_A8_UNORM`, a `GL_R8` texture), one bit each.
+    alpha_only: u8,
+    /// Output 1 is the second blend source of target 0 (D3D11_BLEND_SRC1_*).
+    dual_source: bool,
+}
+
+impl PixelOutputs {
+    const DXGI_FORMAT_A8_UNORM: u32 = 65;
+
+    fn bound(dev: &D3d11Device, blend: &BlendStateDesc) -> Self {
+        let alpha_only = (0..dev.num_rtvs.min(8))
+            .filter(|&slot| {
+                dev.rtvs.get(&dev.rtv_slots[slot]).is_some_and(|view| {
+                    let format = if view.format != 0 {
+                        view.format
+                    } else {
+                        dev.resources.get(&view.res_id).map_or(0, |r| r.format)
+                    };
+                    format == Self::DXGI_FORMAT_A8_UNORM
+                })
+            })
+            .fold(0, |mask, slot| mask | 1 << slot);
+        let rt0 = &blend.rts[0];
+        let dual_source = rt0.enable
+            && [rt0.src_color, rt0.dst_color, rt0.src_alpha, rt0.dst_alpha]
+                .iter()
+                .any(|factor| (16..=19).contains(factor));
+        Self {
+            alpha_only,
+            dual_source,
+        }
+    }
+
+    /// The pixel shader with its outputs routed as this state needs them.
+    fn apply(self, glsl: &str) -> String {
+        const MAIN: &str = "void main() {";
+        let mut src = glsl.to_string();
+        if self.dual_source {
+            src = src
+                .replace(
+                    "layout(location = 0) out vec4 o_rt0;",
+                    "layout(location = 0, index = 0) out vec4 o_rt0;",
+                )
+                .replace(
+                    "layout(location = 1) out vec4 o_rt1;",
+                    "layout(location = 0, index = 1) out vec4 o_rt1;",
+                );
+        }
+        let copies: String = (0..8)
+            .filter(|slot| self.alpha_only & 1 << slot != 0)
+            .filter(|slot| src.contains(&format!("out vec4 o_rt{slot};")))
+            .map(|slot| format!(" o_rt{slot} = vec4(o_rt{slot}.a);"))
+            .collect();
+        if !copies.is_empty() && src.contains(MAIN) {
+            src = src.replacen(MAIN, "void gb_shader_main() {", 1);
+            src.push_str(&format!("\n{MAIN} gb_shader_main();{copies} }}\n"));
+        }
+        src
     }
 }
 
@@ -1951,7 +2037,7 @@ struct D3d11Device {
     samplers: HashMap<u64, u32>,
     shaders: HashMap<u64, D3d11Shader>,
     queries: HashMap<u64, D3d11Query>,
-    programs: HashMap<(u64, u64), Option<u32>>,
+    programs: HashMap<(u64, u64, PixelOutputs), Option<u32>>,
     start_time: Instant,
     active_occlusion_query: u64,
     predication_skip: bool,
@@ -3256,13 +3342,30 @@ fn prepare_draw_pipeline(gl: &Gl11Backend, dev: &mut D3d11Device) -> Option<u32>
         }
     }
 
+    // A8 targets store alpha in red: blend and mask red as D3D11 does alpha.
+    let outputs = PixelOutputs::bound(dev, &blend);
+    for slot in (0..8usize).filter(|slot| outputs.alpha_only & 1 << slot != 0) {
+        let rt = blend.rts[if blend.independent_blend { slot } else { 0 }];
+        let idx = slot as u32;
+        unsafe {
+            if rt.enable {
+                let src = d3d11_alpha_blend_to_gl_red(rt.src_alpha);
+                let dst = d3d11_alpha_blend_to_gl_red(rt.dst_alpha);
+                let op = d3d11_blend_op_to_gl(rt.op_alpha);
+                (gl.blend_func_sep_i)(idx, src, dst, src, dst);
+                (gl.blend_eq_sep_i)(idx, op, op);
+            }
+            (gl.color_mask_i)(idx, u8::from((rt.write_mask & 8) != 0), 0, 0, 0);
+        }
+    }
+
     // Link or fetch cached (VS, PS) GL program
-    let key = (dev.vs_id, dev.ps_id);
+    let key = (dev.vs_id, dev.ps_id, outputs);
     if !dev.programs.contains_key(&key) {
         let vs_src = dev.shaders.get(&dev.vs_id).map(|s| s.compiled.glsl.clone());
         let ps_src = dev.shaders.get(&dev.ps_id).map(|s| s.compiled.glsl.clone());
         let linked = match (vs_src, ps_src) {
-            (Some(v), Some(p)) => match gl.link_graphics_program(&v, &p) {
+            (Some(v), Some(p)) => match gl.link_graphics_program(&v, &outputs.apply(&p)) {
                 Ok(prog) => Some(prog),
                 Err(e) => {
                     eprintln!(
@@ -6359,7 +6462,7 @@ unsafe extern "win64" fn ddi_destroy_shader(hdev: *mut c_void, hshader: *mut c_v
             {
                 to_del.push(sh.compute_prog);
             }
-            dev.programs.retain(|&(v, p), prog| {
+            dev.programs.retain(|&(v, p, _), prog| {
                 if v == id || p == id {
                     if let Some(pr) = *prog {
                         to_del.push(pr);
@@ -7020,6 +7123,11 @@ unsafe fn clear_rtv_impl(
                 res.format
             };
             let fi = dxgi_format_to_gl(eff_fmt, res.bind_flags);
+            let rgba = if eff_fmt == PixelOutputs::DXGI_FORMAT_A8_UNORM {
+                [rgba[3]; 4]
+            } else {
+                rgba
+            };
             let att = GL_COLOR_ATTACHMENT0;
             let max_slices = if res.gl_target == GL_TEXTURE_3D {
                 (res.depth >> view.mip_slice).max(1)
@@ -11536,6 +11644,34 @@ mod presentation_tests {
             Err(E_INVALIDARG)
         );
         assert!(CALLS.with(|c| c.borrow().is_empty()));
+    }
+
+    #[test]
+    fn text_targets_and_text_blending_route_the_shader_outputs() {
+        let src = "#version 430 core\nlayout(location = 0) out vec4 o_rt0;\n\
+                   layout(location = 1) out vec4 o_rt1;\nvoid main() {\n o_rt0 = vec4(0.5);\n}\n";
+        assert_eq!(PixelOutputs::default().apply(src), src);
+        let alpha = PixelOutputs {
+            alpha_only: 1,
+            ..Default::default()
+        }
+        .apply(src);
+        assert!(alpha.contains("void gb_shader_main() {"));
+        assert!(alpha.ends_with("void main() { gb_shader_main(); o_rt0 = vec4(o_rt0.a); }\n"));
+        let dual = PixelOutputs {
+            dual_source: true,
+            ..Default::default()
+        }
+        .apply(src);
+        assert!(dual.contains("layout(location = 0, index = 0) out vec4 o_rt0;"));
+        assert!(dual.contains("layout(location = 0, index = 1) out vec4 o_rt1;"));
+
+        // D3D11_BLEND_SRC1_COLOR and INV_SRC1_COLOR draw ClearType text.
+        assert_eq!(d3d11_blend_to_gl(16), GL_SRC1_COLOR);
+        assert_eq!(d3d11_blend_to_gl(17), GL_ONE_MINUS_SRC1_COLOR);
+        assert_eq!(d3d11_alpha_blend_to_gl_red(7), GL_DST_COLOR);
+        assert_eq!(d3d11_alpha_blend_to_gl_red(6), GL_ONE_MINUS_SRC_ALPHA);
+        assert_eq!(d3d11_alpha_blend_to_gl_red(14), GL_CONSTANT_ALPHA);
     }
 
     #[test]

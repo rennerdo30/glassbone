@@ -103,11 +103,23 @@ static inline void ke_list_add_tail(LIST_ENTRY *head, LIST_ENTRY *entry)
 	head->Blink = entry;
 }
 
+/*
+ * RemoveEntryList. The lists hang on dispatcher objects in driver memory. When a driver
+ * frees an object that still has a waiter, the neighbours belong to someone else by the
+ * time the wait ends: Windows stops with KERNEL_SECURITY_CHECK_FAILURE, here the foreign
+ * memory is left alone and the waiter is reported.
+ */
 static inline void ke_list_del(LIST_ENTRY *entry)
 {
 	if (entry->Flink && entry->Blink && entry->Flink != entry) {
-		entry->Blink->Flink = entry->Flink;
-		entry->Flink->Blink = entry->Blink;
+		if (likely(READ_ONCE(entry->Flink->Blink) == entry &&
+			   READ_ONCE(entry->Blink->Flink) == entry)) {
+			entry->Blink->Flink = entry->Flink;
+			entry->Flink->Blink = entry->Blink;
+		} else {
+			WARN_ONCE(1, "glassbone: %s (%d) was linked to a dispatcher object that is gone (%px)\n",
+				  current->comm, task_pid_nr(current), entry->Flink);
+		}
 	}
 	entry->Flink = entry;
 	entry->Blink = entry;
