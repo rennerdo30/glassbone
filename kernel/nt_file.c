@@ -91,6 +91,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_NO_MORE_ENTRIES     ((NTSTATUS)0x8000001AL)
 #define GB_STATUS_NOT_FOUND           ((NTSTATUS)0xC0000225L)
 #define GB_STATUS_INVALID_DEV_REQ     ((NTSTATUS)0xC0000010L)
+#define GB_STATUS_DISK_FULL           ((NTSTATUS)0xC000007FL)
 
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
@@ -4719,6 +4720,139 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	gb_file_write_iosb_user(iosb_ptr, st, nw > 0 ? (u64)nw : 0);
 	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, nw > 0 ? (u64)nw : 0);
 	gb_ob_dereference(obj);
+	return st;
+}
+
+#define GB_COPY_BUFFER_SIZE   SZ_64K
+#define GB_WRITE_TO_END       (-1LL) /* FILE_WRITE_TO_END_OF_FILE */
+#define GB_FILE_READ_DATA     0x0001U
+#define GB_FILE_WRITE_DATA    0x0002U
+#define GB_FILE_APPEND_DATA   0x0004U
+
+/* Copies up to `len` bytes between two files; ends early at the end of the source. */
+static NTSTATUS gb_file_copy_range(struct gb_file *src, struct gb_file *dst, u32 len,
+				   loff_t src_off, loff_t dst_off, u32 *copied)
+{
+	NTSTATUS st = STATUS_SUCCESS;
+	ssize_t nr = 0, nw = 0;
+	u8 *buf;
+
+	*copied = 0;
+	if (!len)
+		return STATUS_SUCCESS;
+	buf = kmalloc(min_t(u32, len, GB_COPY_BUFFER_SIZE), GFP_KERNEL);
+	if (!buf)
+		return STATUS_NO_MEMORY;
+
+	mutex_lock(&dst->io_lock);
+	if (dst_off == GB_WRITE_TO_END)
+		dst_off = i_size_read(file_inode(dst->filp));
+	while (*copied < len && !fatal_signal_pending(current)) {
+		loff_t from = src_off + *copied, to = dst_off + *copied;
+
+		nr = gb_file_kread_safe(src->filp, buf,
+					min_t(u32, len - *copied, GB_COPY_BUFFER_SIZE), &from);
+		if (nr <= 0)
+			break;
+		nw = gb_file_kwrite_safe(dst->filp, buf, (size_t)nr, &to);
+		if (nw != nr)
+			break;
+		*copied += (u32)nr;
+	}
+	if (*copied) {
+		dst->filp->f_pos = dst_off + *copied;
+		dst->fo.current_byte_offset = (s64)dst->filp->f_pos;
+	}
+	mutex_unlock(&dst->io_lock);
+	kfree(buf);
+
+	if (nr < 0)
+		st = (nr == -EACCES || nr == -EBADF) ? STATUS_ACCESS_DENIED : STATUS_UNSUCCESSFUL;
+	else if (nr > 0 && nw != nr)
+		st = (nw == -EACCES || nw == -EROFS || nw == -EBADF) ? STATUS_ACCESS_DENIED :
+		     (nw >= 0 || nw == -ENOSPC || nw == -EDQUOT) ? GB_STATUS_DISK_FULL :
+		     STATUS_UNSUCCESSFUL;
+	else if (!*copied)
+		st = GB_STATUS_END_OF_FILE;
+	if (NT_SUCCESS(st) || st == GB_STATUS_END_OF_FILE) {
+		mutex_lock(&src->io_lock);
+		src->filp->f_pos = src_off + *copied;
+		src->fo.current_byte_offset = (s64)src->filp->f_pos;
+		mutex_unlock(&src->io_lock);
+	}
+	return st;
+}
+
+/*
+ * NtCopyFileChunk(Source, Dest, Event, Iosb, Length, SourceOffset, DestOffset, SourceKey, DestKey,
+ *		   Flags)
+ * CopyFile's data path. As measured on Windows 11: both offsets are required, the destination may
+ * be "write to end", a refused request leaves the status block alone, and asynchronous files answer
+ * STATUS_PENDING with the outcome in the status block and the event.
+ */
+NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a)
+{
+	HANDLE ev_h = (HANDLE)(uintptr_t)a[2];
+	u64 iosb_ptr = a[3];
+	u32 len = (u32)a[4], copied = 0;
+	PVOID src_obj = NULL, dst_obj = NULL, ev_obj = NULL;
+	ACCESS_MASK src_access = 0, dst_access = 0;
+	struct gb_file *src, *dst;
+	s64 src_off, dst_off;
+	NTSTATUS st;
+
+	if ((u32)a[9])
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&src_off, (const void __user *)(uintptr_t)a[5], sizeof(src_off)) ||
+	    copy_from_user(&dst_off, (const void __user *)(uintptr_t)a[6], sizeof(dst_off)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &src_obj,
+				       &src_access);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[1], gb_io_file_object_type, &dst_obj,
+				       &dst_access);
+	if (!NT_SUCCESS(st))
+		goto out;
+	if (ev_h) {
+		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &ev_obj, NULL);
+		if (!NT_SUCCESS(st))
+			goto out;
+	}
+	src = src_obj;
+	dst = dst_obj;
+	if (!src->filp || !dst->filp) {
+		st = GB_STATUS_INVALID_DEV_REQ;
+		goto out;
+	}
+	/* The handles' rights decide; Linux may have opened a file for more than was granted. */
+	if (!(src_access & GB_FILE_READ_DATA) ||
+	    !(dst_access & (GB_FILE_WRITE_DATA | GB_FILE_APPEND_DATA)) ||
+	    !(src->filp->f_mode & FMODE_READ) || !(src->filp->f_mode & FMODE_CAN_READ) ||
+	    !(dst->filp->f_mode & FMODE_WRITE) || !(dst->filp->f_mode & FMODE_CAN_WRITE)) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	if (src_off < 0 || (dst_off < 0 && dst_off != GB_WRITE_TO_END) ||
+	    src_off > S64_MAX - len || dst_off > S64_MAX - len) {
+		st = STATUS_INVALID_PARAMETER;
+		goto out;
+	}
+
+	if (ev_obj)
+		gb_ke_unsignal_object((DISPATCHER_HEADER *)ev_obj);
+	st = gb_file_copy_range(src, dst, len, src_off, dst_off, &copied);
+	gb_file_write_iosb_user(iosb_ptr, st, NT_SUCCESS(st) ? copied : 0);
+	if (ev_obj)
+		gb_ke_signal_object((DISPATCHER_HEADER *)ev_obj);
+	if (!src->sync_io || !dst->sync_io)
+		st = STATUS_PENDING;
+out:
+	if (ev_obj)
+		gb_ob_dereference(ev_obj);
+	if (dst_obj)
+		gb_ob_dereference(dst_obj);
+	gb_ob_dereference(src_obj);
 	return st;
 }
 

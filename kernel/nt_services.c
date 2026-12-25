@@ -231,6 +231,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtOpenFile",                 gb_svc_NtOpenFile },
 	{ "NtReadFile",                 gb_svc_NtReadFile },
 	{ "NtWriteFile",                gb_svc_NtWriteFile },
+	{ "NtCopyFileChunk",            gb_svc_NtCopyFileChunk },
 	{ "NtQueryInformationFile",     gb_svc_NtQueryInformationFile },
 	{ "NtSetInformationFile",       gb_svc_NtSetInformationFile },
 	{ "NtFlushBuffersFile",         gb_svc_NtFlushBuffersFile },

@@ -60,6 +60,7 @@ NTSTATUS gb_svc_NtCreateFile(const u64 *a);
 NTSTATUS gb_svc_NtOpenFile(const u64 *a);
 NTSTATUS gb_svc_NtReadFile(const u64 *a);
 NTSTATUS gb_svc_NtWriteFile(const u64 *a);
+NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a);
 NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFile(const u64 *a);

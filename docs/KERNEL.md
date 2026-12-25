@@ -240,7 +240,7 @@ for csrss. The stages without that dependency go first:
   `\Device\HarddiskVolume1\Windows\` against the booted installation (`gb_cm_get_system_root`)
   with writable overlay directories (`Temp`, `System32\Microsoft\Protect`) and multi-page
   case-insensitive `iterate_dir` lookup. Exposes `NtCreateFile`, `NtOpenFile`, `NtReadFile`,
-  `NtWriteFile`, `NtQueryInformationFile`, `NtSetInformationFile` (including `vfs_truncate`
+  `NtWriteFile`, `NtCopyFileChunk`, `NtQueryInformationFile`, `NtSetInformationFile` (including `vfs_truncate`
   and K6b `FileCompletionInformation` IOCP posting), `NtFlushBuffersFile[Ex]`,
   `NtQueryDirectoryFile[Ex]`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and
   `NtDeleteFile`, and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/

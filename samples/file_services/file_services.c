@@ -232,6 +232,149 @@ static uint32_t cmapi_call(int32_t s_ioctl, uint64_t h, uint32_t code,
 	return svc_call(s_ioctl, a);
 }
 
+static uint64_t open_scratch(const char *dir, const char *leaf, uint32_t access, uint32_t options)
+{
+	char path[192];
+	uint16_t wide[192];
+	struct ustr us;
+	struct obj_attr oa;
+	struct iosb io = { 0, 0 };
+	uint64_t args[11] = { 0 }, h = 0;
+
+	snprintf(path, sizeof(path), "%s\\%s", dir, leaf);
+	make_ustr(&us, wide, path);
+	memset(&oa, 0, sizeof(oa));
+	oa.length = sizeof(oa);
+	oa.object_name = &us;
+	args[0] = (uintptr_t)&h;
+	args[1] = access;
+	args[2] = (uintptr_t)&oa;
+	args[3] = (uintptr_t)&io;
+	args[6] = 7; /* share everything */
+	args[7] = FILE_OPEN_IF;
+	args[8] = FILE_NON_DIRECTORY_FILE | options;
+	return svc_call(svc_lookup("NtCreateFile"), args) == STATUS_SUCCESS ? h : 0;
+}
+
+#define COPY_SIZE    200000U /* more than one internal buffer */
+#define UNTOUCHED    0x5555U
+
+/* NtCopyFileChunk as measured on Windows 11 */
+static void test_copy_file_chunk(const char *dir)
+{
+	int32_t s_copy = svc_lookup("NtCopyFileChunk"), s_write = svc_lookup("NtWriteFile");
+	int32_t s_read = svc_lookup("NtReadFile"), s_event = svc_lookup("NtCreateEvent");
+	int32_t s_wait = svc_lookup("NtWaitForSingleObject");
+	uint8_t *data = malloc(COPY_SIZE), *back = calloc(1, COPY_SIZE);
+	uint64_t args[11] = { 0 }, src, dst, ro, ev = 0;
+	struct iosb io = { 0, 0 };
+	int64_t zero = 0, from = 0, to = 0;
+	uint32_t st, i;
+
+	check(s_copy >= 0, "NtCopyFileChunk is a kernel service");
+	if (s_copy < 0 || !data || !back)
+		goto out;
+	for (i = 0; i < COPY_SIZE; i++)
+		data[i] = (uint8_t)(i * 7 + (i >> 8));
+	src = open_scratch(dir, "copy_src.bin", FILE_ALL_ACCESS,
+			   FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE);
+	dst = open_scratch(dir, "copy_dst.bin", FILE_ALL_ACCESS,
+			   FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE);
+	check(src && dst, "scratch files for the copy open");
+	args[0] = src;
+	args[4] = (uintptr_t)&io;
+	args[5] = (uintptr_t)data;
+	args[6] = COPY_SIZE;
+	args[7] = (uintptr_t)&zero;
+	svc_call(s_write, args);
+
+	memset(args, 0, sizeof(args));
+	args[0] = src;
+	args[1] = dst;
+	args[3] = (uintptr_t)&io;
+	args[4] = COPY_SIZE * 2;
+	args[5] = (uintptr_t)&from;
+	args[6] = (uintptr_t)&to;
+	st = svc_call(s_copy, args);
+	check(st == STATUS_SUCCESS && (uint32_t)io.status == STATUS_SUCCESS && io.info == COPY_SIZE,
+	      "a copy ends at the end of the source and reports the bytes");
+	{
+		uint64_t rargs[11] = { dst, 0, 0, 0, (uintptr_t)&io, (uintptr_t)back, COPY_SIZE,
+				       (uintptr_t)&zero };
+
+		st = svc_call(s_read, rargs);
+		check(st == STATUS_SUCCESS && io.info == COPY_SIZE &&
+		      memcmp(data, back, COPY_SIZE) == 0, "the copy has the source's bytes");
+	}
+
+	from = COPY_SIZE;
+	st = svc_call(s_copy, args);
+	check(st == STATUS_END_OF_FILE && (uint32_t)io.status == STATUS_END_OF_FILE && !io.info,
+	      "a copy that starts at the end reports STATUS_END_OF_FILE");
+	from = 0;
+	to = -1;
+	args[4] = 50;
+	st = svc_call(s_copy, args);
+	check(st == STATUS_SUCCESS && io.info == 50, "destination offset -1 appends");
+	{
+		int64_t end = COPY_SIZE;
+		uint64_t rargs[11] = { dst, 0, 0, 0, (uintptr_t)&io, (uintptr_t)back, 100,
+				       (uintptr_t)&end };
+
+		st = svc_call(s_read, rargs);
+		check(st == STATUS_SUCCESS && io.info == 50 && memcmp(data, back, 50) == 0,
+		      "the appended bytes are at the end");
+	}
+
+	to = 0;
+	io.status = io.info = UNTOUCHED;
+	args[5] = 0;
+	check(svc_call(s_copy, args) == 0xC0000005U && io.status == UNTOUCHED,
+	      "a missing offset is STATUS_ACCESS_VIOLATION");
+	args[5] = (uintptr_t)&from;
+	from = -5;
+	check(svc_call(s_copy, args) == 0xC000000DU && io.status == UNTOUCHED,
+	      "a negative source offset is STATUS_INVALID_PARAMETER");
+	from = 0;
+	args[9] = 0x80;
+	check(svc_call(s_copy, args) == 0xC000000DU, "unknown flags are STATUS_INVALID_PARAMETER");
+	args[9] = 0;
+	ro = open_scratch(dir, "copy_src.bin", 0x00120089U /* FILE_GENERIC_READ */,
+			  FILE_SYNCHRONOUS_IO_NONALERT);
+	args[1] = ro;
+	check(ro && svc_call(s_copy, args) == 0xC0000022U && io.status == UNTOUCHED,
+	      "a read-only destination is STATUS_ACCESS_DENIED");
+	close_handle(ro);
+	args[1] = 0x7FFF0;
+	check(svc_call(s_copy, args) == 0xC0000008U, "a bad handle is STATUS_INVALID_HANDLE");
+
+	/* Asynchronous destination: pending, the outcome is in the status block and the event */
+	{
+		uint64_t eargs[11] = { (uintptr_t)&ev, 0x001F0003U };
+		uint64_t adst = open_scratch(dir, "copy_async.bin", FILE_ALL_ACCESS,
+					     FILE_DELETE_ON_CLOSE);
+
+		svc_call(s_event, eargs);
+		args[1] = adst;
+		args[2] = ev;
+		args[4] = 200;
+		st = svc_call(s_copy, args);
+		check(st == 0x00000103U && (uint32_t)io.status == STATUS_SUCCESS && io.info == 200,
+		      "an asynchronous copy is pending and completes");
+		memset(eargs, 0, sizeof(eargs));
+		eargs[0] = ev;
+		eargs[2] = (uintptr_t)&zero;
+		check(svc_call(s_wait, eargs) == STATUS_SUCCESS, "it signals its event");
+		close_handle(ev);
+		close_handle(adst);
+	}
+	close_handle(src);
+	close_handle(dst);
+out:
+	free(data);
+	free(back);
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -639,6 +782,8 @@ int main(void)
 		close_handle(afh);
 		close_handle(iocp_h);
 	}
+
+	test_copy_file_chunk(dir_nt);
 
 	/* 6. NtQueryDirectoryFile wildcard enumeration */
 	{
