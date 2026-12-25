@@ -15,6 +15,7 @@ mod nt_syscalls;
 mod regf;
 mod runtime;
 mod startup;
+mod user_apc;
 mod wddm_d3d11;
 mod wddm_d3d9;
 mod wow64_bridge;
@@ -1702,6 +1703,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                         }
                     }
                     uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
+                    user_apc::deliver(uc);
                     sud_set(SUD_BLOCK);
                     return;
                 }
@@ -1826,6 +1828,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                                 }
                             }
                             uc.uc_mcontext.gregs[REG_RAX] = w32_ret as i64;
+                            user_apc::deliver(uc);
                             sud_set(SUD_BLOCK);
                             return;
                         }
@@ -2006,6 +2009,10 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                     unsafe { ptr::copy_nonoverlapping(ctx.add(0x100), uc.uc_mcontext.fpregs, 512) };
                 }
             }
+            if user_apc::continue_tests_alert(nt_name, args[1]) {
+                runtime::test_alert();
+            }
+            user_apc::deliver(uc);
             sud_set(SUD_BLOCK);
             return;
         }
@@ -2299,6 +2306,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         );
     }
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
+    user_apc::deliver(uc);
     sud_set(SUD_BLOCK);
 }
 
@@ -3935,6 +3943,11 @@ fn main() -> ExitCode {
                 0,
             ) {
                 KI_USER_EXC_DISP_ADDR.store(ki_exc, Ordering::Release);
+            }
+            if let Some(ki_apc) =
+                find_export_in_loaded("ntdll.dll", ImportSymbol::Name("KiUserApcDispatcher"), 0)
+            {
+                user_apc::set_dispatcher(ki_apc);
             }
             if let Some(ki_cb) = find_export_in_loaded(
                 "ntdll.dll",

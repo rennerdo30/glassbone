@@ -345,6 +345,26 @@ struct gb_service_call {
 	__u32 service;
 	__s32 nt_status; /* out */
 	__u64 args[GB_SERVICE_MAX_ARGS];
+	__u32 user_apc;  /* out: a user APC is due before the thread returns to its program */
+	__u32 reserved;
+};
+
+/*
+ * User APCs. The kernel owns each thread's queue; a system call that reports
+ * `user_apc` has gbexec take the APC and enter ntdll!KiUserApcDispatcher.
+ */
+#define GB_USER_APC_TAKE        1U /* the next APC that is due: STATUS_USER_APC, or 0 when none is */
+#define GB_USER_APC_COMPLETE_IO 2U /* queue the completion routine of a request gbexec served */
+
+#define GB_USER_APC_TEST_ALERT  1U /* flags (out): test for the next APC when this one returns */
+
+struct gb_user_apc {
+	__u32 op;        /* in: GB_USER_APC_* */
+	__s32 nt_status; /* out */
+	__u32 thread_id; /* COMPLETE_IO: a thread of the calling process */
+	__u32 flags;     /* TAKE (out) */
+	__u64 routine;
+	__u64 args[3];   /* NormalContext, SystemArgument1, SystemArgument2 */
 };
 
 /*
@@ -369,6 +389,8 @@ struct gb_w32_syscall {
 	__u64 cb_token;                  /* out (CALLBACK): opaque token of suspended Ring-0 W32 frame */
 	__u32 cb_api_num;                /* out (CALLBACK): PEB->KernelCallbackTable index */
 	__u32 cb_in_len;                 /* out (CALLBACK): bytes written into cb_buf_ptr */
+	__u32 user_apc;                  /* out (DONE): as in gb_service_call */
+	__u32 reserved;
 };
 
 struct gb_w32_callback_return {
@@ -382,6 +404,8 @@ struct gb_w32_callback_return {
 	__u64 ret;                       /* out (DONE): final 64-bit RAX of the W32 syscall */
 	__u32 cb_api_num;                /* out (CALLBACK): next KernelCallbackTable index */
 	__u32 cb_in_len;                 /* out (CALLBACK): bytes written into cb_buf_ptr */
+	__u32 user_apc;                  /* out (DONE): as in gb_service_call */
+	__u32 reserved;
 };
 
 /*
@@ -478,5 +502,6 @@ struct gb_input_event {
 #define GLASSBONE_IOC_PRIVATE_VM          _IOW(GLASSBONE_IOC_MAGIC,  19, struct gb_private_vm)
 #define GLASSBONE_IOC_REGISTER_START      _IOW(GLASSBONE_IOC_MAGIC,  21, struct gb_register_start)
 #define GLASSBONE_IOC_WORKER_START        _IOWR(GLASSBONE_IOC_MAGIC, 20, struct gb_worker_start)
+#define GLASSBONE_IOC_USER_APC            _IOWR(GLASSBONE_IOC_MAGIC, 22, struct gb_user_apc)
 
 #endif /* _GLASSBONE_UAPI_H */

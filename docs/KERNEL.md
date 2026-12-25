@@ -113,9 +113,16 @@ for csrss. The stages without that dependency go first:
   `NtDelayExecution`), alongside `NtQueryObject` (`Basic`, `Name`, `Type`) in `nt_ob.c`.
 - `gbexec` routes unnamed dispatcher objects, operations on `GB_HANDLE_KIND_KERNEL` handles,
   and `NtDelayExecution` to `glassbone.ko` (`nt_syscalls/kernel_sync.rs`), restarting on
-  `STATUS_KERNEL_APC` while delivering pending user APCs. Named dispatcher objects under
+  `STATUS_KERNEL_APC`. Named dispatcher objects under
   gbexec's temporary namespace follow when the namespace directories switch to the kernel.
   `lsass.exe`, `services.exe`, and the `svchost` groups run on it.
+- User APCs: `nt_ke.c` owns each thread's queue (`NtQueueApcThread[Ex[2]]`, `NtTestAlert`, timer
+  APCs, file completion routines), for threads of any process. A queued APC ends alertable waits,
+  delays, completion port waits and win32k message waits with `STATUS_USER_APC`, before a ready
+  object or packet is looked at. Every call reports whether an APC is due; `gbexec` then takes it
+  (`GLASSBONE_IOC_USER_APC`) and enters the real `ntdll!KiUserApcDispatcher` (`user_apc.rs`), which
+  continues through `NtContinueEx` and so runs the next one. Special user APCs run at the next
+  return to user mode. `QUEUE_USER_APC_CALLBACK_DATA_CONTEXT` is refused.
 
 ### K3: processes and threads
 

@@ -12,9 +12,11 @@
 
 struct gb_service_lookup;
 struct gb_service_call;
+struct gb_user_apc;
 
 int gb_service_lookup_ioctl(struct gb_service_lookup *req);
 int gb_service_call_ioctl(struct gb_service_call *req);
+int gb_user_apc_ioctl(struct gb_user_apc *req);
 
 /* Object manager (nt_ob.c) */
 NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a);
@@ -32,6 +34,10 @@ NTSTATUS gb_svc_NtAllocateVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtDuplicateObject(const u64 *a);
 NTSTATUS gb_svc_NtSuspendThread(const u64 *a);
 NTSTATUS gb_svc_NtResumeThread(const u64 *a);
+NTSTATUS gb_svc_NtQueueApcThread(const u64 *a);
+NTSTATUS gb_svc_NtQueueApcThreadEx(const u64 *a);
+NTSTATUS gb_svc_NtQueueApcThreadEx2(const u64 *a);
+NTSTATUS gb_svc_NtTestAlert(const u64 *a);
 NTSTATUS gb_svc_NtRaiseHardError(const u64 *a);
 NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a);
 NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a);

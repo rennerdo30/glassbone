@@ -8,9 +8,7 @@
 //! directly to kernel `IoCompletion` ports, and enforcing real Ring-0 sender
 //! impersonation / sender process & thread open / SID queries.
 
-use super::{
-    STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, deliver_pending_user_apcs, kernel_sync,
-};
+use super::{STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, kernel_sync};
 use crate::runtime::{kernel_service, kernel_service_call};
 
 const STATUS_KERNEL_APC: i32 = 0x0000_0100;
@@ -32,7 +30,6 @@ pub fn send_wait_receive(args: &[u64; 11]) -> i32 {
             return STATUS_NOT_IMPLEMENTED;
         };
         if st == STATUS_KERNEL_APC {
-            let _ = deliver_pending_user_apcs();
             continue;
         }
         return st;
@@ -70,7 +67,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             loop {
                 let st = call_kernel(name, args)?;
                 if st == STATUS_KERNEL_APC {
-                    let _ = deliver_pending_user_apcs();
                     continue;
                 }
                 if trace_alpc_enabled() {
@@ -100,7 +96,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             loop {
                 let st = call_kernel(name, args)?;
                 if st == STATUS_KERNEL_APC {
-                    let _ = deliver_pending_user_apcs();
                     continue;
                 }
                 return Some(st);

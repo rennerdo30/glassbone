@@ -43,13 +43,24 @@ struct gb_ke_waiter;
 struct task_struct;
 struct gb_driver_activity;
 
+/* A user APC, in its thread's queue or (a timer's own) idle */
+struct gb_ke_user_apc {
+	struct list_head node;
+	u64              routine;
+	u64              context;  /* NormalContext, the routine's first argument */
+	u64              args[2];  /* SystemArgument1 and SystemArgument2 */
+	bool             special;  /* due at the next return to user mode, alertable or not */
+	bool             owned;    /* freed once it is delivered or dropped */
+};
+
 /* Per-thread dispatcher state (part of the thread object, nt_ps.c) */
 struct gb_ke_thread {
 	LIST_ENTRY           mutants;          /* KTHREAD.MutantListHead: owned mutants */
 	struct gb_ke_waiter *waiter;           /* the wait in progress, NULL when none */
 	struct task_struct  *iocp_wait_task;   /* task blocked in ZwRemoveIoCompletionEx */
 	struct list_head     io_apcs;          /* pending kernel I/O completion APCs */
-	bool                 io_apcs_closed;
+	struct list_head     user_apcs;        /* struct gb_ke_user_apc, the special ones first */
+	bool                 apcs_closed;      /* the thread ended: neither list takes more */
 	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
 };
 
@@ -109,6 +120,8 @@ void gb_ke_signal_object(DISPATCHER_HEADER *object);
 void gb_ke_unsignal_object(DISPATCHER_HEADER *object);
 /* Atomically updates SignalState and satisfies waits if > 0 without IOCP recursion. */
 void gb_ke_update_signal_state(DISPATCHER_HEADER *object, LONG state);
+/* Adds one signal to an object that waits like a semaphore. */
+void gb_ke_add_signal(DISPATCHER_HEADER *object);
 
 /* Whether an object is signaled for the calling thread (KeReadState*). */
 LONG gb_ke_read_state(DISPATCHER_HEADER *object);
@@ -128,8 +141,23 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 /* Waits for nothing but the timeout or an alert (KeDelayExecutionThread). */
 NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval);
 
-/* A user APC was queued for `thread`: an alertable user-mode wait ends with STATUS_USER_APC. */
-void gb_ke_user_apc_queued(PETHREAD thread);
+/*
+ * User APCs. An alertable user-mode wait ends with STATUS_USER_APC while one is
+ * queued, which makes it due: the thread takes it on its way back to user mode.
+ */
+/* Queues an APC that is not queued yet; false when it is, or when the thread ended. */
+bool gb_ke_insert_user_apc(PETHREAD thread, struct gb_ke_user_apc *apc, u64 arg1, u64 arg2);
+/* Takes a caller-owned APC (a timer's) out of the queue it may be in. */
+void gb_ke_remove_user_apc(struct gb_ke_user_apc *apc);
+NTSTATUS gb_ke_queue_user_apc(PETHREAD thread, u64 routine, u64 context, u64 arg1, u64 arg2,
+			      bool special);
+bool gb_ke_has_user_apcs(PETHREAD thread);
+/* Makes a queued APC of the calling thread due (KeTestAlertThread). */
+bool gb_ke_test_alert(void);
+/* Whether the calling thread has an APC to take before it returns to user mode. */
+bool gb_ke_user_apc_due(void);
+/* Removes that APC from the queue and copies it. */
+bool gb_ke_take_user_apc(struct gb_ke_user_apc *out);
 
 /* Kernel-mode I/O completion APCs (ZwReadFile PIO_APC_ROUTINE delivery). */
 void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,

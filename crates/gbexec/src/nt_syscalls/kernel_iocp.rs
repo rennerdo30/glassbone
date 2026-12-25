@@ -4,8 +4,7 @@
 //! Windows itself supplies the thread entry point and processes the work.
 
 use super::{
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED,
-    deliver_pending_user_apcs, kernel_sync,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, kernel_sync,
 };
 use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl, kernel_service, kernel_service_call};
 use glassbone_uapi::{
@@ -140,7 +139,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 if name == "NtWaitForWorkViaWorkerFactory" {
                     wait[4] = 0;
                 }
-                let _ = deliver_pending_user_apcs();
             }
         }
         _ => return None,

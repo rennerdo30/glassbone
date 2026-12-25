@@ -9,7 +9,7 @@
 
 use super::{
     ObjectAttributes, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
-    STATUS_TIMEOUT, STATUS_WAIT_0, deliver_pending_user_apcs, read_unicode_string,
+    STATUS_TIMEOUT, STATUS_WAIT_0, read_unicode_string,
 };
 use crate::runtime::{kernel_handle_kind, kernel_service, kernel_service_call};
 use glassbone_uapi::GB_HANDLE_KIND_KERNEL;
@@ -17,7 +17,6 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 const STATUS_ABANDONED_WAIT_0: i32 = 0x0000_0080;
-const STATUS_USER_APC: i32 = 0x0000_00C0;
 const STATUS_KERNEL_APC: i32 = 0x0000_0100;
 
 /// Whether the running kernel exposes the K2 dispatcher system services.
@@ -129,12 +128,8 @@ fn next_timeout_arg(
 }
 
 /// Runs `NtWaitForSingleObject` in `glassbone.ko`, restarting transparently on
-/// non-fatal Linux signals (`STATUS_KERNEL_APC`) and delivering pending user APCs.
+/// non-fatal Linux signals (`STATUS_KERNEL_APC`).
 pub fn wait_single(args: &[u64; 11]) -> i32 {
-    let alertable = (args[1] & 0xFF) != 0;
-    if alertable && deliver_pending_user_apcs() {
-        return STATUS_USER_APC;
-    }
     let orig_to = args[2];
     let rel_deadline = compute_relative_deadline(orig_to);
     let mut scratch: i64 = 0;
@@ -145,9 +140,6 @@ pub fn wait_single(args: &[u64; 11]) -> i32 {
         if st != STATUS_KERNEL_APC {
             return st;
         }
-        if alertable && deliver_pending_user_apcs() {
-            return STATUS_USER_APC;
-        }
         let Some(next_to) = next_timeout_arg(orig_to, rel_deadline, &mut scratch) else {
             return STATUS_TIMEOUT;
         };
@@ -157,10 +149,6 @@ pub fn wait_single(args: &[u64; 11]) -> i32 {
 
 /// Runs `NtWaitForMultipleObjects` in `glassbone.ko` when all handles belong to the kernel.
 pub fn wait_multiple(args: &[u64; 11]) -> i32 {
-    let alertable = (args[3] & 0xFF) != 0;
-    if alertable && deliver_pending_user_apcs() {
-        return STATUS_USER_APC;
-    }
     let orig_to = args[4];
     let rel_deadline = compute_relative_deadline(orig_to);
     let mut scratch: i64 = 0;
@@ -170,9 +158,6 @@ pub fn wait_multiple(args: &[u64; 11]) -> i32 {
         let st = call_raw("NtWaitForMultipleObjects", &cur_args);
         if st != STATUS_KERNEL_APC {
             return st;
-        }
-        if alertable && deliver_pending_user_apcs() {
-            return STATUS_USER_APC;
         }
         let Some(next_to) = next_timeout_arg(orig_to, rel_deadline, &mut scratch) else {
             return STATUS_TIMEOUT;
@@ -185,16 +170,12 @@ pub fn wait_multiple(args: &[u64; 11]) -> i32 {
 /// interrupted by a Linux signal (`STATUS_KERNEL_APC`), only the wait is retried
 /// so `SignalHandle` is never signaled twice.
 pub fn signal_and_wait(args: &[u64; 11]) -> i32 {
-    let alertable = (args[2] & 0xFF) != 0;
     let orig_to = args[3];
     let rel_deadline = compute_relative_deadline(orig_to);
 
     let st = call_raw("NtSignalAndWaitForSingleObject", args);
     if st != STATUS_KERNEL_APC {
         return st;
-    }
-    if alertable && deliver_pending_user_apcs() {
-        return STATUS_USER_APC;
     }
     let mut scratch: i64 = 0;
     let mut wait_args = [0u64; 11];
@@ -209,18 +190,11 @@ pub fn signal_and_wait(args: &[u64; 11]) -> i32 {
         if wst != STATUS_KERNEL_APC {
             return wst;
         }
-        if alertable && deliver_pending_user_apcs() {
-            return STATUS_USER_APC;
-        }
     }
 }
 
 /// Runs `NtDelayExecution` in `glassbone.ko`.
 pub fn delay_execution(args: &[u64; 11]) -> i32 {
-    let alertable = (args[0] & 0xFF) != 0;
-    if alertable && deliver_pending_user_apcs() {
-        return STATUS_USER_APC;
-    }
     let orig_to = args[1];
     let rel_deadline = compute_relative_deadline(orig_to);
     let mut scratch: i64 = 0;
@@ -229,13 +203,7 @@ pub fn delay_execution(args: &[u64; 11]) -> i32 {
     loop {
         let st = call_raw("NtDelayExecution", &cur_args);
         if st != STATUS_KERNEL_APC {
-            if alertable && deliver_pending_user_apcs() {
-                return STATUS_USER_APC;
-            }
             return st;
-        }
-        if alertable && deliver_pending_user_apcs() {
-            return STATUS_USER_APC;
         }
         let Some(next_to) = next_timeout_arg(orig_to, rel_deadline, &mut scratch) else {
             return STATUS_SUCCESS;

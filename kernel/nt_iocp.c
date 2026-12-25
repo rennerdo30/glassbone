@@ -576,6 +576,20 @@ void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr)
 	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
 }
 
+/* A packet that is armed, or that fired and still sits in its queue, is in use. */
+#define GB_STATUS_WAIT_PACKET_IN_USE ((NTSTATUS)0xC00000EFL) /* STATUS_INVALID_PARAMETER_1 */
+
+static bool gb_wait_pkt_in_use(struct gb_wait_pkt_obj *wp)
+{
+	unsigned long flags;
+	bool busy;
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	busy = wp->armed || wp->in_iocp_queue;
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+	return busy;
+}
+
 static bool gb_iocp_is_waitable_target(PVOID obj)
 {
 	POBJECT_TYPE t = gb_ob_type_of(obj);
@@ -596,7 +610,14 @@ static NTSTATUS gb_iocp_write_handle_user(u64 out_ptr, HANDLE h)
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
-static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout)
+/* Whether a wait on the port has something to return to its caller for. */
+static bool gb_iocp_wait_over(struct gb_iocp_obj *iocp, PETHREAD cur, bool alertable)
+{
+	return READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur) ||
+	       (alertable && gb_ke_has_user_apcs(cur)) || gb_iocp_kthread_stopping();
+}
+
+static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout, bool alertable)
 {
 	PETHREAD cur = gb_ps_current_thread();
 	ktime_t deadline = 0;
@@ -606,10 +627,7 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 		return -EINTR;
 	if (!nt_timeout) {
 		gb_ke_set_iocp_wait_task(cur, current);
-		rc = wait_event_interruptible(iocp->wq,
-					      READ_ONCE(iocp->depth) > 0 ||
-					      gb_ke_has_io_apcs(cur) ||
-					      gb_iocp_kthread_stopping());
+		rc = wait_event_interruptible(iocp->wq, gb_iocp_wait_over(iocp, cur, alertable));
 		gb_ke_set_iocp_wait_task(cur, NULL);
 		return gb_iocp_kthread_stopping() ? -EINTR : rc;
 	}
@@ -621,7 +639,7 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 
 		if (gb_iocp_kthread_stopping())
 			return -EINTR;
-		if (READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur))
+		if (gb_iocp_wait_over(iocp, cur, alertable))
 			return 0;
 		now = ktime_get();
 		if (ktime_compare(now, deadline) >= 0)
@@ -629,10 +647,7 @@ static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout
 		rem = ktime_sub(deadline, now);
 		gb_ke_set_iocp_wait_task(cur, current);
 		rc = wait_event_interruptible_hrtimeout(
-			iocp->wq,
-			READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur) ||
-			gb_iocp_kthread_stopping(),
-			rem);
+			iocp->wq, gb_iocp_wait_over(iocp, cur, alertable), rem);
 		gb_ke_set_iocp_wait_task(cur, NULL);
 		if (gb_iocp_kthread_stopping())
 			return -EINTR;
@@ -721,7 +736,7 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 		n = gb_iocp_pop_batch(iocp, entries, count);
 		if (n > 0)
 			break;
-		rc = gb_iocp_wait_for_data(iocp, timeout);
+		rc = gb_iocp_wait_for_data(iocp, timeout, false);
 		if (gb_iocp_kthread_stopping()) {
 			gb_ob_dereference(obj);
 			*removed_out = 0;
@@ -810,6 +825,12 @@ NTSTATUS gb_wait_pkt_associate_kernel(HANDLE pkt_h, HANDLE iocp_h, HANDLE target
 
 	wp = wp_obj;
 	iocp = iocp_obj;
+	if (gb_wait_pkt_in_use(wp)) {
+		gb_ob_dereference(target_obj);
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(wp_obj);
+		return GB_STATUS_WAIT_PACKET_IN_USE;
+	}
 	gb_wait_pkt_detach_refs(wp);
 
 	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
@@ -1024,7 +1045,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a)
 
 		if (gb_iocp_pop_batch(iocp, &entry, 1) == 1)
 			break;
-		rc = gb_iocp_wait_for_data(iocp, timeout);
+		rc = gb_iocp_wait_for_data(iocp, timeout, false);
 		if (rc == -ETIMEDOUT) {
 			gb_ob_dereference(obj);
 			return STATUS_TIMEOUT;
@@ -1098,6 +1119,13 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 	for (;;) {
 		int rc;
 
+		/* A user APC goes before the packets that are there. */
+		if (alertable && gb_ke_test_alert()) {
+			if (entries != stack_entries)
+				kfree(entries);
+			gb_ob_dereference(obj);
+			return STATUS_USER_APC;
+		}
 		if (gb_ke_drain_io_apcs()) {
 			n = gb_iocp_pop_batch(iocp, entries, count);
 			if (n > 0)
@@ -1106,7 +1134,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 		n = gb_iocp_pop_batch(iocp, entries, count);
 		if (n > 0)
 			break;
-		rc = gb_iocp_wait_for_data(iocp, timeout);
+		rc = gb_iocp_wait_for_data(iocp, timeout, alertable);
 		if (gb_ke_drain_io_apcs())
 			continue;
 		if (rc == -ETIMEDOUT) {
@@ -1123,9 +1151,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 			if (entries != stack_entries)
 				kfree(entries);
 			gb_ob_dereference(obj);
-			if (gb_iocp_kthread_stopping())
-				return STATUS_ALERTED;
-			return alertable ? STATUS_USER_APC : GB_STATUS_KERNEL_APC;
+			return gb_iocp_kthread_stopping() ? STATUS_ALERTED : GB_STATUS_KERNEL_APC;
 		}
 	}
 	gb_ob_dereference(obj);
@@ -1264,6 +1290,12 @@ NTSTATUS gb_svc_NtAssociateWaitCompletionPacket(const u64 *a)
 
 	wp = wp_obj;
 	iocp = iocp_obj;
+	if (gb_wait_pkt_in_use(wp)) {
+		gb_ob_dereference(target_obj);
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(wp_obj);
+		return GB_STATUS_WAIT_PACKET_IN_USE;
+	}
 
 	/* Clear any previous association cleanly before installing the new one. */
 	gb_wait_pkt_detach_refs(wp);

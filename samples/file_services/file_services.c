@@ -526,6 +526,59 @@ int main(void)
 		      "case-insensitive NtQueryFullAttributesFile reports size 13");
 	}
 
+	/* A directory of the system drive is the same one in every spelling. */
+	{
+		static const char *const names[] = {
+			"\\??\\C:\\Windows\\Temp\\GbCase_%d",
+			"\\??\\C:\\WINDOWS\\temp\\GBCASE_%d\\Inner",
+			"\\??\\C:\\Windows\\Temp\\GbCase_%d\\inner",
+		};
+		struct file_basic_info bi;
+		char nt[160];
+		uint16_t w[160];
+		struct ustr us;
+		int i;
+
+		for (i = 0; i < 2; i++) {
+			uint64_t h = 0;
+
+			snprintf(nt, sizeof(nt), names[i], (int)getpid());
+			make_ustr(&us, w, nt);
+			memset(&oa, 0, sizeof(oa));
+			oa.length = sizeof(oa);
+			oa.object_name = &us;
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&h;
+			args[1] = FILE_ALL_ACCESS;
+			args[2] = (uintptr_t)&oa;
+			args[3] = (uintptr_t)&io;
+			args[7] = FILE_CREATE;
+			args[8] = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+			st = svc_call(s_create, args);
+			check(st == STATUS_SUCCESS && h != 0, "directory on the system drive is created");
+			if (h)
+				close_handle(h);
+		}
+		for (i = 2; i >= 0; i--) {
+			snprintf(nt, sizeof(nt), names[i], (int)getpid());
+			make_ustr(&us, w, nt);
+			memset(&oa, 0, sizeof(oa));
+			oa.length = sizeof(oa);
+			oa.object_name = &us;
+			memset(args, 0, sizeof(args));
+			args[0] = (uintptr_t)&oa;
+			args[1] = (uintptr_t)&bi;
+			st = svc_call(s_qattr, args);
+			if (i == 1)
+				check(st == STATUS_OBJECT_NAME_NOT_FOUND,
+				      "a directory deleted in one spelling is gone in the other");
+			else
+				check(st == STATUS_SUCCESS && (bi.attrs & 0x10),
+				      "a directory created in one spelling is found in the other");
+			svc_call(s_del, args);
+		}
+	}
+
 	/* 5. Async File + K6b IoCompletion association */
 	if (s_ciocp >= 0 && s_riocp >= 0) {
 		uint64_t iocp_h = 0, afh = 0;

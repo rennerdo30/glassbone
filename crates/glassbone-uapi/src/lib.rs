@@ -245,7 +245,37 @@ pub struct GbServiceCall {
     pub service: u32,
     pub nt_status: i32,
     pub args: [u64; GB_SERVICE_MAX_ARGS],
+    /// Out: a user APC is due before the thread returns to its program.
+    pub user_apc: u32,
+    pub reserved: u32,
 }
+
+/// Take the next user APC that is due: `STATUS_USER_APC`, or 0 when none is.
+pub const GB_USER_APC_TAKE: u32 = 1;
+/// Queue the completion routine of a request gbexec served.
+pub const GB_USER_APC_COMPLETE_IO: u32 = 2;
+/// `GbUserApc::flags` (out): test for the next APC when this one returns.
+pub const GB_USER_APC_TEST_ALERT: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbUserApc {
+    pub op: u32,
+    pub nt_status: i32,
+    /// `GB_USER_APC_COMPLETE_IO`: a thread of the calling process.
+    pub thread_id: u32,
+    pub flags: u32,
+    pub routine: u64,
+    /// NormalContext, SystemArgument1, SystemArgument2
+    pub args: [u64; 3],
+}
+
+pub const GLASSBONE_IOC_USER_APC: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    22,
+    core::mem::size_of::<GbUserApc>(),
+);
 
 pub const GLASSBONE_IOC_SERVICE_LOOKUP: u64 = ioc(
     IOC_READ | IOC_WRITE,
@@ -276,6 +306,9 @@ pub struct GbW32Syscall {
     pub cb_token: u64,
     pub cb_api_num: u32,
     pub cb_in_len: u32,
+    /// Out (DONE): as in `GbServiceCall`.
+    pub user_apc: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -291,6 +324,9 @@ pub struct GbW32CallbackReturn {
     pub ret: u64,
     pub cb_api_num: u32,
     pub cb_in_len: u32,
+    /// Out (DONE): as in `GbServiceCall`.
+    pub user_apc: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -814,7 +850,9 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbHandleOp>(), 40);
         assert_eq!(core::mem::size_of::<GbChildInheritance>(), 24);
         assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
-        assert_eq!(core::mem::size_of::<GbServiceCall>(), 144);
+        assert_eq!(core::mem::size_of::<GbServiceCall>(), 152);
+        assert_eq!(core::mem::size_of::<GbUserApc>(), 48);
+        assert_eq!(GLASSBONE_IOC_USER_APC, 0xc0304716);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);
         assert_eq!(core::mem::size_of::<GbFbInfo>(), 40);
         assert_eq!(core::mem::size_of::<GbWmHeader>(), 256);

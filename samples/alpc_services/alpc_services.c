@@ -46,6 +46,7 @@
 #define STATUS_CANT_OPEN_ANONYMOUS  ((int32_t)0xC00000A6)
 #define STATUS_SERVER_SID_MISMATCH  ((int32_t)0xC00002A0)
 #define STATUS_TIMEOUT              ((int32_t)0x00000102)
+#define STATUS_UNSUCCESSFUL         ((int32_t)0xC0000001)
 #define PTR(p) ((uint64_t)(uintptr_t)(p))
 #define HANDLE_SENTINEL             0x3333333333333333ULL
 
@@ -513,6 +514,11 @@ static void *alpc_sid_srv_thread(void *arg)
 		st = svc_call11(s->s_swr, swa);
 		if (st == STATUS_TIMEOUT)
 			continue;
+		if (st == STATUS_UNSUCCESSFUL) {
+			/* The listener has a completion port, so a receive does not wait. */
+			usleep(1000);
+			continue;
+		}
 		if (st != STATUS_SUCCESS)
 			break;
 		{
@@ -731,8 +737,9 @@ static void test_alpc_server_sid(int32_t s_create, int32_t s_conn, int32_t s_con
 						    PTR(&io), PTR(&poll) };
 				uint64_t swa[11] = { listen_h, 0, 0, 0, PTR(rbuf),
 						     PTR(&rlen), 0, PTR(&poll) };
+				/* Windows: a port with a completion port only polls, and says so. */
 				int clean = (svc_call11(s_iocp_rm, ra) == STATUS_TIMEOUT &&
-					     svc_call11(s_swr, swa) == STATUS_TIMEOUT);
+					     svc_call11(s_swr, swa) == STATUS_UNSUCCESSFUL);
 
 				CHECK(clean,
 				      "zero stray IOCP completions or inbox messages on ALPC SID rejections");

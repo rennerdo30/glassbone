@@ -20,6 +20,9 @@ use glassbone_uapi::{
     GB_PRIVATE_PROTECT, GB_PRIVATE_RELEASE, GB_PRIVATE_RESERVE, GLASSBONE_IOC_PRIVATE_VM,
     GbPrivateVm,
 };
+use glassbone_uapi::{
+    GB_USER_APC_COMPLETE_IO, GB_USER_APC_TAKE, GLASSBONE_IOC_USER_APC, GbUserApc,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -572,11 +575,13 @@ pub fn invoke_kernel_w32_syscall(
         cb_token: 0,
         cb_api_num: 0,
         cb_in_len: 0,
+        ..Default::default()
     };
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_W32_SYSCALL, &mut req) };
     if rc != 0 {
         return None;
     }
+    note_user_apc(req.user_apc);
     if req.cb_state == GB_W32_STATUS_CALLBACK {
         Some(W32SyscallResult::Callback {
             token: req.cb_token,
@@ -612,11 +617,13 @@ pub fn invoke_kernel_w32_callback_return(
         ret: 0,
         cb_api_num: 0,
         cb_in_len: 0,
+        ..Default::default()
     };
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_W32_CALLBACK_RETURN, &mut req) };
     if rc != 0 {
         return None;
     }
+    note_user_apc(req.user_apc);
     if req.cb_state == GB_W32_STATUS_CALLBACK {
         Some(W32SyscallResult::Callback {
             token: cb_token,
@@ -759,8 +766,59 @@ pub fn kernel_service_reply(id: u32, args: &[u64]) -> GbServiceCall {
     let rc = unsafe { ioctl(fd, GLASSBONE_IOC_SERVICE_CALL, &mut req) };
     if rc != 0 {
         req.nt_status = STATUS_UNSUCCESSFUL;
+    } else {
+        note_user_apc(req.user_apc);
     }
     req
+}
+
+/* ---- User APCs: the kernel owns the queues ---- */
+
+const STATUS_USER_APC: i32 = 0x0000_00C0;
+
+thread_local! {
+    static USER_APC_DUE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn note_user_apc(due: u32) {
+    if due != 0 {
+        USER_APC_DUE.set(true);
+    }
+}
+
+/// Whether the kernel reported an APC to run before this system call returns.
+pub fn take_user_apc_due() -> bool {
+    USER_APC_DUE.replace(false)
+}
+
+/// Makes this thread's queued APCs due, as an alertable wait does. False when there is none.
+pub fn test_alert() -> bool {
+    kernel_service("NtTestAlert").is_some_and(|id| kernel_service_reply(id, &[]).user_apc != 0)
+}
+
+fn user_apc_operation(mut request: GbUserApc) -> Option<GbUserApc> {
+    let fd = GB_FD.load(Ordering::Acquire);
+    (fd >= 0 && unsafe { ioctl(fd, GLASSBONE_IOC_USER_APC, &mut request) } == 0).then_some(request)
+}
+
+/// Takes the APC that is due out of this thread's queue.
+pub fn take_user_apc() -> Option<GbUserApc> {
+    user_apc_operation(GbUserApc {
+        op: GB_USER_APC_TAKE,
+        ..Default::default()
+    })
+    .filter(|apc| apc.nt_status == STATUS_USER_APC)
+}
+
+/// Queues `PIO_APC_ROUTINE(context, iosb, 0)` for the thread that issued a request.
+pub fn complete_io_apc(thread_id: u32, routine: u64, context: u64, iosb: u64) {
+    let _ = user_apc_operation(GbUserApc {
+        op: GB_USER_APC_COMPLETE_IO,
+        thread_id,
+        routine,
+        args: [context, iosb, 0],
+        ..Default::default()
+    });
 }
 
 fn thread_operation(kind: u32, teb: u64) -> i32 {

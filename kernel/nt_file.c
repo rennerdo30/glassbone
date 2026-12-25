@@ -48,6 +48,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 				  u64 iosb_ptr);
 #include "nt_ob.h"
 #include "nt_ke.h"
+#include "nt_ps.h"
 #include "nt_iocp.h"
 #include "nt_exports.h"
 #include "nt_services.h"
@@ -556,12 +557,61 @@ static bool gb_file_is_writable_win_subpath(const char *sub)
 
 static DEFINE_MUTEX(gb_file_copyup_lock);
 
-static void gb_file_ensure_parent_dirs(const char *file_path)
+static bool gb_file_overlay_to_ro(const char *ov_path, char *out_ro, size_t out_sz);
+
+/*
+ * Spells the directories of an overlay path, in place, as they are on disk: in the overlay,
+ * else in the image. Windows ignores case; a second spelling would start a parallel
+ * directory whose files are not found under the first.
+ */
+static void gb_file_spell_parents(char *path)
+{
+	char *image = kmalloc(PATH_MAX, GFP_KERNEL);
+	char *image_dir = kmalloc(PATH_MAX, GFP_KERNEL);
+	char *match = kmalloc(NAME_MAX + 1, GFP_KERNEL);
+	char *start = path + 1, *end;
+	struct path known;
+
+	if (!image || !image_dir || !match || path[0] != '/')
+		goto out;
+	for (; (end = strchr(start, '/')) != NULL; start = end + 1) {
+		size_t len = end - start;
+		bool found;
+
+		*end = '\0';
+		if (!len || len > NAME_MAX) {
+			*end = '/';
+			continue;
+		}
+		if (kern_path(path, LOOKUP_FOLLOW, &known) == 0) {
+			path_put(&known);
+			*end = '/';
+			continue;
+		}
+		start[-1] = '\0';
+		found = gb_file_find_ci_entry(path, start, len, match, NAME_MAX + 1) ||
+			(gb_file_overlay_to_ro(path, image, PATH_MAX) &&
+			 gb_file_resolve_ci(image, image_dir, PATH_MAX, false) &&
+			 gb_file_find_ci_entry(image_dir, start, len, match, NAME_MAX + 1));
+		start[-1] = '/';
+		if (found && strlen(match) == len)
+			memcpy(start, match, len);
+		*end = '/';
+	}
+out:
+	kfree(image);
+	kfree(image_dir);
+	kfree(match);
+}
+
+/* Creates the directories above `file_path` and gives them their spelling on disk. */
+static void gb_file_ensure_parent_dirs(char *file_path)
 {
 	char *dup, *slash;
 
 	if (!file_path || !file_path[0])
 		return;
+	gb_file_spell_parents(file_path);
 	dup = kstrdup(file_path, GFP_KERNEL);
 	if (!dup)
 		return;
@@ -585,7 +635,7 @@ static bool gb_file_is_path_dir(const char *linux_path)
 	return is_dir;
 }
 
-static int gb_file_copy_up_if_needed(const char *src_path, const char *dst_path)
+static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
 {
 	struct file *src = NULL, *dst = NULL;
 	struct path existing;
@@ -616,10 +666,12 @@ static int gb_file_copy_up_if_needed(const char *src_path, const char *dst_path)
 
 		if (!S_ISREG(mode)) {
 			filp_close(src, NULL);
-			if (S_ISDIR(mode))
+			if (S_ISDIR(mode)) {
+				gb_file_ensure_parent_dirs(dst_path);
 				rc = gb_vfs_mkdir_p(dst_path);
-			else
+			} else {
 				rc = -EINVAL;
+			}
 			mutex_unlock(&gb_file_copyup_lock);
 			return rc;
 		}
@@ -726,8 +778,8 @@ static void gb_file_ensure_overlay_dir(const char *drive_c, const char *sub)
 	ov_dir = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!ov_dir)
 		return;
-	snprintf(ov_dir, PATH_MAX, "%s/Windows/%s", drive_c, matched);
-	(void)gb_vfs_mkdir_p(ov_dir);
+	snprintf(ov_dir, PATH_MAX, "%s/Windows/%s/", drive_c, matched);
+	gb_file_ensure_parent_dirs(ov_dir);
 	kfree(ov_dir);
 }
 
@@ -2932,8 +2984,11 @@ device_fail:
 			if (gb_vfs_mkdir_p(resolved) != 0) {
 				char *ov_dir = kmalloc(PATH_MAX, GFP_KERNEL);
 
-				if (ov_dir && gb_file_ro_to_overlay(resolved, ov_dir, PATH_MAX) &&
-				    gb_vfs_mkdir_p(ov_dir) == 0) {
+				if (ov_dir && gb_file_ro_to_overlay(resolved, ov_dir, PATH_MAX))
+					gb_file_ensure_parent_dirs(ov_dir);
+				else if (ov_dir)
+					ov_dir[0] = '\0';
+				if (ov_dir && ov_dir[0] && gb_vfs_mkdir_p(ov_dir) == 0) {
 					strscpy(resolved, ov_dir, PATH_MAX);
 					kfree(ov_dir);
 				} else {
@@ -4448,8 +4503,11 @@ NTSTATUS gb_svc_NtOpenFile(const u64 *a)
 	return gb_file_create_or_open_svc(a, false);
 }
 
-static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_ctx,
-				NTSTATUS st, u64 info)
+#define GB_FILE_FIRST_ERROR 0xC0000000U /* NT_ERROR: a request that fails at once has no APC */
+
+/* `apc_routine`: 0, or PIO_APC_ROUTINE(ApcContext, IoStatusBlock, 0) of the calling thread. */
+static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine, u64 apc_ctx,
+				u64 iosb_ptr, NTSTATUS st, u64 info)
 {
 	HANDLE clean_ev = (HANDLE)((uintptr_t)ev_h & ~(uintptr_t)1U);
 	bool skip_iocp = !!((uintptr_t)ev_h & 1U);
@@ -4466,6 +4524,9 @@ static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_ctx,
 	if (NT_SUCCESS(st) && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
 	    apc_ctx != 0 && !skip_iocp && !(f->completion_modes & 1U))
 		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, info);
+	if (apc_routine && st != STATUS_PENDING && (u32)st < GB_FILE_FIRST_ERROR)
+		gb_ke_queue_user_apc(gb_ps_current_thread(), apc_routine, apc_ctx, iosb_ptr, 0,
+				     false);
 }
 
 void gb_file_post_iocp(struct gb_file *f, u64 apc_ctx, NTSTATUS st, u64 info)
@@ -4510,7 +4571,7 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 
 		st = gb_condrv_read(f->condrv, buf_ptr, len, &got);
 		gb_file_write_iosb_user(iosb_ptr, st, got);
-		gb_file_complete_io(f, ev_h, apc_ctx, st, got);
+		gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, got);
 		gb_ob_dereference(obj);
 		return st;
 	}
@@ -4563,7 +4624,7 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 		st = STATUS_SUCCESS;
 
 	gb_file_write_iosb_user(iosb_ptr, st, nr > 0 ? (u64)nr : 0);
-	gb_file_complete_io(f, ev_h, apc_ctx, st, nr > 0 ? (u64)nr : 0);
+	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, nr > 0 ? (u64)nr : 0);
 	gb_ob_dereference(obj);
 	return st;
 }
@@ -4604,7 +4665,7 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 
 		st = gb_condrv_write(f->condrv, buf_ptr, len, &wrote);
 		gb_file_write_iosb_user(iosb_ptr, st, wrote);
-		gb_file_complete_io(f, ev_h, apc_ctx, st, wrote);
+		gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, wrote);
 		gb_ob_dereference(obj);
 		return st;
 	}
@@ -4656,7 +4717,7 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	else
 		st = (nw < 0) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
 	gb_file_write_iosb_user(iosb_ptr, st, nw > 0 ? (u64)nw : 0);
-	gb_file_complete_io(f, ev_h, apc_ctx, st, nw > 0 ? (u64)nw : 0);
+	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, nw > 0 ? (u64)nw : 0);
 	gb_ob_dereference(obj);
 	return st;
 }
@@ -4949,7 +5010,7 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 		st = STATUS_ACCESS_VIOLATION;
 	kvfree(kbuf);
 	gb_file_write_iosb_user(iosb_ptr, st, off);
-	gb_file_complete_io(f, ev_h, apc_ctx, st, off);
+	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, off);
 	gb_ob_dereference(obj);
 	return st;
 }
@@ -7186,7 +7247,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	}
 
 	gb_file_write_iosb_user(iosb_ptr, st, info);
-	gb_file_complete_io(f, ev_h, apc_ctx, st, info);
+	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, info);
 	gb_ob_dereference(obj);
 	return st;
 }

@@ -24,7 +24,7 @@ use glassbone_uapi::{
     NT_SSN_QUERY_PERFORMANCE_COUNTER, STATUS_INSUFFICIENT_RESOURCES, copy_str_to_fixed,
     fixed_bytes_to_str, gb_irp_pack_flags,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -709,6 +709,67 @@ pub fn find_image_for_addr(addr: u64) -> Option<(String, u64, u64)> {
     None
 }
 
+/// Names addresses for a crash report: `module+offset` for Windows images and Linux libraries.
+struct AddressNames {
+    /// Executable file mappings: start, end, file offset, file name.
+    linux: Vec<(u64, u64, u64, String)>,
+}
+
+impl AddressNames {
+    fn load() -> Self {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        Self {
+            linux: maps.lines().filter_map(Self::parse_mapping).collect(),
+        }
+    }
+
+    /// `start-end perms offset device inode path`
+    fn parse_mapping(line: &str) -> Option<(u64, u64, u64, String)> {
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let executable = fields.next()?.contains('x');
+        let offset = fields.next()?;
+        let path = fields.nth(2)?;
+        if !executable || !path.starts_with('/') {
+            return None;
+        }
+        let hex = |text| u64::from_str_radix(text, 16).ok();
+        let name = path.rsplit('/').next()?.to_string();
+        Some((hex(start)?, hex(end)?, hex(offset)?, name))
+    }
+
+    fn name(&self, address: u64) -> Option<String> {
+        if let Some((name, start, _)) = find_image_for_addr(address) {
+            return Some(format!("{name}+0x{:x}", address - start));
+        }
+        self.linux
+            .iter()
+            .find(|(start, end, ..)| (*start..*end).contains(&address))
+            .map(|(start, _, offset, name)| format!("{name}+0x{:x}", address - start + offset))
+    }
+
+    /// Return address candidates on the stack at `rsp` (a scan, so stale ones are included).
+    fn stack(&self, rsp: u64) -> Vec<String> {
+        const MAX_FRAMES: usize = 40;
+        const MAX_SLOTS: u64 = 1024;
+        const PAGE: u64 = 0x1000;
+        let mut names = Vec::new();
+        for address in (0..MAX_SLOTS).map(|slot| (rsp & !7) + slot * 8) {
+            if (address & (PAGE - 1) < 8 || address == rsp & !7)
+                && creation::read::<8>(address).is_err()
+            {
+                break;
+            }
+            let value = unsafe { ptr::read_volatile(address as *const u64) };
+            names.extend(self.name(value));
+            if names.len() == MAX_FRAMES {
+                break;
+            }
+        }
+        names
+    }
+}
+
 #[repr(C)]
 struct UnicodeString {
     length: u16,
@@ -1254,15 +1315,7 @@ fn complete_pending_fields(
     {
         post_iocp_and_wake(iocp, (key, apc_ctx, st_v, n));
     } else if apc_routine != 0 && caller_tid != 0 {
-        queue_user_apc(
-            caller_tid,
-            UserApc {
-                routine: apc_routine,
-                arg1: apc_ctx,
-                arg2: iosb_addr as u64,
-                arg3: 0,
-            },
-        );
+        crate::runtime::complete_io_apc(caller_tid, apc_routine, apc_ctx, iosb_addr as u64);
     }
 }
 
@@ -2037,14 +2090,6 @@ type ThreadSyncPair = (
     Arc<(Mutex<bool>, Condvar)>,
 );
 
-#[derive(Clone, Copy)]
-struct UserApc {
-    routine: u64,
-    arg1: u64,
-    arg2: u64,
-    arg3: u64,
-}
-
 #[inline]
 fn norm_nt_handle(h: u64) -> u64 {
     // Windows NT kernel ExMapHandleToPointer ignores the bottom 2 tag bits on all real
@@ -2108,7 +2153,6 @@ struct NtState {
     persisted_reg_pos: Option<(u64, u64, usize)>,
     reg_subkeys: HashMap<String, Vec<String>>,
     thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
-    thread_apcs: HashMap<u32, VecDeque<UserApc>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
     thread_wow64_ctx: HashMap<u32, Vec<u8>>,
@@ -2253,7 +2297,6 @@ impl NtState {
             persisted_reg_pos: None,
             reg_subkeys: HashMap::new(),
             thread_alerts: HashMap::new(),
-            thread_apcs: HashMap::new(),
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
             thread_wow64_ctx: HashMap::new(),
@@ -3802,15 +3845,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
                 post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
             } else if apc_routine != 0 {
                 let cur_tid = crate::runtime::current_win_tid();
-                queue_user_apc(
-                    cur_tid,
-                    UserApc {
-                        routine: apc_routine,
-                        arg1: apc_ctx,
-                        arg2: iosb as u64,
-                        arg3: 0,
-                    },
-                );
+                crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
             }
         }
         return st_v;
@@ -4028,15 +4063,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
                     post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
                 }
             } else if apc_routine != 0 && caller_tid != 0 {
-                queue_user_apc(
-                    caller_tid,
-                    UserApc {
-                        routine: apc_routine,
-                        arg1: apc_ctx,
-                        arg2: iosb as u64,
-                        arg3: 0,
-                    },
-                );
+                crate::runtime::complete_io_apc(caller_tid, apc_routine, apc_ctx, iosb as u64);
             }
         }
         return st_v;
@@ -4093,15 +4120,7 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     signal_nt_event_handle(ev_h);
     if (st_v >= 0 || st_v == STATUS_BUFFER_OVERFLOW) && apc_routine != 0 {
         let cur_tid = crate::runtime::current_win_tid();
-        queue_user_apc(
-            cur_tid,
-            UserApc {
-                routine: apc_routine,
-                arg1: apc_ctx,
-                arg2: iosb as u64,
-                arg3: 0,
-            },
-        );
+        crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
     }
     st_v
 }
@@ -4169,15 +4188,7 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
                 post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
             } else if apc_routine != 0 {
                 let cur_tid = crate::runtime::current_win_tid();
-                queue_user_apc(
-                    cur_tid,
-                    UserApc {
-                        routine: apc_routine,
-                        arg1: apc_ctx,
-                        arg2: iosb as u64,
-                        arg3: 0,
-                    },
-                );
+                crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
             }
         }
         return st_v;
@@ -4279,15 +4290,7 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
     } else if st_v >= 0 && apc_routine != 0 {
         let cur_tid = crate::runtime::current_win_tid();
-        queue_user_apc(
-            cur_tid,
-            UserApc {
-                routine: apc_routine,
-                arg1: apc_ctx,
-                arg2: iosb as u64,
-                arg3: 0,
-            },
-        );
+        crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
     }
     st_v
 }
@@ -7501,43 +7504,6 @@ fn shm_event_wait(shm_ptr: usize, manual: bool, deadline: Option<Instant>) -> i3
 
 const STATUS_USER_APC: i32 = 0x0000_00C0;
 
-fn queue_user_apc(tid: u32, apc: UserApc) {
-    if apc.routine == 0 {
-        return;
-    }
-    with_nt(|st| {
-        st.thread_apcs.entry(tid).or_default().push_back(apc);
-    });
-}
-
-fn has_pending_user_apcs() -> bool {
-    let tid = crate::runtime::current_win_tid();
-    with_nt(|st| st.thread_apcs.get(&tid).is_some_and(|q| !q.is_empty()))
-}
-
-fn deliver_pending_user_apcs() -> bool {
-    let tid = crate::runtime::current_win_tid();
-    let batch: Vec<UserApc> = with_nt(|st| {
-        st.thread_apcs
-            .get_mut(&tid)
-            .map(|q| q.drain(..).collect())
-            .unwrap_or_default()
-    });
-    if batch.is_empty() {
-        return false;
-    }
-    for apc in batch {
-        if apc.routine != 0 {
-            let f: extern "win64" fn(u64, u64, u64) =
-                unsafe { core::mem::transmute(apc.routine as usize) };
-            crate::runtime::sud_set(crate::runtime::SUD_BLOCK);
-            f(apc.arg1, apc.arg2, apc.arg3);
-            crate::runtime::sud_set(crate::runtime::SUD_ALLOW);
-        }
-    }
-    true
-}
-
 fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
     let h = args[0];
     let alertable = (args[1] & 0xFF) != 0;
@@ -7545,7 +7511,7 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
         return kernel_sync::wait_single(args);
     }
     ensure_remote_handle_imported(h);
-    if alertable && deliver_pending_user_apcs() {
+    if alertable && crate::runtime::test_alert() {
         return STATUS_USER_APC;
     }
     let timeout = read_timeout_ms(args[2]);
@@ -7647,9 +7613,7 @@ fn nt_wait_for_single_object(args: &[u64; 11]) -> i32 {
             let (lock, cvar) = &*ev.unwrap();
             let mut sig = lock.lock().unwrap();
             while !*sig {
-                if alertable && has_pending_user_apcs() {
-                    drop(sig);
-                    let _ = deliver_pending_user_apcs();
+                if alertable && crate::runtime::test_alert() {
                     return STATUS_USER_APC;
                 }
                 let slice = if let Some(dl) = deadline {
@@ -7747,9 +7711,6 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
     if count == 0 || handles_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if alertable && deliver_pending_user_apcs() {
-        return STATUS_USER_APC;
-    }
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
         let h = unsafe { *handles_ptr.add(i) };
@@ -7767,6 +7728,9 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
     let cur_tid = unsafe { syscall(SYS_GETTID) as u32 };
 
     loop {
+        if alertable && crate::runtime::test_alert() {
+            return STATUS_USER_APC;
+        }
         let mut all_ready = true;
         let mut first_ready: Option<usize> = None;
         let mut first_ev: Option<Arc<(Mutex<bool>, Condvar)>> = None;
@@ -9874,15 +9838,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 let flags = unsafe { *(er.add(4) as *const u32) };
                 let addr = unsafe { *(er.add(16) as *const u64) };
                 let nparams = unsafe { *(er.add(24) as *const u32) }.min(15) as usize;
-                let mod_str = find_image_for_addr(addr)
-                    .map(|(n, b, _)| format!("{n}+0x{:x}", addr - b))
-                    .unwrap_or_else(|| format!("0x{addr:x}"));
+                let names = AddressNames::load();
+                let mod_str = names.name(addr).unwrap_or_else(|| format!("0x{addr:x}"));
                 let fc = args[2] & 0xFF;
                 let _ = writeln!(
                     std::io::stderr(),
                     "[gbexec-nt] NtRaiseException(code=0x{code:08x}, flags=0x{flags:x}, first_chance={fc}, addr={mod_str})"
                 );
-                if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                // The process ends here: say what is needed to find the cause.
+                {
                     if nparams > 0 {
                         let _ = write!(std::io::stderr(), "[gbexec-nt]   exc_params:");
                         for i in 0..nparams {
@@ -9928,6 +9892,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                             r64(0xE8),
                             r64(0xF0),
                             r64(0xF8),
+                        );
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[gbexec-nt]   stack: {}",
+                            names.stack(r64(0x98)).join(" ")
                         );
                     }
                     if let Some((_, start, sz)) = find_image_for_addr(addr) {
@@ -11293,33 +11262,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtTestAlert" => {
-            let _ = deliver_pending_user_apcs();
+            crate::runtime::test_alert();
             STATUS_SUCCESS
         }
         "NtQueueApcThread" | "NtQueueApcThreadEx" | "NtQueueApcThreadEx2" => {
-            let h = args[0];
-            let (routine, a1, a2, a3) = match name {
-                "NtQueueApcThread" => (args[1], args[2], args[3], args[4]),
-                "NtQueueApcThreadEx" => (args[2], args[3], args[4], args[5]),
-                _ => (args[3], args[4], args[5], args[6]),
-            };
-            let target_tid = if h == u64::MAX - 1 || h == 0 {
-                crate::runtime::current_win_tid()
-            } else {
-                resolve_thread_handle_tid(h).map_or(0, |(tid, _)| tid)
-            };
-            if target_tid != 0 && routine != 0 {
-                queue_user_apc(
-                    target_tid,
-                    UserApc {
-                        routine,
-                        arg1: a1,
-                        arg2: a2,
-                        arg3: a3,
-                    },
-                );
-            }
-            STATUS_SUCCESS
+            crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            })
         }
         "NtSetInformationObject" if kernel_sync::routes(name, args) => {
             kernel_sync::call(name, args)
@@ -11473,19 +11422,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtDelayExecution" => {
-            let alertable = (args[0] & 0xFF) != 0;
-            if alertable && deliver_pending_user_apcs() {
-                STATUS_USER_APC
-            } else {
-                let st = invoke_kernel_nt_syscall(NT_SSN_DELAY_EXECUTION, *args);
-                if alertable && deliver_pending_user_apcs() {
-                    STATUS_USER_APC
-                } else {
-                    st
-                }
-            }
-        }
+        "NtDelayExecution" => invoke_kernel_nt_syscall(NT_SSN_DELAY_EXECUTION, *args),
         // Another process's token is not known here; its handle reports this process's.
         // Threads do not track impersonation yet: a thread token is the process token.
         "NtOpenProcessToken"

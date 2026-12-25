@@ -25,6 +25,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_scheduler.h"
 #include "nt_ob.h"
@@ -54,6 +55,7 @@
 #define GB_THREAD_ALL_ACCESS      0x001FFFFFU
 #define GB_THREAD_TERMINATE       0x00000001U
 #define GB_THREAD_SUSPEND_RESUME  0x00000002U
+#define GB_THREAD_SET_CONTEXT     0x00000010U
 #define GB_THREAD_SET_INFO        0x00000020U
 #define GB_THREAD_QUERY_INFO      0x00000040U
 #define GB_THREAD_SET_LIMITED     0x00000400U
@@ -2730,6 +2732,104 @@ NTSTATUS gb_svc_NtSuspendThread(const u64 *a)
 NTSTATUS gb_svc_NtResumeThread(const u64 *a)
 {
 	return gb_ps_change_suspension(a, false);
+}
+
+/* ---- User APCs ---- */
+
+/* NtQueueApcThreadEx: this in place of the handle of a reserve object */
+#define GB_APC_OPTION_SPECIAL 1ULL
+/* NtQueueApcThreadEx2: QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC */
+#define GB_APC_FLAG_SPECIAL   0x00000001U
+
+/* `apc`: the routine and its three arguments */
+static NTSTATUS gb_ps_queue_user_apc(u64 handle, const u64 *apc, bool special)
+{
+	PETHREAD thread;
+	ACCESS_MASK granted;
+	bool need_deref;
+	NTSTATUS st;
+
+	st = gb_ps_resolve_thread_handle((HANDLE)(uintptr_t)handle, &thread, &granted, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(granted & GB_THREAD_SET_CONTEXT))
+		st = STATUS_ACCESS_DENIED;
+	else if (apc[0])
+		st = gb_ke_queue_user_apc(thread, apc[0], apc[1], apc[2], apc[3], special);
+	if (need_deref)
+		gb_ob_dereference(thread);
+	return st;
+}
+
+/* NtQueueApcThread(HANDLE, PPS_APC_ROUTINE, PVOID, PVOID, PVOID) */
+NTSTATUS gb_svc_NtQueueApcThread(const u64 *a)
+{
+	return gb_ps_queue_user_apc(a[0], &a[1], false);
+}
+
+/* NtQueueApcThreadEx(HANDLE, HANDLE ReserveOrOption, PPS_APC_ROUTINE, PVOID, PVOID, PVOID) */
+NTSTATUS gb_svc_NtQueueApcThreadEx(const u64 *a)
+{
+	return gb_ps_queue_user_apc(a[0], &a[2], a[1] == GB_APC_OPTION_SPECIAL);
+}
+
+/* NtQueueApcThreadEx2(HANDLE, HANDLE Reserve, ULONG Flags, PPS_APC_ROUTINE, PVOID, PVOID, PVOID) */
+NTSTATUS gb_svc_NtQueueApcThreadEx2(const u64 *a)
+{
+	u32 flags = (u32)a[2];
+
+	/* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT is not implemented; callers check for it. */
+	if (flags & ~GB_APC_FLAG_SPECIAL)
+		return STATUS_INVALID_PARAMETER;
+	return gb_ps_queue_user_apc(a[0], &a[3], flags & GB_APC_FLAG_SPECIAL);
+}
+
+/* NtTestAlert(): the queued APCs run when the call returns */
+NTSTATUS gb_svc_NtTestAlert(const u64 *a)
+{
+	(void)a;
+	gb_ke_test_alert();
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_ps_complete_user_io(const struct gb_user_apc *req)
+{
+	PEPROCESS self = gb_ps_reference_process_of_task(current);
+	PETHREAD thread = gb_ps_lookup_thread((HANDLE)(uintptr_t)req->thread_id);
+	NTSTATUS st = STATUS_INVALID_PARAMETER;
+
+	if (self && thread && gb_ps_thread_process(thread) == self)
+		st = gb_ke_queue_user_apc(thread, req->routine, req->args[0], req->args[1],
+					  req->args[2], false);
+	if (thread)
+		gb_ps_dereference(thread);
+	if (self)
+		gb_ps_dereference(self);
+	return st;
+}
+
+int gb_user_apc_ioctl(struct gb_user_apc *req)
+{
+	struct gb_ke_user_apc apc;
+
+	switch (req->op) {
+	case GB_USER_APC_TAKE:
+		req->nt_status = STATUS_SUCCESS;
+		if (!gb_ke_take_user_apc(&apc))
+			return 0;
+		req->nt_status = STATUS_USER_APC;
+		req->flags = apc.special ? 0 : GB_USER_APC_TEST_ALERT;
+		req->routine = apc.routine;
+		req->args[0] = apc.context;
+		req->args[1] = apc.args[0];
+		req->args[2] = apc.args[1];
+		return 0;
+	case GB_USER_APC_COMPLETE_IO:
+		req->nt_status = gb_ps_complete_user_io(req);
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 /* ---- NtQueryInformationThread / NtSetInformationThread ---- */

@@ -8757,7 +8757,14 @@ struct PresentSurface {
     height: u32,
     handle: u32,
     shared: bool,
+    /// How the kernel allocation stores pixels, and its row pitch.
+    pixels: GlFormatInfo,
+    pitch: u32,
 }
+
+/// The format of the allocations a present makes itself (D3DDDIFMT_A8R8G8B8).
+const PRESENT_BGRA: GlFormatInfo =
+    GlFormatInfo::uncompressed(GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 4);
 
 impl PresentSurface {
     fn describe(dev: &D3d11Device, resource: u64, index: u32) -> Result<Self, i32> {
@@ -8768,14 +8775,33 @@ impl PresentSurface {
         if res.dim != 3 || info.is_depth || info.is_integer || info.is_compressed {
             return Err(E_NOTIMPL);
         }
+        let shared = res.hrt_res != 0 && res.km_resource != 0;
+        // CreateResource allocated a shared buffer in the resource's own format, and the
+        // compositor opens it as that.
+        let (pixels, pitch) = if shared && sr.km_alloc != 0 {
+            (info, res.km_pitch.max(sr.row_pitch))
+        } else {
+            (PRESENT_BGRA, sr.width * PRESENT_BGRA.bpp)
+        };
         Ok(Self {
             resource,
             index,
             width: sr.width,
             height: sr.height,
             handle: 0,
-            shared: res.hrt_res != 0 && res.km_resource != 0,
+            shared,
+            pixels,
+            pitch,
         })
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.width as usize * self.pixels.bpp as usize
+    }
+
+    /// 32-bit words of a frame in the readback buffer, whose rows are tightly packed.
+    fn frame_words(&self) -> usize {
+        (self.row_bytes() * self.height as usize).div_ceil(4)
     }
 
     fn swap_handle(&mut self, dev: &mut D3d11Device) {
@@ -8798,24 +8824,24 @@ impl PresentSurface {
         if res.sample_count != 1 {
             return Err(E_NOTIMPL);
         }
-        let npix = frame_bytes(self.width, self.height).ok_or(E_INVALIDARG)? as usize / 4;
-        if npix > pixels.len() {
+        let words = self.frame_words();
+        if words > pixels.len() {
             pixels
-                .try_reserve(npix - pixels.len())
+                .try_reserve(words - pixels.len())
                 .map_err(|_| E_FAIL)?;
         }
-        pixels.resize(npix, 0);
+        pixels.resize(words, 0);
         let _read = self.attach(gl, res, GL_READ_FRAMEBUFFER)?;
         // Our vertex shaders invert Y, so row zero already represents the top.
         unsafe {
-            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 1);
             (gl.read_pixels)(
                 0,
                 0,
                 self.width as i32,
                 self.height as i32,
-                GL_BGRA,
-                GL_UNSIGNED_BYTE,
+                self.pixels.format,
+                self.pixels.ty,
                 pixels.as_mut_ptr().cast(),
             );
             let err = (gl.get_error)();
@@ -8973,8 +8999,7 @@ impl KmPresentPlan {
 
     // Never invoke Linux syscalls here. Windows callbacks run with syscall dispatch enabled.
     unsafe fn submit(&mut self, dxgi_ctx: usize, pixels: &[u32]) -> Result<(), i32> {
-        let bytes = frame_bytes(self.src.width, self.src.height).ok_or(E_INVALIDARG)?;
-        if dxgi_ctx == 0 || core::mem::size_of_val(pixels) != bytes as usize {
+        if dxgi_ctx == 0 || pixels.len() != self.src.frame_words() {
             return Err(E_INVALIDARG);
         }
         let cb = self.cb;
@@ -9013,12 +9038,15 @@ impl KmPresentPlan {
         }
         let valid = mapping.h_allocation != 0 && !mapping.p_data.is_null();
         if valid {
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    pixels.as_ptr().cast::<u8>(),
-                    mapping.p_data,
-                    bytes as usize,
-                );
+            let (row, pitch) = (self.src.row_bytes(), self.src.pitch as usize);
+            for y in 0..self.src.height as usize {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        pixels.as_ptr().cast::<u8>().add(y * row),
+                        mapping.p_data.add(y * pitch),
+                        row,
+                    );
+                }
             }
         }
         let args = D3dddiCbUnlock {
@@ -10833,6 +10861,40 @@ mod presentation_tests {
                 Present(9, 2, 77, 123),
             ]
         );
+    }
+
+    #[test]
+    fn shared_buffers_are_written_in_their_own_format_and_never_beyond_it() {
+        // A 3x2 A8 swap chain buffer: 6 bytes. As BGRA the frame would be 24.
+        let t = RefCell::new(Trace {
+            data: [0xaa; 32],
+            ..Default::default()
+        });
+        let mut dev = device(&t);
+        let res = dev.resources.get_mut(&1).unwrap();
+        res.format = 65;
+        res.km_pitch = 3;
+        res.hrt_res = 0x10;
+        res.km_resource = 0x20;
+        res.subresources[0].row_pitch = 3;
+        res.subresources[0].km_alloc = 5;
+        let mut plan = detach(&mut dev, false);
+        let frame = [0x0403_0201_u32, 0xffff_0605];
+        assert_eq!(unsafe { plan.submit(123, &PIXELS) }, Err(E_INVALIDARG));
+        assert_eq!(unsafe { plan.submit(123, &frame) }, Ok(()));
+        plan.finish(&mut dev, S_OK);
+        unsafe { plan.release() };
+        assert_eq!(&t.borrow().data[1..7], &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&t.borrow().data[7..], &[0xaa; 25]);
+
+        // Rows of a buffer with padding keep its pitch.
+        t.borrow_mut().data = [0xaa; 32];
+        dev.resources.get_mut(&1).unwrap().km_pitch = 4;
+        let mut plan = detach(&mut dev, false);
+        assert_eq!(unsafe { plan.submit(123, &frame) }, Ok(()));
+        plan.finish(&mut dev, S_OK);
+        unsafe { plan.release() };
+        assert_eq!(&t.borrow().data[1..9], &[1, 2, 3, 0xaa, 4, 5, 6, 0xaa]);
     }
 
     #[test]

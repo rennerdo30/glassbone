@@ -94,6 +94,8 @@ struct gb_ke_timer_obj {
 	ktime_t        due_mono;
 	u32            period_ms;
 	bool           active;
+	PETHREAD       apc_thread; /* referenced: the thread that set the timer with an APC */
+	struct gb_ke_user_apc apc;
 };
 
 /* NT query information structs (exact x64 Windows layouts) */
@@ -122,6 +124,30 @@ struct gb_timer_basic_info {
 
 /* ---- Timer hrtimer callback & object lifecycle ---- */
 
+#define GB_KE_NT_EPOCH_TICKS 116444736000000000ULL /* 1601 to 1970 in 100 ns */
+
+/* The timer signaled: PTIMER_APC_ROUTINE(TimerContext, TimerLowValue, TimerHighValue) */
+static void ke_timer_queue_apc(struct gb_ke_timer_obj *t)
+{
+	u64 now = div_u64(ktime_get_real_ns(), 100U) + GB_KE_NT_EPOCH_TICKS;
+
+	/* An APC still queued from the last period stays as it is. */
+	if (t->apc_thread)
+		gb_ke_insert_user_apc(t->apc_thread, &t->apc, lower_32_bits(now),
+				      upper_32_bits(now));
+}
+
+/* Drops the APC of a timer that is no longer armed. */
+static void ke_timer_drop_apc(struct gb_ke_timer_obj *t)
+{
+	PETHREAD thread = t->apc_thread;
+
+	gb_ke_remove_user_apc(&t->apc);
+	t->apc_thread = NULL;
+	if (thread)
+		gb_ps_dereference(thread);
+}
+
 static enum hrtimer_restart ke_timer_hr_cb(struct hrtimer *hr)
 {
 	struct gb_ke_timer_obj *t = container_of(hr, struct gb_ke_timer_obj, hrtimer);
@@ -134,6 +160,7 @@ static enum hrtimer_restart ke_timer_hr_cb(struct hrtimer *hr)
 		return HRTIMER_NORESTART;
 	}
 	gb_ke_signal_object(&t->ktimer.Header);
+	ke_timer_queue_apc(t);
 	if (t->period_ms > 0) {
 		ktime_t period = ms_to_ktime(t->period_ms);
 
@@ -162,6 +189,7 @@ static void ke_timer_delete(PVOID object)
 	t->active = false;
 	spin_unlock_irqrestore(&t->lock, flags);
 	hrtimer_cancel(&t->hrtimer);
+	ke_timer_drop_apc(t);
 	mutex_destroy(&t->ctl_lock);
 }
 
@@ -669,6 +697,9 @@ static void ke_init_timer_body(PVOID body, const void *ctx)
 	t->due_mono = 0;
 	t->period_ms = 0;
 	t->active = false;
+	t->apc_thread = NULL;
+	memset(&t->apc, 0, sizeof(t->apc));
+	INIT_LIST_HEAD(&t->apc.node);
 }
 
 /* NtCreateTimer(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, TIMER_TYPE) */
@@ -787,8 +818,11 @@ NTSTATUS gb_svc_NtOpenTimer(const u64 *a)
 	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ke_timer_type, 0);
 }
 
-static bool ke_arm_timer(struct gb_ke_timer_obj *t, s64 due_nt, u32 period_ms)
+/* `apc_routine`: 0, or the routine the calling thread runs with `apc_context` on expiry. */
+static bool ke_arm_timer(struct gb_ke_timer_obj *t, s64 due_nt, u32 period_ms, u64 apc_routine,
+			 u64 apc_context)
 {
+	PETHREAD self = apc_routine ? gb_ps_current_thread() : NULL;
 	ktime_t deadline = 0;
 	unsigned long flags;
 	bool prev_state, future;
@@ -799,6 +833,12 @@ static bool ke_arm_timer(struct gb_ke_timer_obj *t, s64 due_nt, u32 period_ms)
 	t->active = false;
 	spin_unlock_irqrestore(&t->lock, flags);
 	hrtimer_cancel(&t->hrtimer);
+	ke_timer_drop_apc(t);
+	if (self && gb_ps_reference(self)) {
+		t->apc.routine = apc_routine;
+		t->apc.context = apc_context;
+		t->apc_thread = self;
+	}
 
 	future = gb_ke_compute_deadline(due_nt, &deadline);
 
@@ -811,6 +851,7 @@ static bool ke_arm_timer(struct gb_ke_timer_obj *t, s64 due_nt, u32 period_ms)
 	if (!future) {
 		/* Already due: signal immediately and arm periodic tick if requested */
 		gb_ke_signal_object(&t->ktimer.Header);
+		ke_timer_queue_apc(t);
 		if (period_ms > 0) {
 			ktime_t next = ktime_add_ms(ktime_get(), (u32)period_ms);
 
@@ -832,7 +873,8 @@ static bool ke_arm_timer(struct gb_ke_timer_obj *t, s64 due_nt, u32 period_ms)
 	return prev_state;
 }
 
-static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, bool *out_prev)
+static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, u64 apc_routine,
+				  u64 apc_context, bool *out_prev)
 {
 	PVOID obj;
 	NTSTATUS st;
@@ -843,7 +885,7 @@ static NTSTATUS ke_timer_set_impl(u64 handle_val, s64 due_nt, LONG period_ms, bo
 	st = ke_ref_typed(handle_val, gb_ke_timer_type, GB_TIMER_MODIFY_STATE, &obj);
 	if (st)
 		return st;
-	prev_state = ke_arm_timer(obj, due_nt, period_ms);
+	prev_state = ke_arm_timer(obj, due_nt, period_ms, apc_routine, apc_context);
 	gb_ob_dereference(obj);
 	if (out_prev)
 		*out_prev = prev_state;
@@ -863,7 +905,7 @@ NTSTATUS gb_svc_NtSetTimer(const u64 *a)
 
 	if (!a[1] || copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
 		return STATUS_ACCESS_VIOLATION;
-	st = ke_timer_set_impl(a[0], due_nt, period, &prev_state);
+	st = ke_timer_set_impl(a[0], due_nt, period, a[2], a[3], &prev_state);
 	if (st)
 		return st;
 	return ke_put_bool_opt(a[6], prev_state);
@@ -923,7 +965,7 @@ NTSTATUS gb_svc_NtSetTimer2(const u64 *a)
 		if (params.version || params.no_wake_tolerance < -1)
 			return STATUS_INVALID_PARAMETER_3;
 	}
-	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), period_ms, NULL);
+	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), period_ms, 0, 0, NULL);
 }
 
 /* NtCancelTimer(HANDLE TimerHandle, PBOOLEAN CurrentState) */
@@ -946,6 +988,7 @@ NTSTATUS gb_svc_NtCancelTimer(const u64 *a)
 	t->due_mono = 0;
 	spin_unlock_irqrestore(&t->lock, flags);
 	hrtimer_cancel(&t->hrtimer);
+	ke_timer_drop_apc(t);
 	cur_state = gb_ke_read_state(&t->ktimer.Header) != 0;
 	mutex_unlock(&t->ctl_lock);
 
@@ -973,7 +1016,7 @@ NTSTATUS gb_svc_NtSetIRTimer(const u64 *a)
 	}
 	if (copy_from_user(&due_nt, (const void __user *)(uintptr_t)a[1], sizeof(due_nt)))
 		return STATUS_ACCESS_VIOLATION;
-	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), 0, NULL);
+	return ke_timer_set_impl(a[0], ke_timer2_normalize_due(due_nt), 0, 0, 0, NULL);
 }
 
 NTSTATUS gb_ke_timer_create_kernel(PHANDLE out_handle, ACCESS_MASK access,
@@ -1032,7 +1075,7 @@ NTSTATUS gb_ke_timer_set_kernel(HANDLE handle, s64 due_nt, LONG period_ms,
 	st = gb_ob_reference_by_handle(handle, gb_ke_timer_type, &obj, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	was_signaled = ke_arm_timer(obj, due_nt, period_ms);
+	was_signaled = ke_arm_timer(obj, due_nt, period_ms, 0, 0);
 	gb_ob_dereference(obj);
 	if (prev_state)
 		*prev_state = was_signaled ? 1 : 0;
@@ -1058,6 +1101,7 @@ NTSTATUS gb_ke_timer_cancel_kernel(HANDLE handle, BOOLEAN *cur_state)
 	t->due_mono = 0;
 	spin_unlock_irqrestore(&t->lock, flags);
 	hrtimer_cancel(&t->hrtimer);
+	ke_timer_drop_apc(t);
 	was_signaled = gb_ke_read_state(&t->ktimer.Header) != 0;
 	mutex_unlock(&t->ctl_lock);
 

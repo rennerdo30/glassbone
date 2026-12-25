@@ -23,6 +23,7 @@
 #include "nt_child.h"
 #include "nt_se.h"
 #include "nt_ps.h"
+#include "nt_ke.h"
 #include "nt_services.h"
 #include "nt_section.h"
 #include "nt_cm.h"
@@ -566,9 +567,23 @@ static long gb_ioctl_service_call(unsigned long arg)
 	rc = gb_service_call_ioctl(&req);
 	if (rc)
 		return rc;
+	req.user_apc = gb_ke_user_apc_due();
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;
 	return 0;
+}
+
+static long gb_ioctl_user_apc(unsigned long arg)
+{
+	struct gb_user_apc req;
+	int rc;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	rc = gb_user_apc_ioctl(&req);
+	if (rc)
+		return rc;
+	return copy_to_user((void __user *)arg, &req, sizeof(req)) ? -EFAULT : 0;
 }
 
 static long gb_ioctl_w32_syscall(unsigned long arg)
@@ -581,6 +596,7 @@ static long gb_ioctl_w32_syscall(unsigned long arg)
 	rc = gb_w32_syscall_ioctl(&req);
 	if (rc)
 		return rc;
+	req.user_apc = gb_ke_user_apc_due();
 	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
 		if (req.cb_state == GB_W32_STATUS_CALLBACK)
 			gb_w32_callback_undelivered(req.cb_token);
@@ -599,6 +615,7 @@ static long gb_ioctl_w32_callback_return(unsigned long arg)
 	rc = gb_w32_callback_return_ioctl(&req);
 	if (rc)
 		return rc;
+	req.user_apc = gb_ke_user_apc_due();
 	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
 		if (req.cb_state == GB_W32_STATUS_CALLBACK)
 			gb_w32_callback_undelivered(req.cb_token);
@@ -675,6 +692,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_service_lookup(arg);
 	case GLASSBONE_IOC_SERVICE_CALL:
 		return gb_ioctl_service_call(arg);
+	case GLASSBONE_IOC_USER_APC:
+		return gb_ioctl_user_apc(arg);
 	case GLASSBONE_IOC_BOOT:
 		return gb_ioctl_boot(arg);
 	case GLASSBONE_IOC_W32_SYSCALL:
