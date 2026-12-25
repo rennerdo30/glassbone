@@ -193,6 +193,19 @@ pub(crate) fn init_inherited_handles() -> Result<(), i32> {
     Ok(())
 }
 
+fn is_console_pseudo(h: u64) -> bool {
+    [
+        NT_STDIN_HANDLE,
+        NT_STDOUT_HANDLE,
+        NT_STDERR_HANDLE,
+        glassbone_uapi::GB_STD_INPUT_HANDLE,
+        glassbone_uapi::GB_STD_OUTPUT_HANDLE,
+        glassbone_uapi::GB_STD_ERROR_HANDLE,
+    ]
+    .into_iter()
+    .any(|s| matches_std_handle(h, s))
+}
+
 fn spawn(
     cmd: &mut Command,
     token: u64,
@@ -202,24 +215,33 @@ fn spawn(
     parameters: Option<&[u8]>,
 ) -> Result<Child, i32> {
     let inherit = flags & 4 != 0 || !selected.is_empty();
+    // gbexec's console pseudo handles are not kernel-table entries. Every
+    // child resolves them itself, so they never enter the kernel's list. A
+    // list naming only those still inherits nothing else from the kernel.
+    let kernel_list: Vec<u64> = selected
+        .iter()
+        .copied()
+        .filter(|&h| !is_console_pseudo(h))
+        .collect();
+    let kernel_inherit = inherit && (selected.is_empty() || !kernel_list.is_empty());
     let prepare = || -> Result<File, i32> {
         let request = GbChildInheritance {
             token,
-            handles: if selected.is_empty() {
+            handles: if kernel_list.is_empty() {
                 0
             } else {
-                selected.as_ptr() as u64
+                kernel_list.as_ptr() as u64
             },
-            count: u32::try_from(selected.len()).map_err(|_| STATUS_INVALID_PARAMETER)?,
+            count: u32::try_from(kernel_list.len()).map_err(|_| STATUS_INVALID_PARAMETER)?,
             reserved: 0,
         };
         let mut op = GbHandleOp {
-            op: if inherit {
+            op: if kernel_inherit {
                 GB_HANDLE_OP_PREPARE_INHERIT
             } else {
                 GB_HANDLE_OP_PREPARE_CHILD
             },
-            handle: if inherit {
+            handle: if kernel_inherit {
                 &request as *const _ as u64
             } else {
                 token
@@ -429,12 +451,17 @@ fn read_environment(address: u64) -> Result<Option<Vec<u8>>, i32> {
     Err(STATUS_INVALID_PARAMETER)
 }
 
+/// `PsAttributeJobList`: the jobs a process joins before its first instruction.
+const PS_ATTRIBUTE_JOB_LIST: u64 = 19;
+const JOB_LIST_LIMIT: usize = 4096;
+
 #[derive(Default)]
 struct Attributes {
     image: String,
     token: u64,
     error_mode: Option<u32>,
     handles: Vec<u64>,
+    jobs: Vec<u64>,
     client: (u64, u64),
     image_info: (u64, u64),
 }
@@ -456,7 +483,7 @@ impl Attributes {
             let n = word(&slot, 8) as usize;
             let value = word(&slot, 16);
             let used = word(&slot, 24);
-            if matches!(id, 2 | 3 | 5 | 6 | 9 | 11) && !seen.insert(id) {
+            if matches!(id, 2 | 3 | 5 | 6 | 9 | 11 | PS_ATTRIBUTE_JOB_LIST) && !seen.insert(id) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             match id {
@@ -471,7 +498,15 @@ impl Attributes {
                     result.handles.resize(n / 8, 0);
                     transfer(value, result.handles.as_mut_ptr() as u64, n, false)?;
                 }
-                2 | 3 | 5 | 6 | 9 | 11 => return Err(STATUS_INVALID_PARAMETER),
+                PS_ATTRIBUTE_JOB_LIST
+                    if (8..=JOB_LIST_LIMIT).contains(&n) && n.is_multiple_of(8) =>
+                {
+                    result.jobs.resize(n / 8, 0);
+                    transfer(value, result.jobs.as_mut_ptr() as u64, n, false)?;
+                }
+                2 | 3 | 5 | 6 | 9 | 11 | PS_ATTRIBUTE_JOB_LIST => {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
                 _ => {}
             }
         }
@@ -665,7 +700,11 @@ fn process_manifest(process: u64, peb: u64) -> Option<(u64, u32)> {
         return None;
     }
     let mut nt = [0u8; 0xa0];
-    read_child(process, base.checked_add(u64::from(u32_at(&dos, 0x3c)))?, &mut nt)?;
+    read_child(
+        process,
+        base.checked_add(u64::from(u32_at(&dos, 0x3c)))?,
+        &mut nt,
+    )?;
     if &nt[..4] != b"PE\0\0" {
         return None;
     }
@@ -832,6 +871,13 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let thread = PendingHandle::open("NtOpenThread", &mut [0, 0x42, 0, cid_ptr])?;
     await_registration(pending.0.as_mut().unwrap(), thread.0)?;
     let process = PendingHandle::open("NtOpenProcess", &mut [0, 0x610, 0, cid_ptr])?;
+    if !attr.jobs.is_empty() {
+        // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        let member = PendingHandle::open("NtOpenProcess", &mut [0, 0x101, 0, cid_ptr])?;
+        for &job in &attr.jobs {
+            call("NtAssignProcessToJobObject", &[job, member.0])?;
+        }
+    }
     let mut basic = [0u64; 6];
     call(
         "NtQueryInformationProcess",
@@ -977,6 +1023,19 @@ mod tests {
             Err(STATUS_INVALID_PARAMETER)
         ));
         assert!(matches!(Attributes::capture(1), Err(ACCESS_VIOLATION)));
+    }
+
+    #[test]
+    fn job_list_is_captured() {
+        let jobs = [0x20u64, 0x24];
+        let attrs = [40u64, 0x20013, 16, jobs.as_ptr() as u64, 0];
+        let parsed = Attributes::capture(attrs.as_ptr() as u64).unwrap();
+        assert_eq!(parsed.jobs, jobs);
+        let odd = [40u64, 0x20013, 12, jobs.as_ptr() as u64, 0];
+        assert!(matches!(
+            Attributes::capture(odd.as_ptr() as u64),
+            Err(STATUS_INVALID_PARAMETER)
+        ));
     }
 
     #[test]

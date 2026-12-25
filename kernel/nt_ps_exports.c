@@ -383,15 +383,7 @@ static NTSTATUS NTAPI ps_PsTlsSetValue(ULONG index, PVOID value)
 	return gb_ps_tls_set(index, value);
 }
 
-/* ---- Object type of jobs ---- */
-
-struct gb_ps_object_type {
-	u32  magic;
-	char name[24];
-};
-
-static struct gb_ps_object_type gb_ps_job_type_obj = { 0x4A4F4220U, "Job" };
-static PVOID gb_ps_job_type = &gb_ps_job_type_obj;
+/* ---- Exports (PsJobType points at the real OB Job type in nt_ps.c) ---- */
 
 static const struct nt_export_entry gb_ps_exports[] = {
 	{ "PsGetCurrentThreadPreviousMode",     (void *)ps_PsGetCurrentThreadPreviousMode },

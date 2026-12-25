@@ -218,6 +218,8 @@ struct gb_ps_object {
 	PVOID               *tls;      /* threads: PsTls values, GB_PS_TLS_SLOTS entries */
 	void                *handle_table; /* processes: the object manager's table */
 	bool                 wnf_active; /* WNF names/subscriptions are not handles */
+	bool                 has_job; /* processes: assigned to at least one Job object */
+	struct list_head     job_links; /* processes: links into gb_ps_job.members */
 	u64                  etw_notification; /* processes: ETW notification event handle */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
@@ -256,6 +258,27 @@ POBJECT_TYPE gb_ps_process_type;
 POBJECT_TYPE gb_ps_thread_type;
 POBJECT_TYPE gb_ps_thread_state_change_type;
 POBJECT_TYPE gb_ps_process_state_change_type;
+POBJECT_TYPE gb_ps_job_type;
+
+static DEFINE_MUTEX(gb_ps_job_lock);
+
+struct gb_ps_job_link {
+	struct list_head     job_node;
+	struct list_head     proc_node;
+	struct gb_ps_job    *job;
+	struct gb_ps_object *proc;
+};
+
+#define GB_JOB_LIMIT_BREAKAWAY_OK        0x00000800U
+#define GB_JOB_LIMIT_SILENT_BREAKAWAY_OK 0x00001000U
+#define GB_JOB_LIMIT_KILL_ON_JOB_CLOSE   0x00002000U
+#define GB_JOB_LIMIT_FLAGS_OFFSET        0x10
+#define GB_JOB_MSG_ACTIVE_PROCESS_ZERO 4ULL
+#define GB_JOB_MSG_NEW_PROCESS         6ULL
+#define GB_JOB_MSG_EXIT_PROCESS        7ULL
+#define GB_JOB_MSG_ABNORMAL_EXIT       8ULL
+
+static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj);
 
 static gfp_t gb_ps_gfp(void)
 {
@@ -412,6 +435,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 	if (process) {
 		init_waitqueue_head(&obj->rundown_wait);
 		mutex_init(&obj->user_tls_lock);
+		INIT_LIST_HEAD(&obj->job_links);
 		obj->cookie = get_random_u32() | 1U;
 		obj->attrs.debug_flags = 1;
 		obj->attrs.priority_class = 2; /* PROCESS_PRIORITY_CLASS_NORMAL */
@@ -2418,6 +2442,8 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	}
 	if (READ_ONCE(obj->handle_table))
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
+	if (READ_ONCE(obj->has_job))
+		gb_ps_job_on_process_exit(obj);
 	gb_alpc_process_exit(obj->pid, obj->exec_id);
 	gb_power_process_exit(obj->pid, obj->exec_id);
 	if (READ_ONCE(obj->wnf_active))
@@ -2532,7 +2558,8 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 	hash_del_rcu(&obj->by_pid);
 	if (obj->is_process) {
 		gb_ps_mark_process_exited(obj);
-		if (READ_ONCE(obj->handle_table) || obj->exception_port || obj->wnf_active) {
+		if (READ_ONCE(obj->handle_table) || obj->exception_port ||
+		    obj->wnf_active || obj->has_job) {
 			/* Closing handles runs type procedures: in a worker, holding the object */
 			refcount_inc(&obj->refs);
 			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
@@ -3132,6 +3159,398 @@ static const struct gb_ob_native_procs gb_ps_state_change_procs = {
 	.delete_proc = gb_ps_state_change_delete,
 };
 
+/* ---- Kernel Job objects ---- */
+
+void gb_ps_job_init_body(PVOID body, const void *ctx)
+{
+	struct gb_ps_job *job = body;
+
+	(void)ctx;
+	job->header.Type = NotificationEvent;
+	job->header.Size = sizeof(DISPATCHER_HEADER) / sizeof(u32);
+	job->header.SignalState = 0;
+	job->header.WaitListHead.Flink = &job->header.WaitListHead;
+	job->header.WaitListHead.Blink = &job->header.WaitListHead;
+	INIT_LIST_HEAD(&job->members);
+	job->completion_filter = 0x3FFU;
+}
+
+void gb_ps_job_lock_acquire(void)
+{
+	mutex_lock(&gb_ps_job_lock);
+}
+
+void gb_ps_job_lock_release(void)
+{
+	mutex_unlock(&gb_ps_job_lock);
+}
+
+NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process)
+{
+	struct gb_ps_object *proc_obj;
+	struct gb_ps_job_link *link, *cur;
+	PVOID iocp = NULL;
+	u64 key = 0, pid_val;
+	unsigned long flags;
+	bool live;
+
+	rcu_read_lock();
+	proc_obj = gb_ps_from_body(process);
+	rcu_read_unlock();
+	if (!proc_obj || !proc_obj->is_process || proc_obj == gb_ps_system)
+		return STATUS_INVALID_PARAMETER;
+
+	link = kzalloc(sizeof(*link), GFP_KERNEL);
+	if (!link)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	mutex_lock(&gb_ps_job_lock);
+	if (job->terminated) {
+		mutex_unlock(&gb_ps_job_lock);
+		kfree(link);
+		return STATUS_ACCESS_DENIED;
+	}
+	list_for_each_entry(cur, &proc_obj->job_links, proc_node) {
+		if (cur->job == job) {
+			mutex_unlock(&gb_ps_job_lock);
+			kfree(link);
+			return STATUS_SUCCESS;
+		}
+	}
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	live = READ_ONCE(proc_obj->pid_hashed);
+	if (live)
+		WRITE_ONCE(proc_obj->has_job, true);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (!live) {
+		mutex_unlock(&gb_ps_job_lock);
+		kfree(link);
+		return STATUS_PROCESS_IS_TERMINATING;
+	}
+
+	link->job = job;
+	link->proc = proc_obj;
+	gb_ob_reference(job);
+	list_add_tail(&link->job_node, &job->members);
+	list_add_tail(&link->proc_node, &proc_obj->job_links);
+	job->total_processes++;
+	job->active_processes++;
+	if (job->iocp) {
+		iocp = job->iocp;
+		key = job->iocp_key;
+		gb_ob_reference(iocp);
+	}
+	mutex_unlock(&gb_ps_job_lock);
+
+	if (iocp) {
+		pid_val = (u64)(uintptr_t)gb_ps_process_id(process);
+		gb_iocp_post(iocp, key, pid_val, STATUS_SUCCESS, GB_JOB_MSG_NEW_PROCESS);
+		gb_ob_dereference(iocp);
+	}
+	return STATUS_SUCCESS;
+}
+
+/* gb_ps_job_lock held. */
+static u32 gb_ps_job_limit_flags(const struct gb_ps_job *job)
+{
+	u32 flags;
+
+	memcpy(&flags, job->extended_limits + GB_JOB_LIMIT_FLAGS_OFFSET, sizeof(flags));
+	return flags;
+}
+
+static struct gb_ps_object *gb_ps_job_process(PEPROCESS process)
+{
+	struct gb_ps_object *obj;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(process);
+	rcu_read_unlock();
+	return obj && obj->is_process ? obj : NULL;
+}
+
+/* An explicit breakaway needs the permission of every job of the parent. */
+NTSTATUS gb_ps_job_check_breakaway(PEPROCESS parent)
+{
+	struct gb_ps_object *obj = gb_ps_job_process(parent);
+	struct gb_ps_job_link *cur;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!obj)
+		return STATUS_INVALID_PARAMETER;
+	mutex_lock(&gb_ps_job_lock);
+	list_for_each_entry(cur, &obj->job_links, proc_node) {
+		if (!(gb_ps_job_limit_flags(cur->job) &
+		      (GB_JOB_LIMIT_BREAKAWAY_OK | GB_JOB_LIMIT_SILENT_BREAKAWAY_OK))) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	return st;
+}
+
+/* A new process joins the jobs of its parent before it runs any code. */
+NTSTATUS gb_ps_job_inherit(PEPROCESS parent, PEPROCESS child, bool breakaway)
+{
+	struct gb_ps_object *obj = gb_ps_job_process(parent);
+	struct gb_ps_job_link *cur;
+	struct gb_ps_job **jobs = NULL;
+	size_t cap = 0, n = 0, i;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!obj)
+		return STATUS_INVALID_PARAMETER;
+	if (!READ_ONCE(obj->has_job))
+		return STATUS_SUCCESS;
+	mutex_lock(&gb_ps_job_lock);
+	list_for_each_entry(cur, &obj->job_links, proc_node)
+		cap++;
+	if (cap) {
+		jobs = kmalloc_array(cap, sizeof(*jobs), GFP_KERNEL);
+		if (!jobs)
+			st = STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (jobs) {
+		list_for_each_entry(cur, &obj->job_links, proc_node) {
+			u32 flags = gb_ps_job_limit_flags(cur->job);
+
+			if ((flags & GB_JOB_LIMIT_SILENT_BREAKAWAY_OK) ||
+			    (breakaway && (flags & GB_JOB_LIMIT_BREAKAWAY_OK)))
+				continue;
+			gb_ob_reference(cur->job);
+			jobs[n++] = cur->job;
+		}
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	for (i = 0; i < n; i++) {
+		if (NT_SUCCESS(st))
+			st = gb_ps_job_assign(jobs[i], child);
+		gb_ob_dereference(jobs[i]);
+	}
+	kfree(jobs);
+	return st;
+}
+
+NTSTATUS gb_ps_job_is_member(PEPROCESS process, struct gb_ps_job *job)
+{
+	struct gb_ps_object *proc_obj;
+	struct gb_ps_job_link *cur;
+	bool found = false;
+
+	rcu_read_lock();
+	proc_obj = gb_ps_from_body(process);
+	rcu_read_unlock();
+	if (!proc_obj || !proc_obj->is_process)
+		return 0x00000123; /* STATUS_PROCESS_NOT_IN_JOB */
+
+	mutex_lock(&gb_ps_job_lock);
+	if (!job) {
+		found = !list_empty(&proc_obj->job_links);
+	} else {
+		list_for_each_entry(cur, &proc_obj->job_links, proc_node) {
+			if (cur->job == job) {
+				found = true;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	return found ? 0x00000124 : 0x00000123; /* STATUS_PROCESS_IN_JOB / NOT_IN_JOB */
+}
+
+struct gb_ps_job *gb_ps_job_reference_for_process(PEPROCESS process)
+{
+	struct gb_ps_object *proc_obj;
+	struct gb_ps_job *job = NULL;
+
+	rcu_read_lock();
+	proc_obj = gb_ps_from_body(process);
+	rcu_read_unlock();
+	if (!proc_obj || !proc_obj->is_process)
+		return NULL;
+
+	mutex_lock(&gb_ps_job_lock);
+	if (!list_empty(&proc_obj->job_links)) {
+		struct gb_ps_job_link *first =
+			list_first_entry(&proc_obj->job_links, struct gb_ps_job_link, proc_node);
+
+		job = first->job;
+		gb_ob_reference(job);
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	return job;
+}
+
+NTSTATUS gb_ps_job_query_pids(struct gb_ps_job *job, u64 *out, u32 max_pids,
+			      u32 *total_out, u32 *written_out)
+{
+	struct gb_ps_job_link *cur;
+	u32 total = 0, written = 0;
+
+	mutex_lock(&gb_ps_job_lock);
+	list_for_each_entry(cur, &job->members, job_node) {
+		total++;
+		if (written < max_pids)
+			out[written++] = (u64)(uintptr_t)gb_ps_process_id((PEPROCESS)cur->proc->body);
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	*total_out = total;
+	*written_out = written;
+	return total > written ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_job_terminate(struct gb_ps_job *job, NTSTATUS exit_status)
+{
+	struct gb_ps_job_link *cur;
+	PEPROCESS *victims = NULL;
+	size_t count = 0, cap = 0, i;
+
+	mutex_lock(&gb_ps_job_lock);
+	job->terminated = true;
+	list_for_each_entry(cur, &job->members, job_node)
+		cap++;
+	if (cap) {
+		victims = kmalloc_array(cap, sizeof(*victims), GFP_KERNEL);
+		if (victims) {
+			list_for_each_entry(cur, &job->members, job_node) {
+				if (count < cap && gb_ps_reference((PEPROCESS)cur->proc->body))
+					victims[count++] = (PEPROCESS)cur->proc->body;
+			}
+			job->total_terminated_processes += (u32)count;
+		}
+	}
+	mutex_unlock(&gb_ps_job_lock);
+
+	for (i = 0; i < count; i++) {
+		gb_ps_terminate_process(victims[i], exit_status);
+		gb_ps_dereference(victims[i]);
+	}
+	kfree(victims);
+	gb_ke_signal_object(&job->header);
+	return STATUS_SUCCESS;
+}
+
+struct gb_ps_job_note {
+	PVOID job;
+	PVOID iocp;
+	u64   key;
+	u64   msg;
+	bool  zero;
+};
+
+static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj)
+{
+	struct gb_ps_job_link *cur, *tmp;
+	struct gb_ps_job_note *notes = NULL;
+	size_t n = 0, cap = 0, i;
+	s32 exit_st;
+	u64 pid_val;
+
+	exit_st = READ_ONCE(*(s32 *)gb_ps_at(proc_obj, L.eprocess_exit_status));
+	pid_val = (u64)(uintptr_t)gb_ps_process_id((PEPROCESS)proc_obj->body);
+
+	mutex_lock(&gb_ps_job_lock);
+	list_for_each_entry(cur, &proc_obj->job_links, proc_node)
+		cap++;
+	if (cap)
+		notes = kmalloc_array(cap, sizeof(*notes), GFP_KERNEL);
+	if (!notes) {
+		while (!list_empty(&proc_obj->job_links)) {
+			struct gb_ps_job_link *link = list_first_entry(&proc_obj->job_links,
+								       struct gb_ps_job_link,
+								       proc_node);
+			struct gb_ps_job *job = link->job;
+
+			list_del(&link->job_node);
+			list_del(&link->proc_node);
+			if (job->active_processes > 0)
+				job->active_processes--;
+			kfree(link);
+			mutex_unlock(&gb_ps_job_lock);
+			gb_ob_dereference(job);
+			mutex_lock(&gb_ps_job_lock);
+		}
+		mutex_unlock(&gb_ps_job_lock);
+		return;
+	}
+	list_for_each_entry_safe(cur, tmp, &proc_obj->job_links, proc_node) {
+		struct gb_ps_job *job = cur->job;
+
+		list_del(&cur->job_node);
+		list_del(&cur->proc_node);
+		if (job->active_processes > 0)
+			job->active_processes--;
+		if (notes && n < cap) {
+			notes[n].job = job;
+			notes[n].iocp = NULL;
+			if (job->iocp) {
+				gb_ob_reference(job->iocp);
+				notes[n].iocp = job->iocp;
+				notes[n].key = job->iocp_key;
+				notes[n].msg = exit_st ? GB_JOB_MSG_ABNORMAL_EXIT :
+							 GB_JOB_MSG_EXIT_PROCESS;
+				notes[n].zero = (job->active_processes == 0);
+			}
+			n++;
+		}
+		kfree(cur);
+	}
+	mutex_unlock(&gb_ps_job_lock);
+
+	for (i = 0; i < n; i++) {
+		if (notes[i].iocp) {
+			gb_iocp_post(notes[i].iocp, notes[i].key, pid_val, STATUS_SUCCESS,
+				     notes[i].msg);
+			if (notes[i].zero)
+				gb_iocp_post(notes[i].iocp, notes[i].key, 0, STATUS_SUCCESS,
+					     GB_JOB_MSG_ACTIVE_PROCESS_ZERO);
+			gb_ob_dereference(notes[i].iocp);
+		}
+		gb_ob_dereference(notes[i].job);
+	}
+	kfree(notes);
+}
+
+static void gb_ps_job_close(PEPROCESS process, PVOID object, ULONG handle_count)
+{
+	struct gb_ps_job *job = object;
+	u32 limit_flags;
+
+	(void)process;
+	if (handle_count != 1U)
+		return;
+	mutex_lock(&gb_ps_job_lock);
+	limit_flags = gb_ps_job_limit_flags(job);
+	mutex_unlock(&gb_ps_job_lock);
+	if (limit_flags & GB_JOB_LIMIT_KILL_ON_JOB_CLOSE)
+		gb_ps_job_terminate(job, STATUS_SUCCESS);
+}
+
+static void gb_ps_job_delete(PVOID object)
+{
+	struct gb_ps_job *job = object;
+	struct gb_ps_job_link *cur, *tmp;
+	PVOID iocp;
+
+	mutex_lock(&gb_ps_job_lock);
+	list_for_each_entry_safe(cur, tmp, &job->members, job_node) {
+		list_del(&cur->job_node);
+		list_del(&cur->proc_node);
+		kfree(cur);
+	}
+	iocp = job->iocp;
+	job->iocp = NULL;
+	mutex_unlock(&gb_ps_job_lock);
+	if (iocp)
+		gb_ob_dereference(iocp);
+}
+
+static const struct gb_ob_native_procs gb_ps_job_procs = {
+	.close_proc = gb_ps_job_close,
+	.delete_proc = gb_ps_job_delete,
+};
+
 const void *gb_ps_get_thread_activity_id(PETHREAD thread)
 {
 	struct gb_ps_object *obj = gb_ps_from_body(thread);
@@ -3163,6 +3582,7 @@ int gb_ps_types_init(void)
 	static const WCHAR psc_name[] = {
 		'P', 'r', 'o', 'c', 'e', 's', 's', 'S', 't', 'a', 't', 'e', 'C', 'h', 'a', 'n', 'g', 'e', 0
 	};
+	static const WCHAR job_name[] = { 'J', 'o', 'b', 0 };
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
 
@@ -3219,7 +3639,26 @@ int gb_ps_types_init(void)
 		return -ENOMEM;
 	}
 
+	memset(&init, 0, sizeof(init));
+	init.Length = sizeof(init);
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.GenericMapping[0] = 0x00020004U; /* STANDARD_RIGHTS_READ | JOB_OBJECT_QUERY */
+	init.GenericMapping[1] = 0x0002001BU; /* STANDARD_RIGHTS_WRITE | ASSIGN/SET/TERMINATE/SEC */
+	init.GenericMapping[2] = 0x00120000U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
+	init.GenericMapping[3] = 0x001F003FU; /* JOB_OBJECT_ALL_ACCESS */
+	init.ValidAccessMask = 0x001F003FU;
+	init.DefaultNonPagedPoolCharge = sizeof(struct gb_ps_job);
+	st = gb_ob_create_type(job_name, &init, &gb_ps_job_procs, &gb_ps_job_type);
+	if (!NT_SUCCESS(st)) {
+		gb_ps_process_state_change_type = NULL;
+		gb_ps_thread_state_change_type = NULL;
+		gb_ps_thread_type = NULL;
+		gb_ps_process_type = NULL;
+		return -ENOMEM;
+	}
+
 	if (gb_scheduler_init()) {
+		gb_ps_job_type = NULL;
 		gb_ps_process_state_change_type = NULL;
 		gb_ps_thread_state_change_type = NULL;
 		gb_ps_thread_type = NULL;
@@ -3232,6 +3671,7 @@ int gb_ps_types_init(void)
 void gb_ps_types_exit(void)
 {
 	gb_scheduler_exit();
+	gb_ps_job_type = NULL;
 	gb_ps_process_state_change_type = NULL;
 	gb_ps_thread_state_change_type = NULL;
 	gb_ps_thread_type = NULL;

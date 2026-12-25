@@ -18,6 +18,7 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 
+#define GB_PROCESS_CREATE_BREAKAWAY 0x01U
 #define GB_PROCESS_CREATE_SESSION 0x80U
 
 /* The win32k host supports one slot per bit of its session mask. A session
@@ -83,10 +84,12 @@ static struct gb_child_session *gb_session_acquire(u32 id, bool create)
 
 struct gb_child_identity {
 	struct pid *parent;
+	PEPROCESS parent_process;
 	struct gb_ob_inheritance *inheritance;
 	struct gb_child_session *session;
 	PVOID token;
 	u32 sid;
+	bool breakaway;
 	atomic_t claimed;
 };
 
@@ -96,6 +99,8 @@ static void gb_child_free(struct gb_child_identity *c)
 	gb_child_session_put(c->session);
 	if (c->token)
 		gb_se_dereference_token(c->token);
+	if (c->parent_process)
+		gb_ps_dereference(c->parent_process);
 	put_pid(c->parent);
 	kfree(c);
 }
@@ -143,6 +148,18 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 	if (!c)
 		return NULL;
 	c->parent = get_pid(task_tgid(current));
+	if (!gb_ps_reference(proc)) {
+		op->nt_status = STATUS_PROCESS_IS_TERMINATING;
+		goto fail;
+	}
+	c->parent_process = proc;
+	c->breakaway = op->options & GB_PROCESS_CREATE_BREAKAWAY;
+	if (c->breakaway) {
+		op->nt_status = gb_ps_job_check_breakaway(proc);
+		if (!NT_SUCCESS(op->nt_status))
+			goto fail;
+		op->nt_status = STATUS_INSUFFICIENT_RESOURCES;
+	}
 	if (create) {
 		c->session = gb_session_acquire(0, true);
 		if (!c->session)
@@ -217,6 +234,8 @@ void gb_child_adopt(struct gb_handle_op *op)
 		op->nt_status = gb_ob_apply_inheritance(proc, c->inheritance, NULL);
 		c->inheritance = NULL;
 	}
+	if (NT_SUCCESS(op->nt_status))
+		op->nt_status = gb_ps_job_inherit(c->parent_process, proc, c->breakaway);
 	if (NT_SUCCESS(op->nt_status)) {
 		gb_ps_set_child_session(proc, c->session);
 		op->kind = c->sid;

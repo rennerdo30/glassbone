@@ -48,6 +48,7 @@
 #endif
 
 #include "nt_section.h"
+#include "driver_host.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
 struct file *gb_sec_shmem_setup(const char *name, loff_t size)
@@ -76,9 +77,11 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_SEC_ALL_ACCESS            0x000F001FU
 #define GB_SECTION_QUERY             0x01U
 #define GB_SEC_PROCESS_VM_OPERATION  0x0008U
+#define GB_SEC_PROCESS_VM_OPERATION  0x0008U
 #define GB_SEC_PROCESS_QUERY         0x0400U
 #define GB_SEC_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018L)
 #define GB_SEC_MEMORY_NOT_ALLOCATED  ((NTSTATUS)0xC00000A0L)
+#define GB_SEC_NOT_COMMITTED         ((NTSTATUS)0xC000002DL)
 #define GB_SECTION_MAP_WRITE         0x02U
 #define GB_SECTION_MAP_READ          0x04U
 #define GB_SECTION_MAP_EXECUTE       0x08U
@@ -1365,6 +1368,7 @@ struct gb_sec_mm_work {
 	unsigned long mapped;
 	bool is_unmap;
 	bool is_remap;
+	bool is_protect;
 	unsigned long unmap_addr;
 	unsigned long unmap_len;
 };
@@ -1478,6 +1482,12 @@ static unsigned long gb_sec_vm_mmap_current(struct file *f, u64 req_base, u64 ze
 	return -ENOMEM;
 }
 
+/* mprotect has no module export. The syscall entry only uses current->mm,
+ * which the worker below borrows from the target.
+ */
+typedef long (*gb_mprotect_fn)(const struct pt_regs *regs);
+static gb_mprotect_fn gb_mprotect_entry;
+
 static void gb_sec_mm_worker(struct work_struct *w)
 {
 	struct gb_sec_mm_work *req = container_of(w, struct gb_sec_mm_work, work);
@@ -1485,6 +1495,14 @@ static void gb_sec_mm_worker(struct work_struct *w)
 	kthread_use_mm(req->mm);
 	if (req->is_unmap) {
 		req->mapped = vm_munmap(req->unmap_addr, req->unmap_len);
+	} else if (req->is_protect) {
+		struct pt_regs regs = {
+			.di = (unsigned long)req->req_base,
+			.si = (unsigned long)req->aligned_len,
+			.dx = req->prot,
+		};
+
+		req->mapped = (unsigned long)gb_mprotect_entry(&regs);
 	} else if (req->is_remap) {
 		req->mapped = vm_mmap(NULL, (unsigned long)req->req_base,
 				      (unsigned long)req->aligned_len,
@@ -2649,11 +2667,11 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 		    (type & ~(MEM_COMMIT | MEM_RESERVE | 0x100000U)))
 			return STATUS_NOT_SUPPORTED;
 		commit = (type & MEM_COMMIT) != 0;
-		/* Driver data only. Accept standard WDK caching modifiers
-		 * (PAGE_NOCACHE 0x200, PAGE_WRITECOMBINE 0x400 — mutually
-		 * exclusive, never combined with PAGE_NOACCESS) used by
-		 * dxgmms2.sys for CPU-visible aperture/primary surfaces, while
-		 * still rejecting PAGE_GUARD and executable/unknown bits.
+		/* Accept standard WDK caching modifiers (PAGE_NOCACHE 0x200,
+		 * PAGE_WRITECOMBINE 0x400 — mutually exclusive, never combined
+		 * with PAGE_NOACCESS) used by dxgmms2.sys for CPU-visible
+		 * aperture/primary surfaces. Copy-on-write rights are invalid
+		 * for private memory; PAGE_GUARD is not supported here.
 		 */
 		{
 			ULONG cache = protect & (0x200U | 0x400U);
@@ -2667,6 +2685,10 @@ NTSTATUS gb_section_private_vm(PEPROCESS proc, PVOID *base_addr, ULONG_PTR zero_
 				prot = PROT_READ;
 			else if (base_prot == NT_PAGE_READWRITE)
 				prot = PROT_READ | PROT_WRITE;
+			else if (base_prot == NT_PAGE_EXECUTE || base_prot == NT_PAGE_EXECUTE_READ)
+				prot = PROT_READ | PROT_EXEC;
+			else if (base_prot == NT_PAGE_EXECUTE_READWRITE)
+				prot = PROT_READ | PROT_WRITE | PROT_EXEC;
 			else
 				return GB_STATUS_INVALID_PAGE_PROT;
 		}
@@ -3392,6 +3414,7 @@ NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a)
  * after dropping all VM, object and process references.
  */
 #define GB_VM_INVALID_ADDRESS ((NTSTATUS)0xc0000141L)
+#define GB_VM_WORKING_SET_EX  4U
 #define GB_REGION_PRIVATE    0x001U
 #define GB_REGION_FILE       0x002U
 #define GB_REGION_IMAGE      0x004U
@@ -3654,6 +3677,47 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 	return STATUS_SUCCESS;
 }
 
+/* References the process a user handle names and pins its address space.
+ * Release both with gb_sec_put_target.
+ */
+static NTSTATUS gb_sec_get_target(HANDLE handle, ACCESS_MASK required, PVOID *process,
+				  struct gb_ps_vm_target *target)
+{
+	ACCESS_MASK grant = 0;
+	PVOID proc = NULL;
+	NTSTATUS st;
+
+	if (handle == (HANDLE)(LONG_PTR)-1 || handle == (HANDLE)(uintptr_t)0xffffffffULL) {
+		proc = gb_ps_current_process();
+		if (!proc || proc != gb_ps_thread_process(gb_ps_current_thread()) ||
+		    !gb_ps_reference(proc))
+			return STATUS_ACCESS_DENIED;
+	} else {
+		if (!handle || gb_ob_is_kernel_handle(handle))
+			return STATUS_INVALID_HANDLE;
+		st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &proc, &grant);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (!(grant & required)) {
+			gb_ps_dereference(proc);
+			return STATUS_ACCESS_DENIED;
+		}
+	}
+	st = gb_ps_get_vm_target(proc, target);
+	if (!NT_SUCCESS(st)) {
+		gb_ps_dereference(proc);
+		return st;
+	}
+	*process = proc;
+	return STATUS_SUCCESS;
+}
+
+static void gb_sec_put_target(PVOID process, struct gb_ps_vm_target *target)
+{
+	gb_ps_put_vm_target(target);
+	gb_ps_dereference(process);
+}
+
 /* The current-process pseudo handle names an attached APC process in
  * driver context. Its caller has already checked the process handle and
  * holds both the process and task references. Nt has its own user handle
@@ -3663,7 +3727,6 @@ static NTSTATUS gb_sec_query_process(struct task_struct *driver_task, HANDLE han
 				     u32 cls, struct gb_sec_vm_query *q)
 {
 	struct gb_ps_vm_target target = { };
-	ACCESS_MASK grant = 0;
 	PVOID proc = NULL;
 	NTSTATUS st;
 
@@ -3673,27 +3736,9 @@ static NTSTATUS gb_sec_query_process(struct task_struct *driver_task, HANDLE han
 		if (!target.mm)
 			return STATUS_PROCESS_IS_TERMINATING;
 	} else {
-		if (handle == (HANDLE)(LONG_PTR)-1 || handle == (HANDLE)(uintptr_t)0xffffffffULL) {
-			proc = gb_ps_current_process();
-			if (!proc || proc != gb_ps_thread_process(gb_ps_current_thread()) ||
-			    !gb_ps_reference(proc))
-				return STATUS_ACCESS_DENIED;
-		} else {
-			if (!handle || gb_ob_is_kernel_handle(handle))
-				return STATUS_INVALID_HANDLE;
-			st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &proc, &grant);
-			if (!NT_SUCCESS(st))
-				return st;
-			if (!(grant & GB_SEC_PROCESS_QUERY)) {
-				gb_ps_dereference(proc);
-				return STATUS_ACCESS_DENIED;
-			}
-		}
-		st = gb_ps_get_vm_target(proc, &target);
-		if (!NT_SUCCESS(st)) {
-			gb_ps_dereference(proc);
+		st = gb_sec_get_target(handle, GB_SEC_PROCESS_QUERY, &proc, &target);
+		if (!NT_SUCCESS(st))
 			return st;
-		}
 	}
 	st = gb_sec_query_mm(&target, addr, cls, q);
 	if (READ_ONCE(target.task->mm) != target.mm || (READ_ONCE(target.task->flags) & PF_EXITING))
@@ -3701,8 +3746,7 @@ static NTSTATUS gb_sec_query_process(struct task_struct *driver_task, HANDLE han
 	if (driver_task) {
 		mmput(target.mm);
 	} else {
-		gb_ps_put_vm_target(&target);
-		gb_ps_dereference(proc);
+		gb_sec_put_target(proc, &target);
 	}
 	return st;
 }
@@ -3756,6 +3800,7 @@ NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
 	reply->bytes = 0;
 	switch (cls) {
 	case 0:
+	case 8:
 		minimum = sizeof(reply->data.basic);
 		break;
 	case 2:
@@ -3781,6 +3826,7 @@ NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
 		return st;
 	switch (cls) {
 	case 0: /* MemoryBasicInformation */
+	case 8: /* MemoryPrivilegedBasicInformation */
 		reply->data.basic = q.info.basic;
 		break;
 	case 2: /* MemoryMappedFilenameInformation */
@@ -3830,10 +3876,194 @@ NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
 	return STATUS_SUCCESS;
 }
 
+/* Every page must be committed and belong to one allocation. Returns the
+ * rights of the first page, as NtProtectVirtualMemory reports them.
+ */
+static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 start, u64 end,
+					   u32 *old)
+{
+	PVOID allocation = NULL;
+	u64 pos = start;
+
+	while (pos < end) {
+		struct gb_sec_vm_query q = { };
+		NTSTATUS st = gb_sec_query_mm(target, pos, 0, &q);
+
+		if (!NT_SUCCESS(st))
+			return st;
+		if (q.info.basic.State == MEM_FREE)
+			return pos == start ? GB_VM_INVALID_ADDRESS : GB_SEC_CONFLICTING_ADDRESSES;
+		if (q.info.basic.State != MEM_COMMIT)
+			return GB_SEC_NOT_COMMITTED;
+		if (pos == start) {
+			allocation = q.info.basic.AllocationBase;
+			*old = q.info.basic.Protect;
+		} else if (q.info.basic.AllocationBase != allocation) {
+			return GB_SEC_CONFLICTING_ADDRESSES;
+		}
+		if (!q.info.basic.RegionSize)
+			return STATUS_UNSUCCESSFUL;
+		pos += q.info.basic.RegionSize;
+		if (fatal_signal_pending(current))
+			return STATUS_PROCESS_IS_TERMINATING;
+		cond_resched();
+	}
+	return STATUS_SUCCESS;
+}
+
+/* NtProtectVirtualMemory(HANDLE ProcessHandle, PVOID *BaseAddress, PSIZE_T RegionSize,
+ *                        ULONG NewProtect, PULONG OldProtect)
+ * gbexec serves the calling process itself, with its guard page records.
+ */
+NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a)
+{
+	u64 __user *base_ptr = u64_to_user_ptr(a[1]);
+	u64 __user *size_ptr = u64_to_user_ptr(a[2]);
+	u32 __user *old_ptr = u64_to_user_ptr(a[4]);
+	const u64 limit = min_t(u64, TASK_SIZE_MAX, GB_VM_USER_END);
+	struct gb_ps_vm_target target = { };
+	struct gb_sec_mm_work req = { };
+	u64 base, size, start, end;
+	unsigned long prot, flags;
+	u32 protect = (u32)a[3], old = 0;
+	PVOID proc;
+	NTSTATUS st;
+
+	if (!is_power_of_2(protect & 0xffU) || !gb_sec_prot_valid(protect))
+		return GB_STATUS_INVALID_PAGE_PROT;
+	if (protect & ~0xffU)
+		return STATUS_NOT_SUPPORTED;
+	if (!gb_mprotect_entry)
+		return STATUS_NOT_SUPPORTED;
+	if (get_user(base, base_ptr) || get_user(size, size_ptr) || put_user(old, old_ptr))
+		return STATUS_ACCESS_VIOLATION;
+	if (!size || base >= limit || size > limit - base)
+		return STATUS_INVALID_PARAMETER;
+	start = base & PAGE_MASK;
+	end = PAGE_ALIGN(base + size);
+	st = gb_sec_get_target((HANDLE)(uintptr_t)a[0], GB_SEC_PROCESS_VM_OPERATION, &proc, &target);
+	if (!NT_SUCCESS(st))
+		return st;
+
+	/* Kernel-side commit, decommit and release of this range must not interleave. */
+	mutex_lock(&gb_sec_private_vm_lock);
+	st = gb_sec_check_protect_range(&target, start, end, &old);
+	if (NT_SUCCESS(st)) {
+		gb_sec_prot_to_linux(protect, &prot, &flags);
+		req.mm = target.mm;
+		req.is_protect = true;
+		req.req_base = start;
+		req.aligned_len = end - start;
+		req.prot = prot;
+		gb_sec_run_mm_work(&req);
+		if (req.mapped)
+			st = req.mapped == (unsigned long)-ENOMEM ? STATUS_NO_MEMORY :
+								    GB_STATUS_INVALID_PAGE_PROT;
+	}
+	mutex_unlock(&gb_sec_private_vm_lock);
+	gb_sec_put_target(proc, &target);
+	if (!NT_SUCCESS(st))
+		return st;
+	size = end - start;
+	if (put_user(start, base_ptr) || put_user(size, size_ptr) || put_user(old, old_ptr))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+/* MEMORY_WORKING_SET_EX_INFORMATION: the caller names pages, the reply fills their attributes. */
+struct gb_ws_ex_entry {
+	u64 address;
+	u64 attributes;
+};
+static_assert(sizeof(struct gb_ws_ex_entry) == 16);
+
+#define GB_WS_VALID             BIT_ULL(0)
+#define GB_WS_SHARE_COUNT_SHIFT 1
+#define GB_WS_SHARE_COUNT_MAX   7
+#define GB_WS_PROTECTION_SHIFT  4
+#define GB_WS_SHARED            BIT_ULL(15)
+#define GB_WS_NODE_SHIFT        16
+#define GB_WS_NODE_MASK         0x3fULL
+#define GB_WS_LOCKED            BIT_ULL(22)
+#define GB_WS_SHARED_ORIGINAL   BIT_ULL(30)
+#define GB_WS_BATCH             32
+
+/* mmap_read_lock held. Reports residency without faulting anything in. */
+static u64 gb_sec_page_attributes(struct mm_struct *mm, u64 address)
+{
+	u64 page_address = address & PAGE_MASK, attributes;
+	struct vm_area_struct *vma;
+	struct folio *folio;
+	struct page *page;
+
+	if (address >= min_t(u64, TASK_SIZE_MAX, GB_VM_USER_END))
+		return 0;
+	vma = vma_lookup(mm, page_address);
+	if (!vma || get_user_pages_remote(mm, page_address, 1, FOLL_NOFAULT, &page, NULL) != 1)
+		return 0;
+	folio = page_folio(page);
+	attributes = GB_WS_VALID |
+		     (u64)clamp(folio_mapcount(folio), 1, GB_WS_SHARE_COUNT_MAX) << GB_WS_SHARE_COUNT_SHIFT |
+		     (u64)gb_sec_current_protect(vma) << GB_WS_PROTECTION_SHIFT |
+		     ((u64)folio_nid(folio) & GB_WS_NODE_MASK) << GB_WS_NODE_SHIFT;
+	if (!folio_test_anon(folio))
+		attributes |= GB_WS_SHARED | GB_WS_SHARED_ORIGINAL;
+	if (vma->vm_flags & VM_LOCKED)
+		attributes |= GB_WS_LOCKED;
+	put_page(page);
+	return attributes;
+}
+
+static NTSTATUS gb_sec_query_working_set(const u64 *a)
+{
+	struct gb_ws_ex_entry entries[GB_WS_BATCH];
+	struct gb_ps_vm_target target = { };
+	u64 done = 0, total = a[4];
+	PVOID proc;
+	NTSTATUS st;
+
+	if (!total || total % sizeof(entries[0]))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	st = gb_sec_get_target((HANDLE)(uintptr_t)a[0], GB_SEC_PROCESS_QUERY, &proc, &target);
+	if (!NT_SUCCESS(st))
+		return st;
+	while (done < total) {
+		size_t bytes = min_t(u64, sizeof(entries), total - done), i;
+		void __user *user = u64_to_user_ptr(a[3] + done);
+
+		if (copy_from_user(entries, user, bytes)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		mmap_read_lock(target.mm);
+		for (i = 0; i < bytes / sizeof(entries[0]); i++)
+			entries[i].attributes = gb_sec_page_attributes(target.mm, entries[i].address);
+		mmap_read_unlock(target.mm);
+		if (copy_to_user(user, entries, bytes)) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		done += bytes;
+		if (fatal_signal_pending(current)) {
+			st = STATUS_PROCESS_IS_TERMINATING;
+			break;
+		}
+		cond_resched();
+	}
+	gb_sec_put_target(proc, &target);
+	if (NT_SUCCESS(st) && a[5] && copy_to_user(u64_to_user_ptr(a[5]), &total, sizeof(total)))
+		st = STATUS_ACCESS_VIOLATION;
+	return st;
+}
+
 NTSTATUS gb_svc_NtQueryVirtualMemory(const u64 *a)
 {
 	struct gb_section_vm_reply reply;
-	NTSTATUS st = gb_section_query_vm(NULL, a, &reply);
+	NTSTATUS st;
+
+	if ((u32)a[2] == GB_VM_WORKING_SET_EX)
+		return gb_sec_query_working_set(a);
+	st = gb_section_query_vm(NULL, a, &reply);
 
 	if (reply.bytes && a[5] && copy_to_user(u64_to_user_ptr(a[5]), &reply.bytes, sizeof(reply.bytes)))
 		return STATUS_ACCESS_VIOLATION;
@@ -3850,6 +4080,9 @@ int gb_section_init(void)
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
 
+	gb_mprotect_entry = (gb_mprotect_fn)gb_lookup_symbol("__x64_sys_mprotect");
+	if (!gb_mprotect_entry)
+		pr_warn("glassbone: cross-process NtProtectVirtualMemory is unavailable\n");
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
 	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_MAINTAIN_HANDLES;

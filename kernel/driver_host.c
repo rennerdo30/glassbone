@@ -410,7 +410,6 @@ static void gb_kuser_sync_all_mm(u64 expected_old, u64 new_val)
 	rcu_read_unlock();
 }
 
-static void *gb_lookup_symbol(const char *name);
 
 static void gb_kuser_free_pages(void)
 {
@@ -1243,7 +1242,7 @@ static gb_set_memory_fn gb_set_mem_nx;
 static gb_set_memory_fn gb_set_mem_ro;
 static gb_set_memory_fn gb_set_mem_rw;
 
-static void *gb_lookup_symbol(const char *name)
+void *gb_lookup_symbol(const char *name)
 {
 	struct kprobe kp = { .symbol_name = name };
 	void *addr = NULL;

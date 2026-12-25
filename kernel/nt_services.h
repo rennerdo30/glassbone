@@ -25,7 +25,9 @@ NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQueryObject(const u64 *a);
+NTSTATUS gb_svc_NtCompareObjects(const u64 *a);
 NTSTATUS gb_svc_NtFreeVirtualMemory(const u64 *a);
+NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtAllocateVirtualMemory(const u64 *a);
 NTSTATUS gb_svc_NtDuplicateObject(const u64 *a);
 NTSTATUS gb_svc_NtSuspendThread(const u64 *a);
@@ -165,6 +167,13 @@ NTSTATUS gb_svc_NtCreateThreadStateChange(const u64 *a);
 NTSTATUS gb_svc_NtChangeThreadState(const u64 *a);
 NTSTATUS gb_svc_NtCreateProcessStateChange(const u64 *a);
 NTSTATUS gb_svc_NtChangeProcessState(const u64 *a);
+NTSTATUS gb_svc_NtCreateJobObject(const u64 *a);
+NTSTATUS gb_svc_NtOpenJobObject(const u64 *a);
+NTSTATUS gb_svc_NtAssignProcessToJobObject(const u64 *a);
+NTSTATUS gb_svc_NtTerminateJobObject(const u64 *a);
+NTSTATUS gb_svc_NtIsProcessInJob(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationJobObject(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationJobObject(const u64 *a);
 
 /* Windows Notification Facility (nt_wnf.c) */
 NTSTATUS gb_svc_NtCreateWnfStateName(const u64 *a);

@@ -259,4 +259,7 @@ const void *gb_host_get_apiset_schema(void);
 /* Returns true when an API-set contract resolves to a host in apisetschema.dll or loaded drivers. */
 bool gb_host_is_apiset_implemented(const char *contract);
 
+/* Address of a kernel symbol modules cannot link against, or NULL. */
+void *gb_lookup_symbol(const char *name);
+
 #endif /* _GLASSBONE_DRIVER_HOST_H */

@@ -124,11 +124,30 @@ static inline bool gb_ps_decode_cid(HANDLE id, pid_t *out_nr)
 	return true;
 }
 
-/* Real Object Manager types for EPROCESS and ETHREAD (K3). */
+/* Real Object Manager types for EPROCESS, ETHREAD, and Job (K3). */
 extern POBJECT_TYPE gb_ps_process_type;
 extern POBJECT_TYPE gb_ps_thread_type;
 extern POBJECT_TYPE gb_ps_thread_state_change_type;
 extern POBJECT_TYPE gb_ps_process_state_change_type;
+extern POBJECT_TYPE gb_ps_job_type;
+
+struct gb_ps_job {
+	DISPATCHER_HEADER header;
+	struct list_head  members;
+	u32               total_processes;
+	u32               active_processes;
+	u32               total_terminated_processes;
+	u8                extended_limits[144]; /* JOBOBJECT_EXTENDED_LIMIT_INFORMATION */
+	u32               ui_restrictions;
+	u32               end_of_job_action;
+	u32               completion_filter;
+	u8                cpu_rate_control[12];
+	u8                notification_limit[72];
+	u8                net_rate_control[24];
+	PVOID             iocp;
+	u64               iocp_key;
+	bool              terminated;
+};
 
 struct gb_ps_state_change {
 	struct mutex lock;
@@ -375,5 +394,18 @@ NTSTATUS gb_ps_set_thread_priority_delta(PETHREAD thread, s32 delta, s32 *previo
 
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);
+
+/* Kernel Job object operations (nt_ps.c / nt_ps_svc.c). */
+void     gb_ps_job_init_body(PVOID body, const void *ctx);
+void     gb_ps_job_lock_acquire(void);
+void     gb_ps_job_lock_release(void);
+NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process);
+NTSTATUS gb_ps_job_check_breakaway(PEPROCESS parent);
+NTSTATUS gb_ps_job_inherit(PEPROCESS parent, PEPROCESS child, bool breakaway);
+NTSTATUS gb_ps_job_is_member(PEPROCESS process, struct gb_ps_job *job);
+NTSTATUS gb_ps_job_terminate(struct gb_ps_job *job, NTSTATUS exit_status);
+struct gb_ps_job *gb_ps_job_reference_for_process(PEPROCESS process);
+NTSTATUS gb_ps_job_query_pids(struct gb_ps_job *job, u64 *out, u32 max_pids,
+			      u32 *total_out, u32 *written_out);
 
 #endif /* _GLASSBONE_NT_PS_H */

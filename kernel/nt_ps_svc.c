@@ -25,6 +25,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_iocp.h"
 #include "nt_scheduler.h"
 #include "nt_ob.h"
 #include "nt_section.h"
@@ -80,6 +81,7 @@
 #define GB_PROC_INFO_PRIORITY_CLASS      18U
 #define GB_PROC_INFO_WX86                19U
 #define GB_PROC_INFO_HANDLE_COUNT        20U
+#define GB_HANDLE_TABLE_MAX_BYTES        SZ_64M
 #define GB_PROC_INFO_AFFINITY_MASK       21U
 #define GB_PROC_INFO_PRIORITY_BOOST      22U
 #define GB_PROC_INFO_DEVICE_MAP          23U
@@ -106,6 +108,7 @@
 #define GB_PROC_INFO_MITIGATION_POLICY   52U
 #define GB_PROC_INFO_DYNAMIC_FUNC_TABLE  53U
 #define GB_PROC_INFO_HANDLE_CHECKING     54U
+#define GB_PROC_INFO_HANDLE_TABLE        58U /* 0x3a */
 #define GB_PROC_INFO_COMMAND_LINE        60U
 #define GB_PROC_INFO_PROTECTION          61U
 #define GB_PROC_INFO_FAULT_INFO          63U /* 0x3f */
@@ -1422,6 +1425,30 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		}
 		count = gb_ob_process_handle_count(proc);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &count, sizeof(count));
+		break;
+	}
+	case GB_PROC_INFO_HANDLE_TABLE: { /* ULONG HandleValues[] */
+		u32 capacity = min_t(u32, buf_len, GB_HANDLE_TABLE_MAX_BYTES) / sizeof(u32), count;
+		u32 *values;
+
+		if (!(granted & GB_PROCESS_QUERY)) {
+			st = STATUS_ACCESS_DENIED;
+			break;
+		}
+		values = capacity ? kvmalloc_array(capacity, sizeof(*values), GFP_KERNEL) : NULL;
+		if (capacity && !values) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			break;
+		}
+		count = gb_ob_process_handle_values(proc, values, capacity);
+		st = gb_ps_write_u32_user(ret_ptr, count * (u32)sizeof(*values));
+		if (NT_SUCCESS(st) && count > capacity)
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (NT_SUCCESS(st) && count &&
+			 (!buf_ptr || copy_to_user((void __user *)(uintptr_t)buf_ptr, values,
+						   count * sizeof(*values))))
+			st = STATUS_ACCESS_VIOLATION;
+		kvfree(values);
 		break;
 	}
 	case GB_PROC_INFO_AFFINITY_MASK: {
@@ -3497,4 +3524,541 @@ NTSTATUS gb_svc_NtChangeProcessState(const u64 *a);
 NTSTATUS gb_svc_NtChangeProcessState(const u64 *a)
 {
 	return gb_ps_change_state(a, true);
+}
+
+/* ---- Kernel Job Object system services ---- */
+
+#define GB_JOB_ASSIGN_PROCESS          0x00000001U
+#define GB_JOB_SET_ATTRIBUTES          0x00000002U
+#define GB_JOB_QUERY                   0x00000004U
+#define GB_JOB_TERMINATE               0x00000008U
+#define GB_JOB_SET_SECURITY_ATTRIBUTES 0x00000010U
+#define GB_PROCESS_SET_QUOTA           0x00000100U
+
+#define GB_JOB_INFO_BASIC_ACCOUNTING       1U
+#define GB_JOB_INFO_BASIC_LIMIT            2U
+#define GB_JOB_INFO_BASIC_PID_LIST         3U
+#define GB_JOB_INFO_BASIC_UI_RESTRICTIONS  4U
+#define GB_JOB_INFO_SECURITY_LIMIT         5U
+#define GB_JOB_INFO_END_OF_JOB_TIME        6U
+#define GB_JOB_INFO_ASSOCIATE_COMPLETION   7U
+#define GB_JOB_INFO_BASIC_AND_IO_ACCT      8U
+#define GB_JOB_INFO_EXTENDED_LIMIT         9U
+#define GB_JOB_INFO_GROUP                  11U
+#define GB_JOB_INFO_NOTIFICATION_LIMIT     12U
+#define GB_JOB_INFO_LIMIT_VIOLATION        13U
+#define GB_JOB_INFO_GROUP_EX               14U
+#define GB_JOB_INFO_CPU_RATE_CONTROL       15U
+#define GB_JOB_INFO_COMPLETION_FILTER      16U
+#define GB_JOB_INFO_COMPLETION_COUNTER     17U
+#define GB_JOB_INFO_NET_RATE_CONTROL       32U
+#define GB_JOB_INFO_NOTIFICATION_LIMIT_2   33U
+#define GB_JOB_INFO_LIMIT_VIOLATION_2      34U
+
+/* NtCreateJobObject(PHANDLE JobHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes) */
+NTSTATUS gb_svc_NtCreateJobObject(const u64 *a)
+{
+	return gb_ob_svc_create(a[0], (ACCESS_MASK)a[1], a[2], gb_ps_job_type,
+				sizeof(struct gb_ps_job), gb_ps_job_init_body, NULL);
+}
+
+/* NtOpenJobObject(PHANDLE JobHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes) */
+NTSTATUS gb_svc_NtOpenJobObject(const u64 *a)
+{
+	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ps_job_type, 0);
+}
+
+/* NtAssignProcessToJobObject(HANDLE JobHandle, HANDLE ProcessHandle) */
+NTSTATUS gb_svc_NtAssignProcessToJobObject(const u64 *a)
+{
+	HANDLE job_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[1];
+	PVOID job_obj = NULL;
+	PEPROCESS proc = NULL;
+	ACCESS_MASK proc_granted = 0;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	st = gb_ob_reference_user_granted(job_h, gb_ps_job_type, GB_JOB_ASSIGN_PROCESS, &job_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ps_resolve_process_handle(proc_h, &proc, &proc_granted, &need_deref);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(job_obj);
+		return st;
+	}
+	if ((proc_granted & (GB_PROCESS_SET_QUOTA | GB_PROCESS_TERMINATE)) !=
+	    (GB_PROCESS_SET_QUOTA | GB_PROCESS_TERMINATE)) {
+		st = STATUS_ACCESS_DENIED;
+	} else {
+		st = gb_ps_job_assign((struct gb_ps_job *)job_obj, proc);
+	}
+	if (need_deref)
+		gb_ob_dereference(proc);
+	gb_ob_dereference(job_obj);
+	return st;
+}
+
+/* NtTerminateJobObject(HANDLE JobHandle, NTSTATUS ExitStatus) */
+NTSTATUS gb_svc_NtTerminateJobObject(const u64 *a)
+{
+	HANDLE job_h = (HANDLE)(uintptr_t)a[0];
+	NTSTATUS exit_st = (NTSTATUS)(u32)a[1];
+	PVOID job_obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_user_granted(job_h, gb_ps_job_type, GB_JOB_TERMINATE, &job_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ps_job_terminate((struct gb_ps_job *)job_obj, exit_st);
+	gb_ob_dereference(job_obj);
+	return st;
+}
+
+/* NtIsProcessInJob(HANDLE ProcessHandle, HANDLE JobHandle) */
+NTSTATUS gb_svc_NtIsProcessInJob(const u64 *a)
+{
+	HANDLE proc_h = (HANDLE)(uintptr_t)a[0];
+	HANDLE job_h = (HANDLE)(uintptr_t)a[1];
+	PEPROCESS proc = NULL;
+	PVOID job_obj = NULL;
+	ACCESS_MASK proc_granted = 0;
+	bool need_deref = false;
+	NTSTATUS st;
+
+	st = gb_ps_resolve_process_handle(proc_h, &proc, &proc_granted, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(proc_granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
+		if (need_deref)
+			gb_ob_dereference(proc);
+		return STATUS_ACCESS_DENIED;
+	}
+	if (job_h) {
+		st = gb_ob_reference_user_granted(job_h, gb_ps_job_type, GB_JOB_QUERY, &job_obj);
+		if (!NT_SUCCESS(st)) {
+			if (need_deref)
+				gb_ob_dereference(proc);
+			return st;
+		}
+	}
+	st = gb_ps_job_is_member(proc, (struct gb_ps_job *)job_obj);
+	if (job_obj)
+		gb_ob_dereference(job_obj);
+	if (need_deref)
+		gb_ob_dereference(proc);
+	return st;
+}
+
+/* NtQueryInformationJobObject(HANDLE JobHandle, ULONG InfoClass, PVOID Info, ULONG Len, PULONG RetLen) */
+NTSTATUS gb_svc_NtQueryInformationJobObject(const u64 *a)
+{
+	HANDLE job_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	u64 ret_ptr = a[4];
+	PVOID job_obj = NULL;
+	struct gb_ps_job *job;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (job_h) {
+		st = gb_ob_reference_user_granted(job_h, gb_ps_job_type, GB_JOB_QUERY, &job_obj);
+		if (!NT_SUCCESS(st))
+			return st;
+	} else {
+		job_obj = gb_ps_job_reference_for_process(gb_ps_current_process());
+		if (!job_obj)
+			return STATUS_ACCESS_DENIED;
+	}
+	job = (struct gb_ps_job *)job_obj;
+
+	switch (info_class) {
+	case GB_JOB_INFO_BASIC_ACCOUNTING:
+	case GB_JOB_INFO_BASIC_AND_IO_ACCT: {
+		u8 acct[96];
+		u32 need = info_class == GB_JOB_INFO_BASIC_ACCOUNTING ? 48U : 96U;
+
+		memset(acct, 0, sizeof(acct));
+		gb_ps_job_lock_acquire();
+		memcpy(acct + 36, &job->total_processes, 4);
+		memcpy(acct + 40, &job->active_processes, 4);
+		memcpy(acct + 44, &job->total_terminated_processes, 4);
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, acct, need);
+		break;
+	}
+	case GB_JOB_INFO_BASIC_LIMIT: {
+		u8 basic[64];
+
+		gb_ps_job_lock_acquire();
+		memcpy(basic, job->extended_limits, sizeof(basic));
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, basic, sizeof(basic));
+		break;
+	}
+	case GB_JOB_INFO_EXTENDED_LIMIT: {
+		u8 ext[144];
+
+		gb_ps_job_lock_acquire();
+		memcpy(ext, job->extended_limits, sizeof(ext));
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, ext, sizeof(ext));
+		break;
+	}
+	case GB_JOB_INFO_BASIC_PID_LIST: {
+		u32 max_pids, total = 0, written = 0, out_bytes;
+		u64 *pids = NULL;
+		u32 hdr[2];
+
+		if (buf_len < 8U) {
+			(void)gb_ps_write_u32_user(ret_ptr, 8U);
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (!buf_ptr) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		max_pids = (buf_len - 8U) / sizeof(u64);
+		if (max_pids > 4096U)
+			max_pids = 4096U;
+		if (max_pids) {
+			pids = kmalloc_array(max_pids, sizeof(*pids), GFP_KERNEL);
+			if (!pids) {
+				st = STATUS_INSUFFICIENT_RESOURCES;
+				break;
+			}
+		}
+		st = gb_ps_job_query_pids(job, pids, max_pids, &total, &written);
+		hdr[0] = total;
+		hdr[1] = written;
+		out_bytes = 8U + written * (u32)sizeof(u64);
+		if (copy_to_user((void __user *)(uintptr_t)buf_ptr, hdr, sizeof(hdr)) ||
+		    (written && copy_to_user((void __user *)(uintptr_t)(buf_ptr + 8U),
+					     pids, written * sizeof(u64)))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			NTSTATUS rst = gb_ps_write_u32_user(ret_ptr, out_bytes);
+
+			if (!NT_SUCCESS(rst))
+				st = rst;
+		}
+		kfree(pids);
+		break;
+	}
+	case GB_JOB_INFO_BASIC_UI_RESTRICTIONS: {
+		u32 uir;
+
+		gb_ps_job_lock_acquire();
+		uir = job->ui_restrictions;
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &uir, sizeof(uir));
+		break;
+	}
+	case GB_JOB_INFO_SECURITY_LIMIT: {
+		u8 sec[40];
+
+		memset(sec, 0, sizeof(sec));
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, sec, sizeof(sec));
+		break;
+	}
+	case GB_JOB_INFO_END_OF_JOB_TIME: {
+		u32 act;
+
+		gb_ps_job_lock_acquire();
+		act = job->end_of_job_action;
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &act, sizeof(act));
+		break;
+	}
+	case GB_JOB_INFO_GROUP: {
+		u16 grp = 0;
+
+		if (buf_len < sizeof(grp)) {
+			(void)gb_ps_write_u32_user(ret_ptr, sizeof(grp));
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_to_user((void __user *)(uintptr_t)buf_ptr, &grp, sizeof(grp))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			st = gb_ps_write_u32_user(ret_ptr, sizeof(grp));
+		}
+		break;
+	}
+	case GB_JOB_INFO_GROUP_EX: {
+		struct {
+			u64 mask;
+			u16 group;
+			u16 reserved[3];
+		} ga = { .mask = 0 };
+		u32 ncpu = num_online_cpus();
+
+		ga.mask = ncpu >= 64U ? ~0ULL : ((1ULL << ncpu) - 1ULL);
+		if (buf_len < sizeof(ga)) {
+			(void)gb_ps_write_u32_user(ret_ptr, sizeof(ga));
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_to_user((void __user *)(uintptr_t)buf_ptr, &ga, sizeof(ga))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			st = gb_ps_write_u32_user(ret_ptr, sizeof(ga));
+		}
+		break;
+	}
+	case GB_JOB_INFO_NOTIFICATION_LIMIT:
+	case GB_JOB_INFO_NOTIFICATION_LIMIT_2: {
+		u8 notif[72];
+
+		gb_ps_job_lock_acquire();
+		memcpy(notif, job->notification_limit, sizeof(notif));
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, notif, sizeof(notif));
+		break;
+	}
+	case GB_JOB_INFO_LIMIT_VIOLATION:
+	case GB_JOB_INFO_LIMIT_VIOLATION_2: {
+		u8 viol[88];
+		u32 need = info_class == GB_JOB_INFO_LIMIT_VIOLATION ? 80U : 88U;
+
+		memset(viol, 0, sizeof(viol));
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, viol, need);
+		break;
+	}
+	case GB_JOB_INFO_CPU_RATE_CONTROL: {
+		u8 rate[12];
+
+		gb_ps_job_lock_acquire();
+		memcpy(rate, job->cpu_rate_control, sizeof(rate));
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, rate, sizeof(rate));
+		break;
+	}
+	case GB_JOB_INFO_COMPLETION_FILTER: {
+		u32 flt;
+
+		gb_ps_job_lock_acquire();
+		flt = job->completion_filter;
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &flt, sizeof(flt));
+		break;
+	}
+	case GB_JOB_INFO_COMPLETION_COUNTER: {
+		u64 cnt = 0;
+
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &cnt, sizeof(cnt));
+		break;
+	}
+	case GB_JOB_INFO_NET_RATE_CONTROL: {
+		u8 net[24];
+
+		gb_ps_job_lock_acquire();
+		memcpy(net, job->net_rate_control, sizeof(net));
+		gb_ps_job_lock_release();
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, net, sizeof(net));
+		break;
+	}
+	default:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	}
+
+	gb_ob_dereference(job_obj);
+	return st;
+}
+
+/* NtSetInformationJobObject(HANDLE JobHandle, ULONG InfoClass, PVOID Info, ULONG Len) */
+NTSTATUS gb_svc_NtSetInformationJobObject(const u64 *a)
+{
+	HANDLE job_h = (HANDLE)(uintptr_t)a[0];
+	u32 info_class = (u32)a[1];
+	u64 buf_ptr = a[2];
+	u32 buf_len = (u32)a[3];
+	ACCESS_MASK req = GB_JOB_SET_ATTRIBUTES;
+	PVOID job_obj = NULL;
+	struct gb_ps_job *job;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (info_class == GB_JOB_INFO_SECURITY_LIMIT)
+		req = GB_JOB_SET_SECURITY_ATTRIBUTES;
+	st = gb_ob_reference_user_granted(job_h, gb_ps_job_type, req, &job_obj);
+	if (!NT_SUCCESS(st))
+		return st;
+	job = (struct gb_ps_job *)job_obj;
+
+	switch (info_class) {
+	case GB_JOB_INFO_BASIC_LIMIT: {
+		u8 basic[64];
+
+		if (buf_len != sizeof(basic)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(basic, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(basic))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			memcpy(job->extended_limits, basic, sizeof(basic));
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_EXTENDED_LIMIT: {
+		u8 ext[144];
+
+		if (buf_len != sizeof(ext)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(ext, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(ext))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			/* BasicLimitInformation (0..64) + ProcessMemoryLimit/JobMemoryLimit (112..128) */
+			memcpy(job->extended_limits, ext, 64);
+			memcpy(job->extended_limits + 112, ext + 112, 16);
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_BASIC_UI_RESTRICTIONS: {
+		u32 uir;
+
+		if (buf_len != sizeof(uir)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&uir, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(uir))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			job->ui_restrictions = uir;
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_SECURITY_LIMIT:
+		if (buf_len != 40U)
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		break;
+	case GB_JOB_INFO_END_OF_JOB_TIME: {
+		u32 act;
+
+		if (buf_len != sizeof(act)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&act, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(act))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			job->end_of_job_action = act;
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_ASSOCIATE_COMPLETION: {
+		struct {
+			u64 key;
+			u64 port;
+		} acp;
+		PVOID new_iocp = NULL, old_iocp = NULL;
+
+		if (buf_len != sizeof(acp)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (!buf_ptr ||
+		    copy_from_user(&acp, (const void __user *)(uintptr_t)buf_ptr, sizeof(acp))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (acp.port) {
+			st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)acp.port,
+							  gb_io_completion_type,
+							  GB_IOCP_MODIFY_STATE, &new_iocp);
+			if (!NT_SUCCESS(st))
+				break;
+		}
+		gb_ps_job_lock_acquire();
+		old_iocp = job->iocp;
+		job->iocp = new_iocp;
+		job->iocp_key = acp.key;
+		gb_ps_job_lock_release();
+		if (old_iocp)
+			gb_ob_dereference(old_iocp);
+		break;
+	}
+	case GB_JOB_INFO_NOTIFICATION_LIMIT:
+	case GB_JOB_INFO_NOTIFICATION_LIMIT_2: {
+		u8 notif[72];
+
+		if (buf_len != sizeof(notif)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(notif, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(notif))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			memcpy(job->notification_limit, notif, sizeof(notif));
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_CPU_RATE_CONTROL: {
+		u8 rate[12];
+
+		if (buf_len != sizeof(rate)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(rate, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(rate))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			memcpy(job->cpu_rate_control, rate, sizeof(rate));
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_COMPLETION_FILTER: {
+		u32 flt;
+
+		if (buf_len != sizeof(flt)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(&flt, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(flt))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			job->completion_filter = flt;
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	case GB_JOB_INFO_NET_RATE_CONTROL: {
+		u8 net[24];
+
+		if (buf_len != sizeof(net)) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		} else if (!buf_ptr ||
+			   copy_from_user(net, (const void __user *)(uintptr_t)buf_ptr,
+					  sizeof(net))) {
+			st = STATUS_ACCESS_VIOLATION;
+		} else {
+			gb_ps_job_lock_acquire();
+			memcpy(job->net_rate_control, net, sizeof(net));
+			gb_ps_job_lock_release();
+		}
+		break;
+	}
+	default:
+		st = STATUS_INVALID_INFO_CLASS;
+		break;
+	}
+
+	gb_ob_dereference(job_obj);
+	return st;
 }

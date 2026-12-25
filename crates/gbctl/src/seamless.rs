@@ -45,7 +45,13 @@ const MAP_SHARED: c_int = 0x01;
 const WL_DISPLAY_ID: u32 = 1;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
+// Occluded-window capture pacing. The publisher bounds PrintWindow at 400ms.
+const CAPTURE_ACK_TIMEOUT_MS: u64 = 700;
+const CAPTURE_RETRY_MIN: Duration = Duration::from_millis(250);
+const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(4);
+
 // Win32 WM_NCHITTEST return values
+const HTCLIENT: i32 = 1;
 const HTCAPTION: i32 = 2;
 const HTLEFT: i32 = 10;
 const HTRIGHT: i32 = 11;
@@ -268,14 +274,19 @@ impl WmShm {
     ) -> Option<i32> {
         let cmd_seq_off = core::mem::offset_of!(GbWmHeader, cmd_seq);
         let ack_seq_off = core::mem::offset_of!(GbWmHeader, cmd_ack_seq);
-        let cur_seq = {
-            let cmd_seq_atom = self.atomic_u32_at(cmd_seq_off);
-            let ack_seq_atom = self.atomic_u32_at(ack_seq_off);
-            let cur = cmd_seq_atom.load(Ordering::Acquire);
-            if cur != ack_seq_atom.load(Ordering::Acquire) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        // One mailbox slot: a late acknowledgement of an earlier command that
+        // timed out still owns it. Wait for it within this command's budget
+        // instead of failing every later command for the session.
+        let cur_seq = loop {
+            let cur = self.atomic_u32_at(cmd_seq_off).load(Ordering::Acquire);
+            if cur == self.atomic_u32_at(ack_seq_off).load(Ordering::Acquire) {
+                break cur;
+            }
+            if Instant::now() >= deadline {
                 return None;
             }
-            cur
+            thread::sleep(Duration::from_millis(1));
         };
         let hp = self.hdr_mut_ptr();
         unsafe {
@@ -290,7 +301,6 @@ impl WmShm {
         let ack_seq_atom = self.atomic_u32_at(ack_seq_off);
         cmd_seq_atom.store(next_seq, Ordering::Release);
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
             if ack_seq_atom.load(Ordering::Acquire) == next_seq {
                 return Some(unsafe {
@@ -302,14 +312,23 @@ impl WmShm {
         None
     }
 
-    fn command(&mut self, op: u32, hwnd: u64, x: i32, y: i32) -> Result<i32, String> {
-        self.send_cmd(op, hwnd, x, y, 120)
-            .ok_or_else(|| format!("window publisher did not acknowledge command {op} for {hwnd}"))
+    /// Window-management commands are best effort. A slow or wedged target
+    /// window must never tear down the presenter; publisher liveness is judged
+    /// solely by `next_snapshot`.
+    fn command(&mut self, op: u32, hwnd: u64, x: i32, y: i32) -> Option<i32> {
+        let res = self.send_cmd(op, hwnd, x, y, 120);
+        if res.is_none() {
+            eprintln!("[seamless] command {op} hwnd=0x{hwnd:x} not acknowledged within 120ms");
+        }
+        res
     }
 
     fn capture_into(&mut self, hwnd: u64, dst: &mut [u8], expect_w: u32, expect_h: u32) -> bool {
         let previous = unsafe { ptr::read_volatile(ptr::addr_of!((*self.hdr_ptr()).cap_seq)) };
-        let send_res = self.send_cmd(GB_WM_CMD_CAPTURE, hwnd, 0, 0, 2000);
+        // The publisher abandons an unanswered PrintWindow after 400ms, so a
+        // longer wait only starves the Wayland loop (missed xdg_wm_base pings
+        // make the compositor grey out every window as "Not Responding").
+        let send_res = self.send_cmd(GB_WM_CMD_CAPTURE, hwnd, 0, 0, CAPTURE_ACK_TIMEOUT_MS);
         let Some(res) = send_res else {
             eprintln!(
                 "[seamless] capture_into hwnd=0x{hwnd:x} {expect_w}x{expect_h} timed out (prev_seq={previous})"
@@ -390,6 +409,7 @@ struct RootlessWin {
     frame_pending: bool,
     frames: Frames,
     last_capture: Option<Instant>,
+    capture_backoff: Duration,
     left: i32,
     top: i32,
     width: u32,
@@ -1142,6 +1162,7 @@ impl RootlessWl {
             frame_pending: false,
             frames: Frames::default(),
             last_capture: None,
+            capture_backoff: CAPTURE_RETRY_MIN,
             left: info.left,
             top: info.top,
             width: w,
@@ -1417,7 +1438,7 @@ pub fn run_seamless(
                     if let Some(&hwnd) = wl.surface_to_hwnd.get(&surf)
                         && hwnd != snap.foreground_hwnd
                     {
-                        wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0)?;
+                        wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0);
                     }
                 }
                 PendingAction::PointerDown {
@@ -1436,10 +1457,13 @@ pub fn run_seamless(
                             let tl_id = win.xdg_toplevel_id;
                             let is_popup = win.is_popup;
                             if hwnd != snap.foreground_hwnd && !is_popup {
-                                wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0)?;
+                                wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0);
                             }
                             if !is_popup && tl_id != 0 && wl.seat_id != 0 {
-                                let ht = wm.command(GB_WM_CMD_NCHITTEST, hwnd, wx, wy)?;
+                                // Unanswered hit test: deliver the click to the window.
+                                let ht = wm
+                                    .command(GB_WM_CMD_NCHITTEST, hwnd, wx, wy)
+                                    .unwrap_or(HTCLIENT);
                                 if ht == HTCAPTION {
                                     let (last_h, last_t) = wl.last_caption_click;
                                     let is_dbl = last_h == hwnd && time.wrapping_sub(last_t) <= 400;
@@ -1516,15 +1540,15 @@ pub fn run_seamless(
                 )
             };
             if let Some((rw, rh)) = resize {
-                wm.command(GB_WM_CMD_RESIZE, hwnd, rw as i32, rh as i32)?;
+                wm.command(GB_WM_CMD_RESIZE, hwnd, rw as i32, rh as i32);
             }
             if do_close {
-                wm.command(GB_WM_CMD_CLOSE, hwnd, 0, 0)?;
+                wm.command(GB_WM_CMD_CLOSE, hwnd, 0, 0);
             }
             if do_restore {
-                wm.command(GB_WM_CMD_RESTORE, hwnd, 0, 0)?;
+                wm.command(GB_WM_CMD_RESTORE, hwnd, 0, 0);
             } else if do_act && hwnd != snap.foreground_hwnd {
-                wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0)?;
+                wm.command(GB_WM_CMD_ACTIVATE, hwnd, 0, 0);
             }
         }
 
@@ -1626,13 +1650,18 @@ pub fn run_seamless(
                 if !occluders.is_empty()
                     && (!w.has_clean_pixels || occluders_changed)
                     && w.last_capture
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                        .is_none_or(|t| t.elapsed() >= w.capture_backoff)
                 {
                     w.last_capture = Some(Instant::now());
                     if wm.capture_into(info.hwnd, &mut w.back_pixels, rw, rh) {
                         w.has_clean_pixels = true;
                         w.dirty = true;
+                        w.capture_backoff = CAPTURE_RETRY_MIN;
                     } else {
+                        // A window that cannot answer PrintWindow keeps its last
+                        // pixels; retry with exponential backoff so it cannot
+                        // monopolise the presenter loop.
+                        w.capture_backoff = (w.capture_backoff * 2).min(CAPTURE_RETRY_MAX);
                         events.record(
                             "capture_failed",
                             format_args!(r#""pid":{},"hwnd":{}"#, info.pid, info.hwnd),

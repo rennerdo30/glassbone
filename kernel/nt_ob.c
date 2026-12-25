@@ -1959,6 +1959,9 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 			}
 			at = gb_ob_handle_index((HANDLE)(uintptr_t)h);
 			if (h >> 31 || at < 0 || at >= GB_OB_TABLE_MAX) {
+				if (unlikely(gb_trace_session))
+					pr_info("glassbone: inherit list rejects handle %#llx (not a table handle)\n",
+						h);
 				st = STATUS_INVALID_HANDLE;
 				goto out;
 			}
@@ -1989,12 +1992,25 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 	 */
 	if (selected) {
 		if (end > src->count) {
+			if (unlikely(gb_trace_session))
+				pr_info("glassbone: inherit list rejects handle %#zx (beyond table)\n",
+					(size_t)gb_ob_handle_value(end - 1, false));
 			st = STATUS_INVALID_HANDLE;
 			goto unlock;
 		}
 		for_each_set_bit(i, selected, end) {
-			if (!src->entries[i].object ||
-			    !(src->entries[i].attributes & GB_OBJ_INHERIT)) {
+			const struct gb_ob_handle_entry *e = &src->entries[i];
+
+			/* A gbexec reservation keeps no kernel inherit state: the
+			 * loader checks its own HANDLE_FLAG_INHERIT for the entry
+			 * and transfers the descriptor itself (skipped below).
+			 */
+			if (!e->object || (e->object != gb_ob_gbexec_object &&
+					   !(e->attributes & GB_OBJ_INHERIT))) {
+				if (unlikely(gb_trace_session))
+					pr_info("glassbone: inherit list rejects handle %#zx (%s)\n",
+						(size_t)gb_ob_handle_value(i, false),
+						e->object ? "not inheritable" : "no object");
 				st = STATUS_INVALID_HANDLE;
 				goto unlock;
 			}
@@ -2326,6 +2342,28 @@ u32 gb_ob_process_handle_count(PEPROCESS process)
 	for (i = 0; i < t->count; i++) {
 		if (t->entries[i].object)
 			n++;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return n;
+}
+
+/* Stores up to capacity handle values in table order. Returns how many exist. */
+u32 gb_ob_process_handle_values(PEPROCESS process, u32 *values, u32 capacity)
+{
+	struct gb_ob_handle_table *t = gb_ps_process_handle_table(process, NULL);
+	unsigned long flags;
+	size_t i;
+	u32 n = 0;
+
+	if (!t)
+		return 0;
+	spin_lock_irqsave(&t->lock, flags);
+	for (i = 0; i < t->count; i++) {
+		if (!t->entries[i].object)
+			continue;
+		if (n < capacity)
+			values[n] = (u32)(uintptr_t)gb_ob_handle_value(i, false);
+		n++;
 	}
 	spin_unlock_irqrestore(&t->lock, flags);
 	return n;
@@ -3617,6 +3655,52 @@ NTSTATUS gb_svc_NtSetInformationObject(const u64 *a)
  * Supports ObjectBasicInformation (0), ObjectNameInformation (1), and
  * ObjectTypeInformation (2) for kernel object manager handles.
  */
+/* References what a user handle names, including the process and thread pseudo handles. */
+static NTSTATUS gb_ob_reference_compared(HANDLE handle, PVOID *object)
+{
+	if (handle == (HANDLE)(LONG_PTR)-1 || handle == (HANDLE)(LONG_PTR)-2) {
+		*object = handle == (HANDLE)(LONG_PTR)-1 ? (PVOID)gb_ps_current_process() :
+							   (PVOID)gb_ps_current_thread();
+		if (!*object || !gb_ps_reference(*object)) {
+			*object = NULL;
+			return STATUS_INVALID_HANDLE;
+		}
+		return STATUS_SUCCESS;
+	}
+	*object = NULL;
+	if (gb_ob_is_kernel_handle(handle))
+		return STATUS_INVALID_HANDLE;
+	return gb_ob_reference_by_handle(handle, NULL, object, NULL);
+}
+
+/* NtCompareObjects(HANDLE FirstObjectHandle, HANDLE SecondObjectHandle) */
+NTSTATUS gb_svc_NtCompareObjects(const u64 *a)
+{
+	HANDLE first = (HANDLE)(uintptr_t)a[0], second = (HANDLE)(uintptr_t)a[1];
+	PVOID obj1, obj2;
+	NTSTATUS st;
+
+	st = gb_ob_reference_compared(first, &obj1);
+	if (st)
+		return st;
+	st = gb_ob_reference_compared(second, &obj2);
+	if (st) {
+		gb_ob_dereference(obj1);
+		return st;
+	}
+	/* All gbexec reservations share one placeholder object: only the same
+	 * table entry is known to name the same loader object.
+	 */
+	if (obj1 != obj2)
+		st = STATUS_NOT_SAME_OBJECT;
+	else if (obj1 == gb_ob_gbexec_object &&
+		 gb_ob_handle_index(first) != gb_ob_handle_index(second))
+		st = STATUS_NOT_SUPPORTED;
+	gb_ob_dereference(obj2);
+	gb_ob_dereference(obj1);
+	return st;
+}
+
 NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 {
 	u32 info_class = (u32)a[1];

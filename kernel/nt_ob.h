@@ -123,6 +123,7 @@ void gb_ob_destroy_handle_table(PEPROCESS process, void *table);
 void gb_ob_free_handle_table_memory(void *table);
 /* Live count of open handles in `process`'s table. */
 u32  gb_ob_process_handle_count(PEPROCESS process);
+u32  gb_ob_process_handle_values(PEPROCESS process, u32 *values, u32 capacity);
 
 /* GLASSBONE_IOC_HANDLE; returns -errno for malformed requests */
 struct gb_handle_op;

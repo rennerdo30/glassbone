@@ -174,8 +174,39 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             };
             Some(terminate(name, handle, args[1] as u32))
         }
-        "NtOpenProcess" | "NtGetNextProcess" => {
+        "NtOpenProcess"
+        | "NtGetNextProcess"
+        | "NtCreateJobObject"
+        | "NtOpenJobObject"
+        | "NtTerminateJobObject"
+        | "NtQueryInformationJobObject"
+        | "NtSetInformationJobObject" => {
             Some(call_kernel(name, args).unwrap_or(STATUS_NOT_IMPLEMENTED))
+        }
+        "NtAssignProcessToJobObject" => {
+            let mut adj = *args;
+            if is_current_process(args[1]) {
+                adj[1] = CURRENT_PROCESS;
+            }
+            Some(call_kernel(name, &adj).unwrap_or(STATUS_NOT_IMPLEMENTED))
+        }
+        "NtCompareObjects" => {
+            let mut adj = *args;
+            for h in &mut adj[..2] {
+                if is_current_process(*h) {
+                    *h = CURRENT_PROCESS;
+                } else if is_current_thread(*h) {
+                    *h = CURRENT_THREAD;
+                }
+            }
+            Some(call_kernel(name, &adj).unwrap_or(STATUS_NOT_IMPLEMENTED))
+        }
+        "NtIsProcessInJob" => {
+            let mut adj = *args;
+            if is_current_process(args[0]) {
+                adj[0] = CURRENT_PROCESS;
+            }
+            Some(call_kernel(name, &adj).unwrap_or(STATUS_NOT_IMPLEMENTED))
         }
         "NtGetNextThread"
         | "NtReadVirtualMemory"

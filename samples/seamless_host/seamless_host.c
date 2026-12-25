@@ -191,29 +191,71 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
-static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
-    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
-        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx invisible/iconic\n",
-                (unsigned long long)(uintptr_t)hwnd);
-        fflush(stderr);
-        return 0;
-    }
-    RECT r = {0};
-    if (!GetWindowRect(hwnd, &r)) {
-        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx GetWindowRect gle=%lu\n",
-                (unsigned long long)(uintptr_t)hwnd, GetLastError());
-        fflush(stderr);
-        return 0;
-    }
-    int w = r.right - r.left;
-    int h = r.bottom - r.top;
-    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h * 4u > GB_WM_CAP_CAP) {
-        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d invalid\n",
-                (unsigned long long)(uintptr_t)hwnd, w, h);
-        fflush(stderr);
-        return 0;
-    }
+/*
+ * PrintWindow is a synchronous cross-thread request (WM_PRINT / redirection
+ * render) answered by the window's owning thread. A hung or dying owner never
+ * answers, so the capture runs on a disposable worker thread that renders into
+ * private memory. The publisher thread waits a bounded time, then abandons the
+ * job and quarantines the HWND; the shared capture buffer is only written by
+ * the publisher thread, so a late worker can never tear a newer capture.
+ */
+#define GB_CAPTURE_TIMEOUT_MS 400u
+#define GB_CAPTURE_MAX_WEDGED 8u
 
+typedef struct {
+    volatile LONG refs;
+    HANDLE done;
+    HWND hwnd;
+    int w;
+    int h;
+    uint8_t *pixels;
+    int ok;
+} CaptureJob;
+
+typedef struct {
+    HWND hwnd;
+    CaptureJob *job;
+} WedgedCapture;
+
+static WedgedCapture g_wedged[GB_CAPTURE_MAX_WEDGED];
+static HDESK g_desktop; /* workers bind the observed desktop before any GUI call */
+static uint32_t g_wedged_count;
+
+static void capture_job_release(CaptureJob *job) {
+    if (InterlockedDecrement(&job->refs) != 0) return;
+    if (job->done) CloseHandle(job->done);
+    free(job->pixels);
+    free(job);
+}
+
+/* Drop quarantine entries whose abandoned PrintWindow finally returned (or
+ * whose window is gone: its worker unblocks once the owner is torn down). */
+static void reap_wedged_captures(void) {
+    uint32_t i = 0;
+    while (i < g_wedged_count) {
+        if (WaitForSingleObject(g_wedged[i].job->done, 0) == WAIT_OBJECT_0) {
+            fprintf(stderr, "[seamless-host] capture hwnd=0x%llx recovered\n",
+                    (unsigned long long)(uintptr_t)g_wedged[i].hwnd);
+            fflush(stderr);
+            capture_job_release(g_wedged[i].job);
+            g_wedged[i] = g_wedged[--g_wedged_count];
+            continue;
+        }
+        i++;
+    }
+}
+
+static int capture_is_wedged(HWND hwnd) {
+    for (uint32_t i = 0; i < g_wedged_count; i++) {
+        if (g_wedged[i].hwnd == hwnd) return 1;
+    }
+    return 0;
+}
+
+static int render_hwnd_pixels(CaptureJob *job) {
+    HWND hwnd = job->hwnd;
+    int w = job->w;
+    int h = job->h;
     HDC screen_dc = GetDC(NULL);
     if (!screen_dc) {
         fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d GetDC gle=%lu\n",
@@ -259,13 +301,7 @@ static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
             ok = pw2;
         }
         if (ok) {
-            uint32_t stride = (uint32_t)w * 4u;
-            memcpy(dst_buf, bits, (size_t)stride * (size_t)h);
-            hdr->cap_hwnd = (uint64_t)(uintptr_t)hwnd;
-            hdr->cap_width = (uint32_t)w;
-            hdr->cap_height = (uint32_t)h;
-            hdr->cap_stride = stride;
-            hdr->cap_seq++;
+            memcpy(job->pixels, bits, (size_t)w * 4u * (size_t)h);
         } else {
             fprintf(stderr,
                     "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d pw2=%d(gle=%lu) pw0=%d(gle=%lu)\n",
@@ -281,6 +317,93 @@ static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
     }
     DeleteDC(mem_dc);
     ReleaseDC(NULL, screen_dc);
+    return ok;
+}
+
+static DWORD WINAPI capture_worker(LPVOID param) {
+    CaptureJob *job = (CaptureJob *)param;
+    job->ok = (g_desktop && SetThreadDesktop(g_desktop)) ? render_hwnd_pixels(job) : 0;
+    MemoryBarrier();
+    SetEvent(job->done);
+    capture_job_release(job);
+    return 0;
+}
+
+static int capture_hwnd_pixels(HWND hwnd, uint8_t *dst_buf, GbWmHeader *hdr) {
+    reap_wedged_captures();
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx invisible/iconic\n",
+                (unsigned long long)(uintptr_t)hwnd);
+        fflush(stderr);
+        return 0;
+    }
+    /* An unanswered capture is still outstanding: the owner thread is not
+     * servicing requests, so a second one would only park another worker. */
+    if (capture_is_wedged(hwnd) || g_wedged_count >= GB_CAPTURE_MAX_WEDGED) {
+        return 0;
+    }
+    RECT r = {0};
+    if (!GetWindowRect(hwnd, &r)) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx GetWindowRect gle=%lu\n",
+                (unsigned long long)(uintptr_t)hwnd, GetLastError());
+        fflush(stderr);
+        return 0;
+    }
+    int w = r.right - r.left;
+    int h = r.bottom - r.top;
+    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h * 4u > GB_WM_CAP_CAP) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx rect=%dx%d invalid\n",
+                (unsigned long long)(uintptr_t)hwnd, w, h);
+        fflush(stderr);
+        return 0;
+    }
+
+    CaptureJob *job = (CaptureJob *)calloc(1, sizeof(*job));
+    if (!job) return 0;
+    job->refs = 2; /* publisher + worker */
+    job->hwnd = hwnd;
+    job->w = w;
+    job->h = h;
+    job->pixels = (uint8_t *)malloc((size_t)w * 4u * (size_t)h);
+    job->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!job->pixels || !job->done) {
+        job->refs = 1;
+        capture_job_release(job);
+        return 0;
+    }
+    HANDLE th = CreateThread(NULL, 256u * 1024u, capture_worker, job,
+                             STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!th) {
+        fprintf(stderr, "[seamless-host] capture failed hwnd=0x%llx CreateThread gle=%lu\n",
+                (unsigned long long)(uintptr_t)hwnd, GetLastError());
+        fflush(stderr);
+        job->refs = 1;
+        capture_job_release(job);
+        return 0;
+    }
+    CloseHandle(th);
+
+    if (WaitForSingleObject(job->done, GB_CAPTURE_TIMEOUT_MS) != WAIT_OBJECT_0) {
+        fprintf(stderr, "[seamless-host] capture hwnd=0x%llx rect=%dx%d unanswered after %ums; quarantined\n",
+                (unsigned long long)(uintptr_t)hwnd, w, h, GB_CAPTURE_TIMEOUT_MS);
+        fflush(stderr);
+        g_wedged[g_wedged_count].hwnd = hwnd;
+        g_wedged[g_wedged_count].job = job; /* keeps the publisher reference */
+        g_wedged_count++;
+        return 0;
+    }
+    MemoryBarrier();
+    int ok = job->ok;
+    if (ok) {
+        uint32_t stride = (uint32_t)w * 4u;
+        memcpy(dst_buf, job->pixels, (size_t)stride * (size_t)h);
+        hdr->cap_hwnd = (uint64_t)(uintptr_t)hwnd;
+        hdr->cap_width = (uint32_t)w;
+        hdr->cap_height = (uint32_t)h;
+        hdr->cap_stride = stride;
+        hdr->cap_seq++;
+    }
+    capture_job_release(job);
     return ok;
 }
 
@@ -416,6 +539,7 @@ int main(void) {
     if (need_switch && !SwitchDesktop(dk)) {
         fprintf(stderr, "[seamless-host] SwitchDesktop(Default) warning gle=%lu\n", GetLastError());
     }
+    g_desktop = dk;
     if (!SetThreadDesktop(dk)) {
         fprintf(stderr, "[seamless-host] SetThreadDesktop(Default) failed (%lu)\n", GetLastError());
         CloseDesktop(dk);

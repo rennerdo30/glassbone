@@ -132,9 +132,24 @@ class Architecture(unittest.TestCase):
         entry = (ROOT / "kernel/glassbone_main.c").read_text(encoding="utf-8")
         self.assertLess(entry.index("gb_nt_register_image(filp, &images[i]"), entry.index("gb_ps_arm_start_suspended("))
         core = (ROOT / "kernel/nt_section.c").read_text(encoding="utf-8")
-        self.assertIn("gb_ps_get_vm_target(proc, &target)", core)
+        self.assertIn("gb_ps_get_vm_target(proc, target)", core)
+        self.assertIn("gb_sec_get_target(handle, GB_SEC_PROCESS_QUERY, &proc, &target)", core)
+        self.assertIn("GB_SEC_PROCESS_VM_OPERATION, &proc, &target)", core)
+        runtime = (EXEC / "runtime.rs").read_text(encoding="utf-8")
+        self.assertIn('kernel_service("NtProtectVirtualMemory")', runtime)
         self.assertIn("gb_nt_query_registered_image(target->task, mm, addr, info,", core)
         self.assertIn("gb_private_query(mm, task_tgid_vnr(target->task)", core)
+
+    def test_job_objects_belong_to_the_kernel(self):
+        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
+        self.assertNotRegex(nt, r'"Nt\w*JobObject"\s*(?:\||=>)')
+        services = (ROOT / "kernel/nt_services.c").read_text(encoding="utf-8")
+        for name in ("NtCreateJobObject", "NtOpenJobObject", "NtAssignProcessToJobObject",
+                     "NtTerminateJobObject", "NtIsProcessInJob", "NtQueryInformationJobObject",
+                     "NtSetInformationJobObject", "NtCompareObjects"):
+            self.assertIn(f"gb_svc_{name} }}", services)
+        child = (ROOT / "kernel/nt_child.c").read_text(encoding="utf-8")
+        self.assertIn("gb_ps_job_inherit(c->parent_process, proc, c->breakaway)", child)
 
     def test_kernel_queues_are_the_only_source_of_native_worker_starts(self):
         iocp = (EXEC / "nt_syscalls/kernel_iocp.rs").read_text(encoding="utf-8")

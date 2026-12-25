@@ -1428,7 +1428,10 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
 
 pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
     if !is_current_process_handle(args[0]) {
-        return crate::nt_syscalls::STATUS_NOT_IMPLEMENTED;
+        return kernel_service("NtProtectVirtualMemory")
+            .map_or(crate::nt_syscalls::STATUS_NOT_IMPLEMENTED, |id| {
+                kernel_service_call(id, args)
+            });
     }
     let base_ptr = args[1] as *mut u64;
     let size_ptr = args[2] as *mut u64;
