@@ -104,6 +104,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 /* ---- NT ALPC ABI constants (exact x64 Windows 11 26100 layouts) ---- */
 
 #define GB_PORT_MESSAGE_LEN          0x28U
+#define GB_PORT_MESSAGE32_LEN        0x18U
 #define GB_MAX_PORT_MESSAGE_TOTAL    0xFFFFU
 #define GB_ALPC_PORT_ALL_ACCESS      0x001F0001U
 #define GB_OBJ_INHERIT               0x00000002U
@@ -122,6 +123,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 
 #define GB_ALPC_MSGFLG_SYNC_REQUEST  0x00020000U
 #define GB_ALPC_MSGFLG_WOW64_CALL    0x80000000U /* attributes use the 32-bit layout */
+#define GB_ALPC_MSGFLG_MESSAGE64     0x40000000U /* ... but the message header is the x64 one */
 
 #define GB_ALPC_ATTR_SECURITY        0x80000000U
 #define GB_ALPC_ATTR_VIEW            0x40000000U
@@ -1302,6 +1304,62 @@ static struct gb_alpc_port *gb_alpc_find_port_locked(const char *key)
 	return NULL;
 }
 
+/* ---- Message headers of 32-bit callers ---- */
+
+/* 32-bit rpcrt4 builds x64 headers and says so. Other 32-bit callers, such as
+ * CoreMessaging, pass the header their own ntdll declares.
+ */
+struct gb_port_message32_u {
+	u16 data_length;
+	u16 total_length;
+	u16 type;
+	u16 data_info_offset;
+	u32 unique_process;
+	u32 unique_thread;
+	u32 message_id;
+	u32 callback_id;
+};
+static_assert(sizeof(struct gb_port_message32_u) == GB_PORT_MESSAGE32_LEN);
+
+static u32 gb_alpc_header_len(u32 msg_flags)
+{
+	return (msg_flags & (GB_ALPC_MSGFLG_WOW64_CALL | GB_ALPC_MSGFLG_MESSAGE64)) ==
+	       GB_ALPC_MSGFLG_WOW64_CALL ? GB_PORT_MESSAGE32_LEN : GB_PORT_MESSAGE_LEN;
+}
+
+/* Nonzero on a fault, like the copy helpers. */
+static int gb_alpc_header_in(bool from_kernel, u32 hdr_len, struct gb_port_message_u *pm, u64 ptr)
+{
+	struct gb_port_message32_u n;
+
+	if (hdr_len == GB_PORT_MESSAGE_LEN)
+		return gb_alpc_copy_in(from_kernel, pm, ptr, sizeof(*pm)) ? 1 : 0;
+	if (gb_alpc_copy_in(from_kernel, &n, ptr, sizeof(n)))
+		return 1;
+	*pm = (struct gb_port_message_u){
+		.data_length = n.data_length, .total_length = n.total_length, .type = n.type,
+		.data_info_offset = n.data_info_offset, .unique_process = n.unique_process,
+		.unique_thread = n.unique_thread, .message_id = n.message_id,
+		.callback_id = n.callback_id,
+	};
+	return 0;
+}
+
+static int gb_alpc_header_out(bool from_kernel, u32 hdr_len, u64 ptr,
+			      const struct gb_port_message_u *pm)
+{
+	struct gb_port_message32_u n = {
+		.data_length = pm->data_length, .total_length = pm->total_length, .type = pm->type,
+		.data_info_offset = pm->data_info_offset, .unique_process = (u32)pm->unique_process,
+		.unique_thread = (u32)pm->unique_thread, .message_id = pm->message_id,
+		.callback_id = pm->callback_id,
+	};
+
+	if (hdr_len == GB_PORT_MESSAGE_LEN)
+		return gb_alpc_copy_out(from_kernel, ptr, pm, sizeof(*pm)) ? 1 : 0;
+	return gb_alpc_copy_out(from_kernel, ptr, &n, sizeof(n)) ? 1 : 0;
+}
+
 /* ---- Attribute offset layout (matches ntdll!AlpcGetHeaderSize) ---- */
 
 static const struct {
@@ -1947,7 +2005,8 @@ static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alp
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, struct gb_alpc_port *port, struct gb_alpc_msg *m,
+static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
+				    struct gb_alpc_port *port, struct gb_alpc_msg *m,
 				    u64 recv_msg_ptr, u64 buf_len_ptr, u64 recv_attr_ptr,
 				    size_t max_total)
 {
@@ -1965,7 +2024,7 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, struct gb_alpc_p
 	bool reply_cont = (is_reply || is_dgram) &&
 			  ((m->view_file && m->view_size > 0) || m->handle_cnt > 0U);
 	NTSTATUS st;
-	size_t total = GB_PORT_MESSAGE_LEN + m->data_len;
+	size_t total = hdr_len + m->data_len;
 
 	if (total > max_total) {
 		if (buf_len_ptr &&
@@ -1983,10 +2042,10 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, struct gb_alpc_p
 	pm.message_id = m->msg_id;
 	pm.callback_id = m->callback_id;
 
-	if (gb_alpc_copy_out(from_kernel, recv_msg_ptr, &pm, sizeof(pm)))
+	if (gb_alpc_header_out(from_kernel, hdr_len, recv_msg_ptr, &pm))
 		return STATUS_ACCESS_VIOLATION;
 	if (m->data_len > 0 && m->data) {
-		if (gb_alpc_copy_out(from_kernel, (recv_msg_ptr + GB_PORT_MESSAGE_LEN), m->data, m->data_len))
+		if (gb_alpc_copy_out(from_kernel, (recv_msg_ptr + hdr_len), m->data, m->data_len))
 			return STATUS_ACCESS_VIOLATION;
 	}
 	if (buf_len_ptr &&
@@ -2586,6 +2645,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 	u64 out_ptr = a[0];
 	u32 conn_flags = (u32)a[4];
 	const bool wow = conn_flags & GB_ALPC_MSGFLG_WOW64_CALL;
+	const u32 hdr_len = gb_alpc_header_len(conn_flags);
 	u64 conn_msg_ptr = a[6];
 	u64 buf_len_ptr = a[7];
 	u64 out_attr_ptr = a[8];
@@ -2640,12 +2700,12 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 	if (conn_msg_ptr) {
 		struct gb_port_message_u pm;
 
-		if (gb_alpc_copy_in(from_kernel, &pm, conn_msg_ptr, sizeof(pm))) {
+		if (gb_alpc_header_in(from_kernel, hdr_len, &pm, conn_msg_ptr)) {
 			gb_alpc_send_attrs_put(&out_sa);
 			return STATUS_ACCESS_VIOLATION;
 		}
 		req_len = pm.data_length;
-		if (req_len > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN) {
+		if (req_len > GB_MAX_PORT_MESSAGE_TOTAL - hdr_len) {
 			gb_alpc_send_attrs_put(&out_sa);
 			return STATUS_INVALID_PARAMETER;
 		}
@@ -2656,7 +2716,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 				return STATUS_NO_MEMORY;
 			}
 			if (gb_alpc_copy_in(from_kernel, req_data, (conn_msg_ptr +
-									    GB_PORT_MESSAGE_LEN), req_len)) {
+									    hdr_len), req_len)) {
 				kfree(req_data);
 				gb_alpc_send_attrs_put(&out_sa);
 				return STATUS_ACCESS_VIOLATION;
@@ -2945,28 +3005,27 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		if (smp_load_acquire(&conn->connect_state) != 1) {
 			if (conn_msg_ptr && conn->connect_reply && conn->connect_reply_len > 0) {
 				struct gb_port_message_u pm;
-				size_t cap = GB_PORT_MESSAGE_LEN + conn->connect_reply_len;
+				size_t cap = hdr_len + conn->connect_reply_len;
 				size_t copy_n;
 
 				if (!buf_len_ptr ||
 				    !gb_alpc_copy_in(from_kernel, &cap, buf_len_ptr, sizeof(cap))) {
-					copy_n = cap > GB_PORT_MESSAGE_LEN ?
+					copy_n = cap > hdr_len ?
 						 min_t(size_t, conn->connect_reply_len,
-						       cap - GB_PORT_MESSAGE_LEN) : 0;
+						       cap - hdr_len) : 0;
 					memset(&pm, 0, sizeof(pm));
 					pm.data_length = (u16)copy_n;
-					pm.total_length = (u16)(GB_PORT_MESSAGE_LEN + copy_n);
+					pm.total_length = (u16)(hdr_len + copy_n);
 					pm.type = GB_LPC_REPLY;
 					pm.unique_process = conn->server_pid;
 					pm.unique_thread = conn->server_tid;
-					(void)gb_alpc_copy_out(from_kernel, conn_msg_ptr,
-							       &pm, sizeof(pm));
+					(void)gb_alpc_header_out(from_kernel, hdr_len, conn_msg_ptr, &pm);
 					if (copy_n > 0)
 						(void)gb_alpc_copy_out(from_kernel,
-								       conn_msg_ptr + GB_PORT_MESSAGE_LEN,
+								       conn_msg_ptr + hdr_len,
 								       conn->connect_reply, copy_n);
 					if (buf_len_ptr) {
-						size_t total = GB_PORT_MESSAGE_LEN + copy_n;
+						size_t total = hdr_len + copy_n;
 
 						(void)gb_alpc_copy_out(from_kernel, buf_len_ptr,
 								       &total, sizeof(total));
@@ -2996,7 +3055,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 
 	if (conn_msg_ptr) {
 		struct gb_port_message_u pm;
-		size_t cap = GB_PORT_MESSAGE_LEN + conn->connect_reply_len;
+		size_t cap = hdr_len + conn->connect_reply_len;
 		size_t copy_n;
 
 		if (buf_len_ptr &&
@@ -3006,24 +3065,24 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
 		}
-		copy_n = cap > GB_PORT_MESSAGE_LEN ?
-			 min_t(size_t, conn->connect_reply_len, cap - GB_PORT_MESSAGE_LEN) : 0;
+		copy_n = cap > hdr_len ?
+			 min_t(size_t, conn->connect_reply_len, cap - hdr_len) : 0;
 		memset(&pm, 0, sizeof(pm));
 		pm.data_length = (u16)copy_n;
-		pm.total_length = (u16)(GB_PORT_MESSAGE_LEN + copy_n);
+		pm.total_length = (u16)(hdr_len + copy_n);
 		pm.type = GB_LPC_REPLY;
 		pm.unique_process = conn->server_pid;
 		pm.unique_thread = conn->server_tid;
-		if (gb_alpc_copy_out(from_kernel, conn_msg_ptr, &pm, sizeof(pm)) ||
+		if (gb_alpc_header_out(from_kernel, hdr_len, conn_msg_ptr, &pm) ||
 		    (copy_n > 0 && conn->connect_reply &&
-		     gb_alpc_copy_out(from_kernel, (conn_msg_ptr + GB_PORT_MESSAGE_LEN), conn->connect_reply, copy_n))) {
+		     gb_alpc_copy_out(from_kernel, (conn_msg_ptr + hdr_len), conn->connect_reply, copy_n))) {
 			gb_alpc_abort_connect(conn);
 			gb_alpc_conn_put(conn);
 			gb_alpc_inbox_put(cli_inbox);
 			return STATUS_ACCESS_VIOLATION;
 		}
 		if (buf_len_ptr) {
-			size_t total = GB_PORT_MESSAGE_LEN + copy_n;
+			size_t total = hdr_len + copy_n;
 
 			if (gb_alpc_copy_out(from_kernel, buf_len_ptr, &total,
 					 sizeof(total))) {
@@ -3591,11 +3650,12 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 	struct gb_alpc_conn *conn = NULL;
 	unsigned long flags;
 	HANDLE h = NULL;
+	const u32 hdr_len = gb_alpc_header_len((u32)a[2]);
 	NTSTATUS st;
 
 	if (!req_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (gb_alpc_copy_in(from_kernel, &pm, req_ptr, sizeof(pm)))
+	if (gb_alpc_header_in(from_kernel, hdr_len, &pm, req_ptr))
 		return STATUS_ACCESS_VIOLATION;
 	if (oa_ptr) {
 		OBJECT_ATTRIBUTES oa;
@@ -3615,18 +3675,18 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 			return STATUS_ACCESS_VIOLATION;
 		pa_flags = pa.flags;
 		has_pa = true;
-		if (pa.max_msg_len >= GB_PORT_MESSAGE_LEN &&
+		if (pa.max_msg_len >= hdr_len &&
 		    pa.max_msg_len <= GB_MAX_PORT_MESSAGE_TOTAL)
 			max_msg_len = (u32)pa.max_msg_len;
 	}
 	reply_len = pm.data_length;
-	if (reply_len > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN)
+	if (reply_len > GB_MAX_PORT_MESSAGE_TOTAL - hdr_len)
 		return STATUS_INVALID_PARAMETER;
 	if (reply_len > 0) {
 		reply_data = kmalloc(reply_len, GFP_KERNEL);
 		if (!reply_data)
 			return STATUS_NO_MEMORY;
-		if (gb_alpc_copy_in(from_kernel, reply_data, (req_ptr + GB_PORT_MESSAGE_LEN), reply_len)) {
+		if (gb_alpc_copy_in(from_kernel, reply_data, (req_ptr + hdr_len), reply_len)) {
 			kfree(reply_data);
 			return STATUS_ACCESS_VIOLATION;
 		}
@@ -4169,7 +4229,8 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, bool wow, struct gb_al
 	return STATUS_SUCCESS;
 }
 
-static struct gb_alpc_msg *gb_alpc_pop_matching(struct gb_alpc_inbox *in, u64 only_conn_id,
+static struct gb_alpc_msg *gb_alpc_pop_matching(struct gb_alpc_inbox *in, u32 hdr_len,
+						u64 only_conn_id,
 						size_t max_total, size_t *too_small_need)
 {
 	struct gb_alpc_msg *m;
@@ -4180,8 +4241,8 @@ static struct gb_alpc_msg *gb_alpc_pop_matching(struct gb_alpc_inbox *in, u64 on
 	list_for_each_entry(m, &in->msgs, node) {
 		if (only_conn_id && m->conn_id != only_conn_id)
 			continue;
-		if (GB_PORT_MESSAGE_LEN + m->data_len > max_total) {
-			*too_small_need = GB_PORT_MESSAGE_LEN + m->data_len;
+		if (hdr_len + m->data_len > max_total) {
+			*too_small_need = hdr_len + m->data_len;
 			spin_unlock_irqrestore(&in->lock, flags);
 			return NULL;
 		}
@@ -4275,6 +4336,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
 	u32 flags = (u32)a[1];
 	const bool wow = flags & GB_ALPC_MSGFLG_WOW64_CALL;
+	const u32 hdr_len = gb_alpc_header_len(flags);
 	u64 send_msg_ptr = a[2];
 	u64 send_attr_ptr = a[3];
 	u64 recv_msg_ptr = a[4];
@@ -4314,11 +4376,11 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 		struct gb_alpc_send_attrs sa = { };
 		struct gb_alpc_awaiting *aw = NULL, *iter;
 
-		if (gb_alpc_copy_in(from_kernel, &pm, send_msg_ptr, sizeof(pm))) {
+		if (gb_alpc_header_in(from_kernel, hdr_len, &pm, send_msg_ptr)) {
 			gb_ob_dereference(port_obj);
 			return STATUS_ACCESS_VIOLATION;
 		}
-		if (pm.data_length > GB_MAX_PORT_MESSAGE_TOTAL - GB_PORT_MESSAGE_LEN) {
+		if (pm.data_length > GB_MAX_PORT_MESSAGE_TOTAL - hdr_len) {
 			gb_ob_dereference(port_obj);
 			return STATUS_INVALID_PARAMETER;
 		}
@@ -4329,7 +4391,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				return STATUS_NO_MEMORY;
 			}
 			if (gb_alpc_copy_in(from_kernel, payload, (send_msg_ptr +
-									    GB_PORT_MESSAGE_LEN), pm.data_length)) {
+									    hdr_len), pm.data_length)) {
 				kfree(payload);
 				gb_ob_dereference(port_obj);
 				return STATUS_ACCESS_VIOLATION;
@@ -4612,7 +4674,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				kfree(payload);
 				gb_alpc_send_attrs_put(&sa);
 				if (sync && recv_msg_ptr) {
-					st = gb_alpc_deliver_msg(from_kernel, wow, port, krep, recv_msg_ptr,
+					st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, krep, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
 					gb_alpc_msg_free(krep);
@@ -4643,7 +4705,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 					krep->message_context = sa.msg_ctx;
 					krep->data = kzalloc(4, GFP_KERNEL);
 					krep->data_len = krep->data ? 4 : 0;
-					st = gb_alpc_deliver_msg(from_kernel, wow, port, krep, recv_msg_ptr,
+					st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, krep, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
 					gb_alpc_msg_free(krep);
@@ -4811,7 +4873,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						gb_alpc_cancel_request(dst_inbox, new_id);
 					if (sw.reply) {
 						sw.reply->message_context = sa.msg_ctx;
-						st = gb_alpc_deliver_msg(from_kernel, wow, port, sw.reply,
+						st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, sw.reply,
 									 recv_msg_ptr, buf_len_ptr,
 									 recv_attr_ptr, max_total);
 						gb_alpc_msg_free(sw.reply);
@@ -4859,12 +4921,12 @@ after_send:
 		if (timeout) {
 			if (!gb_ke_compute_deadline(*timeout, &deadline)) {
 				size_t need = 0;
-				struct gb_alpc_msg *m = gb_alpc_pop_matching(port->inbox,
+				struct gb_alpc_msg *m = gb_alpc_pop_matching(port->inbox, hdr_len,
 									     only_conn, max_total,
 									     &need);
 
 				if (m) {
-					st = gb_alpc_deliver_msg(from_kernel, wow, port, m, recv_msg_ptr,
+					st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, m, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
 					if (NT_SUCCESS(st) && port_ctx_out_ptr &&
@@ -4893,9 +4955,9 @@ after_send:
 			struct gb_alpc_msg *m;
 			int rc;
 
-			m = gb_alpc_pop_matching(port->inbox, only_conn, max_total, &need);
+			m = gb_alpc_pop_matching(port->inbox, hdr_len, only_conn, max_total, &need);
 			if (m) {
-				st = gb_alpc_deliver_msg(from_kernel, wow, port, m, recv_msg_ptr, buf_len_ptr,
+				st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, m, recv_msg_ptr, buf_len_ptr,
 							 recv_attr_ptr, max_total);
 				if (NT_SUCCESS(st) && port_ctx_out_ptr &&
 				    gb_alpc_copy_out(from_kernel, port_ctx_out_ptr,
