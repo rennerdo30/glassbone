@@ -47,6 +47,7 @@ void gb_alpc_trace_nonzero(const char *tag, u32 id, const void *buf, size_t len)
 void gb_pdc_trace_watch(const char *tag);
 
 NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *msg);
+void gb_alpc_send_process_moved(PVOID port_obj, PEPROCESS process);
 NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,
 					void *recv_msg, size_t *io_buf_len,
 					const LARGE_INTEGER *timeout);

@@ -308,7 +308,8 @@ void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done);
 PVOID gb_ps_get_primary_token(PEPROCESS process);
 PVOID gb_ps_get_primary_token_session(PEPROCESS process, u32 *session_id);
 NTSTATUS gb_ps_set_primary_token_session(PEPROCESS process, PVOID token, u32 session_id);
-NTSTATUS gb_ps_assign_exception_port(PEPROCESS process, PVOID port, u32 state_flags);
+NTSTATUS gb_ps_exchange_exception_port(PEPROCESS process, PVOID port, u32 state_flags,
+				       bool keep_state, PVOID *old_port);
 PVOID gb_ps_reference_exception_port(PEPROCESS process, u32 *state_flags);
 NTSTATUS gb_ps_register_thread_terminate_port(PETHREAD thread, PVOID port);
 bool  gb_ps_install_primary_token_if_null(PEPROCESS process, PVOID token);

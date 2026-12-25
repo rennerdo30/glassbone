@@ -2680,22 +2680,27 @@ void gb_ps_set_child_session(PEPROCESS process, struct gb_child_session *session
 		gb_child_session_put(old);
 }
 
-/* Ports are immutable after assignment, independent of the caller's handle. */
-NTSTATUS gb_ps_assign_exception_port(PEPROCESS process, PVOID port, u32 state_flags)
+/*
+ * Makes `port` the process's exception port. A port that was there before is replaced and comes
+ * back in `old_port`, with the reference the process held. With `keep_state` the call is refused
+ * while the process has state flags, so that a caller who does not know them cannot drop them.
+ */
+NTSTATUS gb_ps_exchange_exception_port(PEPROCESS process, PVOID port, u32 state_flags,
+				       bool keep_state, PVOID *old_port)
 {
 	struct gb_ps_object *obj;
 	unsigned long flags;
 	NTSTATUS st = STATUS_PROCESS_IS_TERMINATING;
 
-	if (!port || (state_flags & ~7U))
-		return STATUS_INVALID_PARAMETER;
+	*old_port = NULL;
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	obj = gb_ps_from_body(process);
 	if (obj && obj->is_process && obj->pid_hashed) {
-		if (obj->exception_port)
-			st = (NTSTATUS)0xC0000048U; /* STATUS_PORT_ALREADY_SET */
-		else {
+		if (keep_state && obj->exception_port_flags) {
+			st = STATUS_INVALID_PARAMETER;
+		} else {
 			gb_ob_reference(port);
+			*old_port = obj->exception_port;
 			obj->exception_port = port;
 			obj->exception_port_flags = state_flags;
 			st = STATUS_SUCCESS;

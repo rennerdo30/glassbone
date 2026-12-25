@@ -155,12 +155,30 @@ static void exercise(uint64_t port, uint64_t other, enum mode mode)
 	CHECK(r.response == (mode == GOOD ? 6 : UNWRITTEN));
 }
 
+struct exception_port {
+	uint64_t port;
+	uint32_t flags, pad;
+};
+
+/* The former exception port gets the id of the process that left it (message type 13). */
+static void expect_moved(uint64_t port)
+{
+	uint8_t buf[128] = { 0 };
+	uint64_t size = sizeof(buf);
+	int64_t timeout = -20000000;
+
+	CHECK(CALL("NtAlpcSendWaitReceivePort", port, 0, 0, 0, PTR(buf), PTR(&size), 0,
+		   PTR(&timeout)) == 0);
+	CHECK(size == 0x30 && word(buf) == 0x00300008 && buf[4] == 13);
+	CHECK(word(buf + 0x28) && word(buf + 0x28) == word(buf + 8));
+}
+
 int main(void)
 {
 	uint32_t response = UNWRITTEN;
 	struct unicode_string invalid = { 3, 4, 0, 1 };
 	uint64_t param = PTR(&invalid), port, other = 0;
-	struct { uint64_t port; uint32_t flags, pad; } process_port = { 0 };
+	struct exception_port process_port = { 0 }, taken;
 
 	alarm(12);
 	fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
@@ -198,8 +216,21 @@ int main(void)
 	process_port.flags = 0;
 	CHECK(CALL("NtSetInformationProcess", UINT64_MAX, 8, PTR(&process_port),
 		   sizeof(process_port)) == 0);
+	/* A port with state flags: the long form reports them, the short form must not drop them */
+	process_port.flags = 5;
+	CHECK(CALL("NtSetInformationProcess", UINT64_MAX, 8, PTR(&process_port),
+		   sizeof(process_port)) == 0 && process_port.flags == 0);
+	expect_moved(process_port.port);
 	CHECK(CALL("NtSetInformationProcess", UINT64_MAX, 8, PTR(&port), sizeof(port)) ==
-	      (int32_t)0xc0000048); /* STATUS_PORT_ALREADY_SET */
+	      INVALID_PARAMETER);
+	/* Another port takes the process over; the owner of the old one is told */
+	taken = (struct exception_port){ port, 0, 0 };
+	CHECK(CALL("NtSetInformationProcess", UINT64_MAX, 8, PTR(&taken), sizeof(taken)) == 0 &&
+	      taken.flags == 5);
+	expect_moved(process_port.port);
+	CHECK(CALL("NtSetInformationProcess", UINT64_MAX, 8, PTR(&process_port.port),
+		   sizeof(process_port.port)) == 0);
+	expect_moved(port);
 	exercise(process_port.port, port, GOOD);
 	exercise(process_port.port, port, DROP);
 	CHECK(CALL("NtRaiseHardError", TEST_STATUS, 0, 0, 0, 1, PTR(&response)) == DISCONNECTED);

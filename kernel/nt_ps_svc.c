@@ -1782,7 +1782,15 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	return st;
 }
 
-/* Both the original single HANDLE and PROCESS_EXCEPTION_PORT are in use. */
+#define GB_EXCEPTION_PORT_STATE_MASK  7U
+
+/*
+ * Both the original single HANDLE and PROCESS_EXCEPTION_PORT are in use. The long form reports the
+ * state flags the process had and then replaces port and flags. That is how a csrss takes over a
+ * process that another session created: the creator's csrss registered it first, the csrss of the
+ * process's own session finds it at its first connection. The owner of the port that was replaced
+ * is told, and forgets the process.
+ */
 static NTSTATUS gb_ps_set_exception_port(PEPROCESS proc, ACCESS_MASK granted,
 										 u64 address, u32 length)
 {
@@ -1791,25 +1799,45 @@ static NTSTATUS gb_ps_set_exception_port(PEPROCESS proc, ACCESS_MASK granted,
 		u32 flags;
 		u32 pad;
 	} req = { 0 };
+	PVOID port, old_port, had_port;
+	u32 had_flags;
 	HANDLE h;
-	PVOID port;
 	NTSTATUS st;
 
 	if (length != sizeof(req.port) && length != sizeof(req))
 		return STATUS_INFO_LENGTH_MISMATCH;
-	if (!(granted & 0x200U)) /* PROCESS_SET_INFORMATION */
-		return STATUS_ACCESS_DENIED;
-	if (!gb_se_single_privilege_check(7, UserMode))
-		return STATUS_PRIVILEGE_NOT_HELD;
 	if (copy_from_user(&req, (const void __user *)(uintptr_t)address, length))
 		return STATUS_ACCESS_VIOLATION;
+	if (req.flags & ~GB_EXCEPTION_PORT_STATE_MASK)
+		return STATUS_INVALID_PARAMETER;
+	if (!gb_se_single_privilege_check(7, UserMode))
+		return STATUS_PRIVILEGE_NOT_HELD;
 	h = (HANDLE)(uintptr_t)req.port;
 	if (!h || gb_ob_is_kernel_handle(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_alpc_port_type, &port, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_ps_assign_exception_port(proc, port, req.flags);
+	if (!(granted & GB_PROCESS_SUSPEND_RESUME)) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	if (length == sizeof(req)) {
+		had_port = gb_ps_reference_exception_port(proc, &had_flags);
+		if (had_port)
+			gb_ob_dereference(had_port);
+		if (put_user(had_flags, (u32 __user *)(uintptr_t)(address + offsetof(typeof(req),
+										 flags)))) {
+			st = STATUS_ACCESS_VIOLATION;
+			goto out;
+		}
+	}
+	st = gb_ps_exchange_exception_port(proc, port, req.flags, length != sizeof(req), &old_port);
+	if (old_port) {
+		gb_alpc_send_process_moved(old_port, proc);
+		gb_ob_dereference(old_port);
+	}
+out:
 	gb_ob_dereference(port);
 	return st;
 }

@@ -116,6 +116,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_ERROR_EVENT           9U
 #define GB_LPC_CONNECTION_REQUEST    10U
 #define GB_LPC_CONNECTION_REPLY      11U
+#define GB_LPC_PROCESS_MOVED         13U /* data: the id of a process that has a new exception port */
 #define GB_LPC_TYPE_MASK             0x00FFU
 #define GB_LPC_CONTINUATION_REQUIRED 0x2000U
 #define GB_LPC_NO_IMPERSONATE        0x4000U
@@ -6529,7 +6530,8 @@ NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *kmsg)
 	}
 	msg->msg_id = gb_alpc_alloc_msg_id();
 	msg->callback_id = pm.callback_id;
-	msg->msg_type = GB_LPC_DATAGRAM | (pm.type & 0x8000U);
+	msg->msg_type = (pm.type & GB_LPC_TYPE_MASK) == GB_LPC_PROCESS_MOVED ?
+			GB_LPC_PROCESS_MOVED : GB_LPC_DATAGRAM | (pm.type & 0x8000U);
 	if (port->conn) {
 		msg->conn_id = port->conn->id;
 		msg->conn = port->conn;
@@ -6542,6 +6544,24 @@ NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *kmsg)
 	msg->data_len = pm.data_length;
 	gb_alpc_inbox_push(dst, msg);
 	return STATUS_SUCCESS;
+}
+
+/* Tells the owner of a process's former exception port that the process has another one now. */
+void gb_alpc_send_process_moved(PVOID port_obj, PEPROCESS process)
+{
+	struct {
+		struct gb_port_message_u header;
+		u64 process_id;
+	} req = {
+		.header = {
+			.data_length = sizeof(req.process_id),
+			.total_length = sizeof(req),
+			.type = GB_LPC_PROCESS_MOVED,
+		},
+		.process_id = (u64)(uintptr_t)gb_ps_process_id(process),
+	};
+
+	gb_alpc_kernel_request_port(port_obj, &req);
 }
 
 /* A cancelled kernel call must leave neither a queued message with stale
