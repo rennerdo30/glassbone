@@ -274,7 +274,9 @@ and trace sessions (`EtwStartLoggerCode`, `EtwStopLoggerCode`, `EtwQueryLoggerCo
   policy, the `ProductPolicy` value of `ProductOptions`, cached at the first query: exact
   names in a sorted index, as ntoskrnl's `SLQueryLicenseValueInternal`. The names ntoskrnl
   answers from kernel providers (expiration date and similar) are not cached values and are
-  not found here.
+  not found here. The second route, `SystemPolicyInformation`, is an opaque message to the
+  policy store of `clipsp.sys`; that driver does not run here, so nothing is found there
+  either and callers use their defaults.
 - `NtSerializeBoot` (`driver_host.c`) returns at once: ntoskrnl waits until Plug and Play has
   enumerated the system devices, and the driver host has no enumeration in flight once user
   mode runs. Its SeTcbPrivilege check waits for K4.

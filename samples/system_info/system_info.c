@@ -27,6 +27,7 @@
 #define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED        ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL     ((int32_t)0xC0000023)
+#define STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034)
 #define STATUS_PRIVILEGE_NOT_HELD   ((int32_t)0xC0000061)
 #define STATUS_INVALID_CPU_SET      ((int32_t)0xC00001AF)
 
@@ -951,9 +952,15 @@ static void test_round11_sysinfo_classes(void)
 			uint32_t in_sz, out_sz, ver, res;
 		} pol = { PTR(dummy_in), PTR(dummy_out), sizeof(dummy_in), sizeof(dummy_out), 1U, 0U };
 
-		CHECK(qsi(0x86U, &pol, sizeof(pol), &ret_len) == (int32_t)0xC000003E &&
+		/*
+		 * Windows answers a malformed message with STATUS_DATA_ERROR. The messages are
+		 * opaque here, so every one counts as a question that has no answer: the
+		 * session manager then uses its defaults, while any other error makes it
+		 * refuse every sign-in.
+		 */
+		CHECK(qsi(0x86U, &pol, sizeof(pol), &ret_len) == STATUS_OBJECT_NAME_NOT_FOUND &&
 		      ret_len == 32U,
-		      "PolicyInfo(0x86): unrecognized payload returns STATUS_DATA_ERROR");
+		      "PolicyInfo(0x86): an unknown policy is not found");
 	}
 
 	/* 0x8A SystemMemoryTopologyInformation: 48 bytes (16B header + 1 run) */

@@ -973,8 +973,11 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 	case GB_SYSINFO_POLICY: {
 		/*
 		 * SystemPolicyInformation (0x86 / 134): 32-byte SYSTEM_POLICY_INFORMATION.
-		 * Empty input returns STATUS_BUFFER_TOO_SMALL (ret=32); opaque WarBird/CLIPSP
-		 * payloads without clipsp.sys return STATUS_DATA_ERROR (ret=32), matching Win11.
+		 * Empty input returns STATUS_BUFFER_TOO_SMALL (ret=32). The request is an opaque
+		 * message to the policy store of clipsp.sys, which does not run here: the store
+		 * is empty, so no policy is found. Callers that got the same answer from
+		 * NtQueryLicenseValue then use their default (LSM refuses every session on any
+		 * other error).
 		 */
 		struct {
 			u64 input_data;
@@ -996,7 +999,7 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return st;
 		if (!pol.input_data || !pol.input_size)
 			return STATUS_BUFFER_TOO_SMALL;
-		return (NTSTATUS)0xC000003EL; /* STATUS_DATA_ERROR */
+		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 	case GB_SYSINFO_MEMORY_TOPOLOGY: {
 		/*
