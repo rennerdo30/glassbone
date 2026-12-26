@@ -12,6 +12,7 @@
  * Power Manager (\PowerPort) ports.
  */
 #include <linux/kernel.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -6996,3 +6997,31 @@ NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,
 	}
 	return STATUS_SUCCESS;
 }
+
+/* Who waits for whom: every request without an answer. A hanging program is often only the last
+ * one of a row, and a request over an asynchronous call has no thread that waits for it. The
+ * numbers are Linux process and thread ids.
+ */
+static int gb_alpc_requests_get(char *buf, const struct kernel_param *kp)
+{
+	const struct gb_alpc_awaiting *aw;
+	int len = 0;
+
+	(void)kp;
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry(aw, &gb_alpc_awaiting_list, node) {
+		if (len >= (int)PAGE_SIZE - 1)
+			break;
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%u owes %u.%u request %u%s%s\n",
+				 aw->conn ? aw->conn->server_pid / 4 : 0, aw->sender.pid / 4,
+				 aw->sender.tid / 4, aw->msg_id, aw->sender.delivered ? "" : " not read",
+				 aw->canceled ? " canceled" : "");
+	}
+	mutex_unlock(&gb_alpc_lock);
+	return len;
+}
+
+static const struct kernel_param_ops gb_alpc_requests_ops = {
+	.get = gb_alpc_requests_get,
+};
+module_param_cb(alpc_requests, &gb_alpc_requests_ops, NULL, 0400);
