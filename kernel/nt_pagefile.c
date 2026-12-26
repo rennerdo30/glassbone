@@ -109,8 +109,8 @@ static NTSTATUS gb_pagefile_make(const struct gb_pagefile *p)
 	HANDLE h = NULL;
 	NTSTATUS st;
 
-	st = gb_file_create_kernel(&h, GB_PAGEFILE_ACCESS, &oa, &iosb, GB_FILE_SHARE_ALL,
-				   GB_FILE_SUPERSEDE, GB_FILE_NO_BUFFERING);
+	st = gb_file_create_kernel(&h, GB_PAGEFILE_ACCESS, &oa, &iosb, GB_FILE_HIDDEN_SYSTEM,
+				   GB_FILE_SHARE_ALL, GB_FILE_SUPERSEDE, GB_FILE_NO_BUFFERING);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_file_set_info_kernel(h, &iosb, &size, sizeof(size), GB_FILE_END_OF_FILE_INFO);

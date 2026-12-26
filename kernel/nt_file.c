@@ -88,9 +88,15 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_MODE_OPTIONS          0x0000003EU
 
 #define GB_FILE_ATTR_READONLY         0x00000001U
+#define GB_FILE_ATTR_HIDDEN           0x00000002U
+#define GB_FILE_ATTR_SYSTEM           0x00000004U
 #define GB_FILE_ATTR_DIRECTORY        0x00000010U
 #define GB_FILE_ATTR_ARCHIVE          0x00000020U
 #define GB_FILE_ATTR_NORMAL           0x00000080U
+#define GB_FILE_ATTR_TEMPORARY        0x00000100U
+/* What NTFS keeps of a request: also offline, not indexed, no scrub, pinned and unpinned */
+#define GB_FILE_ATTRS_KEPT            0x001A3127U
+#define GB_FILE_ATTRS_AT_CREATE       0x00001127U
 #define GB_FILE_ATTR_REPARSE_POINT    0x00000400U
 
 #define GB_STATUS_NO_MORE_FILES       ((NTSTATUS)0x80000006L)
@@ -113,6 +119,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_REPARSE_CONFLICT    ((NTSTATUS)0xC00002B2L)
 #define GB_STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101L)
 #define GB_STATUS_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
+#define GB_STATUS_NO_SUCH_RESERVE     ((NTSTATUS)0xC00004AEL)
 
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
@@ -221,9 +228,20 @@ struct gb_dir_ent {
 	char *name;
 	u64 size;
 	u64 ino;
-	u64 ctime;
+	u64 created;
 	u64 atime;
 	u64 mtime;
+	u64 changed;
+	u32 attrs;
+	u32 tag; /* of a reparse point */
+};
+
+/* What a folder says about a file besides name and size; the times as FILETIME */
+struct gb_file_view {
+	u64 created;
+	u64 accessed;
+	u64 written;
+	u64 changed;
 	u32 attrs;
 	u32 tag; /* of a reparse point */
 };
@@ -251,6 +269,9 @@ struct gb_file {
 	u32 vol_part_num;
 	bool delete_on_close;
 	bool delete_posix;                /* its name goes with this handle, whoever has it open */
+	bool archived;                    /* written: the archive attribute is there */
+	bool keep_written;                /* this handle does not change the time of writing */
+	struct timespec64 written;        /* which then is this one */
 	struct gb_share *share;           /* with the others that have the file open */
 	u8 share_access, share_mode;      /* GB_SHARE_* */
 	bool sync_io;
@@ -2940,7 +2961,6 @@ static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, s
 	return gb_file_read_oa_user_raw(oa_ptr, out_root, out_name, cap, out_attrs, NULL, NULL);
 }
 
-static bool gb_file_reopen_overlay_rw(struct gb_file *f);
 
 /* ---- Reparse points ---- */
 
@@ -3003,23 +3023,214 @@ static u32 gb_reparse_tag(const struct path *p)
 	return tag;
 }
 
-/* The read-only Windows image has none, and asking its file system costs a round trip to the host. */
-static u32 gb_reparse_tag_at(const char *linux_path, const struct path *p)
-{
-	return linux_path && !gb_file_in_image(linux_path) ? gb_reparse_tag(p) : 0U;
-}
-
-static u32 gb_file_tag(const struct gb_file *f)
-{
-	return f->filp && !f->is_volume ? gb_reparse_tag_at(f->linux_path, &f->filp->f_path) : 0U;
-}
-
 static u32 gb_reparse_attributes(u32 attrs, u32 tag)
 {
 	if (!tag)
 		return attrs;
 	return (attrs & ~GB_FILE_ATTR_NORMAL) | GB_FILE_ATTR_REPARSE_POINT |
 	       (attrs & GB_FILE_ATTR_DIRECTORY ? 0U : GB_FILE_ATTR_ARCHIVE);
+}
+
+static bool gb_file_reopen_overlay_rw(struct gb_file *f);
+static NTSTATUS gb_reparse_errno(int err);
+
+/*
+ * DOS attributes and the time of creation, which Linux cannot set. A file without this has the
+ * usual attributes: archive, a folder none.
+ */
+#define GB_FILE_DOS_XATTR "user.glassbone.attrs"
+
+struct gb_file_dos {
+	u32 attrs;   /* 0: the usual ones; a file without any has GB_FILE_ATTR_NORMAL */
+	u32 pad;
+	u64 created; /* FILETIME, 0: when the Linux file was made */
+};
+
+static bool gb_file_dos_read(const struct path *p, struct gb_file_dos *dos)
+{
+	memset(dos, 0, sizeof(*dos));
+	if (vfs_getxattr(mnt_idmap(p->mnt), p->dentry, GB_FILE_DOS_XATTR, dos, sizeof(*dos)) ==
+	    sizeof(*dos))
+		return true;
+	memset(dos, 0, sizeof(*dos));
+	return false;
+}
+
+static int gb_file_dos_write(const struct path *p, const struct gb_file_dos *dos)
+{
+	int err = mnt_want_write(p->mnt);
+
+	if (err)
+		return err;
+	err = vfs_setxattr(mnt_idmap(p->mnt), p->dentry, GB_FILE_DOS_XATTR, dos, sizeof(*dos), 0);
+	mnt_drop_write(p->mnt);
+	return err;
+}
+
+/*
+ * The read-only Windows image has no extended attributes, and asking its file system costs a round
+ * trip to the host.
+ */
+static void gb_file_look(const struct path *p, bool in_image, struct gb_file_view *v)
+{
+	struct inode *inode = d_inode(p->dentry);
+	const bool dir = S_ISDIR(inode->i_mode);
+	struct gb_file_dos dos = { 0 };
+	struct kstat stat;
+
+	gb_inode_times(inode, &v->changed, &v->accessed, &v->written);
+	v->created = min(v->changed, v->written);
+	v->tag = 0U;
+	if (!in_image) {
+		v->tag = gb_reparse_tag(p);
+		(void)gb_file_dos_read(p, &dos);
+		if (dos.created)
+			v->created = dos.created;
+		else if (!vfs_getattr(p, &stat, STATX_BTIME, AT_STATX_DONT_SYNC) &&
+			 (stat.result_mask & STATX_BTIME))
+			v->created = gb_ts_to_filetime(stat.btime);
+	}
+	if (dir)
+		v->attrs = (dos.attrs & ~GB_FILE_ATTR_NORMAL) | GB_FILE_ATTR_DIRECTORY;
+	else
+		v->attrs = dos.attrs ? dos.attrs : GB_FILE_ATTR_ARCHIVE;
+	v->attrs = gb_reparse_attributes(v->attrs, v->tag);
+}
+
+static u32 gb_file_attributes(const struct gb_file *f)
+{
+	struct gb_file_view v;
+
+	if (!f->filp || f->is_volume || !f->linux_path)
+		return f->is_dir ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_NORMAL;
+	gb_file_look(&f->filp->f_path, gb_file_in_image(f->linux_path), &v);
+	return v.attrs;
+}
+
+/* A new or replaced file: what its creator asked for */
+static void gb_file_start_attributes(struct gb_file *f, u32 attrs, bool existed)
+{
+	struct gb_file_dos dos = { 0 };
+
+	dos.attrs = attrs & GB_FILE_ATTRS_AT_CREATE;
+	if (!f->is_dir)
+		dos.attrs |= GB_FILE_ATTR_ARCHIVE;
+	if (existed || dos.attrs != (f->is_dir ? 0U : GB_FILE_ATTR_ARCHIVE))
+		(void)gb_file_dos_write(&f->filp->f_path, &dos);
+}
+
+static int gb_file_set_times(struct gb_file *f, struct iattr *times)
+{
+	int err = mnt_want_write(f->filp->f_path.mnt);
+
+	if (err)
+		return err;
+	inode_lock(file_inode(f->filp));
+	err = notify_change(mnt_idmap(f->filp->f_path.mnt), file_dentry(f->filp), times, NULL);
+	inode_unlock(file_inode(f->filp));
+	mnt_drop_write(f->filp->f_path.mnt);
+	return err;
+}
+
+/* Writing sets the archive attribute, and the time unless the handle must not change it. */
+static void gb_file_was_written(struct gb_file *f)
+{
+	struct gb_file_dos dos;
+
+	if (f->keep_written) { /* not every Linux file system knows FMODE_NOCMTIME */
+		struct iattr times = {
+			.ia_valid = ATTR_MTIME | ATTR_MTIME_SET, .ia_mtime = f->written,
+		};
+
+		(void)gb_file_set_times(f, &times);
+	}
+	if (f->archived || !f->linux_path || f->is_volume)
+		return;
+	f->archived = true;
+	if (!gb_file_dos_read(&f->filp->f_path, &dos) || !dos.attrs ||
+	    (dos.attrs & GB_FILE_ATTR_ARCHIVE))
+		return;
+	dos.attrs = (dos.attrs & ~GB_FILE_ATTR_NORMAL) | GB_FILE_ATTR_ARCHIVE;
+	(void)gb_file_dos_write(&f->filp->f_path, &dos);
+}
+
+static struct timespec64 gb_filetime_to_ts(u64 filetime)
+{
+	const u64 units = filetime - GB_EPOCH_DIFF_100NS;
+	struct timespec64 ts = {
+		.tv_sec = (time64_t)(units / 10000000ULL),
+		.tv_nsec = (long)(units % 10000000ULL) * 100L,
+	};
+
+	return ts;
+}
+
+/* A time in FILE_BASIC_INFORMATION: 0 changes nothing, -1 and -2 switch the updates off and on. */
+#define GB_FILE_TIME_KEEP   (-1LL)
+#define GB_FILE_TIME_UPDATE (-2LL)
+
+static bool gb_file_time_valid(const LARGE_INTEGER *time)
+{
+	return time->QuadPart >= GB_FILE_TIME_UPDATE;
+}
+
+static bool gb_file_time_given(const LARGE_INTEGER *time)
+{
+	return time->QuadPart > 0 && (u64)time->QuadPart >= GB_EPOCH_DIFF_100NS;
+}
+
+
+/* FileBasicInformation, as measured on NTFS. Linux has no way to set the time of the last change. */
+static NTSTATUS gb_file_set_basic(struct gb_file *f, ACCESS_MASK granted,
+				  const FILE_BASIC_INFORMATION *bi)
+{
+	const u32 attrs = bi->FileAttributes;
+	struct gb_file_dos dos;
+	struct iattr times = { 0 };
+	int err;
+
+	if (!f->filp || f->is_volume || !f->linux_path)
+		return STATUS_SUCCESS;
+	if (!(granted & GB_FILE_WRITE_ATTRIBUTES))
+		return STATUS_ACCESS_DENIED;
+	if (!gb_file_time_valid(&bi->CreationTime) || !gb_file_time_valid(&bi->LastAccessTime) ||
+	    !gb_file_time_valid(&bi->LastWriteTime) || !gb_file_time_valid(&bi->ChangeTime) ||
+	    (attrs & (f->is_dir ? GB_FILE_ATTR_TEMPORARY : GB_FILE_ATTR_DIRECTORY)))
+		return STATUS_INVALID_PARAMETER;
+	if (gb_file_in_image(f->linux_path) && !gb_file_reopen_overlay_rw(f))
+		return f->is_dir ? STATUS_SUCCESS : GB_STATUS_WRITE_PROTECTED;
+
+	if (attrs || gb_file_time_given(&bi->CreationTime)) {
+		(void)gb_file_dos_read(&f->filp->f_path, &dos);
+		if (attrs) {
+			dos.attrs = attrs & GB_FILE_ATTRS_KEPT;
+			if (!dos.attrs)
+				dos.attrs = GB_FILE_ATTR_NORMAL;
+			f->archived = false;
+		}
+		if (gb_file_time_given(&bi->CreationTime))
+			dos.created = (u64)bi->CreationTime.QuadPart;
+		err = gb_file_dos_write(&f->filp->f_path, &dos);
+		if (err)
+			return gb_reparse_errno(err);
+	}
+
+	if (bi->LastWriteTime.QuadPart == GB_FILE_TIME_KEEP) {
+		f->written = inode_get_mtime(file_inode(f->filp));
+		f->keep_written = true;
+	} else if (bi->LastWriteTime.QuadPart == GB_FILE_TIME_UPDATE) {
+		f->keep_written = false;
+	}
+	if (gb_file_time_given(&bi->LastAccessTime)) {
+		times.ia_valid |= ATTR_ATIME | ATTR_ATIME_SET;
+		times.ia_atime = gb_filetime_to_ts((u64)bi->LastAccessTime.QuadPart);
+	}
+	if (gb_file_time_given(&bi->LastWriteTime)) {
+		times.ia_valid |= ATTR_MTIME | ATTR_MTIME_SET;
+		times.ia_mtime = gb_filetime_to_ts((u64)bi->LastWriteTime.QuadPart);
+		f->written = times.ia_mtime;
+	}
+	return times.ia_valid ? gb_reparse_errno(gb_file_set_times(f, &times)) : STATUS_SUCCESS;
 }
 
 struct gb_dir_any {
@@ -3171,7 +3382,7 @@ static NTSTATUS gb_reparse_get(struct gb_file *f, u64 out, u32 out_len, u64 *inf
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
-				    ULONG create_opts, u64 ea, u32 ea_len,
+				    ULONG create_opts, u32 file_attrs, u64 ea, u32 ea_len,
 				    const u8 *raw_bytes, size_t raw_len,
 				    HANDLE *out_handle, u64 *out_info)
 {
@@ -3189,6 +3400,9 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 	struct gb_file *f;
 	HANDLE h = NULL;
 	NTSTATUS st, share_st = STATUS_SUCCESS;
+	const bool replace = create_disp == GB_FILE_SUPERSEDE || create_disp == GB_FILE_OVERWRITE ||
+			     create_disp == GB_FILE_OVERWRITE_IF;
+	u32 had_attrs = 0;
 
 	raw_linux = kmalloc(PATH_MAX, GFP_KERNEL);
 	resolved = kmalloc(PATH_MAX, GFP_KERNEL);
@@ -3527,12 +3741,14 @@ device_fail:
 		}
 
 		if (kern_path(resolved, LOOKUP_FOLLOW, &existing_path) == 0) {
-			u32 tag = 0U;
+			struct gb_file_view view;
+			u32 tag;
 
 			existed = true;
 			is_dir = d_is_dir(existing_path.dentry);
-			if (!(create_opts & GB_FILE_OPEN_REPARSE_POINT))
-				tag = gb_reparse_tag_at(resolved, &existing_path);
+			gb_file_look(&existing_path, gb_file_in_image(resolved), &view);
+			had_attrs = view.attrs;
+			tag = create_opts & GB_FILE_OPEN_REPARSE_POINT ? 0U : view.tag;
 			/* Replacing the content counts as writing, replacing the file as deleting. */
 			share_st = gb_share_check(d_inode(existing_path.dentry),
 				gb_share_access(desired_access, gb_file_in_image(resolved)) |
@@ -3607,6 +3823,19 @@ device_fail:
 		if (share_st) {
 			st = create_disp == GB_FILE_CREATE && share_st != STATUS_DELETE_PENDING ?
 			     STATUS_OBJECT_NAME_COLLISION : share_st;
+			goto out_free;
+		}
+		/* A read-only file keeps its content. Who replaces a hidden one must know that it is. */
+		if (existed && create_disp != GB_FILE_CREATE &&
+		    (((had_attrs & GB_FILE_ATTR_READONLY) &&
+		      (replace || (desired_access & (GB_ACCESS_WRITES | GB_ACCESS_ALL)))) ||
+		     (replace && (had_attrs & ~file_attrs &
+				  (GB_FILE_ATTR_HIDDEN | GB_FILE_ATTR_SYSTEM))))) {
+			st = STATUS_ACCESS_DENIED;
+			goto out_free;
+		}
+		if ((had_attrs & GB_FILE_ATTR_READONLY) && (create_opts & GB_FILE_DELETE_ON_CLOSE)) {
+			st = STATUS_CANNOT_DELETE;
 			goto out_free;
 		}
 		switch (create_disp) {
@@ -3772,6 +4001,8 @@ open_have_filp:
 			gb_ob_dereference(obj);
 			goto out_free;
 		}
+		if (!gb_file_in_image(f->linux_path) && (!existed || (replace && !is_dir)))
+			gb_file_start_attributes(f, file_attrs, existed);
 	}
 
 	st = gb_ob_create_handle(obj, f->granted_access,
@@ -3804,7 +4035,8 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 				       u32 *out_written)
 {
 	struct inode *inode;
-	u64 ct, at, mt, fsz, alloc_sz;
+	struct gb_file_view view;
+	u64 fsz, alloc_sz;
 	u32 attrs, tag;
 
 	if (!f->filp) {
@@ -3868,14 +4100,12 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 	}
 	inode = file_inode(f->filp);
 
-	gb_inode_times(inode, &ct, &at, &mt);
+	gb_file_look(&f->filp->f_path,
+		     f->is_volume || !f->linux_path || gb_file_in_image(f->linux_path), &view);
 	fsz = (f->is_dir || f->is_volume) ? 0 : (u64)i_size_read(inode);
 	alloc_sz = ALIGN(fsz, 4096ULL);
-	attrs = f->is_dir ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_NORMAL;
-	if (!f->is_dir && !(inode->i_mode & 0222))
-		attrs |= GB_FILE_ATTR_READONLY;
-	tag = gb_file_tag(f);
-	attrs = gb_reparse_attributes(attrs, tag);
+	attrs = view.attrs;
+	tag = view.tag;
 
 	*out_written = 0;
 	switch (info_class) {
@@ -3885,10 +4115,10 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		if (len < sizeof(bi))
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memset(&bi, 0, sizeof(bi));
-		bi.CreationTime.QuadPart = (LONGLONG)ct;
-		bi.LastAccessTime.QuadPart = (LONGLONG)at;
-		bi.LastWriteTime.QuadPart = (LONGLONG)mt;
-		bi.ChangeTime.QuadPart = (LONGLONG)mt;
+		bi.CreationTime.QuadPart = (LONGLONG)view.created;
+		bi.LastAccessTime.QuadPart = (LONGLONG)view.accessed;
+		bi.LastWriteTime.QuadPart = (LONGLONG)view.written;
+		bi.ChangeTime.QuadPart = (LONGLONG)view.changed;
 		bi.FileAttributes = attrs;
 		memcpy(buf, &bi, sizeof(bi));
 		*out_written = sizeof(bi);
@@ -3993,10 +4223,10 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memset(buf, 0, hdr_sz);
 		memset(&bi, 0, sizeof(bi));
-		bi.CreationTime.QuadPart = (LONGLONG)ct;
-		bi.LastAccessTime.QuadPart = (LONGLONG)at;
-		bi.LastWriteTime.QuadPart = (LONGLONG)mt;
-		bi.ChangeTime.QuadPart = (LONGLONG)mt;
+		bi.CreationTime.QuadPart = (LONGLONG)view.created;
+		bi.LastAccessTime.QuadPart = (LONGLONG)view.accessed;
+		bi.LastWriteTime.QuadPart = (LONGLONG)view.written;
+		bi.ChangeTime.QuadPart = (LONGLONG)view.changed;
 		bi.FileAttributes = attrs;
 		memset(&si, 0, sizeof(si));
 		si.AllocationSize.QuadPart = (LONGLONG)alloc_sz;
@@ -4033,10 +4263,10 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		if (len < sizeof(ni))
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memset(&ni, 0, sizeof(ni));
-		ni.creation_time = (s64)ct;
-		ni.last_access_time = (s64)at;
-		ni.last_write_time = (s64)mt;
-		ni.change_time = (s64)mt;
+		ni.creation_time = (s64)view.created;
+		ni.last_access_time = (s64)view.accessed;
+		ni.last_write_time = (s64)view.written;
+		ni.change_time = (s64)view.changed;
 		ni.allocation_size = (s64)alloc_sz;
 		ni.end_of_file = (s64)fsz;
 		ni.file_attributes = attrs;
@@ -4097,10 +4327,10 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memset(&st_info, 0, sizeof(st_info));
 		st_info.file_id = (s64)inode->i_ino;
-		st_info.creation_time = (s64)ct;
-		st_info.last_access_time = (s64)at;
-		st_info.last_write_time = (s64)mt;
-		st_info.change_time = (s64)mt;
+		st_info.creation_time = (s64)view.created;
+		st_info.last_access_time = (s64)view.accessed;
+		st_info.last_write_time = (s64)view.written;
+		st_info.change_time = (s64)view.changed;
 		st_info.allocation_size = (s64)alloc_sz;
 		st_info.end_of_file = (s64)fsz;
 		st_info.file_attributes = attrs;
@@ -4111,7 +4341,8 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		*out_written = sizeof(st_info);
 		return STATUS_SUCCESS;
 	}
-	case 71: { /* FileCaseSensitiveInformation (4B) */
+	case 71:   /* FileCaseSensitiveInformation (4B) */
+	case 74: { /* FileStorageReserveIdInformation (4B) */
 		u32 flags = 0U;
 
 		if (len < 4)
@@ -4402,13 +4633,18 @@ out:
 	return st;
 }
 
-static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8 *buf, u32 len)
+static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32 info_class,
+				     const u8 *buf, u32 len)
 {
 	switch (info_class) {
-	case 4: /* FileBasicInformation */
-		if (len < sizeof(FILE_BASIC_INFORMATION))
+	case 4: { /* FileBasicInformation */
+		FILE_BASIC_INFORMATION bi;
+
+		if (len < sizeof(bi))
 			return STATUS_INFO_LENGTH_MISMATCH;
-		return STATUS_SUCCESS;
+		memcpy(&bi, buf, sizeof(bi));
+		return gb_file_set_basic(f, granted, &bi);
+	}
 	case 10: /* FileRenameInformation */
 		return gb_file_rename_buf(f, false, buf, len);
 	case 65: /* FileRenameInformationEx */
@@ -4416,6 +4652,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 	case 13: /* FileDispositionInformation */
 		if (len < 1)
 			return STATUS_INFO_LENGTH_MISMATCH;
+		if (buf[0] && (gb_file_attributes(f) & GB_FILE_ATTR_READONLY))
+			return STATUS_CANNOT_DELETE;
 		if (buf[0] && f->is_dir && f->linux_path && gb_dir_has_entries(f->linux_path))
 			return GB_STATUS_DIRECTORY_NOT_EMPTY;
 		f->delete_on_close = (buf[0] != 0);
@@ -4428,6 +4666,9 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 		if (len < 4)
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memcpy(&flags, buf, 4);
+		if ((flags & 1U) && !(flags & 0x10U) && /* FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE */
+		    (gb_file_attributes(f) & GB_FILE_ATTR_READONLY))
+			return STATUS_CANNOT_DELETE;
 		if ((flags & 1U) && f->is_dir && f->linux_path && gb_dir_has_entries(f->linux_path))
 			return GB_STATUS_DIRECTORY_NOT_EMPTY;
 		f->delete_on_close = (flags & 1U) != 0;
@@ -4560,7 +4801,16 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 			return STATUS_INVALID_PARAMETER;
 		return STATUS_SUCCESS;
 	}
-	case 68: /* FileStorageReserveIdInformation */
+	case 74: { /* FileStorageReserveIdInformation: this volume has no reserves */
+		u32 reserve;
+
+		if (len < sizeof(reserve))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!(granted & GB_FILE_WRITE_ATTRIBUTES))
+			return STATUS_ACCESS_DENIED;
+		memcpy(&reserve, buf, sizeof(reserve));
+		return reserve ? GB_STATUS_NO_SUCH_RESERVE : STATUS_SUCCESS;
+	}
 	case 71: /* FileCaseSensitiveInformation */
 	case 76: /* FileCaseSensitiveInformationForceAccessCheck */
 		if (len < 4)
@@ -4678,10 +4928,11 @@ static bool gb_dir_scan_filldir(struct dir_context *ctx, const char *name, int n
 	memset(e, 0, sizeof(*e));
 	e->name = cname;
 	e->ino = ino;
-	e->attrs = (d_type == DT_DIR) ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_NORMAL;
-	e->ctime = GB_EPOCH_DIFF_100NS;
+	e->attrs = (d_type == DT_DIR) ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_ARCHIVE;
+	e->created = GB_EPOCH_DIFF_100NS;
 	e->atime = GB_EPOCH_DIFF_100NS;
 	e->mtime = GB_EPOCH_DIFF_100NS;
+	e->changed = GB_EPOCH_DIFF_100NS;
 	return true;
 }
 
@@ -4714,17 +4965,17 @@ static void gb_dir_stat_entries(const char *dir_path, struct gb_dir_ent *entries
 			struct inode *ei = d_inode(ep.dentry);
 
 			if (ei) {
-				gb_inode_times(ei, &e->ctime, &e->atime, &e->mtime);
+				struct gb_file_view view;
+
+				gb_file_look(&ep, in_image, &view);
+				e->created = view.created;
+				e->atime = view.accessed;
+				e->mtime = view.written;
+				e->changed = view.changed;
+				e->attrs = view.attrs;
+				e->tag = view.tag;
 				e->ino = ei->i_ino;
-				if (S_ISDIR(ei->i_mode)) {
-					e->attrs = GB_FILE_ATTR_DIRECTORY;
-					e->size = 0;
-				} else {
-					e->attrs = GB_FILE_ATTR_NORMAL;
-					e->size = (u64)i_size_read(ei);
-				}
-				e->tag = in_image ? 0U : gb_reparse_tag(&ep);
-				e->attrs = gb_reparse_attributes(e->attrs, e->tag);
+				e->size = S_ISDIR(ei->i_mode) ? 0 : (u64)i_size_read(ei);
 			}
 			path_put(&ep);
 		}
@@ -4760,10 +5011,10 @@ static size_t gb_dir_pack_entry(u8 *dst, size_t cap, u32 info_class, const struc
 	if (info_class == 12) { /* FileNamesInformation */
 		memcpy(dst + 8, &name_bytes, 4);
 	} else {
-		memcpy(dst + 8, &e->ctime, 8);
+		memcpy(dst + 8, &e->created, 8);
 		memcpy(dst + 16, &e->atime, 8);
 		memcpy(dst + 24, &e->mtime, 8);
-		memcpy(dst + 32, &e->mtime, 8);
+		memcpy(dst + 32, &e->changed, 8);
 		memcpy(dst + 40, &e->size, 8);
 		memcpy(dst + 48, &alloc_sz, 8);
 		memcpy(dst + 56, &e->attrs, 4);
@@ -4787,7 +5038,8 @@ static size_t gb_dir_pack_entry(u8 *dst, size_t cap, u32 info_class, const struc
 
 NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 			       POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-			       ULONG share_mode, ULONG create_disp, ULONG create_opts)
+			       ULONG file_attrs, ULONG share_mode, ULONG create_disp,
+			       ULONG create_opts)
 {
 	char nt_path[GLASSBONE_MAX_WIN_PATH];
 	HANDLE h = NULL;
@@ -4810,7 +5062,7 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 
 	st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
 				 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
-				 desired_access, share_mode, create_disp, create_opts, 0, 0,
+				 desired_access, share_mode, create_disp, create_opts, file_attrs, 0, 0,
 				 (const u8 *)obj_attr->ObjectName->Buffer,
 				 obj_attr->ObjectName->Length, &h, &info);
 	if (iosb) {
@@ -4986,6 +5238,7 @@ NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *
 		pos = f->filp->f_pos;
 	nw = gb_file_kwrite_safe(f->filp, buf, len, &pos);
 	if (nw >= 0) {
+		gb_file_was_written(f);
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
 	}
@@ -5042,7 +5295,7 @@ NTSTATUS gb_file_set_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 		return st;
 	f = obj;
 	mutex_lock(&f->io_lock);
-	st = gb_file_set_info_buf(f, info_class, (const u8 *)info, len);
+	st = gb_file_set_info_buf(f, GB_FILE_ALL_ACCESS, info_class, (const u8 *)info, len);
 	mutex_unlock(&f->io_lock);
 	gb_ob_dereference(obj);
 	if (iosb) {
@@ -5115,7 +5368,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		return STATUS_ACCESS_VIOLATION;
 
 	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired, (ULONG)a[is_create ? 6 : 4],
-				 create_disp, create_opts, is_create ? a[9] : 0,
+				 create_disp, create_opts, is_create ? (u32)a[5] : 0, is_create ? a[9] : 0,
 				 is_create ? (u32)a[10] : 0, raw_bytes, raw_len, &h, &info);
 	kfree(raw_bytes);
 	if (!NT_SUCCESS(st)) {
@@ -5382,6 +5635,8 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	if (len > 0 && !locked)
 		nw = gb_file_kwrite_safe(f->filp, kbuf, len, &pos);
 	if (nw >= 0) {
+		if (len > 0 && !locked)
+			gb_file_was_written(f);
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
 	}
@@ -5470,8 +5725,10 @@ static NTSTATUS gb_file_move_pages(struct gb_file *f, const u64 *pages, u32 len,
 				return STATUS_ACCESS_VIOLATION;
 			}
 		}
-		if (write)
+		if (write) {
 			n = gb_file_kwrite_safe(f->filp, buf, part, &pos);
+			gb_file_was_written(f);
+		}
 		if (n < 0) {
 			kvfree(buf);
 			return n == -ENOSPC ? GB_STATUS_DISK_FULL : STATUS_UNSUCCESSFUL;
@@ -5751,6 +6008,7 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 	u64 in_ptr = a[2];
 	u32 len = (u32)a[3];
 	u32 info_class = (u32)a[4];
+	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
 	struct gb_file *f;
 	u8 *kbuf;
@@ -5758,7 +6016,7 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 
 	if (!in_ptr)
 		return STATUS_INVALID_PARAMETER;
-	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL);
+	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
@@ -5775,7 +6033,7 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 		return STATUS_ACCESS_VIOLATION;
 	}
 	mutex_lock(&f->io_lock);
-	st = gb_file_set_info_buf(f, info_class, kbuf, len);
+	st = gb_file_set_info_buf(f, granted, info_class, kbuf, len);
 	mutex_unlock(&f->io_lock);
 	kvfree(kbuf);
 	gb_ob_dereference(obj);
@@ -6013,8 +6271,8 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 	char *raw_linux = NULL, *resolved = NULL;
 	struct path p;
 	struct inode *inode;
-	u64 ct, at, mt, fsz, alloc_sz;
-	u32 attrs;
+	struct gb_file_view view;
+	u64 fsz, alloc_sz;
 	NTSTATUS st;
 	int umd_bits;
 
@@ -6027,11 +6285,9 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 		if (unlikely(gb_trace_session))
 			pr_info("glassbone[file]: synth-image stat kind=%d '%s' comm=%s\n",
 				umd_bits, nt_name, current->comm);
-		inode = file_inode(ufilp);
-		gb_inode_times(inode, &ct, &at, &mt);
+		gb_file_look(&ufilp->f_path, true, &view);
 		fsz = GB_UMD_IMAGE_SIZE;
 		alloc_sz = ALIGN(fsz, 4096ULL);
-		attrs = GB_FILE_ATTR_NORMAL;
 		fput(ufilp);
 		goto fill_out;
 	}
@@ -6059,11 +6315,9 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 		st = GB_STATUS_NOT_A_DIRECTORY;
 		goto out_free;
 	}
-	gb_inode_times(inode, &ct, &at, &mt);
+	gb_file_look(&p, gb_file_in_image(resolved), &view);
 	fsz = S_ISDIR(inode->i_mode) ? 0 : (u64)i_size_read(inode);
 	alloc_sz = ALIGN(fsz, 4096ULL);
-	attrs = S_ISDIR(inode->i_mode) ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_NORMAL;
-	attrs = gb_reparse_attributes(attrs, gb_reparse_tag_at(resolved, &p));
 	path_put(&p);
 
 fill_out:
@@ -6071,22 +6325,22 @@ fill_out:
 		struct gb_file_network_open_info_u *ni = out_buf;
 
 		memset(ni, 0, sizeof(*ni));
-		ni->creation_time = (s64)ct;
-		ni->last_access_time = (s64)at;
-		ni->last_write_time = (s64)mt;
-		ni->change_time = (s64)mt;
+		ni->creation_time = (s64)view.created;
+		ni->last_access_time = (s64)view.accessed;
+		ni->last_write_time = (s64)view.written;
+		ni->change_time = (s64)view.changed;
 		ni->allocation_size = (s64)alloc_sz;
 		ni->end_of_file = (s64)fsz;
-		ni->file_attributes = attrs;
+		ni->file_attributes = view.attrs;
 	} else {
 		FILE_BASIC_INFORMATION *bi = out_buf;
 
 		memset(bi, 0, sizeof(*bi));
-		bi->CreationTime.QuadPart = (LONGLONG)ct;
-		bi->LastAccessTime.QuadPart = (LONGLONG)at;
-		bi->LastWriteTime.QuadPart = (LONGLONG)mt;
-		bi->ChangeTime.QuadPart = (LONGLONG)mt;
-		bi->FileAttributes = attrs;
+		bi->CreationTime.QuadPart = (LONGLONG)view.created;
+		bi->LastAccessTime.QuadPart = (LONGLONG)view.accessed;
+		bi->LastWriteTime.QuadPart = (LONGLONG)view.written;
+		bi->ChangeTime.QuadPart = (LONGLONG)view.changed;
+		bi->FileAttributes = view.attrs;
 	}
 	st = STATUS_SUCCESS;
 

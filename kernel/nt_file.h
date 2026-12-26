@@ -53,7 +53,8 @@ bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size
 /* Kernel-pointer helpers for Ring-0 Zw*File exports in nt_exports.c. */
 NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 			       POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-			       ULONG share_mode, ULONG create_disp, ULONG create_opts);
+			       ULONG file_attrs, ULONG share_mode, ULONG create_disp,
+			       ULONG create_opts);
 NTSTATUS gb_file_read_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, PVOID buf,
 			     ULONG len, PLARGE_INTEGER byte_off);
 NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *buf,

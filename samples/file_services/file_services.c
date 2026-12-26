@@ -1398,6 +1398,180 @@ static void test_share_modes(const char *dir)
 	check(open_shared(folder, ACCESS_READ, 7, FILE_OPEN, 0, &b) == STATUS_OBJECT_NAME_NOT_FOUND, "and goes");
 }
 
+/* ---- DOS attributes and times: every value as measured on Windows 11 (NTFS) ---- */
+
+#define ATTR_READONLY     0x1U
+#define ATTR_HIDDEN       0x2U
+#define ATTR_SYSTEM       0x4U
+#define ATTR_FOLDER       0x10U
+#define ATTR_ARCHIVE      0x20U
+#define ATTR_NORMAL       0x80U
+#define ACCESS_SET_ATTR   0x100U
+#define CANNOT_DELETE     0xC0000121U
+#define STATUS_ACCESS_DENIED     0xC0000022U
+#define STATUS_INVALID_PARAMETER 0xC000000DU
+#define NO_SUCH_RESERVE   0xC00004AEU
+#define FILE_OVERWRITE_IF_ANY 5U
+#define RESERVE_CLASS     74U
+
+struct basic_info {
+	int64_t created, accessed, written, changed;
+	uint32_t attributes, pad;
+};
+
+static uint32_t open_as(const char *path, uint32_t access, uint32_t attributes, uint32_t disposition, uint32_t options,
+			uint64_t *h)
+{
+	uint16_t wide[512];
+	struct ustr name;
+	struct obj_attr oa = { .length = sizeof(oa), .object_name = &name, .attributes = 0x40 };
+	struct iosb io = { 0 };
+	const uint64_t args[11] = { (uint64_t)(uintptr_t)h, access | 0x100000U, (uint64_t)(uintptr_t)&oa,
+				    (uint64_t)(uintptr_t)&io, 0, attributes, 7, disposition,
+				    options | FILE_SYNCHRONOUS_IO_NONALERT, 0, 0 };
+
+	*h = 0;
+	make_ustr(&name, wide, path);
+	return svc_call(svc_lookup("NtCreateFile"), args);
+}
+
+static uint32_t basic_call(const char *service, uint64_t h, struct basic_info *b)
+{
+	struct iosb io;
+	const uint64_t args[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)b, sizeof(*b), 4 };
+
+	return svc_call(svc_lookup(service), args);
+}
+
+static uint32_t set_attributes(uint64_t h, uint32_t attributes)
+{
+	struct basic_info b = { .attributes = attributes };
+
+	return basic_call("NtSetInformationFile", h, &b);
+}
+
+static uint32_t attributes_of(uint64_t h)
+{
+	struct basic_info b = { 0 };
+	uint32_t st = basic_call("NtQueryInformationFile", h, &b);
+
+	return st ? st : b.attributes;
+}
+
+static uint32_t write_byte(uint64_t h)
+{
+	struct iosb io;
+	const uint64_t args[11] = { h, 0, 0, 0, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)"x", 1 };
+
+	return svc_call(svc_lookup("NtWriteFile"), args);
+}
+
+static uint32_t set_reserve(uint64_t h, uint32_t id)
+{
+	struct iosb io;
+	const uint64_t args[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&id, sizeof(id), RESERVE_CLASS };
+
+	return svc_call(svc_lookup("NtSetInformationFile"), args);
+}
+
+static void test_file_attributes(const char *dir)
+{
+	static const struct { uint32_t set, file, folder; } values[] = {
+		{ 0x1, 0x1, 0x11 }, { 0x2, 0x2, 0x12 }, { 0x4, 0x4, 0x14 }, { 0x7, 0x7, 0x17 },
+		{ 0x20, 0x20, 0x30 }, { 0x40, 0x80, 0x10 }, { 0x80, 0x80, 0x10 }, { 0x82, 0x2, 0x12 },
+		{ 0x200, 0x80, 0x10 }, { 0x400, 0x80, 0x10 }, { 0x800, 0x80, 0x10 }, { 0x1000, 0x1000, 0x1010 },
+		{ 0x2000, 0x2000, 0x2010 }, { 0x4000, 0x80, 0x10 }, { 0x8000, 0x80, 0x10 }, { 0x20000, 0x20000, 0x20010 },
+		{ 0x40000, 0x80, 0x10 }, { 0x80000, 0x80000, 0x80010 }, { 0x100000, 0x100000, 0x100010 },
+	};
+	static const struct { uint32_t asked, got; } made[] = {
+		{ 0, 0x20 }, { 0x80, 0x20 }, { 0x1, 0x21 }, { 0x6, 0x26 }, { 0x10, 0x20 }, { 0x100, 0x120 },
+		{ 0x2000, 0x20 }, { 0x800, 0x20 }, { 0x1000, 0x1020 },
+	};
+	const uint32_t change = ACCESS_READ | ACCESS_WRITE | ACCESS_ATTRIBUTES | ACCESS_SET_ATTR | ACCESS_DELETE;
+	struct basic_info b = { 0 }, c = { 0 };
+	char file[320], folder[300];
+	uint64_t h, d, x;
+	size_t i;
+	int ok = 1;
+
+	snprintf(folder, sizeof(folder), "%s\\attrs", dir);
+	snprintf(file, sizeof(file), "%s\\attrs.txt", folder);
+	open_as(folder, change, ATTR_NORMAL, FILE_CREATE, FILE_DIRECTORY_FILE, &d);
+	for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+		open_as(file, change, made[i].asked, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h);
+		if (attributes_of(h) != made[i].got) {
+			printf("  made with %x: %x\n", made[i].asked, attributes_of(h));
+			ok = 0;
+		}
+		delete_by(h, 64, 0x11);
+		close_handle(h);
+	}
+	check(ok, "a new file has the attributes that were asked for, and archive");
+
+	open_as(file, change, ATTR_NORMAL, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h);
+	check(attributes_of(h) == ATTR_ARCHIVE && attributes_of(d) == ATTR_FOLDER, "a file has archive, a folder nothing");
+	for (i = 0, ok = 1; i < sizeof(values) / sizeof(values[0]); i++) {
+		uint32_t s1 = set_attributes(h, values[i].set), s2 = set_attributes(d, values[i].set);
+
+		if (s1 || s2 || attributes_of(h) != values[i].file || attributes_of(d) != values[i].folder) {
+			printf("  %x: file %x %x, folder %x %x\n", values[i].set, s1, attributes_of(h), s2, attributes_of(d));
+			ok = 0;
+		}
+	}
+	check(ok, "attributes are kept as on Windows");
+	check(set_attributes(h, ATTR_FOLDER) == STATUS_INVALID_PARAMETER && set_attributes(d, 0x100) == STATUS_INVALID_PARAMETER,
+	      "a file is no folder, and a folder not temporary");
+	set_attributes(h, ATTR_HIDDEN | ATTR_SYSTEM);
+	check(!set_attributes(h, 0) && attributes_of(h) == (ATTR_HIDDEN | ATTR_SYSTEM), "0 changes nothing");
+	check(shows(folder, "attrs.txt", ATTR_HIDDEN | ATTR_SYSTEM, 0), "names, handles and lists show the same");
+	close_handle(h);
+
+	check(open_as(file, ACCESS_WRITE, ATTR_NORMAL, FILE_OVERWRITE_IF_ANY, 0, &x) == STATUS_ACCESS_DENIED,
+	      "a hidden file is not replaced by accident");
+	check(!open_as(file, change, ATTR_HIDDEN | ATTR_SYSTEM, FILE_OVERWRITE_IF_ANY, 0, &h) &&
+	      attributes_of(h) == (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE), "but by somebody who knows");
+	set_attributes(h, ATTR_HIDDEN);
+	write_byte(h);
+	check(attributes_of(h) == (ATTR_HIDDEN | ATTR_ARCHIVE), "writing sets archive");
+
+	set_attributes(h, ATTR_READONLY);
+	check(!write_byte(h), "a read-only file is still written by who has it open");
+	check(open_as(file, ACCESS_WRITE, 0, FILE_OPEN, 0, &x) == STATUS_ACCESS_DENIED &&
+	      open_as(file, ACCESS_READ, 0, FILE_OVERWRITE_IF_ANY, 0, &x) == STATUS_ACCESS_DENIED, "and by nobody else");
+	check(!open_as(file, ACCESS_READ, 0, FILE_OPEN, 0, &x), "it can be read");
+	close_handle(x);
+	check(open_as(file, ACCESS_DELETE, 0, FILE_OPEN, FILE_DELETE_ON_CLOSE, &x) == CANNOT_DELETE &&
+	      delete_by(h, 13, 1) == CANNOT_DELETE && delete_by(h, 64, 1) == CANNOT_DELETE, "and not deleted");
+	set_attributes(h, ATTR_NORMAL);
+
+	/* times */
+	b.created = 0x01d0000000000000LL;
+	b.accessed = 0x01d1000000000000LL;
+	b.written = 0x01d2000000000000LL;
+	check(!basic_call("NtSetInformationFile", h, &b) && !basic_call("NtQueryInformationFile", h, &c) &&
+	      c.created == b.created && c.accessed == b.accessed && c.written == b.written, "times are kept");
+	b.created = b.accessed = 0;
+	b.written = 0x01d2100000000000LL;
+	basic_call("NtSetInformationFile", h, &b);
+	basic_call("NtQueryInformationFile", h, &c);
+	check(c.created == 0x01d0000000000000LL && c.accessed == 0x01d1000000000000LL && c.written == b.written,
+	      "one of them alone, too");
+	b.written = -1;
+	check(!basic_call("NtSetInformationFile", h, &b) && !write_byte(h) && !basic_call("NtQueryInformationFile", h, &c) &&
+	      c.written == 0x01d2100000000000LL, "after -1 this handle does not change the time any more");
+	b.written = -5;
+	check(basic_call("NtSetInformationFile", h, &b) == STATUS_INVALID_PARAMETER, "-5 is no time");
+	open_as(file, ACCESS_READ, 0, FILE_OPEN, 0, &x);
+	check(set_attributes(x, ATTR_ARCHIVE) == STATUS_ACCESS_DENIED, "changing them needs the right");
+	close_handle(x);
+
+	check(!set_reserve(h, 0) && set_reserve(h, 1) == NO_SUCH_RESERVE && !set_reserve(d, 0), "there is no storage reserve");
+	delete_by(h, 13, 1);
+	close_handle(h);
+	delete_by(d, 13, 1);
+	close_handle(d);
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -1558,7 +1732,7 @@ int main(void)
 			args[3] = sizeof(bi);
 			args[4] = 4; /* FileBasicInformation */
 			st = svc_call(s_qinfo, args);
-			check(st == STATUS_SUCCESS && bi.mtime > 0 && (bi.attrs & 0x80),
+			check(st == STATUS_SUCCESS && bi.mtime > 0 && bi.attrs == 0x20 /* archive */,
 			      "FileBasicInformation reports timestamp & attributes");
 
 			memset(nbuf, 0, sizeof(nbuf));
@@ -1683,7 +1857,7 @@ int main(void)
 		args[0] = (uintptr_t)&oa;
 		args[1] = (uintptr_t)&bi;
 		st = svc_call(s_qattr, args);
-		check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+		check(st == STATUS_SUCCESS && bi.attrs == 0x20,
 		      "case-insensitive NtQueryAttributesFile succeeds");
 
 		args[1] = (uintptr_t)&ni;
@@ -1810,6 +1984,7 @@ int main(void)
 	test_file_security(dir_nt);
 	test_reparse_points(dir_nt);
 	test_share_modes(dir_nt);
+	test_file_attributes(dir_nt);
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);
@@ -1918,7 +2093,7 @@ int main(void)
 			args[0] = (uintptr_t)&oa;
 			args[1] = (uintptr_t)&bi;
 			st = svc_call(s_qattr, args);
-			check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+			check(st == STATUS_SUCCESS && bi.attrs == 0x20,
 			      "case-insensitive NtQueryAttributesFile finds mixed-case file in 500-entry dir");
 		} else {
 			check(0, "setup 500-entry dir for case-insensitive NtQueryAttributesFile");
@@ -1946,13 +2121,13 @@ int main(void)
 			make_ustr(&k32_us, k32_w, "\\??\\C:\\Windows\\SYSTEM32\\KERNEL32.DLL");
 			memset(&bi, 0, sizeof(bi));
 			st = svc_call(s_qattr, args);
-			check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+			check(st == STATUS_SUCCESS && bi.attrs == 0x20,
 			      "case-insensitive NtQueryAttributesFile finds KERNEL32.DLL in large System32 dir");
 		} else if (access("/tmp/win11-ro/Windows/System32", F_OK) == 0) {
 			make_ustr(&k32_us, k32_w, "\\??\\Z:\\tmp\\win11-ro\\Windows\\SYSTEM32\\KERNEL32.DLL");
 			memset(&bi, 0, sizeof(bi));
 			st = svc_call(s_qattr, args);
-			check(st == STATUS_SUCCESS && (bi.attrs & 0x80),
+			check(st == STATUS_SUCCESS && bi.attrs == 0x20,
 			      "case-insensitive NtQueryAttributesFile finds KERNEL32.DLL in large System32 dir");
 		}
 	}

@@ -7304,7 +7304,7 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		return STATUS_INVALID_PARAMETER;
 	*file_handle = NULL;
 
-	st = gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb, share_access,
+	st = gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb, file_attr, share_access,
 				   create_disp, create_opts);
 	if (st == STATUS_SUCCESS || st == STATUS_SHARING_VIOLATION || st == STATUS_DELETE_PENDING)
 		return st;

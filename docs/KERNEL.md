@@ -332,6 +332,10 @@ Service, for example, ends at once when it is not protected.
   Opens of the same file respect each other's share mode, and a file that is deleted while others
   have it open stays until the last of them closes it (at once with POSIX semantics). What a mapped
   view forbids is not checked yet.
+  DOS attributes and the time of creation are in `user.glassbone.attrs`, the other times in the file
+  itself. A file without this has the archive attribute, a folder none. Files of the read-only
+  image have the usual ones, too: their real attributes are not known yet. Linux cannot set the
+  time of the last change, so that one of `FileBasicInformation` is ignored.
   Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
   and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
   resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount
