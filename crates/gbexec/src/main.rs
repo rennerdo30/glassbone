@@ -2301,8 +2301,11 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     if status != 0 && TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-nt] ssn=0x{raw_ssn:04x} -> status=0x{:08x}",
-            status as u32
+            "[gbexec-nt] ssn=0x{raw_ssn:04x} -> status=0x{:08x} (a2=0x{:x}, a3=0x{:x}, a4=0x{:x})",
+            status as u32,
+            args[2],
+            args[3],
+            args[4]
         );
     }
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;

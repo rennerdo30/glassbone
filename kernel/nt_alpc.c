@@ -6197,10 +6197,12 @@ NTSTATUS gb_alpc_NtAlpcCancelMessage(bool from_kernel, const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	port = obj;
-	st = port->kind == GB_ALPC_CLIENT_COMM ? GB_STATUS_MESSAGE_NOT_FOUND : GB_STATUS_INVALID_MESSAGE;
+	/* Answered or never sent. rpcrt4 ends its program when it gets anything else here. */
+	st = context.message_id ? GB_STATUS_INVALID_MESSAGE : GB_STATUS_MESSAGE_NOT_FOUND;
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry(aw, &gb_alpc_awaiting_list, node) {
-		if (aw->msg_id != context.message_id)
+		if (aw->msg_id != context.message_id ||
+		    (aw->callback_id && aw->callback_id != context.callback_id))
 			continue;
 		receiver = aw->sender.delivered && gb_alpc_receiver_matches(port, aw);
 		if (!receiver && !(port->conn && aw->conn == port->conn &&

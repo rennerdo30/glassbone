@@ -29,6 +29,7 @@
 #define STATUS_UNSUCCESSFUL        0xC0000001U
 #define STATUS_INVALID_PARAMETER   0xC000000DU
 #define STATUS_PORT_DISCONNECTED   0xC0000037U
+#define STATUS_MESSAGE_NOT_FOUND   0xC0000109U
 #define STATUS_PORT_REFUSED        0xC0000041U
 #define STATUS_PORT_ALREADY_SET    0xC0000048U
 #define STATUS_MESSAGE_LOST        0xC0000701U
@@ -766,6 +767,23 @@ static void test_numbers(void)
 	send_known(C.h, 0, 0, &sent);
 	CHECK(!sent.context.id && sent.context.number == UNTOUCHED && sent.context.port == 1,
 	      "an attribute that is not valid stays as it is");
+	receive(L.h, &m, &got);
+
+	/* rpcrt4 ends its program when a cancel that comes too late is answered in any other way. */
+	send_known(C.h, 0, ATTR_CONTEXT, &sent);
+	receive(L.h, &m, &got);
+	CHECK(!send_to(L.h, RELEASE_MESSAGE, &m) && cancel(C.h, sent.context) == STATUS_INVALID_MESSAGE,
+	      "cancel what is answered already");
+	receive(C.h, &m, &got);
+	CHECK(cancel(C.h, sent.context) == STATUS_INVALID_MESSAGE, "and read");
+	send_known(C.h, 0, ATTR_CONTEXT, &sent);
+	sent.context.callback++;
+	CHECK(cancel(C.h, sent.context) == STATUS_INVALID_MESSAGE, "with another callback number");
+	sent.context.callback--;
+	sent.context.id += 0x1000;
+	CHECK(cancel(C.h, sent.context) == STATUS_INVALID_MESSAGE, "with an unknown number");
+	sent.context.id = 0;
+	CHECK(cancel(C.h, sent.context) == STATUS_MESSAGE_NOT_FOUND, "with none");
 	receive(L.h, &m, &got);
 
 	send_known(C.h, 0, ATTR_CONTEXT, &sent);
