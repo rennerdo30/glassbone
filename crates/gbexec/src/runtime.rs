@@ -100,6 +100,7 @@ pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
 type VmRanges = BTreeMap<usize, (usize, u32)>;
 static VM_RESERVATIONS: Mutex<VmRanges> = Mutex::new(BTreeMap::new());
 static GUARD_PAGES: Mutex<VmRanges> = Mutex::new(BTreeMap::new());
+const PAGE_GUARD: u32 = 0x100;
 
 fn cut_ranges(map: &mut VmRanges, base: usize, end: usize, mut removed: impl FnMut(usize, usize)) {
     while let Some((&start, &(limit, value))) = map.range(..end).next_back() {
@@ -1503,55 +1504,32 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     STATUS_SUCCESS
 }
 
+/// The kernel changes the protection. Only the record of guard pages lives here, for the fault handler.
 pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
-    if !is_current_process_handle(args[0]) {
-        return kernel_service("NtProtectVirtualMemory")
-            .map_or(crate::nt_syscalls::STATUS_NOT_IMPLEMENTED, |id| {
-                kernel_service_call(id, args)
-            });
+    let mut call = *args;
+    let own = is_current_process_handle(args[0]);
+    if own {
+        call[0] = u64::MAX;
     }
-    let base_ptr = args[1] as *mut u64;
-    let size_ptr = args[2] as *mut u64;
-    let new_prot = args[3] as u32;
-    let old_prot = args[4] as *mut u32;
-    if base_ptr.is_null() || size_ptr.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let prot = host_protection(new_prot);
-    let raw_base = unsafe { *base_ptr } as usize;
-    let raw_size = (unsafe { *size_ptr } as usize).max(1);
-    if raw_base >= 0x7fff_ffff_0000 || raw_size > 0x7fff_ffff_0000 - raw_base {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let page_base = raw_base & !4095;
-    let page_end = (raw_base + raw_size + 4095) & !4095;
-    let len = page_end.saturating_sub(page_base).max(4096);
-    let prev_win_prot = if !old_prot.is_null() {
-        let guard = GUARD_PAGES.lock().ok().and_then(|g| {
-            g.range(..=page_base)
-                .next_back()
-                .filter(|(_, (end, _))| page_base < *end)
-                .map(|(_, (_, rights))| *rights | 0x100)
+    let st = kernel_service("NtProtectVirtualMemory")
+        .map_or(crate::nt_syscalls::STATUS_NOT_IMPLEMENTED, |id| {
+            kernel_service_call(id, &call)
         });
-        guard.unwrap_or_else(|| query_linux_page_win_prot(page_base))
-    } else {
-        0x04
-    };
-    if unsafe { mprotect(page_base as *mut c_void, len, prot) } != 0 {
-        return STATUS_UNSUCCESSFUL;
-    }
-    let st = update_private(GB_PRIVATE_PROTECT, page_base, len, new_prot);
-    if st != STATUS_SUCCESS {
-        return st;
-    }
-    unsafe {
-        *base_ptr = page_base as u64;
-        *size_ptr = len as u64;
-        if !old_prot.is_null() {
-            *old_prot = prev_win_prot;
+    if own && st == STATUS_SUCCESS {
+        let (base, len) = unsafe { (*(args[1] as *const u64), *(args[2] as *const u64)) };
+        if let Some(rights) = guard_rights(base as usize) {
+            unsafe { *(args[4] as *mut u32) = rights | PAGE_GUARD };
         }
+        set_guards(base as usize, len as usize, args[3] as u32);
     }
-    STATUS_SUCCESS
+    st
+}
+
+/// The rights behind the guard page at `page`, if there is one.
+fn guard_rights(page: usize) -> Option<u32> {
+    let guards = GUARD_PAGES.lock().ok()?;
+    let (_, &(end, rights)) = guards.range(..=page).next_back()?;
+    (page < end).then_some(rights)
 }
 
 pub(crate) fn query_linux_page_win_prot(addr: usize) -> u32 {

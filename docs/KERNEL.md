@@ -234,7 +234,12 @@ for csrss. The stages without that dependency go first:
   `NtUnmapViewOfSection[Ex]` (including `MEM_PRESERVE_PLACEHOLDER` and interior-address
   unmap), `NtQuerySection`, `NtExtendSection` (`vfs_truncate`), `NtAreMappedFilesTheSame`,
   and `NtQueryVirtualMemory` (`MemoryBasicInformation` and `MemoryRegionInformation`) for
-  kernel-mapped views. Connects directly into `NtAlpcCreatePortSection`
+  kernel-mapped views. `NtProtectVirtualMemory` applies the measured rules for every process:
+  shared writing and executing need a view that was mapped with these rights, while
+  `PAGE_WRITECOPY` works on any view and maps the pages again with `MAP_PRIVATE`, so a write
+  never reaches the file (database engines keep their page cache this way). `gbexec` keeps
+  only the guard page record that its fault handler needs. Known difference: a copied page
+  is still reported as `PAGE_WRITECOPY`, where Windows reports `PAGE_READWRITE`. Connects directly into `NtAlpcCreatePortSection`
   (`gb_section_ref_file`), wires `MmCreateSection` / `MmMapViewInSystemSpace` /
   `MmMapViewInSessionSpace` / `MmUnmapViewInSystemSpace`, and cleans per-process view records
   in `gb_ps_teardown_handles`.

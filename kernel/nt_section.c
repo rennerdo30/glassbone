@@ -1370,6 +1370,7 @@ struct gb_sec_mm_work {
 	bool is_unmap;
 	bool is_remap;
 	bool is_protect;
+	bool is_copy; /* with is_protect: pages shared with a file or section become copies on write */
 	unsigned long unmap_addr;
 	unsigned long unmap_len;
 };
@@ -1489,6 +1490,61 @@ static unsigned long gb_sec_vm_mmap_current(struct file *f, u64 req_base, u64 ze
 typedef long (*gb_mprotect_fn)(const struct pt_regs *regs);
 static gb_mprotect_fn gb_mprotect_entry;
 
+/*
+ * PAGE_WRITECOPY for pages of a shared view: map the same pages of the file again, private to this
+ * view, so that a write makes a copy. Pages that are private already stay: they may have been copied.
+ */
+static int gb_sec_make_private(u64 start, u64 end, unsigned long prot)
+{
+	struct mm_struct *mm = current->mm;
+	u64 pos = start;
+
+	while (pos < end) {
+		struct vm_area_struct *vma;
+		struct file *file = NULL;
+		unsigned long offset = 0, mapped;
+		u64 next = end;
+
+		mmap_read_lock(mm);
+		vma = find_vma(mm, pos);
+		if (vma && vma->vm_start <= pos) {
+			next = min_t(u64, end, vma->vm_end);
+			if (vma->vm_file && (vma->vm_flags & VM_MAYSHARE)) {
+				file = get_file(vma->vm_file);
+				offset = (vma->vm_pgoff << PAGE_SHIFT) + (pos - vma->vm_start);
+			}
+		}
+		mmap_read_unlock(mm);
+		if (!vma || vma->vm_start > pos)
+			return -ENOMEM;
+		if (file) {
+			mapped = vm_mmap(file, pos, next - pos, prot, MAP_PRIVATE | MAP_FIXED, offset);
+			fput(file);
+			if (IS_ERR_VALUE(mapped))
+				return (int)(long)mapped;
+		}
+		pos = next;
+	}
+	return 0;
+}
+
+static long gb_sec_protect_current(const struct gb_sec_mm_work *req)
+{
+	struct pt_regs regs = {
+		.di = (unsigned long)req->req_base,
+		.si = (unsigned long)req->aligned_len,
+		.dx = req->prot,
+	};
+	int err;
+
+	if (req->is_copy) {
+		err = gb_sec_make_private(req->req_base, req->req_base + req->aligned_len, req->prot);
+		if (err)
+			return err;
+	}
+	return gb_mprotect_entry(&regs);
+}
+
 static void gb_sec_mm_worker(struct work_struct *w)
 {
 	struct gb_sec_mm_work *req = container_of(w, struct gb_sec_mm_work, work);
@@ -1497,13 +1553,7 @@ static void gb_sec_mm_worker(struct work_struct *w)
 	if (req->is_unmap) {
 		req->mapped = vm_munmap(req->unmap_addr, req->unmap_len);
 	} else if (req->is_protect) {
-		struct pt_regs regs = {
-			.di = (unsigned long)req->req_base,
-			.si = (unsigned long)req->aligned_len,
-			.dx = req->prot,
-		};
-
-		req->mapped = (unsigned long)gb_mprotect_entry(&regs);
+		req->mapped = (unsigned long)gb_sec_protect_current(req);
 	} else if (req->is_remap) {
 		req->mapped = vm_mmap(NULL, (unsigned long)req->req_base,
 				      (unsigned long)req->aligned_len,
@@ -2275,21 +2325,15 @@ static int gb_private_forget(struct gb_sec_view *v, u64 base, u64 end, struct li
 	return 0;
 }
 
-long gb_section_private_update(unsigned long arg)
+static int gb_private_update(struct mm_struct *mm, u32 tgid, struct gb_private_vm req)
 {
-	struct gb_private_vm req;
 	struct gb_sec_view *v, *tmp, *found = NULL;
-	struct mm_struct *mm = current->mm;
-	u32 tgid = task_tgid_vnr(current), state, views = 0, total = 0;
+	u32 state, views = 0, total = 0;
 	u64 end;
 	LIST_HEAD(dead);
 	bool create;
 	int err = 0;
 
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-	if (!mm || !gb_ps_current_process())
-		return -ESRCH;
 	if (!req.size || !IS_ALIGNED(req.base | req.size, PAGE_SIZE) ||
 	    req.base < SZ_64K || req.base >= GB_VM_USER_END || req.size > GB_VM_USER_END - req.base ||
 	    req.op < GB_PRIVATE_RESERVE || req.op > GB_PRIVATE_PLACEHOLDER)
@@ -2372,6 +2416,17 @@ out:
 		gb_sec_drop_view(v);
 	}
 	return err;
+}
+
+long gb_section_private_update(unsigned long arg)
+{
+	struct gb_private_vm req;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (!current->mm || !gb_ps_current_process())
+		return -ESRCH;
+	return gb_private_update(current->mm, task_tgid_vnr(current), req);
 }
 
 /* Serializes kernel-owned private VM commit/decommit/release operations.
@@ -3432,6 +3487,7 @@ struct gb_sec_vm_query {
 	u64 commit;
 	u32 region_type;
 	u32 image_flags;
+	bool raw; /* memory without an NT allocation record, for example the loader's own */
 };
 
 static_assert(sizeof_field(struct gb_section_vm_reply, data.basic) == 48);
@@ -3653,6 +3709,7 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 			 * current VMA is the only verified extent and protection.
 			 * Never turn a host pathname into an NT mapped filename.
 			 */
+			q->raw = true;
 			info->base = max_t(u64, vma->vm_start, lower);
 			info->size = min_t(u64, vma->vm_end, upper) - info->base;
 			basic->AllocationProtect = gb_sec_current_protect(vma);
@@ -3882,13 +3939,39 @@ NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
 	return STATUS_SUCCESS;
 }
 
-/* Every page must be committed and belong to one allocation. Returns the
+#define GB_PAGE_ANY_EXECUTE   (GB_PAGE_EXECUTE | GB_PAGE_EXECUTE_READ | \
+			       GB_PAGE_EXECUTE_READWRITE | GB_PAGE_EXECUTE_WRITECOPY)
+#define GB_PAGE_SHARED_WRITE  (GB_PAGE_READWRITE | GB_PAGE_EXECUTE_READWRITE)
+#define GB_PAGE_COPY_ON_WRITE (GB_PAGE_WRITECOPY | GB_PAGE_EXECUTE_WRITECOPY)
+#define GB_PAGE_MODIFIERS     0x600U /* PAGE_NOCACHE, PAGE_WRITECOMBINE: accepted without effect */
+#define GB_STATUS_INVALID_PARAMETER_4 ((NTSTATUS)0xC00000F2L)
+
+/* What the memory allows. As measured on Windows 11: a view can lose rights and any view can turn
+ * to copy-on-write, but shared writing and executing need a view that was mapped with it.
+ */
+static NTSTATUS gb_sec_check_new_protect(const struct gb_sec_vm_query *q, u32 protect)
+{
+	const u32 mapped = q->info.basic.AllocationProtect;
+
+	if (q->raw)
+		return STATUS_SUCCESS;
+	if (q->info.basic.Type == MEM_PRIVATE && (protect & GB_PAGE_COPY_ON_WRITE))
+		return GB_STATUS_INVALID_PARAMETER_4;
+	if (q->info.basic.Type == MEM_MAPPED &&
+	    (((protect & GB_PAGE_ANY_EXECUTE) && !(mapped & GB_PAGE_ANY_EXECUTE)) ||
+	     ((protect & GB_PAGE_SHARED_WRITE) && !(mapped & GB_PAGE_SHARED_WRITE))))
+		return GB_STATUS_SECTION_PROTECTION;
+	return STATUS_SUCCESS;
+}
+
+/* Every page must be committed, belong to one allocation and allow the new rights. Returns the
  * rights of the first page, as NtProtectVirtualMemory reports them.
  */
 static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 start, u64 end,
-					   u32 *old)
+					   u32 protect, u32 *old)
 {
 	PVOID allocation = NULL;
+	bool raw = false;
 	u64 pos = start;
 
 	while (pos < end) {
@@ -3898,15 +3981,19 @@ static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 s
 		if (!NT_SUCCESS(st))
 			return st;
 		if (q.info.basic.State == MEM_FREE)
-			return pos == start ? GB_VM_INVALID_ADDRESS : GB_SEC_CONFLICTING_ADDRESSES;
+			return GB_SEC_CONFLICTING_ADDRESSES;
 		if (q.info.basic.State != MEM_COMMIT)
 			return GB_SEC_NOT_COMMITTED;
 		if (pos == start) {
 			allocation = q.info.basic.AllocationBase;
+			raw = q.raw;
 			*old = q.info.basic.Protect;
-		} else if (q.info.basic.AllocationBase != allocation) {
+		} else if (q.info.basic.AllocationBase != allocation && !(raw && q.raw)) {
 			return GB_SEC_CONFLICTING_ADDRESSES;
 		}
+		st = gb_sec_check_new_protect(&q, protect);
+		if (!NT_SUCCESS(st))
+			return st;
 		if (!q.info.basic.RegionSize)
 			return STATUS_UNSUCCESSFUL;
 		pos += q.info.basic.RegionSize;
@@ -3919,7 +4006,7 @@ static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 s
 
 /* NtProtectVirtualMemory(HANDLE ProcessHandle, PVOID *BaseAddress, PSIZE_T RegionSize,
  *                        ULONG NewProtect, PULONG OldProtect)
- * gbexec serves the calling process itself, with its guard page records.
+ * Guard pages only in the calling process: its loader handles their faults.
  */
 NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a)
 {
@@ -3929,19 +4016,22 @@ NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a)
 	const u64 limit = min_t(u64, TASK_SIZE_MAX, GB_VM_USER_END);
 	struct gb_ps_vm_target target = { };
 	struct gb_sec_mm_work req = { };
+	struct gb_private_vm record = { .op = GB_PRIVATE_PROTECT };
 	u64 base, size, start, end;
-	unsigned long prot, flags;
-	u32 protect = (u32)a[3], old = 0;
+	unsigned long flags;
+	u32 protect = (u32)a[3] & ~GB_PAGE_MODIFIERS, old;
 	PVOID proc;
 	NTSTATUS st;
+	bool own;
+	int err;
 
-	if (!is_power_of_2(protect & 0xffU) || !gb_sec_prot_valid(protect))
+	if ((protect & ~(0xffU | GB_PRIVATE_GUARD)) || !is_power_of_2(protect & 0xffU) ||
+	    protect == (GB_PAGE_NOACCESS | GB_PRIVATE_GUARD))
 		return GB_STATUS_INVALID_PAGE_PROT;
-	if (protect & ~0xffU)
-		return STATUS_NOT_SUPPORTED;
 	if (!gb_mprotect_entry)
 		return STATUS_NOT_SUPPORTED;
-	if (get_user(base, base_ptr) || get_user(size, size_ptr) || put_user(old, old_ptr))
+	if (get_user(base, base_ptr) || get_user(size, size_ptr) || get_user(old, old_ptr) ||
+	    put_user(old, old_ptr))
 		return STATUS_ACCESS_VIOLATION;
 	if (!size || base >= limit || size > limit - base)
 		return STATUS_INVALID_PARAMETER;
@@ -3950,26 +4040,52 @@ NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a)
 	st = gb_sec_get_target((HANDLE)(uintptr_t)a[0], GB_SEC_PROCESS_VM_OPERATION, &proc, &target);
 	if (!NT_SUCCESS(st))
 		return st;
+	own = target.mm == current->mm;
+	if (!own && (protect & GB_PRIVATE_GUARD)) {
+		gb_sec_put_target(proc, &target);
+		return STATUS_NOT_SUPPORTED;
+	}
 
 	/* Kernel-side commit, decommit and release of this range must not interleave. */
 	mutex_lock(&gb_sec_private_vm_lock);
-	st = gb_sec_check_protect_range(&target, start, end, &old);
+	st = gb_sec_check_protect_range(&target, start, end, protect, &old);
 	if (NT_SUCCESS(st)) {
-		gb_sec_prot_to_linux(protect, &prot, &flags);
+		gb_sec_prot_to_linux(protect, &req.prot, &flags);
 		req.mm = target.mm;
 		req.is_protect = true;
+		req.is_copy = flags == MAP_PRIVATE;
 		req.req_base = start;
 		req.aligned_len = end - start;
-		req.prot = prot;
-		gb_sec_run_mm_work(&req);
+		record.protect = protect;
+		if (protect & GB_PRIVATE_GUARD)
+			req.prot = PROT_NONE;
+		else if (own && protect == GB_PAGE_EXECUTE)
+			req.prot = PROT_EXEC;
+		else if (protect == GB_PAGE_EXECUTE)
+			record.protect = GB_PAGE_EXECUTE_READ; /* what the pages get */
+		if (own)
+			req.mapped = (unsigned long)gb_sec_protect_current(&req);
+		else
+			gb_sec_run_mm_work(&req);
 		if (req.mapped)
 			st = req.mapped == (unsigned long)-ENOMEM ? STATUS_NO_MEMORY :
 								    GB_STATUS_INVALID_PAGE_PROT;
 	}
+	if (NT_SUCCESS(st)) {
+		record.base = start;
+		record.size = end - start;
+		err = gb_private_update(target.mm, task_tgid_vnr(target.task), record);
+		/* Views, images and the loader's own memory have no private record. */
+		if (err && err != -ENOENT)
+			st = err == -ENOMEM || err == -ENOSPC ? STATUS_INSUFFICIENT_RESOURCES :
+								STATUS_UNSUCCESSFUL;
+	}
 	mutex_unlock(&gb_sec_private_vm_lock);
 	gb_sec_put_target(proc, &target);
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		put_user(GB_PAGE_NOACCESS, old_ptr);
 		return st;
+	}
 	size = end - start;
 	if (put_user(start, base_ptr) || put_user(size, size_ptr) || put_user(old, old_ptr))
 		return STATUS_ACCESS_VIOLATION;
@@ -4088,7 +4204,7 @@ int gb_section_init(void)
 
 	gb_mprotect_entry = (gb_mprotect_fn)gb_lookup_symbol("__x64_sys_mprotect");
 	if (!gb_mprotect_entry)
-		pr_warn("glassbone: cross-process NtProtectVirtualMemory is unavailable\n");
+		pr_warn("glassbone: NtProtectVirtualMemory is unavailable\n");
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
 	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_MAINTAIN_HANDLES;
