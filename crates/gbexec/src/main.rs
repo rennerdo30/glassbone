@@ -636,6 +636,50 @@ fn scan_stack_frames(rsp: u64) -> Vec<String> {
     frames
 }
 
+/// What the registers of a crash point to: the mapping, and the memory around the address.
+fn describe_registers(regs: &[i64]) -> String {
+    use std::fmt::Write as _;
+    // The order of `gregs` in the signal context
+    const NAMES: [&str; 17] = [
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rdi", "rsi", "rbp", "rbx", "rdx",
+        "rax", "rcx", "rsp", "rip",
+    ];
+    const BEFORE: u64 = 32;
+    const WORDS: usize = 12;
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mapping = |address: u64| {
+        maps.lines().find(|line| {
+            let range = line.split(' ').next().and_then(|r| r.split_once('-'));
+            range.is_some_and(|(from, to)| {
+                let edge = |s| u64::from_str_radix(s, 16).unwrap_or(0);
+                (edge(from)..edge(to)).contains(&address)
+            })
+        })
+    };
+    let mut out = String::new();
+    for (name, value) in NAMES.iter().zip(regs) {
+        let value = *value as u64;
+        let _ = write!(out, "[gbexec-exc-regs] {name}={value:#x}");
+        if let Some(line) = mapping(value) {
+            let _ = write!(
+                out,
+                " in {}",
+                line.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+            let from = (value & !7).saturating_sub(BEFORE);
+            if let Ok(bytes) = nt_syscalls::creation::read::<{ WORDS * 8 }>(from) {
+                let _ = write!(out, "\n    {from:#x}:");
+                for word in bytes.chunks_exact(8) {
+                    let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
+                    let _ = write!(out, " {word:x}");
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// `GLASSBONE_BT_EXCEPTION=<hex code>`: the exception code whose dispatch gets a stack scan.
 fn bt_exception_code() -> Option<u32> {
     static CODE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -1359,8 +1403,9 @@ unsafe extern "C" fn gb_crash_handler(
                     .unwrap_or_else(|| format!("{exc_addr:#x}"));
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[gbexec-exc-bt] code=0x{exc_code:08x} at {at} cr2=0x{cr2:x} rsp=0x{rsp:x} bt=[{}]",
-                    scan_stack_frames(rsp).join(", ")
+                    "[gbexec-exc-bt] code=0x{exc_code:08x} at {at} cr2=0x{cr2:x} rsp=0x{rsp:x} bt=[{}]\n{}",
+                    scan_stack_frames(rsp).join(", "),
+                    describe_registers(&uc.uc_mcontext.gregs)
                 );
             }
             uc.uc_mcontext.gregs[REG_RSP] = sp as i64;
