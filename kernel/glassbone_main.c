@@ -26,6 +26,7 @@
 #include "nt_ke.h"
 #include "nt_services.h"
 #include "nt_section.h"
+#include "nt_image.h"
 #include "nt_cm.h"
 #include "nt_input.h"
 #include "nt_audio.h"
@@ -689,6 +690,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_load_image_set(arg);
 	case GLASSBONE_IOC_WORKER_START:
 		return gb_iocp_worker_start(arg);
+	case GLASSBONE_IOC_IMAGE_LAYOUT:
+		return gb_image_layout_ioctl(arg);
 	case GLASSBONE_IOC_PRIVATE_VM:
 		return gb_section_private_update(arg);
 	case GLASSBONE_IOC_HANDLE:

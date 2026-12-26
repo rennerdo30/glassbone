@@ -484,6 +484,24 @@ struct gb_input_event {
 	__u32 delivered;    /* out: 1 if completed a pending RIM read immediately */
 };
 
+/*
+ * The shared memory layout of a program image: laid out as its section table wants it and,
+ * for a DLL that allows it, relocated to an address that all programs use. The descriptor
+ * cannot be written through; map it MAP_PRIVATE at base, or anywhere and relocate the view.
+ */
+#define GB_IMAGE_LAYOUT_PREFERRED 0x1U /* keep the address the file asks for */
+
+struct gb_image_layout {
+	__u64 file_handle; /* in: NT handle of the image file, 0 to use file_fd */
+	__u64 base;        /* out: the address the layout is relocated to */
+	__u32 size;        /* out: SizeOfImage */
+	__u32 file_size;   /* out: length of the image file */
+	__s32 file_fd;     /* in: Linux descriptor of the image file */
+	__s32 fd;          /* out: descriptor of the layout */
+	__u32 flags;       /* in: GB_IMAGE_LAYOUT_* */
+	__s32 status;      /* out: NTSTATUS, nothing else is valid unless it is a success */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER       _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS        _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -507,5 +525,6 @@ struct gb_input_event {
 #define GLASSBONE_IOC_REGISTER_START      _IOW(GLASSBONE_IOC_MAGIC,  21, struct gb_register_start)
 #define GLASSBONE_IOC_WORKER_START        _IOWR(GLASSBONE_IOC_MAGIC, 20, struct gb_worker_start)
 #define GLASSBONE_IOC_USER_APC            _IOWR(GLASSBONE_IOC_MAGIC, 22, struct gb_user_apc)
+#define GLASSBONE_IOC_IMAGE_LAYOUT        _IOWR(GLASSBONE_IOC_MAGIC, 23, struct gb_image_layout)
 
 #endif /* _GLASSBONE_UAPI_H */

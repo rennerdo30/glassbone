@@ -791,6 +791,14 @@ pub fn driver_name(path: &Path) -> Option<&'static str> {
         .map(|d| d.name)
 }
 
+/// Whether an image is one of the display drivers this loader generates. Each program gets its
+/// own copy of them, because bind_generated_driver() writes this program's addresses into it.
+pub fn is_generated_driver(name: &str) -> bool {
+    DRIVER_IMAGES
+        .iter()
+        .any(|driver| name.eq_ignore_ascii_case(driver.name))
+}
+
 /// Only our reproducible WDDM templates may bind host entry points. Never
 /// interpret a third-party image's export names as a request for callbacks.
 pub fn bind_generated_driver(name: &str, raw: &[u8], mapped: &mut [u8]) -> Result<(), i32> {

@@ -67,6 +67,7 @@
 #include "nt_alpc.h"
 #include "nt_file.h"
 #include "nt_section.h"
+#include "nt_image.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "nt_input.h"
@@ -6423,10 +6424,11 @@ static void gb_unwatch_images(struct gb_win_proc *wp)
 	}
 }
 
+/* The loader's own pages, or a private view of a layout that all programs share. */
 static bool gb_image_vma(const struct vm_area_struct *vma, unsigned long addr)
 {
 	return vma && vma->vm_start <= addr && addr < vma->vm_end &&
-	       vma_is_anonymous(vma) && !vma->vm_file &&
+	       (vma->vm_file ? gb_image_is_shared(vma->vm_file) : vma_is_anonymous(vma)) &&
 	       !(vma->vm_flags & (VM_SHARED | VM_IO | VM_PFNMAP | VM_MIXEDMAP));
 }
 
@@ -6454,8 +6456,9 @@ static bool gb_image_extent(struct mm_struct *mm, const struct gb_image_watch *i
 	return true;
 }
 
-/* Read only the selected mm's resident, readable anonymous header pages.
- * Caller holds mmap_read_lock. Never fault, bypass protections, use another
+/* Read only the selected mm's readable header pages. They may be swapped out, or
+ * not yet read from a shared layout; both only take memory to bring in.
+ * Caller holds mmap_read_lock. Never bypass protections, use another
  * task's current mm or keep page references across queries.
  */
 static bool gb_image_header_bytes(struct mm_struct *mm, unsigned long addr, void *buf,
@@ -6471,7 +6474,7 @@ static bool gb_image_header_bytes(struct mm_struct *mm, unsigned long addr, void
 
 		if (!gb_image_vma(vma, addr) || !(vma->vm_flags & VM_READ))
 			return false;
-		got = get_user_pages_remote(mm, addr & PAGE_MASK, 1, FOLL_NOFAULT, &page,
+		got = get_user_pages_remote(mm, addr & PAGE_MASK, 1, 0, &page,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
 					    NULL,
 #endif

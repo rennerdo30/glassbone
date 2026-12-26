@@ -5,6 +5,7 @@
 //! is scanned dynamically for its runtime SSN (`mov r10, rcx; mov eax, <ssn>`), so this
 //! dispatcher works across Windows builds without hardcoded syscall numbers.
 
+use crate::image_layout::{self, ImageLayout};
 use crate::runtime::{
     GB_FD, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, TRACE_SYSCALLS,
     WOW64_MODE, getpid, handle_nt_alloc_vm, handle_nt_alloc_vm_ex, handle_nt_free_vm,
@@ -1897,7 +1898,8 @@ enum NtObject {
         fixed_base: u64,
     },
     ImageSection {
-        raw: Vec<u8>,
+        raw: Arc<Vec<u8>>, // empty when the kernel shares a layout
+        layout: Option<Arc<ImageLayout>>,
         meta: glassbone_pe::PeMeta,
         win_path: String,
     },
@@ -2005,10 +2007,12 @@ impl NtObject {
             },
             Self::ImageSection {
                 raw,
+                layout,
                 meta,
                 win_path,
             } => Self::ImageSection {
-                raw: raw.clone(),
+                raw: Arc::clone(raw),
+                layout: layout.clone(),
                 meta: *meta,
                 win_path: win_path.clone(),
             },
@@ -5407,6 +5411,60 @@ fn section_shm_path(canon: &str) -> String {
     shm
 }
 
+/// Code sections (`?g_Encry`) that only Microsoft's kernel can decrypt.
+fn has_encrypted_code(image: &[u8], meta: &glassbone_pe::PeMeta) -> bool {
+    (0..meta.num_sections as usize).any(|i| {
+        let name = meta.sections_offset + i * 40;
+        image
+            .get(name..name + 8)
+            .is_some_and(|name| name.starts_with(b"?g_Encry"))
+    })
+}
+
+/// An image section on the layout that all programs share. `None` when this image cannot have
+/// one: a 32-bit program needs low addresses, which are too few to reserve for all programs, and
+/// a generated display driver differs from program to program.
+fn create_shared_image_section(out_h: *mut u64, file_h: u64) -> Option<i32> {
+    if !kernel_sync::is_kernel_handle(file_h) {
+        return None;
+    }
+    let layout = ImageLayout::of_handle(file_h)?;
+    let (meta, encrypted) = layout.inspect(|image| {
+        let meta = glassbone_pe::validate_any(image).ok()?;
+        Some((meta, has_encrypted_code(image, &meta)))
+    })??;
+    let win_path = kernel_file::name(file_h);
+    let name = win_path.rsplit('\\').next().unwrap_or_default();
+    if meta.is_pe32 || needs_low_addresses(name) || crate::d3dkmt::is_generated_driver(name) {
+        return None;
+    }
+    if encrypted {
+        return Some(STATUS_NOT_SUPPORTED);
+    }
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[gbexec-nt] NtCreateSection(SEC_IMAGE, '{win_path}', size_of_image={:#x}, shared)",
+            meta.size_of_image
+        );
+    }
+    let h = alloc_handle(NtObject::ImageSection {
+        raw: Arc::default(),
+        layout: Some(Arc::new(layout)),
+        meta,
+        win_path,
+    });
+    if !out_h.is_null() {
+        unsafe { *out_h = h };
+    }
+    Some(STATUS_SUCCESS)
+}
+
+/// `wow64cpu.dll` holds the far jump that 32-bit code reaches through a 32-bit pointer.
+fn needs_low_addresses(name: &str) -> bool {
+    name.eq_ignore_ascii_case("wow64cpu.dll")
+}
+
 fn nt_create_section(args: &[u64; 11]) -> i32 {
     let out_h = args[0] as *mut u64;
     let oa = args[2] as *const ObjectAttributes;
@@ -5429,6 +5487,11 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
     let readonly = (prot & 0xFF) == 0x02;
     const SEC_IMAGE: u32 = 0x0100_0000;
 
+    if (alloc_attrs & SEC_IMAGE) != 0
+        && let Some(status) = create_shared_image_section(out_h, file_h)
+    {
+        return status;
+    }
     if (alloc_attrs & SEC_IMAGE) != 0 && file_h != 0 {
         let image_src = if kernel_sync::is_kernel_handle(file_h) {
             match kernel_file::read_entire_file_and_name(file_h) {
@@ -5462,19 +5525,7 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             let Ok(meta) = glassbone_pe::validate_any(&raw) else {
                 return 0xc000_007b_u32 as i32; // STATUS_INVALID_IMAGE_FORMAT
             };
-            // Reject PE images containing kernel-encrypted Warbird DRM code sections (`?g_Encry`),
-            // which require proprietary ntoskrnl/clipsp kernel decryption (`NtQuerySystemInformation(0xB9)`).
-            let mut has_warbird = false;
-            for si in 0..(meta.num_sections as usize) {
-                let off = meta.sections_offset + si * 40;
-                if let Some(sec_name) = raw.get(off..off + 8)
-                    && sec_name.starts_with(b"?g_Encry")
-                {
-                    has_warbird = true;
-                    break;
-                }
-            }
-            if has_warbird {
+            if has_encrypted_code(&raw, &meta) {
                 return STATUS_NOT_SUPPORTED;
             }
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -5486,7 +5537,8 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
                 );
             }
             let h = alloc_handle(NtObject::ImageSection {
-                raw,
+                raw: Arc::new(raw),
+                layout: None,
                 meta,
                 win_path,
             });
@@ -5655,16 +5707,17 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
     let img_opt = with_nt(|st| {
         if let Some(NtObject::ImageSection {
             raw,
+            layout,
             meta,
             win_path,
         }) = st.handles.get(&sec_h)
         {
-            Some((raw.clone(), *meta, win_path.clone()))
+            Some((Arc::clone(raw), layout.clone(), *meta, win_path.clone()))
         } else {
             None
         }
     });
-    if let Some((raw, meta, win_path)) = img_opt {
+    if let Some((raw, layout, meta, win_path)) = img_opt {
         // The base has 64 KiB granularity. Only the image's pages belong
         // to this view, so aligning the reservation cannot enlarge the view.
         let size = meta.size_of_image as usize;
@@ -5677,8 +5730,13 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         // Windows MmMapViewOfSection always maps SEC_IMAGE on a 64KB boundary.
         // 32-bit PE32 images AND wow64cpu.dll (which hosts the 32-bit Wow64Transition far-jmp stub)
         // MUST be mapped strictly below 2GB so 32-bit code can call them via 32-bit pointers.
-        let need_low32 = meta.is_pe32 || lower_base == "wow64cpu.dll";
-        let mapped = if need_low32 {
+        let need_low32 = meta.is_pe32 || needs_low_addresses(&base_name);
+        let mapped = if let Some(layout) = &layout {
+            let Some(view) = layout.map() else {
+                return STATUS_ACCESS_DENIED;
+            };
+            view
+        } else if need_low32 {
             let Some(p) = crate::runtime::alloc_low32_pages(
                 aligned,
                 meta.preferred_base as usize,
@@ -5717,10 +5775,15 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             }
             aligned_addr as *mut c_void
         };
-        let img = unsafe {
-            core::slice::from_raw_parts_mut(mapped as *mut u8, meta.size_of_image as usize)
+        // A shared layout is finished. Only a copy of the file still has to be laid out.
+        let own_copy: &mut [u8] = if layout.is_some() {
+            &mut []
+        } else {
+            unsafe {
+                core::slice::from_raw_parts_mut(mapped as *mut u8, meta.size_of_image as usize)
+            }
         };
-        if glassbone_pe::map_sections(&raw, &meta, img).is_err() {
+        if layout.is_none() && glassbone_pe::map_sections(&raw, &meta, own_copy).is_err() {
             unsafe { munmap(mapped, aligned) };
             return STATUS_INVALID_PARAMETER;
         }
@@ -5729,6 +5792,7 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         // sees delta == 0 during user-mode init (only apply for PE32 DLLs here to keep
         // native x64 behavior unchanged).
         let relocated_pe32 = if meta.is_pe32 && (mapped as u64) != meta.preferred_base {
+            let img = &mut *own_copy;
             let _ = glassbone_pe::apply_relocations(img, &meta, mapped as u64);
             let pe_off = u32::from_le_bytes([img[0x3C], img[0x3D], img[0x3E], img[0x3F]]) as usize;
             if pe_off + 0x38 <= img.len() {
@@ -5741,16 +5805,23 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         };
         // No Windows DLL gets rewritten. Only the two display drivers that this
         // loader generates carry process-local entry points for the WDDM callbacks.
-        if let Err(status) = crate::d3dkmt::bind_generated_driver(&lower_base, &raw, img) {
+        if layout.is_none()
+            && let Err(status) = crate::d3dkmt::bind_generated_driver(&lower_base, &raw, own_copy)
+        {
             unsafe { munmap(mapped, aligned) };
             return status;
         }
+        let img = unsafe {
+            core::slice::from_raw_parts(mapped as *const u8, meta.size_of_image as usize)
+        };
         if !meta.is_pe32 && lower_base == "win32u.dll" {
             crate::scan_syscall_stubs("win32u.dll", img, &meta);
         }
         // Apply per-section W^X protections (ntdll LdrpRelocateImage calls NtProtectVirtualMemory if needed)
-        let num_pages = aligned / 4096;
-        let mut page_prot = vec![PROT_READ; num_pages];
+        let Some(access) = image_layout::page_access(img, &meta, aligned / 4096) else {
+            unsafe { munmap(mapped, aligned) };
+            return STATUS_INVALID_PARAMETER;
+        };
         let runtime32 =
             meta.is_pe32 && lower_base == "d3d9.dll" && is_wow64_d3d9_image(&win_path, &raw);
         let mut code = Vec::new();
@@ -5763,18 +5834,8 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
             if vsize == 0 || s.virtual_address >= meta.size_of_image {
                 return;
             }
-            let first_pg = (s.virtual_address as usize) / 4096;
-            let last_pg = ((s.virtual_address as usize) + (vsize as usize))
-                .div_ceil(4096)
-                .min(num_pages);
-            let mut p = PROT_READ;
-            if (s.characteristics & glassbone_pe::PE_SCN_MEM_EXECUTE) != 0 {
-                p |= crate::runtime::PROT_EXEC;
-            }
-            if (s.characteristics & glassbone_pe::PE_SCN_MEM_WRITE) != 0 {
-                p |= PROT_WRITE;
-            }
-            if runtime32 && p == PROT_READ | crate::runtime::PROT_EXEC {
+            let changes = glassbone_pe::PE_SCN_MEM_EXECUTE | glassbone_pe::PE_SCN_MEM_WRITE;
+            if runtime32 && s.characteristics & changes == glassbone_pe::PE_SCN_MEM_EXECUTE {
                 let base = mapped as usize;
                 let start = base + s.virtual_address as usize;
                 let end = start
@@ -5783,22 +5844,14 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
                         .min(meta.size_of_image - s.virtual_address) as usize;
                 code.push((base, start..end));
             }
-            for slot in &mut page_prot[first_pg..last_pg] {
-                *slot |= p;
-            }
         });
         if sections.is_err() {
             unsafe { munmap(mapped, aligned) };
             return STATUS_INVALID_PARAMETER;
         }
-        for (pg, &p) in page_prot.iter().enumerate() {
-            if unsafe {
-                crate::runtime::mprotect((mapped as usize + pg * 4096) as *mut c_void, 4096, p)
-            } != 0
-            {
-                unsafe { munmap(mapped, aligned) };
-                return STATUS_ACCESS_DENIED;
-            }
+        if !image_layout::protect(mapped as usize, &access) {
+            unsafe { munmap(mapped, aligned) };
+            return STATUS_ACCESS_DENIED;
         }
         let cookie = match publish_image(mapped as u64, meta.size_of_image, &win_path) {
             Ok(cookie) => cookie,
@@ -8495,7 +8548,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     let win_path =
                         format!("\\Device\\HarddiskVolume1\\Windows\\SysWOW64\\{dll_name}");
                     let h = alloc_handle(NtObject::ImageSection {
-                        raw: file_raw,
+                        raw: Arc::new(file_raw),
+                        layout: None,
                         meta,
                         win_path,
                     });
@@ -8657,8 +8711,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     Some(NtObject::Section {
                         size, fixed_base, ..
                     }) => (*fixed_base, 0x0800_0000u32, *size as u64), // SEC_COMMIT
-                    Some(NtObject::ImageSection { raw, .. }) => {
-                        (0u64, 0x0100_0000u32, raw.len() as u64) // SEC_IMAGE
+                    Some(NtObject::ImageSection { raw, layout, .. }) => {
+                        let len = layout
+                            .as_ref()
+                            .map_or(raw.len() as u64, |l| u64::from(l.file_size));
+                        (0u64, 0x0100_0000u32, len) // SEC_IMAGE
                     }
                     _ => (0u64, 0x0800_0000u32, 0u64),
                 });

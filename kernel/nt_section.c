@@ -48,6 +48,7 @@
 #endif
 
 #include "nt_section.h"
+#include "nt_image.h"
 #include "driver_host.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
@@ -139,22 +140,6 @@ struct gb_sec_basic_info_u {
 	u32 _pad;
 	u64 maximum_size;
 };
-
-/* Native 64-bit SECTION_IMAGE_INFORMATION, including for a PE32 target. */
-struct gb_sec_image_info {
-	u64 transfer_address;
-	u32 zero_bits, pad;
-	u64 stack_reserve, stack_commit;
-	u32 subsystem;
-	u16 subsystem_minor, subsystem_major;
-	u16 os_major, os_minor;
-	u16 characteristics, dll_characteristics, machine;
-	u8 contains_code, flags;
-	u32 loader_flags, file_size, checksum;
-};
-
-static_assert(sizeof(struct gb_sec_image_info) == 64);
-static_assert(offsetof(struct gb_sec_image_info, machine) == 48);
 
 struct gb_section {
 	char file_nt_path[GLASSBONE_MAX_WIN_PATH];
@@ -658,211 +643,19 @@ NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 
 	return st;
 }
 
-/* User images need a different mapping policy from driver loading. Reuse the
- * clean-room COFF fields, but accept PE32 and PE32+, and do not resolve
- * imports, modify relocations, or give the snapshot executable pages.
- */
-static NTSTATUS gb_image_read(struct file *source, loff_t off, u8 *dst, u32 bytes)
-{
-	while (bytes) {
-		ssize_t n = kernel_read(source, dst, bytes, &off);
-
-		if (n <= 0)
-			return n ? STATUS_FILE_INVALID : GB_STATUS_INVALID_IMAGE;
-		dst += n;
-		bytes -= n;
-	}
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS gb_image_write(struct file *dst, loff_t off, const u8 *src, u32 bytes)
-{
-	while (bytes) {
-		ssize_t n = kernel_write(dst, src, bytes, &off);
-
-		if (n <= 0)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		src += n;
-		bytes -= n;
-	}
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS gb_image_validate(struct gb_section *sec, const u8 *headers, u32 hdr_size,
-				  u32 nt_off, u32 file_size, const struct pe_section_header **table,
-				  u16 *count)
-{
-	const struct pe_file_header *fh = (const void *)(headers + nt_off + 4);
-	const struct pe_optional_header64 *opt = (const void *)(fh + 1);
-	const struct pe_section_header *rows;
-	struct gb_sec_image_info *info = &sec->image;
-	const u8 *p = (const u8 *)opt;
-	u32 sa, fa, img, entry, dirs, first_dir, last_rva, last_file;
-	u64 preferred;
-	bool pe32, has_entry = false;
-	unsigned int i;
-
-	/* The caller captured through SizeOfHeaders, including the COFF header. */
-	if (get_unaligned_le16(headers) != PE_DOS_SIGNATURE ||
-	    get_unaligned_le32(headers + 0x3c) != nt_off ||
-	    get_unaligned_le32(headers + nt_off) != PE_NT_SIGNATURE ||
-	    !(fh->Characteristics & 2) || !fh->NumberOfSections || fh->NumberOfSections > 96 ||
-	    nt_off + 24U + fh->SizeOfOptionalHeader +
-		    fh->NumberOfSections * sizeof(*rows) > hdr_size)
-		return GB_STATUS_INVALID_IMAGE;
-	pe32 = opt->Magic == 0x10b;
-	if ((pe32 && fh->Machine != 0x14c) ||
-	    (!pe32 && (opt->Magic != PE_OPT_MAGIC_PE32PLUS || fh->Machine != PE_MACHINE_AMD64)))
-		return GB_STATUS_INVALID_IMAGE;
-	first_dir = pe32 ? 96 : 112;
-	if (fh->SizeOfOptionalHeader < first_dir)
-		return GB_STATUS_INVALID_IMAGE;
-	dirs = get_unaligned_le32(p + first_dir - 4);
-	if (dirs > 16 || first_dir + dirs * sizeof(struct pe_data_directory) > fh->SizeOfOptionalHeader)
-		return GB_STATUS_INVALID_IMAGE;
-
-	img = opt->SizeOfImage;
-	sa = opt->SectionAlignment;
-	fa = opt->FileAlignment;
-	entry = opt->AddressOfEntryPoint;
-	preferred = pe32 ? get_unaligned_le32(p + 28) : opt->ImageBase;
-	if (!is_power_of_2(sa) || !is_power_of_2(fa) || fa > SZ_64K || fa > sa ||
-	    opt->SizeOfHeaders != hdr_size || !IS_ALIGNED(hdr_size, fa) ||
-	    img < hdr_size || !IS_ALIGNED(img, sa) || entry >= img ||
-	    !IS_ALIGNED(preferred, GB_SEC_ALLOC_GRANULARITY) ||
-	    preferred > (pe32 ? 1ULL << 32 : 1ULL << 47) - img)
-		return GB_STATUS_INVALID_IMAGE;
-	if (sa < PAGE_SIZE || fa < 512 || img > GB_SEC_MAX_SHMEM_SIZE)
-		return STATUS_NOT_SUPPORTED;
-	for (i = 0; i < dirs; i++) {
-		const struct pe_data_directory *dir = (const void *)(p + first_dir + 8 * i);
-		u32 limit = i == 4 ? file_size : img; /* Certificates use raw offsets. */
-
-		if (dir->Size && (dir->VirtualAddress >= limit ||
-				  dir->Size > limit - dir->VirtualAddress))
-			return GB_STATUS_INVALID_IMAGE;
-	}
-
-	rows = (const void *)(p + fh->SizeOfOptionalHeader);
-	last_rva = last_file = hdr_size;
-	for (i = 0; i < fh->NumberOfSections; i++) {
-		const struct pe_section_header *s = &rows[i];
-		u32 va = s->VirtualAddress, off = s->PointerToRawData;
-		u32 raw = s->SizeOfRawData, size = s->VirtualSize ?: raw;
-
-		if (!IS_ALIGNED(va, sa) || va < last_rva || va >= img || size > img - va)
-			return GB_STATUS_INVALID_IMAGE;
-		last_rva = va + size;
-		if (raw) {
-			if (!IS_ALIGNED(off, fa) || !IS_ALIGNED(raw, fa) ||
-			    off < last_file || off > file_size || raw > file_size - off)
-				return GB_STATUS_INVALID_IMAGE;
-			last_file = off + raw;
-		}
-		if ((s->Characteristics & PE_SCN_MEM_EXECUTE) && raw) {
-			info->contains_code = 1;
-			if (entry >= va && entry - va < min(raw, size))
-				has_entry = true;
-		}
-	}
-	if (entry && !has_entry)
-		return GB_STATUS_INVALID_IMAGE;
-
-	sec->max_size = img;
-	sec->preferred_base = preferred;
-	info->transfer_address = entry ? preferred + entry : 0;
-	info->stack_reserve = pe32 ? get_unaligned_le32(p + 72) : opt->SizeOfStackReserve;
-	info->stack_commit = pe32 ? get_unaligned_le32(p + 76) : opt->SizeOfStackCommit;
-	info->subsystem = opt->Subsystem;
-	info->subsystem_major = opt->MajorSubsystemVersion;
-	info->subsystem_minor = opt->MinorSubsystemVersion;
-	info->os_major = opt->MajorOperatingSystemVersion;
-	info->os_minor = opt->MinorOperatingSystemVersion;
-	info->characteristics = fh->Characteristics;
-	info->dll_characteristics = opt->DllCharacteristics;
-	info->machine = fh->Machine;
-	info->loader_flags = get_unaligned_le32(p + first_dir - 8);
-	info->file_size = file_size;
-	info->checksum = opt->CheckSum;
-	*table = rows;
-	*count = fh->NumberOfSections;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source)
 {
-	const struct pe_section_header *table;
-	struct pe_dos_header dos;
-	loff_t size = i_size_read(file_inode(source));
-	u32 nt, hdr_size;
-	u16 count;
-	unsigned int i;
-	struct file *image;
-	u8 *headers, *scratch;
-	NTSTATUS st;
+	struct gb_image image = { };
+	NTSTATUS st = gb_image_build(source, false, &image);
 
-	if (!S_ISREG(file_inode(source)->i_mode) || !(source->f_mode & FMODE_READ))
-		return GB_STATUS_INVALID_FILE_SEC;
-	if (size > U32_MAX)
-		return STATUS_NOT_SUPPORTED;
-	if (size < sizeof(dos))
-		return GB_STATUS_INVALID_IMAGE;
-	st = gb_image_read(source, 0, (u8 *)&dos, sizeof(dos));
 	if (!NT_SUCCESS(st))
 		return st;
-	nt = dos.e_lfanew;
-	if (dos.e_magic != PE_DOS_SIGNATURE || nt < sizeof(dos) || (u64)nt + 24 + 64 > size)
-		return GB_STATUS_INVALID_IMAGE;
-	st = gb_image_read(source, (loff_t)nt + 24 + 60, (u8 *)&hdr_size, sizeof(hdr_size));
-	if (!NT_SUCCESS(st))
-		return st;
-	if (hdr_size > size || (u64)nt + 24 + 64 > hdr_size)
-		return GB_STATUS_INVALID_IMAGE;
-	if (hdr_size > SZ_1M)
-		return STATUS_NOT_SUPPORTED;
-	/* Parse and expose the very same header bytes. Recheck the size and NT
-	 * offset in that copy, since the two sizing reads above can race a writer.
-	 */
-	headers = kvmalloc(hdr_size + SZ_64K, GFP_KERNEL_ACCOUNT);
-	if (!headers)
-		return STATUS_NO_MEMORY;
-	scratch = headers + hdr_size;
-	st = gb_image_read(source, 0, headers, hdr_size);
-	if (!NT_SUCCESS(st))
-		goto out;
-	st = gb_image_validate(sec, headers, hdr_size, nt, size, &table, &count);
-	if (!NT_SUCCESS(st))
-		goto out;
-	image = gb_sec_shmem_setup("gb_image", sec->max_size);
-	if (IS_ERR(image)) {
-		st = STATUS_NO_MEMORY;
-		goto out;
-	}
-	sec->file = image;
+	sec->file = image.file;
 	sec->image_source = get_file(source);
-	st = gb_image_write(image, 0, headers, hdr_size);
-	/* shmem holes supply the zero-filled virtual tails, BSS and RVA gaps. */
-	for (i = 0; NT_SUCCESS(st) && i < count; i++) {
-		const struct pe_section_header *s = &table[i];
-		u32 raw = s->SizeOfRawData, copy = min(raw, s->VirtualSize ?: raw);
-		u32 done = 0;
-
-		while (done < copy) {
-			u32 n = min_t(u32, copy - done, SZ_64K);
-
-			st = gb_image_read(source, s->PointerToRawData + done, scratch, n);
-			if (!NT_SUCCESS(st))
-				break;
-			st = gb_image_write(image, s->VirtualAddress + done, scratch, n);
-			if (!NT_SUCCESS(st))
-				break;
-			done += n;
-			cond_resched();
-		}
-	}
-out:
-	kvfree(headers);
-	return st;
+	sec->max_size = image.size;
+	sec->preferred_base = image.base;
+	sec->image = image.info;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, HANDLE root,
@@ -4220,6 +4013,7 @@ int gb_section_init(void)
 
 void gb_section_exit(void)
 {
+	gb_image_exit();
 	struct gb_sec_view *v, *vtmp;
 	struct gb_sec_sys_view *sv, *svtmp;
 	LIST_HEAD(dead_views);

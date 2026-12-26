@@ -33,6 +33,10 @@ Handles are entries of the owning process's handle table (System's table for ker
 handles), so a handle win32k creates in a GUI process is an ordinary handle of that
 process and `NtClose`, `NtDuplicateObject` and `NtQueryObject` work on it.
 
+A driver that inserts an object without asking for a handle keeps its reference when the object has
+a name or its type requires security, as in ntoskrnl; for any other object the reference is gone
+afterwards. win32k's table of activation objects depends on it.
+
 ## Migration stages
 
 Each stage moves one area into the kernel and leaves lsass, services.exe and the svchost
@@ -355,11 +359,22 @@ callout, `PsConvertToGuiThread` in Windows).
   in the middle of a path is not looked at.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
-  `glassbone.ko` (with `NtCreateSection(SEC_IMAGE)` reading PE bytes via `NtReadFile` from
-  kernel `File` handles), keeping virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`,
+  `glassbone.ko`, keeping virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`,
   `Null`, Ring-0 driver devices, Named Pipes) and pre-csrss/WoW64 sections (`KnownDlls32`,
   `SharedSection`) on their specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
   all 7 running Windows 11 services run on it.
+
+- Program images are laid out once for all programs (`nt_image.c`): a sealed memory file per image
+  file, with the sections where the section table wants them. A DLL that allows it is relocated in
+  the layout, to an address from an area that is reserved for this in every program, and its header
+  names that address, as on Windows. `gbexec` maps the layout copy on write
+  (`GLASSBONE_IOC_IMAGE_LAYOUT`), so a program only pays for the pages it changes; when the address
+  is taken it maps the layout elsewhere and answers `STATUS_IMAGE_NOT_AT_BASE`, and `ntdll` relocates
+  that view. Without this a desktop session held up to a hundred copies of every DLL. Layouts are
+  told apart by the file's identity and time stamps, so a replaced DLL gets a new one while running
+  programs keep the old one. One that nobody uses any more goes away after a minute, at the next new
+  layout. 32-bit images, `wow64cpu.dll` and the display drivers `gbexec` generates still get a copy
+  in each program. The whole image is read at once, not page by page.
 
 ### Event tracing
 

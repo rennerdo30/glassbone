@@ -29,9 +29,36 @@ fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
     Some(kernel_service_call(id, args))
 }
 
+/// The path of an open file on its volume (`FileNameInformation`), empty when it has none.
+pub fn name(file_h: u64) -> String {
+    let mut iosb = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let mut buffer = vec![0u8; 1024];
+    let mut args = [0u64; 11];
+    args[0] = file_h;
+    args[1] = (&mut iosb as *mut IoStatusBlock) as u64;
+    args[2] = buffer.as_mut_ptr() as u64;
+    args[3] = buffer.len() as u64;
+    args[4] = u64::from(FILE_NAME_INFORMATION);
+    if call_kernel("NtQueryInformationFile", &args) != Some(STATUS_SUCCESS) {
+        return String::new();
+    }
+    let bytes = u32::from_le_bytes(buffer[0..4].try_into().unwrap_or([0; 4])) as usize;
+    let end = 4 + bytes.min(buffer.len() - 4);
+    let units: Vec<u16> = buffer[4..end]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 /// Reads the full file contents and NT path from a kernel `File` handle using
 /// standard NT services (`NtQueryInformationFile` + `NtReadFile`), used by
-/// `NtCreateSection(SEC_IMAGE)` when loading DLL/EXE images in `gbexec`.
+/// `NtCreateSection(SEC_IMAGE)` for images that programs do not share.
 pub fn read_entire_file_and_name(file_h: u64) -> Result<(Vec<u8>, String), i32> {
     if !is_available() || !kernel_sync::is_kernel_handle(file_h) {
         return Err(super::STATUS_INVALID_HANDLE);
@@ -66,23 +93,7 @@ pub fn read_entire_file_and_name(file_h: u64) -> Result<(Vec<u8>, String), i32> 
     let total = eof as usize;
 
     // 2. Query FileNameInformation for canonical NT path
-    let mut name_buf = vec![0u8; 1024];
-    qargs[2] = name_buf.as_mut_ptr() as u64;
-    qargs[3] = name_buf.len() as u64;
-    qargs[4] = u64::from(FILE_NAME_INFORMATION);
-    let win_path = if call_kernel("NtQueryInformationFile", &qargs) == Some(STATUS_SUCCESS) {
-        let nbytes = u32::from_le_bytes(name_buf[0..4].try_into().unwrap_or([0; 4])) as usize;
-        let clamped = nbytes.min(name_buf.len().saturating_sub(4));
-        let u16s: Vec<u16> = name_buf[4..4 + clamped]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    } else {
-        String::new()
-    };
+    let win_path = name(file_h);
 
     // 3. Read entire file starting at offset 0 in chunks (without disturbing small reads)
     let mut raw = vec![0u8; total];

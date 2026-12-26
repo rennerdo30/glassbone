@@ -11,6 +11,7 @@
 mod d3d9_shader;
 mod d3dkmt;
 mod dxbc;
+mod image_layout;
 mod nt_syscalls;
 mod regf;
 mod runtime;
@@ -37,6 +38,7 @@ use glassbone_uapi::{
     NT_SSN_QUERY_PERFORMANCE_COUNTER, NT_SSN_QUERY_SYSTEM_INFORMATION, NT_SSN_READ_FILE,
     NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE,
 };
+use image_layout::ImageLayout;
 use runtime::{
     _exit, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE,
     MAP_PRIVATE, PROCESS_ARGS, PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK,
@@ -2673,6 +2675,41 @@ fn load_pe_module(path: &str, mod_name: &str) -> Result<(*mut u8, PeMeta), Strin
     Ok((base as *mut u8, meta))
 }
 
+/// Lays an image out in memory of this program's own. Returns its base, mapped size and headers.
+fn copy_raw_pe(p: &str) -> Result<(*mut c_void, usize, PeMeta), String> {
+    let raw = fs::read(p).map_err(|e| format!("read '{p}': {e}"))?;
+    let meta = validate_any(&raw).map_err(|e| format!("invalid PE '{p}': {e:?}"))?;
+    let aligned = ((meta.size_of_image as usize) + 0xFFFF) & !0xFFFF;
+    let base = if meta.is_pe32 {
+        alloc_low32_pages(
+            aligned,
+            meta.preferred_base as usize,
+            PROT_READ | PROT_WRITE,
+        )
+        .map(|ptr| ptr as *mut c_void)
+        .unwrap_or(MAP_FAILED)
+    } else {
+        unsafe {
+            mmap(
+                meta.preferred_base as *mut c_void,
+                aligned,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        }
+    };
+    if base == MAP_FAILED {
+        return Err(format!("mmap failed for '{p}'"));
+    }
+    let img =
+        unsafe { core::slice::from_raw_parts_mut(base as *mut u8, meta.size_of_image as usize) };
+    map_sections(&raw, &meta, img).map_err(|e| format!("map_sections '{p}': {e:?}"))?;
+    apply_relocations(img, &meta, base as u64).map_err(|e| format!("relocations '{p}': {e:?}"))?;
+    Ok((base, aligned, meta))
+}
+
 fn init_module_tls(image_base: *mut u8, meta: &PeMeta) -> Vec<u64> {
     let mut tls_callbacks = Vec::new();
     let img_slice = unsafe { core::slice::from_raw_parts(image_base, meta.size_of_image as usize) };
@@ -3831,38 +3868,24 @@ fn main() -> ExitCode {
         && let Some(ntdll_str) = ntdll_p.to_str()
     {
         let map_raw_pe = |p: &str, name: &str| -> Result<(*mut u8, PeMeta), String> {
-            let raw = fs::read(p).map_err(|e| format!("read '{p}': {e}"))?;
-            let meta = validate_any(&raw).map_err(|e| format!("invalid PE '{p}': {e:?}"))?;
-            let aligned = ((meta.size_of_image as usize) + 0xFFFF) & !0xFFFF;
-            let base = if meta.is_pe32 {
-                alloc_low32_pages(
-                    aligned,
-                    meta.preferred_base as usize,
-                    PROT_READ | PROT_WRITE,
-                )
-                .map(|ptr| ptr as *mut c_void)
-                .unwrap_or(MAP_FAILED)
-            } else {
-                unsafe {
-                    mmap(
-                        meta.preferred_base as *mut c_void,
-                        aligned,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                }
+            let shared = fs::File::open(p)
+                .ok()
+                .and_then(|file| ImageLayout::at_preferred_base(&file))
+                .and_then(|layout| {
+                    let meta = layout.inspect(|image| validate_any(image).ok())??;
+                    // A 32-bit program needs its image below 2 GB, even away from its own base.
+                    if meta.is_pe32 {
+                        return None;
+                    }
+                    Some((layout.map_at_base()?, layout.size(), meta))
+                });
+            let (base, aligned, meta) = match shared {
+                Some(mapped) => mapped,
+                None => copy_raw_pe(p)?,
             };
-            if base == MAP_FAILED {
-                return Err(format!("mmap failed for '{p}'"));
-            }
             let img = unsafe {
-                core::slice::from_raw_parts_mut(base as *mut u8, meta.size_of_image as usize)
+                core::slice::from_raw_parts(base as *const u8, meta.size_of_image as usize)
             };
-            map_sections(&raw, &meta, img).map_err(|e| format!("map_sections '{p}': {e:?}"))?;
-            apply_relocations(img, &meta, base as u64)
-                .map_err(|e| format!("relocations '{p}': {e:?}"))?;
             if let Ok(mut st) = LOADER.lock() {
                 st.modules.push(LoadedModule {
                     name: name.to_string(),
@@ -3884,35 +3907,10 @@ fn main() -> ExitCode {
             if name.eq_ignore_ascii_case("ntdll.dll") {
                 scan_ntdll_ssns(img, &meta);
             }
-            let num_pages = aligned / 4096;
-            let mut page_prot = vec![PROT_READ; num_pages];
-            for_each_section(img, &meta, |s| {
-                let vsize = if s.virtual_size != 0 {
-                    s.virtual_size
-                } else {
-                    s.raw_size
-                };
-                if vsize == 0 || s.virtual_address >= meta.size_of_image {
-                    return;
-                }
-                let first_pg = (s.virtual_address as usize) / 4096;
-                let last_pg = ((s.virtual_address as usize) + (vsize as usize))
-                    .div_ceil(4096)
-                    .min(num_pages);
-                let mut p = PROT_READ;
-                if (s.characteristics & PE_SCN_MEM_EXECUTE) != 0 {
-                    p |= PROT_EXEC;
-                }
-                if (s.characteristics & PE_SCN_MEM_WRITE) != 0 {
-                    p |= PROT_WRITE;
-                }
-                for slot in &mut page_prot[first_pg..last_pg] {
-                    *slot |= p;
-                }
-            })
-            .map_err(|e| format!("section protect '{p}': {e:?}"))?;
-            for (pg, &prot) in page_prot.iter().enumerate() {
-                unsafe { mprotect((base as usize + pg * 4096) as *mut c_void, 4096, prot) };
+            let access = image_layout::page_access(img, &meta, aligned / 4096)
+                .ok_or_else(|| format!("section protect '{p}'"))?;
+            if !image_layout::protect(base as usize, &access) {
+                return Err(format!("section protect '{p}'"));
             }
             Ok((base as *mut u8, meta))
         };

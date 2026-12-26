@@ -432,6 +432,30 @@ pub struct GbRegisterStart {
     pub flags: u32,
 }
 
+/// Keep the address the file asks for.
+pub const GB_IMAGE_LAYOUT_PREFERRED: u32 = 1;
+
+/// The shared memory layout of a program image, see `struct gb_image_layout`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GbImageLayout {
+    pub file_handle: u64,
+    pub base: u64,
+    pub size: u32,
+    pub file_size: u32,
+    pub file_fd: i32,
+    pub fd: i32,
+    pub flags: u32,
+    pub status: i32,
+}
+
+pub const GLASSBONE_IOC_IMAGE_LAYOUT: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    23,
+    core::mem::size_of::<GbImageLayout>(),
+);
+
 pub const GLASSBONE_IOC_WORKER_START: u64 = ioc(
     IOC_READ | IOC_WRITE,
     b'G',
@@ -842,6 +866,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbPrivateVm>(), 24);
         assert_eq!(core::mem::offset_of!(GbPrivateVm, op), 16);
         assert_eq!(GLASSBONE_IOC_PRIVATE_VM, 0x40184713);
+        assert_eq!(core::mem::size_of::<GbImageLayout>(), 40);
+        assert_eq!(GLASSBONE_IOC_IMAGE_LAYOUT, 0xc0284717);
         assert_eq!(core::mem::size_of::<GbWorkerStart>(), 32);
         assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0204714);
         assert_eq!(core::mem::size_of::<GbRegisterStart>(), 1072);
