@@ -229,9 +229,14 @@ struct gb_priv_init {
 	u32 attrs;
 };
 
+/*
+ * The 31 privileges of the system token. The service manager refuses a
+ * service whose RequiredPrivileges name one that the account does not have
+ * (ERROR 1297), so a missing entry keeps services from starting.
+ */
 static const struct gb_priv_init gb_local_system_privs[] = {
 	{ 2, 0 },           /* SeCreateTokenPrivilege */
-	{ 3, GB_PRIV_ON },  /* SeAssignPrimaryTokenPrivilege */
+	{ 3, 0 },           /* SeAssignPrimaryTokenPrivilege */
 	{ 4, GB_PRIV_ON },  /* SeLockMemoryPrivilege */
 	{ 5, 0 },           /* SeIncreaseQuotaPrivilege */
 	{ 7, GB_PRIV_ON },  /* SeTcbPrivilege */
@@ -255,9 +260,12 @@ static const struct gb_priv_init gb_local_system_privs[] = {
 	{ 28, 0 },          /* SeManageVolumePrivilege */
 	{ 29, GB_PRIV_ON }, /* SeImpersonatePrivilege */
 	{ 30, GB_PRIV_ON }, /* SeCreateGlobalPrivilege */
+	{ 31, 0 },          /* SeTrustedCredManAccessPrivilege */
+	{ 32, 0 },          /* SeRelabelPrivilege */
 	{ 33, GB_PRIV_ON }, /* SeIncreaseWorkingSetPrivilege */
 	{ 34, GB_PRIV_ON }, /* SeTimeZonePrivilege */
 	{ 35, GB_PRIV_ON }, /* SeCreateSymbolicLinkPrivilege */
+	{ 36, GB_PRIV_ON }, /* SeDelegateSessionUserImpersonatePrivilege */
 };
 
 static const struct gb_priv_init gb_admin_privs[] = {
@@ -1029,6 +1037,17 @@ static bool gb_se_token_has_priv_locked(const struct gb_se_token *tok, u64 luid)
 		    (tok->privileges[i].attributes & GB_SE_PRIV_ENABLED))
 			return true;
 	}
+	return false;
+}
+
+/* Whether the token has the privilege at all, enabled or not */
+static bool gb_se_token_lists_priv_locked(const struct gb_se_token *tok, u64 luid)
+{
+	u32 i;
+
+	for (i = 0; i < tok->privilege_count; i++)
+		if (tok->privileges[i].luid == luid)
+			return true;
 	return false;
 }
 
@@ -3194,10 +3213,11 @@ static bool gb_se_caller_has_priv(u64 luid)
 /* Match Windows NT PspAllocateProcess / SeIsChildTokenByPointer semantics:
  * a caller may assign a child (filtered/LowBox) or same-logon-session sibling
  * token in the same session at equal-or-lower integrity without holding
- * SeAssignPrimaryTokenPrivilege. Otherwise require SeAssignPrimaryTokenPrivilege
- * on the caller's primary process token (services.exe impersonates the service
- * token across CreateProcessAsUserW for image-path access checks) or effective
- * thread token.
+ * SeAssignPrimaryTokenPrivilege. For any other token NtCreateUserProcess turns
+ * the privilege on by itself, on a copy of the process token (PspAllocateProcess,
+ * RtlAcquirePrivilege). So the process token only has to list it, whatever the
+ * thread impersonates: services.exe impersonates the service's own token here.
+ * Without it there, the effective token has to have it enabled.
  */
 static bool gb_se_child_assignable(struct gb_se_token *src, struct gb_se_token *copy)
 {
@@ -3210,7 +3230,7 @@ static bool gb_se_child_assignable(struct gb_se_token *src, struct gb_se_token *
 	if (!caller)
 		return false;
 	down_read(&caller->lock);
-	allowed = gb_se_token_has_priv_locked(caller, GB_SE_ASSIGN_PRIMARY_PRIVILEGE);
+	allowed = gb_se_token_lists_priv_locked(caller, GB_SE_ASSIGN_PRIMARY_PRIVILEGE);
 	if (!allowed && copy->session_id == session &&
 	    copy_rid <= gb_se_integrity_rid_locked(caller)) {
 		bool is_child = copy->parent_token_id &&

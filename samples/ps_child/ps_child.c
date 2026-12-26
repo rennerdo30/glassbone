@@ -305,8 +305,11 @@ static void test_child_and_impersonation_tokens(void)
 
 	/* Process holding SeAssignPrimaryTokenPrivilege while impersonating a stripped token
 	 * (exact services.exe ImpersonateLoggedOnUser + CreateProcessAsUserW flow) must still
-	 * be allowed to prepare a child with a foreign logon-session token. */
+	 * be allowed to prepare a child with a foreign logon-session token. The privilege is
+	 * off, as in the system token: process creation turns it on for itself. */
 	priv_tok = make_token(1, 0x1247U, 3 /* SeAssignPrimaryTokenPrivilege */);
+	CHECK(CALL("NtAdjustPrivilegesToken", priv_tok, 1 /* DisableAllPrivileges */,
+		   0, 0, 0, 0) == 0);
 	operation(GB_HANDLE_OP_SET_PROCESS_TOKEN, priv_tok, 0, 0);
 	close_token(priv_tok);
 	foreign = make_token(1, 0x1248U, 23 /* SeChangeNotifyPrivilege only */);

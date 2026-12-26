@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <linux/types.h>
@@ -2127,6 +2128,47 @@ static void test_teb_is_impersonating(void)
 	close_handle(token);
 }
 
+/* The token of the first system process, as the Windows 11 kernel makes it: "e" is enabled. The service
+ * manager refuses services that require a privilege this token does not have.
+ */
+static int compare_system_privileges(void)
+{
+	static const char expected[] = "2 3 4e 5 7e 8 9 10 11e 12 13e 14e 15e 16e 17 18 19 20e 21e 22 23e 25 28 "
+				       "29e 30e 31 32 33e 34e 35e 36e ";
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_SYSTEM_PROCESS };
+	struct __attribute__((packed)) {
+		uint32_t count;
+		struct luid_and_attrs p[64];
+	} privs = { 0 };
+	uint32_t got = 0, i;
+	uint64_t a[5] = { CURRENT_PROCESS_TOKEN, 3 /* TokenPrivileges */, (uint64_t)(uintptr_t)&privs,
+			  sizeof(privs), (uint64_t)(uintptr_t)&got };
+	char text[sizeof(expected) * 2] = "";
+	size_t used = 0;
+
+	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status != STATUS_SUCCESS ||
+	    svc_call("NtQueryInformationToken", a, 5) != STATUS_SUCCESS)
+		return 2;
+	for (i = 0; i < privs.count && i < 64 && used < sizeof(text) - 8; i++)
+		used += snprintf(text + used, sizeof(text) - used, "%u%s ", (unsigned int)privs.p[i].luid,
+				 privs.p[i].attrs == (SE_PRIV_ENABLED_BY_DEFAULT | SE_PRIV_ENABLED) ? "e" : "");
+	if (!strcmp(text, expected))
+		return 0;
+	fprintf(stderr, "system token: %s\n", text);
+	return 1;
+}
+
+static void test_system_privileges(void)
+{
+	int result = -1;
+	pid_t child = fork(); /* the token stays with the process */
+
+	if (!child)
+		_exit(compare_system_privileges());
+	waitpid(child, &result, 0);
+	CHECK(result == 0, "the system token has the privileges of Windows: %d", result);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -2147,6 +2189,7 @@ int main(void)
 	test_boot_dir_security_and_token_sizing();
 	test_creator_security_descriptor();
 	test_teb_is_impersonating();
+	test_system_privileges();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);
