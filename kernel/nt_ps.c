@@ -51,6 +51,7 @@
 #include "nt_alpc.h"
 #include "nt_iocp.h"
 #include "nt_win32k_exports.h"
+#include "driver_host.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -2928,6 +2929,25 @@ PVOID gb_ps_get_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
 	return tok;
 }
 
+#define GB_TEB_IS_IMPERSONATING 0x179CU
+
+/*
+ * Programs look at TEB.IsImpersonating before they ask for a token: the app package service takes a
+ * caller for unknown when it is 0. As measured on Windows 11, every token sets it to 1, and giving
+ * up a token clears it. A thread of another process is not reached from here.
+ */
+static void gb_ps_write_impersonating(PETHREAD thread, u32 value)
+{
+	u64 teb = READ_ONCE(*(u64 *)gb_ps_field(thread, gb_ps_layout.kthread_teb));
+	u32 __user *field = (u32 __user *)(uintptr_t)(teb + GB_TEB_IS_IMPERSONATING);
+
+	if (!teb || !current->mm || in_atomic() || irqs_disabled() ||
+	    gb_ps_thread_process(thread) != gb_ps_current_process())
+		return;
+	(void)put_user(value, field);
+	gb_uac_restore_if_active();
+}
+
 void gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_on_open,
 				   BOOLEAN effective_only, u32 level)
 {
@@ -2959,6 +2979,8 @@ void gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_on
 		}
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (token || old)
+		gb_ps_write_impersonating(thread, token ? 1U : 0U);
 	if (old)
 		gb_ob_dereference(old);
 }

@@ -2089,6 +2089,44 @@ static void test_creator_security_descriptor(void)
 	}
 }
 
+#define TEB_IS_IMPERSONATING 0x179c
+
+/* The kernel tells a program in its TEB whether a thread impersonates, as measured on Windows 11 */
+static void test_teb_is_impersonating(void)
+{
+	static _Alignas(4096) uint8_t teb[0x2000];
+	volatile uint32_t *flag = (volatile uint32_t *)(teb + TEB_IS_IMPERSONATING);
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_REGISTER_THREAD,
+				   .handle = (uint64_t)(uintptr_t)teb };
+	uint64_t token = make_custom_token(TOKEN_IMPERSONATION, 0x7eb7eb, 0), handle;
+	uint64_t a[4] = { CURRENT_THREAD, 5, (uint64_t)(uintptr_t)&handle, sizeof(handle) };
+	static const struct {
+		int token; /* 1: a token, 0: none, -1: a bad handle */
+		uint32_t before, after;
+		const char *what;
+	} steps[] = {
+		{ 1, 0, 1, "a token sets it" },
+		{ 1, 0x55, 1, "every token sets it" },
+		{ -1, 1, 1, "a bad handle leaves it alone" },
+		{ 0, 1, 0, "giving up the token clears it" },
+		{ 0, 0x55, 0x55, "without a token it is left alone" },
+	};
+	uint32_t i;
+
+	CHECK(ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == STATUS_SUCCESS && token,
+	      "Register a TEB: 0x%x", op.nt_status);
+	for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		int32_t st;
+
+		*flag = steps[i].before;
+		handle = steps[i].token > 0 ? token : steps[i].token ? 0x7ffc : 0;
+		st = svc_call("NtSetInformationThread", a, 4);
+		CHECK((steps[i].token < 0) == (st != STATUS_SUCCESS) && *flag == steps[i].after,
+		      "TEB.IsImpersonating, %s: st=0x%x flag=0x%x", steps[i].what, st, *flag);
+	}
+	close_handle(token);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -2108,6 +2146,7 @@ int main(void)
 	test_anonymous_pseudo_token_access_check();
 	test_boot_dir_security_and_token_sizing();
 	test_creator_security_descriptor();
+	test_teb_is_impersonating();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);
