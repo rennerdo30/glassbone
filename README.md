@@ -94,6 +94,9 @@ gbctl list
 
 # Import Windows DLLs later
 sudo gbctl import-iso Win11.iso /usr/local/share/glassbone/sysroot/Windows
+# Or the whole image. Its registry was made on a drive X:; this also rewrites it to C:, as Windows Setup does.
+# For an image that was applied in another way: gbctl set-system-drive <its Windows folder>, before the first boot
+sudo gbctl import-iso Win11.iso /usr/local/share/glassbone/sysroot --image
 
 # Or do all of it from the desktop
 glassbone-ui

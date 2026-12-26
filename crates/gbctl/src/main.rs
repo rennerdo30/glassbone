@@ -1,6 +1,7 @@
 //! `gbctl`: Rust control CLI for Glassbone (`/dev/glassbone` + `binfmt_misc`).
 
 mod display;
+mod hives;
 mod presenter;
 mod seamless;
 mod sysimage;
@@ -32,6 +33,7 @@ fn usage(prog: &str) {
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
+         \x20 {prog} set-system-drive <Windows-dir>\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
          \x20 {prog} init-gpu\n\
          \x20 {prog} display [--info | --dump-ppm <file.ppm> | --desktop | --require-windows]\n\
@@ -423,6 +425,7 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
     }
 
     if image {
+        hives::set_system_drive(&out_dir.join("Windows"))?;
         let sysroot = out_dir.join("Windows").join("System32");
         println!(
             "applied the Windows image -> {} (use GLASSBONE_SYSROOT={})",
@@ -436,6 +439,13 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
             out_sys32.display()
         );
     }
+    Ok(())
+}
+
+/// The registry of an image that was applied without `import-iso --image`
+fn cmd_set_system_drive(windows_dir: &str) -> Result<(), String> {
+    let changed = hives::set_system_drive(Path::new(windows_dir))?;
+    println!("{changed} paths in the registry now name drive C:");
     Ok(())
 }
 
@@ -495,6 +505,7 @@ fn main() -> ExitCode {
         "load-system-image" if args.len() >= 4 => {
             sysimage::cmd_load_system_image(&args[2], &args[3], &args[4..])
         }
+        "set-system-drive" if args.len() >= 3 => cmd_set_system_drive(&args[2]),
         "init-gpu" => cmd_init_gpu(),
         "display" => display::cmd_display(&args[2..]),
         "register-binfmt" if args.len() >= 3 => cmd_register_binfmt(&args[2]),
