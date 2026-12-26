@@ -2547,15 +2547,30 @@ static NTSTATUS NTAPI ob_ObCreateObject(KPROCESSOR_MODE probe_mode, POBJECT_TYPE
 	return st;
 }
 
+/* A driver that wants no handle for an object with a name, or of a type with security, goes on
+ * using the object: its reference stays. win32k keeps activation objects in a table this way.
+ * For any other object the reference is dropped, with or without a handle.
+ */
+static bool gb_ob_creator_keeps(PVOID object, const HANDLE *handle)
+{
+	struct gb_ob_object *o = gb_ob_of(object);
+
+	return !handle && (o->name_buf || (gb_ob_init_of(gb_ob_rec(o))->ObjectTypeFlags &
+					   GB_OBTYPE_SECURITY_REQUIRED));
+}
+
 static NTSTATUS NTAPI ob_ObInsertObject(PVOID object, PVOID access_state, ACCESS_MASK access,
 					ULONG pointer_bias, PVOID *new_object, PHANDLE handle)
 {
 	ACCESS_MASK eff;
 	NTSTATUS st;
+	PVOID kept;
 
 	if (!object || !gb_ob_is_object(object))
 		return STATUS_INVALID_PARAMETER;
 	eff = gb_ob_effective_access(access_state, access);
+	if (!new_object && gb_ob_creator_keeps(object, handle))
+		new_object = &kept;
 	st = gb_ob_insert(object, eff, pointer_bias, new_object, handle);
 	if (NT_SUCCESS(st) && access_state)
 		gb_ob_record_access_state(access_state, object, eff);

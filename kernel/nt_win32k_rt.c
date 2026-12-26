@@ -4956,12 +4956,6 @@ static int gb_create_w32_type_ex(const WCHAR *name, u32 gr, u32 gw, u32 ge, u32 
 	return NT_SUCCESS(st) ? 0 : -ENOMEM;
 }
 
-static int gb_create_w32_type(const WCHAR *name, POBJECT_TYPE *out)
-{
-	return gb_create_w32_type_ex(name, 0x00020001U, 0x00020002U,
-				     0x00020004U, 0x001F000FU, 0x001F000FU, out);
-}
-
 #ifdef GB_TEST_GUARD_UNWIND
 #include "guard_unwind_test.h"
 #endif
@@ -4988,12 +4982,15 @@ int gb_win32k_exports_init(void)
 				  0x000F037FU, &gb_ex_window_station_type) ||
 	    gb_create_w32_type_ex(n_desk, 0x00020041U, 0x000200BEU, 0x00020100U, 0x000F01FFU,
 				  0x000F01FFU, &gb_ex_desktop_type) ||
-	    /* Windows 11 ObjectTypesInformation: Composition GenericMapping & ValidAccessMask. */
+	    /* Windows 11 ObjectTypesInformation: GenericMapping & ValidAccessMask */
 	    gb_create_w32_type_ex(n_comp, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
 				  0x000F0003U, &gb_ex_composition_type) ||
-	    gb_create_w32_type(n_core, &gb_ex_core_messaging_type) ||
-	    gb_create_w32_type(n_act, &gb_ex_activation_type) ||
-	    gb_create_w32_type(n_raw, &gb_ex_raw_input_manager_type))
+	    gb_create_w32_type_ex(n_core, 0x00020000U, 0x00020000U, 0x00020000U, 0x000F0000U,
+				  0x000F0000U, &gb_ex_core_messaging_type) ||
+	    gb_create_w32_type_ex(n_act, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
+				  0x000F0003U, &gb_ex_activation_type) ||
+	    gb_create_w32_type_ex(n_raw, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
+				  0x000F0003U, &gb_ex_raw_input_manager_type))
 		return -ENOMEM;
 	if (gb_w32_exits_init())
 		return -ENOMEM;
