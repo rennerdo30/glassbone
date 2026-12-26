@@ -29,6 +29,7 @@
 #define STATUS_UNSUCCESSFUL     ((int32_t)0xC0000001)
 #define STATUS_BUFFER_TOO_SMALL ((int32_t)0xC0000023)
 #define INVALID_PARAMETER       ((int32_t)0xc000000d)
+#define BAD_IMPERSONATION_LEVEL ((int32_t)0xc00000a5)
 #define ACCESS_DENIED           ((int32_t)0xc0000022)
 #define NAME_NOT_FOUND          ((int32_t)0xc0000034)
 #define PTR(x)                  ((uint64_t)(uintptr_t)(x))
@@ -293,6 +294,48 @@ static void check_security(int32_t create, int32_t query, int32_t update, int32_
 	CHECK(svc_call7(sub, PTR(&name), 0, 1, PTR(&id), 0, 0, 0) == ACCESS_DENIED && !id,
 	      "Write-only access cannot subscribe to the payload");
 	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "Delete typed name");
+}
+
+/* A thread that acts for a client which only identified itself. As measured on Windows 11 the states
+ * answer "bad level", never "access denied": the system event broker depends on the difference.
+ */
+static void check_level(int32_t create, int32_t query, int32_t update, int32_t remove)
+{
+	static const struct {
+		uint32_t level;
+		int32_t expected;
+	} cases[] = { { 0, BAD_IMPERSONATION_LEVEL }, { 1, BAD_IMPERSONATION_LEVEL }, { 2, 0 }, { 3, 0 } };
+	int32_t duplicate = svc_lookup("NtDuplicateToken"), set = svc_lookup("NtSetInformationThread");
+	int32_t open = svc_lookup("NtOpenProcessToken");
+	uint64_t name = 0, own = 0, none = 0;
+	uint32_t value = 1, stamp, cap, i;
+
+	CHECK(!svc_call7(create, PTR(&name), 3, 4, 0, 0, 4, PTR(&test_access)) &&
+	      !svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) &&
+	      !svc_call7(open, UINT64_MAX, 0x0a /* duplicate, query */, PTR(&own), 0, 0, 0, 0),
+	      "Create a state and open the own token");
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		/* SECURITY_QUALITY_OF_SERVICE in OBJECT_ATTRIBUTES */
+		struct { uint32_t size, level; uint8_t tracking, effective, pad[2]; } quality = {
+			.size = 12, .level = cases[i].level };
+		uint64_t attributes[6] = { sizeof(attributes), 0, 0, 0, 0, PTR(&quality) };
+		uint64_t token = 0;
+		int32_t queried, updated;
+
+		CHECK(!svc_call7(duplicate, own, 0x0c /* query, impersonate */, PTR(attributes), 0,
+				 2 /* impersonation */, PTR(&token), 0) &&
+		      !svc_call7(set, (uint64_t)-2, 5, PTR(&token), sizeof(token), 0, 0, 0),
+		      "Impersonate at a chosen level");
+		cap = sizeof(value);
+		queried = svc_call7(query, PTR(&name), 0, 0, PTR(&stamp), PTR(&value), PTR(&cap), 0);
+		updated = svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0);
+		svc_call7(set, (uint64_t)-2, 5, PTR(&none), sizeof(none), 0, 0, 0);
+		CHECK(queried == cases[i].expected, "Query at each impersonation level");
+		CHECK(updated == cases[i].expected, "Update at each impersonation level");
+		close_handle(token);
+	}
+	close_handle(own);
+	svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0);
 }
 
 static void check_explicit_scope(int32_t create, int32_t query, int32_t update,
@@ -578,6 +621,7 @@ int main(void)
 	      "lookup WNF subscription/info services");
 
 	check_security(s_create, s_query, s_update, s_del_data, s_del_name, s_sub);
+	check_level(s_create, s_query, s_update, s_del_name);
 	check_explicit_scope(s_create, s_query, s_update, s_del_data, s_del_name, s_info);
 	check_labels(s_create, s_query, s_update, s_del_name, s_sub);
 	check_restricted(s_create, s_update, s_del_name);

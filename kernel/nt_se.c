@@ -2463,7 +2463,11 @@ NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 
 	gb_se_capture_subject_context(&ctx);
 	tok = ctx.client_token ? ctx.client_token : ctx.primary_token;
-	if (tok && (!ctx.client_token || ctx.impersonation_level >= GB_SEC_IMPERSONATION)) {
+	if (ctx.client_token && ctx.impersonation_level < GB_SEC_IMPERSONATION) {
+		/* The system event broker tells this apart from "no": its clients only identify themselves. */
+		st = STATUS_BAD_IMPERSONATION_LEVEL;
+		deny_reason = "level";
+	} else if (tok) {
 		gb_se_eval_access(tok, true, sd->present, sd->dacl, sd->len,
 				  sd->has_owner ? &sd->owner : NULL, NULL, access, map, &granted, &st);
 		if (!NT_SUCCESS(st)) {
