@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrint
+    ExRaiseStatus
+    RtlRaiseException
+    ProbeForRead
+    ProbeForWrite
+    __C_specific_handler
+    memcpy
+    memmove
+    memset
+    memcmp

@@ -29,6 +29,7 @@
 #include <asm/fpu/api.h>
 #include <asm/cpufeature.h>
 
+#include "seh.h"
 #include "win_fpu.h"
 #include "driver_host.h"
 #include "nt_exports.h"
@@ -579,6 +580,7 @@ int gb_wfpu_init(void)
 	gb_driver_fault_probe_on = register_kprobe(&gb_driver_fault_probe) == 0;
 	if (!gb_driver_fault_probe_on)
 		pr_warn("glassbone: driver faults cannot wait for the memory map's lock\n");
+	gb_seh_init(); /* without it, faults of drivers stay kernel bugs */
 	return 0;
 }
 
@@ -586,6 +588,7 @@ void gb_wfpu_exit_module(void)
 {
 	if (!gb_wfpu_ready)
 		return;
+	gb_seh_exit();
 	if (gb_driver_fault_probe_on) {
 		unregister_kprobe(&gb_driver_fault_probe);
 		gb_driver_fault_probe_on = false;

@@ -58,6 +58,7 @@
 #include "nt_cmnotify.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
+#include "seh.h"
 #include "nt_ob.h"
 #include "nt_se.h"
 #include "nt_wnf.h"
@@ -5241,30 +5242,6 @@ static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 	return ret;
 }
 
-static void NTAPI nt_RtlCopyMemory(PVOID dst, const void *src, SIZE_T len)
-{
-	if (dst && src && len > 0)
-		memcpy(dst, src, len);
-}
-
-static void NTAPI nt_RtlMoveMemory(PVOID dst, const void *src, SIZE_T len)
-{
-	if (dst && src && len > 0)
-		memmove(dst, src, len);
-}
-
-static void NTAPI nt_RtlZeroMemory(PVOID dst, SIZE_T len)
-{
-	if (dst && len > 0)
-		memset(dst, 0, len);
-}
-
-static void NTAPI nt_RtlFillMemory(PVOID dst, SIZE_T len, UCHAR fill)
-{
-	if (dst && len > 0)
-		memset(dst, fill, len);
-}
-
 static SIZE_T NTAPI nt_RtlCompareMemory(const void *s1, const void *s2, SIZE_T len)
 {
 	const u8 *a = s1;
@@ -5381,34 +5358,6 @@ static int NTAPI nt_wcsicmp(const WCHAR *s1, const WCHAR *s2)
 		s2++;
 	}
 	return (int)gb_upcase_wchar(*s1) - (int)gb_upcase_wchar(*s2);
-}
-
-static PVOID NTAPI nt_memcpy(PVOID dst, const void *src, SIZE_T n)
-{
-	if (dst && src && n > 0)
-		memcpy(dst, src, n);
-	return dst;
-}
-
-static PVOID NTAPI nt_memmove(PVOID dst, const void *src, SIZE_T n)
-{
-	if (dst && src && n > 0)
-		memmove(dst, src, n);
-	return dst;
-}
-
-static PVOID NTAPI nt_memset(PVOID dst, int c, SIZE_T n)
-{
-	if (dst && n > 0)
-		memset(dst, c, n);
-	return dst;
-}
-
-static int NTAPI nt_memcmp(const void *s1, const void *s2, SIZE_T n)
-{
-	if (!s1 || !s2 || n == 0)
-		return 0;
-	return memcmp(s1, s2, n);
 }
 
 /* ---------------- Kernel Zw* Executive Routines ---------------- */
@@ -8375,15 +8324,6 @@ static void NTAPI nt_chkstk(void)
 {
 }
 
-static ULONG NTAPI nt_C_specific_handler(PVOID exc_rec, PVOID frame, PVOID ctx, PVOID disp_ctx)
-{
-	(void)exc_rec;
-	(void)frame;
-	(void)ctx;
-	(void)disp_ctx;
-	return 1; /* ExceptionContinueSearch */
-}
-
 static ULONG NTAPI nt_GSHandlerCheck(PVOID exc_rec, PVOID frame, PVOID ctx, PVOID disp_ctx)
 {
 	(void)exc_rec;
@@ -9940,60 +9880,31 @@ static bool gb_probe_user_pages(unsigned long start, SIZE_T len, bool write)
 	return true;
 }
 
-static void NTAPI nt_ProbeForRead(const void *addr, SIZE_T len, ULONG alignment)
+static NTSTATUS gb_probe_range(const void *addr, SIZE_T len, ULONG alignment)
 {
-	unsigned long start = (unsigned long)addr;
+	const unsigned long start = (unsigned long)addr;
 
-	if (len == 0) {
-		gb_uac_restore_if_active();
-		return;
-	}
-	if (alignment > 1 && (start & (alignment - 1))) {
-		pr_warn_ratelimited("glassbone: ProbeForRead misaligned %p (align=%u)\n",
-				    addr, alignment);
-		gb_uac_restore_if_active();
-		return;
-	}
-	if (start + len < start || start + len > gb_mm_user_probe_address ||
-	    !access_ok((const void __user *)addr, len)) {
-		pr_warn_ratelimited("glassbone: ProbeForRead out-of-range %p+%zu\n",
-				    addr, (size_t)len);
-		gb_uac_restore_if_active();
-		return;
-	}
-	if (!gb_probe_user_pages(start, len, false)) {
-		pr_warn_ratelimited("glassbone: ProbeForRead fault %p+%zu\n",
-				    addr, (size_t)len);
-	}
-	gb_uac_restore_if_active();
+	if (alignment > 1 && (start & (alignment - 1)))
+		return STATUS_DATATYPE_MISALIGNMENT;
+	if (start + len < start || start + len > gb_mm_user_probe_address)
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
 }
 
-static void NTAPI nt_ProbeForWrite(PVOID addr, SIZE_T len, ULONG alignment)
+/* Nothing is read here. A bad address shows when the driver reads. */
+NTSTATUS NTAPI gb_probe_for_read(const void *addr, SIZE_T len, ULONG alignment)
 {
-	unsigned long start = (unsigned long)addr;
+	return len ? gb_probe_range(addr, len, alignment) : STATUS_SUCCESS;
+}
 
-	if (len == 0) {
-		gb_uac_restore_if_active();
-		return;
-	}
-	if (alignment > 1 && (start & (alignment - 1))) {
-		pr_warn_ratelimited("glassbone: ProbeForWrite misaligned %p (align=%u)\n",
-				    addr, alignment);
-		gb_uac_restore_if_active();
-		return;
-	}
-	if (start + len < start || start + len > gb_mm_user_probe_address ||
-	    !access_ok((void __user *)addr, len)) {
-		pr_warn_ratelimited("glassbone: ProbeForWrite out-of-range %p+%zu\n",
-				    addr, (size_t)len);
-		gb_uac_restore_if_active();
-		return;
-	}
-	if (!gb_probe_user_pages(start, len, true)) {
-		pr_warn_ratelimited("glassbone: ProbeForWrite fault %p+%zu\n",
-				    addr, (size_t)len);
-	}
+NTSTATUS NTAPI gb_probe_for_write(PVOID addr, SIZE_T len, ULONG alignment)
+{
+	NTSTATUS st = len ? gb_probe_range(addr, len, alignment) : STATUS_SUCCESS;
+
+	if (len && NT_SUCCESS(st) && !gb_probe_user_pages((unsigned long)addr, len, true))
+		st = STATUS_ACCESS_VIOLATION;
 	gb_uac_restore_if_active();
+	return st;
 }
 
 static void NTAPI nt_MmBuildMdlForNonPagedPool(PMDL mdl)
@@ -15130,11 +15041,10 @@ static void NTAPI nt_ExLocalTimeToSystemTime(PLARGE_INTEGER local_time, PLARGE_I
 }
 
 /*
- * TODO: drivers get no structured exception handling yet (.pdata unwinding, __C_specific_handler).
- * Until then every raised exception counts as unhandled: it ends the driver's thread, or the driver
- * call with the status. Returning is no choice, the code behind these calls is an int3.
+ * An exception nobody handles (seh.c) stops Windows. Here it ends the driver's thread, or the
+ * driver call with the status. The locks go, or the next call would wait for them forever.
  */
-static void gb_raise_unhandled(NTSTATUS status, const void *caller)
+void gb_driver_exception_unhandled(NTSTATUS status, const void *caller)
 {
 	char name[64] = "?";
 	unsigned long rva = 0;
@@ -15148,21 +15058,6 @@ static void gb_raise_unhandled(NTSTATUS status, const void *caller)
 	if (gb_in_system_thread())
 		nt_PsTerminateSystemThread(status);
 	gb_win64_try_bugcheck_unwind((u64)(u32)status);
-}
-
-static void NTAPI nt_ExRaiseStatus(NTSTATUS status)
-{
-	gb_raise_unhandled(status, __builtin_return_address(0));
-}
-
-static void NTAPI nt_ExRaiseAccessViolation(void)
-{
-	gb_raise_unhandled(STATUS_ACCESS_VIOLATION, __builtin_return_address(0));
-}
-
-static void NTAPI nt_ExRaiseDatatypeMisalignment(void)
-{
-	gb_raise_unhandled((NTSTATUS)0x80000002L, __builtin_return_address(0));
 }
 
 /* Extended Zw* / Nt* Executive Calls */
@@ -16281,43 +16176,6 @@ static ULONG NTAPI nt_RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags
 		pr_info("glassbone[trace]: RtlWalkFrameChain(count=%u flags=%u) -> 0\n",
 			count, flags);
 	return 0;
-}
-
-static PVOID NTAPI nt_RtlLookupFunctionEntry(ULONG_PTR ctrl_pc,
-					     PULONG_PTR image_base,
-					     PVOID history_table)
-{
-	(void)ctrl_pc;
-	(void)history_table;
-	if (image_base)
-		*image_base = 0;
-	return NULL;
-}
-
-static PVOID NTAPI nt_RtlVirtualUnwind(ULONG handler_type, ULONG_PTR image_base,
-				       ULONG_PTR ctrl_pc, PVOID fn_entry,
-				       PVOID ctx_rec, PVOID *handler_data,
-				       PULONG_PTR establisher_frame, PVOID ctx_ptrs)
-{
-	(void)handler_type;
-	(void)image_base;
-	(void)ctrl_pc;
-	(void)fn_entry;
-	(void)ctx_rec;
-	(void)ctx_ptrs;
-	if (handler_data)
-		*handler_data = NULL;
-	if (establisher_frame)
-		*establisher_frame = 0;
-	return NULL;
-}
-
-static PVOID NTAPI nt_RtlPcToFileHeader(PVOID pc_val, PVOID *base_of_image)
-{
-	(void)pc_val;
-	if (base_of_image)
-		*base_of_image = NULL;
-	return NULL;
 }
 
 static bool gb_read_header_part(void *dst, unsigned long addr, size_t len)
@@ -21436,30 +21294,6 @@ static NTSTATUS NTAPI nt_SeDeassignSecurity(PVOID *sd)
 	return STATUS_SUCCESS;
 }
 
-static void NTAPI nt_RtlUnwind(PVOID target_frame, PVOID target_ip, PVOID exc_rec, PVOID ret_val)
-{
-	(void)target_frame;
-	(void)target_ip;
-	(void)exc_rec;
-	(void)ret_val;
-}
-
-static void NTAPI nt_RtlUnwindEx(PVOID target_frame, PVOID target_ip, PVOID exc_rec,
-				 PVOID ret_val, PVOID ctx_rec, PVOID history_table)
-{
-	(void)target_frame;
-	(void)target_ip;
-	(void)exc_rec;
-	(void)ret_val;
-	(void)ctx_rec;
-	(void)history_table;
-}
-
-static void NTAPI nt_RtlRaiseException(PVOID exc_rec)
-{
-	pr_warn("glassbone: RtlRaiseException(%px) called by driver\n", exc_rec);
-}
-
 static void NTAPI nt_RtlGetCallersAddress(PVOID *caller, PVOID *callers_caller)
 {
 	if (caller)
@@ -25973,11 +25807,11 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlRandomEx",                        (void *)nt_RtlRandomEx },
 	{ "RtlRandom",                          (void *)nt_RtlRandomEx },
 	{ "RtlQueryRegistryValues",             (void *)nt_RtlQueryRegistryValues },
-	{ "RtlCopyMemory",                      (void *)nt_RtlCopyMemory },
-	{ "RtlCopyMemoryNonTemporal",           (void *)nt_RtlCopyMemory },
-	{ "RtlMoveMemory",                      (void *)nt_RtlMoveMemory },
-	{ "RtlZeroMemory",                      (void *)nt_RtlZeroMemory },
-	{ "RtlFillMemory",                      (void *)nt_RtlFillMemory },
+	{ "RtlCopyMemory",                      (void *)gb_driver_memcpy },
+	{ "RtlCopyMemoryNonTemporal",           (void *)gb_driver_memcpy },
+	{ "RtlMoveMemory",                      (void *)gb_driver_memmove },
+	{ "RtlZeroMemory",                      (void *)gb_driver_zero_memory },
+	{ "RtlFillMemory",                      (void *)gb_driver_fill_memory },
 	{ "RtlCompareMemory",                   (void *)nt_RtlCompareMemory },
 	{ "strncmp",                            (void *)nt_strncmp },
 	{ "strcmp",                             (void *)nt_strcmp },
@@ -25992,10 +25826,10 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "wcslen",                             (void *)nt_wcslen },
 	{ "wcscmp",                             (void *)nt_wcscmp },
 	{ "_wcsicmp",                           (void *)nt_wcsicmp },
-	{ "memcpy",                             (void *)nt_memcpy },
-	{ "memmove",                            (void *)nt_memmove },
-	{ "memset",                             (void *)nt_memset },
-	{ "memcmp",                             (void *)nt_memcmp },
+	{ "memcpy",                             (void *)gb_driver_memcpy },
+	{ "memmove",                            (void *)gb_driver_memmove },
+	{ "memset",                             (void *)gb_driver_memset },
+	{ "memcmp",                             (void *)gb_driver_memcmp },
 
 	/* Kernel Zw* Executive Calls */
 	{ "ZwClose",                            (void *)nt_ZwClose },
@@ -26027,7 +25861,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "__security_check_cookie",            (void *)nt_security_check_cookie },
 	{ "__chkstk",                           (void *)nt_chkstk },
 	{ "___chkstk_ms",                       (void *)nt_chkstk },
-	{ "__C_specific_handler",               (void *)nt_C_specific_handler },
+	{ "__C_specific_handler",               (void *)gb_seh_c_specific_handler },
 	{ "__GSHandlerCheck",                   (void *)nt_GSHandlerCheck },
 	{ "_purecall",                          (void *)nt_purecall },
 
@@ -26148,8 +25982,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	/* Process Attach, Probe, Memory & Object Extensions */
 	{ "KeStackAttachProcess",               (void *)nt_KeStackAttachProcess },
 	{ "KeUnstackDetachProcess",             (void *)nt_KeUnstackDetachProcess },
-	{ "ProbeForRead",                       (void *)nt_ProbeForRead },
-	{ "ProbeForWrite",                      (void *)nt_ProbeForWrite },
+	{ "ProbeForRead",                       (void *)gb_win64_probe_for_read },
+	{ "ProbeForWrite",                      (void *)gb_win64_probe_for_write },
 	{ "MmBuildMdlForNonPagedPool",          (void *)nt_MmBuildMdlForNonPagedPool },
 	{ "MmMapIoSpaceEx",                     (void *)nt_MmMapIoSpaceEx },
 	{ "MmLockPagableDataSection",           (void *)nt_MmLockPagableDataSection },
@@ -26431,9 +26265,9 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExReleasePushLockShared",            (void *)nt_ExReleasePushLockShared },
 	{ "ExSystemTimeToLocalTime",            (void *)nt_ExSystemTimeToLocalTime },
 	{ "ExLocalTimeToSystemTime",            (void *)nt_ExLocalTimeToSystemTime },
-	{ "ExRaiseStatus",                      (void *)nt_ExRaiseStatus },
-	{ "ExRaiseAccessViolation",             (void *)nt_ExRaiseAccessViolation },
-	{ "ExRaiseDatatypeMisalignment",        (void *)nt_ExRaiseDatatypeMisalignment },
+	{ "ExRaiseStatus",                      (void *)gb_win64_raise_status },
+	{ "ExRaiseAccessViolation",             (void *)gb_win64_raise_access_violation },
+	{ "ExRaiseDatatypeMisalignment",        (void *)gb_win64_raise_misalignment },
 	{ "NtQuerySystemInformation",           (void *)nt_ZwQuerySystemInformation },
 	{ "NtQueryInformationProcess",          (void *)nt_ZwQueryInformationProcess },
 	{ "ZwQueryInformationThread",           (void *)nt_ZwQueryInformationThread },
@@ -26499,9 +26333,9 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "CmCallbackReleaseKeyObjectIDEx",     (void *)nt_CmCallbackReleaseKeyObjectIDEx },
 	{ "RtlCaptureStackBackTrace",           (void *)nt_RtlCaptureStackBackTrace },
 	{ "RtlWalkFrameChain",                  (void *)nt_RtlWalkFrameChain },
-	{ "RtlLookupFunctionEntry",             (void *)nt_RtlLookupFunctionEntry },
-	{ "RtlVirtualUnwind",                   (void *)nt_RtlVirtualUnwind },
-	{ "RtlPcToFileHeader",                  (void *)nt_RtlPcToFileHeader },
+	{ "RtlLookupFunctionEntry",             (void *)gb_seh_lookup_function_entry },
+	{ "RtlVirtualUnwind",                   (void *)gb_seh_virtual_unwind },
+	{ "RtlPcToFileHeader",                  (void *)gb_seh_pc_to_file_header },
 	{ "RtlImageNtHeader",                   (void *)nt_RtlImageNtHeader },
 	{ "RtlImageDirectoryEntryToData",       (void *)nt_RtlImageDirectoryEntryToData },
 	{ "RtlFindExportedRoutineByName",       (void *)nt_RtlFindExportedRoutineByName },
@@ -26774,10 +26608,10 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "SeAssignSecurity",                   (void *)nt_SeAssignSecurity },
 	{ "SeAssignSecurityEx",                 (void *)nt_SeAssignSecurityEx },
 	{ "SeDeassignSecurity",                 (void *)nt_SeDeassignSecurity },
-	{ "RtlUnwind",                          (void *)nt_RtlUnwind },
-	{ "RtlUnwindEx",                        (void *)nt_RtlUnwindEx },
-	{ "RtlRaiseException",                  (void *)nt_RtlRaiseException },
-	{ "RtlRaiseStatus",                     (void *)nt_ExRaiseStatus },
+	{ "RtlUnwind",                          (void *)gb_seh_unwind },
+	{ "RtlUnwindEx",                        (void *)gb_seh_unwind_ex },
+	{ "RtlRaiseException",                  (void *)gb_win64_raise_record },
+	{ "RtlRaiseStatus",                     (void *)gb_win64_raise_status },
 	{ "RtlGetCallersAddress",               (void *)nt_RtlGetCallersAddress },
 	{ "KdDisableDebugger",                  (void *)nt_KdDisableDebugger },
 	{ "KdEnableDebugger",                   (void *)nt_KdEnableDebugger },

@@ -76,6 +76,20 @@ for csrss. The stages without that dependency go first:
 2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7 kernel Section and File objects, mapped views, and file I/O (done).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
+### Exceptions in drivers
+
+`__try`, `__except` and `__finally` work in drivers as on Windows (`seh.c`, `seh_entry.S`). An
+exception comes from `ExRaiseStatus` and its relatives, from `ProbeForRead` and
+`ProbeForWrite`, or from a fault: a probe on Linux' `fixup_exception` sends faults of driver
+code at user addresses to our dispatcher. It unwinds with the driver's own `.pdata`. win32k
+depends on this, because programs end while it still writes to their memory.
+
+- An exception nobody handles ends the driver call and gives its locks back.
+- A bad kernel address stays a kernel bug, as on Windows.
+- Our own functions cannot be unwound. An exception does not get from a driver through the
+  kernel into another driver call further out.
+- `samples/seh_drv` tests it with the code of Microsoft's compiler.
+
 ### K5: the configuration manager
 
 - Hives are loaded the way the kernel loads them at boot: SYSTEM, SOFTWARE, SAM, SECURITY

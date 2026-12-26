@@ -70,6 +70,7 @@ struct gb_nt_file_object {
 static DEFINE_MUTEX(gb_host_lock);
 static DEFINE_SPINLOCK(gb_registry_lock);
 static LIST_HEAD(gb_drivers);
+static LIST_HEAD(gb_starting_drivers); /* DriverEntry still runs */
 static LIST_HEAD(gb_devices);
 static LIST_HEAD(gb_symlinks);
 static LIST_HEAD(gb_shutdowns);
@@ -1081,24 +1082,31 @@ bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size,
 	return found;
 }
 
+/* The driver whose image holds the address. Under gb_registry_lock. */
+static struct gb_loaded_driver *gb_driver_at_locked(uintptr_t addr)
+{
+	struct list_head *const lists[] = { &gb_drivers, &gb_starting_drivers };
+	struct gb_loaded_driver *drv;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(lists); i++)
+		list_for_each_entry(drv, lists[i], list)
+			if (addr - (uintptr_t)drv->image_base < drv->image_size)
+				return drv;
+	return NULL;
+}
+
 PVOID gb_host_find_image_base_for_ptr(PVOID ptr)
 {
 	struct gb_loaded_driver *drv;
 	unsigned long flags;
-	uintptr_t addr = (uintptr_t)ptr;
-	PVOID base = NULL;
+	PVOID base;
 
 	if (!ptr)
 		return NULL;
 	spin_lock_irqsave(&gb_registry_lock, flags);
-	list_for_each_entry(drv, &gb_drivers, list) {
-		uintptr_t lo = (uintptr_t)drv->image_base;
-
-		if (addr >= lo && addr < lo + drv->image_size) {
-			base = drv->image_base;
-			break;
-		}
-	}
+	drv = gb_driver_at_locked((uintptr_t)ptr);
+	base = drv ? drv->image_base : NULL;
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return base;
 }
@@ -1107,26 +1115,17 @@ bool gb_host_describe_ptr(PVOID ptr, char *name_out, size_t cap, unsigned long *
 {
 	struct gb_loaded_driver *drv;
 	unsigned long flags;
-	uintptr_t addr = (uintptr_t)ptr;
-	bool found = false;
 
 	if (!ptr)
 		return false;
 	spin_lock_irqsave(&gb_registry_lock, flags);
-	list_for_each_entry(drv, &gb_drivers, list) {
-		uintptr_t lo = (uintptr_t)drv->image_base;
-
-		if (addr >= lo && addr < lo + drv->image_size) {
-			if (name_out && cap)
-				strscpy(name_out, drv->name, cap);
-			if (rva_out)
-				*rva_out = (unsigned long)(addr - lo);
-			found = true;
-			break;
-		}
-	}
+	drv = gb_driver_at_locked((uintptr_t)ptr);
+	if (drv && name_out && cap)
+		strscpy(name_out, drv->name, cap);
+	if (drv && rva_out)
+		*rva_out = (unsigned long)((uintptr_t)ptr - (uintptr_t)drv->image_base);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
-	return found;
+	return drv != NULL;
 }
 
 void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit)
@@ -2438,6 +2437,9 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	 * (or a faulting driver) never deadlock or poison the host mutex.
 	 */
 	drv->initialized = true;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_add_tail(&drv->list, &gb_starting_drivers);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	gb_driver_scope_push(&scope, drv, true);
 	mutex_unlock(&gb_host_lock);
 	{
@@ -2465,6 +2467,10 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	}
 	mutex_lock(&gb_host_lock);
 	gb_driver_scope_leave(&scope);
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_del_init(&drv->list);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
 	pr_info("glassbone: DriverEntry('%s') returned NTSTATUS 0x%08x\n",
 		drv->name, (u32)st);
