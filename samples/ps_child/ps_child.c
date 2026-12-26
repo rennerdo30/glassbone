@@ -379,6 +379,23 @@ static int walk_finds(pid_t pid, uint32_t access)
 	return found;
 }
 
+/* The last two parts of the token's trust level S-1-19-<type>-<level>, 0 without one */
+#define TOKEN_TRUST_LEVEL   41U
+#define TRUST_WINDOWS_LIGHT (512ULL << 32 | 4096U)
+static uint64_t trust_level(void)
+{
+	struct { uint64_t sid; uint8_t raw[64]; } info = { 0 };
+	const uint8_t *sid;
+	uint32_t need = 0;
+
+	CHECK(!CALL("NtQueryInformationToken", (uint64_t)-4, TOKEN_TRUST_LEVEL, PTR(&info), sizeof(info), PTR(&need)));
+	sid = (const uint8_t *)(uintptr_t)info.sid;
+	if (!sid)
+		return 0;
+	CHECK(sid[0] == 1 && sid[1] == 2 && sid[7] == 19);
+	return (uint64_t)*(const uint32_t *)(sid + 8) << 32 | *(const uint32_t *)(sid + 12);
+}
+
 static void protected_child(int ticket, int socket, pid_t parent)
 {
 	struct gb_handle_op op;
@@ -396,6 +413,7 @@ static void protected_child(int ticket, int socket, pid_t parent)
 	CHECK(!CALL("NtQueryInformationProcess", CURRENT_PROCESS, PROTECTION_INFO, PTR(&level),
 		    sizeof(level), 0) && level == WINDOWS_LIGHT);
 	check_open("NtOpenProcess", getpid(), 0, PROCESS_ALL, 0);
+	CHECK(trust_level() == TRUST_WINDOWS_LIGHT);
 
 	/* It cannot be opened by passing on its own handle either. */
 	CHECK(!open_by_id("NtOpenProcess", parent, 0, PROCESS_DUP, &creator));
@@ -411,6 +429,7 @@ static void protected_child(int ticket, int socket, pid_t parent)
 /* A protected process answers questions, but nobody below it gets at its memory or threads. */
 static void test_protection(void)
 {
+	CHECK(trust_level() == 0);
 	static const uint32_t bad[] = { 0x01, 0x03, 0x50, 0x59, 0x91 };
 	struct gb_handle_op op = { .op = GB_HANDLE_OP_PREPARE_CHILD };
 	const pid_t parent = getpid();

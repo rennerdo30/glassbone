@@ -206,6 +206,8 @@ Service, for example, ends at once when it is not protected.
   to handles that are passed on. The process that started a protected one may still end it.
 - `gbexec` finds the level when it starts a program, the kernel keeps it and hands it to the
   child. The PEB says it as well.
+- The token of a protected process carries the matching trust level (`S-1-19-512-4096` for a light
+  Windows process). `ntdll` refuses to write a trust label into a descriptor without it.
 - Not checked yet: the image's signature. Windows gives a level only to images signed for it. We
   give it only to programs inside the Windows installation.
 - Linux is outside of this. Its root user can read every process.

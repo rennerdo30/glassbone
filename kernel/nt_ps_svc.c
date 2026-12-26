@@ -661,6 +661,7 @@ bool gb_ps_valid_protection(u32 protection)
 void gb_ps_set_protection(PEPROCESS process, u8 protection)
 {
 	WRITE_ONCE(*(u8 *)gb_ps_field(process, gb_ps_layout.eprocess_protection), protection);
+	gb_se_set_process_trust(process, protection);
 }
 
 NTSTATUS gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK access, bool thread)

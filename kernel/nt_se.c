@@ -3400,6 +3400,47 @@ out:
 	return st;
 }
 
+/*
+ * The trust level of a protected process' own token, S-1-19-<type>-<level>, from its PS_PROTECTION
+ * (SepSidFromProcessProtection); the token of any other process has none. ntdll compares it when
+ * a program writes a security descriptor with a trust label.
+ */
+void gb_se_set_process_trust(PEPROCESS process, u8 protection)
+{
+	static const struct {
+		u8 protection;
+		u16 type;  /* 512: light, 1024: full protection */
+		u16 level;
+	} levels[] = {
+		{ 0x12, 1024, 1024 }, /* Authenticode */
+		{ 0x31, 512, 1536 },  /* Antimalware */
+		{ 0x51, 512, 4096 },  /* Windows */
+		{ 0x52, 1024, 4096 },
+		{ 0x61, 512, 8192 },  /* WinTcb */
+		{ 0x62, 1024, 8192 },
+		{ 0x72, 1024, 8192 }, /* WinSystem */
+		{ 0x81, 512, 2048 },  /* App */
+	};
+	struct gb_se_token *tok = gb_se_reference_primary_token(process);
+	u8 raw[16] = { 1, 2, 0, 0, 0, 0, 0, 19 };
+	struct gb_se_sid sid = { };
+	u32 i;
+
+	if (!tok)
+		return;
+	for (i = 0; i < ARRAY_SIZE(levels); i++) {
+		if (levels[i].protection != protection)
+			continue;
+		*(u32 *)(raw + 8) = levels[i].type;
+		*(u32 *)(raw + 12) = levels[i].level;
+		(void)gb_se_sid_from_buf(raw, sizeof(raw), &sid);
+	}
+	down_write(&tok->lock);
+	tok->trust_level_sid = sid;
+	up_write(&tok->lock);
+	gb_se_dereference_token(tok);
+}
+
 /* ---- Handle ioctl helpers ---- */
 
 NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,

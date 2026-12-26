@@ -195,6 +195,7 @@ NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
 				    u32 *session_id, PVOID *out_token);
 
 /* Handle ioctl helpers (for GB_HANDLE_OP_OPEN_PROCESS_TOKEN / SET_PROCESS_TOKEN) */
+void gb_se_set_process_trust(PEPROCESS process, u8 protection);
 NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,
 				      HANDLE *out_handle);
 NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle);
