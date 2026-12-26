@@ -27,6 +27,7 @@ struct gb_wfpu_thread {
 	struct preempt_notifier notifier;
 	struct gb_bc_trap       *guard;  /* innermost guarded call on this Linux task */
 	unsigned int            depth;   /* nesting of Windows calls in task context */
+	void                    *stack;  /* own stack for guarded driver calls, or NULL */
 	u8                      area[GB_WFPU_AREA_SIZE] __aligned(64);
 };
 
@@ -45,5 +46,10 @@ void gb_wfpu_exit_module(void);
 void gb_wfpu_enter(struct gb_wfpu_frame *frame);
 void gb_wfpu_leave(struct gb_wfpu_frame *frame);
 void gb_wfpu_unwind_current(void);
+
+/* A stack of Windows' size for the guarded driver calls of a worker (win_fpu.c) */
+bool gb_driver_stack_alloc(struct gb_wfpu_thread *t);
+void gb_driver_stack_free(struct gb_wfpu_thread *t);
+void gb_driver_stack_limits(uintptr_t sp, uintptr_t *low, uintptr_t *high);
 
 #endif /* _GLASSBONE_WIN_FPU_H */

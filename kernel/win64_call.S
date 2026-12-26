@@ -145,11 +145,13 @@ SYM_FUNC_START(gb_win64_call2_catch_raw)
 SYM_FUNC_END(gb_win64_call2_catch_raw)
 
 /*
- * u64 gb_win64_call_varargs_uac_raw(void *fn, const u64 *args, u32 nargs, u64 save[8])
+ * u64 gb_win64_call_varargs_uac_raw(void *fn, const u64 *args, u32 nargs, u64 save[8],
+ *				     void *stack_top)
  *   Same as gb_win64_call_varargs_raw, plus SMAP user-access window (STAC/CLAC)
  *   and bugcheck unwind frame so Microsoft's win32k.sys/win32kbase.sys/win32kfull.sys
  *   can directly access user-mode TEB/PEB/syscall buffers during 0x1000+ syscalls.
- *   SysV in: %rdi=fn, %rsi=args, %edx=nargs, %rcx=save
+ *   The call runs on the stack that ends at stack_top, or on the current one for NULL.
+ *   SysV in: %rdi=fn, %rsi=args, %edx=nargs, %rcx=save, %r8=stack_top
  */
 SYM_FUNC_START(gb_win64_call_varargs_uac_raw)
 	pushq	%rbp
@@ -163,6 +165,10 @@ SYM_FUNC_START(gb_win64_call_varargs_uac_raw)
 	movq	%rsp, 48(%rcx)
 	leaq	.Lgb_uac_unwind(%rip), %rax
 	movq	%rax, 56(%rcx)
+	testq	%r8, %r8
+	jz	5f
+	movq	%r8, %rsp
+5:
 	andq	$-16, %rsp
 	subq	$160, %rsp
 	movq	%rdi, %r11

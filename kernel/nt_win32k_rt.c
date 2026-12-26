@@ -1086,15 +1086,21 @@ void gb_w32_report_current_call(void)
 	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
 }
 
+#define GB_FAULT_STACK_ENTRIES 60U
+
 /* A driver NULL dereference on a W32 worker is a Linux oops, not a
  * KeBugCheckEx: report the call and its overlap from the die chain too.
  */
 static int gb_w32_die_notify(struct notifier_block *nb, unsigned long val, void *data)
 {
+	const struct die_args *args = data;
+
 	(void)nb;
-	(void)data;
-	if (val == DIE_OOPS && (current->flags & PF_KTHREAD))
+	if (val == DIE_OOPS && (current->flags & PF_KTHREAD)) {
 		gb_w32_report_current_call();
+		if (args && args->regs && gb_w32_active_current())
+			gb_host_print_win_stack("fault", args->regs->sp, GB_FAULT_STACK_ENTRIES);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -1290,8 +1296,10 @@ static struct gb_w32_worker *gb_w32_worker_acquire(void)
 	INIT_LIST_HEAD(&w->idle_node);
 	init_completion(&w->wake);
 	id = atomic_inc_return(&gb_w32_worker_seq);
-	t = kthread_create(gb_w32_worker_fn, w, "gb_w32/%d", id);
+	t = gb_driver_stack_alloc(&w->wfpu) ?
+		kthread_create(gb_w32_worker_fn, w, "gb_w32/%d", id) : ERR_PTR(-ENOMEM);
 	if (IS_ERR(t)) {
+		gb_driver_stack_free(&w->wfpu);
 		kfree(w);
 		return NULL;
 	}
@@ -1705,6 +1713,7 @@ void gb_w32_workers_shutdown(void)
 			kthread_stop(w->task);
 			put_task_struct(w->task);
 		}
+		gb_driver_stack_free(&w->wfpu);
 		kfree(w);
 	}
 	cancel_delayed_work_sync(&gb_w32_rewake_work);

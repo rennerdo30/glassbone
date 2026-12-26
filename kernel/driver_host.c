@@ -47,6 +47,7 @@
 #include "nt_se.h"
 #include <linux/uaccess.h>
 #include "nt_win32k_exports.h"
+#include "win_fpu.h"
 
 struct gb_shutdown_entry {
 	struct list_head         list;
@@ -1126,6 +1127,27 @@ bool gb_host_describe_ptr(PVOID ptr, char *name_out, size_t cap, unsigned long *
 	}
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return found;
+}
+
+void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit)
+{
+	uintptr_t low, high;
+	unsigned int found = 0;
+
+	gb_driver_stack_limits(sp, &low, &high);
+	sp = ALIGN(max(sp, low), sizeof(long));
+	for (; sp < high && found < limit; sp += sizeof(long)) {
+		unsigned long val, rva = 0;
+		char img[64];
+
+		if (copy_from_kernel_nofault(&val, (const void *)sp, sizeof(val)))
+			break;
+		if (val > PAGE_OFFSET && gb_host_describe_ptr((PVOID)val, img, sizeof(img), &rva)) {
+			pr_err("glassbone: %s win_stack[%u]: %s+0x%lx sp=%#lx\n",
+			       why, found, img, rva, (unsigned long)sp);
+			found++;
+		}
+	}
 }
 
 /* Serialize entry with unload and other callers, including reentrant ZwLoadDriver.

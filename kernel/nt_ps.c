@@ -795,7 +795,8 @@ struct gb_ps_kthread_alias {
 	struct gb_wfpu_thread *wfpu;
 };
 
-#define GB_PS_MAX_KTHREAD_ALIASES 64
+/* One for every window call in flight, most of them waiting for messages (as gb_w32_active_tasks) */
+#define GB_PS_MAX_KTHREAD_ALIASES 256
 static struct gb_ps_kthread_alias gb_ps_kthread_aliases[GB_PS_MAX_KTHREAD_ALIASES];
 static DEFINE_SPINLOCK(gb_ps_alias_lock);
 
@@ -958,6 +959,11 @@ void gb_ps_lower_current_irql(u8 new_irql)
 	if (obj)
 		WRITE_ONCE(obj->irql, new_irql);
 	rcu_read_unlock();
+}
+
+struct gb_wfpu_thread *gb_ps_worker_wfpu(void)
+{
+	return (current->flags & PF_KTHREAD) ? gb_ps_lookup_kthread_wfpu(current) : NULL;
 }
 
 struct gb_wfpu_thread *gb_ps_current_wfpu(void)

@@ -19,6 +19,10 @@
 #include <linux/kprobes.h>
 #include <linux/percpu.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/sizes.h>
+#include <linux/mm.h>
+#include <linux/mmap_lock.h>
 #include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/hardirq.h>
@@ -34,6 +38,10 @@
 #define GB_WFPU_XFEATURES 0x7ULL
 /* MXCSR at entry: all exceptions masked, round to nearest */
 #define GB_WFPU_MXCSR_DEFAULT 0x1F80U
+/* Windows gives a thread with windows 72 KB of kernel stack (KERNEL_LARGE_STACK_SIZE), Linux gives
+ * every thread 16 KB. The rest is for the Linux code that runs below the drivers.
+ */
+#define GB_DRIVER_STACK_SIZE (72U * SZ_1K + 24U * SZ_1K)
 /* Interrupt nesting levels that may interrupt Windows code on one CPU */
 #define GB_WFPU_IRQ_SLOTS 4
 
@@ -396,14 +404,55 @@ u64 gb_win64_call2_catch(void *fn, u64 a1, u64 a2)
 	return ret;
 }
 
+/* vmalloc puts an unmapped page behind every area, so an overflow cannot reach a neighbour. */
+bool gb_driver_stack_alloc(struct gb_wfpu_thread *t)
+{
+	t->stack = vzalloc(GB_DRIVER_STACK_SIZE);
+	return t->stack != NULL;
+}
+
+void gb_driver_stack_free(struct gb_wfpu_thread *t)
+{
+	vfree(t->stack);
+	t->stack = NULL;
+}
+
+static bool gb_on_driver_stack(const struct gb_wfpu_thread *t, uintptr_t sp)
+{
+	uintptr_t low = t ? (uintptr_t)t->stack : 0;
+
+	return low && sp >= low && sp < low + GB_DRIVER_STACK_SIZE;
+}
+
+/* The bounds of the stack that sp is on: a worker's driver stack, or a Linux stack. After an
+ * overflow sp is on the unmapped page below the driver stack.
+ */
+void gb_driver_stack_limits(uintptr_t sp, uintptr_t *low, uintptr_t *high)
+{
+	const struct gb_wfpu_thread *t = gb_ps_worker_wfpu();
+
+	if (gb_on_driver_stack(t, sp) || gb_on_driver_stack(t, sp + PAGE_SIZE)) {
+		*low = (uintptr_t)t->stack;
+		*high = *low + GB_DRIVER_STACK_SIZE;
+	} else {
+		*low = sp & ~(uintptr_t)(THREAD_SIZE - 1);
+		*high = *low + THREAD_SIZE;
+	}
+}
+
 u64 gb_win64_call_varargs_uac(void *fn, const u64 *args, u32 nargs)
 {
+	const struct gb_wfpu_thread *t;
 	struct gb_bc_trap guard;
+	void *stack_top = NULL;
 	u64 ret;
 
 	if (!gb_guard_enter(&guard, true))
 		return (u32)STATUS_INSUFFICIENT_RESOURCES;
-	ret = gb_win64_call_varargs_uac_raw(fn, args, nargs, guard.save);
+	t = guard.frame.thread;
+	if (t->stack && !gb_on_driver_stack(t, (uintptr_t)&guard))
+		stack_top = (u8 *)t->stack + GB_DRIVER_STACK_SIZE;
+	ret = gb_win64_call_varargs_uac_raw(fn, args, nargs, guard.save, stack_top);
 	gb_guard_leave(&guard);
 	return ret;
 }
@@ -439,6 +488,43 @@ void gb_win64_try_bugcheck_unwind(u64 retval)
 		gb_win64_bugcheck_unwind_raw(guard->save, retval);
 	}
 }
+
+/*
+ * A driver may touch user memory that is not present. When another thread is changing the memory
+ * map at that moment, Linux waits for the map's lock only if the faulting code has an exception
+ * table entry; for other kernel code it reports a kernel bug. Drivers have no such entries, so a
+ * mapping call at the wrong time crashed the system. Without registers the lock is always waited
+ * for: lock_mm_and_find_vma(mm, address, regs), Linux 6.5 and later.
+ */
+static atomic_t gb_driver_fault_waits = ATOMIC_INIT(0);
+
+static int gb_driver_fault_lock(struct kprobe *kp, struct pt_regs *regs)
+{
+	struct mm_struct *mm = (struct mm_struct *)regs->di;
+	struct pt_regs *fault = (struct pt_regs *)regs->dx;
+	const struct gb_wfpu_thread *t;
+	const struct gb_bc_trap *guard;
+
+	if (!(current->flags & PF_KTHREAD) || !fault || user_mode(fault))
+		return 0;
+	t = gb_ps_worker_wfpu();
+	guard = t ? READ_ONCE(t->guard) : NULL;
+	if (!(guard && guard->uac) && !gb_ke_attach_uac_active())
+		return 0;
+	/* What Linux tries next; its failure was the crash. */
+	if (mmap_read_trylock(mm))
+		mmap_read_unlock(mm);
+	else
+		atomic_inc(&gb_driver_fault_waits);
+	regs->dx = 0;
+	return 0;
+}
+
+static struct kprobe gb_driver_fault_probe = {
+	.symbol_name = "lock_mm_and_find_vma",
+	.pre_handler = gb_driver_fault_lock,
+};
+static bool gb_driver_fault_probe_on;
 
 static unsigned long gb_wfpu_kallsyms(const char *name)
 {
@@ -490,6 +576,9 @@ int gb_wfpu_init(void)
 		(gb_wfpu_xcr0() & GB_WFPU_XFEATURES) : 0;
 	preempt_notifier_inc();
 	gb_wfpu_ready = true;
+	gb_driver_fault_probe_on = register_kprobe(&gb_driver_fault_probe) == 0;
+	if (!gb_driver_fault_probe_on)
+		pr_warn("glassbone: driver faults cannot wait for the memory map's lock\n");
 	return 0;
 }
 
@@ -497,6 +586,12 @@ void gb_wfpu_exit_module(void)
 {
 	if (!gb_wfpu_ready)
 		return;
+	if (gb_driver_fault_probe_on) {
+		unregister_kprobe(&gb_driver_fault_probe);
+		gb_driver_fault_probe_on = false;
+		pr_info("glassbone: %d driver faults met a contended memory map\n",
+			atomic_read(&gb_driver_fault_waits));
+	}
 	gb_wfpu_ready = false;
 	preempt_notifier_dec();
 	free_percpu(gb_wfpu_irq);

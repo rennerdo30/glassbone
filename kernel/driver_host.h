@@ -202,6 +202,8 @@ bool gb_driver_activity_enter(struct gb_driver_scope *scope,
 bool gb_host_find_loaded_image(const char *name, PVOID *out_base, u32 *out_size, PVOID *out_entry);
 PVOID gb_host_find_image_base_for_ptr(PVOID ptr);
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);
+/* Addresses inside driver images on the stack from sp up, innermost first */
+void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit);
 bool gb_host_pdo_service_name(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
 bool gb_host_child_pdo_hwids(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
 void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type);
@@ -210,7 +212,8 @@ void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type);
 u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);
 u64 gb_win64_call6_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
 u64 gb_win64_call_varargs_raw(void *fn, const u64 *args, u32 nargs);
-u64 gb_win64_call_varargs_uac_raw(void *fn, const u64 *args, u32 nargs, u64 save[8]);
+u64 gb_win64_call_varargs_uac_raw(void *fn, const u64 *args, u32 nargs, u64 save[8],
+				  void *stack_top);
 void gb_win64_call_finally_raw(void *fn, void *frame, u32 rearm_ac);
 void NTAPI gb_win64_local_unwind_raw(PVOID target_frame, PVOID target_ip);
 void gb_local_unwind_run(PVOID target_frame, PVOID target_ip, PVOID return_ip, u64 saved_rflags);

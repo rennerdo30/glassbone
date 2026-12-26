@@ -9643,6 +9643,8 @@ void gb_nt_flush_boot_work(void)
 		flush_workqueue(gb_dpc_wq);
 }
 
+#define GB_BUGCHECK_STACK_ENTRIES 10U
+
 static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 			       ULONG_PTR p3, ULONG_PTR p4, void *ret_addr)
 {
@@ -9663,24 +9665,7 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 		       current->comm, task_pid_vnr(current),
 		       ret_addr, img_base,
 		       img_base ? (unsigned long)((u8 *)ret_addr - (u8 *)img_base) : 0UL);
-	{
-		unsigned long *sp = (unsigned long *)&img_base;
-		unsigned long *top = (unsigned long *)((u8 *)task_stack_page(current) + THREAD_SIZE);
-		unsigned int found = 0;
-
-		for (; sp < top && found < 10U; sp++) {
-			unsigned long val = READ_ONCE_NOCHECK(*sp);
-			char fn_img[64];
-			unsigned long fn_rva = 0;
-
-			if (val > PAGE_OFFSET &&
-			    gb_host_describe_ptr((PVOID)val, fn_img, sizeof(fn_img), &fn_rva)) {
-				pr_err("glassbone: bugcheck win_stack[%u]: %s+0x%lx (%px)\n",
-				       found, fn_img, fn_rva, (void *)val);
-				found++;
-			}
-		}
-	}
+	gb_host_print_win_stack("bugcheck", (uintptr_t)&img_base, GB_BUGCHECK_STACK_ENTRIES);
 	gb_w32_report_current_call();
 	dump_stack();
 	gb_eres_release_for_task(current);
@@ -17217,16 +17202,18 @@ static ULONG NTAPI nt_ObReferenceObjectSafe(PVOID obj)
 
 static PVOID NTAPI nt_PsGetCurrentThreadStackLimit(void)
 {
-	int local;
+	uintptr_t low, high;
 
-	return (PVOID)((uintptr_t)&local & ~(uintptr_t)(THREAD_SIZE - 1));
+	gb_driver_stack_limits((uintptr_t)&low, &low, &high);
+	return (PVOID)low;
 }
 
 static PVOID NTAPI nt_PsGetCurrentThreadStackBase(void)
 {
-	int local;
+	uintptr_t low, high;
 
-	return (PVOID)(((uintptr_t)&local & ~(uintptr_t)(THREAD_SIZE - 1)) + THREAD_SIZE);
+	gb_driver_stack_limits((uintptr_t)&low, &low, &high);
+	return (PVOID)high;
 }
 
 static NTSTATUS NTAPI nt_PsGetThreadExitStatus(PETHREAD thread)
@@ -17299,13 +17286,13 @@ static void NTAPI nt_PsRevertThreadToSelf(PETHREAD thread)
 
 static void NTAPI nt_IoGetStackLimits(PULONG_PTR low, PULONG_PTR high)
 {
-	uintptr_t sp = (uintptr_t)&low;
-	uintptr_t base = sp & ~(uintptr_t)(THREAD_SIZE - 1);
+	uintptr_t stack_low, stack_high;
 
+	gb_driver_stack_limits((uintptr_t)&stack_low, &stack_low, &stack_high);
 	if (low)
-		*low = base;
+		*low = stack_low;
 	if (high)
-		*high = base + THREAD_SIZE;
+		*high = stack_high;
 }
 
 static PVOID NTAPI nt_IoGetInitialStack(void)

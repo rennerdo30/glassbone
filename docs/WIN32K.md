@@ -85,7 +85,8 @@ the real drivers of the set.
    connecting unmodified `user32.dll` + `gdi32.dll` + `gdi32full.dll` + `win32u.dll` via
    `CsrClientConnectToServer` -> `NtUserProcessConnect`; full `KeUserModeCallback` ->
    `ntdll!KiUserCallbackDispatcher` -> `PEB->KernelCallbackTable` -> `NtCallbackReturn`
-   round-trip over a warm `gb_w32` kthread pool with clean abort/unwind on exit and `rmmod`;
+   round-trip over a warm `gb_w32` kthread pool with clean abort/unwind on exit and `rmmod`
+   (each worker runs the drivers on its own 96 KB stack, because a Linux thread has only 16 KB);
    real `WindowStation` (`WinSta0`), `Desktop` (`Default`, mapped desktop heap into client
    processes, `#32769` desktop window and `HWND_MESSAGE`), `RawInputThread`, `DesktopThread`,
    `IoCompletion`/`QueueObject` dispatcher waking, `ObFindHandleForObject`, and `KDPC` x64 ABI

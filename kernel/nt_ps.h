@@ -332,6 +332,8 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value);
 
 /* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
 struct gb_wfpu_thread *gb_ps_current_wfpu(void);
+/* The same for a W32 worker, NULL on any other thread. A pure lookup, safe in a fault handler. */
+struct gb_wfpu_thread *gb_ps_worker_wfpu(void);
 
 /*
  * Temporary kthread identity alias: lets a W32 syscall worker kthread execute
