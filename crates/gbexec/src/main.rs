@@ -669,9 +669,8 @@ fn describe_registers(regs: &[i64]) -> String {
             let from = (value & !7).saturating_sub(BEFORE);
             if let Ok(bytes) = nt_syscalls::creation::read::<{ WORDS * 8 }>(from) {
                 let _ = write!(out, "\n    {from:#x}:");
-                for word in bytes.chunks_exact(8) {
-                    let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
-                    let _ = write!(out, " {word:x}");
+                for word in bytes.as_chunks::<8>().0 {
+                    let _ = write!(out, " {:x}", u64::from_le_bytes(*word));
                 }
             }
         }

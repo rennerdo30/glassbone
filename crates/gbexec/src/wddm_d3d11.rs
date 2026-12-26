@@ -2818,7 +2818,7 @@ fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
     let num_slots = dev.num_rtvs.min(8);
 
     unsafe { (gl.bind_fbo)(GL_FRAMEBUFFER, gl.work_fbo) };
-    for i in 0..8usize {
+    for (i, draw_buf) in draw_bufs.iter_mut().enumerate() {
         let rtv_id = if i < num_slots { dev.rtv_slots[i] } else { 0 };
         let view_opt = dev.rtvs.get(&rtv_id).copied();
         if let Some(view) = view_opt
@@ -2847,7 +2847,7 @@ fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
                 res,
                 view,
             );
-            draw_bufs[i] = GL_COLOR_ATTACHMENT0 + i as u32;
+            *draw_buf = GL_COLOR_ATTACHMENT0 + i as u32;
         } else {
             unsafe {
                 (gl.fbo_tex_2d)(
