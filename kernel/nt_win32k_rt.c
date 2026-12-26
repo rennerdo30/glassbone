@@ -1959,8 +1959,11 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 	}
 	x->process = process;
 	x->process_dead = process_dead;
+	/* A helper that csrss forked ends its own thread group, not the session. */
 	x->session_ends = gb_w32_is_window_server(process) &&
-			  (process_dead || (READ_ONCE(current->signal->flags) & SIGNAL_GROUP_EXIT));
+			  (process_dead ||
+			   ((READ_ONCE(current->signal->flags) & SIGNAL_GROUP_EXIT) &&
+			    gb_ps_process_id(process) == gb_ps_encode_cid(task_tgid_nr(current))));
 	if (thread && gb_ps_reference(thread))
 		x->thread = thread;
 	if (mm) {
