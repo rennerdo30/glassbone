@@ -116,6 +116,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_ERROR_EVENT           9U
 #define GB_LPC_CONNECTION_REQUEST    10U
 #define GB_LPC_CONNECTION_REPLY      11U
+#define GB_LPC_CANCELED              12U /* takes the place of a request that ended */
 #define GB_LPC_PROCESS_MOVED         13U /* data: the id of a process that has a new exception port */
 #define GB_LPC_TYPE_MASK             0x00FFU
 #define GB_LPC_CONTINUATION_REQUIRED 0x2000U
@@ -156,6 +157,12 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_STATUS_KERNEL_APC              ((NTSTATUS)0x00000100L)
 #define GB_STATUS_PORT_CONNECTION_REFUSED ((NTSTATUS)0xC0000041L)
 #define GB_STATUS_PORT_DISCONNECTED       ((NTSTATUS)0xC0000037L)
+#define GB_STATUS_PORT_ALREADY_SET        ((NTSTATUS)0xC0000048L)
+#define GB_STATUS_MESSAGE_NOT_FOUND       ((NTSTATUS)0xC0000109L)
+#define GB_STATUS_MESSAGE_LOST            ((NTSTATUS)0xC0000701L)
+#define GB_STATUS_INVALID_MESSAGE         ((NTSTATUS)0xC0000702L)
+#define GB_STATUS_REQUEST_CANCELED        ((NTSTATUS)0xC0000703L)
+#define GB_STATUS_MESSAGE_RETRIEVED       ((NTSTATUS)0x4000002EL)
 #define GB_STATUS_REPLY_MESSAGE_MISMATCH  ((NTSTATUS)0xC000021FL)
 #define GB_STATUS_INVALID_VIEW_SIZE       ((NTSTATUS)0xC000001FL)
 #define GB_STATUS_SERVER_SID_MISMATCH     ((NTSTATUS)0xC00002A0L)
@@ -324,6 +331,8 @@ enum gb_alpc_port_kind {
 	GB_ALPC_CLIENT_COMM,
 };
 
+#define GB_ALPC_GAVE_UP 3U /* refuse_reason: one side ended before there was an answer */
+
 struct gb_alpc_conn;
 
 struct gb_alpc_inbox {
@@ -340,6 +349,7 @@ struct gb_alpc_inbox {
 	u32 cb_pending; /* queued notifications awaiting callback delivery */
 	struct work_struct cb_work;
 	bool closed;
+	atomic_t numbered; /* connection requests and messages without a connection so far */
 };
 
 struct gb_alpc_conn {
@@ -353,6 +363,8 @@ struct gb_alpc_conn {
 	PVOID static_token;
 	struct gb_alpc_inbox *server_inbox;
 	struct gb_alpc_inbox *client_inbox;
+	atomic_t to_server, to_client; /* messages so far; see gb_alpc_counter */
+	bool server_gone; /* the server's end is disconnected or closed */
 	u64 port_context;
 	bool established;
 	bool disconnected;
@@ -380,7 +392,7 @@ struct gb_alpc_conn {
 	u32 server_session_id;
 	PEPROCESS client_proc;
 	PEPROCESS server_proc;
-	u8  refuse_reason; /* 1=server_reject, 2=accept_err, 3=listener_closed */
+	u8  refuse_reason; /* 1=server_reject, 2=accept_err, GB_ALPC_GAVE_UP */
 	pid_t refuse_pid;
 	NTSTATUS refuse_status;
 };
@@ -392,6 +404,8 @@ struct gb_alpc_msg {
 	u32 msg_id;
 	u32 callback_id;
 	u16 msg_type;
+	bool no_context; /* has no context attribute for its receiver */
+	u32 sequence;    /* place among the messages of its port, from 1 */
 	u32 sender_pid;
 	u32 sender_tid;
 	u32 sender_level;
@@ -420,11 +434,12 @@ struct gb_alpc_port {
 	struct list_head inbox_node;
 	bool registered;
 	bool closing; /* gb_alpc_lock serializes resource publication with last close */
+	bool ended;   /* the last handle is closed, not only disconnected */
+	bool has_iocp; /* a completion port was associated */
 	struct gb_alpc_inbox *inbox;
 	struct gb_alpc_conn *conn;
 	PEPROCESS owner_proc; /* referenced creator/owner of GB_ALPC_CONNECTION */
 	u64 port_context;
-	atomic_t sequence;
 	u32 max_msg_len;
 	u32 port_flags;
 };
@@ -482,6 +497,8 @@ struct gb_alpc_awaiting {
 	struct gb_alpc_conn *conn;
 	struct gb_alpc_inbox *reply_inbox;
 	u64 message_context;
+	bool waited;   /* a thread waits for the answer, or gave up on it */
+	bool canceled; /* only its receiver still knows it */
 	struct gb_alpc_sender sender;
 };
 
@@ -875,11 +892,14 @@ static struct gb_alpc_inbox *gb_alpc_inbox_alloc(void)
  *  - A receive on such a port never blocks: an empty queue is STATUS_UNSUCCESSFUL,
  *    whatever the timeout. CoreMessaging depends on it after a spare signal.
  *  - Every other port, and every server communication port, is always signalled.
+ *  - With a completion port, messages come as completion packets and not as signals.
  */
 static void gb_alpc_inbox_signal_locked(struct gb_alpc_inbox *in)
 {
 	struct gb_alpc_port *p;
 
+	if (in->iocp_obj)
+		return;
 	list_for_each_entry(p, &in->ports, inbox_node) {
 		if (!p->waitable)
 			continue;
@@ -940,7 +960,8 @@ static bool gb_alpc_port_refused(const struct gb_alpc_port *port)
 	const struct gb_alpc_conn *c = port->conn;
 
 	return port->kind == GB_ALPC_CLIENT_COMM && c && READ_ONCE(c->async_connect) &&
-	       !READ_ONCE(c->established) && smp_load_acquire(&c->connect_state) == -1;
+	       !READ_ONCE(c->established) && smp_load_acquire(&c->connect_state) == -1 &&
+	       READ_ONCE(c->refuse_reason) != GB_ALPC_GAVE_UP;
 }
 
 /* Ports whose owner is told about messages, by signal or completion port, only poll. */
@@ -953,13 +974,24 @@ static bool gb_alpc_port_only_polls(const struct gb_alpc_port *port)
 static void gb_alpc_port_detach_inbox(struct gb_alpc_port *port)
 {
 	struct gb_alpc_inbox *in = port->inbox;
+	struct gb_alpc_msg *m, *next;
+	LIST_HEAD(unread);
 	unsigned long flags;
 
 	if (!in)
 		return;
 	spin_lock_irqsave(&in->lock, flags);
 	list_del_init(&port->inbox_node);
+	/* Nobody can receive any more. Each message pins its connection, and that pins this queue. */
+	if (list_empty(&in->ports)) {
+		in->closed = true;
+		list_splice_init(&in->msgs, &unread);
+	}
 	spin_unlock_irqrestore(&in->lock, flags);
+	list_for_each_entry_safe(m, next, &unread, node) {
+		list_del(&m->node);
+		gb_alpc_msg_free(m);
+	}
 	port->inbox = NULL;
 	gb_alpc_inbox_put(in);
 }
@@ -1058,6 +1090,15 @@ static bool gb_alpc_receiver_matches(const struct gb_alpc_port *port,
 
 static void gb_alpc_cancel_request(struct gb_alpc_inbox *dst, u32 id);
 
+/* The port context that comes with an answer: a client sees its own handle. */
+static u64 gb_alpc_answer_context(const struct gb_alpc_awaiting *aw)
+{
+	if (!aw->conn)
+		return 0;
+	return aw->request_inbox == aw->conn->server_inbox ?
+	       READ_ONCE(aw->conn->client_port_handle) : READ_ONCE(aw->conn->port_context);
+}
+
 static u32 gb_alpc_alloc_msg_id(void)
 {
 	u32 id;
@@ -1134,11 +1175,26 @@ static void gb_alpc_capture_sender(struct gb_alpc_msg *m)
 	gb_alpc_capture_sender_ex(m, false);
 }
 
+/*
+ * What a port counts, measured on Windows 11 x64: every message that is queued for it, and the
+ * answer to a waiting call. The server's end counts what its client sends, the listener only
+ * connection requests. AlpcBasicInformation tells the number and each message carries its own.
+ *
+ * rpcrt4 disconnects a port, asks for the number, handles that many completions and frees the
+ * memory they point to. One packet more than the number says runs into freed memory.
+ */
+static atomic_t *gb_alpc_counter(struct gb_alpc_inbox *in, struct gb_alpc_conn *c, u16 type)
+{
+	if (!c || (type & GB_LPC_TYPE_MASK) == GB_LPC_CONNECTION_REQUEST)
+		return &in->numbered;
+	return in == c->server_inbox ? &c->to_server : &c->to_client;
+}
+
 static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 {
+	const u16 type = m->msg_type & GB_LPC_TYPE_MASK;
 	PVOID iocp_ref = NULL;
 	u64 iocp_key = 0;
-	u32 total_len = GB_PORT_MESSAGE_LEN + m->data_len;
 	bool fire_cb = false;
 	unsigned long flags;
 
@@ -1148,11 +1204,13 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 	}
 	spin_lock_irqsave(&in->lock, flags);
 	if (in->closed || (m->conn && READ_ONCE(m->conn->disconnected) &&
-			   (m->msg_type & GB_LPC_TYPE_MASK) != GB_LPC_PORT_CLOSED)) {
+			   type != GB_LPC_PORT_CLOSED && type != GB_LPC_CANCELED)) {
 		spin_unlock_irqrestore(&in->lock, flags);
 		gb_alpc_msg_free(m);
 		return;
 	}
+	if (!m->sequence)
+		m->sequence = (u32)atomic_inc_return(gb_alpc_counter(in, m->conn, type));
 	list_add_tail(&m->node, &in->msgs);
 	gb_alpc_inbox_signal_locked(in);
 	if (in->iocp_obj) {
@@ -1168,7 +1226,7 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 	spin_unlock_irqrestore(&in->lock, flags);
 
 	if (iocp_ref) {
-		gb_iocp_post(iocp_ref, iocp_key, 0, STATUS_SUCCESS, total_len);
+		gb_iocp_post(iocp_ref, iocp_key, 0, STATUS_SUCCESS, 0);
 		gb_ob_dereference(iocp_ref);
 	}
 	if (fire_cb)
@@ -1544,11 +1602,117 @@ static bool gb_alpc_attr_offset(bool wow, u32 allocated, u32 flag, u32 *out_off)
 	return false;
 }
 
+/* ---- Requests that end without an answer ---- */
+
+static void gb_alpc_push_canceled(struct gb_alpc_conn *c, struct gb_alpc_inbox *in, u32 msg_id,
+				  u64 port_context, u64 message_context)
+{
+	struct gb_alpc_msg *m = kzalloc(sizeof(*m), GFP_KERNEL);
+
+	if (!m)
+		return;
+	if (c) {
+		m->conn = c;
+		m->conn_id = c->id;
+		gb_alpc_conn_get(c);
+	}
+	m->msg_id = msg_id;
+	m->msg_type = GB_LPC_CANCELED;
+	m->port_context = port_context;
+	m->message_context = message_context;
+	gb_alpc_inbox_push(in, m);
+}
+
+/* Takes a request out of the queue. Its number is counted and its completion packet is on the way,
+ * so with `keep` a "canceled" message takes its place.
+ */
+static void gb_alpc_cancel_queued(struct gb_alpc_inbox *in, u32 id, bool keep)
+{
+	struct gb_alpc_msg *note = keep ? kzalloc(sizeof(*note), GFP_KERNEL) : NULL;
+	struct gb_alpc_msg *m, *found = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&in->lock, flags);
+	list_for_each_entry(m, &in->msgs, node) {
+		if (m->msg_id != id || (m->msg_type & GB_LPC_TYPE_MASK) == GB_LPC_CANCELED)
+			continue;
+		found = m;
+		if (!note) {
+			list_del_init(&m->node);
+			break;
+		}
+		note->msg_id = id;
+		note->msg_type = GB_LPC_CANCELED;
+		note->sequence = m->sequence;
+		note->port_context = m->port_context;
+		note->no_context = (m->msg_type & GB_LPC_TYPE_MASK) == GB_LPC_CONNECTION_REQUEST;
+		note->conn = m->conn;
+		note->conn_id = m->conn_id;
+		m->conn = NULL; /* reference moved */
+		list_replace_init(&m->node, &note->node);
+		note = NULL;
+		break;
+	}
+	spin_unlock_irqrestore(&in->lock, flags);
+	kfree(note);
+	gb_alpc_msg_free(found);
+}
+
+/* Ends a request; gb_alpc_finish_cancels does the rest. Under gb_alpc_lock. With `remember`, a
+ * receiver that has the message may still look at its sender, but its answer is refused.
+ */
+static void gb_alpc_cancel_locked(struct gb_alpc_awaiting *aw, struct list_head *ended, bool remember)
+{
+	struct gb_alpc_sync_waiter *sw;
+	struct gb_alpc_awaiting *left;
+
+	list_move_tail(&aw->node, ended);
+	list_for_each_entry(sw, &gb_alpc_sync_waiters, node) {
+		if (sw->msg_id != aw->msg_id || sw->done)
+			continue;
+		sw->err = GB_STATUS_MESSAGE_LOST;
+		aw->waited = true;
+		WRITE_ONCE(sw->done, true);
+		wake_up_interruptible(&sw->wq);
+		break;
+	}
+	if (!remember || !aw->sender.delivered)
+		return;
+	left = kzalloc(sizeof(*left), GFP_KERNEL);
+	if (!left)
+		return;
+	left->canceled = true;
+	left->msg_id = aw->msg_id;
+	left->request_inbox = aw->request_inbox;
+	left->conn_id = aw->conn_id;
+	left->conn = aw->conn;
+	gb_alpc_conn_get(left->conn);
+	left->sender = aw->sender;
+	memset(&aw->sender, 0, sizeof(aw->sender));
+	list_add_tail(&left->node, &gb_alpc_awaiting_list);
+}
+
+/* Tells both sides about ended requests, without gb_alpc_lock. `keep`: see gb_alpc_cancel_queued. */
+static void gb_alpc_finish_cancels(struct list_head *ended, bool keep)
+{
+	struct gb_alpc_awaiting *aw, *next;
+
+	list_for_each_entry_safe(aw, next, ended, node) {
+		list_del(&aw->node);
+		if (!aw->canceled) {
+			gb_alpc_cancel_queued(aw->request_inbox, aw->msg_id, keep);
+			if (!aw->waited && aw->reply_inbox)
+				gb_alpc_push_canceled(aw->conn, aw->reply_inbox, aw->msg_id,
+						      gb_alpc_answer_context(aw), aw->message_context);
+		}
+		gb_alpc_awaiting_put(aw);
+	}
+}
+
 /* ---- Disconnect & Object Manager Close/Delete ---- */
 
 static void gb_alpc_fail_conn_locked(struct gb_alpc_conn *c, struct list_head *failed)
 {
-	struct gb_alpc_sync_waiter *sw;
 	struct gb_alpc_pending_conn *pc, *pctmp;
 	unsigned long flags;
 
@@ -1556,7 +1720,7 @@ static void gb_alpc_fail_conn_locked(struct gb_alpc_conn *c, struct list_head *f
 	c->disconnected = true;
 	if (c->connect_state == 0) {
 		if (!c->refuse_reason) {
-			c->refuse_reason = 3U; /* listener_closed / aborted */
+			c->refuse_reason = GB_ALPC_GAVE_UP;
 			c->refuse_pid = task_tgid_vnr(current);
 		}
 		c->connect_state = -1;
@@ -1564,19 +1728,13 @@ static void gb_alpc_fail_conn_locked(struct gb_alpc_conn *c, struct list_head *f
 	}
 	spin_unlock_irqrestore(&c->lock, flags);
 
-	list_for_each_entry(sw, &gb_alpc_sync_waiters, node) {
-		if (sw->conn_id == c->id && !sw->done) {
-			sw->err = GB_STATUS_PORT_DISCONNECTED;
-			WRITE_ONCE(sw->done, true);
-			wake_up_interruptible(&sw->wq);
-		}
-	}
 	list_for_each_entry_safe(pc, pctmp, &gb_alpc_pending_conns, node) {
 		if (pc->conn == c)
 			list_move_tail(&pc->node, failed);
 	}
 }
 
+/* A refused client gets a completion packet without a message, any other failure a "canceled" one. */
 static void gb_alpc_notify_async_connect_failed(struct gb_alpc_conn *c)
 {
 	struct gb_alpc_inbox *in;
@@ -1587,6 +1745,12 @@ static void gb_alpc_notify_async_connect_failed(struct gb_alpc_conn *c)
 	if (!c || !READ_ONCE(c->async_connect) || !c->client_inbox)
 		return;
 	in = c->client_inbox;
+	if (READ_ONCE(c->refuse_reason) == GB_ALPC_GAVE_UP) {
+		gb_alpc_push_canceled(c, in, c->connect_msg_id, READ_ONCE(c->client_port_handle),
+				      c->connect_msg_ctx);
+		return;
+	}
+	atomic_inc(&c->to_client);
 	spin_lock_irqsave(&in->lock, flags);
 	if (in->iocp_obj) {
 		iocp_ref = in->iocp_obj;
@@ -1639,42 +1803,40 @@ static void gb_alpc_sec_ctx_free(struct gb_alpc_sec_ctx *ctx)
 	kfree(ctx);
 }
 
-static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool explicit_disconnect)
+/*
+ * Disconnects a port, or ends it when its last handle is closed (`last`). As on Windows 11:
+ *   - Nobody is told about a disconnect. The server gets "port closed" when the client closes,
+ *     unless its own end is gone by then.
+ *   - Whoever sent a request cancels it by disconnecting, whoever received it only by closing.
+ *   - The sender of a canceled request gets a "canceled" message, a waiting call ends instead.
+ * Returns whether the port was connected until now.
+ */
+static bool gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool last)
 {
 	struct gb_alpc_conn *c = port->conn;
-	struct gb_alpc_inbox *peer_inbox = NULL;
-	struct gb_alpc_inbox *self_inbox = NULL;
-	PVOID conn_iocp = NULL;
-	u64 conn_iocp_key = 0;
 	struct gb_alpc_msg *closed_msg = NULL;
 	struct gb_error_listener *listener, *removed = NULL;
-	struct gb_alpc_sync_waiter *sw;
 	struct gb_alpc_awaiting *aw, *next;
 	struct gb_alpc_sec_ctx *sctx, *sctx_tmp;
 	struct gb_alpc_delivered_msg *dm, *dm_tmp;
-	bool was_closing;
+	bool first, ending, tell_server = false;
 	LIST_HEAD(failed);
-	LIST_HEAD(abandoned);
+	LIST_HEAD(sent);
+	LIST_HEAD(received);
 	LIST_HEAD(dead_ctxs);
 	LIST_HEAD(dead_dms);
 
 	mutex_lock(&gb_alpc_lock);
-	was_closing = port->closing;
+	first = !port->closing;
+	ending = last && !port->ended;
 	port->closing = true;
+	port->ended |= last;
 	if (port->kind == GB_ALPC_CONNECTION) {
 		list_for_each_entry(listener, &gb_error_listeners, node) {
 			if (listener->port == port) {
 				list_del(&listener->node);
 				removed = listener;
 				break;
-			}
-		}
-		list_for_each_entry(sw, &gb_alpc_sync_waiters, node) {
-			if (port->inbox && !sw->done &&
-			    (sw->request_inbox == port->inbox || sw->reply_inbox == port->inbox)) {
-				sw->err = GB_STATUS_PORT_DISCONNECTED;
-				WRITE_ONCE(sw->done, true);
-				wake_up_interruptible(&sw->wq);
 			}
 		}
 		if (port->registered) {
@@ -1690,11 +1852,6 @@ static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool explicit
 
 			spin_lock_irqsave(&port->inbox->lock, flags);
 			port->inbox->closed = true;
-			if (!was_closing && explicit_disconnect && port->inbox->iocp_obj) {
-				conn_iocp = port->inbox->iocp_obj;
-				gb_ob_reference(conn_iocp);
-				conn_iocp_key = port->inbox->iocp_key;
-			}
 			gb_alpc_inbox_signal_locked(port->inbox);
 			wake_up_interruptible_all(&port->inbox->wq);
 			spin_unlock_irqrestore(&port->inbox->lock, flags);
@@ -1709,35 +1866,28 @@ static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool explicit
 			}
 		}
 	} else if (c) {
-		bool notify_peer = !c->disconnected && c->established &&
-				   !c->is_kernel_srm && !c->is_kernel_power &&
-				   !c->is_kernel_pdc;
-
-		if (!was_closing && explicit_disconnect && !c->disconnected && c->established &&
-		    port->kind == GB_ALPC_CLIENT_COMM && port->inbox) {
-			unsigned long iflags;
-
-			spin_lock_irqsave(&port->inbox->lock, iflags);
-			if (port->inbox->iocp_obj) {
-				self_inbox = port->inbox;
-				gb_alpc_inbox_get(self_inbox);
-			}
-			spin_unlock_irqrestore(&port->inbox->lock, iflags);
+		if (first) {
+			if (port->kind == GB_ALPC_SERVER_COMM)
+				c->server_gone = true;
+			gb_alpc_fail_conn_locked(c, &failed);
+			if (port->kind == GB_ALPC_SERVER_COMM && c->client_inbox)
+				wake_up_interruptible_all(&c->client_inbox->wq);
 		}
-
-		gb_alpc_fail_conn_locked(c, &failed);
-		if (notify_peer && port->kind == GB_ALPC_CLIENT_COMM) {
-			peer_inbox = c->server_inbox;
-			gb_alpc_inbox_get(peer_inbox);
-		} else if (notify_peer && c->client_inbox) {
-			wake_up_interruptible_all(&c->client_inbox->wq);
-		}
+		tell_server = ending && port->kind == GB_ALPC_CLIENT_COMM && c->established &&
+			      !c->server_gone && !c->is_kernel_srm && !c->is_kernel_power &&
+			      !c->is_kernel_pdc;
 	}
 	list_for_each_entry_safe(aw, next, &gb_alpc_awaiting_list, node) {
-		if ((c && aw->conn == c) ||
-		    (port->kind == GB_ALPC_CONNECTION && port->inbox &&
-		     (aw->request_inbox == port->inbox || aw->reply_inbox == port->inbox)))
-			list_move_tail(&aw->node, &abandoned);
+		bool receiver = port->inbox && aw->request_inbox == port->inbox;
+
+		if (port->kind == GB_ALPC_CONNECTION ? !receiver : !c || aw->conn != c)
+			continue;
+		if (aw->canceled) {
+			if (receiver && ending)
+				list_move_tail(&aw->node, &received);
+		} else if (receiver ? ending : first) {
+			gb_alpc_cancel_locked(aw, receiver ? &received : &sent, !receiver);
+		}
 	}
 	list_for_each_entry_safe(sctx, sctx_tmp, &gb_alpc_sec_ctxs, node) {
 		if (sctx->port == port)
@@ -1760,17 +1910,13 @@ static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool explicit
 
 	gb_alpc_drain(port, NULL, 0, 0);
 	gb_alpc_release_failed_connects(&failed);
-	list_for_each_entry_safe(aw, next, &abandoned, node) {
-		list_del(&aw->node);
-		if (!aw->sender.delivered)
-			gb_alpc_cancel_request(aw->request_inbox, aw->msg_id);
-		gb_alpc_awaiting_put(aw);
-	}
+	gb_alpc_finish_cancels(&sent, true);
+	gb_alpc_finish_cancels(&received, false);
 	if (removed) {
 		gb_ob_dereference(removed->port);
 		kfree(removed);
 	}
-	if (peer_inbox && c) {
+	if (tell_server) {
 		closed_msg = kzalloc(sizeof(*closed_msg), GFP_KERNEL);
 		if (closed_msg) {
 			closed_msg->conn_id = c->id;
@@ -1786,29 +1932,12 @@ static void gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool explicit
 				closed_msg->data = kmemdup(&start, sizeof(start), GFP_KERNEL);
 				closed_msg->data_len = closed_msg->data ? sizeof(start) : 0;
 			}
-			gb_alpc_inbox_push(peer_inbox, closed_msg);
+			gb_alpc_inbox_push(c->server_inbox, closed_msg);
 		}
-		gb_alpc_inbox_put(peer_inbox);
-	}
-	if (self_inbox && c) {
-		closed_msg = kzalloc(sizeof(*closed_msg), GFP_KERNEL);
-		if (closed_msg) {
-			closed_msg->conn_id = c->id;
-			closed_msg->conn = c;
-			gb_alpc_conn_get(c);
-			closed_msg->msg_id = gb_alpc_alloc_msg_id();
-			closed_msg->msg_type = GB_LPC_PORT_CLOSED;
-			closed_msg->port_context = READ_ONCE(port->port_context);
-			gb_alpc_inbox_push(self_inbox, closed_msg);
-		}
-		gb_alpc_inbox_put(self_inbox);
-	}
-	if (conn_iocp) {
-		gb_iocp_post(conn_iocp, conn_iocp_key, 0, STATUS_SUCCESS, 0);
-		gb_ob_dereference(conn_iocp);
 	}
 	if (port->inbox && c)
 		wake_up_interruptible_all(&port->inbox->wq);
+	return first;
 }
 
 static void gb_alpc_port_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
@@ -1820,14 +1949,14 @@ static void gb_alpc_port_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	     proc == port->owner_proc && port->owner_proc != gb_ps_system_process() &&
 	     !gb_ob_find_handle_for_object(port->owner_proc, obj,
 					   gb_alpc_port_type, 0, 0, NULL)))
-		gb_alpc_disconnect_port_obj(port, false);
+		gb_alpc_disconnect_port_obj(port, true);
 }
 
 static void gb_alpc_port_delete(PVOID obj)
 {
 	struct gb_alpc_port *port = obj;
 
-	gb_alpc_disconnect_port_obj(port, false);
+	gb_alpc_disconnect_port_obj(port, true);
 	gb_alpc_conn_put(port->conn);
 	port->conn = NULL;
 	gb_alpc_port_detach_inbox(port);
@@ -1992,7 +2121,8 @@ static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alp
 			}
 		}
 	}
-	if (port->closing || (connecting && (!sender || sender->delivered)) ||
+	/* A port that is only disconnected still hands out what waits for it. */
+	if (port->ended || (connecting && (!sender || sender->delivered)) ||
 		(view && m->conn && m->conn->disconnected)) {
 		mutex_unlock(&gb_alpc_lock);
 		return GB_STATUS_PORT_DISCONNECTED;
@@ -2099,13 +2229,14 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 			return STATUS_ACCESS_VIOLATION;
 		recv_alloc = hdr.allocated;
 
-		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
+		if (!m->no_context &&
+		    gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_CONTEXT, &off)) {
 			struct gb_alpc_ctx_attr_u ctx;
 
 			memset(&ctx, 0, sizeof(ctx));
 			ctx.port_context = m->port_context;
 			ctx.message_context = m->message_context;
-			ctx.sequence = (u32)atomic_inc_return(&port->sequence);
+			ctx.sequence = m->sequence;
 			ctx.message_id = m->msg_id;
 			ctx.callback_id = m->callback_id;
 			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, recv_attr_ptr + off, &ctx))
@@ -2629,7 +2760,6 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	INIT_LIST_HEAD(&port->reg_node);
 	port->max_msg_len = max_msg_len;
 	port->port_flags = pa_flags;
-	atomic_set(&port->sequence, 1);
 	{
 		struct gb_alpc_inbox *in = gb_alpc_inbox_alloc();
 
@@ -2849,6 +2979,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		conn->is_kernel_pdc = is_pdc;
 		conn->established = true;
 		conn->connect_state = 1;
+		atomic_set(&conn->to_client, 1); /* the connection reply */
 		conn->server_pid = GB_PS_SYSTEM_PROCESS_ID;
 		conn->server_tid = GB_PS_SYSTEM_PROCESS_ID;
 		conn->server_session_id = GB_PS_SYSTEM_SESSION;
@@ -2937,7 +3068,6 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 			cli_port->conn = conn; /* ref transferred */
 			cli_port->max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
 			cli_port->port_flags = pa_flags;
-			atomic_set(&cli_port->sequence, 1);
 			gb_alpc_port_attach_inbox(cli_port, cli_inbox, false); /* ref transferred */
 
 			conn->async_connect = true;
@@ -3217,7 +3347,6 @@ connect_attr_fail:
 	cli_port->conn = conn;       /* ref transferred */
 	cli_port->max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
 	cli_port->port_flags = pa_flags;
-	atomic_set(&cli_port->sequence, 1);
 	gb_alpc_port_attach_inbox(cli_port, cli_inbox, false); /* ref transferred */
 	if (remote_view) {
 		mutex_lock(&gb_alpc_lock);
@@ -3234,6 +3363,7 @@ connect_attr_fail:
 			gb_ob_close_handle(dup_h);
 		return st;
 	}
+	WRITE_ONCE(conn->client_port_handle, (u64)(uintptr_t)h);
 	st = gb_alpc_write_handle_user(from_kernel, out_ptr, h);
 	if (!NT_SUCCESS(st)) {
 		if (dup_h)
@@ -3552,7 +3682,6 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 	gb_alpc_conn_get(conn);
 	cli->max_msg_len = max_msg;
 	cli->port_flags = 0x00011000U; /* ALPC_PORFLG_LPC_MODE | ALPC_PORFLG_ALLOW_IMPERSONATION */
-	atomic_set(&cli->sequence, 1);
 	gb_alpc_port_attach_inbox(cli, inbox, true);
 
 	if (srv_view_ptr && conn->server_view_file) {
@@ -3834,7 +3963,6 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 	srv_port->port_context = port_context;
 	srv_port->max_msg_len = max_msg_len ? max_msg_len : listen_port->max_msg_len;
 	srv_port->port_flags = has_pa ? pa_flags : listen_port->port_flags;
-	atomic_set(&srv_port->sequence, 1);
 	gb_alpc_port_attach_inbox(srv_port, listen_port->inbox, true);
 
 	st = gb_ob_create_handle(srv_obj, GB_ALPC_PORT_ALL_ACCESS, handle_attrs, &h);
@@ -3924,6 +4052,7 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 			reply_data = NULL;
 			sa.view_file = NULL;
 		} else {
+			atomic_inc(&conn->to_client); /* the reply counts, though the connecting call takes it */
 			conn->connect_reply = reply_data;
 			conn->connect_reply_len = reply_len;
 			conn->server_view_file = sa.view_file;
@@ -4412,7 +4541,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 		struct gb_port_message_u pm;
 		u8 *payload = NULL;
 		struct gb_alpc_send_attrs sa = { };
-		struct gb_alpc_awaiting *aw = NULL, *iter;
+		struct gb_alpc_awaiting *aw = NULL, *late = NULL, *iter;
 
 		if (gb_alpc_header_in(from_kernel, hdr_len, &pm, send_msg_ptr)) {
 			gb_ob_dereference(port_obj);
@@ -4456,11 +4585,18 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						break;
 					}
 					list_del(&iter->node);
-					aw = iter;
+					if (iter->canceled) {
+						late = iter;
+						st = GB_STATUS_REQUEST_CANCELED;
+					} else {
+						aw = iter;
+					}
 					break;
 				}
 			}
 			mutex_unlock(&gb_alpc_lock);
+			if (late)
+				gb_alpc_awaiting_put(late);
 		}
 
 		/* The executive originates error and connection notifications. */
@@ -4495,8 +4631,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			rep->msg_type = GB_LPC_REPLY |
 					(gb_alpc_is_kptr(from_kernel, send_msg_ptr) ? GB_LPC_KERNELMODE_MESSAGE : 0U);
 			gb_alpc_capture_sender(rep);
-			rep->port_context = (aw->conn && aw->reply_inbox == aw->conn->server_inbox) ?
-					    READ_ONCE(aw->conn->port_context) : 0;
+			rep->port_context = gb_alpc_answer_context(aw);
 			rep->message_context = aw->message_context;
 			rep->view_file = sa.view_file;
 			rep->view_offset = sa.view_off;
@@ -4539,6 +4674,9 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				}
 			}
 			if (found_sw) {
+				if (aw->reply_inbox)
+					rep->sequence = (u32)atomic_inc_return(
+						gb_alpc_counter(aw->reply_inbox, aw->conn, rep->msg_type));
 				found_sw->reply = rep;
 				WRITE_ONCE(found_sw->done, true);
 				wake_up_interruptible(&found_sw->wq);
@@ -4717,6 +4855,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				kfree(payload);
 				gb_alpc_send_attrs_put(&sa);
 				if (sync && recv_msg_ptr) {
+					krep->sequence = (u32)atomic_inc_return(&conn->to_client);
 					st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, krep, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
@@ -4748,6 +4887,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 					krep->message_context = sa.msg_ctx;
 					krep->data = kzalloc(4, GFP_KERNEL);
 					krep->data_len = krep->data ? 4 : 0;
+					krep->sequence = (u32)atomic_inc_return(&conn->to_client);
 					st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, krep, recv_msg_ptr,
 								 buf_len_ptr, recv_attr_ptr,
 								 max_total);
@@ -4761,23 +4901,17 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				}
 			}
 
-			if ((conn && READ_ONCE(conn->disconnected)) ||
-			    (!conn && READ_ONCE(port->inbox->closed))) {
+			dst_inbox = conn && port->kind != GB_ALPC_CLIENT_COMM ? conn->client_inbox :
+				    conn ? conn->server_inbox : port->inbox;
+			if ((conn && READ_ONCE(conn->disconnected)) || READ_ONCE(dst_inbox->closed)) {
 				kfree(payload);
 				gb_alpc_send_attrs_put(&sa);
 				gb_ob_dereference(port_obj);
 				return GB_STATUS_PORT_DISCONNECTED;
 			}
 
-			if (!conn) {
-				dst_inbox = port->inbox;
-				reply_inbox = port->inbox;
-			} else {
-				dst_inbox = (port->kind == GB_ALPC_CLIENT_COMM) ?
-					    conn->server_inbox : conn->client_inbox;
-				reply_inbox = (port->kind == GB_ALPC_CLIENT_COMM) ?
-					      conn->client_inbox : conn->server_inbox;
-			}
+			reply_inbox = conn && port->kind != GB_ALPC_CLIENT_COMM ? conn->server_inbox :
+				      conn ? conn->client_inbox : port->inbox;
 
 			msg = kzalloc(sizeof(*msg), GFP_KERNEL);
 			if (!msg) {
@@ -4840,6 +4974,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						gb_ob_dereference(port_obj);
 						return STATUS_INVALID_PARAMETER;
 					}
+					new_aw->waited = true;
 					memset(&sw, 0, sizeof(sw));
 					INIT_LIST_HEAD(&sw.node);
 					sw.msg_id = new_id;
@@ -5101,11 +5236,10 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 	u32 info_class = (u32)a[1];
 	u64 buf_ptr = a[2];
 	u32 buf_len = (u32)a[3];
-	PVOID port_obj = NULL, iocp_obj = NULL, old_iocp = NULL;
+	PVOID port_obj = NULL, iocp_obj = NULL;
 	struct gb_alpc_port *port;
 	struct gb_alpc_assoc_iocp_u assoc;
 	struct gb_alpc_msg *m;
-	u32 queued_lens[32];
 	u32 n_queued = 0, i;
 	unsigned long flags;
 	NTSTATUS st;
@@ -5183,7 +5317,10 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 		return STATUS_ACCESS_VIOLATION;
 	}
 
-	if (assoc.completion_port) {
+	if (!assoc.completion_port) {
+		gb_ob_dereference(port_obj);
+		return STATUS_INVALID_PARAMETER;
+	} else {
 		if (!from_kernel && gb_ob_is_kernel_handle((HANDLE)(uintptr_t)assoc.completion_port)) {
 			gb_ob_dereference(port_obj);
 			return STATUS_INVALID_HANDLE;
@@ -5199,29 +5336,28 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 	}
 
 	spin_lock_irqsave(&port->inbox->lock, flags);
-	old_iocp = port->inbox->iocp_obj;
+	/* The server's end takes a completion port as well, but its messages stay with the listener's. */
+	if (port->has_iocp || port->kind == GB_ALPC_SERVER_COMM) {
+		st = port->has_iocp ? GB_STATUS_PORT_ALREADY_SET : STATUS_SUCCESS;
+		port->has_iocp = true;
+		spin_unlock_irqrestore(&port->inbox->lock, flags);
+		gb_ob_dereference(iocp_obj);
+		gb_ob_dereference(port_obj);
+		return st;
+	}
+	port->has_iocp = true;
 	port->inbox->iocp_obj = iocp_obj;
 	port->inbox->iocp_key = assoc.completion_key;
-	if (iocp_obj) {
-		list_for_each_entry(m, &port->inbox->msgs, node) {
-			if (n_queued < ARRAY_SIZE(queued_lens))
-				queued_lens[n_queued++] = GB_PORT_MESSAGE_LEN + m->data_len;
-		}
-		gb_ob_reference(iocp_obj);
-	}
+	list_for_each_entry(m, &port->inbox->msgs, node)
+		n_queued++;
+	gb_ob_reference(iocp_obj);
 	spin_unlock_irqrestore(&port->inbox->lock, flags);
 
-	if (old_iocp)
-		gb_ob_dereference(old_iocp);
-	if (iocp_obj) {
-		for (i = 0; i < n_queued; i++)
-			gb_iocp_post(iocp_obj, assoc.completion_key, 0, STATUS_SUCCESS,
-				     queued_lens[i]);
-		if (n_queued == 0 && port->conn && READ_ONCE(port->conn->async_connect) &&
-		    READ_ONCE(port->conn->disconnected) && !READ_ONCE(port->conn->established))
-			gb_iocp_post(iocp_obj, assoc.completion_key, 0, STATUS_SUCCESS, 0);
-		gb_ob_dereference(iocp_obj);
-	}
+	if (gb_alpc_port_refused(port))
+		n_queued++;
+	for (i = 0; i < n_queued; i++)
+		gb_iocp_post(iocp_obj, assoc.completion_key, 0, STATUS_SUCCESS, 0);
+	gb_ob_dereference(iocp_obj);
 	if (unlikely(gb_trace_session && from_kernel))
 		pr_info("glassbone[alpc]: ksetinfo class=%u iocp=%px key=%llx queued=%u st=00000000\n",
 			info_class, iocp_obj, (unsigned long long)assoc.completion_key, n_queued);
@@ -5323,7 +5459,11 @@ NTSTATUS gb_alpc_NtAlpcQueryInformation(bool from_kernel, const u64 *a)
 	}
 	memset(&basic, 0, sizeof(basic));
 	basic.flags = READ_ONCE(port->port_flags);
-	basic.sequence_no = (u32)atomic_read(&port->sequence);
+	if (port->kind == GB_ALPC_CONNECTION || !port->conn)
+		basic.sequence_no = port->inbox ? (u32)atomic_read(&port->inbox->numbered) : 0;
+	else
+		basic.sequence_no = (u32)atomic_read(port->kind == GB_ALPC_SERVER_COMM ?
+						     &port->conn->to_server : &port->conn->to_client);
 	basic.port_context = READ_ONCE(port->port_context);
 	if (unlikely(gb_trace_session && port->conn && port->conn->is_kernel_pdc))
 		pr_info("glassbone[alpc]: pdc-qbasic pid=%d kind=%u flags=0x%x seq=%u ctx=%llx closing=%u iocp=%d\n",
@@ -5539,6 +5679,8 @@ NTSTATUS gb_svc_NtAlpcDisconnectPort(const u64 *a)
 	return gb_alpc_NtAlpcDisconnectPort(false, a);
 }
 
+#define GB_ALPC_DISCONNECT_VALID 1U /* 1: do not flush the port when it closes */
+
 NTSTATUS gb_alpc_NtAlpcDisconnectPort(bool from_kernel, const u64 *a)
 {
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
@@ -5547,6 +5689,8 @@ NTSTATUS gb_alpc_NtAlpcDisconnectPort(bool from_kernel, const u64 *a)
 	struct gb_alpc_port *port;
 	NTSTATUS st;
 
+	if (disc_flags & ~GB_ALPC_DISCONNECT_VALID)
+		return STATUS_INVALID_PARAMETER;
 	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port_obj, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -5557,9 +5701,9 @@ NTSTATUS gb_alpc_NtAlpcDisconnectPort(bool from_kernel, const u64 *a)
 			READ_ONCE(port->port_flags),
 			(port->conn && port->conn->is_kernel_pdc) ? 1U : 0U,
 			(port->inbox && port->inbox->iocp_obj) ? 1 : 0);
-	gb_alpc_disconnect_port_obj(port, true);
+	st = gb_alpc_disconnect_port_obj(port, false) ? STATUS_SUCCESS : GB_STATUS_PORT_DISCONNECTED;
 	gb_ob_dereference(port_obj);
-	return STATUS_SUCCESS;
+	return st;
 }
 
 /* NtAlpcCreatePortSection(HANDLE Port, ULONG Flags, HANDLE Section, SIZE_T Size, PHANDLE OutSec, PSIZE_T ActualSize) */
@@ -5954,10 +6098,51 @@ NTSTATUS gb_svc_NtAlpcCancelMessage(const u64 *a)
 	return gb_alpc_NtAlpcCancelMessage(false, a);
 }
 
+/*
+ * NtAlpcCancelMessage(Port, Flags, PALPC_CONTEXT_ATTR): ends a request without an answer.
+ * As measured: the receiver gets STATUS_PENDING and the sender a "canceled" message. A sender that
+ * cancels what was received already gets STATUS_MESSAGE_RETRIEVED and no message.
+ */
 NTSTATUS gb_alpc_NtAlpcCancelMessage(bool from_kernel, const u64 *a)
 {
-	(void)a;
-	return STATUS_SUCCESS;
+	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
+	struct gb_alpc_ctx_attr_u context;
+	struct gb_alpc_awaiting *aw;
+	struct gb_alpc_port *port;
+	bool receiver = false;
+	PVOID obj = NULL;
+	LIST_HEAD(ended);
+	NTSTATUS st;
+
+	if (gb_alpc_copy_in(from_kernel, &context, a[2], sizeof(context)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	port = obj;
+	st = port->kind == GB_ALPC_CLIENT_COMM ? GB_STATUS_MESSAGE_NOT_FOUND : GB_STATUS_INVALID_MESSAGE;
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry(aw, &gb_alpc_awaiting_list, node) {
+		if (aw->msg_id != context.message_id)
+			continue;
+		receiver = aw->sender.delivered && gb_alpc_receiver_matches(port, aw);
+		if (!receiver && !(port->conn && aw->conn == port->conn &&
+				   aw->request_inbox != port->inbox))
+			continue;
+		if (aw->canceled) {
+			st = GB_STATUS_REQUEST_CANCELED;
+			break;
+		}
+		st = receiver ? STATUS_PENDING :
+		     aw->sender.delivered ? GB_STATUS_MESSAGE_RETRIEVED : STATUS_SUCCESS;
+		aw->waited |= !receiver;
+		gb_alpc_cancel_locked(aw, &ended, true);
+		break;
+	}
+	mutex_unlock(&gb_alpc_lock);
+	gb_alpc_finish_cancels(&ended, true);
+	gb_ob_dereference(obj);
+	return st;
 }
 
 /* Both open operations share the same x64 arguments. Preserve a zero
@@ -6564,36 +6749,27 @@ void gb_alpc_send_process_moved(PVOID port_obj, PEPROCESS process)
 	gb_alpc_kernel_request_port(port_obj, &req);
 }
 
-/* A cancelled kernel call must leave neither a queued message with stale
- * user pointers nor a reply slot that retains its process and token.
+/* The caller of a request gives up on the answer, or a connection attempt ends. Neither the queue
+ * nor the reply slots may keep its process, token or pointers.
  */
 static void gb_alpc_cancel_request(struct gb_alpc_inbox *dst, u32 id)
 {
-	struct gb_alpc_awaiting *aw, *unused = NULL;
-	struct gb_alpc_msg *m, *unsent = NULL;
-	unsigned long flags;
+	struct gb_alpc_awaiting *aw;
+	LIST_HEAD(ended);
 
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry(aw, &gb_alpc_awaiting_list, node) {
-		if (aw->msg_id == id && aw->request_inbox == dst) {
-			list_del(&aw->node);
-			unused = aw;
+		if (aw->msg_id == id && aw->request_inbox == dst && !aw->canceled) {
+			aw->waited = true;
+			gb_alpc_cancel_locked(aw, &ended, true);
 			break;
 		}
 	}
 	mutex_unlock(&gb_alpc_lock);
-	spin_lock_irqsave(&dst->lock, flags);
-	list_for_each_entry(m, &dst->msgs, node) {
-		if (m->msg_id == id) {
-			list_del(&m->node);
-			unsent = m;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&dst->lock, flags);
-	gb_alpc_msg_free(unsent);
-	if (unused)
-		gb_alpc_awaiting_put(unused);
+	if (list_empty(&ended))
+		gb_alpc_cancel_queued(dst, id, true);
+	else
+		gb_alpc_finish_cancels(&ended, true);
 }
 
 NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,

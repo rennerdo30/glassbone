@@ -1741,8 +1741,10 @@ int main(void)
 
 			rlen2 = sizeof(rbuf2);
 			CHECK(svc_call11(s_swr, send) == STATUS_TIMEOUT, "unanswered self request times out");
-			CHECK(svc_call11(s_swr, receive) == STATUS_TIMEOUT,
-			      "timeout removes an undelivered request");
+			CHECK(svc_call11(s_swr, receive) == STATUS_SUCCESS && rm2->type == 12 && !rm2->data_len,
+			      "a \"canceled\" message takes the place of an undelivered request");
+			rlen2 = sizeof(rbuf2);
+			CHECK(svc_call11(s_swr, receive) == STATUS_TIMEOUT, "and nothing else is left");
 		}
 
 		/* Milestone 12: Connection-port ALPC_MSGFLG_SYNC_REQUEST round-trip (dwm.exe) */

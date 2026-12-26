@@ -308,7 +308,9 @@ static void test_deferred(uint64_t iocp)
 		st = svc_call(swr, port, 0, 0, 0, (uintptr_t)&rx, (uintptr_t)&length, 0, (uintptr_t)&zero);
 		CHECK(!st && length == sizeof(rx) && rx.cookie == tx.cookie && rx.data == sizeof(tx.cookie),
 		      "successful wait sends the matching ALPC datagram");
-		CHECK(svc_call(poll, port, 0, (uintptr_t)&zero, 0, 0, 0, 0, 0) == STATUS_TIMEOUT,
+		/* Receiving a message does not take its signal back. */
+		CHECK(!svc_call(poll, port, 0, (uintptr_t)&zero, 0, 0, 0, 0, 0) &&
+		      svc_call(poll, port, 0, (uintptr_t)&zero, 0, 0, 0, 0, 0) == STATUS_TIMEOUT,
 		      "deferred send enqueued only once");
 	}
 done:
