@@ -42,6 +42,17 @@ int  gb_cmo_import_journal(const char *path, unsigned int *imported);
 
 /* All functions below expect the configuration manager's lock held (write for changes). */
 
+struct file;
+/*
+ * The hive loaded at `top` has its own log: changes to the key and below it go there from now on,
+ * with paths relative to `top`. What the log has already is applied. An empty one takes over what
+ * is known about these keys. The file belongs to the log then, unless this fails.
+ */
+int  gb_cmo_attach_log(const WCHAR *top, size_t chars, struct file *file, unsigned int *replayed);
+void gb_cmo_detach_log(const WCHAR *top, size_t chars);
+/* Puts the log that has the key's changes on the disk. */
+void gb_cmo_flush(const WCHAR *path, size_t chars);
+
 /* The key's hive copy is hidden by a deletion of it or an ancestor. */
 bool gb_cmo_key_masked(const WCHAR *path, size_t chars);
 /* The key itself was deleted (its ancestors are not looked at). */

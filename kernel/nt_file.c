@@ -2503,6 +2503,21 @@ struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir)
 	return filp;
 }
 
+bool gb_file_in_image(const char *linux_path)
+{
+	char *overlay = kmalloc(PATH_MAX, GFP_KERNEL);
+	/* Without memory it is safer not to write. */
+	const bool inside = !overlay || gb_file_ro_to_overlay(linux_path, overlay, PATH_MAX);
+
+	kfree(overlay);
+	return inside;
+}
+
+void gb_file_unlink(const char *linux_path)
+{
+	(void)gb_vfs_unlink_or_rmdir(linux_path);
+}
+
 struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir)
 {
 	struct gb_file *f = object;

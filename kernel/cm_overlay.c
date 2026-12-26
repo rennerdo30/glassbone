@@ -8,6 +8,10 @@
  * with key and value names in UTF-8. Special types: a deleted value, a
  * created key (data: its class, UTF-16LE) and a deleted key. Later records
  * win.
+ *
+ * A hive that is loaded later (NtLoadKey) has a log of its own in the same
+ * format, next to its file, as Windows has. Its key names start at the hive's
+ * root, because the hive may be loaded somewhere else the next time.
  */
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -78,6 +82,14 @@ struct gb_cmo_key {
 
 static DEFINE_HASHTABLE(gb_cmo_keys, GB_CMO_HASH_BITS);
 static struct file *gb_cmo_journal;
+
+struct gb_cmo_log {
+	struct list_head link;
+	struct file     *file;
+	size_t           chars;
+	WCHAR            top[]; /* where its hive is loaded */
+};
+static LIST_HEAD(gb_cmo_logs);
 static bool gb_cmo_any_mask;
 /*
  * Journal records carry no time: while replaying, changes are dated with the
@@ -300,19 +312,36 @@ static int gb_cmo_utf8(const WCHAR *s, size_t n, u8 **out, size_t *len)
 	return 0;
 }
 
+/* The log of the innermost hive that has the key, NULL for the hives of the boot. */
+static struct gb_cmo_log *gb_cmo_log_of(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_log *log, *found = NULL;
+
+	list_for_each_entry(log, &gb_cmo_logs, link)
+		if (gb_cmo_is_below(p, n, log->top, log->chars) &&
+		    (!found || log->chars > found->chars))
+			found = log;
+	return found;
+}
+
 static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t vn, u32 type,
 			  const u8 *data, u32 dlen)
 {
+	const struct gb_cmo_log *log = gb_cmo_log_of(key, kn);
+	struct file *file = log ? log->file : gb_cmo_journal;
 	u8 *kb = NULL, *vb = NULL, *rec;
 	size_t kl = 0, vl = 0, total;
 	u32 hdr[4];
 	loff_t pos;
 
 	/* The changes of an app hive go into its own file. */
-	if (!gb_cmo_journal || gb_cmo_is_below(key, kn, gb_cmo_app_hives,
-					       ARRAY_SIZE(gb_cmo_app_hives) - 1))
+	if (!file || gb_cmo_is_below(key, kn, gb_cmo_app_hives, ARRAY_SIZE(gb_cmo_app_hives) - 1))
 		return;
-	if (gb_cmo_utf8(key, kn, &kb, &kl) || (vn && gb_cmo_utf8(val, vn, &vb, &vl)))
+	if (log) {
+		key += log->chars;
+		kn -= log->chars;
+	}
+	if ((kn && gb_cmo_utf8(key, kn, &kb, &kl)) || (vn && gb_cmo_utf8(val, vn, &vb, &vl)))
 		goto out;
 	total = GB_CMO_RECORD_HDR + kl + vl + dlen;
 	rec = kvmalloc(total, GFP_KERNEL);
@@ -323,13 +352,14 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 	hdr[2] = type;
 	hdr[3] = dlen;
 	memcpy(rec, hdr, sizeof(hdr));
-	memcpy(rec + GB_CMO_RECORD_HDR, kb, kl);
+	if (kl)
+		memcpy(rec + GB_CMO_RECORD_HDR, kb, kl);
 	if (vl)
 		memcpy(rec + GB_CMO_RECORD_HDR + kl, vb, vl);
 	if (dlen)
 		memcpy(rec + GB_CMO_RECORD_HDR + kl + vl, data, dlen);
-	pos = i_size_read(file_inode(gb_cmo_journal));
-	if (kernel_write(gb_cmo_journal, rec, total, &pos) != (ssize_t)total)
+	pos = i_size_read(file_inode(file));
+	if (kernel_write(file, rec, total, &pos) != (ssize_t)total)
 		pr_warn_ratelimited("glassbone: registry journal write failed\n");
 	kvfree(rec);
 out:
@@ -656,16 +686,20 @@ static int gb_cmo_utf16(const u8 *s, size_t len, WCHAR *out, size_t cap, size_t 
 	return 0;
 }
 
-/* Applies the records of `buf`; returns the number applied. */
-static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist)
+/* Applies the records of `buf`; returns the number applied. `log`: whose they are, or NULL. */
+static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist,
+				  const struct gb_cmo_log *log)
 {
+	const size_t base = log ? log->chars : 0;
 	WCHAR *key = kmalloc_array(GB_CMO_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
 	WCHAR *val = kmalloc_array(GB_CMO_MAX_NAME + 1, sizeof(WCHAR), GFP_KERNEL);
 	size_t off = GB_CMO_MAGIC_LEN, kn, vn;
 	unsigned int applied = 0;
 
-	if (!key || !val)
+	if (!key || !val || base >= GB_CMO_MAX_PATH)
 		goto out;
+	if (base)
+		memcpy(key, log->top, base * sizeof(WCHAR));
 	while (off + GB_CMO_RECORD_HDR <= len) {
 		u32 hdr[4];
 		const u8 *body;
@@ -677,10 +711,12 @@ static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist)
 		if (end > len)
 			break;  /* incomplete tail */
 		off = end;
-		if (gb_cmo_utf16(body, hdr[0], key, GB_CMO_MAX_PATH - 1, &kn) ||
+		if (gb_cmo_utf16(body, hdr[0], key + base, GB_CMO_MAX_PATH - 1 - base, &kn) ||
 		    gb_cmo_utf16(body + hdr[0], hdr[1], val, GB_CMO_MAX_NAME, &vn))
 			continue;
-		gb_cmo_canonical(key, &kn);
+		kn += base;
+		if (!log)
+			gb_cmo_canonical(key, &kn);
 		switch (hdr[2]) {
 		case GB_CMO_TOMBSTONE:
 			if (persist)
@@ -770,7 +806,7 @@ int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
 		rc = -EINVAL;
 	} else {
 		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(f)));
-		*replayed = gb_cmo_replay(buf, len, false);
+		*replayed = gb_cmo_replay(buf, len, false, NULL);
 		gb_cmo_replay_time = 0;
 	}
 	vfree(buf);
@@ -800,12 +836,105 @@ int gb_cmo_import_journal(const char *path, unsigned int *imported)
 		return rc;
 	if (len >= GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
 		gb_cmo_replay_time = written;
-		*imported = gb_cmo_replay(buf, len, true);
+		*imported = gb_cmo_replay(buf, len, true, NULL);
 		gb_cmo_replay_time = 0;
 	} else
 		rc = -EINVAL;
 	vfree(buf);
 	return rc;
+}
+
+/* ---- Logs of hives that are loaded later ---- */
+
+/* Everything known about the log's keys goes into it. Deletions first: they would hide the rest. */
+static void gb_cmo_fill_log(const struct gb_cmo_log *log)
+{
+	const struct gb_cmo_key *k;
+	const struct gb_cmo_val *v;
+	int bkt;
+
+	hash_for_each(gb_cmo_keys, bkt, k, node)
+		if (k->masked && !k->is_volatile &&
+		    gb_cmo_is_below(k->path, k->chars, log->top, log->chars))
+			gb_cmo_append(k->path, k->chars, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
+	hash_for_each(gb_cmo_keys, bkt, k, node) {
+		if (k->is_volatile || !gb_cmo_is_below(k->path, k->chars, log->top, log->chars))
+			continue;
+		if (k->created)
+			gb_cmo_append(k->path, k->chars, NULL, 0,
+				      k->is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE,
+				      k->klass, k->class_len);
+		list_for_each_entry(v, &k->values, link)
+			gb_cmo_append(k->path, k->chars, v->name, v->name_chars,
+				      v->deleted ? GB_CMO_TOMBSTONE : v->type, v->data, v->len);
+	}
+}
+
+int gb_cmo_attach_log(const WCHAR *top, size_t chars, struct file *file, unsigned int *replayed)
+{
+	struct gb_cmo_log *log = kzalloc(struct_size(log, top, chars), GFP_KERNEL);
+	size_t len;
+	u8 *buf;
+	int rc;
+
+	*replayed = 0;
+	if (!log)
+		return -ENOMEM;
+	rc = gb_cmo_read_file(file, &buf, &len);
+	if (rc) {
+		kfree(log);
+		return rc;
+	}
+	log->file = file;
+	log->chars = chars;
+	memcpy(log->top, top, chars * sizeof(WCHAR));
+	if (len > GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
+		gb_cmo_forget(top, chars);
+		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(file)));
+		*replayed = gb_cmo_replay(buf, len, false, log);
+		gb_cmo_replay_time = 0;
+		list_add(&log->link, &gb_cmo_logs);
+	} else if (len > GB_CMO_MAGIC_LEN) {
+		rc = -EINVAL;
+	} else {
+		loff_t pos = 0;
+
+		/* New, or the machine stopped before anything was in it */
+		if (kernel_write(file, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN, &pos) == GB_CMO_MAGIC_LEN) {
+			list_add(&log->link, &gb_cmo_logs);
+			gb_cmo_fill_log(log);
+		} else {
+			rc = -EIO;
+		}
+	}
+	vfree(buf);
+	if (rc)
+		kfree(log);
+	return rc;
+}
+
+static void gb_cmo_free_log(struct gb_cmo_log *log)
+{
+	list_del(&log->link);
+	filp_close(log->file, NULL);
+	kfree(log);
+}
+
+void gb_cmo_detach_log(const WCHAR *top, size_t chars)
+{
+	struct gb_cmo_log *log = gb_cmo_log_of(top, chars);
+
+	if (log && log->chars == chars)
+		gb_cmo_free_log(log);
+}
+
+void gb_cmo_flush(const WCHAR *path, size_t chars)
+{
+	const struct gb_cmo_log *log = gb_cmo_log_of(path, chars);
+	struct file *file = log ? log->file : gb_cmo_journal;
+
+	if (file)
+		vfs_fsync(file, 0);
 }
 
 /* ---- Init ---- */
@@ -857,6 +986,8 @@ void gb_cmo_exit(void)
 	struct hlist_node *tmp;
 	int bkt;
 
+	while (!list_empty(&gb_cmo_logs))
+		gb_cmo_free_log(list_first_entry(&gb_cmo_logs, struct gb_cmo_log, link));
 	if (gb_cmo_journal) {
 		filp_close(gb_cmo_journal, NULL);
 		gb_cmo_journal = NULL;

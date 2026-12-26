@@ -30,6 +30,7 @@
 #define NO_PRIVILEGE       0xC0000061U
 #define INVALID_PARAMETER  0xC000000DU
 #define NOT_REGISTRY_FILE  0xC000015CU
+#define CANNOT_DELETE      0xC0000121U
 
 #define APP_HIVE           0x10U
 #define PROCESS_PRIVATE    0x20U
@@ -38,6 +39,8 @@
 #define KEY_READ_ACCESS    0x20019U
 #define VOLATILE           1U
 #define NEW_HIVE_BYTES     8192
+#define FORCE_UNLOAD       1U
+#define LOG_HEADER_BYTES   8
 
 #define BIG_BYTES          50000U /* four segments in version 1.5 */
 #define MANY_KEYS          1203U  /* more than one list holds */
@@ -143,21 +146,48 @@ static int has_value(uint64_t key, const char *name, uint32_t type, const void *
 	return head[1] == type && head[2] == len && !memcmp(got + 12, data, len);
 }
 
-static uint32_t load(const char *name, const char *file, uint32_t flags, uint32_t access, uint64_t *root)
+/* The NT name of a file in the folder */
+static struct ustr file_name(uint16_t *wide, const char *file)
 {
-	uint16_t key_wide[MAX_CHARS], file_wide[MAX_CHARS];
-	char key_name[100], path[250];
-	struct ustr ku, fu;
-	struct object key = { sizeof(key), 0, PTR(&ku), 0x40, 0, 0 }, source = { sizeof(source), 0, PTR(&fu), 0x40, 0, 0 };
+	char path[250];
 	char *c;
 
-	snprintf(key_name, sizeof(key_name), "\\REGISTRY\\A\\%s", name);
 	snprintf(path, sizeof(path), "\\??\\Z:%s/%s", folder, file);
 	for (c = path; *c; c++)
 		if (*c == '/')
 			*c = '\\';
+	return name_of(wide, path);
+}
+
+/* A hive that stays: everybody opens it by name, until it is unloaded */
+static uint32_t load_named(const char *key_name, const char *file)
+{
+	uint16_t key_wide[MAX_CHARS], file_wide[MAX_CHARS];
+	struct ustr ku = name_of(key_wide, key_name), fu = file_name(file_wide, file);
+	struct object key = { sizeof(key), 0, PTR(&ku), 0x40, 0, 0 }, source = { sizeof(source), 0, PTR(&fu), 0x40, 0, 0 };
+
+	return CALL("NtLoadKey", PTR(&key), PTR(&source));
+}
+
+static uint32_t unload(const char *key_name, uint32_t flags)
+{
+	uint16_t wide[MAX_CHARS];
+	struct ustr u = name_of(wide, key_name);
+	struct object key = { sizeof(key), 0, PTR(&u), 0x40, 0, 0 };
+
+	return CALL("NtUnloadKey2", PTR(&key), flags);
+}
+
+static uint32_t load(const char *name, const char *file, uint32_t flags, uint32_t access, uint64_t *root)
+{
+	uint16_t key_wide[MAX_CHARS], file_wide[MAX_CHARS];
+	char key_name[100];
+	struct ustr ku, fu;
+	struct object key = { sizeof(key), 0, PTR(&ku), 0x40, 0, 0 }, source = { sizeof(source), 0, PTR(&fu), 0x40, 0, 0 };
+
+	snprintf(key_name, sizeof(key_name), "\\REGISTRY\\A\\%s", name);
 	ku = name_of(key_wide, key_name);
-	fu = name_of(file_wide, path);
+	fu = file_name(file_wide, file);
 	*root = 0;
 	return CALL("NtLoadKeyEx", PTR(&key), PTR(&source), flags, 0, 0, access, PTR(root), 0);
 }
@@ -289,6 +319,100 @@ static void test_life(void)
 	check(count_keys(child) == 19, "the others are there");
 	release(child);
 	release(first);
+}
+
+static void copy_file(const char *from, const char *to, const char *end)
+{
+	char buf[4096];
+	size_t n;
+	FILE *in = fopen(path_of(from), "r"), *out = fopen(path_of(to), "w");
+
+	while (in && out && (n = fread(buf, 1, sizeof(buf), in)) > 0)
+		fwrite(buf, 1, n, out);
+	if (out)
+		fputs(end, out);
+	if (in)
+		fclose(in);
+	if (out)
+		fclose(out);
+}
+
+/* What the key has, and what must be in its file */
+static int is_complete(const char *key_name)
+{
+	const uint32_t number = 0x12345678;
+	char child[100];
+	uint64_t h, k;
+	int ok;
+
+	snprintf(child, sizeof(child), "%s\\Child", key_name);
+	open_key(0, child, &h);
+	ok = h && has_value(h, "big", 3, big, sizeof(big)) && has_value(h, "number", 4, &number, 4) &&
+	     count_keys(h) == 1 && open_key(h, "gone", &k) == NAME_NOT_FOUND;
+	release(h);
+	return ok;
+}
+
+/* NtLoadKey: as the profile service loads the hive of a user */
+static void test_named(void)
+{
+	static const char *const names[] = { "named.dat", "named.dat.gblog", "named.dat.gbnew",
+					     "crash.dat", "crash.dat.gblog", "crash.dat.gbnew" };
+	static const char top[] = "\\REGISTRY\\USER\\gb-named", other[] = "\\REGISTRY\\USER\\gb-other";
+	const uint32_t number = 0x12345678;
+	uint64_t root, child, k;
+	uint32_t i;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		unlink(path_of(names[i]));
+	check_status(load_named(top, "named.dat"), SUCCESS, "load a new hive that stays");
+	check_status(load_named(other, "named.dat"), SHARING_VIOLATION, "its file cannot be loaded twice");
+	root = create_key(0, top, 0);
+	check(size_of("named.dat.gblog") == LOG_HEADER_BYTES, "its log is empty");
+	child = create_key(root, "Child", 0);
+	check(!set_value(child, "big", 3, big, sizeof(big)) && !set_value(child, "number", 4, &number, 4),
+	      "set values");
+	release(create_key(child, "stays", 0));
+	release(create_key(child, "volatile", VOLATILE));
+	k = create_key(child, "gone", 0);
+	set_value(k, "x", 4, &number, 4);
+	CALL("NtDeleteKey", k);
+	release(k);
+	check(size_of("named.dat.gblog") > BIG_BYTES, "the changes are in the log");
+	/* As the disk looks when the machine stops now */
+	copy_file("named.dat", "crash.dat", "");
+	copy_file("named.dat.gblog", "crash.dat.gblog", "");
+
+	check_status(unload(top, 0), CANNOT_DELETE, "it stays loaded while keys are open");
+	release(child);
+	release(root);
+	check_status(unload(top, 0), SUCCESS, "unload it");
+	check_status(open_key(0, top, &k), NAME_NOT_FOUND, "the key is gone");
+	check(size_of("named.dat.gblog") < 0 && size_of("named.dat.gbnew") < 0, "nothing is left beside the file");
+	check(size_of("named.dat") > BIG_BYTES, "the file has the changes");
+	check_status(load_named(other, "named.dat"), SUCCESS, "load it under another name");
+	check(is_complete(other), "everything is there");
+	check_status(open_key(0, other, &k), SUCCESS, "open its root");
+	check_status(unload(other, FORCE_UNLOAD), SUCCESS, "force ends it with open keys");
+	check(CALL("NtFlushKey", k) != SUCCESS, "such a key is dead");
+	release(k);
+
+	check_status(load_named(other, "crash.dat"), SUCCESS, "load the copy from the crash, under another name");
+	check(is_complete(other), "its log has everything");
+	check_status(unload(other, 0), SUCCESS, "unload it");
+
+	/* Stopped while the file was written: the next version is complete, the file is not */
+	copy_file("named.dat", "crash.dat.gbnew", "GBSAVED1");
+	put_file("crash.dat", 5000);
+	check_status(load_named(other, "crash.dat"), SUCCESS, "load a file whose save was interrupted");
+	check(is_complete(other), "the save was finished");
+	check(size_of("crash.dat.gbnew") < 0, "and cleaned up");
+	check_status(unload(other, 0), SUCCESS, "unload it");
+	/* Stopped earlier: the next version is not complete, the file is still the old one */
+	put_file("crash.dat.gbnew", 5000);
+	check_status(load_named(other, "crash.dat"), SUCCESS, "load a file with an unfinished next version");
+	check(is_complete(other) && size_of("crash.dat.gbnew") < 0, "the old version counts");
+	check_status(unload(other, 0), SUCCESS, "unload it");
 }
 
 static uint64_t create_file(const char *file, uint32_t access)
@@ -452,6 +576,7 @@ int main(int argc, char **argv)
 		big[i] = (uint8_t)(i * 7 + i / 251);
 	test_new_files();
 	test_life();
+	test_named();
 	test_save();
 	printf("registry_files: %d passed, %d failed\n", passed, failed);
 	return failed != 0;

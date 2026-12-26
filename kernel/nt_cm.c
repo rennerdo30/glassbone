@@ -21,6 +21,7 @@
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -134,20 +135,31 @@
 #define STATUS_NOT_REGISTRY_FILE   ((NTSTATUS)0xC000015CL)
 
 /*
- * A hive of programs, not of the system (RegLoadAppKey). Only handles reach it, not its
- * name; its changes go into its own file, and it goes away with its last handle. The mount
- * and every key object have a reference.
+ * A hive loaded from a file after the boot. The mount and every key object have a reference.
+ *
+ * Those of users and the like (NtLoadKey) stay until somebody unloads them. Meanwhile their
+ * changes are in a log next to the file.
+ * Those of programs (RegLoadAppKey) are reached through handles only, not by name. They have no
+ * log and go away with the last handle.
  */
-struct gb_cm_app_hive {
+struct gb_cm_loaded {
 	refcount_t   refs;
-	atomic_t     keys;       /* key objects; the hive is unloaded without any */
+	atomic_t     keys;       /* key objects */
 	struct file *file;       /* also tells when the same file is loaded again */
+	char        *path;       /* of the file; NULL for an app hive */
+	bool         is_app;
 	bool         is_private; /* shared with nobody, not even in the same process */
 	bool         read_only;
+	bool         has_log;
 };
 
+/* Next to the file of a hive */
+#define GB_CM_LOG_SUFFIX  ".gblog" /* the changes since the file was written */
+#define GB_CM_NEXT_SUFFIX ".gbnew" /* the file's next version, until it is in place */
+static const char gb_cm_next_done[8] = { 'G', 'B', 'S', 'A', 'V', 'E', 'D', '1' }; /* its last bytes */
+
 struct gb_cm_mount {
-	struct gb_cm_app_hive *app; /* NULL for the system's own hives */
+	struct gb_cm_loaded *from; /* NULL for the hives of the boot */
 	WCHAR           path[GB_CM_MAX_PATH];
 	size_t          chars;
 	struct gb_hive *hive;
@@ -161,7 +173,7 @@ struct gb_cm_mount {
 struct gb_cm_key {
 	struct gb_hive *hive;    /* the mount's hive; NULL above the hives */
 	u32             cell;    /* the hive's copy, GB_HCELL_NIL when only the overlay has it */
-	struct gb_cm_app_hive *app; /* set when the hive is an app hive */
+	struct gb_cm_loaded *from; /* the mount's */
 	bool            is_volatile;
 	bool            is_link; /* opened/created as the symbolic link key itself */
 	size_t          chars;
@@ -330,7 +342,7 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 			memcpy(cur_in, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
 
 		key->hive = NULL;
-		key->app = NULL;
+		key->from = NULL;
 		key->cell = GB_HCELL_NIL;
 		key->is_volatile = false;
 		key->is_link = false;
@@ -418,7 +430,7 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 		memcpy(key->path, m->path, m->chars * sizeof(WCHAR));
 		out = m->chars;
 		key->hive = m->hive;
-		key->app = m->app;
+		key->from = m->from;
 		cell = m->hive->root;
 		pos = m->chars;
 		while (pos < cur_len) {
@@ -850,25 +862,25 @@ NTSTATUS gb_cm_notification_sd(u64 name, struct gb_se_captured_sd **out)
 
 /* ---- Key objects ---- */
 
-static void gb_cm_app_release(struct gb_cm_app_hive *app);
+static void gb_cm_loaded_release(struct gb_cm_loaded *from);
 
-/* Under gb_cm_lock: as long as it is held, the hive stays. */
-static void gb_cm_app_hold(struct gb_cm_app_hive *app)
+/* Under gb_cm_lock: as long as it is held, an app hive stays, and others need force to go. */
+static void gb_cm_loaded_hold(struct gb_cm_loaded *from)
 {
-	if (!app)
+	if (!from)
 		return;
-	refcount_inc(&app->refs);
-	atomic_inc(&app->keys);
+	refcount_inc(&from->refs);
+	atomic_inc(&from->keys);
 }
 
-/* The caller holds the key's app hive, if it is in one; the object takes that over. */
+/* The caller holds the key's loaded hive, if it is in one; the object takes that over. */
 static NTSTATUS gb_cm_new_key_object(const struct gb_cm_key *key, PVOID *out)
 {
 	PVOID body;
 	NTSTATUS st = gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key), &body);
 
 	if (st) {
-		gb_cm_app_release(key->app);
+		gb_cm_loaded_release(key->from);
 		return st;
 	}
 	memcpy(body, key, sizeof(*key));
@@ -1777,7 +1789,7 @@ static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_c
 /* Runs without gb_cm_lock: the last key of an app hive unloads it. */
 static void gb_cm_key_delete_proc(PVOID object)
 {
-	gb_cm_app_release(((struct gb_cm_key *)object)->app);
+	gb_cm_loaded_release(((struct gb_cm_key *)object)->from);
 }
 
 /* App hives have a place in the namespace, but nobody gets in by name. */
@@ -1805,7 +1817,7 @@ static NTSTATUS gb_cm_open_any_key(HANDLE root, const WCHAR *name, size_t chars,
 							     !!(attributes & GB_OBJ_OPENLINK),
 							     key));
 		if (!st)
-			gb_cm_app_hold(key->app);
+			gb_cm_loaded_hold(key->from);
 		up_read(&gb_cm_lock);
 		if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
 			gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "open",
@@ -1897,7 +1909,7 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 			}
 		}
 		if (!st)
-			gb_cm_app_hold(key->app);
+			gb_cm_loaded_hold(key->from);
 	}
 	up_write(&gb_cm_lock);
 	gb_uac_restore_if_active();
@@ -2113,15 +2125,17 @@ NTSTATUS gb_cm_delete_key(HANDLE h)
 				     NULL);
 }
 
-/* Every change is in the journal already; flushing checks the handle. */
-static NTSTATUS gb_cm_do_nothing(struct gb_cm_key *k, void *p)
+/* Every change is in a log already. */
+static NTSTATUS gb_cm_do_flush(struct gb_cm_key *key, void *arg)
 {
+	(void)arg;
+	gb_cmo_flush(key->path, key->chars);
 	return STATUS_SUCCESS;
 }
 
 NTSTATUS gb_cm_flush_key(HANDLE h)
 {
-	return gb_cm_with_key(h, false, gb_cm_do_nothing, NULL);
+	return gb_cm_with_key(h, false, gb_cm_do_flush, NULL);
 }
 
 /* ---- Writing registry files ---- */
@@ -2393,12 +2407,13 @@ static NTSTATUS gb_cm_write_new_hive(const WCHAR *path, size_t chars, struct fil
 	return st;
 }
 
-static void gb_cm_app_put(struct gb_cm_app_hive *app)
+static void gb_cm_loaded_put(struct gb_cm_loaded *from)
 {
-	if (!app || !refcount_dec_and_test(&app->refs))
+	if (!from || !refcount_dec_and_test(&from->refs))
 		return;
-	fput(app->file);
-	kfree(app);
+	fput(from->file);
+	kfree(from->path);
+	kfree(from);
 }
 
 /* Under gb_cm_lock (write): the hive at `index` goes away. */
@@ -2407,7 +2422,7 @@ static void gb_cm_remove_mount(u32 index)
 	struct gb_cm_mount *m = &gb_cm_mounts[index];
 
 	gb_hive_free(m->hive);
-	gb_cm_app_put(m->app);
+	gb_cm_loaded_put(m->from);
 	if (index + 1 < gb_cm_mount_count)
 		memmove(m, m + 1, (gb_cm_mount_count - index - 1) * sizeof(*m));
 	gb_cm_mount_count--;
@@ -2419,32 +2434,165 @@ static void gb_cm_unload_app_hive(u32 index)
 	struct gb_cm_mount *m = &gb_cm_mounts[index];
 	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
 
-	if (!m->app->read_only && gb_cmo_changed_below(m->path, m->chars) &&
+	if (!m->from->read_only && gb_cmo_changed_below(m->path, m->chars) &&
 	    (!root || gb_cm_resolve_opts(m->path, m->chars, true, root) ||
-	     gb_cm_save_tree(root, true, NULL, 0, m->app->file)))
+	     gb_cm_save_tree(root, true, NULL, 0, m->from->file)))
 		pr_warn("glassbone: changes of an app hive are lost\n");
 	kfree(root);
 	gb_cmo_forget(m->path, m->chars);
 	gb_cm_remove_mount(index);
 }
 
-/* A key object of an app hive is gone. */
-static void gb_cm_app_release(struct gb_cm_app_hive *app)
+/*
+ * Puts a hive's next version in the place of its file. That version is complete when it ends with
+ * the mark; if the machine stops while the file is written, the next load does this again.
+ */
+static int gb_cm_take_next(struct file *next, struct file *file)
+{
+	loff_t end = i_size_read(file_inode(next)) - (loff_t)sizeof(gb_cm_next_done), from, to = 0;
+	char mark[sizeof(gb_cm_next_done)];
+	int rc = 0;
+	u8 *buf;
+
+	from = end;
+	if (end <= 0 || kernel_read(next, mark, sizeof(mark), &from) != sizeof(mark) ||
+	    memcmp(mark, gb_cm_next_done, sizeof(mark)))
+		return -ENODATA;
+	buf = kvmalloc(SZ_64K, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	from = 0;
+	while (!rc && from < end) {
+		const ssize_t n = kernel_read(next, buf, min_t(loff_t, SZ_64K, end - from), &from);
+
+		if (n <= 0 || kernel_write(file, buf, n, &to) != n)
+			rc = -EIO;
+	}
+	kvfree(buf);
+	if (!rc)
+		rc = vfs_truncate(&file->f_path, end);
+	return rc ? rc : vfs_fsync(file, 0);
+}
+
+static char *gb_cm_beside(const struct gb_cm_loaded *from, const char *suffix)
+{
+	return kasprintf(GFP_KERNEL, "%s%s", from->path, suffix);
+}
+
+/* Before the file is read: ends a save that was interrupted. */
+static void gb_cm_end_save(const struct gb_cm_loaded *from)
+{
+	char *path = gb_cm_beside(from, GB_CM_NEXT_SUFFIX);
+	struct file *next = path ? filp_open(path, O_RDONLY | O_LARGEFILE, 0) : ERR_PTR(-ENOMEM);
+	int rc;
+
+	if (!IS_ERR(next)) {
+		rc = gb_cm_take_next(next, from->file);
+		filp_close(next, NULL);
+		if (!rc || rc == -ENODATA) /* taken over, or it never became complete */
+			gb_file_unlink(path);
+		else
+			pr_warn("glassbone: cannot finish saving a registry file (%d)\n", rc);
+	}
+	kfree(path);
+}
+
+/* Under gb_cm_lock (write): the hive's file gets all changes. */
+static int gb_cm_save_loaded(struct gb_cm_mount *m)
+{
+	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
+	char *path = gb_cm_beside(m->from, GB_CM_NEXT_SUFFIX);
+	struct file *next;
+	loff_t end;
+	int rc;
+
+	next = root && path ? filp_open(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, 0600) :
+			      ERR_PTR(-ENOMEM);
+	rc = PTR_ERR_OR_ZERO(next);
+	if (rc)
+		goto out;
+	if (gb_cm_resolve_opts(m->path, m->chars, true, root) ||
+	    gb_cm_save_tree(root, true, NULL, 0, next))
+		rc = -EIO;
+	if (!rc)
+		rc = vfs_fsync(next, 0);
+	end = i_size_read(file_inode(next));
+	if (!rc && kernel_write(next, gb_cm_next_done, sizeof(gb_cm_next_done), &end) !=
+		   sizeof(gb_cm_next_done))
+		rc = -EIO;
+	if (!rc)
+		rc = vfs_fsync(next, 0);
+	if (!rc)
+		rc = gb_cm_take_next(next, m->from->file);
+	filp_close(next, NULL);
+	if (!rc)
+		gb_file_unlink(path);
+out:
+	kfree(path);
+	kfree(root);
+	return rc;
+}
+
+/* Under gb_cm_lock (write). Without a log the changes stay, in the journal of the boot hives. */
+static void gb_cm_unload_named_hive(u32 index)
+{
+	struct gb_cm_mount *m = &gb_cm_mounts[index];
+	char *path;
+	int rc;
+
+	if (m->from->has_log) {
+		rc = gb_cmo_changed_below(m->path, m->chars) ? gb_cm_save_loaded(m) : 0;
+		gb_cmo_detach_log(m->path, m->chars);
+		gb_cmo_forget(m->path, m->chars);
+		path = gb_cm_beside(m->from, GB_CM_LOG_SUFFIX);
+		if (rc)
+			pr_warn("glassbone: cannot save a registry file (%d), its log stays\n", rc);
+		else if (path)
+			gb_file_unlink(path);
+		kfree(path);
+	}
+	gb_cm_remove_mount(index);
+}
+
+/* The new hive's log: what is in it already belongs to the hive. */
+static void gb_cm_start_log(struct gb_cm_mount *m)
+{
+	char *path = gb_cm_beside(m->from, GB_CM_LOG_SUFFIX);
+	struct file *log = path ? filp_open(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600) :
+				  ERR_PTR(-ENOMEM);
+	unsigned int replayed = 0;
+	int rc = PTR_ERR_OR_ZERO(log);
+
+	if (!rc) {
+		rc = gb_cmo_attach_log(m->path, m->chars, log, &replayed);
+		if (rc)
+			filp_close(log, NULL);
+	}
+	m->from->has_log = !rc;
+	if (rc)
+		pr_warn("glassbone: a registry file has no log (%d)\n", rc);
+	else if (replayed)
+		pr_info("glassbone: %u changes from the log of a registry file\n", replayed);
+	kfree(path);
+}
+
+/* A key object of a loaded hive is gone. */
+static void gb_cm_loaded_release(struct gb_cm_loaded *from)
 {
 	u32 i;
 
-	if (!app)
+	if (!from)
 		return;
-	if (atomic_dec_and_test(&app->keys)) {
+	if (atomic_dec_and_test(&from->keys) && from->is_app) {
 		down_write(&gb_cm_lock);
 		for (i = 0; i < gb_cm_mount_count; i++)
-			if (gb_cm_mounts[i].app == app)
+			if (gb_cm_mounts[i].from == from)
 				break;
-		if (i < gb_cm_mount_count && !atomic_read(&app->keys))
+		if (i < gb_cm_mount_count && !atomic_read(&from->keys))
 			gb_cm_unload_app_hive(i);
 		up_write(&gb_cm_lock);
 	}
-	gb_cm_app_put(app);
+	gb_cm_loaded_put(from);
 }
 
 /* NtSaveKeyEx; the checks come in the order of Windows. */
@@ -2922,11 +3070,15 @@ NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a)
 static NTSTATUS gb_cm_open_hive_file(const char *linux_path, const WCHAR *target, size_t chars,
 				     bool is_app, bool *read_only, struct file **out)
 {
+	/* Hives of the Windows image are loaded, but their changes go elsewhere. */
+	const bool image = !is_app && gb_file_in_image(linux_path);
 	struct file *f;
 	NTSTATUS st = STATUS_SUCCESS;
 
-	f = filp_open(linux_path, (is_app && !*read_only ? O_RDWR : O_RDONLY) | O_LARGEFILE, 0);
-	if (is_app && !*read_only && (f == ERR_PTR(-EACCES) || f == ERR_PTR(-EROFS))) {
+	f = filp_open(linux_path, (*read_only || image ? O_RDONLY : O_RDWR) | O_LARGEFILE, 0);
+	if (image && !IS_ERR(f) && i_size_read(file_inode(f)))
+		*read_only = true;
+	if (!*read_only && (f == ERR_PTR(-EACCES) || f == ERR_PTR(-EROFS))) {
 		*read_only = true;
 		f = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
 	}
@@ -2952,13 +3104,13 @@ static NTSTATUS gb_cm_open_hive_file(const char *linux_path, const WCHAR *target
 	return STATUS_SUCCESS;
 }
 
-/* Under gb_cm_lock (write). The app hive, if it becomes one, is held for the caller. */
+/* Under gb_cm_lock (write). An app hive is held for the caller. */
 static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *chars, u32 flags,
-				 struct gb_cm_app_hive **held)
+				 struct gb_cm_loaded **held)
 {
 	const bool is_app = flags & GB_REG_APP_HIVE, is_private = flags & GB_REG_PROCESS_PRIVATE;
 	bool read_only = flags & GB_REG_OPEN_READ_ONLY;
-	struct gb_cm_app_hive *app = NULL;
+	struct gb_cm_loaded *from;
 	struct gb_hive *h = NULL;
 	struct gb_cm_mount *m;
 	struct file *f = NULL;
@@ -2972,37 +3124,45 @@ static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *
 	st = gb_cm_open_hive_file(linux_path, target, *chars, is_app, &read_only, &f);
 	if (!NT_SUCCESS(st))
 		return st;
-	for (i = 0; is_app && i < gb_cm_mount_count; i++) {
+	for (i = 0; i < gb_cm_mount_count; i++) {
 		m = &gb_cm_mounts[i];
-		if (!m->app || file_inode(m->app->file) != file_inode(f))
+		if (!m->from || file_inode(m->from->file) != file_inode(f))
 			continue;
-		/* The file is loaded already: the same key again, under its first name */
+		/* The file is loaded already. An app hive: the same key, under its first name */
 		filp_close(f, NULL);
-		if (is_private || m->app->is_private)
+		if (!is_app || !m->from->is_app || is_private || m->from->is_private)
 			return STATUS_SHARING_VIOLATION;
 		memcpy(target, m->path, m->chars * sizeof(WCHAR));
 		*chars = m->chars;
-		gb_cm_app_hold(m->app);
-		*held = m->app;
+		gb_cm_loaded_hold(m->from);
+		*held = m->from;
 		return STATUS_SUCCESS;
 	}
 	if (gb_cm_mount_count >= GB_CM_MAX_MOUNTS) {
 		filp_close(f, NULL);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
-	rc = gb_hive_load_file(f, &h);
-	if (!rc && is_app) {
-		app = kzalloc(sizeof(*app), GFP_KERNEL);
-		if (!app) {
-			gb_hive_free(h);
-			rc = -ENOMEM;
-		}
-	}
-	if (rc || !is_app)
+	from = kzalloc(sizeof(*from), GFP_KERNEL);
+	if (from && !is_app)
+		from->path = kstrdup(linux_path, GFP_KERNEL);
+	if (!from || (!is_app && !from->path)) {
+		kfree(from);
 		filp_close(f, NULL);
-	if (rc)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	refcount_set(&from->refs, 1);
+	from->file = f;
+	from->is_app = is_app;
+	from->is_private = is_private;
+	from->read_only = read_only;
+	if (!is_app && !read_only)
+		gb_cm_end_save(from);
+	rc = gb_hive_load_file(f, &h);
+	if (rc) {
+		gb_cm_loaded_put(from);
 		return rc == -ENOMEM ? STATUS_INSUFFICIENT_RESOURCES :
 		       rc == -EINVAL ? STATUS_NOT_REGISTRY_FILE : STATUS_REGISTRY_IO_FAILED;
+	}
 	m = &gb_cm_mounts[gb_cm_mount_count++];
 	memset(m, 0, sizeof(*m));
 	m->chars = *chars;
@@ -3010,14 +3170,12 @@ static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *
 	m->hive = h;
 	m->control_set = GB_HCELL_NIL;
 	m->dynamic = true;
-	if (app) {
-		refcount_set(&app->refs, 1);
-		app->file = f;
-		app->is_private = is_private;
-		app->read_only = read_only;
-		m->app = app;
-		gb_cm_app_hold(app);
-		*held = app;
+	m->from = from;
+	if (is_app) {
+		gb_cm_loaded_hold(from);
+		*held = from;
+	} else if (!read_only) {
+		gb_cm_start_log(m);
 	}
 	return STATUS_SUCCESS;
 }
@@ -3030,7 +3188,7 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 fl
 	char *nt_file_utf8 = NULL, *linux_path = NULL;
 	OBJECT_ATTRIBUTES target_oa, file_oa;
 	size_t t_chars = 0, full_chars = 0, f_chars = 0, i;
-	struct gb_cm_app_hive *held = NULL;
+	struct gb_cm_loaded *held = NULL;
 	NTSTATUS st;
 
 	if (!target_oa_ptr || !file_oa_ptr || ((flags & GB_REG_APP_HIVE) && !out_root_ptr))
@@ -3084,7 +3242,7 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 fl
 		if (NT_SUCCESS(st))
 			st = gb_cm_put_handle(out_root_ptr, root_h);
 	}
-	gb_cm_app_release(held);
+	gb_cm_loaded_release(held);
 out:
 	if (iosb_ptr) {
 		IO_STATUS_BLOCK iosb = { .Pointer = NULL };
@@ -3178,17 +3336,17 @@ static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr, u32 flags)
 	for (i = 0; i < gb_cm_mount_count; i++) {
 		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars,
 			     target_full, full_chars)) {
-			struct gb_cm_app_hive *app = gb_cm_mounts[i].app;
+			struct gb_cm_loaded *from = gb_cm_mounts[i].from;
 
 			st = STATUS_SUCCESS;
-			if (!gb_cm_mounts[i].dynamic)
+			if (!from)
 				st = STATUS_ACCESS_DENIED;
-			else if (!app)
-				gb_cm_remove_mount((u32)i);
-			else if (atomic_read(&app->keys) && !(flags & GB_REG_FORCE_UNLOAD))
+			else if (atomic_read(&from->keys) && !(flags & GB_REG_FORCE_UNLOAD))
 				st = STATUS_CANNOT_DELETE;
-			else
+			else if (from->is_app)
 				gb_cm_unload_app_hive((u32)i);
+			else
+				gb_cm_unload_named_hive((u32)i);
 			break;
 		}
 	}
@@ -3634,7 +3792,7 @@ void gb_cm_exit(void)
 	down_write(&gb_cm_lock);
 	for (i = 0; i < gb_cm_mount_count; i++) {
 		gb_hive_free(gb_cm_mounts[i].hive);
-		gb_cm_app_put(gb_cm_mounts[i].app);
+		gb_cm_loaded_put(gb_cm_mounts[i].from);
 	}
 	gb_cm_mount_count = 0;
 	gb_cm_key_type = NULL;

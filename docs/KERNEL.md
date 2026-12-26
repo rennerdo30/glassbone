@@ -111,11 +111,17 @@ both ways.
   boot loader's NtSystemRoot), at load or, when its filesystem is not mounted yet, at the
   next open of `/dev/glassbone`; the installer sets it for a Windows directory with hives.
 - State: the configuration manager runs on the booted installation; a gbexec process
-  running from the same installation sends the machine keys' system calls to the kernel
-  (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
-  services.exe and the svchost groups run on it. gbexec still serves the user's own hive
-  (until the real profile service loads it with `NtLoadKey`) and the root certificates it
-  publishes from the Linux trust store.
+  running from the same installation sends the system calls for machine and user keys to the
+  kernel (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
+  services.exe and the svchost groups run on it. gbexec still serves the root certificates it
+  publishes from the Linux trust store, and the keys of the users that programs without a
+  Windows session run as.
+- Users' hives and others that are loaded later (`NtLoadKey`): the real profile service loads
+  them at logon. Until they are unloaded, their changes are in a log next to the file
+  (`NTUSER.DAT.gblog`). Unloading writes a complete new version beside the file
+  (`NTUSER.DAT.gbnew`), then puts it in place and removes both. When the machine stops in
+  between, the next load finishes the work. A hive with open keys is unloaded only by force.
+  Hives of the read-only Windows image have no log: their changes stay in the journal.
 - App hives (`RegLoadAppKey`): a file mounted under `\REGISTRY\A` for as long as somebody has
   a key of it open. Nobody opens it by name, a second load of the file returns the same key,
   and a missing file becomes a new hive. Its changes are not journaled; they go into the file
