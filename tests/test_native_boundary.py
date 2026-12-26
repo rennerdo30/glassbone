@@ -201,7 +201,9 @@ class Architecture(unittest.TestCase):
         self.assertNotRegex(nt, r'"Nt(?:Secure)?ConnectPort"\s*=>\s*nt_')
         loader = (EXEC / "main.rs").read_text(encoding="utf-8")
         self.assertTrue('ImportSymbol::Name("LdrInitializeThunk")' in loader)
-        self.assertTrue("bind_generated_driver(&lower_base, &raw, img)" in nt)
+        # The generated display driver is written into the program's own copy, never into a shared layout.
+        self.assertTrue("bind_generated_driver(&lower_base, &raw, own_copy)" in nt)
+        self.assertTrue("crate::d3dkmt::is_generated_driver(name)" in nt)
         self.assertTrue("kernel_registry::init(&root)?" in nt, "kernel_registry::init(&root)?")
         self.assertTrue("load_apiset_and_nls(peb)" in loader, "load_apiset_and_nls(peb)")
         self.assertTrue("req.hives_loaded != 5" in (EXEC / "runtime.rs").read_text(encoding="utf-8"), "req.hives_loaded != 5")
