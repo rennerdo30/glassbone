@@ -51,6 +51,7 @@
 #include "nt_iocp.h"
 #include "nt_ps.h"
 #include "nt_section.h"
+#include "nt_services.h"
 #include "driver_host.h"
 #include "win_fpu.h"
 
@@ -250,6 +251,7 @@ static PEPROCESS gb_w32_user_init_proc;
 bool gb_w32_current_user_wait_over(void);
 
 #define GB_W32_SSN_NT_USER_INITIALIZE 0x14a9U
+#define GB_W32_SSN_NT_USER_CREATE_SYSTEM_THREADS 0x13daU
 
 NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state,
 				     KPROCESSOR_MODE access_mode, ULONG attrs,
@@ -645,6 +647,23 @@ static void gb_w32_user_init_enter(PEPROCESS proc)
 	atomic_inc(&gb_w32_user_init_in_progress);
 }
 
+/* The csrss of a session, see gb_w32_wait_turn(). */
+static bool gb_w32_is_window_server(PEPROCESS process)
+{
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+
+	return attrs && READ_ONCE(attrs->window_server);
+}
+
+/* csrss lends win32k its system threads through this call. The first one is the input thread. */
+static void gb_w32_note_system_thread(PETHREAD thread)
+{
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(gb_ps_thread_process(thread));
+
+	if (attrs)
+		cmpxchg(&attrs->input_thread, NULL, thread);
+}
+
 static void gb_w32_user_init_leave(PEPROCESS proc, NTSTATUS st)
 {
 	if (proc && NT_SUCCESS(st)) {
@@ -652,6 +671,7 @@ static void gb_w32_user_init_leave(PEPROCESS proc, NTSTATUS st)
 
 		if (sid < BITS_PER_LONG)
 			set_bit(sid, &gb_w32_user_init_done_mask);
+		WRITE_ONCE(gb_ps_process_attrs(proc)->window_server, true);
 	}
 	if (atomic_dec_and_test(&gb_w32_user_init_in_progress))
 		WRITE_ONCE(gb_w32_user_init_proc, NULL);
@@ -1264,6 +1284,8 @@ static int gb_w32_worker_fn(void *arg)
 					gb_w32_user_init_enter(call_proc);
 				}
 				gb_w32_prefault_rw_args(frame->caller_mm, frame->args, frame->nargs);
+				if (frame->ssn == GB_W32_SSN_NT_USER_CREATE_SYSTEM_THREADS)
+					gb_w32_note_system_thread(frame->caller_ethread);
 				ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
 				if (is_user_init)
 					gb_w32_user_init_leave(call_proc, (NTSTATUS)(u32)ret);
@@ -1488,6 +1510,7 @@ struct gb_w32_exit {
 	struct mm_struct *mm;   /* the cleanup reads and writes the TEB */
 	bool process_dead;
 	bool done;              /* the thread's part */
+	bool session_ends;      /* a thread of a csrss that ends as a whole */
 };
 
 #define GB_W32_EXIT_STEP_MS     50U
@@ -1675,7 +1698,7 @@ static bool gb_w32_exit_finish(struct gb_w32_exit *x, PEPROCESS process, struct 
 	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	x->done = true;
 	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
-	window_left = gb_ps_has_window_threads(process);
+	window_left = gb_ps_window_threads(process) > 0;
 
 	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	list_for_each_entry(y, &gb_w32_exits, node) {
@@ -1693,6 +1716,55 @@ static bool gb_w32_exit_finish(struct gb_w32_exit *x, PEPROCESS process, struct 
 	return dead && !pending;
 }
 
+/* Whether another process of the session still has window data, or its clean-up still to come */
+static bool gb_w32_session_has_others(PEPROCESS server)
+{
+	const u32 session = gb_ps_process_session_id(server);
+	struct gb_w32_exit *y;
+	unsigned long flags;
+	PEPROCESS p, next;
+	bool found = false;
+
+	/* Linux may have removed a program already while its clean-up waits here. */
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	list_for_each_entry(y, &gb_w32_exits, node)
+		found |= y->process != server && gb_ps_process_session_id(y->process) == session;
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	if (found)
+		return true;
+	for (p = gb_ps_next_process(NULL); p; p = next) {
+		found = p != server && gb_ps_process_session_id(p) == session &&
+			READ_ONCE(*gb_w32_process_slot(p));
+		next = found ? NULL : gb_ps_next_process(p);
+		gb_ps_dereference(p);
+	}
+	return found;
+}
+
+/*
+ * When a program leaves something behind that is in use, a cursor for example, win32k gives it to
+ * the input thread of csrss and reads that thread's data for it. In Windows csrss outlives every
+ * other program of its session. When all of them are ended at once, the order is made here: csrss
+ * waits for the others, and its input thread also for the other threads of csrss.
+ */
+static void gb_w32_wait_turn(const struct gb_w32_exit *x)
+{
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(x->process);
+	const bool last = attrs && x->thread && READ_ONCE(attrs->input_thread) == x->thread;
+	u32 waited;
+
+	for (waited = 0; waited < 2U * GB_W32_EXIT_LIMIT_MS && !gb_ke_is_unloading();
+	     waited += GB_W32_EXIT_STEP_MS) {
+		if (!gb_w32_session_has_others(x->process) &&
+		    !(last && gb_ps_window_threads(x->process) > 1))
+			return;
+		wait_event_timeout(gb_w32_exit_wait, gb_ke_is_unloading(),
+				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
+	}
+	pr_warn("glassbone: csrss (%u) ended before the other programs of its session\n",
+		(u32)(uintptr_t)gb_ps_process_id(x->process));
+}
+
 static void gb_w32_exit_fn(struct work_struct *work)
 {
 	struct gb_w32_exit *x = container_of(work, struct gb_w32_exit, work), *y, *tmp;
@@ -1703,6 +1775,8 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		return;
 	if (x->thread) {
 		gb_w32_settle_thread(x->thread);
+		if (x->session_ends)
+			gb_w32_wait_turn(x);
 		if (READ_ONCE(*gb_w32_thread_slot(x->thread))) {
 			gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread,
 					    GB_W32_THREAD_EXIT);
@@ -1759,6 +1833,8 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 	}
 	x->process = process;
 	x->process_dead = process_dead;
+	x->session_ends = gb_w32_is_window_server(process) &&
+			  (process_dead || (READ_ONCE(current->signal->flags) & SIGNAL_GROUP_EXIT));
 	if (thread && gb_ps_reference(thread))
 		x->thread = thread;
 	if (mm) {
@@ -1776,10 +1852,12 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 /* The handles of a process are closed after win32k's cleanup, which still uses them. */
 void gb_w32_wait_process_exit(PEPROCESS process)
 {
+	/* csrss may first have to wait for the other programs of its session. */
+	const u32 limit = (gb_w32_is_window_server(process) ? 4U : 2U) * GB_W32_EXIT_LIMIT_MS;
 	u32 waited = 0;
 
 	while (READ_ONCE(*gb_w32_process_slot(process)) && !gb_ke_is_unloading() &&
-	       waited < 2U * GB_W32_EXIT_LIMIT_MS) {
+	       waited < limit) {
 		wait_event_timeout(gb_w32_exit_wait, !READ_ONCE(*gb_w32_process_slot(process)),
 				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
 		waited += GB_W32_EXIT_STEP_MS;
@@ -2075,7 +2153,7 @@ void gb_w32_teardown_current_process(void)
 	if (!gb_w32_ssdt[1].registered || !gb_ps_get_win32_callouts())
 		return;
 	thr = gb_ps_current_thread();
-	if (!thr || !proc)
+	if (!thr || !proc || gb_w32_is_window_server(proc))
 		return;
 
 	if (!mutex_trylock(&gb_w32_gui_conv_lock))
@@ -2085,7 +2163,7 @@ void gb_w32_teardown_current_process(void)
 		gb_ps_set_win32_thread(thr, NULL, READ_ONCE(*gb_w32_thread_slot(thr)));
 	}
 	/* Other threads may still have windows. The process ends after the last of them. */
-	if (!gb_ps_has_window_threads(proc) &&
+	if (!gb_ps_window_threads(proc) &&
 	    READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process))) {
 		(void)gb_w32_invoke_callout(0, proc, 0); /* ProcessCallout Exit */
 		WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
@@ -2397,6 +2475,8 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 			gb_w32_settle_pnp_before_user_init(call_proc);
 			gb_w32_user_init_enter(call_proc);
 		}
+		if (req->ssn == GB_W32_SSN_NT_USER_CREATE_SYSTEM_THREADS)
+			gb_w32_note_system_thread(gb_ps_current_thread());
 		req->ret = gb_win64_call_varargs_uac(fn, req->args, nargs);
 		if (is_user_init)
 			gb_w32_user_init_leave(call_proc, (NTSTATUS)(u32)req->ret);

@@ -2396,9 +2396,9 @@ void gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev)
 	}
 }
 
-bool gb_ps_has_window_threads(PEPROCESS process)
+int gb_ps_window_threads(PEPROCESS process)
 {
-	return atomic_read(&container_of((u8 *)process, struct gb_ps_object, body[0])->window_threads) > 0;
+	return atomic_read(&container_of((u8 *)process, struct gb_ps_object, body[0])->window_threads);
 }
 
 NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes)
