@@ -258,6 +258,130 @@ static uint64_t open_scratch(const char *dir, const char *leaf, uint32_t access,
 	return svc_call(svc_lookup("NtCreateFile"), args) == STATUS_SUCCESS ? h : 0;
 }
 
+#define OWNER_INFO       1U
+#define DACL_INFO        4U
+#define SE_DACL_PRESENT  0x0004U
+#define SE_PROTECTED     0x1000U /* takes nothing over from the parent folder */
+#define SD_ROOM          256U
+
+/* An owner and an access list with one entry, absolute, as CreateDirectory gets it */
+struct own_security {
+	struct { uint8_t revision, zero; uint16_t control; uint32_t pad; uint64_t owner, group, sacl, dacl; } sd;
+	struct { uint8_t revision, zero; uint16_t size, count, zero2; } acl;
+	struct { uint8_t type, flags; uint16_t size; uint32_t mask; uint8_t sid[12]; } ace;
+	uint8_t owner[12];
+};
+
+static void make_security(struct own_security *s, uint8_t rid, uint32_t mask)
+{
+	const uint8_t sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, rid }; /* S-1-5-rid */
+
+	memset(s, 0, sizeof(*s));
+	s->sd.revision = 1;
+	s->sd.control = SE_DACL_PRESENT | SE_PROTECTED;
+	s->sd.owner = (uintptr_t)s->owner;
+	s->sd.dacl = (uintptr_t)&s->acl;
+	s->acl.revision = 2;
+	s->acl.size = sizeof(s->acl) + sizeof(s->ace);
+	s->acl.count = 1;
+	s->ace.flags = 3; /* inherited by files and folders */
+	s->ace.size = sizeof(s->ace);
+	s->ace.mask = mask;
+	memcpy(s->ace.sid, sid, sizeof(sid));
+	memcpy(s->owner, sid, sizeof(sid));
+}
+
+static uint32_t open_secured(const char *path, uint32_t disposition, uint32_t options,
+			     const struct own_security *security, uint64_t *h)
+{
+	uint16_t wide[192];
+	struct ustr us;
+	struct obj_attr oa = { .length = sizeof(oa), .object_name = &us };
+	struct iosb io = { 0, 0 };
+	uint64_t args[11] = { (uintptr_t)h, FILE_ALL_ACCESS, (uintptr_t)&oa, (uintptr_t)&io };
+
+	*h = 0;
+	make_ustr(&us, wide, path);
+	oa.sd = security ? (uintptr_t)&security->sd : 0;
+	args[6] = 7; /* share everything */
+	args[7] = disposition;
+	args[8] = options | FILE_SYNCHRONOUS_IO_NONALERT;
+	return svc_call(svc_lookup("NtCreateFile"), args);
+}
+
+/* Whether a new handle finds this owner and access list, and the marks of a list of its own. */
+static int has_security(const char *path, uint32_t options, uint8_t rid, uint32_t mask)
+{
+	struct own_security want;
+	uint64_t h;
+	uint8_t sd[SD_ROOM] = { 0 };
+	uint32_t need = 0, owner, dacl, st;
+	uint16_t control;
+
+	if (open_secured(path, FILE_OPEN, options, NULL, &h) != STATUS_SUCCESS)
+		return 0;
+	{
+		uint64_t args[11] = { h, OWNER_INFO | DACL_INFO, (uintptr_t)sd, sizeof(sd),
+				      (uintptr_t)&need };
+
+		st = svc_call(svc_lookup("NtQuerySecurityObject"), args);
+	}
+	close_handle(h);
+	make_security(&want, rid, mask);
+	memcpy(&control, sd + 2, sizeof(control));
+	memcpy(&owner, sd + 4, sizeof(owner));
+	memcpy(&dacl, sd + 16, sizeof(dacl));
+	return st == STATUS_SUCCESS && need <= sizeof(sd) && owner && dacl &&
+	       owner + sizeof(want.owner) <= need && dacl + want.acl.size <= need &&
+	       (control & (SE_DACL_PRESENT | SE_PROTECTED)) == (SE_DACL_PRESENT | SE_PROTECTED) &&
+	       !memcmp(sd + owner, want.owner, sizeof(want.owner)) &&
+	       !memcmp(sd + dacl, &want.acl, sizeof(want.acl)) &&
+	       !memcmp(sd + dacl + sizeof(want.acl), &want.ace, sizeof(want.ace));
+}
+
+/* Security belongs to the file, not to the handle: Explorer refuses a Recycle Bin without it. */
+static void test_file_security(const char *dir)
+{
+	const uint32_t kinds[] = { FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE };
+	struct own_security security;
+	char path[160];
+	uint64_t h;
+
+	for (unsigned i = 0; i < 2; i++) {
+		snprintf(path, sizeof(path), "%s\\secured%u", dir, i);
+		make_security(&security, 18, FILE_ALL_ACCESS);
+		check(open_secured(path, FILE_CREATE, kinds[i], &security, &h) == STATUS_SUCCESS,
+		      "a file or folder with its own security is created");
+		close_handle(h);
+		check(has_security(path, kinds[i], 18, FILE_ALL_ACCESS),
+		      "a later handle finds the security given at creation");
+
+		make_security(&security, 19, 0x001200A9U /* read and execute */);
+		check(open_secured(path, FILE_OPEN, kinds[i], &security, &h) == STATUS_SUCCESS,
+		      "the file or folder opens again");
+		check(has_security(path, kinds[i], 18, FILE_ALL_ACCESS),
+		      "opening does not change the security");
+		{
+			uint64_t args[11] = { h, OWNER_INFO | DACL_INFO, (uintptr_t)&security.sd };
+
+			check(svc_call(svc_lookup("NtSetSecurityObject"), args) == STATUS_SUCCESS,
+			      "the security of a file is set");
+		}
+		close_handle(h);
+		check(has_security(path, kinds[i], 19, 0x001200A9U),
+		      "a later handle finds the security set last");
+
+		check(open_secured(path, FILE_OPEN, kinds[i] | FILE_DELETE_ON_CLOSE, NULL, &h) ==
+		      STATUS_SUCCESS, "it opens for deletion");
+		close_handle(h);
+		security.sd.revision = 9;
+		check(open_secured(path, FILE_CREATE, kinds[i], &security, &h) == 0xC0000059U,
+		      "an unknown descriptor revision is STATUS_REVISION_MISMATCH");
+		check(open_secured(path, FILE_OPEN, kinds[i], NULL, &h) == STATUS_OBJECT_NAME_NOT_FOUND,
+		      "and nothing is created");
+	}
+}
+
 #define COPY_SIZE    200000U /* more than one internal buffer */
 #define UNTOUCHED    0x5555U
 
@@ -1280,6 +1404,7 @@ int main(void)
 	}
 
 	test_copy_file_chunk(dir_nt);
+	test_file_security(dir_nt);
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);

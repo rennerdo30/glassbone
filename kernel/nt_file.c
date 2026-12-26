@@ -31,6 +31,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/pagemap.h>
 #include <linux/sizes.h>
+#include <linux/xattr.h>
 
 #include "nt_file.h"
 #include "nt_lock.h"
@@ -50,6 +51,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 				  u64 out_ptr, u32 out_len, HANDLE ev_h, u64 apc_ctx,
 				  u64 iosb_ptr);
 #include "nt_ob.h"
+#include "nt_se.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_iocp.h"
@@ -2512,6 +2514,97 @@ struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir)
 	return f->filp ? get_file(f->filp) : NULL;
 }
 
+/*
+ * ---- Security of files and folders ----
+ *
+ * NTFS keeps the descriptor with the file, so every later handle sees it. Linux has only an owner
+ * and mode bits; the descriptor goes into an extended attribute next to them, in the self-relative
+ * form. It moves with the file and is gone with it. The rights are not checked at open yet.
+ */
+#define GB_FILE_SD_XATTR "user.glassbone.sd"
+
+/* The Linux file of a File object that can carry a descriptor. */
+static struct file *gb_file_ref_secured(PVOID object)
+{
+	const struct gb_file *f = object;
+	struct file *filp;
+
+	if (!object || !gb_ob_is_object(object))
+		return NULL;
+	filp = gb_file_ref_object_filp(object, NULL);
+	if (!filp)
+		return NULL;
+	if (f->linux_path && !f->is_volume &&
+	    (S_ISREG(file_inode(filp)->i_mode) || S_ISDIR(file_inode(filp)->i_mode)))
+		return filp;
+	fput(filp);
+	return NULL;
+}
+
+NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len)
+{
+	struct file *filp = gb_file_ref_secured(object);
+	NTSTATUS st = STATUS_SUCCESS;
+	struct mnt_idmap *idmap;
+	struct dentry *dentry;
+	ssize_t len;
+	u8 *sd;
+
+	*out_sd = NULL;
+	*out_len = 0;
+	if (!filp)
+		return STATUS_SUCCESS;
+	idmap = mnt_idmap(filp->f_path.mnt);
+	dentry = file_dentry(filp);
+	do {
+		len = vfs_getxattr(idmap, dentry, GB_FILE_SD_XATTR, NULL, 0);
+		if (len <= 0)
+			break;
+		sd = kmalloc(len, GFP_KERNEL);
+		if (!sd) {
+			st = STATUS_NO_MEMORY;
+			break;
+		}
+		len = vfs_getxattr(idmap, dentry, GB_FILE_SD_XATTR, sd, len);
+		if (len > 0) {
+			*out_sd = sd;
+			*out_len = (u32)len;
+			break;
+		}
+		kfree(sd);
+	} while (len == -ERANGE); /* somebody stored a longer one in between */
+	fput(filp);
+	return st;
+}
+
+NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len)
+{
+	struct file *filp = gb_file_ref_secured(object);
+	int err;
+
+	if (!filp)
+		return STATUS_SUCCESS;
+	err = mnt_want_write_file(filp);
+	if (!err) {
+		err = vfs_setxattr(mnt_idmap(filp->f_path.mnt), file_dentry(filp),
+				   GB_FILE_SD_XATTR, sd, len, 0);
+		mnt_drop_write_file(filp);
+	}
+	fput(filp);
+	switch (err) {
+	case -ENOSPC:
+	case -EDQUOT:
+	case -E2BIG:
+	case -ERANGE:
+		return GB_STATUS_DISK_FULL;
+	case -ENOMEM:
+		return STATUS_NO_MEMORY;
+	default:
+		/* The read-only Windows image, FAT or the like: only this handle's object has it. */
+		return STATUS_SUCCESS;
+	}
+}
+
 struct gb_condrv_handle *gb_file_ref_condrv(HANDLE h, PVOID *out_obj)
 {
 	PVOID obj = NULL;
@@ -4467,6 +4560,21 @@ NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb)
 
 /* ---- NT File System Services ---- */
 
+/* A new file or folder gets the descriptor its creator gave. With a wrong one it goes again. */
+static NTSTATUS gb_file_set_creator_sd(HANDLE h, u64 oa_ptr)
+{
+	PVOID obj;
+	NTSTATUS st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, NULL);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_set_creator_sd(obj, oa_ptr);
+	if (!NT_SUCCESS(st))
+		((struct gb_file *)obj)->delete_on_close = true;
+	gb_ob_dereference(obj);
+	return st;
+}
+
 static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 {
 	u64 out_h_ptr = a[0];
@@ -4499,6 +4607,14 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		if (st != STATUS_NOT_IMPLEMENTED)
 			gb_file_write_iosb_user(iosb_ptr, st, 0);
 		return st;
+	}
+	if (is_create && info == GB_FILE_CREATED) {
+		st = gb_file_set_creator_sd(h, oa_ptr);
+		if (!NT_SUCCESS(st)) {
+			gb_ob_close_handle(h);
+			gb_file_write_iosb_user(iosb_ptr, st, 0);
+			return st;
+		}
 	}
 	hval = (u64)(uintptr_t)h;
 	device = !root_h && (!strcasecmp(nt_name, GB_AFD_ENDPOINT) ||

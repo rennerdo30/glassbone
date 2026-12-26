@@ -30,6 +30,14 @@ struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir);
 /* As above, using a File object whose reference the caller already holds. */
 struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir);
 
+/*
+ * The self-relative security descriptor stored with a file or folder, NULL when there is none or
+ * the object is something else. The caller frees it.
+ */
+NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len);
+/* Stores it. Does nothing for other objects and on file systems without a place for it. */
+NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len);
+
 /* Copies a File object's NT path into `out`; returns false if not a File object or unnamed. */
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap);
 

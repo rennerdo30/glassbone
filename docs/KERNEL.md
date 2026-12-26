@@ -284,7 +284,10 @@ both ways.
   `NtUnlockFile` (`nt_lock.c`; reads and writes respect the locks), `NtReadFileScatter` and
   `NtWriteFileGather`, and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
   `ZwQueryInformationFile` to the same kernel objects. `NtCreatePagingFile` (`nt_pagefile.c`)
-  makes the file and reports it, but Linux alone decides where pages go.
+  makes the file and reports it, but Linux alone decides where pages go. A file or folder
+  keeps its security descriptor in the extended attribute `user.glassbone.sd`, from its
+  creation or from `NtSetSecurityObject`. Descriptors are not inherited from the folder above
+  yet, opening a file does not check them, and files of the read-only image cannot store one.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
   `glassbone.ko` (with `NtCreateSection(SEC_IMAGE)` reading PE bytes via `NtReadFile` from

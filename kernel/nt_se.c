@@ -19,6 +19,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_se.h"
+#include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
@@ -7077,6 +7078,14 @@ static NTSTATUS gb_se_parse_user_sd_set(u64 sd_ptr, u32 sec_info,
 	return STATUS_SUCCESS;
 }
 
+/* A file's descriptor is stored with the file, any other object carries its own. */
+static NTSTATUS gb_se_load_sd(PVOID object, u8 **sd, u32 *len)
+{
+	const NTSTATUS st = gb_file_load_security(object, sd, len);
+
+	return NT_SUCCESS(st) && !*sd ? gb_ob_get_security_desc(object, sd, len) : st;
+}
+
 /* NtQuerySecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 {
@@ -7126,7 +7135,7 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 		deref = true;
 	}
 
-	st = gb_ob_get_security_desc(obj, &sd, &sd_len);
+	st = gb_se_load_sd(obj, &sd, &sd_len);
 	if (deref)
 		gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
@@ -7270,7 +7279,9 @@ static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *o
 	if (sacl_off)
 		memcpy(packed + sacl_off, sacl, sacl_len);
 
-	st = gb_ob_set_security_desc(object, packed, total);
+	st = gb_file_store_security(object, packed, total);
+	if (NT_SUCCESS(st))
+		st = gb_ob_set_security_desc(object, packed, total);
 	kfree(packed);
 	return st;
 }
@@ -7340,7 +7351,7 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		goto out_free;
 	}
 
-	st = gb_ob_get_security_desc(obj, &old_sd, &old_len);
+	st = gb_se_load_sd(obj, &old_sd, &old_len);
 	if (!NT_SUCCESS(st))
 		goto out_free;
 	if (!old_sd || old_len == 0 || !gb_se_parse_rel_sd(old_sd, old_len, &old_v)) {
