@@ -494,6 +494,19 @@ typedef struct _DRIVER_OBJECT {
 	void            *gb_private;
 } DRIVER_OBJECT, *PDRIVER_OBJECT;
 
+/* FAST_IO_DISPATCH up to the request that we send. A driver may offer a shorter table. */
+typedef BOOLEAN (NTAPI *PFAST_IO_DEVICE_CONTROL)(
+	PVOID FileObject, BOOLEAN Wait, PVOID InputBuffer, ULONG InputBufferLength,
+	PVOID OutputBuffer, ULONG OutputBufferLength, ULONG IoControlCode,
+	PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject
+);
+
+typedef struct _GB_FAST_IO_DISPATCH {
+	ULONG SizeOfFastIoDispatch;
+	PVOID FileRoutines[9]; /* FastIoCheckIfPossible to FastIoUnlockAllByKey */
+	PFAST_IO_DEVICE_CONTROL FastIoDeviceControl;
+} GB_FAST_IO_DISPATCH;
+
 /* Sanity checks on critical x64 NT 10.0 ABI offsets */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(DRIVER_EXTENSION, AddDevice) == 0x08, "DRIVER_EXTENSION.AddDevice offset");

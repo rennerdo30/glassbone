@@ -64,6 +64,7 @@ IMPORT NTSTATUS NTAPI ZwClose(HANDLE);
 #define HOLD_INPUT      0x0022204cU
 #define CANCEL_INPUT    0x00222050U
 #define DRAIN_INPUT     0x00222054U
+#define FAST_ECHO       0x0022205bU /* only on the fast path, with the caller's own buffers */
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xc00000b5L)
 #define INPUT           0x92b67201U
 #define OUTPUT          0x687ab036U
@@ -829,6 +830,30 @@ static void NTAPI unload(PDRIVER_OBJECT driver)
 		IoDeleteDevice(main_dev);
 }
 
+/* Answers one request and declines the others, which then come as IRPs. */
+static BOOLEAN NTAPI fast_control(PVOID file, BOOLEAN wait, PVOID in, ULONG in_len, PVOID out,
+				  ULONG out_len, ULONG code, PIO_STATUS_BLOCK iosb,
+				  PDEVICE_OBJECT device)
+{
+	if (code != FAST_ECHO)
+		return 0;
+	if (!file || !wait || device != main_dev || in_len != sizeof(uint64_t) ||
+	    out_len < sizeof(uint64_t)) {
+		iosb->Status = STATUS_INVALID_PARAMETER;
+		iosb->Information = 0;
+		return 1;
+	}
+	*(volatile uint64_t *)out = ~*(volatile uint64_t *)in;
+	iosb->Status = STATUS_SUCCESS;
+	iosb->Information = 1; /* not the length: nothing else may be written to the caller */
+	return 1;
+}
+
+static GB_FAST_IO_DISPATCH fast_table = {
+	.SizeOfFastIoDispatch = sizeof(GB_FAST_IO_DISPATCH),
+	.FastIoDeviceControl = fast_control,
+};
+
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
 	UNICODE_STRING path;
@@ -840,6 +865,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 	driver->MajorFunction[IRP_MJ_CLEANUP] = file_dispatch;
 	driver->MajorFunction[IRP_MJ_CLOSE] = file_dispatch;
 	driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = control_dispatch;
+	driver->FastIoDispatch = &fast_table;
 	RtlInitUnicodeString(&path, name);
 	st = IoCreateDevice(driver, 0, &path, 0x22, 0, 0, &main_dev);
 	if (!NT_SUCCESS(st))

@@ -90,6 +90,13 @@ depends on this, because programs end while it still writes to their memory.
   kernel into another driver call further out.
 - `samples/seh_drv` tests it with the code of Microsoft's compiler.
 
+### Device requests
+
+A device request goes to the driver's `FastIoDeviceControl` first, with the caller's own buffers.
+When the driver has none or declines, the request becomes an IRP. Some requests exist only on the
+fast path: lsass gives memory to protected processes through ksecdd's. `samples/driver_io` tests
+both ways.
+
 ### K5: the configuration manager
 
 - Hives are loaded the way the kernel loads them at boot: SYSTEM, SOFTWARE, SAM, SECURITY

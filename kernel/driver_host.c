@@ -4305,8 +4305,42 @@ void gb_host_release_files(struct gb_nt_process *opener)
 	}
 }
 
+#define GB_STATUS_DRIVER_INTERNAL_ERROR ((NTSTATUS)0xC0000183L)
+
+/*
+ * A device request goes to the driver's fast path first. It gets the caller's own buffers and
+ * may decline; then the request becomes an IRP. Some requests exist only here: lsass hands
+ * memory to protected processes through ksecdd's.
+ */
+static bool gb_host_fast_ioctl(struct gb_loaded_driver *drv, PDEVICE_OBJECT device, PVOID file,
+			       const struct gb_device_ioctl *req, PIO_STATUS_BLOCK iosb)
+{
+	const GB_FAST_IO_DISPATCH *table = drv->drv_obj->FastIoDispatch;
+	struct gb_driver_scope scope;
+	bool done;
+
+	if (!table || table->SizeOfFastIoDispatch < sizeof(*table) || !table->FastIoDeviceControl)
+		return false;
+	/* What the caller gets when an exception ends the call */
+	iosb->Status = GB_STATUS_DRIVER_INTERNAL_ERROR;
+	iosb->Information = 0;
+	{
+		const u64 args[] = {
+			(uintptr_t)file, 1 /* may wait */, req->in_ptr, req->in_len, req->out_ptr,
+			req->out_len, req->ioctl_code, (uintptr_t)iosb, (uintptr_t)device,
+		};
+
+		if (!gb_driver_callback_enter(&scope, (PVOID)table->FastIoDeviceControl))
+			return false;
+		done = (u8)gb_win64_call_varargs_uac((void *)table->FastIoDeviceControl,
+						     args, ARRAY_SIZE(args));
+		gb_driver_scope_leave(&scope);
+	}
+	return done;
+}
+
 int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,
-			 const void *in_buf, void *out_buf)
+			 const void *in_buf, void *out_buf, bool *direct)
 {
 	struct gb_nt_device *ndev;
 	struct gb_loaded_driver *drv;
@@ -4321,6 +4355,7 @@ int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *r
 	unsigned long flags;
 	NTSTATUS st;
 
+	*direct = false;
 	if (!opener)
 		return -EINVAL;
 	switch (irp_op) {
@@ -4375,6 +4410,23 @@ int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *r
 		if (!fobj) {
 			req->nt_status = STATUS_INVALID_HANDLE;
 			req->bytes_returned = 0;
+			goto release;
+		}
+	}
+
+	if (irp_op == GB_IRP_OP_IOCTL) {
+		IO_STATUS_BLOCK iosb;
+
+		mutex_unlock(&gb_host_lock);
+		*direct = gb_host_fast_ioctl(drv, ndev->dev_obj, fobj->fo, req, &iosb);
+		mutex_lock(&gb_host_lock);
+		if (*direct) {
+			if (gb_trace_nt)
+				pr_info("glassbone[trace]: fast request dev='%s' code=0x%x in=%u out=%u -> st=0x%08x info=%llu\n",
+					ndev->name, req->ioctl_code, req->in_len, req->out_len,
+					(u32)iosb.Status, (u64)iosb.Information);
+			req->nt_status = iosb.Status;
+			req->bytes_returned = (u32)iosb.Information;
 			goto release;
 		}
 	}

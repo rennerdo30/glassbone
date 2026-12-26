@@ -30,11 +30,14 @@
 #define HOLD_INPUT   0x0022204cU
 #define CANCEL_INPUT 0x00222050U
 #define DRAIN_INPUT  0x00222054U
+#define FAST_ECHO    0x0022205bU
 #define PEER_DEVICE  "\\Device\\GlassboneOwnerPeer"
 #define INVALID_HANDLE 0xc0000008U
 #define ACCESS_DENIED  0xc0000022U
 #define CANCELLED      0xc0000120U
+#define BAD_PARAMETER  0xc000000dU
 #define GUARD          0xa7
+#define ANSWER_GUARD   0x5a5a5a5a5a5a5a5aULL
 #define CHECK(expr) do { if (!(expr)) { \
 	fprintf(stderr, "FAIL host_io line=%d status=0x%08x bytes=%u errno=%d\n", \
 		__LINE__, (uint32_t)req.nt_status, req.bytes_returned, errno); \
@@ -160,7 +163,7 @@ int main(int argc, char **argv)
 	struct gb_device_ioctl req = { 0 };
 	unsigned char guarded[32], expected[32];
 	char reply[32] = { 0 };
-	uint64_t cookie = 0, mismatch;
+	uint64_t cookie = 0, mismatch, answer[2] = { 0, ANSWER_GUARD };
 	uint32_t id = 0, closed;
 	int fd, other = -1, copy, held = 0, rc = 1, result;
 
@@ -190,6 +193,12 @@ int main(int argc, char **argv)
 	CHECK(call(fd, &req, GB_IRP_OP_CREATE, 0, 0, NULL, NULL, 0) == 0 && !req.nt_status);
 	id = req.bytes_returned;
 	CHECK(id && id <= (UINT32_MAX >> GB_IRP_FILE_ID_SHIFT));
+	/* The driver's fast path reads and writes our own buffers. */
+	CHECK(!call(fd, &req, GB_IRP_OP_IOCTL, id, FAST_ECHO, &cookie, answer, sizeof(answer)));
+	CHECK(!req.nt_status && req.bytes_returned == 1);
+	CHECK(answer[0] == ~cookie && answer[1] == ANSWER_GUARD);
+	CHECK(!call(fd, &req, GB_IRP_OP_IOCTL, id, FAST_ECHO, NULL, answer, sizeof(answer)));
+	CHECK((uint32_t)req.nt_status == BAD_PARAMETER && !req.bytes_returned);
 	/* A fresh open by the very same task must not acquire the original ID. */
 	CHECK(!call(other, &req, GB_IRP_OP_IOCTL, id, RUN_IO, NULL, reply, sizeof(reply)));
 	CHECK((uint32_t)req.nt_status == INVALID_HANDLE && !req.bytes_returned);

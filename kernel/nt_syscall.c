@@ -434,6 +434,7 @@ static NTSTATUS sys_nt_device_ioctl(struct gb_nt_process *proc, const u64 *a)
 	struct gb_device_ioctl dreq;
 	void *in_buf = NULL;
 	void *out_buf = NULL;
+	bool direct;
 	int rc;
 
 	if (in_len > GLASSBONE_MAX_IOCTL_BUF || out_len > GLASSBONE_MAX_IOCTL_BUF)
@@ -455,7 +456,9 @@ static NTSTATUS sys_nt_device_ioctl(struct gb_nt_process *proc, const u64 *a)
 
 	dreq.ioctl_code = code;
 	dreq.in_len = in_len;
+	dreq.in_ptr = in_ptr;
 	dreq.out_len = out_len;
+	dreq.out_ptr = out_ptr;
 
 	if (in_len > 0) {
 		in_buf = kzalloc(in_len, GFP_KERNEL);
@@ -475,8 +478,8 @@ static NTSTATUS sys_nt_device_ioctl(struct gb_nt_process *proc, const u64 *a)
 		}
 	}
 
-	rc = gb_host_device_ioctl(proc, &dreq, in_buf, out_buf);
-	if (rc == 0 && out_buf && dreq.bytes_returned > 0) {
+	rc = gb_host_device_ioctl(proc, &dreq, in_buf, out_buf, &direct);
+	if (rc == 0 && out_buf && !direct && dreq.bytes_returned > 0) {
 		if (dreq.bytes_returned > dreq.out_len)
 			dreq.bytes_returned = dreq.out_len;
 		if (copy_to_user((void __user *)(uintptr_t)out_ptr, out_buf, dreq.bytes_returned))

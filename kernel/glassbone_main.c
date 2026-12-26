@@ -221,6 +221,7 @@ static long gb_ioctl_device(struct file *filp, unsigned long arg)
 	struct gb_device_ioctl req;
 	void *in_buf = NULL;
 	void *out_buf = NULL;
+	bool direct;
 	int rc;
 
 	if (!capable(CAP_SYS_ADMIN))
@@ -259,8 +260,8 @@ static long gb_ioctl_device(struct file *filp, unsigned long arg)
 		}
 	}
 
-	rc = gb_host_device_ioctl(filp->private_data, &req, in_buf, out_buf);
-	if (!rc && out_buf && req.bytes_returned > 0) {
+	rc = gb_host_device_ioctl(filp->private_data, &req, in_buf, out_buf, &direct);
+	if (!rc && out_buf && !direct && req.bytes_returned > 0) {
 		if (req.bytes_returned > req.out_len)
 			req.bytes_returned = req.out_len;
 		if (copy_to_user((void __user *)(uintptr_t)req.out_ptr,
