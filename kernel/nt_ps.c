@@ -2447,6 +2447,7 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 		if (port)
 			gb_ob_dereference(port);
 	}
+	gb_w32_wait_process_exit((PEPROCESS)obj->body);
 	if (READ_ONCE(obj->handle_table))
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	if (READ_ONCE(obj->has_job))
@@ -3143,8 +3144,13 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	/* A suspended callback can outlive its task on a shared descriptor.
 	 * Its pinned ETHREAD is the identity, including across TID reuse.
 	 */
-	if (thread)
-		gb_w32_thread_exit((PETHREAD)thread->body);
+	/* A helper forked by a program can be a thread of that program's process. When its own thread
+	 * group ends, the process does not: only the process object of this group says so.
+	 */
+	if (thread || proc)
+		gb_w32_thread_exit(thread ? (PETHREAD)thread->body : NULL,
+				   (PEPROCESS)(proc ? proc->body : thread->process->body),
+				   p->mm, proc != NULL);
 	while (victims) {
 		obj = victims;
 		victims = obj->reap_next;

@@ -811,8 +811,9 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			status = STATUS_USER_APC;
 			break;
 		}
-		if (mode == UserMode &&
-		    (fatal_signal_pending(current) || gb_w32_current_frame_aborted())) {
+		/* The end of a thread cuts user mode and alertable waits short, no others. */
+		if ((mode == UserMode && fatal_signal_pending(current)) ||
+		    ((mode == UserMode || alertable) && gb_w32_current_user_wait_over())) {
 			status = STATUS_USER_APC;
 			break;
 		}
@@ -907,8 +908,9 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 			status = STATUS_USER_APC;
 			break;
 		}
-		if (mode == UserMode &&
-		    (fatal_signal_pending(current) || gb_w32_current_frame_aborted())) {
+		/* The end of a thread cuts user mode and alertable waits short, no others. */
+		if ((mode == UserMode && fatal_signal_pending(current)) ||
+		    ((mode == UserMode || alertable) && gb_w32_current_user_wait_over())) {
 			status = STATUS_USER_APC;
 			break;
 		}

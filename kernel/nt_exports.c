@@ -14025,7 +14025,7 @@ static ULONG NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
 		return 0U;
 	if (thread == gb_ps_current_thread())
 		return ((current->flags & PF_EXITING) || fatal_signal_pending(current) ||
-			gb_w32_current_frame_aborted()) ? 1U : 0U;
+			gb_w32_current_thread_gone()) ? 1U : 0U;
 	return gb_ps_signaled(thread) ? 1U : 0U;
 }
 
@@ -24640,10 +24640,16 @@ static BOOLEAN gb_rtl_table_delete(PVOID table, struct list_head *head, ULONG *c
 	return 0;
 }
 
+/* A table of zeros is an empty one: win32k cleans up processes whose tables were never set up. */
+static bool gb_rtl_table_is_empty(const struct list_head *head)
+{
+	return !head->next || list_empty(head);
+}
+
 static PVOID gb_rtl_table_enum(struct list_head *head, struct gb_rtl_table_node **cursor,
 			       BOOLEAN restart)
 {
-	if (list_empty(head))
+	if (gb_rtl_table_is_empty(head))
 		return NULL;
 	if (restart || !*cursor) {
 		*cursor = list_first_entry(head, struct gb_rtl_table_node, list);
@@ -24661,7 +24667,7 @@ static PVOID gb_rtl_table_enum_nosplay(struct list_head *head, PVOID *restart_ke
 {
 	struct gb_rtl_table_node *cur;
 
-	if (!restart_key || list_empty(head))
+	if (!restart_key || gb_rtl_table_is_empty(head))
 		return NULL;
 	cur = (struct gb_rtl_table_node *)(*restart_key);
 	if (!cur) {
@@ -24683,6 +24689,8 @@ static PVOID gb_rtl_table_get_elem(struct list_head *head, ULONG idx)
 	struct gb_rtl_table_node *n;
 	ULONG i = 0;
 
+	if (gb_rtl_table_is_empty(head))
+		return NULL;
 	list_for_each_entry(n, head, list) {
 		if (i == idx)
 			return n->data;

@@ -166,7 +166,7 @@ static inline bool gb_iocp_kthread_stopping(void)
 {
 	return (current->flags & PF_KTHREAD) &&
 	       (kthread_should_stop() || gb_ke_is_unloading() ||
-		gb_w32_current_aborted());
+		gb_w32_current_user_wait_over());
 }
 
 /* ---- Object Manager Delete Procedures ---- */

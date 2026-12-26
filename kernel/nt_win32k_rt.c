@@ -242,7 +242,7 @@ static PEPROCESS gb_w32_user_init_owner[BITS_PER_LONG];
 static atomic_t gb_w32_user_init_in_progress = ATOMIC_INIT(0);
 static PEPROCESS gb_w32_user_init_proc;
 
-bool gb_w32_current_frame_aborted(void);
+bool gb_w32_current_user_wait_over(void);
 
 #define GB_W32_SSN_NT_USER_INITIALIZE 0x14a9U
 
@@ -399,7 +399,7 @@ static void gb_w32_wait_session_winsta(PEPROCESS proc)
 	while (time_before(jiffies, deadline)) {
 		bool ws_up;
 
-		if (fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+		if (fatal_signal_pending(current) || gb_w32_current_user_wait_over() ||
 		    gb_ke_is_unloading())
 			break;
 		ws_up = gb_w32_ob_exists(&ws_us, gb_ex_window_station_type);
@@ -413,7 +413,7 @@ static void gb_w32_wait_session_winsta(PEPROCESS proc)
 				break;
 		}
 		wait_event_interruptible_timeout(gb_w32_winsta_wq,
-			fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+			fatal_signal_pending(current) || gb_w32_current_user_wait_over() ||
 			gb_ke_is_unloading() ||
 			(sid < BITS_PER_LONG && test_bit(sid, &gb_w32_desktop_ready_mask)),
 			msecs_to_jiffies(25));
@@ -710,7 +710,7 @@ static NTSTATUS gb_w32_wait_session_init(PEPROCESS proc, bool is_user_init)
 
 	deadline = jiffies + msecs_to_jiffies(8000);
 	while (time_before(jiffies, deadline)) {
-		if (fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+		if (fatal_signal_pending(current) || gb_w32_current_user_wait_over() ||
 		    gb_ke_is_unloading())
 			return STATUS_PROCESS_IS_TERMINATING;
 		need_inprog = atomic_read(&gb_w32_user_init_in_progress) > 0 &&
@@ -722,7 +722,7 @@ static NTSTATUS gb_w32_wait_session_init(PEPROCESS proc, bool is_user_init)
 				    READ_ONCE(gb_w32_user_init_owner[sid]) == proc))))
 			break;
 		wait_event_interruptible_timeout(gb_w32_user_init_wq,
-			fatal_signal_pending(current) || gb_w32_current_frame_aborted() ||
+			fatal_signal_pending(current) || gb_w32_current_user_wait_over() ||
 			gb_ke_is_unloading() ||
 			((atomic_read(&gb_w32_user_init_in_progress) == 0 ||
 			  READ_ONCE(gb_w32_user_init_proc) == proc) &&
@@ -804,7 +804,10 @@ struct gb_w32_frame {
 	u64 cb_out_buf_ptr;
 	u32 cb_out_len;
 	NTSTATUS cb_status;
-	bool aborted;
+	bool aborted;     /* the driver stack is thrown away */
+	bool terminating; /* the caller's thread is gone: its user waits end, its callbacks never return */
+	bool in_callback; /* the driver waits for the caller's user mode code */
+	bool exit_call;   /* win32k's cleanup of a thread or process that is gone */
 	bool mm_used;
 	struct completion caller_wait;
 	struct completion worker_resume;
@@ -826,7 +829,7 @@ static LIST_HEAD(gb_w32_all_workers);
 static LIST_HEAD(gb_w32_idle_workers);
 static DEFINE_SPINLOCK(gb_w32_suspended_lock);
 static LIST_HEAD(gb_w32_suspended_frames);
-static LIST_HEAD(gb_w32_exiting_frames);
+static DECLARE_WAIT_QUEUE_HEAD(gb_w32_exit_wait);
 static atomic64_t gb_w32_next_token = ATOMIC64_INIT(1);
 static atomic_t gb_w32_worker_seq = ATOMIC_INIT(0);
 static atomic_t gb_w32_live_frames = ATOMIC_INIT(0);
@@ -906,6 +909,22 @@ bool gb_w32_current_frame_aborted(void)
 	struct gb_w32_frame *f = gb_w32_active_current();
 
 	return f && READ_ONCE(f->aborted);
+}
+
+/* The thread behind this call is gone, or its cleanup is what runs here. */
+bool gb_w32_current_thread_gone(void)
+{
+	struct gb_w32_frame *f = gb_w32_active_current();
+
+	return f && (READ_ONCE(f->aborted) || READ_ONCE(f->terminating) || f->exit_call);
+}
+
+/* User mode waits of this call are over. Locks and kernel mode waits go on. */
+bool gb_w32_current_user_wait_over(void)
+{
+	struct gb_w32_frame *f = gb_w32_active_current();
+
+	return f && (READ_ONCE(f->aborted) || READ_ONCE(f->terminating));
 }
 
 bool gb_w32_current_aborted(void)
@@ -1215,9 +1234,16 @@ static int gb_w32_worker_fn(void *arg)
 		frame->mm_used = true;
 
 		st = READ_ONCE(frame->aborted) ? STATUS_PROCESS_IS_TERMINATING :
+			frame->exit_call ? STATUS_SUCCESS :
 			gb_w32_ensure_gui_thread(frame->ssn == GB_W32_SSN_NT_USER_INITIALIZE);
 		if (!NT_SUCCESS(st)) {
 			ret = (u64)(u32)st;
+		} else if (frame->exit_call) {
+			gb_w32_pin_teb_peb(frame->caller_ethread,
+					   gb_ps_thread_process(frame->caller_ethread), &env);
+			ret = (u32)gb_w32_invoke_callout(frame->ssn,
+							 (PVOID)(uintptr_t)frame->args[0],
+							 (u32)frame->args[1]);
 		} else {
 			PEPROCESS call_proc = gb_ps_thread_process(frame->caller_ethread);
 			bool is_user_init = (frame->ssn == GB_W32_SSN_NT_USER_INITIALIZE);
@@ -1256,6 +1282,7 @@ static int gb_w32_worker_fn(void *arg)
 		gb_ps_clear_kthread_alias(current);
 unregister:
 		gb_w32_unregister_active(current);
+		wake_up_all(&gb_w32_exit_wait);
 done:
 		frame->ret = ret;
 		frame->cb_state = GB_W32_STATUS_DONE;
@@ -1363,21 +1390,6 @@ static void gb_w32_cancel_detached(struct list_head *frames)
 	}
 }
 
-static void gb_w32_drain_exiting(struct work_struct *work)
-{
-	for (;;) {
-		LIST_HEAD(frames);
-
-		spin_lock_irq(&gb_w32_suspended_lock);
-		list_splice_init(&gb_w32_exiting_frames, &frames);
-		spin_unlock_irq(&gb_w32_suspended_lock);
-		if (list_empty(&frames))
-			break;
-		gb_w32_cancel_detached(&frames);
-	}
-}
-
-static DECLARE_WORK(gb_w32_exit_work, gb_w32_drain_exiting);
 static void gb_w32_rewake_aborted_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(gb_w32_rewake_work, gb_w32_rewake_aborted_fn);
 
@@ -1426,53 +1438,365 @@ static void gb_w32_rewake_aborted_fn(struct work_struct *work)
 	}
 }
 
-void gb_w32_thread_exit(PETHREAD thread)
+/* Gives a worker a call to run. The frame can be found by its thread from here on. */
+static bool gb_w32_frame_submit(struct gb_w32_worker *w, struct gb_w32_frame *frame)
+{
+	frame->worker_task = w->task;
+	if (!gb_w32_register_active(w->task, frame))
+		return false;
+	WRITE_ONCE(w->active_frame, frame);
+	complete(&w->wake);
+	return true;
+}
+
+static void gb_w32_worker_release(struct gb_w32_worker *w)
+{
+	mutex_lock(&gb_w32_pool_lock);
+	if (!READ_ONCE(w->stopping))
+		list_add(&w->idle_node, &gb_w32_idle_workers);
+	mutex_unlock(&gb_w32_pool_lock);
+}
+
+/* The caller is being killed. Its driver call goes on without it, see struct gb_w32_exit. */
+static void gb_w32_leave_frame(struct gb_w32_frame *frame)
+{
+	WRITE_ONCE(frame->terminating, true);
+	smp_mb(); /* before the worker looks again */
+	wake_up_process(frame->worker_task);
+	gb_w32_frame_put(frame);
+}
+
+/*
+ * Windows never takes a thread out of the middle of a driver call. When a thread ends:
+ *   1. Its user mode waits end with STATUS_USER_APC, and the driver returns by itself. Locks and
+ *      kernel mode waits are never cut short, so win32k's structures stay whole.
+ *   2. A callback into its user mode code does not return. The kernel stack stays as it is,
+ *      because win32k's lists of locked windows live on it.
+ *   3. win32k cleans the thread up, and after the last thread the process.
+ *   4. Only then the stack is used again, and the handles of the process are closed.
+ */
+struct gb_w32_exit {
+	struct list_head node;
+	struct work_struct work;
+	PETHREAD thread;        /* NULL when the last task of the process was no NT thread */
+	PEPROCESS process;
+	struct mm_struct *mm;   /* the cleanup reads and writes the TEB */
+	bool process_dead;
+	bool done;              /* the thread's part */
+};
+
+#define GB_W32_EXIT_STEP_MS     50U
+#define GB_W32_EXIT_PATIENCE_MS 10000U /* then a call that does not return is thrown away */
+#define GB_W32_EXIT_LIMIT_MS    15000U
+#define GB_W32_CALLOUT_PROCESS  0U
+#define GB_W32_CALLOUT_THREAD   1U
+#define GB_W32_THREAD_EXIT      1U
+#define GB_W32_PROCESS_EXIT     0U
+
+static LIST_HEAD(gb_w32_exits);
+static DEFINE_SPINLOCK(gb_w32_exit_lock);
+static struct workqueue_struct *gb_w32_exit_queue;
+
+static PVOID *gb_w32_thread_slot(PETHREAD thread)
+{
+	return (PVOID *)gb_ps_field(thread, gb_ps_layout.kthread_win32_thread);
+}
+
+static PVOID *gb_w32_process_slot(PEPROCESS process)
+{
+	return (PVOID *)gb_ps_field(process, gb_ps_layout.eprocess_win32_process);
+}
+
+/* Calls of the thread in flight. Those that wait in a callback are parked, not running. */
+static bool gb_w32_thread_has_calls(PETHREAD thread, bool running_only)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks) && !found; i++) {
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+
+		found = READ_ONCE(gb_w32_active_tasks[i]) && f && f->caller_ethread == thread &&
+			!f->exit_call && !(running_only && READ_ONCE(f->in_callback));
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	return found;
+}
+
+/* Tells the thread's calls that it is gone. With abort, throws their driver stacks away. */
+static bool gb_w32_end_calls(PETHREAD thread, bool abort, bool parked_only)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+		struct task_struct *wt = READ_ONCE(gb_w32_active_tasks[i]);
+
+		if (!wt || !f || f->caller_ethread != thread || f->exit_call ||
+		    (parked_only && !READ_ONCE(f->in_callback)))
+			continue;
+		found = true;
+		WRITE_ONCE(f->terminating, true);
+		if (abort) {
+			WRITE_ONCE(f->aborted, true);
+			smp_wmb(); /* before the worker resumes */
+			complete(&f->worker_resume);
+		}
+		wake_up_process(wt);
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	if (found && abort)
+		gb_w32_wake_aborted_frame(NULL);
+	return found;
+}
+
+/* Step 1: until every call of the thread has returned or is parked */
+static void gb_w32_settle_thread(PETHREAD thread)
+{
+	u32 waited = 0;
+
+	while (gb_w32_thread_has_calls(thread, true) && !gb_ke_is_unloading() &&
+	       waited < GB_W32_EXIT_LIMIT_MS) {
+		bool abort = waited >= GB_W32_EXIT_PATIENCE_MS;
+
+		if (waited == GB_W32_EXIT_PATIENCE_MS)
+			pr_warn("glassbone: a window call of the ended thread %u does not return\n",
+				(u32)(uintptr_t)gb_ps_thread_id(thread));
+		/* Again and again: a wake-up right before the worker sleeps is lost. */
+		gb_w32_end_calls(thread, abort, false);
+		wait_event_timeout(gb_w32_exit_wait, !gb_w32_thread_has_calls(thread, true),
+				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
+		waited += GB_W32_EXIT_STEP_MS;
+	}
+}
+
+/* Step 4: win32k has let go of everything on the parked stacks */
+static void gb_w32_release_parked(PETHREAD thread)
 {
 	struct gb_w32_frame *f, *tmp;
 	unsigned long flags;
-	bool found = false, woke_active = false;
-	int i;
+	LIST_HEAD(gone);
+	u32 waited;
 
-	/*
-	 * Always abort active frames BEFORE scanning gb_w32_suspended_frames:
-	 * pairs with gb_w32_publish_frame() checking frame->aborted under
-	 * gb_w32_suspended_lock so a concurrent publish cannot slip past us.
-	 */
-	spin_lock_irqsave(&gb_w32_active_lock, flags);
-	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
-		struct gb_w32_frame *af = READ_ONCE(gb_w32_active_frames[i]);
-		struct task_struct *wt = READ_ONCE(gb_w32_active_tasks[i]);
+	for (waited = 0; gb_w32_thread_has_calls(thread, false) && waited < GB_W32_EXIT_LIMIT_MS;
+	     waited += GB_W32_EXIT_STEP_MS) {
+		gb_w32_end_calls(thread, true, false);
+		wait_event_timeout(gb_w32_exit_wait, !gb_w32_thread_has_calls(thread, false),
+				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
+	}
+	/* The reference of the caller that never came back */
+	spin_lock_irqsave(&gb_w32_suspended_lock, flags);
+	list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node)
+		if (f->caller_ethread == thread)
+			list_move(&f->susp_node, &gone);
+	spin_unlock_irqrestore(&gb_w32_suspended_lock, flags);
+	list_for_each_entry_safe(f, tmp, &gone, susp_node) {
+		list_del_init(&f->susp_node);
+		gb_w32_frame_put(f);
+	}
+}
 
-		if (af && wt && af->caller_ethread == thread) {
-			WRITE_ONCE(af->aborted, true);
-			smp_wmb();
-			complete(&af->worker_resume);
-			woke_active = true;
-			wake_up_process(wt);
+/* Step 3: a callout of win32k in the name of a thread that is gone */
+static void gb_w32_exit_callout(PETHREAD thread, struct mm_struct *mm, u32 callout, PVOID object,
+				u32 flags)
+{
+	struct gb_w32_worker *w;
+	struct gb_w32_frame *frame;
+
+	if (!thread || !mm || gb_ke_is_unloading() || !gb_w32_ssdt[1].registered ||
+	    !gb_ps_get_win32_callouts())
+		return;
+	frame = kzalloc(sizeof(*frame), GFP_KERNEL);
+	w = frame ? gb_w32_worker_acquire() : NULL;
+	if (!w || !gb_ps_reference(thread)) {
+		if (w)
+			gb_w32_worker_release(w);
+		kfree(frame);
+		return;
+	}
+	INIT_LIST_HEAD(&frame->susp_node);
+	refcount_set(&frame->refs, 2); /* this one and the worker's */
+	frame->exit_call = true;
+	frame->ssn = callout;
+	frame->args[0] = (u64)(uintptr_t)object;
+	frame->args[1] = flags;
+	mmget(mm);
+	atomic_inc(&gb_w32_live_frames);
+	frame->caller_mm = mm;
+	frame->caller_ethread = thread;
+	init_completion(&frame->caller_wait);
+	init_completion(&frame->worker_resume);
+	init_completion(&frame->worker_done);
+	if (gb_w32_frame_submit(w, frame)) {
+		while (!wait_for_completion_timeout(&frame->worker_done,
+						    msecs_to_jiffies(GB_W32_EXIT_LIMIT_MS)))
+			pr_warn_ratelimited("glassbone: win32k's cleanup (%u) of thread %u is still running\n",
+					    callout, (u32)(uintptr_t)gb_ps_thread_id(thread));
+		if (!NT_SUCCESS((NTSTATUS)(u32)frame->ret) || unlikely(gb_trace_session))
+			pr_info("glassbone: win32k's cleanup (%u) of thread %u -> 0x%08x\n", callout,
+				(u32)(uintptr_t)gb_ps_thread_id(thread), (u32)frame->ret);
+	} else {
+		gb_w32_worker_release(w);
+		gb_w32_frame_put(frame);
+	}
+	gb_w32_frame_put(frame);
+}
+
+static void gb_w32_exit_free(struct gb_w32_exit *x)
+{
+	if (x->mm)
+		mmput(x->mm);
+	if (x->thread)
+		gb_ps_dereference(x->thread);
+	gb_ps_dereference(x->process);
+	kfree(x);
+}
+
+/*
+ * Marks the thread's part of x as done. When no other thread of the process is still ending, moves
+ * the finished exits to the list and says whether the process is gone, too. While it lives, one
+ * exit stays: the last task of a process need not be an NT thread, but the callout needs one.
+ */
+static bool gb_w32_exit_finish(struct gb_w32_exit *x, struct list_head *finished)
+{
+	bool dead = false, pending = false;
+	struct gb_w32_exit *y, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	x->done = true;
+	list_for_each_entry(y, &gb_w32_exits, node) {
+		if (y->process == x->process) {
+			dead |= y->process_dead;
+			pending |= !y->done;
 		}
 	}
-	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	if (!pending)
+		list_for_each_entry_safe(y, tmp, &gb_w32_exits, node)
+			if (y->process == x->process && (dead || y != x))
+				list_move_tail(&y->node, finished);
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	return dead && !pending;
+}
 
-	spin_lock_irqsave(&gb_w32_suspended_lock, flags);
-	list_for_each_entry_safe(f, tmp, &gb_w32_suspended_frames, susp_node) {
-		if (f->caller_ethread != thread && !READ_ONCE(f->aborted))
-			continue;
-		WRITE_ONCE(f->aborted, true);
-		complete(&f->worker_resume);
-		list_move(&f->susp_node, &gb_w32_exiting_frames);
-		found = true;
-	}
-	if (found || !list_empty(&gb_w32_exiting_frames)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-		queue_work(system_dfl_wq, &gb_w32_exit_work);
-#else
-		queue_work(system_unbound_wq, &gb_w32_exit_work);
-#endif
-	}
-	spin_unlock_irqrestore(&gb_w32_suspended_lock, flags);
+static void gb_w32_exit_fn(struct work_struct *work)
+{
+	struct gb_w32_exit *x = container_of(work, struct gb_w32_exit, work), *y, *tmp;
+	PEPROCESS process = x->process;
+	LIST_HEAD(finished);
 
-	if (woke_active)
-		gb_w32_wake_aborted_frame(NULL);
+	if (x->thread) {
+		gb_w32_settle_thread(x->thread);
+		if (READ_ONCE(*gb_w32_thread_slot(x->thread))) {
+			gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread,
+					    GB_W32_THREAD_EXIT);
+			WRITE_ONCE(*gb_w32_thread_slot(x->thread), NULL);
+		}
+		gb_w32_release_parked(x->thread);
+	}
+	if (gb_w32_exit_finish(x, &finished)) {
+		PETHREAD thread = NULL;
+		struct mm_struct *mm = NULL;
+
+		list_for_each_entry(y, &finished, node) {
+			thread = y->thread ? y->thread : thread;
+			mm = y->mm ? y->mm : mm;
+		}
+		if (READ_ONCE(*gb_w32_process_slot(process)))
+			gb_w32_exit_callout(thread, mm, GB_W32_CALLOUT_PROCESS, process,
+					    GB_W32_PROCESS_EXIT);
+		WRITE_ONCE(*gb_w32_process_slot(process), NULL);
+		wake_up_all(&gb_w32_exit_wait);
+	}
+	list_for_each_entry_safe(y, tmp, &finished, node) {
+		list_del(&y->node);
+		gb_w32_exit_free(y);
+	}
+}
+
+/*
+ * Called for every NT thread that ends, and for the last task of a process, from do_exit() before
+ * the task gives up its memory (Linux 6.16 and later). Must not sleep.
+ */
+void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm, bool process_dead)
+{
+	struct gb_w32_exit *x;
+	unsigned long flags;
+	bool found;
+
+	found = thread && gb_w32_end_calls(thread, false, false);
+	if (unlikely(gb_trace_session))
+		pr_info("glassbone[session]: thread %u (task %d of %d) of process %u ended: window thread %d, calls %d, process %s\n",
+			thread ? (u32)(uintptr_t)gb_ps_thread_id(thread) : 0U,
+			task_pid_nr(current), task_tgid_nr(current),
+			process ? (u32)(uintptr_t)gb_ps_process_id(process) : 0U,
+			thread && READ_ONCE(*gb_w32_thread_slot(thread)), found,
+			process_dead ? "gone" : "lives");
+	if (!process || (!found && !READ_ONCE(*gb_w32_process_slot(process))))
+		return;
+	x = kzalloc(sizeof(*x), GFP_ATOMIC);
+	if (!x || !gb_ps_reference(process)) {
+		pr_warn_once("glassbone: win32k cannot clean up an ended thread\n");
+		kfree(x);
+		return;
+	}
+	x->process = process;
+	x->process_dead = process_dead;
+	if (thread && gb_ps_reference(thread))
+		x->thread = thread;
+	if (mm) {
+		mmget(mm);
+		x->mm = mm;
+	}
+	INIT_WORK(&x->work, gb_w32_exit_fn);
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	list_add_tail(&x->node, &gb_w32_exits);
+	if (gb_w32_exit_queue)
+		queue_work(gb_w32_exit_queue, &x->work);
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+}
+
+/* The handles of a process are closed after win32k's cleanup, which still uses them. */
+void gb_w32_wait_process_exit(PEPROCESS process)
+{
+	u32 waited = 0;
+
+	while (READ_ONCE(*gb_w32_process_slot(process)) && !gb_ke_is_unloading() &&
+	       waited < 2U * GB_W32_EXIT_LIMIT_MS) {
+		wait_event_timeout(gb_w32_exit_wait, !READ_ONCE(*gb_w32_process_slot(process)),
+				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
+		waited += GB_W32_EXIT_STEP_MS;
+	}
+}
+
+static int gb_w32_exits_init(void)
+{
+	gb_w32_exit_queue = alloc_workqueue("gb_w32_exit", WQ_UNBOUND, 0);
+	return gb_w32_exit_queue ? 0 : -ENOMEM;
+}
+
+/* The module goes away: every driver stack has been thrown away, so the exits end quickly. */
+static void gb_w32_exits_shutdown(void)
+{
+	struct workqueue_struct *queue;
+	struct gb_w32_exit *x, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	queue = gb_w32_exit_queue;
+	gb_w32_exit_queue = NULL;
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	if (queue)
+		destroy_workqueue(queue);
+	list_for_each_entry_safe(x, tmp, &gb_w32_exits, node) {
+		list_del(&x->node);
+		gb_w32_exit_free(x);
+	}
 }
 
 static bool gb_w32_frame_matches(const struct gb_w32_frame *f, pid_t tgid,
@@ -1526,13 +1850,6 @@ static void gb_w32_abort_frames_for_tgid(pid_t tgid, bool all)
 			WRITE_ONCE(f->aborted, true);
 			complete(&f->worker_resume);
 			list_move(&f->susp_node, &victims);
-		}
-	}
-	list_for_each_entry(f, &gb_w32_exiting_frames, susp_node) {
-		if (gb_w32_frame_matches(f, tgid, proc, all)) {
-			WRITE_ONCE(f->aborted, true);
-			complete(&f->worker_resume);
-			woke_active = true;
 		}
 	}
 	spin_unlock_irq(&gb_w32_suspended_lock);
@@ -1632,6 +1949,7 @@ static int gb_w32_frame_stats_get(char *buf, const struct kernel_param *kp)
 		u32 api;
 	} snap[16];
 	struct gb_w32_frame *f;
+	struct gb_w32_exit *x;
 	unsigned long flags;
 	u32 susp = 0, exiting = 0, active = 0, snap_cnt = 0;
 	int i, len;
@@ -1640,9 +1958,11 @@ static int gb_w32_frame_stats_get(char *buf, const struct kernel_param *kp)
 	spin_lock_irqsave(&gb_w32_suspended_lock, flags);
 	list_for_each_entry(f, &gb_w32_suspended_frames, susp_node)
 		susp++;
-	list_for_each_entry(f, &gb_w32_exiting_frames, susp_node)
-		exiting++;
 	spin_unlock_irqrestore(&gb_w32_suspended_lock, flags);
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	list_for_each_entry(x, &gb_w32_exits, node)
+		exiting += !x->done;
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
 
 	spin_lock_irqsave(&gb_w32_active_lock, flags);
 	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
@@ -1687,7 +2007,7 @@ void gb_w32_workers_shutdown(void)
 
 	gb_w32_abort_frames_for_tgid(0, true);
 	cancel_delayed_work_sync(&gb_w32_rewake_work);
-	flush_work(&gb_w32_exit_work);
+	gb_w32_exits_shutdown();
 
 	mutex_lock(&gb_w32_pool_lock);
 	list_splice_init(&gb_w32_all_workers, &workers);
@@ -1759,77 +2079,10 @@ void gb_w32_teardown_current_process(void)
 	mutex_unlock(&gb_w32_gui_conv_lock);
 }
 
-static void gb_w32_drain_aborted_frame(struct gb_w32_frame *frame)
-{
-	struct gb_w32_frame *sf, *stmp;
-	unsigned long flags;
-	bool queued_susp = false;
-	int i, tries;
-
-	/*
-	 * Abort sibling active frames FIRST (setting aborted=true before
-	 * scanning gb_w32_suspended_frames) so a concurrent gb_w32_publish_frame()
-	 * either sees aborted=true or is captured below and never orphans caller_mm.
-	 */
-	spin_lock_irqsave(&gb_w32_active_lock, flags);
-	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
-		struct gb_w32_frame *af = READ_ONCE(gb_w32_active_frames[i]);
-		struct task_struct *wt = READ_ONCE(gb_w32_active_tasks[i]);
-
-		if (af && wt && af->caller_tgid == frame->caller_tgid &&
-		    af->caller_mm == frame->caller_mm) {
-			WRITE_ONCE(af->aborted, true);
-			smp_wmb();
-			complete(&af->worker_resume);
-			wake_up_process(wt);
-		}
-	}
-	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
-
-	spin_lock_irqsave(&gb_w32_suspended_lock, flags);
-	list_for_each_entry_safe(sf, stmp, &gb_w32_suspended_frames, susp_node) {
-		if ((sf->caller_tgid == frame->caller_tgid &&
-		     sf->caller_mm == frame->caller_mm) ||
-		    READ_ONCE(sf->aborted)) {
-			WRITE_ONCE(sf->aborted, true);
-			smp_wmb();
-			list_move(&sf->susp_node, &gb_w32_exiting_frames);
-			complete(&sf->worker_resume);
-			queued_susp = true;
-		}
-	}
-	if (queued_susp || !list_empty(&gb_w32_exiting_frames)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-		queue_work(system_dfl_wq, &gb_w32_exit_work);
-#else
-		queue_work(system_unbound_wq, &gb_w32_exit_work);
-#endif
-	}
-	spin_unlock_irqrestore(&gb_w32_suspended_lock, flags);
-
-	for (tries = 0; tries < 20; tries++) {
-		gb_w32_wake_aborted_frame(frame);
-		if (wait_for_completion_timeout(&frame->worker_done, msecs_to_jiffies(100)))
-			break;
-	}
-	if (!completion_done(&frame->worker_done)) {
-		pr_warn_ratelimited("glassbone: GUI worker still draining pid=%d worker=%d ssn=%#x state=%u cb=%u api=%u cnt=%u\n",
-				    frame->caller_tgid,
-				    frame->worker_task ? task_pid_vnr(frame->worker_task) : 0,
-				    frame->ssn,
-				    frame->worker_task ? task_state_index(frame->worker_task) : 0U,
-				    READ_ONCE(frame->cb_state),
-				    READ_ONCE(frame->cb_api_num),
-				    READ_ONCE(frame->cb_count));
-		gb_w32_schedule_rewake();
-	}
-	gb_w32_frame_put(frame);
-}
-
 /* A child exit notification is not cancellation. Use a killable wait so a
- * normal SIGCHLD cannot strand a live Windows syscall. Caller notifications
- * count callbacks as well as final results, so only worker_done can prove
- * that an interrupted worker has dropped the borrowed address space.
+ * normal SIGCHLD cannot strand a live Windows syscall. The worker holds its
+ * own references to the address space and the thread, so a killed caller
+ * leaves at once.
  */
 static int gb_w32_await_request(struct gb_w32_frame *frame)
 {
@@ -1847,7 +2100,7 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 	if (ready >= 0)
 		return 0;
 
-	gb_w32_drain_aborted_frame(frame);
+	gb_w32_leave_frame(frame);
 	return -EINTR;
 }
 
@@ -2074,7 +2327,6 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		refcount_set(&frame->refs, 2); /* caller + worker */
 		frame->token = (u64)atomic64_inc_return(&gb_w32_next_token);
 		frame->caller_tgid = task_tgid_vnr(current);
-		frame->worker_task = w->task;
 		mmget(current->mm);
 		atomic_inc(&gb_w32_live_frames);
 		frame->caller_mm = current->mm;
@@ -2089,8 +2341,13 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 		init_completion(&frame->worker_resume);
 		init_completion(&frame->worker_done);
 
-		WRITE_ONCE(w->active_frame, frame);
-		complete(&w->wake);
+		if (!gb_w32_frame_submit(w, frame)) {
+			gb_w32_worker_release(w);
+			gb_w32_frame_put(frame);
+			gb_w32_frame_put(frame);
+			req->ret = (u64)(u32)STATUS_INSUFFICIENT_RESOURCES;
+			return 0;
+		}
 
 		if (gb_w32_await_request(frame))
 			return -EINTR;
@@ -2101,7 +2358,7 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 			req->cb_api_num = frame->cb_api_num;
 			req->cb_in_len = frame->cb_in_len;
 			if (!gb_w32_publish_frame(frame)) {
-				gb_w32_drain_aborted_frame(frame);
+				gb_w32_leave_frame(frame);
 				return -EINTR;
 			}
 			return 0;
@@ -2190,6 +2447,7 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 		frame->cb_buf_cap = req->cb_buf_cap;
 	}
 	frame->cb_state = GB_W32_STATUS_DONE;
+	WRITE_ONCE(frame->in_callback, false);
 	complete(&frame->worker_resume);
 	if (gb_w32_await_request(frame))
 		return -EINTR;
@@ -2200,7 +2458,7 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 		req->cb_api_num = frame->cb_api_num;
 		req->cb_in_len = frame->cb_in_len;
 		if (!gb_w32_publish_frame(frame)) {
-			gb_w32_drain_aborted_frame(frame);
+			gb_w32_leave_frame(frame);
 			return -EINTR;
 		}
 		return 0;
@@ -2352,9 +2610,16 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 	/* Stop borrowing the address space while the caller runs. */
 	frame->mm_used = false;
 	kthread_unuse_mm(frame->caller_mm);
+	WRITE_ONCE(frame->in_callback, true);
 	complete(&frame->caller_wait);
+	wake_up_all(&gb_w32_exit_wait);
 
-	wait_for_completion(&frame->worker_resume);
+	/* When the thread ends in its callback, this stack stays parked here until win32k has
+	 * cleaned the thread up (struct gb_w32_exit).
+	 */
+	do
+		wait_for_completion(&frame->worker_resume);
+	while (READ_ONCE(frame->in_callback) && !READ_ONCE(frame->aborted));
 	if (READ_ONCE(frame->aborted)) {
 		/* A dead caller can never supply the output required by the driver.
 		 * Unwind without re-borrowing the dying mm.
@@ -4360,6 +4625,8 @@ int gb_win32k_exports_init(void)
 	    gb_create_w32_type(n_core, &gb_ex_core_messaging_type) ||
 	    gb_create_w32_type(n_act, &gb_ex_activation_type) ||
 	    gb_create_w32_type(n_raw, &gb_ex_raw_input_manager_type))
+		return -ENOMEM;
+	if (gb_w32_exits_init())
 		return -ENOMEM;
 	gb_w32_die_nb_registered = register_die_notifier(&gb_w32_die_nb) == 0;
 #ifdef GB_TEST_GUARD_UNWIND
