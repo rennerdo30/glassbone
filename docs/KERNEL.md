@@ -315,6 +315,11 @@ Service, for example, ends at once when it is not protected.
   keeps its security descriptor in the extended attribute `user.glassbone.sd`, from its
   creation or from `NtSetSecurityObject`. Descriptors are not inherited from the folder above
   yet, opening a file does not check them, and files of the read-only image cannot store one.
+  Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
+  and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
+  resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount
+  points and symbolic links is refused, because following them is not implemented; a reparse point
+  in the middle of a path is not looked at.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
   `glassbone.ko` (with `NtCreateSection(SEC_IMAGE)` reading PE bytes via `NtReadFile` from

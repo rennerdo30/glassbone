@@ -995,6 +995,233 @@ out:
 	free(back);
 }
 
+#define FSCTL_SET_REPARSE_POINT    0x900A4U
+#define FSCTL_DELETE_REPARSE_POINT 0x900ACU
+#define FILE_OPEN_REPARSE_POINT    0x00200000U
+#define TAG_ALIAS                  0x8000001BU /* an app execution alias */
+#define TAG_FOREIGN                0x00001234U /* no tag of Microsoft: has a GUID */
+#define TAG_NOT_HANDLED            0xC0000279U
+#define TAG_DATA_INVALID           0xC0000278U
+#define TAG_MISMATCH               0xC0000277U
+#define TAG_INVALID                0xC0000276U
+#define NOT_A_REPARSE_POINT        0xC0000275U
+#define DIRECTORY_NOT_EMPTY        0xC0000101U
+#define BUFFER_TOO_SMALL           0xC0000023U
+#define ACCESS_DENIED              0xC0000022U
+#define READ_DATA                  0x100001U
+#define WRITE_DATA                 0x100002U
+#define WRITE_ATTRIBUTES           0x100100U
+
+struct reparse {
+	uint32_t tag;
+	uint16_t length, reserved;
+	uint8_t data[64];
+};
+
+/* The status, and with it what the status block says. */
+static uint32_t open_reparse(const char *path, uint32_t access, uint32_t disposition, uint32_t options, uint64_t *h,
+			     uint64_t *info)
+{
+	uint16_t wide[512];
+	struct ustr name;
+	struct obj_attr oa = { .length = sizeof(oa), .object_name = &name, .attributes = 0x40 };
+	struct iosb io = { 0 };
+	uint32_t st;
+
+	*h = 0;
+	make_ustr(&name, wide, path);
+	{
+		const uint64_t args[11] = { (uint64_t)(uintptr_t)h, access, (uint64_t)(uintptr_t)&oa,
+					    (uint64_t)(uintptr_t)&io, 0, 0x80, 7, disposition,
+					    options | FILE_SYNCHRONOUS_IO_NONALERT, 0, 0 };
+
+		st = svc_call(svc_lookup("NtCreateFile"), args);
+	}
+	if (info)
+		*info = io.info;
+	return st;
+}
+
+static uint32_t reparse_request(uint64_t h, uint32_t code, const struct reparse *in, uint32_t in_len, void *out,
+				uint32_t out_len, uint64_t *info)
+{
+	struct iosb io = { 0x5555, 0x5555 };
+	const uint64_t args[11] = { h, 0, 0, 0, (uint64_t)(uintptr_t)&io, code, (uint64_t)(uintptr_t)in, in_len,
+				    (uint64_t)(uintptr_t)out, out_len };
+	uint32_t st = svc_call(svc_lookup("NtFsControlFile"), args);
+
+	if (info)
+		*info = io.info;
+	return st;
+}
+
+/* Opens the file itself for one request. */
+static uint32_t reparse_on(const char *path, uint32_t access, uint32_t code, uint32_t tag, uint16_t length,
+			   uint32_t in_len)
+{
+	struct reparse r = { .tag = tag, .length = length };
+	uint32_t st;
+	uint64_t h;
+	size_t i;
+
+	for (i = 0; i < sizeof(r.data); i++)
+		r.data[i] = (uint8_t)(i + 1);
+	st = open_reparse(path, access, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &h, NULL);
+	if (st)
+		return st;
+	st = reparse_request(h, code, &r, in_len, NULL, 0, NULL);
+	close_handle(h);
+	return st;
+}
+
+static uint32_t get_reparse(const char *path, uint32_t room, struct reparse *out, uint64_t *info)
+{
+	uint32_t st;
+	uint64_t h;
+
+	memset(out, 0xEE, sizeof(*out));
+	st = open_reparse(path, 0x100080, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &h, NULL);
+	if (st)
+		return st;
+	st = reparse_request(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, room, info);
+	close_handle(h);
+	return st;
+}
+
+/* Attributes and tag by name, from the handle and in the list of its folder */
+static int shows(const char *folder, const char *leaf, uint32_t attributes, uint32_t tag)
+{
+	uint16_t wide[512], pattern[64];
+	struct ustr name, wanted;
+	struct obj_attr oa = { .length = sizeof(oa), .object_name = &name, .attributes = 0x40 };
+	struct { uint64_t times[4]; uint32_t attributes, pad; } basic = { 0 };
+	struct { uint32_t attributes, tag; } at = { 0 };
+	struct { uint64_t id, times[4], sizes[2]; uint32_t attributes, tag, links, access; } stat = { 0 };
+	union {
+		uint8_t raw[1024];
+		struct { uint32_t next, index; uint64_t times[4], eof, alloc; uint32_t attributes, chars, ea; } e;
+	} list = { 0 };
+	struct iosb io;
+	char path[512];
+	uint64_t h;
+	int ok;
+
+	snprintf(path, sizeof(path), "%s\\%s", folder, leaf);
+	make_ustr(&name, wide, path);
+	{
+		const uint64_t args[11] = { (uint64_t)(uintptr_t)&oa, (uint64_t)(uintptr_t)&basic };
+
+		ok = svc_call(svc_lookup("NtQueryAttributesFile"), args) == STATUS_SUCCESS &&
+		     basic.attributes == attributes;
+	}
+	open_reparse(path, 0x100080, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &h, NULL);
+	{
+		const uint64_t tags[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&at, sizeof(at), 35 };
+		const uint64_t stats[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&stat, sizeof(stat), 68 };
+
+		svc_call(svc_lookup("NtQueryInformationFile"), tags);
+		svc_call(svc_lookup("NtQueryInformationFile"), stats);
+	}
+	close_handle(h);
+	ok &= at.attributes == attributes && at.tag == tag && stat.attributes == attributes && stat.tag == tag;
+	open_reparse(folder, 0x100001, FILE_OPEN, FILE_DIRECTORY_FILE, &h, NULL);
+	make_ustr(&wanted, pattern, leaf);
+	{
+		const uint64_t args[11] = { h, 0, 0, 0, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&list, sizeof(list), 2,
+					    1, (uint64_t)(uintptr_t)&wanted, 1 };
+
+		svc_call(svc_lookup("NtQueryDirectoryFile"), args);
+	}
+	close_handle(h);
+	ok &= list.e.attributes == attributes && list.e.ea == tag;
+	if (!ok)
+		printf("  %s: by name %x, handle %x/%x, %x/%x, listed %x/%x\n", leaf, basic.attributes, at.attributes, at.tag,
+		       stat.attributes, stat.tag, list.e.attributes, list.e.ea);
+	return ok;
+}
+
+/* Everything as measured on Windows 11 (NTFS). */
+static void test_reparse_points(const char *dir)
+{
+	static const uint32_t dispositions[] = { FILE_OPEN, FILE_OPEN_IF, FILE_OVERWRITE_IF, 4, FILE_SUPERSEDE, FILE_CREATE };
+	char folder[256], alias[300], full[300], used[300], inside[320];
+	struct reparse got;
+	uint64_t h, info;
+	size_t i;
+
+	snprintf(folder, sizeof(folder), "%s\\reparse", dir);
+	snprintf(alias, sizeof(alias), "%s\\alias.exe", folder);
+	snprintf(full, sizeof(full), "%s\\full.txt", folder);
+	snprintf(used, sizeof(used), "%s\\used", folder);
+	snprintf(inside, sizeof(inside), "%s\\inside.txt", used);
+	check(!open_reparse(folder, 0x100001, FILE_CREATE, FILE_DIRECTORY_FILE, &h, NULL), "a folder for reparse points");
+	close_handle(h);
+	open_reparse(alias, WRITE_DATA, FILE_CREATE, 0, &h, NULL);
+	close_handle(h);
+
+	check(get_reparse(alias, sizeof(got), &got, &info) == NOT_A_REPARSE_POINT && info == 0x5555, "a plain file is none");
+	check(reparse_on(alias, WRITE_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_ALIAS, 0, 8) == NOT_A_REPARSE_POINT,
+	      "nothing to remove");
+	check(reparse_on(alias, READ_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 24) == ACCESS_DENIED,
+	      "setting needs write access");
+	check(reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 7) == TAG_DATA_INVALID &&
+	      reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 23) == TAG_DATA_INVALID &&
+	      reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 25) == TAG_DATA_INVALID,
+	      "the lengths must agree");
+	check(reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, 0, 16, 24) == TAG_INVALID &&
+	      reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, 1, 16, 24) == TAG_INVALID, "reserved tags");
+	check(!reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 0, 8), "an alias without data");
+	check(!reparse_on(alias, WRITE_ATTRIBUTES, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 24), "new data for the same tag");
+	check(shows(folder, "alias.exe", 0x420, TAG_ALIAS), "attributes and tag of an alias");
+	for (i = 0; i < sizeof(dispositions) / sizeof(dispositions[0]); i++) {
+		check(open_reparse(alias, READ_DATA, dispositions[i], 0, &h, &info) == TAG_NOT_HANDLED && info == TAG_ALIAS,
+		      "nobody handles the tag: not opened, and the status block has the tag");
+		if (h)
+			close_handle(h);
+	}
+	check(!get_reparse(alias, sizeof(got), &got, &info) && info == 24 && got.tag == TAG_ALIAS && got.length == 16 &&
+	      got.data[0] == 1 && got.data[15] == 16 && got.data[16] == 0xEE, "the data comes back");
+	check(!get_reparse(alias, 24, &got, &info) && info == 24, "also into a buffer that just fits");
+	check(get_reparse(alias, 23, &got, &info) == BUFFER_TOO_SMALL && info == 0x5555 && got.tag == 0xEEEEEEEEU &&
+	      get_reparse(alias, 7, &got, &info) == BUFFER_TOO_SMALL, "but not into a smaller one");
+	check(reparse_on(alias, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_FOREIGN, 16, 40) == TAG_MISMATCH &&
+	      reparse_on(alias, WRITE_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_FOREIGN, 0, 24) == TAG_MISMATCH,
+	      "it has another tag");
+	check(reparse_on(alias, WRITE_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_ALIAS, 4, 12) == TAG_DATA_INVALID &&
+	      reparse_on(alias, WRITE_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_ALIAS, 0, 7) == TAG_DATA_INVALID &&
+	      reparse_on(alias, READ_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_ALIAS, 0, 8) == ACCESS_DENIED,
+	      "removing takes the header only, and write access");
+	check(!reparse_on(alias, WRITE_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_ALIAS, 0, 8), "remove it");
+	check(!open_reparse(alias, READ_DATA, FILE_OPEN, 0, &h, &info) && info == 1, "a plain file again");
+	close_handle(h);
+
+	open_reparse(full, WRITE_DATA, FILE_CREATE, 0, &h, NULL);
+	close_handle(h);
+	check(!reparse_on(full, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_FOREIGN, 16, 40) &&
+	      shows(folder, "full.txt", 0x420, TAG_FOREIGN), "a tag that is not Microsoft's, with a GUID");
+	check(!open_reparse(used, 0x100001, FILE_CREATE, FILE_DIRECTORY_FILE, &h, NULL), "a folder");
+	close_handle(h);
+	check(!reparse_on(used, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 24) &&
+	      shows(folder, "used", 0x410, TAG_ALIAS) &&
+	      open_reparse(used, READ_DATA, FILE_OPEN, 0, &h, &info) == TAG_NOT_HANDLED, "an empty folder can be one");
+	check(!reparse_on(used, WRITE_DATA, FSCTL_DELETE_REPARSE_POINT, TAG_ALIAS, 0, 8), "and be a folder again");
+	open_reparse(inside, WRITE_DATA, FILE_CREATE, 0, &h, NULL);
+	close_handle(h);
+	check(reparse_on(used, WRITE_DATA, FSCTL_SET_REPARSE_POINT, TAG_ALIAS, 16, 24) == DIRECTORY_NOT_EMPTY,
+	      "but not with something in it");
+
+	{
+		const char *const all[] = { inside, used, full, alias, folder };
+
+		for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+			check(!open_reparse(all[i], 0x110000, FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_DELETE_ON_CLOSE, &h, NULL),
+			      "open to delete");
+			close_handle(h);
+		}
+		check(open_reparse(folder, 0x100001, FILE_OPEN, 0, &h, NULL) == STATUS_OBJECT_NAME_NOT_FOUND, "all are gone");
+	}
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -1405,6 +1632,7 @@ int main(void)
 
 	test_copy_file_chunk(dir_nt);
 	test_file_security(dir_nt);
+	test_reparse_points(dir_nt);
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);

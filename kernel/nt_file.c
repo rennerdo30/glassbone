@@ -82,12 +82,15 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_SYNCHRONOUS_IO_NONALT 0x00000020U
 #define GB_FILE_NON_DIRECTORY_FILE    0x00000040U
 #define GB_FILE_DELETE_ON_CLOSE       0x00001000U
+#define GB_FILE_OPEN_REPARSE_POINT    0x00200000U
 /* FileModeInformation: write through, sequential, no buffering, synchronous */
 #define GB_FILE_MODE_OPTIONS          0x0000003EU
 
 #define GB_FILE_ATTR_READONLY         0x00000001U
 #define GB_FILE_ATTR_DIRECTORY        0x00000010U
+#define GB_FILE_ATTR_ARCHIVE          0x00000020U
 #define GB_FILE_ATTR_NORMAL           0x00000080U
+#define GB_FILE_ATTR_REPARSE_POINT    0x00000400U
 
 #define GB_STATUS_NO_MORE_FILES       ((NTSTATUS)0x80000006L)
 #define GB_STATUS_NO_SUCH_FILE        ((NTSTATUS)0xC000000FL)
@@ -102,6 +105,13 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_DISK_FULL           ((NTSTATUS)0xC000007FL)
 #define GB_STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8L)
 #define GB_STATUS_NOT_A_REPARSE_POINT ((NTSTATUS)0xC0000275L)
+#define GB_STATUS_REPARSE_TAG_INVALID ((NTSTATUS)0xC0000276L)
+#define GB_STATUS_REPARSE_TAG_MISMATCH ((NTSTATUS)0xC0000277L)
+#define GB_STATUS_REPARSE_DATA_INVALID ((NTSTATUS)0xC0000278L)
+#define GB_STATUS_REPARSE_NOT_HANDLED ((NTSTATUS)0xC0000279L)
+#define GB_STATUS_REPARSE_CONFLICT    ((NTSTATUS)0xC00002B2L)
+#define GB_STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101L)
+#define GB_STATUS_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
 
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
@@ -154,7 +164,9 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_IOCTL_STORAGE_QUERY_PROPERTY       0x002D1400U
 #define GB_IOCTL_VOLUME_GET_DISK_EXTENTS      0x00560000U
 #define GB_IOCTL_MOUNTDEV_QUERY_DEVICE_NAME   0x004D0008U
+#define GB_FSCTL_SET_REPARSE_POINT            0x000900A4U
 #define GB_FSCTL_GET_REPARSE_POINT            0x000900A8U
+#define GB_FSCTL_DELETE_REPARSE_POINT         0x000900ACU
 #define GB_MOUNTDEV_NAME_MIN                  4U /* sizeof(MOUNTDEV_NAME) */
 #define GB_IOCTL_MOUNTMGR_QUERY_POINTS        0x006D0008U
 #define GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATH  0x006D0030U
@@ -212,6 +224,7 @@ struct gb_dir_ent {
 	u64 atime;
 	u64 mtime;
 	u32 attrs;
+	u32 tag; /* of a reparse point */
 };
 
 struct gb_file {
@@ -2727,6 +2740,235 @@ static bool gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char *out_name, s
 	return gb_file_read_oa_user_raw(oa_ptr, out_root, out_name, cap, out_attrs, NULL, NULL);
 }
 
+static bool gb_file_reopen_overlay_rw(struct gb_file *f);
+
+/* ---- Reparse points ---- */
+
+/*
+ * A file or folder with a tag and data for whoever handles that tag: app execution aliases and the
+ * like. The data is in an extended attribute, laid out as REPARSE_DATA_BUFFER. Every status below
+ * was measured on Windows 11. Links (mount points and symbolic links) are refused when they are set:
+ * following them is not implemented.
+ */
+#define GB_FILE_RP_XATTR "user.glassbone.reparse"
+
+#define GB_FILE_WRITE_DATA        0x0002U
+#define GB_FILE_WRITE_ATTRIBUTES  0x0100U
+
+struct gb_reparse_header {
+	u32 tag;
+	u16 length; /* of the data behind the header */
+	u16 reserved;
+};
+
+#define GB_REPARSE_GUID_LEN       16U
+#define GB_REPARSE_MAX            0x4000U     /* MAXIMUM_REPARSE_DATA_BUFFER_SIZE */
+#define GB_REPARSE_TAG_MICROSOFT  0x80000000U /* others have a GUID behind the header */
+#define GB_REPARSE_TAG_DIRECTORY  0x10000000U /* allowed on folders that are not empty */
+#define GB_REPARSE_TAG_LAST_BAD   1U
+#define GB_REPARSE_TAG_MOUNT      0xA0000003U
+#define GB_REPARSE_TAG_SYMLINK    0xA000000CU
+
+static u32 gb_reparse_header_len(u32 tag)
+{
+	return sizeof(struct gb_reparse_header) +
+	       (tag & GB_REPARSE_TAG_MICROSOFT ? 0U : GB_REPARSE_GUID_LEN);
+}
+
+/* The reparse data of a file, for the caller to free. NULL: it is no reparse point. */
+static struct gb_reparse_header *gb_reparse_read(const struct path *p, u32 *out_len)
+{
+	struct mnt_idmap *idmap = mnt_idmap(p->mnt);
+	ssize_t len = vfs_getxattr(idmap, p->dentry, GB_FILE_RP_XATTR, NULL, 0);
+	struct gb_reparse_header *data;
+
+	if (len < (ssize_t)sizeof(*data) || len > (ssize_t)GB_REPARSE_MAX)
+		return NULL;
+	data = kmalloc(len, GFP_KERNEL);
+	if (data && vfs_getxattr(idmap, p->dentry, GB_FILE_RP_XATTR, data, len) != len) {
+		kfree(data);
+		data = NULL;
+	}
+	if (data && out_len)
+		*out_len = (u32)len;
+	return data;
+}
+
+static u32 gb_reparse_tag(const struct path *p)
+{
+	struct gb_reparse_header *data = gb_reparse_read(p, NULL);
+	const u32 tag = data ? data->tag : 0U;
+
+	kfree(data);
+	return tag;
+}
+
+/* The read-only Windows image has none, and asking its file system costs a round trip to the host. */
+static u32 gb_reparse_tag_at(const char *linux_path, const struct path *p)
+{
+	return linux_path && !gb_file_in_image(linux_path) ? gb_reparse_tag(p) : 0U;
+}
+
+static u32 gb_file_tag(const struct gb_file *f)
+{
+	return f->filp && !f->is_volume ? gb_reparse_tag_at(f->linux_path, &f->filp->f_path) : 0U;
+}
+
+static u32 gb_reparse_attributes(u32 attrs, u32 tag)
+{
+	if (!tag)
+		return attrs;
+	return (attrs & ~GB_FILE_ATTR_NORMAL) | GB_FILE_ATTR_REPARSE_POINT |
+	       (attrs & GB_FILE_ATTR_DIRECTORY ? 0U : GB_FILE_ATTR_ARCHIVE);
+}
+
+struct gb_dir_any {
+	struct dir_context ctx;
+	bool found;
+};
+
+static bool gb_dir_any_filldir(struct dir_context *ctx, const char *name, int len, loff_t offset,
+			       u64 ino, unsigned int type)
+{
+	struct gb_dir_any *any = container_of(ctx, struct gb_dir_any, ctx);
+
+	if (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.')))
+		return true;
+	any->found = true;
+	return false;
+}
+
+static bool gb_dir_has_entries(const char *path)
+{
+	struct gb_dir_any any = { .ctx.actor = gb_dir_any_filldir };
+	struct file *dir = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
+
+	if (IS_ERR(dir))
+		return false;
+	iterate_dir(dir, &any.ctx);
+	filp_close(dir, NULL);
+	return any.found;
+}
+
+static NTSTATUS gb_reparse_errno(int err)
+{
+	switch (err) {
+	case 0:
+		return STATUS_SUCCESS;
+	case -ENOSPC:
+	case -EDQUOT:
+	case -E2BIG:
+	case -ERANGE:
+		return GB_STATUS_DISK_FULL;
+	case -ENOMEM:
+		return STATUS_NO_MEMORY;
+	case -EROFS:
+		return GB_STATUS_WRITE_PROTECTED;
+	case -EOPNOTSUPP:
+		return GB_STATUS_INVALID_DEV_REQ; /* FAT and the like: no reparse points there either */
+	default:
+		return STATUS_ACCESS_DENIED;
+	}
+}
+
+/* Checks the caller's buffer for setting or removing against the tag the file has. */
+static NTSTATUS gb_reparse_check(const struct gb_reparse_header *want, u32 len, bool remove,
+				 const struct gb_reparse_header *have)
+{
+	const u8 *guid = (const u8 *)(want + 1);
+
+	if (want->tag <= GB_REPARSE_TAG_LAST_BAD)
+		return GB_STATUS_REPARSE_TAG_INVALID;
+	if (len != gb_reparse_header_len(want->tag) + want->length || (remove && want->length))
+		return GB_STATUS_REPARSE_DATA_INVALID;
+	if (!have)
+		return remove ? GB_STATUS_NOT_A_REPARSE_POINT : STATUS_SUCCESS;
+	if (have->tag != want->tag)
+		return GB_STATUS_REPARSE_TAG_MISMATCH;
+	if (!(want->tag & GB_REPARSE_TAG_MICROSOFT) && memcmp(have + 1, guid, GB_REPARSE_GUID_LEN))
+		return GB_STATUS_REPARSE_CONFLICT;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_reparse_change(struct gb_file *f, ACCESS_MASK granted, bool remove, u64 in,
+				  u32 in_len)
+{
+	struct gb_reparse_header *want, *have;
+	NTSTATUS st;
+	int err;
+
+	if (!(granted & (GB_FILE_WRITE_DATA | GB_FILE_WRITE_ATTRIBUTES)))
+		return STATUS_ACCESS_DENIED;
+	if (!in || in_len < sizeof(*want) || in_len > GB_REPARSE_MAX)
+		return GB_STATUS_REPARSE_DATA_INVALID;
+	want = memdup_user((const void __user *)(uintptr_t)in, in_len);
+	if (IS_ERR(want))
+		return PTR_ERR(want) == -ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_VIOLATION;
+
+	mutex_lock(&f->io_lock);
+	if (!f->linux_path) {
+		st = GB_STATUS_INVALID_DEV_REQ;
+		goto out;
+	}
+	have = gb_file_in_image(f->linux_path) ? NULL : gb_reparse_read(&f->filp->f_path, NULL);
+	st = gb_reparse_check(want, in_len, remove, have);
+	kfree(have);
+	if (st)
+		goto out;
+	if (want->tag == GB_REPARSE_TAG_MOUNT || want->tag == GB_REPARSE_TAG_SYMLINK) {
+		st = GB_STATUS_INVALID_DEV_REQ;
+		goto out;
+	}
+	if (!remove && f->is_dir && !(want->tag & GB_REPARSE_TAG_DIRECTORY) &&
+	    gb_dir_has_entries(f->linux_path)) {
+		st = GB_STATUS_DIRECTORY_NOT_EMPTY;
+		goto out;
+	}
+	if (gb_file_in_image(f->linux_path) && !gb_file_reopen_overlay_rw(f)) {
+		st = GB_STATUS_WRITE_PROTECTED;
+		goto out;
+	}
+	err = mnt_want_write(f->filp->f_path.mnt);
+	if (!err) {
+		struct mnt_idmap *idmap = mnt_idmap(f->filp->f_path.mnt);
+
+		err = remove ? vfs_removexattr(idmap, file_dentry(f->filp), GB_FILE_RP_XATTR) :
+			       vfs_setxattr(idmap, file_dentry(f->filp), GB_FILE_RP_XATTR, want,
+					    in_len, 0);
+		mnt_drop_write(f->filp->f_path.mnt);
+	}
+	st = gb_reparse_errno(err);
+out:
+	mutex_unlock(&f->io_lock);
+	kfree(want);
+	return st;
+}
+
+static NTSTATUS gb_reparse_get(struct gb_file *f, u64 out, u32 out_len, u64 *info)
+{
+	struct gb_reparse_header *data;
+	NTSTATUS st = STATUS_SUCCESS;
+	u32 len = 0;
+
+	if (!out_len)
+		return GB_STATUS_INVALID_USER_BUFFER;
+	mutex_lock(&f->io_lock);
+	data = f->linux_path && !gb_file_in_image(f->linux_path) ?
+	       gb_reparse_read(&f->filp->f_path, &len) : NULL;
+	mutex_unlock(&f->io_lock);
+	if (!data)
+		return GB_STATUS_NOT_A_REPARSE_POINT;
+	if (out_len < len)
+		st = STATUS_BUFFER_TOO_SMALL;
+	else if (copy_to_user((void __user *)(uintptr_t)out, data, len))
+		st = STATUS_ACCESS_VIOLATION;
+	else
+		*info = len;
+	kfree(data);
+	return st;
+}
+
+/* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG create_disp,
 				    ULONG create_opts, u64 ea, u32 ea_len,
@@ -3085,9 +3327,19 @@ device_fail:
 		}
 
 		if (kern_path(resolved, LOOKUP_FOLLOW, &existing_path) == 0) {
+			u32 tag = 0U;
+
 			existed = true;
 			is_dir = d_is_dir(existing_path.dentry);
+			if (!(create_opts & GB_FILE_OPEN_REPARSE_POINT))
+				tag = gb_reparse_tag_at(resolved, &existing_path);
 			path_put(&existing_path);
+			if (tag) {
+				if (out_info)
+					*out_info = tag;
+				st = GB_STATUS_REPARSE_NOT_HANDLED;
+				goto out_free;
+			}
 		}
 		if (existed && !is_dir && gb_file_names_directory(nt_raw)) {
 			st = GB_STATUS_NOT_A_DIRECTORY;
@@ -3327,7 +3579,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 {
 	struct inode *inode;
 	u64 ct, at, mt, fsz, alloc_sz;
-	u32 attrs;
+	u32 attrs, tag;
 
 	if (!f->filp) {
 		*out_written = 0;
@@ -3396,6 +3648,8 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 	attrs = f->is_dir ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_NORMAL;
 	if (!f->is_dir && !(inode->i_mode & 0222))
 		attrs |= GB_FILE_ATTR_READONLY;
+	tag = gb_file_tag(f);
+	attrs = gb_reparse_attributes(attrs, tag);
 
 	*out_written = 0;
 	switch (info_class) {
@@ -3572,11 +3826,11 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		return STATUS_SUCCESS;
 	}
 	case 35: { /* FileAttributeTagInformation (8B) */
-		u32 tag[2] = { attrs, 0 };
+		u32 tag_info[2] = { attrs, tag };
 
 		if (len < 8)
 			return STATUS_INFO_LENGTH_MISMATCH;
-		memcpy(buf, tag, 8);
+		memcpy(buf, tag_info, 8);
 		*out_written = 8;
 		return STATUS_SUCCESS;
 	}
@@ -3624,7 +3878,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		st_info.allocation_size = (s64)alloc_sz;
 		st_info.end_of_file = (s64)fsz;
 		st_info.file_attributes = attrs;
-		st_info.reparse_tag = 0;
+		st_info.reparse_tag = tag;
 		st_info.number_of_links = inode->i_nlink ? inode->i_nlink : 1U;
 		st_info.effective_access = f->granted_access;
 		memcpy(buf, &st_info, sizeof(st_info));
@@ -4200,6 +4454,7 @@ static bool gb_dir_scan_filldir(struct dir_context *ctx, const char *name, int n
 static void gb_dir_stat_entries(const char *dir_path, struct gb_dir_ent *entries,
 				size_t start, size_t end)
 {
+	bool in_image;
 	char *full;
 	size_t i;
 
@@ -4208,6 +4463,7 @@ static void gb_dir_stat_entries(const char *dir_path, struct gb_dir_ent *entries
 	full = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!full)
 		return;
+	in_image = gb_file_in_image(dir_path);
 	for (i = start; i < end; i++) {
 		struct gb_dir_ent *e = &entries[i];
 		struct path ep;
@@ -4228,6 +4484,8 @@ static void gb_dir_stat_entries(const char *dir_path, struct gb_dir_ent *entries
 					e->attrs = GB_FILE_ATTR_NORMAL;
 					e->size = (u64)i_size_read(ei);
 				}
+				e->tag = in_image ? 0U : gb_reparse_tag(&ep);
+				e->attrs = gb_reparse_attributes(e->attrs, e->tag);
 			}
 			path_put(&ep);
 		}
@@ -4271,6 +4529,8 @@ static size_t gb_dir_pack_entry(u8 *dst, size_t cap, u32 info_class, const struc
 		memcpy(dst + 48, &alloc_sz, 8);
 		memcpy(dst + 56, &e->attrs, 4);
 		memcpy(dst + 60, &name_bytes, 4);
+		if (info_class != 1) /* EaSize; of a reparse point its tag */
+			memcpy(dst + 64, &e->tag, 4);
 		if (info_class == 37) /* FileIdBothDirectoryInformation */
 			memcpy(dst + 96, &e->ino, 8);
 		else if (info_class == 38) /* FileIdFullDirectoryInformation */
@@ -4316,7 +4576,8 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 				 obj_attr->ObjectName->Length, &h, &info);
 	if (iosb) {
 		iosb->Status = st;
-		iosb->Information = NT_SUCCESS(st) ? (ULONG_PTR)info : 0;
+		iosb->Information = NT_SUCCESS(st) || st == GB_STATUS_REPARSE_NOT_HANDLED ?
+				    (ULONG_PTR)info : 0;
 	}
 	if (NT_SUCCESS(st))
 		*out_handle = h;
@@ -4620,7 +4881,8 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	kfree(raw_bytes);
 	if (!NT_SUCCESS(st)) {
 		if (st != STATUS_NOT_IMPLEMENTED)
-			gb_file_write_iosb_user(iosb_ptr, st, 0);
+			gb_file_write_iosb_user(iosb_ptr, st,
+						st == GB_STATUS_REPARSE_NOT_HANDLED ? info : 0);
 		return st;
 	}
 	if (is_create && info == GB_FILE_CREATED) {
@@ -4902,7 +5164,6 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 #define GB_COPY_BUFFER_SIZE   SZ_64K
 #define GB_WRITE_TO_END       (-1LL) /* FILE_WRITE_TO_END_OF_FILE */
 #define GB_FILE_READ_DATA     0x0001U
-#define GB_FILE_WRITE_DATA    0x0002U
 #define GB_FILE_APPEND_DATA   0x0004U
 
 #define GB_FILE_SECTOR_SIZE   512U
@@ -5563,6 +5824,7 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 	fsz = S_ISDIR(inode->i_mode) ? 0 : (u64)i_size_read(inode);
 	alloc_sz = ALIGN(fsz, 4096ULL);
 	attrs = S_ISDIR(inode->i_mode) ? GB_FILE_ATTR_DIRECTORY : GB_FILE_ATTR_NORMAL;
+	attrs = gb_reparse_attributes(attrs, gb_reparse_tag_at(resolved, &p));
 	path_put(&p);
 
 fill_out:
@@ -7782,18 +8044,20 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
  * NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode,
  *                 InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
  * for files, folders and volumes, as measured on Windows 11: a refused request leaves the status
- * block alone. No file here is a reparse point, because links of the Linux file system are followed
- * when a path is opened. Pipes are not kernel objects yet: STATUS_NOT_IMPLEMENTED leaves them to
- * gbexec.
+ * block alone. Links of the Linux file system are followed when a path is opened, they are no reparse
+ * points here. Pipes are not kernel objects yet: STATUS_NOT_IMPLEMENTED leaves them to gbexec.
  */
 NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 {
 	u32 code = (u32)a[5], out_len = (u32)a[9];
+	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
 	struct gb_file *f;
+	u64 info = 0;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, NULL);
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj,
+				       &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
@@ -7801,10 +8065,19 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 		st = STATUS_NOT_IMPLEMENTED;
 	else if (!a[4])
 		st = STATUS_ACCESS_VIOLATION;
-	else if (code != GB_FSCTL_GET_REPARSE_POINT || f->is_volume)
+	else if (f->is_volume)
 		st = GB_STATUS_INVALID_DEV_REQ;
+	else if (code == GB_FSCTL_GET_REPARSE_POINT)
+		st = gb_reparse_get(f, a[8], out_len, &info);
+	else if (code == GB_FSCTL_SET_REPARSE_POINT || code == GB_FSCTL_DELETE_REPARSE_POINT)
+		st = gb_reparse_change(f, granted, code == GB_FSCTL_DELETE_REPARSE_POINT, a[6],
+				       (u32)a[7]);
 	else
-		st = out_len ? GB_STATUS_NOT_A_REPARSE_POINT : GB_STATUS_INVALID_USER_BUFFER;
+		st = GB_STATUS_INVALID_DEV_REQ;
+	if (NT_SUCCESS(st)) {
+		gb_file_write_iosb_user(a[4], st, info);
+		gb_file_complete_io(f, (HANDLE)(uintptr_t)a[1], a[2], a[3], a[4], st, info);
+	}
 	if (unlikely(gb_trace_session && st == GB_STATUS_INVALID_DEV_REQ))
 		pr_info_ratelimited("glassbone[file]: unhandled fsctl=0x%08x in=%u out=%u name=%s\n",
 				    code, (u32)a[7], out_len, f->nt_name ? f->nt_name : "?");

@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 unsafe extern "C" {
     fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn getxattr(
+        path: *const core::ffi::c_char,
+        name: *const core::ffi::c_char,
+        value: *mut core::ffi::c_void,
+        size: usize,
+    ) -> isize;
 }
 
 const F_SETFD: i32 = 2;
@@ -467,6 +473,7 @@ const PROTECTED_FULL: u8 = 2;
 /// Asked for with the flag alone: Authenticode, full
 const PROTECTED_AUTHENTICODE: u8 = 0x12;
 const STATUS_INVALID_IMAGE_HASH: i32 = 0xc000_0428u32 as i32;
+const STATUS_IO_REPARSE_TAG_NOT_HANDLED: i32 = 0xc000_0279u32 as i32;
 
 /// Programs in System32 that Windows always protects (ntoskrnl!SeMsMinTCBList).
 const PROTECTED_IMAGES: [(&str, u8); 12] = [
@@ -844,6 +851,19 @@ fn output(attr: (u64, u64), data: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
+/// The kernel keeps reparse data in an extended attribute (`nt_file.c`).
+fn is_reparse_point(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe {
+        getxattr(
+            path.as_ptr(),
+            c"user.glassbone.reparse".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        ) > 0
+    })
+}
+
 fn create(a: &[u64; 11]) -> Result<(), i32> {
     if a[0] == 0 || a[1] == 0 {
         return Err(ACCESS_VIOLATION);
@@ -897,6 +917,10 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     }
     if !exe.is_file() {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+    // An app execution alias: CreateProcess looks up its target when it gets this answer.
+    if is_reparse_point(&exe) {
+        return Err(STATUS_IO_REPARSE_TAG_NOT_HANDLED);
     }
     let handles = if a[9] != 0 {
         let input = read::<16>(a[9])?;
