@@ -1992,8 +1992,11 @@ struct gb_tls_pages {
 	bool dirty;
 };
 
+#define GB_TLS_ENTRY_ASSIGNED 2U
+
 struct gb_tls_change {
 	const struct gb_ps_tls_thread *thread;
+	bool empty; /* the vector points to itself: ntdll's mark of a thread without modules */
 	u64 field, vector, replacement;
 	struct page *page;
 	u32 offset;
@@ -2171,9 +2174,14 @@ static NTSTATUS gb_tls_prepare(struct gb_tls_request *r, const struct gb_ps_tls_
 		return st;
 	if (!gb_tls_get_pointer(c->field, width, &old))
 		return STATUS_ACCESS_VIOLATION;
-	if (!old && (!vector || (bytes && t->thread != gb_ps_current_thread())))
+	/* ntdll counts the threads that have set up their TLS and passes an entry for each. One that
+	 * has not must never take such an entry, not even while there is no module yet: the thread
+	 * that goes without keeps its mark, and the next module's slot is written over its TEB.
+	 */
+	if (!old)
 		return STATUS_SUCCESS;
-	if (old && (!IS_ALIGNED(old, width) || !gb_tls_range(old, width, width)))
+	c->empty = old == c->field;
+	if (!IS_ALIGNED(old, width) || !gb_tls_range(old, width, width))
 		return STATUS_ACCESS_VIOLATION;
 	value = gb_tls_read(gb_tls_entry(r, i) + r->word, r->word);
 	if (value && !gb_tls_range(value, 1, width))
@@ -2186,7 +2194,7 @@ static NTSTATUS gb_tls_prepare(struct gb_tls_request *r, const struct gb_ps_tls_
 			return STATUS_ACCESS_VIOLATION;
 		if (gb_tls_aliases_request(r, value, span) ||
 		    (value < slot + width && slot < value + span) ||
-		    (old && value < old + span && old < value + span))
+		    (!c->empty && value < old + span && old < value + span))
 			return STATUS_INVALID_PARAMETER;
 		if (*budget < span)
 			return STATUS_INSUFFICIENT_RESOURCES;
@@ -2194,7 +2202,7 @@ static NTSTATUS gb_tls_prepare(struct gb_tls_request *r, const struct gb_ps_tls_
 		st = gb_tls_pin(&c->destination, value, span);
 		if (!NT_SUCCESS(st))
 			return st;
-		if (old && bytes) {
+		if (!c->empty && bytes) {
 			if (!gb_tls_range(old, bytes, width))
 				return STATUS_ACCESS_VIOLATION;
 			c->prefix = kvmalloc(bytes, GFP_KERNEL_ACCOUNT);
@@ -2261,7 +2269,7 @@ static NTSTATUS gb_ps_set_tls(PEPROCESS process, ACCESS_MASK granted, u64 addr, 
 	size_t budget = GB_TLS_PREFIX_BUDGET;
 	u32 nr = 0, cap = 0, used = 0, i;
 	NTSTATUS st;
-	bool wow64;
+	bool wow64, vector;
 
 	if (!(granted & GB_PROCESS_SET_INFORMATION) ||
 	    process != gb_ps_thread_process(gb_ps_current_thread()))
@@ -2281,6 +2289,7 @@ static NTSTATUS gb_ps_set_tls(PEPROCESS process, ACCESS_MASK granted, u64 addr, 
 	st = gb_tls_decode(&r, wow64);
 	if (!NT_SUCCESS(st))
 		goto out;
+	vector = r.data->op == GB_TLS_REPLACE_VECTOR;
 	st = gb_tls_pin(&output, addr, size);
 	if (!NT_SUCCESS(st))
 		goto out;
@@ -2318,10 +2327,14 @@ static NTSTATUS gb_ps_set_tls(PEPROCESS process, ACCESS_MASK granted, u64 addr, 
 		u64 old = 0;
 		bool applied = i < used && gb_tls_apply(&r, &changes[i], &old);
 
-		gb_tls_write(ent, 4, applied);
+		/* A mark is not memory that the loader could free. */
+		if (applied && vector && changes[i].empty)
+			old = 0;
+		gb_tls_write(ent, 4, applied ? GB_TLS_ENTRY_ASSIGNED : 0);
 		if (applied || r.separate_old)
 			gb_tls_write(previous, r.word, applied ? old : 0);
-		gb_tls_write(previous + r.word, r.word, applied ? changes[i].thread->tid : 0);
+		if (applied && vector)
+			gb_tls_write(previous + r.word, r.word, changes[i].thread->tid);
 	}
 	gb_tls_copy(&output, (const u8 *)r.data, size);
 	st = STATUS_SUCCESS;

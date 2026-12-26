@@ -99,6 +99,8 @@ static uint64_t fetch64(uint8_t *p)
 	return value;
 }
 
+#define ASSIGNED 2 /* flag of an entry that a thread took */
+
 static void check_access(void)
 {
 	struct request r = { .op = 1, .count = 1, .rows = { { .data = PTR(vector) } } };
@@ -147,8 +149,14 @@ static void check_access(void)
 	close(p[1]);
 	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 	h = open_process(getpid(), SET_INFORMATION);
+	/* Measured on Windows 11: a thread that has not set up its TLS is left out */
 	CHECK(set_tls(h, &r, LEN(1)) == 0);
-	CHECK(r.rows[0].flags == 1 && !r.rows[0].data && r.rows[0].tid == caller_tid);
+	CHECK(!r.rows[0].flags && r.rows[0].data == PTR(vector) && !r.rows[0].tid);
+	CHECK(!fetch64(teb + 0x58));
+	/* and ntdll's mark for "no modules", a vector that is its own address, is no old vector. */
+	store64(teb + 0x58, PTR(teb + 0x58));
+	CHECK(set_tls(h, &r, LEN(1)) == 0);
+	CHECK(r.rows[0].flags == ASSIGNED && !r.rows[0].data && r.rows[0].tid == caller_tid);
 	CHECK(fetch64(teb + 0x58) == PTR(vector));
 	operation(GB_HANDLE_OP_CLOSE, h);
 }
@@ -191,7 +199,7 @@ static void check_threads(void)
 	struct worker workers[] = { { .role = EMPTY }, { .role = HELPER },
 		{ .role = LEAVING }, { .role = ACTIVE }, { .role = EXITED } };
 	struct worker *active = &workers[3];
-	struct request r = { .count = 4, .index = 1 };
+	struct request r;
 	pthread_t threads[5];
 	uint8_t *bad;
 	unsigned int i;
@@ -202,15 +210,31 @@ static void check_threads(void)
 		CHECK(pthread_create(&threads[i], NULL, worker, &workers[i]) == 0);
 	CHECK(pthread_join(threads[4], NULL) == 0);
 	pthread_barrier_wait(&ready);
+	/* The first module of the process: the old length is 0, and there is one entry for each
+	 * thread that has set up its TLS. The EMPTY one, first in the list, must not get it.
+	 */
+	r = (struct request){ .op = 1, .count = 2 };
+	r.rows[0].data = PTR(replacement);
+	r.rows[1].data = PTR(active->next);
+	CHECK(set_tls(SELF, &r, LEN(2)) == 0);
+	CHECK(r.rows[0].data == PTR(vector) && r.rows[1].data == PTR(active->data));
+	CHECK(r.rows[1].flags == ASSIGNED && r.rows[1].tid == active->tid);
+	CHECK(!fetch64(workers[0].teb + 0x58) && fetch64(active->teb + 0x58) == PTR(active->next));
+	store64(teb + 0x58, PTR(vector));
+	store64(active->teb + 0x58, PTR(active->data));
+
+	r = (struct request){ .count = 4, .index = 1 };
 	for (i = 0; i < 4; i++)
 		r.rows[i] = (struct row){ .flags = 9, .pad = 17, .data = PTR(teb + 320 + i), .tid = 99 };
 	CHECK(set_tls(SELF, &r, LEN(4)) == 0);
-	CHECK(r.rows[0].flags == 1 && r.rows[0].data == 2 && r.rows[0].tid == caller_tid);
-	CHECK(r.rows[1].flags == 1 && r.rows[1].data == 7 && r.rows[1].tid == active->tid);
+	CHECK(r.rows[0].flags == ASSIGNED && r.rows[0].data == 2);
+	CHECK(r.rows[1].flags == ASSIGNED && r.rows[1].data == 7);
 	CHECK(vector[1] == PTR(teb + 320) && active->data[1] == PTR(teb + 321));
 	for (i = 2; i < 4; i++)
-		CHECK(!r.rows[i].flags && !r.rows[i].tid && r.rows[i].pad == 17 &&
-		      r.rows[i].data == PTR(teb + 320 + i));
+		CHECK(!r.rows[i].flags && r.rows[i].pad == 17 && r.rows[i].data == PTR(teb + 320 + i));
+	/* Only an exchange of whole vectors names the threads. */
+	for (i = 0; i < 4; i++)
+		CHECK(r.rows[i].tid == 99);
 	for (i = 0; i < 5; i++)
 		if (&workers[i] != active)
 			CHECK(workers[i].data[1] == 7);
@@ -271,13 +295,12 @@ static void check_exiting_worker(void)
 		pthread_barrier_wait(&ready);
 		CHECK(set_tls(SELF, &r, LEN(2)) == 0);
 		CHECK(pthread_join(thread, NULL) == 0);
-		CHECK(r.rows[0].flags == 1 && r.rows[0].tid == caller_tid);
+		CHECK(r.rows[0].flags == ASSIGNED);
 		if (r.rows[1].flags)
-			CHECK(r.rows[1].flags == 1 && r.rows[1].tid == w.tid &&
-			      r.rows[1].data == 77 && w.data[0] == PTR(teb + 700 + i));
+			CHECK(r.rows[1].flags == ASSIGNED && r.rows[1].data == 77 &&
+			      w.data[0] == PTR(teb + 700 + i));
 		else
-			CHECK(!r.rows[1].tid && r.rows[1].data == PTR(teb + 700 + i) &&
-			      w.data[0] == 77);
+			CHECK(r.rows[1].data == PTR(teb + 700 + i) && w.data[0] == 77);
 	}
 	pthread_barrier_destroy(&ready);
 }
@@ -299,10 +322,10 @@ static void check_result_pages(void)
 	CHECK(mprotect(p + 4096, 4096, PROT_READ | PROT_WRITE) == 0);
 	CHECK(set_tls(SELF, p + 4080, LEN(1)) == 0);
 	memcpy(&r, p + 4080, LEN(1));
-	CHECK(!replacement[3] && r.rows[0].data == 55 && r.rows[0].tid == caller_tid);
+	CHECK(!replacement[3] && r.rows[0].flags == ASSIGNED && r.rows[0].data == 55);
 	CHECK(munmap(p, 8192) == 0);
 	CHECK(set_tls(SELF, &separate, sizeof(separate)) == 0);
-	CHECK(separate.row_flags == 1 && separate.tid == caller_tid && separate.old == 3 &&
+	CHECK(separate.row_flags == ASSIGNED && separate.old == 3 &&
 	      separate.data == PTR(teb + 500) && replacement[2] == separate.data);
 }
 
@@ -325,7 +348,7 @@ static void check_wow64(void)
 	CHECK(set_tls(SELF, &r, LEN(1)) == 0);
 	CHECK(replacement[1] == PTR(teb + 88) && v[1] == 17);
 	CHECK(set_tls(SELF, narrow, sizeof(narrow)) == 0);
-	CHECK(narrow[4] == 1 && narrow[5] == 17 && narrow[6] == caller_tid);
+	CHECK(narrow[4] == ASSIGNED && narrow[5] == 17);
 	CHECK(v[1] == PTR(teb + 80) && replacement[1] == PTR(teb + 88));
 	r.flags = 1;
 	r.rows[0].data = UINT64_C(0x100000000);
