@@ -67,6 +67,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 
 #include "nt_exports.h"
 #include "nt_file.h"
+#include "nt_nls.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_se.h"
@@ -3616,15 +3617,13 @@ static NTSTATUS gb_sec_query_name(const u64 *a, const char *path, struct gb_sect
 {
 	UNICODE_STRING *name = &reply->data.filename.name;
 	WCHAR *chars = reply->data.filename.chars;
-	int n;
+	size_t n;
 
 	if (!path[0])
 		return STATUS_FILE_INVALID;
 	memset(&reply->data.filename, 0, sizeof(reply->data.filename));
-	n = utf8s_to_utf16s(path, strlen(path), UTF16_LITTLE_ENDIAN, (wchar_t *)chars,
-			    ARRAY_SIZE(reply->data.filename.chars) - 1);
-	if (n <= 0)
-		return STATUS_FILE_INVALID;
+	n = min(gb_name_to_wide(path, strlen(path), chars, ARRAY_SIZE(reply->data.filename.chars) - 1),
+		ARRAY_SIZE(reply->data.filename.chars) - 1);
 	name->Length = n * sizeof(WCHAR);
 	name->MaximumLength = name->Length + sizeof(WCHAR);
 	/* This is a pointer in the final caller buffer, never into the staging area. */

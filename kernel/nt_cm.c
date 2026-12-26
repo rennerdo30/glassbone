@@ -38,6 +38,7 @@
 #include "cm_overlay.h"
 #include "nt_file.h"
 #include "nt_ke.h"
+#include "nt_nls.h"
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_se.h"
@@ -771,6 +772,8 @@ int gb_cm_boot(struct gb_boot *req)
 						     STATUS_OBJECT_NAME_NOT_FOUND;
 		return 0;
 	}
+	/* Names in the hives are compared with it. */
+	gb_nls_load(req->system_root);
 	for (i = 0; i < ARRAY_SIZE(gb_boot_hives); i++)
 		if (!gb_cm_mount(req->system_root, gb_boot_hives[i].file, gb_boot_hives[i].nt))
 			req->hives_loaded++;

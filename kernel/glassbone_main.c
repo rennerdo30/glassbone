@@ -27,6 +27,7 @@
 #include "nt_services.h"
 #include "nt_section.h"
 #include "nt_image.h"
+#include "nt_nls.h"
 #include "nt_cm.h"
 #include "nt_input.h"
 #include "nt_audio.h"
@@ -802,6 +803,7 @@ static void __exit glassbone_exit(void)
 	gb_condrv_exit();
 	gb_wddm_exit();
 	gb_wfpu_exit_module();
+	gb_nls_exit();
 	pr_info("glassbone: unloaded cleanly\n");
 }
 

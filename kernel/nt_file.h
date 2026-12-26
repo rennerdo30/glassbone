@@ -40,6 +40,7 @@ NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len);
 
 /* Copies a File object's NT path into `out`; returns false if not a File object or unnamed. */
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap);
+NTSTATUS gb_file_name_information(PVOID object, void *buf, u32 len, u32 *written);
 
 /* The file belongs to the Windows image, which nobody changes. */
 bool gb_file_in_image(const char *linux_path);

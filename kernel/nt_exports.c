@@ -55,6 +55,7 @@
 #include "nt_abi.h"
 #include "nt_syscall.h"
 #include "nt_exports.h"
+#include "nt_nls.h"
 #include "nt_cmnotify.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
@@ -779,7 +780,8 @@ int gb_ascii_to_utf16(const char *src, WCHAR *dst, size_t max_chars)
 	return (int)i;
 }
 
-static WCHAR gb_upcase_wchar(WCHAR c)
+/* The C runtime of ntoskrnl knows A to Z only; the Rtl functions use the table of the installation. */
+static WCHAR gb_upcase_ascii(WCHAR c)
 {
 	if (c >= 'a' && c <= 'z')
 		return (WCHAR)(c - ('a' - 'A'));
@@ -5354,11 +5356,11 @@ static int NTAPI nt_wcsicmp(const WCHAR *s1, const WCHAR *s2)
 {
 	if (!s1 || !s2)
 		return (s1 == s2) ? 0 : (s1 ? 1 : -1);
-	while (*s1 && gb_upcase_wchar(*s1) == gb_upcase_wchar(*s2)) {
+	while (*s1 && gb_upcase_ascii(*s1) == gb_upcase_ascii(*s2)) {
 		s1++;
 		s2++;
 	}
-	return (int)gb_upcase_wchar(*s1) - (int)gb_upcase_wchar(*s2);
+	return (int)gb_upcase_ascii(*s1) - (int)gb_upcase_ascii(*s2);
 }
 
 /* ---------------- Kernel Zw* Executive Routines ---------------- */
@@ -8651,8 +8653,8 @@ static int NTAPI nt_wcsnicmp(const WCHAR *s1, const WCHAR *s2, SIZE_T n)
 	if (!s1 || !s2)
 		return (s1 == s2) ? 0 : (s1 ? 1 : -1);
 	for (i = 0; i < n; i++) {
-		WCHAR c1 = gb_upcase_wchar(s1[i]);
-		WCHAR c2 = gb_upcase_wchar(s2[i]);
+		WCHAR c1 = gb_upcase_ascii(s1[i]);
+		WCHAR c2 = gb_upcase_ascii(s2[i]);
 
 		if (c1 != c2 || c1 == 0)
 			return (int)c1 - (int)c2;
@@ -8936,7 +8938,7 @@ static WCHAR *NTAPI nt_wcsupr(WCHAR *s)
 	if (!p)
 		return NULL;
 	for (; *p; p++)
-		*p = gb_upcase_wchar(*p);
+		*p = gb_upcase_ascii(*p);
 	return s;
 }
 
@@ -8947,7 +8949,7 @@ static WCHAR NTAPI nt_towlower(WCHAR c)
 
 static WCHAR NTAPI nt_towupper(WCHAR c)
 {
-	return gb_upcase_wchar(c);
+	return gb_upcase_ascii(c);
 }
 
 static int NTAPI nt_iswalpha(WCHAR c)
@@ -13323,32 +13325,10 @@ static NTSTATUS NTAPI nt_IoQueryFileInformation(PVOID file_object,
 	}
 	case 9:  /* FileNameInformation */
 	case 48: /* FileNormalizedNameInformation */ {
-		char name_a[GLASSBONE_MAX_WIN_PATH];
-		WCHAR *dst_w;
-		ULONG name_bytes, copy_chars, i;
+		u32 bytes = 0;
 
-		if (length < sizeof(ULONG)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		if (!gb_file_query_object_name(file_object, name_a, sizeof(name_a)))
-			strscpy(name_a, "\\", sizeof(name_a));
-		name_bytes = (ULONG)(strlen(name_a) * sizeof(WCHAR));
-		*(ULONG *)file_info = name_bytes;
-		dst_w = (WCHAR *)((u8 *)file_info + sizeof(ULONG));
-		if (length < sizeof(ULONG) + name_bytes) {
-			copy_chars = (length - (ULONG)sizeof(ULONG)) / (ULONG)sizeof(WCHAR);
-			for (i = 0; i < copy_chars; i++)
-				dst_w[i] = (WCHAR)(unsigned char)name_a[i];
-			written = (ULONG)sizeof(ULONG) + copy_chars * (ULONG)sizeof(WCHAR);
-			st = STATUS_BUFFER_OVERFLOW;
-		} else {
-			copy_chars = (ULONG)strlen(name_a);
-			for (i = 0; i < copy_chars; i++)
-				dst_w[i] = (WCHAR)(unsigned char)name_a[i];
-			written = (ULONG)sizeof(ULONG) + name_bytes;
-			st = STATUS_SUCCESS;
-		}
+		st = gb_file_name_information(file_object, file_info, length, &bytes);
+		written = bytes;
 		break;
 	}
 	case 14: { /* FilePositionInformation */
@@ -14331,7 +14311,7 @@ static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
 	if (!resolved[0])
 		strscpy(resolved, "\\Device\\Glassbone", sizeof(resolved));
 
-	nchars = strlen(resolved);
+	nchars = gb_name_to_wide(resolved, strlen(resolved), NULL, 0);
 	needed = (ULONG)(sizeof(UNICODE_STRING) + (nchars + 1) * sizeof(WCHAR));
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: ObQueryNameString(obj=%px) -> '%s'\n", object, resolved);
@@ -14340,7 +14320,8 @@ static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
 	if (!name_info || len < needed)
 		return STATUS_INFO_LENGTH_MISMATCH;
 	wbuf = (WCHAR *)(ustr + 1);
-	gb_ascii_to_utf16(resolved, wbuf, nchars + 1);
+	gb_name_to_wide(resolved, strlen(resolved), wbuf, nchars);
+	wbuf[nchars] = 0;
 	ustr->Length = (USHORT)(nchars * sizeof(WCHAR));
 	ustr->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
 	ustr->Buffer = wbuf;

@@ -355,6 +355,14 @@ callout, `PsConvertToGuiThread` in Windows).
   An open file has two names, as in Windows: `FileNameInformation` is its place on the volume, and
   the object's name has the volume's device in front of it. Both show the case of the disk.
   `GetFinalPathNameByHandle` needs them to fit together. Files below `Z:` have no volume device yet.
+  The top folder of a volume is called `\`; the volume itself has no name on it and refuses the question.
+  Names are UTF-8 on the disk (`nt_nls.c`). Half a surrogate pair, which Windows allows, is written like
+  any other character, and bytes of a Linux file that are no UTF-8 are shown as U+DC80 to U+DCFF, so
+  that every name comes back as it was; the few that would not are refused. Upper and lower case come
+  from `l_intl.nls` of the installation, for files, registry keys and the `Rtl` functions alike.
+  Wildcards follow `RtlIsNameInExpression`, and a folder is listed in the order of NTFS.
+  What a program deletes with its last handle is remembered as the directory entry, not as a path: the
+  handles of a program that ends are closed by a worker, for which paths can mean something else.
   Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
   and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
   resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount

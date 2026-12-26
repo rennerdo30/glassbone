@@ -3022,7 +3022,7 @@ int main(void)
 			vh = 0;
 		}
 
-		/* 10b. \??\C: with FILE_DIRECTORY_FILE -> STATUS_NOT_A_DIRECTORY */
+		/* 10b. \??\C: with FILE_DIRECTORY_FILE opens the volume as well (Windows 11) */
 		memset(&io, 0, sizeof(io));
 		memset(args, 0, sizeof(args));
 		args[0] = (uintptr_t)&vh;
@@ -3033,8 +3033,9 @@ int main(void)
 		args[7] = FILE_OPEN;
 		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE;
 		st = svc_call(s_create, args);
-		check(st == 0xC0000103U /* STATUS_NOT_A_DIRECTORY */ && vh == 0,
-		      "NtCreateFile('\\??\\C:', FILE_DIRECTORY_FILE) returns STATUS_NOT_A_DIRECTORY");
+		check(st == STATUS_SUCCESS && vh != 0, "NtCreateFile('\\??\\C:', FILE_DIRECTORY_FILE) opens the volume");
+		close_handle(vh);
+		vh = 0;
 
 		/* 10c. \Device\HarddiskVolume1 with FILE_NON_DIRECTORY_FILE opens volume device */
 		make_ustr(&path_us, path_w, "\\Device\\HarddiskVolume1");

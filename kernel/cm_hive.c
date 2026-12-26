@@ -23,6 +23,7 @@
 #include <linux/string.h>
 
 #include "cm_hive.h"
+#include "nt_nls.h"
 
 #define GB_HBASE_SIZE       0x1000
 #define GB_HIVE_MIN_SIZE    (GB_HBASE_SIZE + 64)
@@ -229,11 +230,6 @@ size_t gb_hive_key_name(const struct gb_hive *h, u32 nk, WCHAR *buf, size_t cap)
 			      buf, cap);
 }
 
-static WCHAR gb_upcase(WCHAR c)
-{
-	return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
-}
-
 static bool gb_hive_name_eq(const u8 *raw, size_t len, bool ascii, const WCHAR *name,
 			    size_t chars)
 {
@@ -252,7 +248,7 @@ static bool gb_hive_name_eq(const u8 *raw, size_t len, bool ascii, const WCHAR *
 			memcpy(&w, raw + 2 * i, 2);
 			c = w;
 		}
-		if (gb_upcase(c) != gb_upcase(name[i]))
+		if (gb_upcase_wchar(c) != gb_upcase_wchar(name[i]))
 			return false;
 	}
 	return true;
@@ -339,7 +335,7 @@ static bool gb_lf_hint_differs(const u8 *hint, const struct gb_lookup *q)
 	size_t i;
 
 	for (i = 0; i < GB_LF_HINT_LEN && i < q->chars; i++)
-		if (hint[i] && gb_upcase(hint[i]) != gb_upcase(q->name[i]))
+		if (hint[i] && gb_upcase_wchar(hint[i]) != gb_upcase_wchar(q->name[i]))
 			return true;
 	return false;
 }
@@ -410,7 +406,7 @@ u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size
 	for (i = 0; i < chars; i++) {
 		if (name[i] >= 0x80)
 			q.hinted = false;
-		q.hash = q.hash * GB_LH_HASH_MUL + gb_upcase(name[i]);
+		q.hash = q.hash * GB_LH_HASH_MUL + gb_upcase_wchar(name[i]);
 	}
 	return gb_hive_find_in_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &q);
 }
