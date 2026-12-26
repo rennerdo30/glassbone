@@ -131,6 +131,8 @@ extern POBJECT_TYPE gb_ps_thread_state_change_type;
 extern POBJECT_TYPE gb_ps_process_state_change_type;
 extern POBJECT_TYPE gb_ps_job_type;
 
+struct gb_ps_job_usage;
+
 struct gb_ps_job {
 	DISPATCHER_HEADER header;
 	struct list_head  members;
@@ -141,12 +143,36 @@ struct gb_ps_job {
 	u32               ui_restrictions;
 	u32               end_of_job_action;
 	u32               completion_filter;
-	u8                cpu_rate_control[12];
+	u8                cpu_rate_control[8];
 	u8                notification_limit[72];
-	u8                net_rate_control[24];
+	u8                net_rate_control[16];
+	bool              cpu_rate_used;
 	PVOID             iocp;
 	u64               iocp_key;
 	bool              terminated;
+	/* nt_job.c; all under the job lock */
+	bool              frozen;
+	bool              swapped; /* told so while frozen */
+	bool              background;
+	bool              io_attribution;
+	u32               wake_filter[2];
+	u64               wake_channel; /* WNF state name, made for the first who asks */
+	u32               job_id;
+	u32               energy_tracking[2];
+	u32               io_priority[2]; /* flags and value, as the two after it */
+	u32               page_priority[2];
+	u8                container_id[16];
+	u8                telemetry_id[16];
+	u64               peak_private_bytes;
+	struct gb_ps_job_usage *gone; /* what ended members had used */
+};
+
+struct gb_ps_job_usage {
+	u64 user_ns, kernel_ns, cycles;
+	u64 page_faults, context_switches;
+	u64 reads, writes, read_bytes, written_bytes;
+	u64 disk_read_bytes, disk_written_bytes;
+	u64 private_bytes, peak_private_bytes, shared_bytes; /* of the running members */
 };
 
 struct gb_ps_state_change {
@@ -419,6 +445,9 @@ NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process);
 NTSTATUS gb_ps_job_check_breakaway(PEPROCESS parent);
 NTSTATUS gb_ps_job_inherit(PEPROCESS parent, PEPROCESS child, bool breakaway);
 NTSTATUS gb_ps_job_is_member(PEPROCESS process, struct gb_ps_job *job);
+/* Stop all threads of the members, also of those that join later, or let them go on. */
+NTSTATUS gb_ps_job_freeze(struct gb_ps_job *job, bool on);
+void gb_ps_job_usage(struct gb_ps_job *job, struct gb_ps_job_usage *out);
 NTSTATUS gb_ps_job_terminate(struct gb_ps_job *job, NTSTATUS exit_status);
 struct gb_ps_job *gb_ps_job_reference_for_process(PEPROCESS process);
 NTSTATUS gb_ps_job_query_pids(struct gb_ps_job *job, u64 *out, u32 max_pids,

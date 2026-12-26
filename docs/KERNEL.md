@@ -227,6 +227,22 @@ callout, `PsConvertToGuiThread` in Windows).
 - `gb_w32_is_windows_program` gives the flag. Like above, it does not check the signature yet: a
   program inside the Windows installation counts.
 
+#### Jobs
+
+Windows runs every app from a package in a job of its own, and stops the app by freezing the job.
+`nt_ps.c` has the membership, `nt_job.c` the information classes beyond the limits. Lengths,
+statuses and defaults were measured on Windows 11; `samples/job_services` tests them.
+
+- A frozen program stands still through the signals of Linux job control (`SIGSTOP`, `SIGCONT`). A
+  program can neither catch nor see them, its suspend counts stay as they are, and ending it works.
+  With nested jobs it runs only when none of them is frozen.
+- Usage is what Linux counts for the members. What a member used between the last question and its
+  end is not in the sum.
+- Kept without an effect, because Linux decides these things: background mode, virtual timers, I/O
+  and priority limits, energy tracking, and the request to swap a frozen job out.
+- Not done yet: the counters behind the wake channel stay 0, so nothing wakes a frozen app by
+  itself. A socket call that waits while its program is frozen ends with `STATUS_CANCELLED`.
+
 ### K4: security and tokens
 
 - `nt_se.c` registers the Object Manager `Token` type (`SeTokenObjectType`) with standard

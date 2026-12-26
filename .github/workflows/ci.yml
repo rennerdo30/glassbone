@@ -23,7 +23,7 @@ jobs:
         run: |
           cc -O1 -Wall -Wextra -Werror tests/test_wddm_dma.c -o "$RUNNER_TEMP/test_wddm_dma"
           "$RUNNER_TEMP/test_wddm_dma"
-          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image image_layout section_services alpc_services registry_files device_query file_names; do
+          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image image_layout section_services alpc_services registry_files device_query file_names job_services; do
             cc -O2 -Wall -Wextra -Werror -pthread -Iinclude "samples/$name/$name.c" -o "$RUNNER_TEMP/$name"
           done
 

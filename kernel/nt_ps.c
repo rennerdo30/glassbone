@@ -51,6 +51,7 @@
 #include "nt_power.h"
 #include "nt_alpc.h"
 #include "nt_iocp.h"
+#include "nt_job.h"
 #include "nt_win32k_exports.h"
 #include "driver_host.h"
 
@@ -223,6 +224,7 @@ struct gb_ps_object {
 	bool                 wnf_active; /* WNF names/subscriptions are not handles */
 	bool                 has_job; /* processes: assigned to at least one Job object */
 	struct list_head     job_links; /* processes: links into gb_ps_job.members */
+	u32                  frozen_by; /* processes: how many of these jobs are frozen */
 	u64                  etw_notification; /* processes: ETW notification event handle */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
@@ -270,12 +272,16 @@ struct gb_ps_job_link {
 	struct list_head     proc_node;
 	struct gb_ps_job    *job;
 	struct gb_ps_object *proc;
+	struct gb_ps_job_usage used; /* when somebody last asked */
 };
 
 #define GB_JOB_LIMIT_BREAKAWAY_OK        0x00000800U
 #define GB_JOB_LIMIT_SILENT_BREAKAWAY_OK 0x00001000U
 #define GB_JOB_LIMIT_KILL_ON_JOB_CLOSE   0x00002000U
 #define GB_JOB_LIMIT_FLAGS_OFFSET        0x10
+#define GB_JOB_SCHEDULING_CLASS_OFFSET   0x3C
+#define GB_JOB_SCHEDULING_CLASS_DEFAULT  5U
+#define GB_JOB_FILTER_DEFAULT            0x3FFEU /* a bit for each message */
 #define GB_JOB_MSG_ACTIVE_PROCESS_ZERO 4ULL
 #define GB_JOB_MSG_NEW_PROCESS         6ULL
 #define GB_JOB_MSG_EXIT_PROCESS        7ULL
@@ -3239,7 +3245,9 @@ void gb_ps_job_init_body(PVOID body, const void *ctx)
 	job->header.WaitListHead.Flink = &job->header.WaitListHead;
 	job->header.WaitListHead.Blink = &job->header.WaitListHead;
 	INIT_LIST_HEAD(&job->members);
-	job->completion_filter = 0x3FFU;
+	job->completion_filter = GB_JOB_FILTER_DEFAULT;
+	job->extended_limits[GB_JOB_SCHEDULING_CLASS_OFFSET] = GB_JOB_SCHEDULING_CLASS_DEFAULT;
+	gb_job_init(job);
 }
 
 void gb_ps_job_lock_acquire(void)
@@ -3250,6 +3258,143 @@ void gb_ps_job_lock_acquire(void)
 void gb_ps_job_lock_release(void)
 {
 	mutex_unlock(&gb_ps_job_lock);
+}
+
+/*
+ * gb_ps_job_lock held. A frozen program stands still completely: no thread runs, and none notices. The
+ * signals are those of job control, which a program cannot catch, and ending it still works. Unlike
+ * NtSuspendThread this does not show in the threads' suspend counts, as on Windows.
+ */
+static void gb_ps_job_freeze_member(struct gb_ps_object *proc, bool on)
+{
+	if (on ? proc->frozen_by++ : --proc->frozen_by)
+		return;
+	kill_pid(proc->pid, on ? SIGSTOP : SIGCONT, 1);
+}
+
+NTSTATUS gb_ps_job_freeze(struct gb_ps_job *job, bool on)
+{
+	struct gb_ps_job_link *cur;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	mutex_lock(&gb_ps_job_lock);
+	if (job->frozen == on) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		job->frozen = on;
+		job->swapped = false;
+		list_for_each_entry(cur, &job->members, job_node)
+			gb_ps_job_freeze_member(cur->proc, on);
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	return st;
+}
+
+/* Exact: the quick way misses up to some hundred pages for each processor. */
+static u64 gb_ps_mm_bytes(struct mm_struct *mm, int member)
+{
+	return (u64)percpu_counter_sum_positive(&mm->rss_stat[member]) << PAGE_SHIFT;
+}
+
+/* What a running program has used so far, ended threads included */
+static bool gb_ps_measure(struct gb_ps_object *proc, struct gb_ps_job_usage *u)
+{
+	struct task_struct *task = gb_ps_get_task((PEPROCESS)proc->body), *t;
+	struct mm_struct *mm;
+	u64 run_ns;
+
+	if (!task)
+		return false;
+	memset(u, 0, sizeof(*u));
+	rcu_read_lock();
+	u->user_ns = READ_ONCE(task->signal->utime);
+	u->kernel_ns = READ_ONCE(task->signal->stime);
+	u->page_faults = READ_ONCE(task->signal->min_flt) + READ_ONCE(task->signal->maj_flt);
+	u->context_switches = READ_ONCE(task->signal->nvcsw) + READ_ONCE(task->signal->nivcsw);
+	run_ns = READ_ONCE(task->signal->sum_sched_runtime);
+	for_each_thread(task, t) {
+		u->user_ns += READ_ONCE(t->utime);
+		u->kernel_ns += READ_ONCE(t->stime);
+		u->page_faults += READ_ONCE(t->min_flt) + READ_ONCE(t->maj_flt);
+		u->context_switches += READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw);
+		run_ns += READ_ONCE(t->se.sum_exec_runtime);
+#ifdef CONFIG_TASK_XACCT
+		u->reads += READ_ONCE(t->ioac.syscr);
+		u->writes += READ_ONCE(t->ioac.syscw);
+		u->read_bytes += READ_ONCE(t->ioac.rchar);
+		u->written_bytes += READ_ONCE(t->ioac.wchar);
+#endif
+#ifdef CONFIG_TASK_IO_ACCOUNTING
+		u->disk_read_bytes += READ_ONCE(t->ioac.read_bytes);
+		u->disk_written_bytes += READ_ONCE(t->ioac.write_bytes);
+#endif
+	}
+	rcu_read_unlock();
+	u->cycles = mul_u64_u64_div_u64(run_ns, tsc_khz, USEC_PER_SEC);
+	mm = get_task_mm(task);
+	if (mm) {
+		u->private_bytes = gb_ps_mm_bytes(mm, MM_ANONPAGES) + gb_ps_mm_bytes(mm, MM_SWAPENTS);
+		u->shared_bytes = gb_ps_mm_bytes(mm, MM_SHMEMPAGES);
+		mmput(mm);
+	}
+	put_task_struct(task);
+	return true;
+}
+
+static void gb_ps_job_add_usage(struct gb_ps_job_usage *sum, const struct gb_ps_job_usage *u)
+{
+	sum->user_ns += u->user_ns;
+	sum->kernel_ns += u->kernel_ns;
+	sum->cycles += u->cycles;
+	sum->page_faults += u->page_faults;
+	sum->context_switches += u->context_switches;
+	sum->reads += u->reads;
+	sum->writes += u->writes;
+	sum->read_bytes += u->read_bytes;
+	sum->written_bytes += u->written_bytes;
+	sum->disk_read_bytes += u->disk_read_bytes;
+	sum->disk_written_bytes += u->disk_written_bytes;
+}
+
+void gb_ps_job_usage(struct gb_ps_job *job, struct gb_ps_job_usage *out)
+{
+	struct gb_ps_job_link *cur;
+	struct gb_ps_job_usage u;
+
+	memset(out, 0, sizeof(*out));
+	mutex_lock(&gb_ps_job_lock);
+	if (job->gone)
+		gb_ps_job_add_usage(out, job->gone);
+	list_for_each_entry(cur, &job->members, job_node) {
+		if (gb_ps_measure(cur->proc, &u))
+			cur->used = u;
+		gb_ps_job_add_usage(out, &cur->used);
+		out->private_bytes += cur->used.private_bytes;
+		out->shared_bytes += cur->used.shared_bytes;
+	}
+	job->peak_private_bytes = max(job->peak_private_bytes, out->private_bytes);
+	out->peak_private_bytes = job->peak_private_bytes;
+	mutex_unlock(&gb_ps_job_lock);
+}
+
+/* gb_ps_job_lock held. What an ended member had used when somebody last asked stays with the job. */
+static void gb_ps_job_keep_usage(struct gb_ps_job_link *link)
+{
+	struct gb_ps_job *job = link->job;
+
+	if (!job->gone)
+		job->gone = kzalloc(sizeof(*job->gone), GFP_KERNEL);
+	if (job->gone)
+		gb_ps_job_add_usage(job->gone, &link->used);
+}
+
+/* gb_ps_job_lock held. The port for a message that the job's filter lets through, referenced */
+static PVOID gb_ps_job_port_for(const struct gb_ps_job *job, u64 message)
+{
+	if (!job->iocp || !(job->completion_filter & BIT(message)))
+		return NULL;
+	gb_ob_reference(job->iocp);
+	return job->iocp;
 }
 
 NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process)
@@ -3302,11 +3447,10 @@ NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process)
 	list_add_tail(&link->proc_node, &proc_obj->job_links);
 	job->total_processes++;
 	job->active_processes++;
-	if (job->iocp) {
-		iocp = job->iocp;
-		key = job->iocp_key;
-		gb_ob_reference(iocp);
-	}
+	if (job->frozen)
+		gb_ps_job_freeze_member(proc_obj, true);
+	iocp = gb_ps_job_port_for(job, GB_JOB_MSG_NEW_PROCESS);
+	key = job->iocp_key;
 	mutex_unlock(&gb_ps_job_lock);
 
 	if (iocp) {
@@ -3501,9 +3645,9 @@ NTSTATUS gb_ps_job_terminate(struct gb_ps_job *job, NTSTATUS exit_status)
 struct gb_ps_job_note {
 	PVOID job;
 	PVOID iocp;
+	PVOID zero_iocp; /* for the message that no program is left */
 	u64   key;
 	u64   msg;
-	bool  zero;
 };
 
 static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj)
@@ -3529,6 +3673,7 @@ static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj)
 								       proc_node);
 			struct gb_ps_job *job = link->job;
 
+			gb_ps_job_keep_usage(link);
 			list_del(&link->job_node);
 			list_del(&link->proc_node);
 			if (job->active_processes > 0)
@@ -3544,21 +3689,18 @@ static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj)
 	list_for_each_entry_safe(cur, tmp, &proc_obj->job_links, proc_node) {
 		struct gb_ps_job *job = cur->job;
 
+		gb_ps_job_keep_usage(cur);
 		list_del(&cur->job_node);
 		list_del(&cur->proc_node);
 		if (job->active_processes > 0)
 			job->active_processes--;
 		if (notes && n < cap) {
 			notes[n].job = job;
-			notes[n].iocp = NULL;
-			if (job->iocp) {
-				gb_ob_reference(job->iocp);
-				notes[n].iocp = job->iocp;
-				notes[n].key = job->iocp_key;
-				notes[n].msg = exit_st ? GB_JOB_MSG_ABNORMAL_EXIT :
-							 GB_JOB_MSG_EXIT_PROCESS;
-				notes[n].zero = (job->active_processes == 0);
-			}
+			notes[n].key = job->iocp_key;
+			notes[n].msg = exit_st ? GB_JOB_MSG_ABNORMAL_EXIT : GB_JOB_MSG_EXIT_PROCESS;
+			notes[n].iocp = gb_ps_job_port_for(job, notes[n].msg);
+			notes[n].zero_iocp = job->active_processes ? NULL :
+					     gb_ps_job_port_for(job, GB_JOB_MSG_ACTIVE_PROCESS_ZERO);
 			n++;
 		}
 		kfree(cur);
@@ -3569,10 +3711,12 @@ static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj)
 		if (notes[i].iocp) {
 			gb_iocp_post(notes[i].iocp, notes[i].key, pid_val, STATUS_SUCCESS,
 				     notes[i].msg);
-			if (notes[i].zero)
-				gb_iocp_post(notes[i].iocp, notes[i].key, 0, STATUS_SUCCESS,
-					     GB_JOB_MSG_ACTIVE_PROCESS_ZERO);
 			gb_ob_dereference(notes[i].iocp);
+		}
+		if (notes[i].zero_iocp) {
+			gb_iocp_post(notes[i].zero_iocp, notes[i].key, 0, STATUS_SUCCESS,
+				     GB_JOB_MSG_ACTIVE_PROCESS_ZERO);
+			gb_ob_dereference(notes[i].zero_iocp);
 		}
 		gb_ob_dereference(notes[i].job);
 	}
@@ -3611,6 +3755,8 @@ static void gb_ps_job_delete(PVOID object)
 	mutex_unlock(&gb_ps_job_lock);
 	if (iocp)
 		gb_ob_dereference(iocp);
+	kfree(job->gone);
+	gb_job_exit(job);
 }
 
 static const struct gb_ob_native_procs gb_ps_job_procs = {

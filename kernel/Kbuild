@@ -3,6 +3,7 @@ glassbone-y := glassbone_main.o pe_loader.o nt_exports.o nt_ps.o nt_child.o nt_p
 glassbone-y += nt_afd.o
 glassbone-y += nt_image.o
 glassbone-y += nt_nls.o
+glassbone-y += nt_job.o
 glassbone-y += nt_se_attr.o
 glassbone-y += nt_cmnotify.o
 glassbone-y += nt_audio.o

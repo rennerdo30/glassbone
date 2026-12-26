@@ -47,6 +47,8 @@
 #define GB_SE_GROUP_INTEGRITY_ENABLED  0x00000040U
 #define GB_SE_GROUP_LOGON_ID           0xC0000000U
 
+#define GB_SE_INCREASE_BASE_PRIORITY   14U /* SeIncreaseBasePriorityPrivilege */
+
 /* Privilege attributes */
 #define GB_SE_PRIV_ENABLED_BY_DEFAULT  0x00000001U
 #define GB_SE_PRIV_ENABLED             0x00000002U
