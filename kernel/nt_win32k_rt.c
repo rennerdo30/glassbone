@@ -1580,6 +1580,24 @@ static bool gb_w32_thread_has_calls(PETHREAD thread, bool running_only)
 	return found;
 }
 
+/* A thread that ended during its first window call gets its window data while it is already gone. */
+static bool gb_w32_process_has_calls(PEPROCESS process)
+{
+	unsigned long flags;
+	bool found = false;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks) && !found; i++) {
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+
+		found = READ_ONCE(gb_w32_active_tasks[i]) && f && f->caller_ethread && !f->exit_call &&
+			gb_ps_thread_process(f->caller_ethread) == process;
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	return found;
+}
+
 /* Tells the thread's calls that it is gone. With abort, throws their driver stacks away. */
 static bool gb_w32_end_calls(PETHREAD thread, bool abort, bool parked_only)
 {
@@ -1712,25 +1730,35 @@ static void gb_w32_exit_free(struct gb_w32_exit *x)
 	kfree(x);
 }
 
+enum gb_w32_exit_state {
+	GB_W32_EXIT_LATER, /* another exit of the process comes, or cleans up already */
+	GB_W32_EXIT_CALLS, /* all of them are done, but a call of a dead thread still runs */
+	GB_W32_EXIT_LAST,  /* the finished exits are the caller's: it cleans up the process */
+};
+
 /*
- * Marks the thread's part of x as done. When no other thread of the process is still ending, moves
- * the finished exits to the list and says whether the process is gone, too. While it lives, one
- * exit stays: the last task of a process need not be an NT thread, but the callout needs one.
- * All of them stay while a window thread is left: Linux can report the end of a program's last
- * task before that of another one, and win32k needs its process data for every thread.
+ * When no other thread of the process is still ending, moves the finished exits to the list and
+ * says whether the process is gone, too. While it lives, one exit stays: the last task of a process
+ * need not be an NT thread, but the callout needs one. All of them stay while a window thread is
+ * left: Linux can report the end of a program's last task before that of another one, and win32k
+ * needs its process data for every thread.
  *
- * x may be gone as soon as it is done, because another exit can finish it.
+ * x is done and may be gone, because another exit can finish it. Then that one also cleans up the
+ * process, and this one must not touch the window data.
  */
-static bool gb_w32_exit_finish(struct gb_w32_exit *x, PEPROCESS process, struct list_head *finished)
+static enum gb_w32_exit_state gb_w32_exit_finish(const struct gb_w32_exit *x, PEPROCESS process,
+						 struct list_head *finished)
 {
-	bool dead = false, pending = false, window_left;
+	bool dead = false, pending = false, listed = false, window_left;
+	enum gb_w32_exit_state state = GB_W32_EXIT_LATER;
 	struct gb_w32_exit *y, *tmp;
 	unsigned long flags;
 
-	spin_lock_irqsave(&gb_w32_exit_lock, flags);
-	x->done = true;
-	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
-	window_left = gb_ps_window_threads(process) > 0;
+	/*
+	 * Cleaning up the process during a call would take away what win32k gives to that thread: it
+	 * broke a list of dxgkrnl.
+	 */
+	window_left = gb_w32_process_has_calls(process) || gb_ps_window_threads(process) > 0;
 	/* Its end may have been reported before this entry was on the list. */
 	dead = gb_ps_signaled(process);
 
@@ -1739,15 +1767,60 @@ static bool gb_w32_exit_finish(struct gb_w32_exit *x, PEPROCESS process, struct 
 		if (y->process == process) {
 			dead |= y->process_dead;
 			pending |= !y->done;
+			listed = true;
 		}
 	}
-	pending |= dead && window_left;
-	if (!pending)
+	if (dead && listed && !pending)
+		state = window_left ? GB_W32_EXIT_CALLS : GB_W32_EXIT_LAST;
+	if (!pending && state != GB_W32_EXIT_CALLS)
 		list_for_each_entry_safe(y, tmp, &gb_w32_exits, node)
 			if (y->process == process && (dead || y != x))
 				list_move_tail(&y->node, finished);
 	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
-	return dead && !pending;
+	return state;
+}
+
+static void gb_w32_report_calls(PEPROCESS process)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks); i++) {
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+		struct task_struct *worker = READ_ONCE(gb_w32_active_tasks[i]);
+
+		if (worker && f && f->caller_ethread && !f->exit_call &&
+		    gb_ps_thread_process(f->caller_ethread) == process)
+			pr_warn("glassbone:   thread %u is still in call %#x (worker %d, in a callback: %d)\n",
+				(u32)(uintptr_t)gb_ps_thread_id(f->caller_ethread), f->ssn,
+				task_pid_nr(worker), READ_ONCE(f->in_callback));
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+}
+
+/* The calls of dead threads end by themselves or were thrown away: wait for them. */
+static bool gb_w32_exit_is_last(struct gb_w32_exit *x, PEPROCESS process, struct list_head *finished)
+{
+	enum gb_w32_exit_state state;
+	unsigned long flags;
+	u32 waited = 0;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	x->done = true;
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	while ((state = gb_w32_exit_finish(x, process, finished)) == GB_W32_EXIT_CALLS &&
+	       waited < 2U * GB_W32_EXIT_LIMIT_MS && !gb_ke_is_unloading()) {
+		wait_event_timeout(gb_w32_exit_wait, !gb_w32_process_has_calls(process),
+				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
+		waited += GB_W32_EXIT_STEP_MS;
+	}
+	if (state == GB_W32_EXIT_CALLS && !gb_ke_is_unloading()) {
+		pr_warn("glassbone: win32k keeps the data of process %u: %d window threads left\n",
+			(u32)(uintptr_t)gb_ps_process_id(process), gb_ps_window_threads(process));
+		gb_w32_report_calls(process);
+	}
+	return state == GB_W32_EXIT_LAST;
 }
 
 /* Whether another process of the session still has window data, or its clean-up still to come */
@@ -1818,7 +1891,7 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		}
 		gb_w32_release_parked(x->thread);
 	}
-	if (gb_w32_exit_finish(x, process, &finished)) {
+	if (gb_w32_exit_is_last(x, process, &finished)) {
 		PETHREAD thread = NULL;
 		struct mm_struct *mm = NULL;
 
@@ -1874,10 +1947,9 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 		return;
 	/*
 	 * A program that ended during its first window call has a thread to clean up and no process
-	 * data. The end of the process must be told all the same: the entry of the thread waits for it.
+	 * data. The other threads and the process report their end all the same: an entry waits for it.
 	 */
-	if (!found && !READ_ONCE(*gb_w32_process_slot(process)) &&
-	    !(process_dead && gb_w32_exit_is_listed(process)))
+	if (!found && !READ_ONCE(*gb_w32_process_slot(process)) && !gb_w32_exit_is_listed(process))
 		return;
 	x = kzalloc(sizeof(*x), GFP_ATOMIC);
 	if (!x || !gb_ps_reference(process)) {
