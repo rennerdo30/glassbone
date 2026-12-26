@@ -1699,6 +1699,8 @@ static bool gb_w32_exit_finish(struct gb_w32_exit *x, PEPROCESS process, struct 
 	x->done = true;
 	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
 	window_left = gb_ps_window_threads(process) > 0;
+	/* Its end may have been reported before this entry was on the list. */
+	dead = gb_ps_signaled(process);
 
 	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	list_for_each_entry(y, &gb_w32_exits, node) {
@@ -1805,6 +1807,19 @@ static void gb_w32_exit_fn(struct work_struct *work)
 	gb_ps_dereference(process);
 }
 
+static bool gb_w32_exit_is_listed(PEPROCESS process)
+{
+	const struct gb_w32_exit *x;
+	unsigned long flags;
+	bool listed = false;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	list_for_each_entry(x, &gb_w32_exits, node)
+		listed |= x->process == process;
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	return listed;
+}
+
 /*
  * Called for every NT thread that ends, and for the last task of a process, from do_exit() before
  * the task gives up its memory (Linux 6.16 and later). Must not sleep.
@@ -1823,7 +1838,14 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 			process ? (u32)(uintptr_t)gb_ps_process_id(process) : 0U,
 			thread && READ_ONCE(*gb_w32_thread_slot(thread)), found,
 			process_dead ? "gone" : "lives");
-	if (!process || (!found && !READ_ONCE(*gb_w32_process_slot(process))))
+	if (!process)
+		return;
+	/*
+	 * A program that ended during its first window call has a thread to clean up and no process
+	 * data. The end of the process must be told all the same: the entry of the thread waits for it.
+	 */
+	if (!found && !READ_ONCE(*gb_w32_process_slot(process)) &&
+	    !(process_dead && gb_w32_exit_is_listed(process)))
 		return;
 	x = kzalloc(sizeof(*x), GFP_ATOMIC);
 	if (!x || !gb_ps_reference(process)) {
