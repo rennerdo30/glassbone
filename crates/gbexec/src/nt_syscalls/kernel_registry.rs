@@ -157,7 +157,7 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
                 "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => {
                     const KEY_VALUE_PARTIAL: u64 = 2;
                     let data = if name == "NtSetValueKey" {
-                        trace_data(args[3] as u32, args[4] as *const u8, args[5] as usize)
+                        trace_data(args[3] as u32, args[4] as *const u8, args[5] as u32 as usize)
                     } else if name == "NtQueryValueKey"
                         && status == 0
                         && args[2] == KEY_VALUE_PARTIAL
