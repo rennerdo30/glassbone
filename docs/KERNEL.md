@@ -216,6 +216,10 @@ for csrss. The stages without that dependency go first:
   (`\PowerPort`) ports. `gbexec` routes all `NtAlpc*` syscalls and deferred worker-factory
   ALPC sends to `glassbone.ko` (`nt_syscalls/kernel_alpc.rs`). `lsass.exe`, `services.exe`,
   `sc.exe`, and all 7 running Windows 11 services communicate purely over Ring-0 kernel ALPC.
+  Every message a port gets has a number and one completion packet, and `AlpcBasicInformation`
+  tells the port's last number. `rpcrt4` frees a port's memory after that many completions, so
+  the two must never differ: not for disconnects, closes, refused connections or canceled
+  requests (`samples/alpc_counts` compares all of them with Windows 11).
 
 ### K7: sections, mapped views, and files
 
