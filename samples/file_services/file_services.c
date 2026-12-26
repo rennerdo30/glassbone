@@ -259,6 +259,131 @@ static uint64_t open_scratch(const char *dir, const char *leaf, uint32_t access,
 #define COPY_SIZE    200000U /* more than one internal buffer */
 #define UNTOUCHED    0x5555U
 
+#define MOUNTDEV_QUERY_DEVICE_NAME  0x004D0008U
+#define FSCTL_GET_REPARSE_POINT     0x000900A8U
+
+/* What GetVolumeNameForVolumeMountPoint and GetVolumePathName ask, as measured on Windows 11 */
+static void test_mount_queries(void)
+{
+	static const struct {
+		const char *path, *device; /* no device: a file or a folder */
+	} cases[] = {
+		{ "\\??\\C:", "\\Device\\HarddiskVolume1" },
+		{ "\\??\\X:", "\\Device\\HarddiskVolume1" }, /* the image's own registry names X: */
+		{ "\\Device\\Harddisk0\\DR0", "\\Device\\Harddisk0\\DR0" },
+		{ "\\??\\C:\\", NULL },
+		{ "\\??\\C:\\Windows", NULL },
+		{ "\\??\\C:\\Windows\\System32\\ntdll.dll", NULL },
+	};
+	int32_t s_open = svc_lookup("NtOpenFile"), s_ioctl = svc_lookup("NtDeviceIoControlFile");
+	int32_t s_fsctl = svc_lookup("NtFsControlFile");
+	uint32_t i, st;
+
+	check(s_fsctl >= 0, "NtFsControlFile is a kernel service");
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint32_t bytes = cases[i].device ? 2 * (uint32_t)strlen(cases[i].device) : 0;
+		struct {
+			uint16_t bytes, name[127];
+		} reply;
+		uint16_t wide[128];
+		struct ustr us;
+		struct obj_attr oa = { .length = sizeof(oa), .object_name = &us, .attributes = 0x40 };
+		struct iosb io = { 0, 0 };
+		uint64_t args[11] = { 0 }, h = 0;
+
+		make_ustr(&us, wide, cases[i].path);
+		args[0] = (uintptr_t)&h;
+		args[1] = 0x00100080U; /* SYNCHRONIZE | FILE_READ_ATTRIBUTES */
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[4] = 7;
+		args[5] = FILE_SYNCHRONOUS_IO_NONALERT;
+		st = svc_call(s_open, args);
+		check(st == STATUS_SUCCESS && h, cases[i].path);
+		if (st || !h)
+			continue;
+
+		memset(&reply, 0xa5, sizeof(reply));
+		memset(args, 0, sizeof(args));
+		args[0] = h;
+		args[4] = (uintptr_t)&io;
+		args[5] = MOUNTDEV_QUERY_DEVICE_NAME;
+		args[8] = (uintptr_t)&reply;
+		args[9] = sizeof(reply);
+		st = svc_call(s_ioctl, args);
+		if (!cases[i].device) {
+			check(st == 0xC000000DU, "a file or folder has no device name");
+		} else {
+			check(st == STATUS_SUCCESS && io.info == bytes + 2 && reply.bytes == bytes &&
+			      utf16_eq_ascii(reply.name, bytes, cases[i].device),
+			      "a volume tells its device name");
+			memset(&reply, 0xa5, sizeof(reply));
+			args[9] = 4;
+			st = svc_call(s_ioctl, args);
+			check(st == 0x80000005U && io.info == 2 && reply.bytes == bytes &&
+			      reply.name[0] == 0xa5a5, "a small buffer gets the length only");
+			args[9] = 2;
+			check(svc_call(s_ioctl, args) == 0xC000000DU,
+			      "a buffer below the smallest reply is refused");
+		}
+
+		io.status = UNTOUCHED;
+		io.info = UNTOUCHED;
+		args[5] = FSCTL_GET_REPARSE_POINT;
+		args[9] = 28;
+		st = svc_call(s_fsctl, args);
+		check(st == (cases[i].device ? 0xC0000010U : 0xC0000275U),
+		      "a volume has no reparse point, a file or folder is not one");
+		args[9] = 0;
+		st = svc_call(s_fsctl, args);
+		check(st == (cases[i].device ? 0xC0000010U : 0xC00000E8U),
+		      "the reparse point query needs an output buffer");
+		check(io.status == UNTOUCHED && io.info == UNTOUCHED,
+		      "a refused control leaves the status block alone");
+		close_handle(h);
+	}
+}
+
+/* A trailing backslash asks for a folder, as measured on Windows 11 */
+static void test_trailing_backslash(void)
+{
+	static const struct {
+		const char *path;
+		uint32_t status;
+	} cases[] = {
+		{ "\\??\\C:\\Windows\\System32\\ntdll.dll", STATUS_SUCCESS },
+		{ "\\??\\C:\\Windows\\System32\\ntdll.dll\\", 0xC0000103U },
+		{ "\\??\\C:\\Windows\\System32\\", STATUS_SUCCESS },
+		{ "\\??\\C:\\Windows\\gb-missing\\", STATUS_OBJECT_NAME_NOT_FOUND },
+	};
+	int32_t s_open = svc_lookup("NtOpenFile"), s_query = svc_lookup("NtQueryAttributesFile");
+	uint32_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint16_t wide[128];
+		struct ustr us;
+		struct obj_attr oa = { .length = sizeof(oa), .object_name = &us, .attributes = 0x40 };
+		struct file_basic_info info;
+		struct iosb io = { 0, 0 };
+		uint64_t args[11] = { 0 }, h = 0;
+
+		make_ustr(&us, wide, cases[i].path);
+		args[0] = (uintptr_t)&h;
+		args[1] = 0x00100080U; /* SYNCHRONIZE | FILE_READ_ATTRIBUTES */
+		args[2] = (uintptr_t)&oa;
+		args[3] = (uintptr_t)&io;
+		args[4] = 7;
+		args[5] = FILE_SYNCHRONOUS_IO_NONALERT;
+		check(svc_call(s_open, args) == cases[i].status, cases[i].path);
+		if (h)
+			close_handle(h);
+		memset(args, 0, sizeof(args));
+		args[0] = (uintptr_t)&oa;
+		args[1] = (uintptr_t)&info;
+		check(svc_call(s_query, args) == cases[i].status, "and so for its attributes");
+	}
+}
+
 /* NtCopyFileChunk as measured on Windows 11 */
 static void test_copy_file_chunk(const char *dir)
 {
@@ -784,6 +909,8 @@ int main(void)
 	}
 
 	test_copy_file_chunk(dir_nt);
+	test_mount_queries();
+	test_trailing_backslash();
 
 	/* 6. NtQueryDirectoryFile wildcard enumeration */
 	{

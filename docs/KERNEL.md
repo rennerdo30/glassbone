@@ -243,7 +243,7 @@ for csrss. The stages without that dependency go first:
   `NtWriteFile`, `NtCopyFileChunk`, `NtQueryInformationFile`, `NtSetInformationFile` (including `vfs_truncate`
   and K6b `FileCompletionInformation` IOCP posting), `NtFlushBuffersFile[Ex]`,
   `NtQueryDirectoryFile[Ex]`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and
-  `NtDeleteFile`, and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
+  `NtDeleteFile`, `NtDeviceIoControlFile`, `NtFsControlFile` (not for pipes), and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
   `ZwQueryInformationFile` to the same kernel objects.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to

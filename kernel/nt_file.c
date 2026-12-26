@@ -92,6 +92,8 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_NOT_FOUND           ((NTSTATUS)0xC0000225L)
 #define GB_STATUS_INVALID_DEV_REQ     ((NTSTATUS)0xC0000010L)
 #define GB_STATUS_DISK_FULL           ((NTSTATUS)0xC000007FL)
+#define GB_STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8L)
+#define GB_STATUS_NOT_A_REPARSE_POINT ((NTSTATUS)0xC0000275L)
 
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
@@ -143,6 +145,9 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_IOCTL_STORAGE_GET_DEVICE_NUMBER    0x002D1080U
 #define GB_IOCTL_STORAGE_QUERY_PROPERTY       0x002D1400U
 #define GB_IOCTL_VOLUME_GET_DISK_EXTENTS      0x00560000U
+#define GB_IOCTL_MOUNTDEV_QUERY_DEVICE_NAME   0x004D0008U
+#define GB_FSCTL_GET_REPARSE_POINT            0x000900A8U
+#define GB_MOUNTDEV_NAME_MIN                  4U /* sizeof(MOUNTDEV_NAME) */
 #define GB_IOCTL_MOUNTMGR_QUERY_POINTS        0x006D0008U
 #define GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATH  0x006D0030U
 #define GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATHS 0x006D0034U
@@ -2026,6 +2031,14 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path,
 	return out[0] == '/';
 }
 
+/* A trailing backslash asks for a folder: "file.txt\" is STATUS_NOT_A_DIRECTORY on Windows 11. */
+static bool gb_file_names_directory(const char *nt_path)
+{
+	size_t n = strlen(nt_path);
+
+	return n && nt_path[n - 1] == '\\';
+}
+
 /*
  * Uninstalled \Device\* paths (e.g. \Device\SrpDevice, \Device\KsecDD,
  * \Device\CNG, \Device\AppID) must return STATUS_OBJECT_NAME_NOT_FOUND rather
@@ -2959,6 +2972,10 @@ device_fail:
 			existed = true;
 			is_dir = d_is_dir(existing_path.dentry);
 			path_put(&existing_path);
+		}
+		if (existed && !is_dir && gb_file_names_directory(nt_raw)) {
+			st = GB_STATUS_NOT_A_DIRECTORY;
+			goto out_free;
 		}
 	}
 
@@ -5206,6 +5223,11 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 		goto out_free;
 	}
 	inode = d_inode(p.dentry);
+	if (!S_ISDIR(inode->i_mode) && gb_file_names_directory(nt_name)) {
+		path_put(&p);
+		st = GB_STATUS_NOT_A_DIRECTORY;
+		goto out_free;
+	}
 	gb_inode_times(inode, &ct, &at, &mt);
 	fsz = S_ISDIR(inode->i_mode) ? 0 : (u64)i_size_read(inode);
 	alloc_sz = ALIGN(fsz, 4096ULL);
@@ -7042,6 +7064,34 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 		*out_info = copy_len;
 		return STATUS_SUCCESS;
 	}
+	case GB_IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: {
+		/* MOUNTDEV_NAME: a length in bytes, then the device name without a terminator */
+		struct {
+			u16 bytes;
+			WCHAR name[48];
+		} __packed reply;
+		char name[ARRAY_SIZE(reply.name)];
+		u32 chars, total, copied, i;
+
+		if (!out_ptr || out_len < GB_MOUNTDEV_NAME_MIN)
+			return STATUS_INVALID_PARAMETER;
+		if (f->vol_is_raw_disk)
+			chars = scnprintf(name, sizeof(name), "\\Device\\Harddisk%u\\DR%u",
+					  f->vol_disk_num, f->vol_disk_num);
+		else
+			chars = scnprintf(name, sizeof(name), "\\Device\\HarddiskVolume%u",
+					  f->vol_part_num);
+		for (i = 0; i < chars; i++)
+			reply.name[i] = (WCHAR)(unsigned char)name[i];
+		reply.bytes = (u16)(chars * sizeof(WCHAR));
+		total = sizeof(reply.bytes) + reply.bytes;
+		/* A buffer that is too small gets the length only. */
+		copied = out_len < total ? (u32)sizeof(reply.bytes) : total;
+		if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, copied))
+			return STATUS_ACCESS_VIOLATION;
+		*out_info = copied;
+		return copied == total ? STATUS_SUCCESS : GB_STATUS_BUFFER_OVERFLOW;
+	}
 	case GB_IOCTL_STORAGE_GET_DEVICE_NUMBER: {
 		u32 num[3] = {
 			7U /* FILE_DEVICE_DISK */,
@@ -7376,12 +7426,48 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		st = gb_file_nsi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->is_volume) {
 		st = gb_file_volume_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
+	} else if (f->filp && f->dev_kind == GB_FILE_DEV_NONE) {
+		st = STATUS_INVALID_PARAMETER; /* NTFS: device requests are for the volume */
 	} else {
 		st = GB_STATUS_INVALID_DEV_REQ;
 	}
 
 	gb_file_write_iosb_user(iosb_ptr, st, info);
 	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, info);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/*
+ * NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode,
+ *                 InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
+ * for files, folders and volumes, as measured on Windows 11: a refused request leaves the status
+ * block alone. No file here is a reparse point, because links of the Linux file system are followed
+ * when a path is opened. Pipes are not kernel objects yet: STATUS_NOT_IMPLEMENTED leaves them to
+ * gbexec.
+ */
+NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
+{
+	u32 code = (u32)a[5], out_len = (u32)a[9];
+	PVOID obj = NULL;
+	struct gb_file *f;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	if (f->dev_kind != GB_FILE_DEV_NONE || (!f->filp && !f->is_volume))
+		st = STATUS_NOT_IMPLEMENTED;
+	else if (!a[4])
+		st = STATUS_ACCESS_VIOLATION;
+	else if (code != GB_FSCTL_GET_REPARSE_POINT || f->is_volume)
+		st = GB_STATUS_INVALID_DEV_REQ;
+	else
+		st = out_len ? GB_STATUS_NOT_A_REPARSE_POINT : GB_STATUS_INVALID_USER_BUFFER;
+	if (unlikely(gb_trace_session && st == GB_STATUS_INVALID_DEV_REQ))
+		pr_info_ratelimited("glassbone[file]: unhandled fsctl=0x%08x in=%u out=%u name=%s\n",
+				    code, (u32)a[7], out_len, f->nt_name ? f->nt_name : "?");
 	gb_ob_dereference(obj);
 	return st;
 }

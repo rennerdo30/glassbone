@@ -184,6 +184,13 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             }
             call_kernel(name, args)
         }
+        // Pipes and devices are still served here: the kernel says so for their handles.
+        "NtFsControlFile" => {
+            if !kernel_sync::is_kernel_handle(args[0]) {
+                return None;
+            }
+            call_kernel(name, args).filter(|st| *st != STATUS_NOT_IMPLEMENTED)
+        }
         _ => None,
     }
 }
