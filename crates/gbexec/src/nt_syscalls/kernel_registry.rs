@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Key paths (lower case) the kernel serves.
-const KERNEL_PREFIXES: [&str; 3] = [
+const KERNEL_PREFIXES: [&str; 4] = [
     "\\registry\\machine",
     "\\registry\\user\\.default",
     "\\registry\\user\\s-1-5-18",
+    "\\registry\\a", // hives of programs (RegLoadAppKey)
 ];
 /// Below the kernel's keys, but published by gbexec (the Linux trust store).
 const GBEXEC_EXCEPTIONS: [&str; 1] =

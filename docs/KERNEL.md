@@ -95,6 +95,13 @@ for csrss. The stages without that dependency go first:
   services.exe and the svchost groups run on it. gbexec still serves the user's own hive
   (until the real profile service loads it with `NtLoadKey`) and the root certificates it
   publishes from the Linux trust store.
+- App hives (`RegLoadAppKey`): a file mounted under `\REGISTRY\A` for as long as somebody has
+  a key of it open. Nobody opens it by name, a second load of the file returns the same key,
+  and a missing file becomes a new hive. Its changes are not journaled; they go into the file
+  when the last handle is closed.
+- `NtSaveKeyEx` writes a key as a hive file, version 1.3 or 1.5 (`cm_hive_write.c`). The test
+  `registry_files` leaves its files behind, and real Windows can load them: Windows checks more
+  than our reader does, for example that every segment of a big value has its full size.
 - Kernel handles of any type duplicate through the kernel's object manager
   (`GB_HANDLE_OP_DUPLICATE`), out of the calling process or another one.
 

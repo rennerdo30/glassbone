@@ -151,6 +151,14 @@ static bool gb_cmo_eq(const WCHAR *a, size_t an, const WCHAR *b, size_t bn)
 	return true;
 }
 
+static const WCHAR gb_cmo_app_hives[] = L"\\REGISTRY\\A";
+
+/* `p` is the key `top` or a key below it. */
+static bool gb_cmo_is_below(const WCHAR *p, size_t n, const WCHAR *top, size_t tn)
+{
+	return n >= tn && (n == tn || p[tn] == '\\') && gb_cmo_eq(p, tn, top, tn);
+}
+
 static u32 gb_cmo_hash(const WCHAR *p, size_t n)
 {
 	u32 h = 0;
@@ -300,7 +308,9 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 	u32 hdr[4];
 	loff_t pos;
 
-	if (!gb_cmo_journal)
+	/* The changes of an app hive go into its own file. */
+	if (!gb_cmo_journal || gb_cmo_is_below(key, kn, gb_cmo_app_hives,
+					       ARRAY_SIZE(gb_cmo_app_hives) - 1))
 		return;
 	if (gb_cmo_utf8(key, kn, &kb, &kl) || (vn && gb_cmo_utf8(val, vn, &vb, &vl)))
 		goto out;
@@ -799,6 +809,42 @@ int gb_cmo_import_journal(const char *path, unsigned int *imported)
 }
 
 /* ---- Init ---- */
+
+bool gb_cmo_changed_below(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k;
+	int bkt;
+
+	hash_for_each(gb_cmo_keys, bkt, k, node)
+		if ((k->created || k->masked || k->value_entries) &&
+		    gb_cmo_is_below(k->path, k->chars, p, n))
+			return true;
+	return false;
+}
+
+void gb_cmo_forget(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k;
+	struct hlist_node *tmp;
+	int bkt;
+
+	/* First out of the lists of their parents, which may go in the same pass */
+	hash_for_each(gb_cmo_keys, bkt, k, node)
+		if (gb_cmo_is_below(k->path, k->chars, p, n))
+			gb_cmo_unindex(k);
+	hash_for_each_safe(gb_cmo_keys, bkt, tmp, k, node) {
+		struct gb_cmo_val *v, *vt;
+
+		if (!gb_cmo_is_below(k->path, k->chars, p, n))
+			continue;
+		list_for_each_entry_safe(v, vt, &k->values, link)
+			gb_cmo_free_value(v);
+		hash_del(&k->node);
+		kfree(k->klass);
+		kfree(k->path);
+		kfree(k);
+	}
+}
 
 int gb_cmo_init(void)
 {

@@ -6,7 +6,7 @@
  * cell starts with its size (negative while allocated).
  *
  *   nk: flags @2, last write @4, subkey count @0x14, subkey list @0x1c,
- *       value count @0x24, value list @0x28, class @0x30, max name @0x34,
+ *       value count @0x24, value list @0x28, security @0x2c, class @0x30, max name @0x34,
  *       max class @0x38, max value name @0x3c, max value data @0x40,
  *       name length @0x48, class length @0x4a, name @0x4c
  *   lf/lh: count @2, entries {cell, hash} from 4; li: count @2, cells from 4;
@@ -14,6 +14,7 @@
  *   vk: name length @2, data length @4 (bit 31: inline), data @8, type @0xc,
  *       flags @0x10 (bit 0: ASCII name), name @0x14
  *   db: segment count @2, segment list @4
+ *   sk: security descriptor length @0x10, descriptor @0x14
  */
 #include <linux/kernel.h>
 #include <linux/fs.h>
@@ -33,6 +34,7 @@
 #define GB_NK_SUBKEY_LIST   0x1c
 #define GB_NK_VALUES        0x24
 #define GB_NK_VALUE_LIST    0x28
+#define GB_NK_SECURITY      0x2c
 #define GB_NK_CLASS         0x30
 #define GB_NK_MAX_NAME      0x34
 #define GB_NK_MAX_CLASS     0x38
@@ -42,6 +44,8 @@
 #define GB_NK_CLASS_LEN     0x4a
 #define GB_NK_NAME          0x4c
 #define GB_NK_FLAG_ASCII    0x20
+#define GB_SK_LEN           0x10
+#define GB_SK_DATA          0x14
 #define GB_VK_NAME_LEN      0x02
 #define GB_VK_DATA_LEN      0x04
 #define GB_VK_DATA          0x08
@@ -101,32 +105,23 @@ static const u8 *gb_nk(const struct gb_hive *h, u32 off, u32 *size)
 	return (c && *size >= GB_NK_NAME && c[0] == 'n' && c[1] == 'k') ? c : NULL;
 }
 
-int gb_hive_load(const char *path, struct gb_hive **out)
+int gb_hive_load_file(struct file *f, struct gb_hive **out)
 {
 	struct gb_hive *h;
-	struct file *f;
 	loff_t size, pos = 0;
 	ssize_t got;
 	int rc = 0;
 
-	f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
-	if (IS_ERR(f))
-		return PTR_ERR(f);
 	size = i_size_read(file_inode(f));
-	if (size < GB_HIVE_MIN_SIZE || size > GB_HIVE_MAX_SIZE) {
-		rc = -EINVAL;
-		goto out_file;
-	}
+	if (size < GB_HIVE_MIN_SIZE || size > GB_HIVE_MAX_SIZE)
+		return -EINVAL;
 	h = kzalloc(sizeof(*h), GFP_KERNEL);
-	if (!h) {
-		rc = -ENOMEM;
-		goto out_file;
-	}
+	if (!h)
+		return -ENOMEM;
 	h->data = vmalloc(size);
 	if (!h->data) {
 		kfree(h);
-		rc = -ENOMEM;
-		goto out_file;
+		return -ENOMEM;
 	}
 	while (pos < size) {
 		got = kernel_read(f, h->data + pos, size - pos, &pos);
@@ -140,13 +135,36 @@ int gb_hive_load(const char *path, struct gb_hive **out)
 		rc = -EINVAL;
 	if (rc) {
 		gb_hive_free(h);
-		goto out_file;
+		return rc;
 	}
 	memcpy(&h->root, h->data + GB_HIVE_ROOT_OFF, sizeof(h->root));
 	*out = h;
-out_file:
+	return 0;
+}
+
+int gb_hive_load(const char *path, struct gb_hive **out)
+{
+	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
+	int rc;
+
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	rc = gb_hive_load_file(f, out);
 	filp_close(f, NULL);
 	return rc;
+}
+
+const u8 *gb_hive_key_security(const struct gb_hive *h, u32 nk, u32 *len)
+{
+	const u8 *c, *sk;
+	u32 sz;
+
+	c = gb_nk(h, nk, &sz);
+	sk = c ? gb_cell(h, gb_u32(c, sz, GB_NK_SECURITY, GB_HCELL_NIL), &sz) : NULL;
+	if (!sk || sz < GB_SK_DATA || sk[0] != 's' || sk[1] != 'k')
+		return NULL;
+	*len = gb_u32(sk, sz, GB_SK_LEN, 0);
+	return *len && *len <= sz - GB_SK_DATA ? sk + GB_SK_DATA : NULL;
 }
 
 void gb_hive_free(struct gb_hive *hive)

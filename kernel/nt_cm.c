@@ -15,6 +15,8 @@
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/ctype.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
@@ -31,6 +33,7 @@
 #include "nt_cm.h"
 #include "nt_etw.h"
 #include "cm_hive.h"
+#include "cm_hive_write.h"
 #include "cm_overlay.h"
 #include "nt_file.h"
 #include "nt_ke.h"
@@ -43,7 +46,7 @@
 
 #define GB_CM_MAX_PATH   512
 #define GB_CM_MAX_NAME   256
-#define GB_CM_MAX_MOUNTS 64
+#define GB_CM_MAX_MOUNTS 256 /* most of them app hives */
 #define GB_CM_LINUX_PATH 640
 #define GB_CM_CCS_MAX    999
 
@@ -110,7 +113,41 @@
 #define GB_REG_CREATED_NEW_KEY     1
 #define GB_REG_OPENED_EXISTING_KEY 2
 
+/* NtLoadKeyEx flags */
+#define GB_REG_APP_HIVE            0x00000010U
+#define GB_REG_PROCESS_PRIVATE     0x00000020U
+#define GB_REG_OPEN_READ_ONLY      0x00002000U
+/* NtUnloadKey2: also with open keys, which are dead then */
+#define GB_REG_FORCE_UNLOAD        0x00000001U
+
+/* NtSaveKeyEx formats */
+#define GB_REG_STANDARD_FORMAT     1U
+#define GB_REG_LATEST_FORMAT       2U
+#define GB_REG_NO_COMPRESSION      4U
+
+#define GB_CM_BACKUP_PRIVILEGE     17ULL
+#define GB_CM_FILE_WRITE_DATA      0x00000002U
+#define GB_CM_NEW_FILE_MODE        0644
+
+#define STATUS_SHARING_VIOLATION   ((NTSTATUS)0xC0000043L)
+#define STATUS_REGISTRY_IO_FAILED  ((NTSTATUS)0xC000014DL)
+#define STATUS_NOT_REGISTRY_FILE   ((NTSTATUS)0xC000015CL)
+
+/*
+ * A hive of programs, not of the system (RegLoadAppKey). Only handles reach it, not its
+ * name; its changes go into its own file, and it goes away with its last handle. The mount
+ * and every key object have a reference.
+ */
+struct gb_cm_app_hive {
+	refcount_t   refs;
+	atomic_t     keys;       /* key objects; the hive is unloaded without any */
+	struct file *file;       /* also tells when the same file is loaded again */
+	bool         is_private; /* shared with nobody, not even in the same process */
+	bool         read_only;
+};
+
 struct gb_cm_mount {
+	struct gb_cm_app_hive *app; /* NULL for the system's own hives */
 	WCHAR           path[GB_CM_MAX_PATH];
 	size_t          chars;
 	struct gb_hive *hive;
@@ -124,6 +161,7 @@ struct gb_cm_mount {
 struct gb_cm_key {
 	struct gb_hive *hive;    /* the mount's hive; NULL above the hives */
 	u32             cell;    /* the hive's copy, GB_HCELL_NIL when only the overlay has it */
+	struct gb_cm_app_hive *app; /* set when the hive is an app hive */
 	bool            is_volatile;
 	bool            is_link; /* opened/created as the symbolic link key itself */
 	size_t          chars;
@@ -292,6 +330,7 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 			memcpy(cur_in, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
 
 		key->hive = NULL;
+		key->app = NULL;
 		key->cell = GB_HCELL_NIL;
 		key->is_volatile = false;
 		key->is_link = false;
@@ -379,6 +418,7 @@ static NTSTATUS gb_cm_resolve_opts(const WCHAR *in, size_t chars, bool open_link
 		memcpy(key->path, m->path, m->chars * sizeof(WCHAR));
 		out = m->chars;
 		key->hive = m->hive;
+		key->app = m->app;
 		cell = m->hive->root;
 		pos = m->chars;
 		while (pos < cur_len) {
@@ -810,13 +850,27 @@ NTSTATUS gb_cm_notification_sd(u64 name, struct gb_se_captured_sd **out)
 
 /* ---- Key objects ---- */
 
+static void gb_cm_app_release(struct gb_cm_app_hive *app);
+
+/* Under gb_cm_lock: as long as it is held, the hive stays. */
+static void gb_cm_app_hold(struct gb_cm_app_hive *app)
+{
+	if (!app)
+		return;
+	refcount_inc(&app->refs);
+	atomic_inc(&app->keys);
+}
+
+/* The caller holds the key's app hive, if it is in one; the object takes that over. */
 static NTSTATUS gb_cm_new_key_object(const struct gb_cm_key *key, PVOID *out)
 {
 	PVOID body;
 	NTSTATUS st = gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key), &body);
 
-	if (st)
+	if (st) {
+		gb_cm_app_release(key->app);
 		return st;
+	}
 	memcpy(body, key, sizeof(*key));
 	st = gb_ob_insert(body, 0, 0, out, NULL);
 	return st < 0 ? st : STATUS_SUCCESS;
@@ -1720,8 +1774,22 @@ static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_c
 		gb_cm_cancel_watches_for_key((struct gb_cm_key *)object);
 }
 
-static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t chars,
-				      ACCESS_MASK desired_access, ULONG attributes, PHANDLE out)
+/* Runs without gb_cm_lock: the last key of an app hive unloads it. */
+static void gb_cm_key_delete_proc(PVOID object)
+{
+	gb_cm_app_release(((struct gb_cm_key *)object)->app);
+}
+
+/* App hives have a place in the namespace, but nobody gets in by name. */
+static bool gb_cm_is_app_name(HANDLE root, const WCHAR *name, size_t chars)
+{
+	static const WCHAR top[] = L"\\REGISTRY\\A";
+
+	return !root && gb_prefix_ci(name, chars, top, ARRAY_SIZE(top) - 1);
+}
+
+static NTSTATUS gb_cm_open_any_key(HANDLE root, const WCHAR *name, size_t chars,
+				   ACCESS_MASK desired_access, ULONG attributes, PHANDLE out)
 {
 	struct gb_cm_key *key = kzalloc(sizeof(*key), GFP_KERNEL);
 	PVOID obj = NULL;
@@ -1736,6 +1804,8 @@ static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t cha
 		st = gb_cm_service_status(gb_cm_resolve_opts(key->path, n,
 							     !!(attributes & GB_OBJ_OPENLINK),
 							     key));
+		if (!st)
+			gb_cm_app_hold(key->app);
 		up_read(&gb_cm_lock);
 		if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
 			gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "open",
@@ -1749,6 +1819,14 @@ static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t cha
 	st = gb_ob_create_handle(obj, gb_cm_map_key_access(desired_access), attributes, out);
 	gb_ob_dereference(obj);
 	return st;
+}
+
+static NTSTATUS gb_cm_open_key_access(HANDLE root, const WCHAR *name, size_t chars,
+				      ACCESS_MASK desired_access, ULONG attributes, PHANDLE out)
+{
+	if (gb_cm_is_app_name(root, name, chars))
+		return STATUS_ACCESS_DENIED;
+	return gb_cm_open_any_key(root, name, chars, desired_access, attributes, out);
 }
 
 NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attributes,
@@ -1771,6 +1849,10 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 
 	if (!key || !parent) {
 		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	if (gb_cm_is_app_name(root, name, chars)) {
+		st = STATUS_ACCESS_DENIED;
 		goto out;
 	}
 	st = gb_cm_compose(root, name, chars, key->path, &n);
@@ -1814,6 +1896,8 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 				}
 			}
 		}
+		if (!st)
+			gb_cm_app_hold(key->app);
 	}
 	up_write(&gb_cm_lock);
 	gb_uac_restore_if_active();
@@ -2038,6 +2122,378 @@ static NTSTATUS gb_cm_do_nothing(struct gb_cm_key *k, void *p)
 NTSTATUS gb_cm_flush_key(HANDLE h)
 {
 	return gb_cm_with_key(h, false, gb_cm_do_nothing, NULL);
+}
+
+/* ---- Writing registry files ---- */
+
+#define GB_CM_FILETIME_1970 116444736000000000ULL
+#define GB_CM_NS_PER_TICK   100U
+
+/* Self-relative security descriptor, ACL and ACE: where the parts are */
+#define GB_CM_SD_SACL     0x0cU
+#define GB_CM_SD_DACL     0x10U
+#define GB_CM_SD_HEADER   0x14U
+#define GB_CM_ACL_COUNT   4U
+#define GB_CM_ACL_HEADER  8U
+#define GB_CM_ACE_SIZE    2U
+#define GB_CM_ACE_MASK    4U
+#define GB_CM_ACE_HEADER  8U
+#define GB_CM_GENERIC     0xF0000000U
+
+/*
+ * Files hold the rights of keys. Windows replaces generic rights when it gives an object its
+ * security; ours keep them until they are checked. Windows denies access for generic rights
+ * that it finds in a hive.
+ */
+static void gb_cm_map_acl(u8 *sd, u32 len, u32 field)
+{
+	u32 at, mask;
+	u16 count, size;
+
+	memcpy(&at, sd + field, sizeof(at));
+	if (!at || at > len || len - at < GB_CM_ACL_HEADER)
+		return;
+	memcpy(&count, sd + at + GB_CM_ACL_COUNT, sizeof(count));
+	for (at += GB_CM_ACL_HEADER; count; count--, at += size) {
+		if (len - at < GB_CM_ACE_HEADER)
+			return;
+		memcpy(&size, sd + at + GB_CM_ACE_SIZE, sizeof(size));
+		if (size < GB_CM_ACE_HEADER || size > len - at)
+			return;
+		memcpy(&mask, sd + at + GB_CM_ACE_MASK, sizeof(mask));
+		if (!(mask & GB_CM_GENERIC))
+			continue;
+		mask = gb_cm_map_key_access(mask);
+		memcpy(sd + at + GB_CM_ACE_MASK, &mask, sizeof(mask));
+	}
+}
+
+/* A copy of `sd` for a file, or of the default security without one; free with kfree() */
+static u8 *gb_cm_file_security(const u8 *sd, u32 *len)
+{
+	u8 *copy = sd ? kmemdup(sd, *len, GFP_KERNEL) : gb_se_build_default_object_sd(len);
+
+	if (copy && *len >= GB_CM_SD_HEADER) {
+		gb_cm_map_acl(copy, *len, GB_CM_SD_SACL);
+		gb_cm_map_acl(copy, *len, GB_CM_SD_DACL);
+	}
+	return copy;
+}
+
+/* A key whose values and subkeys are still to be written */
+struct gb_cm_save_item {
+	struct list_head link;
+	u32              cell; /* the key in the new file */
+	size_t           chars;
+	WCHAR            path[];
+};
+
+struct gb_cm_save {
+	struct gb_hive_writer *w;
+	struct list_head       todo;
+	const u8              *sd;      /* for keys that have none of their own */
+	u32                    sd_len;
+	struct gb_cm_key       key;     /* the key being written */
+	struct gb_cm_key       child;
+	struct gb_cm_value     value;
+};
+
+static u32 gb_cm_save_new_key(struct gb_cm_save *s, const struct gb_cm_key *k, u32 parent,
+			      bool own_sd, u16 *class_len)
+{
+	struct gb_hive_new_key n = { .is_link = k->is_link, .sd = s->sd, .sd_len = s->sd_len };
+	struct gb_cm_save_item *item;
+	struct gb_hive_key info;
+	u32 cell, len = 0;
+
+	n.name = gb_cm_leaf(k, &n.name_chars);
+	n.last_write = gb_cmo_key_time(k->path, k->chars);
+	n.class_data = gb_cmo_key_class(k->path, k->chars, &n.class_len);
+	if (k->cell != GB_HCELL_NIL && gb_hive_key_info(k->hive, k->cell, &info)) {
+		const u8 *sd = own_sd ? gb_hive_key_security(k->hive, k->cell, &len) : NULL;
+
+		if (sd) {
+			n.sd = sd;
+			n.sd_len = len;
+		}
+		n.last_write = max(n.last_write, info.last_write);
+		if (!n.class_data)
+			n.class_data = gb_hive_key_class(k->hive, k->cell, &n.class_len);
+	}
+	if (!n.class_data)
+		n.class_len = 0;
+	*class_len = n.class_len;
+	cell = gb_hive_write_key(s->w, parent, &n);
+	if (cell == GB_HCELL_NIL)
+		return cell;
+	item = kmalloc(struct_size(item, path, k->chars), GFP_KERNEL);
+	if (!item)
+		return GB_HCELL_NIL;
+	item->cell = cell;
+	item->chars = k->chars;
+	memcpy(item->path, k->path, k->chars * sizeof(WCHAR));
+	list_add(&item->link, &s->todo);
+	return cell;
+}
+
+static NTSTATUS gb_cm_save_values(struct gb_cm_save *s, u32 cell)
+{
+	u32 count = 0, i, max_name = 0, max_data = 0, *cells;
+	struct gb_cm_value *v = &s->value;
+
+	while (gb_cm_value_at(&s->key, count, v))
+		count++;
+	if (!count)
+		return STATUS_SUCCESS;
+	cells = kvmalloc_array(count, sizeof(*cells), GFP_KERNEL);
+	if (!cells)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	for (i = 0; i < count && gb_cm_value_at(&s->key, i, v); i++) {
+		u8 *copy = NULL;
+
+		if (!v->data && v->len) {
+			copy = kvmalloc(v->len, GFP_KERNEL);
+			if (!copy) {
+				kvfree(cells);
+				return STATUS_INSUFFICIENT_RESOURCES;
+			}
+			v->len = gb_cm_value_data(&s->key, v, copy, v->len);
+		}
+		cells[i] = gb_hive_write_value(s->w, v->name, v->name_chars, v->type,
+					       copy ? copy : v->data, v->len);
+		kvfree(copy);
+		max_name = max_t(u32, max_name, (u32)(v->name_chars * sizeof(WCHAR)));
+		max_data = max(max_data, v->len);
+	}
+	gb_hive_write_values(s->w, cell, cells, i, max_name, max_data);
+	kvfree(cells);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_cm_save_children(struct gb_cm_save *s, u32 cell)
+{
+	u32 count, i, n = 0, max_name = 0, max_class = 0;
+	struct gb_hive_child *children;
+	NTSTATUS st = STATUS_SUCCESS;
+	bool hinted = true;
+
+	count = gb_cm_subkey_count(&s->key, &max_name);
+	if (!count)
+		return STATUS_SUCCESS;
+	children = kvmalloc_array(count, sizeof(*children), GFP_KERNEL);
+	if (!children)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	max_name = 0;
+	for (i = 0; i < count && !st; i++) {
+		struct gb_cm_key *c = &s->child;
+		const size_t at = s->key.chars + 1;
+		u16 class_len;
+		size_t chars;
+
+		if (at + GB_CM_MAX_NAME >= GB_CM_MAX_PATH ||
+		    !gb_cm_subkey_at(&s->key, i, c->path + at, &chars))
+			break;
+		memcpy(c->path, s->key.path, s->key.chars * sizeof(WCHAR));
+		c->path[at - 1] = '\\';
+		/* A volatile key and everything below it stays in memory only. */
+		if (gb_cm_resolve_opts(c->path, at + chars, true, c) || c->is_volatile)
+			continue;
+		children[n].cell = gb_cm_save_new_key(s, c, cell, true, &class_len);
+		if (children[n].cell == GB_HCELL_NIL) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			break;
+		}
+		hinted &= gb_hive_name_hint(s->w, c->path + at, chars, &children[n].hint);
+		max_name = max_t(u32, max_name, (u32)(chars * sizeof(WCHAR)));
+		max_class = max_t(u32, max_class, class_len);
+		n++;
+	}
+	if (!st)
+		gb_hive_write_children(s->w, cell, children, n, hinted, max_name, max_class);
+	kvfree(children);
+	return st;
+}
+
+/*
+ * Writes a key and all below it into a file, as the root of a hive. Under gb_cm_lock.
+ * `sd` is the root's security, and that of keys without their own; NULL: the hive's.
+ */
+static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, const u8 *sd,
+				u32 sd_len, struct file *file)
+{
+	struct gb_cm_save *s = kvzalloc(sizeof(*s), GFP_KERNEL);
+	struct gb_cm_save_item *item, *tmp;
+	NTSTATUS st = STATUS_SUCCESS;
+	u8 *security;
+	u16 class_len;
+	int rc;
+
+	if (!s)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	INIT_LIST_HEAD(&s->todo);
+	s->w = gb_hive_writer_new(latest, ktime_get_real_ns() / GB_CM_NS_PER_TICK +
+				  GB_CM_FILETIME_1970);
+	s->sd_len = sd_len;
+	if (!sd && root->cell != GB_HCELL_NIL)
+		sd = gb_hive_key_security(root->hive, root->cell, &s->sd_len);
+	security = gb_cm_file_security(sd, &s->sd_len);
+	s->sd = security;
+	if (!s->w || !s->sd ||
+	    gb_cm_save_new_key(s, root, GB_HCELL_NIL, false, &class_len) == GB_HCELL_NIL)
+		st = STATUS_INSUFFICIENT_RESOURCES;
+	while (!st && !list_empty(&s->todo)) {
+		item = list_first_entry(&s->todo, struct gb_cm_save_item, link);
+		list_del(&item->link);
+		st = gb_cm_resolve_opts(item->path, item->chars, true, &s->key);
+		if (!st)
+			st = gb_cm_save_values(s, item->cell);
+		if (!st)
+			st = gb_cm_save_children(s, item->cell);
+		kfree(item);
+	}
+	list_for_each_entry_safe(item, tmp, &s->todo, link)
+		kfree(item);
+	if (!st) {
+		rc = gb_hive_writer_finish(s->w, file);
+		if (rc)
+			st = rc == -ENOMEM ? STATUS_INSUFFICIENT_RESOURCES :
+					     STATUS_REGISTRY_IO_FAILED;
+	}
+	gb_hive_writer_free(s->w);
+	kfree(security);
+	kvfree(s);
+	return st;
+}
+
+/* A file with nothing but a root key */
+static NTSTATUS gb_cm_write_new_hive(const WCHAR *path, size_t chars, struct file *file)
+{
+	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
+	struct gb_hive_new_key n = { 0 };
+	struct gb_hive_writer *w;
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	u8 *sd = NULL;
+	u64 now = ktime_get_real_ns() / GB_CM_NS_PER_TICK + GB_CM_FILETIME_1970;
+
+	w = gb_hive_writer_new(true, now);
+	if (root && w)
+		sd = gb_cm_file_security(NULL, &n.sd_len);
+	if (sd) {
+		memcpy(root->path, path, chars * sizeof(WCHAR));
+		root->chars = chars;
+		n.name = gb_cm_leaf(root, &n.name_chars);
+		n.sd = sd;
+		n.last_write = now;
+		gb_hive_write_key(w, GB_HCELL_NIL, &n);
+		st = gb_hive_writer_finish(w, file) ? STATUS_REGISTRY_IO_FAILED : STATUS_SUCCESS;
+	}
+	kfree(sd);
+	gb_hive_writer_free(w);
+	kfree(root);
+	return st;
+}
+
+static void gb_cm_app_put(struct gb_cm_app_hive *app)
+{
+	if (!app || !refcount_dec_and_test(&app->refs))
+		return;
+	fput(app->file);
+	kfree(app);
+}
+
+/* Under gb_cm_lock (write): the hive at `index` goes away. */
+static void gb_cm_remove_mount(u32 index)
+{
+	struct gb_cm_mount *m = &gb_cm_mounts[index];
+
+	gb_hive_free(m->hive);
+	gb_cm_app_put(m->app);
+	if (index + 1 < gb_cm_mount_count)
+		memmove(m, m + 1, (gb_cm_mount_count - index - 1) * sizeof(*m));
+	gb_cm_mount_count--;
+}
+
+/* Under gb_cm_lock (write): writes the changes into the file and unloads the hive. */
+static void gb_cm_unload_app_hive(u32 index)
+{
+	struct gb_cm_mount *m = &gb_cm_mounts[index];
+	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
+
+	if (!m->app->read_only && gb_cmo_changed_below(m->path, m->chars) &&
+	    (!root || gb_cm_resolve_opts(m->path, m->chars, true, root) ||
+	     gb_cm_save_tree(root, true, NULL, 0, m->app->file)))
+		pr_warn("glassbone: changes of an app hive are lost\n");
+	kfree(root);
+	gb_cmo_forget(m->path, m->chars);
+	gb_cm_remove_mount(index);
+}
+
+/* A key object of an app hive is gone. */
+static void gb_cm_app_release(struct gb_cm_app_hive *app)
+{
+	u32 i;
+
+	if (!app)
+		return;
+	if (atomic_dec_and_test(&app->keys)) {
+		down_write(&gb_cm_lock);
+		for (i = 0; i < gb_cm_mount_count; i++)
+			if (gb_cm_mounts[i].app == app)
+				break;
+		if (i < gb_cm_mount_count && !atomic_read(&app->keys))
+			gb_cm_unload_app_hive(i);
+		up_write(&gb_cm_lock);
+	}
+	gb_cm_app_put(app);
+}
+
+/* NtSaveKeyEx; the checks come in the order of Windows. */
+static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
+{
+	PVOID file_obj = NULL, key_obj = NULL;
+	struct gb_cm_key *cur = NULL, *k;
+	struct file *file = NULL;
+	u8 *sd = NULL;
+	u32 sd_len = 0;
+	NTSTATUS st;
+
+	if (!gb_se_single_privilege_check(GB_CM_BACKUP_PRIVILEGE, UserMode))
+		return STATUS_PRIVILEGE_NOT_HELD;
+	if (format != GB_REG_STANDARD_FORMAT && format != GB_REG_LATEST_FORMAT &&
+	    format != GB_REG_NO_COMPRESSION)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_ob_reference_user_granted(file_h, gb_io_file_object_type, GB_CM_FILE_WRITE_DATA,
+					  &file_obj);
+	if (NT_SUCCESS(st))
+		st = gb_ob_reference_user_granted(key_h, gb_cm_key_type, 0, &key_obj);
+	if (NT_SUCCESS(st)) {
+		file = gb_file_ref_object_filp(file_obj, NULL);
+		cur = kzalloc(sizeof(*cur), GFP_KERNEL);
+		st = !file ? STATUS_OBJECT_TYPE_MISMATCH :
+		     !cur ? STATUS_INSUFFICIENT_RESOURCES :
+			    gb_ob_get_security_desc(key_obj, &sd, &sd_len);
+	}
+	if (NT_SUCCESS(st)) {
+		k = key_obj;
+		down_read(&gb_cm_lock);
+		if (gb_cm_resolve_opts(k->path, k->chars, k->is_link, cur))
+			st = STATUS_KEY_DELETED;
+		else if (!cur->hive)
+			st = STATUS_ACCESS_DENIED; /* nothing above the hives */
+		else
+			st = gb_cm_save_tree(cur, format != GB_REG_STANDARD_FORMAT, sd, sd_len,
+					     file);
+		up_read(&gb_cm_lock);
+	}
+	kfree(sd);
+	kfree(cur);
+	if (file)
+		fput(file);
+	if (key_obj)
+		gb_ob_dereference(key_obj);
+	if (file_obj)
+		gb_ob_dereference(file_obj);
+	return st;
 }
 
 /* ---- System services (user-mode pointers) ---- */
@@ -2461,7 +2917,112 @@ NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a)
  * Dynamic hive loading: NtLoadKey / NtLoadKey2 / NtLoadKeyEx / NtLoadKey3
  * and NtUnloadKey / NtUnloadKey2 / NtUnloadKeyEx.
  */
-static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr,
+
+/* Opens the file of a hive. A missing or empty one becomes a new hive. */
+static NTSTATUS gb_cm_open_hive_file(const char *linux_path, const WCHAR *target, size_t chars,
+				     bool is_app, bool *read_only, struct file **out)
+{
+	struct file *f;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	f = filp_open(linux_path, (is_app && !*read_only ? O_RDWR : O_RDONLY) | O_LARGEFILE, 0);
+	if (is_app && !*read_only && (f == ERR_PTR(-EACCES) || f == ERR_PTR(-EROFS))) {
+		*read_only = true;
+		f = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
+	}
+	if (!*read_only && (f == ERR_PTR(-ENOENT) ||
+			    (!IS_ERR(f) && !i_size_read(file_inode(f))))) {
+		if (!IS_ERR(f))
+			filp_close(f, NULL);
+		f = filp_open(linux_path, O_RDWR | O_CREAT | O_LARGEFILE, GB_CM_NEW_FILE_MODE);
+		if (f == ERR_PTR(-ENOENT))
+			return STATUS_OBJECT_PATH_NOT_FOUND;
+		if (!IS_ERR(f))
+			st = gb_cm_write_new_hive(target, chars, f);
+	}
+	if (IS_ERR(f))
+		return f == ERR_PTR(-ENOENT) || f == ERR_PTR(-ENOTDIR) ? STATUS_OBJECT_NAME_NOT_FOUND :
+		       f == ERR_PTR(-ENOMEM) ? STATUS_INSUFFICIENT_RESOURCES :
+		       f == ERR_PTR(-EACCES) ? STATUS_ACCESS_DENIED : STATUS_UNSUCCESSFUL;
+	if (!NT_SUCCESS(st)) {
+		filp_close(f, NULL);
+		return st;
+	}
+	*out = f;
+	return STATUS_SUCCESS;
+}
+
+/* Under gb_cm_lock (write). The app hive, if it becomes one, is held for the caller. */
+static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *chars, u32 flags,
+				 struct gb_cm_app_hive **held)
+{
+	const bool is_app = flags & GB_REG_APP_HIVE, is_private = flags & GB_REG_PROCESS_PRIVATE;
+	bool read_only = flags & GB_REG_OPEN_READ_ONLY;
+	struct gb_cm_app_hive *app = NULL;
+	struct gb_hive *h = NULL;
+	struct gb_cm_mount *m;
+	struct file *f = NULL;
+	NTSTATUS st;
+	u32 i;
+	int rc;
+
+	for (i = 0; !is_app && i < gb_cm_mount_count; i++)
+		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars, target, *chars))
+			return STATUS_SUCCESS;
+	st = gb_cm_open_hive_file(linux_path, target, *chars, is_app, &read_only, &f);
+	if (!NT_SUCCESS(st))
+		return st;
+	for (i = 0; is_app && i < gb_cm_mount_count; i++) {
+		m = &gb_cm_mounts[i];
+		if (!m->app || file_inode(m->app->file) != file_inode(f))
+			continue;
+		/* The file is loaded already: the same key again, under its first name */
+		filp_close(f, NULL);
+		if (is_private || m->app->is_private)
+			return STATUS_SHARING_VIOLATION;
+		memcpy(target, m->path, m->chars * sizeof(WCHAR));
+		*chars = m->chars;
+		gb_cm_app_hold(m->app);
+		*held = m->app;
+		return STATUS_SUCCESS;
+	}
+	if (gb_cm_mount_count >= GB_CM_MAX_MOUNTS) {
+		filp_close(f, NULL);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	rc = gb_hive_load_file(f, &h);
+	if (!rc && is_app) {
+		app = kzalloc(sizeof(*app), GFP_KERNEL);
+		if (!app) {
+			gb_hive_free(h);
+			rc = -ENOMEM;
+		}
+	}
+	if (rc || !is_app)
+		filp_close(f, NULL);
+	if (rc)
+		return rc == -ENOMEM ? STATUS_INSUFFICIENT_RESOURCES :
+		       rc == -EINVAL ? STATUS_NOT_REGISTRY_FILE : STATUS_REGISTRY_IO_FAILED;
+	m = &gb_cm_mounts[gb_cm_mount_count++];
+	memset(m, 0, sizeof(*m));
+	m->chars = *chars;
+	memcpy(m->path, target, *chars * sizeof(WCHAR));
+	m->hive = h;
+	m->control_set = GB_HCELL_NIL;
+	m->dynamic = true;
+	if (app) {
+		refcount_set(&app->refs, 1);
+		app->file = f;
+		app->is_private = is_private;
+		app->read_only = read_only;
+		m->app = app;
+		gb_cm_app_hold(app);
+		*held = app;
+	}
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 flags,
 				      u64 ev_h_raw, ACCESS_MASK desired_access,
 				      u64 out_root_ptr, u64 iosb_ptr)
 {
@@ -2469,11 +3030,10 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr,
 	char *nt_file_utf8 = NULL, *linux_path = NULL;
 	OBJECT_ATTRIBUTES target_oa, file_oa;
 	size_t t_chars = 0, full_chars = 0, f_chars = 0, i;
-	struct gb_hive *h = NULL;
+	struct gb_cm_app_hive *held = NULL;
 	NTSTATUS st;
-	int rc;
 
-	if (!target_oa_ptr || !file_oa_ptr)
+	if (!target_oa_ptr || !file_oa_ptr || ((flags & GB_REG_APP_HIVE) && !out_root_ptr))
 		return STATUS_INVALID_PARAMETER;
 
 	target_raw = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
@@ -2514,52 +3074,17 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr,
 	}
 
 	down_write(&gb_cm_lock);
-	for (i = 0; i < gb_cm_mount_count; i++) {
-		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars,
-			     target_full, full_chars)) {
-			up_write(&gb_cm_lock);
-			st = STATUS_SUCCESS;
-			goto open_root;
-		}
-	}
-	if (gb_cm_mount_count >= GB_CM_MAX_MOUNTS) {
-		up_write(&gb_cm_lock);
-		st = STATUS_INSUFFICIENT_RESOURCES;
-		goto out;
-	}
-	rc = gb_hive_load(linux_path, &h);
-	if (rc) {
-		up_write(&gb_cm_lock);
-		if (rc == -ENOENT || rc == -ENOTDIR)
-			st = STATUS_OBJECT_NAME_NOT_FOUND;
-		else if (rc == -ENOMEM)
-			st = STATUS_INSUFFICIENT_RESOURCES;
-		else
-			st = STATUS_UNSUCCESSFUL;
-		goto out;
-	}
-	{
-		struct gb_cm_mount *m = &gb_cm_mounts[gb_cm_mount_count++];
-
-		memset(m, 0, sizeof(*m));
-		m->chars = full_chars;
-		memcpy(m->path, target_full, (full_chars + 1) * sizeof(WCHAR));
-		m->hive = h;
-		m->control_set = GB_HCELL_NIL;
-		m->dynamic = true;
-	}
+	st = gb_cm_mount_file(linux_path, target_full, &full_chars, flags, &held);
 	up_write(&gb_cm_lock);
-	st = STATUS_SUCCESS;
-
-open_root:
 	if (NT_SUCCESS(st) && out_root_ptr) {
 		HANDLE root_h = NULL;
 
-		st = gb_cm_open_key_access(NULL, target_full, full_chars, desired_access,
-					   GB_OBJ_CASE_INSENSITIVE, &root_h);
+		st = gb_cm_open_any_key(NULL, target_full, full_chars, desired_access,
+					GB_OBJ_CASE_INSENSITIVE, &root_h);
 		if (NT_SUCCESS(st))
 			st = gb_cm_put_handle(out_root_ptr, root_h);
 	}
+	gb_cm_app_release(held);
 out:
 	if (iosb_ptr) {
 		IO_STATUS_BLOCK iosb = { .Pointer = NULL };
@@ -2591,25 +3116,38 @@ out:
 
 NTSTATUS gb_svc_NtLoadKey(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0, 0);
+	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0, 0, 0);
 }
 
 NTSTATUS gb_svc_NtLoadKey2(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0, 0, 0, 0);
+	return gb_cm_load_key_common(a[0], a[1], (u32)a[2], 0, 0, 0, 0);
 }
 
 NTSTATUS gb_svc_NtLoadKeyEx(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], a[4], (ACCESS_MASK)a[5], a[6], a[7]);
+	return gb_cm_load_key_common(a[0], a[1], (u32)a[2], a[4], (ACCESS_MASK)a[5], a[6], a[7]);
 }
 
 NTSTATUS gb_svc_NtLoadKey3(const u64 *a)
 {
-	return gb_cm_load_key_common(a[0], a[1], 0, (ACCESS_MASK)a[5], a[6], 0);
+	return gb_cm_load_key_common(a[0], a[1], (u32)a[2], 0, (ACCESS_MASK)a[5], a[6], 0);
 }
 
-static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr)
+/* NtSaveKey(HANDLE Key, HANDLE File) */
+NTSTATUS gb_svc_NtSaveKey(const u64 *a)
+{
+	return gb_cm_save_key((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[1],
+			      GB_REG_STANDARD_FORMAT);
+}
+
+/* NtSaveKeyEx(HANDLE Key, HANDLE File, ULONG Format) */
+NTSTATUS gb_svc_NtSaveKeyEx(const u64 *a)
+{
+	return gb_cm_save_key((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[1], (u32)a[2]);
+}
+
+static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr, u32 flags)
 {
 	WCHAR *target_raw, *target_full;
 	OBJECT_ATTRIBUTES target_oa;
@@ -2640,16 +3178,17 @@ static NTSTATUS gb_cm_unload_key_common(u64 target_oa_ptr)
 	for (i = 0; i < gb_cm_mount_count; i++) {
 		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars,
 			     target_full, full_chars)) {
-			if (!gb_cm_mounts[i].dynamic) {
-				st = STATUS_ACCESS_DENIED;
-				break;
-			}
-			gb_hive_free(gb_cm_mounts[i].hive);
-			if (i + 1 < gb_cm_mount_count)
-				memmove(&gb_cm_mounts[i], &gb_cm_mounts[i + 1],
-					(gb_cm_mount_count - i - 1) * sizeof(gb_cm_mounts[0]));
-			gb_cm_mount_count--;
+			struct gb_cm_app_hive *app = gb_cm_mounts[i].app;
+
 			st = STATUS_SUCCESS;
+			if (!gb_cm_mounts[i].dynamic)
+				st = STATUS_ACCESS_DENIED;
+			else if (!app)
+				gb_cm_remove_mount((u32)i);
+			else if (atomic_read(&app->keys) && !(flags & GB_REG_FORCE_UNLOAD))
+				st = STATUS_CANNOT_DELETE;
+			else
+				gb_cm_unload_app_hive((u32)i);
 			break;
 		}
 	}
@@ -2662,17 +3201,17 @@ out:
 
 NTSTATUS gb_svc_NtUnloadKey(const u64 *a)
 {
-	return gb_cm_unload_key_common(a[0]);
+	return gb_cm_unload_key_common(a[0], 0);
 }
 
 NTSTATUS gb_svc_NtUnloadKey2(const u64 *a)
 {
-	return gb_cm_unload_key_common(a[0]);
+	return gb_cm_unload_key_common(a[0], (u32)a[1]);
 }
 
 NTSTATUS gb_svc_NtUnloadKeyEx(const u64 *a)
 {
-	return gb_cm_unload_key_common(a[0]);
+	return gb_cm_unload_key_common(a[0], 0);
 }
 
 /* ---- Zw* exports for drivers (kernel pointers) ---- */
@@ -3060,6 +3599,7 @@ int gb_cm_init(void)
 {
 	struct gb_ob_native_procs key_procs = {
 		.close_proc = gb_cm_key_close_proc,
+		.delete_proc = gb_cm_key_delete_proc,
 	};
 	struct gb_ob_native_procs none = { 0 };
 	unsigned long flags;
@@ -3092,8 +3632,10 @@ void gb_cm_exit(void)
 	gb_cm_cancel_watches_for_key(NULL);
 
 	down_write(&gb_cm_lock);
-	for (i = 0; i < gb_cm_mount_count; i++)
+	for (i = 0; i < gb_cm_mount_count; i++) {
 		gb_hive_free(gb_cm_mounts[i].hive);
+		gb_cm_app_put(gb_cm_mounts[i].app);
+	}
 	gb_cm_mount_count = 0;
 	gb_cm_key_type = NULL;
 	gb_cm_tx_type = NULL;

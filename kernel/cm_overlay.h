@@ -78,4 +78,9 @@ NTSTATUS gb_cmo_set_value(const WCHAR *path, size_t chars, const WCHAR *name,
 NTSTATUS gb_cmo_delete_value(const WCHAR *path, size_t chars, const WCHAR *name,
 			     size_t name_chars, bool is_volatile);
 
+/* Some change to the key or below it is kept here. */
+bool gb_cmo_changed_below(const WCHAR *path, size_t chars);
+/* Drops all changes to the key and below it: its hive has them, or is gone. Not journaled. */
+void gb_cmo_forget(const WCHAR *path, size_t chars);
+
 #endif /* _GLASSBONE_CM_OVERLAY_H */

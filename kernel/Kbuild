@@ -1,5 +1,5 @@
 obj-m += glassbone.o
-glassbone-y := glassbone_main.o pe_loader.o nt_exports.o nt_ps.o nt_child.o nt_ps_exports.o nt_ps_svc.o nt_scheduler.o nt_ob.o nt_ke.o nt_ke_obj.o nt_se.o nt_wnf.o nt_iocp.o nt_alpc.o nt_file.o nt_lock.o nt_pagefile.o nt_section.o nt_services.o nt_system_info.o nt_topology.o cm_hive.o cm_overlay.o nt_cm.o nt_etw.o nt_license.o nt_input.o nt_wddm.o nt_win32k_rt.o nt_win32k_exports.o gs_fixup.o driver_host.o nt_syscall.o win_fpu.o win64_call.o
+glassbone-y := glassbone_main.o pe_loader.o nt_exports.o nt_ps.o nt_child.o nt_ps_exports.o nt_ps_svc.o nt_scheduler.o nt_ob.o nt_ke.o nt_ke_obj.o nt_se.o nt_wnf.o nt_iocp.o nt_alpc.o nt_file.o nt_lock.o nt_pagefile.o nt_section.o nt_services.o nt_system_info.o nt_topology.o cm_hive.o cm_hive_write.o cm_overlay.o nt_cm.o nt_etw.o nt_license.o nt_input.o nt_wddm.o nt_win32k_rt.o nt_win32k_exports.o gs_fixup.o driver_host.o nt_syscall.o win_fpu.o win64_call.o
 glassbone-y += nt_afd.o
 glassbone-y += nt_cmnotify.o
 glassbone-y += nt_audio.o

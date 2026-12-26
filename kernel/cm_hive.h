@@ -44,7 +44,10 @@ struct gb_hive_key {
 	u16 class_len;
 };
 
+struct file;
 int  gb_hive_load(const char *path, struct gb_hive **out);
+/* -EINVAL when the file is no registry file */
+int  gb_hive_load_file(struct file *f, struct gb_hive **out);
 void gb_hive_free(struct gb_hive *hive);
 
 bool gb_hive_key_info(const struct gb_hive *h, u32 nk, struct gb_hive_key *out);
@@ -87,5 +90,8 @@ bool gb_hive_value_at(const struct gb_hive *h, u32 nk, u32 index, struct gb_hive
 u32 gb_hive_value_data(const struct gb_hive *h, const struct gb_hive_value *v, u8 *dst, u32 cap);
 /* The class name bytes of a key (UTF-16LE), NULL when none */
 const u8 *gb_hive_key_class(const struct gb_hive *h, u32 nk, u16 *len);
+
+/* The key's security descriptor, NULL when none */
+const u8 *gb_hive_key_security(const struct gb_hive *h, u32 nk, u32 *len);
 
 #endif /* _GLASSBONE_CM_HIVE_H */

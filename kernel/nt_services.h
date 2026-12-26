@@ -67,6 +67,8 @@ NTSTATUS gb_svc_NtFlushKey(const u64 *a);
 NTSTATUS gb_svc_NtLoadKey(const u64 *a);
 NTSTATUS gb_svc_NtLoadKey2(const u64 *a);
 NTSTATUS gb_svc_NtLoadKeyEx(const u64 *a);
+NTSTATUS gb_svc_NtSaveKey(const u64 *a);
+NTSTATUS gb_svc_NtSaveKeyEx(const u64 *a);
 NTSTATUS gb_svc_NtLoadKey3(const u64 *a);
 NTSTATUS gb_svc_NtUnloadKey(const u64 *a);
 NTSTATUS gb_svc_NtUnloadKey2(const u64 *a);

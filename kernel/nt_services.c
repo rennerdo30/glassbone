@@ -54,6 +54,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtLoadKey",                  gb_svc_NtLoadKey },
 	{ "NtLoadKey2",                 gb_svc_NtLoadKey2 },
 	{ "NtLoadKeyEx",                gb_svc_NtLoadKeyEx },
+	{ "NtSaveKey",                  gb_svc_NtSaveKey },
+	{ "NtSaveKeyEx",                gb_svc_NtSaveKeyEx },
 	{ "NtLoadKey3",                 gb_svc_NtLoadKey3 },
 	{ "NtUnloadKey",                gb_svc_NtUnloadKey },
 	{ "NtUnloadKey2",               gb_svc_NtUnloadKey2 },
