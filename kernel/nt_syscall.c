@@ -584,6 +584,16 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 		data = integrity;
 		need = sizeof(integrity);
 		break;
+	case 0xac: /* one code integrity policy */
+	case 0xbd: /* all active code integrity policies */
+	case 0xf1:
+		/* None is active. ci.dll answers that with success and length 0, not
+		 * with an empty list. The app package service asks before it registers
+		 * a package and takes an error for a failed registration.
+		 */
+		data = integrity;
+		need = 0;
+		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
 	}

@@ -625,6 +625,20 @@ static void test_code_integrity_policy_info(void)
 	      is_all_byte(buf, CI_POLICY_SIZE, 0) &&
 	      is_all_byte(buf + CI_POLICY_SIZE, sizeof(buf) - CI_POLICY_SIZE, CANARY_BYTE),
 	      "CiPolicy(0xa4): exact 32-byte buffer succeeds with zeroed policy");
+
+	/* The policies themselves: without an active one, ci.dll succeeds with length 0. */
+	for (size_t i = 0; i < 3; i++) {
+		static const uint32_t lists[] = { 0xacU, 0xbdU, 0xf1U };
+
+		ret_len = 0xDEADBEEFU;
+		CHECK(qsi(lists[i], NULL, 0, &ret_len) == STATUS_SUCCESS && ret_len == 0,
+		      "CI policy list: a size query without policies succeeds with 0");
+		memset(buf, CANARY_BYTE, sizeof(buf));
+		ret_len = 0xDEADBEEFU;
+		CHECK(qsi(lists[i], buf, sizeof(buf), &ret_len) == STATUS_SUCCESS && ret_len == 0 &&
+		      is_all_byte(buf, sizeof(buf), CANARY_BYTE),
+		      "CI policy list: nothing is written without policies");
+	}
 }
 
 static void test_processor_features_bitmap_info(void)
