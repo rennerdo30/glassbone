@@ -138,6 +138,9 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                         "[gbexec-sec] NtOpenSection(root={root_h:#x}, '{raw}', acc={:#x}) -> {st:#x}",
                         args[1]
                     );
+                    if st == STATUS_SUCCESS && raw.contains("RestrictedErrorObject-") {
+                        trace_winrt_error(unsafe { *(args[0] as *const u64) });
+                    }
                 }
             }
             if st == STATUS_OBJECT_NAME_NOT_FOUND {
@@ -217,6 +220,54 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         _ => None,
     }
+}
+
+/// WinRT passes an error from program to program in a section: its numbers and the readable texts.
+fn trace_winrt_error(section: u64) {
+    const PAGE_READONLY: u64 = 2;
+    const VIEW_UNMAP: u64 = 2;
+    const HEAD: usize = 64;
+    const SHORTEST_TEXT: usize = 4;
+    let (mut base, mut size) = (0u64, 0u64);
+    let map = [
+        section,
+        u64::MAX,
+        &raw mut base as u64,
+        0,
+        0,
+        0,
+        &raw mut size as u64,
+        VIEW_UNMAP,
+        0,
+        PAGE_READONLY,
+        0,
+    ];
+    if call_kernel("NtMapViewOfSection", &map) != Some(STATUS_SUCCESS) {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) };
+    let numbers: Vec<String> = bytes[..HEAD.min(bytes.len())]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| format!("{:08x}", u32::from_le_bytes(*w)))
+        .collect();
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|u| u16::from_le_bytes(*u))
+        .collect();
+    let texts: Vec<String> = units
+        .split(|u| !(0x20..0x7F).contains(u))
+        .filter(|text| text.len() >= SHORTEST_TEXT)
+        .map(String::from_utf16_lossy)
+        .collect();
+    eprintln!("[gbexec-winrt] error [{}] {texts:?}", numbers.join(" "));
+    let _ = call_kernel(
+        "NtUnmapViewOfSection",
+        &[u64::MAX, base, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
 }
 
 fn self_handle(handle: u64) -> bool {
