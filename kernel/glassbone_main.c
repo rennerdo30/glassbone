@@ -504,6 +504,10 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 	} else if (op.op == GB_HANDLE_OP_SYSTEM_PROCESS) {
 		op.nt_status = op.options > 1 ? STATUS_INVALID_PARAMETER :
 			gb_se_bootstrap_system_process(op.kind, op.options != 0);
+		if (NT_SUCCESS(op.nt_status) && op.options) {
+			gb_ps_set_protection(gb_ps_current_process(), GB_PS_PROTECTED_WINTCB_LIGHT);
+			op.access = GB_PS_PROTECTED_WINTCB_LIGHT;
+		}
 		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_ADOPT_CHILD) {
 		gb_child_adopt(&op);

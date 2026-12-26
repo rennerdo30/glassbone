@@ -32,6 +32,19 @@
 #define REPLAY_DENIED      UINT32_MAX
 #define AUTH_FIRST         0x1245U
 #define AUTH_PARENT        0x1246U
+#define BAD_PARAMETER      ((int32_t)0xc000000d)
+#define WINDOWS_LIGHT      0x51U /* PS_PROTECTION: signer Windows, light */
+#define CURRENT_PROCESS    UINT64_MAX
+#define PROTECTION_INFO    61U /* ProcessProtectionInformation */
+#define ID_UNIT            4U /* NT process and thread ids per Linux id */
+#define PROCESS_END        0x0001U
+#define PROCESS_READ       0x0010U
+#define PROCESS_DUP        0x0040U
+#define PROCESS_LIMITED    0x1000U
+#define PROCESS_ALL        0x1fffffU
+#define THREAD_CONTEXT     0x0010U
+#define THREAD_LIMITED     0x0800U
+#define SAME_ACCESS        2U
 
 static int fd;
 static uint64_t snapshot_event, unselected_event;
@@ -324,6 +337,120 @@ static void test_child_and_impersonation_tokens(void)
 	close_token(foreign);
 }
 
+static int32_t open_by_id(const char *name, pid_t pid, pid_t tid, uint32_t access, uint64_t *handle)
+{
+	uint64_t oa[6] = { sizeof(oa) }, id[2] = { (uint64_t)pid * ID_UNIT, (uint64_t)tid * ID_UNIT };
+
+	*handle = 0;
+	return CALL(name, PTR(handle), access, PTR(oa), PTR(id));
+}
+
+static void check_open(const char *name, pid_t pid, pid_t tid, uint32_t access, int32_t expected)
+{
+	uint64_t handle;
+	const int32_t status = open_by_id(name, pid, tid, access, &handle);
+
+	if (status != expected) {
+		fprintf(stderr, "%s access=%#x status=%#x expected=%#x\n", name, access,
+			(unsigned)status, (unsigned)expected);
+		exit(1);
+	}
+	if (handle)
+		operation(GB_HANDLE_OP_CLOSE, handle, 0, 0);
+}
+
+/* Whether a walk over all processes with this access gets to `pid`. */
+static int walk_finds(pid_t pid, uint32_t access)
+{
+	uint64_t handle = 0, next, basic[6];
+	int found = 0;
+
+	while (!CALL("NtGetNextProcess", handle, access, 0, 0, PTR(&next))) {
+		if (handle)
+			operation(GB_HANDLE_OP_CLOSE, handle, 0, 0);
+		handle = next;
+		/* A handle without a query right cannot tell its id. */
+		if (!CALL("NtQueryInformationProcess", handle, 0, PTR(basic), sizeof(basic), 0) &&
+		    basic[4] == (uint64_t)pid * ID_UNIT)
+			found = 1;
+	}
+	if (handle)
+		operation(GB_HANDLE_OP_CLOSE, handle, 0, 0);
+	return found;
+}
+
+static void protected_child(int ticket, int socket, pid_t parent)
+{
+	struct gb_handle_op op;
+	uint64_t creator, copy = 0;
+	uint8_t level = 0;
+
+	alarm(10);
+	CHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent);
+	close(fd);
+	fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+	CHECK(fd >= 0);
+	op = operation(GB_HANDLE_OP_ADOPT_CHILD, ticket, 0, 0);
+	CHECK(op.access == WINDOWS_LIGHT);
+	register_image();
+	CHECK(!CALL("NtQueryInformationProcess", CURRENT_PROCESS, PROTECTION_INFO, PTR(&level),
+		    sizeof(level), 0) && level == WINDOWS_LIGHT);
+	check_open("NtOpenProcess", getpid(), 0, PROCESS_ALL, 0);
+
+	/* It cannot be opened by passing on its own handle either. */
+	CHECK(!open_by_id("NtOpenProcess", parent, 0, PROCESS_DUP, &creator));
+	CHECK(CALL("NtDuplicateObject", CURRENT_PROCESS, CURRENT_PROCESS, creator, PTR(&copy), 0, 0,
+		   SAME_ACCESS) == ACCESS_DENIED);
+	CHECK(!CALL("NtDuplicateObject", CURRENT_PROCESS, CURRENT_PROCESS, creator, PTR(&copy),
+		    PROCESS_LIMITED, 0, 0));
+	CHECK(send(socket, &copy, sizeof(copy), MSG_NOSIGNAL) == sizeof(copy));
+	CHECK(recv(socket, &copy, sizeof(copy), 0) == 0);
+	_exit(0);
+}
+
+/* A protected process answers questions, but nobody below it gets at its memory or threads. */
+static void test_protection(void)
+{
+	static const uint32_t bad[] = { 0x01, 0x03, 0x50, 0x59, 0x91 };
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_PREPARE_CHILD };
+	const pid_t parent = getpid();
+	uint64_t copy;
+	int pair[2], status;
+	pid_t pid;
+
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		op.access = bad[i];
+		CHECK(!ioctl(fd, GLASSBONE_IOC_HANDLE, &op) && op.nt_status == BAD_PARAMETER);
+	}
+	op.access = WINDOWS_LIGHT;
+	CHECK(!ioctl(fd, GLASSBONE_IOC_HANDLE, &op) && !op.nt_status);
+	CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+	pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		close(pair[0]);
+		protected_child((int)op.handle, pair[1], parent);
+	}
+	close(pair[1]);
+	close((int)op.handle);
+	CHECK(recv(pair[0], &copy, sizeof(copy), 0) == sizeof(copy));
+	operation(GB_HANDLE_OP_CLOSE, copy, 0, 0);
+
+	check_open("NtOpenProcess", pid, 0, PROCESS_LIMITED, 0);
+	check_open("NtOpenProcess", pid, 0, PROCESS_END, 0);
+	check_open("NtOpenProcess", pid, 0, PROCESS_READ, ACCESS_DENIED);
+	check_open("NtOpenProcess", pid, 0, PROCESS_DUP | PROCESS_LIMITED, ACCESS_DENIED);
+	check_open("NtOpenProcess", pid, 0, PROCESS_ALL, ACCESS_DENIED);
+	check_open("NtOpenThread", pid, pid, THREAD_LIMITED, 0);
+	check_open("NtOpenThread", pid, pid, THREAD_CONTEXT, ACCESS_DENIED);
+	CHECK(walk_finds(pid, PROCESS_LIMITED));
+	CHECK(!walk_finds(pid, PROCESS_LIMITED | PROCESS_READ));
+	CHECK(walk_finds(parent, PROCESS_LIMITED | PROCESS_READ));
+
+	close(pair[0]);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 int main(void)
 {
 	uint64_t token, first_id, parent_id, zero_id, one_id;
@@ -384,8 +511,9 @@ int main(void)
 	CHECK(one_id != zero_id && check_identity(0, AUTH_PARENT) == parent_id);
 	CHECK(reap_last());
 	CHECK(reap_last());
+	test_protection();
 	test_child_and_impersonation_tokens();
 	close(fd);
-	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant)");
+	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant, protection)");
 	return 0;
 }

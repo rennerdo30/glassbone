@@ -622,6 +622,75 @@ static u64 gb_ps_default_affinity(void)
 	return mask ? mask : 1ULL;
 }
 
+/* ---- Protected processes ---- */
+
+#define GB_PS_PROTECTION_TYPE   0x07U /* 1: light, 2: full */
+#define GB_PS_PROTECTION_AUDIT  0x08U
+#define GB_PS_PROTECTION_FULL   2U
+#define GB_PS_MAXIMUM_ALLOWED   0x02000000U
+
+/*
+ * What a signer is protected from (ntoskrnl!RtlProtectedAccess2 of Windows 11): the signers it
+ * may open itself, one bit each, and the rights nobody below it gets, to the process and to its
+ * threads.
+ */
+static const struct {
+	u32 dominates;
+	u32 process;
+	u32 thread;
+} gb_ps_protected_access[] = {
+	{ 0x000, 0x00000, 0x00000 }, /* none */
+	{ 0x002, 0xfc7fe, 0xfe3fd }, /* Authenticode */
+	{ 0x004, 0xfc7fe, 0xfe3fd }, /* CodeGen */
+	{ 0x108, 0xfc7ff, 0xfe3ff }, /* Antimalware */
+	{ 0x110, 0xfc7ff, 0xfe3ff }, /* Lsa */
+	{ 0x13e, 0xfc6fe, 0xfe3fd }, /* Windows */
+	{ 0x17e, 0xfc7ff, 0xfe3ff }, /* WinTcb */
+	{ 0x1fe, 0xfefff, 0xff7ff }, /* WinSystem */
+	{ 0x000, 0xfc6fe, 0xfe3fd }, /* App */
+};
+
+bool gb_ps_valid_protection(u32 protection)
+{
+	const u32 type = protection & GB_PS_PROTECTION_TYPE, signer = protection >> 4;
+
+	return type && type <= GB_PS_PROTECTION_FULL && !(protection & GB_PS_PROTECTION_AUDIT) &&
+	       signer && signer < ARRAY_SIZE(gb_ps_protected_access);
+}
+
+void gb_ps_set_protection(PEPROCESS process, u8 protection)
+{
+	WRITE_ONCE(*(u8 *)gb_ps_field(process, gb_ps_layout.eprocess_protection), protection);
+}
+
+NTSTATUS gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK access, bool thread)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	const u8 theirs = READ_ONCE(*(u8 *)gb_ps_field(target, l->eprocess_protection));
+	const u32 signer = theirs >> 4;
+	u32 denied;
+	u8 own;
+
+	if (!(theirs & GB_PS_PROTECTION_TYPE) || opener == target ||
+	    signer >= ARRAY_SIZE(gb_ps_protected_access))
+		return STATUS_SUCCESS;
+	denied = thread ? gb_ps_protected_access[signer].thread :
+			  gb_ps_protected_access[signer].process;
+	/* The process that started it may end it. */
+	if (!thread && READ_ONCE(*(u64 *)gb_ps_field(target,
+				 l->eprocess_inherited_from_unique_process_id)) ==
+		       (u64)(uintptr_t)gb_ps_process_id(opener))
+		denied &= ~GB_PROCESS_TERMINATE;
+	if (!(access & (denied | GB_PS_MAXIMUM_ALLOWED)))
+		return STATUS_SUCCESS;
+	own = READ_ONCE(*(u8 *)gb_ps_field(opener, l->eprocess_protection));
+	if ((own & GB_PS_PROTECTION_TYPE) >= (theirs & GB_PS_PROTECTION_TYPE) &&
+	    own >> 4 < ARRAY_SIZE(gb_ps_protected_access) &&
+	    gb_ps_protected_access[own >> 4].dominates & BIT(signer))
+		return STATUS_SUCCESS;
+	return STATUS_ACCESS_DENIED;
+}
+
 /* ---- NtOpenProcess / NtOpenThread ---- */
 
 /* NtOpenProcess(PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES OA, PCLIENT_ID ClientId) */
@@ -666,7 +735,10 @@ NTSTATUS gb_svc_NtOpenProcess(const u64 *a)
 	if (!proc)
 		return STATUS_INVALID_CID;
 
-	st = gb_ob_create_handle(proc, gb_ps_map_process_access(desired), handle_attrs, &h);
+	st = gb_ps_check_protection(gb_ps_current_process(), proc,
+				    gb_ps_map_process_access(desired), false);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(proc, gb_ps_map_process_access(desired), handle_attrs, &h);
 	gb_ps_dereference(proc);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -714,7 +786,10 @@ NTSTATUS gb_svc_NtOpenThread(const u64 *a)
 		return STATUS_INVALID_CID;
 	}
 
-	st = gb_ob_create_handle(thrd, gb_ps_map_thread_access(desired), handle_attrs, &h);
+	st = gb_ps_check_protection(gb_ps_current_process(), gb_ps_thread_process(thrd),
+				    gb_ps_map_thread_access(desired), true);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(thrd, gb_ps_map_thread_access(desired), handle_attrs, &h);
 	gb_ps_dereference(thrd);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -3188,6 +3263,15 @@ NTSTATUS gb_svc_NtGetNextProcess(const u64 *a)
 	next = gb_ps_next_process(prev_obj);
 	if (prev_obj)
 		gb_ob_dereference(prev_obj);
+	/* Processes the caller may not open are left out. */
+	while (next && !NT_SUCCESS(gb_ps_check_protection(gb_ps_current_process(), next,
+							  gb_ps_map_process_access(desired),
+							  false))) {
+		PEPROCESS skipped = next;
+
+		next = gb_ps_next_process(skipped);
+		gb_ps_dereference(skipped);
+	}
 	if (!next)
 		return STATUS_NO_MORE_ENTRIES;
 
@@ -3240,7 +3324,10 @@ NTSTATUS gb_svc_NtGetNextThread(const u64 *a)
 	if (!next)
 		return STATUS_NO_MORE_ENTRIES;
 
-	st = gb_ob_create_handle(next, gb_ps_map_thread_access(desired), handle_attrs, &h);
+	st = gb_ps_check_protection(gb_ps_current_process(), gb_ps_thread_process(next),
+				    gb_ps_map_thread_access(desired), true);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(next, gb_ps_map_thread_access(desired), handle_attrs, &h);
 	gb_ps_dereference(next);
 	if (!NT_SUCCESS(st))
 		return st;

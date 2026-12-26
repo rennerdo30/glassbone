@@ -144,8 +144,10 @@ pub const GB_HANDLE_OP_SET_PROCESS_TOKEN: u32 = 7;
 /// Inherit from the descriptor opener into its child, before exec.
 pub const GB_HANDLE_OP_INHERIT: u32 = 8;
 /* Prepare returns a single-use descriptor for a direct child. 'handle' is
- * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS.
- * Adopt consumes the descriptor in 'handle', returning the session in 'kind'.
+ * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS and
+ * 'access' the child's PS_PROTECTION, 0 for a normal process.
+ * Adopt consumes the descriptor in 'handle', returning the session in 'kind'
+ * and the protection in 'access'.
  */
 pub const GB_HANDLE_OP_PREPARE_CHILD: u32 = 9;
 pub const GB_HANDLE_OP_ADOPT_CHILD: u32 = 10;

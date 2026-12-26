@@ -1756,6 +1756,17 @@ static NTSTATUS gb_ob_duplicate_user(const u64 *a, struct gb_handle_op *legacy)
 		st = STATUS_INSUFFICIENT_RESOURCES;
 		goto finish;
 	}
+	/* A protected process stays closed also for handles that somebody else passes on. */
+	if (gb_ps_is_process(entry.object) || gb_ps_is_thread(entry.object)) {
+		const bool thread = gb_ps_is_thread(entry.object);
+
+		st = gb_ps_check_protection(target, thread ? gb_ps_thread_process(entry.object) :
+							     (PEPROCESS)entry.object,
+					    options & GB_DUPLICATE_SAME_ACCESS ?
+					    entry.access : (ACCESS_MASK)a[4], thread);
+		if (!NT_SUCCESS(st))
+			goto finish;
+	}
 	st = gb_ob_publish_duplicate(dst_table, target, &entry, (ACCESS_MASK)a[4],
 				     attrs, options, &index, &serial);
 

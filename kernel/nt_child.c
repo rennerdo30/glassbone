@@ -89,6 +89,7 @@ struct gb_child_identity {
 	struct gb_child_session *session;
 	PVOID token;
 	u32 sid;
+	u8 protection;
 	bool breakaway;
 	atomic_t claimed;
 };
@@ -139,6 +140,10 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 		if (request.reserved)
 			return NULL;
 	}
+	if (op->access && !gb_ps_valid_protection(op->access)) {
+		op->nt_status = STATUS_INVALID_PARAMETER;
+		return NULL;
+	}
 	if (create && !gb_se_single_privilege_check(10, UserMode)) {
 		op->nt_status = STATUS_PRIVILEGE_NOT_HELD;
 		return NULL;
@@ -153,6 +158,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 		goto fail;
 	}
 	c->parent_process = proc;
+	c->protection = (u8)op->access;
 	c->breakaway = op->options & GB_PROCESS_CREATE_BREAKAWAY;
 	if (c->breakaway) {
 		op->nt_status = gb_ps_job_check_breakaway(proc);
@@ -238,7 +244,9 @@ void gb_child_adopt(struct gb_handle_op *op)
 		op->nt_status = gb_ps_job_inherit(c->parent_process, proc, c->breakaway);
 	if (NT_SUCCESS(op->nt_status)) {
 		gb_ps_set_child_session(proc, c->session);
+		gb_ps_set_protection(proc, c->protection);
 		op->kind = c->sid;
+		op->access = c->protection;
 	}
 done:
 	fput(file);

@@ -181,6 +181,23 @@ both ways.
   `NtDuplicateObject`. `lsass.exe`, `services.exe`, and all 7 running Windows 11 services run
   on it.
 
+#### Protected processes
+
+A process carries the `PS_PROTECTION` byte that Windows gives it: what its creator asks for
+(`PsAttributeProtectionLevel`), or the level from the kernel's own list (smss, csrss, wininit,
+services and a few more). The service manager asks for the level in `LaunchProtected`. The License
+Service, for example, ends at once when it is not protected.
+
+- `gb_ps_check_protection` holds the access rules of Windows 11: who may open whom, and which
+  rights nobody below gets. They apply to opening processes and threads, to walking over them and
+  to handles that are passed on. The process that started a protected one may still end it.
+- `gbexec` finds the level when it starts a program, the kernel keeps it and hands it to the
+  child. The PEB says it as well.
+- Not checked yet: the image's signature. Windows gives a level only to images signed for it. We
+  give it only to programs inside the Windows installation.
+- Linux is outside of this. Its root user can read every process.
+- `samples/ps_child` tests the rules.
+
 ### K4: security and tokens
 
 - `nt_se.c` registers the Object Manager `Token` type (`SeTokenObjectType`) with standard

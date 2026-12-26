@@ -28,12 +28,15 @@ pub fn init() -> Result<(), i32> {
     }
     let initial = std::env::var("GLASSBONE_BOOT_PROCESS").as_deref() == Ok("1");
     if std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system")) {
-        return super::creation::handle_op(&mut glassbone_uapi::GbHandleOp {
+        let mut op = glassbone_uapi::GbHandleOp {
             op: glassbone_uapi::GB_HANDLE_OP_SYSTEM_PROCESS,
             kind: crate::process_session_id(),
             options: u32::from(initial),
             ..Default::default()
-        });
+        };
+        super::creation::handle_op(&mut op)?;
+        super::creation::set_own_protection(&op);
+        return Ok(());
     }
     if initial {
         return Err(super::STATUS_INVALID_PARAMETER);

@@ -95,6 +95,7 @@ pub(crate) fn adopt() -> Result<Option<u32>, i32> {
         ..Default::default()
     };
     handle_op(&mut op)?;
+    set_own_protection(&op);
     // On success the kernel has authenticated the descriptor and parent.
     drop(unsafe { File::from_raw_fd(fd) });
     Ok(Some(op.kind))
@@ -210,6 +211,7 @@ fn spawn(
     cmd: &mut Command,
     token: u64,
     flags: u32,
+    protection: u8,
     selected: Vec<u64>,
     env: Option<&[u8]>,
     parameters: Option<&[u8]>,
@@ -247,6 +249,7 @@ fn spawn(
                 token
             },
             options: flags,
+            access: u32::from(protection),
             ..Default::default()
         };
         if let Err(st) = handle_op(&mut op) {
@@ -454,6 +457,73 @@ fn read_environment(address: u64) -> Result<Option<Vec<u8>>, i32> {
 /// `PsAttributeJobList`: the jobs a process joins before its first instruction.
 const PS_ATTRIBUTE_JOB_LIST: u64 = 19;
 const JOB_LIST_LIMIT: usize = 4096;
+/// `PsAttributeProtectionLevel`: a PS_PROTECTION byte, in the attribute itself.
+const PS_ATTRIBUTE_PROTECTION_LEVEL: u64 = 17;
+/// `PROCESS_CREATE_FLAGS_PROTECTED_PROCESS`
+const CREATE_PROTECTED: u32 = 0x40;
+/// PS_PROTECTION: the type in the low bits, 1 for "light" and 2 for full protection
+const PROTECTION_TYPE: u8 = 7;
+const PROTECTED_FULL: u8 = 2;
+/// Asked for with the flag alone: Authenticode, full
+const PROTECTED_AUTHENTICODE: u8 = 0x12;
+const STATUS_INVALID_IMAGE_HASH: i32 = 0xc000_0428u32 as i32;
+
+/// Programs in System32 that Windows always protects (ntoskrnl!SeMsMinTCBList).
+const PROTECTED_IMAGES: [(&str, u8); 12] = [
+    ("smss.exe", 0x61),
+    ("werfaultsecure.exe", 0x62),
+    ("csrss.exe", 0x61),
+    ("services.exe", 0x61),
+    ("sppsvc.exe", 0x52),
+    ("genvalobj.exe", 0x52),
+    ("wininit.exe", 0x61),
+    ("securityhealthservice.exe", 0x51),
+    ("sgrm/sgrmbroker.exe", 0x62),
+    ("sihclient.exe", 0x51),
+    ("azshci/hcisvc.exe", 0x61),
+    ("fclip.exe", 0x51),
+];
+
+/// The protection of a new process, 0 for none. What the creator asks for comes first, then
+/// the kernel's own list; full protection from the list needs the flag as well.
+///
+/// Windows also verifies that the image's signature reaches the level. We cannot check signatures
+/// yet; only programs of the installation itself get a protection.
+fn protection(exe: &Path, windows: &Path, flags: u32, asked: Option<u8>) -> Result<u8, i32> {
+    let flagged = flags & CREATE_PROTECTED != 0;
+    let lower = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
+    let listed = lower(exe)
+        .strip_prefix(&format!("{}/system32/", lower(windows)))
+        .and_then(|name| PROTECTED_IMAGES.iter().find(|(n, _)| *n == name))
+        .map(|&(_, level)| level)
+        .filter(|&level| flagged || level & PROTECTION_TYPE != PROTECTED_FULL);
+    let level = asked
+        .or(listed)
+        .unwrap_or(if flagged { PROTECTED_AUTHENTICODE } else { 0 });
+    let installed = windows.parent().is_some_and(|root| exe.starts_with(root));
+    if level != 0 && !installed {
+        return Err(STATUS_INVALID_IMAGE_HASH);
+    }
+    Ok(level)
+}
+
+/// This process' own PS_PROTECTION, as the kernel told it at its start
+static OWN_PROTECTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(super) fn set_own_protection(op: &GbHandleOp) {
+    OWN_PROTECTION.store(op.access as u8, Ordering::Release);
+}
+
+/// The bits PEB->BitField has for it: IsProtectedProcess and IsProtectedProcessLight
+pub(crate) fn peb_protection_bits() -> u8 {
+    const IS_PROTECTED: u8 = 0x02;
+    const IS_PROTECTED_LIGHT: u8 = 0x40;
+    match OWN_PROTECTION.load(Ordering::Acquire) & PROTECTION_TYPE {
+        0 => 0,
+        PROTECTED_FULL => IS_PROTECTED,
+        _ => IS_PROTECTED | IS_PROTECTED_LIGHT,
+    }
+}
 
 #[derive(Default)]
 struct Attributes {
@@ -464,6 +534,7 @@ struct Attributes {
     jobs: Vec<u64>,
     client: (u64, u64),
     image_info: (u64, u64),
+    protection: Option<u8>,
 }
 
 impl Attributes {
@@ -494,6 +565,7 @@ impl Attributes {
                 // PsAttributeErrorMode is a scalar. AppContainer membership
                 // comes from the validated primary token, never this value.
                 9 if n == 4 => result.error_mode = Some(value as u32),
+                PS_ATTRIBUTE_PROTECTION_LEVEL if n == 1 => result.protection = Some(value as u8),
                 11 if (8..=8 * 1024 * 1024).contains(&n) && n.is_multiple_of(8) => {
                     result.handles.resize(n / 8, 0);
                     transfer(value, result.handles.as_mut_ptr() as u64, n, false)?;
@@ -504,7 +576,7 @@ impl Attributes {
                     result.jobs.resize(n / 8, 0);
                     transfer(value, result.jobs.as_mut_ptr() as u64, n, false)?;
                 }
-                2 | 3 | 5 | 6 | 9 | 11 | PS_ATTRIBUTE_JOB_LIST => {
+                2 | 3 | 5 | 6 | 9 | 11 | PS_ATTRIBUTE_PROTECTION_LEVEL | PS_ATTRIBUTE_JOB_LIST => {
                     return Err(STATUS_INVALID_PARAMETER);
                 }
                 _ => {}
@@ -856,10 +928,18 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
             cmd.current_dir(path);
         }
     }
+    let level = protection(&exe, &root, flags, attr.protection)?;
+    if level != 0 {
+        eprintln!(
+            "[gbexec-proc] {} starts protected, level {level:#x}",
+            exe.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
     let child = spawn(
         &mut cmd,
         attr.token,
         flags,
+        level,
         attr.handles,
         env.as_deref(),
         captured.as_deref(),
@@ -1041,6 +1121,35 @@ mod tests {
             Attributes::capture(odd.as_ptr() as u64),
             Err(STATUS_INVALID_PARAMETER)
         ));
+    }
+
+    #[test]
+    fn protection_follows_the_creator_then_the_list() {
+        let windows = Path::new("/w/Windows");
+        let level = |exe: &str, flags, asked| protection(Path::new(exe), windows, flags, asked);
+        assert_eq!(level("/w/Windows/System32/csrss.exe", 0, None), Ok(0x61));
+        assert_eq!(level("/w/Windows/System32/Services.exe", 0, None), Ok(0x61));
+        assert_eq!(level("/w/Windows/System32/svchost.exe", 0, None), Ok(0));
+        assert_eq!(
+            level("/w/Windows/System32/svchost.exe", 0x40, Some(0x51)),
+            Ok(0x51)
+        );
+        // Full protection from the list only with the flag
+        assert_eq!(level("/w/Windows/System32/sppsvc.exe", 0, None), Ok(0));
+        assert_eq!(
+            level("/w/Windows/System32/sppsvc.exe", 0x40, None),
+            Ok(0x52)
+        );
+        assert_eq!(level("/w/Windows/notepad.exe", 0x40, None), Ok(0x12));
+        // The names count in System32 only, and nothing outside the installation is protected
+        assert_eq!(level("/w/Windows/csrss.exe", 0, None), Ok(0));
+        assert_eq!(
+            level("/home/csrss.exe", 0x40, None),
+            Err(STATUS_INVALID_IMAGE_HASH)
+        );
+        let attrs = [40u64, 0x60011, 1, 0x51, 0];
+        let parsed = Attributes::capture(attrs.as_ptr() as u64).unwrap();
+        assert_eq!(parsed.protection, Some(0x51));
     }
 
     #[test]

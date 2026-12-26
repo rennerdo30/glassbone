@@ -266,12 +266,16 @@ struct gb_load_image_set {
  */
 #define GB_HANDLE_OP_INHERIT 8
 /* Prepare returns a single-use descriptor for a direct child. 'handle' is
- * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS.
- * Adopt consumes the descriptor in 'handle', returning the session in 'kind'.
+ * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS and
+ * 'access' the child's PS_PROTECTION, 0 for a normal process.
+ * Adopt consumes the descriptor in 'handle', returning the session in 'kind'
+ * and the protection in 'access'.
  */
 #define GB_HANDLE_OP_PREPARE_CHILD 9
 #define GB_HANDLE_OP_ADOPT_CHILD 10
-/* Privileged launcher only. kind = requested session, options = initial process. */
+/* Privileged launcher only. kind = requested session, options = initial process.
+ * The initial process, the session manager, is protected: see 'access'.
+ */
 #define GB_HANDLE_OP_SYSTEM_PROCESS 11
 /* PREPARE_CHILD with inheritance. On entry handle points to the request.
  * The creator snapshots an optional list of u64 handle values, or all

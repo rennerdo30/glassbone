@@ -3938,6 +3938,7 @@ fn main() -> ExitCode {
             ] {
                 ptr::write_unaligned(peb.add(off).cast::<u32>(), u32::from(field));
             }
+            *peb.add(3) |= nt_syscalls::creation::peb_protection_bits(); // BitField
             // Leave PEB->Ldr NULL so real ntdll!LdrpInitializeProcess builds its own authentic Ldr!
             ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), peb.add(0x18), 8);
         }
