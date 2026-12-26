@@ -3517,6 +3517,12 @@ fn main() -> ExitCode {
         const PR_SET_PTRACER: i64 = 0x5961_6d61;
         syscall(SYS_PRCTL, PR_SET_PTRACER, -1i64, 0i64, 0i64, 0i64);
 
+        // Windows memory comes in 4 KB pages unless a program asks for large ones. Linux gives an
+        // area of 2 MB one huge page at the first touch, and every thread has two stacks of that
+        // size: a service with 80 threads took 180 MB for them.
+        const PR_SET_THP_DISABLE: i64 = 41;
+        syscall(SYS_PRCTL, PR_SET_THP_DISABLE, 1i64, 0i64, 0i64, 0i64);
+
         // Raise soft RLIMIT_NOFILE (default 1024 on many Linux desktops) so
         // multi-process Chromium/Steam and modern games never exhaust FDs.
         const SYS_PRLIMIT64: i64 = 302;
