@@ -197,6 +197,7 @@ struct gb_ps_object {
 	NTSTATUS             thread_exit_status;
 	u64                  exec_id; /* process image generation at Ps creation */
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
+	atomic_t             window_threads; /* processes: threads with a Win32Thread */
 	s8                   priority_delta; /* threads: requested offset before class clamping */
 	u32                  session_id; /* processes */
 	struct gb_child_session *child_session;
@@ -2374,6 +2375,30 @@ PETHREAD gb_ps_next_thread(PEPROCESS process, PETHREAD prev)
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return found ? (PETHREAD)found->body : NULL;
+}
+
+/* Sets or clears a thread's window data; clearing only succeeds while it still is `prev`. The process
+ * counts its threads with window data, because win32k's process cleanup has to come after theirs.
+ */
+void gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev)
+{
+	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	PVOID *slot = (PVOID *)gb_ps_at(obj, L.kthread_win32_thread), old;
+
+	if (win32_thread) {
+		old = xchg(slot, win32_thread);
+		if (!old)
+			atomic_inc(&obj->process->window_threads);
+	} else if (prev) {
+		old = cmpxchg(slot, prev, NULL);
+		if (old == prev)
+			atomic_dec(&obj->process->window_threads);
+	}
+}
+
+bool gb_ps_has_window_threads(PEPROCESS process)
+{
+	return atomic_read(&container_of((u8 *)process, struct gb_ps_object, body[0])->window_threads) > 0;
 }
 
 NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes)

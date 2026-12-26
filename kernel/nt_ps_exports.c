@@ -75,15 +75,8 @@ static PVOID NTAPI ps_PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(PHANDL
 /* Sets Win32Thread; clearing it only succeeds while it still holds `prev`. */
 static void NTAPI ps_PsSetThreadWin32Thread(PETHREAD thread, PVOID win32_thread, PVOID prev)
 {
-	PVOID *slot;
-
-	if (unlikely(!thread))
-		return;
-	slot = &F(thread, L.kthread_win32_thread, PVOID);
-	if (win32_thread)
-		xchg(slot, win32_thread);
-	else
-		cmpxchg(slot, prev, NULL);
+	if (likely(thread))
+		gb_ps_set_win32_thread(thread, win32_thread, prev);
 }
 
 static PVOID NTAPI ps_PsGetCurrentProcessWin32Process(void)

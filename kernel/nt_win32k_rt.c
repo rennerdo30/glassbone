@@ -193,6 +193,11 @@ static void gb_w32_sync_current_teb(PETHREAD thr)
 		WRITE_ONCE(*(u64 *)gb_ps_field(thr, gb_ps_layout.kthread_teb), gs);
 }
 
+static PVOID *gb_w32_thread_slot(PETHREAD thread)
+{
+	return (PVOID *)gb_ps_field(thread, gb_ps_layout.kthread_win32_thread);
+}
+
 static NTSTATUS gb_w32_invoke_callout(u32 callout_id, PVOID object, u32 flags)
 {
 	PVOID callout_fn = gb_ps_get_win32_callouts();
@@ -524,7 +529,7 @@ static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 			if (!NT_SUCCESS(st)) {
 				/* CSRSS can have connected the client before its first syscall. */
 				if (!w32t)
-					WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+					gb_ps_set_win32_thread(thr, NULL, READ_ONCE(*gb_w32_thread_slot(thr)));
 				if (!w32p)
 					WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
 				mutex_unlock(&gb_w32_gui_conv_lock);
@@ -573,7 +578,7 @@ static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 						    (unsigned long long)client_base);
 		}
 		if (!NT_SUCCESS(st))
-			WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+			gb_ps_set_win32_thread(thr, NULL, READ_ONCE(*gb_w32_thread_slot(thr)));
 	}
 	return st;
 }
@@ -1497,11 +1502,6 @@ static LIST_HEAD(gb_w32_exits);
 static DEFINE_SPINLOCK(gb_w32_exit_lock);
 static struct workqueue_struct *gb_w32_exit_queue;
 
-static PVOID *gb_w32_thread_slot(PETHREAD thread)
-{
-	return (PVOID *)gb_ps_field(thread, gb_ps_layout.kthread_win32_thread);
-}
-
 static PVOID *gb_w32_process_slot(PEPROCESS process)
 {
 	return (PVOID *)gb_ps_field(process, gb_ps_layout.eprocess_win32_process);
@@ -1661,24 +1661,33 @@ static void gb_w32_exit_free(struct gb_w32_exit *x)
  * Marks the thread's part of x as done. When no other thread of the process is still ending, moves
  * the finished exits to the list and says whether the process is gone, too. While it lives, one
  * exit stays: the last task of a process need not be an NT thread, but the callout needs one.
+ * All of them stay while a window thread is left: Linux can report the end of a program's last
+ * task before that of another one, and win32k needs its process data for every thread.
+ *
+ * x may be gone as soon as it is done, because another exit can finish it.
  */
-static bool gb_w32_exit_finish(struct gb_w32_exit *x, struct list_head *finished)
+static bool gb_w32_exit_finish(struct gb_w32_exit *x, PEPROCESS process, struct list_head *finished)
 {
-	bool dead = false, pending = false;
+	bool dead = false, pending = false, window_left;
 	struct gb_w32_exit *y, *tmp;
 	unsigned long flags;
 
 	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	x->done = true;
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	window_left = gb_ps_has_window_threads(process);
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	list_for_each_entry(y, &gb_w32_exits, node) {
-		if (y->process == x->process) {
+		if (y->process == process) {
 			dead |= y->process_dead;
 			pending |= !y->done;
 		}
 	}
+	pending |= dead && window_left;
 	if (!pending)
 		list_for_each_entry_safe(y, tmp, &gb_w32_exits, node)
-			if (y->process == x->process && (dead || y != x))
+			if (y->process == process && (dead || y != x))
 				list_move_tail(&y->node, finished);
 	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
 	return dead && !pending;
@@ -1690,16 +1699,18 @@ static void gb_w32_exit_fn(struct work_struct *work)
 	PEPROCESS process = x->process;
 	LIST_HEAD(finished);
 
+	if (!gb_ps_reference(process))
+		return;
 	if (x->thread) {
 		gb_w32_settle_thread(x->thread);
 		if (READ_ONCE(*gb_w32_thread_slot(x->thread))) {
 			gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread,
 					    GB_W32_THREAD_EXIT);
-			WRITE_ONCE(*gb_w32_thread_slot(x->thread), NULL);
+			gb_ps_set_win32_thread(x->thread, NULL, READ_ONCE(*gb_w32_thread_slot(x->thread)));
 		}
 		gb_w32_release_parked(x->thread);
 	}
-	if (gb_w32_exit_finish(x, &finished)) {
+	if (gb_w32_exit_finish(x, process, &finished)) {
 		PETHREAD thread = NULL;
 		struct mm_struct *mm = NULL;
 
@@ -1717,6 +1728,7 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		list_del(&y->node);
 		gb_w32_exit_free(y);
 	}
+	gb_ps_dereference(process);
 }
 
 /*
@@ -2070,9 +2082,11 @@ void gb_w32_teardown_current_process(void)
 		return;
 	if (READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread))) {
 		(void)gb_w32_invoke_callout(1, thr, 1); /* ThreadCallout Exit */
-		WRITE_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread), NULL);
+		gb_ps_set_win32_thread(thr, NULL, READ_ONCE(*gb_w32_thread_slot(thr)));
 	}
-	if (READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process))) {
+	/* Other threads may still have windows. The process ends after the last of them. */
+	if (!gb_ps_has_window_threads(proc) &&
+	    READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process))) {
 		(void)gb_w32_invoke_callout(0, proc, 0); /* ProcessCallout Exit */
 		WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
 	}

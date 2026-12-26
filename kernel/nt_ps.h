@@ -273,6 +273,8 @@ bool      gb_ps_capture_image_info(u64 image_base, u32 image_size, void *out_64)
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
+void      gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev);
+bool      gb_ps_has_window_threads(PEPROCESS process);
 bool      gb_nt_registered_image(struct task_struct *task, char *dst, size_t cap);
 NTSTATUS  gb_ps_query_system_process_info(const u64 *a);
 NTSTATUS  gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len);
