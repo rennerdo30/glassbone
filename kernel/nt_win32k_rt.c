@@ -128,8 +128,15 @@ static ULONG NTAPI rt_KeAddSystemServiceTable(PVOID base, PVOID count, ULONG lim
  * win32k.sys callback registered via PsEstablishWin32Callouts.
  *   +0x00 state:  2 = current session
  *   +0x10 object: PEPROCESS (callout 0) or PETHREAD (callout 1)
- *   +0x18 flags:  callout 0: 1=create, 0=exit; callout 1: 0=init, 1=exit
+ *   +0x18 flags:  callout 0: 1=create (2=signed by Windows), 0=exit; callout 1: 0=init, 1=exit
  */
+#define GB_W32_CALLOUT_PROCESS        0U
+#define GB_W32_CALLOUT_THREAD         1U
+#define GB_W32_PROCESS_EXIT           0U
+#define GB_W32_PROCESS_CREATE         1U
+#define GB_W32_PROCESS_WINDOWS_SIGNED 2U
+#define GB_W32_THREAD_EXIT            1U
+
 struct gb_w32_callout_params {
 	u32  state;
 	u32  pad0;
@@ -507,6 +514,32 @@ static NTSTATUS gb_w32_pin_environment(PETHREAD thr, PEPROCESS proc,
 	return STATUS_SUCCESS;
 }
 
+/*
+ * Windows tells win32k whether the main program is signed as a part of Windows
+ * (PsConvertToGuiThread). A shell program (with an .imrsiv section) may then use the window bands
+ * above normal windows; the taskbar needs that. As with protected processes the signature itself
+ * is not checked yet: a program inside the Windows installation counts.
+ */
+static bool gb_w32_is_windows_program(PEPROCESS process)
+{
+	static const char * const windows[] = {
+		"\\Device\\HarddiskVolume1\\Windows\\", "C:\\Windows\\"
+	};
+	char *path = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	bool found = false;
+	u32 i;
+
+	if (!path)
+		return false;
+	if (gb_ps_copy_process_image_path(process, path, GLASSBONE_MAX_WIN_PATH)) {
+		strreplace(path, '/', '\\');
+		for (i = 0; i < ARRAY_SIZE(windows); i++)
+			found |= !strncasecmp(path, windows[i], strlen(windows[i]));
+	}
+	kfree(path);
+	return found;
+}
+
 static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 {
 	NTSTATUS st = STATUS_SUCCESS;
@@ -523,7 +556,10 @@ static NTSTATUS gb_w32_convert_thread(PETHREAD thr, PEPROCESS proc)
 			if (unlikely(gb_trace_session))
 				gb_w32_trace_active_frames("pre-ProcessCallout",
 							   gb_ps_process_session_id(proc));
-			st = gb_w32_invoke_callout(0, proc, 1); /* ProcessCallout Create */
+			st = gb_w32_invoke_callout(GB_W32_CALLOUT_PROCESS, proc,
+						   GB_W32_PROCESS_CREATE |
+						   (gb_w32_is_windows_program(proc) ?
+						    GB_W32_PROCESS_WINDOWS_SIGNED : 0U));
 			if (unlikely(gb_trace_nt) || !NT_SUCCESS(st))
 				pr_info("glassbone: W32 ProcessCallout(create, pid=%u) -> 0x%08x (w32p=%px)\n",
 					(u32)(uintptr_t)gb_ps_process_id(proc), (u32)st,
@@ -1516,10 +1552,6 @@ struct gb_w32_exit {
 #define GB_W32_EXIT_STEP_MS     50U
 #define GB_W32_EXIT_PATIENCE_MS 10000U /* then a call that does not return is thrown away */
 #define GB_W32_EXIT_LIMIT_MS    15000U
-#define GB_W32_CALLOUT_PROCESS  0U
-#define GB_W32_CALLOUT_THREAD   1U
-#define GB_W32_THREAD_EXIT      1U
-#define GB_W32_PROCESS_EXIT     0U
 
 static LIST_HEAD(gb_w32_exits);
 static DEFINE_SPINLOCK(gb_w32_exit_lock);

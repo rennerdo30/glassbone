@@ -211,6 +211,16 @@ Service, for example, ends at once when it is not protected.
 - Linux is outside of this. Its root user can read every process.
 - `samples/ps_child` tests the rules.
 
+#### Shell programs
+
+Only a shell program may put windows into the bands above normal windows, where the taskbar and
+the Start menu live. win32k decides that: the program needs an `.imrsiv` section, at least medium
+integrity, and the kernel must say that it is signed as a part of Windows (flag 2 of the process
+callout, `PsConvertToGuiThread` in Windows).
+
+- `gb_w32_is_windows_program` gives the flag. Like above, it does not check the signature yet: a
+  program inside the Windows installation counts.
+
 ### K4: security and tokens
 
 - `nt_se.c` registers the Object Manager `Token` type (`SeTokenObjectType`) with standard
