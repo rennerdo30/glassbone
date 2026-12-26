@@ -300,7 +300,7 @@ static void private_accounting(void)
 			close_handle(child);
 	}
 	close(ready[0]);
-	(void)write(done[1], &ok, 1);
+	check(write(done[1], &ok, 1) == 1, "tell the peer to end");
 	close(done[1]);
 	check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
 	      "private query peer exited");
@@ -1271,9 +1271,11 @@ int main(void)
 				if (strcmp((const char *)(uintptr_t)rbase, "cross-proc-sxs") == 0)
 					ok = 1;
 			}
-			(void)write(c2p[1], &ok, sizeof(ok));
-			/* Wait for parent to unmap before exit */
-			(void)read(p2c[0], &ok, sizeof(ok));
+			if (write(c2p[1], &ok, sizeof(ok)) != sizeof(ok))
+				_exit(1);
+			/* Wait for parent to unmap before exit; it may also just close the pipe. */
+			if (read(p2c[0], &ok, sizeof(ok)) < 0)
+				_exit(1);
 			_exit(0);
 		}
 		close(p2c[0]);
@@ -1349,9 +1351,9 @@ int main(void)
 		      "replace the remote placeholder in its own address space");
 		int child_ok = 0;
 		uint64_t readable = st == STATUS_SUCCESS ? rbase : 0;
-		(void)write(p2c[1], &readable, sizeof(readable));
-		(void)read(c2p[0], &child_ok, sizeof(child_ok));
-		check(child_ok == 1, "remote process read exact payload from mapped view");
+		check(write(p2c[1], &readable, sizeof(readable)) == sizeof(readable) &&
+		      read(c2p[0], &child_ok, sizeof(child_ok)) == sizeof(child_ok) && child_ok == 1,
+		      "remote process read exact payload from mapped view");
 
 		memset(args, 0, sizeof(args));
 		args[0] = h_proc;
@@ -1363,7 +1365,7 @@ int main(void)
 		      basic.base == rbase && basic.size >= 4096,
 		      "remote unmap exposes a real free range in the child");
 
-		(void)write(p2c[1], &child_ok, sizeof(child_ok));
+		check(write(p2c[1], &child_ok, sizeof(child_ok)) == sizeof(child_ok), "tell the child to end");
 		close(p2c[1]);
 		close(c2p[0]);
 		waitpid(cpid, NULL, 0);
