@@ -106,6 +106,31 @@ fn trace_registry_enabled() -> bool {
     })
 }
 
+/// The start of a registry value for the trace: a string, a number or the first bytes.
+fn trace_data(kind: u32, data: *const u8, len: usize) -> String {
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const SHOWN_BYTES: usize = 160;
+    if data.is_null() {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len.min(SHOWN_BYTES)) };
+    if matches!(kind, REG_SZ | REG_EXPAND_SZ) {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&c| c != 0)
+            .collect();
+        return format!(" = {:?}", String::from_utf16_lossy(&units));
+    }
+    match bytes {
+        [a, b, c, d] => format!(" = {:#x}", u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => format!(" = type {kind} {len} bytes {:02x?}", &bytes[..bytes.len().min(16)]),
+    }
+}
+
 /// Runs the system call in the kernel.
 pub fn call(name: &str, args: &[u64; 11]) -> i32 {
     const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
@@ -118,17 +143,38 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
             let what = match name {
                 "NtOpenKey" | "NtOpenKeyEx" | "NtCreateKey" if args[2] != 0 => {
                     let a = unsafe { &*(args[2] as *const ObjectAttributes) };
+                    let opened = if status >= 0 && args[0] != 0 {
+                        unsafe { *(args[0] as *const u64) }
+                    } else {
+                        0
+                    };
                     format!(
-                        "root={:#x} '{}'",
+                        "root={:#x} '{}' h={opened:#x}",
                         a.root_directory,
                         read_unicode_string(a.object_name).unwrap_or_default()
                     )
                 }
-                "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => format!(
-                    "h={:#x} '{}'",
-                    args[0],
-                    read_unicode_string(args[1] as *const _).unwrap_or_default()
-                ),
+                "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => {
+                    const KEY_VALUE_PARTIAL: u64 = 2;
+                    let data = if name == "NtSetValueKey" {
+                        trace_data(args[3] as u32, args[4] as *const u8, args[5] as usize)
+                    } else if name == "NtQueryValueKey"
+                        && status == 0
+                        && args[2] == KEY_VALUE_PARTIAL
+                    {
+                        // KEY_VALUE_PARTIAL_INFORMATION: TitleIndex, Type, DataLength, Data
+                        let info = args[3] as *const u32;
+                        let (kind, len) = unsafe { (*info.add(1), *info.add(2)) };
+                        trace_data(kind, unsafe { info.add(3) }.cast(), len as usize)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "h={:#x} '{}'{data}",
+                        args[0],
+                        read_unicode_string(args[1] as *const _).unwrap_or_default()
+                    )
+                }
                 _ => format!("h={:#x} {:#x}", args[0], args[1]),
             };
             eprintln!("[gbexec-reg] kernel {name}({what}) -> {:#x}", status as u32);
