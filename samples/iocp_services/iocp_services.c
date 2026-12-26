@@ -218,6 +218,20 @@ struct deferred_message {
 _Static_assert(sizeof(struct deferred_work) == 24, "deferred work ABI");
 _Static_assert(sizeof(struct deferred_message) == 48, "datagram ABI");
 
+#define ALPC_PORT_WAITABLE 0x40000U /* waits count the queued messages, like a semaphore */
+
+struct port_attributes {
+	uint32_t flags, qos[3];
+	uint64_t max_message, limits[5];
+	uint32_t dup_types, reserved;
+};
+
+_Static_assert(sizeof(struct port_attributes) == 72, "ALPC_PORT_ATTRIBUTES ABI");
+
+static const struct port_attributes waitable_port = {
+	.flags = ALPC_PORT_WAITABLE, .max_message = 0x200,
+};
+
 static void test_deferred(uint64_t iocp)
 {
 	const int32_t create = svc_lookup("NtCreateWorkerFactory");
@@ -236,7 +250,8 @@ static void test_deferred(uint64_t iocp)
 	int32_t st;
 	void *guard;
 
-	st = svc_call(svc_lookup("NtAlpcCreatePort"), (uintptr_t)&port, 0, 0, 0, 0, 0, 0, 0);
+	st = svc_call(svc_lookup("NtAlpcCreatePort"), (uintptr_t)&port, 0,
+		      (uintptr_t)&waitable_port, 0, 0, 0, 0, 0);
 	CHECK(!st && port, "create private port for worker deferred work");
 	work.port = port;
 	st = svc_call(create, (uintptr_t)&wf, 0x1f00ff, 0, iocp, UINT64_MAX, 0x140001000, 0, 1);
@@ -608,6 +623,13 @@ int main(void)
 
 		/* Waitable ALPC Port + WaitCompletionPacket association (CoreMessagingRegistrar pattern) */
 		st = svc_call(s_alpc_create, (uint64_t)(uintptr_t)&alpc_h, 0, 0, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS && alpc_h != 0, "NtAlpcCreatePort without attributes");
+		st = svc_call(s_wait_one, alpc_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
+		CHECK(st == STATUS_SUCCESS, "a port that is not waitable is always signaled");
+		close_handle(alpc_h);
+		alpc_h = 0;
+		st = svc_call(s_alpc_create, (uint64_t)(uintptr_t)&alpc_h, 0,
+			      (uint64_t)(uintptr_t)&waitable_port, 0, 0, 0, 0, 0);
 		CHECK(st == STATUS_SUCCESS && alpc_h != 0, "NtAlpcCreatePort for waitability check");
 		st = svc_call(s_wait_one, alpc_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
 		CHECK(st == STATUS_TIMEOUT, "empty ALPC Port is unsignaled");
@@ -628,7 +650,7 @@ int main(void)
 		CHECK(st == STATUS_SUCCESS, "self-post datagram to ALPC Port");
 
 		st = svc_call(s_wait_one, alpc_h, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0, 0);
-		CHECK(st == STATUS_SUCCESS, "ALPC Port signaled after inbox push");
+		CHECK(st == STATUS_TIMEOUT, "the armed packet has taken the port's signal");
 
 		k = a = 0;
 		st = svc_call(s_iocp_rm, iocp_h, (uint64_t)(uintptr_t)&k, (uint64_t)(uintptr_t)&a,
