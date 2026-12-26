@@ -389,6 +389,7 @@ struct gb_ps_proc_attrs {
 	u32 power_throttling_control;
 	u32 power_throttling_state;
 	u32 leap_second_flags;
+	u64 policy_paid_until; /* see gb_sysinfo_refuse_policy() */
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);

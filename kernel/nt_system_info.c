@@ -27,6 +27,7 @@
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/tick.h>
@@ -483,6 +484,32 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	default:
 		return false;
 	}
+}
+
+/*
+ * Some programs have a thread that asks for a policy and start it anew whenever it ends, Explorer
+ * for example. With an answer that takes no time this went on two hundred times a second. A program
+ * has a number of questions free; from then on each one takes its time, and the answer is the same.
+ */
+#define GB_POLICY_FREE_QUESTIONS 64ULL
+#define GB_POLICY_PRICE_NS       NSEC_PER_SEC
+#define GB_POLICY_LONGEST_NS     (5ULL * NSEC_PER_SEC)
+
+static void gb_sysinfo_refuse_policy(void)
+{
+	static DEFINE_SPINLOCK(lock);
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(gb_ps_current_process());
+	const u64 now = ktime_get_ns(), credit = GB_POLICY_FREE_QUESTIONS * GB_POLICY_PRICE_NS;
+	u64 until;
+
+	if (!attrs)
+		return;
+	spin_lock(&lock);
+	until = max(attrs->policy_paid_until, now > credit ? now - credit : 0U) + GB_POLICY_PRICE_NS;
+	attrs->policy_paid_until = min(until, now + GB_POLICY_LONGEST_NS);
+	spin_unlock(&lock);
+	if (until > now)
+		schedule_timeout_killable(nsecs_to_jiffies(min(until - now, GB_POLICY_LONGEST_NS)));
 }
 
 u64 gb_sysinfo_online_cpu_mask(u32 *out_count)
@@ -999,6 +1026,8 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return st;
 		if (!pol.input_data || !pol.input_size)
 			return STATUS_BUFFER_TOO_SMALL;
+		if (dst->is_user)
+			gb_sysinfo_refuse_policy();
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 	case GB_SYSINFO_MEMORY_TOPOLOGY: {
