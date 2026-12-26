@@ -2025,6 +2025,22 @@ static void gb_etw_rt_atomic_inc_u32(struct mm_struct *mm, u64 va)
 	unpin_user_page(page);
 }
 
+/*
+ * The clock of a session (WNODE_HEADER.ClientContext): system time, else the performance counter.
+ * Readers convert only the counter. The sessions of the event log ask for the system time.
+ */
+#define GB_ETW_CLOCK_SYSTEM_TIME 2U
+
+static s64 gb_etw_session_time(u32 logger_id)
+{
+	const struct gb_etw_session *sessions = READ_ONCE(gb_etw_sessions);
+
+	if (sessions && logger_id < GB_ETW_MAX_SESSIONS &&
+	    READ_ONCE(sessions[logger_id].client_context) == GB_ETW_CLOCK_SYSTEM_TIME)
+		return (s64)(ktime_get_real_ns() / 100ULL + GB_ETW_NT_EPOCH_BIAS_100NS);
+	return (s64)(ktime_get_ns() / 100ULL);
+}
+
 static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 {
 	struct mm_struct *mm;
@@ -2042,7 +2058,7 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 		LIST_HEAD(batch);
 		u32 first = 0, off = GB_ETW_RT_BUF_HDR, batch_cnt = 0;
 		u8 *kbuf;
-		u64 buf_va, now_qpc;
+		u64 buf_va;
 
 		/* Discard any malformed/oversized head entry that can never fit. */
 		pe = list_first_entry(&c->backlog, struct gb_etw_rt_pending_ev, node);
@@ -2082,13 +2098,12 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 				c->backlog_cnt--;
 		}
 
-		now_qpc = ktime_get_ns() / 100ULL;
 		buf_va = c->reserve_ptr + (u64)first * GB_ETW_RT_PAGE;
 		/* WMI_BUFFER_HEADER (0x48 bytes, verified black-box on Win11) */
 		*(u32 *)(kbuf + 0x00) = c->buf_sz;            /* BufferSize */
 		*(u32 *)(kbuf + 0x04) = off;                  /* SavedOffset */
 		*(u32 *)(kbuf + 0x08) = c->buf_sz + off;      /* CurrentOffset */
-		*(s64 *)(kbuf + 0x10) = (s64)now_qpc;         /* TimeStamp */
+		*(s64 *)(kbuf + 0x10) = gb_etw_session_time(c->logger_id); /* TimeStamp */
 		*(s64 *)(kbuf + 0x18) = (s64)(++c->seq_no);   /* SequenceNumber */
 		*(u64 *)(kbuf + 0x20) = 0ULL;                 /* SlistEntry.Next (set atomically) */
 		*(u16 *)(kbuf + 0x28) = c->no_per_cpu ? 0U : (u16)raw_smp_processor_id(); /* ProcessorIndex */
@@ -2476,9 +2491,12 @@ NTSTATUS gb_svc_NtTraceEvent(const u64 *a)
 					}
 				}
 				if (ev) {
-					for (i = 0; i < n_lids; i++)
+					for (i = 0; i < n_lids; i++) {
+						*(s64 *)(ev + 0x10) =
+							gb_etw_session_time(target_lids[i]);
 						gb_etw_rt_deliver_to_session(target_lids[i],
 									     ev, ev_len);
+					}
 					kfree(ev);
 				}
 			}

@@ -745,6 +745,7 @@ int main(void)
 
 			memset(wli, 0, sizeof(wli));
 			*(uint32_t *)(wli + 0x00) = sizeof(wli);
+			*(uint32_t *)(wli + 0x28) = 2U;                 /* ClientContext: system time */
 			*(uint32_t *)(wli + 0x30) = 16U;                /* BufferSize = 16 KiB */
 			*(uint32_t *)(wli + 0x40) = 0x10000100U;        /* NO_PER_PROCESSOR_BUFFERING | REAL_TIME_MODE */
 			memcpy(wli + 0x90, &lu, sizeof(lu));
@@ -823,6 +824,8 @@ int main(void)
 				check(rt_buf_cnt >= 1U && rt_bitmap != 0 && proc_idx == 0U &&
 				      saved_off > 0x48U && got_ev1 && got_ev2,
 				      "Realtime multi-event delivery uses ProcessorIndex=0 and delivers both payloads");
+				check(*(uint64_t *)(rt_reserve + 0x48 + 0x10) > 0x01d0000000000000ULL,
+				      "an event has the time of the clock that its session asked for");
 				check_reader_pages(reg_h, rt_reserve, &rt_bitmap);
 			}
 			if (rt_ctx.conn_handle) {
