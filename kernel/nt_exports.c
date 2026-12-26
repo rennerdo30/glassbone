@@ -898,6 +898,24 @@ static void gb_khandle_release_work(struct work_struct *work)
 	gb_khandle_free_entry(container_of(work, struct gb_khandle_entry, release_work));
 }
 
+/* Whether this is a thread made by PsCreateSystemThread. Not all of them have a known driver. */
+static bool gb_in_system_thread(void)
+{
+	struct gb_sys_thread *st;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&gb_sthread_lock, flags);
+	list_for_each_entry(st, &gb_sthreads, list) {
+		if (st->kthread == current) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_sthread_lock, flags);
+	return found;
+}
+
 struct gb_loaded_driver *gb_nt_thread_driver(void)
 {
 	struct gb_sys_thread *st;
@@ -9671,7 +9689,7 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 	gb_eres_release_for_task(current);
 	gb_fast_res_release_for_task(current);
 	gb_ps_lower_current_irql(PASSIVE_LEVEL);
-	if (gb_nt_thread_driver())
+	if (gb_in_system_thread())
 		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
 	gb_win64_try_bugcheck_unwind((u64)(u32)STATUS_UNSUCCESSFUL);
 }
@@ -9896,8 +9914,6 @@ static void NTAPI nt_KeUnstackDetachProcess(PKAPC_STATE apc_state)
 	gb_ke_detach_common(apc_state);
 }
 
-static void NTAPI nt_ExRaiseAccessViolation(void);
-static void NTAPI nt_ExRaiseDatatypeMisalignment(void);
 
 static bool gb_probe_user_pages(unsigned long start, SIZE_T len, bool write)
 {
@@ -9935,7 +9951,6 @@ static void NTAPI nt_ProbeForRead(const void *addr, SIZE_T len, ULONG alignment)
 	if (alignment > 1 && (start & (alignment - 1))) {
 		pr_warn_ratelimited("glassbone: ProbeForRead misaligned %p (align=%u)\n",
 				    addr, alignment);
-		nt_ExRaiseDatatypeMisalignment();
 		gb_uac_restore_if_active();
 		return;
 	}
@@ -9943,14 +9958,12 @@ static void NTAPI nt_ProbeForRead(const void *addr, SIZE_T len, ULONG alignment)
 	    !access_ok((const void __user *)addr, len)) {
 		pr_warn_ratelimited("glassbone: ProbeForRead out-of-range %p+%zu\n",
 				    addr, (size_t)len);
-		nt_ExRaiseAccessViolation();
 		gb_uac_restore_if_active();
 		return;
 	}
 	if (!gb_probe_user_pages(start, len, false)) {
 		pr_warn_ratelimited("glassbone: ProbeForRead fault %p+%zu\n",
 				    addr, (size_t)len);
-		nt_ExRaiseAccessViolation();
 	}
 	gb_uac_restore_if_active();
 }
@@ -9966,7 +9979,6 @@ static void NTAPI nt_ProbeForWrite(PVOID addr, SIZE_T len, ULONG alignment)
 	if (alignment > 1 && (start & (alignment - 1))) {
 		pr_warn_ratelimited("glassbone: ProbeForWrite misaligned %p (align=%u)\n",
 				    addr, alignment);
-		nt_ExRaiseDatatypeMisalignment();
 		gb_uac_restore_if_active();
 		return;
 	}
@@ -9974,14 +9986,12 @@ static void NTAPI nt_ProbeForWrite(PVOID addr, SIZE_T len, ULONG alignment)
 	    !access_ok((void __user *)addr, len)) {
 		pr_warn_ratelimited("glassbone: ProbeForWrite out-of-range %p+%zu\n",
 				    addr, (size_t)len);
-		nt_ExRaiseAccessViolation();
 		gb_uac_restore_if_active();
 		return;
 	}
 	if (!gb_probe_user_pages(start, len, true)) {
 		pr_warn_ratelimited("glassbone: ProbeForWrite fault %p+%zu\n",
 				    addr, (size_t)len);
-		nt_ExRaiseAccessViolation();
 	}
 	gb_uac_restore_if_active();
 }
@@ -15119,19 +15129,40 @@ static void NTAPI nt_ExLocalTimeToSystemTime(PLARGE_INTEGER local_time, PLARGE_I
 		sys_time->QuadPart = local_time->QuadPart;
 }
 
+/*
+ * TODO: drivers get no structured exception handling yet (.pdata unwinding, __C_specific_handler).
+ * Until then every raised exception counts as unhandled: it ends the driver's thread, or the driver
+ * call with the status. Returning is no choice, the code behind these calls is an int3.
+ */
+static void gb_raise_unhandled(NTSTATUS status, const void *caller)
+{
+	char name[64] = "?";
+	unsigned long rva = 0;
+
+	gb_host_describe_ptr((PVOID)caller, name, sizeof(name), &rva);
+	pr_warn_ratelimited("glassbone: driver exception 0x%08x raised at %s+0x%lx (%s)\n", (u32)status,
+			    name, rva, current->comm);
+	gb_eres_release_for_task(current);
+	gb_fast_res_release_for_task(current);
+	gb_ps_lower_current_irql(PASSIVE_LEVEL);
+	if (gb_in_system_thread())
+		nt_PsTerminateSystemThread(status);
+	gb_win64_try_bugcheck_unwind((u64)(u32)status);
+}
+
 static void NTAPI nt_ExRaiseStatus(NTSTATUS status)
 {
-	pr_warn("glassbone: ExRaiseStatus(0x%08x) called by driver\n", (u32)status);
+	gb_raise_unhandled(status, __builtin_return_address(0));
 }
 
 static void NTAPI nt_ExRaiseAccessViolation(void)
 {
-	pr_warn("glassbone: ExRaiseAccessViolation called by driver\n");
+	gb_raise_unhandled(STATUS_ACCESS_VIOLATION, __builtin_return_address(0));
 }
 
 static void NTAPI nt_ExRaiseDatatypeMisalignment(void)
 {
-	pr_warn("glassbone: ExRaiseDatatypeMisalignment called by driver\n");
+	gb_raise_unhandled((NTSTATUS)0x80000002L, __builtin_return_address(0));
 }
 
 /* Extended Zw* / Nt* Executive Calls */
