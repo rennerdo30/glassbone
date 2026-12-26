@@ -14243,9 +14243,15 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 				return STATUS_OBJECT_NAME_NOT_FOUND;
 			{
 				ACCESS_MASK eff = gb_ob_effective_access(access_state, desired_access);
+				NTSTATUS hst = gb_ob_create_handle(obj, eff ? eff : 0x001F01FFU,
+								   obj_attr->Attributes, out_handle);
 
-				st = gb_ob_create_handle(obj, eff ? eff : 0x001F01FFU,
-							 obj_attr->Attributes, out_handle);
+				/* Keep the parse procedure's answer. win32k tells by it whether the
+				 * desktop is new; for STATUS_OBJECT_NAME_EXISTS it must not build
+				 * the desktop's windows again.
+				 */
+				if (!NT_SUCCESS(hst))
+					st = hst;
 			}
 			gb_ob_dereference(obj);
 			if (unlikely(gb_trace_nt))
