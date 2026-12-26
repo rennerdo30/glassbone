@@ -271,6 +271,10 @@ Service, for example, ends at once when it is not protected.
   tells the port's last number. `rpcrt4` frees a port's memory after that many completions, so
   the two must never differ: not for disconnects, closes, refused connections or canceled
   requests (`samples/alpc_counts` compares all of them with Windows 11).
+  A sender finds the message id and callback id of its message in the context attribute it
+  sent, before the receiver can see the message and before a synchronous call waits.
+  `rpcrt4` sleeps until they are there before it cancels a call: without them a canceled
+  COM call never returns.
 
 ### K7: sections, mapped views, and files
 

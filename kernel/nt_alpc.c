@@ -493,6 +493,7 @@ struct gb_alpc_awaiting {
 	/* Pinned by conn, the connectionless reply inbox or the kernel waiter. */
 	struct gb_alpc_inbox *request_inbox;
 	u32 msg_id;
+	u32 callback_id;
 	u64 conn_id;
 	struct gb_alpc_conn *conn;
 	struct gb_alpc_inbox *reply_inbox;
@@ -802,6 +803,7 @@ void gb_alpc_process_exit(struct pid *owner, u64 exec_id)
 
 static atomic64_t gb_alpc_next_conn_id = ATOMIC64_INIT(1);
 static atomic_t gb_alpc_next_msg_id = ATOMIC_INIT(1);
+static atomic_t gb_alpc_next_callback_id = ATOMIC_INIT(0);
 static atomic64_t gb_alpc_next_sec_id = ATOMIC64_INIT(0x50000);
 static atomic64_t gb_alpc_next_ctx_id = ATOMIC64_INIT(0x60000);
 static atomic64_t gb_alpc_next_res_id = ATOMIC64_INIT(0x70000);
@@ -1105,6 +1107,17 @@ static u32 gb_alpc_alloc_msg_id(void)
 
 	do {
 		id = (u32)atomic_inc_return(&gb_alpc_next_msg_id);
+	} while (id == 0);
+	return id;
+}
+
+/* Every new message gets the next number; the one in the sender's header does not count. */
+static u32 gb_alpc_alloc_callback_id(void)
+{
+	u32 id;
+
+	do {
+		id = (u32)atomic_inc_return(&gb_alpc_next_callback_id);
 	} while (id == 0);
 	return id;
 }
@@ -1605,7 +1618,7 @@ static bool gb_alpc_attr_offset(bool wow, u32 allocated, u32 flag, u32 *out_off)
 /* ---- Requests that end without an answer ---- */
 
 static void gb_alpc_push_canceled(struct gb_alpc_conn *c, struct gb_alpc_inbox *in, u32 msg_id,
-				  u64 port_context, u64 message_context)
+				  u32 callback_id, u64 port_context, u64 message_context)
 {
 	struct gb_alpc_msg *m = kzalloc(sizeof(*m), GFP_KERNEL);
 
@@ -1617,6 +1630,7 @@ static void gb_alpc_push_canceled(struct gb_alpc_conn *c, struct gb_alpc_inbox *
 		gb_alpc_conn_get(c);
 	}
 	m->msg_id = msg_id;
+	m->callback_id = callback_id;
 	m->msg_type = GB_LPC_CANCELED;
 	m->port_context = port_context;
 	m->message_context = message_context;
@@ -1642,6 +1656,7 @@ static void gb_alpc_cancel_queued(struct gb_alpc_inbox *in, u32 id, bool keep)
 			break;
 		}
 		note->msg_id = id;
+		note->callback_id = m->callback_id;
 		note->msg_type = GB_LPC_CANCELED;
 		note->sequence = m->sequence;
 		note->port_context = m->port_context;
@@ -1703,7 +1718,8 @@ static void gb_alpc_finish_cancels(struct list_head *ended, bool keep)
 			gb_alpc_cancel_queued(aw->request_inbox, aw->msg_id, keep);
 			if (!aw->waited && aw->reply_inbox)
 				gb_alpc_push_canceled(aw->conn, aw->reply_inbox, aw->msg_id,
-						      gb_alpc_answer_context(aw), aw->message_context);
+						      aw->callback_id, gb_alpc_answer_context(aw),
+						      aw->message_context);
 		}
 		gb_alpc_awaiting_put(aw);
 	}
@@ -1746,7 +1762,7 @@ static void gb_alpc_notify_async_connect_failed(struct gb_alpc_conn *c)
 		return;
 	in = c->client_inbox;
 	if (READ_ONCE(c->refuse_reason) == GB_ALPC_GAVE_UP) {
-		gb_alpc_push_canceled(c, in, c->connect_msg_id, READ_ONCE(c->client_port_handle),
+		gb_alpc_push_canceled(c, in, c->connect_msg_id, 0, READ_ONCE(c->client_port_handle),
 				      c->connect_msg_ctx);
 		return;
 	}
@@ -2574,6 +2590,7 @@ static NTSTATUS gb_alpc_client_level(bool from_kernel, u64 address, bool alpc,
 
 struct gb_alpc_send_attrs {
 	u64 msg_ctx;
+	u64 ctx_ptr; /* the sender's context attribute, 0 without one */
 	struct file *view_file;
 	u64 view_off;
 	u64 view_sz;
@@ -4268,6 +4285,12 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, bool wow, struct gb_al
 			return STATUS_ACCESS_VIOLATION;
 		}
 		out->msg_ctx = ctx.message_context;
+		out->ctx_ptr = send_attr_ptr + off;
+		/* It is written again once the message has its number: see gb_alpc_return_context. */
+		if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, out->ctx_ptr, &ctx)) {
+			gb_alpc_send_attrs_put(out);
+			return STATUS_ACCESS_VIOLATION;
+		}
 	}
 	if ((hdr.valid & GB_ALPC_ATTR_HANDLE) &&
 		gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_HANDLE, &off)) {
@@ -4498,6 +4521,44 @@ NTSTATUS gb_svc_NtReplyWaitReceivePortEx(const u64 *a)
 	return gb_alpc_swr_impl(false, swr, a[1]);
 }
 
+/*
+ * A sender finds the numbers of its message in the context attribute it sent, its header stays as
+ * it is. NtAlpcCancelMessage takes that attribute, and rpcrt4 waits for the numbers before it
+ * cancels a call; so they are there before the receiver can see the message.
+ */
+static void gb_alpc_return_context(bool from_kernel, bool wow, const struct gb_alpc_send_attrs *sa,
+				   const struct gb_alpc_port *port, u32 msg_id, u32 callback_id)
+{
+	const struct gb_alpc_ctx_attr_u ctx = {
+		.port_context = port->kind == GB_ALPC_CLIENT_COMM && port->conn ?
+				READ_ONCE(port->conn->client_port_handle) : port->port_context,
+		.message_context = sa->msg_ctx,
+		.message_id = msg_id,
+		.callback_id = callback_id,
+	};
+
+	if (sa->ctx_ptr)
+		gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, sa->ctx_ptr, &ctx);
+}
+
+/*
+ * Queues a request whose number its sender knows already. A cancel may have come in between and
+ * found nothing in the queue.
+ */
+static void gb_alpc_push_known(struct gb_alpc_inbox *in, struct gb_alpc_msg *msg, u32 id)
+{
+	const struct gb_alpc_awaiting *aw;
+	bool wanted = false;
+
+	gb_alpc_inbox_push(in, msg);
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry(aw, &gb_alpc_awaiting_list, node)
+		wanted |= aw->msg_id == id && !aw->canceled;
+	mutex_unlock(&gb_alpc_lock);
+	if (!wanted)
+		gb_alpc_cancel_queued(in, id, true);
+}
+
 static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr)
 {
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
@@ -4627,7 +4688,9 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			rep->conn = aw->conn;
 			gb_alpc_conn_get(aw->conn);
 			rep->msg_id = aw->msg_id;
-			rep->callback_id = pm.callback_id;
+			rep->callback_id = aw->callback_id ? aw->callback_id : pm.callback_id;
+			gb_alpc_return_context(from_kernel, wow, &sa, port, rep->msg_id,
+					       rep->callback_id);
 			rep->msg_type = GB_LPC_REPLY |
 					(gb_alpc_is_kptr(from_kernel, send_msg_ptr) ? GB_LPC_KERNELMODE_MESSAGE : 0U);
 			gb_alpc_capture_sender(rep);
@@ -4778,7 +4841,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			struct gb_alpc_inbox *dst_inbox;
 			struct gb_alpc_inbox *reply_inbox;
 			struct gb_alpc_msg *msg;
-			u32 new_id;
+			u32 new_id, new_callback;
 
 			if (!conn) {
 				if (pm.message_id == 0 && !sync &&
@@ -4793,7 +4856,10 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						return STATUS_NO_MEMORY;
 					}
 					self_msg->msg_id = gb_alpc_alloc_msg_id();
-					self_msg->callback_id = pm.callback_id;
+					self_msg->callback_id = gb_alpc_alloc_callback_id();
+					gb_alpc_return_context(from_kernel, wow, &sa, port,
+							       self_msg->msg_id,
+							       self_msg->callback_id);
 					self_msg->msg_type = ((pm.type & GB_LPC_TYPE_MASK) ?
 						(pm.type & GB_LPC_TYPE_MASK) : GB_LPC_DATAGRAM) |
 						(pm.type & GB_LPC_NO_IMPERSONATE) |
@@ -4925,7 +4991,8 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			msg->conn = conn;
 			gb_alpc_conn_get(conn);
 			msg->msg_id = new_id;
-			msg->callback_id = pm.callback_id;
+			new_callback = gb_alpc_alloc_callback_id();
+			msg->callback_id = new_callback;
 			msg->msg_type = datagram ? GB_LPC_DATAGRAM : sent_type ? sent_type : GB_LPC_REQUEST;
 			if (needs_reply)
 				msg->msg_type |= GB_LPC_CONTINUATION_REQUIRED;
@@ -4956,6 +5023,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 					return STATUS_NO_MEMORY;
 				}
 				new_aw->msg_id = new_id;
+				new_aw->callback_id = new_callback;
 				new_aw->request_inbox = dst_inbox;
 				new_aw->conn_id = conn ? conn->id : 0;
 				new_aw->conn = conn;
@@ -4996,7 +5064,12 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 					list_add_tail(&sw.node, &gb_alpc_sync_waiters);
 					mutex_unlock(&gb_alpc_lock);
 
-					gb_alpc_inbox_push(dst_inbox, msg);
+					gb_alpc_return_context(from_kernel, wow, &sa, port, new_id,
+							       new_callback);
+					if (sa.ctx_ptr)
+						gb_alpc_push_known(dst_inbox, msg, new_id);
+					else
+						gb_alpc_inbox_push(dst_inbox, msg);
 
 					if (!timeout) {
 						wait_rc = wait_event_interruptible(
@@ -5078,7 +5151,11 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				mutex_unlock(&gb_alpc_lock);
 			}
 
-			gb_alpc_inbox_push(dst_inbox, msg);
+			gb_alpc_return_context(from_kernel, wow, &sa, port, new_id, new_callback);
+			if (needs_reply && sa.ctx_ptr)
+				gb_alpc_push_known(dst_inbox, msg, new_id);
+			else
+				gb_alpc_inbox_push(dst_inbox, msg);
 		}
 	}
 

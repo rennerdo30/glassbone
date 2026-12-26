@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * What an ALPC port counts: completion packets, the port's number (AlpcBasicInformation) and the
- * number of each message, for messages, disconnects, closes and canceled requests.
+ * number of each message, for messages, disconnects, closes and canceled requests; and the numbers
+ * a sender gets back for its message.
  *
  * rpcrt4 frees a port's memory after as many completions as the number says, so the two must agree
  * at all times. Every expected line below was measured on Windows 11 x64.
@@ -43,6 +44,7 @@
 #define MANY            40 /* more than any fixed list */
 #define MY_CONTEXT      0xABCULL
 #define SERVER_CONTEXT  0x51ULL
+#define UNTOUCHED       0x55555555U
 #define PTR(p)          ((uint64_t)(uintptr_t)(p))
 
 struct ustr {
@@ -693,6 +695,129 @@ static void test_association(void)
 	finish();
 }
 
+/* One message; the sender's context attribute as the kernel left it. */
+static uint32_t send_known(uint64_t port, uint32_t flags, uint32_t valid, struct attributes *a)
+{
+	struct message m, before;
+	uint32_t st;
+
+	memset(&m, 0, sizeof(m));
+	m.data = 4;
+	m.total = HEADER + 4;
+	m.callback = 0x4242;
+	before = m;
+	*a = (struct attributes){ ATTR_CONTEXT, valid, { 1, MY_CONTEXT, UNTOUCHED, 0, 0x4141, 0 } };
+	st = SVC("NtAlpcSendWaitReceivePort", port, flags, PTR(&m), PTR(a), 0, 0, 0, 0);
+	CHECK(!memcmp(&m, &before, sizeof(m)), "the header stays as it was sent");
+	return st;
+}
+
+static struct attributes waiting;
+
+static void *call_known(void *arg)
+{
+	struct message s, r;
+	uint64_t size = sizeof(r);
+
+	memset(&s, 0, sizeof(s));
+	s.data = 4;
+	s.total = HEADER + 4;
+	*(uint32_t *)arg = SVC("NtAlpcSendWaitReceivePort", C.h, SYNC_REQUEST, PTR(&s), PTR(&waiting), PTR(&r),
+			       PTR(&size), 0, 0);
+	return NULL;
+}
+
+static void wait_for_number(void)
+{
+	int i;
+
+	for (i = 0; i < 200 && !__atomic_load_n(&waiting.context.id, __ATOMIC_ACQUIRE); i++)
+		usleep(10000);
+	CHECK(waiting.context.id && waiting.context.callback && !waiting.context.number &&
+	      waiting.context.port == C.h && waiting.context.message == MY_CONTEXT,
+	      "a call that waits has its numbers");
+}
+
+/* rpcrt4 cancels a call with the numbers the kernel left in the attribute it sent. */
+static void test_numbers(void)
+{
+	static const uint32_t kinds[] = { 0, RELEASE_MESSAGE, 0x400000, 0x800000, 0xC00000 };
+	struct attributes sent, got, answer;
+	uint32_t last = 0, st = 1;
+	struct message m;
+	pthread_t thread;
+	size_t i;
+
+	pair();
+	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		CHECK(!send_known(C.h, kinds[i], ATTR_CONTEXT, &sent), "send with flags %#x", kinds[i]);
+		CHECK(!receive(L.h, &m, &got), "receive it");
+		CHECK(sent.context.id && sent.context.id == m.id && sent.context.id == got.context.id,
+		      "the sender knows the message's number (flags %#x: %u, %u)", kinds[i], sent.context.id, m.id);
+		CHECK(sent.context.callback && sent.context.callback == m.callback &&
+		      sent.context.callback == got.context.callback, "and its callback number (%u, %llu)",
+		      sent.context.callback, (unsigned long long)m.callback);
+		CHECK(sent.context.callback != last && sent.context.callback != 0x4141 &&
+		      sent.context.callback != 0x4242, "which is the kernel's own");
+		CHECK(sent.context.port == C.h && sent.context.message == MY_CONTEXT && !sent.context.number,
+		      "with the port's context, its own one and no place in a queue");
+		last = sent.context.callback;
+	}
+	send_known(C.h, 0, 0, &sent);
+	CHECK(!sent.context.id && sent.context.number == UNTOUCHED && sent.context.port == 1,
+	      "an attribute that is not valid stays as it is");
+	receive(L.h, &m, &got);
+
+	send_known(C.h, 0, ATTR_CONTEXT, &sent);
+	CHECK(!SVC("NtAlpcCancelMessage", C.h, 0, PTR(&sent.context)), "cancel what nobody received");
+	CHECK(SVC("NtAlpcCancelMessage", C.h, 0, PTR(&sent.context)) != 0, "only once");
+	CHECK(!receive(L.h, &m, &got) && m.type == 12 && m.id == sent.context.id &&
+	      got.context.callback == sent.context.callback, "the server gets the canceled message's numbers");
+
+	send_known(C.h, 0, ATTR_CONTEXT, &sent);
+	receive(L.h, &m, &got);
+	CHECK(SVC("NtAlpcCancelMessage", C.h, 0, PTR(&sent.context)) == STATUS_MESSAGE_RETRIEVED,
+	      "cancel what the server has");
+	CHECK(send_to(L.h, RELEASE_MESSAGE, &m) == STATUS_REQUEST_CANCELED, "its answer is refused");
+	finish();
+
+	pair();
+	memset(&waiting, 0, sizeof(waiting));
+	waiting = (struct attributes){ ATTR_CONTEXT, ATTR_CONTEXT, { .message = MY_CONTEXT, .number = UNTOUCHED } };
+	pthread_create(&thread, NULL, call_known, &st);
+	wait_for_number();
+	wait_for_message(&m, &got);
+	CHECK(m.id == waiting.context.id, "the call's number");
+	m.data = 4;
+	m.total = HEADER + 4;
+	answer = (struct attributes){ ATTR_CONTEXT, ATTR_CONTEXT, { 0x89, 0x88, UNTOUCHED, 0, 0, 0 } };
+	CHECK(!SVC("NtAlpcSendWaitReceivePort", L.h, RELEASE_MESSAGE, PTR(&m), PTR(&answer), 0, 0, 0, 0), "answer it");
+	pthread_join(thread, NULL);
+	CHECK(!st, "the call returns: %08x", st);
+	CHECK(answer.context.id == waiting.context.id && answer.context.callback && !answer.context.number &&
+	      !answer.context.port && answer.context.message == 0x88,
+	      "who answers gets the numbers and the context of the port it used (%#llx)",
+	      (unsigned long long)answer.context.port);
+
+	waiting = (struct attributes){ ATTR_CONTEXT, ATTR_CONTEXT, { .message = MY_CONTEXT, .number = UNTOUCHED } };
+	pthread_create(&thread, NULL, call_known, &st);
+	wait_for_number();
+	CHECK(!SVC("NtAlpcCancelMessage", C.h, 0, PTR(&waiting.context)), "cancel a call from another thread");
+	pthread_join(thread, NULL);
+	CHECK(st == STATUS_MESSAGE_LOST, "it returns at once: %08x", st);
+
+	receive(L.h, &m, &got);
+	waiting = (struct attributes){ ATTR_CONTEXT, ATTR_CONTEXT, { .message = MY_CONTEXT, .number = UNTOUCHED } };
+	pthread_create(&thread, NULL, call_known, &st);
+	wait_for_number();
+	wait_for_message(&m, &got);
+	CHECK(SVC("NtAlpcCancelMessage", C.h, 0, PTR(&waiting.context)) == STATUS_MESSAGE_RETRIEVED,
+	      "also when the server has it");
+	pthread_join(thread, NULL);
+	CHECK(st == STATUS_MESSAGE_LOST, "it returns at once as well: %08x", st);
+	finish();
+}
+
 int main(void)
 {
 	g_fd = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
@@ -705,6 +830,7 @@ int main(void)
 	test_endings();
 	test_open_requests();
 	test_cancel();
+	test_numbers();
 	test_association();
 	test_signals();
 	close(g_fd);
