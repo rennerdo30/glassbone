@@ -1277,6 +1277,11 @@ static unsigned long gb_sec_vm_mmap_current(struct file *f, u64 req_base, u64 ze
 	return -ENOMEM;
 }
 
+unsigned long gb_section_map_shared(struct file *file, u64 offset, u64 len, unsigned long prot)
+{
+	return gb_sec_vm_mmap_current(file, 0, 0, offset, len, prot, MAP_SHARED);
+}
+
 /* mprotect has no module export. The syscall entry only uses current->mm,
  * which the worker below borrows from the target.
  */

@@ -79,6 +79,11 @@ struct gb_section_vm_reply {
 	} data;
 };
 
+/* Map a part of @file into the calling program, shared and on a boundary of 64 KB as every view of
+ * Windows. Returns the address or an error value.
+ */
+unsigned long gb_section_map_shared(struct file *file, u64 offset, u64 len, unsigned long prot);
+
 /* Only Zw supplies a referenced driver task. Nt resolves its own handle. */
 NTSTATUS gb_section_query_vm(struct task_struct *driver_task, const u64 *a,
 			     struct gb_section_vm_reply *reply);

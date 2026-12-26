@@ -657,7 +657,7 @@ static NTSTATUS gb_alpc_map_view(struct file *file, u64 off, u64 size, bool kern
 		mapped = (unsigned long)gb_alpc_map_kernel_view(file, page_off, v->map_len,
 													   &v->pages, &v->npages);
 	else
-		mapped = vm_mmap(file, 0, v->map_len, PROT_READ | PROT_WRITE, MAP_SHARED, page_off);
+		mapped = gb_section_map_shared(file, page_off, v->map_len, PROT_READ | PROT_WRITE);
 	if (!mapped || IS_ERR_VALUE(mapped)) {
 		gb_alpc_unmap_view_free(v, false);
 		return mapped == -EACCES || mapped == -EPERM ? STATUS_ACCESS_DENIED : STATUS_NO_MEMORY;
