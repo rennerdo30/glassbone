@@ -2120,6 +2120,27 @@ static bool gb_file_is_uninstalled_device_path(HANDLE root_h, const char *nt_pat
 	return true;
 }
 
+/*
+ * The answer for a path without a place in Linux: a drive letter or device that does not exist, or
+ * something that gbexec still handles.
+ */
+static NTSTATUS gb_file_unmapped_status(HANDLE root_h, const char *nt_path)
+{
+	static const char * const prefixes[] = { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" };
+	size_t i;
+
+	if (gb_file_is_uninstalled_device_path(root_h, nt_path))
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	for (i = 0; !root_h && nt_path && i < ARRAY_SIZE(prefixes); i++) {
+		const char *p = nt_path + strlen(prefixes[i]);
+
+		if (!strncasecmp(nt_path, prefixes[i], strlen(prefixes[i])) &&
+		    isalpha((unsigned char)p[0]) && p[1] == ':')
+			return p[2] ? GB_STATUS_OBJECT_PATH_NOT_FND : STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	return STATUS_NOT_IMPLEMENTED;
+}
+
 bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz)
 {
 	char *raw;
@@ -3730,8 +3751,7 @@ device_fail:
 		if (!gb_file_nt_to_linux(root_h, nt_raw, may_create, want_write,
 					 raw_linux, PATH_MAX,
 					 nt_full, GLASSBONE_MAX_WIN_PATH)) {
-			st = gb_file_is_uninstalled_device_path(root_h, nt_raw) ?
-			     STATUS_OBJECT_NAME_NOT_FOUND : STATUS_NOT_IMPLEMENTED;
+			st = gb_file_unmapped_status(root_h, nt_raw);
 			goto out_free;
 		}
 
@@ -4274,6 +4294,8 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		*out_written = sizeof(ni);
 		return STATUS_SUCCESS;
 	}
+	case 55: /* FileRemoteProtocolInformation (116B): only network files have it */
+		return len < 116U ? STATUS_INFO_LENGTH_MISMATCH : STATUS_INVALID_PARAMETER;
 	case 51: { /* FileIsRemoteDeviceInformation (1B BOOLEAN) */
 		if (len < 1)
 			return STATUS_INFO_LENGTH_MISMATCH;
@@ -6300,8 +6322,7 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 		return STATUS_NO_MEMORY;
 	}
 	if (!gb_file_nt_to_linux(root_h, nt_name, false, false, raw_linux, PATH_MAX, NULL, 0)) {
-		st = gb_file_is_uninstalled_device_path(root_h, nt_name) ?
-		     STATUS_OBJECT_NAME_NOT_FOUND : STATUS_NOT_IMPLEMENTED;
+		st = gb_file_unmapped_status(root_h, nt_name);
 		goto out_free;
 	}
 	if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, false) ||
@@ -6429,8 +6450,7 @@ NTSTATUS gb_svc_NtDeleteFile(const u64 *a)
 		return STATUS_NO_MEMORY;
 	}
 	if (!gb_file_nt_to_linux(root_h, nt_name, false, false, raw_linux, PATH_MAX, NULL, 0)) {
-		st = gb_file_is_uninstalled_device_path(root_h, nt_name) ?
-		     STATUS_OBJECT_NAME_NOT_FOUND : STATUS_NOT_IMPLEMENTED;
+		st = gb_file_unmapped_status(root_h, nt_name);
 		goto out_free;
 	}
 	if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, false)) {

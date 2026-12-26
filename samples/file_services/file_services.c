@@ -1408,6 +1408,7 @@ static void test_share_modes(const char *dir)
 #define ATTR_NORMAL       0x80U
 #define ACCESS_SET_ATTR   0x100U
 #define CANNOT_DELETE     0xC0000121U
+#define OBJECT_PATH_NOT_FOUND 0xC000003AU
 #define STATUS_ACCESS_DENIED     0xC0000022U
 #define STATUS_INVALID_PARAMETER 0xC000000DU
 #define NO_SUCH_RESERVE   0xC00004AEU
@@ -1472,6 +1473,18 @@ static uint32_t set_reserve(uint64_t h, uint32_t id)
 	const uint64_t args[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&id, sizeof(id), RESERVE_CLASS };
 
 	return svc_call(svc_lookup("NtSetInformationFile"), args);
+}
+
+/* Programs that look for drives try every letter. */
+static void test_missing_drives(void)
+{
+	uint64_t h;
+
+	check(open_shared("\\??\\B:", ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &h) == STATUS_OBJECT_NAME_NOT_FOUND,
+	      "there is no drive B:");
+	check(open_shared("\\??\\B:\\", ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &h) == OBJECT_PATH_NOT_FOUND &&
+	      open_shared("\\??\\b:\\x\\y", ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &h) == OBJECT_PATH_NOT_FOUND,
+	      "and nothing on it");
 }
 
 static void test_file_attributes(const char *dir)
@@ -1566,6 +1579,14 @@ static void test_file_attributes(const char *dir)
 	close_handle(x);
 
 	check(!set_reserve(h, 0) && set_reserve(h, 1) == NO_SUCH_RESERVE && !set_reserve(d, 0), "there is no storage reserve");
+	{
+		uint8_t remote[116];
+		struct iosb io;
+		uint64_t args[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)remote, sizeof(remote), 55 };
+
+		check(svc_call(svc_lookup("NtQueryInformationFile"), args) == STATUS_INVALID_PARAMETER,
+		      "a local file has no remote protocol");
+	}
 	delete_by(h, 13, 1);
 	close_handle(h);
 	delete_by(d, 13, 1);
@@ -1985,6 +2006,7 @@ int main(void)
 	test_reparse_points(dir_nt);
 	test_share_modes(dir_nt);
 	test_file_attributes(dir_nt);
+	test_missing_drives();
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);
