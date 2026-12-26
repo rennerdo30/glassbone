@@ -32,6 +32,7 @@
 #include <linux/sizes.h>
 
 #include "nt_file.h"
+#include "nt_lock.h"
 #include "driver_host.h"
 #include "nt_afd.h"
 #include "nt_audio.h"
@@ -2329,6 +2330,8 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 
 	(void)proc;
 	if (handle_count <= 1) {
+		if (f->filp)
+			gb_unlock_all(f, NULL);
 		gb_afd_close(f->afd);
 		gb_cmnotify_close(f->cmnotify);
 		if (f->dev_kind == GB_FILE_DEV_DEVQUERY)
@@ -4553,6 +4556,18 @@ void gb_file_post_iocp(struct gb_file *f, u64 apc_ctx, NTSTATUS st, u64 info)
 		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, info);
 }
 
+/* Whether a byte range lock of someone else is in the way. The key is a part of the owner. */
+static bool gb_file_io_is_locked(struct gb_file *f, u64 key_ptr, loff_t pos, u64 len, bool write)
+{
+	struct gb_lock_owner owner = {
+		.inode = file_inode(f->filp), .file = f, .process = gb_ps_current_process(),
+	};
+
+	if (key_ptr && get_user(owner.key, (const u32 __user *)(uintptr_t)key_ptr))
+		owner.key = 0;
+	return gb_lock_blocks_io(&owner, (u64)pos, len, write);
+}
+
 /* NtReadFile(File, Event, ApcRoutine, ApcCtx, Iosb, Buf, Len, ByteOff, Key) */
 NTSTATUS gb_svc_NtReadFile(const u64 *a)
 {
@@ -4570,6 +4585,7 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	u8 *kbuf = NULL;
 	loff_t pos;
 	ssize_t nr = 0;
+	bool locked;
 	NTSTATUS st;
 
 	if (len > 0 && !buf_ptr)
@@ -4617,7 +4633,8 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 
 	mutex_lock(&f->io_lock);
 	pos = (has_off && req_off >= 0) ? (loff_t)req_off : f->filp->f_pos;
-	if (len > 0)
+	locked = gb_file_io_is_locked(f, a[8], pos, len, false);
+	if (len > 0 && !locked)
 		nr = gb_file_kread_safe(f->filp, kbuf, len, &pos);
 	if (nr >= 0) {
 		f->filp->f_pos = pos;
@@ -4632,7 +4649,9 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	}
 	kvfree(kbuf);
 
-	if (nr == -EACCES || nr == -EBADF)
+	if (locked)
+		st = GB_STATUS_FILE_LOCK_CONFLICT;
+	else if (nr == -EACCES || nr == -EBADF)
 		st = STATUS_ACCESS_DENIED;
 	else if (nr < 0)
 		st = STATUS_UNSUCCESSFUL;
@@ -4664,6 +4683,7 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	u8 *kbuf = NULL;
 	loff_t pos;
 	ssize_t nw = 0;
+	bool locked;
 	NTSTATUS st;
 
 	if (len > 0 && !buf_ptr)
@@ -4721,7 +4741,8 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 		pos = (loff_t)req_off;
 	else
 		pos = f->filp->f_pos;
-	if (len > 0)
+	locked = gb_file_io_is_locked(f, a[8], pos, len, true);
+	if (len > 0 && !locked)
 		nw = gb_file_kwrite_safe(f->filp, kbuf, len, &pos);
 	if (nw >= 0) {
 		f->filp->f_pos = pos;
@@ -4730,7 +4751,9 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	mutex_unlock(&f->io_lock);
 	kvfree(kbuf);
 
-	if (nw == -EACCES || nw == -EROFS || nw == -EBADF)
+	if (locked)
+		st = GB_STATUS_FILE_LOCK_CONFLICT;
+	else if (nw == -EACCES || nw == -EROFS || nw == -EBADF)
 		st = STATUS_ACCESS_DENIED;
 	else
 		st = (nw < 0) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
@@ -4853,6 +4876,12 @@ NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a)
 	if (src_off < 0 || (dst_off < 0 && dst_off != GB_WRITE_TO_END) ||
 	    src_off > S64_MAX - len || dst_off > S64_MAX - len) {
 		st = STATUS_INVALID_PARAMETER;
+		goto out;
+	}
+	if (gb_file_io_is_locked(src, a[7], src_off, len, false) ||
+	    gb_file_io_is_locked(dst, a[8], dst_off == GB_WRITE_TO_END ?
+				 i_size_read(file_inode(dst->filp)) : dst_off, len, true)) {
+		st = GB_STATUS_FILE_LOCK_CONFLICT;
 		goto out;
 	}
 
@@ -5378,6 +5407,9 @@ NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep, ACCESS_MASK *
 	return STATUS_SUCCESS;
 }
 
+/* Waits for locks on the file: those of a thread, and those with a status block, or all */
+static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64 iosb);
+
 static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 {
 	HANDLE h = (HANDLE)(uintptr_t)a[0];
@@ -5396,9 +5428,15 @@ static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 		gb_ob_dereference(obj);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	/* Ordinary files currently complete in the issuing call. */
-	st = f->afd ? gb_afd_cancel(f->afd, extended ? a[1] : 0, extended) :
-		(extended ? STATUS_NOT_FOUND : STATUS_SUCCESS);
+	if (f->afd) {
+		st = gb_afd_cancel(f->afd, extended ? a[1] : 0, extended);
+	} else {
+		/* Only waits for locks outlive the call that issued them. */
+		unsigned int count = gb_file_cancel_locks(f, extended ? NULL : gb_ps_current_thread(),
+							  extended ? a[1] : 0);
+
+		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+	}
 	gb_ob_dereference(obj);
 	return gb_file_write_iosb_user(iosb, st, 0) ? st : STATUS_ACCESS_VIOLATION;
 }
@@ -7472,6 +7510,206 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 	return st;
 }
 
+/* ---- NtLockFile / NtUnlockFile ---- */
+
+struct gb_lock_request {
+	bool synchronous;
+	/* A synchronous handle: the caller waits here. */
+	struct completion over;
+	NTSTATUS status;
+	/* An asynchronous one: what the end of the wait has to tell, and to whom */
+	struct task_struct *task;
+	PETHREAD thread;
+	PVOID file, event, port;
+	u64 port_key, apc_routine, apc_ctx, iosb;
+};
+
+static void gb_lock_request_free(struct gb_lock_request *r)
+{
+	if (r->event)
+		gb_ob_dereference(r->event);
+	if (r->port)
+		gb_ob_dereference(r->port);
+	if (r->thread)
+		gb_ps_dereference(r->thread);
+	if (r->task)
+		put_task_struct(r->task);
+	gb_ob_dereference(r->file);
+	kfree(r);
+}
+
+static void gb_lock_request_done(void *ctx, NTSTATUS st)
+{
+	struct gb_lock_request *r = ctx;
+	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+
+	if (r->synchronous) {
+		r->status = st;
+		complete(&r->over);
+		return;
+	}
+	iosb.Status = st;
+	(void)access_process_vm(r->task, (unsigned long)r->iosb, &iosb, sizeof(iosb), FOLL_WRITE);
+	if (r->event)
+		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
+	if (r->port)
+		gb_iocp_post(r->port, r->port_key, r->apc_ctx, st, 0);
+	if (r->apc_routine)
+		gb_ke_queue_user_apc(r->thread, r->apc_routine, r->apc_ctx, r->iosb, 0, false);
+	gb_lock_request_free(r);
+}
+
+struct gb_lock_cancel_arg {
+	const struct gb_lock_request *one; /* or all of a thread, or with a status block */
+	PETHREAD thread;
+	u64 iosb;
+};
+
+static bool gb_lock_request_matches(void *ctx, void *arg)
+{
+	const struct gb_lock_request *r = ctx;
+	const struct gb_lock_cancel_arg *c = arg;
+
+	if (c->one)
+		return r == c->one;
+	return (!c->thread || r->thread == c->thread) && (!c->iosb || r->iosb == c->iosb);
+}
+
+static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64 iosb)
+{
+	struct gb_lock_cancel_arg arg = { .thread = thread, .iosb = iosb };
+
+	return gb_lock_cancel(f, gb_lock_request_matches, &arg);
+}
+
+static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
+				    struct gb_lock_owner *owner)
+{
+	HANDLE h = (HANDLE)(uintptr_t)handle;
+	ACCESS_MASK grant = 0;
+	PVOID obj = NULL;
+	struct gb_file *f;
+	NTSTATUS st;
+
+	if (gb_ob_is_kernel_handle(h))
+		return STATUS_INVALID_HANDLE;
+	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, &grant);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	if (!(grant & (GB_FILE_READ_DATA | GB_FILE_WRITE_DATA)))
+		st = STATUS_ACCESS_DENIED;
+	else if (f->is_dir || f->is_volume)
+		st = STATUS_INVALID_PARAMETER;
+	else if (!f->filp || f->dev_kind != GB_FILE_DEV_NONE)
+		st = GB_STATUS_INVALID_DEV_REQ;
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+		return st;
+	}
+	owner->inode = file_inode(f->filp);
+	owner->file = f;
+	owner->process = gb_ps_current_process();
+	owner->key = key;
+	*out = f;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * NtLockFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, ByteOffset, Length, Key,
+ *            FailImmediately, ExclusiveLock)
+ * The rules of the locks are in nt_lock.c. As measured on Windows 11, a lock that is not granted
+ * is told in the status block and sets the event, too; a wait on an asynchronous handle answers
+ * STATUS_PENDING and leaves the status block alone until it is over.
+ */
+NTSTATUS gb_svc_NtLockFile(const u64 *a)
+{
+	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
+	bool no_wait = (u8)a[8] != 0, exclusive = (u8)a[9] != 0, synchronous;
+	struct gb_lock_owner owner;
+	struct gb_lock_request *r;
+	struct gb_file *f;
+	u64 offset, length;
+	NTSTATUS st;
+
+	if (!a[4] || get_user(offset, (const u64 __user *)(uintptr_t)a[5]) ||
+	    get_user(length, (const u64 __user *)(uintptr_t)a[6]))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_file_lock_target(a[0], (u32)a[7], &f, &owner);
+	if (!NT_SUCCESS(st))
+		return st;
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) {
+		gb_ob_dereference(f);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	r->file = f;
+	synchronous = f->sync_io;
+	r->synchronous = synchronous;
+	init_completion(&r->over);
+	r->task = get_task_struct(current);
+	r->iosb = a[4];
+	r->apc_routine = a[2];
+	r->apc_ctx = a[3];
+	r->thread = gb_ps_current_thread();
+	if (r->thread && !gb_ps_reference(r->thread))
+		r->thread = NULL;
+	if (ev_h) {
+		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &r->event, NULL);
+		if (!NT_SUCCESS(st)) {
+			r->event = NULL;
+			goto out;
+		}
+		gb_ke_reset_event((PKEVENT)r->event);
+	}
+	if (f->iocp_obj && !synchronous && a[3] && !(a[1] & 1ULL)) {
+		gb_ob_reference(f->iocp_obj);
+		r->port = f->iocp_obj;
+		r->port_key = f->iocp_key;
+	}
+
+	st = gb_lock_range(&owner, offset, length, exclusive,
+			   no_wait ? NULL : gb_lock_request_done, r);
+	if (st == STATUS_PENDING) {
+		if (!synchronous)
+			return st; /* the request belongs to its completion now */
+		if (wait_for_completion_killable(&r->over)) {
+			struct gb_lock_cancel_arg arg = { .one = r };
+
+			gb_lock_cancel(f, gb_lock_request_matches, &arg);
+			wait_for_completion(&r->over);
+		}
+		st = r->status;
+	}
+	gb_file_write_iosb_user(a[4], st, 0);
+	gb_file_complete_io(f, ev_h, a[2], a[3], a[4], st, 0);
+	if (r->event && !NT_SUCCESS(st))
+		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
+out:
+	gb_lock_request_free(r);
+	return st;
+}
+
+/* NtUnlockFile(FileHandle, IoStatusBlock, ByteOffset, Length, Key) */
+NTSTATUS gb_svc_NtUnlockFile(const u64 *a)
+{
+	struct gb_lock_owner owner;
+	struct gb_file *f;
+	u64 offset, length;
+	NTSTATUS st;
+
+	if (!a[1] || get_user(offset, (const u64 __user *)(uintptr_t)a[2]) ||
+	    get_user(length, (const u64 __user *)(uintptr_t)a[3]))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_file_lock_target(a[0], (u32)a[4], &f, &owner);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_unlock_range(&owner, offset, length);
+	gb_file_write_iosb_user(a[1], st, 0);
+	gb_ob_dereference(f);
+	return st;
+}
+
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
 {
 	struct gb_file *f;
@@ -7554,12 +7792,14 @@ int gb_file_init(void)
 	st = gb_ob_create_type(file_name, &init, &gb_file_procs, &gb_io_file_object_type);
 	if (!NT_SUCCESS(st))
 		return -ENOMEM;
+	gb_lock_init();
 	gb_host_register_builtin_fs_driver("Mup");
 	return gb_afd_init();
 }
 
 void gb_file_exit(void)
 {
+	gb_lock_exit();
 	gb_umd_files_exit();
 	gb_npfs_dir_cleanup_all();
 	gb_condrv_stop();

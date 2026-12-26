@@ -4,6 +4,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -342,6 +343,205 @@ static void test_mount_queries(void)
 		      "a refused control leaves the status block alone");
 		close_handle(h);
 	}
+}
+
+#define LOCK_NOT_GRANTED     0xC0000055U
+#define RANGE_NOT_LOCKED     0xC000007EU
+#define FILE_LOCK_CONFLICT   0xC0000054U
+#define INVALID_LOCK_RANGE   0xC00001A1U
+#define STATUS_CANCELLED     0xC0000120U
+#define STATUS_PENDING       0x00000103U
+
+static uint32_t lock_file(uint64_t h, uint64_t offset, uint64_t length, uint32_t key, int exclusive,
+			  int wait, uint64_t event, struct iosb *io)
+{
+	uint64_t args[11] = { h, event, 0, 0, (uintptr_t)io, (uintptr_t)&offset, (uintptr_t)&length,
+			      key, !wait, exclusive };
+
+	return svc_call(svc_lookup("NtLockFile"), args);
+}
+
+static uint32_t unlock_file(uint64_t h, uint64_t offset, uint64_t length, uint32_t key)
+{
+	struct iosb io;
+	uint64_t args[11] = { h, (uintptr_t)&io, (uintptr_t)&offset, (uintptr_t)&length, key };
+
+	return svc_call(svc_lookup("NtUnlockFile"), args);
+}
+
+static uint32_t transfer(const char *service, uint64_t h, int64_t offset, uint32_t bytes, uint32_t *key)
+{
+	static uint8_t data[16];
+	struct iosb io;
+	uint64_t args[11] = { h, 0, 0, 0, (uintptr_t)&io, (uintptr_t)data, bytes, (uintptr_t)&offset,
+			      (uintptr_t)key };
+
+	return svc_call(svc_lookup(service), args);
+}
+
+struct lock_waiter {
+	uint64_t handle;
+	uint32_t status;
+	struct iosb io;
+};
+
+static void *wait_for_lock(void *arg)
+{
+	struct lock_waiter *w = arg;
+
+	w->status = lock_file(w->handle, 0, 10, 0, 1, 1, 0, &w->io);
+	return NULL;
+}
+
+/* Byte range locks as measured on Windows 11 */
+static void test_file_locks(const char *dir)
+{
+	/* L lock, U unlock, R read, W write; upper case A or B is the handle; x exclusive, s shared */
+	static const struct {
+		char what, handle, kind;
+		uint64_t offset, length;
+		uint32_t key, status;
+		const char *why;
+	} steps[] = {
+		{ 'L', 'A', 'x', 0, 10, 0, 0, "a free range is locked" },
+		{ 'L', 'B', 'x', 5, 5, 0, LOCK_NOT_GRANTED, "an overlapping exclusive lock is refused" },
+		{ 'L', 'A', 'x', 0, 10, 0, LOCK_NOT_GRANTED, "also for the owner itself" },
+		{ 'L', 'A', 's', 0, 10, 0, 0, "the owner may add a shared lock" },
+		{ 'L', 'B', 's', 0, 10, 0, LOCK_NOT_GRANTED, "others may not" },
+		{ 'L', 'B', 'x', 10, 10, 0, 0, "the range next to it is free" },
+		{ 'R', 'A', 0, 0, 4, 0, 0, "the owner reads its range" },
+		{ 'R', 'B', 0, 0, 4, 0, FILE_LOCK_CONFLICT, "others do not" },
+		{ 'W', 'A', 0, 0, 4, 0, FILE_LOCK_CONFLICT, "its own shared lock keeps the owner from writing" },
+		{ 'U', 'B', 0, 0, 10, 0, RANGE_NOT_LOCKED, "a lock of others cannot be unlocked" },
+		{ 'U', 'A', 0, 0, 5, 0, RANGE_NOT_LOCKED, "nor a part of a range" },
+		{ 'U', 'A', 0, 0, 10, 7, RANGE_NOT_LOCKED, "nor with another key" },
+		{ 'U', 'A', 0, 0, 10, 0, 0, "the exclusive lock goes first" },
+		{ 'L', 'B', 's', 0, 10, 0, 0, "the shared one is left and can be shared" },
+		{ 'W', 'A', 0, 0, 4, 0, FILE_LOCK_CONFLICT, "nobody writes under shared locks" },
+		{ 'R', 'B', 0, 0, 4, 0, 0, "everybody reads" },
+		{ 'U', 'A', 0, 0, 10, 0, 0, "unlock the shared lock" },
+		{ 'U', 'A', 0, 0, 10, 0, RANGE_NOT_LOCKED, "only once" },
+		{ 'U', 'B', 0, 0, 10, 0, 0, "unlock" },
+		{ 'U', 'B', 0, 10, 10, 0, 0, "unlock" },
+		{ 'L', 'A', 'x', 0, 4, 7, 0, "a lock with a key" },
+		{ 'R', 'A', 0, 0, 4, 0, FILE_LOCK_CONFLICT, "belongs to the key" },
+		{ 'R', 'A', 0, 0, 4, 7, 0, "and is read with it" },
+		{ 'U', 'A', 0, 0, 4, 7, 0, "and unlocked with it" },
+		{ 'L', 'B', 'x', 10, 10, 0, 0, "empty ranges:" },
+		{ 'L', 'A', 'x', 10, 0, 0, 0, "are free at the start of a range" },
+		{ 'L', 'A', 'x', 11, 0, 0, LOCK_NOT_GRANTED, "conflict inside it" },
+		{ 'L', 'A', 's', 19, 0, 0, LOCK_NOT_GRANTED, "up to its last byte" },
+		{ 'L', 'A', 'x', 20, 0, 0, 0, "and are free at its end" },
+		{ 'U', 'A', 0, 10, 0, 0, 0, "unlock" },
+		{ 'U', 'A', 0, 20, 0, 0, 0, "unlock" },
+		{ 'U', 'B', 0, 10, 10, 0, 0, "unlock" },
+		{ 'L', 'A', 'x', 5, 0, 0, 0, "an empty lock" },
+		{ 'L', 'B', 'x', 5, 0, 0, 0, "does not conflict with another empty one" },
+		{ 'L', 'B', 'x', 0, 10, 0, LOCK_NOT_GRANTED, "but with a range around it" },
+		{ 'R', 'B', 0, 4, 4, 0, FILE_LOCK_CONFLICT, "and with reads" },
+		{ 'U', 'A', 0, 5, 0, 0, 0, "unlock" },
+		{ 'U', 'B', 0, 5, 0, 0, 0, "unlock" },
+		{ 'L', 'A', 'x', 0, UINT64_MAX, 0, 0, "a range up to the end of all bytes" },
+		{ 'L', 'B', 'x', UINT64_MAX, 1, 0, 0, "leaves the very last one" },
+		{ 'U', 'A', 0, 0, UINT64_MAX, 0, 0, "unlock" },
+		{ 'U', 'B', 0, UINT64_MAX, 1, 0, 0, "unlock" },
+		{ 'L', 'A', 'x', 10, UINT64_MAX, 0, INVALID_LOCK_RANGE, "a range must not wrap around" },
+	};
+	uint64_t a = open_scratch(dir, "locks.bin", FILE_ALL_ACCESS, FILE_SYNCHRONOUS_IO_NONALERT);
+	uint64_t b = open_scratch(dir, "locks.bin", FILE_ALL_ACCESS, FILE_SYNCHRONOUS_IO_NONALERT);
+	uint64_t c, attributes, async, event = 0, args[11] = { 0 };
+	int64_t no_time = 0, second = -10000000LL;
+	struct lock_waiter waiter = { .handle = b };
+	struct iosb io;
+	pthread_t thread;
+	uint32_t i, st;
+
+	check(svc_lookup("NtLockFile") >= 0 && svc_lookup("NtUnlockFile") >= 0 && a && b,
+	      "locks are a kernel service");
+	transfer("NtWriteFile", a, 0, 16, NULL);
+	transfer("NtWriteFile", a, 16, 16, NULL);
+	for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		uint64_t h = steps[i].handle == 'A' ? a : b;
+		uint32_t key = steps[i].key;
+
+		io.status = io.info = UNTOUCHED;
+		switch (steps[i].what) {
+		case 'L':
+			st = lock_file(h, steps[i].offset, steps[i].length, key, steps[i].kind == 'x', 0, 0, &io);
+			check((uint32_t)io.status == steps[i].status && !io.info, "the status block tells the same");
+			break;
+		case 'U':
+			st = unlock_file(h, steps[i].offset, steps[i].length, key);
+			break;
+		default:
+			st = transfer(steps[i].what == 'R' ? "NtReadFile" : "NtWriteFile", h,
+				      (int64_t)steps[i].offset, (uint32_t)steps[i].length, key ? &key : NULL);
+		}
+		check(st == steps[i].status, steps[i].why);
+	}
+
+	attributes = open_scratch(dir, "locks.bin", 0x00100080U, FILE_SYNCHRONOUS_IO_NONALERT);
+	check(lock_file(attributes, 0, 1, 0, 1, 0, 0, &io) == 0xC0000022U, "a lock needs the right to read or write");
+	close_handle(attributes);
+
+	c = open_scratch(dir, "locks.bin", FILE_ALL_ACCESS, FILE_SYNCHRONOUS_IO_NONALERT);
+	lock_file(c, 0, 10, 0, 1, 0, 0, &io);
+	check(lock_file(b, 0, 10, 0, 1, 0, 0, &io) == LOCK_NOT_GRANTED, "a third handle holds the range");
+	close_handle(c);
+	check(lock_file(b, 0, 10, 0, 1, 0, 0, &io) == STATUS_SUCCESS, "closing it gives the range back");
+	unlock_file(b, 0, 10, 0);
+
+	/* A synchronous handle waits in the call. */
+	lock_file(a, 0, 10, 0, 1, 0, 0, &io);
+	waiter.status = UNTOUCHED;
+	pthread_create(&thread, NULL, wait_for_lock, &waiter);
+	usleep(50000);
+	check(__atomic_load_n(&waiter.status, __ATOMIC_ACQUIRE) == UNTOUCHED, "a second owner waits");
+	unlock_file(a, 0, 10, 0);
+	pthread_join(thread, NULL);
+	check(waiter.status == STATUS_SUCCESS && !waiter.io.status && !waiter.io.info,
+	      "and has the lock once it is free");
+	check(lock_file(a, 0, 10, 0, 1, 0, 0, &io) == LOCK_NOT_GRANTED, "it does hold it");
+	unlock_file(b, 0, 10, 0);
+
+	/* An asynchronous one answers STATUS_PENDING and tells the end by the event. */
+	async = open_scratch(dir, "locks.bin", FILE_ALL_ACCESS & ~0x00100000U, 0);
+	args[0] = (uintptr_t)&event;
+	args[1] = 0x1F0003;
+	args[4] = 1;
+	svc_call(svc_lookup("NtCreateEvent"), args);
+	lock_file(a, 0, 10, 0, 1, 0, 0, &io);
+	check(lock_file(async, 0, 10, 0, 1, 0, event, &io) == LOCK_NOT_GRANTED, "without waiting it is refused");
+	memset(args, 0, sizeof(args));
+	args[0] = event;
+	args[2] = (uintptr_t)&no_time;
+	check(svc_call(svc_lookup("NtWaitForSingleObject"), args) == STATUS_SUCCESS, "which sets the event");
+	io.status = io.info = UNTOUCHED;
+	check(lock_file(async, 0, 10, 0, 1, 1, event, &io) == STATUS_PENDING && io.status == UNTOUCHED &&
+	      svc_call(svc_lookup("NtWaitForSingleObject"), args) == 0x102U, "a wait is pending");
+	unlock_file(a, 0, 10, 0);
+	args[2] = (uintptr_t)&second;
+	check(svc_call(svc_lookup("NtWaitForSingleObject"), args) == STATUS_SUCCESS && !io.status && !io.info,
+	      "and ends with the lock");
+	unlock_file(async, 0, 10, 0);
+	lock_file(a, 0, 10, 0, 1, 0, 0, &io);
+	io.status = UNTOUCHED;
+	st = lock_file(async, 0, 10, 0, 1, 1, event, &io);
+	{
+		struct iosb cancel;
+		uint64_t cargs[11] = { async, (uintptr_t)&io, (uintptr_t)&cancel };
+
+		check(st == STATUS_PENDING && svc_call(svc_lookup("NtCancelIoFileEx"), cargs) == STATUS_SUCCESS &&
+		      svc_call(svc_lookup("NtWaitForSingleObject"), args) == STATUS_SUCCESS &&
+		      (uint32_t)io.status == STATUS_CANCELLED, "a cancelled wait ends without it");
+		check(svc_call(svc_lookup("NtCancelIoFileEx"), cargs) == 0xC0000225U, "and is gone");
+	}
+	close_handle(event);
+	close_handle(async);
+	close_handle(a);
+	close_handle(b);
+	c = open_scratch(dir, "locks.bin", FILE_ALL_ACCESS, FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE);
+	close_handle(c);
 }
 
 /* A trailing backslash asks for a folder, as measured on Windows 11 */
@@ -911,6 +1111,7 @@ int main(void)
 	test_copy_file_chunk(dir_nt);
 	test_mount_queries();
 	test_trailing_backslash();
+	test_file_locks(dir_nt);
 
 	/* 6. NtQueryDirectoryFile wildcard enumeration */
 	{

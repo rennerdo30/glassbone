@@ -243,6 +243,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtDeleteFile",               gb_svc_NtDeleteFile },
 	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile },
 	{ "NtFsControlFile",            gb_svc_NtFsControlFile },
+	{ "NtLockFile",                 gb_svc_NtLockFile },
+	{ "NtUnlockFile",               gb_svc_NtUnlockFile },
 	{ "NtCancelIoFile",             gb_svc_NtCancelIoFile },
 	{ "NtCancelIoFileEx",           gb_svc_NtCancelIoFileEx },
 	{ "NtSetInformationObject",      gb_svc_NtSetInformationObject },

@@ -178,6 +178,8 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         | "NtQueryDirectoryFileEx"
         | "NtCancelIoFile"
         | "NtCancelIoFileEx"
+        | "NtLockFile"
+        | "NtUnlockFile"
         | "NtDeviceIoControlFile" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;

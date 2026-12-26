@@ -45,6 +45,7 @@
 #include "win_fpu.h"
 #include "nt_ob.h"
 #include "nt_se.h"
+#include "nt_lock.h"
 #include "nt_section.h"
 #include "nt_wnf.h"
 #include "nt_power.h"
@@ -2450,6 +2451,8 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	gb_w32_wait_process_exit((PEPROCESS)obj->body);
 	if (READ_ONCE(obj->handle_table))
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
+	/* A file object that another process shares stays open, but not with these locks. */
+	gb_unlock_all(NULL, (PEPROCESS)obj->body);
 	if (READ_ONCE(obj->has_job))
 		gb_ps_job_on_process_exit(obj);
 	gb_alpc_process_exit(obj->pid, obj->exec_id);

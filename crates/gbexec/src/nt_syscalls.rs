@@ -60,6 +60,7 @@ pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010u32 as i32;
 pub const STATUS_HANDLE_NOT_CLOSABLE: i32 = 0xC000_0235u32 as i32;
 /// OBJECT_INFORMATION_CLASS values used by NtQueryObject / NtSetInformationObject.
 const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
@@ -8994,14 +8995,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             write_iosb(out_iosb, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
-        "NtLockFile" => {
-            write_iosb(args[4] as *mut IoStatusBlock, STATUS_SUCCESS, 0);
-            STATUS_SUCCESS
-        }
-        "NtUnlockFile" => {
-            write_iosb(args[1] as *mut IoStatusBlock, STATUS_SUCCESS, 0);
-            STATUS_SUCCESS
-        }
+        // Files are kernel objects (nt_lock.c); pipes and devices have no ranges to lock.
+        "NtLockFile" | "NtUnlockFile" => STATUS_INVALID_DEVICE_REQUEST,
         "NtNotifyChangeDirectoryFile" | "NtNotifyChangeDirectoryFileEx" => STATUS_NOT_SUPPORTED,
         "NtDeviceIoControlFile" | "NtFsControlFile" => {
             let h = args[0];
