@@ -18,7 +18,9 @@
 #include <linux/uaccess.h>
 
 #include "../include/glassbone_uapi.h"
+#include "driver_host.h"
 #include "nt_se.h"
+#include "nt_se_attr.h"
 #include "nt_cm.h"
 #include "nt_file.h"
 #include "nt_ob.h"
@@ -373,6 +375,7 @@ struct gb_se_token {
 	u32 default_dacl_len;
 	u8 source_name[8];
 	u64 source_id;
+	struct gb_se_attrs *attrs; /* shared, never changed; may be NULL */
 };
 
 /* Wire layouts matching x64 Windows headers */
@@ -580,6 +583,7 @@ static void gb_se_token_delete(PVOID object)
 	kfree(tok->restricted_sids);
 	kfree(tok->privileges);
 	kfree(tok->default_dacl);
+	gb_se_attrs_put(tok->attrs);
 }
 
 static const struct gb_ob_native_procs gb_se_token_procs = {
@@ -779,6 +783,22 @@ NTSTATUS gb_se_bootstrap_system_process(u32 session_id, bool initial)
 	return st;
 }
 
+/* The attributes of a new process' own copy of a token */
+static NTSTATUS gb_se_token_enter_process(struct gb_se_token *tok)
+{
+	static atomic64_t process_nr = ATOMIC64_INIT(0);
+	struct gb_se_attrs *attrs;
+	NTSTATUS st;
+
+	st = gb_se_attrs_for_process(tok->attrs, (u64)atomic64_inc_return(&process_nr),
+				     gb_se_alloc_luid(), &attrs);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_se_attrs_put(tok->attrs);
+	tok->attrs = attrs;
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 					  u32 new_level, bool effective_only,
 					  bool restricting,
@@ -823,6 +843,7 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	dst->trust_level_sid = src->trust_level_sid;
 	memcpy(dst->source_name, src->source_name, sizeof(dst->source_name));
 	dst->source_id = src->source_id;
+	dst->attrs = gb_se_attrs_get(src->attrs);
 	if (src->linked_token) {
 		gb_ob_reference(src->linked_token);
 		dst->linked_token = src->linked_token;
@@ -1142,7 +1163,8 @@ enum gb_se_cond_vkind {
 struct gb_se_cond_val {
 	u8 kind;
 	u8 tri;
-	u16 _pad;
+	bool attribute; /* not a literal: may stand for a truth value */
+	u8 _pad;
 	u32 len;
 	union {
 		s64 num;
@@ -1388,6 +1410,45 @@ static bool gb_se_validate_cond_expr(const u8 *expr, u32 len)
 		}
 	}
 	return depth == 1U;
+}
+
+/* An attribute that stands alone (AuthzBasepEvaluateAttribute): is it not 0, or not empty? */
+static enum gb_se_cond_result gb_se_cond_truth(const struct gb_se_cond_val *v)
+{
+	bool yes;
+
+	if (v->kind == GB_COND_V_BOOL)
+		return (enum gb_se_cond_result)v->tri;
+	if (!v->attribute)
+		return GB_COND_UNKNOWN;
+	yes = v->kind == GB_COND_V_INT ? v->num != 0 : v->len != 0;
+	return yes ? GB_COND_TRUE : GB_COND_FALSE;
+}
+
+/*
+ * The attributes of the system itself. Windows has one: whether several users can be signed in at
+ * a time, which is so on every desktop edition (KUSER_SHARED_DATA.SharedDataFlags).
+ */
+#define GB_KUSD_SHARED_FLAGS      0x2F0U
+#define GB_KUSD_MULTI_SESSION_SKU BIT(8)
+
+static bool gb_se_system_attribute(const u8 *name, u32 bytes, struct gb_se_cond_val *out)
+{
+	static const char multi_session[] = "win://ismultisessionsku";
+	u32 i;
+
+	if (bytes != 2U * (sizeof(multi_session) - 1U))
+		return false;
+	for (i = 0; multi_session[i]; i++) {
+		u16 c;
+
+		memcpy(&c, name + 2U * i, sizeof(c));
+		if (gb_se_cond_tolower(c) != (u16)multi_session[i])
+			return false;
+	}
+	out->kind = GB_COND_V_INT;
+	out->num = !!(gb_kuser_read_u32(GB_KUSD_SHARED_FLAGS) & GB_KUSD_MULTI_SESSION_SKU);
+	return true;
 }
 
 static enum gb_se_cond_result gb_se_cond_cmp_scalar(u8 op,
@@ -1647,8 +1708,8 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 			pos += slen;
 			sp++;
 		} else if (op >= 0xF8 && op <= 0xFB) {
-			u32 slen;
-			const u8 *name_ptr;
+			u32 slen, value_len, values;
+			const u8 *name_ptr, *value;
 			bool is_pkg = false;
 
 			pos++;
@@ -1661,7 +1722,8 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 			name_ptr = expr + pos;
 			pos += slen;
 			/*
-			 * AppContainer tokens carry WIN://PKG; desktop/service tokens do not.
+			 * A token's own security attributes come first. AppContainer tokens
+			 * carry WIN://PKG; desktop/service tokens do not.
 			 * Other unpopulated claims evaluate as absent attributes so Exists -> FALSE,
 			 * Not_Exists -> TRUE ([MS-DTYP] 2.4.4.17.7), while comparisons remain UNKNOWN.
 			 */
@@ -1681,12 +1743,26 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 				}
 			}
 			memset(&stack[sp], 0, sizeof(stack[sp]));
-			if (is_pkg) {
+			if (op == 0xF8 && gb_se_attrs_literals(tok->attrs, name_ptr, slen, &value,
+							       &value_len, &values)) {
+				u32 at = 0;
+
+				if (values == 1U) {
+					(void)gb_se_cond_read_lit(value, value_len, &at,
+								  &stack[sp], false);
+				} else {
+					stack[sp].kind = GB_COND_V_COMPOSITE;
+					stack[sp].ptr = value;
+					stack[sp].len = value_len;
+				}
+			} else if (is_pkg) {
 				stack[sp].kind = GB_COND_V_INT;
 				stack[sp].num = 1;
-			} else {
+			} else if (op != 0xF8 ||
+				   !gb_se_system_attribute(name_ptr, slen, &stack[sp])) {
 				stack[sp].kind = GB_COND_V_ABSENT_ATTR;
 			}
+			stack[sp].attribute = stack[sp].kind != GB_COND_V_ABSENT_ATTR;
 			sp++;
 		} else if (op == 0x87 || op == 0x8D) { /* Exists / Not_Exists */
 			u8 k;
@@ -1740,10 +1816,8 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 			pos++;
 			if (sp < 2U)
 				return GB_COND_UNKNOWN;
-			a = (stack[sp - 2U].kind == GB_COND_V_BOOL)
-			    ? (enum gb_se_cond_result)stack[sp - 2U].tri : GB_COND_UNKNOWN;
-			b = (stack[sp - 1U].kind == GB_COND_V_BOOL)
-			    ? (enum gb_se_cond_result)stack[sp - 1U].tri : GB_COND_UNKNOWN;
+			a = gb_se_cond_truth(&stack[sp - 2U]);
+			b = gb_se_cond_truth(&stack[sp - 1U]);
 			if (op == 0xA0) {
 				if (a == GB_COND_FALSE || b == GB_COND_FALSE)
 					r = GB_COND_FALSE;
@@ -1768,8 +1842,7 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 			pos++;
 			if (sp < 1U)
 				return GB_COND_UNKNOWN;
-			a = (stack[sp - 1U].kind == GB_COND_V_BOOL)
-			    ? (enum gb_se_cond_result)stack[sp - 1U].tri : GB_COND_UNKNOWN;
+			a = gb_se_cond_truth(&stack[sp - 1U]);
 			r = (a == GB_COND_TRUE) ? GB_COND_FALSE :
 			    (a == GB_COND_FALSE) ? GB_COND_TRUE : GB_COND_UNKNOWN;
 			stack[sp - 1U].kind = GB_COND_V_BOOL;
@@ -1779,9 +1852,7 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 		}
 	}
 
-	if (sp != 1U || stack[0].kind != GB_COND_V_BOOL)
-		return GB_COND_UNKNOWN;
-	return (enum gb_se_cond_result)stack[0].tri;
+	return sp == 1U ? gb_se_cond_truth(&stack[0]) : GB_COND_UNKNOWN;
 }
 
 /* ---- Access check core (evaluates DACL + Owner + Privileges) ---- */
@@ -3314,6 +3385,9 @@ NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
 			}
 		}
 	}
+	st = gb_se_token_enter_process(copy);
+	if (!NT_SUCCESS(st))
+		goto out;
 	/* The caller authorized session creation. Only the private copy moves. */
 	copy->session_id = session;
 	*session_id = session;
@@ -4874,11 +4948,20 @@ static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_p
 		kfree(buf);
 		break;
 	}
+	case GB_TOKEN_INFO_SECURITY_ATTRIBUTES: {
+		NTSTATUS written;
+		u32 need;
+
+		st = gb_se_attrs_copy_out(tok->attrs, 0, 0, is_kernel, out_ptr, len, &need);
+		written = gb_se_write_ret_len(is_kernel, ret_ptr, need);
+		if (!NT_SUCCESS(written))
+			st = written;
+		break;
+	}
 	case GB_TOKEN_INFO_USER_CLAIM_ATTRS:
 	case GB_TOKEN_INFO_DEVICE_CLAIM_ATTRS:
 	case GB_TOKEN_INFO_RESTR_USER_CLAIM_ATTRS:
 	case GB_TOKEN_INFO_RESTR_DEVICE_CLAIM_ATTRS:
-	case GB_TOKEN_INFO_SECURITY_ATTRIBUTES:
 	case GB_TOKEN_INFO_SINGLETON_ATTRIBUTES: {
 		u8 hdr[16];
 
@@ -5016,6 +5099,37 @@ NTSTATUS gb_se_check_token_membership_kernel(HANDLE token_h, PVOID sid,
 
 /* ---- NtSetInformationToken ---- */
 
+/* TokenSecurityAttributes: the arguments, then the privilege, then their meaning */
+static NTSTATUS gb_se_set_security_attributes(struct gb_se_token *tok, ACCESS_MASK granted,
+					      u64 info_ptr, u32 len)
+{
+	struct gb_se_attr_change *change;
+	struct gb_se_attrs *attrs;
+	NTSTATUS st;
+
+	if (!info_ptr || len < 2U * sizeof(u64))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!(granted & GB_TOKEN_ADJUST_DEFAULT))
+		return STATUS_ACCESS_DENIED;
+	st = gb_se_attr_change_capture(info_ptr, &change);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (gb_se_caller_has_priv(GB_SE_TCB_PRIVILEGE)) {
+		down_write(&tok->lock);
+		st = gb_se_attrs_apply(tok->attrs, change, &attrs);
+		if (NT_SUCCESS(st)) {
+			gb_se_attrs_put(tok->attrs);
+			tok->attrs = attrs;
+			tok->modified_id = gb_se_alloc_luid();
+		}
+		up_write(&tok->lock);
+	} else {
+		st = STATUS_PRIVILEGE_NOT_HELD;
+	}
+	gb_se_attr_change_free(change);
+	return st;
+}
+
 NTSTATUS gb_svc_NtSetInformationToken(const u64 *a)
 {
 	HANDLE tok_h = (HANDLE)(uintptr_t)a[0];
@@ -5023,13 +5137,17 @@ NTSTATUS gb_svc_NtSetInformationToken(const u64 *a)
 	u64 info_ptr = a[2];
 	u32 len = (u32)a[3];
 	struct gb_se_token *tok = NULL;
+	ACCESS_MASK granted = 0;
 	NTSTATUS st;
 
-	st = gb_se_ref_token_handle(tok_h, &tok, NULL);
+	st = gb_se_ref_token_handle(tok_h, &tok, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 
 	switch (info_class) {
+	case GB_TOKEN_INFO_SECURITY_ATTRIBUTES:
+		st = gb_se_set_security_attributes(tok, granted, info_ptr, len);
+		break;
 	case GB_TOKEN_INFO_SESSION_ID: {
 		u32 sid_val = 0;
 
@@ -6258,28 +6376,24 @@ NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a)
 	u32 buf_len = (u32)a[4];
 	u64 ret_ptr = a[5];
 	struct gb_se_token *tok = NULL;
-	u8 hdr[16];
-	NTSTATUS st;
+	NTSTATUS st, written;
+	u32 need;
 
 	if (!ret_ptr)
 		return STATUS_ACCESS_VIOLATION;
 	st = gb_se_ref_token_handle(tok_h, &tok, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (!num_attrs != !a[1]) {
+		gb_ob_dereference(tok);
+		return STATUS_INVALID_PARAMETER;
+	}
+	down_read(&tok->lock);
+	st = gb_se_attrs_copy_out(tok->attrs, a[1], num_attrs, false, buf_ptr, buf_len, &need);
+	up_read(&tok->lock);
 	gb_ob_dereference(tok);
-
-	if (num_attrs > 0)
-		return STATUS_NOT_FOUND;
-
-	st = gb_se_write_ret_len(false, ret_ptr, sizeof(hdr));
-	if (!NT_SUCCESS(st))
-		return st;
-	if (!buf_ptr || buf_len < sizeof(hdr))
-		return STATUS_BUFFER_TOO_SMALL;
-	memset(hdr, 0, sizeof(hdr));
-	*(u16 *)hdr = 1; /* TOKEN_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 */
-	return copy_to_user((void __user *)(uintptr_t)buf_ptr, hdr, sizeof(hdr)) ?
-		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	written = gb_se_write_ret_len(false, ret_ptr, need);
+	return NT_SUCCESS(written) ? st : written;
 }
 
 /* ---- Thread impersonation & Process primary token helpers ---- */

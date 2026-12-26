@@ -32,7 +32,9 @@
 #define STATUS_ACCESS_DENIED          ((int32_t)0xC0000022)
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
 #define STATUS_OBJECT_NAME_NOT_FOUND  ((int32_t)0xC0000034)
+#define STATUS_OBJECT_NAME_COLLISION  ((int32_t)0xC0000035)
 #define STATUS_PRIVILEGE_NOT_HELD     ((int32_t)0xC0000061)
+#define STATUS_NOT_SUPPORTED          ((int32_t)0xC00000BB)
 #define STATUS_NO_TOKEN               ((int32_t)0xC000007C)
 #define STATUS_BAD_IMPERSONATION      ((int32_t)0xC00000A5)
 #define STATUS_CANT_OPEN_ANONYMOUS    ((int32_t)0xC00000A6)
@@ -759,7 +761,7 @@ static void test_access_check(void)
 	CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS && granted == 0x0005,
 	      "AccessCheck MAXIMUM_ALLOWED expected 0x5 got 0x%x (acc=0x%x)", granted, acc_st);
 
-	/* QuerySecurityAttributesToken returns Version=1, Count=0 for 0 attrs and NOT_FOUND for >0 */
+	/* QuerySecurityAttributesToken returns Version=1, Count=0 for 0 attrs; names need a list */
 	uint8_t sec_attr[16];
 	uint32_t ret = 0;
 	uint64_t qa[6] = { tok, 0, 0, (uint64_t)(uintptr_t)sec_attr, sizeof(sec_attr),
@@ -769,7 +771,8 @@ static void test_access_check(void)
 	      "QuerySecurityAttributesToken(0): st=0x%x", st);
 	qa[2] = 1;
 	st = svc_call("NtQuerySecurityAttributesToken", qa, 6);
-	CHECK(st == STATUS_NOT_FOUND, "QuerySecurityAttributesToken(1) expected NOT_FOUND got 0x%x", st);
+	CHECK(st == STATUS_INVALID_PARAMETER,
+	      "QuerySecurityAttributesToken: one name, no list: 0x%x", st);
 
 	/* Milestone 12: ACCESS_ALLOWED/DENIED_CALLBACK_OBJECT_ACE_TYPE (11 / 12) */
 	{
@@ -2169,6 +2172,271 @@ static void test_system_privileges(void)
 	CHECK(result == 0, "the system token has the privileges of Windows: %d", result);
 }
 
+/* ---- Security attributes: sizes and errors as measured on Windows 11 ---- */
+
+#define ATTR_CLASS         39U /* TokenSecurityAttributes */
+#define ATTR_UINT64        2U
+#define ATTR_STRING        3U
+#define ATTR_OP_REPLACE_ALL 1U
+#define ATTR_OP_ADD        2U
+#define ATTR_OP_DELETE     3U
+#define ATTR_OP_REPLACE    4U
+
+struct ustr16 {
+	uint16_t len;
+	uint16_t max;
+	uint32_t pad;
+	uint64_t buf;
+};
+
+struct sec_attr {
+	struct ustr16 name;
+	uint16_t type;
+	uint16_t reserved;
+	uint32_t flags;
+	uint32_t count;
+	uint32_t pad;
+	uint64_t values;
+};
+
+struct sec_attrs {
+	uint16_t version;
+	uint16_t reserved;
+	uint32_t count;
+	uint64_t attrs;
+};
+
+static struct ustr16 text16(uint16_t *store, const char *text)
+{
+	struct ustr16 u = { 0 };
+	size_t i;
+
+	for (i = 0; text[i]; i++)
+		store[i] = (uint8_t)text[i];
+	u.len = u.max = (uint16_t)(i * 2U);
+	u.buf = (uint64_t)(uintptr_t)store;
+	return u;
+}
+
+static int32_t set_attr(uint64_t tok, uint32_t op, const struct sec_attr *attr)
+{
+	struct sec_attrs list = { 1, 0, attr ? 1U : 0U, (uint64_t)(uintptr_t)attr };
+	uint64_t info[2] = { (uint64_t)(uintptr_t)&list, (uint64_t)(uintptr_t)&op };
+	uint64_t a[4] = { tok, ATTR_CLASS, (uint64_t)(uintptr_t)info, sizeof(info) };
+
+	if (!attr)
+		info[0] = 0;
+	return svc_call("NtSetInformationToken", a, 4);
+}
+
+static int32_t get_attrs(uint64_t tok, uint8_t *buf, uint32_t len, uint32_t *need)
+{
+	uint64_t a[5] = { tok, ATTR_CLASS, (uint64_t)(uintptr_t)buf, len, (uint64_t)(uintptr_t)need };
+
+	return svc_call("NtQueryInformationToken", a, 5);
+}
+
+static int32_t find_attr(uint64_t tok, const char *name, uint8_t *buf, uint32_t len, uint32_t *need)
+{
+	uint16_t store[64];
+	struct ustr16 u = text16(store, name);
+	uint64_t a[6] = { tok, (uint64_t)(uintptr_t)&u, 1, (uint64_t)(uintptr_t)buf, len,
+			  (uint64_t)(uintptr_t)need };
+
+	return svc_call("NtQuerySecurityAttributesToken", a, 6);
+}
+
+/* A condition on an attribute: its name, then `tail`, more of the byte code */
+static uint32_t put_condition(uint8_t *cond, const char *name, const uint8_t *tail, uint32_t tail_len)
+{
+	uint32_t n = 5, i;
+
+	memcpy(cond, "artx\xF8", 5);
+	*(uint32_t *)(void *)(cond + n) = 2U * (uint32_t)strlen(name);
+	n += 4;
+	for (i = 0; name[i]; i++, n += 2)
+		*(uint16_t *)(void *)(cond + n) = (uint8_t)name[i];
+	memcpy(cond + n, tail, tail_len);
+	return (n + tail_len + 3U) & ~3U;
+}
+
+/* What everyone gets who may read under a condition */
+static uint32_t check_condition(uint64_t tok, const char *name, const uint8_t *tail, uint32_t tail_len)
+{
+	static const uint8_t everyone[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+	uint32_t map[4] = { 1, 2, 4, 7 }, granted = 0, plen;
+	uint8_t sd[192] = { 1 }, pset[128], cond[96] = { 0 }, *ace = sd + 28;
+	uint32_t n = put_condition(cond, name, tail, tail_len);
+	int32_t acc = 0, st;
+
+	*(uint16_t *)(sd + 2) = 0x8004;
+	*(uint32_t *)(sd + 16) = 20;
+	sd[20] = 4;
+	*(uint16_t *)(sd + 22) = (uint16_t)(8U + 8U + sizeof(everyone) + n);
+	*(uint16_t *)(sd + 24) = 1;
+	ace[0] = 9; /* ACCESS_ALLOWED_CALLBACK_ACE */
+	*(uint16_t *)(ace + 2) = (uint16_t)(8U + sizeof(everyone) + n);
+	*(uint32_t *)(ace + 4) = 1;
+	memcpy(ace + 8, everyone, sizeof(everyone));
+	memcpy(ace + 8 + sizeof(everyone), cond, n);
+
+	plen = sizeof(pset);
+	{
+		uint64_t a[8] = { (uint64_t)(uintptr_t)sd, tok, 1, (uint64_t)(uintptr_t)map,
+				  (uint64_t)(uintptr_t)pset, (uint64_t)(uintptr_t)&plen,
+				  (uint64_t)(uintptr_t)&granted, (uint64_t)(uintptr_t)&acc };
+
+		st = svc_call("NtAccessCheck", a, 8);
+	}
+	return st == STATUS_SUCCESS && acc == STATUS_SUCCESS ? granted : 0U;
+}
+
+/* Everyone may read if the token's own GB://Level is 7 */
+static uint32_t check_attr_access(uint64_t tok)
+{
+	static const uint8_t is_seven[12] = { 0x04, 7, 0, 0, 0, 0, 0, 0, 0, 3, 2, 0x80 }; /* Int64, == */
+
+	return check_condition(tok, "gb://level", is_seven, sizeof(is_seven));
+}
+
+/* Attributes that stand alone, and the one of the system: descriptors of notifications ask for it. */
+static void test_lone_attributes(uint64_t tok)
+{
+	static const uint8_t none[1] = { 0 }, no[1] = { 0xA2 }, exists[1] = { 0x87 };
+	static const char multi[] = "WIN://ISMULTISESSIONSKU";
+
+	CHECK(check_condition(tok, multi, none, 0) == 1U && check_condition(tok, multi, no, 1) == 0U &&
+	      check_condition(tok, multi, exists, 1) == 1U, "several users can be signed in, as on Windows 11 Pro");
+	CHECK(check_condition(tok, "GB://Level", none, 0) == 1U && check_condition(tok, "GB://Level", no, 1) == 0U,
+	      "a number that is not 0 is true");
+	CHECK(check_condition(tok, "GB://Names", none, 0) == 1U, "and so are several values");
+	CHECK(check_condition(tok, "GB://None", none, 0) == 0U && check_condition(tok, "GB://None", no, 1) == 0U,
+	      "an attribute that is not there is neither true nor false");
+}
+
+static uint64_t duplicate(uint64_t tok, uint32_t type)
+{
+	struct { uint32_t len, level; uint8_t mode, effective; uint16_t pad; } q = { 12, 2, 0, 0, 0 };
+	struct { uint32_t len, pad; uint64_t root, name; uint32_t attrs, pad2; uint64_t sd, sqos; } oa = {
+		sizeof(oa), 0, 0, 0, 0, 0, 0, (uint64_t)(uintptr_t)&q
+	};
+	uint64_t h = 0;
+	uint64_t a[6] = { tok, 0x000F01FF, (uint64_t)(uintptr_t)&oa, 0, type, (uint64_t)(uintptr_t)&h };
+
+	return svc_call("NtDuplicateToken", a, 6) == STATUS_SUCCESS ? h : 0;
+}
+
+static void test_security_attributes(void)
+{
+	uint8_t buf[512], small[16];
+	struct sec_attrs *out = (struct sec_attrs *)buf;
+	struct sec_attr *got = (struct sec_attr *)(buf + sizeof(*out)), at = { 0 };
+	uint16_t name[64], text1[16], text2[16];
+	struct ustr16 texts[2];
+	uint64_t numbers[2] = { 7, 9 }, base = 0, tok, imp, weak = 0;
+	uint32_t need = 0, need2 = 0;
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_SYSTEM_PROCESS };
+	int32_t st;
+
+	{
+		uint64_t a[3] = { CURRENT_PROCESS, 0x000F01FF, (uint64_t)(uintptr_t)&base };
+
+		(void)svc_call("NtOpenProcessToken", a, 3);
+	}
+	tok = duplicate(base, TOKEN_PRIMARY);
+	CHECK(tok != 0, "a token of our own to change");
+	st = set_attr(tok, ATTR_OP_REPLACE_ALL, NULL);
+	CHECK(st == STATUS_PRIVILEGE_NOT_HELD, "an administrator may not change attributes: 0x%x", st);
+	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status != STATUS_SUCCESS) {
+		CHECK(0, "become a system process: 0x%x", op.nt_status);
+		return;
+	}
+	st = set_attr(tok, ATTR_OP_REPLACE_ALL, NULL);
+	CHECK(st == STATUS_SUCCESS, "remove all attributes: 0x%x", st);
+	st = get_attrs(tok, buf, sizeof(buf), &need);
+	CHECK(st == STATUS_SUCCESS && need == 0x10 && out->version == 1 && !out->count,
+	      "a token without attributes: 0x%x need 0x%x", st, need);
+
+	at.name = text16(name, "GB://Level");
+	at.type = ATTR_UINT64;
+	at.flags = 0x40;
+	at.count = 1;
+	at.values = (uint64_t)(uintptr_t)numbers;
+	CHECK((st = set_attr(tok, ATTR_OP_ADD, &at)) == STATUS_SUCCESS, "add an attribute: 0x%x", st);
+	CHECK((st = set_attr(tok, ATTR_OP_ADD, &at)) == STATUS_OBJECT_NAME_COLLISION,
+	      "the same value again: 0x%x", st);
+
+	/* 0x10 + 0x28, the name of 20 bytes, the number aligned to 8 */
+	st = get_attrs(tok, small, sizeof(small), &need);
+	CHECK(st == STATUS_BUFFER_TOO_SMALL && need == 0x58, "size: 0x%x need 0x%x", st, need);
+	memset(buf, 0xcc, sizeof(buf));
+	st = get_attrs(tok, buf, need, &need2);
+	CHECK(st == STATUS_SUCCESS && need2 == need && out->count == 1 &&
+	      out->attrs == (uint64_t)(uintptr_t)got && got->name.len == 20 &&
+	      got->name.buf == (uint64_t)(uintptr_t)(buf + 0x38) &&
+	      !memcmp(buf + 0x38, name, 20) && got->type == ATTR_UINT64 && got->flags == 0x40 &&
+	      got->count == 1 && got->values == (uint64_t)(uintptr_t)(buf + 0x50) &&
+	      *(uint64_t *)(buf + 0x50) == 7, "what was added comes back: 0x%x", st);
+
+	at.name = text16(name, "GB://Names");
+	at.type = ATTR_STRING;
+	at.flags = 0;
+	at.count = 2;
+	texts[0] = text16(text1, "one");
+	texts[1] = text16(text2, "three");
+	at.values = (uint64_t)(uintptr_t)texts;
+	CHECK((st = set_attr(tok, ATTR_OP_REPLACE, &at)) == STATUS_SUCCESS, "add strings: 0x%x", st);
+	st = find_attr(tok, "gb://names", buf, sizeof(buf), &need);
+	CHECK(st == STATUS_SUCCESS && need == 0x80 && got->count == 2 &&
+	      ((struct ustr16 *)(uintptr_t)got->values)[1].len == 10 &&
+	      ((struct ustr16 *)(uintptr_t)got->values)[1].buf == (uint64_t)(uintptr_t)(buf + 0x76) &&
+	      !memcmp(buf + 0x70, text1, 6) && !memcmp(buf + 0x76, text2, 10),
+	      "strings by name, whatever the case: 0x%x need 0x%x", st, need);
+	need = 1;
+	st = find_attr(tok, "GB://None", buf, sizeof(buf), &need);
+	CHECK(st == STATUS_NOT_FOUND && need == 0, "an unknown name: 0x%x need 0x%x", st, need);
+
+	/* Copies keep them, and access rules can ask for them. */
+	imp = duplicate(tok, TOKEN_IMPERSONATION);
+	CHECK(imp && find_attr(imp, "GB://Level", buf, sizeof(buf), &need) == STATUS_SUCCESS,
+	      "a copy has the attributes, too");
+	CHECK(check_attr_access(imp) == 1U, "a rule for GB://Level == 7 lets this token in");
+	test_lone_attributes(imp);
+	at.name = text16(name, "GB://Level");
+	at.type = ATTR_UINT64;
+	at.count = 1;
+	at.values = (uint64_t)(uintptr_t)&numbers[1];
+	CHECK((st = set_attr(imp, ATTR_OP_REPLACE, &at)) == STATUS_SUCCESS, "another level: 0x%x", st);
+	CHECK(check_attr_access(imp) == 0U, "and keeps it out with another level");
+	st = find_attr(tok, "GB://Level", buf, sizeof(buf), &need);
+	CHECK(st == STATUS_SUCCESS && *(uint64_t *)(uintptr_t)got->values == 7,
+	      "the original keeps its own value: 0x%x", st);
+
+	at.count = 0;
+	CHECK((st = set_attr(imp, ATTR_OP_DELETE, &at)) == STATUS_SUCCESS, "delete: 0x%x", st);
+	CHECK((st = set_attr(imp, ATTR_OP_DELETE, &at)) == STATUS_NOT_FOUND, "delete again: 0x%x", st);
+	CHECK((st = set_attr(imp, ATTR_OP_ADD, &at)) == STATUS_INVALID_PARAMETER,
+	      "add without a value: 0x%x", st);
+	at.count = 1;
+	CHECK((st = set_attr(imp, 9, &at)) == STATUS_INVALID_PARAMETER, "operation 9: 0x%x", st);
+	CHECK((st = set_attr(imp, ATTR_OP_ADD, NULL)) == STATUS_INVALID_PARAMETER,
+	      "add without a list: 0x%x", st);
+	at.type = 9;
+	CHECK((st = set_attr(imp, ATTR_OP_ADD, &at)) == STATUS_NOT_SUPPORTED, "type 9: 0x%x", st);
+	at.type = ATTR_UINT64;
+	{
+		uint64_t a[3] = { CURRENT_PROCESS, 0x0008, (uint64_t)(uintptr_t)&weak };
+
+		(void)svc_call("NtOpenProcessToken", a, 3);
+	}
+	CHECK((st = set_attr(weak, ATTR_OP_ADD, &at)) == STATUS_ACCESS_DENIED,
+	      "a handle without the right to change: 0x%x", st);
+	close_handle(weak);
+	close_handle(imp);
+	close_handle(tok);
+	close_handle(base);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -2190,6 +2458,7 @@ int main(void)
 	test_creator_security_descriptor();
 	test_teb_is_impersonating();
 	test_system_privileges();
+	test_security_attributes(); /* the last one: it makes this a system process */
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);

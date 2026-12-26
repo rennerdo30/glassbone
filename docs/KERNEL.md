@@ -240,6 +240,13 @@ Service, for example, ends at once when it is not protected.
   `glassbone.ko` (`nt_syscalls/kernel_security.rs`), including real client-token impersonation
   in `NtAlpcImpersonateClientOfPort` and cross-process token open/set via `GB_HANDLE_OP_*`.
   `lsass.exe`, `services.exe`, and the 7 running Windows 11 services run on kernel tokens.
+- Tokens keep security attributes (`nt_se_attr.c`): named numbers, strings, SIDs or bytes. The
+  service manager marks the tokens of per-user services with one, packages put their identity
+  there. Changing them needs `SeTcbPrivilege`; a change happens completely or not at all. Copies of
+  a token share the list. A new process gets the inheritable ones and its own `TSA://ProcUnique`.
+  Conditional ACEs find them as local attributes, and after them the only attribute of the system
+  itself, `WIN://ISMULTISESSIONSKU`. `samples/se_services` checks the answers as measured on
+  Windows.
 
 ### K6: WNF, I/O completion, worker factories, and ALPC
 
