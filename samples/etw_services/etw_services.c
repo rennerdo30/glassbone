@@ -129,6 +129,131 @@ static int close_handle(uint64_t h)
 	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0;
 }
 
+/* A session with the given name; its number. */
+static uint32_t start_session(const char *name, uint8_t *wli, size_t size)
+{
+	static uint16_t text[8][32];
+	static unsigned int used;
+	uint16_t *w = text[used++ % 8];
+	struct ustr u = { 0, 0, 0, w };
+	uint32_t ret = 0;
+	size_t i;
+
+	for (i = 0; name[i]; i++)
+		w[i] = (uint8_t)name[i];
+	w[i] = 0;
+	u.length = (uint16_t)(2 * i);
+	u.maximum_length = (uint16_t)(2 * i + 2);
+	memset(wli, 0, size);
+	*(uint32_t *)wli = (uint32_t)size;
+	*(uint32_t *)(wli + 0x30) = 16U;
+	*(uint32_t *)(wli + 0x40) = 0x100U; /* real time */
+	memcpy(wli + 0x90, &u, sizeof(u));
+	if (trace_control(ETW_START_LOGGER, wli, (uint32_t)size, wli, (uint32_t)size, &ret) != STATUS_SUCCESS)
+		return 0;
+	return (uint32_t)(*(uint64_t *)(wli + 0x08) & 0xffffU);
+}
+
+static int32_t enable(const uint8_t *guid, uint32_t logger, int on, uint8_t level, uint64_t any, uint64_t all)
+{
+	uint8_t block[120] = { 0 }, answer[72];
+	uint32_t ret = 0;
+
+	*(uint32_t *)block = 3U;
+	*(uint32_t *)(block + 4) = sizeof(block);
+	memcpy(block + 0x28, guid, 16);
+	*(uint32_t *)(block + 0x48) = (uint32_t)on;
+	block[0x4c] = level;
+	*(uint16_t *)(block + 0x4e) = (uint16_t)logger;
+	*(uint64_t *)(block + 0x58) = any;
+	*(uint64_t *)(block + 0x60) = all;
+	return trace_control(ETW_SEND_DATA_BLOCK, block, sizeof(block), answer, sizeof(answer), &ret);
+}
+
+struct wish {
+	uint32_t enabled, property, logger;
+	uint8_t level;
+	uint64_t any, all;
+};
+
+/* What a provider that registers now is told */
+static struct wish wish_of(const uint8_t *guid)
+{
+	uint8_t buf[REG_BUFFER] = { 0 };
+	struct wish w = { 0 };
+	uint32_t ret = 0;
+
+	memcpy(buf, guid, 16);
+	*(uint32_t *)(buf + 0x10) = REG_TYPE_EVENT;
+	if (trace_control(ETW_REGISTER_GUIDS, buf, sizeof(buf), buf, sizeof(buf), &ret) != STATUS_SUCCESS)
+		return w;
+	w.enabled = *(uint32_t *)(buf + 0x70);
+	w.level = buf[0x74];
+	w.property = *(uint32_t *)(buf + 0x78);
+	w.any = *(uint64_t *)(buf + 0x80);
+	w.all = *(uint64_t *)(buf + 0x88);
+	w.logger = *(uint16_t *)(buf + 0x90);
+	close_handle(*(uint64_t *)(buf + REG_HANDLE));
+	return w;
+}
+
+/* More than one session: a provider gets the sum of what they want. */
+static void check_wishes(void)
+{
+	static const uint8_t guid[16] = { 0x81, 0x82, 0x83, 0x84, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+	uint8_t one[WLI_SIZE + 64], two[WLI_SIZE + 64];
+	uint32_t a = start_session("GbWishOne", one, sizeof(one)), ret = 0;
+	uint32_t b = start_session("GbWishTwo", two, sizeof(two));
+	struct wish w;
+
+	check(a && b && a != b, "two sessions");
+	check(!wish_of(guid).enabled, "a provider nobody asked for is off");
+	check(enable(guid, a, 1, 2, 0x1, 0x3) == STATUS_SUCCESS &&
+	      enable(guid, b, 1, 5, 0x10, 0x2) == STATUS_SUCCESS, "both sessions enable it");
+	w = wish_of(guid);
+	check(w.enabled == 1 && w.level == 5 && w.any == 0x11 && w.all == 0x2 && (w.logger == a || w.logger == b),
+	      "the highest level, any keyword of both, only the common demand");
+	check(enable(guid, b, 0, 0, 0, 0) == STATUS_SUCCESS, "one session turns it off");
+	w = wish_of(guid);
+	check(w.enabled == 1 && w.level == 2 && w.any == 0x1 && w.all == 0x3 && w.logger == a,
+	      "the other one still wants it");
+	trace_control(ETW_STOP_LOGGER, one, sizeof(one), one, sizeof(one), &ret);
+	check(!wish_of(guid).enabled, "a session that ended wants nothing");
+	check(enable(guid, b, 1, 0, 0, 0) == STATUS_SUCCESS, "enable everything");
+	w = wish_of(guid);
+	check(w.enabled == 1 && w.level == 0xff && w.any == ~0ULL && w.property == 0x40U && w.logger == b,
+	      "level 0 and no keywords mean all");
+	trace_control(ETW_STOP_LOGGER, two, sizeof(two), two, sizeof(two), &ret);
+}
+
+/* The registry's boot-time sessions enable their providers (only where a Windows registry is loaded). */
+static void check_boot_sessions(void)
+{
+	/* Microsoft-Windows-AppXDeployment-Server, in EventLog-Application */
+	static const uint8_t guid[16] = {
+		0x39, 0x11, 0x47, 0x3f, 0xb7, 0xac, 0x01, 0x4a, 0xb7, 0xa7, 0xff, 0x5d, 0xa4, 0xba, 0x2d, 0x43
+	};
+	uint16_t text[] = u"EventLog-Application";
+	struct ustr u = { sizeof(text) - 2, sizeof(text), 0, text };
+	uint8_t wli[WLI_SIZE + 64] = { 0 };
+	uint32_t ret = 0, logger;
+	struct wish w;
+
+	*(uint32_t *)wli = sizeof(wli);
+	memcpy(wli + 0x90, &u, sizeof(u));
+	if (trace_control(ETW_QUERY_LOGGER, wli, sizeof(wli), wli, sizeof(wli), &ret) != STATUS_SUCCESS) {
+		printf("SKIP no boot-time session EventLog-Application\n");
+		return;
+	}
+	logger = (uint32_t)(*(uint64_t *)(wli + 0x08) & 0xffffU);
+	w = wish_of(guid);
+	printf("     enabled %u, level %u, keywords %#llx, session %u (EventLog-Application is %u)\n", w.enabled,
+	       w.level, (unsigned long long)w.any, w.logger, logger);
+	/* More than one session may want it: any of them can be the one named here. */
+	check(w.enabled == 1 && w.logger && w.level && w.any,
+	      "a boot-time session enables the providers below its key");
+}
+
 int main(void)
 {
 	static const uint8_t guid[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
@@ -661,6 +786,8 @@ int main(void)
 		}
 	}
 
+	check_wishes();
+	check_boot_sessions();
 	close_handle(event.handle);
 	printf("%d failures\n", g_failures);
 	return g_failures ? 1 : 0;

@@ -11,6 +11,7 @@
  * session and consumer functions report STATUS_NOT_SUPPORTED.
  */
 #include <linux/cpumask.h>
+#include <linux/hashtable.h>
 #include <linux/highmem.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
@@ -203,10 +204,11 @@ struct gb_etw_proc_notify {
 static DEFINE_SPINLOCK(gb_etw_notifs_lock);
 static LIST_HEAD(gb_etw_notifs);
 
-#define GB_ETW_MAX_ENABLES             256U
+#define GB_ETW_MAX_ENABLES             4096U
+#define GB_ETW_ENABLES_BITS            9
 
 struct gb_etw_enable_rec {
-	struct list_head node;
+	struct hlist_node node;
 	u8  guid[GB_ETW_GUID_SIZE];
 	u32 source_pid;
 	u16 logger_id;
@@ -219,9 +221,68 @@ struct gb_etw_enable_rec {
 	u8  data[];
 };
 
+/* What all sessions together want from a provider; or what one of them wants */
+struct gb_etw_wish {
+	u16 logger_id;
+	u8  level;
+	u32 property;
+	u64 match_any;
+	u64 match_all;
+};
+
+/* Layout of an enable notification (EnableTraceEx2 sends it, providers get it) */
+#define GB_ETW_NOTIF_ENABLE            3U
+#define GB_ETW_NOTIF_ENABLE_SIZE       120U
+#define GB_ETW_NOTIF_TYPE              0x00U
+#define GB_ETW_NOTIF_SIZE              0x04U
+#define GB_ETW_NOTIF_SOURCE_PID        0x24U
+#define GB_ETW_NOTIF_GUID              0x28U
+#define GB_ETW_NOTIF_IS_ENABLED        0x48U
+#define GB_ETW_NOTIF_LEVEL             0x4cU
+#define GB_ETW_NOTIF_LOGGER            0x4eU
+#define GB_ETW_NOTIF_PROPERTY          0x50U
+#define GB_ETW_NOTIF_MATCH_ANY         0x58U
+#define GB_ETW_NOTIF_MATCH_ALL         0x60U
+#define GB_ETW_NOTIF_OLD_LOGGER        0x68U
+#define GB_ETW_NOTIF_OLD_LEVEL         0x6aU
+#define GB_ETW_NOTIF_OLD_FLAGS         0x6cU
+#define GB_ETW_NOTIF_OLD_ENABLED       0x70U
+
+#define GB_ETW_LEVEL_ALL               0xffU
+#define GB_ETW_PROPERTY_IGNORE_KEYWORD_0 0x10U /* EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0 */
+#define GB_ETW_PROPERTY_KEYWORD_0      0x40U   /* EVENT_ENABLE_PROPERTY_ENABLE_KEYWORD_0 */
+
 static DEFINE_SPINLOCK(gb_etw_enables_lock);
-static LIST_HEAD(gb_etw_enables);
+static DEFINE_HASHTABLE(gb_etw_enables, GB_ETW_ENABLES_BITS);
 static u32 gb_etw_enables_count;
+
+static u32 gb_etw_guid_key(const u8 guid[GB_ETW_GUID_SIZE])
+{
+	u32 key;
+
+	memcpy(&key, guid, sizeof(key));
+	return key;
+}
+
+/* EnableLevel 0 means all levels and MatchAnyKeyword 0 all keywords (measured on Windows 11). */
+static void gb_etw_normalize_wish(struct gb_etw_wish *w)
+{
+	if (!w->level)
+		w->level = GB_ETW_LEVEL_ALL;
+	if (!w->match_any) {
+		w->match_any = ~0ULL;
+		w->property |= GB_ETW_PROPERTY_KEYWORD_0;
+	}
+}
+
+static bool gb_etw_wanted(u8 have_level, u32 property, u64 any, u64 all, u8 level, u64 keyword)
+{
+	if (level && have_level && level > have_level)
+		return false;
+	if (!keyword)
+		return !(property & GB_ETW_PROPERTY_IGNORE_KEYWORD_0);
+	return (!any || (keyword & any)) && (keyword & all) == all;
+}
 
 static u32 gb_etw_cur_pid(void)
 {
@@ -339,7 +400,7 @@ static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid
 		rec = kmalloc(sizeof(*rec) + len, GFP_KERNEL);
 		if (!rec)
 			return;
-		INIT_LIST_HEAD(&rec->node);
+		INIT_HLIST_NODE(&rec->node);
 		memcpy(rec->guid, guid, GB_ETW_GUID_SIZE);
 		rec->source_pid = source_pid;
 		rec->logger_id = logger_id;
@@ -357,11 +418,11 @@ static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid
 	}
 
 	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
-	list_for_each_entry(cur, &gb_etw_enables, node) {
+	hash_for_each_possible(gb_etw_enables, cur, node, gb_etw_guid_key(guid)) {
 		if (cur->logger_id == logger_id &&
 		    (logger_id != 0 || cur->source_pid == source_pid) &&
 		    memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0) {
-			list_del(&cur->node);
+			hash_del(&cur->node);
 			old = cur;
 			if (gb_etw_enables_count > 0)
 				gb_etw_enables_count--;
@@ -369,7 +430,7 @@ static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid
 		}
 	}
 	if (rec && gb_etw_enables_count < GB_ETW_MAX_ENABLES) {
-		list_add_tail(&rec->node, &gb_etw_enables);
+		hash_add(gb_etw_enables, &rec->node, gb_etw_guid_key(guid));
 		gb_etw_enables_count++;
 		rec = NULL;
 	}
@@ -378,51 +439,81 @@ static void gb_etw_record_enable(const u8 guid[GB_ETW_GUID_SIZE], u32 source_pid
 	kfree(rec);
 }
 
-static bool gb_etw_lookup_enable_info(const u8 guid[GB_ETW_GUID_SIZE],
-				      u16 *out_logger_id, u8 *out_level,
-				      u32 *out_prop, u64 *out_any, u64 *out_all)
+/*
+ * With more than one session, the provider sees the highest level, any keyword one of them wants and
+ * only those that all of them demand (the documentation of EnableCallback). False: nobody wants it.
+ */
+static bool gb_etw_total_wish_locked(const u8 guid[GB_ETW_GUID_SIZE], struct gb_etw_wish *w)
 {
-	struct gb_etw_enable_rec *cur;
-	unsigned long irq_flags;
+	const struct gb_etw_enable_rec *cur;
 	bool found = false;
 
-	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
-	list_for_each_entry(cur, &gb_etw_enables, node) {
-		if (cur->is_enabled && memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0) {
-			if (out_logger_id)
-				*out_logger_id = cur->logger_id;
-			if (out_level)
-				*out_level = cur->level;
-			if (out_prop)
-				*out_prop = cur->enable_property;
-			if (out_any)
-				*out_any = cur->match_any;
-			if (out_all)
-				*out_all = cur->match_all;
+	hash_for_each_possible(gb_etw_enables, cur, node, gb_etw_guid_key(guid)) {
+		if (!cur->is_enabled || memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) != 0)
+			continue;
+		if (!found) {
+			*w = (struct gb_etw_wish){
+				.logger_id = cur->logger_id, .level = cur->level,
+				.property = cur->enable_property, .match_any = cur->match_any,
+				.match_all = cur->match_all,
+			};
 			found = true;
-			break;
+			continue;
 		}
+		w->level = max(w->level, cur->level);
+		w->property |= cur->enable_property;
+		w->match_any |= cur->match_any;
+		w->match_all &= cur->match_all;
 	}
+	return found;
+}
+
+static bool gb_etw_total_wish(const u8 guid[GB_ETW_GUID_SIZE], struct gb_etw_wish *w)
+{
+	unsigned long irq_flags;
+	bool found;
+
+	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
+	found = gb_etw_total_wish_locked(guid, w);
 	spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
 	return found;
+}
+
+/* Puts the total into a notification about one session. */
+static void gb_etw_put_wish(u8 *notif, u32 len, const struct gb_etw_wish *w)
+{
+	if (len < GB_ETW_NOTIF_ENABLE_SIZE ||
+	    *(const u32 *)(notif + GB_ETW_NOTIF_TYPE) != GB_ETW_NOTIF_ENABLE)
+		return;
+	*(u32 *)(notif + GB_ETW_NOTIF_IS_ENABLED) = 1U;
+	notif[GB_ETW_NOTIF_LEVEL] = w->level;
+	*(u32 *)(notif + GB_ETW_NOTIF_PROPERTY) = w->property;
+	*(u64 *)(notif + GB_ETW_NOTIF_MATCH_ANY) = w->match_any;
+	*(u64 *)(notif + GB_ETW_NOTIF_MATCH_ALL) = w->match_all;
 }
 
 static bool gb_etw_replay_enables_for_reg(const u8 guid[GB_ETW_GUID_SIZE], u32 owner_pid)
 {
 	struct gb_etw_enable_rec *cur;
+	struct gb_etw_wish total;
 	u8 *copies[8];
 	u32 lens[8];
 	u32 n = 0, i;
 	unsigned long irq_flags;
 
 	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
-	list_for_each_entry(cur, &gb_etw_enables, node) {
+	if (!gb_etw_total_wish_locked(guid, &total)) {
+		spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
+		return false;
+	}
+	hash_for_each_possible(gb_etw_enables, cur, node, gb_etw_guid_key(guid)) {
 		if (cur->is_enabled &&
 		    memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0 &&
 		    n < ARRAY_SIZE(copies)) {
 			copies[n] = kmemdup(cur->data, cur->len, GFP_ATOMIC);
 			if (copies[n]) {
 				lens[n] = cur->len;
+				gb_etw_put_wish(copies[n], cur->len, &total);
 				n++;
 			}
 		}
@@ -712,6 +803,8 @@ static NTSTATUS gb_etw_write_logger_info(const struct gb_etw_session *s, u64 out
 }
 
 /* EtwStartLoggerCode / Stop / Query / Update / Flush (fn = 1..5) */
+static void gb_etw_forget_session(u16 logger_id);
+
 static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
 {
 	struct gb_etw_ctl_tmp {
@@ -880,8 +973,10 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 		goto out_free;
 	}
 	mutex_unlock(&gb_etw_sessions_lock);
-	if (fn == GB_ETW_STOP_LOGGER)
+	if (fn == GB_ETW_STOP_LOGGER) {
+		gb_etw_forget_session(tmp->snap.logger_id);
 		gb_etw_rt_signal_session_stop(tmp->snap.logger_id);
+	}
 
 	st = gb_etw_write_logger_info(&tmp->snap, out, out_len, ret);
 out_free:
@@ -996,28 +1091,24 @@ static NTSTATUS gb_etw_register(u64 in, u32 in_len, u64 out, u32 out_len, u32 *r
 	memset(buf + GB_ETW_REG_HANDLE, 0, sizeof(buf) - GB_ETW_REG_HANDLE);
 	*(u64 *)(buf + GB_ETW_REG_HANDLE) = (u64)(uintptr_t)handle;
 	{
-		u16 en_lid = 0;
-		u8 en_lvl = 0;
-		u32 en_prop = 0;
-		u64 en_any = 0, en_all = 0;
+		struct gb_etw_wish total;
 
-		if (gb_etw_lookup_enable_info(reg->guid, &en_lid, &en_lvl, &en_prop,
-					      &en_any, &en_all)) {
+		if (gb_etw_total_wish(reg->guid, &total)) {
 			WRITE_ONCE(reg->enabled, 1);
-			WRITE_ONCE(reg->logger_id, en_lid);
-			WRITE_ONCE(reg->enable_level, en_lvl);
-			WRITE_ONCE(reg->enable_property, en_prop);
-			WRITE_ONCE(reg->match_any, en_any);
-			WRITE_ONCE(reg->match_all, en_all);
+			WRITE_ONCE(reg->logger_id, total.logger_id);
+			WRITE_ONCE(reg->enable_level, total.level);
+			WRITE_ONCE(reg->enable_property, total.property);
+			WRITE_ONCE(reg->match_any, total.match_any);
+			WRITE_ONCE(reg->match_all, total.match_all);
 			*(u32 *)(buf + 0x2c) = GB_ETW_REG_BUFFER;
 			*(u32 *)(buf + 0x70) = 1U;
-			buf[0x74] = en_lvl;
-			*(u32 *)(buf + 0x78) = en_prop;
-			*(u64 *)(buf + 0x80) = en_any;
-			*(u64 *)(buf + 0x88) = en_all;
-			*(u16 *)(buf + 0x90) = en_lid;
-			buf[0x92] = en_lvl;
-			*(u32 *)(buf + 0x94) = (u32)en_any;
+			buf[0x74] = total.level;
+			*(u32 *)(buf + 0x78) = total.property;
+			*(u64 *)(buf + 0x80) = total.match_any;
+			*(u64 *)(buf + 0x88) = total.match_all;
+			*(u16 *)(buf + 0x90) = total.logger_id;
+			buf[0x92] = total.level;
+			*(u32 *)(buf + 0x94) = (u32)total.match_any;
 			*(u32 *)(buf + 0x98) = 1U;
 		}
 	}
@@ -1198,6 +1289,78 @@ static NTSTATUS gb_etw_unregister_reg(u64 in, u32 in_len, u32 *ret)
 	return st;
 }
 
+static void gb_etw_set_registrations(const u8 guid[GB_ETW_GUID_SIZE], const struct gb_etw_wish *w)
+{
+	struct gb_etw_registration *r;
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+	list_for_each_entry(r, &gb_etw_regs, reg_node) {
+		if (memcmp(r->guid, guid, GB_ETW_GUID_SIZE) != 0)
+			continue;
+		r->enabled = 1;
+		r->logger_id = w->logger_id;
+		r->enable_level = w->level;
+		r->enable_property = w->property;
+		r->match_any = w->match_any;
+		r->match_all = w->match_all;
+	}
+	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+}
+
+/* A session ended: what it wanted counts no more, and its providers hear about it. */
+static void gb_etw_forget_session(u16 logger_id)
+{
+	struct gb_etw_enable_rec *er;
+	struct hlist_node *next;
+	unsigned long irq_flags;
+	HLIST_HEAD(gone);
+	int bkt;
+
+	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
+	hash_for_each_safe(gb_etw_enables, bkt, next, er, node) {
+		if (er->logger_id != logger_id)
+			continue;
+		hash_del(&er->node);
+		hlist_add_head(&er->node, &gone);
+		gb_etw_enables_count--;
+	}
+	spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
+
+	hlist_for_each_entry_safe(er, next, &gone, node) {
+		struct gb_etw_registration *r;
+		struct gb_etw_wish total = { };
+		u32 pids[32], n = 0, i;
+		bool wanted = gb_etw_total_wish(er->guid, &total);
+
+		if (wanted)
+			gb_etw_put_wish(er->data, er->len, &total);
+		else if (er->len >= GB_ETW_NOTIF_ENABLE_SIZE)
+			*(u32 *)(er->data + GB_ETW_NOTIF_IS_ENABLED) = 0U;
+		if (er->len >= GB_ETW_NOTIF_ENABLE_SIZE)
+			*(u32 *)(er->data + GB_ETW_NOTIF_OLD_ENABLED) = 0U;
+		spin_lock_irqsave(&gb_etw_regs_lock, irq_flags);
+		list_for_each_entry(r, &gb_etw_regs, reg_node) {
+			if (memcmp(r->guid, er->guid, GB_ETW_GUID_SIZE) != 0)
+				continue;
+			r->enabled = wanted;
+			r->logger_id = total.logger_id;
+			r->enable_level = total.level;
+			r->enable_property = total.property;
+			r->match_any = total.match_any;
+			r->match_all = total.match_all;
+			for (i = 0; i < n && pids[i] != r->owner_pid; i++)
+				;
+			if (i == n && n < ARRAY_SIZE(pids))
+				pids[n++] = r->owner_pid;
+		}
+		spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
+		for (i = 0; i < n; i++)
+			gb_etw_enqueue_notif_pid(pids[i], er->data, er->len);
+		kfree(er);
+	}
+}
+
 /*
  * EtwSendDataBlock (fn = 17 / 0x11): delivers an ETW_NOTIFICATION_HEADER (72B)
  * plus optional payload to registered providers matching DestinationGuid
@@ -1261,17 +1424,14 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 		en_any = raw_any;
 		en_all = *(const u64 *)(tei + 0x18);
 		if (en_ctrl == 1U) {
-			/*
-			 * Windows normalizes Level=0 -> 255 (all levels) and
-			 * MatchAnyKeyword=0 -> ~0ULL + EVENT_ENABLE_PROPERTY_ENABLE_KEYWORD_0
-			 * (0x40), verified black-box against Win11 EnableTraceEx2.
-			 */
-			if (en_level == 0U)
-				en_level = 0xffU;
-			if (en_any == 0ULL) {
-				en_any = ~0ULL;
-				en_prop |= 0x40U;
-			}
+			struct gb_etw_wish wish = {
+				.level = en_level, .property = en_prop, .match_any = en_any,
+			};
+
+			gb_etw_normalize_wish(&wish);
+			en_level = wish.level;
+			en_prop = wish.property;
+			en_any = wish.match_any;
 		}
 		mutex_lock(&gb_etw_sessions_lock);
 		if (gb_etw_sessions && en_logger_id > 0 &&
@@ -1401,6 +1561,15 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 							     (hdr.notification_type == 3U && en_ctrl == 0U) ? 0 : 1,
 							     en_level, en_prop, en_any, en_all,
 							     payload, in_len);
+				if (hdr.notification_type == GB_ETW_NOTIF_ENABLE) {
+					struct gb_etw_wish total;
+
+					/* Other sessions may want more, or still want it. */
+					if (gb_etw_total_wish(hdr.dest_guid, &total)) {
+						gb_etw_put_wish(payload, in_len, &total);
+						gb_etw_set_registrations(hdr.dest_guid, &total);
+					}
+				}
 				for (j = 0; j < n_target_pids; j++)
 					gb_etw_enqueue_notif_pid(target_pids[j], payload, in_len);
 			}
@@ -2093,9 +2262,21 @@ NTSTATUS gb_svc_NtTraceEvent(const u64 *a)
 	u16 target_lids[8];
 	u32 n_lids = 0, i;
 	bool have_guid = false;
+	struct {
+		u16 id;
+		u8 version, channel, level, opcode;
+		u16 task;
+		u64 keyword;
+	} what = { };
+	u16 own_lid = 0;
 
+	_Static_assert(sizeof(what) == 16, "EVENT_DESCRIPTOR size");
 	if (!fields || field_sz < 16U || field_sz > 0x3e00U)
 		return STATUS_SUCCESS;
+	/* The descriptor is in the event's header, or all there is in front of the data. */
+	if (copy_from_user(&what, (const void __user *)(uintptr_t)(fields +
+			   (field_sz >= 80U ? 0x28U : 0U)), sizeof(what)))
+		return STATUS_ACCESS_VIOLATION;
 
 	/* Resolve ProviderId GUID and target real-time session(s). */
 	if ((flags & 0x700U) == 0x700U && handle >= 0x10000ULL && handle < TASK_SIZE_MAX) {
@@ -2111,8 +2292,12 @@ NTSTATUS gb_svc_NtTraceEvent(const u64 *a)
 
 			memcpy(g, reg->guid, sizeof(g));
 			have_guid = true;
-			if (READ_ONCE(reg->enabled) && READ_ONCE(reg->logger_id))
-				target_lids[n_lids++] = READ_ONCE(reg->logger_id);
+			own_lid = READ_ONCE(reg->enabled) &&
+				  gb_etw_wanted(READ_ONCE(reg->enable_level),
+						READ_ONCE(reg->enable_property),
+						READ_ONCE(reg->match_any),
+						READ_ONCE(reg->match_all), what.level, what.keyword) ?
+				  READ_ONCE(reg->logger_id) : 0;
 			gb_ob_dereference(obj);
 		}
 	}
@@ -2120,24 +2305,22 @@ NTSTATUS gb_svc_NtTraceEvent(const u64 *a)
 	if (have_guid) {
 		struct gb_etw_enable_rec *er;
 		unsigned long irq_flags;
+		bool known = false;
 
 		spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
-		list_for_each_entry(er, &gb_etw_enables, node) {
-			if (er->is_enabled && er->logger_id &&
-			    memcmp(er->guid, g, sizeof(g)) == 0) {
-				bool dup = false;
-
-				for (i = 0; i < n_lids; i++) {
-					if (target_lids[i] == er->logger_id) {
-						dup = true;
-						break;
-					}
-				}
-				if (!dup && n_lids < ARRAY_SIZE(target_lids))
-					target_lids[n_lids++] = er->logger_id;
-			}
+		hash_for_each_possible(gb_etw_enables, er, node, gb_etw_guid_key(g)) {
+			if (!er->is_enabled || !er->logger_id || memcmp(er->guid, g, sizeof(g)) != 0)
+				continue;
+			known |= er->logger_id == own_lid;
+			if (n_lids < ARRAY_SIZE(target_lids) &&
+			    gb_etw_wanted(er->level, er->enable_property, er->match_any,
+					  er->match_all, what.level, what.keyword))
+				target_lids[n_lids++] = er->logger_id;
 		}
 		spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
+		/* Enabled for this process alone: that has no record. */
+		if (own_lid && !known && n_lids < ARRAY_SIZE(target_lids))
+			target_lids[n_lids++] = own_lid;
 	}
 
 	if (unlikely(gb_trace_session)) {
@@ -2987,6 +3170,89 @@ static bool gb_etw_reg_read_wstr(HANDLE key, const WCHAR *val_name, WCHAR *out_w
 	return chars > 0;
 }
 
+/* A keyword mask: REG_QWORD, REG_BINARY or REG_DWORD */
+static u64 gb_etw_reg_read_mask(HANDLE key, const WCHAR *name)
+{
+	u8 buf[32];
+	u32 needed = 0, size;
+	size_t chars = 0;
+	u64 mask = 0;
+
+	while (name[chars])
+		chars++;
+	/* KeyValuePartialInformation: TitleIndex(0), Type(4), DataLength(8), Data(12) */
+	if (!NT_SUCCESS(gb_cm_query_value(key, name, chars, 2, buf, sizeof(buf), &needed)) ||
+	    needed < 12)
+		return 0;
+	size = *(const u32 *)(buf + 8);
+	if (size == sizeof(u32) || size == sizeof(u64))
+		memcpy(&mask, buf + 12, size);
+	return mask;
+}
+
+static void gb_etw_enable_at_boot(HANDLE key, const u8 guid[GB_ETW_GUID_SIZE], u16 logger_id)
+{
+	u8 notif[GB_ETW_NOTIF_ENABLE_SIZE] = { };
+	struct gb_etw_wish w = { .logger_id = logger_id };
+	u32 val = 0, asked_level;
+	u64 asked_any;
+
+	if (!gb_etw_reg_read_u32(key, L"Enabled", &val) || !val)
+		return;
+	if (gb_etw_reg_read_u32(key, L"EnableLevel", &val))
+		w.level = (u8)val;
+	if (gb_etw_reg_read_u32(key, L"EnableProperty", &val))
+		w.property = val;
+	w.match_any = gb_etw_reg_read_mask(key, L"MatchAnyKeyword");
+	w.match_all = gb_etw_reg_read_mask(key, L"MatchAllKeyword");
+	asked_level = w.level;
+	asked_any = w.match_any;
+	gb_etw_normalize_wish(&w);
+
+	*(u32 *)(notif + GB_ETW_NOTIF_TYPE) = GB_ETW_NOTIF_ENABLE;
+	*(u32 *)(notif + GB_ETW_NOTIF_SIZE) = sizeof(notif);
+	*(u32 *)(notif + GB_ETW_NOTIF_SOURCE_PID) = GB_PS_SYSTEM_PROCESS_ID;
+	memcpy(notif + GB_ETW_NOTIF_GUID, guid, GB_ETW_GUID_SIZE);
+	gb_etw_put_wish(notif, sizeof(notif), &w);
+	*(u16 *)(notif + GB_ETW_NOTIF_LOGGER) = logger_id;
+	*(u16 *)(notif + GB_ETW_NOTIF_OLD_LOGGER) = logger_id;
+	notif[GB_ETW_NOTIF_OLD_LEVEL] = (u8)asked_level;
+	*(u32 *)(notif + GB_ETW_NOTIF_OLD_FLAGS) = (u32)asked_any;
+	*(u32 *)(notif + GB_ETW_NOTIF_OLD_ENABLED) = 1U;
+	gb_etw_record_enable(guid, GB_PS_SYSTEM_PROCESS_ID, logger_id, 1, w.level, w.property,
+			     w.match_any, w.match_all, notif, sizeof(notif));
+}
+
+/* The subkeys of a boot-time session are the providers it enables, by GUID. */
+static u32 gb_etw_enable_providers_at_boot(HANDLE session, u16 logger_id)
+{
+	const u32 room = 600;
+	u8 *info = kmalloc(room, GFP_KERNEL);
+	u32 i, enabled = 0;
+
+	for (i = 0; info; i++) {
+		u8 guid[GB_ETW_GUID_SIZE];
+		const WCHAR *name = (const WCHAR *)(info + 16);
+		u32 needed = 0, chars;
+		HANDLE key = NULL;
+
+		/* KeyBasicInformation: LastWriteTime(0), TitleIndex(8), NameLength(12), Name(16) */
+		if (!NT_SUCCESS(gb_cm_enumerate_key(session, i, 0, info, room, &needed)))
+			break;
+		chars = *(const u32 *)(info + 12) / sizeof(WCHAR);
+		if (needed < 16 || chars > (room - 16) / sizeof(WCHAR) ||
+		    !gb_etw_parse_guid_w(name, chars, guid) ||
+		    !NT_SUCCESS(gb_cm_open_key(session, name, chars,
+					       GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE, &key)))
+			continue;
+		gb_etw_enable_at_boot(key, guid, logger_id);
+		gb_ob_close_handle(key);
+		enabled++;
+	}
+	kfree(info);
+	return enabled;
+}
+
 /*
  * Start all AutoLogger ETW sessions configured with Start=1 under
  * HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger (ntoskrnl!EtwpInitializeAutoLoggers).
@@ -2997,7 +3263,7 @@ void gb_etw_boot(void)
 		L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\WMI\\Autologger";
 	HANDLE root = NULL;
 	u8 *enum_buf;
-	u32 idx, started = 0;
+	u32 idx, started = 0, providers = 0;
 	size_t root_chars = 0;
 
 	if (!gb_etw_sessions)
@@ -3109,12 +3375,15 @@ void gb_etw_boot(void)
 			}
 		}
 		mutex_unlock(&gb_etw_sessions_lock);
+		if (free_id)
+			providers += gb_etw_enable_providers_at_boot(sub, (u16)free_id);
 		gb_ob_close_handle(sub);
 	}
 
 	kfree(enum_buf);
 	gb_ob_close_handle(root);
-	pr_info("glassbone: ETW AutoLoggers started (%u sessions)\n", started);
+	pr_info("glassbone: ETW AutoLoggers started (%u sessions, %u providers)\n", started,
+		providers);
 }
 
 static void gb_etw_registration_delete(PVOID obj)
@@ -3196,13 +3465,15 @@ int gb_etw_init(void)
 void gb_etw_exit(void)
 {
 	LIST_HEAD(dead_notifs);
-	LIST_HEAD(dead_enables);
+	HLIST_HEAD(dead_enables);
+	struct hlist_node *entmp;
+	int bkt;
 	LIST_HEAD(dead_replies);
 	LIST_HEAD(dead_conns);
 	LIST_HEAD(dead_pending);
 	struct gb_etw_proc_notify *pn, *pntmp;
 	struct gb_etw_notif_msg *m, *mtmp;
-	struct gb_etw_enable_rec *er, *ertmp;
+	struct gb_etw_enable_rec *er;
 	struct gb_etw_reply_slot *rs, *rstmp;
 	struct gb_etw_rt_conn *rc, *rctmp;
 	struct gb_etw_rt_pending_ev *pe, *ptmp;
@@ -3236,13 +3507,14 @@ void gb_etw_exit(void)
 	}
 
 	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
-	list_splice_init(&gb_etw_enables, &dead_enables);
+	hash_for_each_safe(gb_etw_enables, bkt, entmp, er, node) {
+		hash_del(&er->node);
+		hlist_add_head(&er->node, &dead_enables);
+	}
 	gb_etw_enables_count = 0;
 	spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
-	list_for_each_entry_safe(er, ertmp, &dead_enables, node) {
-		list_del(&er->node);
+	hlist_for_each_entry_safe(er, entmp, &dead_enables, node)
 		kfree(er);
-	}
 
 	spin_lock_irqsave(&gb_etw_notifs_lock, irq_flags);
 	list_splice_init(&gb_etw_notifs, &dead_notifs);
