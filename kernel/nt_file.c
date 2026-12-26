@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/ctype.h>
+#include <linux/nls.h>
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/namei.h>
@@ -2739,9 +2740,12 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK
 	return gb_ob_insert(obj, 0, 0, out, NULL);
 }
 
+static size_t gb_file_query_name(PVOID object, WCHAR *buf, size_t buf_chars);
+
 static const struct gb_ob_native_procs gb_file_procs = {
 	.close_proc  = gb_file_close,
 	.delete_proc = gb_file_delete,
+	.query_name  = gb_file_query_name,
 };
 
 /* ---- Helpers ---- */
@@ -3400,6 +3404,93 @@ static NTSTATUS gb_reparse_get(struct gb_file *f, u64 out, u32 out_len, u64 *inf
 	return st;
 }
 
+/* ---- Names of open files ---- */
+
+/* What follows the volume in an NT path, "\Windows" of \Device\HarddiskVolume1\Windows. */
+static char *gb_file_volume_part(char *name)
+{
+	static const char volume[] = "\\Device\\HarddiskVolume";
+	char *p = name + sizeof(volume) - 1;
+
+	if (!strncasecmp(name, volume, sizeof(volume) - 1)) {
+		while (isdigit(*p))
+			p++;
+		return p;
+	}
+	return !strncmp(name, "\\??\\", 4) && name[4] && name[5] == ':' ? name + 6 : NULL;
+}
+
+/* Windows names a file as it is on the disk, in whatever case it was opened, and a folder
+ * without a backslash at the end.
+ */
+static void gb_file_name_of_disk(const struct gb_file *f, char *part)
+{
+	size_t n = strlen(part), len = f->linux_path ? strlen(f->linux_path) : 0, i;
+	const char *disk;
+
+	while (n > 1 && part[n - 1] == '\\')
+		part[--n] = 0;
+	while (len > 1 && f->linux_path[len - 1] == '/')
+		len--;
+	if (!n || n > len)
+		return;
+	disk = f->linux_path + len - n;
+	for (i = 0; i < n; i++)
+		if (disk[i] == '/' ? part[i] != '\\' : tolower(disk[i]) != tolower(part[i]))
+			return;
+	for (i = 0; i < n; i++)
+		if (part[i] != '\\')
+			part[i] = disk[i];
+}
+
+static size_t gb_file_name_to_wide(const char *name, WCHAR *wide, size_t chars)
+{
+	int n = utf8s_to_utf16s(name, strlen(name), UTF16_LITTLE_ENDIAN, wide, chars);
+
+	return n > 0 ? n : 0;
+}
+
+/* FILE_OBJECT.FileName, and what FileNameInformation returns: the name on its volume. */
+static bool gb_file_set_name(struct gb_file *f, const char *nt_path)
+{
+	size_t chars = GLASSBONE_MAX_WIN_PATH;
+	char *full = kmalloc(chars, GFP_KERNEL), *name = kstrdup(nt_path, GFP_KERNEL);
+	WCHAR *wide = kmalloc_array(chars, sizeof(*wide), GFP_KERNEL);
+	const char *shown = nt_path;
+
+	if (!full || !name || !wide) {
+		kfree(full);
+		kfree(name);
+		kfree(wide);
+		return false;
+	}
+	kfree(f->nt_name);
+	kfree(f->nt_name_w);
+	f->nt_name = name;
+	if (f->dev_kind == GB_FILE_DEV_NONE && gb_file_query_object_name(f, full, chars))
+		shown = gb_file_volume_part(full) ?: nt_path;
+	chars = gb_file_name_to_wide(shown, wide, chars - 1);
+	wide[chars] = 0;
+	f->nt_name_w = wide;
+	f->fo.file_name.Length = (u16)(chars * sizeof(*wide));
+	f->fo.file_name.MaximumLength = (u16)((chars + 1) * sizeof(*wide));
+	f->fo.file_name.Buffer = wide;
+	kfree(full);
+	return true;
+}
+
+/* The name of the object: the volume's device and the name on it. */
+static size_t gb_file_query_name(PVOID object, WCHAR *buf, size_t buf_chars)
+{
+	char *name = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	size_t n = 0;
+
+	if (name && gb_file_query_object_name(object, name, GLASSBONE_MAX_WIN_PATH))
+		n = gb_file_name_to_wide(name, buf, buf_chars);
+	kfree(name);
+	return n;
+}
+
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
@@ -3985,20 +4076,6 @@ open_have_filp:
 
 	f->filp = filp;
 	f->linux_path = resolved[0] ? kstrdup(resolved, GFP_KERNEL) : NULL;
-	f->nt_name = kstrdup(nt_full, GFP_KERNEL);
-	if (f->nt_name) {
-		size_t n = strlen(f->nt_name), j;
-
-		f->nt_name_w = kmalloc_array(n + 1, sizeof(WCHAR), GFP_KERNEL);
-		if (f->nt_name_w) {
-			for (j = 0; j < n; j++)
-				f->nt_name_w[j] = (WCHAR)(unsigned char)f->nt_name[j];
-			f->nt_name_w[n] = 0;
-			f->fo.file_name.Length = (u16)(n * 2);
-			f->fo.file_name.MaximumLength = (u16)((n + 1) * 2);
-			f->fo.file_name.Buffer = f->nt_name_w;
-		}
-	}
 	f->granted_access = desired_access ? desired_access : GB_FILE_ALL_ACCESS;
 	f->mode = create_opts & GB_FILE_MODE_OPTIONS;
 	f->is_dir = is_dir;
@@ -4007,6 +4084,11 @@ open_have_filp:
 		f->vol_is_raw_disk = stor_info.is_raw_disk;
 		f->vol_disk_num = stor_info.disk_num;
 		f->vol_part_num = stor_info.part_num;
+	}
+	if (!gb_file_set_name(f, nt_full)) {
+		gb_ob_dereference(obj);
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		goto out_free;
 	}
 	f->delete_on_close = !is_volume && ((create_opts & GB_FILE_DELETE_ON_CLOSE) != 0);
 	f->fo.delete_pending = f->delete_on_close ? 1 : 0;
@@ -4394,27 +4476,8 @@ static void gb_file_update_names(struct gb_file *f, const char *new_linux, const
 			f->linux_path = nl;
 		}
 	}
-	if (new_nt && new_nt[0]) {
-		char *nn = kstrdup(new_nt, GFP_KERNEL);
-
-		if (nn) {
-			size_t n = strlen(nn), j;
-			WCHAR *nnw = kmalloc_array(n + 1, sizeof(WCHAR), GFP_KERNEL);
-
-			kfree(f->nt_name);
-			f->nt_name = nn;
-			if (nnw) {
-				for (j = 0; j < n; j++)
-					nnw[j] = (WCHAR)(unsigned char)nn[j];
-				nnw[n] = 0;
-				kfree(f->nt_name_w);
-				f->nt_name_w = nnw;
-				f->fo.file_name.Length = (u16)(n * 2);
-				f->fo.file_name.MaximumLength = (u16)((n + 1) * 2);
-				f->fo.file_name.Buffer = f->nt_name_w;
-			}
-		}
-	}
+	if (new_nt && new_nt[0])
+		(void)gb_file_set_name(f, new_nt);
 }
 
 /*
@@ -7961,14 +8024,15 @@ static NTSTATUS gb_file_mountmgr_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
 	}
 	case GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATH:
 	case GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATHS: {
-		bool is_multi = (ioctl_code == GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATHS);
+		/* The drive is "C:", without a backslash; GetFinalPathNameByHandle adds the rest. */
+		static const struct {
+			u32 bytes;
+			WCHAR paths[4];
+		} reply = { sizeof(reply.paths), { 'C', ':' } };
 		u16 name_len = 0;
 		u8 *kin;
 		char name_a[160];
 		size_t slen;
-		u32 multi_sz_len = is_multi ? 10U : 8U; /* L"C:\\\0\0" vs L"C:\\\0" */
-		u32 total = 4U + multi_sz_len;
-		u8 rep[16];
 
 		if (!in_ptr || in_len < 2U)
 			return STATUS_INVALID_PARAMETER;
@@ -8003,25 +8067,16 @@ static NTSTATUS gb_file_mountmgr_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
 
 		if (!out_ptr || out_len < 4U)
 			return STATUS_BUFFER_TOO_SMALL;
-		if (out_len < total) {
-			if (copy_to_user(u64_to_user_ptr(out_ptr), &multi_sz_len,
-					 sizeof(multi_sz_len)))
+		if (out_len < sizeof(reply)) {
+			if (copy_to_user(u64_to_user_ptr(out_ptr), &reply.bytes, sizeof(reply.bytes)))
 				return STATUS_ACCESS_VIOLATION;
-			*out_info = sizeof(multi_sz_len);
+			*out_info = sizeof(reply.bytes);
 			return GB_STATUS_BUFFER_OVERFLOW;
 		}
 
-		memset(rep, 0, sizeof(rep));
-		*(u32 *)(rep + 0x00) = multi_sz_len;
-		*(u16 *)(rep + 0x04) = (u16)'C';
-		*(u16 *)(rep + 0x06) = (u16)':';
-		*(u16 *)(rep + 0x08) = (u16)'\\';
-		*(u16 *)(rep + 0x0A) = 0U;
-		if (is_multi)
-			*(u16 *)(rep + 0x0C) = 0U;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), rep, total))
+		if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, sizeof(reply)))
 			return STATUS_ACCESS_VIOLATION;
-		*out_info = total;
+		*out_info = sizeof(reply);
 		return STATUS_SUCCESS;
 	}
 	default:
@@ -8798,18 +8853,11 @@ NTSTATUS gb_svc_NtUnlockFile(const u64 *a)
 	return st;
 }
 
-bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
+/* The path a file was opened with, with the device in place of the drive letter. */
+static void gb_file_opened_name(const struct gb_file *f, char *out, size_t cap)
 {
-	struct gb_file *f;
-	const char *p;
+	const char *p = f->nt_name;
 
-	if (!object || !out || cap < 2 || !gb_io_file_object_type ||
-	    !gb_ob_is_object(object) || gb_ob_type_of(object) != gb_io_file_object_type)
-		return false;
-	f = object;
-	if (!f->nt_name || !f->nt_name[0])
-		return false;
-	p = f->nt_name;
 	if (f->is_volume && f->vol_is_raw_disk && strncasecmp(p, "\\Device\\", 8) != 0) {
 		snprintf(out, cap, "\\Device\\Harddisk%u\\DR%u",
 			 f->vol_disk_num, f->vol_disk_num);
@@ -8856,6 +8904,22 @@ bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
 	} else {
 		strscpy(out, p, cap);
 	}
+}
+
+bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
+{
+	struct gb_file *f = object;
+	char *part;
+
+	if (!object || !out || cap < 2 || !gb_io_file_object_type ||
+	    !gb_ob_is_object(object) || gb_ob_type_of(object) != gb_io_file_object_type)
+		return false;
+	if (!f->nt_name || !f->nt_name[0])
+		return false;
+	gb_file_opened_name(f, out, cap);
+	part = f->dev_kind == GB_FILE_DEV_NONE && !f->is_volume ? gb_file_volume_part(out) : NULL;
+	if (part)
+		gb_file_name_of_disk(f, part);
 	return true;
 }
 

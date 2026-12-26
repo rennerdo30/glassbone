@@ -17,7 +17,6 @@ use core::sync::atomic::Ordering;
 use std::io::Write;
 
 const FILE_STANDARD_INFORMATION: u32 = 5;
-const FILE_NAME_INFORMATION: u32 = 9;
 
 /// Whether the running kernel exposes the K7b File system services.
 pub fn is_available() -> bool {
@@ -29,25 +28,22 @@ fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
     Some(kernel_service_call(id, args))
 }
 
-/// The path of an open file on its volume (`FileNameInformation`), empty when it has none.
+/// The full NT path of an open file, `\Device\HarddiskVolume1\...`, empty when it has none.
 pub fn name(file_h: u64) -> String {
-    let mut iosb = IoStatusBlock {
-        status: 0,
-        information: 0,
-    };
-    let mut buffer = vec![0u8; 1024];
+    const OBJECT_NAME_INFORMATION: u64 = 1;
+    const UNICODE_STRING_SIZE: usize = 16; // the characters follow it
+    let mut buffer = vec![0u8; 2048];
     let mut args = [0u64; 11];
     args[0] = file_h;
-    args[1] = (&mut iosb as *mut IoStatusBlock) as u64;
+    args[1] = OBJECT_NAME_INFORMATION;
     args[2] = buffer.as_mut_ptr() as u64;
     args[3] = buffer.len() as u64;
-    args[4] = u64::from(FILE_NAME_INFORMATION);
-    if call_kernel("NtQueryInformationFile", &args) != Some(STATUS_SUCCESS) {
+    if call_kernel("NtQueryObject", &args) != Some(STATUS_SUCCESS) {
         return String::new();
     }
-    let bytes = u32::from_le_bytes(buffer[0..4].try_into().unwrap_or([0; 4])) as usize;
-    let end = 4 + bytes.min(buffer.len() - 4);
-    let units: Vec<u16> = buffer[4..end]
+    let bytes = usize::from(u16::from_le_bytes([buffer[0], buffer[1]]));
+    let end = UNICODE_STRING_SIZE + bytes.min(buffer.len() - UNICODE_STRING_SIZE);
+    let units: Vec<u16> = buffer[UNICODE_STRING_SIZE..end]
         .as_chunks::<2>()
         .0
         .iter()
@@ -92,7 +88,7 @@ pub fn read_entire_file_and_name(file_h: u64) -> Result<(Vec<u8>, String), i32> 
     } // STATUS_SECTION_TOO_BIG
     let total = eof as usize;
 
-    // 2. Query FileNameInformation for canonical NT path
+    // 2. Its NT path
     let win_path = name(file_h);
 
     // 3. Read entire file starting at offset 0 in chunks (without disturbing small reads)

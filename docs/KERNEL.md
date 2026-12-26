@@ -352,6 +352,9 @@ callout, `PsConvertToGuiThread` in Windows).
   itself. A file without this has the archive attribute, a folder none. Files of the read-only
   image have the usual ones, too: their real attributes are not known yet. Linux cannot set the
   time of the last change, so that one of `FileBasicInformation` is ignored.
+  An open file has two names, as in Windows: `FileNameInformation` is its place on the volume, and
+  the object's name has the volume's device in front of it. Both show the case of the disk.
+  `GetFinalPathNameByHandle` needs them to fit together. Files below `Z:` have no volume device yet.
   Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
   and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
   resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount

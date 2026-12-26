@@ -1487,6 +1487,54 @@ static void test_missing_drives(void)
 	      "and nothing on it");
 }
 
+/* The name of an open file: class 9 on its volume, the object's with the volume's device. */
+static int has_names(const char *path, uint32_t options, const char *on_volume)
+{
+	uint16_t file[512] = { 0 }, object[512] = { 0 };
+	struct iosb io = { 0 };
+	uint64_t args[11] = { 0 };
+	char full[300];
+	uint32_t bytes;
+	uint64_t h;
+	int ok;
+
+	if (open_shared(path, ACCESS_ATTRIBUTES, 7, FILE_OPEN, options, &h))
+		return 0;
+	args[0] = h;
+	args[1] = (uintptr_t)&io;
+	args[2] = (uintptr_t)file;
+	args[3] = sizeof(file);
+	args[4] = 9; /* FileNameInformation */
+	ok = svc_call(svc_lookup("NtQueryInformationFile"), args) == STATUS_SUCCESS;
+	memcpy(&bytes, file, sizeof(bytes));
+	ok = ok && utf16_eq_ascii(file + 2, bytes, on_volume);
+	memset(args, 0, sizeof(args));
+	args[0] = h;
+	args[1] = 1; /* ObjectNameInformation */
+	args[2] = (uintptr_t)object;
+	args[3] = sizeof(object);
+	snprintf(full, sizeof(full), "\\Device\\HarddiskVolume1%s", on_volume);
+	ok = ok && svc_call(svc_lookup("NtQueryObject"), args) == STATUS_SUCCESS &&
+		utf16_eq_ascii(object + 8, object[0], full);
+	close_handle(h);
+	return ok;
+}
+
+/* GetFinalPathNameByHandle puts a path together from the two names, and gives up with "bad path
+ * name" when they do not fit. The answers are those of Windows 11.
+ */
+static void test_file_names(void)
+{
+	check(has_names("\\??\\C:\\Windows\\System32\\ntdll.dll", 0, "\\Windows\\System32\\ntdll.dll"),
+	      "a file is named by its place on the volume, and by the volume");
+	check(has_names("\\??\\c:\\WINDOWS\\system32\\NTDLL.dll", 0, "\\Windows\\System32\\ntdll.dll"),
+	      "as it is on the disk, in whatever case it was opened");
+	check(has_names("\\SystemRoot\\System32\\ntdll.dll", 0, "\\Windows\\System32\\ntdll.dll"),
+	      "or by whatever way");
+	check(has_names("\\??\\C:\\Windows\\", 1, "\\Windows") && has_names("\\??\\C:\\", 1, "\\"),
+	      "a folder has no backslash at the end, but the top one is one");
+}
+
 static void test_file_attributes(const char *dir)
 {
 	static const struct { uint32_t set, file, folder; } values[] = {
@@ -2007,6 +2055,7 @@ int main(void)
 	test_share_modes(dir_nt);
 	test_file_attributes(dir_nt);
 	test_missing_drives();
+	test_file_names();
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);
@@ -3399,30 +3448,25 @@ int main(void)
 				st = svc_call(s_ioctl, args);
 				check(st == STATUS_SUCCESS && io.info == 12U &&
 				      *(uint32_t *)qout == 8U &&
-				      utf16_eq_ascii((const uint16_t *)(qout + 4), 8U, "C:\\"),
-				      "QUERY_DOS_VOLUME_PATH returns single-NUL C:\\");
+				      !memcmp(qout + 4, "C\0:\0\0\0\0", 8),
+				      "QUERY_DOS_VOLUME_PATH returns C: without a backslash, as on Windows 11");
 
-				/* 11d. IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATHS (double-NUL C:\) */
+				/* 11d. IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATHS: the same */
 				memset(qout, 0, sizeof(qout));
 				memset(&io, 0, sizeof(io));
 				args[5] = 0x006D0034U; /* QUERY_DOS_VOLUME_PATHS */
 				args[9] = 4U;
 				st = svc_call(s_ioctl, args);
-				check(st == 0x80000005U && *(uint32_t *)qout == 10U,
-				      "QUERY_DOS_VOLUME_PATHS short buffer reports MultiSzLength=10");
+				check(st == 0x80000005U && *(uint32_t *)qout == 8U,
+				      "QUERY_DOS_VOLUME_PATHS short buffer reports MultiSzLength=8");
 
 				memset(qout, 0, sizeof(qout));
 				memset(&io, 0, sizeof(io));
 				args[9] = 16U;
 				st = svc_call(s_ioctl, args);
-				check(st == STATUS_SUCCESS && io.info == 14U &&
-				      *(uint32_t *)qout == 10U &&
-				      *(uint16_t *)(qout + 4) == 'C' &&
-				      *(uint16_t *)(qout + 6) == ':' &&
-				      *(uint16_t *)(qout + 8) == '\\' &&
-				      *(uint16_t *)(qout + 10) == 0 &&
-				      *(uint16_t *)(qout + 12) == 0,
-				      "QUERY_DOS_VOLUME_PATHS returns double-NUL C:\\");
+				check(st == STATUS_SUCCESS && io.info == 12U && *(uint32_t *)qout == 8U &&
+				      !memcmp(qout + 4, "C\0:\0\0\0\0", 8),
+				      "QUERY_DOS_VOLUME_PATHS returns the same list");
 			}
 
 			close_handle(mh);
