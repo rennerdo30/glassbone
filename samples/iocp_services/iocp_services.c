@@ -8,7 +8,7 @@
  *   - NtAssociateWaitCompletionPacket on unsignaled + signaled kernel Event & Timer
  *     (verifying native Ring-0 firing from nt_ke.c on Event signal & hrtimer expiry!)
  *   - NtCancelWaitCompletionPacket (armed cancel -> SUCCESS, queued remove -> SUCCESS,
- *     already popped -> STATUS_PENDING, unassociated -> STATUS_CANCELLED)
+ *     queued keep -> STATUS_PENDING, delivered or unassociated -> STATUS_CANCELLED)
  *   - NtCreateWorkerFactory / NtReleaseWorkerFactoryWorker /
  *     NtWaitForWorkViaWorkerFactory / NtQueryInformationWorkerFactory /
  *     NtSetInformationWorkerFactory / NtShutdownWorkerFactory
@@ -319,6 +319,61 @@ done:
 	if (port) close_handle(port);
 }
 
+#define WAIT_PACKET_IN_USE  ((int32_t)0xC00000EFU)
+#define WAIT_PACKET_NO_TYPE ((int32_t)0xC00000F1U)
+
+/* Every state of a packet, with the answers measured on Windows 11. The event resets itself. */
+static void test_wait_packet_states(uint64_t packet, uint64_t port, uint64_t event)
+{
+	const int32_t assoc = svc_lookup("NtAssociateWaitCompletionPacket");
+	const int32_t cancel = svc_lookup("NtCancelWaitCompletionPacket");
+	const int32_t set = svc_lookup("NtSetEvent"), query = svc_lookup("NtQueryIoCompletion");
+	const int32_t remove_entry = svc_lookup("NtRemoveIoCompletion");
+	const int32_t create_mutant = svc_lookup("NtCreateMutant");
+	struct { int64_t status; uint64_t info; } io = { 0, 0 };
+	uint64_t key = 0, context = 0, mutant = 0;
+	int64_t now = 0;
+	uint8_t signaled = 9;
+	int32_t depth = -1, st;
+
+#define DEPTH() (depth = -1, svc_call(query, port, 0, (uintptr_t)&depth, sizeof(depth), 0, 0, 0, 0), depth)
+#define ASSOCIATE(target, k) \
+	svc_call(assoc, packet, port, target, k, (k) + 1, 0, (k) + 2, (uintptr_t)&signaled)
+#define CANCEL(take) svc_call(cancel, packet, take, 0, 0, 0, 0, 0, 0)
+
+	CHECK(CANCEL(0) == STATUS_CANCELLED && CANCEL(1) == STATUS_CANCELLED, "wait packet: nothing to cancel");
+	CHECK(!ASSOCIATE(event, 0x100) && !signaled, "wait packet: armed");
+	CHECK(ASSOCIATE(event, 0x110) == WAIT_PACKET_IN_USE, "wait packet: an armed one is in use");
+	CHECK(CANCEL(0) == STATUS_SUCCESS && CANCEL(0) == STATUS_CANCELLED, "wait packet: an armed one is cancelled once");
+
+	/* Fired, but nobody took it yet */
+	CHECK(!ASSOCIATE(event, 0x200) && !svc_call(set, event, 0, 0, 0, 0, 0, 0, 0) && DEPTH() == 1,
+	      "wait packet: the event puts it into the queue");
+	CHECK(CANCEL(0) == STATUS_PENDING && CANCEL(0) == STATUS_PENDING && DEPTH() == 1,
+	      "wait packet: a cancel that keeps queued packets changes nothing");
+	CHECK(ASSOCIATE(event, 0x210) == WAIT_PACKET_IN_USE, "wait packet: a queued one is in use");
+	st = svc_call(remove_entry, port, (uintptr_t)&key, (uintptr_t)&context, (uintptr_t)&io, (uintptr_t)&now, 0, 0, 0);
+	CHECK(!st && key == 0x200 && context == 0x201 && io.info == 0x202, "wait packet: it is still delivered");
+	CHECK(CANCEL(0) == STATUS_CANCELLED, "wait packet: a delivered one is not pending any more");
+
+	CHECK(!ASSOCIATE(event, 0x300) && !svc_call(set, event, 0, 0, 0, 0, 0, 0, 0) &&
+	      CANCEL(0) == STATUS_PENDING && CANCEL(1) == STATUS_SUCCESS && CANCEL(1) == STATUS_CANCELLED && !DEPTH(),
+	      "wait packet: the second cancel takes it out of the queue");
+	CHECK(!ASSOCIATE(event, 0x310) && !signaled && CANCEL(0) == STATUS_SUCCESS,
+	      "wait packet: usable again after that");
+
+	/* Objects that can be waited for, but not with a packet */
+	CHECK(!svc_call(create_mutant, (uintptr_t)&mutant, 0x1F0001U, 0, 0, 0, 0, 0, 0) && mutant,
+	      "wait packet: create a mutant");
+	CHECK(ASSOCIATE(mutant, 0x400) == WAIT_PACKET_NO_TYPE, "wait packet: not for a mutant");
+	CHECK(ASSOCIATE(port, 0x410) == WAIT_PACKET_NO_TYPE, "wait packet: not for a completion port");
+	CHECK(!DEPTH(), "wait packet: the port is empty at the end");
+	close_handle(mutant);
+#undef DEPTH
+#undef ASSOCIATE
+#undef CANCEL
+}
+
 int main(void)
 {
 	int32_t s_iocp_create, s_iocp_set, s_iocp_rm, s_iocp_rm_ex, s_iocp_q;
@@ -432,11 +487,10 @@ int main(void)
 	CHECK(st == STATUS_SUCCESS && k == 0xBEEF && a == 0xCAFE && io.info == 42,
 	      "WaitCompletionPacket delivered packet on Event signal");
 
-	/* Cancel after already popped -> STATUS_PENDING; second cancel -> STATUS_CANCELLED */
+	/* A delivered packet has nothing left to cancel */
 	st = svc_call(s_wp_cancel, wp_h, 1, 0, 0, 0, 0, 0, 0);
-	CHECK(st == STATUS_PENDING, "CancelWaitCompletionPacket after pop -> STATUS_PENDING");
-	st = svc_call(s_wp_cancel, wp_h, 1, 0, 0, 0, 0, 0, 0);
-	CHECK(st == STATUS_CANCELLED, "second CancelWaitCompletionPacket -> STATUS_CANCELLED");
+	CHECK(st == STATUS_CANCELLED, "cancel after the delivery -> STATUS_CANCELLED");
+	test_wait_packet_states(wp_h, iocp_h, ev_h);
 
 	/* Associate with a 40ms kernel Timer -> hrtimer softirq fires WaitCompletionPacket! */
 	st = svc_call(s_tmr_create, (uint64_t)(uintptr_t)&tmr_h, 0x001F0003U, 0, 0, 0, 0, 0, 0);

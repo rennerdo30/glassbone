@@ -122,7 +122,6 @@ struct gb_iocp_obj {
 struct gb_wait_pkt_obj {
 	struct list_head global_node; /* in gb_wait_pkts while armed */
 	bool armed;                   /* waiting for target_obj to signal */
-	bool associated;              /* associated (armed or already fired) */
 	bool in_iocp_queue;           /* inline_pkt currently sits in iocp->packets */
 	PVOID target_obj;             /* referenced waitable object */
 	PVOID iocp_obj;               /* referenced gb_iocp_obj */
@@ -193,30 +192,41 @@ static void gb_iocp_delete(PVOID obj)
 	spin_unlock_irqrestore(&iocp->lock, flags);
 }
 
-static void gb_wait_pkt_detach_refs(struct gb_wait_pkt_obj *wp)
+/*
+ * Ends the association of a packet. A packet that already fired and still sits in its queue is
+ * only taken out with take_queued; otherwise nothing changes and the answer is "pending".
+ */
+static NTSTATUS gb_wait_pkt_cancel(struct gb_wait_pkt_obj *wp, bool take_queued)
 {
-	PVOID old_target = NULL, old_iocp = NULL;
+	PVOID old_target, old_iocp;
+	NTSTATUS st = STATUS_CANCELLED; /* never associated, or already delivered */
 	unsigned long flags;
 
 	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
 	if (wp->armed) {
 		list_del_init(&wp->global_node);
 		wp->armed = false;
-	}
-	if (wp->in_iocp_queue && wp->iocp_obj) {
+		st = STATUS_SUCCESS;
+	} else if (wp->iocp_obj) {
 		struct gb_iocp_obj *iocp = wp->iocp_obj;
 
 		spin_lock(&iocp->lock);
-		if (wp->in_iocp_queue) {
+		if (wp->in_iocp_queue && !take_queued) {
+			st = STATUS_PENDING;
+		} else if (wp->in_iocp_queue) {
 			list_del_init(&wp->inline_pkt.node);
 			wp->in_iocp_queue = false;
 			if (iocp->depth > 0)
 				iocp->depth--;
 			gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
+			st = STATUS_SUCCESS;
 		}
 		spin_unlock(&iocp->lock);
 	}
-	wp->associated = false;
+	if (st == STATUS_PENDING) {
+		spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+		return st;
+	}
 	old_target = wp->target_obj;
 	old_iocp = wp->iocp_obj;
 	wp->target_obj = NULL;
@@ -227,11 +237,12 @@ static void gb_wait_pkt_detach_refs(struct gb_wait_pkt_obj *wp)
 		gb_ob_dereference(old_target);
 	if (old_iocp)
 		gb_ob_dereference(old_iocp);
+	return st;
 }
 
 static void gb_wait_pkt_delete(PVOID obj)
 {
-	gb_wait_pkt_detach_refs((struct gb_wait_pkt_obj *)obj);
+	gb_wait_pkt_cancel(obj, true);
 }
 
 /* No callback can run in the task which happened to queue the packet.
@@ -502,9 +513,6 @@ NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
 	spin_lock_irqsave(&iocp->lock, flags);
 	gb_iocp_enqueue_locked(iocp, pkt);
 	spin_unlock_irqrestore(&iocp->lock, flags);
-
-	/* Notify any WaitCompletionPackets chained onto this IoCompletion object. */
-	gb_iocp_on_object_signaled(&iocp->header);
 	return STATUS_SUCCESS;
 }
 
@@ -576,28 +584,62 @@ void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr)
 	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
 }
 
-/* A packet that is armed, or that fired and still sits in its queue, is in use. */
-#define GB_STATUS_WAIT_PACKET_IN_USE ((NTSTATUS)0xC00000EFL) /* STATUS_INVALID_PARAMETER_1 */
+/* What the service answers for its first and its third argument */
+#define GB_STATUS_WAIT_PACKET_IN_USE  ((NTSTATUS)0xC00000EFL) /* STATUS_INVALID_PARAMETER_1 */
+#define GB_STATUS_NO_PACKET_FOR_TYPE  ((NTSTATUS)0xC00000F1L) /* STATUS_INVALID_PARAMETER_3 */
 
-static bool gb_wait_pkt_in_use(struct gb_wait_pkt_obj *wp)
-{
-	unsigned long flags;
-	bool busy;
-
-	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
-	busy = wp->armed || wp->in_iocp_queue;
-	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
-	return busy;
-}
-
+/* Mutexes and completion ports can be waited for, but not with a packet. */
 static bool gb_iocp_is_waitable_target(PVOID obj)
 {
 	POBJECT_TYPE t = gb_ob_type_of(obj);
 
-	return t == gb_ke_event_type || t == gb_ke_mutant_type ||
-	       t == gb_ke_semaphore_type || t == gb_ke_timer_type ||
-	       t == gb_ps_process_type || t == gb_ps_thread_type ||
-	       t == gb_io_completion_type || t == gb_alpc_port_type;
+	return t == gb_ke_event_type || t == gb_ke_semaphore_type || t == gb_ke_timer_type ||
+	       t == gb_ps_process_type || t == gb_ps_thread_type || t == gb_alpc_port_type;
+}
+
+/* Lets the packet wait for the target. Takes over the references to iocp and target on success. */
+static NTSTATUS gb_wait_pkt_associate(struct gb_wait_pkt_obj *wp, struct gb_iocp_obj *iocp,
+				      PVOID target, const struct gb_iocp_entry_u *entry, bool *fired)
+{
+	PVOID old_target, old_iocp;
+	unsigned long flags;
+
+	if (!gb_iocp_is_waitable_target(target))
+		return GB_STATUS_NO_PACKET_FOR_TYPE;
+
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	/* Armed, or fired and not yet taken out of the queue */
+	if (wp->armed || READ_ONCE(wp->in_iocp_queue)) {
+		spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+		return GB_STATUS_WAIT_PACKET_IN_USE;
+	}
+	/* A delivered packet still holds its last objects. */
+	old_target = wp->target_obj;
+	old_iocp = wp->iocp_obj;
+	wp->target_obj = target;
+	wp->iocp_obj = iocp;
+	wp->inline_pkt.key_ctx = entry->key_context;
+	wp->inline_pkt.apc_ctx = entry->apc_context;
+	wp->inline_pkt.status = entry->io_status;
+	wp->inline_pkt.info = entry->io_info;
+
+	*fired = gb_ke_try_consume((DISPATCHER_HEADER *)target);
+	if (*fired) {
+		spin_lock(&iocp->lock);
+		wp->in_iocp_queue = true;
+		gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
+		spin_unlock(&iocp->lock);
+	} else {
+		wp->armed = true;
+		list_add_tail(&wp->global_node, &gb_wait_pkts);
+	}
+	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+
+	if (old_target)
+		gb_ob_dereference(old_target);
+	if (old_iocp)
+		gb_ob_dereference(old_iocp);
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS gb_iocp_write_handle_user(u64 out_ptr, HANDLE h)
@@ -795,133 +837,43 @@ NTSTATUS gb_wait_pkt_associate_kernel(HANDLE pkt_h, HANDLE iocp_h, HANDLE target
 				      u64 key_ctx, u64 apc_ctx, NTSTATUS io_st,
 				      u64 io_info, BOOLEAN *already_sig)
 {
-	PVOID wp_obj = NULL, iocp_obj = NULL, target_obj = NULL;
-	struct gb_wait_pkt_obj *wp;
-	struct gb_iocp_obj *iocp;
-	u8 sig = 0;
-	unsigned long flags;
+	const struct gb_iocp_entry_u entry = {
+		.key_context = key_ctx, .apc_context = apc_ctx, .io_status = io_st, .io_info = io_info,
+	};
+	PVOID wp = NULL, iocp = NULL, target = NULL;
+	bool fired = false;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp_obj, NULL);
+	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp, NULL);
+	if (NT_SUCCESS(st))
+		st = gb_ob_reference_by_handle(iocp_h, gb_io_completion_type, &iocp, NULL);
+	if (NT_SUCCESS(st))
+		st = gb_ob_reference_by_handle(target_h, NULL, &target, NULL);
+	if (NT_SUCCESS(st))
+		st = gb_wait_pkt_associate(wp, iocp, target, &entry, &fired);
 	if (!NT_SUCCESS(st)) {
-		gb_ob_dereference(wp_obj);
-		return st;
+		if (target)
+			gb_ob_dereference(target);
+		if (iocp)
+			gb_ob_dereference(iocp);
+	} else if (already_sig) {
+		*already_sig = fired;
 	}
-	st = gb_ob_reference_by_handle(target_h, NULL, &target_obj, NULL);
-	if (!NT_SUCCESS(st)) {
-		gb_ob_dereference(iocp_obj);
-		gb_ob_dereference(wp_obj);
-		return st;
-	}
-	if (!gb_iocp_is_waitable_target(target_obj)) {
-		gb_ob_dereference(target_obj);
-		gb_ob_dereference(iocp_obj);
-		gb_ob_dereference(wp_obj);
-		return STATUS_OBJECT_TYPE_MISMATCH;
-	}
-
-	wp = wp_obj;
-	iocp = iocp_obj;
-	if (gb_wait_pkt_in_use(wp)) {
-		gb_ob_dereference(target_obj);
-		gb_ob_dereference(iocp_obj);
-		gb_ob_dereference(wp_obj);
-		return GB_STATUS_WAIT_PACKET_IN_USE;
-	}
-	gb_wait_pkt_detach_refs(wp);
-
-	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
-	wp->target_obj = target_obj;
-	wp->iocp_obj = iocp_obj;
-	wp->associated = true;
-	wp->inline_pkt.key_ctx = key_ctx;
-	wp->inline_pkt.apc_ctx = apc_ctx;
-	wp->inline_pkt.status = io_st;
-	wp->inline_pkt.info = io_info;
-	wp->inline_pkt.is_inline = true;
-	wp->inline_pkt.owner_wait_pkt = wp;
-
-	if (gb_ke_try_consume((DISPATCHER_HEADER *)target_obj)) {
-		sig = 1;
-		wp->armed = false;
-		spin_lock(&iocp->lock);
-		wp->in_iocp_queue = true;
-		gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
-		spin_unlock(&iocp->lock);
-	} else {
-		wp->armed = true;
-		list_add_tail(&wp->global_node, &gb_wait_pkts);
-	}
-	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
-
-	gb_ob_dereference(wp_obj);
-	if (already_sig)
-		*already_sig = sig;
-	return STATUS_SUCCESS;
+	if (wp)
+		gb_ob_dereference(wp);
+	return st;
 }
 
 NTSTATUS gb_wait_pkt_cancel_kernel(HANDLE pkt_h, bool remove_sig)
 {
-	PVOID wp_obj = NULL, old_target = NULL, old_iocp = NULL;
-	struct gb_wait_pkt_obj *wp;
-	unsigned long flags;
+	PVOID wp = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp_obj, NULL);
+	st = gb_ob_reference_by_handle(pkt_h, gb_wait_pkt_type, &wp, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	wp = wp_obj;
-
-	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
-	if (!wp->associated) {
-		st = STATUS_CANCELLED;
-	} else if (wp->armed) {
-		list_del_init(&wp->global_node);
-		wp->armed = false;
-		wp->associated = false;
-		old_target = wp->target_obj;
-		old_iocp = wp->iocp_obj;
-		wp->target_obj = NULL;
-		wp->iocp_obj = NULL;
-		st = STATUS_SUCCESS;
-	} else if (remove_sig && wp->in_iocp_queue && wp->iocp_obj) {
-		struct gb_iocp_obj *iocp = wp->iocp_obj;
-
-		spin_lock(&iocp->lock);
-		if (wp->in_iocp_queue) {
-			list_del_init(&wp->inline_pkt.node);
-			wp->in_iocp_queue = false;
-			if (iocp->depth > 0)
-				iocp->depth--;
-			gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
-			st = STATUS_SUCCESS;
-		} else {
-			st = STATUS_PENDING;
-		}
-		spin_unlock(&iocp->lock);
-		wp->associated = false;
-		old_target = wp->target_obj;
-		old_iocp = wp->iocp_obj;
-		wp->target_obj = NULL;
-		wp->iocp_obj = NULL;
-	} else {
-		wp->associated = false;
-		old_target = wp->target_obj;
-		old_iocp = wp->iocp_obj;
-		wp->target_obj = NULL;
-		wp->iocp_obj = NULL;
-		st = STATUS_PENDING;
-	}
-	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
-
-	if (old_target)
-		gb_ob_dereference(old_target);
-	if (old_iocp)
-		gb_ob_dereference(old_iocp);
-	gb_ob_dereference(wp_obj);
+	st = gb_wait_pkt_cancel(wp, remove_sig);
+	gb_ob_dereference(wp);
 	return st;
 }
 
@@ -1252,148 +1204,48 @@ NTSTATUS gb_svc_NtCreateWaitCompletionPacket(const u64 *a)
  */
 NTSTATUS gb_svc_NtAssociateWaitCompletionPacket(const u64 *a)
 {
-	HANDLE pkt_h = (HANDLE)(uintptr_t)a[0];
-	HANDLE iocp_h = (HANDLE)(uintptr_t)a[1];
-	HANDLE target_h = (HANDLE)(uintptr_t)a[2];
-	u64 key_ctx = a[3];
-	u64 apc_ctx = a[4];
-	NTSTATUS io_st = (NTSTATUS)(u32)a[5];
-	u64 io_info = a[6];
-	u64 sig_ptr = a[7];
-	PVOID wp_obj = NULL, iocp_obj = NULL, target_obj = NULL;
-	struct gb_wait_pkt_obj *wp;
-	struct gb_iocp_obj *iocp;
-	u8 already_sig = 0;
-	unsigned long flags;
+	const struct gb_iocp_entry_u entry = {
+		.key_context = a[3], .apc_context = a[4], .io_status = (s32)(u32)a[5], .io_info = a[6],
+	};
+	PVOID wp = NULL, iocp = NULL, target = NULL;
+	bool fired = false;
 	NTSTATUS st;
 
-	st = gb_ob_reference_user_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_ob_reference_user_granted(iocp_h, gb_io_completion_type, GB_IOCP_MODIFY_STATE, &iocp_obj);
+	st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)a[0], gb_wait_pkt_type,
+					  GB_WAIT_PKT_SET_STATE, &wp);
+	if (NT_SUCCESS(st))
+		st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)a[1], gb_io_completion_type,
+						  GB_IOCP_MODIFY_STATE, &iocp);
+	if (NT_SUCCESS(st))
+		st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)a[2], NULL,
+						  0x00100000U /* SYNCHRONIZE */, &target);
+	if (NT_SUCCESS(st))
+		st = gb_wait_pkt_associate(wp, iocp, target, &entry, &fired);
 	if (!NT_SUCCESS(st)) {
-		gb_ob_dereference(wp_obj);
-		return st;
+		if (target)
+			gb_ob_dereference(target);
+		if (iocp)
+			gb_ob_dereference(iocp);
+	} else if (a[7] && put_user((u8)fired, (u8 __user *)(uintptr_t)a[7])) {
+		st = STATUS_ACCESS_VIOLATION;
 	}
-	st = gb_ob_reference_user_granted(target_h, NULL, 0x00100000U /* SYNCHRONIZE */, &target_obj);
-	if (!NT_SUCCESS(st)) {
-		gb_ob_dereference(iocp_obj);
-		gb_ob_dereference(wp_obj);
-		return st;
-	}
-	if (!gb_iocp_is_waitable_target(target_obj)) {
-		gb_ob_dereference(target_obj);
-		gb_ob_dereference(iocp_obj);
-		gb_ob_dereference(wp_obj);
-		return STATUS_OBJECT_TYPE_MISMATCH;
-	}
-
-	wp = wp_obj;
-	iocp = iocp_obj;
-	if (gb_wait_pkt_in_use(wp)) {
-		gb_ob_dereference(target_obj);
-		gb_ob_dereference(iocp_obj);
-		gb_ob_dereference(wp_obj);
-		return GB_STATUS_WAIT_PACKET_IN_USE;
-	}
-
-	/* Clear any previous association cleanly before installing the new one. */
-	gb_wait_pkt_detach_refs(wp);
-
-	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
-	wp->target_obj = target_obj; /* ownership of ref transferred */
-	wp->iocp_obj = iocp_obj;     /* ownership of ref transferred */
-	wp->associated = true;
-	wp->inline_pkt.key_ctx = key_ctx;
-	wp->inline_pkt.apc_ctx = apc_ctx;
-	wp->inline_pkt.status = io_st;
-	wp->inline_pkt.info = io_info;
-	wp->inline_pkt.is_inline = true;
-	wp->inline_pkt.owner_wait_pkt = wp;
-
-	if (gb_ke_try_consume((DISPATCHER_HEADER *)target_obj)) {
-		already_sig = 1;
-		wp->armed = false;
-		spin_lock(&iocp->lock);
-		wp->in_iocp_queue = true;
-		gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
-		spin_unlock(&iocp->lock);
-	} else {
-		wp->armed = true;
-		list_add_tail(&wp->global_node, &gb_wait_pkts);
-	}
-	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
-
-	gb_ob_dereference(wp_obj);
-
-	if (sig_ptr && copy_to_user((void __user *)(uintptr_t)sig_ptr, &already_sig, 1))
-		return STATUS_ACCESS_VIOLATION;
-	return STATUS_SUCCESS;
+	if (wp)
+		gb_ob_dereference(wp);
+	return st;
 }
 
 /* NtCancelWaitCompletionPacket(HANDLE WaitPacket, BOOLEAN RemoveSignaledPacket) */
 NTSTATUS gb_svc_NtCancelWaitCompletionPacket(const u64 *a)
 {
-	HANDLE pkt_h = (HANDLE)(uintptr_t)a[0];
-	bool remove_sig = (a[1] & 0xFF) != 0;
-	PVOID wp_obj = NULL, old_target = NULL, old_iocp = NULL;
-	struct gb_wait_pkt_obj *wp;
-	unsigned long flags;
+	PVOID wp = NULL;
 	NTSTATUS st;
 
-	st = gb_ob_reference_user_granted(pkt_h, gb_wait_pkt_type, GB_WAIT_PKT_SET_STATE, &wp_obj);
+	st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)a[0], gb_wait_pkt_type,
+					  GB_WAIT_PKT_SET_STATE, &wp);
 	if (!NT_SUCCESS(st))
 		return st;
-	wp = wp_obj;
-
-	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
-	if (!wp->associated) {
-		st = STATUS_CANCELLED;
-	} else if (wp->armed) {
-		list_del_init(&wp->global_node);
-		wp->armed = false;
-		wp->associated = false;
-		old_target = wp->target_obj;
-		old_iocp = wp->iocp_obj;
-		wp->target_obj = NULL;
-		wp->iocp_obj = NULL;
-		st = STATUS_SUCCESS;
-	} else if (remove_sig && wp->in_iocp_queue && wp->iocp_obj) {
-		struct gb_iocp_obj *iocp = wp->iocp_obj;
-
-		spin_lock(&iocp->lock);
-		if (wp->in_iocp_queue) {
-			list_del_init(&wp->inline_pkt.node);
-			wp->in_iocp_queue = false;
-			if (iocp->depth > 0)
-				iocp->depth--;
-			gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
-			st = STATUS_SUCCESS;
-		} else {
-			st = STATUS_PENDING;
-		}
-		spin_unlock(&iocp->lock);
-		wp->associated = false;
-		old_target = wp->target_obj;
-		old_iocp = wp->iocp_obj;
-		wp->target_obj = NULL;
-		wp->iocp_obj = NULL;
-	} else {
-		/* Already popped by a worker thread (or remove_sig == FALSE). */
-		wp->associated = false;
-		old_target = wp->target_obj;
-		old_iocp = wp->iocp_obj;
-		wp->target_obj = NULL;
-		wp->iocp_obj = NULL;
-		st = STATUS_PENDING;
-	}
-	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
-
-	if (old_target)
-		gb_ob_dereference(old_target);
-	if (old_iocp)
-		gb_ob_dereference(old_iocp);
-	gb_ob_dereference(wp_obj);
+	st = gb_wait_pkt_cancel(wp, (a[1] & 0xFF) != 0);
+	gb_ob_dereference(wp);
 	return st;
 }
 
