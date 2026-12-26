@@ -359,6 +359,10 @@ keywords, the demands common to all. An event goes to each session that wants it
 A session that ends wants nothing any more. This is what fills the logs of the event viewer: the
 event log service reads its sessions through `EtwRealtimeConnect`.
 
+A reader gives the kernel memory for the buffers and a bit map of it. One bit is one page, not one
+buffer: a buffer takes, and the reader returns, as many bits as its data needs pages. The reader
+links the buffers it holds inside of their headers, so a page in use must never be written again.
+
 ### Other executive services
 
 - `NtQueryLicenseValue` (`nt_license.c`) answers from the booted installation's license

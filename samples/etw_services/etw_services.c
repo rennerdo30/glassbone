@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -252,6 +253,60 @@ static void check_boot_sessions(void)
 	/* More than one session may want it: any of them can be the one named here. */
 	check(w.enabled == 1 && w.logger && w.level && w.any,
 	      "a boot-time session enables the providers below its key");
+}
+
+/*
+ * The reader's map has one bit per page. Hold all pages, let events queue up,
+ * and give the pages back: the events come in one buffer of several pages.
+ * Later buffers must stay clear of it until exactly its pages come back.
+ */
+#define READER_PAGE 0x1000U
+#define READER_PAGES 8U
+#define READER_EVENTS 60U
+static void check_reader_pages(uint64_t reg_h, uint8_t *reserve, uint64_t *map)
+{
+	const struct timespec pause = { 0, 50 * 1000 * 1000 };
+	const uint64_t all = (1ULL << READER_PAGES) - 1U;
+	uint8_t ev[96];
+	uint32_t used, pages, i;
+	uint64_t held;
+
+	memset(ev, 0, sizeof(ev));
+	*(uint16_t *)ev = sizeof(ev);
+	__atomic_store_n(map, all, __ATOMIC_SEQ_CST);
+	for (i = 0; i < READER_EVENTS; i++)
+		(void)service("NtTraceEvent", reg_h, 0x00000100U, sizeof(ev),
+			      (uint64_t)(uintptr_t)ev, 0, 0);
+	check(__atomic_load_n(map, __ATOMIC_SEQ_CST) == all,
+	      "without a free page nothing is delivered");
+	memset(reserve, 0, READER_PAGES * READER_PAGE);
+	__atomic_store_n(map, 0, __ATOMIC_SEQ_CST);
+	nanosleep(&pause, NULL);
+
+	used = *(uint32_t *)(reserve + 0x30);
+	pages = (used + READER_PAGE - 1U) / READER_PAGE;
+	held = __atomic_load_n(map, __ATOMIC_SEQ_CST);
+	check(pages > 1U && pages < READER_PAGES && held == (1ULL << pages) - 1U,
+	      "a buffer takes one bit per page of its data");
+	if (pages <= 1U || pages >= READER_PAGES)
+		return;
+
+	(void)service("NtTraceEvent", reg_h, 0x00000100U, sizeof(ev),
+		      (uint64_t)(uintptr_t)ev, 0, 0);
+	check(__atomic_load_n(map, __ATOMIC_SEQ_CST) == (held | 1ULL << pages) &&
+	      *(uint32_t *)(reserve + pages * READER_PAGE + 0x30) > 0x48U &&
+	      *(uint32_t *)(reserve + 0x30) == used,
+	      "the next buffer starts on the page after it");
+
+	/* The first buffer comes back; the second is still being read. */
+	__atomic_and_fetch(map, ~held, __ATOMIC_SEQ_CST);
+	memset(reserve + pages * READER_PAGE + 0x38, 0x5a, 16);
+	for (i = 0; i < pages; i++)
+		(void)service("NtTraceEvent", reg_h, 0x00000100U, sizeof(ev),
+			      (uint64_t)(uintptr_t)ev, 0, 0);
+	check(__atomic_load_n(map, __ATOMIC_SEQ_CST) == (held | 1ULL << pages) &&
+	      reserve[pages * READER_PAGE + 0x38] == 0x5a,
+	      "buffers fill the free pages and leave one being read alone");
 }
 
 int main(void)
@@ -768,6 +823,7 @@ int main(void)
 				check(rt_buf_cnt >= 1U && rt_bitmap != 0 && proc_idx == 0U &&
 				      saved_off > 0x48U && got_ev1 && got_ev2,
 				      "Realtime multi-event delivery uses ProcessorIndex=0 and delivers both payloads");
+				check_reader_pages(reg_h, rt_reserve, &rt_bitmap);
 			}
 			if (rt_ctx.conn_handle) {
 				uint64_t ch = rt_ctx.conn_handle;

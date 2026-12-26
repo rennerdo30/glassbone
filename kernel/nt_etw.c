@@ -534,8 +534,8 @@ struct gb_etw_rt_conn {
 	struct task_struct *task;
 	u32 logger_id;
 	u32 reserve_sz;
-	u32 slot_sz;
-	u32 max_slots;
+	u32 buf_sz;   /* what one buffer holds at most, header included */
+	u32 nr_pages; /* pages of the reader's memory, one bit each in its map */
 	u64 reserve_ptr;
 	u64 bitmap_ptr;
 	u64 buf_list_ptr;
@@ -552,7 +552,10 @@ struct gb_etw_rt_conn {
 	bool disconnected;
 };
 
-#define GB_ETW_RT_PENDING_MAX 128U
+#define GB_ETW_RT_PENDING_MAX 2048U
+#define GB_ETW_RT_PAGE 0x1000U
+#define GB_ETW_RT_PAGES_MAX 0x10000U
+#define GB_ETW_RT_BUF_HDR 0x48U
 
 struct gb_etw_rt_pending_ev {
 	struct list_head node;
@@ -1770,10 +1773,9 @@ static NTSTATUS gb_etw_realtime_connect(u64 in, u32 in_len, u64 out, u32 out_len
 	get_task_struct(c->task);
 	c->logger_id = ctx.logger_id;
 	c->reserve_sz = ctx.reserve_sz;
-	c->slot_sz = min_t(u32, max_t(u32, buf_kb * 1024U, 0x1000U), ctx.reserve_sz);
-	c->max_slots = max_t(u32, ctx.reserve_sz / c->slot_sz, 1U);
-	if (c->max_slots > 64U)
-		c->max_slots = 64U;
+	c->nr_pages = min_t(u32, ctx.reserve_sz / GB_ETW_RT_PAGE, GB_ETW_RT_PAGES_MAX);
+	c->buf_sz = min_t(u32, max_t(u32, buf_kb * 1024U, GB_ETW_RT_PAGE),
+			  c->nr_pages * GB_ETW_RT_PAGE);
 	c->reserve_ptr = ctx.reserve_ptr;
 	c->bitmap_ptr = ctx.bitmap_ptr;
 	c->buf_list_ptr = ctx.buf_list_ptr;
@@ -1832,9 +1834,9 @@ static NTSTATUS gb_etw_realtime_connect(u64 in, u32 in_len, u64 out, u32 out_len
 		*ret = sizeof(ctx);
 	}
 	if (unlikely(gb_trace_session))
-		pr_info("glassbone[etw]: realtime_connect pid=%d lid=%u rsz=0x%x slot=0x%x slots=%u ch=%llx -> OK\n",
+		pr_info("glassbone[etw]: realtime_connect pid=%d lid=%u rsz=0x%x buf=0x%x pages=%u ch=%llx -> OK\n",
 			task_tgid_vnr(current), c->logger_id, c->reserve_sz,
-			c->slot_sz, c->max_slots, (unsigned long long)ctx.conn_handle);
+			c->buf_sz, c->nr_pages, (unsigned long long)ctx.conn_handle);
 	return STATUS_SUCCESS;
 }
 
@@ -1883,70 +1885,74 @@ static struct page *gb_etw_pin_user_page(struct mm_struct *mm, u64 va)
 	return (got == 1) ? page : NULL;
 }
 
-static bool gb_etw_rt_claim_slot(struct mm_struct *mm, u64 bitmap_va,
-				 u32 max_slots, u32 *out_slot)
+/*
+ * Set or clear @nr bits from @first in the reader's map. The reader clears
+ * bits at any moment (RtlInterlockedClearBitRun), hence word by word and
+ * atomically.
+ */
+static bool gb_etw_rt_change_pages(struct mm_struct *mm, u64 bitmap_va,
+				   u32 first, u32 nr, bool set)
 {
-	struct page *page;
-	u8 *base;
-	u64 *p;
-	u64 old_v;
-	u32 slot;
+	while (nr) {
+		u32 bit = first % 32U, n = min_t(u32, nr, 32U - bit);
+		u32 mask = GENMASK(bit + n - 1U, bit);
+		u64 va = bitmap_va + (first / 32U) * sizeof(u32);
+		struct page *page = gb_etw_pin_user_page(mm, va);
+		u32 *p, old_v;
+		u8 *base;
+
+		if (!page)
+			return false;
+		base = kmap_local_page(page);
+		p = (u32 *)(base + (va & ~PAGE_MASK));
+		old_v = READ_ONCE(*p);
+		while (!try_cmpxchg(p, &old_v, set ? old_v | mask : old_v & ~mask))
+			;
+		kunmap_local(base);
+		set_page_dirty_lock(page);
+		unpin_user_page(page);
+		first += n;
+		nr -= n;
+	}
+	return true;
+}
+
+/*
+ * Find room for a buffer of @len bytes. The reader's map has one bit per page,
+ * and it gives back as many pages as the buffer's data takes
+ * (sechost!EtwpFreeRtBuffer). Only we set bits, under c->io_lock, so pages
+ * seen free stay free.
+ */
+static bool gb_etw_rt_claim_pages(struct gb_etw_rt_conn *c, struct mm_struct *mm,
+				  u32 len, u32 *out_first)
+{
+	u32 nr = DIV_ROUND_UP(len, GB_ETW_RT_PAGE);
+	int map_len = DIV_ROUND_UP(c->nr_pages, 32U) * sizeof(u32);
+	unsigned long *map, first;
 	bool claimed = false;
 
-	if ((bitmap_va & 7ULL) != 0 || ((bitmap_va & ~PAGE_MASK) + 8ULL) > PAGE_SIZE)
+	if ((c->bitmap_ptr & 3ULL) != 0)
 		return false;
-	page = gb_etw_pin_user_page(mm, bitmap_va);
-	if (!page)
+	map = bitmap_zalloc(c->nr_pages, GFP_KERNEL);
+	if (!map)
 		return false;
-	base = kmap_local_page(page);
-	p = (u64 *)(base + (bitmap_va & ~PAGE_MASK));
-	old_v = READ_ONCE(*p);
-	for (;;) {
-		claimed = false;
-		for (slot = 0; slot < max_slots; slot++) {
-			if (!(old_v & BIT_ULL(slot))) {
-				u64 new_v = old_v | BIT_ULL(slot);
-
-				if (try_cmpxchg64(p, &old_v, new_v)) {
-					*out_slot = slot;
-					claimed = true;
-					goto out;
-				}
-				break;
-			}
+	if (access_process_vm(c->task, (unsigned long)c->bitmap_ptr, map, map_len, 0) == map_len) {
+		first = bitmap_find_next_zero_area(map, c->nr_pages, 0, nr, 0);
+		if (first + nr <= c->nr_pages &&
+		    gb_etw_rt_change_pages(mm, c->bitmap_ptr, (u32)first, nr, true)) {
+			*out_first = (u32)first;
+			claimed = true;
 		}
-		if (slot >= max_slots)
-			break;
 	}
-out:
-	kunmap_local(base);
-	if (claimed)
-		set_page_dirty_lock(page);
-	unpin_user_page(page);
+	bitmap_free(map);
 	return claimed;
 }
 
-static void gb_etw_rt_release_slot(struct mm_struct *mm, u64 bitmap_va, u32 slot)
+static void gb_etw_rt_release_pages(struct gb_etw_rt_conn *c, struct mm_struct *mm,
+				    u32 len, u32 first)
 {
-	struct page *page;
-	u8 *base;
-	u64 *p;
-	u64 old_v;
-
-	if (slot >= 64U || (bitmap_va & 7ULL) != 0 ||
-	    ((bitmap_va & ~PAGE_MASK) + 8ULL) > PAGE_SIZE)
-		return;
-	page = gb_etw_pin_user_page(mm, bitmap_va);
-	if (!page)
-		return;
-	base = kmap_local_page(page);
-	p = (u64 *)(base + (bitmap_va & ~PAGE_MASK));
-	old_v = READ_ONCE(*p);
-	while (!try_cmpxchg64(p, &old_v, old_v & ~BIT_ULL(slot)))
-		;
-	kunmap_local(base);
-	set_page_dirty_lock(page);
-	unpin_user_page(page);
+	(void)gb_etw_rt_change_pages(mm, c->bitmap_ptr, first,
+				     DIV_ROUND_UP(len, GB_ETW_RT_PAGE), false);
 }
 
 static bool gb_etw_rt_push_slist(struct mm_struct *mm, u64 list_va,
@@ -2034,13 +2040,13 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 	while (!list_empty(&c->backlog) && !READ_ONCE(c->disconnected) && !gb_ke_is_unloading()) {
 		struct gb_etw_rt_pending_ev *pe, *ptmp;
 		LIST_HEAD(batch);
-		u32 slot = 0, off = 0x48U, batch_cnt = 0;
+		u32 first = 0, off = GB_ETW_RT_BUF_HDR, batch_cnt = 0;
 		u8 *kbuf;
-		u64 slot_va, now_qpc;
+		u64 buf_va, now_qpc;
 
 		/* Discard any malformed/oversized head entry that can never fit. */
 		pe = list_first_entry(&c->backlog, struct gb_etw_rt_pending_ev, node);
-		if (0x48U + pe->len > c->slot_sz) {
+		if (GB_ETW_RT_BUF_HDR + pe->len > c->buf_sz) {
 			list_del(&pe->node);
 			if (c->backlog_cnt > 0)
 				c->backlog_cnt--;
@@ -2048,36 +2054,40 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 			continue;
 		}
 
-		if (!gb_etw_rt_claim_slot(mm, c->bitmap_ptr, c->max_slots, &slot)) {
+		/* As many of the queued events as fit into one buffer. */
+		list_for_each_entry(pe, &c->backlog, node) {
+			if (off + pe->len > c->buf_sz)
+				break;
+			off += pe->len;
+			batch_cnt++;
+		}
+		if (!gb_etw_rt_claim_pages(c, mm, off, &first)) {
 			need_resched = true;
 			break;
 		}
-
-		kbuf = kzalloc(c->slot_sz, GFP_KERNEL);
+		kbuf = kvzalloc(off, GFP_KERNEL);
 		if (!kbuf) {
-			gb_etw_rt_release_slot(mm, c->bitmap_ptr, slot);
+			gb_etw_rt_release_pages(c, mm, off, first);
 			need_resched = true;
 			break;
 		}
-
-		/* Pack as many queued events as fit into this WMI buffer slot. */
+		off = GB_ETW_RT_BUF_HDR;
 		list_for_each_entry_safe(pe, ptmp, &c->backlog, node) {
-			if (off + pe->len > c->slot_sz)
+			if (off + pe->len > c->buf_sz)
 				break;
 			memcpy(kbuf + off, pe->data, pe->len);
 			off += pe->len;
 			list_move_tail(&pe->node, &batch);
-			batch_cnt++;
 			if (c->backlog_cnt > 0)
 				c->backlog_cnt--;
 		}
 
 		now_qpc = ktime_get_ns() / 100ULL;
-		slot_va = c->reserve_ptr + (u64)slot * (u64)c->slot_sz;
+		buf_va = c->reserve_ptr + (u64)first * GB_ETW_RT_PAGE;
 		/* WMI_BUFFER_HEADER (0x48 bytes, verified black-box on Win11) */
-		*(u32 *)(kbuf + 0x00) = c->slot_sz;           /* BufferSize */
+		*(u32 *)(kbuf + 0x00) = c->buf_sz;            /* BufferSize */
 		*(u32 *)(kbuf + 0x04) = off;                  /* SavedOffset */
-		*(u32 *)(kbuf + 0x08) = c->slot_sz + off;     /* CurrentOffset */
+		*(u32 *)(kbuf + 0x08) = c->buf_sz + off;      /* CurrentOffset */
 		*(s64 *)(kbuf + 0x10) = (s64)now_qpc;         /* TimeStamp */
 		*(s64 *)(kbuf + 0x18) = (s64)(++c->seq_no);   /* SequenceNumber */
 		*(u64 *)(kbuf + 0x20) = 0ULL;                 /* SlistEntry.Next (set atomically) */
@@ -2087,27 +2097,10 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 		*(u32 *)(kbuf + 0x30) = off;                  /* Offset */
 		*(u16 *)(kbuf + 0x34) = 0x0021U;              /* BufferFlag (FLUSH_MARKER|PROC_INDEX) */
 
-		if (access_process_vm(c->task, (unsigned long)slot_va,
+		if (access_process_vm(c->task, (unsigned long)buf_va,
 				      kbuf, off, FOLL_WRITE) == (int)off &&
 		    gb_etw_rt_push_slist(mm, c->buf_list_ptr,
-					 slot_va + 0x20ULL, slot_va + 0x20ULL)) {
-			static atomic_t rt_flushes = ATOMIC_INIT(0);
-
-			if (atomic_inc_return(&rt_flushes) <= 25) {
-				u64 bm_now = 0, head_now = 0;
-				u32 cnt_now = 0;
-
-				(void)access_process_vm(c->task, (unsigned long)c->bitmap_ptr,
-							&bm_now, sizeof(bm_now), 0);
-				(void)access_process_vm(c->task, (unsigned long)c->buf_list_ptr,
-							&head_now, sizeof(head_now), 0);
-				(void)access_process_vm(c->task, (unsigned long)c->buf_cnt_ptr,
-							&cnt_now, sizeof(cnt_now), 0);
-				pr_info("glassbone[etw-diag]: flush lid=%u slot=%u cpu=%u nopc=%u batch=%u off=%u seq=%llu bm=0x%llx head=0x%llx cnt=%u\n",
-					c->logger_id, slot, (u32)(*(u16 *)(kbuf + 0x28)),
-					(u32)c->no_per_cpu, batch_cnt, off, c->seq_no,
-					(unsigned long long)bm_now, (unsigned long long)head_now, cnt_now);
-			}
+					 buf_va + 0x20ULL, buf_va + 0x20ULL)) {
 			gb_etw_rt_atomic_inc_u32(mm, c->buf_cnt_ptr);
 			smp_wmb();
 			if (c->data_ev)
@@ -2117,15 +2110,15 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 				kfree(pe);
 			}
 		} else {
-			/* Requeue batch at head and release the slot. */
-			gb_etw_rt_release_slot(mm, c->bitmap_ptr, slot);
+			/* Requeue the batch at the head and give the pages back. */
+			gb_etw_rt_release_pages(c, mm, off, first);
 			list_splice(&batch, &c->backlog);
 			c->backlog_cnt += batch_cnt;
-			kfree(kbuf);
+			kvfree(kbuf);
 			need_resched = true;
 			break;
 		}
-		kfree(kbuf);
+		kvfree(kbuf);
 	}
 
 	mmput(mm);
@@ -2149,7 +2142,7 @@ static void gb_etw_rt_deliver_one(struct gb_etw_rt_conn *c, const u8 *ev_rec, u3
 {
 	struct gb_etw_rt_pending_ev *pe, *drop = NULL;
 
-	if (READ_ONCE(c->disconnected) || !c->task || 0x48U + ev_len > c->slot_sz)
+	if (READ_ONCE(c->disconnected) || !c->task || GB_ETW_RT_BUF_HDR + ev_len > c->buf_sz)
 		return;
 	pe = kmalloc(sizeof(*pe) + ev_len, GFP_KERNEL);
 	if (!pe)
@@ -2483,16 +2476,6 @@ NTSTATUS gb_svc_NtTraceEvent(const u64 *a)
 					}
 				}
 				if (ev) {
-					static atomic_t rt_ev_diag = ATOMIC_INIT(0);
-
-					if (atomic_inc_return(&rt_ev_diag) <= 25)
-						pr_info("glassbone[etw-diag]: ev pid=%d lid0=%u nlids=%u raw=%u len=%u ud0=%08x %08x %08x %08x\n",
-							task_tgid_vnr(current), target_lids[0], n_lids,
-							raw_ev_sz, ev_len,
-							raw_ev_sz >= 84U ? *(const u32 *)(ev + 80) : 0U,
-							raw_ev_sz >= 88U ? *(const u32 *)(ev + 84) : 0U,
-							raw_ev_sz >= 92U ? *(const u32 *)(ev + 88) : 0U,
-							raw_ev_sz >= 96U ? *(const u32 *)(ev + 92) : 0U);
 					for (i = 0; i < n_lids; i++)
 						gb_etw_rt_deliver_to_session(target_lids[i],
 									     ev, ev_len);
