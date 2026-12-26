@@ -127,7 +127,10 @@ fn trace_data(kind: u32, data: *const u8, len: usize) -> String {
     }
     match bytes {
         [a, b, c, d] => format!(" = {:#x}", u32::from_le_bytes([*a, *b, *c, *d])),
-        _ => format!(" = type {kind} {len} bytes {:02x?}", &bytes[..bytes.len().min(16)]),
+        _ => format!(
+            " = type {kind} {len} bytes {:02x?}",
+            &bytes[..bytes.len().min(16)]
+        ),
     }
 }
 
@@ -157,7 +160,11 @@ pub fn call(name: &str, args: &[u64; 11]) -> i32 {
                 "NtQueryValueKey" | "NtSetValueKey" | "NtDeleteValueKey" => {
                     const KEY_VALUE_PARTIAL: u64 = 2;
                     let data = if name == "NtSetValueKey" {
-                        trace_data(args[3] as u32, args[4] as *const u8, args[5] as u32 as usize)
+                        trace_data(
+                            args[3] as u32,
+                            args[4] as *const u8,
+                            args[5] as u32 as usize,
+                        )
                     } else if name == "NtQueryValueKey"
                         && status == 0
                         && args[2] == KEY_VALUE_PARTIAL
