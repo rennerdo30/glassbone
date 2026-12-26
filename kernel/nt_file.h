@@ -48,10 +48,12 @@ void gb_file_unlink(const char *linux_path);
 /* Resolves an NT path (with optional root handle) to a Linux filesystem path. */
 bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz);
 
+#define GB_FILE_SHARE_ALL 7U /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */
+
 /* Kernel-pointer helpers for Ring-0 Zw*File exports in nt_exports.c. */
 NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 			       POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-			       ULONG create_disp, ULONG create_opts);
+			       ULONG share_mode, ULONG create_disp, ULONG create_opts);
 NTSTATUS gb_file_read_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, PVOID buf,
 			     ULONG len, PLARGE_INTEGER byte_off);
 NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *buf,

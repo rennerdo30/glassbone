@@ -315,6 +315,9 @@ Service, for example, ends at once when it is not protected.
   keeps its security descriptor in the extended attribute `user.glassbone.sd`, from its
   creation or from `NtSetSecurityObject`. Descriptors are not inherited from the folder above
   yet, opening a file does not check them, and files of the read-only image cannot store one.
+  Opens of the same file respect each other's share mode, and a file that is deleted while others
+  have it open stays until the last of them closes it (at once with POSIX semantics). What a mapped
+  view forbids is not checked yet.
   Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
   and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
   resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount

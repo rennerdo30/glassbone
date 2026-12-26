@@ -9,6 +9,7 @@
  * and feeds real kernel `File` handles directly into `nt_section.c` for
  * file-backed sections.
  */
+#include <linux/hashtable.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
@@ -249,6 +250,9 @@ struct gb_file {
 	u32 vol_disk_num;
 	u32 vol_part_num;
 	bool delete_on_close;
+	bool delete_posix;                /* its name goes with this handle, whoever has it open */
+	struct gb_share *share;           /* with the others that have the file open */
+	u8 share_access, share_mode;      /* GB_SHARE_* */
 	bool sync_io;
 	u8 dev_kind;                      /* GB_FILE_DEV_* for kernel-builtin devices */
 	u8 completion_modes;              /* FileIoCompletionNotificationInformation flags */
@@ -2344,6 +2348,201 @@ static void gb_file_free_dir_cache(struct gb_file *f)
 	f->dir_pattern = NULL;
 }
 
+/* ---- Share modes ---- */
+
+/*
+ * One record for each file or folder that somebody has open: who reads, writes and deletes, and what
+ * they let others do (the rule of IoCheckShareAccess; samples/file_services checks it like Windows
+ * 11 does, pair by pair). It also holds a deletion back until the last open is gone.
+ */
+#define GB_SHARE_READ      1U /* the bits of FILE_SHARE_*, for the access as well */
+#define GB_SHARE_WRITE     2U
+#define GB_SHARE_DELETE    4U
+#define GB_SHARE_ALL       7U
+#define GB_SHARE_HASH_BITS 10
+
+#define GB_ACCESS_READS    0xA0000021U /* GENERIC_READ, GENERIC_EXECUTE, READ_DATA, EXECUTE */
+#define GB_ACCESS_WRITES   0x40000006U /* GENERIC_WRITE, WRITE_DATA, APPEND_DATA */
+#define GB_ACCESS_DELETES  0x00010000U
+#define GB_ACCESS_ALL      0x10000000U
+#define GB_ACCESS_MAXIMUM  0x02000000U
+
+struct gb_share {
+	struct hlist_node node;
+	const struct inode *inode; /* held by the open files */
+	u32 files;                 /* all opens */
+	u32 opens;                 /* those that read, write or delete */
+	u32 readers, writers, deleters;
+	u32 share_read, share_write, share_delete;
+	char *doomed;              /* its path: goes with the last open */
+};
+
+static DEFINE_MUTEX(gb_share_lock);
+static DEFINE_HASHTABLE(gb_shares, GB_SHARE_HASH_BITS);
+
+static struct gb_share *gb_share_find(const struct inode *inode)
+{
+	struct gb_share *s;
+
+	hash_for_each_possible(gb_shares, s, node, (unsigned long)inode)
+		if (s->inode == inode)
+			return s;
+	return NULL;
+}
+
+static u8 gb_share_access(ACCESS_MASK desired, bool in_image)
+{
+	u8 want = 0;
+
+	if (desired & GB_ACCESS_ALL)
+		return GB_SHARE_ALL;
+	if (desired & GB_ACCESS_MAXIMUM) /* nobody may change the files of the Windows image */
+		want = in_image ? GB_SHARE_READ : GB_SHARE_ALL;
+	if (desired & GB_ACCESS_READS)
+		want |= GB_SHARE_READ;
+	if (desired & GB_ACCESS_WRITES)
+		want |= GB_SHARE_WRITE;
+	if (desired & GB_ACCESS_DELETES)
+		want |= GB_SHARE_DELETE;
+	return want;
+}
+
+static NTSTATUS gb_share_check_locked(const struct gb_share *s, u8 want, u8 mode)
+{
+	if (!s)
+		return STATUS_SUCCESS;
+	if (s->doomed)
+		return STATUS_DELETE_PENDING;
+	if (!want || !s->opens)
+		return STATUS_SUCCESS;
+	if (((want & GB_SHARE_READ) && s->share_read < s->opens) ||
+	    ((want & GB_SHARE_WRITE) && s->share_write < s->opens) ||
+	    ((want & GB_SHARE_DELETE) && s->share_delete < s->opens) ||
+	    (s->readers && !(mode & GB_SHARE_READ)) || (s->writers && !(mode & GB_SHARE_WRITE)) ||
+	    (s->deleters && !(mode & GB_SHARE_DELETE)))
+		return STATUS_SHARING_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_share_check(const struct inode *inode, u8 want, u8 mode)
+{
+	NTSTATUS st;
+
+	mutex_lock(&gb_share_lock);
+	st = gb_share_check_locked(gb_share_find(inode), want, mode);
+	mutex_unlock(&gb_share_lock);
+	return st;
+}
+
+static void gb_share_count(struct gb_share *s, u8 want, u8 mode, int by)
+{
+	s->files += by;
+	if (!want)
+		return;
+	s->opens += by;
+	s->readers += want & GB_SHARE_READ ? by : 0;
+	s->writers += want & GB_SHARE_WRITE ? by : 0;
+	s->deleters += want & GB_SHARE_DELETE ? by : 0;
+	s->share_read += mode & GB_SHARE_READ ? by : 0;
+	s->share_write += mode & GB_SHARE_WRITE ? by : 0;
+	s->share_delete += mode & GB_SHARE_DELETE ? by : 0;
+}
+
+/* Counts an open file, when the others allow it. */
+static NTSTATUS gb_share_join(struct gb_file *f, u8 want, u8 mode, bool check)
+{
+	struct inode *inode = file_inode(f->filp);
+	struct gb_share *fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	struct gb_share *s;
+	NTSTATUS st;
+
+	if (!fresh)
+		return STATUS_NO_MEMORY;
+	mutex_lock(&gb_share_lock);
+	s = gb_share_find(inode);
+	st = check ? gb_share_check_locked(s, want, mode) : STATUS_SUCCESS;
+	if (!st) {
+		if (!s) {
+			s = fresh;
+			fresh = NULL;
+			s->inode = inode;
+			hash_add(gb_shares, &s->node, (unsigned long)inode);
+		}
+		gb_share_count(s, want, mode, 1);
+		f->share = s;
+		f->share_access = want;
+		f->share_mode = mode;
+	}
+	mutex_unlock(&gb_share_lock);
+	kfree(fresh);
+	return st;
+}
+
+/* The last handle is closed. Returns the path of the file when it goes now, for the caller to free. */
+static char *gb_share_leave(struct gb_file *f, bool doom)
+{
+	struct gb_share *s = f->share;
+	char *doomed = NULL;
+
+	if (!s)
+		return NULL;
+	mutex_lock(&gb_share_lock);
+	f->share = NULL;
+	gb_share_count(s, f->share_access, f->share_mode, -1);
+	if (doom && !s->doomed)
+		s->doomed = kstrdup(f->linux_path, GFP_KERNEL);
+	if (!s->files) {
+		hash_del(&s->node);
+		doomed = s->doomed;
+		kfree(s);
+	}
+	mutex_unlock(&gb_share_lock);
+	return doomed;
+}
+
+/*
+ * FileDispositionInformation: from now on nobody opens it, or it stays after all. Files of the
+ * read-only Windows image stay in any case.
+ */
+static NTSTATUS gb_share_doom(struct gb_file *f, bool doom)
+{
+	const bool can = f->linux_path && !gb_file_in_image(f->linux_path);
+	char *path = doom && can ? kstrdup(f->linux_path, GFP_KERNEL) : NULL;
+
+	if (doom && can && !path)
+		return STATUS_NO_MEMORY;
+	mutex_lock(&gb_share_lock);
+	if (f->share)
+		swap(f->share->doomed, path);
+	mutex_unlock(&gb_share_lock);
+	kfree(path);
+	return STATUS_SUCCESS;
+}
+
+static bool gb_share_is_doomed(const struct gb_file *f)
+{
+	bool doomed;
+
+	mutex_lock(&gb_share_lock);
+	doomed = f->share && f->share->doomed;
+	mutex_unlock(&gb_share_lock);
+	return doomed;
+}
+
+/* The file's last handle is gone: it leaves the others alone, and its name may go with it. */
+static void gb_file_leave(struct gb_file *f)
+{
+	const bool remove = f->delete_on_close && !f->is_volume && f->linux_path;
+	const bool now = remove && (f->delete_posix || !f->share);
+	char *doomed = gb_share_leave(f, remove && !now);
+
+	if (now)
+		(void)gb_vfs_unlink_or_rmdir(f->linux_path);
+	if (doomed)
+		(void)gb_vfs_unlink_or_rmdir(doomed);
+	kfree(doomed);
+}
+
 static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 {
 	struct gb_file *f = obj;
@@ -2365,8 +2564,8 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 			f->audio = NULL;
 		}
 	}
-	if (handle_count <= 1 && f->delete_on_close && !f->is_volume && f->linux_path)
-		(void)gb_vfs_unlink_or_rmdir(f->linux_path);
+	if (handle_count <= 1)
+		gb_file_leave(f);
 	if (handle_count <= 1 && f->delete_on_close &&
 	    f->dev_kind == GB_FILE_DEV_NPFS_DIR && f->nt_name)
 		gb_npfs_dir_remove_nt(f->nt_name);
@@ -2381,6 +2580,7 @@ static void gb_file_delete(PVOID obj)
 		gb_host_release_request(&f->driver_pin);
 	}
 	gb_file_free_dir_cache(f);
+	kfree(gb_share_leave(f, false)); /* it never got a handle */
 	gb_afd_free(f->afd);
 	gb_cmnotify_free(f->cmnotify);
 	if (f->dev_kind == GB_FILE_DEV_DEVQUERY)
@@ -2970,7 +3170,7 @@ static NTSTATUS gb_reparse_get(struct gb_file *f, u64 out, u32 out_len, u64 *inf
 
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
-				    ACCESS_MASK desired_access, ULONG create_disp,
+				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
 				    ULONG create_opts, u64 ea, u32 ea_len,
 				    const u8 *raw_bytes, size_t raw_len,
 				    HANDLE *out_handle, u64 *out_info)
@@ -2988,7 +3188,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 	PVOID obj = NULL;
 	struct gb_file *f;
 	HANDLE h = NULL;
-	NTSTATUS st;
+	NTSTATUS st, share_st = STATUS_SUCCESS;
 
 	raw_linux = kmalloc(PATH_MAX, GFP_KERNEL);
 	resolved = kmalloc(PATH_MAX, GFP_KERNEL);
@@ -3333,6 +3533,13 @@ device_fail:
 			is_dir = d_is_dir(existing_path.dentry);
 			if (!(create_opts & GB_FILE_OPEN_REPARSE_POINT))
 				tag = gb_reparse_tag_at(resolved, &existing_path);
+			/* Replacing the content counts as writing, replacing the file as deleting. */
+			share_st = gb_share_check(d_inode(existing_path.dentry),
+				gb_share_access(desired_access, gb_file_in_image(resolved)) |
+				(create_disp == GB_FILE_SUPERSEDE ? GB_SHARE_DELETE :
+				 create_disp == GB_FILE_OVERWRITE ||
+				 create_disp == GB_FILE_OVERWRITE_IF ? GB_SHARE_WRITE : 0U),
+				(u8)share_mode);
 			path_put(&existing_path);
 			if (tag) {
 				if (out_info)
@@ -3360,6 +3567,10 @@ device_fail:
 		}
 		if (existed && create_disp == GB_FILE_CREATE) {
 			st = STATUS_OBJECT_NAME_COLLISION;
+			goto out_free;
+		}
+		if (share_st) {
+			st = share_st;
 			goto out_free;
 		}
 		if (!existed) {
@@ -3393,6 +3604,11 @@ device_fail:
 	} else {
 		int oflags = O_RDONLY;
 
+		if (share_st) {
+			st = create_disp == GB_FILE_CREATE && share_st != STATUS_DELETE_PENDING ?
+			     STATUS_OBJECT_NAME_COLLISION : share_st;
+			goto out_free;
+		}
 		switch (create_disp) {
 		case GB_FILE_SUPERSEDE:
 		case GB_FILE_OVERWRITE_IF:
@@ -3547,6 +3763,16 @@ open_have_filp:
 	f->fo.delete_pending = f->delete_on_close ? 1 : 0;
 	f->sync_io = (create_opts & (GB_FILE_SYNCHRONOUS_IO_ALERT |
 				     GB_FILE_SYNCHRONOUS_IO_NONALT)) != 0;
+	if (!is_volume && f->linux_path) {
+		st = gb_share_join(f, gb_share_access(desired_access,
+						      gb_file_in_image(f->linux_path)),
+				   (u8)share_mode, true);
+		if (!NT_SUCCESS(st)) {
+			f->delete_on_close = false; /* somebody else was faster: it is theirs */
+			gb_ob_dereference(obj);
+			goto out_free;
+		}
+	}
 
 	st = gb_ob_create_handle(obj, f->granted_access,
 				 oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), &h);
@@ -3677,7 +3903,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		si.AllocationSize.QuadPart = (LONGLONG)alloc_sz;
 		si.EndOfFile.QuadPart = (LONGLONG)fsz;
 		si.NumberOfLinks = inode->i_nlink ? inode->i_nlink : 1;
-		si.DeletePending = f->delete_on_close ? 1 : 0;
+		si.DeletePending = f->delete_on_close || gb_share_is_doomed(f);
 		si.Directory = f->is_dir ? 1 : 0;
 		memcpy(buf, &si, sizeof(si));
 		*out_written = sizeof(si);
@@ -3776,7 +4002,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		si.AllocationSize.QuadPart = (LONGLONG)alloc_sz;
 		si.EndOfFile.QuadPart = (LONGLONG)fsz;
 		si.NumberOfLinks = inode->i_nlink ? inode->i_nlink : 1;
-		si.DeletePending = f->delete_on_close ? 1 : 0;
+		si.DeletePending = f->delete_on_close || gb_share_is_doomed(f);
 		si.Directory = f->is_dir ? 1 : 0;
 
 		memcpy(buf + 0, &bi, sizeof(bi));          /* 0..40 */
@@ -3968,8 +4194,15 @@ static bool gb_file_reopen_overlay_rw(struct gb_file *f)
 	}
 	old_pos = f->filp->f_pos;
 	new_filp->f_pos = old_pos;
-	filp_close(f->filp, NULL);
-	f->filp = new_filp;
+	{
+		const bool shared = f->share;
+
+		kfree(gb_share_leave(f, false));
+		filp_close(f->filp, NULL);
+		f->filp = new_filp;
+		if (shared)
+			gb_share_join(f, f->share_access, f->share_mode, false);
+	}
 	f->fo.write_access = 1;
 	gb_file_update_names(f, ov_path, NULL);
 	kfree(ov_path);
@@ -4183,18 +4416,24 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, u32 info_class, const u8
 	case 13: /* FileDispositionInformation */
 		if (len < 1)
 			return STATUS_INFO_LENGTH_MISMATCH;
+		if (buf[0] && f->is_dir && f->linux_path && gb_dir_has_entries(f->linux_path))
+			return GB_STATUS_DIRECTORY_NOT_EMPTY;
 		f->delete_on_close = (buf[0] != 0);
+		f->delete_posix = false;
 		f->fo.delete_pending = f->delete_on_close ? 1 : 0;
-		return STATUS_SUCCESS;
+		return gb_share_doom(f, f->delete_on_close);
 	case 64: { /* FileDispositionInformationEx */
 		u32 flags;
 
 		if (len < 4)
 			return STATUS_INFO_LENGTH_MISMATCH;
 		memcpy(&flags, buf, 4);
+		if ((flags & 1U) && f->is_dir && f->linux_path && gb_dir_has_entries(f->linux_path))
+			return GB_STATUS_DIRECTORY_NOT_EMPTY;
 		f->delete_on_close = (flags & 1U) != 0;
+		f->delete_posix = (flags & 3U) == 3U; /* FILE_DISPOSITION_POSIX_SEMANTICS */
 		f->fo.delete_pending = f->delete_on_close ? 1 : 0;
-		return STATUS_SUCCESS;
+		return gb_share_doom(f, f->delete_on_close && !f->delete_posix);
 	}
 	case 14: { /* FilePositionInformation */
 		s64 pos;
@@ -4548,7 +4787,7 @@ static size_t gb_dir_pack_entry(u8 *dst, size_t cap, u32 info_class, const struc
 
 NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 			       POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-			       ULONG create_disp, ULONG create_opts)
+			       ULONG share_mode, ULONG create_disp, ULONG create_opts)
 {
 	char nt_path[GLASSBONE_MAX_WIN_PATH];
 	HANDLE h = NULL;
@@ -4571,7 +4810,7 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 
 	st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
 				 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
-				 desired_access, create_disp, create_opts, 0, 0,
+				 desired_access, share_mode, create_disp, create_opts, 0, 0,
 				 (const u8 *)obj_attr->ObjectName->Buffer,
 				 obj_attr->ObjectName->Length, &h, &info);
 	if (iosb) {
@@ -4875,7 +5114,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 				      &raw_bytes, &raw_len))
 		return STATUS_ACCESS_VIOLATION;
 
-	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired,
+	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired, (ULONG)a[is_create ? 6 : 4],
 				 create_disp, create_opts, is_create ? a[9] : 0,
 				 is_create ? (u32)a[10] : 0, raw_bytes, raw_len, &h, &info);
 	kfree(raw_bytes);

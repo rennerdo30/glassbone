@@ -7294,6 +7294,7 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 	struct file *filp;
 	HANDLE h;
 	int open_flags = O_RDWR;
+	NTSTATUS st;
 
 	(void)alloc_size;
 	(void)ea_buf;
@@ -7303,9 +7304,10 @@ static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
 		return STATUS_INVALID_PARAMETER;
 	*file_handle = NULL;
 
-	if (gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb,
-				  create_disp, create_opts) == STATUS_SUCCESS)
-		return STATUS_SUCCESS;
+	st = gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb, share_access,
+				   create_disp, create_opts);
+	if (st == STATUS_SUCCESS || st == STATUS_SHARING_VIOLATION || st == STATUS_DELETE_PENDING)
+		return st;
 
 	if (gb_utf16_to_ascii(obj_attr->ObjectName, nt_path, sizeof(nt_path)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;

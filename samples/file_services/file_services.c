@@ -1222,6 +1222,182 @@ static void test_reparse_points(const char *dir)
 	}
 }
 
+#define SHARING_VIOLATION 0xC0000043U
+#define DELETE_PENDING    0xC0000056U
+#define ACCESS_READ       0x1U
+#define ACCESS_WRITE      0x2U
+#define ACCESS_APPEND     0x4U
+#define ACCESS_EXECUTE    0x20U
+#define ACCESS_ATTRIBUTES 0x80U
+#define ACCESS_DELETE     0x10000U
+#define ACCESS_MAXIMUM    0x02000000U
+
+static uint32_t open_shared(const char *path, uint32_t access, uint32_t share, uint32_t disposition, uint32_t options,
+			    uint64_t *h)
+{
+	static int32_t s_create = -1;
+	uint16_t wide[512];
+	struct ustr name;
+	struct obj_attr oa = { .length = sizeof(oa), .object_name = &name, .attributes = 0x40 };
+	struct iosb io = { 0 };
+	const uint64_t args[11] = { (uint64_t)(uintptr_t)h, access | 0x100000U, (uint64_t)(uintptr_t)&oa,
+				    (uint64_t)(uintptr_t)&io, 0, 0x80, share, disposition,
+				    options | FILE_SYNCHRONOUS_IO_NONALERT, 0, 0 };
+
+	if (s_create < 0)
+		s_create = svc_lookup("NtCreateFile");
+	*h = 0;
+	make_ustr(&name, wide, path);
+	return svc_call(s_create, args);
+}
+
+static void shut(uint64_t *h)
+{
+	if (*h)
+		close_handle(*h);
+	*h = 0;
+}
+
+/* The rule documented for IoCheckShareAccess. Windows 11 follows it for all of these pairs. */
+static int sharing_allows(uint32_t a1, uint32_t s1, uint32_t a2, uint32_t s2)
+{
+	const int r1 = !!(a1 & (ACCESS_READ | ACCESS_EXECUTE)), w1 = !!(a1 & (ACCESS_WRITE | ACCESS_APPEND)),
+		  d1 = !!(a1 & ACCESS_DELETE);
+	const int r2 = !!(a2 & (ACCESS_READ | ACCESS_EXECUTE)), w2 = !!(a2 & (ACCESS_WRITE | ACCESS_APPEND)),
+		  d2 = !!(a2 & ACCESS_DELETE);
+
+	if (!(r1 || w1 || d1) || !(r2 || w2 || d2))
+		return 1;
+	return !((r2 && !(s1 & 1)) || (w2 && !(s1 & 2)) || (d2 && !(s1 & 4)) || (r1 && !(s2 & 1)) || (w1 && !(s2 & 2)) ||
+		 (d1 && !(s2 & 4)));
+}
+
+static void share_pairs(const char *path, uint32_t options, const char *what)
+{
+	static const uint32_t kinds[] = { ACCESS_ATTRIBUTES, ACCESS_READ, ACCESS_WRITE, ACCESS_APPEND, ACCESS_EXECUTE,
+					  ACCESS_DELETE, ACCESS_READ | ACCESS_WRITE, ACCESS_READ | ACCESS_DELETE };
+	const size_t n = sizeof(kinds) / sizeof(kinds[0]);
+	uint32_t s1, s2, st, wanted, wrong = 0;
+	uint64_t a, b;
+	size_t i, j;
+
+	for (i = 0; i < n; i++)
+		for (s1 = 0; s1 < 8; s1++)
+			for (j = 0; j < n; j++)
+				for (s2 = 0; s2 < 8; s2++) {
+					st = open_shared(path, kinds[i], s1, FILE_OPEN, options, &a);
+					wanted = sharing_allows(kinds[i], s1, kinds[j], s2) ? 0 : SHARING_VIOLATION;
+					if (!st)
+						st = open_shared(path, kinds[j], s2, FILE_OPEN, options, &b);
+					if (st != wanted && wrong++ < 3)
+						printf("  %x share %x, then %x share %x: %08x\n", kinds[i], s1, kinds[j], s2, st);
+					shut(&b);
+					shut(&a);
+				}
+	check(!wrong, what);
+}
+
+static uint32_t delete_by(uint64_t h, uint32_t info_class, uint32_t flags)
+{
+	struct iosb io;
+	const uint64_t args[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&flags, info_class == 13 ? 1 : 4,
+				    info_class };
+
+	return svc_call(svc_lookup("NtSetInformationFile"), args);
+}
+
+/* A second open of a file, by what the first one reads and lets others do */
+static uint32_t second_open(const char *path, uint32_t first_share, uint32_t access, uint32_t disposition)
+{
+	uint64_t a, b;
+	uint32_t st = open_shared(path, ACCESS_READ, first_share, FILE_OPEN_IF, 0, &a);
+
+	if (!st)
+		st = open_shared(path, access, 7, disposition, 0, &b);
+	shut(&b);
+	shut(&a);
+	return st;
+}
+
+static void test_share_modes(const char *dir)
+{
+	char file[300], folder[300], inside[320];
+	uint64_t a, b, c;
+
+	snprintf(file, sizeof(file), "%s\\shared.txt", dir);
+	snprintf(folder, sizeof(folder), "%s\\shared", dir);
+	snprintf(inside, sizeof(inside), "%s\\inside.txt", folder);
+	check(!open_shared(file, ACCESS_WRITE, 7, FILE_CREATE, 0, &a), "a file to share");
+	shut(&a);
+	check(!open_shared(folder, ACCESS_READ, 7, FILE_CREATE, FILE_DIRECTORY_FILE, &a), "a folder to share");
+	shut(&a);
+	share_pairs(file, 0, "files are shared as on Windows, in all 4096 pairs");
+	share_pairs(folder, FILE_DIRECTORY_FILE, "and folders");
+
+	check(second_open(file, 7, ACCESS_READ, 4) == 0 && second_open(file, 1, ACCESS_READ, 4) == SHARING_VIOLATION &&
+	      second_open(file, 1, ACCESS_ATTRIBUTES, 4) == SHARING_VIOLATION, "overwriting counts as writing");
+	check(second_open(file, 5, ACCESS_READ, FILE_SUPERSEDE) == 0 &&
+	      second_open(file, 3, ACCESS_READ, FILE_SUPERSEDE) == SHARING_VIOLATION, "superseding counts as deleting");
+	check(second_open(file, 1, ACCESS_READ, FILE_OPEN_IF) == 0, "opening what is there does not");
+	check(second_open(file, 1, ACCESS_READ, FILE_CREATE) == STATUS_OBJECT_NAME_COLLISION, "creating it again fails as always");
+	check(second_open(file, 3, ACCESS_MAXIMUM, FILE_OPEN) == SHARING_VIOLATION &&
+	      second_open(file, 7, ACCESS_MAXIMUM, FILE_OPEN) == 0, "the maximum is all of it");
+
+	/* DeleteFile on a file that is open without FILE_SHARE_DELETE: the property system relies on it. */
+	open_shared(file, ACCESS_READ | ACCESS_WRITE, 3, FILE_OPEN, 0, &a);
+	check(open_shared(file, ACCESS_DELETE | ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == SHARING_VIOLATION,
+	      "an open file is not deleted");
+	shut(&a);
+	check(!open_shared(file, ACCESS_DELETE, 7, FILE_OPEN, 0, &b), "after it is closed it can be");
+	shut(&b);
+
+	/* A pending deletion */
+	open_shared(file, ACCESS_READ | ACCESS_DELETE, 7, FILE_OPEN, 0, &a);
+	open_shared(file, ACCESS_READ, 7, FILE_OPEN, 0, &c);
+	check(!delete_by(a, 13, 1), "delete it");
+	check(open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == DELETE_PENDING &&
+	      open_shared(file, ACCESS_READ, 7, FILE_CREATE, 0, &b) == DELETE_PENDING, "nobody else opens it any more");
+	check(!delete_by(a, 13, 0) && !open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b), "keep it after all");
+	shut(&b);
+	delete_by(a, 13, 1);
+	shut(&a);
+	check(open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == DELETE_PENDING, "it waits for the last one");
+	shut(&c);
+	check(open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == STATUS_OBJECT_NAME_NOT_FOUND, "and is gone then");
+
+	open_shared(file, ACCESS_WRITE, 7, FILE_CREATE, 0, &a);
+	shut(&a);
+	open_shared(file, ACCESS_READ | ACCESS_DELETE, 7, FILE_OPEN, 0, &a);
+	open_shared(file, ACCESS_READ, 7, FILE_OPEN, 0, &c);
+	check(!delete_by(a, 64, 3), "delete it at once (POSIX)");
+	shut(&a);
+	check(open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == STATUS_OBJECT_NAME_NOT_FOUND,
+	      "the name is free although somebody has the file open");
+	shut(&c);
+
+	/* FILE_DELETE_ON_CLOSE */
+	open_shared(file, ACCESS_WRITE, 7, FILE_CREATE, 0, &a);
+	open_shared(file, ACCESS_DELETE, 7, FILE_OPEN, FILE_DELETE_ON_CLOSE, &b);
+	check(b != 0, "open to delete on close");
+	shut(&b);
+	check(open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == DELETE_PENDING, "that waits for the last one too");
+	shut(&a);
+	check(open_shared(file, ACCESS_ATTRIBUTES, 7, FILE_OPEN, 0, &b) == STATUS_OBJECT_NAME_NOT_FOUND, "and then goes");
+
+	open_shared(inside, ACCESS_WRITE, 7, FILE_CREATE, 0, &a);
+	shut(&a);
+	open_shared(folder, ACCESS_DELETE, 7, FILE_OPEN, FILE_DIRECTORY_FILE, &a);
+	check(delete_by(a, 13, 1) == DIRECTORY_NOT_EMPTY && delete_by(a, 64, 3) == DIRECTORY_NOT_EMPTY,
+	      "a folder with something in it stays");
+	shut(&a);
+	open_shared(inside, ACCESS_DELETE, 7, FILE_OPEN, FILE_DELETE_ON_CLOSE, &a);
+	shut(&a);
+	open_shared(folder, ACCESS_DELETE, 7, FILE_OPEN, FILE_DIRECTORY_FILE, &a);
+	check(!delete_by(a, 13, 1), "an empty one can go");
+	shut(&a);
+	check(open_shared(folder, ACCESS_READ, 7, FILE_OPEN, 0, &b) == STATUS_OBJECT_NAME_NOT_FOUND, "and goes");
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -1633,6 +1809,7 @@ int main(void)
 	test_copy_file_chunk(dir_nt);
 	test_file_security(dir_nt);
 	test_reparse_points(dir_nt);
+	test_share_modes(dir_nt);
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);
