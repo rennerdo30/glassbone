@@ -18285,14 +18285,19 @@ static bool gb_pnp_pdo_matches_id_filter_locked(PDEVICE_OBJECT pdo, const WCHAR 
 NTSTATUS gb_pnp_query_device_ids_utf16(const char *filter, u32 flags_in,
 				       WCHAR **out_buf, size_t *out_bytes)
 {
+	/* The root of the device tree has no driver and so no device object, but it is listed. */
+	static const WCHAR root[] = u"HTREE\\ROOT\\0";
 	struct gb_pnp_prop_entry *e;
 	unsigned long flags;
 	size_t total_chars = 1;
 	WCHAR *buf, *dst;
 	size_t flen = filter ? strlen(filter) : 0;
+	bool with_root = !flen;
 
 	if (!out_buf || !out_bytes)
 		return STATUS_INVALID_PARAMETER;
+	if (with_root)
+		total_chars += ARRAY_SIZE(root);
 
 	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
 	list_for_each_entry(e, &gb_pnp_props, list) {
@@ -18318,6 +18323,10 @@ NTSTATUS gb_pnp_query_device_ids_utf16(const char *filter, u32 flags_in,
 		return STATUS_INSUFFICIENT_RESOURCES;
 
 	dst = buf;
+	if (with_root) {
+		memcpy(dst, root, sizeof(root));
+		dst += ARRAY_SIZE(root);
+	}
 	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
 	list_for_each_entry(e, &gb_pnp_props, list) {
 		const WCHAR *w;

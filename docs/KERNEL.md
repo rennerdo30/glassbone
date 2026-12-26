@@ -367,6 +367,13 @@ callout, `PsConvertToGuiThread` in Windows).
   `SharedSection`) on their specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
   all 7 running Windows 11 services run on it.
 
+- `\Device\DeviceApi\Dev\Query` (`nt_cmnotify.c`) answers `DevGetObjects`, `DevGetObjectProperties`
+  and `DevCreateObjectQuery*` of `cfgmgr32.dll`. A request is about all objects of a type, one object
+  or a list of objects. An object that exists is reported with every requested property, an empty one
+  if it does not have it; one that does not exist is left out, and `cfgmgr32` makes "not found" of
+  that. Requests always have 32-bit pointers, replies those of the program. `samples/device_query`
+  has the exchange as measured on Windows 11.
+
 - Program images are laid out once for all programs (`nt_image.c`): a sealed memory file per image
   file, with the sections where the section table wants them. A DLL that allows it is relocated in
   the layout, to an address from an area that is reserved for this in every program, and its header

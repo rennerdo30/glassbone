@@ -20,6 +20,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
 
@@ -29,6 +30,7 @@
 #include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
+#include "nt_ps.h"
 #include "nt_wnf.h"
 
 #define CM_REGISTER     0x00470800U
@@ -716,15 +718,17 @@ done:
  *
  * Clean-room Ring-0 implementation of the Windows DevQuery kernel device
  * protocol (public devquery.h / devquerydef.h / devpropdef.h + [MS-RPCE] 2.2.6
- * NDR64 Type Serialization v2):
- *   - 0x00470000 (METHOD_BUFFERED): create query from NDR64 serialized params;
- *     returns 16B { next_ioctl=0x00470007, next_buffer_size, reserved=0 }.
- *   - 0x00470007 (METHOD_NEITHER): drain packed NDR64 DEV_QUERY_RESULT_ACTION_DATA
- *     records (Add/Update/Remove + final DevQueryStateEnumCompleted) prefixed by
- *     16B reply header + 64B NDR64 Common Header.
+ * type serialization; the exchange itself was measured on Windows 11):
+ *   - 0x00470000 (METHOD_BUFFERED): create a query. The request has 32-bit pointers
+ *     and counts (NDR20, version 1) from 32-bit and 64-bit programs alike.
+ *   - 0x00470007 (METHOD_NEITHER): fetch DEV_QUERY_RESULT_ACTION_DATA records
+ *     (Add/Update/Remove + final DevQueryStateEnumCompleted).
  *   - 0x00470008 (METHOD_BUFFERED): wait for live UpdateResults notifications
  *     (pends with STATUS_PENDING until a PnP transition or close/cancel).
  *   - 0x0047000c (METHOD_BUFFERED): close/cancel query.
+ * Every reply starts with 16B { next_ioctl, next_buffer_size, reserved=0 }. Creating a
+ * query already returns the records when the buffer has room for them. A 64-bit program
+ * gets the records in NDR64, a 32-bit program in NDR20.
  * ============================================================================ */
 
 #define DQ_PATH                     "\\Device\\DeviceApi\\Dev\\Query"
@@ -738,6 +742,7 @@ done:
 #define DQ_OBJ_DEVICE               3U
 #define DQ_OBJ_DEVICE_IFACE_CLASS   4U
 #define DQ_OBJ_DEVICE_INSTALL_CLASS 7U
+#define DQ_MAX_OBJECT_TYPE          16U
 
 #define DQ_FLAG_UPDATE_RESULTS      0x00000001U
 #define DQ_FLAG_ALL_PROPERTIES      0x00000002U
@@ -749,6 +754,11 @@ done:
 
 #define DQ_STATE_ENUM_COMPLETED     1ULL
 #define DQ_STATE_CLOSED             3ULL
+
+/* What a query is about: every object of a type, one object or a list of objects */
+#define DQ_ABOUT_ALL                0U
+#define DQ_ABOUT_ID                 1U
+#define DQ_ABOUT_ID_LIST            2U
 
 #define DQ_OP_MODIFIER_NOT               0x00010000U
 #define DQ_OP_MODIFIER_IGNORE_CASE       0x00020000U
@@ -799,12 +809,13 @@ done:
 #define DQ_DEVPROP_TYPE_STRING_INDIRECT  0x00000019U
 #define DQ_DEVPROP_TYPE_STRING_LIST      0x00002012U
 
-#define DQ_MAX_REQ_PROPS            64U
-#define DQ_MAX_FILTERS              64U
+#define DQ_MAX_REQUEST              0x00010000U
+#define DQ_MAX_RECORD               0x00200000U
 #define DQ_MAX_SEEN_GUIDS           64U
+#define DQ_MAX_QUERY_GUIDS          256U
 #define DQ_MAX_PENDING_EVENTS       32U
 #define SWD_MAX_ID                  256U
-#define DQ_SUGGESTED_BUF_SZ         0x00010000U
+#define DQ_SUGGESTED_BUF_SZ         0x00001000U
 #define DQ_NDR_REF_ID               0x00020000ULL
 
 #ifndef STATUS_CANCELLED
@@ -843,6 +854,9 @@ static const u8 dq_ndr64_common_hdr[64] = {
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x00, 0x00, 0x00, 0x00
 };
+
+/* [MS-RPCE] 2.2.6.1 NDR20 Type Serialization v1 Common Header */
+static const u8 dq_ndr20_common_hdr[8] = { 0x01, 0x10, 0x08, 0x00, 0xcc, 0xcc, 0xcc, 0xcc };
 
 /* Standard public devpkey.h format GUIDs */
 /* DEVPKEY_DeviceInterface_* {026e516e-b814-414b-83cd-856d6fef4822} */
@@ -958,7 +972,7 @@ struct dq_filter {
 	u32 pid;
 	u32 type;
 	u32 val_len;
-	u8 val[256];
+	const u8 *val; /* in the request, which the query keeps */
 };
 
 struct dq_prop_val {
@@ -972,7 +986,7 @@ struct dq_prop_val {
 
 struct dq_record {
 	struct list_head node;
-	u32 len; /* 8-byte aligned payload size (excluding 16B NDR64 private header) */
+	u32 len; /* 8-byte aligned payload size, without the header in front of each record */
 	u8 data[];
 };
 
@@ -991,16 +1005,16 @@ struct gb_devquery {
 	bool closed;
 	bool update_results;
 	bool all_props;
-	u32 wire_fmt;
-	u32 param_count;
+	bool ndr20_reply; /* the program is a 32-bit one */
 	u32 object_type;
 	u32 last_scanned;
 	u32 last_matched;
-	char target_id[SWD_MAX_ID];
+	u8 *request;
+	char *ids; /* the objects asked for, each with a NUL, then an empty one; NULL: all */
 	u32 req_prop_count;
-	struct dq_prop_key req_props[DQ_MAX_REQ_PROPS];
+	struct dq_prop_key *req_props;
 	u32 filter_count;
-	struct dq_filter filters[DQ_MAX_FILTERS];
+	struct dq_filter *filters;
 	struct list_head records;
 	u32 queued_records;
 	u32 queued_bytes;
@@ -1025,11 +1039,26 @@ static bool dq_stopping;
 
 static void dq_free_records_locked(struct gb_devquery *dq);
 
+static void dq_forget_request(struct gb_devquery *dq)
+{
+	kvfree(dq->ids);
+	kvfree(dq->req_props);
+	kvfree(dq->filters);
+	kvfree(dq->request);
+	dq->ids = NULL;
+	dq->req_props = NULL;
+	dq->filters = NULL;
+	dq->request = NULL;
+	dq->req_prop_count = 0;
+	dq->filter_count = 0;
+}
+
 static void dq_put(struct gb_devquery *dq)
 {
 	if (!dq || !refcount_dec_and_test(&dq->refs))
 		return;
 	dq_free_records_locked(dq);
+	dq_forget_request(dq);
 	if (dq->wait_event) {
 		gb_ob_dereference(dq->wait_event);
 		dq->wait_event = NULL;
@@ -1159,31 +1188,149 @@ static void dq_free_records_locked(struct gb_devquery *dq)
 	dq->queued_bytes = 0;
 }
 
+/* The headers in front of all records and in front of each one */
+static u32 dq_reply_head(const struct gb_devquery *dq)
+{
+	return sizeof(struct dq_reply_hdr) + (dq->ndr20_reply ? sizeof(dq_ndr20_common_hdr) :
+								sizeof(dq_ndr64_common_hdr));
+}
+
+static u32 dq_record_head(const struct gb_devquery *dq)
+{
+	return dq->ndr20_reply ? 8U : 16U;
+}
+
+/* The room that Windows asks for: twice what waits, so that newer records fit as well. */
+static u32 dq_next_buffer_size(const struct gb_devquery *dq)
+{
+	return max_t(u32, DQ_SUGGESTED_BUF_SZ, dq_reply_head(dq) + 2U * dq->queued_bytes);
+}
+
 static bool dq_enqueue_record_locked(struct gb_devquery *dq, struct dq_record *rec)
 {
 	if (!rec)
 		return false;
 	list_add_tail(&rec->node, &dq->records);
 	dq->queued_records++;
-	dq->queued_bytes += 16U + rec->len;
+	dq->queued_bytes += dq_record_head(dq) + rec->len;
 	return true;
 }
 
-static struct dq_record *dq_build_state_record(u64 state)
+/* Writes the reply's NDR form. Without a buffer it only counts. */
+struct dq_writer {
+	u8 *buf;
+	size_t pos;
+	u32 refs;
+	bool ndr20;
+};
+
+static void dq_write(struct dq_writer *w, const void *p, size_t n, size_t align)
+{
+	w->pos = ALIGN(w->pos, align);
+	if (w->buf && n)
+		memcpy(w->buf + w->pos, p, n);
+	w->pos += n;
+}
+
+static void dq_write_u32(struct dq_writer *w, u32 v)
+{
+	dq_write(w, &v, sizeof(v), sizeof(v));
+}
+
+/* A count or a pointer */
+static void dq_write_size(struct dq_writer *w, u64 v)
+{
+	if (w->ndr20)
+		dq_write_u32(w, (u32)v);
+	else
+		dq_write(w, &v, sizeof(v), sizeof(v));
+}
+
+static void dq_write_ref(struct dq_writer *w, bool present)
+{
+	dq_write_size(w, present ? DQ_NDR_REF_ID + (w->ndr20 ? 4U * w->refs++ : 0U) : 0U);
+}
+
+/* The start of DEV_QUERY_RESULT_ACTION_DATA: the action, then the union with its tag */
+static void dq_write_action(struct dq_writer *w, u64 action)
+{
+	dq_write_ref(w, true);
+	dq_write_size(w, action);
+	dq_write_size(w, action);
+}
+
+static void dq_write_state(struct dq_writer *w, u64 state)
+{
+	dq_write_action(w, DQ_ACTION_STATE_CHANGE);
+	dq_write_size(w, state);
+}
+
+static void dq_write_object(struct dq_writer *w, u64 action, u32 obj_type, const char *obj_id,
+			    const struct dq_prop_val *props, u32 prop_count)
+{
+	size_t chars = strlen(obj_id) + 1U, i;
+
+	dq_write_action(w, action);
+	dq_write_size(w, obj_type);
+	dq_write_ref(w, true);
+	dq_write_size(w, prop_count);
+	dq_write_ref(w, prop_count);
+
+	dq_write_size(w, chars);
+	dq_write_size(w, 0);
+	dq_write_size(w, chars);
+	for (i = 0; i < chars; i++) {
+		WCHAR c = (u8)obj_id[i];
+
+		dq_write(w, &c, sizeof(c), sizeof(c));
+	}
+	if (!prop_count)
+		return;
+
+	dq_write_size(w, prop_count);
+	for (i = 0; i < prop_count; i++) {
+		dq_write(w, &props[i].fmtid, sizeof(GUID), w->ndr20 ? 4U : 8U);
+		dq_write_u32(w, props[i].pid);
+		dq_write_u32(w, props[i].store);
+		dq_write_ref(w, false); /* no language */
+		dq_write_u32(w, props[i].type);
+		dq_write_u32(w, props[i].len);
+		dq_write_ref(w, props[i].len && props[i].data);
+	}
+	for (i = 0; i < prop_count; i++) {
+		if (!props[i].len || !props[i].data)
+			continue;
+		dq_write_size(w, props[i].len);
+		dq_write(w, props[i].data, props[i].len, 1);
+	}
+}
+
+static struct dq_record *dq_alloc_record(size_t len)
 {
 	struct dq_record *rec;
-	u64 *q;
 
-	rec = kvzalloc(sizeof(*rec) + 32U, GFP_KERNEL);
+	len = ALIGN(len, 8U);
+	if (len > DQ_MAX_RECORD)
+		return NULL;
+	rec = kvzalloc(sizeof(*rec) + len, GFP_KERNEL);
 	if (!rec)
 		return NULL;
 	INIT_LIST_HEAD(&rec->node);
-	rec->len = 32U;
-	q = (u64 *)rec->data;
-	q[0] = DQ_NDR_REF_ID;
-	q[1] = DQ_ACTION_STATE_CHANGE;
-	q[2] = DQ_ACTION_STATE_CHANGE;
-	q[3] = state;
+	rec->len = (u32)len;
+	return rec;
+}
+
+static struct dq_record *dq_build_state_record(const struct gb_devquery *dq, u64 state)
+{
+	struct dq_writer w = { .ndr20 = dq->ndr20_reply };
+	struct dq_record *rec;
+
+	dq_write_state(&w, state);
+	rec = dq_alloc_record(w.pos);
+	if (!rec)
+		return NULL;
+	w = (struct dq_writer){ .buf = rec->data, .ndr20 = dq->ndr20_reply };
+	dq_write_state(&w, state);
 	return rec;
 }
 
@@ -1879,17 +2026,18 @@ static bool dq_eval_single_filter(const struct dq_filter *fl, bool is_iface,
 	return neg ? !res : res;
 }
 
-static bool dq_target_id_matches(const char *target_id, bool is_iface, const char *obj_id)
+static bool dq_asks_for_id(const struct gb_devquery *dq, bool is_iface, const char *obj_id)
 {
-	const char *a = target_id, *b = obj_id;
+	const char *id;
 
-	if (!a[0])
+	if (!dq->ids)
 		return true;
-	if (is_iface) {
-		a = swd_strip_link_prefix(a);
-		b = swd_strip_link_prefix(b);
-	}
-	return strcasecmp(a, b) == 0;
+	if (is_iface)
+		obj_id = swd_strip_link_prefix(obj_id);
+	for (id = dq->ids; *id; id += strlen(id) + 1U)
+		if (!strcasecmp(is_iface ? swd_strip_link_prefix(id) : id, obj_id))
+			return true;
+	return false;
 }
 
 static bool dq_eval_filters(const struct gb_devquery *dq, bool is_iface,
@@ -1903,7 +2051,7 @@ static bool dq_eval_filters(const struct gb_devquery *dq, bool is_iface,
 	int sp = 0;
 	u32 i;
 
-	if (!dq_target_id_matches(dq->target_id, is_iface, obj_id))
+	if (!dq_asks_for_id(dq, is_iface, obj_id))
 		return false;
 	if (dq->filter_count == 0)
 		return true;
@@ -1958,12 +2106,8 @@ static struct dq_record *dq_build_object_record(const struct gb_devquery *dq, u6
 	bool is_iface = (obj_type == DQ_OBJ_DEVICE_INTERFACE);
 	struct dq_prop_val *props = NULL;
 	u32 prop_count = 0, i;
-	size_t id_chars = strlen(obj_id);
-	size_t id_wchars_nul = id_chars + 1U;
-	size_t id_bytes_aligned = ALIGN(id_wchars_nul * sizeof(WCHAR), 8U);
-	size_t total_len, pos;
-	struct dq_record *rec = NULL;
-	u8 *p;
+	struct dq_writer w = { .ndr20 = dq->ndr20_reply };
+	struct dq_record *rec;
 
 	if (action != DQ_ACTION_REMOVE &&
 	    (obj_type == DQ_OBJ_DEVICE_INTERFACE || obj_type == DQ_OBJ_DEVICE ||
@@ -2128,65 +2272,13 @@ static struct dq_record *dq_build_object_record(const struct gb_devquery *dq, u6
 		}
 	}
 
-	total_len = 0x50U + id_bytes_aligned;
-	if (prop_count > 0) {
-		total_len += 8U + (size_t)prop_count * 48U;
-		for (i = 0; i < prop_count; i++) {
-			if (props[i].len > 0 && props[i].data)
-				total_len += 8U + ALIGN(props[i].len, 8U);
-		}
+	dq_write_object(&w, action, obj_type, obj_id, props, prop_count);
+	rec = dq_alloc_record(w.pos);
+	if (rec) {
+		w = (struct dq_writer){ .buf = rec->data, .ndr20 = dq->ndr20_reply };
+		dq_write_object(&w, action, obj_type, obj_id, props, prop_count);
 	}
 
-	if (total_len > (2U * 1024U * 1024U))
-		goto out_free_props;
-
-	rec = kvzalloc(sizeof(*rec) + total_len, GFP_KERNEL);
-	if (!rec)
-		goto out_free_props;
-	INIT_LIST_HEAD(&rec->node);
-	rec->len = (u32)total_len;
-	p = rec->data;
-
-	*(u64 *)(p + 0x00) = DQ_NDR_REF_ID;
-	*(u64 *)(p + 0x08) = action;
-	*(u64 *)(p + 0x10) = action;
-	*(u64 *)(p + 0x18) = (u64)obj_type;
-	*(u64 *)(p + 0x20) = DQ_NDR_REF_ID;
-	*(u64 *)(p + 0x28) = (u64)prop_count;
-	*(u64 *)(p + 0x30) = prop_count ? DQ_NDR_REF_ID : 0ULL;
-	*(u64 *)(p + 0x38) = (u64)id_wchars_nul;
-	*(u64 *)(p + 0x40) = 0ULL;
-	*(u64 *)(p + 0x48) = (u64)id_wchars_nul;
-	for (i = 0; i < id_chars; i++)
-		((WCHAR *)(p + 0x50))[i] = (u8)obj_id[i];
-	((WCHAR *)(p + 0x50))[id_chars] = 0;
-	pos = 0x50U + id_bytes_aligned;
-
-	if (prop_count > 0) {
-		*(u64 *)(p + pos) = (u64)prop_count;
-		pos += 8U;
-		for (i = 0; i < prop_count; i++) {
-			memcpy(p + pos + 0x00, &props[i].fmtid, 16);
-			*(u32 *)(p + pos + 0x10) = props[i].pid;
-			*(u32 *)(p + pos + 0x14) = props[i].store;
-			*(u64 *)(p + pos + 0x18) = 0ULL;
-			*(u32 *)(p + pos + 0x20) = props[i].type;
-			*(u32 *)(p + pos + 0x24) = props[i].len;
-			*(u64 *)(p + pos + 0x28) = (props[i].len && props[i].data) ?
-						   DQ_NDR_REF_ID : 0ULL;
-			pos += 48U;
-		}
-		for (i = 0; i < prop_count; i++) {
-			if (props[i].len > 0 && props[i].data) {
-				*(u64 *)(p + pos) = (u64)props[i].len;
-				pos += 8U;
-				memcpy(p + pos, props[i].data, props[i].len);
-				pos += ALIGN(props[i].len, 8U);
-			}
-		}
-	}
-
-out_free_props:
 	if (props) {
 		for (i = 0; i < prop_count; i++)
 			kfree(props[i].data);
@@ -2255,382 +2347,289 @@ static bool dq_skip_ndr20_string(const u8 *buf, size_t len, size_t *pos,
 	return true;
 }
 
-static NTSTATUS dq_parse_create_ndr20(struct gb_devquery *dq, const u8 *body, size_t body_len)
+/* Reads the request's NDR form. After the first field that is not there everything reads as zero. */
+struct dq_reader {
+	const u8 *buf;
+	size_t len;
+	size_t pos;
+	bool ndr64;
+	bool bad;
+};
+
+static const u8 *dq_read(struct dq_reader *r, size_t n, size_t align)
 {
-	u32 top_ref, obj_type, id_cnt, id_ptr, qflags;
-	u32 param_cnt, param_ptr, req_cnt, req_ptr, flt_cnt, flt_ptr;
-	size_t cur;
-	u32 i;
+	size_t at = ALIGN(r->pos, align);
 
-	if (body_len < 72U)
-		return STATUS_INVALID_PARAMETER;
-
-	top_ref = *(const u32 *)(body + 0U);
-	if (!top_ref)
-		return STATUS_INVALID_PARAMETER;
-
-	obj_type = *(const u32 *)(body + 20U);
-	id_cnt = *(const u32 *)(body + 24U);
-	id_ptr = *(const u32 *)(body + 28U);
-	qflags = *(const u32 *)(body + 36U);
-	param_cnt = *(const u32 *)(body + 40U);
-	param_ptr = *(const u32 *)(body + 44U);
-	req_cnt = *(const u32 *)(body + 48U);
-	req_ptr = *(const u32 *)(body + 52U);
-	flt_cnt = *(const u32 *)(body + 56U);
-	flt_ptr = *(const u32 *)(body + 60U);
-
-	if (obj_type == 0U || obj_type > 16U)
-		return STATUS_INVALID_PARAMETER;
-
-	dq->object_type = obj_type;
-	dq->update_results = !!(qflags & DQ_FLAG_UPDATE_RESULTS);
-	dq->all_props = !!(qflags & DQ_FLAG_ALL_PROPERTIES);
-	dq->param_count = param_cnt;
-	dq->target_id[0] = '\0';
-	dq->req_prop_count = 0;
-	dq->filter_count = 0;
-
-	cur = 72U;
-
-	/* 1. Optional ObjectId string / array at body+24/28 */
-	if (id_ptr) {
-		if (id_cnt > 0 && cur + 4U <= body_len) {
-			u32 arr_cnt = *(const u32 *)(body + cur);
-
-			cur += 4U;
-			if (arr_cnt <= 256U && cur + (size_t)arr_cnt * 4U <= body_len) {
-				const u32 *ptrs = (const u32 *)(body + cur);
-
-				cur += (size_t)arr_cnt * 4U;
-				for (i = 0; i < arr_cnt; i++) {
-					if (!ptrs[i])
-						continue;
-					if (!dq_skip_ndr20_string(body, body_len, &cur,
-								  i == 0 ? dq->target_id : NULL,
-								  sizeof(dq->target_id)))
-						break;
-				}
-			}
-		} else {
-			(void)dq_skip_ndr20_string(body, body_len, &cur,
-						   dq->target_id, sizeof(dq->target_id));
-		}
+	if (r->bad || at > r->len || n > r->len - at) {
+		r->bad = true;
+		return NULL;
 	}
+	r->pos = at + n;
+	return r->buf + at;
+}
 
-	/* 2. Optional DEV_QUERY_PARAMETER[] at body+40/44:
-	 *    DEVPROPKEY(20B) + Type(4B) + BufferSize(4B) + Buffer(4B ptr) = 32B in NDR20 */
-	cur = min_t(size_t, body_len, ALIGN(cur, (size_t)4U));
-	if (param_ptr && cur + 4U <= body_len) {
-		u32 arr_cnt = *(const u32 *)(body + cur);
-		size_t hdr_start;
+static u32 dq_read_u32(struct dq_reader *r)
+{
+	const u8 *p = dq_read(r, sizeof(u32), sizeof(u32));
 
-		cur += 4U;
-		if (arr_cnt <= 64U && cur + (size_t)arr_cnt * 32U <= body_len) {
-			hdr_start = cur;
-			cur += (size_t)arr_cnt * 32U;
-			for (i = 0; i < arr_cnt; i++) {
-				u32 bptr = *(const u32 *)(body + hdr_start + (size_t)i * 32U + 28U);
+	return p ? get_unaligned((const u32 *)p) : 0U;
+}
 
-				if (bptr && cur + 4U <= body_len) {
-					u32 blen = *(const u32 *)(body + cur);
-					size_t actual = (size_t)min_t(u32, blen, 65536U);
+/* A count or a pointer */
+static u64 dq_read_size(struct dq_reader *r)
+{
+	const u8 *p;
 
-					cur += 4U;
-					if (cur + actual <= body_len)
-						cur = min_t(size_t, body_len,
-							    ALIGN(cur + actual, (size_t)4U));
-				}
-			}
-		}
+	if (!r->ndr64)
+		return dq_read_u32(r);
+	p = dq_read(r, sizeof(u64), sizeof(u64));
+	return p ? get_unaligned((const u64 *)p) : 0U;
+}
+
+static size_t dq_pointer_align(const struct dq_reader *r)
+{
+	return r->ndr64 ? sizeof(u64) : sizeof(u32);
+}
+
+/* The elements behind a pointer: their number, then @each bytes for every one */
+static const u8 *dq_read_array(struct dq_reader *r, size_t each, u64 *count)
+{
+	*count = dq_read_size(r);
+	if (*count > r->len / each) {
+		r->bad = true;
+		*count = 0;
 	}
+	return dq_read(r, (size_t)*count * each, 1);
+}
 
-	/* 3. Optional DEVPROPCOMPKEY[] at body+48/52 (28B per entry in NDR20) */
-	cur = min_t(size_t, body_len, ALIGN(cur, (size_t)4U));
-	if (req_ptr && cur + 4U <= body_len) {
-		u32 arr_cnt = *(const u32 *)(body + cur);
-		size_t hdr_start;
+/* A string: the room for it, where it starts, its length with the NUL and the characters */
+static const u8 *dq_read_string(struct dq_reader *r, u64 *chars)
+{
+	u64 room = dq_read_size(r), start = dq_read_size(r);
 
-		cur += 4U;
-		if (arr_cnt <= 256U && cur + (size_t)arr_cnt * 28U <= body_len) {
-			hdr_start = cur;
-			cur += (size_t)arr_cnt * 28U;
-			for (i = 0; i < arr_cnt; i++) {
-				const u8 *ent = body + hdr_start + (size_t)i * 28U;
-				u32 loc_ptr = *(const u32 *)(ent + 24U);
-
-				if (dq->req_prop_count < DQ_MAX_REQ_PROPS) {
-					memcpy(&dq->req_props[dq->req_prop_count].fmtid, ent, 16);
-					dq->req_props[dq->req_prop_count].pid =
-						*(const u32 *)(ent + 16U);
-					dq->req_props[dq->req_prop_count].store =
-						*(const u32 *)(ent + 20U);
-					dq->req_prop_count++;
-				}
-				if (loc_ptr && !dq_skip_ndr20_string(body, body_len, &cur, NULL, 0))
-					break;
-			}
-		}
+	*chars = dq_read_size(r);
+	if (start || *chars > room || *chars > r->len / sizeof(WCHAR)) {
+		r->bad = true;
+		*chars = 0;
 	}
-	(void)req_cnt;
+	return dq_read(r, (size_t)*chars * sizeof(WCHAR), 1);
+}
 
-	/* 4. Optional DEVPROP_FILTER_EXPRESSION[] at body+56/60 (44B per entry in NDR20) */
-	cur = min_t(size_t, body_len, ALIGN(cur, (size_t)4U));
-	if (flt_ptr && cur + 4U <= body_len) {
-		u32 arr_cnt = *(const u32 *)(body + cur);
-		size_t hdr_start;
+/* DEVPROPCOMPKEY; the result says whether the name of a language follows later. */
+static bool dq_read_key(struct dq_reader *r, struct dq_prop_key *key)
+{
+	const u8 *fmtid = dq_read(r, sizeof(GUID), dq_pointer_align(r));
 
-		cur += 4U;
-		if (arr_cnt <= 256U && cur + (size_t)arr_cnt * 44U <= body_len) {
-			hdr_start = cur;
-			cur += (size_t)arr_cnt * 44U;
-			for (i = 0; i < arr_cnt; i++) {
-				const u8 *ent = body + hdr_start + (size_t)i * 44U;
-				u32 fop = *(const u32 *)(ent + 0U);
-				u32 loc_ptr = *(const u32 *)(ent + 28U);
-				u32 ftype = *(const u32 *)(ent + 32U);
-				u32 fsz = *(const u32 *)(ent + 36U);
-				u32 fptr = *(const u32 *)(ent + 40U);
-				struct dq_filter *fl = NULL;
+	if (fmtid)
+		memcpy(&key->fmtid, fmtid, sizeof(GUID));
+	key->pid = dq_read_u32(r);
+	key->store = dq_read_u32(r);
+	return dq_read_size(r) != 0;
+}
 
-				if (dq->filter_count < DQ_MAX_FILTERS) {
-					fl = &dq->filters[dq->filter_count++];
-					memset(fl, 0, sizeof(*fl));
-					fl->op = fop;
-					memcpy(&fl->fmtid, ent + 4U, 16);
-					fl->pid = *(const u32 *)(ent + 20U);
-					fl->type = ftype;
-				}
-				if (loc_ptr && !dq_skip_ndr20_string(body, body_len, &cur, NULL, 0))
-					break;
-				if (fptr && cur + 4U <= body_len) {
-					u32 blen = *(const u32 *)(body + cur);
-					size_t actual = (size_t)min_t(u32, blen, 65536U);
+/* Keep the names of the objects as a list that ends with an empty name. */
+static NTSTATUS dq_keep_ids(struct gb_devquery *dq, const u8 *chars, u64 count)
+{
+	size_t i;
 
-					cur += 4U;
-					if (cur + actual <= body_len) {
-						if (fl) {
-							u32 cp = min_t(u32, min_t(u32, (u32)actual, fsz),
-								       (u32)sizeof(fl->val));
-							memcpy(fl->val, body + cur, cp);
-							fl->val_len = cp;
-						}
-						cur = min_t(size_t, body_len,
-							    ALIGN(cur + actual, (size_t)4U));
-					}
-				}
-			}
-		}
+	dq->ids = kvzalloc((size_t)count + 2U, GFP_KERNEL);
+	if (!dq->ids)
+		return STATUS_NO_MEMORY;
+	for (i = 0; i < count; i++) {
+		WCHAR c = get_unaligned((const WCHAR *)(chars + i * sizeof(WCHAR)));
+
+		dq->ids[i] = c < 0x80U ? (char)c : '?';
 	}
-	(void)flt_cnt;
-
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS dq_parse_create_request(struct gb_devquery *dq, const u8 *buf, u32 in_len)
+static NTSTATUS dq_read_props(struct gb_devquery *dq, struct dq_reader *r)
 {
-	u16 hdr_len;
-	size_t body_off, body_len, cur;
-	const u8 *body;
-	u64 top_ref, id_ptr, param_ptr, req_ptr, flt_ptr;
-	u32 id_cnt, param_cnt, req_cnt, flt_cnt, obj_type, qflags;
-	u64 i;
+	size_t each = r->ndr64 ? 32U : 28U;
+	u64 count, chars, i;
+	unsigned long *named;
 
+	if (!dq_read_array(r, each, &count) || !count)
+		return STATUS_SUCCESS;
+	r->pos -= (size_t)count * each;
+	dq->req_props = kvcalloc(count, sizeof(*dq->req_props), GFP_KERNEL);
+	named = bitmap_zalloc(count, GFP_KERNEL);
+	if (!dq->req_props || !named) {
+		bitmap_free(named);
+		return STATUS_NO_MEMORY;
+	}
+	for (i = 0; i < count; i++)
+		if (dq_read_key(r, &dq->req_props[i]))
+			__set_bit(i, named);
+	for_each_set_bit(i, named, count)
+		dq_read_string(r, &chars);
+	bitmap_free(named);
+	dq->req_prop_count = (u32)count;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS dq_read_filters(struct gb_devquery *dq, struct dq_reader *r)
+{
+	size_t each = r->ndr64 ? 56U : 44U;
+	u64 count, chars, i;
+	struct {
+		bool named;
+		bool valued;
+	} *follows;
+
+	if (!dq_read_array(r, each, &count) || !count)
+		return STATUS_SUCCESS;
+	r->pos -= (size_t)count * each;
+	dq->filters = kvcalloc(count, sizeof(*dq->filters), GFP_KERNEL);
+	follows = kvcalloc(count, sizeof(*follows), GFP_KERNEL);
+	if (!dq->filters || !follows) {
+		kvfree(follows);
+		return STATUS_NO_MEMORY;
+	}
+	for (i = 0; i < count; i++) {
+		struct dq_filter *fl = &dq->filters[i];
+		struct dq_prop_key key = {};
+
+		fl->op = dq_read_u32(r);
+		follows[i].named = dq_read_key(r, &key);
+		fl->fmtid = key.fmtid;
+		fl->pid = key.pid;
+		fl->type = dq_read_u32(r);
+		fl->val_len = dq_read_u32(r);
+		follows[i].valued = dq_read_size(r) != 0;
+	}
+	for (i = 0; i < count; i++) {
+		struct dq_filter *fl = &dq->filters[i];
+		u64 bytes = 0;
+
+		if (follows[i].named)
+			dq_read_string(r, &chars);
+		if (follows[i].valued)
+			fl->val = dq_read_array(r, 1, &bytes);
+		fl->val_len = min_t(u64, fl->val_len, bytes);
+	}
+	kvfree(follows);
+	dq->filter_count = (u32)count;
+	return STATUS_SUCCESS;
+}
+
+/* DEV_QUERY_DATA of cfgmgr32: what is asked, then everything that its pointers name, in order */
+static NTSTATUS dq_read_request(struct gb_devquery *dq, struct dq_reader *r)
+{
+	bool ids, languages, props, filters;
+	NTSTATUS st = STATUS_SUCCESS;
+	const u8 *chars;
+	u32 about, flags;
+	u64 count;
+
+	if (!dq_read_size(r))
+		return STATUS_INVALID_PARAMETER;
+	dq_read(r, sizeof(GUID), dq_pointer_align(r)); /* the caller's activity id */
+	dq->object_type = dq_read_u32(r);
+	about = dq_read_u32(r);
+	if (dq_read_u32(r) != about) /* the tag of the union */
+		return STATUS_INVALID_PARAMETER;
+	dq_read(r, 0, dq_pointer_align(r));
+	switch (about) {
+	case DQ_ABOUT_ALL:
+		dq_read_u32(r);
+		ids = false;
+		break;
+	case DQ_ABOUT_ID:
+		ids = dq_read_size(r) != 0;
+		break;
+	case DQ_ABOUT_ID_LIST:
+		dq_read_u32(r);
+		ids = dq_read_size(r) != 0;
+		break;
+	default:
+		return STATUS_INVALID_PARAMETER;
+	}
+	if (about != DQ_ABOUT_ALL && !ids)
+		return STATUS_INVALID_PARAMETER;
+	flags = dq_read_u32(r);
+	dq_read_u32(r);
+	languages = dq_read_size(r) != 0;
+	dq_read_u32(r);
+	props = dq_read_size(r) != 0;
+	dq_read_u32(r);
+	filters = dq_read_size(r) != 0;
+	dq_read_u32(r);
+	dq_read_size(r); /* DEV_QUERY_PARAMETER[]: comes last, and nothing here depends on one */
+	if (r->bad || !dq->object_type || dq->object_type > DQ_MAX_OBJECT_TYPE)
+		return STATUS_INVALID_PARAMETER;
+	dq->update_results = !!(flags & DQ_FLAG_UPDATE_RESULTS);
+	dq->all_props = !!(flags & DQ_FLAG_ALL_PROPERTIES);
+
+	if (ids) {
+		chars = about == DQ_ABOUT_ID ? dq_read_string(r, &count) :
+					       dq_read_array(r, sizeof(WCHAR), &count);
+		if (!chars)
+			return STATUS_INVALID_PARAMETER;
+		st = dq_keep_ids(dq, chars, count);
+	}
+	if (NT_SUCCESS(st) && languages)
+		dq_read_array(r, sizeof(WCHAR), &count);
+	if (NT_SUCCESS(st) && props)
+		st = dq_read_props(dq, r);
+	if (NT_SUCCESS(st) && filters)
+		st = dq_read_filters(dq, r);
+	if (NT_SUCCESS(st) && r->bad)
+		st = STATUS_INVALID_PARAMETER;
+	return st;
+}
+
+/* The query keeps the request, because the filters point into it. */
+static NTSTATUS dq_parse_create_request(struct gb_devquery *dq, u8 *buf, u32 in_len)
+{
+	struct dq_reader r = {};
+	NTSTATUS st;
+	size_t body;
+
+	dq_forget_request(dq);
+	dq->request = buf;
 	if (in_len < 16U || buf[1] != 0x10U)
 		return STATUS_INVALID_PARAMETER;
-
-	hdr_len = *(const u16 *)(buf + 2U);
-
-	/* [MS-RPCE] 2.2.6.1 Type Serialization v1 (NDR20): 8B common + 8B private */
+	body = get_unaligned((const u16 *)(buf + 2U));
 	if (buf[0] == 1U) {
-		if (hdr_len < 8U || (u32)hdr_len + 8U + 72U > in_len)
+		/* [MS-RPCE] 2.2.6.1 Type Serialization v1: common and private header of 8 bytes each */
+		body += 8U;
+	} else if (buf[0] == 2U && body >= 0x38U && body <= in_len) {
+		/* 2.2.6.2 Type Serialization v2 names the transfer syntax */
+		r.ndr64 = !memcmp(buf + 0x18U, dq_ndr64_xfer_guid, sizeof(dq_ndr64_xfer_guid));
+		if (!r.ndr64 &&
+		    memcmp(buf + 0x18U, dq_ndr20_xfer_guid, sizeof(dq_ndr20_xfer_guid)))
 			return STATUS_INVALID_PARAMETER;
-		dq->wire_fmt = 1U;
-		body_off = (size_t)hdr_len + 8U;
-		return dq_parse_create_ndr20(dq, buf + body_off, (size_t)in_len - body_off);
-	}
-
-	/* [MS-RPCE] 2.2.6.2 Type Serialization v2 (NDR20 or NDR64 TransferSyntax @ +0x18) */
-	if (buf[0] != 2U || hdr_len < 0x38U || (u32)hdr_len + 8U > in_len)
+		body += r.ndr64 ? 16U : 8U;
+	} else {
 		return STATUS_INVALID_PARAMETER;
-
-	if (memcmp(buf + 0x18U, dq_ndr20_xfer_guid, sizeof(dq_ndr20_xfer_guid)) == 0) {
-		if ((u32)hdr_len + 8U + 72U > in_len)
-			return STATUS_INVALID_PARAMETER;
-		dq->wire_fmt = 2U;
-		body_off = (size_t)hdr_len + 8U;
-		return dq_parse_create_ndr20(dq, buf + body_off, (size_t)in_len - body_off);
 	}
-
-	if (memcmp(buf + 0x18U, dq_ndr64_xfer_guid, sizeof(dq_ndr64_xfer_guid)) != 0 ||
-	    (u32)hdr_len + 16U + 112U > in_len)
+	if (body < 16U || body > in_len)
 		return STATUS_INVALID_PARAMETER;
+	r.buf = buf + body;
+	r.len = in_len - body;
+	st = dq_read_request(dq, &r);
+	if (!NT_SUCCESS(st))
+		dq_forget_request(dq);
+	return st;
+}
 
-	dq->wire_fmt = 3U;
-	body_off = (size_t)hdr_len + 16U;
-	body = buf + body_off;
-	body_len = (size_t)in_len - body_off;
+/* {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} */
+static bool dq_parse_guid(const char *s, GUID *g)
+{
+	u32 d1;
+	u16 d2, d3;
+	u8 b[8];
+	int end = 0;
 
-	top_ref = *(const u64 *)(body + 0U);
-	if (!top_ref)
-		return STATUS_INVALID_PARAMETER;
-
-	obj_type = *(const u32 *)(body + 24U);
-	id_cnt = *(const u32 *)(body + 28U);
-	id_ptr = *(const u64 *)(body + 32U);
-	qflags = *(const u32 *)(body + 44U);
-	param_cnt = *(const u32 *)(body + 48U);
-	param_ptr = *(const u64 *)(body + 56U);
-	req_cnt = *(const u32 *)(body + 64U);
-	req_ptr = *(const u64 *)(body + 72U);
-	flt_cnt = *(const u32 *)(body + 80U);
-	flt_ptr = *(const u64 *)(body + 88U);
-
-	if (obj_type == 0U || obj_type > 16U)
-		return STATUS_INVALID_PARAMETER;
-
-	dq->object_type = obj_type;
-	dq->update_results = !!(qflags & DQ_FLAG_UPDATE_RESULTS);
-	dq->all_props = !!(qflags & DQ_FLAG_ALL_PROPERTIES);
-	dq->param_count = param_cnt;
-	dq->target_id[0] = '\0';
-	dq->req_prop_count = 0;
-	dq->filter_count = 0;
-
-	cur = 112U;
-
-	/* 1. Optional ObjectId string or string array at body+28/32 */
-	if (id_ptr) {
-		if (id_cnt > 0 && cur + 8U <= body_len) {
-			u64 arr_cnt = *(const u64 *)(body + cur);
-
-			cur += 8U;
-			if (arr_cnt <= 256ULL && cur + (size_t)arr_cnt * 8U <= body_len) {
-				const u64 *ptrs = (const u64 *)(body + cur);
-
-				cur += (size_t)arr_cnt * 8U;
-				for (i = 0; i < arr_cnt; i++) {
-					if (!ptrs[i])
-						continue;
-					if (!dq_skip_ndr64_string(body, body_len, &cur,
-								  i == 0 ? dq->target_id : NULL,
-								  sizeof(dq->target_id)))
-						break;
-				}
-			}
-		} else {
-			(void)dq_skip_ndr64_string(body, body_len, &cur,
-						   dq->target_id, sizeof(dq->target_id));
-		}
-	}
-
-	/* 2. Optional DEV_QUERY_PARAMETER[] at body+48/56:
-	 *    DEVPROPKEY(20B) + Type(4B) + BufferSize(4B) + pad(4B) + Buffer(8B ptr) = 40B in NDR64 */
-	cur = min_t(size_t, body_len, ALIGN(cur, (size_t)8U));
-	if (param_ptr && cur + 8U <= body_len) {
-		u64 arr_cnt = *(const u64 *)(body + cur);
-		size_t hdr_start;
-
-		cur += 8U;
-		if (arr_cnt <= 64ULL && cur + (size_t)arr_cnt * 40U <= body_len) {
-			hdr_start = cur;
-			cur += (size_t)arr_cnt * 40U;
-			for (i = 0; i < arr_cnt; i++) {
-				u64 bptr = *(const u64 *)(body + hdr_start + (size_t)i * 40U + 32U);
-
-				if (bptr && cur + 8U <= body_len) {
-					u64 blen = *(const u64 *)(body + cur);
-					size_t actual = (size_t)min_t(u64, blen, 65536ULL);
-
-					cur += 8U;
-					if (cur + actual <= body_len)
-						cur = min_t(size_t, body_len,
-							    ALIGN(cur + actual, (size_t)8U));
-				}
-			}
-		}
-	}
-
-	/* 3. Optional DEVPROPCOMPKEY[] (RequestedProperties) at body+64/72 */
-	cur = min_t(size_t, body_len, ALIGN(cur, (size_t)8U));
-	if (req_ptr && cur + 8U <= body_len) {
-		u64 arr_cnt = *(const u64 *)(body + cur);
-		size_t hdr_start;
-
-		cur += 8U;
-		if (arr_cnt <= 256ULL && cur + (size_t)arr_cnt * 32U <= body_len) {
-			hdr_start = cur;
-			cur += (size_t)arr_cnt * 32U;
-			for (i = 0; i < arr_cnt; i++) {
-				const u8 *ent = body + hdr_start + (size_t)i * 32U;
-				u64 loc_ptr = *(const u64 *)(ent + 24U);
-
-				if (dq->req_prop_count < DQ_MAX_REQ_PROPS) {
-					memcpy(&dq->req_props[dq->req_prop_count].fmtid, ent, 16);
-					dq->req_props[dq->req_prop_count].pid =
-						*(const u32 *)(ent + 16U);
-					dq->req_props[dq->req_prop_count].store =
-						*(const u32 *)(ent + 20U);
-					dq->req_prop_count++;
-				}
-				if (loc_ptr && !dq_skip_ndr64_string(body, body_len, &cur, NULL, 0))
-					break;
-			}
-		}
-	}
-	(void)req_cnt;
-
-	/* 4. Optional DEVPROP_FILTER_EXPRESSION[] at body+80/88 */
-	cur = min_t(size_t, body_len, ALIGN(cur, (size_t)8U));
-	if (flt_ptr && cur + 8U <= body_len) {
-		u64 arr_cnt = *(const u64 *)(body + cur);
-		size_t hdr_start;
-
-		cur += 8U;
-		if (arr_cnt <= 256ULL && cur + (size_t)arr_cnt * 56U <= body_len) {
-			hdr_start = cur;
-			cur += (size_t)arr_cnt * 56U;
-			for (i = 0; i < arr_cnt; i++) {
-				const u8 *ent = body + hdr_start + (size_t)i * 56U;
-				u32 fop = *(const u32 *)(ent + 0U);
-				u64 loc_ptr = *(const u64 *)(ent + 32U);
-				u32 ftype = *(const u32 *)(ent + 40U);
-				u32 fsz = *(const u32 *)(ent + 44U);
-				u64 fptr = *(const u64 *)(ent + 48U);
-				struct dq_filter *fl = NULL;
-
-				if (dq->filter_count < DQ_MAX_FILTERS) {
-					fl = &dq->filters[dq->filter_count++];
-					memset(fl, 0, sizeof(*fl));
-					fl->op = fop;
-					memcpy(&fl->fmtid, ent + 8U, 16);
-					fl->pid = *(const u32 *)(ent + 24U);
-					fl->type = ftype;
-				}
-				if (loc_ptr && !dq_skip_ndr64_string(body, body_len, &cur, NULL, 0))
-					break;
-				if (fptr && cur + 8U <= body_len) {
-					u64 blen = *(const u64 *)(body + cur);
-					size_t actual = (size_t)min_t(u64, blen, 65536ULL);
-
-					cur += 8U;
-					if (cur + actual <= body_len) {
-						if (fl) {
-							u32 cp = min_t(u32, min_t(u32, (u32)actual, fsz),
-								       (u32)sizeof(fl->val));
-							memcpy(fl->val, body + cur, cp);
-							fl->val_len = cp;
-						}
-						cur = min_t(size_t, body_len,
-							    ALIGN(cur + actual, (size_t)8U));
-					}
-				}
-			}
-		}
-	}
-	(void)flt_cnt;
-
-	return STATUS_SUCCESS;
+	if (sscanf(s, "{%8x-%4hx-%4hx-%2hhx%2hhx-%2hhx%2hhx%2hhx%2hhx%2hhx%2hhx}%n", &d1, &d2, &d3,
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &end) != 11 || end != 38)
+		return false;
+	g->Data1 = d1;
+	g->Data2 = d2;
+	g->Data3 = d3;
+	memcpy(g->Data4, b, sizeof(b));
+	return true;
 }
 
 static void dq_append_unique_guid(GUID *out, u32 cap, u32 *count, const GUID *g)
@@ -2650,6 +2649,21 @@ static void dq_collect_query_guids(const struct gb_devquery *dq, GUID *out, u32 
 {
 	u32 i, n = 0;
 	unsigned long flags;
+
+	/* The name of an interface ends with its class. */
+	if (dq->object_type == DQ_OBJ_DEVICE_INTERFACE && dq->ids) {
+		const char *id, *at;
+
+		for (id = dq->ids; *id; id += strlen(id) + 1U) {
+			GUID g;
+
+			at = strstr(id, "#{");
+			while (at && strstr(at + 1, "#{"))
+				at = strstr(at + 1, "#{");
+			if (at && dq_parse_guid(at + 1, &g))
+				dq_append_unique_guid(out, cap, &n, &g);
+		}
+	}
 
 	/* Include any ClassGuid mentioned in filters first, then all known + seen Ring-0 GUIDs.
 	 * dq_eval_filters() applies exact boolean filter logic so OR/NOT/compound filters never
@@ -2683,12 +2697,12 @@ static void dq_populate_initial_results(struct gb_devquery *dq)
 	u32 scanned = 0, matched = 0;
 
 	if (dq->object_type == DQ_OBJ_DEVICE_INTERFACE) {
-		GUID *guids = kmalloc_array(64, sizeof(GUID), GFP_KERNEL);
+		GUID *guids = kmalloc_array(DQ_MAX_QUERY_GUIDS, sizeof(GUID), GFP_KERNEL);
 		u32 nguids = 0, gi;
 
 		if (!guids)
 			goto finish;
-		dq_collect_query_guids(dq, guids, 64U, &nguids);
+		dq_collect_query_guids(dq, guids, DQ_MAX_QUERY_GUIDS, &nguids);
 		for (gi = 0; gi < nguids; gi++) {
 			const WCHAR *p, *end;
 
@@ -2780,12 +2794,12 @@ static void dq_populate_initial_results(struct gb_devquery *dq)
 				matched++;
 		}
 	} else if (dq->object_type == DQ_OBJ_DEVICE_IFACE_CLASS) {
-		GUID *guids = kmalloc_array(64, sizeof(GUID), GFP_KERNEL);
+		GUID *guids = kmalloc_array(DQ_MAX_QUERY_GUIDS, sizeof(GUID), GFP_KERNEL);
 		u32 nguids = 0, gi;
 
 		if (!guids)
 			goto finish;
-		dq_collect_query_guids(dq, guids, 64U, &nguids);
+		dq_collect_query_guids(dq, guids, DQ_MAX_QUERY_GUIDS, &nguids);
 		for (gi = 0; gi < nguids; gi++) {
 			char gstr[64];
 			const GUID *g = &guids[gi];
@@ -2812,18 +2826,18 @@ finish:
 	dq->last_scanned = scanned;
 	dq->last_matched = matched;
 	/* Always terminate initial enumeration with DevQueryStateEnumCompleted (1) */
-	dq_enqueue_record_locked(dq, dq_build_state_record(DQ_STATE_ENUM_COMPLETED));
+	dq_enqueue_record_locked(dq, dq_build_state_record(dq, DQ_STATE_ENUM_COMPLETED));
 }
 
 static void dq_trace_log_create(const struct gb_devquery *dq)
 {
 	u32 i, lim = min_t(u32, dq->filter_count, 12U);
 
-	pr_info("glassbone[devquery]: CREATE fmt=%u type=%u update=%d all=%d params=%u req_props=%u filters=%u scanned=%u matched=%u queued=%u bytes=%u target='%s'\n",
-		dq->wire_fmt, dq->object_type, dq->update_results, dq->all_props,
-		dq->param_count, dq->req_prop_count, dq->filter_count,
+	pr_info("glassbone[devquery]: CREATE type=%u update=%d all=%d 32-bit=%d req_props=%u filters=%u scanned=%u matched=%u queued=%u bytes=%u target='%s'\n",
+		dq->object_type, dq->update_results, dq->all_props, dq->ndr20_reply,
+		dq->req_prop_count, dq->filter_count,
 		dq->last_scanned, dq->last_matched,
-		dq->queued_records, dq->queued_bytes, dq->target_id);
+		dq->queued_records, dq->queued_bytes, dq->ids ? dq->ids : "");
 
 	for (i = 0; i < lim; i++) {
 		const struct dq_filter *fl = &dq->filters[i];
@@ -2896,8 +2910,7 @@ static void dq_live_dispatch(struct work_struct *work)
 				if (dq_enqueue_record_locked(dq, rec) && dq->wait_pending)
 					dq_complete_pended_wait_locked(
 						dq, STATUS_SUCCESS, DQ_IOCTL_GET_RESULT,
-						max_t(u32, DQ_SUGGESTED_BUF_SZ,
-						      80U + dq->queued_bytes));
+						dq_next_buffer_size(dq));
 			}
 			mutex_unlock(&dq->lock);
 			dq_put(dq);
@@ -3038,6 +3051,89 @@ static void gb_devquery_exit(void)
 	}
 }
 
+static bool dq_caller_is_32bit(void)
+{
+	PEPROCESS process = gb_ps_current_process();
+
+	return process &&
+	       READ_ONCE(*(u64 *)gb_ps_field(process, gb_ps_layout.eprocess_wow64_process));
+}
+
+/*
+ * Hand out as many of the waiting records as fit. The header says what to ask next, and with how
+ * much room; without room for the first record it comes alone.
+ */
+static NTSTATUS dq_send_records_locked(struct gb_devquery *dq, u64 out_ptr, u32 out_len, u64 *info)
+{
+	u32 head = dq_reply_head(dq), each = dq_record_head(dq), sent = 0, left = 0, i;
+	struct dq_reply_hdr reply = {};
+	struct dq_record *rec, *tmp;
+	size_t size = head, pos;
+	u8 *out;
+
+	if (out_len < sizeof(reply))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (!out_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	list_for_each_entry(rec, &dq->records, node) {
+		if (size + each + rec->len > out_len)
+			break;
+		size += each + rec->len;
+		left += each + rec->len;
+		sent++;
+	}
+	if (!sent)
+		size = sizeof(reply);
+	out = kvzalloc(size, GFP_KERNEL);
+	if (!out)
+		return STATUS_NO_MEMORY;
+	if (sent) {
+		if (dq->ndr20_reply)
+			memcpy(out + sizeof(reply), dq_ndr20_common_hdr, sizeof(dq_ndr20_common_hdr));
+		else
+			memcpy(out + sizeof(reply), dq_ndr64_common_hdr, sizeof(dq_ndr64_common_hdr));
+	}
+	pos = head;
+	i = 0;
+	list_for_each_entry(rec, &dq->records, node) {
+		if (i++ == sent)
+			break;
+		memcpy(out + pos, &rec->len, sizeof(rec->len));
+		memcpy(out + pos + each, rec->data, rec->len);
+		pos += each + rec->len;
+	}
+
+	if (dq->queued_records > sent) {
+		reply.next_ioctl = DQ_IOCTL_GET_RESULT;
+		reply.next_buffer_size = max_t(u32, DQ_SUGGESTED_BUF_SZ,
+					       head + 2U * (dq->queued_bytes - left));
+	} else if (dq->update_results) {
+		reply.next_ioctl = DQ_IOCTL_WAIT;
+		reply.next_buffer_size = sizeof(reply);
+	}
+	memcpy(out, &reply, sizeof(reply));
+	if (copy_to_user(u64_to_user_ptr(out_ptr), out, size)) {
+		kvfree(out);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	kvfree(out);
+
+	i = 0;
+	list_for_each_entry_safe(rec, tmp, &dq->records, node) {
+		if (i++ == sent)
+			break;
+		list_del(&rec->node);
+		dq->queued_records--;
+		dq->queued_bytes -= each + rec->len;
+		kvfree(rec);
+	}
+	*info = size;
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[devquery]: sent=%u bytes=%zu rem=%u next=0x%x\n",
+				    sent, size, dq->queued_records, reply.next_ioctl);
+	return STATUS_SUCCESS;
+}
+
 NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 in_len,
 			   u64 out_ptr, u32 out_len, HANDLE ev_h, u64 apc_ctx,
 			   u64 iosb_ptr)
@@ -3063,14 +3159,13 @@ NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 in_len,
 
 	switch (ioctl) {
 	case DQ_IOCTL_CREATE: {
-		struct dq_reply_hdr reply = {};
 		u8 *kin;
 
-		if (out_len < sizeof(reply)) {
+		if (out_len < sizeof(struct dq_reply_hdr)) {
 			st = STATUS_BUFFER_TOO_SMALL;
 			break;
 		}
-		if (!out_ptr || !in_ptr || in_len < 16U || in_len > 65536U) {
+		if (!out_ptr || !in_ptr || in_len < 16U || in_len > DQ_MAX_REQUEST) {
 			st = STATUS_INVALID_PARAMETER;
 			break;
 		}
@@ -3086,119 +3181,24 @@ NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 in_len,
 		}
 		err_head_len = min_t(u32, in_len, (u32)sizeof(err_head));
 		memcpy(err_head, kin, err_head_len);
+		dq->created = false;
+		dq_free_records_locked(dq);
+		dq->ndr20_reply = dq_caller_is_32bit();
 		st = dq_parse_create_request(dq, kin, in_len);
-		kvfree(kin);
 		if (!NT_SUCCESS(st))
 			break;
 
-		dq_free_records_locked(dq);
 		dq_populate_initial_results(dq);
 		dq->created = true;
-
-		reply.next_ioctl = DQ_IOCTL_GET_RESULT;
-		reply.next_buffer_size = max_t(u32, DQ_SUGGESTED_BUF_SZ,
-					       80U + dq->queued_bytes);
-		reply.reserved = 0;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, sizeof(reply))) {
-			st = STATUS_ACCESS_VIOLATION;
-			break;
-		}
-		info = sizeof(reply);
-		st = STATUS_SUCCESS;
 		if (unlikely(gb_trace_session))
 			dq_trace_log_create(dq);
+		st = dq_send_records_locked(dq, out_ptr, out_len, &info);
 		break;
 	}
-	case DQ_IOCTL_GET_RESULT: {
-		struct dq_reply_hdr reply = {};
-		struct dq_record *rec, *tmp;
-		u32 pos = 0, sent = 0;
-		u8 *kout;
-
-		if (!dq->created) {
-			st = STATUS_INVALID_PARAMETER;
-			break;
-		}
-		if (out_len < sizeof(reply)) {
-			st = STATUS_BUFFER_TOO_SMALL;
-			break;
-		}
-		if (!out_ptr) {
-			st = STATUS_ACCESS_VIOLATION;
-			break;
-		}
-
-		if (dq->queued_records == 0) {
-			reply.next_ioctl = dq->update_results ? DQ_IOCTL_WAIT : 0U;
-			reply.next_buffer_size = dq->update_results ? 16U : 0U;
-			if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, sizeof(reply))) {
-				st = STATUS_ACCESS_VIOLATION;
-				break;
-			}
-			info = sizeof(reply);
-			st = STATUS_SUCCESS;
-			break;
-		}
-
-		rec = list_first_entry(&dq->records, struct dq_record, node);
-		if (out_len < 16U + 64U + 16U + rec->len) {
-			st = STATUS_BUFFER_TOO_SMALL;
-			break;
-		}
-
-		kout = kvmalloc(min_t(u32, out_len, 262144U), GFP_KERNEL);
-		if (!kout) {
-			st = STATUS_NO_MEMORY;
-			break;
-		}
-		{
-			u32 cap = min_t(u32, out_len, 262144U);
-
-			memset(kout, 0, 16U);
-			memcpy(kout + 16U, dq_ndr64_common_hdr, sizeof(dq_ndr64_common_hdr));
-			pos = 80U;
-
-			list_for_each_entry_safe(rec, tmp, &dq->records, node) {
-				if (pos + 16U + rec->len > cap)
-					break;
-				*(u64 *)(kout + pos) = (u64)rec->len;
-				*(u64 *)(kout + pos + 8U) = 0ULL;
-				memcpy(kout + pos + 16U, rec->data, rec->len);
-				pos += 16U + rec->len;
-				list_del(&rec->node);
-				dq->queued_records--;
-				dq->queued_bytes -= (16U + rec->len);
-				kvfree(rec);
-				sent++;
-			}
-
-			if (dq->queued_records > 0) {
-				reply.next_ioctl = DQ_IOCTL_GET_RESULT;
-				reply.next_buffer_size = max_t(u32, DQ_SUGGESTED_BUF_SZ,
-							       80U + dq->queued_bytes);
-			} else if (dq->update_results) {
-				reply.next_ioctl = DQ_IOCTL_WAIT;
-				reply.next_buffer_size = 16U;
-			} else {
-				reply.next_ioctl = 0U;
-				reply.next_buffer_size = 0U;
-			}
-			memcpy(kout, &reply, sizeof(reply));
-
-			if (copy_to_user(u64_to_user_ptr(out_ptr), kout, pos)) {
-				kvfree(kout);
-				st = STATUS_ACCESS_VIOLATION;
-				break;
-			}
-			kvfree(kout);
-		}
-		info = pos;
-		st = STATUS_SUCCESS;
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[devquery]: GET_RESULT sent=%u bytes=%u rem=%u next=0x%x\n",
-					    sent, pos, dq->queued_records, reply.next_ioctl);
+	case DQ_IOCTL_GET_RESULT:
+		st = dq->created ? dq_send_records_locked(dq, out_ptr, out_len, &info) :
+				   STATUS_INVALID_PARAMETER;
 		break;
-	}
 	case DQ_IOCTL_WAIT: {
 		struct dq_reply_hdr reply = {};
 
@@ -3216,8 +3216,7 @@ NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 in_len,
 		}
 		if (dq->queued_records > 0) {
 			reply.next_ioctl = DQ_IOCTL_GET_RESULT;
-			reply.next_buffer_size = max_t(u32, DQ_SUGGESTED_BUF_SZ,
-						       80U + dq->queued_bytes);
+			reply.next_buffer_size = dq_next_buffer_size(dq);
 			if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, sizeof(reply))) {
 				st = STATUS_ACCESS_VIOLATION;
 				break;
@@ -3590,7 +3589,7 @@ static void dq_notify_object_change(u64 action, u32 obj_type, const char *obj_id
 			if (dq_enqueue_record_locked(dq, rec) && dq->wait_pending) {
 				dq_complete_pended_wait_locked(
 					dq, STATUS_SUCCESS, DQ_IOCTL_GET_RESULT,
-					max_t(u32, DQ_SUGGESTED_BUF_SZ, 80U + dq->queued_bytes));
+					dq_next_buffer_size(dq));
 				if (unlikely(gb_trace_session))
 					pr_info("glassbone[devquery]: LIVE action=%llu type=%u id='%s' woke_wait=1\n",
 						(unsigned long long)action, obj_type, norm_id);
